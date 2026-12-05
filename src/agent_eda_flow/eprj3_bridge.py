@@ -53,7 +53,6 @@ def run_eprj3_script(subcommand: str, script_args: list[str]) -> dict[str, Any]:
     script_path = root / "scripts" / ALLOWED_EPRJ3_SCRIPTS[subcommand]
     proc = subprocess.run(
         [node_bin, str(script_path), *script_args],
-        cwd=str(root),
         capture_output=True,
         text=True,
         encoding="utf-8",
