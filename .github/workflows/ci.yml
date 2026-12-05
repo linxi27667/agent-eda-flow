@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-lint-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dev dependencies
+        run: uv sync --extra dev
+      - name: Ruff lint
+        run: uv run ruff check src tests
+      - name: Full pytest suite
+        run: uv run pytest -v
+
+  handoff-c-compile-and-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install GCC and uv deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc
+          uv sync --extra dev
+      - name: Run CLI gates, block instantiation & C11 header syntax verification
+        run: |
+          uv run agent-eda blocks list --json
+          uv run agent-eda spec-check examples/stm32f407-industrial-4g/design-spec.md --json
+          uv run agent-eda audit --enet examples/stm32f407-industrial-4g/sample_clean.enet --spec examples/stm32f407-industrial-4g/design-spec.md --json
+          uv run agent-eda handoff --enet examples/stm32f407-industrial-4g/sample_clean.enet --out-dir /tmp/eda_handoff --project stm32f407_ctrl --json
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c /tmp/eda_handoff/board_pins.h

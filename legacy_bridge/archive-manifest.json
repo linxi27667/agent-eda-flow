@@ -1,0 +1,47 @@
+[
+  {
+    "file": "automation/scripts/official-call.mjs",
+    "sha256": "5ac5578579e8a1e6c45bd640a2c2fbbad2b244821880035a0558c49dc2e82a98",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/get-native-source.js",
+    "sha256": "086c3c5e309835a2a874ada98e0a8bab333bfcf6a59b44f078c8a6fc3555e69b",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/read-connections.js",
+    "sha256": "37a02248642b4f173bc1c5a0c6763b86b6d338739869fdbdd85ef96881d9447c",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/read-attributes.js",
+    "sha256": "d247284f8dc089309dedb5d996791025361760408728ac2b98b770d7ce62b7b3",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/apply-native-source.js",
+    "sha256": "cabf2d23d72629a1af3c99b9efd5a27fee297a12a774613d0e1f7a304471100c",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/replace-official-safe.js",
+    "sha256": "46a3b1f6120bbae8826f3d643edac4de73323a4e926e93b7abbfd15dcfe6afe0",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/standardize-metadata.js",
+    "sha256": "a5aed0d1ffe888b3670c42842b2444b9d1ba935bdb12c5e48ee005434e697957",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/check-native-drc.js",
+    "sha256": "bc1e3203ca16f4c94db3f3ff4f8a5095afc76cd597329cb416a58ced11f600da",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  },
+  {
+    "file": "automation/scripts/show-native-drc.js",
+    "sha256": "f41fe59e6f70730e384bea22c8f06ce6bce3946ca3116df8dc4c1a8751c74022",
+    "status": "Copied from the reusable Obsidian skill workflow archive; behavior and limits described in docs."
+  }
+]

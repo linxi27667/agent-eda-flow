@@ -1,0 +1,166 @@
+{
+  "components": {
+    "u_mcu": {
+      "props": {
+        "Designator": "U3",
+        "Manufacturer Part": "STM32F407ZET6",
+        "Supplier Part": "C36869",
+        "FootprintName": "LQFP-144_L20.0-W20.0-P0.50",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "PE2", "net": "MCU_INPUT0" },
+        "2": { "name": "PA0", "net": "MCU_ADC0" },
+        "3": { "name": "PA9", "net": "MCU_UART1_TX" },
+        "4": { "name": "PA10", "net": "MCU_UART1_RX" },
+        "5": { "name": "PD0", "net": "MCU_CAN1_RX" },
+        "6": { "name": "PD1", "net": "MCU_CAN1_TX" },
+        "7": { "name": "PA13", "net": "MCU_SWDIO" },
+        "8": { "name": "PA14", "net": "MCU_SWCLK" },
+        "9": { "name": "PH0", "net": "MCU_HSE_IN" },
+        "10": { "name": "PH1", "net": "MCU_HSE_OUT" },
+        "11": { "name": "VCAP_1", "net": "MCU_VCAP1" },
+        "12": { "name": "VDD", "net": "VDD3V3" },
+        "13": { "name": "VSS", "net": "GND" }
+      }
+    },
+    "x_hse": {
+      "props": {
+        "Designator": "X3",
+        "Value": "8MHz",
+        "Manufacturer Part": "XL2EL89COI-111YLC-8M",
+        "Supplier Part": "C2973805",
+        "FootprintName": "CRYSTAL-SMD_4P-L3.2-W2.5",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "1", "net": "MCU_HSE_IN" },
+        "2": { "name": "GND", "net": "GND" },
+        "3": { "name": "3", "net": "MCU_HSE_OUT" },
+        "4": { "name": "GND", "net": "GND" }
+      }
+    },
+    "c_vcap": {
+      "props": {
+        "Designator": "C62",
+        "Value": "2.2uF",
+        "Manufacturer Part": "CL21B225KAFNNNE",
+        "Supplier Part": "C19110",
+        "FootprintName": "C0805",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "1", "net": "MCU_VCAP1" },
+        "2": { "name": "2", "net": "GND" }
+      }
+    },
+    "u_opamp": {
+      "props": {
+        "Designator": "U7",
+        "Manufacturer Part": "LM358ADRG",
+        "Supplier Part": "C19723730",
+        "FootprintName": "SOP-8",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "OUT1", "net": "MCU_ADC0" },
+        "2": { "name": "IN1-", "net": "MCU_ADC0" },
+        "3": { "name": "IN1+", "net": "VDD3V3" },
+        "4": { "name": "VEE", "net": "GND" },
+        "5": { "name": "IN2+", "net": "GND" },
+        "6": { "name": "IN2-", "net": "$OP2_FB" },
+        "7": { "name": "OUT2", "net": "$OP2_FB" },
+        "8": { "name": "VCC", "net": "VCC5V" }
+      }
+    },
+    "u_can": {
+      "props": {
+        "Designator": "U21",
+        "Manufacturer Part": "SN65HVD230DR",
+        "Supplier Part": "C12084",
+        "FootprintName": "SOIC-8",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "D", "net": "MCU_CAN1_TX" },
+        "2": { "name": "GND", "net": "GND" },
+        "3": { "name": "VCC", "net": "VDD3V3" },
+        "4": { "name": "R", "net": "MCU_CAN1_RX" },
+        "6": { "name": "CANL", "net": "$CAN_L" },
+        "7": { "name": "CANH", "net": "$CAN_H" },
+        "8": { "name": "RS", "net": "GND" }
+      }
+    },
+    "d_can_esd": {
+      "props": {
+        "Designator": "D31",
+        "Manufacturer Part": "PESD1CAN,215",
+        "Supplier Part": "C15771",
+        "FootprintName": "SOT-23",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "1", "net": "$CAN_H" },
+        "2": { "name": "2", "net": "$CAN_L" },
+        "3": { "name": "3", "net": "GND" }
+      }
+    },
+    "cn_dbg": {
+      "props": {
+        "Designator": "CN2",
+        "Manufacturer Part": "PZ254V-11-06P",
+        "Supplier Part": "C492401",
+        "FootprintName": "HDR-6P",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "1", "net": "VCC5V" },
+        "2": { "name": "2", "net": "VDD3V3" },
+        "3": { "name": "3", "net": "MCU_SWDIO" },
+        "4": { "name": "4", "net": "MCU_SWCLK" },
+        "5": { "name": "5", "net": "MCU_UART1_TX" },
+        "6": { "name": "6", "net": "MCU_UART1_RX" },
+        "7": { "name": "7", "net": "MCU_INPUT0" }
+      }
+    },
+    "c_rf_dnp": {
+      "props": {
+        "Designator": "C40",
+        "Value": "10pF",
+        "Manufacturer Part": "0603CG100J500NT",
+        "Supplier Part": "C1634",
+        "FootprintName": "C0603",
+        "Add into BOM": "no"
+      },
+      "pinInfoMap": {
+        "1": { "name": "1", "net": "ANT_MAIN" },
+        "2": { "name": "2", "net": "GND" }
+      }
+    },
+    "jp_rf": {
+      "props": {
+        "Designator": "JP1",
+        "Manufacturer Part": "U.FL-R-SMT-1(80)",
+        "Supplier Part": "C88374",
+        "FootprintName": "RF-SMD",
+        "Add into BOM": "yes"
+      },
+      "pinInfoMap": {
+        "1": { "name": "SIG", "net": "ANT_MAIN" },
+        "2": { "name": "GND", "net": "GND" }
+      }
+    },
+    "tp_3v3": {
+      "props": {
+        "Designator": "TP5",
+        "Manufacturer Part": "TP-SMD-D1.0MM",
+        "Supplier Part": "",
+        "FootprintName": "TP-SMD-D1.0",
+        "Add into BOM": "no"
+      },
+      "pinInfoMap": {
+        "1": { "name": "1", "net": "VDD3V3" }
+      }
+    }
+  }
+}

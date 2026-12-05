@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+
+# EasyEDA & Work Artifacts
+.easyeda/
+work/
+evidence/
+backups/
+renders/
+dumps/
+*.epro2
+*.epru
+*.dsn
+*.ses
+.DS_Store
+Thumbs.db
