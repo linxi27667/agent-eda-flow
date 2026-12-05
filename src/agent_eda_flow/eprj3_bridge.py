@@ -24,6 +24,11 @@ ALLOWED_EPRJ3_SCRIPTS = {
     "eda": "eda.js",
     "open": "open.js",
     "recipe": "recipe.js",
+    "generate-symbol": "generate-symbol.js",
+    "generate-footprint": "generate-footprint.js",
+    "load-library": "load-library.js",
+    "add-symbol": "add-symbol.js",
+    "add-footprint": "add-footprint.js",
 }
 
 

@@ -1,3 +1,3 @@
-"""agent-eda-flow: AI-native EasyEDA Pro `.eprj3`-first schematic, EMC circuit blocks & PCB audit engine."""
+"""agent-eda-flow: AI-native EasyEDA Pro `.eprj3`-first schematic, physics, BOM, iBOM & 10-gate PCB engine."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

@@ -1,20 +1,23 @@
 ---
 name: agent-eda-flow
-description: "EasyEDA Pro (.eprj3-first) schematic & 4-layer industrial PCB verification skill: combines Phase-0 5-table Datasheet freeze gate, 13 EMC-verified industrial circuit blocks, official easyeda-eprj3 v2.2.11 offline authoring/headless client CLI, 8-gate 4-layer PCB safety/EMC/SMT auditor with Red-Circle SVG callouts, and direct .eprj3/.epro2 -> agent-mcu-flow C11 handoff."
+description: "EasyEDA Pro (.eprj3-first & offline .epro2) full-stack hardware Copilot (v0.3.0): Phase-0 5-table Datasheet freeze gate, 13 EMC circuit blocks, custom Datasheet symbol/footprint builder, reverse Buck/LDO/ADC physics & Connector ESD solver, JLCPCB Basic/Extended (¥20/part) SMT feeder optimizer, standalone offline Interactive HTML BOM (ibom.html), 10-gate 4-layer PCB auditor + Red-Circle SVG, Git PR Red/Green diff SVG, and zero-typo agent-mcu-flow C11 handoff."
 ---
 
-# `agent-eda-flow` (`v0.2.0` · `.eprj3`-First + Human-Draws/Agent-Audits PCB)
+# `agent-eda-flow` (`v0.3.0` · `.eprj3`-First Hardware Copilot, 17 MCP Tools)
 
-Use `agent-eda` CLI or `agent-eda mcp` (11 tools):
+Works **100% offline** on `.eprj3` folders and `.epro2` archives (no desktop client required; headless `eda.js` unlocks automatically if EasyEDA Pro V4.1.94+ is installed later).
 
-1. **Freeze Hardware Spec First**: `uv run agent-eda init --board <slug>` -> fill all 5 tables in `design-spec.md` -> `uv run agent-eda spec-check <spec>`.
-2. **Author `.eprj3` Schematics Deterministically**:
-   - Export verified industrial blocks: `uv run agent-eda blocks export-eprj3 <block_id> --instance 0`
-   - Build & gate `.eprj3` folder projects via bundled official `easyeda-eprj3@2.2.11`: `uv run agent-eda eprj3 build -- --design design.json --dir <proj_dir>` and `uv run agent-eda eprj3 gates <proj_dir>` (full format & headless V4.1.94+ `eda.js` docs in `vendor/easyeda-eprj3/SKILL.md` & `vendor/easyeda-format/SKILL.md`).
-3. **Human-Draws, Agent-Audits PCB (`pcb-audit`)**:
-   - Let the human engineer place & route the PCB in EasyEDA Pro Desktop (`Ctrl+S` on `.eprj3` or export `.epro2`), then run:
-     `uv run agent-eda pcb-audit --path <proj_dir_or_epro2> --include-eprj3-drc --svg <audit_map.svg>`
-   - Inspect the numbered Red-Circle Callout SVG (`P1_HV_CREEPAGE`..`P8_MISSING_EP_THERMAL_VIAS`) and report exact `(x, y) mil` fixes.
-4. **Zero-Typo Firmware & PCB Handoff**:
-   - Directly from `.eprj3` or `.epro2` (no manual `.enet` export required):
-     `uv run agent-eda handoff --project-path <proj_dir_or_epro2> --out-dir <out> --project <name>`
+1. **One-Shot Executive Review (Context-Economic Default)**:
+   - Run `uv run agent-eda review --path <proj_dir_or_epro2> --out-dir <review_dir>` (or MCP `eda_review_snapshot`) to execute Netlist Audit + Reverse Physics/ESD + JLCPCB BOM Feeder Cost + 10-Gate PCB Audit and emit `pcb_audit.svg` + `ibom.html` in a single `<1s` pass.
+2. **Author `.eprj3` Schematics & Custom Datasheet Parts**:
+   - Freeze spec: `uv run agent-eda init --board <slug>` -> fill 5 tables -> `uv run agent-eda spec-check <spec>`.
+   - Export verified EMC blocks: `uv run agent-eda blocks export-eprj3 <block_id> --instance 0`.
+   - Stage non-standard ICs safely from Datasheet JSON: `uv run agent-eda lib-build --spec <chip.json> --dir <eprj3_dir>`.
+   - Build & gate `.eprj3`: `uv run agent-eda eprj3 build -- --design design.json --dir <eprj3_dir>` + `uv run agent-eda eprj3 gates <eprj3_dir>`.
+3. **Physics, JLCPCB SMT Cost, iBOM & Hardware PR Diff**:
+   - Reverse-solve Buck/LDO $V_{out}$, ADC dividers & Connector ESD gaps: `uv run agent-eda physics --project <path>`.
+   - Cut `¥20/part` Extended SMT feeder fees: `uv run agent-eda bom-optimize --project <path> [--live]`.
+   - Generate offline soldering & oscilloscope probe map: `uv run agent-eda ibom --path <path> --out <ibom.html>`.
+   - Compare PCB/netlist revisions visually: `uv run agent-eda diff --old <old> --new <new> --svg <diff.svg>`.
+4. **Zero-Typo Firmware Handoff (`agent-mcu-flow`)**:
+   - `uv run agent-eda handoff --project-path <path> --out-dir <out> --project <name>`.

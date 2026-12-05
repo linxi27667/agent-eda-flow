@@ -4,13 +4,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
+[![MCP Server](https://img.shields.io/badge/MCP-17_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**AI-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first hardware engineering & 4-layer PCB audit platform (`v0.2.0`)** — combining **"AI-Authored Deterministic Schematics"** with **"Human-Draws, Agent-Audits Industrial PCB Verification"**.
+**AI-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first hardware engineering, physics/SMT cost verification & 4-layer PCB audit platform (`v0.3.0`)** — combining **"AI-Authored Deterministic Schematics"** with **"Human-Draws, Agent-Audits Industrial PCB & Bring-Up Verification"**.
 
-Zero runtime pip/npm dependencies. Bundles the latest official MIT [`easyeda-eprj3-skill@2.2.11`](https://github.com/easyeda/easyeda-eprj3-skill) + [`easyeda-format-skill`](https://github.com/easyeda/easyeda-format-skill) V4 schemas with **13 EMC-verified industrial circuit blocks**, **8-gate 4-layer PCB physics/safety/SMT auditor + Red-Circle SVG annotator**, zero-typo `.eprj3 / .epro2 -> agent-mcu-flow` firmware handoff, and an **11-tool stdio MCP server (`agent-eda mcp`)**.
+**100% offline-ready, zero runtime `pip` or `npm` dependencies** (works directly on `.eprj3` folders and `.epro2` archives even without EasyEDA Pro Desktop installed, and unlocks headless `eda.js` DRC/ERC/Gerber when Desktop V4.1.94+ is present).
 
 Part of the `agent-*` cross-surface & hardware-to-firmware automation suite:
-- **`agent-eda-flow`** — `.eprj3`-first schematic design, 13 EMC blocks, 4-layer PCB red-circle auditor & MCU handoff
+- **`agent-eda-flow`** — `.eprj3`-first schematic synthesis, reverse physics/ESD solver, JLCPCB SMT feeder optimizer, standalone iBOM, 10-gate PCB red-circle auditor, PR diff SVG & MCU handoff
 - [`agent-mcu-flow`](https://github.com/linxi27667/agent-mcu-flow) — Multi-MCU firmware, CubeMX/CMSIS-SVD/ELF gates & declarative HIL closed-loop automation
 - [`agent-browser-bridge`](https://github.com/linxi27667/agent-browser-bridge) — Browser CDP & semantic snapshot automation
 - [`agent-desktop`](https://github.com/linxi27667/agent-desktop) — Windows UIA/vision desktop automation
@@ -18,32 +19,44 @@ Part of the `agent-*` cross-surface & hardware-to-firmware automation suite:
 
 ---
 
-## Philosophy: Why "Agent-Builds Schematic, Human-Routes + Agent-Audits PCB"?
+## Core Capabilities (`v0.3.0`)
 
-1. **Schematics are discrete topology graphs** — ideal for deterministic AI synthesis using Datasheet freeze gates (`spec-check`), our 13 EMC-verified industrial circuit blocks (`blocks export-eprj3`), and `.eprj3` folder generation (`eprj3 build`).
-2. **4-Layer Mixed-Signal / High-Voltage PCBs are continuous 2D EM geometry** — human engineers place & route channels intuitively in minutes, while native `DRC = 0` misses fatal engineering bugs (`220VAC` creepage on inner planes, `40V SS34` vs `53.3V TVS` breakdown, swapped `STM32 VCAP` caps, paid `<24/12 mil` microvias, `<5.5 mil` reflow tombstoning, `50Ω` RF width mismatches).
-3. **`.eprj3` Folder Format Unlocks Instant Offline Inspection** — save (`Ctrl+S`) in EasyEDA Pro V4.1.94+, and `agent-eda pcb-audit` parses every `.epcb2` / `.esch2` (or `.epro2`) record in `<0.6s` with **zero browser/WebSocket flakiness**, outputting a **numbered Red-Circle Callout SVG map** (`①`, `②`, `③`...) with exact `(x, y) mil` fixes!
+| Engine / CLI | What It Solves (Synthesizing Best-of-Breed Open-Source EDA Ideas for EasyEDA Pro) |
+| :--- | :--- |
+| **`agent-eda review`** | **Context-Economic 1-Shot Executive Snapshot**: parses `.eprj3` / `.epro2` once (`<1s`) and runs Spec + Netlist + Reverse Physics/ESD + JLCPCB BOM Cost + 10-Gate PCB Audit + emits `pcb_audit.svg` & `ibom.html`. |
+| **`agent-eda physics`** | **Reverse Analog/Power Physics & Connector ESD Matrix**: parses `53.6kΩ / 10.2kΩ / 22pF` values to back-solve Buck/LDO `FB/ADJ` $V_{out}$ vs rail voltage, ADC voltage-divider full-scale $V_{adc} \le 3.35\text{V}$ & power, RC $f_c$, crystal $C_L$, and `CN*/J*/USB*` pin-by-pin ESD/TVS/Surge coverage. |
+| **`agent-eda bom-optimize`** | **JLCPCB SMT Feeder-Fee (`¥20/Extended Part`) Optimizer**: classifies JLCPCB Basic (`¥0`) vs Extended (`¥20` setup fee) lines, recommends exact `<=0.5%` 1:1 Basic Part `C`-code swaps (preserving precision E96 dividers), plus optional `--live` LCSC stock checks. |
+| **`agent-eda pcb-audit`** | **10-Gate 4-Layer Industrial PCB Auditor + Red-Circle SVG**: catches `220VAC` `<100 mil` creepage, `L2_GND` shield cuts, paid `<24/12 mil` microvias, `<5.5 mil` reflow tombstoning, `VCAP` distance, `50Ω` RF width, diff skew, missing `L1<->L4` high-speed return vias, and unpoured zones. |
+| **`agent-eda ibom`** | **Zero-CDN Standalone Interactive HTML BOM & Probe Map**: generates a single offline `ibom.html` with Top/Bottom pan/zoom PCB canvas, `localStorage` soldering checkboxes, oscilloscope Net/Pin probe highlighting, and click-on-pad reverse lookup. |
+| **`agent-eda diff`** | **Hardware Git PR Revision Diff + Red/Green Overlay SVG**: compares two `.eprj3` or `.epro2` snapshots -> reports added/removed/moved parts, pin rewires, and renders removed copper in `#EF4444` Red vs added copper in `#10B981` Green. |
+| **`agent-eda lib-build`** | **Datasheet JSON -> `.eprj3` Custom Symbol & Footprint Stager**: validates Datasheet traceability, Pin-1 mark, and 100% Symbol-Pin <-> Footprint-Pad coverage before staging `.tmp/library/{symbol,footprint}/<name>.json`. |
+| **`agent-eda blocks` / `handoff`** | **13 EMC-Verified Industrial Circuit Blocks + Zero-Typo Firmware Handoff**: exports `.eprj3` `design.json` fragments and `agent-mcu-flow` `hardware_spec.json` + C11 `board_pins.h` + `pcb_constraints.json`. |
 
 ---
 
-## Architecture (`v0.2.0`)
+## Architecture (`v0.3.0`)
 
 ```text
 agent-eda-flow/
 ├── src/agent_eda_flow/
-│   ├── cli.py                   # Unified `agent-eda` CLI (detect / init / spec-check / blocks / eprj3 / audit / pcb-audit / handoff / mcp)
+│   ├── cli.py                   # Unified `agent-eda` CLI (15 subcommands)
+│   ├── review_runner.py         # Context-economic 1-shot full hardware review (`review` / `eda_review_snapshot`)
 │   ├── eprj3_parser.py          # Pure-Python V4 eventual-consistency parser for `.eprj3` folders & `.epro2` archives
-│   ├── pcb_audit.py             # 8-gate industrial 4-layer PCB auditor + Red-Circle Callout SVG renderer
+│   ├── physics_solver.py        # Reverse Buck/LDO Vout, ADC divider safety, RC fc, crystal CL & Connector ESD matrix
+│   ├── bom_optimizer.py         # JLCPCB Basic vs Extended (`¥20/part`) SMT feeder cost optimizer (`data/jlcpcb_basic_parts.json`)
+│   ├── pcb_audit.py             # 10-gate industrial 4-layer PCB auditor + numbered Red-Circle Callout SVG renderer
+│   ├── ibom.py                  # Zero-CDN standalone Interactive HTML BOM & bring-up oscilloscope probe workbench
+│   ├── diff_engine.py           # Hardware Git PR netlist/BOM/layout diff + Red/Green visual PCB diff SVG
+│   ├── lib_builder.py           # Validated Datasheet JSON -> `.eprj3` custom Symbol & Footprint stager
 │   ├── eprj3_bridge.py          # Node bridge to vendored `easyeda-eprj3@2.2.11` + Block -> `design.json` exporter
 │   ├── spec_gate.py             # Phase-0 5-table hardware Datasheet & thermal/surge freeze gate
 │   ├── blocks.py                # 13 production-verified EMC industrial & IoT circuit blocks (`data/industrial_blocks.json`)
 │   ├── audit.py                 # Electrical netlist auditor (single-pin, stealth shorts, surge derating, OpAmp & BOM LCSC)
 │   ├── handoff.py               # Direct `.eprj3 / .epro2 / .enet` -> `hardware_spec.json` + C11 `board_pins.h` + `pcb_constraints.json`
-│   └── mcp_server.py            # Zero-dependency 11-tool JSON-RPC stdio MCP server
+│   └── mcp_server.py            # Zero-dependency 17-tool JSON-RPC stdio MCP server
 ├── vendor/
-│   ├── easyeda-eprj3/           # Official MIT `easyeda/easyeda-eprj3-skill@2.2.11` (headless V4.1.94+ `eda.js` + 5 offline gates)
+│   ├── easyeda-eprj3/           # Official MIT `easyeda/easyeda-eprj3-skill@2.2.11` (headless V4.1.94+ `eda.js` + offline gates)
 │   └── easyeda-format/          # Official MIT `easyeda/easyeda-format-skill` V4 JSON Schemas & validator
-├── legacy_bridge/               # Official EasyEDA Pro Extension API helper scripts
 ├── examples/stm32f407-industrial-4g/
 ├── skills/agent-eda-flow/SKILL.md
 └── tests/test_agent_eda_flow.py
@@ -51,32 +64,34 @@ agent-eda-flow/
 
 ---
 
-## Quick Start (`.eprj3`-First Workflow)
+## Quick Start (100% Offline `.eprj3` & `.epro2` Workflow)
 
 ```bash
 # Install Python dev tools (zero runtime pip or npm dependencies)
 uv sync --extra dev
 
-# 1. Author or build a Git-friendly `.eprj3` folder project (via vendored eprj3 v2.2.11)
-uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0 --bind MCU_DO=MCU_OUTPUT0
-uv run agent-eda eprj3 build -- --design my_board.design.json --dir ./my_board
+# 1. One-shot full-board executive review (Netlist + Physics/ESD + BOM Cost + 10-Gate PCB + SVG + iBOM)
+uv run agent-eda review --path ./my_board --out-dir ./review_bundle
 
-# 2. Human places/routes in EasyEDA Pro Desktop (V4.1.94+) & hits Ctrl+S -> Agent runs deep PCB audit + Red-Circle SVG!
-uv run agent-eda pcb-audit --path ./my_board --include-eprj3-drc --svg ./my_board_audit.svg
-# (Also works directly on legacy `.epro2` archives!)
-uv run agent-eda pcb-audit --path ./board_backup.epro2 --svg ./board_audit.svg
+# 2. Standalone Reverse Physics & JLCPCB SMT Feeder-Fee Optimization
+uv run agent-eda physics --project ./my_board
+uv run agent-eda bom-optimize --project ./my_board            # add --live for real-time LCSC stock
 
-# 3. Direct `.eprj3 / .epro2` electrical audit & firmware C11 handoff (no manual `.enet` export needed!)
-uv run agent-eda audit --project ./my_board --spec ./design-spec.md
+# 3. Export Standalone Interactive HTML BOM & Hardware PR Red/Green Diff SVG
+uv run agent-eda ibom --path ./my_board --out ./ibom.html
+uv run agent-eda diff --old ./rev1.epro2 --new ./rev2.epro2 --svg ./pr_diff.svg
+
+# 4. Stage a Datasheet-verified Custom IC into `.eprj3/.tmp/library` & Export C11 Firmware Handoff
+uv run agent-eda lib-build --spec ./chip_spec.json --dir ./my_board
 uv run agent-eda handoff --project-path ./my_board --out-dir ./handoff --project stm32_ctrl
 
-# 4. Start 11-tool zero-dependency stdio MCP server
+# 5. Start 17-tool zero-dependency stdio MCP server
 uv run agent-eda mcp
 ```
 
 ---
 
-## 8-Gate Industrial PCB Deep Auditor (`agent-eda pcb-audit`)
+## 10-Gate Industrial PCB Deep Auditor (`agent-eda pcb-audit`)
 
 | Gate | Catches (Beyond Native EasyEDA `DRC = 0`) |
 | :--- | :--- |
@@ -88,7 +103,9 @@ uv run agent-eda mcp
 | **`P6_RF_AND_DIFF_SKEW`** | `50Ω` RF feedlines deviating from `7628` `13.5 mil` width, or differential pairs (`ETH/USB/CAN/RS485`) length skew `> 45 mil` |
 | **`P7_SMT_FIDUCIAL_AND_SILK`** | Multi-IC SMT boards missing `>= 3` `Mark-Point-1mm` fiducials, or unmirrored (`mirror=false`) bottom-layer silkscreen text |
 | **`P8_MISSING_EP_THERMAL_VIAS`** | Power / QFN exposed ground pads (`EP`) missing `24/12 mil` thermal via stitching |
+| **`P9_MISSING_RETURN_VIA`** | High-speed `L1 <-> L4` transition vias (`CLK/RMII/SPI/USB`) with no companion `GND` return via within `<= 220 mil` |
+| **`P10_POUR_AND_POWER_TRUNK`** | Unrebuilt `POUR` copper zones (`0 POURED` polygons) or `24V / 3.8V` high-current power trunks routed `< 15 mil` |
 
-## MCP Server Tools (`agent-eda mcp`, 11 Tools)
+## MCP Server Tools (`agent-eda mcp`, 17 Tools)
 
-`eda_detect_env` · `eda_init_workspace` · `eda_spec_check` · `eda_blocks_list` · `eda_block_show` · `eda_block_instantiate` · `eda_block_to_eprj3` · `eda_audit_netlist` · `eda_pcb_audit` · `eda_eprj3_gates` · `eda_export_handoff`
+`eda_detect_env` · `eda_init_workspace` · `eda_spec_check` · `eda_blocks_list` · `eda_block_show` · `eda_block_instantiate` · `eda_block_to_eprj3` · `eda_audit_netlist` · `eda_solve_physics` · `eda_bom_optimize` · `eda_pcb_audit` · `eda_export_ibom` · `eda_diff_revisions` · `eda_build_custom_part` · `eda_review_snapshot` · `eda_eprj3_gates` · `eda_export_handoff`

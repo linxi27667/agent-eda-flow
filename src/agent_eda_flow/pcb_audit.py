@@ -428,6 +428,66 @@ def audit_pcb_geometry(
                         "Add a 2x2 array of 24/12 mil GND thermal vias inside/adjacent to the exposed thermal pad.",
                     )
 
+    # --- Gate P9: High-Speed Layer-Transition Return Via & Orphan Via Stub Check ---
+    hs_re = re.compile(r"(CLK|HSE|RMII|ETH_TX|ETH_RX|SPI|USB_D|4G_D|MDIO|MDC)", re.IGNORECASE)
+    if is_four_plus_layer and gnd_vias:
+        unpaired_hs = 0
+        for v in pcb.vias:
+            if not v.net or v.net.upper() in {"GND", "PGND", "AGND"} or not hs_re.search(v.net):
+                continue
+            # Check if this via actually transitions between L1 (1) and L4 (2)
+            touches_l1 = any(
+                t.layer_id == 1 and (math.hypot(t.x1 - v.x, t.y1 - v.y) < 8.0 or math.hypot(t.x2 - v.x, t.y2 - v.y) < 8.0)
+                for t in tracks_by_net.get(v.net, ())
+            )
+            touches_l4 = any(
+                t.layer_id == 2 and (math.hypot(t.x1 - v.x, t.y1 - v.y) < 8.0 or math.hypot(t.x2 - v.x, t.y2 - v.y) < 8.0)
+                for t in tracks_by_net.get(v.net, ())
+            )
+            if touches_l1 and touches_l4:
+                min_gnd_d = min(math.hypot(gv.x - v.x, gv.y - v.y) for gv in gnd_vias)
+                if min_gnd_d > 220.0:
+                    unpaired_hs += 1
+                    if unpaired_hs <= 3:
+                        add_finding(
+                            "P9_MISSING_RETURN_VIA",
+                            "warning",
+                            f"VIA({v.net})",
+                            v.x,
+                            v.y,
+                            f"High-speed signal via on '{v.net}' transitions L1<->L4 with nearest GND return via {min_gnd_d:.0f} mil away (> 220 mil).",
+                            "Place a companion 24/12 mil GND stitch via within <= 100..150 mil so return current bridges L2_GND <-> L4_GND cleanly.",
+                        )
+
+    # --- Gate P10: Unrebuilt Copper Pours & Narrow High-Current Power Trunk Check ---
+    if pcb.pours and pcb.poured_count == 0 and len(pcb.tracks) > 10:
+        p0 = pcb.pours[0]
+        add_finding(
+            "P10_UNPOURED_COPPER_ZONES",
+            "warning",
+            f"{len(pcb.pours)} pour(s)",
+            (p0.bbox[0] + p0.bbox[2]) / 2.0,
+            (p0.bbox[1] + p0.bbox[3]) / 2.0,
+            f"PCB defines {len(pcb.pours)} POUR region(s) but has 0 POURED copper polygons (zones not rebuilt yet).",
+            "Open project in EasyEDA Pro (or run headless `eda.js pour`) and rebuild all copper regions (`Shift+B`) before Gerber export.",
+        )
+
+    hc_rail_re = re.compile(r"^(VPP24V|VDD24V|VIN_24V|VCC3V8)$", re.IGNORECASE)
+    for net, tlist in tracks_by_net.items():
+        if hc_rail_re.match(net):
+            thin_trunks = [t for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 120.0 and t.width < 15.0]
+            if thin_trunks:
+                t0 = thin_trunks[0]
+                add_finding(
+                    "P10_THIN_POWER_TRUNK",
+                    "warning",
+                    f"{net} ({t0.width:.1f} mil)",
+                    (t0.x1 + t0.x2) / 2.0,
+                    (t0.y1 + t0.y2) / 2.0,
+                    f"High-current rail '{net}' has long trunk segment ({math.hypot(t0.x2 - t0.x1, t0.y2 - t0.y1):.0f} mil) routed at {t0.width:.1f} mil (< 15 mil).",
+                    "Widen 24V / 3.8V 2A+ power trunks to >= 24..40 mil (or pour dedicated copper polygon).",
+                )
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -580,7 +640,7 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
     if not findings:
         svg.append(
             f'<text x="24" y="{ly0 + 54}" fill="#34D399" font-family="Consolas, monospace" font-size="13">'
-            f'All 8 industrial EMC, 220VAC creepage, JLCPCB free-via &amp; SMT solder-dam gates passed cleanly.</text>'
+            f'All 10 industrial EMC, 220VAC creepage, JLCPCB free-via &amp; SMT solder-dam gates passed cleanly.</text>'
         )
     else:
         for idx, f in enumerate(findings, start=1):

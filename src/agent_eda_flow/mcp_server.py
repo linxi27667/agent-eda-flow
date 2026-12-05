@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.2.0 (11 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.3.0 (17 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Any
 from . import __version__
 from .audit import audit_enet_data
 from .blocks import get_block, instantiate_block, list_blocks
+from .bom_optimizer import optimize_bom_from_enet
+from .diff_engine import diff_projects
 from .env_paths import detect_host_env
 from .eprj3_bridge import (
     block_to_eprj3_fragment,
@@ -19,7 +21,11 @@ from .eprj3_bridge import (
 )
 from .eprj3_parser import extract_enet_from_project
 from .handoff import write_handoff_files
+from .ibom import export_ibom_html
+from .lib_builder import build_custom_part_in_eprj3
 from .pcb_audit import audit_pcb_file
+from .physics_solver import solve_schematic_physics
+from .review_runner import run_one_shot_review
 from .spec_gate import init_task_workspace, validate_design_spec
 
 TOOLS: list[dict[str, Any]] = [
@@ -106,14 +112,90 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "eda_solve_physics",
+        "description": "Reverse-calculate regulator FB/ADJ Vout, ADC voltage dividers & resistor power, RC cutoffs, crystal CL, and Connector ESD coverage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_bom_optimize",
+        "description": "Analyze JLCPCB Basic vs Extended (¥20/part) SMT feeder setup fees and suggest 1:1 Basic Part C-code swaps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
+                "live_stock": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
         "name": "eda_pcb_audit",
-        "description": "Human-Draws, Agent-Audits: deep 4-layer EMC, 220VAC creepage, JLCPCB free-via & SMT tombstone audit on .eprj3 / .epro2 + Red-Circle SVG output.",
+        "description": "Human-Draws, Agent-Audits: 10-gate 4-layer EMC, 220VAC creepage, JLCPCB free-via, return-via & SMT tombstone audit + Red-Circle SVG.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epcb2 file, or .epro2 archive"},
                 "pcb_title": {"type": "string"},
                 "svg_out": {"type": "string", "description": "Optional output path for numbered Red-Circle annotated SVG"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_export_ibom",
+        "description": "Generate a zero-dependency standalone Interactive HTML BOM & oscilloscope net/pin probe workbench (ibom.html).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epcb2 file, or .epro2 archive"},
+                "out_html": {"type": "string", "description": "Output path for standalone ibom.html"},
+                "pcb_title": {"type": "string"},
+            },
+            "required": ["project_path", "out_html"],
+        },
+    },
+    {
+        "name": "eda_diff_revisions",
+        "description": "Compare two .eprj3 or .epro2 hardware revisions (Netlist/BOM diff + Red/Green visual PCB copper diff SVG).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_path": {"type": "string"},
+                "new_path": {"type": "string"},
+                "svg_out": {"type": "string"},
+            },
+            "required": ["old_path", "new_path"],
+        },
+    },
+    {
+        "name": "eda_build_custom_part",
+        "description": "Validate a Datasheet JSON chip spec (Pin-1 & pad parity) and stage custom Symbol + Footprint into <eprj3_dir>/.tmp/library.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "eprj3_dir": {"type": "string"},
+                "spec": {"type": "object"},
+            },
+            "required": ["eprj3_dir", "spec"],
+        },
+    },
+    {
+        "name": "eda_review_snapshot",
+        "description": "Context-economic 1-shot full hardware review: runs Spec + Netlist + Physics/ESD + BOM Feeder Cost + 10-Gate PCB Audit + emits pcb_audit.svg & ibom.html in one call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "spec_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "pcb_title": {"type": "string"},
+                "live_stock": {"type": "boolean"},
             },
             "required": ["project_path"],
         },
@@ -181,9 +263,28 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         spec_res = validate_design_spec(Path(args["spec_path"])) if args.get("spec_path") else None
         passed = nl_res["passed"] and (spec_res["passed"] if spec_res else True)
         return {"passed": passed, "spec_gate": spec_res, "netlist_gate": nl_res}
+    if name == "eda_solve_physics":
+        return solve_schematic_physics(_load_any_netlist(args["project_path"]))
+    if name == "eda_bom_optimize":
+        return optimize_bom_from_enet(_load_any_netlist(args["project_path"]), live_stock=bool(args.get("live_stock", False)))
     if name == "eda_pcb_audit":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
         return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p)
+    if name == "eda_export_ibom":
+        return export_ibom_html(Path(args["project_path"]), Path(args["out_html"]), pcb_title=args.get("pcb_title"))
+    if name == "eda_diff_revisions":
+        svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
+        return diff_projects(Path(args["old_path"]), Path(args["new_path"]), svg_out=svg_p)
+    if name == "eda_build_custom_part":
+        return build_custom_part_in_eprj3(args["spec"], Path(args["eprj3_dir"]))
+    if name == "eda_review_snapshot":
+        return run_one_shot_review(
+            Path(args["project_path"]),
+            spec_path=Path(args["spec_path"]) if args.get("spec_path") else None,
+            out_dir=Path(args["out_dir"]) if args.get("out_dir") else None,
+            pcb_title=args.get("pcb_title"),
+            live_stock=bool(args.get("live_stock", False)),
+        )
     if name == "eda_eprj3_gates":
         return run_full_eprj3_gates(Path(args["eprj3_dir"]))
     if name == "eda_export_handoff":

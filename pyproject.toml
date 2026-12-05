@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "0.2.0"
-description = "AI-native EasyEDA Pro (.eprj3-first) schematic, 13 EMC circuit blocks, industrial 4-layer PCB red-circle auditor & MCU handoff engine (MCP + CLI)."
+version = "0.3.0"
+description = "AI-native EasyEDA Pro (.eprj3-first) hardware Copilot: 13 EMC blocks, reverse physics/ESD solver, JLCPCB SMT cost optimizer, standalone iBOM, 10-gate PCB red-circle auditor, PR diff SVG & MCU handoff (MCP + CLI)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

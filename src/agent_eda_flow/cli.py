@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.2.0 (`.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.3.0 (`.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Any
 
 from .audit import audit_enet_data
 from .blocks import get_block, instantiate_block, list_blocks
+from .bom_optimizer import optimize_bom_from_enet
+from .diff_engine import diff_projects
 from .env_paths import detect_host_env
 from .eprj3_bridge import (
     ALLOWED_EPRJ3_SCRIPTS,
@@ -21,8 +23,12 @@ from .eprj3_bridge import (
 )
 from .eprj3_parser import extract_enet_from_project
 from .handoff import write_handoff_files
+from .ibom import export_ibom_html
+from .lib_builder import build_custom_part_from_file
 from .mcp_server import run_mcp_stdio
 from .pcb_audit import audit_pcb_file
+from .physics_solver import solve_schematic_physics
+from .review_runner import run_one_shot_review
 from .spec_gate import init_task_workspace, validate_design_spec
 
 
@@ -40,7 +46,7 @@ def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[s
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-eda",
-        description="AI-native EasyEDA Pro (.eprj3-first) schematic, EMC circuit blocks, PCB red-circle auditor & MCU handoff engine",
+        description="AI-native EasyEDA Pro (.eprj3-first) schematic, physics/ESD solver, JLCPCB BOM optimizer, iBOM, 10-gate PCB auditor, PR diff & MCU handoff engine",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -83,12 +89,48 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--allow-single-pin", default="", help="Comma-separated allowed single-pin nets")
     p_aud.add_argument("--json", action="store_true")
 
-    p_paud = sub.add_parser("pcb-audit", help="Human-Draws, Agent-Audits: deep 4-layer EMC/safety/SMT PCB audit + Red-Circle SVG")
+    p_phy = sub.add_parser("physics", help="Reverse-calculate regulator Vout, ADC full-scale dividers, RC cutoffs, crystal CL & Connector ESD coverage")
+    p_phy.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
+    p_phy.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
+    p_phy.add_argument("--json", action="store_true")
+
+    p_bom = sub.add_parser("bom-optimize", help="Analyze JLCPCB Basic vs Extended (¥20/part) SMT feeder fees & suggest Basic C-code swaps")
+    p_bom.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
+    p_bom.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
+    p_bom.add_argument("--live", action="store_true", help="Query live LCSC stock levels via HTTPS")
+    p_bom.add_argument("--json", action="store_true")
+
+    p_paud = sub.add_parser("pcb-audit", help="Human-Draws, Agent-Audits: 10-gate 4-layer EMC/safety/SMT PCB audit + Red-Circle SVG")
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title (auto-selects main PCB if omitted)")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--json", action="store_true")
+
+    p_ibom = sub.add_parser("ibom", help="Export zero-dependency standalone Interactive HTML BOM & oscilloscope probe map")
+    p_ibom.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_ibom.add_argument("--out", required=True, help="Output path for standalone ibom.html")
+    p_ibom.add_argument("--pcb-title", default=None, help="Optional PCB document title")
+    p_ibom.add_argument("--json", action="store_true")
+
+    p_diff = sub.add_parser("diff", help="Hardware Git PR revision diff (Netlist/BOM + PCB Red/Green visual copper overlay SVG)")
+    p_diff.add_argument("--old", required=True, help="Old .eprj3 folder or .epro2 snapshot")
+    p_diff.add_argument("--new", required=True, help="New .eprj3 folder or .epro2 snapshot")
+    p_diff.add_argument("--svg", default=None, help="Optional output path for Red/Green PCB diff overlay SVG")
+    p_diff.add_argument("--json", action="store_true")
+
+    p_lib = sub.add_parser("lib-build", help="Validate Datasheet JSON spec & stage custom Symbol + Footprint into .eprj3/.tmp/library")
+    p_lib.add_argument("--spec", required=True, help="Path to Datasheet chip spec JSON")
+    p_lib.add_argument("--dir", required=True, help="Target .eprj3 project directory")
+    p_lib.add_argument("--json", action="store_true")
+
+    p_rev = sub.add_parser("review", help="One-shot executive hardware review (Spec + Netlist + Physics/ESD + BOM Cost + 10-Gate PCB + SVG/iBOM)")
+    p_rev.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_rev.add_argument("--spec", default=None, help="Optional path to design-spec.md")
+    p_rev.add_argument("--out-dir", default=None, help="Optional directory to emit pcb_audit.svg and ibom.html")
+    p_rev.add_argument("--pcb-title", default=None, help="Optional PCB document title")
+    p_rev.add_argument("--live", action="store_true", help="Include live LCSC stock checks")
+    p_rev.add_argument("--json", action="store_true")
 
     p_ep = sub.add_parser("eprj3", help="Run vendored official easyeda-eprj3 v2.2.11 commands (init/build/validate/erc/drc/eda/...)")
     p_ep.add_argument("subcommand", choices=["gates", *sorted(ALLOWED_EPRJ3_SCRIPTS)])
@@ -102,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ho.add_argument("--mcu-des", default=None)
     p_ho.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (11 tools)")
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (17 tools)")
 
     args = parser.parse_args(argv)
 
@@ -174,6 +216,18 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["passed"] else 1
 
+    if args.cmd == "physics":
+        enet = _load_netlist_any(args.enet, args.project)
+        pres = solve_schematic_physics(enet)
+        print(json.dumps(pres, ensure_ascii=False, indent=2))
+        return 0 if pres["passed"] else 1
+
+    if args.cmd == "bom-optimize":
+        enet = _load_netlist_any(args.enet, args.project)
+        bres = optimize_bom_from_enet(enet, live_stock=args.live)
+        print(json.dumps(bres, ensure_ascii=False, indent=2))
+        return 0
+
     if args.cmd == "pcb-audit":
         target = Path(args.path)
         svg_path = Path(args.svg) if args.svg else None
@@ -186,6 +240,33 @@ def main(argv: list[str] | None = None) -> int:
                 pcb_rep["passed"] = False
         print(json.dumps(pcb_rep, ensure_ascii=False, indent=2))
         return 0 if pcb_rep["passed"] else 1
+
+    if args.cmd == "ibom":
+        ires = export_ibom_html(Path(args.path), Path(args.out), pcb_title=args.pcb_title)
+        print(json.dumps(ires, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "diff":
+        svg_p = Path(args.svg) if args.svg else None
+        dres = diff_projects(Path(args.old), Path(args.new), svg_out=svg_p)
+        print(json.dumps(dres, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "lib-build":
+        lres = build_custom_part_from_file(Path(args.spec), Path(args.dir))
+        print(json.dumps(lres, ensure_ascii=False, indent=2))
+        return 0 if lres.get("ok") else 1
+
+    if args.cmd == "review":
+        rres = run_one_shot_review(
+            Path(args.path),
+            spec_path=Path(args.spec) if args.spec else None,
+            out_dir=Path(args.out_dir) if args.out_dir else None,
+            pcb_title=args.pcb_title,
+            live_stock=args.live,
+        )
+        print(json.dumps(rres, ensure_ascii=False, indent=2))
+        return 0 if rres["passed"] else 1
 
     if args.cmd == "eprj3":
         raw_args = list(args.script_args)

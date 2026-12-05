@@ -31,7 +31,7 @@ jobs:
         run: uv sync --extra dev
       - name: Ruff lint
         run: uv run ruff check src tests
-      - name: Full pytest suite (eprj3 + PCB Red-Circle auditor + MCP + clean-room gate)
+      - name: Full pytest suite (v0.3.0 physics, BOM, iBOM, 10-gate PCB, PR diff, lib-build, MCP & clean-room)
         run: uv run pytest -v
 
   handoff-c-compile-and-eprj3-gates:
@@ -49,12 +49,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
           uv sync --extra dev
-      - name: Build .eprj3 fixture, run PCB Red-Circle audit, and compile C11 handoff header
+      - name: Build .eprj3 fixture, run PCB Red-Circle audit, iBOM, Physics, BOM optimizer & C11 handoff
         run: |
           uv run agent-eda eprj3 build -- --design vendor/easyeda-eprj3/test/fixtures/ai-resistor-link.json --dir /tmp/demo_eprj3
           uv run agent-eda pcb-audit --path /tmp/demo_eprj3 --include-eprj3-drc --svg /tmp/demo_audit.svg
+          uv run agent-eda ibom --path /tmp/demo_eprj3 --out /tmp/demo_ibom.html
+          uv run agent-eda diff --old /tmp/demo_eprj3 --new /tmp/demo_eprj3 --svg /tmp/demo_diff.svg
           uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
           uv run agent-eda spec-check examples/stm32f407-industrial-4g/design-spec.md --json
           uv run agent-eda audit --enet examples/stm32f407-industrial-4g/sample_clean.enet --spec examples/stm32f407-industrial-4g/design-spec.md --json
+          uv run agent-eda physics --enet examples/stm32f407-industrial-4g/sample_clean.enet --json
+          uv run agent-eda bom-optimize --enet examples/stm32f407-industrial-4g/sample_clean.enet --json
           uv run agent-eda handoff --enet examples/stm32f407-industrial-4g/sample_clean.enet --out-dir /tmp/eda_handoff --project stm32f407_ctrl --json
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c /tmp/eda_handoff/board_pins.h
