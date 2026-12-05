@@ -1,4 +1,4 @@
-"""Comprehensive test suite & clean-room hygiene gate for `agent-eda-flow`."""
+"""Comprehensive test suite & clean-room hygiene gate for `agent-eda-flow` v0.2.0."""
 
 from __future__ import annotations
 
@@ -16,8 +16,20 @@ from agent_eda_flow.audit import LCSC_RE, audit_enet_data
 from agent_eda_flow.blocks import get_block, instantiate_block, list_blocks
 from agent_eda_flow.cli import main as cli_main
 from agent_eda_flow.env_paths import assert_not_inside_obsidian_vault
+from agent_eda_flow.eprj3_bridge import block_to_eprj3_fragment, get_vendor_eprj3_root
+from agent_eda_flow.eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    PcbRegion,
+    PcbSilkText,
+    PcbTrack,
+    PcbVia,
+    extract_enet_from_project,
+)
 from agent_eda_flow.handoff import generate_handoff_bundle
 from agent_eda_flow.mcp_server import dispatch_tool, run_mcp_stdio
+from agent_eda_flow.pcb_audit import audit_pcb_geometry, render_pcb_audit_svg
 from agent_eda_flow.sch_kit import (
     build_4pin_crystal_plan,
     check_boxes_against_frames,
@@ -39,7 +51,7 @@ BANNED_CLEANROOM_PATTERNS = re.compile(
 
 
 def test_cleanroom_hygiene_zero_employer_leaks():
-    """Ensure the public repository contains zero employer/internal identifiers."""
+    """Ensure the public repository (including vendored files) contains zero employer identifiers."""
     checked = 0
     for p in REPO_ROOT.rglob("*"):
         if not p.is_file():
@@ -53,7 +65,7 @@ def test_cleanroom_hygiene_zero_employer_leaks():
             m = BANNED_CLEANROOM_PATTERNS.search(txt)
             assert m is None, f"Clean-room leak '{m.group(0)}' found in {p.relative_to(REPO_ROOT)}"
             checked += 1
-    assert checked >= 12
+    assert checked >= 50
 
 
 def test_vault_isolation_and_spec_freeze_gate():
@@ -103,7 +115,7 @@ def test_geometry_crystal_and_bento_overflow():
     assert compute_pin_gap_bridges({"1": (100, 220)}, {"1": (100, 215)}) == [[100, 215, 100, 220]]
 
 
-def test_13_industrial_blocks_and_multi_instance_isolation():
+def test_13_industrial_blocks_and_eprj3_fragment_export():
     blocks = list_blocks()
     assert len(blocks) == 13
     for bmeta in blocks:
@@ -119,6 +131,11 @@ def test_13_industrial_blocks_and_multi_instance_isolation():
     i0 = {n for p in ch0["parts"] for n in p["pins"].values() if n.startswith("_")}
     i1 = {n for p in ch1["parts"] for n in p["pins"].values() if n.startswith("_")}
     assert i0.isdisjoint(i1)
+
+    frag = block_to_eprj3_fragment("ind.io.do_24v_highside_pmos", instance_idx=0)
+    assert frag["schema"] == "agent-eda-flow/eprj3-block-fragment/v1"
+    assert len(frag["parts"]) == len(ch0["parts"])
+    assert "GND" in frag["powers"]
 
 
 def test_audit_gates_and_fault_injections():
@@ -139,6 +156,124 @@ def test_audit_gates_and_fault_injections():
     assert any(e["gate"] == "G4_UNTERMINATED_OPAMP" for e in audit_enet_data(bad_op)["errors"])
 
 
+def test_eprj3_build_parse_and_pcb_audit_roundtrip():
+    fixture = get_vendor_eprj3_root() / "test" / "fixtures" / "ai-resistor-link.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        proj_dir = Path(tmp) / "res_link"
+        rc = cli_main(["eprj3", "build", "--", "--design", str(fixture), "--dir", str(proj_dir)])
+        assert rc == 0
+        assert (proj_dir / "ai-resistor-link.eprj3").is_file()
+
+        svg_out = Path(tmp) / "audit_map.svg"
+        rc_aud = cli_main(
+            ["pcb-audit", "--path", str(proj_dir), "--include-eprj3-drc", "--svg", str(svg_out), "--json"]
+        )
+        assert rc_aud == 0
+        assert svg_out.is_file()
+        assert "<svg" in svg_out.read_text(encoding="utf-8")
+
+        enet = extract_enet_from_project(proj_dir)
+        assert len(enet["components"]) == 2
+
+
+def test_pcb_deep_auditor_8_gates_and_red_circle_svg():
+    pcb = ParsedPcb(
+        title="FaultyIndustrialBoard",
+        uuid="deadbeef12345678",
+        board_bbox=(0.0, 0.0, 3000.0, 2000.0),
+        board_outline=[(0.0, 0.0), (3000.0, 0.0), (3000.0, 2000.0), (0.0, 2000.0)],
+        cutouts=[],
+        layers={1: {}, 2: {}, 15: {}, 16: {}},
+        nets={"GND", "VDD3V3", "AC_220V_L", "MCU_VCAP1", "ANT_MAIN", "USB_DP", "USB_DM"},
+        components={
+            "U1": PcbComponent(
+                comp_id="u1",
+                designator="U1",
+                layer_id=1,
+                x=1000.0,
+                y=1000.0,
+                angle=0.0,
+                pads=[
+                    PcbPad("1", "e1", "MCU_VCAP1", 1, 1000.0, 1000.0, 20.0, 20.0),
+                    PcbPad("EP", "e9", "GND", 1, 1050.0, 1050.0, 100.0, 100.0),
+                ],
+                bbox=(900.0, 900.0, 1150.0, 1150.0),
+            ),
+            "C1": PcbComponent(
+                comp_id="c1",
+                designator="C1",
+                layer_id=1,
+                x=1800.0,
+                y=1000.0,
+                angle=0.0,
+                pads=[
+                    PcbPad("1", "e1", "MCU_VCAP1", 1, 1780.0, 1000.0, 30.0, 30.0),
+                    PcbPad("2", "e2", "GND", 1, 1820.0, 1000.0, 30.0, 30.0),
+                ],
+                bbox=(1760.0, 980.0, 1840.0, 1020.0),
+            ),
+            "X1": PcbComponent(
+                comp_id="x1",
+                designator="X1",
+                layer_id=1,
+                x=600.0,
+                y=600.0,
+                angle=0.0,
+                pads=[PcbPad("1", "e1", "GND", 1, 600.0, 600.0, 30.0, 30.0)],
+                bbox=(560.0, 560.0, 640.0, 640.0),
+            ),
+            "CN1": PcbComponent(
+                comp_id="cn1",
+                designator="CN1",
+                layer_id=1,
+                x=200.0,
+                y=200.0,
+                angle=0.0,
+                pads=[
+                    PcbPad("1", "e1", "AC_220V_L", 12, 200.0, 200.0, 60.0, 60.0, hole_d=35.0),
+                    PcbPad("2", "e2", "GND", 12, 280.0, 200.0, 60.0, 60.0, hole_d=35.0),
+                ],
+                bbox=(150.0, 150.0, 330.0, 250.0),
+            ),
+        },
+        tracks=[
+            PcbTrack("t_in", "VDD3V3", 15, 500.0, 500.0, 700.0, 500.0, 10.0),
+            PcbTrack("t_rf", "ANT_MAIN", 1, 2000.0, 1500.0, 2300.0, 1500.0, 24.0),
+            PcbTrack("t_dp", "USB_DP", 1, 1200.0, 1200.0, 1500.0, 1200.0, 8.0),
+            PcbTrack("t_dm", "USB_DM", 1, 1200.0, 1220.0, 1350.0, 1220.0, 8.0),
+        ],
+        vias=[
+            PcbVia("v_micro", "GND", 1838.0, 1000.0, 8.0, 18.0),
+        ],
+        regions=[
+            PcbRegion("r_l2_cut", 15, ["COPPER", "PLANE"], (550.0, 550.0, 650.0, 650.0), [(550.0, 550.0), (650.0, 650.0)]),
+        ],
+        pours=[],
+        poured_count=0,
+        silk_texts=[
+            PcbSilkText("s_bot", 4, 400.0, 400.0, "REV_BACKWARDS", 40.0, 0.0, mirror=False),
+        ],
+    )
+
+    rep = audit_pcb_geometry(pcb)
+    assert rep["passed"] is False
+    gates = {f["gate"] for f in rep["findings"]}
+    assert "P1_HV_CREEPAGE" in gates
+    assert "P2_INNER_PLANE_SIGNAL" in gates
+    assert "P2_L2_GND_SHIELD_CUT" in gates
+    assert "P3_JLCPCB_PAID_MICROVIA" in gates
+    assert "P4_SMD_TOMBSTONE_DAM" in gates
+    assert "P5_CRITICAL_CAP_DISTANCE" in gates
+    assert "P6_RF_IMPEDANCE_WIDTH" in gates
+    assert "P6_DIFF_PAIR_SKEW" in gates
+    assert "P7_BOTTOM_SILK_UNMIRRORED" in gates
+    assert "P8_MISSING_EP_THERMAL_VIAS" in gates
+
+    svg = render_pcb_audit_svg(pcb, rep)
+    assert "P1_HV_CREEPAGE" in svg
+    assert "ACTION REQUIRED" in svg
+
+
 def test_cli_and_mcp_stdio_roundtrip():
     enet_path = str(EXAMPLE_DIR / "sample_clean.enet")
     spec_path = str(EXAMPLE_DIR / "design-spec.md")
@@ -153,7 +288,6 @@ def test_cli_and_mcp_stdio_roundtrip():
     bundle = generate_handoff_bundle(json.loads(Path(enet_path).read_text(encoding="utf-8")))
     assert "BOARD_UART1_TX_PORT_NAME" in bundle["board_pins_h"]
 
-    # Test MCP stdio server initialize + tools/list + tools/call
     reqs = "\n".join(
         [
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -163,7 +297,7 @@ def test_cli_and_mcp_stdio_roundtrip():
                     "jsonrpc": "2.0",
                     "id": 3,
                     "method": "tools/call",
-                    "params": {"name": "eda_blocks_list", "arguments": {"category": "power"}},
+                    "params": {"name": "eda_block_to_eprj3", "arguments": {"block_id": "ind.power.ldo_5v_3v3_cmos"}},
                 }
             ),
         ]
@@ -173,5 +307,5 @@ def test_cli_and_mcp_stdio_roundtrip():
         assert run_mcp_stdio() == 0
     lines = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
     assert len(lines) == 3
-    assert len(lines[1]["result"]["tools"]) == 8
+    assert len(lines[1]["result"]["tools"]) == 11
     assert len(dispatch_tool("eda_blocks_list", {"category": "power"})) == 4

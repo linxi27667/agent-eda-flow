@@ -1,38 +1,37 @@
 [
   {
+    "name": "easyeda-eprj3-skill",
+    "url": "https://github.com/easyeda/easyeda-eprj3-skill.git",
+    "version": "2.2.11",
+    "commit": "acb1ed3",
+    "license": "MIT",
+    "vendored_path": "vendor/easyeda-eprj3",
+    "role": "Primary .eprj3 folder-project engine, V4.1.94+ headless client CLI bridge (eda.js), and 5-gate offline validator (validate/erc/lint-layout/drc/intent)"
+  },
+  {
+    "name": "easyeda-format-skill",
+    "url": "https://github.com/easyeda/easyeda-format-skill.git",
+    "commit": "16c7603",
+    "license": "MIT",
+    "vendored_path": "vendor/easyeda-format",
+    "role": "Official EasyEDA Pro V4 record JSON Schemas and primitive format validator"
+  },
+  {
     "name": "easyeda-agent",
     "url": "https://github.com/zhoushoujianwork/easyeda-agent.git",
     "commit": "7cde1ae1769d3e8c50fd9ada43f9bcc166d69d70",
-    "role": "Community CLI, daemon, and EDA Agent Connector"
+    "role": "Optional legacy browser/connector CLI daemon"
   },
   {
     "name": "easyeda-api-skill",
     "url": "https://github.com/easyeda/easyeda-api-skill.git",
-    "commit": "d5a0b1c68304ec60fc9387570ffb912764f937b1",
+    "commit": "3615884",
     "role": "Official API references and local Bridge runtime"
   },
   {
     "name": "eext-run-api-gateway",
     "url": "https://github.com/easyeda/eext-run-api-gateway.git",
     "commit": "e55348027d1008a3d448b8b228fbca7b82dc8381",
-    "role": "Official EDA API gateway extension"
-  },
-  {
-    "name": "eext-ai-device-standardization",
-    "url": "https://github.com/easyeda/eext-ai-device-standardization.git",
-    "commit": "89abac48075bd4e0ebc2a30bee55939251f8660f",
-    "role": "Optional reference implementation for device standardization"
-  },
-  {
-    "name": "easyeda-eprj3-skill",
-    "url": "https://github.com/easyeda/easyeda-eprj3-skill.git",
-    "commit": "40c94e129df18e94232f8c94260134bfcac6cabf",
-    "role": "Offline project format skill and supporting references"
-  },
-  {
-    "name": "easyeda-pro-format-skill",
-    "url": "https://github.com/easyeda/easyeda-pro-format-skill.git",
-    "commit": "9e42727cc4cf13a8e442140e8e7794ae94d5f41b",
-    "role": "EasyEDA Pro native format documentation and schemas"
+    "role": "Official EDA API gateway extension (used by legacy_bridge/*)"
   }
 ]

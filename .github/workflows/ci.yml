@@ -10,7 +10,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  python-lint-and-test:
+  python-and-node-suite:
     strategy:
       fail-fast: false
       matrix:
@@ -18,20 +18,29 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Install dev dependencies
+      - name: Run vendored official easyeda-eprj3 v2.2.11 test suite
+        working-directory: vendor/easyeda-eprj3
+        run: npm test
+      - name: Install Python dev dependencies
         run: uv sync --extra dev
       - name: Ruff lint
         run: uv run ruff check src tests
-      - name: Full pytest suite
+      - name: Full pytest suite (eprj3 + PCB Red-Circle auditor + MCP + clean-room gate)
         run: uv run pytest -v
 
-  handoff-c-compile-and-gates:
+  handoff-c-compile-and-eprj3-gates:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
@@ -40,9 +49,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
           uv sync --extra dev
-      - name: Run CLI gates, block instantiation & C11 header syntax verification
+      - name: Build .eprj3 fixture, run PCB Red-Circle audit, and compile C11 handoff header
         run: |
-          uv run agent-eda blocks list --json
+          uv run agent-eda eprj3 build -- --design vendor/easyeda-eprj3/test/fixtures/ai-resistor-link.json --dir /tmp/demo_eprj3
+          uv run agent-eda pcb-audit --path /tmp/demo_eprj3 --include-eprj3-drc --svg /tmp/demo_audit.svg
+          uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
           uv run agent-eda spec-check examples/stm32f407-industrial-4g/design-spec.md --json
           uv run agent-eda audit --enet examples/stm32f407-industrial-4g/sample_clean.enet --spec examples/stm32f407-industrial-4g/design-spec.md --json
           uv run agent-eda handoff --enet examples/stm32f407-industrial-4g/sample_clean.enet --out-dir /tmp/eda_handoff --project stm32f407_ctrl --json

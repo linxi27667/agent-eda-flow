@@ -1,3 +1,3 @@
-"""agent-eda-flow: AI-native EasyEDA Pro schematic, EMC circuit blocks & PCB/MCU handoff engine."""
+"""agent-eda-flow: AI-native EasyEDA Pro `.eprj3`-first schematic, EMC circuit blocks & PCB audit engine."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

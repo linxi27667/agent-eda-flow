@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow`."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.2.0 (11 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -11,13 +11,21 @@ from . import __version__
 from .audit import audit_enet_data
 from .blocks import get_block, instantiate_block, list_blocks
 from .env_paths import detect_host_env
+from .eprj3_bridge import (
+    block_to_eprj3_fragment,
+    get_vendor_eprj3_root,
+    get_vendor_format_root,
+    run_full_eprj3_gates,
+)
+from .eprj3_parser import extract_enet_from_project
 from .handoff import write_handoff_files
+from .pcb_audit import audit_pcb_file
 from .spec_gate import init_task_workspace, validate_design_spec
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "eda_detect_env",
-        "description": "Detect local EasyEDA Pro CLI binary, browser bridge CLI, and safe external workspace root.",
+        "description": "Detect local EasyEDA Pro CLI, vendored eprj3 v2.2.11 engine, and safe external workspace root.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -73,24 +81,59 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "eda_audit_netlist",
-        "description": "Run deterministic electrical, surge-derating, single-pin, stealth-short & BOM LCSC gates on .enet.",
+        "name": "eda_block_to_eprj3",
+        "description": "Export a verified industrial circuit block as an EasyEDA Pro .eprj3 design.json parts/nets fragment.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "enet_path": {"type": "string"},
+                "block_id": {"type": "string"},
+                "instance": {"type": "integer"},
+                "port_bindings": {"type": "object"},
+            },
+            "required": ["block_id"],
+        },
+    },
+    {
+        "name": "eda_audit_netlist",
+        "description": "Run deterministic electrical, surge-derating, single-pin, stealth-short & BOM LCSC gates on .eprj3, .epro2, or .enet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enet_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
                 "spec_path": {"type": "string"},
             },
             "required": ["enet_path"],
         },
     },
     {
-        "name": "eda_export_handoff",
-        "description": "Export agent-mcu-flow hardware_spec.json, board_pins.h & 4-layer pcb_constraints.json from .enet.",
+        "name": "eda_pcb_audit",
+        "description": "Human-Draws, Agent-Audits: deep 4-layer EMC, 220VAC creepage, JLCPCB free-via & SMT tombstone audit on .eprj3 / .epro2 + Red-Circle SVG output.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "enet_path": {"type": "string"},
+                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epcb2 file, or .epro2 archive"},
+                "pcb_title": {"type": "string"},
+                "svg_out": {"type": "string", "description": "Optional output path for numbered Red-Circle annotated SVG"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_eprj3_gates",
+        "description": "Run the 4 official easyeda-eprj3 v2.2.11 offline gates (validate, erc, lint-layout, drc) on an .eprj3 project folder.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"eprj3_dir": {"type": "string"}},
+            "required": ["eprj3_dir"],
+        },
+    },
+    {
+        "name": "eda_export_handoff",
+        "description": "Export agent-mcu-flow hardware_spec.json, board_pins.h & 4-layer pcb_constraints.json directly from .eprj3, .epro2, or .enet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enet_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
                 "out_dir": {"type": "string"},
                 "project": {"type": "string"},
             },
@@ -98,6 +141,13 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def _load_any_netlist(path_str: str) -> dict[str, Any]:
+    p = Path(path_str)
+    if p.is_dir() or p.suffix.lower() in {".eprj3", ".epro2", ".epcb2", ".esch2", ".epru"}:
+        return extract_enet_from_project(p)
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
@@ -108,6 +158,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             "easyeda_bin": str(env.easyeda_bin),
             "easyeda_exists": env.easyeda_bin.exists(),
             "abb_cli": str(env.abb_cli) if env.abb_cli else None,
+            "vendor_eprj3_root": str(get_vendor_eprj3_root()),
+            "vendor_format_root": str(get_vendor_format_root()),
             "work_root": str(env.work_root),
         }
     if name == "eda_init_workspace":
@@ -121,14 +173,21 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return get_block(args["block_id"])
     if name == "eda_block_instantiate":
         return instantiate_block(args["block_id"], int(args.get("instance", 0)), args.get("port_bindings"))
+    if name == "eda_block_to_eprj3":
+        return block_to_eprj3_fragment(args["block_id"], int(args.get("instance", 0)), args.get("port_bindings"))
     if name == "eda_audit_netlist":
-        enet = json.loads(Path(args["enet_path"]).read_text(encoding="utf-8"))
+        enet = _load_any_netlist(args["enet_path"])
         nl_res = audit_enet_data(enet)
         spec_res = validate_design_spec(Path(args["spec_path"])) if args.get("spec_path") else None
         passed = nl_res["passed"] and (spec_res["passed"] if spec_res else True)
         return {"passed": passed, "spec_gate": spec_res, "netlist_gate": nl_res}
+    if name == "eda_pcb_audit":
+        svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
+        return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p)
+    if name == "eda_eprj3_gates":
+        return run_full_eprj3_gates(Path(args["eprj3_dir"]))
     if name == "eda_export_handoff":
-        enet = json.loads(Path(args["enet_path"]).read_text(encoding="utf-8"))
+        enet = _load_any_netlist(args["enet_path"])
         return write_handoff_files(enet, Path(args["out_dir"]), args.get("project", "board_ctrl"))
     raise ValueError(f"Unknown MCP tool: {name}")
 

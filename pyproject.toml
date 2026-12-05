@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "0.1.0"
-description = "AI-native EasyEDA Pro schematic & 4-layer industrial PCB workflow engine: 5-table datasheet freeze gate, 13 verified EMC industrial circuit blocks, deterministic netlist stealth-short/derating auditor, schematic-to-firmware/PCB handoff exporter (compatible with agent-mcu-flow), and zero-dep stdio MCP server."
+version = "0.2.0"
+description = "AI-native EasyEDA Pro (.eprj3-first) schematic, 13 EMC circuit blocks, industrial 4-layer PCB red-circle auditor & MCU handoff engine (MCP + CLI)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

@@ -1,0 +1,823 @@
+"""Pure-Python EasyEDA Pro V4 Container Parser for `.eprj3` folders and `.epro2` archives.
+
+Implements EasyEDA Pro's eventual-consistency log replay (`(doc_uuid, id)` -> max `ticket` wins,
+empty body after `||` = tombstone deletion, `DELETE_DOC.isDelete == true` = deleted document)
+and extracts both:
+  1. `ParsedPcb`: exact mil-space board outline, layers, components, transformed pads, tracks,
+     vias, keepout regions, board cutouts, copper pours, and silkscreen strings;
+  2. `extract_enet_from_project`: an `.enet`-compatible component/pin/net dictionary directly
+     from `.eprj3` or `.epro2` without opening a browser or exporting manually.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class RawDoc:
+    doc_type: str
+    uuid: str
+    client: str
+    records: dict[str, tuple[int, str, dict[str, Any]]] = field(default_factory=dict)
+    deleted: bool = False
+
+
+@dataclass
+class PcbPad:
+    num: str
+    elem_id: str
+    net: str
+    layer_id: int
+    x: float
+    y: float
+    width: float
+    height: float
+    hole_d: float = 0.0
+
+
+@dataclass
+class PcbComponent:
+    comp_id: str
+    designator: str
+    layer_id: int
+    x: float
+    y: float
+    angle: float
+    footprint_name: str = ""
+    mpn: str = ""
+    lcsc: str = ""
+    value: str = ""
+    add_into_bom: bool = True
+    pads: list[PcbPad] = field(default_factory=list)
+    bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+
+@dataclass
+class PcbTrack:
+    track_id: str
+    net: str
+    layer_id: int
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    width: float
+
+
+@dataclass
+class PcbVia:
+    via_id: str
+    net: str
+    x: float
+    y: float
+    hole_d: float
+    via_d: float
+
+
+@dataclass
+class PcbRegion:
+    region_id: str
+    layer_id: int
+    prohibit_types: list[str]
+    bbox: tuple[float, float, float, float]
+    polygon: list[tuple[float, float]]
+
+
+@dataclass
+class PcbPour:
+    pour_id: str
+    net: str
+    layer_id: int
+    name: str
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass
+class PcbSilkText:
+    text_id: str
+    layer_id: int
+    x: float
+    y: float
+    text: str
+    font_size: float
+    angle: float
+    mirror: bool
+
+
+@dataclass
+class ParsedPcb:
+    title: str
+    uuid: str
+    board_bbox: tuple[float, float, float, float]
+    board_outline: list[tuple[float, float]]
+    cutouts: list[tuple[float, float, float, float]]
+    layers: dict[int, dict[str, Any]]
+    nets: set[str]
+    components: dict[str, PcbComponent]
+    tracks: list[PcbTrack]
+    vias: list[PcbVia]
+    regions: list[PcbRegion]
+    pours: list[PcbPour]
+    poured_count: int
+    silk_texts: list[PcbSilkText]
+
+
+def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
+    """Decode EasyEDA Pro path arrays (`['R',x,y,w,h,...]`, `['CIRCLE',cx,cy,r]`, `[x0,y0,'L',...]`)."""
+    if not isinstance(path_obj, list) or not path_obj:
+        return []
+    if isinstance(path_obj[0], list):
+        pts: list[tuple[float, float]] = []
+        for sub in path_obj:
+            pts.extend(parse_path_points(sub))
+        return pts
+
+    tag = path_obj[0]
+    if tag == "R" and len(path_obj) >= 5:
+        # EasyEDA Pro PCB rect anchor: (x, y) is min-x / max-y corner, h extends toward -y
+        rx, ry, rw, rh = float(path_obj[1]), float(path_obj[2]), float(path_obj[3]), float(path_obj[4])
+        return [(rx, ry - rh), (rx + rw, ry - rh), (rx + rw, ry), (rx, ry)]
+    if tag == "CIRCLE" and len(path_obj) >= 4:
+        cx, cy, r = float(path_obj[1]), float(path_obj[2]), abs(float(path_obj[3]))
+        return [
+            (cx + r * math.cos(2 * math.pi * k / 16), cy + r * math.sin(2 * math.pi * k / 16))
+            for k in range(16)
+        ]
+
+    out: list[tuple[float, float]] = []
+    i = 0
+    n = len(path_obj)
+    while i < n:
+        tok = path_obj[i]
+        if isinstance(tok, str):
+            if tok == "ARC":
+                # ["ARC", angleDeg, endX, endY]
+                if i + 3 < n and isinstance(path_obj[i + 2], (int, float)) and isinstance(path_obj[i + 3], (int, float)):
+                    out.append((float(path_obj[i + 2]), float(path_obj[i + 3])))
+                    i += 4
+                    continue
+                i += 2
+                continue
+            if tok == "C":
+                # Cubic bezier: c1x,c1y, c2x,c2y, ex,ey
+                if i + 6 < n and isinstance(path_obj[i + 5], (int, float)):
+                    out.append((float(path_obj[i + 5]), float(path_obj[i + 6])))
+                    i += 7
+                    continue
+            i += 1
+            continue
+        if isinstance(tok, (int, float)) and i + 1 < n and isinstance(path_obj[i + 1], (int, float)):
+            out.append((float(tok), float(path_obj[i + 1])))
+            i += 2
+        else:
+            i += 1
+    return out
+
+
+def points_bbox(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    if not pts:
+        return (0.0, 0.0, 0.0, 0.0)
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def parse_container_text(text: str, docs_by_key: dict[tuple[str, str], RawDoc] | None = None) -> list[RawDoc]:
+    """Replay a V4 container file (`.esch2`, `.epcb2`, `.ecfg`, or `.epru`) into final-state RawDocs."""
+    store = docs_by_key if docs_by_key is not None else {}
+    cur_doc: RawDoc | None = None
+
+    for raw_line in text.splitlines():
+        if "||" not in raw_line:
+            continue
+        head_str, rest = raw_line.split("||", 1)
+        body_str = rest[:-1] if rest.endswith("|") else rest
+        head_str = head_str.strip()
+        if not head_str:
+            continue
+        try:
+            head = json.loads(head_str)
+        except json.JSONDecodeError:
+            continue
+
+        rec_type = str(head.get("type") or "")
+        if rec_type == "DOCHEAD":
+            body = json.loads(body_str) if body_str.strip() else {}
+            dtype = str(body.get("docType") or "")
+            duuid = str(body.get("uuid") or "")
+            dclient = str(body.get("client") or "")
+            key = (dtype, duuid)
+            if key not in store:
+                store[key] = RawDoc(doc_type=dtype, uuid=duuid, client=dclient)
+            cur_doc = store[key]
+            continue
+
+        if cur_doc is None:
+            continue
+
+        rec_id = str(head.get("id") if head.get("id") is not None else rec_type)
+        ticket = int(head.get("ticket") or 0)
+
+        if rec_type == "DELETE_DOC":
+            if body_str.strip():
+                try:
+                    b = json.loads(body_str)
+                    cur_doc.deleted = bool(b.get("isDelete", False))
+                except json.JSONDecodeError:
+                    pass
+            continue
+
+        prev = cur_doc.records.get(rec_id)
+        if prev is not None and prev[0] > ticket:
+            continue
+
+        if not body_str.strip():
+            # Empty body after `||` is a tombstone deletion in EasyEDA V4 consistency log
+            cur_doc.records.pop(rec_id, None)
+            continue
+
+        try:
+            body_obj = json.loads(body_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(body_obj, dict):
+            cur_doc.records[rec_id] = (ticket, rec_type, body_obj)
+
+    return [d for d in store.values() if not d.deleted]
+
+
+def load_project_docs(project_path: Path) -> list[RawDoc]:
+    """Load all non-deleted V4 documents from an `.eprj3` directory/file, `.epcb2`/`.esch2`, or `.epro2` zip."""
+    p = project_path.resolve()
+    docs_map: dict[tuple[str, str], RawDoc] = {}
+
+    if p.is_file() and p.suffix.lower() == ".epro2":
+        with zipfile.ZipFile(p, "r") as zf:
+            for name in zf.namelist():
+                if name.lower().endswith((".epru", ".esch2", ".epcb2", ".ecfg")):
+                    txt = zf.read(name).decode("utf-8", errors="replace")
+                    parse_container_text(txt, docs_map)
+        return [d for d in docs_map.values() if not d.deleted]
+
+    if p.is_file() and p.suffix.lower() == ".eprj3":
+        p = p.parent
+
+    if p.is_file() and p.suffix.lower() in {".epcb2", ".esch2", ".epru"}:
+        parse_container_text(p.read_text(encoding="utf-8", errors="replace"), docs_map)
+        return [d for d in docs_map.values() if not d.deleted]
+
+    if p.is_dir():
+        for sub in sorted(p.rglob("*")):
+            if sub.is_file() and sub.suffix.lower() in {".esch2", ".epcb2", ".ecfg", ".epru"}:
+                if ".tmp" in sub.parts:
+                    continue
+                parse_container_text(sub.read_text(encoding="utf-8", errors="replace"), docs_map)
+        return [d for d in docs_map.values() if not d.deleted]
+
+    raise FileNotFoundError(f"Unsupported or missing EasyEDA project path: {project_path}")
+
+
+def _build_device_lookup(docs: list[RawDoc]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for d in docs:
+        if d.doc_type != "DEVICE":
+            continue
+        meta = d.records.get("META")
+        if not meta:
+            continue
+        body = meta[2]
+        attrs = dict(body.get("attributes") or {})
+        attrs.setdefault("_title", str(body.get("title") or ""))
+        out[d.uuid] = {str(k): str(v) if v is not None else "" for k, v in attrs.items()}
+    return out
+
+
+def _build_symbol_pins(docs: list[RawDoc]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Map `symbol_uuid -> {pin_num -> {'name': pin_name, 'x': dotX, 'y': dotY}}`."""
+    sym_map: dict[str, dict[str, dict[str, Any]]] = {}
+    for d in docs:
+        if d.doc_type != "SYMBOL":
+            continue
+        pin_elems: dict[str, dict[str, Any]] = {}
+        pin_attrs: dict[str, dict[str, str]] = {}
+        for rid, (_t, rtype, body) in d.records.items():
+            if rtype == "PIN":
+                pin_elems[rid] = body
+            elif rtype == "ATTR":
+                pid = str(body.get("parentId") or "")
+                k = str(body.get("key") or "")
+                v = str(body.get("value") or "")
+                if pid and k:
+                    pin_attrs.setdefault(pid, {})[k] = v
+        by_num: dict[str, dict[str, Any]] = {}
+        for eid, pbody in pin_elems.items():
+            pa = pin_attrs.get(eid, {})
+            pnum = pa.get("Pin Number") or str(pbody.get("num") or "")
+            pname = pa.get("Pin Name") or pnum
+            if pnum:
+                by_num[pnum] = {
+                    "name": pname,
+                    "x": float(pbody.get("dotX") or 0.0),
+                    "y": float(pbody.get("dotY") or 0.0),
+                    "rotation": float(pbody.get("rotation") or 0.0),
+                    "length": float(pbody.get("length") or 0.0),
+                }
+        sym_map[d.uuid] = by_num
+    return sym_map
+
+
+def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
+    fp_map: dict[str, dict[str, Any]] = {}
+    for d in docs:
+        if d.doc_type != "FOOTPRINT":
+            continue
+        title = ""
+        pads: list[dict[str, Any]] = []
+        outline_pts: list[tuple[float, float]] = []
+        for rid, (_t, rtype, body) in d.records.items():
+            if rtype == "META":
+                title = str(body.get("title") or "")
+            elif rtype == "PAD":
+                dp = body.get("defaultPad") or {}
+                hole = body.get("hole") or {}
+                pads.append(
+                    {
+                        "elem_id": rid,
+                        "num": str(body.get("num") or ""),
+                        "layer_id": int(body.get("layerId") or 1),
+                        "cx": float(body.get("centerX") or 0.0),
+                        "cy": float(body.get("centerY") or 0.0),
+                        "w": float(dp.get("width") or 20.0),
+                        "h": float(dp.get("height") or 20.0),
+                        "pad_angle": float(body.get("padAngle") or 0.0),
+                        "hole_d": float(hole.get("width") or 0.0) if isinstance(hole, dict) else 0.0,
+                    }
+                )
+            elif rtype == "POLY" and int(body.get("layerId") or 0) in {3, 48}:
+                outline_pts.extend(parse_path_points(body.get("path")))
+        fp_map[d.uuid] = {"title": title, "pads": pads, "outline_pts": outline_pts}
+    return fp_map
+
+
+def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> ParsedPcb:
+    """Reconstruct the active `ParsedPcb` geometry from loaded V4 documents."""
+    pcb_docs = [d for d in docs if d.doc_type == "PCB"]
+    if not pcb_docs:
+        raise ValueError("No active PCB document found in project")
+
+    selected: RawDoc | None = None
+    if pcb_title:
+        for d in pcb_docs:
+            meta = d.records.get("META")
+            if meta and str(meta[2].get("title") or "") == pcb_title:
+                selected = d
+                break
+        if selected is None:
+            raise ValueError(f"PCB document '{pcb_title}' not found")
+    else:
+        # Pick the richest active PCB doc (most COMPONENT + LINE records)
+        selected = max(
+            pcb_docs,
+            key=lambda d: sum(1 for _t, rt, _b in d.records.values() if rt in {"COMPONENT", "LINE", "VIA"}),
+        )
+
+    dev_lookup = _build_device_lookup(docs)
+    fp_lookup = _build_footprint_lookup(docs)
+
+    title = selected.uuid
+    layers: dict[int, dict[str, Any]] = {}
+    nets: set[str] = set()
+    outline_pts: list[tuple[float, float]] = []
+    cutouts: list[tuple[float, float, float, float]] = []
+    comp_raw: dict[str, dict[str, Any]] = {}
+    comp_attrs: dict[str, dict[str, str]] = {}
+    pad_nets: dict[tuple[str, str], str] = {}
+    pad_nets_by_elem: dict[tuple[str, str], str] = {}
+    tracks: list[PcbTrack] = []
+    vias: list[PcbVia] = []
+    regions: list[PcbRegion] = []
+    pours: list[PcbPour] = []
+    poured_count = 0
+    silk_texts: list[PcbSilkText] = []
+
+    for rid, (_t, rtype, body) in selected.records.items():
+        if rtype == "META":
+            title = str(body.get("title") or selected.uuid)
+        elif rtype == "LAYER":
+            lid = int(body.get("layerId") or 0)
+            if body.get("use", True):
+                layers[lid] = body
+        elif rtype == "NET":
+            try:
+                parsed_id = json.loads(rid)
+                if isinstance(parsed_id, list) and len(parsed_id) >= 2 and parsed_id[1]:
+                    nets.add(str(parsed_id[1]))
+            except json.JSONDecodeError:
+                pass
+        elif rtype == "POLY":
+            lid = int(body.get("layerId") or 0)
+            ptype = str(body.get("polyType") or "")
+            pts = parse_path_points(body.get("path"))
+            if lid == 11 or ptype in {"BOARD_OUTLINE", "BOARD_CUTOUT"}:
+                if ptype == "BOARD_CUTOUT" or (outline_pts and ptype != "BOARD_OUTLINE"):
+                    if pts:
+                        cutouts.append(points_bbox(pts))
+                else:
+                    outline_pts.extend(pts)
+        elif rtype == "COMPONENT":
+            comp_raw[rid] = body
+        elif rtype == "ATTR":
+            pid = str(body.get("parentId") or "")
+            k = str(body.get("key") or "")
+            v = body.get("value")
+            if pid and k:
+                comp_attrs.setdefault(pid, {})[k] = "" if v is None else str(v)
+        elif rtype == "PAD_NET":
+            pnet = str(body.get("padNet") or "")
+            if pnet:
+                nets.add(pnet)
+            try:
+                arr = json.loads(rid)
+                if isinstance(arr, list) and len(arr) >= 4:
+                    cid_s, pnum_s, pelem_s = str(arr[1]), str(arr[2]), str(arr[3])
+                    pad_nets[(cid_s, pnum_s)] = pnet
+                    pad_nets_by_elem[(cid_s, pelem_s)] = pnet
+            except json.JSONDecodeError:
+                pass
+        elif rtype == "LINE":
+            net = str(body.get("netName") or "")
+            if net:
+                nets.add(net)
+            tracks.append(
+                PcbTrack(
+                    track_id=rid,
+                    net=net,
+                    layer_id=int(body.get("layerId") or 1),
+                    x1=float(body.get("startX") or 0.0),
+                    y1=float(body.get("startY") or 0.0),
+                    x2=float(body.get("endX") or 0.0),
+                    y2=float(body.get("endY") or 0.0),
+                    width=float(body.get("width") or 0.0),
+                )
+            )
+        elif rtype == "VIA":
+            net = str(body.get("netName") or "")
+            if net:
+                nets.add(net)
+            vias.append(
+                PcbVia(
+                    via_id=rid,
+                    net=net,
+                    x=float(body.get("centerX") or 0.0),
+                    y=float(body.get("centerY") or 0.0),
+                    hole_d=float(body.get("holeDiameter") or 0.0),
+                    via_d=float(body.get("viaDiameter") or 0.0),
+                )
+            )
+        elif rtype == "REGION":
+            pts = parse_path_points(body.get("path"))
+            raw_pt = body.get("prohibitType") or []
+            pt_list = [str(x) for x in raw_pt] if isinstance(raw_pt, list) else [str(raw_pt)]
+            regions.append(
+                PcbRegion(
+                    region_id=rid,
+                    layer_id=int(body.get("layerId") or 1),
+                    prohibit_types=pt_list,
+                    bbox=points_bbox(pts),
+                    polygon=pts,
+                )
+            )
+        elif rtype == "POUR":
+            pts = parse_path_points(body.get("path"))
+            net = str(body.get("netName") or "")
+            if net:
+                nets.add(net)
+            pours.append(
+                PcbPour(
+                    pour_id=rid,
+                    net=net,
+                    layer_id=int(body.get("layerId") or 1),
+                    name=str(body.get("name") or rid),
+                    bbox=points_bbox(pts),
+                )
+            )
+        elif rtype == "POURED":
+            poured_count += 1
+        elif rtype == "STRING":
+            silk_texts.append(
+                PcbSilkText(
+                    text_id=rid,
+                    layer_id=int(body.get("layerId") or 3),
+                    x=float(body.get("x") or 0.0),
+                    y=float(body.get("y") or 0.0),
+                    text=str(body.get("text") or ""),
+                    font_size=float(body.get("fontSize") or 40.0),
+                    angle=float(body.get("angle") or 0.0),
+                    mirror=bool(body.get("mirror", False)),
+                )
+            )
+
+    components: dict[str, PcbComponent] = {}
+    for cid, cbody in comp_raw.items():
+        ca = comp_attrs.get(cid, {})
+        des = ca.get("Designator", "").strip() or cid
+        fp_uuid = ca.get("Footprint", "")
+        dev_uuid = ca.get("Device", "")
+        dev_meta = dev_lookup.get(dev_uuid, {})
+        fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": [], "outline_pts": []})
+
+        cx = float(cbody.get("x") or 0.0)
+        cy = float(cbody.get("y") or 0.0)
+        cangle = float(cbody.get("angle") or 0.0)
+        clayer = int(cbody.get("layerId") or 1)
+        rad = math.radians(cangle)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+
+        transformed_pads: list[PcbPad] = []
+        extent_pts: list[tuple[float, float]] = []
+
+        for rp in fp_info["pads"]:
+            lx = -rp["cx"] if clayer == 2 else rp["cx"]
+            ly = rp["cy"]
+            wx = cx + lx * cos_a - ly * sin_a
+            wy = cy + lx * sin_a + ly * cos_a
+            plid = rp["layer_id"]
+            if clayer == 2 and plid == 1:
+                plid = 2
+            elif clayer == 2 and plid == 2:
+                plid = 1
+            pnet = pad_nets_by_elem.get((cid, rp["elem_id"]))
+            if pnet is None:
+                pnet = pad_nets.get((cid, rp["num"]), "")
+            total_rot = (cangle + rp["pad_angle"]) % 180.0
+            pw, ph = (rp["h"], rp["w"]) if 45.0 <= total_rot <= 135.0 else (rp["w"], rp["h"])
+            transformed_pads.append(
+                PcbPad(
+                    num=rp["num"],
+                    elem_id=rp["elem_id"],
+                    net=pnet,
+                    layer_id=plid,
+                    x=wx,
+                    y=wy,
+                    width=pw,
+                    height=ph,
+                    hole_d=rp["hole_d"],
+                )
+            )
+            extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])
+
+        for ox, oy in fp_info["outline_pts"]:
+            lx = -ox if clayer == 2 else ox
+            wx = cx + lx * cos_a - oy * sin_a
+            wy = cy + lx * sin_a + oy * cos_a
+            extent_pts.append((wx, wy))
+
+        if not extent_pts:
+            extent_pts = [(cx - 25.0, cy - 25.0), (cx + 25.0, cy + 25.0)]
+
+        mpn = ca.get("Manufacturer Part") or dev_meta.get("Manufacturer Part") or dev_meta.get("_title", "")
+        lcsc = ca.get("Supplier Part") or dev_meta.get("Supplier Part", "")
+        val = ca.get("Value") or ca.get("Name") or dev_meta.get("Value", "")
+        bom_raw = (ca.get("Add into BOM") or dev_meta.get("Add into BOM") or "yes").strip().lower()
+        add_bom = bom_raw not in {"no", "false", "0"}
+
+        components[des] = PcbComponent(
+            comp_id=cid,
+            designator=des,
+            layer_id=clayer,
+            x=cx,
+            y=cy,
+            angle=cangle,
+            footprint_name=fp_info["title"] or dev_meta.get("Footprint", ""),
+            mpn=mpn,
+            lcsc=lcsc,
+            value=val,
+            add_into_bom=add_bom,
+            pads=transformed_pads,
+            bbox=points_bbox(extent_pts),
+        )
+
+    b_bbox = points_bbox(outline_pts)
+    if b_bbox == (0.0, 0.0, 0.0, 0.0) and components:
+        all_c = [pt for c in components.values() for pt in ((c.bbox[0], c.bbox[1]), (c.bbox[2], c.bbox[3]))]
+        b_bbox = points_bbox(all_c)
+
+    return ParsedPcb(
+        title=title,
+        uuid=selected.uuid,
+        board_bbox=b_bbox,
+        board_outline=outline_pts,
+        cutouts=cutouts,
+        layers=layers,
+        nets=nets,
+        components=components,
+        tracks=tracks,
+        vias=vias,
+        regions=regions,
+        pours=pours,
+        poured_count=poured_count,
+        silk_texts=silk_texts,
+    )
+
+
+def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
+    """Extract an `.enet`-compatible dictionary directly from an `.eprj3` or `.epro2` project."""
+    docs = load_project_docs(project_path)
+    dev_lookup = _build_device_lookup(docs)
+    sym_pins = _build_symbol_pins(docs)
+    fp_lookup = _build_footprint_lookup(docs)
+
+    # Strategy A: If an active PCB has synced components + PAD_NETs, combine with SYMBOL pin names
+    pcb_docs = [d for d in docs if d.doc_type == "PCB"]
+    if pcb_docs:
+        best_pcb = max(pcb_docs, key=lambda d: sum(1 for _t, rt, _b in d.records.values() if rt == "PAD_NET"))
+        has_pad_nets = any(rt == "PAD_NET" for _t, rt, _b in best_pcb.records.values())
+        if has_pad_nets:
+            comp_raw: dict[str, dict[str, Any]] = {}
+            comp_attrs: dict[str, dict[str, str]] = {}
+            pad_net_map: dict[tuple[str, str], str] = {}
+            for rid, (_t, rtype, body) in best_pcb.records.items():
+                if rtype == "COMPONENT":
+                    comp_raw[rid] = body
+                elif rtype == "ATTR":
+                    pid = str(body.get("parentId") or "")
+                    k = str(body.get("key") or "")
+                    if pid and k:
+                        comp_attrs.setdefault(pid, {})[k] = "" if body.get("value") is None else str(body.get("value"))
+                elif rtype == "PAD_NET":
+                    try:
+                        arr = json.loads(rid)
+                        if isinstance(arr, list) and len(arr) >= 3:
+                            pad_net_map[(str(arr[1]), str(arr[2]))] = str(body.get("padNet") or "")
+                    except json.JSONDecodeError:
+                        pass
+
+            components_out: dict[str, Any] = {}
+            for cid, _cbody in comp_raw.items():
+                ca = comp_attrs.get(cid, {})
+                des = ca.get("Designator", "").strip()
+                if not des:
+                    continue
+                dev_uuid = ca.get("Device", "")
+                sym_uuid = ca.get("Symbol", "")
+                fp_uuid = ca.get("Footprint", "")
+                dm = dev_lookup.get(dev_uuid, {})
+                if not sym_uuid:
+                    sym_uuid = dm.get("Symbol", "")
+                sp_map = sym_pins.get(sym_uuid, {})
+                fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": []})
+
+                pin_info_map: dict[str, dict[str, str]] = {}
+                pad_nums = {rp["num"] for rp in fp_info["pads"]} | set(sp_map.keys())
+                for pnum in sorted(pad_nums):
+                    if not pnum:
+                        continue
+                    pname = sp_map.get(pnum, {}).get("name", pnum)
+                    pnet = pad_net_map.get((cid, pnum), "")
+                    pin_info_map[pnum] = {"name": pname, "net": pnet}
+
+                bom_raw = (ca.get("Add into BOM") or dm.get("Add into BOM") or "yes").strip().lower()
+                components_out[cid] = {
+                    "props": {
+                        "Designator": des,
+                        "Value": ca.get("Value") or dm.get("Value") or ca.get("Name") or "",
+                        "Manufacturer Part": ca.get("Manufacturer Part") or dm.get("Manufacturer Part") or dm.get("_title", ""),
+                        "Supplier Part": ca.get("Supplier Part") or dm.get("Supplier Part") or "",
+                        "FootprintName": fp_info["title"] or dm.get("Footprint", ""),
+                        "Add into BOM": "no" if bom_raw in {"no", "false", "0"} else "yes",
+                    },
+                    "pinInfoMap": pin_info_map,
+                }
+            if components_out:
+                return {"components": components_out}
+
+    # Strategy B: Schematic-only `.eprj3` / `.esch2` geometric wire + netlabel + power-flag union-find
+    parent: dict[tuple[str, int, int], tuple[str, int, int]] = {}
+    pt_net: dict[tuple[str, int, int], str] = {}
+
+    def find(pt: tuple[str, int, int]) -> tuple[str, int, int]:
+        parent.setdefault(pt, pt)
+        while parent[pt] != pt:
+            parent[pt] = parent[parent[pt]]
+            pt = parent[pt]
+        return pt
+
+    def union(a: tuple[str, int, int], b: tuple[str, int, int]) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+            if rb in pt_net and ra not in pt_net:
+                pt_net[ra] = pt_net[rb]
+
+    components_sch: dict[str, Any] = {}
+    pending_pins: list[tuple[str, str, str, tuple[str, int, int]]] = []
+
+    for sdoc in (d for d in docs if d.doc_type == "SCH_PAGE"):
+        suid = sdoc.uuid
+        wire_nets: dict[str, str] = {}
+        c_attrs: dict[str, dict[str, str]] = {}
+        comps: dict[str, dict[str, Any]] = {}
+        lines: list[dict[str, Any]] = []
+
+        for rid, (_t, rtype, body) in sdoc.records.items():
+            if rtype == "COMPONENT":
+                comps[rid] = body
+            elif rtype == "LINE":
+                lines.append(body)
+            elif rtype == "ATTR":
+                pid = str(body.get("parentId") or "")
+                k = str(body.get("key") or "")
+                v = "" if body.get("value") is None else str(body.get("value"))
+                if pid and k:
+                    c_attrs.setdefault(pid, {})[k] = v
+                    if k == "NET" and v:
+                        wire_nets[pid] = v
+
+        for lb in lines:
+            p1 = (suid, round(float(lb.get("startX") or 0) * 10), round(float(lb.get("startY") or 0) * 10))
+            p2 = (suid, round(float(lb.get("endX") or 0) * 10), round(float(lb.get("endY") or 0) * 10))
+            union(p1, p2)
+            lg = str(lb.get("lineGroup") or "")
+            if lg in wire_nets:
+                pt_net[find(p1)] = wire_nets[lg]
+
+        for cid, cbody in comps.items():
+            ca = c_attrs.get(cid, {})
+            raw_attrs = cbody.get("attrs") or {}
+            dev_name_json = raw_attrs.get("DeviceName")
+            if dev_name_json and "Drawing-Symbol" in str(dev_name_json):
+                continue
+            cx = float(cbody.get("x") or 0.0)
+            cy = float(cbody.get("y") or 0.0)
+            rot = float(cbody.get("rotation") or 0.0)
+            gnn = ca.get("Global Net Name") or ""
+            if dev_name_json is None and gnn:
+                # Power symbol or Port symbol at (cx, cy)
+                pt = (suid, round(cx * 10), round(cy * 10))
+                find(pt)
+                pt_net[find(pt)] = gnn
+                continue
+
+            des = ca.get("Designator", "").strip()
+            if not des:
+                continue
+            sym_uuid = ca.get("Symbol", "")
+            dev_uuid = ca.get("Device", "")
+            fp_uuid = ca.get("Footprint", "")
+            dm = dev_lookup.get(dev_uuid, {})
+            fp_title = fp_lookup.get(fp_uuid, {}).get("title", "") or dm.get("Footprint", "")
+            sp_map = sym_pins.get(sym_uuid, {})
+
+            rad = math.radians(rot)
+            cos_a, sin_a = math.cos(rad), math.sin(rad)
+            pin_info_map: dict[str, dict[str, str]] = {}
+            for pnum, pinfo in sp_map.items():
+                # In V4 SYMBOL docs, PIN (dotX, dotY) is the wire connection tip!
+                px, py = pinfo["x"], pinfo["y"]
+                wx = cx + px * cos_a - py * sin_a
+                wy = cy + px * sin_a + py * cos_a
+                pt = (suid, round(wx * 10), round(wy * 10))
+                find(pt)
+                pin_info_map[pnum] = {"name": pinfo["name"], "net": ""}
+                pending_pins.append((cid, pnum, pinfo["name"], pt))
+
+            bom_raw = (ca.get("Add into BOM") or dm.get("Add into BOM") or "yes").strip().lower()
+            components_sch[cid] = {
+                "props": {
+                    "Designator": des,
+                    "Value": ca.get("Value") or ca.get("Name") or dm.get("Value") or "",
+                    "Manufacturer Part": ca.get("Manufacturer Part") or dm.get("Manufacturer Part") or dm.get("_title", ""),
+                    "Supplier Part": ca.get("Supplier Part") or dm.get("Supplier Part") or "",
+                    "FootprintName": fp_title,
+                    "Add into BOM": "no" if bom_raw in {"no", "false", "0"} else "yes",
+                },
+                "pinInfoMap": pin_info_map,
+            }
+
+    # Assign auto-net names to unnamed connected groups with >=2 pins
+    auto_idx = 1
+    root_names: dict[tuple[str, int, int], str] = {}
+    for root_k, nname in pt_net.items():
+        root_names[find(root_k)] = nname
+
+    root_pin_counts: dict[tuple[str, int, int], int] = {}
+    for _cid, _pnum, _pname, pt in pending_pins:
+        r = find(pt)
+        root_pin_counts[r] = root_pin_counts.get(r, 0) + 1
+
+    for cid, pnum, _pname, pt in pending_pins:
+        r = find(pt)
+        nname = root_names.get(r, "")
+        if not nname and root_pin_counts.get(r, 0) >= 2:
+            nname = f"$AUTO_NET_{auto_idx}"
+            auto_idx += 1
+            root_names[r] = nname
+        components_sch[cid]["pinInfoMap"][pnum]["net"] = nname
+
+    return {"components": components_sch}
