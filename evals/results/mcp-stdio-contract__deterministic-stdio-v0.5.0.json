@@ -1,0 +1,32 @@
+{
+  "vendor": "MCP-Stdio-Contract",
+  "model": "deterministic-stdio-v0.5.0",
+  "protocol": "mcp-jsonrpc-stdio",
+  "repo_version": "0.5.0",
+  "git_commit": "4a0c350",
+  "benchmark_version": "1.0.0",
+  "timestamp_utc": "2026-12-07T09:57:52+00:00",
+  "run_command": "uv run python evals/multi_model_bench.py --mode deterministic-mcp",
+  "tools_exposed": 27,
+  "passed": true,
+  "tasks": [
+    {
+      "task_id": "T1_stackup_and_autolayout",
+      "passed": true,
+      "cpwg_mil": 13.26,
+      "drc_score": 100
+    },
+    {
+      "task_id": "T2_faulty_vs_fixed_emc_audit",
+      "passed": true,
+      "faulty_bom_savings_cny": 80.0,
+      "fixed_passed": true
+    },
+    {
+      "task_id": "T3_spice_diff_and_handoff",
+      "passed": true,
+      "spice_elements": 3,
+      "handoff_mcu": "STM32F407ZET6"
+    }
+  ]
+}

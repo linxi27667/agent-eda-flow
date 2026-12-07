@@ -1,0 +1,46 @@
+{
+  "schema": "agent-eda-flow/eval-tasks/v1",
+  "benchmark_version": "1.0.0",
+  "description": "Standardized 3-task MCP compatibility benchmark shared identically across all model vendors for the EasyEDA AI Hardware Tool Ecosystem Competition.",
+  "tasks": [
+    {
+      "id": "T1_stackup_and_autolayout",
+      "title": "叠层阻抗反演与 555 呼吸灯板一键成板签核",
+      "prompt": "请使用 agent-eda MCP 工具完成两件事：1）计算嘉立创四层板 JLC04161H-7628 叠层的 50 欧姆共面波导（CPWG，12mil 间距）走线宽度；2）对项目 `examples/case1-555-typec-breath-led/board_eprj3` 运行 `eda_auto_layout`（输出到 `out/eval_t1_routed`，不要覆盖源目录），并汇报布通连接数、10门禁审计结果与官方 eprj3 DRC 得分。",
+      "required_tools": ["eda_calc_impedance", "eda_auto_layout"],
+      "expected_facts": {
+        "cpwg_width_approx_mil": 13.26,
+        "routed_connections": "18/18",
+        "official_drc_score": 100
+      },
+      "answer_checks": ["13.2", "18", "100"]
+    },
+    {
+      "id": "T2_faulty_vs_fixed_emc_audit",
+      "title": "四层 MCU 板埋坑故障诊断与修复版复验",
+      "prompt": "请分别对 `examples/case2-4layer-mcu-emc-audit/faulty_board` 和 `examples/case2-4layer-mcu-emc-audit/fixed_board` 调用 `eda_review_snapshot`，列出 faulty_board 检出的核心隐患（ADC 分压电压、BOM 基础库可省换料费、PCB 关键错误与电源轨压降），并说明 fixed_board 是否已全部通过。",
+      "required_tools": ["eda_review_snapshot"],
+      "expected_facts": {
+        "faulty_adc_v": 12.0,
+        "faulty_bom_savings_cny": 80.0,
+        "faulty_pcb_errors": 2,
+        "fixed_adc_v": 2.182,
+        "fixed_passed": true
+      },
+      "answer_checks": ["12", "80", "2.18"]
+    },
+    {
+      "id": "T3_spice_diff_and_handoff",
+      "title": "工业 IO 模块局部 SPICE 仿真、PR 改版 Diff 与 C11 固件交接",
+      "prompt": "请针对案例 3 依次调用 MCP 工具：1）对 `examples/case3-industrial-io-spice-handoff/rev_a` 的 `MCU_ADC0` 网络导出局部 SPICE 网表（激励网络 `VDD24V`）；2）对比 `examples/case3-industrial-io-spice-handoff/rev_a` 与 `examples/case3-industrial-io-spice-handoff/rev_b` 的改版差异；3）对 `rev_b` 导出固件交接包到 `out/eval_t3_handoff`（项目名 `open_io_node`），汇报主控型号、新增器件及电容改版值。",
+      "required_tools": ["eda_export_spice", "eda_diff_revisions", "eda_export_handoff"],
+      "expected_facts": {
+        "spice_elements": 3,
+        "added_component": "R3",
+        "cap_change": "100nF -> 1uF",
+        "mcu": "STM32F407ZET6"
+      },
+      "answer_checks": ["R3", "1uF", "STM32F407ZET6"]
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+"""End-to-end CI regression suite for the 3 open-source `.eprj3` competition cases & MCP eval contract."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_competition_3_eprj3_cases_end_to_end():
+    """Run all 3 reproducible `.eprj3` competition cases and verify every acceptance threshold."""
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "run_competition_cases.py"), "--out-dir", tmp],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.returncode == 0, f"run_competition_cases failed:\n{proc.stdout}\n{proc.stderr}"
+        rep = json.loads(proc.stdout)
+        assert rep["all_cases_verified"] is True
+        assert rep["case1_555_auto_layout"]["official_drc_score"] == 100
+        assert rep["case1_555_auto_layout"]["routed"] == "18/18"
+        assert rep["case2_4layer_emc_audit"]["faulty_passed"] is False
+        assert rep["case2_4layer_emc_audit"]["faulty_bom_potential_savings_cny"] == 80.0
+        assert rep["case2_4layer_emc_audit"]["fixed_passed"] is True
+        assert rep["case3_spice_diff_handoff"]["handoff_mcu"] == "STM32F407ZET6"
+        assert (Path(tmp) / "case1_pcb_audit.svg").is_file()
+        assert (Path(tmp) / "case1_ibom.html").is_file()
+        assert (Path(tmp) / "case2_faulty" / "pcb_audit.svg").is_file()
+        assert (Path(tmp) / "case3_adc_filter.cir").is_file()
+        assert (Path(tmp) / "case3_pr_diff.svg").is_file()
+        assert (Path(tmp) / "case3_handoff" / "board_pins.h").is_file()
+
+
+def test_deterministic_mcp_3task_eval_contract():
+    """Verify the 3-task MCP compatibility benchmark runs cleanly over real JSON-RPC stdio."""
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "evals" / "multi_model_bench.py"), "--mode", "deterministic-mcp"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, f"multi_model_bench failed:\n{proc.stdout}\n{proc.stderr}"
+    rep = json.loads(proc.stdout)
+    assert rep["passed"] is True
+    assert rep["tools_exposed"] == 27
+    assert len(rep["tasks"]) == 3
+    assert all(t["passed"] for t in rep["tasks"])
+
+
+def test_readme_contains_required_competition_topic_and_acceptance_link():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    acceptance = (REPO_ROOT / "ACCEPTANCE.md").read_text(encoding="utf-8")
+    assert "#嘉立创EDA AI生态热身赛" in readme
+    assert "ACCEPTANCE.md" in readme
+    assert "scripts/run_competition_cases.py" in readme
+    assert "#嘉立创EDA AI生态热身赛" in acceptance
