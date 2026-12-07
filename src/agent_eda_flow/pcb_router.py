@@ -67,14 +67,18 @@ def _net_width_for_profile(net: str, profile: dict[str, Any] | None = None) -> f
     return 8.0
 
 
-def _merge_collinear_points(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+def _merge_collinear_points(
+    pts: list[tuple[float, float]],
+    preserve_pts: set[tuple[float, float]] | None = None,
+) -> list[tuple[float, float]]:
     if len(pts) <= 2:
         return pts
+    keep = preserve_pts or set()
     out = [pts[0]]
     for p in pts[1:]:
         if math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) < 1e-3:
             continue
-        if len(out) >= 2:
+        if len(out) >= 2 and out[-1] not in keep:
             x0, y0 = out[-2]
             x1, y1 = out[-1]
             x2, y2 = p
@@ -328,7 +332,7 @@ def route_pcb_builtin(
                     for li in t_layers:
                         hard_blocked.add((li, ix, iy))
 
-    connections: list[tuple[float, str, PcbPad, PcbPad]] = []
+    connections: list[tuple[float, str, int, PcbPad, PcbPad]] = []
     for net, plist in sorted(pads_by_net.items()):
         if len(plist) < 2:
             continue
@@ -336,17 +340,22 @@ def route_pcb_builtin(
             continue
         connected = [plist[0]]
         remaining = list(plist[1:])
+        net_edges: list[tuple[float, PcbPad, PcbPad]] = []
         while remaining:
             dist, pa, pb = min(
                 ((math.hypot(a.x - b.x, a.y - b.y), a, b) for a in connected for b in remaining),
                 key=lambda item: item[0],
             )
             prio = dist * (0.20 if HS_NET_RE.search(net) or RF_NET_RE.search(net) or DIFF_100_RE.search(net) or USB_DIFF_RE.search(net) else 1.0)
-            connections.append((prio, net, pa, pb))
+            net_edges.append((prio, pa, pb))
             connected.append(pb)
             remaining.remove(pb)
+        # Preserve Prim MST order within each net so Steiner multi-source seeds stay a single connected tree
+        net_prio = min(e[0] for e in net_edges)
+        for edge_idx, (_ep, pa, pb) in enumerate(net_edges):
+            connections.append((net_prio, net, edge_idx, pa, pb))
 
-    connections.sort(key=lambda x: x[0])
+    connections.sort(key=lambda x: (x[0], x[1], x[2]))
 
     node_usage: dict[tuple[int, int, int], set[str]] = {}
     history_cost: dict[tuple[int, int, int], float] = {}
@@ -355,7 +364,8 @@ def route_pcb_builtin(
 
     def _halo_cells(nd: tuple[int, int, int], width_mil: float) -> list[tuple[int, int, int]]:
         cl, cx, cy = nd
-        rad = max(0, int(math.ceil((width_mil / 2.0 + 5.0) / grid_mil)) - 1)
+        # Reserve enough grid cells so two parallel traces maintain >= 10 mil D001 clearance
+        rad = max(0, int(math.ceil((width_mil / 2.0 + 5.5) / grid_mil - 0.5)))
         if rad <= 0:
             return [nd]
         out: list[tuple[int, int, int]] = []
@@ -371,6 +381,7 @@ def route_pcb_builtin(
         pb: PcbPad,
         w_mil: float,
         present_penalty: float,
+        steiner_seeds: set[tuple[int, int, int]],
     ) -> list[tuple[int, int, int]] | None:
         g_start = to_grid(pa.x, pa.y)
         g_goal = to_grid(pb.x, pb.y)
@@ -382,8 +393,9 @@ def route_pcb_builtin(
         g_score: dict[tuple[int, int, int], float] = {}
         came_from: dict[tuple[int, int, int], tuple[int, int, int]] = {}
 
-        # Multi-source Steiner seeds: start from `pa` AND any already-routed copper node of `net`!
-        seed_nodes = {(sl, g_start[0], g_start[1]) for sl in start_layers} | net_tree_nodes.get(net, set())
+        # Multi-source Steiner seeds strictly from `pa` + earlier MST edges (0..eidx-1) of `net`
+        # so rip-up & re-route can never strand an earlier pad into a disconnected island.
+        seed_nodes = {(sl, g_start[0], g_start[1]) for sl in start_layers} | steiner_seeds
         for st in seed_nodes:
             g_score[st] = 0.0
             h0 = math.hypot(g_goal[0] - st[1], g_goal[1] - st[2])
@@ -462,22 +474,28 @@ def route_pcb_builtin(
 
     for p_idx in range(max_passes):
         present_pen = 14.0 * (2.6 ** p_idx)
-        for cid, (_prio, net, pa, pb) in enumerate(connections):
+        ripped_nets: set[str] = set()
+        for cid, (_prio, net, eidx, pa, pb) in enumerate(connections):
             w_mil = _net_width_for_profile(net, profile)
             if cid in routed_paths:
                 _n, _a, _b, _old_p, old_halos = routed_paths[cid]
                 has_conflict = any(len(node_usage.get(hc, set()) - {net}) > 0 for hc in old_halos)
-                if not has_conflict:
+                if not has_conflict and net not in ripped_nets:
                     continue
                 for hc in old_halos:
                     s = node_usage.get(hc)
                     if s:
                         s.discard(net)
                 routed_paths.pop(cid, None)
-                # Rebuild `net_tree_nodes[net]` from remaining routed sub-branches of `net`
-                net_tree_nodes[net] = {nd for r_n, _, _, r_p, _ in routed_paths.values() if r_n == net for nd in r_p}
+                ripped_nets.add(net)
 
-            path = _astar_steiner(net, pa, pb, w_mil, present_pen)
+            prior_tree: set[tuple[int, int, int]] = set()
+            if eidx > 0:
+                for r_cid, (r_n, _ra, _rb, r_p, _rh) in routed_paths.items():
+                    if r_n == net and connections[r_cid][2] < eidx:
+                        prior_tree.update(r_p)
+
+            path = _astar_steiner(net, pa, pb, w_mil, present_pen, prior_tree)
             if path is not None:
                 halos = list({hc for nd in path for hc in _halo_cells(nd, w_mil)})
                 routed_paths[cid] = (net, pa, pb, path, halos)
@@ -496,7 +514,16 @@ def route_pcb_builtin(
     gnd_return_vias_added = 0
     unrouted: list[dict[str, Any]] = []
 
-    for cid, (_prio, net, pa, pb) in enumerate(connections):
+    tapped_world_pts: set[tuple[str, int, float, float]] = set()
+    for cid, (_prio, net, eidx, _pa, _pb) in enumerate(connections):
+        if cid in routed_paths and eidx > 0:
+            _n, _a, _b, gp, _h = routed_paths[cid]
+            if gp:
+                lid0 = 1 if gp[0][0] == 0 else 2
+                wx, wy = to_world(gp[0][1], gp[0][2])
+                tapped_world_pts.add((net, lid0, wx, wy))
+
+    for cid, (_prio, net, _eidx, pa, pb) in enumerate(connections):
         if cid not in routed_paths:
             unrouted.append({"net": net, "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
             continue
@@ -536,7 +563,10 @@ def route_pcb_builtin(
             if r_idx == len(runs) - 1:
                 tail = list(reversed(_octilinear_bridge((pb.x, pb.y), w_pts[-1])))
                 w_pts = w_pts[:-1] + tail
-            clean_pts = _chamfer_90deg_polyline(_merge_collinear_points(w_pts), chamfer_mil=15.0)
+            layer_taps = {(px, py) for (tn, tl, px, py) in tapped_world_pts if tn == net and tl == lid}
+            merged_pts = _merge_collinear_points(w_pts, preserve_pts=layer_taps)
+            has_tap = any(pt in layer_taps for pt in merged_pts)
+            clean_pts = merged_pts if has_tap else _chamfer_90deg_polyline(merged_pts, chamfer_mil=15.0)
             for (x1, y1), (x2, y2) in zip(clean_pts, clean_pts[1:], strict=False):
                 tracks_out.append(TrackSpec(net=net, layer_id=lid, x1=x1, y1=y1, x2=x2, y2=y2, width=w_mil))
 

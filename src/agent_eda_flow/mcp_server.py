@@ -508,8 +508,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_eprj3_gates":
         return run_full_eprj3_gates(Path(args["eprj3_dir"]))
     if name == "eda_export_handoff":
-        enet = _load_any_netlist(args["enet_path"])
-        return write_handoff_files(enet, Path(args["out_dir"]), args.get("project", "board_ctrl"))
+        src_p = args.get("enet_path") or args.get("project_path")
+        if not src_p:
+            raise ValueError("eda_export_handoff requires 'enet_path' or 'project_path'")
+        enet = _load_any_netlist(src_p)
+        proj_name = args.get("project") or args.get("project_name") or "board_ctrl"
+        return write_handoff_files(enet, Path(args["out_dir"]), proj_name)
     raise ValueError(f"Unknown MCP tool: {name}")
 
 

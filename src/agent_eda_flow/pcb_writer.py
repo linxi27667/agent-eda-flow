@@ -336,7 +336,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             "layerId": int(reg.layer_id),
             "width": 1,
             "prohibitType": list(reg.prohibit_types),
-            "path": _polygon_to_v4_path(reg.polygon),
+            "path": [_polygon_to_v4_path(reg.polygon)],
             "locked": False,
             "zIndex": -1,
             "regionType": "PROHIBIT",

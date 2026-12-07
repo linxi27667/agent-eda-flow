@@ -253,7 +253,7 @@ def export_pcb_to_dsn(
     if rf_nets:
         network.append(_make_class("rf_50ohm", rf_nets, "13.5", "12", "via_sig_24_12"))
     if pwr_nets:
-        network.append(_make_class("pwr_trunks", pwr_nets, "24", "8", "via_pwr_28_14"))
+        network.append(_make_class("pwr_trunks", pwr_nets, "24", _fmt(default_clearance_mil), "via_pwr_28_14"))
     if hv_nets:
         network.append(_make_class("hv_220vac", hv_nets, "55", "105", "via_pwr_28_14"))
 
@@ -337,7 +337,7 @@ def parse_ses_routes(ses_path: Path, *, forbid_inner_layers: bool = True) -> dic
                             if forbid_inner_layers and lid in {15, 16}:
                                 rejected_inner += 1
                                 continue
-                            width = max(6.0, float(wsub[2]) / res_div)
+                            width = max(8.0, float(wsub[2]) / res_div)
                             coords = [float(c) / res_div for c in wsub[3:] if not isinstance(c, list)]
                             pts = [(coords[k], coords[k + 1]) for k in range(0, len(coords) - 1, 2)]
                             for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
