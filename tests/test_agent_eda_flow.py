@@ -1,10 +1,11 @@
-"""Comprehensive test suite & clean-room hygiene gate for `agent-eda-flow` v0.3.0."""
+"""Comprehensive test suite & clean-room hygiene gate for `agent-eda-flow` v0.5.0."""
 
 from __future__ import annotations
 
 import copy
 import io
 import json
+import math
 import re
 import tempfile
 from pathlib import Path
@@ -38,6 +39,13 @@ from agent_eda_flow.ibom import render_ibom_html
 from agent_eda_flow.lib_builder import validate_custom_part_spec
 from agent_eda_flow.mcp_server import dispatch_tool, run_mcp_stdio
 from agent_eda_flow.pcb_audit import audit_pcb_geometry, render_pcb_audit_svg
+from agent_eda_flow.pcb_placer import auto_place_pcb
+from agent_eda_flow.pcb_router import (
+    _chamfer_90deg_polyline,
+    route_pcb_builtin,
+    tune_diff_pair_lengths,
+)
+from agent_eda_flow.pcb_writer import TrackSpec
 from agent_eda_flow.physics_solver import parse_eng_value, solve_schematic_physics
 from agent_eda_flow.sch_kit import (
     build_4pin_crystal_plan,
@@ -48,8 +56,14 @@ from agent_eda_flow.sch_kit import (
     is_valid_sys_lib_uuid,
     snap5,
 )
+from agent_eda_flow.si_pi_engine import (
+    audit_pcb_power_integrity,
+    build_stackup_design_profile,
+    calc_ipc2152_trace_current,
+)
 from agent_eda_flow.spec_gate import init_task_workspace, validate_design_spec
 from agent_eda_flow.specctra_dsn import parse_ses_routes
+from agent_eda_flow.spice_gen import generate_spice_deck
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_DIR = REPO_ROOT / "examples" / "stm32f407-industrial-4g"
@@ -548,5 +562,170 @@ def test_cli_and_mcp_stdio_roundtrip():
         assert run_mcp_stdio() == 0
     lines = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
     assert len(lines) == 3
-    assert len(lines[1]["result"]["tools"]) == 23
+    assert len(lines[1]["result"]["tools"]) == 27
     assert len(dispatch_tool("eda_blocks_list", {"category": "power"})) == 4
+    imp_mcp = dispatch_tool("eda_calc_impedance", {"stackup_code": "JLC04161H-3313", "mode": "cpwg", "target_ohm": 50.0, "gap_mil": 12.0})
+    assert 5.5 <= imp_mcp["solved_width_mil"] <= 7.0
+    sp_mcp = dispatch_tool("eda_export_spice", {"project_path": enet_path})
+    assert sp_mcp["ok"] is True and ".end" in sp_mcp["deck_text"]
+
+
+def test_v050_si_pi_placer_steiner_trombone_spice_and_auto_layout():
+    # 1. JLCPCB Stackup SI Field Solver (7628 vs 3313 physical monotonicity)
+    prof_7628 = build_stackup_design_profile("JLC04161H-7628")
+    prof_3313 = build_stackup_design_profile("JLC04161H-3313")
+    w_cpwg_7628 = prof_7628["rf_50ohm_cpwg_12mil_gap"]["solved_width_mil"]
+    w_ms_7628 = prof_7628["rf_50ohm_microstrip"]["solved_width_mil"]
+    w_cpwg_3313 = prof_3313["rf_50ohm_cpwg_12mil_gap"]["solved_width_mil"]
+    assert 12.2 <= w_cpwg_7628 < w_ms_7628 <= 15.5
+    assert 5.5 <= w_cpwg_3313 < prof_3313["rf_50ohm_microstrip"]["solved_width_mil"] <= 7.6
+
+    # 2. IPC-2152 Trace Current & Routed Power-Integrity Neck Auditor
+    tc = calc_ipc2152_trace_current(24.0, 1500.0, cu_oz=1.0, delta_t_c=20.0, load_current_a=2.0)
+    assert tc["max_current_a"] > 2.0 and tc["ir_drop_mv"] > 50.0
+    thin_pcb = ParsedPcb(
+        title="ThinRailTest",
+        uuid="pi01",
+        board_bbox=(0.0, 0.0, 2000.0, 1200.0),
+        board_outline=[(0.0, 0.0), (2000.0, 0.0), (2000.0, 1200.0), (0.0, 1200.0)],
+        cutouts=[],
+        layers={1: {}, 2: {}},
+        nets={"VPP24V", "GND"},
+        components={},
+        tracks=[PcbTrack("t1", "VPP24V", 1, 100.0, 500.0, 1600.0, 500.0, 8.0)],
+        vias=[],
+        regions=[],
+        pours=[],
+        poured_count=0,
+        silk_texts=[],
+    )
+    pi_rep = audit_pcb_power_integrity(thin_pcb)
+    assert pi_rep["rails_analyzed"] == 1
+    assert len(pi_rep["pi_warnings"]) == 1
+
+    # 3. Placer Inline TVS Chain (`CN1 -> D1(TVS) -> U1`) & Pin-Rotation Awareness
+    tvs_pcb = ParsedPcb(
+        title="InlineTvsTest",
+        uuid="pl01",
+        board_bbox=(0.0, 0.0, 1800.0, 1200.0),
+        board_outline=[(0.0, 0.0), (1800.0, 0.0), (1800.0, 1200.0), (0.0, 1200.0)],
+        cutouts=[],
+        layers={1: {}, 2: {}},
+        nets={"RS485_A", "GND"},
+        components={
+            "CN1": PcbComponent(
+                comp_id="cn1",
+                designator="CN1",
+                layer_id=1,
+                x=150.0,
+                y=600.0,
+                angle=0.0,
+                pads=[PcbPad("1", "e1", "RS485_A", 1, 150.0, 600.0, 40.0, 40.0)],
+                bbox=(110.0, 560.0, 190.0, 640.0),
+            ),
+            "U1": PcbComponent(
+                comp_id="u1",
+                designator="U1",
+                layer_id=1,
+                x=1200.0,
+                y=600.0,
+                angle=0.0,
+                pads=[PcbPad("1", "e1", "RS485_A", 1, 1140.0, 600.0, 24.0, 24.0)],
+                bbox=(1120.0, 540.0, 1280.0, 660.0),
+            ),
+            "D1": PcbComponent(
+                comp_id="d1",
+                designator="D1",
+                layer_id=1,
+                x=900.0,
+                y=150.0,
+                angle=0.0,
+                mpn="SMBJ24CA",
+                pads=[
+                    PcbPad("1", "e1", "RS485_A", 1, 870.0, 150.0, 30.0, 30.0),
+                    PcbPad("2", "e2", "GND", 1, 930.0, 150.0, 30.0, 30.0),
+                ],
+                bbox=(850.0, 120.0, 950.0, 180.0),
+            ),
+        },
+        tracks=[],
+        vias=[],
+        regions=[],
+        pours=[],
+        poured_count=0,
+        silk_texts=[],
+    )
+    pl_out = auto_place_pcb(tvs_pcb, seed=42)
+    assert pl_out["stats"]["inline_protectors_aligned"] == 1
+    cn_pos = (pl_out["placements"]["CN1"].x, pl_out["placements"]["CN1"].y)
+    u_pos = (pl_out["placements"]["U1"].x, pl_out["placements"]["U1"].y)
+    d_pos = (pl_out["placements"]["D1"].x, pl_out["placements"]["D1"].y)
+    # Verify D1 sits closer to CN1 than U1 is to CN1
+    assert math.hypot(d_pos[0] - cn_pos[0], d_pos[1] - cn_pos[1]) < math.hypot(u_pos[0] - cn_pos[0], u_pos[1] - cn_pos[1])
+
+    # 4. Router 45-deg Corner Chamfering + 135-deg Diff Trombone Skew Tuning + Steiner Multi-Pin Net
+    chamfered = _chamfer_90deg_polyline([(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], chamfer_mil=15.0)
+    assert len(chamfered) == 4
+    assert chamfered[1] == (85.0, 0.0) and chamfered[2] == (100.0, 15.0)
+
+    raw_diff_tracks = [
+        TrackSpec(net="USB_DP", layer_id=1, x1=100.0, y1=300.0, x2=600.0, y2=300.0, width=10.0),
+        TrackSpec(net="USB_DM", layer_id=1, x1=100.0, y1=380.0, x2=555.0, y2=380.0, width=10.0),
+    ]
+    tuned_tracks, tuned_meta = tune_diff_pair_lengths(raw_diff_tracks, [], (0.0, 0.0, 1200.0, 800.0))
+    assert len(tuned_meta) == 1
+    assert tuned_meta[0]["old_skew_mil"] == 45.0
+    assert tuned_meta[0]["new_skew_mil"] <= 1.0
+    assert len(tuned_tracks) > len(raw_diff_tracks)
+
+    steiner_pcb = ParsedPcb(
+        title="Steiner3Pin",
+        uuid="st01",
+        board_bbox=(0.0, 0.0, 1000.0, 800.0),
+        board_outline=[(0.0, 0.0), (1000.0, 0.0), (1000.0, 800.0), (0.0, 800.0)],
+        cutouts=[],
+        layers={1: {}, 2: {}},
+        nets={"SPI_SCK"},
+        components={
+            "U1": PcbComponent("u1", "U1", 1, 150.0, 400.0, 0.0, pads=[PcbPad("1", "e1", "SPI_SCK", 1, 150.0, 400.0, 24.0, 24.0)], bbox=(130.0, 380.0, 170.0, 420.0)),
+            "U2": PcbComponent("u2", "U2", 1, 750.0, 400.0, 0.0, pads=[PcbPad("1", "e1", "SPI_SCK", 1, 750.0, 400.0, 24.0, 24.0)], bbox=(730.0, 380.0, 770.0, 420.0)),
+            "U3": PcbComponent("u3", "U3", 1, 450.0, 520.0, 0.0, pads=[PcbPad("1", "e1", "SPI_SCK", 1, 450.0, 520.0, 24.0, 24.0)], bbox=(430.0, 500.0, 470.0, 540.0)),
+        },
+        tracks=[],
+        vias=[],
+        regions=[],
+        pours=[],
+        poured_count=0,
+        silk_texts=[],
+    )
+    rt_st = route_pcb_builtin(steiner_pcb, grid_mil=15.0)
+    assert rt_st["ok"] is True and rt_st["connections_routed"] == 2
+
+    # 5. SPICE `.cir` Simulation Deck Generator (`focus_net`, `0-ohm -> 1m`, Ferrite Bead & Schottky)
+    spice_enet = {
+        "components": {
+            "r0": {"props": {"Designator": "R0", "Value": "0Ω"}, "pinInfoMap": {"1": {"net": "24V_IN"}, "2": {"net": "N_MID"}}},
+            "fb1": {"props": {"Designator": "FB1", "Value": "600Ω@100MHz"}, "pinInfoMap": {"1": {"net": "N_MID"}, "2": {"net": "ADC_IN"}}},
+            "c1": {"props": {"Designator": "C1", "Value": "100nF"}, "pinInfoMap": {"1": {"net": "ADC_IN"}, "2": {"net": "GND"}}},
+            "d1": {"props": {"Designator": "D1", "Manufacturer Part": "SS34"}, "pinInfoMap": {"1": {"name": "A", "net": "GND"}, "2": {"name": "K", "net": "24V_IN"}}},
+            "r_far": {"props": {"Designator": "R99", "Value": "10kΩ"}, "pinInfoMap": {"1": {"net": "OTHER_A"}, "2": {"net": "GND"}}},
+        }
+    }
+    sp_focus = generate_spice_deck(spice_enet, focus_net="ADC_IN", stim_net="24V_IN")
+    assert sp_focus["elements_exported"] == 3  # R99 excluded, D1 across 24V_IN<->GND excluded by rail boundary
+    assert "R_R0 N_24V_IN N_MID 1m" in sp_focus["deck_text"]
+    assert "L_FB_FB1" in sp_focus["deck_text"]
+    assert "VSTIM N_24V_IN 0 DC 24 AC 1.0" in sp_focus["deck_text"]
+
+    # 6. One-Click `auto-layout` CLI Closed-Loop (`100/100` Official eprj3 DRC!)
+    blink_fixture = get_vendor_eprj3_root() / "test" / "fixtures" / "blink.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        bdir = Path(tmp) / "blink_oneclick"
+        svg_p = Path(tmp) / "oneclick.svg"
+        ibom_p = Path(tmp) / "oneclick_ibom.html"
+        assert cli_main(["eprj3", "build", "--", "--design", str(blink_fixture), "--dir", str(bdir)]) == 0
+        assert cli_main(["auto-layout", "--path", str(bdir), "--stackup", "JLC04161H-7628", "--svg", str(svg_p), "--ibom", str(ibom_p)]) == 0
+        assert svg_p.is_file() and ibom_p.is_file()
+        assert cli_main(["impedance", "--stackup", "JLC04161H-7628"]) == 0
+        assert cli_main(["pi-audit", "--path", str(bdir), "--width", "20"]) == 0
+        assert cli_main(["spice", "--project", str(bdir), "--json"]) == 0

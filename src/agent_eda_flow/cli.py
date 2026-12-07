@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.4.0 (21 subcommands, `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.5.0 (25 subcommands, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .audit import audit_enet_data
+from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
 from .bom_optimizer import optimize_bom_from_enet
 from .diff_engine import diff_projects
@@ -31,8 +32,16 @@ from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
 from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .review_runner import run_one_shot_review
+from .si_pi_engine import (
+    JLCPCB_STACKUPS,
+    audit_pcb_power_integrity,
+    build_stackup_design_profile,
+    calc_ipc2152_trace_current,
+    solve_width_for_target_impedance,
+)
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
+from .spice_gen import generate_spice_deck
 
 
 def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[str, Any]:
@@ -93,14 +102,28 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Route PCB tracks & vias via built-in 45-deg Negotiated-Congestion A* or headless Freerouting")
+    p_rt = sub.add_parser("pcb-route", help="Route PCB tracks & vias via built-in 45-deg Steiner A* or headless Freerouting + diff length tuning")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
     p_rt.add_argument("--engine", choices=["builtin", "freerouting"], default="builtin")
+    p_rt.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup impedance preset")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
     p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
     p_rt.add_argument("--json", action="store_true")
+
+    p_auto = sub.add_parser("auto-layout", help="One-click autonomous PCB compiler (SI Profile -> Pin-Rotation SA Place -> Steiner/Freerouting Route -> Pour -> Silk -> 10-Gate + DRC)")
+    p_auto.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_auto.add_argument("--out", default=None, help="Optional output path (leave empty to compile .eprj3 in place)")
+    p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup code")
+    p_auto.add_argument("--engine", choices=["builtin", "freerouting"], default="builtin")
+    p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
+    p_auto.add_argument("--seed", type=int, default=42)
+    p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
+    p_auto.add_argument("--svg", default=None, help="Optional output path for Red-Circle PCB audit SVG")
+    p_auto.add_argument("--ibom", default=None, help="Optional output path for standalone ibom.html")
+    p_auto.add_argument("--freerouting-jar", default=None)
+    p_auto.add_argument("--json", action="store_true")
 
     p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route >=8mil-dam Dog-Bone fanouts, EP thermal vias, stitch ring & 4-layer POUR zones")
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
@@ -166,13 +189,41 @@ def main(argv: list[str] | None = None) -> int:
     p_lib.add_argument("--dir", required=True, help="Target .eprj3 project directory")
     p_lib.add_argument("--json", action="store_true")
 
-    p_rev = sub.add_parser("review", help="One-shot executive hardware review (Spec + Netlist + Physics/ESD + BOM Cost + 10-Gate PCB + SVG/iBOM)")
+    p_rev = sub.add_parser("review", help="One-shot executive hardware review (Spec + Netlist + Physics/ESD + BOM Cost + 10-Gate PCB + PI IR-Drop + SVG/iBOM)")
     p_rev.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
     p_rev.add_argument("--spec", default=None, help="Optional path to design-spec.md")
     p_rev.add_argument("--out-dir", default=None, help="Optional directory to emit pcb_audit.svg and ibom.html")
     p_rev.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_rev.add_argument("--live", action="store_true", help="Include live LCSC stock checks")
     p_rev.add_argument("--json", action="store_true")
+
+    p_imp = sub.add_parser("impedance", help="JLCPCB stackup electromagnetic field solver (50-ohm Microstrip/CPWG, 90-ohm USB, 100-ohm ETH/CAN)")
+    p_imp.add_argument("--stackup", default="JLC04161H-7628", help="JLCPCB stackup code (e.g. JLC04161H-7628, JLC04161H-3313, JLC-2L-1.6MM)")
+    p_imp.add_argument("--mode", choices=["cpwg", "microstrip", "diff"], default="cpwg")
+    p_imp.add_argument("--target-ohm", type=float, default=None, help="Solve exact width for target impedance (omit for full stackup profile)")
+    p_imp.add_argument("--gap", type=float, default=10.0, help="CPWG ground gap or differential pair spacing in mil (default: 10.0)")
+    p_imp.add_argument("--list-stackups", action="store_true", help="List all built-in JLCPCB stackup dielectric presets")
+    p_imp.add_argument("--json", action="store_true")
+
+    p_pi = sub.add_parser("pi-audit", help="IPC-2152 trace ampacity / temp-rise calculator & routed PCB power-rail IR-drop auditor")
+    p_pi.add_argument("--path", default=None, help="Optional path to .eprj3 / .epcb2 / .epro2 to audit routed power rails")
+    p_pi.add_argument("--width", type=float, default=None, help="Standalone trace width in mil for IPC-2152 calculation")
+    p_pi.add_argument("--length", type=float, default=1000.0, help="Trace length in mil (default: 1000)")
+    p_pi.add_argument("--current", type=float, default=2.0, help="Load current in Amps (default: 2.0)")
+    p_pi.add_argument("--cu-oz", type=float, default=1.0, help="Finished copper weight in oz (default: 1.0)")
+    p_pi.add_argument("--delta-t", type=float, default=20.0, help="Max allowed temperature rise in degC (default: 20.0)")
+    p_pi.add_argument("--internal", action="store_true", help="Compute for internal stripline layer")
+    p_pi.add_argument("--json", action="store_true")
+
+    p_sp = sub.add_parser("spice", help="Generate ngspice / LTspice .cir simulation deck directly from .eprj3 / .epro2 / .enet")
+    p_sp.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
+    p_sp.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
+    p_sp.add_argument("--focus-net", default=None, help="Optional net name to slice local analog filter/divider neighborhood")
+    p_sp.add_argument("--stim-net", default=None, help="Optional net name to inject AC 1.0V sweep source")
+    p_sp.add_argument("--hops", type=int, default=2, help="Neighborhood BFS radius around --focus-net (default: 2)")
+    p_sp.add_argument("--out", default=None, help="Optional output .cir file path")
+    p_sp.add_argument("--run-ngspice", action="store_true", help="Execute headless ngspice -b if installed on PATH")
+    p_sp.add_argument("--json", action="store_true")
 
     p_ep = sub.add_parser("eprj3", help="Run vendored official easyeda-eprj3 v2.2.11 commands (init/build/validate/erc/drc/eda/...)")
     p_ep.add_argument("subcommand", choices=["gates", *sorted(ALLOWED_EPRJ3_SCRIPTS)])
@@ -186,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ho.add_argument("--mcu-des", default=None)
     p_ho.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (23 tools)")
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (27 tools)")
 
     args = parser.parse_args(argv)
 
@@ -243,9 +294,30 @@ def main(argv: list[str] | None = None) -> int:
             grid_mil=args.grid,
             with_fanout_and_pour=(not args.no_pour),
             freerouting_jar=fjar,
+            stackup_code=args.stackup,
         )
         print(json.dumps(rt_res, ensure_ascii=False, indent=2))
         return 0 if rt_res.get("ok") else 1
+
+    if args.cmd == "auto-layout":
+        op = Path(args.out) if args.out else None
+        svg_p = Path(args.svg) if args.svg else None
+        ibom_p = Path(args.ibom) if args.ibom else None
+        fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
+        al_res = run_autonomous_layout(
+            Path(args.path),
+            out_path=op,
+            stackup_code=args.stackup,
+            engine=args.engine,
+            grid_mil=args.grid,
+            seed=args.seed,
+            auto_resize_board=(not args.no_resize_board),
+            svg_out=svg_p,
+            ibom_out=ibom_p,
+            freerouting_jar=fjar,
+        )
+        print(json.dumps(al_res, ensure_ascii=False, indent=2))
+        return 0 if al_res.get("ok") else 1
 
     if args.cmd == "pcb-pour":
         op = Path(args.out) if args.out else None
@@ -339,6 +411,60 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(rres, ensure_ascii=False, indent=2))
         return 0 if rres["passed"] else 1
+
+    if args.cmd == "impedance":
+        if args.list_stackups:
+            st_list = {k: {"layers": v.layers, "prepreg_h_mil": v.prepreg_h_mil, "er": v.er, "description": v.description} for k, v in JLCPCB_STACKUPS.items()}
+            print(json.dumps(st_list, ensure_ascii=False, indent=2))
+            return 0
+        if args.target_ohm is not None:
+            ires = solve_width_for_target_impedance(
+                args.stackup,
+                mode=args.mode,
+                target_ohm=args.target_ohm,
+                gap_or_space_mil=args.gap,
+            )
+        else:
+            ires = build_stackup_design_profile(args.stackup)
+        print(json.dumps(ires, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "pi-audit":
+        pi_out: dict[str, Any] = {}
+        if args.width is not None:
+            pi_out["trace_calc"] = calc_ipc2152_trace_current(
+                args.width,
+                args.length,
+                cu_oz=args.cu_oz,
+                delta_t_c=args.delta_t,
+                is_internal=args.internal,
+                load_current_a=args.current,
+            )
+        if args.path:
+            docs = load_project_docs(Path(args.path))
+            pcb = parse_pcb_from_docs(docs)
+            pi_out["pcb_power_integrity"] = audit_pcb_power_integrity(pcb, cu_oz=args.cu_oz)
+        if not pi_out:
+            parser.error("Provide --path <pcb_or_project> and/or --width <mil>")
+        print(json.dumps(pi_out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "spice":
+        enet = _load_netlist_any(args.enet, args.project)
+        ocir = Path(args.out) if args.out else None
+        sres = generate_spice_deck(
+            enet,
+            focus_net=args.focus_net,
+            stim_net=args.stim_net,
+            hops=args.hops,
+            out_cir=ocir,
+            run_ngspice=args.run_ngspice,
+        )
+        if args.json or ocir is not None:
+            print(json.dumps({k: v for k, v in sres.items() if k != "deck_text" or ocir is None}, ensure_ascii=False, indent=2))
+        else:
+            print(sres["deck_text"])
+        return 0
 
     if args.cmd == "eprj3":
         raw_args = list(args.script_args)

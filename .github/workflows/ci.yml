@@ -31,7 +31,7 @@ jobs:
         run: uv sync --extra dev
       - name: Ruff lint
         run: uv run ruff check src tests
-      - name: Full pytest suite (v0.4.0 SA placer, 45-deg A* router, DSN/SES, physics, BOM, iBOM, 10-gate PCB & MCP)
+      - name: Full pytest suite (v0.5.0 SI/PI solver, pin-rotation SA placer, Steiner/diff router, SPICE, 10-gate PCB & 27-tool MCP)
         run: uv run pytest -v
 
   handoff-c-compile-and-eprj3-gates:
@@ -49,16 +49,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
           uv sync --extra dev
-      - name: End-to-End .eprj3 Build -> Auto-Place -> 45-deg A* Auto-Route -> 100/100 DRC -> DSN -> iBOM -> C11 Handoff
+      - name: End-to-End .eprj3 Build -> 1-Click Auto-Layout (100/100 DRC) -> SI/PI -> SPICE -> DSN -> iBOM -> C11 Handoff
         run: |
+          uv run agent-eda impedance --stackup JLC04161H-7628
+          uv run agent-eda impedance --stackup JLC04161H-3313
           uv run agent-eda eprj3 build -- --design vendor/easyeda-eprj3/test/fixtures/blink.json --dir /tmp/demo_eprj3
-          uv run agent-eda pcb-place --path /tmp/demo_eprj3 --auto-resize-board
-          uv run agent-eda pcb-route --path /tmp/demo_eprj3 --grid 10
-          uv run agent-eda pcb-silk --path /tmp/demo_eprj3
+          uv run agent-eda auto-layout --path /tmp/demo_eprj3 --stackup JLC04161H-7628 --grid 10 --svg /tmp/demo_audit.svg --ibom /tmp/demo_ibom.html
           uv run agent-eda eprj3 gates /tmp/demo_eprj3
+          uv run agent-eda pi-audit --path /tmp/demo_eprj3 --width 24 --length 1500 --current 2.0
+          uv run agent-eda spice --project /tmp/demo_eprj3 --out /tmp/demo_deck.cir
           uv run agent-eda dsn-export --path /tmp/demo_eprj3 --out /tmp/demo.dsn
-          uv run agent-eda pcb-audit --path /tmp/demo_eprj3 --include-eprj3-drc --svg /tmp/demo_audit.svg
-          uv run agent-eda ibom --path /tmp/demo_eprj3 --out /tmp/demo_ibom.html
           uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
           uv run agent-eda spec-check examples/stm32f407-industrial-4g/design-spec.md --json
           uv run agent-eda audit --enet examples/stm32f407-industrial-4g/sample_clean.enet --spec examples/stm32f407-industrial-4g/design-spec.md --json

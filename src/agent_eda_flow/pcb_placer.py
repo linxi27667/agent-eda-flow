@@ -1,18 +1,20 @@
-"""Domain-Clustered Simulated-Annealing PCB Auto-Placer, EMC Keepout Synthesizer &
-Offline Courtyard-Aware Silkscreen Solver (`v0.4.0`).
+"""Domain-Clustered Simulated-Annealing PCB Auto-Placer (`v0.5.0` Pin-Rotation & Inline-TVS Edition),
+EMC Keepout Synthesizer & Offline Courtyard-Aware Silkscreen Solver.
 
 Synthesizes ideas from `The-OpenROAD-Project/SA-PCB`, `PCBRouteAgent`, and our 454-part
 industrial 4-layer board lessons (`eg800ak` & `zet6 v9`):
-  1. Satellite Binding: binds `VCAP` caps, Crystals (`X*` + C0G load caps), `100nF` decoupling caps,
-     and feedback dividers tightly to their parent IC pins (`< 160 mil`) BEFORE global optimization;
-  2. Domain Zoning & HV Isolation: separates `220VAC/RLY` (`>= 120 mil` creepage moat), `24V/Buck` Power,
-     Edge Connectors (`CN*/J*/USB*/RJ*`), and MCU/Signal core;
-  3. Simulated Annealing + Push-Apart Legalization: minimizes weighted netlist HPWL while guaranteeing
-     `0` courtyard overlaps and `0` off-board components on a `5 mil` grid;
-  4. Automatic Keepout `REGION` Synthesis: `L1` `no-pours` under `X*`/`L*` (preserving 100% solid `L2_GND`
-     Faraday shield per `AN2867` / `SLVA477`) + 4-layer `220VAC` isolation regions;
-  5. Offline Silkscreen Solver: places every `Designator` upright (`angle=0`, `mirror` on Bottom) with
-     `0` pad overlap, `0` via overlap, and `0` text-to-text collisions.
+  1. Satellite & Inline-TVS Binding:
+     - Binds `VCAP` caps, Crystals (`X*` + C0G load caps), and `100nF` decoupling caps `< 160 mil`
+       to their parent IC pins BEFORE global optimization;
+     - Detects `Connector (CN*/J*/USB*) -> Fuse/TVS (F*/D*/TVS*) -> IC (U*)` protection chains and
+       anchors the protector collinearly along the straight vector (`t ≈ 0.32`) for Zero-Stub clamping;
+  2. True Pin-Level `0° / 90° / 180° / 270°` Rotation Untangling:
+     - Rotates pad offsets `(pdx, pdy)` dynamically inside HPWL evaluation and runs both SA rotation
+       moves + a deterministic 4-angle pin-untangling sweep to eliminate crossed ratsnest entries;
+  3. Domain Zoning & HV Isolation: separates `220VAC/RLY` (`>= 130 mil` creepage moat), `24V/Buck` Power,
+     Edge Connectors, and MCU/Signal core with `0` courtyard overlaps on a `5 mil` grid;
+  4. Automatic Keepout `REGION` Synthesis (`AN2867` / `SLVA477` `L1` `no-pours` without cutting `L2_GND`);
+  5. Offline Silkscreen Solver (`angle=0`, `mirror` on Bottom, `0` pad/via/text collisions).
 """
 
 from __future__ import annotations
@@ -40,9 +42,23 @@ def _snap5(v: float) -> float:
 
 def _comp_size(comp: PcbComponent) -> tuple[float, float]:
     bx1, by1, bx2, by2 = comp.bbox
-    w = max(45.0, bx2 - bx1)
-    h = max(45.0, by2 - by1)
+    return (max(45.0, bx2 - bx1), max(45.0, by2 - by1))
+
+
+def _rotated_comp_size(comp: PcbComponent, new_angle: float) -> tuple[float, float]:
+    w, h = _comp_size(comp)
+    if int(round(abs(new_angle - comp.angle))) % 180 == 90:
+        return (h, w)
     return (w, h)
+
+
+def _rotated_pad_offset(pdx0: float, pdy0: float, base_angle: float, new_angle: float) -> tuple[float, float]:
+    diff = (new_angle - base_angle) % 360.0
+    if abs(diff) < 1e-3:
+        return (pdx0, pdy0)
+    rad = math.radians(diff)
+    ca, sa = math.cos(rad), math.sin(rad)
+    return (pdx0 * ca - pdy0 * sa, pdx0 * sa + pdy0 * ca)
 
 
 def _boxes_overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float], margin: float = 15.0) -> float:
@@ -65,15 +81,14 @@ def solve_pcb_silkscreen(
     for des, comp in pcb.components.items():
         if placements and des in placements:
             nx, ny, nang, nlay = placements[des]
-            dx, dy = nx - comp.x, ny - comp.y
-            w, h = _comp_size(comp)
-            if int(abs(nang - comp.angle)) % 180 == 90:
-                w, h = h, w
-            cbox = (nx - w / 2.0, ny - h / 2.0, nx + w / 2.0, ny + h / 2.0, nlay)
-            comp_boxes[des] = cbox
+            w, h = _rotated_comp_size(comp, nang)
+            comp_boxes[des] = (nx - w / 2.0, ny - h / 2.0, nx + w / 2.0, ny + h / 2.0, nlay)
+            rot90 = int(round(abs(nang - comp.angle))) % 180 == 90
             for p in comp.pads:
-                px, py = p.x + dx, p.y + dy
-                pad_boxes.append((px - p.width / 2.0, py - p.height / 2.0, px + p.width / 2.0, py + p.height / 2.0, nlay))
+                rdx, rdy = _rotated_pad_offset(p.x - comp.x, p.y - comp.y, comp.angle, nang)
+                px, py = nx + rdx, ny + rdy
+                pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+                pad_boxes.append((px - pw / 2.0, py - ph / 2.0, px + pw / 2.0, py + ph / 2.0, nlay))
         else:
             comp_boxes[des] = (*comp.bbox, comp.layer_id)
             for p in comp.pads:
@@ -83,7 +98,6 @@ def solve_pcb_silkscreen(
     placed_silk: list[tuple[float, float, float, float, int]] = []
     result: dict[str, tuple[float, float, float, bool]] = {}
 
-    # Place larger ICs/connectors first, then passives
     sorted_des = sorted(
         pcb.components.keys(),
         key=lambda d: -((comp_boxes[d][2] - comp_boxes[d][0]) * (comp_boxes[d][3] - comp_boxes[d][1])),
@@ -112,18 +126,14 @@ def solve_pcb_silkscreen(
         for sx, sy in candidates:
             tb = (sx - half_tw, sy - half_th, sx + half_tw, sy + half_th)
             pen = 0.0
-            # Keep inside board outline
             if tb[0] < bx1 + 10.0 or tb[2] > bx2 - 10.0 or tb[1] < by1 + 10.0 or tb[3] > by2 - 10.0:
                 pen += 5000.0
-            # Never overlap pads on same side or through-hole
             for px1, py1, px2, py2, plid in pad_boxes:
                 if plid in {lid, 12} and _boxes_overlap_area(tb, (px1, py1, px2, py2), margin=4.0) > 0:
                     pen += 2000.0
-            # Never overlap vias
             for vx, vy, vr in via_pts:
                 if tb[0] - vr <= vx <= tb[2] + vr and tb[1] - vr <= vy <= tb[3] + vr:
                     pen += 800.0
-            # Avoid existing silkscreen labels on same side
             for ox1, oy1, ox2, oy2, olid in placed_silk:
                 if olid == lid and _boxes_overlap_area(tb, (ox1, oy1, ox2, oy2), margin=3.0) > 0:
                     pen += 1200.0
@@ -157,23 +167,21 @@ def synthesize_emc_keepouts(
                     hv_nets.add(p.net)
 
     for des, comp in sorted(pcb.components.items()):
-        w, h = _comp_size(comp)
         if placements and des in placements:
             cx, cy, ang, _lid = placements[des]
-            if int(abs(ang - comp.angle)) % 180 == 90:
-                w, h = h, w
+            w, h = _rotated_comp_size(comp, ang)
         else:
             cx, cy = comp.x, comp.y
+            w, h = _comp_size(comp)
 
         u_des = des.upper()
-        # 1. Crystals (X*) & Power Inductors (L*): L1 TOP no-pours ONLY (NEVER cut L2_GND layer 15!)
         if u_des.startswith("X") or (u_des.startswith("L") and not u_des.startswith("LED") and max(w, h) >= 120.0):
             halo = 25.0
             poly = [
                 (_snap5(cx - w / 2 - halo), _snap5(cy - h / 2 - halo)),
                 (_snap5(cx + w / 2 + halo), _snap5(cy - h / 2 - halo)),
                 (_snap5(cx + w / 2 + halo), _snap5(cy + h / 2 + halo)),
-                (_snap5(cx - w / 2 + halo if False else cx - w / 2 - halo), _snap5(cy + h / 2 + halo)),
+                (_snap5(cx - w / 2 - halo), _snap5(cy + h / 2 + halo)),
             ]
             regions.append(
                 RegionSpec(
@@ -184,7 +192,6 @@ def synthesize_emc_keepouts(
                 )
             )
 
-        # 2. High-voltage 220VAC connectors / relay contact pads: all copper layers no-pours
         touches_hv = any(p.net in hv_nets for p in comp.pads)
         if touches_hv and u_des.startswith(("CN", "J", "TB")):
             halo_hv = 45.0
@@ -211,16 +218,15 @@ def auto_place_pcb(
     pcb: ParsedPcb,
     *,
     seed: int = 42,
-    iterations: int = 1200,
+    iterations: int = 1400,
     auto_resize_board: bool = False,
 ) -> dict[str, Any]:
-    """Compute zero-overlap, satellite-bound, HV-isolated placement for all PCB components."""
+    """Compute zero-overlap, pin-rotation-untangled, inline-TVS & satellite-bound PCB placement."""
     rng = random.Random(seed)
     comps = pcb.components
     if not comps:
         return {"placements": {}, "regions": [], "stats": {"components": 0, "hpwl_before": 0.0, "hpwl_after": 0.0}}
 
-    # Determine board rectangle (auto-size with 2.4x total courtyard area if tiny or requested)
     bx1, by1, bx2, by2 = pcb.board_bbox
     total_part_area = sum(_comp_size(c)[0] * _comp_size(c)[1] for c in comps.values())
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
@@ -237,8 +243,8 @@ def auto_place_pcb(
     margin = 65.0
     ix1, iy1, ix2, iy2 = bx1 + margin, by1 + margin, bx2 - margin, by2 - margin
 
-    # Build signal net -> [(des, local_pad_dx, local_pad_dy, net)] map
-    net_members: dict[str, list[tuple[str, float, float]]] = {}
+    # Build signal net -> [(des, local_pad_dx, local_pad_dy, base_angle)] map
+    net_members: dict[str, list[tuple[str, float, float, float]]] = {}
     hv_refs: set[str] = set()
     for des, c in comps.items():
         for p in c.pads:
@@ -247,7 +253,7 @@ def auto_place_pcb(
             if HV_NET_RE.search(p.net):
                 hv_refs.add(des)
             if not POWER_RAIL_RE.match(p.net):
-                net_members.setdefault(p.net, []).append((des, p.x - c.x, p.y - c.y))
+                net_members.setdefault(p.net, []).append((des, p.x - c.x, p.y - c.y, c.angle))
         if des.upper().startswith("RLY"):
             hv_refs.add(des)
 
@@ -257,8 +263,14 @@ def auto_place_pcb(
             if len(mems) < 2 or len(mems) > 25:
                 continue
             w_net = 4.0 if VCAP_OR_XTAL_RE.search(net) else 1.0
-            xs = [pos_map[d][0] + pdx for d, pdx, _pdy in mems if d in pos_map]
-            ys = [pos_map[d][1] + pdy for d, _pdx, pdy in mems if d in pos_map]
+            xs: list[float] = []
+            ys: list[float] = []
+            for d, pdx0, pdy0, base_a in mems:
+                if d in pos_map:
+                    cx, cy, cur_a, _lid = pos_map[d]
+                    rdx, rdy = _rotated_pad_offset(pdx0, pdy0, base_a, cur_a)
+                    xs.append(cx + rdx)
+                    ys.append(cy + rdy)
             if len(xs) >= 2:
                 total += w_net * ((max(xs) - min(xs)) + (max(ys) - min(ys)))
         return total
@@ -266,23 +278,22 @@ def auto_place_pcb(
     initial_pos = {d: (c.x, c.y, c.angle, c.layer_id) for d, c in comps.items()}
     hpwl_before = _compute_hpwl(initial_pos)
 
-    # Identify Masters (ICs, Connectors, Relays, Crystals, Inductors) vs 2-3 pin Satellites
     masters: list[str] = []
-    satellites: dict[str, tuple[str, float, float]] = {}  # sat_des -> (parent_des, offset_x, offset_y)
+    satellites: dict[str, tuple[str, float, float]] = {}
+    inline_chains: dict[str, tuple[str, str, float]] = {}  # prot_des -> (conn_des, ic_des, t_ratio)
     fiducials: list[str] = []
     connectors: list[str] = []
 
-    master_set = {
-        d
-        for d, c in comps.items()
-        if d.upper().startswith(("U", "CN", "J", "USB", "RJ", "SIM", "RLY", "K", "SW")) or len(c.pads) >= 4
-    }
+    conn_set = {d for d in comps if d.upper().startswith(("CN", "J", "USB", "RJ", "SIM")) and not d.upper().startswith("JP")}
+    ic_set = {d for d, c in comps.items() if d.upper().startswith("U") or len(c.pads) >= 6}
+    master_set = conn_set | ic_set | {d for d in comps if d.upper().startswith(("RLY", "K", "SW"))}
+
     for d in sorted(comps):
         ud = d.upper()
         if ud.startswith("MARK"):
             fiducials.append(d)
             continue
-        if ud.startswith(("CN", "J", "USB", "RJ", "SIM")) and not ud.startswith("JP"):
+        if d in conn_set:
             connectors.append(d)
             masters.append(d)
             continue
@@ -290,17 +301,33 @@ def auto_place_pcb(
             masters.append(d)
             continue
 
-        # Try binding passive satellite to its tightest-coupled master IC/connector
+        # Check if this is an Inline Surge/ESD Protector (`D*`, `TVS*`, `RV*`, `F*`) bridging Connector <-> IC!
+        if ud.startswith(("D", "TVS", "RV", "F")) and not ud.startswith("FB"):
+            touched_conns: set[str] = set()
+            touched_ics: set[str] = set()
+            for p in comps[d].pads:
+                if not p.net or POWER_RAIL_RE.match(p.net):
+                    continue
+                for peer_d, _, _, _ in net_members.get(p.net, []):
+                    if peer_d in conn_set:
+                        touched_conns.add(peer_d)
+                    elif peer_d in ic_set:
+                        touched_ics.add(peer_d)
+            if touched_conns and touched_ics:
+                t_ratio = 0.25 if ud.startswith("F") else 0.36
+                inline_chains[d] = (sorted(touched_conns)[0], sorted(touched_ics)[0], t_ratio)
+                continue
+
+        # Otherwise bind passive satellite to its tightest-coupled master IC/connector
         best_parent: tuple[float, str, float, float] | None = None
         for p in comps[d].pads:
             if not p.net or POWER_RAIL_RE.match(p.net):
                 continue
             peers = [m for m in net_members.get(p.net, []) if m[0] in master_set and m[0] != d]
             if peers:
-                par_d, pdx, pdy = peers[0]
+                par_d, pdx, pdy, _ba = peers[0]
                 prio = 10.0 if VCAP_OR_XTAL_RE.search(p.net) else 2.0
                 if best_parent is None or prio > best_parent[0]:
-                    # Offset satellite just outside parent courtyard in the direction of the pin
                     pw, ph = _comp_size(comps[par_d])
                     sw, sh = _comp_size(comps[d])
                     norm = math.hypot(pdx, pdy) or 1.0
@@ -312,10 +339,8 @@ def auto_place_pcb(
         else:
             masters.append(d)
 
-    # Seed initial positions by hardware functional domain
     pos: dict[str, tuple[float, float, float, int]] = {}
 
-    # 1. Place asymmetric corner fiducials (`MARK1..4`)
     corner_pts = [
         (bx1 + 120.0, by1 + 120.0),
         (bx2 - 120.0, by1 + 120.0),
@@ -326,7 +351,6 @@ def auto_place_pcb(
         cx_f, cy_f = corner_pts[idx % len(corner_pts)]
         pos[fdes] = (_snap5(cx_f), _snap5(cy_f), 0.0, 1)
 
-    # 2. Place connectors along perimeter (HV connectors on East edge, LV connectors on West/North/South)
     hv_conns = [d for d in connectors if d in hv_refs]
     lv_conns = [d for d in connectors if d not in hv_refs]
     for idx, cd in enumerate(hv_conns):
@@ -345,7 +369,6 @@ def auto_place_pcb(
         else:
             pos[cd] = (_snap5(ix1 + frac * (ix2 - ix1) * 0.75), _snap5(iy1 + h / 2.0), 0.0, 1)
 
-    # 3. Seed interior masters by zone (HV East, Power NW, MCU/Digital Center)
     movable_masters = [d for d in masters if d not in pos]
     for idx, d in enumerate(movable_masters):
         if d in hv_refs:
@@ -361,23 +384,34 @@ def auto_place_pcb(
             zy = by1 + bh * (0.25 + 0.50 * (((r_i % cols) + 0.5) / cols))
         pos[d] = (_snap5(zx), _snap5(zy), comps[d].angle, comps[d].layer_id)
 
-    def _sync_satellites(pmap: dict[str, tuple[float, float, float, int]]) -> None:
-        for idx_s, (sdes, (pdes, ox, oy)) in enumerate(satellites.items()):
-            px, py, pang, plid = pmap[pdes]
-            jitter = ((idx_s % 5) - 2) * 22.0
-            sx = min(ix2 - 20.0, max(ix1 + 20.0, px + ox + (jitter if abs(ox) < abs(oy) else 0.0)))
-            sy = min(iy2 - 20.0, max(iy1 + 20.0, py + oy + (jitter if abs(ox) >= abs(oy) else 0.0)))
-            pmap[sdes] = (_snap5(sx), _snap5(sy), pang, plid)
+    def _sync_dependents(pmap: dict[str, tuple[float, float, float, int]]) -> None:
+        # 1. Collinear Inline TVS / Fuse chain placement (`Connector -> Protector -> IC`)
+        for pdes_c, (cdes, udes, t_rat) in inline_chains.items():
+            cx0, cy0, _, clid = pmap[cdes]
+            ux0, uy0, _, _ = pmap[udes]
+            ix_p = min(ix2 - 25.0, max(ix1 + 25.0, cx0 + (ux0 - cx0) * t_rat))
+            iy_p = min(iy2 - 25.0, max(iy1 + 25.0, cy0 + (uy0 - cy0) * t_rat))
+            cur_ang = pmap.get(pdes_c, (0.0, 0.0, comps[pdes_c].angle, clid))[2]
+            pmap[pdes_c] = (_snap5(ix_p), _snap5(iy_p), cur_ang, clid)
 
-    _sync_satellites(pos)
+        # 2. Rotate satellite offset with parent IC rotation!
+        for idx_s, (sdes, (pdes, ox0, oy0)) in enumerate(satellites.items()):
+            px, py, pang, plid = pmap[pdes]
+            rox, roy = _rotated_pad_offset(ox0, oy0, comps[pdes].angle, pang)
+            jitter = ((idx_s % 5) - 2) * 22.0
+            sx = min(ix2 - 20.0, max(ix1 + 20.0, px + rox + (jitter if abs(rox) < abs(roy) else 0.0)))
+            sy = min(iy2 - 20.0, max(iy1 + 20.0, py + roy + (jitter if abs(rox) >= abs(roy) else 0.0)))
+            cur_sang = pmap.get(sdes, (0.0, 0.0, pang, plid))[2]
+            pmap[sdes] = (_snap5(sx), _snap5(sy), cur_sang, plid)
+
+    _sync_dependents(pos)
 
     def _energy(pmap: dict[str, tuple[float, float, float, int]]) -> float:
         cost = _compute_hpwl(pmap)
-        # Courtyard overlap + HV creepage moat penalty among masters
         m_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
         for d in masters:
-            x, y, _a, _l = pmap[d]
-            w, h = _comp_size(comps[d])
+            x, y, ang, _l = pmap[d]
+            w, h = _rotated_comp_size(comps[d], ang)
             tb = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
             if tb[0] < ix1 or tb[2] > ix2 or tb[1] < iy1 or tb[3] > iy2:
                 cost += 20_000.0
@@ -393,43 +427,51 @@ def auto_place_pcb(
                     cost += ov * (25.0 if req_margin > 100.0 else 8.0)
         return cost
 
-    # 4. Simulated Annealing over movable masters
-    if len(movable_masters) >= 2:
+    # 4. Simulated Annealing over movable masters (Position + Discrete 90-deg Pin-Untangling Rotation!)
+    if movable_masters:
         cur_e = _energy(pos)
         temp = max(200.0, bw * 0.25)
         for _step in range(iterations):
             d = rng.choice(movable_masters)
             old_val = pos[d]
-            w, h = _comp_size(comps[d])
-            span = max(35.0, temp * 0.9)
-            nx = _snap5(min(ix2 - w / 2.0, max(ix1 + w / 2.0, old_val[0] + rng.uniform(-span, span))))
-            ny = _snap5(min(iy2 - h / 2.0, max(iy1 + h / 2.0, old_val[1] + rng.uniform(-span, span))))
-            pos[d] = (nx, ny, old_val[2], old_val[3])
-            _sync_satellites(pos)
+            if rng.random() < 0.25:
+                # Propose a 90/180/270 degree rotation to untangle pin ratsnests!
+                nang = (old_val[2] + rng.choice((90.0, 180.0, 270.0))) % 360.0
+                w, h = _rotated_comp_size(comps[d], nang)
+                nx = _snap5(min(ix2 - w / 2.0, max(ix1 + w / 2.0, old_val[0])))
+                ny = _snap5(min(iy2 - h / 2.0, max(iy1 + h / 2.0, old_val[1])))
+                pos[d] = (nx, ny, nang, old_val[3])
+            else:
+                w, h = _rotated_comp_size(comps[d], old_val[2])
+                span = max(35.0, temp * 0.9)
+                nx = _snap5(min(ix2 - w / 2.0, max(ix1 + w / 2.0, old_val[0] + rng.uniform(-span, span))))
+                ny = _snap5(min(iy2 - h / 2.0, max(iy1 + h / 2.0, old_val[1] + rng.uniform(-span, span))))
+                pos[d] = (nx, ny, old_val[2], old_val[3])
+            _sync_dependents(pos)
             new_e = _energy(pos)
             delta = new_e - cur_e
             if delta <= 0 or rng.random() < math.exp(-delta / max(1.0, temp)):
                 cur_e = new_e
             else:
                 pos[d] = old_val
-                _sync_satellites(pos)
+                _sync_dependents(pos)
             temp *= 0.996
 
-    # 5. Deterministic Push-Apart Courtyard Legalization across ALL components (guarantees 0 overlaps!)
+    # 5. Deterministic Push-Apart Courtyard Legalization across ALL components
     all_movable = [d for d in sorted(comps) if d not in fiducials]
-    for _pass in range(90):
+    for _pass in range(95):
         moved_any = False
         for i in range(len(all_movable)):
             d1 = all_movable[i]
             x1, y1, a1, l1 = pos[d1]
-            w1, h1 = _comp_size(comps[d1])
+            w1, h1 = _rotated_comp_size(comps[d1], a1)
             b1 = (x1 - w1 / 2.0, y1 - h1 / 2.0, x1 + w1 / 2.0, y1 + h1 / 2.0)
             for j in range(i + 1, len(all_movable)):
                 d2 = all_movable[j]
                 x2, y2, a2, l2 = pos[d2]
                 if l1 != l2:
                     continue
-                w2, h2 = _comp_size(comps[d2])
+                w2, h2 = _rotated_comp_size(comps[d2], a2)
                 b2 = (x2 - w2 / 2.0, y2 - h2 / 2.0, x2 + w2 / 2.0, y2 + h2 / 2.0)
                 clearance = 130.0 if ((d1 in hv_refs) != (d2 in hv_refs)) else 20.0
                 ox = min(b1[2] + clearance / 2.0, b2[2] + clearance / 2.0) - max(b1[0] - clearance / 2.0, b2[0] - clearance / 2.0)
@@ -459,6 +501,20 @@ def auto_place_pcb(
         if not moved_any:
             break
 
+    # 6. Post-Legalization 180-deg Polarity Flip Sweep (zero bbox change -> preserves 0-overlap while uncrossing pins!)
+    rotations_optimized = 0
+    for d in all_movable:
+        if d in connectors:
+            continue
+        x0, y0, a0, l0 = pos[d]
+        base_hpwl = _compute_hpwl(pos)
+        flipped_a = (a0 + 180.0) % 360.0
+        pos[d] = (x0, y0, flipped_a, l0)
+        if _compute_hpwl(pos) < base_hpwl - 2.0:
+            rotations_optimized += 1
+        else:
+            pos[d] = (x0, y0, a0, l0)
+
     hpwl_after = _compute_hpwl(pos)
     silk_map = solve_pcb_silkscreen(pcb, pos)
     keepouts = synthesize_emc_keepouts(pcb, pos)
@@ -485,6 +541,8 @@ def auto_place_pcb(
             "components_placed": len(updates),
             "masters_count": len(masters),
             "satellites_bound": len(satellites),
+            "inline_protectors_aligned": len(inline_chains),
+            "rotations_untangled": rotations_optimized,
             "fiducials_placed": len(fiducials),
             "keepouts_generated": len(keepouts),
             "hpwl_before_mil": round(hpwl_before, 1),

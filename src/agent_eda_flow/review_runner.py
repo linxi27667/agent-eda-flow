@@ -21,6 +21,7 @@ from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pc
 from .ibom import render_ibom_html
 from .pcb_audit import audit_pcb_geometry, render_pcb_audit_svg
 from .physics_solver import solve_schematic_physics
+from .si_pi_engine import audit_pcb_power_integrity
 from .spec_gate import validate_design_spec
 
 
@@ -42,11 +43,13 @@ def run_one_shot_review(
     docs = load_project_docs(project_path)
     has_pcb = any(d.doc_type == "PCB" for d in docs)
     pcb_res: dict[str, Any] | None = None
+    pi_res: dict[str, Any] | None = None
     artifacts: dict[str, str] = {}
 
     if has_pcb:
         pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
         pcb_res = audit_pcb_geometry(pcb)
+        pi_res = audit_pcb_power_integrity(pcb)
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
             svg_file = out_dir / "pcb_audit.svg"
@@ -57,7 +60,7 @@ def run_one_shot_review(
             artifacts["ibom_html"] = str(ibom_file.resolve())
 
     eprj3_gates: dict[str, Any] | None = None
-    if (project_path.is_dir() and (project_path / "project.eprj3").exists()) or project_path.suffix.lower() == ".eprj3":
+    if (project_path.is_dir() and any(project_path.glob("*.eprj3"))) or project_path.suffix.lower() == ".eprj3":
         edir = project_path if project_path.is_dir() else project_path.parent
         eprj3_gates = run_full_eprj3_gates(edir)
 
@@ -85,6 +88,7 @@ def run_one_shot_review(
             "bom_potential_savings_cny": bom_res["summary"]["potential_feeder_savings_cny"],
             "pcb_errors": pcb_res["summary"]["error_count"] if pcb_res else None,
             "pcb_warnings": pcb_res["summary"]["warning_count"] if pcb_res else None,
+            "power_rails_ir_drop": pi_res["rails"] if pi_res else [],
             "eprj3_gates_passed": eprj3_gates["passed"] if eprj3_gates else None,
         },
         "artifacts": artifacts,
@@ -94,5 +98,6 @@ def run_one_shot_review(
             "physics_and_esd": physics_res["findings"][:15],
             "bom_basic_swaps": bom_res["basic_replacements"][:15],
             "pcb": (pcb_res["findings"][:20] if pcb_res else []),
+            "power_integrity": (pi_res["pi_warnings"] if pi_res else []),
         },
     }

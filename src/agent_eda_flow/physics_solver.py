@@ -98,7 +98,7 @@ def parse_eng_value(raw: str, expected_kind: str | None = None) -> float | None:
 
 
 NON_RAIL_SIGNAL_RE = re.compile(
-    r"(^|_)(FB|ADJ|VFB|FEEDBACK|SENSE|SNS|ADC|AIN|EN|SHDN|PG|PGOOD|SW|LX|BOOT|BST)($|_|\d)",
+    r"(^|_)(FB|ADJ|VFB|FEEDBACK|SENSE|SNS|ADC|AIN|EN|SHDN|PG|PGOOD|SW|LX|BOOT|BST|UART|TX|RX|TXD|RXD|SDA|SCL|MOSI|MISO|SCK|CLK|PWM|OUT\d+)($|_|\d)",
     re.IGNORECASE,
 )
 

@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.4.0 (23 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.5.0 (27 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 
 from . import __version__
 from .audit import audit_enet_data
+from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
 from .bom_optimizer import optimize_bom_from_enet
 from .diff_engine import diff_projects
@@ -28,8 +29,15 @@ from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
 from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .review_runner import run_one_shot_review
+from .si_pi_engine import (
+    audit_pcb_power_integrity,
+    build_stackup_design_profile,
+    calc_ipc2152_trace_current,
+    solve_width_for_target_impedance,
+)
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
+from .spice_gen import generate_spice_deck
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -118,15 +126,35 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_route",
-        "description": "Auto-route PCB signals on outer layers (L1 H-bias / L4 V-bias) via built-in 45-deg Negotiated-Congestion A* or headless Freerouting + post-route Dog-Bone fanout & POURs.",
+        "description": "Auto-route PCB signals on outer layers via built-in 45-deg Steiner A* (+ 135-deg diff length tuning) or headless Freerouting + post-route Dog-Bone fanout & POURs.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "engine": {"type": "string", "enum": ["builtin", "freerouting"]},
+                "stackup_code": {"type": "string"},
                 "grid_mil": {"type": "number"},
                 "with_fanout_and_pour": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_auto_layout",
+        "description": "One-click autonomous PCB compiler: Stackup SI Profile -> Pin-Rotation SA Place + Inline TVS -> Steiner/Freerouting Route + Diff Tuning -> Pour -> Silk -> 10-Gate + IPC-2152 PI + Official eprj3 DRC.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "stackup_code": {"type": "string"},
+                "engine": {"type": "string", "enum": ["builtin", "freerouting"]},
+                "grid_mil": {"type": "number"},
+                "seed": {"type": "integer"},
+                "auto_resize_board": {"type": "boolean"},
+                "svg_out": {"type": "string"},
+                "ibom_out": {"type": "string"},
             },
             "required": ["project_path"],
         },
@@ -280,6 +308,50 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "eda_calc_impedance",
+        "description": "JLCPCB stackup electromagnetic field solver (50-ohm Microstrip/CPWG, 90-ohm USB diff, 100-ohm ETH/CAN diff) across 7628, 3313, 1080, and 2L stackups.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stackup_code": {"type": "string"},
+                "mode": {"type": "string", "enum": ["cpwg", "microstrip", "diff"]},
+                "target_ohm": {"type": "number"},
+                "gap_mil": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "eda_audit_power_integrity",
+        "description": "IPC-2152 trace ampacity / temp-rise calculator and routed PCB power-rail IR-drop (dV) & neck-width auditor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "width_mil": {"type": "number"},
+                "length_mil": {"type": "number"},
+                "current_a": {"type": "number"},
+                "cu_oz": {"type": "number"},
+                "delta_t_c": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "eda_export_spice",
+        "description": "Generate a ready-to-run ngspice / LTspice .cir simulation deck directly from .eprj3, .epro2, or .enet (supports focus_net neighborhood slicing).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "focus_net": {"type": "string"},
+                "stim_net": {"type": "string"},
+                "hops": {"type": "integer"},
+                "out_cir": {"type": "string"},
+                "run_ngspice": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
         "name": "eda_eprj3_gates",
         "description": "Run the 4 official easyeda-eprj3 v2.2.11 offline gates (validate, erc, lint-layout, drc) on an .eprj3 project folder.",
         "inputSchema": {
@@ -343,6 +415,19 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             engine=str(args.get("engine", "builtin")),
             grid_mil=float(args.get("grid_mil", 15.0)),
             with_fanout_and_pour=bool(args.get("with_fanout_and_pour", True)),
+            stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
+        )
+    if name == "eda_auto_layout":
+        return run_autonomous_layout(
+            Path(args["project_path"]),
+            out_path=Path(args["out_path"]) if args.get("out_path") else None,
+            stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
+            engine=str(args.get("engine", "builtin")),
+            grid_mil=float(args.get("grid_mil", 15.0)),
+            seed=int(args.get("seed", 42)),
+            auto_resize_board=bool(args.get("auto_resize_board", True)),
+            svg_out=Path(args["svg_out"]) if args.get("svg_out") else None,
+            ibom_out=Path(args["ibom_out"]) if args.get("ibom_out") else None,
         )
     if name == "eda_pcb_pour_and_fanout":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -384,6 +469,41 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             out_dir=Path(args["out_dir"]) if args.get("out_dir") else None,
             pcb_title=args.get("pcb_title"),
             live_stock=bool(args.get("live_stock", False)),
+        )
+    if name == "eda_calc_impedance":
+        scode = str(args.get("stackup_code", "JLC04161H-7628"))
+        if args.get("target_ohm") is not None:
+            return solve_width_for_target_impedance(
+                scode,
+                mode=str(args.get("mode", "cpwg")),
+                target_ohm=float(args["target_ohm"]),
+                gap_or_space_mil=float(args.get("gap_mil", 10.0)),
+            )
+        return build_stackup_design_profile(scode)
+    if name == "eda_audit_power_integrity":
+        out_pi: dict[str, Any] = {}
+        if args.get("width_mil") is not None:
+            out_pi["trace_calc"] = calc_ipc2152_trace_current(
+                float(args["width_mil"]),
+                float(args.get("length_mil", 1000.0)),
+                cu_oz=float(args.get("cu_oz", 1.0)),
+                delta_t_c=float(args.get("delta_t_c", 20.0)),
+                load_current_a=float(args.get("current_a", 2.0)),
+            )
+        if args.get("project_path"):
+            docs = load_project_docs(Path(args["project_path"]))
+            pcb = parse_pcb_from_docs(docs)
+            out_pi["pcb_power_integrity"] = audit_pcb_power_integrity(pcb, cu_oz=float(args.get("cu_oz", 1.0)))
+        return out_pi
+    if name == "eda_export_spice":
+        enet = _load_any_netlist(args["project_path"])
+        return generate_spice_deck(
+            enet,
+            focus_net=args.get("focus_net"),
+            stim_net=args.get("stim_net"),
+            hops=int(args.get("hops", 2)),
+            out_cir=Path(args["out_cir"]) if args.get("out_cir") else None,
+            run_ngspice=bool(args.get("run_ngspice", False)),
         )
     if name == "eda_eprj3_gates":
         return run_full_eprj3_gates(Path(args["eprj3_dir"]))
