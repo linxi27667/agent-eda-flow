@@ -157,14 +157,45 @@ uv run python evals/multi_model_bench.py --vendor DeepSeek --model deepseek-chat
 
 ---
 
-## 五、测试与质量门禁
+## 五、开源硬件工程与四层板 EMC 实战宝典（13 篇深度手册 + Agent Skill）
+
+除可执行 CLI / MCP 引擎外，本仓库在 [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 中完整开源了从 `450+` 器件四层工业控制板（`STM32F407 + 4G Cat.1/GNSS + 百兆以太网 + NFC + 10路光耦 + 6路24V高边输出 + 3路220VAC继电器`，双轮 `0-DRC` 量产定版）实战炼化出的 **13 篇硬件工程与嘉立创 EDA 自动化宝典**——既可供硬件工程师/朋友直接作为四层板设计手册精读，也可挂载给任意 AI Agent 按需加载：
+
+- **Skill 总入口**：[`skills/agent-eda-flow/SKILL.md`](skills/agent-eda-flow/SKILL.md)（零猜参数速抄 + 原理图/四层板双八大红线 + 渐进式手册路由表）
+
+### A. 原理图从零推导、LCSC 标准化与画布防呆系列（7 篇）
+
+| 编号 | 实战手册 | 核心干货 |
+| :---: | :--- | :--- |
+| **SCH-00** | [从零设计标准外围电路与绘制整板原理图完整专家篇](skills/agent-eda-flow/references/sch-00-peripheral-design-and-schematic-sop.md) | Datasheet 五站取数法、系统三张总账（LDO 结温 / 跨电压域 / TVS 钳位残压 $V_C$ 倒推耐压）、IC 六层标准外围壳、10 阶段 SOP 与五表冻结模板 |
+| **SCH-01** | [环境防掉线与嘉立创 EDA V4 批量 SDK 模板](skills/agent-eda-flow/references/sch-01-v4-batch-sdk-crystal-and-bento-frames.md) | `>>-` 跨页连接符左右旋转角真值表、`wire_4pin_crystal` 四脚晶振函数、`#000000` 黑虚线框 `assert_zero_frame_overflow` 零溢出代码 |
+| **SCH-02** | [原理图版式风格与零重叠几何算法](skills/agent-eda-flow/references/sch-02-bento-layout-style-and-zero-overlap.md) | 七大工程版式规范、棋盘大格（Bento Grid）满铺包络公式、4 脚无源晶振对角 4×独立 `GND` 画法、QFN/LQFP 阶梯扇出 |
+| **SCH-03** | [真实制板级硬件电路审查清单（国标 EMC & DFM）](skills/agent-eda-flow/references/sch-03-industrial-emc-dfm-review-checklist.md) | `24V` 三级防浪涌、`ME6217/TLV1117/AMS1117/MIC29302` 稳环与假负载、`100V SS310SMA` 续流防击穿、`LAN8720A/PN532/EG800AK` 死穴勘误 |
+| **SCH-04** | [嘉立创 LCSC 器件标准化与封装引脚核验手册](skills/agent-eda-flow/references/sch-04-lcsc-standardization-and-pin-verification.md) | 嘉立创系统库量产标准件 `C` 编号速查、射频 `DNP` / `TP-SMD-D1.0MM` / `Mark-Point-1mm` 零告警配方、`TAJA ±15mil` 与 SOT-223 防贴反死律 |
+| **SCH-05** | [原理图右侧图框外虚线框 PCB 布局建议面板规范](skills/agent-eda-flow/references/sch-05-offsheet-pcb-layout-callout-panel.md) | 不改 A4/A3 图框，在 `x = sheet_w + 60` 绘制 `#000000` 黑虚线框 + `#D60000` 鲜红加粗位号级 PCB 布局走线约束面板 |
+| **SCH-06** | [EasyEDA Pro 原理图重绘、四边换脚与同步 13 大避坑实录](skills/agent-eda-flow/references/sch-06-easyeda-schematic-and-sync-pitfalls.md) | `SYS_LIB` 脏库过滤、多子块主控 `sch_PrimitivePin.modify`、跨页符「先落符后画短线」网表绑定铁律、`doc reload` 自动存盘防误回滚 |
+
+### B. 四层板叠层分区、EMC 布局布线与零 DRC 量产签核系列（6 篇）
+
+| 编号 | 实战手册 | 核心干货 |
+| :---: | :--- | :--- |
+| **PCB-01** | [四层板叠层架构、功能分区与 MCU 四边零交叉换脚黄金准则](skills/agent-eda-flow/references/pcb-01-4layer-stackup-zoning-and-mcu-pinswap.md) | `L1-GND-PWR-L4` 全正片叠层、P0~P7 冲突裁决总纲、工业板 7 区物理隔离、**MCU 旋转角四边零飞线交叉动态换脚方法论**、四层去耦留孔原则 |
+| **PCB-02** | [晶振（ST `AN2867`）与开关电源电感（TI `SLVA477`）四层禁布区规范](skills/agent-eda-flow/references/pcb-02-an2867-crystal-and-buck-inductor-keepouts.md) | 正本清源：`L1 no-pours` 透出绿色 `L2_GND` 原理、**严禁挖穿 `L2_GND` 保 100% 实心法拉第静电屏蔽**、`VCAP_1/2` 原脚紧贴与散热孔绿油阻焊堤 |
+| **PCB-03** | [高速差分线、RMII、`50Ω` CPWG 射频零残桩与 EMC 走线铁律](skills/agent-eda-flow/references/pcb-03-highspeed-diff-rmii-rf-50ohm-cpwg.md) | 嘉立创 `7628`（`13.5 mil`）vs `3313`（`6.31 mil`）真 `50Ω` CPWG、RMII `33Ω`「贴发不贴收」、TVS 穿焊盘零残桩、射频 `DNP` 切向骑线与换层伴随回流地孔 |
+| **PCB-04** | [工业接口防护、`220VAC` 高压爬电开槽与「共地光耦禁割地槽」避坑](skills/agent-eda-flow/references/pcb-04-industrial-surge-220vac-creepage-and-opto.md) | 双路 `24V` 外供独立故障隔离链、`220VAC` `1.6mm` `pcb slot` 齐平四层 `>=2.54mm` 安规屏障与双面 `55~60 mil` 铜带、**共地光耦严禁割断 `L2_GND` 回流** |
+| **PCB-05** | [嘉立创 EDA 自动化 PCB 布局、`Region` 禁布区与离线丝印三维求解](skills/agent-eda-flow/references/pcb-05-automated-pcb-keepouts-and-silkscreen.md) | 移动器件前先删旧线防自动劈分残桩、四层 `Region` CLI 标准配方、离线丝印三维几何定理（同时避焊盘、避过孔、避铣槽与避阻容装配本体） |
+| **PCB-06** | [四层板 EMC 关键网先行、混合自动布线与零 DRC 铺铜闭环手册](skills/agent-eda-flow/references/pcb-06-4layer-emc-routing-pours-and-zero-drc.md) | 零猜参数速抄、双外层正交分流 + 后置 `zone.buffer(-18)` 包含性扇出、四步 `45°` 清洗、**9 大自动布线败笔 + 33 条嘉立创/二至四阶 SI/PI/SMT 深坑实证** |
+
+---
+
+## 六、测试与质量门禁
 
 ```bash
 uv run ruff check .
 uv run pytest -v
 ```
 
-包含干净仓隔离门禁、核心物理/电磁/路由算法单测、3 套参赛 `.eprj3` 端到端集成回归以及 27 工具 MCP JSON-RPC 往返验证。
+包含干净仓隔离门禁、13 篇开源实战宝典相对链接完整性门禁、核心物理/电磁/路由算法单测、3 套参赛 `.eprj3` 端到端集成回归以及 27 工具 MCP JSON-RPC 往返验证。
 
 ---
 

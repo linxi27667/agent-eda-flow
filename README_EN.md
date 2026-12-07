@@ -64,10 +64,43 @@ agent-eda-flow/
 ├── vendor/
 │   ├── easyeda-eprj3/           # Official MIT `easyeda/easyeda-eprj3-skill@2.2.11` (headless V4.1.94+ `eda.js` + offline gates)
 │   └── easyeda-format/          # Official MIT `easyeda/easyeda-format-skill` V4 JSON Schemas & validator
-├── examples/stm32f407-industrial-4g/
-├── skills/agent-eda-flow/SKILL.md
-└── tests/test_agent_eda_flow.py
+├── examples/
+│   ├── case1-555-typec-breath-led/          # Open .eprj3 benchmark 1: 1-click auto-layout -> 100/100 DRC
+│   ├── case2-4layer-mcu-emc-audit/          # Open .eprj3 benchmark 2: faulty vs fixed 4-layer EMC/DFM & BOM cost
+│   ├── case3-industrial-io-spice-handoff/   # Open .eprj3 benchmark 3: SPICE .cir, PR copper diff & C11 handoff
+│   └── stm32f407-industrial-4g/
+├── skills/agent-eda-flow/
+│   ├── SKILL.md                             # Progressive-disclosure AI Agent Skill & 16 hardware/EMC redlines
+│   └── references/                          # 13 battle-tested schematic & 4-layer EMC layout/routing manuals
+│       ├── sch-00..sch-06-*.md              # Datasheet-to-schematic SOP, Bento frames, 4-pin crystal, EMC review, LCSC & pitfalls
+│       └── pcb-01..pcb-06-*.md              # 4-layer stackup, MCU 4-edge pin-swap, AN2867 L2_GND, 50Ω CPWG, 220VAC slots & 33 pitfalls
+└── tests/
+    ├── test_agent_eda_flow.py
+    └── test_competition_cases.py
 ```
+
+---
+
+## Open-Source Hardware Engineering & 4-Layer EMC Playbook (13 Battle-Tested Guides)
+
+In addition to the executable Python/Node engines, [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) ships **13 comprehensive, production-proven hardware engineering & EasyEDA Pro automation manuals** distilled from zero-DRC 450+ component 4-layer industrial controller boards (`STM32F407 + 4G/GNSS + 100M Ethernet + NFC + Optocouplers + 24V High-Side PMOS + 220VAC Relays`) — ready for both human engineers and AI coding agents:
+
+- **Master Skill Entry**: [`skills/agent-eda-flow/SKILL.md`](skills/agent-eda-flow/SKILL.md)
+- **Schematic Design, Standardization & Automation (`7` Guides)**:
+  - [`sch-00` From-Zero Peripheral Circuit Derivation & 10-Stage Schematic SOP](skills/agent-eda-flow/references/sch-00-peripheral-design-and-schematic-sop.md)
+  - [`sch-01` Connection Self-Healing, `>>-` OPC Truth Table, `wire_4pin_crystal` & Zero-Overflow Bento Frames](skills/agent-eda-flow/references/sch-01-v4-batch-sdk-crystal-and-bento-frames.md)
+  - [`sch-02` 7 Schematic Layout Rules, Bento Tiling Math & Planar QFN/LQFP Fan-Out](skills/agent-eda-flow/references/sch-02-bento-layout-style-and-zero-overlap.md)
+  - [`sch-03` Production EMC (`GB/T 17626`) & DFM Schematic Review Checklist](skills/agent-eda-flow/references/sch-03-industrial-emc-dfm-review-checklist.md)
+  - [`sch-04` JLCPCB LCSC Part Standardization, Zero-Warning DNP & Pin/Pad Polarity Verification](skills/agent-eda-flow/references/sch-04-lcsc-standardization-and-pin-verification.md)
+  - [`sch-05` Off-Sheet Right-Side Red/Black PCB Layout Callout Panel Specification](skills/agent-eda-flow/references/sch-05-offsheet-pcb-layout-callout-panel.md)
+  - [`sch-06` 13 Real-World EasyEDA Pro Schematic, 4-Edge Pin-Swap & PCB Sync Pitfalls](skills/agent-eda-flow/references/sch-06-easyeda-schematic-and-sync-pitfalls.md)
+- **4-Layer PCB Stackup, EMC Placement, Hybrid Routing & Sign-Off (`6` Guides)**:
+  - [`pcb-01` 4-Layer `SIGNAL+POUR` Stackup, 7-Zone Floorplanning & MCU 4-Edge Zero-Crossing Pin-Swap](skills/agent-eda-flow/references/pcb-01-4layer-stackup-zoning-and-mcu-pinswap.md)
+  - [`pcb-02` ST `AN2867` Crystal & TI `SLVA477` Inductor Keepouts (Solid `L2_GND` Faraday Shielding)](skills/agent-eda-flow/references/pcb-02-an2867-crystal-and-buck-inductor-keepouts.md)
+  - [`pcb-03` Controlled-Impedance Diff Pairs, RMII Source Damping & Zero-Stub `50Ω` CPWG RF Routing](skills/agent-eda-flow/references/pcb-03-highspeed-diff-rmii-rf-50ohm-cpwg.md)
+  - [`pcb-04` Industrial `24V` Surge Chains, `220VAC` `pcb slot` Creepage & Shared-GND Optocoupler Return Rules](skills/agent-eda-flow/references/pcb-04-industrial-surge-220vac-creepage-and-opto.md)
+  - [`pcb-05` Automated PCB Keepout `Region` Recipes & 3-Theorem Offline Silkscreen Solver](skills/agent-eda-flow/references/pcb-05-automated-pcb-keepouts-and-silkscreen.md)
+  - [`pcb-06` 4-Layer EMC Critical-First Hybrid Routing, Inclusive Dog-Bone Fanout & 33 Production Pitfalls](skills/agent-eda-flow/references/pcb-06-4layer-emc-routing-pours-and-zero-drc.md)
 
 ---
 

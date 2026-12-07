@@ -1,20 +1,82 @@
 ---
 name: agent-eda-flow
-description: "EasyEDA Pro (.eprj3-first & offline .epro2) frontier EDA platform (v0.5.0, 25 CLI / 27 MCP): JLCPCB 7628/3313/1080 EM impedance & IPC-2152 IR-drop solver, 1-click auto-layout compiler, pin-rotation SA placer + inline TVS chains, Steiner 45-deg A* & Specctra/Freerouting router + 135-deg diff length tuning, post-route Dog-Bone fanout & 4-layer POURs, SPICE .cir deck generator, reverse physics/ESD, JLCPCB SMT optimizer, standalone iBOM, 10-gate PCB auditor + Red-Circle SVG, PR diff & agent-mcu-flow C11 handoff."
+description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源全栈硬件工程与四层板 EMC 自动化技能 (v0.5.0, 25 CLI / 27 MCP + 13 篇实战手册): 覆盖从零推导芯片外围与五表设计冻结、13 个国标 EMC 电路积木块、Bento 黑虚线框与四脚晶振规范、嘉立创 7628/3313 叠层阻抗与 IPC-2152 压降求解、引脚四向旋转 SA 自动布局与四边换脚、Steiner 45° A* / Freerouting 双引擎布线与 135° 差分等长、AN2867 L2_GND 法拉第屏蔽与 220VAC 铣槽隔离、10 门禁红圈 SVG 体检、立创 SMT 基础库省费、SPICE 仿真、iBOM 与 C11 固件交接。"
 ---
 
-# `agent-eda-flow` (`v0.5.0` · Frontier SI/PI + Autonomous Place/Route + SPICE + 10-Gate Sign-Off, 27 MCP Tools)
+# `agent-eda-flow` — 全栈硬件工程、四层板 EMC 布局布线与 10 门禁签核技能（`v0.5.0`）
 
-Works **100% offline** on `.eprj3` folders and `.epro2` archives via direct V4 container read/write (`<0.5s`, zero WebSocket timeouts), and automatically unlocks `Freerouting 2.5.0`, `ngspice`, and `lceda-pro`/`easyeda-pro` Desktop CLI (`V4.1.94+`) when installed.
+本技能将 **`agent-eda` 确定性离线引擎（25 CLI 子命令 / 27 stdio MCP 工具，`<0.5s` 直读写 V4 `.eprj3` 与 `.epro2` 零 WebSocket 超时）** 与 **13 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，同时支持 **AI 智能体自主成板（`auto-layout` `100/100` DRC）** 与 **人类工程师在环审板修图（`review` 红圈 SVG + 固件交接）**。
 
-1. **Stackup EM Impedance & Schematic Authoring**:
-   - `uv run agent-eda impedance --stackup JLC04161H-7628` (or `JLC04161H-3313` — `50Ω` CPWG/Microstrip, `90Ω` USB, `100Ω` ETH/CAN).
-   - `uv run agent-eda init --board <slug>` -> fill 5 tables -> `uv run agent-eda spec-check <spec>`
-   - `uv run agent-eda blocks export-eprj3 <block_id> --instance 0` · `uv run agent-eda lib-build --spec <chip.json> --dir <eprj3_dir>`
-2. **One-Click Autonomous Layout OR Modular Place / Route / Pour / Silkscreen**:
-   - **One-Click Closed-Loop (`100/100` DRC)**: `uv run agent-eda auto-layout --path <dir_or_epro2> --stackup JLC04161H-7628 [--engine builtin|freerouting] --svg <audit.svg> --ibom <ibom.html>`.
-   - **Step-by-Step**: `pcb-place` (`0°/90°/180°/270°` SA + collinear `Connector->TVS->IC` + `AN2867` `L1` keepouts) -> `pcb-route` (Steiner `45°` A* + `135°` diff trombone skew tuning + `>=8 mil`-dam Dog-Bone fanouts + `POUR`s) -> `pcb-silk`.
-3. **SPICE Simulation, IPC-2152 Power Integrity, Executive Review & MCU Handoff**:
-   - `uv run agent-eda spice --project <path> [--focus-net <net>] --out <deck.cir>`
-   - `uv run agent-eda pi-audit --path <path> --width 24 --length 1500 --current 2.0`
-   - `uv run agent-eda review --path <path> --out-dir <review_dir>` · `uv run agent-eda handoff --project-path <path> --out-dir <out>`
+---
+
+## 一、零猜参数 CLI / MCP 速抄区
+
+```bash
+# 0. 环境探测（自动发现本机 lceda-pro/easyeda-pro 桌面 CLI、JDK 21+/Freerouting 2.5.0 与 ngspice）
+uv run agent-eda detect
+
+# 1. 一键全自动闭环成板编译器（叠层SI阻抗 -> 引脚旋转SA布局+共线TVS -> Steiner/Freerouting布线+135°差分等长 -> 铺铜 -> 丝印 -> 100/100 DRC）
+uv run agent-eda auto-layout --path <EPRJ3_OR_EPRO2> --out <OUT_DIR> --stackup JLC04161H-7628 --svg <OUT_DIR>/audit.svg --ibom <OUT_DIR>/ibom.html
+
+# 2. 一键全栈硬件总审（<1s 单次解析：网表门禁 + Buck/LDO/ADC/ESD反向物理 + 立创省¥20/种换料费 + 10门禁红圈SVG + IPC-2152压降 + 离线iBOM）
+uv run agent-eda review --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle
+
+# 3. 嘉立创叠层阻抗精确反演（7628 vs 3313，对齐 Polar Si9000 ±0.2 mil）+ IPC-2152 实布电源轨压降审计
+uv run agent-eda impedance --stackup JLC04161H-7628
+uv run agent-eda pi-audit  --path <EPRJ3_OR_EPRO2> --width 24 --current 2.0
+
+# 4. 原理图前置五表冻结、13 个工业 EMC 积木块、陌生芯片安全建库、局部 SPICE .cir 仿真、PR 铜皮 Diff 与 C11 固件交接
+uv run agent-eda init --board <board_slug> && uv run agent-eda spec-check <WORK_DIR>/design-spec.md
+uv run agent-eda blocks list && uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
+uv run agent-eda lib-build --spec <chip_spec.json> --dir <EPRJ3_DIR>
+uv run agent-eda spice   --project <PATH> --focus-net MCU_ADC0 --out <OUT_DIR>/adc_filter.cir
+uv run agent-eda diff    --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg
+uv run agent-eda handoff --project-path <PATH> --out-dir <OUT_DIR>/handoff --project <NAME>
+```
+
+---
+
+## 二、不可违背的核心硬件与四层板 EMC 红线
+
+### A. 原理图设计与选型八大红线
+1. **未算清三张总账禁碰画布**：先通过 `design-spec.md` 冻结 **① 电源树与 LDO 结温账 $P_D \times R_{\theta JA}$、② 跨电压域电平隔离账、③ TVS 最大钳位残压 $V_C$ 倒推后级耐压账**（如 `24V` 电磁阀 `SMBJ33CA` 钳位 `53.3V`，续流管必选 `100V SS310SMA` 禁选 `40V SS34`；保险丝必选 `>=33V/36V` 禁选 `16V`）。
+2. **严防片内自生电源误灌与特殊脚锁死**：`STM32 VCAP_1/2`、`LAN8720A VDDCR`、`PN532 Pin39 DVDD` 均为片内稳压输出脚，严禁外灌 `3.3V`；双运放空闲半边必接成接地跟随器防自激；MCU 上电高阻期所有驱动基极/使能脚必配默认安全态下拉。
+3. **电容介质与电阻功率严格降额**：常通限流电阻功耗 $\le 50\%$ 额定功率（`24V/5.1kΩ` 必上 `1206 1/4W`）；晶振/射频/补偿 pF 电容强制 `50V C0G`；`24V` `uF` 级 MLCC 升 `1206 50V X7R` 防直流偏压暴跌；射频并联预留匹配电容与 `Mark-Point-1mm`（`MARK1..4`）设 `addIntoBom=false, addIntoPcb=true`。
+4. **版式与连线零歧义**：模块间信号 100% 用 `>>-` `Off-Page-Connector`（`netports == 0, named_wires == 0`，**先落跨页符再画水平短线**）；未使用引脚打 `noConnected` 蓝 `X`；4 脚无源晶振统一采用「对角反对称 4×独立 `GND`」画法；模块框统一用 `#000000` 黑色虚线棋盘大格并通过零溢出校验。
+
+### B. 四层工业板布局、布线与 SMT 量产八大红线
+1. **全四层 `SIGNAL` 正片 + 正片 `POUR`，`L2/L3` 零信号线**：`L1 Top`（水平优先） / `L2 Inner1 GND`（100% 连续参考地） / `L3 Inner2 PWR`（`unary_union` 单块无碎片电源多边形，相邻岛间隙 `20~22 mil`） / `L4 Bottom`（垂直优先）；**严禁内层翻负片 `PLANE`，严禁信号线钻入 `L2/L3` 切碎平面**。
+2. **晶振与屏蔽电感保留 100% 实心 `L2_GND`（ST `AN2867` §7.2 & TI `SLVA477`）**：顶层 `L1` 设 `no-pours`（2D 露出绿色 `L2_GND` 属标准现象），**严禁挖穿晶振或屏蔽电感正下方的 `L2_GND`**；晶振 `L3` 挖空窗外扩包入整圈法拉第地孔环，消除 `~806 MHz` $\lambda/4$ 悬浮谐振条。
+3. **`220VAC` 全四层安规挖空 + `pcb slot` 物理铣槽，共地光耦禁割地槽**：仅 `220VAC` 强电继电器触点与 `1500Vrms` 网变次级执行全四层挖空（`RLY` 初次级加开 `1.2~1.6mm` `pcb slot` 齐平四层屏障，四层强弱电净距 `>= 100 mil / 2.54 mm`，过孔距槽壁 `>= 28 mil`）；**无独立隔离电源的共地光耦下方严禁割断 `L2_GND`**！
+4. **MCU 四边零交叉顺向换脚 + `VCAP` 原脚紧贴**：按 PCB 上主控实际旋转角（`Pin 1` 方位）将可换外设（`SPI2<->SPI3`、`USART`、`GPIO`）顺向重分配至面朝目标象限的物理边；`VCAP_1/2` 贴死原引脚（`<3.5~9mm` 禁左右互换）。
+5. **叠层受控阻抗、TVS 穿焊盘零残桩与 `135°` 差分等长**：用 `agent-eda impedance` 反演真实叠层线宽（如 `JLC04161H-7628` `50Ω` CPWG = `13.26~13.5 mil`；`3313` = `6.31 mil`）；射频并联 `DNP` 电容切向骑线（`Stub = 0.0 mil`）；端口走线直穿 TVS 焊盘中心，直连走廊禁蛇形，芯片侧用纯 `135°` 梯形波配平至 `<= 10 mil`。
+6. **后置包含性扇出顺序铁律**：**严禁信号布线前盲打全板去耦过孔笼堵死 QFP**！必须先 100% 闭合双外层普通信号并完成四步 `45°` 美学清洗（`nonOrthogonal=0, acuteAngles=0, singleLayerVias=0`），最后执行满足 `l3_zone.buffer(-18).contains(via)` 的纯 `0°/45°` `>=20 mil` Dog-Bone 扇出。
+7. **嘉立创免费工艺与 SMT 绿油阻焊堤**：全板过孔统一 **`>= 24.0 / 12.0 mil`（`0.61/0.305 mm` 免费标准孔，禁 `<0.3mm` 微孔）**；普通 SMD 焊盘边缘到同网过孔边缘保留 **`>= 7.5~8.0 mil` 绿油阻焊堤**防回流焊偷锡立碑（倒角器硬跳过焊盘/过孔顶点）。
+8. **终局避孔丝印 + 10 门禁红圈/高倍切片视觉终审**：全部过孔定稿后运行终局丝印重排（同时避开焊盘、过孔、铣槽与阻容装配本体），通过 `agent-eda review` + 高倍分层图肉眼核验后交付。
+
+---
+
+## 三、13 篇实战工程参考手册按需加载路由表（`references/`）
+
+### 原理图外围设计、标准化与画布自动化系列（`sch-00` ～ `sch-06`）
+
+| 手册文件 | 何时必读 / 解决的核心工程问题 |
+| :--- | :--- |
+| [`references/sch-00-peripheral-design-and-schematic-sop.md`](references/sch-00-peripheral-design-and-schematic-sop.md) | **【总纲必读】** 从零读陌生芯片 Datasheet 五站取数、算清系统三张总账（热耗散/跨压域/TVS 残压级差）、套入 IC 六层标准外围壳与 10 步绘制 SOP + 五表冻结模板 |
+| [`references/sch-01-v4-batch-sdk-crystal-and-bento-frames.md`](references/sch-01-v4-batch-sdk-crystal-and-bento-frames.md) | `>>-` 跨页连接符左右旋转角真值表、`wire_4pin_crystal` 四脚晶振标准模板、`#000000` 黑色虚线框 `assert_zero_frame_overflow` 零溢出校验代码 |
+| [`references/sch-02-bento-layout-style-and-zero-overlap.md`](references/sch-02-bento-layout-style-and-zero-overlap.md) | 工程级原理图七大版式规范、棋盘大格（Bento Grid）满铺包络公式、4 脚无源晶振对角 4×独立 `GND` 几何死律、QFN/LQFP 阶梯扇出 |
+| [`references/sch-03-industrial-emc-dfm-review-checklist.md`](references/sch-03-industrial-emc-dfm-review-checklist.md) | 国标 EMC（`GB/T 17626`）量产审查清单：`24V` 三级防浪涌、`ME6217/TLV1117/AMS1117/MIC29302` 稳环与假负载、`100V SS310SMA` 续流、`LAN8720A/PN532/EG800AK` 死穴勘误 |
+| [`references/sch-04-lcsc-standardization-and-pin-verification.md`](references/sch-04-lcsc-standardization-and-pin-verification.md) | 嘉立创系统库已验证量产标准件立创 `C` 编号速查表、射频 `DNP` / `TP-SMD-D1.0MM` / `Mark-Point-1mm` 零告警设法、`TAJA ±15mil` 与 SOT-223 脚序防贴反死律 |
+| [`references/sch-05-offsheet-pcb-layout-callout-panel.md`](references/sch-05-offsheet-pcb-layout-callout-panel.md) | 在原理图右侧图框外空白区（`x = sheet_w + 60`）绘制 `#000000` 黑虚线框 + `#D60000` 鲜红重点位号级 PCB 布局建议面板规范与幂等写入模板 |
+| [`references/sch-06-easyeda-schematic-and-sync-pitfalls.md`](references/sch-06-easyeda-schematic-and-sync-pitfalls.md) | 原理图重绘、多子块主控四边换脚与 PCB 同步 **13 大真实深坑**：`SYS_LIB` 过滤、跨页符原地 `setState_*` 与「先落跨页符后画短线」规则、`doc reload` 自动存盘真相 |
+
+### 四层板叠层分区、EMC 布局布线与零 DRC 量产签核系列（`pcb-01` ～ `pcb-06`）
+
+| 手册文件 | 何时必读 / 解决的核心工程问题 |
+| :--- | :--- |
+| [`references/pcb-01-4layer-stackup-zoning-and-mcu-pinswap.md`](references/pcb-01-4layer-stackup-zoning-and-mcu-pinswap.md) | `L1-GND-PWR-L4` 全正片叠层、P0~P7 冲突裁决优先级、单面高密度工业板 7 区物理规划、**MCU 旋转角四边零飞线交叉换脚方法论**、四层去耦留孔原则 |
+| [`references/pcb-02-an2867-crystal-and-buck-inductor-keepouts.md`](references/pcb-02-an2867-crystal-and-buck-inductor-keepouts.md) | ST `AN2867` 晶振与 TI `SLVA477` 屏蔽电感四层禁布区正本清源（`L1 no-pours` + **`L2_GND` 100% 实心法拉第屏蔽禁挖空**）、`VCAP_1/2` 贴脚与散热孔阻焊堤规范 |
+| [`references/pcb-03-highspeed-diff-rmii-rf-50ohm-cpwg.md`](references/pcb-03-highspeed-diff-rmii-rf-50ohm-cpwg.md) | 嘉立创 `7628` vs `3313` 受控阻抗速查、RMII `33Ω` 源端匹配「贴发不贴收」分组、TVS 穿焊盘零残桩、射频并联 `DNP` 切向骑线（`Stub=0`）与换层伴随回流地孔 |
+| [`references/pcb-04-industrial-surge-220vac-creepage-and-opto.md`](references/pcb-04-industrial-surge-220vac-creepage-and-opto.md) | 对外双路 `24V` 分级故障隔离链、`220VAC` 继电器 `pcb slot` 齐平全四层 `>=2.54mm` 高压屏障与双面 `55~60 mil` 宽铜带、**「共地光耦严禁割断 `L2_GND` 地槽」重大避坑** |
+| [`references/pcb-05-automated-pcb-keepouts-and-silkscreen.md`](references/pcb-05-automated-pcb-keepouts-and-silkscreen.md) | 在线/离线自动化 PCB 7 大防呆规则（移动器件前先删旧线、禁 `--sync-attrs`）、四层 `Region` CLI 标准配方、**离线丝印求解三维坐标定理与避孔/避元件本体算法** |
+| [`references/pcb-06-4layer-emc-routing-pours-and-zero-drc.md`](references/pcb-06-4layer-emc-routing-pours-and-zero-drc.md) | **【布线签核总册】** 零猜参数速抄、6 阶段混合布线与后置包含性扇出 SOP、四步 `45°` 走线美学清洗、**9 大自动布线败笔 + 33 条嘉立创 EDA/二至四阶 SI/PI/SMT 量产深坑实证**与 454 器件 `0-DRC` 基线 |

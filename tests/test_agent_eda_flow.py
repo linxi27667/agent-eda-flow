@@ -69,18 +69,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_DIR = REPO_ROOT / "examples" / "stm32f407-industrial-4g"
 
 BANNED_CLEANROOM_PATTERNS = re.compile(
-    r"(高昌|GcCarLifts|GcMes|GcBenxin|K3Cloud|juncheng\.liu|GZDZ0098|10\.1\.3\.)",
+    r"(高昌|赫力|中举|本新机电|举升机|刘峻丞|GC-4G-CTRL|GcCarLifts|GcMes|GcBenxin|K3Cloud"
+    r"|juncheng\.liu|GZDZ0098|JcDesktop|Jclaptop|JensonLiu|Obsidian_Knowledge_Vault"
+    r"|AgentBrowserBridge-CrossBrowser|10\.1\.3\.|9f57e113|a1cf06b8|6937c648)",
     re.IGNORECASE,
 )
 
 
 def test_cleanroom_hygiene_zero_employer_leaks():
-    """Ensure the public repository (including vendored files) contains zero employer identifiers."""
+    """Ensure the public repository (including vendored files & manuals) contains zero private/employer leaks."""
     checked = 0
     for p in REPO_ROOT.rglob("*"):
         if not p.is_file():
             continue
-        if any(part in p.parts for part in (".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache")):
+        if any(
+            part in p.parts
+            for part in (".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "out")
+        ):
             continue
         if p.name == "test_agent_eda_flow.py":
             continue
@@ -90,6 +95,42 @@ def test_cleanroom_hygiene_zero_employer_leaks():
             assert m is None, f"Clean-room leak '{m.group(0)}' found in {p.relative_to(REPO_ROOT)}"
             checked += 1
     assert checked >= 55
+
+
+def test_open_source_skill_playbook_completeness_and_links():
+    """Ensure all 13 playbook manuals exist, have zero wiki-links, and resolve relative links."""
+    skill_dir = REPO_ROOT / "skills" / "agent-eda-flow"
+    refs_dir = skill_dir / "references"
+    assert (skill_dir / "SKILL.md").is_file()
+    ref_files = sorted(refs_dir.glob("*.md"))
+    assert len(ref_files) == 13, f"Expected 13 manuals in {refs_dir}, found {len(ref_files)}"
+
+    md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    docs_to_check = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "README_EN.md",
+        skill_dir / "SKILL.md",
+        *ref_files,
+    ]
+    links_checked = 0
+    for doc in docs_to_check:
+        txt = doc.read_text(encoding="utf-8")
+        # Ensure zero unported Obsidian [[wiki-links]] outside fenced code blocks
+        txt_no_code = re.sub(r"```.*?```", "", txt, flags=re.DOTALL)
+        txt_no_code = re.sub(r"`[^`]*`", "", txt_no_code)
+        rel_doc = doc.relative_to(REPO_ROOT)
+        assert "[[" not in txt_no_code, f"Unported Obsidian wiki-link in {rel_doc}"
+
+        for raw_target in md_link_re.findall(txt_no_code):
+            target = raw_target.strip().split("#", 1)[0].strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (doc.parent / target).resolve()
+            assert resolved.exists(), (
+                f"Broken relative link '{raw_target}' in {rel_doc} -> {resolved}"
+            )
+            links_checked += 1
+    assert links_checked >= 40
 
 
 def test_vault_isolation_and_spec_freeze_gate():

@@ -116,7 +116,10 @@ def detect_easyeda_desktop_client() -> DesktopClientInfo:
         local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
         prog = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
         prog86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
-        win_roots = [local_app, prog, prog86, Path("D:/Program Files"), Path(r"C:\JensonLiu\Sotfware")]
+        win_roots = [local_app, prog, prog86, Path("D:/Program Files")]
+        custom_tools = os.environ.get("EDA_TOOLS_ROOT")
+        if custom_tools:
+            win_roots.append(Path(custom_tools))
         for root in win_roots:
             candidates.extend(
                 [
@@ -183,13 +186,17 @@ def detect_external_autorouters() -> AutorouterInfo:
         java_candidates.append(Path(java_which))
 
     # Also check bundled portable JREs in common external tool folders
+    extra_roots = [Path(os.environ["EDA_TOOLS_ROOT"])] if os.environ.get("EDA_TOOLS_ROOT") else []
     for search_dir in (
         home / "Desktop" / "Easyeda_Agent",
         home / "Tools",
-        Path(r"C:\JensonLiu\Environment"),
+        *extra_roots,
     ):
         if search_dir.is_dir():
-            for jexe in sorted(search_dir.glob("**/bin/java.exe" if sys.platform == "win32" else "**/bin/java"), reverse=True):
+            for jexe in sorted(
+                search_dir.glob("**/bin/java.exe" if sys.platform == "win32" else "**/bin/java"),
+                reverse=True,
+            ):
                 java_candidates.append(jexe)
                 break
 
@@ -201,7 +208,8 @@ def detect_external_autorouters() -> AutorouterInfo:
         home / "Downloads",
         home / "Desktop" / "Easyeda_Agent",
         home / ".local" / "share" / "freerouting",
-        Path(r"C:\JensonLiu\Sotfware\freerouting"),
+        home / "Tools",
+        *extra_roots,
     ):
         if search_dir.is_dir():
             for jar in sorted(search_dir.glob("**/freerouting*.jar"), reverse=True):
@@ -228,9 +236,12 @@ def detect_host_env() -> HostEnv:
         which_bin = shutil.which("easyeda")
         candidates_bin = [
             home / "AppData" / "Local" / "easyeda-agent" / "bin" / "easyeda.exe",
-            Path(r"C:\JensonLiu\Sotfware\easyeda-agent\bin" / Path("easyeda.exe")),
             home / ".local" / "bin" / "easyeda",
         ]
+        if os.environ.get("EDA_TOOLS_ROOT"):
+            candidates_bin.append(
+                Path(os.environ["EDA_TOOLS_ROOT"]) / "easyeda-agent" / "bin" / "easyeda.exe"
+            )
         if which_bin:
             candidates_bin.insert(0, Path(which_bin))
         easyeda_bin = _first_existing(candidates_bin) or candidates_bin[0]
@@ -240,19 +251,13 @@ def detect_host_env() -> HostEnv:
         abb_cli: Path | None = Path(env_abb)
     else:
         abb_candidates = [
-            home / "Desktop" / "AgentBrowserBridge-CrossBrowser" / "cli" / "abb.cjs",
-            Path(r"C:\JensonLiu\Project\Gitproject\Linxi\agent-browser-bridge\cli" / Path("abb.cjs")),
+            home / "Desktop" / "agent-browser-bridge" / "cli" / "abb.cjs",
             home / "agent-browser-bridge" / "cli" / "abb.cjs",
         ]
         abb_cli = _first_existing(abb_candidates)
 
     env_work = os.environ.get("EASYEDA_WORK_ROOT")
-    if env_work:
-        work_root = Path(env_work)
-    elif Path(r"C:\JensonLiu").is_dir():
-        work_root = Path(r"C:\JensonLiu\Download\Easyeda_Work")
-    else:
-        work_root = home / "Easyeda_Work"
+    work_root = Path(env_work) if env_work else (home / "Easyeda_Work")
 
     return HostEnv(
         hostname=hostname,
