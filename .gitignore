@@ -12,6 +12,7 @@ build/
 # EasyEDA & Work Artifacts
 .easyeda/
 work/
+out/
 evidence/
 backups/
 renders/

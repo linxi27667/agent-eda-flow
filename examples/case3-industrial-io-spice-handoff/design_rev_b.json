@@ -1,0 +1,791 @@
+{
+  "name": "open_io_module_rev_b",
+  "notes": [
+    "Competition Case 3 (rev_b): Open-source STM32F407 industrial IO/ADC module",
+    "Demonstrates SPICE .cir slicing, Git PR red/green copper diff, and C11 board_pins.h handoff"
+  ],
+  "board": {
+    "width": 1600,
+    "height": 900,
+    "layers": 2
+  },
+  "powers": {
+    "VDD24V": "up",
+    "VCC3V3": "up",
+    "GND": "down"
+  },
+  "blocks": [
+    {
+      "title": "OPEN IO NODE",
+      "parts": [
+        "J1",
+        "R1",
+        "R2",
+        "C1",
+        "J2",
+        "U1",
+        "R3"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "J1",
+      "symbol": {
+        "name": "IO_24V_2P",
+        "designator": "J",
+        "pitch": 30,
+        "pins": [
+          "1:VDD24V",
+          "2:GND"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_2P",
+        "designator": "J",
+        "pads": [
+          [
+            1,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            50,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -90,
+          -50,
+          90,
+          50
+        ]
+      },
+      "name": "IO_IN",
+      "value": "24V_IN",
+      "pins": {
+        "1": "VDD24V",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "R1",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "100k",
+      "pins": {
+        "1": "VDD24V",
+        "2": "MCU_ADC0"
+      }
+    },
+    {
+      "id": "R2",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "10k",
+      "pins": {
+        "1": "MCU_ADC0",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "C1",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "1uF",
+      "pins": {
+        "1": "MCU_ADC0",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "J2",
+      "symbol": {
+        "name": "UART_HDR_2P",
+        "designator": "J",
+        "pitch": 30,
+        "pins": [
+          "1:TX",
+          "2:RX"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_2P",
+        "designator": "J",
+        "pads": [
+          [
+            1,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            50,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -90,
+          -50,
+          90,
+          50
+        ]
+      },
+      "name": "UART1_HDR",
+      "value": "UART1",
+      "pins": {
+        "1": "MCU_UART1_TX",
+        "2": "MCU_UART1_RX"
+      }
+    },
+    {
+      "id": "U1",
+      "symbol": {
+        "name": "STM32F407_IO_8P",
+        "designator": "U",
+        "pitch": 30,
+        "pins": [
+          "1:PA0",
+          "2:PA9",
+          "3:PA10",
+          "4:PB8",
+          "5:PB9",
+          "6:PC6",
+          "7:VDD",
+          "8:VSS"
+        ]
+      },
+      "footprint": {
+        "name": "SOIC-8",
+        "designator": "U",
+        "pads": [
+          [
+            1,
+            -105,
+            75,
+            55,
+            24
+          ],
+          [
+            2,
+            -105,
+            25,
+            55,
+            24
+          ],
+          [
+            3,
+            -105,
+            -25,
+            55,
+            24
+          ],
+          [
+            4,
+            -105,
+            -75,
+            55,
+            24
+          ],
+          [
+            5,
+            105,
+            -75,
+            55,
+            24
+          ],
+          [
+            6,
+            105,
+            -25,
+            55,
+            24
+          ],
+          [
+            7,
+            105,
+            25,
+            55,
+            24
+          ],
+          [
+            8,
+            105,
+            75,
+            55,
+            24
+          ]
+        ],
+        "outline": [
+          -140,
+          -110,
+          140,
+          110
+        ]
+      },
+      "name": "STM32F407ZET6",
+      "value": "STM32F407ZET6",
+      "pinoutSource": "通用示例符号（非特定型号，工业IO仿真与交接基准子集）",
+      "pins": {
+        "1": "MCU_ADC0",
+        "2": "MCU_UART1_TX",
+        "3": "MCU_UART1_RX",
+        "4": "MCU_CAN1_RX",
+        "5": "MCU_CAN1_TX",
+        "6": "NC",
+        "7": "VCC3V3",
+        "8": "GND"
+      }
+    },
+    {
+      "id": "R3",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "120R",
+      "pins": {
+        "1": "MCU_CAN1_TX",
+        "2": "MCU_CAN1_RX"
+      }
+    }
+  ],
+  "pcb": {
+    "mode": "placed-only",
+    "place": {
+      "J1": [
+        200,
+        500,
+        0
+      ],
+      "R1": [
+        480,
+        500,
+        0
+      ],
+      "R2": [
+        700,
+        500,
+        0
+      ],
+      "C1": [
+        900,
+        500,
+        0
+      ],
+      "J2": [
+        900,
+        740,
+        0
+      ],
+      "U1": [
+        1250,
+        500,
+        0
+      ],
+      "R3": [
+        1250,
+        260,
+        0
+      ]
+    }
+  },
+  "sch": {
+    "place": {
+      "J1": [
+        300,
+        1200,
+        0
+      ],
+      "R1": [
+        660,
+        1200,
+        0
+      ],
+      "R2": [
+        1020,
+        1200,
+        0
+      ],
+      "C1": [
+        1380,
+        1200,
+        0
+      ],
+      "J2": [
+        300,
+        860,
+        0
+      ],
+      "U1": [
+        660,
+        860,
+        0
+      ],
+      "R3": [
+        1020,
+        860,
+        0
+      ]
+    },
+    "wires": [
+      {
+        "net": "VDD24V",
+        "points": [
+          [
+            280.0,
+            1200.0
+          ],
+          [
+            250.0,
+            1200.0
+          ],
+          [
+            250.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            1200.0
+          ],
+          [
+            380.0,
+            1200.0
+          ],
+          [
+            380.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            680.0,
+            1200.0
+          ],
+          [
+            715.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VDD24V",
+        "points": [
+          [
+            640.0,
+            1200.0
+          ],
+          [
+            580.0,
+            1200.0
+          ],
+          [
+            580.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1040.0,
+            1200.0
+          ],
+          [
+            1070.0,
+            1200.0
+          ],
+          [
+            1070.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            1000.0,
+            1200.0
+          ],
+          [
+            965.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            1360.0,
+            1200.0
+          ],
+          [
+            1325.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1400.0,
+            1200.0
+          ],
+          [
+            1460.0,
+            1200.0
+          ],
+          [
+            1460.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART1_TX",
+        "points": [
+          [
+            280.0,
+            860.0
+          ],
+          [
+            245.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART1_RX",
+        "points": [
+          [
+            320.0,
+            860.0
+          ],
+          [
+            355.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            610.0,
+            845.0
+          ],
+          [
+            575.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART1_RX",
+        "points": [
+          [
+            610.0,
+            855.0
+          ],
+          [
+            575.0,
+            855.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_CAN1_TX",
+        "points": [
+          [
+            610.0,
+            865.0
+          ],
+          [
+            575.0,
+            865.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC3V3",
+        "points": [
+          [
+            610.0,
+            875.0
+          ],
+          [
+            490.0,
+            875.0
+          ],
+          [
+            490.0,
+            890.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART1_TX",
+        "points": [
+          [
+            710.0,
+            845.0
+          ],
+          [
+            745.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_CAN1_RX",
+        "points": [
+          [
+            710.0,
+            855.0
+          ],
+          [
+            745.0,
+            855.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            710.0,
+            875.0
+          ],
+          [
+            830.0,
+            875.0
+          ],
+          [
+            830.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_CAN1_RX",
+        "points": [
+          [
+            1040.0,
+            860.0
+          ],
+          [
+            1075.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_CAN1_TX",
+        "points": [
+          [
+            1000.0,
+            860.0
+          ],
+          [
+            965.0,
+            860.0
+          ]
+        ],
+        "label": false
+      }
+    ],
+    "flags": [
+      {
+        "net": "VDD24V",
+        "at": [
+          250.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VDD24V",
+        "at": [
+          580.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1070.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1460.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC3V3",
+        "at": [
+          490.0,
+          890.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          830.0,
+          860.0
+        ],
+        "kind": "down"
+      }
+    ],
+    "ports": [
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          715.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          965.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          1325.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART1_TX",
+        "at": [
+          245.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART1_RX",
+        "at": [
+          355.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          575.0,
+          845.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART1_RX",
+        "at": [
+          575.0,
+          855.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_CAN1_TX",
+        "at": [
+          575.0,
+          865.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART1_TX",
+        "at": [
+          745.0,
+          845.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_CAN1_RX",
+        "at": [
+          745.0,
+          855.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_CAN1_RX",
+        "at": [
+          1075.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_CAN1_TX",
+        "at": [
+          965.0,
+          860.0
+        ],
+        "kind": "BI"
+      }
+    ]
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "name": "mcu_4layer_emc_faulty",
+  "owner_uuid": "ce49e23e10534687ddef411c90ec1ea7",
+  "creator_uuid": "ce49e23e10534687ddef411c90ec1ea7",
+  "created_at": "2026-12-07 17:55:06",
+  "updated_at": "2026-12-07 17:55:06",
+  "modifier_uuid": "ce49e23e10534687ddef411c90ec1ea7",
+  "content": "",
+  "archive": false,
+  "cbb_project": 0,
+  "thumb": "",
+  "ticket": 1,
+  "g_ticket": 1,
+  "boards": [],
+  "block_symbol_attrs_groups": {},
+  "default_sheet": "",
+  "branch_uuid": "",
+  "pcb_count": 1,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "4aaba6590a0b3393": {
+        "uuid": "4aaba6590a0b3393",
+        "title": "Board1",
+        "zIndex": 1
+      }
+    },
+    "schematics": {
+      "9b4bf66681bf5edd": {
+        "uuid": "9b4bf66681bf5edd",
+        "name": "Schematic1",
+        "board": "4aaba6590a0b3393",
+        "source": "",
+        "version": "1796637306847",
+        "updateTime": 1796637306847
+      }
+    },
+    "sheets": {
+      "68cf338547363e24": {
+        "uuid": "68cf338547363e24",
+        "title": "P1",
+        "schematic_uuid": "9b4bf66681bf5edd",
+        "zIndex": 1,
+        "source": "",
+        "version": "1796637306849",
+        "updateTime": 1796637306849
+      }
+    },
+    "pcbs": {
+      "41786b79634b8a25": {
+        "uuid": "41786b79634b8a25",
+        "title": "PCB1",
+        "board": "4aaba6590a0b3393",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796637306844",
+        "updateTime": 1796637306844
+      }
+    },
+    "panels": {},
+    "blockSymbols": {},
+    "owner": {
+      "uuid": "ce49e23e10534687ddef411c90ec1ea7"
+    },
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {
+    "defaultSheet": "",
+    "settings": {}
+  }
+}

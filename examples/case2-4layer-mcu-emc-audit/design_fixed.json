@@ -1,0 +1,1217 @@
+{
+  "name": "mcu_4layer_emc_fixed",
+  "notes": [
+    "Competition Case 2: 4-layer MCU communication controller EMC & DFM benchmark",
+    "FIXED reference board (0 Error / Basic LCSC / solid L2_GND / 24-12mil vias)"
+  ],
+  "board": {
+    "width": 2200,
+    "height": 1400,
+    "layers": 4
+  },
+  "powers": {
+    "VDD24V": "up",
+    "VCC3V3": "up",
+    "GND": "down"
+  },
+  "blocks": [
+    {
+      "title": "24V ADC DIVIDER",
+      "parts": [
+        "CN1",
+        "D1",
+        "R1",
+        "R2",
+        "C1"
+      ]
+    },
+    {
+      "title": "MCU CORE & XTAL",
+      "parts": [
+        "C4",
+        "U1",
+        "X1",
+        "C2",
+        "C3"
+      ]
+    },
+    {
+      "title": "RF FRONTEND",
+      "parts": [
+        "R3",
+        "CN2",
+        "D2"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "CN1",
+      "symbol": {
+        "name": "PWR_24V_IN",
+        "designator": "CN",
+        "pitch": 30,
+        "pins": [
+          "1:VDD24V",
+          "2:GND"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_2P",
+        "designator": "CN",
+        "pads": [
+          [
+            1,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            50,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -90,
+          -50,
+          90,
+          50
+        ]
+      },
+      "name": "PWR_24V",
+      "value": "24V_IN",
+      "pins": {
+        "1": "VDD24V",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "D1",
+      "symbol": "DIODE",
+      "footprint": "SMA",
+      "value": "SMBJ33CA",
+      "pins": {
+        "1": "VDD24V",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "R1",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "100k",
+      "pins": {
+        "1": "VDD24V",
+        "2": "MCU_ADC0"
+      }
+    },
+    {
+      "id": "R2",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "10k",
+      "pins": {
+        "1": "MCU_ADC0",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "C1",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "100nF",
+      "pins": {
+        "1": "MCU_ADC0",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "C4",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "100nF",
+      "pins": {
+        "1": "VCC3V3",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "U1",
+      "symbol": {
+        "name": "STM32_CORE_6P",
+        "designator": "U",
+        "pitch": 30,
+        "pins": [
+          "1:VDD3V3",
+          "2:GND",
+          "3:PA0_ADC0",
+          "4:HSE_IN",
+          "5:HSE_OUT",
+          "6:RF_TX"
+        ]
+      },
+      "footprint": {
+        "name": "SOIC-6",
+        "designator": "U",
+        "pads": [
+          [
+            1,
+            -105,
+            50,
+            55,
+            24
+          ],
+          [
+            2,
+            -105,
+            0,
+            55,
+            24
+          ],
+          [
+            3,
+            -105,
+            -50,
+            55,
+            24
+          ],
+          [
+            4,
+            105,
+            -50,
+            55,
+            24
+          ],
+          [
+            5,
+            105,
+            0,
+            55,
+            24
+          ],
+          [
+            6,
+            105,
+            50,
+            55,
+            24
+          ]
+        ],
+        "outline": [
+          -140,
+          -90,
+          140,
+          90
+        ]
+      },
+      "name": "STM32F103C8T6",
+      "value": "STM32F103C8T6",
+      "pinoutSource": "通用示例符号（非特定型号，4层EMC审计基准子集）",
+      "pins": {
+        "1": "VCC3V3",
+        "2": "GND",
+        "3": "MCU_ADC0",
+        "4": "MCU_HSE_IN",
+        "5": "MCU_HSE_OUT",
+        "6": "ANT_MAIN"
+      }
+    },
+    {
+      "id": "X1",
+      "symbol": {
+        "name": "XTAL_2P",
+        "designator": "X",
+        "pitch": 30,
+        "pins": [
+          "1:HSE_IN",
+          "2:HSE_OUT"
+        ]
+      },
+      "footprint": {
+        "name": "SMD3225",
+        "designator": "X",
+        "pads": [
+          [
+            1,
+            -55,
+            0,
+            45,
+            55
+          ],
+          [
+            2,
+            55,
+            0,
+            45,
+            55
+          ]
+        ],
+        "outline": [
+          -90,
+          -60,
+          90,
+          60
+        ]
+      },
+      "name": "8MHz",
+      "value": "8MHz",
+      "pins": {
+        "1": "MCU_HSE_IN",
+        "2": "MCU_HSE_OUT"
+      }
+    },
+    {
+      "id": "C2",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "22pF",
+      "pins": {
+        "1": "MCU_HSE_IN",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "C3",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "22pF",
+      "pins": {
+        "1": "MCU_HSE_OUT",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "R3",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "0R",
+      "pins": {
+        "1": "ANT_MAIN",
+        "2": "ANT_FEED"
+      }
+    },
+    {
+      "id": "CN2",
+      "symbol": {
+        "name": "RF_SMA_2P",
+        "designator": "CN",
+        "pitch": 30,
+        "pins": [
+          "1:RF",
+          "2:GND"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_2P",
+        "designator": "CN",
+        "pads": [
+          [
+            1,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            50,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -90,
+          -50,
+          90,
+          50
+        ]
+      },
+      "name": "SMA_ANT",
+      "value": "SMA-50R",
+      "pins": {
+        "1": "ANT_FEED",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "D2",
+      "symbol": "DIODE",
+      "footprint": "SMA",
+      "value": "PESD5V0U1BL",
+      "pins": {
+        "1": "ANT_FEED",
+        "2": "GND"
+      }
+    }
+  ],
+  "pcb": {
+    "mode": "placed-only",
+    "place": {
+      "CN1": [
+        220,
+        1100,
+        180
+      ],
+      "D1": [
+        460,
+        960,
+        0
+      ],
+      "R1": [
+        700,
+        1100,
+        0
+      ],
+      "R2": [
+        920,
+        1100,
+        0
+      ],
+      "C1": [
+        1120,
+        1100,
+        0
+      ],
+      "C4": [
+        860,
+        775,
+        0
+      ],
+      "U1": [
+        1100,
+        700,
+        0
+      ],
+      "X1": [
+        1550,
+        700,
+        0
+      ],
+      "C2": [
+        1460,
+        520,
+        0
+      ],
+      "C3": [
+        1640,
+        520,
+        0
+      ],
+      "R3": [
+        1550,
+        960,
+        0
+      ],
+      "CN2": [
+        1950,
+        960,
+        0
+      ],
+      "D2": [
+        1720,
+        1160,
+        0
+      ]
+    }
+  },
+  "sch": {
+    "place": {
+      "CN1": [
+        300,
+        1200,
+        0
+      ],
+      "D1": [
+        660,
+        1200,
+        0
+      ],
+      "R1": [
+        1020,
+        1200,
+        0
+      ],
+      "R2": [
+        1380,
+        1200,
+        0
+      ],
+      "C1": [
+        300,
+        860,
+        0
+      ],
+      "C4": [
+        660,
+        860,
+        0
+      ],
+      "U1": [
+        1020,
+        860,
+        0
+      ],
+      "X1": [
+        1380,
+        860,
+        0
+      ],
+      "C2": [
+        300,
+        520,
+        0
+      ],
+      "C3": [
+        660,
+        520,
+        0
+      ],
+      "R3": [
+        1020,
+        520,
+        0
+      ],
+      "CN2": [
+        1380,
+        520,
+        0
+      ],
+      "D2": [
+        300,
+        180,
+        0
+      ]
+    },
+    "wires": [
+      {
+        "net": "VDD24V",
+        "points": [
+          [
+            280.0,
+            1200.0
+          ],
+          [
+            250.0,
+            1200.0
+          ],
+          [
+            250.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            1200.0
+          ],
+          [
+            380.0,
+            1200.0
+          ],
+          [
+            380.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VDD24V",
+        "points": [
+          [
+            640.0,
+            1200.0
+          ],
+          [
+            610.0,
+            1200.0
+          ],
+          [
+            610.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            680.0,
+            1200.0
+          ],
+          [
+            740.0,
+            1200.0
+          ],
+          [
+            740.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            1040.0,
+            1200.0
+          ],
+          [
+            1075.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VDD24V",
+        "points": [
+          [
+            1000.0,
+            1200.0
+          ],
+          [
+            940.0,
+            1200.0
+          ],
+          [
+            940.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1400.0,
+            1200.0
+          ],
+          [
+            1430.0,
+            1200.0
+          ],
+          [
+            1430.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            1360.0,
+            1200.0
+          ],
+          [
+            1325.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            280.0,
+            860.0
+          ],
+          [
+            245.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            860.0
+          ],
+          [
+            380.0,
+            860.0
+          ],
+          [
+            380.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC3V3",
+        "points": [
+          [
+            640.0,
+            860.0
+          ],
+          [
+            610.0,
+            860.0
+          ],
+          [
+            610.0,
+            875.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            680.0,
+            860.0
+          ],
+          [
+            740.0,
+            860.0
+          ],
+          [
+            740.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC3V3",
+        "points": [
+          [
+            950.0,
+            850.0
+          ],
+          [
+            920.0,
+            850.0
+          ],
+          [
+            920.0,
+            865.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ADC0",
+        "points": [
+          [
+            950.0,
+            860.0
+          ],
+          [
+            915.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_HSE_OUT",
+        "points": [
+          [
+            950.0,
+            870.0
+          ],
+          [
+            915.0,
+            870.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1090.0,
+            850.0
+          ],
+          [
+            1210.0,
+            850.0
+          ],
+          [
+            1210.0,
+            835.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_HSE_IN",
+        "points": [
+          [
+            1090.0,
+            860.0
+          ],
+          [
+            1125.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_MAIN",
+        "points": [
+          [
+            1090.0,
+            870.0
+          ],
+          [
+            1125.0,
+            870.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_HSE_IN",
+        "points": [
+          [
+            1360.0,
+            860.0
+          ],
+          [
+            1325.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_HSE_OUT",
+        "points": [
+          [
+            1400.0,
+            860.0
+          ],
+          [
+            1435.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_HSE_IN",
+        "points": [
+          [
+            280.0,
+            520.0
+          ],
+          [
+            245.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            520.0
+          ],
+          [
+            380.0,
+            520.0
+          ],
+          [
+            380.0,
+            505.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_HSE_OUT",
+        "points": [
+          [
+            640.0,
+            520.0
+          ],
+          [
+            605.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            680.0,
+            520.0
+          ],
+          [
+            740.0,
+            520.0
+          ],
+          [
+            740.0,
+            505.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_FEED",
+        "points": [
+          [
+            1040.0,
+            520.0
+          ],
+          [
+            1075.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_MAIN",
+        "points": [
+          [
+            1000.0,
+            520.0
+          ],
+          [
+            965.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_FEED",
+        "points": [
+          [
+            1360.0,
+            520.0
+          ],
+          [
+            1325.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1400.0,
+            520.0
+          ],
+          [
+            1460.0,
+            520.0
+          ],
+          [
+            1460.0,
+            505.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_FEED",
+        "points": [
+          [
+            280.0,
+            180.0
+          ],
+          [
+            245.0,
+            180.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            180.0
+          ],
+          [
+            380.0,
+            180.0
+          ],
+          [
+            380.0,
+            165.0
+          ]
+        ],
+        "label": false
+      }
+    ],
+    "flags": [
+      {
+        "net": "VDD24V",
+        "at": [
+          250.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VDD24V",
+        "at": [
+          610.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          740.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VDD24V",
+        "at": [
+          940.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1430.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          845.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC3V3",
+        "at": [
+          610.0,
+          875.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          740.0,
+          845.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC3V3",
+        "at": [
+          920.0,
+          865.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1210.0,
+          835.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          505.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          740.0,
+          505.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1460.0,
+          505.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          165.0
+        ],
+        "kind": "down"
+      }
+    ],
+    "ports": [
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          1075.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          1325.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          245.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ADC0",
+        "at": [
+          915.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_HSE_OUT",
+        "at": [
+          915.0,
+          870.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_HSE_IN",
+        "at": [
+          1125.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_MAIN",
+        "at": [
+          1125.0,
+          870.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_HSE_IN",
+        "at": [
+          1325.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_HSE_OUT",
+        "at": [
+          1435.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_HSE_IN",
+        "at": [
+          245.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_HSE_OUT",
+        "at": [
+          605.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_FEED",
+        "at": [
+          1075.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_MAIN",
+        "at": [
+          965.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_FEED",
+        "at": [
+          1325.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_FEED",
+        "at": [
+          245.0,
+          180.0
+        ],
+        "kind": "BI"
+      }
+    ]
+  }
+}

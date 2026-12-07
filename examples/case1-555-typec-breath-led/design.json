@@ -1,0 +1,1007 @@
+{
+  "name": "typec_555_breath_led",
+  "notes": [
+    "Competition Case 1: Type-C 5V / Li-ion NE555 breathing LED board",
+    "Designed for 1-click `agent-eda auto-layout` -> 100/100 official eprj3 DRC + iBOM"
+  ],
+  "board": {
+    "width": 1600,
+    "height": 1000,
+    "layers": 2
+  },
+  "powers": {
+    "VBUS5V": "up",
+    "GND": "down"
+  },
+  "blocks": [
+    {
+      "title": "TYPE-C 5V INPUT",
+      "parts": [
+        "J1",
+        "R1",
+        "D1"
+      ]
+    },
+    {
+      "title": "NE555 BREATHING OSCILLATOR",
+      "parts": [
+        "U1",
+        "R2",
+        "R3",
+        "C1",
+        "C2"
+      ]
+    },
+    {
+      "title": "LED OUTPUT STAGE",
+      "parts": [
+        "R4",
+        "D2"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "J1",
+      "symbol": {
+        "name": "USBC_PWR_2P",
+        "designator": "J",
+        "pitch": 30,
+        "pins": [
+          "1:VBUS5V",
+          "2:GND"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_2P",
+        "designator": "J",
+        "pads": [
+          [
+            1,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            50,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -90,
+          -50,
+          90,
+          50
+        ]
+      },
+      "name": "USB_5V_IN",
+      "value": "Type-C 5V",
+      "pins": {
+        "1": "VBUS5V",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "R1",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "5.1k",
+      "pins": {
+        "1": "VBUS5V",
+        "2": "PWR_LED_A"
+      }
+    },
+    {
+      "id": "D1",
+      "symbol": "LED",
+      "footprint": "LED0603",
+      "value": "GREEN",
+      "polarity": {
+        "1": "+",
+        "2": "-"
+      },
+      "pins": {
+        "1": "PWR_LED_A",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "U1",
+      "symbol": {
+        "name": "NE555_SOIC8",
+        "designator": "U",
+        "pitch": 30,
+        "pins": [
+          "1:GND",
+          "2:TRIG",
+          "3:OUT",
+          "4:RESET",
+          "5:CTRL",
+          "6:THRES",
+          "7:DISCH",
+          "8:VCC"
+        ]
+      },
+      "footprint": {
+        "name": "SOIC-8",
+        "designator": "U",
+        "pads": [
+          [
+            1,
+            -105,
+            75,
+            55,
+            24
+          ],
+          [
+            2,
+            -105,
+            25,
+            55,
+            24
+          ],
+          [
+            3,
+            -105,
+            -25,
+            55,
+            24
+          ],
+          [
+            4,
+            -105,
+            -75,
+            55,
+            24
+          ],
+          [
+            5,
+            105,
+            -75,
+            55,
+            24
+          ],
+          [
+            6,
+            105,
+            -25,
+            55,
+            24
+          ],
+          [
+            7,
+            105,
+            25,
+            55,
+            24
+          ],
+          [
+            8,
+            105,
+            75,
+            55,
+            24
+          ]
+        ],
+        "outline": [
+          -140,
+          -110,
+          140,
+          110
+        ]
+      },
+      "name": "NE555DR",
+      "value": "NE555DR",
+      "pinoutSource": "TI NE555 Datasheet SLFS022I (SOIC-8 1:GND..8:VCC)",
+      "pins": {
+        "1": "GND",
+        "2": "TIM_RC",
+        "3": "PWM_OUT",
+        "4": "VBUS5V",
+        "5": "CTRL_CAP",
+        "6": "TIM_RC",
+        "7": "DISCH_N",
+        "8": "VBUS5V"
+      }
+    },
+    {
+      "id": "R2",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "10k",
+      "pins": {
+        "1": "VBUS5V",
+        "2": "DISCH_N"
+      }
+    },
+    {
+      "id": "R3",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "47k",
+      "pins": {
+        "1": "DISCH_N",
+        "2": "TIM_RC"
+      }
+    },
+    {
+      "id": "C1",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "10uF",
+      "pins": {
+        "1": "TIM_RC",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "C2",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "100nF",
+      "pins": {
+        "1": "CTRL_CAP",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "R4",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "330R",
+      "pins": {
+        "1": "PWM_OUT",
+        "2": "BREATH_LED_A"
+      }
+    },
+    {
+      "id": "D2",
+      "symbol": "LED",
+      "footprint": "LED0603",
+      "value": "BLUE",
+      "polarity": {
+        "1": "+",
+        "2": "-"
+      },
+      "pins": {
+        "1": "BREATH_LED_A",
+        "2": "GND"
+      }
+    }
+  ],
+  "sch": {
+    "place": {
+      "J1": [
+        300,
+        1200,
+        0
+      ],
+      "R1": [
+        660,
+        1200,
+        0
+      ],
+      "D1": [
+        1020,
+        1200,
+        0
+      ],
+      "U1": [
+        1380,
+        1200,
+        0
+      ],
+      "R2": [
+        300,
+        860,
+        0
+      ],
+      "R3": [
+        660,
+        860,
+        0
+      ],
+      "C1": [
+        1020,
+        860,
+        0
+      ],
+      "C2": [
+        1380,
+        860,
+        0
+      ],
+      "R4": [
+        300,
+        520,
+        0
+      ],
+      "D2": [
+        660,
+        520,
+        0
+      ]
+    },
+    "wires": [
+      {
+        "net": "VBUS5V",
+        "points": [
+          [
+            280.0,
+            1200.0
+          ],
+          [
+            250.0,
+            1200.0
+          ],
+          [
+            250.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            1200.0
+          ],
+          [
+            380.0,
+            1200.0
+          ],
+          [
+            380.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "PWR_LED_A",
+        "points": [
+          [
+            680.0,
+            1200.0
+          ],
+          [
+            715.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VBUS5V",
+        "points": [
+          [
+            640.0,
+            1200.0
+          ],
+          [
+            580.0,
+            1200.0
+          ],
+          [
+            580.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "PWR_LED_A",
+        "points": [
+          [
+            1000.0,
+            1200.0
+          ],
+          [
+            965.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1040.0,
+            1200.0
+          ],
+          [
+            1100.0,
+            1200.0
+          ],
+          [
+            1100.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1325.0,
+            1185.0
+          ],
+          [
+            1295.0,
+            1185.0
+          ],
+          [
+            1295.0,
+            1170.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "PWM_OUT",
+        "points": [
+          [
+            1325.0,
+            1195.0
+          ],
+          [
+            1290.0,
+            1195.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "CTRL_CAP",
+        "points": [
+          [
+            1325.0,
+            1205.0
+          ],
+          [
+            1290.0,
+            1205.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "DISCH_N",
+        "points": [
+          [
+            1325.0,
+            1215.0
+          ],
+          [
+            1290.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "TIM_RC",
+        "points": [
+          [
+            1435.0,
+            1185.0
+          ],
+          [
+            1470.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VBUS5V",
+        "points": [
+          [
+            1435.0,
+            1195.0
+          ],
+          [
+            1495.0,
+            1195.0
+          ],
+          [
+            1495.0,
+            1210.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "TIM_RC",
+        "points": [
+          [
+            1435.0,
+            1205.0
+          ],
+          [
+            1470.0,
+            1205.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VBUS5V",
+        "points": [
+          [
+            1435.0,
+            1215.0
+          ],
+          [
+            1555.0,
+            1215.0
+          ],
+          [
+            1555.0,
+            1230.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "DISCH_N",
+        "points": [
+          [
+            320.0,
+            860.0
+          ],
+          [
+            355.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VBUS5V",
+        "points": [
+          [
+            280.0,
+            860.0
+          ],
+          [
+            220.0,
+            860.0
+          ],
+          [
+            220.0,
+            875.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "TIM_RC",
+        "points": [
+          [
+            680.0,
+            860.0
+          ],
+          [
+            715.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "DISCH_N",
+        "points": [
+          [
+            640.0,
+            860.0
+          ],
+          [
+            605.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "TIM_RC",
+        "points": [
+          [
+            1000.0,
+            860.0
+          ],
+          [
+            965.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1040.0,
+            860.0
+          ],
+          [
+            1100.0,
+            860.0
+          ],
+          [
+            1100.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "CTRL_CAP",
+        "points": [
+          [
+            1360.0,
+            860.0
+          ],
+          [
+            1325.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1400.0,
+            860.0
+          ],
+          [
+            1460.0,
+            860.0
+          ],
+          [
+            1460.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "BREATH_LED_A",
+        "points": [
+          [
+            320.0,
+            520.0
+          ],
+          [
+            355.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "PWM_OUT",
+        "points": [
+          [
+            280.0,
+            520.0
+          ],
+          [
+            245.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "BREATH_LED_A",
+        "points": [
+          [
+            640.0,
+            520.0
+          ],
+          [
+            605.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            680.0,
+            520.0
+          ],
+          [
+            740.0,
+            520.0
+          ],
+          [
+            740.0,
+            505.0
+          ]
+        ],
+        "label": false
+      }
+    ],
+    "flags": [
+      {
+        "net": "VBUS5V",
+        "at": [
+          250.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VBUS5V",
+        "at": [
+          580.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1100.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1295.0,
+          1170.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VBUS5V",
+        "at": [
+          1495.0,
+          1210.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "VBUS5V",
+        "at": [
+          1555.0,
+          1230.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "VBUS5V",
+        "at": [
+          220.0,
+          875.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1100.0,
+          845.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1460.0,
+          845.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          740.0,
+          505.0
+        ],
+        "kind": "down"
+      }
+    ],
+    "ports": [
+      {
+        "net": "PWR_LED_A",
+        "at": [
+          715.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "PWR_LED_A",
+        "at": [
+          965.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "PWM_OUT",
+        "at": [
+          1290.0,
+          1195.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "CTRL_CAP",
+        "at": [
+          1290.0,
+          1205.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "DISCH_N",
+        "at": [
+          1290.0,
+          1215.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "TIM_RC",
+        "at": [
+          1470.0,
+          1185.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "TIM_RC",
+        "at": [
+          1470.0,
+          1205.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "DISCH_N",
+        "at": [
+          355.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "TIM_RC",
+        "at": [
+          715.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "DISCH_N",
+        "at": [
+          605.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "TIM_RC",
+        "at": [
+          965.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "CTRL_CAP",
+        "at": [
+          1325.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "BREATH_LED_A",
+        "at": [
+          355.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "PWM_OUT",
+        "at": [
+          245.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "BREATH_LED_A",
+        "at": [
+          605.0,
+          520.0
+        ],
+        "kind": "BI"
+      }
+    ]
+  },
+  "pcb": {
+    "mode": "placed-only",
+    "place": {
+      "J1": [
+        220,
+        240,
+        0
+      ],
+      "R1": [
+        540,
+        240,
+        0
+      ],
+      "D1": [
+        860,
+        240,
+        0
+      ],
+      "U1": [
+        1180,
+        240,
+        0
+      ],
+      "R2": [
+        220,
+        520,
+        0
+      ],
+      "R3": [
+        540,
+        520,
+        0
+      ],
+      "C1": [
+        860,
+        520,
+        0
+      ],
+      "C2": [
+        1180,
+        520,
+        0
+      ],
+      "R4": [
+        220,
+        800,
+        0
+      ],
+      "D2": [
+        540,
+        800,
+        0
+      ]
+    }
+  }
+}
