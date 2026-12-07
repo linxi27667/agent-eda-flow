@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.3.0 (`.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.4.0 (21 subcommands, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .audit import audit_enet_data
 from .blocks import get_block, instantiate_block, list_blocks
 from .bom_optimizer import optimize_bom_from_enet
 from .diff_engine import diff_projects
-from .env_paths import detect_host_env
+from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
     ALLOWED_EPRJ3_SCRIPTS,
     block_to_eprj3_fragment,
@@ -21,15 +21,18 @@ from .eprj3_bridge import (
     run_eprj3_script,
     run_full_eprj3_gates,
 )
-from .eprj3_parser import extract_enet_from_project
+from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .handoff import write_handoff_files
 from .ibom import export_ibom_html
 from .lib_builder import build_custom_part_from_file
 from .mcp_server import run_mcp_stdio
 from .pcb_audit import audit_pcb_file
+from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
+from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .review_runner import run_one_shot_review
 from .spec_gate import init_task_workspace, validate_design_spec
+from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 
 
 def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[str, Any]:
@@ -46,11 +49,11 @@ def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[s
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-eda",
-        description="AI-native EasyEDA Pro (.eprj3-first) schematic, physics/ESD solver, JLCPCB BOM optimizer, iBOM, 10-gate PCB auditor, PR diff & MCU handoff engine",
+        description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, 45-deg A* & Specctra/Freerouting routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 10-gate PCB auditor, PR diff & MCU handoff",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_det = sub.add_parser("detect", help="Detect local EasyEDA CLI, vendored eprj3 v2.2.11, and external work root")
+    p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), Freerouting, vendored eprj3 v2.2.11 & work root")
     p_det.add_argument("--json", action="store_true")
 
     p_init = sub.add_parser("init", help="Initialize an external schematic workspace + 5-table design-spec.md")
@@ -82,6 +85,45 @@ def main(argv: list[str] | None = None) -> int:
     p_bex.add_argument("--bind", action="append", default=[])
     p_bex.add_argument("--json", action="store_true")
 
+    # --- PCB Placement, Routing, Pour/Fanout, Silkscreen & Specctra DSN/SES ---
+    p_plc = sub.add_parser("pcb-place", help="Satellite-bound Simulated-Annealing PCB auto-placer + AN2867/220VAC keepout synthesizer")
+    p_plc.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_plc.add_argument("--out", default=None, help="Optional output file path (defaults to updating target in place)")
+    p_plc.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
+    p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
+    p_plc.add_argument("--json", action="store_true")
+
+    p_rt = sub.add_parser("pcb-route", help="Route PCB tracks & vias via built-in 45-deg Negotiated-Congestion A* or headless Freerouting")
+    p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_rt.add_argument("--out", default=None, help="Optional output file path")
+    p_rt.add_argument("--engine", choices=["builtin", "freerouting"], default="builtin")
+    p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
+    p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
+    p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
+    p_rt.add_argument("--json", action="store_true")
+
+    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route >=8mil-dam Dog-Bone fanouts, EP thermal vias, stitch ring & 4-layer POUR zones")
+    p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_pr.add_argument("--out", default=None, help="Optional output file path")
+    p_pr.add_argument("--json", action="store_true")
+
+    p_slk = sub.add_parser("pcb-silk", help="Offline courtyard-aware zero-overlap Designator silkscreen solver (0 pad/via collision, mirrored Bottom)")
+    p_slk.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_slk.add_argument("--out", default=None, help="Optional output file path")
+    p_slk.add_argument("--json", action="store_true")
+
+    p_dsn = sub.add_parser("dsn-export", help="Export .eprj3 / .epro2 PCB to Specctra .dsn (4-layer outer-only lock + net-class rules)")
+    p_dsn.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_dsn.add_argument("--out", required=True, help="Output .dsn file path")
+    p_dsn.add_argument("--json", action="store_true")
+
+    p_ses = sub.add_parser("ses-import", help="Import routed Specctra .ses session (Freerouting / Fastroute) back into .eprj3 / .epro2")
+    p_ses.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_ses.add_argument("--ses", required=True, help="Input .ses file path")
+    p_ses.add_argument("--out", default=None, help="Optional output file path")
+    p_ses.add_argument("--json", action="store_true")
+
+    # --- Verification, Physics, BOM, iBOM, Diff, Custom Lib & Review ---
     p_aud = sub.add_parser("audit", help="Run deterministic electrical, surge-derating & BOM LCSC gates on .eprj3 / .epro2 / .enet")
     p_aud.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
     p_aud.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
@@ -100,9 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     p_bom.add_argument("--live", action="store_true", help="Query live LCSC stock levels via HTTPS")
     p_bom.add_argument("--json", action="store_true")
 
-    p_paud = sub.add_parser("pcb-audit", help="Human-Draws, Agent-Audits: 10-gate 4-layer EMC/safety/SMT PCB audit + Red-Circle SVG")
+    p_paud = sub.add_parser("pcb-audit", help="10-gate 4-layer EMC/safety/SMT PCB deep audit + Red-Circle SVG")
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
-    p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title (auto-selects main PCB if omitted)")
+    p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--json", action="store_true")
@@ -144,29 +186,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ho.add_argument("--mcu-des", default=None)
     p_ho.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (17 tools)")
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (23 tools)")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "detect":
         env = detect_host_env()
-        eprj_root = get_vendor_eprj3_root()
-        fmt_root = get_vendor_format_root()
-        print(
-            json.dumps(
-                {
-                    "hostname": env.hostname,
-                    "easyeda_bin": str(env.easyeda_bin),
-                    "easyeda_exists": env.easyeda_bin.exists(),
-                    "abb_cli": str(env.abb_cli) if env.abb_cli else None,
-                    "vendor_eprj3_root": str(eprj_root),
-                    "vendor_format_root": str(fmt_root),
-                    "work_root": str(env.work_root),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        out_det = serialize_host_env(env, get_vendor_eprj3_root(), get_vendor_format_root())
+        print(json.dumps(out_det, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "init":
@@ -199,6 +226,51 @@ def main(argv: list[str] | None = None) -> int:
         if args.blk_cmd == "export-eprj3":
             print(json.dumps(block_to_eprj3_fragment(args.block_id, args.instance, bmap), ensure_ascii=False, indent=2))
             return 0
+
+    if args.cmd == "pcb-place":
+        op = Path(args.out) if args.out else None
+        pl_res = run_pcb_place_file(Path(args.path), out_path=op, seed=args.seed, auto_resize_board=args.auto_resize_board)
+        print(json.dumps(pl_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "pcb-route":
+        op = Path(args.out) if args.out else None
+        fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
+        rt_res = run_pcb_route_file(
+            Path(args.path),
+            out_path=op,
+            engine=args.engine,
+            grid_mil=args.grid,
+            with_fanout_and_pour=(not args.no_pour),
+            freerouting_jar=fjar,
+        )
+        print(json.dumps(rt_res, ensure_ascii=False, indent=2))
+        return 0 if rt_res.get("ok") else 1
+
+    if args.cmd == "pcb-pour":
+        op = Path(args.out) if args.out else None
+        pr_res = run_pcb_pour_file(Path(args.path), out_path=op)
+        print(json.dumps(pr_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "pcb-silk":
+        op = Path(args.out) if args.out else None
+        sk_res = run_pcb_silk_file(Path(args.path), out_path=op)
+        print(json.dumps(sk_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "dsn-export":
+        docs = load_project_docs(Path(args.path))
+        pcb = parse_pcb_from_docs(docs)
+        dsn_res = export_pcb_to_dsn(pcb, Path(args.out))
+        print(json.dumps(dsn_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "ses-import":
+        op = Path(args.out) if args.out else None
+        ses_res = import_ses_to_project(Path(args.path), Path(args.ses), out_path=op)
+        print(json.dumps(ses_res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.cmd == "audit":
         report: dict[str, Any] = {"passed": True, "spec_gate": None, "netlist_gate": None}

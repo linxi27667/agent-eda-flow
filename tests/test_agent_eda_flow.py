@@ -17,7 +17,11 @@ from agent_eda_flow.blocks import get_block, instantiate_block, list_blocks
 from agent_eda_flow.bom_optimizer import optimize_bom_from_enet
 from agent_eda_flow.cli import main as cli_main
 from agent_eda_flow.env_paths import assert_not_inside_obsidian_vault
-from agent_eda_flow.eprj3_bridge import block_to_eprj3_fragment, get_vendor_eprj3_root
+from agent_eda_flow.eprj3_bridge import (
+    block_to_eprj3_fragment,
+    get_vendor_eprj3_root,
+    run_full_eprj3_gates,
+)
 from agent_eda_flow.eprj3_parser import (
     ParsedPcb,
     PcbComponent,
@@ -45,6 +49,7 @@ from agent_eda_flow.sch_kit import (
     snap5,
 )
 from agent_eda_flow.spec_gate import init_task_workspace, validate_design_spec
+from agent_eda_flow.specctra_dsn import parse_ses_routes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_DIR = REPO_ROOT / "examples" / "stm32f407-industrial-4g"
@@ -463,6 +468,51 @@ def test_eprj3_build_custom_lib_diff_ibom_and_one_shot_review():
         assert len(enet["components"]) == 2
 
 
+def test_pcb_auto_place_route_pour_silk_and_100_score_drc():
+    blink_fixture = get_vendor_eprj3_root() / "test" / "fixtures" / "blink.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        bdir = Path(tmp) / "blink_auto"
+        assert cli_main(["eprj3", "build", "--", "--design", str(blink_fixture), "--dir", str(bdir)]) == 0
+        assert cli_main(["pcb-place", "--path", str(bdir), "--auto-resize-board"]) == 0
+        assert cli_main(["pcb-route", "--path", str(bdir), "--grid", "10"]) == 0
+        assert cli_main(["pcb-silk", "--path", str(bdir)]) == 0
+
+        # Verify ALL 4 official easyeda-eprj3 gates pass with 100/100 DRC score!
+        gates_res = run_full_eprj3_gates(bdir)
+        assert gates_res["passed"] is True, gates_res
+        assert gates_res["drc"]["errors"] == 0
+        assert gates_res["drc"]["warnings"] == 0
+        assert gates_res["drc"]["score"] == 100
+
+        # Also test Specctra .dsn export & .ses import with 4-layer inner-plane protection
+        dsn_file = Path(tmp) / "blink.dsn"
+        assert cli_main(["dsn-export", "--path", str(bdir), "--out", str(dsn_file)]) == 0
+        dsn_txt = dsn_file.read_text(encoding="utf-8")
+        assert "(host_cad agent-eda-flow)" in dsn_txt
+
+        ses_file = Path(tmp) / "synth.ses"
+        ses_file.write_text(
+            '(session "blink"\n'
+            "  (routes\n"
+            "    (resolution mil 1000)\n"
+            "    (network_out\n"
+            '      (net "CTRL"\n'
+            "        (wire (path TopLayer 8000 100000 100000 300000 100000))\n"
+            "        (wire (path Inner1 8000 300000 100000 300000 250000))\n"
+            "        (via via_sig_24_12 300000 100000)\n"
+            "      )\n"
+            "    )\n"
+            "  )\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        parsed_ses = parse_ses_routes(ses_file, forbid_inner_layers=True)
+        assert parsed_ses["tracks_count"] == 1
+        assert parsed_ses["vias_count"] == 1
+        assert parsed_ses["rejected_inner_segments"] == 1
+        assert cli_main(["ses-import", "--path", str(bdir), "--ses", str(ses_file)]) == 0
+
+
 def test_cli_and_mcp_stdio_roundtrip():
     enet_path = str(EXAMPLE_DIR / "sample_clean.enet")
     spec_path = str(EXAMPLE_DIR / "design-spec.md")
@@ -498,5 +548,5 @@ def test_cli_and_mcp_stdio_roundtrip():
         assert run_mcp_stdio() == 0
     lines = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
     assert len(lines) == 3
-    assert len(lines[1]["result"]["tools"]) == 17
+    assert len(lines[1]["result"]["tools"]) == 23
     assert len(dispatch_tool("eda_blocks_list", {"category": "power"})) == 4

@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "0.3.0"
-description = "AI-native EasyEDA Pro (.eprj3-first) hardware Copilot: 13 EMC blocks, reverse physics/ESD solver, JLCPCB SMT cost optimizer, standalone iBOM, 10-gate PCB red-circle auditor, PR diff SVG & MCU handoff (MCP + CLI)."
+version = "0.4.0"
+description = "AI-native EasyEDA Pro (.eprj3-first & offline .epro2) full-stack EDA platform: 13 EMC blocks, SA auto-placer, 45-deg A* & Specctra/Freerouting router, post-route pour/fanout, reverse physics/ESD, JLCPCB cost optimizer, iBOM, 10-gate PCB auditor, PR diff & MCU handoff (23-tool MCP)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

@@ -1,0 +1,477 @@
+"""Pure-Python EasyEDA Pro V4 `.epcb2` & `.epro2` Offline Transaction Writer (`v0.4.0`).
+
+Eliminates browser WebSocket timeouts (`ACTION_BUSY`, background tab freezes, and `via-bond` resets)
+by directly reading and writing EasyEDA Pro V4 eventual-consistency records inside `.eprj3` folders
+(`pcb/*.epcb2`) or `.epro2` zip archives:
+  - Updates `COMPONENT` `(x, y, angle, layerId)` and synced `Designator` `ATTR` silkscreen positions;
+  - Appends / replaces `LINE` (copper tracks), `VIA` (through vias), `REGION` (keepouts),
+    `POUR` (positive copper pours), and `NET` declarations;
+  - Preserves all embedded `SYMBOL`, `FOOTPRINT`, and `DEVICE` sub-documents 100% intact and
+    maintains monotonically increasing `ticket` numbers compatible with `easyeda-eprj3` DRC & Desktop V4.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def _rand_id() -> str:
+    return "e" + uuid.uuid4().hex[:15]
+
+
+def _fmt_record(rec_type: str, ticket: int, rec_id: str | None, body: dict[str, Any] | None) -> str:
+    head: dict[str, Any] = {"type": rec_type, "ticket": ticket}
+    if rec_id is not None:
+        head["id"] = rec_id
+    head_s = json.dumps(head, ensure_ascii=False, separators=(",", ":"))
+    if body is None:
+        return f"{head_s}|||"
+    body_s = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    return f"{head_s}||{body_s}|"
+
+
+@dataclass
+class PlacementUpdate:
+    x: float
+    y: float
+    angle: float = 0.0
+    layer_id: int = 1
+    silk_x: float | None = None
+    silk_y: float | None = None
+    silk_angle: float = 0.0
+    silk_mirror: bool | None = None
+
+
+@dataclass
+class TrackSpec:
+    net: str
+    layer_id: int
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    width: float
+    locked: bool = False
+
+
+@dataclass
+class ViaSpec:
+    net: str
+    x: float
+    y: float
+    via_d: float = 24.2
+    hole_d: float = 12.1
+    locked: bool = False
+
+
+@dataclass
+class RegionSpec:
+    layer_id: int
+    polygon: list[tuple[float, float]]
+    prohibit_types: list[str]
+    name: str = ""
+
+
+@dataclass
+class PourSpec:
+    net: str
+    layer_id: int
+    polygon: list[tuple[float, float]]
+    name: str
+    order: int = 0
+
+
+@dataclass
+class PcbPatch:
+    placements: dict[str, PlacementUpdate] = field(default_factory=dict)  # keyed by designator (e.g. "U1")
+    clear_existing_tracks: bool = False
+    clear_existing_vias: bool = False
+    clear_existing_regions: bool = False
+    clear_existing_pours: bool = False
+    tracks: list[TrackSpec] = field(default_factory=list)
+    vias: list[ViaSpec] = field(default_factory=list)
+    regions: list[RegionSpec] = field(default_factory=list)
+    pours: list[PourSpec] = field(default_factory=list)
+    board_size_mil: tuple[float, float] | None = None
+
+
+def _polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
+    if not pts:
+        return []
+    closed = list(pts)
+    if closed[0] != closed[-1]:
+        closed.append(closed[0])
+    out: list[Any] = [round(closed[0][0], 3), round(closed[0][1], 3), "L"]
+    for px, py in closed[1:]:
+        out.extend([round(px, 3), round(py, 3)])
+    return out
+
+
+def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: str | None = None) -> str:
+    """Apply `PcbPatch` to a V4 `.epcb2` or `.epru` container text while keeping all other docs untouched."""
+    raw_lines = text.splitlines()
+
+    # Split container into document blocks starting at each DOCHEAD
+    doc_blocks: list[dict[str, Any]] = []
+    cur_block: dict[str, Any] | None = None
+
+    for ln in raw_lines:
+        if "||" in ln:
+            h_str, rest = ln.split("||", 1)
+            b_str = rest[:-1] if rest.endswith("|") else rest
+            try:
+                head = json.loads(h_str)
+            except json.JSONDecodeError:
+                head = {}
+            if head.get("type") == "DOCHEAD":
+                body = json.loads(b_str) if b_str.strip() else {}
+                cur_block = {
+                    "doc_type": str(body.get("docType") or ""),
+                    "uuid": str(body.get("uuid") or ""),
+                    "lines": [ln],
+                }
+                doc_blocks.append(cur_block)
+                continue
+        if cur_block is None:
+            cur_block = {"doc_type": "_PREAMBLE", "uuid": "", "lines": [ln]}
+            doc_blocks.append(cur_block)
+        else:
+            cur_block["lines"].append(ln)
+
+    # Locate the active PCB block to patch
+    pcb_blocks = [b for b in doc_blocks if b["doc_type"] == "PCB"]
+    if not pcb_blocks:
+        raise ValueError("No PCB document section found in V4 container")
+
+    chosen = None
+    if target_pcb_uuid:
+        chosen = next((b for b in pcb_blocks if b["uuid"] == target_pcb_uuid), None)
+    if chosen is None:
+        chosen = max(pcb_blocks, key=lambda b: len(b["lines"]))
+
+    # First pass on chosen PCB block: resolve final active state per record ID (respecting tombstones & ticket order)
+    dochead_line = chosen["lines"][0]
+    ordered_ids: list[str] = []
+    rec_by_id: dict[str, tuple[int, str, str | None, dict[str, Any] | None]] = {}
+
+    for idx, ln in enumerate(chosen["lines"][1:], start=1):
+        if "||" not in ln:
+            continue
+        h_str, rest = ln.split("||", 1)
+        b_str = rest[:-1] if rest.endswith("|") else rest
+        try:
+            head = json.loads(h_str)
+        except json.JSONDecodeError:
+            continue
+        rtype = str(head.get("type") or "")
+        raw_id = head.get("id")
+        key = str(raw_id) if raw_id is not None else f"__NOID_{rtype}_{idx}"
+        ticket = int(head.get("ticket") or 0)
+
+        prev = rec_by_id.get(key)
+        if prev is not None and prev[0] > ticket:
+            continue
+        if not b_str.strip():
+            if rtype == "NET" and raw_id == '["NET",""]':
+                if key not in ordered_ids:
+                    ordered_ids.append(key)
+                rec_by_id[key] = (ticket, rtype, str(raw_id), None)
+                continue
+            rec_by_id.pop(key, None)
+            continue
+        try:
+            body = json.loads(b_str)
+        except json.JSONDecodeError:
+            continue
+        if key not in ordered_ids:
+            ordered_ids.append(key)
+        rec_by_id[key] = (ticket, rtype, str(raw_id) if raw_id is not None else None, body)
+
+    # Map designator -> (comp_key, des_attr_key)
+    comp_to_des: dict[str, str] = {}
+    des_to_attr_key: dict[str, str] = {}
+    existing_nets: set[str] = set()
+
+    for key in ordered_ids:
+        item = rec_by_id.get(key)
+        if not item:
+            continue
+        _t, rtype, raw_id, body = item
+        if rtype == "ATTR" and body and body.get("key") == "Designator":
+            pid = str(body.get("parentId") or "")
+            des = str(body.get("value") or "").strip()
+            if pid and des:
+                comp_to_des[pid] = des
+                des_to_attr_key[des] = key
+        elif rtype == "NET" and raw_id:
+            try:
+                arr = json.loads(raw_id)
+                if isinstance(arr, list) and len(arr) >= 2:
+                    existing_nets.add(str(arr[1]))
+            except json.JSONDecodeError:
+                pass
+
+    des_to_comp_key = {des: cid for cid, des in comp_to_des.items()}
+
+    # Optional board outline resize (`board_size_mil`)
+    if patch.board_size_mil is not None:
+        bw, bh = patch.board_size_mil
+        rect_path = ["R", 0, round(bh, 3), round(bw, 3), round(bh, 3), 0, 0]
+        updated_outline = False
+        for key in ordered_ids:
+            item = rec_by_id.get(key)
+            if item and item[1] == "POLY" and item[3] and (int(item[3].get("layerId") or 0) == 11 or item[3].get("polyType") == "BOARD_OUTLINE"):
+                new_b = dict(item[3])
+                new_b["path"] = rect_path
+                rec_by_id[key] = (item[0], item[1], item[2], new_b)
+                updated_outline = True
+                break
+        if not updated_outline:
+            nid = _rand_id()
+            ordered_ids.append(nid)
+            rec_by_id[nid] = (
+                0,
+                "POLY",
+                nid,
+                {
+                    "partitionId": "",
+                    "groupId": 0,
+                    "netName": "",
+                    "layerId": 11,
+                    "width": 10,
+                    "path": rect_path,
+                    "locked": False,
+                    "zIndex": -1,
+                    "polyType": "BOARD_OUTLINE",
+                },
+            )
+
+    # Apply component placement & silkscreen updates
+    for des, pupd in patch.placements.items():
+        ckey = des_to_comp_key.get(des)
+        if ckey and ckey in rec_by_id:
+            t0, rt0, rid0, cbody = rec_by_id[ckey]
+            nb = dict(cbody)
+            nb["x"] = round(pupd.x, 3)
+            nb["y"] = round(pupd.y, 3)
+            nb["angle"] = round(pupd.angle % 360.0, 2)
+            nb["layerId"] = int(pupd.layer_id)
+            rec_by_id[ckey] = (t0, rt0, rid0, nb)
+
+        akey = des_to_attr_key.get(des)
+        if akey and akey in rec_by_id:
+            t1, rt1, rid1, abody = rec_by_id[akey]
+            nab = dict(abody)
+            nab["x"] = round(pupd.silk_x if pupd.silk_x is not None else pupd.x, 3)
+            nab["y"] = round(pupd.silk_y if pupd.silk_y is not None else pupd.y + 35.0, 3)
+            nab["angle"] = round(pupd.silk_angle % 360.0, 2)
+            nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
+            nab["mirror"] = bool(pupd.silk_mirror) if pupd.silk_mirror is not None else (int(pupd.layer_id) == 2)
+            nab["origin"] = "CENTER_MIDDLE"
+            rec_by_id[akey] = (t1, rt1, rid1, nab)
+
+    # Clear existing unlocked copper/regions/pours when requested
+    filtered_ids: list[str] = []
+    for key in ordered_ids:
+        item = rec_by_id.get(key)
+        if not item:
+            continue
+        _t, rtype, _rid, body = item
+        is_locked = bool(body.get("locked", False)) if body else False
+        if patch.clear_existing_tracks and rtype == "LINE" and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
+        if patch.clear_existing_vias and rtype == "VIA" and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
+        if patch.clear_existing_regions and rtype == "REGION" and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
+        if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
+        filtered_ids.append(key)
+
+    # Ensure NET declarations exist for any newly added tracks/vias/pours
+    needed_nets = (
+        {tr.net for tr in patch.tracks if tr.net}
+        | {v.net for v in patch.vias if v.net}
+        | {pr.net for pr in patch.pours if pr.net}
+    ) - existing_nets
+
+    net_insert_idx = 0
+    for idx, k in enumerate(filtered_ids):
+        if rec_by_id[k][1] in {"NET", "LAYER", "PREFERENCE", "META"}:
+            net_insert_idx = idx + 1
+
+    for net_name in sorted(needed_nets):
+        net_id = json.dumps(["NET", net_name], ensure_ascii=False, separators=(",", ":"))
+        rec_by_id[net_id] = (
+            0,
+            "NET",
+            net_id,
+            {
+                "netType": None,
+                "specialColor": None,
+                "retLine": True,
+                "differentialName": None,
+                "isPositiveNet": False,
+                "equalLengthGroupName": None,
+            },
+        )
+        filtered_ids.insert(net_insert_idx, net_id)
+        net_insert_idx += 1
+
+    # Append new REGION, TRACK (`LINE`), VIA, and POUR records
+    for reg in patch.regions:
+        rid = _rand_id()
+        rbody: dict[str, Any] = {
+            "partitionId": "",
+            "groupId": 0,
+            "layerId": int(reg.layer_id),
+            "width": 1,
+            "prohibitType": list(reg.prohibit_types),
+            "path": _polygon_to_v4_path(reg.polygon),
+            "locked": False,
+            "zIndex": -1,
+            "regionType": "PROHIBIT",
+        }
+        if reg.name:
+            rbody["name"] = reg.name
+        rec_by_id[rid] = (0, "REGION", rid, rbody)
+        filtered_ids.append(rid)
+
+    for tr in patch.tracks:
+        tid = _rand_id()
+        rec_by_id[tid] = (
+            0,
+            "LINE",
+            tid,
+            {
+                "partitionId": "",
+                "groupId": 0,
+                "netName": tr.net,
+                "layerId": int(tr.layer_id),
+                "startX": round(tr.x1, 3),
+                "startY": round(tr.y1, 3),
+                "endX": round(tr.x2, 3),
+                "endY": round(tr.y2, 3),
+                "width": round(tr.width, 3),
+                "locked": bool(tr.locked),
+                "zIndex": -1,
+            },
+        )
+        filtered_ids.append(tid)
+
+    for v in patch.vias:
+        vid = _rand_id()
+        rec_by_id[vid] = (
+            0,
+            "VIA",
+            vid,
+            {
+                "partitionId": "",
+                "groupId": 0,
+                "netName": v.net,
+                "ruleName": "viaSize",
+                "centerX": round(v.x, 3),
+                "centerY": round(v.y, 3),
+                "holeDiameter": round(v.hole_d, 3),
+                "viaDiameter": round(v.via_d, 3),
+                "viaType": "NORMAL",
+                "topSolderExpansion": None,
+                "bottomSolderExpansion": None,
+                "unusedInnerLayers": [],
+                "locked": bool(v.locked),
+                "zIndex": -1,
+            },
+        )
+        filtered_ids.append(vid)
+
+    for pr in patch.pours:
+        pid = _rand_id()
+        rec_by_id[pid] = (
+            0,
+            "POUR",
+            pid,
+            {
+                "partitionId": "",
+                "groupId": 0,
+                "netName": pr.net,
+                "layerId": int(pr.layer_id),
+                "width": 0.2,
+                "name": pr.name,
+                "order": int(pr.order),
+                "path": [_polygon_to_v4_path(pr.polygon)],
+                "pourType": {"pourType": "SOLID", "fineness": 8},
+                "keepIsland": False,
+                "locked": False,
+                "zIndex": -1,
+            },
+        )
+        filtered_ids.append(pid)
+
+    # Renumber tickets strictly 1..N in file order so V4 eventual-consistency & `validate.js` pass 100%
+    rebuilt_pcb_lines = [dochead_line]
+    for ticket_no, key in enumerate(filtered_ids, start=1):
+        _old_t, rtype, raw_id, body = rec_by_id[key]
+        rebuilt_pcb_lines.append(_fmt_record(rtype, ticket_no, raw_id, body))
+    chosen["lines"] = rebuilt_pcb_lines
+
+    out_lines = [ln for blk in doc_blocks for ln in blk["lines"]]
+    return "\n".join(out_lines) + "\n"
+
+
+def write_pcb_patch(project_path: Path, patch: PcbPatch, out_path: Path | None = None, target_pcb_uuid: str | None = None) -> Path:
+    """Apply `PcbPatch` to an `.eprj3` folder, `.epcb2` file, or `.epro2` zip archive."""
+    src = project_path.resolve()
+    if src.is_file() and src.suffix.lower() == ".eprj3":
+        src = src.parent
+
+    if src.is_dir():
+        epcb_files = sorted(p for p in src.glob("pcb/*.epcb2") if p.is_file())
+        if not epcb_files:
+            epcb_files = sorted(p for p in src.rglob("*.epcb2") if ".tmp" not in p.parts)
+        if not epcb_files:
+            raise FileNotFoundError(f"No .epcb2 file found inside {src}")
+        target_file = epcb_files[0]
+        patched = apply_patch_to_container_text(target_file.read_text(encoding="utf-8", errors="replace"), patch, target_pcb_uuid)
+        dest_file = out_path.resolve() if (out_path and out_path.suffix.lower() == ".epcb2") else target_file
+        dest_file.write_text(patched, encoding="utf-8")
+        return dest_file
+
+    if src.is_file() and src.suffix.lower() in {".epcb2", ".epru"}:
+        patched = apply_patch_to_container_text(src.read_text(encoding="utf-8", errors="replace"), patch, target_pcb_uuid)
+        dest_file = out_path.resolve() if out_path else src
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        dest_file.write_text(patched, encoding="utf-8")
+        return dest_file
+
+    if src.is_file() and src.suffix.lower() == ".epro2":
+        dest_zip = out_path.resolve() if out_path else src
+        dest_zip.parent.mkdir(parents=True, exist_ok=True)
+        entries: list[tuple[zipfile.ZipInfo, bytes]] = []
+        patched_any = False
+        with zipfile.ZipFile(src, "r") as zf:
+            for info in zf.infolist():
+                raw_bytes = zf.read(info.filename)
+                if not patched_any and info.filename.lower().endswith((".epcb2", ".epru")):
+                    txt = raw_bytes.decode("utf-8", errors="replace")
+                    if '"docType":"PCB"' in txt or '"docType": "PCB"' in txt:
+                        new_txt = apply_patch_to_container_text(txt, patch, target_pcb_uuid)
+                        raw_bytes = new_txt.encode("utf-8")
+                        patched_any = True
+                entries.append((info, raw_bytes))
+        if not patched_any:
+            raise ValueError(f"No PCB container found inside archive {src}")
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info, data in entries:
+                zout.writestr(info.filename, data)
+        return dest_zip
+
+    raise FileNotFoundError(f"Unsupported PCB target path: {project_path}")

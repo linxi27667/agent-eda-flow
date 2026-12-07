@@ -68,6 +68,7 @@ class PcbTrack:
     x2: float
     y2: float
     width: float
+    locked: bool = False
 
 
 @dataclass
@@ -464,6 +465,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     x2=float(body.get("endX") or 0.0),
                     y2=float(body.get("endY") or 0.0),
                     width=float(body.get("width") or 0.0),
+                    locked=bool(body.get("locked", False)),
                 )
             )
         elif rtype == "VIA":

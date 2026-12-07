@@ -1,23 +1,21 @@
 ---
 name: agent-eda-flow
-description: "EasyEDA Pro (.eprj3-first & offline .epro2) full-stack hardware Copilot (v0.3.0): Phase-0 5-table Datasheet freeze gate, 13 EMC circuit blocks, custom Datasheet symbol/footprint builder, reverse Buck/LDO/ADC physics & Connector ESD solver, JLCPCB Basic/Extended (¥20/part) SMT feeder optimizer, standalone offline Interactive HTML BOM (ibom.html), 10-gate 4-layer PCB auditor + Red-Circle SVG, Git PR Red/Green diff SVG, and zero-typo agent-mcu-flow C11 handoff."
+description: "EasyEDA Pro (.eprj3-first & offline .epro2) full-stack EDA platform (v0.4.0, 21 CLI / 23 MCP): Phase-0 5-table Datasheet freeze gate, 13 EMC blocks, custom Datasheet lib builder, Satellite-Bound SA PCB auto-placer, 45-deg Negotiated-Congestion A* & Specctra/Freerouting PCB router, post-route Dog-Bone fanout & 4-layer POUR synthesizer, offline silkscreen solver, reverse physics/ESD solver, JLCPCB SMT cost optimizer, standalone iBOM, 10-gate PCB auditor + Red-Circle SVG, PR diff SVG & agent-mcu-flow C11 handoff."
 ---
 
-# `agent-eda-flow` (`v0.3.0` · `.eprj3`-First Hardware Copilot, 17 MCP Tools)
+# `agent-eda-flow` (`v0.4.0` · Full-Stack Schematic + Place + Route + Audit Platform, 23 MCP Tools)
 
-Works **100% offline** on `.eprj3` folders and `.epro2` archives (no desktop client required; headless `eda.js` unlocks automatically if EasyEDA Pro V4.1.94+ is installed later).
+Works **100% offline** on `.eprj3` folders and `.epro2` archives via direct V4 container read/write (`<0.5s`, zero WebSocket timeouts), and automatically detects `lceda-pro`/`easyeda-pro` Desktop CLI (`V4.1.94+`) and `Freerouting`/`Fastroute` when installed.
 
-1. **One-Shot Executive Review (Context-Economic Default)**:
-   - Run `uv run agent-eda review --path <proj_dir_or_epro2> --out-dir <review_dir>` (or MCP `eda_review_snapshot`) to execute Netlist Audit + Reverse Physics/ESD + JLCPCB BOM Feeder Cost + 10-Gate PCB Audit and emit `pcb_audit.svg` + `ibom.html` in a single `<1s` pass.
-2. **Author `.eprj3` Schematics & Custom Datasheet Parts**:
-   - Freeze spec: `uv run agent-eda init --board <slug>` -> fill 5 tables -> `uv run agent-eda spec-check <spec>`.
-   - Export verified EMC blocks: `uv run agent-eda blocks export-eprj3 <block_id> --instance 0`.
-   - Stage non-standard ICs safely from Datasheet JSON: `uv run agent-eda lib-build --spec <chip.json> --dir <eprj3_dir>`.
-   - Build & gate `.eprj3`: `uv run agent-eda eprj3 build -- --design design.json --dir <eprj3_dir>` + `uv run agent-eda eprj3 gates <eprj3_dir>`.
-3. **Physics, JLCPCB SMT Cost, iBOM & Hardware PR Diff**:
-   - Reverse-solve Buck/LDO $V_{out}$, ADC dividers & Connector ESD gaps: `uv run agent-eda physics --project <path>`.
-   - Cut `¥20/part` Extended SMT feeder fees: `uv run agent-eda bom-optimize --project <path> [--live]`.
-   - Generate offline soldering & oscilloscope probe map: `uv run agent-eda ibom --path <path> --out <ibom.html>`.
-   - Compare PCB/netlist revisions visually: `uv run agent-eda diff --old <old> --new <new> --svg <diff.svg>`.
-4. **Zero-Typo Firmware Handoff (`agent-mcu-flow`)**:
-   - `uv run agent-eda handoff --project-path <path> --out-dir <out> --project <name>`.
+1. **Author `.eprj3` Schematics & Custom Datasheet Parts**:
+   - `uv run agent-eda init --board <slug>` -> fill 5 tables -> `uv run agent-eda spec-check <spec>`
+   - `uv run agent-eda blocks export-eprj3 <block_id> --instance 0`
+   - `uv run agent-eda lib-build --spec <chip.json> --dir <eprj3_dir>`
+2. **Autonomous / Hybrid PCB Placement, Routing, Pour & Silkscreen**:
+   - **Auto-Place + Keepouts**: `uv run agent-eda pcb-place --path <dir_or_epro2> [--auto-resize-board]` (binds `VCAP`/crystals/decaps to IC pins, isolates `220VAC` `>=130 mil`, writes `L1` `no-pours` without cutting `L2_GND`).
+   - **Auto-Route + Post-Route Fanout/Pour**: `uv run agent-eda pcb-route --path <dir_or_epro2> --engine builtin` (pure-Python `45°` A* + companion `GND` vias + `>=8 mil`-dam Dog-Bone fanouts + `POUR` zones) or `--engine freerouting` (`Specctra .dsn/.ses` via `dsn-export` / `ses-import`).
+   - **Offline Silkscreen Align**: `uv run agent-eda pcb-silk --path <dir_or_epro2>`.
+3. **One-Shot Executive Verification, Cost, iBOM & PR Diff**:
+   - `uv run agent-eda review --path <path> --out-dir <review_dir>`
+   - `uv run agent-eda diff --old <old> --new <new> --svg <diff.svg>`
+   - `uv run agent-eda handoff --project-path <path> --out-dir <out> --project <name>`

@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.3.0 (17 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.4.0 (23 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -12,26 +12,29 @@ from .audit import audit_enet_data
 from .blocks import get_block, instantiate_block, list_blocks
 from .bom_optimizer import optimize_bom_from_enet
 from .diff_engine import diff_projects
-from .env_paths import detect_host_env
+from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
     block_to_eprj3_fragment,
     get_vendor_eprj3_root,
     get_vendor_format_root,
     run_full_eprj3_gates,
 )
-from .eprj3_parser import extract_enet_from_project
+from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .handoff import write_handoff_files
 from .ibom import export_ibom_html
 from .lib_builder import build_custom_part_in_eprj3
 from .pcb_audit import audit_pcb_file
+from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
+from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .review_runner import run_one_shot_review
 from .spec_gate import init_task_workspace, validate_design_spec
+from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "eda_detect_env",
-        "description": "Detect local EasyEDA Pro CLI, vendored eprj3 v2.2.11 engine, and safe external workspace root.",
+        "description": "Detect EasyEDA Pro Desktop CLI (lceda-pro/easyeda-pro), Freerouting/Fastroute, vendored eprj3 v2.2.11, and external workspace root.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -100,12 +103,90 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "eda_pcb_place",
+        "description": "Auto-place PCB components via Satellite-Bound Simulated Annealing + 220VAC creepage moat + AN2867/SLVA477 keepouts + collision-free silkscreen.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "seed": {"type": "integer"},
+                "auto_resize_board": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_pcb_route",
+        "description": "Auto-route PCB signals on outer layers (L1 H-bias / L4 V-bias) via built-in 45-deg Negotiated-Congestion A* or headless Freerouting + post-route Dog-Bone fanout & POURs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "engine": {"type": "string", "enum": ["builtin", "freerouting"]},
+                "grid_mil": {"type": "number"},
+                "with_fanout_and_pour": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_pcb_pour_and_fanout",
+        "description": "Synthesize post-route >=8mil-dam Dog-Bone vias, EP 2x2 thermal vias, Faraday stitch ring, and 4-layer positive POUR zones.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_pcb_silk_align",
+        "description": "Offline courtyard-aware zero-overlap Designator silkscreen solver (0 pad/via overlap, upright 0-deg, mirrored Bottom).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_dsn_export",
+        "description": "Export .eprj3 / .epro2 PCB to Specctra .dsn with 4-layer outer-only signal lock and JLCPCB-free 24.2/12.1 mil vias.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "dsn_out": {"type": "string"},
+            },
+            "required": ["project_path", "dsn_out"],
+        },
+    },
+    {
+        "name": "eda_ses_import",
+        "description": "Import routed Specctra .ses session (from Freerouting or Fastroute) back into .eprj3 / .epro2.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "ses_path": {"type": "string"},
+                "out_path": {"type": "string"},
+            },
+            "required": ["project_path", "ses_path"],
+        },
+    },
+    {
         "name": "eda_audit_netlist",
         "description": "Run deterministic electrical, surge-derating, single-pin, stealth-short & BOM LCSC gates on .eprj3, .epro2, or .enet.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "enet_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
+                "enet_path": {"type": "string"},
                 "spec_path": {"type": "string"},
             },
             "required": ["enet_path"],
@@ -116,9 +197,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Reverse-calculate regulator FB/ADJ Vout, ADC voltage dividers & resistor power, RC cutoffs, crystal CL, and Connector ESD coverage.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
-            },
+            "properties": {"project_path": {"type": "string"}},
             "required": ["project_path"],
         },
     },
@@ -128,7 +207,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
+                "project_path": {"type": "string"},
                 "live_stock": {"type": "boolean"},
             },
             "required": ["project_path"],
@@ -136,13 +215,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_audit",
-        "description": "Human-Draws, Agent-Audits: 10-gate 4-layer EMC, 220VAC creepage, JLCPCB free-via, return-via & SMT tombstone audit + Red-Circle SVG.",
+        "description": "10-gate 4-layer EMC, 220VAC creepage, JLCPCB free-via, return-via & SMT tombstone audit + Red-Circle SVG.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epcb2 file, or .epro2 archive"},
+                "project_path": {"type": "string"},
                 "pcb_title": {"type": "string"},
-                "svg_out": {"type": "string", "description": "Optional output path for numbered Red-Circle annotated SVG"},
+                "svg_out": {"type": "string"},
             },
             "required": ["project_path"],
         },
@@ -153,8 +232,8 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project_path": {"type": "string", "description": "Path to .eprj3 folder, .epcb2 file, or .epro2 archive"},
-                "out_html": {"type": "string", "description": "Output path for standalone ibom.html"},
+                "project_path": {"type": "string"},
+                "out_html": {"type": "string"},
                 "pcb_title": {"type": "string"},
             },
             "required": ["project_path", "out_html"],
@@ -215,7 +294,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "enet_path": {"type": "string", "description": "Path to .eprj3 folder, .epro2 archive, or .enet file"},
+                "enet_path": {"type": "string"},
                 "out_dir": {"type": "string"},
                 "project": {"type": "string"},
             },
@@ -234,16 +313,7 @@ def _load_any_netlist(path_str: str) -> dict[str, Any]:
 
 def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_detect_env":
-        env = detect_host_env()
-        return {
-            "hostname": env.hostname,
-            "easyeda_bin": str(env.easyeda_bin),
-            "easyeda_exists": env.easyeda_bin.exists(),
-            "abb_cli": str(env.abb_cli) if env.abb_cli else None,
-            "vendor_eprj3_root": str(get_vendor_eprj3_root()),
-            "vendor_format_root": str(get_vendor_format_root()),
-            "work_root": str(env.work_root),
-        }
+        return serialize_host_env(detect_host_env(), get_vendor_eprj3_root(), get_vendor_format_root())
     if name == "eda_init_workspace":
         wdir = Path(args["work_dir"]) if args.get("work_dir") else None
         return init_task_workspace(args["board"], args.get("project_uuid", ""), wdir)
@@ -257,6 +327,36 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return instantiate_block(args["block_id"], int(args.get("instance", 0)), args.get("port_bindings"))
     if name == "eda_block_to_eprj3":
         return block_to_eprj3_fragment(args["block_id"], int(args.get("instance", 0)), args.get("port_bindings"))
+    if name == "eda_pcb_place":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_pcb_place_file(
+            Path(args["project_path"]),
+            out_path=op,
+            seed=int(args.get("seed", 42)),
+            auto_resize_board=bool(args.get("auto_resize_board", False)),
+        )
+    if name == "eda_pcb_route":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_pcb_route_file(
+            Path(args["project_path"]),
+            out_path=op,
+            engine=str(args.get("engine", "builtin")),
+            grid_mil=float(args.get("grid_mil", 15.0)),
+            with_fanout_and_pour=bool(args.get("with_fanout_and_pour", True)),
+        )
+    if name == "eda_pcb_pour_and_fanout":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_pcb_pour_file(Path(args["project_path"]), out_path=op)
+    if name == "eda_pcb_silk_align":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_pcb_silk_file(Path(args["project_path"]), out_path=op)
+    if name == "eda_dsn_export":
+        docs = load_project_docs(Path(args["project_path"]))
+        pcb = parse_pcb_from_docs(docs)
+        return export_pcb_to_dsn(pcb, Path(args["dsn_out"]))
+    if name == "eda_ses_import":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return import_ses_to_project(Path(args["project_path"]), Path(args["ses_path"]), out_path=op)
     if name == "eda_audit_netlist":
         enet = _load_any_netlist(args["enet_path"])
         nl_res = audit_enet_data(enet)
