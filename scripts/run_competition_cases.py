@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,9 @@ from agent_eda_flow.auto_layout import run_autonomous_layout
 from agent_eda_flow.diff_engine import diff_projects
 from agent_eda_flow.eprj3_parser import extract_enet_from_project
 from agent_eda_flow.handoff import generate_handoff_bundle
+from agent_eda_flow.pcb_placer import run_pcb_silk_file
 from agent_eda_flow.review_runner import run_one_shot_review
+from agent_eda_flow.signoff_engine import run_ground_stitch_file, run_signoff_file
 from agent_eda_flow.spice_gen import generate_spice_deck
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -68,6 +71,21 @@ def run_all_cases(out_dir: Path) -> dict[str, Any]:
         json.dumps(c3_handoff["pcb_constraints"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
+    # --- Case 4: 4-Layer Industrial IoT Fourth-Order Sign-Off + Ground-Stitch + Multi-Ring Silk Solver ---
+    c4_before_src = EXAMPLES_ROOT / "case4-4layer-industrial-signoff" / "before_signoff"
+    c4_after_src = EXAMPLES_ROOT / "case4-4layer-industrial-signoff" / "after_signoff"
+    c4_before_svg = out_dir / "case4_before_4layer.svg"
+    c4_before = run_signoff_file(c4_before_src, rf_target_width_mil=13.5, svg_out=c4_before_svg)
+
+    c4_work = out_dir / "case4_after_remediated"
+    if c4_work.exists():
+        shutil.rmtree(c4_work)
+    shutil.copytree(c4_after_src, c4_work)
+    c4_stitch = run_ground_stitch_file(c4_work)
+    c4_silk = run_pcb_silk_file(c4_work)
+    c4_after_svg = out_dir / "case4_after_4layer.svg"
+    c4_after = run_signoff_file(c4_work, rf_target_width_mil=13.5, svg_out=c4_after_svg)
+
     c1_drc = (c1["signoff"]["eprj3_gates"] or {}).get("drc") or {}
     report = {
         "case1_555_auto_layout": {
@@ -101,6 +119,22 @@ def run_all_cases(out_dir: Path) -> dict[str, Any]:
             "handoff_mcu": c3_handoff["hardware_spec"]["mcu"],
             "handoff_active_pins": len(c3_handoff["hardware_spec"]["pins"]),
         },
+        "case4_4layer_signoff": {
+            "before_passed": bool(c4_before["passed"]),
+            "before_errors": c4_before["summary"]["error_count"],
+            "before_rf_stubs": c4_before["summary"]["rf_open_stubs"],
+            "before_3w_crosstalk": c4_before["summary"]["crosstalk_3w_pairs"],
+            "before_paid_microvias": c4_before["summary"]["paid_microvias"],
+            "before_silk_issues": c4_before["summary"]["silk_total_issues"],
+            "before_floating_pours": c4_before["summary"]["floating_zero_via_pours"],
+            "stitch_vias_added": c4_stitch["stats"]["total_added"],
+            "stitch_companion_return_vias": c4_stitch["stats"]["companion_return_vias"],
+            "silk_issues_after_solver": c4_silk["issues_after"],
+            "after_passed": bool(c4_after["passed"]),
+            "after_errors": c4_after["summary"]["error_count"],
+            "after_warnings": c4_after["summary"]["warning_count"],
+            "artifacts": [str(c4_before_svg), str(c4_after_svg)],
+        },
     }
     report["all_cases_verified"] = (
         report["case1_555_auto_layout"]["passed"]
@@ -113,6 +147,14 @@ def run_all_cases(out_dir: Path) -> dict[str, Any]:
         and report["case3_spice_diff_handoff"]["spice_ok"]
         and "R3" in report["case3_spice_diff_handoff"]["diff_added_components"]
         and report["case3_spice_diff_handoff"]["handoff_mcu"] == "STM32F407ZET6"
+        and (not report["case4_4layer_signoff"]["before_passed"])
+        and report["case4_4layer_signoff"]["before_rf_stubs"] >= 1
+        and report["case4_4layer_signoff"]["before_3w_crosstalk"] >= 1
+        and report["case4_4layer_signoff"]["before_paid_microvias"] >= 1
+        and report["case4_4layer_signoff"]["before_floating_pours"] >= 1
+        and report["case4_4layer_signoff"]["stitch_vias_added"] >= 4
+        and report["case4_4layer_signoff"]["silk_issues_after_solver"] == 0
+        and report["case4_4layer_signoff"]["after_passed"]
     )
     summary_file = out_dir / "competition_cases_summary.json"
     summary_file.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

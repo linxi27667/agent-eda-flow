@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "0.5.0"
-description = "AI-native EasyEDA Pro (.eprj3-first & offline .epro2) frontier EDA platform: JLCPCB SI/PI impedance & IPC-2152 solver, pin-rotation SA placer, Steiner 45-deg A* & Freerouting + diff length-tuning router, SPICE .cir generator, reverse physics/ESD, BOM optimizer, iBOM, 10-gate PCB auditor & 27-tool MCP."
+version = "0.6.0"
+description = "AI-native EasyEDA Pro (.eprj3-first & offline .epro2) frontier EDA platform: JLCPCB SI/PI impedance & IPC-2152 solver, pin-rotation SA placer, Steiner 45-deg A* & Freerouting + diff length-tuning router, multi-ring silkscreen solver, fourth-order RF/3W/DFM/ground-stitch sign-off, SPICE .cir, BOM optimizer, iBOM, 10-gate PCB auditor & 29-tool MCP."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

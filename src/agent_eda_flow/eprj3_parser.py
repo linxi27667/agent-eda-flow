@@ -439,6 +439,19 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             v = body.get("value")
             if pid and k:
                 comp_attrs.setdefault(pid, {})[k] = "" if v is None else str(v)
+                if k == "Designator" and v and body.get("showValue", True) is not False and body.get("x") is not None:
+                    silk_texts.append(
+                        PcbSilkText(
+                            text_id=rid,
+                            layer_id=int(body.get("layerId") or 3),
+                            x=float(body.get("x") or 0.0),
+                            y=float(body.get("y") or 0.0),
+                            text=str(v).strip(),
+                            font_size=float(body.get("fontSize") or 40.0),
+                            angle=float(body.get("angle") or 0.0),
+                            mirror=bool(body.get("mirror", False)),
+                        )
+                    )
         elif rtype == "PAD_NET":
             pnet = str(body.get("padNet") or "")
             if pnet:

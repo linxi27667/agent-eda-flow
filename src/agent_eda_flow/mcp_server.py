@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.5.0 (27 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.6.0 (29 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from .si_pi_engine import (
     calc_ipc2152_trace_current,
     solve_width_for_target_impedance,
 )
+from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_gen import generate_spice_deck
@@ -373,6 +374,34 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["enet_path", "out_dir"],
         },
     },
+    {
+        "name": "eda_signoff_audit",
+        "description": "Run fourth-order 5-gate RF stub / 3W crosstalk / paid microvia & solder-mask dam / 6-point silkscreen / 0-via floating pour sign-off and optionally render a 4-layer inspection SVG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "pcb_title": {"type": "string"},
+                "rf_target_width_mil": {"type": "number"},
+                "svg_out": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_ground_stitch",
+        "description": "Synthesize collision-free JLCPCB free-spec (24.2/12.1 mil) GND perimeter fence, pour anchor & high-speed companion return stitching vias.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "gnd_net": {"type": "string"},
+                "perimeter_pitch_mil": {"type": "number"},
+            },
+            "required": ["project_path"],
+        },
+    },
 ]
 
 
@@ -514,6 +543,23 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         enet = _load_any_netlist(src_p)
         proj_name = args.get("project") or args.get("project_name") or "board_ctrl"
         return write_handoff_files(enet, Path(args["out_dir"]), proj_name)
+    if name == "eda_signoff_audit":
+        svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
+        rf_w = float(args["rf_target_width_mil"]) if args.get("rf_target_width_mil") is not None else None
+        return run_signoff_file(
+            Path(args["project_path"]),
+            pcb_title=args.get("pcb_title"),
+            svg_out=svg_p,
+            rf_target_width_mil=rf_w,
+        )
+    if name == "eda_ground_stitch":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_ground_stitch_file(
+            Path(args["project_path"]),
+            out_path=op,
+            gnd_net=str(args.get("gnd_net", "GND")),
+            perimeter_pitch_mil=float(args.get("perimeter_pitch_mil", 350.0)),
+        )
     raise ValueError(f"Unknown MCP tool: {name}")
 
 

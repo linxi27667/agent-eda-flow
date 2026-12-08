@@ -30,12 +30,25 @@ def test_competition_3_eprj3_cases_end_to_end():
         assert rep["case2_4layer_emc_audit"]["faulty_bom_potential_savings_cny"] == 80.0
         assert rep["case2_4layer_emc_audit"]["fixed_passed"] is True
         assert rep["case3_spice_diff_handoff"]["handoff_mcu"] == "STM32F407ZET6"
+        assert rep["case4_4layer_signoff"]["before_passed"] is False
+        assert rep["case4_4layer_signoff"]["before_rf_stubs"] == 1
+        assert rep["case4_4layer_signoff"]["before_3w_crosstalk"] == 1
+        assert rep["case4_4layer_signoff"]["before_paid_microvias"] == 1
+        assert rep["case4_4layer_signoff"]["before_floating_pours"] == 1
+        assert rep["case4_4layer_signoff"]["before_silk_issues"] >= 3
+        assert rep["case4_4layer_signoff"]["stitch_vias_added"] >= 10
+        assert rep["case4_4layer_signoff"]["silk_issues_after_solver"] == 0
+        assert rep["case4_4layer_signoff"]["after_passed"] is True
+        assert rep["case4_4layer_signoff"]["after_errors"] == 0
+        assert rep["case4_4layer_signoff"]["after_warnings"] == 0
         assert (Path(tmp) / "case1_pcb_audit.svg").is_file()
         assert (Path(tmp) / "case1_ibom.html").is_file()
         assert (Path(tmp) / "case2_faulty" / "pcb_audit.svg").is_file()
         assert (Path(tmp) / "case3_adc_filter.cir").is_file()
         assert (Path(tmp) / "case3_pr_diff.svg").is_file()
         assert (Path(tmp) / "case3_handoff" / "board_pins.h").is_file()
+        assert (Path(tmp) / "case4_before_4layer.svg").is_file()
+        assert (Path(tmp) / "case4_after_4layer.svg").is_file()
 
 
 def test_deterministic_mcp_3task_eval_contract():
@@ -50,7 +63,7 @@ def test_deterministic_mcp_3task_eval_contract():
     assert proc.returncode == 0, f"multi_model_bench failed:\n{proc.stdout}\n{proc.stderr}"
     rep = json.loads(proc.stdout)
     assert rep["passed"] is True
-    assert rep["tools_exposed"] == 27
+    assert rep["tools_exposed"] == 29
     assert len(rep["tasks"]) == 3
     assert all(t["passed"] for t in rep["tasks"])
 

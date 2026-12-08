@@ -1,0 +1,864 @@
+"""Production Fourth-Order Hardware Sign-Off, Ground-Stitch & Per-Layer Renderer (`v0.6.0`).
+
+Distills battle-tested 4-layer industrial PCB sign-off checks into a 100% clean-room,
+zero-dependency, parameterized Python engine for any EasyEDA Pro `.eprj3`, `.epro2`, or `.epcb2`:
+
+  1. Gate S1 — RF 50-ohm Continuity & Zero-Stub Audit:
+     Verifies RF microstrip traces (`ANT_*`, `RF_*`, or custom regex) maintain uniform target width
+     and flags open-circuit side stubs (`> max_stub_mil`) that degrade GHz return loss.
+  2. Gate S2 — 3W Parallel Long-Run Crosstalk Audit:
+     Flags any distinct signal nets running parallel on the same layer for `>= min_parallel_mil`
+     with edge-to-edge gap `< crosstalk_factor * max(w1, w2)`.
+  3. Gate S3 — JLCPCB Free-Via & Green Solder-Mask Dam Gate:
+     Enforces free-spec through-vias (`>= 24.0 / 12.0 mil` configurable) and flags sub-0.112 mm
+     (`< 4.4 mil`) green solder-mask bridges between distinct-net SMD pads / vias.
+  4. Gate S4 — Assembly-Grade 6-Point Silkscreen Audit:
+     Checks `silk_over_pad`, `silk_over_via`, `silk_off_board`, `silk_flipped`, `silk_overlap`,
+     and `silk_too_far` across all component designators.
+  5. Gate S5 — Copper Pour Interlayer Anchor & Ground-Stitch Coverage:
+     Verifies every `POUR` zone has interlayer stitching anchors (`0-via` floating pour detector),
+     and provides `stitch_ground_vias()` to deterministically synthesize free-spec `24.2/12.1 mil`
+     GND perimeter stitch vias + companion high-speed return vias with zero DRC collisions.
+  6. Per-Layer 4-Panel SVG Inspection Sheet (`render_signoff_layers_svg`):
+     Renders Top (L1), Inner1 (L2), Inner2 (L3), and Bottom (L4) with sign-off scorecard.
+"""
+
+from __future__ import annotations
+
+import html
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from .eprj3_parser import ParsedPcb, PcbTrack, load_project_docs, parse_pcb_from_docs
+from .pcb_audit import RF_NET_RE, detect_hv_nets
+from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
+
+HIGH_SPEED_NET_RE = re.compile(
+    r"(CLK|ETH_|RMII_|USB_|CAN_|RS485_|485_|SPI_|SWD|ANT_|RF_|HSE|OSC)",
+    re.IGNORECASE,
+)
+POWER_OR_GND_RE = re.compile(
+    r"^(GND|AGND|PGND|DGND|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|3V3|5V|12V|24V|1V8)$",
+    re.IGNORECASE,
+)
+
+
+def _rect_gap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    dx = max(0.0, max(a[0] - b[2], b[0] - a[2]))
+    dy = max(0.0, max(a[1] - b[3], b[1] - a[3]))
+    if dx > 0.0 and dy > 0.0:
+        return math.hypot(dx, dy)
+    if dx == 0.0 and dy == 0.0:
+        ox = min(a[2], b[2]) - max(a[0], b[0])
+        oy = min(a[3], b[3]) - max(a[1], b[1])
+        return -min(ox, oy)
+    return max(dx, dy)
+
+
+def _seg_point_dist(x1: float, y1: float, x2: float, y2: float, px: float, py: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    lsq = dx * dx + dy * dy
+    if lsq <= 1e-9:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / lsq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _seg_len(t: PcbTrack) -> float:
+    return math.hypot(t.x2 - t.x1, t.y2 - t.y1)
+
+
+def _point_in_bbox(px: float, py: float, bb: tuple[float, float, float, float], pad: float = 0.0) -> bool:
+    return (bb[0] - pad) <= px <= (bb[2] + pad) and (bb[1] - pad) <= py <= (bb[3] + pad)
+
+
+def _parallel_overlap_and_gap(t1: PcbTrack, t2: PcbTrack) -> tuple[float, float, tuple[float, float]] | None:
+    """Return `(parallel_overlap_mil, edge_to_edge_gap_mil, midpoint)` if two tracks are nearly parallel."""
+    dx1, dy1 = t1.x2 - t1.x1, t1.y2 - t1.y1
+    dx2, dy2 = t2.x2 - t2.x1, t2.y2 - t2.y1
+    l1 = math.hypot(dx1, dy1)
+    l2 = math.hypot(dx2, dy2)
+    if l1 < 30.0 or l2 < 30.0:
+        return None
+    ux, uy = dx1 / l1, dy1 / l1
+    vx, vy = dx2 / l2, dy2 / l2
+    cos_a = abs(ux * vx + uy * vy)
+    if cos_a < 0.985:  # within ~10 deg of parallel
+        return None
+
+    # Project t2 endpoints onto t1's unit basis (u along t1, n perpendicular)
+    nx, ny = -uy, ux
+    p1_u = (t2.x1 - t1.x1) * ux + (t2.y1 - t1.y1) * uy
+    p2_u = (t2.x2 - t1.x1) * ux + (t2.y2 - t1.y1) * uy
+    u_lo = max(0.0, min(p1_u, p2_u))
+    u_hi = min(l1, max(p1_u, p2_u))
+    overlap = u_hi - u_lo
+    if overlap <= 0.0:
+        return None
+
+    # Perpendicular centerline separation at overlap midpoint
+    u_mid = 0.5 * (u_lo + u_hi)
+    mx1, my1 = t1.x1 + u_mid * ux, t1.y1 + u_mid * uy
+    p1_n = (t2.x1 - t1.x1) * nx + (t2.y1 - t1.y1) * ny
+    p2_n = (t2.x2 - t1.x1) * nx + (t2.y2 - t1.y1) * ny
+    perp_dist = 0.5 * (abs(p1_n) + abs(p2_n))
+    edge_gap = perp_dist - 0.5 * (t1.width + t2.width)
+    mx2 = mx1 + 0.5 * (p1_n + p2_n) * nx
+    my2 = my1 + 0.5 * (p1_n + p2_n) * ny
+    return overlap, edge_gap, (0.5 * (mx1 + mx2), 0.5 * (my1 + my2))
+
+
+def audit_silkscreen_quality(
+    pcb: ParsedPcb,
+    *,
+    board_margin_mil: float = 12.0,
+    pad_clearance_mil: float = 4.0,
+    via_clearance_mil: float = 3.0,
+    max_comp_dist_mil: float = 120.0,
+) -> dict[str, Any]:
+    """Run assembly-grade 6-point silkscreen audit on all component designator labels."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    comp_map = pcb.components
+
+    # Collect pad boxes & via circles
+    pad_boxes: list[tuple[float, float, float, float, int, str]] = []
+    for des, comp in comp_map.items():
+        for p in comp.pads:
+            pad_boxes.append(
+                (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0, p.layer_id, des)
+            )
+    vias = [(v.x, v.y, v.via_d / 2.0 + via_clearance_mil) for v in pcb.vias]
+
+    # Map designator text labels (layer 3 = TopSilk, layer 4 = BotSilk)
+    des_silks = [s for s in pcb.silk_texts if s.text.strip() in comp_map and s.layer_id in {3, 4}]
+    boxes: list[tuple[str, tuple[float, float, float, float], int, float, bool]] = []
+    for s in des_silks:
+        des = s.text.strip()
+        fsize = max(25.0, float(s.font_size or 40.0))
+        tw = max(24.0, len(des) * fsize * 0.55)
+        th = max(20.0, fsize * 0.85)
+        ang = round(float(s.angle)) % 360
+        if ang in (90, 270):
+            tw, th = th, tw
+        tb = (s.x - tw / 2.0, s.y - th / 2.0, s.x + tw / 2.0, s.y + th / 2.0)
+        boxes.append((des, tb, s.layer_id, float(s.angle), bool(s.mirror)))
+
+    over_pad: list[dict[str, Any]] = []
+    over_via: list[dict[str, Any]] = []
+    off_board: list[dict[str, Any]] = []
+    flipped: list[dict[str, Any]] = []
+    overlaps: list[dict[str, Any]] = []
+    too_far: list[dict[str, Any]] = []
+
+    for idx, (des, tb, slid, ang, mirror) in enumerate(boxes):
+        cx, cy = 0.5 * (tb[0] + tb[2]), 0.5 * (tb[1] + tb[3])
+        copper_lid = 1 if slid == 3 else 2
+
+        if tb[0] < bx1 + board_margin_mil or tb[2] > bx2 - board_margin_mil or tb[1] < by1 + board_margin_mil or tb[3] > by2 - board_margin_mil:
+            off_board.append({"designator": des, "x": round(cx, 1), "y": round(cy, 1)})
+
+        norm_ang = round(ang) % 360
+        expected_mirror = slid == 4
+        if norm_ang not in (0, 90) or (mirror != expected_mirror):
+            flipped.append({"designator": des, "angle": norm_ang, "mirror": mirror, "x": round(cx, 1), "y": round(cy, 1)})
+
+        for px1, py1, px2, py2, plid, pdes in pad_boxes:
+            if plid in {copper_lid, 12} and _rect_gap(tb, (px1, py1, px2, py2)) < pad_clearance_mil:
+                over_pad.append({"designator": des, "hit_component": pdes, "x": round(cx, 1), "y": round(cy, 1)})
+                break
+
+        for vx, vy, vr in vias:
+            near_x = min(max(vx, tb[0]), tb[2])
+            near_y = min(max(vy, tb[1]), tb[3])
+            if math.hypot(vx - near_x, vy - near_y) < vr:
+                over_via.append({"designator": des, "via_xy": [round(vx, 1), round(vy, 1)], "x": round(cx, 1), "y": round(cy, 1)})
+                break
+
+        comp = comp_map[des]
+        dist_own = _rect_gap(tb, comp.bbox)
+        if dist_own > max_comp_dist_mil:
+            too_far.append({"designator": des, "gap_mil": round(dist_own, 1), "x": round(cx, 1), "y": round(cy, 1)})
+
+        for jdx in range(idx + 1, len(boxes)):
+            odes, otb, oslid, _, _ = boxes[jdx]
+            if oslid == slid and _rect_gap(tb, otb) < 2.0:
+                overlaps.append({"pair": [des, odes], "x": round(cx, 1), "y": round(cy, 1)})
+
+    total_issues = len(over_pad) + len(over_via) + len(off_board) + len(flipped) + len(overlaps) + len(too_far)
+    return {
+        "checked_designators": len(boxes),
+        "total_issues": total_issues,
+        "silk_over_pad": over_pad,
+        "silk_over_via": over_via,
+        "silk_off_board": off_board,
+        "silk_flipped": flipped,
+        "silk_overlap": overlaps,
+        "silk_too_far": too_far,
+    }
+
+
+def run_production_signoff(
+    pcb: ParsedPcb,
+    *,
+    rf_target_width_mil: float | None = None,
+    rf_max_stub_mil: float = 18.0,
+    crosstalk_min_parallel_mil: float = 250.0,
+    crosstalk_w_factor: float = 3.0,
+    min_free_via_diam_mil: float = 23.6,
+    min_free_via_drill_mil: float = 11.8,
+    min_soldermask_dam_mil: float = 4.4,
+    hv_clearance_mil: float = 100.0,
+) -> dict[str, Any]:
+    """Execute the 5-gate fourth-order hardware sign-off suite on a `ParsedPcb`."""
+    findings: list[dict[str, Any]] = []
+
+    def add(gate: str, severity: str, item: str, x: float, y: float, msg: str, fix: str) -> None:
+        findings.append(
+            {
+                "gate": gate,
+                "severity": severity,
+                "item": item,
+                "x": round(x, 1),
+                "y": round(y, 1),
+                "msg": msg,
+                "fix": fix,
+            }
+        )
+
+    # --- Gate S1: RF 50-ohm Continuity & Zero-Stub Audit ---
+    rf_nets = sorted(n for n in pcb.nets if n and RF_NET_RE.search(n))
+    rf_stub_count = 0
+    rf_width_issues = 0
+    for net in rf_nets:
+        ntracks = [t for t in pcb.tracks if t.net == net]
+        if not ntracks:
+            continue
+        widths = sorted({round(t.width, 1) for t in ntracks})
+        if rf_target_width_mil is not None:
+            for t in ntracks:
+                if abs(t.width - rf_target_width_mil) > 1.5:
+                    rf_width_issues += 1
+                    add(
+                        "S1_RF_WIDTH_MISMATCH",
+                        "error",
+                        f"{net} ({t.width:.1f} mil)",
+                        0.5 * (t.x1 + t.x2),
+                        0.5 * (t.y1 + t.y2),
+                        f"RF net '{net}' trace width {t.width:.1f} mil deviates from 50-ohm target {rf_target_width_mil:.1f} mil.",
+                        f"Set entire RF microstrip on '{net}' to {rf_target_width_mil:.1f} mil with continuous GND reference.",
+                    )
+                    break
+        elif len(widths) > 1 and (max(widths) - min(widths)) > 2.5:
+            rf_width_issues += 1
+            t0 = ntracks[0]
+            add(
+                "S1_RF_WIDTH_DISCONTINUITY",
+                "warning",
+                f"{net} ({widths})",
+                0.5 * (t0.x1 + t0.x2),
+                0.5 * (t0.y1 + t0.y2),
+                f"RF net '{net}' has mixed widths {widths} mil causing impedance reflections.",
+                "Unify all segments on this RF path to a single calculated 50-ohm width.",
+            )
+
+        # Open-circuit T-stub detection: endpoint with degree 1 that does not land on any component pad or via
+        pad_pts = [
+            (p.x, p.y)
+            for c in pcb.components.values()
+            for p in c.pads
+            if p.net == net
+        ]
+        via_pts = [(v.x, v.y) for v in pcb.vias if v.net == net]
+        anchors = pad_pts + via_pts
+
+        def _snap_pt(x: float, y: float) -> tuple[int, int]:
+            return (int(round(x / 4.0)), int(round(y / 4.0)))
+
+        deg: dict[tuple[int, int], int] = {}
+        for t in ntracks:
+            p1 = _snap_pt(t.x1, t.y1)
+            p2 = _snap_pt(t.x2, t.y2)
+            deg[p1] = deg.get(p1, 0) + 1
+            deg[p2] = deg.get(p2, 0) + 1
+
+        for t in ntracks:
+            tlen = _seg_len(t)
+            if tlen < rf_max_stub_mil:
+                continue
+            for ex, ey in ((t.x1, t.y1), (t.x2, t.y2)):
+                if deg.get(_snap_pt(ex, ey), 0) == 1:
+                    near_anchor = any(math.hypot(ex - ax, ey - ay) <= 18.0 for ax, ay in anchors)
+                    if not near_anchor:
+                        rf_stub_count += 1
+                        add(
+                            "S1_RF_OPEN_STUB",
+                            "error",
+                            f"{net} ({tlen:.1f} mil stub)",
+                            ex,
+                            ey,
+                            f"RF net '{net}' has an unanchored {tlen:.1f} mil open-circuit stub (> {rf_max_stub_mil:.0f} mil).",
+                            "Mount shunt Pi-matching/DNP caps coaxially inline on the 50-ohm line and remove side stubs.",
+                        )
+
+    # --- Gate S2: 3W Parallel Long-Run Crosstalk Audit ---
+    sig_tracks = [
+        t for t in pcb.tracks
+        if t.net and not POWER_OR_GND_RE.match(t.net) and _seg_len(t) >= 80.0
+    ]
+    crosstalk_pairs_seen: set[tuple[str, str, int]] = set()
+    crosstalk_count = 0
+    for i in range(len(sig_tracks)):
+        t1 = sig_tracks[i]
+        for j in range(i + 1, len(sig_tracks)):
+            t2 = sig_tracks[j]
+            if t1.layer_id != t2.layer_id or t1.net == t2.net:
+                continue
+            # Skip intentional differential pair siblings (same prefix ending in P/N, DP/DM, A/B, H/L)
+            n1u, n2u = t1.net.upper(), t2.net.upper()
+            if len(n1u) >= 3 and n1u[:-1] == n2u[:-1] and {n1u[-1], n2u[-1]} in ({"P", "N"}, {"A", "B"}, {"H", "L"}):
+                continue
+            if len(n1u) >= 4 and n1u[:-2] == n2u[:-2] and {n1u[-2:], n2u[-2:]} in ({"DP", "DN"}, {"DP", "DM"}):
+                continue
+            res = _parallel_overlap_and_gap(t1, t2)
+            if res is None:
+                continue
+            overlap, edge_gap, (mx, my) = res
+            req_gap = crosstalk_w_factor * max(t1.width, t2.width)
+            if overlap >= crosstalk_min_parallel_mil and edge_gap < req_gap:
+                pair_key = (min(t1.net, t2.net), max(t1.net, t2.net), t1.layer_id)
+                if pair_key not in crosstalk_pairs_seen:
+                    crosstalk_pairs_seen.add(pair_key)
+                    crosstalk_count += 1
+                    add(
+                        "S2_3W_CROSSTALK",
+                        "warning",
+                        f"{t1.net} <-> {t2.net} (L{t1.layer_id})",
+                        mx,
+                        my,
+                        f"Parallel run {overlap:.0f} mil with edge gap {edge_gap:.1f} mil (< {crosstalk_w_factor:.1f}W = {req_gap:.1f} mil).",
+                        f"Separate '{t1.net}' and '{t2.net}' to >= {req_gap:.1f} mil or route orthogonally on an adjacent layer.",
+                    )
+
+    # --- Gate S3: JLCPCB Free-Via & Green Solder-Mask Dam Gate ---
+    sub_free_vias = [
+        v for v in pcb.vias
+        if v.via_d < min_free_via_diam_mil or v.hole_d < min_free_via_drill_mil
+    ]
+    for v in sub_free_vias[:5]:
+        add(
+            "S3_PAID_MICROVIA",
+            "error",
+            f"VIA({v.net}) {v.via_d:.1f}/{v.hole_d:.1f}mil",
+            v.x,
+            v.y,
+            f"Via on '{v.net}' ({v.via_d:.1f}/{v.hole_d:.1f} mil) is below JLCPCB free-spec floor ({min_free_via_diam_mil:.1f}/{min_free_via_drill_mil:.1f} mil).",
+            "Upsize via to >= 24.2 / 12.1 mil (0.615 / 0.307 mm) to avoid paid microvia surcharges.",
+        )
+
+    # Solder-mask dam check across distinct-net SMD pads on same surface layer (inter-component bridges)
+    smd_pads = [
+        (des, p)
+        for des, c in pcb.components.items()
+        for p in c.pads
+        if p.layer_id in {1, 2} and p.hole_d <= 0.1
+    ]
+    dam_violations = 0
+    for i in range(len(smd_pads)):
+        d1, p1 = smd_pads[i]
+        b1 = (p1.x - p1.width / 2.0, p1.y - p1.height / 2.0, p1.x + p1.width / 2.0, p1.y + p1.height / 2.0)
+        for j in range(i + 1, len(smd_pads)):
+            d2, p2 = smd_pads[j]
+            if d1 == d2 or p1.layer_id != p2.layer_id:
+                continue
+            if p1.net and p1.net == p2.net:
+                continue
+            b2 = (p2.x - p2.width / 2.0, p2.y - p2.height / 2.0, p2.x + p2.width / 2.0, p2.y + p2.height / 2.0)
+            gap = _rect_gap(b1, b2)
+            if 0.0 <= gap < min_soldermask_dam_mil:
+                dam_violations += 1
+                if dam_violations <= 5:
+                    add(
+                        "S3_SOLDERMASK_DAM",
+                        "error",
+                        f"{d1}.{p1.num} <-> {d2}.{p2.num}",
+                        0.5 * (p1.x + p2.x),
+                        0.5 * (p1.y + p2.y),
+                        f"Inter-component SMD pad gap {gap:.2f} mil (< {min_soldermask_dam_mil:.1f} mil / 0.112 mm green solder-mask dam minimum).",
+                        "Increase component spacing so distinct-net pads keep >= 6.0 mil solder-mask web.",
+                    )
+
+    # --- Gate S4: Silkscreen 6-Point Assembly Audit ---
+    silk_rep = audit_silkscreen_quality(pcb)
+    for item in silk_rep["silk_over_pad"][:5]:
+        add(
+            "S4_SILK_OVER_PAD",
+            "error",
+            item["designator"],
+            item["x"],
+            item["y"],
+            f"Designator '{item['designator']}' overlaps SMD/THT pad of {item['hit_component']} (ink causes solder-wetting defects).",
+            "Run `agent-eda pcb-silk` to relocate designators cleanly outside all pad & via halos.",
+        )
+    for item in silk_rep["silk_over_via"][:5]:
+        add(
+            "S4_SILK_OVER_VIA",
+            "warning",
+            item["designator"],
+            item["x"],
+            item["y"],
+            f"Designator '{item['designator']}' overlaps via drill halo at {item['via_xy']}.",
+            "Run `agent-eda pcb-silk` to clear all via holes for crisp assembly legibility.",
+        )
+    for item in silk_rep["silk_off_board"][:5]:
+        add(
+            "S4_SILK_OFF_BOARD",
+            "error",
+            item["designator"],
+            item["x"],
+            item["y"],
+            f"Designator '{item['designator']}' extends outside board edge margin.",
+            "Run `agent-eda pcb-silk` to pull silkscreen safely inside the board outline.",
+        )
+    for item in silk_rep["silk_overlap"][:5]:
+        add(
+            "S4_SILK_COLLISION",
+            "warning",
+            f"{item['pair'][0]} / {item['pair'][1]}",
+            item["x"],
+            item["y"],
+            f"Designators {item['pair'][0]} and {item['pair'][1]} collide on the same silkscreen layer.",
+            "Run `agent-eda pcb-silk` to de-collide overlapping designators.",
+        )
+
+    # --- Gate S5: Pour Interlayer Anchor & Ground-Stitch Coverage ---
+    unanchored_pours = 0
+    for pr in pcb.pours:
+        anchors = [
+            v for v in pcb.vias
+            if v.net == pr.net and _point_in_bbox(v.x, v.y, pr.bbox, pad=10.0)
+        ]
+        tht_anchors = [
+            p for c in pcb.components.values()
+            for p in c.pads
+            if p.net == pr.net and p.layer_id == 12 and _point_in_bbox(p.x, p.y, pr.bbox, pad=10.0)
+        ]
+        if not anchors and not tht_anchors:
+            unanchored_pours += 1
+            add(
+                "S5_FLOATING_POUR_ZERO_VIA",
+                "error",
+                f"{pr.name or pr.net} (L{pr.layer_id})",
+                0.5 * (pr.bbox[0] + pr.bbox[2]),
+                0.5 * (pr.bbox[1] + pr.bbox[3]),
+                f"Copper pour '{pr.name or pr.net}' on layer {pr.layer_id} has 0 interlayer vias/THT anchors (floating copper risk).",
+                "Run `agent-eda ground-stitch` to stitch GND/power pours with >= 24.2/12.1 mil interlayer vias.",
+            )
+
+    # Check high-speed vias missing nearby GND return via
+    gnd_vias = [v for v in pcb.vias if v.net.upper() in {"GND", "PGND", "AGND"}]
+    hs_unpaired = 0
+    for v in pcb.vias:
+        if v.net and HIGH_SPEED_NET_RE.search(v.net) and v.net.upper() not in {"GND", "PGND", "AGND"}:
+            min_d = min((math.hypot(v.x - gv.x, v.y - gv.y) for gv in gnd_vias), default=9999.0)
+            if min_d > 160.0:
+                hs_unpaired += 1
+                if hs_unpaired <= 3:
+                    add(
+                        "S5_HS_VIA_NO_RETURN_STITCH",
+                        "warning",
+                        f"VIA({v.net})",
+                        v.x,
+                        v.y,
+                        f"High-speed via on '{v.net}' has nearest GND return via {min_d:.0f} mil away (> 160 mil).",
+                        "Run `agent-eda ground-stitch` to place a companion 24.2/12.1 mil GND return via within 90 mil.",
+                    )
+
+    # Multi-layer 220VAC HV clearance summary check
+    hv_nets = detect_hv_nets(pcb)
+    hv_min_gap_by_layer: dict[int, float] = {}
+    if hv_nets:
+        hv_tracks = [t for t in pcb.tracks if t.net in hv_nets]
+        lv_tracks = [t for t in pcb.tracks if t.net and t.net not in hv_nets]
+        for ht in hv_tracks:
+            for lt in lv_tracks:
+                if ht.layer_id != lt.layer_id:
+                    continue
+                d = min(
+                    _seg_point_dist(ht.x1, ht.y1, ht.x2, ht.y2, lt.x1, lt.y1),
+                    _seg_point_dist(ht.x1, ht.y1, ht.x2, ht.y2, lt.x2, lt.y2),
+                    _seg_point_dist(lt.x1, lt.y1, lt.x2, lt.y2, ht.x1, ht.y1),
+                    _seg_point_dist(lt.x1, lt.y1, lt.x2, lt.y2, ht.x2, ht.y2),
+                ) - 0.5 * (ht.width + lt.width)
+                prev = hv_min_gap_by_layer.get(ht.layer_id)
+                if prev is None or d < prev:
+                    hv_min_gap_by_layer[ht.layer_id] = round(d, 1)
+        for lid, gap in sorted(hv_min_gap_by_layer.items()):
+            if gap < hv_clearance_mil:
+                ht0 = next(t for t in hv_tracks if t.layer_id == lid)
+                add(
+                    "S5_HV_LAYER_CREEPAGE",
+                    "error",
+                    f"L{lid} HV<->LV ({gap:.1f} mil)",
+                    0.5 * (ht0.x1 + ht0.x2),
+                    0.5 * (ht0.y1 + ht0.y2),
+                    f"Layer {lid} HV-to-LV track clearance is {gap:.1f} mil (< {hv_clearance_mil:.0f} mil / 2.54 mm IEC 60664-1).",
+                    "Expand HV keepout region across all copper layers so every layer achieves >= 100 mil clearance.",
+                )
+
+    errors = [f for f in findings if f["severity"] == "error"]
+    warnings = [f for f in findings if f["severity"] == "warning"]
+
+    return {
+        "passed": len(errors) == 0,
+        "pcb_title": pcb.title,
+        "summary": {
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "rf_nets_checked": len(rf_nets),
+            "rf_open_stubs": rf_stub_count,
+            "rf_width_issues": rf_width_issues,
+            "crosstalk_3w_pairs": crosstalk_count,
+            "paid_microvias": len(sub_free_vias),
+            "soldermask_dam_violations": dam_violations,
+            "silk_total_issues": silk_rep["total_issues"],
+            "floating_zero_via_pours": unanchored_pours,
+            "hs_vias_missing_return": hs_unpaired,
+            "hv_min_gap_by_layer_mil": hv_min_gap_by_layer,
+        },
+        "silkscreen_metrics": {
+            "checked": silk_rep["checked_designators"],
+            "over_pad": len(silk_rep["silk_over_pad"]),
+            "over_via": len(silk_rep["silk_over_via"]),
+            "off_board": len(silk_rep["silk_off_board"]),
+            "flipped": len(silk_rep["silk_flipped"]),
+            "overlap": len(silk_rep["silk_overlap"]),
+            "too_far": len(silk_rep["silk_too_far"]),
+        },
+        "findings": findings,
+    }
+
+
+def plan_ground_stitch_vias(
+    pcb: ParsedPcb,
+    *,
+    gnd_net: str = "GND",
+    perimeter_pitch_mil: float = 350.0,
+    edge_inset_mil: float = 75.0,
+    via_diam_mil: float = 24.2,
+    hole_diam_mil: float = 12.1,
+    clearance_mil: float = 18.0,
+    hv_clearance_mil: float = 120.0,
+) -> dict[str, Any]:
+    """Deterministically plan collision-free GND perimeter stitch + companion high-speed return + pour anchor vias."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    vr = via_diam_mil / 2.0
+    hv_nets = detect_hv_nets(pcb)
+
+    # Gather obstacles
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+    hv_pads = [p for p in all_pads if p.net in hv_nets]
+    hv_tracks = [t for t in pcb.tracks if t.net in hv_nets]
+    existing_vias = [(v.x, v.y, v.via_d / 2.0) for v in pcb.vias]
+    planned: list[ViaSpec] = []
+
+    def _is_clear(x: float, y: float) -> bool:
+        if x < bx1 + 45.0 or x > bx2 - 45.0 or y < by1 + 45.0 or y > by2 - 45.0:
+            return False
+        for cx1, cy1, cx2, cy2 in pcb.cutouts:
+            if (cx1 - vr - 20.0) <= x <= (cx2 + vr + 20.0) and (cy1 - vr - 20.0) <= y <= (cy2 + vr + 20.0):
+                return False
+        for reg in pcb.regions:
+            if any(pt in reg.prohibit_types for pt in ("VIA", "ALL", "TRACK", "POUR")):
+                rx1, ry1, rx2, ry2 = reg.bbox
+                if (rx1 - vr - 10.0) <= x <= (rx2 + vr + 10.0) and (ry1 - vr - 10.0) <= y <= (ry2 + vr + 10.0):
+                    return False
+        for p in all_pads:
+            pb = (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0)
+            req = hv_clearance_mil if p.net in hv_nets else (vr + clearance_mil)
+            near_x = min(max(x, pb[0]), pb[2])
+            near_y = min(max(y, pb[1]), pb[3])
+            if math.hypot(x - near_x, y - near_y) < req:
+                return False
+        for p in hv_pads:
+            if math.hypot(x - p.x, y - p.y) < hv_clearance_mil:
+                return False
+        for t in pcb.tracks:
+            req = hv_clearance_mil if t.net in hv_nets else (vr + t.width / 2.0 + clearance_mil)
+            if t.net == gnd_net and t.net not in hv_nets:
+                continue
+            if _seg_point_dist(t.x1, t.y1, t.x2, t.y2, x, y) < req:
+                return False
+        for ht in hv_tracks:
+            if _seg_point_dist(ht.x1, ht.y1, ht.x2, ht.y2, x, y) < hv_clearance_mil:
+                return False
+        for vx, vy, vrad in existing_vias:
+            if math.hypot(x - vx, y - vy) < (vr + vrad + clearance_mil):
+                return False
+        for pv in planned:
+            if math.hypot(x - pv.x, y - pv.y) < (via_diam_mil + clearance_mil):
+                return False
+        return True
+
+    def _try_add(x: float, y: float) -> bool:
+        sx, sy = round(x / 5.0) * 5.0, round(y / 5.0) * 5.0
+        if _is_clear(sx, sy):
+            planned.append(ViaSpec(net=gnd_net, x=sx, y=sy, via_d=via_diam_mil, hole_d=hole_diam_mil))
+            return True
+        return False
+
+    # 1. Companion return vias next to high-speed signal vias
+    companion_added = 0
+    gnd_via_pts = [(v.x, v.y) for v in pcb.vias if v.net == gnd_net]
+    for v in pcb.vias:
+        if v.net and HIGH_SPEED_NET_RE.search(v.net) and v.net != gnd_net:
+            min_d = min((math.hypot(v.x - gx, v.y - gy) for gx, gy in gnd_via_pts), default=9999.0)
+            if min_d > 140.0:
+                placed = False
+                for rad in (55.0, 75.0, 95.0, 115.0):
+                    for deg in (0, 45, 90, 135, 180, 225, 270, 315):
+                        cx = v.x + rad * math.cos(math.radians(deg))
+                        cy = v.y + rad * math.sin(math.radians(deg))
+                        if _try_add(cx, cy):
+                            gnd_via_pts.append((cx, cy))
+                            companion_added += 1
+                            placed = True
+                            break
+                    if placed:
+                        break
+
+    # 2. Ensure every GND pour zone has at least 2 interlayer anchor vias
+    pour_anchors_added = 0
+    for pr in pcb.pours:
+        if pr.net != gnd_net:
+            continue
+        existing_in_pour = sum(
+            1 for v in pcb.vias
+            if v.net == gnd_net and _point_in_bbox(v.x, v.y, pr.bbox, pad=5.0)
+        ) + sum(
+            1 for v in planned
+            if _point_in_bbox(v.x, v.y, pr.bbox, pad=5.0)
+        )
+        if existing_in_pour >= 2:
+            continue
+        px1, py1, px2, py2 = pr.bbox
+        cx, cy = 0.5 * (px1 + px2), 0.5 * (py1 + py2)
+        for ox, oy in ((0, 0), (-120, 0), (120, 0), (0, -120), (0, 120), (-180, -120), (180, 120)):
+            if existing_in_pour >= 2:
+                break
+            if _try_add(cx + ox, cy + oy):
+                existing_in_pour += 1
+                pour_anchors_added += 1
+
+    # 3. Board perimeter Faraday fence stitch vias
+    perimeter_added = 0
+    x_lo, x_hi = bx1 + edge_inset_mil, bx2 - edge_inset_mil
+    y_lo, y_hi = by1 + edge_inset_mil, by2 - edge_inset_mil
+    if x_hi > x_lo + 100.0 and y_hi > y_lo + 100.0:
+        n_x = max(2, int((x_hi - x_lo) / perimeter_pitch_mil))
+        n_y = max(2, int((y_hi - y_lo) / perimeter_pitch_mil))
+        ring_pts: list[tuple[float, float]] = []
+        for i in range(n_x + 1):
+            px = x_lo + (x_hi - x_lo) * i / n_x
+            ring_pts.append((px, y_lo))
+            ring_pts.append((px, y_hi))
+        for j in range(1, n_y):
+            py = y_lo + (y_hi - y_lo) * j / n_y
+            ring_pts.append((x_lo, py))
+            ring_pts.append((x_hi, py))
+        for rx, ry in ring_pts:
+            if _try_add(rx, ry):
+                perimeter_added += 1
+
+    return {
+        "gnd_net": gnd_net,
+        "via_spec_mil": [via_diam_mil, hole_diam_mil],
+        "vias": planned,
+        "stats": {
+            "total_added": len(planned),
+            "companion_return_vias": companion_added,
+            "pour_anchor_vias": pour_anchors_added,
+            "perimeter_fence_vias": perimeter_added,
+        },
+    }
+
+
+def render_signoff_layers_svg(pcb: ParsedPcb, signoff_report: dict[str, Any]) -> str:
+    """Render a 2x2 per-layer PCB inspection sheet (L1 Top, L2 Inner1, L3 Inner2, L4 Bottom) + Sign-Off Header."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    bw = max(bx2 - bx1, 300.0)
+    bh = max(by2 - by1, 200.0)
+    margin = max(bw, bh) * 0.08
+    vx1, vy1 = bx1 - margin, by1 - margin
+    vw, vh = bw + 2 * margin, bh + 2 * margin
+
+    canvas_w = 1440
+    header_h = 74
+    panel_w = 700
+    panel_h = 440
+    gap = 16
+    footer_h = 110
+    total_h = header_h + panel_h * 2 + gap * 3 + footer_h
+
+    sm = signoff_report["summary"]
+    passed = bool(signoff_report["passed"])
+    badge_col = "#10B981" if passed else "#EF4444"
+    badge_txt = "SIGNOFF PASS (0 ERRORS)" if passed else f"SIGNOFF FAIL ({sm['error_count']}E / {sm['warning_count']}W)"
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas_w}" height="{total_h}" viewBox="0 0 {canvas_w} {total_h}">',
+        '<rect width="100%" height="100%" fill="#091118"/>',
+        f'<rect x="0" y="0" width="{canvas_w}" height="{header_h}" fill="#111C26"/>',
+        f'<text x="24" y="30" fill="#F8FAFC" font-family="Segoe UI, sans-serif" font-size="19" font-weight="bold">'
+        f'agent-eda-flow 4-Layer Production Sign-Off Sheet — {html.escape(pcb.title)}</text>',
+        f'<text x="24" y="54" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
+        f'RF Stubs: {sm["rf_open_stubs"]} | 3W Crosstalk: {sm["crosstalk_3w_pairs"]} | Paid Vias: {sm["paid_microvias"]} | '
+        f'Mask Dam: {sm["soldermask_dam_violations"]} | Silk Issues: {sm["silk_total_issues"]} | 0-Via Pours: {sm["floating_zero_via_pours"]}</text>',
+        f'<rect x="{canvas_w - 290}" y="18" width="266" height="38" rx="6" fill="{badge_col}" fill-opacity="0.16" stroke="{badge_col}" stroke-width="1.8"/>',
+        f'<text x="{canvas_w - 157}" y="42" text-anchor="middle" fill="{badge_col}" font-family="Consolas, monospace" font-size="14" font-weight="bold">{badge_txt}</text>',
+    ]
+
+    panels = [
+        (1, "L1 — Top Signal & Silkscreen", "#EF4444", 16, header_h + gap),
+        (15, "L2 — Inner1 Reference (GND)", "#10B981", 16 + panel_w + gap, header_h + gap),
+        (16, "L3 — Inner2 Power & Routing", "#F59E0B", 16, header_h + gap * 2 + panel_h),
+        (2, "L4 — Bottom Signal & Vias", "#3B82F6", 16 + panel_w + gap, header_h + gap * 2 + panel_h),
+    ]
+
+    scale = min((panel_w - 40) / vw, (panel_h - 56) / vh)
+
+    for lid, title, accent, px0, py0 in panels:
+        ox = px0 + (panel_w - vw * scale) / 2.0
+        oy = py0 + 34 + (panel_h - 44 - vh * scale) / 2.0
+
+        def tx(x: float, _ox: float = ox) -> float:
+            return _ox + (x - vx1) * scale
+
+        def ty(y: float, _oy: float = oy) -> float:
+            return _oy + (vy1 + vh - y) * scale
+
+        svg.append(f'<rect x="{px0}" y="{py0}" width="{panel_w}" height="{panel_h}" rx="8" fill="#0E1720" stroke="#1E293B" stroke-width="1.2"/>')
+        svg.append(f'<rect x="{px0}" y="{py0}" width="{panel_w}" height="30" rx="8" fill="#132230"/>')
+        svg.append(f'<circle cx="{px0 + 16}" cy="{py0 + 15}" r="5" fill="{accent}"/>')
+        svg.append(f'<text x="{px0 + 28}" y="{py0 + 20}" fill="#E2E8F0" font-family="Segoe UI, sans-serif" font-size="13" font-weight="bold">{html.escape(title)}</text>')
+
+        # Board outline
+        svg.append(
+            f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#10231C" stroke="#34D399" stroke-width="1.4"/>'
+        )
+        # Pours on this layer
+        for pr in pcb.pours:
+            if pr.layer_id == lid:
+                rx1, ry1, rx2, ry2 = pr.bbox
+                svg.append(
+                    f'<rect x="{tx(rx1):.1f}" y="{ty(ry2):.1f}" width="{max(2.0, (rx2 - rx1) * scale):.1f}" height="{max(2.0, (ry2 - ry1) * scale):.1f}" fill="{accent}" fill-opacity="0.14" stroke="{accent}" stroke-width="0.9" stroke-dasharray="4,2"/>'
+                )
+        # Keepout regions on this layer
+        for reg in pcb.regions:
+            if reg.layer_id == lid:
+                rx1, ry1, rx2, ry2 = reg.bbox
+                svg.append(
+                    f'<rect x="{tx(rx1):.1f}" y="{ty(ry2):.1f}" width="{max(2.0, (rx2 - rx1) * scale):.1f}" height="{max(2.0, (ry2 - ry1) * scale):.1f}" fill="#DC2626" fill-opacity="0.16" stroke="#F87171" stroke-width="1" stroke-dasharray="3,2"/>'
+                )
+        # Tracks on this layer
+        for t in pcb.tracks:
+            if t.layer_id == lid:
+                sw = max(1.0, min(4.0, t.width * scale))
+                svg.append(
+                    f'<line x1="{tx(t.x1):.1f}" y1="{ty(t.y1):.1f}" x2="{tx(t.x2):.1f}" y2="{ty(t.y2):.1f}" stroke="{accent}" stroke-width="{sw:.1f}" stroke-linecap="round" stroke-opacity="0.88"/>'
+                )
+        # Pads on this layer (or multi-layer THT = 12)
+        for comp in pcb.components.values():
+            for p in comp.pads:
+                if p.layer_id in {lid, 12}:
+                    pw = max(1.6, p.width * scale)
+                    ph = max(1.6, p.height * scale)
+                    pcol = "#F59E0B" if p.layer_id == 12 else accent
+                    svg.append(
+                        f'<rect x="{tx(p.x) - pw / 2:.1f}" y="{ty(p.y) - ph / 2:.1f}" width="{pw:.1f}" height="{ph:.1f}" fill="{pcol}" fill-opacity="0.85"/>'
+                    )
+        # All through-vias
+        for v in pcb.vias:
+            vr = max(1.4, (v.via_d / 2.0) * scale)
+            vcol = "#22D3EE" if v.net.upper() == "GND" else "#EAB308"
+            svg.append(f'<circle cx="{tx(v.x):.1f}" cy="{ty(v.y):.1f}" r="{vr:.1f}" fill="{vcol}" fill-opacity="0.85"/>')
+
+        # Silkscreen on Top (L1) / Bottom (L4)
+        if lid in {1, 2}:
+            slid = 3 if lid == 1 else 4
+            for s in pcb.silk_texts:
+                if s.layer_id == slid and s.text.strip():
+                    svg.append(
+                        f'<text x="{tx(s.x):.1f}" y="{ty(s.y) + 3:.1f}" text-anchor="middle" fill="#F8FAFC" font-family="Consolas, monospace" font-size="8.5" fill-opacity="0.82">{html.escape(s.text.strip())}</text>'
+                    )
+
+    # Footer summary
+    fy = header_h + panel_h * 2 + gap * 3
+    svg.append(f'<rect x="16" y="{fy}" width="{canvas_w - 32}" height="{footer_h - 14}" rx="8" fill="#0F1A24" stroke="#1E293B"/>')
+    findings = signoff_report.get("findings") or []
+    if not findings:
+        svg.append(
+            f'<text x="32" y="{fy + 36}" fill="#34D399" font-family="Consolas, monospace" font-size="14" font-weight="bold">'
+            f'ALL 5 FOURTH-ORDER SIGNOFF GATES PASSED — Zero RF stubs, zero paid microvias, zero solder-mask dam risks, zero floating pours, clean silkscreen.</text>'
+        )
+    else:
+        svg.append(
+            f'<text x="32" y="{fy + 24}" fill="#F8FAFC" font-family="Segoe UI, sans-serif" font-size="13" font-weight="bold">'
+            f'Top Sign-Off Findings ({len(findings)} total):</text>'
+        )
+        for idx, f in enumerate(findings[:3]):
+            col = "#FF4D4D" if f["severity"] == "error" else "#FBBF24"
+            line = f"[{f['severity'].upper()}] {f['gate']} | {f['item']}: {f['msg']}"
+            svg.append(
+                f'<text x="32" y="{fy + 46 + idx * 18}" fill="{col}" font-family="Consolas, monospace" font-size="11.5">{html.escape(line[:165])}</text>'
+            )
+
+    svg.append("</svg>")
+    return "\n".join(svg)
+
+
+def run_signoff_file(
+    project_path: Path,
+    *,
+    pcb_title: str | None = None,
+    svg_out: Path | None = None,
+    rf_target_width_mil: float | None = None,
+) -> dict[str, Any]:
+    """Load `.eprj3` / `.epro2` / `.epcb2`, run 5-gate fourth-order sign-off, and optionally emit 4-layer SVG."""
+    docs = load_project_docs(project_path)
+    pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
+    report = run_production_signoff(pcb, rf_target_width_mil=rf_target_width_mil)
+    if svg_out is not None:
+        svg_out.parent.mkdir(parents=True, exist_ok=True)
+        svg_out.write_text(render_signoff_layers_svg(pcb, report), encoding="utf-8")
+        report["layers_svg"] = str(svg_out.resolve())
+    return report
+
+
+def run_ground_stitch_file(
+    project_path: Path,
+    *,
+    out_path: Path | None = None,
+    pcb_title: str | None = None,
+    gnd_net: str = "GND",
+    perimeter_pitch_mil: float = 350.0,
+) -> dict[str, Any]:
+    """Synthesize and write collision-free 24.2/12.1 mil GND stitching vias into `.eprj3` / `.epro2` / `.epcb2`."""
+    docs = load_project_docs(project_path)
+    pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
+    plan = plan_ground_stitch_vias(pcb, gnd_net=gnd_net, perimeter_pitch_mil=perimeter_pitch_mil)
+    written = write_pcb_patch(
+        project_path,
+        PcbPatch(vias=plan["vias"]),
+        out_path=out_path,
+        target_pcb_uuid=pcb.uuid,
+    )
+    return {
+        "ok": True,
+        "pcb_title": pcb.title,
+        "gnd_net": plan["gnd_net"],
+        "via_spec_mil": plan["via_spec_mil"],
+        "stats": plan["stats"],
+        "written_path": str(written),
+    }

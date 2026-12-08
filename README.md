@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-27_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-29_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**面向嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零依赖离线硬件工程引擎、SI/PI 叠层阻抗求解器、双引擎自动布局布线编译器、10 门禁红圈 DFM 审计平台与 27 工具 stdio MCP Server。**
+**面向嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零依赖离线硬件工程引擎、SI/PI 叠层阻抗求解器、双引擎自动布局布线编译器、10 门禁红圈 DFM + 四阶量产签核（RF 零残桩 / 3W 串扰 / 缝合地孔 / 多环丝印求解）平台与 29 工具 stdio MCP Server。**
 
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接解析与事务写回嘉立创 V4 `.eprj3` 工程目录与 `.epro2` 归档（`<0.5s` 离线运行，无浏览器 WebSocket 超时），深度融合官方 MIT `easyeda-eprj3-skill@2.2.11` 与 `easyeda-format-skill` V4 Schema，并自动探测联动本机最新版嘉立创 EDA 桌面 CLI（`lceda-pro` / `easyeda-pro`）、`Freerouting 2.5.0` 与 `ngspice`。
 - **兼顾两种真实研发范式**：既支持中小板 **`auto-layout` 一键全自动布局布线并达官方 DRC `100/100` 满分**，也支持复杂四层工业板的 **「人画图 / AI 毫秒级 10 门禁红圈 SVG 体检 + BOM 省费 + SPICE 仿真 + PR 铜皮 Diff + C11 固件交接」** 闭环。
@@ -29,22 +29,22 @@ cd agent-eda-flow
 uv sync --extra dev
 # 或：pip install -e ".[dev]"
 
-# 3. 体检环境与确认 25 子命令 CLI 就绪
+# 3. 体检环境与确认 27 子命令 CLI 就绪
 uv run agent-eda detect
 uv run agent-eda --help
 ```
 
-### 一条命令验证全部 3 套官方参赛测试案例（约 2 秒完成）
+### 一条命令验证全部 4 套官方参赛测试案例（约 2 秒完成）
 
 ```bash
 uv run python scripts/run_competition_cases.py
 ```
 
-运行后会在 `out/competition_demo/` 下自动生成全部可核验产物（红圈审计 SVG、离线交互式 iBOM HTML、SPICE `.cir` 网表、红绿改版 Diff SVG、C11 `board_pins.h` 与汇总 JSON），终端最后一行输出 `"all_cases_verified": true`。
+运行后会在 `out/competition_demo/` 下自动生成全部可核验产物（红圈审计 SVG、离线交互式 iBOM HTML、SPICE `.cir` 网表、红绿改版 Diff SVG、C11 `board_pins.h`、四层逐层签核对比 SVG 与汇总 JSON），终端最后一行输出 `"all_cases_verified": true`。
 
 ---
 
-## 二、3 套可运行开源 `.eprj3` 测试案例与预期结果
+## 二、4 套可运行开源 `.eprj3` 测试案例与预期结果
 
 > 全部案例位于 `examples/`，均为 100% 开源原创 `.eprj3` 工程，可直接用嘉立创 EDA 专业版打开编辑。
 
@@ -116,22 +116,43 @@ uv run python scripts/run_competition_cases.py
 
 ---
 
-## 三、核心架构与 25 CLI / 27 MCP 能力总览
+### 案例 4：开源四层工业 IoT 射频/安规板（四阶量产签核 + 一键缝合地孔 + 多环丝印求解）
+
+- **工程路径**：[`examples/case4-4layer-industrial-signoff/before_signoff`](examples/case4-4layer-industrial-signoff/before_signoff) 与 [`after_signoff`](examples/case4-4layer-industrial-signoff/after_signoff)
+- **运行命令**：
+  ```bash
+  # 1. 对签核前四层板执行五重四阶物理签核，并生成 L1/L2/L3/L4 四联逐层体检图
+  uv run agent-eda signoff --path examples/case4-4layer-industrial-signoff/before_signoff \
+    --rf-width 13.5 --svg out/case4_before_4layer.svg
+
+  # 2. 一键注入免费规格 (24.2/12.1 mil) 缝合地孔与高速伴随回流孔 + 多环零碰撞丝印求解 + 二次签核
+  uv run agent-eda ground-stitch --path out/case4_after_remediated
+  uv run agent-eda pcb-silk --path out/case4_after_remediated
+  uv run agent-eda signoff --path out/case4_after_remediated --rf-width 13.5 --svg out/case4_after_4layer.svg
+  ```
+- **预期结果**：
+  - `before_signoff` 精准拦下 **`9` 项四阶硬伤**：`1` 处 `70 mil` 射频开路残桩（`S1_RF_OPEN_STUB`）、`1` 组长距离 `< 3W` 平行串扰（`S2_3W_CROSSTALK`）、`1` 颗 `16/8 mil` 收费微孔（`S3_PAID_MICROVIA`）、`10` 处丝印压盘/出框/倒置（`S4`）与 `1` 块 `0-via` 浮空铺铜（`S5_FLOATING_POUR_ZERO_VIA`）；
+  - `ground-stitch` + `pcb-silk` 自动补齐 **`19` 颗免费规格 `24.2/12.1 mil` 地孔**（含高速时钟伴随回流孔、铺铜锚点与板边法拉第围栏）并将丝印问题 **`10 -> 0`** 清零，复检实现 **`passed: true`（`0` Error / `0` Warning）** 并输出 `case4_before_4layer.svg` / `case4_after_4layer.svg`。
+
+---
+
+## 三、核心架构与 27 CLI / 29 MCP 能力总览
 
 | 核心引擎 / 命令 | 解决的硬件工程痛点 |
 | :--- | :--- |
 | **`auto-layout`** (`eda_auto_layout`) | 一键闭环编译器：叠层 SI 反演 → 引脚旋转 SA 布局 + 共线 TVS → Steiner/Freerouting 布线 + 135° 差分等长 → 铺铜 → 丝印 → 10 门禁 + 官方 DRC 签核 |
+| **`signoff` / `ground-stitch`** (`v0.6.0` 新增) | 四阶量产物理签核（50Ω RF 零残桩、3W 平行串扰、嘉立创免费过孔与 `0.112mm` 绿油桥、6 项丝印审计、0-via 浮空铺铜）+ 一键 `24.2/12.1 mil` 缝合地孔与高速伴随回流孔 + L1～L4 四联逐层 SVG |
 | **`impedance` / `pi-audit`** | 嘉立创 `7628/3313/1080/2L/6L` 六套真实叠层电磁阻抗求解（对齐 Si9000 `±0.2 mil`）+ `IPC-2152` 实布电源轨载流与直流压降 $\Delta V$ 审计 |
-| **`pcb-place` / `pcb-route` / `pcb-silk`** | 引脚四向旋转解交叉、`接插件→保险丝/TVS→IC` 共线零残桩、220VAC 安规隔离、Prim-Steiner 45° A*、135° 梯形差分等长与 Specctra `.dsn/.ses`（`Freerouting 2.5.0`） |
+| **`pcb-place` / `pcb-route` / `pcb-silk`** | 引脚四向旋转解交叉、`接插件→保险丝/TVS→IC` 共线零残桩、220VAC 安规隔离、Prim-Steiner 45° A*、135° 梯形差分等长、多环避让丝印求解与 Specctra `.dsn/.ses`（`Freerouting 2.5.0`） |
 | **`review` / `audit` / `physics` / `bom-optimize`** | 单次解析 `<1s` 全栈体检：网表防呆、Buck/LDO/ADC/ESD 反向物理验算、嘉立创基础库换料省 `¥20/种` 优化 |
 | **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、Git PR 红绿铜皮 Diff、`ngspice`/LTspice `.cir` 局部切片、`agent-mcu-flow` C11 固件交接 |
-| **`mcp`**（27 工具 JSON-RPC stdio） | 直接挂载 Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
+| **`mcp`**（29 工具 JSON-RPC stdio） | 直接挂载 Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
 
 ---
 
 ## 四、MCP 接入与多模型同任务卡实测
 
-### 1. 启动 27 工具 stdio MCP Server
+### 1. 启动 29 工具 stdio MCP Server
 
 ```json
 {

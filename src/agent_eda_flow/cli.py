@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.5.0 (25 subcommands, `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.6.0 (27 subcommands, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ from .si_pi_engine import (
     calc_ipc2152_trace_current,
     solve_width_for_target_impedance,
 )
+from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_gen import generate_spice_deck
@@ -237,7 +238,19 @@ def main(argv: list[str] | None = None) -> int:
     p_ho.add_argument("--mcu-des", default=None)
     p_ho.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (27 tools)")
+    p_so = sub.add_parser("signoff", help="Fourth-order 5-gate RF stub / 3W crosstalk / solder-mask dam / silk / 0-via pour sign-off")
+    p_so.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
+    p_so.add_argument("--pcb-title", default=None, help="Optional PCB document title")
+    p_so.add_argument("--rf-width", type=float, default=None, help="Optional target 50-ohm RF width in mil")
+    p_so.add_argument("--svg", default=None, help="Optional 4-layer inspection sheet SVG output path")
+
+    p_gs = sub.add_parser("ground-stitch", help="Synthesize collision-free 24.2/12.1 mil GND perimeter & companion return stitch vias")
+    p_gs.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
+    p_gs.add_argument("--out", default=None, help="Optional output path (in-place if omitted)")
+    p_gs.add_argument("--gnd-net", default="GND", help="Ground net name (default GND)")
+    p_gs.add_argument("--pitch", type=float, default=350.0, help="Board perimeter stitch pitch in mil (default 350)")
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (29 tools)")
 
     args = parser.parse_args(argv)
 
@@ -487,6 +500,28 @@ def main(argv: list[str] | None = None) -> int:
         enet = _load_netlist_any(args.enet, args.project_path)
         out = write_handoff_files(enet, Path(args.out_dir), project_name=args.project, mcu_des=args.mcu_des)
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "signoff":
+        svg_p = Path(args.svg) if args.svg else None
+        so_res = run_signoff_file(
+            Path(args.path),
+            pcb_title=args.pcb_title,
+            svg_out=svg_p,
+            rf_target_width_mil=args.rf_width,
+        )
+        print(json.dumps(so_res, ensure_ascii=False, indent=2))
+        return 0 if so_res["passed"] else 2
+
+    if args.cmd == "ground-stitch":
+        op = Path(args.out) if args.out else None
+        gs_res = run_ground_stitch_file(
+            Path(args.path),
+            out_path=op,
+            gnd_net=args.gnd_net,
+            perimeter_pitch_mil=args.pitch,
+        )
+        print(json.dumps(gs_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "mcp":

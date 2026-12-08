@@ -27,6 +27,7 @@ from agent_eda_flow.eprj3_parser import load_project_docs, parse_pcb_from_docs
 from agent_eda_flow.pcb_router import route_pcb_builtin
 from agent_eda_flow.pcb_writer import (
     PcbPatch,
+    PlacementUpdate,
     PourSpec,
     RegionSpec,
     TrackSpec,
@@ -875,6 +876,258 @@ def build_case3_industrial_io_spice_handoff() -> None:
     )
 
 
+def _make_case4_design(variant: str) -> dict[str, Any]:
+    return {
+        "name": f"open_4layer_iot_signoff_{variant}",
+        "notes": [
+            f"Competition Case 4 ({variant}): Open-source 4-layer Industrial IoT RF/EMC Sign-Off Board",
+            "Demonstrates fourth-order RF stub, 3W crosstalk, JLCPCB free-via, ground-stitch & multi-ring silkscreen solver",
+        ],
+        "board": {"width": 2400, "height": 1500, "layers": 4},
+        "powers": {"VCC5V": "up", "VCC3V3": "up", "GND": "down"},
+        "blocks": [
+            {"title": "MCU & CLOCK", "parts": ["U1", "C1", "R1", "R2"]},
+            {"title": "RF 50-OHM FRONT-END", "parts": ["J1", "C2"]},
+            {"title": "IO INTERFACE & HV RELAY", "parts": ["J2", "RLY1", "J3"]},
+        ],
+        "parts": [
+            {
+                "id": "U1",
+                "symbol": {
+                    "name": "OPEN_IOT_MCU_8P",
+                    "designator": "U",
+                    "pitch": 30,
+                    "pinoutSource": "open-source generic 4-layer IoT reference controller pinout",
+                    "pins": [
+                        "1:VCC3V3",
+                        "2:GND",
+                        "3:ANT_MAIN",
+                        "4:MCU_ETH_CLK",
+                        "5:MCU_UART_TX",
+                        "6:MCU_4G_PWRKEY",
+                        "7:RLY_DRV",
+                        "8:VCC5V",
+                    ],
+                },
+                "footprint": {
+                    "name": "SOIC-8",
+                    "designator": "U",
+                    "pads": [
+                        [1, -105, 75, 55, 24],
+                        [2, -105, 25, 55, 24],
+                        [3, -105, -25, 55, 24],
+                        [4, -105, -75, 55, 24],
+                        [5, 105, -75, 55, 24],
+                        [6, 105, -25, 55, 24],
+                        [7, 105, 25, 55, 24],
+                        [8, 105, 75, 55, 24],
+                    ],
+                    "outline": [-140, -110, 140, 110],
+                },
+                "value": "OPEN_MCU_IOT",
+                "pins": {
+                    "1": "VCC3V3",
+                    "2": "GND",
+                    "3": "ANT_MAIN",
+                    "4": "MCU_ETH_CLK",
+                    "5": "MCU_UART_TX",
+                    "6": "MCU_4G_PWRKEY",
+                    "7": "RLY_DRV",
+                    "8": "VCC5V",
+                },
+            },
+            {
+                "id": "J1",
+                "symbol": {"name": "RF_SMA_2P", "designator": "J", "pitch": 30, "pins": ["1:ANT_MAIN", "2:GND"]},
+                "footprint": {
+                    "name": "HDR_2P",
+                    "designator": "J",
+                    "pads": [[1, -50, 0, 60, 60], [2, 50, 0, 60, 60]],
+                    "outline": [-90, -50, 90, 50],
+                },
+                "value": "RF_ANT_50R",
+                "pins": {"1": "ANT_MAIN", "2": "GND"},
+            },
+            {
+                "id": "J2",
+                "symbol": {
+                    "name": "IO_BUS_4P",
+                    "designator": "J",
+                    "pitch": 30,
+                    "pins": ["1:MCU_ETH_CLK", "2:MCU_UART_TX", "3:MCU_4G_PWRKEY", "4:GND"],
+                },
+                "footprint": {
+                    "name": "HDR_4P",
+                    "designator": "J",
+                    "pads": [[1, -150, 0, 60, 60], [2, -50, 0, 60, 60], [3, 50, 0, 60, 60], [4, 150, 0, 60, 60]],
+                    "outline": [-190, -50, 190, 50],
+                },
+                "value": "COMM_HDR",
+                "pins": {"1": "MCU_ETH_CLK", "2": "MCU_UART_TX", "3": "MCU_4G_PWRKEY", "4": "GND"},
+            },
+            {
+                "id": "C1",
+                "symbol": "CAP",
+                "footprint": "C0603",
+                "value": "100nF",
+                "pins": {"1": "VCC3V3", "2": "GND"},
+            },
+            {
+                "id": "C2",
+                "symbol": "CAP",
+                "footprint": "C0603",
+                "value": "10pF",
+                "pins": {"1": "ANT_MAIN", "2": "GND"},
+            },
+            {
+                "id": "R1",
+                "symbol": "RES",
+                "footprint": "R0603",
+                "value": "10k",
+                "pins": {"1": "MCU_UART_TX", "2": "VCC3V3"},
+            },
+            {
+                "id": "R2",
+                "symbol": "RES",
+                "footprint": "R0603",
+                "value": "10k",
+                "pins": {"1": "MCU_4G_PWRKEY", "2": "GND"},
+            },
+            {
+                "id": "RLY1",
+                "symbol": {
+                    "name": "RELAY_AC_4P",
+                    "designator": "RLY",
+                    "pitch": 30,
+                    "pins": ["1:VCC5V", "2:RLY_DRV", "3:AC_L_IN", "4:AC_LOAD_OUT"],
+                },
+                "footprint": {
+                    "name": "RELAY_4P",
+                    "designator": "RLY",
+                    "pads": [[1, -120, -60, 60, 60], [2, -120, 60, 60, 60], [3, 120, 60, 60, 60], [4, 120, -60, 60, 60]],
+                    "outline": [-160, -100, 160, 100],
+                },
+                "value": "RELAY_250VAC",
+                "pins": {"1": "VCC5V", "2": "RLY_DRV", "3": "AC_L_IN", "4": "AC_LOAD_OUT"},
+            },
+            {
+                "id": "J3",
+                "symbol": {"name": "MAINS_2P", "designator": "J", "pitch": 30, "pins": ["1:AC_L_IN", "2:AC_LOAD_OUT"]},
+                "footprint": {
+                    "name": "MAINS_2P",
+                    "designator": "J",
+                    "pads": [[1, 0, 60, 70, 70], [2, 0, -60, 70, 70]],
+                    "outline": [-60, -110, 60, 110],
+                },
+                "value": "AC_220V_OUT",
+                "pins": {"1": "AC_L_IN", "2": "AC_LOAD_OUT"},
+            },
+        ],
+        "pcb": {
+            "mode": "placed-only",
+            "place": {
+                "U1": [900, 780, 0],
+                "C1": [680, 920, 0],
+                "C2": [460, 1080, 0],
+                "J1": [260, 1180, 0],
+                "R1": [1160, 1040, 0],
+                "R2": [1160, 880, 0],
+                "J2": [1460, 420, 0],
+                "RLY1": [1940, 1060, 0],
+                "J3": [2160, 1060, 0],
+            },
+        },
+    }
+
+
+def build_case4_4layer_industrial_signoff() -> None:
+    """Case 4: Open-source 4-layer IoT Sign-Off Benchmark (Before vs After 4th-Order Remediation)."""
+    case_dir = EXAMPLES_ROOT / "case4-4layer-industrial-signoff"
+    before_dir = case_dir / "before_signoff"
+    after_dir = case_dir / "after_signoff"
+
+    # 1. BEFORE_SIGNOFF: intentional RF open stub, 3W crosstalk, paid microvia, 0-via floating GND pour, messy silkscreen
+    _build_eprj3_from_design(_make_case4_design("before"), case_dir / "design_before.json", before_dir)
+    _enable_4layer_stackup(before_dir)
+    docs_b = load_project_docs(before_dir)
+    pcb_b = parse_pcb_from_docs(docs_b)
+    u1_b = pcb_b.components["U1"]
+    r1_b = pcb_b.components["R1"]
+    c1_b = pcb_b.components["C1"]
+    write_pcb_patch(
+        before_dir,
+        PcbPatch(
+            placements={
+                # Deliberately collide silkscreen onto SMD pads & off board edge
+                "U1": PlacementUpdate(x=u1_b.x, y=u1_b.y, angle=u1_b.angle, layer_id=1, silk_x=u1_b.pads[0].x, silk_y=u1_b.pads[0].y, silk_angle=180.0),
+                "R1": PlacementUpdate(x=r1_b.x, y=r1_b.y, angle=r1_b.angle, layer_id=1, silk_x=r1_b.pads[0].x, silk_y=r1_b.pads[0].y, silk_angle=0.0),
+                "C1": PlacementUpdate(x=c1_b.x, y=c1_b.y, angle=c1_b.angle, layer_id=1, silk_x=15.0, silk_y=1495.0, silk_angle=0.0),
+            },
+            tracks=[
+                # RF 50-ohm path anchored on J1.1 -> C2.1 -> U1.3 + 70 mil unanchored open-circuit T-stub (Gate S1 error)
+                TrackSpec(net="ANT_MAIN", layer_id=1, x1=210.0, y1=1180.0, x2=432.44, y2=1080.0, width=13.5),
+                TrackSpec(net="ANT_MAIN", layer_id=1, x1=432.44, y1=1080.0, x2=795.0, y2=755.0, width=13.5),
+                TrackSpec(net="ANT_MAIN", layer_id=1, x1=432.44, y1=1080.0, x2=432.44, y2=1150.0, width=13.5),
+                # 3W parallel crosstalk violation: 420 mil parallel run at 10 mil edge gap (< 3 * 8 = 24 mil)
+                TrackSpec(net="MCU_UART_TX", layer_id=1, x1=960, y1=560, x2=1420, y2=560, width=8.0),
+                TrackSpec(net="MCU_4G_PWRKEY", layer_id=1, x1=960, y1=578, x2=1420, y2=578, width=8.0),
+                # High-speed clock routed to L4 via a paid microvia
+                TrackSpec(net="MCU_ETH_CLK", layer_id=1, x1=950, y1=720, x2=1260, y2=720, width=8.0),
+                TrackSpec(net="MCU_ETH_CLK", layer_id=2, x1=1260, y1=720, x2=1460, y2=460, width=8.0),
+                # 220VAC mains loop on isolated east island
+                TrackSpec(net="AC_L_IN", layer_id=1, x1=1940, y1=1110, x2=2160, y2=1110, width=30.0),
+                TrackSpec(net="AC_LOAD_OUT", layer_id=1, x1=1940, y1=1010, x2=2160, y2=1010, width=30.0),
+            ],
+            vias=[
+                # Sub-24/12 mil paid microvia + missing GND companion return via
+                ViaSpec(net="MCU_ETH_CLK", x=1260, y=720, via_d=16.0, hole_d=8.0),
+            ],
+            pours=[
+                # Floating L2 GND pour with 0 interlayer vias (Gate S5 error)
+                PourSpec(net="GND", layer_id=15, polygon=[(80, 80), (1760, 80), (1760, 1420), (80, 1420)], name="L2_GND_MAIN", order=1),
+            ],
+            regions=[
+                RegionSpec(layer_id=15, polygon=[(1820, 860), (2340, 860), (2340, 1340), (1820, 1340)], prohibit_types=["POUR", "TRACK"], name="HV_ISOLATION_L2"),
+            ],
+        ),
+    )
+
+    # 2. AFTER_SIGNOFF: zero RF stub, 6W crosstalk separation, 24.2/12.1 free via, ready for live `ground-stitch` + `pcb-silk`
+    _build_eprj3_from_design(_make_case4_design("after"), case_dir / "design_after.json", after_dir)
+    _enable_4layer_stackup(after_dir)
+    write_pcb_patch(
+        after_dir,
+        PcbPatch(
+            tracks=[
+                # Coaxial 13.5 mil 50-ohm RF path anchored cleanly J1.1 -> C2.1 -> U1.3 with 0.0 mil stub
+                TrackSpec(net="ANT_MAIN", layer_id=1, x1=210.0, y1=1180.0, x2=432.44, y2=1080.0, width=13.5),
+                TrackSpec(net="ANT_MAIN", layer_id=1, x1=432.44, y1=1080.0, x2=795.0, y2=755.0, width=13.5),
+                # Separated >= 6W (56 mil edge gap) signal traces
+                TrackSpec(net="MCU_UART_TX", layer_id=1, x1=960, y1=520, x2=1420, y2=520, width=8.0),
+                TrackSpec(net="MCU_4G_PWRKEY", layer_id=1, x1=960, y1=584, x2=1420, y2=584, width=8.0),
+                # High-speed clock on free 24.2/12.1 mil via
+                TrackSpec(net="MCU_ETH_CLK", layer_id=1, x1=950, y1=720, x2=1260, y2=720, width=8.0),
+                TrackSpec(net="MCU_ETH_CLK", layer_id=2, x1=1260, y1=720, x2=1460, y2=460, width=8.0),
+                # 220VAC mains loop with >= 140 mil HV clearance across all layers
+                TrackSpec(net="AC_L_IN", layer_id=1, x1=1940, y1=1110, x2=2160, y2=1110, width=30.0),
+                TrackSpec(net="AC_LOAD_OUT", layer_id=1, x1=1940, y1=1010, x2=2160, y2=1010, width=30.0),
+            ],
+            vias=[
+                ViaSpec(net="MCU_ETH_CLK", x=1260, y=720, via_d=24.2, hole_d=12.1),
+                ViaSpec(net="VCC3V3", x=760, y=920, via_d=24.2, hole_d=12.1),
+            ],
+            pours=[
+                PourSpec(net="GND", layer_id=15, polygon=[(80, 80), (1760, 80), (1760, 1420), (80, 1420)], name="L2_GND_MAIN", order=1),
+                PourSpec(net="VCC3V3", layer_id=16, polygon=[(360, 360), (1560, 360), (1560, 1240), (360, 1240)], name="L3_PWR_3V3", order=2),
+            ],
+            regions=[
+                RegionSpec(layer_id=15, polygon=[(1820, 860), (2340, 860), (2340, 1340), (1820, 1340)], prohibit_types=["POUR", "TRACK", "VIA"], name="HV_ISOLATION_L2"),
+                RegionSpec(layer_id=16, polygon=[(1820, 860), (2340, 860), (2340, 1340), (1820, 1340)], prohibit_types=["POUR", "TRACK", "VIA"], name="HV_ISOLATION_L3"),
+            ],
+        ),
+    )
+
+
 def main() -> None:
     build_case1_555_breath_led()
     print("[OK] Built Case 1: examples/case1-555-typec-breath-led/board_eprj3")
@@ -882,6 +1135,8 @@ def main() -> None:
     print("[OK] Built Case 2: examples/case2-4layer-mcu-emc-audit/{faulty_board,fixed_board}")
     build_case3_industrial_io_spice_handoff()
     print("[OK] Built Case 3: examples/case3-industrial-io-spice-handoff/{rev_a,rev_b}")
+    build_case4_4layer_industrial_signoff()
+    print("[OK] Built Case 4: examples/case4-4layer-industrial-signoff/{before_signoff,after_signoff}")
 
 
 if __name__ == "__main__":

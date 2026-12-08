@@ -1,0 +1,1156 @@
+{
+  "name": "open_4layer_iot_signoff_before",
+  "notes": [
+    "Competition Case 4 (before): Open-source 4-layer Industrial IoT RF/EMC Sign-Off Board",
+    "Demonstrates fourth-order RF stub, 3W crosstalk, JLCPCB free-via, ground-stitch & multi-ring silkscreen solver"
+  ],
+  "board": {
+    "width": 2400,
+    "height": 1500,
+    "layers": 4
+  },
+  "powers": {
+    "VCC5V": "up",
+    "VCC3V3": "up",
+    "GND": "down"
+  },
+  "blocks": [
+    {
+      "title": "MCU & CLOCK",
+      "parts": [
+        "U1",
+        "C1",
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "title": "RF 50-OHM FRONT-END",
+      "parts": [
+        "J1",
+        "C2"
+      ]
+    },
+    {
+      "title": "IO INTERFACE & HV RELAY",
+      "parts": [
+        "J2",
+        "RLY1",
+        "J3"
+      ]
+    }
+  ],
+  "parts": [
+    {
+      "id": "U1",
+      "symbol": {
+        "name": "OPEN_IOT_MCU_8P",
+        "designator": "U",
+        "pitch": 30,
+        "pinoutSource": "open-source generic 4-layer IoT reference controller pinout",
+        "pins": [
+          "1:VCC3V3",
+          "2:GND",
+          "3:ANT_MAIN",
+          "4:MCU_ETH_CLK",
+          "5:MCU_UART_TX",
+          "6:MCU_4G_PWRKEY",
+          "7:RLY_DRV",
+          "8:VCC5V"
+        ]
+      },
+      "footprint": {
+        "name": "SOIC-8",
+        "designator": "U",
+        "pads": [
+          [
+            1,
+            -105,
+            75,
+            55,
+            24
+          ],
+          [
+            2,
+            -105,
+            25,
+            55,
+            24
+          ],
+          [
+            3,
+            -105,
+            -25,
+            55,
+            24
+          ],
+          [
+            4,
+            -105,
+            -75,
+            55,
+            24
+          ],
+          [
+            5,
+            105,
+            -75,
+            55,
+            24
+          ],
+          [
+            6,
+            105,
+            -25,
+            55,
+            24
+          ],
+          [
+            7,
+            105,
+            25,
+            55,
+            24
+          ],
+          [
+            8,
+            105,
+            75,
+            55,
+            24
+          ]
+        ],
+        "outline": [
+          -140,
+          -110,
+          140,
+          110
+        ]
+      },
+      "value": "OPEN_MCU_IOT",
+      "pins": {
+        "1": "VCC3V3",
+        "2": "GND",
+        "3": "ANT_MAIN",
+        "4": "MCU_ETH_CLK",
+        "5": "MCU_UART_TX",
+        "6": "MCU_4G_PWRKEY",
+        "7": "RLY_DRV",
+        "8": "VCC5V"
+      }
+    },
+    {
+      "id": "J1",
+      "symbol": {
+        "name": "RF_SMA_2P",
+        "designator": "J",
+        "pitch": 30,
+        "pins": [
+          "1:ANT_MAIN",
+          "2:GND"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_2P",
+        "designator": "J",
+        "pads": [
+          [
+            1,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            50,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -90,
+          -50,
+          90,
+          50
+        ]
+      },
+      "value": "RF_ANT_50R",
+      "pins": {
+        "1": "ANT_MAIN",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "J2",
+      "symbol": {
+        "name": "IO_BUS_4P",
+        "designator": "J",
+        "pitch": 30,
+        "pins": [
+          "1:MCU_ETH_CLK",
+          "2:MCU_UART_TX",
+          "3:MCU_4G_PWRKEY",
+          "4:GND"
+        ]
+      },
+      "footprint": {
+        "name": "HDR_4P",
+        "designator": "J",
+        "pads": [
+          [
+            1,
+            -150,
+            0,
+            60,
+            60
+          ],
+          [
+            2,
+            -50,
+            0,
+            60,
+            60
+          ],
+          [
+            3,
+            50,
+            0,
+            60,
+            60
+          ],
+          [
+            4,
+            150,
+            0,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -190,
+          -50,
+          190,
+          50
+        ]
+      },
+      "value": "COMM_HDR",
+      "pins": {
+        "1": "MCU_ETH_CLK",
+        "2": "MCU_UART_TX",
+        "3": "MCU_4G_PWRKEY",
+        "4": "GND"
+      }
+    },
+    {
+      "id": "C1",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "100nF",
+      "pins": {
+        "1": "VCC3V3",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "C2",
+      "symbol": "CAP",
+      "footprint": "C0603",
+      "value": "10pF",
+      "pins": {
+        "1": "ANT_MAIN",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "R1",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "10k",
+      "pins": {
+        "1": "MCU_UART_TX",
+        "2": "VCC3V3"
+      }
+    },
+    {
+      "id": "R2",
+      "symbol": "RES",
+      "footprint": "R0603",
+      "value": "10k",
+      "pins": {
+        "1": "MCU_4G_PWRKEY",
+        "2": "GND"
+      }
+    },
+    {
+      "id": "RLY1",
+      "symbol": {
+        "name": "RELAY_AC_4P",
+        "designator": "RLY",
+        "pitch": 30,
+        "pins": [
+          "1:VCC5V",
+          "2:RLY_DRV",
+          "3:AC_L_IN",
+          "4:AC_LOAD_OUT"
+        ]
+      },
+      "footprint": {
+        "name": "RELAY_4P",
+        "designator": "RLY",
+        "pads": [
+          [
+            1,
+            -120,
+            -60,
+            60,
+            60
+          ],
+          [
+            2,
+            -120,
+            60,
+            60,
+            60
+          ],
+          [
+            3,
+            120,
+            60,
+            60,
+            60
+          ],
+          [
+            4,
+            120,
+            -60,
+            60,
+            60
+          ]
+        ],
+        "outline": [
+          -160,
+          -100,
+          160,
+          100
+        ]
+      },
+      "value": "RELAY_250VAC",
+      "pins": {
+        "1": "VCC5V",
+        "2": "RLY_DRV",
+        "3": "AC_L_IN",
+        "4": "AC_LOAD_OUT"
+      }
+    },
+    {
+      "id": "J3",
+      "symbol": {
+        "name": "MAINS_2P",
+        "designator": "J",
+        "pitch": 30,
+        "pins": [
+          "1:AC_L_IN",
+          "2:AC_LOAD_OUT"
+        ]
+      },
+      "footprint": {
+        "name": "MAINS_2P",
+        "designator": "J",
+        "pads": [
+          [
+            1,
+            0,
+            60,
+            70,
+            70
+          ],
+          [
+            2,
+            0,
+            -60,
+            70,
+            70
+          ]
+        ],
+        "outline": [
+          -60,
+          -110,
+          60,
+          110
+        ]
+      },
+      "value": "AC_220V_OUT",
+      "pins": {
+        "1": "AC_L_IN",
+        "2": "AC_LOAD_OUT"
+      }
+    }
+  ],
+  "pcb": {
+    "mode": "placed-only",
+    "place": {
+      "U1": [
+        900,
+        780,
+        0
+      ],
+      "C1": [
+        680,
+        920,
+        0
+      ],
+      "C2": [
+        460,
+        1080,
+        0
+      ],
+      "J1": [
+        260,
+        1180,
+        0
+      ],
+      "R1": [
+        1160,
+        1040,
+        0
+      ],
+      "R2": [
+        1160,
+        880,
+        0
+      ],
+      "J2": [
+        1460,
+        420,
+        0
+      ],
+      "RLY1": [
+        1940,
+        1060,
+        0
+      ],
+      "J3": [
+        2160,
+        1060,
+        0
+      ]
+    }
+  },
+  "sch": {
+    "place": {
+      "U1": [
+        300,
+        1200,
+        0
+      ],
+      "J1": [
+        660,
+        1200,
+        0
+      ],
+      "J2": [
+        1020,
+        1200,
+        0
+      ],
+      "C1": [
+        1380,
+        1200,
+        0
+      ],
+      "C2": [
+        300,
+        860,
+        0
+      ],
+      "R1": [
+        660,
+        860,
+        0
+      ],
+      "R2": [
+        1020,
+        860,
+        0
+      ],
+      "RLY1": [
+        1380,
+        860,
+        0
+      ],
+      "J3": [
+        300,
+        520,
+        0
+      ]
+    },
+    "wires": [
+      {
+        "net": "VCC3V3",
+        "points": [
+          [
+            200.0,
+            1185.0
+          ],
+          [
+            170.0,
+            1185.0
+          ],
+          [
+            170.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_MAIN",
+        "points": [
+          [
+            200.0,
+            1195.0
+          ],
+          [
+            165.0,
+            1195.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART_TX",
+        "points": [
+          [
+            200.0,
+            1205.0
+          ],
+          [
+            165.0,
+            1205.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "RLY_DRV",
+        "points": [
+          [
+            200.0,
+            1215.0
+          ],
+          [
+            165.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            400.0,
+            1185.0
+          ],
+          [
+            430.0,
+            1185.0
+          ],
+          [
+            430.0,
+            1170.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ETH_CLK",
+        "points": [
+          [
+            400.0,
+            1195.0
+          ],
+          [
+            435.0,
+            1195.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_4G_PWRKEY",
+        "points": [
+          [
+            400.0,
+            1205.0
+          ],
+          [
+            435.0,
+            1205.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC5V",
+        "points": [
+          [
+            400.0,
+            1215.0
+          ],
+          [
+            520.0,
+            1215.0
+          ],
+          [
+            520.0,
+            1230.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_MAIN",
+        "points": [
+          [
+            640.0,
+            1200.0
+          ],
+          [
+            605.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            680.0,
+            1200.0
+          ],
+          [
+            740.0,
+            1200.0
+          ],
+          [
+            740.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_ETH_CLK",
+        "points": [
+          [
+            1000.0,
+            1185.0
+          ],
+          [
+            965.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART_TX",
+        "points": [
+          [
+            1040.0,
+            1185.0
+          ],
+          [
+            1075.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_4G_PWRKEY",
+        "points": [
+          [
+            1000.0,
+            1215.0
+          ],
+          [
+            965.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1040.0,
+            1215.0
+          ],
+          [
+            1160.0,
+            1215.0
+          ],
+          [
+            1160.0,
+            1200.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC3V3",
+        "points": [
+          [
+            1360.0,
+            1200.0
+          ],
+          [
+            1330.0,
+            1200.0
+          ],
+          [
+            1330.0,
+            1215.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1400.0,
+            1200.0
+          ],
+          [
+            1460.0,
+            1200.0
+          ],
+          [
+            1460.0,
+            1185.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "ANT_MAIN",
+        "points": [
+          [
+            280.0,
+            860.0
+          ],
+          [
+            245.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            320.0,
+            860.0
+          ],
+          [
+            380.0,
+            860.0
+          ],
+          [
+            380.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC3V3",
+        "points": [
+          [
+            680.0,
+            860.0
+          ],
+          [
+            710.0,
+            860.0
+          ],
+          [
+            710.0,
+            875.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_UART_TX",
+        "points": [
+          [
+            640.0,
+            860.0
+          ],
+          [
+            605.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "GND",
+        "points": [
+          [
+            1040.0,
+            860.0
+          ],
+          [
+            1070.0,
+            860.0
+          ],
+          [
+            1070.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "MCU_4G_PWRKEY",
+        "points": [
+          [
+            1000.0,
+            860.0
+          ],
+          [
+            965.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "VCC5V",
+        "points": [
+          [
+            1360.0,
+            845.0
+          ],
+          [
+            1330.0,
+            845.0
+          ],
+          [
+            1330.0,
+            860.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "RLY_DRV",
+        "points": [
+          [
+            1400.0,
+            845.0
+          ],
+          [
+            1435.0,
+            845.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "AC_L_IN",
+        "points": [
+          [
+            1360.0,
+            875.0
+          ],
+          [
+            1325.0,
+            875.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "AC_LOAD_OUT",
+        "points": [
+          [
+            1400.0,
+            875.0
+          ],
+          [
+            1435.0,
+            875.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "AC_L_IN",
+        "points": [
+          [
+            280.0,
+            520.0
+          ],
+          [
+            245.0,
+            520.0
+          ]
+        ],
+        "label": false
+      },
+      {
+        "net": "AC_LOAD_OUT",
+        "points": [
+          [
+            320.0,
+            520.0
+          ],
+          [
+            355.0,
+            520.0
+          ]
+        ],
+        "label": false
+      }
+    ],
+    "flags": [
+      {
+        "net": "VCC3V3",
+        "at": [
+          170.0,
+          1200.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          430.0,
+          1170.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC5V",
+        "at": [
+          520.0,
+          1230.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          740.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1160.0,
+          1200.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC3V3",
+        "at": [
+          1330.0,
+          1215.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1460.0,
+          1185.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "GND",
+        "at": [
+          380.0,
+          845.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC3V3",
+        "at": [
+          710.0,
+          875.0
+        ],
+        "kind": "up"
+      },
+      {
+        "net": "GND",
+        "at": [
+          1070.0,
+          845.0
+        ],
+        "kind": "down"
+      },
+      {
+        "net": "VCC5V",
+        "at": [
+          1330.0,
+          860.0
+        ],
+        "kind": "up"
+      }
+    ],
+    "ports": [
+      {
+        "net": "ANT_MAIN",
+        "at": [
+          165.0,
+          1195.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART_TX",
+        "at": [
+          165.0,
+          1205.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "RLY_DRV",
+        "at": [
+          165.0,
+          1215.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ETH_CLK",
+        "at": [
+          435.0,
+          1195.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_4G_PWRKEY",
+        "at": [
+          435.0,
+          1205.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_MAIN",
+        "at": [
+          605.0,
+          1200.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_ETH_CLK",
+        "at": [
+          965.0,
+          1185.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART_TX",
+        "at": [
+          1075.0,
+          1185.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_4G_PWRKEY",
+        "at": [
+          965.0,
+          1215.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "ANT_MAIN",
+        "at": [
+          245.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_UART_TX",
+        "at": [
+          605.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "MCU_4G_PWRKEY",
+        "at": [
+          965.0,
+          860.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "RLY_DRV",
+        "at": [
+          1435.0,
+          845.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "AC_L_IN",
+        "at": [
+          1325.0,
+          875.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "AC_LOAD_OUT",
+        "at": [
+          1435.0,
+          875.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "AC_L_IN",
+        "at": [
+          245.0,
+          520.0
+        ],
+        "kind": "BI"
+      },
+      {
+        "net": "AC_LOAD_OUT",
+        "at": [
+          355.0,
+          520.0
+        ],
+        "kind": "BI"
+      }
+    ]
+  }
+}
