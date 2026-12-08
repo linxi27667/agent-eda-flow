@@ -103,7 +103,10 @@ def test_open_source_skill_playbook_completeness_and_links():
     refs_dir = skill_dir / "references"
     assert (skill_dir / "SKILL.md").is_file()
     ref_files = sorted(refs_dir.glob("*.md"))
-    assert len(ref_files) == 13, f"Expected 13 manuals in {refs_dir}, found {len(ref_files)}"
+    assert len(list(refs_dir.glob("sch-[0-9][0-9]-*.md"))) == 7
+    assert len(list(refs_dir.glob("pcb-[0-9][0-9]-*.md"))) == 6
+    assert (refs_dir / "pcb-design-sources.md").is_file()
+    assert (refs_dir / "pcb-design-workflow.md").is_file()
 
     md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     docs_to_check = [
@@ -603,7 +606,7 @@ def test_cli_and_mcp_stdio_roundtrip():
         assert run_mcp_stdio() == 0
     lines = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
     assert len(lines) == 3
-    assert len(lines[1]["result"]["tools"]) == 30
+    assert len(lines[1]["result"]["tools"]) == 33
     assert len(dispatch_tool("eda_blocks_list", {"category": "power"})) == 4
     imp_mcp = dispatch_tool("eda_calc_impedance", {"stackup_code": "JLC04161H-3313", "mode": "cpwg", "target_ohm": 50.0, "gap_mil": 12.0})
     assert 5.5 <= imp_mcp["solved_width_mil"] <= 7.0

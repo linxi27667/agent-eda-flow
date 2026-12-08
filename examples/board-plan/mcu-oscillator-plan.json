@@ -1,0 +1,41 @@
+{
+  "schema": "agent-eda-flow/board-plan/v1",
+  "stackup": "JLC04161H-7628",
+  "fabrication": {
+    "min_track_mil": 8,
+    "copper_clearance_mil": 10,
+    "edge_clearance_mil": 12,
+    "min_drill_mil": 12,
+    "min_hole_gap_mil": 12,
+    "min_annular_ring_mil": 5,
+    "source": {
+      "url": "https://www.jlc.com/portal/vtechnology.html",
+      "section": "PCB 工艺能力 · 线路、过孔/焊盘、板边",
+      "basis": "Conservative sample targets for conventional four-layer FR-4."
+    }
+  },
+  "proximity": [
+    {
+      "moving": "C3.1", "reference": "X1.2", "max_distance_mil": 225,
+      "source": {"url": "https://www.st.com/resource/en/application_note/cd00221665.pdf", "section": "AN2867 §7.2, PCB design examples", "basis": "Group the oscillator and its load capacitors; the distance is a sample budget."}
+    },
+    {
+      "moving": "C2.1", "reference": "X1.1", "max_distance_mil": 225,
+      "source": {"url": "https://www.st.com/resource/en/application_note/cd00221665.pdf", "section": "AN2867 §7.2, PCB design examples", "basis": "Group the oscillator and its load capacitors; the distance is a sample budget."}
+    },
+    {
+      "moving": "X1.1", "reference": "U1.4", "max_distance_mil": 290,
+      "source": {"url": "https://www.st.com/resource/en/application_note/cd00221665.pdf", "section": "AN2867 §7.2, PCB design examples", "basis": "Keep the MCU and oscillator close; the distance is a sample budget."}
+    }
+  ],
+  "nets": [
+    {
+      "name": "MCU_HSE_IN", "min_width_mil": 8, "priority": true, "layers": [1],
+      "source": {"url": "https://www.st.com/resource/en/application_note/cd00221665.pdf", "section": "AN2867 §7.2, PCB design examples", "basis": "Reserve top-layer routing for the oscillator loop first. The width is a project setting."}
+    },
+    {
+      "name": "MCU_HSE_OUT", "min_width_mil": 8, "priority": true, "layers": [1],
+      "source": {"url": "https://www.st.com/resource/en/application_note/cd00221665.pdf", "section": "AN2867 §7.2, PCB design examples", "basis": "Reserve top-layer routing for the oscillator loop first. The width is a project setting."}
+    }
+  ]
+}

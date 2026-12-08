@@ -31,7 +31,7 @@ jobs:
         run: uv sync --extra dev
       - name: Ruff lint
         run: uv run ruff check src tests
-      - name: Full pytest suite (v0.5.0 SI/PI solver, pin-rotation SA placer, Steiner/diff router, SPICE, 10-gate PCB & 27-tool MCP)
+      - name: Full pytest suite (v0.8.0 17-stackup SI/PI, board-plan layout, 6-gate signoff, 4-source tapeout 24-mutant bench & 33-tool MCP)
         run: uv run pytest -v
 
   handoff-c-compile-and-eprj3-gates:
@@ -66,3 +66,5 @@ jobs:
           uv run agent-eda bom-optimize --enet examples/stm32f407-industrial-4g/sample_clean.enet --json
           uv run agent-eda handoff --enet examples/stm32f407-industrial-4g/sample_clean.enet --out-dir /tmp/eda_handoff --project stm32f407_ctrl --json
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c /tmp/eda_handoff/board_pins.h
+          uv run agent-eda tapeout-signoff --path examples/case2-4layer-mcu-emc-audit/fixed_board --benchmark-mutations
+          uv run agent-eda lens --path examples/case2-4layer-mcu-emc-audit/fixed_board --out /tmp/case2_lens.svg

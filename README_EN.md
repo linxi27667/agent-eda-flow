@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-27_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-33_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**AI-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first frontier hardware engineering, SI/PI field solver, pin-rotation auto-placer, Steiner/Freerouting PCB router, SPICE deck generator & 10-gate verification platform (`v0.5.0`)** — supporting **both One-Click Autonomous Layout Compilation (`auto-layout`) AND Human-in-the-Loop Red-Circle Sign-Off**.
+**AI-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first frontier hardware engineering, 16-stackup SI/PI field solver, pin-rotation auto-placer, Steiner/Freerouting PCB router, 6-gate sign-off (with return-path split crossing), 4-source Gerber/Drill/BOM/CPL physical tapeout sign-off & 33-tool MCP platform (`v0.8.0`)** — supporting **both One-Click Autonomous Layout Compilation (`auto-layout`) AND Human-in-the-Loop Physical Tapeout Sign-Off**.
 
 **100% offline-ready, zero runtime `pip` or `npm` dependencies** (reads and writes V4 `.eprj3` folders and `.epro2` archives directly in `<0.5s` without browser WebSocket timeouts; automatically unlocks headless `Freerouting 2.5.0` / `Fastroute`, `ngspice`, and `lceda-pro` / `easyeda-pro` Desktop CLI V4.1.94–4.1.118+ when installed).
 

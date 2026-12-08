@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.7.0 (28 subcommands, `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.8.0 (30 subcommands, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 from .audit import audit_enet_data
 from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
-from .bom_optimizer import optimize_bom_from_enet
+from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
 from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
@@ -23,8 +23,9 @@ from .eprj3_bridge import (
     run_full_eprj3_gates,
 )
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
-from .handoff import write_handoff_files
+from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
+from .lens import run_lens_file
 from .lib_builder import build_custom_part_from_file
 from .mcp_server import run_mcp_stdio
 from .pcb_audit import audit_pcb_file
@@ -44,6 +45,11 @@ from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_gen import generate_spice_deck
+from .tapeout_signoff import (
+    export_golden_fab_bundle,
+    run_tapeout_mutation_benchmark,
+    run_tapeout_signoff_file,
+)
 
 
 def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[str, Any]:
@@ -117,7 +123,9 @@ def main(argv: list[str] | None = None) -> int:
     p_auto = sub.add_parser("auto-layout", help="One-click autonomous PCB compiler (SI Profile -> Pin-Rotation SA Place -> Steiner/Freerouting Route -> Pour -> Silk -> 10-Gate + DRC)")
     p_auto.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_auto.add_argument("--out", default=None, help="Optional output path (leave empty to compile .eprj3 in place)")
-    p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup code")
+    p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), help="JLCPCB stackup code (defaults to the board plan or JLC04161H-7628)")
+    p_auto.add_argument("--board-plan", type=Path, help="Apply a source-backed board plan to a clean .eprj3 seed in a new --out folder")
+    p_auto.add_argument("--native-verify", action="store_true", help="Verify the board-plan output in a headless EasyEDA client and export Gerber")
     p_auto.add_argument("--engine", choices=["builtin", "freerouting"], default="builtin")
     p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
     p_auto.add_argument("--seed", type=int, default=42)
@@ -161,10 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     p_phy.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
     p_phy.add_argument("--json", action="store_true")
 
-    p_bom = sub.add_parser("bom-optimize", help="Analyze JLCPCB Basic vs Extended (¥20/part) SMT feeder fees & suggest Basic C-code swaps")
+    p_bom = sub.add_parser("bom-optimize", help="Analyze JLCPCB Basic vs Extended (¥20/part) SMT feeder fees, suggest Basic swaps & export LCSC cart CSV")
     p_bom.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
     p_bom.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
     p_bom.add_argument("--live", action="store_true", help="Query live LCSC stock levels via HTTPS")
+    p_bom.add_argument("--cart-csv", default=None, help="Optional output path for JLCPCB/LCSC shopping-cart CSV")
+    p_bom.add_argument("--sets", type=int, default=5, help="Number of board sets for shopping-cart quantity multiplier")
     p_bom.add_argument("--json", action="store_true")
 
     p_paud = sub.add_parser("pcb-audit", help="10-gate 4-layer EMC/safety/SMT PCB deep audit + Red-Circle SVG")
@@ -180,10 +190,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ibom.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_ibom.add_argument("--json", action="store_true")
 
-    p_diff = sub.add_parser("diff", help="Hardware Git PR revision diff (Netlist/BOM + PCB Red/Green visual copper overlay SVG)")
+    p_diff = sub.add_parser("diff", help="Hardware Git PR revision diff (Red/Green SVG + High-Risk ECO triage + board-plan anchor lock proof)")
     p_diff.add_argument("--old", required=True, help="Old .eprj3 folder or .epro2 snapshot")
     p_diff.add_argument("--new", required=True, help="New .eprj3 folder or .epro2 snapshot")
     p_diff.add_argument("--svg", default=None, help="Optional output path for Red/Green PCB diff overlay SVG")
+    p_diff.add_argument("--board-plan", default=None, help="Optional board-plan JSON to verify 0-drift on locked anchors")
+    p_diff.add_argument("--eco-md", default=None, help="Optional output path for structured Markdown ECO report")
     p_diff.add_argument("--json", action="store_true")
 
     p_lib = sub.add_parser("lib-build", help="Validate Datasheet JSON spec & stage custom Symbol + Footprint into .eprj3/.tmp/library")
@@ -191,12 +203,14 @@ def main(argv: list[str] | None = None) -> int:
     p_lib.add_argument("--dir", required=True, help="Target .eprj3 project directory")
     p_lib.add_argument("--json", action="store_true")
 
-    p_rev = sub.add_parser("review", help="One-shot executive hardware review (Spec + Netlist + Physics/ESD + BOM Cost + 10-Gate PCB + PI IR-Drop + SVG/iBOM)")
+    p_rev = sub.add_parser("review", help="One-shot executive hardware review (Spec + Netlist + Physics + BOM + PCB + 4th-Order Signoff + HTML Workbench)")
     p_rev.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
     p_rev.add_argument("--spec", default=None, help="Optional path to design-spec.md")
-    p_rev.add_argument("--out-dir", default=None, help="Optional directory to emit pcb_audit.svg and ibom.html")
+    p_rev.add_argument("--out-dir", default=None, help="Optional directory to emit SVGs, ibom.html & signoff_workbench.html")
+    p_rev.add_argument("--html", default=None, help="Optional standalone single-file HTML5 signoff workbench output path")
     p_rev.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_rev.add_argument("--live", action="store_true", help="Include live LCSC stock checks")
+    p_rev.add_argument("--compact", action="store_true", help="Compact output capping findings for LLM context economy")
     p_rev.add_argument("--json", action="store_true")
 
     p_imp = sub.add_parser("impedance", help="JLCPCB stackup electromagnetic field solver (50-ohm Microstrip/CPWG, 90-ohm USB, 100-ohm ETH/CAN)")
@@ -231,15 +245,16 @@ def main(argv: list[str] | None = None) -> int:
     p_ep.add_argument("subcommand", choices=["gates", *sorted(ALLOWED_EPRJ3_SCRIPTS)])
     p_ep.add_argument("script_args", nargs=argparse.REMAINDER, help="Arguments passed directly to the eprj3 Node script")
 
-    p_ho = sub.add_parser("handoff", help="Export hardware_spec.json (agent-mcu-flow), board_pins.h & pcb_constraints.json")
+    p_ho = sub.add_parser("handoff", help="Export C11 board_pins.h / hardware_spec.json OR reverse-verify firmware pin drift & I2C straps")
     p_ho.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
     p_ho.add_argument("--project-path", default=None, help="Path to .eprj3 folder or .epro2 archive")
-    p_ho.add_argument("--out-dir", required=True, help="Output directory")
+    p_ho.add_argument("--out-dir", default=None, help="Output directory for generated handoff bundle")
+    p_ho.add_argument("--verify-firmware", default=None, help="Reverse-audit existing firmware dir / header / .ioc for pin drift")
     p_ho.add_argument("--project", default="board_ctrl", help="Project slug for generated firmware headers")
     p_ho.add_argument("--mcu-des", default=None)
     p_ho.add_argument("--json", action="store_true")
 
-    p_so = sub.add_parser("signoff", help="Fourth-order 5-gate RF stub / 3W crosstalk / solder-mask dam / silk / 0-via pour sign-off")
+    p_so = sub.add_parser("signoff", help="Fourth-order 6-gate RF stub / 3W crosstalk / solder-mask dam / silk / 0-via pour / return-split sign-off")
     p_so.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
     p_so.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_so.add_argument("--rf-width", type=float, default=None, help="Optional target 50-ohm RF width in mil")
@@ -251,15 +266,36 @@ def main(argv: list[str] | None = None) -> int:
     p_gs.add_argument("--gnd-net", default="GND", help="Ground net name (default GND)")
     p_gs.add_argument("--pitch", type=float, default=350.0, help="Board perimeter stitch pitch in mil (default 350)")
 
-    p_ps = sub.add_parser("pin-swap", help="MCU four-edge zero-crossing pin-swap optimizer + ratsnest SVG + C11 header sync")
+    p_ps = sub.add_parser("pin-swap", help="PinMux-safe MCU four-edge zero-crossing pin-swap optimizer + ratsnest SVG + C11 header sync")
     p_ps.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
     p_ps.add_argument("--mcu-des", default=None, help="Target MCU designator (auto-detected if omitted)")
     p_ps.add_argument("--svg", default=None, help="Optional side-by-side Before/After ratsnest SVG output path")
     p_ps.add_argument("--handoff-dir", default=None, help="Optional directory to emit post-swap board_pins.h & hardware_spec.json")
+    p_ps.add_argument("--apply-copy", default=None, help="Optional output .eprj3 directory to write swapped PAD_NET bindings")
     p_ps.add_argument("--project", default="pinswap_board", help="Project slug for synced firmware headers")
     p_ps.add_argument("--no-rotate", action="store_true", help="Disable 0/90/180/270 MCU rotation search")
+    p_ps.add_argument("--no-pinmux", action="store_true", help="Disable PinMux / ADC / AF / EXTI hardware legality constraints")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (30 tools)")
+    p_tp = sub.add_parser("tapeout-signoff", help="4-source physical tapeout sign-off (Gerber/Drill artwork netlist vs SCH/PCB/Variant/BOM/CPL + 24-mutant benchmark)")
+    p_tp.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_tp.add_argument("--gerber", default=None, help="Optional Gerber ZIP or directory containing RS-274X & Excellon .drl")
+    p_tp.add_argument("--bom", default=None, help="Optional production BOM CSV/TSV")
+    p_tp.add_argument("--cpl", default=None, help="Optional pick-and-place CPL CSV / UTF-16LE TSV")
+    p_tp.add_argument("--variant", default=None, help="Optional assembly variant name (.evar)")
+    p_tp.add_argument("--self-test", action="store_true", help="Synthesize golden fab package in memory and run full 4-source verification")
+    p_tp.add_argument("--export-golden-fab", default=None, help="Optional directory to export deterministic RS-274X Gerber ZIP + BOM + UTF-16LE CPL")
+    p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100% recall check)")
+    p_tp.add_argument("--require-full-fab", action="store_true", help="Return exit code 2 (UNMEASURED) if Gerber/BOM/CPL inputs are missing")
+
+    p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
+    p_ln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
+    p_ln.add_argument("--out", required=True, help="Output contact-sheet SVG file path")
+    p_ln.add_argument("--focus-group", choices=["active_ics", "polarized", "connectors", "all"], default="active_ics")
+    p_ln.add_argument("--refs", default=None, help="Optional comma-separated designators (e.g. U1,D1,C1)")
+    p_ln.add_argument("--margin", type=float, default=95.0, help="Viewport margin around each component in mil (default 95)")
+    p_ln.add_argument("--pcb-title", default=None)
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (33 tools)")
 
     args = parser.parse_args(argv)
 
@@ -326,19 +362,24 @@ def main(argv: list[str] | None = None) -> int:
         svg_p = Path(args.svg) if args.svg else None
         ibom_p = Path(args.ibom) if args.ibom else None
         fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
-        al_res = run_autonomous_layout(
-            Path(args.path),
-            out_path=op,
-            stackup_code=args.stackup,
-            engine=args.engine,
-            grid_mil=args.grid,
-            seed=args.seed,
-            auto_resize_board=(not args.no_resize_board),
-            svg_out=svg_p,
-            ibom_out=ibom_p,
-            freerouting_jar=fjar,
-        )
-        print(json.dumps(al_res, ensure_ascii=False, indent=2))
+        try:
+            al_res = run_autonomous_layout(
+                Path(args.path),
+                out_path=op,
+                stackup_code=args.stackup,
+                engine=args.engine,
+                grid_mil=args.grid,
+                seed=args.seed,
+                auto_resize_board=(not args.no_resize_board),
+                svg_out=svg_p,
+                ibom_out=ibom_p,
+                freerouting_jar=fjar,
+                board_plan_path=args.board_plan,
+                native_verify=args.native_verify,
+            )
+        except (OSError, ValueError) as exc:
+            al_res = {"ok": False, "error": str(exc)}
+        print(json.dumps(al_res, indent=2))
         return 0 if al_res.get("ok") else 1
 
     if args.cmd == "pcb-pour":
@@ -391,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "bom-optimize":
         enet = _load_netlist_any(args.enet, args.project)
         bres = optimize_bom_from_enet(enet, live_stock=args.live)
+        if args.cart_csv:
+            bres["shopping_cart"] = export_jlcpcb_cart_csv(bres, Path(args.cart_csv), board_sets=args.sets)
         print(json.dumps(bres, ensure_ascii=False, indent=2))
         return 0
 
@@ -414,9 +457,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "diff":
         svg_p = Path(args.svg) if args.svg else None
-        dres = diff_projects(Path(args.old), Path(args.new), svg_out=svg_p)
+        bp_p = Path(args.board_plan) if args.board_plan else None
+        eco_p = Path(args.eco_md) if args.eco_md else None
+        dres = diff_projects(Path(args.old), Path(args.new), svg_out=svg_p, board_plan_path=bp_p, eco_md_out=eco_p)
         print(json.dumps(dres, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if dres["risk_assessment"]["anchor_lock_violations"] == 0 else 1
 
     if args.cmd == "lib-build":
         lres = build_custom_part_from_file(Path(args.spec), Path(args.dir))
@@ -428,8 +473,10 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.path),
             spec_path=Path(args.spec) if args.spec else None,
             out_dir=Path(args.out_dir) if args.out_dir else None,
+            html_out=Path(args.html) if args.html else None,
             pcb_title=args.pcb_title,
             live_stock=args.live,
+            compact=args.compact,
         )
         print(json.dumps(rres, ensure_ascii=False, indent=2))
         return 0 if rres["passed"] else 1
@@ -507,6 +554,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "handoff":
         enet = _load_netlist_any(args.enet, args.project_path)
+        if args.verify_firmware:
+            vres = verify_firmware_pin_contract(enet, Path(args.verify_firmware), mcu_des=args.mcu_des)
+            if args.out_dir:
+                vres["handoff"] = write_handoff_files(enet, Path(args.out_dir), project_name=args.project, mcu_des=args.mcu_des)
+            print(json.dumps(vres, ensure_ascii=False, indent=2))
+            return int(vres["exit_code"])
+        if not args.out_dir:
+            parser.error("handoff requires --out-dir (or --verify-firmware <path>)")
         out = write_handoff_files(enet, Path(args.out_dir), project_name=args.project, mcu_des=args.mcu_des)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
@@ -520,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
             rf_target_width_mil=args.rf_width,
         )
         print(json.dumps(so_res, ensure_ascii=False, indent=2))
-        return 0 if so_res["passed"] else 2
+        return 0 if so_res["passed"] else 1
 
     if args.cmd == "ground-stitch":
         op = Path(args.out) if args.out else None
@@ -536,15 +591,53 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pin-swap":
         svg_p = Path(args.svg) if args.svg else None
         ho_d = Path(args.handoff_dir) if args.handoff_dir else None
+        ap_d = Path(args.apply_copy) if args.apply_copy else None
         ps_res = run_pin_swap_file(
             Path(args.path),
             mcu_des=args.mcu_des,
             svg_out=svg_p,
             handoff_dir=ho_d,
+            apply_copy_dir=ap_d,
             project_name=args.project,
             allow_rotation_search=(not args.no_rotate),
+            enforce_pinmux=(not args.no_pinmux),
         )
         print(json.dumps(ps_res, ensure_ascii=False, indent=2))
+        return 0 if ps_res.get("exti_conflicts_after", 0) == 0 else 1
+
+    if args.cmd == "tapeout-signoff":
+        proj_p = Path(args.path)
+        if args.export_golden_fab:
+            exp_res = export_golden_fab_bundle(proj_p, Path(args.export_golden_fab))
+            print(json.dumps(exp_res, ensure_ascii=False, indent=2))
+            return 0
+        if args.benchmark_mutations:
+            bm_res = run_tapeout_mutation_benchmark(proj_p)
+            print(json.dumps(bm_res, ensure_ascii=False, indent=2))
+            return 0 if bm_res["ok"] else 1
+        tp_res = run_tapeout_signoff_file(
+            proj_p,
+            gerber_path=Path(args.gerber) if args.gerber else None,
+            bom_path=Path(args.bom) if args.bom else None,
+            cpl_path=Path(args.cpl) if args.cpl else None,
+            variant_name=args.variant,
+            self_test_golden=args.self_test,
+            require_full_fab=args.require_full_fab,
+        )
+        print(json.dumps(tp_res, ensure_ascii=False, indent=2))
+        return int(tp_res["exit_code"])
+
+    if args.cmd == "lens":
+        refs_list = [r.strip() for r in args.refs.split(",") if r.strip()] if args.refs else None
+        ln_res = run_lens_file(
+            Path(args.path),
+            Path(args.out),
+            pcb_title=args.pcb_title,
+            focus_group=args.focus_group,
+            refs=refs_list,
+            margin_mil=args.margin,
+        )
+        print(json.dumps(ln_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "mcp":

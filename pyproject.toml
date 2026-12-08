@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "0.7.0"
-description = "AI-native EasyEDA Pro (.eprj3-first & offline .epro2) frontier EDA platform: JLCPCB SI/PI impedance & IPC-2152 solver, pin-rotation SA placer, Steiner 45-deg A* & Freerouting + diff length-tuning router, multi-ring silkscreen solver, fourth-order RF/3W/DFM/ground-stitch sign-off, MCU four-edge zero-crossing pin-swap, SPICE .cir, BOM optimizer, iBOM, 10-gate PCB auditor & 30-tool MCP."
+version = "0.8.0"
+description = "面向嘉立创EDA专业版 (.eprj3/.epro2) 的零依赖硬件编译与投板签核平台: 16套叠层SI/PI求解、约束驱动自动布局布线(DRC 100分)、四源Gerber物理反向签核(24变异体100%召回)、跨分割回流与显微接触表、PinMux安全零交叉换脚、双向固件引脚契约、高危ECO分级与33工具MCP (#嘉立创EDA AI生态热身赛)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

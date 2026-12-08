@@ -1,0 +1,41 @@
+{
+  "schema": "agent-eda-flow/board-plan/v1",
+  "stackup": "JLC04161H-7628",
+  "fabrication": {
+    "min_track_mil": 8,
+    "copper_clearance_mil": 10,
+    "edge_clearance_mil": 12,
+    "min_drill_mil": 12,
+    "min_hole_gap_mil": 12,
+    "min_annular_ring_mil": 5,
+    "source": {
+      "url": "https://www.jlc.com/portal/vtechnology.html",
+      "section": "PCB 工艺能力 · 线路、过孔/焊盘、板边",
+      "basis": "Sample design targets with margin for conventional four-layer FR-4; verify against the actual order."
+    }
+  },
+  "anchors": [
+    {"ref": "J1", "x": 145, "y": 230, "angle": 270},
+    {"ref": "J2", "x": 755, "y": 410, "angle": 90}
+  ],
+  "proximity": [
+    {
+      "moving": "C1.1", "reference": "J2.1", "max_distance_mil": 180,
+      "source": {
+        "url": "https://wiki.lceda.cn/zh-hans/contest/e-contests/basic-training/pcb-design.html",
+        "section": "2.3.2 PCB器件布局 · PCB模块化布局抓取",
+        "basis": "Group the output filter with its connector; 180 mil is this sample's pad-center budget."
+      }
+    }
+  ],
+  "nets": [
+    {
+      "name": "SENSE_OUT", "min_width_mil": 12, "priority": true, "layers": [1],
+      "source": {
+        "url": "https://www.altium.com/documentation/altium-designer/pcb/routing",
+        "section": "Configure the Design Rules · scoped width constraint",
+        "basis": "Route the output group first on top copper with the sample's 12 mil width floor."
+      }
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema": "agent-eda-flow/board-plan/v1",
+  "stackup": "JLC-2L-1.6MM",
+  "fabrication": {
+    "min_track_mil": 8,
+    "copper_clearance_mil": 10,
+    "edge_clearance_mil": 12,
+    "min_drill_mil": 12,
+    "min_hole_gap_mil": 12,
+    "min_annular_ring_mil": 5,
+    "source": {
+      "url": "https://www.jlc.com/portal/vtechnology.html",
+      "section": "PCB 工艺能力 · 线路、过孔/焊盘、板边",
+      "basis": "Sample project settings with margin for two-layer FR-4; verify against the actual order."
+    }
+  },
+  "anchors": [{"ref": "J1", "x": 155, "y": 470, "angle": 90}],
+  "proximity": [
+    {
+      "moving": "C2.1", "reference": "U1.5", "max_distance_mil": 160,
+      "source": {
+        "url": "https://www.ti.com/lit/ds/symlink/ne555.pdf",
+        "section": "SLFS022K, Table 4-1 · CONT pin",
+        "basis": "The datasheet identifies CONT as the bypass-capacitor connection. Proximity and the 160 mil budget are sample design decisions."
+      }
+    }
+  ],
+  "nets": [
+    {
+      "name": "CTRL_CAP", "min_width_mil": 10, "priority": true,
+      "source": {
+        "url": "https://www.altium.com/documentation/altium-designer/pcb/routing",
+        "section": "Configure the Design Rules · scoped width constraint",
+        "basis": "10 mil is the sample board's design floor for the priority control net."
+      }
+    }
+  ]
+}

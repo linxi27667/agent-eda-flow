@@ -1,3 +1,3 @@
-"""agent-eda-flow: AI-native EasyEDA Pro `.eprj3`-first schematic, SI/PI field solver, pin-rotation SA placer, Steiner/diff PCB router, SPICE generator, fourth-order sign-off, MCU four-edge pin-swap & 30-tool MCP."""
+"""agent-eda-flow: AI-native EasyEDA Pro `.eprj3`-first schematic, 16-stackup SI/PI solver, pin-rotation SA placer, Steiner/diff PCB router, 6-gate fourth-order & 4-source tapeout sign-off, PinMux-safe MCU pin-swap, visual microscope lens, bidirectional firmware contract & 33-tool MCP."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"

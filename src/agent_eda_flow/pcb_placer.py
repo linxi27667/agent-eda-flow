@@ -25,6 +25,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .board_plan import BoardPlan, find_pad, split_pad
 from .eprj3_parser import ParsedPcb, PcbComponent, load_project_docs, parse_pcb_from_docs
 from .pcb_audit import HV_NET_RE
 from .pcb_writer import PcbPatch, PlacementUpdate, RegionSpec, write_pcb_patch
@@ -288,6 +289,7 @@ def auto_place_pcb(
     seed: int = 42,
     iterations: int = 1400,
     auto_resize_board: bool = False,
+    board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     """Compute zero-overlap, pin-rotation-untangled, inline-TVS & satellite-bound PCB placement."""
     rng = random.Random(seed)
@@ -299,7 +301,7 @@ def auto_place_pcb(
     total_part_area = sum(_comp_size(c)[0] * _comp_size(c)[1] for c in comps.values())
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
     resized_dims: tuple[float, float] | None = None
-    if auto_resize_board or cur_bw < 300.0 or cur_bh < 300.0 or (cur_bw * cur_bh < total_part_area * 1.65):
+    if board_plan is None and (auto_resize_board or cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * 1.65):
         target_area = max(total_part_area * 2.6, 1_200_000.0)
         bw = _snap5(math.sqrt(target_area * 1.35))
         bh = _snap5(target_area / bw)
@@ -355,9 +357,19 @@ def auto_place_pcb(
     conn_set = {d for d in comps if d.upper().startswith(("CN", "J", "USB", "RJ", "SIM")) and not d.upper().startswith("JP")}
     ic_set = {d for d, c in comps.items() if d.upper().startswith("U") or len(c.pads) >= 6}
     master_set = conn_set | ic_set | {d for d in comps if d.upper().startswith(("RLY", "K", "SW"))}
+    anchored = {a.ref: (a.x, a.y, a.angle, comps[a.ref].layer_id) for a in board_plan.anchors} if board_plan else {}
+    proximity = []
+    if board_plan is not None:
+        for rule in board_plan.proximity:
+            a, b = split_pad(rule.moving)[0], split_pad(rule.reference)[0]
+            proximity.append((a, b, find_pad(pcb, rule.moving), find_pad(pcb, rule.reference), rule.max_distance_mil))
+            master_set.update((a, b))
 
     for d in sorted(comps):
         ud = d.upper()
+        if d in anchored:
+            masters.append(d)
+            continue
         if ud.startswith("MARK"):
             fiducials.append(d)
             continue
@@ -407,7 +419,7 @@ def auto_place_pcb(
         else:
             masters.append(d)
 
-    pos: dict[str, tuple[float, float, float, int]] = {}
+    pos: dict[str, tuple[float, float, float, int]] = dict(anchored)
 
     corner_pts = [
         (bx1 + 120.0, by1 + 120.0),
@@ -474,8 +486,17 @@ def auto_place_pcb(
 
     _sync_dependents(pos)
 
+    def pad_position(ref: str, pad_x: float, pad_y: float, pmap: dict[str, tuple[float, float, float, int]]) -> tuple[float, float]:
+        comp = comps[ref]
+        x, y, angle, _layer = pmap[ref]
+        dx, dy = _rotated_pad_offset(pad_x - comp.x, pad_y - comp.y, comp.angle, angle)
+        return x + dx, y + dy
+
     def _energy(pmap: dict[str, tuple[float, float, float, int]]) -> float:
         cost = _compute_hpwl(pmap)
+        for a, b, a_pad, b_pad, maximum in proximity:
+            distance = math.dist(pad_position(a, a_pad.x, a_pad.y, pmap), pad_position(b, b_pad.x, b_pad.y, pmap))
+            cost += 4.0 * distance + 12.0 * max(0.0, distance - maximum) ** 2
         m_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
         for d in masters:
             x, y, ang, _l = pmap[d]
@@ -552,16 +573,16 @@ def auto_place_pcb(
                     if ox < oy:
                         shift = ox / 2.0 + 5.0
                         s = 1.0 if dx >= 0 else -1.0
-                        if d1 not in connectors:
+                        if d1 not in connectors and d1 not in anchored:
                             x1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, x1 - s * shift)))
-                        if d2 not in connectors:
+                        if d2 not in connectors and d2 not in anchored:
                             x2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, x2 + s * shift)))
                     else:
                         shift = oy / 2.0 + 5.0
                         s = 1.0 if dy >= 0 else -1.0
-                        if d1 not in connectors:
+                        if d1 not in connectors and d1 not in anchored:
                             y1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, y1 - s * shift)))
-                        if d2 not in connectors:
+                        if d2 not in connectors and d2 not in anchored:
                             y2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, y2 + s * shift)))
                     pos[d1] = (x1, y1, a1, l1)
                     pos[d2] = (x2, y2, a2, l2)
@@ -572,13 +593,13 @@ def auto_place_pcb(
     # 6. Post-Legalization 180-deg Polarity Flip Sweep (zero bbox change -> preserves 0-overlap while uncrossing pins!)
     rotations_optimized = 0
     for d in all_movable:
-        if d in connectors:
+        if d in connectors or d in anchored:
             continue
         x0, y0, a0, l0 = pos[d]
-        base_hpwl = _compute_hpwl(pos)
+        base_hpwl = _energy(pos) if proximity else _compute_hpwl(pos)
         flipped_a = (a0 + 180.0) % 360.0
         pos[d] = (x0, y0, flipped_a, l0)
-        if _compute_hpwl(pos) < base_hpwl - 2.0:
+        if (_energy(pos) if proximity else _compute_hpwl(pos)) < base_hpwl - 2.0:
             rotations_optimized += 1
         else:
             pos[d] = (x0, y0, a0, l0)
@@ -626,10 +647,11 @@ def run_pcb_place_file(
     pcb_title: str | None = None,
     seed: int = 42,
     auto_resize_board: bool = False,
+    board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    plan = auto_place_pcb(pcb, seed=seed, auto_resize_board=auto_resize_board)
+    plan = auto_place_pcb(pcb, seed=seed, auto_resize_board=auto_resize_board, board_plan=board_plan)
     patch = PcbPatch(
         placements=plan["placements"],
         clear_existing_tracks=True,

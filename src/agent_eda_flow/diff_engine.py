@@ -1,21 +1,23 @@
-"""Hardware Git PR Revision Diff & Red/Green Visual PCB Overlay Engine (`agent-eda diff`).
+"""Hardware Git PR Revision Diff, High-Risk ECO Triage & Anchor Lock Verifier (`v0.8.0`).
 
-Inspired by `INTI-CMNB/KiBot` & `yaqwsx/KiKit` revision diffing, purpose-built for EasyEDA Pro
-(`.eprj3` folders and `.epro2` archives):
+Purpose-built for EasyEDA Pro (`.eprj3` folders and `.epro2` archives):
   1. Netlist & BOM Diff: added/removed components, changed Value/MPN/LCSC/Footprint, and pin-net rewires;
-  2. Physical PCB Diff: moved/rotated components (`>= 5 mil` or `>= 1 deg`), added/removed copper tracks,
-     and added/removed vias;
-  3. Red/Green Visual Overlay SVG: unchanged copper in muted slate (`#334155`), removed copper/vias in
-     bright red (`#EF4444`), added copper/vias in bright green (`#10B981`), and moved components in amber (`#FACC15`).
+  2. Physical PCB Diff: moved/rotated components (`>= 5 mil` or `>= 1 deg`), added/removed copper tracks & vias;
+  3. High-Risk Semantic ECO Triage (`risk_level: CLEAN | LOW | MEDIUM | HIGH`):
+     Flags `DECOUPLING_CAP_REMOVED`, `POWER_NET_DISCONNECTED`, `PROTECTION_PART_REMOVED`,
+     `STACKUP_OR_OUTLINE_CHANGED`, and `LOCKED_ANCHOR_MOVED` (0-drift proof against `board-plan` anchors);
+  4. Red/Green Visual Overlay SVG & optional Markdown `ECO.md` engineering change order sheet.
 """
 
 from __future__ import annotations
 
 import html
 import math
+import re
 from pathlib import Path
 from typing import Any
 
+from .board_plan import load_board_plan
 from .eprj3_parser import (
     ParsedPcb,
     PcbTrack,
@@ -23,6 +25,12 @@ from .eprj3_parser import (
     extract_enet_from_project,
     load_project_docs,
     parse_pcb_from_docs,
+)
+from .physics_solver import GND_NETS, PROTECTION_MPN_RE
+
+POWER_RAIL_RE = re.compile(
+    r"^(GND|AGND|PGND|DGND|VSSA|VDDA.*|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|3V3|5V|12V|24V|1V8)$",
+    re.IGNORECASE,
 )
 
 
@@ -119,7 +127,6 @@ def render_pcb_diff_svg(
             f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#0E1B18" stroke="#475569" stroke-width="2"/>'
         )
 
-    # 1. Unchanged tracks in muted slate
     for t in unchanged_tracks:
         sw = max(0.7, min(3.5, t.width * scale))
         svg.append(
@@ -127,7 +134,6 @@ def render_pcb_diff_svg(
             f'stroke="#334155" stroke-width="{sw:.1f}" stroke-linecap="round" stroke-opacity="0.55"/>'
         )
 
-    # 2. Removed tracks in bright Red (#EF4444)
     for t in removed_tracks:
         sw = max(1.4, min(5.0, t.width * scale))
         svg.append(
@@ -135,7 +141,6 @@ def render_pcb_diff_svg(
             f'stroke="#EF4444" stroke-width="{sw:.1f}" stroke-linecap="round" stroke-opacity="0.88"/>'
         )
 
-    # 3. Added tracks in bright Green (#10B981)
     for t in added_tracks:
         sw = max(1.4, min(5.0, t.width * scale))
         svg.append(
@@ -143,7 +148,6 @@ def render_pcb_diff_svg(
             f'stroke="#10B981" stroke-width="{sw:.1f}" stroke-linecap="round" stroke-opacity="0.92"/>'
         )
 
-    # 4. Removed / Added vias
     for v in removed_vias:
         vr = max(2.2, (v.via_d / 2.0) * scale)
         svg.append(f'<circle cx="{tx(v.x):.1f}" cy="{ty(v.y):.1f}" r="{vr:.1f}" fill="none" stroke="#EF4444" stroke-width="1.8"/>')
@@ -151,7 +155,6 @@ def render_pcb_diff_svg(
         vr = max(2.2, (v.via_d / 2.0) * scale)
         svg.append(f'<circle cx="{tx(v.x):.1f}" cy="{ty(v.y):.1f}" r="{vr:.1f}" fill="#10B981" fill-opacity="0.9"/>')
 
-    # 5. Component boxes (Removed=Red dashed, Added=Green, Moved=Amber, Unchanged=subtle)
     for des, comp in old_pcb.components.items():
         if des in removed_refs:
             cx1, cy1, cx2, cy2 = comp.bbox
@@ -190,8 +193,59 @@ def render_pcb_diff_svg(
     return "\n".join(svg)
 
 
-def diff_projects(old_path: Path, new_path: Path, svg_out: Path | None = None) -> dict[str, Any]:
-    """Compare two `.eprj3` or `.epro2` hardware snapshots (netlist + BOM + PCB layout/routing)."""
+def render_eco_markdown(diff_report: dict[str, Any]) -> str:
+    """Render a deterministic Engineering Change Order (`ECO.md`) summary with risk triage & constraint proof."""
+    nd = diff_report["netlist_diff"]
+    pd = diff_report.get("pcb_diff") or {}
+    rk = diff_report["risk_assessment"]
+    lines = [
+        "# 硬件改版工程变更单 (ECO Report)",
+        "",
+        f"- **基准旧版**: `{diff_report['old_path']}`",
+        f"- **待审新版**: `{diff_report['new_path']}`",
+        f"- **综合风险等级**: **`{rk['risk_level']}`**（高危告警 `{rk['high_risk_count']}` 条，锚点锁定违例 `{rk['anchor_lock_violations']}` 条）",
+        "",
+        "## 一、高风险语义变更与约束锁核验",
+        "",
+    ]
+    if not rk["alerts"]:
+        lines.append("- 无高风险语义告警（未检出去耦电容删除、电源断网、叠层/板框异动或锚点偏移）。")
+    else:
+        for al in rk["alerts"]:
+            lines.append(f"- **[{al['severity'].upper()}] `{al['code']}`** (`{al['target']}`): {al['msg']}")
+
+    lines.extend(
+        [
+            "",
+            "## 二、网表与 BOM 变更摘要",
+            "",
+            f"- 新增器件 ({len(nd['added_components'])}): `{nd['added_components']}`",
+            f"- 删除器件 ({len(nd['removed_components'])}): `{nd['removed_components']}`",
+            f"- 属性变更 ({nd['property_changes_count']}): "
+            + (", ".join(f"`{c['designator']}` {c['changes']}" for c in nd["property_changes"][:15]) or "无"),
+            f"- 引脚改接 ({nd['pin_net_changes_count']}): "
+            + (", ".join(f"`{c['designator']}.{c['pin']}` ({c['old_net']} -> {c['new_net']})" for c in nd["pin_net_changes"][:15]) or "无"),
+            "",
+            "## 三、物理 PCB 布局布线变更",
+            "",
+            f"- 位移/旋转器件数: `{pd.get('moved_components_count', 0)}`",
+            f"- 走线增删: `+{pd.get('added_tracks_count', 0)} / -{pd.get('removed_tracks_count', 0)}`（未变 `{pd.get('unchanged_tracks_count', 0)}`）",
+            f"- 过孔增删: `+{pd.get('added_vias_count', 0)} / -{pd.get('removed_vias_count', 0)}`",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def diff_projects(
+    old_path: Path,
+    new_path: Path,
+    svg_out: Path | None = None,
+    *,
+    board_plan_path: Path | None = None,
+    eco_md_out: Path | None = None,
+) -> dict[str, Any]:
+    """Compare two `.eprj3` or `.epro2` snapshots with Red/Green SVG, high-risk ECO triage & anchor-lock proof."""
     old_enet = extract_enet_from_project(old_path)
     new_enet = extract_enet_from_project(new_path)
     old_by_des = _index_enet_by_des(old_enet)
@@ -204,6 +258,33 @@ def diff_projects(old_path: Path, new_path: Path, svg_out: Path | None = None) -
 
     changed_props: list[dict[str, Any]] = []
     pin_net_changes: list[dict[str, Any]] = []
+    alerts: list[dict[str, str]] = []
+
+    def add_alert(code: str, severity: str, target: str, msg: str) -> None:
+        alerts.append({"code": code, "severity": severity, "target": target, "msg": msg})
+
+    # Triage removed components (decoupling caps & surge/ESD protection parts)
+    for rdes in removed_parts:
+        oinfo = old_by_des[rdes]
+        p_nets = list(oinfo["pins"].values())
+        if re.match(r"^C\d+$", rdes.upper()) and len(p_nets) == 2:
+            has_gnd = any(n.upper() in GND_NETS for n in p_nets)
+            has_pwr = any(POWER_RAIL_RE.match(n) and n.upper() not in GND_NETS for n in p_nets)
+            if has_gnd and has_pwr:
+                add_alert(
+                    "DECOUPLING_CAP_REMOVED",
+                    "high",
+                    rdes,
+                    f"Power-rail decoupling capacitor '{rdes}' ({oinfo['value']}) across {p_nets} was removed.",
+                )
+        if PROTECTION_MPN_RE.search(oinfo["mpn"]) or PROTECTION_MPN_RE.search(oinfo["value"]) or rdes.upper().startswith(("F", "TVS")):
+            add_alert(
+                "PROTECTION_PART_REMOVED",
+                "high",
+                rdes,
+                f"Protection/safety device '{rdes}' ({oinfo['mpn'] or oinfo['value']}) was removed.",
+            )
+
     for des in sorted(old_set & new_set):
         o = old_by_des[des]
         n = new_by_des[des]
@@ -213,14 +294,29 @@ def diff_projects(old_path: Path, new_path: Path, svg_out: Path | None = None) -
                 prop_diffs[k] = [o[k], n[k]]
         if prop_diffs:
             changed_props.append({"designator": des, "changes": prop_diffs})
+            if "mpn" in prop_diffs or "footprint" in prop_diffs:
+                add_alert(
+                    "PART_MPN_OR_FOOTPRINT_CHANGED",
+                    "medium",
+                    des,
+                    f"Component '{des}' changed MPN/Footprint: {prop_diffs}.",
+                )
         all_pins = sorted(set(o["pins"]) | set(n["pins"]))
         for pno in all_pins:
             op = o["pins"].get(pno, "")
             np = n["pins"].get(pno, "")
             if op != np:
                 pin_net_changes.append({"designator": des, "pin": pno, "old_net": op, "new_net": np})
+                if op and POWER_RAIL_RE.match(op) and (not np or not POWER_RAIL_RE.match(np)):
+                    add_alert(
+                        "POWER_NET_DISCONNECTED",
+                        "high",
+                        f"{des}.{pno}",
+                        f"Power/ground pin '{des}.{pno}' disconnected from '{op}' (now '{np or 'UNCONNECTED'}').",
+                    )
 
     pcb_diff: dict[str, Any] | None = None
+    anchor_violations = 0
     old_docs = load_project_docs(old_path)
     new_docs = load_project_docs(new_path)
     has_old_pcb = any(d.doc_type == "PCB" for d in old_docs)
@@ -229,6 +325,46 @@ def diff_projects(old_path: Path, new_path: Path, svg_out: Path | None = None) -
     if has_old_pcb and has_new_pcb:
         old_pcb = parse_pcb_from_docs(old_docs)
         new_pcb = parse_pcb_from_docs(new_docs)
+
+        old_cu = sorted(set(old_pcb.layers) & {1, 2, *range(15, 45)})
+        new_cu = sorted(set(new_pcb.layers) & {1, 2, *range(15, 45)})
+        if old_cu != new_cu:
+            add_alert(
+                "STACKUP_COPPER_LAYERS_CHANGED",
+                "high",
+                "PCB_STACKUP",
+                f"Copper layer stack changed from {old_cu} to {new_cu} (requires re-verifying impedance & fab rules).",
+            )
+        ow = old_pcb.board_bbox[2] - old_pcb.board_bbox[0]
+        oh = old_pcb.board_bbox[3] - old_pcb.board_bbox[1]
+        nw = new_pcb.board_bbox[2] - new_pcb.board_bbox[0]
+        nh = new_pcb.board_bbox[3] - new_pcb.board_bbox[1]
+        if abs(nw - ow) >= 5.0 or abs(nh - oh) >= 5.0:
+            add_alert(
+                "BOARD_OUTLINE_CHANGED",
+                "high",
+                "BOARD_OUTLINE",
+                f"Board outline dimensions changed from {ow:.1f}x{oh:.1f} mil to {nw:.1f}x{nh:.1f} mil.",
+            )
+
+        if board_plan_path is not None:
+            plan = load_board_plan(board_plan_path)
+            for anc in plan.anchors:
+                nc = new_pcb.components.get(anc.ref)
+                if nc is None:
+                    anchor_violations += 1
+                    add_alert("LOCKED_ANCHOR_MISSING", "high", anc.ref, f"Locked board-plan anchor '{anc.ref}' is missing in new PCB.")
+                else:
+                    drift = math.hypot(nc.x - anc.x, nc.y - anc.y)
+                    adiff = abs((nc.angle - anc.angle + 180.0) % 360.0 - 180.0)
+                    if drift > 0.15 or adiff > 0.15:
+                        anchor_violations += 1
+                        add_alert(
+                            "LOCKED_ANCHOR_MOVED",
+                            "high",
+                            anc.ref,
+                            f"Locked anchor '{anc.ref}' drifted by {drift:.2f} mil / {adiff:.1f} deg from locked pose ({anc.x}, {anc.y}, {anc.angle}°).",
+                        )
 
         moved_components: list[dict[str, Any]] = []
         moved_refs: set[str] = set()
@@ -308,9 +444,27 @@ def diff_projects(old_path: Path, new_path: Path, svg_out: Path | None = None) -
             svg_out.write_text(svg_text, encoding="utf-8")
             pcb_diff["diff_svg"] = str(svg_out.resolve())
 
-    return {
+    high_cnt = sum(1 for a in alerts if a["severity"] == "high")
+    med_cnt = sum(1 for a in alerts if a["severity"] == "medium")
+    if high_cnt > 0:
+        risk_level = "HIGH"
+    elif med_cnt > 0 or len(pin_net_changes) > 0:
+        risk_level = "MEDIUM"
+    elif added_parts or removed_parts or changed_props:
+        risk_level = "LOW"
+    else:
+        risk_level = "CLEAN"
+
+    result: dict[str, Any] = {
         "old_path": str(old_path),
         "new_path": str(new_path),
+        "risk_assessment": {
+            "risk_level": risk_level,
+            "high_risk_count": high_cnt,
+            "medium_risk_count": med_cnt,
+            "anchor_lock_violations": anchor_violations,
+            "alerts": alerts,
+        },
         "netlist_diff": {
             "added_components": added_parts,
             "removed_components": removed_parts,
@@ -321,3 +475,10 @@ def diff_projects(old_path: Path, new_path: Path, svg_out: Path | None = None) -
         },
         "pcb_diff": pcb_diff,
     }
+
+    if eco_md_out is not None:
+        eco_md_out.parent.mkdir(parents=True, exist_ok=True)
+        eco_md_out.write_text(render_eco_markdown(result), encoding="utf-8")
+        result["eco_markdown"] = str(eco_md_out.resolve())
+
+    return result

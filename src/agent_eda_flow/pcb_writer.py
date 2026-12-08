@@ -98,6 +98,7 @@ class PcbPatch:
     regions: list[RegionSpec] = field(default_factory=list)
     pours: list[PourSpec] = field(default_factory=list)
     board_size_mil: tuple[float, float] | None = None
+    component_metadata_parents: dict[str, str] = field(default_factory=dict)
 
 
 def _polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
@@ -217,6 +218,31 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 pass
 
     des_to_comp_key = {des: cid for cid, des in comp_to_des.items()}
+
+    if patch.component_metadata_parents:
+        metadata_keys = {"Supplier Part", "Manufacturer Part", "Value"}
+        attrs = {
+            (str(body.get("parentId")), body.get("key")): body
+            for _ticket, kind, _id, body in rec_by_id.values()
+            if kind == "ATTR" and body is not None and body.get("key") in metadata_keys
+        }
+        for key in ordered_ids:
+            item = rec_by_id.get(key)
+            if not item:
+                continue
+            _ticket, kind, _id, body = item
+            if kind != "ATTR" or body is None or body.get("key") not in metadata_keys:
+                continue
+            if parent := patch.component_metadata_parents.get(str(body.get("parentId"))):
+                existing = attrs.get((parent, body["key"]))
+                if existing is not None and existing.get("value") not in (None, "", body.get("value")):
+                    raise ValueError(f"Native synchronization changed {body['key']} for {comp_to_des.get(parent, parent)}")
+                if existing is None:
+                    body["parentId"] = parent
+                    attrs[parent, body["key"]] = body
+                else:
+                    existing["value"] = body.get("value")
+                    rec_by_id.pop(key)
 
     # Optional board outline resize (`board_size_mil`)
     if patch.board_size_mil is not None:

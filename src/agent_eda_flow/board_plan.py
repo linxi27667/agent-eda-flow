@@ -1,0 +1,389 @@
+"""Source-backed requirements for an offline board layout run. PCB API units are mil."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass
+from itertools import combinations
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from .eprj3_parser import ParsedPcb, PcbPad
+from .si_pi_engine import JLCPCB_STACKUPS
+
+
+@dataclass(frozen=True)
+class Source:
+    url: str
+    section: str
+    basis: str
+
+
+@dataclass(frozen=True)
+class Fabrication:
+    min_track_mil: float
+    copper_clearance_mil: float
+    edge_clearance_mil: float
+    min_drill_mil: float
+    min_hole_gap_mil: float
+    min_annular_ring_mil: float
+    source: Source
+
+
+@dataclass(frozen=True)
+class Anchor:
+    ref: str
+    x: float
+    y: float
+    angle: float
+
+
+@dataclass(frozen=True)
+class Proximity:
+    moving: str
+    reference: str
+    max_distance_mil: float
+    source: Source
+
+
+@dataclass(frozen=True)
+class NetRule:
+    name: str
+    min_width_mil: float
+    priority: bool
+    layers: tuple[int, ...]
+    source: Source
+
+
+@dataclass(frozen=True)
+class BoardPlan:
+    stackup: str
+    fabrication: Fabrication
+    anchors: tuple[Anchor, ...]
+    proximity: tuple[Proximity, ...]
+    nets: tuple[NetRule, ...]
+
+    def validate_board(self, pcb: ParsedPcb) -> None:
+        copper = set(pcb.layers) & {1, 2, *range(15, 45)}
+        expected = {1, 2} if JLCPCB_STACKUPS[self.stackup].layers == 2 else {1, 2, 15, 16}
+        if copper != expected:
+            raise ValueError(
+                f"Stackup {self.stackup} expects copper layers {sorted(expected)}; found {sorted(copper)}"
+            )
+        x1, y1, x2, y2 = pcb.board_bbox
+        outline = {(x1, y1), (x2, y1), (x2, y2), (x1, y2)}
+        if set(pcb.board_outline) != outline or pcb.cutouts or min(x2 - x1, y2 - y1) < 100:
+            raise ValueError(
+                "Board-plan layout requires an existing rectangular outline without cutouts, at least 100 mil per side"
+            )
+        if pcb.tracks or pcb.vias or pcb.pours or pcb.regions:
+            raise ValueError(
+                "Board-plan layout requires a clean placement seed without copper or keepouts"
+            )
+        if not pcb.components or any(not c.pads for c in pcb.components.values()):
+            raise ValueError(
+                "Board-plan layout requires placed or imported components with readable pad geometry"
+            )
+        if any(comp.layer_id != 1 for comp in pcb.components.values()):
+            raise ValueError("Board-plan offline verification supports top-side assembly only")
+        pads_by_net: dict[str, list[PcbPad]] = {}
+        for component in pcb.components.values():
+            for pad in component.pads:
+                pads_by_net.setdefault(pad.net, []).append(pad)
+        for rule in self.nets:
+            pads = pads_by_net.get(rule.name, [])
+            if len(pads) < 2 or any(p.layer_id not in {12, *rule.layers} for p in pads):
+                raise ValueError(
+                    f"nets: {rule.name!r} needs at least two pads compatible with layers {list(rule.layers)}"
+                )
+        for anchor in self.anchors:
+            if anchor.ref not in pcb.components or not (x1 < anchor.x < x2 and y1 < anchor.y < y2):
+                raise ValueError(
+                    f"anchors: {anchor.ref!r} must be a PCB component with coordinates inside the board"
+                )
+        for rule in self.proximity:
+            moving_ref, reference_ref = split_pad(rule.moving)[0], split_pad(rule.reference)[0]
+            moving = find_pad(pcb, rule.moving)
+            reference = find_pad(pcb, rule.reference)
+            if moving_ref == reference_ref or not moving.net or moving.net != reference.net:
+                raise ValueError(
+                    f"proximity: {rule.moving} and {rule.reference} must be distinct components on the same connected net"
+                )
+            if moving.layer_id != reference.layer_id and 12 not in {
+                moving.layer_id,
+                reference.layer_id,
+            }:
+                raise ValueError(
+                    f"proximity: {rule.moving} and {rule.reference} must use a shared copper layer"
+                )
+
+
+def _fields(
+    value: Any, required: set[str], name: str, *, optional: set[str] | None = None
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    missing = required - value.keys()
+    unknown = value.keys() - required - (optional or set())
+    if missing or unknown:
+        raise ValueError(f"{name}: missing {sorted(missing)}, unknown {sorted(unknown)}")
+    return value
+
+
+def _text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+    return value.strip()
+
+
+def _number(value: Any, name: str, *, positive: bool = True) -> float:
+    if type(value) not in {int, float} or not math.isfinite(value) or (positive and value <= 0):
+        qualifier = "positive finite" if positive else "finite"
+        raise ValueError(f"{name} must be a {qualifier} number")
+    return float(value)
+
+
+def _items(value: Any, name: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be an array")
+    return value
+
+
+def _source(value: Any) -> Source:
+    fields = _fields(value, {"url", "section", "basis"}, "source")
+    url = _text(fields["url"], "source.url")
+    parsed_url = urlsplit(url)
+    if parsed_url.scheme not in {"https", "http"} or not parsed_url.hostname:
+        raise ValueError("source.url must be an absolute HTTP(S) URL")
+    return Source(
+        url, _text(fields["section"], "source.section"), _text(fields["basis"], "source.basis")
+    )
+
+
+def load_board_plan(path: Path) -> BoardPlan:
+    data = _fields(
+        json.loads(path.read_text(encoding="utf-8-sig")),
+        {"schema", "stackup", "fabrication"},
+        "board plan",
+        optional={"anchors", "proximity", "nets"},
+    )
+    if data["schema"] != "agent-eda-flow/board-plan/v1":
+        raise ValueError("Unsupported board plan schema; expected agent-eda-flow/board-plan/v1")
+    stackup = _text(data["stackup"], "stackup")
+    if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers not in {2, 4}:
+        raise ValueError(f"Unsupported two/four-layer stackup: {stackup}")
+
+    fab_limits = (
+        "min_track_mil",
+        "copper_clearance_mil",
+        "edge_clearance_mil",
+        "min_drill_mil",
+        "min_hole_gap_mil",
+        "min_annular_ring_mil",
+    )
+    fab = _fields(data["fabrication"], {*fab_limits, "source"}, "fabrication")
+    fabrication = Fabrication(
+        **{name: _number(fab[name], name) for name in fab_limits}, source=_source(fab["source"])
+    )
+    anchors = []
+    for value in _items(data.get("anchors", []), "anchors"):
+        item = _fields(value, {"ref", "x", "y", "angle"}, "anchor")
+        angle = _number(item["angle"], "anchor.angle", positive=False)
+        if angle not in {0, 90, 180, 270}:
+            raise ValueError("anchor.angle must be 0, 90, 180 or 270 degrees")
+        anchors.append(
+            Anchor(
+                _text(item["ref"], "anchor.ref"),
+                _number(item["x"], "anchor.x", positive=False),
+                _number(item["y"], "anchor.y", positive=False),
+                angle,
+            )
+        )
+
+    proximity = []
+    for value in _items(data.get("proximity", []), "proximity"):
+        item = _fields(value, {"moving", "reference", "max_distance_mil", "source"}, "proximity")
+        proximity.append(
+            Proximity(
+                _text(item["moving"], "proximity.moving"),
+                _text(item["reference"], "proximity.reference"),
+                _number(item["max_distance_mil"], "proximity.max_distance_mil"),
+                _source(item["source"]),
+            )
+        )
+
+    nets = []
+    for value in _items(data.get("nets", []), "nets"):
+        item = _fields(
+            value, {"name", "min_width_mil", "priority", "source"}, "net", optional={"layers"}
+        )
+        if type(item["priority"]) is not bool:
+            raise ValueError("net.priority must be a boolean")
+        layers = _items(item.get("layers", [1, 2]), "net.layers")
+        if (
+            not layers
+            or any(type(layer) is not int or layer not in {1, 2} for layer in layers)
+            or len(set(layers)) != len(layers)
+        ):
+            raise ValueError("net.layers must select layer 1 (top), layer 2 (bottom), or both")
+        nets.append(
+            NetRule(
+                _text(item["name"], "net.name"),
+                _number(item["min_width_mil"], "net.min_width_mil"),
+                item["priority"],
+                tuple(layers),
+                _source(item["source"]),
+            )
+        )
+
+    for keys, name in [
+        ([a.ref for a in anchors], "anchors"),
+        ([n.name for n in nets], "nets"),
+        ([(r.moving, r.reference) for r in proximity], "proximity"),
+    ]:
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"{name} contains duplicate entries")
+    return BoardPlan(stackup, fabrication, tuple(anchors), tuple(proximity), tuple(nets))
+
+
+def split_pad(ref: str) -> tuple[str, str]:
+    designator, sep, pin = ref.rpartition(".")
+    if not sep or not designator or not pin:
+        raise ValueError(f"Invalid pad reference {ref!r}; use reference.pad (e.g. C1.2)")
+    return designator, pin
+
+
+def find_pad(pcb: ParsedPcb, ref: str) -> PcbPad:
+    designator, pin = split_pad(ref)
+    component = pcb.components.get(designator)
+    pads = [p for p in component.pads if p.num == pin] if component else []
+    if len(pads) != 1:
+        raise ValueError(f"Expected exactly one pad for {ref!r}; found {len(pads)}")
+    return pads[0]
+
+
+def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
+    """Report design intent and manufacturing dimensions from the persisted PCB."""
+    checks: list[dict[str, Any]] = []
+    fabrication = plan.fabrication
+
+    def limit(
+        rule: str, item: str, actual: float, minimum: float, source: Source, x: float, y: float
+    ) -> None:
+        if actual + 0.001 < minimum:
+            checks.append(
+                {
+                    "rule": rule,
+                    "item": item,
+                    "actual_mil": round(actual, 3),
+                    "min_mil": minimum,
+                    "at_mil": [x, y],
+                    "passed": False,
+                    "source": asdict(source),
+                }
+            )
+
+    by_net = {rule.name: rule for rule in plan.nets}
+    layers_by_net: dict[str, set[int]] = {}
+    tracks_by_net: dict[str, list[float]] = {}
+    for track in pcb.tracks:
+        tracks_by_net.setdefault(track.net, []).append(track.width)
+        layers_by_net.setdefault(track.net, set()).add(track.layer_id)
+        rule = by_net.get(track.net)
+        minimum = fabrication.min_track_mil
+        source = fabrication.source
+        if rule is not None and rule.min_width_mil > minimum:
+            minimum, source = rule.min_width_mil, rule.source
+        limit("track_width", track.net, track.width, minimum, source, track.x1, track.y1)
+    for rule in plan.nets:
+        widths = tracks_by_net.get(rule.name, [])
+        minimum = max(rule.min_width_mil, fabrication.min_track_mil)
+        actual_layers = layers_by_net.get(rule.name, set())
+        checks.append(
+            {
+                "rule": "net_width",
+                "item": rule.name,
+                "actual_mil": min(widths, default=None),
+                "min_mil": minimum,
+                "passed": bool(widths) and min(widths) + 0.001 >= minimum,
+                "source": asdict(
+                    rule.source if rule.min_width_mil >= minimum else fabrication.source
+                ),
+            }
+        )
+        checks.append(
+            {
+                "rule": "net_layers",
+                "item": rule.name,
+                "actual_layers": sorted(actual_layers),
+                "allowed_layers": sorted(rule.layers),
+                "passed": bool(actual_layers) and actual_layers <= set(rule.layers),
+                "source": asdict(rule.source),
+            }
+        )
+    holes = [(via.net, via.hole_d, via.via_d, via.x, via.y) for via in pcb.vias]
+    holes.extend(
+        (f"{c.designator}.{p.num}", p.hole_d, min(p.width, p.height), p.x, p.y)
+        for c in pcb.components.values()
+        for p in c.pads
+        if p.net and p.hole_d > 0
+    )
+    for item, drill, outer, x, y in holes:
+        limit("drill", item, drill, fabrication.min_drill_mil, fabrication.source, x, y)
+        limit(
+            "annular_ring",
+            item,
+            (outer - drill) / 2,
+            fabrication.min_annular_ring_mil,
+            fabrication.source,
+            x,
+            y,
+        )
+    for (a, da, _oa, ax, ay), (b, db, _ob, bx, by) in combinations(holes, 2):
+        gap = math.dist((ax, ay), (bx, by)) - (da + db) / 2
+        limit(
+            "hole_gap",
+            f"{a} / {b}",
+            gap,
+            fabrication.min_hole_gap_mil,
+            fabrication.source,
+            (ax + bx) / 2,
+            (ay + by) / 2,
+        )
+    for anchor in plan.anchors:
+        c = pcb.components[anchor.ref]
+        checks.append(
+            {
+                "rule": "anchor",
+                "item": anchor.ref,
+                "actual": [c.x, c.y, c.angle % 360],
+                "expected": [anchor.x, anchor.y, anchor.angle],
+                "passed": math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 0.001
+                and abs(c.angle % 360 - anchor.angle) <= 0.001,
+            }
+        )
+    for rule in plan.proximity:
+        a, b = find_pad(pcb, rule.moving), find_pad(pcb, rule.reference)
+        distance = math.dist((a.x, a.y), (b.x, b.y))
+        same_layer = a.layer_id == b.layer_id or 12 in {a.layer_id, b.layer_id}
+        checks.append(
+            {
+                "rule": "pad_proximity",
+                "item": [rule.moving, rule.reference],
+                "actual_mil": round(distance, 3),
+                "max_mil": rule.max_distance_mil,
+                "same_layer": same_layer,
+                "at_mil": [a.x, a.y],
+                "passed": same_layer and distance <= rule.max_distance_mil + 0.001,
+                "source": asdict(rule.source),
+            }
+        )
+    return {
+        "passed": all(check["passed"] for check in checks),
+        "checks": checks,
+        "track_count": len(pcb.tracks),
+        "drilled_copper_count": len(holes),
+        "fabrication": asdict(fabrication),
+    }

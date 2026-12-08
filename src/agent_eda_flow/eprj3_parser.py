@@ -97,6 +97,7 @@ class PcbPour:
     layer_id: int
     name: str
     bbox: tuple[float, float, float, float]
+    polygon: list[tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -322,10 +323,12 @@ def _build_symbol_pins(docs: list[RawDoc]) -> dict[str, dict[str, dict[str, Any]
             pnum = pa.get("Pin Number") or str(pbody.get("num") or "")
             pname = pa.get("Pin Name") or pnum
             if pnum:
+                raw_x = pbody.get("x") if pbody.get("x") is not None else pbody.get("dotX")
+                raw_y = pbody.get("y") if pbody.get("y") is not None else pbody.get("dotY")
                 by_num[pnum] = {
                     "name": pname,
-                    "x": float(pbody.get("dotX") or 0.0),
-                    "y": float(pbody.get("dotY") or 0.0),
+                    "x": float(raw_x or 0.0),
+                    "y": float(raw_y or 0.0),
                     "rotation": float(pbody.get("rotation") or 0.0),
                     "length": float(pbody.get("length") or 0.0),
                 }
@@ -520,6 +523,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     layer_id=int(body.get("layerId") or 1),
                     name=str(body.get("name") or rid),
                     bbox=points_bbox(pts),
+                    polygon=pts,
                 )
             )
         elif rtype == "POURED":

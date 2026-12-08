@@ -11,6 +11,7 @@
 
 ## Execution & Gate Rules
 
+- **PCB design and verification**: For new PCB layout, routing, or manufacturing-rule decisions, read [the board design workflow](skills/agent-eda-flow/references/pcb-design-workflow.md). Use a board plan to record the constraints and their sources before routing a clean seed.
 - **CLI & Official API First**: Prefer `agent-eda` CLI / MCP tools (`agent-eda mcp`), typed `easyeda` CLI commands, and the guarded Official Run API Gateway helpers in `legacy_bridge/`.
 - **Single-Writer Serialization**: Never run concurrent canvas mutations against the same EasyEDA project/document window; always pass explicit `--project <UUID> --doc <SHEET_UUID>`.
 - **Netlist Truth Over Visual DRC**: EasyEDA's native `DRC = 0` does not catch surge breakdown ordering (`40V SS34` vs `53.3V SMBJ33CA`), internal LDO shorting (`VCAP`, `VDDCR`, `PN532 DVDD`), floating OpAmp channels, or stealth differential shorts. Always run `uv run agent-eda audit --enet <file.enet> --spec <design-spec.md>` and require `passed == true`.

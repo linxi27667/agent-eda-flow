@@ -199,3 +199,53 @@ def optimize_bom_from_enet(enet: dict[str, Any], *, live_stock: bool = False) ->
         "stock_warnings": stock_warnings,
         "bom_lines": line_items,
     }
+
+
+def export_jlcpcb_cart_csv(
+    bom_result: dict[str, Any],
+    out_csv: Path,
+    *,
+    board_sets: int = 5,
+    apply_basic_swaps: bool = True,
+) -> dict[str, Any]:
+    """Export a merged LCSC/JLCPCB shopping-cart CSV (`LCSC Part Number,Quantity,Designators,Comment`)."""
+    import csv
+
+    sets = max(1, int(board_sets))
+    merged: dict[str, dict[str, Any]] = {}
+    skipped_unassigned: list[str] = []
+
+    for item in bom_result.get("bom_lines") or []:
+        lcsc = str(item.get("lcsc") or "").strip().upper()
+        alt = item.get("basic_alternative")
+        if apply_basic_swaps and isinstance(alt, dict) and alt.get("suggested_lcsc"):
+            lcsc = str(alt["suggested_lcsc"]).strip().upper()
+        if not lcsc.startswith("C"):
+            skipped_unassigned.extend(item.get("designators") or [])
+            continue
+        rec = merged.setdefault(
+            lcsc,
+            {
+                "lcsc": lcsc,
+                "order_qty": 0,
+                "designators": [],
+                "comment": str(item.get("value") or item.get("mpn") or ""),
+            },
+        )
+        rec["order_qty"] += int(item.get("qty") or 0) * sets
+        rec["designators"].extend(item.get("designators") or [])
+
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with out_csv.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["LCSC Part Number", "Quantity", "Designators", "Comment"])
+        for lcsc, row in sorted(merged.items()):
+            writer.writerow([lcsc, row["order_qty"], ",".join(sorted(row["designators"])), row["comment"]])
+
+    return {
+        "cart_csv": str(out_csv.resolve()),
+        "board_sets": sets,
+        "unique_order_skus": len(merged),
+        "total_order_pieces": sum(r["order_qty"] for r in merged.values()),
+        "skipped_without_lcsc": sorted(skipped_unassigned),
+    }

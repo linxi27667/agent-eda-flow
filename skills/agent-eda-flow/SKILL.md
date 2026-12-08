@@ -1,13 +1,15 @@
 ---
 name: agent-eda-flow
-description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源全栈硬件工程与四层板 EMC 自动化技能 (v0.5.0, 25 CLI / 27 MCP + 13 篇实战手册): 覆盖从零推导芯片外围与五表设计冻结、13 个国标 EMC 电路积木块、Bento 黑虚线框与四脚晶振规范、嘉立创 7628/3313 叠层阻抗与 IPC-2152 压降求解、引脚四向旋转 SA 自动布局与四边换脚、Steiner 45° A* / Freerouting 双引擎布线与 135° 差分等长、AN2867 L2_GND 法拉第屏蔽与 220VAC 铣槽隔离、10 门禁红圈 SVG 体检、立创 SMT 基础库省费、SPICE 仿真、iBOM 与 C11 固件交接。"
+description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源全栈硬件工程与四层板 EMC 自动化技能 (v0.8.0, 30 CLI / 33 MCP + 13 篇实战手册): 覆盖从零推导芯片外围与五表设计冻结、13 个国标 EMC 电路积木块、16 套嘉立创真实叠层阻抗与 IPC-2152 压降求解、引脚四向旋转 SA 自动布局与 PinMux 安全零交叉换脚、Steiner 45° A* / Freerouting 双引擎布线、六重量产签核（含跨分割回流 Gate S6）、制造包（Gerber+Drill+BOM+CPL）四源物理反向签核、局部视觉显微接触表与单页签核工作台、立创 SMT 基础库省费与下单 CSV、SPICE 仿真、高危改版 ECO Diff 与双向 C11 固件引脚契约。"
 ---
 
-# `agent-eda-flow` — 全栈硬件工程、四层板 EMC 布局布线与 10 门禁签核技能（`v0.5.0`）
+# `agent-eda-flow` — 全栈硬件工程、四层板 EMC 布局布线与物理投板签核技能（`v0.8.0`）
 
-本技能将 **`agent-eda` 确定性离线引擎（25 CLI 子命令 / 27 stdio MCP 工具，`<0.5s` 直读写 V4 `.eprj3` 与 `.epro2` 零 WebSocket 超时）** 与 **13 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，同时支持 **AI 智能体自主成板（`auto-layout` `100/100` DRC）** 与 **人类工程师在环审板修图（`review` 红圈 SVG + 固件交接）**。
+本技能将 **`agent-eda` 确定性离线引擎（30 CLI 子命令 / 33 stdio MCP 工具，`<0.5s` 直读写 V4 `.eprj3` 与 `.epro2` 零 WebSocket 超时）** 与 **13 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，同时支持 **AI 智能体自主成板（`auto-layout` `100/100` DRC）**、**人类工程师在环审板修图（`review --html` 单页工作台 + `lens` 显微接触表）** 与 **发厂前制造包四源物理反向签核（`tapeout-signoff`）**。
 
 ---
+
+从已核对的原理图独立布局布线时，先读 [Agent PCB 设计与复核流程](references/pcb-design-workflow.md)。核对工艺阈值或签核判据时，按问题查 [PCB 来源指南](references/pcb-design-sources.md)，在结论中记录适用条件和出处。
 
 ## 一、零猜参数 CLI / MCP 速抄区
 
@@ -18,20 +20,26 @@ uv run agent-eda detect
 # 1. 一键全自动闭环成板编译器（叠层SI阻抗 -> 引脚旋转SA布局+共线TVS -> Steiner/Freerouting布线+135°差分等长 -> 铺铜 -> 丝印 -> 100/100 DRC）
 uv run agent-eda auto-layout --path <EPRJ3_OR_EPRO2> --out <OUT_DIR> --stackup JLC04161H-7628 --svg <OUT_DIR>/audit.svg --ibom <OUT_DIR>/ibom.html
 
-# 2. 一键全栈硬件总审（<1s 单次解析：网表门禁 + Buck/LDO/ADC/ESD反向物理 + 立创省¥20/种换料费 + 10门禁红圈SVG + IPC-2152压降 + 离线iBOM）
-uv run agent-eda review --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle
+# 2. 一键全栈硬件总审（<1s 单次解析：网表门禁 + 四阶导通轨压传播物理验算 + 立创省¥20/种换料费 + 10门禁红圈SVG + 零CDN单页签核工作台）
+uv run agent-eda review --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle --html <OUT_DIR>/workbench.html --compact
 
-# 3. 嘉立创叠层阻抗精确反演（7628 vs 3313，对齐 Polar Si9000 ±0.2 mil）+ IPC-2152 实布电源轨压降审计
+# 2b. 发厂制造包四源物理反向签核（原理图 <-> PCB <-> RS-274X 光绘铜岛+钻孔 <-> 变体/BOM/UTF-16LE CPL）+ 局部显微接触表
+uv run agent-eda tapeout-signoff --path <EPRJ3_OR_EPRO2> --fab-dir <GERBER_BOM_CPL_DIR> --require-full-fab
+uv run agent-eda lens --path <EPRJ3_OR_EPRO2> --focus active_ics --out <OUT_DIR>/lens_contact_sheet.svg
+
+# 3. 16 套嘉立创叠层阻抗精确反演（7628/3313/1080/2116/2oz，对齐 Polar Si9000 ±0.2 mil）+ IPC-2152 实布电源轨压降审计 + 六重量产签核
 uv run agent-eda impedance --stackup JLC04161H-7628
 uv run agent-eda pi-audit  --path <EPRJ3_OR_EPRO2> --width 24 --current 2.0
+uv run agent-eda signoff   --path <EPRJ3_OR_EPRO2> --rf-width 13.5 --svg <OUT_DIR>/signoff_4layer.svg
+uv run agent-eda pin-swap  --path <EPRJ3_OR_EPRO2> --mcu U1 --svg <OUT_DIR>/pin_swap.svg --handoff-dir <OUT_DIR>/handoff
 
-# 4. 原理图前置五表冻结、13 个工业 EMC 积木块、陌生芯片安全建库、局部 SPICE .cir 仿真、PR 铜皮 Diff 与 C11 固件交接
+# 4. 原理图前置五表冻结、13 个工业 EMC 积木块、陌生芯片安全建库、局部 SPICE .cir 仿真、高危改版 ECO Diff 与双向 C11 固件契约校验
 uv run agent-eda init --board <board_slug> && uv run agent-eda spec-check <WORK_DIR>/design-spec.md
 uv run agent-eda blocks list && uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
 uv run agent-eda lib-build --spec <chip_spec.json> --dir <EPRJ3_DIR>
 uv run agent-eda spice   --project <PATH> --focus-net MCU_ADC0 --out <OUT_DIR>/adc_filter.cir
-uv run agent-eda diff    --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg
-uv run agent-eda handoff --project-path <PATH> --out-dir <OUT_DIR>/handoff --project <NAME>
+uv run agent-eda diff    --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco-md <OUT_DIR>/ECO.md
+uv run agent-eda handoff --project-path <PATH> --out-dir <OUT_DIR>/handoff --project <NAME> --verify-firmware <FW_DIR>
 ```
 
 ---

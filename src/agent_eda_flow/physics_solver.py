@@ -1,19 +1,22 @@
-"""Schematic Reverse Physics Solver & Connector ESD Coverage Auditor.
+"""Schematic Reverse Physics Solver, 4-Layer Voltage-Tree Propagator & ESD Auditor (`v0.8.0`).
 
-Inspired by `aklofas/kicad-happy` and `atopile/atopile`:
-parses passive engineering values (`68kΩ`, `4k7`, `100nF`, `22pF`) directly from `.eprj3` / `.epro2` / `.enet`
-and reverse-computes actual physical behavior to catch blown chips & unprotected external interfaces:
-  1. Regulator `FB / ADJ` voltage dividers -> actual `V_out` vs rail target voltage;
-  2. High-voltage `ADC` sensing dividers -> full-scale `V_adc` (`<= 3.35V` MCU safety check) & resistor power `P`;
-  3. `RC` low-pass / reset / charge-bucket filters -> `-3dB` cutoff frequency `f_c` & `tau`;
-  4. Crystal (`X*`) load capacitors -> effective `C_L` (`C1*C2/(C1+C2) + C_stray`);
-  5. External Connector (`CN* / J* / USB* / RJ* / SIM*`) pin-by-pin ESD / TVS / Opto / Surge coverage matrix.
+Parses passive engineering values (`68kΩ`, `4k7`, `100nF`, `10uF/6.3V`, `22pF`) directly from
+`.eprj3` / `.epro2` / `.enet` and reverse-computes physical behavior:
+  1. Regulator `FB / ADJ` voltage dividers + Fixed-output LDO recognition -> actual `V_out`;
+  2. Zero-Declaration 4-Tier Voltage Propagation: propagates solved/declared rail voltages across
+     0-ohm jumpers, inductors (`L*`), ferrite beads (`FB*`), and fuses (`F*`);
+  3. Capacitor Voltage Rating & Derating Check (`CAP_VOLTAGE_UNDERRATED`) + USB Type-C UFP `5.1kΩ`
+     `CC1/CC2` Pull-Down Verification (`USBC_CC_PULLDOWN_MISSING`);
+  4. High-voltage `ADC` sensing dividers -> full-scale `V_adc` (`<= 3.35V` MCU safety check) & power `P`;
+  5. `RC` filters -> `-3dB` cutoff `f_c` & `tau`; Crystal (`X*`) load caps -> effective `C_L`;
+  6. External Connector (`CN* / J* / USB* / RJ* / SIM*`) pin-by-pin ESD / TVS / Opto / Surge matrix.
 """
 
 from __future__ import annotations
 
 import math
 import re
+from collections import deque
 from typing import Any
 
 GND_NETS = {"GND", "AGND", "PGND", "DGND", "EARTH", "PE", "CHASSIS"}
@@ -25,6 +28,13 @@ REGULATOR_VREF_TABLE: list[tuple[re.Pattern[str], float, str]] = [
     (re.compile(r"AMS1117|TLV1117|LM1117|LD1117|LM317", re.IGNORECASE), 1.250, "LDO 1.25V Vref"),
     (re.compile(r"LM2596|LM2576|XL4015|XL1509", re.IGNORECASE), 1.230, "Buck 1.23V Vref"),
     (re.compile(r"SY8089|SY8088|MT2492|TLV62569|AP63200", re.IGNORECASE), 0.600, "Buck 0.60V Vref"),
+]
+
+FIXED_LDO_VOUT_TABLE: list[tuple[re.Pattern[str], float]] = [
+    (re.compile(r"(AMS1117|TLV1117|LM1117|LD1117)[-_.]?3\.?3|ME6217C33|HT7333|XC6206P33|RT9013[-_]?33", re.IGNORECASE), 3.3),
+    (re.compile(r"(AMS1117|TLV1117|LM1117)[-_.]?5\.?0|78M05|L7805|HT7550", re.IGNORECASE), 5.0),
+    (re.compile(r"(AMS1117|TLV1117)[-_.]?1\.?8|RT9013[-_]?18|XC6206P18", re.IGNORECASE), 1.8),
+    (re.compile(r"(AMS1117|TLV1117)[-_.]?1\.?2", re.IGNORECASE), 1.2),
 ]
 
 RAIL_VOLTAGE_HINTS: list[tuple[re.Pattern[str], float]] = [
@@ -41,6 +51,9 @@ PROTECTION_MPN_RE = re.compile(
     r"(SMBJ|SMCJ|SMAJ|TVS|ESD|PESD|PSM712|TPD4E|SRV05|USBLC6|PRTR5V|10D\d+|MOV|PPTC|ASMD|BSMD|EL357|PC817|TLP|HR911105)",
     re.IGNORECASE,
 )
+
+PD_CONTROLLER_MPN_RE = re.compile(r"(FUSB302|CH224|HUSB238|STUSB4500|IP2721|TPS6598)", re.IGNORECASE)
+CAP_RATED_V_RE = re.compile(r"(?:/|\s|\()(\d+(?:\.\d+)?)\s*V\b", re.IGNORECASE)
 
 SCALE_FACTORS = {
     "p": 1e-12,
@@ -65,7 +78,6 @@ def parse_eng_value(raw: str, expected_kind: str | None = None) -> float | None:
     if not s or s.upper() in {"NC", "DNP", "TBD"}:
         return None
 
-    # Shorthand notation: 4k7 -> 4.7k, 2u2 -> 2.2u, 4R7 -> 4.7
     m_short = re.match(r"^(\d+)([rRkKmMuUnNpP])(\d+)$", s)
     if m_short:
         whole, sep, frac = m_short.groups()
@@ -75,7 +87,6 @@ def parse_eng_value(raw: str, expected_kind: str | None = None) -> float | None:
         factor = SCALE_FACTORS.get(sep if sep == "M" else sep.lower(), 1.0)
         return num * factor
 
-    # Standard notation: 68kΩ, 100nF, 33pF, 5.1k, 0Ω, 100R
     m = re.search(r"(\d+(?:\.\d+)?)\s*([pnuµμmkKMG]?)\s*(Ω|ohm|R|F|H|Hz|V)?\b", s, re.IGNORECASE)
     if not m:
         return None
@@ -97,6 +108,16 @@ def parse_eng_value(raw: str, expected_kind: str | None = None) -> float | None:
     return val * scale
 
 
+def _parse_cap_rated_voltage(raw_val: str, raw_mpn: str) -> float | None:
+    for text in (raw_val, raw_mpn):
+        m = CAP_RATED_V_RE.search(text or "")
+        if m:
+            v = float(m.group(1))
+            if 1.5 <= v <= 2000.0:
+                return v
+    return None
+
+
 NON_RAIL_SIGNAL_RE = re.compile(
     r"(^|_)(FB|ADJ|VFB|FEEDBACK|SENSE|SNS|ADC|AIN|EN|SHDN|PG|PGOOD|SW|LX|BOOT|BST|UART|TX|RX|TXD|RXD|SDA|SCL|MOSI|MISO|SCK|CLK|PWM|OUT\d+)($|_|\d)",
     re.IGNORECASE,
@@ -115,15 +136,17 @@ def infer_rail_voltage(net_name: str) -> float | None:
 
 
 def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
-    """Extract & verify regulator Vout, ADC full-scale dividers, RC cutoffs, crystal CL, and connector ESD coverage."""
+    """Extract & verify regulator Vout, 4-tier propagated rail voltages, cap derating, Type-C CC, ADC dividers, RC/XTAL & ESD."""
     comps = enet.get("components") or {}
 
     resistors: dict[str, dict[str, Any]] = {}
     capacitors: dict[str, dict[str, Any]] = {}
+    pass_through_edges: list[tuple[str, str]] = []  # 0-ohm R, inductors L*, ferrite beads FB*, fuses F*
     crystals: dict[str, dict[str, Any]] = {}
     ics: dict[str, dict[str, Any]] = {}
     connectors: dict[str, dict[str, Any]] = {}
     protectors_on_net: set[str] = set()
+    pd_controller_nets: set[str] = set()
     net_to_parts: dict[str, list[tuple[str, str, str]]] = {}
 
     for _cid, comp in comps.items():
@@ -145,6 +168,10 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                 net_to_parts.setdefault(pnet, []).append((des, str(pno), pname))
 
         u_des = des.upper()
+        if PD_CONTROLLER_MPN_RE.search(mpn) or PD_CONTROLLER_MPN_RE.search(val_s):
+            for _pno, _pn, pnet in pins_clean:
+                pd_controller_nets.add(pnet)
+
         if PROTECTION_MPN_RE.search(mpn) or PROTECTION_MPN_RE.search(val_s) or u_des.startswith(("F", "TVS", "RV")):
             for _pno, _pname, pnet in pins_clean:
                 if pnet.upper() not in GND_NETS:
@@ -154,14 +181,28 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
             if any(n.upper() in GND_NETS for _, _, n in pins_clean):
                 protectors_on_net.update(nets_non_gnd)
 
+        if re.match(r"^(L|FB|F)\d+$", u_des) and add_bom and len(pins_clean) == 2:
+            n_a, n_b = pins_clean[0][2], pins_clean[1][2]
+            if n_a.upper() not in GND_NETS and n_b.upper() not in GND_NETS:
+                pass_through_edges.append((n_a, n_b))
+
         if re.match(r"^R\d+$", u_des) and add_bom and len(pins_clean) == 2:
             rv = parse_eng_value(val_s or mpn, expected_kind="R")
-            if rv is not None and rv > 0:
-                resistors[des] = {"val": rv, "raw": val_s or mpn, "nets": (pins_clean[0][2], pins_clean[1][2])}
+            if rv is not None and rv >= 0.0:
+                if rv <= 1.0 and pins_clean[0][2].upper() not in GND_NETS and pins_clean[1][2].upper() not in GND_NETS:
+                    pass_through_edges.append((pins_clean[0][2], pins_clean[1][2]))
+                elif rv > 0.0:
+                    resistors[des] = {"val": rv, "raw": val_s or mpn, "nets": (pins_clean[0][2], pins_clean[1][2])}
         elif re.match(r"^C\d+$", u_des) and add_bom and len(pins_clean) == 2:
             cv = parse_eng_value(val_s or mpn, expected_kind="C")
+            rated_v = _parse_cap_rated_voltage(val_s, mpn)
             if cv is not None and cv > 0:
-                capacitors[des] = {"val": cv, "raw": val_s or mpn, "nets": (pins_clean[0][2], pins_clean[1][2])}
+                capacitors[des] = {
+                    "val": cv,
+                    "raw": val_s or mpn,
+                    "rated_v": rated_v,
+                    "nets": (pins_clean[0][2], pins_clean[1][2]),
+                }
         elif u_des.startswith("X"):
             crystals[des] = {"val_str": val_s or mpn, "pins": pins_clean}
         elif u_des.startswith("U"):
@@ -174,10 +215,23 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
     adc_dividers: list[dict[str, Any]] = []
     rc_filters: list[dict[str, Any]] = []
     crystal_caps: list[dict[str, Any]] = []
+    rail_voltages: dict[str, float] = {}
 
-    # 1. Regulator Feedback Dividers (`FB` / `ADJ`)
+    for n in net_to_parts:
+        v_hint = infer_rail_voltage(n)
+        if v_hint is not None and v_hint > 0.0:
+            rail_voltages[n] = v_hint
+
+    # 1. Regulator Feedback Dividers (`FB` / `ADJ`) & Fixed-Output LDO Propagation
     used_divider_nodes: set[str] = set()
     for u_des, ic in ics.items():
+        # Check fixed-output LDOs first
+        fixed_match = next((v for pat, v in FIXED_LDO_VOUT_TABLE if pat.search(ic["mpn"])), None)
+        if fixed_match is not None:
+            for _pno, pname, pnet in ic["pins"]:
+                if re.search(r"^(V?OUT|OUTPUT)$", pname, re.IGNORECASE) and pnet.upper() not in GND_NETS:
+                    rail_voltages.setdefault(pnet, fixed_match)
+
         vref_match = next(((vref, desc) for pat, vref, desc in REGULATOR_VREF_TABLE if pat.search(ic["mpn"])), None)
         if not vref_match:
             continue
@@ -211,6 +265,8 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                             "msg": f"{u_des} ({ic['mpn']}) feedback {rt_des}={rt_info['raw']} / {rb_des}={rb_info['raw']} produces Vout={vout:.2f}V, mismatching rail '{out_rail}' ({expected_v:.2f}V)!",
                         }
                     )
+                else:
+                    rail_voltages[out_rail] = round(vout, 3)
                 regulators_solved.append(
                     {
                         "ic": u_des,
@@ -226,7 +282,79 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
-    # 2. ADC Voltage-Sensing Dividers
+    # 1b. BFS propagate rail voltages across 0-ohm jumpers, ferrite beads, inductors, and fuses
+    adj_pt: dict[str, list[str]] = {}
+    for na, nb in pass_through_edges:
+        if not NON_RAIL_SIGNAL_RE.search(na) and not NON_RAIL_SIGNAL_RE.search(nb):
+            adj_pt.setdefault(na, []).append(nb)
+            adj_pt.setdefault(nb, []).append(na)
+    q_rails = deque(sorted(rail_voltages))
+    while q_rails:
+        cur_net = q_rails.popleft()
+        cur_v = rail_voltages[cur_net]
+        for nxt in adj_pt.get(cur_net, []):
+            if nxt not in rail_voltages and nxt.upper() not in GND_NETS:
+                rail_voltages[nxt] = cur_v
+                q_rails.append(nxt)
+
+    # 1c. Capacitor Rated-Voltage Derating Check (when explicit voltage rating `xxV` is present)
+    for c_des, c_info in sorted(capacitors.items()):
+        rv_cap = c_info.get("rated_v")
+        if rv_cap is None:
+            continue
+        n1, n2 = c_info["nets"]
+        v1 = 0.0 if n1.upper() in GND_NETS else rail_voltages.get(n1)
+        v2 = 0.0 if n2.upper() in GND_NETS else rail_voltages.get(n2)
+        if v1 is not None and v2 is not None:
+            v_bias = abs(v1 - v2)
+            if v_bias > rv_cap:
+                findings.append(
+                    {
+                        "severity": "error",
+                        "category": "CAP_VOLTAGE_UNDERRATED",
+                        "item": f"{c_des} ({c_info['raw']})",
+                        "msg": f"Capacitor '{c_des}' rated {rv_cap:g}V is placed across {v_bias:.2f}V ('{n1}'/'{n2}'), causing dielectric breakdown!",
+                    }
+                )
+            elif v_bias > 0.85 * rv_cap:
+                findings.append(
+                    {
+                        "severity": "warning",
+                        "category": "CAP_DERATING_MARGIN_LOW",
+                        "item": f"{c_des} ({c_info['raw']})",
+                        "msg": f"Capacitor '{c_des}' rated {rv_cap:g}V operates at {v_bias:.2f}V (>85% rating; heavy MLCC DC-bias derating).",
+                    }
+                )
+
+    # 1d. USB Type-C Sink 5.1kΩ CC1/CC2 Pull-Down Check
+    for cn_des, cn_info in sorted(connectors.items()):
+        cc_pins = [
+            (pno, pn, net)
+            for pno, pn, net in cn_info["pins"]
+            if re.match(r"^CC[12]$", pn.strip(), re.IGNORECASE)
+        ]
+        has_vbus = any("VBUS" in pn.upper() or "VBUS" in net.upper() for _, pn, net in cn_info["pins"])
+        if has_vbus and cc_pins:
+            for _pno, pn, cc_net in cc_pins:
+                if cc_net in pd_controller_nets:
+                    continue
+                pd_res = [
+                    ri["val"]
+                    for ri in resistors.values()
+                    if cc_net in ri["nets"]
+                    and (ri["nets"][0].upper() in GND_NETS or ri["nets"][1].upper() in GND_NETS)
+                ]
+                if not pd_res or not any(4400.0 <= rv <= 5800.0 for rv in pd_res):
+                    findings.append(
+                        {
+                            "severity": "error",
+                            "category": "USBC_CC_PULLDOWN_MISSING",
+                            "item": f"{cn_des}.{pn}",
+                            "msg": f"USB Type-C port '{cn_des}' pin {pn} ('{cc_net}') lacks a dedicated 5.1kΩ pull-down to GND (C-to-C cable will output 0V).",
+                        }
+                    )
+
+    # 2. ADC Voltage-Sensing Dividers (powered by propagated rail voltages!)
     for mid_net, members in net_to_parts.items():
         if mid_net in used_divider_nodes or mid_net.upper() in GND_NETS:
             continue
@@ -242,12 +370,16 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
             if mid_net in r_info["nets"]
         ]
         r_gnd = [(rd, ri, onet) for rd, ri, onet in r_conn if onet.upper() in GND_NETS]
-        r_src = [(rd, ri, onet) for rd, ri, onet in r_conn if infer_rail_voltage(onet) not in (None, 0.0)]
+        r_src = [
+            (rd, ri, onet)
+            for rd, ri, onet in r_conn
+            if (onet in rail_voltages and rail_voltages[onet] > 0.0) or infer_rail_voltage(onet) not in (None, 0.0)
+        ]
         if len(r_gnd) == 1 and len(r_src) == 1:
             used_divider_nodes.add(mid_net)
             rt_des, rt_info, src_rail = r_src[0]
             rb_des, rb_info, _ = r_gnd[0]
-            vin = infer_rail_voltage(src_rail) or 0.0
+            vin = rail_voltages.get(src_rail) or infer_rail_voltage(src_rail) or 0.0
             v_sense = vin * (rb_info["val"] / (rt_info["val"] + rb_info["val"]))
             p_top_mw = ((vin - v_sense) ** 2 / rt_info["val"]) * 1000.0
             status = "ok"
@@ -278,9 +410,9 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
     shunt_caps_by_net: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for c_des, c_info in capacitors.items():
         n1, n2 = c_info["nets"]
-        if n1.upper() in GND_NETS and infer_rail_voltage(n2) is None:
+        if n1.upper() in GND_NETS and n2 not in rail_voltages and infer_rail_voltage(n2) is None:
             shunt_caps_by_net.setdefault(n2, []).append((c_des, c_info))
-        elif n2.upper() in GND_NETS and infer_rail_voltage(n1) is None:
+        elif n2.upper() in GND_NETS and n1 not in rail_voltages and infer_rail_voltage(n1) is None:
             shunt_caps_by_net.setdefault(n1, []).append((c_des, c_info))
 
     for r_des, r_info in resistors.items():
@@ -290,7 +422,6 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         for target_net in (n1, n2):
             if target_net in used_divider_nodes or target_net not in shunt_caps_by_net:
                 continue
-            # Skip crystal nets
             if any(d.upper().startswith("X") for d, _, _ in net_to_parts.get(target_net, [])):
                 continue
             for c_des, c_info in shunt_caps_by_net[target_net]:
@@ -338,7 +469,7 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
-    # 5. Connector ESD / Surge Coverage Matrix (also propagate protection 1-hop across series R <= 10kΩ)
+    # 5. Connector ESD / Surge Coverage Matrix
     protected_1hop = set(protectors_on_net)
     for _r_des, r_info in resistors.items():
         n1, n2 = r_info["nets"]
@@ -347,7 +478,6 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         elif n2 in protectors_on_net:
             protected_1hop.add(n1)
 
-    # Mechanical relay dry-contact nets (connected only to CN/J + RLY/K, no U*/Q* silicon) have galvanic isolation
     for net_name, members in net_to_parts.items():
         has_rly = any(d.upper().startswith("RLY") for d, _, _ in members)
         has_silicon = any(d.upper().startswith(("U", "Q")) for d, _, _ in members)
@@ -388,6 +518,7 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         "passed": len(errors) == 0,
         "summary": {
             "regulators_verified": len(regulators_solved),
+            "propagated_rails_count": len(rail_voltages),
             "adc_dividers_verified": len(adc_dividers),
             "rc_filters_detected": len(rc_filters),
             "crystals_verified": len(crystal_caps),
@@ -395,6 +526,7 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
             "error_count": len(errors),
             "warning_count": len(warnings),
         },
+        "propagated_rail_voltages": dict(sorted(rail_voltages.items())),
         "regulators": regulators_solved,
         "adc_dividers": adc_dividers,
         "rc_filters": rc_filters,

@@ -74,6 +74,69 @@ def _point_in_bbox(px: float, py: float, bb: tuple[float, float, float, float], 
     return (bb[0] - pad) <= px <= (bb[2] + pad) and (bb[1] - pad) <= py <= (bb[3] + pad)
 
 
+def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    """Ray-casting point-in-polygon test in mil coordinates (inclusive of small boundary tolerance)."""
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if _seg_point_dist(xj, yj, xi, yi, px, py) <= 0.5:
+            return True
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _adjacent_reference_layer(pcb: ParsedPcb, track_layer_id: int) -> int | None:
+    is_multilayer = (15 in pcb.layers or 16 in pcb.layers) or any(
+        pr.layer_id in {15, 16} for pr in pcb.pours
+    )
+    if is_multilayer:
+        if track_layer_id == 1:
+            return 15
+        if track_layer_id == 2:
+            return 16
+        return None
+    if track_layer_id == 1:
+        return 2
+    if track_layer_id == 2:
+        return 1
+    return None
+
+
+def _has_reference_copper_at(pcb: ParsedPcb, ref_lid: int, px: float, py: float) -> bool:
+    """Check whether point `(px, py)` on `ref_lid` has unbroken reference pour copper (not voided by cutouts/keepouts)."""
+    for cx1, cy1, cx2, cy2 in pcb.cutouts:
+        if cx1 <= px <= cx2 and cy1 <= py <= cy2:
+            return False
+    for reg in pcb.regions:
+        if reg.layer_id in {ref_lid, 12} and any(pt in reg.prohibit_types for pt in ("POUR", "ALL")):
+            if _point_in_bbox(px, py, reg.bbox):
+                if len(reg.polygon) >= 3:
+                    if _point_in_polygon(px, py, reg.polygon):
+                        return False
+                else:
+                    return False
+    for pr in pcb.pours:
+        if pr.layer_id != ref_lid:
+            continue
+        if pr.net and not POWER_OR_GND_RE.match(pr.net):
+            continue
+        if not _point_in_bbox(px, py, pr.bbox, pad=0.5):
+            continue
+        if len(pr.polygon) >= 3:
+            if _point_in_polygon(px, py, pr.polygon):
+                return True
+        else:
+            return True
+    return False
+
+
 def _parallel_overlap_and_gap(t1: PcbTrack, t2: PcbTrack) -> tuple[float, float, tuple[float, float]] | None:
     """Return `(parallel_overlap_mil, edge_to_edge_gap_mil, midpoint)` if two tracks are nearly parallel."""
     dx1, dy1 = t1.x2 - t1.x1, t1.y2 - t1.y1
@@ -210,8 +273,9 @@ def run_production_signoff(
     min_free_via_drill_mil: float = 11.8,
     min_soldermask_dam_mil: float = 4.4,
     hv_clearance_mil: float = 100.0,
+    max_decap_loop_mil: float = 650.0,
 ) -> dict[str, Any]:
-    """Execute the 5-gate fourth-order hardware sign-off suite on a `ParsedPcb`."""
+    """Execute the 6-gate fourth-order hardware sign-off suite on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
 
     def add(gate: str, severity: str, item: str, x: float, y: float, msg: str, fix: str) -> None:
@@ -507,6 +571,137 @@ def run_production_signoff(
                     "Expand HV keepout region across all copper layers so every layer achieves >= 100 mil clearance.",
                 )
 
+    # --- Gate S6: High-Speed Return-Path Split Crossing & IC Decoupling Loop Audit ---
+    split_crossings = 0
+    ref_void_warnings = 0
+    pours_by_layer: dict[int, list[Any]] = {}
+    for pr in pcb.pours:
+        if not pr.net or POWER_OR_GND_RE.match(pr.net):
+            pours_by_layer.setdefault(pr.layer_id, []).append(pr)
+
+    split_seen_keys: set[tuple[str, int, int, int]] = set()
+    for t in pcb.tracks:
+        if not t.net or POWER_OR_GND_RE.match(t.net) or not HIGH_SPEED_NET_RE.search(t.net):
+            continue
+        tlen = _seg_len(t)
+        if tlen < 24.0:
+            continue
+        ref_lid = _adjacent_reference_layer(pcb, t.layer_id)
+        if ref_lid is None or not pours_by_layer.get(ref_lid):
+            continue
+
+        step_mil = 4.0  # ~0.10 mm spatial sampling along trace centerline
+        n_steps = max(2, int(math.ceil(tlen / step_mil)))
+        samples: list[tuple[float, float, bool]] = []
+        for k in range(n_steps + 1):
+            alpha = k / n_steps
+            sx = t.x1 + alpha * (t.x2 - t.x1)
+            sy = t.y1 + alpha * (t.y2 - t.y1)
+            samples.append((sx, sy, _has_reference_copper_at(pcb, ref_lid, sx, sy)))
+
+        runs: list[tuple[bool, int, int]] = []
+        run_start = 0
+        for idx in range(1, len(samples)):
+            if samples[idx][2] != samples[run_start][2]:
+                runs.append((samples[run_start][2], run_start, idx - 1))
+                run_start = idx
+        runs.append((samples[run_start][2], run_start, len(samples) - 1))
+
+        found_split_on_seg = False
+        for r_idx in range(1, len(runs) - 1):
+            cov, i0, i1 = runs[r_idx]
+            if not cov and runs[r_idx - 1][0] and runs[r_idx + 1][0]:
+                x0, y0, _ = samples[i0]
+                x1, y1, _ = samples[i1]
+                gap_span = math.hypot(x1 - x0, y1 - y0) + step_mil
+                if gap_span >= 12.0:
+                    mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                    dedup_k = (t.net, t.layer_id, int(round(mx / 25.0)), int(round(my / 25.0)))
+                    if dedup_k not in split_seen_keys:
+                        split_seen_keys.add(dedup_k)
+                        split_crossings += 1
+                        found_split_on_seg = True
+                        add(
+                            "S6_RETURN_PATH_SPLIT_CROSSING",
+                            "error",
+                            f"{t.net} (L{t.layer_id} over L{ref_lid})",
+                            mx,
+                            my,
+                            f"High-speed net '{t.net}' on L{t.layer_id} crosses a {gap_span:.1f} mil ({gap_span * 0.0254:.2f} mm) slot/split in reference plane L{ref_lid}, severing image return current.",
+                            f"Reroute '{t.net}' over continuous L{ref_lid} reference copper or bridge the plane gap.",
+                        )
+        if not found_split_on_seg:
+            uncovered = sum(1 for _x, _y, c in samples if not c)
+            uncov_len = (uncovered / max(1, len(samples))) * tlen
+            if uncov_len >= 80.0 and uncovered / max(1, len(samples)) >= 0.45:
+                ref_void_warnings += 1
+                if ref_void_warnings <= 4:
+                    add(
+                        "S6_REF_PLANE_VOID",
+                        "warning",
+                        f"{t.net} (L{t.layer_id})",
+                        0.5 * (t.x1 + t.x2),
+                        0.5 * (t.y1 + t.y2),
+                        f"High-speed net '{t.net}' runs {uncov_len:.0f} mil outside L{ref_lid} reference plane coverage.",
+                        f"Expand L{ref_lid} GND/power pour to cover the entire '{t.net}' corridor.",
+                    )
+
+    # IC Decoupling Loop Length Audit
+    decap_candidates: list[tuple[str, Any, Any]] = []
+    for des, comp in pcb.components.items():
+        if not re.match(r"^C\d+$", des.upper()) or len(comp.pads) != 2:
+            continue
+        p0, p1 = comp.pads[0], comp.pads[1]
+        n0, n1 = (p0.net or "").strip(), (p1.net or "").strip()
+        if n0.upper() in {"GND", "AGND", "PGND", "DGND"} and n1 and POWER_OR_GND_RE.match(n1) and n1.upper() not in {"GND", "AGND", "PGND", "DGND"}:
+            decap_candidates.append((des, p1, p0))
+        elif n1.upper() in {"GND", "AGND", "PGND", "DGND"} and n0 and POWER_OR_GND_RE.match(n0) and n0.upper() not in {"GND", "AGND", "PGND", "DGND"}:
+            decap_candidates.append((des, p0, p1))
+
+    decap_warnings = 0
+    if decap_candidates:
+        for des, comp in sorted(pcb.components.items()):
+            if not des.upper().startswith("U"):
+                continue
+            gnd_pads = [p for p in comp.pads if (p.net or "").upper() in {"GND", "AGND", "PGND", "DGND"}]
+            pwr_pads_by_rail: dict[str, list[Any]] = {}
+            for p in comp.pads:
+                pn = (p.net or "").strip()
+                if pn and POWER_OR_GND_RE.match(pn) and pn.upper() not in {"GND", "AGND", "PGND", "DGND"}:
+                    pwr_pads_by_rail.setdefault(pn, []).append(p)
+            for rail, ppads in pwr_pads_by_rail.items():
+                rail_caps = [(cdes, cpwr, cgnd) for cdes, cpwr, cgnd in decap_candidates if cpwr.net == rail]
+                if not rail_caps:
+                    continue
+                for pp in ppads:
+                    best_loop = 999999.0
+                    best_cap = ""
+                    for cdes, cpwr, cgnd in rail_caps:
+                        d_supply = math.hypot(pp.x - cpwr.x, pp.y - cpwr.y)
+                        d_body = math.hypot(cpwr.x - cgnd.x, cpwr.y - cgnd.y)
+                        d_ret_pad = min((math.hypot(cgnd.x - gp.x, cgnd.y - gp.y) for gp in gnd_pads), default=999999.0)
+                        d_ret_via = (
+                            min((math.hypot(cgnd.x - gv.x, cgnd.y - gv.y) for gv in gnd_vias), default=999999.0)
+                            + min((math.hypot(pp.x - gv.x, pp.y - gv.y) for gv in gnd_vias), default=999999.0)
+                        )
+                        loop_len = d_supply + d_body + min(d_ret_pad, d_ret_via)
+                        if loop_len < best_loop:
+                            best_loop = loop_len
+                            best_cap = cdes
+                    if best_loop > max_decap_loop_mil:
+                        decap_warnings += 1
+                        if decap_warnings <= 4:
+                            add(
+                                "S6_DECOUPLING_LOOP_TOO_LONG",
+                                "warning",
+                                f"{des}.{pp.num} ({rail}) <-> {best_cap}",
+                                pp.x,
+                                pp.y,
+                                f"Decoupling loop for {des} pin {pp.num} ('{rail}' via {best_cap}) is {best_loop:.0f} mil ({best_loop * 0.0254:.1f} mm > {max_decap_loop_mil:.0f} mil limit).",
+                                f"Move decoupling capacitor {best_cap} within 120 mil of {des} pin {pp.num} with direct GND return via.",
+                            )
+                        break
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -525,6 +720,9 @@ def run_production_signoff(
             "silk_total_issues": silk_rep["total_issues"],
             "floating_zero_via_pours": unanchored_pours,
             "hs_vias_missing_return": hs_unpaired,
+            "return_path_split_crossings": split_crossings,
+            "ref_plane_void_warnings": ref_void_warnings,
+            "decoupling_loop_warnings": decap_warnings,
             "hv_min_gap_by_layer_mil": hv_min_gap_by_layer,
         },
         "silkscreen_metrics": {

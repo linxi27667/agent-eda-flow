@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .board_plan import BoardPlan
 from .eprj3_parser import ParsedPcb, PcbPad, load_project_docs, parse_pcb_from_docs
 from .pcb_audit import DIFF_SUFFIX_PAIRS, HV_NET_RE, RF_NET_RE
 from .pcb_writer import PcbPatch, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
@@ -266,14 +267,34 @@ def route_pcb_builtin(
     max_passes: int = 3,
     skip_plane_nets_on_4layer: bool = True,
     stackup_code: str = "JLC04161H-7628",
+    board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     """Frontier Negotiated-Congestion `45° Octilinear` Steiner Router on `L1 (1)` & `L4 (2)`."""
     copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2, 15, 16}) or [1, 2]
     is_4layer = len(copper_layers) >= 4
     profile = build_stackup_design_profile("JLC-2L-1.6MM" if not is_4layer and stackup_code == "JLC04161H-7628" else stackup_code)
 
+    fabrication = board_plan.fabrication if board_plan else None
+    clearance = fabrication.copper_clearance_mil if fabrication else 10.0
+    via_hole = max(12.1, fabrication.min_drill_mil) if fabrication else 12.1
+    via_diameter = max(24.2, via_hole + 2 * fabrication.min_annular_ring_mil) if fabrication else 24.2
+    plan_widths = {rule.name: rule.min_width_mil for rule in board_plan.nets} if board_plan else {}
+    plan_layers = {rule.name: {layer - 1 for layer in rule.layers} for rule in board_plan.nets} if board_plan else {}
+    priority_nets = {rule.name for rule in board_plan.nets if rule.priority} if board_plan else set()
+
+    def width_for(net: str) -> float:
+        width = _net_width_for_profile(net, profile)
+        if fabrication is not None:
+            return max(width, fabrication.min_track_mil, plan_widths.get(net, 0.0))
+        return width
+
     bx1, by1, bx2, by2 = pcb.board_bbox
     inset = 25.0
+    if fabrication is not None:
+        widest = max((width_for(net) for net in pcb.nets), default=fabrication.min_track_mil)
+        inset = max(inset, fabrication.edge_clearance_mil + max(widest, via_diameter) / 2.0)
+        if min(bx2 - bx1, by2 - by1) <= 2 * inset + 3 * grid_mil:
+            raise ValueError("Board is too small for the requested edge clearance, copper sizes and routing grid")
     gx0, gy0 = bx1 + inset, by1 + inset
     nx = max(4, int((bx2 - bx1 - 2 * inset) // grid_mil) + 1)
     ny = max(4, int((by2 - by1 - 2 * inset) // grid_mil) + 1)
@@ -302,7 +323,7 @@ def route_pcb_builtin(
             if p.net:
                 pads_by_net.setdefault(p.net, []).append(p)
             p_layers = (0, 1) if p.layer_id == 12 else ((0,) if p.layer_id == 1 else ((1,) if p.layer_id == 2 else (0,)))
-            clr = 11.5
+            clr = max(11.5, clearance + 1.5) if fabrication else 11.5
             ix_min, iy_min = to_grid(p.x - p.width / 2 - clr, p.y - p.height / 2 - clr)
             ix_max, iy_max = to_grid(p.x + p.width / 2 + clr, p.y + p.height / 2 + clr)
             for ix in range(ix_min, ix_max + 1):
@@ -336,6 +357,8 @@ def route_pcb_builtin(
     for net, plist in sorted(pads_by_net.items()):
         if len(plist) < 2:
             continue
+        if board_plan and re.fullmatch(r"(?:NC|DNC\d*|N/C)", net, re.IGNORECASE):
+            continue
         if is_4layer and skip_plane_nets_on_4layer and net.upper() in PLANE_NET_SET:
             continue
         connected = [plist[0]]
@@ -355,7 +378,7 @@ def route_pcb_builtin(
         for edge_idx, (_ep, pa, pb) in enumerate(net_edges):
             connections.append((net_prio, net, edge_idx, pa, pb))
 
-    connections.sort(key=lambda x: (x[0], x[1], x[2]))
+    connections.sort(key=lambda x: (x[1] not in priority_nets, x[0], x[1], x[2]))
 
     node_usage: dict[tuple[int, int, int], set[str]] = {}
     history_cost: dict[tuple[int, int, int], float] = {}
@@ -365,7 +388,7 @@ def route_pcb_builtin(
     def _halo_cells(nd: tuple[int, int, int], width_mil: float) -> list[tuple[int, int, int]]:
         cl, cx, cy = nd
         # Reserve enough grid cells so two parallel traces maintain >= 10 mil D001 clearance
-        rad = max(0, int(math.ceil((width_mil / 2.0 + 5.5) / grid_mil - 0.5)))
+        rad = max(0, int(math.ceil((width_mil / 2.0 + clearance / 2.0 + 0.5) / grid_mil - 0.5)))
         if rad <= 0:
             return [nd]
         out: list[tuple[int, int, int]] = []
@@ -387,11 +410,23 @@ def route_pcb_builtin(
         g_goal = to_grid(pb.x, pb.y)
         start_layers = (0, 1) if pa.layer_id == 12 else ((1,) if pa.layer_id == 2 else (0,))
         goal_layers = {0, 1} if pb.layer_id == 12 else ({1} if pb.layer_id == 2 else {0})
+        allowed_layers = plan_layers.get(net, {0, 1})
+        start_layers = tuple(layer for layer in start_layers if layer in allowed_layers)
+        goal_layers &= allowed_layers
         goal_states = {(gl, g_goal[0], g_goal[1]) for gl in goal_layers}
 
         pq: list[tuple[float, float, tuple[int, int, int]]] = []
         g_score: dict[tuple[int, int, int], float] = {}
         came_from: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+        drills_on_path: dict[tuple[int, int, int], tuple[tuple[float, float], ...]] = {}
+        fixed_drills = []
+        if fabrication is not None:
+            fixed_drills.extend((p.x, p.y, p.hole_d, None) for p in all_pads if p.hole_d > 0)
+            for routed_net, _a, _b, path, _halos in routed_paths.values():
+                for (left, _, _), (right, x, y) in zip(path, path[1:], strict=False):
+                    if left != right:
+                        vx, vy = to_world(x, y)
+                        fixed_drills.append((vx, vy, via_hole, routed_net))
 
         # Multi-source Steiner seeds strictly from `pa` + earlier MST edges (0..eidx-1) of `net`
         # so rip-up & re-route can never strand an earlier pad into a disconnected island.
@@ -450,11 +485,25 @@ def route_pcb_builtin(
                 if ng < g_score.get(nxt, float("inf")):
                     g_score[nxt] = ng
                     came_from[nxt] = cur
+                    if fabrication is not None:
+                        drills_on_path[nxt] = drills_on_path.get(cur, ())
                     oct_dx, oct_dy = abs(g_goal[0] - nx_i), abs(g_goal[1] - ny_i)
                     h = (max(oct_dx, oct_dy) - min(oct_dx, oct_dy)) + min(oct_dx, oct_dy) * math.sqrt(2.0)
                     heapq.heappush(pq, (ng + h, ng, nxt))
 
-            if not RF_NET_RE.search(net) and (cx, cy) not in via_blocked:
+            if len(allowed_layers) == 2 and not RF_NET_RE.search(net) and (cx, cy) not in via_blocked:
+                previous = drills_on_path.get(cur, ())
+                vx, vy = to_world(cx, cy)
+                if fabrication is not None:
+                    min_gap = fabrication.min_hole_gap_mil
+                    if any(math.dist((vx, vy), point) + 0.001 < via_hole + min_gap for point in previous):
+                        continue
+                    if any(
+                        math.dist((vx, vy), (x, y)) + 0.001 < (hole + via_hole) / 2.0 + min_gap
+                        for x, y, hole, owner in fixed_drills
+                        if (x, y, owner) != (vx, vy, net)
+                    ):
+                        continue
                 ol = 1 - cl
                 vnxt = (ol, cx, cy)
                 owners_o = pad_owner.get(vnxt)
@@ -466,6 +515,8 @@ def route_pcb_builtin(
                     if ng_v < g_score.get(vnxt, float("inf")):
                         g_score[vnxt] = ng_v
                         came_from[vnxt] = cur
+                        if fabrication is not None:
+                            drills_on_path[vnxt] = (*previous, (vx, vy))
                         oct_dx, oct_dy = abs(g_goal[0] - cx), abs(g_goal[1] - cy)
                         h = (max(oct_dx, oct_dy) - min(oct_dx, oct_dy)) + min(oct_dx, oct_dy) * math.sqrt(2.0)
                         heapq.heappush(pq, (ng_v + h, ng_v, vnxt))
@@ -476,7 +527,7 @@ def route_pcb_builtin(
         present_pen = 14.0 * (2.6 ** p_idx)
         ripped_nets: set[str] = set()
         for cid, (_prio, net, eidx, pa, pb) in enumerate(connections):
-            w_mil = _net_width_for_profile(net, profile)
+            w_mil = width_for(net)
             if cid in routed_paths:
                 _n, _a, _b, _old_p, old_halos = routed_paths[cid]
                 has_conflict = any(len(node_usage.get(hc, set()) - {net}) > 0 for hc in old_halos)
@@ -511,6 +562,7 @@ def route_pcb_builtin(
 
     tracks_out: list[TrackSpec] = []
     vias_out: list[ViaSpec] = []
+    placed_vias: set[tuple[str, float, float]] = set()
     gnd_return_vias_added = 0
     unrouted: list[dict[str, Any]] = []
 
@@ -532,7 +584,7 @@ def route_pcb_builtin(
             unrouted.append({"net": net, "reason": "congestion", "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
             continue
 
-        w_mil = _net_width_for_profile(net, profile)
+        w_mil = width_for(net)
         started_at_pa = to_grid(pa.x, pa.y) == (gpath[0][1], gpath[0][2])
 
         runs: list[tuple[int, list[tuple[int, int]]]] = []
@@ -541,8 +593,10 @@ def route_pcb_builtin(
             if not runs or runs[-1][0] != lid:
                 if runs:
                     vx, vy = to_world(ix, iy)
-                    vias_out.append(ViaSpec(net=net, x=vx, y=vy, via_d=24.2, hole_d=12.1))
-                    if is_4layer and HS_NET_RE.search(net) and "GND" in pcb.nets:
+                    if board_plan is None or (net, vx, vy) not in placed_vias:
+                        vias_out.append(ViaSpec(net=net, x=vx, y=vy, via_d=via_diameter, hole_d=via_hole))
+                        placed_vias.add((net, vx, vy))
+                    if board_plan is None and is_4layer and HS_NET_RE.search(net) and "GND" in pcb.nets:
                         for cdx, cdy in ((4, 0), (-4, 0), (0, 4), (0, -4)):
                             gix, giy = ix + cdx, iy + cdy
                             if 0 <= gix < nx and 0 <= giy < ny and (gix, giy) not in via_blocked:
@@ -571,7 +625,9 @@ def route_pcb_builtin(
                 tracks_out.append(TrackSpec(net=net, layer_id=lid, x1=x1, y1=y1, x2=x2, y2=y2, width=w_mil))
 
     # Run 135-deg Differential-Pair Trombone Skew Tuning
-    tracks_out, diff_tuned = tune_diff_pair_lengths(tracks_out, all_pads, pcb.board_bbox)
+    diff_tuned = []
+    if board_plan is None:
+        tracks_out, diff_tuned = tune_diff_pair_lengths(tracks_out, all_pads, pcb.board_bbox)
 
     return {
         "ok": len(unrouted) == 0,
@@ -753,6 +809,7 @@ def run_pcb_route_file(
     with_fanout_and_pour: bool = True,
     freerouting_jar: Path | None = None,
     stackup_code: str = "JLC04161H-7628",
+    board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     """High-level PCB routing orchestrator (`builtin` 45° Steiner A* or headless `freerouting` + post-route fanout/pour)."""
     docs = load_project_docs(project_path)
@@ -772,15 +829,25 @@ def run_pcb_route_file(
     r_res = route_pcb_builtin(
         pcb,
         grid_mil=grid_mil,
-        skip_plane_nets_on_4layer=(is_4layer and with_fanout_and_pour),
+        skip_plane_nets_on_4layer=(is_4layer and with_fanout_and_pour and board_plan is None),
         stackup_code=stackup_code,
+        board_plan=board_plan,
     )
     all_tracks = list(r_res["tracks"])
     all_vias = list(r_res["vias"])
     pours: list[PourSpec] = []
     pour_stats: dict[str, Any] = {}
 
-    if with_fanout_and_pour:
+    if with_fanout_and_pour and board_plan is not None:
+        if any(p.net == "GND" for c in pcb.components.values() for p in c.pads):
+            x1, y1, x2, y2 = pcb.board_bbox
+            inset = max(30.0, board_plan.fabrication.edge_clearance_mil)
+            polygon = [(x1 + inset, y1 + inset), (x2 - inset, y1 + inset),
+                       (x2 - inset, y2 - inset), (x1 + inset, y2 - inset)]
+            layer = 15 if is_4layer else 2
+            pours.append(PourSpec(net="GND", layer_id=layer, polygon=polygon, name="GND_REFERENCE", order=0))
+        pour_stats = {"pour_zones_created": len(pours), "explicit_copper_routing": True}
+    elif with_fanout_and_pour:
         fp_res = synthesize_post_route_fanout_and_pours(pcb, all_tracks, all_vias)
         all_tracks.extend(fp_res["fanout_tracks"])
         all_vias.extend(fp_res["fanout_vias"])

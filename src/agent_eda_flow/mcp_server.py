@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.7.0 (30 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.8.0 (33 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from . import __version__
 from .audit import audit_enet_data
 from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
-from .bom_optimizer import optimize_bom_from_enet
+from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
 from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
@@ -21,8 +21,9 @@ from .eprj3_bridge import (
     run_full_eprj3_gates,
 )
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
-from .handoff import write_handoff_files
+from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
+from .lens import run_lens_file
 from .lib_builder import build_custom_part_in_eprj3
 from .pcb_audit import audit_pcb_file
 from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
@@ -40,6 +41,7 @@ from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_gen import generate_spice_deck
+from .tapeout_signoff import run_tapeout_mutation_benchmark, run_tapeout_signoff_file
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -144,7 +146,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_auto_layout",
-        "description": "One-click autonomous PCB compiler: Stackup SI Profile -> Pin-Rotation SA Place + Inline TVS -> Steiner/Freerouting Route + Diff Tuning -> Pour -> Silk -> 10-Gate + IPC-2152 PI + Official eprj3 DRC.",
+        "description": "Place, route and audit a PCB. Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -155,6 +157,8 @@ TOOLS: list[dict[str, Any]] = [
                 "grid_mil": {"type": "number"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
+                "board_plan_path": {"type": "string", "description": "Path to an agent-eda-flow/board-plan/v1 JSON file"},
+                "native_verify": {"type": "boolean", "description": "Run the installed EasyEDA client headless on a copy and export Gerber after native DRC"},
                 "svg_out": {"type": "string"},
                 "ibom_out": {"type": "string"},
             },
@@ -233,12 +237,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_bom_optimize",
-        "description": "Analyze JLCPCB Basic vs Extended (¥20/part) SMT feeder setup fees and suggest 1:1 Basic Part C-code swaps.",
+        "description": "Analyze JLCPCB Basic vs Extended (¥20/part) SMT feeder setup fees, suggest 1:1 Basic Part C-code swaps, and optionally export LCSC shopping-cart CSV.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "live_stock": {"type": "boolean"},
+                "cart_csv_out": {"type": "string"},
+                "board_sets": {"type": "integer"},
             },
             "required": ["project_path"],
         },
@@ -271,13 +277,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_diff_revisions",
-        "description": "Compare two .eprj3 or .epro2 hardware revisions (Netlist/BOM diff + Red/Green visual PCB copper diff SVG).",
+        "description": "Compare two .eprj3 or .epro2 hardware revisions (Red/Green visual PCB diff SVG + High-Risk ECO triage + board-plan anchor lock 0-drift proof).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "old_path": {"type": "string"},
                 "new_path": {"type": "string"},
                 "svg_out": {"type": "string"},
+                "board_plan_path": {"type": "string"},
+                "eco_md_out": {"type": "string"},
             },
             "required": ["old_path", "new_path"],
         },
@@ -296,15 +304,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_review_snapshot",
-        "description": "Context-economic 1-shot full hardware review: runs Spec + Netlist + Physics/ESD + BOM Feeder Cost + 10-Gate PCB Audit + emits pcb_audit.svg & ibom.html in one call.",
+        "description": "Context-economic 1-shot full hardware review: runs Spec + Netlist + Physics/Voltage-Propagation + BOM + 10-Gate PCB + 6-Gate Sign-Off + emits SVGs, ibom.html & signoff_workbench.html.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "spec_path": {"type": "string"},
                 "out_dir": {"type": "string"},
+                "html_out": {"type": "string"},
                 "pcb_title": {"type": "string"},
                 "live_stock": {"type": "boolean"},
+                "compact": {"type": "boolean"},
             },
             "required": ["project_path"],
         },
@@ -405,7 +415,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pin_swap",
-        "description": "Optimize MCU four-edge pin assignments to eliminate ratsnest crossings, render Before/After ratsnest SVG, and optionally emit synced C11 board_pins.h.",
+        "description": "PinMux-safe MCU four-edge zero-crossing pin-swap optimizer (protects ADC/AF/Strapping & EXTI line mutex), renders Before/After SVG, and optionally syncs board_pins.h or .eprj3 copy.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -413,8 +423,56 @@ TOOLS: list[dict[str, Any]] = [
                 "mcu_des": {"type": "string"},
                 "svg_out": {"type": "string"},
                 "handoff_dir": {"type": "string"},
+                "apply_copy_dir": {"type": "string"},
                 "project_name": {"type": "string"},
                 "allow_rotation_search": {"type": "boolean"},
+                "enforce_pinmux": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_tapeout_signoff",
+        "description": "4-source physical tapeout sign-off: reconstructs physical copper islands from RS-274X Gerber & Excellon drills, checks duplicate drills, and cross-checks SCH/PCB/Variant/BOM/CPL (+ 24-mutant benchmark).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "gerber_path": {"type": "string"},
+                "bom_path": {"type": "string"},
+                "cpl_path": {"type": "string"},
+                "variant_name": {"type": "string"},
+                "self_test_golden": {"type": "boolean"},
+                "benchmark_mutations": {"type": "boolean"},
+                "require_full_fab": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_render_lens",
+        "description": "Render a high-magnification PCB microscope contact-sheet SVG (active_ics / polarized / connectors) with auto Bottom mirroring, Pin-1 target, +3mil solder-mask halo, CPL vector arrow & 0.5mm grid.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_svg": {"type": "string"},
+                "focus_group": {"type": "string", "enum": ["active_ics", "polarized", "connectors", "all"]},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "margin_mil": {"type": "number"},
+            },
+            "required": ["project_path", "out_svg"],
+        },
+    },
+    {
+        "name": "eda_verify_firmware_contract",
+        "description": "Bidirectionally audit existing C/C++ firmware headers/sources or CubeMX .ioc against schematic .eprj3/.enet to catch pin drift, reserved-pin misuse, multi-MCU contention & I2C pull-up/strap mismatches.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "firmware_path": {"type": "string"},
+                "mcu_des": {"type": "string"},
             },
             "required": ["project_path"],
         },
@@ -467,13 +525,15 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return run_autonomous_layout(
             Path(args["project_path"]),
             out_path=Path(args["out_path"]) if args.get("out_path") else None,
-            stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
+            stackup_code=args.get("stackup_code"),
             engine=str(args.get("engine", "builtin")),
             grid_mil=float(args.get("grid_mil", 15.0)),
             seed=int(args.get("seed", 42)),
             auto_resize_board=bool(args.get("auto_resize_board", True)),
             svg_out=Path(args["svg_out"]) if args.get("svg_out") else None,
             ibom_out=Path(args["ibom_out"]) if args.get("ibom_out") else None,
+            board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
+            native_verify=bool(args.get("native_verify", False)),
         )
     if name == "eda_pcb_pour_and_fanout":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -497,7 +557,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_solve_physics":
         return solve_schematic_physics(_load_any_netlist(args["project_path"]))
     if name == "eda_bom_optimize":
-        return optimize_bom_from_enet(_load_any_netlist(args["project_path"]), live_stock=bool(args.get("live_stock", False)))
+        bres = optimize_bom_from_enet(_load_any_netlist(args["project_path"]), live_stock=bool(args.get("live_stock", False)))
+        if args.get("cart_csv_out"):
+            bres["shopping_cart"] = export_jlcpcb_cart_csv(
+                bres, Path(args["cart_csv_out"]), board_sets=int(args.get("board_sets", 5))
+            )
+        return bres
     if name == "eda_pcb_audit":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
         return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p)
@@ -505,7 +570,15 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return export_ibom_html(Path(args["project_path"]), Path(args["out_html"]), pcb_title=args.get("pcb_title"))
     if name == "eda_diff_revisions":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
-        return diff_projects(Path(args["old_path"]), Path(args["new_path"]), svg_out=svg_p)
+        bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
+        eco_p = Path(args["eco_md_out"]) if args.get("eco_md_out") else None
+        return diff_projects(
+            Path(args["old_path"]),
+            Path(args["new_path"]),
+            svg_out=svg_p,
+            board_plan_path=bp_p,
+            eco_md_out=eco_p,
+        )
     if name == "eda_build_custom_part":
         return build_custom_part_in_eprj3(args["spec"], Path(args["eprj3_dir"]))
     if name == "eda_review_snapshot":
@@ -513,8 +586,10 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(args["project_path"]),
             spec_path=Path(args["spec_path"]) if args.get("spec_path") else None,
             out_dir=Path(args["out_dir"]) if args.get("out_dir") else None,
+            html_out=Path(args["html_out"]) if args.get("html_out") else None,
             pcb_title=args.get("pcb_title"),
             live_stock=bool(args.get("live_stock", False)),
+            compact=bool(args.get("compact", True)),
         )
     if name == "eda_calc_impedance":
         scode = str(args.get("stackup_code", "JLC04161H-7628"))
@@ -580,14 +655,45 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_pin_swap":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
         ho_d = Path(args["handoff_dir"]) if args.get("handoff_dir") else None
+        ap_d = Path(args["apply_copy_dir"]) if args.get("apply_copy_dir") else None
         return run_pin_swap_file(
             Path(args["project_path"]),
             mcu_des=args.get("mcu_des"),
             svg_out=svg_p,
             handoff_dir=ho_d,
+            apply_copy_dir=ap_d,
             project_name=str(args.get("project_name", "pinswap_board")),
             allow_rotation_search=bool(args.get("allow_rotation_search", True)),
+            enforce_pinmux=bool(args.get("enforce_pinmux", True)),
         )
+    if name == "eda_tapeout_signoff":
+        proj_p = Path(args["project_path"])
+        if args.get("benchmark_mutations"):
+            return run_tapeout_mutation_benchmark(proj_p)
+        return run_tapeout_signoff_file(
+            proj_p,
+            gerber_path=Path(args["gerber_path"]) if args.get("gerber_path") else None,
+            bom_path=Path(args["bom_path"]) if args.get("bom_path") else None,
+            cpl_path=Path(args["cpl_path"]) if args.get("cpl_path") else None,
+            variant_name=args.get("variant_name"),
+            self_test_golden=bool(args.get("self_test_golden", False)),
+            require_full_fab=bool(args.get("require_full_fab", False)),
+        )
+    if name == "eda_render_lens":
+        out_p = args.get("out_svg") or args.get("svg_out")
+        if not out_p:
+            raise ValueError("eda_render_lens requires 'out_svg' (or 'svg_out')")
+        return run_lens_file(
+            Path(args["project_path"]),
+            Path(out_p),
+            focus_group=str(args.get("focus_group", "active_ics")),
+            refs=list(args["refs"]) if args.get("refs") else None,
+            margin_mil=float(args.get("margin_mil", 95.0)),
+        )
+    if name == "eda_verify_firmware_contract":
+        enet = _load_any_netlist(args["project_path"])
+        fw_p = Path(args["firmware_path"]) if args.get("firmware_path") else None
+        return verify_firmware_pin_contract(enet, fw_p, mcu_des=args.get("mcu_des"))
     raise ValueError(f"Unknown MCP tool: {name}")
 
 
@@ -619,6 +725,6 @@ def run_mcp_stdio() -> int:
             resp = {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except Exception as exc:
             resp = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32000, "message": str(exc)}}
-        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     return 0

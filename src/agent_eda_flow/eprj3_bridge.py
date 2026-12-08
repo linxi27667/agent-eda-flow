@@ -80,13 +80,13 @@ def run_eprj3_script(subcommand: str, script_args: list[str]) -> dict[str, Any]:
     }
 
 
-def run_full_eprj3_gates(eprj3_dir: Path) -> dict[str, Any]:
+def run_full_eprj3_gates(eprj3_dir: Path, *, drc_options: list[str] | None = None) -> dict[str, Any]:
     """Run all 4 offline `easyeda-eprj3` checks (`validate`, `erc`, `lint-layout`, `drc`) on a `.eprj3` folder."""
     target = str(eprj3_dir.resolve())
     val = run_eprj3_script("validate", ["--dir", target, "--json"])
     erc = run_eprj3_script("erc", ["--dir", target, "--json"])
     lint = run_eprj3_script("lint-layout", ["--dir", target, "--json"])
-    drc = run_eprj3_script("drc", ["--dir", target, "--json"])
+    drc = run_eprj3_script("drc", ["--dir", target, "--json", *(drc_options or [])])
     return {
         "passed": val["ok"] and erc["ok"] and lint["ok"] and drc["ok"],
         "validate": val["data"] if val["data"] is not None else val["stdout"],

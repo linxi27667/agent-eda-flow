@@ -1,23 +1,28 @@
-"""MCU Four-Edge Zero-Crossing Pin-Swap Optimizer & Firmware Sync (`v0.7.0`).
+"""PinMux-Aware MCU Four-Edge Zero-Crossing Pin-Swap Optimizer & Firmware Sync (`v0.8.0`).
 
-Eliminates PCB ratsnest tangles BEFORE routing by solving cyclic angular assignment
-between swappable MCU perimeter pins and surrounding peripheral destinations:
+Eliminates PCB ratsnest tangles BEFORE routing while strictly enforcing hardware PinMux,
+ADC analog domain, MCU boot-strapping pins, dedicated peripheral AF buses, and STM32/GD32
+same-index `EXTI_n` interrupt-line mutual exclusion:
 
-  1. Protects all non-swappable hardware rails & dedicated pins (`GND/VCC/VDD/VCAP/
-     NRST/BOOT/SWD/OSC/XTAL/RF/ANT/USB/ETH`) automatically;
-  2. Computes exact geometric ratsnest segment crossings and Manhattan HPWL across
-     the four MCU edges (`NORTH / SOUTH / EAST / WEST`);
-  3. Evaluates all 4 MCU orientations (`0° / 90° / 180° / 270°`) + exact cyclic angular
-     matching on swappable pins to eliminate crossings and minimize wirelength;
-  4. Renders a high-contrast side-by-side Before/After Ratsnest SVG (`pin_swap_diff.svg`)
-     marking every eliminated crossing, and optionally emits an updated C11 `board_pins.h`.
+  1. Protects all non-swappable hardware rails, boot-strapping pins (`ESP32 GPIO0/3/45/46`,
+     `STM32 BOOT/SWD/OSC/RTC PC13..15`), and dedicated single-AF peripheral buses (`UART/SPI/I2C/CAN`);
+  2. Partitions swappable signals into hardware-valid equivalence classes (`GPIO_DIGITAL`,
+     `ADC_ANALOG`, or validated same-AF peripheral remap sets) so analog inputs never land on
+     digital-only pins and hardware buses never drift onto invalid GPIO pins;
+  3. Enforces `EXTI_n` line mutual exclusion (`PA_n / PB_n / ...` cannot share `n` across distinct
+     interrupt signals `IRQ/INT/EXTI/FAULT`);
+  4. Solves cyclic angular assignment + deterministic 2-opt uncrossing across all 4 MCU orientations
+     (`0° / 90° / 180° / 270°`), renders Before/After SVG, optionally rewrites an `.eprj3` copy with
+     netlist conservation proof, and emits synced C11 `board_pins.h` (`pinInfoMap`-accurate).
 """
 
 from __future__ import annotations
 
 import html
+import json
 import math
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +37,114 @@ from .handoff import write_handoff_files
 
 FIXED_PIN_NET_RE = re.compile(
     r"^(GND|AGND|PGND|DGND|VSSA|VDDA.*|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|"
-    r"VCAP.*|NRST|RESET|BOOT\d*|SWDIO|SWCLK|SWO|JTAG.*|HSE.*|LSE.*|XTAL.*|OSC.*|"
+    r"VCAP.*|NRST|RESET|CHIP_PU|EN|BOOT\d*|SWDIO|SWCLK|SWO|JTAG.*|HSE.*|LSE.*|XTAL.*|OSC.*|"
     r"ANT_.*|RF_.*|USB_D[PMN].*|ETH_.*|RMII_.*|NC|DNC|3V3|5V|12V|24V|1V8)$",
     re.IGNORECASE,
 )
+
+ADC_SIGNAL_RE = re.compile(r"(^|_)(ADC\d*|AIN\d*|VSENSE|ISENSE|NTC|BAT_ADC|V_MON)($|_|\d)", re.IGNORECASE)
+IRQ_SIGNAL_RE = re.compile(r"(^|_)(IRQ|INT\d*|EXTI\d*|NIRQ|ALERT|DRDY|FAULT)($|_|\d)", re.IGNORECASE)
+DEDICATED_BUS_RE = re.compile(
+    r"(U?SART\d+_(?:TX|RX|CTS|RTS|CK)|UART\d+_(?:TX|RX)|SPI\d+_(?:SCK|CLK|MISO|MOSI)|"
+    r"I2C\d+_(?:SCL|SDA)|CAN\d+_(?:TX|RX)|SDIO_\w+|QSPI_\w+|DAC\d*_\w+|MCO\d*)",
+    re.IGNORECASE,
+)
+
+STM_PORT_PIN_RE = re.compile(r"^P([A-I])(\d{1,2})\b", re.IGNORECASE)
+ESP_GPIO_PIN_RE = re.compile(r"^(?:GPIO|IO)(\d{1,2})\b", re.IGNORECASE)
+
+# Hardware boot-strapping or restricted low-drive RTC domain pins
+ESP32_STRAPPING_PINS = {"GPIO0", "IO0", "GPIO3", "IO3", "GPIO45", "IO45", "GPIO46", "IO46"}
+STM32_RESTRICTED_PINS = {"PA13", "PA14", "PB2", "PH0", "PH1", "PC13", "PC14", "PC15"}
+
+# Built-in STM32F4 / STM32F1 ADC-capable pin codes (Datasheet ADC1/2/3 channel table)
+STM32_ADC_PINS = {
+    "PA0", "PA1", "PA2", "PA3", "PA4", "PA5", "PA6", "PA7",
+    "PB0", "PB1",
+    "PC0", "PC1", "PC2", "PC3", "PC4", "PC5",
+    "PF3", "PF4", "PF5", "PF6", "PF7", "PF8", "PF9", "PF10",
+}
+ESP32S3_ADC_PINS = {f"GPIO{i}" for i in range(1, 21)} | {f"IO{i}" for i in range(1, 21)}
+
+# Built-in STM32F4 Alternate-Function legal remap sets for common peripheral roles
+STM32F4_AF_REMAP_TABLE: dict[str, set[str]] = {
+    "USART1_TX": {"PA9", "PB6"},
+    "USART1_RX": {"PA10", "PB7"},
+    "USART2_TX": {"PA2", "PD5"},
+    "USART2_RX": {"PA3", "PD6"},
+    "USART3_TX": {"PB10", "PC10", "PD8"},
+    "USART3_RX": {"PB11", "PC11", "PD9"},
+    "UART4_TX": {"PA0", "PC10"},
+    "UART4_RX": {"PA1", "PC11"},
+    "SPI1_SCK": {"PA5", "PB3"},
+    "SPI1_MISO": {"PA6", "PB4"},
+    "SPI1_MOSI": {"PA7", "PB5"},
+    "SPI2_SCK": {"PB10", "PB13", "PI1"},
+    "SPI2_MISO": {"PB14", "PC2", "PI2"},
+    "SPI2_MOSI": {"PB15", "PC3", "PI3"},
+    "SPI3_SCK": {"PB3", "PC10"},
+    "SPI3_MISO": {"PB4", "PC11"},
+    "SPI3_MOSI": {"PB5", "PC12"},
+    "I2C1_SCL": {"PB6", "PB8"},
+    "I2C1_SDA": {"PB7", "PB9"},
+    "I2C2_SCL": {"PB10", "PF1"},
+    "I2C2_SDA": {"PB11", "PF0"},
+    "CAN1_RX": {"PA11", "PB8", "PD0"},
+    "CAN1_TX": {"PA12", "PB9", "PD1"},
+    "CAN2_RX": {"PB5", "PB12"},
+    "CAN2_TX": {"PB6", "PB13"},
+}
+
+
+def _normalize_pin_token(raw_name: str) -> str:
+    s = (raw_name or "").strip().split("/")[0].split("(")[0].strip().upper()
+    m_stm = STM_PORT_PIN_RE.match(s)
+    if m_stm:
+        return f"P{m_stm.group(1).upper()}{int(m_stm.group(2))}"
+    m_esp = ESP_GPIO_PIN_RE.match(s)
+    if m_esp:
+        return f"GPIO{int(m_esp.group(1))}"
+    return s
+
+
+def _extract_exti_line(pin_token: str) -> int | None:
+    m = STM_PORT_PIN_RE.match(pin_token or "")
+    if m:
+        return int(m.group(2))
+    return None
+
+
+def _classify_signal_domain(net_name: str, *, is_esp32: bool = False) -> tuple[str, str | None]:
+    """Return `(domain_class, bus_role)` for a signal net."""
+    if ADC_SIGNAL_RE.search(net_name):
+        return ("ADC_ANALOG", None)
+    m_bus = DEDICATED_BUS_RE.search(net_name)
+    if m_bus:
+        role = m_bus.group(1).upper().replace("UART1_", "USART1_").replace("UART2_", "USART2_").replace("UART3_", "USART3_")
+        role = role.replace("_CLK", "_SCK")
+        if is_esp32 and not role.startswith(("SDIO_", "QSPI_", "DAC", "MCO")):
+            # ESP32 GPIO Matrix allows routing UART/SPI/I2C/TWAI onto general non-strapping GPIOs
+            return ("GPIO_DIGITAL", role)
+        return ("DEDICATED_AF", role)
+    return ("GPIO_DIGITAL", None)
+
+
+def _pad_supports_domain(pin_token: str, domain: str, bus_role: str | None, *, is_esp32: bool) -> bool:
+    """Verify whether physical `pin_token` can legally host a signal of `domain`."""
+    if not pin_token:
+        # When symbol pin names are unavailable, keep signals strictly inside their initial domain pool
+        return domain != "DEDICATED_AF"
+    if domain == "ADC_ANALOG":
+        if is_esp32:
+            return pin_token in ESP32S3_ADC_PINS
+        if STM_PORT_PIN_RE.match(pin_token):
+            return pin_token in STM32_ADC_PINS
+        return True
+    if domain == "DEDICATED_AF":
+        if bus_role and bus_role in STM32F4_AF_REMAP_TABLE:
+            return pin_token in STM32F4_AF_REMAP_TABLE[bus_role]
+        return False
+    return True
 
 
 def _edge_label(dx: float, dy: float) -> str:
@@ -55,7 +164,6 @@ def _segments_properly_cross(
     q2: tuple[float, float],
 ) -> tuple[float, float] | None:
     """Return intersection point `(ix, iy)` if open segments `(p1,p2)` and `(q1,q2)` strictly cross."""
-    # Ignore shared endpoints
     for a in (p1, p2):
         for b in (q1, q2):
             if math.hypot(a[0] - b[0], a[1] - b[1]) < 1.0:
@@ -106,17 +214,55 @@ def _rotate_pt(x: float, y: float, cx: float, cy: float, delta_deg: float) -> tu
     return (cx + dx * math.cos(rad) - dy * math.sin(rad), cy + dx * math.sin(rad) + dy * math.sin(rad))
 
 
+def _count_exti_conflicts(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Detect STM32/GD32 same-index `EXTI_n` interrupt conflicts among assigned IRQ signals."""
+    by_line: dict[int, list[tuple[str, str, str]]] = {}
+    for rp, tgt in pairs:
+        if tgt.get("is_irq"):
+            line = _extract_exti_line(rp.get("pin_token", ""))
+            if line is not None:
+                by_line.setdefault(line, []).append((str(rp["pin"]), rp.get("pin_token", ""), str(tgt["net"])))
+    conflicts: list[dict[str, Any]] = []
+    for line, items in sorted(by_line.items()):
+        if len(items) > 1:
+            conflicts.append(
+                {
+                    "exti_line": f"EXTI{line}",
+                    "contending_assignments": [
+                        {"pin": pnum, "pin_name": ptok, "net": net} for pnum, ptok, net in items
+                    ],
+                }
+            )
+    return conflicts
+
+
+def _can_assign(rp: dict[str, Any], tgt: dict[str, Any], *, is_esp32: bool, enforce_pinmux: bool) -> bool:
+    if not enforce_pinmux:
+        return True
+    if rp["swap_group"] != tgt["swap_group"]:
+        return False
+    ptok = rp.get("pin_token", "")
+    if ptok:
+        return _pad_supports_domain(ptok, tgt["domain"], tgt["bus_role"], is_esp32=is_esp32)
+    return True
+
+
 def optimize_mcu_pin_swap(
     pcb: ParsedPcb,
     *,
     mcu_des: str | None = None,
     allow_rotation_search: bool = True,
+    pin_names: dict[str, str] | None = None,
+    mcu_mpn: str | None = None,
+    enforce_pinmux: bool = True,
 ) -> dict[str, Any]:
-    """Solve optimal four-edge zero-crossing pin assignment for the target MCU on `pcb`."""
+    """Solve PinMux-legal, EXTI-conflict-free four-edge zero-crossing pin assignment for `pcb`."""
     mcu = _pick_mcu(pcb, mcu_des)
     mx, my = mcu.x, mcu.y
+    effective_mpn = (mcu_mpn or mcu.mpn or "").upper()
+    is_esp32 = "ESP32" in effective_mpn
+    pname_lookup = {str(k): _normalize_pin_token(v) for k, v in (pin_names or {}).items()}
 
-    # Map each non-MCU net to external destination centroids & component refs
     ext_targets: dict[str, list[tuple[float, float, str]]] = {}
     for des, comp in pcb.components.items():
         if des == mcu.designator:
@@ -125,38 +271,88 @@ def optimize_mcu_pin_swap(
             if p.net:
                 ext_targets.setdefault(p.net, []).append((p.x, p.y, des))
 
-    swappable_pads: list[dict[str, Any]] = []
+    raw_candidates: list[dict[str, Any]] = []
     fixed_pins: list[dict[str, Any]] = []
 
     for p in mcu.pads:
         net = (p.net or "").strip()
+        ptok = pname_lookup.get(str(p.num), "")
+        edge = _edge_label(p.x - mx, p.y - my)
+
         if not net or FIXED_PIN_NET_RE.match(net) or net not in ext_targets:
-            fixed_pins.append({"pin": p.num, "net": net or "NC", "edge": _edge_label(p.x - mx, p.y - my)})
+            fixed_pins.append(
+                {"pin": p.num, "pin_name": ptok, "net": net or "NC", "edge": edge, "reason": "power_or_dedicated_rail"}
+            )
             continue
+
+        if enforce_pinmux and ptok in (ESP32_STRAPPING_PINS | STM32_RESTRICTED_PINS):
+            fixed_pins.append(
+                {"pin": p.num, "pin_name": ptok, "net": net, "edge": edge, "reason": "boot_strapping_or_rtc_restricted"}
+            )
+            continue
+
+        domain, bus_role = _classify_signal_domain(net, is_esp32=is_esp32)
         pts = ext_targets[net]
         tx = sum(x for x, _, _ in pts) / len(pts)
         ty = sum(y for _, y, _ in pts) / len(pts)
         refs = sorted({r for _, _, r in pts})
-        swappable_pads.append(
+        raw_candidates.append(
             {
                 "pin": p.num,
+                "pin_token": ptok,
                 "x": p.x,
                 "y": p.y,
                 "net": net,
                 "tx": tx,
                 "ty": ty,
                 "refs": refs,
-                "edge": _edge_label(p.x - mx, p.y - my),
+                "edge": edge,
+                "domain": domain,
+                "bus_role": bus_role,
+                "is_irq": bool(IRQ_SIGNAL_RE.search(net)),
             }
         )
+
+    # Lock dedicated AF peripheral pins unless >=2 exposed pads legally share the exact AF role
+    af_role_counts: dict[str, int] = {}
+    for c in raw_candidates:
+        if c["domain"] == "DEDICATED_AF" and c["bus_role"]:
+            if c["pin_token"] and c["bus_role"] in STM32F4_AF_REMAP_TABLE and c["pin_token"] in STM32F4_AF_REMAP_TABLE[c["bus_role"]]:
+                af_role_counts[c["bus_role"]] = af_role_counts.get(c["bus_role"], 0) + 1
+
+    swappable_pads: list[dict[str, Any]] = []
+    for c in raw_candidates:
+        if enforce_pinmux and c["domain"] == "DEDICATED_AF":
+            role = c["bus_role"] or ""
+            if af_role_counts.get(role, 0) < 2:
+                fixed_pins.append(
+                    {
+                        "pin": c["pin"],
+                        "pin_name": c["pin_token"],
+                        "net": c["net"],
+                        "edge": c["edge"],
+                        "reason": f"dedicated_peripheral_af:{role or c['net']}",
+                    }
+                )
+                continue
+            c["swap_group"] = f"AF:{role}"
+        elif enforce_pinmux:
+            c["swap_group"] = c["domain"]
+        else:
+            c["swap_group"] = "UNCONSTRAINED"
+        swappable_pads.append(c)
 
     if len(swappable_pads) < 2:
         return {
             "ok": True,
             "pcb_title": pcb.title,
             "mcu_designator": mcu.designator,
+            "pinmux_enforced": enforce_pinmux,
             "swappable_count": len(swappable_pads),
             "fixed_pins_preserved": len(fixed_pins),
+            "fixed_pin_details": fixed_pins,
+            "equivalence_groups": {},
+            "exti_conflicts_after": 0,
             "recommended_mcu_rotation_delta_deg": 0,
             "before_crossings": 0,
             "after_crossings": 0,
@@ -164,72 +360,140 @@ def optimize_mcu_pin_swap(
             "before_hpwl_mil": 0.0,
             "after_hpwl_mil": 0.0,
             "hpwl_saved_pct": 0.0,
+            "swaps_required": 0,
             "swap_table": [],
             "_render_data": None,
         }
 
-    # Baseline metrics before swap
     before_edges = [((sp["x"], sp["y"]), (sp["tx"], sp["ty"])) for sp in swappable_pads]
     before_cross_pts = _count_crossings(before_edges)
     before_hpwl = sum(abs(sp["x"] - sp["tx"]) + abs(sp["y"] - sp["ty"]) for sp in swappable_pads)
 
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for sp in swappable_pads:
+        groups.setdefault(sp["swap_group"], []).append(sp)
+
     rot_candidates = (0, 90, 180, 270) if allow_rotation_search else (0,)
     best_solution: dict[str, Any] | None = None
 
-    # Sort target nets once by counter-clockwise bearing around MCU centroid
-    target_items = [
-        {
-            "net": sp["net"],
-            "tx": sp["tx"],
-            "ty": sp["ty"],
-            "refs": sp["refs"],
-            "theta": math.atan2(sp["ty"] - my, sp["tx"] - mx),
-        }
-        for sp in swappable_pads
-    ]
-    target_items.sort(key=lambda t: t["theta"])
-
-    m = len(swappable_pads)
     for rot_deg in rot_candidates:
-        rot_pads = []
-        for sp in swappable_pads:
-            rx, ry = _rotate_pt(sp["x"], sp["y"], mx, my, float(rot_deg))
-            rot_pads.append(
-                {
-                    "pin": sp["pin"],
-                    "old_net": sp["net"],
-                    "x": rx,
-                    "y": ry,
-                    "edge": _edge_label(rx - mx, ry - my),
-                    "theta": math.atan2(ry - my, rx - mx),
-                }
-            )
-        rot_pads.sort(key=lambda rp: rp["theta"])
+        # 1. Solve initial optimal cyclic angular assignment independently within each PinMux equivalence group
+        combined_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for _gname, g_items in sorted(groups.items()):
+            gm = len(g_items)
+            rot_pads = []
+            targets = []
+            for sp in g_items:
+                rx, ry = _rotate_pt(sp["x"], sp["y"], mx, my, float(rot_deg))
+                rot_pads.append(
+                    {
+                        "pin": sp["pin"],
+                        "pin_token": sp["pin_token"],
+                        "old_net": sp["net"],
+                        "x": rx,
+                        "y": ry,
+                        "edge": _edge_label(rx - mx, ry - my),
+                        "theta": math.atan2(ry - my, rx - mx),
+                        "swap_group": sp["swap_group"],
+                    }
+                )
+                targets.append(
+                    {
+                        "net": sp["net"],
+                        "tx": sp["tx"],
+                        "ty": sp["ty"],
+                        "refs": sp["refs"],
+                        "theta": math.atan2(sp["ty"] - my, sp["tx"] - mx),
+                        "domain": sp["domain"],
+                        "bus_role": sp["bus_role"],
+                        "swap_group": sp["swap_group"],
+                        "is_irq": sp["is_irq"],
+                    }
+                )
+            rot_pads.sort(key=lambda rp: rp["theta"])
+            targets.sort(key=lambda t: t["theta"])
 
-        # Try all M cyclic shifts of the sorted target bearings against sorted perimeter pads
-        for shift in range(m):
-            cand_pairs = []
-            cand_edges = []
-            cand_hpwl = 0.0
-            for idx in range(m):
-                rp = rot_pads[idx]
-                tgt = target_items[(idx + shift) % m]
-                cand_pairs.append((rp, tgt))
-                cand_edges.append(((rp["x"], rp["y"]), (tgt["tx"], tgt["ty"])))
-                cand_hpwl += abs(rp["x"] - tgt["tx"]) + abs(rp["y"] - tgt["ty"])
+            best_grp_pairs: list[tuple[dict[str, Any], dict[str, Any]]] | None = None
+            best_grp_score: tuple[int, int, float] | None = None
 
-            cross_pts = _count_crossings(cand_edges)
-            # Small tie-breaker preferring 0-deg rotation when crossings & HPWL are close
-            rot_tie = 0.0 if rot_deg == 0 else 15.0
-            score = (len(cross_pts), round(cand_hpwl + rot_tie, 2))
-            if best_solution is None or score < best_solution["score"]:
-                best_solution = {
-                    "score": score,
-                    "rot_deg": rot_deg,
-                    "pairs": cand_pairs,
-                    "cross_pts": cross_pts,
-                    "hpwl": cand_hpwl,
-                }
+            for shift in range(gm):
+                cand_g: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                valid = True
+                for idx in range(gm):
+                    rp = rot_pads[idx]
+                    tgt = targets[(idx + shift) % gm]
+                    if not _can_assign(rp, tgt, is_esp32=is_esp32, enforce_pinmux=enforce_pinmux):
+                        valid = False
+                        break
+                    cand_g.append((rp, tgt))
+                if not valid:
+                    continue
+                g_edges = [((a["x"], a["y"]), (b["tx"], b["ty"])) for a, b in cand_g]
+                g_cross = len(_count_crossings(g_edges))
+                g_exti = len(_count_exti_conflicts(cand_g)) if enforce_pinmux else 0
+                g_hpwl = sum(abs(a["x"] - b["tx"]) + abs(a["y"] - b["ty"]) for a, b in cand_g)
+                sc = (g_exti, g_cross, round(g_hpwl, 2))
+                if best_grp_score is None or sc < best_grp_score:
+                    best_grp_score = sc
+                    best_grp_pairs = cand_g
+
+            if best_grp_pairs is None:
+                # Fallback identity mapping inside group if PinMux forbids cyclic shift
+                id_map = {t["net"]: t for t in targets}
+                best_grp_pairs = [(rp, id_map[rp["old_net"]]) for rp in rot_pads]
+            combined_pairs.extend(best_grp_pairs)
+
+        # 2. Deterministic intra-group 2-opt refinement to resolve any cross-group crossings or EXTI line collisions
+        def _eval_full(pairs: list[tuple[dict[str, Any], dict[str, Any]]]) -> tuple[int, int, float]:
+            exti_c = len(_count_exti_conflicts(pairs)) if enforce_pinmux else 0
+            ed = [((a["x"], a["y"]), (b["tx"], b["ty"])) for a, b in pairs]
+            cr_c = len(_count_crossings(ed))
+            hp = sum(abs(a["x"] - b["tx"]) + abs(a["y"] - b["ty"]) for a, b in pairs)
+            return (exti_c, cr_c, round(hp, 2))
+
+        cur_score = _eval_full(combined_pairs)
+        n_total = len(combined_pairs)
+        for _pass in range(4):
+            improved = False
+            for i in range(n_total):
+                for j in range(i + 1, n_total):
+                    rp_i, tgt_i = combined_pairs[i]
+                    rp_j, tgt_j = combined_pairs[j]
+                    if rp_i["swap_group"] != rp_j["swap_group"]:
+                        continue
+                    if not (
+                        _can_assign(rp_i, tgt_j, is_esp32=is_esp32, enforce_pinmux=enforce_pinmux)
+                        and _can_assign(rp_j, tgt_i, is_esp32=is_esp32, enforce_pinmux=enforce_pinmux)
+                    ):
+                        continue
+                    combined_pairs[i] = (rp_i, tgt_j)
+                    combined_pairs[j] = (rp_j, tgt_i)
+                    cand_sc = _eval_full(combined_pairs)
+                    if cand_sc < cur_score:
+                        cur_score = cand_sc
+                        improved = True
+                    else:
+                        combined_pairs[i] = (rp_i, tgt_i)
+                        combined_pairs[j] = (rp_j, tgt_j)
+            if not improved:
+                break
+
+        final_edges = [((a["x"], a["y"]), (b["tx"], b["ty"])) for a, b in combined_pairs]
+        cross_pts = _count_crossings(final_edges)
+        exti_conflicts = _count_exti_conflicts(combined_pairs) if enforce_pinmux else []
+        cand_hpwl = sum(abs(a["x"] - b["tx"]) + abs(a["y"] - b["ty"]) for a, b in combined_pairs)
+        rot_tie = 0.0 if rot_deg == 0 else 15.0
+        total_score = (len(exti_conflicts), len(cross_pts), round(cand_hpwl + rot_tie, 2))
+
+        if best_solution is None or total_score < best_solution["score"]:
+            best_solution = {
+                "score": total_score,
+                "rot_deg": rot_deg,
+                "pairs": list(combined_pairs),
+                "cross_pts": cross_pts,
+                "exti_conflicts": exti_conflicts,
+                "hpwl": cand_hpwl,
+            }
 
     assert best_solution is not None
     after_cross_pts = best_solution["cross_pts"]
@@ -237,10 +501,15 @@ def optimize_mcu_pin_swap(
     best_rot = best_solution["rot_deg"]
 
     swap_table: list[dict[str, Any]] = []
-    for rp, tgt in sorted(best_solution["pairs"], key=lambda pair: str(pair[0]["pin"])):
+    for rp, tgt in sorted(
+        best_solution["pairs"],
+        key=lambda pair: (int(pair[0]["pin"]) if str(pair[0]["pin"]).isdigit() else 9999, str(pair[0]["pin"])),
+    ):
         swap_table.append(
             {
                 "pin": rp["pin"],
+                "pin_name": rp.get("pin_token", ""),
+                "swap_group": rp["swap_group"],
                 "edge": rp["edge"],
                 "old_net": rp["old_net"],
                 "new_net": tgt["net"],
@@ -261,8 +530,13 @@ def optimize_mcu_pin_swap(
         "ok": True,
         "pcb_title": pcb.title,
         "mcu_designator": mcu.designator,
-        "swappable_count": m,
+        "pinmux_enforced": enforce_pinmux,
+        "swappable_count": len(swappable_pads),
         "fixed_pins_preserved": len(fixed_pins),
+        "fixed_pin_details": fixed_pins,
+        "equivalence_groups": {k: len(v) for k, v in sorted(groups.items())},
+        "exti_conflicts_after": len(best_solution["exti_conflicts"]),
+        "exti_conflict_details": best_solution["exti_conflicts"],
         "recommended_mcu_rotation_delta_deg": best_rot,
         "before_crossings": len(before_cross_pts),
         "after_crossings": len(after_cross_pts),
@@ -304,22 +578,30 @@ def render_pin_swap_svg(pcb: ParsedPcb, result: dict[str, Any]) -> str:
         '<rect width="100%" height="100%" fill="#091118"/>',
         f'<rect x="0" y="0" width="{canvas_w}" height="{header_h}" fill="#111C26"/>',
         f'<text x="24" y="30" fill="#F8FAFC" font-family="Segoe UI, sans-serif" font-size="19" font-weight="bold">'
-        f'agent-eda-flow MCU Four-Edge Zero-Crossing Pin-Swap — {html.escape(pcb.title)} ({html.escape(result["mcu_designator"])})</text>',
+        f'agent-eda-flow PinMux-Safe MCU Four-Edge Pin-Swap — {html.escape(pcb.title)} ({html.escape(result["mcu_designator"])})</text>',
         f'<text x="24" y="54" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
         f'Crossings: {result["before_crossings"]} -&gt; {result["after_crossings"]} (-{result["crossings_eliminated_pct"]}%) | '
         f'HPWL: {result["before_hpwl_mil"]} -&gt; {result["after_hpwl_mil"]} mil (-{result["hpwl_saved_pct"]}%) | '
-        f'Fixed Rails Preserved: {result["fixed_pins_preserved"]} | Swaps: {result["swaps_required"]}</text>',
+        f'Fixed/AF Locked: {result["fixed_pins_preserved"]} | EXTI Conflicts: {result.get("exti_conflicts_after", 0)} | Swaps: {result["swaps_required"]}</text>',
     ]
 
     badge_col = "#10B981" if result["after_crossings"] == 0 else "#F59E0B"
-    badge_txt = f"ZERO CROSSINGS ({result['before_crossings']} -> 0)" if result["after_crossings"] == 0 else f"REDUCED ({result['before_crossings']} -> {result['after_crossings']})"
-    svg.append(f'<rect x="{canvas_w - 300}" y="18" width="276" height="38" rx="6" fill="{badge_col}" fill-opacity="0.16" stroke="{badge_col}" stroke-width="1.8"/>')
-    svg.append(f'<text x="{canvas_w - 162}" y="42" text-anchor="middle" fill="{badge_col}" font-family="Consolas, monospace" font-size="14" font-weight="bold">{html.escape(badge_txt)}</text>')
+    badge_txt = (
+        f"ZERO CROSSINGS ({result['before_crossings']} -> 0)"
+        if result["after_crossings"] == 0
+        else f"REDUCED ({result['before_crossings']} -> {result['after_crossings']})"
+    )
+    svg.append(
+        f'<rect x="{canvas_w - 300}" y="18" width="276" height="38" rx="6" fill="{badge_col}" fill-opacity="0.16" stroke="{badge_col}" stroke-width="1.8"/>'
+    )
+    svg.append(
+        f'<text x="{canvas_w - 162}" y="42" text-anchor="middle" fill="{badge_col}" font-family="Consolas, monospace" font-size="14" font-weight="bold">{html.escape(badge_txt)}</text>'
+    )
 
     scale = min((panel_w - 48) / vw, (panel_h - 68) / vh)
     panels = [
         ("BEFORE PIN-SWAP — Tangled Ratsnest", "#EF4444", 16, header_h + gap, False),
-        ("AFTER PIN-SWAP — Four-Edge Zero-Crossing Fanout", "#10B981", 16 + panel_w + gap, header_h + gap, True),
+        ("AFTER PIN-SWAP — PinMux-Safe Four-Edge Fanout", "#10B981", 16 + panel_w + gap, header_h + gap, True),
     ]
 
     for title, accent, px0, py0, is_after in panels:
@@ -335,10 +617,13 @@ def render_pin_swap_svg(pcb: ParsedPcb, result: dict[str, Any]) -> str:
         svg.append(f'<rect x="{px0}" y="{py0}" width="{panel_w}" height="{panel_h}" rx="8" fill="#0E1720" stroke="#1E293B"/>')
         svg.append(f'<rect x="{px0}" y="{py0}" width="{panel_w}" height="32" rx="8" fill="#132230"/>')
         svg.append(f'<circle cx="{px0 + 16}" cy="{py0 + 16}" r="5" fill="{accent}"/>')
-        svg.append(f'<text x="{px0 + 28}" y="{py0 + 21}" fill="#E2E8F0" font-family="Segoe UI, sans-serif" font-size="13" font-weight="bold">{html.escape(title)}</text>')
+        svg.append(
+            f'<text x="{px0 + 28}" y="{py0 + 21}" fill="#E2E8F0" font-family="Segoe UI, sans-serif" font-size="13" font-weight="bold">{html.escape(title)}</text>'
+        )
 
-        # Board & components
-        svg.append(f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#10231C" stroke="#34D399" stroke-width="1.5"/>')
+        svg.append(
+            f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#10231C" stroke="#34D399" stroke-width="1.5"/>'
+        )
         for des, comp in pcb.components.items():
             cx1, cy1, cx2, cy2 = comp.bbox
             is_mcu = des == result["mcu_designator"]
@@ -360,24 +645,26 @@ def render_pin_swap_svg(pcb: ParsedPcb, result: dict[str, Any]) -> str:
                     svg.append(f'<circle cx="{tx(sp["x"]):.1f}" cy="{ty(sp["y"]):.1f}" r="3.5" fill="#FBBF24"/>')
                 for cxp, cyp in rdata["before_cross_pts"]:
                     px, py = tx(cxp), ty(cyp)
-                    svg.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="8" fill="#EF4444" fill-opacity="0.25" stroke="#EF4444" stroke-width="1.8"/>')
+                    svg.append(
+                        f'<circle cx="{px:.1f}" cy="{py:.1f}" r="8" fill="#EF4444" fill-opacity="0.25" stroke="#EF4444" stroke-width="1.8"/>'
+                    )
                     svg.append(f'<line x1="{px - 4:.1f}" y1="{py - 4:.1f}" x2="{px + 4:.1f}" y2="{py + 4:.1f}" stroke="#FF4D4D" stroke-width="2"/>')
                     svg.append(f'<line x1="{px + 4:.1f}" y1="{py - 4:.1f}" x2="{px - 4:.1f}" y2="{py + 4:.1f}" stroke="#FF4D4D" stroke-width="2"/>')
             else:
                 for rp, tgt in rdata["after_pairs"]:
+                    col = "#A78BFA" if tgt.get("domain") == "ADC_ANALOG" else "#22D3EE"
                     svg.append(
-                        f'<line x1="{tx(rp["x"]):.1f}" y1="{ty(rp["y"]):.1f}" x2="{tx(tgt["tx"]):.1f}" y2="{ty(tgt["ty"]):.1f}" stroke="#22D3EE" stroke-width="2.2" stroke-opacity="0.9"/>'
+                        f'<line x1="{tx(rp["x"]):.1f}" y1="{ty(rp["y"]):.1f}" x2="{tx(tgt["tx"]):.1f}" y2="{ty(tgt["ty"]):.1f}" stroke="{col}" stroke-width="2.2" stroke-opacity="0.9"/>'
                     )
                     svg.append(f'<circle cx="{tx(rp["x"]):.1f}" cy="{ty(rp["y"]):.1f}" r="3.5" fill="#34D399"/>')
 
-    # Footer swap summary
     fy = header_h + panel_h + gap * 2
     svg.append(f'<rect x="16" y="{fy}" width="{canvas_w - 32}" height="82" rx="8" fill="#0F1A24" stroke="#1E293B"/>')
     swaps = [r for r in result["swap_table"] if r["old_net"] != r["new_net"]]
     summary_line = ", ".join(f"Pin {r['pin']}({r['edge']}): {r['old_net']} -> {r['new_net']}" for r in swaps[:6])
     svg.append(
         f'<text x="32" y="{fy + 28}" fill="#34D399" font-family="Segoe UI, sans-serif" font-size="13.5" font-weight="bold">'
-        f'Optimal Pin-Swap Plan (MCU Rotation Delta: {result["recommended_mcu_rotation_delta_deg"]} deg):</text>'
+        f'Optimal PinMux-Safe Plan (MCU Rotation Delta: {result["recommended_mcu_rotation_delta_deg"]} deg):</text>'
     )
     svg.append(
         f'<text x="32" y="{fy + 56}" fill="#E2E8F0" font-family="Consolas, monospace" font-size="12">'
@@ -387,6 +674,62 @@ def render_pin_swap_svg(pcb: ParsedPcb, result: dict[str, Any]) -> str:
     return "\n".join(svg)
 
 
+def _apply_pin_swap_to_eprj3_copy(
+    src_project: Path,
+    out_project: Path,
+    mcu_comp_id: str,
+    swap_by_pin: dict[str, str],
+) -> dict[str, Any]:
+    """Transactionally rewrite `PAD_NET` bindings on an isolated `.eprj3` copy and verify netlist conservation."""
+    src_dir = src_project.parent if src_project.is_file() else src_project
+    if out_project.exists():
+        shutil.rmtree(out_project)
+    shutil.copytree(src_dir, out_project)
+
+    patched_records = 0
+    for epcb in sorted(out_project.rglob("*.epcb2")):
+        lines = epcb.read_text(encoding="utf-8").splitlines()
+        max_ticket = 100
+        pad_elem_lookup: dict[str, str] = {}
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            h_str, rest = ln.split("||", 1)
+            try:
+                head = json.loads(h_str)
+            except json.JSONDecodeError:
+                continue
+            max_ticket = max(max_ticket, int(head.get("ticket") or 0))
+            if head.get("type") == "PAD_NET":
+                try:
+                    arr = json.loads(str(head.get("id") or ""))
+                    if isinstance(arr, list) and len(arr) >= 4 and str(arr[1]) == mcu_comp_id:
+                        pad_elem_lookup[str(arr[2])] = str(head["id"])
+                except json.JSONDecodeError:
+                    pass
+        appended: list[str] = []
+        for pnum, new_net in sorted(swap_by_pin.items()):
+            rec_id = pad_elem_lookup.get(pnum)
+            if rec_id:
+                max_ticket += 1
+                head_json = json.dumps({"type": "PAD_NET", "ticket": max_ticket, "id": rec_id}, separators=(",", ":"))
+                body_json = json.dumps({"padNet": new_net}, separators=(",", ":"))
+                appended.append(f"{head_json}||{body_json}|")
+                patched_records += 1
+        if appended:
+            epcb.write_text("\n".join([*lines, *appended]) + "\n", encoding="utf-8")
+
+    old_pcb = parse_pcb_from_docs(load_project_docs(src_project))
+    new_pcb = parse_pcb_from_docs(load_project_docs(out_project))
+    old_multiset = sorted(p.net for c in old_pcb.components.values() for p in c.pads if p.net)
+    new_multiset = sorted(p.net for c in new_pcb.components.values() for p in c.pads if p.net)
+    return {
+        "written_project": str(out_project.resolve()),
+        "patched_pad_net_records": patched_records,
+        "netlist_conserved": old_multiset == new_multiset,
+    }
+
+
 def run_pin_swap_file(
     project_path: Path,
     *,
@@ -394,33 +737,76 @@ def run_pin_swap_file(
     pcb_title: str | None = None,
     svg_out: Path | None = None,
     handoff_dir: Path | None = None,
+    apply_copy_dir: Path | None = None,
     project_name: str = "pinswap_board",
     allow_rotation_search: bool = True,
+    enforce_pinmux: bool = True,
 ) -> dict[str, Any]:
-    """Run four-edge MCU pin-swap optimization on `.eprj3`/`.epro2`/`.epcb2`, optionally emitting SVG & synced C11 `board_pins.h`."""
+    """Run PinMux-aware four-edge MCU pin-swap optimization on `.eprj3`/`.epro2`/`.epcb2`."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    res = optimize_mcu_pin_swap(pcb, mcu_des=mcu_des, allow_rotation_search=allow_rotation_search)
+
+    enet: dict[str, Any] | None = None
+    pin_names: dict[str, str] = {}
+    mcu_mpn = ""
+    try:
+        enet = extract_enet_from_project(project_path)
+        target_mcu = _pick_mcu(pcb, mcu_des)
+        for _cid, comp in (enet.get("components") or {}).items():
+            props = comp.get("props") or {}
+            if str(props.get("Designator") or "").strip() == target_mcu.designator:
+                mcu_mpn = str(props.get("Manufacturer Part") or "")
+                for pnum, pinfo in (comp.get("pinInfoMap") or {}).items():
+                    if isinstance(pinfo, dict) and pinfo.get("name"):
+                        pin_names[str(pnum)] = str(pinfo["name"])
+                break
+    except Exception:
+        enet = None
+
+    res = optimize_mcu_pin_swap(
+        pcb,
+        mcu_des=mcu_des,
+        allow_rotation_search=allow_rotation_search,
+        pin_names=pin_names or None,
+        mcu_mpn=mcu_mpn or None,
+        enforce_pinmux=enforce_pinmux,
+    )
 
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_pin_swap_svg(pcb, res), encoding="utf-8")
         res["svg_out"] = str(svg_out.resolve())
 
+    swap_by_pin = {str(r["pin"]): r["new_net"] for r in res["swap_table"] if r["old_net"] != r["new_net"]}
+    mcu_id = res["mcu_designator"]
+
+    if apply_copy_dir is not None and (project_path.is_dir() or project_path.suffix.lower() == ".eprj3"):
+        mcu_comp = pcb.components[mcu_id]
+        res["applied_copy"] = _apply_pin_swap_to_eprj3_copy(project_path, apply_copy_dir, mcu_comp.comp_id, swap_by_pin)
+
     if handoff_dir is not None:
-        enet = extract_enet_from_project(project_path)
-        swap_by_pin = {str(r["pin"]): r["new_net"] for r in res["swap_table"]}
-        mcu_id = res["mcu_designator"]
-        comps = enet.get("components")
-        if isinstance(comps, dict) and mcu_id in comps and isinstance(comps[mcu_id], dict):
-            pins_map = comps[mcu_id].get("pins")
-            if isinstance(pins_map, dict):
-                for pnum, new_net in swap_by_pin.items():
-                    if pnum in pins_map:
-                        if isinstance(pins_map[pnum], dict):
-                            pins_map[pnum]["net"] = new_net
+        if enet is None:
+            enet = extract_enet_from_project(project_path)
+        all_assign = {str(r["pin"]): r["new_net"] for r in res["swap_table"]}
+        for _cid, comp in (enet.get("components") or {}).items():
+            if not isinstance(comp, dict):
+                continue
+            props = comp.get("props") or {}
+            if str(props.get("Designator") or "").strip() != mcu_id:
+                continue
+            pinfo_map = comp.get("pinInfoMap")
+            if isinstance(pinfo_map, dict):
+                for pnum, new_net in all_assign.items():
+                    if pnum in pinfo_map and isinstance(pinfo_map[pnum], dict):
+                        pinfo_map[pnum]["net"] = new_net
+            pins_legacy = comp.get("pins")
+            if isinstance(pins_legacy, dict):
+                for pnum, new_net in all_assign.items():
+                    if pnum in pins_legacy:
+                        if isinstance(pins_legacy[pnum], dict):
+                            pins_legacy[pnum]["net"] = new_net
                         else:
-                            pins_map[pnum] = new_net
+                            pins_legacy[pnum] = new_net
         ho = write_handoff_files(enet, handoff_dir, project_name=project_name, mcu_des=mcu_id)
         res["handoff_files"] = ho["files"]
 
