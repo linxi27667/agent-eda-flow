@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.6.0 (27 subcommands, `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.7.0 (28 subcommands, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from .pcb_audit import audit_pcb_file
 from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
 from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
+from .pin_swap import run_pin_swap_file
 from .review_runner import run_one_shot_review
 from .si_pi_engine import (
     JLCPCB_STACKUPS,
@@ -250,7 +251,15 @@ def main(argv: list[str] | None = None) -> int:
     p_gs.add_argument("--gnd-net", default="GND", help="Ground net name (default GND)")
     p_gs.add_argument("--pitch", type=float, default=350.0, help="Board perimeter stitch pitch in mil (default 350)")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (29 tools)")
+    p_ps = sub.add_parser("pin-swap", help="MCU four-edge zero-crossing pin-swap optimizer + ratsnest SVG + C11 header sync")
+    p_ps.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
+    p_ps.add_argument("--mcu-des", default=None, help="Target MCU designator (auto-detected if omitted)")
+    p_ps.add_argument("--svg", default=None, help="Optional side-by-side Before/After ratsnest SVG output path")
+    p_ps.add_argument("--handoff-dir", default=None, help="Optional directory to emit post-swap board_pins.h & hardware_spec.json")
+    p_ps.add_argument("--project", default="pinswap_board", help="Project slug for synced firmware headers")
+    p_ps.add_argument("--no-rotate", action="store_true", help="Disable 0/90/180/270 MCU rotation search")
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (30 tools)")
 
     args = parser.parse_args(argv)
 
@@ -522,6 +531,20 @@ def main(argv: list[str] | None = None) -> int:
             perimeter_pitch_mil=args.pitch,
         )
         print(json.dumps(gs_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "pin-swap":
+        svg_p = Path(args.svg) if args.svg else None
+        ho_d = Path(args.handoff_dir) if args.handoff_dir else None
+        ps_res = run_pin_swap_file(
+            Path(args.path),
+            mcu_des=args.mcu_des,
+            svg_out=svg_p,
+            handoff_dir=ho_d,
+            project_name=args.project,
+            allow_rotation_search=(not args.no_rotate),
+        )
+        print(json.dumps(ps_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "mcp":

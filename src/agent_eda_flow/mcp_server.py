@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.6.0 (29 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.7.0 (30 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from .pcb_audit import audit_pcb_file
 from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
 from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
+from .pin_swap import run_pin_swap_file
 from .review_runner import run_one_shot_review
 from .si_pi_engine import (
     audit_pcb_power_integrity,
@@ -402,6 +403,22 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["project_path"],
         },
     },
+    {
+        "name": "eda_pin_swap",
+        "description": "Optimize MCU four-edge pin assignments to eliminate ratsnest crossings, render Before/After ratsnest SVG, and optionally emit synced C11 board_pins.h.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "mcu_des": {"type": "string"},
+                "svg_out": {"type": "string"},
+                "handoff_dir": {"type": "string"},
+                "project_name": {"type": "string"},
+                "allow_rotation_search": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
 ]
 
 
@@ -559,6 +576,17 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             out_path=op,
             gnd_net=str(args.get("gnd_net", "GND")),
             perimeter_pitch_mil=float(args.get("perimeter_pitch_mil", 350.0)),
+        )
+    if name == "eda_pin_swap":
+        svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
+        ho_d = Path(args["handoff_dir"]) if args.get("handoff_dir") else None
+        return run_pin_swap_file(
+            Path(args["project_path"]),
+            mcu_des=args.get("mcu_des"),
+            svg_out=svg_p,
+            handoff_dir=ho_d,
+            project_name=str(args.get("project_name", "pinswap_board")),
+            allow_rotation_search=bool(args.get("allow_rotation_search", True)),
         )
     raise ValueError(f"Unknown MCP tool: {name}")
 
