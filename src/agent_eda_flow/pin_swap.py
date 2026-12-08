@@ -21,7 +21,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbComponent, extract_enet_from_project, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    extract_enet_from_project,
+    load_project_docs,
+    parse_pcb_from_docs,
+)
 from .handoff import write_handoff_files
 
 FIXED_PIN_NET_RE = re.compile(
