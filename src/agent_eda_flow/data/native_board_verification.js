@@ -50,4 +50,32 @@ if (action === 'reopen') {
     return { passed: true, gerber: btoa(binary) };
 }
 
+if (action === 'pcb-drc') {
+    const passed = await eda.pcb_Drc.check(true, false, false);
+    const groups = passed === true ? [] : await eda.pcb_Drc.check(true, false, true);
+    const totalViolations = (groups || []).reduce((acc, g) => acc + Number(g.count || 0), 0);
+    return { passed: passed === true, drcPassed: passed === true, totalViolations, groups: summarize(groups) };
+}
+
+if (action === 'export-fab') {
+    const encodeFile = async (f) => {
+        if (!f || !f.size) return null;
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        let binary = '';
+        for (let idx = 0; idx < bytes.length; idx += 8192) {
+            binary += String.fromCharCode(...bytes.subarray(idx, idx + 8192));
+        }
+        return { name: f.name || null, size: f.size, base64: btoa(binary) };
+    };
+    const gerber = await eda.pcb_ManufactureData.getGerberFile(__args.name || 'fab-export').catch(() => null);
+    const bom = await eda.pcb_ManufactureData.getBomFile(__args.name || 'fab-export').catch(() => null);
+    const cpl = await eda.pcb_ManufactureData.getPickAndPlaceFile(__args.name || 'fab-export').catch(() => null);
+    return {
+        passed: !!(gerber && gerber.size),
+        gerber: await encodeFile(gerber),
+        bom: await encodeFile(bom),
+        cpl: await encodeFile(cpl),
+    };
+}
+
 return { passed: false, error: 'Unknown native board verification action.' };

@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.1.0 (48 Agent-native tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.2.0 (49 Agent-native tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_in_eprj3
+from .mcp_installer import install_mcp_config
 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 from .parts_catalog import resolve_part_by_lcsc_or_id
 from .pcb_audit import audit_pcb_file
@@ -613,7 +614,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_sch_build",
-        "description": "Build a schema-valid multi-sheet Bento .eprj3 schematic + right-side #D60000 PCB layout panels from an Agent-authored structured circuit spec (preserving 100% real physical pin numbers and running immediate canvas/PinMux/physics verification).",
+        "description": "Build a schema-valid multi-sheet Bento .eprj3 schematic + right-side #D60000 PCB layout panels from an Agent-authored structured circuit spec (preserving 100% real physical pin numbers, auto-hydrating out-of-catalog LCSC C-codes via live SYS_LIB when available, and running immediate canvas/PinMux/physics verification).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -621,6 +622,7 @@ TOOLS: list[dict[str, Any]] = [
                 "spec_path": {"type": "string", "description": "Alternative path to spec JSON file"},
                 "out_dir": {"type": "string"},
                 "use_client_lib": {"type": "boolean", "description": "Place live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client"},
+                "auto_hydrate": {"type": "boolean", "description": "Auto-hydrate out-of-catalog LCSC C-codes from live EasyEDA Pro SYS_LIB (default true)"},
             },
             "required": ["out_dir"],
         },
@@ -655,13 +657,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_client_verify",
-        "description": "Run real EasyEDA Pro Desktop Client (V4.1.94+) verification (doctor, native sch-drc, client netlist export, and high-res schematic/PCB PNG screenshots for multimodal Agent visual inspection).",
+        "description": "Run real EasyEDA Pro Desktop Client (V4.1.94+) verification (doctor, native sch-drc, native pcb-drc, real Gerber/BOM/CPL fab export, client netlist export, and high-res schematic/PCB PNG screenshots for multimodal Agent visual inspection).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "run_sch_drc": {"type": "boolean"},
+                "run_pcb_drc": {"type": "boolean"},
                 "netlist_out": {"type": "string"},
+                "export_fab_dir": {"type": "string"},
                 "screenshot_dir": {"type": "string"},
                 "screenshot_doc": {"type": "string", "enum": ["sch", "pcb", "both"]},
             },
@@ -704,6 +708,20 @@ TOOLS: list[dict[str, Any]] = [
                 "obsidian_dir": {"type": "string"},
             },
             "required": ["project_path", "out_dir"],
+        },
+    },
+    {
+        "name": "eda_mcp_install",
+        "description": "Safely install or merge the agent-eda-flow stdio MCP server config into WorkBuddy, Cursor, Claude, Codex, or Antigravity without clobbering existing MCP servers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "client": {"type": "string", "enum": ["workbuddy", "cursor", "claude", "codex", "antigravity", "all"]},
+                "config_path": {"type": "string"},
+                "server_name": {"type": "string"},
+                "dry_run": {"type": "boolean"},
+            },
+            "required": ["client"],
         },
     },
 ]
@@ -1001,6 +1019,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             spec_obj,
             Path(str(args["out_dir"])),
             use_client_lib=bool(args.get("use_client_lib", False)),
+            auto_hydrate=bool(args.get("auto_hydrate", True)),
         )
     if name == "eda_sch_patch":
         patch_obj = args.get("patch")
@@ -1022,7 +1041,9 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return run_client_verification(
             Path(str(args["project_path"])),
             run_sch_drc=bool(args.get("run_sch_drc", True)),
+            run_pcb_drc=bool(args.get("run_pcb_drc", False)),
             export_netlist_path=Path(str(args["netlist_out"])) if args.get("netlist_out") else None,
+            export_fab_dir=Path(str(args["export_fab_dir"])) if args.get("export_fab_dir") else None,
             screenshot_dir=Path(str(args["screenshot_dir"])) if args.get("screenshot_dir") else None,
             screenshot_doc=str(args.get("screenshot_doc", "both")),
         )
@@ -1038,6 +1059,13 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_sch_annotate":
         obs_d = Path(args["obsidian_dir"]) if args.get("obsidian_dir") else None
         return annotate_schematic_project(Path(args["project_path"]), Path(args["out_dir"]), obsidian_dir=obs_d)
+    if name == "eda_mcp_install":
+        return install_mcp_config(
+            str(args["client"]),
+            config_path=Path(str(args["config_path"])) if args.get("config_path") else None,
+            server_name=str(args.get("server_name", "agent-eda-flow")),
+            dry_run=bool(args.get("dry_run", False)),
+        )
     raise ValueError(f"Unknown MCP tool: {name}")
 
 

@@ -214,6 +214,12 @@ def audit_silkscreen_quality(
     flipped: list[dict[str, Any]] = []
     overlaps: list[dict[str, Any]] = []
     too_far: list[dict[str, Any]] = []
+    misattributed: list[dict[str, Any]] = []
+
+    def _pt_bbox_dist(px: float, py: float, b: tuple[float, float, float, float]) -> float:
+        dx = max(0.0, b[0] - px, px - b[2])
+        dy = max(0.0, b[1] - py, py - b[3])
+        return math.hypot(dx, dy)
 
     for idx, (des, tb, slid, ang, mirror) in enumerate(boxes):
         cx, cy = 0.5 * (tb[0] + tb[2]), 0.5 * (tb[1] + tb[3])
@@ -244,12 +250,39 @@ def audit_silkscreen_quality(
         if dist_own > max_comp_dist_mil:
             too_far.append({"designator": des, "gap_mil": round(dist_own, 1), "x": round(cx, 1), "y": round(cy, 1)})
 
+        # Gate S4.7 — Own-span attribution check: catch labels shifted onto a neighbor's head (e.g., C72 riding on C71)
+        ob = comp.bbox
+        inside_own = ob[0] <= cx <= ob[2] and ob[1] <= cy <= ob[3]
+        in_own_span = (ob[0] - 6.0 <= cx <= ob[2] + 6.0) or (ob[1] - 6.0 <= cy <= ob[3] + 6.0)
+        if not inside_own and not in_own_span:
+            d_own_center = _pt_bbox_dist(cx, cy, ob)
+            nearest_other: str | None = None
+            nearest_d = float("inf")
+            for odes, ocomp in comp_map.items():
+                if odes == des or ocomp.layer_id != comp.layer_id:
+                    continue
+                d_o = _pt_bbox_dist(cx, cy, ocomp.bbox)
+                if d_o < nearest_d:
+                    nearest_d = d_o
+                    nearest_other = odes
+            if nearest_other is not None and nearest_d + 6.0 < d_own_center:
+                misattributed.append(
+                    {
+                        "designator": des,
+                        "riding_on": nearest_other,
+                        "dist_own_mil": round(d_own_center, 1),
+                        "dist_other_mil": round(nearest_d, 1),
+                        "x": round(cx, 1),
+                        "y": round(cy, 1),
+                    }
+                )
+
         for jdx in range(idx + 1, len(boxes)):
             odes, otb, oslid, _, _ = boxes[jdx]
             if oslid == slid and _rect_gap(tb, otb) < 2.0:
                 overlaps.append({"pair": [des, odes], "x": round(cx, 1), "y": round(cy, 1)})
 
-    total_issues = len(over_pad) + len(over_via) + len(off_board) + len(flipped) + len(overlaps) + len(too_far)
+    total_issues = len(over_pad) + len(over_via) + len(off_board) + len(flipped) + len(overlaps) + len(too_far) + len(misattributed)
     return {
         "checked_designators": len(boxes),
         "total_issues": total_issues,
@@ -259,6 +292,7 @@ def audit_silkscreen_quality(
         "silk_flipped": flipped,
         "silk_overlap": overlaps,
         "silk_too_far": too_far,
+        "silk_misattributed": misattributed,
     }
 
 
@@ -494,6 +528,16 @@ def run_production_signoff(
             item["y"],
             f"Designators {item['pair'][0]} and {item['pair'][1]} collide on the same silkscreen layer.",
             "Run `agent-eda pcb-silk` to de-collide overlapping designators.",
+        )
+    for item in silk_rep.get("silk_misattributed", [])[:5]:
+        add(
+            "S4_SILK_MISATTRIBUTED",
+            "warning",
+            item["designator"],
+            item["x"],
+            item["y"],
+            f"Designator '{item['designator']}' sits outside its own span and closer to neighbor {item['riding_on']} ({item['dist_other_mil']} mil vs {item['dist_own_mil']} mil).",
+            "Run `agent-eda pcb-silk` to snap the designator back onto its own component span (use yellow-arc flush corridor if vertical gap is tight).",
         )
 
     # --- Gate S5: Pour Interlayer Anchor & Ground-Stitch Coverage ---
@@ -733,6 +777,7 @@ def run_production_signoff(
             "flipped": len(silk_rep["silk_flipped"]),
             "overlap": len(silk_rep["silk_overlap"]),
             "too_far": len(silk_rep["silk_too_far"]),
+            "misattributed": len(silk_rep.get("silk_misattributed", [])),
         },
         "findings": findings,
     }

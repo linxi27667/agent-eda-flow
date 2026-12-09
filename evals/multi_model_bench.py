@@ -1,7 +1,7 @@
 """Zero-dependency Multi-Model MCP Compatibility Benchmark Harness for `agent-eda-flow`.
 
 Runs the exact same 5 competition benchmark tasks (`evals/tasks.json`) against the real
-48-tool `agent-eda-flow` MCP server across multiple model vendors (OpenAI-compatible,
+49-tool `agent-eda-flow` MCP server across multiple model vendors (OpenAI-compatible,
 Anthropic, Google Gemini, or offline deterministic MCP contract verification), recording
 reproducible traces into `evals/results/<vendor>_<model>.json`.
 

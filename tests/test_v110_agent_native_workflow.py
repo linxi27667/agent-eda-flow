@@ -46,11 +46,11 @@ from agent_eda_flow.sch_engine import annotate_schematic_project
 from agent_eda_flow.tapeout_signoff import run_tapeout_signoff_file
 
 
-def test_v110_offline_regex_purged_and_48_mcp_tools_exposed():
+def test_v110_offline_regex_purged_and_49_mcp_tools_exposed():
     assert importlib.util.find_spec("agent_eda_flow.intent_compiler") is None
     tool_names = {t["name"] for t in TOOLS}
     assert "eda_design_from_prompt" not in tool_names
-    assert len(TOOLS) == 48
+    assert len(TOOLS) == 49
     for required in (
         "eda_parts_search",
         "eda_lcsc_pins",
@@ -61,6 +61,7 @@ def test_v110_offline_regex_purged_and_48_mcp_tools_exposed():
         "eda_sch_audit",
         "eda_sch_panel",
         "eda_sch_annotate",
+        "eda_mcp_install",
     ):
         assert required in tool_names
 
@@ -412,7 +413,7 @@ def test_v110_agent_4sheet_openplc_h750_build_self_heal_autolayout_and_tapeout(t
     coords_after = {ref: (round(c.x, 2), round(c.y, 2)) for ref, c in pcb_after.components.items()}
     assert coords_after == coords_before
 
-    # Step 3: Run 4-layer autonomous layout + corridor-windowed routing + spatial-bucket fanout (< 30s!)
+    # Step 3: Run 4-layer autonomous layout + pre-route plane fanout + escape/PathFinder/7.5mil 100% zero-airwire routing!
     routed_dir = tmp_path / "openplc_h750_routed"
     t0 = time.monotonic()
     al_res = run_autonomous_layout(
@@ -426,14 +427,19 @@ def test_v110_agent_4sheet_openplc_h750_build_self_heal_autolayout_and_tapeout(t
     elapsed_s = time.monotonic() - t0
     assert elapsed_s < 90.0, f"4-layer routing took too long ({elapsed_s:.2f}s)"
     assert al_res["routing"]["connections_total"] > 40
-    assert al_res["routing"]["connections_routed"] >= int(al_res["routing"]["connections_total"] * 0.65)
+    assert al_res["routing"]["connections_routed"] == al_res["routing"]["connections_total"]
+    assert al_res["routing"]["routing_completion_pct"] == 100.0
+    assert al_res["routing"]["unrouted"] == []
+    assert al_res["routing"]["post_route_fanout_and_pours"]["plane_pads_unconnected"] == 0
     assert (tmp_path / "openplc_h750_4layer.svg").is_file()
     assert (tmp_path / "openplc_h750_ibom.html").is_file()
 
-    # Step 4: Tapeout signoff + Non-invasive A2 textbook schematic annotation + C11 firmware handoff
+    # Step 4: Always-on Internal S2.5 3D Copper LVS Tapeout Signoff (0 shorts, 0 opens!) + A2 annotation + C11 handoff
     ts_res = run_tapeout_signoff_file(routed_dir)
-    assert ts_res["passed"] is True
+    assert ts_res["passed"] is True, ts_res["findings"]
     assert ts_res["verdict"] == "PASS"
+    assert ts_res["summary"]["internal_pcb_lvs_verified"] is True
+    assert ts_res["findings"] == []
 
     ann_res = annotate_schematic_project(
         routed_dir,

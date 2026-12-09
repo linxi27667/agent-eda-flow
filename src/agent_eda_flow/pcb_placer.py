@@ -114,13 +114,15 @@ def solve_pcb_silkscreen(
                 rdx, rdy = _rotated_pad_offset(p.x - comp.x, p.y - comp.y, comp.angle, nang)
                 px, py = nx + rdx, ny + rdy
                 pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
-                pad_boxes.append((px - pw / 2.0, py - ph / 2.0, px + pw / 2.0, py + ph / 2.0, nlay))
+                plid = 12 if p.layer_id == 12 else nlay
+                pad_boxes.append((px - pw / 2.0, py - ph / 2.0, px + pw / 2.0, py + ph / 2.0, plid))
             cx_h, cy_h, lid_h = nx, ny, nlay
         else:
             comp_boxes[des] = (*comp.bbox, comp.layer_id)
             for p in comp.pads:
+                plid = 12 if p.layer_id == 12 else comp.layer_id
                 pad_boxes.append(
-                    (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0, comp.layer_id)
+                    (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0, plid)
                 )
             cx_h, cy_h, lid_h = comp.x, comp.y, comp.layer_id
 
@@ -182,7 +184,7 @@ def solve_pcb_silkscreen(
         half_tw = max(18.0, len(des) * 11.5)
         half_th = 16.0
 
-        chosen_xy: tuple[float, float] | None = None
+        chosen_pose: tuple[float, float, float] | None = None
 
         # Priority 1: ON-BODY DEAD-CENTER placement when `style == "on-body-tight"`
         if style == "on-body-tight" and not des.upper().startswith(("MARK", "TP")) and bw >= half_tw * 2.0 + 4.0 and bh >= half_th * 2.0 + 4.0:
@@ -195,61 +197,106 @@ def solve_pcb_silkscreen(
                 if tb[0] < ccx1 + 1.5 or tb[2] > ccx2 - 1.5 or tb[1] < ccy1 + 1.5 or tb[3] > ccy2 - 1.5:
                     continue
                 if not _rect_overlaps_any(tb, lid, pad_margin=5.5, silk_margin=3.0):
-                    chosen_xy = (round(icx, 2), round(icy, 2))
+                    chosen_pose = (round(icx, 2), round(icy, 2), 0.0)
                     break
 
-        # Priority 2: R133/R134 Dead-Center Courtyard Bracket-Hugging (`dx=0`, `gap=2..16 mil`) + Sibling Baseline Memory
-        if chosen_xy is None:
+        # Priority 2: Own-Span Locked Courtyard-Hugging + Pad-Corridor Yellow-Frame Kiss + 90° Tight-Slot Fallback
+        # Rules (v1.2):
+        #   - Rule #7 (Attribution Lock): keep label center within own component span so C72 never rides over C71!
+        #   - Rule #8 (Pad-Corridor Kiss): allow kissing the outer yellow silkscreen arc (`gap=-4..0`) as long as
+        #     real copper pad clearance stays >= 5.5 mil, unlocking ruler-straight rows like C110/R165/C116 & C72/C71.
+        if chosen_pose is None:
             row_key = (lid, round(cy / 12.0), round(bh / 18.0))
             pref_side = row_side_memory.get(row_key, "top")
 
-            hug_cands: list[tuple[float, str, float, float]] = []
-            for gap in (2.0, 5.0, 9.0, 15.0, 24.0, 36.0):
+            hug_cands: list[tuple[float, str, float, float, float]] = []
+            # 2A. Dead-centered own-span candidates (positive clean gaps first; negative yellow-arc kiss for tight rows!)
+            for gap in (2.0, 5.0, 9.0, 15.0, 24.0, 0.0, -3.5):
                 t_bias = 0.0 if pref_side == "top" else 3.5
                 b_bias = 0.0 if pref_side == "bottom" else 3.5
+                g_cost = (gap * 1.2) if gap >= 2.0 else (16.0 + abs(gap) * 1.5)
                 hug_cands.extend([
-                    (gap * 1.2 + t_bias, "top", cx, ccy2 + gap + half_th),
-                    (gap * 1.2 + b_bias, "bottom", cx, ccy1 - gap - half_th),
-                    (gap * 1.2 + 5.5, "left", ccx1 - gap - half_tw, cy),
-                    (gap * 1.2 + 6.0, "right", ccx2 + gap + half_tw, cy),
+                    (g_cost + t_bias, "top", cx, ccy2 + gap + half_th, 0.0),
+                    (g_cost + b_bias, "bottom", cx, ccy1 - gap - half_th, 0.0),
+                    (g_cost + 5.5, "left", ccx1 - gap - half_tw, cy, 0.0),
+                    (g_cost + 6.0, "right", ccx2 + gap + half_tw, cy, 0.0),
                 ])
-            for gap in (3.0, 10.0, 20.0, 34.0, 52.0, 75.0):
-                for shift in (-15.0, 15.0, -30.0, 30.0, -50.0, 50.0):
+            # 2B. Controlled 90° tight-slot candidates flush to own left/right edge (never 180°/270°)
+            for gap in (2.0, 6.0, -2.0):
+                g_cost = 22.0 + abs(gap) * 1.2
+                hug_cands.extend([
+                    (g_cost, "left90", ccx1 - gap - half_th, cy, 90.0),
+                    (g_cost + 1.0, "right90", ccx2 + gap + half_th, cy, 90.0),
+                ])
+            # 2C. Modest in-span shifts ONLY (capped to own half-width/height so label never hops onto neighbor)
+            max_sx = max(8.0, min(20.0, bw * 0.35))
+            max_sy = max(8.0, min(20.0, bh * 0.35))
+            for gap in (2.0, 8.0, 16.0, 28.0):
+                for frac in (-0.5, 0.5, -1.0, 1.0):
+                    dx_s = round(max_sx * frac, 1)
+                    dy_s = round(max_sy * frac, 1)
                     hug_cands.extend([
-                        (20.0 + gap + abs(shift) * 0.4, "top", cx + shift, ccy2 + gap + half_th),
-                        (21.0 + gap + abs(shift) * 0.4, "bottom", cx + shift, ccy1 - gap - half_th),
-                        (24.0 + gap + abs(shift) * 0.4, "left", ccx1 - gap - half_tw, cy + shift),
-                        (25.0 + gap + abs(shift) * 0.4, "right", ccx2 + gap + half_tw, cy + shift),
+                        (26.0 + gap + abs(dx_s) * 0.5, "top", cx + dx_s, ccy2 + gap + half_th, 0.0),
+                        (27.0 + gap + abs(dx_s) * 0.5, "bottom", cx + dx_s, ccy1 - gap - half_th, 0.0),
+                        (30.0 + gap + abs(dy_s) * 0.5, "left", ccx1 - gap - half_tw, cy + dy_s, 0.0),
+                        (31.0 + gap + abs(dy_s) * 0.5, "right", ccx2 + gap + half_tw, cy + dy_s, 0.0),
                     ])
+
+            own_bb = (ccx1, ccy1, ccx2, ccy2)
+
+            def _pt_box_dist(px: float, py: float, b: tuple[float, float, float, float]) -> float:
+                ddx = max(0.0, b[0] - px, px - b[2])
+                ddy = max(0.0, b[1] - py, py - b[3])
+                return math.hypot(ddx, ddy)
 
             best_side: str | None = None
             for pad_m, silk_m in ((7.5, 3.5), (5.5, 2.5), (3.5, 1.5)):
                 best_score = float("inf")
-                best_pt: tuple[float, float] | None = None
-                for base_cost, s_name, sx, sy in hug_cands:
-                    tb = (sx - half_tw, sy - half_th, sx + half_tw, sy + half_th)
+                best_pose: tuple[float, float, float] | None = None
+                for base_cost, s_name, sx, sy, sang in hug_cands:
+                    ehw, ehh = (half_th, half_tw) if sang == 90.0 else (half_tw, half_th)
+                    tb = (sx - ehw, sy - ehh, sx + ehw, sy + ehh)
                     if _rect_overlaps_any(tb, lid, pad_m, silk_m):
                         continue
                     score = base_cost
+                    d_own_c = _pt_box_dist(sx, sy, own_bb)
+                    in_own_span = (ccx1 - 4.0 <= sx <= ccx2 + 4.0) or (ccy1 - 4.0 <= sy <= ccy2 + 4.0)
+                    if not in_own_span:
+                        score += 320.0
                     for odes, (ocx1, ocy1, ocx2, ocy2, olid) in comp_boxes.items():
-                        if olid == lid and _boxes_overlap_area(tb, (ocx1, ocy1, ocx2, ocy2), margin=0.0) > 0:
-                            score += (220.0 if style == "smt-outside" else 60.0) if odes == des else 140.0
+                        if olid != lid:
+                            continue
+                        if odes != des:
+                            d_other = _pt_box_dist(sx, sy, (ocx1, ocy1, ocx2, ocy2))
+                            if d_other + 4.0 < d_own_c:
+                                # Heavy attribution guard: prevent riding onto a neighbor's head (C72->C71)!
+                                score += 450.0
+                        ov_area = _boxes_overlap_area(tb, (ocx1, ocy1, ocx2, ocy2), margin=0.0)
+                        if ov_area > 0:
+                            # Mild penalty for shallow yellow-arc kiss (pad clearance already verified!),
+                            # heavy penalty for deep body intrusion.
+                            tb_area = max(1.0, (tb[2] - tb[0]) * (tb[3] - tb[1]))
+                            frac_ov = ov_area / tb_area
+                            if odes == des:
+                                score += (45.0 if frac_ov < 0.35 else 220.0) if style == "smt-outside" else (15.0 if frac_ov < 0.35 else 60.0)
+                            else:
+                                score += 30.0 if frac_ov < 0.20 else 160.0
                     if score < best_score:
                         best_score = score
-                        best_pt = (round(sx, 2), round(sy, 2))
+                        best_pose = (round(sx, 2), round(sy, 2), sang)
                         best_side = s_name
-                if best_pt is not None:
-                    chosen_xy = best_pt
+                if best_pose is not None:
+                    chosen_pose = best_pose
                     if row_key not in row_side_memory and best_side in {"top", "bottom"}:
                         row_side_memory[row_key] = best_side
                     break
 
-        if chosen_xy is None:
-            # Soft fallback: minimize violation penalty around bracket
+        if chosen_pose is None:
+            # Soft fallback: minimize violation penalty around bracket while staying in own span
             best_pen = float("inf")
-            best_pt = (_snap5(cx), _snap5(ccy2 + 4.0 + half_th))
+            best_pose = (_snap5(cx), _snap5(ccy2 + 4.0 + half_th), 0.0)
             for dy_off in (ccy2 + 3.0 + half_th, ccy1 - 3.0 - half_th):
-                for dx_off in (0.0, -20.0, 20.0):
+                for dx_off in (0.0, -12.0, 12.0):
                     sx_s, sy_s = round(cx + dx_off, 2), round(dy_off, 2)
                     tb = (sx_s - half_tw, sy_s - half_th, sx_s + half_tw, sy_s + half_th)
                     pen = abs(dx_off) * 0.3
@@ -263,12 +310,13 @@ def solve_pcb_silkscreen(
                             pen += 1200.0
                     if pen < best_pen:
                         best_pen = pen
-                        best_pt = (sx_s, sy_s)
-            chosen_xy = best_pt
+                        best_pose = (sx_s, sy_s, 0.0)
+            chosen_pose = best_pose
 
-        sx_f, sy_f = chosen_xy
-        placed_silk.append((sx_f - half_tw, sy_f - half_th, sx_f + half_tw, sy_f + half_th, lid))
-        result[des] = (sx_f, sy_f, 0.0, lid == 2)
+        sx_f, sy_f, sang_f = chosen_pose
+        ehw_f, ehh_f = (half_th, half_tw) if sang_f == 90.0 else (half_tw, half_th)
+        placed_silk.append((sx_f - ehw_f, sy_f - ehh_f, sx_f + ehw_f, sy_f + ehh_f, lid))
+        result[des] = (sx_f, sy_f, sang_f, lid == 2)
 
     return result
 
@@ -1216,7 +1264,8 @@ def auto_place_pcb(
     total_part_area = sum(_comp_size(c)[0] * _comp_size(c)[1] for c in comps.values())
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
     resized_dims: tuple[float, float] | None = None
-    if board_plan is None and (auto_resize_board or cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * 1.65):
+    need_expand = cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * (2.6 if auto_resize_board else 1.65)
+    if board_plan is None and need_expand:
         target_area = max(total_part_area * 2.6, 1_200_000.0)
         bw = _snap5(math.sqrt(target_area * 1.35))
         bh = _snap5(target_area / bw)
@@ -1231,16 +1280,34 @@ def auto_place_pcb(
     # Build signal net -> [(des, local_pad_dx, local_pad_dy, base_angle)] map
     net_members: dict[str, list[tuple[str, float, float, float]]] = {}
     hv_refs: set[str] = set()
+    vcap_refs: set[str] = set()
     for des, c in comps.items():
         for p in c.pads:
             if not p.net:
                 continue
             if HV_NET_RE.search(p.net):
                 hv_refs.add(des)
+            if VCAP_OR_XTAL_RE.search(p.net) and des.upper().startswith(("C", "X", "Y")):
+                vcap_refs.add(des)
             if not POWER_RAIL_RE.match(p.net):
                 net_members.setdefault(p.net, []).append((des, p.x - c.x, p.y - c.y, c.angle))
         if des.upper().startswith("RLY"):
             hv_refs.add(des)
+
+    # Propagate HV membership from relays to their paired AC contact terminal blocks even if custom net names are used
+    relay_refs = sorted(d for d in comps if d.upper().startswith("RLY"))
+    conn_set = {d for d in comps if d.upper().startswith(("CN", "J", "USB", "RJ", "SIM", "TB")) and not d.upper().startswith("JP")}
+    relay_to_hv_conn: dict[str, str] = {}
+    for rdes in relay_refs:
+        for p in comps[rdes].pads:
+            if not p.net or POWER_RAIL_RE.match(p.net) or "COIL" in p.net.upper():
+                continue
+            for peer_d, _, _, _ in net_members.get(p.net, []):
+                if peer_d in conn_set:
+                    hv_refs.add(peer_d)
+                    relay_to_hv_conn.setdefault(rdes, peer_d)
+
+    fine_pitch_ics = {d for d, c in comps.items() if len(c.pads) >= 32}
 
     def _compute_hpwl(pos_map: dict[str, tuple[float, float, float, int]]) -> float:
         total = 0.0
@@ -1269,7 +1336,6 @@ def auto_place_pcb(
     fiducials: list[str] = []
     connectors: list[str] = []
 
-    conn_set = {d for d in comps if d.upper().startswith(("CN", "J", "USB", "RJ", "SIM")) and not d.upper().startswith("JP")}
     ic_set = {d for d, c in comps.items() if d.upper().startswith("U") or len(c.pads) >= 6}
     master_set = conn_set | ic_set | {d for d in comps if d.upper().startswith(("RLY", "K", "SW"))}
     anchored = {a.ref: (a.x, a.y, a.angle, comps[a.ref].layer_id) for a in board_plan.anchors} if board_plan else {}
@@ -1304,9 +1370,51 @@ def auto_place_pcb(
             if b not in xtal_macro_members:
                 master_set.add(b)
 
+    # Discover Industrial Sub-Circuit Macros (`Buck SW Loop` & `INA226 Kelvin Shunt`) when no explicit board_plan overrides
+    subcircuit_macros_bound = 0
+    macro_locked_satellites: dict[str, tuple[str, float, float]] = {}
+    if board_plan is None:
+        for udes in sorted(ic_set):
+            ucomp = comps[udes]
+            u_mpn = (ucomp.mpn or "").upper()
+            uw, uh = _comp_size(ucomp)
+            # 1) Buck Converter Power-Loop Macro: U_buck + Shielded Inductor L* (+ Catch Diode D* on SW/PH net)
+            if re.search(r"(TPS54|LM2596|MP2315|SY8303|XL4015|LMR14)", u_mpn):
+                sw_nets = {
+                    p.net for p in ucomp.pads
+                    if p.net and re.search(r"(SW|PH|LX)$", p.net, re.IGNORECASE)
+                }
+                for sn in sorted(sw_nets):
+                    ind_ref = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("L") and not m[0].upper().startswith("LED")), None)
+                    if ind_ref and ind_ref in comps and ind_ref not in anchored:
+                        lw, lh = _comp_size(comps[ind_ref])
+                        macro_locked_satellites[ind_ref] = (udes, uw / 2.0 + lw / 2.0 + 75.0, 0.0)
+                        subcircuit_macros_bound += 1
+                        catch_d = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("D") and m[0] != ind_ref), None)
+                        if catch_d and catch_d in comps and catch_d not in anchored:
+                            dw, dh = _comp_size(comps[catch_d])
+                            macro_locked_satellites[catch_d] = (udes, uw / 2.0 + dw / 2.0 + 65.0, -(max(uh, lh) / 2.0 + dh / 2.0 + 45.0))
+                        break
+            # 2) INA226 / INA219 High-Side Kelvin Current-Sense Shunt Macro
+            if re.search(r"(INA226|INA219|INA240)", u_mpn):
+                shunt_nets = {
+                    p.net for p in ucomp.pads
+                    if p.net and re.search(r"(KELVIN|SHUNT|SENSE|BUS_24V)", p.net, re.IGNORECASE)
+                }
+                for sn in sorted(shunt_nets):
+                    sh_ref = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("R") and m[0] not in anchored), None)
+                    if sh_ref and sh_ref in comps and sh_ref not in macro_locked_satellites:
+                        rw_s, rh_s = _comp_size(comps[sh_ref])
+                        macro_locked_satellites[sh_ref] = (udes, -(uw / 2.0 + rw_s / 2.0 + 65.0), 0.0)
+                        subcircuit_macros_bound += 1
+                        break
+
     for d in sorted(comps):
         ud = d.upper()
         if d in xtal_macro_members:
+            continue
+        if d in macro_locked_satellites:
+            satellites[d] = macro_locked_satellites[d]
             continue
         if d in anchored:
             masters.append(d)
@@ -1352,8 +1460,10 @@ def auto_place_pcb(
                     pw, ph = _comp_size(comps[par_d])
                     sw, sh = _comp_size(comps[d])
                     norm = math.hypot(pdx, pdy) or 1.0
-                    ox = (pw / 2.0 + sw / 2.0 + 30.0) * (pdx / norm)
-                    oy = (ph / 2.0 + sh / 2.0 + 30.0) * (pdy / norm)
+                    # Leave a generous fanout moat around >=32-pin fine-pitch MCUs (except VCAP caps!)
+                    sat_gap = 35.0 if (d in vcap_refs or par_d not in fine_pitch_ics) else 115.0
+                    ox = (pw / 2.0 + sw / 2.0 + sat_gap) * (pdx / norm)
+                    oy = (ph / 2.0 + sh / 2.0 + sat_gap) * (pdy / norm)
                     best_parent = (prio, par_d, ox, oy)
         if best_parent is not None:
             satellites[d] = (best_parent[1], best_parent[2], best_parent[3])
@@ -1379,6 +1489,35 @@ def auto_place_pcb(
         frac = (idx + 1) / (len(hv_conns) + 1)
         pos[cd] = (_snap5(ix2 - w / 2.0), _snap5(iy1 + frac * (iy2 - iy1)), 0.0, 1)
 
+    # Lock HV Relays horizontally in a ruler-straight column immediately left of their paired 220VAC HV terminals
+    locked_relays: set[str] = set()
+    if board_plan is None:
+        for rdes, cdes in sorted(relay_to_hv_conn.items()):
+            if rdes in pos or cdes not in pos:
+                continue
+            rcomp = comps[rdes]
+            cx_t, cy_t, _, _ = pos[cdes]
+            wt, _ht = _comp_size(comps[cdes])
+            # Pick horizontal angle (0 or 180) putting HV contact pads on the RIGHT (+x) facing the HV terminal!
+            best_rang = 0.0
+            best_score = -1e9
+            for cand_a in (0.0, 180.0, 90.0, 270.0):
+                wp = _world_pads_for_comp(rcomp, (0.0, 0.0, cand_a, rcomp.layer_id))
+                lv_xs = [px for px, _, _, _, pn, _ in wp if POWER_RAIL_RE.match(pn or "") or "COIL" in (pn or "").upper()]
+                hv_xs = [px for px, _, _, _, pn, _ in wp if pn and (HV_NET_RE.search(pn) or (not POWER_RAIL_RE.match(pn) and "COIL" not in pn.upper()))]
+                if lv_xs and hv_xs:
+                    sep = (sum(hv_xs) / len(hv_xs)) - (sum(lv_xs) / len(lv_xs))
+                    # Strongly prefer horizontal LV-left / HV-right separation for vertical 1.6mm milled creepage slot!
+                    if sep > best_score:
+                        best_score = sep
+                        best_rang = cand_a
+            wr, hr = _rotated_comp_size(rcomp, best_rang)
+            rx_r = _snap5(max(ix1 + wr / 2.0 + 300.0, cx_t - wt / 2.0 - wr / 2.0 - 145.0))
+            ry_r = _snap5(min(iy2 - hr / 2.0, max(iy1 + hr / 2.0, cy_t)))
+            pos[rdes] = (rx_r, ry_r, best_rang, rcomp.layer_id)
+            locked_relays.add(rdes)
+            subcircuit_macros_bound += 1
+
     for idx, cd in enumerate(lv_conns):
         w, h = _comp_size(comps[cd])
         edge = idx % 3
@@ -1393,7 +1532,7 @@ def auto_place_pcb(
     movable_masters = [d for d in masters if d not in pos]
     for idx, d in enumerate(movable_masters):
         if d in hv_refs:
-            zx = bx1 + bw * 0.80
+            zx = bx1 + bw * 0.78
             zy = by1 + bh * (0.25 + 0.5 * ((idx % 5) / 5.0))
         elif re.search(r"(TPS54|MIC29|LM2596|AMS1117|TLV1117|ME6217)", comps[d].mpn, re.IGNORECASE) or d.upper().startswith(("F", "L")):
             zx = bx1 + bw * (0.22 + 0.15 * (idx % 3))
@@ -1401,7 +1540,7 @@ def auto_place_pcb(
         else:
             cols = max(2, int(math.sqrt(len(movable_masters))))
             r_i, c_i = divmod(idx, cols)
-            zx = bx1 + bw * (0.28 + 0.42 * ((c_i + 0.5) / cols))
+            zx = bx1 + bw * (0.28 + 0.40 * ((c_i + 0.5) / cols))
             zy = by1 + bh * (0.25 + 0.50 * (((r_i % cols) + 0.5) / cols))
         pos[d] = (_snap5(zx), _snap5(zy), comps[d].angle, comps[d].layer_id)
 
@@ -1457,9 +1596,15 @@ def auto_place_pcb(
         for i in range(len(m_boxes)):
             d1, b1 = m_boxes[i]
             hv1 = d1 in hv_refs
+            fp1 = d1 in fine_pitch_ics
             for j in range(i + 1, len(m_boxes)):
                 d2, b2 = m_boxes[j]
-                req_margin = 135.0 if (hv1 != (d2 in hv_refs)) else 25.0
+                if hv1 != (d2 in hv_refs):
+                    req_margin = 135.0
+                elif board_plan is None and (fp1 or (d2 in fine_pitch_ics)):
+                    req_margin = 105.0
+                else:
+                    req_margin = 25.0
                 ov = _boxes_overlap_area(b1, b2, margin=req_margin)
                 if ov > 0:
                     cost += ov * (25.0 if req_margin > 100.0 else 8.0)
@@ -1496,10 +1641,20 @@ def auto_place_pcb(
             temp *= 0.996
 
     # 5. Deterministic Push-Apart Courtyard Legalization across ALL components
-    #    (Locks AN2867 crystal macros internally while pushing external outsiders out of their sanctuary!)
-    locked_refs = set(connectors) | set(anchored) | set(xtal_macro_members)
+    #    (Locks AN2867 crystal macros & HV relay columns while maintaining a 105-mil fanout moat around >=32-pin MCUs!)
+    locked_refs = set(connectors) | set(anchored) | set(xtal_macro_members) | locked_relays
     all_movable = [d for d in sorted(comps) if d not in fiducials]
-    for _pass in range(95):
+
+    def _pair_clearance(da: str, db: str) -> float:
+        if (da in hv_refs) != (db in hv_refs):
+            return 130.0
+        if board_plan is None and ((da in fine_pitch_ics) or (db in fine_pitch_ics)):
+            other = db if da in fine_pitch_ics else da
+            if other not in vcap_refs and other not in xtal_macro_members:
+                return 105.0
+        return 22.0
+
+    for _pass in range(110):
         moved_any = False
         for i in range(len(all_movable)):
             d1 = all_movable[i]
@@ -1516,7 +1671,7 @@ def auto_place_pcb(
                     continue
                 w2, h2 = _rotated_comp_size(comps[d2], a2)
                 b2 = (x2 - w2 / 2.0, y2 - h2 / 2.0, x2 + w2 / 2.0, y2 + h2 / 2.0)
-                clearance = 130.0 if ((d1 in hv_refs) != (d2 in hv_refs)) else 20.0
+                clearance = _pair_clearance(d1, d2)
                 ox = min(b1[2] + clearance / 2.0, b2[2] + clearance / 2.0) - max(b1[0] - clearance / 2.0, b2[0] - clearance / 2.0)
                 oy = min(b1[3] + clearance / 2.0, b2[3] + clearance / 2.0) - max(b1[1] - clearance / 2.0, b2[1] - clearance / 2.0)
                 if ox > 0 and oy > 0:
@@ -1548,6 +1703,42 @@ def auto_place_pcb(
         if not moved_any:
             break
 
+    # 5b. Post-Legalization Passive Row Regularization (snap nearby free 2-pin passives onto clean 25-mil rails)
+    passives_row_aligned = 0
+    if board_plan is None:
+        free_passives = [
+            d for d in all_movable
+            if d not in locked_refs
+            and d not in fine_pitch_ics
+            and d not in vcap_refs
+            and len(comps[d].pads) == 2
+            and d.upper().startswith(("R", "C", "D", "LED"))
+        ]
+        for dp in free_passives:
+            px0, py0, pa0, pl0 = pos[dp]
+            target_y = round(py0 / 25.0) * 25.0
+            if abs(target_y - py0) < 1.0:
+                continue
+            wp, hp = _rotated_comp_size(comps[dp], pa0)
+            if target_y - hp / 2.0 < iy1 or target_y + hp / 2.0 > iy2:
+                continue
+            cand_b = (px0 - wp / 2.0, target_y - hp / 2.0, px0 + wp / 2.0, target_y + hp / 2.0)
+            clear_snap = True
+            for od in all_movable:
+                if od == dp:
+                    continue
+                ox0, oy0, oa0, ol0 = pos[od]
+                if ol0 != pl0:
+                    continue
+                ow, oh = _rotated_comp_size(comps[od], oa0)
+                ob = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
+                if _boxes_overlap_area(cand_b, ob, margin=_pair_clearance(dp, od) / 2.0) > 0.0:
+                    clear_snap = False
+                    break
+            if clear_snap:
+                pos[dp] = (px0, target_y, pa0, pl0)
+                passives_row_aligned += 1
+
     # 6. Post-Legalization 180-deg Polarity Flip Sweep (skipping crystal macro members to preserve outward-GND!)
     rotations_optimized = 0
     for d in all_movable:
@@ -1564,7 +1755,7 @@ def auto_place_pcb(
 
     hpwl_after = _compute_hpwl(pos)
     silk_map = solve_pcb_silkscreen(pcb, pos)
-    keepouts = synthesize_emc_keepouts(pcb, pos)
+    keepouts, cutout_slots = synthesize_emc_keepouts_and_slots(pcb, pos)
     crystal_tracks = synthesize_an2867_crystal_tracks(pcb, pos)
 
     updates: dict[str, PlacementUpdate] = {}
@@ -1584,6 +1775,7 @@ def auto_place_pcb(
     return {
         "placements": updates,
         "regions": keepouts,
+        "cutout_slots": cutout_slots,
         "crystal_tracks": crystal_tracks,
         "board_size_mil": resized_dims,
         "stats": {
@@ -1592,10 +1784,13 @@ def auto_place_pcb(
             "satellites_bound": len(satellites),
             "crystal_macros_bound": len(passive_xtal_clusters),
             "crystal_inline_tracks": len(crystal_tracks),
+            "subcircuit_macros_bound": subcircuit_macros_bound,
+            "passives_row_aligned": passives_row_aligned,
             "inline_protectors_aligned": len(inline_chains),
             "rotations_untangled": rotations_optimized,
             "fiducials_placed": len(fiducials),
             "keepouts_generated": len(keepouts),
+            "hv_slots_generated": len(cutout_slots),
             "hpwl_before_mil": round(hpwl_before, 1),
             "hpwl_after_mil": round(hpwl_after, 1),
         },

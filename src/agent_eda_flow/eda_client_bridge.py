@@ -12,16 +12,26 @@ Offline / CI Determinism Guarantee:
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from .eprj3_bridge import run_eprj3_script
+from .native_board import run_native_board_action
 from .parts_catalog import search_standard_parts
 
 
 def get_verified_pinouts_path() -> Path:
     return Path(__file__).resolve().parent / "data" / "verified_ic_pinouts.json"
+
+
+def get_hydrated_pinouts_cache_path(cache_path: Path | None = None) -> Path:
+    if cache_path is not None:
+        return cache_path.resolve()
+    return Path.home() / ".cache" / "agent-eda-flow" / "hydrated_pinouts.json"
 
 
 def load_verified_ic_pinouts(pinouts_path: Path | None = None) -> dict[str, Any]:
@@ -31,14 +41,47 @@ def load_verified_ic_pinouts(pinouts_path: Path | None = None) -> dict[str, Any]
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def find_verified_device_pinout(identifier: str, pinouts_path: Path | None = None) -> dict[str, Any] | None:
-    """Lookup an authoritative `SYS_LIB` / Datasheet pinout entry by LCSC `Cxxxx`, exact MPN, or normalized family prefix."""
-    ident = (identifier or "").strip()
-    if not ident:
-        return None
-    up = ident.upper()
-    devices = load_verified_ic_pinouts(pinouts_path).get("devices") or []
+def load_hydrated_ic_pinouts(cache_path: Path | None = None) -> dict[str, Any]:
+    p = get_hydrated_pinouts_cache_path(cache_path)
+    if not p.is_file():
+        return {"schemaVersion": "1.2.0", "devices": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"schemaVersion": "1.2.0", "devices": []}
+    except (OSError, json.JSONDecodeError):
+        return {"schemaVersion": "1.2.0", "devices": []}
 
+
+def save_hydrated_device_pinout(device: dict[str, Any], *, cache_path: Path | None = None) -> Path:
+    """Atomically cache a live-hydrated `SYS_LIB` device pinout + footprint outside the repo."""
+    p = get_hydrated_pinouts_cache_path(cache_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = load_hydrated_ic_pinouts(p)
+    devices = [d for d in (data.get("devices") or []) if isinstance(d, dict)]
+    key_lcsc = str(device.get("lcsc") or "").upper()
+    key_mpn = str(device.get("mpn") or "").upper()
+    devices = [
+        d for d in devices
+        if not (
+            (key_lcsc and str(d.get("lcsc") or "").upper() == key_lcsc)
+            or (key_mpn and str(d.get("mpn") or "").upper() == key_mpn)
+        )
+    ]
+    devices.append(device)
+    payload = {
+        "schemaVersion": "1.2.0",
+        "source": "Live-Hydrated EasyEDA Pro SYS_LIB Local Cache",
+        "deviceCount": len(devices),
+        "devices": devices,
+    }
+    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return p
+
+
+def _match_device_in_list(ident: str, devices: list[dict[str, Any]]) -> dict[str, Any] | None:
+    up = ident.upper()
     # Pass 1: Exact LCSC or exact MPN / alias match
     for dev in devices:
         if str(dev.get("lcsc") or "").upper() == up:
@@ -59,6 +102,159 @@ def find_verified_device_pinout(identifier: str, pinouts_path: Path | None = Non
             if au and len(au) >= 6 and (up.startswith(au) or au in up):
                 return dev
     return None
+
+
+def find_verified_device_pinout(
+    identifier: str,
+    pinouts_path: Path | None = None,
+    *,
+    include_hydrated: bool = True,
+    cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Lookup an authoritative `SYS_LIB` / Datasheet pinout entry by LCSC `Cxxxx`, exact MPN, or alias."""
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    devices = load_verified_ic_pinouts(pinouts_path).get("devices") or []
+    hit = _match_device_in_list(ident, devices)
+    if hit is not None:
+        return hit
+    if include_hydrated:
+        hyd = load_hydrated_ic_pinouts(cache_path).get("devices") or []
+        return _match_device_in_list(ident, hyd)
+    return None
+
+
+def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a `cli-lib.js resolveDevices` row (`symbol.pins` + `footprint.pads`) into a verified device record."""
+    if not isinstance(raw_device, dict) or raw_device.get("error"):
+        return None
+    sym = raw_device.get("symbol") or {}
+    fp = raw_device.get("footprint") or {}
+    raw_pins = sym.get("pins") or []
+    raw_pads = fp.get("pads") or []
+    if not raw_pins or not raw_pads:
+        return None
+
+    pins_out: list[dict[str, Any]] = []
+    seen_pnums: set[str] = set()
+    for p in raw_pins:
+        pnum = p.get("pinNumber") if p.get("pinNumber") is not None else p.get("num")
+        if pnum is None:
+            continue
+        pnum_s = str(pnum).strip()
+        if not pnum_s or pnum_s in seen_pnums:
+            continue
+        seen_pnums.add(pnum_s)
+        pname = str(p.get("pinName") or p.get("name") or pnum_s).strip()
+        pins_out.append(
+            {
+                "num": pnum_s,
+                "name": pname,
+                "side": p.get("side") or "left",
+                "type": p.get("direction") or p.get("electricType") or p.get("type") or "Undefined",
+            }
+        )
+    if not pins_out:
+        return None
+
+    pads_out: list[list[Any]] = []
+    xs: list[float] = []
+    ys: list[float] = []
+    for pd in raw_pads:
+        pnum = pd.get("number") if pd.get("number") is not None else pd.get("num")
+        if pnum is None:
+            continue
+        px = round(float(pd.get("x", 0.0)), 3)
+        py = round(float(pd.get("y", 0.0)), 3)
+        pw = round(max(6.0, float(pd.get("width", pd.get("w", 24.0)))), 3)
+        ph = round(max(6.0, float(pd.get("height", pd.get("h", 24.0)))), 3)
+        hole = round(float(pd.get("holeDiameter", pd.get("hole_d", 0.0)) or 0.0), 3)
+        xs.extend((px - pw / 2.0, px + pw / 2.0))
+        ys.extend((py - ph / 2.0, py + ph / 2.0))
+        if hole > 0.1:
+            pads_out.append([str(pnum), px, py, pw, ph, hole])
+        else:
+            pads_out.append([str(pnum), px, py, pw, ph])
+    if not pads_out:
+        return None
+
+    bbox = fp.get("bbox")
+    if isinstance(bbox, list) and len(bbox) == 4:
+        outline = [round(float(v), 2) for v in bbox]
+    elif isinstance(bbox, dict) and all(k in bbox for k in ("x1", "y1", "x2", "y2")):
+        outline = [
+            round(float(bbox["x1"]), 2),
+            round(float(bbox["y1"]), 2),
+            round(float(bbox["x2"]), 2),
+            round(float(bbox["y2"]), 2),
+        ]
+    else:
+        outline = [
+            round(min(xs) - 10.0, 2),
+            round(min(ys) - 10.0, 2),
+            round(max(xs) + 10.0, 2),
+            round(max(ys) + 10.0, 2),
+        ]
+
+    mpn = str(raw_device.get("name") or raw_device.get("manufacturerPart") or raw_device.get("supplierId") or "IC").strip()
+    lcsc = str(raw_device.get("supplierId") or "").strip().upper()
+    des_raw = str(raw_device.get("designator") or "U").rstrip("?").strip() or "U"
+    return {
+        "mpn": mpn,
+        "aliases": [mpn],
+        "lcsc": lcsc,
+        "uuid": str(raw_device.get("uuid") or ""),
+        "category": "hydrated_sys_lib",
+        "designator": des_raw,
+        "footprintName": str(raw_device.get("footprintName") or "SMD"),
+        "symbolName": str(raw_device.get("symbolName") or mpn),
+        "pins": pins_out,
+        "pads": pads_out,
+        "outline": outline,
+        "source": "easyeda_sys_lib_live_hydrated",
+    }
+
+
+def hydrate_device_pinout_live(
+    identifier: str,
+    *,
+    cache_path: Path | None = None,
+    force_live: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve an out-of-catalog part live from EasyEDA Pro `SYS_LIB` (real pins + real pad geometry) and cache it."""
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    if not force_live:
+        existing = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
+        if existing is not None:
+            return existing
+
+    doc = client_doctor()
+    if not doc.get("ok"):
+        return None
+
+    is_lcsc = ident.upper().startswith("C") and ident[1:].isdigit()
+    req_item = {"key": ident, "lcsc": ident.upper()} if is_lcsc else {"key": ident, "name": ident}
+    with tempfile.TemporaryDirectory() as td:
+        req_file = Path(td) / "req.json"
+        out_file = Path(td) / "res.json"
+        req_file.write_text(json.dumps([req_item], ensure_ascii=False), encoding="utf-8")
+        res = run_eprj3_script("eda", ["pins", "--batch", str(req_file), "--out", str(out_file)])
+        if not res["ok"] or not out_file.is_file():
+            return None
+        try:
+            rows = json.loads(out_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+    if not isinstance(rows, list) or not rows:
+        return None
+    dev = convert_resolved_syslib_to_verified_device(rows[0])
+    if dev is None:
+        return None
+    save_hydrated_device_pinout(dev, cache_path=cache_path)
+    return dev
 
 
 def client_doctor() -> dict[str, Any]:
@@ -252,15 +448,49 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
     }
 
 
+def run_client_pcb_drc(project_dir: Path) -> dict[str, Any]:
+    """Run EasyEDA Pro Desktop Client's native PCB DRC (`eda.pcb_Drc.check`) on a `.eprj3` folder."""
+    pdir = project_dir.resolve()
+    res = run_native_board_action(pdir, "pcb-drc")
+    return {
+        "ok": bool(res.get("passed", False)),
+        "passed": bool(res.get("passed", False)),
+        "total_violations": int(res.get("totalViolations", 0) or 0),
+        "groups": res.get("groups") or [],
+        "error": res.get("error"),
+    }
+
+
+def export_client_fab_package(project_dir: Path, out_dir: Path) -> dict[str, Any]:
+    """Export real RS-274X Gerber ZIP + BOM + CPL via EasyEDA Pro Desktop Client (`pcb_ManufactureData`)."""
+    pdir = project_dir.resolve()
+    odir = out_dir.resolve()
+    odir.mkdir(parents=True, exist_ok=True)
+    res = run_native_board_action(pdir, "export-fab")
+    if not res.get("passed"):
+        return {"ok": False, "error": res.get("error") or "Client fab export failed"}
+    written: dict[str, str] = {}
+    for key, default_name in (("gerber", "Gerber.zip"), ("bom", "BOM.csv"), ("cpl", "CPL.csv")):
+        entry = res.get(key)
+        if isinstance(entry, dict) and entry.get("base64"):
+            fname = str(entry.get("name") or default_name)
+            dest = odir / fname
+            dest.write_bytes(base64.b64decode(entry["base64"]))
+            written[f"{key}_path"] = str(dest)
+    return {"ok": "gerber_path" in written, "out_dir": str(odir), **written}
+
+
 def run_client_verification(
     project_dir: Path,
     *,
     run_sch_drc: bool = True,
+    run_pcb_drc: bool = False,
     export_netlist_path: Path | None = None,
+    export_fab_dir: Path | None = None,
     screenshot_dir: Path | None = None,
     screenshot_doc: str = "both",
 ) -> dict[str, Any]:
-    """Run real EasyEDA Pro Desktop Client checks (`sch-drc`, `netlist`, `screenshot`) on a `.eprj3` folder."""
+    """Run real EasyEDA Pro Desktop Client checks (`sch-drc`, `pcb-drc`, `netlist`, `fab`, `screenshot`) on a `.eprj3` folder."""
     pdir = project_dir.resolve()
     doc_check = client_doctor()
     if not doc_check["ok"]:
@@ -286,10 +516,19 @@ def run_client_verification(
         if not sch_passed:
             out["ok"] = False
 
+    if run_pcb_drc:
+        pcb_drc_res = run_client_pcb_drc(pdir)
+        out["pcb_drc"] = pcb_drc_res
+        if not pcb_drc_res["passed"]:
+            out["ok"] = False
+
     if export_netlist_path is not None:
         nl_res = run_eprj3_script("eda", ["netlist", "--dir", str(pdir), "--out", str(export_netlist_path.resolve())])
         nl_data = nl_res.get("data") if isinstance(nl_res.get("data"), dict) else {}
         out["netlist"] = nl_data.get("value") if nl_data.get("ok") else {"error": nl_data.get("error") or nl_res.get("stderr")}
+
+    if export_fab_dir is not None:
+        out["fab_export"] = export_client_fab_package(pdir, export_fab_dir)
 
     if screenshot_dir is not None:
         sdir = screenshot_dir.resolve()

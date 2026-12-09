@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "1.1.0"
-description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.1.0): 真立创 SYS_LIB 器件与引脚内省、Agent 结构化原理图构建与增量 ECO 改版、图外红字布局面板与双分支四色精讲、主控 PinMux/高频晶振 Gm/片内 LDO 物理防呆、17 套叠层 SI/PI、四层模块化布局与多引擎快布、四源 Gerber 物理签核与 C11 固件契约 (#嘉立创EDA AI生态热身赛)"
+version = "1.2.0"
+description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.2.0): 真立创 SYS_LIB 实时自动补水与引脚内省、Agent 结构化原理图构建与零漂移 ECO 改版、工业子电路微宏布局与细间距逃逸/PathFinder/7.5mil 100%零飞线三层混合布线、内置3D铜皮LVS四源防呆签核、客户端原生PCB-DRC与一键跨Agent MCP安装 (#嘉立创EDA AI生态热身赛)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

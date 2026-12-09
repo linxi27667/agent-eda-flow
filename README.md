@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-48_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-49_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.1.0`）：大脑思考与拓扑选型 100% 交给大模型 Agent，确定性物理计算、建图手脚与严苛验证护栏 100% 交给 MCP/CLI。集成真立创 `SYS_LIB` 器件检索与官方真实物理引脚内省（`parts` / `lcsc-pins`）、Agent 结构化多页 Bento 原理图构建与零坐标漂移增量改版（`sch-build` / `sch-patch`，拒绝假顺序引脚）、24 套已核验工业与物联网参考积木块、原理图 6 门禁画布审计（`sch-audit`）与右侧图框外 `#D60000` 鲜红布局面板合成（`sch-panel`）、双分支物理隔离 `A2/A1` 四色教材级精讲标注引擎（`sch-annotate`）、主控外设与数据手册 PinMux 复用合法性验证器（`pinmux-check`）、高频晶振跨导起振 $g_{m,\text{crit}}$ / 片内微 LDO 容性负载过载反向物理求解器（`physics`）、17 套嘉立创真实叠层 SI/PI 求解器、同构多通道布局/铜皮矩阵克隆（`clone-channels`）、ST `AN2867` 晶振直穿夹心宏（`crystal-macro`）、四层分级禁布区与分段 `1.6mm` `220VAC` 物理铣槽（`keepout-gen`）、局部走廊裁剪加速与多引擎四层布线（`builtin / freerouting / client / hybrid`）、投板制造包（`Gerber + Drill + BOM + CPL`）四源物理反向签核及 48 工具 stdio MCP Server。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.2.0`）：大脑思考与拓扑选型 100% 交给大模型 Agent，确定性物理计算、建图手脚与严苛验证护栏 100% 交给 MCP/CLI。集成真立创 `SYS_LIB` 器件检索、官方真实物理引脚内省与目录外器件实时 `SYS_LIB` 自动补水缓存（`parts` / `lcsc-pins` / `sch-build`）、Agent 结构化多页 Bento 原理图构建与零坐标漂移增量改版（`sch-patch`，拒绝假顺序引脚）、24 套已核验工业与物联网参考积木块、原理图 6 门禁画布审计（`sch-audit`）与右侧图框外 `#D60000` 鲜红布局面板合成（`sch-panel`）、双分支物理隔离 `A2/A1` 四色教材级精讲标注引擎（`sch-annotate`）、主控外设与数据手册 PinMux 复用合法性验证器（`pinmux-check`）、高频晶振跨导起振 $g_{m,\text{crit}}$ / 片内微 LDO 容性负载过载反向物理求解器（`physics`）、17 套嘉立创真实叠层 SI/PI 求解器、工业子电路宏布局（`Buck` 功率环 / `INA226` 开尔文采样 / 水平 `LV-left -> HV-right` 继电器列 / `105 mil` 细间距 MCU 扇出护城河 / `25 mil` 阻容齐排）、同构多通道布局/铜皮矩阵克隆（`clone-channels`）、ST `AN2867` 晶振直穿夹心宏（`crystal-macro`）、四层分级禁布区与分段 `1.6mm` `220VAC` 物理铣槽（`keepout-gen`）、前置四层内电腹底优先扇出 + PAVA `45°` 逃逸 + 8 轮 PathFinder + `7.5 mil` 零短路救援实现四层高密板 `100%` 零飞线布通（`builtin / freerouting / client / hybrid`）、始终生效的 `S2.5` 3D 铜皮 LVS 与投板制造包（`Gerber + Drill + BOM + CPL`）四源物理反向签核（杜绝未布线假 `PASS`）、嘉立创桌面原生 `pcb-drc` 与制造包导出（`client-verify --pcb-drc --export-fab`）、跨端一键安全安装（`mcp-install` 支持 `WorkBuddy / Cursor / Claude / Codex / Antigravity`）及 49 工具 stdio MCP Server。**
 
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接解析与事务写回嘉立创 V4 `.eprj3` 工程目录与 `.epro2` 归档（`<0.5s` 离线运行，无浏览器 WebSocket 超时），深度融合官方 MIT `easyeda-eprj3-skill@2.2.11` 与 `easyeda-format-skill` V4 Schema，并自动探测联动本机最新版嘉立创 EDA 桌面 CLI（`lceda-pro` / `easyeda-pro`）、`Freerouting 2.5.0` 与 `ngspice`。
 - **兼顾两种真实研发范式**：既支持中小板 **`auto-layout` 一键全自动布局布线并达官方 DRC `100/100` 满分**，也支持复杂四层工业板的 **「人画图 / AI 毫秒级 10 门禁红圈 SVG 体检 + BOM 省费 + SPICE 仿真 + PR 铜皮 Diff + C11 固件交接」** 闭环。
@@ -29,10 +29,11 @@ cd agent-eda-flow
 uv sync --extra dev
 # 或：pip install -e ".[dev]"
 
-# 3. 体检环境、查询真立创 SYS_LIB 器件与真实物理引脚表，并确认 45 子命令 CLI / 48 工具 MCP 就绪
+# 3. 体检环境、查询真立创 SYS_LIB 器件与真实物理引脚表，并确认 46 子命令 CLI / 49 工具 MCP 就绪
 uv run agent-eda detect
 uv run agent-eda parts --query "STM32H750"
 uv run agent-eda lcsc-pins C404010
+uv run agent-eda mcp-install --client workbuddy --dry-run
 uv run agent-eda --help
 ```
 
@@ -139,32 +140,40 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 
 ---
 
-## 三、核心架构与 45 CLI / 48 MCP 能力总览
+## 三、核心架构与 46 CLI / 49 MCP 能力总览
 
 | 核心引擎 / 命令 | 解决的硬件工程痛点 |
 | :--- | :--- |
-| **`parts` / `lcsc-pins` / `sch-build` / `sch-patch`** (`v1.1.0` 正本清源) | **Agent 主导真器件原理图构建与增量改版（`eda_parts_search` / `eda_lcsc_pins` / `eda_sch_build` / `eda_sch_patch`）**：查询立创基础库与官方 `SYS_LIB` 真实物理引脚号+焊盘几何（绝不伪造 `1..K` 顺序假引脚，支持 `--live` 联动嘉立创客户端获取原生 3D 封装）；接收大模型 Agent 自主推理输出的结构化多页拓扑 JSON，两遍精确几何生成 `#000000` 虚线框 `.eprj3` 原理图与图外 `#D60000` 布局面板；支持局部改线/换料/增删模块的增量 ECO 改版且未改动器件 PCB 坐标 `0.0 mil` 零漂移 |
-| **`pinmux-check` / `client-verify`** (`v1.1.0` 新增) | **主控资源/PinMux 严苛验证自愈与真机客户端联调（`eda_pinmux_check` / `eda_client_verify`）**：按 `STM32F103/F407/H750` 与 `ESP32-S3` 数据手册真值表拦截缺 ETH/QSPI 外设、封装不存在引脚、非法 AF 复用、`VCAP` 漏接电容、`ESP32-S3-N8R8` 误用 `IO35..37` 及多路继电器共用控制网，直接返回 `legal_candidates` 驱动 Agent 自愈；支持联动嘉立创客户端跑原生 `sch-drc` 与高清 PNG 渲染供多模态 Agent 看图复核 |
+| **`parts` / `lcsc-pins` / `sch-build` / `sch-patch`** (`v1.1.0`–`v1.2.0`) | **Agent 主导真器件原理图构建、实时立创自动补水与零漂移增量改版（`eda_parts_search` / `eda_lcsc_pins` / `eda_sch_build` / `eda_sch_patch`）**：查询立创基础库与官方 `SYS_LIB` 真实物理引脚号+焊盘几何（绝不伪造 `1..K` 顺序假引脚）；`v1.2.0` 新增目录外立创 `Cxxxx` 器件实时 `SYS_LIB` 自动补水并持久缓存至 `~/.cache/agent-eda-flow/hydrated_pinouts.json`；支持局部改线/换料/增删模块的增量 ECO 改版且未改动器件 PCB 坐标 `0.0 mil` 零漂移 |
+| **`pinmux-check` / `client-verify` / `mcp-install`** (`v1.1.0`–`v1.2.0`) | **主控 PinMux 严苛自愈、嘉立创桌面原生 `pcb-drc` / 制板导出与跨端一键挂载（`eda_pinmux_check` / `eda_client_verify` / `eda_mcp_install`）**：按 `STM32F103/F407/H750` 与 `ESP32-S3` 数据手册真值表拦截非法外设/引脚/AF/`VCAP` 并返回 `legal_candidates` 自愈；联动嘉立创专业版跑原生 `sch-drc` / **`pcb-drc`**、高清 PNG 渲染与 **`--export-fab` 真 Gerber/BOM/CPL 导出**；`mcp-install` 原子安全合并 `WorkBuddy / Cursor / Claude / Codex / Antigravity` 配置（保留既有 MCP 服务） |
 | **`sch-audit` / `sch-panel` / `sch-annotate`** (`v1.0.0` 新增) | **原理图绘制、图外布局面板与双分支教材标注闭环**：6 门禁 V4 `.esch2` 画布几何审计（零 `NetPort`、零命名导线、零 `#000000` 虚线框溢出、跨页符闭合、标准四脚晶振对角 4×独立 `GND`）+ 右侧图框外 `x = sheet_w + 60` `#D60000` 鲜红位号级 PCB 布局面板合成 + 双分支物理隔离锁 `A2/A1` 四色教材精讲卡片引擎（`electrical_changes == 0`、`100nF` A/B 分流与零碰撞门禁） |
 | **`workflow-check` / `plan-init`** (`v0.9.0`–`v1.0.0`) | 11 阶全栈（原理图→PCB→光绘签核）弱模型防呆状态机门禁（拦截跳步与反向晶振残桩，直出下一条确定性 CLI）+ 图着色同构多通道自动识别、人工黄金种子识别、对称巴伦/干接点交叉检测与二维 ASCII 宏观分区表 |
 | **`clone-channels` / `crystal-macro`** (`v0.9.0` 新增) | 第 0 路黄金种子微布局与**手布工整铜皮/过孔**一键克隆至 `1×N / N×1 / 2×3` 阵列（自动跨网映射）+ ST `AN2867` 晶振对向内信号外地直穿夹心宏（`IC -> C_L1/C_L2 -> X`）与 `10 mil` `45°` `L1` 零残桩走线 |
 | **`keepout-gen` / `route-plan`** (`v0.9.0` 新增) | 四层 `AN2867`（整簇包络）/`SLVA477`（内缩腹底）/`RJ45`/`220VAC` 禁布区 + 分段带加强筋/L 型 `1.60 mm` 物理铣槽（严保实心 `L2_GND`）+ 6 波次人机协同锁定布线流水线 |
 | **`auto-layout`** (`eda_auto_layout`) | 一键闭环编译器：叠层 SI 反演 → 引脚旋转 SA 布局 + 共线 TVS → Steiner/Freerouting 布线 + 135° 差分等长 → 铺铜 → 丝印 → 10 门禁 + 官方 DRC 签核 |
-| **`tapeout-signoff`** (`eda_tapeout_signoff`, `v0.8.0` 新增) | 发厂制造包四源物理反向签核：纯原理图 `.esch2` ↔ PCB `.epcb2` ↔ RS-274X 光绘 `0.05mm` 并查集物理铜岛 + Excellon 重复钻孔 ↔ 装配变体 `.evar`/BOM/UTF-16LE CPL，三态退出码（`PASS=0/FAIL=1/UNMEASURED=2`）与 24 变异体基准（`100%` 召回 / `0` 误报） |
+| **`tapeout-signoff`** (`eda_tapeout_signoff`, `v0.8.0`–`v1.2.0`) | 始终生效的 `S2.5` 3D 铜皮 LVS（即使未传 `--gerber` 也会严格拦截任意未布线飞线与物理短路，绝不假 `PASS`）+ 发厂制造包四源物理反向签核（`.esch2` ↔ `.epcb2` ↔ RS-274X 光绘 `0.05mm` 并查集物理铜岛 + Excellon 重复钻孔 ↔ `.evar`/BOM/UTF-16LE CPL），三态退出码（`PASS=0/FAIL=1/UNMEASURED=2`）与 24 变异体基准（`100%` 召回 / `0` 误报） |
 | **`lens` / `review --html`** (`eda_render_lens`, `v0.8.0`–`v0.9.0`) | 局部视觉显微接触表 SVG（支持 `--focus-group crystals` 晶振整簇+紫色禁布区+青色铣槽切片、底层自动镜像 `BOT (MIRRORED)`、`1.0 mm` 比例尺、`+3 mil` 阻焊环）+ 零 CDN 单页签核工作台 HTML |
 | **`signoff` / `ground-stitch`** (`v0.6.0`–`v0.8.0`) | 六重量产物理签核（50Ω RF 零残桩、3W 平行串扰、嘉立创免费过孔与绿油桥、6 项丝印审计、`0-via` 浮空铺铜、**高速线跨参考面分割槽回流断裂与 IC 去耦回路 `Gate S6`**）+ 一键 `24.2/12.1 mil` 缝合地孔 + L1～L4 四联逐层 SVG |
 | **`pin-swap`** (`v0.7.0`–`v0.8.0`) | PinMux 安全约束的四边零交叉换脚编译器：锁定电源/SWD/晶振/ESP32 Strapping/STM32 特殊脚，强制 `GPIO/ADC/同组 AF` 等价类与 `EXTI_n` 中断线互斥，支持 `--apply-copy` 副本重写并同步 `board_pins.h` |
 | **`impedance` / `pi-audit`** | **17 套嘉立创真实叠层**（`7628/3313/1080/2116` 跨 `0.8~1.6mm` 及 `2oz` 重铜）电磁阻抗求解（对齐 Si9000 `±0.2 mil`）+ `IPC-2152` 实布电源轨载流与直流压降 $\Delta V$ 审计 |
-| **`pcb-place` / `pcb-route` / `pcb-silk`** | 引脚四向旋转解交叉、`接插件→保险丝/TVS→IC` 共线零残桩、**`on-body-tight` 器件无盘本体居中 + `R133/R134` `2 mil` 贴框基线对齐双模丝印（含 `MARK` 光学环/`TP` 螺帽避让）** 与 Specctra `.dsn/.ses` |
+| **`pcb-place` / `pcb-route` / `pcb-silk`** (`v1.2.0` 零飞线升级) | **工业子电路宏布局**（`Buck` 功率环、`INA226` 开尔文采样、水平 `LV-left -> HV-right` 继电器与端子列、`105 mil` 细间距 MCU 扇出护城河、`25 mil` 阻容齐排）、**前置四层内电腹底优先扇出（`100%` 平面焊盘连通）+ PAVA `45°` 逃逸 + 8 轮 PathFinder + `7.5 mil` 零短路救援（99 件四层 `OpenPLC-H750` 实现 `121/121 = 100.0%` 零飞线布通与 `0` 光绘短路）**、三层 `hybrid` 级联（`Freerouting -> Builtin -> Client`）与 `on-body-tight` 双模丝印 |
 | **`review` / `audit` / `physics` / `bom-optimize`** | 单次解析 `<1s` 全栈体检：网表防呆、跨 `0Ω/电感/磁珠/保险丝` 四阶轨压传播与电容耐压/Type-C `CC 5.1kΩ` 反向物理验算、嘉立创基础库省 `¥20/种` 优化与一键购物车 CSV（`--cart-csv`） |
 | **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、带高危风险分级与锁定锚点零漂移门禁的 `ECO.md` 改版 Diff、`ngspice`/LTspice `.cir` 切片、**C/`.ioc` 双向固件引脚契约反向校验**（`--verify-firmware`）与 I2C 上拉/地址译码 |
-| **`mcp`**（48 工具 JSON-RPC stdio） | 直接挂载 Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
+| **`mcp` / `mcp-install`**（49 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy、Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
 
 ---
 
-## 四、MCP 接入与多模型同任务卡实测
+## 四、MCP 一键接入与多模型同任务卡实测
 
-### 1. 启动 48 工具 stdio MCP Server
+### 1. 一键安全配置（推荐）或手动启动 49 工具 stdio MCP Server
+
+```bash
+# 一键原子合并配置（保留原有 MCP 服务；支持 workbuddy / cursor / claude / codex / antigravity / all）
+uv run agent-eda mcp-install --client workbuddy
+uv run agent-eda mcp-install --client cursor --dry-run
+```
+
+手动配置示例：
 
 ```json
 {
@@ -180,7 +189,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 ### 2. 运行多模型兼容性评测（详见 [evals/RESULTS.md](evals/RESULTS.md)）
 
 ```bash
-# 离线验证 48 工具 stdio MCP 契约与标准任务卡（免 API Key）
+# 离线验证 49 工具 stdio MCP 契约与标准任务卡（免 API Key）
 uv run python evals/multi_model_bench.py --mode deterministic-mcp --save
 
 # 运行任意 OpenAI 兼容 / Anthropic / Gemini 模型厂商实测（Key 仅从环境变量读取）
@@ -231,7 +240,7 @@ uv run ruff check .
 uv run pytest -v
 ```
 
-包含干净仓隔离门禁、13 篇开源实战宝典相对链接完整性门禁、核心物理/电磁/路由算法单测、3 套参赛 `.eprj3` 端到端集成回归以及 27 工具 MCP JSON-RPC 往返验证。
+包含干净仓隔离门禁、14 篇开源实战宝典相对链接完整性门禁、核心物理/电磁/路由算法单测、4 套参赛 `.eprj3` 端到端集成回归、99 器件四层 `OpenPLC-H750` `100%` 零飞线布通与四源光绘物理签核回归以及 49 工具 MCP JSON-RPC 往返验证。
 
 ---
 

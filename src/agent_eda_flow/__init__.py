@@ -1,3 +1,3 @@
-"""agent-eda-flow: Agent-native EasyEDA Pro (`.eprj3`/`.epro2`) Full-Stack Hardware Engineering & Verification MCP Platform (v1.1.0): LCSC SYS_LIB Search & Pinout Introspection -> Agent-Authored Multi-Sheet Bento Schematic Build & Incremental ECO Patch + Off-Sheet #D60000 Layout Panels + Dual-Branch 4-Color Textbook Annotation -> PinMux/Gm_crit/Internal-LDO/ESD/SI/PI Physics Gates -> 4-Layer Modular PCB Placement/Keepouts/Multi-Engine Fast Routing/Tight-Silk -> 4-Source Gerber/BOM/CPL Tapeout Sign-Off & C11 Firmware Contract."""
+"""agent-eda-flow: Agent-native EasyEDA Pro (`.eprj3`/`.epro2`) Full-Stack Hardware Engineering & Verification MCP Platform (v1.2.0): Live LCSC SYS_LIB Auto-Hydration & Pinout Introspection -> Agent-Authored Multi-Sheet Bento Schematic Build & Zero-Drift ECO Patch -> Industrial Sub-Circuit Macro Placement + 100% Zero-Airwire Fine-Pitch Escape / PathFinder / 7.5mil Rescue / 3-Tier Hybrid Routing -> Always-On 3D Copper LVS & 4-Source Gerber/BOM/CPL Sign-Off + Native Client PCB-DRC & One-Command Cross-Agent MCP Installer."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

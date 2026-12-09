@@ -30,7 +30,11 @@ from typing import Any
 from .audit import audit_enet_data
 from .blocks import instantiate_block
 from .diff_engine import diff_projects
-from .eda_client_bridge import client_doctor, find_verified_device_pinout
+from .eda_client_bridge import (
+    client_doctor,
+    find_verified_device_pinout,
+    hydrate_device_pinout_live,
+)
 from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .physics_solver import solve_schematic_physics
@@ -339,6 +343,9 @@ def _build_design_part_entry(
     *,
     use_client_lib: bool,
     powers_dict: dict[str, str],
+    auto_hydrate: bool = True,
+    hydrated_cache_path: Path | None = None,
+    hydrated_log: list[str] | None = None,
 ) -> dict[str, Any]:
     """Convert a normalized part into a `build.js` `design.json` entry with 100% REAL physical pin numbers."""
     refdes = pt["id"]
@@ -354,8 +361,8 @@ def _build_design_part_entry(
         elif _is_gnd_down_net(net_val):
             powers_dict[net_val] = "down"
 
-    # Case A: Standard 2-pin passive / diode / fuse / LED
-    verified = find_verified_device_pinout(lcsc or mpn)
+    # Case A: Standard 2-pin passive / diode / fuse / LED (never requires live IC pinout hydration)
+    verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
     if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
         pkeys = sorted(raw_pins.keys(), key=lambda x: (int(x) if x.isdigit() else 999, x))
         fp_spec = (
@@ -403,6 +410,18 @@ def _build_design_part_entry(
         if lcsc:
             entry_ic["lcsc"] = lcsc
         return entry_ic
+
+    # Case B.5: Live LCSC `SYS_LIB` Auto-Hydration for out-of-catalog multi-pin ICs/connectors/relays
+    if (
+        verified is None
+        and auto_hydrate
+        and not isinstance(pt.get("pin_defs"), dict)
+        and lcsc
+        and re.fullmatch(r"C\d{4,}", lcsc.strip(), re.IGNORECASE)
+    ):
+        verified = hydrate_device_pinout_live(lcsc.strip().upper(), cache_path=hydrated_cache_path)
+        if verified is not None and hydrated_log is not None:
+            hydrated_log.append(f"{refdes}:{lcsc.strip().upper()}({verified.get('mpn')})")
 
     # Case C: Verified Official `SYS_LIB` Pinout + Exact Physical Land-Pattern Snapshot (Zero Fake Pins!)
     if verified is not None:
@@ -501,6 +520,8 @@ def build_schematic_from_spec(
     out_dir: Path,
     *,
     use_client_lib: bool = False,
+    auto_hydrate: bool = True,
+    hydrated_cache_path: Path | None = None,
     preserve_pcb_placements: dict[str, list[float]] | None = None,
 ) -> dict[str, Any]:
     """Build a schema-valid multi-sheet `.eprj3` project from an Agent-authored structured circuit spec."""
@@ -533,12 +554,20 @@ def build_schematic_from_spec(
     powers_dict: dict[str, str] = {"GND": "down"}
     design_parts: list[dict[str, Any]] = []
     meta_by_refdes: dict[str, dict[str, Any]] = {}
+    hydrated_parts: list[str] = []
 
     for pt in norm_parts:
-        d_entry = _build_design_part_entry(pt, use_client_lib=use_client_lib, powers_dict=powers_dict)
+        d_entry = _build_design_part_entry(
+            pt,
+            use_client_lib=use_client_lib,
+            powers_dict=powers_dict,
+            auto_hydrate=auto_hydrate,
+            hydrated_cache_path=hydrated_cache_path,
+            hydrated_log=hydrated_parts,
+        )
         design_parts.append(d_entry)
         fp_title = pt["footprint"] if isinstance(pt["footprint"], str) and pt["footprint"] else (
-            (find_verified_device_pinout(pt["lcsc"] or pt["mpn"]) or {}).get("footprintName") or "SMD"
+            (find_verified_device_pinout(pt["lcsc"] or pt["mpn"], include_hydrated=True, cache_path=hydrated_cache_path) or {}).get("footprintName") or "SMD"
         )
         meta_by_refdes[pt["id"]] = {
             "mpn": pt["mpn"],
@@ -756,6 +785,7 @@ def build_schematic_from_spec(
         "sheet_count": len(sheet_names),
         "block_count": len(norm_blocks),
         "part_count": len(design_parts),
+        "hydrated_parts": hydrated_parts,
         "preserved_pcb_placements": kept_pcb_count,
         "offsheet_panels": panel_res["sheets_updated"],
         "eprj3_validate_ok": eprj3_val["ok"],

@@ -16,7 +16,7 @@ from typing import Any
 
 from .eprj3_parser import ParsedPcb, PcbPad, PcbTrack, load_project_docs, parse_pcb_from_docs
 
-HV_NET_RE = re.compile(r"(220V|AC_[LN]|VAC|MAINS|HV_|RELAY_AC|L_IN|N_IN)", re.IGNORECASE)
+HV_NET_RE = re.compile(r"(220V|AC_[LNAB]|_AC_[ABLN]|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|L_IN|N_IN)", re.IGNORECASE)
 LV_RELAY_SAFE_RE = re.compile(r"^(GND|AGND|PGND|VCC5V|VDD5V|VCC3V3|VDD3V3|VDD24V|VPP24V|ULN_|MCU_|RLY_DRV)", re.IGNORECASE)
 VCAP_NET_RE = re.compile(r"(VCAP|VDDCR|PN532_DVDD)", re.IGNORECASE)
 XTAL_NET_RE = re.compile(r"(HSE|LSE|XTAL|OSC_IN|OSC_OUT|XI|XO)", re.IGNORECASE)

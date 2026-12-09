@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.1.0 (45 subcommands, Agent-native `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.2.0 (46 subcommands, Agent-native `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_from_file
+from .mcp_installer import SUPPORTED_MCP_CLIENTS, install_mcp_config
 from .mcp_server import run_mcp_stdio
 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 from .parts_catalog import resolve_part_by_lcsc_or_id
@@ -385,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sbld.add_argument("--spec", required=True, help="Path to Agent-authored schematic spec JSON (agent-eda-flow/sch-spec/v1)")
     p_sbld.add_argument("--out-dir", required=True, help="Output .eprj3 project directory")
     p_sbld.add_argument("--use-client-lib", action="store_true", help="Place live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client")
+    p_sbld.add_argument("--no-auto-hydrate", action="store_true", help="Disable automatic live SYS_LIB pinout/pad hydration for out-of-catalog LCSC C-codes")
     p_sbld.add_argument("--json", action="store_true")
 
     p_sptc = sub.add_parser("sch-patch", help="Apply an Agent-authored incremental ECO patch to an existing .eprj3 project while preserving PCB placements")
@@ -401,9 +403,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pmux.add_argument("--enet", default=None, help="Optional path to extracted netlist JSON")
     p_pmux.add_argument("--json", action="store_true")
 
-    p_cver = sub.add_parser("client-verify", help="Run real EasyEDA Pro Desktop Client (V4.1.94+) sch-drc, netlist & high-res schematic/PCB PNG screenshots")
+    p_cver = sub.add_parser("client-verify", help="Run real EasyEDA Pro Desktop Client (V4.1.94+) sch-drc, pcb-drc, fab export, netlist & high-res schematic/PCB PNG screenshots")
     p_cver.add_argument("--path", required=True, help="Path to .eprj3 project folder")
     p_cver.add_argument("--no-sch-drc", action="store_true", help="Skip client schematic DRC")
+    p_cver.add_argument("--pcb-drc", action="store_true", help="Run native EasyEDA Pro client PCB DRC")
+    p_cver.add_argument("--export-fab", default=None, help="Optional output directory for native client-exported Gerber/BOM/CPL manufacturing bundle")
     p_cver.add_argument("--netlist-out", default=None, help="Optional output path for client-extracted netlist JSON")
     p_cver.add_argument("--screenshot-dir", default=None, help="Optional output directory for client-rendered PNG screenshots")
     p_cver.add_argument("--doc", choices=["sch", "pcb", "both"], default="both")
@@ -426,7 +430,14 @@ def main(argv: list[str] | None = None) -> int:
     p_sann.add_argument("--obsidian-dir", default=None, help="Optional output directory for companion numbered Obsidian hardware walkthrough .md chapters")
     p_sann.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (48 tools)")
+    p_mcpi = sub.add_parser("mcp-install", help="Install/merge agent-eda-flow stdio MCP config into WorkBuddy, Cursor, Claude, Codex, or Antigravity")
+    p_mcpi.add_argument("--client", choices=[*SUPPORTED_MCP_CLIENTS, "all"], default="workbuddy", help="Target Agent client (default: workbuddy)")
+    p_mcpi.add_argument("--config-path", default=None, help="Optional explicit config file path override")
+    p_mcpi.add_argument("--server-name", default="agent-eda-flow", help="MCP server key name")
+    p_mcpi.add_argument("--dry-run", action="store_true", help="Preview config changes without writing to disk")
+    p_mcpi.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (49 tools)")
 
     args = parser.parse_args(argv)
 
@@ -858,6 +869,7 @@ def main(argv: list[str] | None = None) -> int:
             spec_obj,
             Path(args.out_dir),
             use_client_lib=args.use_client_lib,
+            auto_hydrate=(not args.no_auto_hydrate),
         )
         print(json.dumps(sb_res, ensure_ascii=False, indent=2))
         return 0 if sb_res.get("ok") else 1
@@ -885,7 +897,9 @@ def main(argv: list[str] | None = None) -> int:
         cv_res = run_client_verification(
             Path(args.path),
             run_sch_drc=(not args.no_sch_drc),
+            run_pcb_drc=args.pcb_drc,
             export_netlist_path=Path(args.netlist_out) if args.netlist_out else None,
+            export_fab_dir=Path(args.export_fab) if args.export_fab else None,
             screenshot_dir=Path(args.screenshot_dir) if args.screenshot_dir else None,
             screenshot_doc=args.doc,
         )
@@ -912,6 +926,16 @@ def main(argv: list[str] | None = None) -> int:
         an_res = annotate_schematic_project(Path(args.path), Path(args.out_dir), obsidian_dir=obs_d)
         print(json.dumps(an_res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "mcp-install":
+        mi_res = install_mcp_config(
+            args.client,
+            config_path=Path(args.config_path) if args.config_path else None,
+            server_name=args.server_name,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(mi_res, ensure_ascii=False, indent=2))
+        return 0 if mi_res.get("ok") else 1
 
     if args.cmd == "mcp":
         return run_mcp_stdio()

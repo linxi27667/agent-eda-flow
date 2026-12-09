@@ -895,13 +895,25 @@ def verify_tapeout_package(
         unmeasured_gates.append("S1_PURE_SCHEMATIC_TOPOLOGY")
 
     # --- 2. S3: Gerber & Excellon Physical Copper Artwork Reconstruction ---
-    if fab is None or not fab.copper_layers:
-        unmeasured_gates.append("S3_GERBER_ARTWORK_CONNECTIVITY")
-    else:
+    # v1.2.0: Never grant a false PASS to an unrouted or shorted PCB when external Gerber files are omitted!
+    # When `fab is None` and `not require_full_fab`, synthesize in-memory physical copper layers directly from
+    # `.eprj3` tracks/vias/pours/pads (`S2.5` Internal PCB 3D Copper LVS) so every unrouted airwire (`ARTWORK_OPEN`)
+    # or physical short (`ARTWORK_SHORT`) fails sign-off deterministically.
+    internal_lvs_used = False
+    lvs_fab = fab
+    if lvs_fab is None or not lvs_fab.copper_layers:
+        if require_full_fab:
+            unmeasured_gates.append("S3_GERBER_ARTWORK_CONNECTIVITY")
+        else:
+            unmeasured_gates.append("S3_EXTERNAL_GERBER_FILES")
+            lvs_fab = synthesize_golden_fab_package(pcb, s1_enet, dnp)
+            internal_lvs_used = True
+
+    if lvs_fab is not None and lvs_fab.copper_layers:
         # 2a. Duplicate drill check (within & across Excellon files)
         seen_drills: dict[tuple[int, int], DrillHit] = {}
         dup_drills = 0
-        for dh in fab.drills:
+        for dh in lvs_fab.drills:
             dkey = (int(round(dh.x_mm / 0.015)), int(round(dh.y_mm / 0.015)))
             if dkey in seen_drills:
                 dup_drills += 1
@@ -977,7 +989,7 @@ def verify_tapeout_package(
                         _uf_union(anchor, nd)
 
         # Connect neighboring painted cells on each layer
-        for lid, ldata in fab.copper_layers.items():
+        for lid, ldata in lvs_fab.copper_layers.items():
             for fl in ldata.flashes:
                 _paint_disc(lid, fl.x_mm, fl.y_mm, max(res, fl.w_mm / 2.0), max(res, fl.h_mm / 2.0), fl.shape != "C")
             for seg in ldata.segments:
@@ -1000,7 +1012,7 @@ def verify_tapeout_package(
         # Virtual nodes for PCB/Gerber copper pours overlapping same-net pads/vias
         pour_virtual_idx = 0
         for pr in pcb.pours:
-            if pr.layer_id not in fab.copper_layers or not pr.net:
+            if pr.layer_id not in lvs_fab.copper_layers or not pr.net:
                 continue
             pour_virtual_idx += 1
             vnode = (-pour_virtual_idx, 0, 0)
@@ -1014,7 +1026,7 @@ def verify_tapeout_package(
                             cnode = (pr.layer_id, _gx(pmx), _gy(pmy))
                             if cnode in uf_parent:
                                 _uf_union(vnode, cnode)
-            for dh in fab.drills:
+            for dh in lvs_fab.drills:
                 if dh.plated and px1 <= dh.x_mm <= px2 and py1 <= dh.y_mm <= py2:
                     # Only bridge drill to pour if a matching-net via/pad sits at this drill coordinate
                     near_same_net = any(
@@ -1027,8 +1039,8 @@ def verify_tapeout_package(
                             _uf_union(vnode, cnode)
 
         # Merge across copper layers at plated drill hits
-        copper_lids = sorted(fab.copper_layers)
-        for dh in fab.drills:
+        copper_lids = sorted(lvs_fab.copper_layers)
+        for dh in lvs_fab.drills:
             if not dh.plated:
                 continue
             ix, iy = _gx(dh.x_mm), _gy(dh.y_mm)
@@ -1052,14 +1064,14 @@ def verify_tapeout_package(
                 continue
             for p in comp.pads:
                 px_mm, py_mm = p.x * MIL_TO_MM, p.y * MIL_TO_MM
-                check_lids = copper_lids if p.layer_id == 12 else ([p.layer_id] if p.layer_id in fab.copper_layers else [])
+                check_lids = copper_lids if p.layer_id == 12 else ([p.layer_id] if p.layer_id in lvs_fab.copper_layers else [])
                 if not check_lids:
                     continue
 
                 # Check nearest flash offset
                 min_flash_d = 999.0
                 for lid in check_lids:
-                    for fl in fab.copper_layers[lid].flashes:
+                    for fl in lvs_fab.copper_layers[lid].flashes:
                         d = math.hypot(fl.x_mm - px_mm, fl.y_mm - py_mm)
                         if d < min_flash_d:
                             min_flash_d = d
@@ -1273,7 +1285,7 @@ def verify_tapeout_package(
         "verdict": verdict,
         "exit_code": exit_code,
         "pcb_title": pcb.title,
-        "completeness": "full" if not unmeasured_gates else "partial",
+        "completeness": "full" if not unmeasured_gates else ("partial_lvs_verified" if internal_lvs_used else "partial"),
         "unmeasured_gates": unmeasured_gates,
         "summary": {
             "blocker_count": len(blockers),
@@ -1282,8 +1294,9 @@ def verify_tapeout_package(
             "pcb_components": len(pcb.components),
             "expected_fitted_count": len(expected_fitted),
             "expected_dnp_count": len(expected_dnp),
-            "copper_layers_verified": sorted(fab.copper_layers) if fab else [],
-            "drill_hits_verified": len(fab.drills) if fab else 0,
+            "internal_pcb_lvs_verified": internal_lvs_used,
+            "copper_layers_verified": sorted(lvs_fab.copper_layers) if lvs_fab else [],
+            "drill_hits_verified": len(lvs_fab.drills) if lvs_fab else 0,
         },
         "findings": findings,
     }

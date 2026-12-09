@@ -69,3 +69,22 @@
      - 多通道并排器件（如 `F2..F7`、10 路光耦阻容）位号按同列/同行网格对齐，避免视觉串位。
 3. **自由引脚丝印补充模板（外部端子防接反）**：
    - 在外部端子**本体 bbox 外侧**加注极性与信号脚标（例如 `+24V / GND`、`1:GND 2:CLK 3:DIO 4:3V3`、`1:GND 2:RX 3:TX 4:3V3`），装配胶壳后依旧一眼可读。
+
+---
+
+## 四、装配级丝印八大铁律、错位归属门禁与 6 分区视觉验收（v1.2 实战升级）
+
+> 对应已内置代码：`src/agent_eda_flow/pcb_placer.py`（`solve_pcb_silkscreen`）、`src/agent_eda_flow/signoff_engine.py`（Gate S4 七项体检含 `S4_SILK_MISATTRIBUTED`）及在线桥接 CLI 脚本 `scripts/pcb_silk_master.py`。
+
+1. **EasyEDA Pro 两类锚点真值（严禁混用）**：
+   - **组件位号**（`Key="Designator"`）：`rot=0°` 锚点在 **左下角**（`[X, Y .. X+W, Y+H]`）；`rot=90°` 锚点在 **右下角**（`[X-H, Y .. X, Y+W]`）；字符宽估算 `W ≈ max(0.64*fs, len*0.62*fs) + lw`。
+   - **自由文字**（`Kind="string"`）：`Layer 3 (Top)` 锚点在 **左上角**；`Layer 4 (Bottom)` 自动水平镜像、锚点在 **右上角**，修改 `Layer 4` 时必传 `--mirror=true`。
+2. **三档统一字号 + `95%+` 正立朝向**：
+   - 小贴片阻容/二极管/SOT-23 统一 **`24/4.2 mil`**（极窄通道回退 `22/4.0` 或 `20/3.8`）；中件/IC/端子/晶振/TO-252 用 **`28~30/5.0 mil`**；大件/模块/继电器用 **`34/5.5 mil`**，彻底清零默认 `45 mil` 巨字；
+   - `0°` 正立优先，仅水平窄缝贴片允许 `90°` 紧贴自身左侧外框（如 `R68/R10/R74`、`R142/R171/R172`），严禁 `180°/270°`。
+3. **规则 #7 · 严禁错位归属骑邻头（`S4_SILK_MISATTRIBUTED` 硬门禁）**：
+   - 严禁通过大跨度横向平移（如 `±30~50 mil`）避障导致某器件位号滑到隔壁器件正上方（例如 `C72` 骑到 `C71` 头上）；放上/下方时文字中心必须落在自身 X 跨度内，放左/右方时必须落在自身 Y 跨度内。
+4. **规则 #8 · 密集贴片以红焊盘净空为硬界、允许轻贴外框黄线（`Pad-Corridor Yellow-Arc Kiss`）**：
+   - 在密集阻容行间（如 `C110 / R165 / C116`、`C72 / C71`），外围黄色丝印框外缘往往距真实红色焊盘还有 `12~15 mil` 余量。只要距所有 `Layer 1 + Layer 12`（含通孔 Multi-Layer）焊盘保持 **`>= 5.0 mil`**，允许位号底边轻贴自身黄色外框弧线（`gap = -4..0 mil`），从而实现同行正立一条直线齐平，而不是被迫甩去 `90°` 或角落。
+5. **严禁只信 `pcb check silkOverPad == 0`，必做 6 分区切片视觉验收**：
+   - 自动化改完丝印并 `pcb save -> doc reload` 后，必须运行 `uv run python scripts/pcb_silk_master.py --dump <dump.json> --audit-only --render-dir out/silk_tiles` 检查七项指标（`pad_hits=0 / silk_over_silk=0 / off_board=0 / too_far=0 / misattributed=0`）并肉眼核查 6 分区切片图与实机 `pcb snapshot`。
