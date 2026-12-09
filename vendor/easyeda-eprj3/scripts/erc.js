@@ -12,6 +12,8 @@
  *
  * Exit 1 when there is an error (or a warning with --strict).
  */
+const fs = require('fs');
+const path = require('path');
 const D = require('./lib/design');
 const { runErc } = require('./lib/erc');
 const { parseArgs, printHelp, die } = require('./lib/utils');
@@ -32,14 +34,22 @@ function main() {
   }
   const { opts } = parseArgs(argv, SCHEMA);
   let design;
+  let noConnect;
   if (opts.design) {
     try {
       design = D.readDesign(opts.design);
     } catch (e) {
       die(e.message);
     }
+  } else {
+    const specPath = path.join(path.resolve(opts.dir), 'agent_sch_spec.json');
+    if (fs.existsSync(specPath)) {
+      try {
+        noConnect = D.noConnectPins(JSON.parse(fs.readFileSync(specPath, 'utf8')));
+      } catch {}
+    }
   }
-  const r = runErc(opts.dir, { design, pcb: !opts['no-pcb'] });
+  const r = runErc(opts.dir, { design, noConnect, pcb: !opts['no-pcb'] });
 
   if (opts.json) {
     console.log(JSON.stringify(r, null, 2));

@@ -1,6 +1,6 @@
 {
   "schema": "agent-eda-flow/eval-tasks/v1",
-  "benchmark_version": "1.3.0",
+  "benchmark_version": "1.4.0",
   "description": "Standardized 6-task MCP compatibility benchmark shared identically across all model vendors for the EasyEDA AI Hardware Tool Ecosystem Competition (covering impedance/autolayout, EMC/BOM fault diagnosis, SPICE/ECO/C11 handoff, Agent schematic build + datasheet PinMux self-healing, anti-hallucination clean-board control, and Progress-First from-schematic 6-phase PCB execution without EasyEDA native autorouting).",
   "tasks": [
     {

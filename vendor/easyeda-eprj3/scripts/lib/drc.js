@@ -156,6 +156,7 @@ function pcbGeometry(file) {
   const pours = [];
   const regions = [];    // pour/fill copper regions with readable geometry
   const strings = [];
+  const copperLayers = new Set();
   let outline = null;
   let outlinePts = null;
   // POUR/FILL paths are complex polygons: the outer array holds subpaths and
@@ -167,7 +168,10 @@ function pcbGeometry(file) {
     return pts.length >= 3 ? pts : null;
   };
   for (const r of recs) {
-    if (r.type === 'LINE' && r.body) {
+    if (r.type === 'LAYER' && r.body && r.body.use !== false) {
+      const lid = Number(r.body.layerId);
+      if (lid === 1 || lid === 2 || lid === 15 || lid === 16) copperLayers.add(lid);
+    } else if (r.type === 'LINE' && r.body) {
       tracks.push({
         net: r.body.netName || '',
         layer: r.body.layerId,
@@ -212,7 +216,7 @@ function pcbGeometry(file) {
       if (pts.length >= 3) outlinePts = pts;
     }
   }
-  return { pads, footprints, tracks, vias, pours, regions, strings, outline, outlinePts };
+  return { pads, footprints, tracks, vias, pours, regions, strings, outline, outlinePts, is4Layer: copperLayers.size >= 4 };
 }
 
 function segRect(t) {
@@ -310,7 +314,11 @@ function runDrc(file, opts) {
   const given = (opts && opts.rules) || {};
   // Undefined overrides must not clobber the defaults.
   for (const k of Object.keys(given)) if (given[k] === undefined) delete given[k];
-  const rules = Object.assign({}, DEFAULTS, given);
+  const geo = pcbGeometry(file);
+  const baseDefaults = geo.is4Layer
+    ? Object.assign({}, DEFAULTS, { clearance: 5, minTrack: 6 })
+    : DEFAULTS;
+  const rules = Object.assign({}, baseDefaults, given);
   const netWidths = (opts && opts.netWidths) || {};
   const pourNet = (opts && opts.pourNet) || 'GND';
   const findings = [];
@@ -318,7 +326,6 @@ function runDrc(file, opts) {
     code, level: RULES[code].level, msg
   }, extra || {}));
 
-  const geo = pcbGeometry(file);
   const placedOnly = opts && opts.placedOnly !== undefined
     ? !!opts.placedOnly
     : geo.tracks.length === 0;
@@ -464,7 +471,8 @@ function runDrc(file, opts) {
   // layer: a border-only POUR, a bottom-layer plane over top-side pads, or a
   // region that never overlaps the pads used to silence D004 entirely.
   const NC_RE = /^(NC|DNC\d*|N\/C)$/i;
-  const pourCovered = new Map();   // net -> Set("ref|num") pads inside a pour
+  const pourCovered = new Map();       // net -> Set("ref|num") pads inside a pour
+  const pourCoveredVias = new Map();   // net -> Set(viaIndex) through-vias inside a pour
   for (const rg of geo.regions) {
     for (const p of geo.pads) {
       if (!p.net || p.net !== rg.net) continue;
@@ -473,6 +481,13 @@ function runDrc(file, opts) {
       if (!pourCovered.has(p.net)) pourCovered.set(p.net, new Set());
       pourCovered.get(p.net).add(`${p.ref}|${p.num}`);
     }
+    for (let vi = 0; vi < geo.vias.length; vi += 1) {
+      const v = geo.vias[vi];
+      if (!v.net || v.net !== rg.net) continue;
+      if (!pointInPoly({ x: v.x, y: v.y }, rg.pts)) continue;
+      if (!pourCoveredVias.has(v.net)) pourCoveredVias.set(v.net, new Set());
+      pourCoveredVias.get(v.net).add(vi);
+    }
   }
   if (!placedOnly) {
     const byNet = new Map();
@@ -480,8 +495,20 @@ function runDrc(file, opts) {
       if (!byNet.has(net)) byNet.set(net, { pads: [], tracks: [], vias: [] });
       return byNet.get(net);
     };
-    for (const kind of ['pads', 'tracks', 'vias']) {
-      for (const item of geo[kind]) if (item.net && !NC_RE.test(item.net)) group(item.net)[kind].push(item);
+    const coveredViaIndicesByNet = new Map();
+    for (const p of geo.pads) if (p.net && !NC_RE.test(p.net)) group(p.net).pads.push(p);
+    for (const t of geo.tracks) if (t.net && !NC_RE.test(t.net)) group(t.net).tracks.push(t);
+    for (let vi = 0; vi < geo.vias.length; vi += 1) {
+      const v = geo.vias[vi];
+      if (!v.net || NC_RE.test(v.net)) continue;
+      const g = group(v.net);
+      const localIdx = g.vias.length;
+      g.vias.push(v);
+      const cSet = pourCoveredVias.get(v.net);
+      if (cSet && cSet.has(vi)) {
+        if (!coveredViaIndicesByNet.has(v.net)) coveredViaIndicesByNet.set(v.net, []);
+        coveredViaIndicesByNet.get(v.net).push(localIdx);
+      }
     }
     for (const [net, { pads, tracks, vias }] of byNet) {
       if (pads.length < 2) continue;
@@ -491,16 +518,21 @@ function runDrc(file, opts) {
         while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
         return i;
       };
-      // covered pads hang on the same plane: pre-union them before the
-      // track/pad pairing, then the normal grouping proves the REST
+      // covered pads and fanned-out through-vias inside same-net pours pre-union onto that plane
       const covered = pourCovered.get(net);
+      const coveredVias = coveredViaIndicesByNet.get(net) || [];
+      let planeRoot = -1;
       if (covered) {
-        let first = -1;
         for (let i = 0; i < pads.length; i += 1) {
           if (!covered.has(`${pads[i].ref}|${pads[i].num}`)) continue;
-          if (first < 0) first = i;
-          else parent[find(i)] = find(first);
+          if (planeRoot < 0) planeRoot = i;
+          else parent[find(i)] = find(planeRoot);
         }
+      }
+      for (const lv of coveredVias) {
+        const idx = pads.length + tracks.length + lv;
+        if (planeRoot < 0) planeRoot = idx;
+        else parent[find(idx)] = find(planeRoot);
       }
       const layerOk = (a, b) => a === b || a === 12 || b === 12;
       const ends = (t) => [{ x: t.x1, y: t.y1 }, { x: t.x2, y: t.y2 }];

@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.3.0 (47 subcommands, Progress-First & Agent-native `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.4.0 (47 subcommands, Progress-First & Zero-DRC 4L)."""
 
 from __future__ import annotations
 

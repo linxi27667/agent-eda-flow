@@ -82,6 +82,26 @@ function main() {
     noConnect = D.noConnectPins(design);
   }
 
+  if (!opts.design) {
+    const D = require('./lib/design');
+    const bpPath = path.join(path.resolve(opts.dir), 'board-plan.json');
+    if (fs.existsSync(bpPath)) {
+      try {
+        const bp = JSON.parse(fs.readFileSync(bpPath, 'utf8'));
+        const fab = (bp && bp.fabrication) || {};
+        if (rules.minTrack === undefined && typeof fab.min_track_mil === 'number') rules.minTrack = fab.min_track_mil;
+        if (rules.clearance === undefined && typeof fab.copper_clearance_mil === 'number') rules.clearance = fab.copper_clearance_mil;
+        if (rules.edge === undefined && typeof fab.edge_clearance_mil === 'number') rules.edge = fab.edge_clearance_mil;
+      } catch {}
+    }
+    const specPath = path.join(path.resolve(opts.dir), 'agent_sch_spec.json');
+    if (fs.existsSync(specPath)) {
+      try {
+        noConnect = D.noConnectPins(JSON.parse(fs.readFileSync(specPath, 'utf8')));
+      } catch {}
+    }
+  }
+
   // The strategy ships placement-only boards; D004/D006 (routing + pour
   // promises) then do not apply. Auto-detect reads it off the copper (no
   // tracks → nothing was routed); --placed-only / --routed force the mode.

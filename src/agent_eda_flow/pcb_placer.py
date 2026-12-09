@@ -1753,6 +1753,47 @@ def auto_place_pcb(
         else:
             pos[d] = (x0, y0, a0, l0)
 
+    # 6b. Enforce real rotated pad & footprint-body clearance inside board_bbox (prevents D003 / D014 overhang)
+    edge_guard = 18.0
+    for d in all_movable:
+        if d in locked_refs:
+            continue
+        nx, ny, nang, nlid = pos[d]
+        c_orig = comps[d]
+        b0 = c_orig.bbox
+        corners_local = [
+            (b0[0] - c_orig.x, b0[1] - c_orig.y),
+            (b0[2] - c_orig.x, b0[1] - c_orig.y),
+            (b0[2] - c_orig.x, b0[3] - c_orig.y),
+            (b0[0] - c_orig.x, b0[3] - c_orig.y),
+        ]
+        xs_c: list[float] = []
+        ys_c: list[float] = []
+        for lx, ly in corners_local:
+            rx_l, ry_l = _rotated_pad_offset(lx, ly, c_orig.angle, nang)
+            xs_c.append(nx + rx_l)
+            ys_c.append(ny + ry_l)
+        for p in c_orig.pads:
+            rx_p, ry_p = _rotated_pad_offset(p.x - c_orig.x, p.y - c_orig.y, c_orig.angle, nang)
+            pw_r, ph_r = (p.height, p.width) if int(round(abs(nang - c_orig.angle))) % 180 == 90 else (p.width, p.height)
+            xs_c.extend([nx + rx_p - pw_r / 2.0, nx + rx_p + pw_r / 2.0])
+            ys_c.extend([ny + ry_p - ph_r / 2.0, ny + ry_p + ph_r / 2.0])
+        if xs_c and ys_c:
+            min_x, max_x = min(xs_c), max(xs_c)
+            min_y, max_y = min(ys_c), max(ys_c)
+            dx_fix = 0.0
+            dy_fix = 0.0
+            if min_x < bx1 + edge_guard:
+                dx_fix = (bx1 + edge_guard) - min_x
+            elif max_x > bx2 - edge_guard:
+                dx_fix = (bx2 - edge_guard) - max_x
+            if min_y < by1 + edge_guard:
+                dy_fix = (by1 + edge_guard) - min_y
+            elif max_y > by2 - edge_guard:
+                dy_fix = (by2 - edge_guard) - max_y
+            if abs(dx_fix) > 0.1 or abs(dy_fix) > 0.1:
+                pos[d] = (_snap5(nx + dx_fix), _snap5(ny + dy_fix), nang, nlid)
+
     hpwl_after = _compute_hpwl(pos)
     silk_map = solve_pcb_silkscreen(pcb, pos)
     keepouts, cutout_slots = synthesize_emc_keepouts_and_slots(pcb, pos)

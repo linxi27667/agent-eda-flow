@@ -1198,7 +1198,7 @@ function main() {
     if (netcheck) {
       console.log(netcheck.match
         ? `netcheck: OK — schematic ↔ PCB netlists match (${netcheck.summary.schematic.pins} pins)`
-        : `netcheck: ${netcheck.issues.length} mismatch(es) — run scripts/netcheck.js --dir ${dir} for the full diff`);
+        : `netcheck: ${netcheck.issues.length} mismatch(es) — run vendor/easyeda-eprj3/scripts/netcheck.js --dir ${dir} for the full diff`);
     }
   }
   if (opts.digest) {

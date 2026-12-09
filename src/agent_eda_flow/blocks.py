@@ -55,7 +55,7 @@ def instantiate_block(
             bindings[k] = v
 
     resolved_ports = {k: v.format(idx=instance_idx) for k, v in bindings.items()}
-    internal_prefix = f"_{block_id.split('.')[-1]}_{instance_idx}_"
+    internal_prefix = f"_{block_id.split('.')[-1].upper()}_{instance_idx}_"
 
     inst_parts: list[dict[str, Any]] = []
     for part in blk["bom"]:

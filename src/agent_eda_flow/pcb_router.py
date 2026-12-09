@@ -32,7 +32,6 @@ from .specctra_dsn import (
     PLANE_NET_SET,
     export_pcb_to_dsn,
     import_ses_to_project,
-    is_board_plane_net,
     run_freerouting_headless,
 )
 
@@ -52,6 +51,25 @@ DIRS_8 = (
 )
 
 
+def _select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
+    """Pick at most ONE dominant non-GND core power rail for L3 plane pour so L3 never gets overlapping split islands."""
+    counts: dict[str, int] = {}
+    for p in all_pads:
+        if not p.net:
+            continue
+        nu = p.net.upper()
+        if nu in PLANE_NET_SET and nu not in {"GND", "AGND", "PGND", "DGND"}:
+            counts[p.net] = counts.get(p.net, 0) + 1
+    eligible = {n: c for n, c in counts.items() if c >= 4}
+    if not eligible:
+        return None
+    for pref in ("VDD3V3", "VCC3V3", "VDD_3V3", "3V3"):
+        for n in eligible:
+            if n.upper() == pref:
+                return n
+    return max(eligible.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
 def _net_width_for_profile(net: str, profile: dict[str, Any] | None = None) -> float:
     if HV_NET_RE.search(net):
         return 50.0
@@ -64,9 +82,9 @@ def _net_width_for_profile(net: str, profile: dict[str, Any] | None = None) -> f
     if DIFF_100_RE.search(net) and profile:
         return max(6.0, min(14.0, float(profile["eth_can_100ohm_diff_8mil_space"]["solved_width_mil"])))
     if re.search(r"^(VPP24V|VDD24V|VIN_24V|VCC3V8)$", net, re.IGNORECASE):
-        return 24.0
+        return 14.0
     if net.upper() in PLANE_NET_SET:
-        return 16.0
+        return 12.0
     return 8.0
 
 
@@ -361,15 +379,15 @@ def _rescue_unrouted_fine_grid_once(
     clr_pad_cap = 5.5 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
     clr_trk_paint = 5.8 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
     clr_via_paint = 6.0 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
-    clr_stub = 4.2 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
-    clr_final = 3.8 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
+    clr_stub = 5.1 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
+    clr_final = 5.1 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
     via_r = via_diameter / 2.0
 
     def _paint_pad(p: PcbPad) -> None:
         owner = p.net or f"__UNCONN_{id(p)}"
         gap = pad_gaps.get(id(p), 999.0)
-        # Match physical clearance (>= 3.6 mil on fine-pitch boards; full board DRC clearance on standard boards)
-        p_clr = min(clr_pad_cap, max(3.6, gap * 0.48)) if has_fine_pitch else clr_pad_cap
+        # Match JLCPCB 5/5 mil free Tier-1 clearance on fine-pitch boards; full board DRC clearance on standard boards
+        p_clr = min(clr_pad_cap, max(4.6, gap * 0.48)) if has_fine_pitch else clr_pad_cap
         px1, py1 = p.x - p.width / 2.0, p.y - p.height / 2.0
         px2, py2 = p.x + p.width / 2.0, p.y + p.height / 2.0
         r_trk = p_clr + half_rw_nom + 1.2
@@ -492,7 +510,7 @@ def _rescue_unrouted_fine_grid_once(
     for v0 in vias_out:
         _idx_via_s(v0)
 
-    def _stub_clears_all(ax: float, ay: float, bx: float, by: float, lid: int, w: float, net: str, clr: float = 4.2) -> bool:
+    def _stub_clears_all(ax: float, ay: float, bx: float, by: float, lid: int, w: float, net: str, clr: float = 5.1) -> bool:
         hw = w / 2.0
         for kx1, ky1, kx2, ky2 in keepout_rects[lid]:
             if _seg_to_rect_dist(ax, ay, bx, by, kx1, ky1, kx2, ky2) < hw:
@@ -539,7 +557,7 @@ def _rescue_unrouted_fine_grid_once(
         if is_hv:
             rw_candidates = (min(base_w, 30.0), 18.0)
         elif has_fine_pitch:
-            rw_candidates = (min(base_w, 6.5), 5.0)
+            rw_candidates = (max(min(base_w, 8.0), 7.5), 6.0)
         else:
             rw_candidates = (max(base_w, 10.0), 8.5)
         s_lids = (1, 2) if pa.layer_id == 12 else ((2,) if pa.layer_id == 2 else (1,))
@@ -1064,13 +1082,16 @@ def route_pcb_builtin(
                     for li in t_layers:
                         hard_blocked.add((li, ix, iy))
 
+    primary_4l_pwr = _select_primary_4l_power_net(all_pads) if is_4layer else None
     connections: list[tuple[float, str, int, PcbPad, PcbPad]] = []
     for net, plist in sorted(pads_by_net.items()):
         if len(plist) < 2:
             continue
         if board_plan and re.fullmatch(r"(?:NC|DNC\d*|N/C)", net, re.IGNORECASE):
             continue
-        if is_4layer and skip_plane_nets_on_4layer and is_board_plane_net(net):
+        if is_4layer and skip_plane_nets_on_4layer and (
+            net.upper() in {"GND", "AGND", "PGND", "DGND"} or (primary_4l_pwr is not None and net == primary_4l_pwr)
+        ):
             continue
         connected = [plist[0]]
         remaining = list(plist[1:])
@@ -1260,13 +1281,13 @@ def route_pcb_builtin(
                         ax, ay, bx, by,
                         op.x - op.width / 2.0, op.y - op.height / 2.0,
                         op.x + op.width / 2.0, op.y + op.height / 2.0,
-                    ) < hw_e + 4.2:
+                    ) < hw_e + 5.1:
                         return False
                 for onet_e, ow_e, opts_e in escape_tracks_by_layer[lid_e]:
                     if onet_e == net_e:
                         continue
                     for (ox1, oy1), (ox2, oy2) in zip(opts_e, opts_e[1:], strict=False):
-                        if _seg_to_seg_dist(ax, ay, bx, by, ox1, oy1, ox2, oy2) < hw_e + ow_e / 2.0 + 4.5:
+                        if _seg_to_seg_dist(ax, ay, bx, by, ox1, oy1, ox2, oy2) < hw_e + ow_e / 2.0 + 5.1:
                             return False
             return True
 
@@ -1642,7 +1663,7 @@ def route_pcb_builtin(
     def _global_batch_clear(cand_t: list[TrackSpec], cand_v: list[ViaSpec], net: str) -> bool:
         if fabrication is not None:
             return True
-        clr_g = 3.8 if has_fine_pitch else max(10.0, clearance)
+        clr_g = 5.1 if has_fine_pitch else max(10.0, clearance)
         for t in cand_t:
             hw = t.width / 2.0
             m = hw + clr_g + 20.0
@@ -2028,6 +2049,8 @@ def synthesize_post_route_fanout_and_pours(
                             _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=24.2, hole_d=12.1), 12.1)
                             ep_vias_added += 1
 
+    primary_4l_pwr = _select_primary_4l_power_net(all_pads) if is_4layer else None
+    gnd_plane_set = {"GND", "AGND", "PGND", "DGND"}
     if is_4layer and include_plane_fanout:
         cand_offsets: list[tuple[float, float]] = []
         for rad in (44.0, 56.0, 70.0, 88.0, 108.0, 132.0, 160.0):
@@ -2043,7 +2066,9 @@ def synthesize_post_route_fanout_and_pours(
             has_big_ep = any(pp.width >= 75.0 and pp.height >= 75.0 for pp in comp.pads)
             prefer_inward_belly = len(comp.pads) >= 24 and not has_big_ep
             for p in comp.pads:
-                if not p.net or not is_board_plane_net(p.net) or p.layer_id not in {1, 2}:
+                if not p.net or p.layer_id not in {1, 2}:
+                    continue
+                if p.net.upper() not in gnd_plane_set and (primary_4l_pwr is None or p.net != primary_4l_pwr):
                     continue
                 plane_pads_total += 1
                 if any(
@@ -2057,8 +2082,8 @@ def synthesize_post_route_fanout_and_pours(
                 is_fine_pad = sib_gap < 22.0 or min(p.width, p.height) <= 16.0
                 if is_fine_pad:
                     stub_w = 7.0
-                    p_clr = 4.2
-                    t_clr = 5.0
+                    p_clr = 5.1
+                    t_clr = 5.1
                 else:
                     stub_w = 20.0 if p.net.upper() in {"GND", "VDD24V", "VDD24V_IN", "VDD24V_SENSED", "VPP24V", "VCC3V8"} else 16.0
                     p_clr = 7.5
@@ -2198,7 +2223,7 @@ def synthesize_post_route_fanout_and_pours(
                         if not _via_legal(vx_p, vy_p, 12.1, p.net, min_smd_dam=-999.0):
                             continue
                         br_p = _merge_collinear_points(_octilinear_bridge((p.x, p.y), (vx_p, vy_p)))
-                        if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, 6.0 if is_fine_pad else 10.0, p.net, pad_clr=4.0, track_clr=4.5):
+                        if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, 6.0 if is_fine_pad else 10.0, p.net, pad_clr=5.1, track_clr=5.1):
                             continue
                         for (x1, y1), (x2, y2) in zip(br_p, br_p[1:], strict=False):
                             _record_fanout_track(TrackSpec(net=p.net, layer_id=p.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=6.0 if is_fine_pad else 10.0))
@@ -2245,10 +2270,9 @@ def synthesize_post_route_fanout_and_pours(
         pours.append(PourSpec(net="GND", layer_id=2, polygon=full_poly, name="POUR_L4_GND", order=8))
         if is_4layer:
             pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0))
-            pwr_rails = [n for n in sorted(pcb.nets) if n.upper() in (PLANE_NET_SET - {"GND", "AGND", "PGND", "DGND"})]
-            for idx_p, prail in enumerate(pwr_rails):
-                rpads = [p for p in all_pads if p.net == prail]
-                rvias = [v for v in (vias + fanout_vias) if v.net == prail]
+            if primary_4l_pwr is not None:
+                rpads = [p for p in all_pads if p.net == primary_4l_pwr]
+                rvias = [v for v in (vias + fanout_vias) if v.net == primary_4l_pwr]
                 r_xs = [p.x for p in rpads] + [v.x for v in rvias]
                 r_ys = [p.y for p in rpads] + [v.y for v in rvias]
                 if len(rpads) >= 2 and r_xs and r_ys:
@@ -2258,11 +2282,11 @@ def synthesize_post_route_fanout_and_pours(
                     py2 = min(by2 - 35.0, max(r_ys) + 100.0)
                     pours.append(
                         PourSpec(
-                            net=prail,
+                            net=primary_4l_pwr,
                             layer_id=16,
                             polygon=[(px1, py1), (px2, py1), (px2, py2), (px1, py2)],
-                            name=f"POUR_L3_{prail}",
-                            order=idx_p,
+                            name=f"POUR_L3_{primary_4l_pwr}",
+                            order=0,
                         )
                     )
             pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10))

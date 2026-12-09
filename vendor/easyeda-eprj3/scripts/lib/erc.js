@@ -93,7 +93,7 @@ function runErc(dir, opts) {
     }
   }
   const { noConnectPins, NC_NET } = require('./design');
-  const unused = noConnectPins(options.design);
+  const unused = options.noConnect || noConnectPins(options.design);
   const all = N.projectNetlist(dir);
   // PCB component refs are the BASE designators (units are re-merged into one
   // footprint), so a unit designator "U34A" normalizes to "U34". Exact via the

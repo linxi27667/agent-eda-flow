@@ -631,9 +631,9 @@ def build_schematic_from_spec(
                 part_h = max(230.0, (math.ceil(p_cnt / 2) + 2) * 34.0 + 150.0)
                 if k_i > 0 and k_i % sub_cols == 0:
                     row_y = max_row_y + 120.0
-                px_s = bx_origin + (k_i % sub_cols) * 820.0
-                py_s = row_y + part_h / 2.0
-                sch_place[pid] = [round(px_s), round(py_s), 0]
+                px_s = round((bx_origin + (k_i % sub_cols) * 820.0) / 10.0) * 10.0
+                py_s = round((row_y + part_h / 2.0) / 10.0) * 10.0
+                sch_place[pid] = [px_s, py_s, 0]
                 max_row_y = max(max_row_y, row_y + part_h)
 
             pair_max_y = max(pair_max_y, max_row_y)
@@ -686,13 +686,13 @@ def build_schematic_from_spec(
 
             if _is_gnd_down_net(net):
                 stub_x = px + side_sign * 25.0
-                flag_y = py - 8.0
+                flag_y = py - 5.0
                 wires.append({"net": net, "sheet": s_no, "label": False, "points": [[px, py], [stub_x, py], [stub_x, flag_y]]})
                 flags.append({"net": net, "sheet": s_no, "at": [stub_x, flag_y], "kind": "down"})
                 pts_acc.append((stub_x + side_sign * 25.0, flag_y - 28.0))
             elif powers_dict.get(net) == "up":
                 stub_x = px + side_sign * 40.0
-                flag_y = py + 8.0
+                flag_y = py + 5.0
                 wires.append({"net": net, "sheet": s_no, "label": False, "points": [[px, py], [stub_x, py], [stub_x, flag_y]]})
                 flags.append({"net": net, "sheet": s_no, "at": [stub_x, flag_y], "kind": "up"})
                 pts_acc.append((stub_x + side_sign * 35.0, flag_y + 28.0))
@@ -738,6 +738,18 @@ def build_schematic_from_spec(
     panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=True)
 
     # Persist normalized flat Agent spec inside project directory so `eda_sch_patch` can execute surgical incremental ECOs
+    full_pins_by_id: dict[str, dict[str, str]] = {
+        str(dp["id"]): {str(k): str(v) for k, v in (dp.get("pins") or {}).items()}
+        for dp in design_parts
+    }
+    for gpart in geom_res["data"].get("parts") or []:
+        gref = str(gpart.get("ref") or "")
+        pmap = full_pins_by_id.setdefault(gref, {})
+        for gpin in gpart.get("pins") or []:
+            pnum = str(gpin.get("num") or "")
+            if pnum and pnum not in pmap:
+                pmap[pnum] = str(gpin.get("net") or "NC")
+
     canonical_spec = {
         "schema": "agent-eda-flow/sch-spec/v1",
         "board_name": board_name,
@@ -755,7 +767,7 @@ def build_schematic_from_spec(
                 "dnp": p["dnp"],
                 "role": p.get("role", ""),
                 "sheet": p["sheet"],
-                "pins": p["pins"],
+                "pins": full_pins_by_id.get(p["id"], p["pins"]),
                 **({"pin_defs": p["pin_defs"]} if p.get("pin_defs") else {}),
                 **({"pinout_source": p["pinout_source"]} if p.get("pinout_source") else {}),
             }

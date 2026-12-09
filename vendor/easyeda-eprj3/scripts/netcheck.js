@@ -13,6 +13,8 @@
  * report.netcheck); the standalone CLI re-runs it after hand edits in the
  * client too.
  */
+const fs = require('fs');
+const path = require('path');
 const N = require('./lib/netlist');
 const { compare } = require('./lib/netcheck');
 const D = require('./lib/design');
@@ -35,7 +37,16 @@ function main() {
   const { opts } = parseArgs(argv, SCHEMA);
   const all = N.projectNetlist(opts.dir);
   const design = opts.design ? D.readDesign(opts.design) : null;
-  const report = compare(all, D.multiUnitBaseOf(design?.multiUnits), D.noConnectPins(design));
+  let noConnect = D.noConnectPins(design);
+  if (!design) {
+    const specPath = path.join(path.resolve(opts.dir), 'agent_sch_spec.json');
+    if (fs.existsSync(specPath)) {
+      try {
+        noConnect = D.noConnectPins(JSON.parse(fs.readFileSync(specPath, 'utf8')));
+      } catch {}
+    }
+  }
+  const report = compare(all, D.multiUnitBaseOf(design?.multiUnits), noConnect);
   const padTotal = report.summary.pcb.reduce((n, p) => n + p.pads, 0);
   const verdict = report.match
     ? `netcheck: OK — schematic and PCB netlists match (${report.summary.schematic.pins} pins ↔ ${padTotal} pads)`
