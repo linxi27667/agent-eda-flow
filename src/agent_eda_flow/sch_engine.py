@@ -1,0 +1,1451 @@
+"""EasyEDA Pro V4 (`.eprj3` / `.epro2`) Schematic Canvas Auditor, Off-Sheet `#D60000` Layout Panel
+Synthesizer, and Dual-Branch 4-Color Textbook Annotation Engine (`v1.0.0`).
+
+Consolidates the full schematic workflow from historical production scripts (`eda_common.py`,
+`visual_perfection_audit.py`, `apply_pcb_layout_guides.py`, `annot_engine.py`, and
+`find_module_free_slots.py`) into a zero-dependency, schema-valid V4 `.esch2` engine:
+  1. `parse_schematic_sheets`: parses V4 `SCH_PAGE` components, wires, frames (`RECT`), and `TEXT`s;
+  2. `audit_schematic_canvas`: 6-gate visual & structural auditor (NetPort vs `>>-` OPC, CJK/ASCII
+     text collision, wire-through-label, `LEFT_TOP` alignment drift, Bento frame zero-overflow,
+     and right-side off-sheet `#D60000` PCB layout panel check);
+  3. `synthesize_offsheet_layout_panels`: auto-binds real sheet designators to EMC/SI/creepage rules
+     and writes idempotent `#000000` `SHORT_DASH` + `#D60000` bold-red panels at `x = sheet_w + 60`;
+  4. `annotate_schematic_project`: dual-branch zero-electrical-mutation (`electrical_changes == 0`)
+     lossless `A2/A1` L-corridor 4-color textbook card synthesizer + Obsidian Markdown guide exporter.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import shutil
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .eprj3_parser import (
+    RawDoc,
+    _build_device_lookup,
+    _build_footprint_lookup,
+    _build_symbol_pins,
+    extract_enet_from_project,
+    load_project_docs,
+)
+from .physics_solver import solve_schematic_physics
+
+TOKEN_WRAP_RE = re.compile(r"[A-Za-z0-9_./+\-~=<>()%Ωμ±×]+|.")
+OFFSHEET_TAG = "[PCB布局与走线红线"
+
+
+def _rand_id() -> str:
+    return "e" + uuid.uuid4().hex[:15]
+
+
+def _snap5(v: float) -> int:
+    return int(round(float(v) / 5.0) * 5)
+
+
+def _fmt_rec(rec_type: str, ticket: int, rec_id: str | None, body: dict[str, Any] | None) -> str:
+    head: dict[str, Any] = {"type": rec_type, "ticket": ticket}
+    if rec_id is not None:
+        head["id"] = rec_id
+    hs = json.dumps(head, ensure_ascii=False, separators=(",", ":"))
+    if body is None:
+        return f"{hs}|||"
+    bs = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    return f"{hs}||{bs}|"
+
+
+def char_unit_width(ch: str, sz: float) -> float:
+    code = ord(ch)
+    if code <= 127:
+        if ch in "iIl1|.,:;!'` ":
+            return sz * 0.33
+        if ch in "MW@#%&":
+            return sz * 0.70
+        return sz * 0.53
+    if ch in "Ω±×÷≈≤≥≠→←↔•■▲◆":
+        return sz * 0.82
+    return sz * 0.93
+
+
+def measure_text_width(text: str, sz: float) -> float:
+    return sum(char_unit_width(ch, sz) for ch in str(text))
+
+
+def est_text_bbox(
+    x: float,
+    y: float,
+    text: str,
+    sz: float = 10.0,
+    rot: float = 0.0,
+    align: str | int | None = "LEFT_TOP",
+) -> tuple[float, float, float, float] | None:
+    """Estimate schematic text BBox `(x0, y0, x1, y1)` in `0.01 inch` (10-mil / eprj3 mil) units."""
+    if text is None or not str(text).strip():
+        return None
+    s = str(text)
+    sz_f = max(float(sz or 9.0), 6.0)
+    h = max(sz_f * 1.04, 7.2)
+    w = measure_text_width(s, sz_f)
+    if int(round(rot or 0)) % 360 in {90, 270}:
+        w, h = h, w
+
+    al_map = {
+        1: "LEFT_TOP",
+        2: "LEFT_MIDDLE",
+        3: "LEFT_BOTTOM",
+        4: "CENTER_TOP",
+        5: "CENTER_MIDDLE",
+        6: "CENTER_BOTTOM",
+        7: "RIGHT_TOP",
+        8: "RIGHT_MIDDLE",
+        9: "RIGHT_BOTTOM",
+    }
+    al_s = al_map.get(align, str(align or "LEFT_BOTTOM").upper()) if isinstance(align, int) else str(align or "LEFT_BOTTOM").upper()
+    if al_s.startswith("LEFT"):
+        x0, x1 = x, x + w
+    elif al_s.startswith("RIGHT"):
+        x0, x1 = x - w, x
+    else:
+        x0, x1 = x - w / 2.0, x + w / 2.0
+
+    if al_s.endswith("TOP"):
+        y0, y1 = y - h, y
+    elif al_s.endswith("MIDDLE") or al_s == "CENTER":
+        y0, y1 = y - h / 2.0, y + h / 2.0
+    else:
+        y0, y1 = y, y + h
+    return (round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2))
+
+
+def wrap_line(text: str, max_w: float, sz: float, cont_indent: str = "   ") -> list[str]:
+    """Token-aware CJK/ASCII line wrapper that never splits part numbers or starts lines with punctuation."""
+    tokens = TOKEN_WRAP_RE.findall(str(text))
+    lines: list[str] = []
+    cur = ""
+    cur_w = 0.0
+    for tok in tokens:
+        tw = measure_text_width(tok, sz)
+        is_closing = tok in "，。；：！？、）》】],.;:!?"
+        if cur and (cur_w + tw > max_w) and not is_closing:
+            lines.append(cur.rstrip())
+            cur = cont_indent + tok.lstrip()
+            cur_w = measure_text_width(cur, sz)
+        else:
+            cur += tok
+            cur_w += tw
+    if cur.strip():
+        lines.append(cur.rstrip())
+    return lines
+
+
+def rect_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    eps: float = 1.5,
+) -> tuple[float, float] | None:
+    ox = min(a[2], b[2]) - max(a[0], b[0])
+    oy = min(a[3], b[3]) - max(a[1], b[1])
+    if ox > eps and oy > eps:
+        return (round(ox, 2), round(oy, 2))
+    return None
+
+
+def seg_crosses_rect(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    rect: tuple[float, float, float, float],
+    margin: float = 1.0,
+) -> bool:
+    rx0, ry0, rx1, ry1 = rect[0] + margin, rect[1] + margin, rect[2] - margin, rect[3] - margin
+    if rx0 >= rx1 or ry0 >= ry1:
+        return False
+    if abs(x1 - x2) < 0.01:
+        if rx0 < x1 < rx1:
+            ylo, yhi = min(y1, y2), max(y1, y2)
+            if min(yhi, ry1) - max(ylo, ry0) > 1.5:
+                return True
+    elif abs(y1 - y2) < 0.01:
+        if ry0 < y1 < ry1:
+            xlo, xhi = min(x1, x2), max(x1, x2)
+            if min(xhi, rx1) - max(xlo, rx0) > 1.5:
+                return True
+    return False
+
+
+@dataclass
+class SchComponentItem:
+    comp_id: str
+    kind: str  # "part" | "power" | "opc" | "netport" | "frame"
+    designator: str
+    value: str
+    mpn: str
+    lcsc: str
+    add_into_bom: bool
+    x: float
+    y: float
+    rotation: float
+    bbox: tuple[float, float, float, float]
+    pins: list[tuple[str, str, float, float]] = field(default_factory=list)
+
+
+@dataclass
+class SchLabelItem:
+    owner_id: str
+    owner_desc: str
+    kind: str
+    text: str
+    x: float
+    y: float
+    font_size: float
+    rotation: float
+    align: str
+    color: str
+    bold: bool
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass
+class SchRectItem:
+    rect_id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    stroke_color: str
+    stroke_style: str
+    stroke_width: float
+
+
+@dataclass
+class ParsedSchSheet:
+    uuid: str
+    title: str
+    page_no: str
+    size_name: str
+    width: float
+    height: float
+    frame_comp_id: str
+    components: list[SchComponentItem]
+    wires: list[tuple[str, float, float, float, float]]
+    rects: list[SchRectItem]
+    texts: list[SchLabelItem]
+    attr_labels: list[SchLabelItem]
+
+
+def _classify_special_symbol(sym_doc: RawDoc | None, dev_meta: dict[str, str], gnn: str) -> str:
+    title = (dev_meta.get("_title") or "").upper()
+    if sym_doc is not None:
+        meta = sym_doc.records.get("META")
+        dtype = int(meta[2].get("docType") or 0) if meta else 0
+        stitle = str(meta[2].get("title") or "").upper() if meta else ""
+        if dtype == 18 or any(g in gnn.upper() for g in ("GND", "VCC", "VDD", "5V", "3V3", "24V", "3V8")):
+            if dtype == 19:
+                if "OFFPAGE" in stitle or "OFF-PAGE" in stitle or ">>" in stitle:
+                    return "opc"
+                # Check if symbol uses POLY chevron (OPC) vs RECT pentagon/box (NetPort)
+                has_rect = any(rt == "RECT" for _t, rt, _b in sym_doc.records.values())
+                return "netport" if has_rect else "opc"
+            return "power"
+        if dtype == 19:
+            if "OFFPAGE" in stitle or "OFF-PAGE" in stitle:
+                return "opc"
+            has_rect = any(rt == "RECT" for _t, rt, _b in sym_doc.records.values())
+            return "netport" if has_rect else "opc"
+    if "OFFPAGE" in title or "OFF-PAGE" in title:
+        return "opc"
+    if "PORT" in title:
+        return "netport"
+    return "power"
+
+
+def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
+    """Reconstruct all `SCH_PAGE` sheets from loaded `.eprj3` or `.epro2` V4 documents."""
+    dev_lookup = _build_device_lookup(docs)
+    sym_pins = _build_symbol_pins(docs)
+    fp_lookup = _build_footprint_lookup(docs)
+    sym_docs = {d.uuid: d for d in docs if d.doc_type == "SYMBOL"}
+
+    sheets: list[ParsedSchSheet] = []
+    for sdoc in (d for d in docs if d.doc_type == "SCH_PAGE"):
+        meta = sdoc.records.get("META")
+        stitle = str(meta[2].get("title") or sdoc.uuid) if meta else sdoc.uuid
+        width = 1170.0
+        height = 825.0
+        size_name = "A4"
+        page_no = "1"
+        frame_comp_id = ""
+
+        comps_raw: dict[str, dict[str, Any]] = {}
+        attrs_by_parent: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        wires: list[tuple[str, float, float, float, float]] = []
+        rects: list[SchRectItem] = []
+        texts: list[SchLabelItem] = []
+
+        for rid, (_t, rtype, body) in sdoc.records.items():
+            if rtype == "COMPONENT":
+                comps_raw[rid] = body
+            elif rtype == "ATTR":
+                pid = str(body.get("parentId") or "")
+                if pid:
+                    attrs_by_parent.setdefault(pid, []).append((rid, body))
+            elif rtype == "LINE":
+                wires.append(
+                    (
+                        str(body.get("lineGroup") or rid),
+                        float(body.get("startX") or 0.0),
+                        float(body.get("startY") or 0.0),
+                        float(body.get("endX") or 0.0),
+                        float(body.get("endY") or 0.0),
+                    )
+                )
+            elif rtype == "RECT":
+                x1 = float(body.get("dotX1") or 0.0)
+                y1 = float(body.get("dotY1") or 0.0)
+                x2 = float(body.get("dotX2") or 0.0)
+                y2 = float(body.get("dotY2") or 0.0)
+                rects.append(
+                    SchRectItem(
+                        rect_id=rid,
+                        x1=min(x1, x2),
+                        y1=min(y1, y2),
+                        x2=max(x1, x2),
+                        y2=max(y1, y2),
+                        stroke_color=str(body.get("strokeColor") or "#000000"),
+                        stroke_style=str(body.get("strokeStyle") or "SOLID"),
+                        stroke_width=float(body.get("strokeWidth") or 1.0),
+                    )
+                )
+            elif rtype == "TEXT":
+                val = str(body.get("value") or "")
+                tx = float(body.get("x") or 0.0)
+                ty = float(body.get("y") or 0.0)
+                tsz = float(body.get("fontSize") or 10.0)
+                trot = float(body.get("rotation") or 0.0)
+                tal = str(body.get("align") or "LEFT_BOTTOM")
+                bb = est_text_bbox(tx, ty, val, tsz, trot, tal)
+                if bb:
+                    texts.append(
+                        SchLabelItem(
+                            owner_id=rid,
+                            owner_desc=f"TEXT:{rid}",
+                            kind="text",
+                            text=val,
+                            x=tx,
+                            y=ty,
+                            font_size=tsz,
+                            rotation=trot,
+                            align=tal,
+                            color=str(body.get("color") or "#000000"),
+                            bold=bool(body.get("fontWeight")),
+                            bbox=bb,
+                        )
+                    )
+
+        comp_items: list[SchComponentItem] = []
+        attr_labels: list[SchLabelItem] = []
+
+        for cid, cbody in comps_raw.items():
+            raw_attrs = cbody.get("attrs") or {}
+            dev_name_json = str(raw_attrs.get("DeviceName") or "")
+            cattrs = attrs_by_parent.get(cid, [])
+            kv = {str(b.get("key") or ""): ("" if b.get("value") is None else str(b.get("value"))) for _, b in cattrs}
+
+            if "Drawing-Symbol" in dev_name_json or "Width" in kv and "Height" in kv:
+                frame_comp_id = cid
+                try:
+                    width = float(kv.get("Width") or width)
+                    height = float(kv.get("Height") or height)
+                except ValueError:
+                    pass
+                size_name = kv.get("Size") or kv.get("Page Size") or size_name
+                page_no = kv.get("@Page No") or page_no
+                continue
+
+            cx = float(cbody.get("x") or 0.0)
+            cy = float(cbody.get("y") or 0.0)
+            rot = float(cbody.get("rotation") or 0.0)
+            sym_uuid = kv.get("Symbol", "")
+            dev_uuid = kv.get("Device", "")
+            dm = dev_lookup.get(dev_uuid, {})
+            if not sym_uuid:
+                sym_uuid = dm.get("Symbol", "")
+            gnn = kv.get("Global Net Name", "")
+            des = kv.get("Designator", "").strip()
+
+            if not des and gnn:
+                skind = _classify_special_symbol(sym_docs.get(sym_uuid), dm, gnn)
+                comp_items.append(
+                    SchComponentItem(
+                        comp_id=cid,
+                        kind=skind,
+                        designator="",
+                        value=gnn,
+                        mpn="",
+                        lcsc="",
+                        add_into_bom=False,
+                        x=cx,
+                        y=cy,
+                        rotation=rot,
+                        bbox=(cx - 15.0, cy - 12.0, cx + 15.0, cy + 12.0),
+                    )
+                )
+            else:
+                sp_map = sym_pins.get(sym_uuid, {})
+                rad = math.radians(rot)
+                cos_a, sin_a = math.cos(rad), math.sin(rad)
+                pts_x = [cx - 15.0, cx + 15.0]
+                pts_y = [cy - 15.0, cy + 15.0]
+                pin_list: list[tuple[str, str, float, float]] = []
+                for pnum, pinfo in sorted(sp_map.items()):
+                    wx = cx + pinfo["x"] * cos_a - pinfo["y"] * sin_a
+                    wy = cy + pinfo["x"] * sin_a + pinfo["y"] * cos_a
+                    pin_list.append((pnum, pinfo["name"], round(wx, 2), round(wy, 2)))
+                    pts_x.append(wx)
+                    pts_y.append(wy)
+
+                val_s = kv.get("Value") or kv.get("Name") or dm.get("Value") or dm.get("_title", "")
+                mpn_s = kv.get("Manufacturer Part") or dm.get("Manufacturer Part") or dm.get("_title", "")
+                lcsc_s = kv.get("Supplier Part") or dm.get("Supplier Part") or ""
+                fp_uuid = kv.get("Footprint") or dm.get("Footprint") or ""
+                _ = fp_lookup.get(fp_uuid)
+                bom_raw = (kv.get("Add into BOM") or dm.get("Add into BOM") or "yes").strip().lower()
+                comp_items.append(
+                    SchComponentItem(
+                        comp_id=cid,
+                        kind="part",
+                        designator=des or cid,
+                        value=val_s,
+                        mpn=mpn_s,
+                        lcsc=lcsc_s,
+                        add_into_bom=bom_raw not in {"no", "false", "0"},
+                        x=cx,
+                        y=cy,
+                        rotation=rot,
+                        bbox=(min(pts_x), min(pts_y), max(pts_x), max(pts_y)),
+                        pins=pin_list,
+                    )
+                )
+
+            for _aid, abody in cattrs:
+                if abody.get("valueVisible") is not True:
+                    continue
+                akey = str(abody.get("key") or "")
+                aval = "" if abody.get("value") is None else str(abody.get("value"))
+                if not aval and akey == "Name":
+                    aval = dm.get("_title", "")
+                if aval == "={Value}":
+                    aval = kv.get("Value") or dm.get("Value") or ""
+                elif aval == "={Manufacturer Part}":
+                    aval = kv.get("Manufacturer Part") or dm.get("Manufacturer Part") or ""
+                if not aval or abody.get("x") is None or abody.get("y") is None:
+                    continue
+                ax = float(abody.get("x") or 0.0)
+                ay = float(abody.get("y") or 0.0)
+                asz = float(abody.get("fontSize") or 7.0)
+                arot = float(abody.get("rotation") or 0.0)
+                aal = str(abody.get("align") or "LEFT_BOTTOM")
+                abb = est_text_bbox(ax, ay, aval, asz, arot, aal)
+                if abb:
+                    attr_labels.append(
+                        SchLabelItem(
+                            owner_id=cid,
+                            owner_desc=f"{des or gnn or cid}.{akey}",
+                            kind=f"attr:{akey}",
+                            text=aval,
+                            x=ax,
+                            y=ay,
+                            font_size=asz,
+                            rotation=arot,
+                            align=aal,
+                            color=str(abody.get("color") or "#000000"),
+                            bold=bool(abody.get("fontWeight")),
+                            bbox=abb,
+                        )
+                    )
+
+        sheets.append(
+            ParsedSchSheet(
+                uuid=sdoc.uuid,
+                title=stitle,
+                page_no=page_no,
+                size_name=size_name,
+                width=width,
+                height=height,
+                frame_comp_id=frame_comp_id,
+                components=comp_items,
+                wires=wires,
+                rects=rects,
+                texts=texts,
+                attr_labels=attr_labels,
+            )
+        )
+    return sheets
+
+
+def audit_schematic_canvas(
+    project_path: Path,
+    *,
+    strict_opc: bool = False,
+    require_offsheet_panel: bool = False,
+) -> dict[str, Any]:
+    """Run 6-gate visual & structural schematic canvas audit on `.eprj3` or `.epro2`."""
+    docs = load_project_docs(project_path)
+    sheets = parse_schematics_from_docs(docs)
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    sheet_reports: list[dict[str, Any]] = []
+
+    for sh in sheets:
+        netports = [c for c in sh.components if c.kind == "netport"]
+        opcs = [c for c in sh.components if c.kind == "opc"]
+        parts = [c for c in sh.components if c.kind == "part"]
+        in_sheet_dashed = [
+            r for r in sh.rects if r.x2 <= sh.width + 25.0 and r.stroke_style in {"SHORT_DASH", "DOT_DASH", "DOT"}
+        ]
+        off_sheet_panels = [r for r in sh.rects if r.x1 >= sh.width + 15.0]
+        red_callouts = [t for t in sh.texts if t.x >= sh.width + 15.0 and t.color.upper() in {"#D60000", "#CC0000", "#880044"}]
+
+        if netports:
+            target_list = errors if strict_opc else warnings
+            target_list.append(
+                {
+                    "gate": "G_SCH1_NETPORT_STYLE",
+                    "sheet": sh.title,
+                    "msg": f"Sheet '{sh.title}' has {len(netports)} pentagon NetPort(s) ({[c.value for c in netports[:4]]}); standardize to `>>-` Off-Page-Connectors.",
+                }
+            )
+
+        # G_SCH2: Text-vs-text collisions (free TEXTs + visible component labels from distinct owners)
+        all_labels = [*sh.texts, *sh.attr_labels]
+        text_collisions = 0
+        for i in range(len(all_labels)):
+            la = all_labels[i]
+            for j in range(i + 1, len(all_labels)):
+                lb = all_labels[j]
+                if la.owner_id == lb.owner_id:
+                    continue
+                ov = rect_overlap(la.bbox, lb.bbox, eps=2.2)
+                if ov:
+                    text_collisions += 1
+                    if text_collisions <= 5:
+                        warnings.append(
+                            {
+                                "gate": "G_SCH2_TEXT_COLLISION",
+                                "sheet": sh.title,
+                                "msg": f"Text overlap {ov} on '{sh.title}': {la.owner_desc}='{la.text[:24]}' vs {lb.owner_desc}='{lb.text[:24]}'",
+                            }
+                        )
+
+        # G_SCH3: Wire-through-label collisions
+        wire_hits = 0
+        for _wid, x1, y1, x2, y2 in sh.wires:
+            for lb in sh.texts:
+                if seg_crosses_rect(x1, y1, x2, y2, lb.bbox, margin=1.2):
+                    wire_hits += 1
+                    if wire_hits <= 4:
+                        warnings.append(
+                            {
+                                "gate": "G_SCH3_WIRE_THROUGH_TEXT",
+                                "sheet": sh.title,
+                                "msg": f"Wire ({x1:.0f},{y1:.0f})->({x2:.0f},{y2:.0f}) crosses text '{lb.text[:28]}' on '{sh.title}'",
+                            }
+                        )
+
+        # G_SCH4: Long note text centered alignment drift check (`setState_Content` trap!)
+        align_drifts = 0
+        for t in sh.texts:
+            if len(t.text) >= 22 and "CENTER" in t.align.upper():
+                align_drifts += 1
+                warnings.append(
+                    {
+                        "gate": "G_SCH4_TEXT_ALIGN_DRIFT",
+                        "sheet": sh.title,
+                        "msg": f"Long note '{t.text[:28]}...' uses align='{t.align}'; lock to 'LEFT_TOP' to prevent multi-column centering collisions.",
+                    }
+                )
+
+        # G_SCH5: Bento frame border crossing check (parts intersecting frame border rather than cleanly inside/outside)
+        frame_crossings = 0
+        for fr in in_sheet_dashed:
+            fbox = (fr.x1, fr.y1, fr.x2, fr.y2)
+            for pt in parts:
+                pb = pt.bbox
+                ov = rect_overlap(pb, fbox, eps=1.0)
+                strictly_inside = pb[0] >= fr.x1 + 2.0 and pb[1] >= fr.y1 + 2.0 and pb[2] <= fr.x2 - 2.0 and pb[3] <= fr.y2 - 2.0
+                if ov and not strictly_inside:
+                    frame_crossings += 1
+                    errors.append(
+                        {
+                            "gate": "G_SCH5_BENTO_FRAME_OVERFLOW",
+                            "sheet": sh.title,
+                            "msg": f"Part '{pt.designator}' bbox={pb} straddles dashed Bento frame ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'!",
+                        }
+                    )
+
+        # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
+        if not off_sheet_panels or not red_callouts:
+            target_list = errors if require_offsheet_panel else warnings
+            target_list.append(
+                {
+                    "gate": "G_SCH6_OFFSHEET_LAYOUT_PANEL",
+                    "sheet": sh.title,
+                    "msg": f"Sheet '{sh.title}' missing right-side off-sheet (x > {sh.width:.0f}) #000000 dashed + #D60000 bold-red PCB layout guidance panel.",
+                }
+            )
+
+        sheet_reports.append(
+            {
+                "sheet": sh.title,
+                "uuid": sh.uuid,
+                "size": f"{sh.size_name} ({sh.width:.0f}x{sh.height:.0f})",
+                "parts": len(parts),
+                "wires": len(sh.wires),
+                "opcs": len(opcs),
+                "netports": len(netports),
+                "bento_dashed_frames": len(in_sheet_dashed),
+                "offsheet_panels": len(off_sheet_panels),
+                "red_callouts": len(red_callouts),
+                "text_collisions": text_collisions,
+                "wire_text_hits": wire_hits,
+                "align_drifts": align_drifts,
+                "frame_crossings": frame_crossings,
+            }
+        )
+
+    return {
+        "passed": len(errors) == 0,
+        "summary": {
+            "sheet_count": len(sheets),
+            "total_parts": sum(r["parts"] for r in sheet_reports),
+            "total_wires": sum(r["wires"] for r in sheet_reports),
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+        },
+        "sheets": sheet_reports,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def _derive_sheet_layout_guidance_items(sh: ParsedSchSheet) -> list[tuple[str, str]]:
+    """Generate real-designator-bound `#D60000` PCB layout redlines for a schematic sheet."""
+    parts = [c for c in sh.components if c.kind == "part"]
+    by_prefix: dict[str, list[SchComponentItem]] = {}
+    for p in parts:
+        m = re.match(r"^([A-Za-z]+)", p.designator)
+        if m:
+            by_prefix.setdefault(m.group(1).upper(), []).append(p)
+
+    items: list[tuple[str, str]] = []
+    ics = by_prefix.get("U", [])
+    inds = by_prefix.get("L", []) + by_prefix.get("FB", [])
+    xtals = by_prefix.get("X", [])
+    relays = by_prefix.get("RLY", [])
+    rf_jps = [c for c in by_prefix.get("JP", []) if any(k in (c.mpn + c.value).upper() for k in ("SMA", "U.FL", "IPEX", "RF"))]
+    fuses = by_prefix.get("F", [])
+    caps = by_prefix.get("C", [])
+
+    # 1. Power / Buck / LDO guidance
+    buck_ics = [u for u in ics if any(k in (u.mpn + u.value).upper() for k in ("TPS54", "MP1584", "MP23", "LM2596", "SY80", "BUCK"))]
+    ldo_ics = [u for u in ics if any(k in (u.mpn + u.value).upper() for k in ("ME6217", "1117", "MIC29302", "78M05", "RT9013", "LDO"))]
+    if buck_ics or fuses:
+        refs = ", ".join(c.designator for c in (fuses + buck_ics + inds)[:5])
+        items.append(("H2", f"1. 电源入口浪涌与开关热回路 ({refs})"))
+        if fuses:
+            f_refs = "/".join(c.designator for c in fuses[:2])
+            items.append(("RED", f"• [重点·浪涌直线穿焊盘] 入口端子 -> {f_refs} -> MOV/TVS 焊盘直穿零残桩(Stub=0mil)，主干铜宽 >=60~72mil，TVS 地端紧打 >=3 颗 28/14mil 地孔。"))
+        if buck_ics:
+            b_refs = "/".join(c.designator for c in buck_ics[:2])
+            l_refs = "/".join(c.designator for c in inds[:2]) or "功率电感"
+            items.append(("RED", f"• [重点·Buck最小di/dt环] {b_refs} 输入高压瓷片与续流管紧贴芯片(<8mm)；{l_refs} 腹底 L1 顶层禁走敏感线，L2 保持 100% 完整实心 GND 屏蔽涡流！"))
+    if ldo_ics:
+        l_refs = "/".join(c.designator for c in ldo_ics[:3])
+        items.append(("P", f"• LDO ({l_refs}) 输入/输出储能电容紧贴引脚；核对 SOT-223/TO-263 散热大焊盘极性(TLV1117 Tab=VOUT，MIC29302 Tab=GND)防铺铜短路。"))
+
+    # 2. Crystal / Clock guidance
+    if xtals:
+        x_refs = "/".join(x.designator for x in xtals)
+        items.append(("H2", f"2. 时钟基准与 ST AN2867 隔离屏蔽 ({x_refs})"))
+        items.append(("RED", f"• [重点·AN2867背靠背夹心] {x_refs} 严格按『主控 -> 外侧GND负载电容 -> 晶振』直线就近摆放(<5mm)，10mil 差分对称走线；晶振区 L1/L3/L4 禁铺铜走线，L2_GND 严禁挖空！"))
+
+    # 3. High-voltage 220VAC Relay / 24V High-side / Optocoupler isolation
+    optos = [u for u in ics if any(k in (u.mpn + u.value).upper() for k in ("EL357", "PC817", "TLP"))]
+    if relays or optos:
+        ro_refs = ", ".join(c.designator for c in (relays + optos)[:5])
+        items.append(("H2", f"3. 高低压安规爬电与干湿隔离带 ({ro_refs})"))
+        if relays:
+            r_refs = "/".join(r.designator for r in relays[:4])
+            items.append(("RED", f"• [重点·220VAC开槽红线] {r_refs} 强电触点与 5V 线圈/ULN2003 之间 L1~L4 全四层铜皮净距 >=103mil(2.6mm)，高低压脚间开 1.6mm 物理防爬电铣槽！"))
+        if optos:
+            o_refs = f"{optos[0].designator}..{optos[-1].designator}" if len(optos) > 1 else optos[0].designator
+            items.append(("P", f"• 光耦阵列 ({o_refs}) 一字对齐构成干湿分界线，24V 侧 1206 限流电阻留 >=2.5mm 散热间距。"))
+
+    # 4. Fieldbus / Ethernet / RF 50-ohm CPWG
+    eth_ics = [u for u in ics if "8720" in (u.mpn + u.value).upper() or "W5500" in (u.mpn + u.value).upper()]
+    rf_ics = [u for u in ics if any(k in (u.mpn + u.value).upper() for k in ("PN532", "EG800", "EC800", "ESP32", "SX12"))]
+    bus_ics = [u for u in ics if any(k in (u.mpn + u.value).upper() for k in ("1410", "3485", "HVD230", "1050", "3232", "CH340"))]
+    if eth_ics or rf_ics or rf_jps or bus_ics:
+        b_all = ", ".join(c.designator for c in (eth_ics + rf_ics + bus_ics + rf_jps)[:5])
+        items.append(("H2", f"4. 受控阻抗差分与 50Ω 零残桩射频 ({b_all})"))
+        if rf_ics or rf_jps:
+            j_refs = "/".join(c.designator for c in (rf_jps or rf_ics)[:3])
+            items.append(("RED", f"• [重点·50Ω共线零残桩] {j_refs} 天线馈线与 π 型匹配焊盘中心严格共线(ΔY=0.0mil, Stub=0.0mil)，全程 L1 50Ω CPWG 微带线且 L2 完整参考地。"))
+        if eth_ics:
+            items.append(("RED", "• [重点·网变全层挖空] RJ45/网变次级与金属外壳下方 L1~L4 全四层 100% 禁铺铜，MDI TX/RX 控 100Ω 差分等长(<=20mil)。"))
+        if bus_ics:
+            items.append(("P", "• 通信端口信号须按『接插件 -> TVS/ESD 焊盘直穿 -> 退耦/匹配 -> 收发器』顺流布置，严禁接插件与 TVS 之间绕蛇形或打过孔。"))
+
+    # 5. Universal 4-layer stackup & decoupling rule
+    c_sample = "/".join(c.designator for c in caps[:3]) or "100nF"
+    items.append(("H2", "5. 四层叠层纪律与去耦贴脚扇出"))
+    items.append(("RED", "• [重点·四层板铁律] 锁死 L1(信号) / L2(100%完整GND主基准面) / L3(分割电源岛,内缩20mil) / L4(正交信号)；严禁在 L2/L3 走任何普通信号线！"))
+    items.append(("P", f"• 去耦瓷片 ({c_sample} 等) 紧贴芯片电源脚 <2mm，电源须『先过电容焊盘再进芯片引脚』；全板丝印居中或贴框 2mil，严禁压焊盘(silkOverPad=0)。"))
+    return items
+
+
+def build_offsheet_layout_card_primitives(
+    x0: float,
+    y_top: float,
+    width: float,
+    title: str,
+    items: list[tuple[str, str]],
+    *,
+    body_sz: float = 9.8,
+    line_step: float = 19.5,
+    pad_x: float = 15.0,
+) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+    """Build `#000000` `SHORT_DASH` frame + `LEFT_TOP` `#D60000` redline texts at `x0 = sheet_w + 60`."""
+    texts: list[dict[str, Any]] = []
+    tx = round(x0 + pad_x, 1)
+    usable_w = width - 2.0 * pad_x - 4.0
+    cy = y_top - 12.0
+
+    title_sz = round(body_sz + 3.2, 1)
+    for tl in wrap_line(title, usable_w, title_sz, cont_indent="  "):
+        texts.append({"x": tx, "y": round(cy, 1), "value": tl, "fontSize": title_sz, "color": "#000000", "bold": True})
+        cy -= title_sz + 9.5
+    cy -= 2.0
+
+    for kind, content in items:
+        if kind == "GAP":
+            cy -= float(content)
+            continue
+        if kind == "H2":
+            cy -= 2.5
+            h_sz = round(body_sz + 1.2, 1)
+            for wl in wrap_line(content, usable_w, h_sz, cont_indent="  "):
+                texts.append({"x": tx, "y": round(cy, 1), "value": wl, "fontSize": h_sz, "color": "#000000", "bold": True})
+                cy -= line_step + 1.5
+        elif kind == "RED":
+            for wl in wrap_line(content, usable_w, body_sz, cont_indent="   "):
+                texts.append({"x": tx, "y": round(cy, 1), "value": wl, "fontSize": body_sz, "color": "#D60000", "bold": True})
+                cy -= line_step
+        else:
+            for wl in wrap_line(content, usable_w, body_sz, cont_indent="   "):
+                texts.append({"x": tx, "y": round(cy, 1), "value": wl, "fontSize": body_sz, "color": "#222222", "bold": False})
+                cy -= line_step
+
+    y_bottom = float(_snap5(cy - 8.0))
+    rect = {
+        "x1": float(_snap5(x0)),
+        "y1": y_bottom,
+        "x2": float(_snap5(x0 + width)),
+        "y2": float(_snap5(y_top)),
+        "strokeColor": "#000000",
+        "strokeStyle": "SHORT_DASH",
+        "strokeWidth": 1.5,
+    }
+    return rect, texts, y_bottom
+
+
+def build_textbook_card_primitives(
+    x0: float,
+    y_top: float,
+    width: float,
+    title: str,
+    items: list[tuple[str, str]],
+    *,
+    border_color: str = "#0055AA",
+    title_color: str = "#003388",
+    body_sz: float = 10.2,
+    line_step: float = 20.5,
+    pad_x: float = 14.0,
+) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
+    """Build 4-color `SOLID`-border textbook teaching card (`#003388 / #0055AA / #1B6E32 / #880044`)."""
+    texts: list[dict[str, Any]] = []
+    tx = round(x0 + pad_x, 1)
+    usable_w = width - 2.0 * pad_x - 4.0
+    cy = y_top - 11.0
+
+    title_sz = round(body_sz + 3.2, 1)
+    for tl in wrap_line(title, usable_w, title_sz, cont_indent="  "):
+        texts.append({"x": tx, "y": round(cy, 1), "value": tl, "fontSize": title_sz, "color": title_color, "bold": True})
+        cy -= title_sz + 9.5
+    cy -= 2.0
+
+    for kind, content in items:
+        if kind == "H2":
+            cy -= 2.5
+            h_sz = round(body_sz + 1.4, 1)
+            for wl in wrap_line(content, usable_w, h_sz, cont_indent="  "):
+                texts.append({"x": tx, "y": round(cy, 1), "value": wl, "fontSize": h_sz, "color": "#1B6E32", "bold": True})
+                cy -= line_step + 1.5
+        elif kind == "B":
+            for wl in wrap_line(content, usable_w, body_sz, cont_indent="   "):
+                texts.append({"x": tx, "y": round(cy, 1), "value": wl, "fontSize": body_sz, "color": "#880044", "bold": True})
+                cy -= line_step
+        else:
+            for wl in wrap_line(content, usable_w, body_sz, cont_indent="   "):
+                texts.append({"x": tx, "y": round(cy, 1), "value": wl, "fontSize": body_sz, "color": "#222222", "bold": False})
+                cy -= line_step
+
+    y_bottom = float(_snap5(cy - 8.0))
+    rect = {
+        "x1": float(_snap5(x0)),
+        "y1": y_bottom,
+        "x2": float(_snap5(x0 + width)),
+        "y2": float(_snap5(y_top)),
+        "strokeColor": border_color,
+        "strokeStyle": "SOLID",
+        "strokeWidth": 1.5,
+    }
+    return rect, texts, y_bottom
+
+
+def equalize_card_row(rects: list[dict[str, Any]]) -> float:
+    if not rects:
+        return 0.0
+    min_y1 = min(r["y1"] for r in rects)
+    for r in rects:
+        r["y1"] = min_y1
+    return min_y1
+
+
+def verify_zero_card_collisions(
+    new_rects: list[dict[str, Any]],
+    new_texts: list[dict[str, Any]],
+    obstacles: list[tuple[float, float, float, float, str]],
+    sheet_bounds: tuple[float, float, float, float] | None = None,
+) -> list[str]:
+    """Mathematical zero-collision gate (`verify_zero_collisions`) prior to writing `.esch2`."""
+    collisions: list[str] = []
+    text_boxes: list[tuple[tuple[float, float, float, float], str]] = []
+
+    for r in new_rects:
+        rbox = (r["x1"], r["y1"], r["x2"], r["y2"])
+        if sheet_bounds:
+            sx0, sy0, sx1, sy1 = sheet_bounds
+            if rbox[0] < sx0 or rbox[1] < sy0 or rbox[2] > sx1 or rbox[3] > sy1:
+                collisions.append(f"Card rect {rbox} exceeds expanded sheet bounds {sheet_bounds}")
+        for ox0, oy0, ox1, oy1, oname in obstacles:
+            if rect_overlap(rbox, (ox0, oy0, ox1, oy1), eps=1.0):
+                collisions.append(f"Card rect {rbox} collides with obstacle '{oname}'")
+
+    for i, r1 in enumerate(new_rects):
+        b1 = (r1["x1"], r1["y1"], r1["x2"], r1["y2"])
+        for r2 in new_rects[i + 1 :]:
+            b2 = (r2["x1"], r2["y1"], r2["x2"], r2["y2"])
+            if rect_overlap(b1, b2, eps=1.0):
+                collisions.append(f"Adjacent cards overlap: {b1} vs {b2}")
+
+    for t in new_texts:
+        tb = est_text_bbox(t["x"], t["y"], t["value"], t["fontSize"], 0.0, "LEFT_TOP")
+        if not tb:
+            continue
+        for prev_b, prev_txt in text_boxes:
+            if rect_overlap(tb, prev_b, eps=1.8):
+                collisions.append(f"Card text overlap: '{t['value'][:22]}' vs '{prev_txt[:22]}'")
+        text_boxes.append((tb, t["value"]))
+
+    return collisions
+
+
+def _patch_sch_page_container_text(
+    container_text: str,
+    patches_by_sheet_uuid: dict[str, dict[str, Any]],
+) -> str:
+    """Patch one or more `SCH_PAGE` blocks inside an `.esch2` or `.epru` container text cleanly."""
+    raw_lines = container_text.splitlines()
+    blocks: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    for ln in raw_lines:
+        if "||" in ln:
+            h_str, rest = ln.split("||", 1)
+            b_str = rest[:-1] if rest.endswith("|") else rest
+            try:
+                head = json.loads(h_str)
+            except json.JSONDecodeError:
+                head = {}
+            if head.get("type") == "DOCHEAD":
+                body = json.loads(b_str) if b_str.strip() else {}
+                cur = {"doc_type": str(body.get("docType") or ""), "uuid": str(body.get("uuid") or ""), "lines": [ln]}
+                blocks.append(cur)
+                continue
+        if cur is None:
+            cur = {"doc_type": "_PREAMBLE", "uuid": "", "lines": [ln]}
+            blocks.append(cur)
+        else:
+            cur["lines"].append(ln)
+
+    for blk in blocks:
+        if blk["doc_type"] != "SCH_PAGE" or blk["uuid"] not in patches_by_sheet_uuid:
+            continue
+        p = patches_by_sheet_uuid[blk["uuid"]]
+        max_ticket = 100
+        max_z = 50
+        frame_cid = p.get("frame_comp_id") or ""
+        remove_x_min = p.get("clear_offsheet_from_x")
+        upgrade_in_sheet_dashed = bool(p.get("upgrade_bento_dashed", False))
+        sheet_resize = p.get("sheet_resize")  # dict: width, height, size, page_no, page_count
+
+        kept_lines: list[str] = [blk["lines"][0]]
+        for ln in blk["lines"][1:]:
+            if "||" not in ln:
+                kept_lines.append(ln)
+                continue
+            h_str, rest = ln.split("||", 1)
+            b_str = rest[:-1] if rest.endswith("|") else rest
+            try:
+                head = json.loads(h_str)
+            except json.JSONDecodeError:
+                kept_lines.append(ln)
+                continue
+            t_num = int(head.get("ticket") or 0)
+            if t_num > max_ticket:
+                max_ticket = t_num
+            if not b_str.strip():
+                kept_lines.append(ln)
+                continue
+            try:
+                body = json.loads(b_str)
+            except json.JSONDecodeError:
+                kept_lines.append(ln)
+                continue
+
+            if isinstance(body, dict) and isinstance(body.get("zIndex"), (int, float)):
+                max_z = max(max_z, int(body["zIndex"]))
+
+            rtype = str(head.get("type") or "")
+            rid = head.get("id")
+
+            # Idempotently clear previous off-sheet panel rects/texts when refreshing `sch-panel`
+            if remove_x_min is not None:
+                if rtype == "RECT" and min(float(body.get("dotX1") or 0), float(body.get("dotX2") or 0)) >= remove_x_min:
+                    continue
+                if rtype == "TEXT" and float(body.get("x") or 0) >= remove_x_min:
+                    continue
+
+            # Upgrade solid gray/default module frames to `#000000` `SHORT_DASH` Bento style
+            if upgrade_in_sheet_dashed and rtype == "RECT":
+                x_hi = max(float(body.get("dotX1") or 0), float(body.get("dotX2") or 0))
+                if remove_x_min is None or x_hi < remove_x_min:
+                    body["strokeColor"] = "#000000"
+                    body["strokeStyle"] = "SHORT_DASH"
+                    body["strokeWidth"] = 1
+                    kept_lines.append(_fmt_rec("RECT", t_num, rid, body))
+                    continue
+
+            # Lossless bottom-left `(0,0)` sheet canvas expansion + stray attribute hiding + `@Page No` lock
+            if sheet_resize and rtype == "ATTR" and str(body.get("parentId") or "") == frame_cid:
+                akey = str(body.get("key") or "")
+                if akey == "Width":
+                    body["value"] = str(int(sheet_resize["width"]))
+                elif akey == "Height":
+                    body["value"] = str(int(sheet_resize["height"]))
+                elif akey in {"Size", "Page Size"}:
+                    body["value"] = str(sheet_resize["size"])
+                elif akey == "@Page No":
+                    body["value"] = str(sheet_resize["page_no"])
+                elif akey == "@Page Count":
+                    body["value"] = str(sheet_resize["page_count"])
+                elif akey in {"Drawed", "Reviewed", "Part Number"}:
+                    body["valueVisible"] = False
+                kept_lines.append(_fmt_rec("ATTR", t_num, rid, body))
+                continue
+
+            kept_lines.append(ln)
+
+        for r in p.get("add_rects", []):
+            max_ticket += 1
+            max_z += 1
+            kept_lines.append(
+                _fmt_rec(
+                    "RECT",
+                    max_ticket,
+                    _rand_id(),
+                    {
+                        "groupId": "",
+                        "locked": False,
+                        "zIndex": max_z,
+                        "dotX1": r["x1"],
+                        "dotY1": r["y1"],
+                        "dotX2": r["x2"],
+                        "dotY2": r["y2"],
+                        "radiusX": 0,
+                        "radiusY": 0,
+                        "rotation": 0,
+                        "yAxisDirection": "up",
+                        "strokeColor": r.get("strokeColor", "#000000"),
+                        "strokeStyle": r.get("strokeStyle", "SHORT_DASH"),
+                        "fillColor": None,
+                        "strokeWidth": r.get("strokeWidth", 1.5),
+                        "fillStyle": "NONE",
+                    },
+                )
+            )
+
+        for t in p.get("add_texts", []):
+            val = str(t.get("value") or "").strip()
+            if not val:
+                continue
+            max_ticket += 1
+            max_z += 1
+            kept_lines.append(
+                _fmt_rec(
+                    "TEXT",
+                    max_ticket,
+                    _rand_id(),
+                    {
+                        "x": t["x"],
+                        "y": t["y"],
+                        "rotation": 0,
+                        "color": t.get("color", "#222222"),
+                        "fontFamily": None,
+                        "fontSize": t.get("fontSize", 10.0),
+                        "fontWeight": bool(t.get("bold", False)),
+                        "italic": False,
+                        "underline": False,
+                        "strikeout": False,
+                        "align": "LEFT_TOP",
+                        "value": val,
+                        "fillColor": None,
+                        "zIndex": max_z,
+                        "groupId": "",
+                        "locked": False,
+                        "yAxisDirection": "up",
+                    },
+                )
+            )
+
+        blk["lines"] = kept_lines
+
+    return "\n".join(ln for b in blocks for ln in b["lines"]) + "\n"
+
+
+def _write_schematic_patches(
+    project_path: Path,
+    patches_by_sheet_uuid: dict[str, dict[str, Any]],
+    out_path: Path | None = None,
+) -> Path:
+    src = project_path.resolve()
+    if src.is_file() and src.suffix.lower() == ".eprj3":
+        src = src.parent
+    dst = out_path.resolve() if out_path else src
+
+    if src.is_dir():
+        if dst != src:
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+        for esch in sorted(dst.rglob("*.esch2")):
+            if ".tmp" in esch.parts:
+                continue
+            txt = esch.read_text(encoding="utf-8", errors="replace")
+            esch.write_text(_patch_sch_page_container_text(txt, patches_by_sheet_uuid), encoding="utf-8")
+        return dst
+
+    if src.is_file() and src.suffix.lower() == ".epro2":
+        if dst != src:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        tmp_zip = dst.with_suffix(".tmp.epro2")
+        with zipfile.ZipFile(dst, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                raw = zin.read(item.filename)
+                if item.filename.lower().endswith((".esch2", ".epru")):
+                    txt = raw.decode("utf-8", errors="replace")
+                    patched = _patch_sch_page_container_text(txt, patches_by_sheet_uuid)
+                    zout.writestr(item, patched.encode("utf-8"))
+                else:
+                    zout.writestr(item, raw)
+        tmp_zip.replace(dst)
+        return dst
+
+    raise ValueError(f"Unsupported project container for schematic patching: {project_path}")
+
+
+def synthesize_offsheet_layout_panels(
+    project_path: Path,
+    *,
+    out_path: Path | None = None,
+    upgrade_bento_dashed: bool = True,
+) -> dict[str, Any]:
+    """Synthesize idempotent right-side (`x = sheet_w + 60`) `#000000` dashed + `#D60000` red PCB layout panels."""
+    docs = load_project_docs(project_path)
+    sheets = parse_schematics_from_docs(docs)
+    if not sheets:
+        raise ValueError(f"No SCH_PAGE found in {project_path}")
+
+    patches: dict[str, dict[str, Any]] = {}
+    panel_summaries: list[dict[str, Any]] = []
+
+    for sh in sheets:
+        items = _derive_sheet_layout_guidance_items(sh)
+        x0 = sh.width + 60.0
+        y_top = sh.height - 15.0
+        panel_w = 540.0
+        title = f"{OFFSHEET_TAG} · {sh.title}]"
+        rect, texts, _y_bot = build_offsheet_layout_card_primitives(x0, y_top, panel_w, title, items)
+        patches[sh.uuid] = {
+            "frame_comp_id": sh.frame_comp_id,
+            "clear_offsheet_from_x": sh.width + 20.0,
+            "upgrade_bento_dashed": upgrade_bento_dashed,
+            "add_rects": [rect],
+            "add_texts": texts,
+        }
+        panel_summaries.append(
+            {
+                "sheet": sh.title,
+                "panel_bbox": [rect["x1"], rect["y1"], rect["x2"], rect["y2"]],
+                "red_callout_lines": sum(1 for t in texts if t["color"] == "#D60000"),
+                "total_text_lines": len(texts),
+            }
+        )
+
+    written = _write_schematic_patches(project_path, patches, out_path=out_path)
+    return {
+        "ok": True,
+        "output_path": str(written),
+        "sheets_updated": len(panel_summaries),
+        "panels": panel_summaries,
+    }
+
+
+def _classify_100nf_capacitors(enet: dict[str, Any]) -> tuple[list[dict[str, str]], list[str]]:
+    """Split `100nF` capacitors into Class-A (special circuit topology) vs Class-B (routine power-rail decoupling)."""
+    rail_set = {"GND", "AGND", "PGND", "VDD3V3", "VCC3V3", "VCC5V", "VDD5V", "VBUS", "VDD24V", "VPP24V", "VCC3V8", "VDDA"}
+    class_a: list[dict[str, str]] = []
+    class_b: list[str] = []
+
+    for _cid, comp in sorted((enet.get("components") or {}).items()):
+        props = comp.get("props") or {}
+        des = str(props.get("Designator") or "").strip()
+        val = str(props.get("Value") or "").strip().lower()
+        if not des.upper().startswith("C") or ("100n" not in val and "0.1u" not in val and "104" not in val):
+            continue
+        nets = [str(p.get("net") or "").strip() for p in (comp.get("pinInfoMap") or {}).values() if p.get("net")]
+        non_gnd = [n for n in nets if n.upper() not in {"GND", "AGND", "PGND"}]
+        if len(nets) == 2 and all(n.upper() not in {"GND", "AGND", "PGND"} for n in nets):
+            class_a.append({"des": des, "nets": f"{nets[0]} <-> {nets[1]}", "role": "飞跨/自举/隔直耦合电容(两端均非地，承担浮动电荷泵或Buck上管驱动升压)"})
+        elif len(non_gnd) == 1 and non_gnd[0].upper() not in rail_set and not any(
+            non_gnd[0].upper().startswith(p) for p in ("VDD", "VCC", "VBUS")
+        ):
+            n0 = non_gnd[0]
+            if any(k in n0.upper() for k in ("RST", "EN", "CHIP_PU")):
+                role = "RC 硬件复位延时与抗 EFT 毛刺消抖电容(上电维持短暂低电平防误跑飞)"
+            elif any(k in n0.upper() for k in ("ADC", "DIV", "AIN")):
+                role = "SAR ADC 采样门前抗混叠与瞬态电荷桶电容(低阻喂给内部采样电容防读数跳字)"
+            elif "VMID" in n0.upper():
+                role = "接收解调器内部模拟中点偏置参考稳压电容"
+            else:
+                role = "信号节点高频低通滤波/共模交流回地电容"
+            class_a.append({"des": des, "nets": f"{n0} -> GND", "role": role})
+        else:
+            class_b.append(des)
+    return class_a, sorted(class_b, key=lambda d: (len(d), d))
+
+
+def annotate_schematic_project(
+    project_path: Path,
+    out_dir: Path,
+    *,
+    obsidian_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Dual-branch 4-color textbook schematic annotator (`electrical_changes == 0`) + Obsidian Markdown exporter."""
+    src = project_path.resolve()
+    if src.is_file() and src.suffix.lower() == ".eprj3":
+        src = src.parent
+    dst = out_dir.resolve()
+    if dst == src:
+        raise ValueError("SECURITY LOCK: Refusing to write textbook annotations onto production project in-place! Pass an isolated out_dir.")
+
+    pre_enet = extract_enet_from_project(src)
+    physics = solve_schematic_physics(pre_enet)
+    class_a_100nf, class_b_100nf = _classify_100nf_capacitors(pre_enet)
+    docs = load_project_docs(src)
+    sheets = parse_schematics_from_docs(docs)
+    if not sheets:
+        raise ValueError(f"No SCH_PAGE found in {src}")
+
+    # Build net lookup per designator from authoritative netlist (`pin -> net`)
+    enet_by_des: dict[str, dict[str, Any]] = {}
+    for _cid, comp in (pre_enet.get("components") or {}).items():
+        pr = comp.get("props") or {}
+        d = str(pr.get("Designator") or "").strip()
+        if d:
+            enet_by_des[d] = comp
+
+    patches: dict[str, dict[str, Any]] = {}
+    sheet_summaries: list[dict[str, Any]] = []
+    md_chapters: list[tuple[str, str]] = []
+
+    # Chapter 01: Global Overview & Class-A/B 100nF Split
+    rails_str = ", ".join(f"`{k}` ({v}V)" for k, v in physics["propagated_rail_voltages"].items()) or "按网表实测电源轨"
+    ch1_lines = [
+        "# 01、整板架构、电源树与 100nF 去耦分流总览",
+        "",
+        f"本文档由 `agent-eda-flow v1.0.0` 基于实测引脚级网表（`pin -> net`）与反向物理求解器同源生成，共覆盖 **{len(sheets)}** 张原理图页、**{len(enet_by_des)}** 颗元器件，生产主分支保持 `electrical_changes == 0`。",
+        "",
+        "## 一、全局传播电源树与稳压验算",
+        "",
+        f"- **实测电压轨集合**：{rails_str}",
+    ]
+    for reg in physics["regulators"]:
+        ch1_lines.append(
+            f"- **{reg['ic']} (`{reg['mpn']}`)**：反馈分压 `{reg['r_top']}` / `{reg['r_bot']}` -> 实算输出 **`{reg['computed_vout_v']} V`**（目标轨 `{reg['output_rail']}`）。"
+        )
+    ch1_lines.extend(
+        [
+            "",
+            "## 二、100nF 电容 A/B 两类分流讲解准则",
+            "",
+            "- **B 类（常规芯片电源脚局部高频去耦，总计 "
+            + str(len(class_b_100nf))
+            + " 颗）**：充当芯片纳秒级开关跳变的就近低 ESL 电荷水囊，位号汇总："
+            + (", ".join(f"`{d}`" for d in class_b_100nf) if class_b_100nf else "无")
+            + "。",
+            "- **A 类（承担特殊电路拓扑功能的 100nF，总计 " + str(len(class_a_100nf)) + " 颗，严禁漏贴）**：",
+        ]
+    )
+    for ca in class_a_100nf:
+        ch1_lines.append(f"  - **`{ca['des']}`**（连接 `{ca['nets']}`）：{ca['role']}。")
+    md_chapters.append(("01、整板架构、电源树与100nF去耦前置课.md", "\n".join(ch1_lines) + "\n"))
+
+    total_pages = len(sheets)
+    for idx, sh in enumerate(sheets, start=1):
+        # Clear any off-sheet layout panel in the annotated clone so L-corridor uses clean A2/A1 canvas
+        orig_w, orig_h = sh.width, sh.height
+        target_size = "A2" if orig_w <= 1750.0 else "A1"
+        exp_w = max(2960.0 if target_size == "A2" else 3680.0, orig_w + 1320.0)
+        exp_h = max(1980.0 if target_size == "A2" else 2520.0, orig_h + 620.0)
+
+        # Collect existing circuit obstacles strictly inside `[0..orig_w, 0..orig_h]`
+        obstacles: list[tuple[float, float, float, float, str]] = []
+        for c in sh.components:
+            bb = c.bbox
+            if bb[2] <= orig_w + 20.0:
+                obstacles.append((bb[0] - 4.0, bb[1] - 4.0, bb[2] + 4.0, bb[3] + 4.0, f"comp:{c.designator or c.value}"))
+        for r in sh.rects:
+            if r.x2 <= orig_w + 20.0:
+                obstacles.append((r.x1 - 4.0, r.y1 - 4.0, r.x2 + 4.0, r.y2 + 4.0, f"frame:{r.rect_id}"))
+        # Relocated bottom-right title block obstacle in expanded sheet
+        obstacles.append((exp_w - 730.0, 0.0, exp_w, 210.0, "title_block"))
+
+        sh_parts = [c for c in sh.components if c.kind == "part"]
+        sh_des_set = {c.designator for c in sh_parts}
+        sh_b_100nf = [d for d in class_b_100nf if d in sh_des_set]
+        sh_a_100nf = [ca for ca in class_a_100nf if ca["des"] in sh_des_set]
+
+        # 1. Top Corridor `#003388` Navy Overview Banner
+        banner_items: list[tuple[str, str]] = [
+            ("H2", f"本页核心使命与信号流向（实测 {len(sh_parts)} 颗器件 · {len(sh.wires)} 段连线 · 零电气篡改标注分支）"),
+            (
+                "P",
+                f"• 器件清单与供电域：本页包含 {', '.join(c.designator for c in sh_parts[:14])}{' 等' if len(sh_parts) > 14 else ''}；所有讲解 100% 依据实测引脚网表(pin->net)生成。",
+            ),
+        ]
+        if sh_b_100nf:
+            banner_items.append(
+                ("P", f"• B类电源高频去耦 100nF 汇总（{len(sh_b_100nf)} 颗）：{', '.join(sh_b_100nf)} 就近并联于各芯片电源脚与 GND 之间提供纳秒级瞬态电流。")
+            )
+        if sh_a_100nf:
+            banner_items.append(
+                ("B", "• A类关键拓扑 100nF 点名：" + "；".join(f"{x['des']}({x['nets']}: {x['role']})" for x in sh_a_100nf[:3]))
+            )
+
+        banner_rect, banner_texts, _ = build_textbook_card_primitives(
+            x0=45.0,
+            y_top=exp_h - 45.0,
+            width=exp_w - 90.0,
+            title=f"第 {idx}/{total_pages} 页总览 · {sh.title}（教材级四色精讲与上电验收版）",
+            items=banner_items,
+            border_color="#003388",
+            title_color="#003388",
+        )
+
+        # 2. Right Corridor Two-Column Equal-Height Cards (`#0055AA` Sapphire & `#1B6E32` Forest Green + `#880044` Carmine)
+        col_x0 = orig_w + 65.0
+        avail_right_w = exp_w - col_x0 - 45.0
+        col_gap = 25.0
+        col_w = math.floor((avail_right_w - col_gap) / 2.0)
+        right_y_top = min(banner_rect["y1"] - 30.0, exp_h - 340.0)
+
+        # Left card in right corridor: Active ICs, Connectors & Protection Breakdown (`#0055AA`)
+        card1_items: list[tuple[str, str]] = [("H2", "核心芯片、保护管与接口引脚级拆解")]
+        key_parts = [c for c in sh_parts if c.designator not in sh_b_100nf][:8]
+        for kp in key_parts:
+            en_c = enet_by_des.get(kp.designator) or {}
+            pmap = en_c.get("pinInfoMap") or {}
+            pin_desc = ", ".join(
+                f"P{pno}->{pinfo.get('net') or 'NC'}" for pno, pinfo in list(sorted(pmap.items()))[:4]
+            )
+            dnp_tag = " [DNP预留不贴]" if not kp.add_into_bom else ""
+            card1_items.append(
+                ("P", f"• {kp.designator} ({kp.value or kp.mpn}{', ' + kp.lcsc if kp.lcsc else ''}{dnp_tag})：连接 [{pin_desc}]。")
+            )
+
+        # Right card in right corridor: Physics Verification, Failure Modes & First-Board Bring-Up (`#1B6E32` / `#880044`)
+        card2_items: list[tuple[str, str]] = [("H2", "物理参数验算、漏贴后果与首板上电判据")]
+        for reg in physics["regulators"]:
+            if reg["ic"] in sh_des_set:
+                card2_items.append(
+                    ("P", f"• 稳压闭环验算：{reg['ic']} 分压 {reg['r_top']} / {reg['r_bot']} -> 实算 Vout={reg['computed_vout_v']}V (轨 {reg['output_rail']})。")
+                )
+        for dv in physics["adc_dividers"]:
+            card2_items.append(
+                ("P", f"• 模拟采样分压：{dv['source_rail']}({dv['vin_v']}V) 经 {dv['r_top']}/{dv['r_bot']} -> {dv['v_sense_v']}V (<=3.3V 安全裕量内)。")
+            )
+        for xt in physics["crystals"]:
+            if xt["crystal"] in sh_des_set:
+                if xt.get("kind") == "active_cmos_xo":
+                    card2_items.append(("P", f"• 有源晶振 {xt['crystal']} ({xt['freq']})：CMOS 方波直驱，严禁外挂无源负载电容。"))
+                else:
+                    card2_items.append(
+                        ("P", f"• 无源晶振 {xt['crystal']} ({xt['freq']})：配 {xt['caps']} -> CL_eff={xt['computed_cl_pf']}pF, 5x起振跨导需求={xt.get('gm_5x_req_mav')}mA/V。")
+                    )
+        card2_items.append(("B", "• [烧板与失效警示] 严禁将片内自生 LDO 脚(VCAP/VDDCR/DVDD)外接 3.3V；24V 续流管禁用 40V SS34(防 53.3V TVS 残压抢先击穿)！"))
+        card2_items.append(("B", "• [首板上电测量] 先断开负载限流上电，用万用表与示波器核验各轨直流电压纹波 <50mVpp、复位脚高电平稳定后再烧录固件。"))
+
+        c1_rect, c1_texts, _ = build_textbook_card_primitives(
+            x0=col_x0,
+            y_top=right_y_top,
+            width=col_w,
+            title="模块一 · 逐颗核心器件与实测网表连接",
+            items=card1_items,
+            border_color="#0055AA",
+            title_color="#003388",
+        )
+        c2_rect, c2_texts, _ = build_textbook_card_primitives(
+            x0=col_x0 + col_w + col_gap,
+            y_top=right_y_top,
+            width=col_w,
+            title="模块二 · 闭环物理核算与首板上电判据",
+            items=card2_items,
+            border_color="#1B6E32",
+            title_color="#1B6E32",
+        )
+        equalize_card_row([c1_rect, c2_rect])
+
+        # Ensure cards sit above the relocated bottom-right title block (`y1 >= 225`)
+        min_card_y1 = min(c1_rect["y1"], c2_rect["y1"])
+        if min_card_y1 < 225.0:
+            grow_h = _snap5(235.0 - min_card_y1)
+            exp_h += grow_h
+            for r_shift in (banner_rect, c1_rect, c2_rect):
+                r_shift["y1"] += grow_h
+                r_shift["y2"] += grow_h
+            for t_shift in (*banner_texts, *c1_texts, *c2_texts):
+                t_shift["y"] = round(t_shift["y"] + grow_h, 1)
+            obstacles[-1] = (exp_w - 730.0, 0.0, exp_w, 210.0, "title_block")
+
+        new_rects = [banner_rect, c1_rect, c2_rect]
+        new_texts = [*banner_texts, *c1_texts, *c2_texts]
+        collisions = verify_zero_card_collisions(new_rects, new_texts, obstacles, (0.0, 0.0, exp_w, exp_h))
+        if collisions:
+            raise RuntimeError(f"Zero-collision annotation gate blocked sheet '{sh.title}': {collisions[:3]}")
+
+        patches[sh.uuid] = {
+            "frame_comp_id": sh.frame_comp_id,
+            "clear_offsheet_from_x": orig_w + 15.0,
+            "upgrade_bento_dashed": True,
+            "sheet_resize": {
+                "width": int(exp_w),
+                "height": int(exp_h),
+                "size": target_size,
+                "page_no": str(idx),
+                "page_count": str(total_pages),
+            },
+            "add_rects": new_rects,
+            "add_texts": new_texts,
+        }
+        sheet_summaries.append(
+            {
+                "sheet": sh.title,
+                "expanded_size": f"{target_size} ({int(exp_w)}x{int(exp_h)})",
+                "cards_added": len(new_rects),
+                "text_lines_added": len(new_texts),
+                "collisions": 0,
+            }
+        )
+
+        # Companion Obsidian chapter for this sheet
+        ch_no = f"{idx + 1:02d}"
+        safe_title = re.sub(r'[\\/:*?"<>|\s]+', "_", sh.title).strip("_")
+        md_lines = [
+            f"# {ch_no}、{sh.title}逐颗器件精讲",
+            "",
+            f"本页共 **{len(sh_parts)}** 颗器件，已与标注分支第 `{idx}` 页 L 型走廊四色精讲卡同源核对。",
+            "",
+            "## 一、核心器件网表真值与功能拆解",
+            "",
+        ]
+        for kp in key_parts:
+            en_c = enet_by_des.get(kp.designator) or {}
+            pmap = en_c.get("pinInfoMap") or {}
+            pin_desc = ", ".join(f"`Pin{k}({v.get('name', k)}) -> {v.get('net') or 'NC'}`" for k, v in sorted(pmap.items()))
+            md_lines.append(f"- **`{kp.designator}` (`{kp.value or kp.mpn}`{', `' + kp.lcsc + '`' if kp.lcsc else ''})**：引脚连接 {pin_desc}。")
+        if sh_b_100nf:
+            md_lines.extend(["", "## 二、本页 B 类常规去耦 100nF 汇总", "", f"- 汇总位号：{', '.join(f'`{d}`' for d in sh_b_100nf)}。"])
+        md_lines.extend(
+            [
+                "",
+                "## 三、首板上电测试判据与 AI 复核附录",
+                "",
+                "1. 上电前万用表二极管档测本页主电源轨对 `GND` 无短路（阻抗通常 `> 200 Ω`）；",
+                "2. 限流上电后核对本页稳压/分压/时钟脚实测波形与上述物理求解真值一致。",
+            ]
+        )
+        md_chapters.append((f"{ch_no}、{safe_title}逐颗精讲.md", "\n".join(md_lines) + "\n"))
+
+    written_dir = _write_schematic_patches(src, patches, out_path=dst)
+
+    # Mandatory electrical zero-mutation assertion (`electrical_changes == 0`)!
+    post_enet = extract_enet_from_project(written_dir)
+    pre_sig = {
+        (v["props"]["Designator"], tuple(sorted((k, p["net"]) for k, p in v["pinInfoMap"].items())))
+        for v in (pre_enet.get("components") or {}).values()
+    }
+    post_sig = {
+        (v["props"]["Designator"], tuple(sorted((k, p["net"]) for k, p in v["pinInfoMap"].items())))
+        for v in (post_enet.get("components") or {}).values()
+    }
+    if pre_sig != post_sig:
+        raise RuntimeError("SECURITY VIOLATION: Annotated schematic branch mutated electrical netlist!")
+
+    written_mds: list[str] = []
+    if obsidian_dir is not None:
+        obs = obsidian_dir.resolve()
+        obs.mkdir(parents=True, exist_ok=True)
+        for fname, content in md_chapters:
+            fp = obs / fname
+            fp.write_text(content, encoding="utf-8")
+            written_mds.append(str(fp))
+
+    return {
+        "ok": True,
+        "annotated_project_path": str(written_dir),
+        "electrical_changes": 0,
+        "sheets_annotated": len(sheet_summaries),
+        "sheets": sheet_summaries,
+        "class_a_100nf_count": len(class_a_100nf),
+        "class_b_100nf_count": len(class_b_100nf),
+        "obsidian_markdown_files": written_mds,
+    }

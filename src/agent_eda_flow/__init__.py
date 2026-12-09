@@ -1,3 +1,3 @@
-"""agent-eda-flow: AI-native EasyEDA Pro `.eprj3`-first schematic, 16-stackup SI/PI solver, pin-rotation SA placer, Steiner/diff PCB router, 6-gate fourth-order & 4-source tapeout sign-off, PinMux-safe MCU pin-swap, visual microscope lens, bidirectional firmware contract & 33-tool MCP."""
+"""agent-eda-flow: AI-native EasyEDA Pro (`.eprj3`/`.epro2`) One-Sentence Full-Stack Hardware Compiler (v1.0.0): NL Prompt -> 5-Table Design Spec -> Multi-Sheet Bento Schematic + Off-Sheet #D60000 Layout Panels + Dual-Branch 4-Color Textbook Annotation -> Gm_crit/Internal-LDO/ESD/SI/PI Physics -> 4-Layer Modular PCB Placement/Keepouts/Routing/Tight-Silk -> 4-Source Gerber/BOM/CPL Tapeout Sign-Off & 44-Tool MCP."""
 
-__version__ = "0.8.0"
+__version__ = "1.0.0"

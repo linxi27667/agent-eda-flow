@@ -75,6 +75,14 @@ class RegionSpec:
     polygon: list[tuple[float, float]]
     prohibit_types: list[str]
     name: str = ""
+    locked: bool = True
+
+
+@dataclass
+class CutoutSlotSpec:
+    polygon: list[tuple[float, float]]
+    name: str = ""
+    locked: bool = True
 
 
 @dataclass
@@ -92,10 +100,12 @@ class PcbPatch:
     clear_existing_tracks: bool = False
     clear_existing_vias: bool = False
     clear_existing_regions: bool = False
+    clear_existing_cutouts: bool = False
     clear_existing_pours: bool = False
     tracks: list[TrackSpec] = field(default_factory=list)
     vias: list[ViaSpec] = field(default_factory=list)
     regions: list[RegionSpec] = field(default_factory=list)
+    cutouts: list[CutoutSlotSpec] = field(default_factory=list)
     pours: list[PourSpec] = field(default_factory=list)
     board_size_mil: tuple[float, float] | None = None
     component_metadata_parents: dict[str, str] = field(default_factory=dict)
@@ -318,6 +328,12 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         if patch.clear_existing_regions and rtype == "REGION" and not is_locked:
             rec_by_id.pop(key, None)
             continue
+        if patch.clear_existing_cutouts and (
+            (rtype == "FILL" and int(body.get("layerId") or 0) == 12)
+            or (rtype == "POLY" and str(body.get("polyType") or "") == "BOARD_CUTOUT")
+        ) and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
         if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:
             rec_by_id.pop(key, None)
             continue
@@ -363,7 +379,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             "width": 1,
             "prohibitType": list(reg.prohibit_types),
             "path": [_polygon_to_v4_path(reg.polygon)],
-            "locked": False,
+            "locked": bool(reg.locked),
             "zIndex": -1,
             "regionType": "PROHIBIT",
         }
@@ -371,6 +387,26 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             rbody["name"] = reg.name
         rec_by_id[rid] = (0, "REGION", rid, rbody)
         filtered_ids.append(rid)
+
+    for cut in patch.cutouts:
+        cid_s = _rand_id()
+        rec_by_id[cid_s] = (
+            0,
+            "FILL",
+            cid_s,
+            {
+                "partitionId": "",
+                "groupId": 0,
+                "netName": "",
+                "layerId": 12,
+                "width": 0.2,
+                "path": [_polygon_to_v4_path(cut.polygon)],
+                "fillMode": "SOLID",
+                "locked": bool(cut.locked),
+                "zIndex": -1,
+            },
+        )
+        filtered_ids.append(cid_s)
 
     for tr in patch.tracks:
         tid = _rand_id()

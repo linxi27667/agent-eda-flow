@@ -926,7 +926,7 @@ def verify_tapeout_package(
         max_y = by2 + 2.0
         span_x = max(5.0, max_x - min_x)
         span_y = max(5.0, max_y - min_y)
-        res = max(grid_res_mm, math.sqrt((span_x * span_y) / 650_000.0))
+        res = max(grid_res_mm, math.sqrt((span_x * span_y) / 1_800_000.0))
         gw = int(math.ceil(span_x / res)) + 2
         gh = int(math.ceil(span_y / res)) + 2
 

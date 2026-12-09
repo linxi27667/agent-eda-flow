@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v0.8.0 (33 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.0.0 (44 tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -23,14 +23,26 @@ from .eprj3_bridge import (
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
+from .intent_compiler import compile_hardware_from_prompt
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_in_eprj3
+from .parts_catalog import resolve_part_by_lcsc_or_id, search_standard_parts
 from .pcb_audit import audit_pcb_file
-from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
+from .pcb_placer import (
+    run_crystal_macro_file,
+    run_keepout_gen_file,
+    run_pcb_place_file,
+    run_pcb_silk_file,
+)
 from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .pin_swap import run_pin_swap_file
 from .review_runner import run_one_shot_review
+from .sch_engine import (
+    annotate_schematic_project,
+    audit_schematic_canvas,
+    synthesize_offsheet_layout_panels,
+)
 from .si_pi_engine import (
     audit_pcb_power_integrity,
     build_stackup_design_profile,
@@ -42,6 +54,12 @@ from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_gen import generate_spice_deck
 from .tapeout_signoff import run_tapeout_mutation_benchmark, run_tapeout_signoff_file
+from .workflow_compiler import (
+    build_staged_coroute_plan,
+    clone_channel_array_file,
+    compile_board_architecture,
+    evaluate_workflow_gates,
+)
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -179,12 +197,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_silk_align",
-        "description": "Offline courtyard-aware zero-overlap Designator silkscreen solver (0 pad/via overlap, upright 0-deg, mirrored Bottom).",
+        "description": "Dual-mode aesthetic Designator silkscreen solver ('on-body-tight': dead-center on IC/relay/connector body + R133/R134 2-mil courtyard bracket hug; 'smt-outside': external courtyard).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
+                "style": {"type": "string", "enum": ["on-body-tight", "smt-outside"]},
             },
             "required": ["project_path"],
         },
@@ -457,7 +476,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "project_path": {"type": "string"},
                 "out_svg": {"type": "string"},
-                "focus_group": {"type": "string", "enum": ["active_ics", "polarized", "connectors", "all"]},
+                "focus_group": {"type": "string", "enum": ["active_ics", "polarized", "connectors", "crystals", "all"]},
                 "refs": {"type": "array", "items": {"type": "string"}},
                 "margin_mil": {"type": "number"},
             },
@@ -475,6 +494,159 @@ TOOLS: list[dict[str, Any]] = [
                 "mcu_des": {"type": "string"},
             },
             "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_plan_init",
+        "description": "Auto-discover functional macro zones, human-seeded golden islands, isomorphic N-channel arrays (e.g. 10x Opto, 6x PMOS, 4x Relay), crossed symmetric RF/relay ports, 2D ASCII floorplan table & starter board-plan.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "stackup_code": {"type": "string"},
+                "out_plan_path": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_clone_channels",
+        "description": "Stamp Master Channel 0's human/expert micro-placement — and optionally its hand-routed artisan copper tracks & vias! — onto 1xN, Nx1, or RxC (2x3) isomorphic channel arrays with automatic net remapping.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "group_id": {"type": "string"},
+                "anchor_seed": {"type": "string"},
+                "rows": {"type": "integer"},
+                "cols": {"type": "integer"},
+                "pitch_x_mil": {"type": "number"},
+                "pitch_y_mil": {"type": "number"},
+                "copy_copper": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_crystal_macro",
+        "description": "Snap passive crystal clusters {C_L1, C_L2, X} to the ST AN2867 Inline Back-to-Back Pi-Sandwich geometry (IC -> inward-signal/outward-GND C_L1/C_L2 -> X), sync full-cluster 3-layer keepouts (preserving solid L2_GND), and route 10 mil 45-deg zero-stub inline L1 tracks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "pcb_title": {"type": "string"},
+                "xtal_refs": {"type": "array", "items": {"type": "string"}},
+                "route_tracks": {"type": "boolean"},
+                "width_mil": {"type": "number"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_keepout_gen",
+        "description": "Synthesize 4-layer ST AN2867 crystal keepouts, TI SLVA477 pad-inset inductor belly keepouts, IEEE 802.3 RJ45 secondary keepouts, and IEC 60664-1 220VAC barriers + segmented 1.6mm physical milled slots while strictly preserving solid L2_GND.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "include_slots": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_route_plan",
+        "description": "Partition all PCB nets into 6 human-AI co-routing waves (50-ohm RF -> Diff/Clk -> 220V/24V Trunks -> Cloned Channel Arrays -> Bus Rivers -> Planes/Dogbones) with stackup-derived impedance widths.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "stackup_code": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_workflow_check",
+        "description": "Full-stack dumb-model-proof state-machine gatekeeper (S0_SPEC .. S8_TAPEOUT): audits live schematic & PCB readiness, blocks out-of-order jumps, and returns the exact next deterministic command.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "spec_path": {"type": "string"},
+                "fab_dir": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_design_from_prompt",
+        "description": "One-sentence full-stack hardware compiler: turns a Chinese/English requirement sentence into a frozen 5-table design-spec.md, multi-sheet Bento .eprj3 schematic + off-sheet #D60000 layout panels, isolated A2 4-color textbook annotated schematic + Obsidian guide, 4-layer routed PCB, 4-source Gerber/BOM/CPL fab bundle, and C11 board_pins.h handoff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "board_name": {"type": "string"},
+                "annotate": {"type": "boolean"},
+                "schematic_only": {"type": "boolean"},
+                "seed": {"type": "integer"},
+            },
+            "required": ["prompt", "out_dir"],
+        },
+    },
+    {
+        "name": "eda_parts_search",
+        "description": "Search or resolve curated EasyEDA Pro SYS_LIB (32-char UUID) & JLCPCB Basic-first standard components with symbol pin-pitch & derating rules.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "category": {"type": "string"},
+                "basic_only": {"type": "boolean"},
+                "resolve": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "eda_sch_audit",
+        "description": "6-gate schematic canvas visual & structural auditor on .eprj3 / .epro2 (>>- OPC vs NetPort, CJK/ASCII text collision, wire-through-label, LEFT_TOP alignment drift, Bento frame zero-overflow, right-side off-sheet #D60000 layout panel).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "strict_opc": {"type": "boolean"},
+                "require_offsheet_panel": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_sch_panel",
+        "description": "Synthesize idempotent right-side off-sheet (x = sheet_w + 60) #000000 SHORT_DASH + #D60000 bold-red PCB layout callout panels bound to each sheet's actual designators.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_sch_annotate",
+        "description": "Clone a production schematic into an isolated A2/A1 4-color textbook annotated schematic branch (electrical_changes == 0, bottom-left origin expansion, zero-collision equal-height cards, A/B 100nF split) and optional Obsidian Markdown chapters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "obsidian_dir": {"type": "string"},
+            },
+            "required": ["project_path", "out_dir"],
         },
     },
 ]
@@ -540,7 +712,11 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return run_pcb_pour_file(Path(args["project_path"]), out_path=op)
     if name == "eda_pcb_silk_align":
         op = Path(args["out_path"]) if args.get("out_path") else None
-        return run_pcb_silk_file(Path(args["project_path"]), out_path=op)
+        return run_pcb_silk_file(
+            Path(args["project_path"]),
+            out_path=op,
+            style=str(args.get("style", "on-body-tight")),
+        )
     if name == "eda_dsn_export":
         docs = load_project_docs(Path(args["project_path"]))
         pcb = parse_pcb_from_docs(docs)
@@ -694,6 +870,87 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         enet = _load_any_netlist(args["project_path"])
         fw_p = Path(args["firmware_path"]) if args.get("firmware_path") else None
         return verify_firmware_pin_contract(enet, fw_p, mcu_des=args.get("mcu_des"))
+    if name == "eda_plan_init":
+        arch = compile_board_architecture(
+            Path(args["project_path"]),
+            stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
+        )
+        if args.get("out_plan_path"):
+            out_p = Path(args["out_plan_path"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(arch["starter_board_plan"], ensure_ascii=False, indent=2), encoding="utf-8")
+            arch["written_board_plan"] = str(out_p)
+        return arch
+    if name == "eda_clone_channels":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return clone_channel_array_file(
+            Path(args["project_path"]),
+            out_path=op,
+            group_id=args.get("group_id"),
+            anchor_seed=args.get("anchor_seed"),
+            rows=int(args["rows"]) if args.get("rows") is not None else None,
+            cols=int(args["cols"]) if args.get("cols") is not None else None,
+            pitch_x_mil=float(args.get("pitch_x_mil", 200.0)),
+            pitch_y_mil=float(args.get("pitch_y_mil", -500.0)),
+            copy_copper=bool(args.get("copy_copper", True)),
+        )
+    if name == "eda_crystal_macro":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_crystal_macro_file(
+            Path(args["project_path"]),
+            out_path=op,
+            pcb_title=args.get("pcb_title"),
+            xtal_refs=list(args["xtal_refs"]) if args.get("xtal_refs") else None,
+            route_tracks=bool(args.get("route_tracks", True)),
+            width_mil=float(args.get("width_mil", 10.0)),
+        )
+    if name == "eda_keepout_gen":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return run_keepout_gen_file(
+            Path(args["project_path"]),
+            out_path=op,
+            include_slots=bool(args.get("include_slots", True)),
+        )
+    if name == "eda_route_plan":
+        return build_staged_coroute_plan(
+            Path(args["project_path"]),
+            stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
+        )
+    if name == "eda_workflow_check":
+        return evaluate_workflow_gates(
+            Path(args["project_path"]),
+            spec_path=Path(args["spec_path"]) if args.get("spec_path") else None,
+            fab_dir=Path(args["fab_dir"]) if args.get("fab_dir") else None,
+        )
+    if name == "eda_design_from_prompt":
+        return compile_hardware_from_prompt(
+            str(args["prompt"]),
+            Path(args["out_dir"]),
+            board_name=args.get("board_name"),
+            annotate=bool(args.get("annotate", True)),
+            schematic_only=bool(args.get("schematic_only", False)),
+            seed=int(args.get("seed", 42)),
+        )
+    if name == "eda_parts_search":
+        if args.get("resolve"):
+            return resolve_part_by_lcsc_or_id(str(args["resolve"]))
+        return search_standard_parts(
+            str(args.get("query", "")),
+            category=args.get("category"),
+            basic_only=bool(args.get("basic_only", False)),
+        )
+    if name == "eda_sch_audit":
+        return audit_schematic_canvas(
+            Path(args["project_path"]),
+            strict_opc=bool(args.get("strict_opc", False)),
+            require_offsheet_panel=bool(args.get("require_offsheet_panel", False)),
+        )
+    if name == "eda_sch_panel":
+        op = Path(args["out_path"]) if args.get("out_path") else None
+        return synthesize_offsheet_layout_panels(Path(args["project_path"]), out_path=op)
+    if name == "eda_sch_annotate":
+        obs_d = Path(args["obsidian_dir"]) if args.get("obsidian_dir") else None
+        return annotate_schematic_project(Path(args["project_path"]), Path(args["out_dir"]), obsidian_dir=obs_d)
     raise ValueError(f"Unknown MCP tool: {name}")
 
 

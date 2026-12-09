@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v0.8.0 (30 subcommands, `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.0.0 (41 subcommands, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -25,15 +25,27 @@ from .eprj3_bridge import (
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
+from .intent_compiler import compile_hardware_from_prompt
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_from_file
 from .mcp_server import run_mcp_stdio
+from .parts_catalog import resolve_part_by_lcsc_or_id, search_standard_parts
 from .pcb_audit import audit_pcb_file
-from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
+from .pcb_placer import (
+    run_crystal_macro_file,
+    run_keepout_gen_file,
+    run_pcb_place_file,
+    run_pcb_silk_file,
+)
 from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .pin_swap import run_pin_swap_file
 from .review_runner import run_one_shot_review
+from .sch_engine import (
+    annotate_schematic_project,
+    audit_schematic_canvas,
+    synthesize_offsheet_layout_panels,
+)
 from .si_pi_engine import (
     JLCPCB_STACKUPS,
     audit_pcb_power_integrity,
@@ -49,6 +61,12 @@ from .tapeout_signoff import (
     export_golden_fab_bundle,
     run_tapeout_mutation_benchmark,
     run_tapeout_signoff_file,
+)
+from .workflow_compiler import (
+    build_staged_coroute_plan,
+    clone_channel_array_file,
+    compile_board_architecture,
+    evaluate_workflow_gates,
 )
 
 
@@ -140,9 +158,10 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--out", default=None, help="Optional output file path")
     p_pr.add_argument("--json", action="store_true")
 
-    p_slk = sub.add_parser("pcb-silk", help="Offline courtyard-aware zero-overlap Designator silkscreen solver (0 pad/via collision, mirrored Bottom)")
+    p_slk = sub.add_parser("pcb-silk", help="Dual-mode Designator silkscreen solver (on-body-tight: IC body center + R133/R134 2-mil bracket hug; smt-outside: external courtyard)")
     p_slk.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_slk.add_argument("--out", default=None, help="Optional output file path")
+    p_slk.add_argument("--style", choices=["on-body-tight", "smt-outside"], default="on-body-tight", help="Silkscreen aesthetic mode (default: on-body-tight)")
     p_slk.add_argument("--json", action="store_true")
 
     p_dsn = sub.add_parser("dsn-export", help="Export .eprj3 / .epro2 PCB to Specctra .dsn (4-layer outer-only lock + net-class rules)")
@@ -290,12 +309,96 @@ def main(argv: list[str] | None = None) -> int:
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
     p_ln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
     p_ln.add_argument("--out", required=True, help="Output contact-sheet SVG file path")
-    p_ln.add_argument("--focus-group", choices=["active_ics", "polarized", "connectors", "all"], default="active_ics")
+    p_ln.add_argument("--focus-group", choices=["active_ics", "polarized", "connectors", "crystals", "all"], default="active_ics")
     p_ln.add_argument("--refs", default=None, help="Optional comma-separated designators (e.g. U1,D1,C1)")
     p_ln.add_argument("--margin", type=float, default=95.0, help="Viewport margin around each component in mil (default 95)")
     p_ln.add_argument("--pcb-title", default=None)
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (33 tools)")
+    # --- v0.9.0 Cross-Tier Human-Seeded & Dumb-Model-Proof Workflow Subcommands ---
+    p_pi0 = sub.add_parser("plan-init", help="Auto-discover functional zones, human golden seeds, isomorphic N-channel arrays, symmetric port swaps, 2D ASCII floorplan & starter board-plan")
+    p_pi0.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_pi0.add_argument("--pcb-title", default=None, help="Optional PCB document title in multi-PCB archives (e.g. PCB2)")
+    p_pi0.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628")
+    p_pi0.add_argument("--out-plan", default=None, help="Optional path to write starter board-plan.json")
+    p_pi0.add_argument("--json", action="store_true")
+
+    p_cln = sub.add_parser("clone-channels", help="Stamp Master Channel 0 human/expert placement (and optional routed copper tracks & vias!) onto 1xN / Nx1 / RxC arrays")
+    p_cln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_cln.add_argument("--out", default=None, help="Optional output path")
+    p_cln.add_argument("--pcb-title", default=None)
+    p_cln.add_argument("--group-id", default=None, help="Target isomorphic group_id from `plan-init`")
+    p_cln.add_argument("--anchor-seed", default=None, help="Master channel anchor ref (e.g. U6, Q1, RLY1)")
+    p_cln.add_argument("--rows", type=int, default=None)
+    p_cln.add_argument("--cols", type=int, default=None)
+    p_cln.add_argument("--pitch-x", type=float, default=200.0, help="Column pitch in mil (default: 200)")
+    p_cln.add_argument("--pitch-y", type=float, default=-500.0, help="Row pitch in mil (default: -500)")
+    p_cln.add_argument("--no-copy-copper", action="store_true", help="Clone component placement only without copying master copper tracks/vias")
+    p_cln.add_argument("--json", action="store_true")
+
+    p_xm = sub.add_parser("crystal-macro", help="Snap passive crystals {C_L1, C_L2, X} to ST AN2867 inline back-to-back Pi-sandwich (IC -> outward-GND C_L -> X), sync full-cluster 3-layer keepouts, and route 10 mil 45-deg zero-stub L1 tracks")
+    p_xm.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_xm.add_argument("--out", default=None, help="Optional output path")
+    p_xm.add_argument("--pcb-title", default=None)
+    p_xm.add_argument("--xtal", default=None, help="Comma-separated crystal designators to rebuild (default: all unrouted passive crystals)")
+    p_xm.add_argument("--width", type=float, default=10.0, help="Inline L1 crystal trace width in mil (default: 10.0)")
+    p_xm.add_argument("--no-route", action="store_true", help="Place & sync keepouts without pre-routing L1 inline tracks")
+    p_xm.add_argument("--json", action="store_true")
+
+    p_kg = sub.add_parser("keepout-gen", help="Synthesize 4-layer ST AN2867 / TI SLVA477 / RJ45 / 220VAC keepout regions + segmented 1.6mm milled slots (preserving solid L2_GND!)")
+    p_kg.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_kg.add_argument("--out", default=None, help="Optional output path")
+    p_kg.add_argument("--pcb-title", default=None)
+    p_kg.add_argument("--no-slots", action="store_true", help="Skip physical layer-12 milled air-isolation slots")
+    p_kg.add_argument("--json", action="store_true")
+
+    p_rp = sub.add_parser("route-plan", help="Decompose PCB nets into 6 human-AI co-routing waves (50-ohm RF -> Diff/Clk -> 220V/24V Trunks -> Cloned Arrays -> Bus Rivers -> Planes/Dogbones)")
+    p_rp.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_rp.add_argument("--pcb-title", default=None)
+    p_rp.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628")
+    p_rp.add_argument("--json", action="store_true")
+
+    p_wf = sub.add_parser("workflow-check", help="Full-stack dumb-model-proof workflow gatekeeper: reports stage status and exact next deterministic command")
+    p_wf.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_wf.add_argument("--pcb-title", default=None)
+    p_wf.add_argument("--spec", default=None, help="Optional path to design-spec.md")
+    p_wf.add_argument("--fab-dir", default=None, help="Optional Gerber/BOM/CPL manufacturing directory")
+    p_wf.add_argument("--json", action="store_true")
+
+    # --- v1.0.0 One-Sentence Full-Stack Hardware Compiler & Schematic Synthesis/Annotation ---
+    p_dsg = sub.add_parser("design", help="One-sentence full-stack hardware compiler (NL prompt -> 5-table spec -> Bento SCH + #D60000 panel + 4-color annotated SCH -> 4L PCB -> Gerber/BOM/CPL/C11)")
+    p_dsg.add_argument("--prompt", required=True, help="Natural-language hardware requirement sentence (Chinese or English)")
+    p_dsg.add_argument("--out-dir", required=True, help="Output workspace directory for generated schematic, PCB, fab & handoff deliverables")
+    p_dsg.add_argument("--board-name", default=None, help="Optional short board slug (e.g. stm32_plc_ctrl)")
+    p_dsg.add_argument("--no-annotate", action="store_true", help="Skip generating the isolated A2 4-color textbook annotated schematic branch")
+    p_dsg.add_argument("--schematic-only", action="store_true", help="Synthesize frozen spec + schematic + physics/BOM/handoff without running 4-layer PCB routing")
+    p_dsg.add_argument("--seed", type=int, default=42)
+    p_dsg.add_argument("--json", action="store_true")
+
+    p_pts = sub.add_parser("parts", help="Search or resolve curated EasyEDA Pro SYS_LIB & JLCPCB Basic-first standard hardware components")
+    p_pts.add_argument("--query", default="", help="Keyword, value, MPN, or LCSC C-code substring")
+    p_pts.add_argument("--category", default=None, help="Filter by category (resistor/capacitor/crystal/oscillator/diode/protection/power_ic/mcu)")
+    p_pts.add_argument("--basic-only", action="store_true", help="Only return JLCPCB Basic Library parts (zero feeder swap fee)")
+    p_pts.add_argument("--resolve", default=None, help="Exact part catalog id or LCSC C-number to resolve")
+    p_pts.add_argument("--json", action="store_true")
+
+    p_saud = sub.add_parser("sch-audit", help="6-gate schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, LEFT_TOP align, Bento overflow, off-sheet #D60000 panel)")
+    p_saud.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_saud.add_argument("--strict-opc", action="store_true", help="Fail if pentagon NetPorts are used instead of >>- Off-Page-Connectors")
+    p_saud.add_argument("--require-panel", action="store_true", help="Fail if right-side off-sheet #D60000 PCB layout callout panel is missing")
+    p_saud.add_argument("--json", action="store_true")
+
+    p_spnl = sub.add_parser("sch-panel", help="Synthesize right-side off-sheet (x = sheet_w + 60) #000000 dashed + #D60000 bold-red PCB layout guidance panels")
+    p_spnl.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_spnl.add_argument("--out", default=None, help="Optional output path (in-place if omitted)")
+    p_spnl.add_argument("--json", action="store_true")
+
+    p_sann = sub.add_parser("sch-annotate", help="Clone production project into an isolated A2/A1 4-color textbook annotated schematic branch (electrical_changes == 0) + Obsidian Markdown guide")
+    p_sann.add_argument("--path", required=True, help="Source production .eprj3 folder or .epro2 archive")
+    p_sann.add_argument("--out-dir", required=True, help="Isolated output directory/archive for the annotated teaching branch")
+    p_sann.add_argument("--obsidian-dir", default=None, help="Optional output directory for companion numbered Obsidian hardware walkthrough .md chapters")
+    p_sann.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (44 tools)")
 
     args = parser.parse_args(argv)
 
@@ -390,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pcb-silk":
         op = Path(args.out) if args.out else None
-        sk_res = run_pcb_silk_file(Path(args.path), out_path=op)
+        sk_res = run_pcb_silk_file(Path(args.path), out_path=op, style=args.style)
         print(json.dumps(sk_res, ensure_ascii=False, indent=2))
         return 0
 
@@ -638,6 +741,109 @@ def main(argv: list[str] | None = None) -> int:
             margin_mil=args.margin,
         )
         print(json.dumps(ln_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "plan-init":
+        arch = compile_board_architecture(Path(args.path), stackup_code=args.stackup, pcb_title=args.pcb_title)
+        if args.out_plan:
+            out_p = Path(args.out_plan)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(arch["starter_board_plan"], ensure_ascii=False, indent=2), encoding="utf-8")
+            arch["written_board_plan"] = str(out_p)
+        print(json.dumps(arch, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "clone-channels":
+        op = Path(args.out) if args.out else None
+        cl_res = clone_channel_array_file(
+            Path(args.path),
+            out_path=op,
+            pcb_title=args.pcb_title,
+            group_id=args.group_id,
+            anchor_seed=args.anchor_seed,
+            rows=args.rows,
+            cols=args.cols,
+            pitch_x_mil=args.pitch_x,
+            pitch_y_mil=args.pitch_y,
+            copy_copper=(not args.no_copy_copper),
+        )
+        print(json.dumps(cl_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "crystal-macro":
+        op = Path(args.out) if args.out else None
+        xrefs = [r.strip() for r in args.xtal.split(",") if r.strip()] if args.xtal else None
+        xm_res = run_crystal_macro_file(
+            Path(args.path),
+            out_path=op,
+            pcb_title=args.pcb_title,
+            xtal_refs=xrefs,
+            route_tracks=(not args.no_route),
+            width_mil=args.width,
+        )
+        print(json.dumps(xm_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "keepout-gen":
+        op = Path(args.out) if args.out else None
+        kg_res = run_keepout_gen_file(Path(args.path), out_path=op, pcb_title=args.pcb_title, include_slots=(not args.no_slots))
+        print(json.dumps(kg_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "route-plan":
+        rp_res = build_staged_coroute_plan(Path(args.path), stackup_code=args.stackup, pcb_title=args.pcb_title)
+        print(json.dumps(rp_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "workflow-check":
+        wf_res = evaluate_workflow_gates(
+            Path(args.path),
+            pcb_title=args.pcb_title,
+            spec_path=Path(args.spec) if args.spec else None,
+            fab_dir=Path(args.fab_dir) if args.fab_dir else None,
+        )
+        print(json.dumps(wf_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "design":
+        dsg_res = compile_hardware_from_prompt(
+            args.prompt,
+            Path(args.out_dir),
+            board_name=args.board_name,
+            annotate=(not args.no_annotate),
+            schematic_only=args.schematic_only,
+            seed=args.seed,
+        )
+        print(json.dumps(dsg_res, ensure_ascii=False, indent=2))
+        return 0 if dsg_res.get("ok") else 1
+
+    if args.cmd == "parts":
+        if args.resolve:
+            pt_res: Any = resolve_part_by_lcsc_or_id(args.resolve)
+        else:
+            pt_res = search_standard_parts(args.query, category=args.category, basic_only=args.basic_only)
+        print(json.dumps(pt_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "sch-audit":
+        sa_res = audit_schematic_canvas(
+            Path(args.path),
+            strict_opc=args.strict_opc,
+            require_offsheet_panel=args.require_panel,
+        )
+        print(json.dumps(sa_res, ensure_ascii=False, indent=2))
+        return 0 if sa_res["passed"] else 2
+
+    if args.cmd == "sch-panel":
+        op = Path(args.out) if args.out else None
+        sp_res = synthesize_offsheet_layout_panels(Path(args.path), out_path=op)
+        print(json.dumps(sp_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "sch-annotate":
+        obs_d = Path(args.obsidian_dir) if args.obsidian_dir else None
+        an_res = annotate_schematic_project(Path(args.path), Path(args.out_dir), obsidian_dir=obs_d)
+        print(json.dumps(an_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "mcp":

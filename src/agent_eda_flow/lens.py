@@ -27,6 +27,7 @@ POLARIZED_REF_RE = re.compile(r"^(D|LED|TVS|ZD|U|Q)\d+", re.IGNORECASE)
 POLARIZED_PART_RE = re.compile(r"(TAJ|TANT|ELEC|ALUM|LED|SS\d+|SMBJ|SMAJ|1N\d+|SOD|SMA|SMB)", re.IGNORECASE)
 ACTIVE_IC_REF_RE = re.compile(r"^(U|Q|MOD|IC)\d*", re.IGNORECASE)
 CONNECTOR_REF_RE = re.compile(r"^(J|CN|USB|RJ|SIM|CON|P)\d+", re.IGNORECASE)
+CRYSTAL_REF_RE = re.compile(r"^(X|Y)\d+", re.IGNORECASE)
 IGNORED_REF_RE = re.compile(r"^(TP|MARK|MH|FID|LOGO)\d*$", re.IGNORECASE)
 
 
@@ -59,6 +60,8 @@ def select_lens_components(
         ]
     elif grp == "connectors":
         matched = [c for c in candidates if CONNECTOR_REF_RE.match(c.designator)]
+    elif grp == "crystals":
+        matched = [c for c in candidates if CRYSTAL_REF_RE.match(c.designator)]
     else:
         matched = candidates
 
@@ -107,9 +110,10 @@ def render_contact_sheet_svg(
         ty0 = header_h + pad_outer + r_idx * (tile_h + gap)
         mirrored = comp.layer_id == 2
 
+        eff_margin = max(margin_mil, 175.0) if (focus_group or "").strip().lower() == "crystals" else margin_mil
         cx1, cy1, cx2, cy2 = comp.bbox
-        vx1, vy1 = cx1 - margin_mil, cy1 - margin_mil
-        vx2, vy2 = cx2 + margin_mil, cy2 + margin_mil
+        vx1, vy1 = cx1 - eff_margin, cy1 - eff_margin
+        vx2, vy2 = cx2 + eff_margin, cy2 + eff_margin
         vw = max(120.0, vx2 - vx1)
         vh = max(100.0, vy2 - vy1)
 
@@ -171,6 +175,53 @@ def render_contact_sheet_svg(
             gy_start += grid_step
 
         comp_nets = {p.net for p in comp.pads if p.net}
+
+        # 1b. Purple keepout REGION boxes & cyan physical milled slots in viewport
+        for reg in pcb.regions:
+            rx0, ry0, rx1, ry1 = reg.bbox
+            if rx1 < vx1 or rx0 > vx2 or ry1 < vy1 or ry0 > vy2:
+                continue
+            rl_x = min(map_x(rx0), map_x(rx1))
+            rt_y = min(map_y(ry0), map_y(ry1))
+            svg.append(
+                f'<rect x="{rl_x:.1f}" y="{rt_y:.1f}" width="{(rx1 - rx0) * scale:.1f}" height="{(ry1 - ry0) * scale:.1f}" '
+                f'fill="#966EEB" fill-opacity="0.08" stroke="#A78BFA" stroke-width="1.2" stroke-dasharray="4,2"/>'
+            )
+        for ct in pcb.cutouts:
+            sx0, sy0, sx1, sy1 = ct
+            if sx1 < vx1 or sx0 > vx2 or sy1 < vy1 or sy0 > vy2:
+                continue
+            sl_x = min(map_x(sx0), map_x(sx1))
+            st_y = min(map_y(sy0), map_y(sy1))
+            svg.append(
+                f'<rect x="{sl_x:.1f}" y="{st_y:.1f}" width="{(sx1 - sx0) * scale:.1f}" height="{(sy1 - sy0) * scale:.1f}" '
+                f'fill="#06B6D4" fill-opacity="0.22" stroke="#22D3EE" stroke-width="1.5"/>'
+            )
+
+        # 1c. Neighbor component courtyards & pads in viewport (critical for crystal C_L1/C_L2 sandwich context!)
+        for ncomp in pcb.components.values():
+            if ncomp.designator == comp.designator or ncomp.layer_id != comp.layer_id:
+                continue
+            nb0, nb1, nb2, nb3 = ncomp.bbox
+            if nb2 < vx1 or nb0 > vx2 or nb3 < vy1 or nb1 > vy2:
+                continue
+            n_left = min(map_x(nb0), map_x(nb2))
+            n_top = min(map_y(nb1), map_y(nb3))
+            svg.append(
+                f'<rect x="{n_left:.1f}" y="{n_top:.1f}" width="{(nb2 - nb0) * scale:.1f}" height="{(nb3 - nb1) * scale:.1f}" '
+                f'fill="none" stroke="#CA8A04" stroke-width="0.9" stroke-opacity="0.7"/>'
+            )
+            for npad in ncomp.pads:
+                if npad.x < vx1 - 20 or npad.x > vx2 + 20 or npad.y < vy1 - 20 or npad.y > vy2 + 20:
+                    continue
+                npw, nph = max(2.5, npad.width * scale), max(2.5, npad.height * scale)
+                npx, npy = map_x(npad.x), map_y(npad.y)
+                shared = npad.net in comp_nets
+                nfill = "#DC2626" if shared else "#64748B"
+                svg.append(
+                    f'<rect x="{npx - npw / 2:.1f}" y="{npy - nph / 2:.1f}" width="{npw:.1f}" height="{nph:.1f}" '
+                    f'fill="{nfill}" fill-opacity="{0.82 if shared else 0.45}"/>'
+                )
 
         # 2. Local copper traces in viewport
         for tr in pcb.tracks:

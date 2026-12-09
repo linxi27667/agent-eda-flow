@@ -1,11 +1,11 @@
 ---
 name: agent-eda-flow
-description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源全栈硬件工程与四层板 EMC 自动化技能 (v0.8.0, 30 CLI / 33 MCP + 13 篇实战手册): 覆盖从零推导芯片外围与五表设计冻结、13 个国标 EMC 电路积木块、16 套嘉立创真实叠层阻抗与 IPC-2152 压降求解、引脚四向旋转 SA 自动布局与 PinMux 安全零交叉换脚、Steiner 45° A* / Freerouting 双引擎布线、六重量产签核（含跨分割回流 Gate S6）、制造包（Gerber+Drill+BOM+CPL）四源物理反向签核、局部视觉显微接触表与单页签核工作台、立创 SMT 基础库省费与下单 CSV、SPICE 仿真、高危改版 ECO Diff 与双向 C11 固件引脚契约。"
+description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源一句话全栈硬件编译与四层板 EMC 投板签核技能 (v1.0.0, 41 CLI / 44 MCP + 14 篇实战手册): 支持自然语言一句话端到端生成五表冻结规范、多页黑色虚线棋盘原理图、右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教材精讲版原理图与同源 Obsidian 硬件精讲文档、20 个国标 EMC 工业与物联网电路积木块、标准立创基础库器件检索、高频晶振 Gm 起振跨导与片内微型 LDO 容性负载物理防呆、17 套嘉立创叠层阻抗与 IPC-2152 压降求解、同构多通道布局/铜皮矩阵克隆、ST AN2867 晶振直穿夹心宏、四层禁布区与 220VAC 物理铣槽、双模美学丝印、制造包四源物理反向签核及 C11 固件引脚契约。"
 ---
 
-# `agent-eda-flow` — 全栈硬件工程、四层板 EMC 布局布线与物理投板签核技能（`v0.8.0`）
+# `agent-eda-flow` — 一句话全栈硬件编译、双分支原理图精讲与四层板 EMC 投板签核技能（`v1.0.0`）
 
-本技能将 **`agent-eda` 确定性离线引擎（30 CLI 子命令 / 33 stdio MCP 工具，`<0.5s` 直读写 V4 `.eprj3` 与 `.epro2` 零 WebSocket 超时）** 与 **13 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，同时支持 **AI 智能体自主成板（`auto-layout` `100/100` DRC）**、**人类工程师在环审板修图（`review --html` 单页工作台 + `lens` 显微接触表）** 与 **发厂前制造包四源物理反向签核（`tapeout-signoff`）**。
+本技能将 **`agent-eda` 确定性离线全栈编译与防呆门禁引擎（41 CLI 子命令 / 44 stdio MCP 工具，`<0.5s` 直读写 V4 `.eprj3` 与 `.epro2` 零 WebSocket 超时）** 与 **14 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，打通 **「自然语言一句话需求 -> 五表设计冻结 -> 多页棋盘原理图 + 图外红字布局面板 + 双分支四色精讲版 -> 反向物理/晶振 $g_{m,\text{crit}}$/片内 LDO/BOM 省费 -> 四层模块化 PCB 布局/禁布区/布线/丝印 -> 四源 Gerber 反向签核 + C11 固件交接」** 全链路闭环。
 
 ---
 
@@ -14,8 +14,28 @@ description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源全栈
 ## 一、零猜参数 CLI / MCP 速抄区
 
 ```bash
-# 0. 环境探测（自动发现本机 lceda-pro/easyeda-pro 桌面 CLI、JDK 21+/Freerouting 2.5.0 与 ngspice）
+# 00. 【v1.0.0 旗舰】自然语言一句话端到端全栈硬件编译（直出五表冻结单 + 多页原理图 + 图外红字面板 + A2四色精讲版 + 4层路由PCB + Gerber/BOM/CPL + C11固件头文件）
+uv run agent-eda design \
+  --prompt "设计一块STM32工业控制板：24V防浪涌输入转5V和3.3V，带1路RS485、1路CAN、4路24V光耦输入、2路24V高边电磁阀输出、2路220V继电器输出、24V母线ADC采样与SPI Flash" \
+  --out-dir <OUT_DIR>/my_plc_board
+
+# 00b. 原理图 6 门禁画布审计、一键右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教学标注版 + 标准立创基础库器件检索
+uv run agent-eda sch-audit    --path <EPRJ3_OR_EPRO2> --require-panel
+uv run agent-eda sch-panel    --path <EPRJ3_OR_EPRO2>
+uv run agent-eda sch-annotate --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/annotated_project --obsidian-dir <OUT_DIR>/hardware_guide
+uv run agent-eda parts        --query "18pF" --category capacitor --basic-only
+
+# 0. 环境探测 + 全栈防呆工作流门禁 + 宏观分区/同构多通道自动识别（输出二维 ASCII 布局表与初始 board-plan）
 uv run agent-eda detect
+uv run agent-eda workflow-check --path <EPRJ3_OR_EPRO2>
+uv run agent-eda plan-init --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628 --out-plan <OUT_DIR>/board-plan.json
+
+# 0b. 黄金种子通道矩阵克隆 + ST AN2867 晶振直穿夹心宏（IC -> 内信号外地 C_L -> X 零残桩）+ 四层禁布区/220V物理铣槽 + 双模美学丝印 + 6 波次协同布线
+uv run agent-eda clone-channels --path <EPRJ3_OR_EPRO2> --anchor-seed U6 --rows 1 --cols 10 --pitch-x 200
+uv run agent-eda crystal-macro  --path <EPRJ3_OR_EPRO2>
+uv run agent-eda keepout-gen    --path <EPRJ3_OR_EPRO2>
+uv run agent-eda pcb-silk       --path <EPRJ3_OR_EPRO2> --style on-body-tight
+uv run agent-eda route-plan     --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628
 
 # 1. 一键全自动闭环成板编译器（叠层SI阻抗 -> 引脚旋转SA布局+共线TVS -> Steiner/Freerouting布线+135°差分等长 -> 铺铜 -> 丝印 -> 100/100 DRC）
 uv run agent-eda auto-layout --path <EPRJ3_OR_EPRO2> --out <OUT_DIR> --stackup JLC04161H-7628 --svg <OUT_DIR>/audit.svg --ibom <OUT_DIR>/ibom.html
@@ -77,6 +97,7 @@ uv run agent-eda handoff --project-path <PATH> --out-dir <OUT_DIR>/handoff --pro
 | [`references/sch-04-lcsc-standardization-and-pin-verification.md`](references/sch-04-lcsc-standardization-and-pin-verification.md) | 嘉立创系统库已验证量产标准件立创 `C` 编号速查表、射频 `DNP` / `TP-SMD-D1.0MM` / `Mark-Point-1mm` 零告警设法、`TAJA ±15mil` 与 SOT-223 脚序防贴反死律 |
 | [`references/sch-05-offsheet-pcb-layout-callout-panel.md`](references/sch-05-offsheet-pcb-layout-callout-panel.md) | 在原理图右侧图框外空白区（`x = sheet_w + 60`）绘制 `#000000` 黑虚线框 + `#D60000` 鲜红重点位号级 PCB 布局建议面板规范与幂等写入模板 |
 | [`references/sch-06-easyeda-schematic-and-sync-pitfalls.md`](references/sch-06-easyeda-schematic-and-sync-pitfalls.md) | 原理图重绘、多子块主控四边换脚与 PCB 同步 **13 大真实深坑**：`SYS_LIB` 过滤、跨页符原地 `setState_*` 与「先落跨页符后画短线」规则、`doc reload` 自动存盘真相 |
+| [`references/sch-07-dual-branch-textbook-annotation.md`](references/sch-07-dual-branch-textbook-annotation.md) | **【双分支四色教学标注与同源知识库】** `sch-annotate` 生产分支隔离锁（`electrical_changes == 0`）、左下原点无损扩 `A2/A1` 画幅、L 型走廊四色等高精讲卡零碰撞排版与 `100nF` A/B 分流讲解 |
 
 ### 四层板叠层分区、EMC 布局布线与零 DRC 量产签核系列（`pcb-01` ～ `pcb-06`）
 

@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-33_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-44_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**面向嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零依赖离线硬件工程引擎（`v0.8.0`）：集成 16 套嘉立创真实叠层 SI/PI 求解器、双引擎自动布局布线编译器、10 门禁红圈 DFM + 六重量产签核（RF 零残桩 / 3W 串扰 / 缝合地孔 / 多环丝印 / 跨分割回流 `Gate S6`）、投板制造包（`Gerber + Drill + BOM + CPL`）四源物理反向签核与 24 变异体基准、显微接触表/单页签核工作台、PinMux 安全换脚、双向固件引脚契约与 33 工具 stdio MCP Server。**
+**面向嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的零依赖离线一句话全栈硬件编译与人机协同平台（`v1.0.0`）：集成自然语言一句话原理图→四层 PCB 全栈编译器（`design --prompt`）、20 套已核验工业与物联网标准积木块 + `SYS_LIB` 量产标准件目录（`parts`）、原理图 6 门禁画布审计（`sch-audit`）与右侧图框外 `#D60000` 鲜红布局面板合成（`sch-panel`）、双分支物理隔离 `A2/A1` 四色教材级精讲标注引擎（`sch-annotate`）、高频晶振跨导起振 $g_{m,\text{crit}}$ / 片内微 LDO 容性负载过载反向物理求解器（`physics`）、17 套嘉立创真实叠层 SI/PI 求解器、11 阶弱模型防呆工作流门禁（`workflow-check`）、同构多通道布局/走线铜皮矩阵克隆（`clone-channels`）、ST `AN2867` 晶振对向内信号外地直穿夹心宏（`crystal-macro`）、四层分级禁布区与分段 `1.6mm` `220VAC` 物理铣槽（`keepout-gen`）、器件本体居中 + `R133/R134` 贴框双模美学丝印（`pcb-silk --style on-body-tight`）、投板制造包（`Gerber + Drill + BOM + CPL`）四源物理反向签核与 24 变异体基准、双向固件引脚契约与 44 工具 stdio MCP Server。**
 
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接解析与事务写回嘉立创 V4 `.eprj3` 工程目录与 `.epro2` 归档（`<0.5s` 离线运行，无浏览器 WebSocket 超时），深度融合官方 MIT `easyeda-eprj3-skill@2.2.11` 与 `easyeda-format-skill` V4 Schema，并自动探测联动本机最新版嘉立创 EDA 桌面 CLI（`lceda-pro` / `easyeda-pro`）、`Freerouting 2.5.0` 与 `ngspice`。
 - **兼顾两种真实研发范式**：既支持中小板 **`auto-layout` 一键全自动布局布线并达官方 DRC `100/100` 满分**，也支持复杂四层工业板的 **「人画图 / AI 毫秒级 10 门禁红圈 SVG 体检 + BOM 省费 + SPICE 仿真 + PR 铜皮 Diff + C11 固件交接」** 闭环。
@@ -29,9 +29,14 @@ cd agent-eda-flow
 uv sync --extra dev
 # 或：pip install -e ".[dev]"
 
-# 3. 体检环境与确认 30 子命令 CLI 就绪
+# 3. 体检环境与确认 41 子命令 CLI 就绪
 uv run agent-eda detect
 uv run agent-eda --help
+
+# 4. 一句话从自然语言需求直接编译出多页原理图 + A2/A1 教材标注版 + 四层 PCB + Gerber 签核制造包 + C11 board_pins.h
+uv run agent-eda design \
+  --prompt "设计一块STM32工业控制板：24V防浪涌输入转5V和3.3V，带1路RS485、1路CAN、2路24V光耦隔离输入、1路24V高边PMOS电磁阀输出、1路220V继电器输出、24V母线ADC采样与SPI Flash" \
+  --out-dir out/stm32_plc_v1 --board-name stm32_plc_v1
 ```
 
 ### 一条命令验证全部 4 套官方参赛测试案例 + 24 变异体投板签核基准（约 2 秒完成）
@@ -137,26 +142,31 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 
 ---
 
-## 三、核心架构与 30 CLI / 33 MCP 能力总览
+## 三、核心架构与 41 CLI / 44 MCP 能力总览
 
 | 核心引擎 / 命令 | 解决的硬件工程痛点 |
 | :--- | :--- |
+| **`design --prompt` / `parts`** (`v1.0.0` 新增) | **一句话全栈硬件编译器（`eda_design_from_prompt`）**：一句中文/英文硬件需求自动拆解电源树与外设通道、动态选择 `1A TLV1117LV` 或紧凑 CMOS LDO、生成冻结五表 `design-spec.md`、两遍精确引脚几何构建多页 `#000000` 虚线框 `.eprj3` 原理图与右侧图外 `#D60000` 布局面板、生成双分支 `A2/A1` 教材标注版与 Obsidian 精讲、完成四层 `7628` 自动布局布线铺铜丝印并通过 RS-274X 光绘四源物理签核与 C11 `board_pins.h` 交付；内置 `SYS_LIB` 量产标准件与立创 `Cxxxx` 目录（`eda_parts_catalog`） |
+| **`sch-audit` / `sch-panel` / `sch-annotate`** (`v1.0.0` 新增) | **原理图绘制、图外布局面板与双分支教材标注闭环**：6 门禁 V4 `.esch2` 画布几何审计（零 `NetPort`、零命名导线、零 `#000000` 虚线框溢出、跨页符闭合、标准四脚晶振对角 4×独立 `GND`）+ 右侧图框外 `x = sheet_w + 60` `#D60000` 鲜红位号级 PCB 布局面板合成 + 双分支物理隔离锁 `A2/A1` 四色教材精讲卡片引擎（`electrical_changes == 0`、`100nF` A/B 分流与零碰撞门禁） |
+| **`workflow-check` / `plan-init`** (`v0.9.0`–`v1.0.0`) | 11 阶全栈（原理图→PCB→光绘签核）弱模型防呆状态机门禁（拦截跳步与反向晶振残桩，直出下一条确定性 CLI）+ 图着色同构多通道自动识别、人工黄金种子识别、对称巴伦/干接点交叉检测与二维 ASCII 宏观分区表 |
+| **`clone-channels` / `crystal-macro`** (`v0.9.0` 新增) | 第 0 路黄金种子微布局与**手布工整铜皮/过孔**一键克隆至 `1×N / N×1 / 2×3` 阵列（自动跨网映射）+ ST `AN2867` 晶振对向内信号外地直穿夹心宏（`IC -> C_L1/C_L2 -> X`）与 `10 mil` `45°` `L1` 零残桩走线 |
+| **`keepout-gen` / `route-plan`** (`v0.9.0` 新增) | 四层 `AN2867`（整簇包络）/`SLVA477`（内缩腹底）/`RJ45`/`220VAC` 禁布区 + 分段带加强筋/L 型 `1.60 mm` 物理铣槽（严保实心 `L2_GND`）+ 6 波次人机协同锁定布线流水线 |
 | **`auto-layout`** (`eda_auto_layout`) | 一键闭环编译器：叠层 SI 反演 → 引脚旋转 SA 布局 + 共线 TVS → Steiner/Freerouting 布线 + 135° 差分等长 → 铺铜 → 丝印 → 10 门禁 + 官方 DRC 签核 |
 | **`tapeout-signoff`** (`eda_tapeout_signoff`, `v0.8.0` 新增) | 发厂制造包四源物理反向签核：纯原理图 `.esch2` ↔ PCB `.epcb2` ↔ RS-274X 光绘 `0.05mm` 并查集物理铜岛 + Excellon 重复钻孔 ↔ 装配变体 `.evar`/BOM/UTF-16LE CPL，三态退出码（`PASS=0/FAIL=1/UNMEASURED=2`）与 24 变异体基准（`100%` 召回 / `0` 误报） |
-| **`lens` / `review --html`** (`eda_render_lens`, `v0.8.0` 新增) | 局部视觉显微接触表 SVG（底层器件自动水平镜像 `BOT (MIRRORED)`、`1.0 mm` 比例尺、`+3 mil` 阻焊环与贴片旋转矢量）+ 零 CDN 单页高清晰签核工作台 HTML |
+| **`lens` / `review --html`** (`eda_render_lens`, `v0.8.0`–`v0.9.0`) | 局部视觉显微接触表 SVG（支持 `--focus-group crystals` 晶振整簇+紫色禁布区+青色铣槽切片、底层自动镜像 `BOT (MIRRORED)`、`1.0 mm` 比例尺、`+3 mil` 阻焊环）+ 零 CDN 单页签核工作台 HTML |
 | **`signoff` / `ground-stitch`** (`v0.6.0`–`v0.8.0`) | 六重量产物理签核（50Ω RF 零残桩、3W 平行串扰、嘉立创免费过孔与绿油桥、6 项丝印审计、`0-via` 浮空铺铜、**高速线跨参考面分割槽回流断裂与 IC 去耦回路 `Gate S6`**）+ 一键 `24.2/12.1 mil` 缝合地孔 + L1～L4 四联逐层 SVG |
 | **`pin-swap`** (`v0.7.0`–`v0.8.0`) | PinMux 安全约束的四边零交叉换脚编译器：锁定电源/SWD/晶振/ESP32 Strapping/STM32 特殊脚，强制 `GPIO/ADC/同组 AF` 等价类与 `EXTI_n` 中断线互斥，支持 `--apply-copy` 副本重写并同步 `board_pins.h` |
-| **`impedance` / `pi-audit`** | **16 套嘉立创真实叠层**（`7628/3313/1080/2116` 跨 `0.8~1.6mm` 及 `2oz` 重铜）电磁阻抗求解（对齐 Si9000 `±0.2 mil`）+ `IPC-2152` 实布电源轨载流与直流压降 $\Delta V$ 审计 |
-| **`pcb-place` / `pcb-route` / `pcb-silk`** | 引脚四向旋转解交叉、`接插件→保险丝/TVS→IC` 共线零残桩、220VAC 安规隔离、Prim-Steiner 45° A*、135° 梯形差分等长、多环避让丝印求解与 Specctra `.dsn/.ses`（`Freerouting 2.5.0`） |
+| **`impedance` / `pi-audit`** | **17 套嘉立创真实叠层**（`7628/3313/1080/2116` 跨 `0.8~1.6mm` 及 `2oz` 重铜）电磁阻抗求解（对齐 Si9000 `±0.2 mil`）+ `IPC-2152` 实布电源轨载流与直流压降 $\Delta V$ 审计 |
+| **`pcb-place` / `pcb-route` / `pcb-silk`** | 引脚四向旋转解交叉、`接插件→保险丝/TVS→IC` 共线零残桩、**`on-body-tight` 器件无盘本体居中 + `R133/R134` `2 mil` 贴框基线对齐双模丝印（含 `MARK` 光学环/`TP` 螺帽避让）** 与 Specctra `.dsn/.ses` |
 | **`review` / `audit` / `physics` / `bom-optimize`** | 单次解析 `<1s` 全栈体检：网表防呆、跨 `0Ω/电感/磁珠/保险丝` 四阶轨压传播与电容耐压/Type-C `CC 5.1kΩ` 反向物理验算、嘉立创基础库省 `¥20/种` 优化与一键购物车 CSV（`--cart-csv`） |
 | **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、带高危风险分级与锁定锚点零漂移门禁的 `ECO.md` 改版 Diff、`ngspice`/LTspice `.cir` 切片、**C/`.ioc` 双向固件引脚契约反向校验**（`--verify-firmware`）与 I2C 上拉/地址译码 |
-| **`mcp`**（33 工具 JSON-RPC stdio） | 直接挂载 Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
+| **`mcp`**（39 工具 JSON-RPC stdio） | 直接挂载 Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
 
 ---
 
 ## 四、MCP 接入与多模型同任务卡实测
 
-### 1. 启动 33 工具 stdio MCP Server
+### 1. 启动 39 工具 stdio MCP Server
 
 ```json
 {
@@ -199,6 +209,7 @@ uv run python evals/multi_model_bench.py --vendor DeepSeek --model deepseek-chat
 | **SCH-04** | [嘉立创 LCSC 器件标准化与封装引脚核验手册](skills/agent-eda-flow/references/sch-04-lcsc-standardization-and-pin-verification.md) | 嘉立创系统库量产标准件 `C` 编号速查、射频 `DNP` / `TP-SMD-D1.0MM` / `Mark-Point-1mm` 零告警配方、`TAJA ±15mil` 与 SOT-223 防贴反死律 |
 | **SCH-05** | [原理图右侧图框外虚线框 PCB 布局建议面板规范](skills/agent-eda-flow/references/sch-05-offsheet-pcb-layout-callout-panel.md) | 不改 A4/A3 图框，在 `x = sheet_w + 60` 绘制 `#000000` 黑虚线框 + `#D60000` 鲜红加粗位号级 PCB 布局走线约束面板 |
 | **SCH-06** | [EasyEDA Pro 原理图重绘、四边换脚与同步 13 大避坑实录](skills/agent-eda-flow/references/sch-06-easyeda-schematic-and-sync-pitfalls.md) | `SYS_LIB` 脏库过滤、多子块主控 `sch_PrimitivePin.modify`、跨页符「先落符后画短线」网表绑定铁律、`doc reload` 自动存盘防误回滚 |
+| **SCH-07** | [双分支物理隔离 A2/A1 四色教材级原理图精讲标注规范](skills/agent-eda-flow/references/sch-07-dual-branch-textbook-annotation.md) | 左下原点无损扩 `A2/A1` L 型讲义走廊、`#003388/#0055AA/#1B6E32/#880044` 四色等高卡片、`100nF` A/B 分流、`electrical_changes == 0` 熔断锁与同源知识库导出 |
 
 ### B. 四层板叠层分区、EMC 布局布线与零 DRC 量产签核系列（6 篇）
 

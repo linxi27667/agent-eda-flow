@@ -434,6 +434,12 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                         cutouts.append(points_bbox(pts))
                 else:
                     outline_pts.extend(pts)
+        elif rtype == "FILL":
+            lid = int(body.get("layerId") or 0)
+            if lid == 12:
+                pts = parse_path_points(body.get("path"))
+                if pts:
+                    cutouts.append(points_bbox(pts))
         elif rtype == "COMPONENT":
             comp_raw[rid] = body
         elif rtype == "ATTR":

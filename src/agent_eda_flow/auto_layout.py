@@ -367,6 +367,24 @@ def _route_and_verify(
         stackup_code=stackup_code,
         board_plan=board_plan,
     )
+    if (
+        engine == "builtin"
+        and board_plan is None
+        and grid_mil > 11.0
+        and len(route_res.get("unrouted") or []) > 0
+    ):
+        fine_res = run_pcb_route_file(
+            work_target,
+            out_path=None,
+            engine=engine,
+            grid_mil=10.0,
+            with_fanout_and_pour=True,
+            freerouting_jar=freerouting_jar,
+            stackup_code=stackup_code,
+            board_plan=None,
+        )
+        if len(fine_res.get("unrouted") or []) <= len(route_res.get("unrouted") or []):
+            route_res = fine_res
 
     silk_res = run_pcb_silk_file(work_target, out_path=None)
 

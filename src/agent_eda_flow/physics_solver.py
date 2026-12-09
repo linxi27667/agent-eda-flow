@@ -54,6 +54,34 @@ PROTECTION_MPN_RE = re.compile(
 
 PD_CONTROLLER_MPN_RE = re.compile(r"(FUSB302|CH224|HUSB238|STUSB4500|IP2721|TPS6598)", re.IGNORECASE)
 CAP_RATED_V_RE = re.compile(r"(?:/|\s|\()(\d+(?:\.\d+)?)\s*V\b", re.IGNORECASE)
+ACTIVE_XO_RE = re.compile(r"(SG-8018|SG-8002|OSC-SMD|SIT8\d+|ASE-\d+|ECS-\d+.*OSC)", re.IGNORECASE)
+INTERNAL_LDO_SEED_RE = re.compile(r"(VCAP\d*|VDDCR|PN532_[DS]VDD|VDD_EXT\w*|^USIM\d*_VDD$)", re.IGNORECASE)
+
+KNOWN_CRYSTAL_SPECS: list[tuple[re.Pattern[str], float, float]] = [
+    # (pattern, nominal_cl_pf, max_esr_ohm)
+    (re.compile(r"C70591|X32252712MSB4SI", re.IGNORECASE), 20.0, 50.0),
+    (re.compile(r"C113669|X32252712MOB4SI", re.IGNORECASE), 12.0, 50.0),
+    (re.compile(r"C12674|X32258MSB4SI", re.IGNORECASE), 12.0, 60.0),
+    (re.compile(r"C9002|X322512MSB4SI", re.IGNORECASE), 20.0, 60.0),
+]
+
+
+def parse_crystal_freq_hz(val_str: str, mpn_str: str = "") -> float | None:
+    """Parse crystal/oscillator frequency in Hz from schematic value (`'27.12MHz'`) or MPN (`'X32252712MOB4SI'`)."""
+    combined = f"{val_str} {mpn_str}"
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([kKmM])\s*Hz\b", combined)
+    if m:
+        num = float(m.group(1))
+        return num * (1e6 if m.group(2).upper() == "M" else 1e3)
+    m_mpn_27 = re.search(r"3225(2712|2500|2400|1600|1200)", combined)
+    if m_mpn_27:
+        code = m_mpn_27.group(1)
+        return (27.12e6 if code == "2712" else float(code) / 100.0 * 1e6)
+    if re.search(r"32258M", combined, re.IGNORECASE):
+        return 8.0e6
+    if "32.768" in combined or "32768" in combined:
+        return 32768.0
+    return None
 
 SCALE_FACTORS = {
     "p": 1e-12,
@@ -204,7 +232,9 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                     "nets": (pins_clean[0][2], pins_clean[1][2]),
                 }
         elif u_des.startswith("X"):
-            crystals[des] = {"val_str": val_s or mpn, "pins": pins_clean}
+            lcsc_s = str(props.get("Supplier Part") or "").strip()
+            fp_s = str(props.get("FootprintName") or "").strip()
+            crystals[des] = {"val_str": val_s or mpn, "mpn": mpn, "lcsc": lcsc_s, "footprint": fp_s, "pins": pins_clean}
         elif u_des.startswith("U"):
             ics[des] = {"mpn": mpn or val_s, "pins": pins_clean}
         elif u_des.startswith(("CN", "J", "USB", "RJ", "SIM")) and not u_des.startswith("JP"):
@@ -437,10 +467,35 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
-    # 4. Crystal Load Capacitance Validation
+    # 4. Crystal Load Capacitance, Active XO Disambiguation & ST AN2867 Startup Transconductance (Gm_crit)
     c_stray_pf = 3.0
+    c0_shunt_pf = 2.0
     for x_des, x_info in crystals.items():
+        mpn_x = x_info.get("mpn", "")
+        lcsc_x = x_info.get("lcsc", "")
+        fp_x = x_info.get("footprint", "")
+        combined_id = f"{x_info['val_str']} {mpn_x} {lcsc_x} {fp_x}"
         sig_nets = [n for _pno, _pn, n in x_info["pins"] if n.upper() not in GND_NETS]
+        touches_pwr_rail = any((n in rail_voltages and rail_voltages[n] >= 1.5) for n in sig_nets)
+        is_active_xo = bool(ACTIVE_XO_RE.search(combined_id) or (len(x_info["pins"]) >= 4 and touches_pwr_rail))
+        freq_hz = parse_crystal_freq_hz(x_info["val_str"], mpn_x)
+
+        if is_active_xo:
+            crystal_caps.append(
+                {
+                    "crystal": x_des,
+                    "kind": "active_cmos_xo",
+                    "freq": x_info["val_str"],
+                    "freq_hz": freq_hz,
+                    "caps": [],
+                    "computed_cl_pf": None,
+                    "gm_crit_mav": None,
+                    "gm_5x_req_mav": None,
+                    "status": "ok",
+                }
+            )
+            continue
+
         load_c_pf: list[tuple[str, float]] = []
         for snet in sig_nets:
             for c_des, c_info in shunt_caps_by_net.get(snet, []):
@@ -449,6 +504,21 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
             (c1_d, c1_v), (c2_d, c2_v) = load_c_pf
             cl_eff = (c1_v * c2_v) / (c1_v + c2_v) + c_stray_pf
             status = "ok"
+            spec_match = next(
+                ((nom_cl, max_esr) for pat, nom_cl, max_esr in KNOWN_CRYSTAL_SPECS if pat.search(combined_id)),
+                None,
+            )
+            nom_cl_pf = spec_match[0] if spec_match else None
+            esr_ohm = spec_match[1] if spec_match else (70000.0 if (freq_hz and freq_hz < 100e3) else 50.0)
+
+            gm_crit_mav: float | None = None
+            gm_5x_mav: float | None = None
+            if freq_hz and freq_hz >= 1.0e6:
+                omega = 2.0 * math.pi * freq_hz
+                c_tot_f = (c0_shunt_pf + cl_eff) * 1e-12
+                gm_crit_mav = round(4.0 * esr_ohm * (omega ** 2) * (c_tot_f ** 2) * 1000.0, 3)
+                gm_5x_mav = round(5.0 * gm_crit_mav, 2)
+
             if abs(c1_v - c2_v) > 2.0 or not (6.0 <= cl_eff <= 25.0):
                 status = "warning"
                 findings.append(
@@ -459,15 +529,102 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                         "msg": f"Crystal '{x_des}' load caps {c1_d}={c1_v:.1f}pF, {c2_d}={c2_v:.1f}pF give CL≈{cl_eff:.1f}pF (check symmetry / 8..20pF spec).",
                     }
                 )
+            if nom_cl_pf is not None and abs(cl_eff - nom_cl_pf) > 3.2:
+                status = "warning"
+                findings.append(
+                    {
+                        "severity": "warning",
+                        "category": "CRYSTAL_NOMINAL_CL_MISMATCH",
+                        "item": x_des,
+                        "msg": (
+                            f"Crystal '{x_des}' ({mpn_x or lcsc_x}, nominal CL={nom_cl_pf:.1f}pF) paired with "
+                            f"{c1_d}/{c2_d} produces CL_eff≈{cl_eff:.1f}pF (Δ={cl_eff - nom_cl_pf:+.1f}pF ppm frequency pull)!"
+                        ),
+                    }
+                )
+            if freq_hz and freq_hz >= 20.0e6 and gm_5x_mav is not None and gm_5x_mav > 8.5:
+                status = "warning"
+                findings.append(
+                    {
+                        "severity": "warning",
+                        "category": "CRYSTAL_GM_STARTUP_OVERLOAD",
+                        "item": x_des,
+                        "msg": (
+                            f"High-freq crystal '{x_des}' ({freq_hz / 1e6:.2f}MHz) with {c1_d}={c1_v:.0f}pF/{c2_d}={c2_v:.0f}pF "
+                            f"(CL_eff={cl_eff:.1f}pF) demands 5x startup transconductance {gm_5x_mav:.2f}mA/V (>8.5mA/V safe IC limit); "
+                            "switch to CL=12pF crystal (e.g. C113669) + 2x18pF C0G (C1647) for >=2.2x cold/hot startup margin!"
+                        ),
+                    }
+                )
             crystal_caps.append(
                 {
                     "crystal": x_des,
+                    "kind": "passive_pierce",
                     "freq": x_info["val_str"],
+                    "freq_hz": freq_hz,
+                    "nominal_cl_pf": nom_cl_pf,
                     "caps": [f"{c1_d}={c1_v:.1f}pF", f"{c2_d}={c2_v:.1f}pF"],
                     "computed_cl_pf": round(cl_eff, 2),
+                    "gm_crit_mav": gm_crit_mav,
+                    "gm_5x_req_mav": gm_5x_mav,
                     "status": status,
                 }
             )
+
+    # 4b. Chip-Internal Self-Generated Micro-LDO (DVDD / VCAP / VDDCR) Downstream MLCC Load Audit
+    internal_ldo_loads: list[dict[str, Any]] = []
+    pt_graph: dict[str, set[str]] = {}
+    for na, nb in pass_through_edges:
+        pt_graph.setdefault(na, set()).add(nb)
+        pt_graph.setdefault(nb, set()).add(na)
+
+    visited_ldo_nets: set[str] = set()
+    for net_name in sorted(net_to_parts):
+        if net_name in visited_ldo_nets or not INTERNAL_LDO_SEED_RE.search(net_name):
+            continue
+        if net_name in rail_voltages and infer_rail_voltage(net_name) is not None:
+            continue
+        island: set[str] = {net_name}
+        dq = deque([net_name])
+        while dq:
+            cur = dq.popleft()
+            for nxt in pt_graph.get(cur, ()):
+                if nxt not in island and nxt.upper() not in GND_NETS and infer_rail_voltage(nxt) in (None, 0.0):
+                    island.add(nxt)
+                    dq.append(nxt)
+        visited_ldo_nets.update(island)
+
+        island_caps: list[tuple[str, float]] = []
+        for c_des, c_info in sorted(capacitors.items()):
+            cn1, cn2 = c_info["nets"]
+            if (cn1 in island and cn2.upper() in GND_NETS) or (cn2 in island and cn1.upper() in GND_NETS):
+                island_caps.append((c_des, round(c_info["val"] * 1e6, 4)))
+        total_uf = round(sum(v for _, v in island_caps), 3)
+        max_safe_uf = 12.0
+        ldo_status = "ok"
+        if total_uf > max_safe_uf:
+            ldo_status = "warning"
+            findings.append(
+                {
+                    "severity": "warning",
+                    "category": "INTERNAL_LDO_CAP_OVERLOAD",
+                    "item": net_name,
+                    "msg": (
+                        f"Chip-internal micro-LDO island {sorted(island)} drives {total_uf:.2f}uF total shunt MLCC "
+                        f"({[f'{d}={v:g}uF' for d, v in island_caps]}), exceeding {max_safe_uf:.0f}uF phase-margin limit!"
+                    ),
+                }
+            )
+        internal_ldo_loads.append(
+            {
+                "seed_net": net_name,
+                "coupled_nets": sorted(island),
+                "shunt_caps_uf": [f"{d}={v:g}uF" for d, v in island_caps],
+                "total_cap_uf": total_uf,
+                "max_safe_uf": max_safe_uf,
+                "status": ldo_status,
+            }
+        )
 
     # 5. Connector ESD / Surge Coverage Matrix
     protected_1hop = set(protectors_on_net)
@@ -522,6 +679,7 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
             "adc_dividers_verified": len(adc_dividers),
             "rc_filters_detected": len(rc_filters),
             "crystals_verified": len(crystal_caps),
+            "internal_ldos_audited": len(internal_ldo_loads),
             "connectors_audited": len(connector_audit),
             "error_count": len(errors),
             "warning_count": len(warnings),
@@ -531,6 +689,7 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         "adc_dividers": adc_dividers,
         "rc_filters": rc_filters,
         "crystals": crystal_caps,
+        "internal_ldo_loads": internal_ldo_loads,
         "connector_esd_matrix": connector_audit,
         "findings": findings,
     }

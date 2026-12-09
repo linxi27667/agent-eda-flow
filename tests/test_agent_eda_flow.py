@@ -98,12 +98,12 @@ def test_cleanroom_hygiene_zero_employer_leaks():
 
 
 def test_open_source_skill_playbook_completeness_and_links():
-    """Ensure all 13 playbook manuals exist, have zero wiki-links, and resolve relative links."""
+    """Ensure all 14 playbook manuals exist, have zero wiki-links, and resolve relative links."""
     skill_dir = REPO_ROOT / "skills" / "agent-eda-flow"
     refs_dir = skill_dir / "references"
     assert (skill_dir / "SKILL.md").is_file()
     ref_files = sorted(refs_dir.glob("*.md"))
-    assert len(list(refs_dir.glob("sch-[0-9][0-9]-*.md"))) == 7
+    assert len(list(refs_dir.glob("sch-[0-9][0-9]-*.md"))) == 8
     assert len(list(refs_dir.glob("pcb-[0-9][0-9]-*.md"))) == 6
     assert (refs_dir / "pcb-design-sources.md").is_file()
     assert (refs_dir / "pcb-design-workflow.md").is_file()
@@ -183,9 +183,9 @@ def test_geometry_crystal_and_bento_overflow():
     assert compute_pin_gap_bridges({"1": (100, 220)}, {"1": (100, 215)}) == [[100, 215, 100, 220]]
 
 
-def test_13_industrial_blocks_and_eprj3_fragment_export():
+def test_20_industrial_blocks_and_eprj3_fragment_export():
     blocks = list_blocks()
-    assert len(blocks) == 13
+    assert len(blocks) == 20
     for bmeta in blocks:
         blk = get_block(bmeta["id"])
         assert len(blk["pcb_layout_redlines"]) >= 1
@@ -606,8 +606,8 @@ def test_cli_and_mcp_stdio_roundtrip():
         assert run_mcp_stdio() == 0
     lines = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
     assert len(lines) == 3
-    assert len(lines[1]["result"]["tools"]) == 33
-    assert len(dispatch_tool("eda_blocks_list", {"category": "power"})) == 4
+    assert len(lines[1]["result"]["tools"]) == 44
+    assert len(dispatch_tool("eda_blocks_list", {"category": "power"})) == 6
     imp_mcp = dispatch_tool("eda_calc_impedance", {"stackup_code": "JLC04161H-3313", "mode": "cpwg", "target_ohm": 50.0, "gap_mil": 12.0})
     assert 5.5 <= imp_mcp["solved_width_mil"] <= 7.0
     sp_mcp = dispatch_tool("eda_export_spice", {"project_path": enet_path})

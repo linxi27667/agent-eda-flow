@@ -92,6 +92,34 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
                 errors.append({"gate": "G3_MISSING_FP", "item": des, "msg": f"BOM part '{des}' ({mpn}) missing footprint"})
         else:
             non_bom_count += 1
+            val_raw = str(props.get("Value") or "").strip()
+            if des[0].upper() in {"C", "R", "L"} and val_raw.upper() in {"DNP", "NC", "DNS", "NF"}:
+                warnings.append(
+                    {
+                        "gate": "G6_DNP_ATTRMATCH_RISK",
+                        "item": des,
+                        "msg": (
+                            f"DNP passive '{des}' overwrote Value='{val_raw}'; keep real engineering Value (e.g. '27pF') "
+                            "with Add into BOM=no to prevent EasyEDA ATTRMATCHCODE warnings."
+                        ),
+                    }
+                )
+
+        if add_bom and des.upper().startswith("C") and (
+            "TAJA" in mpn.upper() or "TAJB" in mpn.upper() or lcsc.upper() in {"C7171", "C8032"}
+        ):
+            c_nets = {str(v.get("net") or "").upper() for v in (comp.get("pinInfoMap") or {}).values()}
+            if any("TVDD" in cn or "RF_VDD" in cn for cn in c_nets):
+                warnings.append(
+                    {
+                        "gate": "G5_RF_TANTALUM_ESR",
+                        "item": des,
+                        "msg": (
+                            f"MnO2 Tantalum '{des}' ({mpn}, ESR~3Ω) on RF pulse rail {sorted(c_nets)}; "
+                            "replace with low-ESR 0805 25V X5R MLCC (e.g. 4.7uF C1779) for 13.56MHz transient decoupling."
+                        ),
+                    }
+                )
 
         pin_map = comp.get("pinInfoMap") or {}
         for pno, pinfo in pin_map.items():

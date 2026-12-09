@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "0.8.0"
-description = "面向嘉立创EDA专业版 (.eprj3/.epro2) 的零依赖硬件编译与投板签核平台: 16套叠层SI/PI求解、约束驱动自动布局布线(DRC 100分)、四源Gerber物理反向签核(24变异体100%召回)、跨分割回流与显微接触表、PinMux安全零交叉换脚、双向固件引脚契约、高危ECO分级与33工具MCP (#嘉立创EDA AI生态热身赛)"
+version = "1.0.0"
+description = "面向嘉立创EDA专业版 (.eprj3/.epro2) 的一句话全栈硬件编译与投板签核平台 (v1.0.0): 自然语言一句话生成五表冻结规范+多页棋盘原理图+图外红字PCB布局面板+双分支四色精讲版、高频晶振Gm与片内LDO物理防呆、17套叠层SI/PI求解、同构多通道克隆与AN2867晶振/220VAC铣槽禁布区、四层路由与贴框丝印、四源Gerber反向签核与44工具MCP (#嘉立创EDA AI生态热身赛)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
