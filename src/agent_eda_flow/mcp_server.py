@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.2.0 (50 Agent-native tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.3.0 (50 Agent-native tools, Progress-First & `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from . import __version__
 from .audit import audit_enet_data
 from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
+from .board_plan import load_board_plan
 from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
 from .eda_client_bridge import lcsc_get_pins, lcsc_search_parts, run_client_verification
@@ -68,11 +69,12 @@ from .workflow_compiler import (
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "eda_get_roadmap",
-        "description": "FIRST CALL FOR ANY AGENT: Returns the canonical 6-phase PCB path (Schematic -> Rule Layout -> Rule Route -> Silkscreen -> Final Layout Polish/Pour/Signoff), rule-source mode (KB vs project-only), codebase module map, and enforces the strict ban on EasyEDA native auto-layout/auto-routing.",
+        "description": "FIRST CALL FOR ANY AGENT: Checks existing project progress (`project_path`, optional) to decide 3-way entry (greenfield vs from-existing-schematic vs resume-partial-PCB), returns the canonical 6-phase path, rule-source mode, compact JSON contracts (`sch_spec`, `eco_patch`, `board_plan`), and enforces the strict ban on EasyEDA native auto-layout/auto-routing.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "has_knowledge_base": {"type": "boolean"},
+                "project_path": {"type": "string", "description": "Optional existing .eprj3/.epro2 path to check progress first and skip already-finished phases"},
             },
         },
     },
@@ -148,12 +150,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_place",
-        "description": "Auto-place PCB components via Satellite-Bound Simulated Annealing + 220VAC creepage moat + AN2867/SLVA477 keepouts + collision-free silkscreen.",
+        "description": "Rule-driven PCB placement via optional board-plan.json + Satellite-Bound SA + 220VAC creepage moat + AN2867/SLVA477 keepouts (NO EasyEDA native auto-place).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
+                "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
             },
@@ -162,7 +165,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_route",
-        "description": "Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning) or headless Freerouting (EasyEDA native client autorouter is FORBIDDEN).",
+        "description": "Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning), headless Freerouting, or hybrid (EasyEDA native client autorouter is FORBIDDEN).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -170,6 +173,7 @@ TOOLS: list[dict[str, Any]] = [
                 "out_path": {"type": "string"},
                 "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
                 "stackup_code": {"type": "string"},
+                "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
                 "grid_mil": {"type": "number"},
                 "with_fanout_and_pour": {"type": "boolean"},
             },
@@ -749,6 +753,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_get_roadmap":
         return build_agent_roadmap(
             has_knowledge_base=args.get("has_knowledge_base") if "has_knowledge_base" in args else None,
+            project_path=Path(str(args["project_path"])) if args.get("project_path") else None,
         )
     if name == "eda_detect_env":
         return serialize_host_env(detect_host_env(), get_vendor_eprj3_root(), get_vendor_format_root())
@@ -767,14 +772,17 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return block_to_eprj3_fragment(args["block_id"], int(args.get("instance", 0)), args.get("port_bindings"))
     if name == "eda_pcb_place":
         op = Path(args["out_path"]) if args.get("out_path") else None
+        bp = load_board_plan(Path(args["board_plan_path"])) if args.get("board_plan_path") else None
         return run_pcb_place_file(
             Path(args["project_path"]),
             out_path=op,
             seed=int(args.get("seed", 42)),
             auto_resize_board=bool(args.get("auto_resize_board", False)),
+            board_plan=bp,
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None
+        bp = load_board_plan(Path(args["board_plan_path"])) if args.get("board_plan_path") else None
         return run_pcb_route_file(
             Path(args["project_path"]),
             out_path=op,
@@ -782,6 +790,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             grid_mil=float(args.get("grid_mil", 15.0)),
             with_fanout_and_pour=bool(args.get("with_fanout_and_pour", True)),
             stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
+            board_plan=bp,
         )
     if name == "eda_auto_layout":
         return run_autonomous_layout(

@@ -3,12 +3,13 @@ name: agent-eda-flow
 description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.2.0, 47 CLI / 50 MCP + 14 篇实战手册): 严格禁止嘉立创自带自动布局/自动布线，全权由 Agent 结合知识库（无知识库则纯靠本仓库规范与工具）按 6 阶段规范路径完成：Phase 0 规则/真库内省与叠层阻抗 (roadmap / lcsc-pins / impedance) -> Phase 1 先画原理图与 PinMux/DRC (sch-build / sch-patch / pinmux-check / client-verify) -> Phase 2 规则驱动 Layout (plan-init / pin-swap / pcb-place / crystal-macro / keepout-gen) -> Phase 3 规则驱动布线 (route-plan / pcb-route --engine builtin|freerouting|hybrid) -> Phase 4 摆放丝印 (pcb-silk) -> Phase 5 终局再 Layout 微调、铺铜、真 DRC/LVS 与 C11 签核交接 (review / pcb-pour / client-verify --pcb-drc --export-fab / tapeout-signoff / handoff)。"
 ---
 
-# `agent-eda-flow` — Agent 主导「原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.2.0`）
+# `agent-eda-flow` — Agent 主导「先看进度分流 → 原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.3.0`）
 
-> **架构红线与双模式规则**：
-> 1. **⛔ 严禁调用嘉立创自带自动布局 / 自动布线**：所有布局（`pcb-place`）与布线（`pcb-route --engine builtin|freerouting|hybrid`）**全权由 Agent + 本项目确定性物理引擎完成**；`client-verify` / `eda_client_verify` 仅用于只读导出、原生 `sch-drc` / `pcb-drc`、制板 Gerber/BOM/CPL 导出与截图验收。
-> 2. **有知识库 vs 无知识库双模式**：运行在带外部知识库的环境时，结合知识库经验 + 本技能 `references/`（14 篇实战手册）制定电路与规则；**没有外部知识库（如纯开源/跨模型评测环境）时，仅凭本仓库 `AGENTS.md` + `docs/AGENT_PATH_MAP.md` + `skills/agent-eda-flow/` + `board-plan.json` + 立创真引脚内省即可独立跑完 6 阶段全闭环**。
-> 3. **全路径图与代码地图**：开始任何改版、编码或画板前，先看 [全链路路径总图与代码地图](../../docs/AGENT_PATH_MAP.md) 或执行 `uv run agent-eda roadmap`。
+> **架构红线、先看进度与双模式规则**：
+> 1. **Step 0 开局先看进度（三路分流）**：先运行 `uv run agent-eda roadmap --path <PROJ>` 或 `workflow-check --path <PROJ>`。**若已有原理图（`from_existing_schematic`），禁止推倒重画原理图！仅做只读体检（`pinmux-check`/`audit`/`physics`）无误后直接进 Phase 2 Layout**；半成品 PCB 则从当前缺失关口续跑；空白项目才从 Phase 1 画起。
+> 2. **⛔ 严禁调用嘉立创自带自动布局 / 自动布线**：所有布局（`pcb-place`）与布线（`pcb-route --engine builtin|freerouting|hybrid`）**全权由 Agent + 本项目确定性物理引擎完成**；`client-verify` / `eda_client_verify` 仅用于只读导出、原生 `sch-drc` / `pcb-drc`、制板 Gerber/BOM/CPL 导出与截图验收。
+> 3. **有知识库 vs 无知识库双模式**：运行在带外部知识库的环境时，结合知识库经验 + 本技能 `references/`（14 篇实战手册）制定电路与规则；**没有外部知识库（如纯开源/跨模型评测环境）时，仅凭本仓库 `AGENTS.md` + `docs/AGENT_PATH_MAP.md` + `skills/agent-eda-flow/` + `board-plan.json` + 立创真引脚内省即可独立跑完 6 阶段全闭环**。
+> 4. **全路径图与代码地图**：开始任何改版、编码或画板前，先看 [全链路路径总图与代码地图](../../docs/AGENT_PATH_MAP.md) 或执行 `uv run agent-eda roadmap`。
 
 本技能坚持**「架构决策归 AI Agent 大脑，确定性建图、物理计算与严苛验证护栏归 MCP/CLI」**的正统架构，提供 **`agent-eda` 工程引擎（47 CLI 子命令 / 50 stdio MCP 工具，直读写 V4 `.eprj3` 与 `.epro2` 并联动嘉立创客户端 `V4.1.94+`）** 与 **14 篇工业四层板实战手册**。
 
@@ -19,8 +20,9 @@ description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的�
 ## 一、六阶段标准工作路径（CLI / MCP 零猜参数速抄区）
 
 ```bash
-# Phase 0. 路线图 + 环境探测 + 五表冻结 + 真器件/目录外自动补水 + 17 套叠层阻抗
-uv run agent-eda roadmap
+# Phase 0. 先看工程进度与路线图 + 环境探测 + 五表冻结 + 真器件/目录外自动补水 + 17 套叠层阻抗
+uv run agent-eda roadmap         --path <EXISTING_OR_NEW_DIR>
+uv run agent-eda workflow-check  --path <EXISTING_EPRJ3_OR_EPRO2>
 uv run agent-eda detect
 uv run agent-eda init --board <board_slug> && uv run agent-eda spec-check <WORK_DIR>/design-spec.md
 uv run agent-eda parts      --query "STM32H750" --category mcu

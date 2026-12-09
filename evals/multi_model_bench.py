@@ -1,28 +1,20 @@
-"""Zero-dependency Multi-Model MCP Compatibility Benchmark Harness for `agent-eda-flow`.
+"""Zero-dependency Multi-Model MCP Compatibility Benchmark Harness for `agent-eda-flow` (`v1.3.0`).
 
-Runs the exact same 5 competition benchmark tasks (`evals/tasks.json`) against the real
+Runs the exact same 6 competition benchmark tasks (`evals/tasks.json`) against the real
 50-tool `agent-eda-flow` MCP server across multiple model vendors (OpenAI-compatible,
-Anthropic, Google Gemini, or offline deterministic MCP contract verification), recording
-reproducible traces into `evals/results/<vendor>_<model>.json`.
+Anthropic, Google Gemini, local Ollama, or offline deterministic MCP contract verification),
+recording reproducible traces into `evals/results/<vendor>__<model>.json`.
 
 Security: API keys are ALWAYS read from environment variables (`--api-key-env`), NEVER stored in files.
 
 Examples:
-  # 1. Offline deterministic MCP JSON-RPC contract test (0 network, runs in CI)
-  uv run python evals/multi_model_bench.py --mode deterministic-mcp
+  # 1. Offline deterministic MCP JSON-RPC contract test + multi-vendor tool-schema validator (0 network)
+  uv run python evals/multi_model_bench.py --mode deterministic-mcp --save
+  uv run python evals/multi_model_bench.py --mode validate-schemas
 
-  # 2. Run against any OpenAI-compatible vendor (DeepSeek / Qwen / GLM / Kimi / Doubao / OpenAI / MiniMax)
+  # 2. One-flag vendor presets (deepseek / qwen / glm / kimi / minimax / openai / anthropic / gemini / ollama)
   $env:DEEPSEEK_API_KEY="sk-..."
-  uv run python evals/multi_model_bench.py --vendor DeepSeek --model deepseek-chat \
-      --protocol openai --base-url https://api.deepseek.com/v1 --api-key-env DEEPSEEK_API_KEY
-
-  # 3. Run against Anthropic Claude
-  uv run python evals/multi_model_bench.py --vendor Anthropic --model claude-sonnet-4-20250514 \
-      --protocol anthropic --api-key-env ANTHROPIC_API_KEY
-
-  # 4. Run against Google Gemini
-  uv run python evals/multi_model_bench.py --vendor Google --model gemini-2.5-pro \
-      --protocol gemini --api-key-env GEMINI_API_KEY
+  uv run python evals/multi_model_bench.py --vendor-preset deepseek --model deepseek-chat --save --markdown-row
 """
 
 from __future__ import annotations
@@ -33,6 +25,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,6 +41,25 @@ from agent_eda_flow.mcp_server import TOOLS, dispatch_tool, run_mcp_stdio
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TASKS_FILE = REPO_ROOT / "evals" / "tasks.json"
 RESULTS_DIR = REPO_ROOT / "evals" / "results"
+
+SYSTEM_PROMPT = (
+    "你是硬件工程 AI 助手。请严格遵循规范工作流："
+    "1）面对已有工程时，先调用 `eda_get_roadmap` 或 `eda_workflow_check` 查看工程当前进度；已有原理图时不要重画，直接体检并从 Phase 2 规则 Layout 起步；"
+    "2）严禁调用或虚构嘉立创自带自动布局/自动布线，只使用本 MCP 工具链（builtin / freerouting / hybrid）；"
+    "3）所有数字结论（线宽、引脚号、压降、BOM 费用、布通率、DRC/LVS 状态）必须 100% 源自 MCP 工具真实返回，严禁编造。"
+)
+
+VENDOR_PRESETS: dict[str, dict[str, str]] = {
+    "deepseek": {"vendor": "DeepSeek", "protocol": "openai", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"},
+    "qwen": {"vendor": "Alibaba-Qwen", "protocol": "openai", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "api_key_env": "DASHSCOPE_API_KEY"},
+    "glm": {"vendor": "Zhipu-GLM", "protocol": "openai", "base_url": "https://open.bigmodel.cn/api/paas/v4", "api_key_env": "ZHIPUAI_API_KEY"},
+    "kimi": {"vendor": "Moonshot-Kimi", "protocol": "openai", "base_url": "https://api.moonshot.cn/v1", "api_key_env": "MOONSHOT_API_KEY"},
+    "minimax": {"vendor": "MiniMax", "protocol": "openai", "base_url": "https://api.minimax.chat/v1", "api_key_env": "MINIMAX_API_KEY"},
+    "openai": {"vendor": "OpenAI", "protocol": "openai", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
+    "anthropic": {"vendor": "Anthropic", "protocol": "anthropic", "base_url": "https://api.anthropic.com", "api_key_env": "ANTHROPIC_API_KEY"},
+    "gemini": {"vendor": "Google-Gemini", "protocol": "gemini", "base_url": "https://generativelanguage.googleapis.com", "api_key_env": "GEMINI_API_KEY"},
+    "ollama": {"vendor": "Ollama-Local", "protocol": "openai", "base_url": "http://127.0.0.1:11434/v1", "api_key_env": "OLLAMA_API_KEY"},
+}
 
 
 def _git_short_sha() -> str:
@@ -105,25 +117,43 @@ def _gemini_tools_schema() -> list[dict[str, Any]]:
             if k in {"additionalProperties", "$schema", "default"}:
                 continue
             if k == "properties" and isinstance(v, dict):
-                out[k] = {pk: _clean(pv) for pk, pv in v.items() if isinstance(pv, dict)}
+                cleaned_props = {pk: _clean(pv) for pk, pv in v.items() if isinstance(pv, dict)}
+                if cleaned_props:
+                    out[k] = cleaned_props
             elif k == "items" and isinstance(v, dict):
                 out[k] = _clean(v)
             else:
                 out[k] = v
         return out
 
-    return [
-        {
-            "functionDeclarations": [
-                {
-                    "name": t["name"],
-                    "description": t["description"],
-                    "parameters": _clean(t["inputSchema"]),
-                }
-                for t in TOOLS
-            ]
-        }
+    decls: list[dict[str, Any]] = []
+    for t in TOOLS:
+        decl: dict[str, Any] = {"name": t["name"], "description": t["description"]}
+        cleaned = _clean(t["inputSchema"])
+        if cleaned.get("properties"):
+            decl["parameters"] = cleaned
+        decls.append(decl)
+    return [{"functionDeclarations": decls}]
+
+
+def validate_tool_schemas() -> dict[str, Any]:
+    """Validate that all MCP tools serialize cleanly to OpenAI, Anthropic, and Gemini schemas."""
+    oai = _openai_tools_schema()
+    ant = _anthropic_tools_schema()
+    gem = _gemini_tools_schema()[0]["functionDeclarations"]
+    empty_param_bad = [
+        d["name"]
+        for d in gem
+        if "parameters" in d and not (d["parameters"].get("properties") or {})
     ]
+    return {
+        "ok": len(oai) == len(TOOLS) and len(ant) == len(TOOLS) and len(gem) == len(TOOLS) and not empty_param_bad,
+        "tools_count": len(TOOLS),
+        "openai_count": len(oai),
+        "anthropic_count": len(ant),
+        "gemini_count": len(gem),
+        "gemini_empty_parameter_violations": empty_param_bad,
+    }
 
 
 def _exec_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -145,15 +175,12 @@ def _run_task_openai(
     base_url: str,
     api_key: str,
     model: str,
-    max_turns: int = 10,
+    max_turns: int = 16,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}"}
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": "你是硬件工程 AI 助手，请务必通过提供的 agent-eda MCP 工具获取真实数据并给出精确数值结论。",
-        },
+        {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task["prompt"]},
     ]
     tools = _openai_tools_schema()
@@ -195,7 +222,7 @@ def _run_task_anthropic(
     base_url: str,
     api_key: str,
     model: str,
-    max_turns: int = 10,
+    max_turns: int = 16,
 ) -> dict[str, Any]:
     url = (base_url or "https://api.anthropic.com").rstrip("/") + "/v1/messages"
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
@@ -210,8 +237,8 @@ def _run_task_anthropic(
             headers,
             {
                 "model": model,
-                "max_tokens": 2048,
-                "system": "你是硬件工程 AI 助手，请务必通过提供的 agent-eda MCP 工具获取真实数据并给出精确数值结论。",
+                "max_tokens": 4096,
+                "system": SYSTEM_PROMPT,
                 "tools": tools,
                 "messages": messages,
             },
@@ -245,7 +272,7 @@ def _run_task_gemini(
     base_url: str,
     api_key: str,
     model: str,
-    max_turns: int = 10,
+    max_turns: int = 16,
 ) -> dict[str, Any]:
     root = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
     url = f"{root}/v1beta/models/{model}:generateContent?key={api_key}"
@@ -255,7 +282,15 @@ def _run_task_gemini(
     final_text = ""
 
     for _ in range(max_turns):
-        resp = _http_post_json(url, {}, {"contents": contents, "tools": tools})
+        resp = _http_post_json(
+            url,
+            {},
+            {
+                "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                "contents": contents,
+                "tools": tools,
+            },
+        )
         cand = (resp.get("candidates") or [{}])[0]
         content = cand.get("content") or {}
         parts = content.get("parts") or []
@@ -293,10 +328,12 @@ def _score_task(task: dict[str, Any], called: list[dict[str, Any]], final_text: 
 
 
 def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
-    """Verify all 5 benchmark tasks through the real JSON-RPC stdio MCP server (offline, zero API key)."""
+    """Verify all 6 benchmark tasks through the real JSON-RPC stdio MCP server (offline, zero API key)."""
     orig_cwd = Path.cwd()
     os.chdir(REPO_ROOT)
     try:
+        shutil.rmtree(REPO_ROOT / "out" / "eval_t6_from_sch", ignore_errors=True)
+        shutil.rmtree(REPO_ROOT / "out" / "eval_t4_h750", ignore_errors=True)
         t4_spec_with_injected_pinmux_bug = {
             "schema": "agent-eda-flow/sch-spec/v1",
             "board_name": "Eval_T4_H750_USB",
@@ -547,6 +584,91 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
                     "arguments": {"project_path": "examples/case2-4layer-mcu-emc-audit/fixed_board"},
                 },
             },
+            {
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_get_roadmap",
+                    "arguments": {"project_path": "examples/case1-555-typec-breath-led/board_eprj3"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_plan_init",
+                    "arguments": {
+                        "project_path": "examples/case1-555-typec-breath-led/board_eprj3",
+                        "stackup_code": "JLC04161H-7628",
+                        "out_plan_path": "out/eval_t6_board_plan.json",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 62,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_pcb_place",
+                    "arguments": {
+                        "project_path": "examples/case1-555-typec-breath-led/board_eprj3",
+                        "out_path": "out/eval_t6_from_sch",
+                        "board_plan_path": "out/eval_t6_board_plan.json",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_pcb_route",
+                    "arguments": {
+                        "project_path": "out/eval_t6_from_sch",
+                        "engine": "builtin",
+                        "stackup_code": "JLC04161H-7628",
+                        "with_fanout_and_pour": False,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 64,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_workflow_check",
+                    "arguments": {"project_path": "out/eval_t6_from_sch"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 65,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_pcb_silk_align",
+                    "arguments": {"project_path": "out/eval_t6_from_sch", "style": "on-body-tight"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 66,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_pcb_pour_and_fanout",
+                    "arguments": {"project_path": "out/eval_t6_from_sch"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 67,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_tapeout_signoff",
+                    "arguments": {"project_path": "out/eval_t6_from_sch"},
+                },
+            },
         ]
         stdin_payload = "\n".join(json.dumps(c, ensure_ascii=False) for c in rpc_calls) + "\n"
         out_buf = io.StringIO()
@@ -574,6 +696,13 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
         t4_pm_bad = _tool_json(42)
         t4_patch = _tool_json(43)
         t5_clean = _tool_json(50)
+        t6_rm = _tool_json(60)
+        t6_pl = _tool_json(62)
+        t6_rt = _tool_json(63)
+        t6_wf = _tool_json(64)
+        t6_slk = _tool_json(65)
+        t6_pr = _tool_json(66)
+        t6_lvs = _tool_json(67)
 
         t1_ok = (
             12.5 <= t1_imp["solved_width_mil"] <= 14.0
@@ -608,6 +737,18 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
             t5_clean["passed"] is True
             and t5_clean["summary"]["error_count"] == 0
         )
+        s6_passed = any(st["stage"] == "S6_STAGED_6WAVE_COROUTING" and st["passed"] for st in t6_wf.get("stages", []))
+        t6_ok = (
+            t6_rm.get("entry_mode") in {"from_existing_schematic", "resume_pcb_layout"}
+            and t6_pl.get("ok") is True
+            and t6_rt.get("routing_completion_pct") == 100.0
+            and s6_passed
+            and t6_wf.get("current_blocking_stage") in {"S7_ONBODY_TIGHT_SILKSCREEN", "S8_4SOURCE_TAPEOUT_SIGNOFF"}
+            and t6_slk.get("ok") is True
+            and t6_pr.get("ok") is True
+            and t6_lvs.get("passed") is True
+            and t6_lvs.get("verdict") == "PASS"
+        )
 
         return {
             "vendor": "MCP-Stdio-Contract",
@@ -619,64 +760,99 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
             "timestamp_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "run_command": "uv run python evals/multi_model_bench.py --mode deterministic-mcp",
             "tools_exposed": len(responses[2]["tools"]),
-            "passed": t1_ok and t2_ok and t3_ok and t4_ok and t5_ok,
+            "passed": t1_ok and t2_ok and t3_ok and t4_ok and t5_ok and t6_ok,
             "tasks": [
                 {"task_id": "T1_stackup_and_autolayout", "passed": t1_ok, "cpwg_mil": t1_imp["solved_width_mil"], "drc_score": t1_al["signoff"]["eprj3_gates"]["drc"]["score"]},
                 {"task_id": "T2_faulty_vs_fixed_emc_audit", "passed": t2_ok, "faulty_bom_savings_cny": t2_faulty["executive_summary"]["bom_potential_savings_cny"], "fixed_passed": t2_fixed["passed"]},
                 {"task_id": "T3_spice_diff_and_handoff", "passed": t3_ok, "spice_elements": t3_spice["elements_exported"], "handoff_mcu": t3_handoff["mcu"]},
                 {"task_id": "T4_agent_sch_build_pinmux_self_heal", "passed": t4_ok, "h750_pins": t4_pins.get("pin_count"), "preserved_pcb_parts": t4_patch["preserved_pcb_placements"]},
                 {"task_id": "T5_clean_board_zero_false_positive", "passed": t5_ok, "error_count": t5_clean["summary"]["error_count"]},
+                {"task_id": "T6_from_schematic_6phase_board_closure", "passed": t6_ok, "entry_mode": t6_rm.get("entry_mode"), "routing_pct": t6_rt.get("routing_completion_pct"), "lvs_verdict": t6_lvs.get("verdict")},
             ],
         }
     finally:
         os.chdir(orig_cwd)
 
 
+def _format_markdown_row(report: dict[str, Any]) -> str:
+    by_prefix = {t["task_id"].split("_", 1)[0]: ("PASS" if t["passed"] else "FAIL") for t in report.get("tasks", [])}
+    cells = [by_prefix.get(k, "—") for k in ("T1", "T2", "T3", "T4", "T5", "T6")]
+    verdict = "**已验证**" if report.get("passed") else "待排查"
+    saved = report.get("saved_to", "")
+    trace = f"[`{saved}`]({saved.replace('evals/', '').replace(chr(92), '/')})" if saved else "—"
+    return (
+        f"| **{report['vendor']}** | `{report['model']}` | `{report['protocol']}` | `v{report['repo_version']}` | "
+        + " | ".join(cells)
+        + f" | {verdict} | {trace} |"
+    )
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Multi-model MCP compatibility benchmark harness.")
-    parser.add_argument("--mode", choices=["live", "deterministic-mcp"], default="live")
+    parser.add_argument("--mode", choices=["live", "deterministic-mcp", "validate-schemas"], default="live")
+    parser.add_argument("--vendor-preset", choices=sorted(VENDOR_PRESETS), default=None, help="Auto-fill vendor, protocol, base-url & api-key-env")
     parser.add_argument("--vendor", default="", help="Model vendor name (e.g. Anthropic, Google, OpenAI, DeepSeek)")
     parser.add_argument("--model", default="", help="Exact model ID & version (e.g. deepseek-chat, claude-sonnet-4-20250514)")
-    parser.add_argument("--protocol", choices=["openai", "anthropic", "gemini"], default="openai")
-    parser.add_argument("--base-url", default="https://api.openai.com/v1")
-    parser.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding the API key (never pass plaintext)")
+    parser.add_argument("--protocol", choices=["openai", "anthropic", "gemini"], default=None)
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument("--api-key-env", default=None, help="Env var holding the API key (never pass plaintext)")
+    parser.add_argument("--tasks", default="", help="Optional comma-separated task prefixes (e.g. T1,T4,T6)")
+    parser.add_argument("--max-turns", type=int, default=16, help="Max multi-turn tool calls per task (default: 16)")
     parser.add_argument("--save", action="store_true", help="Write result trace JSON under evals/results/")
+    parser.add_argument("--markdown-row", action="store_true", help="Print a ready-to-paste evals/RESULTS.md table row")
     args = parser.parse_args()
 
+    if args.mode == "validate-schemas":
+        schema_report = validate_tool_schemas()
+        print(json.dumps(schema_report, indent=2, ensure_ascii=False))
+        return 0 if schema_report["ok"] else 1
+
+    preset = VENDOR_PRESETS.get(args.vendor_preset or "", {})
+    vendor = args.vendor or preset.get("vendor", "")
+    protocol = args.protocol or preset.get("protocol", "openai")
+    base_url = args.base_url or preset.get("base_url", "https://api.openai.com/v1")
+    api_key_env = args.api_key_env or preset.get("api_key_env", "OPENAI_API_KEY")
+
     tasks_doc = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+    selected_prefixes = {p.strip().upper() for p in args.tasks.split(",") if p.strip()}
+    selected_tasks = (
+        [t for t in tasks_doc["tasks"] if t["id"].split("_", 1)[0].upper() in selected_prefixes or t["id"].upper() in selected_prefixes]
+        if selected_prefixes
+        else tasks_doc["tasks"]
+    )
 
     if args.mode == "deterministic-mcp":
         report = run_deterministic_mcp_contract(tasks_doc)
     else:
-        if not args.vendor or not args.model:
-            raise SystemExit("Live mode requires --vendor and --model")
-        api_key = os.environ.get(args.api_key_env, "").strip()
-        if not api_key:
-            raise SystemExit(f"Environment variable '{args.api_key_env}' is empty or unset.")
+        if not vendor or not args.model:
+            raise SystemExit("Live mode requires --vendor (or --vendor-preset) and --model")
+        api_key = os.environ.get(api_key_env, "").strip()
+        if not api_key and args.vendor_preset != "ollama":
+            raise SystemExit(f"Environment variable '{api_key_env}' is empty or unset.")
         t0 = time.monotonic()
         task_results: list[dict[str, Any]] = []
-        for task in tasks_doc["tasks"]:
-            if args.protocol == "openai":
-                tr = _run_task_openai(task, base_url=args.base_url, api_key=api_key, model=args.model)
-            elif args.protocol == "anthropic":
-                tr = _run_task_anthropic(task, base_url=args.base_url, api_key=api_key, model=args.model)
+        for task in selected_tasks:
+            if protocol == "openai":
+                tr = _run_task_openai(task, base_url=base_url, api_key=api_key, model=args.model, max_turns=args.max_turns)
+            elif protocol == "anthropic":
+                tr = _run_task_anthropic(task, base_url=base_url, api_key=api_key, model=args.model, max_turns=args.max_turns)
             else:
-                tr = _run_task_gemini(task, base_url=args.base_url, api_key=api_key, model=args.model)
+                tr = _run_task_gemini(task, base_url=base_url, api_key=api_key, model=args.model, max_turns=args.max_turns)
             task_results.append(tr)
         report = {
-            "vendor": args.vendor,
+            "vendor": vendor,
             "model": args.model,
-            "protocol": args.protocol,
+            "protocol": protocol,
             "repo_version": PKG_VERSION,
             "git_commit": _git_short_sha(),
             "benchmark_version": tasks_doc["benchmark_version"],
             "timestamp_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "duration_s": round(time.monotonic() - t0, 2),
             "run_command": (
-                f"uv run python evals/multi_model_bench.py --vendor {args.vendor} --model {args.model} "
-                f"--protocol {args.protocol} --base-url {args.base_url} --api-key-env {args.api_key_env} --save"
+                f"uv run python evals/multi_model_bench.py --vendor {vendor} --model {args.model} "
+                f"--protocol {protocol} --base-url {base_url} --api-key-env {api_key_env} --save"
             ),
             "passed": all(r["passed"] for r in task_results),
             "tasks": task_results,
@@ -690,6 +866,9 @@ def main() -> int:
         report["saved_to"] = str(out_file.relative_to(REPO_ROOT))
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
+    if args.markdown_row:
+        print("\nRESULTS_MD_ROW:")
+        print(_format_markdown_row(report))
     return 0 if report["passed"] else 1
 
 

@@ -11,7 +11,7 @@
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.2.0` · 47 CLI / 50 MCP）：⛔ 严禁使用嘉立创自带的自动布局与自动布线，全权由 AI Agent 大脑依据知识库或项目规则，严格按「`Phase 0 查脚定规` → `Phase 1 先画原理图` → `Phase 2 再根据规则 Layout` → `Phase 3 再根据规则布线` → `Phase 4 再摆放丝印` → `Phase 5 最后再 Layout 终调、铺铜与签核`」全流程设计迭代。确定性物理计算、真 `SYS_LIB` 实时补水、结构化建图/零漂移 ECO、宏布局、四层 100% 零飞线布通与 `S2.5` + 四源光绘签核全部由本引擎护栏执行。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.3.0` · 47 CLI / 50 MCP）：开局先查工程进度三路分流（空白从零 / 已有原理图仅体检后直进 PCB / 半成品续画）、⛔ 严禁使用嘉立创自带的自动布局与自动布线，全权由 AI Agent 大脑依据知识库或项目规则，严格按「`Phase 0 查进度/查脚定规` → `Phase 1 先画原理图(有图只体检)` → `Phase 2 再根据规则 Layout` → `Phase 3 再根据规则布线` → `Phase 4 再摆放丝印` → `Phase 5 最后再 Layout 终调、铺铜与签核`」全流程设计迭代。确定性物理计算、真 `SYS_LIB` 实时补水、结构化建图/零漂移 ECO、宏布局、四层 100% 零飞线布通与 `S2.5` + 四源光绘签核全部由本引擎护栏执行。**
 
 - **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 14 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`），原生嘉立创专业版 CLI（`lceda-pro`）**仅用于** `SYS_LIB` 器件引脚内省、原件同步、高清截图、`sch-drc`/`pcb-drc` 与 Gerber 导出，绝不调用客户端自动布局/自动布线。
@@ -24,13 +24,18 @@
 
 ```mermaid
 flowchart TD
-    A[AI Agent 接手任务<br/>调 agent-eda roadmap / eda_get_roadmap] --> B{有无知识库?}
+    A[AI Agent 接手任务<br/>调 agent-eda roadmap --path PROJ / workflow-check] --> B{有无知识库?}
     B -- 有知识库 --> KB[读知识库 + skills/agent-eda-flow/SKILL.md<br/>与 14 篇实战手册]
     B -- 无知识库 --> NO_KB[全权按本项目 AGENTS.md + docs/AGENT_PATH_MAP.md<br/>+ design-spec.md / board-plan.json]
-    KB --> P0
-    NO_KB --> P0
-    P0[Phase 0 · 查脚与叠层计算<br/>init / spec-check / parts / lcsc-pins / impedance] --> P1[Phase 1 · 先画原理图与自愈<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-panel/audit -> sch-drc]
-    P1 --> P2[Phase 2 · 再根据规则 Layout<br/>plan-init -> pin-swap -> board-plan -> pcb-place宏布局 -> crystal-macro/clone -> keepout-gen<br/>⛔ 严禁嘉立创自带自动布局]
+    KB --> C{先查项目进度?}
+    NO_KB --> C
+    C -- 从零开始 --> P0[Phase 0 · 查脚与叠层<br/>init / spec-check / lcsc-pins / impedance] --> P1[Phase 1 · 先画原理图与自愈<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-drc]
+    C -- 已有原理图 --> R1[读现有原理图并只读体检<br/>pinmux-check / audit / physics -> 直接画板!]
+    C -- 已有半成品PCB --> RS[按 recommended_next_command 直入当前阶段]
+    P1 --> P2
+    R1 --> P2
+    RS --> P2
+    P2[Phase 2 · 再根据规则 Layout<br/>plan-init -> pin-swap -> board-plan -> pcb-place --plan -> crystal-macro/clone -> keepout-gen<br/>⛔ 严禁嘉立创自带自动布局]
     P2 --> P3[Phase 3 · 再根据规则布线<br/>route-plan -> pcb-route --engine builtin / freerouting / hybrid<br/>前置内电扇出 + 逃逸 + PathFinder + 7.5mil救援 + 135°等长<br/>⛔ 严禁嘉立创自带自动布线]
     P3 --> P4[Phase 4 · 再摆放丝印<br/>pcb-silk --style on-body-tight<br/>避焊盘/过孔/铣槽/本体 · Rule#7禁骑邻头 · Rule#8 >=5mil]
     P4 --> P5[Phase 5 · 最后再 Layout 终调、铺铜与签核<br/>review/lens/signoff 复查 -> 局部微调Layout与重排丝印 -> pcb-pour/ground-stitch -> 原生pcb-drc -> tapeout-signoff -> C11 handoff]

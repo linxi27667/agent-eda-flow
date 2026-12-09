@@ -855,7 +855,48 @@ def evaluate_workflow_gates(
     spec_path: Path | None = None,
     fab_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """9-Stage Dumb-Model-Proof State Machine Gatekeeper: tells any LLM exact stage progress & next deterministic command."""
+    """9-Stage Progress-First State Machine Gatekeeper: checks existing board progress first and directs greenfield / from-schematic / partial-PCB entry."""
+    phase_order = [
+        "Phase 0: Rules, Progress Check & LCSC Prep (规则装填与先看进度)",
+        "Phase 1: Schematic First (先画原理图)",
+        "Phase 2: Rule-Driven Layout (再根据规则 Layout)",
+        "Phase 3: Rule-Driven Routing (再根据规则布线)",
+        "Phase 4: Silkscreen Placement (再摆放丝印)",
+        "Phase 5: Final Layout Polish, Pour & Sign-Off (最后再 Layout 终调与签核)",
+    ]
+    if not project_path.exists():
+        spec_ok = bool(spec_path and spec_path.exists())
+        stages_empty = [
+            {
+                "phase": "Phase 0 · Rules & LCSC Prep",
+                "stage": "S0_DESIGN_SPEC_FREEZE",
+                "passed": spec_ok,
+                "detail": "5-table hardware spec frozen" if spec_ok else "Project folder does not exist yet; start from zero",
+                "next_cmd": f"uv run agent-eda init --board {project_path.stem or 'board'}",
+            },
+            {
+                "phase": "Phase 1 · Schematic First (先画原理图)",
+                "stage": "S1_SCHEMATIC_NETLIST_AND_LAYOUT_PANELS",
+                "passed": False,
+                "detail": "No schematic project yet; query LCSC pins (`lcsc-pins`) and author structured spec for `sch-build`",
+                "next_cmd": f"uv run agent-eda sch-build --spec <WORK_DIR>/agent_sch_spec.json --out-dir \"{project_path}\"",
+            },
+        ]
+        return {
+            "project_path": str(project_path),
+            "project_exists": False,
+            "entry_mode": "greenfield_from_zero",
+            "skip_phases": [],
+            "start_at_phase": 0 if not spec_ok else 1,
+            "board_title": None,
+            "forbid_easyeda_native_autoplace_and_autoroute": True,
+            "recommended_phase_order": phase_order,
+            "current_blocking_stage": "S1_SCHEMATIC_NETLIST_AND_LAYOUT_PANELS",
+            "current_phase": stages_empty[1]["phase"],
+            "recommended_next_command": (stages_empty[0]["next_cmd"] if not spec_ok else stages_empty[1]["next_cmd"]),
+            "stages": stages_empty,
+        }
+
     docs = load_project_docs(project_path)
     sch_sheets = parse_schematics_from_docs(docs)
     has_sch_panels = bool(sch_sheets) and all(
@@ -867,6 +908,10 @@ def evaluate_workflow_gates(
 
     total_comps = len(pcb.components)
     on_board = sum(1 for c in pcb.components.values() if bx1 <= c.x <= bx2 and by1 <= c.y <= by2)
+    from .pcb_placer import synthesize_emc_keepouts_and_slots
+
+    expected_regs, expected_slots = synthesize_emc_keepouts_and_slots(pcb)
+    keepouts_not_required = (len(expected_regs) == 0 and len(expected_slots) == 0)
     has_outline = (bx2 - bx1) >= 200.0 and (by2 - by1) >= 200.0
     has_keepouts = len(pcb.regions) > 0
     has_routing = len(pcb.tracks) > 0
@@ -943,15 +988,18 @@ def evaluate_workflow_gates(
         {
             "phase": "Phase 2 · Rule-Driven Layout (再根据规则 Layout)",
             "stage": "S5_4LAYER_KEEPOUTS_AND_HV_SLOTS",
-            "passed": has_keepouts and not l2_cut_under_xtal,
-            "detail": f"{len(pcb.regions)} keepout regions, {len(pcb.cutouts)} milled slots, L2_GND crystal shield intact={not l2_cut_under_xtal}",
+            "passed": (keepouts_not_required or has_keepouts) and not l2_cut_under_xtal,
+            "detail": (
+                f"{len(pcb.regions)} keepout regions, {len(pcb.cutouts)} milled slots, "
+                f"required={len(expected_regs)}/{len(expected_slots)}, L2_GND crystal shield intact={not l2_cut_under_xtal}"
+            ),
             "next_cmd": f"uv run agent-eda keepout-gen --path \"{project_path}\"",
         },
         {
             "phase": "Phase 3 · Rule-Driven Routing (再根据规则布线)",
             "stage": "S6_STAGED_6WAVE_COROUTING",
-            "passed": has_routing and has_pours and pcb_rep["summary"].get("unrouted_nets", 0) == 0,
-            "detail": f"tracks={len(pcb.tracks)}, vias={len(pcb.vias)}, pours={len(pcb.pours)}",
+            "passed": has_routing and pcb_rep["summary"].get("unrouted_nets", 0) == 0,
+            "detail": f"tracks={len(pcb.tracks)}, vias={len(pcb.vias)}, pours={len(pcb.pours)}, unrouted_nets={pcb_rep['summary'].get('unrouted_nets', 0)}",
             "next_cmd": f"uv run agent-eda pcb-route --path \"{project_path}\" --engine builtin",
         },
         {
@@ -964,9 +1012,17 @@ def evaluate_workflow_gates(
         {
             "phase": "Phase 5 · Final Layout Polish, Pour & Sign-Off (最后再 Layout 终调与签核)",
             "stage": "S8_4SOURCE_TAPEOUT_SIGNOFF",
-            "passed": bool(fab_dir and fab_dir.exists()) and pcb_rep["passed"],
-            "detail": "Ready for final layout polish + 4-source Gerber/Drill/BOM/CPL physical signoff" if pcb_rep["passed"] else "Run final layout polish, pour, and signoff",
-            "next_cmd": f"uv run agent-eda tapeout-signoff --path \"{project_path}\" --gerber \"{fab_dir or '<GERBER_BOM_CPL_DIR>'}\"",
+            "passed": has_pours and bool(fab_dir and fab_dir.exists()) and pcb_rep["passed"],
+            "detail": (
+                f"pours={len(pcb.pours)}, Ready for 4-source Gerber/Drill/BOM/CPL physical signoff"
+                if (has_pours and pcb_rep["passed"])
+                else "Run final layout polish (`review`), 4-layer `pcb-pour`, `ground-stitch`, and `tapeout-signoff`"
+            ),
+            "next_cmd": (
+                f"uv run agent-eda pcb-pour --path \"{project_path}\""
+                if not has_pours
+                else f"uv run agent-eda tapeout-signoff --path \"{project_path}\" --gerber \"{fab_dir or '<GERBER_BOM_CPL_DIR>'}\""
+            ),
         },
     ]
 
@@ -977,18 +1033,39 @@ def evaluate_workflow_gates(
             next_action = st
             break
 
+    s1_done = stages[1]["passed"]
+    all_done = all(st["passed"] for st in stages[1:])
+    if all_done:
+        entry_mode = "completed_ready_for_tapeout"
+        start_phase = 5
+    elif not s1_done:
+        entry_mode = "greenfield_from_zero"
+        start_phase = 1
+    elif not has_routing and not has_keepouts:
+        entry_mode = "from_existing_schematic"
+        start_phase = 2
+    elif next_action["stage"] in {"S2_PINSWAP_AND_SYMMETRY_UNTANGLE", "S3_MACRO_2D_FLOORPLAN", "S4_MODULAR_PLACEMENT_AND_CLONING", "S5_4LAYER_KEEPOUTS_AND_HV_SLOTS"}:
+        entry_mode = "resume_pcb_layout"
+        start_phase = 2
+    elif next_action["stage"] == "S6_STAGED_6WAVE_COROUTING":
+        entry_mode = "resume_pcb_routing"
+        start_phase = 3
+    elif next_action["stage"] == "S7_ONBODY_TIGHT_SILKSCREEN":
+        entry_mode = "resume_silkscreen"
+        start_phase = 4
+    else:
+        entry_mode = "resume_final_polish_and_signoff"
+        start_phase = 5
+
     return {
         "project_path": str(project_path),
+        "project_exists": True,
+        "entry_mode": entry_mode,
+        "skip_phases": ([1] if s1_done else []),
+        "start_at_phase": start_phase,
         "board_title": pcb.title,
         "forbid_easyeda_native_autoplace_and_autoroute": True,
-        "recommended_phase_order": [
-            "Phase 0: Rules & LCSC Prep",
-            "Phase 1: Schematic First (先画原理图)",
-            "Phase 2: Rule-Driven Layout (再根据规则 Layout)",
-            "Phase 3: Rule-Driven Routing (再根据规则布线)",
-            "Phase 4: Silkscreen Placement (再摆放丝印)",
-            "Phase 5: Final Layout Polish, Pour & Sign-Off (最后再 Layout 终调与签核)",
-        ],
+        "recommended_phase_order": phase_order,
         "current_blocking_stage": next_action["stage"],
         "current_phase": next_action["phase"],
         "recommended_next_command": next_action["next_cmd"],
@@ -996,15 +1073,19 @@ def evaluate_workflow_gates(
     }
 
 
-def build_agent_roadmap(*, has_knowledge_base: bool | None = None) -> dict[str, Any]:
-    """Return the canonical Agent architecture path map, rule-source branching, and codebase module ownership."""
+def build_agent_roadmap(
+    *,
+    has_knowledge_base: bool | None = None,
+    project_path: Path | None = None,
+) -> dict[str, Any]:
+    """Return progress-first entry branching, canonical 6-phase path map, compact JSON contracts & codebase ownership."""
     repo_root = Path(__file__).resolve().parent.parent.parent
     embedded_skill = repo_root / "skills" / "agent-eda-flow" / "SKILL.md"
     kb_detected = embedded_skill.is_file() if has_knowledge_base is None else bool(has_knowledge_base)
     rule_source = (
         {
             "mode": "knowledge_base_plus_project_rules",
-            "description": "Read external Knowledge Base / Skills (if mounted) PLUS embedded skills/agent-eda-flow/SKILL.md & references/, then author schematics, layout rules, and routing waves strictly following those verified hardware redlines.",
+            "description": "Read external Knowledge Base / Skills (if mounted) PLUS embedded skills/agent-eda-flow/SKILL.md & references/, check existing board progress FIRST (`workflow-check`), then execute only remaining phases following verified hardware redlines.",
             "primary_docs": [
                 "AGENTS.md",
                 "docs/AGENT_PATH_MAP.md",
@@ -1016,7 +1097,7 @@ def build_agent_roadmap(*, has_knowledge_base: bool | None = None) -> dict[str, 
         if kb_detected
         else {
             "mode": "project_rules_only",
-            "description": "No external knowledge base available: rely 100% on repo specifications (AGENTS.md, docs/AGENT_PATH_MAP.md, skills/agent-eda-flow/references/pcb-design-workflow.md, design-spec.md, board-plan.json) + real LCSC datasheet pinouts queried via eda_parts_search / eda_lcsc_pins + deterministic verification gates.",
+            "description": "No external knowledge base available: rely 100% on repo specifications (AGENTS.md, docs/AGENT_PATH_MAP.md, skills/agent-eda-flow/references/pcb-design-workflow.md, design-spec.md, board-plan.json), check existing board progress FIRST (`workflow-check`), and use real LCSC pinouts + deterministic gates.",
             "primary_docs": [
                 "AGENTS.md",
                 "docs/AGENT_PATH_MAP.md",
@@ -1026,28 +1107,51 @@ def build_agent_roadmap(*, has_knowledge_base: bool | None = None) -> dict[str, 
         }
     )
 
+    progress_assessment = evaluate_workflow_gates(Path(project_path)) if project_path is not None else None
+    entry_branches = {
+        "step_0_rule": "ALWAYS check project progress FIRST via `eda_workflow_check` (or `eda_get_roadmap` with `project_path`) before generating schematics or placing components.",
+        "branches": [
+            {
+                "entry_mode": "greenfield_from_zero",
+                "when": "No `.eprj3`/`.epro2` project exists yet, or schematic/netlist is empty.",
+                "action": "Start at Phase 0 (spec freeze + `lcsc-pins`) -> Phase 1 (`sch-build` + `pinmux-check` + `sch-patch`) -> Phase 2..5.",
+            },
+            {
+                "entry_mode": "from_existing_schematic",
+                "when": "Project already has schematic sheets & synced PCB parts (`S1` passed), unplaced/unrouted.",
+                "action": "DO NOT re-run `sch-build`. Read & audit existing schematic (`pinmux-check`, `audit`, `physics`, `sch-audit`) and jump directly to Phase 2 (`plan-init` -> `pin-swap` -> `pcb-place`) -> Phase 3..5.",
+            },
+            {
+                "entry_mode": "resume_partial_pcb",
+                "when": "Board already has layout, keepouts, tracks, or silkscreen partially completed.",
+                "action": "Jump directly to `progress_assessment.recommended_next_command` (`current_blocking_stage` among S2..S8).",
+            },
+        ],
+    }
+
     phases = [
         {
             "phase": 0,
             "id": "PHASE_0_RULES_AND_LCSC_PREP",
-            "title": "规则装填与立创真器件查脚（Rules & LCSC Prep）",
-            "goal": "Select rule source (KB or project-only), freeze 5-table spec, query real LCSC/SYS_LIB physical pins & compute JLCPCB stackup impedance.",
+            "title": "规则装填、进度诊断与立创真器件查脚（Rules, Progress Check & LCSC Prep）",
+            "goal": "Select rule source (KB or project-only), inspect existing project progress (`workflow-check`) to skip already-completed stages, freeze 5-table spec, query real LCSC/SYS_LIB pins & compute JLCPCB stackup impedance.",
             "cli_sequence": [
-                "uv run agent-eda roadmap",
+                "uv run agent-eda roadmap [--path <EXISTING_EPRJ3_OR_EPRO2>]",
+                "uv run agent-eda workflow-check --path <EXISTING_EPRJ3_OR_EPRO2>",
                 "uv run agent-eda init --board <board_slug>",
                 "uv run agent-eda spec-check <WORK_DIR>/design-spec.md",
                 "uv run agent-eda parts --query \"<MCU_OR_IC>\" [--live]",
                 "uv run agent-eda lcsc-pins <LCSC_CODE> [--live]",
                 "uv run agent-eda impedance --stackup JLC04161H-7628",
             ],
-            "mcp_tools": ["eda_get_roadmap", "eda_init_workspace", "eda_spec_check", "eda_parts_search", "eda_lcsc_pins", "eda_calc_impedance"],
+            "mcp_tools": ["eda_get_roadmap", "eda_workflow_check", "eda_init_workspace", "eda_spec_check", "eda_parts_search", "eda_lcsc_pins", "eda_calc_impedance"],
             "source_modules": ["workflow_compiler.py", "spec_gate.py", "parts_catalog.py", "eda_client_bridge.py", "si_pi_engine.py"],
         },
         {
             "phase": 1,
             "id": "PHASE_1_SCHEMATIC_FIRST",
-            "title": "先画原理图并自愈（Schematic First & PinMux Self-Heal）",
-            "goal": "Agent authors structured multi-sheet topology JSON -> deterministic build (auto-hydrating missing LCSC SYS_LIB parts, never faking 1..K pins) -> PinMux/Physics/Canvas audits -> zero-drift ECO self-heal -> native client sch-drc.",
+            "title": "先画原理图并自愈（Schematic First & PinMux Self-Heal · 已有原理图则仅做只读体检）",
+            "goal": "Greenfield: author topology JSON -> `sch-build` -> `pinmux-check`/`audit`/`physics` -> `sch-patch` self-heal -> native `sch-drc`. Existing schematic: skip `sch-build`, run `pinmux-check`/`audit`/`physics`/`sch-audit`, fix via `sch-patch` only if errors found.",
             "cli_sequence": [
                 "uv run agent-eda sch-build --spec <WORK_DIR>/agent_sch_spec.json --out-dir <OUT_DIR>",
                 "uv run agent-eda pinmux-check --project <OUT_DIR>",
@@ -1065,11 +1169,11 @@ def build_agent_roadmap(*, has_knowledge_base: bool | None = None) -> dict[str, 
             "phase": 2,
             "id": "PHASE_2_RULE_LAYOUT",
             "title": "再根据规则 Layout（Rule-Driven Modular Placement & Keepouts）",
-            "goal": "Agent plans 2D zones & writes board-plan.json (anchors, proximity, critical nets), untangles MCU 4-edge pin swaps, executes rule-driven macro placement (NO EasyEDA native auto-place!), AN2867 crystal sandwich, isomorphic channel cloning, and 4-layer keepouts/220VAC slots (preserving solid L2_GND).",
+            "goal": "Agent plans 2D zones & writes board-plan.json (anchors, proximity, critical nets), untangles MCU 4-edge pin swaps, executes rule-driven macro placement (`pcb-place --plan ...`, NO EasyEDA native auto-place!), AN2867 crystal sandwich, isomorphic channel cloning, and 4-layer keepouts/220VAC slots (preserving solid L2_GND).",
             "cli_sequence": [
                 "uv run agent-eda plan-init --path <OUT_DIR> --stackup JLC04161H-7628 --out-plan <WORK_DIR>/board-plan.json",
                 "uv run agent-eda pin-swap --path <OUT_DIR> --apply-copy <OUT_DIR>",
-                "uv run agent-eda pcb-place --path <OUT_DIR>",
+                "uv run agent-eda pcb-place --path <OUT_DIR> --plan <WORK_DIR>/board-plan.json",
                 "uv run agent-eda crystal-macro --path <OUT_DIR>",
                 "uv run agent-eda clone-channels --path <OUT_DIR> [--anchor-seed ...]",
                 "uv run agent-eda keepout-gen --path <OUT_DIR>",
@@ -1120,11 +1224,37 @@ def build_agent_roadmap(*, has_knowledge_base: bool | None = None) -> dict[str, 
         },
     ]
 
-    return {
+    json_contracts = {
+        "sch_spec_v1": {
+            "schema": "agent-eda-flow/sch-spec/v1",
+            "board_name": "My_Board",
+            "board": {"width_mil": 3600, "height_mil": 2600, "layers": 4, "stackup": "JLC04161H-7628"},
+            "sheets": ["01_Power", "02_MCU"],
+            "block_instances": [{"block_id": "ind.power.buck_24v_5v_tps54360", "sheet": 1}],
+            "parts": [{"id": "U1", "mpn": "STM32H750VBT6", "lcsc": "C404010", "sheet": 2, "pins": {"6": "GND", "7": "NRST", "71": "USB_DP"}}],
+        },
+        "eco_patch_v1": {
+            "rewire_pins": [{"part_id": "U1", "pin": "71", "net": "USB_DP"}],
+            "update_parts": [{"id": "C1", "value": "1uF", "lcsc": "C15849"}],
+            "add_parts": [],
+            "remove_parts": [],
+        },
+        "board_plan_v1": {
+            "schema": "agent-eda-flow/board-plan/v1",
+            "stackup": "JLC04161H-7628",
+            "board": {"width_mil": 2400, "height_mil": 1600, "layers": 4},
+            "anchors": [{"ref": "CN1", "x": 150.0, "y": 800.0, "angle": 0, "reason": "Left edge connector"}],
+            "proximity": [{"source": "U1", "target": "C1", "max_distance_mil": 200.0, "reason": "Decap close to VDD"}],
+        },
+    }
+
+    out: dict[str, Any] = {
         "schema": "agent-eda-flow/roadmap/v1",
         "forbid_easyeda_native_autoplace": True,
         "forbid_easyeda_native_autoroute": True,
         "rule_source": rule_source,
+        "entry_branches": entry_branches,
+        "json_contracts": json_contracts,
         "phases": phases,
         "codebase_architecture": {
             "Phase 0 (Env/Rules/Catalog)": ["env_paths.py", "spec_gate.py", "parts_catalog.py", "si_pi_engine.py", "eda_client_bridge.py"],
@@ -1136,3 +1266,9 @@ def build_agent_roadmap(*, has_knowledge_base: bool | None = None) -> dict[str, 
             "Platform & Agent Plumbing": ["cli.py", "mcp_server.py", "mcp_installer.py", "eprj3_parser.py", "pcb_writer.py", "eprj3_bridge.py", "bom_optimizer.py"],
         },
     }
+    if progress_assessment is not None:
+        out["progress_assessment"] = progress_assessment
+        out["entry_mode"] = progress_assessment["entry_mode"]
+        out["start_at_phase"] = progress_assessment["start_at_phase"]
+        out["recommended_next_command"] = progress_assessment["recommended_next_command"]
+    return out

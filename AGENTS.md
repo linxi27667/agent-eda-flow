@@ -17,16 +17,23 @@
 
 ---
 
-## 2. Canonical 6-Phase Hardware Path Map
+## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v1.3.0`)
+
+Always check project progress FIRST (`uv run agent-eda workflow-check --path <PROJ>` or `eda_get_roadmap(project_path=...)`) so existing schematics or partially completed PCBs skip redundant work instead of rebuilding from zero.
 
 ```mermaid
 flowchart LR
-    P0[Phase 0: Rules & LCSC Pins<br/>roadmap / init / lcsc-pins / impedance]
-    --> P1[Phase 1: Schematic First 先画原理图<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-panel/audit -> sch-drc]
-    --> P2[Phase 2: Rule Layout 再根据规则布局<br/>plan-init -> pin-swap -> board-plan -> pcb-place -> crystal-macro/clone -> keepout-gen]
-    --> P3[Phase 3: Rule Route 再根据规则布线<br/>route-plan -> pcb-route builtin / freerouting / hybrid]
+    P0[Phase 0: Rules, Progress Check & LCSC Pins<br/>roadmap --path / workflow-check / lcsc-pins / impedance]
+    --> BR{Existing Project?}
+    BR -- No / Empty --> P1[Phase 1: Schematic First 先画原理图<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-drc]
+    BR -- Already Has Schematic --> R1[Read & Verify Schematic Only<br/>pinmux-check / audit / physics]
+    BR -- Partial PCB --> RS[Jump to Blocking Stage S2..S8]
+    P1 --> P2[Phase 2: Rule Layout 再根据规则布局<br/>plan-init -> pin-swap -> pcb-place --plan -> crystal-macro -> keepout-gen]
+    R1 --> P2
+    RS --> P2
+    P2 --> P3[Phase 3: Rule Route 再根据规则布线<br/>route-plan -> pcb-route builtin / freerouting / hybrid]
     --> P4[Phase 4: Silkscreen 再摆放丝印<br/>pcb-silk on-body-tight / smt-outside]
-    --> P5[Phase 5: Final Layout Polish & Sign-Off 最后再Layout终调/铺铜/签核<br/>review/lens/signoff -> micro-adjust & re-silk -> pcb-pour -> ground-stitch -> pcb-drc -> tapeout-signoff -> handoff]
+    --> P5[Phase 5: Final Layout Polish & Sign-Off 最后再Layout终调/铺铜/签核<br/>review/lens -> micro-adjust & re-silk -> pcb-pour -> ground-stitch -> pcb-drc -> tapeout-signoff -> handoff]
 ```
 
 *Detailed Mermaid diagram & step-by-step payloads: [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md).*

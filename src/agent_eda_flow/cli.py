@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.2.0 (47 subcommands, Agent-native `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.3.0 (47 subcommands, Progress-First & Agent-native `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 from .audit import audit_enet_data
 from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
+from .board_plan import load_board_plan
 from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
 from .eda_client_bridge import lcsc_get_pins, lcsc_search_parts, run_client_verification
@@ -125,9 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     p_bex.add_argument("--json", action="store_true")
 
     # --- PCB Placement, Routing, Pour/Fanout, Silkscreen & Specctra DSN/SES ---
-    p_plc = sub.add_parser("pcb-place", help="Satellite-bound Simulated-Annealing PCB auto-placer + AN2867/220VAC keepout synthesizer")
+    p_plc = sub.add_parser("pcb-place", help="Satellite-bound Simulated-Annealing PCB auto-placer + AN2867/220VAC keepout synthesizer (NO EasyEDA native auto-place)")
     p_plc.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_plc.add_argument("--out", default=None, help="Optional output file path (defaults to updating target in place)")
+    p_plc.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
     p_plc.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
     p_plc.add_argument("--json", action="store_true")
@@ -137,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rt.add_argument("--out", default=None, help="Optional output file path")
     p_rt.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
     p_rt.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup impedance preset")
+    p_rt.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
     p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
@@ -438,7 +441,8 @@ def main(argv: list[str] | None = None) -> int:
     p_mcpi.add_argument("--dry-run", action="store_true", help="Preview config changes without writing to disk")
     p_mcpi.add_argument("--json", action="store_true")
 
-    p_rm = sub.add_parser("roadmap", help="Print the canonical 6-phase AI Agent path map (Schematic -> Rule Layout -> Rule Route -> Silkscreen -> Final Layout Polish/Pour/Signoff), rule mode, and module map")
+    p_rm = sub.add_parser("roadmap", help="Print progress-first 3-way entry map, canonical 6-phase path, rule mode, compact JSON contracts & module map")
+    p_rm.add_argument("--path", "--project", dest="project_path", default=None, help="Optional existing .eprj3/.epro2 path to assess progress first and skip completed stages")
     p_rm.add_argument("--no-kb", action="store_true", help="Force project-only mode (simulate environment with no external knowledge base)")
     p_rm.add_argument("--json", action="store_true")
 
@@ -485,13 +489,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pcb-place":
         op = Path(args.out) if args.out else None
-        pl_res = run_pcb_place_file(Path(args.path), out_path=op, seed=args.seed, auto_resize_board=args.auto_resize_board)
+        bp = load_board_plan(Path(args.board_plan)) if args.board_plan else None
+        pl_res = run_pcb_place_file(
+            Path(args.path),
+            out_path=op,
+            seed=args.seed,
+            auto_resize_board=args.auto_resize_board,
+            board_plan=bp,
+        )
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "pcb-route":
         op = Path(args.out) if args.out else None
         fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
+        bp = load_board_plan(Path(args.board_plan)) if args.board_plan else None
         rt_res = run_pcb_route_file(
             Path(args.path),
             out_path=op,
@@ -500,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
             with_fanout_and_pour=(not args.no_pour),
             freerouting_jar=fjar,
             stackup_code=args.stackup,
+            board_plan=bp,
         )
         print(json.dumps(rt_res, ensure_ascii=False, indent=2))
         return 0 if rt_res.get("ok") else 1
@@ -943,7 +956,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if mi_res.get("ok") else 1
 
     if args.cmd == "roadmap":
-        rm_res = build_agent_roadmap(has_knowledge_base=(False if args.no_kb else None))
+        rm_res = build_agent_roadmap(
+            has_knowledge_base=(False if args.no_kb else None),
+            project_path=(Path(args.project_path) if args.project_path else None),
+        )
         print(json.dumps(rm_res, ensure_ascii=False, indent=2))
         return 0
 

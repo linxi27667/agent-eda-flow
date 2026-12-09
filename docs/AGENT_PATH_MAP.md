@@ -1,9 +1,9 @@
-# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（Agent Path & Coding Map）
+# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v1.3.0` Agent Path & Coding Map）
 
 > **致所有接入本项目的 AI Agent（无论是否挂载外部知识库）与开发者：**  
-> 1. **严禁使用嘉立创 EDA 自带的自动布局与自动布线**（代码层已彻底禁用 `pcb_Document.autoRouting` 与 `--engine client`；桌面客户端仅用于真器件 `SYS_LIB` 引脚内省、`sch-drc`/`pcb-drc`、截图与制造文件导出）。  
-> 2. **全部硬件设计与迭代权归 AI Agent 大脑**：有知识库/技能时结合知识库与本仓规则画；没有外部知识库时，**100% 依据本仓规范 + 真实 LCSC 引脚查表 + 确定性门禁独立完成设计**。  
-> 3. **严格遵守 6 阶段黄金顺向路径**：`Phase 0 规则与查脚` → `Phase 1 先画原理图` → `Phase 2 再根据规则 Layout` → `Phase 3 再根据规则布线` → `Phase 4 再摆放丝印` → `Phase 5 最后再 Layout 终调、铺铜与签核`。
+> 1. **⛔ 严禁使用嘉立创 EDA 自带的自动布局与自动布线**（代码层已彻底禁用 `pcb_Document.autoRouting` 与 `--engine client`；桌面客户端仅用于真器件 `SYS_LIB` 引脚内省、`sch-drc`/`pcb-drc`、截图与制造文件导出）。  
+> 2. **开局先看项目进度（Progress-First 三路分流）**：先调用 `eda_get_roadmap(project_path=...)` 或 `eda_workflow_check` 扫描当前工程处于哪一关。**已有原理图就跳过重画，只做 `pinmux-check`/`audit`/`physics` 体检后直接进 `Phase 2 规则 Layout`**；半成品 PCB 则从当前缺失环节续跑；空白项目才从 `Phase 1` 画起！
+> 3. **双模式知识适应 & 6 阶段黄金顺向路径**：有知识库/技能时结合知识库与本仓规则画；没有外部知识库时，**100% 依据本仓规范 + 真实 LCSC 引脚查表 + `roadmap` 返回的紧凑 JSON 契约独立完成**：`Phase 0 规则/进度/查脚` → `Phase 1 画原理图(已有则仅体检)` → `Phase 2 规则 Layout` → `Phase 3 规则布线` → `Phase 4 摆放丝印` → `Phase 5 终调 Layout、铺铜与签核`。
 
 ---
 
@@ -15,12 +15,18 @@ flowchart TD
     CHECK_KB -- 有知识库 --> KB_LOAD[读取外部知识库 + skills/agent-eda-flow/SKILL.md<br/>及 references/sch-00..07, pcb-01..06]
     CHECK_KB -- 无知识库 --> PROJ_LOAD[纯靠本仓规则: 读取 AGENTS.md + 本图<br/>+ pcb-design-workflow.md + design-spec.md]
 
-    KB_LOAD --> P0
-    PROJ_LOAD --> P0
+    KB_LOAD --> PROG
+    PROJ_LOAD --> PROG
+
+    PROG[Step 0 · 先查项目当前进度与规范<br/>eda_get_roadmap project_path + eda_workflow_check] --> ENTRY{当前工程进度?}
+    ENTRY -- "greenfield_from_zero<br/>(空白项目/无原理图)" --> P0
+    ENTRY -- "from_existing_schematic<br/>(已有原理图)" --> SCH_CHK[只读体检现有原理图: eda_pinmux_check<br/>+ eda_audit_netlist + eda_solve_physics<br/>跳过 sch-build，仅错才调 sch-patch]
+    SCH_CHK --> P2
+    ENTRY -- "resume_partial_pcb<br/>(已有半成品 PCB)" --> RESUME[按 recommended_next_command<br/>直入当前卡住的 Phase 2/3/4/5]
+    RESUME --> BAN
 
     subgraph P0 [Phase 0 · 规则装填与立创真器件查脚]
-        P0A[eda_get_roadmap / agent-eda roadmap] --> P0B[eda_init_workspace + eda_spec_check<br/>冻结五表/接口/耐压总账]
-        P0B --> P0C[eda_parts_search + eda_lcsc_pins<br/>查官方 SYS_LIB 真实物理引脚与焊盘<br/>严禁编造 1..K 假引脚]
+        P0A[eda_init_workspace + eda_spec_check<br/>冻结五表/接口/耐压总账] --> P0C[eda_parts_search + eda_lcsc_pins<br/>查官方 SYS_LIB 真实物理引脚与焊盘<br/>严禁编造 1..K 假引脚]
         P0C --> P0D[eda_calc_impedance<br/>计算目标叠层 50Ω/90Ω/100Ω 线宽]
     end
 

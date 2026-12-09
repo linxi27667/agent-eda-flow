@@ -13,6 +13,7 @@ by directly reading and writing EasyEDA Pro V4 eventual-consistency records insi
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -503,7 +504,18 @@ def write_pcb_patch(project_path: Path, patch: PcbPatch, out_path: Path | None =
             raise FileNotFoundError(f"No .epcb2 file found inside {src}")
         target_file = epcb_files[0]
         patched = apply_patch_to_container_text(target_file.read_text(encoding="utf-8", errors="replace"), patch, target_pcb_uuid)
-        dest_file = out_path.resolve() if (out_path and out_path.suffix.lower() == ".epcb2") else target_file
+        if out_path is not None:
+            resolved_out = out_path.resolve()
+            if resolved_out.suffix.lower() in {".epcb2", ".epru"}:
+                dest_file = resolved_out
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                if resolved_out != src:
+                    shutil.copytree(src, resolved_out, dirs_exist_ok=True)
+                dest_file = resolved_out / target_file.relative_to(src)
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            dest_file = target_file
         dest_file.write_text(patched, encoding="utf-8")
         return dest_file
 

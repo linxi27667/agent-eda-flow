@@ -25,13 +25,17 @@ See the full module-to-phase coding blueprint in [`docs/AGENT_PATH_MAP.md`](docs
 
 ```mermaid
 flowchart TD
-    S["Start: agent-eda roadmap / detect"] --> KB{"External KB Available?"}
+    S["Start: agent-eda roadmap --path PROJ / eda_workflow_check"] --> KB{"External KB Available?"}
     KB -- "Yes" --> KBY["Load KB + skills/agent-eda-flow/references/"]
     KB -- "No" --> KBN["Use Repo Docs + board-plan.json + lcsc-pins Only"]
-    KBY --> P0["Phase 0: 5-Table Freeze, LCSC Pin Hydration & Stackup SI"]
-    KBN --> P0
-    P0 --> P1["Phase 1: Draw Schematic First (sch-build -> pinmux-check -> sch-patch -> sch-audit -> native sch-drc)"]
-    P1 --> P2["Phase 2: Rule-Driven Layout (plan-init -> pin-swap -> pcb-place -> crystal-macro -> keepout-gen)"]
+    KBY --> E{"Check Project Progress?"}
+    KBN --> E
+    E -- "From Zero" --> P0["Phase 0: 5-Table Freeze, LCSC Pin Hydration & Stackup SI"] --> P1["Phase 1: Draw Schematic First (sch-build -> pinmux-check -> sch-patch -> native sch-drc)"]
+    E -- "Already Has Schematic" --> S1["Verify Existing Schematic Only (pinmux-check / audit / physics) -> Skip Rebuild"]
+    E -- "Partial PCB" --> RS["Jump Straight to Blocking Stage (S2..S8)"]
+    P1 --> P2["Phase 2: Rule-Driven Layout (plan-init -> pin-swap -> pcb-place --plan -> crystal-macro -> keepout-gen)"]
+    S1 --> P2
+    RS --> P2
     P2 --> P3["Phase 3: Rule-Driven Routing (route-plan -> pcb-route builtin/freerouting/hybrid | NO client autoroute)"]
     P3 --> P4["Phase 4: Silkscreen Placement (pcb-silk --style on-body-tight, Rule #7 attribution lock)"]
     P4 --> P5["Phase 5: Final Layout Micro-Adjust -> pcb-pour -> ground-stitch -> client-verify --pcb-drc --export-fab -> tapeout-signoff -> handoff"]
