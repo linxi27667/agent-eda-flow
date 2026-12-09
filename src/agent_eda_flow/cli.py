@@ -87,6 +87,13 @@ def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[s
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure UTF-8 JSON output never crashes with UnicodeEncodeError on cp1252/legacy Windows consoles
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(
         prog="agent-eda",
         description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, 45-deg A* & Specctra/Freerouting routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 10-gate PCB auditor, PR diff & MCU handoff",

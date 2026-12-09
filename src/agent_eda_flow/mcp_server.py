@@ -1102,6 +1102,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
 
 
 def run_mcp_stdio() -> int:
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     for line in sys.stdin:
         raw = line.strip()
         if not raw:
