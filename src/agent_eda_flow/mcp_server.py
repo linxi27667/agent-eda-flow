@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.4.0 (50 Agent-native tools, Progress-First & Zero-DRC 4L)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.5.0 (50 Agent-native tools, Progress-First & 100/100 Zero-DRC/D012)."""
 
 from __future__ import annotations
 

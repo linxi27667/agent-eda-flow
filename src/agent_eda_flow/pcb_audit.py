@@ -16,8 +16,17 @@ from typing import Any
 
 from .eprj3_parser import ParsedPcb, PcbPad, PcbTrack, load_project_docs, parse_pcb_from_docs
 
-HV_NET_RE = re.compile(r"(220V|AC_[LNAB]|_AC_[ABLN]|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|L_IN|N_IN)", re.IGNORECASE)
-LV_RELAY_SAFE_RE = re.compile(r"^(GND|AGND|PGND|VCC5V|VDD5V|VCC3V3|VDD3V3|VDD24V|VPP24V|ULN_|MCU_|RLY_DRV)", re.IGNORECASE)
+HV_NET_RE = re.compile(r"(220V|AC_[LNAB]|_AC_[ABLN]|AC_COM|AC_NO|AC_NC|AC_LOAD|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|L_IN|N_IN)", re.IGNORECASE)
+LV_RELAY_SAFE_RE = re.compile(r"^(GND|AGND|PGND|DGND|VCC5V|VDD5V|VCC3V3|VDD3V3|VDD24V|VPP24V|ULN_|MCU_|RLY_DRV)", re.IGNORECASE)
+LV_COIL_OR_CONTROL_RE = re.compile(r"(_COIL\b|COIL_N\d*|FREEWHEEL|FLYBACK|RLY_DRV|RELAY\d*_EN)", re.IGNORECASE)
+
+
+def is_hv_net_name(net: str) -> bool:
+    """Return True when a net name denotes real AC/HV copper rather than low-voltage relay coil/driver nets."""
+    if not net or LV_RELAY_SAFE_RE.search(net) or LV_COIL_OR_CONTROL_RE.search(net):
+        return False
+    stripped = re.sub(r"^_?(?:RELAY|RLY)_[A-Z0-9_]*?ULN\d+_\d+_", "", net, flags=re.IGNORECASE)
+    return bool(HV_NET_RE.search(stripped))
 VCAP_NET_RE = re.compile(r"(VCAP|VDDCR|PN532_DVDD)", re.IGNORECASE)
 XTAL_NET_RE = re.compile(r"(HSE|LSE|XTAL|OSC_IN|OSC_OUT|XI|XO)", re.IGNORECASE)
 RF_NET_RE = re.compile(r"^(ANT_|RF_|NFC_ANT|GNSS_ANT|4G_ANT)", re.IGNORECASE)
@@ -57,7 +66,7 @@ def _bboxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float,
 
 
 def detect_hv_nets(pcb: ParsedPcb) -> set[str]:
-    hv: set[str] = {n for n in pcb.nets if n and HV_NET_RE.search(n)}
+    hv: set[str] = {n for n in pcb.nets if is_hv_net_name(n)}
     net_comp_prefixes: dict[str, set[str]] = {}
     for des, comp in pcb.components.items():
         m = re.match(r"^([A-Za-z]+)", des)
@@ -69,13 +78,13 @@ def detect_hv_nets(pcb: ParsedPcb) -> set[str]:
     for des, comp in pcb.components.items():
         if des.upper().startswith("RLY"):
             for pad in comp.pads:
-                if not pad.net or LV_RELAY_SAFE_RE.search(pad.net):
+                if not pad.net or LV_RELAY_SAFE_RE.search(pad.net) or LV_COIL_OR_CONTROL_RE.search(pad.net):
                     continue
                 prefs = net_comp_prefixes.get(pad.net, set())
                 # Contact nets only touch RLY + terminal block (CN/J/P/F/RV), never MCU/driver IC/transistor (U/Q)
                 if not (prefs & {"U", "Q", "D", "LED", "R"}) and (prefs & {"CN", "J", "P", "TB"}):
                     hv.add(pad.net)
-                elif any(k in pad.net.upper() for k in ("COM", "NO", "NC", "AC", "LOAD", "OUT_AC", "CN21")):
+                elif any(k in pad.net.upper() for k in ("COM", "_AC_", "AC_COM", "AC_NO", "AC_NC", "LOAD", "OUT_AC", "CN21")):
                     hv.add(pad.net)
     return hv
 

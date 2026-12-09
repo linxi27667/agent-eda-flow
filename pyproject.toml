@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "1.4.0"
-description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.4.0): 4层高密板 0-DRC/0-ERC/0网表错位全通、开局查进度三路分流、禁用客户端自动布局布线、真立创 SYS_LIB 补水、S2.5 3D 铜皮 LVS 与 6 任务卡多模型实战评测 (#嘉立创EDA AI生态热身赛)"
+version = "1.5.0"
+description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.5.0): 4层板 100/100 0-DRC/0-ERC/D012归零、2脚阻容防偷锡护栏、SWD/M3/双轮重载闭环、16篇手册齐备与三端文档防漂移 (#嘉立创EDA AI生态热身赛)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

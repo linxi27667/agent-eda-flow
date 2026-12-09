@@ -11,9 +11,9 @@
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.4.0` · 47 CLI / 50 MCP）：四层高密板实现离线 `0` DRC 错误 / `0` ERC 错误 / `0` 网表错位全通、开局先查工程进度三路分流（空白从零 / 已有原理图仅体检后直进 PCB / 半成品续画）、⛔ 严禁使用嘉立创自带的自动布局与自动布线，全权由 AI Agent 大脑依据知识库或项目规则，严格按「`Phase 0 查进度/查脚定规` → `Phase 1 先画原理图(有图只体检)` → `Phase 2 再根据规则 Layout` → `Phase 3 再根据规则布线` → `Phase 4 再摆放丝印` → `Phase 5 最后再 Layout 终调、铺铜与签核`」全流程设计迭代。确定性物理计算、真 `SYS_LIB` 实时补水、结构化建图/零漂移 ECO、宏布局、四层 100% 零飞线布通与 `S2.5` + 四源光绘签核全部由本引擎护栏执行。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.5.0` · 47 CLI / 50 MCP）：四层高密板实现离线 `0` DRC 错误 / `0` 警告（`100/100`，`D012=0`）/ `0` ERC 错误 / `0` 网表错位 / `2-pin` 阻容阻焊堤护栏全通、开局先查工程进度三路分流（空白从零 / 已有原理图仅体检后直进 PCB / 半成品续画）、⛔ 严禁使用嘉立创自带的自动布局与自动布线，全权由 AI Agent 大脑依据知识库或项目规则，严格按「`Phase 0 查进度/查脚定规` → `Phase 1 先画原理图(有图只体检)` → `Phase 2 再根据规则 Layout` → `Phase 3 再根据规则布线` → `Phase 4 再摆放丝印` → `Phase 5 最后再 Layout 终调、铺铜与签核`」全流程设计迭代。确定性物理计算、真 `SYS_LIB` 实时补水、结构化建图/零漂移 ECO、宏布局、四层 100% 零飞线布通与 `S2.5` + 双轮磁盘重载四源光绘签核全部由本引擎护栏执行。**
 
-- **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 14 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
+- **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 16 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`），原生嘉立创专业版 CLI（`lceda-pro`）**仅用于** `SYS_LIB` 器件引脚内省、原件同步、高清截图、`sch-drc`/`pcb-drc` 与 Gerber 导出，绝不调用客户端自动布局/自动布线。
 
 ---
@@ -25,7 +25,7 @@
 ```mermaid
 flowchart TD
     A[AI Agent 接手任务<br/>调 agent-eda roadmap --path PROJ / workflow-check] --> B{有无知识库?}
-    B -- 有知识库 --> KB[读知识库 + skills/agent-eda-flow/SKILL.md<br/>与 14 篇实战手册]
+    B -- 有知识库 --> KB[读知识库 + skills/agent-eda-flow/SKILL.md<br/>与 16 篇实战手册]
     B -- 无知识库 --> NO_KB[全权按本项目 AGENTS.md + docs/AGENT_PATH_MAP.md<br/>+ design-spec.md / board-plan.json]
     KB --> C{先查项目进度?}
     NO_KB --> C

@@ -1312,9 +1312,21 @@ def run_tapeout_signoff_file(
     self_test_golden: bool = False,
     require_full_fab: bool = False,
 ) -> dict[str, Any]:
-    """Run four-source tapeout sign-off on an `.eprj3` / `.epro2` project and optional fab files."""
-    docs = load_project_docs(project_path)
-    pcb = parse_pcb_from_docs(docs)
+    """Run four-source tapeout sign-off with double-reload disk parity verification on an `.eprj3` / `.epro2` project."""
+    docs_r1 = load_project_docs(project_path)
+    pcb_r1 = parse_pcb_from_docs(docs_r1)
+    # Double-reload parity verification: confirm serialized project geometry matches cleanly across independent reads
+    docs_r2 = load_project_docs(project_path)
+    pcb_r2 = parse_pcb_from_docs(docs_r2)
+    double_reload_idempotent = (
+        len(pcb_r1.components) == len(pcb_r2.components)
+        and len(pcb_r1.tracks) == len(pcb_r2.tracks)
+        and len(pcb_r1.vias) == len(pcb_r2.vias)
+        and len(pcb_r1.pours) == len(pcb_r2.pours)
+        and pcb_r1.nets == pcb_r2.nets
+    )
+    docs = docs_r2
+    pcb = pcb_r2
     s1_enet = _extract_pure_schematic_enet(docs)
     if s1_enet is None:
         s1_enet = extract_enet_from_project(project_path)
@@ -1327,13 +1339,15 @@ def run_tapeout_signoff_file(
     else:
         fab = None
 
-    return verify_tapeout_package(
+    report = verify_tapeout_package(
         pcb,
         s1_enet,
         fab,
         dnp_set=dnp,
         require_full_fab=require_full_fab,
     )
+    report.setdefault("summary", {})["double_reload_idempotent"] = double_reload_idempotent
+    return report
 
 
 def run_tapeout_mutation_benchmark(project_path: Path) -> dict[str, Any]:

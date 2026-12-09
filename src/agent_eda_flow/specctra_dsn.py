@@ -20,7 +20,7 @@ from typing import Any
 
 from .env_paths import detect_external_autorouters
 from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
-from .pcb_audit import HV_NET_RE, RF_NET_RE
+from .pcb_audit import RF_NET_RE, is_hv_net_name
 from .pcb_writer import PcbPatch, TrackSpec, ViaSpec, write_pcb_patch
 
 PLANE_NET_SET = {
@@ -253,7 +253,7 @@ def export_pcb_to_dsn(
             continue
         qnet = _q(net_name)
         network.append(["net", qnet, ["pins", *pin_refs]])
-        if HV_NET_RE.search(net_name):
+        if is_hv_net_name(net_name):
             hv_nets.append(qnet)
         elif RF_NET_RE.search(net_name):
             rf_nets.append(qnet)

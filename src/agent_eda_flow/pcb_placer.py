@@ -27,7 +27,7 @@ from typing import Any
 
 from .board_plan import BoardPlan, find_pad, split_pad
 from .eprj3_parser import ParsedPcb, PcbComponent, load_project_docs, parse_pcb_from_docs
-from .pcb_audit import HV_NET_RE
+from .pcb_audit import is_hv_net_name
 from .pcb_writer import (
     CutoutSlotSpec,
     PcbPatch,
@@ -914,6 +914,16 @@ def synthesize_an2867_crystal_tracks(
         u_xc, v_xc = _uv((xx, xy))
         is_4pad_xtal = len(pcb.components[xtal_des].pads) >= 4
 
+        def _emit_uv_octi(net_o: str, ua: float, va: float, ub: float, vb: float) -> None:
+            du_o, dv_o = ub - ua, vb - va
+            if abs(du_o) < 0.05 or abs(dv_o) < 0.05 or abs(abs(du_o) - abs(dv_o)) < 0.05:
+                _emit_poly(net_o, [(ua, va), (ub, vb)])
+            else:
+                diag_o = min(abs(du_o), abs(dv_o))
+                um = ub if abs(du_o) <= abs(dv_o) else ua + math.copysign(diag_o, du_o)
+                vm = vb if abs(dv_o) <= abs(du_o) else va + math.copysign(diag_o, dv_o)
+                _emit_poly(net_o, [(ua, va), (um, vm), (ub, vb)])
+
         for osc_net, cap_des, ic_pt in ((cl["net_a"], cl.get("cap_a"), pa), (cl["net_b"], cl.get("cap_b"), pb)):
             x_pt = next(((x, y) for x, y, _, _, pn, _ in x_pads if pn == osc_net), None)
             if x_pt is None:
@@ -938,7 +948,7 @@ def synthesize_an2867_crystal_tracks(
                     sgn = 1.0 if dv1 >= 0 else -1.0
                     _emit_poly(osc_net, [(u_ic, v_ic), (u_cp, v_ic + sgn * du1), (u_cp, v_cp)])
                 else:
-                    _emit_poly(osc_net, [(u_ic, v_ic), (u_cp, v_cp)])
+                    _emit_uv_octi(osc_net, u_ic, v_ic, u_cp, v_cp)
 
                 # Leg 2: Cap.sig -> X.OSC (direct near-pad or 45-deg central channel glide to far diagonal pad!)
                 du2 = u_xt - u_cp
@@ -956,14 +966,14 @@ def synthesize_an2867_crystal_tracks(
                     sgn2 = 1.0 if dv2 >= 0 else -1.0
                     _emit_poly(osc_net, [(u_cp, v_cp), (u_cp + du2, v_cp + sgn2 * du2), (u_xt, v_xt)])
                 else:
-                    _emit_poly(osc_net, [(u_cp, v_cp), (u_xt, v_xt)])
+                    _emit_uv_octi(osc_net, u_cp, v_cp, u_xt, v_xt)
             else:
                 du = u_xt - u_ic
                 dv = v_xt - v_ic
                 if du >= abs(dv):
                     _emit_poly(osc_net, [(u_ic, v_ic), (u_xt - abs(dv), v_ic), (u_xt, v_xt)])
                 else:
-                    _emit_poly(osc_net, [(u_ic, v_ic), (u_xt, v_xt)])
+                    _emit_uv_octi(osc_net, u_ic, v_ic, u_xt, v_xt)
 
     return tracks
 
@@ -1001,7 +1011,7 @@ def synthesize_emc_keepouts_and_slots(
         cw, ch = _comp_size(c_obj)
         return (c_obj.x - cw / 2.0, c_obj.y - ch / 2.0, c_obj.x + cw / 2.0, c_obj.y + ch / 2.0)
 
-    hv_nets = {n for n in pcb.nets if HV_NET_RE.search(n)}
+    hv_nets = {n for n in pcb.nets if is_hv_net_name(n)}
     relay_lv_xs: list[float] = []
     relay_hv_xs: list[float] = []
     relay_ys: list[float] = []
@@ -1169,11 +1179,16 @@ def synthesize_emc_keepouts_and_slots(
                 p_types = ["TRACK", "COPPER", "PLANE"] if clid in {15, 16} else ["COPPER", "PLANE"]
                 regions.append(RegionSpec(layer_id=clid, polygon=poly_hv, prohibit_types=p_types, name=f"KEEP_HV_ALL_{des}_L{clid}"))
 
-        # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` zero-pad holes) inner-layer anti-burr pullback
-        if u_des in {"TP1", "TP2", "TP3", "TP4"} and not pads_world and has_4layer:
-            m3_poly = _rect_poly(cx - 105.0, cy - 105.0, cx + 105.0, cy + 105.0)
-            for ilid in (15, 16):
-                regions.append(RegionSpec(layer_id=ilid, polygon=m3_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_ANTIBURR_L{ilid}_{des}"))
+        # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` / `M3*` / `HOLE*` zero-pad holes):
+        #     `r >= 145 mil` top/bottom screw-head/copper keepout + inner-layer `>= 115 mil` anti-burr pullback
+        if (u_des in {"TP1", "TP2", "TP3", "TP4"} or re.match(r"^(M3|MH|HOLE)\d*$", u_des)) and not pads_world:
+            m3_outer_poly = _rect_poly(cx - 145.0, cy - 145.0, cx + 145.0, cy + 145.0)
+            for olid in (l_id for l_id in (1, 2) if l_id in copper_layers):
+                regions.append(RegionSpec(layer_id=olid, polygon=m3_outer_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_BODY_KEEPOUT_L{olid}_{des}"))
+            if has_4layer:
+                m3_inner_poly = _rect_poly(cx - 115.0, cy - 115.0, cx + 115.0, cy + 115.0)
+                for ilid in (15, 16):
+                    regions.append(RegionSpec(layer_id=ilid, polygon=m3_inner_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_ANTIBURR_L{ilid}_{des}"))
 
     # Synthesize unified 220VAC Primary<->Secondary 4-Layer No-Wires Barrier + Segmented 1.60mm (63 mil) Milled Slots!
     if relay_lv_xs and relay_hv_xs:
@@ -1285,7 +1300,7 @@ def auto_place_pcb(
         for p in c.pads:
             if not p.net:
                 continue
-            if HV_NET_RE.search(p.net):
+            if is_hv_net_name(p.net):
                 hv_refs.add(des)
             if VCAP_OR_XTAL_RE.search(p.net) and des.upper().startswith(("C", "X", "Y")):
                 vcap_refs.add(des)
@@ -1447,15 +1462,18 @@ def auto_place_pcb(
                 inline_chains[d] = (sorted(touched_conns)[0], sorted(touched_ics)[0], t_ratio)
                 continue
 
-        # Otherwise bind passive satellite to its tightest-coupled master IC/connector
+        # Otherwise bind passive satellite to its tightest-coupled master IC/connector (prefer ICs over edge connectors!)
         best_parent: tuple[float, str, float, float] | None = None
         for p in comps[d].pads:
             if not p.net or POWER_RAIL_RE.match(p.net):
                 continue
-            peers = [m for m in net_members.get(p.net, []) if m[0] in master_set and m[0] != d]
+            peers = sorted(
+                [m for m in net_members.get(p.net, []) if m[0] in master_set and m[0] != d],
+                key=lambda m: (0 if m[0] not in conn_set else 1, m[0]),
+            )
             if peers:
                 par_d, pdx, pdy, _ba = peers[0]
-                prio = 10.0 if VCAP_OR_XTAL_RE.search(p.net) else 2.0
+                prio = 10.0 if VCAP_OR_XTAL_RE.search(p.net) else (3.0 if par_d not in conn_set else 1.5)
                 if best_parent is None or prio > best_parent[0]:
                     pw, ph = _comp_size(comps[par_d])
                     sw, sh = _comp_size(comps[d])
@@ -1504,7 +1522,7 @@ def auto_place_pcb(
             for cand_a in (0.0, 180.0, 90.0, 270.0):
                 wp = _world_pads_for_comp(rcomp, (0.0, 0.0, cand_a, rcomp.layer_id))
                 lv_xs = [px for px, _, _, _, pn, _ in wp if POWER_RAIL_RE.match(pn or "") or "COIL" in (pn or "").upper()]
-                hv_xs = [px for px, _, _, _, pn, _ in wp if pn and (HV_NET_RE.search(pn) or (not POWER_RAIL_RE.match(pn) and "COIL" not in pn.upper()))]
+                hv_xs = [px for px, _, _, _, pn, _ in wp if pn and (is_hv_net_name(pn) or (not POWER_RAIL_RE.match(pn) and "COIL" not in pn.upper()))]
                 if lv_xs and hv_xs:
                     sep = (sum(hv_xs) / len(hv_xs)) - (sum(lv_xs) / len(lv_xs))
                     # Strongly prefer horizontal LV-left / HV-right separation for vertical 1.6mm milled creepage slot!
@@ -1518,12 +1536,27 @@ def auto_place_pcb(
             locked_relays.add(rdes)
             subcircuit_macros_bound += 1
 
-    for idx, cd in enumerate(lv_conns):
+    debug_port_re = re.compile(r"(SWD|SWCLK|SWDIO|JTAG|DEBUG|BOOT|PROG|DBG_|UART.*(?:TX|RX))", re.IGNORECASE)
+    debug_conns = [
+        cd for cd in lv_conns
+        if any(debug_port_re.search(p.net or "") for p in comps[cd].pads)
+        or debug_port_re.search(comps[cd].mpn or "")
+    ]
+    std_lv_conns = [cd for cd in lv_conns if cd not in set(debug_conns)]
+
+    for idx, cd in enumerate(debug_conns):
+        w, _h = _comp_size(comps[cd])
+        frac = (idx + 1) / (len(debug_conns) + 1)
+        pos[cd] = (_snap5(ix1 + w / 2.0), _snap5(iy1 + (0.36 + 0.26 * frac) * (iy2 - iy1)), 0.0, 1)
+
+    for idx, cd in enumerate(std_lv_conns):
         w, h = _comp_size(comps[cd])
         edge = idx % 3
-        frac = ((idx // 3) + 1) / ((len(lv_conns) // 3) + 2)
+        frac = ((idx // 3) + 1) / ((len(std_lv_conns) // 3) + 2)
         if edge == 0:
-            pos[cd] = (_snap5(ix1 + w / 2.0), _snap5(iy1 + frac * (iy2 - iy1)), 0.0, 1)
+            # Avoid mid-left debug corridor occupied by SWD/UART connectors when debug_conns present
+            y_band = iy1 + (0.14 if idx % 2 == 0 else 0.80) * (iy2 - iy1) if debug_conns else iy1 + frac * (iy2 - iy1)
+            pos[cd] = (_snap5(ix1 + w / 2.0), _snap5(y_band), 0.0, 1)
         elif edge == 1:
             pos[cd] = (_snap5(ix1 + frac * (ix2 - ix1) * 0.75), _snap5(iy2 - h / 2.0), 0.0, 1)
         else:
@@ -1688,20 +1721,70 @@ def auto_place_pcb(
                     if ox < oy:
                         s = 1.0 if dx >= 0 else -1.0
                         if not d1_locked:
-                            x1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, x1 - s * full_x)))
+                            nx1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, x1 - s * full_x)))
+                            # Unstick component if trapped against board wall on the wrong side of a locked edge neighbor
+                            if d2_locked and abs(nx1 - x1) < 1.0:
+                                nx1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, b2[2] + w1 / 2.0 + clearance if x1 < x2 else b2[0] - w1 / 2.0 - clearance)))
+                            x1 = nx1
                         if not d2_locked:
-                            x2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, x2 + s * full_x)))
+                            nx2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, x2 + s * full_x)))
+                            if d1_locked and abs(nx2 - x2) < 1.0:
+                                nx2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, b1[2] + w2 / 2.0 + clearance if x2 < x1 else b1[0] - w2 / 2.0 - clearance)))
+                            x2 = nx2
                     else:
                         s = 1.0 if dy >= 0 else -1.0
                         if not d1_locked:
-                            y1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, y1 - s * full_y)))
+                            ny1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, y1 - s * full_y)))
+                            if d2_locked and abs(ny1 - y1) < 1.0:
+                                ny1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, b2[3] + h1 / 2.0 + clearance if y1 < y2 else b2[1] - h1 / 2.0 - clearance)))
+                            y1 = ny1
                         if not d2_locked:
-                            y2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, y2 + s * full_y)))
+                            ny2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, y2 + s * full_y)))
+                            if d1_locked and abs(ny2 - y2) < 1.0:
+                                ny2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, b1[3] + h2 / 2.0 + clearance if y2 < y1 else b1[1] - h2 / 2.0 - clearance)))
+                            y2 = ny2
                     pos[d1] = (x1, y1, a1, l1)
                     pos[d2] = (x2, y2, a2, l2)
                     b1 = (x1 - w1 / 2.0, y1 - h1 / 2.0, x1 + w1 / 2.0, y1 + h1 / 2.0)
         if not moved_any:
             break
+
+    # 5a. Guaranteed Escape Sweep for any movable part still wedged between locked macros/edge connectors
+    for d in all_movable:
+        if d in locked_refs:
+            continue
+        xd, yd, ad, ld = pos[d]
+        wd, hd = _rotated_comp_size(comps[d], ad)
+
+        def _overlaps_any(cx_c: float, cy_c: float, _d: str = d, _wd: float = wd, _hd: float = hd, _ld: int = ld) -> bool:
+            bc = (cx_c - _wd / 2.0, cy_c - _hd / 2.0, cx_c + _wd / 2.0, cy_c + _hd / 2.0)
+            for od in all_movable:
+                if od == _d:
+                    continue
+                ox0, oy0, oa0, ol0 = pos[od]
+                if ol0 != _ld:
+                    continue
+                ow, oh = _rotated_comp_size(comps[od], oa0)
+                bo = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
+                if _boxes_overlap_area(bc, bo, margin=_pair_clearance(_d, od)) > 0.0:
+                    return True
+            return False
+
+        if _overlaps_any(xd, yd):
+            found_free: tuple[float, float] | None = None
+            for rad in range(45, 720, 45):
+                cands_esc: list[tuple[float, float]] = []
+                for ux, uy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    scale = 0.7071 if (ux != 0 and uy != 0) else 1.0
+                    tx = _snap5(min(ix2 - wd / 2.0, max(ix1 + wd / 2.0, xd + ux * rad * scale)))
+                    ty = _snap5(min(iy2 - hd / 2.0, max(iy1 + hd / 2.0, yd + uy * rad * scale)))
+                    if not _overlaps_any(tx, ty):
+                        cands_esc.append((tx, ty))
+                if cands_esc:
+                    found_free = min(cands_esc, key=lambda pt: math.hypot(pt[0] - xd, pt[1] - yd))
+                    break
+            if found_free is not None:
+                pos[d] = (found_free[0], found_free[1], ad, ld)
 
     # 5b. Post-Legalization Passive Row Regularization (snap nearby free 2-pin passives onto clean 25-mil rails)
     passives_row_aligned = 0

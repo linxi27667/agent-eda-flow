@@ -43,7 +43,7 @@ from .eprj3_parser import (
     load_project_docs,
     parse_pcb_from_docs,
 )
-from .pcb_audit import HV_NET_RE, audit_pcb_file
+from .pcb_audit import audit_pcb_file, is_hv_net_name
 from .pcb_placer import discover_crystal_clusters
 from .pcb_writer import PcbPatch, PlacementUpdate, TrackSpec, ViaSpec, write_pcb_patch
 from .sch_engine import parse_schematics_from_docs
@@ -769,7 +769,7 @@ def build_staged_coroute_plan(
             waves["W1_RF_50OHM_ZERO_STUB"].append(net)
         elif DIFF_CLK_NET_RE.search(net):
             waves["W2_DIFF_90_100OHM_AND_CLK"].append(net)
-        elif HV_NET_RE.search(net) or POWER_TRUNK_NET_RE.search(net):
+        elif is_hv_net_name(net) or POWER_TRUNK_NET_RE.search(net):
             waves["W3_HV_220VAC_AND_24V_TRUNKS"].append(net)
         elif GLOBAL_RAIL_RE.match(net):
             waves["W6_PLANES_DOGBONES_AND_STITCH"].append(net)

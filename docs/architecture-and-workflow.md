@@ -1,5 +1,9 @@
 # EasyEDA 自动化架构与端到端流程
 
+> **架构总入口声明（`agent-eda-flow v1.5.0`）**：
+> - **现行 6 阶段主引擎（必读）**：请优先阅读 [`AGENT_PATH_MAP.md`](AGENT_PATH_MAP.md) 或执行 `uv run agent-eda roadmap`。`agent-eda`（47 CLI / 50 MCP）直接读写 V4 `.eprj3` / `.epro2` 执行原理图编译（`sch-build` / `sch-patch`）、物理/PinMux 校验、规则驱动 `pcb-place --plan`、规则布线 `pcb-route --engine builtin|freerouting|hybrid`、避孔丝印与四源 `S2.5` LVS 签核，**不依赖后台 daemon 或 `.eext` 浏览器连接器**。
+> - **真机客户端与旧栈边界（第 1～5 节适用范围）**：下方第 1～5 节仅用于**嘉立创客户端只读校验（`client-verify --sch-drc / --pcb-drc / --export-fab / 截图`）与历史桥接对照**；自 `v1.3.0` 起已在代码与门禁层**严禁调用嘉立创客户端自带自动布局 / 自动布线**。
+
 本文是跨 agent 的通用操作流程。它说明工具如何衔接、写入前后如何建立证据，以及哪里必须停止交由用户判断。具体板卡的电气约束仍由当次项目文件、芯片手册和用户给出的目标决定。
 
 ## 快速检查表

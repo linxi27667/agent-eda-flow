@@ -24,7 +24,7 @@ from typing import Any
 
 from .board_plan import BoardPlan
 from .eprj3_parser import ParsedPcb, PcbPad, load_project_docs, parse_pcb_from_docs
-from .pcb_audit import DIFF_SUFFIX_PAIRS, HV_NET_RE, RF_NET_RE
+from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, is_hv_net_name
 from .pcb_placer import discover_crystal_clusters, synthesize_an2867_crystal_tracks
 from .pcb_writer import PcbPatch, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
 from .si_pi_engine import build_stackup_design_profile
@@ -71,7 +71,7 @@ def _select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
 
 
 def _net_width_for_profile(net: str, profile: dict[str, Any] | None = None) -> float:
-    if HV_NET_RE.search(net):
+    if is_hv_net_name(net):
         return 50.0
     if RF_NET_RE.search(net):
         if profile:
@@ -145,18 +145,51 @@ def _chamfer_90deg_polyline(pts: list[tuple[float, float]], chamfer_mil: float =
     return _merge_collinear_points(out)
 
 
+TWO_PIN_PASSIVE_RE = re.compile(r"^(R|C|LED|D)\d+$", re.IGNORECASE)
+
+
+def _collect_two_pin_smd_pad_ids(pcb: ParsedPcb) -> set[int]:
+    """Return object ids of 2-pin SMD passive pads requiring a >=5.6 mil solder-mask via dam."""
+    ids: set[int] = set()
+    for des, comp in pcb.components.items():
+        if len(comp.pads) != 2 or not TWO_PIN_PASSIVE_RE.match(des):
+            continue
+        for p in comp.pads:
+            if p.hole_d <= 0 and max(p.width, p.height) <= 95.0:
+                ids.add(id(p))
+    return ids
+
+
 def _octilinear_bridge(p_exact: tuple[float, float], p_grid: tuple[float, float]) -> list[tuple[float, float]]:
-    px, py = p_exact
-    gx, gy = p_grid
+    px, py = round(p_exact[0], 3), round(p_exact[1], 3)
+    gx, gy = round(p_grid[0], 3), round(p_grid[1], 3)
     dx, dy = gx - px, gy - py
     if math.hypot(dx, dy) < 0.05:
-        return [p_exact]
+        return [(px, py)]
     adx, ady = abs(dx), abs(dy)
     if abs(adx - ady) < 0.05 or adx < 0.05 or ady < 0.05:
-        return [p_exact, p_grid]
+        return [(px, py), (gx, gy)]
     diag = min(adx, ady)
-    mid = (px + math.copysign(diag, dx), py + math.copysign(diag, dy))
-    return [p_exact, mid, p_grid]
+    mx = gx if adx <= ady else round(px + math.copysign(diag, dx), 3)
+    my = gy if ady <= adx else round(py + math.copysign(diag, dy), 3)
+    return [(px, py), (mx, my), (gx, gy)]
+
+
+def _octilinear_bridge_variants(p_exact: tuple[float, float], p_grid: tuple[float, float]) -> list[list[tuple[float, float]]]:
+    """Return strictly 0/45/90-deg pad->grid bridge candidates (diag-first and ortho-first)."""
+    br1 = _octilinear_bridge(p_exact, p_grid)
+    if len(br1) <= 2:
+        return [br1]
+    px, py = br1[0]
+    gx, gy = br1[-1]
+    dx, dy = gx - px, gy - py
+    adx, ady = abs(dx), abs(dy)
+    diag = min(adx, ady)
+    # Ortho-first walks straight out along the dominant axis before 45-deg elbow into grid point
+    mx2 = px if adx <= ady else round(gx - math.copysign(diag, dx), 3)
+    my2 = py if ady <= adx else round(gy - math.copysign(diag, dy), 3)
+    br2 = [(px, py), (mx2, my2), (gx, gy)]
+    return [br1, br2] if br2 != br1 else [br1]
 
 
 def _seg_to_point_dist(x1: float, y1: float, x2: float, y2: float, px: float, py: float) -> float:
@@ -339,6 +372,7 @@ def _rescue_unrouted_fine_grid_once(
     rx_lo, ry_lo, rx_hi, ry_hi = bx1 + inset, by1 + inset, bx2 - inset, by2 - inset
     fg = 7.5
     pad_gaps = _compute_component_pad_gaps(pcb)
+    two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
 
     def _to_fg(wx: float, wy: float) -> tuple[int, int]:
         return (int(round((wx - rx_lo) / fg)), int(round((wy - ry_lo) / fg)))
@@ -403,11 +437,17 @@ def _rescue_unrouted_fine_grid_once(
         r_via = via_r + clr_trk_paint
         vx0, vy0 = _to_fg(px1 - r_via, py1 - r_via)
         vx1, vy1 = _to_fg(px2 + r_via, py2 + r_via)
+        is_2p_smd = id(p) in two_pin_smd_ids
         for ix in range(max(0, vx0), min(max_ix, vx1) + 1):
             for iy in range(max(0, vy0), min(max_iy, vy1) + 1):
                 wx, wy = _from_fg(ix, iy)
-                if _point_to_rect_dist(wx, wy, px1, py1, px2, py2) <= r_via:
-                    via_occ.setdefault((ix, iy), set()).add(owner)
+                dist_edge = _point_to_rect_dist(wx, wy, px1, py1, px2, py2)
+                if dist_edge <= r_via:
+                    if is_2p_smd:
+                        # Prevent same-net via-in-pad solder wicking / tombstoning on 2-pin SMD passives
+                        hard_via_blk.add((ix, iy))
+                    else:
+                        via_occ.setdefault((ix, iy), set()).add(owner)
 
     def _paint_track(t: TrackSpec) -> None:
         if t.layer_id not in {1, 2}:
@@ -553,7 +593,7 @@ def _rescue_unrouted_fine_grid_once(
     still_unrouted: list[dict[str, Any]] = []
 
     for net, pa, pb, base_w in unrouted_edges:
-        is_hv = bool(HV_NET_RE.search(net))
+        is_hv = is_hv_net_name(net)
         if is_hv:
             rw_candidates = (min(base_w, 30.0), 18.0)
         elif has_fine_pitch:
@@ -570,15 +610,18 @@ def _rescue_unrouted_fine_grid_once(
             chosen_rw = rw
             extra_rad = max(0, int(math.ceil((rw / 2.0 - half_rw_nom) / fg)))
 
-            # Attempt 0: Direct clean octilinear bridge on same layer
+            # Attempt 0: Direct clean octilinear bridge on same layer (diag-first or ortho-first)
             for lid in s_lids:
                 if lid in g_lids:
-                    br0 = _merge_collinear_points(_octilinear_bridge((pa.x, pa.y), (pb.x, pb.y)))
-                    if len(br0) >= 2 and all(
-                        _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, max(4.5, clr_stub))
-                        for p1, p2 in zip(br0, br0[1:], strict=False)
-                    ):
-                        solved_path = [(lid, pt[0], pt[1]) for pt in br0]
+                    for br0_raw in _octilinear_bridge_variants((pa.x, pa.y), (pb.x, pb.y)):
+                        br0 = _merge_collinear_points(br0_raw)
+                        if len(br0) >= 2 and all(
+                            _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, max(4.5, clr_stub))
+                            for p1, p2 in zip(br0, br0[1:], strict=False)
+                        ):
+                            solved_path = [(lid, pt[0], pt[1]) for pt in br0]
+                            break
+                    if solved_path is not None:
                         break
             if solved_path is not None:
                 break
@@ -629,14 +672,18 @@ def _rescue_unrouted_fine_grid_once(
                                 continue
                             wx_g, wy_g = _from_fg(nix, niy)
                             nd = (lid, nix, niy)
-                            if nd not in store and _stub_clears_all(pad_ref.x, pad_ref.y, wx_g, wy_g, lid, rw, net, clr_stub):
-                                store[nd] = (
-                                    [(lid, pad_ref.x, pad_ref.y), (lid, wx_g, wy_g)]
-                                    if is_start
-                                    else [(lid, wx_g, wy_g), (lid, pad_ref.x, pad_ref.y)]
-                                )
-                                break
-                    # 2. Concentric ring scan covering full pad perimeter before early break
+                            if nd not in store:
+                                for br_ax in _octilinear_bridge_variants((pad_ref.x, pad_ref.y), (wx_g, wy_g)):
+                                    if len(br_ax) >= 2 and all(
+                                        _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
+                                        for p1, p2 in zip(br_ax, br_ax[1:], strict=False)
+                                    ):
+                                        seq_ax = [(lid, pt[0], pt[1]) for pt in br_ax]
+                                        store[nd] = seq_ax if is_start else list(reversed(seq_ax))
+                                        break
+                                if nd in store:
+                                    break
+                    # 2. Concentric ring scan covering full pad perimeter before early break (strictly octilinear bridges)
                     for rad in range(0, max(14, min_full_rad + 4)):
                         if len(store) >= 8 and rad >= min_full_rad:
                             break
@@ -649,12 +696,17 @@ def _rescue_unrouted_fine_grid_once(
                                 if nd in store or not _cell_free(lid, nix, niy):
                                     continue
                                 wx_g, wy_g = _from_fg(nix, niy)
-                                if _stub_clears_all(pad_ref.x, pad_ref.y, wx_g, wy_g, lid, rw, net, clr_stub):
-                                    store[nd] = (
-                                        [(lid, pad_ref.x, pad_ref.y), (lid, wx_g, wy_g)]
-                                        if is_start
-                                        else [(lid, wx_g, wy_g), (lid, pad_ref.x, pad_ref.y)]
-                                    )
+                                for br_rg in _octilinear_bridge_variants((pad_ref.x, pad_ref.y), (wx_g, wy_g)):
+                                    if len(br_rg) >= 2 and all(
+                                        _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
+                                        for p1, p2 in zip(br_rg, br_rg[1:], strict=False)
+                                    ):
+                                        seq_rg = [(lid, pt[0], pt[1]) for pt in br_rg]
+                                        store[nd] = seq_rg if is_start else list(reversed(seq_rg))
+                                        break
+                                    if len(br_rg) == 1:
+                                        store[nd] = [(lid, pad_ref.x, pad_ref.y), (lid, wx_g, wy_g)] if is_start else [(lid, wx_g, wy_g), (lid, pad_ref.x, pad_ref.y)]
+                                        break
                                 if len(store) >= 24:
                                     break
                             if len(store) >= 24:
@@ -1020,6 +1072,7 @@ def route_pcb_builtin(
         return (round(gx0 + ix * grid_mil, 3), round(gy0 + iy * grid_mil, 3))
 
     pad_gaps = _compute_component_pad_gaps(pcb)
+    two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
     has_fine_pitch = any(g < 16.0 for g in pad_gaps.values())
     pad_owner: dict[tuple[int, int, int], set[str]] = {}
     via_blocked: set[tuple[int, int]] = set()
@@ -1051,8 +1104,8 @@ def route_pcb_builtin(
                     via_blocked.add((ix, iy))
                     for li in p_layers:
                         pad_owner.setdefault((li, ix, iy), set()).add(owner_key)
-            if fabrication is not None:
-                v_clr = clearance + via_diameter / 2.0 + 0.5
+            if fabrication is not None or id(p) in two_pin_smd_ids:
+                v_clr = (clearance + via_diameter / 2.0 + 0.5) if fabrication is not None else (via_diameter / 2.0 + 5.8)
                 vix0, viy0 = to_grid(px1 - v_clr, py1 - v_clr)
                 vix1, viy1 = to_grid(px2 + v_clr, py2 + v_clr)
                 for vix in range(vix0, vix1 + 1):
@@ -1103,7 +1156,7 @@ def route_pcb_builtin(
             )
             prio = dist * (
                 0.10
-                if HV_NET_RE.search(net)
+                if is_hv_net_name(net)
                 else (0.20 if HS_NET_RE.search(net) or RF_NET_RE.search(net) or DIFF_100_RE.search(net) or USB_DIFF_RE.search(net) else 1.0)
             )
             net_edges.append((prio, pa, pb))
@@ -2035,6 +2088,7 @@ def synthesize_post_route_fanout_and_pours(
     plane_pads_total = 0
     plane_pads_connected = 0
     pad_gaps = _compute_component_pad_gaps(pcb)
+    two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
 
     for des, comp in sorted(pcb.components.items()):
         if not des.upper().startswith("U"):
@@ -2214,13 +2268,15 @@ def synthesize_post_route_fanout_and_pours(
                         connected = True
 
                 if not connected:
+                    dam_fallback = 5.6 if id(p) in two_pin_smd_ids else -999.0
+                    span_r = 144 if id(p) in two_pin_smd_ids else 90
                     pocket_pts = sorted(
-                        [(ox_p, oy_p) for ox_p in range(-84, 90, 6) for oy_p in range(-84, 90, 6)],
+                        [(ox_p, oy_p) for ox_p in range(-span_r + 6, span_r, 6) for oy_p in range(-span_r + 6, span_r, 6)],
                         key=lambda xy: math.hypot(xy[0], xy[1]),
                     )
                     for ox_p, oy_p in pocket_pts:
                         vx_p, vy_p = round(p.x + ox_p, 2), round(p.y + oy_p, 2)
-                        if not _via_legal(vx_p, vy_p, 12.1, p.net, min_smd_dam=-999.0):
+                        if not _via_legal(vx_p, vy_p, 12.1, p.net, min_smd_dam=dam_fallback):
                             continue
                         br_p = _merge_collinear_points(_octilinear_bridge((p.x, p.y), (vx_p, vy_p)))
                         if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, 6.0 if is_fine_pad else 10.0, p.net, pad_clr=5.1, track_clr=5.1):
@@ -2236,7 +2292,7 @@ def synthesize_post_route_fanout_and_pours(
                     plane_pads_connected += 1
 
     if include_perimeter_stitch and "GND" in pcb.nets and (bx2 - bx1) >= 600.0 and (by2 - by1) >= 600.0:
-        hv_pads = [p for c in pcb.components.values() for p in c.pads if p.net and HV_NET_RE.search(p.net)]
+        hv_pads = [p for c in pcb.components.values() for p in c.pads if is_hv_net_name(p.net)]
         step_mil = 300.0
         ring_pts: list[tuple[float, float]] = []
         x_cur = bx1 + 60.0

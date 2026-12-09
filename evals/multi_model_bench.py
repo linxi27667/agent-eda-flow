@@ -1,4 +1,4 @@
-"""Zero-dependency Multi-Model MCP Compatibility Benchmark Harness for `agent-eda-flow` (`v1.3.0`).
+"""Zero-dependency Multi-Model MCP Compatibility Benchmark Harness for `agent-eda-flow` (`v1.5.0`).
 
 Runs the exact same 6 competition benchmark tasks (`evals/tasks.json`) against the real
 50-tool `agent-eda-flow` MCP server across multiple model vendors (OpenAI-compatible,

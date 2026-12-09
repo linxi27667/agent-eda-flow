@@ -227,7 +227,7 @@
       "category": "bus",
       "title": "THVD1410DR 工业半双工 RS-485 接口(含 PSM712 非对称防雷与可选 120Ω)",
       "ports": {
-        "VCC_BUS": "VCC5V",
+        "VCC_BUS": "VDD3V3",
         "MCU_TX": "MCU_RS485_TX",
         "MCU_RX": "MCU_RS485_RX",
         "MCU_DE": "MCU_RS485_DE",
