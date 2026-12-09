@@ -1823,13 +1823,13 @@ def auto_place_pcb(
                     continue
                 ow, oh = _rotated_comp_size(comps[od], oa0)
                 bo = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
-                req_clr = 65.0 if od in fine_pitch_ics else _pair_clearance(_d, od)
+                req_clr = 105.0 if od in fine_pitch_ics else _pair_clearance(_d, od)
                 if _boxes_overlap_area(bc, bo, margin=req_clr / 2.0) > 0.0:
                     return True
             return False
 
         best_vp: tuple[float, float] | None = None
-        for rad in range(125, 305, 15):
+        for rad in range(165, 310, 15):
             cands_vp: list[tuple[float, float]] = []
             for k in range(16):
                 ang_r = k * (math.pi / 8.0)
