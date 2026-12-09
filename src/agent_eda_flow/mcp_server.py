@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.7.0 (52 Agent-native tools, Native Zero-DRC Closed Loop & Workspace Project Creation)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.8.0 (53 Agent-native tools, Native Zero-DRC Closed Loop, Workspace Publishing & Showcase Generator)."""
 
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ from .sch_engine import (
     audit_schematic_canvas,
     synthesize_offsheet_layout_panels,
 )
+from .showcase import generate_showcase_site
 from .si_pi_engine import (
     audit_pcb_power_integrity,
     build_stackup_design_profile,
@@ -785,6 +786,27 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["client"],
         },
     },
+    {
+        "name": "eda_generate_showcase",
+        "description": "Generate an offline-ready Swiss Hardware Technical Monograph GitHub Pages site (docs/index.html + interactive 4L SVG PCB + iBOM + C11 handoff + Gerber/BOM/CPL deliverables) for an .eprj3 project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "fab_dir": {"type": "string"},
+                "screenshots_dir": {"type": "string"},
+                "signoff_md": {"type": "string"},
+                "handoff_dir": {"type": "string"},
+                "evals_dir": {"type": "string"},
+                "title": {"type": "string"},
+                "video_url": {"type": "string"},
+                "workspace_folder": {"type": "string"},
+                "workspace_project_uuid": {"type": "string"},
+            },
+            "required": ["project_path", "out_dir"],
+        },
+    },
 ]
 
 
@@ -1162,6 +1184,20 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             config_path=Path(str(args["config_path"])) if args.get("config_path") else None,
             server_name=str(args.get("server_name", "agent-eda-flow")),
             dry_run=bool(args.get("dry_run", False)),
+        )
+    if name == "eda_generate_showcase":
+        return generate_showcase_site(
+            Path(str(args["project_path"])),
+            Path(str(args["out_dir"])),
+            fab_dir=Path(str(args["fab_dir"])) if args.get("fab_dir") else None,
+            screenshots_dir=Path(str(args["screenshots_dir"])) if args.get("screenshots_dir") else None,
+            signoff_md=Path(str(args["signoff_md"])) if args.get("signoff_md") else None,
+            handoff_dir=Path(str(args["handoff_dir"])) if args.get("handoff_dir") else None,
+            evals_dir=Path(str(args["evals_dir"])) if args.get("evals_dir") else None,
+            title=str(args["title"]) if args.get("title") else None,
+            video_url=str(args["video_url"]) if args.get("video_url") else None,
+            workspace_folder=str(args["workspace_folder"]) if args.get("workspace_folder") else None,
+            workspace_project_uuid=str(args["workspace_project_uuid"]) if args.get("workspace_project_uuid") else None,
         )
     raise ValueError(f"Unknown MCP tool: {name}")
 

@@ -1,4 +1,4 @@
-# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v1.7.0` Agent Path & Coding Map）
+# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v1.8.0` · 50 CLI / 53 MCP Agent Path & Coding Map）
 
 > **致所有接入本项目的 AI Agent（无论是否挂载外部知识库）与开发者：**  
 > 1. **⛔ 严禁使用嘉立创 EDA 自带的自动布局与自动布线**（代码层已彻底禁用 `pcb_Document.autoRouting` 与 `--engine client`；桌面客户端仅用于真器件 `SYS_LIB` 引脚内省、`sch-drc`/`pcb-drc`、截图与制造文件导出）。  

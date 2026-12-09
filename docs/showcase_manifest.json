@@ -1,0 +1,112 @@
+{
+  "ok": true,
+  "generator": "agent-eda-flow v1.8.0",
+  "title": "OpenPLC-H750",
+  "mcu": "STM32H750VBT6",
+  "layers": 4,
+  "components": 99,
+  "nets": 72,
+  "tracks": 1608,
+  "vias": 346,
+  "board_mm": [
+    121.92,
+    81.28
+  ],
+  "spec_sha256": "c0afe47a0199bbe1067ff2c65d4a481bc70f96337aa3395fc942f6fafeb7bbc3",
+  "signoff_passed": true,
+  "screenshots": [
+    {
+      "rel": "assets/shots/pcb.png",
+      "name": "pcb.png",
+      "title_zh": "OpenPLC-H750 嘉立创专业版 4 层 PCB 实机铺铜视图",
+      "title_en": "OpenPLC-H750 EasyEDA Pro Native Filled PCB View",
+      "human": "193.7 KB"
+    },
+    {
+      "rel": "assets/shots/sch_01.png",
+      "name": "sch_01.png",
+      "title_zh": "原理图页：01_24V工业防浪涌电源树与INA226计量",
+      "title_en": "Schematic Sheet: 01_24V工业防浪涌电源树与INA226计量",
+      "human": "52.1 KB"
+    },
+    {
+      "rel": "assets/shots/sch_02.png",
+      "name": "sch_02.png",
+      "title_zh": "原理图页：02_STM32H750主控与W25Q64_QSPI核心",
+      "title_en": "Schematic Sheet: 02_STM32H750主控与W25Q64_QSPI核心",
+      "human": "42.1 KB"
+    },
+    {
+      "rel": "assets/shots/sch_03.png",
+      "name": "sch_03.png",
+      "title_zh": "原理图页：03_隔离CAN_FD与隔离RS485工业总线",
+      "title_en": "Schematic Sheet: 03_隔离CAN_FD与隔离RS485工业总线",
+      "human": "68.5 KB"
+    },
+    {
+      "rel": "assets/shots/sch_04.png",
+      "name": "sch_04.png",
+      "title_zh": "原理图页：04_光耦DI_高边PMOS与双路继电器",
+      "title_en": "Schematic Sheet: 04_光耦DI_高边PMOS与双路继电器",
+      "human": "67.2 KB"
+    }
+  ],
+  "downloads": [
+    {
+      "name": "Gerber.zip",
+      "rel": "assets/fab/Gerber.zip",
+      "role_zh": "4 层 RS-274X 光绘与钻孔包",
+      "role_en": "4-Layer RS-274X Gerber & Excellon Drill Bundle",
+      "bytes": 317404,
+      "human": "310.0 KB",
+      "sha256": "7da3473f85c6"
+    },
+    {
+      "name": "BOM.csv",
+      "rel": "assets/fab/BOM.csv",
+      "role_zh": "立创 SMT 标准物料清单",
+      "role_en": "Standard SMT Bill of Materials",
+      "bytes": 10092,
+      "human": "9.9 KB",
+      "sha256": "da7b740e9446"
+    },
+    {
+      "name": "CPL.csv",
+      "rel": "assets/fab/CPL.csv",
+      "role_zh": "贴片机坐标 Pick-and-Place 文件",
+      "role_en": "SMT Component Placement Coordinates",
+      "bytes": 31286,
+      "human": "30.6 KB",
+      "sha256": "9d504ecc0638"
+    },
+    {
+      "name": "board_pins.h",
+      "rel": "assets/board_pins.h",
+      "role_zh": "C11 固件硬件引脚映射头文件",
+      "role_en": "C11 Firmware Pin Mapping Header",
+      "bytes": 3520,
+      "human": "3.4 KB",
+      "sha256": "a870759142fb"
+    },
+    {
+      "name": "SIGNOFF_SUMMARY.md",
+      "rel": "assets/SIGNOFF_SUMMARY.md",
+      "role_zh": "全栈签核结果摘要卡",
+      "role_en": "Full-Stack Sign-Off Summary Card",
+      "bytes": 1062,
+      "human": "1.0 KB",
+      "sha256": "320a7263d6ba"
+    },
+    {
+      "name": "ibom.html",
+      "rel": "assets/ibom.html",
+      "role_zh": "离线交互式装配与焊盘检查表",
+      "role_en": "Offline Interactive BOM Workbench",
+      "bytes": 175423,
+      "human": "171.3 KB",
+      "sha256": "3eb821222759"
+    }
+  ],
+  "eval_rows": 9,
+  "index_bytes": 421313
+}

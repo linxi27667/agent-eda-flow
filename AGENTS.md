@@ -21,7 +21,7 @@
 
 ---
 
-## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v1.6.0`)
+## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v1.8.0` · 50 CLI / 53 MCP)
 
 Always check project progress FIRST (`uv run agent-eda workflow-check --path <PROJ>` or `eda_get_roadmap(project_path=...)`) so existing schematics or partially completed PCBs skip redundant work instead of rebuilding from zero.
 

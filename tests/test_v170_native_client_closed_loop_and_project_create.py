@@ -235,9 +235,9 @@ def test_v170_stitch_summary_and_universal_hole_gap_and_clearance(tmp_path: Path
 
 
 def test_v170_client_project_and_open_mcp_and_cli_surface(tmp_path: Path):
-    """Verify v1.7.0 exposes 52 MCP tools, CLI client-project/client-open, and non-destructive bridge mocks."""
+    """Verify v1.7.0+ exposes 53 MCP tools, CLI client-project/client-open, and non-destructive bridge mocks."""
     tool_names = {t["name"] for t in TOOLS}
-    assert len(TOOLS) == 52
+    assert len(TOOLS) == 53
     assert "eda_client_project" in tool_names
     assert "eda_client_open" in tool_names
 

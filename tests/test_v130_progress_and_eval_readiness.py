@@ -75,7 +75,7 @@ def test_v130_cli_pcb_place_accepts_plan_without_mutating_source_and_workflow_tr
 
 
 def test_v130_multi_model_bench_schemas_valid_for_gemini_openai_anthropic(tmp_path: Path):
-    """Ensure all 52 MCP tool schemas serialize cleanly across Gemini, OpenAI, and Anthropic."""
+    """Ensure all 53 MCP tool schemas serialize cleanly across Gemini, OpenAI, and Anthropic."""
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "evals" / "multi_model_bench.py"), "--mode", "validate-schemas"],
         cwd=REPO_ROOT,
@@ -85,6 +85,6 @@ def test_v130_multi_model_bench_schemas_valid_for_gemini_openai_anthropic(tmp_pa
     )
     rep = json.loads(proc.stdout)
     assert rep["ok"] is True
-    assert rep["tools_count"] == 52
+    assert rep["tools_count"] == 53
     assert rep["gemini_empty_parameter_violations"] == []
     shutil.rmtree(tmp_path, ignore_errors=True)

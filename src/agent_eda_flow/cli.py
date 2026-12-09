@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.7.0 (49 subcommands, Native Zero-DRC Closed Loop & Workspace Project Creation)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.8.0 (50 subcommands, Native Zero-DRC Closed Loop, Workspace Publishing & Showcase Generator)."""
 
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ from .sch_engine import (
     audit_schematic_canvas,
     synthesize_offsheet_layout_panels,
 )
+from .showcase import generate_showcase_site
 from .si_pi_engine import (
     JLCPCB_STACKUPS,
     audit_pcb_power_integrity,
@@ -487,7 +488,22 @@ def main(argv: list[str] | None = None) -> int:
     p_rm.add_argument("--no-kb", action="store_true", help="Force project-only mode (simulate environment with no external knowledge base)")
     p_rm.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (50 tools)")
+    p_shw = sub.add_parser("showcase", help="Generate offline-ready Swiss Technical Monograph GitHub Pages showcase site (4L interactive SVG PCB + iBOM + deliverables)")
+    p_shw.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
+    p_shw.add_argument("--out-dir", default="docs", help="Output static showcase directory (default: docs)")
+    p_shw.add_argument("--fab-dir", default=None, help="Optional directory containing Gerber.zip / BOM.csv / CPL.csv")
+    p_shw.add_argument("--screenshots-dir", default=None, help="Optional directory containing client-exported pcb.png / schematic PNGs")
+    p_shw.add_argument("--signoff-md", default=None, help="Optional path to SIGNOFF_SUMMARY.md")
+    p_shw.add_argument("--handoff-dir", default=None, help="Optional directory containing generated board_pins.h")
+    p_shw.add_argument("--evals-dir", default=None, help="Optional evals/ directory to populate cross-model benchmark ledger")
+    p_shw.add_argument("--title", default=None, help="Display title override for the board dossier")
+    p_shw.add_argument("--repo-url", default="https://github.com/linxi27667/agent-eda-flow", help="GitHub repository URL")
+    p_shw.add_argument("--video-url", default=None, help="Optional MP4 video path/URL to embed in the demo recording slot")
+    p_shw.add_argument("--workspace-folder", default="Personal / Agent测试", help="Displayed EasyEDA Pro workspace folder label")
+    p_shw.add_argument("--workspace-project-uuid", default=None, help="Optional EasyEDA Pro workspace project UUID")
+    p_shw.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (53 tools)")
 
     args = parser.parse_args(argv)
 
@@ -1042,6 +1058,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(rm_res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "showcase":
+        sh_res = generate_showcase_site(
+            Path(args.path),
+            Path(args.out_dir),
+            fab_dir=Path(args.fab_dir) if args.fab_dir else None,
+            screenshots_dir=Path(args.screenshots_dir) if args.screenshots_dir else None,
+            signoff_md=Path(args.signoff_md) if args.signoff_md else None,
+            handoff_dir=Path(args.handoff_dir) if args.handoff_dir else None,
+            evals_dir=Path(args.evals_dir) if args.evals_dir else None,
+            title=args.title,
+            repo_url=args.repo_url,
+            video_url=args.video_url,
+            workspace_folder=args.workspace_folder,
+            workspace_project_uuid=args.workspace_project_uuid,
+        )
+        print(json.dumps(sh_res, ensure_ascii=False, indent=2))
+        return 0 if sh_res.get("ok") else 1
 
     if args.cmd == "mcp":
         return run_mcp_stdio()
