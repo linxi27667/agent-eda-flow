@@ -1,0 +1,50 @@
+{
+  "vendor": "MCP-Stdio-Contract",
+  "model": "deterministic-stdio-v1.6.0",
+  "protocol": "mcp-jsonrpc-stdio",
+  "repo_version": "1.6.0",
+  "git_commit": "8e75588",
+  "benchmark_version": "1.6.0",
+  "timestamp_utc": "2026-12-09T07:21:30+00:00",
+  "run_command": "uv run python evals/multi_model_bench.py --mode deterministic-mcp",
+  "tools_exposed": 50,
+  "passed": true,
+  "tasks": [
+    {
+      "task_id": "T1_stackup_and_autolayout",
+      "passed": true,
+      "cpwg_mil": 13.26,
+      "drc_score": 100
+    },
+    {
+      "task_id": "T2_faulty_vs_fixed_emc_audit",
+      "passed": true,
+      "faulty_bom_savings_cny": 80.0,
+      "fixed_passed": true
+    },
+    {
+      "task_id": "T3_spice_diff_and_handoff",
+      "passed": true,
+      "spice_elements": 3,
+      "handoff_mcu": "STM32F407ZET6"
+    },
+    {
+      "task_id": "T4_agent_sch_build_pinmux_self_heal",
+      "passed": true,
+      "h750_pins": 100,
+      "preserved_pcb_parts": 8
+    },
+    {
+      "task_id": "T5_clean_board_zero_false_positive",
+      "passed": true,
+      "error_count": 0
+    },
+    {
+      "task_id": "T6_from_schematic_6phase_board_closure",
+      "passed": true,
+      "entry_mode": "from_existing_schematic",
+      "routing_pct": 100.0,
+      "lvs_verdict": "PASS"
+    }
+  ]
+}

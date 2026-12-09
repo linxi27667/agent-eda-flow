@@ -819,7 +819,7 @@ def plan_ground_stitch_vias(
                     return False
         for p in all_pads:
             pb = (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0)
-            req = hv_clearance_mil if p.net in hv_nets else (vr + clearance_mil)
+            req = (hv_clearance_mil + vr) if p.net in hv_nets else (vr + clearance_mil)
             near_x = min(max(x, pb[0]), pb[2])
             near_y = min(max(y, pb[1]), pb[3])
             if math.hypot(x - near_x, y - near_y) < req:
@@ -1097,6 +1097,9 @@ def run_ground_stitch_file(
         out_path=out_path,
         target_pcb_uuid=pcb.uuid,
     )
+    from .provenance import record_build_provenance
+
+    record_build_provenance(written, stage="ground-stitch")
     return {
         "ok": True,
         "pcb_title": pcb.title,

@@ -2009,9 +2009,17 @@ def synthesize_post_route_fanout_and_pours(
         via_records.append((vs_new.x, vs_new.y, rad_new, vs_new.net))
         _index_via(vs_new.x, vs_new.y, rad_new, vs_new.net)
 
+    hv_pads_all = [p for c in pcb.components.values() for p in c.pads if is_hv_net_name(p.net)]
+
     def _via_legal(vx: float, vy: float, via_r: float, net: str, min_smd_dam: float = 8.0) -> bool:
         if vx < bx1 + 35.0 or vx > bx2 - 35.0 or vy < by1 + 35.0 or vy > by2 - 35.0:
             return False
+        if not is_hv_net_name(net):
+            for hp in hv_pads_all:
+                hdx = max(0.0, abs(vx - hp.x) - hp.width / 2.0)
+                hdy = max(0.0, abs(vy - hp.y) - hp.height / 2.0)
+                if math.hypot(hdx, hdy) - via_r < 110.0:
+                    return False
         cbx, cby = int(math.floor(vx / BUCKET)), int(math.floor(vy / BUCKET))
         for dbx in (-1, 0, 1):
             for dby in (-1, 0, 1):
@@ -2523,7 +2531,11 @@ def run_pcb_route_file(
         vias=all_vias,
         pours=pours,
     )
+    from .provenance import check_artifact_freshness, record_build_provenance
+
+    provenance = check_artifact_freshness(project_path)
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
+    record_build_provenance(written, stage="pcb-route")
 
     used_engine = r_res["engine"]
     out_payload: dict[str, Any] = {
@@ -2531,6 +2543,8 @@ def run_pcb_route_file(
         "engine": used_engine,
         "stackup": r_res["stackup"],
         "written_path": str(written),
+        "provenance": provenance,
+        "stale_warnings": provenance.get("warnings") or [],
         "connections_total": r_res["connections_total"],
         "connections_routed": r_res["connections_routed"],
         "routing_completion_pct": r_res["routing_completion_pct"],
@@ -2547,6 +2561,8 @@ def run_pcb_route_file(
 
 
 def run_pcb_pour_file(project_path: Path, *, out_path: Path | None = None) -> dict[str, Any]:
+    from .provenance import record_build_provenance
+
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
     fp_res = synthesize_post_route_fanout_and_pours(pcb)
@@ -2557,4 +2573,5 @@ def run_pcb_pour_file(project_path: Path, *, out_path: Path | None = None) -> di
         pours=fp_res["pours"],
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
+    record_build_provenance(written, stage="pcb-pour")
     return {"ok": True, "written_path": str(written), "stats": fp_res["stats"]}

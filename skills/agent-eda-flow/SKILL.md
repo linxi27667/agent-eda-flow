@@ -1,9 +1,9 @@
 ---
 name: agent-eda-flow
-description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.5.0, 47 CLI / 50 MCP + 16 篇实战手册): 严格禁止嘉立创自带自动布局/自动布线，全权由 Agent 结合知识库（无知识库则纯靠本仓库规范与工具）按 6 阶段规范路径完成：Phase 0 规则/真库内省与叠层阻抗 (roadmap / lcsc-pins / impedance) -> Phase 1 先画原理图与 PinMux/DRC (sch-build / sch-patch / pinmux-check / client-verify) -> Phase 2 规则驱动 Layout (plan-init / pin-swap / pcb-place / crystal-macro / keepout-gen) -> Phase 3 规则驱动布线 (route-plan / pcb-route --engine builtin|freerouting|hybrid) -> Phase 4 摆放丝印 (pcb-silk) -> Phase 5 终局再 Layout 微调、铺铜、真 DRC/LVS 与 C11 签核交接 (review / pcb-pour / client-verify --pcb-drc --export-fab / tapeout-signoff / handoff)。"
+description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.6.0, 47 CLI / 50 MCP + 16 篇实战手册): 严格禁止嘉立创自带自动布局/自动布线，全权由 Agent 结合知识库（无知识库则纯靠本仓库规范与工具）按 6 阶段规范路径完成：Phase 0 规则/真库内省与叠层阻抗 (roadmap / lcsc-pins / impedance) -> Phase 1 先画原理图与 PinMux/DRC (sch-build / sch-patch / pinmux-check / client-verify) -> Phase 2 规则驱动 Layout (plan-init / pin-swap / pcb-place / crystal-macro / keepout-gen) -> Phase 3 规则驱动布线 (route-plan / pcb-route --engine builtin|freerouting|hybrid) -> Phase 4 摆放丝印 (pcb-silk) -> Phase 5 终局再 Layout 微调、铺铜缝地、全栈真签核（ERC/LINT/DRC/PCB 10门禁/S2.5 LVS/产物溯源）与 C11 交接 (review / pcb-pour / ground-stitch / client-verify --pcb-drc --export-fab / tapeout-signoff / handoff)。"
 ---
 
-# `agent-eda-flow` — Agent 主导「先看进度分流 → 原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.5.0`）
+# `agent-eda-flow` — Agent 主导「先看进度分流 → 原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.6.0`）
 
 > **架构红线、先看进度与双模式规则**：
 > 1. **Step 0 开局先看进度（三路分流）**：先运行 `uv run agent-eda roadmap --path <PROJ>` 或 `workflow-check --path <PROJ>`。**若已有原理图（`from_existing_schematic`），禁止推倒重画原理图！仅做只读体检（`pinmux-check`/`audit`/`physics`）无误后直接进 Phase 2 Layout**；半成品 PCB 则从当前缺失关口续跑；空白项目才从 Phase 1 画起。
@@ -71,6 +71,17 @@ uv run agent-eda blocks list && uv run agent-eda blocks export-eprj3 ind.io.do_2
 uv run agent-eda lib-build --spec <chip_spec.json> --dir <EPRJ3_DIR>
 uv run agent-eda diff --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco-md <OUT_DIR>/ECO.md
 ```
+
+### 主线必跑 vs 按需加跑速查（`workflow-check` 也会按电路特征自动推送 `conditional_gates_recommended`）
+
+| 类别 | 命令组合 | 何时必跑 |
+| :--- | :--- | :--- |
+| **主线必跑**（缺一不可） | `roadmap` → `sch-build` → `pinmux-check` → `plan-init` → `pcb-place` → `pcb-route` → `pcb-silk` → `pcb-pour` → `tapeout-signoff`（或一键 `auto-layout --with-ground-stitch` → `tapeout-signoff --report-md SIGNOFF_SUMMARY.md`） | 任何板子（`tapeout-signoff` 默认做全栈真签核：ERC + LINT + DRC + Netcheck + PCB 10 门禁 + 4-source/3D Copper LVS + 产物版本/Spec 哈希溯源） |
+| **大电流 / 24V / 继电器必加** | `pi-audit` | 有 `>= 2A` 电源轨、`24V` 工业供电或继电器回路 |
+| **射频 / 高速必加** | `impedance` → `signoff --rf-width <mil>` | 有 `50Ω` RF / USB / CAN / RS485 / RMII / 差分或高速晶振 |
+| **量产打板必加** | `ground-stitch` → `bom-optimize` → `handoff` | 准备嘉立创下单打板与固件引脚交接 |
+| **改版 ECO 必加** | `diff --old <A> --new <B> --eco-md ECO.md` | 存在前版工程、需核对高危器件/网表变更 |
+| **排障 / 审图按需** | `lens` / `ibom` / `spice` / `review` | 局部高倍显微查焊盘极性、人工装配核对或 SPICE 仿真 |
 
 ---
 

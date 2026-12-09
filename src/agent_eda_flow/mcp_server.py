@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.5.0 (50 Agent-native tools, Progress-First & 100/100 Zero-DRC/D012)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.6.0 (50 Agent-native tools, Full-Stack Sign-Off & Artifact Provenance)."""
 
 from __future__ import annotations
 
@@ -197,6 +197,7 @@ TOOLS: list[dict[str, Any]] = [
                 "native_verify": {"type": "boolean", "description": "Run the installed EasyEDA client headless on a copy and export Gerber after native DRC"},
                 "svg_out": {"type": "string"},
                 "ibom_out": {"type": "string"},
+                "with_ground_stitch": {"type": "boolean", "description": "Run collision-free GND via stitching before final DRC"},
             },
             "required": ["project_path"],
         },
@@ -482,6 +483,9 @@ TOOLS: list[dict[str, Any]] = [
                 "self_test_golden": {"type": "boolean"},
                 "benchmark_mutations": {"type": "boolean"},
                 "require_full_fab": {"type": "boolean"},
+                "lvs_only": {"type": "boolean", "description": "Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only"},
+                "strict_freshness": {"type": "boolean", "description": "Fail sign-off when artifact generator version is stale or spec_sha256 drifted"},
+                "report_md_out": {"type": "string", "description": "Optional output path for single-page SIGNOFF_SUMMARY.md card"},
             },
             "required": ["project_path"],
         },
@@ -805,6 +809,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             ibom_out=Path(args["ibom_out"]) if args.get("ibom_out") else None,
             board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
             native_verify=bool(args.get("native_verify", False)),
+            with_ground_stitch=bool(args.get("with_ground_stitch", False)),
         )
     if name == "eda_pcb_pour_and_fanout":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -953,6 +958,9 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             variant_name=args.get("variant_name"),
             self_test_golden=bool(args.get("self_test_golden", False)),
             require_full_fab=bool(args.get("require_full_fab", False)),
+            lvs_only=bool(args.get("lvs_only", False)),
+            strict_freshness=bool(args.get("strict_freshness", False)),
+            report_md_out=Path(args["report_md_out"]) if args.get("report_md_out") else None,
         )
     if name == "eda_render_lens":
         out_p = args.get("out_svg") or args.get("svg_out")

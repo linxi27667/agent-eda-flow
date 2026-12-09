@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.5.0 (47 subcommands, Progress-First & 100/100 Zero-DRC/D012)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.6.0 (47 subcommands, Full-Stack Sign-Off & Artifact Provenance)."""
 
 from __future__ import annotations
 
@@ -157,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
     p_auto.add_argument("--svg", default=None, help="Optional output path for Red-Circle PCB audit SVG")
     p_auto.add_argument("--ibom", default=None, help="Optional output path for standalone ibom.html")
+    p_auto.add_argument("--with-ground-stitch", action="store_true", help="Run collision-free 24.2/12.1 mil GND via stitching before final DRC")
     p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
@@ -312,6 +313,9 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--export-golden-fab", default=None, help="Optional directory to export deterministic RS-274X Gerber ZIP + BOM + UTF-16LE CPL")
     p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100% recall check)")
     p_tp.add_argument("--require-full-fab", action="store_true", help="Return exit code 2 (UNMEASURED) if Gerber/BOM/CPL inputs are missing")
+    p_tp.add_argument("--lvs-only", action="store_true", help="Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only")
+    p_tp.add_argument("--strict-freshness", action="store_true", help="Fail sign-off if artifact generator version is older or spec_sha256 drifted")
+    p_tp.add_argument("--report-md", default=None, help="Optional output path for single-page Markdown sign-off card (SIGNOFF_SUMMARY.md)")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
     p_ln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -514,6 +518,8 @@ def main(argv: list[str] | None = None) -> int:
             stackup_code=args.stackup,
             board_plan=bp,
         )
+        for w in rt_res.get("stale_warnings") or []:
+            print(w, file=sys.stderr)
         print(json.dumps(rt_res, ensure_ascii=False, indent=2))
         return 0 if rt_res.get("ok") else 1
 
@@ -536,10 +542,13 @@ def main(argv: list[str] | None = None) -> int:
                 freerouting_jar=fjar,
                 board_plan_path=args.board_plan,
                 native_verify=args.native_verify,
+                with_ground_stitch=args.with_ground_stitch,
             )
         except (OSError, ValueError) as exc:
             al_res = {"ok": False, "error": str(exc)}
-        print(json.dumps(al_res, indent=2))
+        for w in al_res.get("stale_warnings") or []:
+            print(w, file=sys.stderr)
+        print(json.dumps(al_res, ensure_ascii=False, indent=2))
         return 0 if al_res.get("ok") else 1
 
     if args.cmd == "pcb-pour":
@@ -783,7 +792,12 @@ def main(argv: list[str] | None = None) -> int:
             variant_name=args.variant,
             self_test_golden=args.self_test,
             require_full_fab=args.require_full_fab,
+            lvs_only=args.lvs_only,
+            strict_freshness=args.strict_freshness,
+            report_md_out=Path(args.report_md) if args.report_md else None,
         )
+        for w in (tp_res.get("provenance") or {}).get("warnings") or []:
+            print(w, file=sys.stderr)
         print(json.dumps(tp_res, ensure_ascii=False, indent=2))
         return int(tp_res["exit_code"])
 

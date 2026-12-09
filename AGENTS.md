@@ -14,10 +14,14 @@
    - Run `uv run agent-eda roadmap` (or call MCP `eda_get_roadmap`) at session start to inspect your exact phase plan and rule mode.
 3. **Clean-Room Hygiene**  
    - Never commit `.epro2` binaries, temporary `.easyeda/` caches, API keys/credentials, or private employer board files.
+4. **Artifact Provenance & Cross-Version Hygiene (`v1.6.0`)**  
+   - **任何跨版本对照或评测实验，必须用当前版本从干净目录重新运行 `sch-build` 生成全部产物，严禁复用历史产物目录。**
+   - `sch-build` / `sch-patch` 自动在工程目录写入 `agent_build_manifest.json` 与 `.eprj3` 内嵌 `config.agent_eda_flow`（记录 `tool_version`、`built_at` 与规范 `spec_sha256`）；`workflow-check` / `auto-layout` / `pcb-route` / `tapeout-signoff` 消费产物时自动校验新鲜度并在过期或 Spec 漂移时输出 `stale_warnings`（`--strict-freshness` 直接拦截）。
+   - `tapeout-signoff` 默认执行**全栈真签核**（4-source/3D Copper LVS + 双轮磁盘重载 + `eprj3` `validate/erc/lint/drc/netcheck` + PCB 10 门禁），彻底杜绝 ERC/LINT 报错仍给 `PASS` 的假绿灯（仅显式加 `--lvs-only` 时跳过前端门禁）。
 
 ---
 
-## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v1.3.0`)
+## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v1.6.0`)
 
 Always check project progress FIRST (`uv run agent-eda workflow-check --path <PROJ>` or `eda_get_roadmap(project_path=...)`) so existing schematics or partially completed PCBs skip redundant work instead of rebuilding from zero.
 
@@ -50,7 +54,7 @@ flowchart LR
 | **Phase 2 · Rule Layout** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `workflow_compiler.py` | `tests/test_board_plan.py`, `tests/test_pin_swap.py`, `tests/test_v090_workflow_compiler.py` |
 | **Phase 3 · Rule Routing** | `pcb_router.py`, `specctra_dsn.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
 | **Phase 4 · Silkscreen** | `pcb_placer.py` (`solve_pcb_silkscreen`), `signoff_engine.py` (`audit_silkscreen_quality`) | `tests/test_silkscreen_v3.py` |
-| **Phase 5 · Final Polish & Sign-Off** | `auto_layout.py`, `review_runner.py`, `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `native_board.py`, `lens.py`, `ibom.py`, `diff_engine.py`, `handoff.py` | `tests/test_v080_flagship_upgrades.py`, `tests/test_competition_cases.py`, `tests/test_signoff_engine.py` |
+| **Phase 5 · Final Polish & Sign-Off** | `auto_layout.py`, `review_runner.py`, `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `provenance.py`, `native_board.py`, `lens.py`, `ibom.py`, `diff_engine.py`, `handoff.py` | `tests/test_v080_flagship_upgrades.py`, `tests/test_competition_cases.py`, `tests/test_signoff_engine.py`, `tests/test_v160_provenance_cli_e2e_and_signoff.py` |
 | **Core `.eprj3` I/O** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py` | All suites |
 
 ## 4. Mandatory Verification After Any Edit

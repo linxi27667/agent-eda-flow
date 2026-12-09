@@ -1,0 +1,324 @@
+"""Artifact provenance tracking, spec-drift detection, and sign-off summary card generation.
+
+Writes and verifies deterministic build provenance (`agent_build_manifest.json` plus an embedded
+`config.agent_eda_flow` block inside `.eprj3` project index JSON) so downstream commands
+(`auto-layout`, `pcb-route`, `workflow-check`, `tapeout-signoff`) never silently trust stale
+artifacts built by older tool versions or out-of-sync schematic specs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+MANIFEST_FILENAME = "agent_build_manifest.json"
+SPEC_FILENAME = "agent_sch_spec.json"
+TOOL_NAME = "agent-eda-flow"
+
+
+def _current_tool_version() -> str:
+    from . import __version__
+
+    return str(__version__)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+
+
+def parse_semver(version: str | None) -> tuple[int, int, int]:
+    """Parse a semantic version string such as '1.6.0' into a comparable 3-tuple."""
+    if not version:
+        return (0, 0, 0)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(version))
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def compute_spec_sha256(spec: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a schematic spec dict (ignoring private `_` keys)."""
+    cleaned = {k: v for k, v in spec.items() if not str(k).startswith("_")}
+    canonical = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _find_eprj3_index(project_dir: Path) -> Path | None:
+    if not project_dir.is_dir():
+        return None
+    matches = sorted(project_dir.glob("*.eprj3"))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _read_eprj3_stamp(project_dir: Path) -> dict[str, Any] | None:
+    idx = _find_eprj3_index(project_dir)
+    if idx is None:
+        return None
+    try:
+        data = json.loads(idx.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    cfg = data.get("config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("agent_eda_flow"), dict):
+        return dict(cfg["agent_eda_flow"])
+    return None
+
+
+def _embed_eprj3_stamp(project_dir: Path, stamp: dict[str, Any]) -> bool:
+    idx = _find_eprj3_index(project_dir)
+    if idx is None:
+        return False
+    try:
+        raw = idx.read_text(encoding="utf-8-sig")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    cfg = data.get("config")
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg["agent_eda_flow"] = dict(stamp)
+    data["config"] = cfg
+    idx.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def record_build_provenance(
+    project_path: Path,
+    *,
+    stage: str,
+    spec: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write or update `agent_build_manifest.json` (and `.eprj3` config stamp on schematic builds).
+
+    Critical invariant: only schematic-originating stages (`sch-build`, `sch-patch`) set or refresh
+    `manifest["generator"]` and `manifest["spec_sha256"]`. Downstream PCB stages (`pcb-place`,
+    `pcb-route`, `pcb-silk`, `pcb-pour`, `ground-stitch`, `auto-layout`) preserve the original
+    `generator` version so re-running PCB steps on a stale v1.1 project can never mask its age.
+    """
+    p = Path(project_path)
+    if not p.is_dir():
+        return {}
+
+    manifest_path = p / MANIFEST_FILENAME
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError):
+            manifest = {}
+
+    cur_ver = _current_tool_version()
+    now_iso = _utc_now_iso()
+    is_sch_origin = stage in {"sch-build", "sch-patch"}
+
+    if is_sch_origin:
+        gen_block: dict[str, Any] = {
+            "tool": TOOL_NAME,
+            "version": cur_ver,
+            "built_at": now_iso,
+            "stage": stage,
+        }
+        if spec is not None:
+            spec_hash = compute_spec_sha256(spec)
+            gen_block["spec_sha256"] = spec_hash
+            manifest["spec_sha256"] = spec_hash
+        manifest["schema"] = "agent-eda-flow/build-manifest/v1"
+        manifest["generator"] = gen_block
+        manifest["executed_stages"] = [stage]
+        _embed_eprj3_stamp(p, gen_block)
+    else:
+        manifest.setdefault("schema", "agent-eda-flow/build-manifest/v1")
+        if "generator" not in manifest:
+            embedded = _read_eprj3_stamp(p)
+            if embedded:
+                manifest["generator"] = embedded
+                if embedded.get("spec_sha256") and "spec_sha256" not in manifest:
+                    manifest["spec_sha256"] = embedded["spec_sha256"]
+        stages = list(manifest.get("executed_stages") or [])
+        if stage not in stages:
+            stages.append(stage)
+        manifest["executed_stages"] = stages
+
+    manifest["last_stage"] = {
+        "stage": stage,
+        "tool": TOOL_NAME,
+        "version": cur_ver,
+        "ran_at": now_iso,
+    }
+    if extra:
+        manifest.setdefault("metadata", {}).update(extra)
+
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def check_artifact_freshness(
+    project_path: Path,
+    *,
+    current_version: str | None = None,
+) -> dict[str, Any]:
+    """Inspect generator version stamp and spec hash to detect stale artifacts or spec drift."""
+    p = Path(project_path)
+    cur_ver = current_version or _current_tool_version()
+
+    if not p.is_dir() or _find_eprj3_index(p) is None:
+        return {
+            "applicable": False,
+            "fresh": True,
+            "stale": False,
+            "spec_drift": False,
+            "reason": "not_an_eprj3_directory",
+            "artifact_version": None,
+            "current_version": cur_ver,
+            "built_at": None,
+            "spec_sha256": None,
+            "current_spec_sha256": None,
+            "executed_stages": [],
+            "warnings": [],
+        }
+
+    manifest_path = p / MANIFEST_FILENAME
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError):
+            manifest = {}
+
+    gen = manifest.get("generator") if isinstance(manifest.get("generator"), dict) else None
+    if gen is None:
+        gen = _read_eprj3_stamp(p)
+
+    artifact_version = str(gen.get("version")) if isinstance(gen, dict) and gen.get("version") else None
+    built_at = str(gen.get("built_at")) if isinstance(gen, dict) and gen.get("built_at") else None
+    recorded_spec_sha = (
+        str(manifest.get("spec_sha256") or (gen.get("spec_sha256") if isinstance(gen, dict) else "") or "")
+        or None
+    )
+    executed_stages = list(manifest.get("executed_stages") or [])
+
+    warnings: list[str] = []
+    stale = False
+    reason = "fresh"
+
+    if not artifact_version:
+        stale = True
+        reason = "missing_generator_manifest"
+        warnings.append(
+            f"warn: this project has no {TOOL_NAME} generator version stamp "
+            f"(built before v1.6.0 or externally); current tool is v{cur_ver}. "
+            "Gate rules may have changed — rerun `sch-build` before trusting signoff results."
+        )
+    elif parse_semver(artifact_version) < parse_semver(cur_ver):
+        stale = True
+        reason = "older_generator_version"
+        ts_note = f" ({built_at})" if built_at else ""
+        warnings.append(
+            f"warn: this project was built by {TOOL_NAME} v{artifact_version}{ts_note}, "
+            f"current tool is v{cur_ver}. Gate rules changed since then — rerun "
+            "`sch-build` before trusting signoff results."
+        )
+
+    # Check on-disk schematic spec drift against recorded build hash
+    spec_drift = False
+    current_spec_sha: str | None = None
+    spec_file = p / SPEC_FILENAME
+    if spec_file.is_file():
+        try:
+            spec_obj = json.loads(spec_file.read_text(encoding="utf-8"))
+            if isinstance(spec_obj, dict):
+                current_spec_sha = compute_spec_sha256(spec_obj)
+        except (OSError, ValueError):
+            current_spec_sha = None
+    if recorded_spec_sha and current_spec_sha and recorded_spec_sha != current_spec_sha:
+        spec_drift = True
+        if reason == "fresh":
+            reason = "spec_sha256_drift"
+        warnings.append(
+            f"warn: on-disk `{SPEC_FILENAME}` changed after last `sch-build` "
+            f"(spec_sha256 drift: built={recorded_spec_sha[:12]} vs current={current_spec_sha[:12]}) — "
+            "rerun `sch-build` before trusting signoff results."
+        )
+
+    return {
+        "applicable": True,
+        "fresh": (not stale) and (not spec_drift),
+        "stale": stale,
+        "spec_drift": spec_drift,
+        "reason": reason,
+        "artifact_version": artifact_version,
+        "current_version": cur_ver,
+        "built_at": built_at,
+        "spec_sha256": recorded_spec_sha,
+        "current_spec_sha256": current_spec_sha,
+        "executed_stages": executed_stages,
+        "warnings": warnings,
+    }
+
+
+def format_signoff_summary_markdown(report: dict[str, Any]) -> str:
+    """Render a compact, tamper-evident Markdown tapeout sign-off card (`SIGNOFF_SUMMARY.md`)."""
+    s = report.get("summary") or {}
+    prov = report.get("provenance") or {}
+    verdict = report.get("verdict", "UNKNOWN")
+    lines = [
+        f"# Tapeout Sign-Off Card — `{report.get('pcb_title', 'PCB')}`",
+        "",
+        f"- **Verdict**: `{verdict}` (`exit_code={report.get('exit_code')}`, `completeness={report.get('completeness')}`)",
+        f"- **Gate Summary**: `{s.get('gate_summary', 'N/A')}`",
+        f"- **Tool / Artifact Version**: current `v{prov.get('current_version', _current_tool_version())}` | "
+        f"artifact `{('v' + prov['artifact_version']) if prov.get('artifact_version') else 'UNKNOWN/LEGACY'}` | "
+        f"fresh=`{prov.get('fresh')}` | spec_drift=`{prov.get('spec_drift')}`",
+        f"- **Spec SHA-256**: `{prov.get('spec_sha256') or 'N/A'}`",
+        f"- **Double-Reload Disk Parity**: `{s.get('double_reload_idempotent')}`",
+        "",
+        "## Gate Scorecard",
+        "",
+        "| Gate | Result | Details |",
+        "|---|---|---|",
+        f"| 4-Source / 3D Copper LVS | `{'PASS' if s.get('lvs_error_count', 0) == 0 else 'FAIL'}` | "
+        f"components={s.get('pcb_components', 0)}, fitted={s.get('expected_fitted_count', 0)}, "
+        f"dnp={s.get('expected_dnp_count', 0)}, internal_lvs={s.get('internal_pcb_lvs_verified')} |",
+        f"| Schematic ERC (`erc.js`) | `{'PASS' if s.get('erc_errors', 0) == 0 else 'FAIL'}` | "
+        f"errors={s.get('erc_errors', 'N/A')}, warnings={s.get('erc_warnings', 'N/A')} |",
+        f"| Schematic Layout Lint (`lint-layout.js`) | `{'PASS' if (s.get('lint_errors', 0) == 0 and (s.get('lint_score') in (None, 100))) else 'FAIL'}` | "
+        f"score={s.get('lint_score', 'N/A')}/100, errors={s.get('lint_errors', 'N/A')}, warnings={s.get('lint_warnings', 'N/A')} |",
+        f"| PCB Physical DRC (`drc.js`) | `{'PASS' if s.get('drc_errors', 0) == 0 else 'FAIL'}` | "
+        f"score={s.get('drc_score', 'N/A')}/100, errors={s.get('drc_errors', 'N/A')}, warnings={s.get('drc_warnings', 'N/A')} |",
+        f"| SCH ↔ PCB Netcheck (`netcheck.js`) | `{'PASS' if s.get('netcheck_ok', True) else 'FAIL'}` | "
+        f"netcheck_ok={s.get('netcheck_ok', 'N/A')} |",
+        f"| PCB 10-Gate EMC / DFM Audit | `{'PASS' if s.get('pcb_10gate_passed', True) else 'FAIL'}` | "
+        f"errors={s.get('pcb_10gate_errors', 'N/A')}, warnings={s.get('pcb_10gate_warnings', 'N/A')} |",
+        "",
+    ]
+    stale_warns = prov.get("warnings") or []
+    if stale_warns:
+        lines.append("## Provenance Warnings")
+        lines.append("")
+        for w in stale_warns:
+            lines.append(f"- {w}")
+        lines.append("")
+
+    findings = report.get("findings") or []
+    lines.append(f"## Blocking / Error Findings ({len(findings)})")
+    lines.append("")
+    if not findings:
+        lines.append("- None.")
+    else:
+        for f in findings[:40]:
+            lines.append(f"- **[{f.get('severity', '').upper()}] `{f.get('code')}`** (`{f.get('ref')}`): {f.get('message')}")
+    lines.append("")
+    return "\n".join(lines)

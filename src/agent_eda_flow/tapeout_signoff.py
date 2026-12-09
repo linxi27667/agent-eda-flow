@@ -1311,12 +1311,23 @@ def run_tapeout_signoff_file(
     variant_name: str | None = None,
     self_test_golden: bool = False,
     require_full_fab: bool = False,
+    lvs_only: bool = False,
+    strict_freshness: bool = False,
+    report_md_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Run four-source tapeout sign-off with double-reload disk parity verification on an `.eprj3` / `.epro2` project."""
-    docs_r1 = load_project_docs(project_path)
+    """Run full-stack tapeout sign-off (4-source LVS + double-reload parity + ERC/LINT/DRC/Netcheck + PCB 10-gate + provenance)."""
+    from .eprj3_bridge import run_eprj3_script, run_full_eprj3_gates
+    from .pcb_audit import audit_pcb_file
+    from .provenance import check_artifact_freshness, format_signoff_summary_markdown
+    from .si_pi_engine import audit_pcb_power_integrity
+
+    proj_p = Path(project_path)
+    provenance = check_artifact_freshness(proj_p)
+
+    docs_r1 = load_project_docs(proj_p)
     pcb_r1 = parse_pcb_from_docs(docs_r1)
     # Double-reload parity verification: confirm serialized project geometry matches cleanly across independent reads
-    docs_r2 = load_project_docs(project_path)
+    docs_r2 = load_project_docs(proj_p)
     pcb_r2 = parse_pcb_from_docs(docs_r2)
     double_reload_idempotent = (
         len(pcb_r1.components) == len(pcb_r2.components)
@@ -1329,8 +1340,8 @@ def run_tapeout_signoff_file(
     pcb = pcb_r2
     s1_enet = _extract_pure_schematic_enet(docs)
     if s1_enet is None:
-        s1_enet = extract_enet_from_project(project_path)
-    dnp = _load_variant_dnp_set(project_path, variant_name=variant_name)
+        s1_enet = extract_enet_from_project(proj_p)
+    dnp = _load_variant_dnp_set(proj_p, variant_name=variant_name)
 
     if self_test_golden and gerber_path is None and bom_path is None and cpl_path is None:
         fab = synthesize_golden_fab_package(pcb, s1_enet, dnp)
@@ -1346,7 +1357,249 @@ def run_tapeout_signoff_file(
         dnp_set=dnp,
         require_full_fab=require_full_fab,
     )
-    report.setdefault("summary", {})["double_reload_idempotent"] = double_reload_idempotent
+    findings = list(report.get("findings") or [])
+    summary = dict(report.get("summary") or {})
+    lvs_error_count = int(summary.get("blocker_count", 0)) + int(summary.get("error_count", 0))
+    summary["lvs_error_count"] = lvs_error_count
+    summary["double_reload_idempotent"] = double_reload_idempotent
+
+    if not double_reload_idempotent:
+        findings.append(
+            {
+                "code": "DOUBLE_RELOAD_MISMATCH",
+                "severity": "blocker",
+                "ref": pcb.title,
+                "x_mm": None,
+                "y_mm": None,
+                "message": "Double-reload disk parity failed across independent parses of project geometry.",
+            }
+        )
+
+    if strict_freshness and (provenance.get("stale") or provenance.get("spec_drift")):
+        findings.append(
+            {
+                "code": "STALE_ARTIFACT",
+                "severity": "error",
+                "ref": proj_p.name,
+                "x_mm": None,
+                "y_mm": None,
+                "message": " | ".join(provenance.get("warnings") or ["Artifact provenance is stale."]),
+            }
+        )
+
+    sch_gate_failures = 0
+    pcb_gate_failures = 0
+    is_eprj3_dir = proj_p.is_dir() and any(proj_p.glob("*.eprj3"))
+
+    if (not lvs_only) and is_eprj3_dir:
+        eprj3_gates = run_full_eprj3_gates(proj_p)
+        netcheck_res = run_eprj3_script("netcheck", ["--dir", str(proj_p.resolve()), "--json"])
+        eprj3_gates["netcheck"] = netcheck_res["data"] if netcheck_res["data"] is not None else netcheck_res["stderr"]
+        eprj3_gates["passed"] = bool(eprj3_gates.get("passed")) and bool(netcheck_res["ok"])
+
+        pcb_audit_res = audit_pcb_file(proj_p)
+        pi_res = audit_pcb_power_integrity(pcb)
+
+        val_data = eprj3_gates.get("validate")
+        val_errors = len(val_data.get("errors", [])) if isinstance(val_data, dict) else (0 if val_data else 1)
+
+        erc_data = eprj3_gates.get("erc")
+        erc_err_list = list(erc_data.get("errors", [])) if isinstance(erc_data, dict) else []
+        erc_warn_list = list(erc_data.get("warnings", [])) if isinstance(erc_data, dict) else []
+        erc_errors = len(erc_err_list)
+        erc_warnings = len(erc_warn_list)
+
+        lint_data = eprj3_gates.get("lint_layout")
+        lint_errors = int(lint_data.get("errors", 0)) if isinstance(lint_data, dict) else 0
+        lint_warnings = int(lint_data.get("warnings", 0)) if isinstance(lint_data, dict) else 0
+        lint_score = int(lint_data.get("score", 0)) if isinstance(lint_data, dict) else 0
+
+        drc_data = eprj3_gates.get("drc")
+        drc_errors = int(drc_data.get("errors", 0)) if isinstance(drc_data, dict) else 0
+        drc_warnings = int(drc_data.get("warnings", 0)) if isinstance(drc_data, dict) else 0
+        drc_score = int(drc_data.get("score", 0)) if isinstance(drc_data, dict) else 0
+
+        netcheck_ok = bool(netcheck_res["ok"])
+        pcb_10gate_passed = bool(pcb_audit_res.get("passed"))
+        pcb_10gate_errors = int(pcb_audit_res.get("summary", {}).get("error_count", 0))
+        pcb_10gate_warnings = int(pcb_audit_res.get("summary", {}).get("warning_count", 0))
+
+        if val_errors > 0:
+            sch_gate_failures += val_errors
+            findings.append(
+                {
+                    "code": "EPRJ3_VALIDATE_ERROR",
+                    "severity": "error",
+                    "ref": proj_p.name,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "message": f"eprj3 format validate reported {val_errors} error(s).",
+                }
+            )
+        if erc_errors > 0:
+            sch_gate_failures += erc_errors
+            sample = "; ".join(str(e) for e in erc_err_list[:3])
+            findings.append(
+                {
+                    "code": "EPRJ3_ERC_ERROR",
+                    "severity": "error",
+                    "ref": proj_p.name,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "message": f"Schematic ERC failed with {erc_errors} error(s): {sample}",
+                }
+            )
+        if lint_errors > 0 or lint_score < 100:
+            sch_gate_failures += max(1, lint_errors)
+            findings.append(
+                {
+                    "code": "EPRJ3_LINT_FAIL",
+                    "severity": "error",
+                    "ref": proj_p.name,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "message": (
+                        f"Schematic lint-layout below 100/100 (score={lint_score}, "
+                        f"errors={lint_errors}, warnings={lint_warnings})."
+                    ),
+                }
+            )
+        if drc_errors > 0:
+            pcb_gate_failures += drc_errors
+            findings.append(
+                {
+                    "code": "EPRJ3_DRC_ERROR",
+                    "severity": "error",
+                    "ref": pcb.title,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "message": f"PCB DRC failed with {drc_errors} error(s) (score={drc_score}/100).",
+                }
+            )
+        if not netcheck_ok:
+            pcb_gate_failures += 1
+            findings.append(
+                {
+                    "code": "EPRJ3_NETCHECK_MISMATCH",
+                    "severity": "error",
+                    "ref": pcb.title,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "message": "Schematic <-> PCB netcheck reported mismatches.",
+                }
+            )
+        if not pcb_10gate_passed:
+            pcb_gate_failures += max(1, pcb_10gate_errors)
+            err_codes = sorted(
+                {
+                    str(f.get("gate") or f.get("code"))
+                    for f in (pcb_audit_res.get("findings") or [])
+                    if str(f.get("severity", "")).lower() == "error"
+                }
+            )
+            findings.append(
+                {
+                    "code": "PCB_10GATE_ERROR",
+                    "severity": "error",
+                    "ref": pcb.title,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "message": (
+                        f"PCB 10-gate EMC/DFM audit failed with {pcb_10gate_errors} error(s): "
+                        f"{', '.join(err_codes) or 'see pcb_10gate.findings'}."
+                    ),
+                }
+            )
+
+        summary.update(
+            {
+                "erc_errors": erc_errors,
+                "erc_warnings": erc_warnings,
+                "lint_score": lint_score,
+                "lint_errors": lint_errors,
+                "lint_warnings": lint_warnings,
+                "drc_errors": drc_errors,
+                "drc_warnings": drc_warnings,
+                "drc_score": drc_score,
+                "netcheck_ok": netcheck_ok,
+                "pcb_10gate_passed": pcb_10gate_passed,
+                "pcb_10gate_errors": pcb_10gate_errors,
+                "pcb_10gate_warnings": pcb_10gate_warnings,
+                "sch_gate_failures": sch_gate_failures,
+                "pcb_gate_failures": pcb_gate_failures,
+                "full_stack_gates_checked": True,
+            }
+        )
+        report["eprj3_gates"] = eprj3_gates
+        report["pcb_10gate"] = {
+            "passed": pcb_10gate_passed,
+            "summary": pcb_audit_res["summary"],
+            "findings": pcb_audit_res["findings"],
+        }
+        report["power_integrity"] = pi_res
+    else:
+        summary.update(
+            {
+                "sch_gate_failures": 0,
+                "pcb_gate_failures": 0,
+                "full_stack_gates_checked": False,
+            }
+        )
+
+    blockers = [f for f in findings if f["severity"] == "blocker"]
+    errors = [f for f in findings if f["severity"] == "error"]
+    warnings = [f for f in findings if f["severity"] == "warning"]
+
+    if blockers or errors:
+        verdict = "FAIL"
+        exit_code = 1
+    elif require_full_fab and report.get("unmeasured_gates"):
+        verdict = "UNMEASURED"
+        exit_code = 2
+    else:
+        verdict = "PASS"
+        exit_code = 0
+
+    summary["blocker_count"] = len(blockers)
+    summary["error_count"] = len(errors)
+    summary["warning_count"] = len(warnings)
+    summary["all_gates_passed"] = exit_code == 0
+    summary["artifact_version"] = provenance.get("artifact_version")
+    summary["current_version"] = provenance.get("current_version")
+    summary["artifact_fresh"] = provenance.get("fresh")
+    summary["artifact_stale"] = provenance.get("stale")
+    summary["spec_drift"] = provenance.get("spec_drift")
+    summary["stale_warnings"] = provenance.get("warnings") or []
+
+    if summary.get("full_stack_gates_checked"):
+        summary["gate_summary"] = (
+            f"{verdict} | lvs={lvs_error_count} err | "
+            f"pcb10={'PASS' if summary['pcb_10gate_passed'] else 'FAIL'} ({summary['pcb_10gate_errors']} err, {summary['pcb_10gate_warnings']} warn) | "
+            f"erc={summary['erc_errors']} | lint={summary['lint_score']} | "
+            f"drc={summary['drc_score']} ({summary['drc_errors']} err, {summary['drc_warnings']} warn) | "
+            f"netcheck={'OK' if summary['netcheck_ok'] else 'FAIL'} | "
+            f"reload={'OK' if double_reload_idempotent else 'FAIL'} | "
+            f"fresh={provenance.get('fresh')}"
+        )
+    else:
+        summary["gate_summary"] = (
+            f"{verdict} | lvs={lvs_error_count} err | reload={'OK' if double_reload_idempotent else 'FAIL'} | "
+            f"lvs_only={bool(lvs_only)}"
+        )
+
+    report["passed"] = exit_code == 0
+    report["verdict"] = verdict
+    report["exit_code"] = exit_code
+    report["summary"] = summary
+    report["findings"] = findings
+    report["provenance"] = provenance
+
+    if report_md_out is not None:
+        md_p = Path(report_md_out)
+        md_p.parent.mkdir(parents=True, exist_ok=True)
+        md_p.write_text(format_signoff_summary_markdown(report), encoding="utf-8")
+        report["report_md"] = str(md_p.resolve())
+
     return report
 
 

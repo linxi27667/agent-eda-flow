@@ -1786,6 +1786,90 @@ def auto_place_pcb(
             if found_free is not None:
                 pos[d] = (found_free[0], found_free[1], ad, ld)
 
+    # 5c. VCAP Critical-Cap Pin-Tether Legalizer (ensure true VCAP/VDDCR caps stay < 300 mil from their exact MCU pad)
+    true_vcap_re = re.compile(r"(VCAP|VDDCR)", re.IGNORECASE)
+    for d in sorted(vcap_refs):
+        if d in locked_refs or d not in pos or not d.upper().startswith("C"):
+            continue
+        xd, yd, ad, ld = pos[d]
+        wd, hd = _rotated_comp_size(comps[d], ad)
+        vcap_target: tuple[float, float] | None = None
+        for p in comps[d].pads:
+            if not p.net or not true_vcap_re.search(p.net):
+                continue
+            for od, _opx, _opy, _oba in net_members.get(p.net, []):
+                if od != d and od in pos and od in comps:
+                    for op in comps[od].pads:
+                        if op.net == p.net:
+                            vcap_target = pad_position(od, op.x, op.y, pos)
+                            break
+                if vcap_target is not None:
+                    break
+            if vcap_target is not None:
+                break
+        if vcap_target is None:
+            continue
+        vpx, vpy = vcap_target
+        if math.hypot(xd - vpx, yd - vpy) <= 220.0:
+            continue
+
+        def _vcap_free(cx_c: float, cy_c: float, _d: str = d, _wd: float = wd, _hd: float = hd, _ld: int = ld) -> bool:
+            bc = (cx_c - _wd / 2.0, cy_c - _hd / 2.0, cx_c + _wd / 2.0, cy_c + _hd / 2.0)
+            for od in all_movable:
+                if od == _d:
+                    continue
+                ox0, oy0, oa0, ol0 = pos[od]
+                if ol0 != _ld:
+                    continue
+                ow, oh = _rotated_comp_size(comps[od], oa0)
+                bo = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
+                req_clr = 65.0 if od in fine_pitch_ics else _pair_clearance(_d, od)
+                if _boxes_overlap_area(bc, bo, margin=req_clr / 2.0) > 0.0:
+                    return True
+            return False
+
+        best_vp: tuple[float, float] | None = None
+        for rad in range(125, 305, 15):
+            cands_vp: list[tuple[float, float]] = []
+            for k in range(16):
+                ang_r = k * (math.pi / 8.0)
+                tx = _snap5(min(ix2 - wd / 2.0, max(ix1 + wd / 2.0, vpx + rad * math.cos(ang_r))))
+                ty = _snap5(min(iy2 - hd / 2.0, max(iy1 + hd / 2.0, vpy + rad * math.sin(ang_r))))
+                if not _vcap_free(tx, ty):
+                    cands_vp.append((tx, ty))
+            if cands_vp:
+                best_vp = min(cands_vp, key=lambda pt: math.hypot(pt[0] - vpx, pt[1] - vpy))
+                break
+        if best_vp is not None:
+            pos[d] = (best_vp[0], best_vp[1], ad, ld)
+        else:
+            # Prime MCU-adjacent slots are occupied by ordinary 2-pin passives: swap VCAP cap with the closest non-critical passive!
+            swap_cands: list[tuple[float, str]] = []
+            for od in all_movable:
+                if (
+                    od == d
+                    or od in locked_refs
+                    or od in vcap_refs
+                    or od in fine_pitch_ics
+                    or len(comps[od].pads) != 2
+                    or not od.upper().startswith(("C", "R"))
+                ):
+                    continue
+                ox0, oy0, oa0, ol0 = pos[od]
+                if ol0 != ld:
+                    continue
+                ow, oh = _rotated_comp_size(comps[od], oa0)
+                if wd <= ow + 15.0 and hd <= oh + 15.0:
+                    dist_to_vcap = math.hypot(ox0 - vpx, oy0 - vpy)
+                    if dist_to_vcap <= 300.0:
+                        swap_cands.append((dist_to_vcap, od))
+            if swap_cands:
+                swap_cands.sort(key=lambda item: item[0])
+                sw_ref = swap_cands[0][1]
+                sx0, sy0, sa0, sl0 = pos[sw_ref]
+                pos[d] = (sx0, sy0, ad, ld)
+                pos[sw_ref] = (xd, yd, sa0, sl0)
+
     # 5b. Post-Legalization Passive Row Regularization (snap nearby free 2-pin passives onto clean 25-mil rails)
     passives_row_aligned = 0
     if board_plan is None:

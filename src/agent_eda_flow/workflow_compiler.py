@@ -1057,6 +1057,62 @@ def evaluate_workflow_gates(
         entry_mode = "resume_final_polish_and_signoff"
         start_phase = 5
 
+    from .provenance import check_artifact_freshness
+
+    provenance = check_artifact_freshness(project_path)
+    executed_stages = set(provenance.get("executed_stages") or [])
+
+    # Context-aware conditional gates: automatically recommend high-value specialized commands
+    # whenever board physics / stackup / net names indicate they are needed.
+    conditional_gates: list[dict[str, Any]] = []
+    all_nets_upper = {n.upper() for n in pcb.nets if n}
+    has_high_power_or_hv = any(
+        any(tok in n for tok in ("24V", "220V", "AC_", "RELAY", "VBUS", "VMOT", "VBAT", "PWR_IN", "LOAD"))
+        for n in all_nets_upper
+    ) or any(des.upper().startswith(("RLY", "K", "F")) for des in pcb.components)
+    if has_high_power_or_hv:
+        conditional_gates.append(
+            {
+                "gate": "pi-audit",
+                "trigger": "Detected high-current / 24V / relay power rail",
+                "recommended_cmd": f'uv run agent-eda pi-audit --path "{project_path}"',
+            }
+        )
+
+    is_4layer = bool({15, 16} & set(pcb.layers.keys())) or len(pcb.pours) >= 2
+    gnd_vias = [v for v in pcb.vias if (v.net or "").upper() in {"GND", "PGND", "AGND"}]
+    min_recommended_stitch = max(8, int((bx2 - bx1 + by2 - by1) / 350.0))
+    if is_4layer and has_pours and ("ground-stitch" not in executed_stages) and len(gnd_vias) < min_recommended_stitch:
+        conditional_gates.append(
+            {
+                "gate": "ground-stitch",
+                "trigger": f"4-layer board has {len(pcb.pours)} pours but only {len(gnd_vias)} GND vias (< {min_recommended_stitch} recommended)",
+                "recommended_cmd": f'uv run agent-eda ground-stitch --path "{project_path}"',
+            }
+        )
+
+    has_rf_or_hs = any(
+        any(tok in n for tok in ("RF", "ANT", "USB_D", "RMII", "ETH", "CANH", "CANL", "RS485", "HSE", "CLK", "SWD", "MII"))
+        for n in all_nets_upper
+    ) or any(des.upper().startswith("X") for des in pcb.components)
+    if has_rf_or_hs:
+        conditional_gates.append(
+            {
+                "gate": "impedance+signoff",
+                "trigger": "Detected RF / USB / CAN / RS485 / RMII / crystal high-speed nets",
+                "recommended_cmd": f'uv run agent-eda impedance --stackup JLC04161H-7628 && uv run agent-eda signoff --path "{project_path}"',
+            }
+        )
+
+    if total_comps >= 10:
+        conditional_gates.append(
+            {
+                "gate": "bom-optimize+handoff",
+                "trigger": f"Production board ({total_comps} parts) ready for BOM/LCSC audit & firmware pin header export",
+                "recommended_cmd": f'uv run agent-eda bom-optimize --path "{project_path}" && uv run agent-eda handoff --path "{project_path}" --out ./handoff',
+            }
+        )
+
     return {
         "project_path": str(project_path),
         "project_exists": True,
@@ -1065,10 +1121,13 @@ def evaluate_workflow_gates(
         "start_at_phase": start_phase,
         "board_title": pcb.title,
         "forbid_easyeda_native_autoplace_and_autoroute": True,
+        "provenance": provenance,
+        "stale_warnings": provenance.get("warnings") or [],
         "recommended_phase_order": phase_order,
         "current_blocking_stage": next_action["stage"],
         "current_phase": next_action["phase"],
         "recommended_next_command": next_action["next_cmd"],
+        "conditional_gates_recommended": conditional_gates,
         "stages": stages,
     }
 

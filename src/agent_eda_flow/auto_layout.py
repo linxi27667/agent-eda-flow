@@ -30,7 +30,9 @@ from .pcb_audit import audit_pcb_file
 from .pcb_placer import run_pcb_place_file, run_pcb_silk_file
 from .pcb_router import run_pcb_route_file
 from .pcb_writer import PcbPatch, write_pcb_patch
+from .provenance import check_artifact_freshness, record_build_provenance
 from .si_pi_engine import audit_pcb_power_integrity, build_stackup_design_profile
+from .signoff_engine import run_ground_stitch_file
 
 
 def run_autonomous_layout(
@@ -47,6 +49,7 @@ def run_autonomous_layout(
     freerouting_jar: Path | None = None,
     board_plan_path: Path | None = None,
     native_verify: bool = False,
+    with_ground_stitch: bool = False,
 ) -> dict[str, Any]:
     """Compile an unplaced/unrouted `.eprj3` folder, `.epcb2`, or `.epro2` into a fully placed, routed, poured & DRC-verified board."""
     src = project_path.resolve()
@@ -94,6 +97,7 @@ def run_autonomous_layout(
         grid_mil,
         engine=engine,
         freerouting_jar=freerouting_jar,
+        with_ground_stitch=with_ground_stitch,
     )
     result["artifacts"] = _render_artifacts(work_target, svg_out, ibom_out)
     return result
@@ -353,8 +357,10 @@ def _route_and_verify(
     engine: str = "builtin",
     freerouting_jar: Path | None = None,
     board_plan: BoardPlan | None = None,
+    with_ground_stitch: bool = False,
 ) -> dict[str, Any]:
 
+    provenance = check_artifact_freshness(work_target)
     stackup_profile = build_stackup_design_profile(stackup_code)
 
     route_res = run_pcb_route_file(
@@ -386,6 +392,10 @@ def _route_and_verify(
         if len(fine_res.get("unrouted") or []) <= len(route_res.get("unrouted") or []):
             route_res = fine_res
 
+    stitch_res: dict[str, Any] | None = None
+    if with_ground_stitch:
+        stitch_res = run_ground_stitch_file(work_target, out_path=None)
+
     silk_res = run_pcb_silk_file(work_target, out_path=None)
 
     pcb_audit_res = audit_pcb_file(work_target)
@@ -395,6 +405,7 @@ def _route_and_verify(
 
     eprj3_gates: dict[str, Any] | None = None
     planned_checks = None
+    netcheck_ok: bool | None = None
     if board_plan is not None:
         fabrication = board_plan.fabrication
         eprj3_gates = run_full_eprj3_gates(
@@ -412,10 +423,27 @@ def _route_and_verify(
         )
         netcheck = run_eprj3_script("netcheck", ["--dir", str(work_target), "--json"])
         eprj3_gates["netcheck"] = netcheck["data"] or netcheck["stderr"]
-        eprj3_gates["passed"] &= netcheck["ok"]
+        netcheck_ok = bool(netcheck["ok"])
+        eprj3_gates["passed"] &= netcheck_ok
         planned_checks = verify_board_plan(pcb_after, board_plan)
     elif work_target.is_dir() and any(work_target.glob("*.eprj3")):
         eprj3_gates = run_full_eprj3_gates(work_target)
+        netcheck = run_eprj3_script("netcheck", ["--dir", str(work_target), "--json"])
+        eprj3_gates["netcheck"] = netcheck["data"] or netcheck["stderr"]
+        netcheck_ok = bool(netcheck["ok"])
+        eprj3_gates["passed"] &= netcheck_ok
+
+    record_build_provenance(work_target, stage="auto-layout")
+
+    erc_data = (eprj3_gates or {}).get("erc")
+    lint_data = (eprj3_gates or {}).get("lint_layout")
+    drc_data = (eprj3_gates or {}).get("drc")
+    erc_errors = len(erc_data.get("errors") or []) if isinstance(erc_data, dict) else None
+    lint_score = int(lint_data.get("score", 0)) if isinstance(lint_data, dict) else None
+    drc_errors = int(drc_data.get("errors", 0)) if isinstance(drc_data, dict) else None
+    drc_warnings = int(drc_data.get("warnings", 0)) if isinstance(drc_data, dict) else None
+    drc_score = int(drc_data.get("score", 0)) if isinstance(drc_data, dict) else None
+    eprj3_passed = bool(eprj3_gates["passed"]) if eprj3_gates is not None else None
 
     overall_ok = (
         bool(route_res.get("ok"))
@@ -424,9 +452,34 @@ def _route_and_verify(
         and (planned_checks["passed"] if planned_checks is not None else True)
     )
 
+    route_str = f"{route_res.get('connections_routed', 0)}/{route_res.get('connections_total', 0)}"
+    pcb_err = pcb_audit_res["summary"]["error_count"]
+    pcb_warn = pcb_audit_res["summary"]["warning_count"]
+    gate_parts = [
+        f"all={'PASS' if overall_ok else 'FAIL'}",
+        f"route={route_str}",
+        f"pcb10={'PASS' if pcb_audit_res['passed'] else 'FAIL'}({pcb_err}e/{pcb_warn}w)",
+    ]
+    if eprj3_gates is not None:
+        gate_parts.extend(
+            [
+                f"erc={erc_errors}",
+                f"lint={lint_score}",
+                f"drc={drc_score}({drc_errors}e/{drc_warnings}w)",
+                f"netcheck={'OK' if netcheck_ok else 'FAIL'}",
+            ]
+        )
+    if stitch_res is not None:
+        gate_parts.append(f"stitch=+{stitch_res['stats'].get('vias_added', 0)}")
+    if provenance.get("applicable"):
+        gate_parts.append(f"fresh={provenance.get('fresh')}")
+    gate_summary = " | ".join(gate_parts)
+
     result = {
         "ok": overall_ok,
         "target_path": str(work_target),
+        "provenance": provenance,
+        "stale_warnings": provenance.get("warnings") or [],
         "stackup_profile": {
             "stackup": stackup_profile["stackup"],
             "rf_50ohm_cpwg_mil": stackup_profile["rf_50ohm_cpwg_12mil_gap"]["solved_width_mil"],
@@ -439,13 +492,25 @@ def _route_and_verify(
         "routing": route_res,
         "silkscreen": silk_res,
         "signoff": {
+            "all_gates_passed": overall_ok,
+            "gate_summary": gate_summary,
+            "pcb_side_gates_passed": pcb_audit_res["passed"],
             "pcb_10gate_passed": pcb_audit_res["passed"],
-            "pcb_errors": pcb_audit_res["summary"]["error_count"],
-            "pcb_warnings": pcb_audit_res["summary"]["warning_count"],
+            "pcb_errors": pcb_err,
+            "pcb_warnings": pcb_warn,
+            "eprj3_gates_passed": eprj3_passed,
+            "erc_errors": erc_errors,
+            "lint_score": lint_score,
+            "drc_errors": drc_errors,
+            "drc_warnings": drc_warnings,
+            "drc_score": drc_score,
+            "netcheck_ok": netcheck_ok,
             "power_integrity": pi_res,
             "eprj3_gates": eprj3_gates,
         },
     }
+    if stitch_res is not None:
+        result["ground_stitch"] = stitch_res
     if planned_checks is not None:
         result["signoff"]["board_plan"] = planned_checks
         result["signoff"]["pcb_findings"] = pcb_audit_res["findings"]

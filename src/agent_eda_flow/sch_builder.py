@@ -776,12 +776,42 @@ def build_schematic_from_spec(
     }
     (board_dir / SPEC_FILENAME).write_text(json.dumps(canonical_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    # Record deterministic artifact provenance (tool version + timestamp + canonical spec SHA-256)
+    from .provenance import record_build_provenance
+
+    manifest = record_build_provenance(board_dir, stage="sch-build", spec=canonical_spec)
+
     # Run immediate verification gates so the Agent receives actionable feedback in one round-trip
     eprj3_val = run_eprj3_script("validate", ["--dir", str(board_dir), "--json"])
+    eprj3_erc = run_eprj3_script("erc", ["--dir", str(board_dir), "--json"])
+    eprj3_lint = run_eprj3_script("lint-layout", ["--dir", str(board_dir), "--json"])
     sch_canvas_audit = audit_schematic_canvas(board_dir, require_offsheet_panel=True)
     enet = extract_enet_from_project(board_dir)
     net_audit = audit_enet_data(enet)
     physics_res = solve_schematic_physics(enet)
+
+    comps_map = enet.get("components") or {}
+    total_pins = 0
+    unique_nets: set[str] = set()
+    for _cid, comp in comps_map.items():
+        for pinfo in (comp.get("pinInfoMap") or {}).values():
+            total_pins += 1
+            nname = str((pinfo or {}).get("net") or "").strip()
+            if nname and nname.upper() != "NC":
+                unique_nets.add(nname)
+
+    lint_data = eprj3_lint.get("data") if isinstance(eprj3_lint.get("data"), dict) else {}
+    total_wires = sum(
+        int(((sh.get("counts") or {}).get("wires")) or 0)
+        for sh in (lint_data.get("sheets") or [])
+        if isinstance(sh, dict)
+    )
+    erc_data = eprj3_erc.get("data") if isinstance(eprj3_erc.get("data"), dict) else {}
+    erc_errors = len(erc_data.get("errors") or [])
+    erc_warnings = len(erc_data.get("warnings") or [])
+    lint_score = int(lint_data.get("score", 0)) if lint_data else None
+    lint_errors = int(lint_data.get("errors", 0)) if lint_data else 0
+    lint_warnings = int(lint_data.get("warnings", 0)) if lint_data else 0
 
     all_passed = bool(
         eprj3_val["ok"]
@@ -794,6 +824,20 @@ def build_schematic_from_spec(
         "project_dir": str(board_dir),
         "spec_file": str(board_dir / SPEC_FILENAME),
         "board_name": board_name,
+        "generator": manifest.get("generator"),
+        "summary": {
+            "total_parts": len(design_parts),
+            "sheets": len(sheet_names),
+            "blocks": len(norm_blocks),
+            "total_pins": total_pins,
+            "total_nets": len(unique_nets),
+            "total_wires": total_wires,
+            "erc_errors": erc_errors,
+            "erc_warnings": erc_warnings,
+            "lint_score": lint_score,
+            "lint_errors": lint_errors,
+            "lint_warnings": lint_warnings,
+        },
         "sheet_count": len(sheet_names),
         "block_count": len(norm_blocks),
         "part_count": len(design_parts),
@@ -801,6 +845,10 @@ def build_schematic_from_spec(
         "preserved_pcb_placements": kept_pcb_count,
         "offsheet_panels": panel_res["sheets_updated"],
         "eprj3_validate_ok": eprj3_val["ok"],
+        "eprj3_erc_ok": bool(eprj3_erc["ok"]),
+        "eprj3_lint_ok": bool(eprj3_lint["ok"]),
+        "erc": erc_data,
+        "lint_layout": lint_data,
         "canvas_audit": {
             "passed": sch_canvas_audit["passed"],
             "summary": sch_canvas_audit["summary"],

@@ -1,8 +1,8 @@
 # 多模型厂商同任务卡 MCP 兼容性实测台账
 
-> 严格遵守赛事评审规则：使用**同一作品版本（`v1.5.0`）**与**同一组 6 项标准化任务卡**（[`evals/tasks.json`](tasks.json)）通过 `agent-eda mcp`（50 工具 JSON-RPC stdio MCP Server）实测不同模型厂商。仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据。
+> 严格遵守赛事评审规则：使用**同一作品版本（`v1.6.0`）**与**同一组 6 项标准化任务卡**（[`evals/tasks.json`](tasks.json)）通过 `agent-eda mcp`（50 工具 JSON-RPC stdio MCP Server）实测不同模型厂商。仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
 
-## 一、统一评测任务卡（`benchmark_version = 1.5.0`）
+## 一、统一评测任务卡（`benchmark_version = 1.6.0`）
 
 | 任务 ID | 目标工程 | 必调 MCP 工具 | 量化通过判据 |
 | :--- | :--- | :--- | :--- |
@@ -17,7 +17,7 @@
 
 | 厂商 | 模型名称及版本 | 协议 / 宿主 | 作品版本 | T1 | T2 | T3 | T4 | T5 | T6 | 总体状态 | 证据日志 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **MCP 契约基线（离线）** | `deterministic-stdio-v1.5.0` | `mcp-jsonrpc-stdio`（50 Tools） | `v1.5.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证** | [`evals/results/mcp-stdio-contract__deterministic-stdio-v1.5.0.json`](results/mcp-stdio-contract__deterministic-stdio-v1.5.0.json) |
+| **MCP 契约基线（离线）** | `deterministic-stdio-v1.6.0` | `mcp-jsonrpc-stdio`（50 Tools） | `v1.6.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证** | [`evals/results/mcp-stdio-contract__deterministic-stdio-v1.6.0.json`](results/mcp-stdio-contract__deterministic-stdio-v1.6.0.json) |
 | Anthropic | *待运行实测* | `anthropic` / MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset anthropic` 补录 |
 | Google | *待运行实测* | `gemini` / Antigravity MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset gemini` 补录 |
 | OpenAI | *待运行实测* | `openai` / Codex MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset openai` 补录 |
