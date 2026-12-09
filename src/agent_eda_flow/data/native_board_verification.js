@@ -50,11 +50,91 @@ if (action === 'reopen') {
     return { passed: true, gerber: btoa(binary) };
 }
 
+if (action === 'rebuild-pours') {
+    const zones = await eda.pcb_PrimitivePour.getAll();
+    let copperRegions = 0;
+    let saved = false;
+    if (zones.length > 0) {
+        const rebuilt = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+        copperRegions = (Array.isArray(rebuilt) ? rebuilt : []).filter(region =>
+            region.pourFills?.some(fill => fill.fill === true)).length;
+        saved = (await eda.pcb_Document.save()) === true;
+    } else {
+        saved = true;
+    }
+    return { passed: saved === true, copperRegions, zones: zones.length, saved };
+}
+
 if (action === 'pcb-drc') {
-    const passed = await eda.pcb_Drc.check(true, false, false);
-    const groups = passed === true ? [] : await eda.pcb_Drc.check(true, false, true);
+    let copperRegions = 0;
+    let zonesCount = 0;
+    let saved = false;
+    let netlistSynced = false;
+    const zones = await eda.pcb_PrimitivePour.getAll();
+    zonesCount = zones.length;
+    if (__args.rebuildPours !== false && zonesCount > 0) {
+        const rebuilt = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+        copperRegions = (Array.isArray(rebuilt) ? rebuilt : []).filter(region =>
+            region.pourFills?.some(fill => fill.fill === true)).length;
+        saved = (await eda.pcb_Document.save()) === true;
+    }
+    let passed = await eda.pcb_Drc.check(true, false, false);
+    let groups = passed === true ? [] : await eda.pcb_Drc.check(true, false, true);
+    if ((groups || []).some(g => g.name === 'Netlist Error') && __args.syncNetlist !== false) {
+        const boards = await eda.dmt_Board.getAllBoardsInfo().catch(() => []);
+        const schematic = Array.isArray(boards) && boards.length === 1 && boards[0].schematic;
+        if (schematic?.uuid) {
+            const beforeComps = (await eda.pcb_PrimitiveComponent.getAll()).map(c => [
+                c.getState_Designator(),
+                c.getState_X(),
+                c.getState_Y(),
+            ]);
+            const beforeLines = (await eda.pcb_PrimitiveLine.getAll()).length;
+            const beforeVias = (await eda.pcb_PrimitiveVia.getAll()).length;
+            const imp = await eda.pcb_Document.importChanges(schematic.uuid, true);
+            await new Promise(resolve => setTimeout(resolve, 600));
+            const afterComps = (await eda.pcb_PrimitiveComponent.getAll()).map(c => [
+                c.getState_Designator(),
+                c.getState_X(),
+                c.getState_Y(),
+            ]);
+            const afterLines = (await eda.pcb_PrimitiveLine.getAll()).length;
+            const afterVias = (await eda.pcb_PrimitiveVia.getAll()).length;
+            const afterByDes = new Map(afterComps.map(([des, x, y]) => [des, [x, y]]));
+            const movedCount = beforeComps.filter(([des, x, y]) => {
+                const pos = afterByDes.get(des);
+                return !pos || Math.abs(pos[0] - x) > 0.1 || Math.abs(pos[1] - y) > 0.1;
+            }).length;
+            if (
+                imp === true &&
+                afterComps.length === beforeComps.length &&
+                movedCount === 0 &&
+                afterLines === beforeLines &&
+                afterVias === beforeVias
+            ) {
+                if (zonesCount > 0) {
+                    const rebuiltAfter = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+                    copperRegions = (Array.isArray(rebuiltAfter) ? rebuiltAfter : []).filter(region =>
+                        region.pourFills?.some(fill => fill.fill === true)).length;
+                }
+                saved = (await eda.pcb_Document.save()) === true;
+                netlistSynced = true;
+                passed = await eda.pcb_Drc.check(true, false, false);
+                groups = passed === true ? [] : await eda.pcb_Drc.check(true, false, true);
+            }
+        }
+    }
     const totalViolations = (groups || []).reduce((acc, g) => acc + Number(g.count || 0), 0);
-    return { passed: passed === true, drcPassed: passed === true, totalViolations, groups: summarize(groups) };
+    return {
+        passed: passed === true,
+        drcPassed: passed === true,
+        zones: zonesCount,
+        copperRegions,
+        saved,
+        netlistSynced,
+        totalViolations,
+        groups: summarize(groups),
+    };
 }
 
 if (action === 'export-fab') {
@@ -65,11 +145,18 @@ if (action === 'export-fab') {
         for (let idx = 0; idx < bytes.length; idx += 8192) {
             binary += String.fromCharCode(...bytes.subarray(idx, idx + 8192));
         }
-        return { name: f.name || null, size: f.size, base64: btoa(binary) };
+        return { name: f.name || null, size: f.size, mime: f.type || null, base64: btoa(binary) };
     };
-    const gerber = await eda.pcb_ManufactureData.getGerberFile(__args.name || 'fab-export').catch(() => null);
-    const bom = await eda.pcb_ManufactureData.getBomFile(__args.name || 'fab-export').catch(() => null);
-    const cpl = await eda.pcb_ManufactureData.getPickAndPlaceFile(__args.name || 'fab-export').catch(() => null);
+    if (__args.rebuildPours !== false) {
+        const zones = await eda.pcb_PrimitivePour.getAll();
+        if (zones.length > 0) {
+            await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+            await eda.pcb_Document.save();
+        }
+    }
+    const gerber = await eda.pcb_ManufactureData.getGerberFile(__args.gerberName || 'Gerber').catch(() => null);
+    const bom = await eda.pcb_ManufactureData.getBomFile(__args.bomName || 'BOM', 'csv').catch(() => null);
+    const cpl = await eda.pcb_ManufactureData.getPickAndPlaceFile(__args.cplName || 'CPL', 'csv').catch(() => null);
     return {
         passed: !!(gerber && gerber.size),
         gerber: await encodeFile(gerber),

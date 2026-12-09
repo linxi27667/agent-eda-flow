@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.6.0 (47 subcommands, Full-Stack Sign-Off & Artifact Provenance)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.7.0 (49 subcommands, Native Zero-DRC Closed Loop & Workspace Project Creation)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,13 @@ from .blocks import get_block, instantiate_block, list_blocks
 from .board_plan import load_board_plan
 from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
-from .eda_client_bridge import lcsc_get_pins, lcsc_search_parts, run_client_verification
+from .eda_client_bridge import (
+    client_project_ops,
+    lcsc_get_pins,
+    lcsc_search_parts,
+    open_project_in_client,
+    run_client_verification,
+)
 from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
     ALLOWED_EPRJ3_SCRIPTS,
@@ -423,11 +429,34 @@ def main(argv: list[str] | None = None) -> int:
     p_cver.add_argument("--path", required=True, help="Path to .eprj3 project folder")
     p_cver.add_argument("--no-sch-drc", action="store_true", help="Skip client schematic DRC")
     p_cver.add_argument("--pcb-drc", action="store_true", help="Run native EasyEDA Pro client PCB DRC")
+    p_cver.add_argument("--no-rebuild-pours", action="store_true", help="Skip rebuilding copper pours before client pcb-drc / fab export / screenshots")
     p_cver.add_argument("--export-fab", default=None, help="Optional output directory for native client-exported Gerber/BOM/CPL manufacturing bundle")
     p_cver.add_argument("--netlist-out", default=None, help="Optional output path for client-extracted netlist JSON")
     p_cver.add_argument("--screenshot-dir", default=None, help="Optional output directory for client-rendered PNG screenshots")
     p_cver.add_argument("--doc", choices=["sch", "pcb", "both"], default="both")
     p_cver.add_argument("--json", action="store_true")
+
+    p_cprj = sub.add_parser("client-project", help="List, create, or publish projects inside EasyEDA Pro Desktop Client workspaces & folders (e.g. Personal -> Agent测试)")
+    p_cprj.add_argument("action", choices=["list", "create", "publish"], help="Workspace operation to run")
+    p_cprj.add_argument("--name", default=None, help="Friendly project name in EasyEDA Pro workspace")
+    p_cprj.add_argument("--team", default="Personal", help="Target workspace team name or UUID (default: Personal)")
+    p_cprj.add_argument("--folder", default=None, help="Target workspace folder name or UUID (e.g. Agent测试)")
+    p_cprj.add_argument("--create-folder", action="store_true", help="Create the folder automatically if missing in the target team")
+    p_cprj.add_argument("--description", default="", help="Optional EasyEDA Pro project description")
+    p_cprj.add_argument("--path", default=None, help="Local .eprj3 project directory (required for publish)")
+    p_cprj.add_argument("--init-local-dir", default=None, help="Optional local workspace directory to scaffold with 5-table design-spec.md during create")
+    p_cprj.add_argument("--open-gui", action="store_true", help="Open the created or published project in a visible EasyEDA Pro GUI window")
+    p_cprj.add_argument("--no-rebuild-pours", action="store_true", help="Skip rebuilding copper pours before publish export")
+    p_cprj.add_argument("--json", action="store_true")
+
+    p_copn = sub.add_parser("client-open", help="Open a local .eprj3 project or workspace project in a new visible EasyEDA Pro GUI window safely")
+    p_copn.add_argument("--path", default=None, help="Local .eprj3 project directory or file")
+    p_copn.add_argument("--project-uuid", default=None, help="EasyEDA Pro workspace project UUID")
+    p_copn.add_argument("--name", default=None, help="EasyEDA Pro workspace friendly project name (used when --path/--project-uuid omitted)")
+    p_copn.add_argument("--team", default="Personal", help="Workspace team name or UUID (default: Personal)")
+    p_copn.add_argument("--folder", default=None, help="Workspace folder name or UUID")
+    p_copn.add_argument("--doc", choices=["pcb", "sch", "none"], default="pcb", help="Initial document tab to focus inside the opened window")
+    p_copn.add_argument("--json", action="store_true")
 
     p_saud = sub.add_parser("sch-audit", help="6-gate schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, LEFT_TOP align, Bento overflow, off-sheet #D60000 panel)")
     p_saud.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
@@ -938,6 +967,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.path),
             run_sch_drc=(not args.no_sch_drc),
             run_pcb_drc=args.pcb_drc,
+            rebuild_pours=(not args.no_rebuild_pours),
             export_netlist_path=Path(args.netlist_out) if args.netlist_out else None,
             export_fab_dir=Path(args.export_fab) if args.export_fab else None,
             screenshot_dir=Path(args.screenshot_dir) if args.screenshot_dir else None,
@@ -945,6 +975,34 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(cv_res, ensure_ascii=False, indent=2))
         return 0 if cv_res.get("ok") else 1
+
+    if args.cmd == "client-project":
+        cp_res = client_project_ops(
+            args.action,
+            name=args.name,
+            team=args.team,
+            folder=args.folder,
+            create_folder=bool(args.create_folder),
+            description=args.description,
+            project_path=Path(args.path) if args.path else None,
+            init_local_dir=Path(args.init_local_dir) if args.init_local_dir else None,
+            rebuild_pours=(not args.no_rebuild_pours),
+            open_gui=bool(args.open_gui),
+        )
+        print(json.dumps(cp_res, ensure_ascii=False, indent=2))
+        return 0 if cp_res.get("ok") else 1
+
+    if args.cmd == "client-open":
+        co_res = open_project_in_client(
+            project_path=Path(args.path) if args.path else None,
+            project_uuid=args.project_uuid,
+            name=args.name,
+            team=args.team,
+            folder=args.folder,
+            doc=args.doc,
+        )
+        print(json.dumps(co_res, ensure_ascii=False, indent=2))
+        return 0 if co_res.get("ok") else 1
 
     if args.cmd == "sch-audit":
         sa_res = audit_schematic_canvas(

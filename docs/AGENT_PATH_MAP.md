@@ -1,4 +1,4 @@
-# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v1.3.0` Agent Path & Coding Map）
+# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v1.7.0` Agent Path & Coding Map）
 
 > **致所有接入本项目的 AI Agent（无论是否挂载外部知识库）与开发者：**  
 > 1. **⛔ 严禁使用嘉立创 EDA 自带的自动布局与自动布线**（代码层已彻底禁用 `pcb_Document.autoRouting` 与 `--engine client`；桌面客户端仅用于真器件 `SYS_LIB` 引脚内省、`sch-drc`/`pcb-drc`、截图与制造文件导出）。  
@@ -87,15 +87,15 @@ agent-eda-flow/
 ├── tests/                           # 全量回归门禁（含 test_v120_production_readiness.py）
 └── src/agent_eda_flow/
     ├── [入口与宿主接入层]
-    │   ├── cli.py                   # 47 子命令 `agent-eda` CLI 统一路由
-    │   ├── mcp_server.py            # 50 工具 JSON-RPC stdio MCP 服务（首工具 eda_get_roadmap）
+    │   ├── cli.py                   # 49 子命令 `agent-eda` CLI 统一路由
+    │   ├── mcp_server.py            # 52 工具 JSON-RPC stdio MCP 服务（首工具 eda_get_roadmap）
     │   └── mcp_installer.py         # 安全原子安装 MCP 到 WorkBuddy/Cursor/Claude/Codex/Antigravity
     │
     ├── [Phase 0 · 环境/规范/器件真值/叠层]
     │   ├── env_paths.py             # 探测 lceda-pro、Freerouting、Fastroute、ngspice
     │   ├── spec_gate.py             # 外部工作区初始化与五表 design-spec.md 冻结校验
     │   ├── parts_catalog.py         # 立创基础库/扩展库标准件检索
-    │   ├── eda_client_bridge.py     # SYS_LIB 引脚内省、目录外自动补水缓存、原生 DRC/截图/导出（禁用自动布线）
+    │   ├── eda_client_bridge.py     # SYS_LIB 引脚内省、原生 DRC/重建铺铜/截图/导出、工作区建档发布（client-project）与安全开窗（client-open）（禁用自动布线）
     │   └── si_pi_engine.py          # 17 套嘉立创叠层 50/90/100Ω 阻抗反演 + IPC-2152 载流/压降
     │
     ├── [Phase 1 · 原理图建图/增量改版/物理与 PinMux 校验]

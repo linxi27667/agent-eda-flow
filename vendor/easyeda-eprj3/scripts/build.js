@@ -326,24 +326,38 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     const fp = lib.footprintOf(pl.part);
     fpEntry = fp ? fp.entry : null;
   }
-  const deviceUuid = (pl.part.multiUnitBase && design && design.multiUnits[pl.part.multiUnitBase])
-    ? (() => { const m = design.multiUnits[pl.part.multiUnitBase]; if (!m.deviceUuid) m.deviceUuid = E.uuid16(); return m.deviceUuid; })()
-    : E.uuid16();
-  const deviceDoc = E.buildDeviceDoc({
-    uuid: deviceUuid,
-    title: deviceTitle,
-    designator: entry.designator || 'U?',
-    symbolUuid: entry.symbolUuid,
-    // the client shows these names: keep the original library names, never the
-    // SYM_/FP_ staging keys
-    symbolName: entry.title || entry.name,
-    footprintUuid: fpEntry ? fpEntry.footprintUuid : undefined,
-    footprintName: fpEntry ? (fpEntry.title || fpEntry.name) : undefined,
-    tags: [],
-    source: E.makeSource(E.uuid32(), project.index.owner_uuid),
-    client: project.client,
-    ms: project.ms()
-  });
+  const syncRef = pl.part.multiUnitBase || pl.part.id;
+  if (design) {
+    design._syncByRef = design._syncByRef || {};
+    design._nextUidNum = design._nextUidNum || 100;
+  }
+  const existingSync = design && design._syncByRef ? design._syncByRef[syncRef] : null;
+  const uniqueId = design ? ('gge' + (design._nextUidNum++)) : E.nextUniqueId(em.lines);
+  const deviceUuid = existingSync
+    ? existingSync.deviceUuid
+    : (pl.part.multiUnitBase && design && design.multiUnits[pl.part.multiUnitBase])
+      ? (() => { const m = design.multiUnits[pl.part.multiUnitBase]; if (!m.deviceUuid) m.deviceUuid = E.uuid16(); return m.deviceUuid; })()
+      : E.uuid16();
+  const deviceDoc = existingSync
+    ? existingSync.deviceDoc
+    : E.buildDeviceDoc({
+        uuid: deviceUuid,
+        title: deviceTitle,
+        designator: entry.designator || 'U?',
+        symbolUuid: entry.symbolUuid,
+        // the client shows these names: keep the original library names, never the
+        // SYM_/FP_ staging keys
+        symbolName: entry.title || entry.name,
+        footprintUuid: fpEntry ? fpEntry.footprintUuid : undefined,
+        footprintName: fpEntry ? (fpEntry.title || fpEntry.name) : undefined,
+        tags: [],
+        source: E.makeSource(E.uuid32(), project.index.owner_uuid),
+        client: project.client,
+        ms: project.ms()
+      });
+  if (design && !existingSync) {
+    design._syncByRef[syncRef] = { uniqueId, deviceUuid, deviceDoc };
+  }
   if (fpEntry) em.embed([E.rewriteDocHeads(fpEntry.footprintDoc, project.client)]);
   em.embed([
     E.rewriteDocHeads(entry.symbolDoc, project.client),
@@ -379,7 +393,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     // a multi-part unit stores the BASE designator (U34); the client appends
     // the unit suffix itself (U34.1 …), exactly like the reference project
     refdes: pl.part.multiUnitBase || pl.part.id,
-    uniqueId: E.nextUniqueId(em.lines),
+    uniqueId,
     nameZ: placement.nameZ,
     designatorZ: placement.designatorZ,
     symbolZ: placement.symbolZ,
@@ -437,9 +451,11 @@ function placePcbComponent(em, project, design, pl, lib, opts) {
   const fp = lib.footprintOf(part);
   if (!fp) return null;
   const fpEntry = fp.entry;
-  const deviceUuid = E.uuid16();
+  const syncRef = part.multiUnitBase || part.id;
+  const synced = design && design._syncByRef ? design._syncByRef[syncRef] : null;
+  const deviceUuid = synced ? synced.deviceUuid : E.uuid16();
   const deviceTitle = part.name || fpEntry.title || fpEntry.name;
-  const deviceDoc = E.buildDeviceDoc({
+  const deviceDoc = (synced && synced.deviceDoc) ? synced.deviceDoc : E.buildDeviceDoc({
     uuid: deviceUuid,
     title: deviceTitle,
     designator: sym.designator || 'U?',
@@ -485,7 +501,7 @@ function placePcbComponent(em, project, design, pl, lib, opts) {
     deviceName: deviceTitle,
     footprintUuid: fpEntry.footprintUuid,
     refdes: part.id,
-    uniqueId: E.nextUniqueId(em.lines),
+    uniqueId: synced ? synced.uniqueId : E.nextUniqueId(em.lines),
     pads,
     attrFootprint: fpEntry.footprintElems && fpEntry.footprintElems.attrFootprint,
     attrDesignator: fpEntry.footprintElems && fpEntry.footprintElems.attrDesignator,

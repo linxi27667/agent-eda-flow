@@ -14,7 +14,16 @@ from .eprj3_bridge import run_eprj3_script
 SCRIPT = Path(__file__).resolve().parent / "data" / "native_board_verification.js"
 
 
-def run_native_board_action(project: Path, action: str) -> dict[str, Any]:
+def run_native_board_action(
+    project: Path,
+    action: str,
+    extra_args: dict[str, Any] | None = None,
+    *,
+    timeout_ms: int = 120000,
+) -> dict[str, Any]:
+    args_payload: dict[str, Any] = {"action": action}
+    if extra_args:
+        args_payload.update(extra_args)
     call = run_eprj3_script(
         "eda",
         [
@@ -25,9 +34,9 @@ def run_native_board_action(project: Path, action: str) -> dict[str, Any]:
             str(SCRIPT),
             "--pcb",
             "--timeout",
-            "45000",
+            str(int(timeout_ms)),
             "--args",
-            json.dumps({"action": action}),
+            json.dumps(args_payload),
         ],
     )
     payload = call["data"]

@@ -50,7 +50,7 @@ def test_v110_offline_regex_purged_and_50_mcp_tools_exposed():
     assert importlib.util.find_spec("agent_eda_flow.intent_compiler") is None
     tool_names = {t["name"] for t in TOOLS}
     assert "eda_design_from_prompt" not in tool_names
-    assert len(TOOLS) == 50
+    assert len(TOOLS) == 52
     for required in (
         "eda_get_roadmap",
         "eda_parts_search",
@@ -59,6 +59,8 @@ def test_v110_offline_regex_purged_and_50_mcp_tools_exposed():
         "eda_sch_patch",
         "eda_pinmux_check",
         "eda_client_verify",
+        "eda_client_project",
+        "eda_client_open",
         "eda_sch_audit",
         "eda_sch_panel",
         "eda_sch_annotate",

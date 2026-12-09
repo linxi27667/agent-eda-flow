@@ -48,7 +48,7 @@ flowchart LR
 
 | Phase / Layer | Modules in `src/agent_eda_flow/` | Primary Tests |
 | :--- | :--- | :--- |
-| **CLI & MCP Entry** | `cli.py` (`47` cmds), `mcp_server.py` (`50` tools), `mcp_installer.py` | `tests/test_agent_eda_flow.py` |
+| **CLI & MCP Entry** | `cli.py` (`49` cmds), `mcp_server.py` (`52` tools), `mcp_installer.py` | `tests/test_agent_eda_flow.py` |
 | **Phase 0 · Prep & Catalog** | `workflow_compiler.py` (`roadmap`), `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` | `tests/test_v110_agent_native_workflow.py` |
 | **Phase 1 · Schematic** | `sch_builder.py`, `sch_engine.py`, `blocks.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `live_sch_sdk.py`, `lib_builder.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
 | **Phase 2 · Rule Layout** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `workflow_compiler.py` | `tests/test_board_plan.py`, `tests/test_pin_swap.py`, `tests/test_v090_workflow_compiler.py` |

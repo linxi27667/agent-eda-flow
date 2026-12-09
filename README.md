@@ -7,11 +7,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-50_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-52_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.6.0` · 47 CLI / 50 MCP）：全栈真签核防假绿灯（`tapeout-signoff` 统一并入 `ERC` / `LINT` / `DRC` / `Netcheck` / `PCB 10门禁` / `S2.5 LVS` / 双轮磁盘重载）、`agent_build_manifest.json` 产物版本与 `spec_sha256` 溯源防串台、`workflow-check` 按电路特征自动触发条件门禁（`pi-audit`/`ground-stitch`/`impedance`）、四层高密板实现离线 `0` DRC 错误 / `0` 警告（`100/100`，`D012=0`）/ `0` ERC 错误 / `0` 网表错位 / `VCAP` 引脚锚定与 `110 mil` 边到边高压爬电护栏全通；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线，全权由 AI Agent 大脑按 6 阶段规范路径设计迭代。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.7.0` · 49 CLI / 52 MCP）：真机零 DRC 闭环与工作区工程发布（修复 `_stamp_bom_metadata_into_eprj3` 覆盖 UUID 导致的 99 处 `PIN2PAD`、客户端 `pcb-drc`/`export-fab`/`screenshot` 自动重建铺铜消飞线、Gerber ZIP 与 `BOM`/`CPL` 命名隔离、6.2 mil 1oz 铜距与 12.6 mil 全域同网孔距对齐、新增 `client-project`/`client-open` 在 `Personal -> Agent测试` 等目录建档发布工程并安全开窗）+ 全栈真签核防假绿灯（`tapeout-signoff` 统一并入 `ERC` / `LINT` / `DRC` / `Netcheck` / `PCB 10门禁` / `S2.5 LVS` / 双轮磁盘重载）+ `agent_build_manifest.json` 产物版本与 `spec_sha256` 溯源防串台；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线，全权由 AI Agent 大脑按 6 阶段规范路径设计迭代。**
 
 - **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 16 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`），原生嘉立创专业版 CLI（`lceda-pro`）**仅用于** `SYS_LIB` 器件引脚内省、原件同步、高清截图、`sch-drc`/`pcb-drc` 与 Gerber 导出，绝不调用客户端自动布局/自动布线。
@@ -45,7 +45,7 @@ flowchart TD
 
 | 所属阶段 | 源码路径（`src/agent_eda_flow/`） | 负责什么 |
 | :--- | :--- | :--- |
-| **总入口与路线图** | `cli.py`（47 命令）、`mcp_server.py`（50 工具含 `eda_get_roadmap`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装与阶段导航 |
+| **总入口与路线图** | `cli.py`（49 命令）、`mcp_server.py`（52 工具含 `eda_get_roadmap`、`eda_client_project`、`eda_client_open`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装、工作区建档发布与阶段导航 |
 | **Phase 0 · 查脚与叠层** | `env_paths.py`、`spec_gate.py`、`parts_catalog.py`、`eda_client_bridge.py`、`si_pi_engine.py` | 五表冻结、真引脚/自动补水（**禁用 client 自动布线**）、17 套叠层阻抗 |
 | **Phase 1 · 先画原理图** | `sch_builder.py`、`sch_engine.py`、`blocks.py`、`mcu_pinmux_validator.py`、`audit.py`、`physics_solver.py`、`spice_gen.py`、`live_sch_sdk.py`、`lib_builder.py` | 结构化多页画图、零漂移 ECO、24 积木、PinMux 自愈、$g_{m,\text{crit}}$/LDO 物理检查 |
 | **Phase 2 · 规则 Layout** | `board_plan.py`、`pin_swap.py`、`workflow_compiler.py`、`pcb_placer.py` | 宏分区、四边换脚、`Buck`/`INA226`/水平继电器宏、晶振夹心、同构克隆、四层禁布与铣槽 |

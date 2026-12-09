@@ -116,7 +116,7 @@ const __CH = 0x8000;
 for (let i = 0; i < __buf.length; i += __CH) {
   __bin += String.fromCharCode.apply(null, __buf.subarray(i, i + __CH));
 }
-return { name: ${varName}.name || null, size: ${varName}.size, base64: btoa(__bin) };
+return { name: ${varName}.name || null, size: ${varName}.size, mime: ${varName}.type || null, base64: btoa(__bin) };
 `;
 }
 
@@ -126,10 +126,43 @@ ${READY_HELPER}
 const pages = await pagesOf();
 const p = pages[${pageIndex === null ? 0 : pageIndex}];
 if (!p) throw new Error('no schematic page');
-await eda.dmt_EditorControl.openDocument(p.uuid);
-await new Promise((r) => setTimeout(r, 1200));
-const f = await eda.sch_ManufactureData.getPngFile(p.name || 'page');
-if (!f) throw new Error('getPngFile returned no file');
+const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
+await new Promise((r) => setTimeout(r, 900));
+try { await eda.dmt_EditorControl.zoomToAllPrimitives(tab); } catch (e) { /* keep current view */ }
+await new Promise((r) => setTimeout(r, 600));
+let f = null;
+try { f = await eda.sch_ManufactureData.getPngFile(p.name || 'page'); } catch (e) { f = null; }
+if (!f || (f.size || 0) > 5500000) {
+  let compressed = null;
+  if (f && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+    try {
+      const bmp = await createImageBitmap(f);
+      const maxDim = 2600;
+      const scale = Math.min(1, maxDim / Math.max(bmp.width || 1, bmp.height || 1));
+      const w = Math.max(1, Math.round((bmp.width || 1) * scale));
+      const h = Math.max(1, Math.round((bmp.height || 1) * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bmp, 0, 0, w, h);
+      bmp.close();
+      compressed = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!compressed || compressed.size > 5500000) {
+        compressed = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+      }
+    } catch (e) { compressed = null; }
+  }
+  if (compressed && compressed.size > 0 && compressed.size <= 5500000) {
+    f = compressed;
+  } else {
+    const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+    if (img) f = img;
+  }
+}
+if (!f) throw new Error('schematic screenshot returned no file');
 ${b64Tail('f')}`;
 }
 
@@ -310,6 +343,15 @@ return { name: f.name, size: f.size, text: await f.text() };
   });
 }
 
+function shotExt(res) {
+  if (res && res.mime && /jpeg|jpg/i.test(res.mime)) return '.jpg';
+  if (res && res.base64) {
+    const hdr = Buffer.from(String(res.base64).slice(0, 12), 'base64');
+    if (hdr.length >= 2 && hdr[0] === 0xff && hdr[1] === 0xd8) return '.jpg';
+  }
+  return '.png';
+}
+
 function cmdScreenshot(args) {
   withProject(args, (info, session) => {
     const outDir = path.resolve(args.out || path.join(args.dir, 'screenshots'));
@@ -317,12 +359,12 @@ function cmdScreenshot(args) {
     const written = [];
     if (doc === 'pcb') {
       const r = CLI.invoke(info.bin, session, pcbScreenshotSnippet(), { timeout: 120000 });
-      const file = path.join(outDir, 'pcb.png');
+      const file = path.join(outDir, `pcb${shotExt(r)}`);
       CLI.writeBase64(file, r.base64);
       written.push({ file, size: r.size });
     } else if (args.page) {
       const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(Number(args.page) - 1), { timeout: 120000 });
-      const file = path.join(outDir, `sch-${args.page}.png`);
+      const file = path.join(outDir, `sch-${args.page}${shotExt(r)}`);
       CLI.writeBase64(file, r.base64);
       written.push({ file, size: r.size });
     } else {
@@ -333,7 +375,7 @@ const pages = await pagesOf(); return pages.map((p) => ({ name: p.name }));`,
       for (let i = 0; i < pages.length; i += 1) {
         const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(i), { timeout: 120000 });
         const safe = String(pages[i].name || `page-${i + 1}`).replace(/[\\/:*?"<>|]+/g, '_');
-        const file = path.join(outDir, `${safe}.png`);
+        const file = path.join(outDir, `${safe}${shotExt(r)}`);
         CLI.writeBase64(file, r.base64);
         written.push({ file, size: r.size });
       }

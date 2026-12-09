@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "1.6.0"
-description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.6.0): 全栈真签核防假绿灯(ERC/LINT/DRC/10门禁/LVS/双轮重载)、产物版本与Spec哈希溯源、上下文条件门禁自驱与 CLI 真实端到端回归 (#嘉立创EDA AI生态热身赛)"
+version = "1.7.0"
+description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.7.0): 真机零DRC闭环(PIN2PAD归零/自动重建铺铜消飞线/6.2mil规则与12.6mil孔距对齐/Gerber与BOM/CPL分流)、工作区建档发布与安全开窗 (#嘉立创EDA AI生态热身赛)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

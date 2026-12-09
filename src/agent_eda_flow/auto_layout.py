@@ -470,7 +470,7 @@ def _route_and_verify(
             ]
         )
     if stitch_res is not None:
-        gate_parts.append(f"stitch=+{stitch_res['stats'].get('vias_added', 0)}")
+        gate_parts.append(f"stitch=+{stitch_res['stats'].get('total_added', stitch_res['stats'].get('vias_added', 0))}")
     if provenance.get("applicable"):
         gate_parts.append(f"fresh={provenance.get('fresh')}")
     gate_summary = " | ".join(gate_parts)

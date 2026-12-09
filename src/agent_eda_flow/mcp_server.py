@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.6.0 (50 Agent-native tools, Full-Stack Sign-Off & Artifact Provenance)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.7.0 (52 Agent-native tools, Native Zero-DRC Closed Loop & Workspace Project Creation)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,13 @@ from .blocks import get_block, instantiate_block, list_blocks
 from .board_plan import load_board_plan
 from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
-from .eda_client_bridge import lcsc_get_pins, lcsc_search_parts, run_client_verification
+from .eda_client_bridge import (
+    client_project_ops,
+    lcsc_get_pins,
+    lcsc_search_parts,
+    open_project_in_client,
+    run_client_verification,
+)
 from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
     block_to_eprj3_fragment,
@@ -676,19 +682,55 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_client_verify",
-        "description": "Run real EasyEDA Pro Desktop Client (V4.1.94+) verification (doctor, native sch-drc, native pcb-drc, real Gerber/BOM/CPL fab export, client netlist export, and high-res schematic/PCB PNG screenshots for multimodal Agent visual inspection).",
+        "description": "Run real EasyEDA Pro Desktop Client (V4.1.94+) verification (doctor, native sch-drc, native pcb-drc with copper-pour rebuild, real Gerber/BOM/CPL fab export, client netlist export, and high-res schematic/PCB PNG screenshots for multimodal Agent visual inspection).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "run_sch_drc": {"type": "boolean"},
                 "run_pcb_drc": {"type": "boolean"},
+                "rebuild_pours": {"type": "boolean"},
                 "netlist_out": {"type": "string"},
                 "export_fab_dir": {"type": "string"},
                 "screenshot_dir": {"type": "string"},
                 "screenshot_doc": {"type": "string", "enum": ["sch", "pcb", "both"]},
             },
             "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_client_project",
+        "description": "List, create, or publish projects inside EasyEDA Pro Desktop Client workspaces & folders (e.g. Personal -> Agent测试) safely without disturbing user windows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "create", "publish"]},
+                "name": {"type": "string"},
+                "team": {"type": "string"},
+                "folder": {"type": "string"},
+                "create_folder": {"type": "boolean"},
+                "description": {"type": "string"},
+                "path": {"type": "string"},
+                "init_local_dir": {"type": "string"},
+                "rebuild_pours": {"type": "boolean"},
+                "open_gui": {"type": "boolean"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "eda_client_open",
+        "description": "Open a local .eprj3 folder or EasyEDA Pro workspace project in a new visible GUI window safely without touching existing user windows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "project_uuid": {"type": "string"},
+                "name": {"type": "string"},
+                "team": {"type": "string"},
+                "folder": {"type": "string"},
+                "doc": {"type": "string", "enum": ["pcb", "sch", "none"]},
+            },
         },
     },
     {
@@ -1074,10 +1116,33 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(str(args["project_path"])),
             run_sch_drc=bool(args.get("run_sch_drc", True)),
             run_pcb_drc=bool(args.get("run_pcb_drc", False)),
+            rebuild_pours=bool(args.get("rebuild_pours", True)),
             export_netlist_path=Path(str(args["netlist_out"])) if args.get("netlist_out") else None,
             export_fab_dir=Path(str(args["export_fab_dir"])) if args.get("export_fab_dir") else None,
             screenshot_dir=Path(str(args["screenshot_dir"])) if args.get("screenshot_dir") else None,
             screenshot_doc=str(args.get("screenshot_doc", "both")),
+        )
+    if name == "eda_client_project":
+        return client_project_ops(
+            str(args["action"]),
+            name=str(args["name"]) if args.get("name") else None,
+            team=str(args.get("team", "Personal")),
+            folder=str(args["folder"]) if args.get("folder") else None,
+            create_folder=bool(args.get("create_folder", False)),
+            description=str(args.get("description", "")),
+            project_path=Path(str(args["path"])) if args.get("path") else None,
+            init_local_dir=Path(str(args["init_local_dir"])) if args.get("init_local_dir") else None,
+            rebuild_pours=bool(args.get("rebuild_pours", True)),
+            open_gui=bool(args.get("open_gui", False)),
+        )
+    if name == "eda_client_open":
+        return open_project_in_client(
+            project_path=Path(str(args["path"])) if args.get("path") else None,
+            project_uuid=str(args["project_uuid"]) if args.get("project_uuid") else None,
+            name=str(args["name"]) if args.get("name") else None,
+            team=str(args.get("team", "Personal")),
+            folder=str(args["folder"]) if args.get("folder") else None,
+            doc=str(args.get("doc", "pcb")),
         )
     if name == "eda_sch_audit":
         return audit_schematic_canvas(

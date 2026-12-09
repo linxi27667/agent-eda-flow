@@ -81,8 +81,10 @@ def _net_width_for_profile(net: str, profile: dict[str, Any] | None = None) -> f
         return max(6.0, min(14.0, float(profile["usb_90ohm_diff_7mil_space"]["solved_width_mil"])))
     if DIFF_100_RE.search(net) and profile:
         return max(6.0, min(14.0, float(profile["eth_can_100ohm_diff_8mil_space"]["solved_width_mil"])))
-    if re.search(r"^(VPP24V|VDD24V|VIN_24V|VCC3V8)$", net, re.IGNORECASE):
-        return 14.0
+    if re.search(r"^(VPP24V|VDD24V|VIN_24V|VIN_12V|VCC3V8)$", net, re.IGNORECASE):
+        return 18.0
+    if re.search(r"^(VCC5V|VDD5V|VBUS_5V|5V)$", net, re.IGNORECASE):
+        return 15.0
     if net.upper() in PLANE_NET_SET:
         return 12.0
     return 8.0
@@ -408,23 +410,27 @@ def _rescue_unrouted_fine_grid_once(
             if lids_r:
                 _paint_rect_hard(rb[0] - 8.0, rb[1] - 8.0, rb[2] + 8.0, rb[3] + 8.0, lids_r, True)
 
+    MIN_HOLE_GAP_MIL = 12.2
     nom_rw = 6.5 if has_fine_pitch else 10.0
     half_rw_nom = nom_rw / 2.0
-    clr_pad_cap = 5.5 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
-    clr_trk_paint = 5.8 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
-    clr_via_paint = 6.0 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
-    clr_stub = 5.1 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
-    clr_final = 5.1 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
+    clr_pad_cap = 6.2 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
+    clr_trk_paint = 6.25 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
+    clr_via_paint = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
+    clr_stub = 6.12 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
+    clr_final = 6.12 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
     via_r = via_diameter / 2.0
 
     def _paint_pad(p: PcbPad) -> None:
         owner = p.net or f"__UNCONN_{id(p)}"
         gap = pad_gaps.get(id(p), 999.0)
-        # Match JLCPCB 5/5 mil free Tier-1 clearance on fine-pitch boards; full board DRC clearance on standard boards
-        p_clr = min(clr_pad_cap, max(4.6, gap * 0.48)) if has_fine_pitch else clr_pad_cap
+        # Keep exact vector clearances >= 6.12 mil while preventing quantized 5-mil grid halos from choking <=0.5mm IC throats
+        if has_fine_pitch:
+            p_clr = min(clr_pad_cap, max(5.0, gap * 0.52)) if gap < 13.0 else clr_pad_cap
+        else:
+            p_clr = clr_pad_cap
         px1, py1 = p.x - p.width / 2.0, p.y - p.height / 2.0
         px2, py2 = p.x + p.width / 2.0, p.y + p.height / 2.0
-        r_trk = p_clr + half_rw_nom + 1.2
+        r_trk = p_clr + half_rw_nom + 0.5
         ix0, iy0 = _to_fg(px1 - r_trk, py1 - r_trk)
         ix1, iy1 = _to_fg(px2 + r_trk, py2 + r_trk)
         lids_p = (1, 2) if p.layer_id == 12 else ((2,) if p.layer_id == 2 else (1,))
@@ -448,6 +454,15 @@ def _rescue_unrouted_fine_grid_once(
                         hard_via_blk.add((ix, iy))
                     else:
                         via_occ.setdefault((ix, iy), set()).add(owner)
+        if p.hole_d > 0:
+            r_hole_blk = (p.hole_d + via_hole) / 2.0 + MIN_HOLE_GAP_MIL
+            hx0, hy0 = _to_fg(p.x - r_hole_blk, p.y - r_hole_blk)
+            hx1, hy1 = _to_fg(p.x + r_hole_blk, p.y + r_hole_blk)
+            for ix in range(max(0, hx0), min(max_ix, hx1) + 1):
+                for iy in range(max(0, hy0), min(max_iy, hy1) + 1):
+                    wx, wy = _from_fg(ix, iy)
+                    if math.hypot(wx - p.x, wy - p.y) < r_hole_blk:
+                        hard_via_blk.add((ix, iy))
 
     def _paint_track(t: TrackSpec) -> None:
         if t.layer_id not in {1, 2}:
@@ -494,6 +509,8 @@ def _rescue_unrouted_fine_grid_once(
                     if math.hypot(wx - v.x, wy - v.y) <= r_trk:
                         occ_net.setdefault((1, ix, iy), set()).add(owner)
                         occ_net.setdefault((2, ix, iy), set()).add(owner)
+        r_hole_blk = (v.hole_d + via_hole) / 2.0 + MIN_HOLE_GAP_MIL
+        rc_h = int(math.ceil(r_hole_blk / fg))
         for ox in range(-rc_v, rc_v + 1):
             for oy in range(-rc_v, rc_v + 1):
                 ix, iy = cix + ox, ciy + oy
@@ -501,6 +518,13 @@ def _rescue_unrouted_fine_grid_once(
                     wx, wy = _from_fg(ix, iy)
                     if math.hypot(wx - v.x, wy - v.y) <= r_via:
                         via_occ.setdefault((ix, iy), set()).add(owner)
+        for ox in range(-rc_h, rc_h + 1):
+            for oy in range(-rc_h, rc_h + 1):
+                ix, iy = cix + ox, ciy + oy
+                if 0 <= ix <= max_ix and 0 <= iy <= max_iy:
+                    wx, wy = _from_fg(ix, iy)
+                    if math.hypot(wx - v.x, wy - v.y) < r_hole_blk:
+                        hard_via_blk.add((ix, iy))
 
     for p0 in all_pads:
         _paint_pad(p0)
@@ -550,7 +574,7 @@ def _rescue_unrouted_fine_grid_once(
     for v0 in vias_out:
         _idx_via_s(v0)
 
-    def _stub_clears_all(ax: float, ay: float, bx: float, by: float, lid: int, w: float, net: str, clr: float = 5.1) -> bool:
+    def _stub_clears_all(ax: float, ay: float, bx: float, by: float, lid: int, w: float, net: str, clr: float = 6.2) -> bool:
         hw = w / 2.0
         for kx1, ky1, kx2, ky2 in keepout_rects[lid]:
             if _seg_to_rect_dist(ax, ay, bx, by, kx1, ky1, kx2, ky2) < hw:
@@ -597,7 +621,10 @@ def _rescue_unrouted_fine_grid_once(
         if is_hv:
             rw_candidates = (min(base_w, 30.0), 18.0)
         elif has_fine_pitch:
-            rw_candidates = (max(min(base_w, 8.0), 7.5), 6.0)
+            if base_w >= 14.0:
+                rw_candidates = (min(base_w, 16.0), 12.0, 8.0, 6.0)
+            else:
+                rw_candidates = (max(min(base_w, 8.0), 7.5), 6.0)
         else:
             rw_candidates = (max(base_w, 10.0), 8.5)
         s_lids = (1, 2) if pa.layer_id == 12 else ((2,) if pa.layer_id == 2 else (1,))
@@ -616,7 +643,7 @@ def _rescue_unrouted_fine_grid_once(
                     for br0_raw in _octilinear_bridge_variants((pa.x, pa.y), (pb.x, pb.y)):
                         br0 = _merge_collinear_points(br0_raw)
                         if len(br0) >= 2 and all(
-                            _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, max(4.5, clr_stub))
+                            _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
                             for p1, p2 in zip(br0, br0[1:], strict=False)
                         ):
                             solved_path = [(lid, pt[0], pt[1]) for pt in br0]
@@ -626,27 +653,52 @@ def _rescue_unrouted_fine_grid_once(
             if solved_path is not None:
                 break
 
-            def _cell_free(lid_c: int, ix_c: int, iy_c: int, _net: str = net, _erad: int = extra_rad) -> bool:
-                if ix_c < 0 or ix_c > max_ix or iy_c < 0 or iy_c > max_iy:
+            _erad_offs = tuple(
+                (ox, oy)
+                for ox in range(-extra_rad, extra_rad + 1)
+                for oy in range(-extra_rad, extra_rad + 1)
+                if ox or oy
+            ) if extra_rad > 0 else ()
+            _cf_cache: dict[tuple[int, int, int], bool] = {}
+            _occ_get = occ_net.get
+            _hblk = hard_blk
+
+            def _cell_free(
+                lid_c: int,
+                ix_c: int,
+                iy_c: int,
+                _net: str = net,
+                _offs: tuple[tuple[int, int], ...] = _erad_offs,
+                _cache: dict[tuple[int, int, int], bool] = _cf_cache,
+                _occ_get: Any = _occ_get,
+                _hblk: set[tuple[int, int, int]] = _hblk,
+            ) -> bool:
+                key_c = (lid_c, ix_c, iy_c)
+                hit_c = _cache.get(key_c)
+                if hit_c is not None:
+                    return hit_c
+                if ix_c < 0 or ix_c > max_ix or iy_c < 0 or iy_c > max_iy or key_c in _hblk:
+                    _cache[key_c] = False
                     return False
-                if (lid_c, ix_c, iy_c) in hard_blk:
+                occ = _occ_get(key_c)
+                if occ and (len(occ) > 1 or _net not in occ):
+                    _cache[key_c] = False
                     return False
-                occ = occ_net.get((lid_c, ix_c, iy_c))
-                if occ and (occ - {_net}):
-                    return False
-                if _erad > 0:
-                    for ox in range(-_erad, _erad + 1):
-                        for oy in range(-_erad, _erad + 1):
-                            if ox == 0 and oy == 0:
-                                continue
-                            nx_e, ny_e = ix_c + ox, iy_c + oy
-                            if nx_e < 0 or nx_e > max_ix or ny_e < 0 or ny_e > max_iy:
-                                return False
-                            if (lid_c, nx_e, ny_e) in hard_blk:
-                                return False
-                            occ_e = occ_net.get((lid_c, nx_e, ny_e))
-                            if occ_e and (occ_e - {_net}):
-                                return False
+                if _offs:
+                    for ox, oy in _offs:
+                        nx_e, ny_e = ix_c + ox, iy_c + oy
+                        if nx_e < 0 or nx_e > max_ix or ny_e < 0 or ny_e > max_iy:
+                            _cache[key_c] = False
+                            return False
+                        ke = (lid_c, nx_e, ny_e)
+                        if ke in _hblk:
+                            _cache[key_c] = False
+                            return False
+                        occ_e = _occ_get(ke)
+                        if occ_e and (len(occ_e) > 1 or _net not in occ_e):
+                            _cache[key_c] = False
+                            return False
+                _cache[key_c] = True
                 return True
 
             start_nodes: dict[tuple[int, int, int], list[tuple[int, float, float]]] = {}
@@ -736,12 +788,18 @@ def _rescue_unrouted_fine_grid_once(
 
                 exp = 0
                 found_nd: tuple[int, int, int] | None = None
+                _pop = heapq.heappop
+                _push = heapq.heappush
+                _g_get = g_r.get
+                _v_get = via_occ.get
+                _hv_blk = hard_via_blk
+                _inf = float("inf")
                 while pq_r and exp < max_exp:
-                    _f, gc, cur = heapq.heappop(pq_r)
+                    _f, gc, cur = _pop(pq_r)
                     if cur in goal_nodes:
                         found_nd = cur
                         break
-                    if gc > g_r.get(cur, float("inf")) + 1e-5:
+                    if gc > _g_get(cur, _inf) + 1e-5:
                         continue
                     exp += 1
                     clid, cix, ciy = cur
@@ -751,35 +809,46 @@ def _rescue_unrouted_fine_grid_once(
                         if nix < wx0_c or nix > wx1_c or niy < wy0_c or niy > wy1_c:
                             continue
                         nxt = (clid, nix, niy)
-                        if nxt not in goal_nodes and not _cell_free(clid, nix, niy):
-                            continue
+                        if nxt not in goal_nodes:
+                            cf_hit = _cf_cache.get(nxt)
+                            if cf_hit is False:
+                                continue
+                            if cf_hit is None and not _cell_free(clid, nix, niy):
+                                continue
                         if dx != 0 and dy != 0:
-                            o1 = occ_net.get((clid, cix + dx, ciy))
-                            o2 = occ_net.get((clid, cix, ciy + dy))
-                            if (o1 and (o1 - {net})) or (o2 and (o2 - {net})):
+                            o1 = _occ_get((clid, cix + dx, ciy))
+                            if o1 and (len(o1) > 1 or net not in o1):
+                                continue
+                            o2 = _occ_get((clid, cix, ciy + dy))
+                            if o2 and (len(o2) > 1 or net not in o2):
                                 continue
                         bias = 1.06 if (clid == 1 and dx == 0) or (clid == 2 and dy == 0) else 1.0
                         ng = gc + step_c * bias
-                        if ng < g_r.get(nxt, float("inf")):
+                        if ng < _g_get(nxt, _inf):
                             g_r[nxt] = ng
                             prev_r[nxt] = cur
                             odx, ody = abs(nix - gx_avg), abs(niy - gy_avg)
                             h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
-                            heapq.heappush(pq_r, (ng + h * 1.45, ng, nxt))
+                            _push(pq_r, (ng + h * 1.45, ng, nxt))
 
-                    if (cix, ciy) not in hard_via_blk:
-                        vocc = via_occ.get((cix, ciy))
-                        if not (vocc and (vocc - {net})):
+                    vxy = (cix, ciy)
+                    if vxy not in _hv_blk:
+                        vocc = _v_get(vxy)
+                        if not vocc or (len(vocc) == 1 and net in vocc):
                             olid = 2 if clid == 1 else 1
                             vnxt = (olid, cix, ciy)
-                            if vnxt in goal_nodes or _cell_free(olid, cix, ciy):
+                            ok_v = vnxt in goal_nodes
+                            if not ok_v:
+                                cf_v = _cf_cache.get(vnxt)
+                                ok_v = cf_v if cf_v is not None else _cell_free(olid, cix, ciy)
+                            if ok_v:
                                 ng_v = gc + 7.5
-                                if ng_v < g_r.get(vnxt, float("inf")):
+                                if ng_v < _g_get(vnxt, _inf):
                                     g_r[vnxt] = ng_v
                                     prev_r[vnxt] = cur
                                     odx, ody = abs(cix - gx_avg), abs(ciy - gy_avg)
                                     h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
-                                    heapq.heappush(pq_r, (ng_v + h * 1.45, ng_v, vnxt))
+                                    _push(pq_r, (ng_v + h * 1.45, ng_v, vnxt))
 
                 if found_nd is not None:
                     chain_nd: list[tuple[int, int, int]] = []
@@ -829,12 +898,22 @@ def _rescue_unrouted_fine_grid_once(
                 break
 
         if all_clear:
-            for nv in cand_vias:
+            for v_idx, nv in enumerate(cand_vias):
                 vr = nv.via_d / 2.0
-                m_v = vr + clr_final + 20.0
+                hr = nv.hole_d / 2.0
+                for prev_v in cand_vias[:v_idx]:
+                    if math.hypot(nv.x - prev_v.x, nv.y - prev_v.y) < hr + prev_v.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                        all_clear = False
+                        break
+                if not all_clear:
+                    break
+                m_v = max(vr + clr_final, hr + 25.0 + MIN_HOLE_GAP_MIL) + 5.0
                 for bix in _br_s(nv.x - m_v, nv.x + m_v):
                     for biy in _br_s(nv.y - m_v, nv.y + m_v):
                         for op in pad_buckets.get((bix, biy), ()):
+                            if op.hole_d > 0 and math.hypot(nv.x - op.x, nv.y - op.y) < hr + op.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                                all_clear = False
+                                break
                             if op.net != net and _point_to_rect_dist(
                                 nv.x, nv.y,
                                 op.x - op.width / 2.0, op.y - op.height / 2.0,
@@ -854,7 +933,11 @@ def _rescue_unrouted_fine_grid_once(
                         if not all_clear:
                             break
                         for ov in via_buckets.get((bix, biy), ()):
-                            if ov.net != net and math.hypot(nv.x - ov.x, nv.y - ov.y) < vr + ov.via_d / 2.0 + clr_final:
+                            dist_v = math.hypot(nv.x - ov.x, nv.y - ov.y)
+                            if dist_v < hr + ov.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                                all_clear = False
+                                break
+                            if ov.net != net and dist_v < vr + ov.via_d / 2.0 + clr_final:
                                 all_clear = False
                                 break
                         if not all_clear:
@@ -1334,13 +1417,13 @@ def route_pcb_builtin(
                         ax, ay, bx, by,
                         op.x - op.width / 2.0, op.y - op.height / 2.0,
                         op.x + op.width / 2.0, op.y + op.height / 2.0,
-                    ) < hw_e + 5.1:
+                    ) < hw_e + 6.2:
                         return False
                 for onet_e, ow_e, opts_e in escape_tracks_by_layer[lid_e]:
                     if onet_e == net_e:
                         continue
                     for (ox1, oy1), (ox2, oy2) in zip(opts_e, opts_e[1:], strict=False):
-                        if _seg_to_seg_dist(ax, ay, bx, by, ox1, oy1, ox2, oy2) < hw_e + ow_e / 2.0 + 5.1:
+                        if _seg_to_seg_dist(ax, ay, bx, by, ox1, oy1, ox2, oy2) < hw_e + ow_e / 2.0 + 6.2:
                             return False
             return True
 
@@ -1501,7 +1584,7 @@ def route_pcb_builtin(
                         vx, vy = to_world(x, y)
                         fixed_drills.append((vx, vy, via_hole, routed_net))
 
-        for st in seed_nodes:
+        for st in sorted(seed_nodes):
             g_score[st] = 0.0
             h0 = math.hypot(g_goal[0] - st[1], g_goal[1] - st[2])
             heapq.heappush(pq, (h0, 0.0, st))
@@ -1531,12 +1614,12 @@ def route_pcb_builtin(
                 if nxt in hard_blocked and nxt not in goal_states:
                     continue
                 owners = pad_owner.get(nxt)
-                if owners and (owners - {net}) and nxt not in goal_states:
+                if owners and (len(owners) > 1 or net not in owners) and nxt not in goal_states:
                     continue
                 if dx != 0 and dy != 0:
                     c1 = node_usage.get((cl, cx + dx, cy))
                     c2 = node_usage.get((cl, cx, cy + dy))
-                    if c1 and c2 and (c1 - {net}) and (c2 - {net}):
+                    if c1 and c2 and (len(c1) > 1 or net not in c1) and (len(c2) > 1 or net not in c2):
                         continue
 
                 dir_bias = 1.0
@@ -1579,9 +1662,9 @@ def route_pcb_builtin(
                 ol = 1 - cl
                 vnxt = (ol, cx, cy)
                 owners_o = pad_owner.get(vnxt)
-                if vnxt not in hard_blocked and not (owners_o and (owners_o - {net})):
+                if vnxt not in hard_blocked and not (owners_o and (len(owners_o) > 1 or net not in owners_o)):
                     occ_o = node_usage.get(vnxt)
-                    foreign_o = len(occ_o - {net}) if occ_o else 0
+                    foreign_o = (len(occ_o) - (1 if net in occ_o else 0)) if occ_o else 0
                     via_cost = 6.5 + foreign_o * present_penalty * (1.0 + history_cost.get(vnxt, 0.0))
                     ng_v = gc + via_cost
                     if ng_v < g_score.get(vnxt, float("inf")):
@@ -1716,7 +1799,8 @@ def route_pcb_builtin(
     def _global_batch_clear(cand_t: list[TrackSpec], cand_v: list[ViaSpec], net: str) -> bool:
         if fabrication is not None:
             return True
-        clr_g = 5.1 if has_fine_pitch else max(10.0, clearance)
+        clr_g = 6.12 if has_fine_pitch else max(10.0, clearance)
+        min_hole_gap = 12.2
         for t in cand_t:
             hw = t.width / 2.0
             m = hw + clr_g + 20.0
@@ -1750,12 +1834,18 @@ def route_pcb_builtin(
                         seen_v.add(vid)
                         if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, ov.x, ov.y) < hw + ov.via_d / 2.0 + clr_g:
                             return False
-        for v in cand_v:
+        for v_idx, v in enumerate(cand_v):
             vr = v.via_d / 2.0
-            m = vr + clr_g + 20.0
+            hr = v.hole_d / 2.0
+            for prev_v in cand_v[:v_idx]:
+                if math.hypot(v.x - prev_v.x, v.y - prev_v.y) < hr + prev_v.hole_d / 2.0 + min_hole_gap:
+                    return False
+            m = max(vr + clr_g, hr + 25.0 + min_hole_gap) + 5.0
             for bx in _gbr(v.x - m, v.x + m):
                 for by in _gbr(v.y - m, v.y + m):
                     for op in g_pad_b.get((bx, by), ()):
+                        if op.hole_d > 0 and math.hypot(v.x - op.x, v.y - op.y) < hr + op.hole_d / 2.0 + min_hole_gap:
+                            return False
                         if op.net == net:
                             continue
                         if _point_to_rect_dist(
@@ -1771,9 +1861,12 @@ def route_pcb_builtin(
                             if _seg_to_point_dist(ot.x1, ot.y1, ot.x2, ot.y2, v.x, v.y) < vr + ot.width / 2.0 + clr_g:
                                 return False
                     for ov in g_via_b.get((bx, by), ()):
+                        dist_v = math.hypot(v.x - ov.x, v.y - ov.y)
+                        if dist_v < hr + ov.hole_d / 2.0 + min_hole_gap:
+                            return False
                         if ov.net == net:
                             continue
-                        if math.hypot(v.x - ov.x, v.y - ov.y) < vr + ov.via_d / 2.0 + clr_g:
+                        if dist_v < vr + ov.via_d / 2.0 + clr_g:
                             return False
         return True
 
@@ -2027,6 +2120,8 @@ def synthesize_post_route_fanout_and_pours(
                     if math.hypot(vx - ox, vy - oy) < via_r + orad + 8.0:
                         return False
         for p in pad_buckets.get((cbx, cby), ()):
+            if p.hole_d > 0 and math.hypot(vx - p.x, vy - p.y) < (12.1 + p.hole_d) / 2.0 + 12.6:
+                return False
             dx = max(0.0, abs(vx - p.x) - p.width / 2.0)
             dy = max(0.0, abs(vy - p.y) - p.height / 2.0)
             edge_dist = math.hypot(dx, dy) - via_r
@@ -2067,7 +2162,7 @@ def synthesize_post_route_fanout_and_pours(
                     for ox, oy, orad, onet in via_buckets.get((bix, biy), ()):
                         if onet == net:
                             continue
-                        if _seg_to_point_dist(x1, y1, x2, y2, ox, oy) < half_w + orad + max(5.5, pad_clr):
+                        if _seg_to_point_dist(x1, y1, x2, y2, ox, oy) < half_w + orad + max(6.4, pad_clr):
                             return False
             for bix in rx_s:
                 for biy in ry_s:
@@ -2144,8 +2239,8 @@ def synthesize_post_route_fanout_and_pours(
                 is_fine_pad = sib_gap < 22.0 or min(p.width, p.height) <= 16.0
                 if is_fine_pad:
                     stub_w = 7.0
-                    p_clr = 5.1
-                    t_clr = 5.1
+                    p_clr = 6.3
+                    t_clr = 6.3
                 else:
                     stub_w = 20.0 if p.net.upper() in {"GND", "VDD24V", "VDD24V_IN", "VDD24V_SENSED", "VPP24V", "VCC3V8"} else 16.0
                     p_clr = 7.5
@@ -2191,7 +2286,7 @@ def synthesize_post_route_fanout_and_pours(
                             local_cands.append((round(-onx * r_out, 1), round(-ony * r_out, 1)))
                 local_cands.extend(cand_offsets)
 
-                for dam_req in (8.0, 5.6):
+                for dam_req in (8.0, 6.4):
                     for odx, ody in local_cands:
                         scale_r = 1.0 if is_fine_pad else max(1.0, (max(p.width, p.height) / 2.0 + 22.0) / 44.0)
                         vx = round(p.x + odx * scale_r, 2)
@@ -2239,7 +2334,7 @@ def synthesize_post_route_fanout_and_pours(
                                     break
                             if hit_goal is not None:
                                 break
-                            if _via_legal(wx_e, wy_e, 12.1, p.net, min_smd_dam=5.6):
+                            if _via_legal(wx_e, wy_e, 12.1, p.net, min_smd_dam=6.4):
                                 hit_goal = ("drop_via", (ix_e, iy_e), (wx_e, wy_e))
                                 break
                         if abs(ix_e) >= max_steps_e or abs(iy_e) >= max_steps_e:
@@ -2276,7 +2371,7 @@ def synthesize_post_route_fanout_and_pours(
                         connected = True
 
                 if not connected:
-                    dam_fallback = 5.6 if id(p) in two_pin_smd_ids else -999.0
+                    dam_fallback = 6.4 if id(p) in two_pin_smd_ids else -999.0
                     span_r = 144 if id(p) in two_pin_smd_ids else 90
                     pocket_pts = sorted(
                         [(ox_p, oy_p) for ox_p in range(-span_r + 6, span_r, 6) for oy_p in range(-span_r + 6, span_r, 6)],
@@ -2287,7 +2382,7 @@ def synthesize_post_route_fanout_and_pours(
                         if not _via_legal(vx_p, vy_p, 12.1, p.net, min_smd_dam=dam_fallback):
                             continue
                         br_p = _merge_collinear_points(_octilinear_bridge((p.x, p.y), (vx_p, vy_p)))
-                        if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, 6.0 if is_fine_pad else 10.0, p.net, pad_clr=5.1, track_clr=5.1):
+                        if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, 6.0 if is_fine_pad else 10.0, p.net, pad_clr=6.3, track_clr=6.3):
                             continue
                         for (x1, y1), (x2, y2) in zip(br_p, br_p[1:], strict=False):
                             _record_fanout_track(TrackSpec(net=p.net, layer_id=p.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=6.0 if is_fine_pad else 10.0))

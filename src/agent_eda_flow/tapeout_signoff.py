@@ -346,11 +346,12 @@ def parse_rs274x_gerber(text: str, layer_id: int, filename: str = "") -> GerberL
     cur_x = 0.0
     cur_y = 0.0
     in_region = False
+    interp_mode = "1"
     region_pts: list[tuple[float, float]] = []
 
     ap_re = re.compile(r"%ADD(\d+)([CRO]),([0-9.X]+)\*%")
     fs_re = re.compile(r"%FS[LT][AI]X(\d)(\d)Y(\d)(\d)\*%")
-    coord_re = re.compile(r"^(?:G0?[123])?(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(?:I[+-]?\d+)?(?:J[+-]?\d+)?(?:D0?([123]))?\*$")
+    coord_re = re.compile(r"^(?:G0?([123]))?(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(?:I([+-]?\d+))?(?:J([+-]?\d+))?(?:D0?([123]))?\*$")
     sel_ap_re = re.compile(r"^(?:G54)?D(\d+)\*$")
 
     def _parse_coord(raw: str | None, prev: float) -> float:
@@ -410,10 +411,15 @@ def parse_rs274x_gerber(text: str, layer_id: int, filename: str = "") -> GerberL
                     cur_ap = apertures[dnum]
                 continue
             m_c = coord_re.match(token)
-            if m_c and (m_c.group(1) is not None or m_c.group(2) is not None or m_c.group(3) is not None):
-                nx = _parse_coord(m_c.group(1), cur_x)
-                ny = _parse_coord(m_c.group(2), cur_y)
-                dcode = m_c.group(3)
+            if m_c and any(m_c.group(g) is not None for g in (1, 2, 3, 6)):
+                gcode = m_c.group(1)
+                if gcode in {"1", "2", "3"}:
+                    interp_mode = gcode
+                nx = _parse_coord(m_c.group(2), cur_x)
+                ny = _parse_coord(m_c.group(3), cur_y)
+                ioff = _parse_coord(m_c.group(4), 0.0) if m_c.group(4) is not None else 0.0
+                joff = _parse_coord(m_c.group(5), 0.0) if m_c.group(5) is not None else 0.0
+                dcode = m_c.group(6)
                 if in_region:
                     if dcode in {"1", "2", None}:
                         if dcode == "2" and len(region_pts) >= 3:
@@ -424,7 +430,29 @@ def parse_rs274x_gerber(text: str, layer_id: int, filename: str = "") -> GerberL
                 else:
                     if dcode == "1":
                         w = cur_ap.w_mm if cur_ap else 0.2
-                        data.segments.append(GerberSegment(cur_x, cur_y, nx, ny, w))
+                        if interp_mode in {"2", "3"} and (ioff != 0.0 or joff != 0.0):
+                            cx_a, cy_a = cur_x + ioff, cur_y + joff
+                            rad_a = math.hypot(cur_x - cx_a, cur_y - cy_a)
+                            a0 = math.atan2(cur_y - cy_a, cur_x - cx_a)
+                            a1 = math.atan2(ny - cy_a, nx - cx_a)
+                            if interp_mode == "3":
+                                sweep = (a1 - a0) % (2.0 * math.pi)
+                                if sweep < 1e-6 and math.hypot(nx - cur_x, ny - cur_y) < 1e-4:
+                                    sweep = 2.0 * math.pi
+                            else:
+                                sweep = -((a0 - a1) % (2.0 * math.pi))
+                                if abs(sweep) < 1e-6 and math.hypot(nx - cur_x, ny - cur_y) < 1e-4:
+                                    sweep = -2.0 * math.pi
+                            nsteps = max(4, min(48, int(math.ceil(abs(sweep) * max(rad_a, 0.2) / 0.12))))
+                            px_a, py_a = cur_x, cur_y
+                            for si in range(1, nsteps + 1):
+                                ang = a0 + sweep * (si / nsteps)
+                                qx = nx if si == nsteps else (cx_a + rad_a * math.cos(ang))
+                                qy = ny if si == nsteps else (cy_a + rad_a * math.sin(ang))
+                                data.segments.append(GerberSegment(px_a, py_a, qx, qy, w))
+                                px_a, py_a = qx, qy
+                        else:
+                            data.segments.append(GerberSegment(cur_x, cur_y, nx, ny, w))
                     elif dcode == "3":
                         w = cur_ap.w_mm if cur_ap else 0.4
                         h = cur_ap.h_mm if cur_ap else w
@@ -597,17 +625,40 @@ def load_fab_package(
             for sub in sorted(gerber_path.rglob("*")):
                 if sub.is_file():
                     files_raw.append((sub.name, sub.read_bytes()))
+        drill_groups: list[tuple[str, list[DrillHit]]] = []
         for fname, raw in files_raw:
             ext = Path(fname).suffix.lower()
             low = Path(fname).name.lower()
             if ext in {".drl", ".xln"} or low.startswith("drill_"):
                 txt = _decode_text_bytes(raw)
-                pkg.drills.extend(parse_excellon_drill(txt, fname))
+                drill_groups.append((Path(fname).name, parse_excellon_drill(txt, fname)))
                 continue
             lid = _classify_gerber_copper_layer(fname)
             if lid is not None:
                 txt = _decode_text_bytes(raw)
                 pkg.copper_layers[lid] = parse_rs274x_gerber(txt, lid, fname)
+
+        # EasyEDA Pro v4.1 bundles both combined `Drill_PTH_Through.DRL` and an identical
+        # via-only mirror `Drill_PTH_Through_Via.DRL` whose hits are 100% contained in the
+        # combined PTH file; drop only pure subset via-mirror files.
+        group_sets = [
+            (gname, ghits, {(round(h.x_mm, 3), round(h.y_mm, 3), round(h.diam_mm, 3)) for h in ghits})
+            for gname, ghits in drill_groups
+        ]
+        for idx_g, (gname, ghits, gset) in enumerate(group_sets):
+            if (
+                "via" in gname.lower()
+                and len(gset) >= 2
+                and any(
+                    idx_o != idx_g
+                    and "via" not in oname.lower()
+                    and len(oset) >= len(gset)
+                    and gset.issubset(oset)
+                    for idx_o, (oname, _oh, oset) in enumerate(group_sets)
+                )
+            ):
+                continue
+            pkg.drills.extend(ghits)
 
     if bom_path is not None and bom_path.is_file():
         pkg.bom_rows = parse_bom_text(_decode_text_bytes(bom_path.read_bytes()))
@@ -938,7 +989,7 @@ def verify_tapeout_package(
         max_y = by2 + 2.0
         span_x = max(5.0, max_x - min_x)
         span_y = max(5.0, max_y - min_y)
-        res = max(grid_res_mm, math.sqrt((span_x * span_y) / 1_800_000.0))
+        res = max(grid_res_mm, math.sqrt((span_x * span_y) / 3_600_000.0))
         gw = int(math.ceil(span_x / res)) + 2
         gh = int(math.ceil(span_y / res)) + 2
 
@@ -979,7 +1030,10 @@ def verify_tapeout_package(
                 py = min_y + iy * res
                 for ix in range(ix0, ix1 + 1):
                     px = min_x + ix * res
-                    if not is_rect and ((px - cx_mm) ** 2 + (py - cy_mm) ** 2) > rr_sq:
+                    if is_rect:
+                        if abs(px - cx_mm) > max(res * 0.55, rx_mm) or abs(py - cy_mm) > max(res * 0.55, ry_mm):
+                            continue
+                    elif ((px - cx_mm) ** 2 + (py - cy_mm) ** 2) > rr_sq:
                         continue
                     nd = (lid, ix, iy)
                     _uf_make(nd)

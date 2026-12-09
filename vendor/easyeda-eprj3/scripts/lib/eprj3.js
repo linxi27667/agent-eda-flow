@@ -1288,7 +1288,7 @@ function schTextLine(v) {
     rotation: v.rotation !== undefined ? v.rotation : 0,
     color: null, fontFamily: null,
     fontSize: v.fontSize !== undefined ? v.fontSize : null,
-    fontWeight: null, italic: null, underline: null,
+    fontWeight: null, italic: null, underline: null, strikeout: false,
     align: v.align !== undefined ? v.align : null,
     value: v.value,
     fillColor: null,

@@ -177,7 +177,28 @@ def _stamp_bom_metadata_into_eprj3(board_dir: Path, meta_by_refdes: dict[str, di
                 if m["lcsc"]:
                     attrs["Supplier Part"] = m["lcsc"]
                 attrs["Value"] = m["value"]
-                attrs["Footprint"] = m["footprint_title"]
+                existing_fp = str(attrs.get("Footprint") or "").strip()
+                fp_title = str(m.get("footprint_title") or "").strip()
+                if fp_title:
+                    existing_fp_name = attrs.get("FootprintName")
+                    fp_uuid = existing_fp
+                    fp_source = ""
+                    if isinstance(existing_fp_name, str) and existing_fp_name.strip().startswith("{"):
+                        try:
+                            parsed_fpn = json.loads(existing_fp_name)
+                            if isinstance(parsed_fpn, dict):
+                                fp_uuid = str(parsed_fpn.get("uuid") or fp_uuid)
+                                fp_source = str(parsed_fpn.get("source") or "")
+                        except json.JSONDecodeError:
+                            pass
+                    if not existing_fp and fp_uuid:
+                        attrs["Footprint"] = fp_uuid
+                    if fp_uuid:
+                        attrs["FootprintName"] = json.dumps(
+                            {"name": fp_title, "uuid": fp_uuid, "source": fp_source},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
                 attrs["Add into BOM"] = "no" if m["dnp"] else "yes"
                 b["attributes"] = attrs
                 hs_clean = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
@@ -185,7 +206,8 @@ def _stamp_bom_metadata_into_eprj3(board_dir: Path, meta_by_refdes: dict[str, di
                 out_lines.append(f"{hs_clean}||{bs_clean}|")
                 continue
             out_lines.append(ln)
-        fpath.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        with fpath.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(out_lines) + "\n")
 
 
 def _extract_existing_pcb_placements(project_dir: Path) -> tuple[dict[str, list[float]], tuple[float, float] | None]:

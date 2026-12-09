@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-50_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-52_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**Agent-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first Hardware Engineering & Verification MCP Platform (`v1.6.0`): Zero-False-Green Full-Stack `tapeout-signoff` (ERC + LINT + DRC + Netcheck + PCB 10-Gate + 4-Source/3D Copper LVS + Double-Reload Disk Parity + `SIGNOFF_SUMMARY.md` Card), Artifact Provenance & `spec_sha256` Drift Guard (`agent_build_manifest.json`), Context-Aware Conditional Gates in `workflow-check` (`pi-audit` / `ground-stitch` / `impedance`), `100/100` Zero-DRC (`0` errors, `0` warnings, `D012=0`) / Zero-ERC / Zero-Netlist-Mismatch on 4-layer industrial boards + Edge-to-Edge `110 mil` HV Creepage & `VCAP` Pin-Tether Guards + Strict EasyEDA Native Auto-Place/Auto-Route Ban + Canonical 6-Phase Agent Path + 50-tool stdio MCP Server**.
+**Agent-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first Hardware Engineering & Verification MCP Platform (`v1.7.0` · 49 CLI / 52 MCP): Native Client Zero-DRC Closed Loop (`PIN2PAD=0`, automatic copper-pour rebuild before `pcb-drc`/`export-fab`/`pcb.png`, collision-free `Gerber.zip`/`BOM.*`/`CPL.*`, `>= 6.2 mil` 1oz clearance & `>= 12.6 mil` universal hole-to-hole spacing, schematic high-res canvas downscale avoiding `RESULT_TOO_LARGE`) + Workspace Project Creation/Publishing & Safe GUI Opening (`client-project` / `client-open` / `eda_client_project` / `eda_client_open`) + Zero-False-Green Full-Stack `tapeout-signoff` & Artifact Provenance (`agent_build_manifest.json`)**.
 
 **100% offline-ready & dual-mode**: works with an external Knowledge Base / Skills or standalone purely from this repository's [Agent Path Map](docs/AGENT_PATH_MAP.md), [`AGENTS.md`](AGENTS.md), and [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md). Reads and writes V4 `.eprj3` folders and `.epro2` archives directly in `<0.5s`, and integrates `Freerouting 2.5.0`, `ngspice`, and `lceda-pro` Desktop CLI V4.1.94+ exclusively for headless DRC, PNG rendering, and Gerber/BOM/CPL export (native client auto-place/auto-route is strictly forbidden).
 
@@ -19,7 +19,7 @@ Part of the `agent-*` cross-surface & hardware-to-firmware automation suite:
 
 ---
 
-## Canonical 6-Phase Agent Path & Codebase Map (`47 CLI` · `50 MCP`)
+## Canonical 6-Phase Agent Path & Codebase Map (`49 CLI` · `52 MCP`)
 
 See the full module-to-phase coding blueprint in [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) or run `uv run agent-eda roadmap` (`eda_get_roadmap`).
 
@@ -43,7 +43,7 @@ flowchart TD
 
 ---
 
-## Core Capabilities (`v1.6.0` · 47 CLI Subcommands · 50 MCP Tools)
+## Core Capabilities (`v1.7.0` · 49 CLI Subcommands · 52 MCP Tools)
 
 | Engine / CLI | What It Solves (Phase 0 -> 1 -> 2 -> 3 -> 4 -> 5 End-to-End Closed Loop) |
 | :--- | :--- |
@@ -52,7 +52,7 @@ flowchart TD
 | **`agent-eda impedance` / `pi-audit`** | **JLCPCB Stackup EM Field Solver & IPC-2152 Power-Integrity Auditor**: closed-form Polar-aligned `50Ω` Microstrip/CPWG, `90Ω` USB 2.0 diff, and `100Ω` ETH/CAN diff solver across `17` JLCPCB stackups + `IPC-2152` trace ampacity, $\Delta T$, and IR-drop detector. |
 | **`agent-eda pcb-place` / `crystal-macro` / `keepout-gen`** | **Industrial Macro Auto-Placer + `ST AN2867` Crystal Keepout + `220VAC` Milled Slots**: aligns `Buck`/`INA226`/LV->HV relay columns, builds `105 mil` MCU fanout moats & `25 mil` passive alignment, and prevents `L2_GND` cuts. |
 | **`agent-eda pcb-route` / `pcb-silk` / `pcb-pour` / `ground-stitch`** | **Pre-Route Belly-First Plane Fanout + PAVA `45°` Escape + PathFinder + `7.5 mil` Rescue (`100%` Zero-Airwire 4L)**: routes via `builtin` / `freerouting` / `hybrid` (no client autoroute), locks `on-body-tight` silkscreen, pours 4L `SIGNAL+POUR`, and stitches ground planes. |
-| **`agent-eda client-verify` / `tapeout-signoff` / `handoff`** | **Native EasyEDA `sch-drc` / `pcb-drc`, `S2.5` 3D Copper LVS & Bidirectional `agent-mcu-flow` C11 Handoff**: exports production Gerber/Drill/BOM/CPL packages and proves schematic-to-Gerber physical equivalence without fake `PASS` states. |
+| **`agent-eda client-verify` / `client-project` / `client-open` / `tapeout-signoff` / `handoff`** | **Native EasyEDA `sch-drc` / `pcb-drc`, Workspace Create/Publish (`Personal -> Agent测试`), Safe GUI Open, `S2.5` 3D Copper LVS & C11 Handoff**: automatically rebuilds pours, exports collision-free `Gerber.zip`/`BOM.*`/`CPL.*`, downscales A0 schematic PNGs safely, and proves schematic-to-Gerber physical equivalence without fake `PASS` states. |
 
 ---
 
@@ -85,6 +85,6 @@ uv run agent-eda mcp
 
 ---
 
-## MCP Server (`agent-eda mcp`, 50 Tools)
+## MCP Server (`agent-eda mcp`, 52 Tools)
 
-Starts with `eda_get_roadmap` + `eda_detect_env`, covering all 6 phases across schematic synthesis (`eda_parts_search`, `eda_lcsc_pins`, `eda_sch_build`, `eda_sch_patch`, `eda_pinmux_check`), rule-driven placement/routing/silkscreen (`eda_plan_init`, `eda_pcb_place`, `eda_pcb_route`, `eda_pcb_silk_align`), and physical sign-off (`eda_pcb_pour`, `eda_client_verify`, `eda_tapeout_signoff`, `eda_export_handoff`). See [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) for the complete 43-module & 50-tool reference.
+Starts with `eda_get_roadmap` + `eda_detect_env`, covering all 6 phases across schematic synthesis (`eda_parts_search`, `eda_lcsc_pins`, `eda_sch_build`, `eda_sch_patch`, `eda_pinmux_check`), rule-driven placement/routing/silkscreen (`eda_plan_init`, `eda_pcb_place`, `eda_pcb_route`, `eda_pcb_silk_align`), and physical sign-off + workspace publishing (`eda_pcb_pour`, `eda_client_verify`, `eda_client_project`, `eda_client_open`, `eda_tapeout_signoff`, `eda_export_handoff`). See [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) for the complete module & 52-tool reference.

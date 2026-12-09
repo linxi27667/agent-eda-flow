@@ -15,13 +15,16 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from .eprj3_bridge import run_eprj3_script
-from .native_board import run_native_board_action
+from .native_board import run_native_board_action, verify_gerber_archive
 from .parts_catalog import search_standard_parts
+from .spec_gate import init_task_workspace
 
 
 def get_verified_pinouts_path() -> Path:
@@ -448,36 +451,92 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
     }
 
 
-def run_client_pcb_drc(project_dir: Path) -> dict[str, Any]:
+def run_client_pcb_drc(project_dir: Path, *, rebuild_pours: bool = True) -> dict[str, Any]:
     """Run EasyEDA Pro Desktop Client's native PCB DRC (`eda.pcb_Drc.check`) on a `.eprj3` folder."""
     pdir = project_dir.resolve()
-    res = run_native_board_action(pdir, "pcb-drc")
+    res = run_native_board_action(pdir, "pcb-drc", extra_args={"rebuildPours": rebuild_pours})
     return {
         "ok": bool(res.get("passed", False)),
         "passed": bool(res.get("passed", False)),
+        "zones_total": int(res.get("zones", 0) or 0),
+        "copper_regions_rebuilt": int(res.get("copperRegions", 0) or 0),
+        "saved": bool(res.get("saved", False)),
+        "netlist_synced": bool(res.get("netlistSynced", False)),
         "total_violations": int(res.get("totalViolations", 0) or 0),
         "groups": res.get("groups") or [],
         "error": res.get("error"),
     }
 
 
-def export_client_fab_package(project_dir: Path, out_dir: Path) -> dict[str, Any]:
+def export_client_fab_package(
+    project_dir: Path,
+    out_dir: Path,
+    *,
+    rebuild_pours: bool = True,
+) -> dict[str, Any]:
     """Export real RS-274X Gerber ZIP + BOM + CPL via EasyEDA Pro Desktop Client (`pcb_ManufactureData`)."""
     pdir = project_dir.resolve()
     odir = out_dir.resolve()
     odir.mkdir(parents=True, exist_ok=True)
-    res = run_native_board_action(pdir, "export-fab")
+    res = run_native_board_action(
+        pdir,
+        "export-fab",
+        extra_args={
+            "rebuildPours": rebuild_pours,
+            "gerberName": "Gerber",
+            "bomName": "BOM",
+            "cplName": "CPL",
+        },
+        timeout_ms=150000,
+    )
     if not res.get("passed"):
         return {"ok": False, "error": res.get("error") or "Client fab export failed"}
+
     written: dict[str, str] = {}
-    for key, default_name in (("gerber", "Gerber.zip"), ("bom", "BOM.csv"), ("cpl", "CPL.csv")):
+    gerber_files: list[str] = []
+    gerber_valid = False
+    validation_errors: list[str] = []
+
+    gerber_entry = res.get("gerber")
+    if isinstance(gerber_entry, dict) and gerber_entry.get("base64"):
+        raw_name = Path(str(gerber_entry.get("name") or "Gerber.zip")).name
+        stem = Path(raw_name).stem or "Gerber"
+        if stem.lower() in {"bom", "cpl", "fab-export"}:
+            stem = "Gerber"
+        gerber_dest = odir / f"{stem}.zip"
+        try:
+            raw_bytes, files = verify_gerber_archive(gerber_entry["base64"], {".gtl", ".gbl"})
+            suffixes = {Path(name).suffix.lower() for name in files}
+            if not ({".drl", ".xln"} & suffixes):
+                raise ValueError("Gerber archive missing drill file (.drl/.xln)")
+            gerber_dest.write_bytes(raw_bytes)
+            written["gerber_path"] = str(gerber_dest)
+            gerber_files = files
+            gerber_valid = True
+        except Exception as exc:
+            validation_errors.append(f"Invalid Gerber ZIP: {exc}")
+
+    for key, prefix in (("bom", "BOM"), ("cpl", "CPL")):
         entry = res.get(key)
-        if isinstance(entry, dict) and entry.get("base64"):
-            fname = str(entry.get("name") or default_name)
-            dest = odir / fname
-            dest.write_bytes(base64.b64decode(entry["base64"]))
-            written[f"{key}_path"] = str(dest)
-    return {"ok": "gerber_path" in written, "out_dir": str(odir), **written}
+        if not (isinstance(entry, dict) and entry.get("base64")):
+            continue
+        raw_bytes = base64.b64decode(entry["base64"])
+        ext = ".xlsx" if raw_bytes.startswith(b"PK\x03\x04") else ".csv"
+        dest = odir / f"{prefix}{ext}"
+        dest.write_bytes(raw_bytes)
+        written[f"{key}_path"] = str(dest)
+
+    out_payload: dict[str, Any] = {
+        "ok": bool(gerber_valid and "gerber_path" in written),
+        "out_dir": str(odir),
+        "gerber_files": gerber_files,
+        **written,
+    }
+    if validation_errors:
+        out_payload["error"] = "; ".join(validation_errors)
+    elif not gerber_valid:
+        out_payload["error"] = "Gerber archive was missing or failed RS-274X validation"
+    return out_payload
 
 
 def run_client_verification(
@@ -485,6 +544,7 @@ def run_client_verification(
     *,
     run_sch_drc: bool = True,
     run_pcb_drc: bool = False,
+    rebuild_pours: bool = True,
     export_netlist_path: Path | None = None,
     export_fab_dir: Path | None = None,
     screenshot_dir: Path | None = None,
@@ -517,10 +577,12 @@ def run_client_verification(
             out["ok"] = False
 
     if run_pcb_drc:
-        pcb_drc_res = run_client_pcb_drc(pdir)
+        pcb_drc_res = run_client_pcb_drc(pdir, rebuild_pours=rebuild_pours)
         out["pcb_drc"] = pcb_drc_res
         if not pcb_drc_res["passed"]:
             out["ok"] = False
+    elif rebuild_pours and (export_fab_dir is not None or screenshot_dir is not None):
+        out["pour_rebuild"] = run_native_board_action(pdir, "rebuild-pours")
 
     if export_netlist_path is not None:
         nl_res = run_eprj3_script("eda", ["netlist", "--dir", str(pdir), "--out", str(export_netlist_path.resolve())])
@@ -528,7 +590,10 @@ def run_client_verification(
         out["netlist"] = nl_data.get("value") if nl_data.get("ok") else {"error": nl_data.get("error") or nl_res.get("stderr")}
 
     if export_fab_dir is not None:
-        out["fab_export"] = export_client_fab_package(pdir, export_fab_dir)
+        fab_res = export_client_fab_package(pdir, export_fab_dir, rebuild_pours=False)
+        out["fab_export"] = fab_res
+        if not fab_res.get("ok"):
+            out["ok"] = False
 
     if screenshot_dir is not None:
         sdir = screenshot_dir.resolve()
@@ -537,14 +602,473 @@ def run_client_verification(
         if screenshot_doc in {"sch", "both"}:
             s_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "sch"])
             s_data = s_res.get("data") if isinstance(s_res.get("data"), dict) else {}
-            shots["schematic"] = s_data.get("value") if s_data.get("ok") else {"error": s_data.get("error")}
+            if s_data.get("ok"):
+                shots["schematic"] = s_data.get("value")
+            else:
+                shots["schematic"] = {"error": s_data.get("error") or s_res.get("stderr")}
+                out["ok"] = False
         if screenshot_doc in {"pcb", "both"}:
             p_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "pcb"])
             p_data = p_res.get("data") if isinstance(p_res.get("data"), dict) else {}
-            shots["pcb"] = p_data.get("value") if p_data.get("ok") else {"error": p_data.get("error")}
+            if p_data.get("ok"):
+                shots["pcb"] = p_data.get("value")
+            else:
+                shots["pcb"] = {"error": p_data.get("error") or p_res.get("stderr")}
+                out["ok"] = False
         out["screenshots"] = shots
 
     return out
+
+
+_NATIVE_PROJECT_OPS_SCRIPT = Path(__file__).resolve().parent / "data" / "native_project_ops.js"
+
+
+def _parse_cli_json_envelope(raw_text: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+    return {}
+
+
+def _find_lceda_cli_bin() -> str | None:
+    doc = client_doctor()
+    if doc.get("bin"):
+        return str(doc["bin"])
+    for key in ("LCEDA_PRO_CLI", "EASYEDA_PRO_CLI"):
+        val = os.environ.get(key)
+        if val and Path(val).exists():
+            return val
+    candidates = [
+        Path(r"C:\Program Files\lceda-pro\lceda-pro.exe"),
+        Path(r"C:\Program Files\lceda-pro\lceda-pro"),
+        Path(r"C:\Program Files\EasyEDA Pro\easyeda-pro.exe"),
+        Path(r"C:\Program Files\easyeda-pro\easyeda-pro.exe"),
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    for name in ("lceda-pro", "easyeda-pro"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _run_lceda_cli(bin_path: str, cmd_args: list[str], *, timeout: int = 120) -> dict[str, Any]:
+    proc = subprocess.run(
+        [bin_path, *cmd_args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    env = _parse_cli_json_envelope(proc.stdout)
+    if not env:
+        return {
+            "ok": False,
+            "error": {
+                "code": "CLI_UNPARSEABLE_OUTPUT",
+                "message": proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}",
+            },
+        }
+    return env
+
+
+def _ensure_lceda_server_connected(bin_path: str) -> dict[str, Any]:
+    probe = _run_lceda_cli(bin_path, ["doctor"], timeout=20)
+    val = probe.get("value") if isinstance(probe.get("value"), dict) else {}
+    if val.get("connected"):
+        return {"ok": True, "session_id": None, "booted": False}
+    boot = _run_lceda_cli(bin_path, ["open", "--headless", "true"], timeout=90)
+    bval = boot.get("value") if isinstance(boot.get("value"), dict) else {}
+    sid = bval.get("sessionId")
+    if boot.get("ok") and sid:
+        return {"ok": True, "session_id": str(sid), "booted": True}
+    return {
+        "ok": False,
+        "error": (boot.get("error") if isinstance(boot.get("error"), dict) else None)
+        or "EasyEDA Pro Desktop Client is not running and failed headless boot.",
+    }
+
+
+def _invoke_project_ops_in_session(
+    bin_path: str,
+    session_id: str,
+    args_payload: dict[str, Any],
+    *,
+    timeout_ms: int = 60000,
+) -> dict[str, Any]:
+    script_body = _NATIVE_PROJECT_OPS_SCRIPT.read_text(encoding="utf-8")
+    code = f"'use strict';\nconst __args = {json.dumps(args_payload, ensure_ascii=False)};\n{script_body}\n"
+    with tempfile.TemporaryDirectory() as td:
+        cf = Path(td) / "project_ops.js"
+        cf.write_text(code, encoding="utf-8")
+        res = _run_lceda_cli(
+            bin_path,
+            ["invoke", "--session", str(session_id), "--code-file", str(cf), "--timeout", str(timeout_ms)],
+            timeout=max(60, int(timeout_ms // 1000) + 30),
+        )
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("error") or "EasyEDA Pro invoke failed"}
+    val = res.get("value")
+    return val if isinstance(val, dict) else {"ok": True, "value": val}
+
+
+def _open_workspace_session(bin_path: str, *, isolate: bool = False) -> tuple[str | None, bool, dict[str, Any] | None]:
+    """Return `(session_id, should_close, error_dict)` without ever switching the user's active GUI project."""
+    conn = _ensure_lceda_server_connected(bin_path)
+    if not conn.get("ok"):
+        return None, False, conn
+    if conn.get("session_id"):
+        return str(conn["session_id"]), True, None
+    slist = _run_lceda_cli(bin_path, ["session", "list"], timeout=20)
+    rows = slist.get("value") if isinstance(slist.get("value"), list) else []
+    alive_rows = [r for r in rows if isinstance(r, dict) and r.get("status") == "alive" and r.get("sessionId")]
+    for row in alive_rows:
+        if row.get("headless") is True and row.get("origin") == "cli" and not row.get("path"):
+            return str(row["sessionId"]), False, None
+    if not isolate:
+        for row in alive_rows:
+            if row.get("origin") != "user" and not row.get("path"):
+                return str(row["sessionId"]), False, None
+        for row in alive_rows:
+            return str(row["sessionId"]), False, None
+    opened = _run_lceda_cli(bin_path, ["open", "--headless", "true"], timeout=90)
+    oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
+    if opened.get("ok") and oval.get("sessionId"):
+        return str(oval["sessionId"]), True, None
+    return None, False, {"ok": False, "error": opened.get("error") or "Failed to open headless EasyEDA Pro session"}
+
+
+def _close_lceda_session(bin_path: str, session_id: str | None) -> None:
+    if not session_id:
+        return
+    try:
+        _run_lceda_cli(bin_path, ["session", "close", "--session", str(session_id), "--destroy", "true"], timeout=30)
+    except Exception:
+        pass
+
+
+def _resolve_eprj3_index(project_path: Path) -> Path:
+    p = project_path.resolve()
+    if p.is_dir():
+        for ext in ("*.eprj3", "*.eprj2", "*.eprj", "*.epro2"):
+            hits = sorted(p.glob(ext))
+            if hits:
+                return hits[0]
+    return p
+
+
+def _match_project_in_tree(
+    tree_payload: dict[str, Any],
+    *,
+    name: str,
+    team: str = "Personal",
+    folder: str | None = None,
+) -> str | None:
+    wanted_team = team.strip().lower()
+    wanted_folder = folder.strip().lower() if folder else None
+    wanted_name = name.strip().lower()
+
+    def _walk_folders(nodes: list[dict[str, Any]]) -> str | None:
+        for fn in nodes:
+            if not isinstance(fn, dict):
+                continue
+            fname = str(fn.get("name") or "").strip().lower()
+            fuuid = str(fn.get("uuid") or "").strip().lower()
+            if wanted_folder is None or fname == wanted_folder or fuuid == wanted_folder:
+                for pr in fn.get("projects") or []:
+                    if (
+                        str(pr.get("friendlyName") or "").strip().lower() == wanted_name
+                        or str(pr.get("name") or "").strip().lower() == wanted_name
+                    ):
+                        return str(pr["uuid"])
+            sub = _walk_folders(fn.get("childrenFolders") or [])
+            if sub:
+                return sub
+        return None
+
+    for tnode in tree_payload.get("teams") or []:
+        tname = str(tnode.get("name") or "").strip().lower()
+        tuuid = str(tnode.get("uuid") or "").strip().lower()
+        if tname != wanted_team and tuuid != wanted_team:
+            continue
+        if wanted_folder is None:
+            for pr in tnode.get("rootProjects") or []:
+                if str(pr.get("friendlyName") or "").strip().lower() == wanted_name:
+                    return str(pr["uuid"])
+        hit = _walk_folders(tnode.get("folders") or [])
+        if hit:
+            return hit
+    return None
+
+
+def open_project_in_client(
+    *,
+    project_path: Path | None = None,
+    project_uuid: str | None = None,
+    name: str | None = None,
+    team: str = "Personal",
+    folder: str | None = None,
+    doc: str = "pcb",
+) -> dict[str, Any]:
+    """Open a local `.eprj3` project or EasyEDA Pro workspace project in a new visible GUI window safely."""
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return {"ok": False, "error": "EasyEDA Pro Desktop Client CLI not found on this host."}
+    conn = _ensure_lceda_server_connected(bin_path)
+    if not conn.get("ok"):
+        return conn
+    boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
+
+    try:
+        resolved_uuid = project_uuid
+        if project_path is None and not resolved_uuid:
+            if not name:
+                return {"ok": False, "error": "Specify --path <dir>, --project-uuid <uuid>, or --name <friendlyName>."}
+            tree = client_project_ops("list")
+            if not tree.get("ok"):
+                return tree
+            resolved_uuid = _match_project_in_tree(tree, name=name, team=team, folder=folder)
+            if not resolved_uuid:
+                return {"ok": False, "error": f"Workspace project '{name}' not found under {team}/{folder or '(root)'}."}
+
+        if project_path is not None:
+            idx_file = _resolve_eprj3_index(project_path)
+            if not idx_file.exists():
+                return {"ok": False, "error": f"Project path not found: {idx_file}"}
+            opened = _run_lceda_cli(bin_path, ["open", "--path", str(idx_file), "--headless", "false"], timeout=90)
+            oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
+            if not (opened.get("ok") and oval.get("sessionId")):
+                return {"ok": False, "error": opened.get("error") or "Failed to open project in EasyEDA Pro GUI."}
+            sid = str(oval["sessionId"])
+            focus_res: dict[str, Any] = {}
+            if doc in {"pcb", "sch"}:
+                focus_res = _invoke_project_ops_in_session(bin_path, sid, {"action": "focus-doc", "doc": doc})
+            return {
+                "ok": True,
+                "mode": "local_eprj3_gui",
+                "session_id": sid,
+                "target": str(idx_file),
+                "doc_opened": focus_res.get("doc_opened"),
+            }
+
+        bare = _run_lceda_cli(bin_path, ["open", "--headless", "false"], timeout=90)
+        bval = bare.get("value") if isinstance(bare.get("value"), dict) else {}
+        if not (bare.get("ok") and bval.get("sessionId")):
+            return {"ok": False, "error": bare.get("error") or "Failed to launch bare EasyEDA Pro GUI window."}
+        sid = str(bval["sessionId"])
+        focus_res = _invoke_project_ops_in_session(
+            bin_path,
+            sid,
+            {"action": "focus-doc", "projectUuid": str(resolved_uuid), "doc": doc},
+            timeout_ms=90000,
+        )
+        if focus_res.get("ok") and (doc == "none" or focus_res.get("doc_opened")):
+            act = _run_lceda_cli(bin_path, ["activate"], timeout=15)
+            return {
+                "ok": True,
+                "mode": "workspace_project_gui",
+                "session_id": sid,
+                "project_uuid": str(resolved_uuid),
+                "doc_opened": focus_res.get("doc_opened"),
+                "activated": bool(act.get("ok")),
+            }
+
+        # HALF_OFFLINE fallback: secondary windows start in local-offline workspace mode and cannot open cloud UUIDs.
+        _close_lceda_session(bin_path, sid)
+        slist = _run_lceda_cli(bin_path, ["session", "list"], timeout=20)
+        rows = slist.get("value") if isinstance(slist.get("value"), list) else []
+        alive_cli = [
+            r for r in rows
+            if isinstance(r, dict) and r.get("status") == "alive" and r.get("origin") == "cli" and r.get("sessionId")
+        ]
+        ws_sid: str | None = None
+        for row in alive_cli:
+            if not row.get("path"):
+                ws_sid = str(row["sessionId"])
+                break
+        if not ws_sid:
+            ws_sid, ws_close, err = _open_workspace_session(bin_path, isolate=False)
+            if err or not ws_sid:
+                return {"ok": False, "error": focus_res.get("error") or (err or {}).get("error") or "Failed to open workspace project in EasyEDA Pro."}
+            # Never clobber a user-owned session that has a path open.
+            for row in rows:
+                if isinstance(row, dict) and str(row.get("sessionId")) == ws_sid and row.get("origin") == "user" and row.get("path"):
+                    if ws_close:
+                        _close_lceda_session(bin_path, ws_sid)
+                    return {"ok": False, "error": "Refusing to switch pre-existing user GUI session to open workspace project."}
+        focus_ws = _invoke_project_ops_in_session(
+            bin_path,
+            ws_sid,
+            {"action": "focus-doc", "projectUuid": str(resolved_uuid), "doc": doc},
+            timeout_ms=90000,
+        )
+        if not focus_ws.get("ok"):
+            return {"ok": False, "session_id": ws_sid, **focus_ws}
+        act = _run_lceda_cli(bin_path, ["activate"], timeout=15)
+        return {
+            "ok": True,
+            "mode": "workspace_project_gui",
+            "session_id": ws_sid,
+            "project_uuid": str(resolved_uuid),
+            "doc_opened": focus_ws.get("doc_opened"),
+            "activated": bool(act.get("ok")),
+        }
+    finally:
+        if boot_sid:
+            _close_lceda_session(bin_path, boot_sid)
+
+
+def client_project_ops(
+    action: str,
+    *,
+    name: str | None = None,
+    team: str = "Personal",
+    folder: str | None = None,
+    create_folder: bool = False,
+    description: str = "",
+    project_path: Path | None = None,
+    init_local_dir: Path | None = None,
+    rebuild_pours: bool = True,
+    open_gui: bool = False,
+) -> dict[str, Any]:
+    """Create, list, or publish EasyEDA Pro workspace projects (and optional local workspaces) safely."""
+    act = (action or "").strip().lower()
+    if act not in {"list", "create", "publish"}:
+        return {"ok": False, "error": f"Unsupported action '{action}'. Use list | create | publish."}
+
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return {"ok": False, "error": "EasyEDA Pro Desktop Client CLI not found on this host."}
+
+    if act == "list":
+        sid, should_close, err = _open_workspace_session(bin_path)
+        if err or not sid:
+            return err or {"ok": False, "error": "Unable to acquire EasyEDA Pro session"}
+        try:
+            return _invoke_project_ops_in_session(bin_path, sid, {"action": "list"})
+        finally:
+            if should_close:
+                _close_lceda_session(bin_path, sid)
+
+    if act == "create":
+        if not name or not name.strip():
+            return {"ok": False, "error": "--name <projectName> is required for create."}
+        sid, should_close, err = _open_workspace_session(bin_path, isolate=True)
+        if err or not sid:
+            return err or {"ok": False, "error": "Unable to acquire EasyEDA Pro session"}
+        try:
+            res = _invoke_project_ops_in_session(
+                bin_path,
+                sid,
+                {
+                    "action": "create",
+                    "friendlyName": name.strip(),
+                    "team": team,
+                    "folder": folder,
+                    "createFolder": bool(create_folder),
+                    "description": description,
+                },
+                timeout_ms=90000,
+            )
+        finally:
+            if should_close:
+                _close_lceda_session(bin_path, sid)
+        if res.get("ok") and init_local_dir is not None:
+            manifest = init_task_workspace(
+                name.strip(),
+                str(res.get("project_uuid") or ""),
+                init_local_dir.resolve(),
+            )
+            res["local_workspace"] = manifest
+        if res.get("ok") and open_gui and res.get("project_uuid"):
+            res["gui"] = open_project_in_client(project_uuid=str(res["project_uuid"]), doc="none")
+        return res
+
+    # act == "publish": export local .eprj3 via isolated headless session -> import into EasyEDA workspace folder
+    if project_path is None:
+        return {"ok": False, "error": "--path <eprj3_dir> is required for publish."}
+    pdir = project_path.resolve()
+    idx_file = _resolve_eprj3_index(pdir)
+    if not idx_file.exists():
+        return {"ok": False, "error": f"Project index not found: {idx_file}"}
+    friendly_name = (name or pdir.name).strip()
+
+    conn = _ensure_lceda_server_connected(bin_path)
+    if not conn.get("ok"):
+        return conn
+    boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
+
+    try:
+        opened = _run_lceda_cli(bin_path, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
+        src_sid = oval.get("sessionId")
+        if not (opened.get("ok") and src_sid):
+            return {"ok": False, "error": opened.get("error") or f"Failed to open {idx_file} headless for export."}
+        try:
+            exported = _invoke_project_ops_in_session(
+                bin_path,
+                str(src_sid),
+                {"action": "export-epro2", "friendlyName": friendly_name, "rebuildPours": bool(rebuild_pours)},
+                timeout_ms=150000,
+            )
+        finally:
+            _close_lceda_session(bin_path, str(src_sid))
+
+        if not exported.get("ok") or not exported.get("base64"):
+            return {"ok": False, "error": exported.get("error") or "Failed to export .epro2 bundle from local .eprj3"}
+
+        if boot_sid:
+            ws_sid, ws_close, err = boot_sid, False, None
+        else:
+            ws_sid, ws_close, err = _open_workspace_session(bin_path, isolate=True)
+        if err or not ws_sid:
+            return err or {"ok": False, "error": "Unable to acquire EasyEDA Pro workspace session for import."}
+        try:
+            imported = _invoke_project_ops_in_session(
+                bin_path,
+                ws_sid,
+                {
+                    "action": "import-epro2",
+                    "friendlyName": friendly_name,
+                    "fileName": str(exported.get("name") or f"{friendly_name}.epro2"),
+                    "base64": str(exported["base64"]),
+                    "team": team,
+                    "folder": folder,
+                    "createFolder": bool(create_folder),
+                    "description": description,
+                },
+                timeout_ms=150000,
+            )
+        finally:
+            if ws_close:
+                _close_lceda_session(bin_path, ws_sid)
+
+        if imported.get("ok"):
+            imported["exported_epro2_bytes"] = exported.get("size")
+            if open_gui and imported.get("project_uuid"):
+                imported["gui"] = open_project_in_client(project_uuid=str(imported["project_uuid"]), doc="pcb")
+        return imported
+    finally:
+        if boot_sid:
+            _close_lceda_session(bin_path, boot_sid)
 
 
 def run_client_autoroute(project_dir: Path, *, timeout_ms: int = 300_000) -> dict[str, Any]:
