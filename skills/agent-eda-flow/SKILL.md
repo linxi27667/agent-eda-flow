@@ -1,68 +1,73 @@
 ---
 name: agent-eda-flow
-description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.2.0, 46 CLI / 49 MCP + 14 篇实战手册): 支持真立创 SYS_LIB 器件检索、官方物理引脚内省与目录外器件实时 SYS_LIB 自动补水缓存 (lcsc-pins / sch-build)、Agent 结构化多页棋盘原理图构建与零漂移增量改版 (sch-patch，拒绝顺序假引脚)、右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教材精讲版原理图、主控外设与数据手册 PinMux 复用合法性门禁 (pinmux-check)、高频晶振 Gm 起振跨导与片内微 LDO 容性过载物理防呆、17 套嘉立创叠层阻抗与 IPC-2152 压降求解、工业子电路宏布局与同构多通道铜皮克隆、ST AN2867 晶振直穿夹心宏、四层禁布区与 220VAC 物理铣槽、前置内电腹底扇出 + 7.5 mil 零短路救援实现四层 100% 零飞线布通、始终生效的 S2.5 3D 铜皮 LVS + 四源光绘签核、嘉立创原生 pcb-drc/制板导出 (client-verify) 及跨端一键 MCP 安装 (mcp-install)。"
+description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.2.0, 47 CLI / 50 MCP + 14 篇实战手册): 严格禁止嘉立创自带自动布局/自动布线，全权由 Agent 结合知识库（无知识库则纯靠本仓库规范与工具）按 6 阶段规范路径完成：Phase 0 规则/真库内省与叠层阻抗 (roadmap / lcsc-pins / impedance) -> Phase 1 先画原理图与 PinMux/DRC (sch-build / sch-patch / pinmux-check / client-verify) -> Phase 2 规则驱动 Layout (plan-init / pin-swap / pcb-place / crystal-macro / keepout-gen) -> Phase 3 规则驱动布线 (route-plan / pcb-route --engine builtin|freerouting|hybrid) -> Phase 4 摆放丝印 (pcb-silk) -> Phase 5 终局再 Layout 微调、铺铜、真 DRC/LVS 与 C11 签核交接 (review / pcb-pour / client-verify --pcb-drc --export-fab / tapeout-signoff / handoff)。"
 ---
 
-# `agent-eda-flow` — Agent 主导原理图设计、四层模块化布局布线与量产验证技能（`v1.2.0`）
+# `agent-eda-flow` — Agent 主导「原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.2.0`）
 
-本技能坚持**「架构决策归 AI Agent 大脑，确定性建图、物理计算与严苛验证护栏归 MCP/CLI」**的正统架构，将 **`agent-eda` 工程引擎（46 CLI 子命令 / 49 stdio MCP 工具，直读写 V4 `.eprj3` 与 `.epro2` 并联动嘉立创客户端 `V4.1.94+`）** 与 **14 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，打通 **「Agent 查真库/自动补水真引脚 -> 五表设计冻结 -> Agent 结构化构建多页原理图 / 增量 ECO 改版 + 图外红字布局面板 + 双分支四色精讲版 -> 主控 PinMux / 晶振 $g_{m,\text{crit}}$ / 片内 LDO / BOM 省费验证自愈 -> 工业子电路宏布局 / 前置内电扇出 / `100%` 零飞线多引擎布线 / 丝印 -> 始终生效 `S2.5` LVS + 四源 Gerber 反向签核 + 客户端原生 `pcb-drc`/制板导出 + C11 固件交接」** 全链路闭环。
+> **架构红线与双模式规则**：
+> 1. **⛔ 严禁调用嘉立创自带自动布局 / 自动布线**：所有布局（`pcb-place`）与布线（`pcb-route --engine builtin|freerouting|hybrid`）**全权由 Agent + 本项目确定性物理引擎完成**；`client-verify` / `eda_client_verify` 仅用于只读导出、原生 `sch-drc` / `pcb-drc`、制板 Gerber/BOM/CPL 导出与截图验收。
+> 2. **有知识库 vs 无知识库双模式**：运行在带外部知识库的环境时，结合知识库经验 + 本技能 `references/`（14 篇实战手册）制定电路与规则；**没有外部知识库（如纯开源/跨模型评测环境）时，仅凭本仓库 `AGENTS.md` + `docs/AGENT_PATH_MAP.md` + `skills/agent-eda-flow/` + `board-plan.json` + 立创真引脚内省即可独立跑完 6 阶段全闭环**。
+> 3. **全路径图与代码地图**：开始任何改版、编码或画板前，先看 [全链路路径总图与代码地图](../../docs/AGENT_PATH_MAP.md) 或执行 `uv run agent-eda roadmap`。
+
+本技能坚持**「架构决策归 AI Agent 大脑，确定性建图、物理计算与严苛验证护栏归 MCP/CLI」**的正统架构，提供 **`agent-eda` 工程引擎（47 CLI 子命令 / 50 stdio MCP 工具，直读写 V4 `.eprj3` 与 `.epro2` 并联动嘉立创客户端 `V4.1.94+`）** 与 **14 篇工业四层板实战手册**。
 
 ---
 
 从已核对的原理图独立布局布线时，先读 [Agent PCB 设计与复核流程](references/pcb-design-workflow.md)。核对工艺阈值或签核判据时，按问题查 [PCB 来源指南](references/pcb-design-sources.md)，在结论中记录适用条件和出处。
 
-## 一、零猜参数 CLI / MCP 速抄区
+## 一、六阶段标准工作路径（CLI / MCP 零猜参数速抄区）
 
 ```bash
-# 00. 【v1.2.0 Agent 原理图设计与增量 ECO 改版】跨端一键安装 MCP -> 查立创真器件与真实引脚 -> 结构化建图(目录外自动补水) -> 主控 PinMux 验证 -> 零漂移改版 -> 真机原生 sch/pcb-drc、截图与 Gerber/BOM/CPL 导出
-uv run agent-eda mcp-install   --client workbuddy
-uv run agent-eda parts         --query "STM32H750" --category mcu
-uv run agent-eda lcsc-pins     C404010
-uv run agent-eda sch-build     --spec <WORK_DIR>/agent_topology.json --out-dir <OUT_DIR>/my_plc_board
-uv run agent-eda pinmux-check  --project <OUT_DIR>/my_plc_board
-uv run agent-eda sch-patch     --path <OUT_DIR>/my_plc_board --patch <WORK_DIR>/eco_patch.json --eco-md <OUT_DIR>/ECO.md --diff-svg <OUT_DIR>/diff.svg
-uv run agent-eda client-verify --path <OUT_DIR>/my_plc_board --pcb-drc --export-fab <OUT_DIR>/fab --screenshot-dir <OUT_DIR>/screenshots
-
-# 00b. 原理图 6 门禁画布审计、一键右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教学标注版
-uv run agent-eda sch-audit    --path <EPRJ3_OR_EPRO2> --require-panel
-uv run agent-eda sch-panel    --path <EPRJ3_OR_EPRO2>
-uv run agent-eda sch-annotate --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/annotated_project --obsidian-dir <OUT_DIR>/hardware_guide
-
-# 0. 环境探测 + 全栈防呆工作流门禁 + 宏观分区/同构多通道自动识别（输出二维 ASCII 布局表与初始 board-plan）
+# Phase 0. 路线图 + 环境探测 + 五表冻结 + 真器件/目录外自动补水 + 17 套叠层阻抗
+uv run agent-eda roadmap
 uv run agent-eda detect
-uv run agent-eda workflow-check --path <EPRJ3_OR_EPRO2>
-uv run agent-eda plan-init --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628 --out-plan <OUT_DIR>/board-plan.json
+uv run agent-eda init --board <board_slug> && uv run agent-eda spec-check <WORK_DIR>/design-spec.md
+uv run agent-eda parts      --query "STM32H750" --category mcu
+uv run agent-eda lcsc-pins  C404010
+uv run agent-eda impedance  --stackup JLC04161H-7628
 
-# 0b. 黄金种子通道矩阵克隆 + ST AN2867 晶振直穿夹心宏（IC -> 内信号外地 C_L -> X 零残桩）+ 四层禁布区/220V物理铣槽 + 双模美学丝印 + 6 波次协同布线
+# Phase 1. 【先画原理图】结构化多页棋盘建图 -> 主控 PinMux/物理自愈 -> 零漂移增量改版 -> 审图面板/双分支四色标注 -> 局部 SPICE & 原生 sch-drc
+uv run agent-eda sch-build    --spec <WORK_DIR>/agent_topology.json --out-dir <OUT_DIR>/my_plc_board
+uv run agent-eda pinmux-check --project <OUT_DIR>/my_plc_board
+uv run agent-eda sch-patch    --path <OUT_DIR>/my_plc_board --patch <WORK_DIR>/eco_patch.json --eco-md <OUT_DIR>/ECO.md --diff-svg <OUT_DIR>/diff.svg
+uv run agent-eda sch-panel    --path <OUT_DIR>/my_plc_board
+uv run agent-eda sch-audit    --path <OUT_DIR>/my_plc_board --require-panel
+uv run agent-eda sch-annotate --path <OUT_DIR>/my_plc_board --out-dir <OUT_DIR>/annotated_project --obsidian-dir <OUT_DIR>/hardware_guide
+uv run agent-eda spice        --project <OUT_DIR>/my_plc_board --focus-net MCU_ADC0 --out <OUT_DIR>/adc_filter.cir
+uv run agent-eda client-verify --path <OUT_DIR>/my_plc_board --sch-drc
+
+# Phase 2. 【再根据规则 Layout】宏观分区 plan-init -> MCU 4边零交叉 pin-swap -> 工业宏布局 -> ST AN2867 晶振宏 / 同构克隆 / 四层禁布区与 220V 铣槽
+uv run agent-eda plan-init      --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628 --out-plan <OUT_DIR>/board-plan.json
+uv run agent-eda pin-swap       --path <EPRJ3_OR_EPRO2> --mcu U1 --svg <OUT_DIR>/pin_swap.svg --handoff-dir <OUT_DIR>/handoff
+uv run agent-eda pcb-place      --path <EPRJ3_OR_EPRO2> --plan <OUT_DIR>/board-plan.json
 uv run agent-eda clone-channels --path <EPRJ3_OR_EPRO2> --anchor-seed U6 --rows 1 --cols 10 --pitch-x 200
 uv run agent-eda crystal-macro  --path <EPRJ3_OR_EPRO2>
 uv run agent-eda keepout-gen    --path <EPRJ3_OR_EPRO2>
-uv run agent-eda pcb-silk       --path <EPRJ3_OR_EPRO2> --style on-body-tight
-uv run agent-eda route-plan     --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628
 
-# 1. 一键全自动闭环成板编译器（叠层SI阻抗 -> 引脚旋转SA布局+共线TVS -> Steiner/Freerouting布线+135°差分等长 -> 铺铜 -> 丝印 -> 100/100 DRC）
-uv run agent-eda auto-layout --path <EPRJ3_OR_EPRO2> --out <OUT_DIR> --stackup JLC04161H-7628 --svg <OUT_DIR>/audit.svg --ibom <OUT_DIR>/ibom.html
+# Phase 3. 【再根据规则布线】6 波次协同计划 -> 规则驱动布线（builtin / freerouting / hybrid；⛔ 严禁 --engine client）
+uv run agent-eda route-plan --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628
+uv run agent-eda pcb-route  --path <EPRJ3_OR_EPRO2> --engine builtin --stackup JLC04161H-7628
 
-# 2. 一键全栈硬件总审（<1s 单次解析：网表门禁 + 四阶导通轨压传播物理验算 + 立创省¥20/种换料费 + 10门禁红圈SVG + 零CDN单页签核工作台）
-uv run agent-eda review --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle --html <OUT_DIR>/workbench.html --compact
+# Phase 4. 【再摆放丝印】避让焊盘、新增过孔与高压铣槽，执行第7条丝印归属防呆（禁漂移到其他器件）
+uv run agent-eda pcb-silk --path <EPRJ3_OR_EPRO2> --style on-body-tight
 
-# 2b. 发厂制造包四源物理反向签核（原理图 <-> PCB <-> RS-274X 光绘铜岛+钻孔 <-> 变体/BOM/UTF-16LE CPL）+ 局部显微接触表
-uv run agent-eda tapeout-signoff --path <EPRJ3_OR_EPRO2> --fab-dir <GERBER_BOM_CPL_DIR> --require-full-fab
-uv run agent-eda lens --path <EPRJ3_OR_EPRO2> --focus active_ics --out <OUT_DIR>/lens_contact_sheet.svg
+# Phase 5. 【最后再 Layout 终调、铺铜与签核】先看图/总审复盘 -> 有拥挤或丝印碰撞则回 Micro-Adjust 布局/丝印 -> 铺铜缝地 -> 真客户端 PCB-DRC & 制板导出 -> S2.5 LVS 签核 -> C11 交接
+uv run agent-eda review          --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle --html <OUT_DIR>/workbench.html --compact
+uv run agent-eda lens            --path <EPRJ3_OR_EPRO2> --focus active_ics --out <OUT_DIR>/lens_contact_sheet.svg
+uv run agent-eda pcb-pour        --path <EPRJ3_OR_EPRO2>
+uv run agent-eda ground-stitch   --path <EPRJ3_OR_EPRO2>
+uv run agent-eda signoff         --path <EPRJ3_OR_EPRO2> --rf-width 13.5 --svg <OUT_DIR>/signoff_4layer.svg
+uv run agent-eda client-verify   --path <EPRJ3_OR_EPRO2> --pcb-drc --export-fab <OUT_DIR>/fab --screenshot-dir <OUT_DIR>/screenshots
+uv run agent-eda tapeout-signoff --path <EPRJ3_OR_EPRO2> --fab-dir <OUT_DIR>/fab --require-full-fab
+uv run agent-eda handoff         --project-path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/handoff --project <NAME> --verify-firmware <FW_DIR>
 
-# 3. 16 套嘉立创叠层阻抗精确反演（7628/3313/1080/2116/2oz，对齐 Polar Si9000 ±0.2 mil）+ IPC-2152 实布电源轨压降审计 + 六重量产签核
-uv run agent-eda impedance --stackup JLC04161H-7628
-uv run agent-eda pi-audit  --path <EPRJ3_OR_EPRO2> --width 24 --current 2.0
-uv run agent-eda signoff   --path <EPRJ3_OR_EPRO2> --rf-width 13.5 --svg <OUT_DIR>/signoff_4layer.svg
-uv run agent-eda pin-swap  --path <EPRJ3_OR_EPRO2> --mcu U1 --svg <OUT_DIR>/pin_swap.svg --handoff-dir <OUT_DIR>/handoff
-
-# 4. 原理图前置五表冻结、13 个工业 EMC 积木块、陌生芯片安全建库、局部 SPICE .cir 仿真、高危改版 ECO Diff 与双向 C11 固件契约校验
-uv run agent-eda init --board <board_slug> && uv run agent-eda spec-check <WORK_DIR>/design-spec.md
+# 辅助工具：跨端安装 50 工具 MCP Server / 改版前后对比 / 复用 24 套工业积木 / 陌生芯片建库
+uv run agent-eda mcp-install --client workbuddy
+uv run agent-eda workflow-check --path <EPRJ3_OR_EPRO2>
 uv run agent-eda blocks list && uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
 uv run agent-eda lib-build --spec <chip_spec.json> --dir <EPRJ3_DIR>
-uv run agent-eda spice   --project <PATH> --focus-net MCU_ADC0 --out <OUT_DIR>/adc_filter.cir
-uv run agent-eda diff    --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco-md <OUT_DIR>/ECO.md
-uv run agent-eda handoff --project-path <PATH> --out-dir <OUT_DIR>/handoff --project <NAME> --verify-firmware <FW_DIR>
+uv run agent-eda diff --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco-md <OUT_DIR>/ECO.md
 ```
 
 ---

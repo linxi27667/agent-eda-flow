@@ -63,7 +63,7 @@ def test_deterministic_mcp_5task_eval_contract():
     assert proc.returncode == 0, f"multi_model_bench failed:\n{proc.stdout}\n{proc.stderr}"
     rep = json.loads(proc.stdout)
     assert rep["passed"] is True
-    assert rep["tools_exposed"] == 49
+    assert rep["tools_exposed"] == 50
     assert len(rep["tasks"]) == 5
     assert all(t["passed"] for t in rep["tasks"])
 

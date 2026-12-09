@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.2.0 (46 subcommands, Agent-native `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.2.0 (47 subcommands, Agent-native `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -66,6 +66,7 @@ from .tapeout_signoff import (
     run_tapeout_signoff_file,
 )
 from .workflow_compiler import (
+    build_agent_roadmap,
     build_staged_coroute_plan,
     clone_channel_array_file,
     compile_board_architecture,
@@ -131,23 +132,23 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Route PCB tracks & vias via built-in 45-deg Steiner A*, headless Freerouting, EasyEDA client router, or hybrid")
+    p_rt = sub.add_parser("pcb-route", help="Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
-    p_rt.add_argument("--engine", choices=["builtin", "freerouting", "client", "hybrid"], default="builtin")
+    p_rt.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
     p_rt.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup impedance preset")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
     p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
     p_rt.add_argument("--json", action="store_true")
 
-    p_auto = sub.add_parser("auto-layout", help="One-click autonomous PCB compiler (SI Profile -> Pin-Rotation SA Place -> Steiner/Freerouting Route -> Pour -> Silk -> 10-Gate + DRC)")
+    p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Rule Route -> Silk -> Final Pour/DRC; NO EasyEDA native auto-place/auto-route)")
     p_auto.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_auto.add_argument("--out", default=None, help="Optional output path (leave empty to compile .eprj3 in place)")
     p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), help="JLCPCB stackup code (defaults to the board plan or JLC04161H-7628)")
     p_auto.add_argument("--board-plan", type=Path, help="Apply a source-backed board plan to a clean .eprj3 seed in a new --out folder")
     p_auto.add_argument("--native-verify", action="store_true", help="Verify the board-plan output in a headless EasyEDA client and export Gerber")
-    p_auto.add_argument("--engine", choices=["builtin", "freerouting", "client", "hybrid"], default="builtin")
+    p_auto.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
     p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
     p_auto.add_argument("--seed", type=int, default=42)
     p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
@@ -437,7 +438,11 @@ def main(argv: list[str] | None = None) -> int:
     p_mcpi.add_argument("--dry-run", action="store_true", help="Preview config changes without writing to disk")
     p_mcpi.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (49 tools)")
+    p_rm = sub.add_parser("roadmap", help="Print the canonical 6-phase AI Agent path map (Schematic -> Rule Layout -> Rule Route -> Silkscreen -> Final Layout Polish/Pour/Signoff), rule mode, and module map")
+    p_rm.add_argument("--no-kb", action="store_true", help="Force project-only mode (simulate environment with no external knowledge base)")
+    p_rm.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (50 tools)")
 
     args = parser.parse_args(argv)
 
@@ -936,6 +941,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(mi_res, ensure_ascii=False, indent=2))
         return 0 if mi_res.get("ok") else 1
+
+    if args.cmd == "roadmap":
+        rm_res = build_agent_roadmap(has_knowledge_base=(False if args.no_kb else None))
+        print(json.dumps(rm_res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.cmd == "mcp":
         return run_mcp_stdio()

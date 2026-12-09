@@ -1,19 +1,55 @@
 # Agent Instructions (`agent-eda-flow`)
 
-`agent-eda-flow` is an AI-native EasyEDA Pro (嘉立创 EDA 专业版) schematic design, EMC circuit-block instantiation, electrical truth-auditing, and 4-layer PCB / firmware handoff workflow engine.
+> **READ THIS FIRST.** Whether you are **designing a circuit board** with `agent-eda-flow` or **modifying the codebase**, follow the single canonical path and hard policies below. Full diagrams & schemas live in [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md).
 
-## Before Editing Any Live EasyEDA Project
+## 1. Hard Architecture Policies (Never Violate)
 
-1. Read `README.md`, `skills/agent-eda-flow/SKILL.md`, and `docs/architecture-and-workflow.md`.
-2. Initialize an external task workspace via `uv run agent-eda init --board <slug> --project-uuid <uuid>` and complete the Phase-0 5-table hardware design specification (`design-spec.md`) **before** placing or wiring components (`uv run agent-eda spec-check <spec>`).
-3. Export a recoverable `.epro2` snapshot before mutating any live schematic or PCB document.
-4. Prefer the 13 verified industrial & IoT circuit blocks (`uv run agent-eda blocks list`) over ad-hoc component selection.
+1. **⛔ STRICTLY FORBIDDEN: EasyEDA Pro Built-In Auto-Place & Auto-Route**  
+   - **NEVER** call EasyEDA Pro's native auto-router (`pcb_Document.autoRouting`, `--engine client`) or native auto-placer. Code guards in `eda_client_bridge.py` and `pcb_router.py` block them at runtime.
+   - All circuit topology, PCB zoning (`board-plan.json`), placement (`pcb-place` / macros), routing (`pcb-route --engine builtin|freerouting|hybrid`), silkscreen (`pcb-silk`), and final layout refinement MUST be driven by the **AI Agent** using rules and deterministic engines.
+   - Use the EasyEDA Desktop Client (`V4.1.94+`) **ONLY** for `SYS_LIB` part/pin introspection, live hydration (`lcsc-pins`), schematic/PCB native DRC (`client-verify`), screenshots, and official Gerber/BOM/CPL export.
+2. **Knowledge Base vs. Project-Only Dual Mode**  
+   - **If you have a Knowledge Base / Skills mounted** (e.g., Obsidian `04-系统知识/` / `10-Skill仓库/` or embedded `skills/agent-eda-flow/`): read `SKILL.md` + `references/sch-00..07` + `references/pcb-01..06` first and design according to those rules.
+   - **If you have NO external Knowledge Base**: rely 100% on this repository's rules (`AGENTS.md`, `docs/AGENT_PATH_MAP.md`, `skills/agent-eda-flow/references/pcb-design-workflow.md`, `design-spec.md`, `board-plan.json`), live LCSC pin introspection (`eda_parts_search` / `eda_lcsc_pins`), and MCP gate errors/candidates (`eda_pinmux_check`, `eda_sch_audit`, `eda_tapeout_signoff`).
+   - Run `uv run agent-eda roadmap` (or call MCP `eda_get_roadmap`) at session start to inspect your exact phase plan and rule mode.
+3. **Clean-Room Hygiene**  
+   - Never commit `.epro2` binaries, temporary `.easyeda/` caches, API keys/credentials, or private employer board files.
 
-## Execution & Gate Rules
+---
 
-- **PCB design and verification**: For new PCB layout, routing, or manufacturing-rule decisions, read [the board design workflow](skills/agent-eda-flow/references/pcb-design-workflow.md). Use a board plan to record the constraints and their sources before routing a clean seed.
-- **CLI & Official API First**: Prefer `agent-eda` CLI / MCP tools (`agent-eda mcp`), typed `easyeda` CLI commands, and the guarded Official Run API Gateway helpers in `legacy_bridge/`.
-- **Single-Writer Serialization**: Never run concurrent canvas mutations against the same EasyEDA project/document window; always pass explicit `--project <UUID> --doc <SHEET_UUID>`.
-- **Netlist Truth Over Visual DRC**: EasyEDA's native `DRC = 0` does not catch surge breakdown ordering (`40V SS34` vs `53.3V SMBJ33CA`), internal LDO shorting (`VCAP`, `VDDCR`, `PN532 DVDD`), floating OpAmp channels, or stealth differential shorts. Always run `uv run agent-eda audit --enet <file.enet> --spec <design-spec.md>` and require `passed == true`.
-- **Zero-Typo Downstream Handoff**: Generate `hardware_spec.json` (compatible with [`agent-mcu-flow`](https://github.com/linxi27667/agent-mcu-flow)), `board_pins.h` (C11 header), and `pcb_constraints.json` via `uv run agent-eda handoff`.
-- **Clean-Room Hygiene**: Never commit `.epro2` binaries, temporary `.easyeda/` cache directories, credentials, or private board files into this repository.
+## 2. Canonical 6-Phase Hardware Path Map
+
+```mermaid
+flowchart LR
+    P0[Phase 0: Rules & LCSC Pins<br/>roadmap / init / lcsc-pins / impedance]
+    --> P1[Phase 1: Schematic First 先画原理图<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-panel/audit -> sch-drc]
+    --> P2[Phase 2: Rule Layout 再根据规则布局<br/>plan-init -> pin-swap -> board-plan -> pcb-place -> crystal-macro/clone -> keepout-gen]
+    --> P3[Phase 3: Rule Route 再根据规则布线<br/>route-plan -> pcb-route builtin / freerouting / hybrid]
+    --> P4[Phase 4: Silkscreen 再摆放丝印<br/>pcb-silk on-body-tight / smt-outside]
+    --> P5[Phase 5: Final Layout Polish & Sign-Off 最后再Layout终调/铺铜/签核<br/>review/lens/signoff -> micro-adjust & re-silk -> pcb-pour -> ground-stitch -> pcb-drc -> tapeout-signoff -> handoff]
+```
+
+*Detailed Mermaid diagram & step-by-step payloads: [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md).*
+
+---
+
+## 3. Where Code Lives (For Agents Coding in This Repo)
+
+| Phase / Layer | Modules in `src/agent_eda_flow/` | Primary Tests |
+| :--- | :--- | :--- |
+| **CLI & MCP Entry** | `cli.py` (`47` cmds), `mcp_server.py` (`50` tools), `mcp_installer.py` | `tests/test_agent_eda_flow.py` |
+| **Phase 0 · Prep & Catalog** | `workflow_compiler.py` (`roadmap`), `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` | `tests/test_v110_agent_native_workflow.py` |
+| **Phase 1 · Schematic** | `sch_builder.py`, `sch_engine.py`, `blocks.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `live_sch_sdk.py`, `lib_builder.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
+| **Phase 2 · Rule Layout** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `workflow_compiler.py` | `tests/test_board_plan.py`, `tests/test_pin_swap.py`, `tests/test_v090_workflow_compiler.py` |
+| **Phase 3 · Rule Routing** | `pcb_router.py`, `specctra_dsn.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
+| **Phase 4 · Silkscreen** | `pcb_placer.py` (`solve_pcb_silkscreen`), `signoff_engine.py` (`audit_silkscreen_quality`) | `tests/test_silkscreen_v3.py` |
+| **Phase 5 · Final Polish & Sign-Off** | `auto_layout.py`, `review_runner.py`, `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `native_board.py`, `lens.py`, `ibom.py`, `diff_engine.py`, `handoff.py` | `tests/test_v080_flagship_upgrades.py`, `tests/test_competition_cases.py`, `tests/test_signoff_engine.py` |
+| **Core `.eprj3` I/O** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py` | All suites |
+
+## 4. Mandatory Verification After Any Edit
+
+```bash
+uv run ruff check src tests evals scripts
+uv run python evals/multi_model_bench.py --mode deterministic-mcp
+uv run pytest -v
+```

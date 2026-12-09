@@ -548,14 +548,10 @@ def run_client_verification(
 
 
 def run_client_autoroute(project_dir: Path, *, timeout_ms: int = 300_000) -> dict[str, Any]:
-    """Invoke EasyEDA Pro Desktop Client's native auto-router (`pcb_Document.autoRouting`) via `eda.js route`."""
-    pdir = project_dir.resolve()
-    res = run_eprj3_script("eda", ["route", "--dir", str(pdir), "--timeout", str(int(timeout_ms))])
-    payload = res.get("data") if isinstance(res.get("data"), dict) else {}
-    val = payload.get("value") if isinstance(payload.get("value"), dict) else {}
-    ok = bool(res["ok"] and payload.get("ok") and val.get("routed", False))
-    return {
-        "ok": ok,
-        "engine": "easyeda_pro_client_autorouter",
-        "details": val if val else (payload.get("error") or res.get("stderr") or res.get("stdout")),
-    }
+    """Forbidden stub: EasyEDA Pro native client auto-routing (`pcb_Document.autoRouting`) and auto-placement are disabled."""
+    raise RuntimeError(
+        "Forbidden by project architecture policy: EasyEDA Pro built-in auto-routing (`pcb_Document.autoRouting`) "
+        "and native auto-placement are disabled. Schematic, layout placement (`board-plan.json` / `pcb-place`), "
+        "routing (`builtin` / `freerouting` / `hybrid`), silkscreen, and final layout refinement MUST be driven "
+        "by the AI Agent using project rules and Knowledge Base manuals."
+    )

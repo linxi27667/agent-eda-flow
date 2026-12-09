@@ -3,11 +3,11 @@
   "model": "deterministic-stdio-v1.2.0",
   "protocol": "mcp-jsonrpc-stdio",
   "repo_version": "1.2.0",
-  "git_commit": "c097669",
+  "git_commit": "535f7b8",
   "benchmark_version": "1.2.0",
-  "timestamp_utc": "2026-12-09T04:45:10+00:00",
+  "timestamp_utc": "2026-12-09T04:55:43+00:00",
   "run_command": "uv run python evals/multi_model_bench.py --mode deterministic-mcp",
-  "tools_exposed": 49,
+  "tools_exposed": 50,
   "passed": true,
   "tasks": [
     {

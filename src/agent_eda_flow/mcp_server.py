@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.2.0 (49 Agent-native tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.2.0 (50 Agent-native tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -58,6 +58,7 @@ from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_gen import generate_spice_deck
 from .tapeout_signoff import run_tapeout_mutation_benchmark, run_tapeout_signoff_file
 from .workflow_compiler import (
+    build_agent_roadmap,
     build_staged_coroute_plan,
     clone_channel_array_file,
     compile_board_architecture,
@@ -65,6 +66,16 @@ from .workflow_compiler import (
 )
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "eda_get_roadmap",
+        "description": "FIRST CALL FOR ANY AGENT: Returns the canonical 6-phase PCB path (Schematic -> Rule Layout -> Rule Route -> Silkscreen -> Final Layout Polish/Pour/Signoff), rule-source mode (KB vs project-only), codebase module map, and enforces the strict ban on EasyEDA native auto-layout/auto-routing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "has_knowledge_base": {"type": "boolean"},
+            },
+        },
+    },
     {
         "name": "eda_detect_env",
         "description": "Detect EasyEDA Pro Desktop CLI (lceda-pro/easyeda-pro), Freerouting/Fastroute, vendored eprj3 v2.2.11, and external workspace root.",
@@ -151,13 +162,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_route",
-        "description": "Auto-route PCB signals on outer layers via built-in 45-deg Steiner A* (+ 135-deg diff length tuning) or headless Freerouting + post-route Dog-Bone fanout & POURs.",
+        "description": "Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning) or headless Freerouting (EasyEDA native client autorouter is FORBIDDEN).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting", "client", "hybrid"]},
+                "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
                 "stackup_code": {"type": "string"},
                 "grid_mil": {"type": "number"},
                 "with_fanout_and_pour": {"type": "boolean"},
@@ -167,14 +178,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_auto_layout",
-        "description": "Place, route and audit a PCB. Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
+        "description": "Rule-driven end-to-end PCB pipeline (NO EasyEDA native auto-place/auto-route). Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting", "client", "hybrid"]},
+                "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
                 "grid_mil": {"type": "number"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
@@ -735,6 +746,10 @@ def _load_any_netlist(path_str: str) -> dict[str, Any]:
 
 
 def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
+    if name == "eda_get_roadmap":
+        return build_agent_roadmap(
+            has_knowledge_base=args.get("has_knowledge_base") if "has_knowledge_base" in args else None,
+        )
     if name == "eda_detect_env":
         return serialize_host_env(detect_host_env(), get_vendor_eprj3_root(), get_vendor_format_root())
     if name == "eda_init_workspace":

@@ -2300,19 +2300,11 @@ def run_pcb_route_file(
     is_4layer = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
 
     if engine == "client":
-        import shutil
-
-        from .eda_client_bridge import run_client_autoroute
-
-        target_dir = out_path.resolve() if out_path else project_path.resolve()
-        if target_dir != project_path.resolve():
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            shutil.copytree(project_path.resolve(), target_dir)
-        c_res = run_client_autoroute(target_dir)
-        if with_fanout_and_pour and c_res["ok"]:
-            run_pcb_pour_file(target_dir)
-        return {**c_res, "written_path": str(target_dir)}
+        raise ValueError(
+            "Forbidden: EasyEDA Pro native auto-routing (`--engine client`) is disabled by architecture policy. "
+            "All routing MUST be performed by the AI Agent using project rules and Knowledge Base manuals via "
+            "`--engine builtin`, `freerouting`, or `hybrid` (`freerouting -> builtin`)."
+        )
 
     if engine == "hybrid":
         from .env_paths import detect_external_autorouters
@@ -2453,22 +2445,9 @@ def run_pcb_route_file(
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
 
-    # True 3-Tier `hybrid` Cascade: if builtin still left any unrouted holdouts AND EasyEDA Pro Desktop Client is live, finish via native client autorouter!
     used_engine = r_res["engine"]
-    client_cascade_res: dict[str, Any] | None = None
-    if engine == "hybrid" and r_res["unrouted"]:
-        from .eda_client_bridge import client_doctor, run_client_autoroute
-
-        if client_doctor().get("ok"):
-            c_try = run_client_autoroute(written)
-            client_cascade_res = c_try
-            if c_try.get("ok"):
-                if with_fanout_and_pour:
-                    run_pcb_pour_file(written)
-                used_engine = "hybrid_builtin_plus_easyeda_client_autorouter"
-
     out_payload: dict[str, Any] = {
-        "ok": r_res["ok"] or bool(client_cascade_res and client_cascade_res.get("ok")),
+        "ok": r_res["ok"],
         "engine": used_engine,
         "stackup": r_res["stackup"],
         "written_path": str(written),
@@ -2484,8 +2463,6 @@ def run_pcb_route_file(
         "diff_pairs_tuned": r_res["diff_pairs_tuned"],
         "post_route_fanout_and_pours": pour_stats,
     }
-    if client_cascade_res is not None:
-        out_payload["client_cascade"] = client_cascade_res
     return out_payload
 
 

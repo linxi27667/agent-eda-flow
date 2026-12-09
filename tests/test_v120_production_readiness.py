@@ -215,3 +215,31 @@ def test_v120_subcircuit_macros_and_full_4source_fab_signoff_on_industrial_board
     assert ts["verdict"] == "PASS"
     assert ts["completeness"] == "full"
     assert ts["findings"] == []
+
+
+def test_v120_agent_roadmap_order_kb_fallback_and_client_autorouter_forbidden():
+    """Verify canonical 6-phase order, KB vs project-only fallback, and hard ban on EasyEDA native autoplace/autoroute."""
+    from agent_eda_flow.eda_client_bridge import run_client_autoroute
+
+    rm_kb = dispatch_tool("eda_get_roadmap", {"has_knowledge_base": True})
+    assert rm_kb["forbid_easyeda_native_autoplace"] is True
+    assert rm_kb["forbid_easyeda_native_autoroute"] is True
+    assert rm_kb["rule_source"]["mode"] == "knowledge_base_plus_project_rules"
+    assert [p["id"] for p in rm_kb["phases"]] == [
+        "PHASE_0_RULES_AND_LCSC_PREP",
+        "PHASE_1_SCHEMATIC_FIRST",
+        "PHASE_2_RULE_LAYOUT",
+        "PHASE_3_RULE_ROUTING",
+        "PHASE_4_SILKSCREEN",
+        "PHASE_5_FINAL_LAYOUT_POUR_AND_SIGNOFF",
+    ]
+    assert "Phase 0 (Env/Rules/Catalog)" in rm_kb["codebase_architecture"]
+
+    rm_proj = dispatch_tool("eda_get_roadmap", {"has_knowledge_base": False})
+    assert rm_proj["rule_source"]["mode"] == "project_rules_only"
+    assert "AGENTS.md" in rm_proj["rule_source"]["primary_docs"]
+
+    with pytest.raises(ValueError, match="disabled by architecture policy"):
+        run_pcb_route_file(CASE1_BOARD, engine="client")
+    with pytest.raises(RuntimeError, match="disabled"):
+        run_client_autoroute(CASE1_BOARD)
