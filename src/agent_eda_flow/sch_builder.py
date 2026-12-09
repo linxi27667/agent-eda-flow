@@ -24,6 +24,7 @@ import copy
 import json
 import math
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -746,6 +747,12 @@ def build_schematic_from_spec(
     build_json_tmp = board_dir.parent / f"_{board_dir.name}_design_build.json"
     build_json_tmp.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
+        if any(board_dir.glob("*.eprj3")):
+            for owned_dir in ("sch", "pcb", "panel", ".tmp"):
+                shutil.rmtree(board_dir / owned_dir, ignore_errors=True)
+            for idx_file in board_dir.glob("*.eprj3"):
+                idx_file.unlink(missing_ok=True)
+            (board_dir / ".easyeda-pro-client.json").unlink(missing_ok=True)
         build_flags = ["--design", str(build_json_tmp), "--dir", str(board_dir), "--force", "--allow-intent", "--allow-lint", "--allow-drc"]
         if use_client_lib:
             build_flags.append("--allow-sch-drc")
@@ -754,7 +761,9 @@ def build_schematic_from_spec(
         build_json_tmp.unlink(missing_ok=True)
 
     if not build_res["ok"]:
-        raise RuntimeError(f"eprj3 build failed:\nSTDOUT: {build_res['stdout']}\nSTDERR: {build_res['stderr']}")
+        out_tail = (build_res["stdout"] or "")[-1800:]
+        err_tail = (build_res["stderr"] or "")[-1200:]
+        raise RuntimeError(f"eprj3 build failed:\nSTDERR: {err_tail}\nSTDOUT_TAIL: {out_tail}")
 
     _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
     panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=True)
@@ -775,6 +784,7 @@ def build_schematic_from_spec(
     canonical_spec = {
         "schema": "agent-eda-flow/sch-spec/v1",
         "board_name": board_name,
+        "use_client_lib": bool(use_client_lib),
         "board": {"width_mil": board_w, "height_mil": board_h, "layers": layers, "stackup": str(board_cfg.get("stackup") or "JLC04161H-7628")},
         "sheets": sheet_names,
         "blocks": norm_blocks,
@@ -889,11 +899,97 @@ def build_schematic_from_spec(
     }
 
 
+def _normalize_rewire_pins(raw: Any) -> dict[str, dict[str, str]]:
+    """Accept canonical `{des: {pin: net}}` plus common Agent variants (list, dict-of-lists, dotted `U3.89` keys)."""
+    if not raw:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError(f"rewire_pins list items must be objects; got {type(item).__name__}")
+            des = str(item.get("part_id") or item.get("designator") or item.get("ref") or item.get("id") or "").strip()
+            pno = str(item.get("pin") or item.get("pin_number") or item.get("pinNumber") or "").strip()
+            net = str(item.get("net") or item.get("signal") or "NC").strip() or "NC"
+            if not des or not pno:
+                raise ValueError(f"rewire_pins list item requires designator/part_id and pin: {item}")
+            out.setdefault(des, {})[pno] = net
+        return out
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key_s = str(k).strip()
+            if isinstance(v, dict):
+                tgt = out.setdefault(key_s, {})
+                for pno, net in v.items():
+                    tgt[str(pno).strip()] = str(net).strip() if net else "NC"
+            elif isinstance(v, list):
+                tgt = out.setdefault(key_s, {})
+                for item in v:
+                    if not isinstance(item, dict):
+                        raise ValueError(f"rewire_pins['{key_s}'] list items must be objects")
+                    pno = str(item.get("pin") or item.get("pin_number") or item.get("pinNumber") or "").strip()
+                    net = str(item.get("net") or item.get("signal") or "NC").strip() or "NC"
+                    if not pno:
+                        raise ValueError(f"rewire_pins['{key_s}'] item requires pin: {item}")
+                    tgt[pno] = net
+            elif "." in key_s and (isinstance(v, str) or v is None):
+                des, pno = key_s.split(".", 1)
+                out.setdefault(des.strip(), {})[pno.strip()] = str(v).strip() if v else "NC"
+            else:
+                raise ValueError(
+                    "rewire_pins must map designator to {pin: net}, e.g. {'U3': {'89': 'NC', '46': 'MCU_SPI2_SCK'}}"
+                )
+        return out
+    raise ValueError("rewire_pins must be an object `{designator: {pin: net}}` or list of `{part_id, pin, net}`")
+
+
+def _normalize_rename_nets(raw: Any) -> dict[str, str]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    if isinstance(raw, list):
+        out: dict[str, str] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                old = str(item.get("from") or item.get("old") or item.get("src") or "").strip()
+                new = str(item.get("to") or item.get("new") or item.get("dst") or "").strip()
+                if old and new:
+                    out[old] = new
+        return out
+    raise ValueError("rename_nets must be an object `{old_net: new_net}`")
+
+
 def _reconstruct_spec_from_eprj3(project_dir: Path) -> dict[str, Any]:
     """Reconstruct a canonical `agent-eda-flow/sch-spec/v1` dict from an existing `.eprj3` folder."""
     spec_file = project_dir / SPEC_FILENAME
     if spec_file.is_file():
         return json.loads(spec_file.read_text(encoding="utf-8"))
+
+    docs = load_project_docs(project_dir)
+    sch_pages = [d for d in docs if d.doc_type == "SCH_PAGE"]
+    sch_pages.sort(
+        key=lambda d: (
+            float((d.records.get("META") or (0, "", {}))[2].get("zIndex") or 0.0),
+            str((d.records.get("META") or (0, "", {}))[2].get("title") or d.uuid),
+        )
+    )
+    sheet_names: list[str] = []
+    sheet_by_des: dict[str, int] = {}
+    for s_idx, page in enumerate(sch_pages, 1):
+        meta_body = (page.records.get("META") or (0, "", {}))[2]
+        stitle = str(meta_body.get("title") or f"Sheet{s_idx}").strip() or f"Sheet{s_idx}"
+        sheet_names.append(stitle)
+        comp_ids = {rid for rid, (_ln, rt, _b) in page.records.items() if rt == "COMPONENT"}
+        desig_by_cid = {
+            str(b.get("parentId") or ""): str(b.get("value") or "").strip()
+            for _rid, (_ln, rt, b) in page.records.items()
+            if rt == "ATTR" and b.get("key") == "Designator"
+        }
+        for cid in comp_ids:
+            des = desig_by_cid.get(cid, "")
+            if des and des not in sheet_by_des:
+                sheet_by_des[des] = s_idx
 
     enet = extract_enet_from_project(project_dir)
     _, board_wh = _extract_existing_pcb_placements(project_dir)
@@ -917,8 +1013,8 @@ def _reconstruct_spec_from_eprj3(project_dir: Path) -> dict[str, Any]:
                 "value": str(props.get("Value") or ""),
                 "footprint": str(props.get("FootprintName") or ""),
                 "dnp": str(props.get("Add into BOM") or "yes").strip().lower() != "yes",
-                "sheet": 1,
-                "block": "Existing_Circuit",
+                "sheet": sheet_by_des.get(des, 1),
+                "block": f"Sheet_{sheet_by_des.get(des, 1)}" if sheet_names else "Existing_Circuit",
                 "pins": pins_dict,
                 "pin_defs": pin_defs,
             }
@@ -932,7 +1028,7 @@ def _reconstruct_spec_from_eprj3(project_dir: Path) -> dict[str, Any]:
             "layers": 4,
             "stackup": "JLC04161H-7628",
         },
-        "sheets": ["01_主原理图"],
+        "sheets": sheet_names or ["01_主原理图"],
         "parts": parts_out,
     }
 
@@ -942,7 +1038,7 @@ def patch_schematic_project(
     patch: dict[str, Any],
     *,
     out_dir: Path | None = None,
-    use_client_lib: bool = False,
+    use_client_lib: bool | None = None,
     eco_md_out: Path | None = None,
     diff_svg_out: Path | None = None,
 ) -> dict[str, Any]:
@@ -951,6 +1047,9 @@ def patch_schematic_project(
     target_dir = out_dir.resolve() if out_dir is not None else src_dir
 
     base_spec = copy.deepcopy(_reconstruct_spec_from_eprj3(src_dir))
+    effective_use_client_lib = (
+        bool(use_client_lib) if use_client_lib is not None else bool(base_spec.get("use_client_lib", False))
+    )
     existing_placements, existing_wh = _extract_existing_pcb_placements(src_dir)
     if existing_wh and "board" in base_spec:
         base_spec["board"].setdefault("width_mil", int(existing_wh[0]))
@@ -974,10 +1073,10 @@ def patch_schematic_project(
     parts_by_id = {p["id"]: p for p in base_spec.get("parts", [])}
 
     # 2. Rewire specific pins (`{"U1": {"9": "NC", "70": "MCU_USB_DM", "71": "MCU_USB_DP"}}`)
-    for ref_id, pin_updates in (patch.get("rewire_pins") or {}).items():
+    for ref_id, pin_updates in _normalize_rewire_pins(patch.get("rewire_pins")).items():
         if ref_id not in parts_by_id:
             raise KeyError(f"rewire_pins target designator '{ref_id}' does not exist in project")
-        for pno, new_net in (pin_updates or {}).items():
+        for pno, new_net in pin_updates.items():
             parts_by_id[ref_id]["pins"][str(pno)] = str(new_net) if new_net else "NC"
 
     # 3. Update component properties (`value`, `lcsc`, `mpn`, `footprint`, `dnp`, `pins`)
@@ -993,7 +1092,7 @@ def patch_schematic_project(
                 tgt["pins"][str(pno)] = str(new_net) if new_net else "NC"
 
     # 4. Rename nets globally
-    net_renames: dict[str, str] = {str(k): str(v) for k, v in (patch.get("rename_nets") or {}).items()}
+    net_renames: dict[str, str] = _normalize_rename_nets(patch.get("rename_nets"))
     if net_renames:
         for p in base_spec.get("parts", []):
             for pno, cur_net in list(p["pins"].items()):
@@ -1012,12 +1111,11 @@ def patch_schematic_project(
         build_out = build_schematic_from_spec(
             base_spec,
             target_dir,
-            use_client_lib=use_client_lib,
+            use_client_lib=effective_use_client_lib,
             preserve_pcb_placements=existing_placements,
         )
         diff_res = diff_projects(src_dir, target_dir, svg_out=diff_svg_out, eco_md_out=eco_md_out)
     else:
-        import shutil
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp_old:
@@ -1026,7 +1124,7 @@ def patch_schematic_project(
             build_out = build_schematic_from_spec(
                 base_spec,
                 target_dir,
-                use_client_lib=use_client_lib,
+                use_client_lib=effective_use_client_lib,
                 preserve_pcb_placements=existing_placements,
             )
             diff_res = diff_projects(snap_old, target_dir, svg_out=diff_svg_out, eco_md_out=eco_md_out)

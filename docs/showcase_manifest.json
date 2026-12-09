@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "generator": "agent-eda-flow v1.8.0",
+  "generator": "agent-eda-flow v1.9.0",
   "title": "OpenPLC-H750",
   "mcu": "STM32H750VBT6",
   "layers": 4,
@@ -108,5 +108,5 @@
     }
   ],
   "eval_rows": 9,
-  "index_bytes": 421313
+  "index_bytes": 421310
 }

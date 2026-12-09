@@ -8,7 +8,7 @@
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
 [![MCP Server](https://img.shields.io/badge/MCP-53_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
-**Agent-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first Hardware Engineering & Verification MCP Platform (`v1.8.0` · 50 CLI / 53 MCP): Anti-AI-Slop Swiss Technical Monograph Showcase Generator (`agent-eda showcase` / `eda_generate_showcase` emitting interactive 4-layer SVG PCB, offline `ibom.html`, `C11 board_pins.h`, and `Gerber.zip/BOM/CPL` ledger validated by `check-ui-slop.cjs --offline-strict`) + Native Client Zero-DRC Closed Loop (`PIN2PAD=0`, `pcb-drc` `0` violations, `4-source Gerber LVS PASS`) + Workspace Project Publishing (`client-project` / `client-open`) & Artifact Provenance (`agent_build_manifest.json`)**.
+**Agent-native EasyEDA Pro (嘉立创 EDA 专业版) `.eprj3`-first Hardware Engineering & Verification MCP Platform (`v1.9.0` · 50 CLI / 53 MCP): Hardened through real external-model stress tests (0-error built-in MCU PinMux blocks, Windows Unicode path safe overwrite & multi-sheet schema-tolerant ECO patch, footprint-embedded thermal-via `footprint_vias` parsing & deduplication/obstacle avoidance, anonymous EP sub-pad netcheck, board-plan DRC/rescue propagation, zero-overlap 2D legalizer, and OpenAI SSE streaming — `deepseek-v4.1-flash` scored `6/6 PASS` on `evals/tasks.json` and completed `DS_V41_MiniPLC_v190_ZeroDRC` autonomously in `25` turns with native EasyEDA Pro `V4.1.126` `pcb-drc` `0` violations, `tapeout-signoff PASS`, and workspace publish) + Anti-AI-Slop Swiss Technical Monograph Showcase Generator (`agent-eda showcase` / `eda_generate_showcase`) + Native Client Zero-DRC Closed Loop (`PIN2PAD=0`, `pcb-drc` `0` violations, `4-source Gerber LVS PASS`) & Workspace Project Publishing (`client-project` / `client-open`)**.
 
 **100% offline-ready & dual-mode**: works with an external Knowledge Base / Skills or standalone purely from this repository's [Agent Path Map](docs/AGENT_PATH_MAP.md), [`AGENTS.md`](AGENTS.md), and [`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md). Reads and writes V4 `.eprj3` folders and `.epro2` archives directly in `<0.5s`, and integrates `Freerouting 2.5.0`, `ngspice`, and `lceda-pro` Desktop CLI V4.1.94+ exclusively for headless DRC, PNG rendering, and Gerber/BOM/CPL export (native client auto-place/auto-route is strictly forbidden).
 
@@ -45,7 +45,7 @@ flowchart TD
 
 ---
 
-## Core Capabilities (`v1.7.0` · 49 CLI Subcommands · 52 MCP Tools)
+## Core Capabilities (`v1.9.0` · 50 CLI Subcommands · 53 MCP Tools)
 
 | Engine / CLI | What It Solves (Phase 0 -> 1 -> 2 -> 3 -> 4 -> 5 End-to-End Closed Loop) |
 | :--- | :--- |
@@ -78,7 +78,7 @@ uv run agent-eda pcb-place  --path ./my_board --plan ./board-plan.json
 uv run agent-eda pcb-route  --path ./my_board --engine builtin --stackup JLC04161H-7628
 uv run agent-eda pcb-silk   --path ./my_board --style on-body-tight
 
-# Phase 5: Review, pour, native DRC/fab export, S2.5 4-source tapeout sign-off & 50-tool MCP server
+# Phase 5: Review, pour, native DRC/fab export, S2.5 4-source tapeout sign-off & 53-tool MCP server
 uv run agent-eda review          --path ./my_board --out-dir ./review_bundle
 uv run agent-eda client-verify   --path ./my_board --pcb-drc --export-fab ./fab
 uv run agent-eda tapeout-signoff --path ./my_board --fab-dir ./fab --require-full-fab
@@ -87,6 +87,6 @@ uv run agent-eda mcp
 
 ---
 
-## MCP Server (`agent-eda mcp`, 52 Tools)
+## MCP Server (`agent-eda mcp`, 53 Tools)
 
-Starts with `eda_get_roadmap` + `eda_detect_env`, covering all 6 phases across schematic synthesis (`eda_parts_search`, `eda_lcsc_pins`, `eda_sch_build`, `eda_sch_patch`, `eda_pinmux_check`), rule-driven placement/routing/silkscreen (`eda_plan_init`, `eda_pcb_place`, `eda_pcb_route`, `eda_pcb_silk_align`), and physical sign-off + workspace publishing (`eda_pcb_pour`, `eda_client_verify`, `eda_client_project`, `eda_client_open`, `eda_tapeout_signoff`, `eda_export_handoff`). See [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) for the complete module & 52-tool reference.
+Starts with `eda_get_roadmap` + `eda_detect_env`, covering all 6 phases across schematic synthesis (`eda_parts_search`, `eda_lcsc_pins`, `eda_sch_build`, `eda_sch_patch`, `eda_pinmux_check`), rule-driven placement/routing/silkscreen (`eda_plan_init`, `eda_pcb_place`, `eda_pcb_route`, `eda_pcb_silk_align`), and physical sign-off + workspace publishing (`eda_pcb_pour`, `eda_client_verify`, `eda_client_project`, `eda_client_open`, `eda_tapeout_signoff`, `eda_export_handoff`). See [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) for the complete module & 53-tool reference.

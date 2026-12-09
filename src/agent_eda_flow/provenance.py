@@ -105,6 +105,11 @@ def record_build_provenance(
     `generator` version so re-running PCB steps on a stale v1.1 project can never mask its age.
     """
     p = Path(project_path)
+    if p.is_file():
+        for anc in (p.parent, p.parent.parent):
+            if anc.is_dir() and _find_eprj3_index(anc) is not None:
+                p = anc
+                break
     if not p.is_dir():
         return {}
 

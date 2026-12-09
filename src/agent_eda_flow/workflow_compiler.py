@@ -447,6 +447,44 @@ def compile_board_architecture(
     ]
     mcu_ref = mcu_candidates[0] if mcu_candidates else "U1"
 
+    anchor_candidates = [
+        r
+        for r in on_board_refs
+        if r.upper().startswith(("CN", "J", "TP1", "TP2", "TP3", "TP4", "MARK", "RLY"))
+        and int(round(pcb.components[r].angle)) % 90 == 0
+        and bx1 < pcb.components[r].x < bx2
+        and by1 < pcb.components[r].y < by2
+    ]
+
+    # Do not freeze synthetic unplaced-grid connectors as locked anchors when they overlap
+    # each other or cluster inside the board interior instead of along board edges.
+    def _anchor_pair_overlaps(ra: str, rb: str, margin: float = 5.0) -> bool:
+        ba = pcb.components[ra].bbox
+        bb = pcb.components[rb].bbox
+        ox = min(ba[2] + margin, bb[2] + margin) - max(ba[0] - margin, bb[0] - margin)
+        oy = min(ba[3] + margin, bb[3] + margin) - max(ba[1] - margin, bb[1] - margin)
+        return ox > 0.0 and oy > 0.0
+
+    has_overlapping_anchors = any(
+        _anchor_pair_overlaps(anchor_candidates[i], anchor_candidates[j])
+        for i in range(len(anchor_candidates))
+        for j in range(i + 1, len(anchor_candidates))
+    )
+    interior_anchor_count = sum(
+        1
+        for r in anchor_candidates
+        if min(
+            pcb.components[r].x - bx1,
+            bx2 - pcb.components[r].x,
+            pcb.components[r].y - by1,
+            by2 - pcb.components[r].y,
+        )
+        > 350.0
+    )
+    keep_starter_anchors = bool(anchor_candidates) and (not has_overlapping_anchors) and not (
+        len(anchor_candidates) >= 2 and interior_anchor_count >= len(anchor_candidates) / 2.0
+    )
+
     starter_board_plan = {
         "schema": "agent-eda-flow/board-plan/v1",
         "stackup": stackup_code,
@@ -463,14 +501,19 @@ def compile_board_architecture(
                 "basis": "JLCPCB 4-layer free standard capability (>=12/24 mil vias, >=6/6 mil trace/space)",
             },
         },
-        "anchors": [
-            {"ref": r, "x": round(pcb.components[r].x, 2), "y": round(pcb.components[r].y, 2), "angle": int(round(pcb.components[r].angle)) % 360}
-            for r in on_board_refs
-            if r.upper().startswith(("CN", "J", "TP1", "TP2", "TP3", "TP4", "MARK", "RLY"))
-            and int(round(pcb.components[r].angle)) % 90 == 0
-            and bx1 < pcb.components[r].x < bx2
-            and by1 < pcb.components[r].y < by2
-        ],
+        "anchors": (
+            [
+                {
+                    "ref": r,
+                    "x": round(pcb.components[r].x, 2),
+                    "y": round(pcb.components[r].y, 2),
+                    "angle": int(round(pcb.components[r].angle)) % 360,
+                }
+                for r in anchor_candidates
+            ]
+            if keep_starter_anchors
+            else []
+        ),
         "proximity": [],
         "nets": [],
     }
@@ -904,6 +947,19 @@ def evaluate_workflow_gates(
     )
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
     pcb_rep = audit_pcb_file(project_path, pcb_title=pcb_title)
+    pinmux_err_count = 0
+    pinmux_summary_msg = ""
+    if project_path.is_dir() and any(project_path.glob("*.eprj3")):
+        try:
+            from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
+
+            pm_res = validate_mcu_and_board_pinmux(extract_enet_from_project(project_path))
+            pinmux_err_count = int(pm_res.get("error_count") or 0)
+            if pinmux_err_count > 0:
+                first_err = (pm_res.get("errors") or [{}])[0]
+                pinmux_summary_msg = f"; PinMux FAIL ({pinmux_err_count} error(s): {first_err.get('item', '')})"
+        except Exception:
+            pinmux_err_count = 0
     bx1, by1, bx2, by2 = pcb.board_bbox
 
     total_comps = len(pcb.components)
@@ -946,14 +1002,18 @@ def evaluate_workflow_gates(
         {
             "phase": "Phase 1 · Schematic First (先画原理图)",
             "stage": "S1_SCHEMATIC_NETLIST_AND_LAYOUT_PANELS",
-            "passed": total_comps > 0 and any(p.net for c in pcb.components.values() for p in c.pads),
+            "passed": total_comps > 0 and any(p.net for c in pcb.components.values() for p in c.pads) and pinmux_err_count == 0,
             "detail": (
-                f"{len(sch_sheets)} sch sheet(s) (off-sheet #D60000 panel={has_sch_panels}), {total_comps} PCB parts synced"
+                f"{len(sch_sheets)} sch sheet(s) (off-sheet #D60000 panel={has_sch_panels}), {total_comps} PCB parts synced{pinmux_summary_msg}"
             ),
             "next_cmd": (
-                f"uv run agent-eda sch-panel --path \"{project_path}\""
-                if (sch_sheets and not has_sch_panels)
-                else f"uv run agent-eda pinmux-check --project \"{project_path}\""
+                f"uv run agent-eda pinmux-check --project \"{project_path}\""
+                if pinmux_err_count > 0
+                else (
+                    f"uv run agent-eda sch-panel --path \"{project_path}\""
+                    if (sch_sheets and not has_sch_panels)
+                    else f"uv run agent-eda pinmux-check --project \"{project_path}\""
+                )
             ),
         },
         {
@@ -1038,6 +1098,9 @@ def evaluate_workflow_gates(
     if all_done:
         entry_mode = "completed_ready_for_tapeout"
         start_phase = 5
+    elif not s1_done and pinmux_err_count > 0:
+        entry_mode = "fix_schematic_before_pcb"
+        start_phase = 1
     elif not s1_done:
         entry_mode = "greenfield_from_zero"
         start_phase = 1

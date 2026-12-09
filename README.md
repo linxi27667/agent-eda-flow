@@ -11,7 +11,7 @@
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.8.0` · 50 CLI / 53 MCP）：去 AI 感瑞士工程风 GitHub Pages 展台生成器（`agent-eda showcase` / `eda_generate_showcase`，含 4 层交互式矢量 PCB + 真机高清图集灯箱 + 离线 `ibom.html` + `C11 board_pins.h` + 可打样 `Gerber.zip/BOM/CPL` 交付台账，配合 `check-ui-slop.cjs --offline-strict` 门禁）+ 嘉立创真机零 DRC 闭环与工作区工程发布（`PIN2PAD=0`、客户端 `pcb-drc`/`export-fab` 0 违规、`client-project`/`client-open`）+ 全栈真签核防假绿灯与 `agent_build_manifest.json` 产物溯源；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.9.0` · 50 CLI / 53 MCP）：经实机外部模型压测深度加固（内置 MCU 积木 PinMux 零错误、Windows 中文路径重建与多页自由格式 ECO 自愈、匿名/内嵌封装散热过孔 `footprint_vias` 解析与防撞去重、`board-plan` 规则穿透、`0` 重叠二维合法化与 `OpenAI SSE` 流式基准闭环 — `deepseek-v4.1-flash` 在 `evals/tasks.json` 拿满 `6/6 PASS`，并无人工干预 25 轮端到端完成 `DS_V41_MiniPLC_v190_ZeroDRC` 四层工业板设计、嘉立创 `V4.1.126` 原生 `pcb-drc` `0` 违规、`tapeout-signoff PASS` 与工作区发布），叠加去 AI 感瑞士工程风 GitHub Pages 展台生成器（`agent-eda showcase` / `eda_generate_showcase`）+ 嘉立创真机零 DRC 闭环与工作区工程发布（`PIN2PAD=0`、客户端 `pcb-drc`/`export-fab` 0 违规、`client-project`/`client-open`）+ 全栈真签核防假绿灯；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线。**
 
 - **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 16 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`），原生嘉立创专业版 CLI（`lceda-pro`）**仅用于** `SYS_LIB` 器件引脚内省、原件同步、高清截图、`sch-drc`/`pcb-drc` 与 Gerber 导出，绝不调用客户端自动布局/自动布线。
@@ -45,7 +45,7 @@ flowchart TD
 
 | 所属阶段 | 源码路径（`src/agent_eda_flow/`） | 负责什么 |
 | :--- | :--- | :--- |
-| **总入口与路线图** | `cli.py`（49 命令）、`mcp_server.py`（52 工具含 `eda_get_roadmap`、`eda_client_project`、`eda_client_open`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装、工作区建档发布与阶段导航 |
+| **总入口与路线图** | `cli.py`（50 命令）、`mcp_server.py`（53 工具含 `eda_get_roadmap`、`eda_client_project`、`eda_client_open`、`eda_generate_showcase`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装、工作区建档发布、静态展台生成与阶段导航 |
 | **Phase 0 · 查脚与叠层** | `env_paths.py`、`spec_gate.py`、`parts_catalog.py`、`eda_client_bridge.py`、`si_pi_engine.py` | 五表冻结、真引脚/自动补水（**禁用 client 自动布线**）、17 套叠层阻抗 |
 | **Phase 1 · 先画原理图** | `sch_builder.py`、`sch_engine.py`、`blocks.py`、`mcu_pinmux_validator.py`、`audit.py`、`physics_solver.py`、`spice_gen.py`、`live_sch_sdk.py`、`lib_builder.py` | 结构化多页画图、零漂移 ECO、24 积木、PinMux 自愈、$g_{m,\text{crit}}$/LDO 物理检查 |
 | **Phase 2 · 规则 Layout** | `board_plan.py`、`pin_swap.py`、`workflow_compiler.py`、`pcb_placer.py` | 宏分区、四边换脚、`Buck`/`INA226`/水平继电器宏、晶振夹心、同构克隆、四层禁布与铣槽 |
@@ -69,7 +69,7 @@ cd agent-eda-flow
 uv sync --extra dev
 # 或：pip install -e ".[dev]"
 
-# 3. 体检环境、查看 Agent 6 阶段路径图、查真引脚并确认 47 CLI / 50 MCP 就绪
+# 3. 体检环境、查看 Agent 6 阶段路径图、查真引脚并确认 50 CLI / 53 MCP 就绪
 uv run agent-eda roadmap
 uv run agent-eda detect
 uv run agent-eda parts --query "STM32H750"
@@ -181,7 +181,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 
 ---
 
-## 三、核心架构与 47 CLI / 50 MCP 能力总览（按 6 阶段顺序）
+## 三、核心架构与 50 CLI / 53 MCP 能力总览（按 6 阶段顺序）
 
 | 核心引擎 / 命令 | 所属阶段与解决的硬件工程痛点 |
 | :--- | :--- |
@@ -202,13 +202,13 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **`pcb-pour` / `ground-stitch` / `review` / `signoff`** | **`Phase 5` 最后再 Layout 终调、铺铜与签核**：结合 `review` / `lens` 体检微调布局与重排丝印，生成四层 `POUR` 与 `24.2/12.1 mil` 缝合地孔，通过六重物理签核与原生 `pcb-drc` |
 | **`review` / `audit` / `physics` / `bom-optimize`** | 单次解析 `<1s` 全栈体检：网表防呆、跨 `0Ω/电感/磁珠/保险丝` 四阶轨压传播与电容耐压/Type-C `CC 5.1kΩ` 反向物理验算、嘉立创基础库省 `¥20/种` 优化与一键购物车 CSV（`--cart-csv`） |
 | **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、带高危风险分级与锁定锚点零漂移门禁的 `ECO.md` 改版 Diff、`ngspice`/LTspice `.cir` 切片、**C/`.ioc` 双向固件引脚契约反向校验**（`--verify-firmware`）与 I2C 上拉/地址译码 |
-| **`mcp` / `mcp-install`**（50 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy、Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
+| **`mcp` / `mcp-install`**（53 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy、Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
 
 ---
 
 ## 四、MCP 一键接入与多模型同任务卡实测
 
-### 1. 一键安全配置（推荐）或手动启动 50 工具 stdio MCP Server
+### 1. 一键安全配置（推荐）或手动启动 53 工具 stdio MCP Server
 
 ```bash
 # 一键原子合并配置（保留原有 MCP 服务；支持 workbuddy / cursor / claude / codex / antigravity / all）
@@ -232,7 +232,7 @@ uv run agent-eda mcp-install --client cursor --dry-run
 ### 2. 运行多模型兼容性评测（详见 [evals/RESULTS.md](evals/RESULTS.md)）
 
 ```bash
-# 离线验证 50 工具 stdio MCP 契约与标准任务卡（免 API Key）
+# 离线验证 53 工具 stdio MCP 契约与标准任务卡（免 API Key）
 uv run python evals/multi_model_bench.py --mode deterministic-mcp --save
 
 # 运行任意 OpenAI 兼容 / Anthropic / Gemini 模型厂商实测（Key 仅从环境变量读取）
@@ -283,7 +283,7 @@ uv run ruff check .
 uv run pytest -v
 ```
 
-包含干净仓隔离门禁、14 篇开源实战宝典相对链接完整性门禁、核心物理/电磁/路由算法单测、4 套参赛 `.eprj3` 端到端集成回归、99 器件四层 `OpenPLC-H750` `100%` 零飞线布通与四源光绘物理签核回归以及 50 工具 MCP JSON-RPC 往返验证（含禁用嘉立创自带自动布局/布线与路线图门禁）。
+包含干净仓隔离门禁、实战宝典相对链接完整性门禁、核心物理/电磁/路由算法单测、4 套参赛 `.eprj3` 端到端集成回归、99 器件四层 `OpenPLC-H750` `100%` 零飞线布通与四源光绘物理签核回归、`DS_V41_MiniPLC_v190_ZeroDRC` 真机零 DRC 回归、以及 53 工具 MCP JSON-RPC 往返验证（含禁用嘉立创自带自动布局/布线与路线图门禁）。
 
 ---
 

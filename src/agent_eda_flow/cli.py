@@ -331,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--strict-freshness", action="store_true", default=True, help="Fail sign-off if artifact generator version is older or spec_sha256 drifted (enabled by default)")
     p_tp.add_argument("--allow-stale", action="store_true", help="Opt out of default strict freshness guard when auditing legacy or drifted artifacts")
     p_tp.add_argument("--report-md", default=None, help="Optional output path for single-page Markdown sign-off card (SIGNOFF_SUMMARY.md)")
+    p_tp.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional board-plan JSON path whose fabrication DRC rules apply")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
     p_ln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -848,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
             lvs_only=args.lvs_only,
             strict_freshness=(not args.allow_stale),
             report_md_out=Path(args.report_md) if args.report_md else None,
+            board_plan_path=Path(args.board_plan) if args.board_plan else None,
         )
         for w in (tp_res.get("provenance") or {}).get("warnings") or []:
             print(w, file=sys.stderr)

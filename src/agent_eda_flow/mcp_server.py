@@ -301,7 +301,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
-                "pcb_title": {"type": "string"},
+                "pcb_title": {"type": "string", "description": "Optional PCB document title (e.g. 'PCB1'); omit to auto-select the active PCB document"},
                 "svg_out": {"type": "string"},
             },
             "required": ["project_path"],
@@ -493,6 +493,7 @@ TOOLS: list[dict[str, Any]] = [
                 "lvs_only": {"type": "boolean", "description": "Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only"},
                 "strict_freshness": {"type": "boolean", "description": "Fail sign-off when artifact generator version is stale or spec_sha256 drifted (default: true)"},
                 "report_md_out": {"type": "string", "description": "Optional output path for single-page SIGNOFF_SUMMARY.md card"},
+                "board_plan_path": {"type": "string", "description": "Optional board-plan.json path to apply explicit fabrication DRC rules"},
             },
             "required": ["project_path"],
         },
@@ -660,9 +661,12 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
-                "patch": {"type": "object"},
+                "patch": {
+                    "type": "object",
+                    "description": "ECO patch object, e.g. {\"rewire_pins\": {\"U1\": {\"9\": \"NC\", \"71\": \"MCU_USB_DP\"}}, \"rename_nets\": {\"OLD\": \"NEW\"}, \"update_parts\": {\"R1\": {\"value\": \"10k\"}}, \"remove_parts\": [\"R9\"], \"add_parts\": []}",
+                },
                 "patch_path": {"type": "string"},
-                "out_dir": {"type": "string"},
+                "out_dir": {"type": "string", "description": "Optional output directory; omit to patch project_path in-place without spawning extra directories"},
                 "eco_md_out": {"type": "string"},
                 "diff_svg_out": {"type": "string"},
                 "use_client_lib": {"type": "boolean"},
@@ -1025,6 +1029,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             lvs_only=bool(args.get("lvs_only", False)),
             strict_freshness=bool(args.get("strict_freshness", True)),
             report_md_out=Path(args["report_md_out"]) if args.get("report_md_out") else None,
+            board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
         )
     if name == "eda_render_lens":
         out_p = args.get("out_svg") or args.get("svg_out")
@@ -1127,7 +1132,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(str(args["project_path"])),
             patch_obj,
             out_dir=Path(str(args["out_dir"])) if args.get("out_dir") else None,
-            use_client_lib=bool(args.get("use_client_lib", False)),
+            use_client_lib=(bool(args["use_client_lib"]) if "use_client_lib" in args and args.get("use_client_lib") is not None else None),
             eco_md_out=Path(str(args["eco_md_out"])) if args.get("eco_md_out") else None,
             diff_svg_out=Path(str(args["diff_svg_out"])) if args.get("diff_svg_out") else None,
         )

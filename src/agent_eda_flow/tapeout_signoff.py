@@ -1368,11 +1368,17 @@ def run_tapeout_signoff_file(
     lvs_only: bool = False,
     strict_freshness: bool = True,
     report_md_out: Path | None = None,
+    board_plan_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run full-stack tapeout sign-off (4-source LVS + double-reload parity + ERC/LINT/DRC/Netcheck + PCB 10-gate + provenance)."""
+    from .board_plan import load_board_plan
     from .eprj3_bridge import run_eprj3_script, run_full_eprj3_gates
     from .pcb_audit import audit_pcb_file
-    from .provenance import check_artifact_freshness, format_signoff_summary_markdown
+    from .provenance import (
+        MANIFEST_FILENAME,
+        check_artifact_freshness,
+        format_signoff_summary_markdown,
+    )
     from .si_pi_engine import audit_pcb_power_integrity
 
     proj_p = Path(project_path)
@@ -1446,7 +1452,39 @@ def run_tapeout_signoff_file(
     is_eprj3_dir = proj_p.is_dir() and any(proj_p.glob("*.eprj3"))
 
     if (not lvs_only) and is_eprj3_dir:
-        eprj3_gates = run_full_eprj3_gates(proj_p)
+        drc_options: list[str] | None = None
+        fab_cfg: dict[str, Any] | None = None
+        if board_plan_path is not None:
+            bp = load_board_plan(Path(board_plan_path))
+            fab_cfg = {
+                "min_track_mil": bp.fabrication.min_track_mil,
+                "copper_clearance_mil": bp.fabrication.copper_clearance_mil,
+                "edge_clearance_mil": bp.fabrication.edge_clearance_mil,
+            }
+        else:
+            m_path = proj_p / MANIFEST_FILENAME
+            if m_path.is_file():
+                try:
+                    m_data = json.loads(m_path.read_text(encoding="utf-8"))
+                    if isinstance(m_data, dict):
+                        cand_fab = (m_data.get("metadata") or {}).get("fabrication") or m_data.get("fabrication")
+                        if isinstance(cand_fab, dict):
+                            fab_cfg = cand_fab
+                except (OSError, ValueError):
+                    fab_cfg = None
+        if fab_cfg and all(k in fab_cfg for k in ("min_track_mil", "copper_clearance_mil", "edge_clearance_mil")):
+            drc_options = [
+                "--routed",
+                "--strict",
+                "--min-track",
+                str(fab_cfg["min_track_mil"]),
+                "--clearance",
+                str(fab_cfg["copper_clearance_mil"]),
+                "--edge",
+                str(fab_cfg["edge_clearance_mil"]),
+            ]
+
+        eprj3_gates = run_full_eprj3_gates(proj_p, drc_options=drc_options)
         netcheck_res = run_eprj3_script("netcheck", ["--dir", str(proj_p.resolve()), "--json"])
         eprj3_gates["netcheck"] = netcheck_res["data"] if netcheck_res["data"] is not None else netcheck_res["stderr"]
         eprj3_gates["passed"] = bool(eprj3_gates.get("passed")) and bool(netcheck_res["ok"])

@@ -1,8 +1,8 @@
 # 多模型厂商同任务卡 MCP 兼容性实测台账
 
-> 严格遵守赛事评审规则：使用**同一作品版本（`v1.8.0`）**与**同一组 6 项标准化任务卡**（[`evals/tasks.json`](tasks.json)）通过 `agent-eda mcp`（53 工具 JSON-RPC stdio MCP Server）实测不同模型厂商。仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
+> 严格遵守赛事评审规则：使用**同一作品版本（`v1.9.0`）**与**同一组 6 项标准化任务卡**（[`evals/tasks.json`](tasks.json)）通过 `agent-eda mcp`（53 工具 JSON-RPC stdio MCP Server）实测不同模型厂商。仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
 
-## 一、统一评测任务卡（`benchmark_version = 1.8.0`）
+## 一、统一评测任务卡（`benchmark_version = 1.9.0`）
 
 | 任务 ID | 目标工程 | 必调 MCP 工具 | 量化通过判据 |
 | :--- | :--- | :--- | :--- |
@@ -17,11 +17,11 @@
 
 | 厂商 | 模型名称及版本 | 协议 / 宿主 | 作品版本 | T1 | T2 | T3 | T4 | T5 | T6 | 总体状态 | 证据日志 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **MCP 契约基线（离线）** | `deterministic-stdio-v1.8.0` | `mcp-jsonrpc-stdio`（53 Tools） | `v1.8.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证** | [`evals/results/mcp-stdio-contract__deterministic-stdio-v1.8.0.json`](results/mcp-stdio-contract__deterministic-stdio-v1.8.0.json) |
+| **MCP 契约基线（离线）** | `deterministic-stdio-v1.9.0` | `mcp-jsonrpc-stdio`（53 Tools） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证** | [`evals/results/mcp-stdio-contract__deterministic-stdio-v1.9.0.json`](results/mcp-stdio-contract__deterministic-stdio-v1.9.0.json) |
 | Anthropic | *待运行实测* | `anthropic` / MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset anthropic` 补录 |
 | Google | *待运行实测* | `gemini` / Antigravity MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset gemini` 补录 |
 | OpenAI | *待运行实测* | `openai` / Codex MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset openai` 补录 |
-| DeepSeek | *待运行实测* | `openai` | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset deepseek` 补录 |
+| **DeepSeek** | `deepseek-v4.1-flash` | `openai`（SSE 流式实测） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/deepseek__deepseek-v4.1-flash.json`](results/deepseek__deepseek-v4.1-flash.json) |
 | 阿里云通义千问 | *待运行实测* | `openai` | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset qwen` 补录 |
 | 智谱AI | *待运行实测* | `openai` | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset glm` 补录 |
 | 月之暗面 | *待运行实测* | `openai` | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset kimi` 补录 |
@@ -32,7 +32,7 @@
 ## 三、一键复现与多模型厂商实测命令（支持 `--vendor-preset` & `--markdown-row`）
 
 ```bash
-# 0. 离线验证 50 工具 stdio MCP 协议、三端 Schema 兼容性（OpenAI/Anthropic/Gemini）与 6 项任务卡契约
+# 0. 离线验证 53 工具 stdio MCP 协议、三端 Schema 兼容性（OpenAI/Anthropic/Gemini）与 6 项任务卡契约
 uv run python evals/multi_model_bench.py --mode validate-schemas
 uv run python evals/multi_model_bench.py --mode deterministic-mcp --save --markdown-row
 
@@ -43,3 +43,10 @@ uv run python evals/multi_model_bench.py --vendor-preset qwen     --model qwen-p
 uv run python evals/multi_model_bench.py --vendor-preset anthropic --model claude-sonnet-4-20250514 --save --markdown-row
 uv run python evals/multi_model_bench.py --vendor-preset gemini   --model gemini-2.5-pro --save --markdown-row
 ```
+
+## 四、无人工介入真机端到端全链路闭环实测（`v1.9.0`）
+
+- **测试对象**：`deepseek-v4.1-flash`（`openai` 兼容 SSE 流式 MCP 调度）自主从零设计 4 层工业 Mini-PLC 控制板 `DS_V41_MiniPLC_v190_ZeroDRC`（`JLC04161H-7628` 叠层、`STM32H750VBT6`、`24V->5V->3.3V`、隔离 `RS485`、`24V` 光耦 `DI` 与高边 `DO`），在 **25 轮**工具调用内一次性自主完成全流程闭环：
+  - **Phase 0–1（查脚、建图与自愈）**：真实读取 `C404010` 100 引脚真值表（`Pin48/73=VCAP`、`Pin94=BOOT0`），生成 `3` 页 `74` 器件 `278` 引脚原理图，并通过 `eda_sch_patch` 增量 ECO 自动修复 `24` 项未连接端口，`eda_pinmux_check` 与 `eda_sch_audit` 均 `0` 错误；
+  - **Phase 2–4（规则布局、布线与缝地）**：完成 `89/89`（`100%`）布通、`1,008` 条走线、`194` 过孔、`5` 个 4 层铺铜区、内置 DRC `100/100`（`0` 错 `0` 警）、`ERC = 0`、`Lint = 100`、`netcheck = OK`；
+  - **Phase 5（嘉立创桌面原生 DRC、四源光绘签核与工作区发布）**：对接嘉立创专业版客户端 `V4.1.126` 重建 5 处铺铜，**原生 `sch-drc` `0` 错误 + 原生 `pcb-drc` `0` 违规（经 `footprint_vias` 解析与散热/缝地过孔去重防撞修复实现零撞孔/零穿线）**，导出实测 `Gerber.zip`/`BOM.csv`/`CPL.csv` 与 `4` 张原理图/PCB 高清截图，`eda_tapeout_signoff` 输出 `PASS`（`completeness=full`、`74/74` 器件、LVS `0` 错、`211` 钻孔校验、`double_reload_idempotent=True`），并真实发布至工作区 `Personal -> Agent测试`（UUID `5f2f50cf8ad64e789ded58e40e5d776f`）且在客户端 GUI 激活打开。

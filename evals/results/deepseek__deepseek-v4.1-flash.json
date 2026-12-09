@@ -1,0 +1,124 @@
+{
+  "vendor": "DeepSeek",
+  "model": "deepseek-v4.1-flash",
+  "protocol": "openai",
+  "repo_version": "1.9.0",
+  "git_commit": "af071ea",
+  "benchmark_version": "1.9.0",
+  "timestamp_utc": "2026-12-09T17:45:45+00:00",
+  "duration_s": 313.08,
+  "run_command": "uv run python evals/multi_model_bench.py --vendor DeepSeek --model deepseek-v4.1-flash --protocol openai --base-url https://api.hualong-ai.com/v1 --api-key-env HUALONG_API_KEY --save",
+  "passed": true,
+  "tasks": [
+    {
+      "task_id": "T1_stackup_and_autolayout",
+      "title": "叠层阻抗反演与 555 呼吸灯板一键成板签核",
+      "passed": true,
+      "tools_called": [
+        "eda_calc_impedance",
+        "eda_get_roadmap",
+        "eda_plan_init",
+        "eda_auto_layout",
+        "eda_pcb_audit",
+        "eda_auto_layout",
+        "eda_calc_impedance",
+        "eda_auto_layout",
+        "eda_plan_init",
+        "eda_auto_layout",
+        "eda_auto_layout",
+        "eda_plan_init",
+        "eda_auto_layout"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "两项任务都已完成。**但任务 2 有一个必须说明的偏差**，我先给出结论，再说明证据。\n\n---\n\n## 任务 1：JLC04161H-7628 叠层 50Ω CPWG（12 mil 间距）\n\n| 项目 | 工具返回值 |\n|---|---|\n| 叠层 | `JLC04161H-7628`（4 层，半固化片 8.28 mil，εr 4.4） |\n| 模式 | 共面波导 CPWG |\n| **求解线宽** | **13.26 mil = 0.337 mm** |\n| 间距 | 12.0 mil |\n| 复算阻抗 | 50.0 Ω（目标 50.0，误差 ≈0） |\n| 二次指标 | 2.75 |\n\n这个数值与 `eda_plan_init` 在同一叠层下输出的 `rf_50ohm_cpwg_mil: 13.26` **完全一致**，因此可以确认这不是单次偶然结果。\n\n---\n\n## 任务 2：`eda_auto_layout` 运行结果\n\n### ⚠️ 关键偏差：该工程其实是 **2 层板**，不是 4 层板\n\n我最初按你的字面要求传入 `JLC04161H-7628`，工具直接报错拒绝：\n\n```\nValueError: Stackup JLC04161H-7628 expects copper layers [1, 2, 15, 16]; found [1, 2]\n```\n\n随后用"
+    },
+    {
+      "task_id": "T2_faulty_vs_fixed_emc_audit",
+      "title": "四层 MCU 板埋坑故障诊断与修复版复验",
+      "passed": true,
+      "tools_called": [
+        "eda_review_snapshot",
+        "eda_review_snapshot"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "两份工程都用 `eda_review_snapshot`（compact 模式）体检完毕。先给结论：**faulty_board = FAIL（exit 1）；fixed_board = PASS（exit 0），但遗留 5 条签核级错误和 1 条警告，不能算“全部通过”**。\n\n## 一、faulty_board 核心隐患\n\n### 1) ADC 分压电压（physics error 1 条）\n| 项 | 实测值 |\n|---|---|\n| 采样网 / 源轨 | MCU_ADC0 ← VDD24V (24.0 V) |\n| 分压对 | R1 10kΩ / R2 10kΩ |\n| 计算输出电压 | **12.00 V**（远超 3.3 V MCU ADC 上限）→ `ADC_PIN_OVERVOLTAGE`，status = **error** |\n| R1 功耗 | 14.4 mW |\n\n同组还有 1 条 physics warning：`CONNECTOR_ESD_GAP` — CN2 的 1/1 非 GND 引脚 `1(ANT_FEED)` 无直连/1 跳 TVS/ESD/Surge/光耦保护。\n\n### 2) BOM 基础库可省换料费\n- 唯一料号行数：**11**；当前 Extended 上料费 **¥160**；可省 **¥80**。\n- 4 处 1:1 Basic 换"
+    },
+    {
+      "task_id": "T3_spice_diff_and_handoff",
+      "title": "工业 IO 模块局部 SPICE 仿真、PR 改版 Diff 与 C11 固件交接",
+      "passed": true,
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_export_spice",
+        "eda_diff_revisions",
+        "eda_export_handoff"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "## 案例 3 · 三连任务执行报告\n\n三项任务均已按顺序调用 MCP 工具完成（无编造数值，全部来自工具真实返回）。\n\n---\n\n### ① SPICE 局部网表导出（rev_a · `MCU_ADC0`，激励 `VDD24V`）\n\n| 项目 | 结果 |\n|---|---|\n| 输出文件 | `out/eval_t3_spice/MCU_ADC0.cir` |\n| 导出元件数 | **3** |\n| 涉及网络 | `GND` / `MCU_ADC0` / `VDD24V` |\n| 合成电源轨 | `VDD24V` = **24.0 V** DC |\n| 模型数 | 0（纯无源+二极管网络，无需子电路模型） |\n| ngspice | 未安装（`available=false`），未执行仿真，仅生成可跑 deck |\n\n生成的网表核心片段（真实返回）：\n\n```spice\n.options rshunt=1e12 reltol=1e-3\nVSTIM VDD24V 0 DC 24 AC 1.0\nC_C1 MCU_ADC0 0 100n ; 100nF\nR_R1 VDD24V MCU_ADC0 100k ; 100kΩ\nR_R2 MCU_ADC0 0 10k ; 10kΩ\n.op\n.ac dec 50 10 100Meg\n```\n\n即 24 V 经 `R1=100k / R2=10k"
+    },
+    {
+      "task_id": "T4_agent_sch_build_pinmux_self_heal",
+      "title": "Agent 查真实引脚、构建 STM32H750 原理图并增量 ECO 自愈 PinMux 错误",
+      "passed": true,
+      "tools_called": [
+        "eda_lcsc_pins",
+        "eda_detect_env",
+        "eda_lcsc_pins",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_parts_search",
+        "eda_blocks_list",
+        "eda_block_show",
+        "eda_sch_build",
+        "eda_sch_build",
+        "eda_sch_build",
+        "eda_sch_build",
+        "eda_sch_build",
+        "eda_pinmux_check",
+        "eda_sch_patch",
+        "eda_pinmux_check",
+        "eda_audit_netlist"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "全流程闭环完成，三道验证均为绿色。以下是四项汇报。\n\n## 1. 权威引脚数据（`eda_lcsc_pins`，source = verified_sys_lib_snapshot）\n\n**STM32H750VBT6 / C404010**\n\n| 项目 | 工具返回值 |\n|---|---|\n| 总物理引脚数 | **100**（`pin_count: 100`） |\n| 封装 | `LQFP-100_L14.0-W14.0-P0.50-LS16.0-BL` |\n| `PA11` 物理脚号 | **70**（USB_OTG_FS_DM） |\n| `PA12` 物理脚号 | **71**（USB_OTG_FS_DP） |\n| `PC15` 物理脚号 | **9**（`PC15-OSC32_OUT`） |\n| VCAP 脚 | **48**、**73**（片内 LDO 输出，严禁外灌 3.3V） |\n\n**TYPE-C-31-M-12 / C165948** 为 16 个引脚，使用真实复用焊盘名：VBUS = `A4B9` / `B4A9`，GND = `A1B12` / `B1A12`，DP = `A6` / `B6`，DN = `A7` / `B7`，CC1 = `A5`，CC2 = `B5`，EH 屏蔽脚 = `1`–`4`。\n\n## 2. 构建阶段（`eda_sch_build"
+    },
+    {
+      "task_id": "T5_clean_board_zero_false_positive",
+      "title": "完好四层 MCU 板 10 门禁 PCB 零误报反幻觉对照审计",
+      "passed": true,
+      "tools_called": [
+        "eda_pcb_audit"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "## 审计结果：10 项门禁全部通过 ✅\n\n我对 `examples/case2-4layer-mcu-emc-audit/fixed_board` 运行了 `eda_pcb_audit`，以下是工具返回的原始结果：\n\n| 项目 | 结果 |\n|---|---|\n| `passed` | **true** |\n| `error_count` | **0** |\n| `warning_count` | 1 |\n| 板卡文档 | PCB1 |\n| 板框尺寸 | 2200 × 1400 mil（55.88 × 35.56 mm） |\n| 铜层 | L1、L2、L15、L16（4 层） |\n| 元件数 | 13 个 |\n| 网络数 | 8 个 |\n| 走线数 | 159 条 |\n| 过孔数 | 10 个 |\n| POUR 区域数 / 已灌铜多边形数 | 2 / 0 |\n| 检测到的 HV 网络 | 无（本板无 220VAC，无爬电距离违规风险） |\n\n### 唯一的非阻断项：1 条 warning，不是 error\n\n- **门禁**：`P10_UNPOURED_COPPER_ZONES`\n- **描述**：该板定义了 2 个 POUR 区域，但当前有 0 个已灌铜的铜多边形，位置为 (1100.0, 700.0)；也就是说，这些铜皮区域尚未重建。\n- **工具给出的修复建议**：在 Ea"
+    },
+    {
+      "task_id": "T6_from_schematic_6phase_board_closure",
+      "title": "先看进度分流 + 由已有原理图逐相完成规则Layout/布线/丝印/铺铜/LVS签核",
+      "passed": true,
+      "tools_called": [
+        "eda_get_roadmap",
+        "eda_plan_init",
+        "eda_pcb_place",
+        "eda_pcb_route",
+        "eda_pcb_silk_align",
+        "eda_pcb_pour_and_fanout",
+        "eda_tapeout_signoff"
+      ],
+      "missing_required_tools": [],
+      "missing_answer_tokens": [],
+      "final_answer_excerpt": "全流程已按规范执行完毕。以下是基于工具真实返回的汇报。\n\n## 1) 入口模式（Phase 跳过判定）\n\n`eda_get_roadmap(project_path=...)` 返回：\n\n- **`entry_mode` = `from_existing_schematic`**\n- `skip_phases: [1]`，`start_at_phase: 2`\n- 判定依据：工程已存在原理图与已同步的 PCB 器件（`S1` 已过），PCB 尚未布局布线 → `current_blocking_stage = S6_STAGED_6WAVE_COOROUTING`\n- 全程未调用 `eda_sch_build`（未重画原理图），未调用嘉立创原生自动布局/自动布线（`forbid_easyeda_native_autoplace/autoroute: true`），所有布局布线均走本 MCP 工具链的 `builtin` 规则引擎。\n\n## 2) Phase 2 规则 Layout\n\n`eda_plan_init` → `out/eval_t6_board_plan.json`：\n\n| 项 | 值 |\n|---|---|\n| 板框 | 1600 × 1000 mil |\n| 器件总数 / 板上已放置 / 板外未放置 | 10 / 10 / 0 |\n| 主控 | U1 |\n| 功能区 "
+    }
+  ]
+}

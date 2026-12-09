@@ -70,6 +70,177 @@ def _rotated_pad_offset(pdx0: float, pdy0: float, base_angle: float, new_angle: 
     return (pdx0 * ca - pdy0 * sa, pdx0 * sa + pdy0 * ca)
 
 
+def _exact_comp_bbox(comp: PcbComponent, x: float, y: float, angle: float) -> tuple[float, float, float, float]:
+    """Compute exact world-space bounding box enclosing rotated footprint outline + all transformed pads."""
+    b0 = comp.bbox
+    corners = (
+        (b0[0] - comp.x, b0[1] - comp.y),
+        (b0[2] - comp.x, b0[1] - comp.y),
+        (b0[2] - comp.x, b0[3] - comp.y),
+        (b0[0] - comp.x, b0[3] - comp.y),
+    )
+    xs: list[float] = []
+    ys: list[float] = []
+    for lx, ly in corners:
+        rx, ry = _rotated_pad_offset(lx, ly, comp.angle, angle)
+        xs.append(x + rx)
+        ys.append(y + ry)
+    rot90 = int(round(abs(angle - comp.angle))) % 180 == 90
+    for p in comp.pads:
+        rx, ry = _rotated_pad_offset(p.x - comp.x, p.y - comp.y, comp.angle, angle)
+        pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+        xs.extend((x + rx - pw / 2.0, x + rx + pw / 2.0))
+        ys.extend((y + ry - ph / 2.0, y + ry + ph / 2.0))
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _legalize_zero_overlaps(
+    comps: dict[str, PcbComponent],
+    pos: dict[str, tuple[float, float, float, int]],
+    hard_locked: set[str],
+    all_movable: list[str],
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+    *,
+    edge_guard: float = 20.0,
+) -> None:
+    """Resolve any remaining same-layer footprint or pad bounding-box overlaps deterministically."""
+    margin_primary = 2.0
+    margin_floor = 0.0
+
+    def _collides_at(
+        d: str, cx: float, cy: float, ang: float, lid: int, margin: float
+    ) -> bool:
+        b = _exact_comp_bbox(comps[d], cx, cy, ang)
+        if b[0] < bx1 + edge_guard or b[2] > bx2 - edge_guard or b[1] < by1 + edge_guard or b[3] > by2 - edge_guard:
+            return True
+        for od in all_movable:
+            if od == d:
+                continue
+            ox, oy, oa, ol = pos[od]
+            if ol != lid:
+                continue
+            bo = _exact_comp_bbox(comps[od], ox, oy, oa)
+            if min(b[2] + margin, bo[2]) > max(b[0] - margin, bo[0]) and min(b[3] + margin, bo[3]) > max(b[1] - margin, bo[1]):
+                return True
+        return False
+
+    # Move smaller/unpinned parts before big ICs when resolving pairs
+    ordered = sorted(
+        all_movable,
+        key=lambda d: (
+            d in hard_locked,
+            len(comps[d].pads) >= 16,
+            (comps[d].bbox[2] - comps[d].bbox[0]) * (comps[d].bbox[3] - comps[d].bbox[1]),
+            d,
+        ),
+    )
+    # Phase 0: Simultaneous pairwise push-apart over physically intersecting exact footprints & pads
+    push_margin = 0.0
+    for _pass in range(40):
+        moved_push = False
+        for i in range(len(ordered)):
+            d1 = ordered[i]
+            x1, y1, a1, l1 = pos[d1]
+            b1 = _exact_comp_bbox(comps[d1], x1, y1, a1)
+            w1, h1 = b1[2] - b1[0], b1[3] - b1[1]
+            for j in range(i + 1, len(ordered)):
+                d2 = ordered[j]
+                x2, y2, a2, l2 = pos[d2]
+                if l1 != l2:
+                    continue
+                b2 = _exact_comp_bbox(comps[d2], x2, y2, a2)
+                ox = min(b1[2] + push_margin, b2[2]) - max(b1[0] - push_margin, b2[0])
+                oy = min(b1[3] + push_margin, b2[3]) - max(b1[1] - push_margin, b2[1])
+                if ox <= 0.0 or oy <= 0.0:
+                    continue
+                w2, h2 = b2[2] - b2[0], b2[3] - b2[1]
+                d1_locked = d1 in hard_locked
+                d2_locked = d2 in hard_locked
+                if d1_locked and d2_locked:
+                    # Only nudge a crystal load cap away if it physically intersects its crystal
+                    if d1.upper().startswith("C") and d2.upper().startswith(("X", "Y")):
+                        d1_locked = False
+                    elif d2.upper().startswith("C") and d1.upper().startswith(("X", "Y")):
+                        d2_locked = False
+                    else:
+                        continue
+                moved_push = True
+                dx, dy = x2 - x1, y2 - y1
+                if abs(dx) < 1.0 and abs(dy) < 1.0:
+                    dx = 10.0 if (i + j) % 2 == 0 else -10.0
+                full_x = ox + 5.0 if (d1_locked or d2_locked) else ox / 2.0 + 2.5
+                full_y = oy + 5.0 if (d1_locked or d2_locked) else oy / 2.0 + 2.5
+                if ox < oy:
+                    s = 1.0 if dx >= 0 else -1.0
+                    if not d1_locked:
+                        x1 = _snap5(min(bx2 - edge_guard - w1 / 2.0, max(bx1 + edge_guard + w1 / 2.0, x1 - s * full_x)))
+                    if not d2_locked:
+                        x2 = _snap5(min(bx2 - edge_guard - w2 / 2.0, max(bx1 + edge_guard + w2 / 2.0, x2 + s * full_x)))
+                else:
+                    s = 1.0 if dy >= 0 else -1.0
+                    if not d1_locked:
+                        y1 = _snap5(min(by2 - edge_guard - h1 / 2.0, max(by1 + edge_guard + h1 / 2.0, y1 - s * full_y)))
+                    if not d2_locked:
+                        y2 = _snap5(min(by2 - edge_guard - h2 / 2.0, max(by1 + edge_guard + h2 / 2.0, y2 + s * full_y)))
+                pos[d1] = (x1, y1, a1, l1)
+                pos[d2] = (x2, y2, a2, l2)
+                b1 = _exact_comp_bbox(comps[d1], x1, y1, a1)
+        if not moved_push:
+            break
+
+    max_span = max(bx2 - bx1, by2 - by1)
+    for d in ordered:
+        if d in hard_locked:
+            continue
+        xd, yd, ad, ld = pos[d]
+        if not _collides_at(d, xd, yd, ad, ld, margin_floor):
+            continue
+        ang_cands = (ad, (ad + 90.0) % 360.0)
+        best_slot: tuple[float, float, float] | None = None
+        for cur_margin in (margin_primary, margin_floor):
+            for rad in range(25, int(max_span), 25):
+                ring_hits: list[tuple[float, float, float]] = []
+                for ang_t in ang_cands:
+                    for k in range(16):
+                        theta = k * (math.pi / 8.0)
+                        tx = _snap5(xd + rad * math.cos(theta))
+                        ty = _snap5(yd + rad * math.sin(theta))
+                        if not _collides_at(d, tx, ty, ang_t, ld, cur_margin):
+                            ring_hits.append((tx, ty, ang_t))
+                if ring_hits:
+                    best_slot = min(
+                        ring_hits,
+                        key=lambda pt: (math.hypot(pt[0] - xd, pt[1] - yd), pt[2] != ad),
+                    )
+                    break
+            if best_slot is not None:
+                break
+            # Deterministic 2D grid scan fallback across entire board
+            gx_min = _snap5(bx1 + edge_guard + 20.0)
+            gx_max = _snap5(bx2 - edge_guard - 20.0)
+            gy_min = _snap5(by1 + edge_guard + 20.0)
+            gy_max = _snap5(by2 - edge_guard - 20.0)
+            grid_hits: list[tuple[float, float, float]] = []
+            ty = gy_min
+            while ty <= gy_max:
+                tx = gx_min
+                while tx <= gx_max:
+                    for ang_t in ang_cands:
+                        if not _collides_at(d, tx, ty, ang_t, ld, cur_margin):
+                            grid_hits.append((tx, ty, ang_t))
+                            break
+                    tx += 30.0
+                ty += 30.0
+            if grid_hits:
+                best_slot = min(grid_hits, key=lambda pt: math.hypot(pt[0] - xd, pt[1] - yd))
+                break
+        if best_slot is not None:
+            pos[d] = (best_slot[0], best_slot[1], best_slot[2], ld)
+
+
 def _boxes_overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float], margin: float = 15.0) -> float:
     ox = min(a[2] + margin, b[2] + margin) - max(a[0] - margin, b[0] - margin)
     oy = min(a[3] + margin, b[3] + margin) - max(a[1] - margin, b[1] - margin)
@@ -1280,7 +1451,7 @@ def auto_place_pcb(
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
     resized_dims: tuple[float, float] | None = None
     need_expand = cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * (2.6 if auto_resize_board else 1.65)
-    if board_plan is None and need_expand:
+    if (board_plan is None or not board_plan.anchors) and need_expand:
         target_area = max(total_part_area * 2.6, 1_200_000.0)
         bw = _snap5(math.sqrt(target_area * 1.35))
         bh = _snap5(target_area / bw)
@@ -1549,18 +1720,34 @@ def auto_place_pcb(
         frac = (idx + 1) / (len(debug_conns) + 1)
         pos[cd] = (_snap5(ix1 + w / 2.0), _snap5(iy1 + (0.36 + 0.26 * frac) * (iy2 - iy1)), 0.0, 1)
 
+    # Space perimeter connectors cleanly along left, bottom, and top edges without corner collisions
     for idx, cd in enumerate(std_lv_conns):
         w, h = _comp_size(comps[cd])
         edge = idx % 3
         frac = ((idx // 3) + 1) / ((len(std_lv_conns) // 3) + 2)
         if edge == 0:
-            # Avoid mid-left debug corridor occupied by SWD/UART connectors when debug_conns present
             y_band = iy1 + (0.14 if idx % 2 == 0 else 0.80) * (iy2 - iy1) if debug_conns else iy1 + frac * (iy2 - iy1)
             pos[cd] = (_snap5(ix1 + w / 2.0), _snap5(y_band), 0.0, 1)
-        elif edge == 1:
-            pos[cd] = (_snap5(ix1 + frac * (ix2 - ix1) * 0.75), _snap5(iy2 - h / 2.0), 0.0, 1)
         else:
-            pos[cd] = (_snap5(ix1 + frac * (ix2 - ix1) * 0.75), _snap5(iy1 + h / 2.0), 0.0, 1)
+            cx_e = _snap5(ix1 + frac * (ix2 - ix1) * 0.75)
+            cy_e = _snap5(iy2 - h / 2.0) if edge == 1 else _snap5(iy1 + h / 2.0)
+            # Nudge right along edge only if candidate overlaps any previously placed connector
+            for _step in range(30):
+                b_cand = (cx_e - w / 2.0, cy_e - h / 2.0, cx_e + w / 2.0, cy_e + h / 2.0)
+                blocker_right: float | None = None
+                for o_cd, (ox_c, oy_c, _oa_c, _ol_c) in pos.items():
+                    ow_c, oh_c = _comp_size(comps[o_cd])
+                    bo_c = (ox_c - ow_c / 2.0, oy_c - oh_c / 2.0, ox_c + ow_c / 2.0, oy_c + oh_c / 2.0)
+                    if min(b_cand[2] + 25.0, bo_c[2]) > max(b_cand[0] - 25.0, bo_c[0]) and min(b_cand[3] + 25.0, bo_c[3]) > max(b_cand[1] - 25.0, bo_c[1]):
+                        blocker_right = max(blocker_right or bo_c[2], bo_c[2])
+                if blocker_right is None:
+                    break
+                next_cx = _snap5(blocker_right + 30.0 + w / 2.0)
+                if next_cx + w / 2.0 <= ix2:
+                    cx_e = next_cx
+                else:
+                    break
+            pos[cd] = (cx_e, cy_e, 0.0, 1)
 
     movable_masters = [d for d in masters if d not in pos]
     for idx, d in enumerate(movable_masters):
@@ -1786,6 +1973,9 @@ def auto_place_pcb(
             if found_free is not None:
                 pos[d] = (found_free[0], found_free[1], ad, ld)
 
+    hard_locked_overlap = set(anchored) | set(xtal_macro_members) | locked_relays
+    _legalize_zero_overlaps(comps, pos, hard_locked_overlap, all_movable, bx1, by1, bx2, by2, edge_guard=18.0)
+
     # 5c. VCAP Critical-Cap Pin-Tether Legalizer (ensure true VCAP/VDDCR caps stay < 300 mil from their exact MCU pad)
     true_vcap_re = re.compile(r"(VCAP|VDDCR)", re.IGNORECASE)
     for d in sorted(vcap_refs):
@@ -1960,6 +2150,8 @@ def auto_place_pcb(
                 dy_fix = (by2 - edge_guard) - max_y
             if abs(dx_fix) > 0.1 or abs(dy_fix) > 0.1:
                 pos[d] = (_snap5(nx + dx_fix), _snap5(ny + dy_fix), nang, nlid)
+
+    _legalize_zero_overlaps(comps, pos, set(anchored) | set(xtal_macro_members), all_movable, bx1, by1, bx2, by2, edge_guard=edge_guard)
 
     hpwl_after = _compute_hpwl(pos)
     silk_map = solve_pcb_silkscreen(pcb, pos)
@@ -2183,6 +2375,23 @@ def run_pcb_place_file(
         board_size_mil=plan["board_size_mil"],
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
+    from .provenance import record_build_provenance
+
+    fab_extra: dict[str, Any] | None = None
+    if board_plan is not None:
+        fab = board_plan.fabrication
+        fab_extra = {
+            "fabrication": {
+                "stackup": board_plan.stackup,
+                "min_track_mil": fab.min_track_mil,
+                "copper_clearance_mil": fab.copper_clearance_mil,
+                "edge_clearance_mil": fab.edge_clearance_mil,
+                "min_drill_mil": fab.min_drill_mil,
+                "min_hole_gap_mil": fab.min_hole_gap_mil,
+                "min_annular_ring_mil": fab.min_annular_ring_mil,
+            }
+        }
+    record_build_provenance(written, stage="pcb-place", extra=fab_extra)
     return {
         "ok": True,
         "pcb_title": pcb.title,

@@ -310,6 +310,8 @@ def _rescue_unrouted_fine_grid(
     *,
     has_fine_pitch: bool = True,
     clearance_mil: float = 10.0,
+    fabrication: Any = None,
+    plan_layers: dict[str, set[int]] | None = None,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
     """Multi-round accumulated priority-bump pre-rasterized `7.5 mil` 2-layer A* rescue pass (zero shorts)."""
     if not unrouted_edges:
@@ -328,6 +330,8 @@ def _rescue_unrouted_fine_grid(
             via_hole,
             has_fine_pitch=has_fine_pitch,
             clearance_mil=clearance_mil,
+            fabrication=fabrication,
+            plan_layers=plan_layers,
         )
         if best is None or len(su) < best[0]:
             best = (len(su), nt, nv, su)
@@ -364,13 +368,15 @@ def _rescue_unrouted_fine_grid_once(
     *,
     has_fine_pitch: bool = True,
     clearance_mil: float = 10.0,
+    fabrication: Any = None,
+    plan_layers: dict[str, set[int]] | None = None,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
     """Single-pass pre-rasterized `7.5 mil` 2-layer A* rescue (`O(1)` grid lookup, zero shorts)."""
     if not unrouted_edges:
         return [], [], []
 
     bx1, by1, bx2, by2 = pcb.board_bbox
-    inset = 22.0
+    inset = max(22.0, fabrication.edge_clearance_mil + via_diameter / 2.0 + 1.0) if fabrication is not None else 22.0
     rx_lo, ry_lo, rx_hi, ry_hi = bx1 + inset, by1 + inset, bx2 - inset, by2 - inset
     fg = 7.5
     pad_gaps = _compute_component_pad_gaps(pcb)
@@ -410,14 +416,24 @@ def _rescue_unrouted_fine_grid_once(
             if lids_r:
                 _paint_rect_hard(rb[0] - 8.0, rb[1] - 8.0, rb[2] + 8.0, rb[3] + 8.0, lids_r, True)
 
-    MIN_HOLE_GAP_MIL = 12.2
-    nom_rw = 6.5 if has_fine_pitch else 10.0
+    if fabrication is not None:
+        MIN_HOLE_GAP_MIL = max(10.2, fabrication.min_hole_gap_mil + 0.2)
+        clr_base = max(6.12, fabrication.copper_clearance_mil + 0.15)
+        nom_rw = max(fabrication.min_track_mil, 6.5 if has_fine_pitch else 8.0)
+        clr_pad_cap = clr_base + 0.35
+        clr_trk_paint = clr_base + 0.45
+        clr_via_paint = clr_base + 0.55
+        clr_stub = clr_base
+        clr_final = clr_base
+    else:
+        MIN_HOLE_GAP_MIL = 12.2
+        nom_rw = 6.5 if has_fine_pitch else 10.0
+        clr_pad_cap = 6.2 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
+        clr_trk_paint = 6.25 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
+        clr_via_paint = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
+        clr_stub = 6.12 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
+        clr_final = 6.12 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
     half_rw_nom = nom_rw / 2.0
-    clr_pad_cap = 6.2 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
-    clr_trk_paint = 6.25 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
-    clr_via_paint = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
-    clr_stub = 6.12 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
-    clr_final = 6.12 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
     via_r = via_diameter / 2.0
 
     def _paint_pad(p: PcbPad) -> None:
@@ -526,11 +542,14 @@ def _rescue_unrouted_fine_grid_once(
                     if math.hypot(wx - v.x, wy - v.y) < r_hole_blk:
                         hard_via_blk.add((ix, iy))
 
+    fp_via_specs = [
+        ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d) for v in pcb.footprint_vias
+    ]
     for p0 in all_pads:
         _paint_pad(p0)
     for t0 in tracks_out:
         _paint_track(t0)
-    for v0 in vias_out:
+    for v0 in (*vias_out, *fp_via_specs):
         _paint_via(v0)
 
     # Spatial obstacle index for exact zero-short verification on micro-stubs & final emitted segments
@@ -571,7 +590,7 @@ def _rescue_unrouted_fine_grid_once(
 
     for t0 in tracks_out:
         _idx_trk_s(t0)
-    for v0 in vias_out:
+    for v0 in (*vias_out, *fp_via_specs):
         _idx_via_s(v0)
 
     def _stub_clears_all(ax: float, ay: float, bx: float, by: float, lid: int, w: float, net: str, clr: float = 6.2) -> bool:
@@ -608,7 +627,8 @@ def _rescue_unrouted_fine_grid_once(
                     if vid in seen_v or ov.net == net:
                         continue
                     seen_v.add(vid)
-                    if _seg_to_point_dist(ax, ay, bx, by, ov.x, ov.y) < hw + ov.via_d / 2.0 + clr:
+                    min_req = max(hw + ov.via_d / 2.0 + clr, (hw + ov.hole_d / 2.0 + max(7.2, clr)) if ov.hole_d > 0 else 0.0)
+                    if _seg_to_point_dist(ax, ay, bx, by, ov.x, ov.y) < min_req:
                         return False
         return True
 
@@ -627,8 +647,18 @@ def _rescue_unrouted_fine_grid_once(
                 rw_candidates = (max(min(base_w, 8.0), 7.5), 6.0)
         else:
             rw_candidates = (max(base_w, 10.0), 8.5)
+        if fabrication is not None:
+            rw_candidates = tuple(dict.fromkeys(max(rw, fabrication.min_track_mil) for rw in rw_candidates))
+        allowed_lids: set[int] | None = None
+        if plan_layers and net in plan_layers:
+            cand_lids = {lay_idx + 1 for lay_idx in plan_layers[net]} & {1, 2}
+            if cand_lids:
+                allowed_lids = cand_lids
         s_lids = (1, 2) if pa.layer_id == 12 else ((2,) if pa.layer_id == 2 else (1,))
         g_lids = (1, 2) if pb.layer_id == 12 else ((2,) if pb.layer_id == 2 else (1,))
+        if allowed_lids is not None:
+            s_lids = tuple(lid for lid in s_lids if lid in allowed_lids) or s_lids
+            g_lids = tuple(lid for lid in g_lids if lid in allowed_lids) or g_lids
 
         solved_path: list[tuple[int, float, float]] | None = None
         chosen_rw = rw_candidates[0]
@@ -836,6 +866,8 @@ def _rescue_unrouted_fine_grid_once(
                         vocc = _v_get(vxy)
                         if not vocc or (len(vocc) == 1 and net in vocc):
                             olid = 2 if clid == 1 else 1
+                            if allowed_lids is not None and olid not in allowed_lids:
+                                continue
                             vnxt = (olid, cix, ciy)
                             ok_v = vnxt in goal_nodes
                             if not ok_v:
@@ -1197,6 +1229,20 @@ def route_pcb_builtin(
                         if _point_to_rect_dist(vwx, vwy, px1, py1, px2, py2) < v_clr:
                             via_blocked.add((vix, viy))
 
+    fp_via_clr = max(11.5, clearance + 1.5)
+    for fv in pcb.footprint_vias:
+        fv_r = max(fv.via_d, fv.hole_d) / 2.0 + fp_via_clr
+        ix0, iy0 = to_grid(fv.x - fv_r, fv.y - fv_r)
+        ix1, iy1 = to_grid(fv.x + fv_r, fv.y + fv_r)
+        fv_owner = fv.net or f"__FP_VIA_{fv.via_id}"
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                wx_c, wy_c = to_world(ix, iy)
+                if math.hypot(wx_c - fv.x, wy_c - fv.y) <= fv_r:
+                    via_blocked.add((ix, iy))
+                    pad_owner.setdefault((0, ix, iy), set()).add(fv_owner)
+                    pad_owner.setdefault((1, ix, iy), set()).add(fv_owner)
+
     hard_blocked: set[tuple[int, int, int]] = set()
     for cx1, cy1, cx2, cy2 in pcb.cutouts:
         ix0, iy0 = to_grid(cx1 - 15.0, cy1 - 15.0)
@@ -1291,8 +1337,11 @@ def route_pcb_builtin(
                 gx_p, gy_p = to_grid(pt.x1 + u_p * (pt.x2 - pt.x1), pt.y1 + u_p * (pt.y2 - pt.y1))
                 for hc_p in _halo_cells((li_p, gx_p, gy_p), pt.width):
                     node_usage.setdefault(hc_p, set()).add(pnet)
-    if pre_vias:
-        for pv in pre_vias:
+    obstacle_vias = list(pre_vias or ()) + [
+        ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d) for v in pcb.footprint_vias
+    ]
+    if obstacle_vias:
+        for pv in obstacle_vias:
             pnet_v = pv.net or "__PRE_VIA"
             gx_v, gy_v = to_grid(pv.x, pv.y)
             for ox_v in (-1, 0, 1):
@@ -1793,14 +1842,18 @@ def route_pcb_builtin(
 
     for t0 in list(pre_tracks or ()) + tracks_out:
         _g_idx_t(t0)
-    for v0 in list(pre_vias or ()):
+    for v0 in list(pre_vias or ()) + [
+        ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d) for v in pcb.footprint_vias
+    ]:
         _g_idx_v(v0)
 
     def _global_batch_clear(cand_t: list[TrackSpec], cand_v: list[ViaSpec], net: str) -> bool:
         if fabrication is not None:
-            return True
-        clr_g = 6.12 if has_fine_pitch else max(10.0, clearance)
-        min_hole_gap = 12.2
+            clr_g = max(6.12, fabrication.copper_clearance_mil + 0.15)
+            min_hole_gap = max(10.2, fabrication.min_hole_gap_mil + 0.2)
+        else:
+            clr_g = 6.12 if has_fine_pitch else max(10.0, clearance)
+            min_hole_gap = 12.2
         for t in cand_t:
             hw = t.width / 2.0
             m = hw + clr_g + 20.0
@@ -1832,7 +1885,11 @@ def route_pcb_builtin(
                         if vid in seen_v or ov.net == net:
                             continue
                         seen_v.add(vid)
-                        if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, ov.x, ov.y) < hw + ov.via_d / 2.0 + clr_g:
+                        min_req = max(
+                            hw + ov.via_d / 2.0 + clr_g,
+                            (hw + ov.hole_d / 2.0 + max(7.2, clr_g)) if ov.hole_d > 0 else 0.0,
+                        )
+                        if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, ov.x, ov.y) < min_req:
                             return False
         for v_idx, v in enumerate(cand_v):
             vr = v.via_d / 2.0
@@ -1987,24 +2044,22 @@ def route_pcb_builtin(
     # Stage C: Targeted 7.5 mil physical-geometry 2-layer A* rescue pass for any holdout nets!
     fine_rescued_count = 0
     if rescue_candidates:
-        if fabrication is None:
-            r_tracks, r_vias, unrouted = _rescue_unrouted_fine_grid(
-                pcb,
-                rescue_candidates,
-                list(pre_tracks or ()) + tracks_out,
-                list(pre_vias or ()) + vias_out,
-                all_pads,
-                via_diameter,
-                via_hole,
-                has_fine_pitch=has_fine_pitch,
-                clearance_mil=clearance,
-            )
-            tracks_out.extend(r_tracks)
-            vias_out.extend(r_vias)
-            fine_rescued_count = len(rescue_candidates) - len(unrouted)
-        else:
-            for r_net, r_pa, r_pb, _rw in rescue_candidates:
-                unrouted.append({"net": r_net, "reason": "congestion", "from": [round(r_pa.x, 1), round(r_pa.y, 1)], "to": [round(r_pb.x, 1), round(r_pb.y, 1)]})
+        r_tracks, r_vias, unrouted = _rescue_unrouted_fine_grid(
+            pcb,
+            rescue_candidates,
+            list(pre_tracks or ()) + tracks_out,
+            list(pre_vias or ()) + vias_out,
+            all_pads,
+            via_diameter,
+            via_hole,
+            has_fine_pitch=has_fine_pitch,
+            clearance_mil=clearance,
+            fabrication=fabrication,
+            plan_layers=plan_layers,
+        )
+        tracks_out.extend(r_tracks)
+        vias_out.extend(r_vias)
+        fine_rescued_count = len(rescue_candidates) - len(unrouted)
 
     # Run 135-deg Differential-Pair Trombone Skew Tuning (respecting pre-tracks & vias)
     diff_tuned = []
@@ -2058,8 +2113,19 @@ def synthesize_post_route_fanout_and_pours(
         ViaSpec(v.net, v.x, v.y, v.via_d, v.hole_d) for v in pcb.vias
     ]
 
-    via_records: list[tuple[float, float, float, str]] = [(v.x, v.y, v.via_d / 2.0, v.net) for v in vias]
+    via_records: list[tuple[float, float, float, str]] = [
+        (v.x, v.y, max(v.via_d / 2.0, v.hole_d / 2.0), v.net) for v in vias
+    ] + [
+        (v.x, v.y, max(v.via_d / 2.0, v.hole_d / 2.0), v.net) for v in pcb.footprint_vias
+    ]
     all_pads: list[PcbPad] = [p for c in pcb.components.values() for p in c.pads]
+    hole_records: list[tuple[float, float, float]] = [
+        (v.x, v.y, v.hole_d) for v in vias if v.hole_d > 0
+    ] + [
+        (v.x, v.y, v.hole_d) for v in pcb.footprint_vias if v.hole_d > 0
+    ] + [
+        (p.x, p.y, p.hole_d) for p in all_pads if p.hole_d > 0
+    ]
     fanout_tracks: list[TrackSpec] = []
     fanout_vias: list[ViaSpec] = []
 
@@ -2100,6 +2166,8 @@ def synthesize_post_route_fanout_and_pours(
     def _record_fanout_via(vs_new: ViaSpec, rad_new: float) -> None:
         fanout_vias.append(vs_new)
         via_records.append((vs_new.x, vs_new.y, rad_new, vs_new.net))
+        if vs_new.hole_d > 0:
+            hole_records.append((vs_new.x, vs_new.y, vs_new.hole_d))
         _index_via(vs_new.x, vs_new.y, rad_new, vs_new.net)
 
     hv_pads_all = [p for c in pcb.components.values() for p in c.pads if is_hv_net_name(p.net)]
@@ -2203,6 +2271,8 @@ def synthesize_post_route_fanout_and_pours(
                     for ox in (-20.0, 20.0):
                         for oy in (-20.0, 20.0):
                             vx, vy = round(p.x + ox, 2), round(p.y + oy, 2)
+                            if any(math.hypot(vx - hx, vy - hy) < (12.1 + hd) / 2.0 + 12.6 for hx, hy, hd in hole_records):
+                                continue
                             _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=24.2, hole_d=12.1), 12.1)
                             ep_vias_added += 1
 
@@ -2492,15 +2562,16 @@ def run_pcb_route_file(
     if engine == "hybrid":
         from .env_paths import detect_external_autorouters
 
-        ext = detect_external_autorouters(freerouting_jar)
-        if ext.get("freerouting_jar"):
+        ext = detect_external_autorouters()
+        resolved_jar = freerouting_jar or ext.freerouting_jar
+        if resolved_jar:
             fr_try = run_pcb_route_file(
                 project_path,
                 out_path=out_path,
                 engine="freerouting",
                 grid_mil=grid_mil,
                 with_fanout_and_pour=with_fanout_and_pour,
-                freerouting_jar=Path(ext["freerouting_jar"]),
+                freerouting_jar=Path(resolved_jar),
                 stackup_code=stackup_code,
                 board_plan=board_plan,
             )
@@ -2513,19 +2584,41 @@ def run_pcb_route_file(
     if engine == "freerouting":
         tmp_dsn = (out_path.parent if out_path else project_path.parent) / f"{pcb.title}_route.dsn"
         tmp_ses = (out_path.parent if out_path else project_path.parent) / f"{pcb.title}_route.ses"
-        export_pcb_to_dsn(pcb, tmp_dsn, skip_plane_nets_on_4layer=is_4layer)
-        fr_res = run_freerouting_headless(tmp_dsn, tmp_ses, freerouting_jar=freerouting_jar)
-        if not fr_res["ok"]:
-            return {"ok": False, "engine": "freerouting", "details": fr_res}
-        imp = import_ses_to_project(project_path, tmp_ses, out_path=out_path)
-        return {"ok": True, "engine": "freerouting", **imp}
+        try:
+            export_pcb_to_dsn(pcb, tmp_dsn, skip_plane_nets_on_4layer=is_4layer)
+            fr_res = run_freerouting_headless(tmp_dsn, tmp_ses, freerouting_jar=freerouting_jar)
+            if not fr_res["ok"]:
+                return {"ok": False, "engine": "freerouting", "details": fr_res}
+            imp = import_ses_to_project(project_path, tmp_ses, out_path=out_path)
+            from .provenance import record_build_provenance
+
+            fab_extra: dict[str, Any] | None = None
+            if board_plan is not None:
+                fab = board_plan.fabrication
+                fab_extra = {
+                    "fabrication": {
+                        "stackup": board_plan.stackup,
+                        "min_track_mil": fab.min_track_mil,
+                        "copper_clearance_mil": fab.copper_clearance_mil,
+                        "edge_clearance_mil": fab.edge_clearance_mil,
+                        "min_drill_mil": fab.min_drill_mil,
+                        "min_hole_gap_mil": fab.min_hole_gap_mil,
+                        "min_annular_ring_mil": fab.min_annular_ring_mil,
+                    }
+                }
+            record_build_provenance(Path(imp.get("written_path") or (out_path or project_path)), stage="pcb-route", extra=fab_extra)
+            return {"ok": True, "engine": "freerouting", **imp}
+        finally:
+            tmp_dsn.unlink(missing_ok=True)
+            tmp_ses.unlink(missing_ok=True)
 
     # v1.2.0 Industrial 4-Layer Order: Fan out plane power/GND pads FIRST on empty copper (100% connection,
     # LQFP inward-belly fanout keeps outer perimeter open), then route signals cleanly around those fanouts!
     pre_fanout_tracks: list[TrackSpec] = []
     pre_fanout_vias: list[ViaSpec] = []
     pre_fanout_stats: dict[str, Any] = {}
-    do_pre_plane_fanout = is_4layer and with_fanout_and_pour and board_plan is None
+    use_4l_plane_fanout = is_4layer and with_fanout_and_pour and (board_plan is None or not board_plan.nets)
+    do_pre_plane_fanout = use_4l_plane_fanout
     if do_pre_plane_fanout:
         # Preserve only pad-valid AN2867 crystal tracks as obstacles during pre-route plane fanout so adjacent VDD/GND
         # pins fan inward cleanly without phantom-blocking pads crossed by invalid candidate crystal tracks.
@@ -2577,7 +2670,7 @@ def run_pcb_route_file(
     pours: list[PourSpec] = []
     pour_stats: dict[str, Any] = {}
 
-    if with_fanout_and_pour and board_plan is not None:
+    if with_fanout_and_pour and board_plan is not None and not use_4l_plane_fanout:
         if any(p.net == "GND" for c in pcb.components.values() for p in c.pads):
             x1, y1, x2, y2 = pcb.board_bbox
             inset = max(30.0, board_plan.fabrication.edge_clearance_mil)
@@ -2630,7 +2723,21 @@ def run_pcb_route_file(
 
     provenance = check_artifact_freshness(project_path)
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
-    record_build_provenance(written, stage="pcb-route")
+    fab_extra: dict[str, Any] | None = None
+    if board_plan is not None:
+        fab = board_plan.fabrication
+        fab_extra = {
+            "fabrication": {
+                "stackup": board_plan.stackup,
+                "min_track_mil": fab.min_track_mil,
+                "copper_clearance_mil": fab.copper_clearance_mil,
+                "edge_clearance_mil": fab.edge_clearance_mil,
+                "min_drill_mil": fab.min_drill_mil,
+                "min_hole_gap_mil": fab.min_hole_gap_mil,
+                "min_annular_ring_mil": fab.min_annular_ring_mil,
+            }
+        }
+    record_build_provenance(written, stage="pcb-route", extra=fab_extra)
 
     used_engine = r_res["engine"]
     out_payload: dict[str, Any] = {

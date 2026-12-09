@@ -85,6 +85,17 @@ function readExistingPlacements(projectDir) {
   return out;
 }
 
+function rmSafe(target) {
+  let st;
+  try { st = fs.lstatSync(target); } catch { return; }
+  if (st.isDirectory()) {
+    for (const child of fs.readdirSync(target)) rmSafe(path.join(target, child));
+    try { fs.rmdirSync(target); } catch {}
+  } else {
+    try { fs.unlinkSync(target); } catch {}
+  }
+}
+
 function safeClean(dir) {
   const entries = fs.readdirSync(dir);
   const index = entries.find((e) => e.endsWith('.eprj3'));
@@ -99,7 +110,7 @@ function safeClean(dir) {
   }
   for (const e of entries) {
     if (SKILL_OWNED.includes(e) || e.endsWith('.eprj3') || e === '.easyeda-pro-client.json') {
-      fs.rmSync(path.join(dir, e), { recursive: true, force: true });
+      rmSafe(path.join(dir, e));
     }
   }
 }
@@ -620,7 +631,7 @@ function main() {
   if (opts['dry-run'] && usesClient) die('client-library projects support --plan; real client import and verification require an actual build');
   const dir = rehearsal ? fs.mkdtempSync(path.join(os.tmpdir(), 'eprj3-preview-')) : requestedDir;
   if (rehearsal) process.on('exit', () => {
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { rmSafe(dir); } catch { /* best effort */ }
   });
   if (fs.existsSync(dir) && fs.readdirSync(dir).length) {
     if (!opts.force) die(`${dir} is not empty — pass --force to rebuild it`);
@@ -1092,7 +1103,7 @@ function main() {
   // and validated, so the deliverable is self-contained (cleanup.js does the
   // same thing by hand).
   try {
-    if (!opts['keep-tmp']) fs.rmSync(path.join(dir, '.tmp'), { recursive: true, force: true });
+    if (!opts['keep-tmp']) rmSafe(path.join(dir, '.tmp'));
   } catch (e) {
     // Windows file locks (EPERM/EBUSY) must not turn a finished build into a
     // failure — the staging dir is removable later with cleanup.js

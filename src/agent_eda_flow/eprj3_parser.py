@@ -128,6 +128,7 @@ class ParsedPcb:
     pours: list[PcbPour]
     poured_count: int
     silk_texts: list[PcbSilkText]
+    footprint_vias: list[PcbVia] = field(default_factory=list)
 
 
 def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
@@ -343,6 +344,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
             continue
         title = ""
         pads: list[dict[str, Any]] = []
+        fp_vias: list[dict[str, Any]] = []
         outline_pts: list[tuple[float, float]] = []
         for rid, (_t, rtype, body) in d.records.items():
             if rtype == "META":
@@ -363,9 +365,31 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                         "hole_d": float(hole.get("width") or 0.0) if isinstance(hole, dict) else 0.0,
                     }
                 )
+            elif rtype == "VIA":
+                fp_vias.append(
+                    {
+                        "elem_id": rid,
+                        "cx": float(body.get("centerX") or 0.0),
+                        "cy": float(body.get("centerY") or 0.0),
+                        "hole_d": float(body.get("holeDiameter") or 0.0),
+                        "via_d": float(body.get("viaDiameter") or 24.0),
+                    }
+                )
+            elif rtype == "HOLE":
+                hd = float(body.get("diameter") or body.get("holeDiameter") or 0.0)
+                if hd > 0.0:
+                    fp_vias.append(
+                        {
+                            "elem_id": rid,
+                            "cx": float(body.get("centerX") or 0.0),
+                            "cy": float(body.get("centerY") or 0.0),
+                            "hole_d": hd,
+                            "via_d": hd,
+                        }
+                    )
             elif rtype == "POLY" and int(body.get("layerId") or 0) in {3, 48}:
                 outline_pts.extend(parse_path_points(body.get("path")))
-        fp_map[d.uuid] = {"title": title, "pads": pads, "outline_pts": outline_pts}
+        fp_map[d.uuid] = {"title": title, "pads": pads, "vias": fp_vias, "outline_pts": outline_pts}
     return fp_map
 
 
@@ -383,7 +407,14 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 selected = d
                 break
         if selected is None:
-            raise ValueError(f"PCB document '{pcb_title}' not found")
+            if len(pcb_docs) == 1:
+                selected = pcb_docs[0]
+            else:
+                avail = [
+                    str((d.records.get("META") or (0, "", {}))[2].get("title") or d.uuid)
+                    for d in pcb_docs
+                ]
+                raise ValueError(f"PCB document '{pcb_title}' not found; available: {avail}")
     else:
         # Pick the richest active PCB doc (most COMPONENT + LINE records)
         selected = max(
@@ -549,13 +580,14 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             )
 
     components: dict[str, PcbComponent] = {}
+    footprint_vias: list[PcbVia] = []
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
         des = ca.get("Designator", "").strip() or cid
         fp_uuid = ca.get("Footprint", "")
         dev_uuid = ca.get("Device", "")
         dev_meta = dev_lookup.get(dev_uuid, {})
-        fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": [], "outline_pts": []})
+        fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": [], "vias": [], "outline_pts": []})
 
         cx = float(cbody.get("x") or 0.0)
         cy = float(cbody.get("y") or 0.0)
@@ -603,6 +635,23 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             wy = cy + lx * sin_a + oy * cos_a
             extent_pts.append((wx, wy))
 
+        for rv in fp_info.get("vias", []):
+            lx = -rv["cx"] if clayer == 2 else rv["cx"]
+            ly = rv["cy"]
+            wx = cx + lx * cos_a - ly * sin_a
+            wy = cy + lx * sin_a + ly * cos_a
+            vnet = pad_nets_by_elem.get((cid, rv["elem_id"]), "")
+            footprint_vias.append(
+                PcbVia(
+                    via_id=f"{cid}:{rv['elem_id']}",
+                    net=vnet,
+                    x=wx,
+                    y=wy,
+                    hole_d=rv["hole_d"],
+                    via_d=rv["via_d"],
+                )
+            )
+
         if not extent_pts:
             extent_pts = [(cx - 25.0, cy - 25.0), (cx + 25.0, cy + 25.0)]
 
@@ -648,6 +697,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         pours=pours,
         poured_count=poured_count,
         silk_texts=silk_texts,
+        footprint_vias=footprint_vias,
     )
 
 

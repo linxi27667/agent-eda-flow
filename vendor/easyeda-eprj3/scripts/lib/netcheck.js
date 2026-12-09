@@ -25,14 +25,18 @@ function compare(all, baseOf, noConnect = new Set()) {
   };
   const schByPin = new Map();   // "REF.pin" -> net
   const schNets = new Map();    // net -> Set("REF.pin")
+  const schNetsByRef = new Map(); // REF -> Set(net)
   for (const s of all.perSheet) {
     for (const net of s.netlist.nets) {
       for (const p of net.pins) {
         if (p.ref === '?') continue;
-        const key = `${norm(p.ref)}.${p.num}`;
+        const nRef = norm(p.ref);
+        const key = `${nRef}.${p.num}`;
         schByPin.set(key, net.name);
         if (!schNets.has(net.name)) schNets.set(net.name, new Set());
         schNets.get(net.name).add(key);
+        if (!schNetsByRef.has(nRef)) schNetsByRef.set(nRef, new Set());
+        schNetsByRef.get(nRef).add(net.name);
       }
     }
   }
@@ -76,9 +80,15 @@ function compare(all, baseOf, noConnect = new Set()) {
     // pads without a schematic counterpart
     for (const [key, net] of pcbByPin) {
       if (!schByPin.has(key)) {
+        const dotIdx = key.lastIndexOf('.');
+        const ref = dotIdx >= 0 ? key.slice(0, dotIdx) : key;
+        const padNum = dotIdx >= 0 ? key.slice(dotIdx + 1) : '';
+        // Skip anonymous EasyEDA Pro SYS_LIB thermal via / EP sub-pads (`e36..e39`) when the
+        // part's schematic symbol already owns that net on another physical pin (e.g. GND).
+        if (/^e\d+$/.test(padNum) && schNetsByRef.get(ref)?.has(net)) continue;
         issues.push({ code: 'EXTRA_PAD', pin: key, net, pcb: pcbDoc.pcb,
           msg: `PCB pad ${key} is on net "${net}" but the schematic has no such pin`,
-          fix: `add pin ${key.split('.')[1]} to parts[].pins of ${key.split('.')[0]}, or use a symbol whose pins match the footprint` });
+          fix: `add pin ${padNum} to parts[].pins of ${ref}, or use a symbol whose pins match the footprint` });
       }
     }
     // parts present on one side only

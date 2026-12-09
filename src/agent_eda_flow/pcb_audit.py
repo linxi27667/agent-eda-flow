@@ -416,7 +416,7 @@ def audit_pcb_geometry(
         )
 
     # --- Gate P8: Exposed Thermal Pad (EP) Missing GND Thermal Vias ---
-    gnd_vias = [v for v in pcb.vias if v.net.upper() in {"GND", "PGND", "AGND"}]
+    gnd_vias = [v for v in (*pcb.vias, *pcb.footprint_vias) if v.net.upper() in {"GND", "PGND", "AGND"}]
     for des, comp in pcb.components.items():
         if not des.upper().startswith("U"):
             continue

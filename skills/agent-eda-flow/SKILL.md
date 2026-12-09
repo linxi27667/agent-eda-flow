@@ -1,9 +1,9 @@
 ---
 name: agent-eda-flow
-description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.8.0, 50 CLI / 53 MCP + 16 篇实战手册): 去AI感瑞士工程风展台生成器(showcase/eda_generate_showcase)、真机零 DRC 闭环与工作区建档发布，严格禁止嘉立创自带自动布局/自动布线，全权由 Agent 结合知识库（无知识库则纯靠本仓库规范与工具）按 6 阶段规范路径完成：Phase 0 建档/规则/真库内省与叠层阻抗 -> Phase 1 先画原理图与原生 sch-drc -> Phase 2 规则驱动 Layout -> Phase 3 规则驱动布线 -> Phase 4 摆放丝印 -> Phase 5 终局再 Layout 微调、重建铺铜、真客户端 pcb-drc/制板导出/工作区发布与开窗、S2.5全栈真签核、C11 交接与静态展台生成。"
+description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.9.0, 50 CLI / 53 MCP + 16 篇实战手册): 真机实测加固、中文路径与自由格式 ECO 自愈、去AI感瑞士工程风展台生成器(showcase/eda_generate_showcase)、真机零 DRC 闭环与工作区建档发布，严格禁止嘉立创自带自动布局/自动布线，全权由 Agent 结合知识库（无知识库则纯靠本仓库规范与工具）按 6 阶段规范路径完成：Phase 0 建档/规则/真库内省与叠层阻抗 -> Phase 1 先画原理图与原生 sch-drc -> Phase 2 规则驱动 Layout -> Phase 3 规则驱动布线 -> Phase 4 摆放丝印 -> Phase 5 终局再 Layout 微调、重建铺铜、真客户端 pcb-drc/制板导出/工作区发布与开窗、S2.5全栈真签核、C11 交接与静态展台生成。"
 ---
 
-# `agent-eda-flow` — Agent 主导「先看进度分流 → 原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.8.0`）
+# `agent-eda-flow` — Agent 主导「先看进度分流 → 原理图 → 规则 Layout → 规则布线 → 丝印 → 终调签核」全流程技能（`v1.9.0`）
 
 > **架构红线、先看进度与双模式规则**：
 > 1. **Step 0 开局先看进度（三路分流）**：先运行 `uv run agent-eda roadmap --path <PROJ>` 或 `workflow-check --path <PROJ>`。**若已有原理图（`from_existing_schematic`），禁止推倒重画原理图！仅做只读体检（`pinmux-check`/`audit`/`physics`）无误后直接进 Phase 2 Layout**；半成品 PCB 则从当前缺失关口续跑；空白项目才从 Phase 1 画起。

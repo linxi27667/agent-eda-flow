@@ -85,6 +85,70 @@ def _http_post_json(url: str, headers: dict[str, str], payload: dict[str, Any], 
         raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:500]}") from exc
 
 
+def _http_post_openai_stream(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """Post OpenAI chat completion with SSE streaming and reassemble delta tool_calls cleanly."""
+    stream_payload = {**payload, "stream": True}
+    data = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **headers}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            finish_reason: str | None = None
+            tc_by_idx: dict[int, dict[str, Any]] = {}
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                c0 = (chunk.get("choices") or [{}])[0]
+                if c0.get("finish_reason") is not None:
+                    finish_reason = c0.get("finish_reason")
+                delta = c0.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(str(delta["content"]))
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(str(delta["reasoning_content"]))
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index", 0))
+                    slot = tc_by_idx.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        slot["type"] = str(tc["type"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += str(fn["arguments"])
+            msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+            if reasoning_parts:
+                msg["reasoning_content"] = "".join(reasoning_parts)
+            if tc_by_idx:
+                msg["tool_calls"] = [tc_by_idx[k] for k in sorted(tc_by_idx)]
+            return {"choices": [{"finish_reason": finish_reason, "message": msg}]}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:500]}") from exc
+
+
 def _openai_tools_schema() -> list[dict[str, Any]]:
     return [
         {
@@ -188,7 +252,7 @@ def _run_task_openai(
     final_text = ""
 
     for _ in range(max_turns):
-        resp = _http_post_json(url, headers, {"model": model, "messages": messages, "tools": tools, "temperature": 0})
+        resp = _http_post_openai_stream(url, headers, {"model": model, "messages": messages, "tools": tools, "temperature": 0})
         choice = (resp.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         messages.append(msg)

@@ -803,7 +803,9 @@ def plan_ground_stitch_vias(
     all_pads = [p for c in pcb.components.values() for p in c.pads]
     hv_pads = [p for p in all_pads if p.net in hv_nets]
     hv_tracks = [t for t in pcb.tracks if t.net in hv_nets]
-    existing_vias = [(v.x, v.y, v.via_d / 2.0) for v in pcb.vias]
+    existing_vias = [
+        (v.x, v.y, max(v.via_d / 2.0, v.hole_d / 2.0)) for v in (*pcb.vias, *pcb.footprint_vias)
+    ]
     planned: list[ViaSpec] = []
 
     def _is_clear(x: float, y: float) -> bool:

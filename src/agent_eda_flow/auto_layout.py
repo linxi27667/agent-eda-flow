@@ -62,9 +62,13 @@ def run_autonomous_layout(
             raise ValueError(
                 f"Requested stackup {stackup_code} disagrees with board plan {board_plan.stackup}"
             )
-        if engine != "builtin":
+        if engine not in {"builtin", "hybrid", "freerouting"}:
             raise ValueError(
-                "Board-plan routing requires the builtin engine, which uses per-net rules"
+                "Board-plan routing requires engine 'builtin', 'hybrid', or 'freerouting' (when nets list is empty)"
+            )
+        if engine == "freerouting" and board_plan.nets:
+            raise ValueError(
+                "Board-plan per-net rules require engine 'builtin' or 'hybrid'; freerouting-only cannot enforce board_plan.nets"
             )
         return _run_board_plan(
             src,
@@ -75,25 +79,119 @@ def run_autonomous_layout(
             svg_out,
             ibom_out,
             native_verify=native_verify,
+            engine=engine,
+            freerouting_jar=freerouting_jar,
+            with_ground_stitch=with_ground_stitch,
         )
     if native_verify:
         raise ValueError("Native verification requires a board plan")
 
     work_target = out_path.resolve() if out_path is not None else src
-    if src.is_dir() and work_target != src and work_target.suffix.lower() != ".epcb2":
-        if work_target.exists():
-            shutil.rmtree(work_target)
-        shutil.copytree(src, work_target)
-        placement_source, placement_out = work_target, None
-    else:
-        placement_source, placement_out = src, work_target if work_target != src else None
+    eff_stackup = stackup_code or "JLC04161H-7628"
+    if src.is_dir() and work_target.suffix.lower() != ".epcb2":
+        if work_target != src:
+            if work_target.exists():
+                shutil.rmtree(work_target)
+            shutil.copytree(src, work_target)
+        with tempfile.TemporaryDirectory(
+            prefix=".eda-auto-snap-", dir=work_target.parent
+        ) as snap_tmp:
+            snap_dir = Path(snap_tmp) / "src"
+            shutil.copytree(src, snap_dir)
+            place_res = run_pcb_place_file(
+                work_target,
+                out_path=None,
+                seed=seed,
+                auto_resize_board=auto_resize_board,
+            )
+            result = _route_and_verify(
+                work_target,
+                place_res,
+                eff_stackup,
+                grid_mil,
+                engine=engine,
+                freerouting_jar=freerouting_jar,
+                with_ground_stitch=with_ground_stitch,
+            )
+            if not result["ok"]:
+                def _nonplan_rank(res: dict[str, Any]) -> tuple[bool, int, int]:
+                    unrouted = len(res["routing"].get("unrouted") or [])
+                    drc = (res["signoff"].get("eprj3_gates") or {}).get("drc")
+                    drc_score = drc.get("score") if isinstance(drc, dict) else None
+                    return (not res["ok"], unrouted, -(drc_score or 0))
+
+                best_rank = _nonplan_rank(result)
+                best_dir: Path | None = None
+                best_res = result
+                fallback_candidates = [
+                    (seed, max(1.0, grid_mil * 0.8)),
+                    (seed + 1, grid_mil),
+                    (seed + 1, max(1.0, grid_mil * 0.8)),
+                ]
+                for idx, (cand_seed, cand_grid) in enumerate(dict.fromkeys(fallback_candidates)):
+                    if (cand_seed, cand_grid) == (seed, grid_mil):
+                        continue
+                    attempt_dir = Path(snap_tmp) / f"attempt-{idx + 1}"
+                    shutil.copytree(snap_dir, attempt_dir)
+                    cand_place = run_pcb_place_file(
+                        attempt_dir,
+                        out_path=None,
+                        seed=cand_seed,
+                        auto_resize_board=auto_resize_board,
+                    )
+                    cand_res = _route_and_verify(
+                        attempt_dir,
+                        cand_place,
+                        eff_stackup,
+                        cand_grid,
+                        engine=engine,
+                        freerouting_jar=freerouting_jar,
+                        with_ground_stitch=with_ground_stitch,
+                    )
+                    cand_rank = _nonplan_rank(cand_res)
+                    if cand_rank < best_rank:
+                        best_rank = cand_rank
+                        best_dir = attempt_dir
+                        best_res = cand_res
+                    if cand_res["ok"]:
+                        break
+                if best_dir is not None:
+                    for item in list(work_target.iterdir()):
+                        if item.is_dir():
+                            shutil.rmtree(item)
+                        else:
+                            item.unlink()
+                    for item in best_dir.iterdir():
+                        dest = work_target / item.name
+                        if item.is_dir():
+                            shutil.copytree(item, dest)
+                        else:
+                            shutil.copy2(item, dest)
+                    for stage in ("placement", "routing", "silkscreen"):
+                        if "written_path" in best_res.get(stage, {}):
+                            wp = Path(best_res[stage]["written_path"])
+                            if wp.is_relative_to(best_dir):
+                                best_res[stage]["written_path"] = str(
+                                    work_target / wp.relative_to(best_dir)
+                                )
+                    lint = (best_res.get("signoff", {}).get("eprj3_gates") or {}).get("lint_layout")
+                    if isinstance(lint, dict):
+                        for sheet in lint.get("sheets", []):
+                            sf = Path(sheet["file"])
+                            if sf.is_relative_to(best_dir):
+                                sheet["file"] = str(work_target / sf.relative_to(best_dir))
+                    result = best_res
+        result["artifacts"] = _render_artifacts(work_target, svg_out, ibom_out)
+        return result
+
+    placement_source, placement_out = src, work_target if work_target != src else None
     place_res = run_pcb_place_file(
         placement_source, out_path=placement_out, seed=seed, auto_resize_board=auto_resize_board
     )
     result = _route_and_verify(
         work_target,
         place_res,
-        stackup_code or "JLC04161H-7628",
+        eff_stackup,
         grid_mil,
         engine=engine,
         freerouting_jar=freerouting_jar,
@@ -166,6 +264,9 @@ def _run_board_plan(
     ibom_out: Path | None,
     *,
     native_verify: bool,
+    engine: str = "builtin",
+    freerouting_jar: Path | None = None,
+    with_ground_stitch: bool = False,
 ) -> dict[str, Any]:
     if not math.isfinite(grid_mil) or not 1 <= grid_mil <= 100:
         raise ValueError("Board-plan routing grid must be between 1 and 100 mil")
@@ -248,8 +349,16 @@ def _run_board_plan(
             work = scratch / f"attempt-{index + 1}"
             shutil.copytree(template, work)
             placement = run_pcb_place_file(work, seed=candidate_seed, board_plan=plan)
+            eff_engine = "freerouting" if engine == "freerouting" else "builtin"
             result = _route_and_verify(
-                work, placement, plan.stackup, candidate_grid, board_plan=plan
+                work,
+                placement,
+                plan.stackup,
+                candidate_grid,
+                engine=eff_engine,
+                freerouting_jar=freerouting_jar,
+                board_plan=plan,
+                with_ground_stitch=with_ground_stitch,
             )
             pcb = parse_pcb_from_docs(load_project_docs(work))
             intact = pcb.board_outline == source_pcb.board_outline and _pad_assignments(
@@ -264,8 +373,9 @@ def _run_board_plan(
             attempt = {
                 "seed": candidate_seed,
                 "grid_mil": candidate_grid,
+                "engine": eff_engine,
                 "passed": result["ok"],
-                "unrouted": len(result["routing"]["unrouted"]),
+                "unrouted": len(result["routing"].get("unrouted") or []),
                 "drc_score": drc_score,
                 "failed_plan_checks": failed_checks,
             }
@@ -281,6 +391,50 @@ def _run_board_plan(
                 selected = (rank, work, result, index)
             if result["ok"]:
                 break
+        if engine == "hybrid" and selected is not None and not selected[2]["ok"]:
+            from .env_paths import detect_external_autorouters
+
+            ext = detect_external_autorouters()
+            resolved_jar = freerouting_jar or ext.freerouting_jar
+            if resolved_jar:
+                fr_work = scratch / "attempt-hybrid-fr"
+                shutil.copytree(template, fr_work)
+                fr_place = run_pcb_place_file(fr_work, seed=seed, board_plan=plan)
+                fr_res = _route_and_verify(
+                    fr_work,
+                    fr_place,
+                    plan.stackup,
+                    grid_mil,
+                    engine="hybrid",
+                    freerouting_jar=Path(resolved_jar),
+                    board_plan=plan,
+                    with_ground_stitch=with_ground_stitch,
+                )
+                fr_pcb = parse_pcb_from_docs(load_project_docs(fr_work))
+                fr_intact = fr_pcb.board_outline == source_pcb.board_outline and _pad_assignments(
+                    fr_pcb
+                ) == _pad_assignments(source_pcb)
+                fr_signoff = fr_res["signoff"]
+                fr_signoff["outline_and_pad_nets_preserved"] = fr_intact
+                fr_res["ok"] &= fr_intact
+                fr_drc = fr_signoff["eprj3_gates"]["drc"]
+                fr_drc_score = fr_drc.get("score") if isinstance(fr_drc, dict) else None
+                fr_failed = sum(not check["passed"] for check in fr_signoff["board_plan"]["checks"])
+                fr_unrouted = len(fr_res["routing"].get("unrouted") or [])
+                attempts.append(
+                    {
+                        "seed": seed,
+                        "grid_mil": grid_mil,
+                        "engine": "hybrid_freerouting",
+                        "passed": fr_res["ok"],
+                        "unrouted": fr_unrouted,
+                        "drc_score": fr_drc_score,
+                        "failed_plan_checks": fr_failed,
+                    }
+                )
+                fr_rank = (not fr_res["ok"], not fr_intact, fr_failed, -(fr_drc_score or 0), fr_unrouted)
+                if fr_rank < selected[0]:
+                    selected = (fr_rank, fr_work, fr_res, len(attempts) - 1)
         assert selected is not None
         _, work, result, index = selected
         published = work
@@ -300,6 +454,21 @@ def _run_board_plan(
             result["signoff"]["native"] = native
             result["ok"] &= native["passed"]
         shutil.copytree(published, out)
+    record_build_provenance(
+        out,
+        stage="auto-layout",
+        extra={
+            "fabrication": {
+                "stackup": plan.stackup,
+                "min_track_mil": plan.fabrication.min_track_mil,
+                "copper_clearance_mil": plan.fabrication.copper_clearance_mil,
+                "edge_clearance_mil": plan.fabrication.edge_clearance_mil,
+                "min_drill_mil": plan.fabrication.min_drill_mil,
+                "min_hole_gap_mil": plan.fabrication.min_hole_gap_mil,
+                "min_annular_ring_mil": plan.fabrication.min_annular_ring_mil,
+            }
+        },
+    )
 
     result["target_path"] = str(out)
     for stage in ("placement", "routing", "silkscreen"):
