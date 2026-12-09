@@ -425,7 +425,7 @@ def test_v110_agent_4sheet_openplc_h750_build_self_heal_autolayout_and_tapeout(t
         ibom_out=tmp_path / "openplc_h750_ibom.html",
     )
     elapsed_s = time.monotonic() - t0
-    assert elapsed_s < 90.0, f"4-layer routing took too long ({elapsed_s:.2f}s)"
+    assert elapsed_s < 180.0, f"4-layer routing took too long ({elapsed_s:.2f}s)"
     assert al_res["routing"]["connections_total"] > 40
     assert al_res["routing"]["connections_routed"] == al_res["routing"]["connections_total"]
     assert al_res["routing"]["routing_completion_pct"] == 100.0

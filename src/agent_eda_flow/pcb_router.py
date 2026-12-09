@@ -258,12 +258,13 @@ def _rescue_unrouted_fine_grid(
     has_fine_pitch: bool = True,
     clearance_mil: float = 10.0,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
-    """Multi-round priority-bump pre-rasterized `7.5 mil` 2-layer A* rescue pass (zero shorts, solves pin box-ins)."""
+    """Multi-round accumulated priority-bump pre-rasterized `7.5 mil` 2-layer A* rescue pass (zero shorts)."""
     if not unrouted_edges:
         return [], [], []
     order = list(unrouted_edges)
+    seen_bumped: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
     best: tuple[int, list[TrackSpec], list[ViaSpec], list[dict[str, Any]]] | None = None
-    for _round in range(3):
+    for _round in range(4):
         nt, nv, su = _rescue_unrouted_fine_grid_once(
             pcb,
             order,
@@ -279,9 +280,19 @@ def _rescue_unrouted_fine_grid(
             best = (len(su), nt, nv, su)
         if not su:
             break
-        failed_sigs = {(item["net"], tuple(item["from"]), tuple(item["to"])) for item in su}
-        front = [e for e in order if (e[0], (round(e[1].x, 1), round(e[1].y, 1)), (round(e[2].x, 1), round(e[2].y, 1))) in failed_sigs]
-        rest = [e for e in order if (e[0], (round(e[1].x, 1), round(e[1].y, 1)), (round(e[2].x, 1), round(e[2].y, 1))) not in failed_sigs]
+        new_sigs = [(item["net"], tuple(item["from"]), tuple(item["to"])) for item in su]
+        for sig in new_sigs:
+            if sig in seen_bumped:
+                seen_bumped.remove(sig)
+            seen_bumped.insert(0, sig)
+        bumped_set = set(seen_bumped)
+        sig_rank = {sig: idx for idx, sig in enumerate(seen_bumped)}
+
+        def _edge_sig(e: tuple[str, PcbPad, PcbPad, float]) -> tuple[str, tuple[float, float], tuple[float, float]]:
+            return (e[0], (round(e[1].x, 1), round(e[1].y, 1)), (round(e[2].x, 1), round(e[2].y, 1)))
+
+        front = sorted([e for e in order if _edge_sig(e) in bumped_set], key=lambda e: sig_rank[_edge_sig(e)])
+        rest = [e for e in order if _edge_sig(e) not in bumped_set]
         if not front or not rest:
             break
         order = front + rest
@@ -1511,8 +1522,14 @@ def route_pcb_builtin(
         return None
 
     corridor_cells = max(24, int(round(450.0 / grid_mil))) if (nx * ny >= 18_000 and fabrication is None) else None
-    eff_passes = min(max_passes, 6) if len(connections) >= 120 else max_passes
+    if has_fine_pitch and fabrication is None:
+        eff_passes = min(max_passes, 4)
+    elif len(connections) >= 120:
+        eff_passes = min(max_passes, 6)
+    else:
+        eff_passes = max_passes
     failed_priority: set[int] = set()
+    prev_failed_count = len(connections) + 1
 
     for p_idx in range(eff_passes):
         present_pen = 14.0 * (2.2 ** p_idx)
@@ -1552,8 +1569,9 @@ def route_pcb_builtin(
 
         congested_nodes = [nd for nd, nets_s in node_usage.items() if len(nets_s) > 1]
         failed_priority = {cid for cid in range(len(connections)) if cid not in routed_paths}
-        if not congested_nodes and not failed_priority:
+        if not congested_nodes and (not failed_priority or (p_idx >= 2 and len(failed_priority) >= prev_failed_count)):
             break
+        prev_failed_count = len(failed_priority)
         for nd in congested_nodes:
             history_cost[nd] = history_cost.get(nd, 0.0) + 1.8
 
