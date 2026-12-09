@@ -210,18 +210,26 @@ def check_artifact_freshness(
     )
     executed_stages = list(manifest.get("executed_stages") or [])
 
+    spec_file = p / SPEC_FILENAME
+    has_agent_spec = spec_file.is_file()
+
     warnings: list[str] = []
     stale = False
+    external_origin = False
     reason = "fresh"
 
     if not artifact_version:
-        stale = True
-        reason = "missing_generator_manifest"
-        warnings.append(
-            f"warn: this project has no {TOOL_NAME} generator version stamp "
-            f"(built before v1.6.0 or externally); current tool is v{cur_ver}. "
-            "Gate rules may have changed — rerun `sch-build` before trusting signoff results."
-        )
+        if has_agent_spec:
+            stale = True
+            reason = "legacy_agent_build_without_manifest"
+            warnings.append(
+                f"warn: this {TOOL_NAME} project contains `{SPEC_FILENAME}` but has no generator version manifest "
+                f"(likely built by v1.5.0 or earlier); current tool is v{cur_ver}. "
+                "Gate rules changed since then — rerun `sch-build` before trusting signoff results."
+            )
+        else:
+            external_origin = True
+            reason = "external_eprj3"
     elif parse_semver(artifact_version) < parse_semver(cur_ver):
         stale = True
         reason = "older_generator_version"
@@ -235,8 +243,7 @@ def check_artifact_freshness(
     # Check on-disk schematic spec drift against recorded build hash
     spec_drift = False
     current_spec_sha: str | None = None
-    spec_file = p / SPEC_FILENAME
-    if spec_file.is_file():
+    if has_agent_spec:
         try:
             spec_obj = json.loads(spec_file.read_text(encoding="utf-8"))
             if isinstance(spec_obj, dict):
@@ -258,6 +265,7 @@ def check_artifact_freshness(
         "fresh": (not stale) and (not spec_drift),
         "stale": stale,
         "spec_drift": spec_drift,
+        "external_origin": external_origin,
         "reason": reason,
         "artifact_version": artifact_version,
         "current_version": cur_ver,

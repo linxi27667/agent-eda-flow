@@ -205,12 +205,26 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     assert "v1.1.0" in p_rt.stderr
     assert json.loads(manifest_p.read_text(encoding="utf-8"))["generator"]["version"] == "1.1.0"
 
-    # --strict-freshness MUST fail signoff
-    p_strict = _run_cli("tapeout-signoff", "--path", str(board_dir), "--strict-freshness")
-    assert p_strict.returncode == 1
-    ts_strict = json.loads(p_strict.stdout)
-    assert ts_strict["verdict"] == "FAIL"
-    assert any(f["code"] == "STALE_ARTIFACT" for f in ts_strict["findings"])
+    # Default tapeout-signoff (strict_freshness=True by default!) MUST FAIL on stale v1.1.0 + spec drift
+    p_default_stale = _run_cli("tapeout-signoff", "--path", str(board_dir))
+    assert p_default_stale.returncode == 1
+    ts_default_stale = json.loads(p_default_stale.stdout)
+    assert ts_default_stale["verdict"] == "FAIL"
+    assert any(f["code"] == "STALE_ARTIFACT" for f in ts_default_stale["findings"])
+
+    # Also test legacy v1.1–v1.5 build (has agent_sch_spec.json, no manifest & no .eprj3 config stamp) -> MUST FAIL by default!
+    manifest_p.unlink()
+    eprj3_idx = next(board_dir.glob("*.eprj3"))
+    idx_obj = json.loads(eprj3_idx.read_text(encoding="utf-8"))
+    idx_obj.get("config", {}).pop("agent_eda_flow", None)
+    eprj3_idx.write_text(json.dumps(idx_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    p_legacy = _run_cli("tapeout-signoff", "--path", str(board_dir))
+    assert p_legacy.returncode == 1
+    ts_legacy = json.loads(p_legacy.stdout)
+    assert ts_legacy["verdict"] == "FAIL"
+    assert ts_legacy["provenance"]["reason"] == "legacy_agent_build_without_manifest"
+    assert any(f["code"] == "STALE_ARTIFACT" for f in ts_legacy["findings"])
 
     # 2. Simulate a stale v1.1 project whose spec lacks NC declarations for unused MCU pins
     #    (keeps PCB LVS 100% clean while triggering real schematic E001 ERC errors!)
@@ -220,8 +234,8 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
             del pins[pno]
     on_disk_spec_p.write_text(json.dumps(on_disk_spec, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Default full-stack tapeout-signoff MUST FAIL even though LVS has 0 errors!
-    p_broken = _run_cli("tapeout-signoff", "--path", str(board_dir))
+    # Even with --allow-stale, default full-stack tapeout-signoff MUST FAIL on ERC > 0 despite LVS == 0!
+    p_broken = _run_cli("tapeout-signoff", "--path", str(board_dir), "--allow-stale")
     assert p_broken.returncode == 1, p_broken.stdout
     ts_broken = json.loads(p_broken.stdout)
     assert ts_broken["verdict"] == "FAIL"
@@ -230,8 +244,8 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     assert ts_broken["summary"]["sch_gate_failures"] > 0
     assert any(f["code"] == "EPRJ3_ERC_ERROR" for f in ts_broken["findings"])
 
-    # Explicit --lvs-only remains available for pure LVS checks
-    p_lvs_only = _run_cli("tapeout-signoff", "--path", str(board_dir), "--lvs-only")
+    # Explicit --lvs-only --allow-stale remains available for pure legacy LVS checks
+    p_lvs_only = _run_cli("tapeout-signoff", "--path", str(board_dir), "--lvs-only", "--allow-stale")
     assert p_lvs_only.returncode == 0
     assert json.loads(p_lvs_only.stdout)["verdict"] == "PASS"
 

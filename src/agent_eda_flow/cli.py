@@ -321,7 +321,8 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100% recall check)")
     p_tp.add_argument("--require-full-fab", action="store_true", help="Return exit code 2 (UNMEASURED) if Gerber/BOM/CPL inputs are missing")
     p_tp.add_argument("--lvs-only", action="store_true", help="Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only")
-    p_tp.add_argument("--strict-freshness", action="store_true", help="Fail sign-off if artifact generator version is older or spec_sha256 drifted")
+    p_tp.add_argument("--strict-freshness", action="store_true", default=True, help="Fail sign-off if artifact generator version is older or spec_sha256 drifted (enabled by default)")
+    p_tp.add_argument("--allow-stale", action="store_true", help="Opt out of default strict freshness guard when auditing legacy or drifted artifacts")
     p_tp.add_argument("--report-md", default=None, help="Optional output path for single-page Markdown sign-off card (SIGNOFF_SUMMARY.md)")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
@@ -800,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
             self_test_golden=args.self_test,
             require_full_fab=args.require_full_fab,
             lvs_only=args.lvs_only,
-            strict_freshness=args.strict_freshness,
+            strict_freshness=(not args.allow_stale),
             report_md_out=Path(args.report_md) if args.report_md else None,
         )
         for w in (tp_res.get("provenance") or {}).get("warnings") or []:

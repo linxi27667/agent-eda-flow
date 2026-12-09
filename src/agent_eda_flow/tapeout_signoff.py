@@ -1312,7 +1312,7 @@ def run_tapeout_signoff_file(
     self_test_golden: bool = False,
     require_full_fab: bool = False,
     lvs_only: bool = False,
-    strict_freshness: bool = False,
+    strict_freshness: bool = True,
     report_md_out: Path | None = None,
 ) -> dict[str, Any]:
     """Run full-stack tapeout sign-off (4-source LVS + double-reload parity + ERC/LINT/DRC/Netcheck + PCB 10-gate + provenance)."""

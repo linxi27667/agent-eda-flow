@@ -16,7 +16,7 @@
    - Never commit `.epro2` binaries, temporary `.easyeda/` caches, API keys/credentials, or private employer board files.
 4. **Artifact Provenance & Cross-Version Hygiene (`v1.6.0`)**  
    - **任何跨版本对照或评测实验，必须用当前版本从干净目录重新运行 `sch-build` 生成全部产物，严禁复用历史产物目录。**
-   - `sch-build` / `sch-patch` 自动在工程目录写入 `agent_build_manifest.json` 与 `.eprj3` 内嵌 `config.agent_eda_flow`（记录 `tool_version`、`built_at` 与规范 `spec_sha256`）；`workflow-check` / `auto-layout` / `pcb-route` / `tapeout-signoff` 消费产物时自动校验新鲜度并在过期或 Spec 漂移时输出 `stale_warnings`（`--strict-freshness` 直接拦截）。
+   - `sch-build` / `sch-patch` 自动在工程目录写入 `agent_build_manifest.json` 与 `.eprj3` 内嵌 `config.agent_eda_flow`（记录 `tool_version`、`built_at` 与规范 `spec_sha256`）；`workflow-check` / `auto-layout` / `pcb-route` / `tapeout-signoff` 消费产物时自动校验新鲜度，**`tapeout-signoff` 默认开启严格新鲜度拦截（`strict_freshness=True`，旧版本或 Spec 漂移直接拒判 `FAIL`，仅显式加 `--allow-stale` 放行）**。
    - `tapeout-signoff` 默认执行**全栈真签核**（4-source/3D Copper LVS + 双轮磁盘重载 + `eprj3` `validate/erc/lint/drc/netcheck` + PCB 10 门禁），彻底杜绝 ERC/LINT 报错仍给 `PASS` 的假绿灯（仅显式加 `--lvs-only` 时跳过前端门禁）。
 
 ---

@@ -484,7 +484,7 @@ TOOLS: list[dict[str, Any]] = [
                 "benchmark_mutations": {"type": "boolean"},
                 "require_full_fab": {"type": "boolean"},
                 "lvs_only": {"type": "boolean", "description": "Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only"},
-                "strict_freshness": {"type": "boolean", "description": "Fail sign-off when artifact generator version is stale or spec_sha256 drifted"},
+                "strict_freshness": {"type": "boolean", "description": "Fail sign-off when artifact generator version is stale or spec_sha256 drifted (default: true)"},
                 "report_md_out": {"type": "string", "description": "Optional output path for single-page SIGNOFF_SUMMARY.md card"},
             },
             "required": ["project_path"],
@@ -959,7 +959,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             self_test_golden=bool(args.get("self_test_golden", False)),
             require_full_fab=bool(args.get("require_full_fab", False)),
             lvs_only=bool(args.get("lvs_only", False)),
-            strict_freshness=bool(args.get("strict_freshness", False)),
+            strict_freshness=bool(args.get("strict_freshness", True)),
             report_md_out=Path(args["report_md_out"]) if args.get("report_md_out") else None,
         )
     if name == "eda_render_lens":
