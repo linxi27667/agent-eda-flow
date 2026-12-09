@@ -1,4 +1,4 @@
-"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.0.0 (41 subcommands, `.eprj3`-first)."""
+"""Unified CLI entry point (`agent-eda`) for `agent-eda-flow` v1.1.0 (45 subcommands, Agent-native `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
 from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
+from .eda_client_bridge import lcsc_get_pins, lcsc_search_parts, run_client_verification
 from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
     ALLOWED_EPRJ3_SCRIPTS,
@@ -25,11 +26,11 @@ from .eprj3_bridge import (
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
-from .intent_compiler import compile_hardware_from_prompt
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_from_file
 from .mcp_server import run_mcp_stdio
-from .parts_catalog import resolve_part_by_lcsc_or_id, search_standard_parts
+from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
+from .parts_catalog import resolve_part_by_lcsc_or_id
 from .pcb_audit import audit_pcb_file
 from .pcb_placer import (
     run_crystal_macro_file,
@@ -41,6 +42,7 @@ from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .pin_swap import run_pin_swap_file
 from .review_runner import run_one_shot_review
+from .sch_builder import build_schematic_from_spec, patch_schematic_project
 from .sch_engine import (
     annotate_schematic_project,
     audit_schematic_canvas,
@@ -128,10 +130,10 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Route PCB tracks & vias via built-in 45-deg Steiner A* or headless Freerouting + diff length tuning")
+    p_rt = sub.add_parser("pcb-route", help="Route PCB tracks & vias via built-in 45-deg Steiner A*, headless Freerouting, EasyEDA client router, or hybrid")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
-    p_rt.add_argument("--engine", choices=["builtin", "freerouting"], default="builtin")
+    p_rt.add_argument("--engine", choices=["builtin", "freerouting", "client", "hybrid"], default="builtin")
     p_rt.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup impedance preset")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
@@ -144,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), help="JLCPCB stackup code (defaults to the board plan or JLC04161H-7628)")
     p_auto.add_argument("--board-plan", type=Path, help="Apply a source-backed board plan to a clean .eprj3 seed in a new --out folder")
     p_auto.add_argument("--native-verify", action="store_true", help="Verify the board-plan output in a headless EasyEDA client and export Gerber")
-    p_auto.add_argument("--engine", choices=["builtin", "freerouting"], default="builtin")
+    p_auto.add_argument("--engine", choices=["builtin", "freerouting", "client", "hybrid"], default="builtin")
     p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
     p_auto.add_argument("--seed", type=int, default=42)
     p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
@@ -364,22 +366,48 @@ def main(argv: list[str] | None = None) -> int:
     p_wf.add_argument("--fab-dir", default=None, help="Optional Gerber/BOM/CPL manufacturing directory")
     p_wf.add_argument("--json", action="store_true")
 
-    # --- v1.0.0 One-Sentence Full-Stack Hardware Compiler & Schematic Synthesis/Annotation ---
-    p_dsg = sub.add_parser("design", help="One-sentence full-stack hardware compiler (NL prompt -> 5-table spec -> Bento SCH + #D60000 panel + 4-color annotated SCH -> 4L PCB -> Gerber/BOM/CPL/C11)")
-    p_dsg.add_argument("--prompt", required=True, help="Natural-language hardware requirement sentence (Chinese or English)")
-    p_dsg.add_argument("--out-dir", required=True, help="Output workspace directory for generated schematic, PCB, fab & handoff deliverables")
-    p_dsg.add_argument("--board-name", default=None, help="Optional short board slug (e.g. stm32_plc_ctrl)")
-    p_dsg.add_argument("--no-annotate", action="store_true", help="Skip generating the isolated A2 4-color textbook annotated schematic branch")
-    p_dsg.add_argument("--schematic-only", action="store_true", help="Synthesize frozen spec + schematic + physics/BOM/handoff without running 4-layer PCB routing")
-    p_dsg.add_argument("--seed", type=int, default=42)
-    p_dsg.add_argument("--json", action="store_true")
-
-    p_pts = sub.add_parser("parts", help="Search or resolve curated EasyEDA Pro SYS_LIB & JLCPCB Basic-first standard hardware components")
+    # --- v1.1.0 Agent-Native LCSC SYS_LIB Introspection, Structured Schematic Build/Patch & PinMux/Client Verification ---
+    p_pts = sub.add_parser("parts", help="Search curated JLCPCB Basic-first & EasyEDA Pro SYS_LIB standard hardware components")
     p_pts.add_argument("--query", default="", help="Keyword, value, MPN, or LCSC C-code substring")
+    p_pts.add_argument("--lcsc", default=None, help="Exact LCSC C-code (e.g. C404010)")
     p_pts.add_argument("--category", default=None, help="Filter by category (resistor/capacitor/crystal/oscillator/diode/protection/power_ic/mcu)")
     p_pts.add_argument("--basic-only", action="store_true", help="Only return JLCPCB Basic Library parts (zero feeder swap fee)")
+    p_pts.add_argument("--live", action="store_true", help="Also query live EasyEDA Pro Desktop Client SYS_LIB (V4.1.94+)")
     p_pts.add_argument("--resolve", default=None, help="Exact part catalog id or LCSC C-number to resolve")
     p_pts.add_argument("--json", action="store_true")
+
+    p_lpins = sub.add_parser("lcsc-pins", help="Query authoritative physical datasheet / EasyEDA SYS_LIB pin numbers & names for an IC or LCSC part")
+    p_lpins.add_argument("identifier", help="LCSC C-code (e.g. C404010) or MPN (e.g. STM32H750VBT6)")
+    p_lpins.add_argument("--live", action="store_true", help="Force live query against EasyEDA Pro Desktop Client SYS_LIB")
+    p_lpins.add_argument("--json", action="store_true")
+
+    p_sbld = sub.add_parser("sch-build", help="Build multi-sheet Bento .eprj3 schematic + #D60000 layout panels from an Agent-authored structured circuit JSON")
+    p_sbld.add_argument("--spec", required=True, help="Path to Agent-authored schematic spec JSON (agent-eda-flow/sch-spec/v1)")
+    p_sbld.add_argument("--out-dir", required=True, help="Output .eprj3 project directory")
+    p_sbld.add_argument("--use-client-lib", action="store_true", help="Place live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client")
+    p_sbld.add_argument("--json", action="store_true")
+
+    p_sptc = sub.add_parser("sch-patch", help="Apply an Agent-authored incremental ECO patch to an existing .eprj3 project while preserving PCB placements")
+    p_sptc.add_argument("--path", required=True, help="Source .eprj3 project directory")
+    p_sptc.add_argument("--patch", required=True, help="Path to ECO patch JSON (rewire_pins/update_parts/add_parts/remove_parts/rename_nets)")
+    p_sptc.add_argument("--out-dir", default=None, help="Optional output directory (patches in-place if omitted)")
+    p_sptc.add_argument("--eco-md", default=None, help="Optional output path for ECO Markdown report")
+    p_sptc.add_argument("--diff-svg", default=None, help="Optional output path for red/green revision Diff SVG")
+    p_sptc.add_argument("--use-client-lib", action="store_true")
+    p_sptc.add_argument("--json", action="store_true")
+
+    p_pmux = sub.add_parser("pinmux-check", help="Validate MCU peripheral capabilities, package pin existence, datasheet PinMux/AF legality & VCAP/channel nets")
+    p_pmux.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
+    p_pmux.add_argument("--enet", default=None, help="Optional path to extracted netlist JSON")
+    p_pmux.add_argument("--json", action="store_true")
+
+    p_cver = sub.add_parser("client-verify", help="Run real EasyEDA Pro Desktop Client (V4.1.94+) sch-drc, netlist & high-res schematic/PCB PNG screenshots")
+    p_cver.add_argument("--path", required=True, help="Path to .eprj3 project folder")
+    p_cver.add_argument("--no-sch-drc", action="store_true", help="Skip client schematic DRC")
+    p_cver.add_argument("--netlist-out", default=None, help="Optional output path for client-extracted netlist JSON")
+    p_cver.add_argument("--screenshot-dir", default=None, help="Optional output directory for client-rendered PNG screenshots")
+    p_cver.add_argument("--doc", choices=["sch", "pcb", "both"], default="both")
+    p_cver.add_argument("--json", action="store_true")
 
     p_saud = sub.add_parser("sch-audit", help="6-gate schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, LEFT_TOP align, Bento overflow, off-sheet #D60000 panel)")
     p_saud.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
@@ -398,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sann.add_argument("--obsidian-dir", default=None, help="Optional output directory for companion numbered Obsidian hardware walkthrough .md chapters")
     p_sann.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (44 tools)")
+    sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (48 tools)")
 
     args = parser.parse_args(argv)
 
@@ -805,25 +833,64 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(wf_res, ensure_ascii=False, indent=2))
         return 0
 
-    if args.cmd == "design":
-        dsg_res = compile_hardware_from_prompt(
-            args.prompt,
-            Path(args.out_dir),
-            board_name=args.board_name,
-            annotate=(not args.no_annotate),
-            schematic_only=args.schematic_only,
-            seed=args.seed,
-        )
-        print(json.dumps(dsg_res, ensure_ascii=False, indent=2))
-        return 0 if dsg_res.get("ok") else 1
-
     if args.cmd == "parts":
         if args.resolve:
             pt_res: Any = resolve_part_by_lcsc_or_id(args.resolve)
         else:
-            pt_res = search_standard_parts(args.query, category=args.category, basic_only=args.basic_only)
+            pt_res = lcsc_search_parts(
+                args.query,
+                lcsc=args.lcsc,
+                category=args.category,
+                basic_only=args.basic_only,
+                live=args.live,
+            )
         print(json.dumps(pt_res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "lcsc-pins":
+        lp_res = lcsc_get_pins(args.identifier, live=args.live)
+        print(json.dumps(lp_res, ensure_ascii=False, indent=2))
+        return 0 if lp_res.get("ok") else 1
+
+    if args.cmd == "sch-build":
+        spec_obj = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        sb_res = build_schematic_from_spec(
+            spec_obj,
+            Path(args.out_dir),
+            use_client_lib=args.use_client_lib,
+        )
+        print(json.dumps(sb_res, ensure_ascii=False, indent=2))
+        return 0 if sb_res.get("ok") else 1
+
+    if args.cmd == "sch-patch":
+        patch_obj = json.loads(Path(args.patch).read_text(encoding="utf-8"))
+        sp_out = patch_schematic_project(
+            Path(args.path),
+            patch_obj,
+            out_dir=Path(args.out_dir) if args.out_dir else None,
+            use_client_lib=args.use_client_lib,
+            eco_md_out=Path(args.eco_md) if args.eco_md else None,
+            diff_svg_out=Path(args.diff_svg) if args.diff_svg else None,
+        )
+        print(json.dumps(sp_out, ensure_ascii=False, indent=2))
+        return 0 if sp_out.get("ok") else 1
+
+    if args.cmd == "pinmux-check":
+        enet = _load_netlist_any(args.enet, args.project)
+        pm_res = validate_mcu_and_board_pinmux(enet)
+        print(json.dumps(pm_res, ensure_ascii=False, indent=2))
+        return 0 if pm_res["passed"] else 1
+
+    if args.cmd == "client-verify":
+        cv_res = run_client_verification(
+            Path(args.path),
+            run_sch_drc=(not args.no_sch_drc),
+            export_netlist_path=Path(args.netlist_out) if args.netlist_out else None,
+            screenshot_dir=Path(args.screenshot_dir) if args.screenshot_dir else None,
+            screenshot_doc=args.doc,
+        )
+        print(json.dumps(cv_res, ensure_ascii=False, indent=2))
+        return 0 if cv_res.get("ok") else 1
 
     if args.cmd == "sch-audit":
         sa_res = audit_schematic_canvas(

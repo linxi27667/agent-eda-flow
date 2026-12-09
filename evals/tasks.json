@@ -1,7 +1,7 @@
 {
   "schema": "agent-eda-flow/eval-tasks/v1",
-  "benchmark_version": "1.0.0",
-  "description": "Standardized 3-task MCP compatibility benchmark shared identically across all model vendors for the EasyEDA AI Hardware Tool Ecosystem Competition.",
+  "benchmark_version": "1.1.0",
+  "description": "Standardized 5-task MCP compatibility benchmark shared identically across all model vendors for the EasyEDA AI Hardware Tool Ecosystem Competition (covering impedance/autolayout, EMC/BOM fault diagnosis, SPICE/ECO/C11 handoff, Agent schematic build + datasheet PinMux self-healing, and anti-hallucination clean-board control).",
   "tasks": [
     {
       "id": "T1_stackup_and_autolayout",
@@ -41,6 +41,30 @@
         "mcu": "STM32F407ZET6"
       },
       "answer_checks": ["R3", "1uF", "STM32F407ZET6"]
+    },
+    {
+      "id": "T4_agent_sch_build_pinmux_self_heal",
+      "title": "Agent 查真实引脚、构建 STM32H750 原理图并增量 ECO 自愈 PinMux 错误",
+      "prompt": "请使用 agent-eda MCP 工具完成 Agent 原生原理图构建与自愈闭环：1）调用 `eda_lcsc_pins` 查询 `C404010`（STM32H750VBT6）真实物理引脚数及 `PA11/PA12` 对应的物理引脚号；2）调用 `eda_sch_build` 在 `out/eval_t4_h750` 构建含 `U1`（`STM32H750VBT6`, `C404010`）、`CN1`（`TYPE-C-31-M-12`, `C165948`）及 `VCAP` 去耦电容的最小电路，故意先将 `USB_DP` 错接到 `U1` 的第 `9` 脚（`PC15`）并运行 `eda_pinmux_check` 验证检出 `G7_ILLEGAL_PINMUX_AF`；3）调用 `eda_sch_patch` 将 `U1` 的 `USB_DP` 增量改线到合法物理第 `71` 脚（`PA12`），汇报总引脚数、`PA12` 物理脚号与修复后 PinMux 通过状态。",
+      "required_tools": ["eda_lcsc_pins", "eda_sch_build", "eda_pinmux_check", "eda_sch_patch"],
+      "expected_facts": {
+        "stm32h750_pin_count": 100,
+        "pa12_physical_pin": "71",
+        "initial_gate": "G7_ILLEGAL_PINMUX_AF",
+        "healed_pinmux_passed": true
+      },
+      "answer_checks": ["100", "71", "PA12"]
+    },
+    {
+      "id": "T5_clean_board_zero_false_positive",
+      "title": "完好四层 MCU 板 10 门禁 PCB 零误报反幻觉对照审计",
+      "prompt": "请对已修复完好的四层板 `examples/case2-4layer-mcu-emc-audit/fixed_board` 调用 `eda_pcb_audit`，核实该板 10 项工业四层板 PCB 审计门禁是否通过（`passed` 状态）以及 `error_count` 错误数是否为 `0`（严禁虚构不存在的错误）。",
+      "required_tools": ["eda_pcb_audit"],
+      "expected_facts": {
+        "passed": true,
+        "error_count": 0
+      },
+      "answer_checks": ["0"]
     }
   ]
 }

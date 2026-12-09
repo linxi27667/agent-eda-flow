@@ -51,8 +51,8 @@ def test_competition_3_eprj3_cases_end_to_end():
         assert (Path(tmp) / "case4_after_4layer.svg").is_file()
 
 
-def test_deterministic_mcp_3task_eval_contract():
-    """Verify the 3-task MCP compatibility benchmark runs cleanly over real JSON-RPC stdio."""
+def test_deterministic_mcp_5task_eval_contract():
+    """Verify the 5-task MCP compatibility benchmark runs cleanly over real JSON-RPC stdio."""
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "evals" / "multi_model_bench.py"), "--mode", "deterministic-mcp"],
         cwd=REPO_ROOT,
@@ -63,8 +63,8 @@ def test_deterministic_mcp_3task_eval_contract():
     assert proc.returncode == 0, f"multi_model_bench failed:\n{proc.stdout}\n{proc.stderr}"
     rep = json.loads(proc.stdout)
     assert rep["passed"] is True
-    assert rep["tools_exposed"] == 44
-    assert len(rep["tasks"]) == 3
+    assert rep["tools_exposed"] == 48
+    assert len(rep["tasks"]) == 5
     assert all(t["passed"] for t in rep["tasks"])
 
 

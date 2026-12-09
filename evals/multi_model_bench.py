@@ -1,7 +1,7 @@
 """Zero-dependency Multi-Model MCP Compatibility Benchmark Harness for `agent-eda-flow`.
 
-Runs the exact same 3 competition benchmark tasks (`evals/tasks.json`) against the real
-27-tool `agent-eda-flow` MCP server across multiple model vendors (OpenAI-compatible,
+Runs the exact same 5 competition benchmark tasks (`evals/tasks.json`) against the real
+48-tool `agent-eda-flow` MCP server across multiple model vendors (OpenAI-compatible,
 Anthropic, Google Gemini, or offline deterministic MCP contract verification), recording
 reproducible traces into `evals/results/<vendor>_<model>.json`.
 
@@ -145,7 +145,7 @@ def _run_task_openai(
     base_url: str,
     api_key: str,
     model: str,
-    max_turns: int = 8,
+    max_turns: int = 10,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}"}
@@ -195,7 +195,7 @@ def _run_task_anthropic(
     base_url: str,
     api_key: str,
     model: str,
-    max_turns: int = 8,
+    max_turns: int = 10,
 ) -> dict[str, Any]:
     url = (base_url or "https://api.anthropic.com").rstrip("/") + "/v1/messages"
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
@@ -245,7 +245,7 @@ def _run_task_gemini(
     base_url: str,
     api_key: str,
     model: str,
-    max_turns: int = 8,
+    max_turns: int = 10,
 ) -> dict[str, Any]:
     root = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
     url = f"{root}/v1beta/models/{model}:generateContent?key={api_key}"
@@ -293,10 +293,131 @@ def _score_task(task: dict[str, Any], called: list[dict[str, Any]], final_text: 
 
 
 def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
-    """Verify all 3 benchmark tasks through the real JSON-RPC stdio MCP server (offline, zero API key)."""
+    """Verify all 5 benchmark tasks through the real JSON-RPC stdio MCP server (offline, zero API key)."""
     orig_cwd = Path.cwd()
     os.chdir(REPO_ROOT)
     try:
+        t4_spec_with_injected_pinmux_bug = {
+            "schema": "agent-eda-flow/sch-spec/v1",
+            "board_name": "Eval_T4_H750_USB",
+            "board": {"width_mil": 2400, "height_mil": 1800, "layers": 4, "stackup": "JLC04161H-7628"},
+            "sheets": ["01_STM32H750最小系统与USB"],
+            "parts": [
+                {
+                    "id": "U1",
+                    "mpn": "STM32H750VBT6",
+                    "lcsc": "C404010",
+                    "value": "STM32H750VBT6",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {
+                        "6": "VDD3V3",
+                        "11": "VDD3V3",
+                        "22": "VDD3V3",
+                        "28": "VDD3V3",
+                        "50": "VDD3V3",
+                        "75": "VDD3V3",
+                        "100": "VDD3V3",
+                        "10": "GND",
+                        "19": "GND",
+                        "27": "GND",
+                        "49": "GND",
+                        "74": "GND",
+                        "99": "GND",
+                        "48": "_H7_VCAP",
+                        "73": "_H7_VCAP",
+                        "14": "MCU_NRST",
+                        "70": "USB_DM",
+                        "9": "USB_DP",
+                    },
+                },
+                {
+                    "id": "C1",
+                    "mpn": "CL10A225KO8NNNC",
+                    "lcsc": "C15850",
+                    "value": "2.2uF",
+                    "footprint": "C0603",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {"1": "_H7_VCAP", "2": "GND"},
+                },
+                {
+                    "id": "C2",
+                    "mpn": "CL10B104KB8NNNC",
+                    "lcsc": "C14663",
+                    "value": "100nF",
+                    "footprint": "C0603",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {"1": "VDD3V3", "2": "GND"},
+                },
+                {
+                    "id": "R1",
+                    "mpn": "0603WAF1002T5E",
+                    "lcsc": "C25804",
+                    "value": "10k",
+                    "footprint": "R0603",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {"1": "VDD3V3", "2": "MCU_NRST"},
+                },
+                {
+                    "id": "CN1",
+                    "mpn": "TYPE-C-31-M-12",
+                    "lcsc": "C165948",
+                    "value": "TYPE-C-16P",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {
+                        "1": "GND",
+                        "2": "GND",
+                        "3": "GND",
+                        "4": "GND",
+                        "A1B12": "GND",
+                        "B1A12": "GND",
+                        "A4B9": "VDD5V",
+                        "B4A9": "VDD5V",
+                        "A6": "USB_DP",
+                        "B6": "USB_DP",
+                        "A7": "USB_DM",
+                        "B7": "USB_DM",
+                        "A5": "_CC1",
+                        "B5": "_CC2",
+                    },
+                },
+                {
+                    "id": "R2",
+                    "mpn": "0603WAF5101T5E",
+                    "lcsc": "C23186",
+                    "value": "5.1k",
+                    "footprint": "R0603",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {"1": "_CC1", "2": "GND"},
+                },
+                {
+                    "id": "R3",
+                    "mpn": "0603WAF5101T5E",
+                    "lcsc": "C23186",
+                    "value": "5.1k",
+                    "footprint": "R0603",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {"1": "_CC2", "2": "GND"},
+                },
+                {
+                    "id": "C3",
+                    "mpn": "CL10B104KB8NNNC",
+                    "lcsc": "C14663",
+                    "value": "100nF",
+                    "footprint": "C0603",
+                    "sheet": 1,
+                    "block": "MCU核心与USB接口",
+                    "pins": {"1": "VDD5V", "2": "GND"},
+                },
+            ],
+        }
+
         rpc_calls = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -378,13 +499,65 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
                     },
                 },
             },
+            {
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_lcsc_pins",
+                    "arguments": {"identifier": "C404010", "live": False},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_sch_build",
+                    "arguments": {"spec": t4_spec_with_injected_pinmux_bug, "out_dir": "out/eval_t4_h750"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_pinmux_check",
+                    "arguments": {"project_path": "out/eval_t4_h750"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_sch_patch",
+                    "arguments": {
+                        "project_path": "out/eval_t4_h750",
+                        "patch": {"rewire_pins": {"U1": {"9": "NC", "71": "USB_DP"}}},
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {
+                    "name": "eda_pcb_audit",
+                    "arguments": {"project_path": "examples/case2-4layer-mcu-emc-audit/fixed_board"},
+                },
+            },
         ]
         stdin_payload = "\n".join(json.dumps(c, ensure_ascii=False) for c in rpc_calls) + "\n"
         out_buf = io.StringIO()
         with patch("sys.stdin", io.StringIO(stdin_payload)), patch("sys.stdout", out_buf):
             rc = run_mcp_stdio()
         assert rc == 0
-        responses = {obj["id"]: obj["result"] for obj in (json.loads(ln) for ln in out_buf.getvalue().strip().splitlines())}
+        raw_objs = [json.loads(ln) for ln in out_buf.getvalue().strip().splitlines()]
+        for obj in raw_objs:
+            if "error" in obj:
+                raise RuntimeError(f"JSON-RPC call id={obj.get('id')} failed: {obj['error']}")
+        responses = {obj["id"]: obj["result"] for obj in raw_objs}
 
         def _tool_json(rid: int) -> dict[str, Any]:
             return json.loads(responses[rid]["content"][0]["text"])
@@ -396,6 +569,11 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
         t3_spice = _tool_json(30)
         t3_diff = _tool_json(31)
         t3_handoff = _tool_json(32)
+        t4_pins = _tool_json(40)
+        t4_build = _tool_json(41)
+        t4_pm_bad = _tool_json(42)
+        t4_patch = _tool_json(43)
+        t5_clean = _tool_json(50)
 
         t1_ok = (
             12.5 <= t1_imp["solved_width_mil"] <= 14.0
@@ -415,6 +593,21 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
             and "R3" in t3_diff["netlist_diff"]["added_components"]
             and t3_handoff["mcu"] == "STM32F407ZET6"
         )
+        pin71_name = next((p["name"] for p in (t4_pins.get("pins") or []) if str(p["num"]) == "71"), "")
+        t4_ok = (
+            t4_pins.get("ok") is True
+            and t4_pins.get("pin_count") == 100
+            and "PA12" in pin71_name
+            and t4_build["ok"] is False
+            and t4_pm_bad["passed"] is False
+            and any(e["gate"] == "G7_ILLEGAL_PINMUX_AF" for e in t4_pm_bad["errors"])
+            and t4_patch["ok"] is True
+            and t4_patch["preserved_pcb_placements"] >= 7
+        )
+        t5_ok = (
+            t5_clean["passed"] is True
+            and t5_clean["summary"]["error_count"] == 0
+        )
 
         return {
             "vendor": "MCP-Stdio-Contract",
@@ -426,11 +619,13 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
             "timestamp_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "run_command": "uv run python evals/multi_model_bench.py --mode deterministic-mcp",
             "tools_exposed": len(responses[2]["tools"]),
-            "passed": t1_ok and t2_ok and t3_ok,
+            "passed": t1_ok and t2_ok and t3_ok and t4_ok and t5_ok,
             "tasks": [
                 {"task_id": "T1_stackup_and_autolayout", "passed": t1_ok, "cpwg_mil": t1_imp["solved_width_mil"], "drc_score": t1_al["signoff"]["eprj3_gates"]["drc"]["score"]},
                 {"task_id": "T2_faulty_vs_fixed_emc_audit", "passed": t2_ok, "faulty_bom_savings_cny": t2_faulty["executive_summary"]["bom_potential_savings_cny"], "fixed_passed": t2_fixed["passed"]},
                 {"task_id": "T3_spice_diff_and_handoff", "passed": t3_ok, "spice_elements": t3_spice["elements_exported"], "handoff_mcu": t3_handoff["mcu"]},
+                {"task_id": "T4_agent_sch_build_pinmux_self_heal", "passed": t4_ok, "h750_pins": t4_pins.get("pin_count"), "preserved_pcb_parts": t4_patch["preserved_pcb_placements"]},
+                {"task_id": "T5_clean_board_zero_false_positive", "passed": t5_ok, "error_count": t5_clean["summary"]["error_count"]},
             ],
         }
     finally:

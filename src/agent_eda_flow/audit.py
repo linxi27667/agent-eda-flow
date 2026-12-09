@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
+
 VALID_PREFIX_RE = re.compile(r"^(U|R|C|L|D|Q|F|CN|JP|SW|LED|RLY|X|TP|MARK)\d+$")
 LCSC_RE = re.compile(r"^C\d{3,12}$")
+NONSTANDARD_C99_RE = re.compile(r"^C99000\d+$", re.IGNORECASE)
 
 EXTERNAL_POWER_RAILS = {
     "GND",
@@ -86,6 +89,28 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
                         "gate": "G3_MISSING_LCSC",
                         "item": des,
                         "msg": f"BOM part '{des}' ({mpn}) missing valid LCSC C-code: '{lcsc}'",
+                    }
+                )
+            elif NONSTANDARD_C99_RE.match(lcsc):
+                warnings.append(
+                    {
+                        "gate": "G3_NONSTANDARD_LCSC_C99",
+                        "item": des,
+                        "msg": (
+                            f"BOM part '{des}' ({mpn}) uses non-standard internal placeholder code '{lcsc}'; "
+                            "replace with a public JLCPCB/LCSC catalog part (e.g. C8445 for 5.08mm 2P header, C123944 for SS510C)."
+                        ),
+                    }
+                )
+            elif lcsc.upper() == "C71371":
+                errors.append(
+                    {
+                        "gate": "G3_WIRE_PLUG_ON_PCB",
+                        "item": des,
+                        "msg": (
+                            f"Connector '{des}' ({mpn}) selected C71371, which is a free-hanging wire-end male plug (cannot solder to PCB)! "
+                            "Use PCB female socket WJ2EDGVC-5.08-02P (C8445) or 03P (C8412)."
+                        ),
                     }
                 )
             if not fp:
@@ -230,6 +255,10 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
                             }
                         )
 
+    pinmux_res = validate_mcu_and_board_pinmux(enet)
+    errors.extend(pinmux_res["errors"])
+    warnings.extend(pinmux_res["warnings"])
+
     return {
         "passed": len(errors) == 0,
         "summary": {
@@ -237,9 +266,11 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
             "bom_components": bom_count,
             "non_bom_components": non_bom_count,
             "total_nets": len(net_to_pins),
+            "checked_mcus": len(pinmux_res["checked_mcus"]),
             "error_count": len(errors),
             "warning_count": len(warnings),
         },
+        "pinmux": pinmux_res,
         "errors": errors,
         "warnings": warnings,
     }

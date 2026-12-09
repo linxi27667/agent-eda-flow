@@ -1,0 +1,643 @@
+"""Deterministic MCU Resource, Package-Pin & Datasheet PinMux/AF Legality Validator (`v1.1.0`).
+
+Acts as the authoritative hardware guardrail for AI Agents designing or patching schematics:
+  - Instead of guessing pins via brittle offline regexes, `agent-eda-flow` lets the AI Agent choose
+    the MCU and author the schematic, then validates every MCU pin assignment against vendor datasheet
+    ground truth (`STM32F103`, `STM32F407`, `STM32H750`, `ESP32-S3-WROOM-1/1U`):
+      1. `G7_MCU_MISSING_PERIPHERAL`: Rejects connecting Ethernet RMII (`LAN8720A` / `ETH_*`) to an MCU
+         without an Ethernet MAC (e.g. `STM32F103` or `ESP32-S3`), or Quad-SPI XIP (`QSPI_*`) to an MCU
+         without `QUADSPI`, returning concrete upgrade recommendations (`STM32H750VBT6 C404010`);
+      2. `G7_NONEXISTENT_PACKAGE_PIN`: Rejects pins outside the physical package (e.g. `PC0..PC12` or
+         pin `>48` on `LQFP-48`);
+      3. `G7_ILLEGAL_PINMUX_AF`: Validates dedicated peripheral signals (`USB_DM/DP`, `ETH_RMII_*`,
+         `QSPI_*`, `CAN/FDCAN`, `SPI1..3`, `I2C1..3`, `USART/UART`, `ADC`) and `ESP32-S3-N8R8` Octal-PSRAM
+         reserved pins (`IO35..37`), returning `legal_candidates` so the Agent can self-heal in one patch;
+      4. `G7_RESTRICTED_PIN_MISUSE` & `G7_VCAP_MISWIRED`: Protects `PC14/PC15` (32kHz LSE), `OSC_IN/OUT`,
+         `SWDIO/SWCLK`, `BOOT0`, and enforces `VCAP` core-LDO capacitor wiring (`never NC, never 3.3V`);
+      5. `G7_SHARED_CHANNEL_CONTROL_NET`: Catches multiple independent relay / high-side solenoid channels
+         accidentally shorted to the same single MCU control net.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .eda_client_bridge import find_verified_device_pinout
+
+STM_GPIO_RE = re.compile(r"(?:^|[^A-Z0-9])P([A-I])(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
+ESP_IO_RE = re.compile(r"(?:^|[^A-Z0-9])(?:GPIO|IO)(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
+
+POWER_AND_GND_NETS = {
+    "GND",
+    "AGND",
+    "PGND",
+    "DGND",
+    "VSSA",
+    "VDD3V3",
+    "VCC3V3",
+    "VDD3V3_ETH",
+    "VDDA",
+    "VDDA_3V3",
+    "VCC5V",
+    "VDD5V",
+    "VBUS",
+    "VDD24V",
+    "VPP24V",
+    "VCC3V8",
+    "VBAT",
+}
+
+# Legal GPIO ports/pins on LQFP-48 STM32F103C8/CB
+STM32F103_LQFP48_GPIOS: set[str] = (
+    {f"PA{i}" for i in range(16)}
+    | {f"PB{i}" for i in range(16)}
+    | {"PC13", "PC14", "PC15", "PD0", "PD1"}
+)
+
+# Legal GPIO ports/pins on LQFP-100 STM32F407VE / STM32H750VB
+STM32_LQFP100_GPIOS: set[str] = (
+    {f"PA{i}" for i in range(16)}
+    | {f"PB{i}" for i in range(16)}
+    | {f"PC{i}" for i in range(16)}
+    | {f"PD{i}" for i in range(16)}
+    | {f"PE{i}" for i in range(16)}
+    | {"PH0", "PH1"}
+)
+
+STM32_ADC_LEGAL_GPIOS: set[str] = {
+    "PA0", "PA1", "PA2", "PA3", "PA4", "PA5", "PA6", "PA7",
+    "PB0", "PB1",
+    "PC0", "PC1", "PC2", "PC3", "PC4", "PC5",
+    "PF3", "PF4", "PF5", "PF6", "PF7", "PF8", "PF9", "PF10",
+}
+
+STM32_ETH_RMII_TABLE: dict[str, set[str]] = {
+    "REF_CLK": {"PA1"},
+    "MDIO": {"PA2"},
+    "MDC": {"PC1"},
+    "CRS_DV": {"PA7"},
+    "RXD0": {"PC4"},
+    "RXD1": {"PC5"},
+    "TX_EN": {"PB11", "PG11"},
+    "TXD0": {"PB12", "PG13"},
+    "TXD1": {"PB13", "PG14"},
+}
+
+STM32H7_QSPI_TABLE: dict[str, set[str]] = {
+    "CLK": {"PB2", "PF10"},
+    "NCS": {"PB6", "PB10", "PC11", "PG6"},
+    "IO0": {"PD11", "PC9", "PF8"},
+    "IO1": {"PD12", "PC10", "PF9"},
+    "IO2": {"PE2", "PF7"},
+    "IO3": {"PD13", "PA1", "PF6"},
+}
+
+STM32_UART_TX_PINS = {"PA0", "PA2", "PA9", "PB6", "PB10", "PC6", "PC10", "PC12", "PD5", "PD8", "PE1", "PE8", "PF7", "PG14"}
+STM32_UART_RX_PINS = {"PA1", "PA3", "PA10", "PB7", "PB11", "PC7", "PC11", "PD2", "PD6", "PD9", "PE0", "PE7", "PF6", "PG9"}
+
+STM32_AF_ROLE_TABLE: dict[str, set[str]] = {
+    "USB_DM": {"PA11", "PB14"},
+    "USB_DP": {"PA12", "PB15"},
+    "CAN1_RX": {"PA11", "PB8", "PD0"},
+    "CAN1_TX": {"PA12", "PB9", "PD1"},
+    "CAN2_RX": {"PB5", "PB12"},
+    "CAN2_TX": {"PB6", "PB13"},
+    "SPI1_SCK": {"PA5", "PB3"},
+    "SPI1_MISO": {"PA6", "PB4"},
+    "SPI1_MOSI": {"PA7", "PB5"},
+    "SPI2_SCK": {"PB10", "PB13", "PD3", "PI1"},
+    "SPI2_MISO": {"PB14", "PC2", "PI2"},
+    "SPI2_MOSI": {"PB15", "PC1", "PC3", "PI3"},
+    "SPI3_SCK": {"PB3", "PC10"},
+    "SPI3_MISO": {"PB4", "PC11"},
+    "SPI3_MOSI": {"PB5", "PC12", "PD6"},
+    "I2C1_SCL": {"PB6", "PB8"},
+    "I2C1_SDA": {"PB7", "PB9"},
+    "I2C2_SCL": {"PB10", "PF1", "PH4"},
+    "I2C2_SDA": {"PB11", "PF0", "PH5"},
+    "I2C3_SCL": {"PA8", "PH7"},
+    "I2C3_SDA": {"PC9", "PH8"},
+    "USART1_TX": {"PA9", "PB6"},
+    "USART1_RX": {"PA10", "PB7"},
+    "USART2_TX": {"PA2", "PD5"},
+    "USART2_RX": {"PA3", "PD6"},
+    "USART3_TX": {"PB10", "PC10", "PD8"},
+    "USART3_RX": {"PB11", "PC11", "PD9"},
+}
+
+
+def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
+    u = (mpn or "").upper()
+    fp = (footprint or "").upper()
+    if "STM32F103" in u:
+        is_48 = "48" in fp or any(s in u for s in ("C8", "CB", "C6"))
+        return {
+            "family": "STM32F103",
+            "max_pins": 48 if is_48 else (64 if "R" in u else 100),
+            "legal_gpios": STM32F103_LQFP48_GPIOS if is_48 else None,
+            "has_eth": False,
+            "has_qspi": False,
+            "has_usb": True,
+            "usb_dm": {"PA11"},
+            "usb_dp": {"PA12"},
+            "vcap_pins": set(),
+        }
+    if "STM32F407" in u or "STM32F405" in u:
+        has_eth = "407" in u
+        is_100 = "100" in fp or "V" in u[8:10]
+        return {
+            "family": "STM32F407",
+            "max_pins": 100 if is_100 else 144,
+            "legal_gpios": STM32_LQFP100_GPIOS if is_100 else None,
+            "has_eth": has_eth,
+            "has_qspi": False,
+            "has_usb": True,
+            "usb_dm": {"PA11", "PB14"},
+            "usb_dp": {"PA12", "PB15"},
+            "vcap_pins": {"49", "73"} if is_100 else {"73", "106"},
+        }
+    if "STM32H750" in u or "STM32H743" in u:
+        is_100 = "100" in fp or "VB" in u or "VI" in u
+        return {
+            "family": "STM32H750",
+            "max_pins": 100 if is_100 else 144,
+            "legal_gpios": STM32_LQFP100_GPIOS if is_100 else None,
+            "has_eth": True,
+            "has_qspi": True,
+            "has_usb": True,
+            "usb_dm": {"PA11", "PB14"},
+            "usb_dp": {"PA12", "PB15"},
+            "vcap_pins": {"48", "73"} if is_100 else {"70", "105"},
+        }
+    if "ESP32-S3" in u:
+        has_octal_psram = "R8" in u or "R16" in u
+        return {
+            "family": "ESP32-S3",
+            "max_pins": 41,
+            "legal_gpios": None,
+            "has_eth": False,
+            "has_qspi": False,
+            "has_usb": True,
+            "has_octal_psram": has_octal_psram,
+            "psram_reserved_ios": {"IO35", "IO36", "IO37", "GPIO35", "GPIO36", "GPIO37"} if has_octal_psram else set(),
+            "usb_dm": {"IO19", "GPIO19"},
+            "usb_dp": {"IO20", "GPIO20"},
+            "vcap_pins": set(),
+        }
+    return None
+
+
+def _extract_gpio_token(pin_name: str) -> str:
+    s = (pin_name or "").strip().upper()
+    if s in {"TXD0"}:
+        return "IO43"
+    if s in {"RXD0"}:
+        return "IO44"
+    m_stm = STM_GPIO_RE.search(s)
+    if m_stm:
+        return f"P{m_stm.group(1).upper()}{int(m_stm.group(2))}"
+    m_esp = ESP_IO_RE.search(s)
+    if m_esp:
+        return f"IO{int(m_esp.group(1))}"
+    return s.split("-")[0].split("/")[0].strip()
+
+
+def _infer_required_af_role(net_name: str) -> tuple[str | None, str | None]:
+    """Infer `(category, specific_role)` from an Agent-authored schematic net name."""
+    raw_u = (net_name or "").strip().upper()
+    if not raw_u or raw_u == "NC":
+        return (None, None)
+    # Strip internal block-instance prefix `_<block_slug>_<idx>_` so block names like `..._qspi_0_SWCLK` don't pollute signal tokens
+    u = re.sub(r"^_[A-Z0-9_]+?_\d+_", "", raw_u)
+    if any(u == k or u.endswith(f"_{k}") for k in ("SWDIO", "SWCLK", "JTMS", "JTCK", "HSE_IN", "HSE_OUT", "NRST", "BOOT0", "VDDA")) or u.startswith("VCAP"):
+        return (None, None)
+
+    # Ethernet RMII
+    if "ETH_" in u or "RMII_" in u:
+        for role_k in ("REF_CLK", "CRS_DV", "RXD0", "RXD1", "TX_EN", "TXD0", "TXD1", "MDIO", "MDC"):
+            if role_k in u:
+                return ("ETH_RMII", role_k)
+        if u.endswith("NRST") or u.endswith("RST") or "INT" in u:
+            return ("GPIO", None)
+
+    # Quad-SPI
+    if "QSPI_" in u:
+        if "CLK" in u or "SCK" in u:
+            return ("QSPI", "CLK")
+        if "NCS" in u or "CS" in u:
+            return ("QSPI", "NCS")
+        for io_i in ("IO0", "IO1", "IO2", "IO3"):
+            if io_i in u:
+                return ("QSPI", io_i)
+
+    # Native USB D+/D-
+    if re.search(r"(^|_)USB_(DM|DN|D-)($|_)", u):
+        return ("USB", "USB_DM")
+    if re.search(r"(^|_)USB_(DP|D\+)($|_)", u):
+        return ("USB", "USB_DP")
+
+    # CAN / FDCAN
+    if re.search(r"(^|_)(FD)?CAN2_RX($|_)", u):
+        return ("AF", "CAN2_RX")
+    if re.search(r"(^|_)(FD)?CAN2_TX($|_)", u):
+        return ("AF", "CAN2_TX")
+    if re.search(r"(^|_)(FD)?CAN1?_RX($|_)", u):
+        return ("AF", "CAN1_RX")
+    if re.search(r"(^|_)(FD)?CAN1?_TX($|_)", u):
+        return ("AF", "CAN1_TX")
+
+    # Dedicated SPI1..3
+    for spi_idx in ("1", "2", "3"):
+        if f"SPI{spi_idx}_" in u:
+            if "SCK" in u or "CLK" in u:
+                return ("AF", f"SPI{spi_idx}_SCK")
+            if "MISO" in u:
+                return ("AF", f"SPI{spi_idx}_MISO")
+            if "MOSI" in u:
+                return ("AF", f"SPI{spi_idx}_MOSI")
+
+    # Dedicated I2C1..3
+    for i2c_idx in ("1", "2", "3"):
+        if f"I2C{i2c_idx}_" in u:
+            if "SCL" in u:
+                return ("AF", f"I2C{i2c_idx}_SCL")
+            if "SDA" in u:
+                return ("AF", f"I2C{i2c_idx}_SDA")
+
+    # Explicit USART1..3
+    for u_idx in ("1", "2", "3"):
+        if f"USART{u_idx}_TX" in u or f"UART{u_idx}_TX" in u:
+            return ("AF", f"USART{u_idx}_TX")
+        if f"USART{u_idx}_RX" in u or f"UART{u_idx}_RX" in u:
+            return ("AF", f"USART{u_idx}_RX")
+
+    # Generic RS485 / RS232 / ESP UART TX/RX -> must land on ANY hardware UART TX / RX pin on STM32!
+    if re.search(r"(RS485|RS232|UART).*_TX$", u):
+        return ("ANY_UART_TX", "UART_TX")
+    if re.search(r"(RS485|RS232|UART).*_RX$", u):
+        return ("ANY_UART_RX", "UART_RX")
+
+    # Analog ADC
+    if re.search(r"(^|_)(ADC\d*|AIN\d*|VSENSE|ISENSE)($|_|\d)", u):
+        return ("ADC", "ADC_IN")
+
+    return (None, None)
+
+
+def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
+    """Validate MCU capabilities, physical package pins, PinMux/AF assignments, and multi-channel isolation."""
+    comps = enet.get("components") or {}
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    checked_mcus: list[dict[str, Any]] = []
+
+    has_eth_phy_on_board = any(
+        any(k in str((c.get("props") or {}).get("Manufacturer Part") or "").upper() for k in ("LAN8720", "DP83848", "RTL8201", "YT8512"))
+        for c in comps.values()
+    )
+
+    # Multi-channel independent output collision tracker
+    relay_coil_nets: list[tuple[str, str]] = []
+    uln_in_nets: list[tuple[str, str]] = []
+
+    for _cid, comp in sorted(comps.items()):
+        props = comp.get("props") or {}
+        des = str(props.get("Designator") or "").strip()
+        mpn = str(props.get("Manufacturer Part") or "").strip()
+        lcsc = str(props.get("Supplier Part") or "").strip()
+        fp = str(props.get("FootprintName") or "").strip()
+        pmap = comp.get("pinInfoMap") or {}
+
+        mpn_u = mpn.upper()
+        if des.startswith("RLY") or "HF32F" in mpn_u:
+            c_net = str((pmap.get("2") or {}).get("net") or "")
+            if c_net and c_net.upper() not in POWER_AND_GND_NETS:
+                relay_coil_nets.append((des, c_net))
+        if "ULN2003" in mpn_u:
+            in1_net = str((pmap.get("1") or {}).get("net") or "")
+            if in1_net and in1_net.upper() != "NC":
+                uln_in_nets.append((des, in1_net))
+
+        prof = _detect_mcu_profile(mpn, fp)
+        if prof is None:
+            continue
+
+        verified = find_verified_device_pinout(lcsc or mpn)
+        official_pin_by_num: dict[str, str] = {}
+        m_mini_fp = re.match(r"^(?:SOIC|SOP|TSSOP|DIP)-(\d+)\b", fp.upper())
+        is_mini_mock_fp = bool(m_mini_fp and int(m_mini_fp.group(1)) <= 16 < int(prof["max_pins"]))
+        if verified is not None and not is_mini_mock_fp:
+            official_pin_by_num = {str(p["num"]): str(p["name"]) for p in (verified.get("pins") or [])}
+
+        fam = prof["family"]
+        active_pins = 0
+
+        # Check board-level Ethernet PHY vs MCU without ETH MAC (unless a second ETH-capable MCU exists)
+        has_eth_nets_on_this_mcu = any(
+            any(k in str((pi or {}).get("net") or "").upper() for k in ("ETH_REF_CLK", "ETH_RXD", "ETH_TXD", "RMII_"))
+            for pi in pmap.values()
+        )
+        if has_eth_nets_on_this_mcu and not prof["has_eth"]:
+            errors.append(
+                {
+                    "gate": "G7_MCU_MISSING_PERIPHERAL",
+                    "item": f"{des} ({mpn})",
+                    "msg": (
+                        f"MCU '{des}' ({mpn}) has NO Ethernet MAC peripheral, yet Ethernet RMII signals are wired to it! "
+                        "Upgrade MCU to STM32H750VBT6 (C404010, LQFP-100) or STM32F407VET6 (C28730)."
+                    ),
+                    "recommended_mcus": ["STM32H750VBT6 (C404010)", "STM32F407VET6 (C28730)"],
+                }
+            )
+        elif has_eth_phy_on_board and not prof["has_eth"]:
+            # Only error if there is NO other ETH-capable MCU on the board
+            other_eth_mcu = any(
+                (_detect_mcu_profile(str((oc.get("props") or {}).get("Manufacturer Part") or ""), "") or {}).get("has_eth")
+                for oc in comps.values()
+            )
+            if not other_eth_mcu:
+                errors.append(
+                    {
+                        "gate": "G7_MCU_MISSING_PERIPHERAL",
+                        "item": f"{des} ({mpn})",
+                        "msg": "Board includes an RMII Ethernet PHY (e.g. LAN8720A), but no MCU on the board has an Ethernet MAC!",
+                        "recommended_mcus": ["STM32H750VBT6 (C404010)", "STM32F407VET6 (C28730)"],
+                    }
+                )
+
+        # Check VCAP pins on STM32F4 / STM32H7
+        for vcap_pno in sorted(prof["vcap_pins"]):
+            if vcap_pno in pmap or vcap_pno in official_pin_by_num:
+                vnet = str((pmap.get(vcap_pno) or {}).get("net") or "").strip()
+                if not vnet or vnet.upper() == "NC":
+                    errors.append(
+                        {
+                            "gate": "G7_VCAP_MISWIRED",
+                            "item": f"{des}.Pin{vcap_pno}",
+                            "msg": f"{fam} internal core-LDO pin {des}.Pin{vcap_pno} (VCAP) is unconnected/NC! Connect a dedicated 2.2uF~4.7uF low-ESR MLCC to GND.",
+                        }
+                    )
+                elif vnet.upper() in POWER_AND_GND_NETS:
+                    errors.append(
+                        {
+                            "gate": "G7_VCAP_MISWIRED",
+                            "item": f"{des}.Pin{vcap_pno}",
+                            "msg": f"{fam} internal core-LDO output {des}.Pin{vcap_pno} (VCAP) is shorted to power/GND rail '{vnet}'! Must connect ONLY to stabilization cap.",
+                        }
+                    )
+
+        # Build helper to list physical pin candidates `(GPIO (pin N))` on THIS chip
+        def _candidates_for(gpio_set: set[str], pin_map: dict[str, str] = official_pin_by_num) -> list[str]:
+            if not pin_map:
+                return sorted(gpio_set)
+            out_c: list[str] = []
+            for p_num, p_nm in pin_map.items():
+                gtok = _extract_gpio_token(p_nm)
+                if gtok in gpio_set:
+                    out_c.append(f"{gtok} (pin {p_num})")
+            return sorted(out_c) or sorted(gpio_set)
+
+        # Validate every connected pin on this MCU
+        f103_usb_used = False
+        f103_can_pa11_12 = False
+
+        for pno, pinfo in sorted(pmap.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 9999, str(kv[0]))):
+            net = str((pinfo or {}).get("net") or "").strip()
+            sym_pname = str((pinfo or {}).get("name") or "").strip()
+            if not net or net.upper() == "NC":
+                continue
+            active_pins += 1
+
+            # 1. Physical pin number existence check
+            if str(pno).isdigit() and int(pno) > prof["max_pins"]:
+                errors.append(
+                    {
+                        "gate": "G7_NONEXISTENT_PACKAGE_PIN",
+                        "item": f"{des}.Pin{pno}",
+                        "msg": f"Pin number {pno} exceeds {mpn} physical package pin count ({prof['max_pins']})!",
+                    }
+                )
+                continue
+
+            # Detect fabricated sequential pin names vs official `SYS_LIB` pinout!
+            auth_pname = official_pin_by_num.get(str(pno), sym_pname)
+            sym_gpio = _extract_gpio_token(sym_pname)
+            auth_gpio = _extract_gpio_token(auth_pname)
+            if (
+                official_pin_by_num
+                and sym_pname
+                and (STM_GPIO_RE.match(sym_gpio) or ESP_IO_RE.match(sym_gpio))
+                and auth_gpio != sym_gpio
+                and auth_pname.upper() != sym_pname.upper()
+            ):
+                errors.append(
+                    {
+                        "gate": "G7_FAKE_SEQUENTIAL_PINOUT",
+                        "item": f"{des}.Pin{pno}",
+                        "msg": (
+                            f"Symbol pin {des}.Pin{pno} is labeled '{sym_pname}', but on real {mpn} datasheet Pin {pno} is '{auth_pname}'! "
+                            "Never renumber or sequentially fabricate IC pinouts."
+                        ),
+                    }
+                )
+
+            gpio_tok = auth_gpio
+            if prof["legal_gpios"] is not None and STM_GPIO_RE.match(gpio_tok) and gpio_tok not in prof["legal_gpios"]:
+                errors.append(
+                    {
+                        "gate": "G7_NONEXISTENT_PACKAGE_PIN",
+                        "item": f"{des}.Pin{pno} ({gpio_tok})",
+                        "msg": f"GPIO '{gpio_tok}' does not exist on {mpn} ({prof['max_pins']}-pin package)!",
+                    }
+                )
+                continue
+
+            # Skip power/ground nets on power pins
+            if net.upper() in POWER_AND_GND_NETS:
+                continue
+
+            # ESP32-S3-N8R8 Octal PSRAM reserved IO35..37 check
+            if fam == "ESP32-S3" and gpio_tok in prof.get("psram_reserved_ios", set()):
+                errors.append(
+                    {
+                        "gate": "G7_ILLEGAL_PINMUX_AF",
+                        "item": f"{des}.Pin{pno} ({gpio_tok})",
+                        "msg": (
+                            f"ESP32-S3 Octal-PSRAM module ({mpn}) reserves {gpio_tok} internally for PSRAM/Flash SPI! "
+                            f"Rewire '{net}' to a free general IO (e.g. IO4..IO18, IO21, IO38..IO42)."
+                        ),
+                    }
+                )
+                continue
+
+            # Restricted 32.768kHz LSE pins PC14 / PC15 misuse check
+            if fam.startswith("STM32") and gpio_tok in {"PC14", "PC15"} and not any(k in net.upper() for k in ("LSE", "OSC32", "RTC")):
+                if any(k in net.upper() for k in ("USB", "ETH", "SPI", "UART", "USART", "RS485", "CAN", "QSPI", "I2C", "PWM")):
+                    errors.append(
+                        {
+                            "gate": "G7_RESTRICTED_PIN_MISUSE",
+                            "item": f"{des}.Pin{pno} ({gpio_tok})",
+                            "msg": f"High-speed/bus net '{net}' is wired to restricted 32.768kHz LSE low-drive pin {gpio_tok} ({des}.Pin{pno})!",
+                        }
+                    )
+
+            # Peripheral AF legality checks
+            cat, role = _infer_required_af_role(net)
+            if cat is None:
+                continue
+
+            if cat == "USB":
+                legal_usb = prof["usb_dm"] if role == "USB_DM" else prof["usb_dp"]
+                if gpio_tok not in legal_usb:
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"Net '{net}' ({role}) cannot use {des}.Pin{pno} ({auth_pname}); legal {mpn} pins: {_candidates_for(legal_usb)}",
+                            "legal_candidates": _candidates_for(legal_usb),
+                        }
+                    )
+                elif fam == "STM32F103":
+                    f103_usb_used = True
+
+            elif cat == "ETH_RMII" and prof["has_eth"] and role in STM32_ETH_RMII_TABLE:
+                legal_eth = STM32_ETH_RMII_TABLE[role]
+                if gpio_tok not in legal_eth:
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"Ethernet RMII '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {_candidates_for(legal_eth)}",
+                            "legal_candidates": _candidates_for(legal_eth),
+                        }
+                    )
+
+            elif cat == "QSPI":
+                if not prof["has_qspi"]:
+                    errors.append(
+                        {
+                            "gate": "G7_MCU_MISSING_PERIPHERAL",
+                            "item": f"{des} ({mpn})",
+                            "msg": f"Quad-SPI net '{net}' wired to {mpn}, which lacks a hardware QUADSPI peripheral! Use STM32H750VBT6 (C404010).",
+                        }
+                    )
+                elif role in STM32H7_QSPI_TABLE and gpio_tok not in STM32H7_QSPI_TABLE[role]:
+                    legal_q = STM32H7_QSPI_TABLE[role]
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"Quad-SPI '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {_candidates_for(legal_q)}",
+                            "legal_candidates": _candidates_for(legal_q),
+                        }
+                    )
+
+            elif cat == "AF" and fam.startswith("STM32") and role in STM32_AF_ROLE_TABLE:
+                legal_af = STM32_AF_ROLE_TABLE[role]
+                if gpio_tok not in legal_af:
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"Peripheral net '{net}' ({role}) cannot map to {des}.Pin{pno} ({auth_pname}); legal {fam} AF pins: {_candidates_for(legal_af)}",
+                            "legal_candidates": _candidates_for(legal_af),
+                        }
+                    )
+                elif fam == "STM32F103" and role in {"CAN1_RX", "CAN1_TX"} and gpio_tok in {"PA11", "PA12"}:
+                    f103_can_pa11_12 = True
+
+            elif cat == "ANY_UART_TX" and fam.startswith("STM32"):
+                if gpio_tok not in STM32_UART_TX_PINS:
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"UART transmit net '{net}' on {des}.Pin{pno} ({auth_pname}) is not a hardware U(S)ART_TX pin; legal TX pins: {_candidates_for(STM32_UART_TX_PINS)}",
+                            "legal_candidates": _candidates_for(STM32_UART_TX_PINS),
+                        }
+                    )
+
+            elif cat == "ANY_UART_RX" and fam.startswith("STM32"):
+                if gpio_tok not in STM32_UART_RX_PINS:
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"UART receive net '{net}' on {des}.Pin{pno} ({auth_pname}) is not a hardware U(S)ART_RX pin; legal RX pins: {_candidates_for(STM32_UART_RX_PINS)}",
+                            "legal_candidates": _candidates_for(STM32_UART_RX_PINS),
+                        }
+                    )
+
+            elif cat == "ADC":
+                if fam.startswith("STM32") and gpio_tok not in STM32_ADC_LEGAL_GPIOS:
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"Analog ADC net '{net}' landed on digital-only pin {des}.Pin{pno} ({auth_pname}); legal ADC pins: {_candidates_for(STM32_ADC_LEGAL_GPIOS)}",
+                            "legal_candidates": _candidates_for(STM32_ADC_LEGAL_GPIOS),
+                        }
+                    )
+                elif fam == "ESP32-S3" and ESP_IO_RE.match(gpio_tok):
+                    io_n = int(gpio_tok.replace("GPIO", "").replace("IO", ""))
+                    if not (1 <= io_n <= 20):
+                        errors.append(
+                            {
+                                "gate": "G7_ILLEGAL_PINMUX_AF",
+                                "item": f"{des}.Pin{pno} ({auth_pname})",
+                                "msg": f"Analog ADC net '{net}' on {gpio_tok} is invalid; ESP32-S3 ADC only supports IO1..IO10 (ADC1) or IO11..IO20 (ADC2).",
+                            }
+                        )
+                    elif 11 <= io_n <= 20:
+                        warnings.append(
+                            {
+                                "gate": "G7_ESP32_ADC2_WIFI_CONFLICT",
+                                "item": f"{des}.Pin{pno} ({gpio_tok})",
+                                "msg": f"Analog net '{net}' uses ESP32-S3 ADC2 ({gpio_tok}), which conflicts with active Wi-Fi; prefer ADC1 (IO1..IO10).",
+                            }
+                        )
+
+        if f103_usb_used and f103_can_pa11_12:
+            errors.append(
+                {
+                    "gate": "G7_F103_USB_CAN_CONFLICT",
+                    "item": f"{des} (PA11/PA12)",
+                    "msg": "STM32F103 cannot run USB and CAN1 simultaneously on PA11/PA12; remap CAN1 to PB8/PB9 or upgrade to STM32F407/H750.",
+                }
+            )
+
+        checked_mcus.append(
+            {
+                "designator": des,
+                "mpn": mpn,
+                "family": fam,
+                "max_pins": prof["max_pins"],
+                "active_connected_pins": active_pins,
+            }
+        )
+
+    # Check shared multi-channel relay / driver control nets
+    for group_pairs in (uln_in_nets, relay_coil_nets):
+        if len(group_pairs) >= 2:
+            by_net: dict[str, list[str]] = {}
+            for u_des, u_net in group_pairs:
+                by_net.setdefault(u_net, []).append(u_des)
+            for shared_net, u_list in by_net.items():
+                if len(u_list) >= 2:
+                    errors.append(
+                        {
+                            "gate": "G7_SHARED_CHANNEL_CONTROL_NET",
+                            "item": ",".join(u_list),
+                            "msg": f"Multiple relay/driver channels {u_list} are shorted to the same control net '{shared_net}'; assign independent MCU_RELAY<k>_EN nets.",
+                        }
+                    )
+
+    return {
+        "passed": len(errors) == 0,
+        "checked_mcus": checked_mcus,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+    }

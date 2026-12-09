@@ -23,7 +23,30 @@ from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
 from .pcb_audit import HV_NET_RE, RF_NET_RE
 from .pcb_writer import PcbPatch, TrackSpec, ViaSpec, write_pcb_patch
 
-PLANE_NET_SET = {"GND", "AGND", "PGND", "DGND", "VDD3V3", "VCC3V3", "VCC5V", "VDD24V", "VPP24V", "VCC3V8"}
+PLANE_NET_SET = {
+    "GND",
+    "AGND",
+    "PGND",
+    "DGND",
+    "VDD3V3",
+    "VCC3V3",
+    "VDD3V3_ETH",
+    "VCC5V",
+    "VDD5V",
+    "VBUS",
+    "VDD24V",
+    "VDD24V_IN",
+    "VDD24V_SENSED",
+    "VPP24V",
+    "VIN_24V",
+    "VCC3V8",
+}
+
+
+def is_board_plane_net(net: str) -> bool:
+    """Return True if `net` is a board-wide ground or primary supply rail served by 4-layer `L2_GND / L3_PWR` planes."""
+    u = (net or "").strip().upper()
+    return u in PLANE_NET_SET
 LAYER_ID_TO_DSN = {1: "TopLayer", 15: "Inner1", 16: "Inner2", 2: "BottomLayer"}
 DSN_TO_LAYER_ID = {v: k for k, v in LAYER_ID_TO_DSN.items()}
 

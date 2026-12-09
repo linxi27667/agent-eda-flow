@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.0.0 (44 tools, `.eprj3`-first)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` v1.1.0 (48 Agent-native tools, `.eprj3`-first)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from .auto_layout import run_autonomous_layout
 from .blocks import get_block, instantiate_block, list_blocks
 from .bom_optimizer import export_jlcpcb_cart_csv, optimize_bom_from_enet
 from .diff_engine import diff_projects
+from .eda_client_bridge import lcsc_get_pins, lcsc_search_parts, run_client_verification
 from .env_paths import detect_host_env, serialize_host_env
 from .eprj3_bridge import (
     block_to_eprj3_fragment,
@@ -23,10 +24,10 @@ from .eprj3_bridge import (
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .handoff import verify_firmware_pin_contract, write_handoff_files
 from .ibom import export_ibom_html
-from .intent_compiler import compile_hardware_from_prompt
 from .lens import run_lens_file
 from .lib_builder import build_custom_part_in_eprj3
-from .parts_catalog import resolve_part_by_lcsc_or_id, search_standard_parts
+from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
+from .parts_catalog import resolve_part_by_lcsc_or_id
 from .pcb_audit import audit_pcb_file
 from .pcb_placer import (
     run_crystal_macro_file,
@@ -38,6 +39,7 @@ from .pcb_router import run_pcb_pour_file, run_pcb_route_file
 from .physics_solver import solve_schematic_physics
 from .pin_swap import run_pin_swap_file
 from .review_runner import run_one_shot_review
+from .sch_builder import build_schematic_from_spec, patch_schematic_project
 from .sch_engine import (
     annotate_schematic_project,
     audit_schematic_canvas,
@@ -154,7 +156,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting"]},
+                "engine": {"type": "string", "enum": ["builtin", "freerouting", "client", "hybrid"]},
                 "stackup_code": {"type": "string"},
                 "grid_mil": {"type": "number"},
                 "with_fanout_and_pour": {"type": "boolean"},
@@ -171,7 +173,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting"]},
+                "engine": {"type": "string", "enum": ["builtin", "freerouting", "client", "hybrid"]},
                 "grid_mil": {"type": "number"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
@@ -583,32 +585,87 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "eda_design_from_prompt",
-        "description": "One-sentence full-stack hardware compiler: turns a Chinese/English requirement sentence into a frozen 5-table design-spec.md, multi-sheet Bento .eprj3 schematic + off-sheet #D60000 layout panels, isolated A2 4-color textbook annotated schematic + Obsidian guide, 4-layer routed PCB, 4-source Gerber/BOM/CPL fab bundle, and C11 board_pins.h handoff.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "prompt": {"type": "string"},
-                "out_dir": {"type": "string"},
-                "board_name": {"type": "string"},
-                "annotate": {"type": "boolean"},
-                "schematic_only": {"type": "boolean"},
-                "seed": {"type": "integer"},
-            },
-            "required": ["prompt", "out_dir"],
-        },
-    },
-    {
         "name": "eda_parts_search",
-        "description": "Search or resolve curated EasyEDA Pro SYS_LIB (32-char UUID) & JLCPCB Basic-first standard components with symbol pin-pitch & derating rules.",
+        "description": "Search curated EasyEDA Pro SYS_LIB (32-char UUID) & JLCPCB Basic-first standard components (optionally querying live EasyEDA Pro Desktop SYS_LIB via live=true).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "lcsc": {"type": "string"},
                 "category": {"type": "string"},
                 "basic_only": {"type": "boolean"},
+                "live": {"type": "boolean"},
                 "resolve": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "eda_lcsc_pins",
+        "description": "Return authoritative physical datasheet / EasyEDA Pro SYS_LIB pin numbers and pin names for an IC, connector, or LCSC C-code (never guesses sequential pins).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "identifier": {"type": "string", "description": "LCSC C-code (e.g. 'C404010') or MPN (e.g. 'STM32H750VBT6')"},
+                "live": {"type": "boolean", "description": "Force live query against EasyEDA Pro Desktop Client SYS_LIB"},
+            },
+            "required": ["identifier"],
+        },
+    },
+    {
+        "name": "eda_sch_build",
+        "description": "Build a schema-valid multi-sheet Bento .eprj3 schematic + right-side #D60000 PCB layout panels from an Agent-authored structured circuit spec (preserving 100% real physical pin numbers and running immediate canvas/PinMux/physics verification).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec": {"type": "object", "description": "Agent-authored structured circuit spec (board_name, board, sheets, block_instances, parts)"},
+                "spec_path": {"type": "string", "description": "Alternative path to spec JSON file"},
+                "out_dir": {"type": "string"},
+                "use_client_lib": {"type": "boolean", "description": "Place live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client"},
+            },
+            "required": ["out_dir"],
+        },
+    },
+    {
+        "name": "eda_sch_patch",
+        "description": "Apply an Agent-authored incremental ECO patch (rewire_pins, update_parts, add_parts, remove_parts, add_block_instances, rename_nets) to an existing .eprj3 project while preserving 0.0 mil PCB placement drift on untouched parts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "patch": {"type": "object"},
+                "patch_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "eco_md_out": {"type": "string"},
+                "diff_svg_out": {"type": "string"},
+                "use_client_lib": {"type": "boolean"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_pinmux_check",
+        "description": "Validate MCU hardware peripheral capabilities (ETH/QSPI/USB/CAN-FD), package pin existence, datasheet AF/PinMux legality, VCAP core-LDO wiring, ESP32-S3 PSRAM pins, and multi-channel independent control nets (returns legal_candidates for Agent self-healing).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_client_verify",
+        "description": "Run real EasyEDA Pro Desktop Client (V4.1.94+) verification (doctor, native sch-drc, client netlist export, and high-res schematic/PCB PNG screenshots for multimodal Agent visual inspection).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "run_sch_drc": {"type": "boolean"},
+                "netlist_out": {"type": "string"},
+                "screenshot_dir": {"type": "string"},
+                "screenshot_doc": {"type": "string", "enum": ["sch", "pcb", "both"]},
+            },
+            "required": ["project_path"],
         },
     },
     {
@@ -922,22 +979,52 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             spec_path=Path(args["spec_path"]) if args.get("spec_path") else None,
             fab_dir=Path(args["fab_dir"]) if args.get("fab_dir") else None,
         )
-    if name == "eda_design_from_prompt":
-        return compile_hardware_from_prompt(
-            str(args["prompt"]),
-            Path(args["out_dir"]),
-            board_name=args.get("board_name"),
-            annotate=bool(args.get("annotate", True)),
-            schematic_only=bool(args.get("schematic_only", False)),
-            seed=int(args.get("seed", 42)),
-        )
     if name == "eda_parts_search":
         if args.get("resolve"):
             return resolve_part_by_lcsc_or_id(str(args["resolve"]))
-        return search_standard_parts(
+        return lcsc_search_parts(
             str(args.get("query", "")),
+            lcsc=args.get("lcsc"),
             category=args.get("category"),
             basic_only=bool(args.get("basic_only", False)),
+            live=bool(args.get("live", False)),
+        )
+    if name == "eda_lcsc_pins":
+        return lcsc_get_pins(str(args["identifier"]), live=bool(args.get("live", False)))
+    if name == "eda_sch_build":
+        spec_obj = args.get("spec")
+        if spec_obj is None and args.get("spec_path"):
+            spec_obj = json.loads(Path(str(args["spec_path"])).read_text(encoding="utf-8"))
+        if not isinstance(spec_obj, dict):
+            raise ValueError("eda_sch_build requires `spec` (object) or `spec_path` (JSON file path)")
+        return build_schematic_from_spec(
+            spec_obj,
+            Path(str(args["out_dir"])),
+            use_client_lib=bool(args.get("use_client_lib", False)),
+        )
+    if name == "eda_sch_patch":
+        patch_obj = args.get("patch")
+        if patch_obj is None and args.get("patch_path"):
+            patch_obj = json.loads(Path(str(args["patch_path"])).read_text(encoding="utf-8"))
+        if not isinstance(patch_obj, dict):
+            raise ValueError("eda_sch_patch requires `patch` (object) or `patch_path` (JSON file path)")
+        return patch_schematic_project(
+            Path(str(args["project_path"])),
+            patch_obj,
+            out_dir=Path(str(args["out_dir"])) if args.get("out_dir") else None,
+            use_client_lib=bool(args.get("use_client_lib", False)),
+            eco_md_out=Path(str(args["eco_md_out"])) if args.get("eco_md_out") else None,
+            diff_svg_out=Path(str(args["diff_svg_out"])) if args.get("diff_svg_out") else None,
+        )
+    if name == "eda_pinmux_check":
+        return validate_mcu_and_board_pinmux(_load_any_netlist(str(args["project_path"])))
+    if name == "eda_client_verify":
+        return run_client_verification(
+            Path(str(args["project_path"])),
+            run_sch_drc=bool(args.get("run_sch_drc", True)),
+            export_netlist_path=Path(str(args["netlist_out"])) if args.get("netlist_out") else None,
+            screenshot_dir=Path(str(args["screenshot_dir"])) if args.get("screenshot_dir") else None,
+            screenshot_doc=str(args.get("screenshot_doc", "both")),
         )
     if name == "eda_sch_audit":
         return audit_schematic_canvas(

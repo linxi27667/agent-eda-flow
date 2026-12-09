@@ -1,11 +1,11 @@
 ---
 name: agent-eda-flow
-description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源一句话全栈硬件编译与四层板 EMC 投板签核技能 (v1.0.0, 41 CLI / 44 MCP + 14 篇实战手册): 支持自然语言一句话端到端生成五表冻结规范、多页黑色虚线棋盘原理图、右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教材精讲版原理图与同源 Obsidian 硬件精讲文档、20 个国标 EMC 工业与物联网电路积木块、标准立创基础库器件检索、高频晶振 Gm 起振跨导与片内微型 LDO 容性负载物理防呆、17 套嘉立创叠层阻抗与 IPC-2152 压降求解、同构多通道布局/铜皮矩阵克隆、ST AN2867 晶振直穿夹心宏、四层禁布区与 220VAC 物理铣槽、双模美学丝印、制造包四源物理反向签核及 C11 固件引脚契约。"
+description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v1.1.0, 45 CLI / 48 MCP + 14 篇实战手册): 支持真立创 SYS_LIB 器件与官方物理引脚内省 (lcsc-pins)、Agent 结构化多页棋盘原理图构建与零漂移增量改版 (sch-build / sch-patch，拒绝顺序假引脚)、右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教材精讲版原理图、主控外设与数据手册 PinMux 复用合法性门禁 (pinmux-check)、高频晶振 Gm 起振跨导与片内微 LDO 容性过载物理防呆、17 套嘉立创叠层阻抗与 IPC-2152 压降求解、同构多通道布局/铜皮矩阵克隆、ST AN2867 晶振直穿夹心宏、四层禁布区与 220VAC 物理铣槽、多引擎四层快布、制造包四源物理反向签核及 C11 固件引脚契约。"
 ---
 
-# `agent-eda-flow` — 一句话全栈硬件编译、双分支原理图精讲与四层板 EMC 投板签核技能（`v1.0.0`）
+# `agent-eda-flow` — Agent 主导原理图设计、四层模块化布局布线与量产验证技能（`v1.1.0`）
 
-本技能将 **`agent-eda` 确定性离线全栈编译与防呆门禁引擎（41 CLI 子命令 / 44 stdio MCP 工具，`<0.5s` 直读写 V4 `.eprj3` 与 `.epro2` 零 WebSocket 超时）** 与 **14 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，打通 **「自然语言一句话需求 -> 五表设计冻结 -> 多页棋盘原理图 + 图外红字布局面板 + 双分支四色精讲版 -> 反向物理/晶振 $g_{m,\text{crit}}$/片内 LDO/BOM 省费 -> 四层模块化 PCB 布局/禁布区/布线/丝印 -> 四源 Gerber 反向签核 + C11 固件交接」** 全链路闭环。
+本技能坚持**「架构决策归 AI Agent 大脑，确定性建图、物理计算与严苛验证护栏归 MCP/CLI」**的正统架构，将 **`agent-eda` 工程引擎（45 CLI 子命令 / 48 stdio MCP 工具，直读写 V4 `.eprj3` 与 `.epro2` 并联动嘉立创客户端 `V4.1.94+`）** 与 **14 篇经 450+ 器件工业四层板量产验证的硬件工程实战手册** 合二为一，打通 **「Agent 查真库与真引脚 -> 五表设计冻结 -> Agent 结构化构建多页原理图 / 增量 ECO 改版 + 图外红字布局面板 + 双分支四色精讲版 -> 主控 PinMux / 晶振 $g_{m,\text{crit}}$ / 片内 LDO / BOM 省费验证自愈 -> Agent 规划四层模块化 PCB 布局/禁布区/多引擎快布/丝印 -> 四源 Gerber 反向签核 + C11 固件交接」** 全链路闭环。
 
 ---
 
@@ -14,16 +14,18 @@ description: "EasyEDA Pro (嘉立创 EDA 专业版 .eprj3 & .epro2) 开源一句
 ## 一、零猜参数 CLI / MCP 速抄区
 
 ```bash
-# 00. 【v1.0.0 旗舰】自然语言一句话端到端全栈硬件编译（直出五表冻结单 + 多页原理图 + 图外红字面板 + A2四色精讲版 + 4层路由PCB + Gerber/BOM/CPL + C11固件头文件）
-uv run agent-eda design \
-  --prompt "设计一块STM32工业控制板：24V防浪涌输入转5V和3.3V，带1路RS485、1路CAN、4路24V光耦输入、2路24V高边电磁阀输出、2路220V继电器输出、24V母线ADC采样与SPI Flash" \
-  --out-dir <OUT_DIR>/my_plc_board
+# 00. 【v1.1.0 Agent 原理图设计与增量 ECO 改版】查立创真器件与真实物理引脚表 -> 构建结构化多页原理图 -> 主控 PinMux 门禁验证 -> 零坐标漂移局部改版 -> 真机 DRC/截图
+uv run agent-eda parts         --query "STM32H750" --category mcu
+uv run agent-eda lcsc-pins     C404010
+uv run agent-eda sch-build     --spec <WORK_DIR>/agent_topology.json --out-dir <OUT_DIR>/my_plc_board
+uv run agent-eda pinmux-check  --project <OUT_DIR>/my_plc_board
+uv run agent-eda sch-patch     --path <OUT_DIR>/my_plc_board --patch <WORK_DIR>/eco_patch.json --eco-md <OUT_DIR>/ECO.md --diff-svg <OUT_DIR>/diff.svg
+uv run agent-eda client-verify --path <OUT_DIR>/my_plc_board --screenshot-dir <OUT_DIR>/screenshots
 
-# 00b. 原理图 6 门禁画布审计、一键右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教学标注版 + 标准立创基础库器件检索
+# 00b. 原理图 6 门禁画布审计、一键右侧图框外 #D60000 红字 PCB 布局面板、双分支 A2/A1 四色教学标注版
 uv run agent-eda sch-audit    --path <EPRJ3_OR_EPRO2> --require-panel
 uv run agent-eda sch-panel    --path <EPRJ3_OR_EPRO2>
 uv run agent-eda sch-annotate --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/annotated_project --obsidian-dir <OUT_DIR>/hardware_guide
-uv run agent-eda parts        --query "18pF" --category capacitor --basic-only
 
 # 0. 环境探测 + 全栈防呆工作流门禁 + 宏观分区/同构多通道自动识别（输出二维 ASCII 布局表与初始 board-plan）
 uv run agent-eda detect

@@ -61,8 +61,9 @@ KNOWN_CRYSTAL_SPECS: list[tuple[re.Pattern[str], float, float]] = [
     # (pattern, nominal_cl_pf, max_esr_ohm)
     (re.compile(r"C70591|X32252712MSB4SI", re.IGNORECASE), 20.0, 50.0),
     (re.compile(r"C113669|X32252712MOB4SI", re.IGNORECASE), 12.0, 50.0),
-    (re.compile(r"C12674|X32258MSB4SI", re.IGNORECASE), 12.0, 60.0),
-    (re.compile(r"C9002|X322512MSB4SI", re.IGNORECASE), 20.0, 60.0),
+    (re.compile(r"C9006|X322525MOB4SI", re.IGNORECASE), 12.0, 40.0),
+    (re.compile(r"C9002|C12674|X32258MSB4SI", re.IGNORECASE), 12.0, 60.0),
+    (re.compile(r"X322512MSB4SI", re.IGNORECASE), 20.0, 60.0),
 ]
 
 
