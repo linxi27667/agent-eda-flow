@@ -14,7 +14,7 @@ Examples:
 
   # 2. One-flag vendor presets (deepseek / qwen / glm / kimi / minimax / openai / anthropic / gemini / ollama)
   $env:DEEPSEEK_API_KEY="sk-..."
-  uv run python evals/multi_model_bench.py --vendor-preset deepseek --model deepseek-chat --save --markdown-row
+  uv run python evals/multi_model_bench.py --vendor-preset deepseek --model deepseek-v4-pro --save --markdown-row
 """
 
 from __future__ import annotations
@@ -865,7 +865,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=["live", "deterministic-mcp", "validate-schemas"], default="live")
     parser.add_argument("--vendor-preset", choices=sorted(VENDOR_PRESETS), default=None, help="Auto-fill vendor, protocol, base-url & api-key-env")
     parser.add_argument("--vendor", default="", help="Model vendor name (e.g. Anthropic, Google, OpenAI, DeepSeek)")
-    parser.add_argument("--model", default="", help="Exact model ID & version (e.g. deepseek-chat, claude-sonnet-4-20250514)")
+    parser.add_argument("--model", default="", help="Exact model ID & version (e.g. deepseek-v4-pro, claude-sonnet-4.6)")
     parser.add_argument("--protocol", choices=["openai", "anthropic", "gemini"], default=None)
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--api-key-env", default=None, help="Env var holding the API key (never pass plaintext)")

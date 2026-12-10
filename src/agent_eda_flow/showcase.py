@@ -389,14 +389,14 @@ def _load_eval_rows(evals_dir: Path | None) -> list[dict[str, Any]]:
     rows.sort(key=lambda r: (vendor_order.get(r["vendor"].lower(), 50), r["vendor"].lower()))
 
     pending_vendors = [
-        ("Anthropic", "claude-sonnet-4"),
-        ("Google", "gemini-2.5-pro"),
-        ("OpenAI", "gpt-4.1"),
-        ("DeepSeek", "deepseek-chat"),
-        ("Qwen", "qwen-plus"),
-        ("GLM", "glm-4-plus"),
-        ("Kimi", "moonshot-v1-32k"),
-        ("MiniMax", "MiniMax-Text-01"),
+        ("Anthropic", "claude-sonnet-4.6"),
+        ("Google", "gemini-3.1-pro"),
+        ("OpenAI", "gpt-5.4"),
+        ("DeepSeek", "deepseek-v4-pro"),
+        ("Qwen", "qwen4-max"),
+        ("GLM", "glm-5.4"),
+        ("Kimi", "kimi-k3.1-pro"),
+        ("MiniMax", "minimax-m4"),
     ]
     for vendor, model_hint in pending_vendors:
         if vendor.lower() in seen_vendors:
@@ -1028,12 +1028,12 @@ def _build_html_document(
         else f"{btitle_esc}: {comp_count}-Part 4-Layer Production Controller &amp; Multi-Model Portfolio"
     )
     hero_lead_zh = (
-        f"主展台呈现 {comp_count} 器件、{net_count} 网络、{track_count} 条走线、{via_count} 个过孔的 4 层工业量产实板；下方同步归档 Gemini 与 DeepSeek 等多模型各自独立驱动嘉立创专业版自主出板的实机零 DRC 交付成果。"
+        f"主展台呈现由 Google Gemini (Carbon) 驱动设计的 {comp_count} 器件、{net_count} 网络、{track_count} 条走线、{via_count} 个过孔 4 层工业量产实板；下方同步归档多模型各自独立驱动嘉立创专业版自主出板的实机零 DRC 交付成果。"
         if is_flagship_hero
         else "由 AI Agent 读取芯片引脚与设计规范完成多页原理图构建、PinMux 合法性拦截、规则驱动四层布局布线与缝地，并在本机嘉立创专业版实机跑通 SCH-DRC 0 错、PCB-DRC 0 违规与真光绘四源签核 PASS。"
     )
     hero_lead_en = (
-        f"Featuring the {comp_count}-part, {net_count}-net, {track_count}-track, {via_count}-via 4-layer production controller alongside a model-tagged gallery of autonomous zero-DRC boards designed natively in EasyEDA Pro by Gemini and DeepSeek agents."
+        f"Featuring the {comp_count}-part, {net_count}-net, {track_count}-track, {via_count}-via 4-layer production controller authored with Google Gemini (Carbon), alongside a model-tagged gallery of autonomous zero-DRC boards designed natively in EasyEDA Pro."
         if is_flagship_hero
         else "Agent-authored multi-sheet schematics, datasheet PinMux validation, rule-driven 4-layer placement/routing/stitching, verified natively inside EasyEDA Pro Desktop Client with 0 SCH-DRC errors, 0 PCB-DRC violations, and 4-source Gerber LVS PASS."
     )
@@ -2161,6 +2161,7 @@ pre.code-box {{
       </div>
       <table class="spec-table">
         <tr><th data-zh="板卡标识" data-en="Board Target">板卡标识</th><td class="mono">{btitle_esc} (v{html.escape(art_ver)})</td></tr>
+        <tr><th data-zh="主导模型" data-en="Authoring Model">主导模型</th><td class="mono">{'Google Gemini (Carbon)' if is_flagship_hero else 'agent-eda-flow CLI'}</td></tr>
         <tr><th data-zh="主控芯片" data-en="MCU">主控芯片</th><td class="mono">{mcu_esc}</td></tr>
         <tr><th data-zh="叠层与尺寸" data-en="Stackup &amp; Size">叠层与尺寸</th><td class="mono">{layer_count}L JLC04161H · {bw_mm:.1f} × {bh_mm:.1f} mm ({bw_mil:.0f} × {bh_mil:.0f} mil)</td></tr>
         <tr><th data-zh="电路规模" data-en="Netlist Scale">电路规模</th><td class="mono">{comp_count} parts · {net_count} nets · {track_count} tracks · {via_count} vias</td></tr>
@@ -2475,7 +2476,7 @@ pre.code-box {{
     </div>
 
     <div class="cli-strip">
-      <code class="cli-code" id="bench-cmd">uv run python evals/multi_model_bench.py --vendor-preset deepseek --model deepseek-chat --save --markdown-row</code>
+      <code class="cli-code" id="bench-cmd">uv run python evals/multi_model_bench.py --vendor-preset deepseek --model deepseek-v4-pro --save --markdown-row</code>
       <button type="button" class="copy-btn" data-copy-target="bench-cmd" data-zh="复制评测命令" data-en="Copy Eval Cmd">复制评测命令</button>
     </div>
   </div>

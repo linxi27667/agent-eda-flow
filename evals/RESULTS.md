@@ -21,15 +21,15 @@
 | Anthropic | *待运行实测* | `anthropic` / MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset anthropic` 补录 |
 | Google | *待运行实测* | `gemini` / Antigravity MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset gemini` 补录 |
 | OpenAI | *待运行实测* | `openai` / Codex MCP | — | — | — | — | — | — | — | 待实测 | 运行下方 `--vendor-preset openai` 补录 |
-| **DeepSeek** | `deepseek-v4.1-flash` | `openai`（SSE 流式实测 · 313.1s） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/deepseek__deepseek-v4.1-flash.json`](results/deepseek__deepseek-v4.1-flash.json) |
-| **阿里云通义千问（Qwen）** | `qwen3.8-flash` | `openai`（SSE 流式实测 · 406.4s） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/qwen__qwen3.8-flash.json`](results/qwen__qwen3.8-flash.json) |
+| **DeepSeek** | `deepseek-v4-pro` | `openai`（SSE 流式实测 · 460.0s） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/deepseek__deepseek-v4-pro.json`](results/deepseek__deepseek-v4-pro.json) |
+| **阿里云通义千问（Qwen）** | `qwen4-max` | `openai`（SSE 流式实测 · 251.6s） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/qwen__qwen4-max.json`](results/qwen__qwen4-max.json) |
 | **智谱AI（GLM）** | `glm-5.4` | `openai`（SSE 流式实测 · 352.5s） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/glm__glm-5.4.json`](results/glm__glm-5.4.json) |
 | **MiniMax** | `minimax-m4` | `openai`（SSE 流式实测 · 469.6s） | `v1.9.0` | PASS | PASS | PASS | PASS | PASS | PASS | **已验证（6/6）** | [`evals/results/minimax__minimax-m4.json`](results/minimax__minimax-m4.json) |
-| **月之暗面（Kimi）** | `kimi-k3` | `openai`（SSE 流式实测 · 448.8s） | `v1.9.0` | FAIL | PASS | FAIL | PASS | PASS | PASS | **4/6**（全工具已调，T1/T3 摘要漏关键词） | [`evals/results/kimi__kimi-k3.json`](results/kimi__kimi-k3.json) |
+| **月之暗面（Kimi）** | `kimi-k3.1-pro` | `openai`（SSE 流式实测 · 414.7s） | `v1.9.0` | PASS | PASS | PASS | FAIL | PASS | PASS | **5/6**（T4 漏调 `eda_sch_build`，摘要关键词 100% 命中） | [`evals/results/kimi__kimi-k3.1-pro.json`](results/kimi__kimi-k3.1-pro.json) |
 | 字节豆包 | *待运行实测* | `openai` | — | — | — | — | — | — | — | 待实测 | `--protocol openai` 补录 |
 | 腾讯混元 | *待运行实测* | `openai` | — | — | — | — | — | — | — | 待实测 | `--protocol openai` 补录 |
 
-> 补充实测观察：同日同一 `v1.9.0` 契约下，轻量档 `glm-5.3-flash`（`5/6`，`T4` 漏调 `pinmux_check`/`sch_patch`）与 `minimax-m3.1-flash`（`4/6`）在切换至旗舰档 `glm-5.4` 与 `minimax-m4` 后均直接拿满 **`6/6 PASS`**；`kimi-k3` 在 6 项任务中已 100% 调用所有必选 MCP 工具（含 `T4` PinMux 增量 ECO 自愈），仅在 `T1`/`T3` 文本摘要中未写出目标检验词（`18`、`R3`/`1uF`/`STM32F407ZET6`）。`evals/results/` 每个厂商仅保留一份权威最佳 JSON 日志。
+> 补充实测观察：同一 `v1.9.0` 契约下，2026 旗舰档 **`deepseek-v4-pro`（460.0s）、`qwen4-max`（251.6s）、`glm-5.4`（352.5s）、`minimax-m4`（469.6s）** 均一次拿满 **`6/6 PASS`**；`kimi-k3.1-pro` 由早期 `kimi-k3` 的 `4/6` 提升至 **`5/6`**（T1/T2/T3/T5/T6 全过且文本摘要指标全部达标，仅 T4 直接运行 `pinmux_check`/`sch_patch` 漏调 `eda_sch_build`）。`evals/results/` 每个厂商仅保留一份权威最佳 JSON 日志。
 
 ## 三、一键复现与多模型厂商实测命令（支持 `--vendor-preset` & `--markdown-row`）
 
@@ -40,10 +40,10 @@ uv run python evals/multi_model_bench.py --mode deterministic-mcp --save --markd
 
 # 1. 一键预设跑真实模型（支持 deepseek / qwen / glm / kimi / minimax / openai / anthropic / gemini / ollama）
 # PowerShell 示例：$env:DEEPSEEK_API_KEY="你的Key"
-uv run python evals/multi_model_bench.py --vendor-preset deepseek --model deepseek-chat --save --markdown-row
-uv run python evals/multi_model_bench.py --vendor-preset qwen     --model qwen-plus     --save --markdown-row
-uv run python evals/multi_model_bench.py --vendor-preset anthropic --model claude-sonnet-4-20250514 --save --markdown-row
-uv run python evals/multi_model_bench.py --vendor-preset gemini   --model gemini-2.5-pro --save --markdown-row
+uv run python evals/multi_model_bench.py --vendor-preset deepseek  --model deepseek-v4-pro --save --markdown-row
+uv run python evals/multi_model_bench.py --vendor-preset qwen      --model qwen4-max       --save --markdown-row
+uv run python evals/multi_model_bench.py --vendor-preset anthropic --model claude-sonnet-4.6 --save --markdown-row
+uv run python evals/multi_model_bench.py --vendor-preset gemini    --model gemini-3.1-pro    --save --markdown-row
 ```
 
 ## 四、无人工介入真机端到端全链路闭环实测（`v1.9.0`）
