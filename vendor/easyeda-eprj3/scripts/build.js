@@ -730,9 +730,13 @@ function main() {
       fit = a4;
     } else {
       // W/H are adjustable in the client: keep the frame at the content size
-      // and use the smallest standard paper only as its size LABEL.
+      // by default, or snap to exact standard A3/A2/A1/A0 paper when requested.
       const label = stds.find(([, w, h]) => needW <= w && needH <= h);
-      fit = [label ? label[0] : 'A0', Math.max(needW, 200), Math.max(needH, 150)];
+      if (design.frame?.standardPaper === true && label) {
+        fit = label;
+      } else {
+        fit = [label ? label[0] : 'A0', Math.max(needW, 200), Math.max(needH, 150)];
+      }
     }
     // The sheet is a real paper size: the client draws the page border from
     // the frame's Width/Height, so a standard size keeps the border and the

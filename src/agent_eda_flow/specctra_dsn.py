@@ -421,19 +421,22 @@ def run_freerouting_headless(
     freerouting_jar: Path | None = None,
     java_bin: Path | None = None,
     max_passes: int = 12,
-    timeout_s: int = 180,
+    timeout_s: int = 600,
 ) -> dict[str, Any]:
     """Invoke headless `Freerouting` JAR or `fastroute` CLI on a `.dsn` file to produce `.ses`."""
     ar = detect_external_autorouters()
     if ar.fastroute_bin and freerouting_jar is None:
-        proc = subprocess.run(
-            [str(ar.fastroute_bin), str(dsn_path), "-o", str(ses_path)],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            encoding="utf-8",
-            errors="replace",
-        )
+        try:
+            proc = subprocess.run(
+                [str(ar.fastroute_bin), str(dsn_path), "-o", str(ses_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "engine": "fastroute", "returncode": -1, "error": f"timeout_after_{timeout_s}s", "stderr": ""}
         return {"ok": proc.returncode == 0 and ses_path.is_file(), "engine": "fastroute", "returncode": proc.returncode, "stderr": proc.stderr[-500:]}
 
     jbin = java_bin or ar.java_bin
@@ -456,7 +459,17 @@ def run_freerouting_headless(
         "--gui.enabled=false",
         f"--router.autorouter.max_passes={max_passes}",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "engine": "freerouting",
+            "returncode": -1,
+            "ses_path": str(ses_path),
+            "error": f"timeout_after_{timeout_s}s",
+            "stderr": f"Freerouting exceeded timeout ({timeout_s}s) on {dsn_path.name}.",
+        }
     return {
         "ok": proc.returncode == 0 and ses_path.is_file(),
         "engine": "freerouting",

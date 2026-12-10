@@ -1,7 +1,7 @@
 [project]
 name = "agent-eda-flow"
-version = "1.9.0"
-description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v1.9.0): 真机实测加固、中文路径与自由格式ECO自愈、6/6基准闭环与瑞士工程风展示站"
+version = "2.0.0"
+description = "面向 AI Agent 与嘉立创EDA专业版 (.eprj3/.epro2) 的全流程硬件工程与验证 MCP 平台 (v2.0.0): 原厂手册级原理图直连与多单元拆分引擎、5岛4边模块化PCB引擎、112/112立创实时库核验与零假绿灯全栈签核"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

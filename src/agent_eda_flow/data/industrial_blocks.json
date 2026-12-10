@@ -14,15 +14,107 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "24V入口端子(5.08mm拔插母座)", "ref_prefix": "CN", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "footprint": "CONN-TH_WJ2EDGVC-5.08-2P", "pins": { "1": "@RAW_24V_IN", "2": "@GND" } },
-        { "role": "主入口高压PPTC(36V/3A)", "ref_prefix": "F", "mpn": "BSMD2920-300-36V", "lcsc": "C49233175", "footprint": "F2920", "pins": { "1": "@RAW_24V_IN", "2": "$CLAMP_NODE" } },
-        { "role": "慢浪涌压敏MOV(39V)", "ref_prefix": "R", "mpn": "10D390K", "lcsc": "C17175", "footprint": "RES-TH_L12.5-W4.0-P7.50-D1.0", "pins": { "1": "$CLAMP_NODE", "2": "@GND" } },
-        { "role": "双向大功率TVS(VC=53.3V)", "ref_prefix": "D", "mpn": "SMCJ33CA", "lcsc": "C356787", "footprint": "SMC_L6.9-W5.9-LS7.9-BI", "pins": { "1": "@GND", "2": "$CLAMP_NODE" } },
-        { "role": "EFT高频尖峰旁路瓷片", "ref_prefix": "C", "value": "1nF", "mpn": "CL10B102KB8NNNC", "lcsc": "C1588", "footprint": "C0603", "pins": { "1": "$CLAMP_NODE", "2": "@GND" } },
-        { "role": "100V/5A防反接肖特基", "ref_prefix": "D", "mpn": "SS510C", "lcsc": "C123944", "footprint": "SMC_L7.1-W6.2-LS8.1-RD", "pins": { "1": "@PROTECTED_24V", "2": "$CLAMP_NODE" } },
-        { "role": "母线105℃高压电解储能", "ref_prefix": "C", "value": "47uF", "mpn": "RV63V47M6X8", "lcsc": "C48971005", "footprint": "CAP-SMD_BD6.3-L6.6-W6.6-RD", "pins": { "1": "@PROTECTED_24V", "2": "@GND" } },
-        { "role": "对外24V独立限流PPTC(33V/1.1A)", "ref_prefix": "F", "mpn": "ASMD1812-110-33V", "lcsc": "C2982280", "footprint": "F1812", "pins": { "1": "@PROTECTED_24V", "2": "@EXT_24V_OUT" } },
-        { "role": "对外24V端口TVS", "ref_prefix": "D", "mpn": "SMBJ33CA", "lcsc": "C84674", "footprint": "SMB_L4.3-W3.6-LS5.4-BI", "pins": { "1": "@GND", "2": "@EXT_24V_OUT" } }
+        {
+          "role": "24V入口端子(5.08mm拔插母座)",
+          "ref_prefix": "CN",
+          "mpn": "WJ2EDGVC-5.08-02P-14-00A",
+          "lcsc": "C8445",
+          "footprint": "CONN-TH_WJ2EDGVC-5.08-2P",
+          "pins": {
+            "1": "@RAW_24V_IN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "主入口高压PPTC(36V/3A)",
+          "ref_prefix": "F",
+          "mpn": "BSMD2920-300-36V",
+          "lcsc": "C49233175",
+          "footprint": "F2920",
+          "pins": {
+            "1": "@RAW_24V_IN",
+            "2": "$CLAMP_NODE"
+          }
+        },
+        {
+          "role": "慢浪涌压敏MOV(39V)",
+          "ref_prefix": "R",
+          "mpn": "10D390K",
+          "lcsc": "C17175",
+          "footprint": "RES-TH_L12.5-W4.0-P7.50-D1.0",
+          "pins": {
+            "1": "$CLAMP_NODE",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "双向大功率TVS(VC=53.3V)",
+          "ref_prefix": "D",
+          "mpn": "SMCJ33CA",
+          "lcsc": "C356787",
+          "footprint": "SMC_L6.9-W5.9-LS7.9-BI",
+          "pins": {
+            "1": "@GND",
+            "2": "$CLAMP_NODE"
+          }
+        },
+        {
+          "role": "EFT高频尖峰旁路瓷片",
+          "ref_prefix": "C",
+          "value": "1nF",
+          "mpn": "CL10B102KB8NNNC",
+          "lcsc": "C1588",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$CLAMP_NODE",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "100V/5A防反接肖特基",
+          "ref_prefix": "D",
+          "mpn": "SS510C",
+          "lcsc": "C123944",
+          "footprint": "SMC_L7.1-W6.2-LS8.1-RD",
+          "pins": {
+            "1": "@PROTECTED_24V",
+            "2": "$CLAMP_NODE"
+          }
+        },
+        {
+          "role": "母线105℃高压电解储能",
+          "ref_prefix": "C",
+          "value": "47uF",
+          "mpn": "RV63V47M6X8",
+          "lcsc": "C48971005",
+          "footprint": "CAP-SMD_BD6.3-L6.6-W6.6-RD",
+          "pins": {
+            "1": "@PROTECTED_24V",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "对外24V独立限流PPTC(33V/1.1A)",
+          "ref_prefix": "F",
+          "mpn": "ASMD1812-110-33V",
+          "lcsc": "C2982280",
+          "footprint": "F1812",
+          "pins": {
+            "1": "@PROTECTED_24V",
+            "2": "@EXT_24V_OUT"
+          }
+        },
+        {
+          "role": "对外24V端口TVS",
+          "ref_prefix": "D",
+          "mpn": "SMBJ33CA",
+          "lcsc": "C143164",
+          "footprint": "SMB_L4.3-W3.6-LS5.4-BI",
+          "pins": {
+            "1": "@GND",
+            "2": "@EXT_24V_OUT"
+          }
+        }
       ],
       "design_notes": [
         "顺序不可颠倒：端子 -> 36V PPTC -> MOV // SMCJ33CA(VC=53.3V) // 1nF -> 100V SS510C -> VDD24V。",
@@ -42,20 +134,179 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "60V/3.5A异步Buck主控", "ref_prefix": "U", "mpn": "TPS54360DDAR", "lcsc": "C44377", "footprint": "SOIC-8_L5.0-W4.0-P1.27-LS6.0-BL-EP2.0", "pins": { "1": "$BOOT", "2": "@VIN_24V", "3": "$EN", "4": "$RT_CLK", "5": "$FB", "6": "$COMP", "7": "@GND", "8": "$SW", "9": "@GND" } },
-        { "role": "24V输入抗偏压1206高压瓷片", "ref_prefix": "C", "value": "10uF", "mpn": "CL31B106KBHNNNE", "lcsc": "C13585", "footprint": "C1206", "pins": { "1": "@VIN_24V", "2": "@GND" } },
-        { "role": "VIN贴脚高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VIN_24V", "2": "@GND" } },
-        { "role": "UVLO上分压(EN禁超8.4V!)", "ref_prefix": "R", "value": "523kΩ", "mpn": "0603WAF5233T5E", "lcsc": "C23076", "footprint": "R0603", "pins": { "1": "$EN", "2": "@VIN_24V" } },
-        { "role": "UVLO下分压", "ref_prefix": "R", "value": "84.5kΩ", "mpn": "0603WAF8452T5E", "lcsc": "C23118", "footprint": "R0603", "pins": { "1": "@GND", "2": "$EN" } },
-        { "role": "600kHz开关频率设定", "ref_prefix": "R", "value": "162kΩ", "mpn": "0603WAF1623T5E", "lcsc": "C22815", "footprint": "R0603", "pins": { "1": "$RT_CLK", "2": "@GND" } },
-        { "role": "BOOT-SW自举升压电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$BOOT", "2": "$SW" } },
-        { "role": "100V/5A异步续流肖特基(高余量抗浪涌)", "ref_prefix": "D", "mpn": "SS510C", "lcsc": "C123944", "footprint": "SMC_L7.1-W6.2-LS8.1-RD", "pins": { "1": "$SW", "2": "@GND" } },
-        { "role": "8.2uH一体成型屏蔽功率电感", "ref_prefix": "L", "value": "8.2uH", "mpn": "FXL0630-8R2-M", "lcsc": "C167222", "footprint": "IND-SMD_L7.0-W6.6_FXL0630", "pins": { "1": "$SW", "2": "@VOUT_5V" } },
-        { "role": "FB上分压(5.004V)", "ref_prefix": "R", "value": "53.6kΩ", "mpn": "0603WAF5362T5E", "lcsc": "C23074", "footprint": "R0603", "pins": { "1": "$FB", "2": "@VOUT_5V" } },
-        { "role": "FB下分压(0.8V基准)", "ref_prefix": "R", "value": "10.2kΩ", "mpn": "0603WAF1022T5E", "lcsc": "C22772", "footprint": "R0603", "pins": { "1": "@GND", "2": "$FB" } },
-        { "role": "Type-II环路补偿电阻", "ref_prefix": "R", "value": "13kΩ", "mpn": "0603WAF1302T5E", "lcsc": "C22797", "footprint": "R0603", "pins": { "1": "$COMP", "2": "$COMP_MID" } },
-        { "role": "Type-II主零点电容", "ref_prefix": "C", "value": "6.8nF", "mpn": "CL10B682KB8NNNC", "lcsc": "C1592", "footprint": "C0603", "pins": { "1": "$COMP_MID", "2": "@GND" } },
-        { "role": "Type-II高频极点C0G零温漂瓷片", "ref_prefix": "C", "value": "39pF", "mpn": "0603CG390J500NT", "lcsc": "C1666", "footprint": "C0603", "pins": { "1": "$COMP", "2": "@GND" } }
+        {
+          "role": "60V/3.5A异步Buck主控",
+          "ref_prefix": "U",
+          "mpn": "TPS54360DDAR",
+          "lcsc": "C44377",
+          "footprint": "SOIC-8_L5.0-W4.0-P1.27-LS6.0-BL-EP2.0",
+          "pins": {
+            "1": "$BOOT",
+            "2": "@VIN_24V",
+            "3": "$EN",
+            "4": "$RT_CLK",
+            "5": "$FB",
+            "6": "$COMP",
+            "7": "@GND",
+            "8": "$SW",
+            "9": "@GND"
+          }
+        },
+        {
+          "role": "24V输入抗偏压1206高压瓷片",
+          "ref_prefix": "C",
+          "value": "10uF",
+          "mpn": "CL31A106KBHNNNE",
+          "lcsc": "C13585",
+          "footprint": "C1206",
+          "pins": {
+            "1": "@VIN_24V",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VIN贴脚高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VIN_24V",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "UVLO上分压(EN禁超8.4V!)",
+          "ref_prefix": "R",
+          "value": "523kΩ",
+          "mpn": "0603WAF5233T5E",
+          "lcsc": "C23076",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$EN",
+            "2": "@VIN_24V"
+          }
+        },
+        {
+          "role": "UVLO下分压",
+          "ref_prefix": "R",
+          "value": "84.5kΩ",
+          "mpn": "0603WAF8452T5E",
+          "lcsc": "C23118",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@GND",
+            "2": "$EN"
+          }
+        },
+        {
+          "role": "600kHz开关频率设定",
+          "ref_prefix": "R",
+          "value": "162kΩ",
+          "mpn": "0603WAF1623T5E",
+          "lcsc": "C22815",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RT_CLK",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "BOOT-SW自举升压电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$BOOT",
+            "2": "$SW"
+          }
+        },
+        {
+          "role": "100V/5A异步续流肖特基(高余量抗浪涌)",
+          "ref_prefix": "D",
+          "mpn": "SS510C",
+          "lcsc": "C123944",
+          "footprint": "SMC_L7.1-W6.2-LS8.1-RD",
+          "pins": {
+            "1": "$SW",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "8.2uH一体成型屏蔽功率电感",
+          "ref_prefix": "L",
+          "value": "8.2uH",
+          "mpn": "FXL0630-8R2-M",
+          "lcsc": "C167222",
+          "footprint": "IND-SMD_L7.0-W6.6_FXL0630",
+          "pins": {
+            "1": "$SW",
+            "2": "@VOUT_5V"
+          }
+        },
+        {
+          "role": "FB上分压(5.004V)",
+          "ref_prefix": "R",
+          "value": "53.6kΩ",
+          "mpn": "0603WAF5362T5E",
+          "lcsc": "C23074",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$FB",
+            "2": "@VOUT_5V"
+          }
+        },
+        {
+          "role": "FB下分压(0.8V基准)",
+          "ref_prefix": "R",
+          "value": "10.2kΩ",
+          "mpn": "0603WAF1022T5E",
+          "lcsc": "C22772",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@GND",
+            "2": "$FB"
+          }
+        },
+        {
+          "role": "Type-II环路补偿电阻",
+          "ref_prefix": "R",
+          "value": "13kΩ",
+          "mpn": "0603WAF1302T5E",
+          "lcsc": "C22797",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$COMP",
+            "2": "$COMP_MID"
+          }
+        },
+        {
+          "role": "Type-II主零点电容",
+          "ref_prefix": "C",
+          "value": "6.8nF",
+          "mpn": "CL10B682KB8NNNC",
+          "lcsc": "C84723",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$COMP_MID",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "Type-II高频极点C0G零温漂瓷片",
+          "ref_prefix": "C",
+          "value": "39pF",
+          "mpn": "0603CG390J500NT",
+          "lcsc": "C1666",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$COMP",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "EN 脚极限耐压仅 8.4V，严禁直连 24V！R1/R2 分压设定安全 UVLO。",
@@ -75,10 +326,56 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "CMOS低压差3.3V LDO(Pin4=NC)", "ref_prefix": "U", "mpn": "ME6217C33M5G", "lcsc": "C427602", "footprint": "SOT-23-5_L3.0-W1.7-P0.95-LS2.8-BR", "pins": { "1": "@VIN_5V", "2": "@GND", "3": "@VIN_5V", "4": "NC", "5": "@VOUT_3V3" } },
-        { "role": "输入0805储能瓷片", "ref_prefix": "C", "value": "10uF", "mpn": "CL21A106KAYNNNE", "lcsc": "C15850", "footprint": "C0805", "pins": { "1": "@VIN_5V", "2": "@GND" } },
-        { "role": "输出0805储能瓷片(原生支持低ESR)", "ref_prefix": "C", "value": "10uF", "mpn": "CL21A106KAYNNNE", "lcsc": "C15850", "footprint": "C0805", "pins": { "1": "@VOUT_3V3", "2": "@GND" } },
-        { "role": "输出高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VOUT_3V3", "2": "@GND" } }
+        {
+          "role": "CMOS低压差3.3V LDO(Pin4=NC)",
+          "ref_prefix": "U",
+          "mpn": "ME6217C33M5G",
+          "lcsc": "C427602",
+          "footprint": "SOT-23-5_L3.0-W1.7-P0.95-LS2.8-BR",
+          "pins": {
+            "1": "@VIN_5V",
+            "2": "@GND",
+            "3": "@VIN_5V",
+            "4": "NC",
+            "5": "@VOUT_3V3"
+          }
+        },
+        {
+          "role": "输入0805储能瓷片",
+          "ref_prefix": "C",
+          "value": "10uF",
+          "mpn": "CL21A106KAYNNNE",
+          "lcsc": "C15850",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VIN_5V",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "输出0805储能瓷片(原生支持低ESR)",
+          "ref_prefix": "C",
+          "value": "10uF",
+          "mpn": "CL21A106KAYNNNE",
+          "lcsc": "C15850",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VOUT_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "输出高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VOUT_3V3",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "稳态电流建议 <= 250~300mA(发热 ~0.37W)；若持续 >350mA 改选 SOT-223 TLV1117LV33DCYR(C15578，注意散热大翼是 VOUT!)。",
@@ -99,14 +396,105 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "3A超低压差可调LDO", "ref_prefix": "U", "mpn": "MIC29302WU-HX", "lcsc": "C18212729", "footprint": "TO-263-5_L10.2-W8.6-P1.70-LS14.4-BR", "pins": { "1": "@EN_CTRL", "2": "@VIN_5V", "3": "@GND", "4": "@VOUT_3V8", "5": "$ADJ", "6": "@GND" } },
-        { "role": "EN默认下拉电阻(复位期关断)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@EN_CTRL", "2": "@GND" } },
-        { "role": "ADJ上分压(设3.795V)", "ref_prefix": "R", "value": "68kΩ", "mpn": "0603WAF6802T5E", "lcsc": "C23231", "footprint": "R0603", "pins": { "1": "@VOUT_3V8", "2": "$ADJ" } },
-        { "role": "ADJ下分压(1.24V基准)", "ref_prefix": "R", "value": "33kΩ", "mpn": "0603WAF3302T5E", "lcsc": "C4216", "footprint": "R0603", "pins": { "1": "$ADJ", "2": "@GND" } },
-        { "role": "11.5mA最小假负载(防休眠飘压>4.3V!)", "ref_prefix": "R", "value": "330Ω", "mpn": "0805W8F3300T5E", "lcsc": "C17630", "footprint": "R0805", "pins": { "1": "@VOUT_3V8", "2": "@GND" } },
-        { "role": "100uF/10V二氧化锰钽电容(扛2A射频脉冲)", "ref_prefix": "C", "value": "100uF", "mpn": "TAJB107M010RNJ", "lcsc": "C7196", "footprint": "CAP-SMD_L3.5-W2.8-RD", "pins": { "1": "@VOUT_3V8", "2": "@GND" } },
-        { "role": "900MHz射频谐波滤除C0G", "ref_prefix": "C", "value": "33pF", "mpn": "0603CG330J500NT", "lcsc": "C1663", "footprint": "C0603", "pins": { "1": "@VOUT_3V8", "2": "@GND" } },
-        { "role": "1.8GHz射频谐波滤除C0G", "ref_prefix": "C", "value": "10pF", "mpn": "0603CG100J500NT", "lcsc": "C1634", "footprint": "C0603", "pins": { "1": "@VOUT_3V8", "2": "@GND" } }
+        {
+          "role": "3A超低压差可调LDO",
+          "ref_prefix": "U",
+          "mpn": "MIC29302WU-HX",
+          "lcsc": "C18212729",
+          "footprint": "TO-263-5_L10.2-W8.6-P1.70-LS14.4-BR",
+          "pins": {
+            "1": "@EN_CTRL",
+            "2": "@VIN_5V",
+            "3": "@GND",
+            "4": "@VOUT_3V8",
+            "5": "$ADJ",
+            "6": "@GND"
+          }
+        },
+        {
+          "role": "EN默认下拉电阻(复位期关断)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@EN_CTRL",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "ADJ上分压(设3.795V)",
+          "ref_prefix": "R",
+          "value": "68kΩ",
+          "mpn": "0603WAF6802T5E",
+          "lcsc": "C23231",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VOUT_3V8",
+            "2": "$ADJ"
+          }
+        },
+        {
+          "role": "ADJ下分压(1.24V基准)",
+          "ref_prefix": "R",
+          "value": "33kΩ",
+          "mpn": "0603WAF3302T5E",
+          "lcsc": "C4216",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$ADJ",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "11.5mA最小假负载(防休眠飘压>4.3V!)",
+          "ref_prefix": "R",
+          "value": "330Ω",
+          "mpn": "0805W8F3300T5E",
+          "lcsc": "C17630",
+          "footprint": "R0805",
+          "pins": {
+            "1": "@VOUT_3V8",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "100uF/10V二氧化锰钽电容(扛2A射频脉冲)",
+          "ref_prefix": "C",
+          "value": "100uF",
+          "mpn": "TAJB107M010RNJ",
+          "lcsc": "C7196",
+          "footprint": "CAP-SMD_L3.5-W2.8-RD",
+          "pins": {
+            "1": "@VOUT_3V8",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "900MHz射频谐波滤除C0G",
+          "ref_prefix": "C",
+          "value": "33pF",
+          "mpn": "CL10C330JB8NNNC",
+          "lcsc": "C1663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VOUT_3V8",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "1.8GHz射频谐波滤除C0G",
+          "ref_prefix": "C",
+          "value": "10pF",
+          "mpn": "CL10C100JB8NNNC",
+          "lcsc": "C1634",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VOUT_3V8",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "MIC29302 要求 >=7mA 最小负载，330Ω(0805) 恒泄 11.5mA，杜绝 4G 休眠时输出上飘击穿模组。",
@@ -127,12 +515,83 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "24V分压上臂(1%)", "ref_prefix": "R", "value": "100kΩ", "mpn": "0603WAF1003T5E", "lcsc": "C25803", "footprint": "R0603", "pins": { "1": "@SENSE_24V", "2": "$DIV_MID" } },
-        { "role": "24V分压下臂(24V->2.182V)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$DIV_MID", "2": "@GND" } },
-        { "role": "输入抗混叠滤波", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$DIV_MID", "2": "@GND" } },
-        { "role": "双运放(Ch1跟随+Ch2防自激接地)", "ref_prefix": "U", "mpn": "LM358ADRG", "lcsc": "C19723730", "footprint": "SOP-8_L4.9-W3.9-P1.27-LS6.0-BL", "pins": { "1": "$BUF_OUT", "2": "$BUF_OUT", "3": "$DIV_MID", "4": "@GND", "5": "@GND", "6": "$CH2_LOOP", "7": "$CH2_LOOP", "8": "@VCC_5V" } },
-        { "role": "容性负载隔离与限流电阻", "ref_prefix": "R", "value": "1kΩ", "mpn": "0603WAF1001T5E", "lcsc": "C21190", "footprint": "R0603", "pins": { "1": "$BUF_OUT", "2": "@ADC_OUT" } },
-        { "role": "SAR ADC采样门前电荷桶电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@ADC_OUT", "2": "@GND" } }
+        {
+          "role": "24V分压上臂(1%)",
+          "ref_prefix": "R",
+          "value": "100kΩ",
+          "mpn": "0603WAF1003T5E",
+          "lcsc": "C25803",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@SENSE_24V",
+            "2": "$DIV_MID"
+          }
+        },
+        {
+          "role": "24V分压下臂(24V->2.182V)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$DIV_MID",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "输入抗混叠滤波",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$DIV_MID",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "双运放(Ch1跟随+Ch2防自激接地)",
+          "ref_prefix": "U",
+          "mpn": "LM358ADRG",
+          "lcsc": "C19723730",
+          "footprint": "SOP-8_L4.9-W3.9-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "$BUF_OUT",
+            "2": "$BUF_OUT",
+            "3": "$DIV_MID",
+            "4": "@GND",
+            "5": "@GND",
+            "6": "$CH2_LOOP",
+            "7": "$CH2_LOOP",
+            "8": "@VCC_5V"
+          }
+        },
+        {
+          "role": "容性负载隔离与限流电阻",
+          "ref_prefix": "R",
+          "value": "1kΩ",
+          "mpn": "0603WAF1001T5E",
+          "lcsc": "C21190",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$BUF_OUT",
+            "2": "@ADC_OUT"
+          }
+        },
+        {
+          "role": "SAR ADC采样门前电荷桶电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@ADC_OUT",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "LM358 非轨到轨(共模上限 VCC-1.5V)，必须用 5V 供电(上限 3.5V 覆盖 36V->3.27V 分压)；严禁遗漏空闲第 2 通道 U.2！"
@@ -153,13 +612,89 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "端口400W双向TVS", "ref_prefix": "D", "mpn": "SMAJ33CA", "lcsc": "C356702", "footprint": "SMA_L4.3-W2.6-LS5.0-BI", "pins": { "1": "@GND", "2": "@FIELD_SW_IN" } },
-        { "role": "24V主限流电阻(1206 1/4W降额!)", "ref_prefix": "R", "value": "5.1kΩ", "mpn": "1206W4F5101T5E", "lcsc": "C26033", "footprint": "R1206", "pins": { "1": "@WET_24V", "2": "$OPTO_AN" } },
-        { "role": "防长线交流感应虚电分流电阻", "ref_prefix": "R", "value": "680Ω", "mpn": "0603WAF6800T5E", "lcsc": "C23228", "footprint": "R0603", "pins": { "1": "$OPTO_AN", "2": "@FIELD_SW_IN" } },
-        { "role": "防现场-24V接反保护红外管", "ref_prefix": "D", "mpn": "1N4148WS-E", "lcsc": "C41371421", "footprint": "SOD-323_L1.8-W1.3-LS2.5-RD", "pins": { "1": "$OPTO_AN", "2": "@FIELD_SW_IN" } },
-        { "role": "光电耦合器(CTR 130~260%)", "ref_prefix": "U", "mpn": "EL357N(B)(TA)-G", "lcsc": "C42381015", "footprint": "OPTO-SMD-4_L4.4-W4.1-P2.54-LS7.0-TL", "pins": { "1": "$OPTO_AN", "2": "@FIELD_SW_IN", "3": "@GND", "4": "$OPTO_COL" } },
-        { "role": "干端集电极上拉", "ref_prefix": "R", "value": "3.3kΩ", "mpn": "0603WAF3301T5E", "lcsc": "C22978", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$OPTO_COL" } },
-        { "role": "进MCU串联缓冲电阻", "ref_prefix": "R", "value": "1kΩ", "mpn": "0603WAF1001T5E", "lcsc": "C21190", "footprint": "R0603", "pins": { "1": "$OPTO_COL", "2": "@MCU_DI" } }
+        {
+          "role": "端口400W双向TVS",
+          "ref_prefix": "D",
+          "mpn": "SMAJ33CA",
+          "lcsc": "C356744",
+          "footprint": "SMA_L4.3-W2.6-LS5.0-BI",
+          "pins": {
+            "1": "@GND",
+            "2": "@FIELD_SW_IN"
+          }
+        },
+        {
+          "role": "24V主限流电阻(1206 1/4W降额!)",
+          "ref_prefix": "R",
+          "value": "5.1kΩ",
+          "mpn": "1206W4F5101T5E",
+          "lcsc": "C26033",
+          "footprint": "R1206",
+          "pins": {
+            "1": "@WET_24V",
+            "2": "$OPTO_AN"
+          }
+        },
+        {
+          "role": "防长线交流感应虚电分流电阻",
+          "ref_prefix": "R",
+          "value": "680Ω",
+          "mpn": "0603WAF6800T5E",
+          "lcsc": "C23228",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$OPTO_AN",
+            "2": "@FIELD_SW_IN"
+          }
+        },
+        {
+          "role": "防现场-24V接反保护红外管",
+          "ref_prefix": "D",
+          "mpn": "1N4148WS-E",
+          "lcsc": "C41371421",
+          "footprint": "SOD-323_L1.8-W1.3-LS2.5-RD",
+          "pins": {
+            "1": "$OPTO_AN",
+            "2": "@FIELD_SW_IN"
+          }
+        },
+        {
+          "role": "光电耦合器(CTR 130~260%)",
+          "ref_prefix": "U",
+          "mpn": "EL357N(B)(TA)-G",
+          "lcsc": "C42381015",
+          "footprint": "OPTO-SMD-4_L4.4-W4.1-P2.54-LS7.0-TL",
+          "pins": {
+            "1": "$OPTO_AN",
+            "2": "@FIELD_SW_IN",
+            "3": "@GND",
+            "4": "$OPTO_COL"
+          }
+        },
+        {
+          "role": "干端集电极上拉",
+          "ref_prefix": "R",
+          "value": "3.3kΩ",
+          "mpn": "0603WAF3301T5E",
+          "lcsc": "C22978",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$OPTO_COL"
+          }
+        },
+        {
+          "role": "进MCU串联缓冲电阻",
+          "ref_prefix": "R",
+          "value": "1kΩ",
+          "mpn": "0603WAF1001T5E",
+          "lcsc": "C21190",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$OPTO_COL",
+            "2": "@MCU_DI"
+          }
+        }
       ],
       "design_notes": [
         "28.8V 下 5.1kΩ 功耗约 150mW，0603(100mW) 必过热老化，强制使用 1206 1/4W(250mW)。",
@@ -180,16 +715,122 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "基极驱动限流", "ref_prefix": "R", "value": "1kΩ", "mpn": "0603WAF1001T5E", "lcsc": "C21190", "footprint": "R0603", "pins": { "1": "@MCU_DO", "2": "$NPN_B" } },
-        { "role": "MCU复位高阻期安全关断下拉", "ref_prefix": "R", "value": "4.7kΩ", "mpn": "0603WAF4701T5E", "lcsc": "C23162", "footprint": "R0603", "pins": { "1": "$NPN_B", "2": "@GND" } },
-        { "role": "160V高压NPN电平转换管(禁S8050!)", "ref_prefix": "Q", "mpn": "MMBT5551(RANGE:200-300)", "lcsc": "C2145", "footprint": "SOT-23-3_L2.9-W1.3-P1.90-LS2.4-BR", "pins": { "1": "$NPN_B", "2": "@GND", "3": "$NPN_C" } },
-        { "role": "PMOS栅源关断上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@BUS_24V", "2": "$PMOS_G" } },
-        { "role": "PMOS栅极下拉分压", "ref_prefix": "R", "value": "15kΩ", "mpn": "0603WAF1502T5E", "lcsc": "C22809", "footprint": "R0603", "pins": { "1": "$PMOS_G", "2": "$NPN_C" } },
-        { "role": "15V栅源过压钳位齐纳管(保VGS<20V)", "ref_prefix": "D", "mpn": "BZT52C15", "lcsc": "C727006", "footprint": "SOD-123_L2.7-W1.7-LS3.8-RD", "pins": { "1": "@BUS_24V", "2": "$PMOS_G" } },
-        { "role": "-55V/-31A高边功率P-MOS", "ref_prefix": "Q", "mpn": "IRFR5305", "lcsc": "C5155388", "footprint": "TO-252-3_L6.6-W6.1-P4.58-LS10.1-BR-1", "pins": { "1": "$PMOS_G", "2": "$DRAIN_PRE_FUSE", "3": "@BUS_24V" } },
-        { "role": "通道独立33V/1.1A高压PPTC", "ref_prefix": "F", "mpn": "ASMD1812-110-33V", "lcsc": "C2982280", "footprint": "F1812", "pins": { "1": "$DRAIN_PRE_FUSE", "2": "@VALVE_OUT" } },
-        { "role": "100V/3A感性负反峰续流肖特基(禁40V SS34!)", "ref_prefix": "D", "mpn": "SS310SMA", "lcsc": "C511856", "footprint": "SMA_L4.3-W2.6-LS5.0-RD", "pins": { "1": "@VALVE_OUT", "2": "@GND" } },
-        { "role": "600W端口双向防雷TVS(VC=53.3V)", "ref_prefix": "D", "mpn": "SMBJ33CA", "lcsc": "C84674", "footprint": "SMB_L4.3-W3.6-LS5.4-BI", "pins": { "1": "@GND", "2": "@VALVE_OUT" } }
+        {
+          "role": "基极驱动限流",
+          "ref_prefix": "R",
+          "value": "1kΩ",
+          "mpn": "0603WAF1001T5E",
+          "lcsc": "C21190",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@MCU_DO",
+            "2": "$NPN_B"
+          }
+        },
+        {
+          "role": "MCU复位高阻期安全关断下拉",
+          "ref_prefix": "R",
+          "value": "4.7kΩ",
+          "mpn": "0603WAF4701T5E",
+          "lcsc": "C23162",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$NPN_B",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "160V高压NPN电平转换管(禁S8050!)",
+          "ref_prefix": "Q",
+          "mpn": "MMBT5551(RANGE:200-300)",
+          "lcsc": "C2145",
+          "footprint": "SOT-23-3_L2.9-W1.3-P1.90-LS2.4-BR",
+          "pins": {
+            "1": "$NPN_B",
+            "2": "@GND",
+            "3": "$NPN_C"
+          }
+        },
+        {
+          "role": "PMOS栅源关断上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@BUS_24V",
+            "2": "$PMOS_G"
+          }
+        },
+        {
+          "role": "PMOS栅极下拉分压",
+          "ref_prefix": "R",
+          "value": "15kΩ",
+          "mpn": "0603WAF1502T5E",
+          "lcsc": "C22809",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$PMOS_G",
+            "2": "$NPN_C"
+          }
+        },
+        {
+          "role": "15V栅源过压钳位齐纳管(保VGS<20V)",
+          "ref_prefix": "D",
+          "mpn": "BZT52C15",
+          "lcsc": "C727006",
+          "footprint": "SOD-123_L2.7-W1.7-LS3.8-RD",
+          "pins": {
+            "1": "@BUS_24V",
+            "2": "$PMOS_G"
+          }
+        },
+        {
+          "role": "-55V/-31A高边功率P-MOS",
+          "ref_prefix": "Q",
+          "mpn": "IRFR5305",
+          "lcsc": "C5155388",
+          "footprint": "TO-252-3_L6.6-W6.1-P4.58-LS10.1-BR-1",
+          "pins": {
+            "1": "$PMOS_G",
+            "2": "$DRAIN_PRE_FUSE",
+            "3": "@BUS_24V"
+          }
+        },
+        {
+          "role": "通道独立33V/1.1A高压PPTC",
+          "ref_prefix": "F",
+          "mpn": "ASMD1812-110-33V",
+          "lcsc": "C2982280",
+          "footprint": "F1812",
+          "pins": {
+            "1": "$DRAIN_PRE_FUSE",
+            "2": "@VALVE_OUT"
+          }
+        },
+        {
+          "role": "100V/3A感性负反峰续流肖特基(禁40V SS34!)",
+          "ref_prefix": "D",
+          "mpn": "SS310SMA",
+          "lcsc": "C511856",
+          "footprint": "SMA_L4.3-W2.6-LS5.0-RD",
+          "pins": {
+            "1": "@VALVE_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "600W端口双向防雷TVS(VC=53.3V)",
+          "ref_prefix": "D",
+          "mpn": "SMBJ33CA",
+          "lcsc": "C143164",
+          "footprint": "SMB_L4.3-W3.6-LS5.4-BI",
+          "pins": {
+            "1": "@GND",
+            "2": "@VALVE_OUT"
+          }
+        }
       ],
       "design_notes": [
         "高边控正极满足故障导向安全(现场线磨破碰机壳地只跳 PPTC，电磁阀绝不误开)。",
@@ -211,9 +852,43 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "7路达林顿低边阵列(COM必接+5V续流!)", "ref_prefix": "U", "mpn": "ULN2003", "lcsc": "C688859", "footprint": "SOIC-16_L9.9-W3.9-P1.27-LS6.0-BL", "pins": { "1": "@MCU_RLY", "8": "@GND", "9": "@COIL_5V", "16": "$COIL_N0" } },
-        { "role": "5V线圈250VAC功率继电器", "ref_prefix": "RLY", "mpn": "HF32F-G/005-HS", "lcsc": "C74541", "footprint": "RELAY-TH_HF32F-X-HXXXX-XXX", "pins": { "1": "@COIL_5V", "2": "$COIL_N0", "3": "@AC_NO_A", "4": "@AC_NO_B" } },
-        { "role": "220VAC强电输出端子(5.08mm拔插母座)", "ref_prefix": "CN", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "footprint": "CONN-TH_WJ2EDGVC-5.08-2P", "pins": { "1": "@AC_NO_B", "2": "@AC_NO_A" } }
+        {
+          "role": "7路达林顿低边阵列(COM必接+5V续流!)",
+          "ref_prefix": "U",
+          "mpn": "ULN2003",
+          "lcsc": "C688859",
+          "footprint": "SOIC-16_L9.9-W3.9-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "@MCU_RLY",
+            "8": "@GND",
+            "9": "@COIL_5V",
+            "16": "$COIL_N0"
+          }
+        },
+        {
+          "role": "5V线圈250VAC功率继电器",
+          "ref_prefix": "RLY",
+          "mpn": "HF32F-G/005-HS",
+          "lcsc": "C74541",
+          "footprint": "RELAY-TH_HF32F-X-HXXXX-XXX",
+          "pins": {
+            "1": "@COIL_5V",
+            "2": "$COIL_N0",
+            "3": "@AC_NO_A",
+            "4": "@AC_NO_B"
+          }
+        },
+        {
+          "role": "220VAC强电输出端子(5.08mm拔插母座)",
+          "ref_prefix": "CN",
+          "mpn": "WJ2EDGVC-5.08-02P-14-00A",
+          "lcsc": "C8445",
+          "footprint": "CONN-TH_WJ2EDGVC-5.08-2P",
+          "pins": {
+            "1": "@AC_NO_B",
+            "2": "@AC_NO_A"
+          }
+        }
       ],
       "design_notes": [
         "ULN2003 OUT 脚是拉低到 GND(不输出高电平)，Pin 9 (COM) 必须接线圈正极 VCC5V 使片内续流管生效。"
@@ -234,16 +909,130 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "宽压高抗扰RS-485收发器", "ref_prefix": "U", "mpn": "THVD1410DR", "lcsc": "C2671345", "footprint": "SOIC-8_L4.9-W3.9-P1.27-LS6.0-BL", "pins": { "1": "@MCU_RX", "2": "@MCU_DE", "3": "@MCU_DE", "4": "@MCU_TX", "5": "@GND", "6": "$IC_A", "7": "$IC_B", "8": "@VCC_BUS" } },
-        { "role": "RE#/DE默认接收态下拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@MCU_DE", "2": "@GND" } },
-        { "role": "A线脉冲退耦1206电阻", "ref_prefix": "R", "value": "2.2Ω", "mpn": "HoLTT1206-1/4W-2.2R-1%", "lcsc": "C2904563", "footprint": "R1206", "pins": { "1": "$IC_A", "2": "$BUS_A" } },
-        { "role": "B线脉冲退耦1206电阻", "ref_prefix": "R", "value": "2.2Ω", "mpn": "HoLTT1206-1/4W-2.2R-1%", "lcsc": "C2904563", "footprint": "R1206", "pins": { "1": "$IC_B", "2": "$BUS_B" } },
-        { "role": "空闲失效保护A上拉(同轨防倒灌)", "ref_prefix": "R", "value": "1kΩ", "mpn": "0603WAF1001T5E", "lcsc": "C21190", "footprint": "R0603", "pins": { "1": "$BUS_A", "2": "@VCC_BUS" } },
-        { "role": "空闲失效保护B下拉", "ref_prefix": "R", "value": "1kΩ", "mpn": "0603WAF1001T5E", "lcsc": "C21190", "footprint": "R0603", "pins": { "1": "$BUS_B", "2": "@GND" } },
-        { "role": "120Ω终端匹配电阻(1206)", "ref_prefix": "R", "value": "120Ω", "mpn": "1206W4F1200T5E", "lcsc": "C17909", "footprint": "R1206", "pins": { "1": "$TERM_MID", "2": "$BUS_A" } },
-        { "role": "120Ω终端使能跳线帽", "ref_prefix": "JP", "mpn": "PZ254V-11-02P", "lcsc": "C492401", "footprint": "HDR-TH_2P-P2.54-V-M", "pins": { "1": "$TERM_MID", "2": "$BUS_B" } },
-        { "role": "-7V/+12V非对称RS485专用TVS", "ref_prefix": "D", "mpn": "PSM712-LF-T7", "lcsc": "C32677", "footprint": "SOT-23-3_L3.0-W1.7-P0.95-LS2.9-BR", "pins": { "1": "$BUS_B", "2": "$BUS_A", "3": "@GND" } },
-        { "role": "工业5.08mm拔插端子", "ref_prefix": "CN", "mpn": "WJ2EDGVC-5.08-03P-14-00A", "lcsc": "C8412", "footprint": "CONN-TH_WJ2EDGVC-5.08-03P", "pins": { "1": "$BUS_A", "2": "$BUS_B", "3": "@GND" } }
+        {
+          "role": "宽压高抗扰RS-485收发器",
+          "ref_prefix": "U",
+          "mpn": "THVD1410DR",
+          "lcsc": "C2671345",
+          "footprint": "SOIC-8_L4.9-W3.9-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "@MCU_RX",
+            "2": "@MCU_DE",
+            "3": "@MCU_DE",
+            "4": "@MCU_TX",
+            "5": "@GND",
+            "6": "$IC_A",
+            "7": "$IC_B",
+            "8": "@VCC_BUS"
+          }
+        },
+        {
+          "role": "RE#/DE默认接收态下拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@MCU_DE",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "A线脉冲退耦1206电阻",
+          "ref_prefix": "R",
+          "value": "2.2Ω",
+          "mpn": "HoLTT1206-1/4W-2.2R-1%",
+          "lcsc": "C2904563",
+          "footprint": "R1206",
+          "pins": {
+            "1": "$IC_A",
+            "2": "$BUS_A"
+          }
+        },
+        {
+          "role": "B线脉冲退耦1206电阻",
+          "ref_prefix": "R",
+          "value": "2.2Ω",
+          "mpn": "HoLTT1206-1/4W-2.2R-1%",
+          "lcsc": "C2904563",
+          "footprint": "R1206",
+          "pins": {
+            "1": "$IC_B",
+            "2": "$BUS_B"
+          }
+        },
+        {
+          "role": "空闲失效保护A上拉(同轨防倒灌)",
+          "ref_prefix": "R",
+          "value": "1kΩ",
+          "mpn": "0603WAF1001T5E",
+          "lcsc": "C21190",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$BUS_A",
+            "2": "@VCC_BUS"
+          }
+        },
+        {
+          "role": "空闲失效保护B下拉",
+          "ref_prefix": "R",
+          "value": "1kΩ",
+          "mpn": "0603WAF1001T5E",
+          "lcsc": "C21190",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$BUS_B",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "120Ω终端匹配电阻(1206)",
+          "ref_prefix": "R",
+          "value": "120Ω",
+          "mpn": "1206W4F1200T5E",
+          "lcsc": "C17909",
+          "footprint": "R1206",
+          "pins": {
+            "1": "$TERM_MID",
+            "2": "$BUS_A"
+          }
+        },
+        {
+          "role": "120Ω终端使能跳线帽",
+          "ref_prefix": "JP",
+          "mpn": "PZ254V-11-02P",
+          "lcsc": "C492401",
+          "footprint": "HDR-TH_2P-P2.54-V-M",
+          "pins": {
+            "1": "$TERM_MID",
+            "2": "$BUS_B"
+          }
+        },
+        {
+          "role": "-7V/+12V非对称RS485专用TVS",
+          "ref_prefix": "D",
+          "mpn": "PSM712-LF-T7",
+          "lcsc": "C32677",
+          "footprint": "SOT-23-3_L3.0-W1.7-P0.95-LS2.9-BR",
+          "pins": {
+            "1": "$BUS_B",
+            "2": "$BUS_A",
+            "3": "@GND"
+          }
+        },
+        {
+          "role": "工业5.08mm拔插端子",
+          "ref_prefix": "CN",
+          "mpn": "WJ2EDGVC-5.08-03P-14-00A",
+          "lcsc": "C8412",
+          "footprint": "CONN-TH_WJ2EDGVC-5.08-03P",
+          "pins": {
+            "1": "$BUS_A",
+            "2": "$BUS_B",
+            "3": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "RS-485 共模范围 -7V~+12V，严禁用普通 5V 对称 ESD，必须用 PSM712(Pin3 为公共 GND)；A 线偏置电阻必须接与 U20 同一电源轨防倒灌。"
@@ -263,13 +1052,95 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "3.3V原生CAN收发器", "ref_prefix": "U", "mpn": "SN65HVD230DR", "lcsc": "C12084", "footprint": "SOIC-8_L4.9-W3.9-P1.27-LS6.0-BL", "pins": { "1": "@MCU_CAN_TX", "2": "@GND", "3": "@VDD_3V3", "4": "@MCU_CAN_RX", "5": "NC", "6": "$CANL", "7": "$CANH", "8": "$RS_SLOPE" } },
-        { "role": "RS斜率控制电阻(降EMI辐射)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$RS_SLOPE", "2": "@GND" } },
-        { "role": "分裂终端上半臂(60.4Ω 1%)", "ref_prefix": "R", "value": "60.4Ω", "mpn": "0603WAF604JT5E", "lcsc": "C23090", "footprint": "R0603", "pins": { "1": "$CANH", "2": "$SPLIT_MID" } },
-        { "role": "分裂终端下半臂(60.4Ω 1%)", "ref_prefix": "R", "value": "60.4Ω", "mpn": "0603WAF604JT5E", "lcsc": "C23090", "footprint": "R0603", "pins": { "1": "$SPLIT_MID", "2": "$CANL" } },
-        { "role": "分裂中点共模滤波电容", "ref_prefix": "C", "value": "4.7nF", "mpn": "CL10B472KB8NNNC", "lcsc": "C1590", "footprint": "C0603", "pins": { "1": "$SPLIT_MID", "2": "@GND" } },
-        { "role": "24V耐受双路低容CAN专用TVS", "ref_prefix": "D", "mpn": "PESD1CAN,215", "lcsc": "C15771", "footprint": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR", "pins": { "1": "$CANH", "2": "$CANL", "3": "@GND" } },
-        { "role": "CAN 3P工业端子", "ref_prefix": "CN", "mpn": "WJ2EDGVC-5.08-03P-14-00A", "lcsc": "C8412", "footprint": "CONN-TH_WJ2EDGVC-5.08-03P", "pins": { "1": "$CANH", "2": "$CANL", "3": "@GND" } }
+        {
+          "role": "3.3V原生CAN收发器",
+          "ref_prefix": "U",
+          "mpn": "SN65HVD230DR",
+          "lcsc": "C12084",
+          "footprint": "SOIC-8_L4.9-W3.9-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "@MCU_CAN_TX",
+            "2": "@GND",
+            "3": "@VDD_3V3",
+            "4": "@MCU_CAN_RX",
+            "5": "NC",
+            "6": "$CANL",
+            "7": "$CANH",
+            "8": "$RS_SLOPE"
+          }
+        },
+        {
+          "role": "RS斜率控制电阻(降EMI辐射)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RS_SLOPE",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "分裂终端上半臂(60.4Ω 1%)",
+          "ref_prefix": "R",
+          "value": "60.4Ω",
+          "mpn": "0603WAF604JT5E",
+          "lcsc": "C23090",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$CANH",
+            "2": "$SPLIT_MID"
+          }
+        },
+        {
+          "role": "分裂终端下半臂(60.4Ω 1%)",
+          "ref_prefix": "R",
+          "value": "60.4Ω",
+          "mpn": "0603WAF604JT5E",
+          "lcsc": "C23090",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$SPLIT_MID",
+            "2": "$CANL"
+          }
+        },
+        {
+          "role": "分裂中点共模滤波电容",
+          "ref_prefix": "C",
+          "value": "4.7nF",
+          "mpn": "CL10B472KB8NNNC",
+          "lcsc": "C1621",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$SPLIT_MID",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "24V耐受双路低容CAN专用TVS",
+          "ref_prefix": "D",
+          "mpn": "PESD1CAN,215",
+          "lcsc": "C15771",
+          "footprint": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR",
+          "pins": {
+            "1": "$CANH",
+            "2": "$CANL",
+            "3": "@GND"
+          }
+        },
+        {
+          "role": "CAN 3P工业端子",
+          "ref_prefix": "CN",
+          "mpn": "WJ2EDGVC-5.08-03P-14-00A",
+          "lcsc": "C8412",
+          "footprint": "CONN-TH_WJ2EDGVC-5.08-03P",
+          "pins": {
+            "1": "$CANH",
+            "2": "$CANL",
+            "3": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "Pin 8 (RS) 严禁硬短接 GND 把 10kΩ 斜率电阻旁路；PESD1CAN 耐受 24V 误搭线且低结电容。"
@@ -297,20 +1168,204 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "百兆RMII PHY(EP接GND)", "ref_prefix": "U", "mpn": "LAN8720A-CP-TR", "lcsc": "C45223", "footprint": "QFN-24_L4.0-W4.0-P0.50-BL-EP2.6", "pins": { "1": "@VDD_3V3_ETH", "2": "$NINTSEL", "3": "$REGOFF", "4": "NC", "5": "$PHY_50M", "6": "$VDDCR", "7": "$RAW_RXD1", "8": "$RAW_RXD0", "9": "@VDD_3V3_ETH", "11": "$RAW_CRSDV", "12": "@MDIO", "13": "@MDC", "14": "NC", "15": "@NRST", "16": "@TX_EN_FROM_MCU", "17": "@TXD0_FROM_MCU", "18": "@TXD1_FROM_MCU", "19": "@VDD_3V3_ETH", "20": "$TXN", "21": "$TXP", "22": "$RXN", "23": "$RXP", "24": "$RBIAS", "25": "@GND" } },
-        { "role": "50MHz有源晶振(同源喂MCU+PHY)", "ref_prefix": "X", "value": "50MHz", "mpn": "SG-8018CE 50.000000MHz TJHPA", "lcsc": "C390511", "footprint": "OSC-SMD_4P-L3.2-W2.5-BL", "pins": { "1": "$OSC_OE", "2": "@GND", "3": "$OSC_OUT", "4": "@VDD_3V3_ETH" } },
-        { "role": "晶振OE上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3_ETH", "2": "$OSC_OE" } },
-        { "role": "50MHz去PHY源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "$OSC_OUT", "2": "$PHY_50M" } },
-        { "role": "50MHz去MCU源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "$OSC_OUT", "2": "@REF_CLK_TO_MCU" } },
-        { "role": "nINTSEL=1启动上拉(REF_CLK In模式!)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3_ETH", "2": "$NINTSEL" } },
-        { "role": "REGOFF=0启动下拉(启用片内1.2V LDO)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$REGOFF", "2": "@GND" } },
-        { "role": "RBIAS精密电流基准(1%)", "ref_prefix": "R", "value": "12.1kΩ", "mpn": "0603WAF1212T5E", "lcsc": "C25952", "footprint": "R0603", "pins": { "1": "$RBIAS", "2": "@GND" } },
-        { "role": "RMII RXD0源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "$RAW_RXD0", "2": "@RXD0_TO_MCU" } },
-        { "role": "RMII RXD1源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "$RAW_RXD1", "2": "@RXD1_TO_MCU" } },
-        { "role": "RMII CRS_DV源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "$RAW_CRSDV", "2": "@CRS_DV_TO_MCU" } },
-        { "role": "片内VDDCR退耦(严禁外接3.3V!)", "ref_prefix": "C", "value": "1uF", "mpn": "CC0603KRX7R9BB105", "lcsc": "C559769", "footprint": "C0603", "pins": { "1": "$VDDCR", "2": "@GND" } },
-        { "role": "内置1500Vrms网变RJ45母座", "ref_prefix": "CN", "mpn": "HR911105A", "lcsc": "C12074", "footprint": "RJ45-TH_HR911105A", "pins": { "1": "$TXP", "2": "$TXN", "3": "$RXP", "4": "@VDD_3V3_ETH", "5": "@VDD_3V3_ETH", "6": "$RXN", "7": "NC", "8": "$ETH_SHIELD", "SH1": "$ETH_SHIELD", "SH2": "$ETH_SHIELD" } },
-        { "role": "金属壳2kV高压安规泄放瓷片", "ref_prefix": "C", "value": "1nF", "mpn": "1206B102K202NT", "lcsc": "C18527", "footprint": "C1206", "pins": { "1": "$ETH_SHIELD", "2": "@GND" } }
+        {
+          "role": "百兆RMII PHY(EP接GND)",
+          "ref_prefix": "U",
+          "mpn": "LAN8720A-CP-TR",
+          "lcsc": "C45223",
+          "footprint": "QFN-24_L4.0-W4.0-P0.50-BL-EP2.6",
+          "pins": {
+            "1": "@VDD_3V3_ETH",
+            "2": "$NINTSEL",
+            "3": "$REGOFF",
+            "4": "NC",
+            "5": "$PHY_50M",
+            "6": "$VDDCR",
+            "7": "$RAW_RXD1",
+            "8": "$RAW_RXD0",
+            "9": "@VDD_3V3_ETH",
+            "11": "$RAW_CRSDV",
+            "12": "@MDIO",
+            "13": "@MDC",
+            "14": "NC",
+            "15": "@NRST",
+            "16": "@TX_EN_FROM_MCU",
+            "17": "@TXD0_FROM_MCU",
+            "18": "@TXD1_FROM_MCU",
+            "19": "@VDD_3V3_ETH",
+            "20": "$TXN",
+            "21": "$TXP",
+            "22": "$RXN",
+            "23": "$RXP",
+            "24": "$RBIAS",
+            "25": "@GND"
+          }
+        },
+        {
+          "role": "50MHz有源晶振(同源喂MCU+PHY)",
+          "ref_prefix": "X",
+          "value": "50MHz",
+          "mpn": "SG-8018CE 50.000000MHz TJHPA",
+          "lcsc": "C390511",
+          "footprint": "OSC-SMD_4P-L3.2-W2.5-BL",
+          "pins": {
+            "1": "$OSC_OE",
+            "2": "@GND",
+            "3": "$OSC_OUT",
+            "4": "@VDD_3V3_ETH"
+          }
+        },
+        {
+          "role": "晶振OE上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3_ETH",
+            "2": "$OSC_OE"
+          }
+        },
+        {
+          "role": "50MHz去PHY源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$OSC_OUT",
+            "2": "$PHY_50M"
+          }
+        },
+        {
+          "role": "50MHz去MCU源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$OSC_OUT",
+            "2": "@REF_CLK_TO_MCU"
+          }
+        },
+        {
+          "role": "nINTSEL=1启动上拉(REF_CLK In模式!)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3_ETH",
+            "2": "$NINTSEL"
+          }
+        },
+        {
+          "role": "REGOFF=0启动下拉(启用片内1.2V LDO)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$REGOFF",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "RBIAS精密电流基准(1%)",
+          "ref_prefix": "R",
+          "value": "12.1kΩ",
+          "mpn": "0603WAF1212T5E",
+          "lcsc": "C22864",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RBIAS",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "RMII RXD0源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RAW_RXD0",
+            "2": "@RXD0_TO_MCU"
+          }
+        },
+        {
+          "role": "RMII RXD1源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RAW_RXD1",
+            "2": "@RXD1_TO_MCU"
+          }
+        },
+        {
+          "role": "RMII CRS_DV源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RAW_CRSDV",
+            "2": "@CRS_DV_TO_MCU"
+          }
+        },
+        {
+          "role": "片内VDDCR退耦(严禁外接3.3V!)",
+          "ref_prefix": "C",
+          "value": "1uF",
+          "mpn": "CC0603KRX7R9BB105",
+          "lcsc": "C559769",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$VDDCR",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "内置1500Vrms网变RJ45母座",
+          "ref_prefix": "CN",
+          "mpn": "HR911105A",
+          "lcsc": "C12074",
+          "footprint": "RJ45-TH_HR911105A",
+          "pins": {
+            "1": "$TXP",
+            "2": "$TXN",
+            "3": "$RXP",
+            "4": "@VDD_3V3_ETH",
+            "5": "@VDD_3V3_ETH",
+            "6": "$RXN",
+            "7": "NC",
+            "8": "$ETH_SHIELD",
+            "SH1": "$ETH_SHIELD",
+            "SH2": "$ETH_SHIELD"
+          }
+        },
+        {
+          "role": "金属壳2kV高压安规泄放瓷片",
+          "ref_prefix": "C",
+          "value": "1nF",
+          "mpn": "1206B102K202NT",
+          "lcsc": "C9196",
+          "footprint": "C1206",
+          "pins": {
+            "1": "$ETH_SHIELD",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "外部 50MHz 送入 XTAL1 时，nINTSEL 必须上拉为 1，REGOFF 下拉为 0；Pin 6 VDDCR 仅接退耦电容到地；MDI 四线另配 4x49.9Ω 1%(C23185) 上拉至 VDD3V3_ETH。"
@@ -334,26 +1389,276 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "13.56MHz NFC控制器(P35必悬空NC!)", "ref_prefix": "U", "mpn": "PN5321A3HN/C106", "lcsc": "C39725097", "footprint": "QFN-40_L6.0-W6.0-P0.50-BL-EP4.1", "pins": { "1": "@GND", "3": "@GND", "4": "$TX1", "5": "$TVDD", "6": "$TX2", "7": "@GND", "8": "$DVDD", "9": "$VMID", "10": "$RX", "11": "@GND", "14": "$OSC_IN", "15": "$OSC_OUT", "16": "@GND", "17": "$I1_SPI", "18": "@GND", "19": "NC", "23": "@VDD_3V3", "25": "@NFC_IRQ", "27": "@SPI_CS_N", "28": "@SPI_MOSI", "29": "@SPI_MISO", "30": "@SPI_SCK", "37": "$SVDD", "38": "@NFC_RST_N", "39": "$DVDD", "40": "@VDD_3V3", "41": "@GND" } },
-        { "role": "VBAT低ESR 0805主储能瓷片(基础库禁钽电容)", "ref_prefix": "C", "value": "10uF/25V", "mpn": "CL21A106KAYNNNE", "lcsc": "C15850", "footprint": "C0805", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "TVDD发射级储能瓷片(4.7uF防片内DVDD LDO容性过载!)", "ref_prefix": "C", "value": "4.7uF/25V", "mpn": "CL21A475KAQNNNE", "lcsc": "C1779", "footprint": "C0805", "pins": { "1": "$TVDD", "2": "@GND" } },
-        { "role": "TVDD射频高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$TVDD", "2": "@GND" } },
-        { "role": "VMID接收中点偏置电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$VMID", "2": "@GND" } },
-        { "role": "I1上拉至片内DVDD(配I0=0锁SPI模式)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$DVDD", "2": "$I1_SPI" } },
-        { "role": "DVDD经磁珠隔离回供TVDD", "ref_prefix": "L", "mpn": "BLM18PG121SN1D", "lcsc": "C14709", "footprint": "L0603", "pins": { "1": "$DVDD", "2": "$TVDD" } },
-        { "role": "27.12MHz低负载(CL=12pF)高起振裕量无源晶体", "ref_prefix": "X", "value": "27.12MHz", "mpn": "X32252712MOB4SI", "lcsc": "C113669", "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL", "pins": { "1": "$OSC_IN", "2": "@GND", "3": "$OSC_OUT", "4": "@GND" } },
-        { "role": "晶振OSC_IN匹配C0G电容(18pF->CL_eff=12pF)", "ref_prefix": "C", "value": "18pF", "mpn": "CL10C180JB8NNNC", "lcsc": "C1647", "footprint": "C0603", "pins": { "1": "$OSC_IN", "2": "@GND" } },
-        { "role": "晶振OSC_OUT匹配C0G电容(18pF->2.25x跨导裕量)", "ref_prefix": "C", "value": "18pF", "mpn": "CL10C180JB8NNNC", "lcsc": "C1647", "footprint": "C0603", "pins": { "1": "$OSC_OUT", "2": "@GND" } },
-        { "role": "TX1低DCR绕线射频电感(400mA 0.65Ω)", "ref_prefix": "L", "value": "560nH", "mpn": "FHW0603UFR56JST", "lcsc": "C185915", "footprint": "IND-SMD_L1.8-W1.1", "pins": { "1": "$TX1", "2": "$TX1_EMC" } },
-        { "role": "TX2低DCR绕线射频电感(400mA 0.65Ω)", "ref_prefix": "L", "value": "560nH", "mpn": "FHW0603UFR56JST", "lcsc": "C185915", "footprint": "IND-SMD_L1.8-W1.1", "pins": { "1": "$TX2", "2": "$TX2_EMC" } },
-        { "role": "EMC低通C0G电容(TX1)", "ref_prefix": "C", "value": "220pF", "mpn": "CL10C221JB8NNNC", "lcsc": "C27675", "footprint": "C0603", "pins": { "1": "$TX1_EMC", "2": "@GND" } },
-        { "role": "RX检波衰减(必在巴伦前TX1_EMC抽头!)", "ref_prefix": "R", "value": "2.7kΩ", "mpn": "0603WAF2701T5E", "lcsc": "C13167", "footprint": "R0603", "pins": { "1": "$TX1_EMC", "2": "$RX_AC" } },
-        { "role": "RX隔直耦合电容", "ref_prefix": "C", "value": "1nF", "mpn": "CL10B102KB8NNNC", "lcsc": "C1588", "footprint": "C0603", "pins": { "1": "$RX_AC", "2": "$RX" } },
-        { "role": "50Ω π型前级预留C0G(DNP保Value=27pF零告警)", "ref_prefix": "C", "value": "27pF", "mpn": "CL10C270JB8NNNC", "lcsc": "C1656", "footprint": "C0603", "dnp": true, "pins": { "1": "$RF_50R_IN", "2": "@GND" } },
-        { "role": "50Ω π型串联0Ω调谐直通电阻(基础库)", "ref_prefix": "R", "value": "0Ω", "mpn": "0603WAF0000T5E", "lcsc": "C21189", "footprint": "R0603", "pins": { "1": "$RF_50R_IN", "2": "$RF_50R" } },
-        { "role": "50Ω π型后级预留C0G(DNP保Value=27pF零告警)", "ref_prefix": "C", "value": "27pF", "mpn": "CL10C270JB8NNNC", "lcsc": "C1656", "footprint": "C0603", "dnp": true, "pins": { "1": "$RF_50R", "2": "@GND" } },
-        { "role": "板载IPEX一代外置NFC天线座", "ref_prefix": "JP", "mpn": "U.FL-R-SMT-1(80)", "lcsc": "C88374", "footprint": "RF-SMD_FRF05002-JSS103M", "pins": { "1": "$RF_50R", "2": "@GND", "3": "@GND" } },
-        { "role": "板边SMA备选天线座(DNP)", "ref_prefix": "JP", "mpn": "KH-SMA-K513-G48", "lcsc": "C7542042", "footprint": "RF-TH_SMA-K513", "dnp": true, "pins": { "1": "@GND", "2": "@GND", "3": "@GND", "4": "@GND", "5": "$RF_50R" } }
+        {
+          "role": "13.56MHz NFC控制器(P35必悬空NC!)",
+          "ref_prefix": "U",
+          "mpn": "PN5321A3HN/C106",
+          "lcsc": "C39725097",
+          "footprint": "QFN-40_L6.0-W6.0-P0.50-BL-EP4.1",
+          "pins": {
+            "1": "@GND",
+            "3": "@GND",
+            "4": "$TX1",
+            "5": "$TVDD",
+            "6": "$TX2",
+            "7": "@GND",
+            "8": "$DVDD",
+            "9": "$VMID",
+            "10": "$RX",
+            "11": "@GND",
+            "14": "$OSC_IN",
+            "15": "$OSC_OUT",
+            "16": "@GND",
+            "17": "$I1_SPI",
+            "18": "@GND",
+            "19": "NC",
+            "23": "@VDD_3V3",
+            "25": "@NFC_IRQ",
+            "27": "@SPI_CS_N",
+            "28": "@SPI_MOSI",
+            "29": "@SPI_MISO",
+            "30": "@SPI_SCK",
+            "37": "$SVDD",
+            "38": "@NFC_RST_N",
+            "39": "$DVDD",
+            "40": "@VDD_3V3",
+            "41": "@GND"
+          }
+        },
+        {
+          "role": "VBAT低ESR 0805主储能瓷片(基础库禁钽电容)",
+          "ref_prefix": "C",
+          "value": "10uF/25V",
+          "mpn": "CL21A106KAYNNNE",
+          "lcsc": "C15850",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "TVDD发射级储能瓷片(4.7uF防片内DVDD LDO容性过载!)",
+          "ref_prefix": "C",
+          "value": "4.7uF/25V",
+          "mpn": "CL21A475KAQNNNE",
+          "lcsc": "C1779",
+          "footprint": "C0805",
+          "pins": {
+            "1": "$TVDD",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "TVDD射频高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$TVDD",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VMID接收中点偏置电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$VMID",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "I1上拉至片内DVDD(配I0=0锁SPI模式)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$DVDD",
+            "2": "$I1_SPI"
+          }
+        },
+        {
+          "role": "DVDD经磁珠隔离回供TVDD",
+          "ref_prefix": "L",
+          "mpn": "BLM18PG121SN1D",
+          "lcsc": "C14709",
+          "footprint": "L0603",
+          "pins": {
+            "1": "$DVDD",
+            "2": "$TVDD"
+          }
+        },
+        {
+          "role": "27.12MHz低负载(CL=12pF)高起振裕量无源晶体",
+          "ref_prefix": "X",
+          "value": "27.12MHz",
+          "mpn": "X32252712MOB4SI",
+          "lcsc": "C113669",
+          "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL",
+          "pins": {
+            "1": "$OSC_IN",
+            "2": "@GND",
+            "3": "$OSC_OUT",
+            "4": "@GND"
+          }
+        },
+        {
+          "role": "晶振OSC_IN匹配C0G电容(18pF->CL_eff=12pF)",
+          "ref_prefix": "C",
+          "value": "18pF",
+          "mpn": "CL10C180JB8NNNC",
+          "lcsc": "C1647",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$OSC_IN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "晶振OSC_OUT匹配C0G电容(18pF->2.25x跨导裕量)",
+          "ref_prefix": "C",
+          "value": "18pF",
+          "mpn": "CL10C180JB8NNNC",
+          "lcsc": "C1647",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$OSC_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "TX1低DCR绕线射频电感(400mA 0.65Ω)",
+          "ref_prefix": "L",
+          "value": "560nH",
+          "mpn": "FHW0603UFR56JST",
+          "lcsc": "C185915",
+          "footprint": "IND-SMD_L1.8-W1.1",
+          "pins": {
+            "1": "$TX1",
+            "2": "$TX1_EMC"
+          }
+        },
+        {
+          "role": "TX2低DCR绕线射频电感(400mA 0.65Ω)",
+          "ref_prefix": "L",
+          "value": "560nH",
+          "mpn": "FHW0603UFR56JST",
+          "lcsc": "C185915",
+          "footprint": "IND-SMD_L1.8-W1.1",
+          "pins": {
+            "1": "$TX2",
+            "2": "$TX2_EMC"
+          }
+        },
+        {
+          "role": "EMC低通C0G电容(TX1)",
+          "ref_prefix": "C",
+          "value": "220pF",
+          "mpn": "CL10C221JB8NNNC",
+          "lcsc": "C27675",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$TX1_EMC",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "RX检波衰减(必在巴伦前TX1_EMC抽头!)",
+          "ref_prefix": "R",
+          "value": "2.7kΩ",
+          "mpn": "0603WAF2701T5E",
+          "lcsc": "C13167",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$TX1_EMC",
+            "2": "$RX_AC"
+          }
+        },
+        {
+          "role": "RX隔直耦合电容",
+          "ref_prefix": "C",
+          "value": "1nF",
+          "mpn": "CL10B102KB8NNNC",
+          "lcsc": "C1588",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$RX_AC",
+            "2": "$RX"
+          }
+        },
+        {
+          "role": "50Ω π型前级预留C0G(DNP保Value=27pF零告警)",
+          "ref_prefix": "C",
+          "value": "27pF",
+          "mpn": "CL10C270JB8NNNC",
+          "lcsc": "C1656",
+          "footprint": "C0603",
+          "dnp": true,
+          "pins": {
+            "1": "$RF_50R_IN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "50Ω π型串联0Ω调谐直通电阻(基础库)",
+          "ref_prefix": "R",
+          "value": "0Ω",
+          "mpn": "0603WAF0000T5E",
+          "lcsc": "C21189",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RF_50R_IN",
+            "2": "$RF_50R"
+          }
+        },
+        {
+          "role": "50Ω π型后级预留C0G(DNP保Value=27pF零告警)",
+          "ref_prefix": "C",
+          "value": "27pF",
+          "mpn": "CL10C270JB8NNNC",
+          "lcsc": "C1656",
+          "footprint": "C0603",
+          "dnp": true,
+          "pins": {
+            "1": "$RF_50R",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "板载IPEX一代外置NFC天线座",
+          "ref_prefix": "JP",
+          "mpn": "U.FL-R-SMT-1(80)",
+          "lcsc": "C88374",
+          "footprint": "RF-SMD_FRF05002-JSS103M",
+          "pins": {
+            "1": "$RF_50R",
+            "2": "@GND",
+            "3": "@GND"
+          }
+        },
+        {
+          "role": "板边SMA备选天线座(DNP)",
+          "ref_prefix": "JP",
+          "mpn": "KH-SMA-K513-G48",
+          "lcsc": "C7542042",
+          "footprint": "RF-TH_SMA-K513",
+          "dnp": true,
+          "pins": {
+            "1": "@GND",
+            "2": "@GND",
+            "3": "@GND",
+            "4": "@GND",
+            "5": "$RF_50R"
+          }
+        }
       ],
       "design_notes": [
         "Pin 39 (DVDD) 是片内 LDO 输出，经磁珠供 TVDD 时下游总低 ESR MLCC 严控 <=10uF(TVDD 用 4.7uF C1779，禁 10uF 叠加致 LDO 相位裕度恶化)！Pin 19 (P35) 必悬空 NC。",
@@ -377,16 +1682,132 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "4G Cat.1+GNSS工业模组(1.8V IO域)", "ref_prefix": "U", "mpn": "EG800AKCN11LC-4I-SNNSA", "lcsc": "C52174831", "footprint": "LCC-LGA-109_L17.7-W15.8-P1.10_MC661", "pins": { "1": "@GND", "2": "$ANT_GNSS", "24": "$VDD_EXT_1V8", "59": "$USB_DP", "60": "$USB_DN", "82": "$USB_BOOT_RAW" } },
-        { "role": "PWRKEY开集电极开机下拉管", "ref_prefix": "Q", "mpn": "S8050", "lcsc": "C2146", "footprint": "SOT-23-3_L2.9-W1.3-P1.90-LS2.4-BR", "pins": { "1": "$PWRKEY_B", "2": "@GND", "3": "$MOD_PWRKEY" } },
-        { "role": "PWRKEY基极驱动限流", "ref_prefix": "R", "value": "4.7kΩ", "mpn": "0603WAF4701T5E", "lcsc": "C23162", "footprint": "R0603", "pins": { "1": "@MCU_PWRKEY", "2": "$PWRKEY_B" } },
-        { "role": "USB_BOOT救砖限流隔离", "ref_prefix": "R", "value": "4.7kΩ", "mpn": "0603WAF4701T5E", "lcsc": "C23162", "footprint": "R0603", "pins": { "1": "$USB_BOOT_RAW", "2": "$USB_BOOT_TP" } },
-        { "role": "USB_BOOT静电防护ESD", "ref_prefix": "D", "mpn": "PESD5V0S1BL", "lcsc": "C2912556", "footprint": "SOD-882_L1.0-W0.6-BI-1", "pins": { "1": "$USB_BOOT_TP", "2": "@GND" } },
-        { "role": "SIM卡4通道超低容ESD阵列(VCC接USIM_VDD!)", "ref_prefix": "D", "mpn": "TPD4E001DBVR", "lcsc": "C465736", "footprint": "SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BL", "pins": { "1": "$SIM_RST", "2": "@GND", "3": "$SIM_CLK", "4": "NC", "5": "$USIM_VDD", "6": "$SIM_DATA" } },
-        { "role": "主天线π型串联直通", "ref_prefix": "R", "value": "0Ω", "mpn": "0603WAF000KT5E", "lcsc": "C21189", "footprint": "R0603", "pins": { "1": "$ANT_MAIN", "2": "$ANT_MAIN_OUT" } },
-        { "role": "主天线并联调谐焊盘(必设DNP防短路!)", "ref_prefix": "C", "value": "10pF", "mpn": "0603CG100J500NT", "lcsc": "C1634", "footprint": "C0603", "dnp": true, "pins": { "1": "$ANT_MAIN_OUT", "2": "@GND" } },
-        { "role": "0.6pF超低容射频天线ESD(DNP备选)", "ref_prefix": "D", "mpn": "PESD5V0U1BL", "lcsc": "C3001955", "footprint": "SOD-882_L1.0-W0.6-BI-1", "dnp": true, "pins": { "1": "$ANT_MAIN_OUT", "2": "@GND" } },
-        { "role": "主天线IPEX一代同轴座", "ref_prefix": "JP", "mpn": "U.FL-R-SMT-1(80)", "lcsc": "C88374", "footprint": "RF-SMD_FRF05002-JSS103M", "pins": { "1": "$ANT_MAIN_OUT", "2": "@GND", "3": "@GND" } }
+        {
+          "role": "4G Cat.1+GNSS工业模组(1.8V IO域)",
+          "ref_prefix": "U",
+          "mpn": "EG800AKCN11LC-4I-SNNSA",
+          "lcsc": "C52174831",
+          "footprint": "LCC-LGA-109_L17.7-W15.8-P1.10_MC661",
+          "pins": {
+            "1": "@GND",
+            "2": "$ANT_GNSS",
+            "24": "$VDD_EXT_1V8",
+            "59": "$USB_DP",
+            "60": "$USB_DN",
+            "82": "$USB_BOOT_RAW"
+          }
+        },
+        {
+          "role": "PWRKEY开集电极开机下拉管",
+          "ref_prefix": "Q",
+          "mpn": "S8050",
+          "lcsc": "C2146",
+          "footprint": "SOT-23-3_L2.9-W1.3-P1.90-LS2.4-BR",
+          "pins": {
+            "1": "$PWRKEY_B",
+            "2": "@GND",
+            "3": "$MOD_PWRKEY"
+          }
+        },
+        {
+          "role": "PWRKEY基极驱动限流",
+          "ref_prefix": "R",
+          "value": "4.7kΩ",
+          "mpn": "0603WAF4701T5E",
+          "lcsc": "C23162",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@MCU_PWRKEY",
+            "2": "$PWRKEY_B"
+          }
+        },
+        {
+          "role": "USB_BOOT救砖限流隔离",
+          "ref_prefix": "R",
+          "value": "4.7kΩ",
+          "mpn": "0603WAF4701T5E",
+          "lcsc": "C23162",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$USB_BOOT_RAW",
+            "2": "$USB_BOOT_TP"
+          }
+        },
+        {
+          "role": "USB_BOOT静电防护ESD",
+          "ref_prefix": "D",
+          "mpn": "PESD5V0S1BL",
+          "lcsc": "C2912556",
+          "footprint": "SOD-882_L1.0-W0.6-BI-1",
+          "pins": {
+            "1": "$USB_BOOT_TP",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "SIM卡4通道超低容ESD阵列(VCC接USIM_VDD!)",
+          "ref_prefix": "D",
+          "mpn": "TPD4E001DBVR",
+          "lcsc": "C465736",
+          "footprint": "SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BL",
+          "pins": {
+            "1": "$SIM_RST",
+            "2": "@GND",
+            "3": "$SIM_CLK",
+            "4": "NC",
+            "5": "$USIM_VDD",
+            "6": "$SIM_DATA"
+          }
+        },
+        {
+          "role": "主天线π型串联直通",
+          "ref_prefix": "R",
+          "value": "0Ω",
+          "mpn": "0603WAF000KT5E",
+          "lcsc": "C21189",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$ANT_MAIN",
+            "2": "$ANT_MAIN_OUT"
+          }
+        },
+        {
+          "role": "主天线并联调谐焊盘(必设DNP防短路!)",
+          "ref_prefix": "C",
+          "value": "10pF",
+          "mpn": "CL10C100JB8NNNC",
+          "lcsc": "C1634",
+          "footprint": "C0603",
+          "dnp": true,
+          "pins": {
+            "1": "$ANT_MAIN_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "0.6pF超低容射频天线ESD(DNP备选)",
+          "ref_prefix": "D",
+          "mpn": "PESD5V0U1BL",
+          "lcsc": "C3001955",
+          "footprint": "SOD-882_L1.0-W0.6-BI-1",
+          "dnp": true,
+          "pins": {
+            "1": "$ANT_MAIN_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "主天线IPEX一代同轴座",
+          "ref_prefix": "JP",
+          "mpn": "U.FL-R-SMT-1(80)",
+          "lcsc": "C88374",
+          "footprint": "RF-SMD_FRF05002-JSS103M",
+          "pins": {
+            "1": "$ANT_MAIN_OUT",
+            "2": "@GND",
+            "3": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "VDD_EXT(1.8V) 与 USIM_VDD 均为模组内部 LDO 输出脚，严禁外接 3.3V！串口必须经双 NPN/MOS 做 1.8V<->3.3V 电平转换。",
@@ -407,13 +1828,105 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "Type-C 16P母座(双CC独立引出，A6/B6与A7/B7正反盲插并接)", "ref_prefix": "CN", "mpn": "TYPE-C-31-M-12", "lcsc": "C165948", "footprint": "USB-C-SMD_TYPE-C-31-M-12", "pins": { "1": "@GND", "2": "@GND", "3": "@GND", "4": "@GND", "A1B12": "@GND", "B1A12": "@GND", "A4B9": "$VBUS_RAW", "B4A9": "$VBUS_RAW", "A5": "$CC1", "B5": "$CC2", "A6": "$DP_RAW", "B6": "$DP_RAW", "A7": "$DM_RAW", "B7": "$DM_RAW", "A8": "NC", "B8": "NC" } },
-        { "role": "CC1 UFP受电5.1kΩ下拉(保C-to-C线正常出5V!)", "ref_prefix": "R", "value": "5.1kΩ", "mpn": "0603WAF5101T5E", "lcsc": "C23186", "footprint": "R0603", "pins": { "1": "$CC1", "2": "@GND" } },
-        { "role": "CC2 UFP受电5.1kΩ下拉(严禁两CC并接单电阻!)", "ref_prefix": "R", "value": "5.1kΩ", "mpn": "0603WAF5101T5E", "lcsc": "C23186", "footprint": "R0603", "pins": { "1": "$CC2", "2": "@GND" } },
-        { "role": "VBUS 6V/1.1A自恢复保险丝", "ref_prefix": "F", "mpn": "mSMD110-16V", "lcsc": "C70116", "footprint": "F1812", "pins": { "1": "$VBUS_RAW", "2": "@VOUT_5V" } },
-        { "role": "USB 2.0双通道超低容顺向TVS阵列", "ref_prefix": "D", "mpn": "USBLC6-2SC6", "lcsc": "C2687116", "footprint": "SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BL", "pins": { "1": "$DM_RAW", "2": "@GND", "3": "$DP_RAW", "4": "@USB_DP", "5": "@VOUT_5V", "6": "@USB_DM" } },
-        { "role": "5V主储能0805瓷片(基础库)", "ref_prefix": "C", "value": "10uF/25V", "mpn": "CL21A106KAYNNNE", "lcsc": "C15850", "footprint": "C0805", "pins": { "1": "@VOUT_5V", "2": "@GND" } },
-        { "role": "5V高频退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VOUT_5V", "2": "@GND" } }
+        {
+          "role": "Type-C 16P母座(双CC独立引出，A6/B6与A7/B7正反盲插并接)",
+          "ref_prefix": "CN",
+          "mpn": "TYPE-C-31-M-12",
+          "lcsc": "C165948",
+          "footprint": "USB-C-SMD_TYPE-C-31-M-12",
+          "pins": {
+            "1": "@GND",
+            "2": "@GND",
+            "3": "@GND",
+            "4": "@GND",
+            "A1B12": "@GND",
+            "B1A12": "@GND",
+            "A4B9": "$VBUS_RAW",
+            "B4A9": "$VBUS_RAW",
+            "A5": "$CC1",
+            "B5": "$CC2",
+            "A6": "$DP_RAW",
+            "B6": "$DP_RAW",
+            "A7": "$DM_RAW",
+            "B7": "$DM_RAW",
+            "A8": "NC",
+            "B8": "NC"
+          }
+        },
+        {
+          "role": "CC1 UFP受电5.1kΩ下拉(保C-to-C线正常出5V!)",
+          "ref_prefix": "R",
+          "value": "5.1kΩ",
+          "mpn": "0603WAF5101T5E",
+          "lcsc": "C23186",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$CC1",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "CC2 UFP受电5.1kΩ下拉(严禁两CC并接单电阻!)",
+          "ref_prefix": "R",
+          "value": "5.1kΩ",
+          "mpn": "0603WAF5101T5E",
+          "lcsc": "C23186",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$CC2",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VBUS 6V/1.1A自恢复保险丝",
+          "ref_prefix": "F",
+          "mpn": "mSMD110-16V",
+          "lcsc": "C69691",
+          "footprint": "F1812",
+          "pins": {
+            "1": "$VBUS_RAW",
+            "2": "@VOUT_5V"
+          }
+        },
+        {
+          "role": "USB 2.0双通道超低容顺向TVS阵列",
+          "ref_prefix": "D",
+          "mpn": "USBLC6-2SC6",
+          "lcsc": "C2687116",
+          "footprint": "SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BL",
+          "pins": {
+            "1": "$DM_RAW",
+            "2": "@GND",
+            "3": "$DP_RAW",
+            "4": "@USB_DP",
+            "5": "@VOUT_5V",
+            "6": "@USB_DM"
+          }
+        },
+        {
+          "role": "5V主储能0805瓷片(基础库)",
+          "ref_prefix": "C",
+          "value": "10uF/25V",
+          "mpn": "CL21A106KAYNNNE",
+          "lcsc": "C15850",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VOUT_5V",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "5V高频退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VOUT_5V",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "CC1 与 CC2 必须各自独立接一颗 5.1kΩ 下拉到 GND，否则双头 Type-C PD 充电器无法识别受电端而输出 0V。",
@@ -433,10 +1946,55 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "1A现代CMOS低压差3.3V LDO(Tab=VOUT!)", "ref_prefix": "U", "mpn": "TLV1117LV33DCYR", "lcsc": "C15578", "footprint": "SOT-223-4_L6.5-W3.5-P2.30-LS7.0-BR", "pins": { "1": "@GND", "2": "@VOUT_3V3", "3": "@VIN_5V", "4": "@VOUT_3V3" } },
-        { "role": "输入0805储能瓷片", "ref_prefix": "C", "value": "10uF/25V", "mpn": "CL21A106KAYNNNE", "lcsc": "C15850", "footprint": "C0805", "pins": { "1": "@VIN_5V", "2": "@GND" } },
-        { "role": "输出22uF 0805储能瓷片", "ref_prefix": "C", "value": "22uF/25V", "mpn": "CL21A226MAQNNNE", "lcsc": "C45783", "footprint": "C0805", "pins": { "1": "@VOUT_3V3", "2": "@GND" } },
-        { "role": "输出高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VOUT_3V3", "2": "@GND" } }
+        {
+          "role": "1A现代CMOS低压差3.3V LDO(Tab=VOUT!)",
+          "ref_prefix": "U",
+          "mpn": "TLV1117LV33DCYR",
+          "lcsc": "C15578",
+          "footprint": "SOT-223-4_L6.5-W3.5-P2.30-LS7.0-BR",
+          "pins": {
+            "1": "@GND",
+            "2": "@VOUT_3V3",
+            "3": "@VIN_5V",
+            "4": "@VOUT_3V3"
+          }
+        },
+        {
+          "role": "输入0805储能瓷片",
+          "ref_prefix": "C",
+          "value": "10uF/25V",
+          "mpn": "CL21A106KAYNNNE",
+          "lcsc": "C15850",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VIN_5V",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "输出22uF 0805储能瓷片",
+          "ref_prefix": "C",
+          "value": "22uF/25V",
+          "mpn": "CL21A226MAQNNNE",
+          "lcsc": "C45783",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VOUT_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "输出高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VOUT_3V3",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "TLV1117LV 原生支持 0Ω ESR 纯陶瓷电容稳环(不同于老式双极 AMS1117 易自激)；注意 SOT-223 散热大焊盘 Pin 4 是 VOUT3V3 而非 GND！"
@@ -473,20 +2031,206 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "32位ARM Cortex-M工业主控", "ref_prefix": "U", "mpn": "STM32F103CBT6", "lcsc": "C8734", "footprint": "LQFP-48_L7.0-W7.0-P0.50-LS9.0-BL", "pins": { "1": "@VDD_3V3", "5": "$HSE_IN", "6": "$HSE_OUT", "7": "$NRST", "8": "@GND", "9": "$VDDA", "10": "@ADC_IN0", "12": "@RS485_TX", "13": "@RS485_RX", "14": "@SPI1_CS", "15": "@SPI1_SCK", "16": "@SPI1_MISO", "17": "@SPI1_MOSI", "18": "@RS485_DE", "21": "@DI_0", "22": "@DI_1", "23": "@GND", "24": "@VDD_3V3", "25": "@DO_0", "26": "@DO_1", "27": "@RLY_0", "30": "@UART1_TX", "31": "@UART1_RX", "32": "@CAN_RX", "33": "@CAN_TX", "34": "$SWDIO", "35": "@GND", "36": "@VDD_3V3", "37": "$SWCLK", "42": "@I2C1_SCL", "43": "@I2C1_SDA", "44": "$BOOT0", "47": "@GND", "48": "@VDD_3V3" } },
-        { "role": "8MHz四脚贴片无源主晶振(CL=12pF)", "ref_prefix": "X", "value": "8MHz", "mpn": "X32258MSB4SI", "lcsc": "C9002", "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL", "pins": { "1": "$HSE_IN", "2": "@GND", "3": "$HSE_OUT", "4": "@GND" } },
-        { "role": "HSE_IN负载C0G电容", "ref_prefix": "C", "value": "18pF", "mpn": "CL10C180JB8NNNC", "lcsc": "C1647", "footprint": "C0603", "pins": { "1": "$HSE_IN", "2": "@GND" } },
-        { "role": "HSE_OUT负载C0G电容", "ref_prefix": "C", "value": "18pF", "mpn": "CL10C180JB8NNNC", "lcsc": "C1647", "footprint": "C0603", "pins": { "1": "$HSE_OUT", "2": "@GND" } },
-        { "role": "BOOT0安全启动下拉电阻", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$BOOT0", "2": "@GND" } },
-        { "role": "NRST硬件复位弱上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$NRST" } },
-        { "role": "NRST抗EFT复位消抖电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$NRST", "2": "@GND" } },
-        { "role": "复位轻触按键", "ref_prefix": "SW", "mpn": "TS-1088-AR02016", "lcsc": "C720477", "footprint": "SW-SMD_L3.9-W3.0-P4.45", "pins": { "1": "$NRST", "2": "@GND" } },
-        { "role": "VDDA模拟电源高频隔离磁珠", "ref_prefix": "L", "mpn": "BLM18PG121SN1D", "lcsc": "C14709", "footprint": "L0603", "pins": { "1": "@VDD_3V3", "2": "$VDDA" } },
-        { "role": "VDDA模拟基准储能电容", "ref_prefix": "C", "value": "1uF", "mpn": "CL10A105KB8NNNC", "lcsc": "C15849", "footprint": "C0603", "pins": { "1": "$VDDA", "2": "@GND" } },
-        { "role": "VDD第1组贴脚高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "VDD第2组贴脚高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "VDD第3组贴脚高频去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "SWD四线防呆烧录调试座", "ref_prefix": "CN", "mpn": "PZ254V-11-04P", "lcsc": "C492403", "footprint": "HDR-TH_4P-P2.54-V-M", "pins": { "1": "@VDD_3V3", "2": "$SWDIO", "3": "$SWCLK", "4": "@GND" } }
+        {
+          "role": "32位ARM Cortex-M工业主控",
+          "ref_prefix": "U",
+          "mpn": "STM32F103C8T6",
+          "lcsc": "C8734",
+          "footprint": "LQFP-48_L7.0-W7.0-P0.50-LS9.0-BL",
+          "pins": {
+            "1": "@VDD_3V3",
+            "5": "$HSE_IN",
+            "6": "$HSE_OUT",
+            "7": "$NRST",
+            "8": "@GND",
+            "9": "$VDDA",
+            "10": "@ADC_IN0",
+            "12": "@RS485_TX",
+            "13": "@RS485_RX",
+            "14": "@SPI1_CS",
+            "15": "@SPI1_SCK",
+            "16": "@SPI1_MISO",
+            "17": "@SPI1_MOSI",
+            "18": "@RS485_DE",
+            "21": "@DI_0",
+            "22": "@DI_1",
+            "23": "@GND",
+            "24": "@VDD_3V3",
+            "25": "@DO_0",
+            "26": "@DO_1",
+            "27": "@RLY_0",
+            "30": "@UART1_TX",
+            "31": "@UART1_RX",
+            "32": "@CAN_RX",
+            "33": "@CAN_TX",
+            "34": "$SWDIO",
+            "35": "@GND",
+            "36": "@VDD_3V3",
+            "37": "$SWCLK",
+            "42": "@I2C1_SCL",
+            "43": "@I2C1_SDA",
+            "44": "$BOOT0",
+            "47": "@GND",
+            "48": "@VDD_3V3"
+          }
+        },
+        {
+          "role": "8MHz四脚贴片无源主晶振(CL=12pF)",
+          "ref_prefix": "X",
+          "value": "8MHz",
+          "mpn": "X32258MSB4SI",
+          "lcsc": "C2682774",
+          "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL",
+          "pins": {
+            "1": "$HSE_IN",
+            "2": "@GND",
+            "3": "$HSE_OUT",
+            "4": "@GND"
+          }
+        },
+        {
+          "role": "HSE_IN负载C0G电容",
+          "ref_prefix": "C",
+          "value": "18pF",
+          "mpn": "CL10C180JB8NNNC",
+          "lcsc": "C1647",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$HSE_IN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "HSE_OUT负载C0G电容",
+          "ref_prefix": "C",
+          "value": "18pF",
+          "mpn": "CL10C180JB8NNNC",
+          "lcsc": "C1647",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$HSE_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "BOOT0安全启动下拉电阻",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$BOOT0",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "NRST硬件复位弱上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$NRST"
+          }
+        },
+        {
+          "role": "NRST抗EFT复位消抖电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$NRST",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "复位轻触按键",
+          "ref_prefix": "SW",
+          "mpn": "TS-1088-AR02016",
+          "lcsc": "C720477",
+          "footprint": "SW-SMD_L3.9-W3.0-P4.45",
+          "pins": {
+            "1": "$NRST",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDDA模拟电源高频隔离磁珠",
+          "ref_prefix": "L",
+          "mpn": "BLM18PG121SN1D",
+          "lcsc": "C14709",
+          "footprint": "L0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$VDDA"
+          }
+        },
+        {
+          "role": "VDDA模拟基准储能电容",
+          "ref_prefix": "C",
+          "value": "1uF",
+          "mpn": "CL10A105KB8NNNC",
+          "lcsc": "C15849",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$VDDA",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD第1组贴脚高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD第2组贴脚高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD第3组贴脚高频去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "SWD四线防呆烧录调试座",
+          "ref_prefix": "CN",
+          "mpn": "PZ254V-11-04P",
+          "lcsc": "C492403",
+          "footprint": "HDR-TH_4P-P2.54-V-M",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$SWDIO",
+            "3": "$SWCLK",
+            "4": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "晶振采用标准对角 4x独立 GND 画法；每对 VDD/VSS 必须就近配独立 100nF 贴脚电容；VDDA 经磁珠与 1uF+100nF 滤除数字开关噪声。"
@@ -522,14 +2266,121 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "ESP32-S3双核WiFi+BLE模组(Pin13=IO19/USB_D-, Pin14=IO20/USB_D+)", "ref_prefix": "U", "mpn": "ESP32-S3-WROOM-1-N8R8", "lcsc": "C2913202", "footprint": "WIRELM-SMD_ESP32-S3-WROOM-1", "pins": { "1": "@GND", "2": "@VDD_3V3", "3": "$CHIP_EN", "4": "@DI_0", "5": "@DO_0", "6": "@RLY_0", "8": "@I2C_SDA", "9": "@I2C_SCL", "13": "@USB_DM", "14": "@USB_DP", "18": "@SPI_CS", "19": "@SPI_MOSI", "20": "@SPI_SCK", "21": "@SPI_MISO", "22": "@RS485_TX", "23": "@RS485_RX", "24": "@RS485_DE", "31": "@CAN_TX", "32": "@CAN_RX", "27": "$GPIO0_BOOT", "36": "@UART0_RX", "37": "@UART0_TX", "40": "@GND", "41": "@GND" } },
-        { "role": "WiFi发射500mA突发脉冲0805主储能", "ref_prefix": "C", "value": "22uF/25V", "mpn": "CL21A226MAQNNNE", "lcsc": "C45783", "footprint": "C0805", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "3V3脚高频退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "EN上电延时复位上拉(10k+1uF防掉电死锁)", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$CHIP_EN" } },
-        { "role": "EN上电RC延时电容(必>=1uF!)", "ref_prefix": "C", "value": "1uF", "mpn": "CL10A105KB8NNNC", "lcsc": "C15849", "footprint": "C0603", "pins": { "1": "$CHIP_EN", "2": "@GND" } },
-        { "role": "GPIO0(BOOT)默认Flash启动上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$GPIO0_BOOT" } },
-        { "role": "EN手动复位按键", "ref_prefix": "SW", "mpn": "TS-1088-AR02016", "lcsc": "C720477", "footprint": "SW-SMD_L3.9-W3.0-P4.45", "pins": { "1": "$CHIP_EN", "2": "@GND" } },
-        { "role": "BOOT下载模式按键", "ref_prefix": "SW", "mpn": "TS-1088-AR02016", "lcsc": "C720477", "footprint": "SW-SMD_L3.9-W3.0-P4.45", "pins": { "1": "$GPIO0_BOOT", "2": "@GND" } }
+        {
+          "role": "ESP32-S3双核WiFi+BLE模组(Pin13=IO19/USB_D-, Pin14=IO20/USB_D+)",
+          "ref_prefix": "U",
+          "mpn": "ESP32-S3-WROOM-1-N16R8",
+          "lcsc": "C2913202",
+          "footprint": "WIRELM-SMD_ESP32-S3-WROOM-1",
+          "pins": {
+            "1": "@GND",
+            "2": "@VDD_3V3",
+            "3": "$CHIP_EN",
+            "4": "@DI_0",
+            "5": "@DO_0",
+            "6": "@RLY_0",
+            "8": "@I2C_SDA",
+            "9": "@I2C_SCL",
+            "13": "@USB_DM",
+            "14": "@USB_DP",
+            "18": "@SPI_CS",
+            "19": "@SPI_MOSI",
+            "20": "@SPI_SCK",
+            "21": "@SPI_MISO",
+            "22": "@RS485_TX",
+            "23": "@RS485_RX",
+            "24": "@RS485_DE",
+            "31": "@CAN_TX",
+            "32": "@CAN_RX",
+            "27": "$GPIO0_BOOT",
+            "36": "@UART0_RX",
+            "37": "@UART0_TX",
+            "40": "@GND",
+            "41": "@GND"
+          }
+        },
+        {
+          "role": "WiFi发射500mA突发脉冲0805主储能",
+          "ref_prefix": "C",
+          "value": "22uF/25V",
+          "mpn": "CL21A226MAQNNNE",
+          "lcsc": "C45783",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "3V3脚高频退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "EN上电延时复位上拉(10k+1uF防掉电死锁)",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$CHIP_EN"
+          }
+        },
+        {
+          "role": "EN上电RC延时电容(必>=1uF!)",
+          "ref_prefix": "C",
+          "value": "1uF",
+          "mpn": "CL10A105KB8NNNC",
+          "lcsc": "C15849",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$CHIP_EN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "GPIO0(BOOT)默认Flash启动上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$GPIO0_BOOT"
+          }
+        },
+        {
+          "role": "EN手动复位按键",
+          "ref_prefix": "SW",
+          "mpn": "TS-1088-AR02016",
+          "lcsc": "C720477",
+          "footprint": "SW-SMD_L3.9-W3.0-P4.45",
+          "pins": {
+            "1": "$CHIP_EN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "BOOT下载模式按键",
+          "ref_prefix": "SW",
+          "mpn": "TS-1088-AR02016",
+          "lcsc": "C720477",
+          "footprint": "SW-SMD_L3.9-W3.0-P4.45",
+          "pins": {
+            "1": "$GPIO0_BOOT",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "ESP32-S3 要求 CHIP_PU(EN) 晚于 3.3V 上升，必须配 10kΩ + 1uF RC 延时；Strapping 脚 GPIO0/45/46 严禁被外部高边电路上电强拉错态。"
@@ -549,11 +2400,71 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "16Kbit(2KB)10^12次擦写I2C铁电FRAM", "ref_prefix": "U", "mpn": "MB85RC16PNF-G-JNERE1", "lcsc": "C2065479", "footprint": "SOP-8_L4.9-W3.9-P1.27-LS6.0-BL", "pins": { "1": "@GND", "2": "@GND", "3": "@GND", "4": "@GND", "5": "@I2C_SDA", "6": "@I2C_SCL", "7": "$WP", "8": "@VDD_3V3" } },
-        { "role": "I2C_SCL开漏总线上拉", "ref_prefix": "R", "value": "4.7kΩ", "mpn": "0603WAF4701T5E", "lcsc": "C23162", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "@I2C_SCL" } },
-        { "role": "I2C_SDA开漏总线上拉", "ref_prefix": "R", "value": "4.7kΩ", "mpn": "0603WAF4701T5E", "lcsc": "C23162", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "@I2C_SDA" } },
-        { "role": "WP默认允许读写下拉电阻", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$WP", "2": "@GND" } },
-        { "role": "VCC贴脚高频退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } }
+        {
+          "role": "16Kbit(2KB)10^12次擦写I2C铁电FRAM",
+          "ref_prefix": "U",
+          "mpn": "MB85RC16PNF-G-JNERE1",
+          "lcsc": "C2065479",
+          "footprint": "SOP-8_L4.9-W3.9-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "@GND",
+            "2": "@GND",
+            "3": "@GND",
+            "4": "@GND",
+            "5": "@I2C_SDA",
+            "6": "@I2C_SCL",
+            "7": "$WP",
+            "8": "@VDD_3V3"
+          }
+        },
+        {
+          "role": "I2C_SCL开漏总线上拉",
+          "ref_prefix": "R",
+          "value": "4.7kΩ",
+          "mpn": "0603WAF4701T5E",
+          "lcsc": "C23162",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@I2C_SCL"
+          }
+        },
+        {
+          "role": "I2C_SDA开漏总线上拉",
+          "ref_prefix": "R",
+          "value": "4.7kΩ",
+          "mpn": "0603WAF4701T5E",
+          "lcsc": "C23162",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@I2C_SDA"
+          }
+        },
+        {
+          "role": "WP默认允许读写下拉电阻",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$WP",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VCC贴脚高频退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "高频运行计数与掉电现场保存优先选铁电 FRAM(无页擦写等待、10^12 次寿命)；A0~A2 明确绑 GND 锁定 7-bit 地址 0x50。"
@@ -575,12 +2486,83 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "128Mbit(16MB)SPI NOR Flash", "ref_prefix": "U", "mpn": "W25Q128JVSIQ", "lcsc": "C97521", "footprint": "SOIC-8_L5.3-W5.3-P1.27-LS8.0-BL", "pins": { "1": "@SPI_CS", "2": "@SPI_MISO", "3": "$WP_N", "4": "@GND", "5": "@SPI_MOSI", "6": "$SCK_DAMPED", "7": "$HOLD_N", "8": "@VDD_3V3" } },
-        { "role": "CS#上电高阻期防误擦写上拉!", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "@SPI_CS" } },
-        { "role": "WP#写保护解除上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$WP_N" } },
-        { "role": "HOLD#防悬空挂起上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$HOLD_N" } },
-        { "role": "SPI_SCK高频边沿振铃源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "@SPI_SCK", "2": "$SCK_DAMPED" } },
-        { "role": "页编程瞬态电流贴脚退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } }
+        {
+          "role": "128Mbit(16MB)SPI NOR Flash",
+          "ref_prefix": "U",
+          "mpn": "W25Q128JVSIQ",
+          "lcsc": "C97521",
+          "footprint": "SOIC-8_L5.3-W5.3-P1.27-LS8.0-BL",
+          "pins": {
+            "1": "@SPI_CS",
+            "2": "@SPI_MISO",
+            "3": "$WP_N",
+            "4": "@GND",
+            "5": "@SPI_MOSI",
+            "6": "$SCK_DAMPED",
+            "7": "$HOLD_N",
+            "8": "@VDD_3V3"
+          }
+        },
+        {
+          "role": "CS#上电高阻期防误擦写上拉!",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@SPI_CS"
+          }
+        },
+        {
+          "role": "WP#写保护解除上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$WP_N"
+          }
+        },
+        {
+          "role": "HOLD#防悬空挂起上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$HOLD_N"
+          }
+        },
+        {
+          "role": "SPI_SCK高频边沿振铃源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@SPI_SCK",
+            "2": "$SCK_DAMPED"
+          }
+        },
+        {
+          "role": "页编程瞬态电流贴脚退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "MCU 复位期间 GPIO 高阻，CS# 必须配 10kΩ 硬件上拉防上电毛刺误触发扇区擦除；标准 SPI 模式下 WP# 与 HOLD# 严禁悬空。"
@@ -600,14 +2582,115 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "3.3V双发双收RS-232电荷泵收发器", "ref_prefix": "U", "mpn": "TRS3232EIDR", "lcsc": "C308878", "footprint": "SOIC-16_L9.9-W3.9-P1.27-LS6.0-BL", "pins": { "1": "$C1P", "2": "$VP", "3": "$C1N", "4": "$C2P", "5": "$C2N", "6": "$VN", "7": "NC", "8": "@GND", "9": "NC", "10": "@GND", "11": "@MCU_TX", "12": "@MCU_RX", "13": "$RS232_RX", "14": "$RS232_TX", "15": "@GND", "16": "@VDD_3V3" } },
-        { "role": "电荷泵倍压飞跨电容C1", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$C1P", "2": "$C1N" } },
-        { "role": "电荷泵反相飞跨电容C2", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$C2P", "2": "$C2N" } },
-        { "role": "V+正电荷泵+5.5V储能电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$VP", "2": "@GND" } },
-        { "role": "V-负电荷泵-5.5V储能电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$VN", "2": "@GND" } },
-        { "role": "VCC电源去耦电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "±15V双路RS232专用双向TVS阵列", "ref_prefix": "D", "mpn": "PESD15VL2BT,215", "lcsc": "C15777", "footprint": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR", "pins": { "1": "$RS232_TX", "2": "$RS232_RX", "3": "@GND" } },
-        { "role": "RS-232工业3P插拔端子", "ref_prefix": "CN", "mpn": "WJ2EDGVC-5.08-03P-14-00A", "lcsc": "C8412", "footprint": "CONN-TH_WJ2EDGVC-5.08-03P", "pins": { "1": "$RS232_TX", "2": "$RS232_RX", "3": "@GND" } }
+        {
+          "role": "3.3V双发双收RS-232电荷泵收发器",
+          "ref_prefix": "U",
+          "mpn": "TRS3232EIDR",
+          "lcsc": "C308878",
+          "footprint": "SOIC-16_L9.9-W3.9-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "$C1P",
+            "2": "$VP",
+            "3": "$C1N",
+            "4": "$C2P",
+            "5": "$C2N",
+            "6": "$VN",
+            "7": "NC",
+            "8": "@GND",
+            "9": "NC",
+            "10": "@GND",
+            "11": "@MCU_TX",
+            "12": "@MCU_RX",
+            "13": "$RS232_RX",
+            "14": "$RS232_TX",
+            "15": "@GND",
+            "16": "@VDD_3V3"
+          }
+        },
+        {
+          "role": "电荷泵倍压飞跨电容C1",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$C1P",
+            "2": "$C1N"
+          }
+        },
+        {
+          "role": "电荷泵反相飞跨电容C2",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$C2P",
+            "2": "$C2N"
+          }
+        },
+        {
+          "role": "V+正电荷泵+5.5V储能电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$VP",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "V-负电荷泵-5.5V储能电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$VN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VCC电源去耦电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "±15V双路RS232专用双向TVS阵列",
+          "ref_prefix": "D",
+          "mpn": "PESD15VL2BT",
+          "lcsc": "C330090",
+          "footprint": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR",
+          "pins": {
+            "1": "$RS232_TX",
+            "2": "$RS232_RX",
+            "3": "@GND"
+          }
+        },
+        {
+          "role": "RS-232工业3P插拔端子",
+          "ref_prefix": "CN",
+          "mpn": "WJ2EDGVC-5.08-03P-14-00A",
+          "lcsc": "C8412",
+          "footprint": "CONN-TH_WJ2EDGVC-5.08-03P",
+          "pins": {
+            "1": "$RS232_TX",
+            "2": "$RS232_RX",
+            "3": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "空闲第 2 路 RIN2(Pin 8) 内部已有 5kΩ 下拉，TIN2(Pin 10) 必须明确接 GND 或 VDD3V3 防 CMOS 输入悬空震荡！",
@@ -651,26 +2734,303 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "480MHz Cortex-M7 100脚主控(Pin48/73=VCAP!)", "ref_prefix": "U", "mpn": "STM32H750VBT6", "lcsc": "C404010", "footprint": "LQFP-100_L14.0-W14.0-P0.50-LS16.0-BL", "pins": { "1": "$QSPI_IO2", "6": "@VDD_3V3", "10": "@GND", "11": "@VDD_3V3", "12": "$HSE_IN", "13": "$HSE_OUT", "14": "$NRST", "15": "@ADC_IN0", "16": "@ETH_MDC", "19": "@GND", "20": "$VDDA", "21": "$VDDA", "23": "@ETH_REF_CLK", "24": "@ETH_MDIO", "26": "@GND", "27": "@VDD_3V3", "31": "@ETH_CRS_DV", "32": "@ETH_RXD0", "33": "@ETH_RXD1", "36": "$QSPI_CLK_RAW", "46": "@SPI2_SCK", "47": "@ETH_TX_EN", "48": "$VCAP1", "49": "@GND", "50": "@VDD_3V3", "51": "@ETH_TXD0", "52": "@ETH_TXD1", "53": "@SPI2_MISO", "54": "@SPI2_MOSI", "55": "@RS485_TX", "56": "@RS485_RX", "57": "@RS485_DE", "58": "$QSPI_IO0", "59": "$QSPI_IO1", "60": "$QSPI_IO3", "63": "@NFC_CS_N", "64": "@NFC_IRQ", "65": "@NFC_RST_N", "70": "@USB_DM", "71": "@USB_DP", "72": "$SWDIO", "73": "$VCAP2", "74": "@GND", "75": "@VDD_3V3", "76": "$SWCLK", "81": "@FDCAN1_RX", "82": "@FDCAN1_TX", "92": "$QSPI_NCS", "94": "$BOOT0", "95": "@I2C1_SCL", "96": "@I2C1_SDA", "99": "@GND", "100": "@VDD_3V3" } },
-        { "role": "64Mbit 133MHz Quad-SPI XIP Flash", "ref_prefix": "U", "mpn": "W25Q64JVSSIQ", "lcsc": "C179171", "footprint": "SOIC-8_L5.3-W5.3-P1.27-LS8.0-BL", "pins": { "1": "$QSPI_NCS", "2": "$QSPI_IO1", "3": "$QSPI_IO2", "4": "@GND", "5": "$QSPI_IO0", "6": "$QSPI_CLK", "7": "$QSPI_IO3", "8": "@VDD_3V3" } },
-        { "role": "QSPI_NCS复位期防误擦写上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$QSPI_NCS" } },
-        { "role": "133MHz QSPI_CLK源端阻尼", "ref_prefix": "R", "value": "33Ω", "mpn": "0603WAF330JT5E", "lcsc": "C23140", "footprint": "R0603", "pins": { "1": "$QSPI_CLK_RAW", "2": "$QSPI_CLK" } },
-        { "role": "VCAP1片内LDO稳压瓷片(严禁外接3.3V!)", "ref_prefix": "C", "value": "2.2uF/25V", "mpn": "CL21A225KBQNNNE", "lcsc": "C19110", "footprint": "C0805", "pins": { "1": "$VCAP1", "2": "@GND" } },
-        { "role": "VCAP2片内LDO稳压瓷片(严禁外接3.3V!)", "ref_prefix": "C", "value": "2.2uF/25V", "mpn": "CL21A225KBQNNNE", "lcsc": "C19110", "footprint": "C0805", "pins": { "1": "$VCAP2", "2": "@GND" } },
-        { "role": "25MHz四脚贴片无源主晶振(CL=12pF)", "ref_prefix": "X", "value": "25MHz", "mpn": "X322525MOB4SI", "lcsc": "C9006", "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL", "pins": { "1": "$HSE_IN", "2": "@GND", "3": "$HSE_OUT", "4": "@GND" } },
-        { "role": "HSE_IN匹配C0G电容", "ref_prefix": "C", "value": "18pF", "mpn": "CL10C180JB8NNNC", "lcsc": "C1647", "footprint": "C0603", "pins": { "1": "$HSE_IN", "2": "@GND" } },
-        { "role": "HSE_OUT匹配C0G电容", "ref_prefix": "C", "value": "18pF", "mpn": "CL10C180JB8NNNC", "lcsc": "C1647", "footprint": "C0603", "pins": { "1": "$HSE_OUT", "2": "@GND" } },
-        { "role": "BOOT0安全启动下拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$BOOT0", "2": "@GND" } },
-        { "role": "NRST上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$NRST" } },
-        { "role": "NRST消抖电容", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$NRST", "2": "@GND" } },
-        { "role": "VDDA模拟隔离磁珠", "ref_prefix": "L", "mpn": "BLM18PG121SN1D", "lcsc": "C14709", "footprint": "L0603", "pins": { "1": "@VDD_3V3", "2": "$VDDA" } },
-        { "role": "VDDA储能电容", "ref_prefix": "C", "value": "1uF", "mpn": "CL10A105KB8NNNC", "lcsc": "C15849", "footprint": "C0603", "pins": { "1": "$VDDA", "2": "@GND" } },
-        { "role": "VDD贴脚去耦组1", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "VDD贴脚去耦组2", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "VDD贴脚去耦组3", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "VDD贴脚去耦组4", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "QSPI Flash贴脚去耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "SWD四线烧录座", "ref_prefix": "CN", "mpn": "PZ254V-11-04P", "lcsc": "C492403", "footprint": "HDR-TH_4P-P2.54-V-M", "pins": { "1": "@VDD_3V3", "2": "$SWDIO", "3": "$SWCLK", "4": "@GND" } }
+        {
+          "role": "480MHz Cortex-M7 100脚主控(Pin48/73=VCAP!)",
+          "ref_prefix": "U",
+          "mpn": "STM32H750VBT6",
+          "lcsc": "C404010",
+          "footprint": "LQFP-100_L14.0-W14.0-P0.50-LS16.0-BL",
+          "pins": {
+            "1": "$QSPI_IO2",
+            "6": "@VDD_3V3",
+            "10": "@GND",
+            "11": "@VDD_3V3",
+            "12": "$HSE_IN",
+            "13": "$HSE_OUT",
+            "14": "$NRST",
+            "15": "@ADC_IN0",
+            "16": "@ETH_MDC",
+            "19": "@GND",
+            "20": "$VDDA",
+            "21": "$VDDA",
+            "23": "@ETH_REF_CLK",
+            "24": "@ETH_MDIO",
+            "26": "@GND",
+            "27": "@VDD_3V3",
+            "31": "@ETH_CRS_DV",
+            "32": "@ETH_RXD0",
+            "33": "@ETH_RXD1",
+            "36": "$QSPI_CLK_RAW",
+            "46": "@SPI2_SCK",
+            "47": "@ETH_TX_EN",
+            "48": "$VCAP1",
+            "49": "@GND",
+            "50": "@VDD_3V3",
+            "51": "@ETH_TXD0",
+            "52": "@ETH_TXD1",
+            "53": "@SPI2_MISO",
+            "54": "@SPI2_MOSI",
+            "55": "@RS485_TX",
+            "56": "@RS485_RX",
+            "57": "@RS485_DE",
+            "58": "$QSPI_IO0",
+            "59": "$QSPI_IO1",
+            "60": "$QSPI_IO3",
+            "63": "@NFC_CS_N",
+            "64": "@NFC_IRQ",
+            "65": "@NFC_RST_N",
+            "70": "@USB_DM",
+            "71": "@USB_DP",
+            "72": "$SWDIO",
+            "73": "$VCAP2",
+            "74": "@GND",
+            "75": "@VDD_3V3",
+            "76": "$SWCLK",
+            "81": "@FDCAN1_RX",
+            "82": "@FDCAN1_TX",
+            "92": "$QSPI_NCS",
+            "94": "$BOOT0",
+            "95": "@I2C1_SCL",
+            "96": "@I2C1_SDA",
+            "99": "@GND",
+            "100": "@VDD_3V3"
+          }
+        },
+        {
+          "role": "64Mbit 133MHz Quad-SPI XIP Flash",
+          "ref_prefix": "U",
+          "mpn": "W25Q64JVSSIQ",
+          "lcsc": "C179171",
+          "footprint": "SOIC-8_L5.3-W5.3-P1.27-LS8.0-BL",
+          "pins": {
+            "1": "$QSPI_NCS",
+            "2": "$QSPI_IO1",
+            "3": "$QSPI_IO2",
+            "4": "@GND",
+            "5": "$QSPI_IO0",
+            "6": "$QSPI_CLK",
+            "7": "$QSPI_IO3",
+            "8": "@VDD_3V3"
+          }
+        },
+        {
+          "role": "QSPI_NCS复位期防误擦写上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$QSPI_NCS"
+          }
+        },
+        {
+          "role": "133MHz QSPI_CLK源端阻尼",
+          "ref_prefix": "R",
+          "value": "33Ω",
+          "mpn": "0603WAF330JT5E",
+          "lcsc": "C23140",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$QSPI_CLK_RAW",
+            "2": "$QSPI_CLK"
+          }
+        },
+        {
+          "role": "VCAP1片内LDO稳压瓷片(严禁外接3.3V!)",
+          "ref_prefix": "C",
+          "value": "2.2uF/25V",
+          "mpn": "CL21B225KAFNNNE",
+          "lcsc": "C19110",
+          "footprint": "C0805",
+          "pins": {
+            "1": "$VCAP1",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VCAP2片内LDO稳压瓷片(严禁外接3.3V!)",
+          "ref_prefix": "C",
+          "value": "2.2uF/25V",
+          "mpn": "CL21B225KAFNNNE",
+          "lcsc": "C19110",
+          "footprint": "C0805",
+          "pins": {
+            "1": "$VCAP2",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "25MHz四脚贴片无源主晶振(CL=12pF)",
+          "ref_prefix": "X",
+          "value": "25MHz",
+          "mpn": "X322525MOB4SI",
+          "lcsc": "C9006",
+          "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL",
+          "pins": {
+            "1": "$HSE_IN",
+            "2": "@GND",
+            "3": "$HSE_OUT",
+            "4": "@GND"
+          }
+        },
+        {
+          "role": "HSE_IN匹配C0G电容",
+          "ref_prefix": "C",
+          "value": "18pF",
+          "mpn": "CL10C180JB8NNNC",
+          "lcsc": "C1647",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$HSE_IN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "HSE_OUT匹配C0G电容",
+          "ref_prefix": "C",
+          "value": "18pF",
+          "mpn": "CL10C180JB8NNNC",
+          "lcsc": "C1647",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$HSE_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "BOOT0安全启动下拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$BOOT0",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "NRST上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$NRST"
+          }
+        },
+        {
+          "role": "NRST消抖电容",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$NRST",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDDA模拟隔离磁珠",
+          "ref_prefix": "L",
+          "mpn": "BLM18PG121SN1D",
+          "lcsc": "C14709",
+          "footprint": "L0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$VDDA"
+          }
+        },
+        {
+          "role": "VDDA储能电容",
+          "ref_prefix": "C",
+          "value": "1uF",
+          "mpn": "CL10A105KB8NNNC",
+          "lcsc": "C15849",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$VDDA",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD贴脚去耦组1",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD贴脚去耦组2",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD贴脚去耦组3",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "VDD贴脚去耦组4",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "QSPI Flash贴脚去耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "SWD四线烧录座",
+          "ref_prefix": "CN",
+          "mpn": "PZ254V-11-04P",
+          "lcsc": "C492403",
+          "footprint": "HDR-TH_4P-P2.54-V-M",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$SWDIO",
+            "3": "$SWCLK",
+            "4": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "STM32H750VBT6 仅内置 128KB Flash，通过 Quad-SPI XIP 外扩 W25Q64(8MB)；Pin 48 与 Pin 73 为 VCAP 内核稳压输出脚，严禁外灌 3.3V，各自紧贴 2.2uF 低 ESR MLCC 到地。"
@@ -691,17 +3051,147 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "外置射频版ESP32-S3模组(IO35..37禁外接!)", "ref_prefix": "U", "mpn": "ESP32-S3-WROOM-1U-N8R8", "lcsc": "C2980300", "footprint": "WIRELM-SMD_ESP32-S3-WROOM-1U", "pins": { "1": "@GND", "2": "@VDD_3V3", "3": "@ESP_RST_CTRL", "10": "@HOST_UART_RX", "11": "@HOST_UART_TX", "27": "$GPIO0_BOOT", "40": "@GND", "41": "@GND" } },
-        { "role": "WiFi突发电流22uF主储能", "ref_prefix": "C", "value": "22uF/25V", "mpn": "CL21A226MAQNNNE", "lcsc": "C45783", "footprint": "C0805", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "3V3高频退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "EN上电RC延时上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "@ESP_RST_CTRL" } },
-        { "role": "EN上电1uF延时电容", "ref_prefix": "C", "value": "1uF", "mpn": "CL10A105KB8NNNC", "lcsc": "C15849", "footprint": "C0603", "pins": { "1": "@ESP_RST_CTRL", "2": "@GND" } },
-        { "role": "GPIO0默认Flash启动上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "$GPIO0_BOOT" } },
-        { "role": "2.4GHz 50Ω π型前级预留(DNP保Value)", "ref_prefix": "C", "value": "10pF", "mpn": "0603CG100J500NT", "lcsc": "C1634", "footprint": "C0603", "dnp": true, "pins": { "1": "$RF_2G4_IN", "2": "@GND" } },
-        { "role": "2.4GHz 50Ω π型直通0Ω", "ref_prefix": "R", "value": "0Ω", "mpn": "0603WAF0000T5E", "lcsc": "C21189", "footprint": "R0603", "pins": { "1": "$RF_2G4_IN", "2": "$RF_2G4_OUT" } },
-        { "role": "2.4GHz 50Ω π型后级预留(DNP保Value)", "ref_prefix": "C", "value": "10pF", "mpn": "0603CG100J500NT", "lcsc": "C1634", "footprint": "C0603", "dnp": true, "pins": { "1": "$RF_2G4_OUT", "2": "@GND" } },
-        { "role": "板载IPEX转接入口座", "ref_prefix": "JP", "mpn": "U.FL-R-SMT-1(80)", "lcsc": "C88374", "footprint": "RF-SMD_FRF05002-JSS103M", "pins": { "1": "$RF_2G4_IN", "2": "@GND", "3": "@GND" } },
-        { "role": "板边50Ω穿墙SMA外置天线座", "ref_prefix": "JP", "mpn": "KH-SMA-K513-G48", "lcsc": "C7542042", "footprint": "RF-TH_SMA-K513", "pins": { "1": "@GND", "2": "@GND", "3": "@GND", "4": "@GND", "5": "$RF_2G4_OUT" } }
+        {
+          "role": "外置射频版ESP32-S3模组(IO35..37禁外接!)",
+          "ref_prefix": "U",
+          "mpn": "ESP32-S3-WROOM-1U-N8R8",
+          "lcsc": "C2980300",
+          "footprint": "WIRELM-SMD_ESP32-S3-WROOM-1U",
+          "pins": {
+            "1": "@GND",
+            "2": "@VDD_3V3",
+            "3": "@ESP_RST_CTRL",
+            "10": "@HOST_UART_RX",
+            "11": "@HOST_UART_TX",
+            "27": "$GPIO0_BOOT",
+            "40": "@GND",
+            "41": "@GND"
+          }
+        },
+        {
+          "role": "WiFi突发电流22uF主储能",
+          "ref_prefix": "C",
+          "value": "22uF/25V",
+          "mpn": "CL21A226MAQNNNE",
+          "lcsc": "C45783",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "3V3高频退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "EN上电RC延时上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@ESP_RST_CTRL"
+          }
+        },
+        {
+          "role": "EN上电1uF延时电容",
+          "ref_prefix": "C",
+          "value": "1uF",
+          "mpn": "CL10A105KB8NNNC",
+          "lcsc": "C15849",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@ESP_RST_CTRL",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "GPIO0默认Flash启动上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "$GPIO0_BOOT"
+          }
+        },
+        {
+          "role": "2.4GHz 50Ω π型前级预留(DNP保Value)",
+          "ref_prefix": "C",
+          "value": "10pF",
+          "mpn": "CL10C100JB8NNNC",
+          "lcsc": "C1634",
+          "footprint": "C0603",
+          "dnp": true,
+          "pins": {
+            "1": "$RF_2G4_IN",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "2.4GHz 50Ω π型直通0Ω",
+          "ref_prefix": "R",
+          "value": "0Ω",
+          "mpn": "0603WAF0000T5E",
+          "lcsc": "C21189",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$RF_2G4_IN",
+            "2": "$RF_2G4_OUT"
+          }
+        },
+        {
+          "role": "2.4GHz 50Ω π型后级预留(DNP保Value)",
+          "ref_prefix": "C",
+          "value": "10pF",
+          "mpn": "CL10C100JB8NNNC",
+          "lcsc": "C1634",
+          "footprint": "C0603",
+          "dnp": true,
+          "pins": {
+            "1": "$RF_2G4_OUT",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "板载IPEX转接入口座",
+          "ref_prefix": "JP",
+          "mpn": "U.FL-R-SMT-1(80)",
+          "lcsc": "C88374",
+          "footprint": "RF-SMD_FRF05002-JSS103M",
+          "pins": {
+            "1": "$RF_2G4_IN",
+            "2": "@GND",
+            "3": "@GND"
+          }
+        },
+        {
+          "role": "板边50Ω穿墙SMA外置天线座",
+          "ref_prefix": "JP",
+          "mpn": "KH-SMA-K513-G48",
+          "lcsc": "C7542042",
+          "footprint": "RF-TH_SMA-K513",
+          "pins": {
+            "1": "@GND",
+            "2": "@GND",
+            "3": "@GND",
+            "4": "@GND",
+            "5": "$RF_2G4_OUT"
+          }
+        }
       ],
       "design_notes": [
         "金属导轨电控柜会屏蔽板载 PCB 天线，使用 WROOM-1U + 50Ω CPWG π 型匹配引至面板 SMA 座；两颗并联预留电容保持 Value=10pF 并设 addIntoBom=false。"
@@ -724,18 +3214,162 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "1500VDC隔离5V转5V模块", "ref_prefix": "U", "mpn": "B0505S-1WR3", "lcsc": "C382179", "footprint": "PWRM-TH_B0503S-1WR3", "pins": { "1": "@GND", "2": "@VCC_5V", "3": "@ISO_GND", "4": "@ISO_5V" } },
-        { "role": "5000Vrms双通道1/1数字隔离器", "ref_prefix": "U", "mpn": "ISO7721DR", "lcsc": "C366164", "footprint": "SOIC-8_L5.0-W4.0-P1.27-LS6.0-BL", "pins": { "1": "@VDD_3V3", "2": "@MCU_CAN_RX", "3": "@MCU_CAN_TX", "4": "@GND", "5": "@ISO_GND", "6": "$ISO_TXD", "7": "$ISO_RXD", "8": "@ISO_5V" } },
-        { "role": "5Mbps高速CAN-FD收发器", "ref_prefix": "U", "mpn": "TCAN1044VDRBRQ1", "lcsc": "C5215851", "footprint": "VSON-8_L3.0-W3.0-P0.65-BR-EP", "pins": { "1": "$ISO_TXD", "2": "@ISO_GND", "3": "@ISO_5V", "4": "$ISO_RXD", "5": "@ISO_5V", "6": "$CANL", "7": "$CANH", "8": "$STB", "9": "@ISO_GND" } },
-        { "role": "STB常态高速工作下拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "$STB", "2": "@ISO_GND" } },
-        { "role": "原边3.3V贴脚退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } },
-        { "role": "副边ISO_5V储能+退耦", "ref_prefix": "C", "value": "10uF/25V", "mpn": "CL21A106KAYNNNE", "lcsc": "C15850", "footprint": "C0805", "pins": { "1": "@ISO_5V", "2": "@ISO_GND" } },
-        { "role": "副边TCAN贴脚退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@ISO_5V", "2": "@ISO_GND" } },
-        { "role": "分裂终端上半臂(60.4Ω 1%)", "ref_prefix": "R", "value": "60.4Ω", "mpn": "0603WAF604JT5E", "lcsc": "C23090", "footprint": "R0603", "pins": { "1": "$CANH", "2": "$SPLIT_MID" } },
-        { "role": "分裂终端下半臂(60.4Ω 1%)", "ref_prefix": "R", "value": "60.4Ω", "mpn": "0603WAF604JT5E", "lcsc": "C23090", "footprint": "R0603", "pins": { "1": "$SPLIT_MID", "2": "$CANL" } },
-        { "role": "分裂中点共模滤波电容", "ref_prefix": "C", "value": "4.7nF", "mpn": "CL10B472KB8NNNC", "lcsc": "C1590", "footprint": "C0603", "pins": { "1": "$SPLIT_MID", "2": "@ISO_GND" } },
-        { "role": "24V耐受CAN-FD低容TVS", "ref_prefix": "D", "mpn": "PESD1CAN,215", "lcsc": "C15771", "footprint": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR", "pins": { "1": "$CANH", "2": "$CANL", "3": "@ISO_GND" } },
-        { "role": "隔离CAN-FD 3P拔插母座", "ref_prefix": "CN", "mpn": "WJ2EDGVC-5.08-03P-14-00A", "lcsc": "C8412", "footprint": "CONN-TH_WJ2EDGVC-5.08-03P", "pins": { "1": "$CANH", "2": "$CANL", "3": "@ISO_GND" } }
+        {
+          "role": "1500VDC隔离5V转5V模块",
+          "ref_prefix": "U",
+          "mpn": "B0505S-1WR3",
+          "lcsc": "C382179",
+          "footprint": "PWRM-TH_B0503S-1WR3",
+          "pins": {
+            "1": "@GND",
+            "2": "@VCC_5V",
+            "3": "@ISO_GND",
+            "4": "@ISO_5V"
+          }
+        },
+        {
+          "role": "5000Vrms双通道1/1数字隔离器",
+          "ref_prefix": "U",
+          "mpn": "ISO7721DR",
+          "lcsc": "C366164",
+          "footprint": "SOIC-8_L5.0-W4.0-P1.27-LS6.0-BL",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@MCU_CAN_RX",
+            "3": "@MCU_CAN_TX",
+            "4": "@GND",
+            "5": "@ISO_GND",
+            "6": "$ISO_TXD",
+            "7": "$ISO_RXD",
+            "8": "@ISO_5V"
+          }
+        },
+        {
+          "role": "5Mbps高速CAN-FD收发器",
+          "ref_prefix": "U",
+          "mpn": "TCAN1044VDRBRQ1",
+          "lcsc": "C5215851",
+          "footprint": "VSON-8_L3.0-W3.0-P0.65-BR-EP",
+          "pins": {
+            "1": "$ISO_TXD",
+            "2": "@ISO_GND",
+            "3": "@ISO_5V",
+            "4": "$ISO_RXD",
+            "5": "@ISO_5V",
+            "6": "$CANL",
+            "7": "$CANH",
+            "8": "$STB",
+            "9": "@ISO_GND"
+          }
+        },
+        {
+          "role": "STB常态高速工作下拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$STB",
+            "2": "@ISO_GND"
+          }
+        },
+        {
+          "role": "原边3.3V贴脚退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "副边ISO_5V储能+退耦",
+          "ref_prefix": "C",
+          "value": "10uF/25V",
+          "mpn": "CL21A106KAYNNNE",
+          "lcsc": "C15850",
+          "footprint": "C0805",
+          "pins": {
+            "1": "@ISO_5V",
+            "2": "@ISO_GND"
+          }
+        },
+        {
+          "role": "副边TCAN贴脚退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@ISO_5V",
+            "2": "@ISO_GND"
+          }
+        },
+        {
+          "role": "分裂终端上半臂(60.4Ω 1%)",
+          "ref_prefix": "R",
+          "value": "60.4Ω",
+          "mpn": "0603WAF604JT5E",
+          "lcsc": "C23090",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$CANH",
+            "2": "$SPLIT_MID"
+          }
+        },
+        {
+          "role": "分裂终端下半臂(60.4Ω 1%)",
+          "ref_prefix": "R",
+          "value": "60.4Ω",
+          "mpn": "0603WAF604JT5E",
+          "lcsc": "C23090",
+          "footprint": "R0603",
+          "pins": {
+            "1": "$SPLIT_MID",
+            "2": "$CANL"
+          }
+        },
+        {
+          "role": "分裂中点共模滤波电容",
+          "ref_prefix": "C",
+          "value": "4.7nF",
+          "mpn": "CL10B472KB8NNNC",
+          "lcsc": "C1621",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$SPLIT_MID",
+            "2": "@ISO_GND"
+          }
+        },
+        {
+          "role": "24V耐受CAN-FD低容TVS",
+          "ref_prefix": "D",
+          "mpn": "PESD1CAN,215",
+          "lcsc": "C15771",
+          "footprint": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR",
+          "pins": {
+            "1": "$CANH",
+            "2": "$CANL",
+            "3": "@ISO_GND"
+          }
+        },
+        {
+          "role": "隔离CAN-FD 3P拔插母座",
+          "ref_prefix": "CN",
+          "mpn": "WJ2EDGVC-5.08-03P-14-00A",
+          "lcsc": "C8412",
+          "footprint": "CONN-TH_WJ2EDGVC-5.08-03P",
+          "pins": {
+            "1": "$CANH",
+            "2": "$CANL",
+            "3": "@ISO_GND"
+          }
+        }
       ],
       "design_notes": [
         "ISO7721DR 原副边采用独立 GND 与 GND_ISO_CAN，彻底斩断车间长距离地环路浪涌；注意 Pin 2(OUTA) 接 MCU_RX、Pin 3(INB) 接 MCU_TX。"
@@ -758,13 +3392,97 @@
         "GND": "GND"
       },
       "bom": [
-        { "role": "10mΩ 1% 1W 2512合金采样分流器", "ref_prefix": "R", "value": "10mΩ", "mpn": "PA2512FKF7T0R01E", "lcsc": "C273377", "footprint": "R2512", "pins": { "1": "@BUS_24V_IN", "2": "@BUS_24V_LOAD" } },
-        { "role": "36V高边16位I2C电流功率计", "ref_prefix": "U", "mpn": "INA226AIDGSR", "lcsc": "C49851", "footprint": "MSOP-10_L3.0-W3.0-P0.50-LS5.0-BL", "pins": { "1": "@GND", "2": "@GND", "3": "@PWR_ALERT", "4": "@I2C_SDA", "5": "@I2C_SCL", "6": "@VDD_3V3", "7": "@GND", "8": "@BUS_24V_LOAD", "9": "$KELVIN_N", "10": "$KELVIN_P" } },
-        { "role": "开尔文正端10Ω差分滤波", "ref_prefix": "R", "value": "10Ω", "mpn": "0603WAF100JT5E", "lcsc": "C22859", "footprint": "R0603", "pins": { "1": "@BUS_24V_IN", "2": "$KELVIN_P" } },
-        { "role": "开尔文负端10Ω差分滤波", "ref_prefix": "R", "value": "10Ω", "mpn": "0603WAF100JT5E", "lcsc": "C22859", "footprint": "R0603", "pins": { "1": "@BUS_24V_LOAD", "2": "$KELVIN_N" } },
-        { "role": "VIN+/VIN-跨接差分抗混叠瓷片", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "$KELVIN_P", "2": "$KELVIN_N" } },
-        { "role": "Alert开漏报警上拉", "ref_prefix": "R", "value": "10kΩ", "mpn": "0603WAF1002T5E", "lcsc": "C25804", "footprint": "R0603", "pins": { "1": "@VDD_3V3", "2": "@PWR_ALERT" } },
-        { "role": "VS+供电贴脚退耦", "ref_prefix": "C", "value": "100nF", "mpn": "CC0603KRX7R9BB104", "lcsc": "C14663", "footprint": "C0603", "pins": { "1": "@VDD_3V3", "2": "@GND" } }
+        {
+          "role": "10mΩ 1% 1W 2512合金采样分流器",
+          "ref_prefix": "R",
+          "value": "10mΩ",
+          "mpn": "PA2512FKF7T0R01E",
+          "lcsc": "C723413",
+          "footprint": "R2512",
+          "pins": {
+            "1": "@BUS_24V_IN",
+            "2": "@BUS_24V_LOAD"
+          }
+        },
+        {
+          "role": "36V高边16位I2C电流功率计",
+          "ref_prefix": "U",
+          "mpn": "INA226AIDGSR",
+          "lcsc": "C49851",
+          "footprint": "MSOP-10_L3.0-W3.0-P0.50-LS5.0-BL",
+          "pins": {
+            "1": "@GND",
+            "2": "@GND",
+            "3": "@PWR_ALERT",
+            "4": "@I2C_SDA",
+            "5": "@I2C_SCL",
+            "6": "@VDD_3V3",
+            "7": "@GND",
+            "8": "@BUS_24V_LOAD",
+            "9": "$KELVIN_N",
+            "10": "$KELVIN_P"
+          }
+        },
+        {
+          "role": "开尔文正端10Ω差分滤波",
+          "ref_prefix": "R",
+          "value": "10Ω",
+          "mpn": "0603WAF100JT5E",
+          "lcsc": "C22859",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@BUS_24V_IN",
+            "2": "$KELVIN_P"
+          }
+        },
+        {
+          "role": "开尔文负端10Ω差分滤波",
+          "ref_prefix": "R",
+          "value": "10Ω",
+          "mpn": "0603WAF100JT5E",
+          "lcsc": "C22859",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@BUS_24V_LOAD",
+            "2": "$KELVIN_N"
+          }
+        },
+        {
+          "role": "VIN+/VIN-跨接差分抗混叠瓷片",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$KELVIN_P",
+            "2": "$KELVIN_N"
+          }
+        },
+        {
+          "role": "Alert开漏报警上拉",
+          "ref_prefix": "R",
+          "value": "10kΩ",
+          "mpn": "0603WAF1002T5E",
+          "lcsc": "C25804",
+          "footprint": "R0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@PWR_ALERT"
+          }
+        },
+        {
+          "role": "VS+供电贴脚退耦",
+          "ref_prefix": "C",
+          "value": "100nF",
+          "mpn": "CC0603KRX7R9BB104",
+          "lcsc": "C14663",
+          "footprint": "C0603",
+          "pins": {
+            "1": "@VDD_3V3",
+            "2": "@GND"
+          }
+        }
       ],
       "design_notes": [
         "INA226 共模耐压达 36V(独立于 3.3V VS+)，A0=A1=GND 锁定 I2C 地址 0x40；10mΩ 分流器满量程 81.92mV 对应 8.19A 监测能力。"

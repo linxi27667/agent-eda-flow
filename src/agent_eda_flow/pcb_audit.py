@@ -89,6 +89,225 @@ def detect_hv_nets(pcb: ParsedPcb) -> set[str]:
     return hv
 
 
+def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
+    """Compute true physical copper connectivity per multi-pad net (`v2.0.0`, zero fake green lights).
+
+    A multi-pad non-NC net is counted as unrouted if:
+      - it has 0 tracks AND 0 matching pours (`zero_track_nets`), OR
+      - its pads split into >=2 disconnected copper islands across tracks + vias + footprint_vias + pours.
+    """
+    nc_re = re.compile(r"^(?:NC|N/C|NO_CONNECT|DNC\d*)$", re.IGNORECASE)
+    pads_by_net: dict[str, list[PcbPad]] = {}
+    for comp in pcb.components.values():
+        for pad in comp.pads:
+            net = (pad.net or "").strip()
+            if net and not nc_re.match(net):
+                pads_by_net.setdefault(net, []).append(pad)
+
+    tracks_by_net: dict[str, list[PcbTrack]] = {}
+    for t in pcb.tracks:
+        net = (t.net or "").strip()
+        if net:
+            tracks_by_net.setdefault(net, []).append(t)
+
+    vias_by_net: dict[str, list[tuple[float, float, float]]] = {}
+    for v in pcb.vias:
+        net = (v.net or "").strip()
+        if net:
+            vias_by_net.setdefault(net, []).append((v.x, v.y, max(v.via_d, v.hole_d) / 2.0))
+    for fv in pcb.footprint_vias:
+        net = (fv.net or "").strip()
+        if net:
+            vias_by_net.setdefault(net, []).append((fv.x, fv.y, max(fv.via_d, fv.hole_d) / 2.0))
+
+    pours_by_net: dict[str, list[Any]] = {}
+    for pr in pcb.pours:
+        net = (pr.net or "").strip()
+        if net:
+            pours_by_net.setdefault(net, []).append(pr)
+
+    zero_track_nets: list[str] = []
+    unrouted_nets: list[str] = []
+    unrouted_details: list[dict[str, Any]] = []
+    multi_pad_nets = 0
+
+    for net, pads in sorted(pads_by_net.items()):
+        if len(pads) < 2:
+            continue
+        multi_pad_nets += 1
+        tlist = tracks_by_net.get(net, [])
+        vlist = vias_by_net.get(net, [])
+        prlist = pours_by_net.get(net, [])
+
+        if not tlist and not prlist:
+            zero_track_nets.append(net)
+            unrouted_nets.append(net)
+            unrouted_details.append(
+                {
+                    "net": net,
+                    "pad_count": len(pads),
+                    "islands": len(pads),
+                    "tracks": 0,
+                    "pours": 0,
+                    "x": round(pads[0].x, 1),
+                    "y": round(pads[0].y, 1),
+                }
+            )
+            continue
+
+        # Fast union-find across pads, tracks, vias, and pour zones for this net
+        n_pads = len(pads)
+        n_trks = len(tlist)
+        n_vias = len(vlist)
+        n_pours = len(prlist)
+        total_nodes = n_pads + n_trks + n_vias + n_pours
+        parent = list(range(total_nodes))
+
+        def _find(a: int, _p: list[int] = parent) -> int:
+            while _p[a] != a:
+                _p[a] = _p[_p[a]]
+                a = _p[a]
+            return a
+
+        def _union(a: int, b: int, _p: list[int] = parent) -> None:
+            ra, rb = _find(a, _p), _find(b, _p)
+            if ra != rb:
+                _p[rb] = ra
+
+        trk_off = n_pads
+        via_off = n_pads + n_trks
+        pour_off = n_pads + n_trks + n_vias
+
+        # 1. Pour connectivity (pad/via/track inside pour bbox on matching layer)
+        if prlist:
+            for pi, pr in enumerate(prlist):
+                pnode = pour_off + pi
+                bx1, by1, bx2, by2 = pr.bbox
+                plid = pr.layer_id
+                for i, p in enumerate(pads):
+                    if (p.layer_id == plid or p.layer_id == 12) and (bx1 - 5.0 <= p.x <= bx2 + 5.0 and by1 - 5.0 <= p.y <= by2 + 5.0):
+                        _union(i, pnode)
+                for vi, (vx, vy, _vr) in enumerate(vlist):
+                    if bx1 - 5.0 <= vx <= bx2 + 5.0 and by1 - 5.0 <= vy <= by2 + 5.0:
+                        _union(via_off + vi, pnode)
+                for ti, t in enumerate(tlist):
+                    if t.layer_id == plid and (
+                        (bx1 - 5.0 <= t.x1 <= bx2 + 5.0 and by1 - 5.0 <= t.y1 <= by2 + 5.0)
+                        or (bx1 - 5.0 <= t.x2 <= bx2 + 5.0 and by1 - 5.0 <= t.y2 <= by2 + 5.0)
+                    ):
+                        _union(trk_off + ti, pnode)
+
+        # 2. Pad <-> Pad direct overlap (same-net adjacent/overlapping pads on same layer)
+        for i in range(n_pads):
+            pa = pads[i]
+            for j in range(i + 1, n_pads):
+                pb = pads[j]
+                if pa.layer_id != 12 and pb.layer_id != 12 and pa.layer_id != pb.layer_id:
+                    continue
+                if (
+                    abs(pa.x - pb.x) <= (pa.width + pb.width) / 2.0 + 2.0
+                    and abs(pa.y - pb.y) <= (pa.height + pb.height) / 2.0 + 2.0
+                ):
+                    _union(i, j)
+
+        # 3. Pad <-> Track & Via <-> Track & Pad <-> Via
+        for ti, t in enumerate(tlist):
+            tnode = trk_off + ti
+            hw = t.width / 2.0 + 3.0
+            tx_lo, tx_hi = min(t.x1, t.x2) - hw, max(t.x1, t.x2) + hw
+            ty_lo, ty_hi = min(t.y1, t.y2) - hw, max(t.y1, t.y2) + hw
+            for i, p in enumerate(pads):
+                if p.layer_id != 12 and p.layer_id != t.layer_id:
+                    continue
+                rx1, ry1 = p.x - p.width / 2.0, p.y - p.height / 2.0
+                rx2, ry2 = p.x + p.width / 2.0, p.y + p.height / 2.0
+                if tx_hi < rx1 or tx_lo > rx2 or ty_hi < ry1 or ty_lo > ry2:
+                    continue
+                if (
+                    _rect_point_gap(rx1, ry1, rx2, ry2, t.x1, t.y1) <= hw
+                    or _rect_point_gap(rx1, ry1, rx2, ry2, t.x2, t.y2) <= hw
+                    or _seg_point_dist(t.x1, t.y1, t.x2, t.y2, p.x, p.y) <= max(p.width, p.height) / 2.0 + hw
+                ):
+                    _union(i, tnode)
+            for vi, (vx, vy, vr) in enumerate(vlist):
+                if tx_hi < vx - vr or tx_lo > vx + vr or ty_hi < vy - vr or ty_lo > vy + vr:
+                    continue
+                if _seg_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) <= vr + hw:
+                    _union(via_off + vi, tnode)
+
+        for vi, (vx, vy, vr) in enumerate(vlist):
+            vnode = via_off + vi
+            for i, p in enumerate(pads):
+                if _rect_point_gap(
+                    p.x - p.width / 2.0,
+                    p.y - p.height / 2.0,
+                    p.x + p.width / 2.0,
+                    p.y + p.height / 2.0,
+                    vx,
+                    vy,
+                ) <= vr + 3.0:
+                    _union(i, vnode)
+
+        # 4. Track <-> Track same-layer endpoint / T-junction connectivity (grid-accelerated)
+        if n_trks > 1:
+            cell_sz = 20.0
+            by_layer_cell: dict[tuple[int, int, int], list[int]] = {}
+            for ti, t in enumerate(tlist):
+                for px_e, py_e in ((t.x1, t.y1), (t.x2, t.y2)):
+                    cx_g = int(math.floor(px_e / cell_sz))
+                    cy_g = int(math.floor(py_e / cell_sz))
+                    for dx_g in (-1, 0, 1):
+                        for dy_g in (-1, 0, 1):
+                            for tj in by_layer_cell.get((t.layer_id, cx_g + dx_g, cy_g + dy_g), ()):
+                                if _find(trk_off + ti) == _find(trk_off + tj):
+                                    continue
+                                ot = tlist[tj]
+                                tol = (t.width + ot.width) / 2.0 + 2.0
+                                if _seg_point_dist(ot.x1, ot.y1, ot.x2, ot.y2, px_e, py_e) <= tol:
+                                    _union(trk_off + ti, trk_off + tj)
+                    by_layer_cell.setdefault((t.layer_id, cx_g, cy_g), []).append(ti)
+            # Also check mid-segment T-taps when net still has >1 pad islands
+            if len({_find(i) for i in range(n_pads)}) > 1 and n_trks <= 400:
+                for ti in range(n_trks):
+                    ta = tlist[ti]
+                    for tj in range(ti + 1, n_trks):
+                        tb = tlist[tj]
+                        if ta.layer_id != tb.layer_id or _find(trk_off + ti) == _find(trk_off + tj):
+                            continue
+                        tol = (ta.width + tb.width) / 2.0 + 2.0
+                        if (
+                            _seg_point_dist(ta.x1, ta.y1, ta.x2, ta.y2, tb.x1, tb.y1) <= tol
+                            or _seg_point_dist(ta.x1, ta.y1, ta.x2, ta.y2, tb.x2, tb.y2) <= tol
+                            or _seg_point_dist(tb.x1, tb.y1, tb.x2, tb.y2, ta.x1, ta.y1) <= tol
+                            or _seg_point_dist(tb.x1, tb.y1, tb.x2, tb.y2, ta.x2, ta.y2) <= tol
+                        ):
+                            _union(trk_off + ti, trk_off + tj)
+
+        islands = {_find(i) for i in range(n_pads)}
+        if len(islands) > 1:
+            unrouted_nets.append(net)
+            unrouted_details.append(
+                {
+                    "net": net,
+                    "pad_count": len(pads),
+                    "islands": len(islands),
+                    "tracks": n_trks,
+                    "pours": n_pours,
+                    "x": round(pads[0].x, 1),
+                    "y": round(pads[0].y, 1),
+                }
+            )
+
+    return {
+        "multi_pad_nets": multi_pad_nets,
+        "routed_nets": multi_pad_nets - len(unrouted_nets),
+        "unrouted_net_count": len(unrouted_nets),
+        "unrouted_nets": unrouted_nets,
+        "zero_track_nets": zero_track_nets,
+        "details": unrouted_details,
+    }
+
+
 def audit_pcb_geometry(
     pcb: ParsedPcb,
     *,
@@ -497,6 +716,25 @@ def audit_pcb_geometry(
                     "Widen 24V / 3.8V 2A+ power trunks to >= 24..40 mil (or pour dedicated copper polygon).",
                 )
 
+    # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
+    unrouted_info = compute_unrouted_nets(pcb)
+    # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
+    routed_board_signal = len(pcb.tracks) > 20 or len(pcb.pours) > 0
+    if routed_board_signal and unrouted_info["unrouted_net_count"] > 0:
+        for udet in unrouted_info["details"][:15]:
+            add_finding(
+                "P0_UNROUTED_NET",
+                "error",
+                udet["net"],
+                float(udet["x"]),
+                float(udet["y"]),
+                (
+                    f"Net '{udet['net']}' ({udet['pad_count']} pads) has {udet['islands']} disconnected copper island(s) "
+                    f"(tracks={udet['tracks']}, pours={udet['pours']}) — real unrouted airwire!"
+                ),
+                "Run `agent-eda pcb-route --engine hybrid` (or fix congested placement) until unrouted_nets == 0.",
+            )
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -510,6 +748,10 @@ def audit_pcb_geometry(
             "copper_layers": sorted(copper_layers),
             "components": len(pcb.components),
             "nets": len(pcb.nets),
+            "multi_pad_nets": unrouted_info["multi_pad_nets"],
+            "unrouted_nets": unrouted_info["unrouted_net_count"],
+            "unrouted_net_names": unrouted_info["unrouted_nets"][:50],
+            "zero_track_nets": unrouted_info["zero_track_nets"][:50],
             "tracks": len(pcb.tracks),
             "vias": len(pcb.vias),
             "pours": len(pcb.pours),

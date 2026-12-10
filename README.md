@@ -11,7 +11,7 @@
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.9.0` · 50 CLI / 53 MCP）：经 5 家大模型厂商 2026 旗舰档实机压测与多板实证（`DeepSeek deepseek-v4-pro`、`Qwen qwen4-max`、`GLM glm-5.4`、`MiniMax minimax-m4` 全部拿满 `evals/tasks.json` **`6/6 PASS`**，`Kimi kimi-k3.1-pro` 达 **`5/6`** 且摘要指标 100% 命中；同时涵盖内嵌封装散热孔 `footprint_vias` 防撞去重、多页原理图 PNG-ZIP 自动解包、`board-plan` 规则穿透与 `OpenAI SSE` 流式闭环），在线展台（[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)）主台展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 `4` 层量产工业板，原生双轮 `pcb-drc = 0`）与交互检验台、多模型兼容实测账本及光绘/BOM/CPL 制板下载包；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v2.0.0` · 50 CLI / 53 MCP）：全面引入「原厂芯片手册级原理图引擎（`sch_topology_layout.py`）」与「五岛四边模块化 PCB 布局引擎」——`>=48` 脚芯片自动多子块（`.1/.2/.P`）横排拆解、横向串联 + 竖向分流/共享梳状电源地母线 + `87%+` 组内正交直连导线 + 黄金比例横版标准图幅 + `0 ERC / 100-100 lint`；PCB 侧采用非对称封装零出板边界约束、四角 M3 + 四边贴边接口对接与低压/高压 5 岛 6 区隔离，强制求解 `proximity`/`VCAP`/`VDDCR` 去耦紧贴，并新增 `P0_UNROUTED_NET` 杜绝零走线假绿灯；内置 `112/112` 颗立创 `SYS_LIB` 实机核验器件库（含 `ESP32-S3 QFN-56` 裸片真脚校验）。经 5 家大模型厂商 2026 旗舰档实机压测与 402 器件四层工业控制板端到端实证，在线展台（[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)）主台展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 `4` 层量产工业板，原生双轮 `pcb-drc = 0`）；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线。**
 
 - **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 16 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`），原生嘉立创专业版 CLI（`lceda-pro`）**仅用于** `SYS_LIB` 器件引脚内省、原件同步、高清截图、`sch-drc`/`pcb-drc` 与 Gerber 导出，绝不调用客户端自动布局/自动布线。
@@ -47,8 +47,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | **总入口与路线图** | `cli.py`（50 命令）、`mcp_server.py`（53 工具含 `eda_get_roadmap`、`eda_client_project`、`eda_client_open`、`eda_generate_showcase`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装、工作区建档发布、静态展台生成与阶段导航 |
 | **Phase 0 · 查脚与叠层** | `env_paths.py`、`spec_gate.py`、`parts_catalog.py`、`eda_client_bridge.py`、`si_pi_engine.py` | 五表冻结、真引脚/自动补水（**禁用 client 自动布线**）、17 套叠层阻抗 |
-| **Phase 1 · 先画原理图** | `sch_builder.py`、`sch_engine.py`、`blocks.py`、`mcu_pinmux_validator.py`、`audit.py`、`physics_solver.py`、`spice_gen.py`、`live_sch_sdk.py`、`lib_builder.py` | 结构化多页画图、零漂移 ECO、24 积木、PinMux 自愈、$g_{m,\text{crit}}$/LDO 物理检查 |
-| **Phase 2 · 规则 Layout** | `board_plan.py`、`pin_swap.py`、`workflow_compiler.py`、`pcb_placer.py` | 宏分区、四边换脚、`Buck`/`INA226`/水平继电器宏、晶振夹心、同构克隆、四层禁布与铣槽 |
+| **Phase 1 · 先画原理图** | `sch_builder.py`、`sch_topology_layout.py`、`sch_engine.py`、`blocks.py`、`mcu_pinmux_validator.py`、`audit.py`、`physics_solver.py`、`spice_gen.py`、`live_sch_sdk.py`、`lib_builder.py` | 原厂手册级横版多子块直连画图、零漂移 ECO、24 积木（112 颗 `SYS_LIB` 实核）、封装感知 PinMux 自愈、$g_{m,\text{crit}}$/LDO 物理检查 |
+| **Phase 2 · 规则 Layout** | `board_plan.py`、`pin_swap.py`、`workflow_compiler.py`、`pcb_placer.py` | 五岛六区四边对接宏布局、非对称封装零出板钳位、`proximity`/`VCAP` 强制紧贴、`Buck`/`INA226`/继电器宏、晶振夹心、同构克隆、板内裁剪四层禁布与铣槽 |
 | **Phase 3 · 规则布线** | `pcb_router.py`、`specctra_dsn.py` | 前置腹底扇出、PAVA 逃逸、早停 PathFinder、`7.5 mil` 救援、`135°` 差分等长、`Freerouting` |
 | **Phase 4 · 摆放丝印** | `pcb_placer.py`（`solve_pcb_silkscreen`）、`signoff_engine.py`（`audit_silkscreen_quality`） | 避过孔/避本体/防骑邻头丝印编排与 `Gate S4.7` 审计 |
 | **Phase 5 · 终调/铺铜/签核** | `auto_layout.py`、`review_runner.py`、`pcb_audit.py`、`signoff_engine.py`、`tapeout_signoff.py`、`native_board.py`、`lens.py`、`ibom.py`、`diff_engine.py`、`handoff.py` | `review`/显微切片微调 Layout、四层 `POUR` 缝合地孔、原生 `pcb-drc`、`S2.5`+四源光绘与 C11 固件交接 |

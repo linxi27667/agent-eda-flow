@@ -239,7 +239,8 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         elif u_des.startswith("U"):
             ics[des] = {"mpn": mpn or val_s, "pins": pins_clean}
         elif u_des.startswith(("CN", "J", "USB", "RJ", "SIM")) and not u_des.startswith("JP"):
-            connectors[des] = {"mpn": mpn or val_s, "pins": pins_clean}
+            fp_cn = str(props.get("FootprintName") or "").strip()
+            connectors[des] = {"mpn": mpn or val_s, "value": val_s, "footprint": fp_cn, "pins": pins_clean}
 
     findings: list[dict[str, str]] = []
     regulators_solved: list[dict[str, Any]] = []
@@ -543,7 +544,29 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                         ),
                     }
                 )
-            if freq_hz and freq_hz >= 20.0e6 and gm_5x_mav is not None and gm_5x_mav > 8.5:
+            # Datasheet-backed MCU/IC family oscillator transconductance limit (mA/V)
+            gm_limit_mav = 8.5
+            gm_host_label = "IC"
+            for snet in sig_nets:
+                for p_des, _pno, _pname in net_to_parts.get(snet, []):
+                    if p_des in ics:
+                        host_mpn = ics[p_des].get("mpn", "").upper()
+                        if "ESP32" in host_mpn:
+                            gm_limit_mav = max(gm_limit_mav, 20.0)
+                            gm_host_label = "ESP32"
+                        elif "STM32H7" in host_mpn:
+                            gm_limit_mav = max(gm_limit_mav, 20.0)
+                            gm_host_label = "STM32H7"
+                        elif "STM32F4" in host_mpn:
+                            gm_limit_mav = max(gm_limit_mav, 15.0)
+                            gm_host_label = "STM32F4"
+                        elif "PN532" in host_mpn:
+                            gm_limit_mav = max(gm_limit_mav, 15.0)
+                            gm_host_label = "PN532"
+                        elif "LAN8720" in host_mpn or "RTL8201" in host_mpn:
+                            gm_limit_mav = max(gm_limit_mav, 15.0)
+                            gm_host_label = "PHY"
+            if freq_hz and freq_hz >= 20.0e6 and gm_5x_mav is not None and gm_5x_mav > gm_limit_mav:
                 status = "warning"
                 findings.append(
                     {
@@ -552,7 +575,7 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
                         "item": x_des,
                         "msg": (
                             f"High-freq crystal '{x_des}' ({freq_hz / 1e6:.2f}MHz) with {c1_d}={c1_v:.0f}pF/{c2_d}={c2_v:.0f}pF "
-                            f"(CL_eff={cl_eff:.1f}pF) demands 5x startup transconductance {gm_5x_mav:.2f}mA/V (>8.5mA/V safe IC limit); "
+                            f"(CL_eff={cl_eff:.1f}pF) demands 5x startup transconductance {gm_5x_mav:.2f}mA/V (>{gm_limit_mav:.1f}mA/V safe {gm_host_label} limit); "
                             "switch to CL=12pF crystal (e.g. C113669) + 2x18pF C0G (C1647) for >=2.2x cold/hot startup margin!"
                         ),
                     }
@@ -642,8 +665,14 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         if has_rly and not has_silicon:
             protected_1hop.add(net_name)
 
+    bat_holder_re = re.compile(r"(?:^BAT[-_]|BATTERY|CR1220|CR2032|CR2025|COIN[-_]?CELL|RTC[-_]?BAT)", re.IGNORECASE)
     connector_audit: list[dict[str, Any]] = []
     for cn_des, cn_info in sorted(connectors.items()):
+        fp_cn = str(cn_info.get("footprint") or "")
+        mpn_cn = str(cn_info.get("mpn") or "")
+        val_cn = str(cn_info.get("value") or "")
+        if bat_holder_re.search(fp_cn) or bat_holder_re.search(mpn_cn) or bat_holder_re.search(val_cn):
+            continue
         non_gnd_pins = [(pno, pn, net) for pno, pn, net in cn_info["pins"] if net.upper() not in GND_NETS]
         if not non_gnd_pins:
             continue

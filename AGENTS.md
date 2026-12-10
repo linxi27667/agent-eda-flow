@@ -14,14 +14,17 @@
    - Run `uv run agent-eda roadmap` (or call MCP `eda_get_roadmap`) at session start to inspect your exact phase plan and rule mode.
 3. **Clean-Room Hygiene**  
    - Never commit `.epro2` binaries, temporary `.easyeda/` caches, API keys/credentials, or private employer board files.
-4. **Artifact Provenance & Cross-Version Hygiene (`v1.6.0`)**  
+4. **Artifact Provenance & Cross-Version Hygiene (`v2.0.0`)**  
    - **任何跨版本对照或评测实验，必须用当前版本从干净目录重新运行 `sch-build` 生成全部产物，严禁复用历史产物目录。**
    - `sch-build` / `sch-patch` 自动在工程目录写入 `agent_build_manifest.json` 与 `.eprj3` 内嵌 `config.agent_eda_flow`（记录 `tool_version`、`built_at` 与规范 `spec_sha256`）；`workflow-check` / `auto-layout` / `pcb-route` / `tapeout-signoff` 消费产物时自动校验新鲜度，**`tapeout-signoff` 默认开启严格新鲜度拦截（`strict_freshness=True`，旧版本或 Spec 漂移直接拒判 `FAIL`，仅显式加 `--allow-stale` 放行）**。
-   - `tapeout-signoff` 默认执行**全栈真签核**（4-source/3D Copper LVS + 双轮磁盘重载 + `eprj3` `validate/erc/lint/drc/netcheck` + PCB 10 门禁），彻底杜绝 ERC/LINT 报错仍给 `PASS` 的假绿灯（仅显式加 `--lvs-only` 时跳过前端门禁）。
+   - `tapeout-signoff` 默认执行**全栈真签核**（4-source/3D Copper LVS + 双轮磁盘重载 + `eprj3` `validate/erc/lint/drc/netcheck` + PCB 10 门禁 + `P0_UNROUTED_NET` 真连通性硬门禁），彻底杜绝 ERC/LINT 报错或未布通飞线仍给 `PASS` 的假绿灯（仅显式加 `--lvs-only` 时跳过前端门禁）。
+5. **Datasheet-First Golden Schematic Standard & 5-Island 4-Edge Modular PCB Standard (`v2.0.0`)**  
+   - **原厂芯片手册驱动原理图标准**：所有核心电路必须严格参照原厂芯片数据手册典型应用电路设计（先用 `lcsc-pins` 核验真实 `SYS_LIB` 引脚与焊盘，严禁捏造假引脚）。`sch-build` 通过 `sch_topology_layout.py` 自动输出**横向标准图框（`A3`/`A2`/`A1` + 标题栏）**、清晰 Bento 功能框、**`>= 48` 脚芯片自动 Multi-Unit 拆分（`.1` 核心外设 / `.2` 扩展 IO / `.P` 电源地域）**、串联器件左→右水平直连、退耦/TVS/分压/上拉器件垂直摆放（电源朝上、GND 朝下 + 共享电源/地梳状母线）、模块内真实正交点对点连线（`lint=100/100`，跨模块/跨页才用 NetPort）与右侧按图幅比例缩放的 `#D60000` 红字 `【PCB布局布线建议】` 面板。
+   - **5 岛 4 边模块化工业 PCB 标准**：`pcb-place` 自动执行**4 边非对称外廓精准靠边泊位**（东侧 220VAC 高压端子 + 水平对齐继电器 + 外侧贴板框防撞 1.6mm 铣槽；西侧 24V 电源/USB/RJ45/总线/调试口；南侧成排 DI/DO 端子；北侧 RF/SMA/辅助口；四角 M3 安装孔；0 越界悬挑）、**5 大均衡功能岛**（左上电源浪涌岛、中央主控+晶振+存储核心岛、左下光耦 DI/总线岛、右上无线/RF/以太网岛、右下 LV PMOS 输出岛与东侧 220VAC 继电器隔离区），并硬约束 `VCAP`/`VDDCR`/`proximity` 关键退耦电容紧贴焊盘 + 显式汇报 `violated_proximity`。
 
 ---
 
-## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v1.8.0` · 50 CLI / 53 MCP)
+## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v2.0.0` · 50 CLI / 53 MCP)
 
 Always check project progress FIRST (`uv run agent-eda workflow-check --path <PROJ>` or `eda_get_roadmap(project_path=...)`) so existing schematics or partially completed PCBs skip redundant work instead of rebuilding from zero.
 
@@ -50,7 +53,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **CLI & MCP Entry** | `cli.py` (`49` cmds), `mcp_server.py` (`52` tools), `mcp_installer.py` | `tests/test_agent_eda_flow.py` |
 | **Phase 0 · Prep & Catalog** | `workflow_compiler.py` (`roadmap`), `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` | `tests/test_v110_agent_native_workflow.py` |
-| **Phase 1 · Schematic** | `sch_builder.py`, `sch_engine.py`, `blocks.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `live_sch_sdk.py`, `lib_builder.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
+| **Phase 1 · Schematic** | `sch_builder.py`, `sch_topology_layout.py`, `sch_engine.py`, `blocks.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `live_sch_sdk.py`, `lib_builder.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v200_datasheet_sch_and_modular_pcb.py` |
 | **Phase 2 · Rule Layout** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `workflow_compiler.py` | `tests/test_board_plan.py`, `tests/test_pin_swap.py`, `tests/test_v090_workflow_compiler.py` |
 | **Phase 3 · Rule Routing** | `pcb_router.py`, `specctra_dsn.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
 | **Phase 4 · Silkscreen** | `pcb_placer.py` (`solve_pcb_silkscreen`), `signoff_engine.py` (`audit_silkscreen_quality`) | `tests/test_silkscreen_v3.py` |

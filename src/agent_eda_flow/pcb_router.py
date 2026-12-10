@@ -19,12 +19,13 @@ from __future__ import annotations
 import heapq
 import math
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from .board_plan import BoardPlan
 from .eprj3_parser import ParsedPcb, PcbPad, load_project_docs, parse_pcb_from_docs
-from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, is_hv_net_name
+from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, compute_unrouted_nets, is_hv_net_name
 from .pcb_placer import discover_crystal_clusters, synthesize_an2867_crystal_tracks
 from .pcb_writer import PcbPatch, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
 from .si_pi_engine import build_stackup_design_profile
@@ -2582,11 +2583,17 @@ def run_pcb_route_file(
                 return {**fr_try, "engine": "hybrid_freerouting_plus_4layer_fanout"}
 
     if engine == "freerouting":
-        tmp_dsn = (out_path.parent if out_path else project_path.parent) / f"{pcb.title}_route.dsn"
-        tmp_ses = (out_path.parent if out_path else project_path.parent) / f"{pcb.title}_route.ses"
-        try:
+        fr_timeout = max(300, min(900, len(pcb.components) * 2 + 120))
+        with tempfile.TemporaryDirectory(prefix="agent_eda_freerouting_") as tmp_dir:
+            tmp_dsn = Path(tmp_dir) / f"{pcb.title}_route.dsn"
+            tmp_ses = Path(tmp_dir) / f"{pcb.title}_route.ses"
             export_pcb_to_dsn(pcb, tmp_dsn, skip_plane_nets_on_4layer=is_4layer)
-            fr_res = run_freerouting_headless(tmp_dsn, tmp_ses, freerouting_jar=freerouting_jar)
+            fr_res = run_freerouting_headless(
+                tmp_dsn,
+                tmp_ses,
+                freerouting_jar=freerouting_jar,
+                timeout_s=fr_timeout,
+            )
             if not fr_res["ok"]:
                 return {"ok": False, "engine": "freerouting", "details": fr_res}
             imp = import_ses_to_project(project_path, tmp_ses, out_path=out_path)
@@ -2606,11 +2613,18 @@ def run_pcb_route_file(
                         "min_annular_ring_mil": fab.min_annular_ring_mil,
                     }
                 }
-            record_build_provenance(Path(imp.get("written_path") or (out_path or project_path)), stage="pcb-route", extra=fab_extra)
-            return {"ok": True, "engine": "freerouting", **imp}
-        finally:
-            tmp_dsn.unlink(missing_ok=True)
-            tmp_ses.unlink(missing_ok=True)
+            written_fr = Path(imp.get("written_path") or (out_path or project_path))
+            record_build_provenance(written_fr, stage="pcb-route", extra=fab_extra)
+            post_pcb = parse_pcb_from_docs(load_project_docs(written_fr), pcb_title=pcb.title)
+            unr_check = compute_unrouted_nets(post_pcb)
+            return {
+                "ok": unr_check["unrouted_net_count"] == 0,
+                "engine": "freerouting",
+                "unrouted_net_count": unr_check["unrouted_net_count"],
+                "unrouted_nets": unr_check["unrouted_nets"],
+                "zero_track_nets": unr_check["zero_track_nets"],
+                **imp,
+            }
 
     # v1.2.0 Industrial 4-Layer Order: Fan out plane power/GND pads FIRST on empty copper (100% connection,
     # LQFP inward-belly fanout keeps outer perimeter open), then route signals cleanly around those fanouts!
@@ -2739,9 +2753,13 @@ def run_pcb_route_file(
         }
     record_build_provenance(written, stage="pcb-route", extra=fab_extra)
 
+    # Re-read written PCB from disk and compute true physical unrouted nets (zero fake green lights!)
+    post_pcb = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
+    unr_check = compute_unrouted_nets(post_pcb)
+
     used_engine = r_res["engine"]
     out_payload: dict[str, Any] = {
-        "ok": r_res["ok"],
+        "ok": bool(r_res["ok"]) and unr_check["unrouted_net_count"] == 0,
         "engine": used_engine,
         "stackup": r_res["stackup"],
         "written_path": str(written),
@@ -2753,6 +2771,9 @@ def run_pcb_route_file(
         "fine_pitch_escapes_used": r_res.get("fine_pitch_escapes_used", 0),
         "fine_grid_rescued": r_res.get("fine_grid_rescued", 0),
         "unrouted": r_res["unrouted"],
+        "unrouted_net_count": unr_check["unrouted_net_count"],
+        "unrouted_nets": unr_check["unrouted_nets"],
+        "zero_track_nets": unr_check["zero_track_nets"],
         "tracks_written": len(all_tracks),
         "vias_written": len(all_vias),
         "companion_gnd_vias_added": r_res["companion_gnd_vias_added"],

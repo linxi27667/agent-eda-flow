@@ -1,4 +1,4 @@
-# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v1.8.0` · 50 CLI / 53 MCP Agent Path & Coding Map）
+# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v2.0.0` · 50 CLI / 53 MCP Agent Path & Coding Map）
 
 > **致所有接入本项目的 AI Agent（无论是否挂载外部知识库）与开发者：**  
 > 1. **⛔ 严禁使用嘉立创 EDA 自带的自动布局与自动布线**（代码层已彻底禁用 `pcb_Document.autoRouting` 与 `--engine client`；桌面客户端仅用于真器件 `SYS_LIB` 引脚内省、`sch-drc`/`pcb-drc`、截图与制造文件导出）。  
@@ -98,9 +98,10 @@ agent-eda-flow/
     │   ├── eda_client_bridge.py     # SYS_LIB 引脚内省、原生 DRC/重建铺铜/截图/导出、工作区建档发布（client-project）与安全开窗（client-open）（禁用自动布线）
     │   └── si_pi_engine.py          # 17 套嘉立创叠层 50/90/100Ω 阻抗反演 + IPC-2152 载流/压降
     │
-    ├── [Phase 1 · 原理图建图/增量改版/物理与 PinMux 校验]
-    │   ├── sch_builder.py           # 结构化多页拓扑构建与零 PCB 漂移增量 ECO（sch-build / sch-patch）
-    │   ├── sch_engine.py            # 6 门禁画布审计、图外 #D60000 布局面板、A2/A1 四色标注与文档导出
+    ├── [Phase 1 · 原厂手册级原理图建图/多单元拆分/正交直连/增量改版/物理与 PinMux 校验]
+    │   ├── sch_builder.py           # 结构化多页原理图构建与零 PCB 漂移增量 ECO（sch-build / sch-patch，分层 structural/electrical/pinmux_ok）
+    │   ├── sch_topology_layout.py   # v2.0.0 原厂手册级原理图引擎：>=48 脚自动 Multi-Unit 拆分、垂直退耦/梳状母线、横向 A3/A2/A1 布局与无碰撞正交直连
+    │   ├── sch_engine.py            # 6 门禁画布审计、按图幅自适应缩放的图外 #D60000 布局面板、A2/A1 四色标注与文档导出
     │   ├── blocks.py                # 24 套已核验工业/物联网 EMC 积木库实例化
     │   ├── mcu_pinmux_validator.py  # STM32/ESP32 外设、封装引脚边界与 PinMux/AF 合法性门禁
     │   ├── audit.py                 # 网表电气/单端悬空/浪涌耐压倒推/LCSC 合规审查

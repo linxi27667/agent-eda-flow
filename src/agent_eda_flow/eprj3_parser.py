@@ -332,9 +332,21 @@ def _build_symbol_pins(docs: list[RawDoc]) -> dict[str, dict[str, dict[str, Any]
                     "y": float(raw_y or 0.0),
                     "rotation": float(pbody.get("rotation") or 0.0),
                     "length": float(pbody.get("length") or 0.0),
+                    "partId": str(pbody.get("partId") or ""),
                 }
         sym_map[d.uuid] = by_num
     return sym_map
+
+
+def _filter_symbol_pins_for_part(
+    sp_map: dict[str, dict[str, Any]],
+    comp_part_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Filter multi-unit symbol pins to ONLY those belonging to this `COMPONENT`'s `partId` (`v2.0.0`)."""
+    if not comp_part_id or not sp_map:
+        return sp_map
+    matched = {k: v for k, v in sp_map.items() if v.get("partId") == comp_part_id}
+    return matched if matched else sp_map
 
 
 def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
@@ -847,7 +859,7 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
             fp_uuid = ca.get("Footprint", "")
             dm = dev_lookup.get(dev_uuid, {})
             fp_title = fp_lookup.get(fp_uuid, {}).get("title", "") or dm.get("Footprint", "")
-            sp_map = sym_pins.get(sym_uuid, {})
+            sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), str(cbody.get("partId") or ""))
 
             rad = math.radians(rot)
             cos_a, sin_a = math.cos(rad), math.sin(rad)

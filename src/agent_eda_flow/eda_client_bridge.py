@@ -166,7 +166,10 @@ def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> di
     xs: list[float] = []
     ys: list[float] = []
     for pd in raw_pads:
-        pnum = pd.get("number") if pd.get("number") is not None else pd.get("num")
+        pnum = next(
+            (pd.get(k) for k in ("padNumber", "number", "num") if pd.get(k) is not None),
+            None,
+        )
         if pnum is None:
             continue
         px = round(float(pd.get("x", 0.0)), 3)

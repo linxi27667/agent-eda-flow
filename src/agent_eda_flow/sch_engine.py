@@ -31,6 +31,7 @@ from .eprj3_parser import (
     _build_device_lookup,
     _build_footprint_lookup,
     _build_symbol_pins,
+    _filter_symbol_pins_for_part,
     extract_enet_from_project,
     load_project_docs,
 )
@@ -397,7 +398,7 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                     )
                 )
             else:
-                sp_map = sym_pins.get(sym_uuid, {})
+                sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), str(cbody.get("partId") or ""))
                 rad = math.radians(rot)
                 cos_a, sin_a = math.cos(rad), math.sin(rad)
                 pts_x = [cx - 15.0, cx + 15.0]
@@ -1101,9 +1102,19 @@ def synthesize_offsheet_layout_panels(
         items = _derive_sheet_layout_guidance_items(sh)
         x0 = sh.width + 60.0
         y_top = sh.height - 15.0
-        panel_w = 540.0
+        panel_w = float(_snap5(max(540.0, min(920.0, sh.width * 0.28))))
+        body_sz = round(max(9.5, min(14.5, sh.height / 145.0)), 1)
+        line_step = round(body_sz * 1.95, 1)
         title = f"{OFFSHEET_TAG} · {sh.title}]"
-        rect, texts, _y_bot = build_offsheet_layout_card_primitives(x0, y_top, panel_w, title, items)
+        rect, texts, _y_bot = build_offsheet_layout_card_primitives(
+            x0,
+            y_top,
+            panel_w,
+            title,
+            items,
+            body_sz=body_sz,
+            line_step=line_step,
+        )
         patches[sh.uuid] = {
             "frame_comp_id": sh.frame_comp_id,
             "clear_offsheet_from_x": sh.width + 20.0,

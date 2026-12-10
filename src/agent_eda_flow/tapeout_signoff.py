@@ -38,6 +38,7 @@ from .eprj3_parser import (
     _build_device_lookup,
     _build_footprint_lookup,
     _build_symbol_pins,
+    _filter_symbol_pins_for_part,
     extract_enet_from_project,
     load_project_docs,
     parse_pcb_from_docs,
@@ -195,7 +196,7 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
             if not sym_uuid:
                 sym_uuid = dm.get("Symbol", "")
             fp_title = fp_lookup.get(fp_uuid, {}).get("title", "") or dm.get("Footprint", "")
-            sp_map = sym_pins.get(sym_uuid, {})
+            sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), str(cbody.get("partId") or ""))
 
             rad = math.radians(rot)
             cos_a, sin_a = math.cos(rad), math.sin(rad)
@@ -892,14 +893,18 @@ def verify_tapeout_package(
     unmeasured_gates: list[str] = []
 
     def add(code: str, severity: str, item: str, x_mm: float, y_mm: float, msg: str) -> None:
+        rx = round(x_mm, 3)
+        ry = round(y_mm, 3)
         findings.append(
             {
                 "code": code,
                 "severity": severity,
                 "item": item,
-                "x_mm": round(x_mm, 3),
-                "y_mm": round(y_mm, 3),
+                "ref": item,
+                "x_mm": rx,
+                "y_mm": ry,
                 "msg": msg,
+                "message": msg,
             }
         )
 

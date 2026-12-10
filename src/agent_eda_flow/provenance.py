@@ -332,6 +332,11 @@ def format_signoff_summary_markdown(report: dict[str, Any]) -> str:
         lines.append("- None.")
     else:
         for f in findings[:40]:
-            lines.append(f"- **[{f.get('severity', '').upper()}] `{f.get('code')}`** (`{f.get('ref')}`): {f.get('message')}")
+            ref_lbl = f.get("ref") or f.get("item") or "N/A"
+            msg_txt = f.get("message") or f.get("msg") or ""
+            x_mm = f.get("x_mm")
+            y_mm = f.get("y_mm")
+            coord_s = f" @ ({x_mm}, {y_mm}) mm" if (x_mm is not None and y_mm is not None) else ""
+            lines.append(f"- **[{f.get('severity', '').upper()}] `{f.get('code')}`** (`{ref_lbl}`{coord_s}): {msg_txt}")
     lines.append("")
     return "\n".join(lines)

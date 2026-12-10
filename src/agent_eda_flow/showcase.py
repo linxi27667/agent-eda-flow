@@ -1,4 +1,4 @@
-"""Static GitHub Pages Hardware Monograph & Interactive PCB Showcase Generator (`v1.8.0`).
+"""Static GitHub Pages Hardware Monograph & Interactive PCB Showcase Generator (`v2.0.0`).
 
 Generates a completely self-contained, offline-ready static showcase site (`index.html`,
 `.nojekyll`, `showcase_manifest.json`, and `assets/*`) from any `.eprj3`/`.epro2` project

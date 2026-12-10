@@ -40,6 +40,11 @@ from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .physics_solver import solve_schematic_physics
 from .sch_engine import audit_schematic_canvas, synthesize_offsheet_layout_panels
+from .sch_topology_layout import (
+    auto_split_multi_unit_parts,
+    plan_landscape_bento_placements,
+    route_datasheet_schematic_wires,
+)
 
 SPEC_FILENAME = "agent_sch_spec.json"
 
@@ -269,7 +274,11 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
             b_part_ids.append(refdes)
             part_pins = {str(k): str(v) for k, v in (pt.get("pins") or {}).items()}
             overridden_pnums: set[str] = set()
-            for ov_key in (str(p_idx), str(pt["mpn"]), str(pt.get("lcsc") or ""), refdes):
+            v_alias_keys: list[str] = []
+            v_hit_ov = find_verified_device_pinout(str(pt.get("lcsc") or pt["mpn"]), include_hydrated=False)
+            if v_hit_ov:
+                v_alias_keys = [str(a) for a in (v_hit_ov.get("aliases") or [])]
+            for ov_key in (str(p_idx), str(pt["mpn"]), str(pt.get("lcsc") or ""), refdes, *v_alias_keys):
                 if ov_key and ov_key in pin_overrides and isinstance(pin_overrides[ov_key], dict):
                     for pk, pv in pin_overrides[ov_key].items():
                         part_pins[str(pk)] = str(pv) if pv else "NC"
@@ -609,7 +618,6 @@ def build_schematic_from_spec(
     board_h = int(board_cfg.get("height_mil") or default_h)
     layers = int(board_cfg.get("layers") or 4)
 
-    part_by_id = {p["id"]: p for p in design_parts}
     pcb_place: dict[str, list[float]] = {}
     kept_pcb_count = 0
     existing_map = preserve_pcb_placements or {}
@@ -628,49 +636,35 @@ def build_schematic_from_spec(
             pcb_place[pid] = [float(px), float(min(board_h - 220, py)), 0.0]
             new_idx += 1
 
-    # Compute generous Bento Grid schematic placement per sheet (accounting for high-pin-count LQFP-100 symbols!)
-    blocks_per_sheet: dict[int, list[int]] = {}
-    for b_idx, blk in enumerate(norm_blocks):
-        blocks_per_sheet.setdefault(int(blk["sheet"]), []).append(b_idx)
+    orig_norm_blocks = copy.deepcopy(norm_blocks)
+    # v2.0.0 Datasheet-Grade Schematic Engine:
+    #   1) Auto-split >=48-pin ICs into clean functional Multi-Units (.1 Core/IO, .2 Ext/Clk, .P Power/GND);
+    #   2) Rotate shunt/pull-up/divider passives vertically (power UP, GND DOWN) and arrange decoupling combs,
+    #      crystal sandwiches & left-to-right signal spines on landscape A3/A2/A1 Bento shelves;
+    #   3) Route collision-free orthogonal point-to-point intra-block wires + shared rail buses.
+    auto_split_enabled = bool(spec.get("auto_multi_unit", True)) and not use_client_lib
+    if auto_split_enabled:
+        design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(design_parts, norm_blocks)
+    else:
+        design_parts_sch, sch_blocks, multi_unit_map = design_parts, norm_blocks, {}
 
-    sch_place: dict[str, list[float]] = {}
-    for _s_no, b_indices in sorted(blocks_per_sheet.items()):
-        cur_block_y = 340.0
-        pair_max_y = cur_block_y
-        for col_slot, b_idx in enumerate(b_indices):
-            blk = norm_blocks[b_idx]
-            bx_origin = 380.0 if (col_slot % 2 == 0) else 2580.0
-            if col_slot % 2 == 0:
-                pair_max_y = cur_block_y
-            by_origin = cur_block_y
-
-            p_ids = blk["parts"]
-            sub_cols = 2
-            row_y = by_origin
-            max_row_y = by_origin
-            for k_i, pid in enumerate(p_ids):
-                pt_obj = part_by_id[pid]
-                p_cnt = len(pt_obj.get("pins") or {})
-                part_h = max(230.0, (math.ceil(p_cnt / 2) + 2) * 34.0 + 150.0)
-                if k_i > 0 and k_i % sub_cols == 0:
-                    row_y = max_row_y + 120.0
-                px_s = round((bx_origin + (k_i % sub_cols) * 820.0) / 10.0) * 10.0
-                py_s = round((row_y + part_h / 2.0) / 10.0) * 10.0
-                sch_place[pid] = [px_s, py_s, 0]
-                max_row_y = max(max_row_y, row_y + part_h)
-
-            pair_max_y = max(pair_max_y, max_row_y)
-            if col_slot % 2 == 1 or col_slot == len(b_indices) - 1:
-                cur_block_y = pair_max_y + 300.0
+    unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
+    sch_place, layout_meta = plan_landscape_bento_placements(
+        design_parts_sch,
+        sch_blocks,
+        is_power_up_fn=_is_power_up_net,
+        is_gnd_down_fn=_is_gnd_down_net,
+    )
 
     draft_design: dict[str, Any] = {
         "name": board_name,
         "sheets": len(sheet_names),
         "sheetNames": sheet_names,
+        "frame": {"titleBlock": True, "standardPaper": True},
         "board": {"width": board_w, "height": board_h, "layers": layers},
         "powers": powers_dict,
-        "blocks": norm_blocks,
-        "parts": design_parts,
+        "blocks": sch_blocks,
+        "parts": design_parts_sch,
         "pcb": {"mode": "placed-only", "place": pcb_place},
         "sch": {"place": sch_place, "wires": [], "flags": [], "ports": []},
     }
@@ -685,56 +679,13 @@ def build_schematic_from_spec(
     if not geom_res["ok"] or not isinstance(geom_res["data"], dict):
         raise RuntimeError(f"eprj3 --geometry probe failed: {geom_res['stderr'] or geom_res['stdout']}")
 
-    wires: list[dict[str, Any]] = []
-    flags: list[dict[str, Any]] = []
-    ports: list[dict[str, Any]] = []
-    block_extents: dict[int, list[tuple[float, float]]] = {}
-    part_to_block_idx = {pid: b_idx for b_idx, blk in enumerate(norm_blocks) for pid in blk["parts"]}
-
-    for gpart in geom_res["data"].get("parts") or []:
-        ref = gpart["ref"]
-        s_no = int(gpart["sheet"])
-        cx, cy, _rot = gpart["place"]
-        b_idx = part_to_block_idx.get(ref, 0)
-        bb = gpart.get("bbox") or {"x1": -30, "y1": -30, "x2": 30, "y2": 30}
-        pts_acc = block_extents.setdefault(b_idx, [])
-        pts_acc.extend([(cx + bb["x1"] - 35, cy + bb["y1"] - 35), (cx + bb["x2"] + 75, cy + bb["y2"] + 35)])
-
-        for idx_pin, pin in enumerate(gpart.get("pins") or []):
-            net = pin.get("net")
-            if not net or str(net).upper() == "NC":
-                continue
-            px, py = float(pin["sheetAt"][0]), float(pin["sheetAt"][1])
-            side_sign = -1.0 if px < cx - 1.0 else (1.0 if px > cx + 1.0 else (-1.0 if idx_pin == 0 else 1.0))
-
-            if _is_gnd_down_net(net):
-                stub_x = px + side_sign * 25.0
-                flag_y = py - 5.0
-                wires.append({"net": net, "sheet": s_no, "label": False, "points": [[px, py], [stub_x, py], [stub_x, flag_y]]})
-                flags.append({"net": net, "sheet": s_no, "at": [stub_x, flag_y], "kind": "down"})
-                pts_acc.append((stub_x + side_sign * 25.0, flag_y - 28.0))
-            elif powers_dict.get(net) == "up":
-                stub_x = px + side_sign * 40.0
-                flag_y = py + 5.0
-                wires.append({"net": net, "sheet": s_no, "label": False, "points": [[px, py], [stub_x, py], [stub_x, flag_y]]})
-                flags.append({"net": net, "sheet": s_no, "at": [stub_x, flag_y], "kind": "up"})
-                pts_acc.append((stub_x + side_sign * 35.0, flag_y + 28.0))
-            else:
-                stub_x = px + side_sign * 55.0
-                wires.append({"net": net, "sheet": s_no, "label": False, "points": [[px, py], [stub_x, py]]})
-                ports.append({"net": net, "sheet": s_no, "at": [stub_x, py], "kind": "BI"})
-                pts_acc.append((stub_x + side_sign * 145.0, py))
-
-    frames: dict[str, list[float]] = {}
-    for b_idx, pts in block_extents.items():
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        frames[str(b_idx + 1)] = [
-            float(math.floor((min(xs) - 35.0) / 10.0) * 10),
-            float(math.floor((min(ys) - 30.0) / 10.0) * 10),
-            float(math.ceil((max(xs) + 35.0) / 10.0) * 10),
-            float(math.ceil((max(ys) + 65.0) / 10.0) * 10),
-        ]
+    wires, flags, ports, frames, wire_meta = route_datasheet_schematic_wires(
+        geom_res["data"].get("parts") or [],
+        sch_blocks,
+        powers_dict,
+        is_power_up_fn=_is_power_up_net,
+        is_gnd_down_fn=_is_gnd_down_net,
+    )
 
     draft_design["sch"] = {
         "place": sch_place,
@@ -774,7 +725,7 @@ def build_schematic_from_spec(
         for dp in design_parts
     }
     for gpart in geom_res["data"].get("parts") or []:
-        gref = str(gpart.get("ref") or "")
+        gref = unit_to_base.get(str(gpart.get("ref") or ""), str(gpart.get("ref") or ""))
         pmap = full_pins_by_id.setdefault(gref, {})
         for gpin in gpart.get("pins") or []:
             pnum = str(gpin.get("num") or "")
@@ -787,7 +738,7 @@ def build_schematic_from_spec(
         "use_client_lib": bool(use_client_lib),
         "board": {"width_mil": board_w, "height_mil": board_h, "layers": layers, "stackup": str(board_cfg.get("stackup") or "JLC04161H-7628")},
         "sheets": sheet_names,
-        "blocks": norm_blocks,
+        "blocks": orig_norm_blocks,
         "parts": [
             {
                 "id": p["id"],
@@ -845,14 +796,23 @@ def build_schematic_from_spec(
     lint_errors = int(lint_data.get("errors", 0)) if lint_data else 0
     lint_warnings = int(lint_data.get("warnings", 0)) if lint_data else 0
 
-    all_passed = bool(
-        eprj3_val["ok"]
-        and sch_canvas_audit["passed"]
-        and net_audit["passed"]
-        and physics_res["passed"]
-    )
+    structural_ok = bool(eprj3_val["ok"] and sch_canvas_audit["passed"])
+    pinmux_errors = [
+        e for e in (net_audit.get("errors") or [])
+        if str(e.get("gate") or "").startswith("G7_")
+    ]
+    non_pinmux_net_errors = [
+        e for e in (net_audit.get("errors") or [])
+        if not str(e.get("gate") or "").startswith("G7_")
+    ]
+    electrical_ok = bool(len(non_pinmux_net_errors) == 0 and physics_res["passed"])
+    pinmux_ok = bool(len(pinmux_errors) == 0)
+    all_passed = bool(structural_ok and electrical_ok and pinmux_ok)
     return {
         "ok": all_passed,
+        "structural_ok": structural_ok,
+        "electrical_ok": electrical_ok,
+        "pinmux_ok": pinmux_ok,
         "project_dir": str(board_dir),
         "spec_file": str(board_dir / SPEC_FILENAME),
         "board_name": board_name,
@@ -876,6 +836,11 @@ def build_schematic_from_spec(
         "hydrated_parts": hydrated_parts,
         "preserved_pcb_placements": kept_pcb_count,
         "offsheet_panels": panel_res["sheets_updated"],
+        "topology_metrics": {
+            **layout_meta,
+            **wire_meta,
+            "multi_unit_ics": multi_unit_map,
+        },
         "eprj3_validate_ok": eprj3_val["ok"],
         "eprj3_erc_ok": bool(eprj3_erc["ok"]),
         "eprj3_lint_ok": bool(eprj3_lint["ok"]),

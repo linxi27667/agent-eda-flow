@@ -172,9 +172,13 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
         }
     if "ESP32-S3" in u:
         has_octal_psram = "R8" in u or "R16" in u
+        is_module = any(tok in u or tok in fp for tok in ("WROOM", "WROVER", "MINI", "WIRELM", "MODULE"))
+        is_qfn56 = ("QFN" in fp and "56" in fp) or ("QFN56" in u) or (not is_module)
+        max_pins = 41 if is_module else (57 if is_qfn56 else 57)
         return {
             "family": "ESP32-S3",
-            "max_pins": 41,
+            "max_pins": max_pins,
+            "is_module": is_module,
             "legal_gpios": None,
             "has_eth": False,
             "has_qspi": False,
@@ -409,13 +413,18 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                 continue
             active_pins += 1
 
-            # 1. Physical pin number existence check
-            if str(pno).isdigit() and int(pno) > prof["max_pins"]:
+            # 1. Physical pin number existence check (respect actual verified/official pinout if present)
+            eff_max_pins = prof["max_pins"]
+            if official_pin_by_num:
+                num_keys = [int(k) for k in official_pin_by_num if str(k).isdigit()]
+                if num_keys:
+                    eff_max_pins = max(eff_max_pins, max(num_keys))
+            if str(pno).isdigit() and int(pno) > eff_max_pins:
                 errors.append(
                     {
                         "gate": "G7_NONEXISTENT_PACKAGE_PIN",
                         "item": f"{des}.Pin{pno}",
-                        "msg": f"Pin number {pno} exceeds {mpn} physical package pin count ({prof['max_pins']})!",
+                        "msg": f"Pin number {pno} exceeds {mpn} physical package pin count ({eff_max_pins})!",
                     }
                 )
                 continue
