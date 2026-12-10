@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -468,6 +469,57 @@ def run_client_pcb_drc(project_dir: Path, *, rebuild_pours: bool = True) -> dict
     }
 
 
+def _normalize_exported_screenshots(sdir: Path) -> list[dict[str, Any]]:
+    """Unpack EasyEDA Pro ZIP-wrapped schematic PNG exports in-place into real PNG files."""
+    normalized: list[dict[str, Any]] = []
+    if not sdir.is_dir():
+        return normalized
+    for fpath in sorted(sdir.glob("*.png")):
+        unpacked = False
+        try:
+            with fpath.open("rb") as fh:
+                magic = fh.read(4)
+            data: bytes | None = None
+            if magic == b"PK\x03\x04":
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    png_names = [
+                        n
+                        for n in zf.namelist()
+                        if not n.endswith("/")
+                        and "__MACOSX" not in n
+                        and n.lower().endswith(".png")
+                    ]
+                    if png_names:
+                        stem_low = fpath.stem.lower()
+                        chosen = next(
+                            (n for n in png_names if f"-{stem_low}_" in Path(n).name.lower()),
+                            None,
+                        )
+                        if chosen is None:
+                            chosen = next(
+                                (n for n in png_names if stem_low in Path(n).name.lower()),
+                                png_names[0],
+                            )
+                        cand = zf.read(chosen)
+                        if cand.startswith(b"\x89PNG"):
+                            data = cand
+            if data is not None:
+                tmp_out = fpath.with_name(f".{fpath.name}.tmp")
+                tmp_out.write_bytes(data)
+                tmp_out.replace(fpath)
+                unpacked = True
+        except (OSError, zipfile.BadZipFile):
+            pass
+        normalized.append(
+            {
+                "file": str(fpath),
+                "size": fpath.stat().st_size if fpath.is_file() else 0,
+                "unpacked_from_zip": unpacked,
+            }
+        )
+    return normalized
+
+
 def export_client_fab_package(
     project_dir: Path,
     out_dir: Path,
@@ -603,7 +655,17 @@ def run_client_verification(
             s_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "sch"])
             s_data = s_res.get("data") if isinstance(s_res.get("data"), dict) else {}
             if s_data.get("ok"):
-                shots["schematic"] = s_data.get("value")
+                val = dict(s_data.get("value") or {})
+                norm = _normalize_exported_screenshots(sdir)
+                norm_by_path = {str(Path(item["file"]).resolve()): item for item in norm}
+                if isinstance(val.get("written"), list):
+                    for w in val["written"]:
+                        if isinstance(w, dict) and w.get("file"):
+                            hit = norm_by_path.get(str(Path(str(w["file"])).resolve()))
+                            if hit:
+                                w["size"] = hit["size"]
+                                w["unpacked_from_zip"] = hit["unpacked_from_zip"]
+                shots["schematic"] = val
             else:
                 shots["schematic"] = {"error": s_data.get("error") or s_res.get("stderr")}
                 out["ok"] = False
@@ -611,7 +673,17 @@ def run_client_verification(
             p_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "pcb"])
             p_data = p_res.get("data") if isinstance(p_res.get("data"), dict) else {}
             if p_data.get("ok"):
-                shots["pcb"] = p_data.get("value")
+                val = dict(p_data.get("value") or {})
+                norm = _normalize_exported_screenshots(sdir)
+                norm_by_path = {str(Path(item["file"]).resolve()): item for item in norm}
+                if isinstance(val.get("written"), list):
+                    for w in val["written"]:
+                        if isinstance(w, dict) and w.get("file"):
+                            hit = norm_by_path.get(str(Path(str(w["file"])).resolve()))
+                            if hit:
+                                w["size"] = hit["size"]
+                                w["unpacked_from_zip"] = hit["unpacked_from_zip"]
+                shots["pcb"] = val
             else:
                 shots["pcb"] = {"error": p_data.get("error") or p_res.get("stderr")}
                 out["ok"] = False

@@ -498,6 +498,8 @@ def main(argv: list[str] | None = None) -> int:
     p_shw.add_argument("--handoff-dir", default=None, help="Optional directory containing generated board_pins.h")
     p_shw.add_argument("--evals-dir", default=None, help="Optional evals/ directory to populate cross-model benchmark ledger")
     p_shw.add_argument("--title", default=None, help="Display title override for the board dossier")
+    p_shw.add_argument("--pcb-title", default=None, help="Optional specific PCB document title inside a multi-PCB archive")
+    p_shw.add_argument("--gallery-json", default=None, help="Optional JSON file listing additional model-tagged autonomous boards")
     p_shw.add_argument("--repo-url", default="https://github.com/linxi27667/agent-eda-flow", help="GitHub repository URL")
     p_shw.add_argument("--video-url", default=None, help="Optional MP4 video path/URL to embed in the demo recording slot")
     p_shw.add_argument("--workspace-folder", default="Personal / Agent测试", help="Displayed EasyEDA Pro workspace folder label")
@@ -1062,6 +1064,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "showcase":
+        gallery_boards = (
+            json.loads(Path(args.gallery_json).read_text(encoding="utf-8"))
+            if args.gallery_json
+            else None
+        )
         sh_res = generate_showcase_site(
             Path(args.path),
             Path(args.out_dir),
@@ -1071,10 +1078,12 @@ def main(argv: list[str] | None = None) -> int:
             handoff_dir=Path(args.handoff_dir) if args.handoff_dir else None,
             evals_dir=Path(args.evals_dir) if args.evals_dir else None,
             title=args.title,
+            pcb_title=args.pcb_title,
             repo_url=args.repo_url,
             video_url=args.video_url,
             workspace_folder=args.workspace_folder,
             workspace_project_uuid=args.workspace_project_uuid,
+            gallery_boards=gallery_boards,
         )
         print(json.dumps(sh_res, ensure_ascii=False, indent=2))
         return 0 if sh_res.get("ok") else 1

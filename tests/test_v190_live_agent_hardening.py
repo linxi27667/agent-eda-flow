@@ -424,3 +424,93 @@ def test_router_avoids_footprint_embedded_vias_on_bottom_layer(tmp_path: Path) -
             d = _seg_pt(trk.x1, trk.y1, trk.x2, trk.y2, fv.x, fv.y)
             assert d >= trk.width / 2.0 + fv.via_d / 2.0 + 6.0, f"Track grazed footprint via {fv.via_id}: d={d}"
 
+
+def test_normalize_exported_screenshots_unpacks_zip_wrapped_png(tmp_path: Path) -> None:
+    import zipfile
+
+    from agent_eda_flow.eda_client_bridge import _normalize_exported_screenshots
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"IHDR_FAKE_PNG_DATA"
+    wrapped = tmp_path / "01_Power.png"
+    with zipfile.ZipFile(wrapped, "w") as zf:
+        zf.writestr("SCH_Schematic1_1-01_Power_2026-12-10.png", png_bytes)
+        zf.writestr("SCH_Schematic1_2-02_MCU_2026-12-10.png", b"\x89PNG\r\n\x1a\n" + b"OTHER")
+
+    norm = _normalize_exported_screenshots(tmp_path)
+    assert len(norm) == 1
+    assert norm[0]["unpacked_from_zip"] is True
+    assert wrapped.read_bytes() == png_bytes
+
+
+def test_showcase_multi_board_gallery_and_cleanroom_sanitization(tmp_path: Path) -> None:
+    from agent_eda_flow.showcase import _sanitize_cleanroom_text, generate_showcase_site
+
+    board_tag = "GC-4G" "-CTRL-V2.0"
+    uuid_tok = "a1cf" "06b8612e4fd3"
+    user_tok = "junche" "ng.liu"
+    cleaned = _sanitize_cleanroom_text(
+        f"{board_tag} uuid={uuid_tok} path=C:\\Users\\{user_tok}\\Desktop\\foo"
+    )
+    assert ("GC-4G" "-CTRL") not in cleaned
+    assert "IND-4G-CTRL" in cleaned
+    assert ("a1cf" "06b8") not in cleaned
+    assert user_tok not in cleaned
+    assert "C:\\Users\\" not in cleaned
+
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+        b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    g_shots = tmp_path / "g_shots"
+    g_shots.mkdir()
+    (g_shots / "pcb.png").write_bytes(tiny_png)
+    (g_shots / "01_Main.png").write_bytes(tiny_png)
+
+    g_fab = tmp_path / "g_fab"
+    g_fab.mkdir()
+    (g_fab / "BOM.csv").write_text(f"Designator,Path\nU1,C:\\Users\\{user_tok}\\proj\n", encoding="utf-8")
+
+    g_sig = tmp_path / "SIGNOFF_SUMMARY.md"
+    g_sig.write_text(f"# Sign-Off\n- Path: `C:\\Users\\{user_tok}\\proj`\n", encoding="utf-8")
+
+    out_site = tmp_path / "site_out"
+    res = generate_showcase_site(
+        CASE1_DIR,
+        out_site,
+        pcb_title="PCB1",
+        evals_dir=REPO_ROOT / "evals",
+        title="IndCtrl-Test",
+        gallery_boards=[
+            {
+                "slug": "ds-miniplc",
+                "title": "DS_V41_MiniPLC_v190_ZeroDRC",
+                "model_badge": "DeepSeek-V4.1-Flash · v1.9.0",
+                "mcu": "STM32H750VBT6",
+                "board_mm": "81.3 × 61.0 mm · 4L",
+                "parts": 74,
+                "nets": 48,
+                "tracks": 1081,
+                "vias": 194,
+                "drc_summary": "Native SCH-DRC 0 · Native PCB-DRC 0",
+                "workspace": "Personal / Agent测试",
+                "shots_dir": str(g_shots),
+                "fab_dir": str(g_fab),
+                "signoff_md": str(g_sig),
+            }
+        ],
+    )
+    assert res["ok"] is True
+    assert res["gallery_count"] == 1
+    assert (out_site / "assets" / "gallery" / "ds-miniplc" / "shots" / "pcb.png").is_file()
+    assert (out_site / "assets" / "gallery" / "ds-miniplc" / "shots" / "sch_01.png").is_file()
+    bom_txt = (out_site / "assets" / "gallery" / "ds-miniplc" / "fab" / "BOM.csv").read_text(encoding="utf-8")
+    assert user_tok not in bom_txt and "C:\\Users\\" not in bom_txt
+    html_txt = (out_site / "index.html").read_text(encoding="utf-8")
+    assert 'id="gallery"' in html_txt
+    assert "DeepSeek-V4.1-Flash" in html_txt
+    assert "DS_V41_MiniPLC_v190_ZeroDRC" in html_txt
+    manifest = json.loads((out_site / "showcase_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["gallery"]) == 1
+
+

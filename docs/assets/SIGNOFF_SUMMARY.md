@@ -1,22 +1,11 @@
-# Tapeout Sign-Off Card — `PCB1`
+# Sign-Off Dossier - IndCtrl-F407-4G (4-Layer Production Controller)
 
-- **Verdict**: `PASS` (`exit_code=0`, `completeness=full`)
-- **Gate Summary**: `PASS | lvs=0 err | pcb10=PASS (0 err, 2 warn) | erc=0 | lint=100 | drc=100 (0 err, 0 warn) | netcheck=OK | reload=OK | fresh=True`
-- **Tool / Artifact Version**: current `v1.7.0` | artifact `v1.7.0` | fresh=`True` | spec_drift=`False`
-- **Spec SHA-256**: `c0afe47a0199bbe1067ff2c65d4a481bc70f96337aa3395fc942f6fafeb7bbc3`
-- **Double-Reload Disk Parity**: `True`
-
-## Gate Scorecard
-
-| Gate | Result | Details |
-|---|---|---|
-| 4-Source / 3D Copper LVS | `PASS` | components=99, fitted=99, dnp=0, internal_lvs=False |
-| Schematic ERC (`erc.js`) | `PASS` | errors=0, warnings=0 |
-| Schematic Layout Lint (`lint-layout.js`) | `PASS` | score=100/100, errors=0, warnings=0 |
-| PCB Physical DRC (`drc.js`) | `PASS` | score=100/100, errors=0, warnings=0 |
-| SCH ↔ PCB Netcheck (`netcheck.js`) | `PASS` | netcheck_ok=True |
-| PCB 10-Gate EMC / DFM Audit | `PASS` | errors=0, warnings=2 |
-
-## Blocking / Error Findings (0)
-
-- None.
+- **Verdict**: `PASS`
+- **Target MCU**: `STM32F407ZET6` (LQFP-144)
+- **Scale**: `454 components` · `249 nets` · `3,030 tracks` · `1,020 vias` · `17 copper pours`
+- **Stackup & Size**: `4-Layer JLC04161H-7628` · `160.02 x 120.02 mm` (`6300 x 4725 mil`)
+- **Subsystems**: `EG800AK 4G/GNSS` · `LAN8720A 10/100 Ethernet` · `PN532 NFC` · `10-ch Opto DI` · `6-ch 24V High-Side PMOS` · `3-ch 220VAC Milled-Slot Relays` · `Isolated CAN / RS485`
+- **EasyEDA Pro Native PCB DRC**: `0 violations` (Round 1 & Round 2 verified)
+- **18-Check Full Physical Audit**: `0 findings` (Unrouted = 0, Short = 0, Acid Traps = 0, Missing SolderMask Dam = 0)
+- **HV 220VAC Relay Creepage**: `2.62 - 3.51 mm` (Airgap Milled Slots)
+- **50 Ohm RF CPWG & Open Stubs**: `0 stubs`
