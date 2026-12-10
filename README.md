@@ -11,7 +11,7 @@
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.9.0` · 50 CLI / 53 MCP）：经 5 家大模型厂商 2026 旗舰档实机压测与多板实证（`DeepSeek deepseek-v4-pro`、`Qwen qwen4-max`、`GLM glm-5.4`、`MiniMax minimax-m4` 全部拿满 `evals/tasks.json` **`6/6 PASS`**，`Kimi kimi-k3.1-pro` 达 **`5/6`** 且摘要指标 100% 命中；同时涵盖内嵌封装散热孔 `footprint_vias` 防撞去重、多页原理图 PNG-ZIP 自动解包、`board-plan` 规则穿透与 `OpenAI SSE` 流式闭环；`deepseek-v4.1-flash` 亦曾无人工干预 `25` 轮自主完成 `DS_V41_MiniPLC_v190_ZeroDRC` 四层板零 DRC 交付与工作区发布），在线展台（[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)）主台展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 `4` 层量产工业板），画廊按模型独立署名归档 `Gemini / Antigravity`（`OpenPLC-H750`）与 `DeepSeek-V4.1-Flash`（`DS_V41_MiniPLC_v190_ZeroDRC`）真机零 DRC 出板成果；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线。**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程与验证 MCP 平台（`v1.9.0` · 50 CLI / 53 MCP）：经 5 家大模型厂商 2026 旗舰档实机压测与多板实证（`DeepSeek deepseek-v4-pro`、`Qwen qwen4-max`、`GLM glm-5.4`、`MiniMax minimax-m4` 全部拿满 `evals/tasks.json` **`6/6 PASS`**，`Kimi kimi-k3.1-pro` 达 **`5/6`** 且摘要指标 100% 命中；同时涵盖内嵌封装散热孔 `footprint_vias` 防撞去重、多页原理图 PNG-ZIP 自动解包、`board-plan` 规则穿透与 `OpenAI SSE` 流式闭环），在线展台（[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)）主台展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 `4` 层量产工业板，原生双轮 `pcb-drc = 0`）与交互检验台、多模型兼容实测账本及光绘/BOM/CPL 制板下载包；开局先查工程进度三路分流、⛔ 严禁使用嘉立创自带的自动布局与自动布线。**
 
 - **双模式知识自适应**：已挂载外部/内置知识库（[`skills/agent-eda-flow/`](skills/agent-eda-flow/SKILL.md) 16 篇手册）时按知识库+项目规则画；**无知识库时全权依据项目文档（[`AGENTS.md`](AGENTS.md) / [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) / `board-plan.json`）+ `eda_lcsc_pins` 真引脚查表独立画！**
 - **零外部 Python / npm 运行时依赖**：纯 Python 3.11+ 直接读写 V4 `.eprj3` 与 `.epro2`（`<0.5s`），原生嘉立创专业版 CLI（`lceda-pro`）**仅用于** `SYS_LIB` 器件引脚内省、原件同步、高清截图、`sch-drc`/`pcb-drc` 与 Gerber 导出，绝不调用客户端自动布局/自动布线。
@@ -232,7 +232,7 @@ uv run agent-eda mcp-install --client cursor --dry-run
 ### 2. 多模型同任务卡实测与运行命令（详见 [evals/RESULTS.md](evals/RESULTS.md)）
 
 - `v1.9.0` 已实测（2026 旗舰档）：`DeepSeek (deepseek-v4-pro)` **`6/6 PASS`** · `Qwen (qwen4-max)` **`6/6 PASS`** · `GLM (glm-5.4)` **`6/6 PASS`** · `MiniMax (minimax-m4)` **`6/6 PASS`** · `Kimi (kimi-k3.1-pro)` `5/6`（T4 漏调 `eda_sch_build`）。
-- 在线交互展台（[`agent-eda showcase --gallery-json`](https://linxi27667.github.io/agent-eda-flow/)）：`IndCtrl-F407-4G`（`Google Gemini (Carbon)` · 454 器件 4L 量产主展台） + `OpenPLC-H750`（Gemini/Antigravity） + `DS_V41_MiniPLC_v190_ZeroDRC`（DeepSeek-V4.1-Flash）按模型署名画廊与光绘/BOM/CPL 下载包。
+- 在线交互展台（[`agent-eda showcase`](https://linxi27667.github.io/agent-eda-flow/)）：当前聚焦展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 4L 量产工业控制板）实机检验台与光绘/BOM/CPL 制板包。
 
 ```bash
 # 离线验证 53 工具 stdio MCP 契约与标准任务卡（免 API Key）

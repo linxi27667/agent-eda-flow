@@ -1017,25 +1017,42 @@ def _build_html_document(
             '<tr><td data-zh="四源光绘 LVS" data-en="Gerber LVS">四源光绘 LVS</td><td class="delta-before">56 find</td><td class="delta-after">0 (348 drills)</td></tr>'
         )
 
+    has_gallery = bool(gallery_entries)
     hero_subtitle_zh = (
         f"{btitle_esc}：AI Agent 自主原理图到四层零 DRC 量产交付"
         if not is_flagship_hero
-        else f"{btitle_esc}：{comp_count} 器件 4 层工业控制量产板与多模型自主出板展台"
+        else (
+            f"{btitle_esc}：{comp_count} 器件 4 层工业控制量产板与多模型自主出板展台"
+            if has_gallery
+            else f"{btitle_esc}：{comp_count} 器件 4 层工业控制量产板零 DRC 实机展台"
+        )
     )
     hero_subtitle_en = (
         f"{btitle_esc}: Agent-Driven Schematic to 4-Layer Zero-DRC Production"
         if not is_flagship_hero
-        else f"{btitle_esc}: {comp_count}-Part 4-Layer Production Controller &amp; Multi-Model Portfolio"
+        else (
+            f"{btitle_esc}: {comp_count}-Part 4-Layer Production Controller &amp; Multi-Model Portfolio"
+            if has_gallery
+            else f"{btitle_esc}: {comp_count}-Part 4-Layer Production Controller (0-DRC)"
+        )
     )
     hero_lead_zh = (
         f"主展台呈现由 Google Gemini (Carbon) 驱动设计的 {comp_count} 器件、{net_count} 网络、{track_count} 条走线、{via_count} 个过孔 4 层工业量产实板；下方同步归档多模型各自独立驱动嘉立创专业版自主出板的实机零 DRC 交付成果。"
-        if is_flagship_hero
-        else "由 AI Agent 读取芯片引脚与设计规范完成多页原理图构建、PinMux 合法性拦截、规则驱动四层布局布线与缝地，并在本机嘉立创专业版实机跑通 SCH-DRC 0 错、PCB-DRC 0 违规与真光绘四源签核 PASS。"
+        if is_flagship_hero and has_gallery
+        else (
+            f"主展台呈现由 Google Gemini (Carbon) 驱动设计的 {comp_count} 器件、{net_count} 网络、{track_count} 条走线、{via_count} 个过孔 4 层工业控制量产板——覆盖 4G/GNSS、百兆以太网、NFC、10 路光耦、6 路 24V 高边与 3 路 220VAC 铣槽继电器，实机双轮原生 PCB-DRC 0 违规。"
+            if is_flagship_hero
+            else "由 AI Agent 读取芯片引脚与设计规范完成多页原理图构建、PinMux 合法性拦截、规则驱动四层布局布线与缝地，并在本机嘉立创专业版实机跑通 SCH-DRC 0 错、PCB-DRC 0 违规与真光绘四源签核 PASS。"
+        )
     )
     hero_lead_en = (
         f"Featuring the {comp_count}-part, {net_count}-net, {track_count}-track, {via_count}-via 4-layer production controller authored with Google Gemini (Carbon), alongside a model-tagged gallery of autonomous zero-DRC boards designed natively in EasyEDA Pro."
-        if is_flagship_hero
-        else "Agent-authored multi-sheet schematics, datasheet PinMux validation, rule-driven 4-layer placement/routing/stitching, verified natively inside EasyEDA Pro Desktop Client with 0 SCH-DRC errors, 0 PCB-DRC violations, and 4-source Gerber LVS PASS."
+        if is_flagship_hero and has_gallery
+        else (
+            f"Featuring the {comp_count}-part, {net_count}-net, {track_count}-track, {via_count}-via 4-layer production controller authored with Google Gemini (Carbon) — integrating 4G/GNSS, Ethernet, NFC, 10-ch opto DI, 6-ch 24V high-side DO, and 3-ch 220VAC milled-slot relays with 0 native EasyEDA Pro PCB-DRC violations."
+            if is_flagship_hero
+            else "Agent-authored multi-sheet schematics, datasheet PinMux validation, rule-driven 4-layer placement/routing/stitching, verified natively inside EasyEDA Pro Desktop Client with 0 SCH-DRC errors, 0 PCB-DRC violations, and 4-source Gerber LVS PASS."
+        )
     )
 
     if video_url:

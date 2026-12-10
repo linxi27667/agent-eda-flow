@@ -88,34 +88,7 @@
       "sha256": "9cbadb539e7b"
     }
   ],
-  "gallery": [
-    {
-      "slug": "openplc-h750",
-      "title": "OpenPLC-H750",
-      "model_badge": "Gemini / Antigravity · v1.7.0",
-      "mcu": "STM32H750VBT6",
-      "board_mm": "121.9 × 81.3 mm · 4L",
-      "parts": 99,
-      "nets": 72,
-      "tracks": 1608,
-      "vias": 346,
-      "shots_count": 5,
-      "downloads_count": 4
-    },
-    {
-      "slug": "ds-v41-miniplc-v190",
-      "title": "DS_V41_MiniPLC_v190_ZeroDRC",
-      "model_badge": "DeepSeek-V4.1-Flash · v1.9.0 · 25 Turns",
-      "mcu": "STM32H750VBT6",
-      "board_mm": "81.3 × 61.0 mm · 4L",
-      "parts": 74,
-      "nets": 48,
-      "tracks": 1081,
-      "vias": 194,
-      "shots_count": 4,
-      "downloads_count": 4
-    }
-  ],
+  "gallery": [],
   "eval_rows": 9,
-  "index_bytes": 1006106
+  "index_bytes": 997996
 }
