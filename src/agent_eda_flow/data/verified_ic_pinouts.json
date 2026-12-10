@@ -7780,140 +7780,6 @@
       ]
     },
     {
-      "mpn": "X32258MSB4SI",
-      "aliases": [
-        "X32258MSB4SI"
-      ],
-      "lcsc": "C9002",
-      "uuid": "",
-      "category": "crystal",
-      "designator": "X",
-      "footprintName": "CRYSTAL-SMD_4P-L3.2-W2.5-BL",
-      "pins": [
-        {
-          "num": "1",
-          "name": "1",
-          "side": "left",
-          "type": "Passive"
-        },
-        {
-          "num": "2",
-          "name": "2",
-          "side": "left",
-          "type": "Power"
-        },
-        {
-          "num": "3",
-          "name": "3",
-          "side": "right",
-          "type": "Passive"
-        },
-        {
-          "num": "4",
-          "name": "4",
-          "side": "right",
-          "type": "Power"
-        }
-      ],
-      "pads": [
-        [
-          "1",
-          -43.31,
-          -33.46,
-          55.12,
-          47.24
-        ],
-        [
-          "2",
-          43.31,
-          -33.46,
-          55.12,
-          47.24
-        ],
-        [
-          "3",
-          43.31,
-          33.46,
-          55.12,
-          47.24
-        ],
-        [
-          "4",
-          -43.31,
-          33.46,
-          55.12,
-          47.24
-        ]
-      ],
-      "outline": [
-        -86.0,
-        -72.0,
-        86.0,
-        72.0
-      ]
-    },
-    {
-      "mpn": "PESD15VL2BT,215",
-      "aliases": [
-        "PESD15VL2BT,215",
-        "PESD15VL2BT"
-      ],
-      "lcsc": "C15777",
-      "uuid": "",
-      "category": "protection",
-      "designator": "D",
-      "footprintName": "SOT-23_L2.9-W1.3-P1.90-LS2.4-BR",
-      "pins": [
-        {
-          "num": "1",
-          "name": "1",
-          "side": "left",
-          "type": "Passive"
-        },
-        {
-          "num": "2",
-          "name": "2",
-          "side": "left",
-          "type": "Passive"
-        },
-        {
-          "num": "3",
-          "name": "3",
-          "side": "right",
-          "type": "Power"
-        }
-      ],
-      "pads": [
-        [
-          "1",
-          -37.4,
-          39.37,
-          25.59,
-          39.37
-        ],
-        [
-          "2",
-          37.4,
-          39.37,
-          25.59,
-          39.37
-        ],
-        [
-          "3",
-          0.0,
-          -39.37,
-          25.59,
-          39.37
-        ]
-      ],
-      "outline": [
-        -65.0,
-        -74.0,
-        65.0,
-        74.0
-      ]
-    },
-    {
       "mpn": "ESP32-S3",
       "aliases": [
         "ESP32-S3"
@@ -8738,6 +8604,1684 @@
         57.87
       ],
       "source": "easyeda_sys_lib_verified_v2"
+    },
+    {
+      "mpn": "X32258MSB4SI",
+      "aliases": [
+        "X32258MSB4SI"
+      ],
+      "lcsc": "C2682774",
+      "uuid": "a670bb0850f445c8b9df12de6a5b57c1",
+      "category": "hydrated_sys_lib",
+      "designator": "X",
+      "footprintName": "CRYSTAL-SMD_4P-L3.2-W2.5-BL",
+      "symbolName": "X32258MSB4SI",
+      "pins": [
+        {
+          "num": "1",
+          "name": "1",
+          "side": "left",
+          "type": "IN"
+        },
+        {
+          "num": "3",
+          "name": "3",
+          "side": "right",
+          "type": "IN"
+        },
+        {
+          "num": "4",
+          "name": "GND",
+          "side": "left",
+          "type": "IN"
+        },
+        {
+          "num": "2",
+          "name": "GND",
+          "side": "right",
+          "type": "IN"
+        }
+      ],
+      "pads": [
+        [
+          "1",
+          -43.31,
+          -33.465,
+          55.118,
+          47.244
+        ],
+        [
+          "2",
+          43.31,
+          -33.465,
+          55.118,
+          47.244
+        ],
+        [
+          "3",
+          43.31,
+          33.465,
+          55.118,
+          47.244
+        ],
+        [
+          "4",
+          -43.31,
+          33.465,
+          55.118,
+          47.244
+        ]
+      ],
+      "outline": [
+        -80.87,
+        -67.09,
+        80.87,
+        67.09
+      ],
+      "source": "easyeda_sys_lib_live_hydrated"
+    },
+    {
+      "mpn": "S8050 J3Y(RANGE:200-350)",
+      "aliases": [
+        "S8050 J3Y(RANGE:200-350)"
+      ],
+      "lcsc": "C2146",
+      "uuid": "3c065a4fa3474f809e6f1da8871401be",
+      "category": "hydrated_sys_lib",
+      "designator": "Q",
+      "footprintName": "SOT-23-3_L3.0-W1.7-P0.95-LS2.9-BR",
+      "symbolName": "S8050_C2146",
+      "pins": [
+        {
+          "num": "3",
+          "name": "C",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "1",
+          "name": "B",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "E",
+          "side": "bottom",
+          "type": "Undefined"
+        }
+      ],
+      "pads": [
+        [
+          "1",
+          43.36,
+          -37.4,
+          40.846,
+          20.945
+        ],
+        [
+          "2",
+          43.36,
+          37.4,
+          40.846,
+          20.945
+        ],
+        [
+          "3",
+          -43.36,
+          0.0,
+          40.846,
+          20.945
+        ]
+      ],
+      "outline": [
+        -73.78,
+        -57.87,
+        73.78,
+        57.87
+      ],
+      "source": "easyeda_sys_lib_live_hydrated"
+    },
+    {
+      "mpn": "TPD4E001DBVR",
+      "aliases": [
+        "TPD4E001DBVR"
+      ],
+      "lcsc": "C465736",
+      "uuid": "ec37a3aafd984418ac977088a2c1aeae",
+      "category": "hydrated_sys_lib",
+      "designator": "D",
+      "footprintName": "SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BL",
+      "symbolName": "TPD4E001DBVR",
+      "pins": [
+        {
+          "num": "1",
+          "name": "IO1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "IO2",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "IO4",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "5",
+          "name": "VCC",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "6",
+          "name": "IO3",
+          "side": "right",
+          "type": "Undefined"
+        }
+      ],
+      "pads": [
+        [
+          "1",
+          -37.4,
+          -45.24,
+          20.945,
+          42.205
+        ],
+        [
+          "2",
+          0.0,
+          -45.24,
+          20.945,
+          42.205
+        ],
+        [
+          "3",
+          37.4,
+          -45.24,
+          20.945,
+          42.205
+        ],
+        [
+          "4",
+          37.4,
+          45.24,
+          20.945,
+          42.205
+        ],
+        [
+          "5",
+          0.0,
+          45.24,
+          20.945,
+          42.205
+        ],
+        [
+          "6",
+          -37.4,
+          45.24,
+          20.945,
+          42.205
+        ]
+      ],
+      "outline": [
+        -57.87,
+        -76.34,
+        57.87,
+        76.34
+      ],
+      "source": "easyeda_sys_lib_live_hydrated"
+    },
+    {
+      "mpn": "EG800AKCN11LC-4I-SNNSA",
+      "aliases": [
+        "EG800AKCN11LC-4I-SNNSA"
+      ],
+      "lcsc": "C52174831",
+      "uuid": "52cbbeb8f09a41e3ac2c76cecc6ece69",
+      "category": "hydrated_sys_lib",
+      "designator": "U",
+      "footprintName": "LCC-LGA-109_L17.7-W15.8-P1.10_MC661",
+      "symbolName": "EG800AKCN11LC-4I-SNNSA",
+      "pins": [
+        {
+          "num": "109",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "108",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "107",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "106",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "105",
+          "name": "GRFC1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "104",
+          "name": "GRFC2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "103",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "102",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "101",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "100",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "99",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "98",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "97",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "96",
+          "name": "ADC1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "95",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "94",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "93",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "92",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "91",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "90",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "89",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "88",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "87",
+          "name": "KP_MKIN[3]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "86",
+          "name": "KP_MKOUT[3]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "85",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "84",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "83",
+          "name": "GPIO9",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "82",
+          "name": "USB_BOOT/KP_MKOUT[4]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "81",
+          "name": "GPIO8",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "80",
+          "name": "GPIO7",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "79",
+          "name": "USIM1_DET",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "78",
+          "name": "LCD_TE",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "77",
+          "name": "KP_MKIN[2]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "76",
+          "name": "KP_MKOUT[2]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "75",
+          "name": "KP_MKIN[1]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "74",
+          "name": "KP_MKOUT[1]",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "73",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "72",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "71",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "70",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "69",
+          "name": "I2C1_SDA",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "68",
+          "name": "I2C1_SCL",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "67",
+          "name": "I2C2_SCL",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "66",
+          "name": "I2C2_SDA",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "65",
+          "name": "USIM2_VDD",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "64",
+          "name": "USIM2_DATA",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "63",
+          "name": "USIM2_RST",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "62",
+          "name": "USIM2_CLK",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "61",
+          "name": "USB_VBUS",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "60",
+          "name": "USB_DM",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "59",
+          "name": "USB_DP",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "58",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "57",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "56",
+          "name": "RESERVED",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "55",
+          "name": "GPIO6",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "54",
+          "name": "GPIO5",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "53",
+          "name": "LCD_SPI_CLK",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "52",
+          "name": "LCD_SPI_CS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "51",
+          "name": "LCS_SPI_RS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "50",
+          "name": "LCD_SPI_DOUT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "49",
+          "name": "LCD_RST",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "48",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "47",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "46",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "45",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "44",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "43",
+          "name": "VBAT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "42",
+          "name": "VBAT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "41",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "40",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "39",
+          "name": "DBG_TXD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "38",
+          "name": "DBG_RXD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "37",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "36",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "35",
+          "name": "ANT_MAIN",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "34",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "33",
+          "name": "GPIO4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "32",
+          "name": "GPIO3",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "31",
+          "name": "GPIO2",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "30",
+          "name": "GPIO1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "29",
+          "name": "AUX_TXD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "28",
+          "name": "AUX_RXD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "27",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "26",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "25",
+          "name": "STATUS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "24",
+          "name": "VDD_EXT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "23",
+          "name": "MAIN_RTS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "22",
+          "name": "MAIN_CTS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "21",
+          "name": "MAIN_DCD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "20",
+          "name": "MAIN_RI",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "19",
+          "name": "MAIN_DTR",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "18",
+          "name": "MAIN_TXD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "17",
+          "name": "MAIN_RXD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "16",
+          "name": "NET_STATUS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "15",
+          "name": "RESET_N",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "14",
+          "name": "USIM1_VDD",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "13",
+          "name": "USIM1_CLK",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "12",
+          "name": "USIM1_RST",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "11",
+          "name": "USIM1_DATA",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "10",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "9",
+          "name": "ADC0",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "8",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "7",
+          "name": "PWRKEY",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "6",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "5",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "RESERVED",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "1",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        }
+      ],
+      "pads": [
+        [
+          "109",
+          47.239,
+          -163.393,
+          39.37,
+          27.559
+        ],
+        [
+          "108",
+          -0.001,
+          -163.393,
+          39.37,
+          27.559
+        ],
+        [
+          "107",
+          -47.241,
+          -163.393,
+          39.37,
+          27.559
+        ],
+        [
+          "106",
+          -141.731,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "105",
+          141.729,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "104",
+          196.849,
+          236.217,
+          39.37,
+          27.559
+        ],
+        [
+          "103",
+          196.849,
+          -236.223,
+          39.37,
+          27.559
+        ],
+        [
+          "102",
+          141.729,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "101",
+          -141.731,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "100",
+          -196.851,
+          -236.223,
+          39.37,
+          27.559
+        ],
+        [
+          "99",
+          -196.851,
+          236.217,
+          39.37,
+          27.559
+        ],
+        [
+          "98",
+          -216.541,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "97",
+          216.539,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "96",
+          216.539,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "95",
+          -216.541,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "94",
+          35.429,
+          70.867,
+          51.181,
+          51.181
+        ],
+        [
+          "93",
+          35.429,
+          -0.003,
+          51.181,
+          51.181
+        ],
+        [
+          "92",
+          35.429,
+          -70.873,
+          51.181,
+          51.181
+        ],
+        [
+          "91",
+          -35.431,
+          -70.873,
+          51.181,
+          51.181
+        ],
+        [
+          "90",
+          -35.431,
+          -0.003,
+          51.181,
+          51.181
+        ],
+        [
+          "89",
+          -35.431,
+          70.867,
+          51.181,
+          51.181
+        ],
+        [
+          "88",
+          125.979,
+          165.347,
+          39.37,
+          27.559
+        ],
+        [
+          "87",
+          125.979,
+          118.107,
+          39.37,
+          27.559
+        ],
+        [
+          "86",
+          125.979,
+          70.867,
+          39.37,
+          27.559
+        ],
+        [
+          "85",
+          125.979,
+          23.617,
+          39.37,
+          27.559
+        ],
+        [
+          "84",
+          125.979,
+          -23.623,
+          39.37,
+          27.559
+        ],
+        [
+          "83",
+          125.979,
+          -70.873,
+          39.37,
+          27.559
+        ],
+        [
+          "82",
+          125.979,
+          -118.113,
+          39.37,
+          27.559
+        ],
+        [
+          "81",
+          125.979,
+          -165.353,
+          39.37,
+          27.559
+        ],
+        [
+          "80",
+          -125.981,
+          -165.353,
+          39.37,
+          27.559
+        ],
+        [
+          "79",
+          -125.981,
+          -118.113,
+          39.37,
+          27.559
+        ],
+        [
+          "78",
+          -125.981,
+          -70.873,
+          39.37,
+          27.559
+        ],
+        [
+          "77",
+          -125.981,
+          -23.623,
+          39.37,
+          27.559
+        ],
+        [
+          "76",
+          -125.981,
+          23.617,
+          39.37,
+          27.559
+        ],
+        [
+          "75",
+          -125.981,
+          70.867,
+          39.37,
+          27.559
+        ],
+        [
+          "74",
+          -125.981,
+          118.107,
+          39.37,
+          27.559
+        ],
+        [
+          "73",
+          -125.981,
+          165.347,
+          39.37,
+          27.559
+        ],
+        [
+          "72",
+          -94.491,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "71",
+          -47.241,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "70",
+          -0.001,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "69",
+          47.239,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "68",
+          94.489,
+          234.247,
+          39.37,
+          27.559
+        ],
+        [
+          "67",
+          196.849,
+          188.977,
+          39.37,
+          27.559
+        ],
+        [
+          "66",
+          196.849,
+          141.727,
+          39.37,
+          27.559
+        ],
+        [
+          "65",
+          196.849,
+          94.487,
+          39.37,
+          27.559
+        ],
+        [
+          "64",
+          196.849,
+          47.237,
+          39.37,
+          27.559
+        ],
+        [
+          "63",
+          196.849,
+          -0.003,
+          39.37,
+          27.559
+        ],
+        [
+          "62",
+          196.849,
+          -47.243,
+          39.37,
+          27.559
+        ],
+        [
+          "61",
+          196.849,
+          -94.493,
+          39.37,
+          27.559
+        ],
+        [
+          "60",
+          196.849,
+          -141.733,
+          39.37,
+          27.559
+        ],
+        [
+          "59",
+          196.849,
+          -188.983,
+          39.37,
+          27.559
+        ],
+        [
+          "58",
+          94.489,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "57",
+          47.239,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "56",
+          -0.001,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "55",
+          -47.241,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "54",
+          -94.491,
+          -234.253,
+          39.37,
+          27.559
+        ],
+        [
+          "53",
+          -196.851,
+          -188.983,
+          39.37,
+          27.559
+        ],
+        [
+          "52",
+          -196.851,
+          -141.733,
+          39.37,
+          27.559
+        ],
+        [
+          "51",
+          -196.851,
+          -94.493,
+          39.37,
+          27.559
+        ],
+        [
+          "50",
+          -196.851,
+          -47.243,
+          39.37,
+          27.559
+        ],
+        [
+          "49",
+          -196.851,
+          -0.003,
+          39.37,
+          27.559
+        ],
+        [
+          "48",
+          -196.851,
+          47.237,
+          39.37,
+          27.559
+        ],
+        [
+          "47",
+          -196.851,
+          94.487,
+          39.37,
+          27.559
+        ],
+        [
+          "46",
+          -196.851,
+          141.727,
+          39.37,
+          27.559
+        ],
+        [
+          "45",
+          -196.851,
+          188.977,
+          39.37,
+          27.559
+        ],
+        [
+          "44",
+          -173.231,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "43",
+          -129.921,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "42",
+          -86.611,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "41",
+          -43.311,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "40",
+          -0.001,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "39",
+          43.309,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "38",
+          86.609,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "37",
+          129.919,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "36",
+          173.229,
+          332.677,
+          70.866,
+          27.559
+        ],
+        [
+          "35",
+          295.279,
+          259.837,
+          70.866,
+          27.559
+        ],
+        [
+          "34",
+          295.279,
+          216.537,
+          70.866,
+          27.559
+        ],
+        [
+          "33",
+          295.279,
+          173.227,
+          70.866,
+          27.559
+        ],
+        [
+          "32",
+          295.279,
+          129.917,
+          70.866,
+          27.559
+        ],
+        [
+          "31",
+          295.279,
+          86.607,
+          70.866,
+          27.559
+        ],
+        [
+          "30",
+          295.279,
+          43.307,
+          70.866,
+          27.559
+        ],
+        [
+          "29",
+          295.279,
+          -0.003,
+          70.866,
+          27.559
+        ],
+        [
+          "28",
+          295.279,
+          -43.313,
+          70.866,
+          27.559
+        ],
+        [
+          "27",
+          295.279,
+          -86.613,
+          70.866,
+          27.559
+        ],
+        [
+          "26",
+          295.279,
+          -129.923,
+          70.866,
+          27.559
+        ],
+        [
+          "25",
+          295.279,
+          -173.233,
+          70.866,
+          27.559
+        ],
+        [
+          "24",
+          295.279,
+          -216.543,
+          70.866,
+          27.559
+        ],
+        [
+          "23",
+          295.279,
+          -259.843,
+          70.866,
+          27.559
+        ],
+        [
+          "22",
+          173.229,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "21",
+          129.919,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "20",
+          86.609,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "19",
+          43.309,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "18",
+          -0.001,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "17",
+          -43.311,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "16",
+          -86.611,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "15",
+          -129.921,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "14",
+          -173.231,
+          -332.683,
+          70.866,
+          27.559
+        ],
+        [
+          "13",
+          -295.281,
+          -259.843,
+          70.866,
+          27.559
+        ],
+        [
+          "12",
+          -295.281,
+          -216.543,
+          70.866,
+          27.559
+        ],
+        [
+          "11",
+          -295.281,
+          -173.233,
+          70.866,
+          27.559
+        ],
+        [
+          "10",
+          -295.281,
+          -129.923,
+          70.866,
+          27.559
+        ],
+        [
+          "9",
+          -295.281,
+          -86.613,
+          70.866,
+          27.559
+        ],
+        [
+          "8",
+          -295.281,
+          -43.313,
+          70.866,
+          27.559
+        ],
+        [
+          "7",
+          -295.281,
+          -0.003,
+          70.866,
+          27.559
+        ],
+        [
+          "6",
+          -295.281,
+          43.307,
+          70.866,
+          27.559
+        ],
+        [
+          "5",
+          -295.281,
+          86.607,
+          70.866,
+          27.559
+        ],
+        [
+          "4",
+          -295.281,
+          129.917,
+          70.866,
+          27.559
+        ],
+        [
+          "3",
+          -295.281,
+          173.227,
+          70.866,
+          27.559
+        ],
+        [
+          "2",
+          -295.281,
+          216.537,
+          70.866,
+          27.559
+        ],
+        [
+          "1",
+          -295.281,
+          259.837,
+          70.866,
+          27.559
+        ]
+      ],
+      "outline": [
+        -340.71,
+        -356.46,
+        340.71,
+        356.46
+      ],
+      "source": "easyeda_sys_lib_live_hydrated"
     }
   ]
 }

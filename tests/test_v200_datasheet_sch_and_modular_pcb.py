@@ -88,6 +88,18 @@ def test_v200_version_and_syslib_audited_catalog() -> None:
     assert "C2913192" in by_lcsc, "Bare QFN-56 ESP32-S3 (C2913192) must be in verified_ic_pinouts.json"
     assert len(by_lcsc["C2913192"]["pins"]) == 57
     assert "C330090" in by_lcsc, "PESD15VL2BT (C330090) must be in verified_ic_pinouts.json"
+    assert "C2682774" in by_lcsc, "X32258MSB4SI (C2682774) must be in verified_ic_pinouts.json for offline CI"
+
+    # Guard against offline CI drift: EVERY multi-pin part in industrial_blocks.json MUST exist in verified_ic_pinouts.json!
+    blocks = json.loads((DATA_DIR / "industrial_blocks.json").read_text(encoding="utf-8"))["blocks"]
+    missing_offline = []
+    for blk in blocks:
+        for bp in blk.get("bom") or []:
+            if len(bp.get("pins") or {}) > 2 or str(bp.get("ref_prefix") or "").upper() in {"U", "X", "Y", "RLY", "CN", "J", "SW"}:
+                lcsc = str(bp.get("lcsc") or "").strip()
+                if lcsc and lcsc not in by_lcsc:
+                    missing_offline.append((blk["id"], lcsc, bp.get("mpn")))
+    assert missing_offline == [], f"Multi-pin block parts missing from offline verified_ic_pinouts.json: {missing_offline}"
 
 
 def test_p0_1_convert_syslib_reads_pad_number_key() -> None:
