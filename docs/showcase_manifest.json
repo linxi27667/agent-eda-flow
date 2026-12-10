@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "generator": "agent-eda-flow v1.9.0",
+  "generator": "agent-eda-flow v2.0.0",
   "title": "IndCtrl-F407-4G",
   "mcu": "STM32F407ZET6",
   "layers": 4,
