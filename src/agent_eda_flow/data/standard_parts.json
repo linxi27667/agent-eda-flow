@@ -769,7 +769,7 @@
       "deviceUuid": "c04c9b9e7923484aa1ae3bab44979074",
       "footprint": "LQFP-144_L20.0-W20.0-P0.50-LS22.0-BL",
       "basic": false,
-      "notes": "168MHz Cortex-M4F 512KB Flash LQFP-144 MCU with FSMC + ETH RMII + PF/PG extended IO banks (Pin73/106 VCAP_1/2)"
+      "notes": "168MHz Cortex-M4F 512KB Flash LQFP-144 MCU with FSMC + ETH RMII + PF/PG extended IO banks (Pin71/106 VCAP_1/2)"
     },
     {
       "id": "ic.stm32h750vbt6",

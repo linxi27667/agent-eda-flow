@@ -39,10 +39,9 @@ uv run agent-eda sch-annotate --path <OUT_DIR>/my_plc_board --out-dir <OUT_DIR>/
 uv run agent-eda spice        --project <OUT_DIR>/my_plc_board --focus-net MCU_ADC0 --out <OUT_DIR>/adc_filter.cir
 uv run agent-eda client-verify --path <OUT_DIR>/my_plc_board --sch-drc
 
-# Phase 2. 【再根据规则 Layout】宏观分区 plan-init -> MCU 4边零交叉 pin-swap -> 工业宏布局 -> ST AN2867 晶振宏 / 同构克隆 / 四层禁布区与 220V 铣槽
-uv run agent-eda plan-init      --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628 --out-plan <OUT_DIR>/board-plan.json
+# Phase 2. 【再根据规则 Layout】Carbon 分层宏布局（零手算坐标：自动4边靠边泊位/光耦DI列阵/PMOS矩阵/继电器1.6mm铣槽 + 0~100 layout_score）
+uv run agent-eda pcb-place      --path <EPRJ3_OR_EPRO2> --auto-resize-board --auto-plan
 uv run agent-eda pin-swap       --path <EPRJ3_OR_EPRO2> --mcu U1 --svg <OUT_DIR>/pin_swap.svg --handoff-dir <OUT_DIR>/handoff
-uv run agent-eda pcb-place      --path <EPRJ3_OR_EPRO2> --plan <OUT_DIR>/board-plan.json
 uv run agent-eda clone-channels --path <EPRJ3_OR_EPRO2> --anchor-seed U6 --rows 1 --cols 10 --pitch-x 200
 uv run agent-eda crystal-macro  --path <EPRJ3_OR_EPRO2>
 uv run agent-eda keepout-gen    --path <EPRJ3_OR_EPRO2>

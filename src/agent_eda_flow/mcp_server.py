@@ -164,6 +164,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
+                "auto_plan": {"type": "boolean", "description": "Auto-synthesize a Carbon-grade datasheet-v1 board-plan.auto.json when no board_plan_path is provided"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
             },
@@ -853,6 +854,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             seed=int(args.get("seed", 42)),
             auto_resize_board=bool(args.get("auto_resize_board", False)),
             board_plan=bp,
+            auto_plan=bool(args.get("auto_plan", False)),
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None

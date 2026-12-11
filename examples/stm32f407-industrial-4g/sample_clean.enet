@@ -10,18 +10,19 @@
       },
       "pinInfoMap": {
         "1": { "name": "PE2", "net": "MCU_INPUT0" },
-        "2": { "name": "PA0", "net": "MCU_ADC0" },
-        "3": { "name": "PA9", "net": "MCU_UART1_TX" },
-        "4": { "name": "PA10", "net": "MCU_UART1_RX" },
-        "5": { "name": "PD0", "net": "MCU_CAN1_RX" },
-        "6": { "name": "PD1", "net": "MCU_CAN1_TX" },
-        "7": { "name": "PA13", "net": "MCU_SWDIO" },
-        "8": { "name": "PA14", "net": "MCU_SWCLK" },
-        "9": { "name": "PH0", "net": "MCU_HSE_IN" },
-        "10": { "name": "PH1", "net": "MCU_HSE_OUT" },
-        "11": { "name": "VCAP_1", "net": "MCU_VCAP1" },
-        "12": { "name": "VDD", "net": "VDD3V3" },
-        "13": { "name": "VSS", "net": "GND" }
+        "34": { "name": "PA0-WKUP(PA0)", "net": "MCU_ADC0" },
+        "101": { "name": "PA9", "net": "MCU_UART1_TX" },
+        "102": { "name": "PA10", "net": "MCU_UART1_RX" },
+        "114": { "name": "PD0", "net": "MCU_CAN1_RX" },
+        "115": { "name": "PD1", "net": "MCU_CAN1_TX" },
+        "105": { "name": "PA13(JTMS-SWDIO)", "net": "MCU_SWDIO" },
+        "109": { "name": "PA14(JTCK-SWCLK)", "net": "MCU_SWCLK" },
+        "23": { "name": "PH0-OSC_IN(PH0)", "net": "MCU_HSE_IN" },
+        "24": { "name": "PH1-OSC_OUT(PH1)", "net": "MCU_HSE_OUT" },
+        "71": { "name": "VCAP_1", "net": "MCU_VCAP1" },
+        "106": { "name": "VCAP_2", "net": "MCU_VCAP1" },
+        "17": { "name": "VDD", "net": "VDD3V3" },
+        "16": { "name": "VSS", "net": "GND" }
       }
     },
     "x_hse": {

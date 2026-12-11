@@ -155,7 +155,7 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
             "has_usb": True,
             "usb_dm": {"PA11", "PB14"},
             "usb_dp": {"PA12", "PB15"},
-            "vcap_pins": {"49", "73"} if is_100 else {"73", "106"},
+            "vcap_pins": {"49", "73"} if is_100 else {"71", "106"},
         }
     if "STM32H750" in u or "STM32H743" in u:
         is_100 = "100" in fp or "VB" in u or "VI" in u

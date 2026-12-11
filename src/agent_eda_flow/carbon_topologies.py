@@ -642,7 +642,7 @@ def _detect_highside_do(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
     placed[q_pmos] = (110.0, 30.0, 0)
     _put_2p(placed, rows, f_ref, 170.0, 30.0, drain, horizontal=True)
     for i, sh in enumerate(out_shunts):
-        _put_2p(placed, rows, sh, 220.0 + i * 40.0, -20.0, out_net)
+        _put_2p(placed, rows, sh, 220.0 + i * 55.0, -20.0, out_net)
 
     topo = {
         "kind": "highside_do",

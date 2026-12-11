@@ -501,7 +501,7 @@ def _repack_pcb_from_geometry(
     if not footprints_geom:
         return pcb_place, board_w, board_h
     gap = 90.0
-    margin = 160.0
+    margin = 180.0
     items: list[tuple[str, float, float, float, float]] = []
     for fp in footprints_geom:
         ref = str(fp.get("ref") or "")

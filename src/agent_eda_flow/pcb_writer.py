@@ -312,7 +312,17 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             nab["origin"] = "CENTER_MIDDLE"
             rec_by_id[akey] = (t1, rt1, rid1, nab)
 
-    # Clear existing unlocked copper/regions/pours when requested
+    # Clear existing unlocked copper/regions/pours (plus idempotent auto-generated EMC keepouts/slots) when requested
+    auto_region_prefixes = (
+        "XTAL_AN2867_",
+        "BUCK_SLVA477_",
+        "ETH_RJ45_ISO_",
+        "KEEP_HV_",
+        "HV_BARRIER_",
+        "HV_RELAY_BARRIER_",
+        "M3_BODY_KEEPOUT_",
+        "M3_ANTIBURR_",
+    )
     filtered_ids: list[str] = []
     for key in ordered_ids:
         item = rec_by_id.get(key)
@@ -320,19 +330,20 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             continue
         _t, rtype, _rid, body = item
         is_locked = bool(body.get("locked", False)) if body else False
+        rec_name = str(body.get("name") or "") if body else ""
         if patch.clear_existing_tracks and rtype == "LINE" and not is_locked:
             rec_by_id.pop(key, None)
             continue
         if patch.clear_existing_vias and rtype == "VIA" and not is_locked:
             rec_by_id.pop(key, None)
             continue
-        if patch.clear_existing_regions and rtype == "REGION" and not is_locked:
+        if patch.clear_existing_regions and rtype == "REGION" and (not is_locked or rec_name.startswith(auto_region_prefixes)):
             rec_by_id.pop(key, None)
             continue
         if patch.clear_existing_cutouts and (
             (rtype == "FILL" and int(body.get("layerId") or 0) == 12)
             or (rtype == "POLY" and str(body.get("polyType") or "") == "BOARD_CUTOUT")
-        ) and not is_locked:
+        ) and (not is_locked or rec_name.startswith("HV_SLOT_")):
             rec_by_id.pop(key, None)
             continue
         if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:
@@ -391,22 +402,20 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
 
     for cut in patch.cutouts:
         cid_s = _rand_id()
-        rec_by_id[cid_s] = (
-            0,
-            "FILL",
-            cid_s,
-            {
-                "partitionId": "",
-                "groupId": 0,
-                "netName": "",
-                "layerId": 12,
-                "width": 0.2,
-                "path": [_polygon_to_v4_path(cut.polygon)],
-                "fillMode": "SOLID",
-                "locked": bool(cut.locked),
-                "zIndex": -1,
-            },
-        )
+        fbody: dict[str, Any] = {
+            "partitionId": "",
+            "groupId": 0,
+            "netName": "",
+            "layerId": 12,
+            "width": 0.2,
+            "path": [_polygon_to_v4_path(cut.polygon)],
+            "fillMode": "SOLID",
+            "locked": bool(cut.locked),
+            "zIndex": -1,
+        }
+        if cut.name:
+            fbody["name"] = cut.name
+        rec_by_id[cid_s] = (0, "FILL", cid_s, fbody)
         filtered_ids.append(cid_s)
 
     for tr in patch.tracks:

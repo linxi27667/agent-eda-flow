@@ -144,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_plc.add_argument("--out", default=None, help="Optional output file path (defaults to updating target in place)")
     p_plc.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
+    p_plc.add_argument("--auto-plan", action="store_true", help="Automatically synthesize a Carbon-grade datasheet-v1 board-plan.auto.json before placing")
     p_plc.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
     p_plc.add_argument("--json", action="store_true")
@@ -563,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             auto_resize_board=args.auto_resize_board,
             board_plan=bp,
+            auto_plan=bool(args.auto_plan),
         )
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0 if pl_res.get("ok") else 1

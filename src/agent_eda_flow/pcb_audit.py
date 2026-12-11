@@ -739,9 +739,12 @@ def audit_pcb_geometry(
     warnings = [f for f in findings if f["severity"] == "warning"]
     bx1, by1, bx2, by2 = pcb.board_bbox
 
+    from .pcb_macros import score_pcb_layout
+
     return {
         "passed": len(errors) == 0,
         "pcb_title": pcb.title,
+        "layout_score": score_pcb_layout(pcb),
         "summary": {
             "board_size_mil": [round(bx2 - bx1, 1), round(by2 - by1, 1)],
             "board_size_mm": [round((bx2 - bx1) * 0.0254, 2), round((by2 - by1) * 0.0254, 2)],

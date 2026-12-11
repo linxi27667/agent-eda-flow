@@ -486,6 +486,9 @@ def audit_design_quality(spec: dict[str, Any], project: Path | None = None) -> d
         for a, b in valid_links:
             if not islands.get(a) or islands[a] != islands.get(b):
                 emit("SCH_DIRECT_WIRE", f"{a[0]}.{a[1]} / {b[0]}.{b[1]}", "Endpoints share no physical schematic wire island")
+        pcb_auto_re = re.compile(r"^\$\d+N\d+$")
+        wanted_to_pcb_auto: dict[str, str] = {}
+        pcb_auto_to_wanted: dict[str, str] = {}
         for ref in sorted(assembly.keys() | (set() if schematic_only else parts.keys())):
             fp, designator, component = assembly.get(ref, (None, {}, {}))
             if ref not in parts or ref not in assembly:
@@ -498,7 +501,18 @@ def audit_design_quality(spec: dict[str, Any], project: Path | None = None) -> d
                 by_pin = {pad.num.upper(): _net(pad.net) for pad in physical_part.pads}
                 for pin, wanted in expected.get(ref, {}).items():
                     got = by_pin.get(pin, "")
-                    if (_connected(wanted) and got != wanted) or (not _connected(wanted) and _connected(got)):
+                    if _connected(wanted):
+                        if got != wanted:
+                            # Accept strict 1-to-1 isomorphism for EasyEDA Pro client auto-named local nets (`$1N24`)
+                            if pcb_auto_re.fullmatch(got) and wanted not in GROUND:
+                                prev_got = wanted_to_pcb_auto.get(wanted)
+                                prev_want = pcb_auto_to_wanted.get(got)
+                                if (prev_got is None or prev_got == got) and (prev_want is None or prev_want == wanted):
+                                    wanted_to_pcb_auto[wanted] = got
+                                    pcb_auto_to_wanted[got] = wanted
+                                    continue
+                            emit("PCB_PIN_NET", f"{ref}.{pin}", f"Expected {wanted or 'NC'}; PCB PAD_NET has {got or 'open'}")
+                    elif _connected(got):
                         emit("PCB_PIN_NET", f"{ref}.{pin}", f"Expected {wanted or 'NC'}; PCB PAD_NET has {got or 'open'}")
             silks = [body for _, kind, body in fp.records.values() if _has_printable_silk(kind, body)]
             declared_fp = parts.get(ref, {}).get("footprint")

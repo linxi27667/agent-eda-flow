@@ -25,9 +25,17 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .board_plan import BoardPlan, find_pad, split_pad
+from .board_plan import BoardPlan, find_pad, load_board_plan, split_pad
 from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, load_project_docs, parse_pcb_from_docs
 from .pcb_audit import is_hv_net_name
+from .pcb_macros import (
+    classify_relay_pads,
+    collect_true_hv_nets_and_refs,
+    estimate_compact_board_size_mil,
+    score_pcb_layout,
+    solve_carbon_hierarchical_layout,
+    synthesize_carbon_board_plan,
+)
 from .pcb_writer import (
     CutoutSlotSpec,
     PcbPatch,
@@ -1209,6 +1217,7 @@ def synthesize_an2867_crystal_tracks(
 def synthesize_emc_keepouts_and_slots(
     pcb: ParsedPcb,
     placements: dict[str, tuple[float, float, float, int]] | None = None,
+    board_bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[RegionSpec], list[CutoutSlotSpec]]:
     """Synthesize full 4-layer industrial EMC & safety keepouts + segmented `1.60 mm` HV milled slots (`v0.9.0`):
 
@@ -1239,17 +1248,20 @@ def synthesize_emc_keepouts_and_slots(
         cw, ch = _comp_size(c_obj)
         return (c_obj.x - cw / 2.0, c_obj.y - ch / 2.0, c_obj.x + cw / 2.0, c_obj.y + ch / 2.0)
 
-    hv_nets = {n for n in pcb.nets if is_hv_net_name(n)}
+    hv_nets, _hv_refs_top, _rly_map = collect_true_hv_nets_and_refs(pcb)
     relay_lv_xs: list[float] = []
     rotated_relay_gaps: list[tuple[str, int, float, float, float, float]] = []
     relay_hv_xs: list[float] = []
     relay_ys: list[float] = []
+    relay_coil_nets_by_ref: dict[str, set[str]] = {}
+    relay_hv_nets_by_ref: dict[str, set[str]] = {}
 
-    for des, comp in pcb.components.items():
+    for des in pcb.components:
         if des.upper().startswith("RLY"):
-            for p in comp.pads:
-                if p.net and not POWER_RAIL_RE.match(p.net) and "COIL" not in p.net.upper():
-                    hv_nets.add(p.net)
+            rinfo = classify_relay_pads(pcb, des)
+            relay_coil_nets_by_ref[des] = set(rinfo["coil_nets"])
+            relay_hv_nets_by_ref[des] = set(rinfo["hv_nets"])
+            hv_nets.update(rinfo["hv_nets"])
 
     for des, comp in sorted(pcb.components.items()):
         if placements and des in placements:
@@ -1391,11 +1403,14 @@ def synthesize_emc_keepouts_and_slots(
                     regions.append(RegionSpec(layer_id=clid, polygon=rj_poly, prohibit_types=p_types, name=f"ETH_RJ45_ISO_L{clid}_{des}"))
 
         # (4) Collect 220VAC Relay primary vs secondary pad X separation for barrier & milled slot!
+        #     Uses pure-topology coil/contact classification (100% immune to EasyEDA client auto-nets like `$2N14`!)
         if u_des.startswith("RLY") and pads_world:
-            lv = [pad for pad in pads_world if pad[-1] not in hv_nets and (
+            r_coil = relay_coil_nets_by_ref.get(des, set())
+            r_hv = relay_hv_nets_by_ref.get(des, set())
+            lv = [pad for pad in pads_world if pad[-1] in r_coil or (pad[-1] not in r_hv and (
                 POWER_RAIL_RE.match(pad[-1] or "") or "COIL" in (pad[-1] or "").upper()
-            )]
-            hv = [pad for pad in pads_world if pad[-1] in hv_nets]
+            ))]
+            hv = [pad for pad in pads_world if pad[-1] in r_hv or (pad[-1] in hv_nets and pad[-1] not in r_coil)]
             gaps = []
             if lv and hv:
                 for axis in (0, 1):
@@ -1441,7 +1456,7 @@ def synthesize_emc_keepouts_and_slots(
 
     # Synthesize unified 220VAC Primary<->Secondary 4-Layer No-Wires Barrier + Segmented 1.60mm (63 mil) Milled Slots!
     # v2.0.0: Clip all slots strictly inside board outline (>= 50 mil margin) and ensure 0 collision with pads/bodies!
-    bx1_b, by1_b, bx2_b, by2_b = pcb.board_bbox
+    bx1_b, by1_b, bx2_b, by2_b = board_bbox if board_bbox is not None else pcb.board_bbox
     slot_edge_guard = 50.0
     all_comp_boxes: list[tuple[str, tuple[float, float, float, float]]] = [
         (d_k, _comp_world_bbox(d_k)) for d_k in pcb.components
@@ -1490,12 +1505,12 @@ def synthesize_emc_keepouts_and_slots(
     if relay_lv_xs and relay_hv_xs:
         lv_edge = max(relay_lv_xs)
         hv_edge = min(relay_hv_xs)
-        if hv_edge - lv_edge >= 180.0:
+        if hv_edge - lv_edge >= 130.0:
             mid_x = 0.5 * (lv_edge + hv_edge)
-            y_lo = max(by1_b + slot_edge_guard, min(relay_ys) - 25.0)
-            y_hi = min(by2_b - slot_edge_guard, max(relay_ys) + 45.0)
-            bar_x0 = max(bx1_b + 20.0, lv_edge + 50.0)
-            bar_x1 = min(bx2_b - 20.0, hv_edge - 50.0)
+            y_lo = max(by1_b + slot_edge_guard, min(relay_ys) - 20.0)
+            y_hi = min(by2_b - slot_edge_guard, max(relay_ys) + 15.0)
+            bar_x0 = max(bx1_b + 20.0, lv_edge + 35.0)
+            bar_x1 = min(bx2_b - 20.0, hv_edge - 35.0)
             if bar_x1 - bar_x0 >= 20.0 and y_hi - y_lo >= 40.0:
                 bar_poly = _rect_poly(bar_x0, y_lo, bar_x1, y_hi)
                 for clid in copper_layers:
@@ -1618,47 +1633,41 @@ def auto_place_pcb(
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
     resized_dims: tuple[float, float] | None = None
     need_expand = cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * (2.6 if auto_resize_board else 1.65)
+    need_compact = False
+    if auto_resize_board and (board_plan is None or not board_plan.anchors) and not need_expand and len(comps) >= 40:
+        est_w, est_h = estimate_compact_board_size_mil(pcb)
+        if cur_bw * cur_bh > est_w * est_h * 1.15:
+            need_compact = True
+            bw, bh = est_w, est_h
+            bx1, by1, bx2, by2 = 0.0, 0.0, bw, bh
+            resized_dims = (bw, bh)
     if (board_plan is None or not board_plan.anchors) and need_expand:
         target_area = max(total_part_area * 2.6, 1_200_000.0)
         bw = _snap5(math.sqrt(target_area * 1.35))
         bh = _snap5(target_area / bw)
         bx1, by1, bx2, by2 = 0.0, 0.0, bw, bh
         resized_dims = (bw, bh)
-    else:
+    elif not need_compact:
         bw, bh = cur_bw, cur_bh
 
     margin = 65.0
     ix1, iy1, ix2, iy2 = bx1 + margin, by1 + margin, bx2 - margin, by2 - margin
 
     # Build signal net -> [(des, local_pad_dx, local_pad_dy, base_angle)] map
+    # Use pure-topology HV detection so client auto-nets (`$2N14` coil vs `$2N15/$2N16` contacts) never misclassify!
     net_members: dict[str, list[tuple[str, float, float, float]]] = {}
-    hv_refs: set[str] = set()
+    _hv_nets_true, hv_refs, relay_to_hv_conn = collect_true_hv_nets_and_refs(pcb)
     vcap_refs: set[str] = set()
     for des, c in comps.items():
         for p in c.pads:
             if not p.net:
                 continue
-            if is_hv_net_name(p.net):
-                hv_refs.add(des)
             if VCAP_OR_XTAL_RE.search(p.net) and des.upper().startswith(("C", "X", "Y")):
                 vcap_refs.add(des)
             if not POWER_RAIL_RE.match(p.net):
                 net_members.setdefault(p.net, []).append((des, p.x - c.x, p.y - c.y, c.angle))
-        if des.upper().startswith("RLY"):
-            hv_refs.add(des)
 
-    # Propagate HV membership from relays to their paired AC contact terminal blocks even if custom net names are used
-    relay_refs = sorted(d for d in comps if d.upper().startswith("RLY"))
     conn_set = {d for d in comps if d.upper().startswith(("CN", "J", "USB", "RJ", "SIM", "TB")) and not d.upper().startswith("JP")}
-    relay_to_hv_conn: dict[str, str] = {}
-    for rdes in relay_refs:
-        for p in comps[rdes].pads:
-            if not p.net or POWER_RAIL_RE.match(p.net) or "COIL" in p.net.upper():
-                continue
-            for peer_d, _, _, _ in net_members.get(p.net, []):
-                if peer_d in conn_set:
-                    hv_refs.add(peer_d)
-                    relay_to_hv_conn.setdefault(rdes, peer_d)
 
     fine_pitch_ics = {d for d, c in comps.items() if len(c.pads) >= 32}
 
@@ -1853,6 +1862,29 @@ def auto_place_pcb(
             masters.append(d)
 
     pos: dict[str, tuple[float, float, float, int]] = dict(anchored)
+
+    # 1a. Carbon-Grade Hierarchical 4-Edge + Multi-Channel Macro Floorplanner (`v3.1`)
+    #     Deterministically docks perimeter connectors, builds ruler-straight Opto-DI arrays,
+    #     2xN PMOS DO matrices + vertical fuse/TVS strips, 1:1 Y-aligned Relay HV columns,
+    #     left-to-right Power corridors, CAN/RS485 bridges, ETH/NFC islands, and MCU core halo!
+    carbon_locked: set[str] = set()
+    carbon_macro_counts: dict[str, int] = {}
+    carbon_sol = solve_carbon_hierarchical_layout(pcb, (bx1, by1, bx2, by2), anchored=anchored)
+    if carbon_sol["applicable"]:
+        for cref, cval in carbon_sol["placements"].items():
+            if cref not in xtal_macro_members:
+                pos[cref] = cval
+        carbon_locked = {r for r in carbon_sol["locked_refs"] if r not in xtal_macro_members}
+        carbon_macro_counts = dict(carbon_sol["macro_counts"])
+        # Remove carbon-locked components from free satellite / inline chains so SA never scrambles them!
+        for cl_ref in list(satellites):
+            if cl_ref in carbon_locked:
+                satellites.pop(cl_ref, None)
+        for cl_ref in list(inline_chains):
+            if cl_ref in carbon_locked:
+                inline_chains.pop(cl_ref, None)
+        # Keep any unclaimed passive masters free for SA/legalizer, lock placed ones!
+        subcircuit_macros_bound += sum(carbon_macro_counts.values())
 
     corner_pts = [
         (bx1 + 120.0, by1 + 120.0),
@@ -2160,8 +2192,8 @@ def auto_place_pcb(
             temp *= 0.996
 
     # 5. Deterministic Push-Apart Courtyard Legalization across ALL components
-    #    (Locks AN2867 crystal macros & HV relay columns while maintaining a 105-mil fanout moat around >=32-pin MCUs!)
-    locked_refs = set(connectors) | set(anchored) | set(xtal_macro_members) | locked_relays
+    #    (Locks Carbon macros, AN2867 crystal macros & HV relay columns while keeping MCU fanout moat!)
+    locked_refs = set(connectors) | set(anchored) | set(xtal_macro_members) | locked_relays | carbon_locked
     all_movable = [d for d in sorted(comps) if d not in fiducials]
 
     def _pair_clearance(da: str, db: str) -> float:
@@ -2538,10 +2570,15 @@ def auto_place_pcb(
             pos[d] = (cx_fix, cy_fix, nang, nlid)
 
     pos.update(anchored)
+    # Keep big ICs/connectors/relays/optos/PMOS rigid during final zero-overlap sweep while allowing minor 2-pin passive nudges if needed
+    carbon_rigid = {
+        r for r in carbon_locked
+        if r in comps and (len(comps[r].pads) >= 3 or r.upper().startswith(("CN", "J", "TB", "RLY", "JP", "U", "Q")))
+    }
     _legalize_zero_overlaps(
         comps,
         pos,
-        set(anchored) | set(connectors) | locked_relays | set(xtal_macro_members) | proximity_locked,
+        set(anchored) | set(connectors) | locked_relays | set(xtal_macro_members) | proximity_locked | carbon_rigid,
         all_movable,
         bx1,
         by1,
@@ -2571,7 +2608,7 @@ def auto_place_pcb(
 
     hpwl_after = _compute_hpwl(pos)
     silk_map = solve_pcb_silkscreen(pcb, pos)
-    keepouts, cutout_slots = synthesize_emc_keepouts_and_slots(pcb, pos)
+    keepouts, cutout_slots = synthesize_emc_keepouts_and_slots(pcb, pos, board_bbox=(bx1, by1, bx2, by2))
     crystal_tracks = synthesize_an2867_crystal_tracks(pcb, pos)
 
     updates: dict[str, PlacementUpdate] = {}
@@ -2786,17 +2823,48 @@ def run_pcb_place_file(
     seed: int = 42,
     auto_resize_board: bool = False,
     board_plan: BoardPlan | None = None,
+    auto_plan: bool = False,
 ) -> dict[str, Any]:
     from .quality_gate import audit_project_quality
 
     design_quality = audit_project_quality(project_path)
     if design_quality is not None and not design_quality["ok"]:
         return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
-    if design_quality is not None and board_plan is None:
-        return {"ok": False, "stage": "board-plan", "error": "Datasheet-profile layout requires a BoardPlan"}
 
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
+
+    auto_plan_path: str | None = None
+    auto_resized_for_plan: tuple[float, float] | None = None
+    if board_plan is None and auto_plan:
+        target_bbox = pcb.board_bbox
+        if auto_resize_board and len(pcb.components) >= 40:
+            est_w, est_h = estimate_compact_board_size_mil(pcb)
+            cur_bw = pcb.board_bbox[2] - pcb.board_bbox[0]
+            cur_bh = pcb.board_bbox[3] - pcb.board_bbox[1]
+            if cur_bw * cur_bh > est_w * est_h * 1.15 or cur_bw * cur_bh < est_w * est_h * 0.70:
+                target_bbox = (0.0, 0.0, est_w, est_h)
+                auto_resized_for_plan = (est_w, est_h)
+                pcb.board_bbox = target_bbox
+                pcb.board_outline = [(0.0, 0.0), (est_w, 0.0), (est_w, est_h), (0.0, est_h)]
+        raw_plan = synthesize_carbon_board_plan(pcb, target_bbox=target_bbox)
+        plan_dir = (out_path or project_path)
+        plan_dir = plan_dir.parent if plan_dir.is_file() else plan_dir
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        plan_file = plan_dir / "board-plan.auto.json"
+        import json as _json
+
+        plan_file.write_text(_json.dumps(raw_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        auto_plan_path = str(plan_file)
+        board_plan = load_board_plan(plan_file)
+
+    if design_quality is not None and board_plan is None:
+        return {
+            "ok": False,
+            "stage": "board-plan",
+            "error": "Datasheet-profile layout requires a BoardPlan (pass --plan <file> or --auto-plan to synthesize a Carbon BoardPlan automatically)",
+        }
+
     plan = auto_place_pcb(pcb, seed=seed, auto_resize_board=auto_resize_board, board_plan=board_plan)
     patch = PcbPatch(
         placements=plan["placements"],
@@ -2804,9 +2872,9 @@ def run_pcb_place_file(
         clear_existing_vias=True,
         clear_existing_regions=True,
         regions=plan["regions"],
-        cutouts=plan["cutout_slots"] if board_plan is not None else [],
-        clear_existing_cutouts=False,
-        board_size_mil=plan["board_size_mil"],
+        cutouts=plan["cutout_slots"],
+        clear_existing_cutouts=bool(plan["cutout_slots"]),
+        board_size_mil=plan["board_size_mil"] or auto_resized_for_plan,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
     from .provenance import record_build_provenance
@@ -2826,7 +2894,8 @@ def run_pcb_place_file(
             }
         }
     record_build_provenance(written, stage="pcb-place", extra=fab_extra)
-    has_hv_relay = any(
+    _hv_nets_chk, _hv_refs_chk, _rly_chk = collect_true_hv_nets_and_refs(pcb)
+    has_hv_relay = bool(_rly_chk) or any(
         ref.upper().startswith("RLY") and any(is_hv_net_name(pad.net) for pad in component.pads)
         for ref, component in pcb.components.items()
     )
@@ -2835,8 +2904,8 @@ def run_pcb_place_file(
         layout_failures.append("No pad-clear isolation slot was generated for the HV relay geometry")
     if board_plan is not None and design_quality is not None and not board_plan.proximity:
         layout_failures.append("Declare pad-to-pad proximity for critical peripherals in the board plan")
+    actual = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
     if board_plan is not None:
-        actual = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
         for anchor in board_plan.anchors:
             landed = actual.components.get(anchor.ref)
             if landed is None or math.dist((landed.x, landed.y), (anchor.x, anchor.y)) > 0.02 or abs(landed.angle % 360 - anchor.angle) > 0.01:
@@ -2847,14 +2916,19 @@ def run_pcb_place_file(
             ):
                 layout_failures.append(f"Requested anchor {anchor.ref} leaves part of its footprint outside the board")
         plan["stats"]["declared_channel_arrays"] = dict(board_plan.channel_arrays)
-    return {
+    layout_score = score_pcb_layout(actual)
+    out_res: dict[str, Any] = {
         "ok": not plan["violated_proximity"] and not layout_failures,
         "layout_failures": layout_failures,
         "pcb_title": pcb.title,
         "written_path": str(written),
         "violated_proximity": plan.get("violated_proximity") or [],
+        "layout_score": layout_score,
         "stats": plan["stats"],
     }
+    if auto_plan_path:
+        out_res["auto_board_plan_path"] = auto_plan_path
+    return out_res
 
 
 def run_keepout_gen_file(
