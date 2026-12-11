@@ -378,16 +378,23 @@ def test_carbon_a3_preset_one_shot_multi_zone_and_channels(tmp_path):
     assert len(sheets) == 2
     for idx_sh, sh in enumerate(sheets, 1):
         assert sh.size_name == "A3"
-        solid_boxes = [
+        bento_boxes = [
             r for r in sh.rects
-            if r.x2 <= sh.width + 25 and r.stroke_style == "SOLID"
+            if r.x2 <= sh.width + 25 and r.stroke_style == "SHORT_DASH"
             and not (r.x1 <= 15 and r.x2 >= sh.width - 15)
         ]
         magenta_titles = [t for t in sh.texts if t.x < sh.width and t.color.upper() == "#AA00AA"]
-        assert len(solid_boxes) >= (3 if idx_sh == 1 else 1)
-        assert len(magenta_titles) == len(solid_boxes)
+        assert len(bento_boxes) >= (3 if idx_sh == 1 else 1)
+        assert len(magenta_titles) == len(bento_boxes)
     assert res["summary"]["lint_score"] == 100
     assert res["summary"]["lint_errors"] == 0
+    assert res["standardization"]["lcsc_coverage_pct"] == 100.0
+    assert res["standardization"]["basic_parts"] > 0
+    # Verify standardized LCSC BOM attributes are embedded in the native .esch2 schematic
+    sch1_text = (out / "sch" / "Schematic1" / "01_电源电路.esch2").read_text(encoding="utf-8")
+    assert '"key":"Supplier Part"' in sch1_text
+    assert '"key":"Manufacturer Part"' in sch1_text
+    assert '"key":"Add into BOM"' in sch1_text
     aud = audit_schematic_canvas(out, strict_opc=True)
     assert aud["passed"] is True
     assert all(sh["netports"] == 0 for sh in aud["sheets"])
@@ -413,6 +420,7 @@ def test_carbon_atomic_decomposer_and_strict_opc_gate(tmp_path):
     assert res["sheet_count"] == 1
     assert res["summary"]["lint_score"] == 100
     assert res["summary"]["lint_errors"] == 0
+    assert res["standardization"]["lcsc_coverage_pct"] == 100.0
     assert res["canvas_audit"]["passed"] is True
     assert res["canvas_audit"]["summary"]["error_count"] == 0
     aud = audit_schematic_canvas(out, strict_opc=True)
@@ -421,12 +429,34 @@ def test_carbon_atomic_decomposer_and_strict_opc_gate(tmp_path):
     assert sum(sh["opcs"] for sh in aud["sheets"]) >= 6
     sheets = parse_schematics_from_docs(load_project_docs(out))
     assert len(sheets) == 1
-    solid_boxes = [
+    bento_boxes = [
         r for r in sheets[0].rects
-        if r.x2 <= sheets[0].width + 25 and r.stroke_style == "SOLID"
+        if r.x2 <= sheets[0].width + 25 and r.stroke_style == "SHORT_DASH"
         and not (r.x1 <= 15 and r.x2 >= sheets[0].width - 15)
     ]
     # Monolithic STM32H750 block auto-decomposes into MCU units + Crystal + Flash + SWD + Decoupling + Reset!
-    assert len(solid_boxes) >= 6
+    assert len(bento_boxes) >= 6
+
+
+def test_standardize_part_spec_auto_binds_jlcpcb_basic_and_hv_derating():
+    """Bare AI passives auto-bind verified JLCPCB Basic LCSC C-codes and respect >=50V derating on 24V rails."""
+    from agent_eda_flow.parts_catalog import standardize_part_spec
+
+    r_pt, auto_r = standardize_part_spec({
+        "id": "R1", "ref_prefix": "R", "value": "10k", "mpn": "10k", "lcsc": "", "footprint": "",
+        "pins": {"1": "VDD3V3", "2": "MCU_NRST"},
+    })
+    assert auto_r is True
+    assert r_pt["lcsc"] == "C25804"
+    assert r_pt["mpn"] == "0603WAF1002T5E"
+    assert r_pt["jlcpcb_part_class"] == "Basic Part"
+
+    c_hv, auto_c = standardize_part_spec({
+        "id": "C1", "ref_prefix": "C", "value": "10uF", "mpn": "10uF", "lcsc": "", "footprint": "",
+        "pins": {"1": "VDD24V", "2": "GND"},
+    })
+    assert auto_c is True
+    assert c_hv["lcsc"] == "C13585"
+    assert c_hv["footprint"] == "C1206"
 
 

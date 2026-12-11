@@ -40,6 +40,7 @@ from .eda_client_bridge import (
 )
 from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
+from .parts_catalog import standardize_part_spec
 from .physics_solver import solve_schematic_physics
 from .sch_engine import (
     audit_schematic_canvas,
@@ -657,8 +658,12 @@ def build_schematic_from_spec(
     design_parts: list[dict[str, Any]] = []
     meta_by_refdes: dict[str, dict[str, Any]] = {}
     hydrated_parts: list[str] = []
+    auto_standardized_parts: list[str] = []
 
     for pt in norm_parts:
+        pt, was_auto_std = standardize_part_spec(pt)
+        if was_auto_std:
+            auto_standardized_parts.append(f"{pt['id']}:{pt.get('lcsc')}({pt.get('mpn')})")
         d_entry = _build_design_part_entry(
             pt,
             use_client_lib=use_client_lib,
@@ -667,6 +672,17 @@ def build_schematic_from_spec(
             hydrated_cache_path=hydrated_cache_path,
             hydrated_log=hydrated_parts,
         )
+        if pt.get("lcsc"):
+            d_entry["lcsc"] = str(pt["lcsc"]).upper()
+            d_entry["supplier"] = str(pt.get("supplier") or "LCSC")
+        if pt.get("mpn"):
+            d_entry["mpn"] = str(pt["mpn"])
+        if pt.get("supplier_footprint"):
+            d_entry["supplierFootprint"] = str(pt["supplier_footprint"])
+        if pt.get("jlcpcb_part_class"):
+            d_entry["jlcpcbPartClass"] = str(pt["jlcpcb_part_class"])
+        if pt.get("dnp"):
+            d_entry["dnp"] = True
         if (strict_quality or schematic_only) and not use_client_lib and pt["value"] and re.fullmatch(r"(?:[RCL]|CN|JP)\d+", pt["id"]):
             d_entry["displayValue"] = True
         if sides := pin_sides.get(pt["id"]):
@@ -1068,6 +1084,15 @@ def build_schematic_from_spec(
         "sheet_count": len(built_sheet_names),
         "block_count": len(norm_blocks),
         "part_count": len(design_parts),
+        "standardization": {
+            "total_parts": len(norm_parts),
+            "lcsc_bound": sum(1 for p in norm_parts if p.get("lcsc")),
+            "lcsc_coverage_pct": round(100.0 * sum(1 for p in norm_parts if p.get("lcsc")) / max(1, len(norm_parts)), 1),
+            "basic_parts": sum(1 for p in norm_parts if p.get("jlcpcb_part_class") == "Basic Part"),
+            "dnp_parts": sum(1 for p in norm_parts if p.get("dnp")),
+            "auto_standardized": auto_standardized_parts,
+            "missing_lcsc": [p["id"] for p in norm_parts if not p.get("lcsc")],
+        },
         "hydrated_parts": hydrated_parts,
         "preserved_pcb_placements": kept_pcb_count,
         "offsheet_panels": panel_res["sheets_updated"],

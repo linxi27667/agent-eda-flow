@@ -301,6 +301,23 @@ function twoPinIsVertical(sym, rotation) {
   return Math.abs(a.y - b.y) > Math.abs(a.x - b.x);
 }
 
+function deviceBomAttributes(part) {
+  const attrs = {};
+  if (!part) return attrs;
+  if (part.lcsc) {
+    attrs['Supplier Part'] = String(part.lcsc);
+    attrs.Supplier = String(part.supplier || 'LCSC');
+  }
+  if (part.mpn || part.name) attrs['Manufacturer Part'] = String(part.mpn || part.name);
+  if (part.manufacturer) attrs.Manufacturer = String(part.manufacturer);
+  if (part.supplierFootprint) attrs['Supplier Footprint'] = String(part.supplierFootprint);
+  if (part.jlcpcbPartClass) attrs['JLCPCB Part Class'] = String(part.jlcpcbPartClass);
+  if (part.value) attrs.Value = String(part.value);
+  attrs['Add into BOM'] = part.dnp ? 'no' : 'yes';
+  attrs['Convert to PCB'] = part.convertToPcb === false ? 'no' : 'yes';
+  return attrs;
+}
+
 function placeSchematicComponent(em, project, pl, lib, design) {
   const sym = pl.sym;
   const entry = sym.entry;
@@ -342,6 +359,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     design._syncByRef = design._syncByRef || {};
     design._nextUidNum = design._nextUidNum || 100;
   }
+
   const existingSync = design && design._syncByRef ? design._syncByRef[syncRef] : null;
   const uniqueId = design ? ('gge' + (design._nextUidNum++)) : E.nextUniqueId(em.lines);
   const deviceUuid = existingSync
@@ -349,6 +367,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     : (pl.part.multiUnitBase && design && design.multiUnits[pl.part.multiUnitBase])
       ? (() => { const m = design.multiUnits[pl.part.multiUnitBase]; if (!m.deviceUuid) m.deviceUuid = E.uuid16(); return m.deviceUuid; })()
       : E.uuid16();
+  const devAttrs = deviceBomAttributes(pl.part);
   const deviceDoc = existingSync
     ? existingSync.deviceDoc
     : E.buildDeviceDoc({
@@ -361,6 +380,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
         symbolName: entry.title || entry.name,
         footprintUuid: fpEntry ? fpEntry.footprintUuid : undefined,
         footprintName: fpEntry ? (fpEntry.title || fpEntry.name) : undefined,
+        attributes: devAttrs,
         tags: [],
         source: E.makeSource(E.uuid32(), project.index.owner_uuid),
         client: project.client,
@@ -400,6 +420,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     symbolUuid: entry.symbolUuid,
     deviceUuid,
     deviceName: deviceTitle,
+    deviceAttrs: devAttrs,
     displayName: pl.part.displayValue ? pl.part.value : null,
     footprintUuid: fpEntry ? fpEntry.footprintUuid : null,
     // a multi-part unit stores the BASE designator (U34); the client appends
@@ -475,6 +496,7 @@ function placePcbComponent(em, project, design, pl, lib, opts) {
     symbolName: sym.entry.title || sym.name,
     footprintUuid: fpEntry.footprintUuid,
     footprintName: fpEntry.title || fpEntry.name,
+    attributes: deviceBomAttributes(part),
     tags: [],
     source: E.makeSource(E.uuid32(), project.index.owner_uuid),
     client: project.client,
@@ -777,14 +799,15 @@ function main() {
   // one-line functional description under its title
   const zoneStyle = (design.frame && design.frame.zoneStyle) || (design.frame && design.frame.cleanSchematic ? 'carbon' : 'dashed');
   const carbonZones = zoneStyle === 'carbon';
+  const zoneStroke = (design.frame && design.frame.zoneStroke) || 'SHORT_DASH';
   for (const b of blocks) {
     if (b.skipFrame) continue;
     const em = emitters.get(b.sheet);
     const bw = Math.abs(b.rect.x2 - b.rect.x1);
-    // Carbon style: crisp SOLID #000000 partition box + #AA00AA bold magenta header at top-left
+    // Carbon Bento style: crisp #000000 dashed partition box (SHORT_DASH by default, or SOLID via frame.zoneStroke) + #AA00AA bold header
     em.addLines([E.schRectLine({
       x1: b.rect.x1, y1: b.rect.y1, x2: b.rect.x2, y2: b.rect.y2,
-      ...(carbonZones ? { strokeColor: '#000000', strokeStyle: 'SOLID', strokeWidth: 1.2 } : {}),
+      ...(carbonZones ? { strokeColor: '#000000', strokeStyle: zoneStroke, strokeWidth: 1.2 } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     em.addLines([E.schTextLine({

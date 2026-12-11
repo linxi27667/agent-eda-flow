@@ -1013,6 +1013,13 @@ function schComponentBlock(v) {
   line('ATTR', attrNull('Reuse Block', null, 32, v.compId), randId());
   line('ATTR', attrNull('Group ID', null, 33, v.compId), randId());
   line('ATTR', attrNull('Channel ID', null, 34, v.compId), randId());
+  if (v.deviceAttrs && typeof v.deviceAttrs === 'object') {
+    let az = 40;
+    for (const [ak, av] of Object.entries(v.deviceAttrs)) {
+      if (av === undefined || av === null || av === '') continue;
+      line('ATTR', attrNull(ak, String(av), az++, v.compId), randId());
+    }
+  }
   return { lines, nextTicket: t };
 }
 
