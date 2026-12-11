@@ -415,7 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     p_sbld = sub.add_parser("sch-build", help="Build multi-sheet Bento .eprj3 schematic + #D60000 layout panels from an Agent-authored structured circuit JSON")
     p_sbld.add_argument("--spec", required=True, help="Path to Agent-authored schematic spec JSON (agent-eda-flow/sch-spec/v1)")
     p_sbld.add_argument("--out-dir", required=True, help="Output .eprj3 project directory")
-    p_sbld.add_argument("--use-client-lib", action="store_true", help="Place live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client")
+    p_sbld.add_argument("--use-client-lib", action="store_true", help="Force live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client (default: auto when client is running)")
+    p_sbld.add_argument("--offline", action="store_true", help="Force offline portable symbol/footprint synthesis (skip live EasyEDA Pro SYS_LIB client)")
     p_sbld.add_argument("--no-auto-hydrate", action="store_true", help="Disable automatic live SYS_LIB pinout/pad hydration for out-of-catalog LCSC C-codes")
     p_sbld.add_argument("--json", action="store_true")
 
@@ -986,10 +987,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "sch-build":
         spec_obj = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        client_lib_mode: bool | str = False if getattr(args, "offline", False) else (True if args.use_client_lib else "auto")
         sb_res = build_schematic_from_spec(
             spec_obj,
             Path(args.out_dir),
-            use_client_lib=args.use_client_lib,
+            use_client_lib=client_lib_mode,
             auto_hydrate=(not args.no_auto_hydrate),
         )
         print(json.dumps(sb_res, ensure_ascii=False, indent=2))

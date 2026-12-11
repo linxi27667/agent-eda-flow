@@ -322,20 +322,25 @@ function runErc(dir, opts) {
     }
   }
 
-  // E005 / E006 — PCB agreement
+  // E005 / E006 — PCB agreement (strict 1-to-1 bijection for client auto-named unlabeled local nets)
   if (options.pcb !== false && all.pcb.length) {
     const schByPin = new Map();
+    const schNamedNets = new Set();
     for (const s of all.perSheet) {
       for (const n of s.netlist.nets) {
+        if ((n.flags || 0) > 0) schNamedNets.add(n.name);
         for (const p of n.pins) if (p.ref !== '?') schByPin.set(`${norm(p.ref)}.${p.num}`, n.name);
       }
     }
+    const isClientAutoNet = (n) => /^\$\d+N\d+$/.test(String(n || ''));
     for (const p of all.pcb) {
       const pcbByPin = new Map();
       for (const pad of p.netlist.pads) {
         if (pad.net) pcbByPin.set(`${norm(pad.ref)}.${pad.num}`, pad.net);
       }
       const pcbRefs = new Set(p.netlist.pads.map((x) => norm(x.ref)));
+      const schToPcbAuto = new Map();
+      const pcbAutoToSch = new Map();
       for (const [pin, net] of schByPin) {
         const pcbNet = pcbByPin.get(pin);
         if (pcbNet === undefined) {
@@ -349,6 +354,15 @@ function runErc(dir, opts) {
           continue;
         }
         if (pcbNet !== net) {
+          if (isClientAutoNet(pcbNet) && !schNamedNets.has(net)) {
+            const prevPcb = schToPcbAuto.get(net);
+            const prevSch = pcbAutoToSch.get(pcbNet);
+            if ((!prevPcb || prevPcb === pcbNet) && (!prevSch || prevSch === net)) {
+              schToPcbAuto.set(net, pcbNet);
+              pcbAutoToSch.set(pcbNet, net);
+              continue;
+            }
+          }
           errors.push({
             id: 'E006',
             msg: `PCB pad ${pin} is on net "${pcbNet}" but the schematic puts it on "${net}"`,

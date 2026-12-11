@@ -26,8 +26,10 @@ function compare(all, baseOf, noConnect = new Set()) {
   const schByPin = new Map();   // "REF.pin" -> net
   const schNets = new Map();    // net -> Set("REF.pin")
   const schNetsByRef = new Map(); // REF -> Set(net)
+  const schNamedNets = new Set(); // nets with a power flag / off-page port (must match exact name on PCB)
   for (const s of all.perSheet) {
     for (const net of s.netlist.nets) {
+      if ((net.flags || 0) > 0) schNamedNets.add(net.name);
       for (const p of net.pins) {
         if (p.ref === '?') continue;
         const nRef = norm(p.ref);
@@ -55,7 +57,10 @@ function compare(all, baseOf, noConnect = new Set()) {
       if (!pad.net) { if (!noConnect.has(key)) netless.push(key); continue; }
       pcbByPin.set(key, pad.net);
     }
-    // per-pad agreement
+    // per-pad agreement (with strict 1-to-1 isomorphism for client auto-named local nets `$1N...`)
+    const isClientAutoNet = (n) => /^\$\d+N\d+$/.test(String(n || ''));
+    const schToPcbAuto = new Map();
+    const pcbAutoToSch = new Map();
     for (const [key, net] of schByPin) {
       const ref = key.split('.')[0];
       if (!pcbByPin.has(key)) {
@@ -72,6 +77,15 @@ function compare(all, baseOf, noConnect = new Set()) {
       }
       const pcbNet = pcbByPin.get(key);
       if (pcbNet !== net) {
+        if (isClientAutoNet(pcbNet) && !schNamedNets.has(net)) {
+          const prevPcb = schToPcbAuto.get(net);
+          const prevSch = pcbAutoToSch.get(pcbNet);
+          if ((!prevPcb || prevPcb === pcbNet) && (!prevSch || prevSch === net)) {
+            schToPcbAuto.set(net, pcbNet);
+            pcbAutoToSch.set(pcbNet, net);
+            continue;
+          }
+        }
         issues.push({ code: 'NET_MISMATCH', pin: key, net, pcbNet, pcb: pcbDoc.pcb,
           msg: `${key}: schematic net "${net}" ≠ PCB net "${pcbNet}"`,
           fix: `re-run build.js --force; if it persists, fix parts[].pins of ${ref}` });
@@ -84,8 +98,9 @@ function compare(all, baseOf, noConnect = new Set()) {
         const ref = dotIdx >= 0 ? key.slice(0, dotIdx) : key;
         const padNum = dotIdx >= 0 ? key.slice(dotIdx + 1) : '';
         // Skip anonymous EasyEDA Pro SYS_LIB thermal via / EP sub-pads (`e36..e39`) when the
-        // part's schematic symbol already owns that net on another physical pin (e.g. GND).
-        if (/^e\d+$/.test(padNum) && schNetsByRef.get(ref)?.has(net)) continue;
+        // part's schematic symbol already owns that net (or its mapped client auto-net).
+        const mappedSch = pcbAutoToSch.get(net);
+        if (/^e\d+$/.test(padNum) && (schNetsByRef.get(ref)?.has(net) || (mappedSch && schNetsByRef.get(ref)?.has(mappedSch)))) continue;
         issues.push({ code: 'EXTRA_PAD', pin: key, net, pcb: pcbDoc.pcb,
           msg: `PCB pad ${key} is on net "${net}" but the schematic has no such pin`,
           fix: `add pin ${padNum} to parts[].pins of ${ref}, or use a symbol whose pins match the footprint` });

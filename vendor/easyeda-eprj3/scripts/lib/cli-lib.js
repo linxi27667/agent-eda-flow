@@ -25,7 +25,24 @@
  */
 const CLI = require('./cli');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+const CACHE_FILE = path.join(os.tmpdir(), 'agent-eda-syslib-geo-cache-v1.json');
+
+function readGeoCache() {
+  try {
+    return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeGeoCache(cache) {
+  try {
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache), 'utf8');
+  } catch (e) { /* best effort */ }
+}
 
 const GEOMETRY_HELPER = `
 async function try2(fn) {
@@ -68,10 +85,23 @@ async function pcbsOf() {
  *  requests: [{ key, name?, lcsc? }] -> [{key, name, uuid, libraryUuid,
  *  designator, symbol:{bbox,pins}, footprint:{bbox,pads}}] */
 function resolveDevices(requests, opts) {
-  const info = CLI.requireCli(opts);
-  const session = CLI.openProject(info.bin, null);
-  try {
-    const code = `
+  const cache = (opts && opts.noCache) ? {} : readGeoCache();
+  const hitByKey = new Map();
+  const missing = [];
+  for (const r of requests || []) {
+    const ck = JSON.stringify([String(r.lcsc || '').toUpperCase(), String(r.name || ''), String(r.subPartName || '')]);
+    if (cache[ck] && cache[ck].symbol && !cache[ck].error) {
+      hitByKey.set(r.key, Object.assign({}, cache[ck], { key: r.key }));
+    } else {
+      missing.push(Object.assign({}, r, { _ck: ck }));
+    }
+  }
+  if (missing.length) {
+    const info = CLI.requireCli(opts);
+    const session = CLI.openProject(info.bin, null);
+    let fresh;
+    try {
+      const code = `
 ${GEOMETRY_HELPER}
 const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
 await eda.lib_LibrariesList.getAllLibrariesList().catch(() => {});
@@ -105,10 +135,23 @@ for (const r of reqs) {
 }
 return out;
 `;
-    return CLI.invoke(info.bin, session, code, { args: { reqs: requests }, timeout: Number((opts && opts.timeout) || 180000) });
-  } finally {
-    CLI.closeSession(info.bin, session);
+      fresh = CLI.invoke(info.bin, session, code, { args: { reqs: missing }, timeout: Number((opts && opts.timeout) || 240000) });
+    } finally {
+      CLI.closeSession(info.bin, session);
+    }
+    const ckByKey = new Map(missing.map((m) => [m.key, m._ck]));
+    let dirty = false;
+    for (const item of fresh || []) {
+      hitByKey.set(item.key, item);
+      const ck = ckByKey.get(item.key);
+      if (ck && item.symbol && !item.error) {
+        cache[ck] = item;
+        dirty = true;
+      }
+    }
+    if (dirty && !(opts && opts.noCache)) writeGeoCache(cache);
   }
+  return (requests || []).map((r) => hitByKey.get(r.key) || { key: r.key, error: 'not resolved' });
 }
 
 /** Split a plan into invocations small enough for a Windows command line
@@ -168,6 +211,87 @@ function stripEmptyShells(projectDir) {
   };
   visit(projectDir);
   return removed;
+}
+
+/** Reset stale hardcoded Name overrides on SYS_LIB schematic instances whose
+ *  embedded DEVICE defines a formula Name (`={Value}` / `={Manufacturer Part}`).
+ *  Some SYS_LIB symbols (e.g. CC0603KRX7R9BB104, CL31A106KBHNNNE, SMCJ33CA) bake
+ *  a literal Name attr inside the symbol; updateAttribute copies it onto the
+ *  instance, overriding `={Value}` (showing ugly MPN instead of `100nF`) and
+ *  triggering EasyEDA Pro's ATTRMATCHCODE warning. Setting `value: null`
+ *  restores clean formula inheritance identical to clean SYS_LIB parts. */
+function normalizeLibraryNameAttrs(projectDir) {
+  let fixed = 0;
+  const visit = (dir) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      const file = path.join(dir, ent.name);
+      if (ent.isDirectory()) { visit(file); continue; }
+      if (!/\.esch2$/i.test(ent.name)) continue;
+      const raw = fs.readFileSync(file, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      // Pass 1: find embedded DEVICE docs with formula Name (`={...}`) and map compId -> deviceUuid
+      const formulaDevices = new Set();
+      let curDocType = null;
+      let curDocUuid = null;
+      let inMainDoc = false;
+      const compDevice = new Map();
+      for (const line of lines) {
+        const sep = line.indexOf('||');
+        if (sep <= 0) continue;
+        let head, body;
+        try {
+          head = JSON.parse(line.slice(0, sep));
+          body = JSON.parse(line.slice(sep + 2).replace(/\|+$/, '') || '{}');
+        } catch (e) { continue; }
+        if (head.type === 'DOCHEAD') {
+          curDocType = body.docType || null;
+          curDocUuid = body.uuid || null;
+          inMainDoc = curDocType === 'SCH_PAGE';
+          continue;
+        }
+        if (curDocType === 'DEVICE' && head.type === 'META') {
+          const nm = body && body.attributes && body.attributes.Name;
+          if (typeof nm === 'string' && nm.startsWith('={')) {
+            formulaDevices.add(curDocUuid);
+          }
+        } else if (inMainDoc && head.type === 'ATTR' && body.key === 'Device' && body.parentId && body.value) {
+          compDevice.set(body.parentId, body.value);
+        }
+      }
+      if (!formulaDevices.size) continue;
+      // Pass 2: clear hardcoded Name overrides on SCH_PAGE instances of formula devices
+      inMainDoc = false;
+      let dirty = false;
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const sep = line.indexOf('||');
+        if (sep <= 0) continue;
+        let head, body;
+        try {
+          head = JSON.parse(line.slice(0, sep));
+          body = JSON.parse(line.slice(sep + 2).replace(/\|+$/, '') || '{}');
+        } catch (e) { continue; }
+        if (head.type === 'DOCHEAD') {
+          inMainDoc = body.docType === 'SCH_PAGE';
+          continue;
+        }
+        if (inMainDoc && head.type === 'ATTR' && body.key === 'Name' && body.parentId
+          && formulaDevices.has(compDevice.get(body.parentId))
+          && typeof body.value === 'string' && body.value.length && !body.value.startsWith('={')) {
+          body.value = null;
+          body.keyVisible = null;
+          lines[i] = line.slice(0, sep + 2) + JSON.stringify(body) + '|';
+          fixed += 1;
+          dirty = true;
+        }
+      }
+      if (dirty) fs.writeFileSync(file, lines.join('\n'), 'utf8');
+    }
+  };
+  visit(projectDir);
+  return fixed;
 }
 
 /** Rewrite the BOARD_OUTLINE rectangle in the project's main PCB document.
@@ -233,11 +357,24 @@ function placeInstances(projectDir, placement, opts) {
     nc: { marked: [], failed: [] }
   };
   const timeout = Number((opts && opts.timeout) || 600000);
+  // Flush all modified schematic pages to disk: sch_SourcePrimitive* writes to
+  // the client's in-memory source store and only persists to .esch2 once each
+  // page is opened (loading the updated source store) and saved.
+  const flushSchPages = (session, pageNames) => {
+    const uniqPages = [...new Set((pageNames || []).filter(Boolean))];
+    CLI.invoke(info.bin, session, FLUSH_SCH_PAGES, {
+      args: { pageNames: uniqPages },
+      timeout
+    });
+    results.batches += 1;
+  };
   // Designator/name rows go through the source API (updateAttribute): the
   // positions are derived from the authored schematic but applied by the client, so
   // they also cover symbols the client placed itself.
   const applyAttrs = (session) => {
+    const touchedPages = new Set();
     for (const chunk of chunkBySize(placement.attrPlan || [], 9000)) {
+      for (const a of chunk) if (a.pageName) touchedPages.add(a.pageName);
       const at = CLI.invoke(info.bin, session, UPDATE_ATTRS, {
         args: { plan: { schematicName: placement.schematicName, attrs: chunk } },
         timeout
@@ -245,6 +382,7 @@ function placeInstances(projectDir, placement, opts) {
       results.attrs.push(...((at && at.attrs) || []));
       results.batches += 1;
     }
+    if (touchedPages.size) flushSchPages(session, [...touchedPages]);
   };
   // No-connect markers are client-managed state (not expressible in the source
   // records), so they are applied through sch_PrimitivePin.modify after the
@@ -297,8 +435,19 @@ function placeInstances(projectDir, placement, opts) {
         results.wires.push(...((wr && wr.wires) || []));
         results.batches += 1;
       }
-      // no PCB pass will reopen the project: apply the rows here
-      if (!(placement.pcbPlan || []).length) { applyAttrs(session); applyNc(session); }
+      const touchedPages = [
+        ...(placement.sch || []).map((s) => s.pageName),
+        ...(placement.flagPlan || []).map((f) => f.pageName),
+        ...(placement.wirePlan || []).map((w) => w.pageName)
+      ];
+      // no PCB pass will reopen the project: apply attrs before flushing pages
+      if (!(placement.pcbPlan || []).length) {
+        applyAttrs(session);
+        flushSchPages(session, touchedPages);
+        applyNc(session);
+      } else {
+        flushSchPages(session, touchedPages);
+      }
     } finally {
       CLI.closeSession(info.bin, session);
     }
@@ -348,6 +497,7 @@ function placeInstances(projectDir, placement, opts) {
     // footprints had to be deleted): the client leaves empty shells behind.
     results.shellsRemoved = stripEmptyShells(projectDir);
   }
+  results.nameAttrsFixed = normalizeLibraryNameAttrs(projectDir);
   return results;
 }
 
@@ -365,29 +515,11 @@ for (const w of plan.wires || []) {
     if (line.length < 2) continue;
     try {
       const opts = { projectId, schematicName: sch.name, pageName: w.pageName, line };
-      if (w.net) opts.net = w.net;
+      if (w.net && !w.hideLabel) opts.net = w.net;
       const r = await eda.sch_SourcePrimitiveWire.add(opts);
       const wid = r && r.value && r.value.primitiveId;
       out.wires.push({ net: w.net, ok: !!(r && r.ok !== false), id: wid });
       if (!r || r.ok === false) out.wires[out.wires.length - 1].error = r && r.error;
-      // A wire landing on a same-net port would repeat the port's own printed
-      // name. The client's add() always turns the label on, so flip its
-      // visibility attribute back off; the NET value stays, keeping the
-      // netlister link intact.
-      if (w.net && w.hideLabel && wid) {
-        try {
-          const attrs = await eda.sch_PrimitiveAttribute.getAll(wid);
-          for (const a of attrs || []) {
-            const key = typeof a.getState_Key === 'function' ? a.getState_Key() : a.key;
-            const val = typeof a.getState_Value === 'function' ? a.getState_Value() : a.value;
-            if (key !== 'Name' && key !== 'NET' && val !== w.net) continue;
-            const aid = a.primitiveId || a.id;
-            if (aid) await eda.sch_PrimitiveAttribute.modify(aid, { valueVisible: false });
-          }
-        } catch (e) {
-          // label stays visible — the net itself is correct
-        }
-      }
     } catch (e) {
       out.wires.push({ net: w.net, ok: false, error: String(e && e.message || e) });
     }
@@ -449,15 +581,28 @@ for (const s of plan.sch || []) {
       designator: s.designator,
       rotation: s.rotation || 0
     });
-    out.symbols.push({ ref: s.designator, ok: !!(r && r.ok !== false), id: r && r.primitiveId });
+    out.symbols.push({ ref: s.designator, ok: !!(r && r.ok !== false), id: r && ((r.value && r.value.primitiveId) || r.primitiveId) });
     if (!r || r.ok === false) out.symbols[out.symbols.length - 1].error = r && r.error;
   } catch (e) {
     out.symbols.push({ ref: s.designator, ok: false, error: String(e && e.message || e) });
   }
 }
-// the import reads the schematic source: persist the symbols first
-await eda.sch_Document.save().catch(() => {});
 return out;
+`;
+
+const FLUSH_SCH_PAGES = `
+${READY_HELPER}
+const want = new Set((__CLI__.args && __CLI__.args.pageNames) || []);
+const pages = await pagesOf();
+const targets = want.size ? pages.filter((p) => want.has(p.name)) : pages;
+const saved = [];
+for (const p of targets) {
+  await eda.dmt_EditorControl.openDocument(p.uuid);
+  await new Promise((r) => setTimeout(r, 450));
+  const ok = await eda.sch_Document.save().catch(() => false);
+  saved.push({ page: p.name, ok: !!ok });
+}
+return { saved };
 `;
 
 const IMPORT_PCB = `
@@ -613,22 +758,28 @@ for (const [pageName, items] of byPage) {
     if (!comps.length) await new Promise((r) => setTimeout(r, 500));
   }
   for (const it of items) {
-    let comp = null;
+    const matched = [];
     for (const c of comps) {
       const d = c.getState_Designator ? String(c.getState_Designator()) : '';
       if (!d) continue;
       if (d === it.designator || d.indexOf(it.designator + '.') === 0
-        || new RegExp('^' + it.designator + '[A-Z]$').test(d)) { comp = c; break; }
+        || new RegExp('^' + it.designator + '[A-Z]$').test(d)) { matched.push(c); }
     }
-    const id = comp && (comp.getState_PrimitiveId ? comp.getState_PrimitiveId() : comp.primitiveId);
-    if (!id) {
+    if (!matched.length) {
       out.failed.push({ ref: it.designator, error: 'component not found on ' + page.name });
       continue;
     }
-    let pins = [];
-    try { pins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(id); } catch (e) { pins = []; }
+    const pins = [];
+    for (const comp of matched) {
+      const id = comp && (comp.getState_PrimitiveId ? comp.getState_PrimitiveId() : comp.primitiveId);
+      if (!id) continue;
+      try {
+        const upins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(id);
+        if (Array.isArray(upins)) pins.push(...upins);
+      } catch (e) { /* skip unit */ }
+    }
     for (const num of it.pins || []) {
-      const pin = (pins || []).find((p) => String(p.pinNumber) === String(num));
+      const pin = pins.find((p) => String(p.pinNumber) === String(num));
       if (!pin || !pin.primitiveId) {
         out.failed.push({ ref: it.designator, pin: String(num), error: 'pin not found' });
         continue;
@@ -753,5 +904,5 @@ for (const v of arr) {
 return { passed: counts.fatalError === 0 && counts.error === 0, counts, violations };
 `;
 
-module.exports = { resolveDevices, placeInstances, schDrc, stripEmptyShells, resizeBoardOutline };
+module.exports = { resolveDevices, placeInstances, schDrc, stripEmptyShells, normalizeLibraryNameAttrs, resizeBoardOutline };
 

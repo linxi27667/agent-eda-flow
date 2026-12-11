@@ -1485,7 +1485,17 @@ def route_datasheet_schematic_wires(
                 pdir = (-1.0 if idx_p == 0 else 1.0, 0.0)
             if isinstance(pin.get("rotation"), (int, float)):
                 inward = (pin["rotation"] + rot) % 360
-                pdir = {0: (-1.0, 0.0), 90: (0.0, -1.0), 180: (1.0, 0.0), 270: (0.0, 1.0)}.get(inward, pdir)
+                cand = {0: (-1.0, 0.0), 90: (0.0, -1.0), 180: (1.0, 0.0), 270: (0.0, 1.0)}.get(inward)
+                if cand is not None:
+                    # Offline .esch2 PIN.rotation points inward while live SYS_LIB getGeometry
+                    # reports outward rotation on many symbols. Ensure pdir ALWAYS points AWAY
+                    # from the symbol body center (never straight into body_rect!).
+                    bcx = (body_rect[0] + body_rect[2]) / 2.0
+                    bcy = (body_rect[1] + body_rect[3]) / 2.0
+                    dot = cand[0] * (px - bcx) + cand[1] * (py - bcy)
+                    if dot < -0.5:
+                        cand = (-cand[0], -cand[1])
+                    pdir = cand
 
             p_rec = {
                 "ref": ref,

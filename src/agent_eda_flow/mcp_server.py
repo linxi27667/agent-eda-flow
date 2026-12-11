@@ -650,7 +650,7 @@ TOOLS: list[dict[str, Any]] = [
                 "spec": {"type": "object", "description": "Agent-authored structured circuit spec (board_name, board, sheets, block_instances, parts)"},
                 "spec_path": {"type": "string", "description": "Alternative path to spec JSON file"},
                 "out_dir": {"type": "string"},
-                "use_client_lib": {"type": "boolean", "description": "Place live EasyEDA Pro SYS_LIB symbols & 3D footprints via installed desktop client"},
+                "use_client_lib": {"type": ["boolean", "string"], "description": "Place authentic EasyEDA Pro SYS_LIB symbols, official PCB footprints & 3D models via desktop client ('auto' default: uses live SYS_LIB automatically when EasyEDA Pro client is running; pass false for offline CI builds)"},
                 "auto_hydrate": {"type": "boolean", "description": "Auto-hydrate out-of-catalog LCSC C-codes from live EasyEDA Pro SYS_LIB (default true)"},
             },
             "required": ["out_dir"],
@@ -1126,7 +1126,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return build_schematic_from_spec(
             spec_obj,
             Path(str(args["out_dir"])),
-            use_client_lib=bool(args.get("use_client_lib", False)),
+            use_client_lib=args.get("use_client_lib", "auto"),
             auto_hydrate=bool(args.get("auto_hydrate", True)),
         )
     if name == "eda_sch_patch":

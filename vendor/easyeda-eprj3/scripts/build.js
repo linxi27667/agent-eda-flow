@@ -848,17 +848,6 @@ function main() {
   const powerEntries = new Map();
   const flagPlan = [];
   for (const flag of routed.flags) {
-    if (clientBuild) {
-      flagPlan.push({
-        pageName: sheetTitleBySheet.get(flag.sheet || 1) || `P${flag.sheet || 1}`,
-        net: flag.net,
-        x: flag.x,
-        y: flag.y,
-        type: flag.style === 'down' && powerFlagKind(flag.net) === 'Power' ? 'Ground' : powerFlagKind(flag.net),
-        rotation: flag.rot
-      });
-      continue;
-    }
     if (!powerEntries.has(flag.net)) {
       const entry = require('./lib/entries').buildPowerEntry(project, flag.net, flag.style);
       project.saveLibrary(entry);
@@ -883,27 +872,69 @@ function main() {
     placeNetPort(emitters.get(port.sheet || 1), project, port, portEntries.get(kind));
   }
 
+  // Emit wires directly into .esch2 using E.wireBlock (even for client builds):
+  // EasyEDA Pro 4.1.128's sch_SourcePrimitiveWire.add splits segments into isolated
+  // WIRE primitives that do not electrically merge at corners/T-junctions, whereas
+  // grouped E.wireBlock records share one lineGroup per connected network and link
+  // cleanly with client-placed SYS_LIB symbols, flags, and importChanges.
   const wirePlan = [];
+  const ptKey = (x, y) => `${Math.round(x * 1000)},${Math.round(y * 1000)}`;
+  const bySheetNet = new Map();
   for (const w of routed.wires) {
-    const em = emitters.get(w.sheet);
-    if (clientBuild) {
-      const [first] = w.segs;
-      wirePlan.push({
-        pageName: sheetTitleBySheet.get(w.sheet), net: w.net, hideLabel: !w.label,
-        chains: [[first.x1, first.y1, ...w.segs.flatMap((seg) => [seg.x2, seg.y2])]]
-      });
-      continue;
+    const k = `${w.sheet}\0${w.net}`;
+    if (!bySheetNet.has(k)) bySheetNet.set(k, { sheet: w.sheet, net: w.net, label: false, segs: [] });
+    const g = bySheetNet.get(k);
+    if (w.label) g.label = true;
+    for (const s of w.segs) g.segs.push(s);
+  }
+  for (const g of bySheetNet.values()) {
+    const em = emitters.get(g.sheet);
+    // Split segments of (sheet, net) into connected components so each connected
+    // wire tree shares one WIRE lineGroup (required for Pro's electrical engine).
+    const n = g.segs.length;
+    const parent = Array.from({ length: n }, (_, i) => i);
+    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    const unite = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; };
+    const byPt = new Map();
+    for (let i = 0; i < n; i += 1) {
+      const s = g.segs[i];
+      for (const pk of [ptKey(s.x1, s.y1), ptKey(s.x2, s.y2)]) {
+        if (byPt.has(pk)) unite(i, byPt.get(pk));
+        else byPt.set(pk, i);
+      }
     }
-    const block = E.wireBlock({
-      segs: w.segs.map((s) => ({ startX: s.x1, startY: s.y1, endX: s.x2, endY: s.y2 })),
-      net: w.net,
-      netVisible: w.label,
-      cleanSchematic: design.frame?.cleanSchematic === true,
-      zIndex: em.nextZ(),
-      ticketBase: em.nextTicket() - 1
-    });
-    em.addLines(block.lines);
-    em.t = block.nextTicket + 1;
+    // Also unite T-junctions where an endpoint of one segment lies on another segment.
+    for (let i = 0; i < n; i += 1) {
+      const a = g.segs[i];
+      for (let j = i + 1; j < n; j += 1) {
+        if (find(i) === find(j)) continue;
+        const b = g.segs[j];
+        if (G.pointSegDist({ x: a.x1, y: a.y1 }, b) < G.EPS
+          || G.pointSegDist({ x: a.x2, y: a.y2 }, b) < G.EPS
+          || G.pointSegDist({ x: b.x1, y: b.y1 }, a) < G.EPS
+          || G.pointSegDist({ x: b.x2, y: b.y2 }, a) < G.EPS) {
+          unite(i, j);
+        }
+      }
+    }
+    const comps = new Map();
+    for (let i = 0; i < n; i += 1) {
+      const r = find(i);
+      if (!comps.has(r)) comps.set(r, []);
+      comps.get(r).push(g.segs[i]);
+    }
+    for (const segs of comps.values()) {
+      const block = E.wireBlock({
+        segs: segs.map((s) => ({ startX: s.x1, startY: s.y1, endX: s.x2, endY: s.y2 })),
+        net: g.net,
+        netVisible: g.label,
+        cleanSchematic: design.frame?.cleanSchematic === true,
+        zIndex: em.nextZ(),
+        ticketBase: em.nextTicket() - 1
+      });
+      em.addLines(block.lines);
+      em.t = block.nextTicket + 1;
+    }
   }
 
   for (const em of emitters.values()) em.flush();
@@ -980,6 +1011,18 @@ function main() {
           return { x: pl.x + r.x, y: pl.y + r.y };
         });
         body = G.bboxOfPoints(pts);
+        // Some SYS_LIB IC symbols (e.g. TLV1117LV33DCYR) report a bodyBBox shorter
+        // than their actual pin/rectangle span; pad body Y to clear horizontal pins.
+        if (((sym && sym.pins) || []).length > 2) {
+          let maxPy = -Infinity, minPy = Infinity;
+          for (const pin of sym.pins) {
+            const t = G.pinTip(pin, pl.x, pl.y, pl.rotation || 0);
+            if (t.y > maxPy) maxPy = t.y;
+            if (t.y < minPy) minPy = t.y;
+          }
+          if (Number.isFinite(maxPy) && body.y2 < maxPy + 10) body.y2 = maxPy + 10;
+          if (Number.isFinite(minPy) && body.y1 > minPy - 10) body.y1 = minPy - 10;
+        }
       }
       const rows = E.attrRows(body, ((sym && sym.pins) || []).length <= 2, pl.x, pl.y,
         twoPinIsVertical(sym, pl.rotation));
@@ -1049,6 +1092,14 @@ function main() {
       });
     } catch (e) {
       die(`client placement failed — is the EDA client (V4.1.94+) running? ${e.message}`);
+    }
+    const badPre = [
+      ...((placed && placed.symbols) || []),
+      ...((placed && placed.flags) || []),
+      ...((placed && placed.wires) || [])
+    ].filter((x) => !x.ok);
+    if (badPre.length) {
+      die(`client schematic placement failed for ${badPre.length} item(s): ${badPre.slice(0, 8).map((b) => `${b.ref || b.net}${b.error ? ` (${b.error})` : ''}`).join(', ')}`);
     }
     if (pcbPlan.length && !placed.imported) {
       die(`client PCB import failed — ${placed.importError || 'importChanges returned false'}`

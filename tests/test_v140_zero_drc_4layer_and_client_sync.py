@@ -23,11 +23,11 @@ from agent_eda_flow.tapeout_signoff import run_tapeout_signoff_file
 
 
 def test_v140_block_internal_nets_are_uppercase_to_prevent_client_netcheck_mismatch():
-    """Block internal nets must be uppercase so EasyEDA client PCB import does not cause 95 case-only mismatches."""
+    """Block internal nets must be uppercase so EasyEDA client PCB import does not cause case-only mismatches."""
     inst = instantiate_block("ind.power.24v_surge_entry", instance_idx=0)
     all_nets = {net for p in inst["parts"] for net in p["pins"].values() if net and net != "NC"}
-    assert "_24V_SURGE_ENTRY_0_CLAMP_NODE" in all_nets
-    assert not any(n.startswith("_24v_surge_entry_0_") for n in all_nets)
+    assert "SRG0_CLAMP_NODE" in all_nets
+    assert all(n == n.upper() for n in all_nets)
 
 
 def test_v140_85part_4layer_industrial_seed6_passes_full_eprj3_drc_erc_lint_netcheck_and_lvs(tmp_path: Path):

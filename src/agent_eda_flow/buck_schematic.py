@@ -168,8 +168,14 @@ def buck_block_wires(t: dict, points: dict) -> tuple[list, list, list]:
 
     boot_cap, diode = (t[key][0] for key in ("bootstrap", "diodes"))
     bx, by = terminal(boot_cap, boot)
-    boot_x = origin_x + 75
-    branch(boot, tip(ref, "1"), (boot_x, tip(ref, "1")[1]), (boot_x, by), (bx, by))
+    p1x, p1y = tip(ref, "1")
+    if p1x < origin_x:
+        # Official EasyEDA SYS_LIB TPS54360DDAR has pin 1 (BOOT) on TOP-LEFT: route up around IC cleanly!
+        boot_x = p1x - 15.0
+        branch(boot, (p1x, p1y), (boot_x, p1y), (boot_x, by), (bx, by))
+    else:
+        boot_x = origin_x + 75
+        branch(boot, (p1x, p1y), (boot_x, p1y), (boot_x, by), (bx, by))
     sx, sy = tip(ref, "8")
     lx, ly = terminal(inductor, sw)
     branch(sw, (sx, sy), (lx - 20, sy), (lx - 20, ly), (lx, ly))

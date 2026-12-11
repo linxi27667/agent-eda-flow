@@ -766,13 +766,15 @@ def _wire_passive_bank(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> 
 
 # --- #12 Carbon OpAmp Voltage Divider Follower (`LM358` 24V采样与运放跟随, exact Carbon Page 2!) ---
 def _detect_opamp_divider(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float, float, int]], dict[str, Any]] | None:
+    # Support BOTH single-unit offline LM358 (`U7`) AND authentic 2-unit SYS_LIB LM358 (`U7.1` + `U7.2`)!
     ics = [ref for ref, p in parts.items() if p["ref_prefix"] == "U" and OPAMP_MPN_RE.search(p.get("mpn") or "")]
-    if len(ics) != 1 or len(parts) < 4 or len(parts) > 9:
+    if not (1 <= len(ics) <= 2) or len(parts) < 4 or len(parts) > 10:
         return None
-    u_ref = ics[0]
+    u_ref = next((r for r in ics if {"1", "2", "3", "4", "8"} <= {str(k) for k in (parts[r]["pins"] or {})}), None)
+    if not u_ref:
+        return None
+    u_sec = next((r for r in ics if r != u_ref), None)
     upins = {str(k): str(v).strip().upper() for k, v in (parts[u_ref]["pins"] or {}).items()}
-    if not {"1", "2", "3", "4", "8"} <= set(upins):
-        return None
     out1, in1n, in1p, gnd, vcc = upins["1"], upins["2"], upins["3"], upins["4"], upins["8"]
     if not (_is_gnd(gnd) and _is_pwr(vcc) and _is_conn(in1p) and _is_conn(out1)):
         return None
@@ -791,11 +793,14 @@ def _detect_opamp_divider(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, t
     adc_net = next(v for v in rows[r_out].values() if v != out1) if r_out else out1
     c_out = [c for c in rows if c.startswith("C") and set(rows[c].values()) == {adc_net, gnd}]
     c_vcc = [c for c in rows if c.startswith("C") and set(rows[c].values()) == {vcc, gnd}]
-    covered = {u_ref, r_top, r_bot, *c_in, *([r_out] if r_out else []), *c_out, *c_vcc}
+    covered = {u_ref, *([u_sec] if u_sec else []), r_top, r_bot, *c_in, *([r_out] if r_out else []), *c_out, *c_vcc}
     if covered != set(parts.keys()):
         return None
 
     placed: dict[str, tuple[float, float, int]] = {u_ref: (0.0, 0.0, 0)}
+    if u_sec:
+        # Exact Carbon Page 2: unused op-amp unit 2 (U7.2) cleanly stacked directly under U7.1!
+        placed[u_sec] = (0.0, -100.0, 0)
     _put_2p(placed, rows, r_top, -115.0, 50.0, vin_rail)
     _put_2p(placed, rows, r_bot, -115.0, -35.0, in1p)
     for i, ci in enumerate(c_in):
@@ -803,13 +808,13 @@ def _detect_opamp_divider(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, t
     if r_out:
         _put_2p(placed, rows, r_out, 105.0, 0.0, out1, horizontal=True)
     for i, co in enumerate(c_out):
-        _put_2p(placed, rows, co, 150.0 + i * 35.0, -40.0, adc_net)
+        _put_2p(placed, rows, co, 160.0 + i * 35.0, -40.0, adc_net)
     for i, cv in enumerate(c_vcc):
-        _put_2p(placed, rows, cv, 60.0 + i * 35.0, 55.0, vcc)
+        _put_2p(placed, rows, cv, 105.0 + i * 35.0, 65.0, vcc)
 
     topo = {
         "kind": "opamp_divider",
-        "ref": u_ref, "r_top": r_top, "r_bot": r_bot, "c_in": c_in,
+        "ref": u_ref, "sec_ref": u_sec, "r_top": r_top, "r_bot": r_bot, "c_in": c_in,
         "r_out": r_out, "c_out": c_out, "c_vcc": c_vcc,
         "vin_rail": vin_rail, "in1p": in1p, "in1n": in1n, "out1": out1,
         "adc_net": adc_net, "gnd": gnd, "vcc": vcc,
@@ -820,6 +825,7 @@ def _detect_opamp_divider(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, t
 def _wire_opamp_divider(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
     wires, flags, ports = [], [], []
     u_ref = t["ref"]
+    u_sec = t.get("sec_ref")
     vin_rail, in1p, out1, adc_net, gnd, vcc = (
         t["vin_rail"], t["in1p"], t["out1"], t["adc_net"], t["gnd"], t["vcc"]
     )
@@ -852,11 +858,21 @@ def _wire_opamp_divider(t: dict[str, Any], points: dict[str, dict[str, Any]]) ->
 
     # U.4 (GND) & U.8 (VCC) + C_vcc
     p4_x, p4_y = tip(u_ref, "4")
-    wires.append((gnd, [(p4_x, p4_y), (p4_x - 15.0, p4_y), (p4_x - 15.0, p4_y - 15.0)]))
-    flags.append((gnd, (p4_x - 15.0, p4_y - 15.0), "down"))
     p8_x, p8_y = tip(u_ref, "8")
-    wires.append((vcc, [(p8_x, p8_y), (p8_x + 15.0, p8_y), (p8_x + 15.0, p8_y + 15.0)]))
-    flags.append((vcc, (p8_x + 15.0, p8_y + 15.0), "up"))
+    p1_x, p1_y = tip(u_ref, "1")
+    p2_x, p2_y = tip(u_ref, "2")
+    is_triangle = p1_x > p2_x + 20.0
+    if is_triangle:
+        # Real SYS_LIB triangle op-amp: pin 4 at bottom (0,-40), pin 8 at top (0,+40)
+        wires.append((gnd, [(p4_x, p4_y), (p4_x, p4_y - 10.0)]))
+        flags.append((gnd, (p4_x, p4_y - 10.0), "down"))
+        wires.append((vcc, [(p8_x, p8_y), (p8_x, p8_y + 10.0)]))
+        flags.append((vcc, (p8_x, p8_y + 10.0), "up"))
+    else:
+        wires.append((gnd, [(p4_x, p4_y), (p4_x - 15.0, p4_y), (p4_x - 15.0, p4_y - 15.0)]))
+        flags.append((gnd, (p4_x - 15.0, p4_y - 15.0), "down"))
+        wires.append((vcc, [(p8_x, p8_y), (p8_x + 15.0, p8_y), (p8_x + 15.0, p8_y + 15.0)]))
+        flags.append((vcc, (p8_x + 15.0, p8_y + 15.0), "up"))
     for cv in t["c_vcc"]:
         vx, vy = term(cv, vcc)
         wires.append((vcc, [(vx, vy), (vx, vy + 15.0)]))
@@ -865,40 +881,69 @@ def _wire_opamp_divider(t: dict[str, Any], points: dict[str, dict[str, Any]]) ->
         wires.append((gnd, [(gx, gy), (gx, gy - 15.0)]))
         flags.append((gnd, (gx, gy - 15.0), "down"))
 
-    # Unity-gain follower: U.1 (1OUT) tied to U.2 (1IN-) -> routed cleanly below U -> R_out -> C_out -> ADC OPC
-    p1_x, p1_y = tip(u_ref, "1")
-    p2_x, p2_y = tip(u_ref, "2")
-    tie_x = min(p1_x, p2_x) - 10.0
-    wires.append((out1, [(p2_x, p2_y), (tie_x, p2_y), (tie_x, p1_y), (p1_x, p1_y)]))
-    bot_y = min(p1_y, p4_y) - 35.0
-    if t["r_out"]:
-        ro_lx, ro_y = term(t["r_out"], out1)
-        ro_rx, _ = term(t["r_out"], adc_net)
-        wires.append((out1, [(tie_x, p1_y), (tie_x, bot_y), (ro_lx - 15.0, bot_y), (ro_lx - 15.0, ro_y), (ro_lx, ro_y)]))
-        end_x = max([ro_rx + 25.0, *(term(co, adc_net)[0] + 20.0 for co in t["c_out"])])
-        wires.append((adc_net, [(ro_rx, ro_y), (end_x, ro_y)]))
-        for co in t["c_out"]:
-            cx, cy = term(co, adc_net)
-            wires.append((adc_net, [(cx, cy), (cx, ro_y)]))
-            gx, gy = term(co, gnd)
-            wires.append((gnd, [(gx, gy), (gx, gy - 15.0)]))
-            flags.append((gnd, (gx, gy - 15.0), "down"))
-        ports.append((adc_net, (end_x, ro_y), "OUT", 1))
+    # Unity-gain follower: U.1 (1OUT) tied to U.2 (1IN-) -> R_out -> C_out -> ADC OPC
+    if is_triangle:
+        # Loop feedback cleanly OVER VCC flag (y = p8_y + 45) so zero pin/flag crossings!
+        fb_top = p8_y + 45.0
+        fb_lx = p2_x - 10.0
+        fb_rx = p1_x + 15.0
+        wires.append((out1, [(p2_x, p2_y), (fb_lx, p2_y), (fb_lx, fb_top), (fb_rx, fb_top), (fb_rx, p1_y), (p1_x, p1_y)]))
+        if t["r_out"]:
+            ro_lx, ro_y = term(t["r_out"], out1)
+            ro_rx, _ = term(t["r_out"], adc_net)
+            wires.append((out1, [(fb_rx, p1_y), (ro_lx, ro_y)]))
+            end_x = max([ro_rx + 25.0, *(term(co, adc_net)[0] + 20.0 for co in t["c_out"])])
+            wires.append((adc_net, [(ro_rx, ro_y), (end_x, ro_y)]))
+            for co in t["c_out"]:
+                cx, cy = term(co, adc_net)
+                wires.append((adc_net, [(cx, cy), (cx, ro_y)]))
+                gx, gy = term(co, gnd)
+                wires.append((gnd, [(gx, gy), (gx, gy - 15.0)]))
+                flags.append((gnd, (gx, gy - 15.0), "down"))
+            ports.append((adc_net, (end_x, ro_y), "OUT", 1))
+        else:
+            wires.append((out1, [(fb_rx, p1_y), (fb_rx + 35.0, p1_y)]))
+            ports.append((out1, (fb_rx + 35.0, p1_y), "OUT", 1))
     else:
-        wires.append((out1, [(tie_x, p1_y), (tie_x, bot_y), (tie_x + 90.0, bot_y)]))
-        ports.append((out1, (tie_x + 90.0, bot_y), "OUT", 1))
+        tie_x = min(p1_x, p2_x) - 10.0
+        wires.append((out1, [(p2_x, p2_y), (tie_x, p2_y), (tie_x, p1_y), (p1_x, p1_y)]))
+        bot_y = min(p1_y, p4_y) - 35.0
+        if t["r_out"]:
+            ro_lx, ro_y = term(t["r_out"], out1)
+            ro_rx, _ = term(t["r_out"], adc_net)
+            wires.append((out1, [(tie_x, p1_y), (tie_x, bot_y), (ro_lx - 15.0, bot_y), (ro_lx - 15.0, ro_y), (ro_lx, ro_y)]))
+            end_x = max([ro_rx + 25.0, *(term(co, adc_net)[0] + 20.0 for co in t["c_out"])])
+            wires.append((adc_net, [(ro_rx, ro_y), (end_x, ro_y)]))
+            for co in t["c_out"]:
+                cx, cy = term(co, adc_net)
+                wires.append((adc_net, [(cx, cy), (cx, ro_y)]))
+                gx, gy = term(co, gnd)
+                wires.append((gnd, [(gx, gy), (gx, gy - 15.0)]))
+                flags.append((gnd, (gx, gy - 15.0), "down"))
+            ports.append((adc_net, (end_x, ro_y), "OUT", 1))
+        else:
+            wires.append((out1, [(tie_x, p1_y), (tie_x, bot_y), (tie_x + 90.0, bot_y)]))
+            ports.append((out1, (tie_x + 90.0, bot_y), "OUT", 1))
 
-    # Unused channel 2 (pins 5, 6, 7) cleanly tied on right side if connected
-    if "5" in points[u_ref] and _is_gnd(points[u_ref]["5"]["net"]):
-        p5_x, p5_y = tip(u_ref, "5")
-        wires.append((gnd, [(p5_x, p5_y), (p5_x + 20.0, p5_y), (p5_x + 20.0, p5_y - 15.0)]))
-        flags.append((gnd, (p5_x + 20.0, p5_y - 15.0), "down"))
-    if "6" in points[u_ref] and "7" in points[u_ref]:
-        n6, n7 = points[u_ref]["6"]["net"], points[u_ref]["7"]["net"]
-        if _is_conn(n6) and n6 == n7:
-            p6_x, p6_y = tip(u_ref, "6")
-            p7_x, p7_y = tip(u_ref, "7")
-            wires.append((n6, [(p6_x, p6_y), (p6_x + 10.0, p6_y), (p6_x + 10.0, p7_y), (p7_x, p7_y)]))
+    # Unused channel 2 (pins 5, 6, 7) on either u_sec (2-unit SYS_LIB) or u_ref (1-unit offline)
+    ch2_ref = u_sec if u_sec else u_ref
+    if ch2_ref in points:
+        if "5" in points[ch2_ref] and _is_gnd(points[ch2_ref]["5"]["net"]):
+            p5_x, p5_y = tip(ch2_ref, "5")
+            side5 = -1.0 if p5_x < points[ch2_ref]["5"]["cx"] else 1.0
+            wires.append((gnd, [(p5_x, p5_y), (p5_x + side5 * 15.0, p5_y), (p5_x + side5 * 15.0, p5_y - 15.0)]))
+            flags.append((gnd, (p5_x + side5 * 15.0, p5_y - 15.0), "down"))
+        if "6" in points[ch2_ref] and "7" in points[ch2_ref]:
+            n6, n7 = points[ch2_ref]["6"]["net"], points[ch2_ref]["7"]["net"]
+            if _is_conn(n6) and n6 == n7:
+                p6_x, p6_y = tip(ch2_ref, "6")
+                p7_x, p7_y = tip(ch2_ref, "7")
+                if p7_x > p6_x + 20.0:
+                    # Triangle unit 2: loop 6 (IN2-) cleanly OVER body to 7 (OUT2)!
+                    over_y = max(p6_y, p7_y) + 25.0
+                    wires.append((n6, [(p6_x, p6_y), (p6_x - 10.0, p6_y), (p6_x - 10.0, over_y), (p7_x + 10.0, over_y), (p7_x + 10.0, p7_y), (p7_x, p7_y)]))
+                else:
+                    wires.append((n6, [(p6_x, p6_y), (p6_x + 10.0, p6_y), (p6_x + 10.0, p7_y), (p7_x, p7_y)]))
     return wires, flags, ports
 
 
@@ -1024,8 +1069,18 @@ def _wire_i2c_memory(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
             wires.append((other, [(r_bx, r_by), (r_bx, r_by + 15.0)]))
             flags.append((other, (r_bx, r_by + 15.0), "up"))
     elif _is_gnd(wp):
-        wires.append((wp, [(p7_x, p7_y), (p7_x + 15.0, p7_y), (p7_x + 15.0, p7_y - 15.0)]))
-        flags.append((wp, (p7_x + 15.0, p7_y - 15.0), "down"))
+        p6_y_chk = tip(u_ref, "6")[1]
+        p5_y_chk = tip(u_ref, "5")[1]
+        if p7_y > max(p5_y_chk, p6_y_chk) and t["c_vdd"]:
+            # Real SOIC-8 (MB85RC16): pin 7 (WP) sits ABOVE SCL/SDA -> tie straight into C_vdd's GND!
+            cg_x, cg_y = term(t["c_vdd"][0], vss)
+            wires.append((wp, [(p7_x, p7_y), (cg_x, p7_y), (cg_x, cg_y)]))
+        elif p7_y > max(p5_y_chk, p6_y_chk):
+            wires.append((wp, [(p7_x, p7_y), (p7_x + 30.0, p7_y), (p7_x + 30.0, p7_y + 25.0), (p7_x + 45.0, p7_y + 25.0), (p7_x + 45.0, p7_y + 20.0)]))
+            flags.append((wp, (p7_x + 45.0, p7_y + 20.0), "down"))
+        else:
+            wires.append((wp, [(p7_x, p7_y), (p7_x + 15.0, p7_y), (p7_x + 15.0, p7_y - 15.0)]))
+            flags.append((wp, (p7_x + 15.0, p7_y - 15.0), "down"))
     elif _is_pwr(wp):
         wires.append((wp, [(p7_x, p7_y), (p7_x + 15.0, p7_y), (p7_x + 15.0, p7_y + 15.0)]))
         flags.append((wp, (p7_x + 15.0, p7_y + 15.0), "up"))

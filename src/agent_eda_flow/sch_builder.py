@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
 import shutil
 from pathlib import Path
@@ -383,6 +384,166 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
     return sheet_names, norm_blocks, norm_parts
 
 
+# Known multi-part SYS_LIB devices (LCSC -> [(subPartName, unit_pin_set, is_power_unit), ...]).
+# When use_client_lib=True, these are split into their authentic EasyEDA Pro SYS_LIB units
+# (e.g. LM358ADRG.1/.2 triangle op-amps, STM32F407ZET6.1/.2/.3 matching Carbon Page 2!).
+CLIENT_LIB_MULTIPARTS: dict[str, list[tuple[str, tuple[str, ...], bool]]] = {
+    "C19723730": [
+        ("LM358ADRG.1", ("1", "2", "3", "4", "8"), False),
+        ("LM358ADRG.2", ("5", "6", "7"), False),
+    ],
+    "C36869": [
+        ("STM32F407ZET6.1", (
+            "7", "8", "9", "26", "27", "28", "29", "34", "35", "36", "37", "40", "41", "42", "43",
+            "44", "45", "46", "47", "48", "69", "70", "73", "74", "75", "76", "77", "78", "79", "80",
+            "81", "82", "85", "86", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105",
+            "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "122", "123",
+            "133", "134", "135", "136", "137", "139", "140",
+        ), False),
+        ("STM32F407ZET6.2", (
+            "1", "2", "3", "4", "5", "10", "11", "12", "13", "14", "15", "18", "19", "20", "21", "22",
+            "23", "24", "25", "49", "50", "53", "54", "55", "56", "57", "58", "59", "60", "63", "64",
+            "65", "66", "67", "68", "71", "87", "88", "89", "90", "91", "92", "93", "106", "124", "125",
+            "126", "127", "128", "129", "132", "138", "141", "142", "143",
+        ), False),
+        ("STM32F407ZET6.3", (
+            "6", "16", "17", "30", "31", "32", "33", "38", "39", "51", "52", "61", "62", "72", "83",
+            "84", "94", "95", "107", "108", "120", "121", "130", "131", "144",
+        ), True),
+    ],
+    "C28730": [
+        ("STM32F407VET6.1", (
+            "1", "2", "3", "4", "5", "7", "8", "9", "12", "13", "14", "15", "16", "17", "18", "23",
+            "24", "25", "26", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40",
+            "41", "42", "43", "44", "45", "46", "47", "48", "49", "51", "52", "53", "54", "55", "56",
+            "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71",
+            "72", "73", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88",
+            "89", "90", "91", "92", "93", "94", "95", "96", "97", "98",
+        ), False),
+        ("STM32F407VET6.2", (
+            "6", "10", "11", "19", "20", "21", "22", "27", "28", "50", "74", "75", "99", "100",
+        ), True),
+    ],
+}
+
+
+def _split_client_lib_multiparts(
+    design_parts: list[dict[str, Any]],
+    norm_blocks: list[dict[str, Any]],
+    *,
+    split_power_unit_to_block: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
+    """Expand multi-part SYS_LIB devices (`LM358ADRG`, `STM32F407ZET6/VET6`) into real `subPartName` units."""
+    out_parts: list[dict[str, Any]] = []
+    multi_unit_map: dict[str, list[str]] = {}
+    power_unit_splits: dict[str, tuple[str, str]] = {}  # base_id -> (pwr_uid, title)
+
+    for dp in design_parts:
+        lcsc = str(dp.get("lcsc") or "").strip().upper()
+        spec_units = CLIENT_LIB_MULTIPARTS.get(lcsc)
+        if not dp.get("ic") or dp.get("units") or not spec_units:
+            out_parts.append(dp)
+            continue
+        base_id = str(dp["id"])
+        raw_pins = dict(dp.get("pins") or {})
+        units_list: list[dict[str, Any]] = []
+        unit_ids: list[str] = []
+        for idx, (sp_name, pin_nums, is_pwr) in enumerate(spec_units, 1):
+            suffix = f".{idx}"
+            uid = f"{base_id}{suffix}"
+            unit_ids.append(uid)
+            u_pins = {p: raw_pins.get(p, "NC") for p in pin_nums}
+            units_list.append({"id": suffix, "subPartName": sp_name, "pins": u_pins})
+            if is_pwr and split_power_unit_to_block:
+                power_unit_splits[base_id] = (uid, f"{dp.get('ic') or base_id}供电与退耦")
+        new_dp = dict(dp)
+        new_dp["units"] = units_list
+        new_dp.pop("pins", None)
+        out_parts.append(new_dp)
+        multi_unit_map[base_id] = unit_ids
+
+    out_blocks: list[dict[str, Any]] = []
+    for blk in norm_blocks:
+        new_blk = dict(blk)
+        new_pids: list[str] = []
+        extra_blocks: list[dict[str, Any]] = []
+        for pid in blk.get("parts") or []:
+            if pid in multi_unit_map:
+                uids = list(multi_unit_map[pid])
+                if pid in power_unit_splits:
+                    pwr_uid, pwr_title = power_unit_splits[pid]
+                    new_pids.extend([u for u in uids if u != pwr_uid])
+                    extra_blocks.append({
+                        "title": pwr_title,
+                        "desc": "",
+                        "sheet": blk.get("sheet", 1),
+                        "parts": [pwr_uid],
+                    })
+                else:
+                    new_pids.extend(uids)
+            else:
+                new_pids.append(pid)
+        new_blk["parts"] = new_pids
+        out_blocks.append(new_blk)
+        out_blocks.extend(extra_blocks)
+    return out_parts, out_blocks, multi_unit_map
+
+
+def _repack_pcb_from_geometry(
+    footprints_geom: list[dict[str, Any]],
+    pcb_place: dict[str, list[float]],
+    preserved: dict[str, list[float]],
+    board_w: int,
+    board_h: int,
+    explicit_board: bool,
+) -> tuple[dict[str, list[float]], int, int]:
+    """Pack non-preserved PCB footprints in clean non-overlapping rows using real SYS_LIB bboxes."""
+    if not footprints_geom:
+        return pcb_place, board_w, board_h
+    gap = 90.0
+    margin = 160.0
+    items: list[tuple[str, float, float, float, float]] = []
+    for fp in footprints_geom:
+        ref = str(fp.get("ref") or "")
+        if not ref or ref in preserved:
+            continue
+        bb = fp.get("bbox")
+        if not isinstance(bb, dict):
+            w, h, cx_off, cy_off = 140.0, 140.0, 0.0, 0.0
+        else:
+            x1, y1, x2, y2 = float(bb.get("x1", -70)), float(bb.get("y1", -70)), float(bb.get("x2", 70)), float(bb.get("y2", 70))
+            w = max(80.0, x2 - x1)
+            h = max(80.0, y2 - y1)
+            cx_off = (x1 + x2) / 2.0
+            cy_off = (y1 + y2) / 2.0
+        items.append((ref, w, h, cx_off, cy_off))
+    if not items:
+        return pcb_place, board_w, board_h
+    # Estimate clean landscape width from total footprint area so big boards fit comfortably
+    total_area = sum((w + gap) * (h + gap) for _, w, h, _, _ in items)
+    target_w = float(board_w) if explicit_board else max(float(board_w), math.ceil((math.sqrt(total_area * 1.45) + 2 * margin) / 100.0) * 100.0)
+    cur_x = margin
+    cur_y = margin
+    row_h = 0.0
+    max_x_used = margin
+    new_place = dict(pcb_place)
+    for ref, w, h, cx_off, cy_off in items:
+        if cur_x > margin and cur_x + w > target_w - margin:
+            cur_x = margin
+            cur_y += row_h + gap
+            row_h = 0.0
+        px = round((cur_x + w / 2.0 - cx_off) / 5.0) * 5.0
+        py = round((cur_y + h / 2.0 - cy_off) / 5.0) * 5.0
+        new_place[ref] = [float(px), float(py), 0.0]
+        cur_x += w + gap
+        max_x_used = max(max_x_used, cur_x)
+        row_h = max(row_h, h)
+    needed_h = cur_y + row_h + margin
+    out_w = int(board_w if explicit_board else max(board_w, math.ceil((max_x_used + margin) / 100.0) * 100))
+    out_h = int(board_h if explicit_board else max(board_h, math.ceil(needed_h / 100.0) * 100))
+    return new_place, out_w, out_h
+
+
 def _build_design_part_entry(
     pt: dict[str, Any],
     *,
@@ -413,7 +574,24 @@ def _build_design_part_entry(
     ):
         raise ValueError(f"{refdes}: captured footprint does not match the selected manufacturer and supplier part")
 
-    # Case A: Standard 2-pin passive / diode / fuse / LED (never requires live IC pinout hydration)
+    # Case B (FIRST when use_client_lib=True!): Live EasyEDA Pro Desktop Client `SYS_LIB` placement!
+    # Every component (2-pin passives, terminals, fuses, MOV, TVS, diodes, LEDs, AND ICs) uses its
+    # 100% authentic EasyEDA Pro SYS_LIB symbol + official PCB footprint + 3D model + LCSC binding!
+    if use_client_lib and (lcsc or mpn):
+        entry_ic: dict[str, Any] = {
+            "id": refdes,
+            "ic": mpn,
+            "autoNC": True,
+            "value": val_clean,
+            "pins": raw_pins,
+        }
+        if lcsc:
+            entry_ic["lcsc"] = lcsc
+        if pref == "D" and (any(_is_gnd_down_net(v) for v in raw_pins.values()) or "TVS" in pt.get("role", "").upper()):
+            entry_ic["role"] = "shunt"
+        return entry_ic
+
+    # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds)
     verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
     if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
         pkeys = sorted(raw_pins.keys(), key=lambda x: (int(x) if x.isdigit() else 999, x))
@@ -449,19 +627,6 @@ def _build_design_part_entry(
             "pinoutSource": "Standard 2-terminal passive (IPC-7351B)",
             "pins": raw_pins,
         }
-
-    # Case B: Live EasyEDA Pro Desktop Client `SYS_LIB` placement (`ic` + `lcsc` + `autoNC`)
-    if use_client_lib and (lcsc or mpn):
-        entry_ic: dict[str, Any] = {
-            "id": refdes,
-            "ic": mpn,
-            "autoNC": True,
-            "value": val_clean,
-            "pins": raw_pins,
-        }
-        if lcsc:
-            entry_ic["lcsc"] = lcsc
-        return entry_ic
 
     # Case B.5: Live LCSC `SYS_LIB` Auto-Hydration for out-of-catalog multi-pin ICs/connectors/relays
     if (
@@ -572,16 +737,41 @@ def _build_design_part_entry(
     }
 
 
+def resolve_use_client_lib(requested: bool | str | None, spec: dict[str, Any] | None = None) -> bool:
+    """Resolve `use_client_lib`: supports True / False / 'auto' (live SYS_LIB when EasyEDA Pro client is running)."""
+    if isinstance(requested, bool):
+        return requested
+    if isinstance(requested, str):
+        low = requested.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off", "offline"}:
+            return False
+    # 'auto' or None: stay fast offline during pytest or explicit AGENT_EDA_OFFLINE=1
+    if os.environ.get("AGENT_EDA_OFFLINE", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    if isinstance(spec, dict) and spec.get("use_client_lib") is not None:
+        return bool(spec["use_client_lib"])
+    try:
+        info = client_doctor()
+        return bool(info.get("ok") and info.get("connected"))
+    except Exception:
+        return False
+
+
 def build_schematic_from_spec(
     spec: dict[str, Any],
     out_dir: Path,
     *,
-    use_client_lib: bool = False,
+    use_client_lib: bool | str = False,
     auto_hydrate: bool = True,
     hydrated_cache_path: Path | None = None,
     preserve_pcb_placements: dict[str, list[float]] | None = None,
 ) -> dict[str, Any]:
     """Build a schema-valid multi-sheet `.eprj3` project from an Agent-authored structured circuit spec."""
+    use_client_lib = resolve_use_client_lib(use_client_lib, spec)
     board_dir = out_dir.resolve()
     from .quality_gate import QUALITY_REPORT, audit_design_quality, check_build_destination
 
@@ -609,15 +799,18 @@ def build_schematic_from_spec(
         raise ValueError("frame.paper must be A4, A3 or A4-A3")
     sheet_groups = frame_options.get("sheetGroups")
     if sheet_groups is not None and (
-        paper != "A3" or use_client_lib or not frame_options.get("cleanSchematic", True)
+        paper != "A3" or not frame_options.get("cleanSchematic", True)
         or not isinstance(sheet_groups, list)
         or any(not isinstance(group, dict) or not isinstance(group.get("title"), str)
                or not group["title"].strip() or not isinstance(group.get("sheets"), list) for group in sheet_groups)
     ):
-        raise ValueError("frame.sheetGroups requires cleanSchematic and A3 (non-client-lib), with title/sheets per group")
+        raise ValueError("frame.sheetGroups requires cleanSchematic and A3, with title/sheets per group")
+    if spec.get("use_client_lib") is True:
+        use_client_lib = True
+    elif spec.get("use_client_lib") is False:
+        use_client_lib = False
     pack_a3 = bool(
         paper == "A3"
-        and not use_client_lib
         and (sheet_groups is not None or frame_options.get("autoPack") or carbon_a3)
     )
     if pack_a3:
@@ -754,13 +947,19 @@ def build_schematic_from_spec(
             norm_blocks,
             required_direct_links=spec.get("schematic_direct_links") or [],
         )
-        if (preset == "carbon-a3" and not spec.get("schematic_positions") and not unit_groups and not use_client_lib)
+        if (preset == "carbon-a3" and not spec.get("schematic_positions") and not unit_groups)
         else norm_blocks
     )
     if auto_split_enabled:
         design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(
             design_parts, working_blocks, unit_groups=unit_groups,
             split_extra_units_to_blocks=bool(preset == "carbon-a3" and not unit_groups),
+        )
+    elif use_client_lib:
+        design_parts_sch, sch_blocks, multi_unit_map = _split_client_lib_multiparts(
+            design_parts,
+            copy.deepcopy(working_blocks),
+            split_power_unit_to_block=bool(preset == "carbon-a3"),
         )
     else:
         design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(working_blocks), {}
@@ -778,8 +977,8 @@ def build_schematic_from_spec(
         # two neighboring regions from being joined by accidental geometry.
         for i, block in enumerate(sch_blocks, 1):
             block["sheet"] = i
-    buck_blocks: dict[int, tuple[dict, dict]] | None = {} if (strict_quality or schematic_only or pack_a3) and not use_client_lib else None
-    carbon_blocks: dict[int, tuple[dict, dict]] | None = {} if pack_a3 and not use_client_lib else None
+    buck_blocks: dict[int, tuple[dict, dict]] | None = {} if (strict_quality or schematic_only or pack_a3) else None
+    carbon_blocks: dict[int, tuple[dict, dict]] | None = {} if pack_a3 else None
     sch_place, layout_meta = plan_landscape_bento_placements(
         design_parts_sch,
         sch_blocks,
@@ -807,12 +1006,14 @@ def build_schematic_from_spec(
     sch_entries = {part["id"]: part for part in design_parts_sch}
     arranged_refs: set[str] = set(pin_sides.keys())
     for placement, topology in (buck_blocks or {}).values():
-        symbol = sch_entries[topology["ref"]]["symbol"]
-        names = {row.split(":", 2)[0]: row.split(":", 2)[1] for row in symbol["pins"]}
-        symbol["pitch"] = 100
-        # Bottom-to-top: RT/EN/VIN on the left, BOOT above SW on the right.
-        pin_columns = {"L": ("4", "3", "2"), "R": ("5", "6", "9", "7", "8", "1")}
-        symbol["pins"] = [f"{pin}:{names[pin]}:B:{side}" for side, column in pin_columns.items() for pin in column]
+        b_entry = sch_entries[topology["ref"]]
+        if isinstance(b_entry.get("symbol"), dict):
+            symbol = b_entry["symbol"]
+            names = {row.split(":", 2)[0]: row.split(":", 2)[1] for row in symbol["pins"]}
+            symbol["pitch"] = 100
+            # Bottom-to-top: RT/EN/VIN on the left, BOOT above SW on the right.
+            pin_columns = {"L": ("4", "3", "2"), "R": ("5", "6", "9", "7", "8", "1")}
+            symbol["pins"] = [f"{pin}:{names[pin]}:B:{side}" for side, column in pin_columns.items() for pin in column]
         arranged_refs.add(topology["ref"])
         for ref in placement:
             if ref != topology["ref"]:
@@ -848,7 +1049,7 @@ def build_schematic_from_spec(
         "sheetNames": built_sheet_names,
         "frame": {
             "titleBlock": True, "standardPaper": not strict_quality, "adaptiveLandscape": strict_quality,
-            "cleanSchematic": strict_quality and not use_client_lib,
+            "cleanSchematic": strict_quality or (preset == "carbon-a3"),
             **frame_options, "paper": paper,
         },
         "board": {"width": board_w, "height": board_h, "layers": layers},
@@ -873,6 +1074,20 @@ def build_schematic_from_spec(
     if not geom_res["ok"] or not isinstance(geom_res["data"], dict):
         raise RuntimeError(f"eprj3 --geometry probe failed: {geom_res['stderr'] or geom_res['stdout']}")
 
+    if not schematic_only and (geom_res["data"].get("footprints") or []):
+        explicit_board = bool(board_cfg.get("width_mil") and board_cfg.get("height_mil"))
+        pcb_place, board_w, board_h = _repack_pcb_from_geometry(
+            geom_res["data"]["footprints"],
+            pcb_place,
+            existing_map,
+            board_w,
+            board_h,
+            explicit_board=explicit_board,
+        )
+        draft_design["pcb"]["place"] = pcb_place
+        draft_design["board"]["width"] = board_w
+        draft_design["board"]["height"] = board_h
+
     wires, flags, ports, frames, wire_meta = route_datasheet_schematic_wires(
         geom_res["data"].get("parts") or [],
         sch_blocks,
@@ -882,7 +1097,7 @@ def build_schematic_from_spec(
         required_direct_links=[*expected_direct, *((spec.get("quality") or {}).get("direct_links") or [])],
         buck_blocks=buck_blocks,
         carbon_blocks=carbon_blocks,
-        link_all_islands=bool(draft_design["frame"]["cleanSchematic"] and not use_client_lib),
+        link_all_islands=bool(draft_design["frame"]["cleanSchematic"]),
         compact_frames=pack_a3,
     )
 
@@ -902,7 +1117,7 @@ def build_schematic_from_spec(
             draft_design["sheetNames"] = built_sheet_names
         else:
             align_to_paper_margin(draft_design["sch"], sch_blocks, 195 if draft_design["frame"]["titleBlock"] else 35)
-    if draft_design["frame"]["cleanSchematic"] and not use_client_lib:
+    if draft_design["frame"]["cleanSchematic"]:
         draft_design["sch"]["wires"] = group_schematic_conductors(wires)
 
     build_json_tmp = board_dir.parent / f"_{board_dir.name}_design_build.json"
@@ -937,7 +1152,10 @@ def build_schematic_from_spec(
         err_tail = stderr[-1200:]
         raise RuntimeError(f"eprj3 build failed:\nSTDERR: {err_tail}\nSTDOUT_TAIL: {out_tail}")
 
-    _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
+    if not use_client_lib:
+        # Authentic SYS_LIB devices already carry exact LCSC BOM metadata; stamping
+        # synthetic Value overrides onto SYS_LIB DEVICE docs triggers ATTRMATCHCODE.
+        _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
     panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=(zone_style == "dashed"))
     labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] and not use_client_lib else 0
