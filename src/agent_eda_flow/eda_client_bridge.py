@@ -1130,7 +1130,11 @@ def client_project_ops(
         if boot_sid:
             ws_sid, ws_close, err = boot_sid, False, None
         else:
-            ws_sid, ws_close, err = _open_workspace_session(bin_path, isolate=True)
+            # Reuse the primary online workspace session (isolate=False): secondary isolated windows
+            # start in EasyEDA Pro HALF_OFFLINE local-only mode and cannot see cloud teams like Personal!
+            ws_sid, ws_close, err = _open_workspace_session(bin_path, isolate=False)
+            if err or not ws_sid:
+                ws_sid, ws_close, err = _open_workspace_session(bin_path, isolate=True)
         if err or not ws_sid:
             return err or {"ok": False, "error": "Unable to acquire EasyEDA Pro workspace session for import."}
         try:
