@@ -16,7 +16,7 @@ const E = require('./eprj3');
 const G = require('./geom');
 
 const PIN_LEN = 10;
-const SYMBOL_DOC_TYPES = { 2: 'symbol', 18: 'power', 19: 'port' };
+const SYMBOL_DOC_TYPES = { 2: 'symbol', 18: 'power', 19: 'port', 25: 'port' };
 
 function recordsOf(lines) {
   return (lines || []).map(E.parseRecord).filter(Boolean);
@@ -55,7 +55,7 @@ function parseSymbolEntry(entry) {
       };
       // Power flags / net ports are placed by their ORIGIN, not by the stub end:
       // the symbol body is drawn away from the connection point.
-      if (docType === 18 || docType === 19 || pin.length === 0) {
+      if (docType === 18 || docType === 19 || docType === 25 || pin.length === 0) {
         pin.x = 0;
         pin.y = 0;
         pin.length = 0;

@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .carbon_decomposer import carbon_atomic_layout, carbon_atomic_wires
+
 GND_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VSSA|GND_.*)$", re.IGNORECASE)
 PWR_RE = re.compile(
     r"^(?:VPP|VDD|VCC|VIN|VOUT|VBUS|RAIL_|24V_|5V_|3V3_|BUS_24V|PROTECTED_24V|WET_24V|COIL_5V)",
@@ -340,11 +342,11 @@ def _detect_surge_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
         return None
 
     # Connector rotated 180° so its pins exit RIGHT straight into F1!
-    placed: dict[str, tuple[float, float, int]] = {cn: (-180.0, -15.0, 180)}
-    _put_2p(placed, rows, f1, -100.0, 0.0, raw_net, horizontal=True)
-    x_cur = -40.0
+    placed: dict[str, tuple[float, float, int]] = {cn: (-210.0, -20.0, 180)}
+    _put_2p(placed, rows, f1, -90.0, 0.0, raw_net, horizontal=True)
+    x_cur = -30.0
     for sh in clamp_shunts:
-        _put_2p(placed, rows, sh, x_cur, -55.0, clamp)
+        _put_2p(placed, rows, sh, x_cur, -60.0, clamp)
         x_cur += 50.0
     if d_rev:
         x_d = x_cur + 25.0
@@ -456,32 +458,43 @@ def _detect_opto_di(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[f
     an_cath_shunts = [ref for ref in rows if ref != r_lim and set(rows[ref].values()) == {anode, cathode}]
     # TVS between cathode and emitter/GND
     tvs_list = [ref for ref in rows if ref.startswith(("D", "TVS")) and set(rows[ref].values()) == {cathode, emitter}]
-    # Output side: pull-up resistor from VDD3V3 -> collector, series resistor collector -> MCU_DI
+    # Output side: pull-up resistor from VDD3V3 -> collector, series resistor collector -> MCU_DI (or NC if pruned)
     r_pu = next((r for r in rows if r.startswith("R") and collector in rows[r].values()
                  and _is_pwr(next(v for v in rows[r].values() if v != collector))), None)
     r_out = next((r for r in rows if r.startswith("R") and r != r_pu and collector in rows[r].values()
                   and not _is_gnd(next(v for v in rows[r].values() if v != collector))), None)
+    r_out_raw = None
+    if not r_out:
+        for ref, p in parts.items():
+            if ref != r_pu and p["ref_prefix"] == "R" and len(p["pins"]) == 2:
+                vals = {str(k): str(v).strip().upper() for k, v in p["pins"].items()}
+                if collector in vals.values():
+                    r_out = ref
+                    r_out_raw = vals
+                    break
     if not r_pu or not r_out:
         return None
     vdd_net = next(v for v in rows[r_pu].values() if v != collector)
+    if r_out_raw is not None:
+        rows = {**rows, r_out: r_out_raw}
     mcu_di = next(v for v in rows[r_out].values() if v != collector)
-    c_filt = _between(rows, ("C",), mcu_di, emitter)
+    c_filt = _between(rows, ("C",), mcu_di, emitter) if _is_conn(mcu_di) else []
 
     covered = {u_ref, r_lim, *an_cath_shunts, *tvs_list, r_pu, r_out, *c_filt}
     if covered != set(parts.keys()):
         return None
 
-    # Exact Carbon Page 3 compact horizontal DI layout (~490 x 235 -> 8 channels fit cleanly on 1 A3 page!)
+    # Exact Carbon Page 3 compact horizontal DI layout (~520 x 240 -> 8 channels fit cleanly on 1 A3 page!)
     placed: dict[str, tuple[float, float, int]] = {u_ref: (0.0, 0.0, 0)}
-    _put_2p(placed, rows, r_lim, -135.0, 10.0, wet_net, horizontal=True)
+    _put_2p(placed, rows, r_lim, -160.0, 10.0, wet_net, horizontal=True)
     for i, sh in enumerate(an_cath_shunts):
-        _put_2p(placed, rows, sh, -85.0 + i * 40.0, -15.0, anode)
+        _put_2p(placed, rows, sh, -100.0 + i * 50.0, -20.0, anode)
     for i, tv in enumerate(tvs_list):
-        _put_2p(placed, rows, tv, -135.0 - i * 40.0, -60.0, cathode)
+        _put_2p(placed, rows, tv, -160.0 - i * 40.0, -60.0, cathode)
     _put_2p(placed, rows, r_pu, 50.0, 40.0, vdd_net)
-    _put_2p(placed, rows, r_out, 100.0, 10.0, collector, horizontal=True)
+    _put_2p(placed, rows, r_out, 110.0, 10.0, collector, horizontal=True)
     for i, cf in enumerate(c_filt):
-        _put_2p(placed, rows, cf, 145.0 + i * 40.0, -20.0, mcu_di)
+        _put_2p(placed, rows, cf, 160.0 + i * 40.0, -20.0, mcu_di)
 
     topo = {
         "kind": "opto_di",
@@ -520,8 +533,11 @@ def _wire_opto_di(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple
         ports.append((wet_net, (wet_x, rl_y), "IN", -1))
 
     an_pin_x, an_pin_y = tip(u_ref, "1")
-    rl_rx, _ = term(t["r_lim"], anode)
-    wires.append((anode, [(rl_rx, an_pin_y), (an_pin_x, an_pin_y)]))
+    rl_rx, rl_ry = term(t["r_lim"], anode)
+    if abs(rl_ry - an_pin_y) > 0.1:
+        wires.append((anode, [(rl_rx, rl_ry), (rl_rx, an_pin_y), (an_pin_x, an_pin_y)]))
+    else:
+        wires.append((anode, [(rl_rx, an_pin_y), (an_pin_x, an_pin_y)]))
     for sh in t["an_cath_shunts"]:
         sx, sy = term(sh, anode)
         wires.append((anode, [(sx, sy), (sx, an_pin_y)]))
@@ -550,24 +566,28 @@ def _wire_opto_di(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple
 
     # Opto pin 4 (collector) -> R_pullup UP + R_out RIGHT -> C_filt DOWN -> MCU_DI port
     col_x, col_y = tip(u_ref, "4")
-    ro_lx, _ = term(t["r_out"], collector)
-    wires.append((collector, [(col_x, col_y), (ro_lx, col_y)]))
+    ro_lx, ro_ly = term(t["r_out"], collector)
+    if abs(ro_ly - col_y) > 0.1:
+        wires.append((collector, [(col_x, col_y), (ro_lx - 10.0, col_y), (ro_lx - 10.0, ro_ly), (ro_lx, ro_ly)]))
+    else:
+        wires.append((collector, [(col_x, col_y), (ro_lx, col_y)]))
     pu_bx, pu_by = term(t["r_pu"], collector)
     wires.append((collector, [(pu_bx, pu_by), (pu_bx, col_y)]))
     pu_tx, pu_ty = term(t["r_pu"], vdd_net)
     wires.append((vdd_net, [(pu_tx, pu_ty), (pu_tx, pu_ty + 10.0)]))
     flags.append((vdd_net, (pu_tx, pu_ty + 10.0), "up"))
 
-    ro_rx, _ = term(t["r_out"], mcu_di)
-    out_end_x = max([ro_rx + 25.0, *(term(cf, mcu_di)[0] + 20.0 for cf in t["c_filt"])])
-    wires.append((mcu_di, [(ro_rx, col_y), (out_end_x, col_y)]))
-    for cf in t["c_filt"]:
-        cx, cy = term(cf, mcu_di)
-        wires.append((mcu_di, [(cx, cy), (cx, col_y)]))
-        gx, gy = term(cf, emitter)
-        wires.append((emitter, [(gx, gy), (gx, gy - 10.0)]))
-        flags.append((emitter, (gx, gy - 10.0), "down"))
-    ports.append((mcu_di, (out_end_x, col_y), "OUT", 1))
+    if _is_conn(mcu_di):
+        ro_rx, ro_ry = term(t["r_out"], mcu_di)
+        out_end_x = max([ro_rx + 25.0, *(term(cf, mcu_di)[0] + 20.0 for cf in t["c_filt"])])
+        wires.append((mcu_di, [(ro_rx, ro_ry), (out_end_x, ro_ry)]))
+        for cf in t["c_filt"]:
+            cx, cy = term(cf, mcu_di)
+            wires.append((mcu_di, [(cx, cy), (cx, ro_ry)]))
+            gx, gy = term(cf, emitter)
+            wires.append((emitter, [(gx, gy), (gx, gy - 10.0)]))
+            flags.append((emitter, (gx, gy - 10.0), "down"))
+        ports.append((mcu_di, (out_end_x, ro_ry), "OUT", 1))
     return wires, flags, ports
 
 
@@ -609,20 +629,20 @@ def _detect_highside_do(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
     if covered != set(parts.keys()):
         return None
 
-    # Exact Carbon Page 4 compact left-to-right High-Side PMOS DO topology (~590 x 275 -> 6 DO + 4 RLY on 1 A3 page!)
+    # Exact Carbon Page 4 compact left-to-right High-Side PMOS DO topology (zero overlap, fits 6 DO + 4 RLY on 1 A3 page!)
     placed: dict[str, tuple[float, float, int]] = {}
-    _put_2p(placed, rows, r_base, -115.0, -30.0, mcu_do, horizontal=True)
+    _put_2p(placed, rows, r_base, -140.0, -20.0, mcu_do, horizontal=True)
     if r_pd:
-        _put_2p(placed, rows, r_pd[0], -85.0, -65.0, npn_b)
-    placed[q_npn] = (-45.0, -30.0, 0)
-    _put_2p(placed, rows, r_cg_ref, 0.0, 0.0, pmos_g)
-    _put_2p(placed, rows, r_pu_ref, 0.0, 55.0, bus24)
+        _put_2p(placed, rows, r_pd[0], -90.0, -60.0, npn_b)
+    placed[q_npn] = (-40.0, -20.0, 0)
+    _put_2p(placed, rows, r_cg_ref, 0.0, -10.0, pmos_g)
+    _put_2p(placed, rows, r_pu_ref, 0.0, 60.0, bus24)
     if d_zen:
-        _put_2p(placed, rows, d_zen[0], 35.0, 55.0, bus24)
-    placed[q_pmos] = (85.0, 30.0, 0)
-    _put_2p(placed, rows, f_ref, 145.0, 30.0, drain, horizontal=True)
+        _put_2p(placed, rows, d_zen[0], 40.0, 60.0, bus24)
+    placed[q_pmos] = (90.0, 30.0, 0)
+    _put_2p(placed, rows, f_ref, 150.0, 30.0, drain, horizontal=True)
     for i, sh in enumerate(out_shunts):
-        _put_2p(placed, rows, sh, 190.0 + i * 35.0, -15.0, out_net)
+        _put_2p(placed, rows, sh, 200.0 + i * 40.0, -20.0, out_net)
 
     topo = {
         "kind": "highside_do",
@@ -748,9 +768,9 @@ def _detect_relay_out(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         return None
 
     placed: dict[str, tuple[float, float, int]] = {
-        drv: (-75.0, 0.0, 0),
-        rly: (15.0, 0.0, 0),
-        cn: (75.0, 0.0, 0),
+        drv: (-80.0, 0.0, 0),
+        rly: (20.0, 0.0, 0),
+        cn: (80.0, 0.0, 0),
     }
     # Arrange relay cleanly: 2(COIL-) bottom-left, 1(COIL+) top-left; 4(AC_B) bottom-right, 3(AC_A) top-right
     # Arrange CN so matching AC_B is bottom-left and AC_A is top-left -> zero crossing straight horizontal wires!
@@ -852,17 +872,17 @@ def _detect_ina226(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[fl
     if covered != set(parts.keys()):
         return None
 
-    # Textbook TI INA226 layout: U left (-40, 0), horizontal Kelvin R_kp/R_kn + vertical C_diff + vertical R_shunt right!
-    placed: dict[str, tuple[float, float, int]] = {u_ref: (-40.0, 0.0, 0)}
+    # Textbook TI INA226 layout: U left (-50, 0), vertical C_diff + horizontal Kelvin R_kp/R_kn + vertical R_shunt right!
+    placed: dict[str, tuple[float, float, int]] = {u_ref: (-50.0, 0.0, 0)}
     if c_diff:
-        _put_2p(placed, rows, c_diff[0], 45.0, 35.0, kelv_p)
-    _put_2p(placed, rows, r_kp, 85.0, 55.0, kelv_p, horizontal=True)
-    _put_2p(placed, rows, r_kn, 85.0, 15.0, kelv_n, horizontal=True)
-    _put_2p(placed, rows, r_shunt, 125.0, 35.0, rail_in)
+        _put_2p(placed, rows, c_diff[0], 50.0, 50.0, kelv_p)
+    _put_2p(placed, rows, r_kp, 110.0, 80.0, kelv_p, horizontal=True)
+    _put_2p(placed, rows, r_kn, 110.0, 20.0, kelv_n, horizontal=True)
+    _put_2p(placed, rows, r_shunt, 170.0, 50.0, rail_in)
     for i, cv in enumerate(c_vdd):
-        _put_2p(placed, rows, cv, 55.0 + i * 40.0, -55.0, vs_net)
+        _put_2p(placed, rows, cv, 60.0 + i * 40.0, -60.0, vs_net)
     if r_alert_pu:
-        _put_2p(placed, rows, r_alert_pu[0], -120.0, -45.0, alert_net)
+        _put_2p(placed, rows, r_alert_pu[0], -130.0, -50.0, alert_net)
 
     topo = {
         "kind": "ina226",
@@ -1050,27 +1070,27 @@ def _detect_rs485(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[flo
     if covered != set(parts.keys()) or not cn:
         return None
 
-    placed: dict[str, tuple[float, float, int]] = {u_ref: (-135.0, 0.0, 0)}
+    placed: dict[str, tuple[float, float, int]] = {u_ref: (-140.0, 0.0, 0)}
     if r_de_pd:
-        _put_2p(placed, rows, r_de_pd[0], -185.0, -55.0, de_net)
+        _put_2p(placed, rows, r_de_pd[0], -190.0, -60.0, de_net)
     if r_a:
-        _put_2p(placed, rows, r_a, -5.0, 45.0, ic_a, horizontal=True)
+        _put_2p(placed, rows, r_a, 0.0, 50.0, ic_a, horizontal=True)
     if r_b:
-        _put_2p(placed, rows, r_b, -5.0, -45.0, ic_b, horizontal=True)
+        _put_2p(placed, rows, r_b, 0.0, -50.0, ic_b, horizontal=True)
     if r_pu:
-        _put_2p(placed, rows, r_pu[0], 40.0, 80.0, vcc)
+        _put_2p(placed, rows, r_pu[0], 50.0, 90.0, vcc)
     if r_pd:
-        _put_2p(placed, rows, r_pd[0], 40.0, -80.0, bus_b)
+        _put_2p(placed, rows, r_pd[0], 50.0, -90.0, bus_b)
     if r_term and jp_ref:
-        _put_2p(placed, rows, r_term, 85.0, 15.0, bus_a)
-        placed[jp_ref] = (125.0, -20.0, 0)
+        _put_2p(placed, rows, r_term, 90.0, 20.0, bus_a)
+        placed[jp_ref] = (150.0, -20.0, 0)
     elif r_term:
-        _put_2p(placed, rows, r_term, 85.0, 0.0, bus_a)
+        _put_2p(placed, rows, r_term, 90.0, 0.0, bus_a)
     for i, cv in enumerate(c_vcc):
-        _put_2p(placed, rows, cv, -95.0 - i * 40.0, -75.0, vcc)
+        _put_2p(placed, rows, cv, -100.0 - i * 40.0, -80.0, vcc)
     if tvs:
-        placed[tvs] = (180.0, 0.0, 0)
-    placed[cn] = (260.0, 0.0, 0)
+        placed[tvs] = (220.0, 0.0, 0)
+    placed[cn] = (300.0, 0.0, 0)
 
     # Order TVS / CN / JP pins top-to-bottom cleanly matching BUS_A (+45), BUS_B (-45), GND (bottom)
     sym_cols: dict[str, dict[str, Any]] = {}
@@ -1293,29 +1313,36 @@ def _detect_can_isolated(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
         return None
 
     placed: dict[str, tuple[float, float, int]] = {
-        u_iso: (-195.0, 50.0, 0),
-        u_can: (-15.0, 50.0, 0),
+        u_iso: (-200.0, 50.0, 0),
+        u_can: (-20.0, 50.0, 0),
     }
     if u_dc:
-        placed[u_dc] = (-195.0, -70.0, 0)
+        placed[u_dc] = (-200.0, -80.0, 0)
     if r_stb:
-        _put_2p(placed, rows, r_stb[0], 55.0, -25.0, stb_net)
+        _put_2p(placed, rows, r_stb[0], 60.0, -30.0, stb_net)
     if r_sh and r_sl:
-        _put_2p(placed, rows, r_sh, 115.0, 75.0, canh)
-        _put_2p(placed, rows, r_sl, 115.0, 10.0, split_mid)
+        _put_2p(placed, rows, r_sh, 130.0, 80.0, canh)
+        _put_2p(placed, rows, r_sl, 130.0, 10.0, split_mid)
         if c_split:
-            _put_2p(placed, rows, c_split, 160.0, -55.0, split_mid)
+            _put_2p(placed, rows, c_split, 180.0, -60.0, split_mid)
     elif r_term_direct:
-        _put_2p(placed, rows, r_term_direct[0], 115.0, 40.0, canh)
+        _put_2p(placed, rows, r_term_direct[0], 130.0, 40.0, canh)
     if tvs:
-        placed[tvs] = (235.0, 40.0, 0)
-    placed[cn] = (310.0, 40.0, 0)
+        placed[tvs] = (250.0, 40.0, 0)
+    placed[cn] = (330.0, 40.0, 0)
     for i, cm in enumerate(c_mcu):
-        _put_2p(placed, rows, cm, -225.0 - i * 40.0, -145.0, vdd_mcu)
+        _put_2p(placed, rows, cm, -250.0 - i * 40.0, -180.0, vdd_mcu)
     for i, ci in enumerate(c_iso):
-        _put_2p(placed, rows, ci, -110.0 + i * 45.0, -145.0, vcc_iso)
+        _put_2p(placed, rows, ci, -110.0 + i * 50.0, -180.0, vcc_iso)
 
-    sym_cols: dict[str, dict[str, Any]] = {}
+    sym_cols: dict[str, dict[str, Any]] = {
+        # ISO7721: GND bottom, signals middle, VCC top -> zero flag/signal collision!
+        u_iso: {"L": ("4", "2", "3", "1"), "R": ("5", "7", "6", "8"), "pitch": 20},
+    }
+    can_right = tuple(k for k in ("9", "8", "6", "7", "5") if k in cpins)
+    can_left = tuple(k for k in ("2", "1", "4", "3") if k in cpins)
+    if len(can_left) + len(can_right) == len(cpins):
+        sym_cols[u_can] = {"L": can_left, "R": can_right, "pitch": 20}
     for comp in (tvs, cn):
         if not comp:
             continue
@@ -1511,7 +1538,7 @@ def _wire_can_isolated(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> 
 # Public Dispatcher
 # ---------------------------------------------------------------------------
 def carbon_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float, float, int]], dict[str, Any]] | None:
-    """Detect and lay out any recognized Carbon-standard industrial subcircuit."""
+    """Detect and lay out any recognized Carbon-standard industrial or atomic subcircuit."""
     for detector in (
         _detect_ldo, _detect_surge_entry, _detect_opto_di, _detect_highside_do,
         _detect_relay_out, _detect_ina226, _detect_rs485, _detect_can_isolated,
@@ -1519,11 +1546,11 @@ def carbon_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
         hit = detector(parts)
         if hit is not None:
             return hit
-    return None
+    return carbon_atomic_layout(parts)
 
 
 def carbon_block_wires(topo: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
-    """Emit collision-free direct wires, flags, and ports for a Carbon-standard subcircuit."""
+    """Emit collision-free direct wires, flags, and Off-Page Connectors for a Carbon subcircuit."""
     kind = topo["kind"]
     if kind == "ldo":
         return _wire_ldo(topo, points)
@@ -1541,4 +1568,5 @@ def carbon_block_wires(topo: dict[str, Any], points: dict[str, dict[str, Any]]) 
         return _wire_rs485(topo, points)
     if kind == "can_isolated":
         return _wire_can_isolated(topo, points)
+    return carbon_atomic_wires(topo, points)
     raise ValueError(f"Unknown carbon topology kind: {kind}")

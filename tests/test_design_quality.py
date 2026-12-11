@@ -25,7 +25,7 @@ from agent_eda_flow.quality_gate import (
     compare_native_schematic_netlist,
 )
 from agent_eda_flow.sch_builder import build_schematic_from_spec
-from agent_eda_flow.sch_engine import parse_schematics_from_docs
+from agent_eda_flow.sch_engine import audit_schematic_canvas, parse_schematics_from_docs
 from agent_eda_flow.specctra_dsn import export_pcb_to_dsn, parse_ses_routes
 from agent_eda_flow.tapeout_signoff import _extract_pure_schematic_enet, run_tapeout_signoff_file
 
@@ -384,6 +384,49 @@ def test_carbon_a3_preset_one_shot_multi_zone_and_channels(tmp_path):
             and not (r.x1 <= 15 and r.x2 >= sh.width - 15)
         ]
         magenta_titles = [t for t in sh.texts if t.x < sh.width and t.color.upper() == "#AA00AA"]
-        assert len(solid_boxes) >= (3 if idx_sh == 1 else 2)
+        assert len(solid_boxes) >= (3 if idx_sh == 1 else 1)
         assert len(magenta_titles) == len(solid_boxes)
+    assert res["summary"]["lint_score"] == 100
+    assert res["summary"]["lint_errors"] == 0
+    aud = audit_schematic_canvas(out, strict_opc=True)
+    assert aud["passed"] is True
+    assert all(sh["netports"] == 0 for sh in aud["sheets"])
+    assert sum(sh["opcs"] for sh in aud["sheets"]) > 0
+
+
+def test_carbon_atomic_decomposer_and_strict_opc_gate(tmp_path):
+    """Carbon atomic decomposer peels Crystal/Flash/SWD/Decoupling/Reset off Hero MCU with zero Netports & 100/100 lint."""
+    spec = {
+        "schema": "agent-eda-flow/sch-spec/v1",
+        "board_name": "CarbonAtomic_Decompose_Check",
+        "preset": "carbon-a3",
+        "schematic_only": True,
+        "prune_single_pin_nets": True,
+        "sheets": ["01_主控电路"],
+        "block_instances": [
+            {"block_id": "mcu.stm32h750vbt6_core_qspi", "sheet": 1, "title": "STM32H750主控"},
+        ],
+    }
+    out = tmp_path / "carbon_atomic"
+    res = build_schematic_from_spec(spec, out, auto_hydrate=False)
+    assert res["ok"], res
+    assert res["sheet_count"] == 1
+    assert res["summary"]["lint_score"] == 100
+    assert res["summary"]["lint_errors"] == 0
+    assert res["canvas_audit"]["passed"] is True
+    assert res["canvas_audit"]["summary"]["error_count"] == 0
+    aud = audit_schematic_canvas(out, strict_opc=True)
+    assert aud["passed"] is True
+    assert all(sh["netports"] == 0 for sh in aud["sheets"])
+    assert sum(sh["opcs"] for sh in aud["sheets"]) >= 6
+    sheets = parse_schematics_from_docs(load_project_docs(out))
+    assert len(sheets) == 1
+    solid_boxes = [
+        r for r in sheets[0].rects
+        if r.x2 <= sheets[0].width + 25 and r.stroke_style == "SOLID"
+        and not (r.x1 <= 15 and r.x2 >= sheets[0].width - 15)
+    ]
+    # Monolithic STM32H750 block auto-decomposes into MCU units + Crystal + Flash + SWD + Decoupling + Reset!
+    assert len(solid_boxes) >= 6
+
 

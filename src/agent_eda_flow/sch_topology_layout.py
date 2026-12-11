@@ -1094,8 +1094,11 @@ def pack_printed_sheets(
         for item in sch[key]:
             primitives.setdefault(item["sheet"], []).append((item, coordinate))
 
-    margin, top, bottom, gutter = 35, paper[1] - 35, 35, 10
-    right = paper[0] - 35
+    margin = 40
+    top = math.floor((paper[1] - 35) / 10) * 10
+    bottom = 40
+    gutter = 10
+    right = math.floor((paper[0] - 35) / 10) * 10
     usable_h = top - bottom
     # Use top-down coordinates for packing. The native EasyEDA A3 title table
     # occupies the lower-right ~560 x 190 corner only, so blocks can use the lower-left cleanly.
@@ -1400,10 +1403,27 @@ def route_datasheet_schematic_wires(
     part_to_block = {pid: b_idx for b_idx, blk in enumerate(norm_blocks) for pid in blk["parts"]}
     requested_links = {frozenset(str(endpoint).upper() for endpoint in link) for link in required_direct_links or []}
 
-    def _port_reach(net_name: str, default_len: float = 125.0) -> float:
+    def _port_reach(net_name: str, default_len: float = 105.0) -> float:
         if not compact_frames:
             return default_len
-        return min(115.0, max(54.0, 42.0 + len(str(net_name)) * 3.8))
+        # Official Off-Page-Connector body ends at ±15.5 and text begins at ±20 (~3.8 mil/char)
+        return min(100.0, max(36.0, 22.0 + len(str(net_name)) * 3.8))
+
+    def _infer_opc_kind(net_name: str, pin_name: str = "") -> str:
+        """Infer Carbon Off-Page-Connector direction (`IN` >>-, `OUT` ->>, `BI` <->) cleanly."""
+        nu = str(net_name or "").upper()
+        pu = str(pin_name or "").upper()
+        if any(k in nu or k in pu for k in ("SDA", "MDIO", "SWDIO", "IO0", "IO1", "IO2", "IO3", "USB_D", "CANH", "CANL", "BUS_A", "BUS_B", "RF_")):
+            return "BI"
+        if any(k in pu for k in ("NRST", "RST", "BOOT", "CLKIN", "OSCIN", "OSC_IN", "RXD", "MISO", "CS#", "NSS", "EN")):
+            return "IN"
+        if any(k in pu for k in ("TXD", "MOSI", "OSCOUT", "OSC_OUT", "IRQ", "ALERT", "OUTPUT", "REFCLKO")):
+            return "OUT"
+        if any(k in nu for k in ("_INPUT", "_RX", "_IN", "ADC", "IRQ", "ALERT", "NRST", "MISO", "CRS_DV")):
+            return "IN"
+        if any(k in nu for k in ("_OUTPUT", "_OUT", "_TX", "_EN", "_DE", "_CS", "_SCK", "_MDC", "_RST", "LED_")):
+            return "OUT"
+        return "BI"
 
     def physical_endpoint(pin: dict[str, Any]) -> str:
         ref = re.sub(r"\.(?:\d+|P)$", "", pin["ref"].upper())
@@ -1557,7 +1577,14 @@ def route_datasheet_schematic_wires(
                     return False
         return True
 
-    def _terminal_pos_is_safe(s_no: int, net: str, tx: float, ty: float, protect_runways: bool = False) -> bool:
+    def _terminal_pos_is_safe(
+        s_no: int,
+        net: str,
+        tx: float,
+        ty: float,
+        protect_runways: bool = False,
+        port_dx: int = 0,
+    ) -> bool:
         for p in sheet_pins.get(s_no, []):
             if _pt_eq((p["x"], p["y"]), (tx, ty), eps=3.0) and p["net"] != net:
                 return False
@@ -1571,6 +1598,14 @@ def route_datasheet_schematic_wires(
         for ex in segs_by_sheet.get(s_no, []):
             if ex["net"] != net and _point_to_seg_dist(tx, ty, ex["x1"], ex["y1"], ex["x2"], ex["y2"]) < 3.5:
                 return False
+        if port_dx != 0:
+            reach = _port_reach(net, 95.0)
+            px1 = tx if port_dx > 0 else tx - reach
+            px2 = tx + reach if port_dx > 0 else tx
+            py1, py2 = ty - 6.0, ty + 6.0
+            for _ref, brect in sheet_body_rects.get(s_no, []):
+                if min(px2, brect[2]) - max(px1, brect[0]) > 1.0 and min(py2, brect[3]) - max(py1, brect[1]) > 1.0:
+                    return False
         return True
 
     def _add_segment_with_t_splits(s_no: int, net: str, x1: float, y1: float, x2: float, y2: float, label: bool = False) -> None:
@@ -2179,14 +2214,14 @@ def route_datasheet_schematic_wires(
                         ny = py + dy_p * vy_off
                         for slen in (30.0, 45.0, -30.0, 60.0, -45.0):
                             tx = px + slen
+                            p_dx = 1 if slen > 0 else -1
                             if (
                                 _seg_is_safe(s_no, net, px, py, px, ny, allowed_refs=allow_r)
                                 and _seg_is_safe(s_no, net, px, ny, tx, ny, allowed_refs=allow_r)
-                                and _terminal_pos_is_safe(s_no, net, tx, ny)
+                                and _terminal_pos_is_safe(s_no, net, tx, ny, port_dx=p_dx)
                             ):
                                 _add_segment_with_t_splits(s_no, net, px, py, px, ny, label=False)
                                 _add_segment_with_t_splits(s_no, net, px, ny, tx, ny, label=False)
-                                p_dx = 1 if slen > 0 else -1
                                 ports_out.append({"net": net, "sheet": s_no, "at": [tx, ny], "kind": "BI", "direction": [p_dx, 0]})
                                 terminals_by_sheet.setdefault(s_no, []).append((tx, ny, net))
                                 pts_acc.append((tx + p_dx * _port_reach(net, 110.0), ny))
@@ -2196,13 +2231,16 @@ def route_datasheet_schematic_wires(
                             break
                 else:
                     p_dx = 1 if side > 0 else -1
-                    for slen in (40.0, 55.0, 30.0, 70.0, 20.0, 85.0, 15.0):
+                    opc_kind = _infer_opc_kind(net, p.get("name", ""))
+                    for slen in (25.0, 35.0, 45.0, 20.0, 55.0, 15.0):
                         tx = px + side * slen
-                        if _seg_is_safe(s_no, net, px, py, tx, py, allowed_refs=allow_r) and _terminal_pos_is_safe(s_no, net, tx, py):
+                        if _seg_is_safe(s_no, net, px, py, tx, py, allowed_refs=allow_r) and _terminal_pos_is_safe(
+                            s_no, net, tx, py, port_dx=p_dx
+                        ):
                             _add_segment_with_t_splits(s_no, net, px, py, tx, py, label=False)
-                            ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": "BI", "direction": [p_dx, 0]})
+                            ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": opc_kind, "direction": [p_dx, 0]})
                             terminals_by_sheet.setdefault(s_no, []).append((tx, py, net))
-                            pts_acc.append((tx + p_dx * _port_reach(net, 125.0), py))
+                            pts_acc.append((tx + p_dx * _port_reach(net, 105.0), py))
                             placed = True
                             break
                 if not placed:
@@ -2210,9 +2248,9 @@ def route_datasheet_schematic_wires(
                         elbow = (px + dx_p * distance, py + dy_p * distance)
                         for offset in (0.0, 10.0, -10.0, 20.0, -20.0, 35.0, -35.0, 50.0, -50.0):
                             at = (elbow[0] + abs(dy_p) * offset, elbow[1] + abs(dx_p) * offset)
-                            if (_terminal_pos_is_safe(s_no, net, *at)
+                            fb_dx = 1 if at[0] > elbow[0] else (-1 if at[0] < elbow[0] else (1 if side > 0 else -1))
+                            if (_terminal_pos_is_safe(s_no, net, *at, port_dx=fb_dx)
                                     and _try_commit_poly(s_no, net, [(px, py), elbow, at], allow_r, protect_runways=False)):
-                                fb_dx = 1 if at[0] > elbow[0] else (-1 if at[0] < elbow[0] else (1 if side > 0 else -1))
                                 ports_out.append({"net": net, "sheet": s_no, "at": list(at), "kind": "BI", "direction": [fb_dx, 0]})
                                 terminals_by_sheet.setdefault(s_no, []).append((*at, net))
                                 pts_acc.append((at[0] + fb_dx * _port_reach(net, 125.0), at[1]))
@@ -2251,13 +2289,14 @@ def route_datasheet_schematic_wires(
                     continue
                 for offset in (20, -20, 30, -30, 45, -45, 60, -60):
                     tx, ty = (x + offset, y) if x1 == x2 else (x, y + offset)
-                    if (_terminal_pos_is_safe(sheet, net, tx, ty)
+                    p_dx = 1 if tx >= x else -1
+                    if (_terminal_pos_is_safe(sheet, net, tx, ty, port_dx=p_dx)
                             and _seg_is_safe(sheet, net, x, y, tx, ty)):
                         _add_segment_with_t_splits(sheet, net, x, y, tx, ty)
                         ports_out.append({"net": net, "sheet": sheet, "at": [tx, ty], "kind": "BI",
-                                          "direction": [1 if tx >= x else -1, 0]})
+                                          "direction": [p_dx, 0]})
                         terminals_by_sheet.setdefault(sheet, []).append((tx, ty, net))
-                        block_extents[min(owners)].append((tx + (_port_reach(net, 100.0) if tx >= x else -_port_reach(net, 100.0)), ty))
+                        block_extents[min(owners)].append((tx + (_port_reach(net, 100.0) if p_dx > 0 else -_port_reach(net, 100.0)), ty))
                         found = True
                         break
                 if found:
@@ -2271,10 +2310,10 @@ def route_datasheet_schematic_wires(
                             continue
                         for d2x in (25, -25, 40, -40):
                             tx, ty = mx + d2x, my
-                            if _terminal_pos_is_safe(sheet, net, tx, ty) and _seg_is_safe(sheet, net, mx, my, tx, ty):
+                            p_dx = 1 if d2x > 0 else -1
+                            if _terminal_pos_is_safe(sheet, net, tx, ty, port_dx=p_dx) and _seg_is_safe(sheet, net, mx, my, tx, ty):
                                 _add_segment_with_t_splits(sheet, net, ex, ey, mx, my)
                                 _add_segment_with_t_splits(sheet, net, mx, my, tx, ty)
-                                p_dx = 1 if d2x > 0 else -1
                                 ports_out.append({"net": net, "sheet": sheet, "at": [tx, ty], "kind": "BI",
                                                   "direction": [p_dx, 0]})
                                 terminals_by_sheet.setdefault(sheet, []).append((tx, ty, net))

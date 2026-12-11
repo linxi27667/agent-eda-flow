@@ -24,9 +24,11 @@
 
 ---
 
-### Datasheet profile & Carbon A3 one-shot schematic preset (`v2.2.0`)
+### Datasheet profile & Carbon A3 one-shot schematic preset (`v2.3.0`)
 
-Use [the quality contract](docs/DESIGN_QUALITY.md) as the single runtime entry for new designs. Run `roadmap` to check the actually loaded source and target board. Declare `"preset": "carbon-a3"` + `"block_instances"` (prefer verified reusable blocks in `src/agent_eda_flow/data/industrial_blocks.json` — the engine automatically renders `TPS54360` Buck, 24V Surge, LDO, `INA226`, Opto-DI, High-Side PMOS DO, Relay, `THVD1410` RS-485, and Isolated CAN-FD with textbook datasheet topologies, short internal net prefixes, crisp `SOLID` `#000000` Bento frames, bold `#AA00AA` magenta headers, merged multi-channel frames like `CH1–CH4`, outward-facing Net Ports, and right-side `#D60000` PCB redline cards — **ZERO manual `schematic_positions` required!**). Keep sheet names concise (`<= 10` Chinese characters, e.g., `06_高边DO与继电器`) so they never wrap inside the A3 title block, and keep `quality.profile: datasheet-v1`. Always preserve existing projects in place.
+Use [the quality contract](docs/DESIGN_QUALITY.md) as the single runtime entry for new designs. Run `roadmap` to check the actually loaded source and target board.
+- **⛔ STRICTLY FORBIDDEN: Pentagon/Boxy `Netport` (`docType 19` 输入/输出/双向方框端口) & Inline Wire Net Labels**: Cross-block and cross-sheet signals MUST use ONLY the 3 official EasyEDA Pro **Off-Page Connectors (`docType 25` `Off-Page-Connector-In >>-` / `Off-Page-Connector-Out ->>` / `Off-Page-Connector-BI <->`)**. `sch-audit` (`strict_opc=True` by default) fails any schematic containing boxy `Netport` symbols.
+- **Carbon Atomic Bento Architecture**: Declare `"preset": "carbon-a3"` + `"block_instances"` (prefer verified reusable blocks in `src/agent_eda_flow/data/industrial_blocks.json`). The engine automatically decomposes monolithic MCU / Ethernet / NFC / Wireless blocks into clean Carbon atomic Bento sub-blocks (Core IC with zero cluttering passives, Power/VDDA Filtering, Crystal, SWD/Debug, SPI Flash, FRAM, Straps/Reset, RF/Antenna, RJ45) and renders all industrial circuits with dedicated Carbon datasheet topologies, `SOLID` `#000000` Bento frames, bold `#AA00AA` magenta headers, merged multi-channel frames (`CH1–CH4`), and right-side `#D60000` PCB redline cards — **ZERO manual `schematic_positions` required!** Keep sheet names concise (`<= 10` Chinese characters) and keep `quality.profile: datasheet-v1`. Always preserve existing projects in place.
 
 ## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v2.0.0` · 50 CLI / 53 MCP)
 

@@ -1050,77 +1050,73 @@ function powerComponentBlock(v) {
   return { lines, nextTicket: t };
 }
 
-// ------------------------------------------------- port symbol doc (docType 19)
-// NetPort symbol: pin stub pointing right into a labelled rectangle. Mirrors
-// the power symbol doc layout (docType 18) with a RECT body instead of bars.
+// ------------------------------------------------- off-page connector symbol doc (docType 25)
+// Official EasyEDA Off-Page-Connector chevron (`>>-` / `->>` / `<->`); boxy Netport (docType 19) is forbidden.
 function buildPortSymbolDoc(spec) {
   const b = new DocBuilder();
   b.lines.push(docHeadLine('SYMBOL', spec.client, spec.uuid, spec.ms));
   b.add('META', {
-    title: spec.title,
+    title: spec.title || 'Off-Page-Connector-BI',
     description: '',
-    tags: ['特殊器件', '网络标识'],
-    docType: 19,
+    tags: ['特殊器件', '跨页连接标识'],
+    docType: 25,
     source: spec.source
   }, 'META');
 
   const nulls = {
-    rotation: 0, color: null, fontFamily: null, fontSize: null,
-    fontWeight: null, italic: null, underline: null, align: 'CENTER_MIDDLE',
+    rotation: 0, color: null, fontFamily: null, fontSize: 8,
+    fontWeight: false, italic: false, underline: false, strikeout: false, align: 'LEFT_MIDDLE',
     fillColor: null, parentId: PART_ID, partId: PART_ID
   };
   b.add('ATTR', Object.assign({}, nulls, {
-    x: 0, y: 25,
-    value: spec.net, keyVisible: null, valueVisible: false,
+    x: 20, y: 0,
+    value: spec.net, keyVisible: false, valueVisible: false,
     key: 'Global Net Name', zIndex: 11
   }));
   b.add('ATTR', Object.assign({}, nulls, {
-    x: 0, y: 25,
-    value: spec.net, keyVisible: null, valueVisible: true,
+    x: 20, y: 0,
+    value: spec.net, keyVisible: false, valueVisible: true,
     key: 'Name', zIndex: 9
   }));
 
   b.add('CANVAS', { originX: 0, originY: 0, yAxisDirection: 'up' }, 'CANVAS');
-  b.add('PART', { BBOX: [0, -7, 25, 7], title: '' }, PART_ID);
-
-  b.add('ATTR', {
-    partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 1, parentId: '',
-    key: 'Symbol', value: spec.title,
-    keyVisible: false, valueVisible: false,
-    x: 0, y: 30, rotation: 360, color: null, fillColor: null,
-    fontFamily: null, fontSize: null,
-    strikeout: null, underline: null, italic: null, fontWeight: null, align: null
-  });
+  b.add('PART', { BBOX: [2.5, -4.5, 15.5, 4.5], title: '' }, PART_ID);
 
   const pinId = b.addElem('PIN', {
-    partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 3,
+    partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 9,
     display: true, x: 0, y: 0,
-    length: 5, rotation: 0,
+    length: 3, rotation: 0,
     color: null, pinShape: 'NONE'
   });
   const pinNulls = {
-    color: null, fillColor: null, fontFamily: null, fontSize: null,
-    strikeout: null, underline: null, italic: null, fontWeight: null, rotation: 0
+    color: null, fillColor: null, fontFamily: null, fontSize: 8,
+    strikeout: false, underline: false, italic: false, fontWeight: false, rotation: 0
   };
   const pinAttrs = [
-    ['Pin Name', 'Pin1', { x: 2.5, y: -2, align: 'CENTER_BOTTOM' }],
-    ['Pin Number', '1', { x: 2.5, y: 2, align: 'CENTER_TOP' }],
-    ['Pin Type', 'IN', { x: 0, y: 0, align: 'CENTER_MIDDLE' }]
+    ['Pin Name', '1', { x: 6, y: 0, align: 'LEFT_MIDDLE' }],
+    ['Pin Number', '1', { x: 6.5, y: 0, align: 'LEFT_MIDDLE' }],
+    ['Pin Type', 'BI', { x: -5, y: -10, align: 'RIGHT_TOP' }]
   ];
   pinAttrs.forEach(([key, value, pos], i) => {
     b.add('ATTR', Object.assign({
-      partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 4 + i,
+      partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 10 + i,
       parentId: pinId, key, value,
       keyVisible: false, valueVisible: false
     }, pinNulls, pos));
   });
 
-  b.addElem('RECT', {
-    partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 7,
-    dotX1: 5, dotY1: -7, dotX2: 25, dotY2: 7,
-    radiusX: 0, radiusY: 0, rotation: 0,
-    strokeColor: null, strokeStyle: 'SOLID', fillColor: null,
-    strokeWidth: 1, fillStyle: 'NONE'
+  const chevrons = [
+    [[15, 0], [11, -4]], [[15, 0], [11, 4]],
+    [[3, 0], [7, -4]], [[3, 0], [7, 4]],
+    [[3, 0], [8, 0]], [[15, 0], [10, 0]]
+  ];
+  chevrons.forEach((pts, idx) => {
+    b.addElem('POLY', {
+      partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up', zIndex: 2 + idx,
+      points: pts.map(([x, y]) => ({ x, y })),
+      strokeColor: null, strokeStyle: 'SOLID', fillColor: null,
+      strokeWidth: 1, fillStyle: 'NONE', closed: false
+    });
   });
   return b.lines;
 }
@@ -1134,12 +1130,12 @@ function portComponentBlock(v) {
   // direction the wire leaves the part — so the body and its name extend that
   // way and never sit on the wire or the pin number.
   const dir = v.dir && (v.dir.x || v.dir.y) ? v.dir : { x: 1, y: 0 };
-  // Netport-OUT/BI draw their body on +x of the pin; Netport-IN draws it on
-  // −x (its pin record is rot 180). Turn IN an extra half-turn so every kind
-  // puts its body on the far side of the hotspot from the wire.
+  // Off-Page-Connector-Out/BI draw their body on +x of the pin (ends at +15.5);
+  // Off-Page-Connector-In draws it on −x (ends at −14.5, pin rot 180). Turn IN an extra
+  // half-turn so every kind puts its chevron on the far side of the hotspot from the wire.
   const base = dir.x > 0 ? 0 : dir.x < 0 ? 180 : dir.y > 0 ? 90 : 270;
   const rotation = v.portKind === 'IN' ? (base + 180) % 360 : base;
-  const OUT = 45;                                      // official Netport name offset (body ends at 40)
+  const OUT = 20;                                      // official Off-Page-Connector name offset (body ends at 15.5)
   // The body always ends up on the `dir` side of the hotspot: PORT_BI/OUT draw
   // it on +x, PORT_IN on −x, and the extra half-turn above puts every kind's
   // body on the same side as the stub. A horizontal port's name continues past

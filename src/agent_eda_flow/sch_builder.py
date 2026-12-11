@@ -30,6 +30,7 @@ from typing import Any
 
 from .audit import audit_enet_data
 from .blocks import instantiate_block
+from .carbon_decomposer import decompose_carbon_subblocks
 from .carbon_topologies import auto_arrange_ic_symbol_pins
 from .diff_engine import diff_projects
 from .eda_client_bridge import (
@@ -731,13 +732,22 @@ def build_schematic_from_spec(
     unit_groups = spec.get("schematic_units") or {}
     if unit_groups and not auto_split_enabled:
         raise ValueError("schematic_units requires offline multi-unit symbols")
+    working_blocks = (
+        decompose_carbon_subblocks(
+            design_parts,
+            norm_blocks,
+            required_direct_links=spec.get("schematic_direct_links") or [],
+        )
+        if (preset == "carbon-a3" and not spec.get("schematic_positions") and not unit_groups and not use_client_lib)
+        else norm_blocks
+    )
     if auto_split_enabled:
         design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(
-            design_parts, norm_blocks, unit_groups=unit_groups,
+            design_parts, working_blocks, unit_groups=unit_groups,
             split_extra_units_to_blocks=bool(preset == "carbon-a3" and not unit_groups),
         )
     else:
-        design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(norm_blocks), {}
+        design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(working_blocks), {}
 
     unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
     block_placements = spec.get("schematic_positions") or {}

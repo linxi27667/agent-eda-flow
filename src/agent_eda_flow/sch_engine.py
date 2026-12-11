@@ -247,22 +247,15 @@ def _classify_special_symbol(sym_doc: RawDoc | None, dev_meta: dict[str, str], g
         meta = sym_doc.records.get("META")
         dtype = int(meta[2].get("docType") or 0) if meta else 0
         stitle = str(meta[2].get("title") or "").upper() if meta else ""
+        if dtype == 25 or "OFFPAGE" in stitle or "OFF-PAGE" in stitle:
+            return "opc"
+        if dtype == 19 or "NETPORT" in stitle:
+            return "netport"
         if dtype == 18 or any(g in gnn.upper() for g in ("GND", "VCC", "VDD", "5V", "3V3", "24V", "3V8")):
-            if dtype == 19:
-                if "OFFPAGE" in stitle or "OFF-PAGE" in stitle or ">>" in stitle:
-                    return "opc"
-                # Check if symbol uses POLY chevron (OPC) vs RECT pentagon/box (NetPort)
-                has_rect = any(rt == "RECT" for _t, rt, _b in sym_doc.records.values())
-                return "netport" if has_rect else "opc"
             return "power"
-        if dtype == 19:
-            if "OFFPAGE" in stitle or "OFF-PAGE" in stitle:
-                return "opc"
-            has_rect = any(rt == "RECT" for _t, rt, _b in sym_doc.records.values())
-            return "netport" if has_rect else "opc"
     if "OFFPAGE" in title or "OFF-PAGE" in title:
         return "opc"
-    if "PORT" in title:
+    if "NETPORT" in title or "PORT_" in title:
         return "netport"
     return "power"
 
@@ -542,7 +535,7 @@ def settle_generated_terminal_labels(project: Path) -> int:
 def audit_schematic_canvas(
     project_path: Path,
     *,
-    strict_opc: bool = False,
+    strict_opc: bool = True,
     require_offsheet_panel: bool = False,
 ) -> dict[str, Any]:
     """Run 6-gate visual & structural schematic canvas audit on `.eprj3` or `.epro2`."""
@@ -645,6 +638,43 @@ def audit_schematic_canvas(
                             "msg": f"Part '{pt.designator}' bbox={pb} straddles Bento frame ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'!",
                         }
                     )
+
+        # G_SCH7: Symbol body vs symbol body overlap (HARD ERROR)
+        sym_overlaps = 0
+        for i in range(len(parts)):
+            pa = parts[i]
+            for j in range(i + 1, len(parts)):
+                pb = parts[j]
+                ov = rect_overlap(pa.bbox, pb.bbox, eps=1.5)
+                if ov:
+                    sym_overlaps += 1
+                    if sym_overlaps <= 6:
+                        errors.append(
+                            {
+                                "gate": "G_SCH7_SYMBOL_OVERLAP",
+                                "sheet": sh.title,
+                                "msg": f"Symbol overlap {ov} on '{sh.title}': {pa.designator} vs {pb.designator}",
+                            }
+                        )
+
+        # G_SCH8: Off-Page Connector / NetPort label overlapping any IC/component symbol body (HARD ERROR)
+        port_ids = {c.comp_id for c in (*opcs, *netports)}
+        port_body_hits = 0
+        for lb in sh.attr_labels:
+            if lb.owner_id not in port_ids:
+                continue
+            for pt in parts:
+                ov = rect_overlap(lb.bbox, pt.bbox, eps=2.0)
+                if ov:
+                    port_body_hits += 1
+                    if port_body_hits <= 6:
+                        errors.append(
+                            {
+                                "gate": "G_SCH8_PORT_BODY_OVERLAP",
+                                "sheet": sh.title,
+                                "msg": f"OPC label '{lb.text}' overlaps symbol body '{pt.designator}' {ov} on '{sh.title}'",
+                            }
+                        )
 
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
