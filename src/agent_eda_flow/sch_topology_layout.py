@@ -20,7 +20,12 @@ import math
 import re
 from typing import Any
 
+from .buck_schematic import buck_block_layout, buck_block_wires
+from .carbon_topologies import carbon_block_layout, carbon_block_wires
+
 TWO_PIN_SYMBOLS = {"RES", "CAP", "IND", "DIODE", "LED", "FUSE"}
+TWO_PIN_PASSIVE_PREFIXES = {"R", "C", "L", "FB", "D", "TVS", "ESD", "LED", "F", "RV", "Z"}
+RETURN_COMMON_NET_RE = re.compile(r"(?:^|_)(?:GND|VSS|COM|RTN|RETURN)(?:_|$|\d)", re.IGNORECASE)
 
 POWER_PIN_NAME_RE = re.compile(
     r"^(?:VDD|VCC|VBAT|VBUS|VDDA|VREF|VCAP|VSS|VSSA|GND|AGND|DGND|PGND|EP|GND_.*|PVDD|AVDD|DVDD|TVDD|SVDD|VDDIO|VDDCR|VDD_.*|VSS_.*|AVSS|DVSS|TVSS\d*)$",
@@ -113,6 +118,8 @@ def auto_split_multi_unit_parts(
     norm_blocks: list[dict[str, Any]],
     *,
     min_pins_to_split: int = 48,
+    unit_groups: dict[str, list[dict[str, Any]]] | None = None,
+    split_extra_units_to_blocks: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
     """Automatically split `>= 48`-pin non-client-lib ICs into clean datasheet Multi-Units (`.1`, `.2`, `.P`).
 
@@ -120,17 +127,25 @@ def auto_split_multi_unit_parts(
     """
     multi_unit_map: dict[str, list[str]] = {}
     out_parts: list[dict[str, Any]] = []
+    unit_groups = unit_groups or {}
+    unit_destinations: dict[str, tuple[int, str]] = {}
+    missing = unit_groups.keys() - {part["id"] for part in design_parts}
+    if missing:
+        raise ValueError(f"schematic_units targets unknown parts: {sorted(missing)}")
 
     for dp in design_parts:
         # Never split client-lib `ic` parts or parts already split or parts without inline `symbol.pins`
         sym = dp.get("symbol")
+        declared = unit_groups.get(dp["id"])
         if (
             dp.get("ic")
             or dp.get("units")
             or not isinstance(sym, dict)
             or not isinstance(sym.get("pins"), list)
-            or len(sym["pins"]) < min_pins_to_split
+            or (declared is None and len(sym["pins"]) < min_pins_to_split)
         ):
+            if declared is not None:
+                raise ValueError(f"{dp['id']}: schematic_units requires an offline symbol with physical pins")
             out_parts.append(dp)
             continue
 
@@ -148,6 +163,38 @@ def auto_split_multi_unit_parts(
                 pname = str(spec_item.get("name") or pnum).strip()
                 if pnum:
                     parsed_pins.append((pnum, pname))
+
+        if declared is not None:
+            names = dict(parsed_pins)
+            placed: set[str] = set()
+            units = []
+            for i, row in enumerate(declared, 1):
+                pins = [str(pin) for pin in row["pins"]]
+                destination = (int(row["sheet"]), str(row["block"]).strip())
+                if (not 0 < len(pins) <= 32 or set(pins) - names.keys() or set(pins) & placed
+                        or len(pins) != len(set(pins)) or destination[0] < 1 or not destination[1]):
+                    raise ValueError(f"{base_id}: invalid or duplicate physical pins/block in schematic unit {i}")
+                placed.update(pins)
+                suffix = f".{i}"
+                unit_destinations[f"{base_id}{suffix}"] = destination
+                unit = {"id": suffix, "name": str(row["name"]),
+                        "pins": {pin: raw_pins_map.get(pin, "NC") for pin in pins},
+                        "pinNames": {pin: names[pin] for pin in pins}}
+                if row.get("power"):
+                    unit["name"] = "POWER_GND"
+                    groups: dict[str, dict[str, str]] = {}
+                    for pin, net in unit["pins"].items():
+                        group = "GND" if GND_PIN_NAME_RE.match(names[pin]) else ("VCAP" if "VCAP" in names[pin] else "POWER")
+                        groups.setdefault(group, {})[pin] = net
+                    unit["groups"] = [{"name": group, "pins": nets} for group, nets in groups.items()]
+                units.append(unit)
+            if placed != names.keys():
+                raise ValueError(f"{base_id}: schematic units omit physical pins {sorted(names.keys() - placed)}")
+            out_parts.append({"id": base_id, "name": dp["name"], "value": dp["value"],
+                              "designator": sym.get("designator", "U"), "symbolName": sym.get("name", base_id),
+                              "pitch": 100, "halfW": 450, "footprint": dp["footprint"], "units": units})
+            multi_unit_map[base_id] = [f"{base_id}{unit['id']}" for unit in units]
+            continue
 
         pwr_pins: list[tuple[str, str]] = []
         sig_pins: list[tuple[str, str]] = []
@@ -237,14 +284,23 @@ def auto_split_multi_unit_parts(
             "value": dp.get("value") or dp.get("name") or base_id,
             "designator": sym.get("designator") or "U",
             "symbolName": sym.get("name") or f"SYM_{base_id}",
-            "pitch": 200,
-            "halfW": 650,
+            "pitch": 100,
+            "halfW": 500,
             "footprint": dp["footprint"],
             "pinoutSource": dp.get("pinoutSource") or "Verified Multi-Unit Datasheet Symbol",
             "units": units_spec,
         }
         out_parts.append(mu_part)
         multi_unit_map[base_id] = unit_ids
+        # In Carbon A3 mode, give secondary signal units (`.2`, `.3`, ...) of >=3-unit auto-split MCUs
+        # their own dedicated Carbon Bento sub-blocks on the same sheet so adjacent unit ports NEVER overlap!
+        if split_extra_units_to_blocks and n_sig_units >= 2:
+            owner_blk = next((b for b in norm_blocks if base_id in b["parts"]), None)
+            if owner_blk is not None:
+                o_sheet = int(owner_blk["sheet"])
+                o_title = str(owner_blk["title"]).strip()
+                for extra_uid in unit_ids[1:]:
+                    unit_destinations[extra_uid] = (o_sheet, f"{o_title} ({extra_uid})")
 
     if not multi_unit_map:
         return design_parts, norm_blocks, {}
@@ -254,16 +310,25 @@ def auto_split_multi_unit_parts(
         new_pids: list[str] = []
         for pid in blk["parts"]:
             if pid in multi_unit_map:
-                new_pids.extend(multi_unit_map[pid])
+                new_pids.extend(uid for uid in multi_unit_map[pid] if uid not in unit_destinations)
             else:
                 new_pids.append(pid)
         updated_blocks.append({**blk, "parts": new_pids})
 
-    return out_parts, updated_blocks, multi_unit_map
+    by_title = {(blk["sheet"], blk["title"]): blk for blk in updated_blocks}
+    for uid, (sheet, title) in unit_destinations.items():
+        block = by_title.get((sheet, title))
+        if block is None:
+            block = {"sheet": sheet, "title": title, "parts": []}
+            by_title[sheet, title] = block
+            updated_blocks.append(block)
+        block["parts"].insert(0, uid)
+
+    return out_parts, [block for block in updated_blocks if block["parts"]], multi_unit_map
 
 
 def _expand_flat_parts(design_parts: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Return a flat `{sch_part_id: {id, base_id, symbol, pins, pin_count, is_two_pin, ref_prefix}}` map."""
+    """Return a flat `{sch_part_id: {id, base_id, symbol, pins, pin_count, is_two_pin, ref_prefix, max_pin_name_len}}` map."""
     out: dict[str, dict[str, Any]] = {}
     for dp in design_parts:
         if dp.get("units"):
@@ -271,12 +336,15 @@ def _expand_flat_parts(design_parts: list[dict[str, Any]]) -> dict[str, dict[str
             for u in dp["units"]:
                 uid = f"{base}{u['id']}"
                 pmap = {str(k): str(v) for k, v in (u.get("pins") or {}).items()}
+                pnames = u.get("pinNames") or {}
+                max_plen = max((len(str(v)) for v in pnames.values()), default=4)
                 out[uid] = {
                     "id": uid,
                     "base_id": base,
                     "symbol": None,
                     "pins": pmap,
                     "pin_count": len(pmap),
+                    "max_pin_name_len": max_plen,
                     "is_two_pin": False,
                     "is_power_unit": str(u.get("name") or "").upper() == "POWER_GND",
                     "ref_prefix": re.match(r"^([A-Za-z]+)", base).group(1).upper() if re.match(r"^([A-Za-z]+)", base) else "U",
@@ -287,39 +355,102 @@ def _expand_flat_parts(design_parts: list[dict[str, Any]]) -> dict[str, dict[str
             pid = str(dp["id"])
             sym = dp.get("symbol")
             pmap = {str(k): str(v) for k, v in (dp.get("pins") or {}).items()}
-            is_2p = isinstance(sym, str) and sym.upper() in TWO_PIN_SYMBOLS and len(pmap) == 2
             pref_m = re.match(r"^([A-Za-z]+)", pid)
+            pref = pref_m.group(1).upper() if pref_m else "U"
+            max_plen = 4
+            if isinstance(sym, dict) and isinstance(sym.get("pins"), list):
+                for sp in sym["pins"]:
+                    if isinstance(sp, str) and ":" in sp:
+                        max_plen = max(max_plen, len(sp.split(":")[1].strip()))
+                    elif isinstance(sp, dict):
+                        max_plen = max(max_plen, len(str(sp.get("name") or "")))
+            is_2p_str = isinstance(sym, str) and sym.upper() in TWO_PIN_SYMBOLS and len(pmap) == 2
+            is_2p_dict = (
+                isinstance(sym, dict)
+                and not sym.get("raw")
+                and len(pmap) == 2
+                and pref in TWO_PIN_PASSIVE_PREFIXES
+                and set(pmap.keys()) == {"1", "2"}
+            )
+            is_2p = is_2p_str or is_2p_dict
             out[pid] = {
                 "id": pid,
                 "base_id": pid,
                 "symbol": sym if isinstance(sym, str) else None,
                 "pins": pmap,
                 "pin_count": len(pmap),
+                "max_pin_name_len": max_plen,
                 "is_two_pin": is_2p,
                 "is_power_unit": False,
-                "ref_prefix": pref_m.group(1).upper() if pref_m else "U",
+                "ref_prefix": pref,
                 "value": str(dp.get("value") or dp.get("name") or ""),
                 "mpn": str(dp.get("name") or dp.get("ic") or ""),
             }
     return out
 
 
-def _estimate_part_size(pinfo: dict[str, Any], rot: int) -> tuple[float, float]:
+def _estimate_part_size(pinfo: dict[str, Any], rot: int, *, compact: bool = False) -> tuple[float, float]:
     """Conservative schematic symbol size `(w, h)` including pin tips and labels."""
     if pinfo["is_two_pin"]:
+        if compact:
+            return (38.0, 56.0) if rot in (90, 270) else (56.0, 36.0)
         if rot in (90, 270):
             return (60.0, 80.0)
         return (80.0, 50.0)
     pcnt = max(2, pinfo["pin_count"])
     per_side = math.ceil(pcnt / 2.0)
+    plen = int(pinfo.get("max_pin_name_len") or 4)
+    # Mirror `parts.js` `halfW = max(halfW, textW(pinName))` so long pin labels never crowd neighbors!
+    dyn_w = round(2.0 * (max(45.0, plen * 5.6 + 10.0) + 22.0), 1)
     if pinfo.get("is_power_unit") or pinfo["base_id"] != pinfo["id"]:
-        # Multi-unit symbol (`halfW=650 mil -> 65u`, `pitch=200 mil -> 20u`)
-        w = 240.0
-        h = max(160.0, per_side * 22.0 + 90.0)
+        if compact:
+            return (max(170.0, dyn_w), max(95.0, per_side * 12.0 + 48.0))
+        w = max(200.0, dyn_w)
+        h = max(120.0, per_side * 14.0 + 60.0)
     else:
-        w = 170.0 if pcnt >= 8 else 115.0
-        h = max(110.0, per_side * 30.0 + 70.0)
+        if compact:
+            w = max(145.0, dyn_w) if pcnt >= 8 else (68.0 if pcnt <= 4 else max(86.0, dyn_w * 0.85))
+            h = max(86.0, per_side * (13.0 if pcnt >= 8 else 22.0) + 42.0)
+        else:
+            w = max(170.0, dyn_w) if pcnt >= 8 else 115.0
+            h = max(110.0, per_side * 30.0 + 70.0)
     return (w, h)
+
+
+def _compact_block_on_paper(
+    local: dict[str, tuple[float, float, int]], flat: dict[str, dict[str, Any]], paper: tuple[int, int],
+    *, compact: bool = False,
+) -> dict[str, tuple[float, float, int]]:
+    """Fit an oversized block using rows while retaining its role-based order and orientations."""
+    work_width, work_height = paper[0] - (220 if compact else 300), paper[1] - (220 if compact else 275)
+    ids = sorted(local, key=lambda ref: (round(-local[ref][1] / 120), local[ref][0], ref))
+    sizes = {ref: _estimate_part_size(flat[ref], local[ref][2], compact=compact) for ref in ids}
+    h_gap = 45 if compact else 85
+    v_gap = 38 if compact else 55
+    for width in (work_width, work_width - 120, work_width - 240):
+        rows: list[list[str]] = [[]]
+        used = 0.0
+        for ref in ids:
+            take = sizes[ref][0] + h_gap
+            if rows[-1] and used + take > width:
+                rows.append([])
+                used = 0.0
+            rows[-1].append(ref)
+            used += take
+        heights = [max(sizes[ref][1] for ref in row) + v_gap for row in rows]
+        if sum(heights) > work_height:
+            continue
+        out: dict[str, tuple[float, float, int]] = {}
+        y = 0.0
+        for row, height in zip(rows, heights, strict=True):
+            x = 0.0
+            for ref in row:
+                w, _ = sizes[ref]
+                out[ref] = (_snap10(x + w / 2), _snap10(y - height / 2), local[ref][2])
+                x += w + h_gap
+            y -= height
+        return out
+    return local
 
 
 def plan_landscape_bento_placements(
@@ -328,12 +459,21 @@ def plan_landscape_bento_placements(
     *,
     is_power_up_fn: Any,
     is_gnd_down_fn: Any,
+    buck_blocks: dict[int, tuple[dict, dict]] | None = None,
+    carbon_blocks: dict[int, tuple[dict, dict]] | None = None,
+    paper_limit: tuple[int, int] | None = None,
+    forced_rotations: dict[str, int] | None = None,
+    block_placements: dict[str, list[int]] | None = None,
+    compact_sections: bool = False,
 ) -> tuple[dict[str, list[float]], dict[str, Any]]:
     """Pass 1: Datasheet-grade role orientation, intra-block topological sub-layout & landscape Bento packing.
 
     Returns `(sch_place, plan_meta)` where `sch_place[pid] = [x, y, rot]` on a clean `10 mil` grid.
     """
     flat = _expand_flat_parts(design_parts)
+    forced = forced_rotations or {}
+    if forced.keys() - flat.keys() or any(type(value) is not int or value not in (0, 90, 180, 270) for value in forced.values()):
+        raise ValueError("schematic_rotations requires known schematic references and cardinal angles")
     part_to_block: dict[str, int] = {}
     for b_idx, blk in enumerate(norm_blocks):
         for pid in blk["parts"]:
@@ -387,8 +527,8 @@ def plan_landscape_bento_placements(
 
             p1 = pinfo["pins"].get("1", "NC")
             p2 = pinfo["pins"].get("2", "NC")
-            p1_gnd = is_gnd_down_fn(p1)
-            p2_gnd = is_gnd_down_fn(p2)
+            p1_gnd = is_gnd_down_fn(p1) or bool(RETURN_COMMON_NET_RE.search(p1))
+            p2_gnd = is_gnd_down_fn(p2) or bool(RETURN_COMMON_NET_RE.search(p2))
             p1_pwr = is_power_up_fn(p1)
             p2_pwr = is_power_up_fn(p2)
             pref = pinfo["ref_prefix"]
@@ -418,6 +558,7 @@ def plan_landscape_bento_placements(
                 rot_of[pid] = 0
                 series_passives.append(pid)
 
+        rot_of.update({ref: forced[ref] for ref in pids if ref in forced})
         placed_local: dict[str, tuple[float, float, int]] = {}
         assigned: set[str] = set()
 
@@ -436,7 +577,7 @@ def plan_landscape_bento_placements(
             ys_min = []
             ys_max = []
             for k_id, (_ix, iy, irot) in items.items():
-                _iw, ih = _estimate_part_size(flat[k_id], irot)
+                _iw, ih = _estimate_part_size(flat[k_id], irot, compact=compact_sections)
                 ys_min.append(iy - ih / 2.0)
                 ys_max.append(iy + ih / 2.0)
             lane_h = max(ys_max) - min(ys_min)
@@ -444,7 +585,7 @@ def plan_landscape_bento_placements(
             for k_id, (ix, iy, irot) in items.items():
                 _placed[k_id] = (_snap10(ix), _snap10(iy + shift_y), irot)
                 _assigned.add(k_id)
-            cur_lane_top -= lane_h + gap_below
+            cur_lane_top -= lane_h + (max(45.0, gap_below * 0.52) if compact_sections else gap_below)
 
         # 2. Pattern A: Crystal + Paired Load Capacitor Sandwiches (matches PDF Page 2 & Page 6!)
         for pid in list(anchors):
@@ -461,12 +602,13 @@ def plan_landscape_bento_placements(
                         load_caps.append(c_id)
             if len(load_caps) >= 2:
                 crystal_groups_total += 1
+                cy_x = 65.0 if compact_sections else 90.0
                 lane: dict[str, tuple[float, float, int]] = {
-                    pid: (160.0, 90.0, 0),
+                    pid: (160.0, cy_x, 0),
                     load_caps[0]: (90.0, -20.0, rot_of[load_caps[0]]),
                     load_caps[1]: (230.0, -20.0, rot_of[load_caps[1]]),
                 }
-                _commit_lane(lane, gap_below=100.0)
+                _commit_lane(lane, gap_below=75.0 if compact_sections else 100.0)
 
         # 2b. Pattern A2: 1-pin / zero-signal mechanical parts (`TP*`, `MARK*`, `MH*`) in a compact horizontal row
         #     (matches `M3机械安装定位孔` horizontal row on Page 1 of golden schematic!)
@@ -490,25 +632,35 @@ def plan_landscape_bento_placements(
         rem_spine = [p for p in (anchors + series_passives) if p not in assigned]
         if rem_spine:
             # Determine topological rank of each spine part inside this block
-            def _is_input_anchor(p: str) -> bool:
-                pref = flat[p]["ref_prefix"]
-                if pref in {"CN", "J", "TB", "USB", "RJ", "SIM"}:
-                    # Input connectors carry 24V/VBUS/INPUT/SWD; output connectors carry OUT/RELAY/ANT
-                    nets_u = " ".join(flat[p]["pins"].values()).upper()
-                    return not any(k in nets_u for k in ("OUT", "RELAY", "AC_", "ANT", "COIL", "LOAD"))
-                return pref == "F"
-
             def _is_output_anchor(p: str) -> bool:
                 pref = flat[p]["ref_prefix"]
+                nets_u = " ".join(flat[p]["pins"].values()).upper()
                 if pref in {"CN", "J", "TB", "RJ"}:
-                    nets_u = " ".join(flat[p]["pins"].values()).upper()
-                    return any(k in nets_u for k in ("OUT", "RELAY", "AC_", "ANT", "LOAD", "CANH", "485_A", "ETH_T"))
+                    return any(k in nets_u for k in (
+                        "OUT", "RELAY", "AC_", "ANT", "LOAD", "CANH", "CANL", "CAN_H", "CAN_L",
+                        "485_A", "485_B", "BUS_A", "BUS_B", "ETH_T", "DO_", "VALVE",
+                    ))
+                if pref == "F":
+                    return any(k in nets_u for k in ("OUT", "VALVE", "DO_", "PRE_FUSE", "LOAD"))
                 return pref == "RLY"
 
-            # Build block-internal adjacency among spine parts
+            def _is_input_anchor(p: str, _spine: list[str] = rem_spine) -> bool:
+                if _is_output_anchor(p):
+                    return False
+                pref = flat[p]["ref_prefix"]
+                nets_u = " ".join(flat[p]["pins"].values()).upper()
+                if pref in {"CN", "J", "TB", "USB", "RJ", "SIM"}:
+                    return True
+                if pref == "F":
+                    return any(k in nets_u for k in ("RAW", "IN", "24V_IN", "VBUS")) and "DO_" not in nets_u
+                if any(k in nets_u for k in ("_CMD", "_EN", "MCU_OUTPUT", "MCU_DO", "MCU_RLY", "MCU_RELAY", "MCU_CAN", "MCU_RS485", "MCU_TX")):
+                    return pref in {"R", "U", "Q"} and any(_is_output_anchor(q) for q in _spine)
+                return False
+
+            # Build block-internal adjacency among spine parts (exclude power, GND, and isolated common/return rails!)
             adj: dict[str, set[str]] = {p: set() for p in rem_spine}
             for net, plist in blk_net_parts.items():
-                if is_gnd_down_fn(net) or is_power_up_fn(net):
+                if is_gnd_down_fn(net) or is_power_up_fn(net) or RETURN_COMMON_NET_RE.search(net):
                     continue
                 sp_in = [x for x in plist if x in adj]
                 for a in sp_in:
@@ -520,8 +672,9 @@ def plan_landscape_bento_placements(
             rank: dict[str, int] = {}
             seeds = [p for p in rem_spine if _is_input_anchor(p)]
             if not seeds:
-                # Prefer power input passives or smallest-refdes active part
-                seeds = [p for p in rem_spine if flat[p]["ref_prefix"] in {"F", "L", "D"}][:1] or [rem_spine[0]]
+                # Prefer power input passives or smallest-refdes non-output part
+                non_out = [p for p in rem_spine if not _is_output_anchor(p)] or rem_spine
+                seeds = [p for p in non_out if flat[p]["ref_prefix"] in {"U", "F", "L", "D"}][:1] or [non_out[0]]
             queue = list(seeds)
             for s in seeds:
                 rank[s] = 0
@@ -560,7 +713,7 @@ def plan_landscape_bento_placements(
 
             # Orient horizontal series passives so lower-rank net sits on pin 1 (LEFT) and higher-rank on pin 2 (RIGHT)
             for p in rem_spine:
-                if role_of.get(p) == "series":
+                if role_of.get(p) == "series" and p not in forced:
                     n1 = flat[p]["pins"].get("1", "")
                     n2 = flat[p]["pins"].get("2", "")
                     r1_peers = [rank[q] for q in blk_net_parts.get(n1, []) if q in rank and q != p]
@@ -576,24 +729,41 @@ def plan_landscape_bento_placements(
             # Lay out columns left-to-right; attach inline pull-ups ABOVE and shunt-GNDs BELOW each spine part!
             cur_x = 120.0
             spine_lane: dict[str, tuple[float, float, int]] = {}
-            for r_key in sorted(cols_map):
+            sorted_r_keys = sorted(cols_map)
+            for col_i, r_key in enumerate(sorted_r_keys):
                 col_parts = cols_map[r_key]
                 col_w = 0.0
                 for p in col_parts:
-                    pw, _ph = _estimate_part_size(flat[p], rot_of[p])
+                    pw, _ph = _estimate_part_size(flat[p], rot_of[p], compact=compact_sections)
                     col_w = max(col_w, pw)
-                # Give multi-pin ICs generous horizontal port clearance
+                # Give multi-pin ICs clean horizontal port clearance; widen between adjacent ICs or multi-unit siblings
                 has_large_ic = any(flat[p]["pin_count"] >= 8 for p in col_parts)
+                next_col_parts = cols_map[sorted_r_keys[col_i + 1]] if col_i + 1 < len(sorted_r_keys) else []
+                next_has_ic = any(flat[p]["pin_count"] >= 6 for p in next_col_parts)
+                mu_sibling_pair = bool(
+                    {flat[p]["base_id"] for p in col_parts if flat[p]["base_id"] != p}
+                    & {flat[p]["base_id"] for p in next_col_parts if flat[p]["base_id"] != p}
+                )
                 pad_x = 260.0 if has_large_ic else 130.0
+                if compact_sections:
+                    if mu_sibling_pair:
+                        pad_x = 240.0
+                    elif has_large_ic and next_has_ic:
+                        pad_x = 165.0
+                    elif has_large_ic:
+                        pad_x = 115.0
+                    else:
+                        pad_x = 48.0 if col_w <= 70.0 else 54.0
                 col_cx = cur_x + col_w / 2.0
 
                 col_y = 0.0
-                for p in col_parts:
-                    pw, ph = _estimate_part_size(flat[p], rot_of[p])
+                for p_idx_col, p in enumerate(col_parts):
+                    pw, ph = _estimate_part_size(flat[p], rot_of[p], compact=compact_sections)
                     # Find pull-ups and shunts uniquely touching this part's local signal nets
                     p_sig_nets = [
                         n for n in flat[p]["pins"].values()
                         if n and n.upper() != "NC" and not is_gnd_down_fn(n) and not is_power_up_fn(n)
+                        and not RETURN_COMMON_NET_RE.search(n)
                     ]
                     local_pullups: list[str] = []
                     local_shunts: list[str] = []
@@ -605,42 +775,82 @@ def plan_landscape_bento_placements(
                             if sh not in assigned and sh not in spine_lane:
                                 local_shunts.append(sh)
 
-                    # Reserve top space if pull-ups sit above
-                    if local_pullups:
-                        col_y -= 90.0
-                    p_cy = col_y - ph / 2.0
+                    # In compact Carbon mode keep the primary row-0 spine on a straight horizontal centerline (y=0)
+                    # so pull-ups hang UP cleanly without stair-stepping the main signal line downward!
+                    if compact_sections and p_idx_col == 0:
+                        p_cy = 0.0
+                    else:
+                        if local_pullups:
+                            col_y -= 90.0
+                        p_cy = col_y - ph / 2.0
                     spine_lane[p] = (col_cx, p_cy, rot_of[p])
 
+                    pu_step = 55.0 if compact_sections else 80.0
+                    pu_off_y = 54.0 if compact_sections else 75.0
                     # Place attached pull-ups neatly ABOVE `p`
                     for k_u, pu in enumerate(local_pullups[:4]):
-                        ox = (k_u - (min(len(local_pullups), 4) - 1) / 2.0) * 80.0
-                        spine_lane[pu] = (col_cx + ox, p_cy + ph / 2.0 + 75.0, rot_of[pu])
+                        ox = (k_u - (min(len(local_pullups), 4) - 1) / 2.0) * pu_step
+                        spine_lane[pu] = (col_cx + ox, p_cy + ph / 2.0 + pu_off_y, rot_of[pu])
 
                     # Place attached shunt-to-GND passives neatly BELOW `p`
                     shunt_extra_h = 0.0
                     for k_s, sh in enumerate(local_shunts[:5]):
-                        ox = (k_s - (min(len(local_shunts), 5) - 1) / 2.0) * 80.0
-                        spine_lane[sh] = (col_cx + ox, p_cy - ph / 2.0 - 75.0, rot_of[sh])
-                        shunt_extra_h = 115.0
+                        ox = (k_s - (min(len(local_shunts), 5) - 1) / 2.0) * pu_step
+                        spine_lane[sh] = (col_cx + ox, p_cy - ph / 2.0 - pu_off_y, rot_of[sh])
+                        shunt_extra_h = 95.0 if compact_sections else 115.0
 
-                    col_y = p_cy - ph / 2.0 - shunt_extra_h - (110.0 if flat[p]["pin_count"] >= 8 else 80.0)
+                    pad_y = 110.0 if flat[p]["pin_count"] >= 8 else 80.0
+                    col_y = p_cy - ph / 2.0 - shunt_extra_h - (pad_y * 0.55 if compact_sections else pad_y)
 
                 cur_x += col_w + pad_x
 
             _commit_lane(spine_lane, gap_below=95.0)
 
         # 4. Pattern C: Power-Rail Decoupling Combs (crisp horizontal capacitor rows, matching PDF Pages 1/2/6/7!)
-        for _rail, cap_list in sorted(decoupling_by_rail.items()):
-            rem_caps = [c for c in cap_list if c not in assigned]
-            if not rem_caps:
-                continue
-            decoupling_combs_total += 1
+        if compact_sections:
+            # Pack multi-rail decoupling banks side-by-side on horizontal rows with clean inter-rail gap
+            # so LDOs, isolators, and transceivers stay landscape instead of tall skinny vertical strips.
             comb_lane: dict[str, tuple[float, float, int]] = {}
+            cur_cx = 120.0
+            cur_ry = 0.0
+            caps_in_row = 0
             max_per_row = 8
-            for idx_c, cid in enumerate(rem_caps):
-                row_i, col_i = divmod(idx_c, max_per_row)
-                comb_lane[cid] = (120.0 + col_i * 80.0, -row_i * 150.0, rot_of[cid])
-            _commit_lane(comb_lane, gap_below=90.0)
+            comb_dx = 55.0
+            rail_gap = 75.0
+            comb_dy = 115.0
+            for _rail, cap_list in sorted(decoupling_by_rail.items()):
+                rem_caps = [c for c in cap_list if c not in assigned]
+                if not rem_caps:
+                    continue
+                decoupling_combs_total += 1
+                if caps_in_row > 0 and caps_in_row + len(rem_caps) > max_per_row:
+                    cur_cx = 120.0
+                    cur_ry -= comb_dy
+                    caps_in_row = 0
+                elif caps_in_row > 0:
+                    cur_cx += rail_gap - comb_dx
+                for cid in rem_caps:
+                    if caps_in_row >= max_per_row:
+                        cur_cx = 120.0
+                        cur_ry -= comb_dy
+                        caps_in_row = 0
+                    comb_lane[cid] = (cur_cx, cur_ry, rot_of[cid])
+                    cur_cx += comb_dx
+                    caps_in_row += 1
+            if comb_lane:
+                _commit_lane(comb_lane, gap_below=90.0)
+        else:
+            for _rail, cap_list in sorted(decoupling_by_rail.items()):
+                rem_caps = [c for c in cap_list if c not in assigned]
+                if not rem_caps:
+                    continue
+                decoupling_combs_total += 1
+                comb_lane = {}
+                max_per_row = 8
+                for idx_c, cid in enumerate(rem_caps):
+                    row_i, col_i = divmod(idx_c, max_per_row)
+                    comb_lane[cid] = (120.0 + col_i * 80.0, -row_i * 150.0, rot_of[cid])
+                _commit_lane(comb_lane, gap_below=90.0)
 
         # 5. Pattern D: Any remaining standalone pull-ups / dividers / shunts (stacked neatly!)
         rem_pullups = [p for lst in pullup_by_net.values() for p in lst if p not in assigned]
@@ -650,6 +860,10 @@ def plan_landscape_bento_placements(
             div_lane: dict[str, tuple[float, float, int]] = {}
             dx_cur = 120.0
             shunt_set = set(rem_shunts)
+            div_step = 70.0 if compact_sections else 120.0
+            solo_step = 60.0 if compact_sections else 100.0
+            div_top_y = 45.0 if compact_sections else 60.0
+            div_bot_y = -40.0 if compact_sections else -50.0
             for pu in list(rem_pullups):
                 if pu in assigned or pu in div_lane:
                     continue
@@ -662,28 +876,50 @@ def plan_landscape_bento_placements(
                     None,
                 )
                 if mate:
-                    div_lane[pu] = (dx_cur, 60.0, rot_of[pu])
-                    div_lane[mate] = (dx_cur, -50.0, rot_of[mate])
-                    dx_cur += 120.0
+                    div_lane[pu] = (dx_cur, div_top_y, rot_of[pu])
+                    div_lane[mate] = (dx_cur, div_bot_y, rot_of[mate])
+                    dx_cur += div_step
                 else:
                     div_lane[pu] = (dx_cur, 0.0, rot_of[pu])
-                    dx_cur += 100.0
+                    dx_cur += solo_step
             for sh in rem_shunts:
                 if sh not in assigned and sh not in div_lane:
                     div_lane[sh] = (dx_cur, 0.0, rot_of[sh])
-                    dx_cur += 100.0
+                    dx_cur += solo_step
             _commit_lane(div_lane, gap_below=80.0)
+
+        if block_placements and any(pid in block_placements for pid in pids):
+            if not all(pid in block_placements for pid in pids):
+                raise ValueError(f"Manual placement must cover all symbols in {blk['title']}")
+            placed_local = {pid: tuple(block_placements[pid]) for pid in pids}
+        elif buck_blocks is not None and (buck := buck_block_layout({pid: flat[pid] for pid in pids})):
+            placed_local, _ = buck
+            buck_blocks[b_idx] = buck
+        elif carbon_blocks is not None and (carbon := carbon_block_layout({pid: flat[pid] for pid in pids})):
+            placed_local, _ = carbon
+            carbon_blocks[b_idx] = carbon
+        elif paper_limit and len(placed_local) > 2:
+            checks = [(lx, ly, *_estimate_part_size(flat[pid], rot, compact=compact_sections)) for pid, (lx, ly, rot) in placed_local.items()]
+            width = max(x + w / 2 for x, _, w, _ in checks) - min(x - w / 2 for x, _, w, _ in checks)
+            height = max(y + h / 2 for _, y, _, h in checks) - min(y - h / 2 for _, y, _, h in checks)
+            if width > paper_limit[0] - 280 or height > paper_limit[1] - 320:
+                placed_local = _compact_block_on_paper(placed_local, flat, paper_limit, compact=compact_sections)
 
         # Normalize local coordinates so block origin starts cleanly at `(0, 0)` -> `(bw, bh)`
         if placed_local:
             xs0, ys0, xs1, ys1 = [], [], [], []
             for k_id, (lx, ly, lrot) in placed_local.items():
-                kw, kh = _estimate_part_size(flat[k_id], lrot)
-                extra_x = 120.0 if flat[k_id]["pin_count"] >= 4 else 45.0
+                kw, kh = _estimate_part_size(flat[k_id], lrot, compact=compact_sections)
+                if compact_sections:
+                    extra_x = 55.0 if flat[k_id]["pin_count"] >= 4 else 24.0
+                    extra_y_lo, extra_y_hi = 30.0, 38.0
+                else:
+                    extra_x = 120.0 if flat[k_id]["pin_count"] >= 4 else 45.0
+                    extra_y_lo, extra_y_hi = 55.0, 65.0
                 xs0.append(lx - kw / 2.0 - extra_x)
                 xs1.append(lx + kw / 2.0 + extra_x)
-                ys0.append(ly - kh / 2.0 - 55.0)
-                ys1.append(ly + kh / 2.0 + 65.0)
+                ys0.append(ly - kh / 2.0 - extra_y_lo)
+                ys1.append(ly + kh / 2.0 + extra_y_hi)
             min_lx, min_ly = min(xs0), min(ys0)
             max_lx, max_ly = max(xs1), max(ys1)
             norm_local = {
@@ -691,7 +927,9 @@ def plan_landscape_bento_placements(
                 for k_id, (lx, ly, lrot) in placed_local.items()
             }
             local_layouts[b_idx] = norm_local
-            block_boxes[b_idx] = (_snap10(max(260.0, max_lx - min_lx)), _snap10(max(200.0, max_ly - min_ly)))
+            min_bw = 180.0 if compact_sections else 260.0
+            min_bh = 130.0 if compact_sections else 200.0
+            block_boxes[b_idx] = (_snap10(max(min_bw, max_lx - min_lx)), _snap10(max(min_bh, max_ly - min_ly)))
 
     # 6. Landscape 2D Bento Shelf Packer per Sheet (strictly landscape ~1.45:1 A3/A2/A1 ratio!)
     blocks_per_sheet: dict[int, list[int]] = {}
@@ -728,6 +966,35 @@ def plan_landscape_bento_placements(
         total_h_actual = sum(max(block_boxes[bi][1] for bi in r) for r in rows_c) + gap_y * max(0, len(rows_c) - 1) + margin_bot + 130.0
         return rows_c, max_w_actual, total_h_actual
 
+    sheet_sources: dict[int, int] = {}
+    if paper_limit and blocks_per_sheet:
+        # Only split between complete functional blocks. The authored-block
+        # wiring is generated after these assignments, so page ports follow
+        # the actual destination. A single oversized block is diagnosed by
+        # the exact-geometry paper check rather than clipped or scaled.
+        max_w, max_h = paper_limit
+        row_limit = max_w - 2 * margin_x
+        paged: dict[int, list[int]] = {}
+        next_page = 1
+        for old_sheet in range(1, max(blocks_per_sheet) + 1):
+            page = []
+            for bi in blocks_per_sheet.get(old_sheet, []):
+                _, _, trial_h = _pack_rows_for_width([*page, bi], row_limit)
+                if page and trial_h > max_h:
+                    paged[next_page] = page
+                    sheet_sources[next_page] = old_sheet
+                    next_page += 1
+                    page = []
+                page.append(bi)
+            if page:
+                paged[next_page] = page
+            sheet_sources[next_page] = old_sheet
+            next_page += 1
+        for page, block_ids in paged.items():
+            for bi in block_ids:
+                norm_blocks[bi]["sheet"] = page
+        blocks_per_sheet = paged
+
     for s_no, b_indices in sorted(blocks_per_sheet.items()):
         max_bw = max((block_boxes[bi][0] for bi in b_indices), default=400.0)
         sum_bw = sum(block_boxes[bi][0] for bi in b_indices) + gap_x * max(0, len(b_indices) - 1)
@@ -744,6 +1011,8 @@ def plan_landscape_bento_placements(
             }
         )
         best_pack: tuple[float, list[list[int]], float, float] | None = None
+        if paper_limit:
+            cand_ws = [max(max_bw, min(cw, paper_limit[0] - 2 * margin_x)) for cw in cand_ws]
         for cw in cand_ws:
             if cw < max_bw - 1.0:
                 continue
@@ -751,6 +1020,8 @@ def plan_landscape_bento_placements(
             ar = mw / max(1.0, mh)
             # Strongly penalize portrait layouts (ar < 1.25) and excessive strip widths (ar > 2.2)
             pen = abs(ar - 1.45) + (3.0 * (1.30 - ar) if ar < 1.30 else 0.0) + (1.2 * (ar - 1.95) if ar > 1.95 else 0.0)
+            if paper_limit:
+                pen += max(0.0, mw - paper_limit[0]) + max(0.0, mh - paper_limit[1])
             if best_pack is None or pen < best_pack[0]:
                 best_pack = (pen, rows_c, mw, mh)
 
@@ -784,12 +1055,326 @@ def plan_landscape_bento_placements(
         "vertical_shunt_passives": vertical_shunts_total,
         "decoupling_combs": decoupling_combs_total,
         "crystal_groups": crystal_groups_total,
+        "sheet_sources": sheet_sources,
         "sheet_planned_dims": {
             f"P{s}": {"w": w, "h": h, "aspect_ratio": round(w / max(1.0, h), 2)}
             for s, (w, h) in sorted(sheet_dims.items())
         },
     }
     return sch_place, meta
+
+
+def pack_printed_sheets(
+    sch: dict, blocks: list[dict], source_sheets: list[int], sheet_names: list[str],
+    groups: list[dict] | None, paper: tuple[int, int],
+) -> list[str]:
+    """Compose finished functional blocks on A3 without scaling content or changing wires.
+
+    Supports both explicit `frame.sheetGroups` and automatic per-sheet grouping (`groups=None`),
+    with Carbon-style column-first channel stacking and safe outward Bento row equalization.
+    """
+    group_names: dict[int, str] = {}
+    ordered_topics: set[str] = set()
+    for group in (groups or []):
+        title = group["title"]
+        if group.get("keepOrder"):
+            ordered_topics.add(title)
+        for sheet in group["sheets"]:
+            if type(sheet) is not int or not 1 <= sheet <= len(sheet_names) or sheet in group_names:
+                raise ValueError(f"Invalid or repeated source sheet in frame.sheetGroups: {sheet}")
+            group_names[sheet] = title
+
+    indices_by_topic: dict[str, list[int]] = {}
+    for index, sheet in enumerate(source_sheets):
+        title = group_names.get(sheet, sheet_names[sheet - 1])
+        indices_by_topic.setdefault(title, []).append(index)
+
+    primitives: dict[int, list[tuple[dict, str]]] = {}
+    for key, coordinate in (("wires", "points"), ("flags", "at"), ("ports", "at")):
+        for item in sch[key]:
+            primitives.setdefault(item["sheet"], []).append((item, coordinate))
+
+    margin, top, bottom, gutter = 35, paper[1] - 35, 35, 10
+    right = paper[0] - 35
+    usable_h = top - bottom
+    # Use top-down coordinates for packing. The native EasyEDA A3 title table
+    # occupies the lower-right ~560 x 190 corner only, so blocks can use the lower-left cleanly.
+    title_table = (right - 560, usable_h - 190, right, usable_h)
+    bounds: dict[int, tuple[int, int, int, int]] = {}
+    for index, block in enumerate(blocks):
+        frame = sch["frames"][str(index + 1)]
+        items = primitives.get(block["sheet"], [])
+        points = [pt for item, key in items for pt in (item[key] if key == "points" else [item[key]])]
+        x1 = math.floor(min([frame[0], *(x - 10 for x, _ in points)]) / 10) * 10
+        y1 = math.floor(min([frame[1], *(y - 10 for _, y in points)]) / 10) * 10
+        x2 = math.ceil(max([frame[2], *(x + 10 for x, _ in points)]) / 10) * 10
+        y2 = math.ceil(max([frame[3], *(y + 10 for _, y in points)]) / 10) * 10
+        bounds[index] = (x1, y1, x2 - x1, y2 - y1)
+
+    def _simulate_pack(order: list[int], *, ordered: bool, col_first: bool) -> list[list[tuple[int, int, int, int, int]]]:
+        """Return list of pages, each containing `(block_index, dest_x, y_down, width, height)`."""
+        pages_occ: list[list[tuple[int, int, int, int]]] = [[]]
+        pages_res: list[list[tuple[int, int, int, int, int]]] = [[]]
+        for index in order:
+            _x1, _y1, width, height = bounds[index]
+            placed_loc = None
+            placed_pg = -1
+            for page_no in range(len(pages_occ) + 1):
+                if ordered and page_no < len(pages_occ) - 1:
+                    continue
+                page = pages_occ[page_no] if page_no < len(pages_occ) else []
+                obstacles = [title_table, *page]
+                candidates_x = sorted({margin, *(rx2 + gutter for _, _, rx2, _ in page)})
+                candidates_y = sorted({0, *(ry2 + gutter for _, _, _, ry2 in page)})
+                if col_first:
+                    grid = ((x, y) for x in candidates_x for y in candidates_y)
+                else:
+                    grid = ((x, y) for y in candidates_y for x in candidates_x)
+                loc = next(
+                    (
+                        (x, y)
+                        for x, y in grid
+                        if x + width <= right
+                        and y + height <= usable_h
+                        and all(x + width <= left_b or y + height <= top_b or x >= right_b or y >= bot_b for left_b, top_b, right_b, bot_b in obstacles)
+                    ),
+                    None,
+                )
+                if loc is not None:
+                    if page_no == len(pages_occ):
+                        pages_occ.append([])
+                        pages_res.append([])
+                    placed_loc = loc
+                    placed_pg = page_no
+                    break
+            if placed_loc is None:
+                raise ValueError(f"A3 functional section {blocks[index]['title']} needs {width} × {height}")
+            dx_p, dy_p = placed_loc
+            pages_occ[placed_pg].append((dx_p - gutter, dy_p - gutter, dx_p + width, dy_p + height))
+            pages_res[placed_pg].append((index, dx_p, dy_p, width, height))
+        return pages_res
+
+    def _stem_num(t_str: str) -> tuple[str, int] | None:
+        m = re.match(r"^(.*?)[\s#_-]*(\d+)$", t_str.strip())
+        return (m.group(1).strip(), int(m.group(2))) if m and m.group(1).strip() else None
+
+    def _consecutive_col_bonus(pages: list[list[tuple[int, int, int, int, int]]]) -> int:
+        """Count vertically consecutive same-stem channel pairs `(CHk, CHk+1)` in the same column."""
+        bonus = 0
+        for pg in pages:
+            by_x: dict[int, list[tuple[int, int, int, int, int]]] = {}
+            for item in pg:
+                by_x.setdefault(item[1], []).append(item)
+            for col in by_x.values():
+                col.sort(key=lambda it: it[2])
+                for a, b in zip(col, col[1:], strict=False):
+                    sa, sb = _stem_num(blocks[a[0]]["title"]), _stem_num(blocks[b[0]]["title"])
+                    if sa and sb and sa[0] == sb[0] and sb[1] == sa[1] + 1:
+                        bonus += 1
+        return bonus
+
+    output_names: list[str] = []
+    for title, indices in indices_by_topic.items():
+        first_page = len(output_names)
+        # Auto-detect repeated homogeneous channel stacks (>=3 blocks with similar width/height)
+        is_uniform_channels = (
+            len(indices) >= 3
+            and max(bounds[i][2] for i in indices) - min(bounds[i][2] for i in indices) <= 120
+            and max(bounds[i][3] for i in indices) - min(bounds[i][3] for i in indices) <= 80
+        )
+        ordered = (title in ordered_topics) or is_uniform_channels
+        if ordered:
+            # Prefer column-first stacking (Carbon CH0-CH3 left col, CH4-CH7 right col) unless row-first uses fewer pages
+            plan_col = _simulate_pack(indices, ordered=True, col_first=True)
+            plan_row = _simulate_pack(indices, ordered=True, col_first=False)
+            chosen_pages = plan_col if len(plan_col) <= len(plan_row) else plan_row
+        else:
+            # Evaluate classic 2D bin-packing sort orders + original input order x 2 heuristics (<1 ms)
+            # and pick fewest pages, rewarding consecutive vertical multi-channel stacking (Carbon DO/RLY!).
+            orderings = [
+                list(indices),
+                sorted(indices, key=lambda idx: (-bounds[idx][2] * bounds[idx][3], idx)),
+                sorted(indices, key=lambda idx: (-bounds[idx][3], -bounds[idx][2], idx)),
+                sorted(indices, key=lambda idx: (-bounds[idx][2], -bounds[idx][3], idx)),
+                sorted(indices, key=lambda idx: (-max(bounds[idx][2], bounds[idx][3]), -bounds[idx][2] * bounds[idx][3], idx)),
+            ]
+            best_plan = None
+            best_score = None
+            for ord_idx in orderings:
+                for cf in (True, False):
+                    cand = _simulate_pack(ord_idx, ordered=False, col_first=cf)
+                    last_area = sum(w * h for _, _, _, w, h in cand[-1])
+                    max_y_used = max((y + h for pg in cand for _, _, y, _, h in pg), default=0)
+                    consec = _consecutive_col_bonus(cand)
+                    score = (len(cand), -consec, -last_area if len(cand) > 1 else max_y_used)
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        best_plan = cand
+            assert best_plan is not None
+            chosen_pages = best_plan
+
+        for page_no, placements in enumerate(chosen_pages):
+            output_names.append(title if page_no == 0 else f"{title} {page_no + 1}")
+            # Carbon Bento row-bottom equalization (outward-only expansion, strictly collision-free)
+            eq_heights: dict[int, int] = {idx: h for idx, _x, _y, _w, h in placements}
+            rows_by_y: dict[int, list[tuple[int, int, int, int, int]]] = {}
+            for item in placements:
+                rows_by_y.setdefault(item[2], []).append(item)
+            for row_y, row_items in rows_by_y.items():
+                if len(row_items) < 2:
+                    continue
+                target_h = max(it[4] for it in row_items)
+                if row_y + target_h > usable_h:
+                    continue
+                other_boxes = [title_table] + [
+                    (ox, oy, ox + ow, oy + oh)
+                    for oidx, ox, oy, ow, oh in placements
+                    if oy != row_y
+                ]
+                for idx, px, py, pw, ph in row_items:
+                    if ph >= target_h or target_h - ph > 180:
+                        continue
+                    expanded = (px, py, px + pw, py + target_h)
+                    if all(
+                        expanded[2] + gutter <= left_b or expanded[3] + gutter <= top_b or expanded[0] >= right_b + gutter or expanded[1] >= bot_b + gutter
+                        for left_b, top_b, right_b, bot_b in other_boxes
+                    ):
+                        eq_heights[idx] = target_h
+
+            for index, dest_x, y_down, width, height in placements:
+                block = blocks[index]
+                x1, y1, _bw, _bh = bounds[index]
+                dest_y = top - y_down - height
+                dx, dy = dest_x - x1, dest_y - y1
+                items = primitives.get(block["sheet"], [])
+                block["sheet"] = first_page + page_no + 1
+                frame_bot = top - y_down - eq_heights[index]
+                sch["frames"][str(index + 1)] = [dest_x, frame_bot, dest_x + width, top - y_down]
+                for ref in block["parts"]:
+                    x, y, rot = sch["place"][ref]
+                    sch["place"][ref] = [x + dx, y + dy, rot]
+                for item, key in items:
+                    item["sheet"] = block["sheet"]
+                    if key == "points":
+                        item[key] = [[x + dx, y + dy] for x, y in item[key]]
+                    else:
+                        x, y = item[key]
+                        item[key] = [x + dx, y + dy]
+
+            # Carbon multi-channel frame merging: when >=2 strictly consecutive homogeneous channels
+            # stack vertically in a column on the same A3 sheet, merge them into one clean Carbon group frame!
+            by_col_x: dict[int, list[tuple[int, int, int, int, int]]] = {}
+            for pl_item in placements:
+                by_col_x.setdefault(pl_item[1], []).append(pl_item)
+            for _col_x, col_items in by_col_x.items():
+                if len(col_items) < 2:
+                    continue
+                col_items.sort(key=lambda it: it[2])  # top-to-bottom
+                run: list[tuple[int, int, int, int, int]] = []
+
+                def _flush_run(r_items: list[tuple[int, int, int, int, int]]) -> None:
+                    if len(r_items) < 2:
+                        return
+                    infos = [_stem_num(blocks[it[0]]["title"]) for it in r_items]
+                    if any(inf is None for inf in infos):
+                        return
+                    nums = [inf[1] for inf in infos if inf is not None]
+                    if nums != list(range(nums[0], nums[0] + len(nums))):
+                        return
+                    stem = infos[0][0]  # type: ignore[index]
+                    # Merge frame into top channel and skip inner frames on followers
+                    top_idx = r_items[0][0]
+                    x_min = min(sch["frames"][str(it[0] + 1)][0] for it in r_items)
+                    y_min = min(sch["frames"][str(it[0] + 1)][1] for it in r_items)
+                    x_max = max(sch["frames"][str(it[0] + 1)][2] for it in r_items)
+                    y_max = max(sch["frames"][str(it[0] + 1)][3] for it in r_items)
+                    sch["frames"][str(top_idx + 1)] = [x_min, y_min, x_max, y_max]
+                    blocks[top_idx]["title"] = f"{stem} (CH{nums[0]}–CH{nums[-1]})"
+                    for it in r_items[1:]:
+                        blocks[it[0]]["skipFrame"] = True
+
+                prev_sn: tuple[str, int] | None = None
+                for it in col_items:
+                    sn = _stem_num(blocks[it[0]]["title"])
+                    same_w = bool(run) and abs(it[3] - run[-1][3]) <= 40
+                    if sn and prev_sn and sn[0] == prev_sn[0] and sn[1] == prev_sn[1] + 1 and same_w:
+                        run.append(it)
+                        prev_sn = sn
+                    else:
+                        if len(run) >= 2:
+                            _flush_run(run)
+                        run = [it] if sn else []
+                        prev_sn = sn
+                if len(run) >= 2:
+                    _flush_run(run)
+    return output_names
+
+
+def align_to_paper_margin(sch: dict, blocks: list[dict], bottom_margin: int) -> None:
+    """Align intact block frames and electrical geometry inside the printed page."""
+    sheet_frames: dict[int, list[list[float]]] = {}
+    for i, block in enumerate(blocks, 1):
+        if str(i) in sch["frames"]:
+            sheet_frames.setdefault(block["sheet"], []).append(sch["frames"][str(i)])
+    wire_points: dict[int, list[list[float]]] = {}
+    for wire in sch["wires"]:
+        wire_points.setdefault(wire["sheet"], []).extend(wire["points"])
+    for terminal in [*sch["flags"], *sch["ports"]]:
+        wire_points.setdefault(terminal["sheet"], []).append(terminal["at"])
+    offsets = {
+        sheet: (
+            math.ceil((35 - min(item[0] for item in [*frames, *wire_points.get(sheet, [])])) / 10) * 10,
+            math.ceil((bottom_margin - min(item[1] for item in [*frames, *wire_points.get(sheet, [])])) / 10) * 10,
+        ) for sheet, frames in sheet_frames.items()
+    }
+    for block in blocks:
+        dx, dy = offsets.get(block["sheet"], (0, 0))
+        for ref in block["parts"]:
+            x, y, rotation = sch["place"][ref]
+            sch["place"][ref] = [x + dx, y + dy, rotation]
+    for sheet, frames in sheet_frames.items():
+        dx, dy = offsets[sheet]
+        for frame in frames:
+            x1, y1, x2, y2 = frame
+            frame[:] = [x1 + dx, y1 + dy, x2 + dx, y2 + dy]
+    for wire in sch["wires"]:
+        dx, dy = offsets.get(wire["sheet"], (0, 0))
+        wire["points"] = [[x + dx, y + dy] for x, y in wire["points"]]
+    for terminal in [*sch["flags"], *sch["ports"]]:
+        dx, dy = offsets.get(terminal["sheet"], (0, 0))
+        x, y = terminal["at"]
+        terminal["at"] = [x + dx, y + dy]
+
+
+def group_schematic_conductors(wires: list[dict]) -> list[dict]:
+    """Represent each connected sheet-local wire island as one native wire."""
+    by_net: dict[tuple[int, str], list[tuple[tuple[float, float], tuple[float, float]]]] = {}
+    for wire in wires:
+        points = [tuple(point) for point in wire["points"]]
+        by_net.setdefault((wire["sheet"], wire["net"]), []).extend(zip(points, points[1:], strict=False))
+    grouped = []
+    for (sheet, net), rows in by_net.items():
+        edge_at: dict[tuple[float, float], list[int]] = {}
+        for i, (a, b) in enumerate(rows):
+            edge_at.setdefault(a, []).append(i)
+            edge_at.setdefault(b, []).append(i)
+        used: set[int] = set()
+        for first in range(len(rows)):
+            if first in used:
+                continue
+            pending = [first]
+            used.add(first)
+            island = []
+            for edge in pending:
+                a, b = rows[edge]
+                island.append([a, b])
+                for endpoint in (a, b):
+                    for neighbor in edge_at[endpoint]:
+                        if neighbor not in used:
+                            used.add(neighbor)
+                            pending.append(neighbor)
+            grouped.append({"sheet": sheet, "net": net, "label": False, "segments": island})
+    return grouped
 
 
 def route_datasheet_schematic_wires(
@@ -799,6 +1384,11 @@ def route_datasheet_schematic_wires(
     *,
     is_power_up_fn: Any,
     is_gnd_down_fn: Any,
+    required_direct_links: list[list[str]] | None = None,
+    buck_blocks: dict[int, tuple[dict, dict]] | None = None,
+    carbon_blocks: dict[int, tuple[dict, dict]] | None = None,
+    link_all_islands: bool = False,
+    compact_frames: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, list[float]], dict[str, Any]]:
     """Pass 2: Generate true collision-free orthogonal point-to-point wires, shared rail combs, flags, ports & frames.
 
@@ -808,6 +1398,16 @@ def route_datasheet_schematic_wires(
       - Zero wire touches or crosses a foreign-net pin/terminal or foreign-net wire endpoint.
     """
     part_to_block = {pid: b_idx for b_idx, blk in enumerate(norm_blocks) for pid in blk["parts"]}
+    requested_links = {frozenset(str(endpoint).upper() for endpoint in link) for link in required_direct_links or []}
+
+    def _port_reach(net_name: str, default_len: float = 125.0) -> float:
+        if not compact_frames:
+            return default_len
+        return min(115.0, max(54.0, 42.0 + len(str(net_name)) * 3.8))
+
+    def physical_endpoint(pin: dict[str, Any]) -> str:
+        ref = re.sub(r"\.(?:\d+|P)$", "", pin["ref"].upper())
+        return f"{ref}.{pin['pin']}".upper()
 
     # Collect per-sheet geometry obstacles & pin records
     sheet_body_rects: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {}
@@ -863,6 +1463,9 @@ def route_datasheet_schematic_wires(
                 pdir = (0.0, 1.0 if ddy > 0 else -1.0)
             else:
                 pdir = (-1.0 if idx_p == 0 else 1.0, 0.0)
+            if isinstance(pin.get("rotation"), (int, float)):
+                inward = (pin["rotation"] + rot) % 360
+                pdir = {0: (-1.0, 0.0), 90: (0.0, -1.0), 180: (1.0, 0.0), 270: (0.0, 1.0)}.get(inward, pdir)
 
             p_rec = {
                 "ref": ref,
@@ -1064,6 +1667,7 @@ def route_datasheet_schematic_wires(
         pts: list[tuple[float, float]],
         allowed_refs: set[str],
         label: bool = False,
+        protect_runways: bool = True,
     ) -> bool:
         # 1. Remove consecutive duplicates
         dedup: list[tuple[float, float]] = [pts[0]]
@@ -1103,7 +1707,7 @@ def route_datasheet_schematic_wires(
                 b_p[0],
                 b_p[1],
                 allowed_refs=allowed_refs,
-                protect_pin_runways=True,
+                protect_pin_runways=protect_runways,
             ):
                 return False
             # Ensure segment does not fold back onto an earlier segment in the same candidate polyline
@@ -1155,6 +1759,18 @@ def route_datasheet_schematic_wires(
         for cand in candidates:
             if _try_commit_poly(s_no, net, cand, allowed_refs=allow, label=False):
                 return True
+        if frozenset((physical_endpoint(pa), physical_endpoint(pb))) in requested_links:
+            for cand in candidates:
+                if _try_commit_poly(s_no, net, cand, allowed_refs=allow, label=False, protect_runways=False):
+                    return True
+            for reach in (5.0, 10.0, 25.0, 45.0):
+                start = (ax + pa["dir"][0] * reach, ay + pa["dir"][1] * reach)
+                finish = (bx + pb["dir"][0] * reach, by + pb["dir"][1] * reach)
+                for offset in (25.0, -25.0, 45.0, -45.0, 65.0, -65.0, 100.0, -100.0):
+                    lane = _snap5(mid_y + offset)
+                    detour = [(ax, ay), start, (start[0], lane), (finish[0], lane), finish, (bx, by)]
+                    if _try_commit_poly(s_no, net, detour, allowed_refs=allow, protect_runways=False):
+                        return True
         return False
 
     wired_pins: set[tuple[int, str, str]] = set()
@@ -1162,12 +1778,60 @@ def route_datasheet_schematic_wires(
     total_intra_block_signal_nets = 0
     shared_comb_buses = 0
 
+    for b_idx, (placement, buck) in (buck_blocks or {}).items():
+        s_no = int(norm_blocks[b_idx]["sheet"])
+        points: dict[str, dict[str, Any]] = {ref: {} for ref in placement}
+        for p in sheet_pins[s_no]:
+            if p["ref"] in points:
+                points[p["ref"]][p["pin"]] = p
+                wired_pins.add((s_no, p["ref"], p["pin"]))
+        wires, flags, ports = buck_block_wires(buck, points)
+        for net, vertices in wires:
+            for a, b in zip(vertices, vertices[1:], strict=False):
+                _add_segment_with_t_splits(s_no, net, *a, *b)
+            block_extents[b_idx].extend(vertices)
+        for net, (x, y) in flags:
+            flags_out.append({"net": net, "sheet": s_no, "at": [x, y], "kind": "down"})
+            terminals_by_sheet.setdefault(s_no, []).append((x, y, net))
+            block_extents[b_idx].append((x, y - 24))
+        for net, (x, y), kind, dx in ports:
+            ports_out.append({"net": net, "sheet": s_no, "at": [x, y], "kind": kind, "direction": [dx, 0]})
+            terminals_by_sheet.setdefault(s_no, []).append((x, y, net))
+            block_extents[b_idx].append((x + dx * _port_reach(net, 125.0), y))
+        local_nets = {net for net, _ in wires if not is_gnd_down_fn(net)}
+        direct_wired_nets += len(local_nets)
+        total_intra_block_signal_nets += len(local_nets)
+
+    for b_idx, (placement, ctopo) in (carbon_blocks or {}).items():
+        s_no = int(norm_blocks[b_idx]["sheet"])
+        points = {ref: {} for ref in placement}
+        for p in sheet_pins[s_no]:
+            if p["ref"] in points:
+                points[p["ref"]][p["pin"]] = p
+                wired_pins.add((s_no, p["ref"], p["pin"]))
+        cwires, cflags, cports = carbon_block_wires(ctopo, points)
+        for net, vertices in cwires:
+            for a, b in zip(vertices, vertices[1:], strict=False):
+                _add_segment_with_t_splits(s_no, net, *a, *b)
+            block_extents[b_idx].extend(vertices)
+        for net, (x, y), kind in cflags:
+            flags_out.append({"net": net, "sheet": s_no, "at": [x, y], "kind": kind})
+            terminals_by_sheet.setdefault(s_no, []).append((x, y, net))
+            block_extents[b_idx].append((x, y + (24 if kind == "up" else -24)))
+        for net, (x, y), kind, dx in cports:
+            ports_out.append({"net": net, "sheet": s_no, "at": [x, y], "kind": kind, "direction": [dx, 0]})
+            terminals_by_sheet.setdefault(s_no, []).append((x, y, net))
+            block_extents[b_idx].append((x + dx * _port_reach(net, 95.0), y))
+        local_nets = {net for net, _ in cwires if not is_gnd_down_fn(net)}
+        direct_wired_nets += len(local_nets)
+        total_intra_block_signal_nets += len(local_nets)
+
     # --- Phase A: Shared Horizontal Power / GND Comb Buses (Decoupling Banks & Aligned Vertical Shunts!) ---
     for s_no, pins_on_sheet in sorted(sheet_pins.items()):
         # Group aligned vertical power/GND pins by `(block, net, round(y, 1))`
         rail_rows: dict[tuple[int, str, float, str], list[dict[str, Any]]] = {}
         for p in pins_on_sheet:
-            if p["is_nc"]:
+            if p["is_nc"] or (s_no, p["ref"], p["pin"]) in wired_pins:
                 continue
             net = p["net"]
             dx_p, dy_p = p["dir"]
@@ -1339,12 +2003,22 @@ def route_datasheet_schematic_wires(
                 connected.append(pb)
                 remaining.remove(pb)
 
+            # Route explicit reference-circuit wires before convenience MST links.
+            priority_edges = [
+                (a, b) for i, a in enumerate(plist) for b in plist[i + 1:]
+                if frozenset((physical_endpoint(a), physical_endpoint(b))) in requested_links
+            ]
+            edges = priority_edges + [
+                (a, b) for a, b in mst_edges
+                if frozenset((physical_endpoint(a), physical_endpoint(b))) not in requested_links
+            ]
             routed_edges = 0
-            for e_i, (pa, pb) in enumerate(mst_edges):
+            for pa, pb in edges:
                 # Only direct-route within reasonable local distance (`<= 700 mil`) to avoid long spaghetti lines
-                if math.hypot(pa["x"] - pb["x"], pa["y"] - pb["y"]) > 700.0:
+                if (math.hypot(pa["x"] - pb["x"], pa["y"] - pb["y"]) > 700.0
+                        and frozenset((physical_endpoint(pa), physical_endpoint(pb))) not in requested_links):
                     continue
-                if _try_route_pair(s_no, net, pa, pb, label=(e_i == 0)):
+                if _try_route_pair(s_no, net, pa, pb, label=False):
                     wired_pins.add((s_no, pa["ref"], pa["pin"]))
                     wired_pins.add((s_no, pb["ref"], pb["pin"]))
                     routed_edges += 1
@@ -1370,9 +2044,10 @@ def route_datasheet_schematic_wires(
                             tx = px + sx * slen
                             if _seg_is_safe(s_no, net, px, py, tx, py, allowed_refs={cand_p["ref"]}) and _terminal_pos_is_safe(s_no, net, tx, py):
                                 _add_segment_with_t_splits(s_no, net, px, py, tx, py, label=False)
-                                ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": "BI"})
+                                p_dx = 1 if tx >= px else -1
+                                ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": "BI", "direction": [p_dx, 0]})
                                 terminals_by_sheet.setdefault(s_no, []).append((tx, py, net))
-                                block_extents.setdefault(b_idx, []).append((tx + (110.0 if tx >= px else -110.0), py))
+                                block_extents.setdefault(b_idx, []).append((tx + p_dx * _port_reach(net, 110.0), py))
                                 port_attached = True
                                 break
                         if port_attached:
@@ -1387,9 +2062,9 @@ def route_datasheet_schematic_wires(
                                 ty = py + dy_s
                                 if _seg_is_safe(s_no, net, px, py, px, ty, allowed_refs={cand_p["ref"]}) and _terminal_pos_is_safe(s_no, net, px, ty):
                                     _add_segment_with_t_splits(s_no, net, px, py, px, ty, label=False)
-                                    ports_out.append({"net": net, "sheet": s_no, "at": [px, ty], "kind": "BI"})
+                                    ports_out.append({"net": net, "sheet": s_no, "at": [px, ty], "kind": "BI", "direction": [0, 1 if ty >= py else -1]})
                                     terminals_by_sheet.setdefault(s_no, []).append((px, ty, net))
-                                    block_extents.setdefault(b_idx, []).append((px + 90.0, ty))
+                                    block_extents.setdefault(b_idx, []).append((px + _port_reach(net, 90.0), ty))
                                     break
                             break
 
@@ -1511,31 +2186,107 @@ def route_datasheet_schematic_wires(
                             ):
                                 _add_segment_with_t_splits(s_no, net, px, py, px, ny, label=False)
                                 _add_segment_with_t_splits(s_no, net, px, ny, tx, ny, label=False)
-                                ports_out.append({"net": net, "sheet": s_no, "at": [tx, ny], "kind": "BI"})
+                                p_dx = 1 if slen > 0 else -1
+                                ports_out.append({"net": net, "sheet": s_no, "at": [tx, ny], "kind": "BI", "direction": [p_dx, 0]})
                                 terminals_by_sheet.setdefault(s_no, []).append((tx, ny, net))
-                                pts_acc.append((tx + (110.0 if slen > 0 else -110.0), ny))
+                                pts_acc.append((tx + p_dx * _port_reach(net, 110.0), ny))
                                 placed = True
                                 break
                         if placed:
                             break
                 else:
+                    p_dx = 1 if side > 0 else -1
                     for slen in (40.0, 55.0, 30.0, 70.0, 20.0, 85.0, 15.0):
                         tx = px + side * slen
                         if _seg_is_safe(s_no, net, px, py, tx, py, allowed_refs=allow_r) and _terminal_pos_is_safe(s_no, net, tx, py):
                             _add_segment_with_t_splits(s_no, net, px, py, tx, py, label=False)
-                            ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": "BI"})
+                            ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": "BI", "direction": [p_dx, 0]})
                             terminals_by_sheet.setdefault(s_no, []).append((tx, py, net))
-                            pts_acc.append((tx + side * 125.0, py))
+                            pts_acc.append((tx + p_dx * _port_reach(net, 125.0), py))
                             placed = True
                             break
                 if not placed:
-                    tx = px + side * 20.0
-                    _add_segment_with_t_splits(s_no, net, px, py, tx, py, label=False)
-                    ports_out.append({"net": net, "sheet": s_no, "at": [tx, py], "kind": "BI"})
-                    terminals_by_sheet.setdefault(s_no, []).append((tx, py, net))
-                    pts_acc.append((tx + side * 125.0, py))
+                    for distance in (5.0, 10.0, 20.0, 35.0, 55.0):
+                        elbow = (px + dx_p * distance, py + dy_p * distance)
+                        for offset in (0.0, 10.0, -10.0, 20.0, -20.0, 35.0, -35.0, 50.0, -50.0):
+                            at = (elbow[0] + abs(dy_p) * offset, elbow[1] + abs(dx_p) * offset)
+                            if (_terminal_pos_is_safe(s_no, net, *at)
+                                    and _try_commit_poly(s_no, net, [(px, py), elbow, at], allow_r, protect_runways=False)):
+                                fb_dx = 1 if at[0] > elbow[0] else (-1 if at[0] < elbow[0] else (1 if side > 0 else -1))
+                                ports_out.append({"net": net, "sheet": s_no, "at": list(at), "kind": "BI", "direction": [fb_dx, 0]})
+                                terminals_by_sheet.setdefault(s_no, []).append((*at, net))
+                                pts_acc.append((at[0] + fb_dx * _port_reach(net, 125.0), at[1]))
+                                placed = True
+                                break
+                        if placed:
+                            break
+                    if not placed:
+                        raise ValueError(f"Sheet {s_no}: no collision-free port for {p['ref']}.{p['pin']} ({net})")
 
             wired_pins.add((s_no, p["ref"], p["pin"]))
+
+    if link_all_islands:
+        islands = group_schematic_conductors([
+            {"sheet": sheet, "net": edge["net"], "points": [(edge["x1"], edge["y1"]), (edge["x2"], edge["y2"])]}
+            for sheet, edges in segs_by_sheet.items() for edge in edges
+        ])
+        net_counts: dict[str, int] = {}
+        for island in islands:
+            net_counts[island["net"]] = net_counts.get(island["net"], 0) + 1
+        for island in islands:
+            sheet, net, edges = island["sheet"], island["net"], island["segments"]
+            if net_counts[net] == 1:
+                continue
+            endpoints = {point for edge in edges for point in edge}
+            if any((x, y) in endpoints and name == net for x, y, name in terminals_by_sheet.get(sheet, [])):
+                continue
+            owners = {p["block"] for p in sheet_pins[sheet] if p["net"] == net and (p["x"], p["y"]) in endpoints}
+            if not owners:
+                continue
+            found = False
+            for (x1, y1), (x2, y2) in sorted(edges, key=lambda edge: -math.dist(*edge)):
+                tap = (x1, round((y1 + y2) / 10) * 5) if x1 == x2 else (round((x1 + x2) / 10) * 5, y1)
+                x, y = tap
+                if tap in endpoints or math.dist((x1, y1), (x2, y2)) < 15:
+                    continue
+                for offset in (20, -20, 30, -30, 45, -45, 60, -60):
+                    tx, ty = (x + offset, y) if x1 == x2 else (x, y + offset)
+                    if (_terminal_pos_is_safe(sheet, net, tx, ty)
+                            and _seg_is_safe(sheet, net, x, y, tx, ty)):
+                        _add_segment_with_t_splits(sheet, net, x, y, tx, ty)
+                        ports_out.append({"net": net, "sheet": sheet, "at": [tx, ty], "kind": "BI",
+                                          "direction": [1 if tx >= x else -1, 0]})
+                        terminals_by_sheet.setdefault(sheet, []).append((tx, ty, net))
+                        block_extents[min(owners)].append((tx + (_port_reach(net, 100.0) if tx >= x else -_port_reach(net, 100.0)), ty))
+                        found = True
+                        break
+                if found:
+                    break
+            if not found:
+                # Fallback: try 2-segment L-shaped stub from any island endpoint (handles tight SMA/RF pins cleanly!)
+                for (ex, ey) in sorted(endpoints):
+                    for d1x, d1y in ((0, 20), (0, -20), (0, 35), (0, -35), (20, 0), (-20, 0), (0, 50), (0, -50)):
+                        mx, my = ex + d1x, ey + d1y
+                        if not _seg_is_safe(sheet, net, ex, ey, mx, my):
+                            continue
+                        for d2x in (25, -25, 40, -40):
+                            tx, ty = mx + d2x, my
+                            if _terminal_pos_is_safe(sheet, net, tx, ty) and _seg_is_safe(sheet, net, mx, my, tx, ty):
+                                _add_segment_with_t_splits(sheet, net, ex, ey, mx, my)
+                                _add_segment_with_t_splits(sheet, net, mx, my, tx, ty)
+                                p_dx = 1 if d2x > 0 else -1
+                                ports_out.append({"net": net, "sheet": sheet, "at": [tx, ty], "kind": "BI",
+                                                  "direction": [p_dx, 0]})
+                                terminals_by_sheet.setdefault(sheet, []).append((tx, ty, net))
+                                block_extents[min(owners)].append((tx + p_dx * _port_reach(net, 100.0), ty))
+                                found = True
+                                break
+                        if found:
+                            break
+                    if found:
+                        break
+            if not found:
+                raise ValueError(f"Sheet {sheet}: no collision-free native connector for isolated {net} conductor")
 
     # Build per-sheet component extent boxes (mirroring `design.js:partExtent` for clean label-free midpoint placement!)
     sheet_part_extents: dict[int, list[tuple[float, float, float, float]]] = {}
@@ -1572,7 +2323,7 @@ def route_datasheet_schematic_wires(
             p1 = (round(sg["x1"], 3), round(sg["y1"], 3))
             p2 = (round(sg["x2"], 3), round(sg["y2"], 3))
             a_lbl = _label_anchor_of_single(p1, p2)
-            if not _pt_in_any_extent(s_no, a_lbl[0], a_lbl[1]):
+            if link_all_islands or not _pt_in_any_extent(s_no, a_lbl[0], a_lbl[1]):
                 pts_emit = [[p1[0], p1[1]], [p2[0], p2[1]]]
             else:
                 # Try reversing segment direction so free end is p2
@@ -1611,16 +2362,19 @@ def route_datasheet_schematic_wires(
     # Compute crisp non-overlapping Bento frames wrapping each block (and resolve any tight edge overlap for L005=0!)
     frames_out: dict[str, list[float]] = {}
     block_sheet_map = {b_idx: int(norm_blocks[b_idx]["sheet"]) for b_idx in range(len(norm_blocks))}
+    f_pad_x = 15.0 if compact_frames else 25.0
+    f_pad_bot = 15.0 if compact_frames else 20.0
+    f_pad_top = 34.0 if compact_frames else 50.0
     for b_idx, pts in block_extents.items():
         if not pts:
             continue
         xs = [pt[0] for pt in pts]
         ys = [pt[1] for pt in pts]
         frames_out[str(b_idx + 1)] = [
-            float(math.floor((min(xs) - 25.0) / 10.0) * 10),
-            float(math.floor((min(ys) - 20.0) / 10.0) * 10),
-            float(math.ceil((max(xs) + 25.0) / 10.0) * 10),
-            float(math.ceil((max(ys) + 50.0) / 10.0) * 10),
+            float(math.floor((min(xs) - f_pad_x) / 10.0) * 10),
+            float(math.floor((min(ys) - f_pad_bot) / 10.0) * 10),
+            float(math.ceil((max(xs) + f_pad_x) / 10.0) * 10),
+            float(math.ceil((max(ys) + f_pad_top) / 10.0) * 10),
         ]
 
     # Clamp any marginally overlapping adjacent frames cleanly at their midpoint (`>= 10 mil` gutter, L005=0!)
@@ -1656,6 +2410,8 @@ def route_datasheet_schematic_wires(
                         fa[1] = max(fa[1], mid + 5.0)
 
     wire_metrics = {
+        "reference_buck_blocks": len(buck_blocks or {}),
+        "carbon_topology_blocks": len(carbon_blocks or {}),
         "intra_block_signal_nets": total_intra_block_signal_nets,
         "direct_wired_intra_block_nets": direct_wired_nets,
         "direct_wired_ratio_pct": round(100.0 * direct_wired_nets / max(1, total_intra_block_signal_nets), 1),

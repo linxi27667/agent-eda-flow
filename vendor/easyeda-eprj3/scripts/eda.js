@@ -14,7 +14,7 @@
  *   node scripts/eda.js pins --lcsc C2913202 | --q "ESP32-S3" | --device "ESP32-S3"
  *   node scripts/eda.js netlist --dir <project> --out netlist.json
  *   node scripts/eda.js sch-drc --dir <project>
- *   node scripts/eda.js screenshot --dir <project> --out <dir> [--doc sch|pcb] [--page 1]
+ *   node scripts/eda.js screenshot --dir <project> --out <dir> [--doc sch|pcb] [--page 1|--archive]
  *   node scripts/eda.js pour --dir <project> --net GND --outline x1,y1,x2,y2 (PCB data units, mil) [--layers 1,2] [--no-save]
  *   node scripts/eda.js route --dir <project> [--no-save]          — client auto-routing (pcb_Document.autoRouting)
  *   node scripts/eda.js run --dir <project> --file <script.js> [--args '{"json"}'] [--pcb] [--save]
@@ -31,6 +31,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const CLI = require('./lib/cli');
 
 function parseArgs(argv) {
@@ -362,6 +363,52 @@ function cmdScreenshot(args) {
       const file = path.join(outDir, `pcb${shotExt(r)}`);
       CLI.writeBase64(file, r.base64);
       written.push({ file, size: r.size });
+    } else if (args.archive) {
+      const width = Number(args.width || 900);
+      if (!Number.isInteger(width) || width < 400 || width > 4096) throw new Error('--width must be an integer from 400 to 4096');
+      const slot = JSON.stringify(`agentEdaArchive_${randomUUID()}`);
+      const pending = path.join(outDir, `schematics-${randomUUID()}.tmp`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const r = CLI.invoke(info.bin, session, `
+${READY_HELPER}
+const pages = await pagesOf();
+await eda.dmt_EditorControl.openDocument(pages[0].uuid);
+const f = await eda.sch_ManufactureData.getPngFile('schematics', { width: ${width} });
+if (!f) throw new Error('schematic PNG export returned no file');
+let saved = false;
+try { saved = await eda.sys_FileSystem.saveFileToFileSystem(${JSON.stringify(pending)}, f); } catch (_) { /* use bounded chunks */ }
+if (!saved) globalThis[${slot}] = f;
+return { saved, size: f.size, pages: pages.map((p) => ({ name: p.name, uuid: p.uuid })) };
+`, { timeout: 240000 });
+      let blob;
+      if (r.saved && fs.existsSync(pending)) {
+        blob = fs.readFileSync(pending);
+        fs.unlinkSync(pending);
+      } else {
+        const buffers = [];
+        const size = 3 * 1024 * 1024;
+        try {
+          for (let offset = 0; offset < r.size; offset += size) {
+            const piece = CLI.invoke(info.bin, session, `
+const archive = globalThis[${slot}];
+if (!archive) throw new Error('archive cache is unavailable');
+const slice = archive.slice(${offset}, ${offset + size});
+${b64Tail('slice')}
+`, { timeout: 120000 });
+            buffers.push(Buffer.from(piece.base64, 'base64'));
+          }
+        } finally {
+          CLI.invoke(info.bin, session, `delete globalThis[${slot}]; return true;`, { timeout: 30000 });
+        }
+        blob = Buffer.concat(buffers);
+      }
+      if (blob.length !== r.size) throw new Error('incomplete schematic archive transfer');
+      const zip = blob.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+      if (!zip && r.pages.length !== 1) throw new Error('native PNG export did not return a multi-page archive');
+      const file = path.join(outDir, zip ? 'schematics.zip' : 'schematic.png');
+      fs.writeFileSync(file, blob);
+      print({ dir: outDir, archive: file, pages: r.pages });
+      return;
     } else if (args.page) {
       const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(Number(args.page) - 1), { timeout: 120000 });
       const file = path.join(outDir, `sch-${args.page}${shotExt(r)}`);

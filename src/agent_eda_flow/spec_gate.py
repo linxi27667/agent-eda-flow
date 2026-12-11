@@ -65,8 +65,9 @@ def validate_design_spec(spec_path: Path) -> dict[str, Any]:
         errors.append("design-spec still contains unfilled '[TODO_FILL]' cells.")
 
     for bad in FORBIDDEN_PLACEHOLDERS:
+        placeholder = rf"(?<![A-Za-z0-9_]){re.escape(bad)}(?![A-Za-z0-9_])" if bad.isascii() else re.escape(bad)
         for idx, ln in enumerate(non_quote_lines, start=1):
-            if ln.lstrip().startswith("|") and re.search(re.escape(bad), ln, flags=re.IGNORECASE):
+            if ln.lstrip().startswith("|") and re.search(placeholder, ln, flags=re.IGNORECASE):
                 errors.append(f"Line {idx}: table row contains forbidden placeholder '{bad}': {ln.strip()[:80]}")
 
     for heading in REQUIRED_TABLE_HEADINGS:

@@ -295,6 +295,7 @@ function normalize(raw, file) {
       symbol: p.symbol,
       footprint: p.footprint || null,
       value: p.value === undefined ? null : String(p.value),
+      displayValue: p.displayValue === true,
       name: p.name || null,
       pins,
       pinDirs,
@@ -347,7 +348,8 @@ function normalize(raw, file) {
       // one-line functional description rendered under the block title
       desc: b.desc === undefined ? '' : String(b.desc),
       // explicit sheet assignment (1-based); undefined → auto-filled below
-      sheet: b.sheet === undefined ? null : Number(b.sheet)
+      sheet: b.sheet === undefined ? null : Number(b.sheet),
+      skipFrame: !!b.skipFrame
     });
   });
   const leftovers = d.parts.filter((p) => !assigned.has(p.id)).map((p) => p.id);

@@ -30,6 +30,7 @@ from typing import Any
 
 from .audit import audit_enet_data
 from .blocks import instantiate_block
+from .carbon_topologies import auto_arrange_ic_symbol_pins
 from .diff_engine import diff_projects
 from .eda_client_bridge import (
     client_doctor,
@@ -39,9 +40,16 @@ from .eda_client_bridge import (
 from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .physics_solver import solve_schematic_physics
-from .sch_engine import audit_schematic_canvas, synthesize_offsheet_layout_panels
+from .sch_engine import (
+    audit_schematic_canvas,
+    settle_generated_terminal_labels,
+    synthesize_offsheet_layout_panels,
+)
 from .sch_topology_layout import (
+    align_to_paper_margin,
     auto_split_multi_unit_parts,
+    group_schematic_conductors,
+    pack_printed_sheets,
     plan_landscape_bento_placements,
     route_datasheet_schematic_wires,
 )
@@ -238,6 +246,8 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
     """Expand `block_instances` + explicit `parts` into normalized `(sheet_names, blocks, parts)` while preserving 100% real pin numbers."""
     raw_sheets = list(spec.get("sheets") or [])
     ref_counters: dict[str, int] = {}
+    preset_low = str(spec.get("preset") or (spec.get("frame") or {}).get("preset") or "").strip().lower()
+    include_ref_parts = ("quality" in spec) or (preset_low == "carbon-a3")
 
     explicit_parts = copy.deepcopy(spec.get("parts") or [])
     for ep in explicit_parts:
@@ -259,7 +269,8 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         pin_overrides = bi.get("pin_overrides") or {}
         unused_ports_nc = bool(bi.get("unused_ports_nc", False))
         sheet_no = int(bi.get("sheet", 1))
-        inst = instantiate_block(bid, instance_idx=inst_idx, port_bindings=bindings)
+        # Older schematic specs and their ECOs retain their original BOM; carbon-a3 and datasheet-v1 include reference output caps.
+        inst = instantiate_block(bid, instance_idx=inst_idx, port_bindings=bindings, include_reference_parts=include_ref_parts)
         default_only_nets = {
             net_val
             for port_k, net_val in inst["resolved_ports"].items()
@@ -289,7 +300,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
                 "mpn": str(pt["mpn"]),
                 "lcsc": str(pt.get("lcsc") or ""),
                 "value": str(pt.get("value") or pt["mpn"]),
-                "footprint": str(pt.get("footprint") or ""),
+                "footprint": pt.get("footprint") or "",
                 "dnp": bool(pt.get("dnp", False)),
                 "role": str(pt.get("role") or ""),
                 "sheet": sheet_no,
@@ -393,6 +404,13 @@ def _build_design_part_entry(
         elif _is_gnd_down_net(net_val):
             powers_dict[net_val] = "down"
 
+    fp_override = pt.get("footprint")
+    if isinstance(fp_override, dict) and fp_override.get("artwork") and (
+        str(fp_override.get("source_mpn") or "").casefold() != mpn.casefold()
+        or str(fp_override.get("source_lcsc") or "").casefold() != lcsc.casefold()
+    ):
+        raise ValueError(f"{refdes}: captured footprint does not match the selected manufacturer and supplier part")
+
     # Case A: Standard 2-pin passive / diode / fuse / LED (never requires live IC pinout hydration)
     verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
     if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
@@ -489,7 +507,12 @@ def _build_design_part_entry(
             "designator": pref,
             "pads": pads_clean,
             "outline": verified.get("outline") or [-80, -80, 80, 80],
+            "silks": verified.get("silks") or [],
         }
+        if isinstance(pt["footprint"], dict):
+            # Explicit, evidence-backed override can supplement an offline package snapshot.
+            # Keep its real pads unless the footprint explicitly supplies a complete alternative.
+            fp_obj.update(pt["footprint"])
         entry_v: dict[str, Any] = {
             "id": refdes,
             "symbol": {
@@ -558,8 +581,46 @@ def build_schematic_from_spec(
 ) -> dict[str, Any]:
     """Build a schema-valid multi-sheet `.eprj3` project from an Agent-authored structured circuit spec."""
     board_dir = out_dir.resolve()
-    board_dir.mkdir(parents=True, exist_ok=True)
+    from .quality_gate import QUALITY_REPORT, audit_design_quality, check_build_destination
 
+    strict_quality = "quality" in spec
+    schematic_only = spec.get("schematic_only") is True
+    expected_direct = spec.get("schematic_direct_links") or []
+    pin_sides = spec.get("schematic_pin_sides") or {}
+    rotations = spec.get("schematic_rotations") or {}
+    check_build_destination(board_dir, strict=strict_quality)
+    frame_options = dict(spec.get("frame") or {})
+    if not isinstance(frame_options, dict):
+        raise ValueError("frame must be an object")
+    preset = str(spec.get("preset") or frame_options.get("preset") or "").strip().lower()
+    carbon_a3 = preset == "carbon-a3"
+    if carbon_a3:
+        frame_options.setdefault("paper", "A3")
+        frame_options.setdefault("cleanSchematic", True)
+        frame_options.setdefault("zoneStyle", "carbon")
+        frame_options.setdefault("autoPack", True)
+    paper = frame_options.get("paper")
+    if strict_quality and paper is None:
+        paper = "A4-A3"
+    paper_limits = {"A4": (1170, 825), "A3": (1680, 1170), "A4-A3": (1680, 1170)}
+    if paper is not None and (not isinstance(paper, str) or paper not in paper_limits):
+        raise ValueError("frame.paper must be A4, A3 or A4-A3")
+    sheet_groups = frame_options.get("sheetGroups")
+    if sheet_groups is not None and (
+        paper != "A3" or use_client_lib or not frame_options.get("cleanSchematic", True)
+        or not isinstance(sheet_groups, list)
+        or any(not isinstance(group, dict) or not isinstance(group.get("title"), str)
+               or not group["title"].strip() or not isinstance(group.get("sheets"), list) for group in sheet_groups)
+    ):
+        raise ValueError("frame.sheetGroups requires cleanSchematic and A3 (non-client-lib), with title/sheets per group")
+    pack_a3 = bool(
+        paper == "A3"
+        and not use_client_lib
+        and (sheet_groups is not None or frame_options.get("autoPack") or carbon_a3)
+    )
+    if pack_a3:
+        frame_options.setdefault("cleanSchematic", True)
+        frame_options.setdefault("zoneStyle", "carbon")
     if use_client_lib:
         doc = client_doctor()
         if not doc["ok"]:
@@ -569,6 +630,14 @@ def build_schematic_from_spec(
     sheet_names, norm_blocks, norm_parts = _normalize_spec_to_flat_parts_and_blocks(spec)
     if not norm_parts:
         raise ValueError("Schematic spec contains 0 parts; supply `parts` and/or `block_instances`.")
+
+    quality_spec = {"parts": norm_parts, "blocks": norm_blocks, "quality": spec.get("quality"),
+                    "schematic_only": schematic_only} if strict_quality else None
+    if quality_spec is not None:
+        quality = audit_design_quality(quality_spec)
+        if not quality["ok"]:
+            return {"ok": False, "stage": "design-input", "design_quality": quality}
+    board_dir.mkdir(parents=True, exist_ok=True)
 
     # Prune any single-pin orphan signal net across the board ONLY when explicitly requested (`prune_single_pin_nets=True`);
     # by default keep Agent's exact wiring so `audit_enet_data` catches accidental cross-sheet typos (`G1_SINGLE_PIN_NET`)!
@@ -597,6 +666,22 @@ def build_schematic_from_spec(
             hydrated_cache_path=hydrated_cache_path,
             hydrated_log=hydrated_parts,
         )
+        if (strict_quality or schematic_only) and not use_client_lib and pt["value"] and re.fullmatch(r"(?:[RCL]|CN|JP)\d+", pt["id"]):
+            d_entry["displayValue"] = True
+        if sides := pin_sides.get(pt["id"]):
+            symbol = d_entry.get("symbol")
+            if not isinstance(symbol, dict) or symbol.get("raw") or set(sides) - d_entry["pins"].keys():
+                raise ValueError(f"{pt['id']}: schematic_pin_sides needs an offline pin-defined symbol and valid pins")
+            if set(sides.values()) - {"L", "R"}:
+                raise ValueError(f"{pt['id']}: schematic_pin_sides values must be L or R")
+            rows = []
+            for row in symbol["pins"]:
+                fields = row.split(":")
+                if fields[0] in sides:
+                    direction = fields[2] if len(fields) > 2 else "B"
+                    row = ":".join([*fields[:2], direction, sides[fields[0]]])
+                rows.append(row)
+            symbol["pins"] = rows
         design_parts.append(d_entry)
         fp_title = pt["footprint"] if isinstance(pt["footprint"], str) and pt["footprint"] else (
             (find_verified_device_pinout(pt["lcsc"] or pt["mpn"], include_hydrated=True, cache_path=hydrated_cache_path) or {}).get("footprintName") or "SMD"
@@ -643,28 +728,108 @@ def build_schematic_from_spec(
     #      crystal sandwiches & left-to-right signal spines on landscape A3/A2/A1 Bento shelves;
     #   3) Route collision-free orthogonal point-to-point intra-block wires + shared rail buses.
     auto_split_enabled = bool(spec.get("auto_multi_unit", True)) and not use_client_lib
+    unit_groups = spec.get("schematic_units") or {}
+    if unit_groups and not auto_split_enabled:
+        raise ValueError("schematic_units requires offline multi-unit symbols")
     if auto_split_enabled:
-        design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(design_parts, norm_blocks)
+        design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(
+            design_parts, norm_blocks, unit_groups=unit_groups,
+            split_extra_units_to_blocks=bool(preset == "carbon-a3" and not unit_groups),
+        )
     else:
-        design_parts_sch, sch_blocks, multi_unit_map = design_parts, norm_blocks, {}
+        design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(norm_blocks), {}
 
     unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
+    block_placements = spec.get("schematic_positions") or {}
+    if (not isinstance(block_placements, dict)
+        or block_placements.keys() - {part["id"] for part in design_parts_sch}
+        or any(not isinstance(pos, list) or len(pos) != 3 or any(type(v) is not int for v in pos)
+               or pos[0] % 10 or pos[1] % 10 or pos[2] not in (0, 90, 180, 270) for pos in block_placements.values())):
+        raise ValueError("schematic_positions requires known symbol refs and [x, y, rotation] on the 10-unit grid")
+    print_sources = [block["sheet"] for block in sch_blocks]
+    if pack_a3:
+        # A private routing canvas per section gives exact extents and prevents
+        # two neighboring regions from being joined by accidental geometry.
+        for i, block in enumerate(sch_blocks, 1):
+            block["sheet"] = i
+    buck_blocks: dict[int, tuple[dict, dict]] | None = {} if (strict_quality or schematic_only or pack_a3) and not use_client_lib else None
+    carbon_blocks: dict[int, tuple[dict, dict]] | None = {} if pack_a3 and not use_client_lib else None
     sch_place, layout_meta = plan_landscape_bento_placements(
         design_parts_sch,
         sch_blocks,
         is_power_up_fn=_is_power_up_net,
         is_gnd_down_fn=_is_gnd_down_net,
+        buck_blocks=buck_blocks,
+        carbon_blocks=carbon_blocks,
+        paper_limit=paper_limits.get(paper) if paper else None,
+        forced_rotations=rotations,
+        block_placements=block_placements,
+        compact_sections=pack_a3,
     )
+    built_sheet_names = list(sheet_names)
+    sheet_sources = list(layout_meta["sheet_sources"].values())
+    if pack_a3:
+        built_sheet_names = [block["title"] for block in sch_blocks]
+    elif sheet_sources:
+        counters: dict[int, int] = {}
+        built_sheet_names = []
+        for source in sheet_sources:
+            counters[source] = counters.get(source, 0) + 1
+            name = sheet_names[source - 1]
+            built_sheet_names.append(name if counters[source] == 1 else f"{name} {counters[source]}")
+        built_sheet_names.extend(sheet_names[max(sheet_sources):])
+    sch_entries = {part["id"]: part for part in design_parts_sch}
+    arranged_refs: set[str] = set(pin_sides.keys())
+    for placement, topology in (buck_blocks or {}).values():
+        symbol = sch_entries[topology["ref"]]["symbol"]
+        names = {row.split(":", 2)[0]: row.split(":", 2)[1] for row in symbol["pins"]}
+        symbol["pitch"] = 100
+        # Bottom-to-top: RT/EN/VIN on the left, BOOT above SW on the right.
+        pin_columns = {"L": ("4", "3", "2"), "R": ("5", "6", "9", "7", "8", "1")}
+        symbol["pins"] = [f"{pin}:{names[pin]}:B:{side}" for side, column in pin_columns.items() for pin in column]
+        arranged_refs.add(topology["ref"])
+        for ref in placement:
+            if ref != topology["ref"]:
+                sch_entries[ref]["displayValue"] = True
+    for placement, ctopo in (carbon_blocks or {}).values():
+        for sym_ref, col_spec in (ctopo.get("symbol_pin_columns") or {}).items():
+            entry = sch_entries.get(sym_ref)
+            if not entry or not isinstance(entry.get("symbol"), dict) or entry["symbol"].get("raw"):
+                continue
+            symbol = entry["symbol"]
+            names = {row.split(":", 2)[0]: (row.split(":", 2)[1] if len(row.split(":", 2)) > 1 else row.split(":", 2)[0]) for row in symbol["pins"]}
+            if col_spec.get("pitch"):
+                symbol["pitch"] = int(col_spec["pitch"])
+            new_rows = []
+            for side in ("L", "R"):
+                for pin in col_spec.get(side) or ():
+                    if pin in names:
+                        new_rows.append(f"{pin}:{names[pin]}:B:{side}")
+            if len(new_rows) == len(symbol["pins"]):
+                symbol["pins"] = new_rows
+                arranged_refs.add(sym_ref)
+        for ref in placement:
+            if ref in sch_entries and re.fullmatch(r"(?:[RCL]|F)\d+", ref):
+                sch_entries[ref]["displayValue"] = True
+    if pack_a3 and not use_client_lib:
+        for ref, entry in sch_entries.items():
+            if ref not in arranged_refs:
+                auto_arrange_ic_symbol_pins(entry)
 
     draft_design: dict[str, Any] = {
         "name": board_name,
-        "sheets": len(sheet_names),
-        "sheetNames": sheet_names,
-        "frame": {"titleBlock": True, "standardPaper": True},
+        "sheets": len(built_sheet_names),
+        "sheetNames": built_sheet_names,
+        "frame": {
+            "titleBlock": True, "standardPaper": not strict_quality, "adaptiveLandscape": strict_quality,
+            "cleanSchematic": strict_quality and not use_client_lib,
+            **frame_options, "paper": paper,
+        },
         "board": {"width": board_w, "height": board_h, "layers": layers},
         "powers": powers_dict,
         "blocks": sch_blocks,
         "parts": design_parts_sch,
+        "skipPcb": schematic_only,
         "pcb": {"mode": "placed-only", "place": pcb_place},
         "sch": {"place": sch_place, "wires": [], "flags": [], "ports": []},
     }
@@ -672,7 +837,10 @@ def build_schematic_from_spec(
     draft_path = board_dir.parent / f"_{board_dir.name}_draft_geom.json"
     draft_path.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
-        geom_res = run_eprj3_script("build", ["--design", str(draft_path), "--dir", str(board_dir), "--geometry"])
+        geom_flags = ["--design", str(draft_path), "--dir", str(board_dir), "--geometry"]
+        if schematic_only:
+            geom_flags.append("--schematic-only")
+        geom_res = run_eprj3_script("build", geom_flags)
     finally:
         draft_path.unlink(missing_ok=True)
 
@@ -685,6 +853,11 @@ def build_schematic_from_spec(
         powers_dict,
         is_power_up_fn=_is_power_up_net,
         is_gnd_down_fn=_is_gnd_down_net,
+        required_direct_links=[*expected_direct, *((spec.get("quality") or {}).get("direct_links") or [])],
+        buck_blocks=buck_blocks,
+        carbon_blocks=carbon_blocks,
+        link_all_islands=bool(draft_design["frame"]["cleanSchematic"] and not use_client_lib),
+        compact_frames=pack_a3,
     )
 
     draft_design["sch"] = {
@@ -694,17 +867,34 @@ def build_schematic_from_spec(
         "ports": ports,
         "frames": frames,
     }
+    if paper:
+        if pack_a3:
+            built_sheet_names = pack_printed_sheets(
+                draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
+            )
+            draft_design["sheets"] = len(built_sheet_names)
+            draft_design["sheetNames"] = built_sheet_names
+        else:
+            align_to_paper_margin(draft_design["sch"], sch_blocks, 195 if draft_design["frame"]["titleBlock"] else 35)
+    if draft_design["frame"]["cleanSchematic"] and not use_client_lib:
+        draft_design["sch"]["wires"] = group_schematic_conductors(wires)
 
     build_json_tmp = board_dir.parent / f"_{board_dir.name}_design_build.json"
     build_json_tmp.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         if any(board_dir.glob("*.eprj3")):
+            if strict_quality:
+                raise FileExistsError(f"Output directory acquired an existing project: {board_dir}")
             for owned_dir in ("sch", "pcb", "panel", ".tmp"):
                 shutil.rmtree(board_dir / owned_dir, ignore_errors=True)
             for idx_file in board_dir.glob("*.eprj3"):
                 idx_file.unlink(missing_ok=True)
             (board_dir / ".easyeda-pro-client.json").unlink(missing_ok=True)
-        build_flags = ["--design", str(build_json_tmp), "--dir", str(board_dir), "--force", "--allow-intent", "--allow-lint", "--allow-drc"]
+        build_flags = ["--design", str(build_json_tmp), "--dir", str(board_dir), "--allow-intent", "--allow-lint", "--allow-drc"]
+        if schematic_only:
+            build_flags.append("--schematic-only")
+        if not strict_quality:
+            build_flags.append("--force")
         if use_client_lib:
             build_flags.append("--allow-sch-drc")
         build_res = run_eprj3_script("build", build_flags)
@@ -713,11 +903,18 @@ def build_schematic_from_spec(
 
     if not build_res["ok"]:
         out_tail = (build_res["stdout"] or "")[-1800:]
-        err_tail = (build_res["stderr"] or "")[-1200:]
+        stderr = build_res["stderr"] or ""
+        paper_error = next((line.removeprefix("Error: ") for line in stderr.splitlines()
+                            if line.startswith("Error: Schematic page ")), None)
+        if paper_error:
+            return {"ok": False, "stage": "schematic-paper", "error": paper_error}
+        err_tail = stderr[-1200:]
         raise RuntimeError(f"eprj3 build failed:\nSTDERR: {err_tail}\nSTDOUT_TAIL: {out_tail}")
 
     _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
-    panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=True)
+    zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
+    panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=(zone_style == "dashed"))
+    labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] and not use_client_lib else 0
 
     # Persist normalized flat Agent spec inside project directory so `eda_sch_patch` can execute surgical incremental ECOs
     full_pins_by_id: dict[str, dict[str, str]] = {
@@ -757,6 +954,10 @@ def build_schematic_from_spec(
             for p in norm_parts
         ],
     }
+    for key in ("preset", "quality", "frame", "schematic_only", "schematic_units", "schematic_direct_links",
+                "schematic_pin_sides", "schematic_rotations", "schematic_positions"):
+        if key in spec:
+            canonical_spec[key] = spec[key]
     (board_dir / SPEC_FILENAME).write_text(json.dumps(canonical_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Record deterministic artifact provenance (tool version + timestamp + canonical spec SHA-256)
@@ -769,7 +970,12 @@ def build_schematic_from_spec(
     eprj3_erc = run_eprj3_script("erc", ["--dir", str(board_dir), "--json"])
     eprj3_lint = run_eprj3_script("lint-layout", ["--dir", str(board_dir), "--json"])
     sch_canvas_audit = audit_schematic_canvas(board_dir, require_offsheet_panel=True)
-    enet = extract_enet_from_project(board_dir)
+    if schematic_only:
+        from .tapeout_signoff import _extract_pure_schematic_enet
+
+        enet = _extract_pure_schematic_enet(load_project_docs(board_dir)) or {"components": {}}
+    else:
+        enet = extract_enet_from_project(board_dir)
     net_audit = audit_enet_data(enet)
     physics_res = solve_schematic_physics(enet)
 
@@ -805,11 +1011,30 @@ def build_schematic_from_spec(
         e for e in (net_audit.get("errors") or [])
         if not str(e.get("gate") or "").startswith("G7_")
     ]
-    electrical_ok = bool(len(non_pinmux_net_errors) == 0 and physics_res["passed"])
+    direct_errors = []
+    if expected_direct:
+        from .quality_gate import _parse_schematic
+
+        pins, _, islands, _, _ = _parse_schematic(load_project_docs(board_dir))
+        for a, b in expected_direct:
+            ap, bp = tuple(a.upper().rsplit(".", 1)), tuple(b.upper().rsplit(".", 1))
+            net = pins.get(ap[0], {}).get(ap[1])
+            if (not net or net != pins.get(bp[0], {}).get(bp[1]) or not islands.get(ap) or islands[ap] != islands.get(bp)):
+                direct_errors.append([a, b])
+    electrical_ok = bool(len(non_pinmux_net_errors) == 0 and physics_res["passed"] and not direct_errors)
     pinmux_ok = bool(len(pinmux_errors) == 0)
-    all_passed = bool(structural_ok and electrical_ok and pinmux_ok)
+    design_quality = audit_design_quality(canonical_spec, board_dir) if strict_quality else None
+    if design_quality is not None:
+        (board_dir / QUALITY_REPORT).write_text(
+            json.dumps(design_quality, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+    all_passed = bool(
+        structural_ok and electrical_ok and pinmux_ok and
+        (design_quality is None or design_quality["ok"] and eprj3_erc["ok"] and eprj3_lint["ok"])
+    )
     return {
         "ok": all_passed,
+        "design_quality": design_quality,
         "structural_ok": structural_ok,
         "electrical_ok": electrical_ok,
         "pinmux_ok": pinmux_ok,
@@ -819,7 +1044,7 @@ def build_schematic_from_spec(
         "generator": manifest.get("generator"),
         "summary": {
             "total_parts": len(design_parts),
-            "sheets": len(sheet_names),
+            "sheets": len(built_sheet_names),
             "blocks": len(norm_blocks),
             "total_pins": total_pins,
             "total_nets": len(unique_nets),
@@ -830,12 +1055,14 @@ def build_schematic_from_spec(
             "lint_errors": lint_errors,
             "lint_warnings": lint_warnings,
         },
-        "sheet_count": len(sheet_names),
+        "sheet_count": len(built_sheet_names),
         "block_count": len(norm_blocks),
         "part_count": len(design_parts),
         "hydrated_parts": hydrated_parts,
         "preserved_pcb_placements": kept_pcb_count,
         "offsheet_panels": panel_res["sheets_updated"],
+        "terminal_labels_settled": labels_settled,
+        "schematic_direct_links": {"checked": len(expected_direct), "failed": direct_errors},
         "topology_metrics": {
             **layout_meta,
             **wire_meta,
@@ -1020,6 +1247,10 @@ def patch_schematic_project(
         base_spec["board"].setdefault("width_mil", int(existing_wh[0]))
         base_spec["board"].setdefault("height_mil", int(existing_wh[1]))
 
+    if "quality" in base_spec and target_dir == src_dir:
+        raise ValueError("Datasheet-profile ECOs must target a new directory; the source project is read-only")
+    if "quality" in patch:
+        base_spec["quality"] = patch["quality"]
     if isinstance(patch.get("board"), dict):
         base_spec.setdefault("board", {}).update(patch["board"])
     if isinstance(patch.get("sheets"), list):
@@ -1079,6 +1310,8 @@ def patch_schematic_project(
             use_client_lib=effective_use_client_lib,
             preserve_pcb_placements=existing_placements,
         )
+        if not (target_dir / SPEC_FILENAME).is_file():
+            return build_out
         diff_res = diff_projects(src_dir, target_dir, svg_out=diff_svg_out, eco_md_out=eco_md_out)
     else:
         import tempfile

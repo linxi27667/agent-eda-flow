@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -823,7 +824,7 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                 v = "" if body.get("value") is None else str(body.get("value"))
                 if pid and k:
                     c_attrs.setdefault(pid, {})[k] = v
-                    if k == "NET" and v:
+                    if k in {"NET", "AgentEDA Net"} and v:
                         wire_nets[pid] = v
 
         for lb in lines:
@@ -907,4 +908,21 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
             root_names[r] = nname
         components_sch[cid]["pinInfoMap"][pnum]["net"] = nname
 
-    return {"components": components_sch}
+    # Merge multi-unit schematic instances (`U5.1`, `U5.2`, ..., `U5.5` -> `U5`) into one physical component
+    merged_sch: dict[str, Any] = {}
+    base_to_cid: dict[str, str] = {}
+    for cid, comp in components_sch.items():
+        raw_des = str(comp["props"].get("Designator") or "")
+        base_des = re.sub(r"\.(?:\d+|P)$", "", raw_des)
+        if base_des and base_des in base_to_cid:
+            target = merged_sch[base_to_cid[base_des]]
+            target["props"]["Designator"] = base_des
+            target["pinInfoMap"].update(comp["pinInfoMap"])
+        else:
+            if base_des != raw_des:
+                comp["props"]["Designator"] = base_des
+            merged_sch[cid] = comp
+            if base_des:
+                base_to_cid[base_des] = cid
+
+    return {"components": merged_sch}

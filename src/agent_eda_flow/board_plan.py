@@ -64,6 +64,7 @@ class BoardPlan:
     anchors: tuple[Anchor, ...]
     proximity: tuple[Proximity, ...]
     nets: tuple[NetRule, ...]
+    channel_arrays: tuple[tuple[str, int], ...] = ()
 
     def validate_board(self, pcb: ParsedPcb) -> None:
         copper = set(pcb.layers) & {1, 2, *range(15, 45)}
@@ -167,7 +168,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         json.loads(path.read_text(encoding="utf-8-sig")),
         {"schema", "stackup", "fabrication"},
         "board plan",
-        optional={"anchors", "proximity", "nets"},
+        optional={"anchors", "proximity", "nets", "channel_arrays"},
     )
     if data["schema"] != "agent-eda-flow/board-plan/v1":
         raise ValueError("Unsupported board plan schema; expected agent-eda-flow/board-plan/v1")
@@ -201,6 +202,36 @@ def load_board_plan(path: Path) -> BoardPlan:
                 angle,
             )
         )
+
+    arrays = []
+    for value in _items(data.get("channel_arrays", []), "channel_arrays"):
+        array = _fields(value, {"name", "origin", "pitch", "template", "channels"}, "channel_array")
+        name = _text(array["name"], "channel_array.name")
+        ox, oy = (_number(number, f"{name}.origin", positive=False) for number in _items(array["origin"], f"{name}.origin"))
+        dx, dy = (_number(number, f"{name}.pitch", positive=False) for number in _items(array["pitch"], f"{name}.pitch"))
+        if not (dx or dy):
+            raise ValueError(f"{name}: repeated channels require a nonzero pitch")
+        template = []
+        for row in _items(array["template"], f"{name}.template"):
+            slot = _fields(row, {"dx", "dy", "angle"}, "channel role")
+            local_x, local_y, angle = (
+                _number(slot[key], f"{name}.template.{key}", positive=False)
+                for key in ("dx", "dy", "angle")
+            )
+            if angle not in {0, 90, 180, 270}:
+                raise ValueError(f"{name}: channel role angle must be 0, 90, 180 or 270")
+            template.append((local_x, local_y, angle))
+        channels = _items(array["channels"], f"{name}.channels")
+        if not template or len(channels) < 2:
+            raise ValueError(f"{name}: at least two channels and one role are required")
+        for index, refs in enumerate(channels):
+            refs = _items(refs, f"{name}.channels[{index}]")
+            if len(refs) != len(template):
+                raise ValueError(f"{name}: channel {index} must bind every template role")
+            for ref, (local_x, local_y, angle) in zip(refs, template, strict=True):
+                anchors.append(Anchor(_text(ref, f"{name}.ref"), ox + index * dx + local_x,
+                                      oy + index * dy + local_y, angle))
+        arrays.append((name, len(channels)))
 
     proximity = []
     for value in _items(data.get("proximity", []), "proximity"):
@@ -245,7 +276,9 @@ def load_board_plan(path: Path) -> BoardPlan:
     ]:
         if len(set(keys)) != len(keys):
             raise ValueError(f"{name} contains duplicate entries")
-    return BoardPlan(stackup, fabrication, tuple(anchors), tuple(proximity), tuple(nets))
+    if len({name for name, _ in arrays}) != len(arrays):
+        raise ValueError("channel_arrays contains duplicate names")
+    return BoardPlan(stackup, fabrication, tuple(anchors), tuple(proximity), tuple(nets), tuple(arrays))
 
 
 def split_pad(ref: str) -> tuple[str, str]:

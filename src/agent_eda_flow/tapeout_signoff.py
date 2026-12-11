@@ -139,7 +139,10 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
                 pt_net[ra] = pt_net[rb]
 
     components_sch: dict[str, Any] = {}
+    unit_key_by_id: dict[str, tuple[str, str, str]] = {}
     pending_pins: list[tuple[str, str, tuple[str, int, int]]] = []
+    net_labels: list[tuple[tuple[str, int, int], str]] = []
+    native_labels: list[tuple[tuple[str, int, int], str]] = []
 
     for sdoc in sch_pages:
         suid = sdoc.uuid
@@ -159,7 +162,7 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
                 v = "" if body.get("value") is None else str(body.get("value"))
                 if pid and k:
                     c_attrs.setdefault(pid, {})[k] = v
-                    if k == "NET" and v:
+                    if k in {"NET", "AgentEDA Net"} and v:
                         wire_nets[pid] = v
 
         for lb in lines:
@@ -169,6 +172,9 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
             lg = str(lb.get("lineGroup") or "")
             if lg in wire_nets:
                 pt_net[find(p1)] = wire_nets[lg]
+                net_labels.append((p1, wire_nets[lg]))
+                if c_attrs.get(lg, {}).get("NET"):
+                    native_labels.append((p1, wire_nets[lg]))
 
         for cid, cbody in comps.items():
             ca = c_attrs.get(cid, {})
@@ -184,6 +190,8 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
                 pt = (suid, round(cx * 10), round(cy * 10))
                 find(pt)
                 pt_net[find(pt)] = gnn
+                net_labels.append((pt, gnn))
+                native_labels.append((pt, gnn))
                 continue
 
             des = ca.get("Designator", "").strip()
@@ -225,6 +233,8 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
                 },
                 "pinInfoMap": pin_info_map,
             }
+            if dev_uuid and sym_uuid:
+                unit_key_by_id[cid] = (des, dev_uuid, sym_uuid)
 
         # T-junction colinearity union: connect any pin / netflag / endpoint touching a wire interior
         page_pts = [pt for pt in list(parent) if pt[0] == suid]
@@ -254,6 +264,7 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
         root_names[find(root_k)] = nname
 
     root_pin_counts: dict[tuple[str, int, int], int] = {}
+    islands_by_name: dict[str, set[tuple[str, int, int]]] = {}
     for _cid, _pnum, pt in pending_pins:
         r = find(pt)
         root_pin_counts[r] = root_pin_counts.get(r, 0) + 1
@@ -266,6 +277,9 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
             auto_idx += 1
             root_names[r] = nname
         components_sch[cid]["pinInfoMap"][pnum]["net"] = nname
+        components_sch[cid]["pinInfoMap"][pnum]["wire_island"] = r
+        if nname:
+            islands_by_name.setdefault(nname.upper(), set()).add(r)
 
     # Only trust pure schematic extraction if at least one multi-pin net was wired on SCH_PAGE
     has_real_nets = any(
@@ -273,7 +287,30 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
         for comp in components_sch.values()
         for pinfo in (comp.get("pinInfoMap") or {}).values()
     )
-    return {"components": components_sch} if has_real_nets else None
+    labels_by_root: dict[tuple[str, int, int], set[str]] = {}
+    for point, label in net_labels:
+        labels_by_root.setdefault(find(point), set()).add(label.upper())
+    conflicts = [
+        {"page": root[0], "nets": sorted(labels)}
+        for root, labels in labels_by_root.items() if len(labels) > 1
+    ]
+    native_islands = {(name.upper(), find(point)) for point, name in native_labels}
+    native_opens = [
+        {"net": name, "pages": sorted({root[0] for root in roots if (name, root) not in native_islands})}
+        for name, roots in sorted(islands_by_name.items())
+        if len(roots) > 1 and any((name, root) not in native_islands for root in roots)
+    ]
+    physical_units: dict[tuple[str, str, str], str] = {}
+    for cid, key in unit_key_by_id.items():
+        first = physical_units.setdefault(key, cid)
+        if first == cid:
+            continue
+        physical = components_sch[first]["pinInfoMap"]
+        unit = components_sch[cid]["pinInfoMap"]
+        if unit and not physical.keys() & unit.keys():
+            physical.update(unit)
+            del components_sch[cid]
+    return {"components": components_sch, "net_conflicts": conflicts, "native_net_opens": native_opens} if has_real_nets else None
 
 
 def _load_variant_dnp_set(project_path: Path, variant_name: str | None = None) -> set[str]:
@@ -1388,6 +1425,20 @@ def run_tapeout_signoff_file(
 
     proj_p = Path(project_path)
     provenance = check_artifact_freshness(proj_p)
+
+    from .quality_gate import audit_project_quality
+
+    design_quality = audit_project_quality(proj_p)
+    if design_quality is not None and not design_quality["ok"]:
+        return {
+            "ok": False, "passed": False, "verdict": "FAIL", "exit_code": 1, "stage": "design-quality",
+            "design_quality": design_quality, "summary": {"design_quality_passed": False},
+            "findings": [
+                {"rule": f"DESIGN_QUALITY_{f['code']}", "severity": "blocker",
+                 "ref": f.get("ref", ""), "message": f["message"]}
+                for f in design_quality["findings"]
+            ],
+        }
 
     docs_r1 = load_project_docs(proj_p)
     pcb_r1 = parse_pcb_from_docs(docs_r1)

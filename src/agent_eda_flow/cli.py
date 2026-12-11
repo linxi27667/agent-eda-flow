@@ -149,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--json", action="store_true")
 
     p_rt = sub.add_parser("pcb-route", help="Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
+    p_rt.add_argument("--rescue-seconds", type=float, default=None, help="Optional fine-grid rescue budget; preserve and report the partial result on exhaustion")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
     p_rt.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
@@ -391,6 +392,11 @@ def main(argv: list[str] | None = None) -> int:
     p_wf.add_argument("--fab-dir", default=None, help="Optional Gerber/BOM/CPL manufacturing directory")
     p_wf.add_argument("--json", action="store_true")
 
+    p_quality = sub.add_parser("quality-check", help="Verify datasheet evidence, actual schematic/PCB endpoints and assembly silk")
+    p_quality.add_argument("--path", help="Reload an existing .eprj3 candidate in place, read-only")
+    p_quality.add_argument("--design", help="Structured design JSON for read-only pre-build review")
+    p_quality.add_argument("--capture-footprint", metavar="REF", help="Capture one complete footprint from --path for an offline build")
+
     # --- v1.1.0 Agent-Native LCSC SYS_LIB Introspection, Structured Schematic Build/Patch & PinMux/Client Verification ---
     p_pts = sub.add_parser("parts", help="Search curated JLCPCB Basic-first & EasyEDA Pro SYS_LIB standard hardware components")
     p_pts.add_argument("--query", default="", help="Keyword, value, MPN, or LCSC C-code substring")
@@ -558,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             board_plan=bp,
         )
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if pl_res.get("ok") else 1
 
     if args.cmd == "pcb-route":
         op = Path(args.out) if args.out else None
@@ -570,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
             engine=args.engine,
             grid_mil=args.grid,
             with_fanout_and_pour=(not args.no_pour),
+            rescue_seconds=args.rescue_seconds,
             freerouting_jar=fjar,
             stackup_code=args.stackup,
             board_plan=bp,
@@ -931,7 +938,32 @@ def main(argv: list[str] | None = None) -> int:
             fab_dir=Path(args.fab_dir) if args.fab_dir else None,
         )
         print(json.dumps(wf_res, ensure_ascii=False, indent=2))
-        return 0
+        return 1 if (wf_res.get("design_quality") or {}).get("ok") is False else 0
+
+    if args.cmd == "quality-check":
+        from .quality_gate import audit_design_quality, audit_project_quality, capture_footprint
+        from .sch_builder import _normalize_spec_to_flat_parts_and_blocks
+
+        if bool(args.path) == bool(args.design):
+            p_quality.error("quality-check requires exactly one of --path or --design")
+        if args.capture_footprint:
+            if not args.path:
+                p_quality.error("--capture-footprint requires --path")
+            try:
+                footprint = capture_footprint(Path(args.path), args.capture_footprint)
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                return 1
+            print(json.dumps(footprint, ensure_ascii=False, indent=2))
+            return 0
+        if args.path:
+            quality = audit_project_quality(Path(args.path), require=True)
+        else:
+            qspec = json.loads(Path(args.design).read_text(encoding="utf-8-sig"))
+            _, qspec["blocks"], qspec["parts"] = _normalize_spec_to_flat_parts_and_blocks(qspec)
+            quality = audit_design_quality(qspec)
+        print(json.dumps(quality, ensure_ascii=False, indent=2))
+        return 0 if quality and quality["ok"] else 1
 
     if args.cmd == "parts":
         if args.resolve:

@@ -24,6 +24,10 @@
 
 ---
 
+### Datasheet profile & Carbon A3 one-shot schematic preset (`v2.2.0`)
+
+Use [the quality contract](docs/DESIGN_QUALITY.md) as the single runtime entry for new designs. Run `roadmap` to check the actually loaded source and target board. Declare `"preset": "carbon-a3"` + `"block_instances"` (prefer verified reusable blocks in `src/agent_eda_flow/data/industrial_blocks.json` — the engine automatically renders `TPS54360` Buck, 24V Surge, LDO, `INA226`, Opto-DI, High-Side PMOS DO, Relay, `THVD1410` RS-485, and Isolated CAN-FD with textbook datasheet topologies, short internal net prefixes, crisp `SOLID` `#000000` Bento frames, bold `#AA00AA` magenta headers, merged multi-channel frames like `CH1–CH4`, outward-facing Net Ports, and right-side `#D60000` PCB redline cards — **ZERO manual `schematic_positions` required!**). Keep sheet names concise (`<= 10` Chinese characters, e.g., `06_高边DO与继电器`) so they never wrap inside the A3 title block, and keep `quality.profile: datasheet-v1`. Always preserve existing projects in place.
+
 ## 2. Progress-First 3-Way Entry & Canonical 6-Phase Hardware Path Map (`v2.0.0` · 50 CLI / 53 MCP)
 
 Always check project progress FIRST (`uv run agent-eda workflow-check --path <PROJ>` or `eda_get_roadmap(project_path=...)`) so existing schematics or partially completed PCBs skip redundant work instead of rebuilding from zero.

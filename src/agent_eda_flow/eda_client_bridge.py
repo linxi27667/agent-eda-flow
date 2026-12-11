@@ -623,7 +623,9 @@ def run_client_verification(
     }
 
     if run_sch_drc:
-        drc_res = run_eprj3_script("eda", ["sch-drc", "--dir", str(pdir)])
+        pages = sum(1 for _ in (pdir / "sch").rglob("*.esch2"))
+        timeout = str(max(180_000, 8000 * pages + 30_000))
+        drc_res = run_eprj3_script("eda", ["sch-drc", "--dir", str(pdir), "--timeout", timeout])
         drc_data = drc_res.get("data") if isinstance(drc_res.get("data"), dict) else {}
         drc_val = drc_data.get("value") if isinstance(drc_data.get("value"), dict) else {}
         sch_passed = bool(drc_data.get("ok") and drc_val.get("passed", False))
@@ -643,6 +645,16 @@ def run_client_verification(
         nl_res = run_eprj3_script("eda", ["netlist", "--dir", str(pdir), "--out", str(export_netlist_path.resolve())])
         nl_data = nl_res.get("data") if isinstance(nl_res.get("data"), dict) else {}
         out["netlist"] = nl_data.get("value") if nl_data.get("ok") else {"error": nl_data.get("error") or nl_res.get("stderr")}
+        if not nl_data.get("ok"):
+            out["ok"] = False
+        elif screenshot_doc == "sch" and (spec_file := pdir / "agent_sch_spec.json").is_file():
+            from .quality_gate import compare_native_schematic_netlist
+
+            spec = json.loads(spec_file.read_text(encoding="utf-8-sig"))
+            native = json.loads(export_netlist_path.read_text(encoding="utf-8-sig"))
+            compared = compare_native_schematic_netlist(spec, native)
+            out["netlist_comparison"] = compared
+            out["ok"] = out["ok"] and compared["passed"]
 
     if export_fab_dir is not None:
         fab_res = export_client_fab_package(pdir, export_fab_dir, rebuild_pours=False)
@@ -1081,6 +1093,11 @@ def client_project_ops(
     if project_path is None:
         return {"ok": False, "error": "--path <eprj3_dir> is required for publish."}
     pdir = project_path.resolve()
+    from .quality_gate import audit_project_quality
+
+    design_quality = audit_project_quality(pdir)
+    if design_quality is not None and not design_quality["ok"]:
+        return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
     idx_file = _resolve_eprj3_index(pdir)
     if not idx_file.exists():
         return {"ok": False, "error": f"Project index not found: {idx_file}"}

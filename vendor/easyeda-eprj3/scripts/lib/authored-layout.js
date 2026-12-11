@@ -96,8 +96,15 @@ function schematic(design, lib) {
     const key = `sch.wires[${i}]`;
     object(wire, key);
     if (wire.label !== undefined && typeof wire.label !== 'boolean') fail(`${key}.label must be boolean`);
+    const segs = wire.segments === undefined
+      ? segments(wire.points, key, true)
+      : list(wire.segments, `${key}.segments`).flatMap((pair, j) => {
+        if (!Array.isArray(pair) || pair.length !== 2) fail(`${key}.segments[${j}] needs exactly two endpoints`);
+        return segments(pair, `${key}.segments[${j}]`, true);
+      });
+    if (!segs.length) fail(`${key} needs at least one wire segment`);
     return { net: netName(wire.net, key, nets), sheet: sheetNumber(wire.sheet, key, design),
-      label: wire.label !== false, segs: segments(wire.points, key, true) };
+      label: wire.label !== false, segs };
   });
   function terminals(value, group, stock, defaultKind) {
     return list(value ?? [], `sch.${group}`).map((terminal, i) => {
@@ -108,7 +115,12 @@ function schematic(design, lib) {
       const sheet = sheetNumber(terminal.sheet, key, design);
       const kind = terminal.kind ?? defaultKind;
       if (!stock.includes(kind)) fail(`${key}.kind must be ${stock.join(' or ')}`);
-      return { x, y, net, sheet, kind, style: kind, rot: 0 };
+      const direction = terminal.direction === undefined ? null : tuple(terminal.direction, 2, `${key}.direction`);
+      if (direction && (!direction.every((v) => [-1, 0, 1].includes(v)) || Math.abs(direction[0]) + Math.abs(direction[1]) !== 1)) {
+        fail(`${key}.direction must be a cardinal unit vector`);
+      }
+      return { x, y, net, sheet, kind, style: kind, rot: 0,
+        ...(direction ? { dir: { x: direction[0], y: direction[1] } } : {}) };
     });
   }
   const flags = terminals(cfg.flags, 'flags', ['up', 'down'], 'up');

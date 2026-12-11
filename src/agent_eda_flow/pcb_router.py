@@ -21,6 +21,7 @@ import math
 import re
 import tempfile
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from .board_plan import BoardPlan
@@ -313,6 +314,8 @@ def _rescue_unrouted_fine_grid(
     clearance_mil: float = 10.0,
     fabrication: Any = None,
     plan_layers: dict[str, set[int]] | None = None,
+    plan_widths: dict[str, float] | None = None,
+    deadline: float = math.inf,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
     """Multi-round accumulated priority-bump pre-rasterized `7.5 mil` 2-layer A* rescue pass (zero shorts)."""
     if not unrouted_edges:
@@ -333,10 +336,12 @@ def _rescue_unrouted_fine_grid(
             clearance_mil=clearance_mil,
             fabrication=fabrication,
             plan_layers=plan_layers,
+            plan_widths=plan_widths,
+            deadline=deadline,
         )
         if best is None or len(su) < best[0]:
             best = (len(su), nt, nv, su)
-        if not su:
+        if not su or monotonic() >= deadline:
             break
         new_sigs = [(item["net"], tuple(item["from"]), tuple(item["to"])) for item in su]
         for sig in new_sigs:
@@ -371,6 +376,8 @@ def _rescue_unrouted_fine_grid_once(
     clearance_mil: float = 10.0,
     fabrication: Any = None,
     plan_layers: dict[str, set[int]] | None = None,
+    plan_widths: dict[str, float] | None = None,
+    deadline: float = math.inf,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
     """Single-pass pre-rasterized `7.5 mil` 2-layer A* rescue (`O(1)` grid lookup, zero shorts)."""
     if not unrouted_edges:
@@ -638,6 +645,10 @@ def _rescue_unrouted_fine_grid_once(
     still_unrouted: list[dict[str, Any]] = []
 
     for net, pa, pb, base_w in unrouted_edges:
+        if monotonic() >= deadline:
+            still_unrouted.append({"net": net, "reason": "fine_grid_budget_exhausted",
+                                   "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
+            continue
         is_hv = is_hv_net_name(net)
         if is_hv:
             rw_candidates = (min(base_w, 30.0), 18.0)
@@ -649,7 +660,12 @@ def _rescue_unrouted_fine_grid_once(
         else:
             rw_candidates = (max(base_w, 10.0), 8.5)
         if fabrication is not None:
-            rw_candidates = tuple(dict.fromkeys(max(rw, fabrication.min_track_mil) for rw in rw_candidates))
+            plan_minimum = (plan_widths or {}).get(net, 0.0)
+            if is_hv or RF_NET_RE.search(net):
+                plan_minimum = max(plan_minimum, base_w)
+            rw_candidates = tuple(dict.fromkeys(
+                max(rw, fabrication.min_track_mil, plan_minimum) for rw in rw_candidates
+            ))
         allowed_lids: set[int] | None = None
         if plan_layers and net in plan_layers:
             cand_lids = {lay_idx + 1 for lay_idx in plan_layers[net]} & {1, 2}
@@ -658,13 +674,19 @@ def _rescue_unrouted_fine_grid_once(
         s_lids = (1, 2) if pa.layer_id == 12 else ((2,) if pa.layer_id == 2 else (1,))
         g_lids = (1, 2) if pb.layer_id == 12 else ((2,) if pb.layer_id == 2 else (1,))
         if allowed_lids is not None:
-            s_lids = tuple(lid for lid in s_lids if lid in allowed_lids) or s_lids
-            g_lids = tuple(lid for lid in g_lids if lid in allowed_lids) or g_lids
+            s_lids = tuple(lid for lid in s_lids if lid in allowed_lids)
+            g_lids = tuple(lid for lid in g_lids if lid in allowed_lids)
+            if not s_lids or not g_lids:
+                still_unrouted.append({"net": net, "reason": "pad_no_allowed_layer",
+                                       "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
+                continue
 
         solved_path: list[tuple[int, float, float]] | None = None
         chosen_rw = rw_candidates[0]
 
         for rw in rw_candidates:
+            if monotonic() >= deadline:
+                break
             chosen_rw = rw
             extra_rad = max(0, int(math.ceil((rw / 2.0 - half_rw_nom) / fg)))
 
@@ -826,6 +848,8 @@ def _rescue_unrouted_fine_grid_once(
                 _hv_blk = hard_via_blk
                 _inf = float("inf")
                 while pq_r and exp < max_exp:
+                    if exp % 256 == 0 and monotonic() >= deadline:
+                        break
                     _f, gc, cur = _pop(pq_r)
                     if cur in goal_nodes:
                         found_nd = cur
@@ -903,7 +927,7 @@ def _rescue_unrouted_fine_grid_once(
                 break
 
         if solved_path is None:
-            still_unrouted.append({"net": net, "reason": "fine_grid_blocked", "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
+            still_unrouted.append({"net": net, "reason": ("fine_grid_budget_exhausted" if monotonic() >= deadline else "fine_grid_blocked"), "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
             continue
 
         runs_r: list[tuple[int, list[tuple[float, float]]]] = []
@@ -1138,6 +1162,7 @@ def route_pcb_builtin(
     *,
     grid_mil: float = 15.0,
     max_passes: int = 8,
+    rescue_seconds: float | None = None,
     skip_plane_nets_on_4layer: bool = True,
     stackup_code: str = "JLC04161H-7628",
     board_plan: BoardPlan | None = None,
@@ -1145,6 +1170,8 @@ def route_pcb_builtin(
     pre_vias: list[ViaSpec] | None = None,
 ) -> dict[str, Any]:
     """Frontier Multi-Resolution Fine-Pitch Escape + Negotiated-Congestion `45°` Steiner Router (`v1.2.0`)."""
+    if rescue_seconds is not None and (not math.isfinite(rescue_seconds) or rescue_seconds < 0):
+        raise ValueError("rescue_seconds must be a nonnegative finite time budget")
     copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2, 15, 16}) or [1, 2]
     is_4layer = len(copper_layers) >= 4
     profile = build_stackup_design_profile("JLC-2L-1.6MM" if not is_4layer and stackup_code == "JLC04161H-7628" else stackup_code)
@@ -1203,10 +1230,13 @@ def route_pcb_builtin(
             p_layers = (0, 1) if p.layer_id == 12 else ((0,) if p.layer_id == 1 else ((1,) if p.layer_id == 2 else (0,)))
             gap_sib = pad_gaps.get(id(p), 999.0)
             is_fine_pad = has_fine_pitch and gap_sib < 24.0
-            if fabrication is not None or not is_fine_pad:
+            if not is_fine_pad:
                 clr = max(11.5, clearance + 1.5)
             else:
-                clr = min(11.5, max(2.2, gap_sib * 0.38))
+                # This is a discrete seed mask. Final tracks and vias still use
+                # geometric distances against the full fabrication clearances.
+                clr = max(fabrication.copper_clearance_mil if fabrication else 2.2,
+                          min(11.5, gap_sib * 0.38))
             px1, py1 = p.x - p.width / 2.0, p.y - p.height / 2.0
             px2, py2 = p.x + p.width / 2.0, p.y + p.height / 2.0
             ix_min, iy_min = to_grid(px1 - clr, py1 - clr)
@@ -1215,7 +1245,7 @@ def route_pcb_builtin(
             for ix in range(ix_min, ix_max + 1):
                 for iy in range(iy_min, iy_max + 1):
                     wx_c, wy_c = to_world(ix, iy)
-                    if fabrication is None and has_fine_pitch and _point_to_rect_dist(wx_c, wy_c, px1, py1, px2, py2) > clr + 0.5:
+                    if has_fine_pitch and _point_to_rect_dist(wx_c, wy_c, px1, py1, px2, py2) > clr + 0.5:
                         continue
                     via_blocked.add((ix, iy))
                     for li in p_layers:
@@ -1439,7 +1469,8 @@ def route_pcb_builtin(
     pad_escapes: dict[int, tuple[list[tuple[float, float]], float, tuple[int, int, int]]] = {}
     escape_tracks_by_layer: dict[int, list[tuple[str, float, list[tuple[float, float]]]]] = {1: [], 2: []}
     used_escape_anchors: set[tuple[int, int, int]] = set()
-    if fabrication is None and connections:
+    if has_fine_pitch and connections:
+        escape_clearance = max(6.2, clearance + 0.15) if fabrication else 6.2
         active_pad_ids = {id(pa) for _pr, _n, _ei, pa, _pb in connections} | {id(pb) for _pr, _n, _ei, _pa, pb in connections}
 
         def _esc_poly_clear(pts_e: list[tuple[float, float]], lid_e: int, w_e: float, net_e: str, self_pad: PcbPad) -> bool:
@@ -1459,21 +1490,21 @@ def route_pcb_builtin(
                 for op in all_pads:
                     if op is self_pad or op.net == net_e or op.layer_id not in {lid_e, 12}:
                         continue
-                    if max(ax, bx) + hw_e + 10.0 < op.x - op.width / 2.0 or min(ax, bx) - hw_e - 10.0 > op.x + op.width / 2.0:
+                    if max(ax, bx) + hw_e + escape_clearance < op.x - op.width / 2.0 or min(ax, bx) - hw_e - escape_clearance > op.x + op.width / 2.0:
                         continue
-                    if max(ay, by) + hw_e + 10.0 < op.y - op.height / 2.0 or min(ay, by) - hw_e - 10.0 > op.y + op.height / 2.0:
+                    if max(ay, by) + hw_e + escape_clearance < op.y - op.height / 2.0 or min(ay, by) - hw_e - escape_clearance > op.y + op.height / 2.0:
                         continue
                     if _seg_to_rect_dist(
                         ax, ay, bx, by,
                         op.x - op.width / 2.0, op.y - op.height / 2.0,
                         op.x + op.width / 2.0, op.y + op.height / 2.0,
-                    ) < hw_e + 6.2:
+                    ) < hw_e + escape_clearance:
                         return False
                 for onet_e, ow_e, opts_e in escape_tracks_by_layer[lid_e]:
                     if onet_e == net_e:
                         continue
                     for (ox1, oy1), (ox2, oy2) in zip(opts_e, opts_e[1:], strict=False):
-                        if _seg_to_seg_dist(ax, ay, bx, by, ox1, oy1, ox2, oy2) < hw_e + ow_e / 2.0 + 6.2:
+                        if _seg_to_seg_dist(ax, ay, bx, by, ox1, oy1, ox2, oy2) < hw_e + ow_e / 2.0 + escape_clearance:
                             return False
             return True
 
@@ -1518,7 +1549,7 @@ def route_pcb_builtin(
                 spads.sort(key=lambda pp: pp.x * etx + pp.y * ety)
                 t_vals = [pp.x * etx + pp.y * ety for pp in spads]
                 min_gap_side = min(pad_gaps.get(id(pp), 20.0) for pp in spads)
-                esc_w = 6.0 if min_gap_side <= 12.0 else 7.0
+                natural_escape_width = 6.0 if min_gap_side <= 12.0 else 7.0
                 s_spread = max(grid_mil * 1.85, 28.0)
                 t_out = _isotonic_spread(t_vals, s_spread)
 
@@ -1529,6 +1560,10 @@ def route_pcb_builtin(
                 ) + 14.0
 
                 for pp, tk, tk_out in zip(spads, t_vals, t_out, strict=False):
+                    if li_s not in plan_layers.get(pp.net, {0, 1}):
+                        continue
+                    esc_w = max(natural_escape_width, fabrication.min_track_mil,
+                                plan_widths.get(pp.net, 0.0)) if fabrication else natural_escape_width
                     dt = tk_out - tk
                     for extra_u in (18.0, 34.0, 52.0, 8.0):
                         u_end = u_tip + abs(dt) + extra_u
@@ -1728,8 +1763,8 @@ def route_pcb_builtin(
 
         return None
 
-    corridor_cells = max(24, int(round(450.0 / grid_mil))) if (nx * ny >= 18_000 and fabrication is None) else None
-    if has_fine_pitch and fabrication is None:
+    corridor_cells = max(24, int(round(450.0 / grid_mil))) if nx * ny >= 18_000 else None
+    if has_fine_pitch:
         eff_passes = min(max_passes, 4)
     elif len(connections) >= 120:
         eff_passes = min(max_passes, 6)
@@ -2057,6 +2092,8 @@ def route_pcb_builtin(
             clearance_mil=clearance,
             fabrication=fabrication,
             plan_layers=plan_layers,
+            plan_widths=plan_widths,
+            deadline=monotonic() + rescue_seconds if rescue_seconds is not None else math.inf,
         )
         tracks_out.extend(r_tracks)
         vias_out.extend(r_vias)
@@ -2084,6 +2121,8 @@ def route_pcb_builtin(
         "connections_routed": conn_routed,
         "routing_completion_pct": round(100.0 * conn_routed / max(1, conn_total), 2),
         "fine_pitch_escapes_used": len(emitted_pad_escapes),
+        "fine_pitch_escape_candidates": len(pad_escapes),
+        "routing_corridor_cells": corridor_cells,
         "fine_grid_rescued": fine_rescued_count,
         "unrouted": unrouted,
         "tracks": tracks_out,
@@ -2537,6 +2576,48 @@ def synthesize_post_route_fanout_and_pours(
     }
 
 
+def _centered_launch_conflicts(pcb: ParsedPcb, board_plan: BoardPlan) -> list[dict[str, Any]]:
+    """Detect explicit widths the builtin center-of-pad launch physically cannot achieve."""
+    widths = {rule.name: rule.min_width_mil for rule in board_plan.nets}
+    clearance = board_plan.fabrication.copper_clearance_mil
+    conflicts = []
+    for component in pcb.components.values():
+        for pad in component.pads:
+            minimum = widths.get(pad.net, 0.0)
+            if not minimum:
+                continue
+            obstacles = (
+                (_point_to_rect_dist(
+                    pad.x, pad.y, peer.x - peer.width / 2, peer.y - peer.height / 2,
+                    peer.x + peer.width / 2, peer.y + peer.height / 2,
+                ), peer.num)
+                for peer in component.pads if peer is not pad and peer.net != pad.net
+                and (pad.layer_id == peer.layer_id or 12 in {pad.layer_id, peer.layer_id})
+            )
+            distance, peer_pin = min(obstacles, default=(math.inf, ""))
+            available = max(0.0, 2 * (distance - clearance))
+            if available + 0.001 < minimum:
+                conflicts.append({
+                    "ref": component.designator, "pin": pad.num, "adjacent_pin": peer_pin,
+                    "net": pad.net, "required_width_mil": minimum,
+                    "centered_launch_max_width_mil": round(available, 3),
+                })
+    return conflicts
+
+
+def _routing_plan_report(pcb: ParsedPcb, plan: BoardPlan | None) -> dict[str, Any]:
+    if plan is None:
+        return {"passed": True}
+    from .board_plan import verify_board_plan
+
+    report = verify_board_plan(pcb, plan)
+    return {
+        "passed": report["passed"],
+        "checks_count": len(report["checks"]),
+        "violations": [check for check in report["checks"] if not check["passed"]],
+    }
+
+
 def run_pcb_route_file(
     project_path: Path,
     *,
@@ -2546,12 +2627,23 @@ def run_pcb_route_file(
     with_fanout_and_pour: bool = True,
     freerouting_jar: Path | None = None,
     stackup_code: str = "JLC04161H-7628",
+    rescue_seconds: float | None = None,
     board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     """High-level PCB routing orchestrator (`builtin` 45° Escape+PathFinder+5mil Rescue, `freerouting`, `client`, or 3-tier `hybrid`)."""
+    from .quality_gate import audit_project_quality
+
+    design_quality = audit_project_quality(project_path)
+    if design_quality is not None and not design_quality["ok"]:
+        return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+    if design_quality is not None and board_plan is None:
+        return {"ok": False, "stage": "board-plan", "error": "Datasheet-profile routing requires a BoardPlan"}
+
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
     is_4layer = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
+    if board_plan is not None:
+        stackup_code = board_plan.stackup
 
     if engine == "client":
         raise ValueError(
@@ -2577,7 +2669,7 @@ def run_pcb_route_file(
                 board_plan=board_plan,
             )
             if fr_try.get("ok"):
-                if with_fanout_and_pour:
+                if with_fanout_and_pour and board_plan is None:
                     tgt = Path(fr_try.get("written_path") or (out_path or project_path))
                     run_pcb_pour_file(tgt)
                 return {**fr_try, "engine": "hybrid_freerouting_plus_4layer_fanout"}
@@ -2587,7 +2679,10 @@ def run_pcb_route_file(
         with tempfile.TemporaryDirectory(prefix="agent_eda_freerouting_") as tmp_dir:
             tmp_dsn = Path(tmp_dir) / f"{pcb.title}_route.dsn"
             tmp_ses = Path(tmp_dir) / f"{pcb.title}_route.ses"
-            export_pcb_to_dsn(pcb, tmp_dsn, skip_plane_nets_on_4layer=is_4layer)
+            export_pcb_to_dsn(
+                pcb, tmp_dsn, skip_plane_nets_on_4layer=is_4layer and board_plan is None,
+                board_plan=board_plan,
+            )
             fr_res = run_freerouting_headless(
                 tmp_dsn,
                 tmp_ses,
@@ -2617,14 +2712,23 @@ def run_pcb_route_file(
             record_build_provenance(written_fr, stage="pcb-route", extra=fab_extra)
             post_pcb = parse_pcb_from_docs(load_project_docs(written_fr), pcb_title=pcb.title)
             unr_check = compute_unrouted_nets(post_pcb)
+            plan_check = _routing_plan_report(post_pcb, board_plan)
             return {
-                "ok": unr_check["unrouted_net_count"] == 0,
+                **imp,
+                "ok": unr_check["unrouted_net_count"] == 0 and plan_check["passed"],
+                "board_plan_check": plan_check if board_plan else None,
                 "engine": "freerouting",
                 "unrouted_net_count": unr_check["unrouted_net_count"],
                 "unrouted_nets": unr_check["unrouted_nets"],
                 "zero_track_nets": unr_check["zero_track_nets"],
-                **imp,
             }
+
+    if board_plan is not None and (launch_conflicts := _centered_launch_conflicts(pcb, board_plan)):
+        return {
+            "ok": False, "stage": "pad-escape-feasibility", "engine": "builtin",
+            "launch_conflicts": launch_conflicts,
+            "error": "Explicit track minima cannot leave these centered pads at the plan clearance. Review the placement and a separately qualified local fanout before retrying.",
+        }
 
     # v1.2.0 Industrial 4-Layer Order: Fan out plane power/GND pads FIRST on empty copper (100% connection,
     # LQFP inward-belly fanout keeps outer perimeter open), then route signals cleanly around those fanouts!
@@ -2676,6 +2780,7 @@ def run_pcb_route_file(
         skip_plane_nets_on_4layer=do_pre_plane_fanout,
         stackup_code=stackup_code,
         board_plan=board_plan,
+        rescue_seconds=rescue_seconds,
         pre_tracks=pre_fanout_tracks,
         pre_vias=pre_fanout_vias,
     )
@@ -2758,8 +2863,10 @@ def run_pcb_route_file(
     unr_check = compute_unrouted_nets(post_pcb)
 
     used_engine = r_res["engine"]
+    plan_check = _routing_plan_report(post_pcb, board_plan)
     out_payload: dict[str, Any] = {
-        "ok": bool(r_res["ok"]) and unr_check["unrouted_net_count"] == 0,
+        "ok": bool(r_res["ok"]) and unr_check["unrouted_net_count"] == 0 and plan_check["passed"],
+        "board_plan_check": plan_check if board_plan else None,
         "engine": used_engine,
         "stackup": r_res["stackup"],
         "written_path": str(written),
@@ -2769,6 +2876,8 @@ def run_pcb_route_file(
         "connections_routed": r_res["connections_routed"],
         "routing_completion_pct": r_res["routing_completion_pct"],
         "fine_pitch_escapes_used": r_res.get("fine_pitch_escapes_used", 0),
+        "fine_pitch_escape_candidates": r_res.get("fine_pitch_escape_candidates", 0),
+        "routing_corridor_cells": r_res.get("routing_corridor_cells"),
         "fine_grid_rescued": r_res.get("fine_grid_rescued", 0),
         "unrouted": r_res["unrouted"],
         "unrouted_net_count": unr_check["unrouted_net_count"],

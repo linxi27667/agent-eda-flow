@@ -40,11 +40,49 @@ def get_block(block_id: str, catalog_path: Path | None = None) -> dict[str, Any]
     raise KeyError(f"Industrial block not found: '{block_id}'")
 
 
+_SHORT_BLOCK_TAGS: dict[str, str] = {
+    "24v_surge_entry": "SRG",
+    "buck_24v_5v_tps54360": "BK",
+    "ldo_5v_3v3_cmos": "LDO",
+    "ldo_5v_3v3_1a_tlv1117lv": "LDO",
+    "ldo_5v_3v8_4g_mic29302": "L38",
+    "adc_24v_lm358_buffer": "ADC",
+    "di_24v_opto_el357n": "DI",
+    "do_24v_highside_pmos": "DO",
+    "relay_220vac_uln2003": "RLY",
+    "rs485_thvd1410": "485",
+    "can_sn65hvd230": "CAN",
+    "canfd_isolated_5mbps": "CAN",
+    "lan8720a_rmii_50m": "ETH",
+    "pn532_nfc_an144520": "NFC",
+    "eg800ak_cat1_gnss": "4G",
+    "usbc_5v_entry": "USB",
+    "stm32_core_minsys": "MCU",
+    "stm32h750vbt6_core_qspi": "H7",
+    "esp32s3_wroom_core": "ESP",
+    "esp32s3_wroom1u_ext_50ohm_sma": "ESP",
+    "fram_i2c_mb85rc": "FRM",
+    "nor_flash_spi_w25q128": "FLS",
+    "rs232_trs3232e": "232",
+    "ina226_highside_power": "INA",
+}
+
+
+def _short_internal_prefix(block_id: str, instance_idx: int) -> str:
+    slug = block_id.split(".")[-1].lower()
+    tag = _SHORT_BLOCK_TAGS.get(slug)
+    if not tag:
+        tag = "".join(ch for ch in slug.upper() if ch.isalnum())[:5] or "BLK"
+    return f"{tag}{instance_idx}_"
+
+
 def instantiate_block(
     block_id: str,
     instance_idx: int = 0,
     port_bindings: dict[str, str] | None = None,
     catalog_path: Path | None = None,
+    *,
+    include_reference_parts: bool = True,
 ) -> dict[str, Any]:
     blk = get_block(block_id, catalog_path)
     bindings = dict(blk.get("ports") or {})
@@ -55,10 +93,12 @@ def instantiate_block(
             bindings[k] = v
 
     resolved_ports = {k: v.format(idx=instance_idx) for k, v in bindings.items()}
-    internal_prefix = f"_{block_id.split('.')[-1].upper()}_{instance_idx}_"
+    internal_prefix = _short_internal_prefix(block_id, instance_idx)
 
     inst_parts: list[dict[str, Any]] = []
     for part in blk["bom"]:
+        if part.get("reference_only") and not include_reference_parts:
+            continue
         resolved_pins: dict[str, str] = {}
         for pin_no, net_expr in (part.get("pins") or {}).items():
             if not net_expr or net_expr == "NC":

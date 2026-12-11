@@ -400,6 +400,7 @@ function placeSchematicComponent(em, project, pl, lib, design) {
     symbolUuid: entry.symbolUuid,
     deviceUuid,
     deviceName: deviceTitle,
+    displayName: pl.part.displayValue ? pl.part.value : null,
     footprintUuid: fpEntry ? fpEntry.footprintUuid : null,
     // a multi-part unit stores the BASE designator (U34); the client appends
     // the unit suffix itself (U34.1 …), exactly like the reference project
@@ -629,28 +630,6 @@ function main() {
     return;
   }
   if (opts['dry-run'] && usesClient) die('client-library projects support --plan; real client import and verification require an actual build');
-  const dir = rehearsal ? fs.mkdtempSync(path.join(os.tmpdir(), 'eprj3-preview-')) : requestedDir;
-  if (rehearsal) process.on('exit', () => {
-    try { rmSafe(dir); } catch { /* best effort */ }
-  });
-  if (fs.existsSync(dir) && fs.readdirSync(dir).length) {
-    if (!opts.force) die(`${dir} is not empty — pass --force to rebuild it`);
-    safeClean(dir);
-  }
-  const project = E.Project.create(dir, design.name);
-  project.ensureBoard();
-  const pcbDoc = doPcb ? project.ensurePcbDocument(design.pcb, {
-    outline: E.rectPath(0, 0, design.board.width, design.board.height)
-  }) : null;
-  if (pcbLayout) {
-    const layers = E.readLines(pcbDoc.file).map((line) => {
-      const r = E.parseRecord(line);
-      if (r?.type !== 'LAYER' || !pcbLayout.copperLayers.has(r.body.layerId) || r.body.use) return line;
-      return E.formatRecord(r.head, { ...r.body, use: true, show: true });
-    });
-    E.writeLines(pcbDoc.file, layers);
-  }
-  log(`created ${design.name} at ${dir}`);
   // Library fidelity: a real multi-pin device drawn from an inline pin list is
   // NOT the official symbol (shape, pin order and names differ from the
   // library). Name every such part so the author pins the system-library
@@ -692,8 +671,8 @@ function main() {
     }
   }
 
-  // Emit the exact drawing coordinates; size the page decoration around them.
-  const sheetDocs = new Map();
+  // Check all paper sizes before creating or replacing any project files.
+  const sheetFrames = new Map();
   const usedSheetTitles = new Set();
   const sheetTitleBySheet = new Map();
   for (let s = 1; s <= design.sheets; s += 1) {
@@ -721,12 +700,19 @@ function main() {
     for (const t of [...routed.flags, ...routed.ports].filter((t) => t.sheet === s)) {
       x2 = Math.max(x2, t.x); y2 = Math.max(y2, t.y);
     }
-    const needW = Math.ceil(Math.max(0, x2) + 60);
-    const needH = Math.ceil(Math.max(0, y2) + 60 + (design.frame?.titleBlock === true ? 100 : 0));
+    const paper = design.frame?.paper;
+    const needW = Math.ceil(Math.max(0, x2) + (paper ? 35 : 60));
+    const needH = Math.ceil(Math.max(0, y2) + (paper ? 35 : 60 + (design.frame?.titleBlock === true ? 100 : 0)));
     const stds = [['A4', 1170, 825], ['A3', 1680, 1170], ['A2', 2360, 1656], ['A1', 3350, 2360], ['A0', 4740, 3350]];
     const a4 = stds[0];
     let fit;
-    if (needW <= a4[1] && needH <= a4[2]) {
+    if (paper) {
+      const allowed = paper === 'A4-A3' ? stds.slice(0, 2) : stds.filter(([name]) => name === paper);
+      fit = allowed.find(([, w, h]) => needW <= w && needH <= h);
+      if (!fit) {
+        throw new Error(`Schematic page ${s} (${sheetTitle}) needs ${needW} × ${needH}; ${paper} does not fit. Split the oversized functional block and keep critical wires inside their block.`);
+      }
+    } else if (needW <= a4[1] && needH <= a4[2]) {
       fit = a4;
     } else {
       // W/H are adjustable in the client: keep the frame at the content size
@@ -735,7 +721,10 @@ function main() {
       if (design.frame?.standardPaper === true && label) {
         fit = label;
       } else {
-        fit = [label ? label[0] : 'A0', Math.max(needW, 200), Math.max(needH, 150)];
+        const adaptive = design.frame?.adaptiveLandscape === true;
+        const height = Math.max(needH, adaptive ? Math.ceil(needW / 1.85) : 150);
+        const width = Math.max(needW, adaptive ? Math.ceil(height * 1.33) : 200);
+        fit = [label ? label[0] : 'A0', width, height];
       }
     }
     // The sheet is a real paper size: the client draws the page border from
@@ -744,11 +733,39 @@ function main() {
     const frame = {
       width: fit[1], height: fit[2],
       size: fit[0],
+      pageNo: s, pageCount: design.sheets,
       xRegions: Math.max(1, Math.round(fit[1] / 200)),
       yRegions: Math.max(1, Math.round(fit[2] / 200)),
       titleBlock: design.frame && design.frame.titleBlock === true ? 1 : 0
     };
-    sheetDocs.set(s, project.ensureSheetDocument(design.schematic, sheetTitle, frame));
+    sheetFrames.set(s, frame);
+  }
+
+  const dir = rehearsal ? fs.mkdtempSync(path.join(os.tmpdir(), 'eprj3-preview-')) : requestedDir;
+  if (rehearsal) process.on('exit', () => {
+    try { rmSafe(dir); } catch { /* best effort */ }
+  });
+  if (fs.existsSync(dir) && fs.readdirSync(dir).length) {
+    if (!opts.force) die(`${dir} is not empty — pass --force to rebuild it`);
+    safeClean(dir);
+  }
+  const project = E.Project.create(dir, design.name);
+  project.ensureBoard();
+  const pcbDoc = doPcb ? project.ensurePcbDocument(design.pcb, {
+    outline: E.rectPath(0, 0, design.board.width, design.board.height)
+  }) : null;
+  if (pcbLayout) {
+    const layers = E.readLines(pcbDoc.file).map((line) => {
+      const r = E.parseRecord(line);
+      if (r?.type !== 'LAYER' || !pcbLayout.copperLayers.has(r.body.layerId) || r.body.use) return line;
+      return E.formatRecord(r.head, { ...r.body, use: true, show: true });
+    });
+    E.writeLines(pcbDoc.file, layers);
+  }
+  log(`created ${design.name} at ${dir}`);
+  const sheetDocs = new Map();
+  for (const [sheet, frame] of sheetFrames) {
+    sheetDocs.set(sheet, project.ensureSheetDocument(design.schematic, sheetTitleBySheet.get(sheet), frame));
   }
 
   // one emitter per sheet; blocks/components/flags/ports/wires land on the
@@ -758,23 +775,29 @@ function main() {
 
   // block frames first (lowest z, so components draw on top) + the block's
   // one-line functional description under its title
+  const zoneStyle = (design.frame && design.frame.zoneStyle) || (design.frame && design.frame.cleanSchematic ? 'carbon' : 'dashed');
+  const carbonZones = zoneStyle === 'carbon';
   for (const b of blocks) {
+    if (b.skipFrame) continue;
     const em = emitters.get(b.sheet);
-    // a rectangle frame wraps the module (human style: a thin border groups the
-    // block's parts, the title sits on its top edge)
+    const bw = Math.abs(b.rect.x2 - b.rect.x1);
+    // Carbon style: crisp SOLID #000000 partition box + #AA00AA bold magenta header at top-left
     em.addLines([E.schRectLine({
       x1: b.rect.x1, y1: b.rect.y1, x2: b.rect.x2, y2: b.rect.y2,
+      ...(carbonZones ? { strokeColor: '#000000', strokeStyle: 'SOLID', strokeWidth: 1.2 } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     em.addLines([E.schTextLine({
-      x: b.rect.x1 + 10, y: b.rect.y2 - 20,
-      value: b.title, fontSize: 14,
+      x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? 8 : 20),
+      value: b.title, fontSize: carbonZones ? (bw < 280 ? 12 : 15) : 14,
+      ...(carbonZones ? { color: '#AA00AA', fontWeight: true, align: 'LEFT_TOP' } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     if (b.desc) {
       em.addLines([E.schTextLine({
-        x: b.rect.x1 + 10, y: b.rect.y2 - 40,
-        value: b.desc, fontSize: 9,
+        x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? 28 : 40),
+        value: b.desc, fontSize: carbonZones ? 8.5 : 9,
+        ...(carbonZones ? { color: '#444444', align: 'LEFT_TOP' } : {}),
         zIndex: em.nextZ(), ticketBase: em.nextTicket()
       })]);
     }
@@ -852,6 +875,7 @@ function main() {
       segs: w.segs.map((s) => ({ startX: s.x1, startY: s.y1, endX: s.x2, endY: s.y2 })),
       net: w.net,
       netVisible: w.label,
+      cleanSchematic: design.frame?.cleanSchematic === true,
       zIndex: em.nextZ(),
       ticketBase: em.nextTicket() - 1
     });

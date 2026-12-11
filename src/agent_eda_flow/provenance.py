@@ -137,6 +137,8 @@ def record_build_provenance(
         if spec is not None:
             spec_hash = compute_spec_sha256(spec)
             gen_block["spec_sha256"] = spec_hash
+            if isinstance(spec.get("quality"), dict):
+                gen_block["quality_profile"] = spec["quality"].get("profile")
             manifest["spec_sha256"] = spec_hash
         manifest["schema"] = "agent-eda-flow/build-manifest/v1"
         manifest["generator"] = gen_block

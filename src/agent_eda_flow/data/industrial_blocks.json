@@ -306,11 +306,43 @@
             "1": "$COMP",
             "2": "@GND"
           }
+        },
+        {
+          "role": "5V 输出储能 1",
+          "reference_only": true,
+          "ref_prefix": "C",
+          "value": "47uF 10V X7R",
+          "mpn": "CL32B476KPJNNNE",
+          "lcsc": "C2932478",
+          "footprint": {
+            "name": "Samsung_3225_CL32B476KPJNNNE",
+            "outline": [-62.992, -49.213, 62.992, 49.213],
+            "pads": [[1, -61.614, 0, 54.331, 110.236], [2, 61.614, 0, 54.331, 110.236]],
+            "silks": [{"path": [-65, -69, "L", 65, -69], "width": 6}, {"path": [-65, 69, "L", 65, 69], "width": 6}]
+          },
+          "pins": {"1": "@VOUT_5V", "2": "@GND"}
+        },
+        {
+          "role": "5V 输出储能 2",
+          "reference_only": true,
+          "ref_prefix": "C",
+          "value": "47uF 10V X7R",
+          "mpn": "CL32B476KPJNNNE",
+          "lcsc": "C2932478",
+          "footprint": {
+            "name": "Samsung_3225_CL32B476KPJNNNE",
+            "outline": [-62.992, -49.213, 62.992, 49.213],
+            "pads": [[1, -61.614, 0, 54.331, 110.236], [2, 61.614, 0, 54.331, 110.236]],
+            "silks": [{"path": [-65, -69, "L", 65, -69], "width": 6}, {"path": [-65, 69, "L", 65, 69], "width": 6}]
+          },
+          "pins": {"1": "@VOUT_5V", "2": "@GND"}
         }
       ],
       "design_notes": [
         "EN 脚极限耐压仅 8.4V，严禁直连 24V！R1/R2 分压设定安全 UVLO。",
-        "COMP 高频极点电容必须用 50V C0G 零温漂材质(C1666)。"
+        "COMP 高频极点电容必须用 50V C0G 零温漂材质(C1666)。",
+        "TI SLVSBB4G Rev G Figure 34 uses two 47 µF output capacitors. Check effective capacitance under bias, temperature and the actual load transient.",
+        "C2932478 land dimensions follow Samsung CL32B476KPJNNNE MLCC Product Manual §5-4 p.32, 3225 ±0.30: gap 1.75 mm, pads 1.38 × 2.80 mm."
       ],
       "pcb_layout_redlines": [
         "[重点·最小热回路] 1206 输入瓷片紧贴 VIN 与续流管阳极(<12mm)；SW 铜皮最小化，L1 电感腹底顶层禁走线(L2 保持完整实心 GND)；FB 从输出电容末端包地远端采样；EP 焊盘打 3x3 散热地孔。"
@@ -1418,7 +1450,7 @@
             "28": "@SPI_MOSI",
             "29": "@SPI_MISO",
             "30": "@SPI_SCK",
-            "37": "$SVDD",
+            "37": "@VDD_3V3",
             "38": "@NFC_RST_N",
             "39": "$DVDD",
             "40": "@VDD_3V3",
@@ -1568,6 +1600,42 @@
           "pins": {
             "1": "$TX1_EMC",
             "2": "@GND"
+          }
+        },
+        {
+          "role": "EMC低通C0G电容(TX2对称)",
+          "ref_prefix": "C",
+          "value": "220pF",
+          "mpn": "CL10C221JB8NNNC",
+          "lcsc": "C27675",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$TX2_EMC",
+            "2": "@GND"
+          }
+        },
+        {
+          "role": "TX1到50Ω射频匹配隔直耦合电容",
+          "ref_prefix": "C",
+          "value": "1nF",
+          "mpn": "CL10B102KB8NNNC",
+          "lcsc": "C1588",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$TX1_EMC",
+            "2": "$RF_50R_IN"
+          }
+        },
+        {
+          "role": "TX2到50Ω射频匹配隔直耦合电容",
+          "ref_prefix": "C",
+          "value": "1nF",
+          "mpn": "CL10B102KB8NNNC",
+          "lcsc": "C1588",
+          "footprint": "C0603",
+          "pins": {
+            "1": "$TX2_EMC",
+            "2": "$RF_50R_IN"
           }
         },
         {

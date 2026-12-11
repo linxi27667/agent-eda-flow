@@ -1121,6 +1121,19 @@ def evaluate_workflow_gates(
         start_phase = 5
 
     from .provenance import check_artifact_freshness
+    from .quality_gate import audit_project_quality, runtime_identity
+
+    design_quality = audit_project_quality(project_path)
+    if design_quality is not None and not design_quality["ok"]:
+        next_action = {
+            "stage": "S1_DATASHEET_NET_AND_ASSEMBLY",
+            "phase": "Phase 1 · Schematic First",
+            "passed": False,
+            "detail": "Design quality failed against current on-disk artifacts",
+            "next_cmd": f'uv run agent-eda quality-check --path "{project_path}"',
+        }
+        stages.insert(1, next_action)
+        entry_mode, start_phase, s1_done = "repair_design_quality", 1, False
 
     provenance = check_artifact_freshness(project_path)
     executed_stages = set(provenance.get("executed_stages") or [])
@@ -1179,6 +1192,9 @@ def evaluate_workflow_gates(
     return {
         "project_path": str(project_path),
         "project_exists": True,
+        "runtime": runtime_identity(),
+        "target_board_uuid": pcb.uuid,
+        "design_quality": design_quality,
         "entry_mode": entry_mode,
         "skip_phases": ([1] if s1_done else []),
         "start_at_phase": start_phase,
@@ -1201,6 +1217,8 @@ def build_agent_roadmap(
     project_path: Path | None = None,
 ) -> dict[str, Any]:
     """Return progress-first entry branching, canonical 6-phase path map, compact JSON contracts & codebase ownership."""
+    from .quality_gate import QUALITY_PROFILE, runtime_identity
+
     repo_root = Path(__file__).resolve().parent.parent.parent
     embedded_skill = repo_root / "skills" / "agent-eda-flow" / "SKILL.md"
     kb_detected = embedded_skill.is_file() if has_knowledge_base is None else bool(has_knowledge_base)
@@ -1353,7 +1371,7 @@ def build_agent_roadmap(
             "board": {"width_mil": 3600, "height_mil": 2600, "layers": 4, "stackup": "JLC04161H-7628"},
             "sheets": ["01_Power", "02_MCU"],
             "block_instances": [{"block_id": "ind.power.buck_24v_5v_tps54360", "sheet": 1}],
-            "parts": [{"id": "U1", "mpn": "STM32H750VBT6", "lcsc": "C404010", "sheet": 2, "pins": {"6": "GND", "7": "NRST", "71": "USB_DP"}}],
+            "parts": [{"id": "U1", "mpn": "STM32H750VBT6", "lcsc": "C404010", "sheet": 2, "pins": {"6": "VBAT", "14": "NRST", "71": "USB_DP"}}],
         },
         "eco_patch_v1": {
             "rewire_pins": [{"part_id": "U1", "pin": "71", "net": "USB_DP"}],
@@ -1372,6 +1390,22 @@ def build_agent_roadmap(
 
     out: dict[str, Any] = {
         "schema": "agent-eda-flow/roadmap/v1",
+        "runtime": runtime_identity(),
+        "design_quality_profile": {
+            "name": QUALITY_PROFILE,
+            "contract": "docs/DESIGN_QUALITY.md",
+            "preflight": "uv run agent-eda quality-check --design <SPEC_JSON>",
+            "readback": "uv run agent-eda quality-check --path <CANDIDATE>",
+            "existing_board_policy": "Read-only by default for design; build into a separate empty directory",
+        },
+        "schematic_review": {
+            "schematic_only": True,
+            "frame": {"paper": "A4-A3"},
+            "contract": "docs/DESIGN_QUALITY.md",
+            "physical_units": "Use schematic_units to assign each large device's physical pins to functional blocks and pages.",
+            "required_wires": "Use schematic_direct_links for local pin pairs that need actual physical wiring.",
+            "native_verify": "uv run agent-eda client-verify --path <CANDIDATE> --doc sch --no-rebuild-pours --netlist-out <NATIVE_NETLIST>",
+        },
         "forbid_easyeda_native_autoplace": True,
         "forbid_easyeda_native_autoroute": True,
         "rule_source": rule_source,

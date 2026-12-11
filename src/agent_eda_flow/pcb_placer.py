@@ -1241,6 +1241,7 @@ def synthesize_emc_keepouts_and_slots(
 
     hv_nets = {n for n in pcb.nets if is_hv_net_name(n)}
     relay_lv_xs: list[float] = []
+    rotated_relay_gaps: list[tuple[str, int, float, float, float, float]] = []
     relay_hv_xs: list[float] = []
     relay_ys: list[float] = []
 
@@ -1391,12 +1392,27 @@ def synthesize_emc_keepouts_and_slots(
 
         # (4) Collect 220VAC Relay primary vs secondary pad X separation for barrier & milled slot!
         if u_des.startswith("RLY") and pads_world:
-            lv_p = [px + pw / 2 for px, _, pw, _, pn in pads_world if POWER_RAIL_RE.match(pn or "") or "COIL" in (pn or "").upper()]
-            hv_p = [px - pw / 2 for px, _, pw, _, pn in pads_world if pn in hv_nets]
-            if lv_p and hv_p and max(lv_p) + 120.0 < min(hv_p):
-                relay_lv_xs.append(max(lv_p))
-                relay_hv_xs.append(min(hv_p))
-                relay_ys.extend([cy - h / 2, cy + h / 2])
+            lv = [pad for pad in pads_world if pad[-1] not in hv_nets and (
+                POWER_RAIL_RE.match(pad[-1] or "") or "COIL" in (pad[-1] or "").upper()
+            )]
+            hv = [pad for pad in pads_world if pad[-1] in hv_nets]
+            gaps = []
+            if lv and hv:
+                for axis in (0, 1):
+                    for left, right in ((lv, hv), (hv, lv)):
+                        lo = max(pad[axis] + pad[axis + 2] / 2 for pad in left)
+                        hi = min(pad[axis] - pad[axis + 2] / 2 for pad in right)
+                        gaps.append((hi - lo, axis, lo, hi, left is lv))
+            if gaps:
+                gap, axis, lo, hi, lv_first = max(gaps)
+                if gap >= 120.0:
+                    if axis == 0 and lv_first:
+                        relay_lv_xs.append(lo)
+                        relay_hv_xs.append(hi)
+                        relay_ys.extend([cy - h / 2, cy + h / 2])
+                    else:
+                        along = (cy - h / 2, cy + h / 2) if axis == 0 else (cx - w / 2, cx + w / 2)
+                        rotated_relay_gaps.append((des, axis, lo, hi, *along))
 
         # (4b) HV Terminals all-4-layer pour keepout
         touches_hv = any(pn in hv_nets for *_, pn in pads_world)
@@ -1409,7 +1425,12 @@ def synthesize_emc_keepouts_and_slots(
 
         # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` / `M3*` / `HOLE*` zero-pad holes):
         #     `r >= 145 mil` top/bottom screw-head/copper keepout + inner-layer `>= 115 mil` anti-burr pullback
-        if (u_des in {"TP1", "TP2", "TP3", "TP4"} or re.match(r"^(M3|MH|HOLE)\d*$", u_des)) and not pads_world:
+        mount_ref = re.fullmatch(r"(M3|MH|HOLE|MARK)\d*", u_des)
+        grounded_hole = bool(
+            mount_ref and comp.pads and any(pad.hole_d >= 95 for pad in comp.pads)
+            and all(not pad.net or pad.net.upper() in {"GND", "CHASSIS_GND", "PE"} for pad in comp.pads)
+        )
+        if grounded_hole or not pads_world and (mount_ref or u_des in {"TP1", "TP2", "TP3", "TP4"}):
             m3_outer_poly = _rect_poly(cx - 145.0, cy - 145.0, cx + 145.0, cy + 145.0)
             for olid in (l_id for l_id in (1, 2) if l_id in copper_layers):
                 regions.append(RegionSpec(layer_id=olid, polygon=m3_outer_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_BODY_KEEPOUT_L{olid}_{des}"))
@@ -1439,7 +1460,7 @@ def synthesize_emc_keepouts_and_slots(
             for p_k in c_k.pads:
                 all_pad_boxes.append((p_k.x - p_k.width / 2.0, p_k.y - p_k.height / 2.0, p_k.x + p_k.width / 2.0, p_k.y + p_k.height / 2.0))
 
-    def _slot_is_clear(sx0: float, sy0: float, sx1: float, sy1: float, *, allow_relay_body: bool = False) -> bool:
+    def _slot_is_clear(sx0: float, sy0: float, sx1: float, sy1: float, *, allow_relay_body: bool | str = False) -> bool:
         if sx1 - sx0 < 20.0 or sy1 - sy0 < 20.0:
             return False
         if sx0 < bx1_b + slot_edge_guard - 0.5 or sx1 > bx2_b - slot_edge_guard + 0.5:
@@ -1451,7 +1472,7 @@ def synthesize_emc_keepouts_and_slots(
             if _boxes_overlap_area(sb, pb, margin=25.0) > 0.0:
                 return False
         for d_k, cb in all_comp_boxes:
-            if allow_relay_body and d_k.upper().startswith("RLY"):
+            if allow_relay_body is True and d_k.upper().startswith("RLY") or allow_relay_body == d_k:
                 continue
             if _boxes_overlap_area(sb, cb, margin=12.0) > 0.0:
                 return False
@@ -1547,6 +1568,24 @@ def synthesize_emc_keepouts_and_slots(
                 cl_b = _clip_slot(mid_x + 45.0, hy_bot - slot_half_w, hx1, hy_bot + slot_half_w)
                 if cl_b and _slot_is_clear(*cl_b, allow_relay_body=False):
                     slots.append(CutoutSlotSpec(polygon=_rect_poly(*cl_b), name="HV_SLOT_HORIZ_BOT"))
+
+    for ref, axis, lo, hi, tangent_lo, tangent_hi in rotated_relay_gaps:
+        mid = (lo + hi) / 2
+        # A slot can pass under its own relay in the inter-bank PCB gap.
+        # A slot displaced to the outside of both terminal banks cannot substitute for this gap.
+        if axis == 0:
+            slot_box = (mid - 31.5, tangent_lo - 20, mid + 31.5, tangent_hi + 20)
+        else:
+            slot_box = (tangent_lo - 20, mid - 31.5, tangent_hi + 20, mid + 31.5)
+        clipped = _clip_slot(*slot_box)
+        if not clipped or not _slot_is_clear(*clipped, allow_relay_body=ref):
+            continue
+        slots.append(CutoutSlotSpec(polygon=_rect_poly(*clipped), name=f"HV_SLOT_{ref}"))
+        for layer in copper_layers:
+            regions.append(RegionSpec(
+                layer_id=layer, polygon=_rect_poly(*clipped), prohibit_types=["TRACK", "COPPER", "PLANE"],
+                name=f"HV_RELAY_BARRIER_{ref}_L{layer}",
+            ))
 
     return regions, slots
 
@@ -1822,6 +1861,8 @@ def auto_place_pcb(
         (bx1 + 160.0, by2 - 120.0),
     ]
     for idx, fdes in enumerate(fiducials):
+        if fdes in anchored:
+            continue
         cx_f, cy_f = corner_pts[idx % len(corner_pts)]
         pos[fdes] = (_snap5(cx_f), _snap5(cy_f), 0.0, 1)
 
@@ -2489,13 +2530,14 @@ def auto_place_pcb(
                 mx, my, ma, ml = pos[md]
                 pos[md] = (_snap5(mx + g_dx), _snap5(my + g_dy), ma, ml)
     for d in all_movable:
-        if d in xtal_macro_members:
+        if d in xtal_macro_members or d in anchored:
             continue
         nx, ny, nang, nlid = pos[d]
         cx_fix, cy_fix = _clamp_to_board_exact(comps[d], nx, ny, nang, bx1, by1, bx2, by2, edge_guard=edge_guard)
         if abs(cx_fix - nx) > 0.1 or abs(cy_fix - ny) > 0.1:
             pos[d] = (cx_fix, cy_fix, nang, nlid)
 
+    pos.update(anchored)
     _legalize_zero_overlaps(
         comps,
         pos,
@@ -2745,6 +2787,14 @@ def run_pcb_place_file(
     auto_resize_board: bool = False,
     board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
+    from .quality_gate import audit_project_quality
+
+    design_quality = audit_project_quality(project_path)
+    if design_quality is not None and not design_quality["ok"]:
+        return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+    if design_quality is not None and board_plan is None:
+        return {"ok": False, "stage": "board-plan", "error": "Datasheet-profile layout requires a BoardPlan"}
+
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
     plan = auto_place_pcb(pcb, seed=seed, auto_resize_board=auto_resize_board, board_plan=board_plan)
@@ -2754,6 +2804,8 @@ def run_pcb_place_file(
         clear_existing_vias=True,
         clear_existing_regions=True,
         regions=plan["regions"],
+        cutouts=plan["cutout_slots"] if board_plan is not None else [],
+        clear_existing_cutouts=False,
         board_size_mil=plan["board_size_mil"],
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
@@ -2774,8 +2826,30 @@ def run_pcb_place_file(
             }
         }
     record_build_provenance(written, stage="pcb-place", extra=fab_extra)
+    has_hv_relay = any(
+        ref.upper().startswith("RLY") and any(is_hv_net_name(pad.net) for pad in component.pads)
+        for ref, component in pcb.components.items()
+    )
+    layout_failures = []
+    if board_plan is not None and has_hv_relay and not plan["cutout_slots"]:
+        layout_failures.append("No pad-clear isolation slot was generated for the HV relay geometry")
+    if board_plan is not None and design_quality is not None and not board_plan.proximity:
+        layout_failures.append("Declare pad-to-pad proximity for critical peripherals in the board plan")
+    if board_plan is not None:
+        actual = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
+        for anchor in board_plan.anchors:
+            landed = actual.components.get(anchor.ref)
+            if landed is None or math.dist((landed.x, landed.y), (anchor.x, anchor.y)) > 0.02 or abs(landed.angle % 360 - anchor.angle) > 0.01:
+                layout_failures.append(f"Placement did not preserve anchor {anchor.ref}")
+            elif (
+                landed.bbox[0] < actual.board_bbox[0] or landed.bbox[1] < actual.board_bbox[1]
+                or landed.bbox[2] > actual.board_bbox[2] or landed.bbox[3] > actual.board_bbox[3]
+            ):
+                layout_failures.append(f"Requested anchor {anchor.ref} leaves part of its footprint outside the board")
+        plan["stats"]["declared_channel_arrays"] = dict(board_plan.channel_arrays)
     return {
-        "ok": len(plan.get("violated_proximity") or []) == 0,
+        "ok": not plan["violated_proximity"] and not layout_failures,
+        "layout_failures": layout_failures,
         "pcb_title": pcb.title,
         "written_path": str(written),
         "violated_proximity": plan.get("violated_proximity") or [],

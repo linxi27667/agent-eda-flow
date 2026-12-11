@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .env_paths import detect_external_autorouters
 from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
@@ -132,6 +132,10 @@ def parse_sexpr(text: str) -> list[Any]:
     return stack[0]
 
 
+if TYPE_CHECKING:
+    from .board_plan import BoardPlan
+
+
 def export_pcb_to_dsn(
     pcb: ParsedPcb,
     dsn_out: Path,
@@ -139,11 +143,27 @@ def export_pcb_to_dsn(
     skip_plane_nets_on_4layer: bool = True,
     boundary_inset_mil: float = 25.0,
     default_clearance_mil: float = 10.5,
+    board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     """Export `ParsedPcb` to a Specctra `.dsn` file with 4-layer outer-only signal lock & net classes."""
     copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
     is_4layer = len(copper_ids) >= 4
     bx1, by1, bx2, by2 = pcb.board_bbox
+    fab = board_plan.fabrication if board_plan else None
+    default_width = fab.min_track_mil if fab else 8.0
+    net_rules = {rule.name: rule for rule in board_plan.nets} if board_plan else {}
+    sig_via, pwr_via = "via_sig_24_12", "via_pwr_28_14"
+    sig_outer, pwr_outer = 24.2, 28.0
+    if fab:
+        default_clearance_mil = fab.copper_clearance_mil
+        sig_hole, pwr_hole = max(12.1, fab.min_drill_mil), max(14.0, fab.min_drill_mil)
+        sig_outer = max(24.2, sig_hole + 2 * fab.min_annular_ring_mil)
+        pwr_outer = max(28.0, pwr_hole + 2 * fab.min_annular_ring_mil)
+        sig_via = f"via_mil_{sig_outer}_{sig_hole}".replace(".", "p")
+        pwr_via = f"via_mil_{pwr_outer}_{pwr_hole}".replace(".", "p")
+        boundary_inset_mil = fab.edge_clearance_mil
+    if min(bx2 - bx1, by2 - by1) <= 2 * boundary_inset_mil:
+        raise ValueError("Board edge clearance leaves no routing area")
 
     structure: list[Any] = ["structure"]
     for lid in copper_ids:
@@ -168,10 +188,10 @@ def export_pcb_to_dsn(
     structure.extend(
         [
             ["boundary", ["path", "pcb", "0", *b_coords]],
-            ["via", "via_sig_24_12", "via_pwr_28_14"],
+            ["via", sig_via, pwr_via],
             [
                 "rule",
-                ["width", "8"],
+                ["width", _fmt(default_width)],
                 ["clearance", _fmt(default_clearance_mil)],
                 ["clearance", _fmt(default_clearance_mil), ["type", "default_smd"]],
                 ["clearance", _fmt(default_clearance_mil), ["type", "smd_smd"]],
@@ -210,14 +230,14 @@ def export_pcb_to_dsn(
         image,
         [
             "padstack",
-            "via_sig_24_12",
-            *(["shape", ["circle", LAYER_ID_TO_DSN[lid], "24.2"]] for lid in copper_ids),
+            sig_via,
+            *(["shape", ["circle", LAYER_ID_TO_DSN[lid], _fmt(sig_outer)]] for lid in copper_ids),
             ["attach", "off"],
         ],
         [
             "padstack",
-            "via_pwr_28_14",
-            *(["shape", ["circle", LAYER_ID_TO_DSN[lid], "28.0"]] for lid in copper_ids),
+            pwr_via,
+            *(["shape", ["circle", LAYER_ID_TO_DSN[lid], _fmt(pwr_outer)]] for lid in copper_ids),
             ["attach", "off"],
         ],
     ]
@@ -244,6 +264,7 @@ def export_pcb_to_dsn(
 
     network: list[Any] = ["network"]
     default_nets: list[str] = []
+    explicit_nets = []
     rf_nets: list[str] = []
     pwr_nets: list[str] = []
     hv_nets: list[str] = []
@@ -253,7 +274,9 @@ def export_pcb_to_dsn(
             continue
         qnet = _q(net_name)
         network.append(["net", qnet, ["pins", *pin_refs]])
-        if is_hv_net_name(net_name):
+        if net_name in net_rules:
+            explicit_nets.append((net_name, qnet))
+        elif is_hv_net_name(net_name):
             hv_nets.append(qnet)
         elif RF_NET_RE.search(net_name):
             rf_nets.append(qnet)
@@ -262,23 +285,35 @@ def export_pcb_to_dsn(
         else:
             default_nets.append(qnet)
 
-    def _make_class(cname: str, members: list[str], width: str, clr: str, via_name: str) -> list[Any]:
+    def _make_class(cname: str, members: list[str], width: str, clr: str,
+                    via_name: str, layers: tuple[int, ...] = (1, 2)) -> list[Any]:
         return [
             "class",
             cname,
             *members,
-            ["circuit", ["use_layer", "TopLayer", "BottomLayer"], ["use_via", via_name]],
+            ["circuit", ["use_layer", *(LAYER_ID_TO_DSN[lid] for lid in layers)], ["use_via", via_name]],
             ["rule", ["width", width], ["clearance", clr]],
         ]
 
+    for i, (name, qname) in enumerate(explicit_nets):
+        rule = net_rules[name]
+        hv = is_hv_net_name(name)
+        rf = bool(RF_NET_RE.search(name))
+        required_width = 55.0 if hv else 13.5 if rf else default_width
+        required_clearance = 105.0 if hv else 12.0 if rf else default_clearance_mil
+        network.append(_make_class(
+            f"planned_{i}", [qname], _fmt(max(default_width, required_width, rule.min_width_mil)),
+            _fmt(max(default_clearance_mil, required_clearance)), pwr_via if hv else sig_via, rule.layers,
+        ))
     if default_nets:
-        network.append(_make_class("sig_default", default_nets, "8", _fmt(default_clearance_mil), "via_sig_24_12"))
+        network.append(_make_class("sig_default", default_nets, _fmt(default_width), _fmt(default_clearance_mil), sig_via))
     if rf_nets:
-        network.append(_make_class("rf_50ohm", rf_nets, "13.5", "12", "via_sig_24_12"))
+        network.append(_make_class("rf_50ohm", rf_nets, _fmt(max(13.5, default_width)), _fmt(max(12.0, default_clearance_mil)), sig_via))
     if pwr_nets:
-        network.append(_make_class("pwr_trunks", pwr_nets, "24", _fmt(default_clearance_mil), "via_pwr_28_14"))
+        power_width = max(default_width, 12.0) if fab else 24.0
+        network.append(_make_class("pwr_trunks", pwr_nets, _fmt(power_width), _fmt(default_clearance_mil), pwr_via))
     if hv_nets:
-        network.append(_make_class("hv_220vac", hv_nets, "55", "105", "via_pwr_28_14"))
+        network.append(_make_class("hv_220vac", hv_nets, _fmt(max(55.0, default_width)), _fmt(max(105.0, default_clearance_mil)), pwr_via))
 
     # Preserve ONLY explicitly locked tracks (e.g. P7.0 critical EMC/diff/RF trunks) as pre-wired wiring block
     wiring: list[Any] = ["wiring"]
@@ -360,7 +395,9 @@ def parse_ses_routes(ses_path: Path, *, forbid_inner_layers: bool = True) -> dic
                             if forbid_inner_layers and lid in {15, 16}:
                                 rejected_inner += 1
                                 continue
-                            width = max(8.0, float(wsub[2]) / res_div)
+                            width = float(wsub[2]) / res_div
+                            if not width > 0.0:
+                                raise ValueError(f"Invalid SES track width on {net_name}: {width}")
                             coords = [float(c) / res_div for c in wsub[3:] if not isinstance(c, list)]
                             pts = [(coords[k], coords[k + 1]) for k in range(0, len(coords) - 1, 2)]
                             for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
@@ -370,7 +407,13 @@ def parse_ses_routes(ses_path: Path, *, forbid_inner_layers: bool = True) -> dic
                     vname = str(sub[1])
                     vx = float(sub[2]) / res_div
                     vy = float(sub[3]) / res_div
-                    vd, hd = (28.0, 14.0) if "28" in vname else (24.2, 12.1)
+                    if vname.startswith("via_mil_"):
+                        _, _, outer, drill = vname.split("_")
+                        vd, hd = (float(item.replace("p", ".")) for item in (outer, drill))
+                        if not vd > hd > 0.0:
+                            raise ValueError(f"Invalid SES via diameter: {vname}")
+                    else:
+                        vd, hd = (28.0, 14.0) if "28" in vname else (24.2, 12.1)
                     vias.append(ViaSpec(net=net_name, x=vx, y=vy, via_d=vd, hole_d=hd))
             return
 
@@ -470,8 +513,12 @@ def run_freerouting_headless(
             "error": f"timeout_after_{timeout_s}s",
             "stderr": f"Freerouting exceeded timeout ({timeout_s}s) on {dsn_path.name}.",
         }
+    runtime_error = ""
+    if "UnsupportedClassVersionError" in proc.stderr:
+        runtime_error = "The selected Java runtime cannot run this Freerouting JAR. Match the JAR class-file version to the installed JRE."
     return {
         "ok": proc.returncode == 0 and ses_path.is_file(),
+        "error": runtime_error,
         "engine": "freerouting",
         "returncode": proc.returncode,
         "ses_path": str(ses_path),

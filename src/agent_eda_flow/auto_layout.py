@@ -52,6 +52,13 @@ def run_autonomous_layout(
     with_ground_stitch: bool = False,
 ) -> dict[str, Any]:
     """Compile an unplaced/unrouted `.eprj3` folder, `.epcb2`, or `.epro2` into a fully placed, routed, poured & DRC-verified board."""
+    from .quality_gate import audit_project_quality
+
+    design_quality = audit_project_quality(project_path)
+    if design_quality is not None and not design_quality["ok"]:
+        return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+    if design_quality is not None and board_plan_path is None:
+        return {"ok": False, "stage": "board-plan", "error": "Datasheet-profile auto-layout requires a BoardPlan"}
     src = project_path.resolve()
     if src.is_file() and src.suffix.lower() == ".eprj3":
         src = src.parent
@@ -65,10 +72,6 @@ def run_autonomous_layout(
         if engine not in {"builtin", "hybrid", "freerouting"}:
             raise ValueError(
                 "Board-plan routing requires engine 'builtin', 'hybrid', or 'freerouting' (when nets list is empty)"
-            )
-        if engine == "freerouting" and board_plan.nets:
-            raise ValueError(
-                "Board-plan per-net rules require engine 'builtin' or 'hybrid'; freerouting-only cannot enforce board_plan.nets"
             )
         return _run_board_plan(
             src,

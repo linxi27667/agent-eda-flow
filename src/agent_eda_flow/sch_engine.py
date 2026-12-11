@@ -210,6 +210,7 @@ class SchLabelItem:
     color: str
     bold: bool
     bbox: tuple[float, float, float, float]
+    record_id: str = ""
 
 
 @dataclass
@@ -468,6 +469,7 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                             color=str(abody.get("color") or "#000000"),
                             bold=bool(abody.get("fontWeight")),
                             bbox=abb,
+                            record_id=_aid,
                         )
                     )
 
@@ -490,6 +492,53 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
     return sheets
 
 
+def settle_generated_terminal_labels(project: Path) -> int:
+    """Move conflicting terminal text without altering symbols or electrical records."""
+    pages = {page.uuid: page for page in parse_schematics_from_docs(load_project_docs(project))}
+    moved = 0
+    for path in (project / "sch").rglob("*.esch2"):
+        rows = path.read_text(encoding="utf-8-sig").splitlines()
+        headers = [json.loads(row.split("||", 1)[0]) if "||" in row else {} for row in rows]
+        documents = (json.loads(row.split("||", 1)[1][:-1]) for row, head in zip(rows, headers, strict=True)
+                     if head.get("type") == "DOCHEAD")
+        header = next((doc for doc in documents if doc.get("docType") == "SCH_PAGE"), None)
+        if not header or (sheet := pages.get(header.get("uuid"))) is None:
+            continue
+        terminals = {part.comp_id: part for part in sheet.components if part.kind in {"power", "opc", "netport"}}
+        placements = {}
+        labels = [*sheet.texts, *sheet.attr_labels]
+        for label in sheet.attr_labels:
+            terminal = terminals.get(label.owner_id)
+            if terminal is None or label.kind != "attr:Name":
+                continue
+            others = [item.bbox for item in labels if item.owner_id != label.owner_id]
+            if not any(rect_overlap(label.bbox, box, eps=2.2) for box in others):
+                continue
+            for dx, dy in ((0, 10), (0, -10), (0, 20), (0, -20), (10, 0), (-10, 0),
+                           (15, 10), (-15, 10), (15, -10), (-15, -10), (0, 30), (0, -30), (25, 0), (-25, 0)):
+                x0, y0, x1, y1 = label.bbox
+                box = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+                if (box[0] < 15 or box[1] < 15 or box[2] > sheet.width - 15 or box[3] > sheet.height - 15
+                        or any(rect_overlap(box, area, eps=2.2) for area in others)
+                        or any(seg_crosses_rect(ax, ay, bx, by, box) for _, ax, ay, bx, by in sheet.wires)):
+                    continue
+                placements[label.record_id] = (label.x + dx, label.y + dy)
+                label.bbox = box
+                break
+        if not placements:
+            continue
+        for index, head in enumerate(headers):
+            if head.get("type") != "ATTR" or (at := placements.get(head.get("id"))) is None:
+                continue
+            prefix, raw = rows[index].split("||", 1)
+            body = json.loads(raw[:-1])
+            body["x"], body["y"] = at
+            rows[index] = f"{prefix}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}|"
+            moved += 1
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return moved
+
+
 def audit_schematic_canvas(
     project_path: Path,
     *,
@@ -510,6 +559,13 @@ def audit_schematic_canvas(
         in_sheet_dashed = [
             r for r in sh.rects if r.x2 <= sh.width + 25.0 and r.stroke_style in {"SHORT_DASH", "DOT_DASH", "DOT"}
         ]
+        in_sheet_solid = [
+            r for r in sh.rects
+            if r.x2 <= sh.width + 25.0
+            and r.stroke_style == "SOLID"
+            and not (r.x1 <= 15.0 and r.x2 >= sh.width - 15.0 and r.y1 <= 15.0 and r.y2 >= sh.height - 15.0)
+        ]
+        in_sheet_bento = [*in_sheet_dashed, *in_sheet_solid]
         off_sheet_panels = [r for r in sh.rects if r.x1 >= sh.width + 15.0]
         red_callouts = [t for t in sh.texts if t.x >= sh.width + 15.0 and t.color.upper() in {"#D60000", "#CC0000", "#880044"}]
 
@@ -574,7 +630,7 @@ def audit_schematic_canvas(
 
         # G_SCH5: Bento frame border crossing check (parts intersecting frame border rather than cleanly inside/outside)
         frame_crossings = 0
-        for fr in in_sheet_dashed:
+        for fr in in_sheet_bento:
             fbox = (fr.x1, fr.y1, fr.x2, fr.y2)
             for pt in parts:
                 pb = pt.bbox
@@ -586,7 +642,7 @@ def audit_schematic_canvas(
                         {
                             "gate": "G_SCH5_BENTO_FRAME_OVERFLOW",
                             "sheet": sh.title,
-                            "msg": f"Part '{pt.designator}' bbox={pb} straddles dashed Bento frame ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'!",
+                            "msg": f"Part '{pt.designator}' bbox={pb} straddles Bento frame ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'!",
                         }
                     )
 
@@ -601,6 +657,8 @@ def audit_schematic_canvas(
                 }
             )
 
+        bento_area = sum(max(0.0, (r.x2 - r.x1) * (r.y2 - r.y1)) for r in in_sheet_bento)
+        usable_area = max(1.0, (sh.width - 70.0) * (sh.height - 70.0) - 560.0 * 190.0)
         sheet_reports.append(
             {
                 "sheet": sh.title,
@@ -610,7 +668,10 @@ def audit_schematic_canvas(
                 "wires": len(sh.wires),
                 "opcs": len(opcs),
                 "netports": len(netports),
+                "bento_frames": len(in_sheet_bento),
+                "bento_solid_frames": len(in_sheet_solid),
                 "bento_dashed_frames": len(in_sheet_dashed),
+                "canvas_fill_pct": round(min(100.0, 100.0 * bento_area / usable_area), 1),
                 "offsheet_panels": len(off_sheet_panels),
                 "red_callouts": len(red_callouts),
                 "text_collisions": text_collisions,
@@ -620,11 +681,14 @@ def audit_schematic_canvas(
             }
         )
 
+    total_parts = sum(r["parts"] for r in sheet_reports)
     return {
         "passed": len(errors) == 0,
         "summary": {
             "sheet_count": len(sheets),
-            "total_parts": sum(r["parts"] for r in sheet_reports),
+            "total_parts": total_parts,
+            "avg_parts_per_sheet": round(total_parts / max(1, len(sheets)), 1),
+            "sparse_sheets": [r["sheet"] for r in sheet_reports if r["parts"] < 4],
             "total_wires": sum(r["wires"] for r in sheet_reports),
             "error_count": len(errors),
             "warning_count": len(warnings),

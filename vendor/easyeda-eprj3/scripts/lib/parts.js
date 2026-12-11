@@ -117,6 +117,7 @@ function parseSymbolEntry(entry) {
     if (!pinsByPart.has(pid)) pinsByPart.set(pid, []);
     pinsByPart.get(pid).push(p);
   }
+  const partRecords = recs.filter((rec) => rec.type === 'PART');
   return {
     kind,
     docType,
@@ -128,6 +129,7 @@ function parseSymbolEntry(entry) {
     graphics,
     pinByNum: new Map(pins.map((p) => [String(p.num), p])),
     pinsByPart,
+    partId: partRecords.length === 1 ? partRecords[0].id : undefined,
     parts: [...pinsByPart.entries()].map(([partId, plist]) => ({ partId, pins: plist }))
   };
 }
@@ -394,7 +396,7 @@ function layoutSymbolPins(groups, pitchMil, halfWMil, pinLen) {
   // centre the stack vertically around the body origin
   if (out.length) {
     const ys = out.map((p) => p.y);
-    const mid = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const mid = Math.round((Math.min(...ys) + Math.max(...ys)) / 10) * 5;
     for (const p of out) {
       p.y = Math.round((p.y - mid) * 100) / 100;
       p.nameY = Math.round((p.nameY - mid) * 100) / 100;
@@ -692,9 +694,28 @@ function buildInlineFootprintEntry(spec, ctx) {
     ms: ctx.ms,
     designator: spec.designator || 'U?',
     outline: [box.x1, box.y1, 'L', box.x2, box.y1, box.x2, box.y2, box.x1, box.y2, box.x1, box.y1],
-    silks: [],
+    silks: spec.silks || [],
     pads
   });
+  if (Array.isArray(spec.artwork) && spec.artwork.length) {
+    const supported = new Set(['PAD', 'HOLE', 'VIA', 'POLY', 'LINE', 'ARC', 'CIRCLE', 'RECT',
+      'STRING', 'TEXT', 'FILL', 'REGION', 'BEZIER', 'ELLIPSE', 'LAYER', 'CANVAS', 'ACTIVE_LAYER']);
+    const ids = new Set();
+    for (const [id, type, body] of spec.artwork) {
+      if (!id || ids.has(id) || !supported.has(type) || !body || Array.isArray(body) || typeof body !== 'object') {
+        throw new Error(`invalid captured footprint record: ${spec.name}/${id}/${type}`);
+      }
+      ids.add(id);
+    }
+    const replaceTypes = new Set(['PAD', 'POLY', ...spec.artwork.map((row) => row[1])]);
+    doc.lines = doc.lines.filter((line) => !replaceTypes.has(E.parseRecord(line)?.type));
+    doc.pads = [];
+    for (const [id, type, body] of spec.artwork) {
+      doc.lines.push(E.formatRecord({ type, id, ticket: doc.lines.length + 100 }, body));
+      if (type === 'PAD') doc.pads.push({ num: String(body.num), elemId: id });
+    }
+    if (!doc.pads.length) throw new Error(`captured footprint has no pads: ${spec.name}`);
+  }
   // buildFootprintDoc returns {lines, pads:[{num, elemId}], attrs:{Footprint:id,
   // Designator:id}} — the placement block needs those elem ids and attr z.
   const zByAttrId = new Map();

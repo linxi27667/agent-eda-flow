@@ -704,19 +704,30 @@ function schDrc(projectDir, opts) {
 const SCH_DRC = `
 ${READY_HELPER}
 const pages = await pagesOf();
+let firstTab;
 for (const p of pages) {
-  await eda.dmt_EditorControl.openDocument(p.uuid);
+  const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
+  if (!firstTab && tab) firstTab = tab;
   await new Promise((r) => setTimeout(r, 300));
 }
-if (pages.length) await eda.dmt_EditorControl.openDocument(pages[pages.length - 1].uuid);
-await new Promise((r) => setTimeout(r, 900));
 let raw;
-try {
-  raw = await eda.sch_Drc.check(true, false, true);
-} catch (e) {
-  return { error: String(e && e.message || e) };
+for (let attempt = 0; attempt < 4; attempt += 1) {
+  const activate = typeof eda.dmt_EditorControl.activateDocument === 'function';
+  if (!firstTab || !activate || !await eda.dmt_EditorControl.activateDocument(firstTab)) {
+    firstTab = await eda.dmt_EditorControl.openDocument(pages[0].uuid);
+    if (firstTab && activate) await eda.dmt_EditorControl.activateDocument(firstTab);
+  }
+  await new Promise((r) => setTimeout(r, 900 + attempt * 500));
+  try {
+    raw = await eda.sch_Drc.check(true, false, true);
+    break;
+  } catch (e) {
+    const error = String(e && e.message || e);
+    if (!error.includes('doctype(0)') || attempt === 3) return { error };
+  }
 }
-const arr = Array.isArray(raw) ? raw : [];
+if (!Array.isArray(raw)) return { error: 'Native schematic DRC returned no detailed result' };
+const arr = raw;
 const counts = { fatalError: 0, error: 0, warn: 0 };
 const violations = [];
 for (const v of arr) {

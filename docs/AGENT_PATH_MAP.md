@@ -1,5 +1,7 @@
 # AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v2.0.0` · 50 CLI / 53 MCP Agent Path & Coding Map）
 
+For new release candidates, start with [the datasheet and assembly quality contract](DESIGN_QUALITY.md). This profile uses the same CLI and MCP path.
+
 > **致所有接入本项目的 AI Agent（无论是否挂载外部知识库）与开发者：**  
 > 1. **⛔ 严禁使用嘉立创 EDA 自带的自动布局与自动布线**（代码层已彻底禁用 `pcb_Document.autoRouting` 与 `--engine client`；桌面客户端仅用于真器件 `SYS_LIB` 引脚内省、`sch-drc`/`pcb-drc`、截图与制造文件导出）。  
 > 2. **开局先看项目进度（Progress-First 三路分流）**：先调用 `eda_get_roadmap(project_path=...)` 或 `eda_workflow_check` 扫描当前工程处于哪一关。**已有原理图就跳过重画，只做 `pinmux-check`/`audit`/`physics` 体检后直接进 `Phase 2 规则 Layout`**；半成品 PCB 则从当前缺失环节续跑；空白项目才从 `Phase 1` 画起！

@@ -568,7 +568,7 @@ function buildPowerSymbolDoc(spec) {
   // (0,-10 … 0,-19). Drawing the bars on the wrong side put every GND flag on
   // top of the wire and its neighbours.
   const nameAlign = down ? 'CENTER_TOP' : 'CENTER_BOTTOM';
-  const nameY = down ? -19 : 10;
+  const nameY = down ? -27 : 18;
   const nameZ = down ? 3 : 9;
   const gnnZ = down ? 17 : 11;
   const nulls = {
@@ -583,7 +583,7 @@ function buildPowerSymbolDoc(spec) {
   }));
   b.add('ATTR', Object.assign({}, nulls, {
     x: 0, y: nameY,
-    value: spec.net, keyVisible: null, valueVisible: down ? false : true,
+    value: spec.net, keyVisible: false, valueVisible: true,
     key: 'Name', zIndex: nameZ
   }));
 
@@ -712,7 +712,7 @@ function buildFootprintDoc(spec) {
   }
   for (const s of spec.silks || []) {
     b.addElem('POLY', {
-      groupId: 0, netName: '', layerId: 3,
+      groupId: 0, netName: '', layerId: s.layerId === 4 ? 4 : 3,
       width: s.width !== undefined ? s.width : 6,
       path: s.path, locked: false, zIndex: zIndex(), polyType: 'NORMAL'
     });
@@ -880,8 +880,8 @@ function buildSheetPageDoc(v) {
   B(74, '@Board Name', v.boardTitle);
   B(75, '@Page Name', v.sheetTitle);
   B(76, '@Create Time', v.timeStr);
-  B(77, '@Page Count', '1');
-  B(78, '@Page No', '1');
+  B(77, '@Page Count', String(v.pageCount || 1));
+  B(78, '@Page No', String(v.pageNo || 1));
   B(79, '@Schematic Name', v.schematicName);
   B(80, '@Update Time', v.timeStr);
   B(81, '@Assembly Variant', 'Basic');
@@ -1000,7 +1000,7 @@ function schComponentBlock(v) {
   const namePos = rows.Name;
   line('ATTR', attrStyled({
     x: namePos.x, y: namePos.y, fontSize: 6.75, fontWeight: false,
-    italic: false, underline: false, value: null, valueVisible: true,
+    italic: false, underline: false, value: v.displayName || null, valueVisible: true,
     align: body ? 'LEFT_BOTTOM' : null,
     key: 'Name', parentId: v.compId, zIndex: nameZ
   }), randId());
@@ -1037,15 +1037,15 @@ function powerComponentBlock(v) {
   }), randId());
   line('ATTR', attrNull('Device', v.deviceUuid, down ? 18 : 12, v.compId), randId());
   line('ATTR', attrNull('Relevance', '[]', 0, v.compId), randId());
-  // the printed net name sits beyond the flag: above an up flag's bar (+10),
-  // below a ground flag's last bar (-19), exactly like the client's saves
+  // Give the display name clearance beyond the bar. The electrical name has
+  // no visual anchor, so the client cannot render both attributes together.
   const nameAlign = down ? 'CENTER_TOP' : 'CENTER_BOTTOM';
-  const nameY = down ? v.y - 19 : v.y + 10;
+  const nameY = down ? v.y - 27 : v.y + 18;
   line('ATTR', attrNull('Name', v.net, down ? 3 : 9, v.compId, {
-    x: v.x, y: nameY, align: nameAlign
+    x: v.x, y: nameY, align: nameAlign, keyVisible: false, valueVisible: true
   }), randId());
   line('ATTR', attrNull('Global Net Name', v.net, down ? 17 : 11, v.compId, {
-    x: v.x, y: nameY, align: nameAlign
+    keyVisible: false, valueVisible: false
   }), randId());
   return { lines, nextTicket: t };
 }
@@ -1264,10 +1264,14 @@ function wireBlock(v) {
   line('ATTR', attrNull('Relevance', '[]', 6, wireId), randId());
   // A named wire carries a NET attr; client-generated unnamed wires omit it.
   if (v.net) {
-    line('ATTR', Object.assign(attrNull('NET', v.net, 7, wireId), {
-      x: midX, y: midY, rotation: 0,
-      align: netAlign,
-      keyVisible: false, valueVisible: v.netVisible !== false
+    const visible = v.netVisible !== false;
+    // A NET attribute is rendered even when valueVisible is false in Pro.
+    // The local metadata is for geometric readback; actual native sheet
+    // and cross-sheet connectivity comes from conductors and connectors.
+    const nameKey = v.cleanSchematic && !visible ? 'AgentEDA Net' : 'NET';
+    line('ATTR', Object.assign(attrNull(nameKey, v.net, 7, wireId), {
+      ...(visible ? { x: midX, y: midY, rotation: 0, align: netAlign } : {}),
+      keyVisible: false, valueVisible: visible
     }), randId());
   }
   return { lines, nextTicket: t, wireId };
@@ -1281,14 +1285,15 @@ function wireBlock(v) {
 // Real TEXT record shape (sim page symbol doc): x,y,rotation,color,
 // fontFamily,fontSize,fontWeight,italic,underline,align,value,fillColor,zIndex
 function schTextLine(v) {
-  // v: {x, y, value, rotation?, fontSize?, align?, zIndex, ticketBase}
+  // v: {x, y, value, rotation?, fontSize?, fontWeight?, color?, align?, zIndex, ticketBase}
   // groupId/locked follow the format-skill TSchText page sample.
   return formatRecord({ type: 'TEXT', ticket: v.ticketBase, id: randId() }, {
     x: v.x, y: v.y,
     rotation: v.rotation !== undefined ? v.rotation : 0,
-    color: null, fontFamily: null,
+    color: v.color !== undefined ? v.color : null, fontFamily: null,
     fontSize: v.fontSize !== undefined ? v.fontSize : null,
-    fontWeight: null, italic: null, underline: null, strikeout: false,
+    fontWeight: v.fontWeight !== undefined ? v.fontWeight : null,
+    italic: null, underline: null, strikeout: false,
     align: v.align !== undefined ? v.align : null,
     value: v.value,
     fillColor: null,
@@ -1303,7 +1308,7 @@ const SCH_STROKE = {
 };
 
 function schRectLine(v) {
-  // v: {x1,y1,x2,y2, rotation?, radiusX?, radiusY?, zIndex, ticketBase}
+  // v: {x1,y1,x2,y2, rotation?, radiusX?, radiusY?, strokeColor?, strokeStyle?, strokeWidth?, zIndex, ticketBase}
   return formatRecord({ type: 'RECT', ticket: v.ticketBase, id: randId() }, {
     groupId: '', locked: false, zIndex: v.zIndex,
     dotX1: v.x1, dotY1: v.y1, dotX2: v.x2, dotY2: v.y2,
@@ -1311,7 +1316,10 @@ function schRectLine(v) {
     radiusY: v.radiusY !== undefined ? v.radiusY : 0,
     rotation: v.rotation !== undefined ? v.rotation : 0,
     yAxisDirection: 'up',
-    ...SCH_STROKE
+    ...SCH_STROKE,
+    ...(v.strokeColor !== undefined ? { strokeColor: v.strokeColor } : {}),
+    ...(v.strokeStyle !== undefined ? { strokeStyle: v.strokeStyle } : {}),
+    ...(v.strokeWidth !== undefined ? { strokeWidth: v.strokeWidth } : {})
   });
 }
 
@@ -1926,6 +1934,8 @@ class Project {
         frameHeight: f.height,
         xRegions: f.xRegions,
         yRegions: f.yRegions,
+        pageNo: f.pageNo,
+        pageCount: f.pageCount,
         titleBlock: f.titleBlock === undefined ? 1 : f.titleBlock,
         client: this.client,
         ms

@@ -183,6 +183,7 @@ TOOLS: list[dict[str, Any]] = [
                 "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
                 "grid_mil": {"type": "number"},
                 "with_fanout_and_pour": {"type": "boolean"},
+                "rescue_seconds": {"type": "number", "description": "Optional fine-grid rescue time budget"},
             },
             "required": ["project_path"],
         },
@@ -608,6 +609,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "spec_path": {"type": "string"},
                 "fab_dir": {"type": "string"},
+                "quality_gate": {"type": "boolean", "description": "Audit the datasheet, schematic, PCB and silk gate; includes legacy inspection."},
             },
             "required": ["project_path"],
         },
@@ -861,6 +863,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             engine=str(args.get("engine", "builtin")),
             grid_mil=float(args.get("grid_mil", 15.0)),
             with_fanout_and_pour=bool(args.get("with_fanout_and_pour", True)),
+            rescue_seconds=args.get("rescue_seconds"),
             stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
             board_plan=bp,
         )
@@ -1093,6 +1096,10 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
         )
     if name == "eda_workflow_check":
+        if args.get("quality_gate"):
+            from .quality_gate import audit_project_quality
+
+            return audit_project_quality(Path(args["project_path"]), require=True)
         return evaluate_workflow_gates(
             Path(args["project_path"]),
             spec_path=Path(args["spec_path"]) if args.get("spec_path") else None,

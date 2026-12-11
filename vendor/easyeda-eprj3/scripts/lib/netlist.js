@@ -147,7 +147,7 @@ function sheetNetlist(file) {
     segments.push({ a, c, seg: { x1: b.startX, y1: b.startY, x2: b.endX, y2: b.endY }, wire: b.lineGroup });
   }
   for (const r of recs) {
-    if (r.type !== 'ATTR' || !r.body || r.body.key !== 'NET' || !r.body.parentId) continue;
+    if (r.type !== 'ATTR' || !r.body || !['NET', 'AgentEDA Net'].includes(r.body.key) || !r.body.parentId) continue;
     if (!wireIds.has(r.body.parentId)) continue;
     // an empty value names nothing: grouping unnamed wires would short every
     // unnamed stub into one net (the client writes value:"" on wire.add calls
