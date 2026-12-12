@@ -18,6 +18,25 @@ def load_standard_parts(catalog_path: Path | None = None) -> dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=2)
+def _load_merged_catalog_parts(catalog_path_str: str = "") -> list[dict[str, Any]]:
+    """Return 100%-verified EasyEDA Pro `SYS_LIB` entries from `standard_parts.json`."""
+    return list(load_standard_parts(Path(catalog_path_str) if catalog_path_str else None).get("parts") or [])
+
+
+def _normalize_search_text(text: str) -> str:
+    return (
+        (text or "")
+        .lower()
+        .replace("ω", "ohm")
+        .replace("μ", "u")
+        .replace("Ω", "ohm")
+        .replace("±", " ")
+        .replace("/", " ")
+        .replace(",", " ")
+    )
+
+
 def search_standard_parts(
     query: str = "",
     *,
@@ -25,22 +44,51 @@ def search_standard_parts(
     basic_only: bool = False,
     catalog_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Search verified JLCPCB/EasyEDA standard parts by value, MPN, LCSC C-code, or keyword."""
-    parts = load_standard_parts(catalog_path).get("parts") or []
-    q = query.strip().lower()
+    """Search verified JLCPCB/EasyEDA standard + basic parts using multi-token normalized matching."""
+    parts = _load_merged_catalog_parts(str(catalog_path) if catalog_path else "")
+    q_norm = _normalize_search_text(query).strip()
     cat = category.strip().lower() if category else None
+    cat_synonyms = {
+        "res": "resistor", "resistor": "resistor", "电阻": "resistor",
+        "cap": "capacitor", "capacitor": "capacitor", "电容": "capacitor",
+        "ind": "inductor", "inductor": "inductor", "电感": "inductor",
+        "diode": "diode", "schottky": "diode", "二极管": "diode",
+        "led": "led", "灯": "led",
+        "smd": "", "chip": "", "thick": "", "film": "", "mlcc": "capacitor", "power": "",
+    }
+    raw_tokens = [t for t in re.split(r"\s+", q_norm) if t]
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        mapped = cat_synonyms.get(tok, tok)
+        if mapped:
+            tokens.append(mapped)
+
+    is_exact_lcsc_query = bool(re.fullmatch(r"c\d{3,12}", q_norm))
     out: list[dict[str, Any]] = []
     for item in parts:
         if cat and str(item.get("category", "")).lower() != cat:
             continue
         if basic_only and not item.get("basic", False):
             continue
-        if q:
-            hay = " ".join(
-                str(item.get(k, ""))
-                for k in ("id", "category", "value", "mpn", "lcsc", "footprint", "notes")
-            ).lower()
-            if q not in hay:
+        if is_exact_lcsc_query:
+            if str(item.get("lcsc", "")).strip().lower() != q_norm:
+                continue
+        elif tokens:
+            hay = _normalize_search_text(
+                " ".join(
+                    str(item.get(k, ""))
+                    for k in ("id", "category", "value", "mpn", "lcsc", "footprint", "notes")
+                )
+            )
+            # Also add bare unitless value variant (`10kohm` -> `10k`, `33ohm` -> `33`) so `10k` matches `10kΩ`!
+            hay_compact = hay.replace("ohm", "")
+            matched_all = True
+            for tok in tokens:
+                tok_bare = tok[:-3] if tok.endswith("ohm") and len(tok) > 3 else tok
+                if tok not in hay and tok_bare not in hay_compact:
+                    matched_all = False
+                    break
+            if not matched_all:
                 continue
         out.append(item)
     return out
@@ -113,7 +161,7 @@ def _voltage_rating(item: dict[str, Any]) -> int:
 
 @lru_cache(maxsize=2)
 def _standard_parts_index(catalog_path_str: str = "") -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    parts = load_standard_parts(Path(catalog_path_str) if catalog_path_str else None).get("parts") or []
+    parts = _load_merged_catalog_parts(catalog_path_str)
     by_lcsc: dict[str, dict[str, Any]] = {}
     by_mpn: dict[str, dict[str, Any]] = {}
     by_val: dict[str, list[dict[str, Any]]] = {}
@@ -161,12 +209,18 @@ def standardize_part_spec(pt: dict[str, Any], *, catalog_path: Path | None = Non
         cands = by_val.get(tok) or []
         if cands:
             is_hv_rail = any(_HIGH_VOLT_NET_RE.search(str(n)) for n in pins.values())
-            def _rank(c: dict[str, Any]) -> tuple[int, int, int]:
+            req_fp = str(pt.get("footprint") or "").upper()
+            req_pkg_m = re.search(r"(0402|0603|0805|1206|SMA|SMB|SMC|SOD-323|SOT-23)", req_fp)
+            req_pkg = req_pkg_m.group(1) if req_pkg_m else ""
+
+            def _rank(c: dict[str, Any]) -> tuple[int, int, int, int]:
                 vr = _voltage_rating(c)
                 hv_ok = 0 if (not is_hv_rail or vr >= 50) else 1
+                c_fp = str(c.get("footprint") or "").upper()
+                pkg_exact = 0 if (req_pkg and req_pkg in c_fp) else (1 if req_pkg else 0)
                 basic_ok = 0 if c.get("basic") else 1
-                pkg_pref = 0 if str(c.get("footprint") or "").endswith("0603") else 1
-                return (hv_ok, basic_ok, pkg_pref)
+                pkg_pref = 0 if c_fp.endswith("0603") else 1
+                return (hv_ok, pkg_exact, basic_ok, pkg_pref)
             matched = min(cands, key=_rank)
             auto_bound = True
 

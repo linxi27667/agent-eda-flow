@@ -255,6 +255,136 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
                             }
                         )
 
+    # G8: Hardware Engineering & BOM Selection Rationality Gates
+    uln_drivers: list[tuple[str, int]] = []
+    for des, comp in by_des.items():
+        props = comp.get("props") or {}
+        mpn = str(props.get("Manufacturer Part") or "").upper()
+        fp = str(props.get("FootprintName") or "").upper()
+        pmap = comp.get("pinInfoMap") or {}
+
+        # G8.1: Under-utilized multi-channel Darlington driver arrays (e.g. 2x 7-ch ULN2003 driving only 2 relays!)
+        if any(k in mpn for k in ("ULN2003", "ULN2803", "TPL7407")):
+            active_in = sum(
+                1 for pno in ("1", "2", "3", "4", "5", "6", "7")
+                if str((pmap.get(pno) or {}).get("net") or "").strip().upper() not in {"", "NC"}
+            )
+            uln_drivers.append((des, active_in))
+
+        # G8.2: ESP32-P4 bare-chip VDD_HP core rail overvoltage protection (NEVER connect VDD_HP to 3.3V or 5V!)
+        if "ESP32-P4" in mpn and "MODULE" not in mpn and "CORE" not in mpn:
+            for pno, pinfo in pmap.items():
+                pname = str((pinfo or {}).get("name") or "").upper()
+                pnet = str((pinfo or {}).get("net") or "").strip().upper()
+                if pname.startswith("VDD_HP") and pnet:
+                    if re.search(r"(3V3|3P3|3\.3V|5V|VBUS|24V)", pnet):
+                        errors.append(
+                            {
+                                "gate": "G8_CORE_RAIL_OVERVOLTAGE",
+                                "item": f"{des}.Pin{pno} ({pname})",
+                                "msg": f"ESP32-P4 core rail {des}.{pname} is tied to high-voltage rail '{pnet}'! VDD_HP must be powered by a dedicated 1.1V~1.25V external DC-DC Buck controlled by EN_DCDC/FB_DCDC.",
+                            }
+                        )
+
+        # G8.3: Bare RF chip (ESP32-C6/S3/C3 QFN, not WROOM/MINI module) must connect ANT/LNA_IN (not NC or GND!)
+        if re.search(r"ESP32-(C6|C3|S3|H2)", mpn) and not re.search(r"(WROOM|WROVER|MINI|ZERO|DEV|MODULE)", mpn) and "QFN" in fp:
+            for pno, pinfo in pmap.items():
+                pname = str((pinfo or {}).get("name") or "").upper()
+                pnet = str((pinfo or {}).get("net") or "").strip().upper()
+                if pname in {"ANT", "LNA_IN"}:
+                    if not pnet or pnet == "NC" or pnet in EXTERNAL_POWER_RAILS:
+                        errors.append(
+                            {
+                                "gate": "G8_RF_ANTENNA_UNCONNECTED",
+                                "item": f"{des}.Pin{pno} ({pname})",
+                                "msg": f"Bare RF chip {des} ({mpn}) RF pin {pname} is invalid ('{pnet or 'NC'}')! Connect through a 2.4GHz CLC pi-matching network to a U.FL/SMA/chip antenna.",
+                            }
+                        )
+
+        # G8.4: USB Type-C receptacle CC1/CC2 must NOT be missing or shorted to the same net!
+        if any(k in mpn for k in ("TYPE-C", "USB-C", "USB_C")) or ("TYPE-C" in fp):
+            cc1_net = ""
+            cc2_net = ""
+            for pno, pinfo in pmap.items():
+                pname = str((pinfo or {}).get("name") or "").upper()
+                pno_u = str(pno).upper()
+                pnet = str((pinfo or {}).get("net") or "").strip()
+                if pname == "CC1" or pno_u == "A5":
+                    cc1_net = pnet
+                elif pname == "CC2" or pno_u == "B5":
+                    cc2_net = pnet
+            if cc1_net and cc2_net and cc1_net == cc2_net:
+                errors.append(
+                    {
+                        "gate": "G8_USBC_CC_ERROR",
+                        "item": des,
+                        "msg": f"USB Type-C {des} shorts CC1 and CC2 to the same net '{cc1_net}'! Use two SEPARATE 5.1kΩ pull-down resistors to GND (sharing one resistor breaks USB-C e-marked cables).",
+                    }
+                )
+            elif (not cc1_net or cc1_net.upper() == "NC") or (not cc2_net or cc2_net.upper() == "NC"):
+                errors.append(
+                    {
+                        "gate": "G8_USBC_CC_ERROR",
+                        "item": des,
+                        "msg": f"USB Type-C {des} has unconnected CC1 ('{cc1_net or 'NC'}') or CC2 ('{cc2_net or 'NC'}')! Connect each via an independent 5.1kΩ pull-down resistor to GND for 5V Sink detection.",
+                    }
+                )
+
+        # G8.5: WS2812B RGB LED powered from 3.3V (datasheet VDD min = 3.5V~3.7V, needs 5V + level shift!)
+        if "WS2812" in mpn:
+            for pno, pinfo in pmap.items():
+                pname = str((pinfo or {}).get("name") or "").upper()
+                pnet = str((pinfo or {}).get("net") or "").strip().upper()
+                if (pname in {"VDD", "VCC", "1"} or pno == "1") and re.search(r"(3V3|3P3|3\.3V|1V8)", pnet):
+                    warnings.append(
+                        {
+                            "gate": "G8_WS2812_UNDERVOLTAGE",
+                            "item": f"{des}.Pin{pno}",
+                            "msg": f"WS2812B LED '{des}' VDD is powered by '{pnet}' (<3.5V min datasheet spec)! Power VDD from 5V (VBUS_5V) and drive DIN via a 3.3V->5V level shifter (e.g. 74AHCT1G125) or diode drop.",
+                        }
+                    )
+
+        # G8.6: Class-D audio amplifier (NS4150/PAM8403/HT6872) missing series gain-setting input resistors
+        if re.search(r"(NS4150|PAM8403|HT6872|MAX98357)", mpn) and "MAX98357" not in mpn:
+            in_nets = {
+                str((pinfo or {}).get("net") or "").strip()
+                for _pno, pinfo in pmap.items()
+                if any(k in str((pinfo or {}).get("name") or "").upper() for k in ("INP", "INN", "IN+", "IN-"))
+            }
+            for inet in in_nets:
+                if not inet or inet.upper() == "NC":
+                    continue
+                peers = [d for d, _pn, _pname in net_to_pins.get(inet, []) if d != des]
+                if peers and all(d.startswith("C") for d in peers):
+                    has_series_res = False
+                    for c_des in peers:
+                        c_pmap = (by_des.get(c_des) or {}).get("pinInfoMap") or {}
+                        for _cpno, cpinfo in c_pmap.items():
+                            c_net = str((cpinfo or {}).get("net") or "").strip()
+                            if c_net and c_net != inet:
+                                if any(pd.startswith("R") for pd, _, _ in net_to_pins.get(c_net, [])):
+                                    has_series_res = True
+                    if not has_series_res:
+                        warnings.append(
+                            {
+                                "gate": "G8_CLASS_D_AMP_NO_INPUT_RES",
+                                "item": f"{des} ({inet})",
+                                "msg": f"Analog Class-D amp '{des}' input net '{inet}' connects only to coupling capacitor(s) {peers} with no series gain-setting resistor (Ri)! Add 10kΩ~20kΩ series resistors between coupling cap and INP/INN to prevent excessive gain clipping.",
+                            }
+                        )
+
+    if len(uln_drivers) >= 2 and sum(cnt for _, cnt in uln_drivers) <= 7:
+        warnings.append(
+            {
+                "gate": "G8_UNDERUTILIZED_MULTI_CHANNEL_IC",
+                "item": ", ".join(d for d, _ in uln_drivers),
+                "msg": (
+                    f"{len(uln_drivers)} multi-channel Darlington arrays ({', '.join(f'{d}({c}ch)' for d, c in uln_drivers)}) "
+                    f"drive only {sum(cnt for _, cnt in uln_drivers)} total channel(s) <= 7! Consolidate onto ONE ULN2003 or use discrete SOT-23 NPN transistors."
+                ),
+            }
+        )
+
     pinmux_res = validate_mcu_and_board_pinmux(enet)
     errors.extend(pinmux_res["errors"])
     warnings.extend(pinmux_res["warnings"])

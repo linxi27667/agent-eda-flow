@@ -38,6 +38,7 @@ from .eda_client_bridge import (
     client_doctor,
     find_verified_device_pinout,
     hydrate_device_pinout_live,
+    lcsc_search_parts,
 )
 from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
@@ -68,20 +69,34 @@ POWER_RAILS_UP = {
     "VCC5V",
     "VDD5V",
     "VBUS",
+    "VBUS_5V",
+    "V5V",
     "VCC3V8",
     "VDD3V3",
     "VCC3V3",
+    "V3V3",
     "VDD3V3_ETH",
     "VDDA_3V3",
+    "VDD1V8",
+    "V1V8",
+    "VDD_HP",
+    "V1V2",
 }
 GND_RAILS_DOWN = {"GND", "AGND", "PGND", "DGND"}
 
 
+_POWER_VOLT_RE = re.compile(
+    r"^\+?(?:1V[0-9]|1\.[0-9]V|2V[58]|3V[038]|3\.3V|5V|5\.0V|12V|24V)(?:_[A-Z0-9]+)?$",
+    re.IGNORECASE,
+)
+
+
 def _is_power_up_net(net: str) -> bool:
-    u = (net or "").upper()
-    return (
+    u = (net or "").strip().upper()
+    return bool(
         u in POWER_RAILS_UP
-        or u.startswith(("VCC", "VDD", "24V_EXT", "VCC5V_ISO", "VDD3V3_ISO"))
+        or u.startswith(("VCC", "VDD", "24V_EXT", "VCC5V_ISO", "VDD3V3_ISO", "AVDD", "DVDD", "PVDD", "VDDA"))
+        or _POWER_VOLT_RE.match(u)
     )
 
 
@@ -264,8 +279,23 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
     norm_parts: list[dict[str, Any]] = []
 
     # 1. Expand Agent-requested `block_instances` (each with explicit Agent-chosen `port_bindings`, `pin_overrides`, and `sheet`)
+    # First pre-scan `ind.io.relay_220vac_uln2003` instances on the same (sheet, COIL_5V, GND) so
+    # 2..7 relays share ONE 7-channel ULN2003 driver instead of wasting one ULN2003 per relay!
+    raw_block_instances = list(spec.get("block_instances") or [])
+    relay_group_counts: dict[tuple[int, str, str], int] = {}
+    for bi in raw_block_instances:
+        if str(bi.get("block_id") or "").strip() == "ind.io.relay_220vac_uln2003" and not (bi.get("pin_overrides") or {}):
+            bindings_pre = {str(k): str(v) for k, v in (bi.get("port_bindings") or {}).items()}
+            rkey = (
+                int(bi.get("sheet", 1)),
+                bindings_pre.get("COIL_5V", "VCC5V").strip().upper(),
+                bindings_pre.get("GND", "GND").strip().upper(),
+            )
+            relay_group_counts[rkey] = relay_group_counts.get(rkey, 0) + 1
+    shared_uln_pools: dict[tuple[int, str, str], dict[str, Any]] = {}
+
     auto_nc_candidates: list[tuple[dict[str, Any], str, str]] = []
-    for bi in spec.get("block_instances") or []:
+    for bi in raw_block_instances:
         bid = str(bi["block_id"]).strip()
         inst_idx = int(bi.get("instance", 0))
         bindings = {str(k): str(v) for k, v in (bi.get("port_bindings") or {}).items()}
@@ -274,6 +304,16 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         sheet_no = int(bi.get("sheet", 1))
         # Older schematic specs and their ECOs retain their original BOM; carbon-a3 and datasheet-v1 include reference output caps.
         inst = instantiate_block(bid, instance_idx=inst_idx, port_bindings=bindings, include_reference_parts=include_ref_parts)
+        rkey_cur = (
+            sheet_no,
+            inst["resolved_ports"].get("COIL_5V", "VCC5V").strip().upper(),
+            inst["resolved_ports"].get("GND", "GND").strip().upper(),
+        )
+        coalesce_uln = (
+            bid == "ind.io.relay_220vac_uln2003"
+            and not pin_overrides
+            and relay_group_counts.get(rkey_cur, 0) >= 2
+        )
         default_only_nets = {
             net_val
             for port_k, net_val in inst["resolved_ports"].items()
@@ -282,11 +322,40 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         b_part_ids: list[str] = []
         for p_idx, pt in enumerate(inst["parts"]):
             pref = str(pt["ref_prefix"]).upper()
+            part_pins = {str(k): str(v) for k, v in (pt.get("pins") or {}).items()}
+            if coalesce_uln and pref == "U" and "ULN2003" in str(pt.get("mpn") or "").upper():
+                pool = shared_uln_pools.get(rkey_cur)
+                if pool is None or pool["next_ch"] > 7:
+                    n_idx = ref_counters.get(pref, 0) + 1
+                    ref_counters[pref] = n_idx
+                    u_ref = f"{pref}{n_idx}"
+                    u_obj = {
+                        "id": u_ref,
+                        "ref_prefix": pref,
+                        "mpn": str(pt["mpn"]),
+                        "lcsc": str(pt.get("lcsc") or ""),
+                        "value": str(pt.get("value") or pt["mpn"]),
+                        "footprint": pt.get("footprint") or "",
+                        "dnp": bool(pt.get("dnp", False)),
+                        "role": str(pt.get("role") or ""),
+                        "sheet": sheet_no,
+                        "pins": part_pins,
+                    }
+                    norm_parts.append(u_obj)
+                    norm_blocks.append({"title": "220VAC继电器驱动 (ULN2003)", "parts": [u_ref], "sheet": sheet_no})
+                    shared_uln_pools[rkey_cur] = {"part": u_obj, "next_ch": 2}
+                else:
+                    ch = pool["next_ch"]
+                    pool["next_ch"] = ch + 1
+                    in_net = part_pins.get("1", "NC")
+                    out_net = part_pins.get("16", "NC")
+                    pool["part"]["pins"][str(ch)] = in_net
+                    pool["part"]["pins"][str(17 - ch)] = out_net
+                continue
             n_idx = ref_counters.get(pref, 0) + 1
             ref_counters[pref] = n_idx
             refdes = f"{pref}{n_idx}"
             b_part_ids.append(refdes)
-            part_pins = {str(k): str(v) for k, v in (pt.get("pins") or {}).items()}
             overridden_pnums: set[str] = set()
             v_alias_keys: list[str] = []
             v_hit_ov = find_verified_device_pinout(str(pt.get("lcsc") or pt["mpn"]), include_hydrated=False)
@@ -343,7 +412,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
                 "dnp": bool(ep.get("dnp", False)),
                 "role": str(ep.get("role") or ""),
                 "sheet": sheet_no,
-                "pins": {str(k): str(v) for k, v in (ep.get("pins") or {}).items()},
+                "pins": {str(k): (str(v).lstrip("@") if str(v).startswith("@") else str(v)) for k, v in (ep.get("pins") or {}).items()},
                 "pin_defs": ep.get("pin_defs"),
                 "pinout_source": ep.get("pinout_source"),
             }
@@ -855,6 +924,37 @@ def build_schematic_from_spec(
 
     for pt in norm_parts:
         pt, was_auto_std = standardize_part_spec(pt)
+        # Live passive auto-resolver: if a 2-pin passive omitted `lcsc` and wasn't in `standard_parts.json`
+        # (e.g. E96 `45.3kΩ 0603`, `4.02kΩ 0603`, `220Ω 0603`, `1pF 0402`), look up a real non-C99 SMD part
+        # via cached live `SYS_LIB` search instead of letting `build.js` crash or grab a random TH axial part!
+        if (
+            use_client_lib
+            and not pt.get("lcsc")
+            and pt.get("ref_prefix") in {"R", "C", "L", "D", "LED", "F"}
+            and len(pt.get("pins") or {}) == 2
+        ):
+            val_q = str(pt.get("value") or pt.get("mpn") or "").strip().replace("Ω", "").replace("ω", "")
+            fp_s = str(pt.get("footprint") or "").strip().upper()
+            pkg_m = re.search(r"(0402|0603|0805|1206|1210|SMA|SMB|SMC|SOD-123|SOD-323)", fp_s)
+            pkg_tok = pkg_m.group(1) if pkg_m else ("0603" if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
+            if val_q:
+                q_live = f"{val_q} {pkg_tok}".strip()
+                lres = lcsc_search_parts(q_live, live=True, limit=12)
+                for cand in lres.get("items") or []:
+                    c_lcsc = str(cand.get("lcsc") or "").strip().upper()
+                    c_fp = str(cand.get("footprint") or "").upper()
+                    if not c_lcsc or re.match(r"^C99\d{6,}$", c_lcsc):
+                        continue
+                    if pkg_tok and pkg_tok not in c_fp and ("-TH" in c_fp or "AXIAL" in c_fp):
+                        continue
+                    pt["lcsc"] = c_lcsc
+                    if cand.get("mpn"):
+                        pt["mpn"] = str(cand["mpn"])
+                    if cand.get("footprint"):
+                        pt["supplier_footprint"] = str(cand["footprint"])
+                    pt["supplier"] = "LCSC"
+                    was_auto_std = True
+                    break
         if was_auto_std:
             auto_standardized_parts.append(f"{pt['id']}:{pt.get('lcsc')}({pt.get('mpn')})")
         d_entry = _build_design_part_entry(
@@ -1073,6 +1173,152 @@ def build_schematic_from_spec(
 
     if not geom_res["ok"] or not isinstance(geom_res["data"], dict):
         raise RuntimeError(f"eprj3 --geometry probe failed: {geom_res['stderr'] or geom_res['stdout']}")
+
+    # Universal SYS_LIB 2-Pin Orientation Self-Calibration:
+    # Some EasyEDA Pro SYS_LIB passive symbols (e.g. C371977 0402 cap) are drawn natively VERTICAL at rot=0
+    # rather than horizontal. Probe true pin vectors and auto-calibrate rotation so every shunt/decoupling
+    # passive stands strictly vertical (power UP, GND DOWN) and every series passive stays strictly horizontal!
+    if use_client_lib and not block_placements:
+        recalibrated = 0
+        for gp in geom_res["data"].get("parts") or []:
+            ref = str(gp.get("ref") or "")
+            if ref not in sch_place or ref in rotations:
+                continue
+            pref_m = re.match(r"^([A-Za-z]+)", ref)
+            pref = pref_m.group(1).upper() if pref_m else ""
+            gpins = gp.get("pins") or []
+            if pref not in {"R", "C", "L", "FB", "D", "TVS", "LED", "F"} or len(gpins) != 2:
+                continue
+            cur_rot = int(sch_place[ref][2]) % 360
+            cx, cy = float(gp.get("at", [0, 0])[0]), float(gp.get("at", [0, 0])[1])
+            p_a, p_b = gpins[0], gpins[1]
+            ax, ay = float(p_a["sheetAt"][0]) - cx, float(p_a["sheetAt"][1]) - cy
+            bx, by = float(p_b["sheetAt"][0]) - cx, float(p_b["sheetAt"][1]) - cy
+            na, nb = str(p_a.get("net") or "").strip(), str(p_b.get("net") or "").strip()
+            want_vert = cur_rot in (90, 270)
+            is_vert_now = abs(ay - by) > abs(ax - bx) + 1.0
+            is_horiz_now = abs(ax - bx) > abs(ay - by) + 1.0
+            # Recover native rot=0 pin offsets by inverse-rotating current world offsets by -cur_rot
+            rad_inv = math.radians(-cur_rot)
+            ci, si = math.cos(rad_inv), math.sin(rad_inv)
+            rax, ray = ax * ci - ay * si, ax * si + ay * ci
+            rbx, rby = bx * ci - by * si, bx * si + by * ci
+
+            def _rot_pt(rx: float, ry: float, deg: int) -> tuple[float, float]:
+                r = math.radians(deg)
+                return rx * math.cos(r) - ry * math.sin(r), rx * math.sin(r) + ry * math.cos(r)
+
+            need_fix = (want_vert and not is_vert_now) or ((not want_vert) and not is_horiz_now)
+            if want_vert and is_vert_now:
+                # Also verify GND is DOWN (-Y) and POWER is UP (+Y)
+                if (_is_gnd_down_net(na) and ay > by + 1.0) or (_is_gnd_down_net(nb) and by > ay + 1.0):
+                    need_fix = True
+                elif (_is_power_up_net(na) and not _is_power_up_net(nb) and ay < by - 1.0) or (
+                    _is_power_up_net(nb) and not _is_power_up_net(na) and by < ay - 1.0
+                ):
+                    need_fix = True
+            if need_fix:
+                best_r = cur_rot
+                for cand_r in (0, 90, 180, 270):
+                    cax, cay = _rot_pt(rax, ray, cand_r)
+                    cbx, cby = _rot_pt(rbx, rby, cand_r)
+                    if want_vert:
+                        if abs(cay - cby) <= abs(cax - cbx) + 1.0:
+                            continue
+                        if _is_gnd_down_net(na) and cay > cby:
+                            continue
+                        if _is_gnd_down_net(nb) and cby > cay:
+                            continue
+                        if _is_power_up_net(na) and not _is_power_up_net(nb) and cay < cby:
+                            continue
+                        if _is_power_up_net(nb) and not _is_power_up_net(na) and cby < cay:
+                            continue
+                        best_r = cand_r
+                        break
+                    else:
+                        if abs(cax - cbx) > abs(cay - cby) + 1.0:
+                            best_r = cand_r
+                            break
+                if best_r != cur_rot:
+                    sch_place[ref][2] = best_r
+                    recalibrated += 1
+
+        # Real SYS_LIB Body Overlap Guard: when an IC only declares a subset of its physical pins
+        # (e.g. 18 connected pins on a 100-pin LQFP), pre-geometry estimation underestimates its real
+        # SYS_LIB symbol height. Push any overlapping non-Carbon satellite cleanly below the IC body!
+        protected_refs: set[str] = {
+            r for pl, _ in [*(carbon_blocks or {}).values(), *(buck_blocks or {}).values()] for r in pl
+        }
+        gparts_by_sheet: dict[int, list[tuple[str, int, tuple[float, float, float, float]]]] = {}
+        for gp in geom_res["data"].get("parts") or []:
+            ref = str(gp.get("ref") or "")
+            if ref not in sch_place:
+                continue
+            s_no = int(gp.get("sheet", 1))
+            gpins = gp.get("pins") or []
+            p_at = gp.get("place") or gp.get("at") or [sch_place[ref][0], sch_place[ref][1], 0]
+            cx, cy = float(p_at[0]), float(p_at[1])
+            gbb = gp.get("bbox") or {}
+            xs = [cx - 12.0, cx + 12.0]
+            ys = [cy - 12.0, cy + 12.0]
+            if isinstance(gbb, dict) and {"x1", "y1", "x2", "y2"} <= set(gbb):
+                xs.extend([cx + float(gbb["x1"]), cx + float(gbb["x2"])])
+                ys.extend([cy + float(gbb["y1"]), cy + float(gbb["y2"])])
+            for p in gpins:
+                xs.append(float(p["sheetAt"][0]))
+                ys.append(float(p["sheetAt"][1]))
+            bb = (min(xs), min(ys), max(xs), max(ys))
+            gparts_by_sheet.setdefault(s_no, []).append((ref, len(gpins), bb))
+        for _s_no, items in gparts_by_sheet.items():
+            anchors = [(r, pc, bb) for r, pc, bb in items if pc >= 8]
+            if not anchors:
+                continue
+            pushed_bot_xs: list[float] = []
+            pushed_top_xs: list[float] = []
+            for oref, opc, obb in items:
+                if oref in protected_refs:
+                    continue
+                hit_anchors = [
+                    abb for aref, apc, abb in anchors
+                    if aref != oref and opc < apc
+                    and min(obb[2], abb[2] + 35.0) > max(obb[0], abb[0] - 35.0)
+                    and min(obb[3], abb[3] + 35.0) > max(obb[1], abb[1] - 35.0)
+                ]
+                if not hit_anchors:
+                    continue
+                ocy = 0.5 * (obb[1] + obb[3])
+                acy = 0.5 * (min(abb[1] for abb in hit_anchors) + max(abb[3] for abb in hit_anchors))
+                oh = max(40.0, obb[3] - obb[1])
+                new_x = float(sch_place[oref][0])
+                if ocy >= acy:
+                    highest_y = max(abb[3] for abb in hit_anchors)
+                    new_y = math.ceil((highest_y + oh / 2.0 + 75.0) / 10.0) * 10.0
+                    while any(abs(new_x - px) < 75.0 for px in pushed_top_xs):
+                        new_x += 80.0
+                    pushed_top_xs.append(new_x)
+                else:
+                    lowest_y = min(abb[1] for abb in hit_anchors)
+                    new_y = math.floor((lowest_y - oh / 2.0 - 75.0) / 10.0) * 10.0
+                    while any(abs(new_x - px) < 75.0 for px in pushed_bot_xs):
+                        new_x += 80.0
+                    pushed_bot_xs.append(new_x)
+                sch_place[oref][0] = new_x
+                sch_place[oref][1] = new_y
+                recalibrated += 1
+
+        if recalibrated > 0:
+            draft_design["sch"]["place"] = sch_place
+            draft_path2 = board_dir.parent / f"_{board_dir.name}_draft_geom2.json"
+            draft_path2.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                geom_flags2 = ["--design", str(draft_path2), "--dir", str(board_dir), "--geometry"]
+                if schematic_only:
+                    geom_flags2.append("--schematic-only")
+                geom_res2 = run_eprj3_script("build", geom_flags2)
+            finally:
+                draft_path2.unlink(missing_ok=True)
+            if geom_res2["ok"] and isinstance(geom_res2["data"], dict):
+                geom_res = geom_res2
 
     if not schematic_only and (geom_res["data"].get("footprints") or []):
         explicit_board = bool(board_cfg.get("width_mil") and board_cfg.get("height_mil"))
@@ -1529,7 +1775,16 @@ def patch_schematic_project(
             parts_by_id[ref_id]["pins"][str(pno)] = str(new_net) if new_net else "NC"
 
     # 3. Update component properties (`value`, `lcsc`, `mpn`, `footprint`, `dnp`, `pins`)
-    for ref_id, prop_updates in (patch.get("update_parts") or {}).items():
+    raw_up = patch.get("update_parts") or {}
+    if isinstance(raw_up, list):
+        norm_up: dict[str, dict[str, Any]] = {}
+        for item in raw_up:
+            if isinstance(item, dict):
+                rid = str(item.get("id") or item.get("ref") or item.get("designator") or "").strip()
+                if rid:
+                    norm_up[rid] = item
+        raw_up = norm_up
+    for ref_id, prop_updates in raw_up.items():
         if ref_id not in parts_by_id:
             raise KeyError(f"update_parts target designator '{ref_id}' does not exist in project")
         tgt = parts_by_id[ref_id]

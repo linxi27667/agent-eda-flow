@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -340,13 +341,48 @@ def lcsc_search_parts(
 
     live_used = False
     live_error: Any = None
-    if live and not basic_only:
-        args_cmd = ["search", "--lcsc", lcsc.strip()] if lcsc else ["search", "--q", q_eff, "--limit", str(max(1, min(limit, 30)))]
-        res = run_eprj3_script("eda", args_cmd)
-        payload = res.get("data") if isinstance(res.get("data"), dict) else {}
-        if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
+    # Short-circuit live query if exact `lcsc` was already resolved locally (avoids 8.5s client roundtrip!)
+    exact_lcsc_hit = bool(lcsc and lcsc.strip().upper() in seen_keys)
+    if live and not basic_only and not exact_lcsc_hit:
+        cache_file = Path.home() / ".agent-eda-cache" / "syslib_search_cache.json"
+        cache_key = f"LCSC:{lcsc.strip().upper()}" if lcsc else f"Q:{q_eff.lower()}:{max(1, min(limit, 30))}"
+        search_cache: dict[str, Any] = {}
+        try:
+            if cache_file.is_file():
+                search_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            search_cache = {}
+
+        raw_items: list[dict[str, Any]] | None = None
+        if cache_key in search_cache and isinstance(search_cache[cache_key], list):
+            raw_items = search_cache[cache_key]
             live_used = True
-            for raw in payload["value"].get("items") or []:
+        else:
+            args_cmd = ["search", "--lcsc", lcsc.strip()] if lcsc else ["search", "--q", q_eff, "--limit", str(max(1, min(limit, 30)))]
+            res = run_eprj3_script("eda", args_cmd)
+            payload = res.get("data") if isinstance(res.get("data"), dict) else {}
+            if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
+                live_used = True
+                raw_items = list(payload["value"].get("items") or [])
+                # Smart fallback: if multi-word query returned 0 hits, retry the leading MPN/part token!
+                if not raw_items and not lcsc and " " in q_eff:
+                    first_tok = q_eff.split()[0]
+                    if len(first_tok) >= 3:
+                        res2 = run_eprj3_script("eda", ["search", "--q", first_tok, "--limit", str(max(1, min(limit, 30)))])
+                        pay2 = res2.get("data") if isinstance(res2.get("data"), dict) else {}
+                        if res2["ok"] and pay2.get("ok") and isinstance(pay2.get("value"), dict):
+                            raw_items = list(pay2["value"].get("items") or [])
+                try:
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    search_cache[cache_key] = raw_items
+                    cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
+            else:
+                live_error = payload.get("error") or res.get("stderr") or "Live EasyEDA client search unavailable"
+
+        if raw_items:
+            for raw in raw_items:
                 sup = str(raw.get("supplierId") or "")
                 mpn = str(raw.get("manufacturerPart") or raw.get("name") or "")
                 key = (sup or mpn).upper()
@@ -354,25 +390,51 @@ def lcsc_search_parts(
                     continue
                 if key:
                     seen_keys.add(key)
-                items.append(
-                    {
-                        "id": f"syslib.{sup.lower() or mpn.lower()}",
-                        "category": category or "sys_lib",
-                        "value": mpn,
-                        "mpn": mpn,
-                        "lcsc": sup,
-                        "deviceUuid": raw.get("uuid", ""),
-                        "libraryUuid": raw.get("libraryUuid", "0819f05c4eef4c71ace90d822a990e87"),
-                        "footprint": raw.get("footprintName", ""),
-                        "symbolName": raw.get("symbolName", ""),
-                        "basic": False,
-                        "hasVerifiedPinout": True,
-                        "notes": raw.get("description", ""),
-                        "source": "easyeda_sys_lib_live",
-                    }
-                )
-        else:
-            live_error = payload.get("error") or res.get("stderr") or "Live EasyEDA client search unavailable"
+                is_c99 = bool(re.match(r"^C99\d{6,}$", sup.upper()))
+                entry: dict[str, Any] = {
+                    "id": f"syslib.{sup.lower() or mpn.lower()}",
+                    "category": category or "sys_lib",
+                    "value": mpn,
+                    "mpn": mpn,
+                    "lcsc": sup,
+                    "deviceUuid": raw.get("uuid", ""),
+                    "libraryUuid": raw.get("libraryUuid", "0819f05c4eef4c71ace90d822a990e87"),
+                    "footprint": raw.get("footprintName", ""),
+                    "symbolName": raw.get("symbolName", ""),
+                    "basic": False,
+                    "hasVerifiedPinout": True,
+                    "notes": raw.get("description", ""),
+                    "source": "easyeda_sys_lib_live",
+                }
+                if is_c99:
+                    entry["nonStandardPrivateCode"] = True
+                    entry["warning"] = "Non-standard C99* private code — prefer a standard LCSC stock code if available"
+                items.append(entry)
+
+    # Always rank curated/verified, package-matched SMD & standard LCSC stock codes AHEAD of C99* private codes!
+    req_smd_m = re.search(r"\b(0402|0603|0805|1206|1210)\b", q_eff)
+    req_smd = req_smd_m.group(1) if req_smd_m else ""
+
+    def _sort_rank(it: dict[str, Any]) -> tuple[int, int, int, int]:
+        sup_u = str(it.get("lcsc") or "").upper()
+        is_c99 = 1 if re.match(r"^C99\d{6,}$", sup_u) else 0
+        fp_u = str(it.get("footprint") or "").upper()
+        pkg_pen = 0
+        if req_smd:
+            if req_smd in fp_u:
+                pkg_pen = 0
+            elif "-TH" in fp_u or "AXIAL" in fp_u or "0201" in fp_u:
+                pkg_pen = 2
+            else:
+                pkg_pen = 1
+        src_rank = 0 if it.get("source") in {"curated_verified", "verified_pinout_catalog"} else 1
+        basic_rank = 0 if it.get("basic") else 1
+        return (is_c99, pkg_pen, src_rank, basic_rank)
+
+    items.sort(key=_sort_rank)
+    for it in items:
+        if it.get("category") in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"} or it.get("pinCount") == 2:
+            it.setdefault("pinNote", "2-pin passive (pins 1 & 2) — no need to call eda_lcsc_pins")
 
     return {
         "ok": True,
@@ -384,12 +446,39 @@ def lcsc_search_parts(
     }
 
 
+def _pins_cache_path() -> Path:
+    return Path.home() / ".agent-eda-cache" / "syslib_pins_cache.json"
+
+
+def _load_pins_cache() -> dict[str, Any]:
+    p = _pins_cache_path()
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_pins_cache(cache: dict[str, Any]) -> None:
+    p = _pins_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
 def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
     """Return authoritative physical pin numbers & names for a component (`Cxxxx` or MPN)."""
     ident = (identifier or "").strip()
     if not ident:
         return {"ok": False, "error": "Component identifier (LCSC C-code or MPN) is required"}
 
+    ident_up = ident.upper()
     if not live:
         cached = find_verified_device_pinout(ident)
         if cached is not None:
@@ -405,6 +494,30 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                 "pinCount": len(cached.get("pins") or []),
                 "pins": cached.get("pins") or [],
             }
+    # Fast-path for verified 2-pin passives in standard catalog (0.001s vs 8.7s!)
+    from .parts_catalog import _load_merged_catalog_parts
+    for pt in _load_merged_catalog_parts():
+        if (
+            str(pt.get("lcsc") or "").upper() == ident_up
+            or str(pt.get("mpn") or "").upper() == ident_up
+        ):
+            cat = str(pt.get("category") or "").lower()
+            if cat in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"}:
+                p1, p2 = ("K", "A") if cat in {"diode", "led"} else ("1", "2")
+                return {
+                    "ok": True,
+                    "source": "standard_2pin_passive_fastpath",
+                    "mpn": pt.get("mpn") or ident,
+                    "lcsc": pt.get("lcsc") or ident,
+                    "footprintName": pt.get("footprint") or "",
+                    "pin_count": 2,
+                    "pinCount": 2,
+                    "pins": [{"num": "1", "name": p1, "side": "left"}, {"num": "2", "name": p2, "side": "right"}],
+                }
+    # Disk cache of live EasyEDA SYS_LIB pin queries (reused across live/cached calls for <1ms hits!)
+    pcache = _load_pins_cache()
+    if ident_up in pcache and isinstance(pcache[ident_up], dict):
+        return dict(pcache[ident_up])
 
     flag = "--lcsc" if ident.upper().startswith("C") and ident[1:].isdigit() else "--q"
     res = run_eprj3_script("eda", ["pins", flag, ident])
@@ -412,7 +525,7 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
     if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
         val = payload["value"]
         p_cnt = int(val.get("pinCount", len(val.get("pins") or [])))
-        return {
+        out_res = {
             "ok": True,
             "source": "easyeda_sys_lib_live",
             "mpn": val.get("device"),
@@ -431,6 +544,12 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                 for p in (val.get("pins") or [])
             ],
         }
+        pcache = _load_pins_cache()
+        pcache[ident.upper()] = out_res
+        if out_res.get("lcsc"):
+            pcache[str(out_res["lcsc"]).upper()] = out_res
+        _save_pins_cache(pcache)
+        return out_res
 
     # Fallback to snapshot if live client wasn't running
     cached = find_verified_device_pinout(ident)

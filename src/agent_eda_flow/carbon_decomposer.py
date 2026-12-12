@@ -65,7 +65,7 @@ def _two_pin_nets(dp: dict[str, Any]) -> tuple[str, str] | None:
 
 def _short_block_prefix(title: str, hero_mpn: str) -> str:
     t = str(title or "").strip()
-    for kw in ("STM32H750", "STM32F407", "STM32F103", "ESP32-S3", "ESP32", "LAN8720A", "LAN8720", "PN532", "EG800AK"):
+    for kw in ("STM32H750", "STM32F407", "STM32F103", "ESP32-P4", "ESP32-C6", "ESP32-S3", "ESP32", "LAN8720A", "LAN8720", "PN532", "EG800AK", "CH343P", "ES8311"):
         if kw.lower() in t.lower() or kw.lower() in hero_mpn.lower():
             return kw
     m = re.match(r"^([A-Za-z0-9_-]{3,12})", hero_mpn.strip())
@@ -78,9 +78,11 @@ def _already_whole_block_carbon(blk_parts: list[dict[str, Any]]) -> bool:
     if any(is_tps54360(p.get("name") or "") for p in blk_parts):
         return True
     if re.search(
-        r"(?:TLV1117|AMS1117|AP2114|ME6217|MIC29302|EL357|PC817|IRFR5305|ULN2003|TBD62003|"
+        r"(?:TLV1117|AMS1117|AP2114|ME6217|ME6211|ME6206|RT9080|RT9013|XC6206|TLV700|MIC29302|"
+        r"SY8089|TLV62569|MP1605|RY9121|MT3410|TPS5622|TPS5632|ETA3409|"
+        r"EL357|PC817|IRFR5305|ULN2003|TBD62003|"
         r"INA226|INA219|THVD14\d\d|MAX3?485|TCAN10\d\d|TJA10\d\d|TYPE-C|USB-C|USBLC6|"
-        r"LM358|MB85RC|FM24CL|AT24C|W25Q)",
+        r"U\.FL|IPEX|LM358|MB85RC|FM24CL|AT24C|W25Q)",
         mpns,
         re.I,
     ):
@@ -119,6 +121,29 @@ def decompose_carbon_subblocks(
     for blk in norm_blocks:
         pids = [str(r) for r in blk.get("parts") or [] if str(r) in dp_by_id]
         blk_dps = [dp_by_id[r] for r in pids]
+        # Split standalone mixed blocks combining a passive crystal (`X*` + 2 load caps) with unrelated reset/pullup parts
+        # so the crystal hits Carbon `_detect_crystal` cleanly and reset/strap hits `_detect_passive_bank`!
+        xtal_refs = [r for r in pids if _ref_prefix(r) in {"X", "Y"}]
+        has_hero_in_blk = any(_ref_prefix(r) == "U" and _part_pin_count(dp_by_id[r]) >= 16 for r in pids)
+        if len(xtal_refs) == 1 and not has_hero_in_blk and len(pids) >= 4 and not _already_whole_block_carbon(blk_dps):
+            xr = xtal_refs[0]
+            xn = {str(v).strip().upper() for v in (dp_by_id[xr].get("pins") or {}).values() if _is_conn(str(v))}
+            x_sig = {n for n in xn if not _is_gnd(n) and not _is_pwr(n)}
+            if len(x_sig) == 2 and not any(_is_pwr(n) for n in xn):
+                x_grp = [xr]
+                for peer in pids:
+                    if peer == xr:
+                        continue
+                    pnets = {str(v).strip().upper() for v in (dp_by_id[peer].get("pins") or {}).values() if _is_conn(str(v))}
+                    if _ref_prefix(peer) in {"C", "R"} and (pnets & x_sig) and not _is_locked_with_any(peer, set(pids) - {xr, peer}):
+                        x_grp.append(peer)
+                other_grp = [r for r in pids if r not in x_grp]
+                if len(x_grp) >= 3 and other_grp:
+                    base_t = str(blk.get("title") or "晶振").strip()
+                    out_blocks.append({"sheet": int(blk["sheet"]), "title": f"{base_t.split('与')[0].strip()} 晶振" if "晶振" not in base_t.split("与")[0] else base_t.split("与")[0].strip(), "parts": x_grp})
+                    out_blocks.append({"sheet": int(blk["sheet"]), "title": f"{base_t.split('与')[-1].strip()}" if "与" in base_t else f"{base_t} 复位配置", "parts": other_grp})
+                    continue
+
         if len(pids) <= 6 or _already_whole_block_carbon(blk_dps):
             out_blocks.append(copy.deepcopy(blk))
             continue
@@ -505,12 +530,12 @@ def _detect_decoupling_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str,
         else:
             cap_start_x = cur_x + (30.0 if not _is_pwr(rail) else 15.0)
         for i, c_ref in enumerate(clist):
-            _put_2p(placed, rows, c_ref, cap_start_x + i * 45.0, -10.0, rail)
+            _put_2p(placed, rows, c_ref, cap_start_x + i * 65.0, -10.0, rail)
         group_specs.append({
             "rail": rail, "gnd": gnd, "caps": clist,
             "bead": binfo[0] if binfo else None, "bead_in": binfo[1] if binfo else None,
         })
-        cur_x = cap_start_x + max(1, len(clist)) * 45.0 + 45.0
+        cur_x = cap_start_x + max(1, len(clist)) * 65.0 + 45.0
 
     # Any standalone bead without output caps
     used_beads = {g["bead"] for g in group_specs if g["bead"]}

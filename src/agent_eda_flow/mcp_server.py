@@ -1109,7 +1109,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         )
     if name == "eda_parts_search":
         if args.get("resolve"):
-            return resolve_part_by_lcsc_or_id(str(args["resolve"]))
+            res_ident = str(args["resolve"]).strip()
+            try:
+                return resolve_part_by_lcsc_or_id(res_ident)
+            except KeyError:
+                is_c = res_ident.upper().startswith("C") and res_ident[1:].isdigit()
+                return lcsc_search_parts(
+                    "" if is_c else res_ident,
+                    lcsc=res_ident if is_c else None,
+                    live=True,
+                )
         return lcsc_search_parts(
             str(args.get("query", "")),
             lcsc=args.get("lcsc"),

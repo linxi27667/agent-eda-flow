@@ -95,6 +95,8 @@ uv run agent-eda diff --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco
 3. **电容介质与电阻功率严格降额**：常通限流电阻功耗 $\le 50\%$ 额定功率（`24V/5.1kΩ` 必上 `1206 1/4W`）；晶振/射频/补偿 pF 电容强制 `50V C0G`；`24V` `uF` 级 MLCC 升 `1206 50V X7R` 防直流偏压暴跌；射频并联预留匹配电容与 `Mark-Point-1mm`（`MARK1..4`）设 `addIntoBom=false, addIntoPcb=true`。
 4. **版式与连线零歧义**：模块间信号 100% 用 `>>-` `Off-Page-Connector`（`netports == 0, named_wires == 0`，**先落跨页符再画水平短线**）；未使用引脚打 `noConnected` 蓝 `X`；4 脚无源晶振统一采用「对角反对称 4×独立 `GND`」画法；模块框统一用 `#000000` 黑色虚线棋盘大格并通过零溢出校验。
 
+> **零浪费选型与理性 BOM（`v3.2`）**：常规 2 脚阻容/二极管/LED（`0Ω~1MΩ` 0603、`10pF~22uF` 0603/0805、`SS34`/`1N4148WS`/`S8050`）在 `agent_topology.json` 中直接写 `value` 与 `footprint`、**留空 `lcsc`** 由 `sch-build` 自动绑定 JLCPCB Basic 基础库，严禁逐个对电阻电容调 `eda_parts_search(live=True)` 或 `eda_lcsc_pins`；严禁选用 `C99*` 私有编码；禁止多通道驱动芯片浪费重复（如 1 颗 `ULN2003` 可驱动最多 7 路继电器）；裸芯片 SoC 必须核验核心轨 DC-DC（如 `ESP32-P4 VDD_HP` 接 `1.1–1.25V` Buck 严禁接 `3.3V/5V`）、射频 `ANT` 接 CLC π 匹配+天线座、USB-C `CC1/CC2` 各自独立 `5.1kΩ` 下拉、WS2812B 5V 供电配电平转换、模拟 D 类功放配输入增益串阻。
+
 ### B. 四层工业板布局、布线与 SMT 量产十一条红线
 1. **全四层 `SIGNAL` 正片 + 正片 `POUR`，`L2/L3` 零信号线**：`L1 Top`（水平优先） / `L2 Inner1 GND`（100% 连续参考地） / `L3 Inner2 PWR`（`unary_union` 单块无碎片电源多边形，相邻岛间隙 `20~22 mil`） / `L4 Bottom`（垂直优先）；**严禁内层翻负片 `PLANE`，严禁信号线钻入 `L2/L3` 切碎平面**。
 2. **晶振与屏蔽电感保留 100% 实心 `L2_GND`（ST `AN2867` §7.2 & TI `SLVA477`）**：顶层 `L1` 设 `no-pours`（2D 露出绿色 `L2_GND` 属标准现象），**严禁挖穿晶振或屏蔽电感正下方的 `L2_GND`**；晶振 `L3` 挖空窗外扩包入整圈法拉第地孔环，消除 `~806 MHz` $\lambda/4$ 悬浮谐振条。
