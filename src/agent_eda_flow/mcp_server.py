@@ -157,16 +157,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_place",
-        "description": "Rule-driven PCB placement via optional board-plan.json + Satellite-Bound SA + 220VAC creepage moat + AN2867/SLVA477 keepouts (NO EasyEDA native auto-place).",
+        "description": "Rule-driven PCB placement via optional board-plan.json + Carbon hierarchical layout + AN2867/SLVA477 keepouts (NO EasyEDA native auto-place). On fresh schematic-generated boards without a custom board_plan_path, pass auto_plan=true and auto_resize_board=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
-                "auto_plan": {"type": "boolean", "description": "Auto-synthesize a Carbon-grade datasheet-v1 board-plan.auto.json when no board_plan_path is provided"},
+                "auto_plan": {"type": "boolean", "description": "Auto-synthesize a Carbon-grade datasheet-v1 board-plan.auto.json when no board_plan_path is provided (recommended true on fresh boards)"},
                 "seed": {"type": "integer"},
-                "auto_resize_board": {"type": "boolean"},
+                "auto_resize_board": {"type": "boolean", "description": "Auto-size board outline from total component footprint area (recommended true on fresh boards)"},
             },
             "required": ["project_path"],
         },

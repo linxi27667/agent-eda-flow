@@ -337,13 +337,15 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         if patch.clear_existing_vias and rtype == "VIA" and not is_locked:
             rec_by_id.pop(key, None)
             continue
-        if patch.clear_existing_regions and rtype == "REGION" and (not is_locked or rec_name.startswith(auto_region_prefixes)):
+        is_owned_region = rec_name.startswith(auto_region_prefixes) or bool(body.get("agentEdaOwned")) if body else False
+        if patch.clear_existing_regions and rtype == "REGION" and is_owned_region:
             rec_by_id.pop(key, None)
             continue
+        is_owned_cutout = rec_name.startswith("HV_SLOT_") or bool(body.get("agentEdaOwned")) if body else False
         if patch.clear_existing_cutouts and (
             (rtype == "FILL" and int(body.get("layerId") or 0) == 12)
             or (rtype == "POLY" and str(body.get("polyType") or "") == "BOARD_CUTOUT")
-        ) and (not is_locked or rec_name.startswith("HV_SLOT_")):
+        ) and is_owned_cutout:
             rec_by_id.pop(key, None)
             continue
         if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:

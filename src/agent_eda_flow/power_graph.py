@@ -1,0 +1,880 @@
+"""Generalized DC Power-Path Graph & Revision/Package-Bound Semiconductor Rules (`v3.4`).
+
+Derives physical supply voltages strictly from populated circuit topology (connectors,
+regulators, feedback resistor dividers, series inductors, populated 0-ohm jumpers, and
+SoC internal LDO outputs) — NEVER by guessing voltage from net names or designator names.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+DEFAULT_GROUND_NETS = frozenset({"GND", "VSS", "AGND", "DGND", "PGND", "VSSA", "GNDA"})
+
+ESP32_P4_PSRAM_SOURCE = "ESP32-P4 datasheet §2.6, Table 5-1/5-2"
+ESP32_P4_MIPI_SOURCE = "ESP32-P4 datasheet §2.6, Table 5-2"
+ESP32_P4_DCDC_SOURCE = "ESP32-P4 Hardware Design Guidelines (External DC-DC Control)"
+ESP32_P4_REV_SOURCE = "ESP32-P4 datasheet v1.3 vs v3.x Pin Definitions"
+ESP32_C6_SOURCE = "ESP32-C6 QFN32 datasheet & Hardware Design Guidelines"
+
+
+def _norm_net(value: Any) -> str:
+    return str(value or "").strip().upper()
+
+
+def _is_connected(net: str) -> bool:
+    return net not in {"", "NC", "DNC", "N/C"}
+
+
+def _norm_id(value: Any) -> str:
+    return str(value or "").strip().upper()
+
+
+def parse_resistance_ohms(value: Any, mpn: Any = "") -> float | None:
+    """Parse resistance in Ohms from component `value` (preferred) or `mpn`."""
+    for raw in (value, mpn):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        # Clean whitespace & common Unicode Ohm symbols
+        su = s.replace("Ω", "R").replace("Ω", "R").replace(" ", "")
+        # Pure numeric zero / 0R / 0.0R / 0ohm
+        if re.fullmatch(r"0+(?:\.0+)?(?:[Rr]|[Oo][Hh][Mm][Ss]?)?", su):
+            return 0.0
+        # Explicit unit pattern: 100kR / 100k / 4.02k / 22K / 1M / 10mR / 470R / 100ohm
+        m = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(m|k|K|M|G)?(?:[Rr]|[Oo][Hh][Mm][Ss]?)\b", su)
+        if not m:
+            m = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(m|k|K|M)\b", su)
+        if m:
+            num = float(m.group(1))
+            unit = m.group(2) or ""
+            mult = {"m": 1e-3, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "": 1.0}[unit]
+            return num * mult
+        # Compact R/k/M decimal notation: 4k7, 2R2, 1M5, 0R0
+        m2 = re.search(r"(?<![A-Za-z0-9])(\d+)(R|r|k|K|M)(\d+)(?![A-Za-z0-9])", su)
+        if m2:
+            num = float(f"{m2.group(1)}.{m2.group(3)}")
+            mult = {"r": 1.0, "R": 1.0, "k": 1e3, "K": 1e3, "M": 1e6}[m2.group(2)]
+            return num * mult
+        # Uni-Royal / Yageo 4-digit EIA resistor MPN code (e.g. 0603WAF1003T5E -> 100 * 10^3)
+        m3 = re.search(r"(?:0402|0603|0805|1206)[A-Z]{2,4}(\d{3})(\d)[A-Z]", su.upper())
+        if m3:
+            sig = int(m3.group(1))
+            exp = int(m3.group(2))
+            return float(sig) * (10.0 ** exp)
+        # Plain numeric ohms (e.g. "44000", "22000")
+        if re.fullmatch(r"\d+(?:\.\d+)?", su):
+            return float(su)
+    return None
+
+
+def _is_resistor_part(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> bool:
+    if len(pmap) != 2:
+        return False
+    rp = str(part.get("ref_prefix") or "").upper()
+    if rp == "R" or re.fullmatch(r"R\d+", ref):
+        return True
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    return bool(re.search(r"(0402WAF|0603WAF|0805WAF|1206WAF|RC0603|RC0402|Ω)", mpn_u))
+
+
+def _is_inductor_part(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> bool:
+    if len(pmap) != 2:
+        return False
+    if ref.startswith("LED"):
+        return False
+    rp = str(part.get("ref_prefix") or "").upper()
+    if rp in {"L", "FB"} or re.fullmatch(r"(?:L|FB)\d+", ref):
+        return True
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    return bool(re.search(r"(?:\b\d+(?:\.\d+)?[UNM]H\b|ZENR|ASPI|SWPA|FXL0630|CDRH|NR4018|BLM\d)", mpn_u))
+
+
+def _is_dc_pass_part(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> str | None:
+    """Return DC pass kind ('zero_ohm' | 'fuse' | 'ferrite' | 'diode') if populated 2-pin part passes DC."""
+    if len(pmap) != 2:
+        return None
+    if _is_resistor_part(ref, part, pmap):
+        ohms = parse_resistance_ohms(part.get("value"), part.get("mpn"))
+        if ohms is not None and 0.0 <= ohms <= 1.0:
+            return "zero_ohm"
+        return None
+    rp = str(part.get("ref_prefix") or "").upper()
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    if rp == "F" or re.fullmatch(r"F\d+", ref) or re.search(r"(BSMD|PTC|MF-?MSMF|SMD0805P|FUSE)", mpn_u):
+        return "fuse"
+    if rp == "FB" or re.fullmatch(r"FB\d+", ref) or re.search(r"(BLM\d|FERRITE)", mpn_u):
+        return "ferrite"
+    if (rp == "D" or re.fullmatch(r"D\d+", ref)) and not re.search(r"(TVS|SMBJ|SMCJ|SMAJ|PESD|ESD|USBLC|LED|KT-0603)", mpn_u):
+        if re.search(r"(SS\d{2}|B5819|1N58|MBR|SCHOTTKY|1N4148|BAT54)", mpn_u):
+            return "diode"
+    return None
+
+
+@dataclass
+class RegulatorSpec:
+    kind: str  # "buck_adj" | "ldo_fixed" | "ldo_adj"
+    family: str
+    vref: float | None = None
+    fixed_v: float | None = None
+    vin_pin: str = ""
+    gnd_pin: str = ""
+    en_pin: str = ""
+    sw_pin: str = ""
+    fb_pin: str = ""
+    out_pins: tuple[str, ...] = ()
+    source_label: str = ""
+
+
+def _match_regulator_spec(part: dict[str, Any]) -> RegulatorSpec | None:
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    # Adjustable SOT-23-5 synchronous Bucks (Vref = 0.6 V)
+    if re.search(r"(SY8089|SY8088|TLV62569|TLV62568|MP1605|MP2155|RY9121|MT3410|RT8059)", mpn_u):
+        fam = re.search(r"(SY8089|SY8088|TLV62569|TLV62568|MP1605|MP2155|RY9121|MT3410|RT8059)", mpn_u).group(1)
+        return RegulatorSpec(
+            kind="buck_adj",
+            family=fam,
+            vref=0.6,
+            en_pin="1",
+            gnd_pin="2",
+            sw_pin="3",
+            vin_pin="4",
+            fb_pin="5",
+            source_label=f"{fam} FB",
+        )
+    if re.search(r"(TPS54360|TPS54331|TPS54202|TPS54302)", mpn_u):
+        fam = re.search(r"(TPS54360|TPS54331|TPS54202|TPS54302)", mpn_u).group(1)
+        if fam in {"TPS54202", "TPS54302"}:
+            return RegulatorSpec(
+                kind="buck_adj", family=fam, vref=0.596, gnd_pin="1", sw_pin="2", vin_pin="3", fb_pin="4", en_pin="5", source_label=f"{fam} FB",
+            )
+        return RegulatorSpec(
+            kind="buck_adj", family=fam, vref=0.8, vin_pin="2", en_pin="3", fb_pin="5", gnd_pin="7", sw_pin="8", source_label=f"{fam} FB",
+        )
+    if re.search(r"(MP2315|SY8303)", mpn_u):
+        fam = "MP2315" if "MP2315" in mpn_u else "SY8303"
+        return RegulatorSpec(
+            kind="buck_adj",
+            family=fam,
+            vref=0.8 if fam == "MP2315" else 0.6,
+            vin_pin="2",
+            sw_pin="3",
+            gnd_pin="4",
+            fb_pin="5",
+            en_pin="6",
+            source_label=f"{fam} FB",
+        )
+    # Fixed SOT-23-5 LDOs
+    m_sot5 = re.search(r"(TLV743|ME6211C|ME6217C|RT9080-?|AP2112K-?|XC6206P)(\d{2}|1\.8|2\.5|3\.3|1\.2)", mpn_u)
+    if m_sot5:
+        code = m_sot5.group(2)
+        vmap = {"12": 1.2, "1.2": 1.2, "18": 1.8, "1.8": 1.8, "25": 2.5, "2.5": 2.5, "28": 2.8, "30": 3.0, "33": 3.3, "3.3": 3.3}
+        fv = vmap.get(code)
+        if fv is not None:
+            return RegulatorSpec(
+                kind="ldo_fixed",
+                family=m_sot5.group(1).rstrip("-"),
+                fixed_v=fv,
+                vin_pin="1",
+                gnd_pin="2",
+                en_pin="3",
+                out_pins=("5",),
+                source_label=f"{m_sot5.group(1).rstrip('-')}{code} fixed LDO",
+            )
+    # Fixed 3-pin/4-pin SOT-223 LDOs (AMS1117 / TLV1117 / AP2114H)
+    m_1117 = re.search(r"(AMS1117|TLV1117|LM1117|AP2114H)[-_]?(1\.2|1\.8|2\.5|3\.3|5\.0|33|18|25|50)\b", mpn_u)
+    if m_1117:
+        code = m_1117.group(2)
+        vmap = {"1.2": 1.2, "1.8": 1.8, "18": 1.8, "2.5": 2.5, "25": 2.5, "3.3": 3.3, "33": 3.3, "5.0": 5.0, "50": 5.0}
+        fv = vmap.get(code)
+        if fv is not None:
+            return RegulatorSpec(
+                kind="ldo_fixed",
+                family=m_1117.group(1),
+                fixed_v=fv,
+                gnd_pin="1",
+                out_pins=("2", "4"),
+                vin_pin="3",
+                source_label=f"{m_1117.group(1)}-{fv}V fixed LDO",
+            )
+    if "MIC29302" in mpn_u:
+        return RegulatorSpec(
+            kind="ldo_adj", family="MIC29302", vref=1.24, en_pin="1", vin_pin="2", gnd_pin="3", out_pins=("4",), fb_pin="5", source_label="MIC29302 ADJ",
+        )
+    return None
+
+
+@dataclass
+class RailSolution:
+    net: str
+    nominal_v: float | None
+    kind: str  # "calculated" | "fixed" | "connector" | "internal_ldo" | "unproven"
+    source_label: str
+    contributors: list[str] = field(default_factory=list)
+    path: list[str] = field(default_factory=list)
+    reg_ref: str = ""
+    reason: str = ""
+
+
+@dataclass
+class BuckAnalysis:
+    reg_ref: str
+    reg_mpn: str
+    spec: RegulatorSpec
+    vin_net: str
+    en_net: str
+    sw_net: str
+    fb_net: str
+    gnd_net: str
+    inductor_ref: str | None
+    inductor_sw_pin: str
+    inductor_out_pin: str
+    vout_net: str
+    r_top_ref: str | None
+    r_top_ohms: float | None
+    r_bot_ref: str | None
+    r_bot_ohms: float | None
+    nominal_v: float | None
+    dnp: bool
+
+
+def _build_zero_ohm_graph(
+    parts: dict[str, dict[str, Any]],
+    pins: dict[str, dict[str, str]],
+    *,
+    include_fuses_diodes: bool = False,
+) -> dict[str, list[tuple[str, str, str, str, str]]]:
+    """Return adjacency map: net -> [(peer_net, part_ref, pin_from, pin_to, kind)]."""
+    adj: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    for ref in sorted(parts):
+        part = parts[ref]
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        kind = _is_dc_pass_part(ref, part, pmap)
+        if kind is None:
+            continue
+        if not include_fuses_diodes and kind not in {"zero_ohm", "ferrite"}:
+            continue
+        pitems = sorted(pmap.items())
+        if len(pitems) != 2:
+            continue
+        (p1, n1), (p2, n2) = pitems
+        if not (_is_connected(n1) and _is_connected(n2)) or n1 == n2:
+            continue
+        adj.setdefault(n1, []).append((n2, ref, p1, p2, kind))
+        adj.setdefault(n2, []).append((n1, ref, p2, p1, kind))
+    return adj
+
+
+def _dc_cluster_with_paths(
+    start_net: str,
+    adj: dict[str, list[tuple[str, str, str, str, str]]],
+    gnd_nets: set[str],
+) -> dict[str, tuple[list[str], list[str]]]:
+    """BFS from `start_net` across DC-short links -> {net: (extra_contributors, extra_path_nodes)}."""
+    visited: dict[str, tuple[list[str], list[str]]] = {start_net: ([], [])}
+    q: deque[str] = deque([start_net])
+    while q:
+        cur = q.popleft()
+        cur_c, cur_p = visited[cur]
+        for nxt, pref, p_in, p_out, _kind in adj.get(cur, []):
+            if nxt in visited or nxt in gnd_nets:
+                continue
+            visited[nxt] = (cur_c + [pref], cur_p + [f"{pref}.{p_in}", f"{pref}.{p_out}"])
+            q.append(nxt)
+    return visited
+
+
+def solve_dc_power_graph(
+    parts: dict[str, dict[str, Any]],
+    pins: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Solve DC supply voltages across all populated regulators, dividers, jumpers, and internal LDOs."""
+    # 1. Identify ground nets dynamically (standard names + regulator GND pins)
+    gnd_nets: set[str] = set(DEFAULT_GROUND_NETS)
+    reg_entries: list[tuple[str, dict[str, Any], RegulatorSpec]] = []
+    for ref in sorted(parts):
+        part = parts[ref]
+        spec = _match_regulator_spec(part)
+        if spec is not None:
+            reg_entries.append((ref, part, spec))
+            g_net = pins.get(ref, {}).get(spec.gnd_pin, "")
+            if _is_connected(g_net):
+                gnd_nets.add(g_net)
+
+    adj_zero = _build_zero_ohm_graph(parts, pins, include_fuses_diodes=False)
+    adj_supply = _build_zero_ohm_graph(parts, pins, include_fuses_diodes=True)
+
+    # 2. Pre-analyze all Buck regulators (including DNP ones so we know which rails belong to a DNP Buck!)
+    buck_analyses: dict[str, BuckAnalysis] = {}
+    dnp_reg_output_nets: set[str] = set()
+    all_reg_output_nets: set[str] = set()
+
+    # Build net -> inductors lookup (populated only)
+    inductors_by_net: dict[str, list[tuple[str, str, str, str]]] = {}
+    for ref in sorted(parts):
+        part = parts[ref]
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        if _is_inductor_part(ref, part, pmap):
+            (p1, n1), (p2, n2) = sorted(pmap.items())
+            if _is_connected(n1) and _is_connected(n2) and n1 != n2:
+                inductors_by_net.setdefault(n1, []).append((ref, p1, p2, n2))
+                inductors_by_net.setdefault(n2, []).append((ref, p2, p1, n1))
+
+    # Build populated resistor list (> 100 ohm) for FB dividers
+    divider_resistors: list[tuple[str, str, str, float]] = []
+    for ref in sorted(parts):
+        part = parts[ref]
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        if not _is_resistor_part(ref, part, pmap):
+            continue
+        ohms = parse_resistance_ohms(part.get("value"), part.get("mpn"))
+        if ohms is None or ohms < 100.0:
+            continue
+        (p1, n1), (p2, n2) = sorted(pmap.items())
+        if _is_connected(n1) and _is_connected(n2) and n1 != n2:
+            divider_resistors.append((ref, n1, n2, ohms))
+
+    for ref, part, spec in reg_entries:
+        pmap = pins.get(ref, {})
+        if spec.kind == "buck_adj":
+            sw_net = pmap.get(spec.sw_pin, "")
+            fb_net = pmap.get(spec.fb_pin, "")
+            vin_net = pmap.get(spec.vin_pin, "")
+            en_net = pmap.get(spec.en_pin, "")
+            g_net = pmap.get(spec.gnd_pin, "")
+            l_ref: str | None = None
+            l_in = l_out = vout_net = ""
+            if _is_connected(sw_net):
+                for cand_l, pin_sw, pin_out, net_out in inductors_by_net.get(sw_net, []):
+                    if net_out not in gnd_nets:
+                        l_ref, l_in, l_out, vout_net = cand_l, pin_sw, pin_out, net_out
+                        break
+            if vout_net:
+                all_reg_output_nets.add(vout_net)
+                if part.get("dnp"):
+                    dnp_reg_output_nets.add(vout_net)
+            r_top_ref = r_bot_ref = None
+            r_top_ohms = r_bot_ohms = None
+            nom_v: float | None = None
+            if not part.get("dnp") and vout_net and _is_connected(fb_net):
+                vout_cluster = set(_dc_cluster_with_paths(vout_net, adj_zero, gnd_nets).keys())
+                fb_cluster = set(_dc_cluster_with_paths(fb_net, adj_zero, gnd_nets).keys())
+                for rref, n1, n2, ohms in divider_resistors:
+                    if (n1 in vout_cluster and n2 in fb_cluster) or (n2 in vout_cluster and n1 in fb_cluster):
+                        if r_top_ref is None:
+                            r_top_ref, r_top_ohms = rref, ohms
+                    elif (n1 in fb_cluster and n2 in gnd_nets) or (n2 in fb_cluster and n1 in gnd_nets):
+                        if r_bot_ref is None:
+                            r_bot_ref, r_bot_ohms = rref, ohms
+                if r_top_ohms is not None and r_bot_ohms is not None and r_bot_ohms > 0.0 and spec.vref is not None:
+                    nom_v = spec.vref * (1.0 + r_top_ohms / r_bot_ohms)
+            buck_analyses[ref] = BuckAnalysis(
+                reg_ref=ref,
+                reg_mpn=str(part.get("mpn") or ""),
+                spec=spec,
+                vin_net=vin_net,
+                en_net=en_net,
+                sw_net=sw_net,
+                fb_net=fb_net,
+                gnd_net=g_net,
+                inductor_ref=l_ref,
+                inductor_sw_pin=l_in,
+                inductor_out_pin=l_out,
+                vout_net=vout_net,
+                r_top_ref=r_top_ref,
+                r_top_ohms=r_top_ohms,
+                r_bot_ref=r_bot_ref,
+                r_bot_ohms=r_bot_ohms,
+                nominal_v=nom_v,
+                dnp=bool(part.get("dnp")),
+            )
+        elif spec.kind in {"ldo_fixed", "ldo_adj"}:
+            for op in spec.out_pins:
+                onet = pmap.get(op, "")
+                if _is_connected(onet) and onet not in gnd_nets:
+                    all_reg_output_nets.add(onet)
+                    if part.get("dnp"):
+                        dnp_reg_output_nets.add(onet)
+
+    # 3. Seed root connector voltage sources (USB Type-C / DC power entries)
+    rails: dict[str, RailSolution] = {}
+
+    def _register_rail(sol: RailSolution, propagate_fuses: bool = False) -> bool:
+        """Register `sol` on `sol.net` and propagate across populated zero-ohm / DC-pass links."""
+        changed = False
+        adj_use = adj_supply if propagate_fuses else adj_zero
+        cluster = _dc_cluster_with_paths(sol.net, adj_use, gnd_nets)
+        for tgt_net, (extra_c, extra_p) in cluster.items():
+            if tgt_net in gnd_nets:
+                continue
+            cand = RailSolution(
+                net=tgt_net,
+                nominal_v=sol.nominal_v,
+                kind=sol.kind,
+                source_label=sol.source_label,
+                contributors=list(dict.fromkeys(sol.contributors + extra_c)),
+                path=list(sol.path) + list(extra_p),
+                reg_ref=sol.reg_ref,
+                reason=sol.reason,
+            )
+            prev = rails.get(tgt_net)
+            # Prefer proven numeric sources over unproven, and calculated regulator sources over connector seeds
+            if prev is None or (prev.nominal_v is None and cand.nominal_v is not None):
+                rails[tgt_net] = cand
+                changed = True
+            elif prev.kind == "connector" and cand.kind in {"calculated", "fixed", "internal_ldo"} and cand.nominal_v is not None:
+                rails[tgt_net] = cand
+                changed = True
+        return changed
+
+    for ref in sorted(parts):
+        part = parts[ref]
+        if part.get("dnp"):
+            continue
+        mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+        pmap = pins.get(ref, {})
+        if re.search(r"(TYPE[-_]?C|USB[-_]?C|MICRO[-_]?USB)", mpn_u):
+            for pnum in ("A4B9", "B4A9", "A4", "B4", "A9", "B9", "VBUS"):
+                vnet = pmap.get(pnum, "")
+                if _is_connected(vnet) and vnet not in gnd_nets:
+                    _register_rail(
+                        RailSolution(
+                            net=vnet,
+                            nominal_v=5.0,
+                            kind="connector",
+                            source_label=f"USB VBUS ({ref})",
+                            contributors=[ref],
+                            path=[f"{ref}.{pnum}"],
+                            reg_ref=ref,
+                        ),
+                        propagate_fuses=True,
+                    )
+
+    # 4. Iterative fixed-point propagation through Buck regulators, LDOs, and SoC internal LDOs
+    def _vin_is_energized(vin_net: str) -> bool:
+        if not _is_connected(vin_net) or vin_net in gnd_nets:
+            return False
+        sol = rails.get(vin_net)
+        if sol is not None and sol.nominal_v is not None and sol.nominal_v > 0.5:
+            return True
+        # Allow standalone top-level regulator whose VIN is NOT the output of any other (populated or DNP) regulator!
+        vin_dc = set(_dc_cluster_with_paths(vin_net, adj_supply, gnd_nets).keys())
+        if vin_dc & all_reg_output_nets:
+            return False
+        return True
+
+    for _iter in range(8):
+        progressed = False
+        # 4a. Populated Buck regulators
+        for ref, ba in sorted(buck_analyses.items()):
+            if ba.dnp or not ba.vout_net or not ba.inductor_ref:
+                continue
+            if not _vin_is_energized(ba.vin_net):
+                continue
+            if ba.nominal_v is not None:
+                sol = RailSolution(
+                    net=ba.vout_net,
+                    nominal_v=ba.nominal_v,
+                    kind="calculated",
+                    source_label=ba.spec.source_label,
+                    contributors=[c for c in (ref, ba.inductor_ref, ba.r_top_ref, ba.r_bot_ref) if c],
+                    path=[f"{ref}.{ba.spec.sw_pin}", f"{ba.inductor_ref}.{ba.inductor_sw_pin}", f"{ba.inductor_ref}.{ba.inductor_out_pin}"],
+                    reg_ref=ref,
+                )
+                if _register_rail(sol, propagate_fuses=False):
+                    progressed = True
+            else:
+                sol = RailSolution(
+                    net=ba.vout_net,
+                    nominal_v=None,
+                    kind="unproven",
+                    source_label=ba.spec.source_label,
+                    contributors=[c for c in (ref, ba.inductor_ref, ba.r_top_ref, ba.r_bot_ref) if c],
+                    path=[f"{ref}.{ba.spec.sw_pin}", f"{ba.inductor_ref}.{ba.inductor_sw_pin}", f"{ba.inductor_ref}.{ba.inductor_out_pin}"],
+                    reg_ref=ref,
+                    reason="Incomplete or DNP feedback resistor divider",
+                )
+                if _register_rail(sol, propagate_fuses=False):
+                    progressed = True
+
+        # 4b. Populated Fixed / Adjustable LDOs
+        for ref, part, spec in reg_entries:
+            if part.get("dnp") or spec.kind not in {"ldo_fixed", "ldo_adj"}:
+                continue
+            pmap = pins.get(ref, {})
+            vin_net = pmap.get(spec.vin_pin, "")
+            if not _vin_is_energized(vin_net):
+                continue
+            out_pin = next((op for op in spec.out_pins if _is_connected(pmap.get(op, ""))), "")
+            out_net = pmap.get(out_pin, "") if out_pin else ""
+            if not out_net or out_net in gnd_nets:
+                continue
+            if spec.kind == "ldo_fixed" and spec.fixed_v is not None:
+                sol = RailSolution(
+                    net=out_net,
+                    nominal_v=spec.fixed_v,
+                    kind="fixed",
+                    source_label=spec.source_label,
+                    contributors=[ref],
+                    path=[f"{ref}.{out_pin}"],
+                    reg_ref=ref,
+                )
+                if _register_rail(sol, propagate_fuses=False):
+                    progressed = True
+            elif spec.kind == "ldo_adj" and spec.vref is not None:
+                fb_net = pmap.get(spec.fb_pin, "")
+                out_cl = set(_dc_cluster_with_paths(out_net, adj_zero, gnd_nets).keys())
+                fb_cl = set(_dc_cluster_with_paths(fb_net, adj_zero, gnd_nets).keys()) if _is_connected(fb_net) else set()
+                rt_r = rb_r = None
+                rt_o = rb_o = None
+                for rref, n1, n2, ohms in divider_resistors:
+                    if (n1 in out_cl and n2 in fb_cl) or (n2 in out_cl and n1 in fb_cl):
+                        rt_r, rt_o = rref, ohms
+                    elif (n1 in fb_cl and n2 in gnd_nets) or (n2 in fb_cl and n1 in gnd_nets):
+                        rb_r, rb_o = rref, ohms
+                if rt_o is not None and rb_o is not None and rb_o > 0.0:
+                    nom_v = spec.vref * (1.0 + rt_o / rb_o)
+                    sol = RailSolution(
+                        net=out_net,
+                        nominal_v=nom_v,
+                        kind="calculated",
+                        source_label=spec.source_label,
+                        contributors=[c for c in (ref, rt_r, rb_r) if c],
+                        path=[f"{ref}.{out_pin}"],
+                        reg_ref=ref,
+                    )
+                    if _register_rail(sol, propagate_fuses=False):
+                        progressed = True
+
+        # 4c. ESP32-P4 Internal LDO Outputs (Pin 72 = VO2 / VDDO_PSRAM -> nominal 1.8 V when SoC main rail energized)
+        for ref in sorted(parts):
+            part = parts[ref]
+            if part.get("dnp"):
+                continue
+            mpn_u = str(part.get("mpn") or "").upper()
+            if "ESP32-P4" not in mpn_u:
+                continue
+            pmap = pins.get(ref, {})
+            vo2_net = pmap.get("72", "")
+            if not _is_connected(vo2_net) or vo2_net in gnd_nets:
+                continue
+            # Check that at least one main 3.3V VDD pin on this P4 is energized
+            p4_vdd_pins = ("9", "21", "51", "62", "75", "77", "85", "96", "101", "102")
+            soc_powered = any(
+                (rs := rails.get(pmap.get(vp, ""))) is not None and rs.nominal_v is not None and rs.nominal_v >= 2.5
+                for vp in p4_vdd_pins
+            )
+            if soc_powered:
+                sol = RailSolution(
+                    net=vo2_net,
+                    nominal_v=1.8,
+                    kind="internal_ldo",
+                    source_label=f"ESP32-P4 internal VDDO_PSRAM LDO ({ref}.72)",
+                    contributors=[ref],
+                    path=[f"{ref}.72"],
+                    reg_ref=ref,
+                )
+                if _register_rail(sol, propagate_fuses=False):
+                    progressed = True
+
+        if not progressed:
+            break
+
+    return {
+        "gnd_nets": gnd_nets,
+        "adj_zero": adj_zero,
+        "buck_analyses": buck_analyses,
+        "rails": rails,
+        "dnp_reg_output_nets": dnp_reg_output_nets,
+    }
+
+
+def evaluate_device_power_rules(
+    parts: dict[str, dict[str, Any]],
+    pins: dict[str, dict[str, str]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Run revision/package-bound physical-pin supply & control rules using solved DC power graph.
+
+    Returns `(findings, rules_evaluated)`.
+    """
+    pg = solve_dc_power_graph(parts, pins)
+    rails: dict[str, RailSolution] = pg["rails"]
+    gnd_nets: set[str] = pg["gnd_nets"]
+    adj_zero = pg["adj_zero"]
+    buck_analyses: dict[str, BuckAnalysis] = pg["buck_analyses"]
+
+    findings: list[dict[str, Any]] = []
+    rules_evaluated = 0
+
+    for ref in sorted(parts):
+        part = parts[ref]
+        if part.get("dnp"):
+            continue
+        mpn_u = _norm_id(part.get("mpn"))
+        pmap = pins.get(ref, {})
+
+        # ------------------------------------------------------------------
+        # ESP32-P4 (QFN-104 / 105-pin) Physical-Pin Supply & Control Rules
+        # ------------------------------------------------------------------
+        if "ESP32-P4" in mpn_u:
+            rules_evaluated += 3
+
+            # 1) Pin 59 & Pin 67 = VDD_PSRAM_0 / VDD_PSRAM_1 (Rec: 1.65–1.95 V, Abs Max: 1.98 V)
+            for psram_pin in ("59", "67"):
+                pnet = pmap.get(psram_pin, "")
+                if not _is_connected(pnet):
+                    continue
+                sol = rails.get(pnet)
+                if sol is None or sol.nominal_v is None:
+                    findings.append(
+                        {
+                            "code": "SUPPLY_UNPROVEN",
+                            "ref": f"{ref}.{psram_pin}",
+                            "message": (
+                                f"ESP32-P4 pin {psram_pin} (VDD_PSRAM) supply net '{pnet}' has no proven populated voltage source"
+                                + (f" ({sol.reason})" if sol and sol.reason else "")
+                            ),
+                            "source": ESP32_P4_PSRAM_SOURCE,
+                            "evidence": {
+                                "kind": "unproven",
+                                "net": pnet,
+                                "recommended_v": [1.65, 1.95],
+                                "absolute_max_v": 1.98,
+                                "contributors": list(sol.contributors) if sol else [],
+                                "path": (list(sol.path) + [f"{ref}.{psram_pin}"]) if sol else [f"{ref}.{psram_pin}"],
+                            },
+                        }
+                    )
+                elif sol.nominal_v > 1.98:
+                    src_str = f"{ESP32_P4_PSRAM_SOURCE} + {sol.source_label}" if sol.source_label else ESP32_P4_PSRAM_SOURCE
+                    findings.append(
+                        {
+                            "code": "PSRAM_ABS_MAX",
+                            "ref": f"{ref}.{psram_pin}",
+                            "message": (
+                                f"ESP32-P4 pin {psram_pin} (VDD_PSRAM) receives nominal {sol.nominal_v:.3f} V, "
+                                "exceeding absolute maximum rating 1.98 V (recommended 1.65–1.95 V)."
+                            ),
+                            "source": src_str,
+                            "evidence": {
+                                "kind": sol.kind,
+                                "nominal_v": round(sol.nominal_v, 6),
+                                "absolute_max_v": 1.98,
+                                "recommended_v": [1.65, 1.95],
+                                "contributors": list(sol.contributors),
+                                "path": list(sol.path) + [f"{ref}.{psram_pin}"],
+                            },
+                        }
+                    )
+                elif sol.nominal_v < 1.65 or sol.nominal_v > 1.95:
+                    src_str = f"{ESP32_P4_PSRAM_SOURCE} + {sol.source_label}" if sol.source_label else ESP32_P4_PSRAM_SOURCE
+                    findings.append(
+                        {
+                            "code": "PSRAM_SUPPLY_RANGE",
+                            "ref": f"{ref}.{psram_pin}",
+                            "message": (
+                                f"ESP32-P4 pin {psram_pin} (VDD_PSRAM) receives nominal {sol.nominal_v:.3f} V, "
+                                "outside recommended operating range 1.65–1.95 V."
+                            ),
+                            "source": src_str,
+                            "evidence": {
+                                "kind": sol.kind,
+                                "nominal_v": round(sol.nominal_v, 6),
+                                "absolute_max_v": 1.98,
+                                "recommended_v": [1.65, 1.95],
+                                "contributors": list(sol.contributors),
+                                "path": list(sol.path) + [f"{ref}.{psram_pin}"],
+                            },
+                        }
+                    )
+
+            # 2) Pin 41 = VDD_MIPI_DPHY (2.25–2.75 V required when MIPI CSI/DSI lanes 35..40 or 42..47 are active)
+            mipi_lane_pins = ("35", "36", "37", "38", "39", "40", "42", "43", "44", "45", "46", "47")
+            mipi_active = any(
+                _is_connected(pmap.get(lp, "")) and pmap.get(lp, "") not in gnd_nets
+                for lp in mipi_lane_pins
+            )
+            if mipi_active:
+                phy_net = pmap.get("41", "")
+                sol = rails.get(phy_net) if _is_connected(phy_net) else None
+                if sol is None or sol.nominal_v is None:
+                    findings.append(
+                        {
+                            "code": "SUPPLY_UNPROVEN",
+                            "ref": f"{ref}.41",
+                            "message": (
+                                f"ESP32-P4 pin 41 (VDD_MIPI_DPHY) supply net '{phy_net or 'NC'}' has no proven voltage source "
+                                "while MIPI CSI/DSI lanes are connected (requires 2.25–2.75 V)."
+                            ),
+                            "source": ESP32_P4_MIPI_SOURCE,
+                            "evidence": {
+                                "kind": "unproven",
+                                "net": phy_net,
+                                "recommended_v": [2.25, 2.75],
+                                "contributors": list(sol.contributors) if sol else [],
+                                "path": (list(sol.path) + [f"{ref}.41"]) if sol else [f"{ref}.41"],
+                            },
+                        }
+                    )
+                elif sol.nominal_v < 2.25 or sol.nominal_v > 2.75:
+                    src_str = f"{ESP32_P4_MIPI_SOURCE} + {sol.source_label}" if sol.source_label else ESP32_P4_MIPI_SOURCE
+                    findings.append(
+                        {
+                            "code": "MIPI_PHY_RANGE",
+                            "ref": f"{ref}.41",
+                            "message": (
+                                f"ESP32-P4 pin 41 (VDD_MIPI_DPHY) receives nominal {sol.nominal_v:.3f} V while MIPI CSI/DSI is active, "
+                                "outside datasheet operating range 2.25–2.75 V."
+                            ),
+                            "source": src_str,
+                            "evidence": {
+                                "kind": sol.kind,
+                                "nominal_v": round(sol.nominal_v, 6),
+                                "recommended_v": [2.25, 2.75],
+                                "contributors": list(sol.contributors),
+                                "path": list(sol.path) + [f"{ref}.41"],
+                            },
+                        }
+                    )
+
+            # 3) Pin 78 = FB_DCDC (must connect directly to controlled Buck FB pin, NEVER shorted to VOUT!)
+            fb_dcdc_net = pmap.get("78", "")
+            en_dcdc_net = pmap.get("79", "")
+            # Identify controlled core Buck driven by pin 79 (EN_DCDC) or supplying VDD_HP (pins 26/76/91)
+            hp_nets = {pmap.get(hp, "") for hp in ("26", "76", "91") if _is_connected(pmap.get(hp, ""))}
+            en_cluster = set(_dc_cluster_with_paths(en_dcdc_net, adj_zero, gnd_nets).keys()) if _is_connected(en_dcdc_net) else set()
+            core_bucks = [
+                ba for ba in buck_analyses.values()
+                if not ba.dnp and (
+                    (ba.en_net and ba.en_net in en_cluster)
+                    or (ba.vout_net and bool(set(_dc_cluster_with_paths(ba.vout_net, adj_zero, gnd_nets).keys()) & hp_nets))
+                )
+            ]
+            if core_bucks or _is_connected(fb_dcdc_net):
+                if not _is_connected(fb_dcdc_net):
+                    findings.append(
+                        {
+                            "code": "DCDC_FB_PATH",
+                            "ref": f"{ref}.78",
+                            "message": "ESP32-P4 pin 78 (FB_DCDC) is disconnected while external core DC-DC is present.",
+                            "source": ESP32_P4_DCDC_SOURCE,
+                            "evidence": {
+                                "kind": "topology",
+                                "reaches_buck_fb": False,
+                                "shorts_to_vout": False,
+                                "core_bucks": [b.reg_ref for b in core_bucks],
+                                "path": [f"{ref}.78"],
+                            },
+                        }
+                    )
+                else:
+                    fb78_map = _dc_cluster_with_paths(fb_dcdc_net, adj_zero, gnd_nets)
+                    fb78_nets = set(fb78_map.keys())
+                    reaches_fb_bucks = [ba for ba in core_bucks if ba.fb_net and ba.fb_net in fb78_nets]
+                    shorts_vout_bucks = [ba for ba in core_bucks if ba.vout_net and ba.vout_net in fb78_nets]
+                    if not reaches_fb_bucks or shorts_vout_bucks:
+                        bad_buck = (shorts_vout_bucks or core_bucks or [None])[0]
+                        extra_c: list[str] = []
+                        extra_p: list[str] = []
+                        if bad_buck and bad_buck.vout_net in fb78_map:
+                            extra_c, extra_p = fb78_map[bad_buck.vout_net]
+                        findings.append(
+                            {
+                                "code": "DCDC_FB_PATH",
+                                "ref": f"{ref}.78",
+                                "message": (
+                                    f"ESP32-P4 pin 78 (FB_DCDC) does not connect cleanly to external core Buck FB pin "
+                                    f"(reaches_buck_fb={bool(reaches_fb_bucks)}, shorts_to_vout={bool(shorts_vout_bucks)})."
+                                ),
+                                "source": ESP32_P4_DCDC_SOURCE,
+                                "evidence": {
+                                    "kind": "topology",
+                                    "net": fb_dcdc_net,
+                                    "reaches_buck_fb": bool(reaches_fb_bucks),
+                                    "shorts_to_vout": bool(shorts_vout_bucks),
+                                    "buck_ref": bad_buck.reg_ref if bad_buck else "",
+                                    "contributors": [c for c in [ref, *extra_c, (bad_buck.reg_ref if bad_buck else "")] if c],
+                                    "path": [f"{ref}.78", *extra_p],
+                                },
+                            }
+                        )
+
+            # 4) Revision check on Pin 54 (v3.x requires VDD_HP_1; v1.0/v1.3 leaves NC)
+            rev_decl = str(part.get("silicon_rev") or part.get("revision") or "").strip().lower()
+            if rev_decl.lstrip("v").startswith("3") or "NRW32X" in mpn_u:
+                p54 = pmap.get("54", "")
+                if not _is_connected(p54):
+                    findings.append(
+                        {
+                            "code": "HP_PIN_MISSING",
+                            "ref": f"{ref}.54",
+                            "message": "ESP32-P4 v3.x pin 54 is VDD_HP_1 and must be connected to core HP supply (not NC).",
+                            "source": ESP32_P4_REV_SOURCE,
+                            "evidence": {"kind": "topology", "pin": "54", "net": p54 or "NC", "revision": rev_decl or "v3.x"},
+                        }
+                    )
+
+        # ------------------------------------------------------------------
+        # ESP32-C6 (QFN-32 / QFN-40) Supply Range Check (3.0–3.6 V)
+        # ------------------------------------------------------------------
+        elif "ESP32-C6" in mpn_u:
+            rules_evaluated += 1
+            c6_pwr_pins = ("2", "3", "5", "20", "29", "32")
+            for cpin in c6_pwr_pins:
+                cnet = pmap.get(cpin, "")
+                if not _is_connected(cnet):
+                    continue
+                sol = rails.get(cnet)
+                if sol is not None and sol.nominal_v is not None and (sol.nominal_v < 3.0 or sol.nominal_v > 3.6):
+                    findings.append(
+                        {
+                            "code": "C6_SUPPLY_RANGE",
+                            "ref": f"{ref}.{cpin}",
+                            "message": f"ESP32-C6 pin {cpin} receives nominal {sol.nominal_v:.3f} V, outside 3.0–3.6 V.",
+                            "source": ESP32_C6_SOURCE,
+                            "evidence": {
+                                "kind": sol.kind,
+                                "nominal_v": round(sol.nominal_v, 6),
+                                "recommended_v": [3.0, 3.6],
+                                "contributors": list(sol.contributors),
+                                "path": list(sol.path) + [f"{ref}.{cpin}"],
+                            },
+                        }
+                    )
+
+    return findings, rules_evaluated
+
+
+def parts_and_pins_from_enet(enet: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
+    """Convert an EasyEDA `.enet` dict into normalized `(parts, pins)` for `evaluate_device_power_rules`."""
+    parts: dict[str, dict[str, Any]] = {}
+    pins: dict[str, dict[str, str]] = {}
+    for comp in (enet.get("components") or {}).values():
+        props = comp.get("props") or {}
+        raw_des = str(props.get("Designator") or "").strip().upper()
+        ref = re.sub(r"\.(?:\d+|P)$", "", raw_des)
+        if not ref:
+            continue
+        if ref not in parts:
+            dnp_val = str(props.get("Add into BOM") or "").strip().lower() in {"no", "false", "0"} and "DNP" in str(props.get("Value") or "").upper()
+            parts[ref] = {
+                "id": ref,
+                "mpn": str(props.get("Manufacturer Part") or props.get("Name") or ""),
+                "value": str(props.get("Value") or props.get("Name") or ""),
+                "lcsc": str(props.get("Supplier Part") or ""),
+                "footprint": str(props.get("FootprintName") or ""),
+                "dnp": dnp_val,
+            }
+            pins[ref] = {}
+        for pnum, pinfo in (comp.get("pinInfoMap") or {}).items():
+            pins[ref][str(pnum).upper()] = _norm_net((pinfo or {}).get("net"))
+    return parts, pins

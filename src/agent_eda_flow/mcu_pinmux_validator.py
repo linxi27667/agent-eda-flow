@@ -24,6 +24,13 @@ import re
 from typing import Any
 
 from .eda_client_bridge import find_verified_device_pinout
+from .power_graph import evaluate_device_power_rules, parts_and_pins_from_enet
+
+UNCOVERED_MCU_RE = re.compile(
+    r"(?:STM32|ESP32|ESP8266|RP2040|RP2350|NRF5[234]|GD32|CH32|ATMEGA|ATXMEGA|SAMD\d|"
+    r"IMXRT|RK3[35]|LPC[15]\d|MSP430|AT32|MM32|HC32|TMS320|CC26\d|CC13\d|EFR32|EFM32|PIC(?:16|18|24|32))",
+    re.IGNORECASE,
+)
 
 STM_GPIO_RE = re.compile(r"(?:^|[^A-Z0-9])P([A-I])(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
 ESP_IO_RE = re.compile(r"(?:^|[^A-Z0-9])(?:GPIO|IO)(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
@@ -189,6 +196,34 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
             "usb_dp": {"IO20", "GPIO20"},
             "vcap_pins": set(),
         }
+    if "ESP32-P4" in u:
+        return {
+            "family": "ESP32-P4",
+            "max_pins": 105,
+            "is_module": False,
+            "legal_gpios": None,
+            "has_eth": True,
+            "has_qspi": True,
+            "has_usb": True,
+            "usb_dm": {"DM", "USB_DM", "USB_OTG_DM", "IO24", "GPIO24", "IO26", "GPIO26"},
+            "usb_dp": {"DP", "USB_DP", "USB_OTG_DP", "IO25", "GPIO25", "IO27", "GPIO27"},
+            "vcap_pins": set(),
+        }
+    if "ESP32-C6" in u:
+        is_module = any(tok in u or tok in fp for tok in ("WROOM", "MINI", "MODULE"))
+        is_qfn40 = ("40" in fp) or ("QFN40" in u) or ("QFN-40" in u)
+        return {
+            "family": "ESP32-C6",
+            "max_pins": 41 if is_qfn40 else 33,
+            "is_module": is_module,
+            "legal_gpios": None,
+            "has_eth": False,
+            "has_qspi": False,
+            "has_usb": True,
+            "usb_dm": {"IO12", "GPIO12", "DM", "USB_DM"},
+            "usb_dp": {"IO13", "GPIO13", "DP", "USB_DP"},
+            "vcap_pins": set(),
+        }
     return None
 
 
@@ -325,6 +360,19 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
 
         prof = _detect_mcu_profile(mpn, fp)
         if prof is None:
+            if UNCOVERED_MCU_RE.search(mpn):
+                errors.append(
+                    {
+                        "gate": "G7_UNSUPPORTED_MCU_UNCOVERED",
+                        "code": "G7_UNSUPPORTED_MCU_UNCOVERED",
+                        "item": f"{des} ({mpn})",
+                        "ref": des,
+                        "msg": (
+                            f"MCU/SoC '{des}' ({mpn}) has no verified pinmux/power profile in mcu_pinmux_validator; "
+                            "refusing silent pass with empty coverage."
+                        ),
+                    }
+                )
             continue
 
         verified = find_verified_device_pinout(lcsc or mpn)
@@ -510,7 +558,7 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                 elif fam == "STM32F103":
                     f103_usb_used = True
 
-            elif cat == "ETH_RMII" and prof["has_eth"] and role in STM32_ETH_RMII_TABLE:
+            elif cat == "ETH_RMII" and prof["has_eth"] and fam.startswith("STM32") and role in STM32_ETH_RMII_TABLE:
                 legal_eth = STM32_ETH_RMII_TABLE[role]
                 if gpio_tok not in legal_eth:
                     errors.append(
@@ -531,7 +579,7 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                             "msg": f"Quad-SPI net '{net}' wired to {mpn}, which lacks a hardware QUADSPI peripheral! Use STM32H750VBT6 (C404010).",
                         }
                     )
-                elif role in STM32H7_QSPI_TABLE and gpio_tok not in STM32H7_QSPI_TABLE[role]:
+                elif fam.startswith("STM32") and role in STM32H7_QSPI_TABLE and gpio_tok not in STM32H7_QSPI_TABLE[role]:
                     legal_q = STM32H7_QSPI_TABLE[role]
                     errors.append(
                         {
@@ -616,13 +664,31 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
-        checked_mcus.append(
+        base_des = re.sub(r"\.(?:\d+|P)$", "", des)
+        if not any(m["designator"] == base_des for m in checked_mcus):
+            checked_mcus.append(
+                {
+                    "designator": base_des,
+                    "mpn": mpn,
+                    "family": fam,
+                    "max_pins": prof["max_pins"],
+                    "active_connected_pins": active_pins,
+                }
+            )
+
+    # Run generalized DC power-path & physical-pin semiconductor supply/control rules across the board netlist
+    pg_parts, pg_pins = parts_and_pins_from_enet(enet)
+    pg_findings, _pg_rules = evaluate_device_power_rules(pg_parts, pg_pins)
+    for pf in pg_findings:
+        errors.append(
             {
-                "designator": des,
-                "mpn": mpn,
-                "family": fam,
-                "max_pins": prof["max_pins"],
-                "active_connected_pins": active_pins,
+                "gate": str(pf["code"]),
+                "code": str(pf["code"]),
+                "item": str(pf.get("ref") or ""),
+                "ref": str(pf.get("ref") or ""),
+                "msg": str(pf.get("message") or ""),
+                "source": str(pf.get("source") or ""),
+                "evidence": pf.get("evidence"),
             }
         )
 

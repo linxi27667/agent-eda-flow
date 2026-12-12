@@ -42,6 +42,7 @@ from .eprj3_parser import (
     extract_enet_from_project,
     load_project_docs,
     parse_pcb_from_docs,
+    points_bbox,
 )
 from .pcb_audit import audit_pcb_file, is_hv_net_name
 from .pcb_placer import discover_crystal_clusters
@@ -891,6 +892,176 @@ def build_staged_coroute_plan(
     }
 
 
+def _canonical_project_root(project_path: Path) -> Path:
+    """Resolve either an `.eprj3` file or project folder to the canonical project root directory."""
+    p = project_path.resolve()
+    if p.is_dir():
+        return p
+    if p.suffix.lower() == ".eprj3":
+        return p.parent
+    for parent in (p.parent, p.parent.parent):
+        if any(parent.glob("*.eprj3")):
+            return parent
+    return p.parent
+
+
+def _rect_union_area_in_box(
+    target: tuple[float, float, float, float],
+    rects: list[tuple[float, float, float, float]],
+) -> float:
+    """Compute exact 2D area of union of axis-aligned `rects` clipped to `target` box."""
+    tx1, ty1, tx2, ty2 = target
+    if tx2 <= tx1 or ty2 <= ty1:
+        return 0.0
+    clipped: list[tuple[float, float, float, float]] = []
+    xs_set = {tx1, tx2}
+    ys_set = {ty1, ty2}
+    for rx1, ry1, rx2, ry2 in rects:
+        cx1, cy1 = max(tx1, rx1), max(ty1, ry1)
+        cx2, cy2 = min(tx2, rx2), min(ty2, ry2)
+        if cx2 > cx1 and cy2 > cy1:
+            clipped.append((cx1, cy1, cx2, cy2))
+            xs_set.add(cx1)
+            xs_set.add(cx2)
+            ys_set.add(cy1)
+            ys_set.add(cy2)
+    if not clipped:
+        return 0.0
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    area = 0.0
+    for i in range(len(xs) - 1):
+        dx = xs[i + 1] - xs[i]
+        if dx <= 0.0:
+            continue
+        mx = 0.5 * (xs[i] + xs[i + 1])
+        for j in range(len(ys) - 1):
+            dy = ys[j + 1] - ys[j]
+            if dy <= 0.0:
+                continue
+            my = 0.5 * (ys[j] + ys[j + 1])
+            if any(cx1 <= mx <= cx2 and cy1 <= my <= cy2 for cx1, cy1, cx2, cy2 in clipped):
+                area += dx * dy
+    return area
+
+
+def _audit_keepout_region_coverage(
+    actual_regions: list[Any],
+    expected_regs: list[Any],
+    *,
+    min_coverage: float = 0.90,
+) -> list[dict[str, Any]]:
+    """Verify exact 2D keepout obligation coverage (layer, prohibit types, union geometry, and no duplicates)."""
+    findings: list[dict[str, Any]] = []
+
+    # 1. Detect duplicate identical keepout regions
+    seen_geom: dict[tuple[Any, ...], list[str]] = {}
+    for r in actual_regions:
+        rb = tuple(round(float(v), 1) for v in r.bbox)
+        pt_sig = tuple(sorted(str(t).upper() for t in (r.prohibit_types or [])))
+        sig = (int(r.layer_id), rb, pt_sig)
+        seen_geom.setdefault(sig, []).append(str(r.region_id))
+    for (lid, rb, _pt), rids in sorted(seen_geom.items()):
+        if len(rids) >= 2:
+            findings.append(
+                {
+                    "code": "REGION_DUPLICATE",
+                    "layer_id": lid,
+                    "bbox": list(rb),
+                    "count": len(rids),
+                    "region_ids": rids,
+                    "message": f"Duplicate keepout region on layer {lid} at {rb} repeated {len(rids)} times",
+                }
+            )
+
+    if not expected_regs:
+        return findings
+
+    # 2. Verify every required keepout obligation is covered >= min_coverage on required layer & prohibit types
+    used_actual_ids: set[str] = set()
+    for exp in expected_regs:
+        exp_bbox = points_bbox(exp.polygon)
+        ex1, ey1, ex2, ey2 = exp_bbox
+        exp_area = max(0.0, (ex2 - ex1) * (ey2 - ey1))
+        if exp_area <= 1e-6:
+            continue
+        exp_layer = int(exp.layer_id)
+        exp_pts = {str(t).upper() for t in (exp.prohibit_types or [])}
+        exp_name = str(getattr(exp, "name", "") or "")
+
+        same_layer_ok = [
+            r for r in actual_regions
+            if int(r.layer_id) == exp_layer and exp_pts <= {str(t).upper() for t in (r.prohibit_types or [])}
+        ]
+        cov = _rect_union_area_in_box(exp_bbox, [r.bbox for r in same_layer_ok]) / exp_area
+        if cov >= min_coverage:
+            for r in same_layer_ok:
+                if _rect_union_area_in_box(exp_bbox, [r.bbox]) > 0.0:
+                    used_actual_ids.add(str(r.region_id))
+            continue
+
+        # Classify WHY coverage failed: WRONG_LAYER vs SHIFTED vs MISSING
+        other_layer_ok = [
+            r for r in actual_regions
+            if int(r.layer_id) != exp_layer and exp_pts <= {str(t).upper() for t in (r.prohibit_types or [])}
+        ]
+        other_cov = _rect_union_area_in_box(exp_bbox, [r.bbox for r in other_layer_ok]) / exp_area
+        if other_cov >= min_coverage:
+            wrong_layers = sorted({int(r.layer_id) for r in other_layer_ok if _rect_union_area_in_box(exp_bbox, [r.bbox]) > 0.0})
+            findings.append(
+                {
+                    "code": "REGION_WRONG_LAYER",
+                    "name": exp_name,
+                    "expected_layer": exp_layer,
+                    "observed_layers": wrong_layers,
+                    "coverage": round(cov, 4),
+                    "message": f"Required keepout '{exp_name}' on layer {exp_layer} is instead placed on layer(s) {wrong_layers}",
+                }
+            )
+            continue
+
+        ew, eh = ex2 - ex1, ey2 - ey1
+        shifted_match = next(
+            (
+                r for r in same_layer_ok
+                if str(r.region_id) not in used_actual_ids
+                and _rect_union_area_in_box(exp_bbox, [r.bbox]) / exp_area < min_coverage
+                and (
+                    (exp_name and getattr(r, "name", "") == exp_name)
+                    or (
+                        abs((r.bbox[2] - r.bbox[0]) - ew) <= max(15.0, ew * 0.25)
+                        and abs((r.bbox[3] - r.bbox[1]) - eh) <= max(15.0, eh * 0.25)
+                    )
+                )
+            ),
+            None,
+        )
+        if shifted_match is not None:
+            findings.append(
+                {
+                    "code": "REGION_SHIFTED",
+                    "name": exp_name,
+                    "expected_layer": exp_layer,
+                    "expected_bbox": [round(v, 1) for v in exp_bbox],
+                    "observed_bbox": [round(v, 1) for v in shifted_match.bbox],
+                    "coverage": round(cov, 4),
+                    "message": f"Keepout '{exp_name}' on layer {exp_layer} is shifted off target zone (coverage={cov:.1%})",
+                }
+            )
+        else:
+            findings.append(
+                {
+                    "code": "REGION_MISSING",
+                    "name": exp_name,
+                    "expected_layer": exp_layer,
+                    "expected_bbox": [round(v, 1) for v in exp_bbox],
+                    "coverage": round(cov, 4),
+                    "message": f"Required keepout '{exp_name}' on layer {exp_layer} is missing/under-covered (coverage={cov:.1%})",
+                }
+            )
+    return findings
+
+
 def evaluate_workflow_gates(
     project_path: Path,
     *,
@@ -947,19 +1118,34 @@ def evaluate_workflow_gates(
     )
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
     pcb_rep = audit_pcb_file(project_path, pcb_title=pcb_title)
+    proj_root = _canonical_project_root(project_path)
+    has_eprj3 = (project_path.is_file() and project_path.suffix.lower() == ".eprj3") or (
+        proj_root.is_dir() and any(proj_root.glob("*.eprj3"))
+    )
     pinmux_err_count = 0
     pinmux_summary_msg = ""
-    if project_path.is_dir() and any(project_path.glob("*.eprj3")):
+    pinmux_errors: list[dict[str, Any]] = []
+    pinmux_exception_finding: dict[str, Any] | None = None
+    if has_eprj3:
         try:
-            from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
+            from . import mcu_pinmux_validator as pm_mod
 
-            pm_res = validate_mcu_and_board_pinmux(extract_enet_from_project(project_path))
-            pinmux_err_count = int(pm_res.get("error_count") or 0)
+            pm_res = pm_mod.validate_mcu_and_board_pinmux(extract_enet_from_project(project_path))
+            pinmux_errors = list(pm_res.get("errors") or [])
+            pinmux_err_count = int(pm_res.get("error_count") or len(pinmux_errors))
             if pinmux_err_count > 0:
-                first_err = (pm_res.get("errors") or [{}])[0]
+                first_err = (pinmux_errors or [{}])[0]
                 pinmux_summary_msg = f"; PinMux FAIL ({pinmux_err_count} error(s): {first_err.get('item', '')})"
-        except Exception:
-            pinmux_err_count = 0
+        except Exception as exc:
+            pinmux_err_count = 1
+            pinmux_summary_msg = f"; PinMux checker exception: {type(exc).__name__}: {exc}"
+            pinmux_exception_finding = {
+                "code": "PINMUX_CHECK_FAILED",
+                "ref": "",
+                "checker": "validate_mcu_and_board_pinmux",
+                "message": f"{type(exc).__name__}: {exc}",
+                "source": "mcu_pinmux_validator",
+            }
     bx1, by1, bx2, by2 = pcb.board_bbox
 
     total_comps = len(pcb.components)
@@ -970,6 +1156,7 @@ def evaluate_workflow_gates(
     keepouts_not_required = (len(expected_regs) == 0 and len(expected_slots) == 0)
     has_outline = (bx2 - bx1) >= 200.0 and (by2 - by1) >= 200.0
     has_keepouts = len(pcb.regions) > 0
+    region_findings = _audit_keepout_region_coverage(pcb.regions, expected_regs)
     has_routing = len(pcb.tracks) > 0
     has_pours = len(pcb.pours) > 0
     sym_swaps = discover_symmetric_port_swaps(pcb)
@@ -990,6 +1177,14 @@ def evaluate_workflow_gates(
                 rb = r.bbox
                 if not (cb[2] <= rb[0] or cb[0] >= rb[2] or cb[3] <= rb[1] or cb[1] >= rb[3]):
                     l2_cut_under_xtal = True
+
+    s5_passed = (keepouts_not_required or (has_keepouts and not region_findings)) and (not region_findings) and (not l2_cut_under_xtal)
+    s5_codes = sorted({str(rf["code"]) for rf in region_findings})
+    s5_detail = (
+        f"{len(pcb.regions)} keepout regions, {len(pcb.cutouts)} milled slots, "
+        f"required={len(expected_regs)}/{len(expected_slots)}, L2_GND crystal shield intact={not l2_cut_under_xtal}"
+        + (f"; region_issues={','.join(s5_codes)} ({len(region_findings)})" if region_findings else "")
+    )
 
     stages = [
         {
@@ -1048,11 +1243,9 @@ def evaluate_workflow_gates(
         {
             "phase": "Phase 2 · Rule-Driven Layout (再根据规则 Layout)",
             "stage": "S5_4LAYER_KEEPOUTS_AND_HV_SLOTS",
-            "passed": (keepouts_not_required or has_keepouts) and not l2_cut_under_xtal,
-            "detail": (
-                f"{len(pcb.regions)} keepout regions, {len(pcb.cutouts)} milled slots, "
-                f"required={len(expected_regs)}/{len(expected_slots)}, L2_GND crystal shield intact={not l2_cut_under_xtal}"
-            ),
+            "passed": s5_passed,
+            "detail": s5_detail,
+            "region_findings": region_findings,
             "next_cmd": f"uv run agent-eda keepout-gen --path \"{project_path}\"",
         },
         {
@@ -1121,19 +1314,72 @@ def evaluate_workflow_gates(
         start_phase = 5
 
     from .provenance import check_artifact_freshness
-    from .quality_gate import audit_project_quality, runtime_identity
+    from .quality_gate import (
+        audit_project_electrical_rules,
+        audit_project_quality,
+        runtime_identity,
+    )
 
     design_quality = audit_project_quality(project_path)
-    if design_quality is not None and not design_quality["ok"]:
+    has_strict_quality_fail = design_quality is not None and not design_quality["ok"]
+    elec_report = audit_project_electrical_rules(project_path)
+    extra_findings: list[dict[str, Any]] = []
+    if pinmux_exception_finding is not None:
+        extra_findings.append(pinmux_exception_finding)
+    if not elec_report["ok"]:
+        extra_findings.extend(elec_report["findings"])
+    for pe in pinmux_errors:
+        pcode = str(pe.get("code") or pe.get("gate") or "PINMUX_ERROR")
+        pref = str(pe.get("ref") or pe.get("item") or "")
+        pmsg = str(pe.get("msg") or pe.get("message") or "")
+        row_pe: dict[str, Any] = {
+            "code": pcode,
+            "ref": pref,
+            "message": pmsg,
+            "source": str(pe.get("source") or "mcu_pinmux_validator"),
+        }
+        if pe.get("evidence") is not None:
+            row_pe["evidence"] = pe["evidence"]
+        extra_findings.append(row_pe)
+
+    if extra_findings:
+        if design_quality is None:
+            design_quality = {
+                "ok": False,
+                "status": "FAIL",
+                "profile": "electrical-rules",
+                "rules_evaluated": int(elec_report.get("rules_evaluated") or 0),
+                "findings": [],
+            }
+        existing_keys = {
+            (str(f.get("code") or ""), str(f.get("ref") or ""), str(f.get("message") or ""))
+            for f in (design_quality.get("findings") or [])
+        }
+        for ef in extra_findings:
+            ek = (str(ef.get("code") or ""), str(ef.get("ref") or ""), str(ef.get("message") or ""))
+            if ek not in existing_keys:
+                existing_keys.add(ek)
+                design_quality.setdefault("findings", []).append(ef)
+        design_quality["ok"] = False
+        design_quality["status"] = "FAIL"
+
+    if has_strict_quality_fail:
         next_action = {
             "stage": "S1_DATASHEET_NET_AND_ASSEMBLY",
             "phase": "Phase 1 · Schematic First",
             "passed": False,
-            "detail": "Design quality failed against current on-disk artifacts",
+            "detail": "Design quality / electrical rules failed against current on-disk artifacts",
             "next_cmd": f'uv run agent-eda quality-check --path "{project_path}"',
         }
         stages.insert(1, next_action)
         entry_mode, start_phase, s1_done = "repair_design_quality", 1, False
+    elif design_quality is not None and not design_quality["ok"]:
+        stages[1]["passed"] = False
+        if not elec_report["ok"] and "Electrical rules FAIL" not in stages[1]["detail"]:
+            stages[1]["detail"] += f"; Electrical rules FAIL ({len(elec_report['findings'])} finding(s))"
+            stages[1]["next_cmd"] = f'uv run agent-eda quality-check --path "{project_path}"'
+        next_action = stages[1]
+        entry_mode, start_phase, s1_done = "fix_schematic_before_pcb", 1, False
 
     provenance = check_artifact_freshness(project_path)
     executed_stages = set(provenance.get("executed_stages") or [])

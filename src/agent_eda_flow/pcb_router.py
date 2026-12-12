@@ -2631,11 +2631,14 @@ def run_pcb_route_file(
     board_plan: BoardPlan | None = None,
 ) -> dict[str, Any]:
     """High-level PCB routing orchestrator (`builtin` 45° Escape+PathFinder+5mil Rescue, `freerouting`, `client`, or 3-tier `hybrid`)."""
-    from .quality_gate import audit_project_quality
+    from .quality_gate import audit_project_electrical_rules, audit_project_quality
 
     design_quality = audit_project_quality(project_path)
     if design_quality is not None and not design_quality["ok"]:
         return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+    elec_quality = audit_project_electrical_rules(project_path)
+    if not elec_quality["ok"]:
+        return {"ok": False, "stage": "electrical-rules", "design_quality": elec_quality}
     if design_quality is not None and board_plan is None:
         return {"ok": False, "stage": "board-plan", "error": "Datasheet-profile routing requires a BoardPlan"}
 

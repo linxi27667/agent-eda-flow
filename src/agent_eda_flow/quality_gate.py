@@ -17,11 +17,13 @@ from .eprj3_parser import (
     RawDoc,
     _build_device_lookup,
     _build_footprint_lookup,
+    extract_enet_from_project,
     load_project_docs,
     parse_path_points,
     parse_pcb_from_docs,
     points_bbox,
 )
+from .power_graph import evaluate_device_power_rules, parts_and_pins_from_enet
 from .provenance import MANIFEST_FILENAME, SPEC_FILENAME, _read_eprj3_stamp, compute_spec_sha256
 from .tapeout_signoff import _extract_pure_schematic_enet
 
@@ -304,19 +306,38 @@ def _known_findings(emit, parts: dict, pins: dict, evidence: dict, islands: dict
                 emit("LDO_SETPOINT", ref, f"ANY-OUT sets {voltage:.1f} V; expected={expected}, input={supplied}, invalid pins={illegal}", LDO_SOURCE)
             elif expected is None:
                 emit("LDO_SETPOINT_UNDECLARED", ref, "Declare output_v in the device evidence", LDO_SOURCE)
+    pg_findings, pg_rules = evaluate_device_power_rules(parts, pins)
+    rule_count += pg_rules
+    for pf in pg_findings:
+        emit(
+            str(pf["code"]),
+            str(pf.get("ref") or ""),
+            str(pf.get("message") or ""),
+            str(pf.get("source") or ""),
+            pf.get("evidence"),
+        )
     return rule_count
 
 
 def audit_design_quality(spec: dict[str, Any], project: Path | None = None) -> dict[str, Any]:
     """Check the source contract and optionally two independent on-disk representations."""
-    findings: list[dict[str, str]] = []
+    findings: list[dict[str, Any]] = []
     seen_findings: set[tuple[str, str, str, str]] = set()
 
-    def emit(code: str, ref: str, message: str, source: str = "") -> None:
+    def emit(
+        code: str,
+        ref: str,
+        message: str,
+        source: str = "",
+        evidence: dict[str, Any] | None = None,
+    ) -> None:
         key = (code, ref, message, source)
         if key not in seen_findings:
             seen_findings.add(key)
-            findings.append({"code": code, "ref": ref, "message": message, "source": source})
+            row: dict[str, Any] = {"code": code, "ref": ref, "message": message, "source": source}
+            if evidence is not None:
+                row["evidence"] = evidence
+            findings.append(row)
 
     q = spec.get("quality") or {}
     if not isinstance(q, dict):
@@ -684,6 +705,49 @@ def check_build_destination(path: Path, *, strict: bool) -> None:
         raise ValueError(f"Datasheet-profile project cannot be rebuilt in place: {path}")
     if len(list((path / "pcb").glob("*.epcb2"))) != 1 or len(list((path / "sch").glob("*/"))) != 1:
         raise ValueError(f"Existing destination contains multiple boards or schematic documents: {path}")
+
+
+def audit_project_electrical_rules(path: Path) -> dict[str, Any]:
+    """Run generalized DC power-path & semiconductor electrical rules on ANY project (even without quality.profile)."""
+    root = _project_root(path)
+    spec_path = root / SPEC_FILENAME if root.is_dir() else None
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    rules_evaluated = 0
+
+    def _add(rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            key = (str(row.get("code") or ""), str(row.get("ref") or ""), str(row.get("message") or ""), str(row.get("source") or ""))
+            if key not in seen:
+                seen.add(key)
+                findings.append(row)
+
+    if spec_path is not None and spec_path.is_file():
+        spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        parts = {_identity(p.get("id")): p for p in (spec.get("parts") or []) if _identity(p.get("id"))}
+        pins = {
+            ref: {str(pin).upper(): _net(net) for pin, net in (part.get("pins") or {}).items()}
+            for ref, part in parts.items()
+        }
+        pf, rc = evaluate_device_power_rules(parts, pins)
+        rules_evaluated += rc
+        _add(pf)
+    else:
+        try:
+            enet = extract_enet_from_project(path)
+            parts, pins = parts_and_pins_from_enet(enet)
+            pf, rc = evaluate_device_power_rules(parts, pins)
+            rules_evaluated += rc
+            _add(pf)
+        except Exception:
+            pass
+
+    return {
+        "ok": not findings,
+        "status": "FAIL" if findings else "PASS",
+        "rules_evaluated": rules_evaluated,
+        "findings": findings,
+    }
 
 
 def audit_project_quality(path: Path, *, require: bool = False) -> dict[str, Any] | None:

@@ -89,6 +89,7 @@ class PcbRegion:
     prohibit_types: list[str]
     bbox: tuple[float, float, float, float]
     polygon: list[tuple[float, float]]
+    name: str = ""
 
 
 @dataclass
@@ -559,6 +560,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     prohibit_types=pt_list,
                     bbox=points_bbox(pts),
                     polygon=pts,
+                    name=str(body.get("name") or ""),
                 )
             )
         elif rtype == "POUR":

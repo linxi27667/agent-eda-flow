@@ -352,7 +352,17 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
             cattrs = attrs_by_parent.get(cid, [])
             kv = {str(b.get("key") or ""): ("" if b.get("value") is None else str(b.get("value"))) for _, b in cattrs}
 
-            if "Drawing-Symbol" in dev_name_json or "Width" in kv and "Height" in kv:
+            is_drawing_frame = (
+                "Drawing-Symbol" in dev_name_json
+                or "Drawing-Symbol" in kv.get("DeviceName", "")
+                or (
+                    not kv.get("Designator", "").strip()
+                    and not kv.get("Global Net Name", "").strip()
+                    and "Width" in kv
+                    and "Height" in kv
+                )
+            )
+            if is_drawing_frame:
                 frame_comp_id = cid
                 try:
                     width = float(kv.get("Width") or width)

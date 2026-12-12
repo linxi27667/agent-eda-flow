@@ -2833,11 +2833,14 @@ def run_pcb_place_file(
     board_plan: BoardPlan | None = None,
     auto_plan: bool = False,
 ) -> dict[str, Any]:
-    from .quality_gate import audit_project_quality
+    from .quality_gate import audit_project_electrical_rules, audit_project_quality
 
     design_quality = audit_project_quality(project_path)
     if design_quality is not None and not design_quality["ok"]:
         return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+    elec_quality = audit_project_electrical_rules(project_path)
+    if not elec_quality["ok"]:
+        return {"ok": False, "stage": "electrical-rules", "design_quality": elec_quality}
 
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
