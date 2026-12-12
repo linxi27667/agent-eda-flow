@@ -707,13 +707,15 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
         _put_2p(placed, rows, c_ref, cur_x, -40.0, sig)
         cur_x += 95.0
 
-    # Place vertical straps cleanly in columns (up straps at y=+40, down straps at y=-40; paired if same net!)
+    # Place vertical straps cleanly in columns (pull-ups grouped before pull-downs, uniform 125-mil row pitch
+    # and 130-mil column pitch so adjacent vertical pin tips & left OPC labels never collide!)
+    straps.sort(key=lambda item: (0 if item[3] else 1, item[0]))
     for idx_s, (ref, rail, sig, is_up) in enumerate(straps):
-        sx = cur_x + (idx_s % 4) * 90.0
-        sy = (40.0 if is_up else -30.0) - (idx_s // 4) * 110.0
+        sx = cur_x + (idx_s % 4) * 130.0
+        sy = 40.0 - (idx_s // 4) * 125.0
         _put_2p(placed, rows, ref, sx, sy, rail if is_up else sig)
     if straps:
-        cur_x += min(len(straps), 4) * 90.0 + 30.0
+        cur_x += min(len(straps), 4) * 130.0 + 30.0
 
     # Place horizontal series resistors stacked cleanly vertically (carbon RMII 33Ω / MDI 49.9Ω style!)
     for idx_sr, (ref, na, _nb) in enumerate(series_list):

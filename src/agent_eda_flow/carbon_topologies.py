@@ -28,7 +28,7 @@ PWR_RE = re.compile(
 RETURN_RE = re.compile(r"(?:^|_)(?:GND|VSS|COM|RTN|RETURN)(?:_|$|\d)", re.IGNORECASE)
 
 LDO_MPN_RE = re.compile(
-    r"(?:TLV1117|AMS1117|LM1117|AP2114|AP2112|ME6217|ME6211|ME6206|ME6209|MIC29302|RT9013|RT9080|XC6206|XC6210|HT7333|SPX3819|TPS7A|TLV700|TLV755|SGM2019|LP2985|LP5907|LD1117)",
+    r"(?:TLV1117|AMS1117|LM1117|AP2114|AP2112|ME6217|ME6211|ME6206|ME6209|MIC29302|RT9013|RT9080|XC6206|XC6210|HT7333|SPX3819|TPS7A|TLV700|TLV743|TLV755|SGM2019|LP2985|LP5907|LD1117)",
     re.IGNORECASE,
 )
 SYNC_BUCK_MPN_RE = re.compile(
@@ -1870,16 +1870,34 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
     wires.append((gnd, [(gnd_flag_x, gnd_bus_y), (gnd_flag_x, gnd_bus_y - 15.0)]))
     flags.append((gnd, (gnd_flag_x, gnd_bus_y - 15.0), "down"))
 
-    # 5. EN pin (tied cleanly to VIN over top of U, OR Off-Page-Connector-In!)
+    # 5. EN pin (tied cleanly to VIN over top of U, pull-up via r_en, OR Off-Page-Connector-In!)
     if t["en_pin"] and _is_conn(en):
         ex, ey = tip(u_ref, t["en_pin"])
         e_side = 1.0 if ex >= points[u_ref][t["en_pin"]]["cx"] else -1.0
+        en_right_x = min(ex + 10.0, l_sw_x - 10.0) if l_sw_x > ex + 15.0 else (ex + 10.0)
         if en == vin:
             if e_side < 0:
                 wires.append((vin, [(ex, ey), (ex - 15.0, ey), (ex - 15.0, vin_y)]))
             else:
-                over_y = max(in_y, sw_y) + 35.0
-                wires.append((vin, [(ex, ey), (ex + 10.0, ey), (ex + 10.0, over_y), (in_x - 15.0, over_y), (in_x - 15.0, vin_y)]))
+                over_y = max(in_y, sw_y, vin_y) + 35.0
+                wires.append((vin, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (in_x - 15.0, over_y), (in_x - 15.0, vin_y)]))
+        elif t.get("r_en"):
+            ren_ref = t["r_en"][0]
+            ren_vx, ren_vy = term(ren_ref, vin)
+            ren_ex, ren_ey = term(ren_ref, en)
+            wires.append((vin, [(ren_vx, ren_vy), (ren_vx, ren_vy + 15.0)]))
+            flags.append((vin, (ren_vx, ren_vy + 15.0), "up"))
+            if e_side < 0:
+                wires.append((en, [(ex, ey), (ren_ex, ey), (ren_ex, ren_ey)]))
+                if t.get("r_en_pd"):
+                    rtx, rty = term(t["r_en_pd"][0], en)
+                    wires.append((en, [(rtx, rty), (rtx, ey)]))
+            else:
+                over_y = max(in_y, sw_y, vin_y) + 45.0
+                wires.append((en, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (ren_ex, over_y), (ren_ex, ren_ey)]))
+                if t.get("r_en_pd"):
+                    rtx, rty = term(t["r_en_pd"][0], en)
+                    wires.append((en, [(rtx, rty), (rtx, ren_ey)]))
         else:
             # External control net (e.g. EN_DCDC from ESP32-P4): keep clear of LX/VOUT!
             if e_side < 0:
@@ -1890,9 +1908,9 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
                     wires.append((en, [(rtx, rty), (rtx, ey)]))
                 ports.append((en, (px_port, ey), "IN", -1))
             else:
-                over_y = max(in_y, sw_y) + 50.0
+                over_y = max(in_y, sw_y, vin_y) + 50.0
                 px_port = in_left_x - (55.0 if t.get("r_en_pd") else 0.0)
-                wires.append((en, [(ex, ey), (ex + 10.0, ey), (ex + 10.0, over_y), (px_port, over_y)]))
+                wires.append((en, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (px_port, over_y)]))
                 if t.get("r_en_pd"):
                     rtx, rty = term(t["r_en_pd"][0], en)
                     wires.append((en, [(rtx, rty), (rtx, over_y)]))

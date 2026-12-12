@@ -617,10 +617,41 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
         # Case 1: Passive 2-pad or 4-pad Crystal (`0` VDD rail pads, `2` resonant signal nets)
         if not vdd_nets and len(sig_nets) == 2:
             net_a, net_b = sig_nets[0], sig_nets[1]
-            ics_a = {d for d in net_to_comps.get(net_a, []) if d in ic_set and d != des}
-            ics_b = {d for d in net_to_comps.get(net_b, []) if d in ic_set and d != des}
+            series_parts: list[str] = []
+
+            def _ics_reaching_osc(
+                osc_net: str,
+                x_des: str = des,
+                ser_out: list[str] = series_parts,
+            ) -> tuple[set[str], dict[str, str]]:
+                found = {d for d in net_to_comps.get(osc_net, []) if d in ic_set and d != x_des}
+                ic_net_map = {d: osc_net for d in found}
+                if found:
+                    return found, ic_net_map
+                # Follow 1-hop 2-pin series component (e.g. ESP32-C6 XTAL_P 24 nH inductor / 0Ω resistor)
+                for cand in sorted(set(net_to_comps.get(osc_net, []))):
+                    if cand == x_des or not cand.upper().startswith(("L", "R")) or cand.upper().startswith("LED"):
+                        continue
+                    cpads = comps[cand].pads
+                    if len(cpads) != 2:
+                        continue
+                    other_nets = [cp.net for cp in cpads if cp.net and cp.net != osc_net and not GND_RAIL_RE.match(cp.net) and not POWER_RAIL_RE.match(cp.net)]
+                    for onet in other_nets:
+                        hop_ics = {d for d in net_to_comps.get(onet, []) if d in ic_set and d != x_des}
+                        if hop_ics:
+                            if cand not in ser_out:
+                                ser_out.append(cand)
+                            for hic in hop_ics:
+                                ic_net_map[hic] = onet
+                            found |= hop_ics
+                return found, ic_net_map
+
+            ics_a, map_a = _ics_reaching_osc(net_a)
+            ics_b, map_b = _ics_reaching_osc(net_b)
             shared_ics = sorted(ics_a & ics_b)
             parent_ic = shared_ics[0] if shared_ics else (sorted(ics_a | ics_b)[0] if (ics_a | ics_b) else None)
+            ic_net_a = map_a.get(parent_ic or "", net_a)
+            ic_net_b = map_b.get(parent_ic or "", net_b)
 
             def _find_shunt_load_cap(osc_net: str, x_des: str = des) -> str | None:
                 for cand in sorted(set(net_to_comps.get(osc_net, []))):
@@ -633,7 +664,7 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
 
             cap_a = _find_shunt_load_cap(net_a)
             cap_b = _find_shunt_load_cap(net_b)
-            members = [des] + [c for c in (cap_a, cap_b) if c]
+            members = [des] + [c for c in (cap_a, cap_b) if c] + list(series_parts)
             clusters.append(
                 {
                     "kind": "passive_pi_sandwich",
@@ -641,8 +672,11 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
                     "parent_ic": parent_ic,
                     "net_a": net_a,
                     "net_b": net_b,
+                    "ic_net_a": ic_net_a,
+                    "ic_net_b": ic_net_b,
                     "cap_a": cap_a,
                     "cap_b": cap_b,
+                    "series_parts": series_parts,
                     "members": members,
                 }
             )
@@ -710,8 +744,10 @@ def solve_an2867_crystal_sandwich(
     ux, uy, uang, ulid = ic_placement
     ic_pads = _world_pads_for_comp(ic_comp, ic_placement)
     net_a, net_b = cluster["net_a"], cluster["net_b"]
-    pa = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == net_a), None)
-    pb = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == net_b), None)
+    ic_net_a = cluster.get("ic_net_a") or net_a
+    ic_net_b = cluster.get("ic_net_b") or net_b
+    pa = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == ic_net_a), None)
+    pb = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == ic_net_b), None)
     if pa is None or pb is None:
         return {}
 
@@ -733,7 +769,8 @@ def solve_an2867_crystal_sandwich(
         net_neg, cap_neg = net_b, cluster.get("cap_b")
         net_pos, cap_pos = net_a, cluster.get("cap_a")
 
-    d_cap = 135.0
+    series_parts = [s for s in (cluster.get("series_parts") or []) if s in pcb.components]
+    d_cap = 155.0 if series_parts else 135.0
     lat_half = 67.5
     d_xtal = d_cap + 115.0
 
@@ -816,6 +853,39 @@ def solve_an2867_crystal_sandwich(
             best_x_ang = cand_ang
 
     out[xtal_des] = (xx, xy, best_x_ang, ulid)
+
+    # Inline series components (e.g. ESP32-C6 XTAL_P 24 nH / 0Ω series damping) placed directly
+    # between IC XTAL pad and its matching load-cap/crystal arm, oriented along the exit normal `n`.
+    if series_parts:
+        d_ser = max(65.0, d_cap - 70.0)
+        for s_idx, s_des in enumerate(series_parts):
+            s_comp = pcb.components[s_des]
+            s_nets = {pp.net for pp in s_comp.pads if pp.net}
+            if net_neg in s_nets:
+                s_lat = -lat_half * 0.55
+                osc_arm_net = net_neg
+            elif net_pos in s_nets:
+                s_lat = lat_half * 0.55
+                osc_arm_net = net_pos
+            else:
+                s_lat = (-1.0 if s_idx % 2 == 0 else 1.0) * lat_half * 0.55
+                osc_arm_net = next(iter(s_nets), "")
+            sx = _snap5(mx + d_ser * nx + s_lat * tx)
+            sy = _snap5(my + d_ser * ny + s_lat * ty)
+            best_s_ang = s_comp.angle
+            best_s_proj = -1e9
+            for cand_ang in (0.0, 90.0, 180.0, 270.0):
+                wps = _world_pads_for_comp(s_comp, (sx, sy, cand_ang, ulid))
+                p_osc = next(((x, y) for x, y, _, _, pn, _ in wps if pn == osc_arm_net), None)
+                p_ic = next(((x, y) for x, y, _, _, pn, _ in wps if pn and pn != osc_arm_net), None)
+                if p_osc and p_ic:
+                    vx, vy = p_osc[0] - p_ic[0], p_osc[1] - p_ic[1]
+                    sc = (vx * nx + vy * ny) - 0.35 * abs(vx * tx + vy * ty)
+                    if sc > best_s_proj:
+                        best_s_proj = sc
+                        best_s_ang = cand_ang
+            out[s_des] = (sx, sy, best_s_ang, ulid)
+
     return out
 
 
@@ -2195,6 +2265,15 @@ def auto_place_pcb(
     #    (Locks Carbon macros, AN2867 crystal macros & HV relay columns while keeping MCU fanout moat!)
     locked_refs = set(connectors) | set(anchored) | set(xtal_macro_members) | locked_relays | carbon_locked
     all_movable = [d for d in sorted(comps) if d not in fiducials]
+    for d in all_movable:
+        if d not in pos:
+            c0 = comps[d]
+            pos[d] = (
+                _snap5(min(ix2 - 25.0, max(ix1 + 25.0, c0.x))),
+                _snap5(min(iy2 - 25.0, max(iy1 + 25.0, c0.y))),
+                c0.angle,
+                c0.layer_id,
+            )
 
     def _pair_clearance(da: str, db: str) -> float:
         if (da in hv_refs) != (db in hv_refs):

@@ -356,25 +356,41 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
                 "source": asdict(rule.source),
             }
         )
-    holes = [(via.net, via.hole_d, via.via_d, via.x, via.y) for via in pcb.vias]
-    holes.extend(
-        (f"{c.designator}.{p.num}", p.hole_d, min(p.width, p.height), p.x, p.y)
-        for c in pcb.components.values()
-        for p in c.pads
-        if p.net and p.hole_d > 0
-    )
-    for item, drill, outer, x, y in holes:
+    holes: list[tuple[str, float, float, float, float, bool]] = [
+        (via.net, via.hole_d, (via.via_d - via.hole_d) / 2.0, via.x, via.y, True)
+        for via in pcb.vias
+    ]
+    for c in pcb.components.values():
+        for p in c.pads:
+            if not (p.net and p.hole_d > 0):
+                continue
+            pad_w = p.pad_local_w if p.pad_local_w > 0 else p.width
+            pad_h = p.pad_local_h if p.pad_local_h > 0 else p.height
+            if p.hole_type == "SLOT" and p.hole_w > 0 and p.hole_h > 0:
+                rad = math.radians(p.hole_rel_angle % 180.0)
+                ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+                eff_hw = p.hole_w * ca + p.hole_h * sa
+                eff_hh = p.hole_w * sa + p.hole_h * ca
+                ring_x = (pad_w - eff_hw) / 2.0 - abs(p.pad_offset_x)
+                ring_y = (pad_h - eff_hh) / 2.0 - abs(p.pad_offset_y)
+                annular = min(ring_x, ring_y)
+            else:
+                ecc = math.hypot(p.pad_offset_x, p.pad_offset_y)
+                annular = (min(pad_w, pad_h) - p.hole_d) / 2.0 - ecc
+            holes.append((f"{c.designator}.{p.num}", p.hole_d, annular, p.x, p.y, bool(p.plated)))
+    for item, drill, annular, x, y, is_plated in holes:
         limit("drill", item, drill, fabrication.min_drill_mil, fabrication.source, x, y)
-        limit(
-            "annular_ring",
-            item,
-            (outer - drill) / 2,
-            fabrication.min_annular_ring_mil,
-            fabrication.source,
-            x,
-            y,
-        )
-    for (a, da, _oa, ax, ay), (b, db, _ob, bx, by) in combinations(holes, 2):
+        if is_plated:
+            limit(
+                "annular_ring",
+                item,
+                annular,
+                fabrication.min_annular_ring_mil,
+                fabrication.source,
+                x,
+                y,
+            )
+    for (a, da, _aa, ax, ay, _pa), (b, db, _ab, bx, by, _pb) in combinations(holes, 2):
         gap = math.dist((ax, ay), (bx, by)) - (da + db) / 2
         limit(
             "hole_gap",

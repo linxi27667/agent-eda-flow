@@ -562,8 +562,10 @@ def audit_crystal_sandwich_order(pcb: ParsedPcb) -> list[dict[str, Any]]:
             continue
         ic_c = pcb.components[pic]
         x_c = pcb.components[xdes]
-        pa = next(((p.x, p.y) for p in ic_c.pads if p.net == cl["net_a"]), None)
-        pb = next(((p.x, p.y) for p in ic_c.pads if p.net == cl["net_b"]), None)
+        ic_net_a = cl.get("ic_net_a") or cl["net_a"]
+        ic_net_b = cl.get("ic_net_b") or cl["net_b"]
+        pa = next(((p.x, p.y) for p in ic_c.pads if p.net == ic_net_a), None)
+        pb = next(((p.x, p.y) for p in ic_c.pads if p.net == ic_net_b), None)
         if pa is None or pb is None:
             results.append({**cl, "inline_order_ok": False, "outward_gnd_ok": False})
             continue

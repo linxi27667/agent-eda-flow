@@ -260,9 +260,24 @@ def _extract_existing_pcb_placements(project_dir: Path) -> tuple[dict[str, list[
     return placements, board_wh
 
 
+def _sanitize_user_net_name(raw: Any) -> str:
+    """Sanitize explicit user/LLM net names so EasyEDA Pro never renames them as auto-nets."""
+    s = str(raw or "").strip()
+    if s.startswith("@"):
+        s = s.lstrip("@").strip()
+    # EasyEDA Pro desktop client treats arbitrary leading `$` nets (e.g. `$VDD_VO3`) as anonymous
+    # auto-nets during SCH->PCB import, rewriting them to `$1Nxx` and breaking ERC E006.
+    if s.startswith("$") and not re.match(r"^\$\d+N\d+$", s):
+        s = s.lstrip("$").strip()
+    return s or "NC"
+
+
 def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Expand `block_instances` + explicit `parts` into normalized `(sheet_names, blocks, parts)` while preserving 100% real pin numbers."""
-    raw_sheets = list(spec.get("sheets") or [])
+    raw_sheets = [
+        str(s.get("name") or s.get("title") or f"Sheet{idx + 1}") if isinstance(s, dict) else str(s)
+        for idx, s in enumerate(spec.get("sheets") or [])
+    ]
     ref_counters: dict[str, int] = {}
     preset_low = str(spec.get("preset") or (spec.get("frame") or {}).get("preset") or "").strip().lower()
     include_ref_parts = ("quality" in spec) or (preset_low == "carbon-a3")
@@ -412,7 +427,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
                 "dnp": bool(ep.get("dnp", False)),
                 "role": str(ep.get("role") or ""),
                 "sheet": sheet_no,
-                "pins": {str(k): (str(v).lstrip("@") if str(v).startswith("@") else str(v)) for k, v in (ep.get("pins") or {}).items()},
+                "pins": {str(k): _sanitize_user_net_name(v) for k, v in (ep.get("pins") or {}).items()},
                 "pin_defs": ep.get("pin_defs"),
                 "pinout_source": ep.get("pinout_source"),
             }
@@ -426,7 +441,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
             pids = [str(x) for x in (sb.get("parts") or []) if str(x) not in covered]
             if pids:
                 covered.update(pids)
-                norm_blocks.append({"title": str(sb.get("title") or "Module"), "parts": pids, "sheet": int(sb.get("sheet", 1))})
+                norm_blocks.append({"title": str(sb.get("title") or sb.get("name") or "Module"), "parts": pids, "sheet": int(sb.get("sheet", 1))})
         for (s_no, b_title), pids in explicit_block_map.items():
             rem = [pid for pid in pids if pid not in covered]
             if rem:

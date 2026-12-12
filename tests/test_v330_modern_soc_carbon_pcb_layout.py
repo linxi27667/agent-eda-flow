@@ -366,10 +366,19 @@ def test_v330_modern_soc_carbon_layout_zero_overlap_and_anchored_rerun() -> None
     assert sol["applicable"] is True
     assert sol["mode"] == "modern_soc_carbon"
     _apply_placements(pcb, sol["placements"])
+    from agent_eda_flow.eprj3_parser import PcbRegion, points_bbox
+    from agent_eda_flow.pcb_placer import synthesize_emc_keepouts_and_slots
+
+    exp_regs, _ = synthesize_emc_keepouts_and_slots(pcb)
+    pcb.regions = [
+        PcbRegion(f"reg_{i}", r.layer_id, list(r.prohibit_types), points_bbox(r.polygon), list(r.polygon), r.name)
+        for i, r in enumerate(exp_regs)
+    ]
 
     sc = score_pcb_layout(pcb)
     assert sc["score"] == 100
     assert sc["grade"] == "CARBON"
+    assert sc["hard_blocked"] is False
     assert sc["overlaps"] == 0
     assert sc["offboard"] == 0
     assert sc["docked_connectors"] == sc["external_connectors"] == 7

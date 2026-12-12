@@ -40,6 +40,15 @@ class PcbPad:
     width: float
     height: float
     hole_d: float = 0.0
+    hole_w: float = 0.0
+    hole_h: float = 0.0
+    hole_type: str = "ROUND"
+    hole_rel_angle: float = 0.0
+    pad_offset_x: float = 0.0
+    pad_offset_y: float = 0.0
+    plated: bool = True
+    pad_local_w: float = 0.0
+    pad_local_h: float = 0.0
 
 
 @dataclass
@@ -366,6 +375,13 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
             elif rtype == "PAD":
                 dp = body.get("defaultPad") or {}
                 hole = body.get("hole") or {}
+                htype = str(hole.get("holeType") or "ROUND").upper() if isinstance(hole, dict) else "ROUND"
+                hw = float(hole.get("width") or 0.0) if isinstance(hole, dict) else 0.0
+                hh = float(hole.get("height") or 0.0) if isinstance(hole, dict) else 0.0
+                if htype == "SLOT" and hw > 0.0 and hh > 0.0:
+                    eff_hole_d = min(hw, hh)
+                else:
+                    eff_hole_d = hw
                 pads.append(
                     {
                         "elem_id": rid,
@@ -376,7 +392,14 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                         "w": float(dp.get("width") or 20.0),
                         "h": float(dp.get("height") or 20.0),
                         "pad_angle": float(body.get("padAngle") or 0.0),
-                        "hole_d": float(hole.get("width") or 0.0) if isinstance(hole, dict) else 0.0,
+                        "hole_d": eff_hole_d,
+                        "hole_w": hw,
+                        "hole_h": hh,
+                        "hole_type": htype,
+                        "hole_rel_angle": float(body.get("relativeAngle") or 0.0),
+                        "pad_offset_x": float(body.get("padOffsetX") or 0.0),
+                        "pad_offset_y": float(body.get("padOffsetY") or 0.0),
+                        "plated": bool(body.get("plated", True)),
                     }
                 )
             elif rtype == "VIA":
@@ -640,6 +663,15 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     width=pw,
                     height=ph,
                     hole_d=rp["hole_d"],
+                    hole_w=float(rp.get("hole_w") or 0.0),
+                    hole_h=float(rp.get("hole_h") or 0.0),
+                    hole_type=str(rp.get("hole_type") or "ROUND"),
+                    hole_rel_angle=float(rp.get("hole_rel_angle") or 0.0),
+                    pad_offset_x=float(rp.get("pad_offset_x") or 0.0),
+                    pad_offset_y=float(rp.get("pad_offset_y") or 0.0),
+                    plated=bool(rp.get("plated", True)),
+                    pad_local_w=float(rp["w"]),
+                    pad_local_h=float(rp["h"]),
                 )
             )
             extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])

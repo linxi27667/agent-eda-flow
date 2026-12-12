@@ -1256,6 +1256,78 @@
       "footprint": "FIDUCIAL-1MM",
       "basic": true,
       "notes": "Official EasyEDA SYS_LIB 1mm optical fiducial + 3mm solder-mask opening (place MARK1..4 on schematic with Pin1=NC, Add into BOM=no)"
+    },
+    {
+      "id": "res.22r_0402",
+      "category": "resistor",
+      "value": "22Ω",
+      "mpn": "0402WGF220JTCE",
+      "lcsc": "C25092",
+      "deviceUuid": "",
+      "footprint": "R0402",
+      "basic": true,
+      "symPinHalfSpan": 20,
+      "notes": "22Ω 1% 0402 SDIO/SPI/USB series damping resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.20k_0402",
+      "category": "resistor",
+      "value": "20kΩ",
+      "mpn": "0402WGF2002TCE",
+      "lcsc": "C25765",
+      "deviceUuid": "",
+      "footprint": "R0402",
+      "basic": true,
+      "symPinHalfSpan": 20,
+      "notes": "20kΩ 1% 0402 audio amplifier input gain / divider resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.22k_0402",
+      "category": "resistor",
+      "value": "22kΩ",
+      "mpn": "0402WGF2202TCE",
+      "lcsc": "C25768",
+      "deviceUuid": "",
+      "footprint": "R0402",
+      "basic": true,
+      "symPinHalfSpan": 20,
+      "notes": "22kΩ 1% 0402 Buck feedback lower divider resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.120k_0402",
+      "category": "resistor",
+      "value": "120kΩ",
+      "mpn": "0402WGF1203TCE",
+      "lcsc": "C25750",
+      "deviceUuid": "",
+      "footprint": "R0402",
+      "basic": true,
+      "symPinHalfSpan": 20,
+      "notes": "120kΩ 1% 0402 Buck feedback upper divider resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "cap.10nf_0402_50v",
+      "category": "capacitor",
+      "value": "10nF",
+      "mpn": "CL05B103KB5NNNC",
+      "lcsc": "C15195",
+      "deviceUuid": "",
+      "footprint": "C0402",
+      "basic": true,
+      "symPinHalfSpan": 20,
+      "notes": "10nF 50V X7R 0402 high-frequency RF/MIPI/PLL bypass capacitor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "cap.1p2_0402_c0g",
+      "category": "capacitor",
+      "value": "1.2pF",
+      "mpn": "CL05C1R2CB5NNNC",
+      "lcsc": "C159808",
+      "deviceUuid": "",
+      "footprint": "C0402",
+      "basic": false,
+      "symPinHalfSpan": 20,
+      "notes": "1.2pF 50V C0G/NP0 0402 2.4GHz CLC pi-matching capacitor (live-verified)"
     }
   ]
 }

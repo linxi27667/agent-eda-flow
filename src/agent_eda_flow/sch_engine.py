@@ -508,6 +508,7 @@ def settle_generated_terminal_labels(project: Path) -> int:
         if not header or (sheet := pages.get(header.get("uuid"))) is None:
             continue
         terminals = {part.comp_id: part for part in sheet.components if part.kind in {"power", "opc", "netport"}}
+        part_boxes = [part.bbox for part in sheet.components if part.kind == "part"]
         placements = {}
         labels = [*sheet.texts, *sheet.attr_labels]
         for label in sheet.attr_labels:
@@ -515,14 +516,18 @@ def settle_generated_terminal_labels(project: Path) -> int:
             if terminal is None or label.kind != "attr:Name":
                 continue
             others = [item.bbox for item in labels if item.owner_id != label.owner_id]
-            if not any(rect_overlap(label.bbox, box, eps=2.2) for box in others):
+            hits_label = any(rect_overlap(label.bbox, box, eps=2.2) for box in others)
+            hits_part = any(rect_overlap(label.bbox, pbox, eps=2.0) for pbox in part_boxes)
+            if not (hits_label or hits_part):
                 continue
             for dx, dy in ((0, 10), (0, -10), (0, 20), (0, -20), (10, 0), (-10, 0),
-                           (15, 10), (-15, 10), (15, -10), (-15, -10), (0, 30), (0, -30), (25, 0), (-25, 0)):
+                           (15, 10), (-15, 10), (15, -10), (-15, -10), (0, 30), (0, -30), (25, 0), (-25, 0),
+                           (35, 10), (-35, 10), (35, -10), (-35, -10), (0, 40), (0, -40)):
                 x0, y0, x1, y1 = label.bbox
                 box = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
                 if (box[0] < 15 or box[1] < 15 or box[2] > sheet.width - 15 or box[3] > sheet.height - 15
                         or any(rect_overlap(box, area, eps=2.2) for area in others)
+                        or any(rect_overlap(box, pbox, eps=2.0) for pbox in part_boxes)
                         or any(seg_crosses_rect(ax, ay, bx, by, box) for _, ax, ay, bx, by in sheet.wires)):
                     continue
                 placements[label.record_id] = (label.x + dx, label.y + dy)

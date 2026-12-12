@@ -115,10 +115,19 @@ def _ref_sort_key(ref: str) -> tuple[str, int, str]:
     return (ref.upper(), 0, "")
 
 
+_LOCAL_REG_SIG_RE = re.compile(
+    r"(?:^|_)(?:SW|LX|FB|EN|COMP|BST|BOOT|PG|SS|VSENSE|SENSE|SHDN|CE|VFB)(?:_|\d|$)",
+    re.IGNORECASE,
+)
+
+
 def _is_global_rail(net: str) -> bool:
     if not net:
         return True
     if _ISO_RAIL_RE.search(net):
+        return False
+    # Regulator switching/feedback/enable nodes (e.g. `VDD_3V3_SW`, `VDD_HP_FB`, `VDD_3V3_EN`) are local subcircuit nets!
+    if _LOCAL_REG_SIG_RE.search(net):
         return False
     return bool(_GLOBAL_POWER_RE.match(net))
 
@@ -644,6 +653,7 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                                     nxt_nets.update(p.net for p in comps[peer].pads if p.net and not _is_global_rail(p.net))
                     ant_nets = nxt_nets
             rf_xtal = next((d for d in sorted(rf_mems, key=_ref_sort_key) if d.upper().startswith(("X", "Y"))), None)
+            rf_xtal_series: list[str] = []
             rf_xtal_caps: list[str] = []
             if rf_xtal:
                 xn = {p.net for p in comps[rf_xtal].pads if p.net and not _is_global_rail(p.net)}
@@ -651,12 +661,46 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                     [d for d in rf_mems if d.upper().startswith("C") and len(comps[d].pads) == 2 and any(p.net in xn for p in comps[d].pads)],
                     key=_ref_sort_key,
                 )
+                if rf_ic:
+                    c6_sig_nets = {p.net for p in comps[rf_ic].pads if p.net and not _is_global_rail(p.net)}
+                    for d in sorted(rf_mems, key=_ref_sort_key):
+                        if d.upper().startswith(("L", "R")) and not d.upper().startswith("LED") and len(comps[d].pads) == 2:
+                            dnets = {p.net for p in comps[d].pads if p.net and not _is_global_rail(p.net)}
+                            if (dnets & xn) and (dnets & c6_sig_nets):
+                                rf_xtal_series.append(d)
+            # Claim up to 2 dedicated local bypass caps on rf_ic's 3.3V supply rail so C6 VDDA3P3 stays <= 5 mm!
+            rf_vdda_caps: list[str] = []
+            if rf_ic:
+                c6_pwr_rails = {
+                    (p.net or "").upper() for p in comps[rf_ic].pads
+                    if p.net and re.match(r"^(VDD_?3V3|VCC_?3V3|3V3|VDDA|C6_VDD)", p.net, re.IGNORECASE)
+                }
+                if c6_pwr_rails:
+                    # Prefer small high-frequency bypass caps (100nF/1uF); never steal Buck bulk 22uF/47uF output caps!
+                    for allow_bulk in (False, True):
+                        for d in sorted(comps, key=_ref_sort_key):
+                            if d in claimed or d in rf_mems or not d.upper().startswith("C") or len(comps[d].pads) != 2:
+                                continue
+                            cval_u = (comps[d].value or "").upper()
+                            is_bulk = bool(re.search(r"\b(22|47|100|220)\s*UF", cval_u))
+                            if is_bulk and not allow_bulk:
+                                continue
+                            pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
+                            if (pnets_u & c6_pwr_rails) and (pnets_u & {"GND", "AGND", "PGND", "DGND"}):
+                                rf_mems.add(d)
+                                rf_vdda_caps.append(d)
+                                if len(rf_vdda_caps) >= 2:
+                                    break
+                        if len(rf_vdda_caps) >= 2:
+                            break
             rf_coproc = {
                 "ic": rf_ic,
                 "ant_conn": rf_ant,
                 "rf_match": rf_match,
                 "xtal": rf_xtal,
+                "xtal_series": rf_xtal_series,
                 "xtal_caps": rf_xtal_caps,
+                "vdda_caps": rf_vdda_caps,
                 "members": sorted(rf_mems, key=_ref_sort_key),
             }
             claimed.update(rf_mems)
@@ -811,7 +855,16 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
             }
             claimed.update(aud_mems)
 
-        # 2m-4. MIPI-CSI / MIPI-DSI Camera/Display FPC Cluster
+        # 2m-4. MIPI-CSI / MIPI-DSI Camera/Display FPC Cluster (keep CSI_REXT/DSI_REXT anchored to Main SoC, NOT far FPC!)
+        rext_resistors = sorted(
+            [
+                d for d in comps
+                if d not in claimed and d.upper().startswith("R") and len(comps[d].pads) == 2
+                and any(re.search(r"(CSI_REXT|DSI_REXT)", p.net or "", re.IGNORECASE) for p in comps[d].pads)
+            ],
+            key=_ref_sort_key,
+        )
+        claimed.update(rext_resistors)
         fpc_conns = sorted(
             [
                 d for d in comps
@@ -823,39 +876,28 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
         if fpc_conns:
             fpc_ref = fpc_conns[0]
             mipi_mems = {fpc_ref}
-            # Include CSI_REXT/DSI_REXT resistor & 1.8V MIPI LDO if present
-            rext = next(
-                (
-                    d for d in sorted(comps, key=_ref_sort_key)
-                    if d not in claimed and d.upper().startswith("R")
-                    and any(re.search(r"(CSI_REXT|DSI_REXT)", p.net or "", re.IGNORECASE) for p in comps[d].pads)
-                ),
-                None,
-            )
-            if rext:
-                mipi_mems.add(rext)
             mipi_ldo = next(
                 (
                     d for d in sorted(ic_refs, key=_ref_sort_key)
-                    if d not in claimed and re.search(r"(TLV74318|ME6211C18|RT9080|AP2112.*1\.8|AMS1117-1\.8)", _mpn(d))
+                    if d not in claimed and re.search(r"(TLV743(?:18|25)|ME6211C(?:18|25)|RT9080|AP2112.*(?:1\.8|2\.5)|AMS1117-(?:1\.8|2\.5))", _mpn(d))
                 ),
                 None,
             )
             if mipi_ldo:
                 mipi_mems.add(mipi_ldo)
-                # Pull in 1.8V caps (max 5)
+                # Pull in 1.8V / 2.5V MIPI caps (max 5)
                 c18 = sorted(
                     [
                         d for d in comps
                         if d not in claimed and d not in mipi_mems and d.upper().startswith("C") and len(comps[d].pads) == 2
-                        and any(re.search(r"^(VDD_?1V8|1V8|VCC1V8)$", p.net or "", re.IGNORECASE) for p in comps[d].pads)
+                        and any(re.search(r"^(VDD_?(?:1V8|2V5)|1V8|2V5|VCC(?:1V8|2V5)|VDD_MIPI)", p.net or "", re.IGNORECASE) for p in comps[d].pads)
                     ],
                     key=_ref_sort_key,
                 )
                 mipi_mems.update(c18[:5])
             mipi_cluster = {
                 "fpc": fpc_ref,
-                "rext": rext,
+                "rext": rext_resistors[0] if rext_resistors else None,
                 "ldo": mipi_ldo,
                 "members": sorted(mipi_mems, key=_ref_sort_key),
             }
@@ -926,12 +968,29 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                             if len(out_caps) >= 3:
                                 break
             is_core_rail = bool(vout_rail and re.search(r"(VDD_HP|1V2|1V1|CORE)", vout_rail, re.IGNORECASE))
+            # Claim up to 2 dedicated VIN input bypass caps (CIN) right onto this Buck stage so CIN stays <= 4 mm!
+            vin_pin = "2" if re.search(r"(TPS54360|TPS54331|MP2315|SY8303)", _mpn(bic)) else "4"
+            vin_rail = next((p.net for p in comps[bic].pads if str(p.num) == vin_pin and p.net), "")
+            in_caps: list[str] = []
+            if vin_rail and not re.match(r"^(GND|AGND|PGND|DGND)$", vin_rail, re.IGNORECASE):
+                for d in sorted(comps, key=_ref_sort_key):
+                    if d in claimed or d in bmems or not d.upper().startswith("C") or len(comps[d].pads) != 2:
+                        continue
+                    pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
+                    if vin_rail.upper() in pnets_u and (pnets_u & {"GND", "AGND", "PGND", "DGND"}):
+                        bmems.add(d)
+                        in_caps.append(d)
+                        if len(in_caps) >= 2:
+                            break
             buck_stages.append(
                 {
                     "ic": bic,
                     "inductor": b_ind,
+                    "vin_rail": vin_rail,
+                    "vin_pin": vin_pin,
                     "vout_rail": vout_rail,
                     "is_core": is_core_rail,
+                    "in_caps": in_caps,
                     "out_caps": out_caps,
                     "members": sorted(bmems, key=_ref_sort_key),
                 }
@@ -951,23 +1010,21 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
             ldo_stages.append({"ic": lic, "members": sorted(lmems, key=_ref_sort_key)})
             claimed.update(lmems)
 
-        # 2m-8. HMI & Expansion Cluster (2x10 GPIO Header + WS2812B + 74AHCT1G125 + Switches + Status LEDs)
-        gpio_hdr = next(
-            (
-                d for d in sorted(comps, key=_ref_sort_key)
-                if d not in claimed and _is_connector_comp(d, comps[d]) and len(comps[d].pads) >= 8
-            ),
-            None,
-        )
+        # 2m-8. HMI & Expansion Cluster (2x10 / dual 1x10 GPIO Headers + WS2812B + 74AHCT1G125 + Switches + Status LEDs)
+        gpio_hdrs = [
+            d for d in sorted(comps, key=_ref_sort_key)
+            if d not in claimed and _is_connector_comp(d, comps[d]) and len(comps[d].pads) >= 8
+        ]
+        gpio_hdr = gpio_hdrs[0] if gpio_hdrs else None
         rgb_led = next((d for d in sorted(comps, key=_ref_sort_key) if d not in claimed and re.search(r"WS2812|SK6812", _mpn(d))), None)
         lvl_shift = next((d for d in sorted(comps, key=_ref_sort_key) if d not in claimed and re.search(r"74AHCT|74LVC1T|TXS01", _mpn(d))), None)
         switches = sorted([d for d in comps if d not in claimed and d.upper().startswith("SW")], key=_ref_sort_key)
         status_leds = sorted([d for d in comps if d not in claimed and d.upper().startswith("LED") and d != rgb_led], key=_ref_sort_key)
-        hmi_seeds = {x for x in (gpio_hdr, rgb_led, lvl_shift, *switches, *status_leds) if x}
+        hmi_seeds = {x for x in (*gpio_hdrs, rgb_led, lvl_shift, *switches, *status_leds) if x}
         if hmi_seeds:
             hmi_mems = set(hmi_seeds)
             for hs in list(hmi_seeds):
-                if hs == gpio_hdr:
+                if hs in gpio_hdrs:
                     continue
                 for hp in comps[hs].pads:
                     if hp.net and not _is_global_rail(hp.net):
@@ -976,6 +1033,7 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                                 hmi_mems.add(peer)
             hmi_cluster = {
                 "gpio_hdr": gpio_hdr,
+                "gpio_hdrs": gpio_hdrs,
                 "rgb_led": rgb_led,
                 "level_shifter": lvl_shift,
                 "switches": switches,
@@ -1024,6 +1082,32 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
             else:
                 mcu_decaps.append(d)
 
+    # Claim 1 dedicated 100nF bypass cap for each QSPI Flash / FRAM IC so Flash VCC decap stays <= 5 mm!
+    flash_decaps: dict[str, list[str]] = {}
+    for fref in list(flash_ics) + list(fram_ics):
+        f_rails = {
+            (p.net or "").upper() for p in comps[fref].pads
+            if p.net and re.match(r"^(VDD_?3V3|VCC_?3V3|3V3|VDD_?1V8|VDD_FLASH)", p.net, re.IGNORECASE)
+        }
+        if not f_rails:
+            continue
+        for allow_any in (False, True):
+            for d in sorted(comps, key=_ref_sort_key):
+                if d in claimed or not d.upper().startswith("C") or len(comps[d].pads) != 2:
+                    continue
+                cval_u = (comps[d].value or "").upper()
+                if not allow_any and "100N" not in cval_u and "0.1U" not in cval_u:
+                    continue
+                pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
+                if (pnets_u & f_rails) and (pnets_u & {"GND", "AGND", "PGND", "DGND"}):
+                    flash_decaps.setdefault(fref, []).append(d)
+                    claimed.add(d)
+                    if d in mcu_decaps:
+                        mcu_decaps.remove(d)
+                    break
+            if flash_decaps.get(fref):
+                break
+
     # Remaining unclaimed connectors (classify by graph / rail / pad count)
     di_terms = sorted({ch["terminal"] for ch in di_channels if ch["terminal"]}, key=_ref_sort_key)
     do_terms = sorted({ch["terminal"] for ch in do_channels if ch["terminal"]}, key=_ref_sort_key)
@@ -1066,6 +1150,8 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
         "buck_stages": buck_stages,
         "ldo_stages": ldo_stages,
         "flash_ics": flash_ics,
+        "flash_decaps": flash_decaps,
+        "rext_resistors": locals().get("rext_resistors", []),
         "fram_ics": fram_ics,
         "debug_headers": debug_headers,
         "mcu_decaps": mcu_decaps,
@@ -1415,33 +1501,41 @@ def _solve_modern_soc_carbon_layout(
             locked.update(d for d in u_rest if d in pos)
         west_inner_x = max(west_inner_x, cur_ux)
 
-    # Switching Buck Stages (3.3V Buck + 1.2V VDD_HP Core Buck): tight hot loops in West-Center corridor!
+    # Switching Buck Stages (3.3V Buck + 1.1V/1.2V VDD_HP Core Buck): tight hot loops in West-Center corridor!
     bucks = arch.get("buck_stages") or []
-    buck_base_x = max(bx1 + 640.0, min(bx1 + bw * 0.25, west_inner_x - 100.0))
+    buck_base_x = max(bx1 + 780.0, min(bx1 + bw * 0.28, west_inner_x + 40.0))
     for _bi, bst in enumerate(sorted(bucks, key=lambda s: (1 if s.get("is_core") else 0, _ref_sort_key(s["ic"])))):
         bic = bst["ic"]
-        # Core 1.2V Buck sits closer to center MCU (`+X`), main 3.3V Buck sits right behind VBUS entry!
-        bx_t = buck_base_x + (360.0 if bst.get("is_core") else 0.0)
+        # Vertically stagger Buck stages so large 6x6mm inductors sit immediately beside SW (`<= 5 mm`)!
         if bst.get("is_core"):
-            by_t = _snap5(by1 + bh * 0.55)
+            bx_t = buck_base_x + 240.0
+            by_t = _snap5(by1 + bh * 0.56)
         else:
-            by_t = _snap5(by1 + bh * 0.34)
+            bx_t = buck_base_x + 40.0
+            by_t = _snap5(by1 + bh * 0.25)
         _dock(bic, bx_t, by_t, 0.0, margin=24.0)
         bb_w = _exact_bbox(comps[bic], pos[bic][0], pos[bic][1], pos[bic][2])
+        # Dock Buck VIN input capacitors (`CIN`) FIRST immediately beside VIN pad (`<= 4 mm` high-di/dt hot loop!)
+        for ci_in, cin_ref in enumerate(bst.get("in_caps") or []):
+            _dock(cin_ref, bb_w[0] - 58.0 - ci_in * 70.0, pos[bic][1] + (35.0 if ci_in == 0 else -35.0), 90.0, margin=14.0)
         ind = bst.get("inductor")
         if ind and ind in comps:
             lb0 = _exact_bbox(comps[ind], 0.0, 0.0, 0.0)
-            _dock(ind, bb_w[2] + 65.0 + (lb0[2] - lb0[0]) / 2.0, pos[bic][1], 0.0, margin=24.0)
+            _dock(ind, bb_w[2] + 55.0 + (lb0[2] - lb0[0]) / 2.0, pos[bic][1], 0.0, margin=20.0)
             lb_w = _exact_bbox(comps[ind], pos[ind][0], pos[ind][1], pos[ind][2])
             b_right = lb_w[2]
+            # Place bulk output caps directly on the VOUT side (+X or +Y) of the inductor!
+            for co_i, cout_ref in enumerate(bst.get("out_caps") or []):
+                if cout_ref not in pos and cout_ref in comps:
+                    _dock(cout_ref, lb_w[2] + 55.0, pos[ind][1] + (55.0 if co_i % 2 == 0 else -55.0) + (co_i // 2) * 75.0, 0.0, margin=14.0)
         else:
             b_right = bb_w[2]
         b_rest = [d for d in bst["members"] if d not in pos]
         if b_rest:
             _pack_strip_horizontal(
                 comps, pos, b_rest,
-                bb_w[0] - 60.0, bb_w[1] - 105.0, b_right + 160.0,
-                bx1, by1, bx2, by2, gap_x=30.0, gap_y=45.0, row_dir=-1.0, margin=18.0,
+                bb_w[0] - 40.0, bb_w[1] - 95.0, b_right + 140.0,
+                bx1, by1, bx2, by2, gap_x=26.0, gap_y=38.0, row_dir=-1.0, margin=16.0,
             )
             locked.update(d for d in b_rest if d in pos)
 
@@ -1498,23 +1592,34 @@ def _solve_modern_soc_carbon_layout(
             c6_w = _exact_bbox(comps[c6], pos[c6][0], pos[c6][1], pos[c6][2])
             c6_wp = _world_pads(comps[c6], pos[c6][0], pos[c6][1], pos[c6][2])
 
-            # Hug C6's 40MHz crystal (`X2`) + BOTH load caps (`C35/C36`) directly onto C6's XTAL pins (`<= 6mm`!)
+            # Hug C6's 40MHz crystal (`X2`), optional XTAL_P series component, & BOTH load caps (`C35/C36`) directly onto C6's XTAL pins (`<= 6mm`!)
             r_xtal = rf.get("xtal")
             if r_xtal and r_xtal in comps:
                 xn = {p.net for p in comps[r_xtal].pads if p.net and not _is_global_rail(p.net)}
+                for sr in rf.get("xtal_series") or []:
+                    if sr in comps:
+                        xn.update(p.net for p in comps[sr].pads if p.net and not _is_global_rail(p.net))
                 x_pts = [(px, py) for px, py, _, _, pn, _ in c6_wp if pn in xn]
                 if x_pts:
                     xcx, xcy = sum(p[0] for p in x_pts) / len(x_pts), sum(p[1] for p in x_pts) / len(x_pts)
                     dx_x, dy_x = xcx - pos[c6][0], xcy - pos[c6][1]
                     xb0 = _exact_bbox(comps[r_xtal], 0.0, 0.0, 0.0)
+                    has_ser = bool(rf.get("xtal_series"))
+                    x_off = 150.0 if has_ser else 105.0
                     if abs(dx_x) >= abs(dy_x):
-                        tx_x = (c6_w[2] + 105.0 + (xb0[2] - xb0[0]) / 2.0) if dx_x >= 0 else (c6_w[0] - 105.0 - (xb0[2] - xb0[0]) / 2.0)
+                        tx_x = (c6_w[2] + x_off + (xb0[2] - xb0[0]) / 2.0) if dx_x >= 0 else (c6_w[0] - x_off - (xb0[2] - xb0[0]) / 2.0)
                         ty_x = xcy
                         out_d = (1.0 if dx_x >= 0 else -1.0, 0.0)
                     else:
                         tx_x = xcx
-                        ty_x = (c6_w[3] + 105.0 + (xb0[3] - xb0[1]) / 2.0) if dy_x >= 0 else (c6_w[1] - 105.0 - (xb0[3] - xb0[1]) / 2.0)
+                        ty_x = (c6_w[3] + x_off + (xb0[3] - xb0[1]) / 2.0) if dy_x >= 0 else (c6_w[1] - x_off - (xb0[3] - xb0[1]) / 2.0)
                         out_d = (0.0, 1.0 if dy_x >= 0 else -1.0)
+                    for s_idx, sr in enumerate(rf.get("xtal_series") or []):
+                        if sr in comps:
+                            if out_d[0] != 0.0:
+                                _dock(sr, c6_w[2] + 62.0 if out_d[0] > 0 else c6_w[0] - 62.0, xcy + s_idx * 45.0, 0.0, margin=14.0)
+                            else:
+                                _dock(sr, xcx + s_idx * 45.0, c6_w[3] + 62.0 if out_d[1] > 0 else c6_w[1] - 62.0, 90.0, margin=14.0)
                     _dock(r_xtal, tx_x, ty_x, 0.0, margin=22.0)
                     xb_w = _exact_bbox(comps[r_xtal], pos[r_xtal][0], pos[r_xtal][1], pos[r_xtal][2])
                     for ci, xc in enumerate((rf.get("xtal_caps") or [])[:2]):
@@ -1523,6 +1628,11 @@ def _solve_modern_soc_carbon_layout(
                             _dock(xc, xb_w[2] + 65.0 if out_d[0] > 0 else xb_w[0] - 65.0, pos[r_xtal][1] + sgn * 60.0, 0.0, margin=18.0)
                         else:
                             _dock(xc, pos[r_xtal][0] + sgn * 65.0, xb_w[3] + 65.0 if out_d[1] > 0 else xb_w[1] - 65.0, 90.0, margin=18.0)
+
+            # Dock C6 dedicated VDDA3P3 decoupling caps immediately next to C6!
+            for vi, vc in enumerate(rf.get("vdda_caps") or []):
+                if vc in comps:
+                    _dock(vc, c6_w[0] - 65.0, pos[c6][1] + (45.0 if vi == 0 else -45.0), 0.0, margin=14.0)
 
             # Pack remaining C6 decoupling & SDIO pull-ups neatly West/South of C6 (between C6 and P4!)
             rf_rest = [d for d in rf["members"] if d not in pos]
@@ -1620,11 +1730,23 @@ def _solve_modern_soc_carbon_layout(
     # ------------------------------------------------------------------
     hmi = arch.get("hmi_cluster")
     if hmi:
-        ghdr = hmi.get("gpio_hdr")
-        if ghdr and ghdr in comps:
+        ghdrs = [g for g in (hmi.get("gpio_hdrs") or ([hmi["gpio_hdr"]] if hmi.get("gpio_hdr") else [])) if g in comps]
+        prev_hdr_x: float | None = None
+        for g_idx, ghdr in enumerate(ghdrs):
             g_ang = _edge_connector_angle(comps[ghdr], "EAST")
             gb0 = _exact_bbox(comps[ghdr], 0.0, 0.0, g_ang)
-            _dock(ghdr, bx2 - 36.0 - gb0[2], by1 + bh * 0.48, g_ang, axis="y", margin=26.0, edge_guard=28.0)
+            if g_idx == 0:
+                tx_g = bx2 - 36.0 - gb0[2]
+                ty_g = by1 + bh * 0.48
+            else:
+                # Pair dual 1xN GPIO headers cleanly side-by-side at 2.54mm+ parallel pitch on EAST edge
+                gh_w = gb0[2] - gb0[0]
+                step_x = max(115.0, gh_w + 35.0)
+                tx_g = (prev_hdr_x if prev_hdr_x is not None else bx2 - 36.0 - gb0[2]) - step_x
+                ty_g = pos[ghdrs[0]][1] if ghdrs[0] in pos else (by1 + bh * 0.48)
+            _dock(ghdr, tx_g, ty_g, g_ang, axis="y", margin=22.0, edge_guard=28.0)
+            if ghdr in pos:
+                prev_hdr_x = pos[ghdr][0]
         # Tact switches lined up cleanly along accessible SOUTH-WEST edge!
         sw_x = bx1 + 260.0
         for sw in hmi.get("switches") or []:
@@ -1679,8 +1801,8 @@ def _solve_modern_soc_carbon_layout(
         mb = _exact_bbox(comps[mcu], pos[mcu][0], pos[mcu][1], pos[mcu][2])
         mcu_wp = _world_pads(comps[mcu], pos[mcu][0], pos[mcu][1], pos[mcu][2])
 
-        # 1) Hug VO1..VO4 / VCAP / VDDCR internal LDO caps directly onto their exact MCU pins!
-        vcap_re = re.compile(r"^(VCAP|VDDCR|VDD_?CORE|VDD3P3_CPU|VO[1-4])$", re.IGNORECASE)
+        # 1) Hug VO1..VO4 / VCAP / VDDCR internal LDO caps & CSI_REXT/DSI_REXT resistors directly onto their exact MCU pads!
+        vcap_re = re.compile(r"^(VCAP|VDDCR|VDD_?CORE|VDD3P3_CPU|VO[1-4]|VDD_?(?:1V8_?)?PSRAM)$", re.IGNORECASE)
         for px, py, _, _, pn, _ in mcu_wp:
             if not pn or not vcap_re.search(pn):
                 continue
@@ -1689,9 +1811,22 @@ def _solve_modern_soc_carbon_layout(
                     continue
                 dx_v, dy_v = px - pos[mcu][0], py - pos[mcu][1]
                 if abs(dx_v) >= abs(dy_v):
-                    _dock(vcap_ref, mb[2] + 85.0 if dx_v >= 0 else mb[0] - 85.0, py, 0.0, margin=14.0)
+                    _dock(vcap_ref, mb[2] + 75.0 if dx_v >= 0 else mb[0] - 75.0, py, 0.0, margin=14.0)
                 else:
-                    _dock(vcap_ref, px, mb[3] + 85.0 if dy_v >= 0 else mb[1] - 85.0, 90.0, margin=14.0)
+                    _dock(vcap_ref, px, mb[3] + 75.0 if dy_v >= 0 else mb[1] - 75.0, 90.0, margin=14.0)
+
+        for r_rext in arch.get("rext_resistors") or []:
+            if r_rext in pos or r_rext not in comps:
+                continue
+            rnets = {p.net for p in comps[r_rext].pads if p.net and not _is_global_rail(p.net)}
+            r_pts = [(px, py) for px, py, _, _, pn, _ in mcu_wp if pn in rnets]
+            if r_pts:
+                rx0, ry0 = r_pts[0]
+                dx_r, dy_r = rx0 - pos[mcu][0], ry0 - pos[mcu][1]
+                if abs(dx_r) >= abs(dy_r):
+                    _dock(r_rext, mb[2] + 75.0 if dx_r >= 0 else mb[0] - 75.0, ry0, 0.0, margin=14.0)
+                else:
+                    _dock(r_rext, rx0, mb[3] + 75.0 if dy_r >= 0 else mb[1] - 75.0, 90.0, margin=14.0)
 
         # 2) Hug Main SoC 40MHz Crystal (`X1`) + BOTH C0G load caps (`C15/C16`) directly on XTAL pins (`<= 6mm`!)
         mcu_sig_nets = {p.net for p in comps[mcu].pads if p.net and not _is_global_rail(p.net)}
@@ -1761,6 +1896,20 @@ def _solve_modern_soc_carbon_layout(
             )
             for fi, fr in enumerate(f_pu):
                 _dock(fr, hw_box[0] + fi * 85.0, hw_box[3] + 75.0, 0.0, margin=16.0)
+            # Tuck dedicated Flash VCC decoupling cap directly beside Flash VCC pad (`<= 4 mm`!)
+            f_wp = _world_pads(comps[href], pos[href][0], pos[href][1], pos[href][2])
+            vcc_p = next(
+                (p for p in f_wp if p[4] and re.match(r"^(VDD_?3V3|VCC_?3V3|3V3|VDD_?1V8|VDD_FLASH)", p[4], re.IGNORECASE)),
+                None,
+            )
+            for fci, fc in enumerate((arch.get("flash_decaps") or {}).get(href) or []):
+                if fc not in pos and fc in comps:
+                    if vcc_p is not None:
+                        side_s = -1.0 if vcc_p[0] < pos[href][0] else 1.0
+                        tx_fc = (hw_box[0] - 58.0) if side_s < 0 else (hw_box[2] + 58.0)
+                        _dock(fc, tx_fc, vcc_p[1] + fci * 55.0, 90.0, margin=14.0)
+                    else:
+                        _dock(fc, hw_box[2] + 58.0, pos[href][1] + fci * 55.0, 90.0, margin=14.0)
 
         # 4) Organize ALL remaining MCU & board 3V3 decoupling caps into 3 RULER-STRAIGHT auto-pitched banks
         #    around U1 (South-East between Flash & Mic, East of U1, and North-East strictly clear of X1 keepout!).
@@ -2799,16 +2948,121 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         penalties += 10
         findings.append({"code": "L_MISSING_HV_SLOTS", "severity": "warning", "relays": len(arch["relay_channels"])})
 
-    # 6. Duplicate keepouts check
+    # 6. Keepout presence + duplicate keepouts check (A8 anti-gaming hard gate)
+    from .pcb_placer import discover_crystal_clusters, synthesize_emc_keepouts_and_slots
+
+    expected_regs, _expected_slots = synthesize_emc_keepouts_and_slots(pcb)
+    if expected_regs and len(pcb.regions) < len(expected_regs):
+        penalties += 25
+        findings.append(
+            {
+                "code": "L_MISSING_KEEPOUTS",
+                "severity": "error",
+                "actual_regions": len(pcb.regions),
+                "required_regions": len(expected_regs),
+            }
+        )
     if len(pcb.regions) > max(60, len(comps) // 3):
         penalties += 5
         findings.append({"code": "L_EXCESS_KEEPOUTS", "severity": "warning", "regions": len(pcb.regions)})
 
+    # 7. A8 Pad-to-Pad Physical Hard Checks (Crystal loop, Buck CIN, REXT — zero gaming!)
+    def _min_pad_dist_mil(ref_a: str, ref_b: str, shared_nets: set[str] | None = None) -> float:
+        pa_list = [p for p in comps[ref_a].pads if (not shared_nets or p.net in shared_nets)]
+        pb_list = [p for p in comps[ref_b].pads if (not shared_nets or p.net in shared_nets)]
+        if not pa_list or not pb_list:
+            return math.hypot(comps[ref_a].x - comps[ref_b].x, comps[ref_a].y - comps[ref_b].y)
+        return min(math.hypot(a.x - b.x, a.y - b.y) for a in pa_list for b in pb_list)
+
+    remote_clocks: list[dict[str, Any]] = []
+    for cl in discover_crystal_clusters(pcb):
+        if cl.get("kind") != "passive_pi_sandwich":
+            continue
+        xdes, pic = cl.get("xtal"), cl.get("parent_ic")
+        if not xdes or not pic or xdes not in comps or pic not in comps:
+            continue
+        x_nets = {cl.get("net_a", ""), cl.get("net_b", "")}
+        ic_nets = {cl.get("ic_net_a") or cl.get("net_a", ""), cl.get("ic_net_b") or cl.get("net_b", "")}
+        ic_osc_pads = [p for p in comps[pic].pads if p.net in ic_nets]
+        x_osc_pads = [p for p in comps[xdes].pads if p.net in x_nets]
+        if ic_osc_pads and x_osc_pads:
+            d_mil = min(math.hypot(a.x - b.x, a.y - b.y) for a in ic_osc_pads for b in x_osc_pads)
+        else:
+            d_mil = math.hypot(comps[pic].x - comps[xdes].x, comps[pic].y - comps[xdes].y)
+        if d_mil > 520.0:
+            remote_clocks.append({"xtal": xdes, "ic": pic, "pad_dist_mil": round(d_mil, 1), "limit_mil": 520.0})
+    if remote_clocks:
+        penalties += min(35, 25 * len(remote_clocks))
+        findings.append({"code": "L_CLOCK_LOOP_REMOTE", "severity": "error", "items": remote_clocks})
+
+    remote_cins: list[dict[str, Any]] = []
+    for bst in arch.get("buck_stages") or []:
+        bic = bst["ic"]
+        vin_pin = str(bst.get("vin_pin") or "4")
+        vin_pad = next((p for p in comps[bic].pads if str(p.num) == vin_pin and p.net), None)
+        if vin_pad is None:
+            continue
+        vin_caps = [
+            d for d, c in comps.items()
+            if d.upper().startswith("C") and len(c.pads) == 2
+            and any((cp.net or "").upper() == vin_pad.net.upper() for cp in c.pads)
+        ]
+        if not vin_caps:
+            continue
+        best_c = min(
+            (
+                (min(math.hypot(vin_pad.x - cp.x, vin_pad.y - cp.y) for cp in comps[cd].pads if (cp.net or "").upper() == vin_pad.net.upper()), cd)
+                for cd in vin_caps
+            ),
+            key=lambda kv: kv[0],
+        )
+        if best_c[0] > 480.0:
+            remote_cins.append({"buck": bic, "vin_net": vin_pad.net, "nearest_cap": best_c[1], "pad_dist_mil": round(best_c[0], 1), "limit_mil": 480.0})
+    if remote_cins:
+        penalties += min(30, 20 * len(remote_cins))
+        findings.append({"code": "L_CIN_REMOTE", "severity": "error", "items": remote_cins})
+
+    # Hard check: Buck switching node (SW -> power inductor L) must stay compact (`<= 360 mil` / `9.1 mm` pad-to-pad)
+    remote_sw_inds: list[dict[str, Any]] = []
+    for bst in arch.get("buck_stages") or []:
+        bic = bst.get("ic")
+        bind = bst.get("inductor")
+        if not bic or not bind or bic not in comps or bind not in comps:
+            continue
+        sw_nets = {p.net for p in comps[bic].pads if p.net} & {p.net for p in comps[bind].pads if p.net}
+        sw_nets = {n for n in sw_nets if not re.match(r"^(GND|AGND|PGND|DGND)$", n, re.IGNORECASE)}
+        if sw_nets:
+            d_sw = _min_pad_dist_mil(bic, bind, sw_nets)
+            if d_sw > 360.0:
+                remote_sw_inds.append({"buck": bic, "inductor": bind, "pad_dist_mil": round(d_sw, 1), "limit_mil": 360.0})
+    if remote_sw_inds:
+        penalties += min(35, 25 * len(remote_sw_inds))
+        findings.append({"code": "L_SW_NODE_REMOTE", "severity": "error", "items": remote_sw_inds})
+
+    remote_rexts: list[dict[str, Any]] = []
+    if arch.get("main_mcu") and arch["main_mcu"] in comps:
+        mcu_r = arch["main_mcu"]
+        for r_rext in arch.get("rext_resistors") or []:
+            if r_rext not in comps:
+                continue
+            rnets = {p.net for p in comps[r_rext].pads if p.net and not _is_global_rail(p.net)}
+            d_r = _min_pad_dist_mil(mcu_r, r_rext, rnets)
+            if d_r > 400.0:
+                remote_rexts.append({"rext": r_rext, "ic": mcu_r, "pad_dist_mil": round(d_r, 1), "limit_mil": 400.0})
+    if remote_rexts:
+        penalties += min(30, 20 * len(remote_rexts))
+        findings.append({"code": "L_REXT_REMOTE", "severity": "error", "items": remote_rexts})
+
+    has_hard_error = any(f.get("severity") == "error" for f in findings)
     score = max(0, 100 - penalties)
-    grade = "CARBON" if score >= 92 and not offboard and overlaps == 0 else ("GOOD" if score >= 80 else ("NEEDS_WORK" if score >= 60 else "FAIL"))
+    if has_hard_error:
+        grade = "NEEDS_WORK" if score >= 60 else "FAIL"
+    else:
+        grade = "CARBON" if score >= 92 and not offboard and overlaps == 0 else ("GOOD" if score >= 80 else ("NEEDS_WORK" if score >= 60 else "FAIL"))
     return {
         "score": score,
         "grade": grade,
+        "hard_blocked": has_hard_error,
         "board_mm": [round(bw * 0.0254, 1), round(bh * 0.0254, 1)],
         "overlaps": overlaps,
         "offboard": len(offboard),
@@ -2885,8 +3139,10 @@ def synthesize_carbon_board_plan(
         for r in (arch["audio_cluster"].get("spk_conn"), arch["audio_cluster"].get("amp"), arch["audio_cluster"].get("codec"), arch["audio_cluster"].get("mic")):
             if r and r in pos and r not in anchor_refs:
                 anchor_refs.append(r)
-    if arch.get("hmi_cluster") and arch["hmi_cluster"].get("gpio_hdr") in pos:
-        anchor_refs.append(arch["hmi_cluster"]["gpio_hdr"])
+    if arch.get("hmi_cluster"):
+        for gh in arch["hmi_cluster"].get("gpio_hdrs") or ([arch["hmi_cluster"]["gpio_hdr"]] if arch["hmi_cluster"].get("gpio_hdr") else []):
+            if gh in pos:
+                anchor_refs.append(gh)
     for fl in arch.get("flash_ics") or []:
         if fl in pos and fl not in anchor_refs:
             anchor_refs.append(fl)
@@ -2923,8 +3179,17 @@ def synthesize_carbon_board_plan(
 
     for des, comp in sorted(comps.items(), key=lambda kv: _ref_sort_key(kv[0])):
         mpn_u = (comp.mpn or "").upper()
-        # 1) Buck TPS54360 / SY8089 / TLV62569 -> Inductor
+        # 1) Buck TPS54360 / SY8089 / TLV62569 -> Inductor + VIN input cap (exact regulator source!)
         if re.search(r"(TPS54|LM2596|MP2315|SY830|SY8089|TLV62569|RY9121|MT3410)", mpn_u):
+            if "TLV62569" in mpn_u:
+                reg_url = "https://www.ti.com/lit/ds/symlink/tlv62569.pdf"
+                reg_sec = "Section 11.1 Layout Guidelines"
+            elif "SY8089" in mpn_u or "SY8088" in mpn_u:
+                reg_url = "https://www.silergy.com/productsview/SY8089AAAC"
+                reg_sec = "PCB Layout Guide"
+            else:
+                reg_url = "https://www.ti.com/lit/ds/symlink/tps54360.pdf"
+                reg_sec = "Section 10.1 Layout Guidelines"
             for p in comp.pads:
                 if not p.net or _is_global_rail(p.net):
                     continue
@@ -2934,10 +3199,24 @@ def synthesize_carbon_board_plan(
                         if pp:
                             _add_prox(
                                 peer, pp, des, p.num, 450.0,
-                                "https://www.ti.com/lit/ds/symlink/tps54360.pdf",
-                                "Section 10.1 Layout Guidelines",
+                                reg_url,
+                                reg_sec,
                                 "Keep SW node trace between Buck IC and shielded power inductor short to minimize EMI loop.",
                             )
+            # Also bind nearest Buck VIN input cap (`CIN`) directly to VIN pin
+            bst_match = next((b for b in (arch.get("buck_stages") or []) if b["ic"] == des), None)
+            if bst_match and bst_match.get("in_caps") and bst_match.get("vin_rail"):
+                cin0 = bst_match["in_caps"][0]
+                vpin = str(bst_match.get("vin_pin") or "4")
+                vrail = str(bst_match["vin_rail"])
+                cp = next((x.num for x in comps[cin0].pads if (x.net or "").upper() == vrail.upper()), None)
+                if cp:
+                    _add_prox(
+                        cin0, cp, des, vpin, 420.0,
+                        reg_url,
+                        reg_sec,
+                        "Place high-frequency Buck input capacitor (CIN) immediately adjacent to VIN/GND pins.",
+                    )
         # 2) MCU VCAP / HSE Crystal
         if des == arch["main_mcu"]:
             for p in comp.pads:

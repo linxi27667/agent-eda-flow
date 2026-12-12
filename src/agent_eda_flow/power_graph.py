@@ -18,7 +18,38 @@ ESP32_P4_PSRAM_SOURCE = "ESP32-P4 datasheet §2.6, Table 5-1/5-2"
 ESP32_P4_MIPI_SOURCE = "ESP32-P4 datasheet §2.6, Table 5-2"
 ESP32_P4_DCDC_SOURCE = "ESP32-P4 Hardware Design Guidelines (External DC-DC Control)"
 ESP32_P4_REV_SOURCE = "ESP32-P4 datasheet v1.3 vs v3.x Pin Definitions"
+ESP32_P4_SDMMC_SOURCE = "ESP32-P4 datasheet §2.3 & Hardware Design Guidelines (SDMMC Slot 0 Fixed IO MUX)"
+ESP32_P4_STRAP_SOURCE = "ESP32-P4 datasheet §3.1 Strapping Pins (GPIO35/GPIO36 Boot Mode)"
 ESP32_C6_SOURCE = "ESP32-C6 QFN32 datasheet & Hardware Design Guidelines"
+ESP32_C6_STRAP_SOURCE = "ESP32-C6 datasheet §2.5 Strapping Pins (GPIO8/GPIO9 Joint Download Boot)"
+ESP32_C6_CLOCK_SOURCE = "ESP32-C6 Hardware Design Guidelines (40 MHz Crystal XTAL_P Series Component)"
+
+P4_SDMMC_SLOT0_ROLES: dict[str, str] = {
+    "80": "D0",
+    "81": "D1",
+    "82": "D2",
+    "83": "D3",
+    "84": "CLK",
+    "86": "CMD",
+}
+
+C6_QFN32_SDIO_ROLES: dict[str, str] = {
+    "23": "CMD",
+    "24": "CLK",
+    "25": "D0",
+    "26": "D1",
+    "27": "D2",
+    "28": "D3",
+}
+
+TF_MICROSD_PIN_ROLES: dict[str, str] = {
+    "1": "D2",
+    "2": "D3",
+    "3": "CMD",
+    "5": "CLK",
+    "7": "D0",
+    "8": "D1",
+}
 
 
 def _norm_net(value: Any) -> str:
@@ -598,6 +629,122 @@ def solve_dc_power_graph(
     }
 
 
+def _resistor_pull_state(
+    net: str,
+    parts: dict[str, dict[str, Any]],
+    pins: dict[str, dict[str, str]],
+    gnd_nets: set[str],
+    rails: dict[str, RailSolution],
+) -> dict[str, Any]:
+    """Detect populated pull-up / pull-down resistors (`100 Ω .. 220 kΩ`) on `net`."""
+    pullups: list[str] = []
+    pulldowns: list[str] = []
+    if not _is_connected(net):
+        return {"has_pullup": False, "has_pulldown": False, "pullup_refs": pullups, "pulldown_refs": pulldowns}
+    for rref in sorted(parts):
+        part = parts[rref]
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(rref, {})
+        if not _is_resistor_part(rref, part, pmap):
+            continue
+        ohms = parse_resistance_ohms(part.get("value"), part.get("mpn"))
+        if ohms is None or not (100.0 <= ohms <= 220_000.0):
+            continue
+        nets_pair = list(pmap.values())
+        if net not in nets_pair:
+            continue
+        other = next((n for n in nets_pair if n != net), "")
+        if not _is_connected(other):
+            continue
+        if other in gnd_nets:
+            pulldowns.append(rref)
+        else:
+            sol = rails.get(other)
+            if sol is not None and sol.nominal_v is not None and sol.nominal_v >= 2.5:
+                pullups.append(rref)
+            elif re.match(r"^(VDD_?3V3|VCC_?3V3|3V3|VDD3V3)$", other):
+                pullups.append(rref)
+    return {
+        "has_pullup": bool(pullups),
+        "has_pulldown": bool(pulldowns),
+        "pullup_refs": pullups,
+        "pulldown_refs": pulldowns,
+    }
+
+
+def _trace_series_signal_nets(
+    start_net: str,
+    parts: dict[str, dict[str, Any]],
+    pins: dict[str, dict[str, str]],
+    gnd_nets: set[str],
+    max_series_ohms: float = 220.0,
+) -> set[str]:
+    """Return `start_net` plus nets reachable through 1-hop populated series damping resistors (`<= 220 Ω`) or inductors."""
+    reached = {start_net}
+    if not _is_connected(start_net) or start_net in gnd_nets:
+        return reached
+    for pref in sorted(parts):
+        part = parts[pref]
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(pref, {})
+        if len(pmap) != 2:
+            continue
+        is_series_r = _is_resistor_part(pref, part, pmap) and (
+            (ohms := parse_resistance_ohms(part.get("value"), part.get("mpn"))) is not None and ohms <= max_series_ohms
+        )
+        is_series_l = _is_inductor_part(pref, part, pmap)
+        if not (is_series_r or is_series_l):
+            continue
+        vals = list(pmap.values())
+        if start_net in vals:
+            other = next((n for n in vals if n != start_net), "")
+            if _is_connected(other) and other not in gnd_nets:
+                reached.add(other)
+    return reached
+
+
+def _infer_sdmmc_role_for_net(
+    net: str,
+    owner_ref: str,
+    parts: dict[str, dict[str, Any]],
+    pins: dict[str, dict[str, str]],
+    gnd_nets: set[str],
+) -> tuple[str | None, str]:
+    """Infer SDMMC/SDIO signal role (`CLK|CMD|D0|D1|D2|D3`) from physical peer pins first, then net token."""
+    if not _is_connected(net) or net in gnd_nets:
+        return (None, "")
+    reached = _trace_series_signal_nets(net, parts, pins, gnd_nets)
+    # 1. Physical topology check against ESP32-C6 QFN-32 SDIO pins & MicroSD TF slot pins (immune to net renaming)
+    for pref in sorted(parts):
+        if pref == owner_ref or parts[pref].get("dnp"):
+            continue
+        pmpn = _norm_id(parts[pref].get("mpn"))
+        pmap = pins.get(pref, {})
+        if "ESP32-C6" in pmpn:
+            for pno, role in C6_QFN32_SDIO_ROLES.items():
+                if pmap.get(pno, "") in reached:
+                    return (role, f"{pref}.{pno}")
+        elif re.search(r"(TF[-_]?0|KH[-_]?TF|MICROSD|SDCARD|SD[-_]?SLOT)", pmpn):
+            for pno, role in TF_MICROSD_PIN_ROLES.items():
+                if pmap.get(pno, "") in reached:
+                    return (role, f"{pref}.{pno}")
+    # 2. Fallback explicit SDIO/SDMMC net-name convention when peer is external header/unnamed
+    m = re.search(r"(?:^|_)(?:SDIO|SDMMC|SD|TF)\d?_(CLK|CMD|D0|D1|D2|D3|DAT0|DAT1|DAT2|DAT3)(?:$|_)", net)
+    if m:
+        tok = m.group(1).replace("DAT", "D")
+        return (tok, f"net:{net}")
+    return (None, "")
+
+
+def _is_crystal_part(ref: str, part: dict[str, Any]) -> bool:
+    if re.fullmatch(r"[XY]\d+", ref):
+        return True
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    return bool(re.search(r"(3225|2016|2520|XTAL|CRYSTAL|40MHZ|26MHZ|24MHZ|32\.768K)", mpn_u)) and not ref.startswith(("U", "C", "R", "L"))
+
+
 def evaluate_device_power_rules(
     parts: dict[str, dict[str, Any]],
     pins: dict[str, dict[str, str]],
@@ -823,8 +970,124 @@ def evaluate_device_power_rules(
                         }
                     )
 
+            # 5) A3-02: Fixed SDMMC Slot 0 Pin-Order Check (Pins 80..84,86 = GPIO39..44 = D0,D1,D2,D3,CLK,CMD)
+            rules_evaluated += 2
+            slot0_sd_hits = 0
+            for s0_pin, exp_role in P4_SDMMC_SLOT0_ROLES.items():
+                snet = pmap.get(s0_pin, "")
+                obs_role, peer_src = _infer_sdmmc_role_for_net(snet, ref, parts, pins, gnd_nets)
+                if obs_role is not None:
+                    slot0_sd_hits += 1
+                    if obs_role != exp_role:
+                        findings.append(
+                            {
+                                "code": "SDMMC_PINMAP",
+                                "ref": f"{ref}.{s0_pin}",
+                                "message": (
+                                    f"ESP32-P4 fixed SDMMC Slot 0 pin {s0_pin} requires {exp_role} "
+                                    f"(GPIO39..44 = D0,D1,D2,D3,CLK,CMD), but carries {obs_role} via '{snet}' ({peer_src})."
+                                ),
+                                "source": ESP32_P4_SDMMC_SOURCE,
+                                "evidence": {
+                                    "kind": "topology",
+                                    "pin": s0_pin,
+                                    "expected_role": exp_role,
+                                    "observed_role": obs_role,
+                                    "net": snet,
+                                    "peer": peer_src,
+                                },
+                            }
+                        )
+
+            # 6) A3-01: Dual 4-bit SDMMC Resource Contention Check (Slot 0 fixed vs single routable Slot 1)
+            sd_peer_groups: list[tuple[str, set[str]]] = []
+            for pref in sorted(parts):
+                if pref == ref or parts[pref].get("dnp"):
+                    continue
+                pmpn = _norm_id(parts[pref].get("mpn"))
+                ppins = pins.get(pref, {})
+                role_pins = None
+                if "ESP32-C6" in pmpn:
+                    role_pins = C6_QFN32_SDIO_ROLES
+                elif re.search(r"(TF[-_]?0|KH[-_]?TF|MICROSD|SDCARD|SD[-_]?SLOT)", pmpn):
+                    role_pins = TF_MICROSD_PIN_ROLES
+                if role_pins:
+                    peer_nets: set[str] = set()
+                    for rpno in role_pins:
+                        rn = ppins.get(rpno, "")
+                        if _is_connected(rn) and rn not in gnd_nets:
+                            peer_nets |= _trace_series_signal_nets(rn, parts, pins, gnd_nets)
+                    matched_p4_pins = {pno for pno, pn in pmap.items() if pn in peer_nets}
+                    if len(matched_p4_pins) >= 4:
+                        sd_peer_groups.append((pref, matched_p4_pins))
+            if len(sd_peer_groups) >= 2:
+                slot0_set = set(P4_SDMMC_SLOT0_ROLES.keys())
+                any_uses_slot0 = any(len(p_set & slot0_set) >= 4 for _pr, p_set in sd_peer_groups)
+                if not any_uses_slot0:
+                    findings.append(
+                        {
+                            "code": "SDMMC_RESOURCE",
+                            "ref": ref,
+                            "message": (
+                                f"ESP32-P4 has {len(sd_peer_groups)} concurrent 4-bit SDMMC/SDIO buses "
+                                f"({[g[0] for g in sd_peer_groups]}), but neither uses fixed SDMMC Slot 0 "
+                                "(pins 80,81,82,83,84,86 = GPIO39..44); Slot 1 can only serve one bus."
+                            ),
+                            "source": ESP32_P4_SDMMC_SOURCE,
+                            "evidence": {
+                                "kind": "topology",
+                                "buses": {pr: sorted(ps) for pr, ps in sd_peer_groups},
+                                "slot0_pins": sorted(slot0_set),
+                            },
+                        }
+                    )
+
+            # 7) A3-03: ESP32-P4 Download Boot Strapping Check (GPIO35=Pin 66 LOW + GPIO36=Pin 68 HIGH)
+            p66_net = pmap.get("66", "")
+            p68_net = pmap.get("68", "")
+            if _is_connected(p66_net):
+                rules_evaluated += 1
+                if p68_net in gnd_nets:
+                    findings.append(
+                        {
+                            "code": "STRAP_INVALID",
+                            "ref": f"{ref}.68",
+                            "message": "ESP32-P4 pin 68 (GPIO36) is tied directly to GND; Download Boot requires GPIO35=LOW and GPIO36=HIGH.",
+                            "source": ESP32_P4_STRAP_SOURCE,
+                            "evidence": {"kind": "topology", "pin": "68", "net": p68_net, "required_download_level": "HIGH"},
+                        }
+                    )
+                else:
+                    pull68 = _resistor_pull_state(p68_net, parts, pins, gnd_nets, rails)
+                    if pull68["has_pulldown"] and not pull68["has_pullup"]:
+                        findings.append(
+                            {
+                                "code": "STRAP_INVALID",
+                                "ref": f"{ref}.68",
+                                "message": (
+                                    f"ESP32-P4 pin 68 (GPIO36) is pulled LOW by {pull68['pulldown_refs']}; "
+                                    "Download Boot requires GPIO36=HIGH during reset."
+                                ),
+                                "source": ESP32_P4_STRAP_SOURCE,
+                                "evidence": {"kind": "topology", "pin": "68", "net": p68_net, **pull68},
+                            }
+                        )
+                    elif not pull68["has_pullup"]:
+                        findings.append(
+                            {
+                                "code": "STRAP_UNPROVEN",
+                                "ref": f"{ref}.68",
+                                "message": (
+                                    f"ESP32-P4 pin 68 (GPIO36, net '{p68_net or 'NC'}') is floating by default and lacks a pull-up to 3.3V "
+                                    "needed for deterministic Download Boot (GPIO35=LOW, GPIO36=HIGH)."
+                                ),
+                                "source": ESP32_P4_STRAP_SOURCE,
+                                "evidence": {"kind": "topology", "pin": "68", "net": p68_net or "NC", **pull68},
+                            }
+                        )
+
         # ------------------------------------------------------------------
-        # ESP32-C6 (QFN-32 / QFN-40) Supply Range Check (3.0–3.6 V)
+        # ESP32-C6 (QFN-32 / QFN-40) Supply, Strapping & XTAL_P Series Rules
         # ------------------------------------------------------------------
         elif "ESP32-C6" in mpn_u:
             rules_evaluated += 1
@@ -847,6 +1110,74 @@ def evaluate_device_power_rules(
                                 "recommended_v": [3.0, 3.6],
                                 "contributors": list(sol.contributors),
                                 "path": list(sol.path) + [f"{ref}.{cpin}"],
+                            },
+                        }
+                    )
+
+            # A3-04: ESP32-C6 QFN-32 Strapping Pin GPIO8 (Pin 14) must be HIGH for Joint Download Boot (GPIO9=LOW, GPIO8=HIGH)
+            if _is_connected(pmap.get("4", "")) or _is_connected(pmap.get("15", "")):
+                rules_evaluated += 1
+                p14_net = pmap.get("14", "")
+                if p14_net in gnd_nets:
+                    findings.append(
+                        {
+                            "code": "STRAP_INVALID",
+                            "ref": f"{ref}.14",
+                            "message": "ESP32-C6 pin 14 (GPIO8) is tied to GND; Joint Download Boot requires GPIO9=LOW and GPIO8=HIGH.",
+                            "source": ESP32_C6_STRAP_SOURCE,
+                            "evidence": {"kind": "topology", "pin": "14", "net": p14_net, "required_download_level": "HIGH"},
+                        }
+                    )
+                else:
+                    pull14 = _resistor_pull_state(p14_net, parts, pins, gnd_nets, rails)
+                    if pull14["has_pulldown"] and not pull14["has_pullup"]:
+                        findings.append(
+                            {
+                                "code": "STRAP_INVALID",
+                                "ref": f"{ref}.14",
+                                "message": f"ESP32-C6 pin 14 (GPIO8) is pulled LOW by {pull14['pulldown_refs']}; Joint Download Boot requires GPIO8=HIGH.",
+                                "source": ESP32_C6_STRAP_SOURCE,
+                                "evidence": {"kind": "topology", "pin": "14", "net": p14_net, **pull14},
+                            }
+                        )
+                    elif not pull14["has_pullup"]:
+                        findings.append(
+                            {
+                                "code": "STRAP_UNPROVEN",
+                                "ref": f"{ref}.14",
+                                "message": (
+                                    f"ESP32-C6 pin 14 (GPIO8, net '{p14_net or 'NC'}') is floating by default and has no pull-up resistor to 3.3V "
+                                    "proving GPIO8=HIGH for Joint Download Boot."
+                                ),
+                                "source": ESP32_C6_STRAP_SOURCE,
+                                "evidence": {"kind": "topology", "pin": "14", "net": p14_net or "NC", **pull14},
+                            }
+                        )
+
+            # A3-05: ESP32-C6 QFN-32 XTAL_P (Pin 31) Series Component Check (24 nH / 0Ω placeholder required before 40 MHz crystal)
+            xtal_p_net = pmap.get("31", "")
+            if _is_connected(xtal_p_net) and xtal_p_net not in gnd_nets:
+                rules_evaluated += 1
+                direct_xtals = [
+                    xref for xref in sorted(parts)
+                    if xref != ref and not parts[xref].get("dnp") and _is_crystal_part(xref, parts[xref])
+                    and xtal_p_net in set(pins.get(xref, {}).values())
+                ]
+                if direct_xtals:
+                    findings.append(
+                        {
+                            "code": "CLOCK_SERIES",
+                            "ref": f"{ref}.31",
+                            "message": (
+                                f"ESP32-C6 pin 31 (XTAL_P, net '{xtal_p_net}') connects directly to crystal {direct_xtals} "
+                                "without a series component (24 nH inductor or 0Ω resistor placeholder) per Espressif Hardware Design Guidelines."
+                            ),
+                            "source": ESP32_C6_CLOCK_SOURCE,
+                            "evidence": {
+                                "kind": "topology",
+                                "pin": "31",
+                                "net": xtal_p_net,
+                                "direct_crystals": direct_xtals,
                             },
                         }
                     )
