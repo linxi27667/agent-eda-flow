@@ -1734,7 +1734,7 @@ def auto_place_pcb(
 
     # Auto-add critical IC decoupling caps (`VCAP`, `VDDCR`, `PN532_DVDD`, `VDD3P3_CPU`) into enforced `proximity`
     # even when `board_plan` is omitted or incomplete (scans ALL pads directly, including `POWER_RAIL_RE` nets!)
-    crit_cap_re = re.compile(r"(VCAP|VDDCR|PN532_DVDD|VDD_?CORE|VDD3P3_CPU)", re.IGNORECASE)
+    crit_cap_re = re.compile(r"(VCAP|VDDCR|PN532_DVDD|VDD_?CORE|VDD3P3_CPU|^VO[1-4]$)", re.IGNORECASE)
     existing_prox_pairs = {(a, b) for a, b, *_ in proximity}
     ic_pads_by_net: dict[str, list[tuple[str, PcbPad]]] = {}
     for ic_d in sorted(comps):
@@ -2719,44 +2719,52 @@ def run_crystal_macro_file(
             rebuilt_xtals.append(xdes)
             rebuilt_nets.update(sig_ns)
 
-    # Push any displaced external neighbor passives outside the rebuilt crystal sanctuary boxes (`16 mil` clearance)
-    # Keep critical decoupling caps (VCAP/VDDCR) pinned beside their IC during crystal-macro neighbor nudge!
-    crit_vcap_re = re.compile(r"(VCAP|VDDCR|PN532_DVDD)", re.IGNORECASE)
-    locked_macro = set(touched_refs) | {
-        cl["parent_ic"] for cl in all_clusters if cl.get("parent_ic")
-    } | {
-        d_c for d_c, c_c in pcb.components.items()
-        if d_c.upper().startswith("C") and any(crit_vcap_re.search(p.net or "") for p in c_c.pads)
-    }
-    for _pass in range(30):
-        moved = False
-        for m_ref in sorted(touched_refs):
-            mx0, my0, ma0, ml0 = pos_map[m_ref]
-            mw, mh = _rotated_comp_size(pcb.components[m_ref], ma0)
-            mb = (mx0 - mw / 2.0, my0 - mh / 2.0, mx0 + mw / 2.0, my0 + mh / 2.0)
-            for o_ref, o_comp in sorted(pcb.components.items()):
-                if o_ref in locked_macro or o_ref.upper().startswith(("CN", "J", "MARK", "TP", "RLY")):
-                    continue
-                ox0, oy0, oa0, ol0 = pos_map[o_ref]
-                if ol0 != ml0:
-                    continue
-                ow, oh = _rotated_comp_size(o_comp, oa0)
-                ob = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
-                ovx = min(mb[2] + 22.0, ob[2]) - max(mb[0] - 22.0, ob[0])
-                ovy = min(mb[3] + 22.0, ob[3]) - max(mb[1] - 22.0, ob[1])
-                if ovx > 0 and ovy > 0:
-                    moved = True
-                    dx, dy = ox0 - mx0, oy0 - my0
-                    if ovx < ovy:
-                        s = 1.0 if dx >= 0 else -1.0
-                        ox0 = _snap5(min(inner_bbox[2] - ow / 2.0, max(inner_bbox[0] + ow / 2.0, ox0 + s * (ovx + 8.0))))
-                    else:
-                        s = 1.0 if dy >= 0 else -1.0
-                        oy0 = _snap5(min(inner_bbox[3] - oh / 2.0, max(inner_bbox[1] + oh / 2.0, oy0 + s * (ovy + 8.0))))
-                    pos_map[o_ref] = (ox0, oy0, oa0, ol0)
-                    touched_refs.add(o_ref)
-        if not moved:
+    # Push ONLY displaced external neighbor passives that actually collide with rebuilt crystal clusters (`_exact_comp_bbox`),
+    # NEVER triggering a chain-reaction bulldozer across unrelated ICs/connectors, and guarantee 0 final overlaps!
+    crit_vcap_re = re.compile(r"(VCAP|VDDCR|PN532_DVDD|^VO[1-4]$)", re.IGNORECASE)
+    xtal_core_refs = set(touched_refs)
+    hard_locked_xtal = (
+        xtal_core_refs
+        | {cl["parent_ic"] for cl in all_clusters if cl.get("parent_ic")}
+        | {
+            d_c for d_c, c_c in pcb.components.items()
+            if d_c.upper().startswith(("CN", "J", "MARK", "TP", "RLY"))
+            or (d_c.upper().startswith("C") and any(crit_vcap_re.search(p.net or "") for p in c_c.pads))
+        }
+    )
+    # Only touch parts that genuinely overlap a crystal core member (or need legalization because a crystal moved onto them)
+    xtal_overlap_hit = False
+    for m_ref in sorted(xtal_core_refs):
+        mx0, my0, ma0, ml0 = pos_map[m_ref]
+        mb = _exact_comp_bbox(pcb.components[m_ref], mx0, my0, ma0)
+        for o_ref, o_comp in sorted(pcb.components.items()):
+            if o_ref in xtal_core_refs:
+                continue
+            ox0, oy0, oa0, ol0 = pos_map[o_ref]
+            if ol0 != ml0:
+                continue
+            ob = _exact_comp_bbox(o_comp, ox0, oy0, oa0)
+            if min(mb[2] + 10.0, ob[2]) > max(mb[0] - 10.0, ob[0]) and min(mb[3] + 10.0, ob[3]) > max(mb[1] - 10.0, ob[1]):
+                xtal_overlap_hit = True
+                break
+        if xtal_overlap_hit:
             break
+    if xtal_overlap_hit:
+        before_leg = dict(pos_map)
+        _legalize_zero_overlaps(
+            pcb.components,
+            pos_map,
+            hard_locked_xtal,
+            sorted(pos_map),
+            bx1,
+            by1,
+            bx2,
+            by2,
+            edge_guard=18.0,
+        )
+        for d_chk, v_new in pos_map.items():
+            if v_new != before_leg.get(d_chk):
+                touched_refs.add(d_chk)
 
     silk_map = solve_pcb_silkscreen(pcb, pos_map)
     regions, slots = synthesize_emc_keepouts_and_slots(pcb, pos_map)

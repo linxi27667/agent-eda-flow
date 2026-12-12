@@ -1708,7 +1708,15 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
     r_bot = _between(rows, ("R",), fb_net, gnd) if fb_net else []
     c_ff = _between(rows, ("C",), vout_net, fb_net) if fb_net else []
     r_en = _between(rows, ("R",), vin_net, en_net) if (en_net and en_net != vin_net) else []
-    covered = {u_ref, l_ref, *in_caps, *out_caps, *r_top, *r_bot, *c_ff, *r_en}
+    r_en_pd = _between(rows, ("R",), en_net, gnd) if (en_net and en_net != vin_net and not _is_pwr(en_net)) else []
+    r_sense = [
+        r for r in rows
+        if r.startswith("R")
+        and r not in {*r_top, *r_bot, *r_en, *r_en_pd}
+        and vout_net in rows[r].values()
+        and not any(_is_gnd(v) for v in rows[r].values())
+    ]
+    covered = {u_ref, l_ref, *in_caps, *out_caps, *r_top, *r_bot, *c_ff, *r_en, *r_en_pd, *r_sense}
     if covered != set(parts.keys()):
         return None
 
@@ -1720,6 +1728,8 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         _put_2p(placed, rows, c_ref, -100.0 - i * 65.0, -45.0, vin_net)
     if r_en:
         _put_2p(placed, rows, r_en[0], -100.0 - len(in_caps) * 65.0, 35.0, vin_net)
+    if r_en_pd:
+        _put_2p(placed, rows, r_en_pd[0], -100.0 - len(in_caps) * 65.0, -45.0, en_net)
 
     # Power inductor L immediately RIGHT of LX pin, aligned horizontally with LX (`y = +10` at rot=180)
     l_y = 10.0 if u_rot == 180 else -10.0
@@ -1737,6 +1747,8 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         _put_2p(placed, rows, r_bot[0], fb_x, -85.0, fb_net)
     if c_ff:
         _put_2p(placed, rows, c_ff[0], fb_x + 55.0, -15.0, vout_net)
+    if r_sense:
+        _put_2p(placed, rows, r_sense[0], fb_x + (115.0 if c_ff else 75.0), l_y, vout_net, horizontal=True)
 
     topo = {
         "kind": "sync_buck",
@@ -1759,6 +1771,8 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         "r_bot": r_bot,
         "c_ff": c_ff,
         "r_en": r_en,
+        "r_en_pd": r_en_pd,
+        "r_sense": r_sense,
     }
     return placed, topo
 
@@ -1777,14 +1791,22 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
         return tip(peer, p)
 
     in_x, in_y = tip(u_ref, t["vin_pin"])
+    in_side = 1.0 if in_x >= points[u_ref][t["vin_pin"]]["cx"] else -1.0
     sw_x, sw_y = tip(u_ref, t["sw_pin"])
+    sw_side = 1.0 if sw_x >= points[u_ref][t["sw_pin"]]["cx"] else -1.0
+    u_all_ys = [v["y"] for v in points[u_ref].values()]
+    u_top_y = max(u_all_ys) + 30.0
     l_sw_x, l_sw_y = term(l_ref, sw)
     l_vo_x, l_vo_y = term(l_ref, vout)
 
     # 1. Left VIN bus tying U.IN + input caps + VIN UP power flag
     vin_y = max(in_y, *(term(c, vin)[1] + 20.0 for c in t["in_caps"])) if t["in_caps"] else in_y
     in_left_x = (min(term(c, vin)[0] for c in t["in_caps"]) - 25.0) if t["in_caps"] else (in_x - 35.0)
-    if abs(in_y - vin_y) > 0.1:
+    if in_side > 0:
+        # Offline synthetic symbol where IN exits on RIGHT: arch cleanly over top of IC to left VIN bus!
+        vin_y = max(vin_y, u_top_y + 20.0)
+        wires.append((vin, [(in_x, in_y), (in_x + 15.0, in_y), (in_x + 15.0, vin_y), (in_left_x, vin_y)]))
+    elif abs(in_y - vin_y) > 0.1:
         wires.append((vin, [(in_x, in_y), (in_x - 15.0, in_y), (in_x - 15.0, vin_y), (in_left_x, vin_y)]))
     else:
         wires.append((vin, [(in_x, in_y), (in_left_x, vin_y)]))
@@ -1794,8 +1816,12 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
     wires.append((vin, [(in_left_x, vin_y), (in_left_x, vin_y + 15.0)]))
     flags.append((vin, (in_left_x, vin_y + 15.0), "up"))
 
-    # 2. SW / LX straight horizontal wire from U.LX -> L.SW
-    if abs(sw_y - l_sw_y) > 0.1:
+    # 2. SW / LX wire from U.LX -> L.SW (steps around IC body cleanly if offline symbol puts LX on LEFT)
+    if sw_side < 0:
+        sw_under_y = min(u_all_ys) - 20.0
+        mx = l_sw_x - 15.0
+        wires.append((sw, [(sw_x, sw_y), (sw_x - 15.0, sw_y), (sw_x - 15.0, sw_under_y), (mx, sw_under_y), (mx, l_sw_y), (l_sw_x, l_sw_y)]))
+    elif abs(sw_y - l_sw_y) > 0.1:
         mx = round((sw_x + l_sw_x) / 20.0) * 10.0
         wires.append((sw, [(sw_x, sw_y), (mx, sw_y), (mx, l_sw_y), (l_sw_x, l_sw_y)]))
     else:
@@ -1823,8 +1849,10 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
 
     # 4. Shared bottom GND bus tying U.GND + all input/output caps + R_bot
     gnd_pts = [term(c, gnd) for c in [*t["in_caps"], *t["out_caps"]]]
-    if t["r_bot"]:
+    if t.get("r_bot"):
         gnd_pts.append(term(t["r_bot"][0], gnd))
+    if t.get("r_en_pd"):
+        gnd_pts.append(term(t["r_en_pd"][0], gnd))
     gnd_bus_y = min(y for _, y in gnd_pts) - 20.0
     min_gx = min(x for x, _ in gnd_pts)
     max_gx = max(x for x, _ in gnd_pts)
@@ -1855,14 +1883,34 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
         else:
             # External control net (e.g. EN_DCDC from ESP32-P4): keep clear of LX/VOUT!
             if e_side < 0:
-                px_port = in_left_x - 10.0
+                px_port = in_left_x - (55.0 if t.get("r_en_pd") else 10.0)
                 wires.append((en, [(ex, ey), (px_port, ey)]))
+                if t.get("r_en_pd"):
+                    rtx, rty = term(t["r_en_pd"][0], en)
+                    wires.append((en, [(rtx, rty), (rtx, ey)]))
                 ports.append((en, (px_port, ey), "IN", -1))
             else:
                 over_y = max(in_y, sw_y) + 50.0
-                px_port = in_left_x
+                px_port = in_left_x - (55.0 if t.get("r_en_pd") else 0.0)
                 wires.append((en, [(ex, ey), (ex + 10.0, ey), (ex + 10.0, over_y), (px_port, over_y)]))
+                if t.get("r_en_pd"):
+                    rtx, rty = term(t["r_en_pd"][0], en)
+                    wires.append((en, [(rtx, rty), (rtx, over_y)]))
                 ports.append((en, (px_port, over_y), "IN", -1))
+
+    # 5b. Optional 0Ω VOUT sense tap (e.g. VDD_HP -> R8 -> VDD_HP_SENSE / FB_DCDC)
+    if t.get("r_sense"):
+        rs = t["r_sense"][0]
+        rs_lx, rs_ly = term(rs, vout)
+        sense_net = next(v["net"] for v in points[rs].values() if v["net"].upper() != vout.upper())
+        rs_rx, rs_ry = term(rs, sense_net)
+        wires.append((vout, [(vout_end_x, vout_y), (rs_lx, rs_ly)]))
+        wires.append((sense_net, [(rs_rx, rs_ry), (rs_rx + 25.0, rs_ry)]))
+        if _is_pwr(sense_net):
+            wires.append((sense_net, [(rs_rx + 25.0, rs_ry), (rs_rx + 25.0, rs_ry + 15.0)]))
+            flags.append((sense_net, (rs_rx + 25.0, rs_ry + 15.0), "up"))
+        else:
+            ports.append((sense_net, (rs_rx + 25.0, rs_ry), "OUT", 1))
 
     # 6. FB divider tap & feedback trace routed cleanly below GND bus to U.FB (plus OPC if cross-sheet like FB_DCDC!)
     if t["fb_pin"] and _is_conn(fb):

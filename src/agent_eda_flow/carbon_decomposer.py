@@ -654,7 +654,7 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
                 rc_pairs.append((r, c_match, pwr, sig, gnd))
                 used.update({r, c_match})
 
-    # 2. Detect LED + Series R indicators (`src -> R -> mid -> LED -> GND`)
+    # 2. Detect LED + Series R indicators (`src -> R -> mid -> LED -> GND` OR `PWR -> LED -> mid -> R -> sink`)
     for led in sorted(rows):
         if led in used or parts[led]["ref_prefix"] != "LED":
             continue
@@ -668,6 +668,16 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
             if r_match:
                 src = next(v for v in rows[r_match].values() if v != mid)
                 led_pairs.append((r_match, led, src, mid, gnd))
+                used.update({r_match, led})
+        elif _is_pwr(a) or _is_pwr(b):
+            pwr, mid = (a, b) if _is_pwr(a) else (b, a)
+            r_match = next(
+                (r for r in sorted(rows) if r not in used and parts[r]["ref_prefix"] == "R" and mid in rows[r].values()),
+                None,
+            )
+            if r_match:
+                sink = next(v for v in rows[r_match].values() if v != mid)
+                led_pairs.append((led, r_match, pwr, mid, sink))
                 used.update({r_match, led})
 
     # 3. Remaining vertical straps (pull-up / pull-down) & horizontal series resistors
@@ -772,20 +782,52 @@ def _wire_passive_bank(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> 
         wires.append((nb, [(rx, ry), (rx + 20.0, ry)]))
         ports.append((nb, (rx + 20.0, ry), "OUT", 1))
 
-    for r_ref, led_ref, src, mid, gnd in t["led_pairs"]:
-        rl_x, rl_y = term(r_ref, src)
-        rr_x, _ = term(r_ref, mid)
-        ll_x, ll_y = term(led_ref, mid)
-        lr_x, lr_y = term(led_ref, gnd)
-        wires.append((src, [(rl_x - 20.0, rl_y), (rl_x, rl_y)]))
-        if _is_pwr(src):
-            wires.append((src, [(rl_x - 20.0, rl_y), (rl_x - 20.0, rl_y + 15.0)]))
-            flags.append((src, (rl_x - 20.0, rl_y + 15.0), "up"))
+    for first_ref, second_ref, src, mid, sink in t["led_pairs"]:
+        rl_x, rl_y = term(first_ref, src)
+        rr_x, rr_y = term(first_ref, mid)
+        ll_x, ll_y = term(second_ref, mid)
+        lr_x, lr_y = term(second_ref, sink)
+        # Source side of first_ref (stay clear of first_ref body regardless of SYS_LIB pin1/pin2 native order!)
+        if rl_x <= rr_x:
+            src_x = rl_x - 20.0
+            wires.append((src, [(src_x, rl_y), (rl_x, rl_y)]))
+            if _is_pwr(src):
+                wires.append((src, [(src_x, rl_y), (src_x, rl_y + 15.0)]))
+                flags.append((src, (src_x, rl_y + 15.0), "up"))
+            else:
+                ports.append((src, (src_x, rl_y), "IN", -1))
         else:
-            ports.append((src, (rl_x - 20.0, rl_y), "IN", -1))
-        wires.append((mid, [(rr_x, rl_y), (ll_x, ll_y)]))
-        wires.append((gnd, [(lr_x, lr_y), (lr_x + 15.0, lr_y), (lr_x + 15.0, lr_y - 15.0)]))
-        flags.append((gnd, (lr_x + 15.0, lr_y - 15.0), "down"))
+            # Native SYS_LIB symbol has src pin on RIGHT and mid pin on LEFT
+            if _is_pwr(src):
+                wires.append((src, [(rl_x, rl_y), (rl_x + 15.0, rl_y), (rl_x + 15.0, rl_y + 20.0)]))
+                flags.append((src, (rl_x + 15.0, rl_y + 20.0), "up"))
+            else:
+                over_y = rl_y + 25.0
+                src_x = rr_x - 20.0
+                wires.append((src, [(rl_x, rl_y), (rl_x + 10.0, rl_y), (rl_x + 10.0, over_y), (src_x, over_y)]))
+                ports.append((src, (src_x, over_y), "IN", -1))
+        # Mid connection between first_ref and second_ref
+        if rr_x >= rl_x and ll_x <= lr_x:
+            wires.append((mid, [(rr_x, rr_y), (ll_x, ll_y)]))
+        else:
+            under_y = min(rr_y, ll_y) - 25.0
+            m_lx = rr_x - 10.0 if rr_x < rl_x else rr_x + 10.0
+            m_rx = ll_x + 10.0 if ll_x > lr_x else ll_x - 10.0
+            wires.append((mid, [(rr_x, rr_y), (m_lx, rr_y), (m_lx, under_y), (m_rx, under_y), (m_rx, ll_y), (ll_x, ll_y)]))
+        # Sink side of second_ref
+        s_dir = 1.0 if lr_x >= ll_x else -1.0
+        if _is_gnd(sink):
+            wires.append((sink, [(lr_x, lr_y), (lr_x + s_dir * 15.0, lr_y), (lr_x + s_dir * 15.0, lr_y - 15.0)]))
+            flags.append((sink, (lr_x + s_dir * 15.0, lr_y - 15.0), "down"))
+        else:
+            if s_dir > 0:
+                wires.append((sink, [(lr_x, lr_y), (lr_x + 25.0, lr_y)]))
+                ports.append((sink, (lr_x + 25.0, lr_y), "IN", 1))
+            else:
+                over_y = lr_y + 25.0
+                sink_x = ll_x + 25.0
+                wires.append((sink, [(lr_x, lr_y), (lr_x - 10.0, lr_y), (lr_x - 10.0, over_y), (sink_x, over_y)]))
+                ports.append((sink, (sink_x, over_y), "IN", 1))
     return wires, flags, ports
 
 

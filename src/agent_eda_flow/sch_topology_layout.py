@@ -2099,12 +2099,12 @@ def route_datasheet_schematic_wires(
                     bus_x = col_x + dx_p * bus_off
                     if rkind == "up":
                         trunk_y0 = rpins[0]["y"]
-                        trunk_y1 = max(rpins[-1]["y"] + 15.0, max_side_y + 15.0 + up_idx * 10.0)
+                        trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 15.0)
                         flag_x = bus_x + dx_p * (up_idx * 30.0)
                         flag_y = trunk_y1 + 10.0
                         extra_segs = [(bus_x, trunk_y1, flag_x, trunk_y1), (flag_x, trunk_y1, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y1, bus_x, flag_y)]
                     else:
-                        trunk_y0 = min(rpins[0]["y"] - 15.0, min_side_y - 15.0 - dn_idx * 10.0)
+                        trunk_y0 = min(rpins[0]["y"] - 25.0, min_side_y - 25.0 - dn_idx * 15.0)
                         trunk_y1 = rpins[-1]["y"]
                         flag_x = bus_x + dx_p * (dn_idx * 30.0)
                         flag_y = trunk_y0 - 10.0
@@ -2142,7 +2142,7 @@ def route_datasheet_schematic_wires(
                     shared_comb_buses += 1
                     break
             if max_used_off > 0.0:
-                dense_ic_opc_min_stub[(s_no, ic_ref, 1 if dx_p > 0 else -1)] = max_used_off + 20.0
+                dense_ic_opc_min_stub[(s_no, ic_ref, 1 if dx_p > 0 else -1)] = max_used_off + 30.0
 
     # --- Phase B: Direct Point-to-Point Orthogonal Intra-Block Signal Routing ---
     for s_no, pins_on_sheet in sorted(sheet_pins.items()):
