@@ -876,29 +876,35 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
         if fpc_conns:
             fpc_ref = fpc_conns[0]
             mipi_mems = {fpc_ref}
-            mipi_ldo = next(
-                (
-                    d for d in sorted(ic_refs, key=_ref_sort_key)
-                    if d not in claimed and re.search(r"(TLV743(?:18|25)|ME6211C(?:18|25)|RT9080|AP2112.*(?:1\.8|2\.5)|AMS1117-(?:1\.8|2\.5))", _mpn(d))
-                ),
-                None,
-            )
-            if mipi_ldo:
-                mipi_mems.add(mipi_ldo)
-                # Pull in 1.8V / 2.5V MIPI caps (max 5)
+            mipi_ldos = [
+                d for d in sorted(ic_refs, key=_ref_sort_key)
+                if d not in claimed
+                and (
+                    re.search(r"(TLV743(?:18|25)|ME6211C(?:18|25)|RT9080|AP2112.*(?:1\.8|2\.5)|AMS1117-(?:1\.8|2\.5))", _mpn(d))
+                    or any(re.search(r"^(VDD_?(?:1V8|2V5)_?(?:CAM|MIPI|CSI|DSI))", p.net or "", re.IGNORECASE) for p in comps[d].pads)
+                )
+            ]
+            mipi_ldo = mipi_ldos[0] if mipi_ldos else None
+            if mipi_ldos:
+                mipi_mems.update(mipi_ldos)
+                # Pull in 1.8V / 2.5V MIPI/CAM caps (max 8)
                 c18 = sorted(
                     [
                         d for d in comps
                         if d not in claimed and d not in mipi_mems and d.upper().startswith("C") and len(comps[d].pads) == 2
-                        and any(re.search(r"^(VDD_?(?:1V8|2V5)|1V8|2V5|VCC(?:1V8|2V5)|VDD_MIPI)", p.net or "", re.IGNORECASE) for p in comps[d].pads)
+                        and any(
+                            re.search(r"^(VDD_?(?:1V8|2V5)(?:_?(?:CAM|MIPI|CSI|DSI))?|1V8|2V5|VCC(?:1V8|2V5)|VDD_MIPI)$", p.net or "", re.IGNORECASE)
+                            for p in comps[d].pads
+                        )
                     ],
                     key=_ref_sort_key,
                 )
-                mipi_mems.update(c18[:5])
+                mipi_mems.update(c18[:8])
             mipi_cluster = {
                 "fpc": fpc_ref,
                 "rext": rext_resistors[0] if rext_resistors else None,
                 "ldo": mipi_ldo,
+                "ldos": mipi_ldos,
                 "members": sorted(mipi_mems, key=_ref_sort_key),
             }
             claimed.update(mipi_mems)
@@ -1302,6 +1308,7 @@ def _place_nonoverlap_in_box(
     margin: float = 24.0,
     edge_guard: float = 28.0,
     search_axis: str = "spiral",
+    avoid_rect: tuple[float, float, float, float] | None = None,
 ) -> tuple[float, float, float, int]:
     """Place `ref` as close as possible to `(tx, ty)` with zero collision against already-placed `pos`."""
     c = comps[ref]
@@ -1311,6 +1318,8 @@ def _place_nonoverlap_in_box(
     def _free(px: float, py: float) -> bool:
         bc = _exact_bbox(c, px, py, ang)
         if bc[0] < bx1 + edge_guard or bc[2] > bx2 - edge_guard or bc[1] < by1 + edge_guard or bc[3] > by2 - edge_guard:
+            return False
+        if avoid_rect is not None and min(bc[2], avoid_rect[2]) > max(bc[0], avoid_rect[0]) and min(bc[3], avoid_rect[3]) > max(bc[1], avoid_rect[1]):
             return False
         for od, (ox, oy, oa, ol) in pos.items():
             if od == ref or ol != lid:
@@ -1417,12 +1426,13 @@ def _solve_modern_soc_carbon_layout(
         margin: float = 22.0,
         edge_guard: float = 26.0,
         lock: bool = True,
+        avoid_rect: tuple[float, float, float, float] | None = None,
     ) -> None:
         if ref in pos or ref not in comps:
             return
         pos[ref] = _place_nonoverlap_in_box(
             comps, pos, ref, tx, ty, ang, bx1, by1, bx2, by2,
-            margin=margin, edge_guard=edge_guard, search_axis=axis,
+            margin=margin, edge_guard=edge_guard, search_axis=axis, avoid_rect=avoid_rect,
         )
         if lock:
             locked.add(ref)
@@ -1573,12 +1583,14 @@ def _solve_modern_soc_carbon_layout(
         series_rf = [r for r in rf_match if r.upper().startswith("L")]
         shunt_rf = [r for r in rf_match if r not in series_rf]
         if shunt_rf:
-            _dock(shunt_rf[0], ant_x - 95.0, cur_rf_y, 0.0, margin=18.0)
+            _dock(shunt_rf[0], ant_x + 75.0, cur_rf_y, 0.0, margin=18.0)
         if series_rf:
             _dock(series_rf[0], ant_x, cur_rf_y - 45.0, 90.0, margin=18.0)
             cur_rf_y -= 125.0
         for s_rem in shunt_rf[1:]:
-            _dock(s_rem, ant_x - 95.0, cur_rf_y, 0.0, margin=18.0)
+            # Place C6-side shunt matching cap East of the RF axis (beside U2.1 RF pin) so the 50-ohm RF trace
+            # runs straight North without crossing over U2's VDD_3V3 / CHIP_EN pins!
+            _dock(s_rem, ant_x + 75.0, cur_rf_y, 0.0, margin=18.0)
 
         if c6 and c6 in comps:
             # Orient ESP32-C6 so its ANT/LNA pin faces NORTH (+Y toward U.FL/matching!)
@@ -1635,12 +1647,13 @@ def _solve_modern_soc_carbon_layout(
                     _dock(vc, c6_w[0] - 65.0, pos[c6][1] + (45.0 if vi == 0 else -45.0), 0.0, margin=14.0)
 
             # Pack remaining C6 decoupling & SDIO pull-ups neatly West/South of C6 (between C6 and P4!)
+            # Keep >= 64 mil gap between passives so 24.2 mil vias and bus traces pass cleanly between every part!
             rf_rest = [d for d in rf["members"] if d not in pos]
             if rf_rest:
                 _pack_strip_horizontal(
                     comps, pos, rf_rest,
-                    c6_w[0] - 320.0, c6_w[1] - 80.0, c6_w[2] + 100.0,
-                    bx1, by1, bx2, by2, gap_x=28.0, gap_y=42.0, row_dir=-1.0, margin=18.0,
+                    c6_w[0] - 460.0, c6_w[1] - 115.0, min(bx2 - 140.0, c6_w[2] + 180.0),
+                    bx1, by1, bx2, by2, gap_x=64.0, gap_y=68.0, row_dir=-1.0, margin=22.0,
                 )
                 locked.update(d for d in rf_rest if d in pos)
 
@@ -1658,8 +1671,8 @@ def _solve_modern_soc_carbon_layout(
         if sd_rest:
             _pack_strip_horizontal(
                 comps, pos, sd_rest,
-                sb_w[0] - 30.0, sb_w[1] - 75.0, sb_w[2] + 40.0,
-                bx1, by1, bx2, by2, gap_x=26.0, gap_y=40.0, row_dir=-1.0, margin=16.0,
+                sb_w[0] - 80.0, sb_w[1] - 85.0, sb_w[2] + 120.0,
+                bx1, by1, bx2, by2, gap_x=52.0, gap_y=56.0, row_dir=-1.0, margin=18.0,
             )
             locked.update(d for d in sd_rest if d in pos)
 
@@ -1673,16 +1686,17 @@ def _solve_modern_soc_carbon_layout(
         fb0 = _exact_bbox(comps[fpc], 0.0, 0.0, f_ang)
         _dock(fpc, bx1 + bw * 0.50, by1 + 28.0 - fb0[1], f_ang, axis="x", margin=26.0, edge_guard=24.0)
         fb_w = _exact_bbox(comps[fpc], pos[fpc][0], pos[fpc][1], pos[fpc][2])
-        m_ldo = mipi.get("ldo")
-        if m_ldo and m_ldo in comps:
-            # Place 1.8V MIPI LDO cleanly East of FPC connector (wide-open quiet lane between MIPI and Audio!)
-            _dock(m_ldo, fb_w[2] + 150.0, fb_w[1] + 160.0, 0.0, margin=22.0)
+        m_ldos = list(mipi.get("ldos") or ([mipi["ldo"]] if mipi.get("ldo") else []))
+        for mli, m_ldo in enumerate(m_ldos):
+            if m_ldo and m_ldo in comps:
+                # Place MIPI/Camera LDOs (e.g. 2.5V MIPI + 1.8V CAM) cleanly East of FPC connector!
+                _dock(m_ldo, fb_w[2] + 150.0 + mli * 175.0, fb_w[1] + 160.0, 0.0, margin=24.0)
         m_rest = [d for d in mipi["members"] if d not in pos]
         if m_rest:
             _pack_strip_horizontal(
                 comps, pos, m_rest,
-                fb_w[2] + 85.0, fb_w[3] + 75.0, fb_w[2] + 440.0,
-                bx1, by1, bx2, by2, gap_x=28.0, gap_y=42.0, row_dir=+1.0, margin=16.0,
+                fb_w[2] + 95.0, fb_w[3] + 85.0, fb_w[2] + 560.0,
+                bx1, by1, bx2, by2, gap_x=52.0, gap_y=56.0, row_dir=+1.0, margin=18.0,
             )
             locked.update(d for d in m_rest if d in pos)
 
@@ -1720,8 +1734,8 @@ def _solve_modern_soc_carbon_layout(
             if a_rest:
                 _pack_strip_horizontal(
                     comps, pos, a_rest,
-                    cd_w[0] - 240.0, cd_w[3] + 75.0, cd_w[2] + 180.0,
-                    bx1, by1, bx2, by2, gap_x=26.0, gap_y=38.0, row_dir=+1.0, margin=16.0,
+                    cd_w[0] - 320.0, cd_w[3] + 100.0, min(bx2 - 120.0, cd_w[2] + 240.0),
+                    bx1, by1, bx2, by2, gap_x=60.0, gap_y=64.0, row_dir=+1.0, margin=20.0,
                 )
                 locked.update(d for d in a_rest if d in pos)
 
@@ -1801,7 +1815,29 @@ def _solve_modern_soc_carbon_layout(
         mb = _exact_bbox(comps[mcu], pos[mcu][0], pos[mcu][1], pos[mcu][2])
         mcu_wp = _world_pads(comps[mcu], pos[mcu][0], pos[mcu][1], pos[mcu][2])
 
-        # 1) Hug VO1..VO4 / VCAP / VDDCR internal LDO caps & CSI_REXT/DSI_REXT resistors directly onto their exact MCU pads!
+        # A8-01 Ultra-Fine QFN Escape Moat: when MCU has >= 64 pins at <= 0.40 mm pitch (gap < 7.5 mil,
+        # e.g. ESP32-P4 QFN-104), reserve >= 75 mil clear corridor outside pad tips (~125 mil to passive center)
+        # so staggered fanout vias & bus breakouts are never walled off by 0603 passives parked 18 mil away!
+        mcu_min_gap = 999.0
+        if len(comps[mcu].pads) >= 64:
+            p_m_smd = [pp for pp in comps[mcu].pads if pp.layer_id in {1, 2} and not (pp.width >= 70.0 and pp.height >= 70.0)]
+            for i_m, p1_m in enumerate(p_m_smd):
+                for p2_m in p_m_smd[i_m + 1 :]:
+                    if p1_m.net and p1_m.net == p2_m.net:
+                        continue
+                    g_m = math.hypot(
+                        max(0.0, (p2_m.x - p2_m.width / 2.0) - (p1_m.x + p1_m.width / 2.0), (p1_m.x - p1_m.width / 2.0) - (p2_m.x + p2_m.width / 2.0)),
+                        max(0.0, (p2_m.y - p2_m.height / 2.0) - (p1_m.y + p1_m.height / 2.0), (p1_m.y - p1_m.height / 2.0) - (p2_m.y + p2_m.height / 2.0)),
+                    )
+                    if g_m > 0.5 and g_m < mcu_min_gap:
+                        mcu_min_gap = g_m
+        mcu_is_ultra_fine = mcu_min_gap < 7.5
+        mcu_pass_off = 195.0 if mcu_is_ultra_fine else 75.0
+        mcu_pass_margin = 68.0 if mcu_is_ultra_fine else 14.0
+        mcu_moat_inner = (mb[0] - 135.0, mb[1] - 135.0, mb[2] + 135.0, mb[3] + 135.0) if mcu_is_ultra_fine else None
+
+        # 1) Hug VO1..VO4 / VCAP / VDDCR internal LDO caps & CSI_REXT/DSI_REXT resistors near their exact MCU pads
+        #    while preserving full QFN fanout escape clearance!
         vcap_re = re.compile(r"^(VCAP|VDDCR|VDD_?CORE|VDD3P3_CPU|VO[1-4]|VDD_?(?:1V8_?)?PSRAM)$", re.IGNORECASE)
         for px, py, _, _, pn, _ in mcu_wp:
             if not pn or not vcap_re.search(pn):
@@ -1811,9 +1847,9 @@ def _solve_modern_soc_carbon_layout(
                     continue
                 dx_v, dy_v = px - pos[mcu][0], py - pos[mcu][1]
                 if abs(dx_v) >= abs(dy_v):
-                    _dock(vcap_ref, mb[2] + 75.0 if dx_v >= 0 else mb[0] - 75.0, py, 0.0, margin=14.0)
+                    _dock(vcap_ref, mb[2] + mcu_pass_off if dx_v >= 0 else mb[0] - mcu_pass_off, py, 0.0, margin=mcu_pass_margin, avoid_rect=mcu_moat_inner)
                 else:
-                    _dock(vcap_ref, px, mb[3] + 75.0 if dy_v >= 0 else mb[1] - 75.0, 90.0, margin=14.0)
+                    _dock(vcap_ref, px, mb[3] + mcu_pass_off if dy_v >= 0 else mb[1] - mcu_pass_off, 90.0, margin=mcu_pass_margin, avoid_rect=mcu_moat_inner)
 
         for r_rext in arch.get("rext_resistors") or []:
             if r_rext in pos or r_rext not in comps:
@@ -1824,9 +1860,9 @@ def _solve_modern_soc_carbon_layout(
                 rx0, ry0 = r_pts[0]
                 dx_r, dy_r = rx0 - pos[mcu][0], ry0 - pos[mcu][1]
                 if abs(dx_r) >= abs(dy_r):
-                    _dock(r_rext, mb[2] + 75.0 if dx_r >= 0 else mb[0] - 75.0, ry0, 0.0, margin=14.0)
+                    _dock(r_rext, mb[2] + mcu_pass_off if dx_r >= 0 else mb[0] - mcu_pass_off, ry0, 0.0, margin=mcu_pass_margin, avoid_rect=mcu_moat_inner)
                 else:
-                    _dock(r_rext, rx0, mb[3] + 75.0 if dy_r >= 0 else mb[1] - 75.0, 90.0, margin=14.0)
+                    _dock(r_rext, rx0, mb[3] + mcu_pass_off if dy_r >= 0 else mb[1] - mcu_pass_off, 90.0, margin=mcu_pass_margin, avoid_rect=mcu_moat_inner)
 
         # 2) Hug Main SoC 40MHz Crystal (`X1`) + BOTH C0G load caps (`C15/C16`) directly on XTAL pins (`<= 6mm`!)
         mcu_sig_nets = {p.net for p in comps[mcu].pads if p.net and not _is_global_rail(p.net)}
@@ -1866,26 +1902,27 @@ def _solve_modern_soc_carbon_layout(
 
         # 3) Hug QSPI Flash (`W25Q128`) + its pull-ups & decoupling right outside MCU's `FLASH_*` pin edge (`<= 12mm`!)
         for href in list(arch["flash_ics"]) + list(arch["fram_ics"]):
-            if href in pos or href not in comps:
+            if href not in comps:
                 continue
             hnets = {p.net for p in comps[href].pads if p.net and not _is_global_rail(p.net)}
-            h_pts = [(px, py) for px, py, _, _, pn, _ in mcu_wp if pn in hnets]
-            hb0 = _exact_bbox(comps[href], 0.0, 0.0, 0.0)
-            if h_pts:
-                hcx, hcy = sum(p[0] for p in h_pts) / len(h_pts), sum(p[1] for p in h_pts) / len(h_pts)
-                dx_h, dy_h = hcx - pos[mcu][0], hcy - pos[mcu][1]
-                h_ang = _orient_towards(comps[href], hnets, -dx_h, -dy_h)
-                hb_rot = _exact_bbox(comps[href], 0.0, 0.0, h_ang)
-                if abs(dx_h) >= abs(dy_h):
-                    sx = mb[2] + 130.0 + (hb_rot[2] - hb_rot[0]) / 2.0 if dx_h >= 0 else mb[0] - 130.0 - (hb_rot[2] - hb_rot[0]) / 2.0
-                    sy = hcy
+            if href not in pos:
+                h_pts = [(px, py) for px, py, _, _, pn, _ in mcu_wp if pn in hnets]
+                hb0 = _exact_bbox(comps[href], 0.0, 0.0, 0.0)
+                if h_pts:
+                    hcx, hcy = sum(p[0] for p in h_pts) / len(h_pts), sum(p[1] for p in h_pts) / len(h_pts)
+                    dx_h, dy_h = hcx - pos[mcu][0], hcy - pos[mcu][1]
+                    h_ang = _orient_towards(comps[href], hnets, -dx_h, -dy_h)
+                    hb_rot = _exact_bbox(comps[href], 0.0, 0.0, h_ang)
+                    if abs(dx_h) >= abs(dy_h):
+                        sx = mb[2] + (215.0 if mcu_is_ultra_fine else 130.0) + (hb_rot[2] - hb_rot[0]) / 2.0 if dx_h >= 0 else mb[0] - (215.0 if mcu_is_ultra_fine else 130.0) - (hb_rot[2] - hb_rot[0]) / 2.0
+                        sy = hcy
+                    else:
+                        sx = hcx - (65.0 if mcu_is_ultra_fine else 0.0)
+                        sy = mb[3] + (215.0 if mcu_is_ultra_fine else 130.0) + (hb_rot[3] - hb_rot[1]) / 2.0 if dy_h >= 0 else mb[1] - (215.0 if mcu_is_ultra_fine else 130.0) - (hb_rot[3] - hb_rot[1]) / 2.0
+                    _dock(href, sx, sy, h_ang, margin=24.0)
                 else:
-                    sx = hcx
-                    sy = mb[3] + 130.0 + (hb_rot[3] - hb_rot[1]) / 2.0 if dy_h >= 0 else mb[1] - 130.0 - (hb_rot[3] - hb_rot[1]) / 2.0
-                _dock(href, sx, sy, h_ang, margin=24.0)
-            else:
-                _dock(href, pos[mcu][0], mb[1] - 160.0 - (hb0[3] - hb0[1]) / 2.0, 0.0, margin=24.0)
-            # Tuck Flash pull-ups (`R9/R10/R11`) right beside Flash!
+                    _dock(href, pos[mcu][0], mb[1] - 160.0 - (hb0[3] - hb0[1]) / 2.0, 0.0, margin=24.0)
+            # ALWAYS tuck Flash pull-ups cleanly on Flash's West flank & decap beside Flash VCC (even if Flash is anchored!)
             hw_box = _exact_bbox(comps[href], pos[href][0], pos[href][1], pos[href][2])
             f_pu = sorted(
                 {
@@ -1895,7 +1932,10 @@ def _solve_modern_soc_carbon_layout(
                 key=_ref_sort_key,
             )
             for fi, fr in enumerate(f_pu):
-                _dock(fr, hw_box[0] + fi * 85.0, hw_box[3] + 75.0, 0.0, margin=16.0)
+                if mcu_is_ultra_fine:
+                    _dock(fr, hw_box[0] - 68.0 - (fi // 2) * 85.0, pos[href][1] + (fi % 2 - 0.5) * 70.0, 0.0, margin=18.0, avoid_rect=mcu_moat_inner)
+                else:
+                    _dock(fr, hw_box[0] + fi * 85.0, hw_box[3] + 75.0, 0.0, margin=16.0)
             # Tuck dedicated Flash VCC decoupling cap directly beside Flash VCC pad (`<= 4 mm`!)
             f_wp = _world_pads(comps[href], pos[href][0], pos[href][1], pos[href][2])
             vcc_p = next(
@@ -1907,9 +1947,9 @@ def _solve_modern_soc_carbon_layout(
                     if vcc_p is not None:
                         side_s = -1.0 if vcc_p[0] < pos[href][0] else 1.0
                         tx_fc = (hw_box[0] - 58.0) if side_s < 0 else (hw_box[2] + 58.0)
-                        _dock(fc, tx_fc, vcc_p[1] + fci * 55.0, 90.0, margin=14.0)
+                        _dock(fc, tx_fc, vcc_p[1] + fci * 55.0, 90.0, margin=14.0, avoid_rect=mcu_moat_inner)
                     else:
-                        _dock(fc, hw_box[2] + 58.0, pos[href][1] + fci * 55.0, 90.0, margin=14.0)
+                        _dock(fc, hw_box[2] + 58.0, pos[href][1] + fci * 55.0, 90.0, margin=14.0, avoid_rect=mcu_moat_inner)
 
         # 4) Organize ALL remaining MCU & board 3V3 decoupling caps into 3 RULER-STRAIGHT auto-pitched banks
         #    around U1 (South-East between Flash & Mic, East of U1, and North-East strictly clear of X1 keepout!).
@@ -1944,31 +1984,39 @@ def _solve_modern_soc_carbon_layout(
                     x1_right = max(x1_right, xrb[2] + 150.0)
 
             # Bank 1 (SOUTH-EAST of U1, neatly filling the clean corridor between Flash U3 and Audio Mic!)
+            cap_gx = 72.0 if mcu_is_ultra_fine else 36.0
+            cap_gy = 76.0 if mcu_is_ultra_fine else 52.0
             if se_caps:
                 _pack_strip_horizontal(
                     comps, pos, se_caps,
-                    mb[2] + 40.0, mb[1] - 35.0, min(bx2 - 860.0, mb[2] + 680.0),
-                    bx1, by1, bx2, by2, gap_x=36.0, gap_y=52.0, row_dir=-1.0, margin=20.0,
+                    mb[2] + (225.0 if mcu_is_ultra_fine else 40.0), mb[1] - (115.0 if mcu_is_ultra_fine else 35.0), min(bx2 - 860.0, mb[2] + 1080.0),
+                    bx1, by1, bx2, by2, gap_x=cap_gx, gap_y=cap_gy, row_dir=-1.0, margin=24.0,
                 )
                 locked.update(d for d in se_caps if d in pos)
-            # Bank 2 (EAST of U1, aligned cleanly just East of VO1..VO4 caps!)
+            # Bank 2 (EAST of U1, aligned cleanly just East of VO1..VO4 caps with breathable 72-mil via highways!)
             if e_caps:
                 _pack_strip_horizontal(
                     comps, pos, e_caps,
-                    mb[2] + 180.0, pos[mcu][1] + 120.0, min(bx2 - 760.0, mb[2] + 760.0),
-                    bx1, by1, bx2, by2, gap_x=36.0, gap_y=52.0, row_dir=-1.0, margin=20.0,
+                    mb[2] + (280.0 if mcu_is_ultra_fine else 180.0), pos[mcu][1] + 150.0, min(bx2 - 720.0, mb[2] + 1150.0),
+                    bx1, by1, bx2, by2, gap_x=cap_gx, gap_y=cap_gy, row_dir=-1.0, margin=24.0,
                 )
                 locked.update(d for d in e_caps if d in pos)
             # Bank 3 (NORTH-EAST of U1, ruler-straight rows strictly clear of X1 keepout & U2 SDIO pull-ups!)
             if ne_caps:
                 _pack_strip_horizontal(
                     comps, pos, ne_caps,
-                    max(mb[2] + 20.0, x1_right), mb[3] + 165.0, min(bx2 - 920.0, mb[2] + 820.0),
-                    bx1, by1, bx2, by2, gap_x=40.0, gap_y=56.0, row_dir=+1.0, margin=22.0,
+                    max(mb[2] + (165.0 if mcu_is_ultra_fine else 20.0), x1_right + (35.0 if mcu_is_ultra_fine else 0.0)),
+                    mb[3] + (205.0 if mcu_is_ultra_fine else 165.0), min(bx2 - 880.0, mb[2] + 1120.0),
+                    bx1, by1, bx2, by2, gap_x=cap_gx, gap_y=cap_gy, row_dir=+1.0, margin=24.0,
                 )
                 locked.update(d for d in ne_caps if d in pos)
 
     # Sweep any remaining unclaimed tiny passives neatly into a crisp row near their connected host
+    # (preserving the ultra-fine QFN escape moat around `mcu`!)
+    mcu_moat_bb = None
+    if mcu and mcu in pos and locals().get("mcu_is_ultra_fine"):
+        mb_f = _exact_bbox(comps[mcu], pos[mcu][0], pos[mcu][1], pos[mcu][2])
+        mcu_moat_bb = (mb_f[0] - 175.0, mb_f[1] - 175.0, mb_f[2] + 175.0, mb_f[3] + 175.0)
     rem_unclaimed = [d for d in sorted(comps, key=_ref_sort_key) if d not in pos]
     for d in rem_unclaimed:
         peers = [
@@ -1978,9 +2026,18 @@ def _solve_modern_soc_carbon_layout(
         if peers:
             tx = sum(pos[p][0] for p in peers) / len(peers)
             ty = sum(pos[p][1] for p in peers) / len(peers)
-            _dock(d, tx, ty, 0.0, margin=20.0, lock=True)
+            if mcu_moat_bb is not None and mcu_moat_bb[0] < tx < mcu_moat_bb[2] and mcu_moat_bb[1] < ty < mcu_moat_bb[3]:
+                # Push outside the ultra-fine MCU escape moat along the nearest perimeter edge!
+                dists_m = [
+                    (abs(tx - mcu_moat_bb[0]), mcu_moat_bb[0] - 20.0, ty),
+                    (abs(mcu_moat_bb[2] - tx), mcu_moat_bb[2] + 20.0, ty),
+                    (abs(ty - mcu_moat_bb[1]), tx, mcu_moat_bb[1] - 20.0),
+                    (abs(mcu_moat_bb[3] - ty), tx, mcu_moat_bb[3] + 20.0),
+                ]
+                _, tx, ty = min(dists_m, key=lambda item: item[0])
+            _dock(d, tx, ty, 0.0, margin=(42.0 if (mcu in peers and mcu_moat_bb is not None) else 20.0), lock=True, avoid_rect=mcu_moat_bb)
         elif mcu and mcu in pos:
-            _dock(d, pos[mcu][0] + 220.0, pos[mcu][1] + 420.0, 0.0, margin=20.0, lock=True)
+            _dock(d, pos[mcu][0] + 220.0, pos[mcu][1] + 420.0, 0.0, margin=20.0, lock=True, avoid_rect=mcu_moat_bb)
 
     return {
         "applicable": True,
@@ -3093,14 +3150,37 @@ def synthesize_carbon_board_plan(
     copper = set(pcb.layers) & {1, 2, 15, 16}
     is_4l = 15 in copper and 16 in copper
     chosen_stackup = stackup or ("JLC04161H-7628" if is_4l else "JLC2L-1.6")
+
+    # Detect ultra-fine-pitch ICs (<= 0.40 mm pitch, e.g. ESP32-P4 0.35 mm QFN-104) where JLCPCB 4-layer
+    # standard free capability (3.5/3.5 mil floor) cleanly supports 5.0 mil trace / 4.6 mil trace-to-trace!
+    min_ic_pad_gap = 999.0
+    for c_fp in pcb.components.values():
+        if len(c_fp.pads) < 12:
+            continue
+        p_smd = [pp for pp in c_fp.pads if pp.layer_id in {1, 2} and not (pp.width >= 70.0 and pp.height >= 70.0)]
+        for i_p, p1 in enumerate(p_smd):
+            x1a, y1a, x1b, y1b = p1.x - p1.width / 2.0, p1.y - p1.height / 2.0, p1.x + p1.width / 2.0, p1.y + p1.height / 2.0
+            for p2 in p_smd[i_p + 1 :]:
+                if p1.net and p1.net == p2.net:
+                    continue
+                x2a, y2a, x2b, y2b = p2.x - p2.width / 2.0, p2.y - p2.height / 2.0, p2.x + p2.width / 2.0, p2.y + p2.height / 2.0
+                g_e = math.hypot(max(0.0, x2a - x1b, x1a - x2b), max(0.0, y2a - y1b, y1a - y2b))
+                if g_e > 0.5 and g_e < min_ic_pad_gap:
+                    min_ic_pad_gap = g_e
+
+    is_ultra_fine_4l = is_4l and min_ic_pad_gap < 7.5
     fab_source = {
         "url": "https://jlcpcb.com/capabilities/pcb-capabilities",
         "section": "Standard 4-Layer 1oz Copper Capabilities" if is_4l else "Standard 2-Layer 1oz Copper Capabilities",
-        "basis": "JLCPCB 1oz manufacturing rules with 6 mil track/clearance margin",
+        "basis": (
+            "JLCPCB 4-layer 1oz free capability (3.5/3.5 mil floor) with 5.0 mil track / 4.6 mil spacing for <=0.40 mm QFN escape"
+            if is_ultra_fine_4l
+            else "JLCPCB 1oz manufacturing rules with 6 mil track/clearance margin"
+        ),
     }
     fab = {
-        "min_track_mil": 6.0 if is_4l else 8.0,
-        "copper_clearance_mil": 6.0 if is_4l else 8.0,
+        "min_track_mil": 5.0 if is_ultra_fine_4l else (6.0 if is_4l else 8.0),
+        "copper_clearance_mil": 4.6 if is_ultra_fine_4l else (6.0 if is_4l else 8.0),
         "edge_clearance_mil": 15.0,
         "min_drill_mil": 12.0,
         "min_hole_gap_mil": 12.0,
@@ -3283,12 +3363,163 @@ def synthesize_carbon_board_plan(
             if proximity:
                 break
 
+    # A5-01: Auto-populate auditable, launch-feasible `nets` rules (RF, crystals, high-current outer trunks,
+    # differential pairs & SDIO buses) instead of leaving `nets: []` empty.
+    from .pcb_audit import RF_NET_RE
+    from .pcb_placer import discover_crystal_clusters
+    from .si_pi_engine import build_stackup_design_profile
+    from .specctra_dsn import GND_PLANE_SET, select_primary_4l_power_net
+
+    all_pads_plan = [p for c in comps.values() for p in c.pads]
+    primary_4l_pwr = select_primary_4l_power_net(all_pads_plan) if is_4l else None
+    plane_excl_upper = set(GND_PLANE_SET)
+    if primary_4l_pwr:
+        plane_excl_upper.add(primary_4l_pwr.upper())
+
+    pads_by_net_plan: dict[str, list[tuple[str, Any]]] = {}
+    for des_p, comp_p in comps.items():
+        for p_item in comp_p.pads:
+            if p_item.net:
+                pads_by_net_plan.setdefault(p_item.net, []).append((des_p, p_item))
+
+    # Precompute physically achievable centered-launch max width for any net on this PCB
+    fab_min_w = float(fab["min_track_mil"])
+    fab_clr = float(fab["copper_clearance_mil"])
+
+    def _max_launch_width(net_name: str) -> float:
+        best = 999.0
+        for des_m, p_m in pads_by_net_plan.get(net_name, []):
+            cm = comps[des_m]
+            for peer_m in cm.pads:
+                if peer_m is p_m or peer_m.net == p_m.net:
+                    continue
+                if p_m.layer_id != peer_m.layer_id and 12 not in {p_m.layer_id, peer_m.layer_id}:
+                    continue
+                dx_m = max(0.0, (peer_m.x - peer_m.width / 2.0) - p_m.x, p_m.x - (peer_m.x + peer_m.width / 2.0))
+                dy_m = max(0.0, (peer_m.y - peer_m.height / 2.0) - p_m.y, p_m.y - (peer_m.y + peer_m.height / 2.0))
+                d_m = math.hypot(dx_m, dy_m)
+                avail_m = max(0.0, 2.0 * (d_m - fab_clr))
+                if avail_m < best:
+                    best = avail_m
+        return best
+
+    stackup_prof = build_stackup_design_profile(chosen_stackup) if chosen_stackup else None
+    rf_50_w = float((stackup_prof or {}).get("rf_50ohm_cpwg_12mil_gap", {}).get("solved_width_mil", 13.3))
+
+    xtal_net_set: set[str] = set()
+    for cl_x in discover_crystal_clusters(pcb):
+        for k_xn in ("net_a", "net_b", "ic_net_a", "ic_net_b"):
+            xn = cl_x.get(k_xn)
+            if xn:
+                xtal_net_set.add(str(xn))
+
+    nets_rules: list[dict[str, Any]] = []
+    seen_net_rules: set[str] = set()
+
+    def _add_net_rule(
+        n_name: str,
+        target_w: float,
+        priority: bool,
+        layers: list[int],
+        url: str,
+        sec: str,
+        basis: str,
+    ) -> None:
+        if n_name in seen_net_rules or n_name.upper() in plane_excl_upper:
+            return
+        entries = pads_by_net_plan.get(n_name, [])
+        if len(entries) < 2:
+            return
+        if any(pm.layer_id not in {12, *layers} for _d, pm in entries):
+            return
+        max_w = _max_launch_width(n_name)
+        if max_w < fab_min_w + 0.05:
+            return
+        safe_w = round(max(fab_min_w, min(target_w, math.floor((max_w - 0.5) * 2.0) / 2.0)), 2)
+        if safe_w > max_w - 0.05:
+            safe_w = fab_min_w
+        seen_net_rules.add(n_name)
+        nets_rules.append(
+            {
+                "name": n_name,
+                "min_width_mil": safe_w,
+                "priority": priority,
+                "layers": layers,
+                "source": {"url": url, "section": sec, "basis": basis},
+            }
+        )
+
+    for net_k in sorted(pads_by_net_plan):
+        nu_k = net_k.upper()
+        if nu_k in plane_excl_upper:
+            continue
+        if RF_NET_RE.search(net_k):
+            _add_net_rule(
+                net_k,
+                rf_50_w,
+                True,
+                [1],
+                "https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c6/pcb-layout-design.html",
+                "RF Layout Guidelines",
+                f"50-ohm outer microstrip on {chosen_stackup} with zero signal vias and continuous L2_GND reference.",
+            )
+        elif net_k in xtal_net_set:
+            _add_net_rule(
+                net_k,
+                min(6.5, fab_min_w + 1.0) if is_ultra_fine_4l else 6.0,
+                True,
+                [1],
+                "https://www.st.com/resource/en/application_note/an2867-oscillator-design-guide-for-stm8afals-stm32-mcus-and-mpus-stmicroelectronics.pdf",
+                "Section 7.2 Crystal PCB Layout",
+                "Same-layer L1 crystal oscillation path with zero signal vias and pitch-safe clearance.",
+            )
+        elif re.match(r"^(VBUS_5V|TYPEC\d+_VBUS|VDD_3V3_SW|VDD_HP_SW|VDD24V|VPP24V|VCC5V|VDD5V|VCC3V8)$", nu_k):
+            _add_net_rule(
+                net_k,
+                14.0,
+                True,
+                [1, 2],
+                "https://jlcpcb.com/capabilities/pcb-capabilities",
+                "1oz Copper Power Trunk Sizing",
+                "High-current power trunk / Buck switching node sized above signal minimum width.",
+            )
+        elif re.search(r"^(USB\d*_D[PNM]|TYPEC\d+_D[PNM])$", nu_k):
+            _add_net_rule(
+                net_k,
+                fab_min_w,
+                True,
+                [1, 2],
+                "https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32p4/pcb-layout-design-esp32p4.html",
+                "USB High-Speed Differential Pair Layout",
+                "90-ohm differential pair priority routing with continuous L2_GND return path.",
+            )
+        elif re.search(r"^(CSI|MIPI)_(CLK|DATA)[PN]\d*$", nu_k):
+            _add_net_rule(
+                net_k,
+                fab_min_w,
+                True,
+                [1, 2],
+                "https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32p4/pcb-layout-design-esp32p4.html",
+                "MIPI-CSI Differential Pair Layout",
+                "100-ohm MIPI-CSI differential lane priority routing (intra-pair skew <= 10 mil target).",
+            )
+        elif re.search(r"^SDIO_(CLK|CMD|D[0-3])", nu_k):
+            _add_net_rule(
+                net_k,
+                fab_min_w,
+                True,
+                [1, 2],
+                "https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32p4/pcb-layout-design-esp32p4.html",
+                "SDIO Bus Layout Guidelines",
+                "50-ohm SDIO single-ended bus priority routing over continuous L2_GND reference.",
+            )
+
     return {
         "schema": "agent-eda-flow/board-plan/v1",
         "stackup": chosen_stackup,
         "fabrication": fab,
         "anchors": anchors,
         "proximity": proximity,
-        "nets": [],
+        "nets": nets_rules,
         "channel_arrays": [],
     }

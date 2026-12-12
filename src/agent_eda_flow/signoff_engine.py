@@ -32,11 +32,11 @@ from pathlib import Path
 from typing import Any
 
 from .eprj3_parser import ParsedPcb, PcbTrack, load_project_docs, parse_pcb_from_docs
-from .pcb_audit import RF_NET_RE, detect_hv_nets
+from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
 
 HIGH_SPEED_NET_RE = re.compile(
-    r"(CLK|ETH_|RMII_|USB_|CAN_|RS485_|485_|SPI_|SWD|ANT_|RF_|HSE|OSC)",
+    r"(CLK|ETH_|RMII_|USB_|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|QSPI|FLASH_C|CAN_|RS485_|485_|SPI_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
     re.IGNORECASE,
 )
 POWER_OR_GND_RE = re.compile(
@@ -115,7 +115,7 @@ def _has_reference_copper_at(pcb: ParsedPcb, ref_lid: int, px: float, py: float)
         if cx1 <= px <= cx2 and cy1 <= py <= cy2:
             return False
     for reg in pcb.regions:
-        if reg.layer_id in {ref_lid, 12} and any(pt in reg.prohibit_types for pt in ("POUR", "ALL")):
+        if reg.layer_id in {ref_lid, 12} and any(pt.upper() in ("POUR", "COPPER", "PLANE", "ALL") for pt in reg.prohibit_types):
             if _point_in_bbox(px, py, reg.bbox):
                 if len(reg.polygon) >= 3:
                     if _point_in_polygon(px, py, reg.polygon):
@@ -296,6 +296,46 @@ def audit_silkscreen_quality(
     }
 
 
+def compute_series_bus_paths(pcb: ParsedPcb) -> list[dict[str, Any]]:
+    """Trace high-speed nets bridged by 2-pin series damping resistors (e.g. `SDIO_CLK_P4 -> R23 -> SDIO_CLK`)."""
+    len_by_net: dict[str, float] = {}
+    for t in pcb.tracks:
+        if t.net:
+            len_by_net[t.net] = len_by_net.get(t.net, 0.0) + _seg_len(t)
+
+    paths: list[dict[str, Any]] = []
+    for des, comp in sorted(pcb.components.items()):
+        if not re.match(r"^R\d+$", des.upper()) or len(comp.pads) != 2:
+            continue
+        n0 = (comp.pads[0].net or "").strip()
+        n1 = (comp.pads[1].net or "").strip()
+        if not n0 or not n1 or n0 == n1:
+            continue
+        if POWER_OR_GND_RE.match(n0) or POWER_OR_GND_RE.match(n1):
+            continue
+        if not (HIGH_SPEED_NET_RE.search(n0) or HIGH_SPEED_NET_RE.search(n1)):
+            continue
+        # Require common stem (e.g. SDIO_CLK* / CLK* / FLASH_*) or both matching high-speed bus tokens
+        t0 = re.split(r"[_-]", n0.upper())[0]
+        t1 = re.split(r"[_-]", n1.upper())[0]
+        if t0 != t1 and not (HIGH_SPEED_NET_RE.search(n0) and HIGH_SPEED_NET_RE.search(n1)):
+            continue
+        l0 = round(len_by_net.get(n0, 0.0), 2)
+        l1 = round(len_by_net.get(n1, 0.0), 2)
+        paths.append(
+            {
+                "series_part": des,
+                "nets": [n0, n1],
+                "segment_lengths_mil": {n0: l0, n1: l1},
+                "total_length_mil": round(l0 + l1, 2),
+                "incomplete": (l0 > 0.0) != (l1 > 0.0),
+                "x": round(comp.x, 1),
+                "y": round(comp.y, 1),
+            }
+        )
+    return paths
+
+
 def run_production_signoff(
     pcb: ParsedPcb,
     *,
@@ -308,28 +348,54 @@ def run_production_signoff(
     min_soldermask_dam_mil: float = 4.4,
     hv_clearance_mil: float = 100.0,
     max_decap_loop_mil: float = 650.0,
+    mipi_max_intra_skew_mil: float = 10.0,
 ) -> dict[str, Any]:
     """Execute the 6-gate fourth-order hardware sign-off suite on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
 
-    def add(gate: str, severity: str, item: str, x: float, y: float, msg: str, fix: str) -> None:
-        findings.append(
-            {
-                "gate": gate,
-                "severity": severity,
-                "item": item,
-                "x": round(x, 1),
-                "y": round(y, 1),
-                "msg": msg,
-                "fix": fix,
-            }
-        )
+    def add(
+        gate: str,
+        severity: str,
+        item: str,
+        x: float,
+        y: float,
+        msg: str,
+        fix: str,
+        *,
+        code: str | None = None,
+    ) -> None:
+        row: dict[str, Any] = {
+            "gate": gate,
+            "severity": severity,
+            "item": item,
+            "x": round(x, 1),
+            "y": round(y, 1),
+            "msg": msg,
+            "fix": fix,
+        }
+        if code:
+            row["code"] = code
+        findings.append(row)
 
-    # --- Gate S1: RF 50-ohm Continuity & Zero-Stub Audit ---
+    # --- Gate S1: RF 50-ohm Continuity, Zero-Via, Zero-Stub, Crystal Zero-Via & Copper-Cutout Audit ---
     rf_nets = sorted(n for n in pcb.nets if n and RF_NET_RE.search(n))
     rf_stub_count = 0
     rf_width_issues = 0
+    rf_via_count = 0
     for net in rf_nets:
+        rf_vias = [v for v in pcb.vias if v.net == net]
+        for rv in rf_vias:
+            rf_via_count += 1
+            add(
+                "S1_RF_SIGNAL_VIA",
+                "error",
+                f"VIA({net})",
+                rv.x,
+                rv.y,
+                f"RF feed net '{net}' has a signal layer-transition via at ({rv.x:.1f}, {rv.y:.1f}) mil (impedance discontinuity).",
+                f"Route '{net}' entirely on outer L1 microstrip with zero signal vias.",
+                code="RF_VIA",
+            )
         ntracks = [t for t in pcb.tracks if t.net == net]
         if not ntracks:
             continue
@@ -399,6 +465,62 @@ def run_production_signoff(
                             f"RF net '{net}' has an unanchored {tlen:.1f} mil open-circuit stub (> {rf_max_stub_mil:.0f} mil).",
                             "Mount shunt Pi-matching/DNP caps coaxially inline on the 50-ohm line and remove side stubs.",
                         )
+
+    # A7-04: Passive crystal oscillation nets MUST have zero signal vias
+    from .pcb_placer import discover_crystal_clusters
+
+    xtal_sig_nets: set[str] = set()
+    for cl_x in discover_crystal_clusters(pcb):
+        if cl_x.get("kind") != "passive_pi_sandwich":
+            continue
+        for k_xn in ("net_a", "net_b", "ic_net_a", "ic_net_b"):
+            xn = cl_x.get(k_xn)
+            if xn:
+                xtal_sig_nets.add(str(xn))
+    clock_via_count = 0
+    for v_ck in pcb.vias:
+        if v_ck.net and v_ck.net in xtal_sig_nets:
+            clock_via_count += 1
+            add(
+                "S1_CLOCK_SIGNAL_VIA",
+                "error",
+                f"VIA({v_ck.net})",
+                v_ck.x,
+                v_ck.y,
+                f"Passive crystal oscillation net '{v_ck.net}' contains a signal via at ({v_ck.x:.1f}, {v_ck.y:.1f}) mil.",
+                f"Route crystal net '{v_ck.net}' strictly on same surface layer with zero signal vias.",
+                code="CLOCK_VIA",
+            )
+
+    # A9-08: No copper track may cross a milled board cutout
+    copper_cutout_count = 0
+    if pcb.cutouts:
+        for tr_c in pcb.tracks:
+            tlen_c = _seg_len(tr_c)
+            steps_c = max(2, int(math.ceil(tlen_c / 4.0)))
+            hit_cut = False
+            for k_c in range(steps_c + 1):
+                u_c = k_c / steps_c
+                sx_c = tr_c.x1 + u_c * (tr_c.x2 - tr_c.x1)
+                sy_c = tr_c.y1 + u_c * (tr_c.y2 - tr_c.y1)
+                for cx1, cy1, cx2, cy2 in pcb.cutouts:
+                    if (cx1 - tr_c.width / 2.0) <= sx_c <= (cx2 + tr_c.width / 2.0) and (cy1 - tr_c.width / 2.0) <= sy_c <= (cy2 + tr_c.width / 2.0):
+                        copper_cutout_count += 1
+                        hit_cut = True
+                        if copper_cutout_count <= 5:
+                            add(
+                                "S1_COPPER_OVER_CUTOUT",
+                                "error",
+                                f"{tr_c.net} (L{tr_c.layer_id})",
+                                sx_c,
+                                sy_c,
+                                f"Track on '{tr_c.net}' (L{tr_c.layer_id}) crosses milled board cutout at ({sx_c:.1f}, {sy_c:.1f}) mil.",
+                                f"Reroute '{tr_c.net}' cleanly around the physical milled cutout with >= 15 mil clearance.",
+                                code="COPPER_CUTOUT",
+                            )
+                        break
+                if hit_cut:
+                    break
 
     # --- Gate S2: 3W Parallel Long-Run Crosstalk Audit ---
     sig_tracks = [
@@ -581,6 +703,7 @@ def run_production_signoff(
                         v.y,
                         f"High-speed via on '{v.net}' has nearest GND return via {min_d:.0f} mil away (> 160 mil).",
                         "Run `agent-eda ground-stitch` to place a companion 24.2/12.1 mil GND return via within 90 mil.",
+                        code="RETURN_MISSING",
                     )
 
     # Multi-layer 220VAC HV clearance summary check
@@ -673,6 +796,7 @@ def run_production_signoff(
                             my,
                             f"High-speed net '{t.net}' on L{t.layer_id} crosses a {gap_span:.1f} mil ({gap_span * 0.0254:.2f} mm) slot/split in reference plane L{ref_lid}, severing image return current.",
                             f"Reroute '{t.net}' over continuous L{ref_lid} reference copper or bridge the plane gap.",
+                            code="REFERENCE_VOID",
                         )
         if not found_split_on_seg:
             uncovered = sum(1 for _x, _y, c in samples if not c)
@@ -746,6 +870,60 @@ def run_production_signoff(
                             )
                         break
 
+    # A9-03: MIPI/CSI differential intra-pair skew check (<= 10 mil per Espressif P4 PCB guide)
+    mipi_intra_skew_errors = 0
+    len_by_net_s6: dict[str, float] = {}
+    mid_by_net_s6: dict[str, tuple[float, float]] = {}
+    for tr_s6 in pcb.tracks:
+        if tr_s6.net:
+            len_by_net_s6[tr_s6.net] = len_by_net_s6.get(tr_s6.net, 0.0) + _seg_len(tr_s6)
+            mid_by_net_s6.setdefault(tr_s6.net, (0.5 * (tr_s6.x1 + tr_s6.x2), 0.5 * (tr_s6.y1 + tr_s6.y2)))
+    seen_mipi_pairs: set[tuple[str, str]] = set()
+    for n_m in sorted(len_by_net_s6):
+        if not re.search(r"(CSI|MIPI)", n_m, re.IGNORECASE):
+            continue
+        for sp, sn in DIFF_SUFFIX_PAIRS:
+            if n_m.upper().endswith(sp):
+                mate_m = next((m for m in len_by_net_s6 if m.upper() == (n_m[: len(n_m) - len(sp)] + sn).upper() and m != n_m), None)
+                if not mate_m:
+                    continue
+                pk_m = (min(n_m, mate_m), max(n_m, mate_m))
+                if pk_m in seen_mipi_pairs:
+                    continue
+                seen_mipi_pairs.add(pk_m)
+                skew_m = abs(len_by_net_s6[n_m] - len_by_net_s6[mate_m])
+                if skew_m > mipi_max_intra_skew_mil + 0.01:
+                    mipi_intra_skew_errors += 1
+                    mx_m, my_m = mid_by_net_s6.get(n_m, (0.0, 0.0))
+                    add(
+                        "S6_MIPI_INTRA_SKEW",
+                        "error",
+                        f"{pk_m[0]} / {pk_m[1]} ({skew_m:.1f} mil)",
+                        mx_m,
+                        my_m,
+                        f"MIPI/CSI differential pair {pk_m[0]}/{pk_m[1]} intra-pair skew is {skew_m:.1f} mil (> {mipi_max_intra_skew_mil:.1f} mil limit).",
+                        "Length-match the shorter MIPI/CSI lane with a 135-deg trombone meander so intra-pair skew <= 10 mil.",
+                        code="MIPI_INTRA_SKEW",
+                    )
+                break
+
+    # A9-04: Series-resistor bus path continuity (e.g. SDIO_CLK_P4 -> R23 -> SDIO_CLK)
+    series_bus_paths = compute_series_bus_paths(pcb)
+    series_path_incomplete = 0
+    for sbp in series_bus_paths:
+        if sbp["incomplete"]:
+            series_path_incomplete += 1
+            add(
+                "S6_SERIES_PATH_INCOMPLETE",
+                "error",
+                f"{sbp['series_part']} ({' <-> '.join(sbp['nets'])})",
+                sbp["x"],
+                sbp["y"],
+                f"High-speed series-damped path across {sbp['series_part']} has only one routed leg: {sbp['segment_lengths_mil']}.",
+                "Route both legs across the series damping resistor and evaluate combined end-to-end path length.",
+                code="PATH_INCOMPLETE",
+            )
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -758,6 +936,9 @@ def run_production_signoff(
             "rf_nets_checked": len(rf_nets),
             "rf_open_stubs": rf_stub_count,
             "rf_width_issues": rf_width_issues,
+            "rf_signal_vias": rf_via_count,
+            "clock_signal_vias": clock_via_count,
+            "copper_cutout_violations": copper_cutout_count,
             "crosstalk_3w_pairs": crosstalk_count,
             "paid_microvias": len(sub_free_vias),
             "soldermask_dam_violations": dam_violations,
@@ -766,9 +947,12 @@ def run_production_signoff(
             "hs_vias_missing_return": hs_unpaired,
             "return_path_split_crossings": split_crossings,
             "ref_plane_void_warnings": ref_void_warnings,
+            "mipi_intra_skew_errors": mipi_intra_skew_errors,
+            "series_path_incomplete": series_path_incomplete,
             "decoupling_loop_warnings": decap_warnings,
             "hv_min_gap_by_layer_mil": hv_min_gap_by_layer,
         },
+        "series_bus_paths": series_bus_paths,
         "silkscreen_metrics": {
             "checked": silk_rep["checked_designators"],
             "over_pad": len(silk_rep["silk_over_pad"]),
@@ -811,14 +995,16 @@ def plan_ground_stitch_vias(
     def _is_clear(x: float, y: float) -> bool:
         if x < bx1 + 45.0 or x > bx2 - 45.0 or y < by1 + 45.0 or y > by2 - 45.0:
             return False
-        for cx1, cy1, cx2, cy2 in pcb.cutouts:
+        for cx1, cy1, cx2, cy2 in (*pcb.cutouts, *pcb.footprint_holes):
             if (cx1 - vr - 20.0) <= x <= (cx2 + vr + 20.0) and (cy1 - vr - 20.0) <= y <= (cy2 + vr + 20.0):
                 return False
         for reg in pcb.regions:
-            if any(pt in reg.prohibit_types for pt in ("VIA", "ALL", "TRACK", "POUR")):
-                rx1, ry1, rx2, ry2 = reg.bbox
-                if (rx1 - vr - 10.0) <= x <= (rx2 + vr + 10.0) and (ry1 - vr - 10.0) <= y <= (ry2 + vr + 10.0):
-                    return False
+            ptypes_u = {pt.upper() for pt in reg.prohibit_types}
+            if ptypes_u & {"VIA", "ALL", "TRACK", "POUR", "COPPER", "PLANE"}:
+                if reg.layer_id in {1, 2, 12, 15}:
+                    rx1, ry1, rx2, ry2 = reg.bbox
+                    if (rx1 - vr - 12.0) <= x <= (rx2 + vr + 12.0) and (ry1 - vr - 12.0) <= y <= (ry2 + vr + 12.0):
+                        return False
         for p in all_pads:
             pb = (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0)
             req = (hv_clearance_mil + vr) if p.net in hv_nets else (vr + clearance_mil)

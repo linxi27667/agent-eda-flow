@@ -13,15 +13,18 @@ and Rust `parisxmas/fastroute`) while enforcing our 4-layer EMC safety guardrail
 
 from __future__ import annotations
 
+import math
 import re
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .env_paths import detect_external_autorouters
-from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import ParsedPcb, PcbPad, load_project_docs, parse_pcb_from_docs
 from .pcb_audit import RF_NET_RE, is_hv_net_name
 from .pcb_writer import PcbPatch, TrackSpec, ViaSpec, write_pcb_patch
+
+GND_PLANE_SET = {"GND", "AGND", "PGND", "DGND"}
 
 PLANE_NET_SET = {
     "GND",
@@ -30,10 +33,20 @@ PLANE_NET_SET = {
     "DGND",
     "VDD3V3",
     "VCC3V3",
+    "VDD_3V3",
+    "VCC_3V3",
+    "3V3",
+    "+3V3",
+    "3.3V",
     "VDD3V3_ETH",
     "VCC5V",
     "VDD5V",
+    "VCC_5V",
+    "VDD_5V",
     "VBUS",
+    "VBUS_5V",
+    "5V",
+    "+5V",
     "VDD24V",
     "VDD24V_IN",
     "VDD24V_SENSED",
@@ -41,6 +54,25 @@ PLANE_NET_SET = {
     "VIN_24V",
     "VCC3V8",
 }
+
+
+def select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
+    """Pick at most ONE dominant non-GND core power rail for L3 plane pour so L3 never gets overlapping split islands."""
+    counts: dict[str, int] = {}
+    for p in all_pads:
+        if not p.net:
+            continue
+        nu = p.net.upper()
+        if nu in PLANE_NET_SET and nu not in GND_PLANE_SET:
+            counts[p.net] = counts.get(p.net, 0) + 1
+    eligible = {n: c for n, c in counts.items() if c >= 4}
+    if not eligible:
+        return None
+    for pref in ("VDD3V3", "VCC3V3", "VDD_3V3", "VCC_3V3", "3V3", "+3V3"):
+        for n in eligible:
+            if n.upper() == pref:
+                return n
+    return max(eligible.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
 
 def is_board_plane_net(net: str) -> bool:
@@ -144,10 +176,23 @@ def export_pcb_to_dsn(
     boundary_inset_mil: float = 25.0,
     default_clearance_mil: float = 10.5,
     board_plan: BoardPlan | None = None,
+    skip_nets: set[str] | None = None,
+    protected_tracks: list[TrackSpec] | None = None,
+    protected_vias: list[ViaSpec] | None = None,
+    extra_stitch_anchors: list[tuple[str, float, float, float, list[tuple[float, float]]]] | None = None,
+    initial_wiring_tracks: list[TrackSpec] | None = None,
+    initial_wiring_vias: list[ViaSpec] | None = None,
+    locked_wiring_nets: set[str] | None = None,
+    elevated_clearance_nets: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Export `ParsedPcb` to a Specctra `.dsn` file with 4-layer outer-only signal lock & net classes."""
     copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
     is_4layer = len(copper_ids) >= 4
+    # On 4-layer boards signals are strictly restricted to outer layers (L1/L4); omitting Inner1/Inner2 from
+    # Specctra `<structure>` prevents Freerouting from treating un-planed inner layers as extra signal layers.
+    routing_layer_ids = [lid for lid in copper_ids if lid in {1, 2}] if is_4layer else copper_ids
+    if not routing_layer_ids:
+        routing_layer_ids = [1, 2]
     bx1, by1, bx2, by2 = pcb.board_bbox
     fab = board_plan.fabrication if board_plan else None
     default_width = fab.min_track_mil if fab else 8.0
@@ -165,13 +210,29 @@ def export_pcb_to_dsn(
     if min(bx2 - bx1, by2 - by1) <= 2 * boundary_inset_mil:
         raise ValueError("Board edge clearance leaves no routing area")
 
+    smd_clr = max(default_clearance_mil, 6.15) if is_4layer else default_clearance_mil
+    smd_via_clr = max(default_clearance_mil, 6.25) if is_4layer else max(default_clearance_mil, 8.0)
+    via_clr = max(default_clearance_mil, 6.15) if is_4layer else default_clearance_mil
+
+    # Determine exact plane nets served by L2_GND + L3_PWR:
+    # Both GND (L2_GND) and the dominant core power rail (e.g. VDD_3V3 on L3_PWR) are skipped in the
+    # outer-layer signal DSN so Freerouting converges rapidly (~180-220s) on signal nets without power-web
+    # congestion; post-route inclusive dogbone + 5-mil BFS plane-via rescue + 1-blocker ripup then stitches
+    # 100% of GND and L3_PWR pads straight into the solid L2/L3 inner planes.
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+    primary_4l_pwr = select_primary_4l_power_net(all_pads) if is_4layer else None
+
     structure: list[Any] = ["structure"]
-    for lid in copper_ids:
+    for lid in routing_layer_ids:
         lname = LAYER_ID_TO_DSN[lid]
-        # Mark Inner1/Inner2 as 'jumper'/'power' or forbid routing via class use_layer
-        ltype = "power" if (is_4layer and lid in {15, 16}) else "signal"
-        direction = "horizontal" if lid == 1 else ("vertical" if lid == 2 else "off")
-        structure.append(["layer", lname, ["type", ltype], ["property", ["direction", direction]]])
+        if is_4layer:
+            # On 4-layer boards (L1/L4 outer signals over solid L2/L3 reference planes), omit forced
+            # horizontal/vertical layer direction bias so vertical buses (MIPI/CSI, SDIO, USB) leave
+            # fine-pitch QFN top/bottom edges straight on TopLayer instead of slamming a via wall!
+            structure.append(["layer", lname, ["type", "signal"]])
+        else:
+            direction = "horizontal" if lid == 1 else ("vertical" if lid == 2 else "off")
+            structure.append(["layer", lname, ["type", "signal"], ["property", ["direction", direction]]])
 
     b_coords = [
         _fmt(bx1 + boundary_inset_mil),
@@ -185,23 +246,28 @@ def export_pcb_to_dsn(
         _fmt(bx1 + boundary_inset_mil),
         _fmt(by1 + boundary_inset_mil),
     ]
+    structure.append(["boundary", ["path", "pcb", "0", *b_coords]])
     structure.extend(
         [
-            ["boundary", ["path", "pcb", "0", *b_coords]],
             ["via", sig_via, pwr_via],
             [
                 "rule",
                 ["width", _fmt(default_width)],
                 ["clearance", _fmt(default_clearance_mil)],
-                ["clearance", _fmt(default_clearance_mil), ["type", "default_smd"]],
-                ["clearance", _fmt(default_clearance_mil), ["type", "smd_smd"]],
-                ["clearance", _fmt(max(default_clearance_mil, 8.0)), ["type", "smd_via"]],
-                ["clearance", _fmt(default_clearance_mil), ["type", "via_via"]],
+                ["clearance", _fmt(smd_clr), ["type", "default_smd"]],
+                ["clearance", _fmt(smd_clr), ["type", "smd_smd"]],
+                ["clearance", _fmt(smd_clr), ["type", "default_pin"]],
+                ["clearance", _fmt(smd_clr), ["type", "pin_pin"]],
+                ["clearance", _fmt(smd_via_clr), ["type", "smd_via"]],
+                ["clearance", _fmt(smd_via_clr), ["type", "pin_via"]],
+                ["clearance", _fmt(via_clr), ["type", "wire_via"]],
+                ["clearance", _fmt(via_clr), ["type", "default_via"]],
+                ["clearance", _fmt(via_clr), ["type", "via_via"]],
             ],
         ]
     )
 
-    # Board cutouts + Keepout regions
+    # Board cutouts + Footprint NPTH alignment slots/holes + Keepout regions
     for idx, (cx1, cy1, cx2, cy2) in enumerate(pcb.cutouts):
         kpts = [
             _fmt(cx1 - 12), _fmt(cy1 - 12),
@@ -213,6 +279,20 @@ def export_pcb_to_dsn(
         for lid in (1, 2):
             structure.append(["keepout", f"cutout_{idx}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *kpts]])
 
+    # Footprint NPTH alignment holes/slots (e.g. Type-C mechanical bosses): EasyEDA Pro native DRC requires >= 11.8 mil
+    # copper-to-slot clearance; since Freerouting already applies default_clearance_mil (~4.6 mil) outside keepouts,
+    # inflate by `max(0, 12.4 - default_clearance_mil)` so effective copper-to-slot clearance is >= 12.4 mil without double-inflation!
+    for idx_h, (hx1, hy1, hx2, hy2) in enumerate(pcb.footprint_holes):
+        m_h = max(2.0, 12.4 - default_clearance_mil)
+        cx_h, cy_h = 0.5 * (hx1 + hx2), 0.5 * (hy1 + hy2)
+        rx_h, ry_h = 0.5 * (hx2 - hx1) + m_h, 0.5 * (hy2 - hy1) + m_h
+        oct_h: list[str] = []
+        for k_h in range(9):
+            ang_h = (k_h % 8) * (math.pi / 4.0) + math.pi / 8.0
+            oct_h.extend([_fmt(cx_h + rx_h * math.cos(ang_h)), _fmt(cy_h + ry_h * math.sin(ang_h))])
+        for lid in routing_layer_ids:
+            structure.append(["keepout", f"fphole_{idx_h}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *oct_h]])
+
     for idx, reg in enumerate(pcb.regions):
         if reg.layer_id not in {1, 2} or not reg.polygon:
             continue
@@ -223,7 +303,94 @@ def export_pcb_to_dsn(
             rpts.extend([_fmt(reg.polygon[0][0]), _fmt(reg.polygon[0][1])])
             structure.append(["keepout", f"reg_{idx}", ["polygon", LAYER_ID_TO_DSN[reg.layer_id], "0", *rpts]])
 
+    plane_skip_upper: set[str] = set()
+    if is_4layer and skip_plane_nets_on_4layer:
+        plane_skip_upper |= GND_PLANE_SET
+        if primary_4l_pwr:
+            plane_skip_upper.add(primary_4l_pwr.upper())
+    extra_skip = set(skip_nets or ())
+
+    # Ultra-fine QFN/BGA (<= 0.40 mm pitch, >= 48 perimeter pads) via-keepout collar:
+    # Keeps 24.2 mil vias from dropping 5-20 mil outside 0.35 mm QFN-104 pins (13.78 mil pitch) and bricking
+    # both neighbors; 0.50 mm QFNs (e.g. U2/U10) are left unconstrained so their perimeter fans out freely.
+    for des_vk, comp_vk in sorted(pcb.components.items()):
+        perim_vk = [
+            p for p in comp_vk.pads
+            if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)
+        ]
+        if len(perim_vk) < 48:
+            continue
+        min_gap_vk = 999.0
+        for i_p, p_a in enumerate(perim_vk):
+            for p_b in perim_vk[i_p + 1 :]:
+                if p_a.layer_id != p_b.layer_id:
+                    continue
+                gx = max(0.0, abs(p_a.x - p_b.x) - (p_a.width + p_b.width) / 2.0)
+                gy = max(0.0, abs(p_a.y - p_b.y) - (p_a.height + p_b.height) / 2.0)
+                d_g = math.hypot(gx, gy)
+                if d_g < min_gap_vk:
+                    min_gap_vk = d_g
+        if min_gap_vk >= 7.5:
+            continue
+        # Extend via-keepout apron 38 mil outside 0.35 mm QFN pad tips (~67 mil from pad centers) so
+        # 24.2 mil vias NEVER slam a wall across adjacent 13.78 mil pitch pins before sunburst fanout spreads!
+        collar_d = 38.0
+        px1 = min(p.x - p.width / 2.0 for p in perim_vk)
+        py1 = min(p.y - p.height / 2.0 for p in perim_vk)
+        px2 = max(p.x + p.width / 2.0 for p in perim_vk)
+        py2 = max(p.y + p.height / 2.0 for p in perim_vk)
+        vk_strips = [
+            ("L", px1 - collar_d, py1, px1 + 2.0, py2),
+            ("R", px2 - 2.0, py1, px2 + collar_d, py2),
+            ("B", px1, py1 - collar_d, px2, py1 + 2.0),
+            ("T", px1, py2 - 2.0, px2, py2 + collar_d),
+        ]
+        for s_tag, sx1, sy1, sx2, sy2 in vk_strips:
+            r_vk = [
+                _fmt(sx1), _fmt(sy1), _fmt(sx2), _fmt(sy1),
+                _fmt(sx2), _fmt(sy2), _fmt(sx1), _fmt(sy2),
+                _fmt(sx1), _fmt(sy1),
+            ]
+            for lid_vk in routing_layer_ids:
+                structure.append(["via_keepout", f"vk_{des_vk}_{s_tag}_{lid_vk}", ["polygon", LAYER_ID_TO_DSN[lid_vk], "0", *r_vk]])
+
+    # Emit protected pre-routed copper (locked crystal traces & pre-placed plane dogbones/vias) as exact keepouts:
+    # - `<keepout>` at exact copper half-width already enforces `default_clearance_mil` (~4.6 mil >= 4.02 mil Track-Track)
+    #   for tracks AND `default_via` (~6.15 mil >= 5.98 mil Track-Via) for vias — NEVER double-inflate with a second via_keepout!
+    via_ko_delta = max(0.0, via_clr - default_clearance_mil + 0.05)
+    for idx_pt, pt in enumerate(protected_tracks or ()):
+        if pt.layer_id not in {1, 2}:
+            continue
+        if pt.net and pt.net not in extra_skip and pt.net.upper() not in plane_skip_upper:
+            continue
+        dx_t, dy_t = pt.x2 - pt.x1, pt.y2 - pt.y1
+        seg_l = math.hypot(dx_t, dy_t)
+        if seg_l < 0.05:
+            continue
+        ux_t, uy_t = dx_t / seg_l, dy_t / seg_l
+        hw_t = max(1.0, pt.width / 2.0)
+        nx_t, ny_t = -uy_t * hw_t, ux_t * hw_t
+        ex_t, ey_t = ux_t * hw_t, uy_t * hw_t
+        c1 = (pt.x1 - ex_t + nx_t, pt.y1 - ey_t + ny_t)
+        c2 = (pt.x2 + ex_t + nx_t, pt.y2 + ey_t + ny_t)
+        c3 = (pt.x2 + ex_t - nx_t, pt.y2 + ey_t - ny_t)
+        c4 = (pt.x1 - ex_t - nx_t, pt.y1 - ey_t - ny_t)
+        poly_s = [_fmt(c1[0]), _fmt(c1[1]), _fmt(c2[0]), _fmt(c2[1]), _fmt(c3[0]), _fmt(c3[1]), _fmt(c4[0]), _fmt(c4[1]), _fmt(c1[0]), _fmt(c1[1])]
+        structure.append(["keepout", f"prot_trk_{idx_pt}", ["polygon", LAYER_ID_TO_DSN[pt.layer_id], "0", *poly_s]])
+
+    for idx_pv, pv in enumerate(protected_vias or ()):
+        # Circumscribed 8-sided octagon (`1 / cos(pi/8)`) ensures apothem >= via_r + via_ko_delta
+        # so effective track-to-via clearance stays >= 6.4 mil on all 8 sides (0 EasyEDA native DRC errors!)
+        vr = (max(pv.via_d, pv.hole_d) / 2.0 + via_ko_delta) / math.cos(math.pi / 8.0)
+        oct_pts: list[str] = []
+        for k_o in range(9):
+            ang_o = (k_o % 8) * (math.pi / 4.0) + math.pi / 8.0
+            oct_pts.extend([_fmt(pv.x + vr * math.cos(ang_o)), _fmt(pv.y + vr * math.sin(ang_o))])
+        for lid_v in routing_layer_ids:
+            structure.append(["keepout", f"prot_via_{idx_pv}_{lid_v}", ["polygon", LAYER_ID_TO_DSN[lid_v], "0", *oct_pts]])
+
     # Flatten board into single `board` image with exact world-transformed padstacks (zero rotation ambiguity!)
+    via_layer_names = [LAYER_ID_TO_DSN[lid] for lid in routing_layer_ids]
     image: list[Any] = ["image", "board"]
     library: list[Any] = [
         "library",
@@ -231,18 +398,19 @@ def export_pcb_to_dsn(
         [
             "padstack",
             sig_via,
-            *(["shape", ["circle", LAYER_ID_TO_DSN[lid], _fmt(sig_outer)]] for lid in copper_ids),
+            *(["shape", ["circle", lname, _fmt(sig_outer)]] for lname in via_layer_names),
             ["attach", "off"],
         ],
         [
             "padstack",
             pwr_via,
-            *(["shape", ["circle", LAYER_ID_TO_DSN[lid], _fmt(pwr_outer)]] for lid in copper_ids),
+            *(["shape", ["circle", lname, _fmt(pwr_outer)]] for lname in via_layer_names),
             ["attach", "off"],
         ],
     ]
 
     nets_pins: dict[str, list[str]] = {}
+    pin_by_xy: dict[tuple[int, int], str] = {}
     pad_idx = 0
     for _des, comp in sorted(pcb.components.items()):
         for p in comp.pads:
@@ -250,27 +418,57 @@ def export_pcb_to_dsn(
             pad_idx += 1
             hw, hh = p.width / 2.0, p.height / 2.0
             rect_pts = [_fmt(-hw), _fmt(-hh), _fmt(hw), _fmt(-hh), _fmt(hw), _fmt(hh), _fmt(-hw), _fmt(hh), _fmt(-hw), _fmt(-hh)]
-            p_layers = [1, 2] if p.layer_id == 12 else ([p.layer_id] if p.layer_id in {1, 2} else [1])
+            p_layer_names = via_layer_names if p.layer_id == 12 else ([LAYER_ID_TO_DSN[p.layer_id]] if p.layer_id in {1, 2} else ["TopLayer"])
             pstack: list[Any] = ["padstack", pname]
-            for pl in p_layers:
-                pstack.append(["shape", ["polygon", LAYER_ID_TO_DSN[pl], "0", *rect_pts]])
+            for pln in p_layer_names:
+                pstack.append(["shape", ["polygon", pln, "0", *rect_pts]])
             pstack.append(["attach", "off"])
             library.append(pstack)
             image.append(["pin", pname, pname, _fmt(p.x), _fmt(p.y)])
+            pin_by_xy[(int(round(p.x * 10)), int(round(p.y * 10)))] = f"board-{pname}"
             if p.net:
-                if is_4layer and skip_plane_nets_on_4layer and p.net.upper() in PLANE_NET_SET:
+                if p.net in extra_skip or p.net.upper() in plane_skip_upper:
                     continue
                 nets_pins.setdefault(p.net, []).append(f"board-{pname}")
 
+    # Optional ECO plane-stitch & already-connected fixed plane-dogbone virtual anchor nets:
+    # Emits native Specctra pins + nets so Freerouting enforces full `wire_via`/`smd_via` (>= 6.15 mil)
+    # clearance rules instead of `<keepout>` polygons (0 Track-Via DRC errors & 2x faster!).
+    if extra_stitch_anchors:
+        for s_idx, (s_net, ax, ay, ad, disc_xys) in enumerate(extra_stitch_anchors):
+            pin_refs_s: list[str] = []
+            if ad > 0.0:
+                ps_name = f"panchor_ps_{s_idx}"
+                ap_name = f"panchor_{s_idx}"
+                library.append([
+                    "padstack",
+                    ps_name,
+                    *(["shape", ["circle", lname, _fmt(ad)]] for lname in via_layer_names),
+                    ["attach", "off"],
+                ])
+                image.append(["pin", ps_name, ap_name, _fmt(ax), _fmt(ay)])
+                pin_refs_s.append(f"board-{ap_name}")
+            for dx_p, dy_p in disc_xys:
+                pref_s = pin_by_xy.get((int(round(dx_p * 10)), int(round(dy_p * 10))))
+                if pref_s and pref_s not in pin_refs_s:
+                    pin_refs_s.append(pref_s)
+            if len(pin_refs_s) >= 2:
+                nets_pins[s_net] = pin_refs_s
+            elif pin_refs_s and locked_wiring_nets and s_net in locked_wiring_nets:
+                # Single-pin/single-via protected anchor still registers in network so its (type protect) wires/vias stay legal!
+                nets_pins[s_net] = pin_refs_s
+
     network: list[Any] = ["network"]
+    elev_clr_map = elevated_clearance_nets or {}
     default_nets: list[str] = []
+    elevated_default_nets: list[tuple[str, str, float]] = []
     explicit_nets = []
     rf_nets: list[str] = []
     pwr_nets: list[str] = []
     hv_nets: list[str] = []
 
     for net_name, pin_refs in sorted(nets_pins.items()):
-        if len(pin_refs) < 2:
+        if len(pin_refs) < 2 and not (locked_wiring_nets and net_name in locked_wiring_nets):
             continue
         qnet = _q(net_name)
         network.append(["net", qnet, ["pins", *pin_refs]])
@@ -280,53 +478,147 @@ def export_pcb_to_dsn(
             hv_nets.append(qnet)
         elif RF_NET_RE.search(net_name):
             rf_nets.append(qnet)
-        elif re.search(r"(24V|3V8|5V|3V3|GND)", net_name, re.IGNORECASE):
+        elif re.search(r"^(VPP24V|VDD24V|VIN_24V|VCC3V8|VCC5V|VDD5V|VBUS_5V|TYPEC\d+_VBUS|VDD_3V3_SW|VDD_HP_SW)$", net_name, re.IGNORECASE):
             pwr_nets.append(qnet)
+        elif net_name in elev_clr_map:
+            elevated_default_nets.append((net_name, qnet, elev_clr_map[net_name]))
         else:
             default_nets.append(qnet)
 
-    def _make_class(cname: str, members: list[str], width: str, clr: str,
+    def _make_class(cname: str, members: list[str], width: str, clr: str | None,
                     via_name: str, layers: tuple[int, ...] = (1, 2)) -> list[Any]:
+        # Omit class-level clearance when equal to structure default so `<structure>`'s per-type
+        # `default_smd` / `smd_via` / `via_via` (>= 6.1 mil) rules are inherited instead of overridden!
+        rule_node: list[Any] = ["rule", ["width", width]]
+        if clr is not None:
+            rule_node.append(["clearance", clr])
         return [
             "class",
             cname,
             *members,
             ["circuit", ["use_layer", *(LAYER_ID_TO_DSN[lid] for lid in layers)], ["use_via", via_name]],
-            ["rule", ["width", width], ["clearance", clr]],
+            rule_node,
         ]
 
     for i, (name, qname) in enumerate(explicit_nets):
         rule = net_rules[name]
         hv = is_hv_net_name(name)
         rf = bool(RF_NET_RE.search(name))
-        required_width = 55.0 if hv else 13.5 if rf else default_width
-        required_clearance = 105.0 if hv else 12.0 if rf else default_clearance_mil
+        required_width = 55.0 if hv else 13.3 if rf else default_width
+        required_clearance = 105.0 if hv else 7.5 if rf else default_clearance_mil
+        eff_clr = max(default_clearance_mil, required_clearance, elev_clr_map.get(name, 0.0))
+        clr_arg = _fmt(eff_clr) if (eff_clr > default_clearance_mil + 0.01 or not is_4layer) else None
+        eff_layers = (1,) if rf else rule.layers
         network.append(_make_class(
             f"planned_{i}", [qname], _fmt(max(default_width, required_width, rule.min_width_mil)),
-            _fmt(max(default_clearance_mil, required_clearance)), pwr_via if hv else sig_via, rule.layers,
+            clr_arg, pwr_via if hv else sig_via, eff_layers,
+        ))
+    for i_el, (_name_el, qname_el, clr_el) in enumerate(elevated_default_nets):
+        network.append(_make_class(
+            f"polish_{i_el}", [qname_el], _fmt(default_width), _fmt(max(default_clearance_mil, clr_el)), sig_via
         ))
     if default_nets:
-        network.append(_make_class("sig_default", default_nets, _fmt(default_width), _fmt(default_clearance_mil), sig_via))
+        sig_clr_arg = None if is_4layer else _fmt(default_clearance_mil)
+        network.append(_make_class("sig_default", default_nets, _fmt(default_width), sig_clr_arg, sig_via))
     if rf_nets:
-        network.append(_make_class("rf_50ohm", rf_nets, _fmt(max(13.5, default_width)), _fmt(max(12.0, default_clearance_mil)), sig_via))
+        # RF 50-ohm microstrip stays strictly on TopLayer (0 signal vias, A9-07); 7.5 mil clears 0.5 mm QFN pad gap (8.6 mil)
+        network.append(_make_class("rf_50ohm", rf_nets, _fmt(max(13.3, default_width)), _fmt(max(7.5, default_clearance_mil)), sig_via, (1,)))
     if pwr_nets:
-        power_width = max(default_width, 12.0) if fab else 24.0
-        network.append(_make_class("pwr_trunks", pwr_nets, _fmt(power_width), _fmt(default_clearance_mil), pwr_via))
+        power_width = max(default_width, 14.0) if fab else 24.0
+        network.append(_make_class("pwr_trunks", pwr_nets, _fmt(power_width), _fmt(max(default_clearance_mil, smd_clr)), pwr_via))
     if hv_nets:
         network.append(_make_class("hv_220vac", hv_nets, _fmt(max(55.0, default_width)), _fmt(max(105.0, default_clearance_mil)), pwr_via))
 
-    # Preserve ONLY explicitly locked tracks (e.g. P7.0 critical EMC/diff/RF trunks) as pre-wired wiring block
+    # Preserve explicitly locked tracks as protected wiring, plus optional unprotected initial ECO wiring!
+    # Snap any wire endpoint within exact pin/via tolerance to the exact exported pin/via coordinate so
+    # Freerouting's integer-grid topology graph never splits already-connected crystal/signal/plane nets!
+    locked_w_set = set(locked_wiring_nets or ())
+    routed_net_set = {n for n, pins in nets_pins.items() if len(pins) >= 2 or n in locked_w_set}
+    exact_net_pts: dict[str, list[tuple[float, float]]] = {}
+    for _des_e, comp_e in sorted(pcb.components.items()):
+        for p_e in comp_e.pads:
+            if p_e.net and p_e.net in routed_net_set:
+                exact_net_pts.setdefault(p_e.net, []).append((p_e.x, p_e.y))
+    for s_net, ax, ay, ad, disc_xys in extra_stitch_anchors or ():
+        if s_net in routed_net_set:
+            pts_s = exact_net_pts.setdefault(s_net, [])
+            if ad > 0.0:
+                pts_s.append((ax, ay))
+            pts_s.extend(disc_xys)
+    for v_in in initial_wiring_vias or ():
+        if v_in.net in routed_net_set:
+            exact_net_pts.setdefault(v_in.net, []).append((v_in.x, v_in.y))
+
+    def _snap_dsn_pt(net_k: str, xv: float, yv: float) -> tuple[float, float]:
+        pts_k = exact_net_pts.get(net_k)
+        if pts_k:
+            best_d = 0.5
+            best_p: tuple[float, float] | None = None
+            for ax, ay in pts_k:
+                d_a = math.hypot(xv - ax, yv - ay)
+                if d_a < best_d:
+                    best_d = d_a
+                    best_p = (ax, ay)
+            if best_p is not None:
+                return best_p
+        return (xv, yv)
+
+    def _emit_octilinear_coords(x1: float, y1: float, x2: float, y2: float) -> list[str]:
+        dx, dy = x2 - x1, y2 - y1
+        adx, ady = abs(dx), abs(dy)
+        # Keep strictly exact 0/45/90-deg paths for Freerouting's ShapeSearchTree45Degree!
+        if adx < 0.001 or ady < 0.001 or abs(adx - ady) < 0.001:
+            return [_fmt(x1), _fmt(y1), _fmt(x2), _fmt(y2)]
+        diag = min(adx, ady)
+        mx = x1 + math.copysign(diag, dx)
+        my = y1 + math.copysign(diag, dy)
+        return [_fmt(x1), _fmt(y1), _fmt(mx), _fmt(my), _fmt(x2), _fmt(y2)]
+
     wiring: list[Any] = ["wiring"]
-    for t in pcb.tracks:
-        if t.locked and t.layer_id in LAYER_ID_TO_DSN and t.net:
+    seen_prot_w: set[tuple[Any, ...]] = set()
+    for t in (*[tr for tr in pcb.tracks if tr.locked], *(protected_tracks or ())):
+        if t.layer_id in {1, 2} and t.net in routed_net_set:
+            sx1, sy1 = _snap_dsn_pt(t.net, t.x1, t.y1)
+            sx2, sy2 = _snap_dsn_pt(t.net, t.x2, t.y2)
+            if math.hypot(sx2 - sx1, sy2 - sy1) < 0.05:
+                continue
+            wkey = (t.net, t.layer_id, round(sx1, 2), round(sy1, 2), round(sx2, 2), round(sy2, 2), round(t.width, 2))
+            if wkey in seen_prot_w:
+                continue
+            seen_prot_w.add(wkey)
             wiring.append(
                 [
                     "wire",
-                    ["path", LAYER_ID_TO_DSN[t.layer_id], _fmt(t.width), _fmt(t.x1), _fmt(t.y1), _fmt(t.x2), _fmt(t.y2)],
+                    ["path", LAYER_ID_TO_DSN[t.layer_id], _fmt(t.width), *_emit_octilinear_coords(sx1, sy1, sx2, sy2)],
                     ["net", _q(t.net)],
                     ["type", "protect"],
                 ]
             )
+    for t_in in initial_wiring_tracks or ():
+        if t_in.layer_id in {1, 2} and t_in.net in routed_net_set:
+            sx1, sy1 = _snap_dsn_pt(t_in.net, t_in.x1, t_in.y1)
+            sx2, sy2 = _snap_dsn_pt(t_in.net, t_in.x2, t_in.y2)
+            if math.hypot(sx2 - sx1, sy2 - sy1) < 0.05:
+                continue
+            wkey = (t_in.net, t_in.layer_id, round(sx1, 2), round(sy1, 2), round(sx2, 2), round(sy2, 2), round(t_in.width, 2))
+            if wkey in seen_prot_w:
+                continue
+            seen_prot_w.add(wkey)
+            wn_in: list[Any] = [
+                "wire",
+                ["path", LAYER_ID_TO_DSN[t_in.layer_id], _fmt(t_in.width), *_emit_octilinear_coords(sx1, sy1, sx2, sy2)],
+                ["net", _q(t_in.net)],
+            ]
+            if t_in.locked or t_in.net in locked_w_set:
+                wn_in.append(["type", "protect"])
+            wiring.append(wn_in)
+    for v_in in initial_wiring_vias or ():
+        if v_in.net in routed_net_set:
+            v_ps = pwr_via if v_in.via_d >= pwr_outer - 0.5 else sig_via
+            vn_in: list[Any] = ["via", v_ps, _fmt(v_in.x), _fmt(v_in.y), ["net", _q(v_in.net)]]
+            if v_in.net in locked_w_set:
+                vn_in.append(["type", "protect"])
+            wiring.append(vn_in)
 
     root = [
         "pcb",
@@ -421,10 +713,34 @@ def parse_ses_routes(ses_path: Path, *, forbid_inner_layers: bool = True) -> dic
             _walk(child)
 
     _walk(root)
+
+    # Snap microscopic (<= 0.05 mil) SES multi-wire rounding gaps per net so strict zero-tolerance
+    # connectivity checkers (e.g. eprj3 D004) never split contiguous Freerouting traces!
+    by_net_anchors: dict[str, list[tuple[float, float]]] = {}
+    for v_item in vias:
+        by_net_anchors.setdefault(v_item.net, []).append((v_item.x, v_item.y))
+
+    def _snap_pt(net_k: str, x_v: float, y_v: float) -> tuple[float, float]:
+        anchors = by_net_anchors.setdefault(net_k, [])
+        for ax, ay in anchors:
+            if abs(ax - x_v) <= 0.05 and abs(ay - y_v) <= 0.05:
+                return (ax, ay)
+        anchors.append((x_v, y_v))
+        return (x_v, y_v)
+
+    snapped_tracks: list[TrackSpec] = []
+    for tr in tracks:
+        sx1, sy1 = _snap_pt(tr.net, tr.x1, tr.y1)
+        sx2, sy2 = _snap_pt(tr.net, tr.x2, tr.y2)
+        if abs(sx2 - sx1) > 1e-4 or abs(sy2 - sy1) > 1e-4:
+            snapped_tracks.append(
+                TrackSpec(net=tr.net, layer_id=tr.layer_id, x1=sx1, y1=sy1, x2=sx2, y2=sy2, width=tr.width, locked=tr.locked)
+            )
+
     return {
-        "tracks": tracks,
+        "tracks": snapped_tracks,
         "vias": vias,
-        "tracks_count": len(tracks),
+        "tracks_count": len(snapped_tracks),
         "vias_count": len(vias),
         "rejected_inner_segments": rejected_inner,
     }
@@ -436,23 +752,72 @@ def import_ses_to_project(
     *,
     out_path: Path | None = None,
     replace_unlocked_copper: bool = True,
+    strict_locked_routes: bool = True,
+    extra_tracks: list[TrackSpec] | None = None,
+    extra_vias: list[ViaSpec] | None = None,
+    pours: list[Any] | None = None,
 ) -> dict[str, Any]:
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
     is_4layer = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
     parsed = parse_ses_routes(ses_path, forbid_inner_layers=is_4layer)
+
+    # A9-06 LOCKED_ROUTE_CHANGED guard: verify SES never alters pre-existing locked tracks on disk
+    locked_existing = [t for t in pcb.tracks if t.locked]
+    if strict_locked_routes and locked_existing:
+        def _t_sig(net: str, lid: int, x1: float, y1: float, x2: float, y2: float, w: float) -> tuple[Any, ...]:
+            p1 = (round(x1, 1), round(y1, 1))
+            p2 = (round(x2, 1), round(y2, 1))
+            if p2 < p1:
+                p1, p2 = p2, p1
+            return (net, lid, p1, p2, round(w, 1))
+
+        locked_by_net: dict[str, set[tuple[Any, ...]]] = {}
+        for lt in locked_existing:
+            locked_by_net.setdefault(lt.net, set()).add(_t_sig(lt.net, lt.layer_id, lt.x1, lt.y1, lt.x2, lt.y2, lt.width))
+
+        ses_by_net: dict[str, set[tuple[Any, ...]]] = {}
+        for st in parsed["tracks"]:
+            ses_by_net.setdefault(st.net, set()).add(_t_sig(st.net, st.layer_id, st.x1, st.y1, st.x2, st.y2, st.width))
+
+        altered_locked_nets: list[str] = []
+        for lnet, lsigs in sorted(locked_by_net.items()):
+            ssigs = ses_by_net.get(lnet)
+            if ssigs is not None and not lsigs.issubset(ssigs):
+                altered_locked_nets.append(lnet)
+        if altered_locked_nets:
+            return {
+                "ok": False,
+                "code": "LOCKED_ROUTE_CHANGED",
+                "altered_locked_nets": altered_locked_nets,
+                "error": f"Refused SES import: locked route(s) altered on net(s) {altered_locked_nets}",
+            }
+        # Deduplicate exact copies of pre-existing locked tracks so write_pcb_patch preserves originals cleanly
+        all_locked_sigs = {s for sigs in locked_by_net.values() for s in sigs}
+        dedup_ses_tracks = [
+            st for st in parsed["tracks"]
+            if _t_sig(st.net, st.layer_id, st.x1, st.y1, st.x2, st.y2, st.width) not in all_locked_sigs
+        ]
+    else:
+        dedup_ses_tracks = list(parsed["tracks"])
+
+    merged_tracks = list(extra_tracks or ()) + dedup_ses_tracks
+    merged_vias = list(extra_vias or ()) + list(parsed["vias"])
     patch = PcbPatch(
         clear_existing_tracks=replace_unlocked_copper,
         clear_existing_vias=replace_unlocked_copper,
-        tracks=parsed["tracks"],
-        vias=parsed["vias"],
+        clear_existing_pours=bool(pours),
+        tracks=merged_tracks,
+        vias=merged_vias,
+        pours=list(pours or ()),
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
     return {
         "ok": True,
         "written_path": str(written),
-        "tracks_imported": parsed["tracks_count"],
-        "vias_imported": parsed["vias_count"],
+        "tracks_imported": len(merged_tracks),
+        "vias_imported": len(merged_vias),
+        "locked_tracks_preserved": len(locked_existing),
         "rejected_inner_segments": parsed["rejected_inner_segments"],
     }
 
@@ -463,7 +828,7 @@ def run_freerouting_headless(
     *,
     freerouting_jar: Path | None = None,
     java_bin: Path | None = None,
-    max_passes: int = 12,
+    max_passes: int = 20,
     timeout_s: int = 600,
 ) -> dict[str, Any]:
     """Invoke headless `Freerouting` JAR or `fastroute` CLI on a `.dsn` file to produce `.ses`."""
@@ -500,6 +865,10 @@ def run_freerouting_headless(
         "-do",
         str(ses_path),
         "--gui.enabled=false",
+        "--router.fanout.enabled=false",
+        "--router.optimizer.enabled=false",
+        "--router.automatic_neckdown=false",
+        "-da",
         f"--router.autorouter.max_passes={max_passes}",
     ]
     try:

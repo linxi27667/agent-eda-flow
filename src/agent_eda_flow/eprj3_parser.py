@@ -140,6 +140,7 @@ class ParsedPcb:
     poured_count: int
     silk_texts: list[PcbSilkText]
     footprint_vias: list[PcbVia] = field(default_factory=list)
+    footprint_holes: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
 def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
@@ -368,6 +369,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
         title = ""
         pads: list[dict[str, Any]] = []
         fp_vias: list[dict[str, Any]] = []
+        fp_holes: list[list[tuple[float, float]]] = []
         outline_pts: list[tuple[float, float]] = []
         for rid, (_t, rtype, body) in d.records.items():
             if rtype == "META":
@@ -382,15 +384,33 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                     eff_hole_d = min(hw, hh)
                 else:
                     eff_hole_d = hw
+                pad_cx = float(body.get("centerX") or 0.0)
+                pad_cy = float(body.get("centerY") or 0.0)
+                pad_w = float(dp.get("width") or 0.0)
+                pad_h = float(dp.get("height") or 0.0)
+                if (pad_w <= 0.0 or pad_h <= 0.0) and dp.get("path"):
+                    poly_pts = parse_path_points(dp.get("path"))
+                    if poly_pts:
+                        pxs = [pt[0] for pt in poly_pts]
+                        pys = [pt[1] for pt in poly_pts]
+                        pad_w = max(pad_w, max(pxs) - min(pxs))
+                        pad_h = max(pad_h, max(pys) - min(pys))
+                        if pad_cx == 0.0 and pad_cy == 0.0:
+                            pad_cx = 0.5 * (min(pxs) + max(pxs))
+                            pad_cy = 0.5 * (min(pys) + max(pys))
+                if pad_w <= 0.0:
+                    pad_w = 20.0
+                if pad_h <= 0.0:
+                    pad_h = 20.0
                 pads.append(
                     {
                         "elem_id": rid,
                         "num": str(body.get("num") or ""),
                         "layer_id": int(body.get("layerId") or 1),
-                        "cx": float(body.get("centerX") or 0.0),
-                        "cy": float(body.get("centerY") or 0.0),
-                        "w": float(dp.get("width") or 20.0),
-                        "h": float(dp.get("height") or 20.0),
+                        "cx": pad_cx,
+                        "cy": pad_cy,
+                        "w": pad_w,
+                        "h": pad_h,
                         "pad_angle": float(body.get("padAngle") or 0.0),
                         "hole_d": eff_hole_d,
                         "hole_w": hw,
@@ -424,9 +444,28 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                             "via_d": hd,
                         }
                     )
+            elif rtype == "FILL" and (
+                (int(body.get("layerId") or 0) == 12 and not str(body.get("netName") or "").strip())
+                or int(body.get("layerId") or 0) == 47
+            ):
+                h_pts = parse_path_points(body.get("path"))
+                if h_pts:
+                    fp_holes.append(h_pts)
+            elif rtype == "POLY" and (
+                int(body.get("layerId") or 0) == 47 or str(body.get("polyType") or "") == "BOARD_CUTOUT"
+            ):
+                h_pts = parse_path_points(body.get("path"))
+                if h_pts:
+                    fp_holes.append(h_pts)
             elif rtype == "POLY" and int(body.get("layerId") or 0) in {3, 48}:
                 outline_pts.extend(parse_path_points(body.get("path")))
-        fp_map[d.uuid] = {"title": title, "pads": pads, "vias": fp_vias, "outline_pts": outline_pts}
+        fp_map[d.uuid] = {
+            "title": title,
+            "pads": pads,
+            "vias": fp_vias,
+            "holes": fp_holes,
+            "outline_pts": outline_pts,
+        }
     return fp_map
 
 
@@ -619,6 +658,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
 
     components: dict[str, PcbComponent] = {}
     footprint_vias: list[PcbVia] = []
+    footprint_holes: list[tuple[float, float, float, float]] = []
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
         des = ca.get("Designator", "").strip() or cid
@@ -699,6 +739,14 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 )
             )
 
+        for rh_pts in fp_info.get("holes", []):
+            w_hpts: list[tuple[float, float]] = []
+            for hx_l, hy_l in rh_pts:
+                lx = -hx_l if clayer == 2 else hx_l
+                w_hpts.append((cx + lx * cos_a - hy_l * sin_a, cy + lx * sin_a + hy_l * cos_a))
+            if w_hpts:
+                footprint_holes.append(points_bbox(w_hpts))
+
         if not extent_pts:
             extent_pts = [(cx - 25.0, cy - 25.0), (cx + 25.0, cy + 25.0)]
 
@@ -745,6 +793,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         poured_count=poured_count,
         silk_texts=silk_texts,
         footprint_vias=footprint_vias,
+        footprint_holes=footprint_holes,
     )
 
 

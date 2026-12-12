@@ -490,6 +490,34 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         )
         filtered_ids.append(pid)
 
+    # For 4-layer solid inner planes (L15/L16), upgrade coarse 2-layer default pour rules (10 mil pour clearance &
+    # 10 mil DIVERGENCE thermal spokes on vias) to industry-standard 4-layer rules: 6.0 mil pour clearance, DIRECT
+    # solid connection on vias/multi-layer pads, and 6.0 mil thermal spokes on SMD pads so inner planes stay unbroken!
+    has_inner_pours = any(int(pr.layer_id) in {15, 16} for pr in patch.pours)
+    if has_inner_pours:
+        for k_rule in filtered_ids:
+            _rt_old, rtype_r, _rid_r, body_r = rec_by_id[k_rule]
+            if rtype_r != "RULE" or not isinstance(body_r, dict):
+                continue
+            rctx = body_r.get("ruleContext")
+            if not isinstance(rctx, dict):
+                continue
+            if k_rule == '["RULE","SAFE","copperThickness1oz"]':
+                for ss in rctx.get("safeSpacing") or []:
+                    mat = ss.get("content") if isinstance(ss, dict) else None
+                    if isinstance(mat, list) and len(mat) > 7 and isinstance(mat[7], list):
+                        mat[7] = [min(float(v), 6.0) if isinstance(v, (int, float)) else v for v in mat[7]]
+                        for row_i in range(8, len(mat)):
+                            if isinstance(mat[row_i], list) and len(mat[row_i]) > 7 and isinstance(mat[row_i][7], (int, float)):
+                                mat[row_i][7] = min(float(mat[row_i][7]), 6.0)
+            elif k_rule == '["RULE","COPPER","copperRegion"]':
+                sgl = rctx.get("sglPad")
+                if isinstance(sgl, dict):
+                    sgl["content"] = [{"layerId": 1, "connType": "DIVERGENCE", "spoSpac": 6, "spoWidth": 6, "spoAng": 45}]
+                mul = rctx.get("mulPad")
+                if isinstance(mul, dict):
+                    mul["content"] = [{"layerId": 1, "connType": "DIRECT"}]
+
     # Renumber tickets strictly 1..N in file order so V4 eventual-consistency & `validate.js` pass 100%
     rebuilt_pcb_lines = [dochead_line]
     for ticket_no, key in enumerate(filtered_ids, start=1):

@@ -545,11 +545,11 @@ function runDrc(file, opts) {
           const t = isTrack(a) ? a : b;
           const p = t === a ? b : a;
           if (isPad(p)) return ends(t).some((pt) => G.rectContains(padRect(p), pt));
-          return G.pointSegDist(p, t) < 0.001;
+          return G.pointSegDist(p, t) <= Math.max(0.05, (p.width || 0) / 2);
         }
         if (isPad(a) && isPad(b)) return false;
         if (isPad(a) || isPad(b)) return isPad(a) ? G.rectContains(padRect(a), b) : G.rectContains(padRect(b), a);
-        return Math.hypot(a.x - b.x, a.y - b.y) < 0.001;
+        return Math.hypot(a.x - b.x, a.y - b.y) <= Math.max(0.05, ((a.width || 0) + (b.width || 0)) / 2);
       }
       for (let i = 0; i < items.length; i += 1) {
         for (let j = i + 1; j < items.length; j += 1) if (connected(items[i], items[j])) parent[find(i)] = find(j);

@@ -31,15 +31,23 @@ from .pcb_placer import discover_crystal_clusters, synthesize_an2867_crystal_tra
 from .pcb_writer import PcbPatch, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
 from .si_pi_engine import build_stackup_design_profile
 from .specctra_dsn import (
+    GND_PLANE_SET,
     PLANE_NET_SET,
     export_pcb_to_dsn,
-    import_ses_to_project,
+    parse_ses_routes,
     run_freerouting_headless,
+    select_primary_4l_power_net,
 )
 
-HS_NET_RE = re.compile(r"(CLK|HSE|RMII|ETH_TX|ETH_RX|SPI|USB_D|4G_D|MDIO|MDC)", re.IGNORECASE)
-USB_DIFF_RE = re.compile(r"USB.*(_DP|_DM|_DN|DP|DM)$", re.IGNORECASE)
-DIFF_100_RE = re.compile(r"(ETH|CAN|485|LVDS).*(_P|_N|CANH|CANL|485_A|485_B)$", re.IGNORECASE)
+HS_NET_RE = re.compile(
+    r"(CLK|HSE|XTAL|RMII|ETH_TX|ETH_RX|SPI|QSPI|FLASH_C|SDIO|CSI_|MIPI_|USB_D|USB\d+_D|TYPEC\d+_D[PNM]|4G_D|MDIO|MDC)",
+    re.IGNORECASE,
+)
+USB_DIFF_RE = re.compile(r"(?:USB|TYPEC)\d*.*(_DP|_DM|_DN|DP|DM|DN)$", re.IGNORECASE)
+DIFF_100_RE = re.compile(
+    r"(?:ETH|CAN|485|LVDS|CSI|MIPI).*(?:_P|_N|CLKP|CLKN|DATAP\d*|DATAN\d*|CANH|CANL|485_A|485_B)$",
+    re.IGNORECASE,
+)
 
 DIRS_8 = (
     (1, 0, 1.0),
@@ -55,21 +63,7 @@ DIRS_8 = (
 
 def _select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
     """Pick at most ONE dominant non-GND core power rail for L3 plane pour so L3 never gets overlapping split islands."""
-    counts: dict[str, int] = {}
-    for p in all_pads:
-        if not p.net:
-            continue
-        nu = p.net.upper()
-        if nu in PLANE_NET_SET and nu not in {"GND", "AGND", "PGND", "DGND"}:
-            counts[p.net] = counts.get(p.net, 0) + 1
-    eligible = {n: c for n, c in counts.items() if c >= 4}
-    if not eligible:
-        return None
-    for pref in ("VDD3V3", "VCC3V3", "VDD_3V3", "3V3"):
-        for n in eligible:
-            if n.upper() == pref:
-                return n
-    return max(eligible.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    return select_primary_4l_power_net(all_pads)
 
 
 def _net_width_for_profile(net: str, profile: dict[str, Any] | None = None) -> float:
@@ -385,8 +379,21 @@ def _rescue_unrouted_fine_grid_once(
 
     bx1, by1, bx2, by2 = pcb.board_bbox
     inset = max(22.0, fabrication.edge_clearance_mil + via_diameter / 2.0 + 1.0) if fabrication is not None else 22.0
-    rx_lo, ry_lo, rx_hi, ry_hi = bx1 + inset, by1 + inset, bx2 - inset, by2 - inset
-    fg = 7.5
+    # Window the fine grid tightly around active unrouted_edges when rescuing <= 4 edges (10x-30x faster!)
+    if unrouted_edges and len(unrouted_edges) <= 4:
+        ex0 = min(min(pa.x, pb.x) for _, pa, pb, _ in unrouted_edges)
+        ex1 = max(max(pa.x, pb.x) for _, pa, pb, _ in unrouted_edges)
+        ey0 = min(min(pa.y, pb.y) for _, pa, pb, _ in unrouted_edges)
+        ey1 = max(max(pa.y, pb.y) for _, pa, pb, _ in unrouted_edges)
+        win_m = 520.0
+        rx_lo = max(bx1 + inset, ex0 - win_m)
+        ry_lo = max(by1 + inset, ey0 - win_m)
+        rx_hi = min(bx2 - inset, ex1 + win_m)
+        ry_hi = min(by2 - inset, ey1 + win_m)
+    else:
+        rx_lo, ry_lo, rx_hi, ry_hi = bx1 + inset, by1 + inset, bx2 - inset, by2 - inset
+    is_ultra_fine_rescue = bool(has_fine_pitch and fabrication is not None and fabrication.min_track_mil <= 5.5)
+    fg = 4.0 if is_ultra_fine_rescue else 7.5
     pad_gaps = _compute_component_pad_gaps(pcb)
     two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
 
@@ -417,6 +424,8 @@ def _rescue_unrouted_fine_grid_once(
 
     for cx1, cy1, cx2, cy2 in pcb.cutouts:
         _paint_rect_hard(cx1 - 14.0, cy1 - 14.0, cx2 + 14.0, cy2 + 14.0, (1, 2), True)
+    for hx1, hy1, hx2, hy2 in pcb.footprint_holes:
+        _paint_rect_hard(hx1 - 13.0, hy1 - 13.0, hx2 + 13.0, hy2 + 13.0, (1, 2), True)
     for reg in pcb.regions:
         if any(pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types):
             rb = reg.bbox
@@ -426,13 +435,16 @@ def _rescue_unrouted_fine_grid_once(
 
     if fabrication is not None:
         MIN_HOLE_GAP_MIL = max(10.2, fabrication.min_hole_gap_mil + 0.2)
-        clr_base = max(6.12, fabrication.copper_clearance_mil + 0.15)
-        nom_rw = max(fabrication.min_track_mil, 6.5 if has_fine_pitch else 8.0)
-        clr_pad_cap = clr_base + 0.35
-        clr_trk_paint = clr_base + 0.45
-        clr_via_paint = clr_base + 0.55
+        clr_base = max(4.65, fabrication.copper_clearance_mil + 0.15)
+        nom_rw = fabrication.min_track_mil if is_ultra_fine_rescue else (max(fabrication.min_track_mil, 6.5) if has_fine_pitch else max(fabrication.min_track_mil, 8.0))
+        # On 4-mil grid, subtract half-grid quantization slack during coarse A* screening ONLY;
+        # exact vector `_stub_clears_all` + corridor-centering still enforces full DRC clearance (>= 4.65 / 6.25 mil)!
+        clr_pad_cap = max(4.15, clr_base - 0.50) if is_ultra_fine_rescue else max(6.15, clr_base + 0.35)
+        clr_trk_paint = max(2.85, fabrication.copper_clearance_mil - 0.45 * fg) if is_ultra_fine_rescue else (clr_base + 0.35)
+        clr_via_paint = max(4.55, clr_base - 0.10) if is_ultra_fine_rescue else max(6.25, clr_base + 0.45)
         clr_stub = clr_base
         clr_final = clr_base
+        clr_pad_via = max(6.25, clr_base)
     else:
         MIN_HOLE_GAP_MIL = 12.2
         nom_rw = 6.5 if has_fine_pitch else 10.0
@@ -441,20 +453,26 @@ def _rescue_unrouted_fine_grid_once(
         clr_via_paint = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
         clr_stub = 6.12 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
         clr_final = 6.12 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
+        clr_pad_via = max(6.25, clr_final)
     half_rw_nom = nom_rw / 2.0
     via_r = via_diameter / 2.0
 
     def _paint_pad(p: PcbPad) -> None:
+        pad_m_clip = 60.0
+        if p.x + p.width / 2.0 + pad_m_clip < rx_lo or p.x - p.width / 2.0 - pad_m_clip > rx_hi:
+            return
+        if p.y + p.height / 2.0 + pad_m_clip < ry_lo or p.y - p.height / 2.0 - pad_m_clip > ry_hi:
+            return
         owner = p.net or f"__UNCONN_{id(p)}"
         gap = pad_gaps.get(id(p), 999.0)
-        # Keep exact vector clearances >= 6.12 mil while preventing quantized 5-mil grid halos from choking <=0.5mm IC throats
+        # Keep exact vector clearances >= 6.25 mil while preventing quantized grid halos from choking tight corridors
         if has_fine_pitch:
-            p_clr = min(clr_pad_cap, max(5.0, gap * 0.52)) if gap < 13.0 else clr_pad_cap
+            p_clr = min(clr_pad_cap, max(3.6 if is_ultra_fine_rescue else 5.0, gap * 0.45)) if gap < 13.0 else clr_pad_cap
         else:
             p_clr = clr_pad_cap
         px1, py1 = p.x - p.width / 2.0, p.y - p.height / 2.0
         px2, py2 = p.x + p.width / 2.0, p.y + p.height / 2.0
-        r_trk = p_clr + half_rw_nom + 0.5
+        r_trk = p_clr + half_rw_nom + (0.0 if is_ultra_fine_rescue else 0.5)
         ix0, iy0 = _to_fg(px1 - r_trk, py1 - r_trk)
         ix1, iy1 = _to_fg(px2 + r_trk, py2 + r_trk)
         lids_p = (1, 2) if p.layer_id == 12 else ((2,) if p.layer_id == 2 else (1,))
@@ -491,36 +509,94 @@ def _rescue_unrouted_fine_grid_once(
     def _paint_track(t: TrackSpec) -> None:
         if t.layer_id not in {1, 2}:
             return
-        owner = t.net or "__TRK"
         r_trk = t.width / 2.0 + half_rw_nom + clr_trk_paint
-        r_via = t.width / 2.0 + via_r + clr_trk_paint
-        seg_len = math.hypot(t.x2 - t.x1, t.y2 - t.y1)
-        steps = max(1, int(math.ceil(seg_len / (fg * 0.65))))
-        rc_trk = int(math.ceil(r_trk / fg))
-        rc_via = int(math.ceil(r_via / fg))
-        for k in range(steps + 1):
-            u = k / steps
-            sx = t.x1 + u * (t.x2 - t.x1)
-            sy = t.y1 + u * (t.y2 - t.y1)
-            cix, ciy = _to_fg(sx, sy)
-            for ox in range(-rc_trk, rc_trk + 1):
-                for oy in range(-rc_trk, rc_trk + 1):
-                    ix, iy = cix + ox, ciy + oy
-                    if 0 <= ix <= max_ix and 0 <= iy <= max_iy:
-                        wx, wy = _from_fg(ix, iy)
-                        if math.hypot(wx - sx, wy - sy) <= r_trk:
-                            occ_net.setdefault((t.layer_id, ix, iy), set()).add(owner)
-            for ox in range(-rc_via, rc_via + 1):
-                for oy in range(-rc_via, rc_via + 1):
-                    ix, iy = cix + ox, ciy + oy
-                    if 0 <= ix <= max_ix and 0 <= iy <= max_iy:
-                        wx, wy = _from_fg(ix, iy)
-                        if math.hypot(wx - sx, wy - sy) <= r_via:
-                            via_occ.setdefault((ix, iy), set()).add(owner)
+        r_via = t.width / 2.0 + via_r + clr_via_paint
+        m_clip = r_via + 4.0
+        min_x, max_x = (t.x1, t.x2) if t.x1 <= t.x2 else (t.x2, t.x1)
+        min_y, max_y = (t.y1, t.y2) if t.y1 <= t.y2 else (t.y2, t.y1)
+        if max_x + m_clip < rx_lo or min_x - m_clip > rx_hi:
+            return
+        if max_y + m_clip < ry_lo or min_y - m_clip > ry_hi:
+            return
+        owner = t.net or "__TRK"
+        lid_t = t.layer_id
+        dx_s, dy_s = t.x2 - t.x1, t.y2 - t.y1
+        # Fast zero-duplicate capsule rasterizer (15x-25x faster than per-step circular stamping!)
+        if abs(dx_s) < 1e-3 or abs(dy_s) < 1e-3:
+            # Axis-aligned segment: direct exact rounded-rect scan, each cell visited once
+            for r_rad, is_via_map in ((r_trk, False), (r_via, True)):
+                ix0 = max(0, _to_fg(min_x - r_rad, 0.0)[0])
+                ix1 = min(max_ix, _to_fg(max_x + r_rad, 0.0)[0])
+                iy0 = max(0, _to_fg(0.0, min_y - r_rad)[1])
+                iy1 = min(max_iy, _to_fg(0.0, max_y + r_rad)[1])
+                r_sq = r_rad * r_rad
+                for ix in range(ix0, ix1 + 1):
+                    wx = rx_lo + ix * fg
+                    ddx = 0.0 if min_x <= wx <= max_x else (min_x - wx if wx < min_x else wx - max_x)
+                    ddx2 = ddx * ddx
+                    if ddx2 > r_sq:
+                        continue
+                    for iy in range(iy0, iy1 + 1):
+                        wy = ry_lo + iy * fg
+                        ddy = 0.0 if min_y <= wy <= max_y else (min_y - wy if wy < min_y else wy - max_y)
+                        if ddx2 + ddy * ddy <= r_sq:
+                            if is_via_map:
+                                via_occ.setdefault((ix, iy), set()).add(owner)
+                            else:
+                                occ_net.setdefault((lid_t, ix, iy), set()).add(owner)
+            return
+
+        # Diagonal/general segment: scan along major axis so each grid cell is visited at most once
+        inv_len2 = 1.0 / max(1e-9, dx_s * dx_s + dy_s * dy_s)
+        for r_rad, is_via_map in ((r_trk, False), (r_via, True)):
+            r_sq = r_rad * r_rad
+            if abs(dx_s) >= abs(dy_s):
+                ix0 = max(0, _to_fg(min_x - r_rad, 0.0)[0])
+                ix1 = min(max_ix, _to_fg(max_x + r_rad, 0.0)[0])
+                band_y = r_rad * math.hypot(dx_s, dy_s) / abs(dx_s) + fg
+                for ix in range(ix0, ix1 + 1):
+                    wx = rx_lo + ix * fg
+                    u = max(0.0, min(1.0, (wx - t.x1) / dx_s))
+                    cy = t.y1 + u * dy_s
+                    iy0 = max(0, _to_fg(0.0, cy - band_y)[1])
+                    iy1 = min(max_iy, _to_fg(0.0, cy + band_y)[1])
+                    for iy in range(iy0, iy1 + 1):
+                        wy = ry_lo + iy * fg
+                        proj = max(0.0, min(1.0, ((wx - t.x1) * dx_s + (wy - t.y1) * dy_s) * inv_len2))
+                        px_c = t.x1 + proj * dx_s
+                        py_c = t.y1 + proj * dy_s
+                        if (wx - px_c) ** 2 + (wy - py_c) ** 2 <= r_sq:
+                            if is_via_map:
+                                via_occ.setdefault((ix, iy), set()).add(owner)
+                            else:
+                                occ_net.setdefault((lid_t, ix, iy), set()).add(owner)
+            else:
+                iy0 = max(0, _to_fg(0.0, min_y - r_rad)[1])
+                iy1 = min(max_iy, _to_fg(0.0, max_y + r_rad)[1])
+                band_x = r_rad * math.hypot(dx_s, dy_s) / abs(dy_s) + fg
+                for iy in range(iy0, iy1 + 1):
+                    wy = ry_lo + iy * fg
+                    u = max(0.0, min(1.0, (wy - t.y1) / dy_s))
+                    cx = t.x1 + u * dx_s
+                    ix0 = max(0, _to_fg(cx - band_x, 0.0)[0])
+                    ix1 = min(max_ix, _to_fg(cx + band_x, 0.0)[0])
+                    for ix in range(ix0, ix1 + 1):
+                        wx = rx_lo + ix * fg
+                        proj = max(0.0, min(1.0, ((wx - t.x1) * dx_s + (wy - t.y1) * dy_s) * inv_len2))
+                        px_c = t.x1 + proj * dx_s
+                        py_c = t.y1 + proj * dy_s
+                        if (wx - px_c) ** 2 + (wy - py_c) ** 2 <= r_sq:
+                            if is_via_map:
+                                via_occ.setdefault((ix, iy), set()).add(owner)
+                            else:
+                                occ_net.setdefault((lid_t, ix, iy), set()).add(owner)
 
     def _paint_via(v: ViaSpec) -> None:
+        m_clip = max(v.via_d, v.hole_d) / 2.0 + via_r + clr_via_paint + MIN_HOLE_GAP_MIL + 4.0
+        if v.x + m_clip < rx_lo or v.x - m_clip > rx_hi or v.y + m_clip < ry_lo or v.y - m_clip > ry_hi:
+            return
         owner = v.net or "__VIA"
-        r_trk = v.via_d / 2.0 + half_rw_nom + clr_trk_paint
+        r_trk = v.via_d / 2.0 + half_rw_nom + clr_via_paint
         r_via = v.via_d / 2.0 + via_r + clr_via_paint
         cix, ciy = _to_fg(v.x, v.y)
         rc_t = int(math.ceil(r_trk / fg))
@@ -570,6 +646,9 @@ def _rescue_unrouted_fine_grid_once(
     for cx1, cy1, cx2, cy2 in pcb.cutouts:
         keepout_rects[1].append((cx1 - 12.0, cy1 - 12.0, cx2 + 12.0, cy2 + 12.0))
         keepout_rects[2].append((cx1 - 12.0, cy1 - 12.0, cx2 + 12.0, cy2 + 12.0))
+    for hx1, hy1, hx2, hy2 in pcb.footprint_holes:
+        keepout_rects[1].append((hx1 - 12.5, hy1 - 12.5, hx2 + 12.5, hy2 + 12.5))
+        keepout_rects[2].append((hx1 - 12.5, hy1 - 12.5, hx2 + 12.5, hy2 + 12.5))
     for reg in pcb.regions:
         if any(pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types):
             rb = reg.bbox
@@ -621,7 +700,7 @@ def _rescue_unrouted_fine_grid_once(
                         ax, ay, bx, by,
                         op.x - op.width / 2.0, op.y - op.height / 2.0,
                         op.x + op.width / 2.0, op.y + op.height / 2.0,
-                    ) < hw + clr:
+                    ) < hw + max(clr, clr_pad_via):
                         return False
                 for ot in trk_buckets.get((lid, bix, biy), ()):
                     tid = id(ot)
@@ -635,7 +714,8 @@ def _rescue_unrouted_fine_grid_once(
                     if vid in seen_v or ov.net == net:
                         continue
                     seen_v.add(vid)
-                    min_req = max(hw + ov.via_d / 2.0 + clr, (hw + ov.hole_d / 2.0 + max(7.2, clr)) if ov.hole_d > 0 else 0.0)
+                    v_clr_e = max(clr, clr_pad_via)
+                    min_req = max(hw + ov.via_d / 2.0 + v_clr_e, (hw + ov.hole_d / 2.0 + max(7.2, v_clr_e)) if ov.hole_d > 0 else 0.0)
                     if _seg_to_point_dist(ax, ay, bx, by, ov.x, ov.y) < min_req:
                         return False
         return True
@@ -655,6 +735,8 @@ def _rescue_unrouted_fine_grid_once(
         elif has_fine_pitch:
             if base_w >= 14.0:
                 rw_candidates = (min(base_w, 16.0), 12.0, 8.0, 6.0)
+            elif fabrication is not None and fabrication.min_track_mil < 6.0:
+                rw_candidates = (fabrication.min_track_mil, 6.0)
             else:
                 rw_candidates = (max(min(base_w, 8.0), 7.5), 6.0)
         else:
@@ -683,10 +765,15 @@ def _rescue_unrouted_fine_grid_once(
 
         solved_path: list[tuple[int, float, float]] | None = None
         chosen_rw = rw_candidates[0]
+        accepted_tracks: list[TrackSpec] = []
+        accepted_vias: list[ViaSpec] = []
+        last_reject_reason = "fine_grid_blocked"
 
         for rw in rw_candidates:
             if monotonic() >= deadline:
+                last_reject_reason = "fine_grid_budget_exhausted"
                 break
+            solved_path = None
             chosen_rw = rw
             extra_rad = max(0, int(math.ceil((rw / 2.0 - half_rw_nom) / fg)))
 
@@ -703,316 +790,371 @@ def _rescue_unrouted_fine_grid_once(
                             break
                     if solved_path is not None:
                         break
-            if solved_path is not None:
-                break
 
-            _erad_offs = tuple(
-                (ox, oy)
-                for ox in range(-extra_rad, extra_rad + 1)
-                for oy in range(-extra_rad, extra_rad + 1)
-                if ox or oy
-            ) if extra_rad > 0 else ()
-            _cf_cache: dict[tuple[int, int, int], bool] = {}
-            _occ_get = occ_net.get
-            _hblk = hard_blk
+            if solved_path is None:
+                _erad_offs = tuple(
+                    (ox, oy)
+                    for ox in range(-extra_rad, extra_rad + 1)
+                    for oy in range(-extra_rad, extra_rad + 1)
+                    if ox or oy
+                ) if extra_rad > 0 else ()
+                _cf_cache: dict[tuple[int, int, int], bool] = {}
+                _occ_get = occ_net.get
+                _hblk = hard_blk
 
-            def _cell_free(
-                lid_c: int,
-                ix_c: int,
-                iy_c: int,
-                _net: str = net,
-                _offs: tuple[tuple[int, int], ...] = _erad_offs,
-                _cache: dict[tuple[int, int, int], bool] = _cf_cache,
-                _occ_get: Any = _occ_get,
-                _hblk: set[tuple[int, int, int]] = _hblk,
-            ) -> bool:
-                key_c = (lid_c, ix_c, iy_c)
-                hit_c = _cache.get(key_c)
-                if hit_c is not None:
-                    return hit_c
-                if ix_c < 0 or ix_c > max_ix or iy_c < 0 or iy_c > max_iy or key_c in _hblk:
-                    _cache[key_c] = False
-                    return False
-                occ = _occ_get(key_c)
-                if occ and (len(occ) > 1 or _net not in occ):
-                    _cache[key_c] = False
-                    return False
-                if _offs:
-                    for ox, oy in _offs:
-                        nx_e, ny_e = ix_c + ox, iy_c + oy
-                        if nx_e < 0 or nx_e > max_ix or ny_e < 0 or ny_e > max_iy:
-                            _cache[key_c] = False
-                            return False
-                        ke = (lid_c, nx_e, ny_e)
-                        if ke in _hblk:
-                            _cache[key_c] = False
-                            return False
-                        occ_e = _occ_get(ke)
-                        if occ_e and (len(occ_e) > 1 or _net not in occ_e):
-                            _cache[key_c] = False
-                            return False
-                _cache[key_c] = True
-                return True
+                def _cell_free(
+                    lid_c: int,
+                    ix_c: int,
+                    iy_c: int,
+                    _net: str = net,
+                    _offs: tuple[tuple[int, int], ...] = _erad_offs,
+                    _cache: dict[tuple[int, int, int], bool] = _cf_cache,
+                    _occ_get: Any = _occ_get,
+                    _hblk: set[tuple[int, int, int]] = _hblk,
+                ) -> bool:
+                    key_c = (lid_c, ix_c, iy_c)
+                    hit_c = _cache.get(key_c)
+                    if hit_c is not None:
+                        return hit_c
+                    if ix_c < 0 or ix_c > max_ix or iy_c < 0 or iy_c > max_iy or key_c in _hblk:
+                        _cache[key_c] = False
+                        return False
+                    occ = _occ_get(key_c)
+                    if occ and (len(occ) > 1 or _net not in occ):
+                        _cache[key_c] = False
+                        return False
+                    if _offs:
+                        for ox, oy in _offs:
+                            nx_e, ny_e = ix_c + ox, iy_c + oy
+                            if nx_e < 0 or nx_e > max_ix or ny_e < 0 or ny_e > max_iy:
+                                _cache[key_c] = False
+                                return False
+                            ke = (lid_c, nx_e, ny_e)
+                            if ke in _hblk:
+                                _cache[key_c] = False
+                                return False
+                            occ_e = _occ_get(ke)
+                            if occ_e and (len(occ_e) > 1 or _net not in occ_e):
+                                _cache[key_c] = False
+                                return False
+                    _cache[key_c] = True
+                    return True
 
-            start_nodes: dict[tuple[int, int, int], list[tuple[int, float, float]]] = {}
-            goal_nodes: dict[tuple[int, int, int], list[tuple[int, float, float]]] = {}
+                start_nodes: dict[tuple[int, int, int], list[tuple[int, float, float]]] = {}
+                goal_nodes: dict[tuple[int, int, int], list[tuple[int, float, float]]] = {}
 
-            for is_start, pad_ref, lset, store in (
-                (True, pa, s_lids, start_nodes),
-                (False, pb, g_lids, goal_nodes),
-            ):
-                cix, ciy = _to_fg(pad_ref.x, pad_ref.y)
-                pad_half_max = max(pad_ref.width, pad_ref.height) / 2.0
-                # Ensure BOTH ends of elongated fine-pitch pads (e.g. 63 mil LQFP-100 outward & inward belly) are sampled!
-                min_full_rad = max(5, int(math.ceil((pad_half_max + 20.0) / fg)))
-                for lid in lset:
-                    # 1. Explicit 4-way axial escape probes from both ends of the pad (reaches belly & open corridor directly)
-                    for adx, ady in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        half_axis = (pad_ref.width if adx != 0 else pad_ref.height) / 2.0
-                        for step_out in (8.0, 16.0, 26.0, 38.0, 52.0):
-                            wx_p = pad_ref.x + adx * (half_axis + step_out)
-                            wy_p = pad_ref.y + ady * (half_axis + step_out)
-                            nix, niy = _to_fg(wx_p, wy_p)
-                            if not _cell_free(lid, nix, niy):
-                                continue
-                            wx_g, wy_g = _from_fg(nix, niy)
-                            nd = (lid, nix, niy)
-                            if nd not in store:
-                                for br_ax in _octilinear_bridge_variants((pad_ref.x, pad_ref.y), (wx_g, wy_g)):
-                                    if len(br_ax) >= 2 and all(
-                                        _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
-                                        for p1, p2 in zip(br_ax, br_ax[1:], strict=False)
-                                    ):
-                                        seq_ax = [(lid, pt[0], pt[1]) for pt in br_ax]
-                                        store[nd] = seq_ax if is_start else list(reversed(seq_ax))
-                                        break
-                                if nd in store:
-                                    break
-                    # 2. Concentric ring scan covering full pad perimeter before early break (strictly octilinear bridges)
-                    for rad in range(0, max(14, min_full_rad + 4)):
-                        if len(store) >= 8 and rad >= min_full_rad:
-                            break
-                        for ox in range(-rad, rad + 1):
-                            for oy in range(-rad, rad + 1):
-                                if max(abs(ox), abs(oy)) != rad:
-                                    continue
-                                nix, niy = cix + ox, ciy + oy
-                                nd = (lid, nix, niy)
-                                if nd in store or not _cell_free(lid, nix, niy):
+                for is_start, pad_ref, lset, store in (
+                    (True, pa, s_lids, start_nodes),
+                    (False, pb, g_lids, goal_nodes),
+                ):
+                    cix, ciy = _to_fg(pad_ref.x, pad_ref.y)
+                    pad_half_max = max(pad_ref.width, pad_ref.height) / 2.0
+                    min_full_rad = max(5, int(math.ceil((pad_half_max + 20.0) / fg)))
+                    for lid in lset:
+                        for adx, ady in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            half_axis = (pad_ref.width if adx != 0 else pad_ref.height) / 2.0
+                            stem_pt = (round(pad_ref.x + adx * (half_axis + 12.0), 2), round(pad_ref.y + ady * (half_axis + 12.0), 2))
+                            for step_out in (8.0, 16.0, 26.0, 38.0, 52.0, 70.0, 90.0):
+                                wx_p = pad_ref.x + adx * (half_axis + step_out)
+                                wy_p = pad_ref.y + ady * (half_axis + step_out)
+                                nix, niy = _to_fg(wx_p, wy_p)
+                                if not _cell_free(lid, nix, niy):
                                     continue
                                 wx_g, wy_g = _from_fg(nix, niy)
-                                for br_rg in _octilinear_bridge_variants((pad_ref.x, pad_ref.y), (wx_g, wy_g)):
-                                    if len(br_rg) >= 2 and all(
-                                        _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
-                                        for p1, p2 in zip(br_rg, br_rg[1:], strict=False)
-                                    ):
-                                        seq_rg = [(lid, pt[0], pt[1]) for pt in br_rg]
-                                        store[nd] = seq_rg if is_start else list(reversed(seq_rg))
+                                nd = (lid, nix, niy)
+                                if nd not in store:
+                                    cand_bridges = list(_octilinear_bridge_variants((pad_ref.x, pad_ref.y), (wx_g, wy_g)))
+                                    if step_out >= 14.0:
+                                        for tail_br in _octilinear_bridge_variants(stem_pt, (wx_g, wy_g)):
+                                            cand_bridges.insert(0, _merge_collinear_points([(pad_ref.x, pad_ref.y), stem_pt, *tail_br[1:]]))
+                                    for br_ax in cand_bridges:
+                                        if len(br_ax) >= 2 and all(
+                                            _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
+                                            for p1, p2 in zip(br_ax, br_ax[1:], strict=False)
+                                        ):
+                                            seq_ax = [(lid, pt[0], pt[1]) for pt in br_ax]
+                                            store[nd] = seq_ax if is_start else list(reversed(seq_ax))
+                                            break
+                                    if nd in store:
                                         break
-                                    if len(br_rg) == 1:
-                                        store[nd] = [(lid, pad_ref.x, pad_ref.y), (lid, wx_g, wy_g)] if is_start else [(lid, wx_g, wy_g), (lid, pad_ref.x, pad_ref.y)]
+                        for rad in range(0, max(14, min_full_rad + 4)):
+                            if len(store) >= 8 and rad >= min_full_rad:
+                                break
+                            for ox in range(-rad, rad + 1):
+                                for oy in range(-rad, rad + 1):
+                                    if max(abs(ox), abs(oy)) != rad:
+                                        continue
+                                    nix, niy = cix + ox, ciy + oy
+                                    nd = (lid, nix, niy)
+                                    if nd in store or not _cell_free(lid, nix, niy):
+                                        continue
+                                    wx_g, wy_g = _from_fg(nix, niy)
+                                    for br_rg in _octilinear_bridge_variants((pad_ref.x, pad_ref.y), (wx_g, wy_g)):
+                                        if len(br_rg) >= 2 and all(
+                                            _stub_clears_all(p1[0], p1[1], p2[0], p2[1], lid, rw, net, clr_stub)
+                                            for p1, p2 in zip(br_rg, br_rg[1:], strict=False)
+                                        ):
+                                            seq_rg = [(lid, pt[0], pt[1]) for pt in br_rg]
+                                            store[nd] = seq_rg if is_start else list(reversed(seq_rg))
+                                            break
+                                        if len(br_rg) == 1:
+                                            store[nd] = [(lid, pad_ref.x, pad_ref.y), (lid, wx_g, wy_g)] if is_start else [(lid, wx_g, wy_g), (lid, pad_ref.x, pad_ref.y)]
+                                            break
+                                    if len(store) >= 24:
                                         break
                                 if len(store) >= 24:
                                     break
-                            if len(store) >= 24:
-                                break
 
-            if not start_nodes or not goal_nodes:
+                if not start_nodes or not goal_nodes:
+                    continue
+
+                gx_avg = sum(nd[1] for nd in goal_nodes) / len(goal_nodes)
+                gy_avg = sum(nd[2] for nd in goal_nodes) / len(goal_nodes)
+
+                for win_pad_cells in (48, 120, max(max_ix, max_iy)):
+                    all_ix = [nd[1] for nd in start_nodes] + [nd[1] for nd in goal_nodes]
+                    all_iy = [nd[2] for nd in start_nodes] + [nd[2] for nd in goal_nodes]
+                    wx0_c = max(0, min(all_ix) - win_pad_cells)
+                    wx1_c = min(max_ix, max(all_ix) + win_pad_cells)
+                    wy0_c = max(0, min(all_iy) - win_pad_cells)
+                    wy1_c = min(max_iy, max(all_iy) + win_pad_cells)
+                    max_exp = 22_000 if win_pad_cells <= 120 else 55_000
+
+                    pq_r: list[tuple[float, float, tuple[int, int, int]]] = []
+                    g_r: dict[tuple[int, int, int], float] = {}
+                    prev_r: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+                    for sn in start_nodes:
+                        g_r[sn] = 0.0
+                        heapq.heappush(pq_r, (math.hypot(sn[1] - gx_avg, sn[2] - gy_avg), 0.0, sn))
+
+                    exp = 0
+                    found_nd: tuple[int, int, int] | None = None
+                    _pop = heapq.heappop
+                    _push = heapq.heappush
+                    _g_get = g_r.get
+                    _v_get = via_occ.get
+                    _hv_blk = hard_via_blk
+                    _inf = float("inf")
+                    while pq_r and exp < max_exp:
+                        if exp % 256 == 0 and monotonic() >= deadline:
+                            break
+                        _f, gc, cur = _pop(pq_r)
+                        if cur in goal_nodes:
+                            found_nd = cur
+                            break
+                        if gc > _g_get(cur, _inf) + 1e-5:
+                            continue
+                        exp += 1
+                        clid, cix, ciy = cur
+
+                        for dx, dy, step_c in DIRS_8:
+                            nix, niy = cix + dx, ciy + dy
+                            if nix < wx0_c or nix > wx1_c or niy < wy0_c or niy > wy1_c:
+                                continue
+                            nxt = (clid, nix, niy)
+                            if nxt not in goal_nodes:
+                                cf_hit = _cf_cache.get(nxt)
+                                if cf_hit is False:
+                                    continue
+                                if cf_hit is None and not _cell_free(clid, nix, niy):
+                                    continue
+                            if dx != 0 and dy != 0:
+                                o1 = _occ_get((clid, cix + dx, ciy))
+                                if o1 and (len(o1) > 1 or net not in o1):
+                                    continue
+                                o2 = _occ_get((clid, cix, ciy + dy))
+                                if o2 and (len(o2) > 1 or net not in o2):
+                                    continue
+                            bias = 1.06 if (clid == 1 and dx == 0) or (clid == 2 and dy == 0) else 1.0
+                            ng = gc + step_c * bias
+                            if ng < _g_get(nxt, _inf):
+                                g_r[nxt] = ng
+                                prev_r[nxt] = cur
+                                odx, ody = abs(nix - gx_avg), abs(niy - gy_avg)
+                                h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
+                                _push(pq_r, (ng + h * 1.45, ng, nxt))
+
+                        vxy = (cix, ciy)
+                        if vxy not in _hv_blk:
+                            vocc = _v_get(vxy)
+                            if not vocc or (len(vocc) == 1 and net in vocc):
+                                olid = 2 if clid == 1 else 1
+                                if allowed_lids is not None and olid not in allowed_lids:
+                                    continue
+                                vnxt = (olid, cix, ciy)
+                                ok_v = vnxt in goal_nodes
+                                if not ok_v:
+                                    cf_v = _cf_cache.get(vnxt)
+                                    ok_v = cf_v if cf_v is not None else _cell_free(olid, cix, ciy)
+                                if ok_v:
+                                    ng_v = gc + 7.5
+                                    if ng_v < _g_get(vnxt, _inf):
+                                        g_r[vnxt] = ng_v
+                                        prev_r[vnxt] = cur
+                                        odx, ody = abs(cix - gx_avg), abs(ciy - gy_avg)
+                                        h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
+                                        _push(pq_r, (ng_v + h * 1.45, ng_v, vnxt))
+
+                    if found_nd is not None:
+                        chain_nd: list[tuple[int, int, int]] = []
+                        c_walk = found_nd
+                        while True:
+                            chain_nd.append(c_walk)
+                            if c_walk not in prev_r:
+                                break
+                            c_walk = prev_r[c_walk]
+                        chain_nd.reverse()
+                        pts_full: list[tuple[int, float, float]] = list(start_nodes[chain_nd[0]][:-1])
+                        for nd_i in chain_nd:
+                            wx_i, wy_i = _from_fg(nd_i[1], nd_i[2])
+                            pts_full.append((nd_i[0], wx_i, wy_i))
+                        pts_full.extend(goal_nodes[found_nd][1:])
+                        solved_path = pts_full
+                        break
+
+            if solved_path is None:
+                if monotonic() >= deadline:
+                    last_reject_reason = "fine_grid_budget_exhausted"
                 continue
 
-            gx_avg = sum(nd[1] for nd in goal_nodes) / len(goal_nodes)
-            gy_avg = sum(nd[2] for nd in goal_nodes) / len(goal_nodes)
+            runs_r: list[tuple[int, list[tuple[float, float]]]] = []
+            cand_vias: list[ViaSpec] = []
+            cand_tracks: list[TrackSpec] = []
+            for lid_r, x_r, y_r in solved_path:
+                if not runs_r or runs_r[-1][0] != lid_r:
+                    if runs_r:
+                        cand_vias.append(ViaSpec(net=net, x=round(x_r, 3), y=round(y_r, 3), via_d=via_diameter, hole_d=via_hole))
+                    runs_r.append((lid_r, [(x_r, y_r)]))
+                else:
+                    runs_r[-1][1].append((x_r, y_r))
 
-            for win_pad_cells in (48, 120, max(max_ix, max_iy)):
-                all_ix = [nd[1] for nd in start_nodes] + [nd[1] for nd in goal_nodes]
-                all_iy = [nd[2] for nd in start_nodes] + [nd[2] for nd in goal_nodes]
-                wx0_c = max(0, min(all_ix) - win_pad_cells)
-                wx1_c = min(max_ix, max(all_ix) + win_pad_cells)
-                wy0_c = max(0, min(all_iy) - win_pad_cells)
-                wy1_c = min(max_iy, max(all_iy) + win_pad_cells)
-                max_exp = 22_000 if win_pad_cells <= 120 else 55_000
-
-                pq_r: list[tuple[float, float, tuple[int, int, int]]] = []
-                g_r: dict[tuple[int, int, int], float] = {}
-                prev_r: dict[tuple[int, int, int], tuple[int, int, int]] = {}
-                for sn in start_nodes:
-                    g_r[sn] = 0.0
-                    heapq.heappush(pq_r, (math.hypot(sn[1] - gx_avg, sn[2] - gy_avg), 0.0, sn))
-
-                exp = 0
-                found_nd: tuple[int, int, int] | None = None
-                _pop = heapq.heappop
-                _push = heapq.heappush
-                _g_get = g_r.get
-                _v_get = via_occ.get
-                _hv_blk = hard_via_blk
-                _inf = float("inf")
-                while pq_r and exp < max_exp:
-                    if exp % 256 == 0 and monotonic() >= deadline:
-                        break
-                    _f, gc, cur = _pop(pq_r)
-                    if cur in goal_nodes:
-                        found_nd = cur
-                        break
-                    if gc > _g_get(cur, _inf) + 1e-5:
-                        continue
-                    exp += 1
-                    clid, cix, ciy = cur
-
-                    for dx, dy, step_c in DIRS_8:
-                        nix, niy = cix + dx, ciy + dy
-                        if nix < wx0_c or nix > wx1_c or niy < wy0_c or niy > wy1_c:
+            all_clear = True
+            for lid_r, r_pts in runs_r:
+                merged_r = list(_merge_collinear_points(r_pts))
+                # Sub-grid corridor centering: if a quantized interior H/V segment misses exact DRC clearance
+                # by <= 2.5 mil inside a tight channel (e.g. 5.0/4.6 mil), shift its perpendicular coordinate cleanly!
+                if len(merged_r) >= 4:
+                    for si_c in range(1, len(merged_r) - 2):
+                        ax_c, ay_c = merged_r[si_c]
+                        bx_c, by_c = merged_r[si_c + 1]
+                        if _stub_clears_all(ax_c, ay_c, bx_c, by_c, lid_r, chosen_rw, net, clr_final):
                             continue
-                        nxt = (clid, nix, niy)
-                        if nxt not in goal_nodes:
-                            cf_hit = _cf_cache.get(nxt)
-                            if cf_hit is False:
-                                continue
-                            if cf_hit is None and not _cell_free(clid, nix, niy):
-                                continue
-                        if dx != 0 and dy != 0:
-                            o1 = _occ_get((clid, cix + dx, ciy))
-                            if o1 and (len(o1) > 1 or net not in o1):
-                                continue
-                            o2 = _occ_get((clid, cix, ciy + dy))
-                            if o2 and (len(o2) > 1 or net not in o2):
-                                continue
-                        bias = 1.06 if (clid == 1 and dx == 0) or (clid == 2 and dy == 0) else 1.0
-                        ng = gc + step_c * bias
-                        if ng < _g_get(nxt, _inf):
-                            g_r[nxt] = ng
-                            prev_r[nxt] = cur
-                            odx, ody = abs(nix - gx_avg), abs(niy - gy_avg)
-                            h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
-                            _push(pq_r, (ng + h * 1.45, ng, nxt))
-
-                    vxy = (cix, ciy)
-                    if vxy not in _hv_blk:
-                        vocc = _v_get(vxy)
-                        if not vocc or (len(vocc) == 1 and net in vocc):
-                            olid = 2 if clid == 1 else 1
-                            if allowed_lids is not None and olid not in allowed_lids:
-                                continue
-                            vnxt = (olid, cix, ciy)
-                            ok_v = vnxt in goal_nodes
-                            if not ok_v:
-                                cf_v = _cf_cache.get(vnxt)
-                                ok_v = cf_v if cf_v is not None else _cell_free(olid, cix, ciy)
-                            if ok_v:
-                                ng_v = gc + 7.5
-                                if ng_v < _g_get(vnxt, _inf):
-                                    g_r[vnxt] = ng_v
-                                    prev_r[vnxt] = cur
-                                    odx, ody = abs(cix - gx_avg), abs(ciy - gy_avg)
-                                    h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
-                                    _push(pq_r, (ng_v + h * 1.45, ng_v, vnxt))
-
-                if found_nd is not None:
-                    chain_nd: list[tuple[int, int, int]] = []
-                    c_walk = found_nd
-                    while True:
-                        chain_nd.append(c_walk)
-                        if c_walk not in prev_r:
-                            break
-                        c_walk = prev_r[c_walk]
-                    chain_nd.reverse()
-                    pts_full: list[tuple[int, float, float]] = list(start_nodes[chain_nd[0]][:-1])
-                    for nd_i in chain_nd:
-                        wx_i, wy_i = _from_fg(nd_i[1], nd_i[2])
-                        pts_full.append((nd_i[0], wx_i, wy_i))
-                    pts_full.extend(goal_nodes[found_nd][1:])
-                    solved_path = pts_full
-                    break
-            if solved_path is not None:
-                break
-
-        if solved_path is None:
-            still_unrouted.append({"net": net, "reason": ("fine_grid_budget_exhausted" if monotonic() >= deadline else "fine_grid_blocked"), "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
-            continue
-
-        runs_r: list[tuple[int, list[tuple[float, float]]]] = []
-        cand_vias: list[ViaSpec] = []
-        cand_tracks: list[TrackSpec] = []
-        for lid_r, x_r, y_r in solved_path:
-            if not runs_r or runs_r[-1][0] != lid_r:
-                if runs_r:
-                    cand_vias.append(ViaSpec(net=net, x=round(x_r, 3), y=round(y_r, 3), via_d=via_diameter, hole_d=via_hole))
-                runs_r.append((lid_r, [(x_r, y_r)]))
-            else:
-                runs_r[-1][1].append((x_r, y_r))
-
-        all_clear = True
-        for lid_r, r_pts in runs_r:
-            merged_r = _merge_collinear_points(r_pts)
-            for (ax, ay), (bx, by) in zip(merged_r, merged_r[1:], strict=False):
-                if math.hypot(bx - ax, by - ay) < 0.05:
-                    continue
-                if not _stub_clears_all(ax, ay, bx, by, lid_r, chosen_rw, net, clr_final):
-                    all_clear = False
-                    break
-                cand_tracks.append(TrackSpec(net=net, layer_id=lid_r, x1=round(ax, 3), y1=round(ay, 3), x2=round(bx, 3), y2=round(by, 3), width=chosen_rw))
-            if not all_clear:
-                break
-
-        if all_clear:
-            for v_idx, nv in enumerate(cand_vias):
-                vr = nv.via_d / 2.0
-                hr = nv.hole_d / 2.0
-                for prev_v in cand_vias[:v_idx]:
-                    if math.hypot(nv.x - prev_v.x, nv.y - prev_v.y) < hr + prev_v.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                        is_h = abs(ay_c - by_c) < 1e-3
+                        is_v = abs(ax_c - bx_c) < 1e-3
+                        if not (is_h or is_v):
+                            continue
+                        p_prev = merged_r[si_c - 1]
+                        p_next = merged_r[si_c + 2]
+                        for sh in (0.6, -0.6, 1.2, -1.2, 1.8, -1.8, 2.4, -2.4):
+                            if is_h:
+                                na = (ax_c, round(ay_c + sh, 3))
+                                nb = (bx_c, round(by_c + sh, 3))
+                            else:
+                                na = (round(ax_c + sh, 3), ay_c)
+                                nb = (round(bx_c + sh, 3), by_c)
+                            if (
+                                _stub_clears_all(na[0], na[1], nb[0], nb[1], lid_r, chosen_rw, net, clr_final)
+                                and _stub_clears_all(p_prev[0], p_prev[1], na[0], na[1], lid_r, chosen_rw, net, clr_final)
+                                and _stub_clears_all(nb[0], nb[1], p_next[0], p_next[1], lid_r, chosen_rw, net, clr_final)
+                            ):
+                                merged_r[si_c] = na
+                                merged_r[si_c + 1] = nb
+                                break
+                for (ax, ay), (bx, by) in zip(merged_r, merged_r[1:], strict=False):
+                    if math.hypot(bx - ax, by - ay) < 0.05:
+                        continue
+                    if not _stub_clears_all(ax, ay, bx, by, lid_r, chosen_rw, net, clr_final):
                         all_clear = False
                         break
+                    cand_tracks.append(TrackSpec(net=net, layer_id=lid_r, x1=round(ax, 3), y1=round(ay, 3), x2=round(bx, 3), y2=round(by, 3), width=chosen_rw))
                 if not all_clear:
                     break
-                m_v = max(vr + clr_final, hr + 25.0 + MIN_HOLE_GAP_MIL) + 5.0
-                for bix in _br_s(nv.x - m_v, nv.x + m_v):
-                    for biy in _br_s(nv.y - m_v, nv.y + m_v):
-                        for op in pad_buckets.get((bix, biy), ()):
-                            if op.hole_d > 0 and math.hypot(nv.x - op.x, nv.y - op.y) < hr + op.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
-                                all_clear = False
-                                break
-                            if op.net != net and _point_to_rect_dist(
-                                nv.x, nv.y,
-                                op.x - op.width / 2.0, op.y - op.height / 2.0,
-                                op.x + op.width / 2.0, op.y + op.height / 2.0,
-                            ) < vr + clr_final:
-                                all_clear = False
-                                break
+
+            if all_clear:
+                net_u_v = (net or "").upper()
+                is_4l_v = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
+                for v_idx, nv in enumerate(cand_vias):
+                    vr = nv.via_d / 2.0
+                    hr = nv.hole_d / 2.0
+                    for hx1, hy1, hx2, hy2 in (*pcb.cutouts, *pcb.footprint_holes):
+                        if _point_to_rect_dist(nv.x, nv.y, hx1, hy1, hx2, hy2) < vr + 12.5:
+                            all_clear = False
+                            break
+                    if not all_clear:
+                        break
+                    if is_4l_v:
+                        for reg in pcb.regions:
+                            pt_u = {pt.upper() for pt in reg.prohibit_types}
+                            if (pt_u & {"COPPER", "PLANE", "POUR", "ALL"}) and (
+                                (net_u_v in GND_PLANE_SET and reg.layer_id == 15)
+                                or (net_u_v not in GND_PLANE_SET and reg.layer_id == 16 and net_u_v in {"VDD_3V3", "VCC_3V3", "3V3", "+3V3", "3.3V", "VDD_5V", "VCC_5V"})
+                            ):
+                                if _point_to_rect_dist(nv.x, nv.y, *reg.bbox) < vr + 12.0:
+                                    all_clear = False
+                                    break
                         if not all_clear:
                             break
-                        for lid_v in (1, 2):
-                            for ot in trk_buckets.get((lid_v, bix, biy), ()):
-                                if ot.net != net and _seg_to_point_dist(ot.x1, ot.y1, ot.x2, ot.y2, nv.x, nv.y) < vr + ot.width / 2.0 + clr_final:
+                    for prev_v in cand_vias[:v_idx]:
+                        if math.hypot(nv.x - prev_v.x, nv.y - prev_v.y) < hr + prev_v.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                            all_clear = False
+                            break
+                    if not all_clear:
+                        break
+                    m_v = max(vr + clr_pad_via, hr + 25.0 + MIN_HOLE_GAP_MIL) + 5.0
+                    for bix in _br_s(nv.x - m_v, nv.x + m_v):
+                        for biy in _br_s(nv.y - m_v, nv.y + m_v):
+                            for op in pad_buckets.get((bix, biy), ()):
+                                if op.hole_d > 0 and math.hypot(nv.x - op.x, nv.y - op.y) < hr + op.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                                    all_clear = False
+                                    break
+                                if op.net != net and _point_to_rect_dist(
+                                    nv.x, nv.y,
+                                    op.x - op.width / 2.0, op.y - op.height / 2.0,
+                                    op.x + op.width / 2.0, op.y + op.height / 2.0,
+                                ) < vr + clr_pad_via:
+                                    all_clear = False
+                                    break
+                            if not all_clear:
+                                break
+                            for lid_v in (1, 2):
+                                for ot in trk_buckets.get((lid_v, bix, biy), ()):
+                                    if ot.net != net and _seg_to_point_dist(ot.x1, ot.y1, ot.x2, ot.y2, nv.x, nv.y) < vr + ot.width / 2.0 + clr_pad_via:
+                                        all_clear = False
+                                        break
+                                if not all_clear:
+                                    break
+                            if not all_clear:
+                                break
+                            for ov in via_buckets.get((bix, biy), ()):
+                                dist_v = math.hypot(nv.x - ov.x, nv.y - ov.y)
+                                if dist_v < hr + ov.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
+                                    all_clear = False
+                                    break
+                                if ov.net != net and dist_v < vr + ov.via_d / 2.0 + clr_pad_via:
                                     all_clear = False
                                     break
                             if not all_clear:
                                 break
                         if not all_clear:
                             break
-                        for ov in via_buckets.get((bix, biy), ()):
-                            dist_v = math.hypot(nv.x - ov.x, nv.y - ov.y)
-                            if dist_v < hr + ov.hole_d / 2.0 + MIN_HOLE_GAP_MIL:
-                                all_clear = False
-                                break
-                            if ov.net != net and dist_v < vr + ov.via_d / 2.0 + clr_final:
-                                all_clear = False
-                                break
-                        if not all_clear:
-                            break
                     if not all_clear:
                         break
-                if not all_clear:
-                    break
 
-        if not all_clear:
-            still_unrouted.append({"net": net, "reason": "fine_grid_clearance_rejected", "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
+            if all_clear:
+                accepted_tracks = cand_tracks
+                accepted_vias = cand_vias
+                break
+            last_reject_reason = "fine_grid_clearance_rejected"
+
+        if not accepted_tracks and not accepted_vias:
+            still_unrouted.append({"net": net, "reason": last_reject_reason, "from": [round(pa.x, 1), round(pa.y, 1)], "to": [round(pb.x, 1), round(pb.y, 1)]})
             continue
 
-        for nv in cand_vias:
+        for nv in accepted_vias:
             new_vias.append(nv)
             _paint_via(nv)
             _idx_via_s(nv)
-        for nt in cand_tracks:
+        for nt in accepted_tracks:
             new_tracks.append(nt)
             _paint_track(nt)
             _idx_trk_s(nt)
@@ -1028,6 +1170,8 @@ def tune_diff_pair_lengths(
     max_skew_mil: float = 20.0,
     extra_tracks: list[TrackSpec] | None = None,
     all_vias: list[ViaSpec] | None = None,
+    clearance_mil: float = 9.0,
+    keepout_rects: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[list[TrackSpec], list[dict[str, Any]]]:
     """Insert clean `135°` octilinear trapezoid trombone meanders on shorter differential-pair nets."""
     by_net: dict[str, list[int]] = {}
@@ -1038,6 +1182,10 @@ def tune_diff_pair_lengths(
     seen_pairs: set[tuple[str, str]] = set()
     tuned_info: list[dict[str, Any]] = []
     bx1, by1, bx2, by2 = board_bbox
+    trk_clr_req = max(6.2, clearance_mil)
+    pad_clr_req = max(6.5, clearance_mil + 0.5)
+    via_clr_req = max(6.5, clearance_mil + 0.3)
+    ko_list = list(keepout_rects or ())
 
     for net in sorted(by_net):
         for s_pos, s_neg in DIFF_SUFFIX_PAIRS:
@@ -1054,104 +1202,139 @@ def tune_diff_pair_lengths(
                 len_a = sum(math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1) for i in by_net[net])
                 len_b = sum(math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1) for i in by_net[mate])
                 skew = abs(len_a - len_b)
-                if skew <= max_skew_mil:
+                pair_tol = 5.0 if re.search(r"(CSI|MIPI)", net, re.IGNORECASE) else max_skew_mil
+                if skew <= pair_tol:
                     break
 
                 short_net = net if len_a < len_b else mate
-                delta_needed = skew
-                # Find longest axis-aligned segment on `short_net` to host a 135-deg trapezoid bump
-                cand_idxs = sorted(
-                    by_net[short_net],
-                    key=lambda i: -math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1),
-                )
-                for seg_i in cand_idxs:
-                    seg = tracks[seg_i]
-                    dx, dy = seg.x2 - seg.x1, seg.y2 - seg.y1
-                    slen = math.hypot(dx, dy)
-                    if slen < 90.0 or (abs(dx) > 1e-2 and abs(dy) > 1e-2):
-                        continue
-                    # A 45-deg trapezoid of height `h` adds `2 * h * (sqrt(2) - 1) ≈ 0.8284 * h` length!
-                    h_bump = min(65.0, max(15.0, delta_needed / (2.0 * (math.sqrt(2.0) - 1.0))))
-                    flat_top = min(slen * 0.4, max(20.0, slen - 2.0 * h_bump - 30.0))
-                    if 2.0 * h_bump + flat_top >= slen - 20.0:
-                        continue
-                    ux, uy = dx / slen, dy / slen
-                    nx_v, ny_v = -uy, ux
-
-                    for side in (1.0, -1.0):
-                        lead = (slen - (2.0 * h_bump + flat_top)) / 2.0
-                        p0 = (seg.x1, seg.y1)
-                        p1 = (seg.x1 + ux * lead, seg.y1 + uy * lead)
-                        p2 = (p1[0] + ux * h_bump + nx_v * side * h_bump, p1[1] + uy * h_bump + ny_v * side * h_bump)
-                        p3 = (p2[0] + ux * flat_top, p2[1] + uy * flat_top)
-                        p4 = (p1[0] + ux * (2.0 * h_bump + flat_top), p1[1] + uy * (2.0 * h_bump + flat_top))
-                        p5 = (seg.x2, seg.y2)
-                        meander_pts = [p0, p1, p2, p3, p4, p5]
-
-                        # Check board bounds and pad/foreign-track clearance (`>= 12 mil`)
-                        if any(px < bx1 + 30 or px > bx2 - 30 or py < by1 + 30 or py > by2 - 30 for px, py in meander_pts[1:-1]):
+                orig_skew = skew
+                total_added = 0.0
+                # Multi-position iterative 135-deg trombone tuning (handles 100+ mil MIPI/CSI skew cleanly!)
+                for _bump_iter in range(28):
+                    len_a = sum(math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1) for i in by_net[net])
+                    len_b = sum(math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1) for i in by_net[mate])
+                    cur_skew = abs(len_a - len_b)
+                    if cur_skew <= pair_tol:
+                        break
+                    short_net = net if len_a < len_b else mate
+                    delta_needed = cur_skew
+                    cand_idxs = sorted(
+                        (i for i in by_net[short_net] if not tracks[i].locked),
+                        key=lambda i: -math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1),
+                    )
+                    inserted = False
+                    for seg_i in cand_idxs:
+                        seg = tracks[seg_i]
+                        dx, dy = seg.x2 - seg.x1, seg.y2 - seg.y1
+                        slen = math.hypot(dx, dy)
+                        if slen < 26.0 or (abs(dx) > 1e-2 and abs(dy) > 1e-2):
                             continue
-                        legal = True
-                        for (mx1, my1), (mx2, my2) in zip(meander_pts[1:-1], meander_pts[2:-1], strict=False):
-                            for pad in all_pads:
-                                if pad.net != short_net and pad.layer_id in {seg.layer_id, 12}:
-                                    if _seg_to_rect_dist(
-                                        mx1, my1, mx2, my2,
-                                        pad.x - pad.width / 2.0, pad.y - pad.height / 2.0,
-                                        pad.x + pad.width / 2.0, pad.y + pad.height / 2.0,
-                                    ) < seg.width / 2.0 + 10.0:
-                                        legal = False
-                                        break
-                            if not legal:
-                                break
-                            for o_idx, ot in enumerate(tracks):
-                                if o_idx == seg_i or ot.layer_id != seg.layer_id or ot.net == short_net:
-                                    continue
-                                if _seg_to_seg_dist(mx1, my1, mx2, my2, ot.x1, ot.y1, ot.x2, ot.y2) < (seg.width + ot.width) / 2.0 + 9.0:
-                                    legal = False
-                                    break
-                            if not legal:
-                                break
-                            for ot in extra_tracks or ():
-                                if ot.layer_id != seg.layer_id or ot.net == short_net:
-                                    continue
-                                if _seg_to_seg_dist(mx1, my1, mx2, my2, ot.x1, ot.y1, ot.x2, ot.y2) < (seg.width + ot.width) / 2.0 + 9.0:
-                                    legal = False
-                                    break
-                            if not legal:
-                                break
-                            for ov in all_vias or ():
-                                if ov.net == short_net:
-                                    continue
-                                if _seg_to_point_dist(mx1, my1, mx2, my2, ov.x, ov.y) < seg.width / 2.0 + ov.via_d / 2.0 + 9.0:
-                                    legal = False
-                                    break
-                            if not legal:
-                                break
+                        # A 45-deg trapezoid of height `h` adds `2 * h * (sqrt(2) - 1) ≈ 0.8284 * h` length!
+                        h_target = min(65.0, max(5.5, delta_needed / (2.0 * (math.sqrt(2.0) - 1.0))))
+                        h_cands = [h_target]
+                        for h_alt in (h_target * 0.65, 36.0, 24.0, 16.0, 11.0, 8.0, 5.5):
+                            if h_alt < h_target - 1.5 and h_alt >= 5.5:
+                                h_cands.append(round(h_alt, 2))
+                        ux, uy = dx / slen, dy / slen
+                        nx_v, ny_v = -uy, ux
 
-                        if legal:
-                            new_segs = [
-                                TrackSpec(short_net, seg.layer_id, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg.width)
-                                for a, b in zip(meander_pts, meander_pts[1:], strict=False)
-                            ]
-                            tracks = tracks[:seg_i] + new_segs + tracks[seg_i + 1 :]
-                            added_len = round(2.0 * h_bump * (math.sqrt(2.0) - 1.0), 1)
-                            tuned_info.append(
-                                {
-                                    "pair": f"{pkey[0]}/{pkey[1]}",
-                                    "tuned_net": short_net,
-                                    "old_skew_mil": round(skew, 1),
-                                    "added_trombone_mil": added_len,
-                                    "new_skew_mil": round(abs(skew - added_len), 1),
-                                }
-                            )
-                            # Rebuild index after list splice
-                            by_net.clear()
-                            for k_i, tr_k in enumerate(tracks):
-                                if tr_k.net:
-                                    by_net.setdefault(tr_k.net, []).append(k_i)
+                        for h_bump in h_cands:
+                            flat_top = min(24.0, max(5.0, slen - 2.0 * h_bump - 12.0))
+                            span = 2.0 * h_bump + flat_top
+                            if span >= slen - 8.0:
+                                continue
+                            slack = slen - span - 8.0
+                            fracs = (0.5, 0.25, 0.75, 0.14, 0.86, 0.38, 0.62) if slack >= 16.0 else (0.5,)
+                            for frac in fracs:
+                                lead = 4.0 + slack * frac
+                                for side in (1.0, -1.0):
+                                    p0 = (seg.x1, seg.y1)
+                                    p1 = (seg.x1 + ux * lead, seg.y1 + uy * lead)
+                                    p2 = (p1[0] + ux * h_bump + nx_v * side * h_bump, p1[1] + uy * h_bump + ny_v * side * h_bump)
+                                    p3 = (p2[0] + ux * flat_top, p2[1] + uy * flat_top)
+                                    p4 = (p1[0] + ux * span, p1[1] + uy * span)
+                                    p5 = (seg.x2, seg.y2)
+                                    meander_pts = [p0, p1, p2, p3, p4, p5]
+
+                                    if any(px < bx1 + 25 or px > bx2 - 25 or py < by1 + 25 or py > by2 - 25 for px, py in meander_pts[1:-1]):
+                                        continue
+                                    legal = True
+                                    for (mx1, my1), (mx2, my2) in zip(meander_pts[1:-1], meander_pts[2:-1], strict=False):
+                                        for kx1, ky1, kx2, ky2 in ko_list:
+                                            if _seg_to_rect_dist(mx1, my1, mx2, my2, kx1, ky1, kx2, ky2) < seg.width / 2.0:
+                                                legal = False
+                                                break
+                                        if not legal:
+                                            break
+                                        for pad in all_pads:
+                                            if pad.net != short_net and pad.layer_id in {seg.layer_id, 12}:
+                                                if _seg_to_rect_dist(
+                                                    mx1, my1, mx2, my2,
+                                                    pad.x - pad.width / 2.0, pad.y - pad.height / 2.0,
+                                                    pad.x + pad.width / 2.0, pad.y + pad.height / 2.0,
+                                                ) < seg.width / 2.0 + pad_clr_req:
+                                                    legal = False
+                                                    break
+                                        if not legal:
+                                            break
+                                        for o_idx, ot in enumerate(tracks):
+                                            if o_idx == seg_i or ot.layer_id != seg.layer_id or ot.net == short_net:
+                                                continue
+                                            if _seg_to_seg_dist(mx1, my1, mx2, my2, ot.x1, ot.y1, ot.x2, ot.y2) < (seg.width + ot.width) / 2.0 + trk_clr_req:
+                                                legal = False
+                                                break
+                                        if not legal:
+                                            break
+                                        for ot in extra_tracks or ():
+                                            if ot.layer_id != seg.layer_id or ot.net == short_net:
+                                                continue
+                                            if _seg_to_seg_dist(mx1, my1, mx2, my2, ot.x1, ot.y1, ot.x2, ot.y2) < (seg.width + ot.width) / 2.0 + trk_clr_req:
+                                                legal = False
+                                                break
+                                        if not legal:
+                                            break
+                                        for ov in all_vias or ():
+                                            if ov.net == short_net:
+                                                continue
+                                            if _seg_to_point_dist(mx1, my1, mx2, my2, ov.x, ov.y) < seg.width / 2.0 + ov.via_d / 2.0 + via_clr_req:
+                                                legal = False
+                                                break
+                                        if not legal:
+                                            break
+
+                                    if legal:
+                                        new_segs = [
+                                            TrackSpec(short_net, seg.layer_id, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg.width)
+                                            for a, b in zip(meander_pts, meander_pts[1:], strict=False)
+                                        ]
+                                        tracks = tracks[:seg_i] + new_segs + tracks[seg_i + 1 :]
+                                        total_added += 2.0 * h_bump * (math.sqrt(2.0) - 1.0)
+                                        by_net.clear()
+                                        for k_i, tr_k in enumerate(tracks):
+                                            if tr_k.net:
+                                                by_net.setdefault(tr_k.net, []).append(k_i)
+                                        inserted = True
+                                        break
+                                if inserted:
+                                    break
+                            if inserted:
+                                break
+                        if inserted:
                             break
-                    break
+                    if not inserted:
+                        break
+                if total_added > 0.0:
+                    len_a = sum(math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1) for i in by_net[net])
+                    len_b = sum(math.hypot(tracks[i].x2 - tracks[i].x1, tracks[i].y2 - tracks[i].y1) for i in by_net[mate])
+                    tuned_info.append(
+                        {
+                            "pair": f"{pkey[0]}/{pkey[1]}",
+                            "tuned_net": short_net,
+                            "old_skew_mil": round(orig_skew, 1),
+                            "added_trombone_mil": round(total_added, 1),
+                            "new_skew_mil": round(abs(len_a - len_b), 1),
+                        }
+                    )
                 break
 
     return (tracks, tuned_info)
@@ -1185,9 +1368,11 @@ def route_pcb_builtin(
     priority_nets = {rule.name for rule in board_plan.nets if rule.priority} if board_plan else set()
 
     def width_for(net: str) -> float:
+        if fabrication is not None and net in plan_widths:
+            return max(fabrication.min_track_mil, plan_widths[net])
         width = _net_width_for_profile(net, profile)
         if fabrication is not None:
-            return max(width, fabrication.min_track_mil, plan_widths.get(net, 0.0))
+            return max(width, fabrication.min_track_mil)
         return width
 
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -1383,15 +1568,17 @@ def route_pcb_builtin(
                 for hc_v in _halo_cells((li_v, gx_v, gy_v), pv.via_d):
                     node_usage.setdefault(hc_v, set()).add(pnet_v)
 
-    # Wave 0: Pre-route valid ST AN2867 Inline Back-to-Back Pi-Sandwich crystal nets (`10 mil`, `45°`, `0.0 mil` stub!)
+    # Wave 0: Pre-route valid ST AN2867 Inline Back-to-Back Pi-Sandwich crystal nets (pitch-safe, `45°`, `0.0 mil` stub,
+    # series-part aware, `0` vias!) — ALWAYS active even when `board_plan` is supplied (Astra A9-01 parity!).
     pre_routed_xtal_tracks: list[TrackSpec] = []
     pre_routed_xtal_nets: set[str] = set()
     pre_routed_conn_count = 0
-    cand_xtal_tracks = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0) if board_plan is None else []
+    xtal_clr_req = max(6.0, clearance) if fabrication is not None else 6.0
+    cand_xtal_tracks = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0, min_clearance_mil=xtal_clr_req)
     by_xnet: dict[str, list[TrackSpec]] = {}
     for ts in cand_xtal_tracks:
         by_xnet.setdefault(ts.net, []).append(ts)
-    for cl in (discover_crystal_clusters(pcb) if board_plan is None else []):
+    for cl in discover_crystal_clusters(pcb):
         if cl["kind"] != "passive_pi_sandwich":
             continue
         pic = cl.get("parent_ic")
@@ -1408,10 +1595,23 @@ def route_pcb_builtin(
                     caps_inline = False
         if not caps_inline:
             continue
-        for xnet in (cl["net_a"], cl["net_b"]):
+        cluster_nets: list[str] = []
+        for xn_k in (cl.get("ic_net_a"), cl.get("net_a"), cl.get("ic_net_b"), cl.get("net_b")):
+            if xn_k and str(xn_k) not in cluster_nets:
+                cluster_nets.append(str(xn_k))
+        for xnet in cluster_nets:
             segs = by_xnet.get(xnet, [])
             if not segs:
                 continue
+            allowed_xl = plan_layers.get(xnet, {0, 1})
+            if any((1 if sg.layer_id == 2 else 0) not in allowed_xl for sg in segs):
+                continue
+            if fabrication is not None:
+                min_xw = max(fabrication.min_track_mil, plan_widths.get(xnet, 0.0))
+                if any(sg.width + 0.001 < min_xw for sg in segs):
+                    continue
+            pad_clr_x = max(5.99, clearance) if fabrication is not None else 3.8
+            trk_clr_x = max(3.8, clearance) if fabrication is not None else 3.8
             # Check grid cells AND exact physical clearance against foreign pads, pre-fanout tracks & pre-fanout vias
             cells_for_net: list[tuple[int, int, int]] = []
             foreign_hit = False
@@ -1425,21 +1625,21 @@ def route_pcb_builtin(
                         sg.x1, sg.y1, sg.x2, sg.y2,
                         op_x.x - op_x.width / 2.0, op_x.y - op_x.height / 2.0,
                         op_x.x + op_x.width / 2.0, op_x.y + op_x.height / 2.0,
-                    ) < hw_s + 3.8:
+                    ) < hw_s + pad_clr_x:
                         foreign_hit = True
                         break
                 if foreign_hit:
                     break
                 for pt_x in pre_tracks or ():
                     if pt_x.layer_id == sg.layer_id and pt_x.net != xnet:
-                        if _seg_to_seg_dist(sg.x1, sg.y1, sg.x2, sg.y2, pt_x.x1, pt_x.y1, pt_x.x2, pt_x.y2) < hw_s + pt_x.width / 2.0 + 3.8:
+                        if _seg_to_seg_dist(sg.x1, sg.y1, sg.x2, sg.y2, pt_x.x1, pt_x.y1, pt_x.x2, pt_x.y2) < hw_s + pt_x.width / 2.0 + trk_clr_x:
                             foreign_hit = True
                             break
                 if foreign_hit:
                     break
                 for pv_x in pre_vias or ():
                     if pv_x.net != xnet:
-                        if _seg_to_point_dist(sg.x1, sg.y1, sg.x2, sg.y2, pv_x.x, pv_x.y) < hw_s + pv_x.via_d / 2.0 + 3.8:
+                        if _seg_to_point_dist(sg.x1, sg.y1, sg.x2, sg.y2, pv_x.x, pv_x.y) < hw_s + pv_x.via_d / 2.0 + trk_clr_x:
                             foreign_hit = True
                             break
                 if foreign_hit:
@@ -1590,6 +1790,55 @@ def route_pcb_builtin(
                             escape_tracks_by_layer[lid_s].append((pp.net, esc_w, esc_pts))
                             break
 
+    # Precompute O(1) static drill clearance mask when fabrication rules are active (avoids O(N_drills) per A* pop!)
+    static_drill_blocked: set[tuple[int, int]] = set()
+    routed_drill_owners: dict[tuple[int, int], dict[str, int]] = {}
+    if fabrication is not None:
+        min_gap_st = fabrication.min_hole_gap_mil
+        for p_st in all_pads:
+            if p_st.hole_d > 0:
+                r_st = (p_st.hole_d + via_hole) / 2.0 + min_gap_st
+                ix0_s, iy0_s = to_grid(p_st.x - r_st, p_st.y - r_st)
+                ix1_s, iy1_s = to_grid(p_st.x + r_st, p_st.y + r_st)
+                for ix_s in range(ix0_s, ix1_s + 1):
+                    for iy_s in range(iy0_s, iy1_s + 1):
+                        wx_s, wy_s = to_world(ix_s, iy_s)
+                        if math.hypot(wx_s - p_st.x, wy_s - p_st.y) + 0.001 < r_st:
+                            static_drill_blocked.add((ix_s, iy_s))
+        for pv_st in obstacle_vias:
+            if pv_st.hole_d > 0:
+                r_st = (pv_st.hole_d + via_hole) / 2.0 + min_gap_st
+                ix0_s, iy0_s = to_grid(pv_st.x - r_st, pv_st.y - r_st)
+                ix1_s, iy1_s = to_grid(pv_st.x + r_st, pv_st.y + r_st)
+                for ix_s in range(ix0_s, ix1_s + 1):
+                    for iy_s in range(iy0_s, iy1_s + 1):
+                        wx_s, wy_s = to_world(ix_s, iy_s)
+                        if math.hypot(wx_s - pv_st.x, wy_s - pv_st.y) + 0.001 < r_st:
+                            static_drill_blocked.add((ix_s, iy_s))
+
+    def _update_routed_drills(path_d: list[tuple[int, int, int]], net_d: str, delta: int) -> None:
+        if fabrication is None:
+            return
+        r_d = via_hole + fabrication.min_hole_gap_mil
+        rc_d = int(math.ceil(r_d / grid_mil)) + 1
+        for (l1, _, _), (l2, vx_i, vy_i) in zip(path_d, path_d[1:], strict=False):
+            if l1 != l2:
+                vx_w, vy_w = to_world(vx_i, vy_i)
+                for ix_d in range(max(0, vx_i - rc_d), min(nx, vx_i + rc_d + 1)):
+                    for iy_d in range(max(0, vy_i - rc_d), min(ny, vy_i + rc_d + 1)):
+                        if (ix_d, iy_d) == (vx_i, vy_i):
+                            continue
+                        wx_d, wy_d = to_world(ix_d, iy_d)
+                        if math.hypot(wx_d - vx_w, wy_d - vy_w) + 0.001 < r_d:
+                            bucket = routed_drill_owners.setdefault((ix_d, iy_d), {})
+                            nv = bucket.get(net_d, 0) + delta
+                            if nv <= 0:
+                                bucket.pop(net_d, None)
+                                if not bucket:
+                                    routed_drill_owners.pop((ix_d, iy_d), None)
+                            else:
+                                bucket[net_d] = nv
+
     def _astar_steiner(
         net: str,
         pa: PcbPad,
@@ -1660,14 +1909,6 @@ def route_pcb_builtin(
         g_score: dict[tuple[int, int, int], float] = {}
         came_from: dict[tuple[int, int, int], tuple[int, int, int]] = {}
         drills_on_path: dict[tuple[int, int, int], tuple[tuple[float, float], ...]] = {}
-        fixed_drills = []
-        if fabrication is not None:
-            fixed_drills.extend((p.x, p.y, p.hole_d, None) for p in all_pads if p.hole_d > 0)
-            for routed_net, _a, _b, path, _halos in routed_paths.values():
-                for (left, _, _), (right, x, y) in zip(path, path[1:], strict=False):
-                    if left != right:
-                        vx, vy = to_world(x, y)
-                        fixed_drills.append((vx, vy, via_hole, routed_net))
 
         for st in sorted(seed_nodes):
             g_score[st] = 0.0
@@ -1735,14 +1976,13 @@ def route_pcb_builtin(
                 previous = drills_on_path.get(cur, ())
                 vx, vy = to_world(cx, cy)
                 if fabrication is not None:
+                    if (cx, cy) in static_drill_blocked:
+                        continue
+                    rd_map = routed_drill_owners.get((cx, cy))
+                    if rd_map:
+                        continue
                     min_gap = fabrication.min_hole_gap_mil
                     if any(math.dist((vx, vy), point) + 0.001 < via_hole + min_gap for point in previous):
-                        continue
-                    if any(
-                        math.dist((vx, vy), (x, y)) + 0.001 < (hole + via_hole) / 2.0 + min_gap
-                        for x, y, hole, owner in fixed_drills
-                        if (x, y, owner) != (vx, vy, net)
-                    ):
                         continue
                 ol = 1 - cl
                 vnxt = (ol, cx, cy)
@@ -1790,6 +2030,7 @@ def route_pcb_builtin(
                     s = node_usage.get(hc)
                     if s:
                         s.discard(net)
+                _update_routed_drills(_old_p, net, -1)
                 routed_paths.pop(cid, None)
                 ripped_nets.add(net)
 
@@ -1805,6 +2046,7 @@ def route_pcb_builtin(
             if path is not None:
                 halos = list({hc for nd in path for hc in _halo_cells(nd, w_mil)})
                 routed_paths[cid] = (net, pa, pb, path, halos)
+                _update_routed_drills(path, net, +1)
                 net_tree_nodes.setdefault(net, set()).update(path)
                 for hc in halos:
                     node_usage.setdefault(hc, set()).add(net)
@@ -1840,6 +2082,7 @@ def route_pcb_builtin(
                         s = node_usage.get(hc)
                         if s:
                             s.discard(r_n)
+                    _update_routed_drills(_rp, r_n, -1)
                     routed_paths.pop(r_cid, None)
 
     tracks_out: list[TrackSpec] = list(pre_routed_xtal_tracks)
@@ -1885,14 +2128,16 @@ def route_pcb_builtin(
 
     def _global_batch_clear(cand_t: list[TrackSpec], cand_v: list[ViaSpec], net: str) -> bool:
         if fabrication is not None:
-            clr_g = max(6.12, fabrication.copper_clearance_mil + 0.15)
+            clr_g = max(4.65, fabrication.copper_clearance_mil + 0.15)
+            pad_clr_g = max(6.05, fabrication.copper_clearance_mil + 0.15)
             min_hole_gap = max(10.2, fabrication.min_hole_gap_mil + 0.2)
         else:
             clr_g = 6.12 if has_fine_pitch else max(10.0, clearance)
+            pad_clr_g = clr_g
             min_hole_gap = 12.2
         for t in cand_t:
             hw = t.width / 2.0
-            m = hw + clr_g + 20.0
+            m = hw + max(clr_g, pad_clr_g) + 20.0
             seen_p: set[int] = set()
             seen_t: set[int] = set()
             seen_v: set[int] = set()
@@ -1907,7 +2152,7 @@ def route_pcb_builtin(
                             t.x1, t.y1, t.x2, t.y2,
                             op.x - op.width / 2.0, op.y - op.height / 2.0,
                             op.x + op.width / 2.0, op.y + op.height / 2.0,
-                        ) < hw + clr_g:
+                        ) < hw + pad_clr_g:
                             return False
                     for ot in g_trk_b.get((t.layer_id, bx, by), ()):
                         tid = id(ot)
@@ -2028,13 +2273,13 @@ def route_pcb_builtin(
                     vx, vy = to_world(ix, iy)
                     if (net, round(vx, 1), round(vy, 1)) not in placed_vias:
                         cand_vias.append(ViaSpec(net=net, x=vx, y=vy, via_d=via_diameter, hole_d=via_hole))
-                    if board_plan is None and is_4layer and HS_NET_RE.search(net) and "GND" in pcb.nets:
+                    if is_4layer and HS_NET_RE.search(net) and "GND" in pcb.nets:
                         for cdx, cdy in ((4, 0), (-4, 0), (0, 4), (0, -4)):
                             gix, giy = ix + cdx, iy + cdy
                             if 0 <= gix < nx and 0 <= giy < ny and (gix, giy) not in via_blocked:
                                 if not node_usage.get((0, gix, giy)) and not node_usage.get((1, gix, giy)):
                                     gvx, gvy = to_world(gix, giy)
-                                    cand_gnd_vias.append((ViaSpec(net="GND", x=gvx, y=gvy, via_d=24.2, hole_d=12.1), (gix, giy)))
+                                    cand_gnd_vias.append((ViaSpec(net="GND", x=gvx, y=gvy, via_d=via_diameter, hole_d=via_hole), (gix, giy)))
                                     break
                 runs.append((lid, [(ix, iy)]))
             else:
@@ -2099,16 +2344,15 @@ def route_pcb_builtin(
         vias_out.extend(r_vias)
         fine_rescued_count = len(rescue_candidates) - len(unrouted)
 
-    # Run 135-deg Differential-Pair Trombone Skew Tuning (respecting pre-tracks & vias)
-    diff_tuned = []
-    if board_plan is None:
-        tracks_out, diff_tuned = tune_diff_pair_lengths(
-            tracks_out,
-            all_pads,
-            pcb.board_bbox,
-            extra_tracks=pre_tracks,
-            all_vias=list(pre_vias or ()) + vias_out,
-        )
+    # Run 135-deg Differential-Pair Trombone Skew Tuning (ALWAYS active, respecting plan clearances & locked tracks)
+    tracks_out, diff_tuned = tune_diff_pair_lengths(
+        tracks_out,
+        all_pads,
+        pcb.board_bbox,
+        extra_tracks=pre_tracks,
+        all_vias=list(pre_vias or ()) + vias_out,
+        clearance_mil=max(6.2, clearance + 0.3) if fabrication is not None else 9.0,
+    )
 
     conn_total = len(connections) + pre_routed_conn_count
     conn_routed = len(connections) - len(unrouted) + pre_routed_conn_count
@@ -2140,6 +2384,10 @@ def synthesize_post_route_fanout_and_pours(
     include_plane_fanout: bool = True,
     include_perimeter_stitch: bool = True,
     include_pours: bool = True,
+    only_plane_nets: set[str] | None = None,
+    skip_comp_refs: set[str] | None = None,
+    only_pad_ids: set[int] | None = None,
+    via_track_clr: float = 6.45,
 ) -> dict[str, Any]:
     """`v1.2.0` Inclusive Plane Dog-Bone Fanout (Pre-Route Belly-First for LQFP) + `EP` Thermal Vias + 4-Layer `POUR` Zones."""
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -2179,7 +2427,7 @@ def synthesize_post_route_fanout_and_pours(
         return range(int(math.floor(lo / BUCKET)), int(math.floor(hi / BUCKET)) + 1)
 
     for p_item in all_pads:
-        m_pad = 36.0
+        m_pad = 45.0
         for bix in _b_range(p_item.x - p_item.width / 2.0 - m_pad, p_item.x + p_item.width / 2.0 + m_pad):
             for biy in _b_range(p_item.y - p_item.height / 2.0 - m_pad, p_item.y + p_item.height / 2.0 + m_pad):
                 pad_buckets.setdefault((bix, biy), []).append(p_item)
@@ -2210,11 +2458,30 @@ def synthesize_post_route_fanout_and_pours(
             hole_records.append((vs_new.x, vs_new.y, vs_new.hole_d))
         _index_via(vs_new.x, vs_new.y, rad_new, vs_new.net)
 
+    primary_4l_pwr = _select_primary_4l_power_net(all_pads) if is_4layer else None
     hv_pads_all = [p for c in pcb.components.values() for p in c.pads if is_hv_net_name(p.net)]
 
     def _via_legal(vx: float, vy: float, via_r: float, net: str, min_smd_dam: float = 8.0) -> bool:
         if vx < bx1 + 35.0 or vx > bx2 - 35.0 or vy < by1 + 35.0 or vy > by2 - 35.0:
             return False
+        for hx1, hy1, hx2, hy2 in (*pcb.cutouts, *pcb.footprint_holes):
+            if _point_to_rect_dist(vx, vy, hx1, hy1, hx2, hy2) < via_r + 12.5:
+                return False
+        # Never drop a via inside a TRACK keepout on L1/L4 or inside a COPPER/PLANE keepout on its own plane layer (L2/L3)!
+        net_u = (net or "").upper()
+        for reg in pcb.regions:
+            ptypes = {pt.upper() for pt in reg.prohibit_types}
+            rb = reg.bbox
+            if reg.layer_id in {1, 2, 12} and (ptypes & {"TRACK", "VIA", "ALL"}):
+                if _point_to_rect_dist(vx, vy, rb[0], rb[1], rb[2], rb[3]) < via_r + 6.0:
+                    return False
+            if is_4layer and (ptypes & {"COPPER", "PLANE", "POUR", "ALL"}):
+                if net_u in GND_PLANE_SET and reg.layer_id == 15:
+                    if _point_to_rect_dist(vx, vy, rb[0], rb[1], rb[2], rb[3]) < via_r + 12.0:
+                        return False
+                if primary_4l_pwr and net == primary_4l_pwr and reg.layer_id == 16:
+                    if _point_to_rect_dist(vx, vy, rb[0], rb[1], rb[2], rb[3]) < via_r + 12.0:
+                        return False
         if not is_hv_net_name(net):
             for hp in hv_pads_all:
                 hdx = max(0.0, abs(vx - hp.x) - hp.width / 2.0)
@@ -2225,7 +2492,7 @@ def synthesize_post_route_fanout_and_pours(
         for dbx in (-1, 0, 1):
             for dby in (-1, 0, 1):
                 for ox, oy, orad, _onet in via_buckets.get((cbx + dbx, cby + dby), ()):
-                    if math.hypot(vx - ox, vy - oy) < via_r + orad + 8.0:
+                    if math.hypot(vx - ox, vy - oy) < max(via_r + orad + 6.45, 24.7):
                         return False
         for p in pad_buckets.get((cbx, cby), ()):
             if p.hole_d > 0 and math.hypot(vx - p.x, vy - p.y) < (12.1 + p.hole_d) / 2.0 + 12.6:
@@ -2233,13 +2500,13 @@ def synthesize_post_route_fanout_and_pours(
             dx = max(0.0, abs(vx - p.x) - p.width / 2.0)
             dy = max(0.0, abs(vy - p.y) - p.height / 2.0)
             edge_dist = math.hypot(dx, dy) - via_r
-            req = min_smd_dam if p.net == net else 9.0
+            req = min_smd_dam if p.net == net else 6.45
             if edge_dist < req:
                 return False
         for t in track_all_buckets.get((cbx, cby), ()):
             if t.net == net:
                 continue
-            if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) < via_r + t.width / 2.0 + 7.5:
+            if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) < via_r + t.width / 2.0 + via_track_clr:
                 return False
         return True
 
@@ -2254,6 +2521,14 @@ def synthesize_post_route_fanout_and_pours(
     ) -> bool:
         half_w = stub_w / 2.0
         for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
+            for hx1, hy1, hx2, hy2 in (*pcb.cutouts, *pcb.footprint_holes):
+                if _seg_to_rect_dist(x1, y1, x2, y2, hx1, hy1, hx2, hy2) < half_w + 12.5:
+                    return False
+            for reg in pcb.regions:
+                if reg.layer_id in {layer_id, 12} and any(pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types):
+                    rb = reg.bbox
+                    if _seg_to_rect_dist(x1, y1, x2, y2, rb[0], rb[1], rb[2], rb[3]) < half_w + 6.0:
+                        return False
             rx_s = _b_range(min(x1, x2) - half_w - 25.0, max(x1, x2) + half_w + 25.0)
             ry_s = _b_range(min(y1, y2) - half_w - 25.0, max(y1, y2) + half_w + 25.0)
             seen_t: set[int] = set()
@@ -2301,23 +2576,30 @@ def synthesize_post_route_fanout_and_pours(
     pad_gaps = _compute_component_pad_gaps(pcb)
     two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
 
-    for des, comp in sorted(pcb.components.items()):
-        if not des.upper().startswith("U"):
-            continue
-        for p in comp.pads:
-            if p.net.upper() in {"GND", "PGND", "AGND"} and p.layer_id in {1, 2} and p.width >= 75.0 and p.height >= 75.0:
-                has_ep = any(math.hypot(vx - p.x, vy - p.y) <= max(p.width, p.height) * 0.6 for vx, vy, _, _ in via_records)
-                if not has_ep:
-                    for ox in (-20.0, 20.0):
-                        for oy in (-20.0, 20.0):
-                            vx, vy = round(p.x + ox, 2), round(p.y + oy, 2)
-                            if any(math.hypot(vx - hx, vy - hy) < (12.1 + hd) / 2.0 + 12.6 for hx, hy, hd in hole_records):
-                                continue
-                            _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=24.2, hole_d=12.1), 12.1)
-                            ep_vias_added += 1
+    if only_pad_ids is None:
+        for des, comp in sorted(pcb.components.items()):
+            if not des.upper().startswith("U"):
+                continue
+            for p in comp.pads:
+                if p.net.upper() in {"GND", "PGND", "AGND"} and p.layer_id in {1, 2} and p.width >= 75.0 and p.height >= 75.0:
+                    has_ep = any(math.hypot(vx - p.x, vy - p.y) <= max(p.width, p.height) * 0.6 for vx, vy, _, _ in via_records)
+                    if not has_ep:
+                        for ox in (-20.0, 20.0):
+                            for oy in (-20.0, 20.0):
+                                vx, vy = round(p.x + ox, 2), round(p.y + oy, 2)
+                                if any(math.hypot(vx - hx, vy - hy) < (12.1 + hd) / 2.0 + 12.6 for hx, hy, hd in hole_records):
+                                    continue
+                                cbx_ep, cby_ep = int(math.floor(vx / BUCKET)), int(math.floor(vy / BUCKET))
+                                if any(
+                                    t.net != p.net and _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) < 12.1 + t.width / 2.0 + 7.5
+                                    for t in track_all_buckets.get((cbx_ep, cby_ep), ())
+                                ):
+                                    continue
+                                _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=24.2, hole_d=12.1), 12.1)
+                                ep_vias_added += 1
 
-    primary_4l_pwr = _select_primary_4l_power_net(all_pads) if is_4layer else None
     gnd_plane_set = {"GND", "AGND", "PGND", "DGND"}
+    has_ultra_fine_board = any(g < 7.5 for g in pad_gaps.values())
     if is_4layer and include_plane_fanout:
         cand_offsets: list[tuple[float, float]] = []
         for rad in (44.0, 56.0, 70.0, 88.0, 108.0, 132.0, 160.0):
@@ -2328,19 +2610,34 @@ def synthesize_post_route_fanout_and_pours(
                     (d_diag, d_diag), (-d_diag, d_diag), (d_diag, -d_diag), (-d_diag, -d_diag),
                 ]
             )
-        for comp in pcb.components.values():
+        for comp_ref, comp in pcb.components.items():
+            if skip_comp_refs and comp_ref in skip_comp_refs:
+                continue
             cx_comp, cy_comp = comp.x, comp.y
             has_big_ep = any(pp.width >= 75.0 and pp.height >= 75.0 for pp in comp.pads)
             prefer_inward_belly = len(comp.pads) >= 24 and not has_big_ep
             for p in comp.pads:
+                if only_pad_ids is not None and id(p) not in only_pad_ids:
+                    continue
                 if not p.net or p.layer_id not in {1, 2}:
                     continue
                 if p.net.upper() not in gnd_plane_set and (primary_4l_pwr is None or p.net != primary_4l_pwr):
+                    continue
+                if only_plane_nets is not None and p.net not in only_plane_nets:
                     continue
                 plane_pads_total += 1
                 if any(
                     vnet == p.net and abs(vx - p.x) <= p.width / 2.0 and abs(vy - p.y) <= p.height / 2.0
                     for vx, vy, _vr, vnet in via_records
+                ) or any(
+                    t_ex.net == p.net
+                    and t_ex.layer_id == p.layer_id
+                    and _seg_to_rect_dist(
+                        t_ex.x1, t_ex.y1, t_ex.x2, t_ex.y2,
+                        p.x - p.width / 2.0, p.y - p.height / 2.0,
+                        p.x + p.width / 2.0, p.y + p.height / 2.0,
+                    ) <= 1.5
+                    for t_ex in tracks
                 ):
                     plane_pads_connected += 1
                     continue
@@ -2348,23 +2645,31 @@ def synthesize_post_route_fanout_and_pours(
                 sib_gap = pad_gaps.get(id(p), 999.0)
                 is_fine_pad = sib_gap < 22.0 or min(p.width, p.height) <= 16.0
                 if is_fine_pad:
-                    stub_w = 7.0
-                    p_clr = 6.3
-                    t_clr = 6.3
+                    tight_fine = has_ultra_fine_board and sib_gap < 9.0
+                    stub_w = 5.5 if tight_fine else 7.0
+                    p_clr = 6.15 if tight_fine else 6.3
+                    t_clr = 4.8 if tight_fine else 6.3
                 else:
                     stub_w = 20.0 if p.net.upper() in {"GND", "VDD24V", "VDD24V_IN", "VDD24V_SENSED", "VPP24V", "VCC3V8"} else 16.0
                     p_clr = 7.5
                     t_clr = 7.0
                 connected = False
 
+                reuse_lim = 55.0 if sib_gap < 7.5 else 140.0
                 nearby_same_vias = sorted(
                     [
                         (math.hypot(vx - p.x, vy - p.y), vx, vy)
                         for vx, vy, _vr, vnet in via_records
-                        if vnet == p.net and math.hypot(vx - p.x, vy - p.y) <= 140.0
+                        if vnet == p.net and math.hypot(vx - p.x, vy - p.y) <= reuse_lim
                     ]
                 )
                 for _dist, svx, svy in nearby_same_vias:
+                    if is_fine_pad and any(
+                        op is not p and op.net and op.net != p.net and op.layer_id == p.layer_id
+                        and _seg_to_point_dist(p.x, p.y, svx, svy, op.x, op.y) < max(op.width, op.height) / 2.0 + 18.0
+                        for op in comp.pads
+                    ):
+                        continue
                     pts = _merge_collinear_points(_octilinear_bridge((p.x, p.y), (svx, svy)))
                     if len(pts) >= 2 and _stub_legal(pts, p.layer_id, stub_w, p.net, pad_clr=p_clr, track_clr=t_clr):
                         for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
@@ -2387,7 +2692,8 @@ def synthesize_post_route_fanout_and_pours(
                         onx, ony = (1.0 if ddx >= 0 else -1.0), 0.0
                     else:
                         onx, ony = 0.0, (1.0 if ddy >= 0 else -1.0)
-                    for r_out in (44.0, 56.0, 70.0, 86.0, 106.0, 128.0, 152.0):
+                    r_out_seq = (70.0, 84.0, 100.0, 118.0, 138.0, 160.0) if sib_gap < 7.5 else (44.0, 56.0, 70.0, 86.0, 106.0, 128.0, 152.0)
+                    for r_out in r_out_seq:
                         if prefer_inward_belly:
                             local_cands.append((round(-onx * r_out, 1), round(-ony * r_out, 1)))
                             local_cands.append((round(onx * r_out, 1), round(ony * r_out, 1)))
@@ -2416,14 +2722,16 @@ def synthesize_post_route_fanout_and_pours(
                         break
 
                 if not connected:
-                    esc_w = 6.0 if is_fine_pad else min(stub_w, 10.0)
-                    step_e = 8.0 if is_fine_pad else 15.0
-                    max_steps_e = 26 if is_fine_pad else 18
+                    esc_w = 5.0 if (is_fine_pad or has_ultra_fine_board) else 6.0
+                    bfs_p_clr = 6.35
+                    bfs_t_clr = 4.95
+                    step_e = 4.0
+                    max_steps_e = 65
                     q_bfs: list[tuple[int, int]] = [(0, 0)]
                     parent_e: dict[tuple[int, int], tuple[int, int] | None] = {(0, 0): None}
                     hit_goal: tuple[str, tuple[int, int], tuple[float, float]] | None = None
                     qi = 0
-                    while qi < len(q_bfs) and hit_goal is None:
+                    while qi < len(q_bfs) and hit_goal is None and qi < 6000:
                         ix_e, iy_e = q_bfs[qi]
                         qi += 1
                         wx_e = round(p.x + ix_e * step_e, 2)
@@ -2433,9 +2741,9 @@ def synthesize_post_route_fanout_and_pours(
                             for dbx_e in (-1, 0, 1):
                                 for dby_e in (-1, 0, 1):
                                     for vx_s, vy_s, _vr_s, vnet_s in via_buckets.get((cbx_e + dbx_e, cby_e + dby_e), ()):
-                                        if vnet_s == p.net and math.hypot(vx_s - wx_e, vy_s - wy_e) <= step_e * 1.4:
+                                        if vnet_s == p.net and math.hypot(vx_s - wx_e, vy_s - wy_e) <= step_e * 2.2:
                                             br = _merge_collinear_points(_octilinear_bridge((wx_e, wy_e), (vx_s, vy_s)))
-                                            if _stub_legal(br, p.layer_id, esc_w, p.net, pad_clr=p_clr, track_clr=t_clr):
+                                            if _stub_legal(br, p.layer_id, esc_w, p.net, pad_clr=bfs_p_clr, track_clr=bfs_t_clr):
                                                 hit_goal = ("reuse_via", (ix_e, iy_e), (vx_s, vy_s))
                                                 break
                                     if hit_goal is not None:
@@ -2444,7 +2752,7 @@ def synthesize_post_route_fanout_and_pours(
                                     break
                             if hit_goal is not None:
                                 break
-                            if _via_legal(wx_e, wy_e, 12.1, p.net, min_smd_dam=6.4):
+                            if _via_legal(wx_e, wy_e, 12.1, p.net, min_smd_dam=6.35):
                                 hit_goal = ("drop_via", (ix_e, iy_e), (wx_e, wy_e))
                                 break
                         if abs(ix_e) >= max_steps_e or abs(iy_e) >= max_steps_e:
@@ -2457,7 +2765,7 @@ def synthesize_post_route_fanout_and_pours(
                             nwy = round(p.y + nxt_e[1] * step_e, 2)
                             if nwx < bx1 + 35.0 or nwx > bx2 - 35.0 or nwy < by1 + 35.0 or nwy > by2 - 35.0:
                                 continue
-                            if not _stub_legal([(wx_e, wy_e), (nwx, nwy)], p.layer_id, esc_w, p.net, pad_clr=p_clr, track_clr=t_clr):
+                            if not _stub_legal([(wx_e, wy_e), (nwx, nwy)], p.layer_id, esc_w, p.net, pad_clr=bfs_p_clr, track_clr=bfs_t_clr):
                                 continue
                             parent_e[nxt_e] = (ix_e, iy_e)
                             q_bfs.append(nxt_e)
@@ -2482,7 +2790,8 @@ def synthesize_post_route_fanout_and_pours(
 
                 if not connected:
                     dam_fallback = 6.4 if id(p) in two_pin_smd_ids else -999.0
-                    span_r = 144 if id(p) in two_pin_smd_ids else 90
+                    span_r = 144 if id(p) in two_pin_smd_ids else 108
+                    pocket_w = 5.5 if is_fine_pad else 6.0
                     pocket_pts = sorted(
                         [(ox_p, oy_p) for ox_p in range(-span_r + 6, span_r, 6) for oy_p in range(-span_r + 6, span_r, 6)],
                         key=lambda xy: math.hypot(xy[0], xy[1]),
@@ -2492,10 +2801,10 @@ def synthesize_post_route_fanout_and_pours(
                         if not _via_legal(vx_p, vy_p, 12.1, p.net, min_smd_dam=dam_fallback):
                             continue
                         br_p = _merge_collinear_points(_octilinear_bridge((p.x, p.y), (vx_p, vy_p)))
-                        if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, 6.0 if is_fine_pad else 10.0, p.net, pad_clr=6.3, track_clr=6.3):
+                        if len(br_p) >= 2 and not _stub_legal(br_p, p.layer_id, pocket_w, p.net, pad_clr=6.35, track_clr=4.95):
                             continue
                         for (x1, y1), (x2, y2) in zip(br_p, br_p[1:], strict=False):
-                            _record_fanout_track(TrackSpec(net=p.net, layer_id=p.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=6.0 if is_fine_pad else 10.0))
+                            _record_fanout_track(TrackSpec(net=p.net, layer_id=p.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=pocket_w))
                         _record_fanout_via(ViaSpec(net=p.net, x=vx_p, y=vy_p, via_d=24.2, hole_d=12.1), 12.1)
                         dogbones_added += 1
                         connected = True
@@ -2540,25 +2849,18 @@ def synthesize_post_route_fanout_and_pours(
         if is_4layer:
             pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0))
             if primary_4l_pwr is not None:
-                rpads = [p for p in all_pads if p.net == primary_4l_pwr]
-                rvias = [v for v in (vias + fanout_vias) if v.net == primary_4l_pwr]
-                r_xs = [p.x for p in rpads] + [v.x for v in rvias]
-                r_ys = [p.y for p in rpads] + [v.y for v in rvias]
-                if len(rpads) >= 2 and r_xs and r_ys:
-                    px1 = max(bx1 + 35.0, min(r_xs) - 100.0)
-                    py1 = max(by1 + 35.0, min(r_ys) - 100.0)
-                    px2 = min(bx2 - 35.0, max(r_xs) + 100.0)
-                    py2 = min(by2 - 35.0, max(r_ys) + 100.0)
-                    pours.append(
-                        PourSpec(
-                            net=primary_4l_pwr,
-                            layer_id=16,
-                            polygon=[(px1, py1), (px2, py1), (px2, py2), (px1, py2)],
-                            name=f"POUR_L3_{primary_4l_pwr}",
-                            order=0,
-                        )
+                # Full-board solid L3 power plane prevents split islands around keepouts & dense QFN via fields
+                pours.append(
+                    PourSpec(
+                        net=primary_4l_pwr,
+                        layer_id=16,
+                        polygon=full_poly,
+                        name=f"POUR_L3_{primary_4l_pwr}",
+                        order=0,
                     )
-            pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10))
+                )
+            else:
+                pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10))
 
     return {
         "fanout_tracks": fanout_tracks,
@@ -2618,6 +2920,180 @@ def _routing_plan_report(pcb: ParsedPcb, plan: BoardPlan | None) -> dict[str, An
     }
 
 
+def _synthesize_ultra_fine_sunburst_escapes(
+    pcb: ParsedPcb,
+    *,
+    pre_tracks: list[TrackSpec] | tuple[TrackSpec, ...] = (),
+    primary_4l_pwr: str | None = None,
+    board_plan: BoardPlan | None = None,
+) -> tuple[list[TrackSpec], list[tuple[PcbPad, list[TrackSpec], tuple[float, float], tuple[float, float]]]]:
+    """Synthesize DRC-verified 45-deg river-routed sunburst escape stems on ultra-fine (<= 0.40 mm pitch, >= 48 pin) QFNs.
+
+    Spreads dense 13.78 mil perimeter pins cleanly out to 18.0-19.5 mil pitch inside the component moat BEFORE
+    Pass-1 autorouting so zero neighbor trace or via can cut across or brick adjacent pins. Returns
+    `(signal_sunburst_tracks, power_sunburst_stems)` where each power stem is `(pad, tracks, tip_xy, normal_xy)`.
+    """
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    fab = board_plan.fabrication if board_plan is not None else None
+    min_track_mil = fab.min_track_mil if fab is not None else 5.0
+    clr_mil = fab.copper_clearance_mil if fab is not None else 4.6
+    edge_clr = fab.edge_clearance_mil if fab is not None else 20.0
+    plan_widths = {r.name: r.min_width_mil for r in board_plan.nets} if board_plan is not None else {}
+    plan_layers = {r.name: set(r.layers) for r in board_plan.nets} if board_plan is not None else {}
+
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+    pre_nets = {t.net for t in pre_tracks if t.net and t.locked}
+    normals = {
+        "R": (1.0, 0.0, 0.0, 1.0),
+        "L": (-1.0, 0.0, 0.0, 1.0),
+        "T": (0.0, 1.0, 1.0, 0.0),
+        "B": (0.0, -1.0, 1.0, 0.0),
+    }
+
+    sig_tracks: list[TrackSpec] = []
+    pwr_stems: list[tuple[PcbPad, list[TrackSpec], tuple[float, float], tuple[float, float]]] = []
+    placed_all: list[TrackSpec] = list(pre_tracks)
+
+    for _des, comp in sorted(pcb.components.items()):
+        perim = [
+            p for p in comp.pads
+            if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)
+        ]
+        if len(perim) < 48:
+            continue
+        min_gap = 999.0
+        for i_p, pa in enumerate(perim):
+            for pb in perim[i_p + 1 :]:
+                if pa.layer_id != pb.layer_id:
+                    continue
+                gx = max(0.0, abs(pa.x - pb.x) - (pa.width + pb.width) / 2.0)
+                gy = max(0.0, abs(pa.y - pb.y) - (pa.height + pb.height) / 2.0)
+                d_g = math.hypot(gx, gy)
+                if d_g < min_gap:
+                    min_gap = d_g
+        if min_gap >= 7.5:
+            continue
+
+        cx = 0.5 * (min(p.x for p in perim) + max(p.x for p in perim))
+        cy = 0.5 * (min(p.y for p in perim) + max(p.y for p in perim))
+        sides: dict[str, list[PcbPad]] = {"L": [], "R": [], "B": [], "T": []}
+        for p in perim:
+            if not p.net or p.net in pre_nets:
+                continue
+            if p.width > p.height:
+                sides["L" if p.x < cx else "R"].append(p)
+            else:
+                sides["B" if p.y < cy else "T"].append(p)
+
+        for sname, spads in sides.items():
+            if not spads:
+                continue
+            enx, eny, etx, ety = normals[sname]
+            spads.sort(key=lambda pp: pp.x * etx + pp.y * ety)
+            t_vals = [pp.x * etx + pp.y * ety for pp in spads]
+            n = len(spads)
+            target_pitch = 18.0 if n >= 24 else 19.5
+            t_mid = 0.5 * (t_vals[0] + t_vals[-1])
+            t_out = [t_mid + (i - 0.5 * (n - 1)) * target_pitch for i in range(n)]
+            u_tip = max(
+                pp.x * enx + pp.y * eny + (pp.width / 2.0 if abs(enx) > 0.5 else pp.height / 2.0)
+                for pp in spads
+            ) + 6.0
+            max_abs_dt = max(abs(to - tv) for to, tv in zip(t_out, t_vals, strict=False))
+            u_final = u_tip + max_abs_dt + 10.0
+
+            for pp, tv, to in zip(spads, t_vals, t_out, strict=False):
+                if pp.net.upper() in GND_PLANE_SET:
+                    continue
+                if re.fullmatch(r"(?:NC|DNC\d*|N/C)", pp.net, re.IGNORECASE):
+                    continue
+                if pp.net in plan_layers and pp.layer_id not in plan_layers[pp.net]:
+                    continue
+                w_net = max(min_track_mil, plan_widths.get(pp.net, min_track_mil))
+                if w_net > 5.5:
+                    continue
+                hw = w_net / 2.0
+                # On 0.35 mm (13.78 mil) QFN pitch, parallel 45-deg diagonals sit 13.78 * cos(45) = 9.744 mil apart;
+                # keep trk_gap >= max(4.62, clr_mil) so 5.0 + 4.62 = 9.62 < 9.744 mil (strictly >= BoardPlan & 4.02 mil DRC).
+                trk_gap = max(4.62, clr_mil)
+                pad_gap = max(6.15, clr_mil + 0.15)
+
+                for mode in ("sunburst", "straight"):
+                    if mode == "sunburst":
+                        dt = to - tv
+                        p0 = (pp.x, pp.y)
+                        p1 = (round(u_tip * enx + tv * etx, 2), round(u_tip * eny + tv * ety, 2))
+                        p2 = (round((u_tip + abs(dt)) * enx + to * etx, 2), round((u_tip + abs(dt)) * eny + to * ety, 2))
+                        p3 = (round(u_final * enx + to * etx, 2), round(u_final * eny + to * ety, 2))
+                        pts = _merge_collinear_points([p0, p1, p2, p3])
+                    else:
+                        p0 = (pp.x, pp.y)
+                        p1 = (round((u_tip + 22.0) * enx + tv * etx, 2), round((u_tip + 22.0) * eny + tv * ety, 2))
+                        pts = [p0, p1]
+                    segs = [
+                        TrackSpec(pp.net, pp.layer_id, a[0], a[1], b[0], b[1], w_net, True)
+                        for a, b in zip(pts, pts[1:], strict=False)
+                        if math.hypot(b[0] - a[0], b[1] - a[1]) > 0.1
+                    ]
+                    if not segs:
+                        continue
+                    clear = True
+                    for sg in segs:
+                        if (
+                            min(sg.x1, sg.x2) < bx1 + edge_clr + hw
+                            or max(sg.x1, sg.x2) > bx2 - edge_clr - hw
+                            or min(sg.y1, sg.y2) < by1 + edge_clr + hw
+                            or max(sg.y1, sg.y2) > by2 - edge_clr - hw
+                        ):
+                            clear = False
+                            break
+                        for hx1, hy1, hx2, hy2 in (*pcb.cutouts, *pcb.footprint_holes):
+                            if _seg_to_rect_dist(sg.x1, sg.y1, sg.x2, sg.y2, hx1, hy1, hx2, hy2) < hw + 12.5:
+                                clear = False
+                                break
+                        if not clear:
+                            break
+                        for reg in pcb.regions:
+                            if reg.layer_id in {sg.layer_id, 12} and any(
+                                pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types
+                            ):
+                                rb = reg.bbox
+                                if _seg_to_rect_dist(sg.x1, sg.y1, sg.x2, sg.y2, rb[0], rb[1], rb[2], rb[3]) < hw + 6.0:
+                                    clear = False
+                                    break
+                        if not clear:
+                            break
+                        for op in all_pads:
+                            if op.net == pp.net or op.layer_id not in {sg.layer_id, 12}:
+                                continue
+                            if _seg_to_rect_dist(
+                                sg.x1, sg.y1, sg.x2, sg.y2,
+                                op.x - op.width / 2.0, op.y - op.height / 2.0,
+                                op.x + op.width / 2.0, op.y + op.height / 2.0,
+                            ) < hw + pad_gap:
+                                clear = False
+                                break
+                        if not clear:
+                            break
+                        for ot in placed_all:
+                            if ot.net == pp.net or ot.layer_id != sg.layer_id:
+                                continue
+                            if _seg_to_seg_dist(sg.x1, sg.y1, sg.x2, sg.y2, ot.x1, ot.y1, ot.x2, ot.y2) < hw + ot.width / 2.0 + trk_gap:
+                                clear = False
+                                break
+                        if not clear:
+                            break
+                    if clear:
+                        placed_all.extend(segs)
+                        if primary_4l_pwr and pp.net == primary_4l_pwr:
+                            pwr_stems.append((pp, segs, pts[-1], (enx, eny)))
+                        else:
+                            sig_tracks.extend(segs)
+                        break
+
+    return sig_tracks, pwr_stems
+
+
 def run_pcb_route_file(
     project_path: Path,
     *,
@@ -2640,7 +3116,12 @@ def run_pcb_route_file(
     if not elec_quality["ok"]:
         return {"ok": False, "stage": "electrical-rules", "design_quality": elec_quality}
     if design_quality is not None and board_plan is None:
-        return {"ok": False, "stage": "board-plan", "error": "Datasheet-profile routing requires a BoardPlan"}
+        return {
+            "ok": False,
+            "code": "PLAN_REQUIRED",
+            "stage": "board-plan",
+            "error": "Datasheet-profile routing requires a BoardPlan",
+        }
 
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
@@ -2654,6 +3135,74 @@ def run_pcb_route_file(
             "All routing MUST be performed by the AI Agent using project rules and Knowledge Base manuals via "
             "`--engine builtin`, `freerouting`, or `hybrid` (`freerouting -> builtin`)."
         )
+
+    all_pads_route = [p for c in pcb.components.values() for p in c.pads]
+    plan_net_names_upper = {r.name.upper() for r in board_plan.nets} if board_plan else set()
+    primary_4l_pwr = _select_primary_4l_power_net(all_pads_route) if is_4layer else None
+    plane_nets_overridden = bool(
+        plan_net_names_upper & (GND_PLANE_SET | ({primary_4l_pwr.upper()} if primary_4l_pwr else set()))
+    )
+    use_4l_plane_fanout = is_4layer and with_fanout_and_pour and not plane_nets_overridden
+
+    def _valid_pre_xtal(clr_val: float) -> tuple[list[TrackSpec], set[str]]:
+        raw_x = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0, min_clearance_mil=max(6.0, clr_val))
+        plan_l = {r.name: set(r.layers) for r in board_plan.nets} if board_plan else {}
+        plan_w = {r.name: r.min_width_mil for r in board_plan.nets} if board_plan else {}
+        fab_x = board_plan.fabrication if board_plan else None
+        pad_clr_x = max(5.99, clr_val) if fab_x is not None else 3.8
+        by_xn: dict[str, list[TrackSpec]] = {}
+        for sg in raw_x:
+            by_xn.setdefault(sg.net, []).append(sg)
+        ok_tracks: list[TrackSpec] = []
+        ok_nets: set[str] = set()
+        for cl_x in discover_crystal_clusters(pcb):
+            if cl_x["kind"] != "passive_pi_sandwich":
+                continue
+            pic_x, xd_x = cl_x.get("parent_ic"), cl_x["xtal"]
+            if not pic_x or pic_x not in pcb.components or xd_x not in pcb.components:
+                continue
+            ic_c, x_c = pcb.components[pic_x], pcb.components[xd_x]
+            if any(
+                c_ref in pcb.components
+                and math.hypot(pcb.components[c_ref].x - ic_c.x, pcb.components[c_ref].y - ic_c.y)
+                > math.hypot(x_c.x - ic_c.x, x_c.y - ic_c.y) + 15.0
+                for c_ref in (cl_x.get("cap_a"), cl_x.get("cap_b"))
+                if c_ref
+            ):
+                continue
+            cnets: list[str] = []
+            for k_n in (cl_x.get("ic_net_a"), cl_x.get("net_a"), cl_x.get("ic_net_b"), cl_x.get("net_b")):
+                if k_n and str(k_n) not in cnets:
+                    cnets.append(str(k_n))
+            for xn in cnets:
+                segs_x = by_xn.get(xn, [])
+                if not segs_x:
+                    continue
+                if xn in plan_l and any(sg.layer_id not in plan_l[xn] for sg in segs_x):
+                    continue
+                if fab_x is not None:
+                    min_xw = max(fab_x.min_track_mil, plan_w.get(xn, 0.0))
+                    if any(sg.width + 0.001 < min_xw for sg in segs_x):
+                        continue
+                hit = False
+                for sg in segs_x:
+                    hw_s = sg.width / 2.0
+                    for op in all_pads_route:
+                        if op.net == xn or op.layer_id not in {sg.layer_id, 12}:
+                            continue
+                        if _seg_to_rect_dist(
+                            sg.x1, sg.y1, sg.x2, sg.y2,
+                            op.x - op.width / 2.0, op.y - op.height / 2.0,
+                            op.x + op.width / 2.0, op.y + op.height / 2.0,
+                        ) < hw_s + pad_clr_x:
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if not hit:
+                    ok_tracks.extend(segs_x)
+                    ok_nets.add(xn)
+        return ok_tracks, ok_nets
 
     if engine == "hybrid":
         from .env_paths import detect_external_autorouters
@@ -2669,32 +3218,1170 @@ def run_pcb_route_file(
                 with_fanout_and_pour=with_fanout_and_pour,
                 freerouting_jar=Path(resolved_jar),
                 stackup_code=stackup_code,
+                rescue_seconds=rescue_seconds,
                 board_plan=board_plan,
             )
-            if fr_try.get("ok"):
-                if with_fanout_and_pour and board_plan is None:
-                    tgt = Path(fr_try.get("written_path") or (out_path or project_path))
-                    run_pcb_pour_file(tgt)
+            if fr_try.get("ok") or fr_try.get("written_path"):
                 return {**fr_try, "engine": "hybrid_freerouting_plus_4layer_fanout"}
 
     if engine == "freerouting":
-        fr_timeout = max(300, min(900, len(pcb.components) * 2 + 120))
+        fr_timeout = max(360, min(900, len(pcb.components) * 2 + 240))
+        fr_passes = 26 if len(pcb.components) >= 100 else (16 if len(pcb.components) >= 60 else 10)
+        fr_clr = board_plan.fabrication.copper_clearance_mil if board_plan else 10.0
+        pre_xtal_tracks, pre_xtal_nets = _valid_pre_xtal(fr_clr)
+        # Pre-place ONLY QFN EP thermal vias (inside exposed center pads, zero outer perimeter congestion!)
+        # BEFORE Freerouting; locked crystal tracks are exported natively via Specctra `(wiring ... (type protect))`
+        # so they never emit un-netted keepout polygons that choke adjacent 0.35 mm QFN pins!
+        pre_ep_tracks: list[TrackSpec] = []
+        pre_ep_vias: list[ViaSpec] = []
+        pre_ep_stats: dict[str, Any] = {}
+        if use_4l_plane_fanout:
+            pre_ep = synthesize_post_route_fanout_and_pours(
+                pcb,
+                existing_tracks=pre_xtal_tracks,
+                existing_vias=[],
+                include_plane_fanout=False,
+                include_perimeter_stitch=False,
+                include_pours=False,
+            )
+            pre_ep_tracks = list(pre_ep["fanout_tracks"])
+            pre_ep_vias = list(pre_ep["fanout_vias"])
+            pre_ep_stats = dict(pre_ep["stats"])
+        sunburst_sig, _sunburst_pwr_stems = _synthesize_ultra_fine_sunburst_escapes(
+            pcb,
+            pre_tracks=pre_xtal_tracks + pre_ep_tracks,
+            primary_4l_pwr=primary_4l_pwr if use_4l_plane_fanout else None,
+            board_plan=board_plan,
+        )
+
         with tempfile.TemporaryDirectory(prefix="agent_eda_freerouting_") as tmp_dir:
             tmp_dsn = Path(tmp_dir) / f"{pcb.title}_route.dsn"
             tmp_ses = Path(tmp_dir) / f"{pcb.title}_route.ses"
             export_pcb_to_dsn(
-                pcb, tmp_dsn, skip_plane_nets_on_4layer=is_4layer and board_plan is None,
+                pcb,
+                tmp_dsn,
+                skip_plane_nets_on_4layer=use_4l_plane_fanout,
                 board_plan=board_plan,
+                skip_nets=None,
+                protected_tracks=pre_xtal_tracks + pre_ep_tracks + sunburst_sig,
+                protected_vias=pre_ep_vias,
             )
             fr_res = run_freerouting_headless(
                 tmp_dsn,
                 tmp_ses,
                 freerouting_jar=freerouting_jar,
+                max_passes=fr_passes,
                 timeout_s=fr_timeout,
             )
             if not fr_res["ok"]:
                 return {"ok": False, "engine": "freerouting", "details": fr_res}
-            imp = import_ses_to_project(project_path, tmp_ses, out_path=out_path)
+            parsed_ses = parse_ses_routes(tmp_ses, forbid_inner_layers=is_4layer)
+            all_fr_tracks = list(pre_ep_tracks) + [
+                TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, t.net in pre_xtal_nets)
+                for t in parsed_ses["tracks"]
+            ]
+            # Preserve exact locked crystal pre-routes if SES omitted any pre-routed net
+            ses_nets_present = {t.net for t in all_fr_tracks}
+            for xt in pre_xtal_tracks:
+                if xt.net not in ses_nets_present:
+                    all_fr_tracks.append(xt)
+            all_fr_vias = list(pre_ep_vias) + list(parsed_ses["vias"])
+
+            # Check for any remaining unrouted non-plane edges and apply targeted fine-grid A* rescue
+            plane_skip_fr: set[str] = set()
+            if use_4l_plane_fanout:
+                plane_skip_fr |= GND_PLANE_SET
+                if primary_4l_pwr:
+                    plane_skip_fr.add(primary_4l_pwr.upper())
+            # Build temporary connectivity graph per net to find disconnected pad pairs
+            def _find_disconnected_edges(
+                cur_tracks: list[TrackSpec],
+                cur_vias: list[ViaSpec],
+                *,
+                include_plane_nets: bool = False,
+            ) -> list[tuple[str, PcbPad, PcbPad, float]]:
+                pads_by_n: dict[str, list[PcbPad]] = {}
+                for p_it in all_pads_route:
+                    if not p_it.net or p_it.net in pre_xtal_nets:
+                        continue
+                    if (not include_plane_nets) and p_it.net.upper() in plane_skip_fr:
+                        continue
+                    if include_plane_nets and p_it.net.upper() not in plane_skip_fr:
+                        continue
+                    if board_plan and re.fullmatch(r"(?:NC|DNC\d*|N/C)", p_it.net, re.IGNORECASE):
+                        continue
+                    pads_by_n.setdefault(p_it.net, []).append(p_it)
+                trks_by_n: dict[str, list[TrackSpec]] = {}
+                for t_it in cur_tracks:
+                    if t_it.net:
+                        trks_by_n.setdefault(t_it.net, []).append(t_it)
+                vias_by_n: dict[str, list[ViaSpec]] = {}
+                for v_it in cur_vias:
+                    if v_it.net:
+                        vias_by_n.setdefault(v_it.net, []).append(v_it)
+                fab_r = board_plan.fabrication if board_plan else None
+                pw_map = {r.name: r.min_width_mil for r in board_plan.nets} if board_plan else {}
+                edges_out: list[tuple[str, PcbPad, PcbPad, float]] = []
+                for n_k, plist_k in sorted(pads_by_n.items()):
+                    if len(plist_k) < 2:
+                        continue
+                    trks_k = trks_by_n.get(n_k, [])
+                    vias_k = vias_by_n.get(n_k, [])
+                    # On 4-layer plane nets (GND / primary_4l_pwr), ALL vias and THT pads on `n_k` are united by L2/L3 plane!
+                    plane_united = include_plane_nets and is_4layer
+                    n_nodes = len(plist_k) + 2 * len(trks_k) + len(vias_k) + (1 if plane_united else 0)
+                    plane_node = n_nodes - 1 if plane_united else -1
+                    par = list(range(n_nodes))
+
+                    def _fnd(a: int, _par: list[int] = par) -> int:
+                        while _par[a] != a:
+                            _par[a] = _par[_par[a]]
+                            a = _par[a]
+                        return a
+
+                    def _uni(a: int, b: int, _par: list[int] = par) -> None:
+                        ra, rb = _fnd(a, _par), _fnd(b, _par)
+                        if ra != rb:
+                            _par[ra] = rb
+
+                    t_off = len(plist_k)
+                    v_off = t_off + 2 * len(trks_k)
+                    for ti, _tr in enumerate(trks_k):
+                        _uni(t_off + 2 * ti, t_off + 2 * ti + 1)
+                    if plane_united:
+                        for vi in range(len(vias_k)):
+                            _uni(v_off + vi, plane_node)
+                        for pi, pp in enumerate(plist_k):
+                            if pp.layer_id == 12 or pp.hole_d > 0.1:
+                                _uni(pi, plane_node)
+                    # Connect pads to track endpoints/segments & vias
+                    for pi, pp in enumerate(plist_k):
+                        px1, py1, px2, py2 = pp.x - pp.width / 2.0 - 2.0, pp.y - pp.height / 2.0 - 2.0, pp.x + pp.width / 2.0 + 2.0, pp.y + pp.height / 2.0 + 2.0
+                        for ti, tr in enumerate(trks_k):
+                            if pp.layer_id in {tr.layer_id, 12} and _seg_to_rect_dist(tr.x1, tr.y1, tr.x2, tr.y2, px1, py1, px2, py2) <= tr.width / 2.0 + 1.5:
+                                _uni(pi, t_off + 2 * ti)
+                        for vi, vv in enumerate(vias_k):
+                            if _point_to_rect_dist(vv.x, vv.y, px1, py1, px2, py2) <= vv.via_d / 2.0 + 1.5:
+                                _uni(pi, v_off + vi)
+                    # Connect track endpoints to tracks & vias
+                    for ti, tr in enumerate(trks_k):
+                        for tj in range(ti + 1, len(trks_k)):
+                            tr2 = trks_k[tj]
+                            if tr.layer_id == tr2.layer_id and _seg_to_seg_dist(tr.x1, tr.y1, tr.x2, tr.y2, tr2.x1, tr2.y1, tr2.x2, tr2.y2) <= (tr.width + tr2.width) / 2.0 + 1.5:
+                                _uni(t_off + 2 * ti, t_off + 2 * tj)
+                        for vi, vv in enumerate(vias_k):
+                            if _seg_to_point_dist(tr.x1, tr.y1, tr.x2, tr.y2, vv.x, vv.y) <= (tr.width + vv.via_d) / 2.0 + 1.5:
+                                _uni(t_off + 2 * ti, v_off + vi)
+                    comps_g: dict[int, list[PcbPad]] = {}
+                    for pi, pp in enumerate(plist_k):
+                        comps_g.setdefault(_fnd(pi), []).append(pp)
+                    if len(comps_g) > 1:
+                        # Prefer the component attached to plane_node as anchor for plane nets, AND include
+                        # existing same-net plane vias as nearby target anchors so boxed-in QFN power pads
+                        # connect cleanly in 1 short hop instead of spanning the whole board!
+                        if plane_united and _fnd(plane_node) in comps_g:
+                            p_root = _fnd(plane_node)
+                            via_anchors = [
+                                PcbPad(
+                                    num=f"V{vi}",
+                                    elem_id=f"__via_{vi}",
+                                    net=n_k,
+                                    layer_id=12,
+                                    x=vv.x,
+                                    y=vv.y,
+                                    width=vv.via_d,
+                                    height=vv.via_d,
+                                    hole_d=vv.hole_d,
+                                )
+                                for vi, vv in enumerate(vias_k)
+                            ]
+                            base_g = list(comps_g[p_root]) + via_anchors
+                            other_groups = [v for k_g, v in comps_g.items() if k_g != p_root]
+                        else:
+                            groups = sorted(comps_g.values(), key=lambda g: -len(g))
+                            base_g = list(groups[0])
+                            other_groups = groups[1:]
+                        w_e = max(fab_r.min_track_mil if fab_r else 6.0, pw_map.get(n_k, 0.0))
+                        for grp in other_groups:
+                            _, pa_m, pb_m = min(
+                                ((math.hypot(a.x - b.x, a.y - b.y), a, b) for a in base_g for b in grp),
+                                key=lambda x: x[0],
+                            )
+                            edges_out.append((n_k, pa_m, pb_m, w_e))
+                            if not plane_united:
+                                base_g.extend(grp)
+                return edges_out
+
+            disc_edges = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=False)
+            fr_rescued = 0
+            fab_r = board_plan.fabrication if board_plan else None
+            vh_r = max(12.1, fab_r.min_drill_mil) if fab_r else 12.1
+            vd_r = max(24.2, vh_r + 2 * fab_r.min_annular_ring_mil) if fab_r else 24.2
+            pl_r = {r.name: {lay - 1 for lay in r.layers} for r in board_plan.nets} if board_plan else None
+            pw_r = {r.name: r.min_width_mil for r in board_plan.nets} if board_plan else None
+            def _net_mst_edges(bnet: str, pads_map: dict[str, list[PcbPad]]) -> list[tuple[str, PcbPad, PcbPad, float]]:
+                bpads = pads_map.get(bnet, [])
+                if len(bpads) < 2:
+                    return []
+                b_w = max(fab_r.min_track_mil if fab_r else 6.0, (pw_r or {}).get(bnet, 0.0))
+                if len(bpads) == 2:
+                    return [(bnet, bpads[0], bpads[1], b_w)]
+                in_tree = [bpads[0]]
+                rem = list(bpads[1:])
+                mst: list[tuple[str, PcbPad, PcbPad, float]] = []
+                while rem:
+                    best_d, best_a, best_b = min(
+                        ((math.hypot(a.x - b.x, a.y - b.y), a, b) for a in in_tree for b in rem),
+                        key=lambda x: x[0],
+                    )
+                    mst.append((bnet, best_a, best_b, b_w))
+                    in_tree.append(best_b)
+                    rem.remove(best_b)
+                return mst
+
+            def _rank_blocker_nets(
+                cur_tracks: list[TrackSpec],
+                cur_vias: list[ViaSpec],
+                anchor_pads: list[PcbPad],
+                self_net: str,
+                pads_map: dict[str, list[PcbPad]],
+                locked_nets: set[str],
+            ) -> list[str]:
+                scores: dict[str, float] = {}
+                for v_b in cur_vias:
+                    if not v_b.net or v_b.net == self_net or v_b.net in locked_nets:
+                        continue
+                    np_b = len(pads_map.get(v_b.net, ()))
+                    if np_b < 2 or np_b > 6:
+                        continue
+                    d_v = min(math.hypot(v_b.x - ap.x, v_b.y - ap.y) for ap in anchor_pads)
+                    if d_v < 78.0:
+                        scores[v_b.net] = min(scores.get(v_b.net, 999.0), d_v * (0.65 if np_b == 2 else 0.9))
+                for t_b in cur_tracks:
+                    if not t_b.net or t_b.net == self_net or t_b.net in locked_nets:
+                        continue
+                    np_b = len(pads_map.get(t_b.net, ()))
+                    if np_b < 2 or np_b > 6:
+                        continue
+                    d_t = min(_seg_to_point_dist(t_b.x1, t_b.y1, t_b.x2, t_b.y2, ap.x, ap.y) for ap in anchor_pads)
+                    if d_t < 52.0:
+                        scores[t_b.net] = min(scores.get(t_b.net, 999.0), d_t * (1.0 if np_b == 2 else 1.2))
+                return [bn for bn, _sc in sorted(scores.items(), key=lambda kv: kv[1])]
+
+            def _ripup_one_blocker_rescue(
+                cur_tracks: list[TrackSpec],
+                cur_vias: list[ViaSpec],
+                rem_edges: list[tuple[str, PcbPad, PcbPad, float]],
+                budget_s: float = 55.0,
+            ) -> tuple[list[TrackSpec], list[ViaSpec], int]:
+                """Surgical Ripup-1/2-Blocker rescue: if a pad is bricked by 1-2 neighbor signal vias/tracks,
+                rip up those blocker net(s), route the trapped net first, and cleanly re-route the blocker(s)."""
+                if not rem_edges:
+                    return cur_tracks, cur_vias, 0
+                end_dl = monotonic() + budget_s
+                pads_by_net_all: dict[str, list[PcbPad]] = {}
+                for p_2 in all_pads_route:
+                    if p_2.net:
+                        pads_by_net_all.setdefault(p_2.net, []).append(p_2)
+                locked_nets = {t.net for t in cur_tracks if t.locked} | set(pre_xtal_nets) | GND_PLANE_SET
+                if primary_4l_pwr:
+                    locked_nets.add(primary_4l_pwr)
+                rescued_rr = 0
+                for u_net, u_pa, u_pb, u_w in rem_edges:
+                    if monotonic() >= end_dl:
+                        break
+                    ranked = _rank_blocker_nets(cur_tracks, cur_vias, [u_pa, u_pb], u_net, pads_by_net_all, locked_nets)
+                    cand_groups: list[tuple[str, ...]] = [(bn,) for bn in ranked[:8]]
+                    for i1 in range(min(5, len(ranked))):
+                        for i2 in range(i1 + 1, min(5, len(ranked))):
+                            cand_groups.append((ranked[i1], ranked[i2]))
+                    for bgrp in cand_groups:
+                        if monotonic() >= end_dl:
+                            break
+                        bset = set(bgrp)
+                        reroute_edges: list[tuple[str, PcbPad, PcbPad, float]] = [(u_net, u_pa, u_pb, u_w)]
+                        for bn in bgrp:
+                            reroute_edges.extend(_net_mst_edges(bn, pads_by_net_all))
+                        stripped_t = [t for t in cur_tracks if t.net not in bset]
+                        stripped_v = [v for v in cur_vias if v.net not in bset]
+                        rt_2, rv_2, still_2 = _rescue_unrouted_fine_grid(
+                            pcb,
+                            reroute_edges,
+                            stripped_t,
+                            stripped_v,
+                            all_pads_route,
+                            vd_r,
+                            vh_r,
+                            has_fine_pitch=True,
+                            clearance_mil=fr_clr,
+                            fabrication=fab_r,
+                            plan_layers=pl_r,
+                            plan_widths=pw_r,
+                            deadline=min(end_dl, monotonic() + 8.0),
+                        )
+                        if not still_2:
+                            cur_tracks = stripped_t + rt_2
+                            cur_vias = stripped_v + rv_2
+                            rescued_rr += 1
+                            break
+                return cur_tracks, cur_vias, rescued_rr
+
+            def _ripup_plane_via_rescue(
+                cur_tracks: list[TrackSpec],
+                cur_vias: list[ViaSpec],
+                rem_plane_edges: list[tuple[str, PcbPad, PcbPad, float]],
+                budget_s: float = 65.0,
+            ) -> tuple[list[TrackSpec], list[ViaSpec], int]:
+                """Drop a 24.2/12.1 plane via for any boxed-in GND/L3_PWR SMD pad by surgically ripping up
+                1-2 blocking signal net(s), dropping the plane via straight into L2/L3 first, and re-routing
+                the signal net(s) cleanly around the new plane via."""
+                if not rem_plane_edges:
+                    return cur_tracks, cur_vias, 0
+                end_dl = monotonic() + budget_s
+                pads_by_net_all: dict[str, list[PcbPad]] = {}
+                for p_2 in all_pads_route:
+                    if p_2.net:
+                        pads_by_net_all.setdefault(p_2.net, []).append(p_2)
+                locked_nets = {t.net for t in cur_tracks if t.locked} | set(pre_xtal_nets) | GND_PLANE_SET
+                if primary_4l_pwr:
+                    locked_nets.add(primary_4l_pwr)
+                rescued_pv = 0
+                for p_net, _p_anchor, p_disc, _p_w in rem_plane_edges:
+                    if monotonic() >= end_dl:
+                        break
+                    # First check if a previous neighbor shift already opened a clean direct plane-via pocket!
+                    fp0 = synthesize_post_route_fanout_and_pours(
+                        pcb,
+                        cur_tracks,
+                        cur_vias,
+                        include_plane_fanout=True,
+                        include_perimeter_stitch=False,
+                        include_pours=False,
+                        only_plane_nets={p_net},
+                        only_pad_ids={id(p_disc)},
+                    )
+                    if fp0["stats"].get("plane_pads_connected", 0) >= 1:
+                        cur_tracks = cur_tracks + list(fp0["fanout_tracks"])
+                        cur_vias = cur_vias + list(fp0["fanout_vias"])
+                        rescued_pv += 1
+                        continue
+                    ranked = _rank_blocker_nets(cur_tracks, cur_vias, [p_disc], p_net, pads_by_net_all, locked_nets)
+                    cand_groups: list[tuple[str, ...]] = [(bn,) for bn in ranked[:8]]
+                    for i1 in range(min(5, len(ranked))):
+                        for i2 in range(i1 + 1, min(5, len(ranked))):
+                            cand_groups.append((ranked[i1], ranked[i2]))
+                    for bgrp in cand_groups:
+                        if monotonic() >= end_dl:
+                            break
+                        bset = set(bgrp)
+                        stripped_t = [t for t in cur_tracks if t.net not in bset]
+                        stripped_v = [v for v in cur_vias if v.net not in bset]
+                        fp_one = synthesize_post_route_fanout_and_pours(
+                            pcb,
+                            stripped_t,
+                            stripped_v,
+                            include_plane_fanout=True,
+                            include_perimeter_stitch=False,
+                            include_pours=False,
+                            only_plane_nets={p_net},
+                            only_pad_ids={id(p_disc)},
+                        )
+                        if fp_one["stats"].get("plane_pads_connected", 0) < 1:
+                            continue
+                        with_plane_t = stripped_t + list(fp_one["fanout_tracks"])
+                        with_plane_v = stripped_v + list(fp_one["fanout_vias"])
+                        reroute_edges: list[tuple[str, PcbPad, PcbPad, float]] = []
+                        for bn in bgrp:
+                            reroute_edges.extend(_net_mst_edges(bn, pads_by_net_all))
+                        rt_b, rv_b, still_b = _rescue_unrouted_fine_grid(
+                            pcb,
+                            reroute_edges,
+                            with_plane_t,
+                            with_plane_v,
+                            all_pads_route,
+                            vd_r,
+                            vh_r,
+                            has_fine_pitch=True,
+                            clearance_mil=fr_clr,
+                            fabrication=fab_r,
+                            plan_layers=pl_r,
+                            plan_widths=pw_r,
+                            deadline=min(end_dl, monotonic() + 8.0),
+                        )
+                        if not still_b:
+                            cur_tracks = with_plane_t + rt_b
+                            cur_vias = with_plane_v + rv_b
+                            rescued_pv += 1
+                            break
+                return cur_tracks, cur_vias, rescued_pv
+
+            # Incremental Freerouting ECO Polish (Pass 2 / micro-Pass 3):
+            # Fans out both inner-plane nets (`primary_4l_pwr` on L3 & `GND` on L2), groups every already-connected
+            # plane island into a real Specctra net (`__PLN_FIXED_k` / `__PLN_STITCH_k`) with exact 45/90-deg
+            # octilinear wires/vias (ZERO `<keepout>` polygons -> full 6.15/6.25 mil DRC clearance & 0 U6/via
+            # collisions!), and lets Freerouting push-and-shove close all remaining signals, boxed-in VDD/GND
+            # SMD pads, and MIPI detours before fine-grid & 1-blocker rescue!
+            if use_4l_plane_fanout and primary_4l_pwr and len(pcb.components) >= 40:
+                eco_plane_nets: list[str] = [primary_4l_pwr]
+                if "GND" in pcb.nets:
+                    eco_plane_nets.append("GND")
+                eco_plane_set = set(eco_plane_nets)
+                ep_via_xy_keys = {(int(round(v.x)), int(round(v.y))) for v in pre_ep_vias}
+
+                fp_pwr0 = synthesize_post_route_fanout_and_pours(
+                    pcb,
+                    all_fr_tracks,
+                    all_fr_vias,
+                    include_plane_fanout=True,
+                    include_perimeter_stitch=False,
+                    include_pours=False,
+                    only_plane_nets=eco_plane_set,
+                )
+                all_fr_tracks.extend(fp_pwr0["fanout_tracks"])
+                all_fr_vias.extend(fp_pwr0["fanout_vias"])
+
+                def _detoured_mipi_nets(cur_trks: list[TrackSpec]) -> set[str]:
+                    lmap: dict[str, float] = {}
+                    for tr_m in cur_trks:
+                        if tr_m.net:
+                            lmap[tr_m.net] = lmap.get(tr_m.net, 0.0) + math.hypot(tr_m.x2 - tr_m.x1, tr_m.y2 - tr_m.y1)
+                    det: set[str] = set()
+                    seen_m: set[tuple[str, str]] = set()
+                    for nm in sorted(lmap):
+                        if not re.search(r"(CSI|MIPI)", nm, re.IGNORECASE):
+                            continue
+                        for sp_m, sn_m in DIFF_SUFFIX_PAIRS:
+                            if nm.upper().endswith(sp_m):
+                                mate_m = next((m for m in lmap if m.upper() == (nm[: len(nm) - len(sp_m)] + sn_m).upper() and m != nm), None)
+                                if mate_m:
+                                    pk_m = (min(nm, mate_m), max(nm, mate_m))
+                                    if pk_m not in seen_m:
+                                        seen_m.add(pk_m)
+                                        if abs(lmap[nm] - lmap[mate_m]) > 90.0:
+                                            det.add(nm if lmap[nm] > lmap[mate_m] else mate_m)
+                                break
+                    return det
+
+                def _disc_plane_smd_pads(cur_trks: list[TrackSpec], cur_vs: list[ViaSpec], pnet: str) -> list[PcbPad]:
+                    pt_p = [t for t in cur_trks if t.net == pnet]
+                    pv_p = [v for v in cur_vs if v.net == pnet]
+                    pp_all = [pp for pp in all_pads_route if pp.net == pnet]
+                    if not pp_all:
+                        return []
+                    n_pa, n_pt_d, n_pv_d = len(pp_all), len(pt_p), len(pv_p)
+                    plane_idx = n_pa + n_pt_d + n_pv_d
+                    par_d = list(range(plane_idx + 1))
+
+                    def _fd(a: int, _p: list[int] = par_d) -> int:
+                        while _p[a] != a:
+                            _p[a] = _p[_p[a]]
+                            a = _p[a]
+                        return a
+
+                    def _ud(a: int, b: int, _p: list[int] = par_d) -> None:
+                        ra, rb = _fd(a, _p), _fd(b, _p)
+                        if ra != rb:
+                            _p[ra] = rb
+
+                    for vi_d in range(n_pv_d):
+                        _ud(n_pa + n_pt_d + vi_d, plane_idx)
+                    for pi_d, pp in enumerate(pp_all):
+                        if pp.layer_id == 12 or pp.hole_d > 0.1:
+                            _ud(pi_d, plane_idx)
+                        px1, py1 = pp.x - pp.width / 2.0 - 2.0, pp.y - pp.height / 2.0 - 2.0
+                        px2, py2 = pp.x + pp.width / 2.0 + 2.0, pp.y + pp.height / 2.0 + 2.0
+                        for ti_d, tr_d in enumerate(pt_p):
+                            if pp.layer_id in {tr_d.layer_id, 12} and _seg_to_rect_dist(
+                                tr_d.x1, tr_d.y1, tr_d.x2, tr_d.y2, px1, py1, px2, py2
+                            ) <= tr_d.width / 2.0 + 1.5:
+                                _ud(pi_d, n_pa + ti_d)
+                        for vi_d, vv_d in enumerate(pv_p):
+                            if _point_to_rect_dist(vv_d.x, vv_d.y, px1, py1, px2, py2) <= vv_d.via_d / 2.0 + 1.5:
+                                _ud(pi_d, n_pa + n_pt_d + vi_d)
+                    for ti_d, tr_d in enumerate(pt_p):
+                        for tj_d in range(ti_d + 1, n_pt_d):
+                            tr_e = pt_p[tj_d]
+                            if tr_d.layer_id == tr_e.layer_id and _seg_to_seg_dist(
+                                tr_d.x1, tr_d.y1, tr_d.x2, tr_d.y2, tr_e.x1, tr_e.y1, tr_e.x2, tr_e.y2
+                            ) <= (tr_d.width + tr_e.width) / 2.0 + 1.5:
+                                _ud(n_pa + ti_d, n_pa + tj_d)
+                        for vi_d, vv_d in enumerate(pv_p):
+                            if _seg_to_point_dist(
+                                tr_d.x1, tr_d.y1, tr_d.x2, tr_d.y2, vv_d.x, vv_d.y
+                            ) <= (tr_d.width + vv_d.via_d) / 2.0 + 1.5:
+                                _ud(n_pa + ti_d, n_pa + n_pt_d + vi_d)
+                    plane_r = _fd(plane_idx)
+                    return [
+                        pp for pi_d, pp in enumerate(pp_all)
+                        if pp.layer_id in {1, 2} and pp.hole_d <= 0.1 and _fd(pi_d) != plane_r
+                    ]
+
+                def _sig_via_clear_viol_nets(cur_trks: list[TrackSpec], cur_vs: list[ViaSpec]) -> set[str]:
+                    bad_n: set[str] = set()
+                    lk_sv = set(pre_xtal_nets) | GND_PLANE_SET | eco_plane_set
+                    for t_sv in cur_trks:
+                        if not t_sv.net or t_sv.net in lk_sv or t_sv.net in bad_n:
+                            continue
+                        hw_sv = t_sv.width / 2.0
+                        for v_sv in cur_vs:
+                            if not v_sv.net or v_sv.net == t_sv.net:
+                                continue
+                            if _seg_to_point_dist(t_sv.x1, t_sv.y1, t_sv.x2, t_sv.y2, v_sv.x, v_sv.y) < hw_sv + v_sv.via_d / 2.0 + 6.08:
+                                bad_n.add(t_sv.net)
+                                break
+                    return bad_n
+
+                for eco_idx, eco_passes in enumerate((22, 24, 16, 12)):
+                    cur_disc_sig = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=False)
+                    cur_disc_by_plane = {pn: _disc_plane_smd_pads(all_fr_tracks, all_fr_vias, pn) for pn in eco_plane_nets}
+                    cur_disc_plane_cnt = sum(len(v) for v in cur_disc_by_plane.values())
+                    cur_det_mipi = _detoured_mipi_nets(all_fr_tracks)
+                    # Only invoke signal-via clearance polish AFTER 100% routing completion (`0` unrouted!) so it
+                    # never competes with closing the last unrouted net (strictly monotonic: connectivity first, polish second!).
+                    cur_sv_viol = (
+                        _sig_via_clear_viol_nets(all_fr_tracks, all_fr_vias)
+                        if (cur_disc_plane_cnt == 0 and not cur_disc_sig and not cur_det_mipi)
+                        else set()
+                    )
+                    cur_total_err = len(cur_disc_sig) + cur_disc_plane_cnt + len(cur_det_mipi) + len(cur_sv_viol)
+                    if cur_total_err == 0:
+                        break
+
+                    # Surgical Pre-Step:
+                    # - On eco_idx == 0: ONLY handle "sandwiched" plane pads (separated from a same-net sibling pad
+                    #   by a foreign-net signal pad, e.g. U2.5 VDD_3V3 separated from U2.3 by U2.4 C6_EN) so ECO 0
+                    #   NEVER builds a U-shaped cage over U2.4!
+                    # - On eco_idx >= 1: handle any remaining 1..6 boxed-in plane pads.
+                    if 0 < cur_disc_plane_cnt <= (24 if eco_idx == 0 else 6):
+                        pad_to_comp_pre: dict[int, Any] = {
+                            id(pp): cc for cc in pcb.components.values() for pp in cc.pads
+                        }
+                        pads_by_net_pre: dict[str, list[PcbPad]] = {}
+                        for p_pr in all_pads_route:
+                            if p_pr.net:
+                                pads_by_net_pre.setdefault(p_pr.net, []).append(p_pr)
+                        lk_pre = set(pre_xtal_nets) | GND_PLANE_SET | eco_plane_set
+                        pre_ripped: set[str] = set()
+                        cand_t_pre = list(all_fr_tracks)
+                        cand_v_pre = list(all_fr_vias)
+                        for pnet_pr, dpads_pr in cur_disc_by_plane.items():
+                            for dp_pr in dpads_pr:
+                                if eco_idx == 0:
+                                    c_pr = pad_to_comp_pre.get(id(dp_pr))
+                                    if c_pr is None or len(c_pr.pads) < 16:
+                                        continue
+                                    # Check if another same-net pad on this IC sits 25..75 mil away across a foreign-net pad
+                                    is_sandwiched = any(
+                                        sp is not dp_pr and sp.net == pnet_pr and sp.layer_id == dp_pr.layer_id
+                                        and 25.0 <= math.hypot(sp.x - dp_pr.x, sp.y - dp_pr.y) <= 75.0
+                                        and any(
+                                            fp is not dp_pr and fp is not sp and fp.net and fp.net != pnet_pr
+                                            and fp.layer_id == dp_pr.layer_id
+                                            and _seg_to_point_dist(dp_pr.x, dp_pr.y, sp.x, sp.y, fp.x, fp.y) < max(fp.width, fp.height) / 2.0 + 18.0
+                                            for fp in c_pr.pads
+                                        )
+                                        for sp in c_pr.pads
+                                    )
+                                    if not is_sandwiched:
+                                        continue
+                                rk_pr = _rank_blocker_nets(cand_t_pre, cand_v_pre, [dp_pr], pnet_pr, pads_by_net_pre, lk_pre)
+                                if not rk_pr:
+                                    continue
+                                blk_net = rk_pr[0]
+                                t_try = [t for t in cand_t_pre if t.net != blk_net]
+                                v_try = [v for v in cand_v_pre if v.net != blk_net]
+                                fp_pr = synthesize_post_route_fanout_and_pours(
+                                    pcb,
+                                    t_try,
+                                    v_try,
+                                    include_plane_fanout=True,
+                                    include_perimeter_stitch=False,
+                                    include_pours=False,
+                                    only_plane_nets={pnet_pr},
+                                    only_pad_ids={id(dp_pr)},
+                                )
+                                if fp_pr["stats"].get("plane_pads_connected", 0) >= 1 and fp_pr["fanout_vias"]:
+                                    cand_t_pre = t_try + list(fp_pr["fanout_tracks"])
+                                    cand_v_pre = v_try + list(fp_pr["fanout_vias"])
+                                    pre_ripped.add(blk_net)
+                        if pre_ripped:
+                            all_fr_tracks = cand_t_pre
+                            all_fr_vias = cand_v_pre
+                            cur_disc_sig = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=False)
+                            cur_disc_by_plane = {pn: _disc_plane_smd_pads(all_fr_tracks, all_fr_vias, pn) for pn in eco_plane_nets}
+                            cur_disc_plane_cnt = sum(len(v) for v in cur_disc_by_plane.values())
+                            cur_det_mipi = _detoured_mipi_nets(all_fr_tracks)
+                            cur_total_err = len(cur_disc_sig) + cur_disc_plane_cnt + len(cur_det_mipi)
+
+                    # Fast-path Signal Polish: once ALL inner-plane pads (GND + L3_PWR) are 100% connected,
+                    # freeze all plane tracks/vias as clean keepouts (ZERO fake __PLN_FIXED_* airwires!) and
+                    # rip up ONLY unrouted/detoured nets + 1 nearest blocker (never over-rip legal 4.6/6.15 mil routes!).
+                    if cur_disc_plane_cnt == 0:
+                        pln_trks_all = [t for t in all_fr_tracks if t.net in eco_plane_set]
+                        pln_vias_all = [v for v in all_fr_vias if v.net in eco_plane_set]
+                        pads_by_net_sp: dict[str, list[PcbPad]] = {}
+                        for p_sp in all_pads_route:
+                            if p_sp.net:
+                                pads_by_net_sp.setdefault(p_sp.net, []).append(p_sp)
+                        lk_sp = set(pre_xtal_nets) | GND_PLANE_SET | eco_plane_set
+                        ripup_sp: set[str] = set(cur_det_mipi) | set(cur_sv_viol)
+                        blk_take = 3 if len(cur_disc_sig) <= 2 else 1
+                        for u_net_s, u_pa_s, u_pb_s, _u_w_s in cur_disc_sig:
+                            ripup_sp.add(u_net_s)
+                            ranked_sp = _rank_blocker_nets(all_fr_tracks, all_fr_vias, [u_pa_s, u_pb_s], u_net_s, pads_by_net_sp, lk_sp)
+                            small_blk = [bn for bn in ranked_sp if len(pads_by_net_sp.get(bn, ())) <= 3]
+                            ripup_sp.update((small_blk or ranked_sp)[:blk_take])
+                        # Rip up ONLY signal nets that truly violate (< 4.45 / < 5.95 mil) a frozen plane track/via
+                        for t_s in all_fr_tracks:
+                            if not t_s.net or t_s.net in lk_sp or t_s.net in ripup_sp:
+                                continue
+                            if any(
+                                pt_p.layer_id == t_s.layer_id
+                                and _seg_to_seg_dist(t_s.x1, t_s.y1, t_s.x2, t_s.y2, pt_p.x1, pt_p.y1, pt_p.x2, pt_p.y2) < (t_s.width + pt_p.width) / 2.0 + 4.45
+                                for pt_p in pln_trks_all
+                            ) or any(
+                                _seg_to_point_dist(t_s.x1, t_s.y1, t_s.x2, t_s.y2, pv_p.x, pv_p.y) < t_s.width / 2.0 + pv_p.via_d / 2.0 + 5.95
+                                for pv_p in pln_vias_all
+                            ):
+                                ripup_sp.add(t_s.net)
+                        sig_t_sp = [
+                            t for t in all_fr_tracks
+                            if t.net and t.net.upper() not in GND_PLANE_SET and t.net not in eco_plane_set and t.net not in ripup_sp
+                        ]
+                        sig_v_sp = [
+                            v for v in all_fr_vias
+                            if v.net and v.net.upper() not in GND_PLANE_SET and v.net not in eco_plane_set and v.net not in ripup_sp
+                        ]
+                        sp_dsn = Path(tmp_dir) / f"{pcb.title}_sigpol_{eco_idx}.dsn"
+                        sp_ses = Path(tmp_dir) / f"{pcb.title}_sigpol_{eco_idx}.ses"
+                        pcb_empty_sp = parse_pcb_from_docs(docs, pcb_title=pcb.title)
+                        pcb_empty_sp.tracks = []
+                        pcb_empty_sp.vias = []
+                        export_pcb_to_dsn(
+                            pcb_empty_sp,
+                            sp_dsn,
+                            skip_plane_nets_on_4layer=True,
+                            board_plan=board_plan,
+                            skip_nets=None,
+                            protected_tracks=pre_xtal_tracks + pre_ep_tracks + pln_trks_all,
+                            protected_vias=pre_ep_vias + pln_vias_all,
+                            initial_wiring_tracks=sig_t_sp,
+                            initial_wiring_vias=sig_v_sp,
+                            elevated_clearance_nets=({n_sv: 6.25 for n_sv in cur_sv_viol} if cur_sv_viol else None),
+                        )
+                        sp_res = run_freerouting_headless(
+                            sp_dsn,
+                            sp_ses,
+                            freerouting_jar=freerouting_jar,
+                            max_passes=eco_passes,
+                            timeout_s=300,
+                        )
+                        if not sp_res["ok"]:
+                            break
+                        sp_parsed = parse_ses_routes(sp_ses, forbid_inner_layers=is_4layer)
+                        cand_t_sp: list[TrackSpec] = list(pre_ep_tracks) + list(pln_trks_all)
+                        seen_sp_t: set[tuple[Any, ...]] = {
+                            (t.net, t.layer_id, round(t.x1, 1), round(t.y1, 1), round(t.x2, 1), round(t.y2, 1))
+                            for t in cand_t_sp
+                        }
+                        for t_e in sp_parsed["tracks"]:
+                            tk = (t_e.net, t_e.layer_id, round(t_e.x1, 1), round(t_e.y1, 1), round(t_e.x2, 1), round(t_e.y2, 1))
+                            if tk not in seen_sp_t:
+                                seen_sp_t.add(tk)
+                                cand_t_sp.append(TrackSpec(t_e.net, t_e.layer_id, t_e.x1, t_e.y1, t_e.x2, t_e.y2, t_e.width, t_e.net in pre_xtal_nets))
+                        sp_nets_present = {t.net for t in cand_t_sp}
+                        for xt in pre_xtal_tracks:
+                            if xt.net not in sp_nets_present:
+                                cand_t_sp.append(xt)
+                        cand_v_sp: list[ViaSpec] = list(pre_ep_vias) + list(pln_vias_all) + list(sp_parsed["vias"])
+                        new_disc_sig_sp = _find_disconnected_edges(cand_t_sp, cand_v_sp, include_plane_nets=False)
+                        new_det_mipi_sp = _detoured_mipi_nets(cand_t_sp)
+                        new_sv_viol_sp = _sig_via_clear_viol_nets(cand_t_sp, cand_v_sp)
+                        if cur_sv_viol:
+                            # Clearance-polish pass: accept ONLY if 0 unrouted maintained AND clearance violations drop!
+                            improved_sp = (len(new_disc_sig_sp) == 0 and len(new_det_mipi_sp) == 0 and len(new_sv_viol_sp) < len(cur_sv_viol))
+                        else:
+                            # Connectivity pass: accept strictly when unrouted + detoured MIPI drops!
+                            improved_sp = (len(new_disc_sig_sp) + len(new_det_mipi_sp)) < (len(cur_disc_sig) + len(cur_det_mipi))
+                        if improved_sp:
+                            all_fr_tracks = cand_t_sp
+                            all_fr_vias = cand_v_sp
+                            if len(new_disc_sig_sp) == 0 and len(new_det_mipi_sp) == 0 and len(new_sv_viol_sp) == 0:
+                                break
+                            continue
+                        break
+
+                    stitch_anchors: list[tuple[str, float, float, float, list[tuple[float, float]]]] = []
+                    pwr_wire_tracks: list[TrackSpec] = []
+                    pwr_wire_vias: list[ViaSpec] = []
+                    locked_w_nets: set[str] = set()
+                    eco_net_to_real: dict[str, str] = {}
+                    locked_orig_plane_tracks: list[TrackSpec] = []
+                    kept_orig_plane_vias: list[ViaSpec] = []
+                    colliding_sig_nets: set[str] = set()
+                    cur_sig_tracks_chk = [
+                        t for t in all_fr_tracks
+                        if t.net and t.net.upper() not in GND_PLANE_SET and t.net not in eco_plane_set and t.net not in cur_det_mipi
+                    ]
+                    cur_sig_vias_chk = [
+                        v for v in all_fr_vias
+                        if v.net and v.net.upper() not in GND_PLANE_SET and v.net not in eco_plane_set and v.net not in cur_det_mipi
+                    ]
+                    g_counter = 0
+
+                    for pnet in eco_plane_nets:
+                        cur_disc_p = cur_disc_by_plane[pnet]
+                        pln_trks_cur = [t for t in all_fr_tracks if t.net == pnet]
+                        pln_vias_cur = [
+                            v for v in all_fr_vias
+                            if v.net == pnet and (int(round(v.x)), int(round(v.y))) not in ep_via_xy_keys
+                        ]
+                        if not pln_vias_cur and not pln_trks_cur:
+                            continue
+
+                        pln_all_pads = [
+                            pp for pp in all_pads_route
+                            if pp.net == pnet and not (pp.width >= 75.0 and pp.height >= 75.0)
+                        ]
+                        disc_id_set = {id(pp) for pp in cur_disc_p}
+                        conn_pads = [pp for pp in pln_all_pads if id(pp) not in disc_id_set]
+                        n_cp, n_pt, n_pv = len(conn_pads), len(pln_trks_cur), len(pln_vias_cur)
+                        par_p = list(range(n_cp + n_pt + n_pv))
+
+                        def _pf(a: int, _p: list[int] = par_p) -> int:
+                            while _p[a] != a:
+                                _p[a] = _p[_p[a]]
+                                a = _p[a]
+                            return a
+
+                        def _pu(a: int, b: int, _p: list[int] = par_p) -> None:
+                            ra, rb = _pf(a, _p), _pf(b, _p)
+                            if ra != rb:
+                                _p[ra] = rb
+
+                        for pi_c, pp_c in enumerate(conn_pads):
+                            px1, py1 = pp_c.x - pp_c.width / 2.0 - 2.0, pp_c.y - pp_c.height / 2.0 - 2.0
+                            px2, py2 = pp_c.x + pp_c.width / 2.0 + 2.0, pp_c.y + pp_c.height / 2.0 + 2.0
+                            for ti_c, tr_c in enumerate(pln_trks_cur):
+                                if pp_c.layer_id in {tr_c.layer_id, 12} and _seg_to_rect_dist(tr_c.x1, tr_c.y1, tr_c.x2, tr_c.y2, px1, py1, px2, py2) <= tr_c.width / 2.0 + 1.5:
+                                    _pu(pi_c, n_cp + ti_c)
+                            for vi_c, vv_c in enumerate(pln_vias_cur):
+                                if _point_to_rect_dist(vv_c.x, vv_c.y, px1, py1, px2, py2) <= vv_c.via_d / 2.0 + 1.5:
+                                    _pu(pi_c, n_cp + n_pt + vi_c)
+                        for ti_c, tr_c in enumerate(pln_trks_cur):
+                            for tj_c in range(ti_c + 1, n_pt):
+                                tr_d = pln_trks_cur[tj_c]
+                                if tr_c.layer_id == tr_d.layer_id and _seg_to_seg_dist(tr_c.x1, tr_c.y1, tr_c.x2, tr_c.y2, tr_d.x1, tr_d.y1, tr_d.x2, tr_d.y2) <= (tr_c.width + tr_d.width) / 2.0 + 1.5:
+                                    _pu(n_cp + ti_c, n_cp + tj_c)
+                            for vi_c, vv_c in enumerate(pln_vias_cur):
+                                if _seg_to_point_dist(tr_c.x1, tr_c.y1, tr_c.x2, tr_c.y2, vv_c.x, vv_c.y) <= (tr_c.width + vv_c.via_d) / 2.0 + 1.5:
+                                    _pu(n_cp + ti_c, n_cp + n_pt + vi_c)
+
+                        disc_by_root: dict[int, list[PcbPad]] = {}
+                        if n_pv > 0:
+                            for dp in cur_disc_p:
+                                best_vi = min(range(n_pv), key=lambda i: math.hypot(pln_vias_cur[i].x - dp.x, pln_vias_cur[i].y - dp.y))
+                                disc_by_root.setdefault(_pf(n_cp + n_pt + best_vi), []).append(dp)
+
+                        islands_pads: dict[int, list[PcbPad]] = {}
+                        islands_trks: dict[int, list[TrackSpec]] = {}
+                        islands_vias: dict[int, list[ViaSpec]] = {}
+                        for pi_c, pp_c in enumerate(conn_pads):
+                            islands_pads.setdefault(_pf(pi_c), []).append(pp_c)
+                        for ti_c, tr_c in enumerate(pln_trks_cur):
+                            islands_trks.setdefault(_pf(n_cp + ti_c), []).append(tr_c)
+                        for vi_c, vv_c in enumerate(pln_vias_cur):
+                            islands_vias.setdefault(_pf(n_cp + n_pt + vi_c), []).append(vv_c)
+
+                        for rt_id in sorted(set(islands_vias) | set(islands_trks)):
+                            ivs = islands_vias.get(rt_id, [])
+                            its = islands_trks.get(rt_id, [])
+                            ips = islands_pads.get(rt_id, [])
+                            dps = disc_by_root.get(rt_id, [])
+                            if not ivs and not its:
+                                continue
+                            is_stitch = bool(dps)
+                            gnet = f"__PLN_STITCH_{g_counter}" if is_stitch else f"__PLN_FIXED_{g_counter}"
+                            g_counter += 1
+                            eco_net_to_real[gnet] = pnet
+                            anchor_v = ivs[0] if ivs else ViaSpec(gnet, its[0].x1, its[0].y1, vd_r, vh_r)
+                            member_xys = [(pp.x, pp.y) for pp in ips] + [(dp.x, dp.y) for dp in dps]
+                            stitch_anchors.append((gnet, anchor_v.x, anchor_v.y, anchor_v.via_d, member_xys))
+                            snap_pts = (
+                                [(anchor_v.x, anchor_v.y, anchor_v.via_d / 2.0 + 2.0)]
+                                + [(vv.x, vv.y, vv.via_d / 2.0 + 2.0) for vv in ivs[1:]]
+                                + [(pp.x, pp.y, max(pp.width, pp.height) / 2.0 + 2.0) for pp in ips]
+                            )
+                            all_fixed_clean = not is_stitch
+                            island_pad_ids = {id(pp) for pp in ips} | {id(dp) for dp in dps}
+                            cand_trks_g: list[tuple[int, float, float, float, float, float, bool]] = []
+                            for t_i in its:
+                                p1_t, p2_t = (t_i.x1, t_i.y1), (t_i.x2, t_i.y2)
+                                for sx, sy, sr in snap_pts:
+                                    if math.hypot(p1_t[0] - sx, p1_t[1] - sy) <= sr:
+                                        p1_t = (sx, sy)
+                                        break
+                                for sx, sy, sr in snap_pts:
+                                    if math.hypot(p2_t[0] - sx, p2_t[1] - sy) <= sr:
+                                        p2_t = (sx, sy)
+                                        break
+                                if math.hypot(p2_t[0] - p1_t[0], p2_t[1] - p1_t[1]) < 0.2:
+                                    continue
+                                oct_pts = _merge_collinear_points(_octilinear_bridge(p1_t, p2_t))
+                                for (ox1, oy1), (ox2, oy2) in zip(oct_pts, oct_pts[1:], strict=False):
+                                    if math.hypot(ox2 - ox1, oy2 - oy1) < 0.2:
+                                        continue
+                                    hw_ti = t_i.width / 2.0
+                                    pad_hit = any(
+                                        id(op) not in island_pad_ids
+                                        and op.layer_id in {t_i.layer_id, 12}
+                                        and _seg_to_rect_dist(
+                                            ox1, oy1, ox2, oy2,
+                                            op.x - op.width / 2.0, op.y - op.height / 2.0,
+                                            op.x + op.width / 2.0, op.y + op.height / 2.0,
+                                        ) < hw_ti + 6.25
+                                        for op in all_pads_route
+                                    )
+                                    if pad_hit:
+                                        # Drop any octilinear leg that clips any non-island pad (zero unfixable violations!)
+                                        all_fixed_clean = False
+                                        continue
+                                    xtal_hit = False
+                                    for ot_s in cur_sig_tracks_chk:
+                                        if ot_s.layer_id != t_i.layer_id:
+                                            continue
+                                        if _seg_to_seg_dist(ox1, oy1, ox2, oy2, ot_s.x1, ot_s.y1, ot_s.x2, ot_s.y2) < hw_ti + ot_s.width / 2.0 + 4.95:
+                                            if ot_s.net in pre_xtal_nets:
+                                                xtal_hit = True
+                                                break
+                                            colliding_sig_nets.add(ot_s.net)
+                                    if xtal_hit:
+                                        all_fixed_clean = False
+                                        continue
+                                    for ov_s in cur_sig_vias_chk:
+                                        if _seg_to_point_dist(ox1, oy1, ox2, oy2, ov_s.x, ov_s.y) < hw_ti + ov_s.via_d / 2.0 + 6.25:
+                                            colliding_sig_nets.add(ov_s.net)
+                                    # Also guard snapped octilinear plane legs against OTHER plane-net vias (e.g. VDD_3V3 vs GND!)
+                                    other_pln_via_hit = any(
+                                        ov_p.net and ov_p.net != pnet and ov_p.net in eco_plane_set
+                                        and _seg_to_point_dist(ox1, oy1, ox2, oy2, ov_p.x, ov_p.y) < hw_ti + ov_p.via_d / 2.0 + 6.25
+                                        for ov_p in all_fr_vias
+                                    )
+                                    if other_pln_via_hit:
+                                        all_fixed_clean = False
+                                        continue
+                                    cand_trks_g.append((t_i.layer_id, ox1, oy1, ox2, oy2, t_i.width, not is_stitch))
+                            if all_fixed_clean and not is_stitch:
+                                locked_w_nets.add(gnet)
+                                for lid_g, ox1, oy1, ox2, oy2, wg, _lk_g in cand_trks_g:
+                                    locked_orig_plane_tracks.append(TrackSpec(pnet, lid_g, ox1, oy1, ox2, oy2, wg, False))
+                            if ivs:
+                                kept_orig_plane_vias.append(ivs[0])
+                                if gnet in locked_w_nets:
+                                    kept_orig_plane_vias.extend(ivs[1:])
+                            for lid_g, ox1, oy1, ox2, oy2, wg, lk_g in cand_trks_g:
+                                pwr_wire_tracks.append(TrackSpec(gnet, lid_g, ox1, oy1, ox2, oy2, wg, lk_g and (gnet in locked_w_nets)))
+                            for v_i in ivs[1:]:
+                                pwr_wire_vias.append(ViaSpec(gnet, v_i.x, v_i.y, v_i.via_d, v_i.hole_d))
+
+                    # Release the immediate blocking signal net (e.g. C6_EN boxing in U2.5, or SD1_D2 cutting across U1.16)
+                    # so Freerouting push-and-shove closes both disconnected plane pads and holdout signals in Pass 2!
+                    pads_by_net_ec: dict[str, list[PcbPad]] = {}
+                    for p_ec in all_pads_route:
+                        if p_ec.net:
+                            pads_by_net_ec.setdefault(p_ec.net, []).append(p_ec)
+                    lk_ec = set(pre_xtal_nets) | GND_PLANE_SET | eco_plane_set
+                    blocker_sigs_eco: set[str] = set()
+                    for pnet_b, dpads_b in cur_disc_by_plane.items():
+                        for dp_b in dpads_b:
+                            rk_b = _rank_blocker_nets(all_fr_tracks, all_fr_vias, [dp_b], pnet_b, pads_by_net_ec, lk_ec)
+                            blocker_sigs_eco.update(rk_b[:1])
+                    for u_net_e, u_pa_e, u_pb_e, _u_w_e in cur_disc_sig:
+                        rk_e = _rank_blocker_nets(all_fr_tracks, all_fr_vias, [u_pa_e, u_pb_e], u_net_e, pads_by_net_ec, lk_ec)
+                        blocker_sigs_eco.update(rk_e[:1])
+                    ripup_sig_set = cur_det_mipi | colliding_sig_nets | blocker_sigs_eco
+                    sig_t_eco = [
+                        t for t in all_fr_tracks
+                        if t.net and t.net.upper() not in GND_PLANE_SET and t.net not in eco_plane_set and t.net not in ripup_sig_set
+                    ] + pwr_wire_tracks
+                    sig_v_eco = [
+                        v for v in all_fr_vias
+                        if v.net and v.net.upper() not in GND_PLANE_SET and v.net not in eco_plane_set and v.net not in ripup_sig_set
+                    ] + pwr_wire_vias
+
+                    eco_dsn = Path(tmp_dir) / f"{pcb.title}_eco_{eco_idx}.dsn"
+                    eco_ses = Path(tmp_dir) / f"{pcb.title}_eco_{eco_idx}.ses"
+                    pcb_empty_copper = parse_pcb_from_docs(docs, pcb_title=pcb.title)
+                    pcb_empty_copper.tracks = []
+                    pcb_empty_copper.vias = []
+                    export_pcb_to_dsn(
+                        pcb_empty_copper,
+                        eco_dsn,
+                        skip_plane_nets_on_4layer=True,
+                        board_plan=board_plan,
+                        skip_nets=None,
+                        protected_tracks=pre_xtal_tracks + pre_ep_tracks,
+                        protected_vias=pre_ep_vias,
+                        extra_stitch_anchors=stitch_anchors,
+                        initial_wiring_tracks=sig_t_eco,
+                        initial_wiring_vias=sig_v_eco,
+                        locked_wiring_nets=locked_w_nets,
+                    )
+                    eco_res = run_freerouting_headless(
+                        eco_dsn,
+                        eco_ses,
+                        freerouting_jar=freerouting_jar,
+                        max_passes=eco_passes,
+                        timeout_s=420,
+                    )
+                    if not eco_res["ok"]:
+                        break
+                    eco_parsed = parse_ses_routes(eco_ses, forbid_inner_layers=is_4layer)
+                    # On 4-layer boards with solid L2/L3 planes, any outer-layer plane track on a layer that has
+                    # ZERO SMD pads of that plane net (e.g. BottomLayer GND/VDD_3V3 on a top-mounted board) is a
+                    # 100% redundant via-to-via bridge that only clogs signal routing corridors — prune it cleanly!
+                    smd_plane_lids = {
+                        pn: {pp.layer_id for pp in all_pads_route if pp.net == pn and pp.layer_id in {1, 2} and pp.hole_d <= 0.1}
+                        for pn in eco_plane_set
+                    }
+                    cand_t: list[TrackSpec] = list(pre_ep_tracks)
+                    seen_cand_t: set[tuple[Any, ...]] = set()
+                    # Merge SES tracks + ONLY locked fixed-island tracks (never re-add stale stitched dogbones!)
+                    for t_e in (*eco_parsed["tracks"], *locked_orig_plane_tracks):
+                        n_out = eco_net_to_real.get(t_e.net, t_e.net)
+                        if is_4layer and n_out in eco_plane_set and t_e.layer_id not in smd_plane_lids.get(n_out, set()):
+                            continue
+                        tk = (n_out, t_e.layer_id, round(t_e.x1, 1), round(t_e.y1, 1), round(t_e.x2, 1), round(t_e.y2, 1))
+                        if tk not in seen_cand_t:
+                            seen_cand_t.add(tk)
+                            cand_t.append(TrackSpec(n_out, t_e.layer_id, t_e.x1, t_e.y1, t_e.x2, t_e.y2, t_e.width, n_out in pre_xtal_nets))
+                    # Ensure original connected plane anchor vias are retained alongside any new ECO vias
+                    cand_v: list[ViaSpec] = list(pre_ep_vias) + kept_orig_plane_vias
+                    for v_e in eco_parsed["vias"]:
+                        n_out = eco_net_to_real.get(v_e.net, v_e.net)
+                        cand_v.append(ViaSpec(n_out, v_e.x, v_e.y, v_e.via_d, v_e.hole_d))
+                    fp_pwr_extra = synthesize_post_route_fanout_and_pours(
+                        pcb,
+                        cand_t,
+                        cand_v,
+                        include_plane_fanout=True,
+                        include_perimeter_stitch=False,
+                        include_pours=False,
+                        only_plane_nets=eco_plane_set,
+                    )
+                    cand_t.extend(fp_pwr_extra["fanout_tracks"])
+                    cand_v.extend(fp_pwr_extra["fanout_vias"])
+                    new_disc_sig = _find_disconnected_edges(cand_t, cand_v, include_plane_nets=False)
+                    new_disc_plane_cnt = sum(len(_disc_plane_smd_pads(cand_t, cand_v, pn)) for pn in eco_plane_nets)
+                    new_det_mipi = _detoured_mipi_nets(cand_t)
+                    new_total_err = len(new_disc_sig) + new_disc_plane_cnt + len(new_det_mipi)
+                    # Monotonic quality guard: accept ONLY if total unrouted drops without degrading signals
+                    if new_total_err < cur_total_err and len(new_disc_sig) <= max(len(cur_disc_sig) + 2, 5):
+                        all_fr_tracks = cand_t
+                        all_fr_vias = cand_v
+                    else:
+                        break
+                    if new_total_err == 0 and not _sig_via_clear_viol_nets(all_fr_tracks, all_fr_vias):
+                        break
+
+            disc_edges = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=False)
+            if disc_edges:
+                rt_f, rv_f, still_u = _rescue_unrouted_fine_grid(
+                    pcb,
+                    disc_edges,
+                    all_fr_tracks,
+                    all_fr_vias,
+                    all_pads_route,
+                    vd_r,
+                    vh_r,
+                    has_fine_pitch=True,
+                    clearance_mil=fr_clr,
+                    fabrication=fab_r,
+                    plan_layers=pl_r,
+                    plan_widths=pw_r,
+                    deadline=monotonic() + (rescue_seconds if rescue_seconds is not None else 45.0),
+                )
+                all_fr_tracks.extend(rt_f)
+                all_fr_vias.extend(rv_f)
+                fr_rescued = len(disc_edges) - len(still_u)
+                if still_u:
+                    rem_sig = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=False)
+                    all_fr_tracks, all_fr_vias, rr_cnt = _ripup_one_blocker_rescue(
+                        all_fr_tracks, all_fr_vias, rem_sig, budget_s=45.0
+                    )
+                    fr_rescued += rr_cnt
+
+            # A9-03 MIPI/CSI excessive-skew unwind: if Freerouting detoured one leg of a MIPI/CSI diff pair
+            # by > 90 mil, shortest-path A* re-routes the detoured leg alongside its mate BEFORE trombone tuning!
+            len_by_n_uw: dict[str, float] = {}
+            for t_uw in all_fr_tracks:
+                if t_uw.net:
+                    len_by_n_uw[t_uw.net] = len_by_n_uw.get(t_uw.net, 0.0) + math.hypot(t_uw.x2 - t_uw.x1, t_uw.y2 - t_uw.y1)
+            pads_by_n_uw: dict[str, list[PcbPad]] = {}
+            for p_uw in all_pads_route:
+                if p_uw.net:
+                    pads_by_n_uw.setdefault(p_uw.net, []).append(p_uw)
+            seen_uw_pairs: set[tuple[str, str]] = set()
+            for n_uw in sorted(len_by_n_uw):
+                if not re.search(r"(CSI|MIPI)", n_uw, re.IGNORECASE):
+                    continue
+                for sp_u, sn_u in DIFF_SUFFIX_PAIRS:
+                    if n_uw.upper().endswith(sp_u):
+                        mate_uw = next((m for m in len_by_n_uw if m.upper() == (n_uw[: len(n_uw) - len(sp_u)] + sn_u).upper() and m != n_uw), None)
+                        if not mate_uw:
+                            continue
+                        pk_u = (min(n_uw, mate_uw), max(n_uw, mate_uw))
+                        if pk_u in seen_uw_pairs:
+                            continue
+                        seen_uw_pairs.add(pk_u)
+                        la_u, lb_u = len_by_n_uw[n_uw], len_by_n_uw[mate_uw]
+                        if abs(la_u - lb_u) > 90.0:
+                            long_n = n_uw if la_u > lb_u else mate_uw
+                            short_len = min(la_u, lb_u)
+                            lpads = pads_by_n_uw.get(long_n, [])
+                            if len(lpads) == 2 and not any(t.locked for t in all_fr_tracks if t.net == long_n):
+                                st_uw = [t for t in all_fr_tracks if t.net != long_n]
+                                sv_uw = [v for v in all_fr_vias if v.net != long_n]
+                                lw_u = max(fab_r.min_track_mil if fab_r else 6.0, (pw_r or {}).get(long_n, 0.0))
+                                rt_uw, rv_uw, still_uw = _rescue_unrouted_fine_grid(
+                                    pcb,
+                                    [(long_n, lpads[0], lpads[1], lw_u)],
+                                    st_uw,
+                                    sv_uw,
+                                    all_pads_route,
+                                    vd_r,
+                                    vh_r,
+                                    has_fine_pitch=True,
+                                    clearance_mil=fr_clr,
+                                    fabrication=fab_r,
+                                    plan_layers=pl_r,
+                                    plan_widths=pw_r,
+                                    deadline=monotonic() + 12.0,
+                                )
+                                if not still_uw:
+                                    new_len = sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in rt_uw)
+                                    if abs(new_len - short_len) + 20.0 < abs(la_u - lb_u):
+                                        all_fr_tracks = st_uw + rt_uw
+                                        all_fr_vias = sv_uw + rv_uw
+                                        len_by_n_uw[long_n] = new_len
+                        break
+
+            ko_rects_tune: list[tuple[float, float, float, float]] = [
+                (cx1 - 12.5, cy1 - 12.5, cx2 + 12.5, cy2 + 12.5)
+                for cx1, cy1, cx2, cy2 in (*pcb.cutouts, *pcb.footprint_holes)
+            ] + [
+                (r.bbox[0] - 5.0, r.bbox[1] - 5.0, r.bbox[2] + 5.0, r.bbox[3] + 5.0)
+                for r in pcb.regions
+                if r.layer_id in {1, 2, 12} and any(pt.upper() in {"TRACK", "ALL"} for pt in r.prohibit_types)
+            ]
+            all_fr_tracks, diff_tuned_fr = tune_diff_pair_lengths(
+                all_fr_tracks,
+                all_pads_route,
+                pcb.board_bbox,
+                all_vias=all_fr_vias,
+                clearance_mil=max(6.2, fr_clr + 0.3) if board_plan else 9.0,
+                keepout_rects=ko_rects_tune,
+            )
+
+            fr_pours: list[PourSpec] = []
+            fr_pour_stats: dict[str, Any] = {}
+            if with_fanout_and_pour:
+                fp_post = synthesize_post_route_fanout_and_pours(
+                    pcb,
+                    all_fr_tracks,
+                    all_fr_vias,
+                    include_plane_fanout=use_4l_plane_fanout,
+                    include_perimeter_stitch=True,
+                    include_pours=True,
+                )
+                all_fr_tracks.extend(fp_post["fanout_tracks"])
+                all_fr_vias.extend(fp_post["fanout_vias"])
+                fr_pours = fp_post["pours"]
+                fr_pour_stats = {
+                    **fp_post["stats"],
+                    "ep_thermal_vias_added": pre_ep_stats.get("ep_thermal_vias_added", 0) + fp_post["stats"].get("ep_thermal_vias_added", 0),
+                }
+
+                # If any GND / primary_4l_pwr pad still missed dogbone/BFS fanout, first try ripping 1-2 blocking
+                # signal net(s) to drop a dedicated local plane via straight into L2/L3 (2 passes), then fall back!
+                if use_4l_plane_fanout:
+                    for _pl_round in range(2):
+                        plane_disc = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=True)
+                        if not plane_disc:
+                            break
+                        all_fr_tracks, all_fr_vias, pv_cnt = _ripup_plane_via_rescue(
+                            all_fr_tracks, all_fr_vias, plane_disc, budget_s=45.0
+                        )
+                        fr_rescued += pv_cnt
+                        rem_pl = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=True)
+                        if not rem_pl:
+                            break
+                        rtp, rvp, still_p = _rescue_unrouted_fine_grid(
+                            pcb,
+                            rem_pl,
+                            all_fr_tracks,
+                            all_fr_vias,
+                            all_pads_route,
+                            vd_r,
+                            vh_r,
+                            has_fine_pitch=True,
+                            clearance_mil=fr_clr,
+                            fabrication=fab_r,
+                            plan_layers=pl_r,
+                            plan_widths=pw_r,
+                            deadline=monotonic() + 30.0,
+                        )
+                        all_fr_tracks.extend(rtp)
+                        all_fr_vias.extend(rvp)
+                        fr_rescued += len(rem_pl) - len(still_p)
+                        if pv_cnt == 0 and len(rtp) == 0:
+                            rem_pl2 = _find_disconnected_edges(all_fr_tracks, all_fr_vias, include_plane_nets=True)
+                            if rem_pl2:
+                                all_fr_tracks, all_fr_vias, rr_pl = _ripup_one_blocker_rescue(
+                                    all_fr_tracks, all_fr_vias, rem_pl2, budget_s=25.0
+                                )
+                                fr_rescued += rr_pl
+                            break
+
+            # Deduplicate coincident vias & snap track endpoints within 0.15 mil of same-net vias to exact via center
+            dedup_fr_vias: list[ViaSpec] = []
+            seen_fr_xy: set[tuple[int, int]] = set()
+            vias_by_net_snap: dict[str, list[tuple[float, float]]] = {}
+            for v_it in all_fr_vias:
+                vk = (int(round(v_it.x / 0.5)), int(round(v_it.y / 0.5)))
+                if vk not in seen_fr_xy:
+                    seen_fr_xy.add(vk)
+                    dedup_fr_vias.append(v_it)
+                    if v_it.net:
+                        vias_by_net_snap.setdefault(v_it.net, []).append((v_it.x, v_it.y))
+
+            snapped_fr_tracks: list[TrackSpec] = []
+            for t_it in all_fr_tracks:
+                nx1, ny1, nx2, ny2 = t_it.x1, t_it.y1, t_it.x2, t_it.y2
+                v_pts = vias_by_net_snap.get(t_it.net) if t_it.net else None
+                if v_pts:
+                    for vx_s, vy_s in v_pts:
+                        if abs(nx1 - vx_s) <= 0.15 and abs(ny1 - vy_s) <= 0.15:
+                            nx1, ny1 = vx_s, vy_s
+                        if abs(nx2 - vx_s) <= 0.15 and abs(ny2 - vy_s) <= 0.15:
+                            nx2, ny2 = vx_s, vy_s
+                if nx1 != t_it.x1 or ny1 != t_it.y1 or nx2 != t_it.x2 or ny2 != t_it.y2:
+                    snapped_fr_tracks.append(
+                        TrackSpec(t_it.net, t_it.layer_id, nx1, ny1, nx2, ny2, t_it.width, t_it.locked)
+                    )
+                else:
+                    snapped_fr_tracks.append(t_it)
+            all_fr_tracks = snapped_fr_tracks
+
+            patch_fr = PcbPatch(
+                clear_existing_tracks=True,
+                clear_existing_vias=True,
+                clear_existing_pours=with_fanout_and_pour,
+                tracks=all_fr_tracks,
+                vias=dedup_fr_vias,
+                pours=fr_pours,
+            )
+            written_fr = write_pcb_patch(project_path, patch_fr, out_path=out_path, target_pcb_uuid=pcb.uuid)
             from .provenance import record_build_provenance
 
             fab_extra: dict[str, Any] | None = None
@@ -2711,14 +4398,19 @@ def run_pcb_route_file(
                         "min_annular_ring_mil": fab.min_annular_ring_mil,
                     }
                 }
-            written_fr = Path(imp.get("written_path") or (out_path or project_path))
             record_build_provenance(written_fr, stage="pcb-route", extra=fab_extra)
             post_pcb = parse_pcb_from_docs(load_project_docs(written_fr), pcb_title=pcb.title)
             unr_check = compute_unrouted_nets(post_pcb)
             plan_check = _routing_plan_report(post_pcb, board_plan)
             return {
-                **imp,
                 "ok": unr_check["unrouted_net_count"] == 0 and plan_check["passed"],
+                "written_path": str(written_fr),
+                "tracks_written": len(all_fr_tracks),
+                "vias_written": len(dedup_fr_vias),
+                "pre_routed_crystal_nets": sorted(pre_xtal_nets),
+                "fine_grid_rescued": fr_rescued,
+                "diff_pairs_tuned": diff_tuned_fr,
+                "post_route_fanout_and_pours": fr_pour_stats,
                 "board_plan_check": plan_check if board_plan else None,
                 "engine": "freerouting",
                 "unrouted_net_count": unr_check["unrouted_net_count"],
@@ -2738,33 +4430,12 @@ def run_pcb_route_file(
     pre_fanout_tracks: list[TrackSpec] = []
     pre_fanout_vias: list[ViaSpec] = []
     pre_fanout_stats: dict[str, Any] = {}
-    use_4l_plane_fanout = is_4layer and with_fanout_and_pour and (board_plan is None or not board_plan.nets)
-    do_pre_plane_fanout = use_4l_plane_fanout
+    use_4l_plane_fanout_builtin = is_4layer and with_fanout_and_pour and (board_plan is None or not board_plan.nets)
+    do_pre_plane_fanout = use_4l_plane_fanout_builtin
     if do_pre_plane_fanout:
-        # Preserve only pad-valid AN2867 crystal tracks as obstacles during pre-route plane fanout so adjacent VDD/GND
-        # pins fan inward cleanly without phantom-blocking pads crossed by invalid candidate crystal tracks.
-        raw_xtal = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0)
-        all_p_check = [p for c in pcb.components.values() for p in c.pads]
-        pre_xtal_obstacles = [
-            sg
-            for sg in raw_xtal
-            if all(
-                op.net == sg.net
-                or op.layer_id not in {sg.layer_id, 12}
-                or _seg_to_rect_dist(
-                    sg.x1,
-                    sg.y1,
-                    sg.x2,
-                    sg.y2,
-                    op.x - op.width / 2.0,
-                    op.y - op.height / 2.0,
-                    op.x + op.width / 2.0,
-                    op.y + op.height / 2.0,
-                )
-                >= sg.width / 2.0 + 3.8
-                for op in all_p_check
-            )
-        ]
+        # Preserve only pad-valid pitch-adaptive AN2867 crystal tracks as obstacles during pre-route plane fanout
+        clr_pre = board_plan.fabrication.copper_clearance_mil if board_plan else 6.0
+        pre_xtal_obstacles, _ = _valid_pre_xtal(clr_pre)
         pre_fp = synthesize_post_route_fanout_and_pours(
             pcb,
             existing_tracks=pre_xtal_obstacles,
@@ -2792,7 +4463,7 @@ def run_pcb_route_file(
     pours: list[PourSpec] = []
     pour_stats: dict[str, Any] = {}
 
-    if with_fanout_and_pour and board_plan is not None and not use_4l_plane_fanout:
+    if with_fanout_and_pour and board_plan is not None and not use_4l_plane_fanout_builtin:
         if any(p.net == "GND" for c in pcb.components.values() for p in c.pads):
             x1, y1, x2, y2 = pcb.board_bbox
             inset = max(30.0, board_plan.fabrication.edge_clearance_mil)

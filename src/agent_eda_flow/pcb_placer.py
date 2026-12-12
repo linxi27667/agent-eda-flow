@@ -408,6 +408,12 @@ def solve_pcb_silkscreen(
                 return True
         return False
 
+    silk_font_by_des: dict[str, float] = {
+        s.text.strip(): max(25.0, float(s.font_size or 45.0))
+        for s in pcb.silk_texts
+        if s.text.strip() in comp_boxes
+    }
+
     for des in sorted_des:
         cx1, cy1, cx2, cy2, lid = comp_boxes[des]
         # Clamp overhanging edge connectors inside board margin for anchor derivation
@@ -417,8 +423,9 @@ def solve_pcb_silkscreen(
         ccy2 = min(by2 - board_margin, cy2)
         cx, cy = (ccx1 + ccx2) / 2.0, (ccy1 + ccy2) / 2.0
         bw, bh = max(10.0, ccx2 - ccx1), max(10.0, ccy2 - ccy1)
-        half_tw = max(18.0, len(des) * 11.5)
-        half_th = 16.0
+        fsize = silk_font_by_des.get(des, 40.0)
+        half_tw = max(18.0, len(des) * max(11.5, fsize * 0.275) + 1.0)
+        half_th = max(16.0, fsize * 0.425 + 1.0)
 
         chosen_pose: tuple[float, float, float] | None = None
 
@@ -1059,11 +1066,14 @@ def synthesize_an2867_crystal_tracks(
     placements: dict[str, tuple[float, float, float, int]] | None = None,
     *,
     width_mil: float = 10.0,
+    min_clearance_mil: float = 6.0,
 ) -> list[TrackSpec]:
-    """Synthesize `10 mil` `45°` zero-stub inline `L1` tracks `IC -> C_L.sig -> X.OSC` for every passive crystal cluster.
+    """Synthesize pitch-safe `45°` zero-stub inline `L1` tracks `IC -> [SeriesPart] -> C_L.sig -> X.OSC` for every crystal cluster.
 
-    Matches the Golden `X3 / X5` inline routing paradigm:
-      - Zero T-stubs (`IC -> C_L` pass-through -> `X`);
+    Matches the Golden `X3 / X5` inline routing paradigm and Astra §10.5 fine-pitch / series-part rules:
+      - Adapts local track width to IC pin pitch (`6.5 mil` on `0.35 mm` QFN-104 vs `10.0 mil` on `0.5 mm` LQFP/QFN-32);
+      - Traces through series tuning parts (e.g., `L3 24 nH` on `ESP32-C6 XTAL_P`: `IC -> L3 -> C_L -> X`);
+      - Zero T-stubs, zero signal vias, `locked=True` on passive oscillation nets;
       - 4-pad `SMD3225` diagonal `OSC` pad routed cleanly down `X`'s central inter-pad channel at `45°`.
     """
     tracks: list[TrackSpec] = []
@@ -1170,10 +1180,29 @@ def synthesize_an2867_crystal_tracks(
             continue
         x_pads = _world_pads_for_comp(pcb.components[xtal_des], (xx, xy, xang, xlid))
 
-        pa = next(((x, y) for x, y, _, _, pn, _ in ic_pads if pn == cl["net_a"]), None)
-        pb = next(((x, y) for x, y, _, _, pn, _ in ic_pads if pn == cl["net_b"]), None)
+        ic_net_a = str(cl.get("ic_net_a") or cl["net_a"])
+        ic_net_b = str(cl.get("ic_net_b") or cl["net_b"])
+        pa = next(((x, y) for x, y, _, _, pn, _ in ic_pads if pn == ic_net_a), None)
+        pb = next(((x, y) for x, y, _, _, pn, _ in ic_pads if pn == ic_net_b), None)
         if pa is None or pb is None:
             continue
+
+        # Pitch-adaptive crystal trace width (Astra §10.5): prevent 10 mil traces from violating clearance on 0.35 mm QFNs
+        pin_pitch = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+        min_peer_edge = 999.0
+        for p_pt, p_net in ((pa, ic_net_a), (pb, ic_net_b)):
+            for ox, oy, ow, oh, onet, _onum in ic_pads:
+                if onet == p_net:
+                    continue
+                dx_e = max(0.0, abs(p_pt[0] - ox) - ow / 2.0)
+                dy_e = max(0.0, abs(p_pt[1] - oy) - oh / 2.0)
+                d_e = math.hypot(dx_e, dy_e)
+                if d_e > 0.5 and d_e < min_peer_edge:
+                    min_peer_edge = d_e
+        max_w_pitch = (pin_pitch - min_clearance_mil - 1.5) if pin_pitch > 1.0 else width_mil
+        max_w_pad = (2.0 * (min_peer_edge - min_clearance_mil - 0.75)) if min_peer_edge < 900.0 else width_mil
+        cluster_w = round(max(4.5, min(width_mil, max_w_pitch, max_w_pad)) * 2.0) / 2.0
+
         mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
         if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
             nx, ny = (1.0 if mx >= ux else -1.0), 0.0
@@ -1200,7 +1229,13 @@ def synthesize_an2867_crystal_tracks(
         ) -> tuple[float, float]:
             return (round(u * b_nx + v * b_tx, 2), round(u * b_ny + v * b_ty, 2))
 
-        def _emit_poly(net: str, uv_pts: list[tuple[float, float]], b_lid: int = ulid, xy_fn: Any = _xy) -> None:
+        def _emit_poly(
+            net: str,
+            uv_pts: list[tuple[float, float]],
+            b_lid: int = ulid,
+            xy_fn: Any = _xy,
+            tr_w: float = cluster_w,
+        ) -> None:
             for k in range(len(uv_pts) - 1):
                 p1 = xy_fn(*uv_pts[k])
                 p2 = xy_fn(*uv_pts[k + 1])
@@ -1213,12 +1248,14 @@ def synthesize_an2867_crystal_tracks(
                             y1=p1[1],
                             x2=p2[0],
                             y2=p2[1],
-                            width=width_mil,
+                            width=tr_w,
+                            locked=True,
                         )
                     )
 
         u_xc, v_xc = _uv((xx, xy))
         is_4pad_xtal = len(pcb.components[xtal_des].pads) >= 4
+        series_refs = [r for r in (cl.get("series_parts") or []) if r in pcb.components]
 
         def _emit_uv_octi(net_o: str, ua: float, va: float, ub: float, vb: float) -> None:
             du_o, dv_o = ub - ua, vb - va
@@ -1230,12 +1267,44 @@ def synthesize_an2867_crystal_tracks(
                 vm = vb if abs(dv_o) <= abs(du_o) else va + math.copysign(diag_o, dv_o)
                 _emit_poly(net_o, [(ua, va), (um, vm), (ub, vb)])
 
-        for osc_net, cap_des, ic_pt in ((cl["net_a"], cl.get("cap_a"), pa), (cl["net_b"], cl.get("cap_b"), pb)):
+        def _emit_forward_leg(net_l: str, u0: float, v0: float, u1: float, v1: float) -> None:
+            du_l = u1 - u0
+            dv_l = v1 - v0
+            if du_l >= abs(dv_l) + 8.0:
+                u_knee = min(u0 + 22.0, u1 - abs(dv_l))
+                _emit_poly(net_l, [(u0, v0), (u_knee, v0), (u_knee + abs(dv_l), v1), (u1, v1)])
+            elif du_l > 0.0:
+                sgn_l = 1.0 if dv_l >= 0 else -1.0
+                _emit_poly(net_l, [(u0, v0), (u1, v0 + sgn_l * du_l), (u1, v1)])
+            else:
+                _emit_uv_octi(net_l, u0, v0, u1, v1)
+
+        for osc_net, ic_net, cap_des, ic_pt in (
+            (cl["net_a"], ic_net_a, cl.get("cap_a"), pa),
+            (cl["net_b"], ic_net_b, cl.get("cap_b"), pb),
+        ):
             x_pt = next(((x, y) for x, y, _, _, pn, _ in x_pads if pn == osc_net), None)
             if x_pt is None:
                 continue
-            u_ic, v_ic = _uv(ic_pt)
+            u_src, v_src = _uv(ic_pt)
             u_xt, v_xt = _uv(x_pt)
+
+            # Series component bridge (e.g., ESP32-C6 XTAL_P -> L3 24nH -> C_L -> X2)
+            if ic_net != osc_net:
+                sp_ic_pt: tuple[float, float] | None = None
+                sp_osc_pt: tuple[float, float] | None = None
+                for sp_ref in series_refs:
+                    sp_pads = _world_pads_for_comp(pcb.components[sp_ref], _get_placement(sp_ref))
+                    p_in = next(((x, y) for x, y, _, _, pn, _ in sp_pads if pn == ic_net), None)
+                    p_out = next(((x, y) for x, y, _, _, pn, _ in sp_pads if pn == osc_net), None)
+                    if p_in is not None and p_out is not None:
+                        sp_ic_pt, sp_osc_pt = p_in, p_out
+                        break
+                if sp_ic_pt is None or sp_osc_pt is None:
+                    continue
+                u_sp1, v_sp1 = _uv(sp_ic_pt)
+                _emit_forward_leg(ic_net, u_src, v_src, u_sp1, v_sp1)
+                u_src, v_src = _uv(sp_osc_pt)
 
             if cap_des and cap_des in pcb.components:
                 cap_pads = _world_pads_for_comp(pcb.components[cap_des], _get_placement(cap_des))
@@ -1245,16 +1314,7 @@ def synthesize_an2867_crystal_tracks(
 
             if c_pt is not None:
                 u_cp, v_cp = _uv(c_pt)
-                du1 = u_cp - u_ic
-                dv1 = v_cp - v_ic
-                if du1 >= abs(dv1) + 8.0:
-                    u_knee = min(u_ic + 22.0, u_cp - abs(dv1))
-                    _emit_poly(osc_net, [(u_ic, v_ic), (u_knee, v_ic), (u_knee + abs(dv1), v_cp), (u_cp, v_cp)])
-                elif du1 > 0.0:
-                    sgn = 1.0 if dv1 >= 0 else -1.0
-                    _emit_poly(osc_net, [(u_ic, v_ic), (u_cp, v_ic + sgn * du1), (u_cp, v_cp)])
-                else:
-                    _emit_uv_octi(osc_net, u_ic, v_ic, u_cp, v_cp)
+                _emit_forward_leg(osc_net, u_src, v_src, u_cp, v_cp)
 
                 # Leg 2: Cap.sig -> X.OSC (direct near-pad or 45-deg central channel glide to far diagonal pad!)
                 du2 = u_xt - u_cp
@@ -1274,12 +1334,12 @@ def synthesize_an2867_crystal_tracks(
                 else:
                     _emit_uv_octi(osc_net, u_cp, v_cp, u_xt, v_xt)
             else:
-                du = u_xt - u_ic
-                dv = v_xt - v_ic
+                du = u_xt - u_src
+                dv = v_xt - v_src
                 if du >= abs(dv):
-                    _emit_poly(osc_net, [(u_ic, v_ic), (u_xt - abs(dv), v_ic), (u_xt, v_xt)])
+                    _emit_poly(osc_net, [(u_src, v_src), (u_xt - abs(dv), v_src), (u_xt, v_xt)])
                 else:
-                    _emit_uv_octi(osc_net, u_ic, v_ic, u_xt, v_xt)
+                    _emit_uv_octi(osc_net, u_src, v_src, u_xt, v_xt)
 
     return tracks
 
@@ -1740,6 +1800,23 @@ def auto_place_pcb(
     conn_set = {d for d in comps if d.upper().startswith(("CN", "J", "USB", "RJ", "SIM", "TB")) and not d.upper().startswith("JP")}
 
     fine_pitch_ics = {d for d, c in comps.items() if len(c.pads) >= 32}
+    ultra_fine_ics: set[str] = set()
+    for _d_uf, _c_uf in comps.items():
+        if len(_c_uf.pads) < 64:
+            continue
+        _perim_uf = [p for p in _c_uf.pads if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)]
+        _min_g_uf = 999.0
+        for _i_uf in range(len(_perim_uf)):
+            _pa = _perim_uf[_i_uf]
+            for _j_uf in range(_i_uf + 1, len(_perim_uf)):
+                _pb = _perim_uf[_j_uf]
+                if _pa.layer_id != _pb.layer_id:
+                    continue
+                _g = max(abs(_pa.x - _pb.x) - (_pa.width + _pb.width) / 2.0, abs(_pa.y - _pb.y) - (_pa.height + _pb.height) / 2.0)
+                if _g < _min_g_uf:
+                    _min_g_uf = _g
+        if _min_g_uf < 7.5:
+            ultra_fine_ics.add(_d_uf)
 
     def _compute_hpwl(pos_map: dict[str, tuple[float, float, float, int]]) -> float:
         total = 0.0
@@ -1822,7 +1899,8 @@ def auto_place_pcb(
             for peer_d, ic_pad in ic_pads_by_net[cp.net]:
                 if peer_d == c_des or (c_des, peer_d) in existing_prox_pairs:
                     continue
-                proximity.append((c_des, peer_d, cp, ic_pad, 220.0))
+                prox_lim = 400.0 if peer_d in ultra_fine_ics else 220.0
+                proximity.append((c_des, peer_d, cp, ic_pad, prox_lim))
                 proximity_refs.add(c_des)
                 proximity_refs.add(peer_d)
                 existing_prox_pairs.add((c_des, peer_d))
@@ -2504,8 +2582,13 @@ def auto_place_pcb(
                     if ol0 != _la:
                         continue
                     bo = _exact_comp_bbox(comps[od], ox0, oy0, oa0)
-                    # Allow decoupling caps right beside their own reference IC (`_b`) with clean 6-mil courtyard!
-                    req_m = 6.0 if od == _b else 12.0
+                    # Preserve >= 100 mil escape moat around <= 0.40 mm ultra-fine QFN-104 ICs so decoupling caps
+                    # & REXT resistors leave 2 staggered via rows open around all 4 QFN perimeter edges!
+                    if od in ultra_fine_ics:
+                        req_m = 135.0
+                    else:
+                        # Allow decoupling caps right beside standard reference ICs (`_b`) with clean 6-mil courtyard!
+                        req_m = 6.0 if od == _b else 12.0
                     if _boxes_overlap_area(bc, bo, margin=req_m) > 0.0:
                         return True
                 return False

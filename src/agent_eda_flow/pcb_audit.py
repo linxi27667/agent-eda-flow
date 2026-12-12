@@ -29,10 +29,14 @@ def is_hv_net_name(net: str) -> bool:
     return bool(HV_NET_RE.search(stripped))
 VCAP_NET_RE = re.compile(r"(VCAP|VDDCR|PN532_DVDD)", re.IGNORECASE)
 XTAL_NET_RE = re.compile(r"(HSE|LSE|XTAL|OSC_IN|OSC_OUT|XI|XO)", re.IGNORECASE)
-RF_NET_RE = re.compile(r"^(ANT_|RF_|NFC_ANT|GNSS_ANT|4G_ANT)", re.IGNORECASE)
+RF_NET_RE = re.compile(r"(?:^(?:ANT_|RF_|NFC_ANT|GNSS_ANT|4G_ANT)|(?:_ANT|_RF_OUT|_RF_FEED|_RF_IN)$)", re.IGNORECASE)
 
 DIFF_SUFFIX_PAIRS = [
     ("_P", "_N"),
+    ("P0", "N0"),
+    ("P1", "N1"),
+    ("P2", "N2"),
+    ("P3", "N3"),
     ("P", "N"),
     ("_DP", "_DN"),
     ("DP", "DN"),
