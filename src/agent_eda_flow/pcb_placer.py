@@ -2994,6 +2994,7 @@ def run_pcb_place_file(
     auto_resize_board: bool = False,
     board_plan: BoardPlan | None = None,
     auto_plan: bool = False,
+    corner_radius_mil: float = 0.0,
 ) -> dict[str, Any]:
     from .quality_gate import audit_project_electrical_rules, audit_project_quality
 
@@ -3048,6 +3049,7 @@ def run_pcb_place_file(
         cutouts=plan["cutout_slots"],
         clear_existing_cutouts=bool(plan["cutout_slots"]),
         board_size_mil=plan["board_size_mil"] or auto_resized_for_plan,
+        board_corner_radius_mil=max(0.0, float(corner_radius_mil)),
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
     from .provenance import record_build_provenance

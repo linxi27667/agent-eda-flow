@@ -109,6 +109,7 @@ class PcbPatch:
     cutouts: list[CutoutSlotSpec] = field(default_factory=list)
     pours: list[PourSpec] = field(default_factory=list)
     board_size_mil: tuple[float, float] | None = None
+    board_corner_radius_mil: float = 0.0
     component_metadata_parents: dict[str, str] = field(default_factory=dict)
 
 
@@ -255,20 +256,47 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     existing["value"] = body.get("value")
                     rec_by_id.pop(key)
 
-    # Optional board outline resize (`board_size_mil`)
-    if patch.board_size_mil is not None:
-        bw, bh = patch.board_size_mil
-        rect_path = ["R", 0, round(bh, 3), round(bw, 3), round(bh, 3), 0, 0]
+    # Optional board outline resize (`board_size_mil`) and/or rounded corner radius (`board_corner_radius_mil`)
+    if patch.board_size_mil is not None or patch.board_corner_radius_mil > 0.0:
+        cr = round(max(0.0, float(patch.board_corner_radius_mil)), 3)
         updated_outline = False
         for key in ordered_ids:
             item = rec_by_id.get(key)
             if item and item[1] == "POLY" and item[3] and (int(item[3].get("layerId") or 0) == 11 or item[3].get("polyType") == "BOARD_OUTLINE"):
                 new_b = dict(item[3])
+                if patch.board_size_mil is not None:
+                    bw, bh = patch.board_size_mil
+                    rx0, ry0 = 0.0, round(bh, 3)
+                else:
+                    old_p = new_b.get("path")
+                    if isinstance(old_p, list) and len(old_p) >= 5 and old_p[0] == "R":
+                        rx0, ry0, bw, bh = float(old_p[1]), float(old_p[2]), float(old_p[3]), float(old_p[4])
+                    else:
+                        break
+                if cr > 0.0:
+                    x0, y0 = round(rx0, 3), round(ry0 - bh, 3)
+                    x1, y1 = round(rx0 + bw, 3), round(ry0, 3)
+                    r = round(min(cr, bw * 0.25, bh * 0.25), 3)
+                    rect_path = [
+                        round(x0 + r, 3), y0, "L", round(x1 - r, 3), y0,
+                        "ARC", 90, x1, round(y0 + r, 3), "L", x1, round(y1 - r, 3),
+                        "ARC", 90, round(x1 - r, 3), y1, "L", round(x0 + r, 3), y1,
+                        "ARC", 90, x0, round(y1 - r, 3), "L", x0, round(y0 + r, 3),
+                        "ARC", 90, round(x0 + r, 3), y0,
+                    ]
+                else:
+                    rect_path = ["R", round(rx0, 3), round(ry0, 3), round(bw, 3), round(bh, 3), 0, 0]
                 new_b["path"] = rect_path
                 rec_by_id[key] = (item[0], item[1], item[2], new_b)
                 updated_outline = True
                 break
-        if not updated_outline:
+        if not updated_outline and patch.board_size_mil is not None:
+            bw, bh = patch.board_size_mil
+            rect_path = (
+                ["R", 0, round(bh, 3), round(bw, 3), round(bh, 3), 0, 0, cr]
+                if cr > 0.0
+                else ["R", 0, round(bh, 3), round(bw, 3), round(bh, 3), 0, 0]
+            )
             nid = _rand_id()
             ordered_ids.append(nid)
             rec_by_id[nid] = (

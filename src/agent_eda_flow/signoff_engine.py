@@ -972,6 +972,8 @@ def plan_ground_stitch_vias(
     *,
     gnd_net: str = "GND",
     perimeter_pitch_mil: float = 350.0,
+    interior_pitch_mil: float = 0.0,
+    corner_keepout_mil: float = 150.0,
     edge_inset_mil: float = 75.0,
     via_diam_mil: float = 24.2,
     hole_diam_mil: float = 12.1,
@@ -995,6 +997,15 @@ def plan_ground_stitch_vias(
     def _is_clear(x: float, y: float) -> bool:
         if x < bx1 + 45.0 or x > bx2 - 45.0 or y < by1 + 45.0 or y > by2 - 45.0:
             return False
+        if corner_keepout_mil > 0.0:
+            if (x - bx1) + (y - by1) < corner_keepout_mil:
+                return False
+            if (bx2 - x) + (y - by1) < corner_keepout_mil:
+                return False
+            if (x - bx1) + (by2 - y) < corner_keepout_mil:
+                return False
+            if (bx2 - x) + (by2 - y) < corner_keepout_mil:
+                return False
         for cx1, cy1, cx2, cy2 in (*pcb.cutouts, *pcb.footprint_holes):
             if (cx1 - vr - 20.0) <= x <= (cx2 + vr + 20.0) and (cy1 - vr - 20.0) <= y <= (cy2 + vr + 20.0):
                 return False
@@ -1102,6 +1113,23 @@ def plan_ground_stitch_vias(
             if _try_add(rx, ry):
                 perimeter_added += 1
 
+    # 4. Optional staggered interior GND stitching via matrix (anchors pour pockets & eliminates floating islands)
+    interior_added = 0
+    if interior_pitch_mil >= 100.0:
+        ip = float(interior_pitch_mil)
+        ix_lo, ix_hi = bx1 + max(edge_inset_mil + 60.0, 140.0), bx2 - max(edge_inset_mil + 60.0, 140.0)
+        iy_lo, iy_hi = by1 + max(edge_inset_mil + 60.0, 140.0), by2 - max(edge_inset_mil + 60.0, 140.0)
+        row = 0
+        yy = iy_lo
+        while yy <= iy_hi:
+            xx = ix_lo + (0.5 * ip if row % 2 else 0.0)
+            while xx <= ix_hi:
+                if _try_add(xx, yy):
+                    interior_added += 1
+                xx += ip
+            yy += ip
+            row += 1
+
     return {
         "gnd_net": gnd_net,
         "via_spec_mil": [via_diam_mil, hole_diam_mil],
@@ -1111,6 +1139,7 @@ def plan_ground_stitch_vias(
             "companion_return_vias": companion_added,
             "pour_anchor_vias": pour_anchors_added,
             "perimeter_fence_vias": perimeter_added,
+            "interior_grid_vias": interior_added,
         },
     }
 
@@ -1274,11 +1303,19 @@ def run_ground_stitch_file(
     pcb_title: str | None = None,
     gnd_net: str = "GND",
     perimeter_pitch_mil: float = 350.0,
+    interior_pitch_mil: float = 0.0,
+    corner_keepout_mil: float = 150.0,
 ) -> dict[str, Any]:
     """Synthesize and write collision-free 24.2/12.1 mil GND stitching vias into `.eprj3` / `.epro2` / `.epcb2`."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    plan = plan_ground_stitch_vias(pcb, gnd_net=gnd_net, perimeter_pitch_mil=perimeter_pitch_mil)
+    plan = plan_ground_stitch_vias(
+        pcb,
+        gnd_net=gnd_net,
+        perimeter_pitch_mil=perimeter_pitch_mil,
+        interior_pitch_mil=interior_pitch_mil,
+        corner_keepout_mil=corner_keepout_mil,
+    )
     written = write_pcb_patch(
         project_path,
         PcbPatch(vias=plan["vias"]),

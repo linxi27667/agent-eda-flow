@@ -167,6 +167,7 @@ TOOLS: list[dict[str, Any]] = [
                 "auto_plan": {"type": "boolean", "description": "Auto-synthesize a Carbon-grade datasheet-v1 board-plan.auto.json when no board_plan_path is provided (recommended true on fresh boards)"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean", "description": "Auto-size board outline from total component footprint area (recommended true on fresh boards)"},
+                "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm)"},
             },
             "required": ["project_path"],
         },
@@ -456,6 +457,7 @@ TOOLS: list[dict[str, Any]] = [
                 "out_path": {"type": "string"},
                 "gnd_net": {"type": "string"},
                 "perimeter_pitch_mil": {"type": "number"},
+                "interior_pitch_mil": {"type": "number", "description": "Optional staggered interior GND stitching via matrix pitch in mil (e.g. 200-240 mil) to anchor outer copper pours and eliminate floating islands"},
             },
             "required": ["project_path"],
         },
@@ -855,6 +857,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             auto_resize_board=bool(args.get("auto_resize_board", False)),
             board_plan=bp,
             auto_plan=bool(args.get("auto_plan", False)),
+            corner_radius_mil=float(args.get("corner_radius_mil", 0.0)),
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -1004,6 +1007,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             out_path=op,
             gnd_net=str(args.get("gnd_net", "GND")),
             perimeter_pitch_mil=float(args.get("perimeter_pitch_mil", 350.0)),
+            interior_pitch_mil=float(args.get("interior_pitch_mil", 0.0)),
         )
     if name == "eda_pin_swap":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
