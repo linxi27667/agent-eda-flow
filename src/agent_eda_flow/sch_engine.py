@@ -453,7 +453,7 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                     continue
                 ax = float(abody.get("x") or 0.0)
                 ay = float(abody.get("y") or 0.0)
-                asz = float(abody.get("fontSize") or 7.0)
+                asz = float(abody.get("fontSize") or 8.5)
                 arot = float(abody.get("rotation") or 0.0)
                 aal = str(abody.get("align") or "LEFT_BOTTOM")
                 abb = est_text_bbox(ax, ay, aval, asz, arot, aal)
@@ -496,43 +496,168 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
 
 
 def settle_generated_terminal_labels(project: Path) -> int:
-    """Move conflicting terminal text without altering symbols or electrical records."""
+    """Relocate colliding schematic ATTR labels (terminals + components) without altering values or electrical records.
+
+    Works safely on both offline and live `SYS_LIB` schematics because it NEVER edits `ATTR.value`
+    (zero `ATTRMATCHCODE` impact) and NEVER modifies `COMPONENT`/`LINE`/`PIN` records.
+    """
     pages = {page.uuid: page for page in parse_schematics_from_docs(load_project_docs(project))}
     moved = 0
     for path in (project / "sch").rglob("*.esch2"):
         rows = path.read_text(encoding="utf-8-sig").splitlines()
         headers = [json.loads(row.split("||", 1)[0]) if "||" in row else {} for row in rows]
-        documents = (json.loads(row.split("||", 1)[1][:-1]) for row, head in zip(rows, headers, strict=True)
-                     if head.get("type") == "DOCHEAD")
+        documents = (
+            json.loads(row.split("||", 1)[1][:-1])
+            for row, head in zip(rows, headers, strict=True)
+            if head.get("type") == "DOCHEAD"
+        )
         header = next((doc for doc in documents if doc.get("docType") == "SCH_PAGE"), None)
         if not header or (sheet := pages.get(header.get("uuid"))) is None:
             continue
-        terminals = {part.comp_id: part for part in sheet.components if part.kind in {"power", "opc", "netport"}}
-        part_boxes = [part.bbox for part in sheet.components if part.kind == "part"]
-        placements = {}
+
+        comp_by_id = {part.comp_id: part for part in sheet.components}
+        terminals = {cid: p for cid, p in comp_by_id.items() if p.kind in {"power", "opc", "netport"}}
+        parts_map = {cid: p for cid, p in comp_by_id.items() if p.kind == "part"}
+        part_boxes_by_id = {cid: p.bbox for cid, p in parts_map.items()}
+        placements: dict[str, tuple[float, float, str | None]] = {}
         labels = [*sheet.texts, *sheet.attr_labels]
-        for label in sheet.attr_labels:
-            terminal = terminals.get(label.owner_id)
-            if terminal is None or label.kind != "attr:Name":
-                continue
-            others = [item.bbox for item in labels if item.owner_id != label.owner_id]
-            hits_label = any(rect_overlap(label.bbox, box, eps=2.2) for box in others)
-            hits_part = any(rect_overlap(label.bbox, pbox, eps=2.0) for pbox in part_boxes)
-            if not (hits_label or hits_part):
-                continue
-            for dx, dy in ((0, 10), (0, -10), (0, 20), (0, -20), (10, 0), (-10, 0),
-                           (15, 10), (-15, 10), (15, -10), (-15, -10), (0, 30), (0, -30), (25, 0), (-25, 0),
-                           (35, 10), (-35, 10), (35, -10), (-35, -10), (0, 40), (0, -40)):
-                x0, y0, x1, y1 = label.bbox
-                box = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
-                if (box[0] < 15 or box[1] < 15 or box[2] > sheet.width - 15 or box[3] > sheet.height - 15
-                        or any(rect_overlap(box, area, eps=2.2) for area in others)
-                        or any(rect_overlap(box, pbox, eps=2.0) for pbox in part_boxes)
-                        or any(seg_crosses_rect(ax, ay, bx, by, box) for _, ax, ay, bx, by in sheet.wires)):
+
+        # Precompute Bento inner frame rectangles so settled labels stay cleanly inside their frame
+        bento_rects = [
+            (r.x1, r.y1, r.x2, r.y2)
+            for r in sheet.rects
+            if r.x2 <= sheet.width + 25.0
+            and not (r.x1 <= 15.0 and r.x2 >= sheet.width - 15.0 and r.y1 <= 15.0 and r.y2 >= sheet.height - 15.0)
+        ]
+
+        def _owner_frame(
+            cx: float, cy: float, _bento_rects: list[tuple[float, float, float, float]] = bento_rects,
+        ) -> tuple[float, float, float, float] | None:
+            hits = [br for br in _bento_rects if br[0] <= cx <= br[2] and br[1] <= cy <= br[3]]
+            if not hits:
+                return None
+            return min(hits, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+
+        def _score_box(
+            box: tuple[float, float, float, float],
+            owner_id: str,
+            record_id: str,
+            is_terminal: bool,
+            frame_box: tuple[float, float, float, float] | None,
+            dist_cost: float,
+            *,
+            _sheet: ParsedSchSheet = sheet,
+            _labels: list[SchLabelItem] = labels,
+            _part_boxes: dict[str, tuple[float, float, float, float]] = part_boxes_by_id,
+        ) -> tuple[int, int, int, float]:
+            if box[0] < 15.0 or box[1] < 15.0 or box[2] > _sheet.width - 15.0 or box[3] > _sheet.height - 15.0:
+                return (999, 999, 999, dist_cost)
+            label_hits = 0
+            for item in _labels:
+                if item.record_id and item.record_id == record_id:
                     continue
-                placements[label.record_id] = (label.x + dx, label.y + dy)
-                label.bbox = box
-                break
+                if not item.record_id and item.owner_id == owner_id:
+                    continue
+                if rect_overlap(box, item.bbox, eps=1.8):
+                    label_hits += 1
+            body_hits = 0
+            for cid, pbox in _part_boxes.items():
+                if not is_terminal and cid == owner_id:
+                    # Component's own label may sit near its body, but penalize deeply intruding over own pins/center
+                    ov = rect_overlap(box, pbox, eps=3.0)
+                    if ov and ov[0] >= 6.0 and ov[1] >= 4.0:
+                        body_hits += 1
+                    continue
+                if rect_overlap(box, pbox, eps=1.8):
+                    body_hits += 2
+            wire_hits = sum(1 for _, ax, ay, bx, by in _sheet.wires if seg_crosses_rect(ax, ay, bx, by, box, margin=0.8))
+            frame_pen = 0
+            if frame_box is not None:
+                # Keep settled label inside its owner's Bento frame and below the purple header band
+                if box[0] < frame_box[0] + 4.0 or box[2] > frame_box[2] - 4.0 or box[1] < frame_box[1] + 4.0 or box[3] > frame_box[3] - 24.0:
+                    frame_pen = 1
+            return (body_hits + label_hits * 2 + wire_hits * 2, frame_pen, wire_hits + label_hits, dist_cost)
+
+        # Pass 1: Terminal labels (`power` / `opc` / `netport` Name)
+        # Pass 2: Component labels (`Designator` / `Value` / `Name`, prioritizing colliding or wire-crossed ones)
+        ordered_attrs = [
+            lb for lb in sheet.attr_labels
+            if lb.owner_id in terminals and lb.kind == "attr:Name"
+        ] + [
+            lb for lb in sheet.attr_labels
+            if lb.owner_id in parts_map and lb.kind in {"attr:Designator", "attr:Value", "attr:Name"}
+        ]
+
+        for label in ordered_attrs:
+            is_term = label.owner_id in terminals
+            owner = comp_by_id.get(label.owner_id)
+            if owner is None or not label.record_id:
+                continue
+            fbox = _owner_frame(owner.x, owner.y)
+            cur_score = _score_box(label.bbox, label.owner_id, label.record_id, is_term, fbox, 0.0)
+            if cur_score[0] == 0:
+                continue
+
+            best_score = cur_score
+            best_choice: tuple[float, float, str | None, tuple[float, float, float, float]] | None = None
+
+            if is_term:
+                candidates: list[tuple[float, float, str | None]] = [
+                    (label.x + dx, label.y + dy, None)
+                    for dx, dy in (
+                        (0, 10), (0, -10), (0, 20), (0, -20),
+                        (10, 0), (-10, 0), (15, 10), (-15, 10), (15, -10), (-15, -10),
+                        (0, 30), (0, -30), (25, 0), (-25, 0),
+                        (35, 10), (-35, 10), (35, -10), (-35, -10),
+                        (0, 40), (0, -40), (20, 20), (-20, 20), (20, -20), (-20, -20),
+                    )
+                ]
+            else:
+                pb = owner.bbox
+                px0, py0, px1, py1 = pb
+                pcx, pcy = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
+                y_slot = 0.0 if label.kind == "attr:Designator" else -12.0
+                # Cardinal clean placements around component body + local nudges
+                candidates = [
+                    (label.x + dx, label.y + dy, None)
+                    for dx, dy in (
+                        (0, 12), (0, -12), (12, 0), (-12, 0),
+                        (0, 22), (0, -22), (22, 0), (-22, 0),
+                        (15, 12), (-15, 12), (15, -12), (-15, -12),
+                        (0, 32), (0, -32), (32, 0), (-32, 0),
+                    )
+                ] + [
+                    (px1 + 5.0, pcy + y_slot + 6.0, "LEFT_MIDDLE"),
+                    (px0 - 5.0, pcy + y_slot + 6.0, "RIGHT_MIDDLE"),
+                    (pcx, py1 + (16.0 if label.kind == "attr:Designator" else 5.0), "CENTER_BOTTOM"),
+                    (pcx, py0 - (5.0 if label.kind == "attr:Designator" else 16.0), "CENTER_TOP"),
+                    (px1 + 8.0, py1 + 4.0, "LEFT_BOTTOM"),
+                    (px0 - 8.0, py1 + 4.0, "RIGHT_BOTTOM"),
+                    (px1 + 8.0, py0 - 4.0, "LEFT_TOP"),
+                    (px0 - 8.0, py0 - 4.0, "RIGHT_TOP"),
+                ]
+
+            for cx_c, cy_c, cal_c in candidates:
+                use_align = cal_c if cal_c is not None else label.align
+                cand_box = est_text_bbox(cx_c, cy_c, label.text, label.font_size, label.rotation, use_align)
+                if cand_box is None:
+                    continue
+                dist = math.hypot(cx_c - label.x, cy_c - label.y)
+                sc = _score_box(cand_box, label.owner_id, label.record_id, is_term, fbox, round(dist, 2))
+                if sc < best_score:
+                    best_score = sc
+                    best_choice = (round(cx_c, 2), round(cy_c, 2), cal_c, cand_box)
+                    if sc[0] == 0 and sc[1] == 0 and dist <= 20.0:
+                        break
+
+            if best_choice is not None and best_score[0] < cur_score[0]:
+                nx, ny, nal, nbox = best_choice
+                placements[label.record_id] = (nx, ny, nal)
+                label.x, label.y = nx, ny
+                if nal is not None:
+                    label.align = nal
+                label.bbox = nbox
+
         if not placements:
             continue
         for index, head in enumerate(headers):
@@ -540,7 +665,9 @@ def settle_generated_terminal_labels(project: Path) -> int:
                 continue
             prefix, raw = rows[index].split("||", 1)
             body = json.loads(raw[:-1])
-            body["x"], body["y"] = at
+            body["x"], body["y"] = at[0], at[1]
+            if at[2] is not None:
+                body["align"] = at[2]
             rows[index] = f"{prefix}||{json.dumps(body, ensure_ascii=False, separators=(',', ':'))}|"
             moved += 1
         path.write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -608,8 +735,9 @@ def audit_schematic_canvas(
                             }
                         )
 
-        # G_SCH3: Wire-through-label collisions
+        # G_SCH3: Wire-through-label collisions (free TEXTs + visible component/terminal ATTR labels)
         wire_hits = 0
+        attr_wire_hits = 0
         for _wid, x1, y1, x2, y2 in sh.wires:
             for lb in sh.texts:
                 if seg_crosses_rect(x1, y1, x2, y2, lb.bbox, margin=1.2):
@@ -620,6 +748,17 @@ def audit_schematic_canvas(
                                 "gate": "G_SCH3_WIRE_THROUGH_TEXT",
                                 "sheet": sh.title,
                                 "msg": f"Wire ({x1:.0f},{y1:.0f})->({x2:.0f},{y2:.0f}) crosses text '{lb.text[:28]}' on '{sh.title}'",
+                            }
+                        )
+            for lb in sh.attr_labels:
+                if seg_crosses_rect(x1, y1, x2, y2, lb.bbox, margin=1.0):
+                    attr_wire_hits += 1
+                    if attr_wire_hits <= 5:
+                        warnings.append(
+                            {
+                                "gate": "G_SCH3B_WIRE_THROUGH_ATTR",
+                                "sheet": sh.title,
+                                "msg": f"Wire ({x1:.0f},{y1:.0f})->({x2:.0f},{y2:.0f}) crosses label {lb.owner_desc}='{lb.text[:24]}' on '{sh.title}'",
                             }
                         )
 
@@ -721,6 +860,7 @@ def audit_schematic_canvas(
                 "red_callouts": len(red_callouts),
                 "text_collisions": text_collisions,
                 "wire_text_hits": wire_hits,
+                "attr_wire_hits": attr_wire_hits,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -735,6 +875,8 @@ def audit_schematic_canvas(
             "avg_parts_per_sheet": round(total_parts / max(1, len(sheets)), 1),
             "sparse_sheets": [r["sheet"] for r in sheet_reports if r["parts"] < 4],
             "total_wires": sum(r["wires"] for r in sheet_reports),
+            "total_text_collisions": sum(r["text_collisions"] for r in sheet_reports),
+            "total_attr_wire_hits": sum(r["attr_wire_hits"] for r in sheet_reports),
             "error_count": len(errors),
             "warning_count": len(warnings),
         },

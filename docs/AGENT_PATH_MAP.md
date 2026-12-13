@@ -1,4 +1,4 @@
-# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v2.0.0` · 50 CLI / 53 MCP Agent Path & Coding Map）
+# AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v3.7` · 协议基线 `v2.0.0` · 50 CLI / 53 MCP + `.eext` 扩展）
 
 For new release candidates, start with [the datasheet and assembly quality contract](DESIGN_QUALITY.md). This profile uses the same CLI and MCP path.
 
@@ -83,14 +83,16 @@ flowchart TD
 agent-eda-flow/
 ├── AGENTS.md                        # 所有 AI Agent 进仓第一读（硬规矩 + 快速入口）
 ├── docs/AGENT_PATH_MAP.md           # 本文件：6 阶段执行路径图 + 源码编码地图
-├── skills/agent-eda-flow/           # 内嵌硬件工程专家知识库（SKILL.md + 14 篇实战手册 + pcb-design-workflow.md）
+├── extension/                       # v3.7 嘉立创 EDA 专业版零权限伴生扩展（extension.json / src / dist / iframe）
+├── scripts/build_extension.py       # Python -> 扩展单源同步、图标生成、.eext 打包与 jlc-ext.com 合规校验
+├── skills/agent-eda-flow/           # 内嵌硬件工程专家知识库（SKILL.md + 16 篇实战手册 + pcb-design-workflow.md）
 ├── evals/                           # 多模型同任务卡兼容评测（tasks.json / multi_model_bench.py / RESULTS.md）
 ├── examples/                        # 4 套开源 .eprj3 测试基准 + board-plan 样例
-├── tests/                           # 全量回归门禁（含 test_v120_production_readiness.py）
+├── tests/                           # 全量回归门禁（含 test_v370_extension_and_schematic_layout.py 等）
 └── src/agent_eda_flow/
     ├── [入口与宿主接入层]
-    │   ├── cli.py                   # 49 子命令 `agent-eda` CLI 统一路由
-    │   ├── mcp_server.py            # 52 工具 JSON-RPC stdio MCP 服务（首工具 eda_get_roadmap）
+    │   ├── cli.py                   # 50 子命令 `agent-eda` CLI 统一路由
+    │   ├── mcp_server.py            # 53 工具 JSON-RPC stdio MCP 服务（首工具 eda_get_roadmap）
     │   └── mcp_installer.py         # 安全原子安装 MCP 到 WorkBuddy/Cursor/Claude/Codex/Antigravity
     │
     ├── [Phase 0 · 环境/规范/器件真值/叠层]
@@ -100,10 +102,13 @@ agent-eda-flow/
     │   ├── eda_client_bridge.py     # SYS_LIB 引脚内省、原生 DRC/重建铺铜/截图/导出、工作区建档发布（client-project）与安全开窗（client-open）（禁用自动布线）
     │   └── si_pi_engine.py          # 17 套嘉立创叠层 50/90/100Ω 阻抗反演 + IPC-2152 载流/压降
     │
-    ├── [Phase 1 · 原厂手册级原理图建图/多单元拆分/正交直连/增量改版/物理与 PinMux 校验]
-    │   ├── sch_builder.py           # 结构化多页原理图构建与零 PCB 漂移增量 ECO（sch-build / sch-patch，分层 structural/electrical/pinmux_ok）
-    │   ├── sch_topology_layout.py   # v2.0.0 原厂手册级原理图引擎：>=48 脚自动 Multi-Unit 拆分、垂直退耦/梳状母线、横向 A3/A2/A1 布局与无碰撞正交直连
-    │   ├── sch_engine.py            # 6 门禁画布审计、按图幅自适应缩放的图外 #D60000 布局面板、A2/A1 四色标注与文档导出
+    ├── [Phase 1 · 自适应 A4/A3 零重叠原理图建图/多单元拆分/正交直连/增量改版/物理与 PinMux 校验]
+    │   ├── sch_builder.py           # 结构化多页原理图构建（preset="carbon" 自适应 A4/A3）与零 PCB 漂移增量 ECO
+    │   ├── carbon_decomposer.py     # 多路电源树/独立小外设/混合 HMI+Strap/去耦阵自动原子 Bento 拆解器
+    │   ├── carbon_topologies.py     # Sync Buck / LDO / 晶振 / 工业光耦 / 接口原厂手册级专用微拓扑绘制
+    │   ├── sch_topology_layout.py   # 自适应 A4/A3 打包（640×210 标题栏保护）、>=48 脚 Multi-Unit 拆分与无碰撞正交直连
+    │   ├── sch_engine.py            # 全局 ATTR 零重叠避让引擎、6+ 门禁画布审计、图外 #D60000 布局面板与四色标注
+    │   ├── power_graph.py           # 电源拓扑图分析、四阶轨压传播与去耦/耐压一致性底座
     │   ├── blocks.py                # 24 套已核验工业/物联网 EMC 积木库实例化
     │   ├── mcu_pinmux_validator.py  # STM32/ESP32 外设、封装引脚边界与 PinMux/AF 合法性门禁
     │   ├── audit.py                 # 网表电气/单端悬空/浪涌耐压倒推/LCSC 合规审查
@@ -116,6 +121,7 @@ agent-eda-flow/
     │   ├── board_plan.py            # `board-plan.json` 合同校验、锚点/焊盘邻近性/线层/制造阈值验算
     │   ├── pin_swap.py              # PinMux 安全约束 MCU 四边零交叉换脚编译器
     │   ├── workflow_compiler.py     # `roadmap`、9 阶状态机 `workflow-check`、ASCII 分区、同构克隆、6 波次规划
+    │   ├── pcb_macros.py            # 工业 PLC 8 区 & 双裸片多核 SoC 6 区自动宏布局与 `layout_score` 评分器
     │   └── pcb_placer.py            # SA 布局 + 工业宏（Buck/INA226/水平继电器/MCU护城河）+ AN2867晶振 + 铣槽 + 丝印求解
     │
     ├── [Phase 3 · 规则驱动四层布线与差分等长]
@@ -129,6 +135,7 @@ agent-eda-flow/
     ├── [Phase 5 · 终局再 Layout 微调、铺铜、DRC、LVS 与固件交接]
     │   ├── auto_layout.py           # 端到端串联编排与重试控制器（受 board-plan 约束保护）
     │   ├── review_runner.py         # 上下文经济型一键总审（review_snapshot）与 HTML 签核台
+    │   ├── quality_gate.py          # 数据手册外部 PDF 溯源档案与多维质量门禁校验器
     │   ├── pcb_audit.py             # 10 门禁 4 层 PCB 红圈 SVG 审计器
     │   ├── signoff_engine.py        # 6 重物理签核（RF 残桩/3W/绿油桥/丝印/0-via/Gate S6）+ 缝合地孔 + 四联 SVG
     │   ├── tapeout_signoff.py       # 始终生效 S2.5 3D 铜皮 LVS + Gerber/Drill/BOM/CPL 四源物理反向签核
@@ -156,4 +163,6 @@ agent-eda-flow/
 | 增加 PCB 布局宏、区隔或禁布/铣槽规则 | `pcb_placer.py` / `board_plan.py` | 跑 `tests/test_board_plan.py` + `tests/test_v090_workflow_compiler.py` + `tests/test_v120_production_readiness.py` |
 | 优化四层扇出、布线器或差分等长 | `pcb_router.py` / `specctra_dsn.py` | **严禁引入 EasyEDA `autoRouting`**；跑全量 `pytest` + 确认 `0` `ARTWORK_SHORT` |
 | 调整丝印避障或新增丝印门禁 | `pcb_placer.py` + `signoff_engine.py` | 跑 `uv run pytest tests/test_silkscreen_v3.py` |
+| 优化原理图紧凑拆块、选纸或零重叠标注 | `carbon_decomposer.py` / `carbon_topologies.py` / `sch_topology_layout.py` / `sch_engine.py` | 跑 `tests/test_v370_extension_and_schematic_layout.py` + `tests/test_design_quality.py` + `tests/test_v200_datasheet_sch_and_modular_pcb.py` |
+| 更新嘉立创专业版伴生扩展（`.eext`） | `extension/` + `scripts/build_extension.py` | 跑 `uv run python scripts/build_extension.py` + `node scripts/check-ui-slop.cjs --offline-strict extension/iframe` + `tests/test_v370_extension_and_schematic_layout.py` |
 | 新增 MCP 工具或 CLI 子命令 | 业务逻辑模块 -> `cli.py` + `mcp_server.py` | 更新 `README.md` / `AGENTS.md` / `tests/test_agent_eda_flow.py` 工具总数并跑 `evals/multi_model_bench.py --mode deterministic-mcp` |

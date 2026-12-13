@@ -64,9 +64,19 @@ def _is_conn(net: str) -> bool:
     return u not in {"", "NC", "DNC", "N/C"}
 
 
+_NON_PWR_SIGNAL_SUFFIX_RE = re.compile(
+    r"(?:_EN|_FB|_SW|_LX|_PG|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|"
+    r"_DRV|_GATE|_PWM|_STAT|_FAULT|_GOOD|_OK|_MODE|_SYNC|_RST|_CLK|_DATA|_SDA|_SCL|"
+    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE)$",
+    re.IGNORECASE,
+)
+
+
 def _is_pwr(net: str) -> bool:
     u = str(net or "").strip().upper()
-    return bool(u and not _is_gnd(u) and PWR_RE.match(u))
+    if not u or _is_gnd(u) or _NON_PWR_SIGNAL_SUFFIX_RE.search(u):
+        return False
+    return bool(PWR_RE.match(u))
 
 
 def _pin_side_and_rank(pnum: str, pname: str, net: str, mpn: str) -> tuple[str, int]:
@@ -220,9 +230,9 @@ def _detect_ldo(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float
 
     placed: dict[str, tuple[float, float, int]] = {u_ref: (0.0, 0.0, 0)}
     for i, c_ref in enumerate(in_caps):
-        _put_2p(placed, rows, c_ref, -100.0 - i * 65.0, -40.0, vin)
+        _put_2p(placed, rows, c_ref, -105.0 - i * 80.0, -40.0, vin)
     for i, c_ref in enumerate(out_caps):
-        _put_2p(placed, rows, c_ref, 100.0 + i * 65.0, -40.0, vout)
+        _put_2p(placed, rows, c_ref, 105.0 + i * 80.0, -40.0, vout)
 
     # Pin columns: VIN/EN/GND on LEFT, VOUT/NC on RIGHT (bottom-to-top)
     left_pins = [k for k, v in u_pins.items() if v in {gnd, vin}]
@@ -1694,9 +1704,17 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
     vin_net = u_pins[vin_pin]
     # Remaining pins: EN (typically Pin 1) & FB (typically Pin 5)
     rem_pins = [k for k in u_pins if k not in {sw_pin, vin_pin, *gnd_pins}]
-    fb_pin = next(
-        (k for k in rem_pins if any(r.startswith("R") and u_pins[k] in rows[r].values() and vout_net in rows[r].values() for r in rows)),
-        "5" if "5" in rem_pins else (rem_pins[-1] if rem_pins else None),
+
+    def _has_fb_divider(pin_k: str) -> bool:
+        pnet = u_pins[pin_k]
+        has_top = any(r.startswith("R") and pnet in rows[r].values() and vout_net in rows[r].values() for r in rows)
+        has_bot = any(r.startswith("R") and pnet in rows[r].values() and gnd in rows[r].values() for r in rows)
+        return has_top and has_bot
+
+    fb_pin = (
+        next((k for k in rem_pins if _has_fb_divider(k)), None)
+        or next((k for k in rem_pins if "FB" in u_pins[k] or "ADJ" in u_pins[k]), None)
+        or ("5" if "5" in rem_pins else (rem_pins[-1] if rem_pins else None))
     )
     en_pin = next((k for k in rem_pins if k != fb_pin), None)
     fb_net = u_pins[fb_pin] if fb_pin else ""
@@ -1708,6 +1726,19 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
     r_bot = _between(rows, ("R",), fb_net, gnd) if fb_net else []
     c_ff = _between(rows, ("C",), vout_net, fb_net) if fb_net else []
     r_en = _between(rows, ("R",), vin_net, en_net) if (en_net and en_net != vin_net) else []
+    r_en_rail = vin_net
+    if not r_en and en_net and en_net != vin_net:
+        # Also allow EN pull-up tied to another valid power rail (e.g., VDD_3V3 self-hold or auxiliary rail)
+        for r_cand in rows:
+            if not r_cand.startswith("R") or r_cand in {*r_top, *r_bot}:
+                continue
+            rvals = list(rows[r_cand].values())
+            if en_net in rvals:
+                other = next((v for v in rvals if v != en_net), "")
+                if other and _is_pwr(other):
+                    r_en = [r_cand]
+                    r_en_rail = other
+                    break
     r_en_pd = _between(rows, ("R",), en_net, gnd) if (en_net and en_net != vin_net and not _is_pwr(en_net)) else []
     r_sense = [
         r for r in rows
@@ -1725,30 +1756,30 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
     u_rot = 180 if (vin_pin == "4" and sw_pin == "3") else 0
     placed: dict[str, tuple[float, float, int]] = {u_ref: (0.0, 0.0, u_rot)}
     for i, c_ref in enumerate(in_caps):
-        _put_2p(placed, rows, c_ref, -100.0 - i * 65.0, -45.0, vin_net)
+        _put_2p(placed, rows, c_ref, -105.0 - i * 80.0, -45.0, vin_net)
     if r_en:
-        _put_2p(placed, rows, r_en[0], -100.0 - len(in_caps) * 65.0, 35.0, vin_net)
+        _put_2p(placed, rows, r_en[0], -105.0 - len(in_caps) * 80.0, 35.0, r_en_rail)
     if r_en_pd:
-        _put_2p(placed, rows, r_en_pd[0], -100.0 - len(in_caps) * 65.0, -45.0, en_net)
+        _put_2p(placed, rows, r_en_pd[0], -105.0 - len(in_caps) * 80.0, -45.0, en_net)
 
     # Power inductor L immediately RIGHT of LX pin, aligned horizontally with LX (`y = +10` at rot=180)
     l_y = 10.0 if u_rot == 180 else -10.0
-    _put_2p(placed, rows, l_ref, 100.0, l_y, sw_net, horizontal=True)
+    _put_2p(placed, rows, l_ref, 105.0, l_y, sw_net, horizontal=True)
 
     # Output capacitors vertically in a clean comb to the right of L
     for i, c_ref in enumerate(out_caps):
-        _put_2p(placed, rows, c_ref, 180.0 + i * 65.0, -45.0, vout_net)
+        _put_2p(placed, rows, c_ref, 190.0 + i * 80.0, -45.0, vout_net)
 
     # Feedback divider column to the right of output capacitors (R_top directly above R_bot!)
-    fb_x = 180.0 + max(1, len(out_caps)) * 65.0
+    fb_x = 190.0 + max(1, len(out_caps)) * 80.0
     if r_top:
         _put_2p(placed, rows, r_top[0], fb_x, -15.0, vout_net)
     if r_bot:
         _put_2p(placed, rows, r_bot[0], fb_x, -85.0, fb_net)
     if c_ff:
-        _put_2p(placed, rows, c_ff[0], fb_x + 55.0, -15.0, vout_net)
+        _put_2p(placed, rows, c_ff[0], fb_x + 65.0, -15.0, vout_net)
     if r_sense:
-        _put_2p(placed, rows, r_sense[0], fb_x + (115.0 if c_ff else 75.0), l_y, vout_net, horizontal=True)
+        _put_2p(placed, rows, r_sense[0], fb_x + (125.0 if c_ff else 80.0), l_y, vout_net, horizontal=True)
 
     topo = {
         "kind": "sync_buck",
@@ -1771,6 +1802,7 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         "r_bot": r_bot,
         "c_ff": c_ff,
         "r_en": r_en,
+        "r_en_rail": r_en_rail,
         "r_en_pd": r_en_pd,
         "r_sense": r_sense,
     }
@@ -1883,18 +1915,20 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
                 wires.append((vin, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (in_x - 15.0, over_y), (in_x - 15.0, vin_y)]))
         elif t.get("r_en"):
             ren_ref = t["r_en"][0]
-            ren_vx, ren_vy = term(ren_ref, vin)
+            en_rail = t.get("r_en_rail") or vin
+            ren_vx, ren_vy = term(ren_ref, en_rail)
             ren_ex, ren_ey = term(ren_ref, en)
-            wires.append((vin, [(ren_vx, ren_vy), (ren_vx, ren_vy + 15.0)]))
-            flags.append((vin, (ren_vx, ren_vy + 15.0), "up"))
+            wires.append((en_rail, [(ren_vx, ren_vy), (ren_vx, ren_vy + 15.0)]))
+            flags.append((en_rail, (ren_vx, ren_vy + 15.0), "up"))
             if e_side < 0:
                 wires.append((en, [(ex, ey), (ren_ex, ey), (ren_ex, ren_ey)]))
                 if t.get("r_en_pd"):
                     rtx, rty = term(t["r_en_pd"][0], en)
                     wires.append((en, [(rtx, rty), (rtx, ey)]))
             else:
-                over_y = max(in_y, sw_y, vin_y) + 45.0
-                wires.append((en, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (ren_ex, over_y), (ren_ex, ren_ey)]))
+                over_y = max(in_y, sw_y, vin_y, ren_vy + 30.0) + 15.0
+                en_drop_x = ren_ex + 25.0
+                wires.append((en, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (en_drop_x, over_y), (en_drop_x, ren_ey), (ren_ex, ren_ey)]))
                 if t.get("r_en_pd"):
                     rtx, rty = term(t["r_en_pd"][0], en)
                     wires.append((en, [(rtx, rty), (rtx, ren_ey)]))
@@ -1944,7 +1978,7 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
                 wires.append((fb, [(cf_fx, cf_fy), (cf_fx, tap_y), (rt_fx, tap_y)]))
             fb_lane_y = gnd_bus_y - 25.0
             fb_drop_x = rt_fx + 20.0
-            fb_turn_x = fbx + fb_side * 20.0
+            fb_turn_x = fbx + fb_side * 30.0
             wires.append((fb, [(rt_fx, tap_y), (fb_drop_x, tap_y), (fb_drop_x, fb_lane_y), (fb_turn_x, fb_lane_y), (fb_turn_x, fby), (fbx, fby)]))
             if "DCDC" in fb or "EXT" in fb or "MCU" in fb:
                 opc_x = (max(rt_fx, term(t["c_ff"][0], fb)[0]) if t["c_ff"] else rt_fx) + 35.0

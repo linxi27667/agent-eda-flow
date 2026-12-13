@@ -428,12 +428,13 @@ def _compact_block_on_paper(
     local: dict[str, tuple[float, float, int]], flat: dict[str, dict[str, Any]], paper: tuple[int, int],
     *, compact: bool = False,
 ) -> dict[str, tuple[float, float, int]]:
-    """Fit an oversized block using rows while retaining its role-based order and orientations."""
-    work_width, work_height = paper[0] - (220 if compact else 300), paper[1] - (220 if compact else 275)
+    """Fit an oversized block using balanced rows while preserving generous label spacing."""
+    work_width = min(paper[0] - (220 if compact else 300), 820 if compact else paper[0] - 300)
+    work_height = paper[1] - (220 if compact else 275)
     ids = sorted(local, key=lambda ref: (round(-local[ref][1] / 120), local[ref][0], ref))
     sizes = {ref: _estimate_part_size(flat[ref], local[ref][2], compact=compact) for ref in ids}
-    h_gap = 45 if compact else 85
-    v_gap = 38 if compact else 55
+    h_gap = 75 if compact else 85
+    v_gap = 55 if compact else 65
     for width in (work_width, work_width - 120, work_width - 240):
         rows: list[list[str]] = [[]]
         used = 0.0
@@ -823,9 +824,9 @@ def plan_landscape_bento_placements(
             cur_ry = 0.0
             caps_in_row = 0
             max_per_row = 8
-            comb_dx = 65.0
-            rail_gap = 85.0
-            comb_dy = 115.0
+            comb_dx = 80.0
+            rail_gap = 95.0
+            comb_dy = 120.0
             for _rail, cap_list in sorted(decoupling_by_rail.items()):
                 rem_caps = [c for c in cap_list if c not in assigned]
                 if not rem_caps:
@@ -860,41 +861,60 @@ def plan_landscape_bento_placements(
                     comb_lane[cid] = (120.0 + col_i * 80.0, -row_i * 150.0, rot_of[cid])
                 _commit_lane(comb_lane, gap_below=90.0)
 
-        # 5. Pattern D: Any remaining standalone pull-ups / dividers / shunts (stacked neatly!)
+        # 5. Pattern D: Any remaining standalone pull-ups / dividers / shunts (wrapped cleanly with net-width pitch!)
         rem_pullups = [p for lst in pullup_by_net.values() for p in lst if p not in assigned]
         rem_shunts = [p for lst in shunt_gnd_by_net.values() for p in lst if p not in assigned]
         if rem_pullups or rem_shunts:
             # First detect vertical voltage dividers (`R_top` sharing net with `R_bot/C_bot`)
             div_lane: dict[str, tuple[float, float, int]] = {}
-            dx_cur = 120.0
             shunt_set = set(rem_shunts)
-            div_step = 70.0 if compact_sections else 120.0
-            solo_step = 60.0 if compact_sections else 100.0
             div_top_y = 45.0 if compact_sections else 60.0
             div_bot_y = -40.0 if compact_sections else -50.0
+            cols_items: list[tuple[str, str | None, str]] = []
+            seen_d: set[str] = set()
             for pu in list(rem_pullups):
-                if pu in assigned or pu in div_lane:
+                if pu in assigned or pu in seen_d:
                     continue
                 pu_sig = next(
                     (n for n in flat[pu]["pins"].values() if n and not is_power_up_fn(n) and not is_gnd_down_fn(n)),
-                    None,
+                    "",
                 )
                 mate = next(
-                    (sh for sh in shunt_gnd_by_net.get(pu_sig or "", []) if sh in shunt_set and sh not in div_lane),
+                    (sh for sh in shunt_gnd_by_net.get(pu_sig or "", []) if sh in shunt_set and sh not in seen_d),
                     None,
                 )
+                seen_d.add(pu)
                 if mate:
-                    div_lane[pu] = (dx_cur, div_top_y, rot_of[pu])
-                    div_lane[mate] = (dx_cur, div_bot_y, rot_of[mate])
-                    dx_cur += div_step
-                else:
-                    div_lane[pu] = (dx_cur, 0.0, rot_of[pu])
-                    dx_cur += solo_step
+                    seen_d.add(mate)
+                cols_items.append((pu, mate, str(pu_sig or "")))
             for sh in rem_shunts:
-                if sh not in assigned and sh not in div_lane:
-                    div_lane[sh] = (dx_cur, 0.0, rot_of[sh])
-                    dx_cur += solo_step
-            _commit_lane(div_lane, gap_below=80.0)
+                if sh not in assigned and sh not in seen_d:
+                    sh_sig = next(
+                        (n for n in flat[sh]["pins"].values() if n and not is_power_up_fn(n) and not is_gnd_down_fn(n)),
+                        "",
+                    )
+                    seen_d.add(sh)
+                    cols_items.append((sh, None, str(sh_sig or "")))
+
+            max_sig_len = max((len(sig) for _, _, sig in cols_items), default=8)
+            col_step = (
+                max(105.0, min(160.0, round((max_sig_len * 6.8 + 45.0) / 10.0) * 10.0))
+                if compact_sections
+                else max(110.0, min(165.0, round((max_sig_len * 6.8 + 50.0) / 10.0) * 10.0))
+            )
+            max_per_row = 4 if (compact_sections and len(cols_items) >= 5) else 5
+            has_divider_pair = any(m is not None for _, m, _ in cols_items)
+            row_step = 185.0 if has_divider_pair else 135.0
+            for idx_it, (first_p, mate_p, _sig) in enumerate(cols_items):
+                row_i, col_i = divmod(idx_it, max_per_row)
+                cx_i = 120.0 + col_i * col_step
+                cy_base = -row_i * row_step
+                if mate_p:
+                    div_lane[first_p] = (cx_i, cy_base + div_top_y, rot_of[first_p])
+                    div_lane[mate_p] = (cx_i, cy_base + div_bot_y, rot_of[mate_p])
+                else:
+                    div_lane[first_p] = (cx_i, cy_base, rot_of[first_p])
+            _commit_lane(div_lane, gap_below=85.0)
 
         if block_placements and any(pid in block_placements for pid in pids):
             if not all(pid in block_placements for pid in pids):
@@ -1074,12 +1094,13 @@ def plan_landscape_bento_placements(
 
 def pack_printed_sheets(
     sch: dict, blocks: list[dict], source_sheets: list[int], sheet_names: list[str],
-    groups: list[dict] | None, paper: tuple[int, int],
+    groups: list[dict] | None, paper: tuple[int, int], *, paper_mode: str = "A3",
 ) -> list[str]:
-    """Compose finished functional blocks on A3 without scaling content or changing wires.
+    """Compose finished functional blocks onto A4/A3 sheets without scaling content or changing wires.
 
-    Supports both explicit `frame.sheetGroups` and automatic per-sheet grouping (`groups=None`),
-    with Carbon-style column-first channel stacking and safe outward Bento row equalization.
+    Supports both explicit `frame.sheetGroups`, automatic per-sheet grouping (`groups=None`),
+    and per-sheet adaptive A4->A3 sizing when `paper_mode == "A4-A3"` (uses compact A4 whenever
+    all blocks of a topic fit cleanly on 1 A4 page, upgrading to A3 only when needed).
     """
     group_names: dict[int, str] = {}
     ordered_topics: set[str] = set()
@@ -1103,14 +1124,8 @@ def pack_printed_sheets(
             primitives.setdefault(item["sheet"], []).append((item, coordinate))
 
     margin = 40
-    top = math.floor((paper[1] - 35) / 10) * 10
     bottom = 40
     gutter = 10
-    right = math.floor((paper[0] - 35) / 10) * 10
-    usable_h = top - bottom
-    # Use top-down coordinates for packing. The native EasyEDA A3 title table
-    # occupies the lower-right ~560 x 190 corner only, so blocks can use the lower-left cleanly.
-    title_table = (right - 560, usable_h - 190, right, usable_h)
     bounds: dict[int, tuple[int, int, int, int]] = {}
     for index, block in enumerate(blocks):
         frame = sch["frames"][str(index + 1)]
@@ -1122,8 +1137,19 @@ def pack_printed_sheets(
         y2 = math.ceil(max([frame[3], *(y + 10 for _, y in points)]) / 10) * 10
         bounds[index] = (x1, y1, x2 - x1, y2 - y1)
 
-    def _simulate_pack(order: list[int], *, ordered: bool, col_first: bool) -> list[list[tuple[int, int, int, int, int]]]:
+    def _paper_geom(dim: tuple[int, int]) -> tuple[int, int, int, tuple[int, int, int, int]]:
+        p_top = math.floor((dim[1] - 35) / 10) * 10
+        p_right = math.floor((dim[0] - 35) / 10) * 10
+        p_usable_h = p_top - bottom
+        # Native EasyEDA A4/A3 title table occupies the lower-right ~630 x 205 corner (keep generous margin!).
+        p_title = (p_right - 640, p_usable_h - 210, p_right, p_usable_h)
+        return p_top, p_right, p_usable_h, p_title
+
+    def _simulate_pack(
+        order: list[int], *, ordered: bool, col_first: bool, dim: tuple[int, int], allow_fail: bool = False,
+    ) -> list[list[tuple[int, int, int, int, int]]] | None:
         """Return list of pages, each containing `(block_index, dest_x, y_down, width, height)`."""
+        _p_top, p_right, p_usable_h, p_title = _paper_geom(dim)
         pages_occ: list[list[tuple[int, int, int, int]]] = [[]]
         pages_res: list[list[tuple[int, int, int, int, int]]] = [[]]
         for index in order:
@@ -1134,7 +1160,7 @@ def pack_printed_sheets(
                 if ordered and page_no < len(pages_occ) - 1:
                     continue
                 page = pages_occ[page_no] if page_no < len(pages_occ) else []
-                obstacles = [title_table, *page]
+                obstacles = [p_title, *page]
                 candidates_x = sorted({margin, *(rx2 + gutter for _, _, rx2, _ in page)})
                 candidates_y = sorted({0, *(ry2 + gutter for _, _, _, ry2 in page)})
                 if col_first:
@@ -1145,8 +1171,8 @@ def pack_printed_sheets(
                     (
                         (x, y)
                         for x, y in grid
-                        if x + width <= right
-                        and y + height <= usable_h
+                        if x + width <= p_right
+                        and y + height <= p_usable_h
                         and all(x + width <= left_b or y + height <= top_b or x >= right_b or y >= bot_b for left_b, top_b, right_b, bot_b in obstacles)
                     ),
                     None,
@@ -1159,7 +1185,9 @@ def pack_printed_sheets(
                     placed_pg = page_no
                     break
             if placed_loc is None:
-                raise ValueError(f"A3 functional section {blocks[index]['title']} needs {width} × {height}")
+                if allow_fail:
+                    return None
+                raise ValueError(f"{paper_mode} functional section {blocks[index]['title']} needs {width} × {height}")
             dx_p, dy_p = placed_loc
             pages_occ[placed_pg].append((dx_p - gutter, dy_p - gutter, dx_p + width, dy_p + height))
             pages_res[placed_pg].append((index, dx_p, dy_p, width, height))
@@ -1184,6 +1212,42 @@ def pack_printed_sheets(
                         bonus += 1
         return bonus
 
+    def _best_pack_for_dim(
+        indices: list[int], *, ordered: bool, dim: tuple[int, int], allow_fail: bool = False,
+    ) -> list[list[tuple[int, int, int, int, int]]] | None:
+        if ordered:
+            plan_col = _simulate_pack(indices, ordered=True, col_first=True, dim=dim, allow_fail=allow_fail)
+            plan_row = _simulate_pack(indices, ordered=True, col_first=False, dim=dim, allow_fail=allow_fail)
+            if plan_col is None:
+                return plan_row
+            if plan_row is None:
+                return plan_col
+            return plan_col if len(plan_col) <= len(plan_row) else plan_row
+        orderings = [
+            list(indices),
+            sorted(indices, key=lambda idx: (-bounds[idx][2] * bounds[idx][3], idx)),
+            sorted(indices, key=lambda idx: (-bounds[idx][3], -bounds[idx][2], idx)),
+            sorted(indices, key=lambda idx: (-bounds[idx][2], -bounds[idx][3], idx)),
+            sorted(indices, key=lambda idx: (-max(bounds[idx][2], bounds[idx][3]), -bounds[idx][2] * bounds[idx][3], idx)),
+        ]
+        best_plan = None
+        best_score = None
+        for ord_idx in orderings:
+            for cf in (True, False):
+                cand = _simulate_pack(ord_idx, ordered=False, col_first=cf, dim=dim, allow_fail=allow_fail)
+                if cand is None:
+                    continue
+                last_area = sum(w * h for _, _, _, w, h in cand[-1])
+                max_y_used = max((y + h for pg in cand for _, _, y, _, h in pg), default=0)
+                max_x_used = max((x + w for pg in cand for _, x, _, w, _ in pg), default=0)
+                consec = _consecutive_col_bonus(cand)
+                bbox_area = max_x_used * max_y_used
+                score = (len(cand), -consec, -last_area if len(cand) > 1 else bbox_area, max_y_used)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_plan = cand
+        return best_plan
+
     output_names: list[str] = []
     for title, indices in indices_by_topic.items():
         first_page = len(output_names)
@@ -1194,35 +1258,21 @@ def pack_printed_sheets(
             and max(bounds[i][3] for i in indices) - min(bounds[i][3] for i in indices) <= 80
         )
         ordered = (title in ordered_topics) or is_uniform_channels
-        if ordered:
-            # Prefer column-first stacking (Carbon CH0-CH3 left col, CH4-CH7 right col) unless row-first uses fewer pages
-            plan_col = _simulate_pack(indices, ordered=True, col_first=True)
-            plan_row = _simulate_pack(indices, ordered=True, col_first=False)
-            chosen_pages = plan_col if len(plan_col) <= len(plan_row) else plan_row
-        else:
-            # Evaluate classic 2D bin-packing sort orders + original input order x 2 heuristics (<1 ms)
-            # and pick fewest pages, rewarding consecutive vertical multi-channel stacking (Carbon DO/RLY!).
-            orderings = [
-                list(indices),
-                sorted(indices, key=lambda idx: (-bounds[idx][2] * bounds[idx][3], idx)),
-                sorted(indices, key=lambda idx: (-bounds[idx][3], -bounds[idx][2], idx)),
-                sorted(indices, key=lambda idx: (-bounds[idx][2], -bounds[idx][3], idx)),
-                sorted(indices, key=lambda idx: (-max(bounds[idx][2], bounds[idx][3]), -bounds[idx][2] * bounds[idx][3], idx)),
-            ]
-            best_plan = None
-            best_score = None
-            for ord_idx in orderings:
-                for cf in (True, False):
-                    cand = _simulate_pack(ord_idx, ordered=False, col_first=cf)
-                    last_area = sum(w * h for _, _, _, w, h in cand[-1])
-                    max_y_used = max((y + h for pg in cand for _, _, y, _, h in pg), default=0)
-                    consec = _consecutive_col_bonus(cand)
-                    score = (len(cand), -consec, -last_area if len(cand) > 1 else max_y_used)
-                    if best_score is None or score < best_score:
-                        best_score = score
-                        best_plan = cand
-            assert best_plan is not None
-            chosen_pages = best_plan
+
+        # Adaptive A4->A3 sizing: prefer compact A4 (1170x825) whenever all topic blocks fit cleanly on 1 A4 page!
+        chosen_dim = paper
+        chosen_pages: list[list[tuple[int, int, int, int, int]]] | None = None
+        if paper_mode == "A4-A3":
+            a4_dim = (1170, 825)
+            a4_cand = _best_pack_for_dim(indices, ordered=ordered, dim=a4_dim, allow_fail=True)
+            if a4_cand is not None and len(a4_cand) == 1:
+                chosen_dim = a4_dim
+                chosen_pages = a4_cand
+        if chosen_pages is None:
+            chosen_pages = _best_pack_for_dim(indices, ordered=ordered, dim=chosen_dim, allow_fail=False)
+            assert chosen_pages is not None
+
+        top, _right, usable_h, title_table = _paper_geom(chosen_dim)
 
         for page_no, placements in enumerate(chosen_pages):
             output_names.append(title if page_no == 0 else f"{title} {page_no + 1}")
@@ -1539,14 +1589,15 @@ def route_datasheet_schematic_wires(
         tx: float, ty: float, net: str, *, port_dx: int = 0, flag_kind: str = ""
     ) -> tuple[float, float, float, float]:
         if port_dx != 0:
-            reach = max(_port_reach(net, 95.0), 22.0 + len(str(net)) * 6.2)
-            return (tx, ty - 4.0, tx + reach, ty + 4.0) if port_dx > 0 else (tx - reach, ty - 4.0, tx, ty + 4.0)
+            reach = max(_port_reach(net, 95.0), 22.0 + len(str(net)) * 6.4)
+            # Keep half-height strictly < 5.0 mil so adjacent 10-mil IC pins never block each other!
+            return (tx, ty - 4.4, tx + reach, ty + 4.4) if port_dx > 0 else (tx - reach, ty - 4.4, tx, ty + 4.4)
         if flag_kind == "up":
-            hw = max(16.0, len(net) * 2.6)
-            return (tx - hw, ty, tx + hw, ty + 18.0)
+            hw = max(18.0, len(net) * 3.0)
+            return (tx - hw, ty, tx + hw, ty + 20.0)
         if flag_kind == "down":
-            hw = max(16.0, len(net) * 2.6)
-            return (tx - hw, ty - 18.0, tx + hw, ty)
+            hw = max(18.0, len(net) * 3.0)
+            return (tx - hw, ty - 20.0, tx + hw, ty)
         return (tx - 6.0, ty - 6.0, tx + 6.0, ty + 6.0)
 
     def _record_terminal(s_no: int, tx: float, ty: float, net: str, *, port_dx: int = 0, flag_kind: str = "") -> None:
@@ -1617,6 +1668,13 @@ def route_datasheet_schematic_wires(
             for pt in ((ex["x1"], ex["y1"]), (ex["x2"], ex["y2"])):
                 if _point_to_seg_dist(pt[0], pt[1], x1, y1, x2, y2) < 3.0:
                     return False
+        # 5. In strict-runway passes, avoid slicing across already-placed foreign terminal text boxes
+        if protect_pin_runways:
+            for tx1, ty1, tx2, ty2, tnet in terminal_bboxes_by_sheet.get(s_no, []):
+                if tnet == net:
+                    continue
+                if _seg_intersects_rect(x1, y1, x2, y2, (tx1, ty1, tx2, ty2), margin=0.0):
+                    return False
         return True
 
     def _terminal_pos_is_safe(
@@ -1665,6 +1723,24 @@ def route_datasheet_schematic_wires(
             if check_terminal_overlaps:
                 for ox1, oy1, ox2, oy2, _onet in terminal_bboxes_by_sheet.get(s_no, []):
                     if min(px2, ox2) - max(px1, ox1) > 1.5 and min(py2, oy2) - max(py1, oy1) > 1.5:
+                        return False
+                # Also prevent OPC/flag text from landing directly across existing wires (e.g. vertical trunks!)
+                text_rect = (
+                    (tx + 4.0, py1, px2, py2)
+                    if port_dx > 0
+                    else (
+                        (px1, py1, tx - 4.0, py2)
+                        if port_dx < 0
+                        else ((px1, py1 + 2.0, px2, py2) if flag_kind == "up" else (px1, py1, px2, py2 - 2.0))
+                    )
+                )
+                for ex in segs_by_sheet.get(s_no, []):
+                    if ex["net"] == net and (
+                        _pt_eq((ex["x1"], ex["y1"]), (tx, ty), eps=1.0)
+                        or _pt_eq((ex["x2"], ex["y2"]), (tx, ty), eps=1.0)
+                    ):
+                        continue
+                    if _seg_intersects_rect(ex["x1"], ex["y1"], ex["x2"], ex["y2"], text_rect, margin=0.0):
                         return False
         return True
 
@@ -2115,14 +2191,14 @@ def route_datasheet_schematic_wires(
                     bus_x = col_x + dx_p * bus_off
                     if rkind == "up":
                         trunk_y0 = rpins[0]["y"]
-                        trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 15.0)
-                        flag_x = bus_x + dx_p * (up_idx * 30.0)
+                        trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 25.0)
+                        flag_x = bus_x + dx_p * (up_idx * 45.0)
                         flag_y = trunk_y1 + 10.0
                         extra_segs = [(bus_x, trunk_y1, flag_x, trunk_y1), (flag_x, trunk_y1, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y1, bus_x, flag_y)]
                     else:
-                        trunk_y0 = min(rpins[0]["y"] - 25.0, min_side_y - 25.0 - dn_idx * 15.0)
+                        trunk_y0 = min(rpins[0]["y"] - 25.0, min_side_y - 25.0 - dn_idx * 25.0)
                         trunk_y1 = rpins[-1]["y"]
-                        flag_x = bus_x + dx_p * (dn_idx * 30.0)
+                        flag_x = bus_x + dx_p * (dn_idx * 45.0)
                         flag_y = trunk_y0 - 10.0
                         extra_segs = [(bus_x, trunk_y0, flag_x, trunk_y0), (flag_x, trunk_y0, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y0, bus_x, flag_y)]
 
@@ -2158,7 +2234,7 @@ def route_datasheet_schematic_wires(
                     shared_comb_buses += 1
                     break
             if max_used_off > 0.0:
-                dense_ic_opc_min_stub[(s_no, ic_ref, 1 if dx_p > 0 else -1)] = max_used_off + 30.0
+                dense_ic_opc_min_stub[(s_no, ic_ref, 1 if dx_p > 0 else -1)] = max_used_off + 35.0
 
     # --- Phase B: Direct Point-to-Point Orthogonal Intra-Block Signal Routing ---
     for s_no, pins_on_sheet in sorted(sheet_pins.items()):
@@ -2489,10 +2565,10 @@ def route_datasheet_schematic_wires(
                 side = dx_p if abs(dx_p) > 0.5 else (-1.0 if p["x"] <= p["cx"] else 1.0)
                 placed = False
                 if abs(dy_p) > 0.5:
-                    # Vertical signal pin on shunt/pullup: short vertical exit then horizontal port
-                    for vy_off in (15.0, 25.0, 10.0, 35.0, 50.0, 65.0):
+                    # Vertical signal pin on shunt/pullup: staggered vertical exit then horizontal port
+                    for vy_off in (15.0, 30.0, 45.0, 20.0, 35.0, 55.0, 70.0, 90.0):
                         ny = py + dy_p * vy_off
-                        for slen in (30.0, 45.0, -30.0, 60.0, -45.0, 80.0, -80.0, 110.0, -110.0):
+                        for slen in (-25.0, 25.0, -40.0, 40.0, -60.0, 60.0, -85.0, 85.0, -110.0, 110.0):
                             tx = px + slen
                             p_dx = 1 if slen > 0 else -1
                             if (
@@ -2514,9 +2590,9 @@ def route_datasheet_schematic_wires(
                     opc_kind = _infer_opc_kind(net, p.get("name", ""))
                     min_stub = dense_ic_opc_min_stub.get((s_no, p["ref"], p_dx), 25.0)
                     cand_slens = (
-                        (min_stub, min_stub + 15.0, min_stub + 30.0, min_stub + 45.0)
+                        (min_stub, min_stub + 15.0, min_stub + 30.0, min_stub + 45.0, min_stub + 65.0)
                         if min_stub > 25.0
-                        else (25.0, 35.0, 45.0, 20.0, 55.0, 15.0)
+                        else (25.0, 35.0, 45.0, 20.0, 55.0, 70.0, 15.0)
                     )
                     for slen in cand_slens:
                         tx = px + side * slen

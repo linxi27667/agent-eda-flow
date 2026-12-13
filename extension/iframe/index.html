@@ -1,0 +1,1091 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentEDA-Flow 硬件签核与阻抗助手</title>
+  <style>
+    :root {
+      --bg-canvas: #F6F5F0;
+      --bg-card: #FFFFFF;
+      --bg-subtle: #F9F8F4;
+      --bg-head: #EFECE4;
+      --border: #DFDDD4;
+      --ink-1: #141517;
+      --ink-2: #3C4047;
+      --ink-3: #666B75;
+      --accent: #0E6B47;
+      --accent-tint: #EAF5EF;
+      --accent-border: #B7DEC9;
+      --copper: #9A5B13;
+      --copper-tint: #FEF7EC;
+      --copper-border: #F2D2A2;
+      --err: #B42318;
+      --err-tint: #FEF2F2;
+      --err-border: #FECACA;
+      --font-sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg-canvas);
+      color: var(--ink-1);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: auto;
+    }
+
+    .shell {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 14px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink-1);
+    }
+
+    .ver-pill {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--accent);
+      background: var(--accent-tint);
+      border: 1px solid var(--accent-border);
+      border-radius: 4px;
+      padding: 1px 7px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .env-meta {
+      font-size: 12px;
+      color: var(--ink-3);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+
+    .tab-btn {
+      appearance: none;
+      background: var(--bg-card);
+      color: var(--ink-2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      min-width: 0;
+      flex-shrink: 0;
+      white-space: nowrap;
+      font-family: var(--font-sans);
+    }
+
+    .tab-btn:hover {
+      background: var(--bg-subtle);
+      color: var(--ink-1);
+    }
+
+    .tab-btn.active {
+      background: var(--accent);
+      color: #FFFFFF;
+      border-color: var(--accent);
+    }
+
+    .panel {
+      display: none;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel.active {
+      display: flex;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px 16px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink-1);
+    }
+
+    .caption {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .controls-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--ink-2);
+      font-weight: 600;
+      min-width: 0;
+    }
+
+    select, input[type="number"], input[type="text"] {
+      height: 32px;
+      padding: 4px 9px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg-card);
+      color: var(--ink-1);
+      font-size: 13px;
+      font-family: var(--font-mono);
+    }
+
+    .btn {
+      appearance: none;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--ink-1);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-family: var(--font-sans);
+    }
+
+    .btn:hover { background: var(--bg-subtle); }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #FFFFFF;
+      border-color: var(--accent);
+    }
+
+    .btn-primary:hover { background: #0B583A; }
+
+    .btn-sm {
+      height: 26px;
+      padding: 0 8px;
+      font-size: 12px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .kpi {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--ink-3);
+      margin-bottom: 4px;
+    }
+
+    .kpi-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink-1);
+    }
+
+    .kpi-sub {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: var(--ink-3);
+      margin-top: 2px;
+    }
+
+    .kpi.pass { background: var(--accent-tint); border-color: var(--accent-border); }
+    .kpi.pass .kpi-val { color: var(--accent); }
+    .kpi.warn { background: var(--copper-tint); border-color: var(--copper-border); }
+    .kpi.warn .kpi-val { color: var(--copper); }
+    .kpi.err { background: var(--err-tint); border-color: var(--err-border); }
+    .kpi.err .kpi-val { color: var(--err); }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg-card);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    th {
+      background: var(--bg-head);
+      color: var(--ink-2);
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--bg-subtle); }
+
+    .mono { font-family: var(--font-mono); }
+
+    .sev-tag {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .sev-error { background: var(--err-tint); color: var(--err); border-color: var(--err-border); }
+    .sev-warn { background: var(--copper-tint); color: var(--copper); border-color: var(--copper-border); }
+    .sev-pass { background: var(--accent-tint); color: var(--accent); border-color: var(--accent-border); }
+
+    .dropzone {
+      border: 1px dashed #9A988E;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      padding: 18px 16px;
+      text-align: center;
+      cursor: pointer;
+    }
+
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: var(--accent-tint);
+    }
+
+    .notice {
+      padding: 9px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .notice.ok { background: var(--accent-tint); border-color: var(--accent-border); color: var(--accent); }
+    .notice.err { background: var(--err-tint); border-color: var(--err-border); color: var(--err); }
+
+    .cmd-box {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+      color: var(--ink-1);
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--ink-3);
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>AgentEDA-Flow 硬件签核与阻抗助手</h1>
+        <span class="ver-pill" id="verPill">v3.7.0</span>
+      </div>
+      <div class="env-meta" id="envMeta">正在检测编辑器上下文...</div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="impedance" type="button">17套叠层阻抗与载流</button>
+      <button class="tab-btn" data-tab="bom" type="button">基础库 BOM 省费体检</button>
+      <button class="tab-btn" data-tab="dfm" type="button">PCB 工艺红线快检</button>
+      <button class="tab-btn" data-tab="report" type="button">签核报告 JSON 画布定位</button>
+    </nav>
+
+    <!-- Tab 1: Impedance & IPC-2152 -->
+    <section class="panel active" id="panel-impedance">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">嘉立创真实叠层阻抗规则表（单一真源同步）</h2>
+            <p class="caption" id="stackupDesc">覆盖 2/4/6 层常见免费与高速工艺叠层，数据直接由 AgentEDA-Flow 电磁求解器导出。</p>
+          </div>
+          <label class="field">
+            选择嘉立创叠层型号
+            <select id="stackupSelect"></select>
+          </label>
+        </div>
+
+        <div class="kpi-grid" id="impKpis"></div>
+
+        <div class="table-wrap" style="margin-top: 12px;">
+          <table>
+            <thead>
+              <tr>
+                <th>阻抗目标</th>
+                <th>模式与参考间距</th>
+                <th>推荐线宽 (mil)</th>
+                <th>推荐线宽 (mm)</th>
+                <th>求解阻抗 (Ω)</th>
+              </tr>
+            </thead>
+            <tbody id="impTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">IPC-2152 走线载流、铜阻与直流压降速算</h2>
+            <p class="caption">实时核算外层 / 内层电源主干温升与压降，快速拦截电源咽喉瓶颈。</p>
+          </div>
+        </div>
+        <div class="controls-row">
+          <label class="field">线宽 (mil)<input id="ipcWidth" type="number" min="3" max="500" step="1" value="20" /></label>
+          <label class="field">走线长度 (mil)<input id="ipcLen" type="number" min="50" max="20000" step="50" value="1000" /></label>
+          <label class="field">铜厚 (oz)
+            <select id="ipcCu">
+              <option value="0.5">0.5 oz (内层)</option>
+              <option value="1.0" selected>1.0 oz (常规外层)</option>
+              <option value="2.0">2.0 oz (重铜外层)</option>
+            </select>
+          </label>
+          <label class="field">层位置
+            <select id="ipcLayer">
+              <option value="outer" selected>外层 (Top/Bottom)</option>
+              <option value="inner">内层 (Inner)</option>
+            </select>
+          </label>
+          <label class="field">允许温升 ΔT (°C)<input id="ipcDt" type="number" min="5" max="60" step="5" value="20" /></label>
+          <label class="field">负载电流 (A)<input id="ipcLoad" type="number" min="0.05" max="30" step="0.1" value="1.5" /></label>
+        </div>
+        <div class="kpi-grid" id="ipcKpis" style="margin-top: 12px;"></div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Basic-Library BOM Cost Saver -->
+    <section class="panel" id="panel-bom">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">立创 SMT 基础库省费体检（SCH / PCB 通用）</h2>
+            <p class="caption">扫描当前打开的原理图或 PCB，比对内置立创基础库阻容/二极管，点击位号直飞画布定位。</p>
+          </div>
+          <div class="controls-row">
+            <button class="btn btn-primary" id="btnScanBom" type="button">扫描当前文档 BOM</button>
+          </div>
+        </div>
+        <div id="bomStatus" class="notice">点击「扫描当前文档 BOM」开始体检；在嘉立创 EDA 原理图或 PCB 页内自动读取真实器件列表。</div>
+        <div class="kpi-grid" id="bomKpis" style="margin-top: 10px;"></div>
+        <div class="table-wrap" style="margin-top: 10px;">
+          <table>
+            <thead>
+              <tr>
+                <th>位号</th>
+                <th>当前阻容值 / 名称</th>
+                <th>封装</th>
+                <th>当前料号</th>
+                <th>推荐基础库替代</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="bomTableBody">
+              <tr><td colspan="6" class="caption">尚未执行扫描。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: PCB Lightweight DFM Quick Audit -->
+    <section class="panel" id="panel-dfm">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">PCB 工艺红线轻量快检（嘉立创免费工艺基准）</h2>
+            <p class="caption">纯前端离线扫描收费微孔（&lt; 0.30 mm 孔 / &lt; 0.50 mm 盘）、超细走线（&lt; 4.0 mil）与基础工艺项。</p>
+          </div>
+          <div class="controls-row">
+            <button class="btn btn-primary" id="btnScanDfm" type="button">扫描当前 PCB</button>
+          </div>
+        </div>
+        <div id="dfmStatus" class="notice">在嘉立创 EDA PCB 编辑页中点击「扫描当前 PCB」即可秒出快检清单。</div>
+        <div class="kpi-grid" id="dfmKpis" style="margin-top: 10px;"></div>
+        <div class="table-wrap" style="margin-top: 10px;">
+          <table>
+            <thead>
+              <tr>
+                <th>级别</th>
+                <th>规则项</th>
+                <th>目标</th>
+                <th>详细说明</th>
+                <th>画布定位</th>
+              </tr>
+            </thead>
+            <tbody id="dfmTableBody">
+              <tr><td colspan="5" class="caption">尚未执行扫描。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: AgentEDA-Flow Signoff Report JSON Locator -->
+    <section class="panel" id="panel-report">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">AgentEDA-Flow 签核报告 JSON 画布飞检定位（Click-to-Locate）</h2>
+            <p class="caption">拖入本地 `review` / `signoff` / `pcb-audit` / `tapeout-signoff` / `sch-audit` 输出的 JSON，点击问题直接定位画布图元（无需开启外部交互权限）。</p>
+          </div>
+        </div>
+        <div class="dropzone" id="reportDrop">
+          <div style="font-weight: 700; color: var(--ink-1); margin-bottom: 4px;">点击选择或拖拽 AgentEDA-Flow 签核报告 `.json` 文件到此处</div>
+          <div class="caption">纯本地前端读取，不上传任何数据 · 自动识别位号（如 U1 / R12 / C24 / X1）并在画布中选中聚焦</div>
+          <input id="reportFile" type="file" accept=".json,application/json" style="display:none;" />
+        </div>
+        <div id="reportStatus" class="notice" style="margin-top: 10px;">等待导入 JSON 报告。</div>
+        <div class="kpi-grid" id="reportKpis" style="margin-top: 10px;"></div>
+        <div class="table-wrap" style="margin-top: 10px;">
+          <table>
+            <thead>
+              <tr>
+                <th>级别</th>
+                <th>门禁项</th>
+                <th>涉及位号</th>
+                <th>问题描述</th>
+                <th>画布定位</th>
+              </tr>
+            </thead>
+            <tbody id="reportTableBody">
+              <tr><td colspan="5" class="caption">尚未导入报告。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">联动 AgentEDA-Flow CLI / MCP 主引擎</h2>
+            <p class="caption">完整 AI 原理图构建、Carbon 分层布局、四层混合布线与四源光绘物理签核请通过主仓库 CLI / MCP 运行：</p>
+          </div>
+          <button class="btn btn-sm" id="btnCopyCmd" type="button">复制快速接入命令</button>
+        </div>
+        <div class="cmd-box" id="cliSnippet">git clone https://github.com/linxi27667/agent-eda-flow.git
+cd agent-eda-flow &amp;&amp; uv sync
+uv run agent-eda review --path &lt;你的工程目录&gt; --out-dir out/review --json &gt; out/review_report.json
+uv run agent-eda mcp-install --client cursor</div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>AgentEDA-Flow Companion · MIT License · 纯离线零外链运行</span>
+      <span class="mono">github.com/linxi27667/agent-eda-flow</span>
+    </footer>
+  </div>
+
+  <script src="./catalog_data.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const CATALOG = window.AGENT_EDA_CATALOG || { version: "3.7.0", stackups: [], basicParts: [] };
+      const EDA = (typeof window !== "undefined" && (window.eda || (window.parent && window.parent.eda))) || null;
+
+      function el(id) { return document.getElementById(id); }
+
+      function escapeHtml(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function toast(msg) {
+        try {
+          if (EDA && EDA.sys_ToastMessage && typeof EDA.sys_ToastMessage.showMessage === "function") {
+            EDA.sys_ToastMessage.showMessage(msg);
+          }
+        } catch (_e) {}
+      }
+
+      // Initialize header metadata & tab routing
+      el("verPill").textContent = "v" + (CATALOG.version || "3.7.0");
+      el("envMeta").textContent = EDA ? "EasyEDA Pro 宿主已就绪（离线模式）" : "独立浏览器预览模式（只读）";
+
+      const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+      const panels = Array.from(document.querySelectorAll(".panel"));
+      function switchTab(tabId) {
+        tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
+        panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + tabId));
+      }
+      tabBtns.forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+      const urlTab = new URLSearchParams(window.location.search).get("tab");
+      if (urlTab && ["impedance", "bom", "dfm", "report"].includes(urlTab)) {
+        switchTab(urlTab);
+      }
+
+      // -----------------------------------------------------------------------
+      // Tab 1: 17 JLCPCB Stackups Impedance + IPC-2152 Calculator
+      // -----------------------------------------------------------------------
+      const stackupSelect = el("stackupSelect");
+      (CATALOG.stackups || []).forEach((st) => {
+        const opt = document.createElement("option");
+        opt.value = st.stackup;
+        opt.textContent = st.stackup + " (" + st.layers + "L)";
+        stackupSelect.appendChild(opt);
+      });
+
+      function renderStackup() {
+        const code = stackupSelect.value;
+        const st = (CATALOG.stackups || []).find((x) => x.stackup === code) || (CATALOG.stackups || [])[0];
+        if (!st) return;
+        el("stackupDesc").textContent = st.description || "";
+        const cpwg = st.rf_50ohm_cpwg_12mil_gap || {};
+        const ms = st.rf_50ohm_microstrip || {};
+        const usb = st.usb_90ohm_diff_7mil_space || {};
+        const eth = st.eth_can_100ohm_diff_8mil_space || {};
+
+        el("impKpis").innerHTML = [
+          { lbl: "50Ω RF CPWG (12mil 缝)", val: (cpwg.solved_width_mil || "-") + " mil", sub: (cpwg.solved_width_mm || "-") + " mm", cls: "pass" },
+          { lbl: "90Ω USB 差分 (7mil 距)", val: (usb.solved_width_mil || "-") + " mil", sub: (usb.solved_width_mm || "-") + " mm", cls: "" },
+          { lbl: "100Ω ETH/CAN/MIPI (8mil)", val: (eth.solved_width_mil || "-") + " mil", sub: (eth.solved_width_mm || "-") + " mm", cls: "" },
+          { lbl: "介质厚 / 介电常数", val: (cpwg.prepreg_h_mil || "-") + " mil", sub: "Er = " + (cpwg.er || "-"), cls: "" }
+        ].map((k) =>
+          '<div class="kpi ' + k.cls + '"><div class="kpi-label">' + escapeHtml(k.lbl) +
+          '</div><div class="kpi-val">' + escapeHtml(k.val) +
+          '</div><div class="kpi-sub">' + escapeHtml(k.sub) + '</div></div>'
+        ).join("");
+
+        const rows = [
+          ["50Ω 射频共面波导 (CPWG)", "L1-GND 同层地缝 12 mil", cpwg],
+          ["50Ω 表层微带线 (Microstrip)", "无共面地缝纯微带", ms],
+          ["90Ω USB 2.0 差分对", "边沿耦合线距 7 mil", usb],
+          ["100Ω 以太网 / CAN / MIPI 差分", "边沿耦合线距 8 mil", eth]
+        ];
+        el("impTableBody").innerHTML = rows.map(([name, modeDesc, d]) =>
+          "<tr>" +
+          "<td><strong>" + escapeHtml(name) + "</strong></td>" +
+          "<td>" + escapeHtml(modeDesc) + "</td>" +
+          '<td class="mono">' + escapeHtml(d.solved_width_mil) + "</td>" +
+          '<td class="mono">' + escapeHtml(d.solved_width_mm) + "</td>" +
+          '<td class="mono">' + escapeHtml(d.computed_ohm) + " Ω</td>" +
+          "</tr>"
+        ).join("");
+      }
+
+      function renderIpc() {
+        const w = Math.max(2, Number(el("ipcWidth").value) || 20);
+        const len = Math.max(10, Number(el("ipcLen").value) || 1000);
+        const cu = Math.max(0.5, Number(el("ipcCu").value) || 1.0);
+        const isInner = el("ipcLayer").value === "inner";
+        const dt = Math.max(1, Number(el("ipcDt").value) || 20);
+        const load = Math.max(0.01, Number(el("ipcLoad").value) || 1.0);
+
+        const thickMil = cu * 1.378;
+        const areaSqMil = Math.max(1.0, w * thickMil);
+        const k = isInner ? 0.024 : 0.048;
+        const iMax = k * Math.pow(dt, 0.44) * Math.pow(areaSqMil, 0.725);
+        const opT = 25.0 + dt;
+        const rho = 0.6787 * (1.0 + 0.00393 * (opT - 20.0));
+        const rDc = (rho * 1e-6) * (len / 1000.0) / (areaSqMil * 1e-6);
+        const vDropMv = load * rDc * 1000.0;
+        const pLossMw = load * load * rDc * 1000.0;
+        const marginOk = iMax >= load;
+
+        el("ipcKpis").innerHTML = [
+          { lbl: "最大允许载流 (ΔT=" + dt + "°C)", val: iMax.toFixed(2) + " A", sub: marginOk ? "裕量充足" : "超过温升限额", cls: marginOk ? "pass" : "err" },
+          { lbl: "直流铜箔电阻", val: (rDc * 1000).toFixed(1) + " mΩ", sub: (w * 0.0254).toFixed(3) + " mm 线宽", cls: "" },
+          { lbl: "直流压降 ΔV", val: vDropMv.toFixed(1) + " mV", sub: "负载 " + load.toFixed(2) + " A", cls: vDropMv > 100 ? "warn" : "" },
+          { lbl: "铜损发热功耗", val: pLossMw.toFixed(1) + " mW", sub: isInner ? "内层散热折减" : "外层空气对流", cls: "" }
+        ].map((item) =>
+          '<div class="kpi ' + item.cls + '"><div class="kpi-label">' + escapeHtml(item.lbl) +
+          '</div><div class="kpi-val">' + escapeHtml(item.val) +
+          '</div><div class="kpi-sub">' + escapeHtml(item.sub) + '</div></div>'
+        ).join("");
+      }
+
+      stackupSelect.addEventListener("change", renderStackup);
+      ["ipcWidth", "ipcLen", "ipcCu", "ipcLayer", "ipcDt", "ipcLoad"].forEach((id) => {
+        el(id).addEventListener("input", renderIpc);
+        el(id).addEventListener("change", renderIpc);
+      });
+      renderStackup();
+      renderIpc();
+
+      // -----------------------------------------------------------------------
+      // Canvas Click-to-Locate Helpers (SCH + PCB via Official EasyEDA Pro API)
+      // -----------------------------------------------------------------------
+      async function locatePrimitiveById(primId, domain) {
+        if (!EDA || !primId) {
+          toast("当前为离线预览模式，请在嘉立创 EDA 编辑器内点击定位。");
+          return false;
+        }
+        try {
+          if (domain === "sch" && EDA.sch_SelectControl) {
+            if (typeof EDA.sch_SelectControl.clearSelected === "function") await EDA.sch_SelectControl.clearSelected();
+            await EDA.sch_SelectControl.doSelectPrimitives([primId]);
+            if (EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToSelectedPrimitives === "function") {
+              await EDA.dmt_EditorControl.zoomToSelectedPrimitives();
+            }
+            return true;
+          }
+          if (EDA.pcb_SelectControl) {
+            if (typeof EDA.pcb_SelectControl.clearSelected === "function") await EDA.pcb_SelectControl.clearSelected();
+            await EDA.pcb_SelectControl.doSelectPrimitives([primId]);
+            if (EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToSelectedPrimitives === "function") {
+              await EDA.dmt_EditorControl.zoomToSelectedPrimitives();
+            }
+            return true;
+          }
+        } catch (err) {
+          toast("定位图元失败: " + (err && err.message ? err.message : String(err)));
+        }
+        return false;
+      }
+
+      async function locateDesignatorsOnCanvas(refList) {
+        if (!EDA || !refList || !refList.length) {
+          toast("未检测到 EasyEDA 宿主或无可定位位号。");
+          return false;
+        }
+        const targets = new Set(refList.map((r) => String(r).toUpperCase()));
+        // Try PCB first, then SCH
+        const tryList = [
+          { api: EDA.pcb_PrimitiveComponent, sel: EDA.pcb_SelectControl, name: "PCB" },
+          { api: EDA.sch_PrimitiveComponent, sel: EDA.sch_SelectControl, name: "SCH" }
+        ];
+        for (const ctx of tryList) {
+          if (!ctx.api || typeof ctx.api.getAll !== "function" || !ctx.sel) continue;
+          try {
+            const comps = (await ctx.api.getAll()) || [];
+            const ids = [];
+            for (const c of comps) {
+              const des = String(
+                (typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || c.name || "")) || ""
+              ).trim().toUpperCase();
+              if (des && targets.has(des)) {
+                const pid = typeof c.getState_PrimitiveId === "function" ? c.getState_PrimitiveId() : (c.primitiveId || c.id);
+                if (pid) ids.push(pid);
+              }
+            }
+            if (ids.length) {
+              if (typeof ctx.sel.clearSelected === "function") await ctx.sel.clearSelected();
+              await ctx.sel.doSelectPrimitives(ids);
+              if (EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToSelectedPrimitives === "function") {
+                await EDA.dmt_EditorControl.zoomToSelectedPrimitives();
+              }
+              toast("已在 " + ctx.name + " 画布高亮定位: " + refList.join(", "));
+              return true;
+            }
+          } catch (_e) {}
+        }
+        toast("当前画布未找到位号: " + refList.join(", "));
+        return false;
+      }
+
+      // -----------------------------------------------------------------------
+      // Tab 2: Basic-Library BOM Cost Saver
+      // -----------------------------------------------------------------------
+      function normVal(v) {
+        return String(v || "").trim().toUpperCase()
+          .replace(/\s+/g, "")
+          .replace(/OHM|Ω|ω/g, "R")
+          .replace(/ΜF|UF/g, "UF")
+          .replace(/NF/g, "NF")
+          .replace(/PF/g, "PF");
+      }
+
+      function normPkg(fp) {
+        const m = String(fp || "").toUpperCase().match(/(0402|0603|0805|1206|1210|SOD-?323|SOD-?123|SMA|SMB|SOT-?23)/);
+        return m ? m[1].replace("-", "") : "";
+      }
+
+      const basicByLcsc = new Map();
+      const basicByValPkg = new Map();
+      (CATALOG.basicParts || []).forEach((bp) => {
+        if (bp.lcsc) basicByLcsc.set(String(bp.lcsc).toUpperCase(), bp);
+        const key = normVal(bp.value) + "|" + normPkg(bp.footprint);
+        if (bp.value && !basicByValPkg.has(key)) basicByValPkg.set(key, bp);
+      });
+
+      el("btnScanBom").addEventListener("click", async () => {
+        if (!EDA) {
+          el("bomStatus").className = "notice";
+          el("bomStatus").textContent = "当前在独立浏览器中预览；安装到嘉立创 EDA 专业版后即可实时扫描当前原理图/PCB 的全部元件。";
+          return;
+        }
+        let comps = [];
+        let domain = "pcb";
+        try {
+          if (EDA.sch_PrimitiveComponent && typeof EDA.sch_PrimitiveComponent.getAll === "function") {
+            const sc = await EDA.sch_PrimitiveComponent.getAll();
+            if (Array.isArray(sc) && sc.length) { comps = sc; domain = "sch"; }
+          }
+        } catch (_e) {}
+        if (!comps.length) {
+          try {
+            if (EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAll === "function") {
+              const pc = await EDA.pcb_PrimitiveComponent.getAll();
+              if (Array.isArray(pc) && pc.length) { comps = pc; domain = "pcb"; }
+            }
+          } catch (_e) {}
+        }
+
+        if (!comps.length) {
+          el("bomStatus").className = "notice err";
+          el("bomStatus").textContent = "当前打开的文档中未读取到器件，请先切到已打开的原理图或 PCB 标签页。";
+          return;
+        }
+
+        const savable = [];
+        const uniqueExtendedLcsc = new Set();
+        let basicHit = 0;
+
+        for (const c of comps) {
+          const des = String(typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "")).trim();
+          if (!des || des.startsWith("FRAME") || des.startsWith("GND")) continue;
+          const pid = typeof c.getState_PrimitiveId === "function" ? c.getState_PrimitiveId() : (c.primitiveId || c.id || "");
+          const val = String(typeof c.getState_Name === "function" ? c.getState_Name() : (c.value || c.name || "")).trim();
+          const attrs = (typeof c.getState_OtherProperty === "function" ? c.getState_OtherProperty() : c.otherProperty) || {};
+          const lcsc = String(attrs["Supplier Part"] || attrs.lcsc || c.supplierId || "").trim().toUpperCase();
+          const fp = String(attrs["Supplier Footprint"] || attrs.Footprint || c.footprintName || "").trim();
+          if (lcsc && basicByLcsc.has(lcsc)) {
+            basicHit += 1;
+            continue;
+          }
+          const rec = basicByValPkg.get(normVal(val) + "|" + normPkg(fp));
+          if (rec && rec.lcsc !== lcsc) {
+            uniqueExtendedLcsc.add(lcsc || (normVal(val) + "|" + normPkg(fp)));
+            savable.push({ des, pid, val, fp: normPkg(fp) || fp || "-", lcsc: lcsc || "(未填)", rec });
+          }
+        }
+
+        const estSave = uniqueExtendedLcsc.size * 20;
+        el("bomStatus").className = savable.length ? "notice" : "notice ok";
+        el("bomStatus").textContent = "已扫描 " + comps.length + " 个 " + domain.toUpperCase() + " 器件：命中立创基础库 " + basicHit + " 颗，发现 " + savable.length + " 颗（" + uniqueExtendedLcsc.size + " 种）可替换为基础库省换料费。";
+
+        el("bomKpis").innerHTML = [
+          { lbl: "扫描器件总数", val: String(comps.length), sub: domain.toUpperCase() + " 当前画布", cls: "" },
+          { lbl: "已命中基础库", val: String(basicHit), sub: "免换料费", cls: "pass" },
+          { lbl: "可替换省费种类", val: uniqueExtendedLcsc.size + " 种", sub: savable.length + " 颗器件", cls: savable.length ? "warn" : "pass" },
+          { lbl: "预计可省 SMT 换料费", val: "¥" + estSave, sub: "按 ¥20/种 扩展库估算", cls: estSave > 0 ? "warn" : "pass" }
+        ].map((k) =>
+          '<div class="kpi ' + k.cls + '"><div class="kpi-label">' + escapeHtml(k.lbl) +
+          '</div><div class="kpi-val">' + escapeHtml(k.val) +
+          '</div><div class="kpi-sub">' + escapeHtml(k.sub) + '</div></div>'
+        ).join("");
+
+        if (!savable.length) {
+          el("bomTableBody").innerHTML = '<tr><td colspan="6"><span class="sev-tag sev-pass">PASS</span> 未发现明显可替换的扩展库阻容料号。</td></tr>';
+          return;
+        }
+        el("bomTableBody").innerHTML = savable.map((r, idx) =>
+          "<tr>" +
+          '<td class="mono"><strong>' + escapeHtml(r.des) + "</strong></td>" +
+          '<td class="mono">' + escapeHtml(r.val) + "</td>" +
+          '<td class="mono">' + escapeHtml(r.fp) + "</td>" +
+          '<td class="mono">' + escapeHtml(r.lcsc) + "</td>" +
+          '<td class="mono">' + escapeHtml(r.rec.lcsc + " (" + r.rec.mpn + ")") + "</td>" +
+          '<td><button class="btn btn-sm bom-loc-btn" data-idx="' + idx + '" type="button">画布定位</button></td>' +
+          "</tr>"
+        ).join("");
+        Array.from(document.querySelectorAll(".bom-loc-btn")).forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const item = savable[Number(btn.dataset.idx)];
+            locatePrimitiveById(item.pid, domain);
+          });
+        });
+      });
+
+      // -----------------------------------------------------------------------
+      // Tab 3: PCB Lightweight DFM Quick Audit
+      // -----------------------------------------------------------------------
+      el("btnScanDfm").addEventListener("click", async () => {
+        if (!EDA || !EDA.pcb_PrimitiveVia) {
+          el("dfmStatus").className = "notice";
+          el("dfmStatus").textContent = "请在嘉立创 EDA 专业版 PCB 编辑界面打开此插件后点击「扫描当前 PCB」。";
+          return;
+        }
+        const findings = [];
+        let viaCount = 0;
+        let lineCount = 0;
+
+        try {
+          const vias = (await EDA.pcb_PrimitiveVia.getAll()) || [];
+          viaCount = vias.length;
+          for (const v of vias) {
+            const pid = typeof v.getState_PrimitiveId === "function" ? v.getState_PrimitiveId() : (v.primitiveId || v.id || "");
+            const holeMil = Number(typeof v.getState_HoleDiameter === "function" ? v.getState_HoleDiameter() : (v.holeDiameter || 0));
+            const diamMil = Number(typeof v.getState_Diameter === "function" ? v.getState_Diameter() : (v.diameter || 0));
+            const net = String(typeof v.getState_Net === "function" ? v.getState_Net() : (v.net || "-"));
+            if (holeMil > 0 && (holeMil < 11.7 || diamMil < 19.5)) {
+              findings.push({
+                sev: "WARN",
+                rule: "JLC_PAID_MICROVIA",
+                target: "Via (" + net + ")",
+                msg: "孔径 " + holeMil.toFixed(1) + " mil / 盘径 " + diamMil.toFixed(1) + " mil 低于嘉立创常规免费过孔门槛 (12/20 mil)，可能触发加价。",
+                pid
+              });
+            }
+          }
+        } catch (_e) {}
+
+        try {
+          if (EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+            const lines = (await EDA.pcb_PrimitiveLine.getAll()) || [];
+            lineCount = lines.length;
+            for (const ln of lines) {
+              const pid = typeof ln.getState_PrimitiveId === "function" ? ln.getState_PrimitiveId() : (ln.primitiveId || ln.id || "");
+              const wMil = Number(typeof ln.getState_LineWidth === "function" ? ln.getState_LineWidth() : (ln.lineWidth || 0));
+              const net = String(typeof ln.getState_Net === "function" ? ln.getState_Net() : (ln.net || "-"));
+              if (wMil > 0 && wMil < 3.9) {
+                findings.push({
+                  sev: "ERROR",
+                  rule: "JLC_MIN_TRACE_WIDTH",
+                  target: "Track (" + net + ")",
+                  msg: "线宽 " + wMil.toFixed(2) + " mil 低于 4 mil 常规四层工艺下限，存在加价或蚀刻断线风险。",
+                  pid
+                });
+              }
+            }
+          }
+        } catch (_e) {}
+
+        const errCnt = findings.filter((f) => f.sev === "ERROR").length;
+        const warnCnt = findings.filter((f) => f.sev === "WARN").length;
+        el("dfmStatus").className = errCnt ? "notice err" : (warnCnt ? "notice" : "notice ok");
+        el("dfmStatus").textContent = "已扫描 " + viaCount + " 颗过孔与 " + lineCount + " 段走线：发现 " + errCnt + " 项 Error、" + warnCnt + " 项 Warning。";
+
+        el("dfmKpis").innerHTML = [
+          { lbl: "过孔总数", val: String(viaCount), sub: "常规免费 >=12/20mil", cls: "" },
+          { lbl: "铜皮走线段数", val: String(lineCount), sub: "常规下限 >=4mil", cls: "" },
+          { lbl: "阻断 Error", val: String(errCnt), sub: "建议投板前修正", cls: errCnt ? "err" : "pass" },
+          { lbl: "工艺 Warning", val: String(warnCnt), sub: "潜在加价或优化项", cls: warnCnt ? "warn" : "pass" }
+        ].map((k) =>
+          '<div class="kpi ' + k.cls + '"><div class="kpi-label">' + escapeHtml(k.lbl) +
+          '</div><div class="kpi-val">' + escapeHtml(k.val) +
+          '</div><div class="kpi-sub">' + escapeHtml(k.sub) + '</div></div>'
+        ).join("");
+
+        if (!findings.length) {
+          el("dfmTableBody").innerHTML = '<tr><td colspan="5"><span class="sev-tag sev-pass">PASS</span> 未检出收费微孔或超细走线违规。</td></tr>';
+          return;
+        }
+        el("dfmTableBody").innerHTML = findings.slice(0, 120).map((f, idx) =>
+          "<tr>" +
+          '<td><span class="sev-tag ' + (f.sev === "ERROR" ? "sev-error" : "sev-warn") + '">' + f.sev + "</span></td>" +
+          '<td class="mono">' + escapeHtml(f.rule) + "</td>" +
+          '<td class="mono">' + escapeHtml(f.target) + "</td>" +
+          "<td>" + escapeHtml(f.msg) + "</td>" +
+          '<td><button class="btn btn-sm dfm-loc-btn" data-idx="' + idx + '" type="button">定位图元</button></td>' +
+          "</tr>"
+        ).join("");
+        Array.from(document.querySelectorAll(".dfm-loc-btn")).forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const item = findings[Number(btn.dataset.idx)];
+            locatePrimitiveById(item.pid, "pcb");
+          });
+        });
+      });
+
+      // -----------------------------------------------------------------------
+      // Tab 4: AgentEDA-Flow Signoff JSON Report Click-to-Locate Viewer
+      // -----------------------------------------------------------------------
+      const REF_RE = /\b(?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+\b/g;
+
+      function extractFindingsFromReport(obj) {
+        const out = [];
+        function pushList(arr, sev, fallbackGate) {
+          if (!Array.isArray(arr)) return;
+          for (const item of arr) {
+            const msg = typeof item === "string"
+              ? item
+              : (item.msg || item.message || item.detail || item.reason || JSON.stringify(item));
+            const gate = (item && (item.gate || item.code || item.rule || item.check)) || fallbackGate;
+            const refs = Array.from(new Set((String(msg).match(REF_RE) || []).concat(item && item.ref ? [String(item.ref)] : [])));
+            out.push({ sev, gate: String(gate || "-"), refs, msg: String(msg) });
+          }
+        }
+        if (!obj || typeof obj !== "object") return out;
+        pushList(obj.errors, "ERROR", "GATE");
+        pushList(obj.warnings, "WARN", "GATE");
+        for (const subKey of ["pcb_audit", "signoff", "signoff_audit", "tapeout_signoff", "canvas_audit", "netlist_audit", "physics_audit", "sch_audit", "audit"]) {
+          if (obj[subKey] && typeof obj[subKey] === "object") {
+            pushList(obj[subKey].errors, "ERROR", subKey.toUpperCase());
+            pushList(obj[subKey].warnings, "WARN", subKey.toUpperCase());
+          }
+        }
+        return out;
+      }
+
+      function loadReportJson(text, fileName) {
+        try {
+          const parsed = JSON.parse(text);
+          const rows = extractFindingsFromReport(parsed);
+          const errCnt = rows.filter((r) => r.sev === "ERROR").length;
+          const warnCnt = rows.filter((r) => r.sev === "WARN").length;
+          const passed = parsed.passed !== undefined ? Boolean(parsed.passed) : errCnt === 0;
+
+          el("reportStatus").className = passed ? "notice ok" : "notice err";
+          el("reportStatus").textContent = "已加载报告「" + fileName + "」：总计 " + rows.length + " 条记录（" + errCnt + " Error / " + warnCnt + " Warning）。";
+          el("reportKpis").innerHTML = [
+            { lbl: "签核结论", val: passed ? "PASS" : "FAIL", sub: fileName, cls: passed ? "pass" : "err" },
+            { lbl: "阻断 Error", val: String(errCnt), sub: "点击行定位画布", cls: errCnt ? "err" : "pass" },
+            { lbl: "提醒 Warning", val: String(warnCnt), sub: "建议复核优化", cls: warnCnt ? "warn" : "pass" },
+            { lbl: "含可定位位号条目", val: String(rows.filter((r) => r.refs.length > 0).length), sub: "支持画布自动居中", cls: "" }
+          ].map((k) =>
+            '<div class="kpi ' + k.cls + '"><div class="kpi-label">' + escapeHtml(k.lbl) +
+            '</div><div class="kpi-val">' + escapeHtml(k.val) +
+            '</div><div class="kpi-sub">' + escapeHtml(k.sub) + '</div></div>'
+          ).join("");
+
+          if (!rows.length) {
+            el("reportTableBody").innerHTML = '<tr><td colspan="5"><span class="sev-tag sev-pass">PASS</span> 该签核报告零报错、零告警。</td></tr>';
+            return;
+          }
+          el("reportTableBody").innerHTML = rows.slice(0, 200).map((r, idx) =>
+            "<tr>" +
+            '<td><span class="sev-tag ' + (r.sev === "ERROR" ? "sev-error" : "sev-warn") + '">' + r.sev + "</span></td>" +
+            '<td class="mono">' + escapeHtml(r.gate) + "</td>" +
+            '<td class="mono">' + escapeHtml(r.refs.slice(0, 4).join(", ") || "-") + "</td>" +
+            "<td>" + escapeHtml(r.msg) + "</td>" +
+            '<td>' + (r.refs.length ? '<button class="btn btn-sm rep-loc-btn" data-idx="' + idx + '" type="button">画布定位</button>' : '<span class="caption">无位号</span>') + "</td>" +
+            "</tr>"
+          ).join("");
+          Array.from(document.querySelectorAll(".rep-loc-btn")).forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const item = rows[Number(btn.dataset.idx)];
+              locateDesignatorsOnCanvas(item.refs);
+            });
+          });
+        } catch (err) {
+          el("reportStatus").className = "notice err";
+          el("reportStatus").textContent = "JSON 解析失败：" + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      const drop = el("reportDrop");
+      const fileInput = el("reportFile");
+      drop.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => {
+        const f = fileInput.files && fileInput.files[0];
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => loadReportJson(String(reader.result || ""), f.name);
+        reader.readAsText(f, "utf-8");
+      });
+      drop.addEventListener("dragover", (ev) => { ev.preventDefault(); drop.classList.add("dragover"); });
+      drop.addEventListener("dragleave", () => drop.classList.remove("dragover"));
+      drop.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        drop.classList.remove("dragover");
+        const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => loadReportJson(String(reader.result || ""), f.name);
+        reader.readAsText(f, "utf-8");
+      });
+
+      el("btnCopyCmd").addEventListener("click", async () => {
+        const txt = el("cliSnippet").textContent || "";
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(txt);
+            toast("已复制 AgentEDA-Flow 快速接入命令");
+          }
+        } catch (_e) {
+          toast("请手动选中下方命令复制");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

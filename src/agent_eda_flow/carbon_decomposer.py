@@ -21,7 +21,7 @@ from .buck_schematic import is_tps54360
 
 GND_RE = re.compile(r"^(?:GND|AGND|DGND|PGND|VSS|VSSA|AVSS|DVSS|TVSS|GND_.*|.*_GND)$", re.I)
 PWR_RE = re.compile(
-    r"^(?:VDD|VCC|VPP|VBUS|VBAT|VREF|3V3|5V|12V|24V|1V8|3V8|24V_EXT|\+?\d+V\d*).*$",
+    r"^(?:VDD|VCC|VPP|VBUS|VBAT|VREF|3V3|5V|12V|24V|1V8|3V8|24V_EXT|\+?\d+(?:\.\d+)?V\d*).*$",
     re.I,
 )
 IC_LOCAL_RAIL_RE = re.compile(r"(?:VCAP|VDDCR|VMID|AVDD|DVDD|TVDD|SVDD|VDDA|VREF)", re.I)
@@ -30,13 +30,30 @@ RF_CONN_MPN_RE = re.compile(r"(?:SMA|U\.FL|IPEX|IPX|ANT)", re.I)
 RJ45_MPN_RE = re.compile(r"(?:HR9111|RJ45|HANRUN|MAGJACK)", re.I)
 
 
+_NON_PWR_SIGNAL_SUFFIX_RE = re.compile(
+    r"(?:_EN|_FB|_SW|_LX|_PG|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|"
+    r"_DRV|_GATE|_PWM|_STAT|_FAULT|_GOOD|_OK|_MODE|_SYNC|_RST|_CLK|_DATA|_SDA|_SCL|"
+    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE)$",
+    re.I,
+)
+_REGULATOR_IC_RE = re.compile(
+    r"(?:TLV62569|TLV62568|SY8089|SY8088|MP1605|MP2155|RY9121|RY9120|RY8310|MT3410|ETA3409|"
+    r"TPS562200|TPS563201|TPS54360|JW5068|TLV743|TLV755|TLV700|TLV1117|AMS1117|LM1117|"
+    r"AP2114|AP2112|ME6217|ME6211|ME6206|ME6209|MIC29302|RT9013|RT9080|XC6206|XC6210|HT7333|"
+    r"SPX3819|TPS7A|SGM2019|LP2985|LP5907|LD1117)",
+    re.I,
+)
+
+
 def _is_gnd(net: str) -> bool:
     return bool(net and GND_RE.match(net.strip()))
 
 
 def _is_pwr(net: str) -> bool:
     u = net.strip().upper()
-    return bool(u and not _is_gnd(u) and PWR_RE.match(u))
+    if not u or _is_gnd(u) or _NON_PWR_SIGNAL_SUFFIX_RE.search(u):
+        return False
+    return bool(PWR_RE.match(u))
 
 
 def _is_conn(net: str) -> bool:
@@ -74,11 +91,19 @@ def _short_block_prefix(title: str, hero_mpn: str) -> str:
 
 def _already_whole_block_carbon(blk_parts: list[dict[str, Any]]) -> bool:
     """Return True if this block is already a dedicated whole-block Carbon topology (do NOT split)."""
+    # Multi-regulator power trees (e.g. 2x Buck + 2x LDO in one monolithic block) MUST be decomposed!
+    reg_ics = [
+        p for p in blk_parts
+        if _ref_prefix(p["id"]) == "U"
+        and _REGULATOR_IC_RE.search(f"{p.get('name') or ''} {p.get('value') or ''}")
+    ]
+    if len(reg_ics) >= 2:
+        return False
     mpns = " ".join(str(p.get("name") or p.get("value") or "") for p in blk_parts)
     if any(is_tps54360(p.get("name") or "") for p in blk_parts):
         return True
     if re.search(
-        r"(?:TLV1117|AMS1117|AP2114|ME6217|ME6211|ME6206|RT9080|RT9013|XC6206|TLV700|MIC29302|"
+        r"(?:TLV1117|AMS1117|AP2114|ME6217|ME6211|ME6206|RT9080|RT9013|XC6206|TLV700|TLV743|TLV755|MIC29302|"
         r"SY8089|TLV62569|MP1605|RY9121|MT3410|TPS5622|TPS5632|ETA3409|"
         r"EL357|PC817|IRFR5305|ULN2003|TBD62003|"
         r"INA226|INA219|THVD14\d\d|MAX3?485|TCAN10\d\d|TJA10\d\d|TYPE-C|USB-C|USBLC6|"
@@ -91,6 +116,230 @@ def _already_whole_block_carbon(blk_parts: list[dict[str, Any]]) -> bool:
         if not has_hero:
             return True
     return False
+
+
+def _ref_num(ref: str) -> int:
+    m = re.search(r"(\d+)", str(ref))
+    return int(m.group(1)) if m else 9999
+
+
+def _rail_voltage(net: str) -> float:
+    m = re.search(r"(\d+)V(\d*)", str(net or "").upper())
+    return float(f"{m[1]}.{m[2] or 0}") if m else 0.0
+
+
+def _decompose_multi_regulator_tree(
+    sheet: int,
+    pids: list[str],
+    dp_by_id: dict[str, dict[str, Any]],
+    locked_pairs: set[frozenset[str]],
+) -> list[dict[str, Any]] | None:
+    """Split a monolithic power-tree sheet (>=2 Buck/LDO ICs) into atomic Carbon regulator Bento sub-blocks."""
+    reg_ics = [
+        r for r in pids
+        if _ref_prefix(r) == "U"
+        and _REGULATOR_IC_RE.search(f"{dp_by_id[r].get('name') or ''} {dp_by_id[r].get('value') or ''}")
+    ]
+    if len(reg_ics) < 2:
+        return None
+    if any(frozenset((a.upper(), b.upper())) in locked_pairs for a in reg_ics for b in reg_ics if a != b):
+        return None
+
+    part_nets: dict[str, set[str]] = {
+        r: {str(v).strip().upper() for v in (dp_by_id[r].get("pins") or {}).values() if _is_conn(str(v))}
+        for r in pids
+    }
+    two_pin: dict[str, tuple[str, str]] = {}
+    for r in pids:
+        tn = _two_pin_nets(dp_by_id[r])
+        if tn and tn[0] != tn[1]:
+            two_pin[r] = tn
+
+    assigned: set[str] = set()
+    reg_records: list[dict[str, Any]] = []
+    # Pass 1: Identify each regulator's VIN, VOUT, and exclusive signal nets (SW, FB, EN)
+    for u in reg_ics:
+        u_nets = part_nets[u]
+        u_sigs = {n for n in u_nets if not _is_gnd(n) and not _is_pwr(n)}
+        u_pwrs = [n for n in sorted(u_nets) if _is_pwr(n)]
+        # Look for an inductor touching a signal pin of u (Buck converter!)
+        ind_ref = None
+        vout_net = ""
+        for r, (na, nb) in two_pin.items():
+            if r in assigned or _ref_prefix(r) != "L":
+                continue
+            if na in u_sigs and not _is_gnd(nb):
+                ind_ref, vout_net = r, nb
+                break
+            if nb in u_sigs and not _is_gnd(na):
+                ind_ref, vout_net = r, na
+                break
+        if ind_ref:
+            vin_net = next((n for n in u_pwrs if n != vout_net), u_pwrs[0] if u_pwrs else "")
+            kind = "buck"
+        else:
+            # LDO: highest voltage rail is VIN, lower voltage rail is VOUT
+            u_pwrs_sorted = sorted(u_pwrs, key=lambda n: (-_rail_voltage(n), n))
+            vin_net = u_pwrs_sorted[0] if len(u_pwrs_sorted) >= 1 else ""
+            vout_net = u_pwrs_sorted[1] if len(u_pwrs_sorted) >= 2 else ""
+            kind = "ldo"
+        grp = [u]
+        assigned.add(u)
+        if ind_ref:
+            grp.append(ind_ref)
+            assigned.add(ind_ref)
+        # Claim all resistors/caps touching this regulator's exclusive local signals (FB, EN, C_ff, etc.)
+        for r, (na, nb) in two_pin.items():
+            if r in assigned or _ref_prefix(r) not in {"R", "C"}:
+                continue
+            if (na in u_sigs) or (nb in u_sigs):
+                grp.append(r)
+                assigned.add(r)
+        reg_records.append({
+            "u": u, "kind": kind, "vin": vin_net, "vout": vout_net, "parts": grp,
+        })
+
+    # Pass 2: Distribute input & output decoupling capacitors fairly across regulators so each hits Carbon Buck/LDO!
+    # Count how many regulators need each rail as input vs output
+    in_needers: dict[str, list[dict[str, Any]]] = {}
+    out_needers: dict[str, list[dict[str, Any]]] = {}
+    for rec in reg_records:
+        if rec["vin"]:
+            in_needers.setdefault(rec["vin"], []).append(rec)
+        if rec["vout"]:
+            out_needers.setdefault(rec["vout"], []).append(rec)
+
+    caps_by_rail: dict[str, list[str]] = {}
+    for r, (na, nb) in sorted(two_pin.items(), key=lambda kv: _ref_num(kv[0])):
+        if r in assigned or _ref_prefix(r) != "C":
+            continue
+        if _is_gnd(na) and _is_pwr(nb):
+            caps_by_rail.setdefault(nb, []).append(r)
+        elif _is_gnd(nb) and _is_pwr(na):
+            caps_by_rail.setdefault(na, []).append(r)
+
+    # First allocate output caps (each regulator gets up to 3 caps on its VOUT; keep at least 1 if shared as another's VIN)
+    for rec in reg_records:
+        vout = rec["vout"]
+        if not vout or vout not in caps_by_rail:
+            continue
+        pool = [c for c in caps_by_rail[vout] if c not in assigned]
+        downstream_need = len(in_needers.get(vout, []))
+        # Reserve 1 input cap per downstream LDO/Buck sharing this rail when enough caps exist
+        reserve = min(downstream_need, max(0, len(pool) - 2)) if len(pool) >= 3 else 0
+        take_n = min(3 if rec["kind"] == "ldo" else 2, max(1, len(pool) - reserve))
+        for c in pool[:take_n]:
+            rec["parts"].append(c)
+            assigned.add(c)
+
+    # Next allocate input caps (up to 2 caps per regulator sharing VIN, e.g. 10uF + 100nF pairs)
+    for vin, recs in in_needers.items():
+        pool = [c for c in caps_by_rail.get(vin, []) if c not in assigned]
+        if not pool:
+            continue
+        per_reg = max(1, min(2, len(pool) // max(1, len(recs))))
+        cursor = 0
+        for rec in recs:
+            for c in pool[cursor : cursor + per_reg]:
+                rec["parts"].append(c)
+                assigned.add(c)
+            cursor += per_reg
+
+    sub_blocks: list[dict[str, Any]] = []
+    for rec in reg_records:
+        u = rec["u"]
+        vout = rec["vout"] or u
+        lbl = f"{vout} 降压 ({u})" if rec["kind"] == "buck" else f"{vout} 稳压 ({u})"
+        sub_blocks.append({"sheet": sheet, "title": lbl, "parts": rec["parts"]})
+
+    # Pass 3: Group remaining parts (LED indicator pairs + extra decoupling caps) cleanly
+    rem = [r for r in pids if r not in assigned]
+    if rem:
+        led_grp: list[str] = []
+        extra_caps: list[str] = []
+        other_rem: list[str] = []
+        for r in rem:
+            if _ref_prefix(r) == "LED":
+                led_grp.append(r)
+                lnets = {n for n in part_nets[r] if not _is_gnd(n) and not _is_pwr(n)}
+                for peer in rem:
+                    if peer != r and peer not in led_grp and _ref_prefix(peer) == "R" and (part_nets[peer] & lnets):
+                        led_grp.append(peer)
+        for r in rem:
+            if r in led_grp:
+                continue
+            if _ref_prefix(r) == "C" and r in two_pin and any(_is_gnd(n) for n in two_pin[r]):
+                extra_caps.append(r)
+            else:
+                other_rem.append(r)
+        if led_grp:
+            sub_blocks.append({"sheet": sheet, "title": "电源指示灯", "parts": led_grp})
+        if extra_caps:
+            sub_blocks.append({"sheet": sheet, "title": "电源辅助退耦", "parts": extra_caps})
+        if other_rem:
+            sub_blocks.append({"sheet": sheet, "title": "电源辅助配置", "parts": other_rem})
+    return sub_blocks
+
+
+def _decompose_mixed_peripherals(
+    sheet: int,
+    pids: list[str],
+    dp_by_id: dict[str, dict[str, Any]],
+    locked_pairs: set[frozenset[str]],
+) -> list[dict[str, Any]] | None:
+    """Split a small/medium multi-peripheral sheet (e.g. TF card + WS2812B + Key) by signal connected components."""
+    if len(pids) < 4:
+        return None
+    part_sigs: dict[str, set[str]] = {
+        r: {
+            str(v).strip().upper()
+            for v in (dp_by_id[r].get("pins") or {}).values()
+            if _is_conn(str(v)) and not _is_gnd(str(v)) and not _is_pwr(str(v))
+        }
+        for r in pids
+    }
+    adj: dict[str, set[str]] = {r: set() for r in pids}
+    for i, a in enumerate(pids):
+        for b in pids[i + 1 :]:
+            if (part_sigs[a] & part_sigs[b]) or frozenset((a.upper(), b.upper())) in locked_pairs:
+                adj[a].add(b)
+                adj[b].add(a)
+    seen: set[str] = set()
+    comps: list[list[str]] = []
+    for r in pids:
+        if r in seen:
+            continue
+        stack = [r]
+        comp: list[str] = []
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if nxt not in seen:
+                    stack.append(nxt)
+        comps.append([x for x in pids if x in comp])
+    if len(comps) < 2:
+        return None
+    out: list[dict[str, Any]] = []
+    for comp in comps:
+        mpns = " ".join(str(dp_by_id[r].get("name") or dp_by_id[r].get("value") or "") for r in comp)
+        all_nets = " ".join(n for r in comp for n in part_sigs[r])
+        if re.search(r"TF-|MICROSD|SDCARD", mpns, re.I) or "SD1_CLK" in all_nets or "SD_CLK" in all_nets:
+            title = "MicroSD卡槽"
+        elif re.search(r"WS2812|SK6812", mpns, re.I) or "WS2812" in all_nets:
+            title = "RGB状态灯与驱动"
+        elif any(_ref_prefix(r) == "SW" for r in comp) or "KEY" in all_nets:
+            title = "用户按键"
+        elif any(_ref_prefix(r) in {"CN", "J", "TB"} for r in comp):
+            cn = next(r for r in comp if _ref_prefix(r) in {"CN", "J", "TB"})
+            title = f"{cn}接口"
+        else:
+            title = f"{comp[0]}外设模块"
+        out.append({"sheet": sheet, "title": title, "parts": comp})
+    return out
 
 
 def decompose_carbon_subblocks(
@@ -144,7 +393,23 @@ def decompose_carbon_subblocks(
                     out_blocks.append({"sheet": int(blk["sheet"]), "title": f"{base_t.split('与')[-1].strip()}" if "与" in base_t else f"{base_t} 复位配置", "parts": other_grp})
                     continue
 
-        if len(pids) <= 6 or _already_whole_block_carbon(blk_dps):
+        # Multi-regulator power tree (e.g. 2x Buck + 2x LDO in one monolithic Sheet1_Module) -> split per rail!
+        if not has_hero_in_blk and not _already_whole_block_carbon(blk_dps):
+            reg_subs = _decompose_multi_regulator_tree(int(blk["sheet"]), pids, dp_by_id, locked_pairs)
+            if reg_subs:
+                out_blocks.extend(reg_subs)
+                continue
+
+        if _already_whole_block_carbon(blk_dps):
+            out_blocks.append(copy.deepcopy(blk))
+            continue
+
+        if len(pids) <= 6:
+            if not has_hero_in_blk:
+                mixed_subs = _decompose_mixed_peripherals(int(blk["sheet"]), pids, dp_by_id, locked_pairs)
+                if mixed_subs:
+                    out_blocks.extend(mixed_subs)
+                    continue
             out_blocks.append(copy.deepcopy(blk))
             continue
 
@@ -154,6 +419,11 @@ def decompose_carbon_subblocks(
             if _ref_prefix(r) == "U" and _part_pin_count(dp_by_id[r]) >= 16
         ]
         if len(hero_ics) != 1:
+            if not hero_ics:
+                mixed_subs = _decompose_mixed_peripherals(int(blk["sheet"]), pids, dp_by_id, locked_pairs)
+                if mixed_subs:
+                    out_blocks.extend(mixed_subs)
+                    continue
             out_blocks.append(copy.deepcopy(blk))
             continue
 
@@ -331,10 +601,34 @@ def decompose_carbon_subblocks(
         # 6. Remaining Reset / Boot / Mode Straps & Series Resistors
         rem_passives = [r for r in remaining if r not in assigned]
         if rem_passives:
-            # Check if mostly straps/reset vs series
-            has_reset = bool(reset_rc_caps & set(rem_passives))
-            p_title = f"{tag}复位与配置" if has_reset else f"{tag}配置与端接"
-            _claim(p_title, rem_passives)
+            # When a Hero IC sheet mixes switches/LEDs/transistors (Reset/Boot/Auto-Download) with
+            # >=5 standalone 2-pin R/C straps/terminations, peel them into two crisp Bento sub-blocks
+            # so neither overflows A3 width and the pure R/C straps hit Carbon `_detect_passive_bank`!
+            hmi_seeds = [r for r in rem_passives if _ref_prefix(r) in {"SW", "LED", "Q", "D", "F"}]
+            if hmi_seeds and len(rem_passives) >= 10:
+                hmi_set = set(hmi_seeds)
+                frontier_h = list(hmi_seeds)
+                while frontier_h:
+                    cur_h = frontier_h.pop(0)
+                    cur_sigs = {n for n in part_nets[cur_h] if not _is_gnd(n) and not _is_pwr(n)}
+                    for peer in rem_passives:
+                        if peer in hmi_set:
+                            continue
+                        if part_nets[peer] & cur_sigs:
+                            hmi_set.add(peer)
+                            frontier_h.append(peer)
+                hmi_grp = [r for r in rem_passives if r in hmi_set]
+                strap_grp = [r for r in rem_passives if r not in hmi_set]
+                if len(hmi_grp) >= 2 and len(strap_grp) >= 4:
+                    _claim(f"{tag}复位与指示", hmi_grp)
+                    _claim(f"{tag}配置与端接", strap_grp)
+                else:
+                    has_reset = bool(reset_rc_caps & set(rem_passives))
+                    _claim(f"{tag}复位与配置" if has_reset else f"{tag}配置与端接", rem_passives)
+            else:
+                has_reset = bool(reset_rc_caps & set(rem_passives))
+                p_title = f"{tag}复位与配置" if has_reset else f"{tag}配置与端接"
+                _claim(p_title, rem_passives)
 
         # 7. Emit clean sub-blocks + Pure Hero IC Core!
         # Put compact peripheral sub-blocks cleanly alongside the Hero IC on the same source sheet.
@@ -387,13 +681,13 @@ def _detect_crystal(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[f
     if covered != set(parts.keys()) or len(r_damp) > 1:
         return None
 
-    placed: dict[str, tuple[float, float, int]] = {x_ref: (0.0, 35.0, 0)}
-    _put_2p(placed, rows, c1[0], -60.0, -25.0, n1)
-    _put_2p(placed, rows, c2[0], 60.0, -25.0, n2)
+    placed: dict[str, tuple[float, float, int]] = {x_ref: (0.0, 45.0, 0)}
+    _put_2p(placed, rows, c1[0], -75.0, -30.0, n1)
+    _put_2p(placed, rows, c2[0], 75.0, -30.0, n2)
     if r_damp:
         rd = r_damp[0]
         on_n2 = n2 in rows[rd].values()
-        _put_2p(placed, rows, rd, 95.0 if on_n2 else -95.0, 35.0, n2 if on_n2 else n1, horizontal=True)
+        _put_2p(placed, rows, rd, 110.0 if on_n2 else -110.0, 45.0, n2 if on_n2 else n1, horizontal=True)
 
     topo = {
         "kind": "crystal",
@@ -422,22 +716,24 @@ def _wire_crystal(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple
     if x1 > x2:
         (p1, n1, c1, x1, y1), (p2, n2, c2, x2, y2) = (p2, n2, c2, x2, y2), (p1, n1, c1, x1, y1)
 
-    # GND pins on 4-pin crystal
-    gnd_idx = 0
+    # GND pins on 4-pin crystal: route cleanly away from opposite-row signal wires & load-cap risers!
     for pk, info in points[x_ref].items():
         if pk in {p1, p2} or not _is_gnd(info["net"]):
             continue
         gx, gy = info["x"], info["y"]
         side = -1.0 if gx < info["cx"] else 1.0
-        dy = -15.0 if gy <= info["cy"] else 15.0
-        off = 15.0 + gnd_idx * 5.0
-        gnd_idx += 1
-        if dy > 0:
-            wires.append((info["net"], [(gx, gy), (gx + side * off, gy), (gx + side * off, gy - 15.0)]))
-            flags.append((info["net"], (gx + side * off, gy - 15.0), "down"))
+        if gy > info["cy"]:
+            # Top-row GND pin sits above a bottom-row signal pin -> elbow UP-OUT-DOWN strictly above signal wire
+            mid_x = gx + side * 15.0
+            out_x = gx + side * 35.0
+            top_y = gy + 20.0
+            wires.append((info["net"], [(gx, gy), (mid_x, gy), (mid_x, top_y), (out_x, top_y), (out_x, top_y - 10.0)]))
+            flags.append((info["net"], (out_x, top_y - 10.0), "down"))
         else:
-            wires.append((info["net"], [(gx, gy), (gx + side * off, gy), (gx + side * off, gy - 15.0)]))
-            flags.append((info["net"], (gx + side * off, gy - 15.0), "down"))
+            # Bottom-row GND pin sits below a top-row signal pin -> drop cleanly DOWN clear of load caps
+            out_x = gx + side * 15.0
+            wires.append((info["net"], [(gx, gy), (out_x, gy), (out_x, gy - 15.0)]))
+            flags.append((info["net"], (out_x, gy - 15.0), "down"))
 
     # Left branch: X.p1 -> C1 top -> OPC LEFT
     c1_tx, c1_ty = term(c1, n1)
@@ -520,22 +816,36 @@ def _detect_decoupling_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str,
 
     placed: dict[str, tuple[float, float, int]] = {}
     group_specs: list[dict[str, Any]] = []
+    cap_pitch = 80.0
+    max_row_caps = 6
     cur_x = 0.0
+    cur_y = -10.0
+    caps_on_row = 0
     for (rail, gnd), clist in groups:
         binfo = bead_by_out.get(rail)
-        if binfo:
-            bref, bin_n = binfo
-            _put_2p(placed, rows, bref, cur_x + 25.0, 35.0, bin_n, horizontal=True)
-            cap_start_x = cur_x + 70.0
-        else:
-            cap_start_x = cur_x + (30.0 if not _is_pwr(rail) else 15.0)
-        for i, c_ref in enumerate(clist):
-            _put_2p(placed, rows, c_ref, cap_start_x + i * 65.0, -10.0, rail)
-        group_specs.append({
-            "rail": rail, "gnd": gnd, "caps": clist,
-            "bead": binfo[0] if binfo else None, "bead_in": binfo[1] if binfo else None,
-        })
-        cur_x = cap_start_x + max(1, len(clist)) * 65.0 + 45.0
+        # Split oversized single-rail banks (>6 caps) into balanced rows of <=6 so Bento blocks stay compact!
+        chunks = [clist[i : i + max_row_caps] for i in range(0, len(clist), max_row_caps)]
+        for ch_idx, chunk in enumerate(chunks):
+            use_bead = binfo if ch_idx == 0 else None
+            need_slots = len(chunk) + (1 if use_bead else 0)
+            if caps_on_row > 0 and caps_on_row + need_slots > max_row_caps:
+                cur_x = 0.0
+                cur_y -= 130.0
+                caps_on_row = 0
+            if use_bead:
+                bref, bin_n = use_bead
+                _put_2p(placed, rows, bref, cur_x + 25.0, cur_y + 45.0, bin_n, horizontal=True)
+                cap_start_x = cur_x + 80.0
+            else:
+                cap_start_x = cur_x + (35.0 if not _is_pwr(rail) else 20.0)
+            for i, c_ref in enumerate(chunk):
+                _put_2p(placed, rows, c_ref, cap_start_x + i * cap_pitch, cur_y, rail)
+            group_specs.append({
+                "rail": rail, "gnd": gnd, "caps": chunk,
+                "bead": use_bead[0] if use_bead else None, "bead_in": use_bead[1] if use_bead else None,
+            })
+            cur_x = cap_start_x + max(1, len(chunk)) * cap_pitch + 45.0
+            caps_on_row += need_slots
 
     # Any standalone bead without output caps
     used_beads = {g["bead"] for g in group_specs if g["bead"]}
@@ -623,7 +933,7 @@ def _wire_decoupling_bank(t: dict[str, Any], points: dict[str, dict[str, Any]]) 
 
 # --- #11 Carbon Passive Bank (RC Reset, Pull-Up/Down Straps, Series Resistor Arrays, LED Indicators) ---
 def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float, float, int]], dict[str, Any]] | None:
-    if len(parts) < 1 or len(parts) > 14:
+    if len(parts) < 1 or len(parts) > 20:
         return None
     rows = _two_pin_rows(parts)
     if len(rows) != len(parts):
@@ -707,15 +1017,19 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
         _put_2p(placed, rows, c_ref, cur_x, -40.0, sig)
         cur_x += 95.0
 
-    # Place vertical straps cleanly in columns (pull-ups grouped before pull-downs, uniform 125-mil row pitch
-    # and 130-mil column pitch so adjacent vertical pin tips & left OPC labels never collide!)
+    # Place vertical straps cleanly in rows (pull-ups grouped before pull-downs) with net-name-width-aware
+    # column pitch so left-exiting OPC labels NEVER collide with adjacent resistors or neighboring OPC text!
     straps.sort(key=lambda item: (0 if item[3] else 1, item[0]))
+    max_sig_len = max((len(str(item[2])) for item in straps), default=8)
+    strap_col_pitch = max(115.0, min(160.0, round((max_sig_len * 6.4 + 45.0) / 10.0) * 10.0))
+    strap_cols = 3 if (strap_col_pitch >= 145.0 or len(straps) in {5, 6, 9}) else 4
+    strap_row_pitch = 130.0
     for idx_s, (ref, rail, sig, is_up) in enumerate(straps):
-        sx = cur_x + (idx_s % 4) * 130.0
-        sy = 40.0 - (idx_s // 4) * 125.0
+        sx = cur_x + (idx_s % strap_cols) * strap_col_pitch
+        sy = 40.0 - (idx_s // strap_cols) * strap_row_pitch
         _put_2p(placed, rows, ref, sx, sy, rail if is_up else sig)
     if straps:
-        cur_x += min(len(straps), 4) * 130.0 + 30.0
+        cur_x += min(len(straps), strap_cols) * strap_col_pitch + 30.0
 
     # Place horizontal series resistors stacked cleanly vertically (carbon RMII 33Ω / MDI 49.9Ω style!)
     for idx_sr, (ref, na, _nb) in enumerate(series_list):

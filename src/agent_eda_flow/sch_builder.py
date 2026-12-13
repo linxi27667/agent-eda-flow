@@ -89,10 +89,18 @@ _POWER_VOLT_RE = re.compile(
     r"^\+?(?:1V[0-9]|1\.[0-9]V|2V[58]|3V[038]|3\.3V|5V|5\.0V|12V|24V)(?:_[A-Z0-9]+)?$",
     re.IGNORECASE,
 )
+_NON_POWER_SIGNAL_SUFFIX_RE = re.compile(
+    r"(?:_EN|_FB|_SW|_LX|_PG|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|"
+    r"_DRV|_GATE|_PWM|_STAT|_FAULT|_GOOD|_OK|_MODE|_SYNC|_RST|_CLK|_DATA|_SDA|_SCL|"
+    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE)$",
+    re.IGNORECASE,
+)
 
 
 def _is_power_up_net(net: str) -> bool:
     u = (net or "").strip().upper()
+    if not u or _NON_POWER_SIGNAL_SUFFIX_RE.search(u):
+        return False
     return bool(
         u in POWER_RAILS_UP
         or u.startswith(("VCC", "VDD", "24V_EXT", "VCC5V_ISO", "VDD3V3_ISO", "AVDD", "DVDD", "PVDD", "VDDA"))
@@ -869,8 +877,15 @@ def build_schematic_from_spec(
     if not isinstance(frame_options, dict):
         raise ValueError("frame must be an object")
     preset = str(spec.get("preset") or frame_options.get("preset") or "").strip().lower()
+    carbon_auto = preset in {"carbon", "carbon-auto", "carbon-a4-a3"}
     carbon_a3 = preset == "carbon-a3"
-    if carbon_a3:
+    carbon_mode = carbon_a3 or carbon_auto
+    if carbon_auto:
+        frame_options.setdefault("paper", "A4-A3")
+        frame_options.setdefault("cleanSchematic", True)
+        frame_options.setdefault("zoneStyle", "carbon")
+        frame_options.setdefault("autoPack", True)
+    elif carbon_a3:
         frame_options.setdefault("paper", "A3")
         frame_options.setdefault("cleanSchematic", True)
         frame_options.setdefault("zoneStyle", "carbon")
@@ -883,19 +898,19 @@ def build_schematic_from_spec(
         raise ValueError("frame.paper must be A4, A3 or A4-A3")
     sheet_groups = frame_options.get("sheetGroups")
     if sheet_groups is not None and (
-        paper != "A3" or not frame_options.get("cleanSchematic", True)
+        paper not in {"A3", "A4-A3"} or not frame_options.get("cleanSchematic", True)
         or not isinstance(sheet_groups, list)
         or any(not isinstance(group, dict) or not isinstance(group.get("title"), str)
                or not group["title"].strip() or not isinstance(group.get("sheets"), list) for group in sheet_groups)
     ):
-        raise ValueError("frame.sheetGroups requires cleanSchematic and A3, with title/sheets per group")
+        raise ValueError("frame.sheetGroups requires cleanSchematic and A3/A4-A3, with title/sheets per group")
     if spec.get("use_client_lib") is True:
         use_client_lib = True
     elif spec.get("use_client_lib") is False:
         use_client_lib = False
     pack_a3 = bool(
-        paper == "A3"
-        and (sheet_groups is not None or frame_options.get("autoPack") or carbon_a3)
+        paper in {"A3", "A4-A3", "A4"}
+        and (sheet_groups is not None or frame_options.get("autoPack") or carbon_mode)
     )
     if pack_a3:
         frame_options.setdefault("cleanSchematic", True)
@@ -1062,19 +1077,19 @@ def build_schematic_from_spec(
             norm_blocks,
             required_direct_links=spec.get("schematic_direct_links") or [],
         )
-        if (preset == "carbon-a3" and not spec.get("schematic_positions") and not unit_groups)
+        if (carbon_mode and not spec.get("schematic_positions") and not unit_groups)
         else norm_blocks
     )
     if auto_split_enabled:
         design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(
             design_parts, working_blocks, unit_groups=unit_groups,
-            split_extra_units_to_blocks=bool(preset == "carbon-a3" and not unit_groups),
+            split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
         )
     elif use_client_lib:
         design_parts_sch, sch_blocks, multi_unit_map = _split_client_lib_multiparts(
             design_parts,
             copy.deepcopy(working_blocks),
-            split_power_unit_to_block=bool(preset == "carbon-a3"),
+            split_power_unit_to_block=bool(carbon_mode),
         )
     else:
         design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(working_blocks), {}
@@ -1164,7 +1179,7 @@ def build_schematic_from_spec(
         "sheetNames": built_sheet_names,
         "frame": {
             "titleBlock": True, "standardPaper": not strict_quality, "adaptiveLandscape": strict_quality,
-            "cleanSchematic": strict_quality or (preset == "carbon-a3"),
+            "cleanSchematic": strict_quality or carbon_mode,
             **frame_options, "paper": paper,
         },
         "board": {"width": board_w, "height": board_h, "layers": layers},
@@ -1373,6 +1388,7 @@ def build_schematic_from_spec(
         if pack_a3:
             built_sheet_names = pack_printed_sheets(
                 draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
+                paper_mode=paper,
             )
             draft_design["sheets"] = len(built_sheet_names)
             draft_design["sheetNames"] = built_sheet_names
@@ -1419,7 +1435,7 @@ def build_schematic_from_spec(
         _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
     panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=(zone_style == "dashed"))
-    labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] and not use_client_lib else 0
+    labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] else 0
 
     # Persist normalized flat Agent spec inside project directory so `eda_sch_patch` can execute surgical incremental ECOs
     full_pins_by_id: dict[str, dict[str, str]] = {

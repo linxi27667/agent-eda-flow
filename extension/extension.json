@@ -1,0 +1,122 @@
+{
+  "name": "agent-eda-flow-companion",
+  "uuid": "a4e0da10f1074c89b6e23a70f1e83700",
+  "displayName": "AgentEDA-Flow 硬件签核与阻抗助手",
+  "description": "面向嘉立创EDA专业版的轻量伴生扩展：内置17套嘉立创真实叠层阻抗/IPC-2152载流速算、立创基础库BOM省费体检、PCB免费过孔与工艺红线快检，以及AgentEDA-Flow签核报告JSON画布点击高亮定位（零外部权限、网页与桌面端开箱即用）。",
+  "version": "3.7.0",
+  "publisher": "linxi27667",
+  "engines": {
+    "eda": "^2.2.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/linxi27667/agent-eda-flow"
+  },
+  "categories": "Other",
+  "keywords": [
+    "impedance",
+    "stackup",
+    "bom",
+    "dfm",
+    "signoff",
+    "jlcpcb",
+    "mcp",
+    "ai-agent",
+    "agent-eda-flow"
+  ],
+  "images": {
+    "logo": "./images/logo.png"
+  },
+  "homepage": "https://linxi27667.github.io/agent-eda-flow/",
+  "bugs": "https://github.com/linxi27667/agent-eda-flow/issues",
+  "activationEvents": {},
+  "entry": "./dist/index",
+  "dependentExtensions": {},
+  "headerMenus": {
+    "home": [
+      {
+        "id": "aef_home_root",
+        "title": "AgentEDA-Flow",
+        "menuItems": [
+          {
+            "id": "aef_home_workbench",
+            "title": "打开签核与阻抗工作台",
+            "registerFn": "openWorkbench"
+          },
+          {
+            "id": "aef_home_impedance",
+            "title": "17套嘉立创叠层阻抗速算",
+            "registerFn": "openImpedance"
+          },
+          {
+            "id": "aef_home_about",
+            "title": "关于 AgentEDA-Flow...",
+            "registerFn": "about"
+          }
+        ]
+      }
+    ],
+    "sch": [
+      {
+        "id": "aef_sch_root",
+        "title": "AgentEDA-Flow",
+        "menuItems": [
+          {
+            "id": "aef_sch_bom",
+            "title": "立创基础库 BOM 省费体检",
+            "registerFn": "openBomSaver"
+          },
+          {
+            "id": "aef_sch_report",
+            "title": "导入签核报告 JSON 画布定位",
+            "registerFn": "openReportLocator"
+          },
+          {
+            "id": "aef_sch_impedance",
+            "title": "17套嘉立创叠层阻抗速算",
+            "registerFn": "openImpedance"
+          },
+          {
+            "id": "aef_sch_about",
+            "title": "关于 AgentEDA-Flow...",
+            "registerFn": "about"
+          }
+        ]
+      }
+    ],
+    "pcb": [
+      {
+        "id": "aef_pcb_root",
+        "title": "AgentEDA-Flow",
+        "menuItems": [
+          {
+            "id": "aef_pcb_audit",
+            "title": "PCB 工艺红线与收费微孔快检",
+            "registerFn": "openQuickAudit"
+          },
+          {
+            "id": "aef_pcb_report",
+            "title": "导入签核报告 JSON 画布定位",
+            "registerFn": "openReportLocator"
+          },
+          {
+            "id": "aef_pcb_bom",
+            "title": "立创基础库 BOM 省费体检",
+            "registerFn": "openBomSaver"
+          },
+          {
+            "id": "aef_pcb_impedance",
+            "title": "17套嘉立创叠层阻抗速算",
+            "registerFn": "openImpedance"
+          },
+          {
+            "id": "aef_pcb_about",
+            "title": "关于 AgentEDA-Flow...",
+            "registerFn": "about"
+          }
+        ]
+      }
+    ]
+  }
+}
