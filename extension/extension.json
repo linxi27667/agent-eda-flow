@@ -1,9 +1,9 @@
 {
   "name": "agent-eda-flow-companion",
   "uuid": "a4e0da10f1074c89b6e23a70f1e83700",
-  "displayName": "AgentEDA-Flow 硬件签核与阻抗助手",
-  "description": "面向嘉立创EDA专业版的轻量伴生扩展：内置17套嘉立创真实叠层阻抗/IPC-2152载流速算、立创基础库BOM省费体检、PCB免费过孔与工艺红线快检，以及AgentEDA-Flow签核报告JSON画布点击高亮定位（零外部权限、网页与桌面端开箱即用）。",
-  "version": "3.7.0",
+  "displayName": "AgentEDA-Flow 硬件工程师全能助手",
+  "description": "面向嘉立创EDA专业版的零权限工程伴生扩展：17套嘉立创叠层阻抗速算与差分/等长/网络类规则一键灌入、免费打样与收费微孔一键修复、立创基础库BOM省费、免费缝合地孔与晶振/电感禁布区、丝印医生、原理图网名拼写防呆与C11 board_pins.h一键导出，以及AgentEDA-Flow签核报告画布定位。",
+  "version": "3.8.0",
   "publisher": "linxi27667",
   "engines": {
     "eda": "^2.2.0"
@@ -17,12 +17,14 @@
   "keywords": [
     "impedance",
     "stackup",
+    "drc",
     "bom",
     "dfm",
+    "stitching-via",
+    "silkscreen",
+    "board-pins",
     "signoff",
     "jlcpcb",
-    "mcp",
-    "ai-agent",
     "agent-eda-flow"
   ],
   "images": {
@@ -41,12 +43,12 @@
         "menuItems": [
           {
             "id": "aef_home_workbench",
-            "title": "打开签核与阻抗工作台",
+            "title": "打开硬件工程师全能工作台",
             "registerFn": "openWorkbench"
           },
           {
             "id": "aef_home_impedance",
-            "title": "17套嘉立创叠层阻抗速算",
+            "title": "17套嘉立创叠层阻抗与规则灌入",
             "registerFn": "openImpedance"
           },
           {
@@ -63,19 +65,24 @@
         "title": "AgentEDA-Flow",
         "menuItems": [
           {
-            "id": "aef_sch_bom",
-            "title": "立创基础库 BOM 省费体检",
-            "registerFn": "openBomSaver"
+            "id": "aef_sch_audit",
+            "title": "原理图网名拼写防呆 & 导出 board_pins.h",
+            "registerFn": "openSchAudit"
           },
           {
-            "id": "aef_sch_report",
-            "title": "导入签核报告 JSON 画布定位",
-            "registerFn": "openReportLocator"
+            "id": "aef_sch_bom",
+            "title": "立创基础库 BOM 省费体检",
+            "registerFn": "openPreflight"
           },
           {
             "id": "aef_sch_impedance",
             "title": "17套嘉立创叠层阻抗速算",
             "registerFn": "openImpedance"
+          },
+          {
+            "id": "aef_sch_report",
+            "title": "签核报告 JSON 画布定位 & AI 上下文",
+            "registerFn": "openReportLocator"
           },
           {
             "id": "aef_sch_about",
@@ -91,24 +98,24 @@
         "title": "AgentEDA-Flow",
         "menuItems": [
           {
-            "id": "aef_pcb_audit",
-            "title": "PCB 工艺红线与收费微孔快检",
-            "registerFn": "openQuickAudit"
+            "id": "aef_pcb_impedance",
+            "title": "叠层阻抗速算 & 差分/等长规则一键灌入",
+            "registerFn": "openImpedance"
+          },
+          {
+            "id": "aef_pcb_preflight",
+            "title": "嘉立创免费打样前检 / 收费孔修复 / BOM 省费",
+            "registerFn": "openPreflight"
+          },
+          {
+            "id": "aef_pcb_craft",
+            "title": "一键缝合地孔 / 晶振电感禁布区 / 丝印医生",
+            "registerFn": "openCraft"
           },
           {
             "id": "aef_pcb_report",
-            "title": "导入签核报告 JSON 画布定位",
+            "title": "签核报告 JSON 画布定位 & AI 上下文",
             "registerFn": "openReportLocator"
-          },
-          {
-            "id": "aef_pcb_bom",
-            "title": "立创基础库 BOM 省费体检",
-            "registerFn": "openBomSaver"
-          },
-          {
-            "id": "aef_pcb_impedance",
-            "title": "17套嘉立创叠层阻抗速算",
-            "registerFn": "openImpedance"
           },
           {
             "id": "aef_pcb_about",

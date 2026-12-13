@@ -195,6 +195,8 @@ def package_eext(manifest: dict[str, Any]) -> Path:
         "images/logo.png",
         "dist/index.js",
         "iframe/index.html",
+        "iframe/app_core.js",
+        "iframe/app_ui.js",
         "iframe/catalog_data.js",
     ]
     with zipfile.ZipFile(out_eext, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -214,7 +216,17 @@ def validate_eext(eext_path: Path) -> dict[str, Any]:
 
     with zipfile.ZipFile(eext_path, "r") as zf:
         names = set(zf.namelist())
-        for req in ("extension.json", "README.md", "CHANGELOG.md", "LICENSE", "dist/index.js", "iframe/index.html", "iframe/catalog_data.js"):
+        for req in (
+            "extension.json",
+            "README.md",
+            "CHANGELOG.md",
+            "LICENSE",
+            "dist/index.js",
+            "iframe/index.html",
+            "iframe/app_core.js",
+            "iframe/app_ui.js",
+            "iframe/catalog_data.js",
+        ):
             if req not in names:
                 errors.append(f"Missing required archive member: {req}")
 

@@ -75,7 +75,7 @@ flowchart LR
 | **Phase 3 · Rule Routing** | `pcb_router.py`, `specctra_dsn.py` | `tests/test_v110_agent_native_workflow.py`, `tests/test_v120_production_readiness.py` |
 | **Phase 4 · Silkscreen** | `pcb_placer.py` (`solve_pcb_silkscreen`), `signoff_engine.py` (`audit_silkscreen_quality`) | `tests/test_silkscreen_v3.py` |
 | **Phase 5 · Final Polish & Sign-Off** | `auto_layout.py`, `review_runner.py`, `quality_gate.py`, `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `provenance.py`, `native_board.py`, `lens.py`, `ibom.py`, `diff_engine.py`, `handoff.py` | `tests/test_v080_flagship_upgrades.py`, `tests/test_competition_cases.py`, `tests/test_signoff_engine.py`, `tests/test_v160_provenance_cli_e2e_and_signoff.py` |
-| **EasyEDA Pro Extension (`.eext`)** | `extension/` (`extension.json`, `src/index.ts`, `dist/index.js`, `iframe/index.html`, `iframe/catalog_data.js`), `scripts/build_extension.py` | `tests/test_v370_extension_and_schematic_layout.py` |
+| **EasyEDA Pro Extension (`.eext`)** | `extension/` (`extension.json`, `src/index.ts`, `dist/index.js`, `iframe/index.html`, `iframe/app_core.js`, `iframe/app_ui.js`, `iframe/catalog_data.js`), `scripts/build_extension.py` | `tests/test_v370_extension_and_schematic_layout.py`, `tests/test_v380_extension_toolkit.py` |
 | **Core `.eprj3` I/O** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py` | All suites |
 
 ## 4. Mandatory Verification After Any Edit

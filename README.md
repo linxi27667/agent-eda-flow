@@ -249,23 +249,24 @@ uv run python evals/multi_model_bench.py --vendor DeepSeek --model deepseek-v4-p
 
 ---
 
-## 五、嘉立创 EDA 专业版伴生扩展（`extension/` · `.eext` 一键构建与扩展广场上架）
+## 五、嘉立创 EDA 专业版伴生扩展（`extension/` · `v3.8.0` `.eext` 一键构建与扩展广场上架）
 
-面向在嘉立创 EDA 专业版（`V2.2.0+` / `V4.x`）内直接审图、查阻抗与复核签核结果的硬件工程师，本仓自 **`v3.7`** 起随仓开源一套**零外部权限、零外部 CDN、与 Python 引擎单源同步**的伴生扩展 [`extension/`](extension/README.md)：
+面向在嘉立创 EDA 专业版（`V2.2.0+` / `V4.x`）内直接灌规则、做免费打样前检、打地孔/禁布区/理丝印与复核签核的硬件工程师，本仓开源一套**零外部权限、零外部 CDN、与 Python 引擎单源同步、经 `lceda-pro V4.1.128` 实机接口验证**的五大工作台伴生扩展 [`extension/`](extension/README.md)：
 
-| 功能模块 | 扩展内能力（顶部菜单「AgentEDA 助手」一键呼出） | 与主引擎同步关系 |
+| 工作台页签 | 扩展内核心实用能力（顶部菜单 `AgentEDA-Flow` 一键呼出） | 与主引擎同步 & 实机接口 |
 | :--- | :--- | :--- |
-| **叠层阻抗 & IPC-2152 速算** | 离线查询 17 套嘉立创真实叠层 `50Ω / 90Ω / 100Ω` 推荐线宽与 `IPC-2152` 载流/温升/直流压降 | `scripts/build_extension.py` 自动从 `si_pi_engine.py` 导出 |
-| **立创基础库 BOM 省费定位** | 扫描当前原理图/PCB 阻容二极管，识别可替基础库物料并估算换料省费，支持**点击位号直接聚焦定位** | 自动从 `data/standard_parts.json` 导出 51 款基础库基准 |
-| **PCB 轻量 DFM 快速体检** | 在 EDA 画布内即时巡检收费微孔、极细线宽与阻焊桥风险，点击问题项高亮定位焊盘/过孔 | 纯官方 `eda.pcb_*` API，零自动布线/零外网请求 |
-| **AgentEDA 签核报告点击定位** | 导入 `agent-eda review / signoff / tapeout-signoff` 产出的 JSON 报告，在专业版画布中逐项点击定位修复 | 与 CLI/MCP 签核报告 Schema 100% 互通 |
+| **1. 叠层阻抗 & 规则一键灌入** | 离线查 17 套嘉立创叠层 `50Ω/90Ω/100Ω` 线宽与 `IPC-2152` 载流压降 ΔV；**扫描整板网名自动识别 USB 90Ω、ETH/CAN/MIPI 100Ω 差分对、50Ω RF、电源轨与 MIPI/QSPI/SDMMC 等长组，勾选后一键灌入当前 PCB** | `scripts/build_extension.py` 同步 `si_pi_engine.py` + `eda.pcb_Drc.create*` |
+| **2. 免费打样前检 & BOM 省费** | 核查 **`<= 100×100mm` 免费打样券门槛**、铜层数、收费微孔（支持**一键替换全部小孔为免费 `24.2/12.1 mil` 过孔**）、差分/等长组实测线长偏斜 ΔL，以及立创基础库 BOM 省费（`¥20/种` + CSV 导出 + 点击定位） | 同步 `data/standard_parts.json` 51 款基础库 + `eda.pcb_PrimitiveVia.modify` / `pcb_Net.getNetLength` |
+| **3. 地孔 / 禁布区 / 丝印工具** | 碰撞避让**一键免费缝合地孔（板边法拉第围栏 + 内区交错阵）**；自动识别晶振/功率电感一键生成 `TopLayer` 锁定 `no-pours` 禁布区（**严保 `L2_GND` 实心不挖**）；**丝印医生**抓出倒置/小字并一键扶正 | `eda.pcb_PrimitiveVia.create` + `eda.pcb_PrimitiveRegion.create(1, poly, [7])` + `pcb_PrimitiveAttribute` |
+| **4. 原理图防呆 & `board_pins.h`** | 跨页读取完整网表 JSON，抓出单端悬空网、**编辑距离 `<= 2` 疑似网名拼错（如 `UART1_TX` vs `UART1_TXD`）**、Type-C `CC 5.1kΩ` 与 I2C 上拉；选择主控一键生成并导出 **C11 `board_pins.h` + Markdown 引脚总表** | `eda.sch_Netlist.getNetlist()` / `eda.pcb_Net.getNetlist()` + `eda.sys_FileSystem.saveFile` |
+| **5. 签核报告定位 & AI 桥接** | 导入 `agent-eda review / signoff / tapeout-signoff` 产出的 JSON 报告，在专业版画布中点击居中选中并绘制指示标记；**一键提取当前板 AI 诊断上下文**粘贴给 MCP Agent | 与 CLI/MCP 签核 Schema 100% 互通 + `eda.dmt_EditorControl.generateIndicatorMarkers` |
 
 ```bash
 # 1. 从 Python 引擎单源同步数据、生成 256×256 图标、校验规范并打包 .eext
 uv run python scripts/build_extension.py
 
 # 2. 本地导入或上架扩展广场：
-#    - 本地导入：嘉立创 EDA 专业版 -> 顶部菜单「设置」->「扩展」->「扩展管理器」->「导入扩展」选择 extension/dist/agent-eda-flow-companion-3.7.0.eext
+#    - 本地导入：嘉立创 EDA 专业版 -> 顶部菜单「高级(A)」->「扩展管理器(E)...」->「导入」，选择 extension/dist/agent-eda-flow-companion-3.8.0.eext（导入后重启客户端生效）
 #    - 扩展广场上架：上传同一 .eext 至 https://jlc-ext.com/（零 externalInteractions 权限，满足安全审核要求）
 ```
 

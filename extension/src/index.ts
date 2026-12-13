@@ -1,30 +1,50 @@
 /**
- * AgentEDA-Flow Companion Extension Entry for EasyEDA Pro (v3.7.0)
+ * AgentEDA-Flow Hardware Engineering Companion Extension for EasyEDA Pro (v3.8.0)
  *
- * Thin, zero-external-permission companion bridge:
- *   - Standalone 17-stackup JLCPCB impedance & IPC-2152 calculator
- *   - Basic-library BOM cost-saving scanner (SCH / PCB)
- *   - Lightweight PCB DFM quick-audit (microvia fees, thin tracks, silkscreen)
- *   - Click-to-Locate viewer for AgentEDA-Flow JSON signoff reports
+ * Zero external interactions, zero external CDNs, 100% local & offline-capable.
+ * Built for both EasyEDA Pro Web and Desktop Client (V2.2.0+ / V4.x).
  */
 
-declare const eda: any;
+declare const eda: {
+  sys_IFrame?: {
+    openIFrame: (
+      htmlPath: string,
+      width?: number,
+      height?: number,
+      id?: string,
+      options?: {
+        title?: string;
+        maximizeButton?: boolean;
+        minimizeButton?: boolean;
+        grayscaleMask?: boolean;
+      },
+    ) => Promise<boolean>;
+    closeIFrame?: (id?: string) => Promise<boolean>;
+  };
+  sys_Dialog?: {
+    showInformationMessage?: (content: string, title?: string) => void;
+  };
+  sys_ToastMessage?: {
+    showMessage?: (message: string, messageType?: string, timer?: number) => void;
+  };
+};
 
-const PANEL_ID = 'agent-eda-flow-companion-panel';
-const PANEL_WIDTH = 860;
-const PANEL_HEIGHT = 640;
+const PANEL_ID = "agent-eda-flow-companion-panel";
+const PANEL_WIDTH = 980;
+const PANEL_HEIGHT = 700;
 
 async function openTab(tab: string, subtitle?: string): Promise<void> {
-  const title = subtitle
-    ? `AgentEDA-Flow — ${subtitle}`
-    : 'AgentEDA-Flow 硬件签核与阻抗助手';
-  const htmlPath = `/iframe/index.html?tab=${encodeURIComponent(tab)}`;
+  const title = subtitle ? `AgentEDA-Flow — ${subtitle}` : "AgentEDA-Flow 硬件工程师全能助手";
+  const htmlPath = `/iframe/index.html?tab=${encodeURIComponent(tab || "impedance")}`;
   try {
-    if (eda?.sys_IFrame?.closeIFrame) {
-      await eda.sys_IFrame.closeIFrame(PANEL_ID).catch(() => undefined);
+    if (typeof eda !== "undefined" && eda.sys_IFrame?.closeIFrame) {
+      await Promise.resolve(eda.sys_IFrame.closeIFrame(PANEL_ID)).catch(() => undefined);
     }
   } catch {
-    // Ignore if no previous panel instance exists
+    // Ignore when no previous iframe exists
+  }
+  if (typeof eda === "undefined" || !eda.sys_IFrame?.openIFrame) {
+    return;
   }
   await eda.sys_IFrame.openIFrame(htmlPath, PANEL_WIDTH, PANEL_HEIGHT, PANEL_ID, {
     title,
@@ -33,45 +53,57 @@ async function openTab(tab: string, subtitle?: string): Promise<void> {
   });
 }
 
-export function activate(_status?: 'onStartupFinished', _arg?: string): void {
-  // Lazy activation via headerMenus; zero background polling or network calls.
+export function activate(): void {
+  // Zero background traffic; all work runs lazily when the engineer opens a menu item.
 }
 
 export async function openWorkbench(): Promise<void> {
-  await openTab('impedance', '硬件签核与阻抗工作台');
+  await openTab("impedance", "硬件工程师全能工作台");
 }
 
 export async function openImpedance(): Promise<void> {
-  await openTab('impedance', '17套嘉立创叠层阻抗速算');
+  await openTab("impedance", "17套嘉立创叠层阻抗与规则一键灌入");
+}
+
+export async function openPreflight(): Promise<void> {
+  await openTab("preflight", "嘉立创免费打样前检与 BOM 省费");
 }
 
 export async function openBomSaver(): Promise<void> {
-  await openTab('bom', '立创基础库 BOM 省费体检');
+  await openTab("preflight", "立创基础库 BOM 省费体检");
 }
 
 export async function openQuickAudit(): Promise<void> {
-  await openTab('dfm', 'PCB 工艺红线快检');
+  await openTab("preflight", "PCB 工艺红线与收费微孔修复");
+}
+
+export async function openCraft(): Promise<void> {
+  await openTab("craft", "缝合地孔 / 禁布区 / 丝印医生");
+}
+
+export async function openSchAudit(): Promise<void> {
+  await openTab("schaudit", "原理图拼写防呆 & board_pins.h 导出");
 }
 
 export async function openReportLocator(): Promise<void> {
-  await openTab('report', '签核报告 JSON 画布定位');
+  await openTab("report", "签核报告 JSON 画布定位 & AI 上下文");
 }
 
 export async function about(): Promise<void> {
   const msg = [
-    'AgentEDA-Flow Companion v3.7.0 (MIT)',
-    '开源项目：https://github.com/linxi27667/agent-eda-flow',
-    '在线展台：https://linxi27667.github.io/agent-eda-flow/',
-    '',
-    '功能亮点：',
-    '1. 17套嘉立创真实叠层阻抗求解与 IPC-2152 载流压降速算',
-    '2. 当前原理图/PCB 立创基础库 BOM 换料费体检与一键定位',
-    '3. PCB 收费微孔 / 细线宽 / 工艺红线轻量快检',
-    '4. 拖入 AgentEDA-Flow 签核报告 JSON，点击告警直飞画布高亮定位',
-  ].join('\n');
-  if (eda?.sys_Dialog?.showInformationMessage) {
-    eda.sys_Dialog.showInformationMessage(msg, '关于 AgentEDA-Flow 伴生扩展');
-  } else if (eda?.sys_ToastMessage?.showMessage) {
-    eda.sys_ToastMessage.showMessage('AgentEDA-Flow Companion v3.7.0 (MIT)');
+    "AgentEDA-Flow Companion v3.8.0 (MIT)",
+    "GitHub: https://github.com/linxi27667/agent-eda-flow",
+    "Showcase: https://linxi27667.github.io/agent-eda-flow/",
+    "",
+    "1. 17套嘉立创真实叠层阻抗/IPC-2152速算 + 差分对/等长组/网络类一键灌入",
+    "2. 免费打样100x100前检、收费微孔一键换免费孔、差分等长偏差体检与基础库BOM省费",
+    "3. 一键免费缝合地孔(GND Stitching)、晶振/电感L1禁铺铜框(保L2地)与丝印医生",
+    "4. 原理图单端悬空与网名拼写防呆(编辑距离纠错) + 一键导出 C11 board_pins.h",
+    "5. 导入 AgentEDA-Flow 签核报告 JSON 画布飞检定位 & 一键复制 AI 诊断上下文",
+  ].join("\n");
+  if (typeof eda !== "undefined" && eda.sys_Dialog?.showInformationMessage) {
+    eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 伴生扩展");
+  } else if (typeof eda !== "undefined" && eda.sys_ToastMessage?.showMessage) {
+    eda.sys_ToastMessage.showMessage("AgentEDA-Flow Companion v3.8.0 (MIT)");
   }
 }
