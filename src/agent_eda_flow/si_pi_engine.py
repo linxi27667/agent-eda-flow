@@ -335,20 +335,182 @@ def solve_width_for_target_impedance(
 
 
 def build_stackup_design_profile(stackup_code: str = "JLC04161H-7628") -> dict[str, Any]:
-    """Compute a complete ready-to-route impedance rule sheet (`50Ω RF`, `90Ω USB`, `100Ω ETH/CAN`) for a stackup."""
+    """Compute a complete ready-to-route impedance rule sheet (`50Ω RF`, `90Ω USB`, `100Ω ETH/CAN`, plus CPWG pour-gap sweep)."""
     st = get_stackup(stackup_code)
     rf_cpwg = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=12.0)
+    rf_cpwg_10 = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=10.0)
     rf_ms = solve_width_for_target_impedance(st.code, mode="microstrip", target_ohm=50.0, gap_or_space_mil=0.0)
     usb_90 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=90.0, gap_or_space_mil=7.0)
     eth_100 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=100.0, gap_or_space_mil=8.0)
+
+    # CPWG pour-gap sensitivity sweep at the solved 10-mil-gap width (catches tight 6-mil L1 pour detuning RF to ~45Ω!)
+    ref_w = float(rf_cpwg_10["solved_width_mil"])
+    cpwg_gap_sweep: list[dict[str, Any]] = []
+    for gap_mil in (6.0, 8.0, 10.0, 12.0, 15.0):
+        z_gap, er_gap = calc_cpwg_z0(ref_w, gap_mil, st.prepreg_h_mil, st.er, st.outer_cu_oz)
+        delta_pct = round(((z_gap - 50.0) / 50.0) * 100.0, 1)
+        cpwg_gap_sweep.append(
+            {
+                "trace_width_mil": ref_w,
+                "pour_gap_mil": gap_mil,
+                "computed_ohm": z_gap,
+                "er_eff": er_gap,
+                "delta_pct": delta_pct,
+                "within_5pct": abs(delta_pct) <= 5.0,
+            }
+        )
+
     return {
         "stackup": st.code,
         "description": st.description,
         "layers": st.layers,
         "rf_50ohm_cpwg_12mil_gap": rf_cpwg,
+        "rf_50ohm_cpwg_10mil_gap": rf_cpwg_10,
+        "rf_50ohm_cpwg_gap_sweep": cpwg_gap_sweep,
         "rf_50ohm_microstrip": rf_ms,
         "usb_90ohm_diff_7mil_space": usb_90,
         "eth_can_100ohm_diff_8mil_space": eth_100,
+    }
+
+
+def classify_impedance_tiers(
+    net_names: list[str],
+    *,
+    stackup_code: str = "JLC04161H-7628",
+    rf_pour_gap_mil: float = 10.0,
+) -> dict[str, Any]:
+    """Classify board nets into 4 practical hardware impedance/SI tiers for a target JLCPCB stackup (`v3.9`).
+
+    Tiers:
+      - Tier 1 (`strict_controlled`): 50Ω RF (CPWG/microstrip), 90Ω USB diff, 100Ω ETH/MIPI/HDMI/PCIe diff
+      - Tier 2 (`ref_continuity`): 50MHz RMII / QSPI / SDMMC / DDR single-ended (continuous reference plane > coupon)
+      - Tier 3 (`short_industrial_diff`): CAN / RS485 short on-board 120Ω-terminated pairs (parallel coupling, no coupon)
+      - Tier 4 (`power_and_kelvin`): Power rails + Buck/LDO Kelvin feedback (`_FB`/`_SENSE`) requiring dedicated tap
+    """
+    profile = build_stackup_design_profile(stackup_code)
+    st = get_stackup(stackup_code)
+    rf_target = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=rf_pour_gap_mil)
+
+    clean: list[str] = []
+    seen_u: set[str] = set()
+    anon_re = re.compile(r"^(?:\$\d*N\d+|NET\d+|N\$\d+|UNCONNECTED.*|NC|DNC|N/C)$", re.IGNORECASE)
+    gnd_re = re.compile(r"^(?:GND|AGND|DGND|PGND|VSS|VSSA|AVSS|DVSS|GND_.*|.*_GND|COM|RTN)$", re.IGNORECASE)
+    non_pwr_re = re.compile(
+        r"(?:_EN|_FB|_SW|_LX|_PG|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|_DRV|_GATE|_PWM|_STAT|_FAULT|_CLK|_DATA|_SDA|_SCL|_INT|_CS|_TX|_RX|_DN|_DP|_DM)$",
+        re.IGNORECASE,
+    )
+    pwr_re = re.compile(r"^(?:VDD|VCC|VPP|VBUS|VBAT|VREF|VIN|VOUT|AVDD|DVDD|PVDD|VDDA|3V3|5V|12V|24V|1V8|1V2|2V5|3V8|\+?\d+(?:\.\d+)?V\d*)(?:$|_)", re.IGNORECASE)
+    kelvin_re = re.compile(r"(?:_FB$|_SENSE$|_VSENSE$|_ISNS$|_VFB$|BUCK.*FB|LDO.*FB)", re.IGNORECASE)
+    rf_re = re.compile(r"^(?:RF_|ANT|WIFI_ANT|BLE_ANT|GNSS_RF|4G_RF|50OHM|LORA_RF|SUBG_RF)|(?:_RF|_ANT|_50OHM)$", re.IGNORECASE)
+    tier2_re = re.compile(
+        r"(?:RMII|ETH_.*(?:TXD|RXD|TX_?EN|CRS_?DV|REF_?CLK|50M)|QSPI|OSPI|SDMMC|SDIO|SPI\d*_(?:SCK|CLK|MOSI|MISO)|DDR|LPDDR|PSRAM|MCO|CLK_50M)",
+        re.IGNORECASE,
+    )
+
+    for raw in net_names or []:
+        n = str(raw or "").strip()
+        if not n or anon_re.match(n):
+            continue
+        u = n.upper()
+        if u in seen_u:
+            continue
+        seen_u.add(u)
+        clean.append(n)
+
+    by_upper = {n.upper(): n for n in clean}
+    used_diff: set[str] = set()
+    tier1_usb90: list[dict[str, Any]] = []
+    tier1_diff100: list[dict[str, Any]] = []
+    tier3_ind_diff: list[dict[str, Any]] = []
+
+    diff_suffixes = (
+        ("_DP", "_DN"), ("_D+", "_D-"), ("D+", "D-"), ("DP", "DN"),
+        ("_P", "_N"), ("TXP", "TXN"), ("RXP", "RXN"),
+        ("CANH", "CANL"), ("CAN_H", "CAN_L"), ("485_A", "485_B"), ("RS485_A", "RS485_B"),
+    )
+    for net in clean:
+        u = net.upper()
+        if u in used_diff or gnd_re.match(u):
+            continue
+        if pwr_re.match(u) and not non_pwr_re.search(u):
+            continue
+        for sp, sn in diff_suffixes:
+            if not u.endswith(sp):
+                continue
+            base = u[: len(u) - len(sp)]
+            if sp == "DP" and base and not re.search(r"(?:USB|OTG|4G|CH34|HUB|PORT|HOST|DEV|_)$", base):
+                continue
+            mate_u = base + sn
+            if mate_u not in by_upper or mate_u in used_diff:
+                continue
+            used_diff.add(u)
+            used_diff.add(mate_u)
+            mate = by_upper[mate_u]
+            if re.search(r"(?:CAN|485|RS485)", u):
+                tier3_ind_diff.append({"pos": net, "neg": mate, "nominal_ohm": 120, "fab_coupon_needed": False})
+            elif re.search(r"(?:USB|OTG|CH34|HUB|D\+|DP$)", u) and not re.search(r"(?:MIPI|CSI|DSI|ETH|RMII|HDMI|LVDS|PCIE)", u):
+                tier1_usb90.append({
+                    "pos": net,
+                    "neg": mate,
+                    "target_ohm": 90,
+                    "width_mil": profile["usb_90ohm_diff_7mil_space"]["solved_width_mil"],
+                    "space_mil": 7.0,
+                })
+            else:
+                tier1_diff100.append({
+                    "pos": net,
+                    "neg": mate,
+                    "target_ohm": 100,
+                    "width_mil": profile["eth_can_100ohm_diff_8mil_space"]["solved_width_mil"],
+                    "space_mil": 8.0,
+                })
+            break
+
+    tier1_rf50: list[str] = []
+    tier2_ref: list[str] = []
+    tier4_power: list[str] = []
+    tier4_kelvin: list[str] = []
+
+    for net in clean:
+        u = net.upper()
+        if gnd_re.match(u) or u in used_diff:
+            continue
+        if kelvin_re.search(u):
+            tier4_kelvin.append(net)
+        elif pwr_re.match(u) and not non_pwr_re.search(u):
+            tier4_power.append(net)
+        elif rf_re.search(u):
+            tier1_rf50.append(net)
+        elif tier2_re.search(u):
+            tier2_ref.append(net)
+
+    return {
+        "stackup": st.code,
+        "layers": st.layers,
+        "rf_cpwg_target": rf_target,
+        "rf_cpwg_gap_sweep": profile["rf_50ohm_cpwg_gap_sweep"],
+        "tier1_controlled": {
+            "rf_50ohm": tier1_rf50,
+            "usb_90ohm_pairs": tier1_usb90,
+            "diff_100ohm_pairs": tier1_diff100,
+        },
+        "tier2_ref_continuity": tier2_ref,
+        "tier3_short_diff": tier3_ind_diff,
+        "tier4_power_kelvin": {
+            "power_rails": tier4_power,
+            "kelvin_feedback": tier4_kelvin,
+        },
+        "summary": {
+            "total_named_nets": len(clean),
+            "tier1_count": len(tier1_rf50) + len(tier1_usb90) + len(tier1_diff100),
+            "tier2_count": len(tier2_ref),
+            "tier3_count": len(tier3_ind_diff),
+            "tier4_kelvin_count": len(tier4_kelvin),
+        },
+        "fab_guidance": (
+            f"Select free {st.code} stackup at JLCPCB; verify L1 RF pour gap ({rf_pour_gap_mil:.0f} mil -> "
+            f"{rf_target['solved_width_mil']} mil = {rf_target['computed_ohm']}Ω) and continuous L2_GND under Tier-1/2 nets."
+        ),
     }
 
 

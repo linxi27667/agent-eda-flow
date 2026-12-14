@@ -368,7 +368,7 @@
     <header class="topbar">
       <div class="brand">
         <h1>AgentEDA-Flow 硬件工程师全能助手</h1>
-        <span class="ver-pill" id="verPill">v3.8.0</span>
+        <span class="ver-pill" id="verPill">v3.9.0</span>
       </div>
       <div class="env-meta" id="envMeta">正在检测编辑器上下文...</div>
     </header>
@@ -439,6 +439,23 @@
             <tbody id="impTableBody"></tbody>
           </table>
         </div>
+        <div class="mt-10">
+          <div class="caption" style="margin-bottom: 6px;"><strong>50Ω RF 顶层铺铜间隙联动预警（CPWG Gap Sweep）</strong>：铺铜前核对射频微带两侧地铜间隙，避免 6 mil 紧隙把 50Ω 射频拉偏。</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>射频线宽 (mil)</th>
+                  <th>顶层铺铜间隙 (mil)</th>
+                  <th>实算 CPWG 阻抗 (Ω)</th>
+                  <th>偏离 50Ω</th>
+                  <th>铺铜建议</th>
+                </tr>
+              </thead>
+              <tbody id="cpwgSweepBody"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -476,8 +493,8 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">嘉立创免费打样前检 & 收费微孔一键修复</h2>
-            <p class="caption">核查 100×100mm 免费打样券门槛、铜层数、收费小孔（&lt;0.30mm）、焊盘重叠盘中孔与 &lt;4mil 极细走线。</p>
+            <h2 class="card-title">嘉立创免费打样前检、收费微孔修复 & 过孔墙反焊盘连槽体检</h2>
+            <p class="caption">核查 100×100mm 免费打样券、收费小孔（&lt;0.30mm）、盘中孔、&lt;4mil 极细走线，以及不同网孔壁距（&lt;0.254mm）与内层反焊盘连槽（邮票孔效应）。</p>
           </div>
           <div class="controls-row">
             <button class="btn btn-primary" id="btnScanPreflight" type="button">扫描当前 PCB 前检</button>
@@ -568,8 +585,8 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">一键免费缝合地孔（GND Stitching Vias）</h2>
-            <p class="caption">严格避让焊盘、现有过孔、走线、禁布区与四角安装孔，生成 24.2 / 12.1 mil 免费规格地孔（写入后支持 Ctrl+Z 撤销）。</p>
+            <h2 class="card-title">一键免费尺规缝合地孔（GND Stitching Vias）</h2>
+            <p class="caption">读取真实焊盘尺寸、全部禁布区、板槽与内层电源铜皮窄颈保护，生成零抖动 24.2 / 12.1 mil 免费规格地孔（支持 Ctrl+Z 撤销）。</p>
           </div>
           <div class="controls-row">
             <button class="btn" id="btnPreviewStitch" type="button">计算预览孔位</button>
@@ -577,12 +594,18 @@
           </div>
         </div>
         <div class="controls-row">
-          <label class="field">地网络名<input id="stNet" type="text" value="GND" style="width: 96px;" /></label>
-          <label class="field">板边间距 (mil)<input id="stPitch" type="number" min="100" max="800" step="25" value="250" style="width: 96px;" /></label>
-          <label class="field">板边退距 (mil)<input id="stInset" type="number" min="45" max="200" step="5" value="75" style="width: 96px;" /></label>
-          <label class="field">避障净空 (mil)<input id="stClear" type="number" min="10" max="60" step="2" value="18" style="width: 96px;" /></label>
-          <label class="field">内区网格距 (mil)<input id="stIntPitch" type="number" min="160" max="600" step="20" value="280" style="width: 100px;" /></label>
-          <label class="check-inline"><input id="stIncludeInterior" type="checkbox" />同时生成内区交错地孔阵</label>
+          <label class="field">地网络名<input id="stNet" type="text" value="GND" style="width: 88px;" /></label>
+          <label class="field">板边间距 (mil)<input id="stPitch" type="number" min="100" max="800" step="20" value="160" style="width: 92px;" /></label>
+          <label class="field">板边退距 (mil)<input id="stInset" type="number" min="45" max="200" step="5" value="60" style="width: 92px;" /></label>
+          <label class="field">避障净空 (mil)<input id="stClear" type="number" min="10" max="60" step="2" value="16" style="width: 92px;" /></label>
+          <label class="field">内区网格距 (mil)<input id="stIntPitch" type="number" min="140" max="600" step="20" value="180" style="width: 96px;" /></label>
+          <label class="field">阵列排布
+            <select id="stGridStyle">
+              <option value="ortho" selected>尺规正交矩阵 (零抖动)</option>
+              <option value="staggered">交错蜂窝点阵</option>
+            </select>
+          </label>
+          <label class="check-inline"><input id="stIncludeInterior" type="checkbox" checked />同时生成内区地孔阵</label>
         </div>
         <div id="stitchStatus" class="notice mt-10">先点击「计算预览孔位」查看可安全放置的地孔数量，确认无误后再一键写入。</div>
       </div>
@@ -623,12 +646,12 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">丝印医生（Silkscreen Doctor）</h2>
-            <p class="caption">扫描顶/底层丝印文字，抓出倒置角度（90° &lt; rot &lt;= 270°）与字高/线宽过小问题，支持一键扶正与字号规范化。</p>
+            <h2 class="card-title">丝印医生（倒置锚点防压盘扶正 & 底层镜像修复）</h2>
+            <p class="caption">抓出倒置位号（含 V4 锚点补偿，扶正不压焊盘）、底层 L4 错误 mirror=true 与字高/线宽过小问题，支持一键修复。</p>
           </div>
           <div class="controls-row">
             <button class="btn" id="btnScanSilk" type="button">扫描 PCB 丝印</button>
-            <button class="btn btn-primary" id="btnFixSilk" type="button" disabled>一键扶正倒置丝印</button>
+            <button class="btn btn-primary" id="btnFixSilk" type="button" disabled>一键扶正 & 修镜像</button>
           </div>
         </div>
         <div class="controls-row">
@@ -649,6 +672,41 @@
             </thead>
             <tbody id="silkTableBody">
               <tr><td colspan="5" class="caption">尚未执行扫描。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">双面端子丝印一键放大对中（PLC / 排针共线对齐）</h2>
+            <p class="caption">匹配边缘端子（CN/J/TB/P）与周边顶/底层自由丝印（X0~X9、Y0~Y5、GND、24V+ 等），修正移位偏移、统一 L4 镜像并按引脚中心放大共线对齐。</p>
+          </div>
+          <div class="controls-row">
+            <button class="btn" id="btnScanTermSilk" type="button">扫描端子丝印偏差</button>
+            <button class="btn btn-primary" id="btnApplyTermSilk" type="button" disabled>一键放大对中写入</button>
+          </div>
+        </div>
+        <div class="controls-row">
+          <label class="field">目标字高 (mil)<input id="termSilkFont" type="number" min="28" max="64" step="2" value="46" style="width: 96px;" /></label>
+          <label class="field">目标线宽 (mil)<input id="termSilkStroke" type="number" min="4.5" max="10" step="0.5" value="7.5" style="width: 96px;" /></label>
+          <label class="field">外框退距 (mil)<input id="termSilkGap" type="number" min="10" max="40" step="2" value="18" style="width: 96px;" /></label>
+        </div>
+        <div id="termSilkStatus" class="notice mt-10">点击「扫描端子丝印偏差」核查接线端子与引脚标识的对中误差与字号。</div>
+        <div class="table-wrap mt-10">
+          <table>
+            <thead>
+              <tr>
+                <th>端子 / 引脚</th>
+                <th>层</th>
+                <th>丝印内容</th>
+                <th>偏心漂移 / 字高变化</th>
+                <th>定位</th>
+              </tr>
+            </thead>
+            <tbody id="termSilkTableBody">
+              <tr><td colspan="5" class="caption">尚未执行端子丝印扫描。</td></tr>
             </tbody>
           </table>
         </div>

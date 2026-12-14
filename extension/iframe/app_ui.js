@@ -1,10 +1,10 @@
-/* AgentEDA-Flow Companion UI & EasyEDA Pro Host Controller (v3.8.0)
+/* AgentEDA-Flow Companion UI & EasyEDA Pro Host Controller (v3.9.0)
  * Pure offline vanilla JS, zero external network requests, zero CDNs.
  */
 (function () {
   "use strict";
 
-  const CATALOG = window.AGENT_EDA_CATALOG || { version: "3.8.0", stackups: [], basicParts: [] };
+  const CATALOG = window.AGENT_EDA_CATALOG || { version: "3.9.0", stackups: [], basicParts: [] };
   const Core = window.AgentEdaCore;
   const EDA = (typeof window !== "undefined" && (window.eda || (window.parent && window.parent.eda))) || null;
 
@@ -81,7 +81,7 @@
   }
 
   // Header & Tab Navigation
-  el("verPill").textContent = "v" + (CATALOG.version || "3.8.0");
+  el("verPill").textContent = "v" + (CATALOG.version || "3.9.0");
   el("envMeta").textContent = EDA ? "EasyEDA Pro 宿主已就绪（零权限离线模式）" : "独立浏览器预览模式（只读）";
 
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
@@ -260,6 +260,24 @@
       '</td><td class="mono">' + escapeHtml(d.solved_width_mm) +
       '</td><td class="mono">' + escapeHtml(d.computed_ohm) + " Ω</td></tr>"
     ).join("");
+
+    const sweep = Array.isArray(st.rf_50ohm_cpwg_gap_sweep) ? st.rf_50ohm_cpwg_gap_sweep : [];
+    const sweepBody = el("cpwgSweepBody");
+    if (sweepBody) {
+      sweepBody.innerHTML = sweep.length
+        ? sweep.map((r) => {
+          const tagCls = r.within_5pct ? "sev-pass" : (Math.abs(r.delta_pct) <= 8 ? "sev-warn" : "sev-error");
+          const advice = r.within_5pct ? "推荐匹配区间" : (r.delta_pct < 0 ? "间隙偏紧，阻抗偏低" : "近似纯微带，略偏高");
+          return "<tr>" +
+            '<td class="mono">' + escapeHtml(r.trace_width_mil) + " mil</td>" +
+            '<td class="mono">' + escapeHtml(r.pour_gap_mil) + " mil</td>" +
+            '<td class="mono"><strong>' + escapeHtml(r.computed_ohm) + " Ω</strong></td>" +
+            '<td class="mono">' + (r.delta_pct >= 0 ? "+" : "") + escapeHtml(r.delta_pct) + "%</td>" +
+            '<td><span class="sev-tag ' + tagCls + '">' + escapeHtml(advice) + "</span></td>" +
+            "</tr>";
+        }).join("")
+        : '<tr><td colspan="5" class="caption">当前叠层未配置间隙扫描。</td></tr>';
+    }
   }
 
   function renderIpc() {
@@ -387,8 +405,14 @@
       return;
     }
 
+    const tiers = Core.classifyImpedanceTiers(nets, st);
+    const tierNote = " [四梯队：T1严控=" + (tiers.tier1Rf50.length + tiers.tier1Usb90.length + tiers.tier1Diff100.length) +
+      " | T2参考连续=" + tiers.tier2RefNets.length +
+      " | T3端接差分(免阻抗条)=" + tiers.tier3IndDiff120.length +
+      " | T4开尔文反馈=" + tiers.tier4KelvinFb.length + "]";
+
     el("ruleStatus").className = "notice ok";
-    el("ruleStatus").textContent = "已扫描 " + cls.totalNets + " 个命名网络，自动识别 " + plannedRuleItems.length + " 组可灌入规则；请勾选后点击「灌入选中规则到 PCB」。";
+    el("ruleStatus").textContent = "已扫描 " + cls.totalNets + " 个命名网络，自动识别 " + plannedRuleItems.length + " 组可灌入规则；请勾选后点击「灌入选中规则到 PCB」。" + tierNote;
     el("ruleTableBody").innerHTML = plannedRuleItems.map((it, idx) =>
       "<tr>" +
       '<td><input type="checkbox" class="rule-chk" data-idx="' + idx + '" checked /></td>' +
@@ -464,6 +488,89 @@
   // =========================================================================
   // TAB 2: Free-Prototype Pre-Flight + Paid-Via One-Click Fix + Skew + BOM
   // =========================================================================
+  // v3.9: Collect BOTH free pads AND component footprint pins (`pcb_PrimitiveComponent.getAllPinsByPrimitiveId`)
+  // with exact single-pass rotation (never double-rotating already-rotated width/height).
+  async function collectAllBoardPads() {
+    const out = [];
+    const seen = new Set();
+    function pushPad(p, compDes) {
+      const pid = String(safeGet(p, "getState_PrimitiveId", "primitiveId", "") || "");
+      const x = Number(safeGet(p, "getState_X", "x", NaN));
+      const y = Number(safeGet(p, "getState_Y", "y", NaN));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const key = pid || (Math.round(x * 10) + "_" + Math.round(y * 10) + "_" + (compDes || ""));
+      if (seen.has(key)) return;
+      seen.add(key);
+
+      const padInfo = safeGet(p, "getState_Pad", "pad", null);
+      const holeInfo = safeGet(p, "getState_Hole", "hole", null);
+      const holeD = Array.isArray(holeInfo) && holeInfo.length >= 2 ? Number(holeInfo[1] || 0) : 0;
+      const rot = Core.normAngle360(safeGet(p, "getState_Rotation", "rotation", 0));
+      let pw = NaN;
+      let ph = NaN;
+      let alreadyRotated = false;
+      if (Array.isArray(padInfo) && padInfo.length >= 3) {
+        // EasyEDA Pro V4 getState_Pad() returns local [shape, width, height] before pad rotation
+        pw = Number(padInfo[1]);
+        ph = Number(padInfo[2] || padInfo[1]);
+      } else {
+        pw = Number(safeGet(p, "getState_Width", "width", NaN));
+        ph = Number(safeGet(p, "getState_Height", "height", NaN));
+        alreadyRotated = true;
+      }
+      if (!Number.isFinite(pw) || pw <= 2) pw = 32;
+      if (!Number.isFinite(ph) || ph <= 2) ph = 32;
+      if (!alreadyRotated && Math.abs((rot % 180) - 90) < 15) {
+        const tmp = pw; pw = ph; ph = tmp;
+      }
+      const num = String(safeGet(p, "getState_PadNumber", "padNumber", "") || "");
+      out.push({
+        pid,
+        ref: compDes ? (compDes + "." + num) : (num || "(" + Math.round(x) + "," + Math.round(y) + ")"),
+        x,
+        y,
+        w: pw,
+        h: ph,
+        hw: pw * 0.5,
+        hh: ph * 0.5,
+        alreadyRotated: true,
+        rotation: rot,
+        holeD: Number.isFinite(holeD) ? holeD : 0,
+        net: String(safeGet(p, "getState_Net", "net", "") || ""),
+        layer: Number(safeGet(p, "getState_Layer", "layer", 0)),
+      });
+    }
+    try {
+      if (EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
+        const freePads = (await EDA.pcb_PrimitivePad.getAll()) || [];
+        for (const p of freePads) pushPad(p, "");
+      }
+    } catch (_e) {}
+    try {
+      if (
+        EDA.pcb_PrimitiveComponent &&
+        typeof EDA.pcb_PrimitiveComponent.getAll === "function" &&
+        typeof EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId === "function"
+      ) {
+        const comps = (await EDA.pcb_PrimitiveComponent.getAll()) || [];
+        const batchSize = 25;
+        for (let i = 0; i < comps.length; i += batchSize) {
+          const chunk = comps.slice(i, i + batchSize);
+          await Promise.all(chunk.map(async (c) => {
+            const cpid = safeGet(c, "getState_PrimitiveId", "primitiveId", "");
+            const des = String(safeGet(c, "getState_Designator", "designator", "") || "");
+            if (!cpid) return;
+            try {
+              const pins = (await EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cpid)) || [];
+              for (const pin of pins) pushPad(pin, des);
+            } catch (_e2) {}
+          }));
+        }
+      }
+    } catch (_e) {}
+    return out;
+  }
+
   let lastPaidViaPids = [];
 
   el("btnScanPreflight").addEventListener("click", async () => {
@@ -499,21 +606,14 @@
       });
     }
 
-    let pads = [];
-    try {
-      if (EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
-        pads = (await EDA.pcb_PrimitivePad.getAll()) || [];
-      }
-    } catch (_e) {}
-    const smdPads = pads.map((p) => ({
-      x: Number(safeGet(p, "getState_X", "x", NaN)),
-      y: Number(safeGet(p, "getState_Y", "y", NaN)),
-      layer: Number(safeGet(p, "getState_Layer", "layer", 0)),
-    })).filter((p) => Number.isFinite(p.x) && (p.layer === 1 || p.layer === 2));
+    const allBoardPads = await collectAllBoardPads();
+    const smdPads = allBoardPads.filter((p) => p.holeD <= 0 && (p.layer === 1 || p.layer === 2));
 
+    let viaWallSummary = { drillWallErrors: [], drillWallWarnings: [], slotWarnings: [], maxSlotSpanMm: 0 };
     try {
       const vias = (await EDA.pcb_PrimitiveVia.getAll()) || [];
       viaCount = vias.length;
+      const viaRecords = [];
       for (const v of vias) {
         const pid = safeGet(v, "getState_PrimitiveId", "primitiveId", "");
         const holeMil = Number(safeGet(v, "getState_HoleDiameter", "holeDiameter", 0));
@@ -521,6 +621,9 @@
         const net = String(safeGet(v, "getState_Net", "net", "-") || "-");
         const vx = Number(safeGet(v, "getState_X", "x", NaN));
         const vy = Number(safeGet(v, "getState_Y", "y", NaN));
+        if (Number.isFinite(vx) && Number.isFinite(vy)) {
+          viaRecords.push({ pid, x: vx, y: vy, diameter: diamMil || 24, holeDiameter: holeMil || 12, net });
+        }
         if (holeMil > 0 && (holeMil < 11.7 || diamMil < 19.5)) {
           lastPaidViaPids.push(pid);
           findings.push({
@@ -531,25 +634,39 @@
             pid,
           });
         }
-        if (Number.isFinite(vx) && smdPads.length) {
-          for (const sp of smdPads) {
-            const dx = vx - sp.x;
-            const dy = vy - sp.y;
-            if (dx * dx + dy * dy < 100) {
-              viaInPadCount += 1;
-              if (viaInPadCount <= 20) {
-                findings.push({
-                  sev: "WARN",
-                  rule: "JLC_VIA_IN_PAD",
-                  target: "Via (" + net + ")",
-                  msg: "过孔坐标 (" + vx.toFixed(0) + "," + vy.toFixed(0) + ") 紧贴/落入 SMD 焊盘中心，建议保留 >= 7.5 mil 阻焊堤防回流偷锡或树脂塞孔加价。",
-                  pid,
-                });
-              }
-              break;
-            }
-          }
-        }
+      }
+      // v3.9: Exact rotated small-SMD pad via-in-pad / annular-ring overlap audit (excludes large thermal EPADs >= 75 mil)
+      const vipHits = Core.auditSmallSmdViaInPad(smdPads, viaRecords, { minDamMil: 0.0 });
+      viaInPadCount = vipHits.length;
+      for (const hit of vipHits.slice(0, 20)) {
+        findings.push({
+          sev: hit.drillInsidePad ? "ERROR" : "WARN",
+          rule: "JLC_SMALL_SMD_VIA_IN_PAD",
+          target: "Via (" + hit.net + ")",
+          msg: (hit.drillInsidePad ? "钻孔落入旋转小焊盘铜面" : "过孔焊环压进旋转小焊盘边缘") +
+            "（焊环距 " + hit.ringGapMil + " mil，钻孔距 " + hit.drillGapMil + " mil），存在回流偷锡/立碑风险，建议外移并留 >= 4 mil 绿油桥。",
+          pid: hit.pid,
+        });
+      }
+      // v3.9: Via drill-wall & inner-plane anti-pad Swiss-cheese slot check
+      viaWallSummary = Core.auditViaWallAndAntiPadSlots(viaRecords);
+      for (const dw of viaWallSummary.drillWallErrors.slice(0, 10)) {
+        findings.push({
+          sev: "ERROR",
+          rule: "JLC_VIA_DRILL_WALL",
+          target: dw.nets.join(" / "),
+          msg: "不同网过孔孔壁距仅 " + dw.wallMil + " mil (" + dw.wallMm + " mm < 0.254 mm 嘉立创钻孔底线)，存在破壁/CAF 风险。",
+          pid: dw.pid,
+        });
+      }
+      for (const sl of viaWallSummary.slotWarnings.slice(0, 8)) {
+        findings.push({
+          sev: "WARN",
+          rule: "VIA_WALL_ANTIPAD_SLOT",
+          target: sl.viaCount + " 孔 (" + sl.spanMm + "mm 槽)",
+          msg: "一字排开过孔（" + sl.nets.slice(0, 4).join(", ") + "）在内层形成 " + sl.spanMil + " mil (" + sl.spanMm + " mm) 反焊盘连槽，高速/大电流区建议两排交错（>=45 mil）。",
+          pid: sl.pid,
+        });
       }
     } catch (_e) {}
 
@@ -600,10 +717,10 @@
         cls: lastPaidViaPids.length ? "warn" : "pass",
       },
       {
-        lbl: "工艺红线 Error",
-        val: String(errCnt),
-        sub: warnCnt + " 项 Warning / " + viaInPadCount + " 处近盘孔",
-        cls: errCnt ? "err" : (warnCnt ? "warn" : "pass"),
+        lbl: "工艺红线 / 过孔墙槽",
+        val: errCnt + "E / " + viaWallSummary.slotWarnings.length + "槽",
+        sub: warnCnt + " 项 Warning · 最长连槽 " + viaWallSummary.maxSlotSpanMm.toFixed(1) + " mm",
+        cls: errCnt ? "err" : ((warnCnt || viaWallSummary.slotWarnings.length) ? "warn" : "pass"),
       },
     ]);
 
@@ -866,13 +983,78 @@
       return;
     }
 
-    const obstacles = { pads: [], vias: [], lines: [], keepouts: [] };
+    const obstacles = { pads: [], vias: [], lines: [], keepouts: [], innerPowerZones: [], hvPads: [] };
+    const HV_NET_HINT = /(?:220V|AC_[LNAB]|VAC|MAINS|HV_|RLY\d*_AC|AC_COM|AC_NO)/i;
     try {
-      const pads = (await EDA.pcb_PrimitivePad.getAll()) || [];
-      for (const p of pads) {
-        const x = Number(safeGet(p, "getState_X", "x", NaN));
-        const y = Number(safeGet(p, "getState_Y", "y", NaN));
-        if (Number.isFinite(x) && Number.isFinite(y)) obstacles.pads.push({ x, y, r: 22 });
+      const allPads = await collectAllBoardPads();
+      for (const p of allPads) {
+        obstacles.pads.push({ x: p.x, y: p.y, hw: p.hw, hh: p.hh });
+        if (HV_NET_HINT.test(p.net)) obstacles.hvPads.push({ x: p.x, y: p.y, hw: p.hw, hh: p.hh });
+      }
+    } catch (_e) {}
+    // v3.9: Read real keepout regions (220V HV / RJ45 / crystal / no-via zones)
+    try {
+      if (EDA.pcb_PrimitiveRegion && typeof EDA.pcb_PrimitiveRegion.getAll === "function") {
+        const regs = (await EDA.pcb_PrimitiveRegion.getAll()) || [];
+        for (const r of regs) {
+          const poly = safeGet(r, "getState_ComplexPolygon", "polygon", null) || safeGet(r, "getState_Polygon", "polygon", null);
+          const pts = Core.extractPointsFromPolygonSource(poly);
+          if (pts.length >= 2) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (const [px, py] of pts) {
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+            if (Number.isFinite(minX)) obstacles.keepouts.push({ minX, minY, maxX, maxY });
+          }
+        }
+      }
+    } catch (_e) {}
+    // v3.9: Read milled slots (Layer 12 fills) as keepout obstacles
+    try {
+      if (EDA.pcb_PrimitiveFill && typeof EDA.pcb_PrimitiveFill.getAll === "function") {
+        const fills = (await EDA.pcb_PrimitiveFill.getAll()) || [];
+        for (const fl of fills) {
+          const lay = Number(safeGet(fl, "getState_Layer", "layer", 0));
+          if (lay !== 12) continue;
+          const poly = safeGet(fl, "getState_Polygon", "polygon", null);
+          const pts = Core.extractPointsFromPolygonSource(poly);
+          if (pts.length >= 2) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (const [px, py] of pts) {
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+            if (Number.isFinite(minX)) obstacles.keepouts.push({ minX, minY, maxX, maxY });
+          }
+        }
+      }
+    } catch (_e) {}
+    // v3.9: Read non-GND inner power pours (Layer 15/16) to guard narrow power necks from being pinched into islands
+    try {
+      if (EDA.pcb_PrimitivePour && typeof EDA.pcb_PrimitivePour.getAll === "function") {
+        const pours = (await EDA.pcb_PrimitivePour.getAll()) || [];
+        for (const pr of pours) {
+          const lay = Number(safeGet(pr, "getState_Layer", "layer", 0));
+          const pnet = String(safeGet(pr, "getState_Net", "net", "") || "").trim();
+          if ((lay !== 15 && lay !== 16) || Core.isGndNet(pnet)) continue;
+          const poly = safeGet(pr, "getState_Polygon", "polygon", null);
+          const pts = Core.extractPointsFromPolygonSource(poly);
+          if (pts.length >= 2) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (const [px, py] of pts) {
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+            if (Number.isFinite(minX)) obstacles.innerPowerZones.push({ minX, minY, maxX, maxY, net: pnet });
+          }
+        }
       }
     } catch (_e) {}
     try {
@@ -896,20 +1078,25 @@
       }
     } catch (_e) {}
 
+    const gridStyle = (el("stGridStyle") && el("stGridStyle").value) || "ortho";
     const plan = Core.planGndStitchVias(bbox, obstacles, {
-      pitchMil: Number(el("stPitch").value) || 250,
-      edgeInsetMil: Number(el("stInset").value) || 75,
-      clearanceMil: Number(el("stClear").value) || 18,
+      pitchMil: Number(el("stPitch").value) || 160,
+      edgeInsetMil: Number(el("stInset").value) || 60,
+      clearanceMil: Number(el("stClear").value) || 16,
       includeInterior: el("stIncludeInterior").checked,
-      interiorPitchMil: Number(el("stIntPitch").value) || 280,
+      interiorPitchMil: Number(el("stIntPitch").value) || 180,
+      gridStyle,
       viaDiamMil: 24.2,
       viaHoleMil: 12.1,
     });
     plannedStitchVias = plan.vias;
     el("btnApplyStitch").disabled = plannedStitchVias.length === 0;
     el("stitchStatus").className = plannedStitchVias.length ? "notice ok" : "notice warn";
-    el("stitchStatus").textContent = "预览完成（板框 " + bbox.widthMm.toFixed(1) + "×" + bbox.heightMm.toFixed(1) + "mm）：计划生成 " +
-      plannedStitchVias.length + " 颗免费 24.2/12.1 mil 地孔（板边围栏 " + plan.perimeterCount + " + 内区交错 " + plan.interiorCount + "）。";
+    el("stitchStatus").textContent = "预览完成（板框 " + bbox.widthMm.toFixed(1) + "×" + bbox.heightMm.toFixed(1) + "mm，" +
+      (gridStyle === "ortho" ? "尺规正交矩阵" : "交错点阵") + "，避开 " + obstacles.keepouts.length + " 处禁布区/铣槽与 " +
+      obstacles.innerPowerZones.length + " 块内层电源铜）：计划生成 " + plannedStitchVias.length +
+      " 颗免费 24.2/12.1 mil 地孔（板边围栏 " + plan.perimeterCount + " + 内区矩阵 " + plan.interiorCount +
+      (plan.skippedInnerPowerNeck ? "，已护航跳过 " + plan.skippedInnerPowerNeck + " 处电源窄颈" : "") + "）。";
 
     if (plannedStitchVias.length && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.generateIndicatorMarkers === "function") {
       const markers = plannedStitchVias.slice(0, 120).map((v) => ({ type: "circle", x: v.x, y: v.y, radius: 18 }));
@@ -1064,8 +1251,12 @@
         if (layer !== 3 && layer !== 4) continue;
         items.push({
           source: "string",
+          layer,
           pid: safeGet(s, "getState_PrimitiveId", "primitiveId", ""),
           text: String(safeGet(s, "getState_Text", "text", "") || ""),
+          x: Number(safeGet(s, "getState_X", "x", NaN)),
+          y: Number(safeGet(s, "getState_Y", "y", NaN)),
+          mirror: Boolean(safeGet(s, "getState_Mirror", "mirror", false)),
           rotation: Number(safeGet(s, "getState_Rotation", "rotation", 0)),
           fontSize: Number(safeGet(s, "getState_FontSize", "fontSize", 0)),
           lineWidth: Number(safeGet(s, "getState_LineWidth", "lineWidth", 0)),
@@ -1083,8 +1274,12 @@
           if (visible !== true) continue;
           items.push({
             source: "attr",
+            layer,
             pid: safeGet(a, "getState_PrimitiveId", "primitiveId", ""),
             text: String(safeGet(a, "getState_Value", "value", "") || safeGet(a, "getState_Key", "key", "") || ""),
+            x: Number(safeGet(a, "getState_X", "x", NaN)),
+            y: Number(safeGet(a, "getState_Y", "y", NaN)),
+            mirror: Boolean(safeGet(a, "getState_Mirror", "mirror", false)),
             rotation: Number(safeGet(a, "getState_Rotation", "rotation", 0)),
             fontSize: Number(safeGet(a, "getState_FontSize", "fontSize", 0)),
             lineWidth: Number(safeGet(a, "getState_LineWidth", "lineWidth", 0)),
@@ -1096,15 +1291,15 @@
     const minFont = Number(el("silkMinFont").value) || 22;
     const minStroke = Number(el("silkMinStroke").value) || 3.8;
     const issues = Core.auditSilkscreenItems(items, { minFontMil: minFont, minStrokeMil: minStroke });
-    // Attach source for modify dispatch
-    const srcByPid = new Map(items.map((x) => [x.pid, x.source]));
-    issues.forEach((is) => { is.source = srcByPid.get(is.pid) || "string"; });
     lastSilkIssues = issues;
 
+    const fixable = issues.filter((i) => i.kind === "UPSIDE_DOWN" || i.kind === "BOT_WRONG_MIRROR");
     const upsideDown = issues.filter((i) => i.kind === "UPSIDE_DOWN");
-    el("btnFixSilk").disabled = upsideDown.length === 0;
+    const badMirror = issues.filter((i) => i.kind === "BOT_WRONG_MIRROR");
+    el("btnFixSilk").disabled = fixable.length === 0;
     el("silkStatus").className = issues.length ? "notice warn" : "notice ok";
-    el("silkStatus").textContent = "已扫描 " + items.length + " 条顶/底层丝印：发现 " + upsideDown.length + " 处倒置、" + (issues.length - upsideDown.length) + " 处字高/线宽偏小。";
+    el("silkStatus").textContent = "已扫描 " + items.length + " 条顶/底层丝印：发现 " + upsideDown.length +
+      " 处倒置、" + badMirror.length + " 处 L4 错误镜像、" + (issues.length - fixable.length) + " 处字高/线宽偏小。";
 
     if (!issues.length) {
       el("silkTableBody").innerHTML = '<tr><td colspan="5"><span class="sev-tag sev-pass">PASS</span> 未发现倒置或过小丝印。</td></tr>';
@@ -1129,22 +1324,133 @@
 
   el("btnFixSilk").addEventListener("click", async () => {
     if (!EDA || !lastSilkIssues.length) return;
-    const upsideDown = lastSilkIssues.filter((i) => i.kind === "UPSIDE_DOWN");
+    // Merge patches by pid so an item with both UPSIDE_DOWN + BOT_WRONG_MIRROR is updated once cleanly
+    const patchByPid = new Map();
+    for (const it of lastSilkIssues) {
+      if (it.kind !== "UPSIDE_DOWN" && it.kind !== "BOT_WRONG_MIRROR") continue;
+      const prev = patchByPid.get(it.pid) || { source: it.source, patch: {} };
+      Object.assign(prev.patch, it.fixPatch || { rotation: it.suggestedRot });
+      patchByPid.set(it.pid, prev);
+    }
     let fixed = 0;
-    for (const it of upsideDown) {
+    for (const [pid, rec] of patchByPid.entries()) {
       try {
-        if (it.source === "attr" && EDA.pcb_PrimitiveAttribute && typeof EDA.pcb_PrimitiveAttribute.modify === "function") {
-          const ok = await EDA.pcb_PrimitiveAttribute.modify(it.pid, { rotation: it.suggestedRot });
+        if (rec.source === "attr" && EDA.pcb_PrimitiveAttribute && typeof EDA.pcb_PrimitiveAttribute.modify === "function") {
+          const ok = await EDA.pcb_PrimitiveAttribute.modify(pid, rec.patch);
           if (ok !== false) fixed += 1;
         } else if (EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.modify === "function") {
-          const ok = await EDA.pcb_PrimitiveString.modify(it.pid, { rotation: it.suggestedRot });
+          const ok = await EDA.pcb_PrimitiveString.modify(pid, rec.patch);
           if (ok !== false) fixed += 1;
         }
       } catch (_e) {}
     }
     el("silkStatus").className = "notice ok";
-    el("silkStatus").textContent = "已一键扶正 " + fixed + "/" + upsideDown.length + " 条倒置丝印（支持 Ctrl+Z 撤销）。";
-    toast("已扶正 " + fixed + " 条倒置丝印");
+    el("silkStatus").textContent = "已完成 " + fixed + "/" + patchByPid.size + " 条丝印修复（含 180°->0° 锚点防压盘补偿与 L4 镜像统一，支持 Ctrl+Z 撤销）。";
+    toast("已修复 " + fixed + " 条丝印");
+  });
+
+  // v3.9: Dual-Side Terminal Silkscreen Enlarger & Pin-Center Aligner
+  let plannedTermSilkUpdates = [];
+
+  el("btnScanTermSilk").addEventListener("click", async () => {
+    if (!EDA || !EDA.pcb_PrimitiveComponent || !EDA.pcb_PrimitiveString) {
+      el("termSilkStatus").className = "notice";
+      el("termSilkStatus").textContent = "请在 PCB 页面使用端子丝印放大对中工具。";
+      return;
+    }
+    const comps = (await EDA.pcb_PrimitiveComponent.getAll()) || [];
+    const terminals = [];
+    for (const c of comps) {
+      const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim();
+      if (!/^(?:CN|J|TB|P|H|CON)\d+/i.test(des)) continue;
+      const pid = safeGet(c, "getState_PrimitiveId", "primitiveId", "");
+      if (!pid || typeof EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId !== "function") continue;
+      try {
+        const pads = (await EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
+        if (pads.length < 2) continue;
+        const pins = pads.map((p) => ({
+          number: String(safeGet(p, "getState_PadNumber", "padNumber", "") || ""),
+          x: Number(safeGet(p, "getState_X", "x", NaN)),
+          y: Number(safeGet(p, "getState_Y", "y", NaN)),
+        })).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+        if (pins.length < 2) continue;
+        const xs = pins.map((p) => p.x);
+        const ys = pins.map((p) => p.y);
+        terminals.push({
+          designator: des,
+          pins,
+          bbox: { minX: Math.min(...xs) - 90, maxX: Math.max(...xs) + 90, minY: Math.min(...ys) - 90, maxY: Math.max(...ys) + 90 },
+        });
+      } catch (_e) {}
+    }
+
+    const strs = (await EDA.pcb_PrimitiveString.getAll()) || [];
+    const freeStrings = [];
+    for (const s of strs) {
+      const layer = Number(safeGet(s, "getState_Layer", "layer", 0));
+      if (layer !== 3 && layer !== 4) continue;
+      const txt = String(safeGet(s, "getState_Text", "text", "") || "").trim();
+      if (!txt) continue;
+      const x = Number(safeGet(s, "getState_X", "x", NaN));
+      const y = Number(safeGet(s, "getState_Y", "y", NaN));
+      const fs = Number(safeGet(s, "getState_FontSize", "fontSize", 30));
+      const mir = Boolean(safeGet(s, "getState_Mirror", "mirror", false));
+      const estW = Core.estimateSilkWidthMil(txt, fs);
+      // Approximate visual center from EasyEDA Pro V4 anchor semantics
+      const cx = (layer === 4 && !mir) ? (x - estW * 0.5) : (x + estW * 0.5);
+      const cy = y - fs * 0.5;
+      freeStrings.push({
+        pid: safeGet(s, "getState_PrimitiveId", "primitiveId", ""),
+        layer, text: txt, x, y, cx, cy, fontSize: fs, mirror: mir,
+      });
+    }
+
+    const plan = Core.planTerminalSilkAlignment(terminals, freeStrings, {
+      targetFontMil: Number(el("termSilkFont").value) || 46,
+      targetStrokeMil: Number(el("termSilkStroke").value) || 7.5,
+      courtyardMarginMil: Number(el("termSilkGap").value) || 18,
+    });
+    plannedTermSilkUpdates = plan.updates;
+    el("btnApplyTermSilk").disabled = plannedTermSilkUpdates.length === 0;
+    el("termSilkStatus").className = plannedTermSilkUpdates.length ? "notice warn" : "notice ok";
+    el("termSilkStatus").textContent = "已扫描 " + terminals.length + " 个多脚端子与 " + freeStrings.length +
+      " 条顶/底层自由丝印：发现 " + plannedTermSilkUpdates.length + " 处可放大对中/修镜像的端子标识。";
+
+    if (!plannedTermSilkUpdates.length) {
+      el("termSilkTableBody").innerHTML = '<tr><td colspan="5"><span class="sev-tag sev-pass">PASS</span> 现有端子丝印已满足对中与目标字号要求。</td></tr>';
+      return;
+    }
+    el("termSilkTableBody").innerHTML = plannedTermSilkUpdates.slice(0, 120).map((u, idx) =>
+      "<tr>" +
+      '<td class="mono"><strong>' + escapeHtml(u.terminal + "." + (u.pinNumber || "?")) + "</strong></td>" +
+      '<td class="mono">' + (u.layer === 3 ? "Top L3" : "Bot L4") + "</td>" +
+      '<td class="mono"><strong>' + escapeHtml(u.text) + "</strong></td>" +
+      '<td class="mono">漂移 ' + u.driftMil.toFixed(1) + " mil · 字高 " + u.oldFont.toFixed(0) + " → " + u.newFont.toFixed(0) + " mil</td>" +
+      '<td><button class="btn btn-sm ts-loc-btn" data-idx="' + idx + '" type="button">定位</button></td>' +
+      "</tr>"
+    ).join("");
+    document.querySelectorAll(".ts-loc-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const u = plannedTermSilkUpdates[Number(btn.dataset.idx)];
+        locatePrimitiveById(u.pid, "pcb");
+      });
+    });
+  });
+
+  el("btnApplyTermSilk").addEventListener("click", async () => {
+    if (!EDA || !EDA.pcb_PrimitiveString || !plannedTermSilkUpdates.length) return;
+    let okCnt = 0;
+    for (const u of plannedTermSilkUpdates) {
+      try {
+        const ok = await EDA.pcb_PrimitiveString.modify(u.pid, u.patch);
+        if (ok !== false) okCnt += 1;
+      } catch (_e) {}
+    }
+    el("termSilkStatus").className = "notice ok";
+    el("termSilkStatus").textContent = "已完成 " + okCnt + "/" + plannedTermSilkUpdates.length + " 处端子丝印放大对中与共线对齐（支持 Ctrl+Z 撤销）。";
+    toast("已放大对中 " + okCnt + " 处端子丝印");
+    plannedTermSilkUpdates = [];
+    el("btnApplyTermSilk").disabled = true;
   });
 
   // =========================================================================
@@ -1428,7 +1734,7 @@
   // AI Context Extractor
   let latestAiContext = "";
   el("btnGenAiContext").addEventListener("click", async () => {
-    const lines = ["# EasyEDA Pro Board Snapshot (AgentEDA-Flow Companion v3.8.0)"];
+    const lines = ["# EasyEDA Pro Board Snapshot (AgentEDA-Flow Companion v3.9.0)"];
     if (!EDA) {
       lines.push("- Mode: Offline Browser Preview (no active EasyEDA host)");
     } else {

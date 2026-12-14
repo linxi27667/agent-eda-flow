@@ -1,4 +1,4 @@
-/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v3.8.0)
+/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v3.9.0)
  * Works both inside EasyEDA Pro iframe (`window.AgentEdaCore`) and Node.js tests (`module.exports`).
  * Zero external dependencies, zero network calls.
  */
@@ -190,6 +190,57 @@
   }
 
   // -------------------------------------------------------------------------
+  // 1b. 4-Tier Practical Impedance & Reference-Plane Classifier (v3.9.0)
+  // -------------------------------------------------------------------------
+  const TIER2_HS_RE = /(?:RMII|ETH_.*(?:TXD|RXD|TX_?EN|CRS_?DV|REF_?CLK|50M)|QSPI|OSPI|SDMMC|SDIO|SPI\d*_(?:SCK|CLK|MOSI|MISO)|DDR|LPDDR|PSRAM|MCO|CLK_50M)/i;
+  const KELVIN_FB_RE = /(?:_FB$|_SENSE$|_VSENSE$|_ISNS$|_VFB$|BUCK.*FB|LDO.*FB)/i;
+
+  function classifyImpedanceTiers(rawNetNames, stackupObj) {
+    const cls = classifyNetsForRules(rawNetNames);
+    const indDiff = [];
+    const hsDiff100 = [];
+    for (const p of cls.diff100Pairs) {
+      if (/(?:CAN|485|RS485)/i.test(p.pos + " " + p.neg)) {
+        indDiff.push({ ...p, targetOhm: 120, fabCouponNeeded: false });
+      } else {
+        hsDiff100.push(p);
+      }
+    }
+    const used = new Set();
+    for (const p of [...cls.usb90Pairs, ...cls.diff100Pairs]) {
+      used.add(p.pos.toUpperCase());
+      used.add(p.neg.toUpperCase());
+    }
+    for (const r of cls.rf50Nets) used.add(r.toUpperCase());
+
+    const tier2RefNets = [];
+    const kelvinFbNets = [];
+    const seen = new Set();
+    for (const raw of rawNetNames || []) {
+      const n = String(raw || "").trim();
+      if (!n || isAnonNet(n)) continue;
+      const u = n.toUpperCase();
+      if (seen.has(u) || used.has(u) || isGndNet(u)) continue;
+      seen.add(u);
+      if (KELVIN_FB_RE.test(u)) kelvinFbNets.push(n);
+      else if (!isPowerNet(u) && TIER2_HS_RE.test(u)) tier2RefNets.push(n);
+    }
+
+    const st = stackupObj || {};
+    return {
+      stackup: st.stackup || "JLC04161H-7628",
+      tier1Rf50: cls.rf50Nets,
+      tier1Usb90: cls.usb90Pairs,
+      tier1Diff100: hsDiff100,
+      tier2RefNets,
+      tier3IndDiff120: indDiff,
+      tier4PowerRails: cls.powerNets,
+      tier4KelvinFb: kelvinFbNets,
+      cpwgGapSweep: Array.isArray(st.rf_50ohm_cpwg_gap_sweep) ? st.rf_50ohm_cpwg_gap_sweep : [],
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // 2. Board Outline BBox Extractor (Layer 11 polylines -> mm & mil)
   // -------------------------------------------------------------------------
   function extractPointsFromPolygonSource(raw) {
@@ -330,24 +381,67 @@
   }
 
   function planGndStitchVias(bbox, obstacles, opts) {
-    if (!bbox) return { vias: [], perimeterCount: 0, interiorCount: 0 };
-    const pitch = Math.max(80, Number((opts && opts.pitchMil) || 250));
-    const edgeInset = Math.max(35, Number((opts && opts.edgeInsetMil) || 75));
+    if (!bbox) return { vias: [], perimeterCount: 0, interiorCount: 0, skippedInnerPowerNeck: 0 };
+    const pitch = Math.max(80, Number((opts && opts.pitchMil) || 160));
+    const edgeInset = Math.max(35, Number((opts && opts.edgeInsetMil) || 60));
     const cornerKeepout = Math.max(edgeInset + 40, Number((opts && opts.cornerKeepoutMil) || 150));
     const viaDiam = Math.max(20, Number((opts && opts.viaDiamMil) || 24.2));
     const viaHole = Math.max(11.9, Number((opts && opts.viaHoleMil) || 12.1));
     const clearance = Math.max(8, Number((opts && opts.clearanceMil) || 16));
     const includeInterior = Boolean(opts && opts.includeInterior);
-    const interiorPitch = Math.max(140, Number((opts && opts.interiorPitchMil) || 260));
-    const maxVias = Math.min(400, Math.max(10, Number((opts && opts.maxVias) || 180)));
+    const interiorPitch = Math.max(120, Number((opts && opts.interiorPitchMil) || 180));
+    const gridStyle = String((opts && opts.gridStyle) || "ortho").toLowerCase() === "staggered" ? "staggered" : "ortho";
+    const maxVias = Math.min(600, Math.max(10, Number((opts && opts.maxVias) || 360)));
 
     const vr = viaDiam * 0.5;
     const pads = (obstacles && obstacles.pads) || [];
     const existingVias = (obstacles && obstacles.vias) || [];
     const lines = (obstacles && obstacles.lines) || [];
     const keepouts = (obstacles && obstacles.keepouts) || [];
+    const innerPowerZones = (obstacles && obstacles.innerPowerZones) || [];
+    const hvPads = (obstacles && obstacles.hvPads) || [];
+    const hvClear = Math.max(100, Number((opts && opts.hvClearanceMil) || 140));
+    const hvEdgeFlush = Math.max(120, Number((opts && opts.hvEdgeFlushMil) || 260));
+
+    // Cluster HV pads into contiguous islands and flush edge-adjacent faces (<= 260 mil) to the board outline
+    // so GND vias never sneak into narrow edge strips behind 220VAC relays without merging distant HV zones.
+    const hvKeepouts = [];
+    if (hvPads.length) {
+      const clusterDist = 2 * hvClear + 360;
+      const seen = new Array(hvPads.length).fill(false);
+      for (let i = 0; i < hvPads.length; i++) {
+        if (seen[i]) continue;
+        seen[i] = true;
+        const queue = [i];
+        let hx1 = Infinity, hy1 = Infinity, hx2 = -Infinity, hy2 = -Infinity;
+        while (queue.length) {
+          const cur = queue.pop();
+          const hp = hvPads[cur];
+          const hw = Number.isFinite(hp.hw) ? hp.hw : (hp.r || 45);
+          const hh = Number.isFinite(hp.hh) ? hp.hh : (hp.r || 45);
+          if (hp.x - hw < hx1) hx1 = hp.x - hw;
+          if (hp.x + hw > hx2) hx2 = hp.x + hw;
+          if (hp.y - hh < hy1) hy1 = hp.y - hh;
+          if (hp.y + hh > hy2) hy2 = hp.y + hh;
+          for (let j = 0; j < hvPads.length; j++) {
+            if (seen[j]) continue;
+            if (Math.hypot(hvPads[j].x - hp.x, hvPads[j].y - hp.y) <= clusterDist) {
+              seen[j] = true;
+              queue.push(j);
+            }
+          }
+        }
+        hx1 -= hvClear; hy1 -= hvClear; hx2 += hvClear; hy2 += hvClear;
+        if (hx1 - bbox.minX <= hvEdgeFlush) hx1 = bbox.minX;
+        if (bbox.maxX - hx2 <= hvEdgeFlush) hx2 = bbox.maxX;
+        if (hy1 - bbox.minY <= hvEdgeFlush) hy1 = bbox.minY;
+        if (bbox.maxY - hy2 <= hvEdgeFlush) hy2 = bbox.maxY;
+        hvKeepouts.push({ minX: hx1, minY: hy1, maxX: hx2, maxY: hy2 });
+      }
+    }
 
     const placed = [];
+    let skippedInnerPowerNeck = 0;
 
     function isClear(x, y) {
       if (x < bbox.minX + 40 || x > bbox.maxX - 40 || y < bbox.minY + 40 || y > bbox.maxY - 40) {
@@ -359,16 +453,41 @@
       if ((x - bbox.minX) + (bbox.maxY - y) < cornerKeepout) return false;
       if ((bbox.maxX - x) + (bbox.maxY - y) < cornerKeepout) return false;
 
+      for (const hk of hvKeepouts) {
+        if (x >= hk.minX - vr && x <= hk.maxX + vr && y >= hk.minY - vr && y <= hk.maxY + vr) {
+          return false;
+        }
+      }
       for (const k of keepouts) {
         if (x >= k.minX - vr - clearance && x <= k.maxX + vr + clearance &&
             y >= k.minY - vr - clearance && y <= k.maxY + vr + clearance) {
           return false;
         }
       }
+      // Protect narrow non-GND inner power pour corridors from being split into islands by GND anti-pads
+      const antipadR = vr + 12;
+      for (const pz of innerPowerZones) {
+        if (x >= pz.minX - antipadR && x <= pz.maxX + antipadR &&
+            y >= pz.minY - antipadR && y <= pz.maxY + antipadR) {
+          const pw = pz.maxX - pz.minX;
+          const ph = pz.maxY - pz.minY;
+          const edgeX = Math.min(Math.abs(x - pz.minX), Math.abs(pz.maxX - x));
+          const edgeY = Math.min(Math.abs(y - pz.minY), Math.abs(pz.maxY - y));
+          if (Math.min(pw, ph) < 85 || (edgeX < antipadR + 14 && edgeY < antipadR + 14)) {
+            skippedInnerPowerNeck += 1;
+            return false;
+          }
+        }
+      }
       for (const p of pads) {
-        const minD = vr + (p.r || 20) + clearance;
-        const dx = x - p.x;
-        const dy = y - p.y;
+        // Use true pad half-width / half-height rectangle when available (avoids punching through 118mil terminal pads!)
+        const hw = Number.isFinite(p.hw) ? p.hw : (p.r || 22);
+        const hh = Number.isFinite(p.hh) ? p.hh : (p.r || 22);
+        const nearX = Math.max(p.x - hw, Math.min(x, p.x + hw));
+        const nearY = Math.max(p.y - hh, Math.min(y, p.y + hh));
+        const dx = x - nearX;
+        const dy = y - nearY;
+        const minD = vr + clearance;
         if (dx * dx + dy * dy < minD * minD) return false;
       }
       for (const v of existingVias) {
@@ -378,13 +497,12 @@
         if (dx * dx + dy * dy < minD * minD) return false;
       }
       for (const p of placed) {
-        const minD = Math.max(viaDiam + 24, pitch * 0.45);
+        const minD = Math.max(viaDiam + 24, Math.min(pitch, interiorPitch) * 0.45);
         const dx = x - p.x;
         const dy = y - p.y;
         if (dx * dx + dy * dy < minD * minD) return false;
       }
       for (const ln of lines) {
-        // Allow overlapping same-net GND lines? Safer to keep clear of all outer tracks to avoid DRC slivers.
         const minD = vr + (ln.hw || 5) + Math.max(10, clearance * 0.85);
         if (pointToSegDistSq(x, y, ln.x1, ln.y1, ln.x2, ln.y2) < minD * minD) {
           return false;
@@ -421,13 +539,13 @@
 
     let interiorCount = 0;
     if (includeInterior) {
-      const ixLo = bbox.minX + Math.max(edgeInset + 70, 150);
-      const ixHi = bbox.maxX - Math.max(edgeInset + 70, 150);
-      const iyLo = bbox.minY + Math.max(edgeInset + 70, 150);
-      const iyHi = bbox.maxY - Math.max(edgeInset + 70, 150);
+      const ixLo = bbox.minX + Math.max(edgeInset + 70, 140);
+      const ixHi = bbox.maxX - Math.max(edgeInset + 70, 140);
+      const iyLo = bbox.minY + Math.max(edgeInset + 70, 140);
+      const iyHi = bbox.maxY - Math.max(edgeInset + 70, 140);
       let row = 0;
       for (let y = iyLo; y <= iyHi; y += interiorPitch) {
-        const shift = row % 2 === 1 ? interiorPitch * 0.5 : 0;
+        const shift = (gridStyle === "staggered" && row % 2 === 1) ? interiorPitch * 0.5 : 0;
         for (let x = ixLo + shift; x <= ixHi; x += interiorPitch) {
           if (tryPlace(x, y, "interior")) interiorCount += 1;
         }
@@ -435,7 +553,197 @@
       }
     }
 
-    return { vias: placed, perimeterCount, interiorCount };
+    return { vias: placed, perimeterCount, interiorCount, gridStyle, skippedInnerPowerNeck };
+  }
+
+  // -------------------------------------------------------------------------
+  // 3b. Via Drill-Wall & Inner-Plane Anti-Pad 'Swiss-Cheese' Slot Auditor (v3.9.0)
+  // -------------------------------------------------------------------------
+  const HS_VIA_NET_RE = /(?:CLK|HSE|XTAL|ETH|RMII|MIPI|CSI|DSI|USB|4G_D|SPI|QSPI|SDMMC|SDIO|DDR|RF|ANT)/i;
+
+  function auditViaWallAndAntiPadSlots(vias, opts) {
+    const minWall = Number((opts && opts.minDrillWallMil) || 10.0);
+    const warnWall = Number((opts && opts.warnDrillWallMil) || 14.0);
+    const antipadClear = Number((opts && opts.antipadClearMil) || 9.0);
+    const maxSlotMil = Number((opts && opts.maxSlotSpanMil) || 240.0);
+    const hsMaxSlotMil = Number((opts && opts.hsMaxSlotSpanMil) || 160.0);
+
+    const list = (vias || []).filter((v) => Number.isFinite(v.x) && Number.isFinite(v.y));
+    const n = list.length;
+    const drillWallErrors = [];
+    const drillWallWarnings = [];
+
+    const nonGndIdx = [];
+    const parent = new Map();
+    for (let i = 0; i < n; i += 1) {
+      if (!isGndNet(list[i].net)) {
+        nonGndIdx.push(i);
+        parent.set(i, i);
+      }
+    }
+    function find(a) {
+      let r = a;
+      while (parent.get(r) !== r) r = parent.get(r);
+      let cur = a;
+      while (cur !== r) {
+        const nxt = parent.get(cur);
+        parent.set(cur, r);
+        cur = nxt;
+      }
+      return r;
+    }
+    function unite(a, b) {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent.set(rb, ra);
+    }
+
+    for (let i = 0; i < n; i += 1) {
+      const v1 = list[i];
+      const n1 = String(v1.net || "").trim().toUpperCase();
+      const d1 = Number(v1.diameter || 24);
+      const h1 = Number(v1.holeDiameter || 12);
+      for (let j = i + 1; j < n; j += 1) {
+        const v2 = list[j];
+        const dx = v1.x - v2.x;
+        const dy = v1.y - v2.y;
+        if (Math.abs(dx) > 65 || Math.abs(dy) > 65) continue;
+        const dist = Math.hypot(dx, dy);
+        const n2 = String(v2.net || "").trim().toUpperCase();
+        const d2 = Number(v2.diameter || 24);
+        const h2 = Number(v2.holeDiameter || 12);
+
+        if (n1 !== n2) {
+          const wall = dist - 0.5 * (h1 + h2);
+          if (wall < minWall - 0.05) {
+            drillWallErrors.push({
+              pid: v1.pid || v2.pid || "",
+              nets: [v1.net || "-", v2.net || "-"],
+              wallMil: Math.round(wall * 100) / 100,
+              wallMm: Math.round(wall * 2.54) / 100,
+              centerDistMil: Math.round(dist * 10) / 10,
+              x: (v1.x + v2.x) * 0.5,
+              y: (v1.y + v2.y) * 0.5,
+            });
+          } else if (wall < warnWall - 0.05) {
+            drillWallWarnings.push({
+              pid: v1.pid || v2.pid || "",
+              nets: [v1.net || "-", v2.net || "-"],
+              wallMil: Math.round(wall * 100) / 100,
+              wallMm: Math.round(wall * 2.54) / 100,
+              centerDistMil: Math.round(dist * 10) / 10,
+              x: (v1.x + v2.x) * 0.5,
+              y: (v1.y + v2.y) * 0.5,
+            });
+          }
+        }
+        if (parent.has(i) && parent.has(j)) {
+          const mergeThresh = 0.5 * (d1 + d2) + 2.0 * antipadClear;
+          if (dist < mergeThresh) unite(i, j);
+        }
+      }
+    }
+
+    const clusters = new Map();
+    for (const i of nonGndIdx) {
+      const r = find(i);
+      if (!clusters.has(r)) clusters.set(r, []);
+      clusters.get(r).push(i);
+    }
+
+    const slotWarnings = [];
+    let maxSlotSpanMil = 0;
+    for (const members of clusters.values()) {
+      if (members.length < 3) continue;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, maxVd = 24;
+      const netSet = new Set();
+      for (const idx of members) {
+        const v = list[idx];
+        if (v.x < minX) minX = v.x;
+        if (v.x > maxX) maxX = v.x;
+        if (v.y < minY) minY = v.y;
+        if (v.y > maxY) maxY = v.y;
+        if ((v.diameter || 24) > maxVd) maxVd = v.diameter || 24;
+        if (v.net) netSet.add(String(v.net).trim());
+      }
+      const ext = maxVd + 2.0 * antipadClear;
+      const spanMil = Math.max(maxX - minX + ext, maxY - minY + ext);
+      if (spanMil > maxSlotSpanMil) maxSlotSpanMil = spanMil;
+      const nets = Array.from(netSet);
+      const hasHighSpeed = nets.some((nm) => HS_VIA_NET_RE.test(nm));
+      const thresh = hasHighSpeed ? hsMaxSlotMil : maxSlotMil;
+      if (spanMil >= thresh) {
+        slotWarnings.push({
+          pid: list[members[0]].pid || "",
+          viaCount: members.length,
+          spanMil: Math.round(spanMil * 10) / 10,
+          spanMm: Math.round(spanMil * 2.54) / 100,
+          hasHighSpeed,
+          nets: nets.slice(0, 6),
+          x: (minX + maxX) * 0.5,
+          y: (minY + maxY) * 0.5,
+        });
+      }
+    }
+    slotWarnings.sort((a, b) => b.spanMil - a.spanMil);
+
+    return {
+      viasChecked: n,
+      drillWallErrors,
+      drillWallWarnings,
+      slotWarnings,
+      maxSlotSpanMil: Math.round(maxSlotSpanMil * 10) / 10,
+      maxSlotSpanMm: Math.round(maxSlotSpanMil * 2.54) / 100,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 3c. Rotated Small-SMD Pad Via-in-Pad / Annular-Ring Overlap Auditor (v3.9.0)
+  // -------------------------------------------------------------------------
+  function auditSmallSmdViaInPad(smdPads, vias, opts) {
+    const minDamMil = Number((opts && opts.minDamMil) || 0.0);
+    const maxSmallMinSide = Number((opts && opts.maxSmallMinSideMil) || 75.0);
+    const maxSmallMaxSide = Number((opts && opts.maxSmallMaxSideMil) || 95.0);
+    const hits = [];
+
+    for (const p of smdPads || []) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      const w = Number(p.w || p.width || (p.hw ? p.hw * 2 : 0));
+      const h = Number(p.h || p.height || (p.hh ? p.hh * 2 : 0));
+      if (w <= 0 || h <= 0) continue;
+      // Exclude large thermal EPADs (min(w, h) >= 75 mil) where thermal vias are intentional
+      if (Math.min(w, h) >= maxSmallMinSide || Math.max(w, h) > maxSmallMaxSide) continue;
+      const rot = normAngle360(p.rotation);
+      const isSwapped = Math.abs((rot % 180) - 90) < 15 && !p.alreadyRotated;
+      const hw = (isSwapped ? h : w) * 0.5;
+      const hh = (isSwapped ? w : h) * 0.5;
+
+      for (const v of vias || []) {
+        if (!Number.isFinite(v.x) || !Number.isFinite(v.y)) continue;
+        if (Math.abs(v.x - p.x) > hw + 35 || Math.abs(v.y - p.y) > hh + 35) continue;
+        const nearX = Math.max(p.x - hw, Math.min(v.x, p.x + hw));
+        const nearY = Math.max(p.y - hh, Math.min(v.y, p.y + hh));
+        const edgeDist = Math.hypot(v.x - nearX, v.y - nearY);
+        const vr = Number(v.diameter || 24) * 0.5;
+        const hr = Number(v.holeDiameter || 12) * 0.5;
+        const ringGap = edgeDist - vr;
+        const drillGap = edgeDist - hr;
+        if (ringGap < minDamMil - 0.05) {
+          hits.push({
+            pid: v.pid || "",
+            net: v.net || p.net || "-",
+            padRef: p.ref || ("(" + Math.round(p.x) + "," + Math.round(p.y) + ")"),
+            ringGapMil: Math.round(ringGap * 100) / 100,
+            drillGapMil: Math.round(drillGap * 100) / 100,
+            drillInsidePad: drillGap < 0,
+            x: v.x,
+            y: v.y,
+          });
+          break;
+        }
+      }
+    }
+    return hits;
   }
 
   // -------------------------------------------------------------------------
@@ -684,7 +992,7 @@
     const headerLines = [
       "/**",
       " * @file board_pins.h",
-      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v3.8.0",
+      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v3.9.0",
       " * @mcu   " + mcuDesignator + " (" + (mcuName || "MCU") + ")",
       " */",
       "#ifndef " + guard,
@@ -765,6 +1073,36 @@
     return a;
   }
 
+  function computeUprightSilkTransform(item) {
+    const rot = normAngle360(item && item.rotation);
+    const suggestedRot = suggestUprightAngle(rot);
+    const fs = Number((item && item.fontSize) || 26);
+    const hasXY = Number.isFinite(Number(item && item.x)) && Number.isFinite(Number(item && item.y));
+    let nx = hasXY ? Number(item.x) : undefined;
+    let ny = hasXY ? Number(item.y) : undefined;
+
+    // EasyEDA Pro V4 anchor semantics (verified on live 445-part board):
+    // - `attribute` (component designator): at rot=180 BBox extends -Y ([y-fs, y]); at rot=0 BBox extends +Y ([y, y+fs]).
+    //   Flipping 180 -> 0 without shifting y by -fs pushes the label upward straight onto component pads!
+    // - `string` (free silk): at rot=180 BBox extends +Y; at rot=0 BBox extends -Y -> shift y by +fs.
+    if (hasXY && Math.abs(rot - 180) <= 10 && suggestedRot === 0) {
+      if ((item && item.source) === "attr") {
+        ny = Math.round((ny - fs) * 10) / 10;
+      } else {
+        ny = Math.round((ny + fs) * 10) / 10;
+      }
+    }
+    const patch = { rotation: suggestedRot };
+    if (nx !== undefined && ny !== undefined) {
+      patch.x = nx;
+      patch.y = ny;
+    }
+    if (Number(item && item.layer) === 4 && item && item.mirror === true) {
+      patch.mirror = false;
+    }
+    return patch;
+  }
+
   function auditSilkscreenItems(items, opts) {
     const minFont = Number((opts && opts.minFontMil) || 22);
     const minStroke = Number((opts && opts.minStrokeMil) || 3.8);
@@ -773,17 +1111,40 @@
       const rot = normAngle360(it.rotation);
       const fs = Number(it.fontSize || 0);
       const lw = Number(it.lineWidth || 0);
+      const layer = Number(it.layer || 3);
+      const mirror = Boolean(it.mirror);
+      const transform = computeUprightSilkTransform(it);
+
+      if (layer === 4 && mirror === true && it.source !== "attr") {
+        issues.push({
+          sev: "WARN",
+          kind: "BOT_WRONG_MIRROR",
+          pid: it.pid,
+          source: it.source || "string",
+          layer,
+          text: it.text || it.designator || "-",
+          rotation: rot,
+          suggestedRot: transform.rotation,
+          fixPatch: { mirror: false },
+          fontSize: fs,
+          lineWidth: lw,
+          msg: "底层自由丝印 mirror=true 在嘉立创专业版 V4 中会左右反印，建议统一改为 mirror=false。",
+        });
+      }
       if (isUpsideDownAngle(rot)) {
         issues.push({
           sev: "WARN",
           kind: "UPSIDE_DOWN",
           pid: it.pid,
+          source: it.source || "string",
+          layer,
           text: it.text || it.designator || "-",
           rotation: rot,
-          suggestedRot: suggestUprightAngle(rot),
+          suggestedRot: transform.rotation,
+          fixPatch: transform,
           fontSize: fs,
           lineWidth: lw,
-          msg: "朝向 " + rot.toFixed(0) + "° 倒置难读，建议扶正为 " + suggestUprightAngle(rot) + "°。",
+          msg: "朝向 " + rot.toFixed(0) + "° 倒置难读，一键扶正至 " + transform.rotation + "°（含锚点防压盘补偿）。",
         });
       }
       if (fs > 0 && fs < minFont) {
@@ -791,9 +1152,11 @@
           sev: "WARN",
           kind: "TINY_FONT",
           pid: it.pid,
+          source: it.source || "string",
+          layer,
           text: it.text || it.designator || "-",
           rotation: rot,
-          suggestedRot: suggestUprightAngle(rot),
+          suggestedRot: transform.rotation,
           fontSize: fs,
           lineWidth: lw,
           msg: "字高 " + fs.toFixed(1) + " mil 小于门槛 " + minFont + " mil，制板丝印易糊字。",
@@ -803,9 +1166,11 @@
           sev: "WARN",
           kind: "THIN_STROKE",
           pid: it.pid,
+          source: it.source || "string",
+          layer,
           text: it.text || it.designator || "-",
           rotation: rot,
-          suggestedRot: suggestUprightAngle(rot),
+          suggestedRot: transform.rotation,
           fontSize: fs,
           lineWidth: lw,
           msg: "丝印线宽 " + lw.toFixed(1) + " mil 低于 " + minStroke + " mil 嘉立创清晰印刷下限。",
@@ -815,6 +1180,182 @@
     return issues;
   }
 
+  // -------------------------------------------------------------------------
+  // 7. Dual-Side Terminal Silkscreen Enlarger & Pin-Center Aligner (v3.9.0)
+  // -------------------------------------------------------------------------
+  function estimateSilkWidthMil(text, fontSize) {
+    const t = String(text || "").trim();
+    if (!t) return fontSize;
+    // Calibrated against EasyEDA Pro vector stroke font on 125 PLC terminal labels
+    let units = 0;
+    for (const ch of t) {
+      if (ch === "I" || ch === "1" || ch === "." || ch === ":") units += 0.38;
+      else if (ch === "+" || ch === "-") units += 0.56;
+      else if (ch === "W" || ch === "M") units += 0.78;
+      else units += 0.62;
+    }
+    return Math.max(fontSize * 0.55, units * fontSize);
+  }
+
+  function planTerminalSilkAlignment(terminals, freeStrings, opts) {
+    const targetFont = Math.max(24, Number((opts && opts.targetFontMil) || 46));
+    const targetStroke = Math.max(4.5, Number((opts && opts.targetStrokeMil) || 7.5));
+    const maxMatchDist = Math.max(120, Number((opts && opts.maxMatchDistMil) || 260));
+    const courtyardMargin = Math.max(8, Number((opts && opts.courtyardMarginMil) || 18));
+    const minDriftTrigger = Math.max(1.0, Number((opts && opts.minDriftMil) || 3.0));
+
+    const updates = [];
+    const usedStrPids = new Set();
+
+    for (const term of terminals || []) {
+      const pins = (term.pins || []).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+      if (pins.length < 2) continue;
+      const xs = pins.map((p) => p.x);
+      const ys = pins.map((p) => p.y);
+      const spanX = Math.max(...xs) - Math.min(...xs);
+      const spanY = Math.max(...ys) - Math.min(...ys);
+      const isHorizontal = spanX >= spanY;
+      const sortedPins = [...pins].sort((a, b) => (isHorizontal ? a.x - b.x : a.y - b.y));
+
+      let minPitch = Infinity;
+      for (let i = 1; i < sortedPins.length; i += 1) {
+        const step = isHorizontal
+          ? Math.abs(sortedPins[i].x - sortedPins[i - 1].x)
+          : Math.abs(sortedPins[i].y - sortedPins[i - 1].y);
+        if (step > 20 && step < minPitch) minPitch = step;
+      }
+      if (!Number.isFinite(minPitch)) minPitch = 150;
+
+      const bb = term.bbox || {
+        minX: Math.min(...xs) - 55,
+        maxX: Math.max(...xs) + 55,
+        minY: Math.min(...ys) - 55,
+        maxY: Math.max(...ys) + 55,
+      };
+
+      for (const layer of [3, 4]) {
+        const candidates = (freeStrings || []).filter((s) => {
+          if (usedStrPids.has(s.pid) || Number(s.layer) !== layer) return false;
+          const txt = String(s.text || "").trim();
+          if (!txt || txt.length > 8) return false;
+          // Must sit within match envelope of this connector
+          const cx = Number.isFinite(s.cx) ? s.cx : Number(s.x);
+          const cy = Number.isFinite(s.cy) ? s.cy : Number(s.y);
+          if (!Number.isFinite(cx) || !Number.isFinite(cy)) return false;
+          return (
+            cx >= bb.minX - maxMatchDist && cx <= bb.maxX + maxMatchDist &&
+            cy >= bb.minY - maxMatchDist && cy <= bb.maxY + maxMatchDist
+          );
+        });
+
+        // Match each pin greedily to its closest unassigned label on the same side of the connector
+        const matched = [];
+        for (const pin of sortedPins) {
+          let best = null;
+          let bestD = Infinity;
+          for (const s of candidates) {
+            if (usedStrPids.has(s.pid)) continue;
+            const cx = Number.isFinite(s.cx) ? s.cx : Number(s.x);
+            const cy = Number.isFinite(s.cy) ? s.cy : Number(s.y);
+            // Primary-axis proximity + secondary-axis must sit outside pin center
+            const dPrimary = isHorizontal ? Math.abs(cx - pin.x) : Math.abs(cy - pin.y);
+            const dSecondary = isHorizontal ? Math.abs(cy - pin.y) : Math.abs(cx - pin.x);
+            if (dPrimary > minPitch * 0.95 || dSecondary > maxMatchDist) continue;
+            const score = dPrimary * 1.3 + dSecondary * 0.5;
+            if (score < bestD) {
+              bestD = score;
+              best = s;
+            }
+          }
+          if (best) {
+            usedStrPids.add(best.pid);
+            matched.push({ pin, str: best });
+          }
+        }
+        if (!matched.length) continue;
+
+        // Compute one clean collinear secondary coordinate outside the connector courtyard
+        const avgSec = matched.reduce((acc, m) => {
+          const val = isHorizontal
+            ? (Number.isFinite(m.str.cy) ? m.str.cy : m.str.y)
+            : (Number.isFinite(m.str.cx) ? m.str.cx : m.str.x);
+          return acc + val;
+        }, 0) / matched.length;
+        const pinMidSec = isHorizontal
+          ? (bb.minY + bb.maxY) * 0.5
+          : (bb.minX + bb.maxX) * 0.5;
+        const placePositiveSide = avgSec >= pinMidSec;
+
+        for (const { pin, str } of matched) {
+          const txt = String(str.text || "").trim();
+          // Cap fontSize so adjacent horizontal pin labels never collide!
+          let fs = targetFont;
+          if (isHorizontal) {
+            const maxW = minPitch * 0.78;
+            while (fs > 24 && estimateSilkWidthMil(txt, fs) > maxW) fs -= 2;
+          } else {
+            fs = Math.min(targetFont, Math.max(24, Math.floor((minPitch * 0.42) / 2) * 2));
+          }
+          const lw = Math.round(Math.min(targetStroke, Math.max(4.5, fs * 0.165)) * 10) / 10;
+          const estW = estimateSilkWidthMil(txt, fs);
+
+          let targetCx;
+          let targetCy;
+          if (isHorizontal) {
+            targetCx = pin.x;
+            targetCy = placePositiveSide
+              ? Math.max(avgSec, bb.maxY + courtyardMargin + fs * 0.5)
+              : Math.min(avgSec, bb.minY - courtyardMargin - fs * 0.5);
+          } else {
+            targetCy = pin.y;
+            targetCx = placePositiveSide
+              ? Math.max(avgSec, bb.maxX + courtyardMargin + estW * 0.5)
+              : Math.min(avgSec, bb.minX - courtyardMargin - estW * 0.5);
+          }
+
+          // EasyEDA Pro V4 free string anchor:
+          // L3 (mirror=false): BBox = [X, X+W] x [Y-fs, Y] -> X = cx - W/2, Y = cy + fs/2
+          // L4 (mirror=false): BBox = [X-W, X] x [Y-fs, Y] -> X = cx + W/2, Y = cy + fs/2
+          const newX = Math.round((layer === 4 ? (targetCx + estW * 0.5) : (targetCx - estW * 0.5)) * 10) / 10;
+          const newY = Math.round((targetCy + fs * 0.5) * 10) / 10;
+
+          const curCx = Number.isFinite(str.cx) ? str.cx : Number(str.x);
+          const curCy = Number.isFinite(str.cy) ? str.cy : Number(str.y);
+          const driftMil = Math.round(Math.hypot(targetCx - curCx, targetCy - curCy) * 10) / 10;
+          const needsMirrorFix = layer === 4 && Boolean(str.mirror);
+          const needsFontBoost = Number(str.fontSize || 0) < fs - 2;
+
+          if (driftMil >= minDriftTrigger || needsMirrorFix || needsFontBoost) {
+            updates.push({
+              pid: str.pid,
+              terminal: term.designator,
+              pinNumber: pin.number || "",
+              layer,
+              text: txt,
+              driftMil,
+              oldFont: Number(str.fontSize || 0),
+              newFont: fs,
+              newStroke: lw,
+              patch: {
+                x: newX,
+                y: newY,
+                rotation: 0,
+                fontSize: fs,
+                lineWidth: lw,
+                mirror: false,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      totalMatched: updates.length,
+      updates,
+    };
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -822,15 +1363,21 @@
     safeGet,
     levenshtein,
     classifyNetsForRules,
+    classifyImpedanceTiers,
     extractPointsFromPolygonSource,
     extractOutlineBBox,
     planGndStitchVias,
+    auditViaWallAndAntiPadSlots,
+    auditSmallSmdViaInPad,
     parseEasyEdaNetlistJson,
     analyzeSchematicData,
     generateBoardPinsArtifacts,
     normAngle360,
     isUpsideDownAngle,
     suggestUprightAngle,
+    computeUprightSilkTransform,
     auditSilkscreenItems,
+    estimateSilkWidthMil,
+    planTerminalSilkAlignment,
   };
 });

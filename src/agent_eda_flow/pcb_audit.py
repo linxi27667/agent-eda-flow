@@ -474,28 +474,31 @@ def audit_pcb_geometry(
             "Upgrade all vias to >= 24.0 mil outer / >= 12.0 mil drill (0.61/0.305 mm) to avoid microvia fabrication surcharges.",
         )
 
-    # --- Gate P4: Reflow Solder-Thieving / Tombstoning (Via encroaching 2-pin SMD pad < 7 mil dam) ---
+    # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9`) ---
     vias_by_net: dict[str, list[Any]] = {}
     for v in pcb.vias:
         if v.net:
             vias_by_net.setdefault(v.net, []).append(v)
 
     tombstone_hits = 0
+    small_smd_vip_hits = 0
     for des, comp in pcb.components.items():
-        if not re.match(r"^(R|C|LED|D)\d+$", des, re.IGNORECASE):
-            continue
-        if len(comp.pads) != 2:
-            continue
+        is_two_pin_passive = bool(re.match(r"^(R|C|LED|D)\d+$", des, re.IGNORECASE)) and len(comp.pads) == 2
         for pad in comp.pads:
-            if pad.hole_d > 0 or max(pad.width, pad.height) > 95.0 or not pad.net:
+            if pad.hole_d > 0 or not pad.net:
+                continue
+            # Large thermal EPADs (min(w,h) >= 75 mil) are intentionally allowed thermal vias
+            if min(pad.width, pad.height) >= 75.0 or max(pad.width, pad.height) > 95.0:
                 continue
             rx1, ry1 = pad.x - pad.width / 2.0, pad.y - pad.height / 2.0
             rx2, ry2 = pad.x + pad.width / 2.0, pad.y + pad.height / 2.0
             for v in vias_by_net.get(pad.net, ()):
                 if abs(v.x - pad.x) > 80.0 or abs(v.y - pad.y) > 80.0:
                     continue
-                dam = _rect_point_gap(rx1, ry1, rx2, ry2, v.x, v.y) - v.via_d / 2.0
-                if dam < min_smd_via_dam_mil:
+                edge_dist = _rect_point_gap(rx1, ry1, rx2, ry2, v.x, v.y)
+                dam = edge_dist - v.via_d / 2.0
+                drill_gap = edge_dist - v.hole_d / 2.0
+                if is_two_pin_passive and dam < min_smd_via_dam_mil:
                     tombstone_hits += 1
                     if tombstone_hits <= 5:
                         add_finding(
@@ -506,6 +509,23 @@ def audit_pcb_geometry(
                             pad.y,
                             f"Via on '{pad.net}' sits {dam:.1f} mil from 2-pin SMD pad '{des}.{pad.num}' (< {min_smd_via_dam_mil:.1f} mil solder-mask dam).",
                             "Pull fanout via away so copper-edge to via-ring >= 7.5 mil, preventing solder wicking and 0402/0603 tombstoning.",
+                        )
+                    break
+                if (not is_two_pin_passive) and dam < 0.0:
+                    small_smd_vip_hits += 1
+                    if small_smd_vip_hits <= 8:
+                        sev_kind = "drill inside pad" if drill_gap < 0.0 else "annular ring overlaps pad"
+                        add_finding(
+                            "P4_SMALL_SMD_VIA_IN_PAD",
+                            "warning",
+                            f"{des}.{pad.num}",
+                            pad.x,
+                            pad.y,
+                            (
+                                f"Via on '{pad.net}' encroaches small SMD pad '{des}.{pad.num}' "
+                                f"({pad.width:.1f}x{pad.height:.1f} mil, {sev_kind}, ring gap={dam:.1f} mil, drill gap={drill_gap:.1f} mil)."
+                            ),
+                            "Relocate via outside the rotated pad footprint with >= 4 mil solder-mask dam (do not use open via-in-pad on non-EPAD IC/MOS/SW pins).",
                         )
                     break
 
@@ -719,6 +739,37 @@ def audit_pcb_geometry(
                     f"High-current rail '{net}' has long trunk segment ({math.hypot(t0.x2 - t0.x1, t0.y2 - t0.y1):.0f} mil) routed at {t0.width:.1f} mil (< 15 mil).",
                     "Widen 24V / 3.8V 2A+ power trunks to >= 24..40 mil (or pour dedicated copper polygon).",
                 )
+
+    # --- Gate P11: Via Drill-Wall & Inner-Plane Anti-Pad 'Swiss-Cheese' Slot Check (`v3.9`) ---
+    from .signoff_engine import audit_via_wall_antipad_slots
+
+    via_wall_rep = audit_via_wall_antipad_slots(pcb)
+    for dwe in via_wall_rep["drill_wall_errors"][:5]:
+        add_finding(
+            "P11_VIA_DRILL_WALL",
+            "error",
+            f"VIAs {' / '.join(dwe['nets'])} ({dwe['wall_mm']:.3f}mm)",
+            float(dwe["x"]),
+            float(dwe["y"]),
+            (
+                f"Different-net vias ({dwe['nets'][0]} <-> {dwe['nets'][1]}) have hole-to-hole drill wall "
+                f"{dwe['wall_mil']:.1f} mil ({dwe['wall_mm']:.3f} mm < 0.254 mm JLCPCB floor)."
+            ),
+            "Spread adjacent different-net vias so hole-to-hole wall >= 10 mil (0.254 mm), ideally >= 16 mil.",
+        )
+    for sw in via_wall_rep["antipad_slot_warnings"][:4]:
+        add_finding(
+            "P11_VIA_WALL_ANTIPAD_SLOT",
+            "warning",
+            f"{sw['via_count']} vias ({sw['span_mm']:.2f}mm slot)",
+            float(sw["x"]),
+            float(sw["y"]),
+            (
+                f"{sw['via_count']} closely spaced signal vias ({', '.join(sw['nets'][:4])}) merge inner-plane "
+                f"anti-pads into a {sw['span_mil']:.0f} mil ({sw['span_mm']:.2f} mm) continuous slot."
+            ),
+            "Stagger dense parallel via rows into 2 zig-zag ranks (center-to-center >= 45 mil) so inner copper bridges cleanly.",
+        )
 
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)

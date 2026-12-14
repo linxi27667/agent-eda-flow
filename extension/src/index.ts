@@ -1,5 +1,5 @@
 /**
- * AgentEDA-Flow Hardware Engineering Companion Extension for EasyEDA Pro (v3.8.0)
+ * AgentEDA-Flow Hardware Engineering Companion Extension for EasyEDA Pro (v3.9.0)
  *
  * Zero external interactions, zero external CDNs, 100% local & offline-capable.
  * Built for both EasyEDA Pro Web and Desktop Client (V2.2.0+ / V4.x).
@@ -91,19 +91,19 @@ export async function openReportLocator(): Promise<void> {
 
 export async function about(): Promise<void> {
   const msg = [
-    "AgentEDA-Flow Companion v3.8.0 (MIT)",
+    "AgentEDA-Flow Companion v3.9.0 (MIT)",
     "GitHub: https://github.com/linxi27667/agent-eda-flow",
     "Showcase: https://linxi27667.github.io/agent-eda-flow/",
     "",
-    "1. 17套嘉立创真实叠层阻抗/IPC-2152速算 + 差分对/等长组/网络类一键灌入",
-    "2. 免费打样100x100前检、收费微孔一键换免费孔、差分等长偏差体检与基础库BOM省费",
-    "3. 一键免费缝合地孔(GND Stitching)、晶振/电感L1禁铺铜框(保L2地)与丝印医生",
+    "1. 17套嘉立创真实叠层阻抗/CPWG铺铜间隙联动 + 四梯队网络规则一键灌入",
+    "2. 免费打样100x100前检、收费微孔修复、过孔墙孔壁距/反焊盘连槽体检与基础库BOM省费",
+    "3. 尺规正交缝合地孔(含禁布区与内层电源窄颈护航)、晶振/电感L1禁铺框、丝印防压盘扶正与双面端子丝印放大对中",
     "4. 原理图单端悬空与网名拼写防呆(编辑距离纠错) + 一键导出 C11 board_pins.h",
     "5. 导入 AgentEDA-Flow 签核报告 JSON 画布飞检定位 & 一键复制 AI 诊断上下文",
   ].join("\n");
   if (typeof eda !== "undefined" && eda.sys_Dialog?.showInformationMessage) {
     eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 伴生扩展");
   } else if (typeof eda !== "undefined" && eda.sys_ToastMessage?.showMessage) {
-    eda.sys_ToastMessage.showMessage("AgentEDA-Flow Companion v3.8.0 (MIT)");
+    eda.sys_ToastMessage.showMessage("AgentEDA-Flow Companion v3.9.0 (MIT)");
   }
 }

@@ -296,6 +296,142 @@ def audit_silkscreen_quality(
     }
 
 
+def audit_via_wall_antipad_slots(
+    pcb: ParsedPcb,
+    *,
+    min_drill_wall_mil: float = 10.0,
+    warn_drill_wall_mil: float = 14.0,
+    antipad_clear_mil: float = 9.0,
+    max_slot_span_mil: float = 240.0,
+    hs_max_slot_span_mil: float = 160.0,
+) -> dict[str, Any]:
+    """Audit dense via rows for fab drill-wall violations and merged inner-plane anti-pad 'Swiss-cheese' slots (`v3.9`).
+
+    Checks:
+      1. Different-net via hole-to-hole wall clearance (`< 10 mil / 0.254 mm` fab error; `< 14 mil` warning).
+      2. Connected clusters of non-GND vias whose inner-plane anti-pads overlap (`c-c < (d1+d2)/2 + 2*antipad_clear_mil`),
+         flagging continuous plane slots exceeding `max_slot_span_mil` (or `hs_max_slot_span_mil` when touching high-speed nets).
+    """
+    gnd_names = {"GND", "AGND", "PGND", "DGND", "VSS", "VSSA", "AVSS", "DVSS"}
+    vias = list(pcb.vias)
+    n = len(vias)
+    drill_wall_errors: list[dict[str, Any]] = []
+    drill_wall_warnings: list[dict[str, Any]] = []
+
+    non_gnd_idx = [i for i, v in enumerate(vias) if (v.net or "").strip().upper() not in gnd_names]
+    parent = {i: i for i in non_gnd_idx}
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # Spatial grid acceleration (50 mil cell)
+    cell = 50.0
+    grid: dict[tuple[int, int], list[int]] = {}
+    for i, v in enumerate(vias):
+        grid.setdefault((int(math.floor(v.x / cell)), int(math.floor(v.y / cell))), []).append(i)
+
+    seen_pairs: set[tuple[int, int]] = set()
+    for i, v1 in enumerate(vias):
+        gx, gy = int(math.floor(v1.x / cell)), int(math.floor(v1.y / cell))
+        n1 = (v1.net or "").strip().upper()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in grid.get((gx + dx, gy + dy), ()):
+                    if j <= i:
+                        continue
+                    pk = (i, j)
+                    if pk in seen_pairs:
+                        continue
+                    seen_pairs.add(pk)
+                    v2 = vias[j]
+                    n2 = (v2.net or "").strip().upper()
+                    dist = math.hypot(v1.x - v2.x, v1.y - v2.y)
+                    if n1 != n2:
+                        wall = dist - 0.5 * (v1.hole_d + v2.hole_d)
+                        if wall < min_drill_wall_mil - 0.05:
+                            drill_wall_errors.append(
+                                {
+                                    "nets": [v1.net or "-", v2.net or "-"],
+                                    "wall_mil": round(wall, 2),
+                                    "wall_mm": round(wall * 0.0254, 3),
+                                    "center_dist_mil": round(dist, 2),
+                                    "x": round(0.5 * (v1.x + v2.x), 1),
+                                    "y": round(0.5 * (v1.y + v2.y), 1),
+                                }
+                            )
+                        elif wall < warn_drill_wall_mil - 0.05:
+                            drill_wall_warnings.append(
+                                {
+                                    "nets": [v1.net or "-", v2.net or "-"],
+                                    "wall_mil": round(wall, 2),
+                                    "wall_mm": round(wall * 0.0254, 3),
+                                    "center_dist_mil": round(dist, 2),
+                                    "x": round(0.5 * (v1.x + v2.x), 1),
+                                    "y": round(0.5 * (v1.y + v2.y), 1),
+                                }
+                            )
+                    if i in parent and j in parent:
+                        merge_thresh = 0.5 * (v1.via_d + v2.via_d) + 2.0 * antipad_clear_mil
+                        if dist < merge_thresh:
+                            _union(i, j)
+
+    clusters: dict[int, list[int]] = {}
+    for i in non_gnd_idx:
+        clusters.setdefault(_find(i), []).append(i)
+
+    via_wall_hs_re = re.compile(
+        r"(?:CLK|HSE|XTAL|ETH|RMII|MIPI|CSI|DSI|USB|4G_D|SPI\d*_|QSPI|SDMMC|SDIO|DDR|RF|ANT)",
+        re.IGNORECASE,
+    )
+    slot_warnings: list[dict[str, Any]] = []
+    max_observed_slot_mil = 0.0
+    for members in clusters.values():
+        if len(members) < 3:
+            continue
+        xs = [vias[i].x for i in members]
+        ys = [vias[i].y for i in members]
+        max_vd = max(vias[i].via_d for i in members)
+        pad_ext = max_vd + 2.0 * antipad_clear_mil
+        span_x = (max(xs) - min(xs)) + pad_ext
+        span_y = (max(ys) - min(ys)) + pad_ext
+        span_mil = max(span_x, span_y)
+        if span_mil > max_observed_slot_mil:
+            max_observed_slot_mil = span_mil
+        nets = sorted({(vias[i].net or "").strip() for i in members if (vias[i].net or "").strip()})
+        has_hs = any(via_wall_hs_re.search(nm) for nm in nets)
+        thresh = hs_max_slot_span_mil if has_hs else max_slot_span_mil
+        if span_mil >= thresh:
+            slot_warnings.append(
+                {
+                    "via_count": len(members),
+                    "span_mil": round(span_mil, 1),
+                    "span_mm": round(span_mil * 0.0254, 2),
+                    "has_high_speed": has_hs,
+                    "nets": nets[:8],
+                    "x": round(0.5 * (min(xs) + max(xs)), 1),
+                    "y": round(0.5 * (min(ys) + max(ys)), 1),
+                }
+            )
+
+    slot_warnings.sort(key=lambda s: -s["span_mil"])
+    return {
+        "vias_checked": n,
+        "drill_wall_errors": drill_wall_errors,
+        "drill_wall_warnings": drill_wall_warnings,
+        "antipad_slot_warnings": slot_warnings,
+        "max_slot_span_mil": round(max_observed_slot_mil, 1),
+        "max_slot_span_mm": round(max_observed_slot_mil * 0.0254, 2),
+    }
+
+
 def compute_series_bus_paths(pcb: ParsedPcb) -> list[dict[str, Any]]:
     """Trace high-speed nets bridged by 2-pin series damping resistors (e.g. `SDIO_CLK_P4 -> R23 -> SDIO_CLK`)."""
     len_by_net: dict[str, float] = {}
@@ -924,6 +1060,37 @@ def run_production_signoff(
                 code="PATH_INCOMPLETE",
             )
 
+    # v3.9: Via drill-wall & inner-plane anti-pad 'Swiss-cheese' slot audit
+    via_wall_rep = audit_via_wall_antipad_slots(pcb)
+    for dwe in via_wall_rep["drill_wall_errors"][:5]:
+        add(
+            "S4_VIA_DRILL_WALL_TOO_TIGHT",
+            "error",
+            f"VIAs {' / '.join(dwe['nets'])} ({dwe['wall_mm']:.3f}mm wall)",
+            float(dwe["x"]),
+            float(dwe["y"]),
+            (
+                f"Different-net vias ({dwe['nets'][0]} <-> {dwe['nets'][1]}) have hole-to-hole wall "
+                f"{dwe['wall_mil']:.1f} mil ({dwe['wall_mm']:.3f} mm < 0.254 mm JLCPCB drill-wall floor)."
+            ),
+            "Spread adjacent different-net vias so drill-wall spacing >= 10 mil (0.254 mm), ideally >= 16 mil.",
+            code="VIA_DRILL_WALL",
+        )
+    for sw in via_wall_rep["antipad_slot_warnings"][:4]:
+        add(
+            "S6_VIA_WALL_ANTIPAD_SLOT",
+            "warning",
+            f"{sw['via_count']} vias ({sw['span_mm']:.2f}mm slot)",
+            float(sw["x"]),
+            float(sw["y"]),
+            (
+                f"Cluster of {sw['via_count']} tightly packed signal vias ({', '.join(sw['nets'][:4])}) merges "
+                f"inner-plane anti-pads into a {sw['span_mil']:.0f} mil ({sw['span_mm']:.2f} mm) Swiss-cheese slot."
+            ),
+            "Stagger parallel via rows into 2 zig-zag ranks (center-to-center >= 45 mil) so inner copper bridges cleanly between vias.",
+            code="VIA_WALL_SLOT",
+        )
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -950,8 +1117,11 @@ def run_production_signoff(
             "mipi_intra_skew_errors": mipi_intra_skew_errors,
             "series_path_incomplete": series_path_incomplete,
             "decoupling_loop_warnings": decap_warnings,
+            "via_drill_wall_errors": len(via_wall_rep["drill_wall_errors"]),
+            "via_wall_slot_warnings": len(via_wall_rep["antipad_slot_warnings"]),
             "hv_min_gap_by_layer_mil": hv_min_gap_by_layer,
         },
+        "via_wall_metrics": via_wall_rep,
         "series_bus_paths": series_bus_paths,
         "silkscreen_metrics": {
             "checked": silk_rep["checked_designators"],
@@ -973,28 +1143,102 @@ def plan_ground_stitch_vias(
     gnd_net: str = "GND",
     perimeter_pitch_mil: float = 350.0,
     interior_pitch_mil: float = 0.0,
+    interior_grid_style: str = "ortho",
     corner_keepout_mil: float = 150.0,
     edge_inset_mil: float = 75.0,
     via_diam_mil: float = 24.2,
     hole_diam_mil: float = 12.1,
     clearance_mil: float = 18.0,
     hv_clearance_mil: float = 120.0,
+    protect_inner_power_necks: bool = True,
 ) -> dict[str, Any]:
-    """Deterministically plan collision-free GND perimeter stitch + companion high-speed return + pour anchor vias."""
+    """Deterministically plan collision-free GND perimeter stitch + companion high-speed return + pour anchor vias.
+
+    `v3.9` upgrades:
+      - `interior_grid_style="ortho"` (default ruler-straight zero-jitter grid) or `"staggered"`;
+      - `protect_inner_power_necks=True` skips stitching candidates that would pinch narrow inner power pour
+        corridors (`L16` non-GND zones) into disconnected islands.
+    """
     bx1, by1, bx2, by2 = pcb.board_bbox
     vr = via_diam_mil / 2.0
     hv_nets = detect_hv_nets(pcb)
+    gnd_upper = {gnd_net.upper(), "GND", "AGND", "PGND", "DGND", "VSS"}
+
+    # Non-GND inner-layer power pours whose narrow necks must not be severed by GND anti-pads
+    inner_pwr_pours = [
+        pr
+        for pr in pcb.pours
+        if pr.layer_id in {15, 16} and (pr.net or "").strip().upper() not in gnd_upper
+    ]
+    skipped_inner_power_neck = 0
 
     # Gather obstacles
     all_pads = [p for c in pcb.components.values() for p in c.pads]
     hv_pads = [p for p in all_pads if p.net in hv_nets]
     hv_tracks = [t for t in pcb.tracks if t.net in hv_nets]
+    # Cluster HV pads into spatially contiguous islands, then flush any island edge within <= 260 mil
+    # of the board outline all the way to bx1/bx2/by1/by2 so GND stitching vias never sneak into narrow
+    # dead-end edge strips behind 220VAC relays/terminals (without merging separate HV islands across the board!).
+    hv_edge_keepouts: list[tuple[float, float, float, float]] = []
+    hv_edge_flush_mil = 260.0
+    if hv_pads:
+        cluster_dist = 2.0 * hv_clearance_mil + 360.0
+        visited = [False] * len(hv_pads)
+        for i in range(len(hv_pads)):
+            if visited[i]:
+                continue
+            visited[i] = True
+            queue = [i]
+            island = []
+            while queue:
+                cur = queue.pop()
+                p_cur = hv_pads[cur]
+                island.append(p_cur)
+                for j in range(len(hv_pads)):
+                    if visited[j]:
+                        continue
+                    if math.hypot(hv_pads[j].x - p_cur.x, hv_pads[j].y - p_cur.y) <= cluster_dist:
+                        visited[j] = True
+                        queue.append(j)
+            hvx1 = min(p.x - p.width / 2.0 for p in island) - hv_clearance_mil
+            hvy1 = min(p.y - p.height / 2.0 for p in island) - hv_clearance_mil
+            hvx2 = max(p.x + p.width / 2.0 for p in island) + hv_clearance_mil
+            hvy2 = max(p.y + p.height / 2.0 for p in island) + hv_clearance_mil
+            if hvx1 - bx1 <= hv_edge_flush_mil:
+                hvx1 = bx1
+            if bx2 - hvx2 <= hv_edge_flush_mil:
+                hvx2 = bx2
+            if hvy1 - by1 <= hv_edge_flush_mil:
+                hvy1 = by1
+            if by2 - hvy2 <= hv_edge_flush_mil:
+                hvy2 = by2
+            hv_edge_keepouts.append((hvx1, hvy1, hvx2, hvy2))
     existing_vias = [
         (v.x, v.y, max(v.via_d / 2.0, v.hole_d / 2.0)) for v in (*pcb.vias, *pcb.footprint_vias)
     ]
     planned: list[ViaSpec] = []
 
+    def _pinches_inner_power_neck(x: float, y: float) -> bool:
+        if not protect_inner_power_necks or not inner_pwr_pours:
+            return False
+        antipad_r = vr + 12.0
+        for pr in inner_pwr_pours:
+            px1, py1, px2, py2 = pr.bbox
+            if not (px1 - antipad_r <= x <= px2 + antipad_r and py1 - antipad_r <= y <= py2 + antipad_r):
+                continue
+            pw, ph = px2 - px1, py2 - py1
+            # A narrow inner power pour strip (< 85 mil in either axis) would be severed by a 48 mil anti-pad
+            if min(pw, ph) < 85.0:
+                return True
+            # Near the edge of a non-GND inner power pour, leave >= 20 mil copper margin to avoid pinching corners
+            near_edge_x = min(abs(x - px1), abs(px2 - x))
+            near_edge_y = min(abs(y - py1), abs(py2 - y))
+            if (near_edge_x < antipad_r + 14.0 and near_edge_y < antipad_r + 14.0):
+                return True
+        return False
+
     def _is_clear(x: float, y: float) -> bool:
+        nonlocal skipped_inner_power_neck
         if x < bx1 + 45.0 or x > bx2 - 45.0 or y < by1 + 45.0 or y > by2 - 45.0:
             return False
         if corner_keepout_mil > 0.0:
@@ -1016,12 +1260,18 @@ def plan_ground_stitch_vias(
                     rx1, ry1, rx2, ry2 = reg.bbox
                     if (rx1 - vr - 12.0) <= x <= (rx2 + vr + 12.0) and (ry1 - vr - 12.0) <= y <= (ry2 + vr + 12.0):
                         return False
+        if _pinches_inner_power_neck(x, y):
+            skipped_inner_power_neck += 1
+            return False
         for p in all_pads:
             pb = (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0)
             req = (hv_clearance_mil + vr) if p.net in hv_nets else (vr + clearance_mil)
             near_x = min(max(x, pb[0]), pb[2])
             near_y = min(max(y, pb[1]), pb[3])
             if math.hypot(x - near_x, y - near_y) < req:
+                return False
+        for hx1, hy1, hx2, hy2 in hv_edge_keepouts:
+            if (hx1 - vr) <= x <= (hx2 + vr) and (hy1 - vr) <= y <= (hy2 + vr):
                 return False
         for p in hv_pads:
             if math.hypot(x - p.x, y - p.y) < hv_clearance_mil:
@@ -1113,16 +1363,17 @@ def plan_ground_stitch_vias(
             if _try_add(rx, ry):
                 perimeter_added += 1
 
-    # 4. Optional staggered interior GND stitching via matrix (anchors pour pockets & eliminates floating islands)
+    # 4. Optional interior GND stitching via matrix (zero-jitter ruler-straight ortho OR staggered)
     interior_added = 0
     if interior_pitch_mil >= 100.0:
         ip = float(interior_pitch_mil)
+        use_stagger = str(interior_grid_style or "ortho").strip().lower() == "staggered"
         ix_lo, ix_hi = bx1 + max(edge_inset_mil + 60.0, 140.0), bx2 - max(edge_inset_mil + 60.0, 140.0)
         iy_lo, iy_hi = by1 + max(edge_inset_mil + 60.0, 140.0), by2 - max(edge_inset_mil + 60.0, 140.0)
         row = 0
         yy = iy_lo
         while yy <= iy_hi:
-            xx = ix_lo + (0.5 * ip if row % 2 else 0.0)
+            xx = ix_lo + (0.5 * ip if (use_stagger and row % 2) else 0.0)
             while xx <= ix_hi:
                 if _try_add(xx, yy):
                     interior_added += 1
@@ -1133,6 +1384,7 @@ def plan_ground_stitch_vias(
     return {
         "gnd_net": gnd_net,
         "via_spec_mil": [via_diam_mil, hole_diam_mil],
+        "interior_grid_style": "staggered" if str(interior_grid_style or "ortho").strip().lower() == "staggered" else "ortho",
         "vias": planned,
         "stats": {
             "total_added": len(planned),
@@ -1140,6 +1392,7 @@ def plan_ground_stitch_vias(
             "pour_anchor_vias": pour_anchors_added,
             "perimeter_fence_vias": perimeter_added,
             "interior_grid_vias": interior_added,
+            "skipped_inner_power_neck": skipped_inner_power_neck,
         },
     }
 
@@ -1304,6 +1557,7 @@ def run_ground_stitch_file(
     gnd_net: str = "GND",
     perimeter_pitch_mil: float = 350.0,
     interior_pitch_mil: float = 0.0,
+    interior_grid_style: str = "ortho",
     corner_keepout_mil: float = 150.0,
 ) -> dict[str, Any]:
     """Synthesize and write collision-free 24.2/12.1 mil GND stitching vias into `.eprj3` / `.epro2` / `.epcb2`."""
@@ -1314,6 +1568,7 @@ def run_ground_stitch_file(
         gnd_net=gnd_net,
         perimeter_pitch_mil=perimeter_pitch_mil,
         interior_pitch_mil=interior_pitch_mil,
+        interior_grid_style=interior_grid_style,
         corner_keepout_mil=corner_keepout_mil,
     )
     written = write_pcb_patch(
