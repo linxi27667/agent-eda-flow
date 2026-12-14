@@ -143,6 +143,23 @@ class ParsedPcb:
     footprint_holes: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
+def is_copper_layer_id(layer_id: int) -> bool:
+    """Return True for EasyEDA Pro copper layers: Top (1), Bottom (2), and Inner1..Inner32 (15..46)."""
+    return layer_id in {1, 2} or 15 <= layer_id <= 46
+
+
+def active_copper_layers(pcb: ParsedPcb) -> list[int]:
+    """Return sorted active copper layer IDs across declared PCB layers, tracks, and copper pours."""
+    cu = {int(lid) for lid in pcb.layers if is_copper_layer_id(int(lid))}
+    for tr in pcb.tracks:
+        if is_copper_layer_id(int(tr.layer_id)):
+            cu.add(int(tr.layer_id))
+    for pr in pcb.pours:
+        if is_copper_layer_id(int(pr.layer_id)):
+            cu.add(int(pr.layer_id))
+    return sorted(cu) if cu else [1, 2]
+
+
 def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
     """Decode EasyEDA Pro path arrays (`['R',x,y,w,h,...]`, `['CIRCLE',cx,cy,r]`, `[x0,y0,'L',...]`)."""
     if not isinstance(path_obj, list) or not path_obj:

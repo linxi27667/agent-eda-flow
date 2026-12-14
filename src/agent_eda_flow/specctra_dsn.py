@@ -79,7 +79,11 @@ def is_board_plane_net(net: str) -> bool:
     """Return True if `net` is a board-wide ground or primary supply rail served by 4-layer `L2_GND / L3_PWR` planes."""
     u = (net or "").strip().upper()
     return u in PLANE_NET_SET
-LAYER_ID_TO_DSN = {1: "TopLayer", 15: "Inner1", 16: "Inner2", 2: "BottomLayer"}
+LAYER_ID_TO_DSN = {
+    1: "TopLayer",
+    **{14 + idx: f"Inner{idx}" for idx in range(1, 33)},
+    2: "BottomLayer",
+}
 DSN_TO_LAYER_ID = {v: k for k, v in LAYER_ID_TO_DSN.items()}
 
 
@@ -188,9 +192,17 @@ def export_pcb_to_dsn(
     """Export `ParsedPcb` to a Specctra `.dsn` file with 4-layer outer-only signal lock & net classes."""
     copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
     is_4layer = len(copper_ids) >= 4
-    # On 4-layer boards signals are strictly restricted to outer layers (L1/L4); omitting Inner1/Inner2 from
-    # Specctra `<structure>` prevents Freerouting from treating un-planed inner layers as extra signal layers.
-    routing_layer_ids = [lid for lid in copper_ids if lid in {1, 2}] if is_4layer else copper_ids
+    is_6plus = len(copper_ids) >= 6
+    # On 4-layer boards signals are strictly restricted to outer layers (L1/L4); on 6+ layer boards keep
+    # L2 (15) and L(N-1) (e.g. 18) as solid GND reference planes while allowing inner signal layers (e.g. 16, 17).
+    if is_6plus:
+        inner_ids = [lid for lid in copper_ids if 15 <= lid <= 46]
+        plane_lids = {inner_ids[0], inner_ids[-1]}
+        routing_layer_ids = [lid for lid in copper_ids if lid not in plane_lids]
+    elif is_4layer:
+        routing_layer_ids = [lid for lid in copper_ids if lid in {1, 2}]
+    else:
+        routing_layer_ids = copper_ids
     if not routing_layer_ids:
         routing_layer_ids = [1, 2]
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -644,8 +656,14 @@ def export_pcb_to_dsn(
     }
 
 
-def parse_ses_routes(ses_path: Path, *, forbid_inner_layers: bool = True) -> dict[str, Any]:
+def parse_ses_routes(
+    ses_path: Path,
+    *,
+    forbid_inner_layers: bool = True,
+    forbid_layers: set[int] | None = None,
+) -> dict[str, Any]:
     """Parse a Specctra `.ses` session file into validated `TrackSpec` and `ViaSpec` lists (in `mil`)."""
+    forbidden_inner_set = set(forbid_layers) if forbid_layers is not None else {15, 16}
     trees = parse_sexpr(ses_path.read_text(encoding="utf-8", errors="replace"))
     if not trees:
         raise ValueError(f"Empty or invalid Specctra .ses file: {ses_path}")
@@ -684,7 +702,7 @@ def parse_ses_routes(ses_path: Path, *, forbid_inner_layers: bool = True) -> dic
                         if isinstance(wsub, list) and wsub and str(wsub[0]) == "path" and len(wsub) >= 7:
                             lname = str(wsub[1])
                             lid = DSN_TO_LAYER_ID.get(lname, 1)
-                            if forbid_inner_layers and lid in {15, 16}:
+                            if forbid_inner_layers and lid in forbidden_inner_set:
                                 rejected_inner += 1
                                 continue
                             width = float(wsub[2]) / res_div
@@ -759,8 +777,15 @@ def import_ses_to_project(
 ) -> dict[str, Any]:
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
-    is_4layer = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
-    parsed = parse_ses_routes(ses_path, forbid_inner_layers=is_4layer)
+    copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
+    is_4layer = len(copper_ids) >= 4
+    is_6plus = len(copper_ids) >= 6
+    if is_6plus:
+        inner_ids = [lid for lid in copper_ids if 15 <= lid <= 46]
+        forbid_set = {inner_ids[0], inner_ids[-1]}
+    else:
+        forbid_set = {15, 16}
+    parsed = parse_ses_routes(ses_path, forbid_inner_layers=is_4layer, forbid_layers=forbid_set)
 
     # A9-06 LOCKED_ROUTE_CHANGED guard: verify SES never alters pre-existing locked tracks on disk
     locked_existing = [t for t in pcb.tracks if t.locked]

@@ -1072,7 +1072,7 @@ def _rescue_unrouted_fine_grid_once(
 
             if all_clear:
                 net_u_v = (net or "").upper()
-                is_4l_v = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
+                is_4l_v = sum(1 for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) >= 4
                 for v_idx, nv in enumerate(cand_vias):
                     vr = nv.via_d / 2.0
                     hr = nv.hole_d / 2.0
@@ -1355,7 +1355,7 @@ def route_pcb_builtin(
     """Frontier Multi-Resolution Fine-Pitch Escape + Negotiated-Congestion `45°` Steiner Router (`v1.2.0`)."""
     if rescue_seconds is not None and (not math.isfinite(rescue_seconds) or rescue_seconds < 0):
         raise ValueError("rescue_seconds must be a nonnegative finite time budget")
-    copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2, 15, 16}) or [1, 2]
+    copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) or [1, 2]
     is_4layer = len(copper_layers) >= 4
     profile = build_stackup_design_profile("JLC-2L-1.6MM" if not is_4layer and stackup_code == "JLC04161H-7628" else stackup_code)
 
@@ -2391,7 +2391,7 @@ def synthesize_post_route_fanout_and_pours(
 ) -> dict[str, Any]:
     """`v1.2.0` Inclusive Plane Dog-Bone Fanout (Pre-Route Belly-First for LQFP) + `EP` Thermal Vias + 4-Layer `POUR` Zones."""
     bx1, by1, bx2, by2 = pcb.board_bbox
-    copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2, 15, 16}) or [1, 2]
+    copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) or [1, 2]
     is_4layer = len(copper_layers) >= 4
 
     tracks = list(existing_tracks) if existing_tracks is not None else [
@@ -2844,9 +2844,28 @@ def synthesize_post_route_fanout_and_pours(
         (bx1 + p_in, by2 - p_in),
     ]
     if include_pours and "GND" in pcb.nets:
+        is_6layer = len(copper_layers) >= 6 and 17 in copper_layers and 18 in copper_layers
         pours.append(PourSpec(net="GND", layer_id=1, polygon=full_poly, name="POUR_L1_GND", order=8))
-        pours.append(PourSpec(net="GND", layer_id=2, polygon=full_poly, name="POUR_L4_GND", order=8))
-        if is_4layer:
+        pours.append(
+            PourSpec(net="GND", layer_id=2, polygon=full_poly, name="POUR_L6_GND" if is_6layer else "POUR_L4_GND", order=8)
+        )
+        if is_6layer:
+            # 6-layer EMC stackup: L1_SIG / L2(15)_SOLID_GND / L3(16)_SIG / L4(17)_PWR / L5(18)_SOLID_GND / L6(2)_SIG
+            pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0))
+            if primary_4l_pwr is not None:
+                pours.append(
+                    PourSpec(
+                        net=primary_4l_pwr,
+                        layer_id=17,
+                        polygon=full_poly,
+                        name=f"POUR_L4_{primary_4l_pwr}",
+                        order=0,
+                    )
+                )
+            else:
+                pours.append(PourSpec(net="GND", layer_id=17, polygon=full_poly, name="POUR_L4_GND_SHIELD", order=10))
+            pours.append(PourSpec(net="GND", layer_id=18, polygon=full_poly, name="POUR_L5_SOLID_GND", order=0))
+        elif is_4layer:
             pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0))
             if primary_4l_pwr is not None:
                 # Full-board solid L3 power plane prevents split islands around keepouts & dense QFN via fields
@@ -3125,7 +3144,7 @@ def run_pcb_route_file(
 
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
-    is_4layer = sum(1 for lid in pcb.layers if lid in {1, 2, 15, 16}) >= 4
+    is_4layer = sum(1 for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) >= 4
     if board_plan is not None:
         stackup_code = board_plan.stackup
 

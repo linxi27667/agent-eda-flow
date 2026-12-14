@@ -3147,9 +3147,10 @@ def synthesize_carbon_board_plan(
     Allows lightweight AI models (e.g. `DeepSeek-V4.1-Flash` / `Hydrogen`) to invoke Carbon-grade PCB
     layout without manually calculating `(x, y)` anchor coordinates or pin-to-pin proximity rules.
     """
-    copper = set(pcb.layers) & {1, 2, 15, 16}
-    is_4l = 15 in copper and 16 in copper
-    chosen_stackup = stackup or ("JLC04161H-7628" if is_4l else "JLC2L-1.6")
+    copper = {lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46}
+    is_6l = len(copper) >= 6
+    is_4l = len(copper) >= 4
+    chosen_stackup = stackup or ("JLC06161H-3313" if is_6l else ("JLC04161H-7628" if is_4l else "JLC-2L-1.6MM"))
 
     # Detect ultra-fine-pitch ICs (<= 0.40 mm pitch, e.g. ESP32-P4 0.35 mm QFN-104) where JLCPCB 4-layer
     # standard free capability (3.5/3.5 mil floor) cleanly supports 5.0 mil trace / 4.6 mil trace-to-trace!

@@ -518,10 +518,25 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         )
         filtered_ids.append(pid)
 
-    # For 4-layer solid inner planes (L15/L16), upgrade coarse 2-layer default pour rules (10 mil pour clearance &
-    # 10 mil DIVERGENCE thermal spokes on vias) to industry-standard 4-layer rules: 6.0 mil pour clearance, DIRECT
+    # Auto-activate any inner copper LAYER records (15..46) referenced by newly written tracks or pours
+    used_inner_lids = {
+        int(x.layer_id)
+        for x in (*patch.tracks, *patch.pours)
+        if 15 <= int(x.layer_id) <= 46
+    }
+    if used_inner_lids:
+        for k_lay in filtered_ids:
+            _rt_l, rtype_l, _rid_l, body_l = rec_by_id[k_lay]
+            if rtype_l == "LAYER" and isinstance(body_l, dict):
+                lid_l = int(body_l.get("layerId") or 0)
+                if lid_l in used_inner_lids and not body_l.get("use", False):
+                    body_l["use"] = True
+                    body_l["show"] = True
+
+    # For multi-layer solid inner planes (L15..L46), upgrade coarse 2-layer default pour rules (10 mil pour clearance &
+    # 10 mil DIVERGENCE thermal spokes on vias) to industry-standard multi-layer rules: 6.0 mil pour clearance, DIRECT
     # solid connection on vias/multi-layer pads, and 6.0 mil thermal spokes on SMD pads so inner planes stay unbroken!
-    has_inner_pours = any(int(pr.layer_id) in {15, 16} for pr in patch.pours)
+    has_inner_pours = any(15 <= int(pr.layer_id) <= 46 for pr in patch.pours)
     if has_inner_pours:
         for k_rule in filtered_ids:
             _rt_old, rtype_r, _rid_r, body_r = rec_by_id[k_rule]

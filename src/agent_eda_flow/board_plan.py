@@ -67,8 +67,9 @@ class BoardPlan:
     channel_arrays: tuple[tuple[str, int], ...] = ()
 
     def validate_board(self, pcb: ParsedPcb) -> None:
-        copper = set(pcb.layers) & {1, 2, *range(15, 45)}
-        expected = {1, 2} if JLCPCB_STACKUPS[self.stackup].layers == 2 else {1, 2, 15, 16}
+        copper = set(pcb.layers) & {1, 2, *range(15, 47)}
+        stackup_layers = JLCPCB_STACKUPS[self.stackup].layers
+        expected = {1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
         if copper != expected:
             raise ValueError(
                 f"Stackup {self.stackup} expects copper layers {sorted(expected)}; found {sorted(copper)}"
@@ -173,8 +174,10 @@ def load_board_plan(path: Path) -> BoardPlan:
     if data["schema"] != "agent-eda-flow/board-plan/v1":
         raise ValueError("Unsupported board plan schema; expected agent-eda-flow/board-plan/v1")
     stackup = _text(data["stackup"], "stackup")
-    if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers not in {2, 4}:
-        raise ValueError(f"Unsupported two/four-layer stackup: {stackup}")
+    if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers not in {2, 4, 6}:
+        raise ValueError(f"Unsupported 2/4/6-layer stackup: {stackup}")
+    stackup_layers = JLCPCB_STACKUPS[stackup].layers
+    allowed_net_layers = {1, 2} if stackup_layers <= 4 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
 
     fab_limits = (
         "min_track_mil",
@@ -255,10 +258,12 @@ def load_board_plan(path: Path) -> BoardPlan:
         layers = _items(item.get("layers", [1, 2]), "net.layers")
         if (
             not layers
-            or any(type(layer) is not int or layer not in {1, 2} for layer in layers)
+            or any(type(layer) is not int or layer not in allowed_net_layers for layer in layers)
             or len(set(layers)) != len(layers)
         ):
-            raise ValueError("net.layers must select layer 1 (top), layer 2 (bottom), or both")
+            raise ValueError(
+                f"net.layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}"
+            )
         nets.append(
             NetRule(
                 _text(item["name"], "net.name"),

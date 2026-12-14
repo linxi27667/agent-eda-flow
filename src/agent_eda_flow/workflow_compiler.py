@@ -39,6 +39,7 @@ from typing import Any
 from .eprj3_parser import (
     ParsedPcb,
     PcbComponent,
+    active_copper_layers,
     extract_enet_from_project,
     load_project_docs,
     parse_pcb_from_docs,
@@ -877,12 +878,12 @@ def build_staged_coroute_plan(
         },
         {
             "wave": "W6_PLANES_DOGBONES_AND_STITCH",
-            "mode": "Inclusive L3 power polygons (20~22 mil gap) + >=8 mil dam >=24/12 mil Dog-Bone vias + L2 solid GND + Faraday stitch",
+            "mode": "Inclusive inner power polygons (20~22 mil gap) + >=8 mil dam >=24/12 mil Dog-Bone vias + solid GND + Faraday stitch",
             "width_mil": 20.0,
-            "allowed_layers": [1, 15, 16, 2],
+            "allowed_layers": [1, *[lid for lid in active_copper_layers(pcb) if 15 <= lid <= 46], 2],
             "net_count": len(waves["W6_PLANES_DOGBONES_AND_STITCH"]),
             "nets": waves["W6_PLANES_DOGBONES_AND_STITCH"],
-            "rule": "Every L3 power via must satisfy l3_zone.buffer(-18).contains(via); re-nudge silkscreen over new vias, then run `tapeout-signoff`.",
+            "rule": "Every inner power via must satisfy zone.buffer(-18).contains(via); re-nudge silkscreen over new vias, then run `tapeout-signoff`.",
         },
     ]
 
@@ -1403,7 +1404,7 @@ def evaluate_workflow_gates(
             }
         )
 
-    is_4layer = bool({15, 16} & set(pcb.layers.keys())) or len(pcb.pours) >= 2
+    is_4layer = len(active_copper_layers(pcb)) >= 4 or len(pcb.pours) >= 2
     gnd_vias = [v for v in pcb.vias if (v.net or "").upper() in {"GND", "PGND", "AGND"}]
     min_recommended_stitch = max(8, int((bx2 - bx1 + by2 - by1) / 350.0))
     if is_4layer and has_pours and ("ground-stitch" not in executed_stages) and len(gnd_vias) < min_recommended_stitch:

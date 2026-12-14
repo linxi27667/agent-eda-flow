@@ -111,7 +111,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
   ```
 - **预期结果**：
   - 自动反演 `JLC04161H-7628` 叠层参数（`50Ω CPWG = 13.26 mil`，`90Ω USB = 13.60 mil`，`100Ω ETH/CAN = 11.53 mil`）；
-  - SA 自动布局将半周线长（HPWL）从 `4910.8 mil` 压缩至 `1393.1 mil`（缩短 **71.6%**），自动解开引脚旋转交叉；
+  - SA 自动布局将半周线长（HPWL）从 `4910.8 mil` 压缩至 `2177.7 mil`（缩短 **55.7%**），自动解开引脚旋转交叉；
   - Steiner 45° A* 完成 **`18/18`（100%）** 连接布通、铺铜与 8 槽丝印对齐；
   - 10 门禁 PCB 审计通过（`0` Error），官方 `easyeda-eprj3` 4 门禁（`validate / erc / lint-layout / drc`）全部通过且 **DRC `100/100` 满分**；
   - 输出 `out/case1_audit.svg` 与零 CDN 离线 `out/case1_ibom.html`。
@@ -135,7 +135,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **综合签核 `passed`** | `false`（精准拦截） | **`true`（全绿通过）** |
 | **反向物理 `ADC` 分压** | `1` Error：`R1/R2=10k/10k` 导致 `MCU_ADC0 = 12.0V` 烧毁 IO | **`0` Error**：`100k/10k` 分压 `2.182V <= 3.35V` |
 | **立创 SMT 基础库省费** | 识别 4 颗扩展库阻容，提示可省换料费 **`¥80.0`** 并给出 1:1 基础库料号 | **`¥0.0`** 可省项（全部替换为基础库料号） |
-| **10 门禁 PCB 红圈审计** | **`2` Error + `6` Warning**（内层违规走线、`X1` 误挖 `L2_GND`、`18/8mil` 收费微孔、SMD 无阻焊堤、`22mil` 错宽 50Ω 射频线） | **`0` Error**（信号全在外层、`L2_GND` 完整实心、全免费 `24/12mil` 过孔、`13.5mil` 50Ω 线） |
+| **10 门禁 PCB 红圈审计** | **`8` Error + `6` Warning**（内层违规走线、`X1` 误挖 `L2_GND`、`18/8mil` 收费微孔、SMD 无阻焊堤、`22mil` 错宽 50Ω 射频线与间距/扇出硬伤） | **`0` Error**（信号全在外层、`L2_GND` 完整实心、全免费 `24/12mil` 过孔、`13.5mil` 50Ω 线） |
 | **IPC-2152 电源完整性** | **`1` Warning**：`VDD24V` `8.0mil` 咽喉（`1.02A < 2.5A`，压降 `84.5mV`） | **`0` Warning**：宽主干压降降至 `33.2mV` 内 |
 | **官方 `eprj3` 4 门禁** | `false` | **`true`（`validate/erc/lint/drc` 全通）** |
 
@@ -180,8 +180,8 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
   uv run agent-eda signoff --path out/case4_after_remediated --rf-width 13.5 --svg out/case4_after_4layer.svg
   ```
 - **预期结果**：
-  - `before_signoff` 精准拦下 **`9` 项四阶硬伤**：`1` 处 `70 mil` 射频开路残桩（`S1_RF_OPEN_STUB`）、`1` 组长距离 `< 3W` 平行串扰（`S2_3W_CROSSTALK`）、`1` 颗 `16/8 mil` 收费微孔（`S3_PAID_MICROVIA`）、`10` 处丝印压盘/出框/倒置（`S4`）与 `1` 块 `0-via` 浮空铺铜（`S5_FLOATING_POUR_ZERO_VIA`）；
-  - `ground-stitch` + `pcb-silk` 自动补齐 **`19` 颗免费规格 `24.2/12.1 mil` 地孔**（含高速时钟伴随回流孔、铺铜锚点与板边法拉第围栏）并将丝印问题 **`10 -> 0`** 清零，复检实现 **`passed: true`（`0` Error / `0` Warning）** 并输出 `case4_before_4layer.svg` / `case4_after_4layer.svg`。
+  - `before_signoff` 精准拦下 **`9` 项四阶硬伤**：`1` 处 `70 mil` 射频开路残桩（`S1_RF_OPEN_STUB`）、`1` 组长距离 `< 3W` 平行串扰（`S2_3W_CROSSTALK`）、`1` 颗 `16/8 mil` 收费微孔（`S3_PAID_MICROVIA`）、`11` 处丝印压盘/出框/倒置（`S4`）与 `1` 块 `0-via` 浮空铺铜（`S5_FLOATING_POUR_ZERO_VIA`）；
+  - `ground-stitch` + `pcb-silk` 自动补齐 **`17` 颗免费规格 `24.2/12.1 mil` 地孔**（含高速时钟伴随回流孔、铺铜锚点与板边法拉第围栏，自动避让内层窄电源脖颈）并将丝印问题 **`11 -> 0`** 清零，复检实现 **`passed: true`（`0` Error / `0` Warning）** 并输出 `case4_before_4layer.svg` / `case4_after_4layer.svg`。
 
 ---
 

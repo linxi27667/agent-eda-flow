@@ -344,8 +344,9 @@ def audit_pcb_geometry(
             }
         )
 
-    copper_layers = {lid for lid in pcb.layers if lid in {1, 2, 15, 16} or 15 <= lid <= 46}
-    is_four_plus_layer = len(copper_layers) >= 4 or any(lid in {15, 16} for lid in pcb.layers)
+    copper_layers = {lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46}
+    is_four_plus_layer = len(copper_layers) >= 4 or any(15 <= lid <= 46 for lid in pcb.layers)
+    is_six_plus_layer = len(copper_layers) >= 6 or any(17 <= lid <= 46 for lid in pcb.layers)
 
     # --- Gate P1: 220VAC High-Voltage Creepage & Clearance (>= 100 mil / 2.54 mm across all layers) ---
     hv_nets = detect_hv_nets(pcb)
@@ -421,19 +422,32 @@ def audit_pcb_geometry(
                 "Pull back all L1..L4 low-voltage copper/vias >= 100 mil from HV nets and add a 1.6 mm BOARD_CUTOUT slot.",
             )
 
-    # --- Gate P2: 4-Layer Inner Plane Integrity (0 inner signal tracks + no L2_GND cutout under X/L) ---
+    # --- Gate P2: Multi-Layer Inner Reference Plane Integrity ---
+    # 4-layer (L1/L2_GND/L3_PWR/L4): 0 signal tracks on inner planes 15 & 16.
+    # 6+ layer (e.g. L1/L2_GND/L3_SIG/L4_SIG_or_PWR/L5_GND/L6): allow intentional inner signal routing
+    # on non-GND inner layers while protecting primary L2_GND (15) and every GND-poured inner reference plane.
     if is_four_plus_layer:
-        inner_tracks = [t for t in pcb.tracks if t.layer_id in {15, 16}]
+        if is_six_plus_layer:
+            gnd_inner_planes = {
+                pr.layer_id
+                for pr in pcb.pours
+                if 15 <= pr.layer_id <= 46 and (pr.net or "").strip().upper() in {"GND", "AGND", "PGND", "DGND", "VSS"}
+            }
+            protected_plane_layers = {15} | gnd_inner_planes
+        else:
+            protected_plane_layers = {15, 16}
+        inner_tracks = [t for t in pcb.tracks if t.layer_id in protected_plane_layers]
         if inner_tracks:
             t0 = inner_tracks[0]
+            prot_lbl = "/".join(str(x) for x in sorted(protected_plane_layers))
             add_finding(
                 "P2_INNER_PLANE_SIGNAL",
                 "error",
                 f"Layer {t0.layer_id} ({len(inner_tracks)} tracks)",
                 (t0.x1 + t0.x2) / 2.0,
                 (t0.y1 + t0.y2) / 2.0,
-                f"Found {len(inner_tracks)} signal track segment(s) routed on inner plane layer(s) 15/16 (e.g. '{t0.net}').",
-                "Route all signals on Top (1) and Bottom (2) only; keep L2 (GND) and L3 (PWR) 100% uncut solid planes.",
+                f"Found {len(inner_tracks)} signal track segment(s) routed on protected inner reference plane layer(s) {prot_lbl} (e.g. '{t0.net}').",
+                "Keep solid reference plane layers uncut; route signals on outer layers (or dedicated non-GND inner signal layers on 6+ layer boards).",
             )
 
         hv_boxes: list[tuple[float, float, float, float]] = []

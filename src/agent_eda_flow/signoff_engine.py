@@ -31,12 +31,18 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbTrack, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbTrack,
+    active_copper_layers,
+    load_project_docs,
+    parse_pcb_from_docs,
+)
 from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
 
 HIGH_SPEED_NET_RE = re.compile(
-    r"(CLK|ETH_|RMII_|USB_|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|QSPI|FLASH_C|CAN_|RS485_|485_|SPI_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
+    r"(CLK|ETH_|RMII_|USB_|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|SDMMC\d*_|QSPI|QUADSPI|FLASH_C|FMC_|SDRAM_|SAI\d*_|CAN_|RS485_|485_|SPI_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
     re.IGNORECASE,
 )
 POWER_OR_GND_RE = re.compile(
@@ -93,14 +99,23 @@ def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> 
 
 
 def _adjacent_reference_layer(pcb: ParsedPcb, track_layer_id: int) -> int | None:
-    is_multilayer = (15 in pcb.layers or 16 in pcb.layers) or any(
-        pr.layer_id in {15, 16} for pr in pcb.pours
+    inner_cu = sorted(
+        {lid for lid in pcb.layers if 15 <= lid <= 46}
+        | {pr.layer_id for pr in pcb.pours if 15 <= pr.layer_id <= 46}
     )
-    if is_multilayer:
+    if inner_cu:
         if track_layer_id == 1:
-            return 15
+            return inner_cu[0]
         if track_layer_id == 2:
-            return 16
+            return inner_cu[-1]
+        if track_layer_id in inner_cu:
+            idx = inner_cu.index(track_layer_id)
+            adj = [inner_cu[j] for j in (idx - 1, idx + 1) if 0 <= j < len(inner_cu)]
+            poured_lids = {pr.layer_id for pr in pcb.pours}
+            for a in adj:
+                if a in poured_lids:
+                    return a
+            return adj[0] if adj else None
         return None
     if track_layer_id == 1:
         return 2
@@ -1168,7 +1183,7 @@ def plan_ground_stitch_vias(
     inner_pwr_pours = [
         pr
         for pr in pcb.pours
-        if pr.layer_id in {15, 16} and (pr.net or "").strip().upper() not in gnd_upper
+        if 15 <= pr.layer_id <= 46 and (pr.net or "").strip().upper() not in gnd_upper
     ]
     skipped_inner_power_neck = 0
 
@@ -1406,13 +1421,36 @@ def render_signoff_layers_svg(pcb: ParsedPcb, signoff_report: dict[str, Any]) ->
     vx1, vy1 = bx1 - margin, by1 - margin
     vw, vh = bw + 2 * margin, bh + 2 * margin
 
+    copper_active = active_copper_layers(pcb)
+    inner_active = [lid for lid in copper_active if 15 <= lid <= 46]
+    is_6plus_svg = len(inner_active) >= 4
+    layer_count_lbl = f"{len(copper_active)}-Layer" if len(copper_active) >= 6 else "4-Layer"
+
+    if is_6plus_svg:
+        panel_specs = [
+            (1, "L1 — Top Signal & Silkscreen", "#EF4444"),
+            (15, "L2 — Inner1 Reference (GND)", "#10B981"),
+            (16, "L3 — Inner2 Signal / Plane", "#F59E0B"),
+            (17, "L4 — Inner3 Power / Signal", "#A855F7"),
+            (18, "L5 — Inner4 Reference (GND)", "#14B8A6"),
+            (2, f"L{len(copper_active)} — Bottom Signal & Vias", "#3B82F6"),
+        ]
+    else:
+        panel_specs = [
+            (1, "L1 — Top Signal & Silkscreen", "#EF4444"),
+            (15, "L2 — Inner1 Reference (GND)", "#10B981"),
+            (16, "L3 — Inner2 Power & Routing", "#F59E0B"),
+            (2, "L4 — Bottom Signal & Vias", "#3B82F6"),
+        ]
+
+    num_rows = (len(panel_specs) + 1) // 2
     canvas_w = 1440
     header_h = 74
     panel_w = 700
     panel_h = 440
     gap = 16
     footer_h = 110
-    total_h = header_h + panel_h * 2 + gap * 3 + footer_h
+    total_h = header_h + panel_h * num_rows + gap * (num_rows + 1) + footer_h
 
     sm = signoff_report["summary"]
     passed = bool(signoff_report["passed"])
@@ -1424,7 +1462,7 @@ def render_signoff_layers_svg(pcb: ParsedPcb, signoff_report: dict[str, Any]) ->
         '<rect width="100%" height="100%" fill="#091118"/>',
         f'<rect x="0" y="0" width="{canvas_w}" height="{header_h}" fill="#111C26"/>',
         f'<text x="24" y="30" fill="#F8FAFC" font-family="Segoe UI, sans-serif" font-size="19" font-weight="bold">'
-        f'agent-eda-flow 4-Layer Production Sign-Off Sheet — {html.escape(pcb.title)}</text>',
+        f'agent-eda-flow {layer_count_lbl} Production Sign-Off Sheet — {html.escape(pcb.title)}</text>',
         f'<text x="24" y="54" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
         f'RF Stubs: {sm["rf_open_stubs"]} | 3W Crosstalk: {sm["crosstalk_3w_pairs"]} | Paid Vias: {sm["paid_microvias"]} | '
         f'Mask Dam: {sm["soldermask_dam_violations"]} | Silk Issues: {sm["silk_total_issues"]} | 0-Via Pours: {sm["floating_zero_via_pours"]}</text>',
@@ -1433,10 +1471,14 @@ def render_signoff_layers_svg(pcb: ParsedPcb, signoff_report: dict[str, Any]) ->
     ]
 
     panels = [
-        (1, "L1 — Top Signal & Silkscreen", "#EF4444", 16, header_h + gap),
-        (15, "L2 — Inner1 Reference (GND)", "#10B981", 16 + panel_w + gap, header_h + gap),
-        (16, "L3 — Inner2 Power & Routing", "#F59E0B", 16, header_h + gap * 2 + panel_h),
-        (2, "L4 — Bottom Signal & Vias", "#3B82F6", 16 + panel_w + gap, header_h + gap * 2 + panel_h),
+        (
+            lid,
+            title,
+            accent,
+            16 + (idx % 2) * (panel_w + gap),
+            header_h + gap + (idx // 2) * (panel_h + gap),
+        )
+        for idx, (lid, title, accent) in enumerate(panel_specs)
     ]
 
     scale = min((panel_w - 40) / vw, (panel_h - 56) / vh)
@@ -1507,7 +1549,7 @@ def render_signoff_layers_svg(pcb: ParsedPcb, signoff_report: dict[str, Any]) ->
                     )
 
     # Footer summary
-    fy = header_h + panel_h * 2 + gap * 3
+    fy = header_h + panel_h * num_rows + gap * (num_rows + 1)
     svg.append(f'<rect x="16" y="{fy}" width="{canvas_w - 32}" height="{footer_h - 14}" rx="8" fill="#0F1A24" stroke="#1E293B"/>')
     findings = signoff_report.get("findings") or []
     if not findings:

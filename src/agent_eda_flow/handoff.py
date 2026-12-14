@@ -20,8 +20,8 @@ from typing import Any
 
 from .physics_solver import GND_NETS, parse_eng_value
 
-STM32_PIN_RE = re.compile(r"^P([A-I])(\d{1,2})\b", re.IGNORECASE)
-ESP_PIN_RE = re.compile(r"^(?:GPIO|IO)(\d{1,2})\b", re.IGNORECASE)
+STM32_PIN_RE = re.compile(r"^P([A-I])(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
+ESP_PIN_RE = re.compile(r"^(?:GPIO|IO)(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
 RESERVED_FUNC_RE = re.compile(
     r"^(NRST|RESET|CHIP_PU|EN|BOOT\d*|SWDIO|SWCLK|JTMS|JTCK|OSC_IN|OSC_OUT|HSE_IN|HSE_OUT|USB_D[PMN]|VCAP\d*)$",
     re.IGNORECASE,
@@ -31,13 +31,125 @@ MCU_KEYWORDS = ("STM32", "ESP32", "GD32", "CH32V", "MSPM0", "NRF52", "RP2040")
 
 MCU_MEMORY_DEFAULTS: dict[str, tuple[int, int, int]] = {
     "STM32F407ZE": (512, 128, 168),
+    "STM32F407ZG": (1024, 128, 168),
     "STM32F407VE": (512, 128, 168),
     "STM32F407VG": (1024, 128, 168),
     "STM32F103C8": (64, 20, 72),
+    "STM32F103CB": (128, 20, 72),
     "STM32F103RC": (256, 48, 72),
     "STM32G431CB": (128, 32, 170),
+    "STM32H743ZI": (2048, 1024, 480),
     "STM32H743VI": (2048, 1024, 480),
+    "STM32H743II": (2048, 1024, 480),
+    "STM32H743BI": (2048, 1024, 480),
+    "STM32H743XI": (2048, 1024, 480),
+    "STM32H743ZG": (1024, 1024, 480),
+    "STM32H743VG": (1024, 1024, 480),
+    "STM32H743IG": (1024, 1024, 480),
+    "STM32H743BG": (1024, 1024, 480),
+    "STM32H743AG": (1024, 1024, 480),
+    "STM32H750VB": (128, 1024, 480),
+    "STM32H750ZB": (128, 1024, 480),
+    "STM32H750IB": (128, 1024, 480),
+    "STM32H750XB": (128, 1024, 480),
+    "STM32H723ZG": (1024, 564, 550),
+    "STM32H723VG": (1024, 564, 550),
+    "STM32H723ZE": (512, 564, 550),
+    "STM32H723VE": (512, 564, 550),
+    "ESP32-S3": (8192, 512, 240),
+    "ESP32-P4": (16384, 768, 400),
+    "ESP32-C6": (4096, 512, 160),
 }
+
+_STM32_FLASH_DENSITY_KB: dict[str, int] = {
+    "4": 16,
+    "6": 32,
+    "8": 64,
+    "B": 128,
+    "C": 256,
+    "D": 384,
+    "E": 512,
+    "F": 768,
+    "G": 1024,
+    "H": 1536,
+    "I": 2048,
+}
+
+# Datasheet SRAM partition tables (KB) for complex multi-bus MCUs (e.g. ST DS12110 §2.2 for STM32H743/H750)
+_STM32H743_H750_SRAM_PARTITIONS_KB: dict[str, int] = {
+    "itcm": 64,
+    "dtcm": 128,
+    "axi_sram": 512,
+    "sram1": 128,
+    "sram2": 128,
+    "sram3": 32,
+    "sram4": 64,
+    "backup_sram": 4,
+}
+
+
+def _resolve_mcu_hardware_profile(mcu_mpn: str) -> dict[str, Any]:
+    """Resolve Flash/RAM/clock limits from exact prefix table + STM32 density-code datasheet fallback."""
+    up = (mcu_mpn or "").strip().upper()
+    flash_kb, ram_kb, sysclk_mhz = (512, 128, 168)
+    matched = False
+    for prefix, vals in sorted(MCU_MEMORY_DEFAULTS.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if up.startswith(prefix):
+            flash_kb, ram_kb, sysclk_mhz = vals
+            matched = True
+            break
+
+    if not matched:
+        m_h7 = re.match(r"^STM32H7(4[23]|5[03]|2[35]|3[035])[A-Z]([468BCDEFGHI])", up)
+        if m_h7:
+            sub, dens = m_h7.group(1), m_h7.group(2)
+            flash_kb = _STM32_FLASH_DENSITY_KB.get(dens, 1024)
+            if sub in {"23", "25", "30", "33", "35"}:
+                ram_kb, sysclk_mhz = (564, 550)
+            else:
+                ram_kb, sysclk_mhz = (1024, 480)
+        else:
+            m_f4 = re.match(r"^STM32F4(0[57]|1[57]|2[79]|3[79])[A-Z]([468BCDEFGHI])", up)
+            if m_f4:
+                flash_kb = _STM32_FLASH_DENSITY_KB.get(m_f4.group(2), 512)
+                ram_kb = 256 if m_f4.group(1) in {"27", "29", "37", "39"} else 128
+                sysclk_mhz = 180 if m_f4.group(1) in {"27", "29", "37", "39"} else 168
+            else:
+                m_f1 = re.match(r"^STM32F10[123][A-Z]([468BCDEFGHI])", up)
+                if m_f1:
+                    flash_kb = _STM32_FLASH_DENSITY_KB.get(m_f1.group(1), 64)
+                    ram_kb, sysclk_mhz = (48 if flash_kb >= 256 else 20, 72)
+
+    # STM32H7 clock tree (DS12110 Table 122): SYSCLK up to 480/550 MHz, AHB/HCLK = SYSCLK/2 (max 240/275 MHz),
+    # APB1/APB2/APB3/APB4 = HCLK/2 (max 120/137.5 MHz — APB2 MUST NOT exceed 120 MHz on H743/H750!).
+    if up.startswith("STM32H7"):
+        ahb_mhz = min(275 if sysclk_mhz >= 520 else 240, sysclk_mhz // 2)
+        apb_mhz = ahb_mhz // 2
+        clock_cfg: dict[str, int] = {
+            "target_sysclk_mhz": sysclk_mhz,
+            "ahb_mhz": ahb_mhz,
+            "apb1_mhz": apb_mhz,
+            "apb2_mhz": apb_mhz,
+            "apb3_mhz": apb_mhz,
+            "apb4_mhz": apb_mhz,
+        }
+    else:
+        clock_cfg = {
+            "target_sysclk_mhz": sysclk_mhz,
+            "apb1_mhz": sysclk_mhz // 4 if sysclk_mhz >= 120 else sysclk_mhz // 2,
+            "apb2_mhz": sysclk_mhz // 2 if sysclk_mhz >= 120 else sysclk_mhz,
+        }
+
+    sram_partitions: dict[str, int] | None = None
+    if re.match(r"^STM32H7(?:4[23]|5[03])", up):
+        sram_partitions = dict(_STM32H743_H750_SRAM_PARTITIONS_KB)
+
+    return {
+        "flash_kb": flash_kb,
+        "ram_kb": ram_kb,
+        "clock": clock_cfg,
+        "sram_partitions_kb": sram_partitions,
+    }
 
 
 def _detect_all_mcus(comps: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -71,7 +183,7 @@ def _infer_signal_role(net_name: str) -> str:
         return "RCC_OSC_IN"
     if "HSE_OUT" in up or "OSC_OUT" in up:
         return "RCC_OSC_OUT"
-    for bus in ("UART", "USART", "SPI", "I2C", "CAN", "ETH", "USB", "ADC"):
+    for bus in ("UART", "USART", "SPI", "QSPI", "QUADSPI", "I2C", "CAN", "ETH", "USB", "ADC", "FMC", "SDRAM", "SAI", "I2S", "SDMMC", "SDIO", "TIM"):
         if bus in up:
             return net_name
     if any(k in up for k in ("INPUT", "IRQ", "KEY", "SW", "FAULT", "RX")):
@@ -95,7 +207,7 @@ def _detect_hse_mhz(comps: dict[str, Any]) -> int:
             continue
         pins = comp.get("pinInfoMap") or {}
         nets = " ".join(str(v.get("net") or "") for v in pins.values()).upper()
-        if "HSE" in nets or "MCU_OSC" in nets:
+        if any(k in nets for k in ("HSE", "MCU_OSC", "OSC_IN", "OSC_OUT", "RCC_OSC")):
             txt = f"{pr.get('Value', '')} {pr.get('Manufacturer Part', '')}".upper()
             m = re.search(r"(\d+)\s*M", txt)
             if m:
@@ -128,11 +240,10 @@ def generate_handoff_bundle(
     mcu_mpn = str((mcu_comp.get("props") or {}).get("Manufacturer Part") or "STM32F407ZET6").strip()
     hse_mhz = _detect_hse_mhz(comps)
 
-    flash_kb, ram_kb, sysclk_mhz = (512, 128, 168)
-    for prefix, vals in MCU_MEMORY_DEFAULTS.items():
-        if mcu_mpn.upper().startswith(prefix):
-            flash_kb, ram_kb, sysclk_mhz = vals
-            break
+    mcu_profile = _resolve_mcu_hardware_profile(mcu_mpn)
+    flash_kb = int(mcu_profile["flash_kb"])
+    ram_kb = int(mcu_profile["ram_kb"])
+    clock_fields: dict[str, int] = dict(mcu_profile["clock"])
 
     pins_spec: list[dict[str, str]] = []
     c_macros: list[tuple[str, str, str, str, str]] = []
@@ -144,7 +255,11 @@ def generate_handoff_bundle(
     ):
         pname = str(pinfo.get("name") or "").strip()
         net = str(pinfo.get("net") or "").strip()
-        if not net or net.startswith("$") or net.upper() in ("GND", "VDD3V3", "VCC3V3", "VDDA_3V3", "VBAT", "VSSA"):
+        if (
+            not net
+            or net.startswith("$")
+            or net.upper() in ("NC", "N/C", "NO_CONNECT", "GND", "VDD3V3", "VCC3V3", "VDDA_3V3", "VBAT", "VSSA")
+        ):
             continue
 
         parsed = _parse_pin_code(pname)
@@ -157,10 +272,33 @@ def generate_handoff_bundle(
         pins_spec.append({"pin": pin_code, "signal": role, "label": label, "net": net})
         c_macros.append((label, port_letter, bit_num, pin_code, net))
 
-        for periph_pat in (r"(U?SART\d+)", r"(SPI\d+)", r"(I2C\d+)", r"(CAN\d+)", r"(ETH)", r"(ADC\d*)"):
+        for periph_pat in (
+            r"(U?SART\d+)",
+            r"(QUADSPI|QSPI)",
+            r"(SPI\d+)",
+            r"(I2C\d+)",
+            r"(FDCAN\d+|CAN\d+)",
+            r"(ETH)",
+            r"(ADC\d*)",
+            r"(FMC)",
+            r"(SAI\d+)",
+            r"(SDMMC\d+)",
+            r"(I2S\d+)",
+            r"(USB(?:_OTG_[FH]S)?)",
+        ):
             mp = re.search(periph_pat, net.upper())
             if mp:
                 peripherals_seen.add(mp.group(1))
+
+    mem_budget: dict[str, Any] = {
+        "flash_kb": flash_kb,
+        "ram_kb": ram_kb,
+        "max_flash_pct": 85.0,
+        "max_ram_pct": 85.0,
+        "max_func_stack_bytes": 512,
+    }
+    if mcu_profile.get("sram_partitions_kb"):
+        mem_budget["sram_partitions_kb"] = mcu_profile["sram_partitions_kb"]
 
     hardware_spec = {
         "project": project_name,
@@ -168,17 +306,9 @@ def generate_handoff_bundle(
         "mcu_designator": actual_mcu_des,
         "clock": {
             "hse_mhz": hse_mhz,
-            "target_sysclk_mhz": sysclk_mhz,
-            "apb1_mhz": sysclk_mhz // 4 if sysclk_mhz >= 120 else sysclk_mhz // 2,
-            "apb2_mhz": sysclk_mhz // 2 if sysclk_mhz >= 120 else sysclk_mhz,
+            **clock_fields,
         },
-        "memory_budget": {
-            "flash_kb": flash_kb,
-            "ram_kb": ram_kb,
-            "max_flash_pct": 85.0,
-            "max_ram_pct": 85.0,
-            "max_func_stack_bytes": 512,
-        },
+        "memory_budget": mem_budget,
         "debug": {
             "interface": "SWD",
             "probe": "J-Link",
@@ -227,9 +357,19 @@ def generate_handoff_bundle(
             if n:
                 all_nets.add(n)
 
+    needs_6layer = (
+        any(n.upper().startswith(("FMC_", "SDRAM_")) for n in all_nets)
+        or len(pins_spec) >= 70
+    )
+    recommended_stackup = (
+        "JLC06161H-3313 (6-Layer: L1_SIG / L2_SOLID_GND / L3_SIG / L4_PWR / L5_SOLID_GND / L6_SIG)"
+        if needs_6layer
+        else "JLC04161H-7628 (4-Layer: L1_SIG / L2_SOLID_GND / L3_PWR / L4_SIG)"
+    )
+
     pcb_constraints = {
         "project": project_name,
-        "recommended_stackup": "JLC04161H-7628 (4-Layer: L1_SIG / L2_SOLID_GND / L3_PWR / L4_SIG)",
+        "recommended_stackup": recommended_stackup,
         "power_rails": sorted(n for n in all_nets if any(k in n.upper() for k in ("24V", "VCC", "VDD", "VBUS"))),
         "rf_50ohm_cpwg_nets": sorted(n for n in all_nets if n.upper().startswith(("ANT_", "NFC_TX"))),
         "dnp_collinear_zero_stub_parts": sorted(dnp_parts),
@@ -240,6 +380,8 @@ def generate_handoff_bundle(
                 ("ETH_RXP", "ETH_RXN"),
                 ("4G_DP", "4G_DN"),
                 ("USB_DP", "USB_DM"),
+                ("USB_OTG_FS_DP", "USB_OTG_FS_DM"),
+                ("USB_HS_DP", "USB_HS_DM"),
             ]
             if p in all_nets and n in all_nets
         ],
@@ -517,7 +659,7 @@ def verify_firmware_pin_contract(
                 if RESERVED_FUNC_RE.match(pname) or RESERVED_FUNC_RE.match(net):
                     if pcode:
                         reserved_pin_codes[pcode] = net or pname
-                if not parsed or not net or net.upper() in GND_NETS:
+                if not parsed or not net or net.upper() in GND_NETS or net.upper() in {"NC", "N/C", "NO_CONNECT"}:
                     continue
                 lbl = _sanitize_c_ident(net)
                 sch_label_to_pin[lbl] = (pcode, net)
@@ -533,7 +675,12 @@ def verify_firmware_pin_contract(
                 loc = f"{d['file']}:{d['line']}"
                 pin_owners.setdefault(fpin, []).append((lbl, d["file"], d["line"]))
 
-                if fpin in reserved_pin_codes and lbl not in {"SWDIO", "SWCLK", "NRST", "RESET"}:
+                res_lbl = _sanitize_c_ident(reserved_pin_codes[fpin]) if fpin in reserved_pin_codes else ""
+                if (
+                    fpin in reserved_pin_codes
+                    and lbl != res_lbl
+                    and lbl not in {"SWDIO", "SWCLK", "NRST", "RESET", "OSC_IN", "OSC_OUT", "HSE_IN", "HSE_OUT"}
+                ):
                     add(
                         "FIRMWARE_PIN_ON_RESERVED",
                         "error",

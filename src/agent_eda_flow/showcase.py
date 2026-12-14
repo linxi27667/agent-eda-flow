@@ -23,6 +23,7 @@ from typing import Any
 from . import __version__
 from .eprj3_parser import (
     ParsedPcb,
+    active_copper_layers,
     extract_enet_from_project,
     load_project_docs,
     parse_pcb_from_docs,
@@ -562,7 +563,7 @@ def generate_showcase_site(
     bx1, by1, bx2, by2 = pcb.board_bbox
     bw_mm = (bx2 - bx1) * 0.0254
     bh_mm = (by2 - by1) * 0.0254
-    layer_count = 4 if (15 in pcb.layers or 16 in pcb.layers or any(t.layer_id in (15, 16) for t in pcb.tracks) or any(p.layer_id in (15, 16) for p in pcb.pours)) else 2
+    layer_count = len(active_copper_layers(pcb))
     comp_count = len(pcb.components)
     net_count = len([n for n in pcb.nets if n])
     track_count = len(pcb.tracks)

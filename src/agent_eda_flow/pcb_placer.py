@@ -1365,8 +1365,9 @@ def synthesize_emc_keepouts_and_slots(
     """
     regions: list[RegionSpec] = []
     slots: list[CutoutSlotSpec] = []
-    copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2, 15, 16}) or [1, 2]
-    has_4layer = 15 in copper_layers and 16 in copper_layers
+    copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) or [1, 2]
+    inner_copper_layers = [lid for lid in copper_layers if 15 <= lid <= 46]
+    has_4layer = len(inner_copper_layers) >= 2
     xtal_clusters = {cl["xtal"]: cl for cl in discover_crystal_clusters(pcb)}
 
     def _comp_world_bbox(d_ref: str) -> tuple[float, float, float, float]:
@@ -1529,7 +1530,7 @@ def synthesize_emc_keepouts_and_slots(
                 y_split = max(prim_ys) + 35.0
                 rj_poly = _rect_poly(cx - w / 2 - 5.0, y_split, cx + w / 2 + 5.0, cy + h / 2)
                 for clid in copper_layers:
-                    p_types = ["TRACK", "COPPER", "PLANE"] if clid in {15, 16} else ["COPPER", "PLANE"]
+                    p_types = ["TRACK", "COPPER", "PLANE"] if 15 <= clid <= 46 else ["COPPER", "PLANE"]
                     regions.append(RegionSpec(layer_id=clid, polygon=rj_poly, prohibit_types=p_types, name=f"ETH_RJ45_ISO_L{clid}_{des}"))
 
         # (4) Collect 220VAC Relay primary vs secondary pad X separation for barrier & milled slot!
@@ -1565,7 +1566,7 @@ def synthesize_emc_keepouts_and_slots(
             halo_hv = 55.0
             poly_hv = _rect_poly(cx - w / 2 - halo_hv, cy - h / 2 - halo_hv, cx + w / 2 + halo_hv, cy + h / 2 + halo_hv)
             for clid in copper_layers:
-                p_types = ["TRACK", "COPPER", "PLANE"] if clid in {15, 16} else ["COPPER", "PLANE"]
+                p_types = ["TRACK", "COPPER", "PLANE"] if 15 <= clid <= 46 else ["COPPER", "PLANE"]
                 regions.append(RegionSpec(layer_id=clid, polygon=poly_hv, prohibit_types=p_types, name=f"KEEP_HV_ALL_{des}_L{clid}"))
 
         # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` / `M3*` / `HOLE*` zero-pad holes):
@@ -1581,7 +1582,7 @@ def synthesize_emc_keepouts_and_slots(
                 regions.append(RegionSpec(layer_id=olid, polygon=m3_outer_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_BODY_KEEPOUT_L{olid}_{des}"))
             if has_4layer:
                 m3_inner_poly = _rect_poly(cx - 115.0, cy - 115.0, cx + 115.0, cy + 115.0)
-                for ilid in (15, 16):
+                for ilid in inner_copper_layers:
                     regions.append(RegionSpec(layer_id=ilid, polygon=m3_inner_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_ANTIBURR_L{ilid}_{des}"))
 
     # Synthesize unified 220VAC Primary<->Secondary 4-Layer No-Wires Barrier + Segmented 1.60mm (63 mil) Milled Slots!

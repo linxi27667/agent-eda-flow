@@ -62,7 +62,7 @@ STM32F103_LQFP48_GPIOS: set[str] = (
     | {"PC13", "PC14", "PC15", "PD0", "PD1"}
 )
 
-# Legal GPIO ports/pins on LQFP-100 STM32F407VE / STM32H750VB
+# Legal GPIO ports/pins on LQFP-100 STM32F407VE / STM32H750VB / STM32H743VI
 STM32_LQFP100_GPIOS: set[str] = (
     {f"PA{i}" for i in range(16)}
     | {f"PB{i}" for i in range(16)}
@@ -70,6 +70,13 @@ STM32_LQFP100_GPIOS: set[str] = (
     | {f"PD{i}" for i in range(16)}
     | {f"PE{i}" for i in range(16)}
     | {"PH0", "PH1"}
+)
+
+# Legal GPIO ports/pins on LQFP-144 STM32F407ZE / STM32H743ZI (114 GPIOs per ST STM32H743ZITx.xml)
+STM32_LQFP144_GPIOS: set[str] = (
+    STM32_LQFP100_GPIOS
+    | {f"PF{i}" for i in range(16)}
+    | {f"PG{i}" for i in range(16)}
 )
 
 STM32_ADC_LEGAL_GPIOS: set[str] = {
@@ -98,6 +105,40 @@ STM32H7_QSPI_TABLE: dict[str, set[str]] = {
     "IO1": {"PD12", "PC10", "PF9"},
     "IO2": {"PE2", "PF7"},
     "IO3": {"PD13", "PA1", "PF6"},
+}
+
+# Verified against ST official STM32H743ZITx.xml (SHA prefix 7e1473ff)
+STM32H7_SAI1_TABLE: dict[str, set[str]] = {
+    "MCLK_A": {"PE2", "PG7"},
+    "FS_A": {"PE4"},
+    "SCK_A": {"PE5"},
+    "SD_A": {"PE6", "PC1", "PB2", "PD6"},
+    "SD_B": {"PE3", "PF6"},
+    "MCLK_B": {"PF7"},
+    "SCK_B": {"PF8"},
+    "FS_B": {"PF9"},
+}
+
+STM32H7_SDMMC1_TABLE: dict[str, set[str]] = {
+    "CK": {"PC12"},
+    "CMD": {"PD2"},
+    "D0": {"PC8"},
+    "D1": {"PC9"},
+    "D2": {"PC10"},
+    "D3": {"PC11"},
+}
+
+STM32H7_FMC_SDRAM_TABLE: dict[str, set[str]] = {
+    "SDCLK": {"PG8"},
+    "SDNRAS": {"PF11"},
+    "SDNCAS": {"PG15"},
+    "SDNWE": {"PC0", "PA7"},
+    "SDNE0": {"PC4", "PC2"},
+    "SDCKE0": {"PC5", "PC3"},
+    "BA0": {"PG4"},
+    "BA1": {"PG5"},
+    "NBL0": {"PE0"},
+    "NBL1": {"PE1"},
 }
 
 STM32_UART_TX_PINS = {"PA0", "PA2", "PA9", "PB6", "PB10", "PC6", "PC10", "PC12", "PD5", "PD8", "PE1", "PE8", "PF7", "PG14"}
@@ -165,17 +206,24 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
             "vcap_pins": {"49", "73"} if is_100 else {"71", "106"},
         }
     if "STM32H750" in u or "STM32H743" in u:
-        is_100 = "100" in fp or "VB" in u or "VI" in u
+        is_100 = "100" in fp or "VB" in u or "VI" in u or "VG" in u
+        is_176 = "176" in fp or "II" in u or "IG" in u or "IB" in u
+        is_144 = (not is_100) and (not is_176)
+        is_h743 = "STM32H743" in u
         return {
-            "family": "STM32H750",
-            "max_pins": 100 if is_100 else 144,
-            "legal_gpios": STM32_LQFP100_GPIOS if is_100 else None,
+            "family": "STM32H743" if is_h743 else "STM32H750",
+            "max_pins": 100 if is_100 else (176 if is_176 else 144),
+            "legal_gpios": STM32_LQFP100_GPIOS if is_100 else (STM32_LQFP144_GPIOS if is_144 else None),
             "has_eth": True,
             "has_qspi": True,
+            "has_sai": True,
+            "has_sdmmc": True,
+            "has_fmc": True,
             "has_usb": True,
             "usb_dm": {"PA11", "PB14"},
             "usb_dp": {"PA12", "PB15"},
-            "vcap_pins": {"48", "73"} if is_100 else {"70", "105"},
+            # Verified against ST official STM32H743VITx/H750VBTx.xml (48/73) and STM32H743ZITx.xml (71/106)
+            "vcap_pins": {"48", "73"} if is_100 else ({"71", "106"} if is_144 else set()),
         }
     if "ESP32-S3" in u:
         has_octal_psram = "R8" in u or "R16" in u
@@ -260,8 +308,8 @@ def _infer_required_af_role(net_name: str) -> tuple[str | None, str | None]:
         if u.endswith("NRST") or u.endswith("RST") or "INT" in u:
             return ("GPIO", None)
 
-    # Quad-SPI
-    if "QSPI_" in u:
+    # Quad-SPI (accept both QSPI_* and QUADSPI_*)
+    if "QSPI_" in u or "QUADSPI_" in u:
         if "CLK" in u or "SCK" in u:
             return ("QSPI", "CLK")
         if "NCS" in u or "CS" in u:
@@ -270,10 +318,36 @@ def _infer_required_af_role(net_name: str) -> tuple[str | None, str | None]:
             if io_i in u:
                 return ("QSPI", io_i)
 
+    # STM32H7 SAI1 (Audio TDM / I2S Master Clock & Serial Data)
+    if "SAI1_" in u:
+        for role_k in ("MCLK_A", "MCLK_B", "FS_A", "FS_B", "SCK_A", "SCK_B", "SD_A", "SD_B"):
+            if role_k in u:
+                return ("SAI1", role_k)
+        if "MCLK" in u:
+            return ("SAI1", "MCLK_A")
+        if "_FS" in u or u.endswith("FS"):
+            return ("SAI1", "FS_A")
+        if "SCK" in u or "BCLK" in u:
+            return ("SAI1", "SCK_A")
+        if "_SD" in u:
+            return ("SAI1", "SD_A")
+
+    # STM32H7 SDMMC1 (4-bit SDIO / microSD)
+    if "SDMMC1_" in u:
+        for role_k in ("CMD", "CK", "D0", "D1", "D2", "D3"):
+            if re.search(rf"(^|_){role_k}($|_)", u):
+                return ("SDMMC1", role_k)
+
+    # STM32H7 FMC SDRAM control pins
+    if "FMC_" in u:
+        for role_k in ("SDCLK", "SDNRAS", "SDNCAS", "SDNWE", "SDNE0", "SDCKE0", "BA0", "BA1", "NBL0", "NBL1"):
+            if re.search(rf"(^|_){role_k}($|_)", u):
+                return ("FMC_SDRAM", role_k)
+
     # Native USB D+/D-
-    if re.search(r"(^|_)USB_(DM|DN|D-)($|_)", u):
+    if re.search(r"(^|_)USB_(?:OTG_[FH]S_)?(DM|DN|D-)($|_)", u):
         return ("USB", "USB_DM")
-    if re.search(r"(^|_)USB_(DP|D\+)($|_)", u):
+    if re.search(r"(^|_)USB_(?:OTG_[FH]S_)?(DP|D\+)($|_)", u):
         return ("USB", "USB_DP")
 
     # CAN / FDCAN
@@ -440,15 +514,61 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                     )
 
         # Build helper to list physical pin candidates `(GPIO (pin N))` on THIS chip
-        def _candidates_for(gpio_set: set[str], pin_map: dict[str, str] = official_pin_by_num) -> list[str]:
+        def _candidates_for(
+            gpio_set: set[str],
+            pin_map: dict[str, str] = official_pin_by_num,
+            occupied: set[str] | None = None,
+            legal_pkg: set[str] | None = prof["legal_gpios"],
+        ) -> list[str]:
+            allowed = (gpio_set & legal_pkg) if legal_pkg is not None else set(gpio_set)
+            if occupied:
+                free_allowed = allowed - occupied
+                if free_allowed:
+                    allowed = free_allowed
             if not pin_map:
-                return sorted(gpio_set)
+                return sorted(allowed)
             out_c: list[str] = []
             for p_num, p_nm in pin_map.items():
                 gtok = _extract_gpio_token(p_nm)
-                if gtok in gpio_set:
+                if gtok in allowed:
                     out_c.append(f"{gtok} (pin {p_num})")
-            return sorted(out_c) or sorted(gpio_set)
+            return sorted(out_c) or sorted(allowed)
+
+        def _legal_set_for_role(
+            cat_v: str | None,
+            role_v: str | None,
+            _prof: dict[str, Any] = prof,
+        ) -> set[str] | None:
+            if cat_v == "USB":
+                return _prof["usb_dm"] if role_v == "USB_DM" else _prof["usb_dp"]
+            if cat_v == "ETH_RMII" and role_v in STM32_ETH_RMII_TABLE:
+                return STM32_ETH_RMII_TABLE[role_v]
+            if cat_v == "QSPI" and role_v in STM32H7_QSPI_TABLE:
+                return STM32H7_QSPI_TABLE[role_v]
+            if cat_v == "SAI1" and role_v in STM32H7_SAI1_TABLE:
+                return STM32H7_SAI1_TABLE[role_v]
+            if cat_v == "SDMMC1" and role_v in STM32H7_SDMMC1_TABLE:
+                return STM32H7_SDMMC1_TABLE[role_v]
+            if cat_v == "FMC_SDRAM" and role_v in STM32H7_FMC_SDRAM_TABLE:
+                return STM32H7_FMC_SDRAM_TABLE[role_v]
+            if cat_v == "AF" and role_v in STM32_AF_ROLE_TABLE:
+                return STM32_AF_ROLE_TABLE[role_v]
+            return None
+
+        # Pre-index occupied GPIO pins and nets on this MCU so conflict suggestions only offer free legal pins
+        mcu_gpio_to_info: dict[str, tuple[str, str, str | None, str | None]] = {}
+        mcu_connected_nets: set[str] = set()
+        for pno_i, pinfo_i in pmap.items():
+            net_i = str((pinfo_i or {}).get("net") or "").strip()
+            if not net_i or net_i.upper() == "NC":
+                continue
+            mcu_connected_nets.add(net_i)
+            ap_i = official_pin_by_num.get(str(pno_i), str((pinfo_i or {}).get("name") or "").strip())
+            gt_i = _extract_gpio_token(ap_i)
+            if STM_GPIO_RE.match(gt_i) or ESP_IO_RE.match(gt_i):
+                c_i, r_i = _infer_required_af_role(net_i)
+                mcu_gpio_to_info[gt_i] = (str(pno_i), net_i, c_i, r_i)
+        occupied_gpios: set[str] = set(mcu_gpio_to_info.keys())
 
         # Validate every connected pin on this MCU
         f103_usb_used = False
@@ -581,12 +701,63 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                     )
                 elif fam.startswith("STM32") and role in STM32H7_QSPI_TABLE and gpio_tok not in STM32H7_QSPI_TABLE[role]:
                     legal_q = STM32H7_QSPI_TABLE[role]
+                    cands_q = _candidates_for(legal_q, occupied=occupied_gpios)
                     errors.append(
                         {
                             "gate": "G7_ILLEGAL_PINMUX_AF",
                             "item": f"{des}.Pin{pno} ({auth_pname})",
-                            "msg": f"Quad-SPI '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {_candidates_for(legal_q)}",
-                            "legal_candidates": _candidates_for(legal_q),
+                            "msg": f"Quad-SPI '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {cands_q}",
+                            "legal_candidates": cands_q,
+                        }
+                    )
+
+            elif cat == "SAI1" and fam.startswith("STM32") and role in STM32H7_SAI1_TABLE:
+                legal_sai = STM32H7_SAI1_TABLE[role]
+                if gpio_tok not in legal_sai:
+                    cands = _candidates_for(legal_sai, occupied=occupied_gpios)
+                    relocate_hints: list[str] = []
+                    for lpin in sorted(legal_sai):
+                        if lpin in mcu_gpio_to_info:
+                            _opno, onet, ocat, orole = mcu_gpio_to_info[lpin]
+                            olegal = _legal_set_for_role(ocat, orole)
+                            if olegal:
+                                ofree = _candidates_for(olegal, occupied=occupied_gpios)
+                                if ofree:
+                                    relocate_hints.append(f"move '{onet}' off {lpin} -> {ofree}")
+                    extra_msg = f" (conflict resolution: {'; '.join(relocate_hints)})" if relocate_hints else ""
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"SAI1 audio '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {cands}{extra_msg}",
+                            "legal_candidates": cands,
+                            **({"relocate_hints": relocate_hints} if relocate_hints else {}),
+                        }
+                    )
+
+            elif cat == "SDMMC1" and fam.startswith("STM32") and role in STM32H7_SDMMC1_TABLE:
+                legal_sd = STM32H7_SDMMC1_TABLE[role]
+                if gpio_tok not in legal_sd:
+                    cands = _candidates_for(legal_sd, occupied=occupied_gpios)
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"SDMMC1 '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {cands}",
+                            "legal_candidates": cands,
+                        }
+                    )
+
+            elif cat == "FMC_SDRAM" and fam.startswith("STM32") and role in STM32H7_FMC_SDRAM_TABLE:
+                legal_fmc = STM32H7_FMC_SDRAM_TABLE[role]
+                if gpio_tok not in legal_fmc:
+                    cands = _candidates_for(legal_fmc, occupied=occupied_gpios)
+                    errors.append(
+                        {
+                            "gate": "G7_ILLEGAL_PINMUX_AF",
+                            "item": f"{des}.Pin{pno} ({auth_pname})",
+                            "msg": f"FMC SDRAM '{net}' ({role}) is illegal on {des}.Pin{pno} ({auth_pname}); legal pins: {cands}",
+                            "legal_candidates": cands,
                         }
                     )
 
@@ -654,6 +825,111 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                                 "msg": f"Analog net '{net}' uses ESP32-S3 ADC2 ({gpio_tok}), which conflicts with active Wi-Fi; prefer ADC1 (IO1..IO10).",
                             }
                         )
+
+        # Cross-peripheral PinMux collision check on this MCU:
+        # 1) External IC expects a dedicated MCU bus signal (e.g. SAI1_MCLK_A on PCM3168A) that is MISSING from the MCU
+        #    because one of its legal pins (e.g. PE2) was overwritten by another peripheral (e.g. QSPI_IO2).
+        # 2) Same MCU pin net physically shorts two mutually exclusive peripheral ICs (e.g. QSPI Flash + Audio Codec).
+        if fam.startswith("STM32"):
+            ext_net_owners: dict[str, list[tuple[str, str, str]]] = {}
+            for ocid, ocomp in comps.items():
+                if ocid == _cid:
+                    continue
+                oprops = ocomp.get("props") or {}
+                odes = str(oprops.get("Designator") or "").strip()
+                ompn = str(oprops.get("Manufacturer Part") or "").strip()
+                if not odes or _detect_mcu_profile(ompn, str(oprops.get("FootprintName") or "")) is not None:
+                    continue
+                for opno, opinfo in (ocomp.get("pinInfoMap") or {}).items():
+                    onet = str((opinfo or {}).get("net") or "").strip()
+                    if not onet or onet.upper() in POWER_AND_GND_NETS or onet.upper() == "NC":
+                        continue
+                    opname = str((opinfo or {}).get("name") or opno).strip()
+                    ext_net_owners.setdefault(onet, []).append((odes, ompn, opname))
+
+            # (a) Displaced / orphaned peripheral signal whose legal pin is occupied on this MCU by a DIFFERENT role
+            mcu_active_roles = {
+                (rcat, rrole)
+                for _p, _n, rcat, rrole in mcu_gpio_to_info.values()
+                if rcat is not None and rrole is not None
+            }
+            for ext_net, owners in sorted(ext_net_owners.items()):
+                if ext_net in mcu_connected_nets:
+                    continue
+                ecat, erole = _infer_required_af_role(ext_net)
+                if ecat not in {"SAI1", "QSPI", "SDMMC1", "FMC_SDRAM", "ETH_RMII", "USB"}:
+                    continue
+                if (ecat, erole) in mcu_active_roles:
+                    # MCU already drives this exact peripheral role (e.g. via series damping resistor R_ser)
+                    continue
+                elegal = _legal_set_for_role(ecat, erole)
+                if not elegal:
+                    continue
+                pkg_legal = (elegal & prof["legal_gpios"]) if prof["legal_gpios"] is not None else set(elegal)
+                colliding_pins = sorted(
+                    pin
+                    for pin in (pkg_legal & occupied_gpios)
+                    if (mcu_gpio_to_info[pin][2], mcu_gpio_to_info[pin][3]) != (ecat, erole)
+                )
+                if not colliding_pins:
+                    continue
+                free_for_ext = _candidates_for(pkg_legal, occupied=occupied_gpios)
+                reloc_map: dict[str, list[str]] = {}
+                conflict_parts: list[str] = []
+                for cpin in colliding_pins:
+                    _cpno, occ_net, ocat, orole = mcu_gpio_to_info[cpin]
+                    olegal = _legal_set_for_role(ocat, orole)
+                    ofree = _candidates_for(olegal, occupied=occupied_gpios) if olegal else []
+                    if ofree:
+                        reloc_map[occ_net] = ofree
+                    conflict_parts.append(
+                        f"{cpin} occupied by '{occ_net}'" + (f" (free alternatives: {ofree})" if ofree else "")
+                    )
+                owner_lbl = ",".join(sorted({o[0] for o in owners}))
+                reloc_flat = sorted({cand for cands in reloc_map.values() for cand in cands})
+                errors.append(
+                    {
+                        "gate": "G7_PINMUX_SIGNAL_CONFLICT",
+                        "item": f"{des} ({ext_net} <- {owner_lbl})",
+                        "msg": (
+                            f"Dedicated peripheral net '{ext_net}' ({ecat}.{erole} from {owner_lbl}) is disconnected from {des} "
+                            f"while its legal pin(s) conflict: {'; '.join(conflict_parts)}."
+                        ),
+                        "occupied_pins": colliding_pins,
+                        "legal_candidates": free_for_ext,
+                        "relocate_occupying_candidates": reloc_flat,
+                        "relocate_by_net": reloc_map,
+                    }
+                )
+
+            # (b) Same MCU pin net physically shorted across two incompatible dedicated peripheral ICs (e.g. Flash + Audio Codec)
+            _FLASH_IC_RE = re.compile(r"(W25Q|GD25|MX25|S25FL|IS25LP|MT25Q|NOR_?FLASH|QSPI_?FLASH)", re.IGNORECASE)
+            _AUDIO_IC_RE = re.compile(r"(PCM3168|PCM51|PCM18|WM89|ES83|CS42|CS43|AK44|AK45|AK55|TLV320|ADAU|NAU88|MAX98)", re.IGNORECASE)
+            for gtok, (gpno, gnet, gcat, grole) in sorted(mcu_gpio_to_info.items()):
+                owners = ext_net_owners.get(gnet) or []
+                if len(owners) < 2:
+                    continue
+                has_flash_ic = any(_FLASH_IC_RE.search(f"{ompn} {opn}") for _, ompn, opn in owners)
+                has_audio_ic = any(_AUDIO_IC_RE.search(f"{ompn} {opn}") for _, ompn, opn in owners)
+                if has_flash_ic and has_audio_ic:
+                    qspi_alt = _candidates_for(STM32H7_QSPI_TABLE["IO2"], occupied=occupied_gpios) if gtok in STM32H7_QSPI_TABLE["IO2"] else (
+                        _candidates_for(_legal_set_for_role(gcat, grole) or set(), occupied=occupied_gpios)
+                    )
+                    sai_alt = _candidates_for(STM32H7_SAI1_TABLE["MCLK_A"], occupied=occupied_gpios) if gtok in STM32H7_SAI1_TABLE["MCLK_A"] else []
+                    owner_desc = [f"{d}({m}).{p}" for d, m, p in owners]
+                    errors.append(
+                        {
+                            "gate": "G7_PINMUX_BUS_CONFLICT",
+                            "item": f"{des}.Pin{gpno} ({gtok})",
+                            "msg": (
+                                f"MCU pin {des}.Pin{gpno} ({gtok}, net '{gnet}') shorts incompatible QSPI Flash and Audio/SAI ICs together: {owner_desc}. "
+                                f"Split nets and relocate QSPI signal to {qspi_alt or ['PF7']} (or SAI MCLK to {sai_alt or ['PG7']})."
+                            ),
+                            "legal_candidates": qspi_alt or sai_alt,
+                            "qspi_candidates": qspi_alt,
+                            "sai_candidates": sai_alt,
+                        }
+                    )
 
         if f103_usb_used and f103_can_pa11_12:
             errors.append(

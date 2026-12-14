@@ -39,6 +39,7 @@ from .eprj3_parser import (
     _build_footprint_lookup,
     _build_symbol_pins,
     _filter_symbol_pins_for_part,
+    active_copper_layers,
     extract_enet_from_project,
     load_project_docs,
     parse_pcb_from_docs,
@@ -354,6 +355,17 @@ def _load_variant_dnp_set(project_path: Path, variant_name: str | None = None) -
     return dnp
 
 
+def _copper_layer_gerber_filename(lid: int) -> str:
+    if lid == 1:
+        return "Gerber_TopLayer.GTL"
+    if lid == 2:
+        return "Gerber_BottomLayer.GBL"
+    if 15 <= lid <= 46:
+        idx = lid - 14
+        return f"Gerber_InnerLayer{idx}.G{idx}"
+    return f"Gerber_Layer{lid}.GBR"
+
+
 def _classify_gerber_copper_layer(filename: str) -> int | None:
     name = Path(filename).name.lower()
     ext = Path(filename).suffix.lower()
@@ -363,14 +375,26 @@ def _classify_gerber_copper_layer(filename: str) -> int | None:
         return 1
     if ext == ".gbl" or "bottomlayer" in name or "bottom_layer" in name or name.endswith("_bot.gbr"):
         return 2
-    if ext in {".g1", ".gl2", ".gp1"} or "inner1" in name or "innerlayer1" in name:
-        return 15
-    if ext in {".g2", ".gl3", ".gp2"} or "inner2" in name or "innerlayer2" in name:
-        return 16
-    if ext in {".g3", ".gl4"} or "inner3" in name:
-        return 17
-    if ext in {".g4", ".gl5"} or "inner4" in name:
-        return 18
+    m_ext_g = re.fullmatch(r"\.g(\d{1,2})", ext)
+    if m_ext_g:
+        idx = int(m_ext_g.group(1))
+        if 1 <= idx <= 32:
+            return 14 + idx
+    m_ext_gp = re.fullmatch(r"\.gp(\d{1,2})", ext)
+    if m_ext_gp:
+        idx = int(m_ext_gp.group(1))
+        if 1 <= idx <= 32:
+            return 14 + idx
+    m_ext_gl = re.fullmatch(r"\.gl(\d{1,2})", ext)
+    if m_ext_gl:
+        idx = int(m_ext_gl.group(1)) - 1
+        if 1 <= idx <= 32:
+            return 14 + idx
+    m_inner = re.search(r"inner(?:_?layer)?_?(\d{1,2})(?!\d)", name)
+    if m_inner:
+        idx = int(m_inner.group(1))
+        if 1 <= idx <= 32:
+            return 14 + idx
     return None
 
 
@@ -710,9 +734,9 @@ def synthesize_golden_fab_package(pcb: ParsedPcb, enet: dict[str, Any] | None = 
     dnp = dnp_set or set()
     pkg = FabPackage(bom_rows=[], cpl_rows=[])
 
-    active_lids = sorted((set(pcb.layers) & {1, 2, 15, 16}) or {1, 2})
+    active_lids = active_copper_layers(pcb)
     for lid in active_lids:
-        pkg.copper_layers[lid] = GerberLayerData(layer_id=lid, filename=f"Layer_{lid}.gbr")
+        pkg.copper_layers[lid] = GerberLayerData(layer_id=lid, filename=_copper_layer_gerber_filename(lid))
 
     for des, comp in sorted(pcb.components.items()):
         is_mech = bool(IGNORED_MECH_RE.match(des))
@@ -789,7 +813,6 @@ def export_golden_fab_bundle(project_path: Path, out_dir: Path) -> dict[str, Any
 
     out_dir.mkdir(parents=True, exist_ok=True)
     gerber_zip = out_dir / "Gerber_Bundle.zip"
-    layer_ext = {1: "Gerber_TopLayer.GTL", 2: "Gerber_BottomLayer.GBL", 15: "Gerber_InnerLayer1.G1", 16: "Gerber_InnerLayer2.G2"}
 
     with zipfile.ZipFile(gerber_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         bx1, by1, bx2, by2 = [v * MIL_TO_MM for v in pcb.board_bbox]
@@ -843,7 +866,7 @@ def export_golden_fab_bundle(project_path: Path, out_dir: Path) -> dict[str, Any
                 body_cmds.append(f"X{int(round(seg.x1_mm * 10000))}Y{int(round(seg.y1_mm * 10000))}D02*")
                 body_cmds.append(f"X{int(round(seg.x2_mm * 10000))}Y{int(round(seg.y2_mm * 10000))}D01*")
             body_cmds.append("M02*")
-            zf.writestr(layer_ext.get(lid, f"Gerber_Layer{lid}.GBR"), "\n".join([*lines, *body_cmds]))
+            zf.writestr(_copper_layer_gerber_filename(lid), "\n".join([*lines, *body_cmds]))
 
         drl_lines = ["M48", "METRIC,TZ", "T01C0.307", "%", "T01"]
         for d in pkg.drills:
@@ -1003,6 +1026,21 @@ def verify_tapeout_package(
             internal_lvs_used = True
 
     if lvs_fab is not None and lvs_fab.copper_layers:
+        # 2.0 Copper stackup completeness check for external Gerber packages (catches missing G1/G2/G3/G4 inner layers!)
+        if not internal_lvs_used:
+            expected_cu = set(active_copper_layers(pcb))
+            present_cu = set(lvs_fab.copper_layers.keys())
+            for mlid in sorted(expected_cu - present_cu):
+                add(
+                    "FAB_MISSING_COPPER_LAYER",
+                    "error",
+                    _copper_layer_gerber_filename(mlid),
+                    0.0,
+                    0.0,
+                    f"Expected PCB copper layer {mlid} ({_copper_layer_gerber_filename(mlid)}) is missing from Gerber fab package "
+                    f"(expected {sorted(expected_cu)}, found {sorted(present_cu)}).",
+                )
+
         # 2a. Duplicate drill check (within & across Excellon files)
         seen_drills: dict[tuple[int, int], DrillHit] = {}
         dup_drills = 0
