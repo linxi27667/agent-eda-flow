@@ -507,6 +507,20 @@ def build_aquila_multidomain_baseline(work_dir: Path) -> dict[str, Any]:
                 }
             )
 
+    # Explicit 2-pin 2.54 mm probe testpoint footprint (matches C124375 / HDR-TH_2P-P2.54-V-M-1)
+    # so headless CI runners without a local EasyEDA SYS_LIB hydrated cache build identically.
+    tp_fp: dict[str, Any] = {
+        "name": "HDR-TH_2P-P2.54-V-M-1",
+        "designator": "TP",
+        "pads": [
+            [1, -50.0, 0.0, 70.866, 70.866, 43.308],
+            [2, 50.0, 0.0, 70.866, 70.866, 43.308],
+        ],
+        "outline": [-95.43, -45.43, 95.43, 45.43],
+        "silks": [],
+    }
+    tp_pin_defs: dict[str, str] = {"1": "SIG", "2": "GND"}
+
     # All 4 domains live inside the SAME real `.eprj3` schematic + 4-layer PCB!
     parts.extend(
         [
@@ -537,7 +551,7 @@ def build_aquila_multidomain_baseline(work_dir: Path) -> dict[str, Any]:
             {"id": "C20", "lcsc": "C14663", "value": "100nF", "footprint": "C0603", "sheet": 1, "block": "blk_mcu", "pins": {"1": "VDD3V3", "2": "GND"}},
             {"id": "R20", "lcsc": "C17414", "value": "10k", "footprint": "R0603", "sheet": 1, "block": "blk_mcu", "pins": {"1": "SPI1_CLK", "2": "GND"}},
             {"id": "R21", "lcsc": "C17414", "value": "10k", "footprint": "R0603", "sheet": 1, "block": "blk_mcu", "pins": {"1": "USART1_TX", "2": "GND"}},
-            {"id": "TP20", "lcsc": "C124375", "value": "TP_CLK", "footprint": "R0603", "dnp": True, "sheet": 1, "block": "blk_mcu", "pins": {"1": "SPI1_CLK", "2": "GND"}},
+            {"id": "TP20", "lcsc": "C124375", "value": "TP_CLK", "footprint": copy.deepcopy(tp_fp), "pin_defs": dict(tp_pin_defs), "dnp": True, "sheet": 1, "block": "blk_mcu", "pins": {"1": "SPI1_CLK", "2": "GND"}},
             {"id": "R30", "lcsc": "C17414", "value": "10k", "footprint": "R0603", "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_LEFT_IN", "2": "ANA_LEFT_FILT"}},
             {"id": "C30", "lcsc": "C1588", "value": "1nF", "footprint": "C0603", "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_LEFT_FILT", "2": "GND"}},
             {"id": "R31", "lcsc": "C17414", "value": "10k", "footprint": "R0603", "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_RIGHT_IN", "2": "ANA_RIGHT_FILT"}},
@@ -561,8 +575,8 @@ def build_aquila_multidomain_baseline(work_dir: Path) -> dict[str, Any]:
                     "8": "VCC5V_ANA",
                 },
             },
-            {"id": "TP30", "lcsc": "C124375", "value": "TP_L", "footprint": "R0603", "dnp": True, "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_LEFT_OUT", "2": "GND"}},
-            {"id": "TP31", "lcsc": "C124375", "value": "TP_R", "footprint": "R0603", "dnp": True, "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_RIGHT_OUT", "2": "GND"}},
+            {"id": "TP30", "lcsc": "C124375", "value": "TP_L", "footprint": copy.deepcopy(tp_fp), "pin_defs": dict(tp_pin_defs), "dnp": True, "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_LEFT_OUT", "2": "GND"}},
+            {"id": "TP31", "lcsc": "C124375", "value": "TP_R", "footprint": copy.deepcopy(tp_fp), "pin_defs": dict(tp_pin_defs), "dnp": True, "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_RIGHT_OUT", "2": "GND"}},
             {"id": "R32", "lcsc": "C17414", "value": "100k", "footprint": "R0603", "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_LEFT_IN", "2": "GND"}},
             {"id": "R33", "lcsc": "C17414", "value": "100k", "footprint": "R0603", "sheet": 2, "block": "blk_ana", "pins": {"1": "ANA_RIGHT_IN", "2": "GND"}},
             {"id": "R40", "lcsc": "C17414", "value": "10k", "footprint": "R0603", "sheet": 1, "block": "blk_pwr", "pins": {"1": "VDD24V", "2": "VDD24V_IN"}},
