@@ -169,7 +169,7 @@ function cmdPort(opts) {
     title: name,
     designator: null,
     symbolUuid,
-    tags: ['特殊器件', '网络标识'],
+    tags: ['特殊器件', '跨页连接标识'],
     source: E.makeSource(E.uuid32(), project.index.owner_uuid),
     client: project.client,
     ms: project.ms(),

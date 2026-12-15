@@ -338,8 +338,10 @@ function placeSchematicComponent(em, project, pl, lib, design) {
       deviceUuid: entry.deviceUuid,
       ticketBase: em.nextTicket() - 1
     };
+    const portKind = entry.portKind
+      || (entry.name === 'PORT_IN' ? 'IN' : entry.name === 'PORT_OUT' ? 'OUT' : 'BI');
     const block = isPort
-      ? E.portComponentBlock(Object.assign({ net: entry.net }, common))
+      ? E.portComponentBlock(Object.assign({ net: entry.net, portKind }, common))
       : E.powerComponentBlock(Object.assign({ net: entry.net, style: entry.style }, common));
     em.addLines(block.lines);
     em.t = block.nextTicket + 1;

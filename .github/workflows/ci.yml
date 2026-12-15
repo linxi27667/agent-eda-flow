@@ -30,8 +30,8 @@ jobs:
       - name: Install Python dev dependencies
         run: uv sync --extra dev
       - name: Ruff lint
-        run: uv run ruff check src tests
-      - name: Full pytest suite (v0.8.0 17-stackup SI/PI, board-plan layout, 6-gate signoff, 4-source tapeout 24-mutant bench & 33-tool MCP)
+        run: uv run ruff check src tests evals scripts
+      - name: Full pytest suite
         run: uv run pytest -v
 
   handoff-c-compile-and-eprj3-gates:

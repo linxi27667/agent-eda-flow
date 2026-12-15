@@ -263,16 +263,78 @@ function main() {
 
     run([SCRIPTS + '/load-library.js', 'port', '--dir', proj, '--net', 'SIG', '--name', 'PORT_SIG']);
     const port = JSON.parse(fs.readFileSync(j('.tmp', 'library', 'symbol', 'PORT_SIG.json'), 'utf8'));
-    const portSymMeta = port.portSymbolDoc.map(E.parseRecord).find((r) => r.type === 'META');
-    assert(port.kind === 'port' && port.net === 'SIG' && portSymMeta.body.docType === 19
-      && portSymMeta.body.title === 'PORT_SIG',
-      'port entry stages a docType-19 NetPort symbol titled PORT_SIG');
-    assert(port.portSymbolDoc.some((l) => l.includes('"type":"RECT"') && l.includes('"dotX1":5')),
-      'port symbol doc draws the rectangle body');
+    const portSymRecs = port.portSymbolDoc.map(E.parseRecord).filter(Boolean);
+    const portSymMeta = portSymRecs.find((r) => r.type === 'META');
+    assert(port.kind === 'port' && port.net === 'SIG' && portSymMeta
+      && portSymMeta.body.docType === 25 && portSymMeta.body.docType !== 19
+      && portSymMeta.body.title === 'PORT_SIG'
+      && Array.isArray(portSymMeta.body.tags) && portSymMeta.body.tags.includes('跨页连接标识'),
+      'port entry stages a docType-25 Off-Page-Connector symbol titled PORT_SIG (never docType 19)');
+    const portSymGnn = portSymRecs.find((r) => r.type === 'ATTR' && r.body.key === 'Global Net Name');
+    const portSymName = portSymRecs.find((r) => r.type === 'ATTR' && r.body.key === 'Name');
+    assert(portSymGnn && portSymGnn.body.value === 'SIG' && portSymGnn.body.valueVisible === false
+      && portSymName && portSymName.body.value === 'SIG' && portSymName.body.valueVisible === true
+      && portSymName.body.x === 20 && portSymName.body.y === 0,
+      'port symbol carries SIG Global Net Name and visible Name outside the chevron body (x=20)');
+    const portSymPins = portSymRecs.filter((r) => r.type === 'PIN');
+    const portPin = portSymPins[0];
+    const portPinAttrs = Object.fromEntries(
+      portSymRecs.filter((r) => r.type === 'ATTR' && portPin && r.body.parentId === portPin.id)
+        .map((r) => [r.body.key, r.body.value])
+    );
+    const portSymPart = portSymRecs.find((r) => r.type === 'PART');
+    assert(portSymPins.length === 1 && portPin.body.x === 0 && portPin.body.y === 0
+      && portPin.body.length === 3 && portPin.body.rotation === 0 && portPin.body.pinShape === 'NONE'
+      && portPinAttrs['Pin Name'] === '1' && portPinAttrs['Pin Number'] === '1'
+      && portPinAttrs['Pin Type'] === 'BI'
+      && portSymPart && JSON.stringify(portSymPart.body.BBOX) === '[2.5,-4.5,15.5,4.5]',
+      'port symbol defines a single origin BI pin (len 3, rot 0) with Off-Page-Connector BBOX');
+    const portRects = portSymRecs.filter((r) => r.type === 'RECT');
+    const portPolys = portSymRecs.filter((r) => r.type === 'POLY');
+    const polySegKey = (r) => r.body.points.map((p) => `${p.x},${p.y}`).join('->');
+    const expectedBiChevrons = [
+      '15,0->11,-4', '15,0->11,4',
+      '3,0->7,-4', '3,0->7,4',
+      '3,0->8,0', '15,0->10,0'
+    ];
+    assert(portRects.length === 0 && portPolys.length === 6
+      && portPolys.every((r) => r.body.closed === false && r.body.strokeWidth === 1)
+      && expectedBiChevrons.every((seg) => portPolys.some((r) => polySegKey(r) === seg)),
+      'port symbol draws the 6-POLY <-> Off-Page-Connector chevron and forbids boxy RECT NetPort');
     const portDevMeta = port.portDeviceDoc.map(E.parseRecord).find((r) => r.type === 'META');
     assert(portDevMeta.body.attributes.Designator === undefined
-      && portDevMeta.body.attributes['Global Net Name'] === 'SIG',
-      'port device META has no Designator and carries Global Net Name');
+      && portDevMeta.body.attributes['Global Net Name'] === 'SIG'
+      && portDevMeta.body.attributes.Name === 'SIG'
+      && Array.isArray(portDevMeta.body.tags) && portDevMeta.body.tags.includes('跨页连接标识'),
+      'port device META has no Designator, carries SIG Global Net Name/Name, and Off-Page tag');
+    const rPortShadow = run([SCRIPTS + '/load-library.js', 'port', '--dir', proj, '--net', 'IN'], null);
+    assert(rPortShadow.status !== 0 && /shadows a preset/.test(rPortShadow.stderr + rPortShadow.stdout),
+      'port staging rejects names shadowing a preset Off-Page-Connector');
+    const rPortMissingNet = run([SCRIPTS + '/load-library.js', 'port', '--dir', proj], null);
+    assert(rPortMissingNet.status !== 0 && /needs --net/.test(rPortMissingNet.stderr + rPortMissingNet.stdout),
+      'port staging rejects missing --net');
+    const presetPortSpecs = [
+      { file: 'PORT_IN.json', title: 'Off-Page-Connector-In', pinType: 'IN', pinRot: 180, pinLen: 5, polys: 4, xSign: -1 },
+      { file: 'PORT_OUT.json', title: 'Off-Page-Connector-Out', pinType: 'OUT', pinRot: 0, pinLen: 10, polys: 4, xSign: 1 },
+      { file: 'PORT_BI.json', title: 'Off-Page-Connector-BI', pinType: 'BI', pinRot: 0, pinLen: 3, polys: 6, xSign: 1 }
+    ];
+    for (const sp of presetPortSpecs) {
+      const tpl = JSON.parse(fs.readFileSync(path.join(E.LIBRARY_DIR, 'symbol', sp.file), 'utf8'));
+      const recs = tpl.portSymbolDoc.map(E.parseRecord).filter(Boolean);
+      const meta = recs.find((r) => r.type === 'META');
+      const pin = recs.find((r) => r.type === 'PIN');
+      const pinTypeAttr = recs.find((r) => r.type === 'ATTR' && pin && r.body.parentId === pin.id && r.body.key === 'Pin Type');
+      const rects = recs.filter((r) => r.type === 'RECT');
+      const polys = recs.filter((r) => r.type === 'POLY');
+      const allXs = polys.flatMap((r) => r.body.points.map((p) => p.x));
+      assert(meta && meta.body.docType === 25 && meta.body.title === sp.title
+        && pin && pin.body.x === 0 && pin.body.y === 0
+        && pin.body.rotation === sp.pinRot && pin.body.length === sp.pinLen
+        && pinTypeAttr && pinTypeAttr.body.value === sp.pinType
+        && rects.length === 0 && polys.length === sp.polys
+        && allXs.every((x) => (sp.xSign > 0 ? x > 0 : x < 0)),
+        `preset ${sp.file} matches docType-25 ${sp.title} chevron geometry, pin direction and zero RECT`);
+    }
 
     // ---- two-tier listing / show / remove ----
     const rList = run([SCRIPTS + '/load-library.js', 'list', '--dir', proj]);
@@ -364,14 +426,65 @@ function main() {
     const portCompRec = schP.main.records.find((r) => r.type === 'COMPONENT' && r.head.id === portGnn.body.parentId);
     assert(portCompRec && portCompRec.body.attrs.DeviceName === null,
       'port COMPONENT carries DeviceName null like power symbols');
+    const portNameAttr = schP.main.records.find((a) => a.type === 'ATTR'
+      && a.body.key === 'Name' && a.body.parentId === portCompRec.head.id);
+    assert(portCompRec.body.rotation === 180
+      && portNameAttr && portNameAttr.body.value === 'IN' && portNameAttr.body.valueVisible === true
+      && portNameAttr.body.x === 480 && portNameAttr.body.y === -440 && portNameAttr.body.align === 'LEFT_MIDDLE',
+      'placed PORT_IN rotates 180 deg to align its -x chevron onto +x with Name outside body');
     const presetPort = JSON.parse(fs.readFileSync(path.join(E.LIBRARY_DIR, 'symbol', 'PORT_IN.json'), 'utf8'));
     const portSymAttr = schP.main.records.find((r) => r.type === 'ATTR'
       && r.body.key === 'Symbol' && r.body.parentId === portCompRec.head.id);
-    assert(portSymAttr && portSymAttr.body.value === presetPort.symbolUuid,
-      'port Symbol attr resolves to the preset docType-19 NetPort doc');
-    assert(schP.main.records.some((a) => a.type === 'ATTR'
-      && a.body.key === 'Global Net Name' && a.body.value === 'SIG'),
-      'temp port placement writes its net');
+    const embeddedPresetPortSym = schP.docs.find((d) => d.docType === 'SYMBOL' && d.uuid === presetPort.symbolUuid);
+    const embeddedPresetPortMeta = embeddedPresetPortSym
+      && embeddedPresetPortSym.records.find((r) => r.type === 'META');
+    assert(portSymAttr && portSymAttr.body.value === presetPort.symbolUuid
+      && embeddedPresetPortMeta && embeddedPresetPortMeta.body.docType === 25
+      && embeddedPresetPortSym.records.every((r) => r.type !== 'RECT')
+      && embeddedPresetPortSym.records.filter((r) => r.type === 'POLY').length === 4,
+      'port Symbol attr resolves to the embedded preset docType-25 Off-Page-Connector-In doc');
+    const sigPortGnn = schP.main.records.find((a) => a.type === 'ATTR'
+      && a.body.key === 'Global Net Name' && a.body.value === 'SIG');
+    const sigPortComp = sigPortGnn
+      && schP.main.records.find((r) => r.type === 'COMPONENT' && r.head.id === sigPortGnn.body.parentId);
+    const sigPortName = sigPortComp && schP.main.records.find((a) => a.type === 'ATTR'
+      && a.body.key === 'Name' && a.body.parentId === sigPortComp.head.id);
+    const sigPortSymAttr = sigPortComp && schP.main.records.find((a) => a.type === 'ATTR'
+      && a.body.key === 'Symbol' && a.body.parentId === sigPortComp.head.id);
+    const embeddedSigPortSym = sigPortSymAttr
+      && schP.docs.find((d) => d.docType === 'SYMBOL' && d.uuid === sigPortSymAttr.body.value);
+    const embeddedSigPortMeta = embeddedSigPortSym
+      && embeddedSigPortSym.records.find((r) => r.type === 'META');
+    assert(sigPortGnn && sigPortComp && sigPortComp.body.rotation === 0
+      && sigPortName && sigPortName.body.value === 'SIG' && sigPortName.body.x === 580
+      && embeddedSigPortMeta && embeddedSigPortMeta.body.docType === 25
+      && embeddedSigPortSym.records.every((r) => r.type !== 'RECT')
+      && embeddedSigPortSym.records.filter((r) => r.type === 'POLY').length === 6,
+      'temp port placement writes SIG net and embeds docType-25 6-POLY chevron symbol');
+    // Verify Off-Page-Connector arrow orientation and label placement across all 4 stub directions
+    const dirCases = [
+      { kind: 'OUT', dir: { x: 1, y: 0 }, rot: 0, nx: 120, ny: 200, align: 'LEFT_MIDDLE' },
+      { kind: 'OUT', dir: { x: -1, y: 0 }, rot: 180, nx: 80, ny: 200, align: 'RIGHT_MIDDLE' },
+      { kind: 'IN', dir: { x: 1, y: 0 }, rot: 180, nx: 120, ny: 200, align: 'LEFT_MIDDLE' },
+      { kind: 'IN', dir: { x: -1, y: 0 }, rot: 0, nx: 80, ny: 200, align: 'RIGHT_MIDDLE' },
+      { kind: 'BI', dir: { x: 0, y: 1 }, rot: 90, nx: 112, ny: 220, align: 'LEFT_MIDDLE' },
+      { kind: 'IN', dir: { x: 0, y: -1 }, rot: 90, nx: 112, ny: 180, align: 'LEFT_MIDDLE' }
+    ];
+    for (const c of dirCases) {
+      const blk = E.portComponentBlock({
+        compId: 'cmp_dir', x: 100, y: 200, zIndex: 1,
+        symbolUuid: 'sym_dir', deviceUuid: 'dev_dir',
+        net: 'BUS_CLK', dir: c.dir, portKind: c.kind, ticketBase: 10
+      });
+      const recs = blk.lines.map(E.parseRecord);
+      const cmp = recs.find((r) => r.type === 'COMPONENT');
+      const nm = recs.find((r) => r.type === 'ATTR' && r.body.key === 'Name');
+      const gnn = recs.find((r) => r.type === 'ATTR' && r.body.key === 'Global Net Name');
+      assert(cmp.body.rotation === c.rot && nm.body.x === c.nx && nm.body.y === c.ny
+        && nm.body.align === c.align && nm.body.value === 'BUS_CLK' && nm.body.valueVisible === true
+        && gnn.body.value === 'BUS_CLK',
+        `portComponentBlock orientates ${c.kind} along (${c.dir.x},${c.dir.y}) -> rot=${c.rot}, label=(${c.nx},${c.ny}) ${c.align}`);
+    }
 
     // ---- wires ----
     run([SCRIPTS + '/add-wire.js', '--dir', proj, '--sch', 'Schematic1', '--sheet', 'P1',

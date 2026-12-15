@@ -142,10 +142,13 @@ function main() {
     }));
     label = entry.net;
   } else if (entry.kind === 'port') {
+    const portKind = entry.portKind
+      || (entry.name === 'PORT_IN' ? 'IN' : entry.name === 'PORT_OUT' ? 'OUT' : 'BI');
     block = E.portComponentBlock(Object.assign({}, common, {
       symbolUuid: entry.symbolUuid,
       deviceUuid: entry.deviceUuid,
-      net: entry.net
+      net: entry.net,
+      portKind
     }));
     label = entry.net;
   } else {

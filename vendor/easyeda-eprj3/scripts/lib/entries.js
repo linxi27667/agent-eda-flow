@@ -130,7 +130,7 @@ function buildPortEntry(project, net, portKind, name) {
       title: entryName,
       designator: null,
       symbolUuid,
-      tags: ['特殊器件', '网络标识'],
+      tags: ['特殊器件', '跨页连接标识'],
       source: src(),
       client: project.client,
       ms,
