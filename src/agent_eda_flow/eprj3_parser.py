@@ -89,6 +89,11 @@ class PcbVia:
     y: float
     hole_d: float
     via_d: float
+    via_type: str = "NORMAL"
+    start_layer_id: int | None = None
+    end_layer_id: int | None = None
+    unused_inner_layers: tuple[int, ...] = ()
+    unsupported_reason: str | None = None
 
 
 @dataclass
@@ -109,6 +114,8 @@ class PcbPour:
     name: str
     bbox: tuple[float, float, float, float]
     polygon: list[tuple[float, float]] = field(default_factory=list)
+    raw_ring_count: int = 1
+    unsupported_tokens: tuple[str, ...] = ()
 
 
 @dataclass
@@ -141,6 +148,7 @@ class ParsedPcb:
     silk_texts: list[PcbSilkText]
     footprint_vias: list[PcbVia] = field(default_factory=list)
     footprint_holes: list[tuple[float, float, float, float]] = field(default_factory=list)
+    board_outline_unsupported: tuple[str, ...] = ()
 
 
 def is_copper_layer_id(layer_id: int) -> bool:
@@ -158,6 +166,70 @@ def active_copper_layers(pcb: ParsedPcb) -> list[int]:
         if is_copper_layer_id(int(pr.layer_id)):
             cu.add(int(pr.layer_id))
     return sorted(cu) if cu else [1, 2]
+
+
+def inspect_path_geometry(path_obj: Any) -> tuple[int, tuple[str, ...]]:
+    """Inspect an EasyEDA Pro path array for multi-ring contours, curve primitives, or malformed tokens."""
+    if not isinstance(path_obj, list) or not path_obj:
+        return 0, ("EMPTY_OR_MALFORMED_PATH",)
+
+    issues: list[str] = []
+
+    def _inspect_flat(arr: Any) -> None:
+        if not isinstance(arr, list) or not arr:
+            issues.append("EMPTY_SUBPATH")
+            return
+        first = arr[0]
+        if first == "R":
+            if len(arr) < 5 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in arr[1:5]):
+                issues.append("MALFORMED_RECT")
+                return
+            if float(arr[3]) <= 0.0 or float(arr[4]) <= 0.0:
+                issues.append("DEGENERATE_RECT")
+            if len(arr) >= 6 and arr[5] not in (None, 0, 0.0):
+                issues.append("UNSUPPORTED_TOKEN:ROUNDED_RECT")
+            return
+        if isinstance(first, str) and first not in {"L"}:
+            issues.append(f"UNSUPPORTED_TOKEN:{first}")
+            return
+        i = 0
+        n = len(arr)
+        while i < n:
+            tok = arr[i]
+            if isinstance(tok, str):
+                if tok == "L":
+                    i += 1
+                    continue
+                issues.append(f"UNSUPPORTED_TOKEN:{tok}")
+                if tok == "ARC":
+                    i += 4
+                elif tok == "C":
+                    i += 7
+                else:
+                    i += 1
+                continue
+            if isinstance(tok, bool) or not isinstance(tok, (int, float)):
+                issues.append("MALFORMED_COORD_PAIR")
+                i += 1
+                continue
+            if i + 1 >= n or isinstance(arr[i + 1], bool) or not isinstance(arr[i + 1], (int, float)):
+                issues.append("MALFORMED_COORD_PAIR")
+                i += 1
+                continue
+            if not (math.isfinite(float(tok)) and math.isfinite(float(arr[i + 1]))):
+                issues.append("NON_FINITE_COORD")
+            i += 2
+
+    if isinstance(path_obj[0], list):
+        ring_count = len(path_obj)
+        if ring_count > 1:
+            issues.append("MULTI_RING")
+        for sub in path_obj:
+            _inspect_flat(sub)
+        return ring_count, tuple(dict.fromkeys(issues))
+
+    _inspect_flat(path_obj)
+    return 1, tuple(dict.fromkeys(issues))
 
 
 def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
@@ -522,6 +594,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     layers: dict[int, dict[str, Any]] = {}
     nets: set[str] = set()
     outline_pts: list[tuple[float, float]] = []
+    outline_unsupported: list[str] = []
     cutouts: list[tuple[float, float, float, float]] = []
     comp_raw: dict[str, dict[str, Any]] = {}
     comp_attrs: dict[str, dict[str, str]] = {}
@@ -557,6 +630,10 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     if pts:
                         cutouts.append(points_bbox(pts))
                 else:
+                    rc, utoks = inspect_path_geometry(body.get("path"))
+                    if rc != 1 and "MULTI_RING" not in utoks:
+                        outline_unsupported.append(f"OUTLINE_RING_COUNT:{rc}")
+                    outline_unsupported.extend(utoks)
                     outline_pts.extend(pts)
         elif rtype == "FILL":
             lid = int(body.get("layerId") or 0)
@@ -618,14 +695,77 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             net = str(body.get("netName") or "")
             if net:
                 nets.add(net)
+            raw_vtype = str(body.get("viaType") or "NORMAL").strip().upper() or "NORMAL"
+            raw_start = body.get("startLayerId", body.get("fromLayerId"))
+            raw_end = body.get("endLayerId", body.get("toLayerId"))
+            span_pair = body.get("layerSpan") if body.get("layerSpan") is not None else body.get("layerPair")
+            if isinstance(span_pair, (list, tuple)) and len(span_pair) == 2:
+                if raw_start is None:
+                    raw_start = span_pair[0]
+                if raw_end is None:
+                    raw_end = span_pair[1]
+            start_lid: int | None = None
+            end_lid: int | None = None
+            via_reasons: list[str] = []
+            if raw_start is not None:
+                try:
+                    start_lid = int(raw_start)
+                except (TypeError, ValueError):
+                    via_reasons.append(f"MALFORMED_START_LAYER:{raw_start}")
+            if raw_end is not None:
+                try:
+                    end_lid = int(raw_end)
+                except (TypeError, ValueError):
+                    via_reasons.append(f"MALFORMED_END_LAYER:{raw_end}")
+            raw_unused = body.get("unusedInnerLayers")
+            unused_inner: list[int] = []
+            if isinstance(raw_unused, list):
+                for item in raw_unused:
+                    try:
+                        unused_inner.append(int(item))
+                    except (TypeError, ValueError):
+                        via_reasons.append(f"MALFORMED_UNUSED_INNER_LAYER:{item}")
+            elif raw_unused not in (None, False):
+                via_reasons.append("MALFORMED_UNUSED_INNER_LAYERS")
+            unused_tuple = tuple(sorted(set(unused_inner)))
+
+            try:
+                vx = float(body.get("centerX") if body.get("centerX") is not None else 0.0)
+                vy = float(body.get("centerY") if body.get("centerY") is not None else 0.0)
+                vhd = float(body.get("holeDiameter") if body.get("holeDiameter") is not None else 0.0)
+                vvd = float(body.get("viaDiameter") if body.get("viaDiameter") is not None else 0.0)
+            except (TypeError, ValueError):
+                vx = vy = vhd = vvd = float("nan")
+                via_reasons.append("INVALID_VIA_NUMBERS")
+
+            if raw_vtype not in {"NORMAL", "THROUGH"}:
+                via_reasons.append(f"UNSUPPORTED_VIA_TYPE:{raw_vtype}")
+            if start_lid is not None or end_lid is not None:
+                via_reasons.append(f"UNSUPPORTED_VIA_LAYER_SPAN:{start_lid}->{end_lid}")
+            if unused_tuple:
+                via_reasons.append(f"UNSUPPORTED_VIA_UNUSED_INNER_LAYERS:{list(unused_tuple)}")
+            raw_via_lid = body.get("layerId")
+            if raw_via_lid not in (None, 0, 12):
+                via_reasons.append(f"UNSUPPORTED_VIA_LAYER_ID:{raw_via_lid}")
+            for mod_key in ("padShape", "ringLayers", "layerDiameters", "annularRingByLayer"):
+                if body.get(mod_key) not in (None, "", [], {}):
+                    via_reasons.append(f"UNSUPPORTED_VIA_RING_MODIFIER:{mod_key}")
+            if not all(math.isfinite(val) for val in (vx, vy, vhd, vvd)) or vhd <= 0.0 or vvd <= 0.0 or vhd > vvd:
+                via_reasons.append("INVALID_VIA_RING_DIMENSIONS")
+
             vias.append(
                 PcbVia(
                     via_id=rid,
                     net=net,
-                    x=float(body.get("centerX") or 0.0),
-                    y=float(body.get("centerY") or 0.0),
-                    hole_d=float(body.get("holeDiameter") or 0.0),
-                    via_d=float(body.get("viaDiameter") or 0.0),
+                    x=vx,
+                    y=vy,
+                    hole_d=vhd,
+                    via_d=vvd,
+                    via_type=raw_vtype,
+                    start_layer_id=start_lid,
+                    end_layer_id=end_lid,
+                    unused_inner_layers=unused_tuple,
+                    unsupported_reason=";".join(dict.fromkeys(via_reasons)) if via_reasons else None,
                 )
             )
         elif rtype == "REGION":
@@ -643,7 +783,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 )
             )
         elif rtype == "POUR":
-            pts = parse_path_points(body.get("path"))
+            raw_path = body.get("path")
+            pts = parse_path_points(raw_path)
+            ring_cnt, utoks = inspect_path_geometry(raw_path)
             net = str(body.get("netName") or "")
             if net:
                 nets.add(net)
@@ -655,6 +797,8 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     name=str(body.get("name") or rid),
                     bbox=points_bbox(pts),
                     polygon=pts,
+                    raw_ring_count=ring_cnt,
+                    unsupported_tokens=utoks,
                 )
             )
         elif rtype == "POURED":
@@ -811,6 +955,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         silk_texts=silk_texts,
         footprint_vias=footprint_vias,
         footprint_holes=footprint_holes,
+        board_outline_unsupported=tuple(dict.fromkeys(outline_unsupported)),
     )
 
 

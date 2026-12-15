@@ -34,6 +34,11 @@ from .signoff_engine import run_production_signoff
 from .verdict import check, decide
 
 VERIFICATION_PLAN_SCHEMA = "agent-eda-flow/verification-plan/v1"
+GEOMETRY_FINGERPRINT_VERSION = "aef-pcb-geom-v2"
+GEOMETRY_COORD_QUANT_MIL = 0.001  # 0.001 mil (0.0254 um), matching .epcb2 3-decimal precision; half-step threshold 0.0005 mil
+GEOMETRY_ANGLE_QUANT_DEG = 0.01   # 0.01 deg normalized mod 360 deg into [0, 36000)
+_COORD_SCALE = 1000.0
+_ANGLE_SCALE = 100.0
 COPPER_CONTACT_EPS_MIL = 0.05
 _NC_NETS = {"NC", "N/C", "NO_CONNECT"}
 
@@ -127,83 +132,148 @@ def load_verification_plan(plan: dict[str, Any] | Path | str | None) -> dict[str
     }
 
 
-def classify_remediation(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Map verification findings into constrained repair domains without relaxing upstream rules."""
-    actions: list[dict[str, Any]] = []
-    for f in findings:
-        code = str(f.get("code") or f.get("gate") or f.get("rule_id") or "").upper()
-        msg = str(f.get("message") or f.get("msg") or "")
-        if "SHORT" in code or code.startswith("ARTWORK_"):
-            actions.append(
-                {
-                    "code": code,
-                    "domain": "root_cause_audit",
-                    "action": "Inspect source design, exporter, or parser; NEVER edit production Gerber directly.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
-        elif "UNROUTED" in code or "OPEN" in code:
-            actions.append(
-                {
-                    "code": code,
-                    "domain": "local_reroute",
-                    "action": "Refine local routing order or grid step before adjusting unlocked placement.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
-        elif any(tok in code for tok in ("OVERLAP", "OFFBOARD", "CONN_BACKWARD", "SPLIT_ISLAND", "PROXIMITY")):
-            actions.append(
-                {
-                    "code": code,
-                    "domain": "placement_adjust",
-                    "action": "Return to placement stage to resolve orientation/courtyard/proximity violation.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
-        elif "PINMUX" in code:
-            actions.append(
-                {
-                    "code": code,
-                    "domain": "pinmux_reassign",
-                    "action": "Return to PinMux assignment and re-verify schematic, PCB and firmware.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
-        elif code.startswith("SPICE_"):
-            actions.append(
-                {
-                    "code": code,
-                    "domain": "circuit_reselect",
-                    "action": "Return to circuit topology or component value selection.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
-        elif any(tok in code for tok in ("SILK", "STUB", "STITCH", "POUR", "RETURN", "VIA", "CROSSTALK")):
-            actions.append(
-                {
-                    "code": code,
-                    "domain": "dfm_and_signoff_polish",
-                    "action": "Apply targeted ground-stitch, silkscreen, or local trace/via adjustment.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
-        else:
-            actions.append(
-                {
-                    "code": code or "UNKNOWN",
-                    "domain": "manual_triage",
-                    "action": f"Inspect finding '{msg[:80]}' without weakening required gates.",
-                    "forbid_gerber_edit": True,
-                    "allow_constraint_relaxation": False,
-                }
-            )
+def classify_remediation(
+    findings: list[dict[str, Any]],
+    *,
+    context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Map verification findings into evidence-based 6-tier repair domains without relaxing upstream rules.
+
+    Delegates to R4 `failure_diagnosis._classify_single_item` in input order so missing tools,
+    invalid specs, missing loads, model errors, export-only gaps, and unknown causes NEVER
+    misclassify into `circuit_reselect` or trigger auto-write.
+    """
+    from .failure_diagnosis import _classify_single_item
+
+    actions = [_classify_single_item(f, context=context) for f in findings]
+    if any(a["priority_rank"] <= 4 for a in actions):
+        for a in actions:
+            if a["priority_rank"] > 4:
+                a["allow_auto_write"] = False
     return actions
+
+
+def _seg_edge_intersect_params(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> list[float]:
+    """Return parametric intersection position(s) t in [0, 1] of segment (x1,y1)-(x2,y2) against edge (ax,ay)-(bx,by)."""
+    rx, ry = x2 - x1, y2 - y1
+    sx, sy = bx - ax, by - ay
+    denom = rx * sy - ry * sx
+    qpx, qpy = ax - x1, ay - y1
+    if abs(denom) > 1e-12:
+        t = (qpx * sy - qpy * sx) / denom
+        u = (qpx * ry - qpy * rx) / denom
+        if -1e-9 <= t <= 1.0 + 1e-9 and -1e-9 <= u <= 1.0 + 1e-9:
+            return [max(0.0, min(1.0, t))]
+        return []
+    # Collinear overlap check
+    if abs(qpx * ry - qpy * rx) > 1e-7:
+        return []
+    r2 = rx * rx + ry * ry
+    if r2 <= 1e-12:
+        return []
+    ta = ((ax - x1) * rx + (ay - y1) * ry) / r2
+    tb = ((bx - x1) * rx + (by - y1) * ry) / r2
+    out = []
+    for t in (ta, tb):
+        if 0.0 <= t <= 1.0:
+            out.append(t)
+    return out
+
+
+def _segment_intersects_polygon(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    polygon: list[tuple[float, float]],
+    *,
+    margin: float = 0.0,
+) -> bool:
+    """Exact 2D segment-vs-polygon collision (catches tracks whose endpoints AND midpoint are all outside)."""
+    if len(polygon) < 3:
+        return False
+    if _pt_in_or_on_polygon(x1, y1, polygon, eps=margin) or _pt_in_or_on_polygon(x2, y2, polygon, eps=margin):
+        return True
+    n = len(polygon)
+    for i in range(n):
+        ax, ay = polygon[i]
+        bx, by = polygon[(i + 1) % n]
+        if _seg_seg_dist(x1, y1, x2, y2, ax, ay, bx, by) <= margin + 1e-6:
+            return True
+    return False
+
+
+def _segment_inside_polygon(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    polygon: list[tuple[float, float]],
+    *,
+    eps: float = 1e-4,
+) -> bool:
+    """Exact check that an entire segment stays inside/on an arbitrary (possibly concave) polygon."""
+    if len(polygon) < 3:
+        return True
+    if not (_pt_in_or_on_polygon(x1, y1, polygon, eps=eps) and _pt_in_or_on_polygon(x2, y2, polygon, eps=eps)):
+        return False
+    ts = [0.0, 1.0]
+    n = len(polygon)
+    for i in range(n):
+        ax, ay = polygon[i]
+        bx, by = polygon[(i + 1) % n]
+        ts.extend(_seg_edge_intersect_params(x1, y1, x2, y2, ax, ay, bx, by))
+    ts.sort()
+    for i in range(len(ts) - 1):
+        if ts[i + 1] - ts[i] <= 1e-9:
+            continue
+        tm = 0.5 * (ts[i] + ts[i + 1])
+        mx = x1 + tm * (x2 - x1)
+        my = y1 + tm * (y2 - y1)
+        if not _pt_in_or_on_polygon(mx, my, polygon, eps=eps):
+            return False
+    return True
+
+
+def _segment_covered_by_pours(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    pour_polygons: list[list[tuple[float, float]]],
+    *,
+    eps: float = 1e-4,
+) -> bool:
+    """Exact check that a trace does not cross a split/void gap in its adjacent reference-plane pours."""
+    valid_polys = [p for p in pour_polygons if len(p) >= 3]
+    if not valid_polys:
+        return True
+    ts = [0.0, 1.0]
+    for poly in valid_polys:
+        n = len(poly)
+        for i in range(n):
+            ax, ay = poly[i]
+            bx, by = poly[(i + 1) % n]
+            ts.extend(_seg_edge_intersect_params(x1, y1, x2, y2, ax, ay, bx, by))
+    ts.sort()
+    for i in range(len(ts) - 1):
+        if ts[i + 1] - ts[i] <= 1e-9:
+            continue
+        tm = 0.5 * (ts[i] + ts[i + 1])
+        mx = x1 + tm * (x2 - x1)
+        my = y1 + tm * (y2 - y1)
+        if not any(_pt_in_or_on_polygon(mx, my, poly, eps=eps) for poly in valid_polys):
+            return False
+    return True
 
 
 def guard_local_patch(
@@ -211,8 +281,14 @@ def guard_local_patch(
     *,
     locked_refs: set[str] | list[str] | tuple[str, ...] = (),
     locked_nets: set[str] | list[str] | tuple[str, ...] = (),
+    allowed_nets: set[str] | list[str] | tuple[str, ...] | None = None,
+    local_bounds_mil: tuple[float, float, float, float] | None = None,
+    strict_trace_only: bool = False,
+    baseline_pcb: ParsedPcb | None = None,
+    expected_pcb_uuid: str | None = None,
+    reference_plane_map: dict[int, int] | None = None,
 ) -> dict[str, Any]:
-    """Enforce W5 conflict protection on local candidate patches."""
+    """Enforce W5/R3 conflict protection on local candidate patches before any disk write."""
     violations: list[dict[str, Any]] = []
     bulk_flags = (
         "clear_existing_tracks",
@@ -231,6 +307,22 @@ def guard_local_patch(
                 }
             )
 
+    if strict_trace_only:
+        if patch.placements:
+            violations.append({"code": "PATCH_OUTSIDE_WHITELIST", "field": "placements", "message": "v1 local trace repair forbids moving components."})
+        if patch.vias:
+            violations.append({"code": "PATCH_OUTSIDE_WHITELIST", "field": "vias", "message": "v1 local trace repair forbids adding/modifying vias."})
+        if patch.regions:
+            violations.append({"code": "PATCH_OUTSIDE_WHITELIST", "field": "regions", "message": "v1 local trace repair forbids modifying keepout regions."})
+        if patch.cutouts:
+            violations.append({"code": "PATCH_OUTSIDE_WHITELIST", "field": "cutouts", "message": "v1 local trace repair forbids modifying board cutouts."})
+        if patch.pours:
+            violations.append({"code": "PATCH_OUTSIDE_WHITELIST", "field": "pours", "message": "v1 local trace repair forbids modifying copper pours."})
+        if patch.component_metadata_parents:
+            violations.append({"code": "PATCH_OUTSIDE_WHITELIST", "field": "component_metadata_parents", "message": "v1 local trace repair forbids metadata reparenting."})
+        if not patch.tracks:
+            violations.append({"code": "PATCH_EMPTY_TRACKS", "field": "tracks", "message": "v1 local trace repair requires at least one TrackSpec."})
+
     locked_ref_set = set(locked_refs)
     for ref in sorted(patch.placements):
         if ref in locked_ref_set:
@@ -246,6 +338,7 @@ def guard_local_patch(
     touched_locked_nets = sorted(
         {t.net for t in patch.tracks if t.net in locked_net_set}
         | {v.net for v in patch.vias if v.net in locked_net_set}
+        | {p.net for p in patch.pours if p.net in locked_net_set}
     )
     for net in touched_locked_nets:
         violations.append(
@@ -264,24 +357,490 @@ def guard_local_patch(
             }
         )
 
+    if allowed_nets is not None:
+        allowed_set = set(allowed_nets)
+        for tr in patch.tracks:
+            if tr.net not in allowed_set:
+                violations.append(
+                    {
+                        "code": "PATCH_DISALLOWED_NET",
+                        "net": tr.net,
+                        "message": f"Local patch track net '{tr.net}' is not in allowed repair nets {sorted(allowed_set)}.",
+                    }
+                )
+
+    if local_bounds_mil is not None:
+        bx1, by1, bx2, by2 = local_bounds_mil
+        for tr in patch.tracks:
+            if not (
+                bx1 - 1e-6 <= tr.x1 <= bx2 + 1e-6
+                and bx1 - 1e-6 <= tr.x2 <= bx2 + 1e-6
+                and by1 - 1e-6 <= tr.y1 <= by2 + 1e-6
+                and by1 - 1e-6 <= tr.y2 <= by2 + 1e-6
+            ):
+                violations.append(
+                    {
+                        "code": "PATCH_OUTSIDE_LOCAL_BOUNDS",
+                        "net": tr.net,
+                        "bounds_mil": list(local_bounds_mil),
+                        "message": f"Track on '{tr.net}' ({tr.x1},{tr.y1})->({tr.x2},{tr.y2}) exceeds local repair bounds.",
+                    }
+                )
+
+    if baseline_pcb is not None:
+        if expected_pcb_uuid and baseline_pcb.uuid != expected_pcb_uuid:
+            violations.append(
+                {
+                    "code": "PATCH_TARGET_PCB_MISMATCH",
+                    "expected_uuid": expected_pcb_uuid,
+                    "actual_uuid": baseline_pcb.uuid,
+                    "message": f"Target PCB UUID '{baseline_pcb.uuid}' does not match expected '{expected_pcb_uuid}'.",
+                }
+            )
+        active_cu = set(active_copper_layers(baseline_pcb))
+        inner_cu = sorted(lid for lid in active_cu if 15 <= lid <= 46)
+        eff_ref_map: dict[int, int] = dict(reference_plane_map or {})
+        if not eff_ref_map and inner_cu:
+            eff_ref_map[1] = inner_cu[0]
+            eff_ref_map[2] = inner_cu[-1]
+        pours_by_layer: dict[int, list[list[tuple[float, float]]]] = {}
+        for pr in baseline_pcb.pours:
+            if len(pr.polygon) >= 3:
+                pours_by_layer.setdefault(int(pr.layer_id), []).append(pr.polygon)
+        cutout_polys: list[list[tuple[float, float]]] = []
+        for c in baseline_pcb.cutouts:
+            if isinstance(c, (list, tuple)) and len(c) == 4 and all(isinstance(v, (int, float)) for v in c):
+                cx1, cy1, cx2, cy2 = float(c[0]), float(c[1]), float(c[2]), float(c[3])
+                cutout_polys.append([(cx1, cy1), (cx2, cy1), (cx2, cy2), (cx1, cy2)])
+            elif isinstance(c, (list, tuple)) and len(c) >= 3 and isinstance(c[0], (list, tuple)):
+                cutout_polys.append([(float(pt[0]), float(pt[1])) for pt in c])
+
+        obx1, oby1, obx2, oby2 = baseline_pcb.board_bbox
+        outline_poly = list(baseline_pcb.board_outline) if len(baseline_pcb.board_outline) >= 3 else []
+        for tr in patch.tracks:
+            if not all(math.isfinite(v) for v in (tr.x1, tr.y1, tr.x2, tr.y2, tr.width)) or tr.width <= 0.0:
+                violations.append({"code": "PATCH_INVALID_TRACK_GEOMETRY", "net": tr.net, "message": "Track has non-finite coords or non-positive width."})
+                continue
+            if tr.layer_id not in active_cu:
+                violations.append(
+                    {
+                        "code": "PATCH_INVALID_LAYER",
+                        "net": tr.net,
+                        "layer_id": tr.layer_id,
+                        "message": f"Track layer {tr.layer_id} is not an active copper layer {sorted(active_cu)}.",
+                    }
+                )
+            if outline_poly:
+                if not _segment_inside_polygon(tr.x1, tr.y1, tr.x2, tr.y2, outline_poly):
+                    violations.append(
+                        {
+                            "code": "PATCH_OUTSIDE_BOARD_OUTLINE",
+                            "net": tr.net,
+                            "message": f"Track on '{tr.net}' exits the board outline polygon (including non-rectangular notch).",
+                        }
+                    )
+            elif obx2 > obx1 and oby2 > oby1:
+                if not (obx1 <= tr.x1 <= obx2 and obx1 <= tr.x2 <= obx2 and oby1 <= tr.y1 <= oby2 and oby1 <= tr.y2 <= oby2):
+                    violations.append(
+                        {
+                            "code": "PATCH_OUTSIDE_BOARD_OUTLINE",
+                            "net": tr.net,
+                            "message": f"Track on '{tr.net}' extends outside board bounding box.",
+                        }
+                    )
+            half_w = tr.width / 2.0
+            for reg in baseline_pcb.regions:
+                if reg.layer_id not in (tr.layer_id, 0, 12) or len(reg.polygon) < 3:
+                    continue
+                prohib = {str(p).upper() for p in reg.prohibit_types}
+                if prohib and not (prohib & {"TRACK", "ROUTING", "ALL", "COPPER", "WIRE"}):
+                    continue
+                if _segment_intersects_polygon(tr.x1, tr.y1, tr.x2, tr.y2, reg.polygon, margin=half_w):
+                    violations.append(
+                        {
+                            "code": "PATCH_KEEPOUT_VIOLATION",
+                            "net": tr.net,
+                            "region": reg.name or reg.region_id,
+                            "layer_id": tr.layer_id,
+                            "message": f"Track on '{tr.net}' intersects keepout region '{reg.name or reg.region_id}' on layer {tr.layer_id}.",
+                        }
+                    )
+            for c_idx, cpoly in enumerate(cutout_polys):
+                if _segment_intersects_polygon(tr.x1, tr.y1, tr.x2, tr.y2, cpoly, margin=half_w):
+                    violations.append(
+                        {
+                            "code": "PATCH_BOARD_CUTOUT_VIOLATION",
+                            "net": tr.net,
+                            "cutout_index": c_idx,
+                            "layer_id": tr.layer_id,
+                            "message": f"Track on '{tr.net}' intersects board cutout/milled slot #{c_idx}.",
+                        }
+                    )
+            ref_lid = eff_ref_map.get(int(tr.layer_id))
+            if ref_lid is not None and ref_lid in pours_by_layer:
+                if not _segment_covered_by_pours(tr.x1, tr.y1, tr.x2, tr.y2, pours_by_layer[ref_lid]):
+                    violations.append(
+                        {
+                            "code": "PATCH_REFERENCE_PLANE_VIOLATION",
+                            "net": tr.net,
+                            "layer_id": tr.layer_id,
+                            "reference_layer_id": ref_lid,
+                            "message": f"Track on '{tr.net}' (layer {tr.layer_id}) crosses a split/void in adjacent reference plane layer {ref_lid}.",
+                        }
+                    )
+
     return {"allowed": not violations, "violations": violations}
 
 
-def _pcb_geometry_fingerprint(pcb: ParsedPcb) -> str:
-    payload = {
-        "outline": [(round(x, 3), round(y, 3)) for x, y in pcb.board_outline],
-        "components": sorted(
-            (ref, round(c.x, 3), round(c.y, 3), round(c.angle, 2), c.layer_id)
-            for ref, c in pcb.components.items()
-        ),
-        "tracks": sorted(
-            (t.net, t.layer_id, round(t.x1, 3), round(t.y1, 3), round(t.x2, 3), round(t.y2, 3), round(t.width, 3))
-            for t in pcb.tracks
-        ),
-        "vias": sorted((v.net, round(v.x, 3), round(v.y, 3), round(v.via_d, 3), round(v.hole_d, 3)) for v in pcb.vias),
-        "pours": sorted((p.net, p.layer_id, p.name, len(p.polygon)) for p in pcb.pours),
+def _quantize_mil(val: Any) -> int | None:
+    """Quantize a mil coordinate to integer thousandths of a mil (0.001 mil, round half away from zero)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    mag = int(math.floor(abs(fval) * _COORD_SCALE + 0.5))
+    if mag == 0:
+        return 0
+    return -mag if fval < 0.0 else mag
+
+
+def _quantize_angle_deg(val: Any) -> int | None:
+    """Quantize an angle in degrees mod 360 to 0.01-deg integer steps in [0, 36000)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    norm = fval % 360.0
+    return int(math.floor(norm * _ANGLE_SCALE + 0.5)) % 36000
+
+
+def _orient_int(ax: int, ay: int, bx: int, by: int, cx: int, cy: int) -> int:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _on_seg_int(px: int, py: int, ax: int, ay: int, bx: int, by: int) -> bool:
+    return min(ax, bx) <= px <= max(ax, bx) and min(ay, by) <= py <= max(ay, by)
+
+
+def _segments_intersect_int(
+    a: tuple[int, int],
+    b: tuple[int, int],
+    c: tuple[int, int],
+    d: tuple[int, int],
+) -> bool:
+    """Exact integer 2D closed-segment intersection test."""
+    o1 = _orient_int(a[0], a[1], b[0], b[1], c[0], c[1])
+    o2 = _orient_int(a[0], a[1], b[0], b[1], d[0], d[1])
+    o3 = _orient_int(c[0], c[1], d[0], d[1], a[0], a[1])
+    o4 = _orient_int(c[0], c[1], d[0], d[1], b[0], b[1])
+    if (o1 > 0 and o2 < 0 or o1 < 0 and o2 > 0) and (o3 > 0 and o4 < 0 or o3 < 0 and o4 > 0):
+        return True
+    if o1 == 0 and _on_seg_int(c[0], c[1], a[0], a[1], b[0], b[1]):
+        return True
+    if o2 == 0 and _on_seg_int(d[0], d[1], a[0], a[1], b[0], b[1]):
+        return True
+    if o3 == 0 and _on_seg_int(a[0], a[1], c[0], c[1], d[0], d[1]):
+        return True
+    if o4 == 0 and _on_seg_int(b[0], b[1], c[0], c[1], d[0], d[1]):
+        return True
+    return False
+
+
+def _ring_has_self_intersection(ring: list[tuple[int, int]]) -> bool:
+    """Return True if a simple-ring vertex sequence has crossing edges or 180-deg fold-back overlaps."""
+    n = len(ring)
+    if n < 3:
+        return False
+    # Check adjacent edges folding directly back onto each other (0-area spike)
+    for i in range(n):
+        prev_pt = ring[(i - 1) % n]
+        cur_pt = ring[i]
+        next_pt = ring[(i + 1) % n]
+        if _orient_int(prev_pt[0], prev_pt[1], cur_pt[0], cur_pt[1], next_pt[0], next_pt[1]) == 0:
+            v1x, v1y = cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]
+            v2x, v2y = next_pt[0] - cur_pt[0], next_pt[1] - cur_pt[1]
+            if v1x * v2x + v1y * v2y < 0:
+                return True
+    if n < 4:
+        return False
+    for i in range(n):
+        a, b = ring[i], ring[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # adjacent closing edge
+            c, d = ring[j], ring[(j + 1) % n]
+            if _segments_intersect_int(a, b, c, d):
+                return True
+    return False
+
+
+def _canonicalize_ring(
+    points: list[tuple[float, float]],
+) -> tuple[tuple[tuple[int, int], ...] | None, str | None]:
+    """Canonicalize a single closed polygon ring under cyclic origin rotation & CW/CCW reversal.
+
+    Removes consecutive duplicates and explicit closing vertex, preserves exact cyclic edge
+    adjacency (never globally sorting the vertex set), and validates non-degenerate simple topology.
+    """
+    if not points:
+        return None, "EMPTY_RING"
+    quant: list[tuple[int, int]] = []
+    for pt in points:
+        if not isinstance(pt, (tuple, list)) or len(pt) < 2:
+            return None, "MALFORMED_POINT"
+        qx = _quantize_mil(pt[0])
+        qy = _quantize_mil(pt[1])
+        if qx is None or qy is None:
+            return None, "NON_FINITE_COORD"
+        qp = (qx, qy)
+        if not quant or quant[-1] != qp:
+            quant.append(qp)
+    while len(quant) > 1 and quant[-1] == quant[0]:
+        quant.pop()
+    if len(quant) < 3:
+        return None, "DEGENERATE_RING_LT3"
+
+    # Dihedral canonicalization over all cyclic shifts of forward & reversed sequences
+    min_pt = min(quant)
+    rev = list(reversed(quant))
+    cands = [tuple(quant[i:] + quant[:i]) for i, pt in enumerate(quant) if pt == min_pt]
+    cands.extend(tuple(rev[i:] + rev[:i]) for i, pt in enumerate(rev) if pt == min_pt)
+    canon = min(cands)
+
+    if len(set(quant)) < len(quant):
+        return canon, "SELF_TOUCHING_RING"
+
+    area2 = 0
+    n = len(quant)
+    for i in range(n):
+        x1, y1 = quant[i]
+        x2, y2 = quant[(i + 1) % n]
+        area2 += x1 * y2 - x2 * y1
+    if area2 == 0:
+        return canon, "ZERO_AREA_RING"
+
+    if _ring_has_self_intersection(quant):
+        return canon, "SELF_INTERSECTING_RING"
+
+    return canon, None
+
+
+def _canonicalize_copper_subset(
+    pcb: ParsedPcb,
+    *,
+    net_filter: str | None = None,
+) -> dict[str, Any]:
+    """Shared canonical geometry representation for tracks, vias, and copper pours.
+
+    Used by BOTH `_pcb_geometry_fingerprint` (full board) and `_net_copper_signature` (locked nets)
+    so precision, endpoint sorting, via span/ring metadata, pour ring canonicalization, duplicate
+    object multiplicity, and unsupported-geometry disclosure are strictly identical.
+    """
+    unsupported_items: list[dict[str, Any]] = []
+    tracks_out: list[list[Any]] = []
+    vias_out: list[list[Any]] = []
+    pours_out: list[list[Any]] = []
+
+    # 1. Tracks: sort the two full (x, y) endpoint pairs, keep net, layer, and width.
+    for t in pcb.tracks:
+        tnet = (t.net or "").strip()
+        if net_filter is not None and tnet != net_filter:
+            continue
+        qx1, qy1 = _quantize_mil(t.x1), _quantize_mil(t.y1)
+        qx2, qy2 = _quantize_mil(t.x2), _quantize_mil(t.y2)
+        qw = _quantize_mil(t.width)
+        lid = int(t.layer_id)
+        if None in (qx1, qy1, qx2, qy2, qw) or (qw is not None and qw <= 0) or not is_copper_layer_id(lid):
+            unsupported_items.append(
+                {
+                    "code": "GEOMETRY_CORRUPT_TRACK",
+                    "object_type": "track",
+                    "id": t.track_id,
+                    "net": tnet,
+                    "layer_id": lid,
+                    "message": f"Track '{t.track_id}' on '{tnet}' has invalid coordinates, width, or non-copper layer {lid}.",
+                }
+            )
+            tracks_out.append([tnet, lid, [qx1, qy1], [qx2, qy2], qw, "CORRUPT"])
+            continue
+        assert qx1 is not None and qy1 is not None and qx2 is not None and qy2 is not None and qw is not None
+        p1, p2 = (qx1, qy1), (qx2, qy2)
+        if p2 < p1:
+            p1, p2 = p2, p1
+        tracks_out.append([tnet, lid, [p1[0], p1[1]], [p2[0], p2[1]], qw])
+
+    # 2. Vias: keep position, outer/hole diameters, and provable layer span; disclose unsupported ring/span.
+    for v in pcb.vias:
+        vnet = (v.net or "").strip()
+        if net_filter is not None and vnet != net_filter:
+            continue
+        qx, qy = _quantize_mil(v.x), _quantize_mil(v.y)
+        qvd, qhd = _quantize_mil(v.via_d), _quantize_mil(v.hole_d)
+        vtype = str(getattr(v, "via_type", "NORMAL") or "NORMAL").strip().upper() or "NORMAL"
+        s_lid = getattr(v, "start_layer_id", None)
+        e_lid = getattr(v, "end_layer_id", None)
+        unused_inner = sorted(int(x) for x in (getattr(v, "unused_inner_layers", ()) or ()))
+        raw_unsup = getattr(v, "unsupported_reason", None)
+
+        reasons: list[str] = []
+        if raw_unsup:
+            reasons.extend(str(raw_unsup).split(";"))
+        if vtype not in {"NORMAL", "THROUGH"}:
+            reasons.append(f"UNSUPPORTED_VIA_TYPE:{vtype}")
+        if s_lid is not None or e_lid is not None:
+            reasons.append(f"UNSUPPORTED_VIA_LAYER_SPAN:{s_lid}->{e_lid}")
+        if unused_inner:
+            reasons.append(f"UNSUPPORTED_VIA_UNUSED_INNER_LAYERS:{unused_inner}")
+        if None in (qx, qy, qvd, qhd) or (qhd is not None and qhd <= 0) or (qvd is not None and qvd <= 0) or (
+            qhd is not None and qvd is not None and qhd > qvd
+        ):
+            reasons.append("INVALID_VIA_RING_DIMENSIONS")
+
+        dedup_reasons = list(dict.fromkeys(r for r in reasons if r))
+        if dedup_reasons:
+            is_span = any("SPAN" in r or "TYPE" in r or "LAYER" in r for r in dedup_reasons)
+            unsupported_items.append(
+                {
+                    "code": "GEOMETRY_UNSUPPORTED_VIA_SPAN" if is_span else "GEOMETRY_UNSUPPORTED_VIA_RING",
+                    "object_type": "via",
+                    "id": v.via_id,
+                    "net": vnet,
+                    "via_type": vtype,
+                    "start_layer_id": s_lid,
+                    "end_layer_id": e_lid,
+                    "unused_inner_layers": unused_inner,
+                    "reasons": dedup_reasons,
+                    "message": f"Via '{v.via_id}' on '{vnet}' has unsupported span/ring geometry: {dedup_reasons}.",
+                }
+            )
+            span_repr: Any = ["UNSUPPORTED", vtype, s_lid, e_lid, unused_inner, dedup_reasons]
+        else:
+            span_repr = ["THROUGH", "ALL_COPPER"]
+
+        vias_out.append([vnet, qx, qy, qvd, qhd, span_repr])
+
+    # 3. Copper pours: compare by net, layer, and canonical single-ring boundary (never by name or vertex count).
+    for pr in pcb.pours:
+        pnet = (pr.net or "").strip()
+        if net_filter is not None and pnet != net_filter:
+            continue
+        lid = int(pr.layer_id)
+        ring_cnt = int(getattr(pr, "raw_ring_count", 1))
+        utoks = list(getattr(pr, "unsupported_tokens", ()) or ())
+        canon_ring, ring_err = _canonicalize_ring(pr.polygon)
+        layer_bad = not is_copper_layer_id(lid)
+
+        pour_issues: list[str] = []
+        if layer_bad:
+            pour_issues.append(f"NON_COPPER_LAYER:{lid}")
+        if ring_cnt != 1 and "MULTI_RING" not in utoks:
+            pour_issues.append(f"RING_COUNT:{ring_cnt}")
+        pour_issues.extend(utoks)
+        if ring_err:
+            pour_issues.append(ring_err)
+        dedup_pissues = list(dict.fromkeys(pour_issues))
+
+        if dedup_pissues:
+            is_unsup = bool(utoks) or ring_cnt > 1
+            unsupported_items.append(
+                {
+                    "code": "GEOMETRY_UNSUPPORTED_POUR_CONTOUR" if is_unsup else "GEOMETRY_CORRUPT_POUR_CONTOUR",
+                    "object_type": "pour",
+                    "id": pr.pour_id,
+                    "net": pnet,
+                    "layer_id": lid,
+                    "raw_ring_count": ring_cnt,
+                    "unsupported_tokens": utoks,
+                    "ring_error": ring_err,
+                    "reasons": dedup_pissues,
+                    "message": f"Pour '{pr.pour_id}' on '{pnet}' layer {lid} has unsupported or corrupt contour: {dedup_pissues}.",
+                }
+            )
+        ring_repr = [[x, y] for x, y in canon_ring] if canon_ring is not None else None
+        pours_out.append([pnet, lid, ring_repr, ring_cnt, utoks, ring_err])
+
+    tracks_out.sort(key=lambda item: json.dumps(item, separators=(",", ":")))
+    vias_out.sort(key=lambda item: json.dumps(item, separators=(",", ":")))
+    pours_out.sort(key=lambda item: json.dumps(item, separators=(",", ":")))
+    return {
+        "tracks": tracks_out,
+        "vias": vias_out,
+        "pours": pours_out,
+        "unsupported_items": unsupported_items,
+        "comparable": not unsupported_items,
     }
-    return digest(payload)
+
+
+def describe_pcb_geometry(pcb: ParsedPcb) -> dict[str, Any]:
+    """Compute versioned canonical PCB geometry payload, SHA-256 fingerprint, and unsupported-geometry disclosures."""
+    unsupported_items: list[dict[str, Any]] = []
+
+    # Board outline (canonical single ring; disclose unsupported tokens or corrupt contour)
+    outline_utoks = list(getattr(pcb, "board_outline_unsupported", ()) or ())
+    outline_ring, outline_err = _canonicalize_ring(pcb.board_outline) if pcb.board_outline else (None, None)
+    outline_issues = list(dict.fromkeys([*outline_utoks, *([outline_err] if outline_err else [])]))
+    if outline_issues:
+        unsupported_items.append(
+            {
+                "code": "GEOMETRY_UNSUPPORTED_OUTLINE" if outline_utoks else "GEOMETRY_CORRUPT_OUTLINE",
+                "object_type": "outline",
+                "net": None,
+                "unsupported_tokens": outline_utoks,
+                "ring_error": outline_err,
+                "reasons": outline_issues,
+                "message": f"Board outline has unsupported or corrupt contour: {outline_issues}.",
+            }
+        )
+    outline_repr = [[x, y] for x, y in outline_ring] if outline_ring is not None else None
+
+    # Components (pose: ref, x, y, normalized angle, layer)
+    comps_out: list[list[Any]] = []
+    for ref in sorted(pcb.components):
+        c = pcb.components[ref]
+        qx, qy = _quantize_mil(c.x), _quantize_mil(c.y)
+        qa = _quantize_angle_deg(c.angle)
+        lid = int(c.layer_id)
+        if None in (qx, qy, qa):
+            unsupported_items.append(
+                {
+                    "code": "GEOMETRY_CORRUPT_COMPONENT_POSE",
+                    "object_type": "component",
+                    "id": ref,
+                    "net": None,
+                    "message": f"Component '{ref}' has non-finite pose ({c.x}, {c.y}, {c.angle}).",
+                }
+            )
+        comps_out.append([ref, qx, qy, qa, lid])
+
+    copper = _canonicalize_copper_subset(pcb, net_filter=None)
+    unsupported_items.extend(copper["unsupported_items"])
+
+    payload = {
+        "version": GEOMETRY_FINGERPRINT_VERSION,
+        "coord_quant_mil": GEOMETRY_COORD_QUANT_MIL,
+        "angle_quant_deg": GEOMETRY_ANGLE_QUANT_DEG,
+        "outline": {"ring": outline_repr, "issues": outline_issues},
+        "components": comps_out,
+        "tracks": copper["tracks"],
+        "vias": copper["vias"],
+        "pours": copper["pours"],
+    }
+    return {
+        "version": GEOMETRY_FINGERPRINT_VERSION,
+        "coord_quant_mil": GEOMETRY_COORD_QUANT_MIL,
+        "angle_quant_deg": GEOMETRY_ANGLE_QUANT_DEG,
+        "comparable": not unsupported_items,
+        "unsupported_items": unsupported_items,
+        "outline_issues": outline_issues,
+        "payload": payload,
+        "sha256": digest(payload),
+    }
+
+
+def _pcb_geometry_fingerprint(pcb: ParsedPcb) -> str:
+    return describe_pcb_geometry(pcb)["sha256"]
 
 
 def _pad_net_set(pcb: ParsedPcb) -> set[tuple[str, str, str]]:
@@ -289,25 +848,26 @@ def _pad_net_set(pcb: ParsedPcb) -> set[tuple[str, str, str]]:
 
 
 def _net_copper_signature(pcb: ParsedPcb, net: str) -> dict[str, Any]:
-    """Canonical copper signature (tracks + vias) for one net to enforce `immutable.locked_nets`."""
-    tracks = sorted(
-        (
-            t.layer_id,
-            round(min(t.x1, t.x2), 3),
-            round(min(t.y1, t.y2), 3),
-            round(max(t.x1, t.x2), 3),
-            round(max(t.y1, t.y2), 3),
-            round(t.width, 3),
-        )
-        for t in pcb.tracks
-        if t.net == net
-    )
-    vias = sorted(
-        (round(v.x, 3), round(v.y, 3), round(v.via_d, 3), round(v.hole_d, 3))
-        for v in pcb.vias
-        if v.net == net
-    )
-    return {"tracks": tracks, "vias": vias}
+    """Canonical copper signature (tracks + vias + pours) for one net, sharing full-board normalization."""
+    sub = _canonicalize_copper_subset(pcb, net_filter=net)
+    payload = {
+        "version": GEOMETRY_FINGERPRINT_VERSION,
+        "coord_quant_mil": GEOMETRY_COORD_QUANT_MIL,
+        "net": net,
+        "tracks": sub["tracks"],
+        "vias": sub["vias"],
+        "pours": sub["pours"],
+    }
+    return {
+        "version": GEOMETRY_FINGERPRINT_VERSION,
+        "net": net,
+        "comparable": sub["comparable"],
+        "unsupported_items": sub["unsupported_items"],
+        "tracks": sub["tracks"],
+        "vias": sub["vias"],
+        "pours": sub["pours"],
+        "sha256": digest(payload),
+    }
 
 
 def _required_nets_from_pcb(pcb: ParsedPcb, explicit: list[str] | None = None) -> set[str]:
@@ -571,17 +1131,35 @@ def verify_candidate_copper_connectivity(
     valid_vias: list[tuple[Any, float]] = []
     for v in all_vias_raw:
         vnet = (v.net or "").strip()
+        v_unsup = getattr(v, "unsupported_reason", None)
+        v_type = str(getattr(v, "via_type", "NORMAL") or "NORMAL").strip().upper() or "NORMAL"
+        v_span_unsup = (
+            v_type not in {"NORMAL", "THROUGH"}
+            or getattr(v, "start_layer_id", None) is not None
+            or getattr(v, "end_layer_id", None) is not None
+            or bool(getattr(v, "unused_inner_layers", ()))
+        )
         r = max(float(v.via_d), float(v.hole_d)) / 2.0 if all(math.isfinite(x) for x in (v.x, v.y, v.via_d, v.hole_d)) else -1.0
-        if r <= 0.0:
+        ring_invalid = r <= 0.0 or (
+            all(math.isfinite(x) for x in (v.hole_d, v.via_d))
+            and (v.hole_d <= 0.0 or v.via_d <= 0.0 or v.hole_d > v.via_d)
+        )
+        if v_unsup or v_span_unsup or ring_invalid:
             if vnet in check_nets or not vnet:
                 if vnet:
                     unmeasured_nets.add(vnet)
+                code = (
+                    "COPPER_UNSUPPORTED_VIA_SPAN"
+                    if v_span_unsup or (v_unsup and ("SPAN" in v_unsup or "TYPE" in v_unsup or "LAYER" in v_unsup))
+                    else "COPPER_INVALID_VIA_GEOMETRY"
+                )
                 unmeasured_reasons.append(
                     {
-                        "code": "COPPER_INVALID_VIA_GEOMETRY",
+                        "code": code,
                         "net": vnet or None,
                         "via_id": v.via_id,
-                        "message": f"Via '{v.via_id}' has non-positive diameter or non-finite coordinates.",
+                        "reason": v_unsup or ("UNSUPPORTED_VIA_SPAN" if v_span_unsup else "INVALID_VIA_RING_DIMENSIONS"),
+                        "message": f"Via '{v.via_id}' has unsupported span/ring geometry and cannot be assumed through-connected.",
                     }
                 )
             continue
@@ -591,14 +1169,33 @@ def verify_candidate_copper_connectivity(
     invalid_pour_nets: set[str] = set()
     for pr in pcb.pours:
         pnet = (pr.net or "").strip()
+        ring_cnt = int(getattr(pr, "raw_ring_count", 1))
+        utoks = tuple(getattr(pr, "unsupported_tokens", ()) or ())
+        _c_ring, ring_err = _canonicalize_ring(pr.polygon)
         poly_ok = (
             pr.layer_id in active_cu
+            and ring_cnt == 1
+            and not utoks
+            and ring_err is None
             and len(pr.polygon) >= 3
             and all(math.isfinite(px) and math.isfinite(py) for px, py in pr.polygon)
         )
         if not poly_ok:
             if pnet in check_nets:
                 invalid_pour_nets.add(pnet)
+                unmeasured_nets.add(pnet)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_UNSUPPORTED_POUR_CONTOUR" if (utoks or ring_cnt > 1) else "COPPER_CORRUPT_POUR_CONTOUR",
+                        "net": pnet,
+                        "pour_id": pr.pour_id,
+                        "layer_id": pr.layer_id,
+                        "raw_ring_count": ring_cnt,
+                        "unsupported_tokens": list(utoks),
+                        "ring_error": ring_err,
+                        "message": f"Required net '{pnet}' pour '{pr.pour_id}' has unsupported or corrupt contour.",
+                    }
+                )
             continue
         if pnet:
             valid_pours.append(pr)
@@ -934,13 +1531,26 @@ def measure_board_candidate(
     allow_outline_resize: bool = False,
 ) -> dict[str, Any]:
     """Re-read candidate from disk and collect hard constraints and secondary engineering metrics."""
+    project_files_sha = digest(project_files(project_dir))
     pcb = parse_pcb_from_docs(load_project_docs(project_dir))
-    geom_sha = _pcb_geometry_fingerprint(pcb)
+    geom_info = describe_pcb_geometry(pcb)
+    base_geom_info = describe_pcb_geometry(baseline_pcb)
+    geom_sha = geom_info["sha256"]
     immutable_violations: list[dict[str, Any]] = []
+    unmeasured_geometry: list[dict[str, Any]] = []
 
     immut = (vplan or {}).get("immutable") or {}
     preserve_outline = immut.get("preserve_outline", not allow_outline_resize)
-    if preserve_outline and pcb.board_outline != baseline_pcb.board_outline:
+    outline_issues = [*geom_info["outline_issues"], *base_geom_info["outline_issues"]]
+    if outline_issues:
+        unmeasured_geometry.append(
+            {
+                "code": "OUTLINE_GEOMETRY_UNSUPPORTED",
+                "reasons": list(dict.fromkeys(outline_issues)),
+                "message": f"Board outline contains unsupported or corrupt geometry: {list(dict.fromkeys(outline_issues))}.",
+            }
+        )
+    if preserve_outline and geom_info["payload"]["outline"] != base_geom_info["payload"]["outline"]:
         immutable_violations.append({"code": "IMMUTABLE_OUTLINE_CHANGED", "message": "Board outline drifted from baseline."})
 
     if _pad_net_set(pcb) != _pad_net_set(baseline_pcb):
@@ -953,23 +1563,55 @@ def measure_board_candidate(
         b_comp, c_comp = baseline_pcb.components[ref], pcb.components[ref]
         drift = math.hypot(c_comp.x - b_comp.x, c_comp.y - b_comp.y)
         angle_diff = abs((c_comp.angle - b_comp.angle) % 360.0)
-        if drift > 0.01 or (angle_diff > 0.01 and abs(angle_diff - 360.0) > 0.01):
+        layer_changed = int(c_comp.layer_id) != int(b_comp.layer_id)
+        if drift > 0.01 or (angle_diff > 0.01 and abs(angle_diff - 360.0) > 0.01) or layer_changed:
             immutable_violations.append(
                 {
                     "code": "IMMUTABLE_LOCKED_REF_DRIFT",
                     "ref": ref,
                     "drift_mil": round(drift, 4),
                     "angle_diff": round(angle_diff, 2),
+                    "layer_changed": layer_changed,
                 }
             )
 
-    for lnet in immut.get("locked_nets") or ():
-        if _net_copper_signature(pcb, lnet) != _net_copper_signature(baseline_pcb, lnet):
+    locked_nets_list = list(immut.get("locked_nets") or ())
+    locked_net_signatures: dict[str, dict[str, Any]] = {}
+    for lnet in locked_nets_list:
+        base_sig = _net_copper_signature(baseline_pcb, lnet)
+        cand_sig = _net_copper_signature(pcb, lnet)
+        changed_kinds = [
+            kind for kind in ("tracks", "vias", "pours") if cand_sig[kind] != base_sig[kind]
+        ]
+        net_comparable = bool(base_sig["comparable"] and cand_sig["comparable"])
+        net_unsup = [*base_sig["unsupported_items"], *cand_sig["unsupported_items"]]
+        locked_net_signatures[lnet] = {
+            "version": GEOMETRY_FINGERPRINT_VERSION,
+            "baseline_sha256": base_sig["sha256"],
+            "candidate_sha256": cand_sig["sha256"],
+            "changed": bool(changed_kinds),
+            "changed_kinds": changed_kinds,
+            "comparable": net_comparable,
+            "unsupported_items": net_unsup,
+        }
+        if changed_kinds:
             immutable_violations.append(
                 {
                     "code": "IMMUTABLE_LOCKED_NET_CHANGED",
                     "net": lnet,
-                    "message": f"Locked net '{lnet}' tracks or vias drifted from baseline.",
+                    "changed_kinds": changed_kinds,
+                    "baseline_sha256": base_sig["sha256"],
+                    "candidate_sha256": cand_sig["sha256"],
+                    "message": f"Locked net '{lnet}' copper ({', '.join(changed_kinds)}) drifted from baseline.",
+                }
+            )
+        if not net_comparable:
+            unmeasured_geometry.append(
+                {
+                    "code": "LOCKED_NET_GEOMETRY_UNSUPPORTED",
+                    "net": lnet,
+                    "items": net_unsup,
+                    "message": f"Locked net '{lnet}' contains unsupported or corrupt geometry and cannot be verified equal.",
                 }
             )
 
@@ -1363,8 +2005,20 @@ def measure_board_candidate(
         + path_violations
         + loop_violations
     )
+    mandatory_nets = set(frozen_required_nets) | set(declared_path_nets) | set(locked_nets_list)
+    for item in geom_info["unsupported_items"]:
+        inet = item.get("net")
+        otype = item.get("object_type")
+        if otype in {"outline", "component"}:
+            if otype == "component":
+                unmeasured_geometry.append(item)
+            continue
+        if inet in mandatory_nets or not inet:
+            if not (inet in locked_nets_list and any(u.get("code") == "LOCKED_NET_GEOMETRY_UNSUPPORTED" and u.get("net") == inet for u in unmeasured_geometry)):
+                unmeasured_geometry.append(item)
+
     hard_ok = hard_errors == 0 and len(unrouted_nets) == 0 and not short_groups and not missing_endpoint_nets
-    any_unmeasured = bool(unmeasured_limits or unmeasured_conn_reasons or not connectivity_verified)
+    any_unmeasured = bool(unmeasured_limits or unmeasured_conn_reasons or unmeasured_geometry or not connectivity_verified)
     cand_verdict = "FAIL" if not hard_ok else ("UNMEASURED" if any_unmeasured else "PASS")
 
     all_findings = [
@@ -1384,7 +2038,13 @@ def measure_board_candidate(
     ]
 
     return {
+        "project_files_sha256": project_files_sha,
+        "geometry_version": geom_info["version"],
         "geometry_sha256": geom_sha,
+        "geometry_comparable": geom_info["comparable"],
+        "geometry_unsupported_items": geom_info["unsupported_items"],
+        "unmeasured_geometry": unmeasured_geometry,
+        "locked_net_signatures": locked_net_signatures,
         "verdict": cand_verdict,
         "passed": cand_verdict == "PASS",
         "hard_constraints_passed": hard_ok,
@@ -1438,8 +2098,14 @@ def compare_candidates(
     cand_ok = bool(candidate.get("hard_constraints_passed", candidate["passed"]))
     base_conn_ok = bool(baseline.get("connectivity_verified", True)) and not baseline.get("unmeasured_connectivity")
     cand_conn_ok = bool(candidate.get("connectivity_verified", True)) and not candidate.get("unmeasured_connectivity")
-    base_deliverable = bool(base_ok and base_conn_ok and not baseline.get("unmeasured_limits"))
-    cand_deliverable = bool(cand_ok and cand_conn_ok and not candidate.get("unmeasured_limits"))
+    base_unm_limits = list(baseline.get("unmeasured_limits") or ())
+    cand_unm_limits = list(candidate.get("unmeasured_limits") or ())
+    base_unm_geom = list(baseline.get("unmeasured_geometry") or ())
+    cand_unm_geom = list(candidate.get("unmeasured_geometry") or ())
+    base_unmeasured = bool(not base_conn_ok or base_unm_limits or base_unm_geom)
+    cand_unmeasured = bool(not cand_conn_ok or cand_unm_limits or cand_unm_geom)
+    base_deliverable = bool(base_ok and not base_unmeasured)
+    cand_deliverable = bool(cand_ok and not cand_unmeasured)
 
     # Case 1: Baseline passed -> candidate MUST also pass all hard constraints.
     if base_ok and not cand_ok:
@@ -1449,7 +2115,11 @@ def compare_candidates(
     if base_ok and base_conn_ok and not cand_conn_ok:
         return {"better": False, "decision": "REJECT", "reason": "UNVERIFIED_CONNECTIVITY", "deliverable": False}
 
-    # Case 2: Baseline failed, candidate passed hard constraints (and connectivity if baseline wasn't unverified) -> win!
+    # Case 1c: Baseline is fully measured/deliverable -> candidate introducing unmeasured checks can NEVER beat it!
+    if base_deliverable and cand_unmeasured:
+        return {"better": False, "decision": "REJECT", "reason": "UNMEASURED_REGRESSION", "deliverable": False}
+
+    # Case 2: Baseline failed, candidate passed hard constraints -> win ONLY if fully measured (no unmeasured shortcut)!
     if not base_ok and cand_ok:
         if not cand_conn_ok:
             return {
@@ -1458,9 +2128,16 @@ def compare_candidates(
                 "reason": "UNVERIFIED_CONNECTIVITY",
                 "deliverable": False,
             }
+        if cand_unmeasured:
+            return {
+                "better": False,
+                "decision": "REJECT",
+                "reason": "UNMEASURED_CANDIDATE",
+                "deliverable": False,
+            }
         return {"better": True, "decision": "ACCEPT", "reason": "RESOLVED_ALL_HARD_CONSTRAINTS", "deliverable": cand_deliverable}
 
-    # Case 3: Both failed -> allow intermediate progress ONLY if 0 new hard error codes & strictly fewer faults.
+    # Case 3: Both failed -> allow intermediate progress ONLY if 0 new hard error codes, no new unmeasured gaps, & strictly fewer faults.
     if not base_ok and not cand_ok:
         new_codes = set(candidate["hard_error_codes"]) - set(baseline["hard_error_codes"])
         if new_codes:
@@ -1468,6 +2145,15 @@ def compare_candidates(
                 "better": False,
                 "decision": "REJECT",
                 "reason": f"INTRODUCED_NEW_HARD_ERRORS:{sorted(new_codes)}",
+                "deliverable": False,
+            }
+        base_unm_count = len(baseline.get("unmeasured_connectivity") or ()) + len(base_unm_limits) + len(base_unm_geom)
+        cand_unm_count = len(candidate.get("unmeasured_connectivity") or ()) + len(cand_unm_limits) + len(cand_unm_geom)
+        if cand_unm_count > base_unm_count or (base_conn_ok and not cand_conn_ok):
+            return {
+                "better": False,
+                "decision": "REJECT",
+                "reason": "INTRODUCED_UNMEASURED_CHECKS",
                 "deliverable": False,
             }
         base_faults = (baseline["unrouted_count"], baseline["hard_errors"], baseline["worst_path_excess_mil"])
@@ -1481,16 +2167,18 @@ def compare_candidates(
             }
         return {"better": False, "decision": "KEEP_BASELINE", "reason": "NO_FAULT_REDUCTION", "deliverable": False}
 
-    # Case 4: Both passed hard constraints & connectivity status matches (if baseline wasn't verified, candidate verifying wins).
-    if not base_conn_ok and cand_conn_ok:
+    # Case 4: Both passed hard constraints; resolving unmeasured gaps wins, otherwise never rank incomplete candidates.
+    if base_unmeasured and not cand_unmeasured:
+        reason = "VERIFIED_COPPER_CONNECTIVITY" if not base_conn_ok else "RESOLVED_UNMEASURED_CHECKS"
         return {
             "better": True,
             "decision": "ACCEPT",
-            "reason": "VERIFIED_COPPER_CONNECTIVITY",
+            "reason": reason,
             "deliverable": cand_deliverable,
         }
-    if not base_conn_ok and not cand_conn_ok:
-        return {"better": False, "decision": "KEEP_BASELINE", "reason": "BOTH_CONNECTIVITY_UNMEASURED", "deliverable": False}
+    if base_unmeasured and cand_unmeasured:
+        reason = "BOTH_CONNECTIVITY_UNMEASURED" if (not base_conn_ok and not cand_conn_ok) else "BOTH_UNMEASURED"
+        return {"better": False, "decision": "KEEP_BASELINE", "reason": reason, "deliverable": False}
 
     comparisons = [
         ("worst_path_excess_mil", baseline["worst_path_excess_mil"], candidate["worst_path_excess_mil"], 0.01),
@@ -1542,12 +2230,26 @@ def optimize_board_candidates(
     max_rounds: int | None = None,
     stall_rounds: int | None = None,
     max_wall_seconds: float | None = None,
+    max_cpu_seconds: float | None = None,
+    stop_on_first_pass: bool = False,
     auto_resize_board: bool = True,
     replay_verify: bool = True,
     simulate_drift_hook: Any | None = None,
+    tree_cpu_clock: Any | None = None,
+    track_anytime_replay: bool = False,
 ) -> dict[str, Any]:
     """Run isolated multi-candidate optimization with lexicographic selection, replay and drift guard."""
     t_wall_start = time.perf_counter()
+    t_proc_start = time.process_time()
+    t_tree_start = float(tree_cpu_clock()) if callable(tree_cpu_clock) else None
+
+    def _cur_tree_cpu() -> float:
+        if callable(tree_cpu_clock) and t_tree_start is not None:
+            try:
+                return max(0.0, float(tree_cpu_clock()) - t_tree_start)
+            except Exception:
+                pass
+        return max(0.0, time.process_time() - t_proc_start)
     src = project_path.resolve()
     if src.is_file() and src.suffix.lower() == ".eprj3":
         src = src.parent
@@ -1560,6 +2262,9 @@ def optimize_board_candidates(
     eff_max_rounds = int(max_rounds if max_rounds is not None else budget.get("max_rounds", 3))
     eff_stall_rounds = int(stall_rounds if stall_rounds is not None else budget.get("stall_rounds", 2))
     eff_max_wall = float(max_wall_seconds if max_wall_seconds is not None else budget.get("max_wall_seconds", 90.0))
+    eff_max_cpu = float(max_cpu_seconds) if max_cpu_seconds is not None else (
+        float(budget["max_cpu_seconds"]) if budget.get("max_cpu_seconds") is not None else None
+    )
 
     bp = load_board_plan(board_plan_path) if board_plan_path else None
     eff_stackup = stackup_code or (bp.stackup if bp else "JLC04161H-7628")
@@ -1634,117 +2339,173 @@ def optimize_board_candidates(
             layout_res=base_layout,
             allow_outline_resize=(auto_resize_board and board_plan_path is None and not ((vplan or {}).get("immutable") or {}).get("preserve_outline", False)),
         )
-        seen_geoms.add(baseline_metrics["geometry_sha256"])
+        base_circuit_fixed = not any(
+            v.get("code") == "IMMUTABLE_PAD_NETLIST_CHANGED" for v in baseline_metrics["immutable_violations"]
+        )
+        if baseline_metrics.get("geometry_comparable", True) and base_circuit_fixed:
+            seen_geoms.add(baseline_metrics["geometry_sha256"])
         best_dir = base_dir
         best_metrics = baseline_metrics
         best_strategy_id = str(base_strat.get("id", "A_baseline"))
-        records.append(
-            {
-                "round": 0,
-                "strategy": best_strategy_id,
-                "seed": seed + int(base_strat.get("seed_offset", 0)),
-                "grid_mil": round(max(1.0, grid_mil * float(base_strat.get("grid_scale", 1.0))), 3),
-                "compute_s": round(dt, 4),
-                "decision": "BASELINE",
-                "reason": "FROZEN_BASELINE",
-                "metrics": baseline_metrics,
-            }
-        )
+
+        def _verify_candidate_replay_now(cand_path: Path, cand_m: dict[str, Any], tag: str) -> tuple[bool, float]:
+            rdir = root / f"anytime_replay_{tag}"
+            _copy_dir_clean(cand_path, rdir)
+            rm = measure_board_candidate(
+                rdir,
+                baseline_pcb=baseline_pcb,
+                frozen_required_nets=frozen_required,
+                vplan=vplan,
+                layout_res=None,
+                allow_outline_resize=(auto_resize_board and board_plan_path is None and not ((vplan or {}).get("immutable") or {}).get("preserve_outline", False)),
+            )
+            ok_rep = bool(
+                rm["geometry_sha256"] == cand_m["geometry_sha256"]
+                and rm["immutable_violations"] == cand_m["immutable_violations"]
+                and rm["copper_open_nets"] == cand_m["copper_open_nets"]
+                and rm["copper_short_groups"] == cand_m["copper_short_groups"]
+                and ((not cand_m["passed"]) or rm["passed"])
+            )
+            return ok_rep, round(_cur_tree_cpu(), 4)
+
+        base_rec: dict[str, Any] = {
+            "round": 0,
+            "strategy": best_strategy_id,
+            "seed": seed + int(base_strat.get("seed_offset", 0)),
+            "grid_mil": round(max(1.0, grid_mil * float(base_strat.get("grid_scale", 1.0))), 3),
+            "compute_s": round(dt, 4),
+            "cum_wall_s": round(time.perf_counter() - t_wall_start, 4),
+            "cum_proc_cpu_s": round(time.process_time() - t_proc_start, 4),
+            "cum_tree_cpu_s": round(_cur_tree_cpu(), 4),
+            "decision": "BASELINE",
+            "reason": "FROZEN_BASELINE",
+            "metrics": baseline_metrics,
+        }
+        if track_anytime_replay and baseline_metrics["passed"]:
+            rep_ok0, rep_cpu0 = _verify_candidate_replay_now(base_dir, baseline_metrics, "r0")
+            base_rec["replay_verified"] = rep_ok0
+            base_rec["replay_completed_tree_cpu_s"] = rep_cpu0
+        records.append(base_rec)
 
         # Step 2: Iterative candidate rounds with early stopping.
         cand_strats = strat_list[1:]
         no_improve_streak = 0
-        for rnd in range(1, eff_max_rounds + 1):
-            if (time.perf_counter() - t_wall_start) >= eff_max_wall:
-                stop_reason = "WALL_BUDGET_EXHAUSTED"
-                break
-            if not cand_strats:
-                stop_reason = "NO_EXTRA_STRATEGIES"
-                break
-
-            strat = cand_strats[(rnd - 1) % len(cand_strats)]
-            cand_seed = seed + int(strat.get("seed_offset", rnd)) + ((rnd - 1) // len(cand_strats)) * 10
-            cand_grid = max(1.0, grid_mil * float(strat.get("grid_scale", 1.0)))
-            cand_dir = root / f"round{rnd}_{strat.get('id', 'cand')}"
-
-            t0 = time.perf_counter()
-            try:
-                cand_layout = run_autonomous_layout(
-                    src,
-                    out_path=cand_dir,
-                    stackup_code=eff_stackup,
-                    engine=engine,
-                    grid_mil=cand_grid,
-                    seed=cand_seed,
-                    auto_resize_board=auto_resize_board if board_plan_path is None else False,
-                    board_plan_path=board_plan_path,
-                    with_ground_stitch=bool(strat.get("with_ground_stitch", False)),
-                )
-                dt = time.perf_counter() - t0
-                compute_seconds += dt
-                cand_metrics = measure_board_candidate(
-                    cand_dir,
-                    baseline_pcb=baseline_pcb,
-                    frozen_required_nets=frozen_required,
-                    vplan=vplan,
-                    layout_res=cand_layout,
-                    allow_outline_resize=(auto_resize_board and board_plan_path is None and not ((vplan or {}).get("immutable") or {}).get("preserve_outline", False)),
-                )
-            except Exception as exc:  # keep failure in denominator!
-                dt = time.perf_counter() - t0
-                compute_seconds += dt
-                records.append(
-                    {
-                        "round": rnd,
-                        "strategy": str(strat.get("id", f"cand_{rnd}")),
-                        "seed": cand_seed,
-                        "grid_mil": round(cand_grid, 3),
-                        "compute_s": round(dt, 4),
-                        "decision": "ERROR",
-                        "reason": f"{type(exc).__name__}:{exc}",
-                        "metrics": None,
-                    }
-                )
-                no_improve_streak += 1
-                if no_improve_streak >= eff_stall_rounds:
-                    stop_reason = "STALL_ROUNDS_REACHED"
+        if stop_on_first_pass and baseline_metrics["passed"]:
+            stop_reason = "FIRST_PASS_FOUND"
+        else:
+            for rnd in range(1, eff_max_rounds + 1):
+                if (time.perf_counter() - t_wall_start) >= eff_max_wall:
+                    stop_reason = "WALL_BUDGET_EXHAUSTED"
                     break
-                continue
+                if eff_max_cpu is not None and _cur_tree_cpu() >= eff_max_cpu:
+                    stop_reason = "CPU_BUDGET_EXHAUSTED"
+                    break
+                if not cand_strats:
+                    stop_reason = "NO_EXTRA_STRATEGIES"
+                    break
 
-            dup_geom = cand_metrics["geometry_sha256"] in seen_geoms
-            seen_geoms.add(cand_metrics["geometry_sha256"])
+                strat = cand_strats[(rnd - 1) % len(cand_strats)]
+                cand_seed = seed + int(strat.get("seed_offset", rnd)) + ((rnd - 1) // len(cand_strats)) * 10
+                cand_grid = max(1.0, grid_mil * float(strat.get("grid_scale", 1.0)))
+                cand_dir = root / f"round{rnd}_{strat.get('id', 'cand')}"
 
-            cmp = compare_candidates(best_metrics, cand_metrics)
-            records.append(
-                {
+                t0 = time.perf_counter()
+                try:
+                    cand_layout = run_autonomous_layout(
+                        src,
+                        out_path=cand_dir,
+                        stackup_code=eff_stackup,
+                        engine=engine,
+                        grid_mil=cand_grid,
+                        seed=cand_seed,
+                        auto_resize_board=auto_resize_board if board_plan_path is None else False,
+                        board_plan_path=board_plan_path,
+                        with_ground_stitch=bool(strat.get("with_ground_stitch", False)),
+                    )
+                    dt = time.perf_counter() - t0
+                    compute_seconds += dt
+                    cand_metrics = measure_board_candidate(
+                        cand_dir,
+                        baseline_pcb=baseline_pcb,
+                        frozen_required_nets=frozen_required,
+                        vplan=vplan,
+                        layout_res=cand_layout,
+                        allow_outline_resize=(auto_resize_board and board_plan_path is None and not ((vplan or {}).get("immutable") or {}).get("preserve_outline", False)),
+                    )
+                except Exception as exc:  # keep failure in denominator!
+                    dt = time.perf_counter() - t0
+                    compute_seconds += dt
+                    records.append(
+                        {
+                            "round": rnd,
+                            "strategy": str(strat.get("id", f"cand_{rnd}")),
+                            "seed": cand_seed,
+                            "grid_mil": round(cand_grid, 3),
+                            "compute_s": round(dt, 4),
+                            "cum_wall_s": round(time.perf_counter() - t_wall_start, 4),
+                            "cum_proc_cpu_s": round(time.process_time() - t_proc_start, 4),
+                            "cum_tree_cpu_s": round(_cur_tree_cpu(), 4),
+                            "decision": "ERROR",
+                            "reason": f"{type(exc).__name__}:{exc}",
+                            "metrics": None,
+                        }
+                    )
+                    no_improve_streak += 1
+                    if no_improve_streak >= eff_stall_rounds:
+                        stop_reason = "STALL_ROUNDS_REACHED"
+                        break
+                    continue
+
+                cand_circuit_fixed = not any(
+                    v.get("code") == "IMMUTABLE_PAD_NETLIST_CHANGED" for v in cand_metrics["immutable_violations"]
+                )
+                geom_comparable = bool(cand_metrics.get("geometry_comparable", True) and cand_circuit_fixed)
+                dup_geom = bool(geom_comparable and cand_metrics["geometry_sha256"] in seen_geoms)
+                if geom_comparable:
+                    seen_geoms.add(cand_metrics["geometry_sha256"])
+
+                cmp = compare_candidates(best_metrics, cand_metrics)
+                cand_rec: dict[str, Any] = {
                     "round": rnd,
                     "strategy": str(strat.get("id", f"cand_{rnd}")),
                     "seed": cand_seed,
                     "grid_mil": round(cand_grid, 3),
                     "compute_s": round(dt, 4),
+                    "cum_wall_s": round(time.perf_counter() - t_wall_start, 4),
+                    "cum_proc_cpu_s": round(time.process_time() - t_proc_start, 4),
+                    "cum_tree_cpu_s": round(_cur_tree_cpu(), 4),
+                    "geometry_comparable": geom_comparable,
                     "duplicate_geometry": dup_geom,
                     "decision": cmp["decision"],
                     "reason": cmp["reason"],
                     "metrics": cand_metrics,
                 }
-            )
-            if cmp["better"]:
-                best_dir = cand_dir
-                best_metrics = cand_metrics
-                best_strategy_id = str(strat.get("id", f"cand_{rnd}"))
-                no_improve_streak = 0
-            else:
-                no_improve_streak += 1
-                if dup_geom and no_improve_streak >= eff_stall_rounds:
-                    stop_reason = "DUPLICATE_GEOMETRY_AND_STALL"
-                    break
-                if no_improve_streak >= eff_stall_rounds:
-                    stop_reason = "STALL_ROUNDS_REACHED"
-                    break
+                if cmp["better"] and track_anytime_replay and cand_metrics["passed"]:
+                    rep_ok_i, rep_cpu_i = _verify_candidate_replay_now(cand_dir, cand_metrics, f"r{rnd}")
+                    cand_rec["replay_verified"] = rep_ok_i
+                    cand_rec["replay_completed_tree_cpu_s"] = rep_cpu_i
+                records.append(cand_rec)
+                if cmp["better"]:
+                    best_dir = cand_dir
+                    best_metrics = cand_metrics
+                    best_strategy_id = str(strat.get("id", f"cand_{rnd}"))
+                    no_improve_streak = 0
+                    if stop_on_first_pass and best_metrics["passed"]:
+                        stop_reason = "FIRST_PASS_FOUND"
+                        break
+                else:
+                    no_improve_streak += 1
+                    if dup_geom and no_improve_streak >= eff_stall_rounds:
+                        stop_reason = "DUPLICATE_GEOMETRY_AND_STALL"
+                        break
+                    if no_improve_streak >= eff_stall_rounds:
+                        stop_reason = "STALL_ROUNDS_REACHED"
+                        break
 
         # Step 3: Independent replay verification on a fresh directory copy.
         replay_ok = True
         replay_geom_sha = best_metrics["geometry_sha256"]
+        replay_mismatch_fields: list[str] = []
         if replay_verify:
             replay_dir = root / "replay_verify"
             _copy_dir_clean(best_dir, replay_dir)
@@ -1757,23 +2518,29 @@ def optimize_board_candidates(
                 allow_outline_resize=(auto_resize_board and board_plan_path is None and not ((vplan or {}).get("immutable") or {}).get("preserve_outline", False)),
             )
             replay_geom_sha = replay_metrics["geometry_sha256"]
-            replay_ok = (
-                replay_geom_sha == best_metrics["geometry_sha256"]
-                and replay_metrics["immutable_violations"] == best_metrics["immutable_violations"]
-                and replay_metrics["copper_open_nets"] == best_metrics["copper_open_nets"]
-                and replay_metrics["copper_short_groups"] == best_metrics["copper_short_groups"]
-                and replay_metrics["missing_endpoint_nets"] == best_metrics["missing_endpoint_nets"]
-                and replay_metrics["connectivity_verified"] == best_metrics["connectivity_verified"]
-                and replay_metrics["unmeasured_connectivity"] == best_metrics["unmeasured_connectivity"]
-                and set(replay_metrics["unrouted_required_nets"]).issubset(set(best_metrics["unrouted_required_nets"]))
-                and replay_metrics["pcb_errors"] == best_metrics["pcb_errors"]
-                and replay_metrics["signoff4_errors"] == best_metrics["signoff4_errors"]
-                and replay_metrics["path_violations"] == best_metrics["path_violations"]
-                and replay_metrics["paths"] == best_metrics["paths"]
-                and replay_metrics["loop_violations"] == best_metrics["loop_violations"]
-                and replay_metrics["unmeasured_limits"] == best_metrics["unmeasured_limits"]
-                and (not best_metrics["passed"] or replay_metrics["passed"])
-            )
+            parity_checks = [
+                ("geometry_version", replay_metrics["geometry_version"] == best_metrics["geometry_version"]),
+                ("geometry_sha256", replay_geom_sha == best_metrics["geometry_sha256"]),
+                ("geometry_comparable", replay_metrics["geometry_comparable"] == best_metrics["geometry_comparable"]),
+                ("unmeasured_geometry", replay_metrics["unmeasured_geometry"] == best_metrics["unmeasured_geometry"]),
+                ("locked_net_signatures", replay_metrics["locked_net_signatures"] == best_metrics["locked_net_signatures"]),
+                ("immutable_violations", replay_metrics["immutable_violations"] == best_metrics["immutable_violations"]),
+                ("copper_open_nets", replay_metrics["copper_open_nets"] == best_metrics["copper_open_nets"]),
+                ("copper_short_groups", replay_metrics["copper_short_groups"] == best_metrics["copper_short_groups"]),
+                ("missing_endpoint_nets", replay_metrics["missing_endpoint_nets"] == best_metrics["missing_endpoint_nets"]),
+                ("connectivity_verified", replay_metrics["connectivity_verified"] == best_metrics["connectivity_verified"]),
+                ("unmeasured_connectivity", replay_metrics["unmeasured_connectivity"] == best_metrics["unmeasured_connectivity"]),
+                ("unrouted_required_nets", set(replay_metrics["unrouted_required_nets"]).issubset(set(best_metrics["unrouted_required_nets"]))),
+                ("pcb_errors", replay_metrics["pcb_errors"] == best_metrics["pcb_errors"]),
+                ("signoff4_errors", replay_metrics["signoff4_errors"] == best_metrics["signoff4_errors"]),
+                ("path_violations", replay_metrics["path_violations"] == best_metrics["path_violations"]),
+                ("paths", replay_metrics["paths"] == best_metrics["paths"]),
+                ("loop_violations", replay_metrics["loop_violations"] == best_metrics["loop_violations"]),
+                ("unmeasured_limits", replay_metrics["unmeasured_limits"] == best_metrics["unmeasured_limits"]),
+                ("verdict_not_regressed", (not best_metrics["passed"]) or replay_metrics["passed"]),
+            ]
+            replay_mismatch_fields = [fname for fname, ok_flag in parity_checks if not ok_flag]
+            replay_ok = not replay_mismatch_fields
 
         # Optional test hook to simulate concurrent external modification of source project.
         if callable(simulate_drift_hook):
@@ -1783,13 +2550,18 @@ def optimize_board_candidates(
         current_files_sha = digest(project_files(src))
         if current_files_sha != baseline_files_sha:
             wall_s = time.perf_counter() - t_wall_start
-            hashes = {"source_baseline": baseline_files_sha, "source_current": current_files_sha}
+            hashes = {
+                "source_baseline": baseline_files_sha,
+                "source_current": current_files_sha,
+                "geometry_version": GEOMETRY_FINGERPRINT_VERSION,
+            }
             verdict = decide("layout", "internal", {"SOURCE_DRIFT_GUARD"}, [check("SOURCE_DRIFT_GUARD", False, reason="SOURCE_DRIFT_DETECTED")], hashes)
             return {
                 **verdict,
                 "ok": False,
                 "status": "DRIFT_ABORTED",
                 "rolled_back": True,
+                "geometry_version": GEOMETRY_FINGERPRINT_VERSION,
                 "selected_strategy": best_strategy_id,
                 "stop_reason": "SOURCE_DRIFT_DETECTED",
                 "wall_seconds": round(wall_s, 4),
@@ -1804,10 +2576,13 @@ def optimize_board_candidates(
         final_src = best_dir if replay_ok else base_dir
         final_metrics = best_metrics if replay_ok else baseline_metrics
         _copy_dir_clean(final_src, dst)
+        selected_files_sha = digest(project_files(dst))
 
     wall_s = time.perf_counter() - t_wall_start
     hashes = {
         "source_baseline": baseline_files_sha,
+        "selected_files": selected_files_sha,
+        "geometry_version": GEOMETRY_FINGERPRINT_VERSION,
         "selected_geometry": final_metrics["geometry_sha256"],
         "replay_geometry": replay_geom_sha,
         "verification_plan": digest(vplan) if vplan else sha(b"none"),
@@ -1825,7 +2600,7 @@ def optimize_board_candidates(
         else (True if conn_verified else None)
     )
     rows = [
-        check("IMMUTABLE_CONSTRAINTS", not final_metrics["immutable_violations"]),
+        check("IMMUTABLE_CONSTRAINTS", not final_metrics["immutable_violations"], violations=final_metrics["immutable_violations"]),
         check(
             "COPPER_CONNECTIVITY",
             conn_result,
@@ -1837,7 +2612,7 @@ def optimize_board_candidates(
         ),
         check("ROUTING_COMPLETENESS", routing_result, unrouted=final_metrics["unrouted_count"], nets=final_metrics["unrouted_required_nets"]),
         check("HARD_CONSTRAINTS", final_metrics["hard_errors"] == 0, hard_errors=final_metrics["hard_errors"]),
-        check("REPLAY_PARITY", replay_ok),
+        check("REPLAY_PARITY", replay_ok, mismatch_fields=replay_mismatch_fields),
     ]
     req_rules = {"IMMUTABLE_CONSTRAINTS", "COPPER_CONNECTIVITY", "ROUTING_COMPLETENESS", "HARD_CONSTRAINTS", "REPLAY_PARITY"}
     if final_metrics.get("unmeasured_limits"):
@@ -1850,14 +2625,26 @@ def optimize_board_candidates(
                 items=final_metrics["unmeasured_limits"],
             )
         )
+    if final_metrics.get("unmeasured_geometry"):
+        req_rules.add("GEOMETRY_COMPARABILITY")
+        rows.append(
+            check(
+                "GEOMETRY_COMPARABILITY",
+                None,
+                reason="UNSUPPORTED_OR_CORRUPT_GEOMETRY",
+                items=final_metrics["unmeasured_geometry"],
+            )
+        )
     decision = decide("layout", "internal", req_rules, rows, hashes)
     return {
         **decision,
         "ok": decision["passed"],
         "status": "DELIVERED" if decision["passed"] else ("UNMEASURED" if decision["verdict"] == "UNMEASURED" else "INTERMEDIATE_FAIL"),
         "out_path": str(dst),
+        "geometry_version": GEOMETRY_FINGERPRINT_VERSION,
         "selected_strategy": best_strategy_id if replay_ok else str(base_strat.get("id", "A_baseline")),
         "rolled_back": rolled_back,
+        "replay_mismatch_fields": replay_mismatch_fields,
         "improved_over_baseline": best_strategy_id != str(base_strat.get("id", "A_baseline")) and replay_ok,
         "stop_reason": stop_reason,
         "wall_seconds": round(wall_s, 4),
@@ -1930,6 +2717,7 @@ def run_ab_benchmark(
                             or sel.get("unmeasured_connectivity")
                             or sel.get("immutable_violations")
                             or sel.get("unmeasured_limits")
+                            or sel.get("unmeasured_geometry")
                         )
                     )
                     rec = {
