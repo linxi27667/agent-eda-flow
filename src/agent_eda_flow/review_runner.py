@@ -146,6 +146,18 @@ def run_one_shot_review(
         },
     }
 
+    if report.get("verdict") in {"FAIL", "UNMEASURED"}:
+        from .failure_diagnosis import diagnose_failure_evidence
+
+        raw_review_findings: list[dict[str, Any]] = []
+        raw_review_findings.extend(netlist_res.get("errors") or [])
+        raw_review_findings.extend(physics_res.get("findings") or [])
+        if pcb_res:
+            raw_review_findings.extend(pcb_res.get("findings") or [])
+        if signoff_res:
+            raw_review_findings.extend(signoff_res.get("findings") or [])
+        report["diagnosis"] = diagnose_failure_evidence(raw_review_findings, report=report)
+
     if html_out is not None:
         html_out.parent.mkdir(parents=True, exist_ok=True)
         wb_html = render_signoff_workbench_html(

@@ -175,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--ibom", default=None, help="Optional output path for standalone ibom.html")
     p_auto.add_argument("--with-ground-stitch", action="store_true", help="Run collision-free 24.2/12.1 mil GND via stitching before final DRC")
     p_auto.add_argument("--optimize-candidates", action="store_true", help="Run W5 isolated multi-candidate lexicographic optimization with replay and drift guard")
+    p_auto.add_argument("--local-repair-patch", type=Path, default=None, help="Run R3 guarded local trace repair from a JSON patch spec into isolated --out directory")
     p_auto.add_argument("--verification-plan", type=Path, default=None, help="Optional agent-eda-flow/verification-plan/v1 JSON path")
     p_auto.add_argument("--max-rounds", type=int, default=None, help="Max W5 optimization rounds (default from plan or 3)")
     p_auto.add_argument("--max-wall-seconds", type=float, default=None, help="Wall-clock budget in seconds for W5 candidate search")
@@ -414,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wf.add_argument("--pcb-title", default=None)
     p_wf.add_argument("--spec", default=None, help="Optional path to design-spec.md")
     p_wf.add_argument("--fab-dir", default=None, help="Optional Gerber/BOM/CPL manufacturing directory")
+    p_wf.add_argument("--run-dir", default=None, help="Optional R5 out-of-tree orchestration run directory to inspect")
     p_wf.add_argument("--json", action="store_true")
 
     p_quality = sub.add_parser("quality-check", help="Verify datasheet evidence, actual schematic/PCB endpoints and assembly silk")
@@ -621,7 +623,18 @@ def main(argv: list[str] | None = None) -> int:
         ibom_p = Path(args.ibom) if args.ibom else None
         fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
         try:
-            if args.optimize_candidates or args.verification_plan is not None:
+            if args.local_repair_patch is not None:
+                from .local_repair import run_local_repair_from_spec
+
+                if op is None:
+                    raise ValueError("--local-repair-patch requires a separate --out directory")
+                al_res = run_local_repair_from_spec(
+                    Path(args.path),
+                    args.local_repair_patch,
+                    work_dir=op,
+                    vplan=args.verification_plan,
+                )
+            elif args.optimize_candidates or args.verification_plan is not None:
                 from .candidate_optimizer import optimize_board_candidates
 
                 if op is None:
@@ -1032,8 +1045,20 @@ def main(argv: list[str] | None = None) -> int:
             spec_path=Path(args.spec) if args.spec else None,
             fab_dir=Path(args.fab_dir) if args.fab_dir else None,
         )
+        if args.run_dir:
+            from .board_orchestrator import inspect_orchestration_status
+
+            wf_res["orchestration"] = inspect_orchestration_status(Path(args.run_dir))
         print(json.dumps(wf_res, ensure_ascii=False, indent=2))
-        return 1 if (wf_res.get("design_quality") or {}).get("ok") is False else 0
+        if (wf_res.get("design_quality") or {}).get("ok") is False:
+            return 1
+        if args.run_dir:
+            ov = str((wf_res.get("orchestration") or {}).get("verdict") or "UNMEASURED").upper()
+            if ov == "FAIL":
+                return 1
+            if ov == "UNMEASURED":
+                return 2
+        return 0
 
     if args.cmd == "quality-check":
         from .quality_gate import audit_design_quality, audit_project_quality, capture_footprint

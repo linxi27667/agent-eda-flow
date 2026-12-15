@@ -209,6 +209,7 @@ TOOLS: list[dict[str, Any]] = [
                 "ibom_out": {"type": "string"},
                 "with_ground_stitch": {"type": "boolean", "description": "Run collision-free GND via stitching before final DRC"},
                 "optimize_candidates": {"type": "boolean", "description": "Enable W5 isolated multi-candidate lexicographic optimization with replay & drift guard"},
+                "local_repair_patch": {"type": "string", "description": "Optional path to R3 guarded local trace repair JSON spec (requires separate out_path)"},
                 "verification_plan": {"type": "string", "description": "Optional path to agent-eda-flow/verification-plan/v1 JSON"},
                 "max_rounds": {"type": "integer"},
                 "max_wall_seconds": {"type": "number"},
@@ -640,6 +641,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "spec_path": {"type": "string"},
                 "fab_dir": {"type": "string"},
+                "run_dir": {"type": "string", "description": "Optional R5 out-of-tree orchestration run directory to inspect scope, next_step, blockers, and resume_point."},
                 "quality_gate": {"type": "boolean", "description": "Audit the datasheet, schematic, PCB and silk gate; includes legacy inspection."},
             },
             "required": ["project_path"],
@@ -904,6 +906,17 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             board_plan=bp,
         )
     if name == "eda_auto_layout":
+        if args.get("local_repair_patch"):
+            from .local_repair import run_local_repair_from_spec
+
+            if not args.get("out_path"):
+                raise ValueError("local_repair_patch requires an explicit separate out_path")
+            return run_local_repair_from_spec(
+                Path(args["project_path"]),
+                Path(args["local_repair_patch"]),
+                work_dir=Path(args["out_path"]),
+                vplan=Path(args["verification_plan"]) if args.get("verification_plan") else None,
+            )
         if args.get("optimize_candidates") or args.get("verification_plan"):
             from .candidate_optimizer import optimize_board_candidates
 
@@ -1199,11 +1212,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             from .quality_gate import audit_project_quality
 
             return audit_project_quality(Path(args["project_path"]), require=True)
-        return evaluate_workflow_gates(
+        res = evaluate_workflow_gates(
             Path(args["project_path"]),
             spec_path=Path(args["spec_path"]) if args.get("spec_path") else None,
             fab_dir=Path(args["fab_dir"]) if args.get("fab_dir") else None,
         )
+        if args.get("run_dir"):
+            from .board_orchestrator import inspect_orchestration_status
+
+            res["orchestration"] = inspect_orchestration_status(Path(str(args["run_dir"])))
+        return res
     if name == "eda_parts_search":
         if args.get("resolve"):
             res_ident = str(args["resolve"]).strip()

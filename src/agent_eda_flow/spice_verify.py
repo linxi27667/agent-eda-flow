@@ -1134,6 +1134,10 @@ def format_spice_report_markdown(report: dict[str, Any]) -> str:
 
 
 def write_spice_report(report: dict[str, Any], path: Path | None) -> dict[str, Any]:
+    if "diagnosis" not in report and report.get("verdict") in {"FAIL", "UNMEASURED"}:
+        from .failure_diagnosis import diagnose_failure_evidence
+
+        report["diagnosis"] = diagnose_failure_evidence(report=report)
     if path is None:
         return report
     md = Path(path)
