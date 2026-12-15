@@ -89,6 +89,18 @@ def test_v200_version_and_syslib_audited_catalog() -> None:
     assert len(by_lcsc["C2913192"]["pins"]) == 57
     assert "C330090" in by_lcsc, "PESD15VL2BT (C330090) must be in verified_ic_pinouts.json"
     assert "C2682774" in by_lcsc, "X32258MSB4SI (C2682774) must be in verified_ic_pinouts.json for offline CI"
+    for req_lcsc, req_label in (
+        ("C22387510", "ESP32-P4NRW32"),
+        ("C6908287", "ESP32-C6FH4"),
+        ("C78988", "SY8089AAAC"),
+        ("C141836", "TLV62569DBVR"),
+        ("C485154", "TLV74325PDBVR"),
+        ("C485152", "TLV74318PDBVR"),
+        ("C143164", "SMBJ33CA"),
+        ("C356744", "SMAJ33CA"),
+        ("C511856", "SS310SMA"),
+    ):
+        assert req_lcsc in by_lcsc, f"{req_label} ({req_lcsc}) must be in verified_ic_pinouts.json for offline CI"
 
     # Guard against offline CI drift: EVERY multi-pin part in industrial_blocks.json MUST exist in verified_ic_pinouts.json!
     blocks = json.loads((DATA_DIR / "industrial_blocks.json").read_text(encoding="utf-8"))["blocks"]
