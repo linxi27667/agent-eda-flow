@@ -24,11 +24,9 @@ Covers all pre-flight tool gaps surfaced during MixDeck-H7 preparation:
 from __future__ import annotations
 
 import copy
-import json
 import zipfile
 from pathlib import Path
 
-from agent_eda_flow.board_plan import load_board_plan
 from agent_eda_flow.eprj3_parser import (
     ParsedPcb,
     PcbComponent,
@@ -36,19 +34,13 @@ from agent_eda_flow.eprj3_parser import (
     PcbPour,
     PcbTrack,
     PcbVia,
-    active_copper_layers,
-    load_project_docs,
-    parse_pcb_from_docs,
 )
 from agent_eda_flow.handoff import generate_handoff_bundle, verify_firmware_pin_contract
 from agent_eda_flow.mcu_pinmux_validator import validate_mcu_and_board_pinmux
 from agent_eda_flow.pcb_audit import audit_pcb_geometry
-from agent_eda_flow.pcb_writer import PcbPatch, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
-from agent_eda_flow.sch_builder import build_schematic_from_spec
 from agent_eda_flow.signoff_engine import render_signoff_layers_svg, run_production_signoff
 from agent_eda_flow.tapeout_signoff import (
     _classify_gerber_copper_layer,
-    export_golden_fab_bundle,
     load_fab_package,
     run_tapeout_signoff_file,
     synthesize_golden_fab_package,
@@ -242,7 +234,7 @@ def test_stm32h743zit6_pinmux_vcap_and_qspi_sai1_conflict_self_heal():
     assert any("PF7" in h for h in af_errs[0].get("relocate_hints", []))
 
 
-def test_independent_six_layer_pcb_fab_signoff_and_missing_g3_g4_failure(tmp_path: Path):
+def test_independent_six_layer_pcb_fab_signoff_and_missing_g3_g4_failure(tmp_path: Path, six_layer_board, fab6):
     # 1. Verify Gerber extension classification for 6-layer files including native InnerLayer3/4 names
     sample_names = [
         "Gerber_TopLayer.GTL",
@@ -254,140 +246,7 @@ def test_independent_six_layer_pcb_fab_signoff_and_missing_g3_g4_failure(tmp_pat
     ]
     assert [_classify_gerber_copper_layer(n) for n in sample_names] == [1, 2, 15, 16, 17, 18]
 
-    # 2. Build a real 6-layer .eprj3 project via sch_builder (board.layers = 6, stackup = JLC06161H-3313)
-    proj_dir = tmp_path / "six_layer_demo"
-    spec = {
-        "schema": "agent-eda-flow/sch-spec/v1",
-        "board_name": "SixLayer_Audio_Probe",
-        "board": {"width_mil": 1800, "height_mil": 1200, "layers": 6, "stackup": "JLC06161H-3313"},
-        "sheets": ["01_SixLayer_Core"],
-        "blocks": [{"id": "blk_core", "title": "6L Core", "sheet": 1}],
-        "parts": [
-            {
-                "id": "R1",
-                "lcsc": "C17414",
-                "value": "10k",
-                "footprint": "R0603",
-                "sheet": 1,
-                "block": "blk_core",
-                "pins": {"1": "VDD3V3", "2": "SIG_L4_BUS"},
-            },
-            {
-                "id": "R2",
-                "lcsc": "C17414",
-                "value": "10k",
-                "footprint": "R0603",
-                "sheet": 1,
-                "block": "blk_core",
-                "pins": {"1": "SIG_L4_BUS", "2": "GND"},
-            },
-            {
-                "id": "C1",
-                "lcsc": "C14663",
-                "value": "100nF",
-                "footprint": "C0603",
-                "sheet": 1,
-                "block": "blk_core",
-                "pins": {"1": "VDD3V3", "2": "GND"},
-            },
-        ],
-    }
-    sb = build_schematic_from_spec(spec, proj_dir, use_client_lib=False)
-    assert sb["ok"] is True, sb
-
-    pcb_seed = parse_pcb_from_docs(load_project_docs(proj_dir))
-    assert active_copper_layers(pcb_seed) == [1, 2, 15, 16, 17, 18]
-
-    # 3. Validate 6-layer BoardPlan (`JLC06161H-3313`) against the clean 6-layer seed
-    plan_file = tmp_path / "six_layer_plan.json"
-    plan_file.write_text(
-        json.dumps(
-            {
-                "schema": "agent-eda-flow/board-plan/v1",
-                "stackup": "JLC06161H-3313",
-                "fabrication": {
-                    "min_track_mil": 6.0,
-                    "copper_clearance_mil": 6.0,
-                    "edge_clearance_mil": 15.0,
-                    "min_drill_mil": 12.0,
-                    "min_hole_gap_mil": 12.0,
-                    "min_annular_ring_mil": 5.0,
-                    "source": {
-                        "url": "https://jlcpcb.com/capabilities/pcb-capabilities",
-                        "section": "6-Layer 1oz",
-                        "basis": "Standard 6-layer rules",
-                    },
-                },
-                "nets": [
-                    {
-                        "name": "SIG_L4_BUS",
-                        "min_width_mil": 6.0,
-                        "priority": True,
-                        "layers": [1, 16, 17, 2],
-                        "source": {
-                            "url": "https://jlcpcb.com/capabilities/pcb-capabilities",
-                            "section": "Inner signal",
-                            "basis": "Route on inner L3/L4",
-                        },
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    bp = load_board_plan(plan_file)
-    bp.validate_board(pcb_seed)
-
-    # 4. Route SIG_L4_BUS explicitly through plated through-vias onto inner layer 17 (G3),
-    #    route VDD3V3 on inner layer 16 (G2), and pour solid GND planes on L2 (15) & L5 (18)!
-    p_r1_1 = next(p for p in pcb_seed.components["R1"].pads if p.net == "VDD3V3")
-    p_r1_2 = next(p for p in pcb_seed.components["R1"].pads if p.net == "SIG_L4_BUS")
-    p_r2_1 = next(p for p in pcb_seed.components["R2"].pads if p.net == "SIG_L4_BUS")
-    p_r2_2 = next(p for p in pcb_seed.components["R2"].pads if p.net == "GND")
-    p_c1_1 = next(p for p in pcb_seed.components["C1"].pads if p.net == "VDD3V3")
-    p_c1_2 = next(p for p in pcb_seed.components["C1"].pads if p.net == "GND")
-
-    bx1, by1, bx2, by2 = pcb_seed.board_bbox
-    pour_poly = [(bx1 + 30.0, by1 + 30.0), (bx2 - 30.0, by1 + 30.0), (bx2 - 30.0, by2 - 30.0), (bx1 + 30.0, by2 - 30.0)]
-
-    v_sig_a = (p_r1_2.x, p_r1_2.y - 80.0)
-    v_sig_b = (p_r2_1.x, p_r2_1.y - 80.0)
-    v_vdd_a = (p_r1_1.x, p_r1_1.y + 160.0)
-    v_vdd_b = (p_c1_1.x, p_c1_1.y + 160.0)
-    v_gnd_a = (p_r2_2.x, p_r2_2.y + 80.0)
-    v_gnd_b = (p_c1_2.x, p_c1_2.y - 80.0)
-
-    patch = PcbPatch(
-        tracks=[
-            # SIG_L4_BUS: L1 stub -> via -> L4(17, G3) inner trace -> via -> L1 stub
-            TrackSpec("SIG_L4_BUS", 1, p_r1_2.x, p_r1_2.y, v_sig_a[0], v_sig_a[1], 8.0),
-            TrackSpec("SIG_L4_BUS", 17, v_sig_a[0], v_sig_a[1], v_sig_b[0], v_sig_b[1], 8.0),
-            TrackSpec("SIG_L4_BUS", 1, v_sig_b[0], v_sig_b[1], p_r2_1.x, p_r2_1.y, 8.0),
-            # VDD3V3: L1 stub -> via -> L3(16, G2) inner trace -> via -> L1 stub
-            TrackSpec("VDD3V3", 1, p_r1_1.x, p_r1_1.y, v_vdd_a[0], v_vdd_a[1], 12.0),
-            TrackSpec("VDD3V3", 16, v_vdd_a[0], v_vdd_a[1], v_vdd_b[0], v_vdd_b[1], 12.0),
-            TrackSpec("VDD3V3", 1, v_vdd_b[0], v_vdd_b[1], p_c1_1.x, p_c1_1.y, 12.0),
-            # GND: L1 stubs into through-vias anchored to solid L2(15) & L5(18) planes
-            TrackSpec("GND", 1, p_r2_2.x, p_r2_2.y, v_gnd_a[0], v_gnd_a[1], 12.0),
-            TrackSpec("GND", 1, p_c1_2.x, p_c1_2.y, v_gnd_b[0], v_gnd_b[1], 12.0),
-        ],
-        vias=[
-            ViaSpec("SIG_L4_BUS", v_sig_a[0], v_sig_a[1], 24.2, 12.1),
-            ViaSpec("SIG_L4_BUS", v_sig_b[0], v_sig_b[1], 24.2, 12.1),
-            ViaSpec("VDD3V3", v_vdd_a[0], v_vdd_a[1], 24.2, 12.1),
-            ViaSpec("VDD3V3", v_vdd_b[0], v_vdd_b[1], 24.2, 12.1),
-            ViaSpec("GND", v_gnd_a[0], v_gnd_a[1], 24.2, 12.1),
-            ViaSpec("GND", v_gnd_b[0], v_gnd_b[1], 24.2, 12.1),
-        ],
-        pours=[
-            PourSpec("GND", 15, pour_poly, "POUR_L2_SOLID_GND", order=0),
-            PourSpec("GND", 18, pour_poly, "POUR_L5_SOLID_GND", order=0),
-        ],
-    )
-    write_pcb_patch(proj_dir, patch)
-
-    pcb_6l = parse_pcb_from_docs(load_project_docs(proj_dir))
-    assert active_copper_layers(pcb_6l) == [1, 2, 15, 16, 17, 18]
+    proj_dir, pcb_6l = six_layer_board
 
     # 5. pcb_audit must ALLOW L3(16)/L4(17) inner signal traces on 6L, while blocking signal tracks on solid L2(15)/L5(18)
     aud_clean = audit_pcb_geometry(pcb_6l)
@@ -406,9 +265,8 @@ def test_independent_six_layer_pcb_fab_signoff_and_missing_g3_g4_failure(tmp_pat
     assert "L5 — Inner4" in svg_6l
     assert "L6 — Bottom" in svg_6l
 
-    # 7. Export golden 6-layer RS-274X Gerber ZIP + DRL + BOM + CPL -> full 4-source signoff MUST PASS!
-    fab_dir = tmp_path / "fab_6l"
-    exported = export_golden_fab_bundle(proj_dir, fab_dir)
+    # 7. Explicit GND paths on both inner layers, plus DRL, BOM and CPL.
+    exported, _, _ = fab6
     with zipfile.ZipFile(exported["gerber_zip"], "r") as zf:
         names = set(zf.namelist())
     assert set(sample_names).issubset(names), names

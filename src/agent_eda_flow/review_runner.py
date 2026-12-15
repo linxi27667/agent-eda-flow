@@ -19,6 +19,7 @@ from .audit import audit_enet_data
 from .bom_optimizer import optimize_bom_from_enet
 from .eprj3_bridge import run_full_eprj3_gates
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
+from .evidence import digest, project_files, sha
 from .handoff import generate_handoff_bundle
 from .ibom import render_ibom_html
 from .lens import render_contact_sheet_svg, render_signoff_workbench_html
@@ -27,6 +28,7 @@ from .physics_solver import solve_schematic_physics
 from .si_pi_engine import audit_pcb_power_integrity
 from .signoff_engine import render_signoff_layers_svg, run_production_signoff
 from .spec_gate import validate_design_spec
+from .verdict import check, decide
 
 
 def run_one_shot_review(
@@ -93,21 +95,25 @@ def run_one_shot_review(
     eprj3_gates: dict[str, Any] | None = None
     if (project_path.is_dir() and any(project_path.glob("*.eprj3"))) or project_path.suffix.lower() == ".eprj3":
         edir = project_path if project_path.is_dir() else project_path.parent
-        eprj3_gates = run_full_eprj3_gates(edir)
+        try:
+            eprj3_gates = run_full_eprj3_gates(edir)
+        except (OSError, RuntimeError):
+            eprj3_gates = {"passed": None}
 
-    overall_passed = (
-        (spec_res["passed"] if spec_res else True)
-        and netlist_res["passed"]
-        and physics_res["passed"]
-        and (pcb_res["passed"] if pcb_res else True)
-        and (eprj3_gates["passed"] if eprj3_gates else True)
-    )
-
+    requested = {"netlist": netlist_res, "physics": physics_res}
+    if spec_path:
+        requested["spec"] = spec_res
+    if has_pcb:
+        requested.update(pcb=pcb_res, fourth_order_signoff=signoff_res)
+    if eprj3_gates is not None:
+        requested["eprj3"] = eprj3_gates
+    rows = [check(name, value.get("passed") if value else None) for name, value in requested.items()]
+    hashes = {"board": digest(project_files(project_path))}
+    if spec_path:
+        hashes["spec"] = sha(spec_path.read_bytes())
     cap = 5 if compact else 15
     report: dict[str, Any] = {
-        "passed": overall_passed,
-        "verdict": "PASS" if overall_passed else "FAIL",
-        "exit_code": 0 if overall_passed else 1,
+        **decide("design", "internal", set(requested), rows, hashes),
         "project_path": str(project_path),
         "executive_summary": {
             "spec_passed": spec_res["passed"] if spec_res else None,

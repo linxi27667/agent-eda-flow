@@ -1101,7 +1101,7 @@ def evaluate_workflow_gates(
         ]
         return {
             "project_path": str(project_path),
-            "project_exists": False,
+            "project_exists": False, "scope": "progress", "eligible_for_release": False,
             "entry_mode": "greenfield_from_zero",
             "skip_phases": [],
             "start_at_phase": 0 if not spec_ok else 1,
@@ -1440,7 +1440,7 @@ def evaluate_workflow_gates(
 
     return {
         "project_path": str(project_path),
-        "project_exists": True,
+        "project_exists": True, "scope": "progress", "eligible_for_release": False,
         "runtime": runtime_identity(),
         "target_board_uuid": pcb.uuid,
         "design_quality": design_quality,
@@ -1663,11 +1663,11 @@ def build_agent_roadmap(
         "phases": phases,
         "codebase_architecture": {
             "Phase 0 (Env/Rules/Catalog)": ["env_paths.py", "spec_gate.py", "parts_catalog.py", "si_pi_engine.py", "eda_client_bridge.py"],
-            "Phase 1 (Schematic Synthesis & Audit)": ["sch_builder.py", "sch_engine.py", "sch_kit.py", "blocks.py", "mcu_pinmux_validator.py", "audit.py", "physics_solver.py", "spice_gen.py", "live_sch_sdk.py", "lib_builder.py"],
+            "Phase 1 (Schematic Synthesis & Audit)": ["sch_builder.py", "sch_engine.py", "sch_kit.py", "blocks.py", "module_contracts.py", "mcu_pinmux_validator.py", "audit.py", "physics_solver.py", "spice_gen.py", "spice_verify.py", "live_sch_sdk.py", "lib_builder.py"],
             "Phase 2 (Rule-Driven Layout & Macros)": ["board_plan.py", "pin_swap.py", "pcb_placer.py", "workflow_compiler.py"],
             "Phase 3 (Rule-Driven Routing)": ["pcb_router.py", "specctra_dsn.py"],
             "Phase 4 (Silkscreen Placement)": ["pcb_placer.py (solve_pcb_silkscreen)", "signoff_engine.py (audit_silkscreen_quality)"],
-            "Phase 5 (Final Polish, Pour, DRC, LVS & Handoff)": ["auto_layout.py", "review_runner.py", "pcb_audit.py", "signoff_engine.py", "tapeout_signoff.py", "native_board.py", "lens.py", "ibom.py", "diff_engine.py", "handoff.py"],
+            "Phase 5 (Final Polish, Pour, DRC, LVS & Handoff)": ["auto_layout.py", "candidate_optimizer.py", "review_runner.py", "pcb_audit.py", "signoff_engine.py", "tapeout_signoff.py", "native_board.py", "lens.py", "ibom.py", "diff_engine.py", "handoff.py"],
             "Platform & Agent Plumbing": ["cli.py", "mcp_server.py", "mcp_installer.py", "eprj3_parser.py", "pcb_writer.py", "eprj3_bridge.py", "bom_optimizer.py"],
         },
     }

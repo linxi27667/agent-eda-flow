@@ -289,10 +289,23 @@ def format_signoff_summary_markdown(report: dict[str, Any]) -> str:
     s = report.get("summary") or {}
     prov = report.get("provenance") or {}
     verdict = report.get("verdict", "UNKNOWN")
+    def score(key, expected=0):
+        if s.get(key) is None:
+            return "UNMEASURED"
+        if s[key] != expected:
+            return "FAIL"
+        if key == "lvs_error_count" and report.get("unmeasured_gates"):
+            return "UNMEASURED"
+        if key == "lint_errors" and s.get("lint_score") != 100:
+            return "FAIL" if s.get("lint_score") is not None else "UNMEASURED"
+        return "PASS"
+
     lines = [
         f"# Tapeout Sign-Off Card — `{report.get('pcb_title', 'PCB')}`",
         "",
         f"- **Verdict**: `{verdict}` (`exit_code={report.get('exit_code')}`, `completeness={report.get('completeness')}`)",
+        f"- Scope · {report.get('scope')} / {report.get('source_kind')} · release eligible = false",
+        f"- Missing · {', '.join(report.get('missing', [])) or 'none'}",
         f"- **Gate Summary**: `{s.get('gate_summary', 'N/A')}`",
         f"- **Tool / Artifact Version**: current `v{prov.get('current_version', _current_tool_version())}` | "
         f"artifact `{('v' + prov['artifact_version']) if prov.get('artifact_version') else 'UNKNOWN/LEGACY'}` | "
@@ -304,18 +317,18 @@ def format_signoff_summary_markdown(report: dict[str, Any]) -> str:
         "",
         "| Gate | Result | Details |",
         "|---|---|---|",
-        f"| 4-Source / 3D Copper LVS | `{'PASS' if s.get('lvs_error_count', 0) == 0 else 'FAIL'}` | "
+        f"| 4-Source / 3D Copper LVS | `{score('lvs_error_count')}` | "
         f"components={s.get('pcb_components', 0)}, fitted={s.get('expected_fitted_count', 0)}, "
         f"dnp={s.get('expected_dnp_count', 0)}, internal_lvs={s.get('internal_pcb_lvs_verified')} |",
-        f"| Schematic ERC (`erc.js`) | `{'PASS' if s.get('erc_errors', 0) == 0 else 'FAIL'}` | "
+        f"| Schematic ERC (`erc.js`) | `{score('erc_errors')}` | "
         f"errors={s.get('erc_errors', 'N/A')}, warnings={s.get('erc_warnings', 'N/A')} |",
-        f"| Schematic Layout Lint (`lint-layout.js`) | `{'PASS' if (s.get('lint_errors', 0) == 0 and (s.get('lint_score') in (None, 100))) else 'FAIL'}` | "
+        f"| Schematic Layout Lint (`lint-layout.js`) | `{score('lint_errors')}` | "
         f"score={s.get('lint_score', 'N/A')}/100, errors={s.get('lint_errors', 'N/A')}, warnings={s.get('lint_warnings', 'N/A')} |",
-        f"| PCB Physical DRC (`drc.js`) | `{'PASS' if s.get('drc_errors', 0) == 0 else 'FAIL'}` | "
+        f"| PCB Physical DRC (`drc.js`) | `{score('drc_errors')}` | "
         f"score={s.get('drc_score', 'N/A')}/100, errors={s.get('drc_errors', 'N/A')}, warnings={s.get('drc_warnings', 'N/A')} |",
-        f"| SCH ↔ PCB Netcheck (`netcheck.js`) | `{'PASS' if s.get('netcheck_ok', True) else 'FAIL'}` | "
+        f"| SCH ↔ PCB Netcheck (`netcheck.js`) | `{score('netcheck_ok', True)}` | "
         f"netcheck_ok={s.get('netcheck_ok', 'N/A')} |",
-        f"| PCB 10-Gate EMC / DFM Audit | `{'PASS' if s.get('pcb_10gate_passed', True) else 'FAIL'}` | "
+        f"| PCB 10-Gate EMC / DFM Audit | `{score('pcb_10gate_passed', True)}` | "
         f"errors={s.get('pcb_10gate_errors', 'N/A')}, warnings={s.get('pcb_10gate_warnings', 'N/A')} |",
         "",
     ]
@@ -327,18 +340,73 @@ def format_signoff_summary_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- {w}")
         lines.append("")
 
+    if native:=report.get("native_batch"):
+        lines.extend(["## Native batch", "",
+                      f"- {native['id']} · revision {native['revision']} · client {native['client_version']}",
+                      f"- Native schematic warnings {native['sch_warnings']} · PCB violations {native['pcb_violations']}",
+                      f"- Compared connected pins {native['netlist']['native_connected_pins']} · project `{native['project_id']}`", ""])
+    if review:=report.get("release_review"):
+        lines.extend([f"- Review SHA-256 · `{review['sha256']}` · approval matches {review['approval_matches']}",""])
+    artwork = report.get("artwork") or {}
+    planes=artwork.get("plane_verification") or {}
+    if planes.get("intent")=="declared":
+        lines.extend(["## Reference planes",""])
+        for row in planes["planes"]:
+            minimum=(row.get("features") or {}).get("minimum_sample") or {}
+            lines.append(f"- LID {row['layer']} · {row['net']} · common island {row['common_island']} · "
+                         f"sampled width {minimum.get('width_mm','unmeasured')} mm at {minimum.get('at_mm','-')}")
+            for path in row["paths"]:
+                lines.append(f"  - {path['net']} · uncovered {path['uncovered_mm']} mm · excluded {path['excluded_mm']} mm")
+        lines.append("")
+    elif artwork.get("geometry_sha256"):
+        lines.extend(["- Reference-plane intent unmeasured. No explicit plan evaluated.",""])
+    if artwork.get("geometry_sha256"):
+        lines.extend(["## Finished copper", "",
+                      f"- {artwork['component_count']} components · {artwork['engine']}",
+                      f"- Copper SHA-256 · `{artwork['geometry_sha256']}`",
+                      f"- Grid {artwork['precision']['grid']} nm · sag {artwork['precision']['chord_sag']} nm · bounds agree"])
+        if artwork.get("details"):
+            details = artwork["details"]
+            lines.append(f"- Reference · {details['reference_status']}")
+            if details.get("reference_findings"):
+                lines.append(f"- Reference findings · {', '.join(details['reference_findings'])}")
+        for rule in artwork.get("exemptions", []):
+            lines.append(f"- Bridge · {', '.join(rule['pins'])} · {rule['source']}")
+        lines.append("")
+
     findings = report.get("findings") or []
-    lines.append(f"## Blocking / Error Findings ({len(findings)})")
-    lines.append("")
-    if not findings:
-        lines.append("- None.")
-    else:
-        for f in findings[:40]:
+    for title, severities in (("Blocking / Error Findings", {"blocker", "error"}), ("Warnings", {"warning"})):
+        group = [f for f in findings if f.get("severity") in severities]
+        lines.extend([f"## {title} ({len(group)})", ""])
+        if not group:
+            lines.append("- None.")
+        for f in group[:40]:
             ref_lbl = f.get("ref") or f.get("item") or "N/A"
             msg_txt = f.get("message") or f.get("msg") or ""
-            x_mm = f.get("x_mm")
-            y_mm = f.get("y_mm")
-            coord_s = f" @ ({x_mm}, {y_mm}) mm" if (x_mm is not None and y_mm is not None) else ""
-            lines.append(f"- **[{f.get('severity', '').upper()}] `{f.get('code')}`** (`{ref_lbl}`{coord_s}): {msg_txt}")
-    lines.append("")
+            x_mm, y_mm = f.get("x_mm"), f.get("y_mm")
+            coord_s = f" @ ({x_mm}, {y_mm}) mm" if x_mm is not None and y_mm is not None else ""
+            code = f.get("code") or f.get("rule")
+            lines.append(f"- **[{f['severity'].upper()}] `{code}`** (`{ref_lbl}`{coord_s}): {msg_txt}")
+            if f.get("objects"):
+                source = f["objects"][0]
+                obj = source["kind"]
+                if "operation" in source:
+                    obj = f"object {source['operation']} ({obj}, {source['polarity']})"
+                lines.append(f"  - Layer {source['layer']} · `{source['file']}` · line {source['line']} · {obj}")
+            elif f.get("line"):
+                lines.append(f"  - Layer {f.get('layer', '-')} · line {f['line']} · `{f.get('command', '')}`")
+            if f.get("pins"):
+                lines.append(f"  - Terminals · {', '.join(f.get('direct_pins') or f['pins'])}")
+                others = sorted(set(f["pins"]) - set(f.get("direct_pins") or f["pins"]))
+                if others:
+                    lines.append(f"  - Also affected · {', '.join(others)}")
+            if f.get("risk"):
+                lines.append(f"  - Risk · {f['risk']} · gap {f.get('gap_nm', 'unknown')} nm")
+            if f.get("detail_svg"):
+                lines.append(f"  - [Inspect copper detail](<{f['detail_svg']}>)")
+            if f.get("review"):
+                lines.append(f"  - {f['review']}")
+        if len(group) > 40:
+            lines.append(f"- {len(group) - 40} more in the full JSON report.")
+        lines.append("")
     return "\n".join(lines)

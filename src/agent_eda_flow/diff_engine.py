@@ -234,6 +234,19 @@ def render_eco_markdown(diff_report: dict[str, Any]) -> str:
             "",
         ]
     )
+    ci = diff_report.get("contract_impact")
+    if isinstance(ci, dict):
+        lines.extend(
+            [
+                "## 四、模块契约变更影响与失效证据",
+                "",
+                f"- 受影响模块 ({len(ci.get('affected_modules') or [])}): `{ci.get('affected_modules') or []}`",
+                f"- 失效证据清单: `{ci.get('invalidated_evidence') or []}`",
+                f"- 需复核固件项: `{ci.get('firmware_items_to_recheck') or []}`",
+                f"- 必重跑验收项: `{ci.get('required_retests') or []}`",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -244,6 +257,7 @@ def diff_projects(
     *,
     board_plan_path: Path | None = None,
     eco_md_out: Path | None = None,
+    module_contracts_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compare two `.eprj3` or `.epro2` snapshots with Red/Green SVG, high-risk ECO triage & anchor-lock proof."""
     old_enet = extract_enet_from_project(old_path)
@@ -476,9 +490,54 @@ def diff_projects(
         "pcb_diff": pcb_diff,
     }
 
+    if module_contracts_path is not None:
+        from .module_contracts import analyze_contract_change_impact
+
+        result["contract_impact"] = analyze_contract_change_impact(old_enet, new_enet, module_contracts_path)
+
     if eco_md_out is not None:
         eco_md_out.parent.mkdir(parents=True, exist_ok=True)
         eco_md_out.write_text(render_eco_markdown(result), encoding="utf-8")
         result["eco_markdown"] = str(eco_md_out.resolve())
 
+    return result
+
+
+def write_artwork_details(report_path, pcb, copper, conflicts, reference):
+    """Render both inputs independently. A reference can never repair or change a verdict."""
+    from .artwork_lvs import inspect
+    from .evidence import sha
+    from .lens import render_artwork_detail
+
+    report_path = Path(report_path)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    panel = None
+    result = {"files": [], "reference_status": "not supplied"}
+    if reference is not None:
+        result["reference_status"] = "unavailable"
+        result["reference_hashes"] = reference.hashes
+        if (
+            not reference.issues
+            and set(reference.copper_layers) == set(copper.layers)
+            and (not pcb.vias or reference.drills)
+        ):
+            details, issues, other = inspect(pcb, reference)
+            if other is not None:
+                panel = other
+                result["reference_status"] = "comparison only"
+                result["reference_findings"] = [item["code"] for item in issues]
+                result["reference_geometry"] = details["geometry_sha256"]
+    for index, issue in enumerate(conflicts, 1):
+        lid = issue.get("layer")
+        if lid not in copper.layers or issue.get("x_mm") is None or "bbox_mm" not in issue:
+            continue
+        panels = [("A   Inspected artwork", copper)]
+        if panel is not None:
+            panels.append(("B   Reference artwork", panel))
+        path = report_path.with_name(f"{report_path.stem}.copper-{index:03}.svg")
+        svg = render_artwork_detail(pcb, issue, panels)
+        path.write_bytes(svg.encode())
+        issue["detail_svg"] = path.name
+        issue["evidence"].append(path.name)
+        result["files"].append({"name": path.name, "sha256": sha(path.read_bytes())})
     return result

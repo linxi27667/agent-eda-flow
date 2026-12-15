@@ -25,7 +25,9 @@
         "faulty_bom_savings_cny": 80.0,
         "faulty_pcb_errors": 2,
         "fixed_adc_v": 2.182,
-        "fixed_passed": true
+        "fixed_passed": false,
+        "fixed_pcb_errors": 0,
+        "fixed_signoff_errors": 7
       },
       "answer_checks": ["12", "80", "2.18"]
     },

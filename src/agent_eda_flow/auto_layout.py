@@ -24,6 +24,7 @@ from zipfile import BadZipFile
 from .board_plan import BoardPlan, load_board_plan, verify_board_plan
 from .eprj3_bridge import run_eprj3_script, run_full_eprj3_gates
 from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
+from .evidence import digest, project_files
 from .ibom import export_ibom_html
 from .native_board import run_native_board_action, verify_gerber_archive
 from .pcb_audit import audit_pcb_file
@@ -33,6 +34,7 @@ from .pcb_writer import PcbPatch, write_pcb_patch
 from .provenance import check_artifact_freshness, record_build_provenance
 from .si_pi_engine import audit_pcb_power_integrity, build_stackup_design_profile
 from .signoff_engine import run_ground_stitch_file
+from .verdict import check, decide
 
 
 def run_autonomous_layout(
@@ -315,13 +317,15 @@ def _run_board_plan(
             shutil.copytree(src, template)
             native_prepare = run_native_board_action(template, "prepare")
             if native_prepare.get("passed") is not True:
-                return {"ok": False, "stage": "native_seed", "native": native_prepare}
+                return {**decide("layout", "internal", {"native_seed"}, [check("native_seed", False)]),
+                        "ok": False, "stage": "native_seed", "native": native_prepare}
             normalized = parse_pcb_from_docs(load_project_docs(template))
             if normalized.board_outline != source_pcb.board_outline or _physical_netlist(
                 normalized
             ) != _physical_netlist(source_pcb):
                 return {
                     "ok": False,
+                    **decide("layout", "internal", {"native_seed"}, [check("native_seed", False)]),
                     "stage": "native_seed",
                     "error": "Native synchronization changed the seed outline or pad-net assignments",
                     "native": native_prepare,
@@ -455,7 +459,10 @@ def _run_board_plan(
                 if native["passed"]:
                     published = native_copy
             result["signoff"]["native"] = native
-            result["ok"] &= native["passed"]
+            result.update(decide("layout", "internal", {*result["required_checks"], "native"},
+                                 [*result["checks"], check("native", native["passed"])], result["input_hashes"]))
+            result["ok"] = result["signoff"]["all_gates_passed"] = result["passed"]
+            result["signoff"]["gate_summary"] = f"{result['verdict']} | native={native['passed']}"
         shutil.copytree(published, out)
     record_build_provenance(
         out,
@@ -473,6 +480,7 @@ def _run_board_plan(
         },
     )
 
+    result["input_hashes"]["board"] = digest(project_files(out))
     result["target_path"] = str(out)
     for stage in ("placement", "routing", "silkscreen"):
         if "written_path" in result[stage]:
@@ -617,12 +625,14 @@ def _route_and_verify(
     drc_score = int(drc_data.get("score", 0)) if isinstance(drc_data, dict) else None
     eprj3_passed = bool(eprj3_gates["passed"]) if eprj3_gates is not None else None
 
-    overall_ok = (
-        bool(route_res.get("ok"))
-        and bool(pcb_audit_res.get("passed"))
-        and (bool(eprj3_gates["passed"]) if eprj3_gates is not None else True)
-        and (planned_checks["passed"] if planned_checks is not None else True)
-    )
+    stages = {"route": route_res.get("ok"), "pcb": pcb_audit_res.get("passed")}
+    if eprj3_gates is not None:
+        stages["eprj3"] = eprj3_passed
+    if planned_checks is not None:
+        stages["plan"] = planned_checks["passed"]
+    decision = decide("layout", "internal", set(stages), [check(k, v) for k, v in stages.items()],
+                      {"board": digest(project_files(work_target))})
+    overall_ok = decision["passed"]
 
     route_str = f"{route_res.get('connections_routed', 0)}/{route_res.get('connections_total', 0)}"
     pcb_err = pcb_audit_res["summary"]["error_count"]
@@ -648,7 +658,7 @@ def _route_and_verify(
     gate_summary = " | ".join(gate_parts)
 
     result = {
-        "ok": overall_ok,
+        **decision, "ok": overall_ok,
         "target_path": str(work_target),
         "provenance": provenance,
         "stale_warnings": provenance.get("warnings") or [],

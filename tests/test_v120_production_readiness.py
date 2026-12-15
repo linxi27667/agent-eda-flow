@@ -211,6 +211,11 @@ def test_v120_subcircuit_macros_and_full_4source_fab_signoff_on_industrial_board
         cpl_path=Path(fab["cpl_csv"]),
         require_full_fab=True,
     )
+    # Old export has no connected plane copper. The design-level synthetic control is distinct.
+    assert ts["verdict"] == "FAIL"
+    assert {"FAB_REQUIRED_PLANE_EMPTY", "ARTWORK_OPEN"} <= {f["code"] for f in ts["findings"]}
+    ts = run_tapeout_signoff_file(pdir, self_test_golden=True, require_full_fab=True)
+    assert ts["source_kind"] == "fixture" and not ts["eligible_for_release"]
     assert ts["passed"] is True, ts["findings"]
     assert ts["verdict"] == "PASS"
     assert ts["completeness"] == "full"

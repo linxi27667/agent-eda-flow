@@ -381,16 +381,102 @@ def _run_task_gemini(
     return _score_task(task, called, final_text)
 
 
+def _expected_case2_review(r: dict) -> bool:
+    summary = r["executive_summary"]
+    return (r["verdict"] == "FAIL" and not r["passed"] and summary["pcb_errors"] == 0
+            and summary["physics_errors"] == 0 and summary["signoff_errors"] == 7
+            and [c["rule_id"] for c in r["checks"] if c["verdict"] != "PASS"] == ["fourth_order_signoff"])
+
+
+def _engineering_result(task: dict[str, Any]) -> dict[str, Any]:
+    """Reopen only the task's prescribed outputs. Ignore model-supplied results and paths."""
+    from agent_eda_flow.eprj3_parser import extract_enet_from_project
+    from agent_eda_flow.evidence import digest, project_files
+    from agent_eda_flow.tapeout_signoff import run_tapeout_signoff_file
+    from agent_eda_flow.verdict import check, decide
+
+    key = task["id"].split("_")[0]
+    out = REPO_ROOT / "out"
+    examples = REPO_ROOT / "examples"
+    case2 = examples / "case2-4layer-mcu-emc-audit"
+    case3 = examples / "case3-industrial-io-spice-handoff"
+    output = {"T1": "eval_t1_routed", "T3": "eval_t3_handoff",
+              "T4": "eval_t4_h750", "T6": "eval_t6_from_sch"}.get(key)
+    hashes = {}
+    result = None
+    reason = "no independent verifier"
+    try:
+        if output:
+            board = out / output
+            if not board.is_dir() or not board.resolve().is_relative_to(out.resolve()):
+                raise FileNotFoundError(output)
+            if key != "T3" and not any(board.glob("*.eprj3")):
+                raise FileNotFoundError("project index")
+            if key != "T3":
+                hashes["board"] = digest(project_files(board))
+        if key in {"T1", "T6"}:
+            report = run_tapeout_signoff_file(board)
+            source = examples / "case1-555-typec-breath-led" / "board_eprj3"
+            def endpoints(path):
+                enet = extract_enet_from_project(path)
+                return sorted((c["props"]["Designator"], pin, item.get("net")) for c in enet["components"].values()
+                              for pin, item in c["pinInfoMap"].items())
+            same = endpoints(source) == endpoints(board)
+            result = report["passed"] and same if report["verdict"] != "UNMEASURED" else None
+            reason = f"disk signoff={report['verdict']}, expected endpoints={same}"
+        elif key == "T2":
+            bad, good = [dispatch_tool("eda_review_snapshot", {"project_path": str(case2 / rev)})
+                         for rev in ("faulty_board", "fixed_board")]
+            result = bad["verdict"] == "FAIL" and bad["executive_summary"]["physics_errors"] > 0 and _expected_case2_review(good)
+            hashes.update(faulty=bad["input_hashes"]["board"], fixed=good["input_hashes"]["board"])
+            reason = "faulty and repaired reviews"
+        elif key == "T3":
+            handoff = json.loads((board / "hardware_spec.json").read_text(encoding="utf-8"))
+            hashes["handoff"] = digest(handoff)
+            spice = dispatch_tool("eda_export_spice", {"project_path": str(case3 / "rev_a"),
+                                  "focus_net": "MCU_ADC0", "stim_net": "VDD24V"})
+            diff = dispatch_tool("eda_diff_revisions", {"old_path": str(case3 / "rev_a"),
+                                 "new_path": str(case3 / "rev_b")})
+            result = (spice["passed"] and spice["elements_exported"] == 3 and
+                      "R3" in diff["netlist_diff"]["added_components"] and
+                      handoff.get("mcu") == "STM32F407ZET6" and handoff.get("project") == "open_io_node"
+                      and all((board / p).stat().st_size for p in ("board_pins.h", "pcb_constraints.json")))
+            reason = "deck, revision delta and handoff files"
+        elif key == "T4":
+            mux = dispatch_tool("eda_pinmux_check", {"project_path": str(board)})
+            components = extract_enet_from_project(board)["components"]
+            [pins] = [c["pinInfoMap"] for c in components.values() if c["props"].get("Designator") == "U1"]
+            result = mux["passed"] and pins.get("71", {}).get("net") == "USB_DP"
+            reason = "final PinMux and U1.71"
+        elif key == "T5":
+            fixed = case2 / "fixed_board"
+            hashes["board"] = digest(project_files(fixed))
+            audit = dispatch_tool("eda_pcb_audit", {"project_path": str(fixed)})
+            result = audit["passed"] and audit["summary"]["error_count"] == 0
+            reason = "PCB audit"
+        if output and task.get("_started_ns") and result and not any(
+            p.stat().st_mtime_ns >= task["_started_ns"] for p in board.rglob("*")
+            if p.is_file() and p.suffix in {".epru", ".epcb2", ".esch2", ".eprj3", ".json" if key == "T3" else ".ecfg"}
+        ):
+            result, reason = None, "output predates this attempt"
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
+        reason = f"cannot verify output ({type(exc).__name__})"
+    return decide("bench", "disk", {key}, [check(key, result, reason=reason)], hashes)
+
+
 def _score_task(task: dict[str, Any], called: list[dict[str, Any]], final_text: str) -> dict[str, Any]:
     called_ok = {c["tool"] for c in called if c.get("ok")}
     req_tools = set(task.get("required_tools") or [])
     missing_tools = sorted(req_tools - called_ok)
     missing_facts = [tok for tok in (task.get("answer_checks") or []) if tok not in final_text]
-    passed = (not missing_tools) and (not missing_facts)
+    tool_passed = (not missing_tools) and (not missing_facts)
+    engineering = _engineering_result(task)
     return {
         "task_id": task["id"],
         "title": task["title"],
-        "passed": passed,
+        "passed": tool_passed and engineering["passed"],
+        "tool_passed": tool_passed, "engineering_passed": engineering["passed"],
+        "engineering": engineering,
         "tools_called": [c["tool"] for c in called],
         "missing_required_tools": missing_tools,
         "missing_answer_tokens": missing_facts,
@@ -785,7 +871,7 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
             t2_faulty["passed"] is False
             and t2_faulty["executive_summary"]["physics_errors"] >= 1
             and t2_faulty["executive_summary"]["bom_potential_savings_cny"] >= 60.0
-            and t2_fixed["passed"] is True
+            and _expected_case2_review(t2_fixed)
         )
         t3_ok = (
             t3_spice["ok"] is True
@@ -834,7 +920,7 @@ def run_deterministic_mcp_contract(tasks_doc: dict[str, Any]) -> dict[str, Any]:
             "passed": t1_ok and t2_ok and t3_ok and t4_ok and t5_ok and t6_ok,
             "tasks": [
                 {"task_id": "T1_stackup_and_autolayout", "passed": t1_ok, "cpwg_mil": t1_imp["solved_width_mil"], "drc_score": t1_al["signoff"]["eprj3_gates"]["drc"]["score"]},
-                {"task_id": "T2_faulty_vs_fixed_emc_audit", "passed": t2_ok, "faulty_bom_savings_cny": t2_faulty["executive_summary"]["bom_potential_savings_cny"], "fixed_passed": t2_fixed["passed"]},
+                {"task_id": "T2_faulty_vs_fixed_emc_audit", "passed": t2_ok, "faulty_bom_savings_cny": t2_faulty["executive_summary"]["bom_potential_savings_cny"], "fixed_passed": t2_fixed["passed"], "fixed_signoff_errors": t2_fixed["executive_summary"]["signoff_errors"]},
                 {"task_id": "T3_spice_diff_and_handoff", "passed": t3_ok, "spice_elements": t3_spice["elements_exported"], "handoff_mcu": t3_handoff["mcu"]},
                 {"task_id": "T4_agent_sch_build_pinmux_self_heal", "passed": t4_ok, "h750_pins": t4_pins.get("pin_count"), "preserved_pcb_parts": t4_patch["preserved_pcb_placements"]},
                 {"task_id": "T5_clean_board_zero_false_positive", "passed": t5_ok, "error_count": t5_clean["summary"]["error_count"]},
@@ -905,6 +991,7 @@ def main() -> int:
         t0 = time.monotonic()
         task_results: list[dict[str, Any]] = []
         for task in selected_tasks:
+            task = {**task, "_started_ns": time.time_ns()}
             if protocol == "openai":
                 tr = _run_task_openai(task, base_url=base_url, api_key=api_key, model=args.model, max_turns=args.max_turns)
             elif protocol == "anthropic":
@@ -925,7 +1012,9 @@ def main() -> int:
                 f"uv run python evals/multi_model_bench.py --vendor {vendor} --model {args.model} "
                 f"--protocol {protocol} --base-url {base_url} --api-key-env {api_key_env} --save"
             ),
-            "passed": all(r["passed"] for r in task_results),
+            "tool_score": sum(t["tool_passed"] for t in task_results),
+            "engineering_score": sum(t["engineering_passed"] for t in task_results),
+            "passed": bool(task_results) and all(r["passed"] for r in task_results),
             "tasks": task_results,
         }
 

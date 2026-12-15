@@ -346,7 +346,8 @@ def render_signoff_workbench_html(
     ex = review_report.get("executive_summary") or {}
     proj_name = Path(str(review_report.get("project_path") or "Board")).name
     status_dot = "#2EB872" if passed else "#DC2626"
-    status_text = "签核通过 (PASS)" if passed else "阻断拦截 (FAIL)"
+    status_text = {"PASS": "设计检查通过 (PASS)", "FAIL": "设计检查失败 (FAIL)"}.get(
+        review_report.get("verdict"), "设计检查未测 (UNMEASURED)")
 
     rows_html: list[str] = []
     top_f = review_report.get("top_findings") or {}
@@ -585,3 +586,116 @@ def render_signoff_workbench_html(
 </body>
 </html>
 """
+
+
+def render_artwork_detail(pcb, finding: dict, panels: list[tuple[str, object]]) -> str:
+    """Crop once for all panels. Coordinates are in the same non-mirrored manufacturing frame."""
+    import shapely as sg
+
+    from .copper_geometry import polygons
+    from .gerber_ir import MM
+
+    lid = finding["layer"]
+    x, y = finding["x_mm"], finding["y_mm"]
+    x0, y0, x1, y1 = finding["bbox_mm"]
+    radius = max(1.15, min(5, max(x1 - x0, y1 - y0) * 0.55 + 0.65))
+    u, v = (x0 + x1) / 2, (y0 + y1) / 2
+    if max(abs(x - u), abs(y - v)) > radius * 0.85:
+        u, v = x, y
+    unit = 180 / radius
+    clip = sg.box(
+        (u - radius * 1.4) * MM, (v - radius) * MM, (u + radius * 1.4) * MM, (v + radius) * MM
+    )
+
+    def project(a, b):
+        return 268 + (a / MM - u) * unit, 192 - (b / MM - v) * unit
+
+    def paths(geom, fill, stroke="none", width=1.2):
+        commands = []
+        for poly in polygons(sg.intersection(geom, clip, grid_size=1)):
+            for ring in (poly.exterior, *poly.interiors):
+                commands.append(
+                    "M"
+                    + " ".join("{:.3f},{:.3f}".format(*project(a, b)) for a, b in ring.coords)
+                    + "Z"
+                )
+        if not commands:
+            return ""
+        return (
+            f'<path d="{"".join(commands)}" fill-rule="evenodd" fill="{fill}" '
+            f'stroke="{stroke}" stroke-width="{width}"/>'
+        )
+
+    esc = html.escape
+    width = 24 + 552 * len(panels)
+    title = esc(finding["code"] + "   /   " + ", ".join(finding.get("nets", [])))
+    objects = finding.get("objects") or []
+    src = objects[0] if objects else {}
+    source = esc(
+        f"{src.get('file', finding['ref'])}   ·   layer {lid}   ·   line {src.get('line', '-')}   ·   object {src.get('operation', '-')}"
+    )
+    items = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="582" viewBox="0 0 {width} 582" font-family="Consolas,monospace">',
+        f'<title>{title}</title><rect width="100%" height="100%" fill="#f2f5f6"/>',
+        f'<text x="24" y="31" font-size="19" font-weight="bold" fill="#192934">{title}</text>',
+        f'<text x="24" y="54" font-size="13" fill="#325564">{source}</text>',
+    ]
+    for j, (caption, cu) in enumerate(panels):
+        img = cu.images[lid]
+        items.extend(
+            [
+                f'<g transform="translate({20 + 552 * j},103)" data-scale="{unit:.8f}">',
+                f'<text x="0" y="-14" fill="#223746" font-size="15">{esc(caption)}</text>',
+                '<rect width="536" height="384" fill="#10252c" rx="3"/>',
+                paths(cu.layers[lid], "#e9aa5e"),
+            ]
+        )
+        for i in img.tree.query(clip):
+            if not img.layer.operations[i].dark:
+                items.append(paths(img.shapes[i], "none", "#f87583", 2))
+        for hole in img.holes:
+            if hole.intersects(clip):
+                items.append(paths(hole, "#091216", "#7fd6e4", 1.5))
+        for ref, comp in pcb.components.items():
+            for p in comp.pads:
+                if p.layer_id not in (lid, 12):
+                    continue
+                a, b = p.x * 25400, p.y * 25400
+                w, h = p.width * 12700, p.height * 12700
+                shape = sg.box(a - w, b - h, a + w, b + h)
+                if shape.intersects(clip):
+                    items.append(paths(shape, "none", "#daecf7"))
+                    px, py = project(a, b)
+                    if 30 < px < 506 and 28 < py < 365:
+                        name = esc(f"{ref}.{p.num}")
+                        width = 10 + 9 * len(name)
+                        items.append(
+                            f'<rect x="{px - width / 2:.1f}" y="{py - 32:.1f}" width="{width}" height="20" rx="3" fill="#0a1c24"/>'
+                            f'<text x="{px:.1f}" y="{py - 17:.1f}" text-anchor="middle" fill="white" font-size="14">{name}</text>'
+                        )
+        a, b = project(x * MM, y * MM)
+        bar = 0.5 if radius < 2 else 1
+        items.extend(
+            [
+                f'<path d="M{a - 10:.1f} {b:.1f}h20 M{a:.1f} {b - 10:.1f}v20" stroke="#fa3050" stroke-width="3"/>',
+                f'<path d="M14 368h{bar * unit:.3f}" stroke="white" stroke-width="3"/>',
+                f'<text x="14" y="358" fill="white" font-size="12">{bar:g} mm</text></g>',
+            ]
+        )
+    for i, (name, color) in enumerate(
+        (
+            ("Copper", "#cc8540"),
+            ("Pad", "#628296"),
+            ("Hole", "#168698"),
+            ("Clear", "#ed687c"),
+            ("Check", "#fa3050"),
+        )
+    ):
+        items.append(
+            f'<rect x="{22 + i * 105}" y="506" height="10" width="10" fill="{color}"/>'
+            f'<text x="{39 + i * 105}" y="516" font-size="13" fill="#263b49">{name}</text>'
+        )
+    items.append(
+        f'<text x="22" y="552" font-size="13" fill="#263b49">X {x:.5f} mm  Y {y:.5f} mm   ·   same scale, top view</text></svg>'
+    )
+    return "\n".join(items)

@@ -651,13 +651,17 @@ def runtime_identity() -> dict[str, Any]:
 
     module = Path(__file__).resolve()
     root = module.parents[2]
-    commit = None
+    commit = dirty = None
     if (root / ".git").exists():
         try:
             commit = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
                 check=True, text=True, timeout=3,
             ).stdout.strip()
+            dirty = bool(subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=normal"],
+                capture_output=True, check=True, timeout=5,
+            ).stdout)
         except (OSError, subprocess.SubprocessError):
             pass
     digest = hashlib.sha256()
@@ -665,13 +669,39 @@ def runtime_identity() -> dict[str, Any]:
     rule_files = (
         *module.parent.glob("*.py"),
         *(module.parent / "data").glob("*.json"),
+        *(module.parent / "data").glob("*.js"),
         *vendor_scripts.glob("*.js"),
         *(vendor_scripts / "lib").glob("*.js"),
     )
     for path in sorted(rule_files):
         digest.update(path.relative_to(root).as_posix().encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())
+    import platform
+    import sys
+    from importlib.metadata import PackageNotFoundError, version
+
+    versions = {"python": sys.version.split()[0], "platform": platform.system()}
+    for name in ("shapely", "numpy"):
+        try:
+            versions[name] = version(name)
+        except PackageNotFoundError:
+            versions[name] = None
+    try:
+        versions["node"] = subprocess.run(["node", "--version"], capture_output=True,
+                                          text=True, timeout=3, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        versions["node"] = None
+    for resource in ("pyproject.toml", "uv.lock", "vendor/easyeda-eprj3/package.json"):
+        path = root / resource
+        if path.is_file():
+            versions[resource] = hashlib.sha256(path.read_bytes()).hexdigest()
+    resources = hashlib.sha256()
+    for path in sorted(p for p in rule_files if p.suffix != ".py"):
+        resources.update(path.relative_to(root).as_posix().encode())
+        resources.update(hashlib.sha256(path.read_bytes()).digest())
     return {"version": __version__, "repository": str(root), "module": str(module),
+            "git_dirty": dirty, "resource_sha256": resources.hexdigest(), "dependencies": versions,
+            "dependencies_sha256": hashlib.sha256(json.dumps(versions, sort_keys=True).encode()).hexdigest(),
             "git_commit": commit, "implementation_sha256": digest.hexdigest()}
 
 

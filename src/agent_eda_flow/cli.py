@@ -67,7 +67,7 @@ from .si_pi_engine import (
 from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
-from .spice_gen import generate_spice_deck
+from .spice_verify import run_spice_verification
 from .tapeout_signoff import (
     export_golden_fab_bundle,
     run_tapeout_mutation_benchmark,
@@ -174,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--svg", default=None, help="Optional output path for Red-Circle PCB audit SVG")
     p_auto.add_argument("--ibom", default=None, help="Optional output path for standalone ibom.html")
     p_auto.add_argument("--with-ground-stitch", action="store_true", help="Run collision-free 24.2/12.1 mil GND via stitching before final DRC")
+    p_auto.add_argument("--optimize-candidates", action="store_true", help="Run W5 isolated multi-candidate lexicographic optimization with replay and drift guard")
+    p_auto.add_argument("--verification-plan", type=Path, default=None, help="Optional agent-eda-flow/verification-plan/v1 JSON path")
+    p_auto.add_argument("--max-rounds", type=int, default=None, help="Max W5 optimization rounds (default from plan or 3)")
+    p_auto.add_argument("--max-wall-seconds", type=float, default=None, help="Wall-clock budget in seconds for W5 candidate search")
     p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
@@ -205,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
     p_aud.add_argument("--spec", default=None, help="Optional path to design-spec.md")
     p_aud.add_argument("--allow-single-pin", default="", help="Comma-separated allowed single-pin nets")
+    p_aud.add_argument("--module-contracts", default=None, help="Optional W6 agent-eda-flow/module-contract/v1 JSON path")
+    p_aud.add_argument("--firmware", default=None, help="Optional firmware header/dir for W6 digital-interface contract cross-check")
+    p_aud.add_argument("--verify-spice", action="store_true", help="Run embedded W4 SPICE specs inside W6 analog module contracts")
     p_aud.add_argument("--json", action="store_true")
 
     p_phy = sub.add_parser("physics", help="Reverse-calculate regulator Vout, ADC full-scale dividers, RC cutoffs, crystal CL & Connector ESD coverage")
@@ -239,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("--svg", default=None, help="Optional output path for Red/Green PCB diff overlay SVG")
     p_diff.add_argument("--board-plan", default=None, help="Optional board-plan JSON to verify 0-drift on locked anchors")
     p_diff.add_argument("--eco-md", default=None, help="Optional output path for structured Markdown ECO report")
+    p_diff.add_argument("--module-contracts", default=None, help="Optional W6 module-contract/v1 JSON for change-impact & invalidated-evidence analysis")
     p_diff.add_argument("--json", action="store_true")
 
     p_lib = sub.add_parser("lib-build", help="Validate Datasheet JSON spec & stage custom Symbol + Footprint into .eprj3/.tmp/library")
@@ -274,14 +282,23 @@ def main(argv: list[str] | None = None) -> int:
     p_pi.add_argument("--internal", action="store_true", help="Compute for internal stripline layer")
     p_pi.add_argument("--json", action="store_true")
 
-    p_sp = sub.add_parser("spice", help="Generate ngspice / LTspice .cir simulation deck directly from .eprj3 / .epro2 / .enet")
+    p_sp = sub.add_parser("spice", help="Generate ngspice / LTspice .cir simulation deck and optionally run W4 metric verification")
     p_sp.add_argument("--enet", default=None, help="Path to .enet, .eprj3 folder, or .epro2 archive")
     p_sp.add_argument("--project", default=None, help="Path to .eprj3 folder or .epro2 archive")
     p_sp.add_argument("--focus-net", default=None, help="Optional net name to slice local analog filter/divider neighborhood")
     p_sp.add_argument("--stim-net", default=None, help="Optional net name to inject AC 1.0V sweep source")
     p_sp.add_argument("--hops", type=int, default=2, help="Neighborhood BFS radius around --focus-net (default: 2)")
     p_sp.add_argument("--out", default=None, help="Optional output .cir file path")
-    p_sp.add_argument("--run-ngspice", action="store_true", help="Execute headless ngspice -b if installed on PATH")
+    p_sp.add_argument("--run-ngspice", action="store_true", help="Execute controlled ngspice -b batch simulation")
+    p_sp.add_argument("--verify-spec", default=None, help="Optional agent-eda-flow/spice-spec/v1 JSON path to assert numeric DC/AC limits")
+    p_sp.add_argument("--f-start", type=float, default=0.1, help="AC sweep start frequency in Hz (default: 0.1)")
+    p_sp.add_argument("--f-stop", type=float, default=100000.0, help="AC sweep stop frequency in Hz (default: 100000)")
+    p_sp.add_argument("--points-per-dec", type=int, default=50, help="AC sweep points per decade (default: 50)")
+    p_sp.add_argument("--load-ohm", type=float, default=None, help="Optional load resistance in ohms on focus_net -> GND")
+    p_sp.add_argument("--load-pf", type=float, default=None, help="Optional load capacitance in pF on focus_net -> GND")
+    p_sp.add_argument("--sweep-corners", action="store_true", help="Run worst-case corner sweep using spec tolerances")
+    p_sp.add_argument("--ngspice-bin", default=None, help="Optional explicit ngspice executable path")
+    p_sp.add_argument("--report-md", default=None, help="Optional Markdown + companion JSON verification card path")
     p_sp.add_argument("--json", action="store_true")
 
     p_ep = sub.add_parser("eprj3", help="Run vendored official easyeda-eprj3 v2.2.11 commands (init/build/validate/erc/drc/eda/...)")
@@ -322,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tp = sub.add_parser("tapeout-signoff", help="4-source physical tapeout sign-off (Gerber/Drill artwork netlist vs SCH/PCB/Variant/BOM/CPL + 24-mutant benchmark)")
     p_tp.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
     p_tp.add_argument("--gerber", default=None, help="Optional Gerber ZIP or directory containing RS-274X & Excellon .drl")
+    p_tp.add_argument("--reference-gerber", help="Optional comparison ZIP/folder for same-scale SVG details with --report-md")
     p_tp.add_argument("--bom", default=None, help="Optional production BOM CSV/TSV")
     p_tp.add_argument("--cpl", default=None, help="Optional pick-and-place CPL CSV / UTF-16LE TSV")
     p_tp.add_argument("--variant", default=None, help="Optional assembly variant name (.evar)")
@@ -332,7 +350,12 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--lvs-only", action="store_true", help="Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only")
     p_tp.add_argument("--strict-freshness", action="store_true", default=True, help="Fail sign-off if artifact generator version is older or spec_sha256 drifted (enabled by default)")
     p_tp.add_argument("--allow-stale", action="store_true", help="Opt out of default strict freshness guard when auditing legacy or drifted artifacts")
-    p_tp.add_argument("--report-md", default=None, help="Optional output path for single-page Markdown sign-off card (SIGNOFF_SUMMARY.md)")
+    p_tp.add_argument("--native-batch", type=Path, help="Verify actual files against a native batch.json")
+    p_tp.add_argument("--revision", help="Expected board revision from review")
+    p_tp.add_argument("--plane-plan", type=Path, help="Explicit reference planes, anchors, openings and signal paths in mm")
+    p_tp.add_argument("--release-check", action="store_true",help="Require matched batch, full checks, plane plan and independent approval")
+    p_tp.add_argument("--report-md", default=None, help="Write sign-off card plus full .md.json evidence (offline only)")
+    p_tp.add_argument("--compact", action="store_true", help="Summarize after saving full --report-md evidence")
     p_tp.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional board-plan JSON path whose fabrication DRC rules apply")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
@@ -438,6 +461,9 @@ def main(argv: list[str] | None = None) -> int:
     p_cver = sub.add_parser("client-verify", help="Run real EasyEDA Pro Desktop Client (V4.1.94+) sch-drc, pcb-drc, fab export, netlist & high-res schematic/PCB PNG screenshots")
     p_cver.add_argument("--path", required=True, help="Path to .eprj3 project folder")
     p_cver.add_argument("--no-sch-drc", action="store_true", help="Skip client schematic DRC")
+    p_cver.add_argument("--capture-batch", type=Path, help="Fresh external directory for a copied board and native evidence")
+    p_cver.add_argument("--revision", help="Board revision for --capture-batch")
+    p_cver.add_argument("--plane-plan", type=Path, help="Bind reference-plane intent before export")
     p_cver.add_argument("--pcb-drc", action="store_true", help="Run native EasyEDA Pro client PCB DRC")
     p_cver.add_argument("--no-rebuild-pours", action="store_true", help="Skip rebuilding copper pours before client pcb-drc / fab export / screenshots")
     p_cver.add_argument("--export-fab", default=None, help="Optional output directory for native client-exported Gerber/BOM/CPL manufacturing bundle")
@@ -595,27 +621,46 @@ def main(argv: list[str] | None = None) -> int:
         ibom_p = Path(args.ibom) if args.ibom else None
         fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
         try:
-            al_res = run_autonomous_layout(
-                Path(args.path),
-                out_path=op,
-                stackup_code=args.stackup,
-                engine=args.engine,
-                grid_mil=args.grid,
-                seed=args.seed,
-                auto_resize_board=(not args.no_resize_board),
-                svg_out=svg_p,
-                ibom_out=ibom_p,
-                freerouting_jar=fjar,
-                board_plan_path=args.board_plan,
-                native_verify=args.native_verify,
-                with_ground_stitch=args.with_ground_stitch,
-            )
+            if args.optimize_candidates or args.verification_plan is not None:
+                from .candidate_optimizer import optimize_board_candidates
+
+                if op is None:
+                    raise ValueError("--optimize-candidates / --verification-plan requires a separate --out directory")
+                al_res = optimize_board_candidates(
+                    Path(args.path),
+                    out_path=op,
+                    stackup_code=args.stackup,
+                    board_plan_path=args.board_plan,
+                    verification_plan=args.verification_plan,
+                    engine=args.engine,
+                    grid_mil=args.grid,
+                    seed=args.seed,
+                    max_rounds=args.max_rounds,
+                    max_wall_seconds=args.max_wall_seconds,
+                    auto_resize_board=(not args.no_resize_board),
+                )
+            else:
+                al_res = run_autonomous_layout(
+                    Path(args.path),
+                    out_path=op,
+                    stackup_code=args.stackup,
+                    engine=args.engine,
+                    grid_mil=args.grid,
+                    seed=args.seed,
+                    auto_resize_board=(not args.no_resize_board),
+                    svg_out=svg_p,
+                    ibom_out=ibom_p,
+                    freerouting_jar=fjar,
+                    board_plan_path=args.board_plan,
+                    native_verify=args.native_verify,
+                    with_ground_stitch=args.with_ground_stitch,
+                )
         except (OSError, ValueError) as exc:
             al_res = {"ok": False, "error": str(exc)}
         for w in al_res.get("stale_warnings") or []:
             print(w, file=sys.stderr)
         print(json.dumps(al_res, ensure_ascii=False, indent=2))
-        return 0 if al_res.get("ok") else 1
+        return al_res.get("exit_code", 0 if al_res.get("ok") else 1)
 
     if args.cmd == "pcb-pour":
         op = Path(args.out) if args.out else None
@@ -655,8 +700,30 @@ def main(argv: list[str] | None = None) -> int:
         report["netlist_gate"] = nl_res
         if not nl_res["passed"]:
             report["passed"] = False
+        exit_code = 0 if report["passed"] else 1
+        verdict = "PASS" if report["passed"] else "FAIL"
+        if args.module_contracts:
+            from .module_contracts import verify_module_contracts
+
+            mc_res = verify_module_contracts(
+                enet,
+                Path(args.module_contracts),
+                firmware_path=Path(args.firmware) if args.firmware else None,
+                verify_spice=args.verify_spice,
+            )
+            report["module_contracts"] = mc_res
+            if mc_res["exit_code"] == 1:
+                report["passed"] = False
+                exit_code = 1
+                verdict = "FAIL"
+            elif mc_res["exit_code"] == 2 and exit_code == 0:
+                report["passed"] = False
+                exit_code = 2
+                verdict = "UNMEASURED"
+        report["verdict"] = verdict
+        report["exit_code"] = exit_code
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report["passed"] else 1
+        return exit_code
 
     if args.cmd == "physics":
         enet = _load_netlist_any(args.enet, args.project)
@@ -694,7 +761,15 @@ def main(argv: list[str] | None = None) -> int:
         svg_p = Path(args.svg) if args.svg else None
         bp_p = Path(args.board_plan) if args.board_plan else None
         eco_p = Path(args.eco_md) if args.eco_md else None
-        dres = diff_projects(Path(args.old), Path(args.new), svg_out=svg_p, board_plan_path=bp_p, eco_md_out=eco_p)
+        mc_p = Path(args.module_contracts) if args.module_contracts else None
+        dres = diff_projects(
+            Path(args.old),
+            Path(args.new),
+            svg_out=svg_p,
+            board_plan_path=bp_p,
+            eco_md_out=eco_p,
+            module_contracts_path=mc_p,
+        )
         print(json.dumps(dres, ensure_ascii=False, indent=2))
         return 0 if dres["risk_assessment"]["anchor_lock_violations"] == 0 else 1
 
@@ -714,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
             compact=args.compact,
         )
         print(json.dumps(rres, ensure_ascii=False, indent=2))
-        return 0 if rres["passed"] else 1
+        return rres["exit_code"]
 
     if args.cmd == "impedance":
         if args.list_stackups:
@@ -756,19 +831,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "spice":
         enet = _load_netlist_any(args.enet, args.project)
         ocir = Path(args.out) if args.out else None
-        sres = generate_spice_deck(
+        sres = run_spice_verification(
             enet,
             focus_net=args.focus_net,
             stim_net=args.stim_net,
             hops=args.hops,
             out_cir=ocir,
             run_ngspice=args.run_ngspice,
+            verify_spec=Path(args.verify_spec) if args.verify_spec else None,
+            ac_start_hz=args.f_start,
+            ac_stop_hz=args.f_stop,
+            ac_points_per_dec=args.points_per_dec,
+            load_ohm=args.load_ohm,
+            load_pf=args.load_pf,
+            ngspice_bin=args.ngspice_bin,
+            report_md=Path(args.report_md) if args.report_md else None,
+            sweep_corners=args.sweep_corners,
         )
-        if args.json or ocir is not None:
+        if args.json or ocir is not None or args.verify_spec or args.report_md or not sres["ok"]:
             print(json.dumps({k: v for k, v in sres.items() if k != "deck_text" or ocir is None}, ensure_ascii=False, indent=2))
         else:
             print(sres["deck_text"])
-        return 0
+        return sres["exit_code"]
 
     if args.cmd == "eprj3":
         raw_args = list(args.script_args)
@@ -842,6 +926,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "tapeout-signoff":
         proj_p = Path(args.path)
+        if (args.release_check or args.native_batch) and (args.export_golden_fab or args.benchmark_mutations):
+            parser.error("A native batch check cannot be combined with fixture generation.")
         if args.export_golden_fab:
             exp_res = export_golden_fab_bundle(proj_p, Path(args.export_golden_fab))
             print(json.dumps(exp_res, ensure_ascii=False, indent=2))
@@ -853,6 +939,9 @@ def main(argv: list[str] | None = None) -> int:
         tp_res = run_tapeout_signoff_file(
             proj_p,
             gerber_path=Path(args.gerber) if args.gerber else None,
+            native_batch=args.native_batch, plane_plan_path=args.plane_plan,
+            revision=args.revision, release_check=args.release_check,
+            reference_gerber=Path(args.reference_gerber) if args.reference_gerber else None,
             bom_path=Path(args.bom) if args.bom else None,
             cpl_path=Path(args.cpl) if args.cpl else None,
             variant_name=args.variant,
@@ -865,6 +954,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         for w in (tp_res.get("provenance") or {}).get("warnings") or []:
             print(w, file=sys.stderr)
+        if args.compact:
+            from .evidence import compact_report
+            tp_res = compact_report(tp_res)
         print(json.dumps(tp_res, ensure_ascii=False, indent=2))
         return int(tp_res["exit_code"])
 
@@ -1019,6 +1111,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if pm_res["passed"] else 1
 
     if args.cmd == "client-verify":
+        if args.capture_batch:
+            from .native_batch import capture_batch
+            if not args.revision or args.no_sch_drc or args.no_rebuild_pours or args.doc!="both" or args.export_fab or args.screenshot_dir or args.netlist_out:
+                parser.error("Batch capture requires --revision, both documents and a single new output directory.")
+            try:
+                batch = capture_batch(Path(args.path),args.capture_batch,args.revision,args.plane_plan)
+            except (ValueError,OSError) as exc:
+                batch = {"ok":False,"error":str(exc)}
+            print(json.dumps(batch,ensure_ascii=False,indent=2))
+            return 0 if batch["ok"] else 1
         cv_res = run_client_verification(
             Path(args.path),
             run_sch_drc=(not args.no_sch_drc),

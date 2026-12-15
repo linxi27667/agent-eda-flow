@@ -63,7 +63,7 @@ from .si_pi_engine import (
 from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
-from .spice_gen import generate_spice_deck
+from .spice_verify import run_spice_verification
 from .tapeout_signoff import run_tapeout_mutation_benchmark, run_tapeout_signoff_file
 from .workflow_compiler import (
     build_agent_roadmap,
@@ -208,6 +208,10 @@ TOOLS: list[dict[str, Any]] = [
                 "svg_out": {"type": "string"},
                 "ibom_out": {"type": "string"},
                 "with_ground_stitch": {"type": "boolean", "description": "Run collision-free GND via stitching before final DRC"},
+                "optimize_candidates": {"type": "boolean", "description": "Enable W5 isolated multi-candidate lexicographic optimization with replay & drift guard"},
+                "verification_plan": {"type": "string", "description": "Optional path to agent-eda-flow/verification-plan/v1 JSON"},
+                "max_rounds": {"type": "integer"},
+                "max_wall_seconds": {"type": "number"},
             },
             "required": ["project_path"],
         },
@@ -264,12 +268,20 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_audit_netlist",
-        "description": "Run deterministic electrical, surge-derating, single-pin, stealth-short & BOM LCSC gates on .eprj3, .epro2, or .enet.",
+        "description": "Run deterministic electrical, surge-derating, single-pin, stealth-short, BOM LCSC gates, and optional W6 module contracts on .eprj3, .epro2, or .enet.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "enet_path": {"type": "string"},
                 "spec_path": {"type": "string"},
+                "allow_single_pin_nets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional boundary single-pin nets to allow in netlist audit",
+                },
+                "module_contracts": {"type": "string", "description": "Optional path to agent-eda-flow/module-contract/v1 JSON"},
+                "firmware_path": {"type": "string", "description": "Optional firmware header/dir for digital-interface contract verification"},
+                "verify_spice": {"type": "boolean", "description": "Execute embedded W4 SPICE specs inside analog contracts"},
             },
             "required": ["enet_path"],
         },
@@ -334,6 +346,7 @@ TOOLS: list[dict[str, Any]] = [
                 "svg_out": {"type": "string"},
                 "board_plan_path": {"type": "string"},
                 "eco_md_out": {"type": "string"},
+                "module_contracts": {"type": "string", "description": "Optional path to agent-eda-flow/module-contract/v1 JSON for change-impact analysis"},
             },
             "required": ["old_path", "new_path"],
         },
@@ -397,7 +410,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_export_spice",
-        "description": "Generate a ready-to-run ngspice / LTspice .cir simulation deck directly from .eprj3, .epro2, or .enet (supports focus_net neighborhood slicing).",
+        "description": "Generate a validated ngspice / LTspice .cir deck from .eprj3, .epro2, or .enet, and optionally execute controlled ngspice simulation with numeric DC/AC spec assertions, load comparison, and tolerance corner sweeps (W4). Deck generation alone never proves performance; missing simulator or unverified metrics exit 2.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -407,6 +420,15 @@ TOOLS: list[dict[str, Any]] = [
                 "hops": {"type": "integer"},
                 "out_cir": {"type": "string"},
                 "run_ngspice": {"type": "boolean"},
+                "verify_spec": {"type": "string", "description": "Optional path to agent-eda-flow/spice-spec/v1 JSON"},
+                "f_start_hz": {"type": "number"},
+                "f_stop_hz": {"type": "number"},
+                "points_per_dec": {"type": "integer"},
+                "load_ohm": {"type": "number"},
+                "load_pf": {"type": "number"},
+                "sweep_corners": {"type": "boolean"},
+                "ngspice_bin": {"type": "string"},
+                "report_md_out": {"type": "string"},
             },
             "required": ["project_path"],
         },
@@ -482,7 +504,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_tapeout_signoff",
-        "description": "4-source physical tapeout sign-off: reconstructs physical copper islands from RS-274X Gerber & Excellon drills, checks duplicate drills, and cross-checks SCH/PCB/Variant/BOM/CPL (+ 24-mutant benchmark).",
+        "description": "Scoped design/fabrication checks. PASS 0, FAIL 1, UNMEASURED 2. Unsupported artwork cannot pass. Self-tests and offline results never authorize release. report_md_out also saves JSON.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -496,7 +518,13 @@ TOOLS: list[dict[str, Any]] = [
                 "require_full_fab": {"type": "boolean"},
                 "lvs_only": {"type": "boolean", "description": "Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only"},
                 "strict_freshness": {"type": "boolean", "description": "Fail sign-off when artifact generator version is stale or spec_sha256 drifted (default: true)"},
-                "report_md_out": {"type": "string", "description": "Optional output path for single-page SIGNOFF_SUMMARY.md card"},
+                "compact": {"type": "boolean", "description": "Summarize when report_md_out stores full JSON (default true)."},
+                "report_md_out": {"type": "string", "description": "Optional signoff card, JSON and local copper SVG details"},
+                "native_batch": {"type":"string","description":"Path to native batch.json for byte verification"},
+                "revision": {"type":"string"},
+                "plane_plan": {"type":"string"},
+                "release_check": {"type":"boolean","default":False},
+                "reference_gerber": {"type":"string", "description":"Independent ZIP/directory for visual comparison only, requires report_md_out"},
                 "board_plan_path": {"type": "string", "description": "Optional board-plan.json path to apply explicit fabrication DRC rules"},
             },
             "required": ["project_path"],
@@ -701,6 +729,9 @@ TOOLS: list[dict[str, Any]] = [
                 "run_pcb_drc": {"type": "boolean"},
                 "rebuild_pours": {"type": "boolean"},
                 "netlist_out": {"type": "string"},
+                "capture_batch":{"type":"string","description":"New directory for a complete native export from a disposable board copy"},
+                "revision":{"type":"string"},
+                "plane_plan":{"type":"string"},
                 "export_fab_dir": {"type": "string"},
                 "screenshot_dir": {"type": "string"},
                 "screenshot_doc": {"type": "string", "enum": ["sch", "pcb", "both"]},
@@ -873,6 +904,24 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             board_plan=bp,
         )
     if name == "eda_auto_layout":
+        if args.get("optimize_candidates") or args.get("verification_plan"):
+            from .candidate_optimizer import optimize_board_candidates
+
+            if not args.get("out_path"):
+                raise ValueError("optimize_candidates / verification_plan requires an explicit separate out_path")
+            return optimize_board_candidates(
+                Path(args["project_path"]),
+                out_path=Path(args["out_path"]),
+                stackup_code=args.get("stackup_code"),
+                board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
+                verification_plan=Path(args["verification_plan"]) if args.get("verification_plan") else None,
+                engine=str(args.get("engine", "builtin")),
+                grid_mil=float(args.get("grid_mil", 15.0)),
+                seed=int(args.get("seed", 42)),
+                max_rounds=int(args["max_rounds"]) if args.get("max_rounds") is not None else None,
+                max_wall_seconds=float(args["max_wall_seconds"]) if args.get("max_wall_seconds") is not None else None,
+                auto_resize_board=bool(args.get("auto_resize_board", True)),
+            )
         return run_autonomous_layout(
             Path(args["project_path"]),
             out_path=Path(args["out_path"]) if args.get("out_path") else None,
@@ -906,10 +955,33 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return import_ses_to_project(Path(args["project_path"]), Path(args["ses_path"]), out_path=op)
     if name == "eda_audit_netlist":
         enet = _load_any_netlist(args["enet_path"])
-        nl_res = audit_enet_data(enet)
+        allow_raw = args.get("allow_single_pin_nets") or []
+        allow = {str(s).strip() for s in allow_raw if str(s).strip()}
+        nl_res = audit_enet_data(enet, allow_single_pin_nets=allow)
         spec_res = validate_design_spec(Path(args["spec_path"])) if args.get("spec_path") else None
         passed = nl_res["passed"] and (spec_res["passed"] if spec_res else True)
-        return {"passed": passed, "spec_gate": spec_res, "netlist_gate": nl_res}
+        exit_code = 0 if passed else 1
+        verdict = "PASS" if passed else "FAIL"
+        out: dict[str, Any] = {"passed": passed, "verdict": verdict, "exit_code": exit_code, "spec_gate": spec_res, "netlist_gate": nl_res}
+        if args.get("module_contracts"):
+            from .module_contracts import verify_module_contracts
+
+            mc_res = verify_module_contracts(
+                enet,
+                Path(args["module_contracts"]),
+                firmware_path=Path(args["firmware_path"]) if args.get("firmware_path") else None,
+                verify_spice=bool(args.get("verify_spice", False)),
+            )
+            out["module_contracts"] = mc_res
+            if mc_res["exit_code"] == 1:
+                out["passed"] = False
+                out["exit_code"] = 1
+                out["verdict"] = "FAIL"
+            elif mc_res["exit_code"] == 2 and exit_code == 0:
+                out["passed"] = False
+                out["exit_code"] = 2
+                out["verdict"] = "UNMEASURED"
+        return out
     if name == "eda_solve_physics":
         return solve_schematic_physics(_load_any_netlist(args["project_path"]))
     if name == "eda_bom_optimize":
@@ -928,12 +1000,14 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
         bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
         eco_p = Path(args["eco_md_out"]) if args.get("eco_md_out") else None
+        mc_p = Path(args["module_contracts"]) if args.get("module_contracts") else None
         return diff_projects(
             Path(args["old_path"]),
             Path(args["new_path"]),
             svg_out=svg_p,
             board_plan_path=bp_p,
             eco_md_out=eco_p,
+            module_contracts_path=mc_p,
         )
     if name == "eda_build_custom_part":
         return build_custom_part_in_eprj3(args["spec"], Path(args["eprj3_dir"]))
@@ -974,13 +1048,22 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return out_pi
     if name == "eda_export_spice":
         enet = _load_any_netlist(args["project_path"])
-        return generate_spice_deck(
+        return run_spice_verification(
             enet,
             focus_net=args.get("focus_net"),
             stim_net=args.get("stim_net"),
             hops=int(args.get("hops", 2)),
             out_cir=Path(args["out_cir"]) if args.get("out_cir") else None,
             run_ngspice=bool(args.get("run_ngspice", False)),
+            verify_spec=Path(args["verify_spec"]) if args.get("verify_spec") else None,
+            ac_start_hz=float(args.get("f_start_hz", 0.1)),
+            ac_stop_hz=float(args.get("f_stop_hz", 100_000.0)),
+            ac_points_per_dec=int(args.get("points_per_dec", 50)),
+            load_ohm=float(args["load_ohm"]) if args.get("load_ohm") is not None else None,
+            load_pf=float(args["load_pf"]) if args.get("load_pf") is not None else None,
+            ngspice_bin=args.get("ngspice_bin"),
+            report_md=Path(args["report_md_out"]) if args.get("report_md_out") else None,
+            sweep_corners=bool(args.get("sweep_corners", False)),
         )
     if name == "eda_eprj3_gates":
         return run_full_eprj3_gates(Path(args["eprj3_dir"]))
@@ -1026,10 +1109,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_tapeout_signoff":
         proj_p = Path(args["project_path"])
         if args.get("benchmark_mutations"):
+            if args.get("release_check") or args.get("native_batch"):
+                raise ValueError("Do not combine native checks with fixture generation.")
             return run_tapeout_mutation_benchmark(proj_p)
-        return run_tapeout_signoff_file(
+        result = run_tapeout_signoff_file(
             proj_p,
             gerber_path=Path(args["gerber_path"]) if args.get("gerber_path") else None,
+            native_batch=Path(args["native_batch"]) if args.get("native_batch") else None,
+            revision=args.get("revision"), release_check=bool(args.get("release_check",False)),
+            plane_plan_path=Path(args["plane_plan"]) if args.get("plane_plan") else None,
+            reference_gerber=Path(args["reference_gerber"]) if args.get("reference_gerber") else None,
             bom_path=Path(args["bom_path"]) if args.get("bom_path") else None,
             cpl_path=Path(args["cpl_path"]) if args.get("cpl_path") else None,
             variant_name=args.get("variant_name"),
@@ -1040,6 +1129,10 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             report_md_out=Path(args["report_md_out"]) if args.get("report_md_out") else None,
             board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
         )
+        if result.get("report_json") and args.get("compact", True):
+            from .evidence import compact_report
+            return compact_report(result)
+        return result
     if name == "eda_render_lens":
         out_p = args.get("out_svg") or args.get("svg_out")
         if not out_p:
@@ -1161,6 +1254,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_pinmux_check":
         return validate_mcu_and_board_pinmux(_load_any_netlist(str(args["project_path"])))
     if name == "eda_client_verify":
+        if args.get("capture_batch"):
+            from .native_batch import capture_batch
+            if not args.get("revision") or not args.get("run_sch_drc",True) or not args.get("rebuild_pours",True) or args.get("screenshot_doc","both")!="both" or any(args.get(k) for k in ("export_fab_dir","netlist_out","screenshot_dir")):
+                raise ValueError("Capture requires a revision, both documents and a single new directory.")
+            return capture_batch(Path(args["project_path"]),Path(args["capture_batch"]),args["revision"],
+                                 Path(args["plane_plan"]) if args.get("plane_plan") else None)
         return run_client_verification(
             Path(str(args["project_path"])),
             run_sch_drc=bool(args.get("run_sch_drc", True)),

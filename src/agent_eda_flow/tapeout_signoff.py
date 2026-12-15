@@ -4,12 +4,11 @@ Answers the ultimate pre-fabrication question that internal EDA DRC cannot:
   "Will the physical board manufactured from this Gerber + Drill + BOM + CPL package
    actually match the schematic electrical topology and assembly variant intent?"
 
-Zero external dependencies (100% Python 3.11+ stdlib):
+Internal model uses the standard library. Disk artwork verification needs the geometry extra:
   1. S1 (Pure Schematic `.esch2` / `.enet`) <-> S2 (PCB `.epcb2` Pad Netlist):
      Name-agnostic endpoint topological equivalence with 2-pin non-polar passive disambiguation;
   2. S3 (RS-274X Gerber + Excellon Drill -> Physical Copper Artwork Netlist):
-     Rasterizes copper flashes, traces & polygons onto a 0.05 mm (~2 mil) union-find grid,
-     merges layers ONLY at plated drill hits, verifies pad copper coverage & flash alignment,
+     Composes ordered positive/clear images in nm, subtracts drills and maps actual plated wall contacts,
      flags duplicate drill hits across/within `.drl` files, and cross-checks physical copper
      islands against S1/S2 (`ARTWORK_SHORT`, `ARTWORK_OPEN`, `ARTWORK_PAD_NO_COPPER`, `ARTWORK_PAD_OFFSET`);
   3. S4 (Assembly Variant `.evar` x BOM CSV x UTF-8/UTF-16LE Pick-and-Place CPL):
@@ -32,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .drill_ir import DrillHit, UnknownDrill, parse_excellon_drill
 from .eprj3_parser import (
     ParsedPcb,
     RawDoc,
@@ -44,6 +44,9 @@ from .eprj3_parser import (
     load_project_docs,
     parse_pcb_from_docs,
 )
+from .evidence import digest, project_files, sha, write_report
+from .gerber_ir import GerberFlash, GerberLayerData, GerberSegment, parse_rs274x_gerber
+from .verdict import FAB_GATE_PREFIXES, STACK_CHECKS, check, decide
 
 MIL_TO_MM = 0.0254
 NON_POLAR_2PIN_RE = re.compile(r"^(R|C|L|FB|F|RV)\d+$", re.IGNORECASE)
@@ -60,47 +63,15 @@ class GerberAperture:
 
 
 @dataclass
-class GerberFlash:
-    x_mm: float
-    y_mm: float
-    w_mm: float
-    h_mm: float
-    shape: str
-
-
-@dataclass
-class GerberSegment:
-    x1_mm: float
-    y1_mm: float
-    x2_mm: float
-    y2_mm: float
-    width_mm: float
-
-
-@dataclass
-class GerberLayerData:
-    layer_id: int
-    filename: str
-    flashes: list[GerberFlash] = field(default_factory=list)
-    segments: list[GerberSegment] = field(default_factory=list)
-    regions: list[list[tuple[float, float]]] = field(default_factory=list)
-
-
-@dataclass
-class DrillHit:
-    x_mm: float
-    y_mm: float
-    diam_mm: float
-    plated: bool
-    source_file: str
-
-
-@dataclass
 class FabPackage:
     copper_layers: dict[int, GerberLayerData] = field(default_factory=dict)
     drills: list[DrillHit] = field(default_factory=list)
     bom_rows: list[dict[str, Any]] | None = None
     cpl_rows: list[dict[str, Any]] | None = None
+    source_kind: str = "external_unbound"
+    hashes: dict[str, str] = field(default_factory=dict)
+    files: list[tuple[str, str]] = field(default_factory=list)
+    issues: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def _decode_text_bytes(raw: bytes) -> str:
@@ -314,6 +285,26 @@ def _extract_pure_schematic_enet(docs: list[RawDoc]) -> dict[str, Any] | None:
     return {"components": components_sch, "net_conflicts": conflicts, "native_net_opens": native_opens} if has_real_nets else None
 
 
+def _variant_exists(project_path: Path, name: str) -> bool:
+    folder = project_path.parent if project_path.is_file() else project_path
+    for path in folder.rglob("*.evar"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and name in (obj.get("variants") or {}):
+                return True
+        except json.JSONDecodeError:
+            for line in text.splitlines():
+                if "||" in line:
+                    try:
+                        item = json.loads(line.split("||", 1)[1].removesuffix("|"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and name in (item.get("name"), item.get("variant")):
+                        return True
+    return False
+
+
 def _load_variant_dnp_set(project_path: Path, variant_name: str | None = None) -> set[str]:
     """Extract DNP designators from `.evar` files or JSON variant specs if present."""
     dnp: set[str] = set()
@@ -396,204 +387,6 @@ def _classify_gerber_copper_layer(filename: str) -> int | None:
         if 1 <= idx <= 32:
             return 14 + idx
     return None
-
-
-def parse_rs274x_gerber(text: str, layer_id: int, filename: str = "") -> GerberLayerData:
-    """Pure-Python RS-274X parser extracting flashes (`D03`), segments (`D01`), and region pours (`G36/G37`)."""
-    data = GerberLayerData(layer_id=layer_id, filename=filename)
-    unit_scale = 1.0  # default mm
-    int_digits, dec_digits = 2, 4
-    apertures: dict[int, GerberAperture] = {}
-    cur_ap: GerberAperture | None = None
-    cur_x = 0.0
-    cur_y = 0.0
-    in_region = False
-    interp_mode = "1"
-    region_pts: list[tuple[float, float]] = []
-
-    ap_re = re.compile(r"%ADD(\d+)([CRO]),([0-9.X]+)\*%")
-    fs_re = re.compile(r"%FS[LT][AI]X(\d)(\d)Y(\d)(\d)\*%")
-    coord_re = re.compile(r"^(?:G0?([123]))?(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(?:I([+-]?\d+))?(?:J([+-]?\d+))?(?:D0?([123]))?\*$")
-    sel_ap_re = re.compile(r"^(?:G54)?D(\d+)\*$")
-
-    def _parse_coord(raw: str | None, prev: float) -> float:
-        if raw is None:
-            return prev
-        if "." in raw:
-            return float(raw) * unit_scale
-        val = int(raw) / (10 ** dec_digits)
-        return val * unit_scale
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("G04"):
-            continue
-        if "%MOMM*%" in line:
-            unit_scale = 1.0
-            continue
-        if "%MOIN*%" in line:
-            unit_scale = 25.4
-            continue
-        m_fs = fs_re.search(line)
-        if m_fs:
-            int_digits, dec_digits = int(m_fs.group(1)), int(m_fs.group(2))
-            _ = int_digits
-            continue
-        m_ap = ap_re.search(line)
-        if m_ap:
-            code = int(m_ap.group(1))
-            shape = m_ap.group(2)
-            dims = [float(x) * unit_scale for x in m_ap.group(3).split("X") if x]
-            w = dims[0] if dims else 0.2
-            h = dims[1] if len(dims) >= 2 else w
-            apertures[code] = GerberAperture(code=code, shape=shape, w_mm=w, h_mm=h)
-            continue
-
-        for token in [t + "*" for t in line.split("*") if t.strip()]:
-            if token == "G36*":
-                in_region = True
-                region_pts = []
-                continue
-            if token == "G37*":
-                if len(region_pts) >= 3:
-                    data.regions.append(list(region_pts))
-                in_region = False
-                region_pts = []
-                continue
-            if token in {"M02*", "G75*", "G70*", "G71*", "G90*"}:
-                if token == "G70*":
-                    unit_scale = 25.4
-                elif token == "G71*":
-                    unit_scale = 1.0
-                continue
-            m_sel = sel_ap_re.match(token)
-            if m_sel:
-                dnum = int(m_sel.group(1))
-                if dnum >= 10 and dnum in apertures:
-                    cur_ap = apertures[dnum]
-                continue
-            m_c = coord_re.match(token)
-            if m_c and any(m_c.group(g) is not None for g in (1, 2, 3, 6)):
-                gcode = m_c.group(1)
-                if gcode in {"1", "2", "3"}:
-                    interp_mode = gcode
-                nx = _parse_coord(m_c.group(2), cur_x)
-                ny = _parse_coord(m_c.group(3), cur_y)
-                ioff = _parse_coord(m_c.group(4), 0.0) if m_c.group(4) is not None else 0.0
-                joff = _parse_coord(m_c.group(5), 0.0) if m_c.group(5) is not None else 0.0
-                dcode = m_c.group(6)
-                if in_region:
-                    if dcode in {"1", "2", None}:
-                        if dcode == "2" and len(region_pts) >= 3:
-                            data.regions.append(list(region_pts))
-                            region_pts = [(nx, ny)]
-                        else:
-                            region_pts.append((nx, ny))
-                else:
-                    if dcode == "1":
-                        w = cur_ap.w_mm if cur_ap else 0.2
-                        if interp_mode in {"2", "3"} and (ioff != 0.0 or joff != 0.0):
-                            cx_a, cy_a = cur_x + ioff, cur_y + joff
-                            rad_a = math.hypot(cur_x - cx_a, cur_y - cy_a)
-                            a0 = math.atan2(cur_y - cy_a, cur_x - cx_a)
-                            a1 = math.atan2(ny - cy_a, nx - cx_a)
-                            if interp_mode == "3":
-                                sweep = (a1 - a0) % (2.0 * math.pi)
-                                if sweep < 1e-6 and math.hypot(nx - cur_x, ny - cur_y) < 1e-4:
-                                    sweep = 2.0 * math.pi
-                            else:
-                                sweep = -((a0 - a1) % (2.0 * math.pi))
-                                if abs(sweep) < 1e-6 and math.hypot(nx - cur_x, ny - cur_y) < 1e-4:
-                                    sweep = -2.0 * math.pi
-                            nsteps = max(4, min(48, int(math.ceil(abs(sweep) * max(rad_a, 0.2) / 0.12))))
-                            px_a, py_a = cur_x, cur_y
-                            for si in range(1, nsteps + 1):
-                                ang = a0 + sweep * (si / nsteps)
-                                qx = nx if si == nsteps else (cx_a + rad_a * math.cos(ang))
-                                qy = ny if si == nsteps else (cy_a + rad_a * math.sin(ang))
-                                data.segments.append(GerberSegment(px_a, py_a, qx, qy, w))
-                                px_a, py_a = qx, qy
-                        else:
-                            data.segments.append(GerberSegment(cur_x, cur_y, nx, ny, w))
-                    elif dcode == "3":
-                        w = cur_ap.w_mm if cur_ap else 0.4
-                        h = cur_ap.h_mm if cur_ap else w
-                        shp = cur_ap.shape if cur_ap else "C"
-                        data.flashes.append(GerberFlash(nx, ny, w, h, shp))
-                cur_x, cur_y = nx, ny
-    return data
-
-
-def parse_excellon_drill(text: str, filename: str = "") -> list[DrillHit]:
-    """Pure-Python Excellon `.drl` parser supporting METRIC/INCH, tool tables, and NPTH identification."""
-    plated = "npth" not in filename.lower()
-    unit_scale = 1.0
-    dec_digits = 3
-    tools: dict[str, float] = {}
-    cur_tool = ""
-    hits: list[DrillHit] = []
-    cur_x = 0.0
-    cur_y = 0.0
-
-    tool_def_re = re.compile(r"^(T\d+)C([0-9.]+)", re.IGNORECASE)
-    xy_re = re.compile(r"^(?:X([+-]?[0-9.]+))?(?:Y([+-]?[0-9.]+))?$", re.IGNORECASE)
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(";"):
-            if "NON_PLATED" in line.upper() or "NPTH" in line.upper():
-                plated = False
-            m_fmt = re.search(r"FILE_FORMAT=(\d+):(\d+)", line.upper())
-            if m_fmt:
-                dec_digits = int(m_fmt.group(2))
-            continue
-        up = line.upper()
-        if up.startswith("METRIC"):
-            unit_scale = 1.0
-            if "000.000" in up:
-                dec_digits = 3
-            elif "0000.00" in up:
-                dec_digits = 2
-            continue
-        if up.startswith("INCH"):
-            unit_scale = 25.4
-            dec_digits = 4
-            continue
-        m_td = tool_def_re.match(up)
-        if m_td:
-            tools[m_td.group(1).upper()] = float(m_td.group(2)) * unit_scale
-            continue
-        if re.match(r"^T\d+$", up):
-            cur_tool = up
-            continue
-        if up in {"%", "M48", "M30", "G90", "G05"}:
-            continue
-        m_xy = xy_re.match(up)
-        if m_xy and (m_xy.group(1) is not None or m_xy.group(2) is not None):
-            def _c(
-                s: str | None,
-                prev: float,
-                _us: float = unit_scale,
-                _dd: int = dec_digits,
-            ) -> float:
-                if s is None:
-                    return prev
-                if "." in s:
-                    return float(s) * _us
-                return (int(s) / (10 ** _dd)) * _us
-
-            cur_x = _c(m_xy.group(1), cur_x)
-            cur_y = _c(m_xy.group(2), cur_y)
-            hits.append(
-                DrillHit(
-                    x_mm=cur_x,
-                    y_mm=cur_y,
-                    diam_mm=tools.get(cur_tool, 0.3),
-                    plated=plated,
-                    source_file=Path(filename).name or "drill.drl",
-                )
-            )
-    return hits
 
 
 def _parse_tabular_text(text: str) -> list[dict[str, str]]:
@@ -679,38 +472,65 @@ def load_fab_package(
     if gerber_path is not None:
         files_raw: list[tuple[str, bytes]] = []
         if gerber_path.is_file() and gerber_path.suffix.lower() == ".zip":
-            with zipfile.ZipFile(gerber_path, "r") as zf:
-                for name in zf.namelist():
-                    if not name.endswith("/"):
-                        files_raw.append((name, zf.read(name)))
+            raw_zip = gerber_path.read_bytes()
+            pkg.hashes["gerber_zip"] = sha(raw_zip)
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                    if zf.comment == b"agent-eda-flow/fixture":
+                        pkg.source_kind = "fixture_export"
+                    for member in zf.infolist():
+                        if not member.is_dir():
+                            files_raw.append((member.filename, zf.read(member)))
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError):
+                pkg.issues.append(("FAB_INVALID_ARCHIVE", "error", gerber_path.name))
         elif gerber_path.is_dir():
             for sub in sorted(gerber_path.rglob("*")):
                 if sub.is_file():
-                    files_raw.append((sub.name, sub.read_bytes()))
+                    files_raw.append((sub.relative_to(gerber_path).as_posix(), sub.read_bytes()))
+        pkg.files = sorted((name, sha(raw)) for name, raw in files_raw)
+        pkg.hashes["fab"] = digest(pkg.files)
+        if not files_raw:
+            pkg.issues.append(("FAB_NO_FILES", "warning", gerber_path.name))
         drill_groups: list[tuple[str, list[DrillHit]]] = []
-        for fname, raw in files_raw:
+        for fname, raw in sorted(files_raw):
             ext = Path(fname).suffix.lower()
             low = Path(fname).name.lower()
             if ext in {".drl", ".xln"} or low.startswith("drill_"):
                 txt = _decode_text_bytes(raw)
-                drill_groups.append((Path(fname).name, parse_excellon_drill(txt, fname)))
+                try:
+                    drill_groups.append((Path(fname).name, parse_excellon_drill(txt, fname)))
+                except UnknownDrill as exc:
+                    pkg.issues.append((exc.code, "warning", f"{fname}:{exc.line}"))
+                except (ValueError, OverflowError):
+                    pkg.issues.append(("FAB_INVALID_DRILL", "error", fname))
                 continue
             lid = _classify_gerber_copper_layer(fname)
             if lid is not None:
                 txt = _decode_text_bytes(raw)
-                pkg.copper_layers[lid] = parse_rs274x_gerber(txt, lid, fname)
+                if lid in pkg.copper_layers:
+                    pkg.copper_layers[lid].errors.add("FAB_DUPLICATE_COPPER_LAYER")
+                    continue
+                try:
+                    pkg.copper_layers[lid] = parse_rs274x_gerber(txt, lid, fname)
+                except (ValueError, OverflowError):
+                    pkg.issues.append(("FAB_INVALID_GERBER", "error", fname))
+            elif ext in {".gbr", ".ger", ".pho"} and "FileFunction,Copper" in _decode_text_bytes(raw):
+                pkg.issues.append(("FAB_UNKNOWN_COPPER_LAYER", "warning", fname))
+        if files_raw and not pkg.copper_layers:
+            pkg.issues.append(("FAB_NO_COPPER", "warning", gerber_path.name))
 
         # EasyEDA Pro v4.1 bundles both combined `Drill_PTH_Through.DRL` and an identical
         # via-only mirror `Drill_PTH_Through_Via.DRL` whose hits are 100% contained in the
         # combined PTH file; drop only pure subset via-mirror files.
         group_sets = [
-            (gname, ghits, {(round(h.x_mm, 3), round(h.y_mm, 3), round(h.diam_mm, 3)) for h in ghits})
+            (gname, ghits, {h.key() for h in ghits})
             for gname, ghits in drill_groups
         ]
         for idx_g, (gname, ghits, gset) in enumerate(group_sets):
             if (
                 "via" in gname.lower()
-                and len(gset) >= 2
+                and len(gset) == len(ghits) >= 1
+                and all(h.plated for h in ghits)
                 and any(
                     idx_o != idx_g
                     and "via" not in oname.lower()
@@ -723,16 +543,24 @@ def load_fab_package(
             pkg.drills.extend(ghits)
 
     if bom_path is not None and bom_path.is_file():
-        pkg.bom_rows = parse_bom_text(_decode_text_bytes(bom_path.read_bytes()))
+        raw = bom_path.read_bytes()
+        pkg.hashes["bom"] = sha(raw)
+        pkg.bom_rows = parse_bom_text(_decode_text_bytes(raw))
+    elif bom_path is not None:
+        pkg.issues.append(("FAB_MISSING_BOM", "warning", bom_path.name))
     if cpl_path is not None and cpl_path.is_file():
-        pkg.cpl_rows = parse_cpl_text(_decode_text_bytes(cpl_path.read_bytes()))
+        raw = cpl_path.read_bytes()
+        pkg.hashes["cpl"] = sha(raw)
+        pkg.cpl_rows = parse_cpl_text(_decode_text_bytes(raw))
+    elif cpl_path is not None:
+        pkg.issues.append(("FAB_MISSING_CPL", "warning", cpl_path.name))
     return pkg
 
 
 def synthesize_golden_fab_package(pcb: ParsedPcb, enet: dict[str, Any] | None = None, dnp_set: set[str] | None = None) -> FabPackage:
     """Synthesize an exact in-memory `FabPackage` (RS-274X copper + Excellon drills + BOM + CPL) from `ParsedPcb`."""
     dnp = dnp_set or set()
-    pkg = FabPackage(bom_rows=[], cpl_rows=[])
+    pkg = FabPackage(bom_rows=[], cpl_rows=[], source_kind="fixture")
 
     active_lids = active_copper_layers(pcb)
     for lid in active_lids:
@@ -815,6 +643,7 @@ def export_golden_fab_bundle(project_path: Path, out_dir: Path) -> dict[str, Any
     gerber_zip = out_dir / "Gerber_Bundle.zip"
 
     with zipfile.ZipFile(gerber_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.comment = b"agent-eda-flow/fixture"
         bx1, by1, bx2, by2 = [v * MIL_TO_MM for v in pcb.board_bbox]
         gko = "\n".join(
             [
@@ -938,6 +767,54 @@ def _build_net_groups_from_pcb(pcb: ParsedPcb, non_polar_set: set[str]) -> dict[
     return {k: sorted(v) for k, v in nets.items() if len(v) >= 2}
 
 
+def _decide_signoff(report: dict, *, strict: bool, full_stack: bool = False) -> dict:
+    """Materialize gate coverage before any compact CLI or MCP projection."""
+    summary = report["summary"]
+    flags = set(report["unmeasured_gates"])
+    gates = dict(FAB_GATE_PREFIXES)
+    if summary.get("internal_pcb_lvs_verified"):
+        gates["S2_5_INTERNAL_LVS"] = gates.pop("S3_GERBER_ARTWORK_CONNECTIVITY")
+    optional = set() if strict else {"S3_EXTERNAL_GERBER_FILES", "S4_BOM_RECONCILIATION",
+                                     "S4_CPL_POSE_AND_VARIANT"}
+    required = (set(gates) | flags) - optional
+    rows = []
+    errors = [f for f in report["findings"] if f["severity"] in {"error", "blocker"}]
+    for f in errors:
+        key = f.get("code") or f.get("rule", "SIGNOFF_ERROR")
+        required.add(key)
+        rows.append(check(key, False, **{k: f[k] for k in
+                          ("ref", "layer", "nets", "pins", "x_mm", "y_mm", "bbox_mm", "evidence", "objects", "line", "command", "review") if k in f}))
+    if report.get("native_batch"):
+        required.add("NATIVE_EVIDENCE")
+        rows.append(check("NATIVE_EVIDENCE", True, batch=report["native_batch"]["id"]))
+    if report.get("release_review",{}).get("approval_matches"):
+        required.add("RELEASE_APPROVAL")
+        rows.append(check("RELEASE_APPROVAL",True))
+    if report.get("artwork",{}).get("plane_verification",{}).get("intent")=="declared":
+        required.add("REFERENCE_PLAN")
+        rows.append(check("REFERENCE_PLAN",not any(f.get("code") in {"FAB_REFERENCE_SPLIT","FAB_SIGNAL_PATH_MISSING","FAB_RETURN_PATH_GAP"} for f in errors)))
+    for key in sorted(set(gates) | flags):
+        if key in flags:
+            rows.append(check(key, None, reason="missing or unsupported evidence"))
+            continue
+        prefix = gates[key]
+        rows.append(check(key, not any(str(e.get("code", "")).startswith(prefix) for e in errors)))
+    if "double_reload_idempotent" in summary:
+        required.add("DISK_PARITY")
+        rows.append(check("DISK_PARITY", summary["double_reload_idempotent"]))
+    if full_stack:
+        for key in STACK_CHECKS:
+            required.add(key)
+            value = summary.get(key)
+            rows.append(check(key, None if value is None else (value == 0 if key.endswith("_errors") else value)))
+    report.update(decide(report["scope"], report["source_kind"], required, rows, report["input_hashes"]))
+    summary.update(blocker_count=sum(f["severity"] == "blocker" for f in errors),
+                   error_count=sum(f["severity"] == "error" for f in errors),
+                   warning_count=sum(f["severity"] == "warning" for f in report["findings"]),
+                   all_gates_passed=report["passed"], missing_count=len(report["missing"]))
+    return report
+
+
 def verify_tapeout_package(
     pcb: ParsedPcb,
     s1_enet: dict[str, Any] | None,
@@ -946,6 +823,10 @@ def verify_tapeout_package(
     dnp_set: set[str] | None = None,
     require_full_fab: bool = False,
     grid_res_mm: float = 0.05,
+    bridge_rules: tuple[dict, ...] = (),
+    detail_path: Path | None = None,
+    reference: FabPackage | None = None,
+    plane_plan: dict | None = None,
 ) -> dict[str, Any]:
     """Run deterministic 4-source tapeout sign-off across S1 (SCH), S2 (PCB), S3 (Gerber/Drill), and S4 (BOM/CPL)."""
     dnp = set(dnp_set or set())
@@ -953,8 +834,9 @@ def verify_tapeout_package(
     unmeasured_gates: list[str] = []
 
     def add(code: str, severity: str, item: str, x_mm: float, y_mm: float, msg: str) -> None:
-        rx = round(x_mm, 3)
-        ry = round(y_mm, 3)
+        # File and layer coverage issues have no measured contact point.
+        rx = None if code.startswith("FAB_") else round(x_mm, 3)
+        ry = None if code.startswith("FAB_") else round(y_mm, 3)
         findings.append(
             {
                 "code": code,
@@ -968,6 +850,38 @@ def verify_tapeout_package(
             }
         )
 
+    if fab:
+        for code, severity, name in fab.issues:
+            add(code, severity, name, 0, 0, f"{code} in {name}")
+            if severity == "warning":
+                unmeasured_gates.append(code)
+                if code not in {"FAB_MISSING_BOM", "FAB_MISSING_CPL"}:
+                    unmeasured_gates.append("S3_GERBER_ARTWORK_CONNECTIVITY")
+        for lid, layer in sorted(fab.copper_layers.items()):
+            gaps = set(layer.gaps)
+
+            for code in sorted(layer.errors | gaps):
+                add(code, "error" if code in layer.errors else "warning", layer.filename, 0, 0,
+                    f"{code} in layer {lid} ({layer.filename})")
+                findings[-1].update(layer=lid, evidence=[layer.filename],
+                                    **layer.diagnostics.get(code, {}),
+                                    review="Review this command in the original manufacturing layer.")
+                if code in gaps:
+                    unmeasured_gates.append(code)
+            if gaps or layer.errors:
+                unmeasured_gates.append("S3_GERBER_ARTWORK_CONNECTIVITY")
+                continue
+            # Explicit design declarations only. Presence of a stroke is not proof of plane coverage.
+            for pour in pcb.pours:
+                if (fab.source_kind != "fixture" and pour.layer_id == lid and
+                        "SOLID" in pour.name.upper().split("_") and not layer.segments and not layer.regions):
+                    add("FAB_REQUIRED_PLANE_EMPTY", "error", layer.filename, 0, 0,
+                        f"{pour.name} requires connected copper on layer {lid}, found only flashes or no copper.")
+                    findings[-1].update(layer=lid, nets=[pour.net], evidence=[layer.filename])
+        if fab.copper_layers and (pcb.vias or any(p.hole_d for c in pcb.components.values() for p in c.pads)) and not fab.drills:
+            unmeasured_gates.extend(["FAB_DRILLS", "S3_GERBER_ARTWORK_CONNECTIVITY"])
+    if not pcb.components or not any(p.net for c in pcb.components.values() for p in c.pads):
+        unmeasured_gates.append("S2_PCB_COMPONENTS")
     non_polar: set[str] = set()
     for des, comp in pcb.components.items():
         if _is_non_polar_2pin(des, comp.mpn, comp.value, len(comp.pads)):
@@ -975,7 +889,7 @@ def verify_tapeout_package(
 
     # --- 1. S1 (Pure Schematic) <-> S2 (PCB Pad Netlist) Topological Equivalence ---
     s2_groups = _build_net_groups_from_pcb(pcb, non_polar)
-    if s1_enet is not None:
+    if s1_enet and s1_enet.get("components"):
         s1_groups = _build_net_groups_from_enet(s1_enet, non_polar)
         s1_partitions = {tuple(v): k for k, v in s1_groups.items()}
         s2_partitions = {tuple(v): k for k, v in s2_groups.items()}
@@ -1015,10 +929,11 @@ def verify_tapeout_package(
     # When `fab is None` and `not require_full_fab`, synthesize in-memory physical copper layers directly from
     # `.eprj3` tracks/vias/pours/pads (`S2.5` Internal PCB 3D Copper LVS) so every unrouted airwire (`ARTWORK_OPEN`)
     # or physical short (`ARTWORK_SHORT`) fails sign-off deterministically.
+    artwork = {}
     internal_lvs_used = False
     lvs_fab = fab
     if lvs_fab is None or not lvs_fab.copper_layers:
-        if require_full_fab:
+        if require_full_fab or (fab and "S3_GERBER_ARTWORK_CONNECTIVITY" in unmeasured_gates):
             unmeasured_gates.append("S3_GERBER_ARTWORK_CONNECTIVITY")
         else:
             unmeasured_gates.append("S3_EXTERNAL_GERBER_FILES")
@@ -1030,6 +945,15 @@ def verify_tapeout_package(
         if not internal_lvs_used:
             expected_cu = set(active_copper_layers(pcb))
             present_cu = set(lvs_fab.copper_layers.keys())
+            # Unexpected layers make the ordering ambiguous. A missing layer is a
+            # hard failure, but remaining sheets still reveal opens in the supplied package.
+            if present_cu - expected_cu:
+                unmeasured_gates.append("S3_GERBER_ARTWORK_CONNECTIVITY")
+            for extra in sorted(present_cu - expected_cu):
+                layer = lvs_fab.copper_layers[extra]
+                add("FAB_UNEXPECTED_COPPER_LAYER", "warning", layer.filename, 0, 0,
+                    f"Check stack order before using unexpected layer {extra}.")
+                findings[-1].update(layer=extra, evidence=[layer.filename])
             for mlid in sorted(expected_cu - present_cu):
                 add(
                     "FAB_MISSING_COPPER_LAYER",
@@ -1040,6 +964,7 @@ def verify_tapeout_package(
                     f"Expected PCB copper layer {mlid} ({_copper_layer_gerber_filename(mlid)}) is missing from Gerber fab package "
                     f"(expected {sorted(expected_cu)}, found {sorted(present_cu)}).",
                 )
+                findings[-1].update(layer=mlid, review="Restore this layer and repeat the full connectivity check.")
 
         # 2a. Duplicate drill check (within & across Excellon files)
         seen_drills: dict[tuple[int, int], DrillHit] = {}
@@ -1061,248 +986,293 @@ def verify_tapeout_package(
             else:
                 seen_drills[dkey] = dh
 
-        # 2b. Rasterize copper onto a 2D union-find grid per layer + plated drill interlayer union
-        bx1, by1, bx2, by2 = [v * MIL_TO_MM for v in pcb.board_bbox]
-        min_x = bx1 - 2.0
-        min_y = by1 - 2.0
-        max_x = bx2 + 2.0
-        max_y = by2 + 2.0
-        span_x = max(5.0, max_x - min_x)
-        span_y = max(5.0, max_y - min_y)
-        res = max(grid_res_mm, math.sqrt((span_x * span_y) / 3_600_000.0))
-        gw = int(math.ceil(span_x / res)) + 2
-        gh = int(math.ceil(span_y / res)) + 2
+        # A disk package never uses expected nets to connect copper, including fixture exports.
+        if lvs_fab.source_kind != "fixture":
+            if "S3_GERBER_ARTWORK_CONNECTIVITY" not in unmeasured_gates:
+                try:
+                    from .artwork_lvs import inspect
+                except (ImportError, OSError):
+                    artwork = {"gap": "FAB_GEOMETRY_BACKEND_MISSING",
+                               "location": {"reason": "Install the geometry extra (Shapely 2.1+)."}}
+                else:
+                    artwork, conflicts, copper = inspect(pcb, lvs_fab, bridge_rules)
+                    if expected_cu - present_cu:
+                        artwork["missing_layers"] = sorted(expected_cu - present_cu)
+                        for issue in conflicts:
+                            issue["review"] = "Incomplete stack. Recheck the supplied layers after restoring missing files."
+                    if copper is not None:
+                        from shapely.errors import GEOSException
 
-        def _gx(x_mm: float) -> int:
-            return max(0, min(gw - 1, int(round((x_mm - min_x) / res))))
+                        from .plane_verification import evaluate
+                        try:
+                            planes, plane_errors = evaluate(pcb,copper,artwork["terminals"],plane_plan)
+                            artwork["plane_verification"] = planes
+                            conflicts.extend(plane_errors)
+                        except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError,GEOSException) as exc:
+                            unmeasured_gates.append("FAB_PLANE_PLAN_UNRESOLVED")
+                            add("FAB_PLANE_PLAN_UNRESOLVED","warning","plane plan",0,0,str(exc))
+                    if copper is not None and detail_path and conflicts:
+                        from .diff_engine import write_artwork_details
+                        artwork["details"] = write_artwork_details(detail_path, pcb, copper, conflicts, reference)
+                    findings.extend(conflicts)
+                if "gap" in artwork:
+                    code = artwork["gap"]
+                    where = artwork.get("location", {})
+                    hard = artwork.get("hard", False)
+                    add(code, "error" if hard else "warning", where.get("file", "artwork"), 0, 0,
+                        where.get("reason", f"{code}: inspect the original files before signing off."))
+                    findings[-1].update(where)
+                    unmeasured_gates.extend([code, "S3_GERBER_ARTWORK_CONNECTIVITY"])
+        else:
+            # 2b. Rasterize copper onto a 2D union-find grid per layer + plated drill interlayer union
+            bx1, by1, bx2, by2 = [v * MIL_TO_MM for v in pcb.board_bbox]
+            min_x = bx1 - 2.0
+            min_y = by1 - 2.0
+            max_x = bx2 + 2.0
+            max_y = by2 + 2.0
+            span_x = max(5.0, max_x - min_x)
+            span_y = max(5.0, max_y - min_y)
+            res = max(grid_res_mm, math.sqrt((span_x * span_y) / 3_600_000.0))
+            gw = int(math.ceil(span_x / res)) + 2
+            gh = int(math.ceil(span_y / res)) + 2
 
-        def _gy(y_mm: float) -> int:
-            return max(0, min(gh - 1, int(round((y_mm - min_y) / res))))
+            def _gx(x_mm: float) -> int:
+                return max(0, min(gw - 1, int(round((x_mm - min_x) / res))))
 
-        uf_parent: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+            def _gy(y_mm: float) -> int:
+                return max(0, min(gh - 1, int(round((y_mm - min_y) / res))))
 
-        def _uf_make(node: tuple[int, int, int]) -> None:
-            if node not in uf_parent:
-                uf_parent[node] = node
+            uf_parent: dict[tuple[int, int, int], tuple[int, int, int]] = {}
 
-        def _uf_find(node: tuple[int, int, int]) -> tuple[int, int, int]:
-            root = node
-            while uf_parent[root] != root:
-                root = uf_parent[root]
-            cur = node
-            while cur != root:
-                nxt = uf_parent[cur]
-                uf_parent[cur] = root
-                cur = nxt
-            return root
+            def _uf_make(node: tuple[int, int, int]) -> None:
+                if node not in uf_parent:
+                    uf_parent[node] = node
 
-        def _uf_union(a: tuple[int, int, int], b: tuple[int, int, int]) -> None:
-            ra, rb = _uf_find(a), _uf_find(b)
-            if ra != rb:
-                uf_parent[rb] = ra
+            def _uf_find(node: tuple[int, int, int]) -> tuple[int, int, int]:
+                root = node
+                while uf_parent[root] != root:
+                    root = uf_parent[root]
+                cur = node
+                while cur != root:
+                    nxt = uf_parent[cur]
+                    uf_parent[cur] = root
+                    cur = nxt
+                return root
 
-        def _paint_disc(lid: int, cx_mm: float, cy_mm: float, rx_mm: float, ry_mm: float, is_rect: bool) -> None:
-            ix0, ix1 = _gx(cx_mm - rx_mm), _gx(cx_mm + rx_mm)
-            iy0, iy1 = _gy(cy_mm - ry_mm), _gy(cy_mm + ry_mm)
-            anchor: tuple[int, int, int] | None = None
-            rr_sq = max(res * 0.75, max(rx_mm, ry_mm)) ** 2
-            for iy in range(iy0, iy1 + 1):
-                py = min_y + iy * res
-                for ix in range(ix0, ix1 + 1):
-                    px = min_x + ix * res
-                    if is_rect:
-                        if abs(px - cx_mm) > max(res * 0.55, rx_mm) or abs(py - cy_mm) > max(res * 0.55, ry_mm):
+            def _uf_union(a: tuple[int, int, int], b: tuple[int, int, int]) -> None:
+                ra, rb = _uf_find(a), _uf_find(b)
+                if ra != rb:
+                    uf_parent[rb] = ra
+
+            def _paint_disc(lid: int, cx_mm: float, cy_mm: float, rx_mm: float, ry_mm: float, is_rect: bool) -> None:
+                ix0, ix1 = _gx(cx_mm - rx_mm), _gx(cx_mm + rx_mm)
+                iy0, iy1 = _gy(cy_mm - ry_mm), _gy(cy_mm + ry_mm)
+                anchor: tuple[int, int, int] | None = None
+                rr_sq = max(res * 0.75, max(rx_mm, ry_mm)) ** 2
+                for iy in range(iy0, iy1 + 1):
+                    py = min_y + iy * res
+                    for ix in range(ix0, ix1 + 1):
+                        px = min_x + ix * res
+                        if is_rect:
+                            if abs(px - cx_mm) > max(res * 0.55, rx_mm) or abs(py - cy_mm) > max(res * 0.55, ry_mm):
+                                continue
+                        elif ((px - cx_mm) ** 2 + (py - cy_mm) ** 2) > rr_sq:
                             continue
-                    elif ((px - cx_mm) ** 2 + (py - cy_mm) ** 2) > rr_sq:
-                        continue
-                    nd = (lid, ix, iy)
-                    _uf_make(nd)
-                    if anchor is None:
-                        anchor = nd
-                    else:
-                        _uf_union(anchor, nd)
+                        nd = (lid, ix, iy)
+                        _uf_make(nd)
+                        if anchor is None:
+                            anchor = nd
+                        else:
+                            _uf_union(anchor, nd)
 
-        # Connect neighboring painted cells on each layer
-        for lid, ldata in lvs_fab.copper_layers.items():
-            for fl in ldata.flashes:
-                _paint_disc(lid, fl.x_mm, fl.y_mm, max(res, fl.w_mm / 2.0), max(res, fl.h_mm / 2.0), fl.shape != "C")
-            for seg in ldata.segments:
-                slen = math.hypot(seg.x2_mm - seg.x1_mm, seg.y2_mm - seg.y1_mm)
-                steps = max(1, int(math.ceil(slen / (res * 0.75))))
-                hw = max(res * 0.75, seg.width_mm / 2.0)
-                for k in range(steps + 1):
-                    t = k / steps
-                    sx = seg.x1_mm + t * (seg.x2_mm - seg.x1_mm)
-                    sy = seg.y1_mm + t * (seg.y2_mm - seg.y1_mm)
-                    _paint_disc(lid, sx, sy, hw, hw, False)
+            # Connect neighboring painted cells on each layer
+            for lid, ldata in lvs_fab.copper_layers.items():
+                for fl in ldata.flashes:
+                    _paint_disc(lid, fl.x_mm, fl.y_mm, max(res, fl.w_mm / 2.0), max(res, fl.h_mm / 2.0), fl.shape != "C")
+                for seg in ldata.segments:
+                    slen = math.hypot(seg.x2_mm - seg.x1_mm, seg.y2_mm - seg.y1_mm)
+                    steps = max(1, int(math.ceil(slen / (res * 0.75))))
+                    hw = max(res * 0.75, seg.width_mm / 2.0)
+                    for k in range(steps + 1):
+                        t = k / steps
+                        sx = seg.x1_mm + t * (seg.x2_mm - seg.x1_mm)
+                        sy = seg.y1_mm + t * (seg.y2_mm - seg.y1_mm)
+                        _paint_disc(lid, sx, sy, hw, hw, False)
 
-        # Merge 4-connected painted neighbors on the same layer
-        for lid, ix, iy in list(uf_parent.keys()):
-            for dx, dy in ((1, 0), (0, 1)):
-                nb = (lid, ix + dx, iy + dy)
-                if nb in uf_parent:
-                    _uf_union((lid, ix, iy), nb)
+            # Merge 4-connected painted neighbors on the same layer
+            for lid, ix, iy in list(uf_parent.keys()):
+                for dx, dy in ((1, 0), (0, 1)):
+                    nb = (lid, ix + dx, iy + dy)
+                    if nb in uf_parent:
+                        _uf_union((lid, ix, iy), nb)
 
-        # Virtual nodes for PCB/Gerber copper pours overlapping same-net pads/vias
-        pour_virtual_idx = 0
-        for pr in pcb.pours:
-            if pr.layer_id not in lvs_fab.copper_layers or not pr.net:
-                continue
-            pour_virtual_idx += 1
-            vnode = (-pour_virtual_idx, 0, 0)
-            _uf_make(vnode)
-            px1, py1, px2, py2 = [v * MIL_TO_MM for v in pr.bbox]
-            for comp in pcb.components.values():
-                for p in comp.pads:
-                    if p.net == pr.net and p.layer_id in {pr.layer_id, 12}:
-                        pmx, pmy = p.x * MIL_TO_MM, p.y * MIL_TO_MM
-                        if px1 <= pmx <= px2 and py1 <= pmy <= py2:
-                            cnode = (pr.layer_id, _gx(pmx), _gy(pmy))
+            # The approximate source-pour model is confined to internal checks and synthetic tests.
+            pour_virtual_idx = 0
+            for pr in (pcb.pours if lvs_fab.source_kind == "fixture" else ()):
+                if pr.layer_id not in lvs_fab.copper_layers or not pr.net:
+                    continue
+                pour_virtual_idx += 1
+                vnode = (-pour_virtual_idx, 0, 0)
+                _uf_make(vnode)
+                px1, py1, px2, py2 = [v * MIL_TO_MM for v in pr.bbox]
+                for comp in pcb.components.values():
+                    for p in comp.pads:
+                        if p.net == pr.net and p.layer_id in {pr.layer_id, 12}:
+                            pmx, pmy = p.x * MIL_TO_MM, p.y * MIL_TO_MM
+                            if px1 <= pmx <= px2 and py1 <= pmy <= py2:
+                                cnode = (pr.layer_id, _gx(pmx), _gy(pmy))
+                                if cnode in uf_parent:
+                                    _uf_union(vnode, cnode)
+                for dh in lvs_fab.drills:
+                    if dh.plated and px1 <= dh.x_mm <= px2 and py1 <= dh.y_mm <= py2:
+                        # Only bridge drill to pour if a matching-net via/pad sits at this drill coordinate
+                        near_same_net = any(
+                            v.net == pr.net and math.hypot(v.x * MIL_TO_MM - dh.x_mm, v.y * MIL_TO_MM - dh.y_mm) <= 0.12
+                            for v in pcb.vias
+                        )
+                        if near_same_net:
+                            cnode = (pr.layer_id, _gx(dh.x_mm), _gy(dh.y_mm))
                             if cnode in uf_parent:
                                 _uf_union(vnode, cnode)
+
+            # Merge across copper layers at plated drill hits
+            copper_lids = sorted(lvs_fab.copper_layers)
             for dh in lvs_fab.drills:
-                if dh.plated and px1 <= dh.x_mm <= px2 and py1 <= dh.y_mm <= py2:
-                    # Only bridge drill to pour if a matching-net via/pad sits at this drill coordinate
-                    near_same_net = any(
-                        v.net == pr.net and math.hypot(v.x * MIL_TO_MM - dh.x_mm, v.y * MIL_TO_MM - dh.y_mm) <= 0.12
-                        for v in pcb.vias
-                    )
-                    if near_same_net:
-                        cnode = (pr.layer_id, _gx(dh.x_mm), _gy(dh.y_mm))
-                        if cnode in uf_parent:
-                            _uf_union(vnode, cnode)
-
-        # Merge across copper layers at plated drill hits
-        copper_lids = sorted(lvs_fab.copper_layers)
-        for dh in lvs_fab.drills:
-            if not dh.plated:
-                continue
-            ix, iy = _gx(dh.x_mm), _gy(dh.y_mm)
-            hit_nodes: list[tuple[int, int, int]] = []
-            for lid in copper_lids:
-                for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
-                    cand = (lid, ix + ox, iy + oy)
-                    if cand in uf_parent:
-                        hit_nodes.append(cand)
-                        break
-            for k in range(1, len(hit_nodes)):
-                _uf_union(hit_nodes[0], hit_nodes[k])
-
-        # Sample each PCB pad against physical copper flash & island ID
-        pad_islands: dict[tuple[str, str], tuple[int, int, int]] = {}
-        island_to_nets: dict[tuple[int, int, int], set[str]] = {}
-        net_to_islands: dict[str, set[tuple[int, int, int]]] = {}
-
-        for des, comp in sorted(pcb.components.items()):
-            if IGNORED_MECH_RE.match(des):
-                continue
-            for p in comp.pads:
-                px_mm, py_mm = p.x * MIL_TO_MM, p.y * MIL_TO_MM
-                check_lids = copper_lids if p.layer_id == 12 else ([p.layer_id] if p.layer_id in lvs_fab.copper_layers else [])
-                if not check_lids:
+                if not dh.plated:
                     continue
-
-                # Check nearest flash offset
-                min_flash_d = 999.0
-                for lid in check_lids:
-                    for fl in lvs_fab.copper_layers[lid].flashes:
-                        d = math.hypot(fl.x_mm - px_mm, fl.y_mm - py_mm)
-                        if d < min_flash_d:
-                            min_flash_d = d
-                search_r = max(0.30, 0.6 * min(p.width, p.height) * MIL_TO_MM)
-                if min_flash_d > search_r:
-                    add(
-                        "ARTWORK_PAD_NO_COPPER",
-                        "error",
-                        f"{des}.{p.num}",
-                        px_mm,
-                        py_mm,
-                        f"Pad {des}.{p.num} has no Gerber flash within {search_r:.2f} mm (nearest={min_flash_d:.2f} mm).",
-                    )
-                    continue
-                if min_flash_d > 0.14:
-                    add(
-                        "ARTWORK_PAD_OFFSET",
-                        "error",
-                        f"{des}.{p.num}",
-                        px_mm,
-                        py_mm,
-                        f"Pad {des}.{p.num} Gerber flash is shifted by {min_flash_d:.3f} mm (> 0.140 mm tolerance).",
-                    )
-
-                # Sample copper island at pad center
-                sampled_root: tuple[int, int, int] | None = None
-                ix, iy = _gx(px_mm), _gy(py_mm)
-                for lid in check_lids:
+                ix, iy = _gx(dh.x_mm), _gy(dh.y_mm)
+                hit_nodes: list[tuple[int, int, int]] = []
+                for lid in copper_lids:
                     for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
                         cand = (lid, ix + ox, iy + oy)
                         if cand in uf_parent:
-                            sampled_root = _uf_find(cand)
+                            hit_nodes.append(cand)
                             break
-                    if sampled_root is not None:
-                        break
-                if sampled_root is None:
-                    add(
-                        "ARTWORK_PAD_NO_COPPER",
-                        "error",
-                        f"{des}.{p.num}",
-                        px_mm,
-                        py_mm,
-                        f"Pad {des}.{p.num} center sampled 0 copper pixels in Gerber artwork.",
-                    )
+                for k in range(1, len(hit_nodes)):
+                    _uf_union(hit_nodes[0], hit_nodes[k])
+
+            # Sample each PCB pad against physical copper flash & island ID
+            pad_islands: dict[tuple[str, str], tuple[int, int, int]] = {}
+            island_to_nets: dict[tuple[int, int, int], set[str]] = {}
+            net_to_islands: dict[str, set[tuple[int, int, int]]] = {}
+
+            for des, comp in sorted(pcb.components.items()):
+                if IGNORED_MECH_RE.match(des):
                     continue
+                for p in comp.pads:
+                    px_mm, py_mm = p.x * MIL_TO_MM, p.y * MIL_TO_MM
+                    check_lids = copper_lids if p.layer_id == 12 else ([p.layer_id] if p.layer_id in lvs_fab.copper_layers else [])
+                    if not check_lids:
+                        continue
 
-                pad_islands[(des, str(p.num))] = sampled_root
-                net = (p.net or "").strip()
-                if net and net.upper() not in {"NC", "N/C", "NO_CONNECT"}:
-                    island_to_nets.setdefault(sampled_root, set()).add(net)
-                    net_to_islands.setdefault(net, set()).add(sampled_root)
+                    # Check nearest flash offset
+                    min_flash_d = 999.0
+                    for lid in check_lids:
+                        for fl in lvs_fab.copper_layers[lid].flashes:
+                            d = math.hypot(fl.x_mm - px_mm, fl.y_mm - py_mm)
+                            if d < min_flash_d:
+                                min_flash_d = d
+                    search_r = max(0.30, 0.6 * min(p.width, p.height) * MIL_TO_MM)
+                    if min_flash_d > search_r:
+                        add(
+                            "ARTWORK_PAD_NO_COPPER",
+                            "error",
+                            f"{des}.{p.num}",
+                            px_mm,
+                            py_mm,
+                            f"Pad {des}.{p.num} has no Gerber flash within {search_r:.2f} mm (nearest={min_flash_d:.2f} mm).",
+                        )
+                        continue
+                    if min_flash_d > 0.14:
+                        add(
+                            "ARTWORK_PAD_OFFSET",
+                            "error",
+                            f"{des}.{p.num}",
+                            px_mm,
+                            py_mm,
+                            f"Pad {des}.{p.num} Gerber flash is shifted by {min_flash_d:.3f} mm (> 0.140 mm tolerance).",
+                        )
 
-        # Detect physical bridges (ARTWORK_SHORT: 1 copper island touches >=2 distinct nets)
-        for isl, nset in island_to_nets.items():
-            if len(nset) >= 2:
-                joined = " + ".join(sorted(nset))
-                sample_pad = next(
-                    (
-                        (des, p)
-                        for des, c in pcb.components.items()
-                        for p in c.pads
-                        if pad_islands.get((des, str(p.num))) == isl
-                    ),
-                    None,
-                )
-                sx = sample_pad[1].x * MIL_TO_MM if sample_pad else 0.0
-                sy = sample_pad[1].y * MIL_TO_MM if sample_pad else 0.0
-                item_lbl = f"{sample_pad[0]}.{sample_pad[1].num}" if sample_pad else joined
-                add(
-                    "ARTWORK_SHORT",
-                    "blocker",
-                    item_lbl,
-                    sx,
-                    sy,
-                    f"Physical Gerber copper bridge shorts {len(nset)} distinct nets together: {joined}.",
-                )
+                    # Sample copper island at pad center
+                    sampled_root: tuple[int, int, int] | None = None
+                    ix, iy = _gx(px_mm), _gy(py_mm)
+                    for lid in check_lids:
+                        for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                            cand = (lid, ix + ox, iy + oy)
+                            if cand in uf_parent:
+                                sampled_root = _uf_find(cand)
+                                break
+                        if sampled_root is not None:
+                            break
+                    if sampled_root is None:
+                        add(
+                            "ARTWORK_PAD_NO_COPPER",
+                            "error",
+                            f"{des}.{p.num}",
+                            px_mm,
+                            py_mm,
+                            f"Pad {des}.{p.num} center sampled 0 copper pixels in Gerber artwork.",
+                        )
+                        continue
 
-        # Detect physical opens (ARTWORK_OPEN: 1 multi-pad net split across >=2 disconnected copper islands)
-        for net, isls in sorted(net_to_islands.items()):
-            pad_count = sum(
-                1 for c in pcb.components.values() for p in c.pads if (p.net or "").strip() == net
-            )
-            if pad_count >= 2 and len(isls) >= 2:
-                sample_pad = next(
-                    ((des, p) for des, c in pcb.components.items() for p in c.pads if (p.net or "").strip() == net),
-                    None,
+                    pad_islands[(des, str(p.num))] = sampled_root
+                    net = (p.net or "").strip()
+                    if net and net.upper() not in {"NC", "N/C", "NO_CONNECT"}:
+                        island_to_nets.setdefault(sampled_root, set()).add(net)
+                        net_to_islands.setdefault(net, set()).add(sampled_root)
+
+            # Detect physical bridges (ARTWORK_SHORT: 1 copper island touches >=2 distinct nets)
+            for isl, nset in island_to_nets.items():
+                if len(nset) >= 2:
+                    joined = " + ".join(sorted(nset))
+                    sample_pad = next(
+                        (
+                            (des, p)
+                            for des, c in pcb.components.items()
+                            for p in c.pads
+                            if pad_islands.get((des, str(p.num))) == isl
+                        ),
+                        None,
+                    )
+                    sx = sample_pad[1].x * MIL_TO_MM if sample_pad else 0.0
+                    sy = sample_pad[1].y * MIL_TO_MM if sample_pad else 0.0
+                    item_lbl = f"{sample_pad[0]}.{sample_pad[1].num}" if sample_pad else joined
+                    add(
+                        "ARTWORK_SHORT",
+                        "blocker",
+                        item_lbl,
+                        sx,
+                        sy,
+                        f"Physical Gerber copper bridge shorts {len(nset)} distinct nets together: {joined}.",
+                    )
+
+                    pads = [(des, p) for des, c in pcb.components.items() for p in c.pads
+                            if pad_islands.get((des, str(p.num))) == isl]
+                    findings[-1].update(nets=sorted(nset), pins=sorted(f"{d}.{p.num}" for d, p in pads),
+                                        layer=sample_pad[1].layer_id if sample_pad else None,
+                                        evidence=sorted({lvs_fab.copper_layers[p.layer_id].filename
+                                                         for _, p in pads if p.layer_id in lvs_fab.copper_layers}))
+
+            # Detect physical opens (ARTWORK_OPEN: 1 multi-pad net split across >=2 disconnected copper islands)
+            for net, isls in sorted(net_to_islands.items()):
+                pad_count = sum(
+                    1 for c in pcb.components.values() for p in c.pads if (p.net or "").strip() == net
                 )
-                sx = sample_pad[1].x * MIL_TO_MM if sample_pad else 0.0
-                sy = sample_pad[1].y * MIL_TO_MM if sample_pad else 0.0
-                add(
-                    "ARTWORK_OPEN",
-                    "error",
-                    net,
-                    sx,
-                    sy,
-                    f"Net '{net}' ({pad_count} pads) is split across {len(isls)} disconnected physical copper islands in Gerber/Drill.",
-                )
+                if pad_count >= 2 and len(isls) >= 2:
+                    sample_pad = next(
+                        ((des, p) for des, c in pcb.components.items() for p in c.pads if (p.net or "").strip() == net),
+                        None,
+                    )
+                    sx = sample_pad[1].x * MIL_TO_MM if sample_pad else 0.0
+                    sy = sample_pad[1].y * MIL_TO_MM if sample_pad else 0.0
+                    add(
+                        "ARTWORK_OPEN",
+                        "error",
+                        net,
+                        sx,
+                        sy,
+                        f"Net '{net}' ({pad_count} pads) is split across {len(isls)} disconnected physical copper islands in Gerber/Drill.",
+                    )
 
     # --- 3. S4: Variant (.evar) x BOM x CPL Assembly Cross-Check ---
     expected_fitted: dict[str, Any] = {}
@@ -1316,7 +1286,7 @@ def verify_tapeout_package(
             expected_dnp.add(des)
 
     if fab is None or fab.bom_rows is None:
-        unmeasured_gates.append("S4_BOM_ RECONCILIATION".replace(" ", ""))
+        unmeasured_gates.append("S4_BOM_RECONCILIATION")
     else:
         bom_refs: set[str] = set()
         for r in fab.bom_rows:
@@ -1400,40 +1370,48 @@ def verify_tapeout_package(
                         f"Component '{des}' centroid offset {pos_err:.3f} mm between PCB and CPL (> 0.250 mm).",
                     )
 
-    blockers = [f for f in findings if f["severity"] == "blocker"]
-    errors = [f for f in findings if f["severity"] == "error"]
-    warnings = [f for f in findings if f["severity"] == "warning"]
-
-    if blockers or errors:
-        verdict = "FAIL"
-        exit_code = 1
-    elif require_full_fab and unmeasured_gates:
-        verdict = "UNMEASURED"
-        exit_code = 2
-    else:
-        verdict = "PASS"
-        exit_code = 0
-
-    return {
-        "passed": exit_code == 0,
-        "verdict": verdict,
-        "exit_code": exit_code,
+    unmeasured_gates = sorted(set(unmeasured_gates))
+    hashes = {"geometry": digest(pcb), "schematic": digest(s1_enet), "dnp": digest(dnp),
+              "grid": digest(grid_res_mm)}
+    if plane_plan is not None and "plane_verification" not in artwork:
+        unmeasured_gates=sorted(set(unmeasured_gates)|{"FAB_PLANE_PLAN_UNRESOLVED"})
+    if fab:
+        hashes.update(fab.hashes)
+        hashes["artwork"] = digest({
+            lid: layer.semantic() if layer.operations else (layer.flashes, layer.segments, layer.regions)
+            for lid, layer in fab.copper_layers.items()
+        })
+        hashes["drill"] = digest([h.key() for h in fab.drills])
+        hashes["bridge_rules"] = digest(bridge_rules)
+        if artwork.get("geometry_sha256"):
+            hashes["finished_copper"] = artwork["geometry_sha256"]
+        hashes["assembly"] = digest([fab.bom_rows, fab.cpl_rows])
+    return _decide_signoff({
+        "scope": "fabrication" if require_full_fab or (fab and fab.copper_layers) else "design",
+        "source_kind": fab.source_kind if fab else ("internal" if internal_lvs_used else "missing"),
+        "method": "source_approximation" if internal_lvs_used or (fab and fab.source_kind == "fixture")
+                  else ("ordered_artwork_lvs" if fab and fab.copper_layers else "no_artwork"),
+        "artwork": artwork,
+        "input_hashes": hashes,
+        "files": fab.files if fab else [],
         "pcb_title": pcb.title,
         "completeness": "full" if not unmeasured_gates else ("partial_lvs_verified" if internal_lvs_used else "partial"),
         "unmeasured_gates": unmeasured_gates,
         "summary": {
-            "blocker_count": len(blockers),
-            "error_count": len(errors),
-            "warning_count": len(warnings),
             "pcb_components": len(pcb.components),
             "expected_fitted_count": len(expected_fitted),
             "expected_dnp_count": len(expected_dnp),
             "internal_pcb_lvs_verified": internal_lvs_used,
-            "copper_layers_verified": sorted(lvs_fab.copper_layers) if lvs_fab else [],
+            "copper_layers_present": sorted(lvs_fab.copper_layers) if lvs_fab else [],
+            "copper_layers_verified": sorted(lid for lid, layer in lvs_fab.copper_layers.items()
+                                             if not layer.errors and not layer.gaps
+                                             and "S3_GERBER_ARTWORK_CONNECTIVITY" not in unmeasured_gates
+                                             and not any(f.get("layer") == lid and f["code"].startswith("FAB_")
+                                                         for f in findings)) if lvs_fab else [],
             "drill_hits_verified": len(lvs_fab.drills) if lvs_fab else 0,
         },
         "findings": findings,
-    }
+    }, strict=require_full_fab)
 
 
 def run_tapeout_signoff_file(
@@ -1449,6 +1427,11 @@ def run_tapeout_signoff_file(
     strict_freshness: bool = True,
     report_md_out: Path | None = None,
     board_plan_path: Path | None = None,
+    reference_gerber: Path | None = None,
+    native_batch: Path | None = None,
+    plane_plan_path: Path | None = None,
+    revision: str | None = None,
+    release_check: bool = False,
 ) -> dict[str, Any]:
     """Run full-stack tapeout sign-off (4-source LVS + double-reload parity + ERC/LINT/DRC/Netcheck + PCB 10-gate + provenance)."""
     from .board_plan import load_board_plan
@@ -1457,39 +1440,41 @@ def run_tapeout_signoff_file(
     from .provenance import (
         MANIFEST_FILENAME,
         check_artifact_freshness,
-        format_signoff_summary_markdown,
     )
     from .si_pi_engine import audit_pcb_power_integrity
 
     proj_p = Path(project_path)
+    require_full_fab = require_full_fab or release_check or native_batch is not None
     provenance = check_artifact_freshness(proj_p)
 
-    from .quality_gate import audit_project_quality
+    from .quality_gate import audit_project_quality, runtime_identity
 
+    runtime = runtime_identity()
+    sources = project_files(proj_p)
+    hashes = {"board": digest(sources), "rules": runtime["implementation_sha256"],
+              "dependencies": runtime["dependencies_sha256"], "variant": digest(variant_name)}
+    if board_plan_path is not None:
+        hashes["board_plan"] = sha(Path(board_plan_path).read_bytes())
+    scope = "fabrication" if require_full_fab or gerber_path or self_test_golden else "design"
     design_quality = audit_project_quality(proj_p)
     if design_quality is not None and not design_quality["ok"]:
-        return {
-            "ok": False, "passed": False, "verdict": "FAIL", "exit_code": 1, "stage": "design-quality",
+        return write_report({
+            **decide(scope, "internal", {"DESIGN_QUALITY", "LVS"}, [check("DESIGN_QUALITY", False)], hashes),
+            "ok": False, "stage": "design-quality", "runtime": runtime, "provenance": provenance,
             "design_quality": design_quality, "summary": {"design_quality_passed": False},
             "findings": [
                 {"rule": f"DESIGN_QUALITY_{f['code']}", "severity": "blocker",
                  "ref": f.get("ref", ""), "message": f["message"]}
                 for f in design_quality["findings"]
             ],
-        }
+        }, report_md_out)
 
     docs_r1 = load_project_docs(proj_p)
     pcb_r1 = parse_pcb_from_docs(docs_r1)
     # Double-reload parity verification: confirm serialized project geometry matches cleanly across independent reads
     docs_r2 = load_project_docs(proj_p)
     pcb_r2 = parse_pcb_from_docs(docs_r2)
-    double_reload_idempotent = (
-        len(pcb_r1.components) == len(pcb_r2.components)
-        and len(pcb_r1.tracks) == len(pcb_r2.tracks)
-        and len(pcb_r1.vias) == len(pcb_r2.vias)
-        and len(pcb_r1.pours) == len(pcb_r2.pours)
-        and pcb_r1.nets == pcb_r2.nets
-    )
+    double_reload_idempotent = digest(pcb_r1) == digest(pcb_r2) and sources == project_files(proj_p)
     docs = docs_r2
     pcb = pcb_r2
     s1_enet = _extract_pure_schematic_enet(docs)
@@ -1504,17 +1489,34 @@ def run_tapeout_signoff_file(
     else:
         fab = None
 
+    plane_plan = None
+    if plane_plan_path is not None:
+        try:
+            raw_plan = Path(plane_plan_path).read_bytes()
+            hashes["plane_plan"] = sha(raw_plan)
+            plane_plan = json.loads(raw_plan.decode("utf-8-sig")) or {}
+        except (OSError,ValueError):
+            plane_plan = {}
     report = verify_tapeout_package(
         pcb,
         s1_enet,
         fab,
+        plane_plan=plane_plan,
         dnp_set=dnp,
         require_full_fab=require_full_fab,
+        detail_path=report_md_out,
+        reference=load_fab_package(gerber_path=reference_gerber) if reference_gerber and report_md_out else None,
     )
+    report["input_hashes"].update(hashes)
+    report.update(runtime=runtime, project_files=sources, variant_name=variant_name,
+                  strict_freshness=strict_freshness, lvs_only=lvs_only, require_full_fab=require_full_fab)
     findings = list(report.get("findings") or [])
     summary = dict(report.get("summary") or {})
     lvs_error_count = int(summary.get("blocker_count", 0)) + int(summary.get("error_count", 0))
     summary["lvs_error_count"] = lvs_error_count
+    if variant_name and not _variant_exists(proj_p, variant_name):
+        report["unmeasured_gates"].append("S4_UNKNOWN_VARIANT")
+        report["completeness"] = "partial"
     summary["double_reload_idempotent"] = double_reload_idempotent
 
     if not double_reload_idempotent:
@@ -1578,16 +1580,30 @@ def run_tapeout_signoff_file(
                 str(fab_cfg["edge_clearance_mil"]),
             ]
 
-        eprj3_gates = run_full_eprj3_gates(proj_p, drc_options=drc_options)
-        netcheck_res = run_eprj3_script("netcheck", ["--dir", str(proj_p.resolve()), "--json"])
-        eprj3_gates["netcheck"] = netcheck_res["data"] if netcheck_res["data"] is not None else netcheck_res["stderr"]
-        eprj3_gates["passed"] = bool(eprj3_gates.get("passed")) and bool(netcheck_res["ok"])
+        eprj3_gates = {}
+        netcheck_res = {}
+        try:
+            eprj3_gates = run_full_eprj3_gates(proj_p, drc_options=drc_options)
+            netcheck_res = run_eprj3_script("netcheck", ["--dir", str(proj_p.resolve()), "--json"])
+        except (OSError, RuntimeError) as exc:
+            report["unmeasured_gates"].append("EPRJ3_TOOL")
+            findings.append({"code": "EPRJ3_TOOL", "severity": "warning", "ref": proj_p.name,
+                             "message": f"Offline checks unavailable ({type(exc).__name__})"})
+        eprj3_gates["netcheck"] = netcheck_res.get("data") or netcheck_res.get("stderr")
+        missing_results = [name for name in ("validate", "erc", "lint_layout", "drc")
+                           if not isinstance(eprj3_gates.get(name), dict) or not eprj3_gates[name]]
+        if netcheck_res.get("ok") is None:
+            missing_results.append("netcheck")
+        if missing_results:
+            report["completeness"] = "partial"
+            report["unmeasured_gates"].extend(f"EPRJ3_{key.upper()}" for key in missing_results)
+        eprj3_gates["passed"] = bool(eprj3_gates.get("passed")) and bool(netcheck_res.get("ok"))
 
         pcb_audit_res = audit_pcb_file(proj_p)
         pi_res = audit_pcb_power_integrity(pcb)
 
         val_data = eprj3_gates.get("validate")
-        val_errors = len(val_data.get("errors", [])) if isinstance(val_data, dict) else (0 if val_data else 1)
+        val_errors = len(val_data.get("errors", [])) if isinstance(val_data, dict) else 0
 
         erc_data = eprj3_gates.get("erc")
         erc_err_list = list(erc_data.get("errors", [])) if isinstance(erc_data, dict) else []
@@ -1605,7 +1621,7 @@ def run_tapeout_signoff_file(
         drc_warnings = int(drc_data.get("warnings", 0)) if isinstance(drc_data, dict) else 0
         drc_score = int(drc_data.get("score", 0)) if isinstance(drc_data, dict) else 0
 
-        netcheck_ok = bool(netcheck_res["ok"])
+        netcheck_ok = netcheck_res.get("ok")
         pcb_10gate_passed = bool(pcb_audit_res.get("passed"))
         pcb_10gate_errors = int(pcb_audit_res.get("summary", {}).get("error_count", 0))
         pcb_10gate_warnings = int(pcb_audit_res.get("summary", {}).get("warning_count", 0))
@@ -1635,7 +1651,7 @@ def run_tapeout_signoff_file(
                     "message": f"Schematic ERC failed with {erc_errors} error(s): {sample}",
                 }
             )
-        if lint_errors > 0 or lint_score < 100:
+        if "lint_layout" not in missing_results and (lint_errors > 0 or lint_score < 100):
             sch_gate_failures += max(1, lint_errors)
             findings.append(
                 {
@@ -1662,7 +1678,7 @@ def run_tapeout_signoff_file(
                     "message": f"PCB DRC failed with {drc_errors} error(s) (score={drc_score}/100).",
                 }
             )
-        if not netcheck_ok:
+        if netcheck_ok is False:
             pcb_gate_failures += 1
             findings.append(
                 {
@@ -1716,6 +1732,14 @@ def run_tapeout_signoff_file(
                 "full_stack_gates_checked": True,
             }
         )
+        for key, fields in {"erc": ("erc_errors", "erc_warnings"), "drc": ("drc_errors", "drc_score"),
+                            "lint_layout": ("lint_errors", "lint_score")}.items():
+            if key in missing_results:
+                for field_name in fields:
+                    summary[field_name] = None
+        if not missing_results and not eprj3_gates["passed"] and not (sch_gate_failures or pcb_gate_failures):
+            findings.append({"code": "EPRJ3_GATE_FAILED", "severity": "error", "ref": proj_p.name,
+                             "message": "A required offline gate returned failure."})
         report["eprj3_gates"] = eprj3_gates
         report["pcb_10gate"] = {
             "passed": pcb_10gate_passed,
@@ -1732,24 +1756,20 @@ def run_tapeout_signoff_file(
             }
         )
 
-    blockers = [f for f in findings if f["severity"] == "blocker"]
-    errors = [f for f in findings if f["severity"] == "error"]
-    warnings = [f for f in findings if f["severity"] == "warning"]
-
-    if blockers or errors:
-        verdict = "FAIL"
-        exit_code = 1
-    elif require_full_fab and report.get("unmeasured_gates"):
-        verdict = "UNMEASURED"
-        exit_code = 2
-    else:
-        verdict = "PASS"
-        exit_code = 0
-
-    summary["blocker_count"] = len(blockers)
-    summary["error_count"] = len(errors)
-    summary["warning_count"] = len(warnings)
-    summary["all_gates_passed"] = exit_code == 0
+    if not lvs_only and not is_eprj3_dir:
+        report["unmeasured_gates"].append("EPRJ3_FULL_STACK")
+        report["completeness"] = "partial"
+    report.update(summary=summary, findings=findings, provenance=provenance)
+    if native_batch or release_check:
+        from .native_batch import bind_evidence
+        bind_evidence(report,proj_p,fab,native_batch,revision,release_check,self_test_golden)
+        report["unmeasured_gates"] = sorted(set(report["unmeasured_gates"]))
+        if report["unmeasured_gates"]:
+            report["completeness"] = "partial"
+    _decide_signoff(report, strict=require_full_fab, full_stack=not lvs_only)
+    verdict = report["verdict"]
+    report["eligible_for_release"] = bool(release_check and verdict=="PASS"
+                                           and report.get("release_review",{}).get("approval_matches"))
     summary["artifact_version"] = provenance.get("artifact_version")
     summary["current_version"] = provenance.get("current_version")
     summary["artifact_fresh"] = provenance.get("fresh")
@@ -1758,12 +1778,13 @@ def run_tapeout_signoff_file(
     summary["stale_warnings"] = provenance.get("warnings") or []
 
     if summary.get("full_stack_gates_checked"):
+        net_status = {True: "OK", False: "FAIL", None: "UNMEASURED"}[summary["netcheck_ok"]]
         summary["gate_summary"] = (
             f"{verdict} | lvs={lvs_error_count} err | "
             f"pcb10={'PASS' if summary['pcb_10gate_passed'] else 'FAIL'} ({summary['pcb_10gate_errors']} err, {summary['pcb_10gate_warnings']} warn) | "
             f"erc={summary['erc_errors']} | lint={summary['lint_score']} | "
             f"drc={summary['drc_score']} ({summary['drc_errors']} err, {summary['drc_warnings']} warn) | "
-            f"netcheck={'OK' if summary['netcheck_ok'] else 'FAIL'} | "
+            f"netcheck={net_status} | "
             f"reload={'OK' if double_reload_idempotent else 'FAIL'} | "
             f"fresh={provenance.get('fresh')}"
         )
@@ -1773,20 +1794,7 @@ def run_tapeout_signoff_file(
             f"lvs_only={bool(lvs_only)}"
         )
 
-    report["passed"] = exit_code == 0
-    report["verdict"] = verdict
-    report["exit_code"] = exit_code
-    report["summary"] = summary
-    report["findings"] = findings
-    report["provenance"] = provenance
-
-    if report_md_out is not None:
-        md_p = Path(report_md_out)
-        md_p.parent.mkdir(parents=True, exist_ok=True)
-        md_p.write_text(format_signoff_summary_markdown(report), encoding="utf-8")
-        report["report_md"] = str(md_p.resolve())
-
-    return report
+    return write_report(report, report_md_out)
 
 
 def run_tapeout_mutation_benchmark(project_path: Path) -> dict[str, Any]:
@@ -2012,7 +2020,9 @@ def run_tapeout_mutation_benchmark(project_path: Path) -> dict[str, Any]:
     total_m = len(mutants)
     clean_fp = baseline["summary"]["blocker_count"] + baseline["summary"]["error_count"]
     return {
-        "ok": clean_fp == 0 and detected_count == total_m,
+        "ok": baseline["passed"] and clean_fp == 0 and detected_count == total_m,
+        "scope": "bench", "source_kind": "fixture", "eligible_for_release": False,
+        "baseline_verdict": baseline["verdict"],
         "pcb_title": pcb.title,
         "clean_baseline_verdict": baseline["verdict"],
         "clean_false_positives": clean_fp,

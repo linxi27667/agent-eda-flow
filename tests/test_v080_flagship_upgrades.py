@@ -335,7 +335,10 @@ def test_visual_microscope_lens_bottom_mirror_and_zero_cdn_workbench():
             html_out=wb_html,
             compact=True,
         )
-        assert rev["passed"] is True
+        assert not rev["passed"] and rev["verdict"] == "FAIL"
+        assert rev["executive_summary"]["signoff_errors"] == 7
+        assert rev["executive_summary"]["pcb_errors"] == 0
+        assert [c["rule_id"] for c in rev["checks"] if c["verdict"] != "PASS"] == ["fourth_order_signoff"]
         assert "executive_summary" in rev
         html_txt = wb_html.read_text(encoding="utf-8")
         assert "<!DOCTYPE html>" in html_txt

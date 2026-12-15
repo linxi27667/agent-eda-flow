@@ -105,6 +105,9 @@ def run_all_cases(out_dir: Path) -> dict[str, Any]:
             "faulty_bom_potential_savings_cny": c2_faulty["executive_summary"]["bom_potential_savings_cny"],
             "faulty_pi_warnings": len(c2_faulty["top_findings"]["power_integrity"]),
             "fixed_passed": bool(c2_fixed["passed"]),
+            "fixed_signoff_errors": c2_fixed["executive_summary"]["signoff_errors"],
+            "fixed_signoff_rules": sorted(f["gate"] for f in c2_fixed["top_findings"]["fourth_order_signoff"]
+                                          if f["severity"] == "error"),
             "fixed_physics_errors": c2_fixed["executive_summary"]["physics_errors"],
             "fixed_pcb_errors": c2_fixed["executive_summary"]["pcb_errors"],
             "fixed_bom_potential_savings_cny": c2_fixed["executive_summary"]["bom_potential_savings_cny"],
@@ -143,7 +146,14 @@ def run_all_cases(out_dir: Path) -> dict[str, Any]:
         and report["case2_4layer_emc_audit"]["faulty_physics_errors"] >= 1
         and report["case2_4layer_emc_audit"]["faulty_pcb_errors"] >= 2
         and report["case2_4layer_emc_audit"]["faulty_bom_potential_savings_cny"] >= 60.0
-        and report["case2_4layer_emc_audit"]["fixed_passed"]
+        and not report["case2_4layer_emc_audit"]["fixed_passed"]
+        and report["case2_4layer_emc_audit"]["fixed_physics_errors"] == 0
+        and report["case2_4layer_emc_audit"]["fixed_pcb_errors"] == 0
+        and report["case2_4layer_emc_audit"]["fixed_eprj3_gates_passed"]
+        and report["case2_4layer_emc_audit"]["fixed_signoff_errors"] == 7
+        and report["case2_4layer_emc_audit"]["fixed_signoff_rules"] == (
+            ["S1_CLOCK_SIGNAL_VIA"] * 2 + ["S4_SILK_OVER_PAD"] * 5
+        )
         and report["case3_spice_diff_handoff"]["spice_ok"]
         and "R3" in report["case3_spice_diff_handoff"]["diff_added_components"]
         and report["case3_spice_diff_handoff"]["handoff_mcu"] == "STM32F407ZET6"

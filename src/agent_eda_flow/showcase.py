@@ -304,8 +304,10 @@ def _detect_mcu_summary(enet: dict[str, Any]) -> str:
 
 
 def _parse_signoff_metrics(signoff_text: str) -> dict[str, str]:
+    # Legacy Markdown is historical evidence only. Never infer success from free text.
+    verdicts = re.findall(r"(?m)^- \*\*Verdict\*\*:\s*`(PASS|FAIL|UNMEASURED)`", signoff_text)
     out = {
-        "verdict": "PASS" if "Verdict**: `PASS`" in signoff_text or "`PASS`" in signoff_text else "VERIFIED",
+        "verdict": "FAIL" if verdicts == ["FAIL"] else "UNMEASURED",
         "gate_summary": "",
         "spec_sha256": "",
         "version": "",
@@ -320,6 +322,49 @@ def _parse_signoff_metrics(signoff_text: str) -> dict[str, str]:
     if m_ver:
         out["version"] = m_ver.group(1)
     return out
+
+
+def _bound_signoff(md: Path | None, project: Path, pcb, fab_dir: Path | None) -> tuple[str, str]:
+    """Require a matching, complete sidecar. Do not follow filesystem paths from reports."""
+    from .evidence import digest, project_files, sha
+    from .quality_gate import runtime_identity
+    from .verdict import FAB_GATE_PREFIXES, SCHEMA, STACK_CHECKS, decide
+
+    unknown = ("UNMEASURED", "missing or historical report")
+    if not md or not md.is_file():
+        return unknown
+    companion = md.with_suffix(md.suffix + ".json")
+    if not companion.is_file():
+        return _parse_signoff_metrics(md.read_text(encoding="utf-8", errors="replace"))["verdict"], "legacy report"
+    try:
+        report = json.loads(companion.read_text(encoding="utf-8"))
+        hashes = report["input_hashes"]
+        runtime = runtime_identity()
+        if (report["schema"] != SCHEMA or report["markdown_sha256"] != sha(md.read_bytes())
+                or hashes["board"] != digest(project_files(project)) or hashes["geometry"] != digest(pcb)
+                or hashes["rules"] != runtime["implementation_sha256"]
+                or hashes["dependencies"] != runtime["dependencies_sha256"]):
+            return unknown
+        if report["verdict"] == "FAIL":
+            return "FAIL", "reported failure"
+        if (report["scope"] != "fabrication" or report["source_kind"] != "external_unbound"
+                or not report["require_full_fab"] or not report["strict_freshness"] or report["lvs_only"]
+                or report["variant_name"] or "board_plan" in hashes or not fab_dir
+                or report.get("unmeasured_gates") or report["missing"] or report["exit_code"] != 0
+                or not report["passed"] or report["verdict"] != "PASS"
+                or any(f["severity"] in ("blocker", "error") for f in report["findings"])):
+            return unknown
+        for key, filename in (("gerber_zip", "Gerber.zip"), ("bom", "BOM.csv"), ("cpl", "CPL.csv")):
+            if hashes[key] != sha((fab_dir / filename).read_bytes()):
+                return unknown
+        gates = {*FAB_GATE_PREFIXES, *STACK_CHECKS, "DISK_PARITY"}
+        result = decide("fabrication", report["source_kind"], gates | set(report["required_checks"]),
+                        report["checks"])
+        if result["passed"]:
+            return "PASS", "offline fabrication checks only"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return unknown
 
 
 def _load_eval_rows(evals_dir: Path | None) -> list[dict[str, Any]]:
@@ -514,8 +559,8 @@ def _prepare_gallery_boards(
                 "nets": int(raw.get("nets") or 0),
                 "tracks": int(raw.get("tracks") or 0),
                 "vias": int(raw.get("vias") or 0),
-                "drc_summary_zh": _sanitize_cleanroom_text(str(raw.get("drc_summary_zh") or raw.get("drc_summary") or "Native DRC 0 · Gerber LVS PASS")),
-                "drc_summary_en": _sanitize_cleanroom_text(str(raw.get("drc_summary_en") or raw.get("drc_summary") or "Native DRC 0 · Gerber LVS PASS")),
+                "drc_summary_zh": _sanitize_cleanroom_text(str(raw.get("drc_summary_zh") or raw.get("drc_summary") or "UNMEASURED")),
+                "drc_summary_en": _sanitize_cleanroom_text(str(raw.get("drc_summary_en") or raw.get("drc_summary") or "UNMEASURED")),
                 "workspace": _sanitize_cleanroom_text(str(raw.get("workspace") or "Personal / Agent测试")),
                 "pcb_shot": pcb_shot,
                 "sch_shots": sch_shots,
@@ -593,25 +638,18 @@ def generate_showcase_site(
                 )
             pins_dest.write_text(pins_text, encoding="utf-8")
 
-    # Copy SIGNOFF_SUMMARY.md if available (clean-room sanitized)
-    signoff_text = ""
+    status, reason = _bound_signoff(signoff_md, pdir, pcb, fab_dir)
+    signoff_meta = {"verdict": status, "reason": reason}
     signoff_dest = assets_dir / "SIGNOFF_SUMMARY.md"
+    history = ""
     if signoff_md and signoff_md.is_file():
-        signoff_text = _sanitize_header_paths(signoff_md.read_text(encoding="utf-8", errors="replace"))
-        signoff_dest.write_text(signoff_text, encoding="utf-8")
-    else:
-        sm = signoff_rep["summary"]
-        signoff_text = _sanitize_cleanroom_text(
-            f"# Sign-Off Card - {board_title}\n\n"
-            f"- **Verdict**: `{'PASS' if signoff_rep['passed'] else 'FAIL'}`\n"
-            f"- **Errors / Warnings**: `{sm['error_count']} / {sm['warning_count']}`\n"
-            f"- **RF Stubs / 3W / Mask Dam / Paid Vias**: `{sm['rf_open_stubs']} / {sm['crosstalk_3w_pairs']} / {sm['soldermask_dam_violations']} / {sm['paid_microvias']}`\n"
-        )
-        signoff_dest.write_text(signoff_text, encoding="utf-8")
-
-    signoff_meta = _parse_signoff_metrics(signoff_text)
-    spec_sha = str(prov.get("spec_sha256") or signoff_meta.get("spec_sha256") or "")
-    art_ver = str(prov.get("artifact_version") or signoff_meta.get("version") or __version__)
+        history = "\n## Supplied report (historical)\n\n" + _sanitize_header_paths(
+            signoff_md.read_text(encoding="utf-8", errors="replace"))
+    signoff_dest.write_text(
+        f"# Fabrication checks · {board_title}\n\n- **Verdict**: `{status}`\n- {reason}\n"
+        f"- Native DRC · UNMEASURED\n- Release eligible · false\n{history}", encoding="utf-8")
+    spec_sha = str(prov.get("spec_sha256") or "")
+    art_ver = str(prov.get("artifact_version") or __version__)
 
     # Copy Fab package files (Gerber.zip, BOM.csv, CPL.csv)
     download_ledger: list[dict[str, Any]] = []
@@ -693,7 +731,6 @@ def generate_showcase_site(
     pcb_shot = next((s for s in shots_ledger if s["name"] == "pcb.png"), None)
     pins_preview_lines = "\n".join(pins_text.splitlines()[:28])
 
-    has_fab = any(d["name"] == "Gerber.zip" for d in download_ledger)
     ws_label = _sanitize_cleanroom_text(workspace_folder or "Personal / Agent测试")
     ws_uuid = _sanitize_cleanroom_text(workspace_project_uuid or "")
 
@@ -715,7 +752,6 @@ def generate_showcase_site(
             spec_sha=spec_sha,
             signoff_rep=signoff_rep,
             signoff_meta=signoff_meta,
-            has_fab=has_fab,
             ws_label=ws_label,
             ws_uuid=ws_uuid,
             repo_url=repo_url,
@@ -733,7 +769,8 @@ def generate_showcase_site(
     (odir / ".nojekyll").write_text("", encoding="utf-8")
     (odir / "index.html").write_text(index_html, encoding="utf-8")
 
-    signoff_verdict_ok = bool(signoff_rep["passed"] or (signoff_md and signoff_meta.get("verdict") == "PASS"))
+    verification = {"scope": "fabrication", "verdict": status, "signoff_passed": status == "PASS",
+                    "signoff_reason": reason, "native_drc": "UNMEASURED", "eligible_for_release": False}
     manifest_out = {
         "ok": True,
         "generator": f"agent-eda-flow v{__version__}",
@@ -747,7 +784,7 @@ def generate_showcase_site(
         "pours": pour_count,
         "board_mm": [round(bw_mm, 2), round(bh_mm, 2)],
         "spec_sha256": spec_sha,
-        "signoff_passed": signoff_verdict_ok,
+        **verification,
         "screenshots": shots_ledger,
         "downloads": download_ledger,
         "gallery": [
@@ -773,6 +810,7 @@ def generate_showcase_site(
     (odir / "showcase_manifest.json").write_text(manifest_txt, encoding="utf-8")
     return {
         "ok": True,
+        **verification,
         "out_dir": str(odir),
         "index_html": str(odir / "index.html"),
         "manifest_json": str(odir / "showcase_manifest.json"),
@@ -804,7 +842,6 @@ def _build_html_document(
     spec_sha: str,
     signoff_rep: dict[str, Any],
     signoff_meta: dict[str, str],
-    has_fab: bool,
     ws_label: str,
     ws_uuid: str,
     repo_url: str,
@@ -817,7 +854,7 @@ def _build_html_document(
     eval_rows: list[dict[str, Any]],
     gallery_entries: list[dict[str, Any]],
 ) -> str:
-    sha_short = spec_sha[:12] if spec_sha else "verified"
+    sha_short = spec_sha[:12] if spec_sha else "UNMEASURED"
     btitle_esc = html.escape(board_title)
     mcu_esc = html.escape(mcu_name)
     repo_esc = html.escape(repo_url)
@@ -966,7 +1003,7 @@ def _build_html_document(
                 f'  {thumbs_html}'
                 f'  <dl class="gallery-meta">'
                 f'    <div><dt data-zh="物理规模" data-en="Scale">物理规模</dt><dd class="mono num">{g["parts"]} parts · {g["nets"]} nets · {g["tracks"]} tracks · {g["vias"]} vias</dd></div>'
-                f'    <div><dt data-zh="实机签核" data-en="Sign-Off">实机签核</dt><dd class="mono" data-zh="{gdrc_zh}" data-en="{gdrc_en}">{gdrc_zh}</dd></div>'
+                f'    <div><dt data-zh="历史记录" data-en="Historical note">历史记录</dt><dd class="mono" data-zh="{gdrc_zh}" data-en="{gdrc_en}">{gdrc_zh}</dd></div>'
                 f'    <div><dt data-zh="工作区" data-en="Workspace">工作区</dt><dd class="mono">{gws_e}</dd></div>'
                 f'  </dl>'
                 f'  <div class="gallery-dl-row">{"".join(dl_items)}</div>'
@@ -980,7 +1017,7 @@ def _build_html_document(
       <div>
         <h2 class="sec-title"><span class="sec-index">{sec_num:02d}</span><span data-zh="多模型自主出板实机画廊" data-en="Model-Tagged Autonomous Board Gallery">多模型自主出板实机画廊</span></h2>
       </div>
-      <p class="sec-sub" data-zh="各家 AI 模型在嘉立创专业版实机自主完成原理图、布局布线、零 DRC 与四源光绘交付，按模型署名隔离归档" data-en="Independent full-stack boards completed by tagged AI models in native EasyEDA Pro, each with real screenshots and fabrication bundles">各家 AI 模型在嘉立创专业版实机自主完成原理图、布局布线、零 DRC 与四源光绘交付，按模型署名隔离归档</p>
+      <p class="sec-sub" data-zh="各项目独立归档，结果以对应报告为准" data-en="Each project has separate evidence">各项目独立归档，结果以对应报告为准</p>
     </div>
     <div class="gallery-grid">
       {"".join(g_cards)}
@@ -995,66 +1032,16 @@ def _build_html_document(
     deliv_idx = f"{sec_num + 2:02d}"
     bench_idx = f"{sec_num + 3:02d}"
 
-    is_flagship_hero = comp_count >= 200
-    if is_flagship_hero:
-        drc_rows_html = (
-            '<tr><td data-zh="EasyEDA Pro 实机 DRC" data-en="EasyEDA Pro Native DRC">EasyEDA Pro 实机 DRC</td>'
-            '<td class="delta-before">Round 1 &amp; 2</td><td class="delta-after">0 errors</td></tr>'
-            '<tr><td data-zh="18 项物理全检" data-en="18-Check Full Audit">18 项物理全检</td>'
-            '<td class="delta-before">Unrouted / Short</td><td class="delta-after">0 findings</td></tr>'
-            '<tr><td data-zh="220VAC 继电器爬电槽" data-en="220VAC Relay Creepage">220VAC 继电器爬电槽</td>'
-            '<td class="delta-before">Milled Slots</td><td class="delta-after">2.62 – 3.51 mm</td></tr>'
-            '<tr><td data-zh="50 Ω RF CPWG &amp; 残桩" data-en="50 Ohm RF &amp; Open Stubs">50 Ω RF CPWG &amp; 残桩</td>'
-            '<td class="delta-before">Stub Trim</td><td class="delta-after">0 stubs</td></tr>'
-            f'<tr><td data-zh="缝地过孔与内层铺铜" data-en="Stitching &amp; Planes">缝地过孔与内层铺铜</td>'
-            f'<td class="delta-before">4L Shielding</td><td class="delta-after">{via_count} vias · {pour_count} pours</td></tr>'
-        )
-    else:
-        drc_rows_html = (
-            '<tr><td>SCH PIN2PAD</td><td class="delta-before">99</td><td class="delta-after">0</td></tr>'
-            '<tr><td>PCB ConnectError</td><td class="delta-before">216</td><td class="delta-after">0</td></tr>'
-            '<tr><td>PCB ClearanceError</td><td class="delta-before">6</td><td class="delta-after">0</td></tr>'
-            '<tr><td>PCB NetlistError</td><td class="delta-before">1</td><td class="delta-after">0</td></tr>'
-            '<tr><td data-zh="四源光绘 LVS" data-en="Gerber LVS">四源光绘 LVS</td><td class="delta-before">56 find</td><td class="delta-after">0 (348 drills)</td></tr>'
-        )
-
-    has_gallery = bool(gallery_entries)
-    hero_subtitle_zh = (
-        f"{btitle_esc}：AI Agent 自主原理图到四层零 DRC 量产交付"
-        if not is_flagship_hero
-        else (
-            f"{btitle_esc}：{comp_count} 器件 4 层工业控制量产板与多模型自主出板展台"
-            if has_gallery
-            else f"{btitle_esc}：{comp_count} 器件 4 层工业控制量产板零 DRC 实机展台"
-        )
+    status = signoff_meta["verdict"]
+    drc_rows_html = (
+        f'<tr><td>Local signoff</td><td>Design</td><td>{signoff_rep["summary"]["error_count"]} errors</td></tr>'
+        f'<tr><td>Fabrication</td><td>{signoff_meta["reason"]}</td><td>{status}</td></tr>'
+        '<tr><td>Native DRC</td><td>Client</td><td>UNMEASURED</td></tr>'
     )
-    hero_subtitle_en = (
-        f"{btitle_esc}: Agent-Driven Schematic to 4-Layer Zero-DRC Production"
-        if not is_flagship_hero
-        else (
-            f"{btitle_esc}: {comp_count}-Part 4-Layer Production Controller &amp; Multi-Model Portfolio"
-            if has_gallery
-            else f"{btitle_esc}: {comp_count}-Part 4-Layer Production Controller (0-DRC)"
-        )
-    )
-    hero_lead_zh = (
-        f"主展台呈现由 Google Gemini (Carbon) 驱动设计的 {comp_count} 器件、{net_count} 网络、{track_count} 条走线、{via_count} 个过孔 4 层工业量产实板；下方同步归档多模型各自独立驱动嘉立创专业版自主出板的实机零 DRC 交付成果。"
-        if is_flagship_hero and has_gallery
-        else (
-            f"主展台呈现由 Google Gemini (Carbon) 驱动设计的 {comp_count} 器件、{net_count} 网络、{track_count} 条走线、{via_count} 个过孔 4 层工业控制量产板——覆盖 4G/GNSS、百兆以太网、NFC、10 路光耦、6 路 24V 高边与 3 路 220VAC 铣槽继电器，实机双轮原生 PCB-DRC 0 违规。"
-            if is_flagship_hero
-            else "由 AI Agent 读取芯片引脚与设计规范完成多页原理图构建、PinMux 合法性拦截、规则驱动四层布局布线与缝地，并在本机嘉立创专业版实机跑通 SCH-DRC 0 错、PCB-DRC 0 违规与真光绘四源签核 PASS。"
-        )
-    )
-    hero_lead_en = (
-        f"Featuring the {comp_count}-part, {net_count}-net, {track_count}-track, {via_count}-via 4-layer production controller authored with Google Gemini (Carbon), alongside a model-tagged gallery of autonomous zero-DRC boards designed natively in EasyEDA Pro."
-        if is_flagship_hero and has_gallery
-        else (
-            f"Featuring the {comp_count}-part, {net_count}-net, {track_count}-track, {via_count}-via 4-layer production controller authored with Google Gemini (Carbon) — integrating 4G/GNSS, Ethernet, NFC, 10-ch opto DI, 6-ch 24V high-side DO, and 3-ch 220VAC milled-slot relays with 0 native EasyEDA Pro PCB-DRC violations."
-            if is_flagship_hero
-            else "Agent-authored multi-sheet schematics, datasheet PinMux validation, rule-driven 4-layer placement/routing/stitching, verified natively inside EasyEDA Pro Desktop Client with 0 SCH-DRC errors, 0 PCB-DRC violations, and 4-source Gerber LVS PASS."
-        )
-    )
+    hero_subtitle_zh = f"{btitle_esc} · {layer_count} 层 PCB 工程记录"
+    hero_subtitle_en = f"{btitle_esc} · {layer_count}-layer PCB project"
+    hero_lead_zh = f"{comp_count} 个器件，{net_count} 个网络，{track_count} 条走线。制造文件检查 {status}。"
+    hero_lead_en = f"{comp_count} parts, {net_count} nets, {track_count} tracks. Fabrication checks {status}."
 
     if video_url:
         vurl_e = html.escape(video_url)
@@ -2175,16 +2162,16 @@ pre.code-box {{
     <aside class="spec-plate" aria-label="Hardware Specification Plate">
       <div class="spec-plate-head">
         <span data-zh="工程硬件规格铭牌" data-en="HARDWARE SPECIFICATION PLATE">工程硬件规格铭牌</span>
-        <span class="status-tag tag-pass" data-zh="真机零DRC已验" data-en="0-DRC VERIFIED">真机零DRC已验</span>
+        <span class="status-tag">Fabrication · {status}</span>
       </div>
       <table class="spec-table">
         <tr><th data-zh="板卡标识" data-en="Board Target">板卡标识</th><td class="mono">{btitle_esc} (v{html.escape(art_ver)})</td></tr>
-        <tr><th data-zh="主导模型" data-en="Authoring Model">主导模型</th><td class="mono">{'Google Gemini (Carbon)' if is_flagship_hero else 'agent-eda-flow CLI'}</td></tr>
+        <tr><th data-zh="生成工具" data-en="Generator">生成工具</th><td class="mono">agent-eda-flow</td></tr>
         <tr><th data-zh="主控芯片" data-en="MCU">主控芯片</th><td class="mono">{mcu_esc}</td></tr>
-        <tr><th data-zh="叠层与尺寸" data-en="Stackup &amp; Size">叠层与尺寸</th><td class="mono">{layer_count}L JLC04161H · {bw_mm:.1f} × {bh_mm:.1f} mm ({bw_mil:.0f} × {bh_mil:.0f} mil)</td></tr>
+        <tr><th data-zh="叠层与尺寸" data-en="Stackup &amp; Size">叠层与尺寸</th><td class="mono">{layer_count}L · {bw_mm:.1f} × {bh_mm:.1f} mm ({bw_mil:.0f} × {bh_mil:.0f} mil)</td></tr>
         <tr><th data-zh="电路规模" data-en="Netlist Scale">电路规模</th><td class="mono">{comp_count} parts · {net_count} nets · {track_count} tracks · {via_count} vias</td></tr>
-        <tr><th data-zh="客户端 DRC" data-en="Native DRC">客户端 DRC</th><td class="mono">SCH 0 error · PCB 0 violations</td></tr>
-        <tr><th data-zh="实板签核" data-en="Sign-Off">实板签核</th><td class="mono">{'Gerber/BOM/CPL PASS (0 findings)' if has_fab else ('Native Client 0-DRC PASS (Signed Off)' if signoff_meta.get('verdict') == 'PASS' else ('PASS' if signoff_rep['passed'] else 'FAIL'))}</td></tr>
+        <tr><th data-zh="客户端 DRC" data-en="Native DRC">客户端 DRC</th><td class="mono">UNMEASURED</td></tr>
+        <tr><th data-zh="制造文件" data-en="Fabrication">制造文件</th><td class="mono">{status}</td></tr>
         <tr><th data-zh="工作区归档" data-en="Workspace">工作区归档</th><td class="mono">{ws_esc}{(' · ' + ws_uuid_short) if ws_uuid_short else ''}</td></tr>
       </table>
     </aside>
@@ -2318,16 +2305,16 @@ pre.code-box {{
   <div class="container">
     <div class="sec-head">
       <div>
-        <h2 class="sec-title"><span class="sec-index">{ev_idx}</span><span data-zh="真机零 DRC 与软硬协同证据链" data-en="Native Zero-DRC &amp; Firmware Handoff Ledger">真机零 DRC 与软硬协同证据链</span></h2>
+        <h2 class="sec-title"><span class="sec-index">{ev_idx}</span><span data-zh="检查记录" data-en="Verification">检查记录</span></h2>
       </div>
-      <p class="sec-sub" data-zh="不做离线假绿灯：全量统计来自客户端原生 DRC、引脚合规审计与实板 C11 头文件" data-en="No synthetic pass flags: verified via native client DRC, PinMux gate, and C11 pin header output">不做离线假绿灯：全量统计来自客户端原生 DRC、引脚合规审计与实板 C11 头文件</p>
+      <p class="sec-sub" data-zh="本页不提供投板授权" data-en="Release authorization is unavailable">本页不提供投板授权</p>
     </div>
 
     <div class="evidence-grid">
       <div class="panel">
         <div class="panel-head">
-          <h3 data-zh="原生客户端 DRC 归零账本" data-en="Native Client DRC Ledger">原生客户端 DRC 归零账本</h3>
-          <span class="mono" style="font-size:12px;color:var(--accent);">V4.1.126</span>
+          <h3 data-zh="工程检查范围" data-en="Verification scope">工程检查范围</h3>
+          <span class="mono" style="font-size:12px;color:var(--accent);">Offline</span>
         </div>
         <div class="panel-body">
           <table class="delta-table">
@@ -2347,18 +2334,12 @@ pre.code-box {{
 
       <div class="panel">
         <div class="panel-head">
-          <h3 data-zh="PinMux 拦截与 0.0 mil 零漂移 ECO" data-en="PinMux Catch &amp; 0.0 mil ECO">PinMux 拦截与 0.0 mil 零漂移 ECO</h3>
-          <span class="mono" style="font-size:12px;color:var(--copper);">0.0 mil</span>
+          <h3 data-zh="报告范围" data-en="Report scope">报告范围</h3>
         </div>
         <div class="panel-body">
-          <pre class="code-box"><span class="diff-meta">[pinmux-check] G7_ILLEGAL_PINMUX_AF</span>
-<span class="diff-del">- U1.Pin9 (PC15-OSC32_OUT) -&gt; MCU_USB_DP</span>
-<span class="diff-add">+ U1.Pin71 (PA12 / OTG_FS_DP) -&gt; MCU_USB_DP</span>
-
-<span class="diff-meta">[sch-patch] zero-drift PCB preserve</span>
-<span class="diff-meta">  unchanged components : {max(1, comp_count - 1)}/{comp_count}</span>
-<span class="diff-add">  placement drift      : 0.00 mil</span>
-<span class="diff-add">  importChanges verify : moved=0, tracks=keep</span></pre>
+          <pre class="code-box">Fabrication · {status}
+{signoff_meta["reason"]}
+Release eligible · false</pre>
         </div>
       </div>
 

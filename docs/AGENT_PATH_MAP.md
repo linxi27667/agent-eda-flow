@@ -1,5 +1,7 @@
 # AgentEDA-Flow 全链路执行路径图与源码架构蓝图（`v3.7` · 协议基线 `v2.0.0` · 50 CLI / 53 MCP + `.eext` 扩展）
 
+**检查结果读取顺序**　先核对 `scope / source_kind / input_hashes`，再读取 `verdict / missing / checks`。`verdict.py` 汇总必测项，`evidence.py` 保留输入摘要及完整报告。不能从子项、目录存在或展示页生成成功推断制造通过。先核对 [W0、W1 基线](W01_VERIFICATION.md)，再跑 [W2 文件级实铜对照](W02_ARTWORK_LVS.md)。 原生导出绑定用 `native_batch.py`，参考面用 `plane_verification.py`，见 [W3](W03_NATIVE_VERIFICATION.md)；受控 SPICE 数值验收用 `spice_verify.py`，见 [W4](W04_SPICE_VERIFICATION.md)；多候选布局优化与回退守卫用 `candidate_optimizer.py`，见 [W5](W05_CANDIDATE_OPTIMIZER.md)；可复用模块契约与变更影响分析用 `module_contracts.py`，见 [W6](W06_MODULE_CONTRACTS.md)。
+
 For new release candidates, start with [the datasheet and assembly quality contract](DESIGN_QUALITY.md). This profile uses the same CLI and MCP path.
 
 > **致所有接入本项目的 AI Agent（无论是否挂载外部知识库）与开发者：**  
@@ -138,7 +140,10 @@ agent-eda-flow/
     │   ├── quality_gate.py          # 数据手册外部 PDF 溯源档案与多维质量门禁校验器
     │   ├── pcb_audit.py             # 10 门禁 4 层 PCB 红圈 SVG 审计器
     │   ├── signoff_engine.py        # 6 重物理签核（RF 残桩/3W/绿油桥/丝印/0-via/Gate S6）+ 缝合地孔 + 四联 SVG
-    │   ├── tapeout_signoff.py       # 始终生效 S2.5 3D 铜皮 LVS + Gerber/Drill/BOM/CPL 四源物理反向签核
+    │   ├── tapeout_signoff.py       # 内部设计估算和外部四源核对入口
+    │   ├── gerber_ir.py / drill_ir.py # 光绘指令与钻孔证据
+    │   ├── copper_geometry.py        # 多边形、孔壁、实铜分量
+    │   ├── artwork_lvs.py            # 期望端点比对与定位
     │   ├── native_board.py          # 调度 EasyEDA 桌面端重建铜皮、原生 PCB DRC 与 Gerber 导出
     │   ├── lens.py                  # 高倍显微接触表（底层水平镜像/Pin1/0.5mm标尺）
     │   ├── ibom.py                  # 零 CDN 离线交互式装配 HTML BOM
