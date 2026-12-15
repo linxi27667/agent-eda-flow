@@ -20,15 +20,22 @@ from typing import Any
 
 from .auto_layout import run_autonomous_layout
 from .board_plan import load_board_plan
-from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import (
+    ParsedPcb,
+    active_copper_layers,
+    is_copper_layer_id,
+    load_project_docs,
+    parse_pcb_from_docs,
+)
 from .evidence import digest, project_files, sha
 from .pcb_audit import audit_pcb_file
 from .pcb_writer import PcbPatch
-from .physics_solver import GND_NETS
 from .signoff_engine import run_production_signoff
 from .verdict import check, decide
 
 VERIFICATION_PLAN_SCHEMA = "agent-eda-flow/verification-plan/v1"
+COPPER_CONTACT_EPS_MIL = 0.05
+_NC_NETS = {"NC", "N/C", "NO_CONNECT"}
 
 DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
     {"id": "A_baseline", "grid_scale": 1.0, "seed_offset": 0, "with_ground_stitch": False},
@@ -315,33 +322,606 @@ def _required_nets_from_pcb(pcb: ParsedPcb, explicit: list[str] | None = None) -
     return {net for net, cnt in counts.items() if cnt >= 2}
 
 
-def _estimate_unrouted_required_nets(pcb: ParsedPcb, required_nets: set[str], routing_res: dict[str, Any] | None) -> list[str]:
-    """Count unrouted required nets against the frozen net set (never shrunk by net deletion/rename)."""
-    present_pads: dict[str, int] = {}
-    for comp in pcb.components.values():
+def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _seg_seg_dist(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+) -> float:
+    """Exact 2D Euclidean distance between two line segments (handles endpoints, T-taps, and X-crossings)."""
+    def _orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    def _on_seg(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> bool:
+        return min(px, rx) - 1e-9 <= qx <= max(px, rx) + 1e-9 and min(py, ry) - 1e-9 <= qy <= max(py, ry) + 1e-9
+
+    o1 = _orient(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = _orient(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = _orient(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = _orient(bx1, by1, bx2, by2, ax2, ay2)
+    if (o1 > 0.0) != (o2 > 0.0) and (o3 > 0.0) != (o4 > 0.0):
+        return 0.0
+    if abs(o1) <= 1e-9 and _on_seg(ax1, ay1, bx1, by1, ax2, ay2):
+        return 0.0
+    if abs(o2) <= 1e-9 and _on_seg(ax1, ay1, bx2, by2, ax2, ay2):
+        return 0.0
+    if abs(o3) <= 1e-9 and _on_seg(bx1, by1, ax1, ay1, bx2, by2):
+        return 0.0
+    if abs(o4) <= 1e-9 and _on_seg(bx1, by1, ax2, ay2, bx2, by2):
+        return 0.0
+    return min(
+        _pt_seg_dist(ax1, ay1, bx1, by1, bx2, by2),
+        _pt_seg_dist(ax2, ay2, bx1, by1, bx2, by2),
+        _pt_seg_dist(bx1, by1, ax1, ay1, ax2, ay2),
+        _pt_seg_dist(bx2, by2, ax1, ay1, ax2, ay2),
+    )
+
+
+def _seg_rect_dist(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    rx1: float,
+    ry1: float,
+    rx2: float,
+    ry2: float,
+) -> float:
+    if (rx1 <= x1 <= rx2 and ry1 <= y1 <= ry2) or (rx1 <= x2 <= rx2 and ry1 <= y2 <= ry2):
+        return 0.0
+    return min(
+        _seg_seg_dist(x1, y1, x2, y2, rx1, ry1, rx2, ry1),
+        _seg_seg_dist(x1, y1, x2, y2, rx2, ry1, rx2, ry2),
+        _seg_seg_dist(x1, y1, x2, y2, rx2, ry2, rx1, ry2),
+        _seg_seg_dist(x1, y1, x2, y2, rx1, ry2, rx1, ry1),
+    )
+
+
+def _pt_in_or_on_polygon(x: float, y: float, poly: list[tuple[float, float]], eps: float = COPPER_CONTACT_EPS_MIL) -> bool:
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if _pt_seg_dist(x, y, xj, yj, xi, yi) <= eps:
+            return True
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _pad_keys_from_pcb(pcb: ParsedPcb) -> list[tuple[tuple[str, str, str], str, Any]]:
+    """Return deterministic `(pad_key, pin_label, PcbPad)` entries preserving multi-pad pins."""
+    entries: list[tuple[tuple[str, str, str], str, Any]] = []
+    for ref, comp in sorted(pcb.components.items()):
+        seen_num: dict[str, int] = {}
         for p in comp.pads:
-            net = (p.net or "").strip()
-            if net:
-                present_pads[net] = present_pads.get(net, 0) + 1
+            pnum = str(p.num)
+            occ = seen_num.get(pnum, 0)
+            seen_num[pnum] = occ + 1
+            key = (ref, pnum, p.elem_id or f"#{occ}")
+            entries.append((key, f"{ref}.{pnum}", p))
+    return entries
 
-    unrouted: set[str] = set()
-    # Any frozen required net that disappeared from pads is strictly unrouted/dropped.
-    for net in required_nets:
-        if present_pads.get(net, 0) < 2:
-            unrouted.add(net)
 
-    if routing_res and isinstance(routing_res.get("unrouted"), list):
+def _is_electrical_net(net: str) -> bool:
+    cleaned = net.strip()
+    return bool(cleaned) and cleaned.upper() not in _NC_NETS
+
+
+def verify_candidate_copper_connectivity(
+    pcb: ParsedPcb,
+    baseline_pcb: ParsedPcb,
+    frozen_required_nets: set[str],
+    *,
+    extra_nets: set[str] | None = None,
+    eps_mil: float = COPPER_CONTACT_EPS_MIL,
+) -> dict[str, Any]:
+    """Verify true physical disk copper connectivity against frozen baseline endpoints.
+
+    Never trusts net-name track existence, lying router reports, GND exemptions, or >20-track
+    thresholds. Unions pads, tracks, and plated vias strictly by exact 2D per-layer copper
+    contact + plated interlayer barrels; copper pours connect only same-net primitives inside
+    the pour polygon on the pour layer. Detects physical opens, cross-net shorts, missing
+    endpoints, and unmeasurable geometry (which strictly forbids PASS/delivery).
+    """
+    check_nets = set(frozen_required_nets) | set(extra_nets or ())
+    active_cu = set(active_copper_layers(pcb))
+    unmeasured_reasons: list[dict[str, Any]] = []
+    unmeasured_nets: set[str] = set()
+
+    if not pcb.components or not active_cu:
+        unmeasured_reasons.append(
+            {
+                "code": "COPPER_NO_BOARD_GEOMETRY",
+                "message": "Candidate PCB has no components or no active copper layers.",
+            }
+        )
+        return {
+            "verified": False,
+            "unmeasured_reasons": unmeasured_reasons,
+            "unmeasured_nets": sorted(check_nets),
+            "missing_endpoint_nets": [],
+            "open_nets": [],
+            "short_groups": [],
+            "checked_nets": sorted(check_nets),
+        }
+
+    # 1. Freeze expected endpoints per net from baseline_pcb.
+    baseline_by_net: dict[str, list[tuple[tuple[str, str, str], str]]] = {}
+    for key, label, pad in _pad_keys_from_pcb(baseline_pcb):
+        net = (pad.net or "").strip()
+        if _is_electrical_net(net):
+            baseline_by_net.setdefault(net, []).append((key, label))
+
+    # 2. Index candidate pads and validate pad geometry/layers.
+    cand_entries = _pad_keys_from_pcb(pcb)
+    n_p = len(cand_entries)
+    key_to_pad_idx: dict[tuple[str, str, str], int] = {}
+    ref_num_to_pad_indices: dict[tuple[str, str], list[int]] = {}
+    pad_layers: list[set[int]] = []
+    pad_valid: list[bool] = []
+    pad_bboxes: list[tuple[float, float, float, float]] = []
+
+    for idx, (key, label, p) in enumerate(cand_entries):
+        key_to_pad_idx[key] = idx
+        ref_num_to_pad_indices.setdefault((key[0], key[1]), []).append(idx)
+        net = (p.net or "").strip()
+        geom_ok = (
+            all(math.isfinite(v) for v in (p.x, p.y, p.width, p.height))
+            and p.width > 0.0
+            and p.height > 0.0
+        )
+        layers: set[int] = set()
+        if not geom_ok:
+            if net in check_nets:
+                unmeasured_nets.add(net)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_INVALID_PAD_GEOMETRY",
+                        "net": net,
+                        "pin": label,
+                        "message": f"Pad {label} on '{net}' has invalid dimensions ({p.width}x{p.height}).",
+                    }
+                )
+        elif p.layer_id == 12:
+            if p.plated:
+                layers = set(active_cu)
+            elif net in check_nets:
+                unmeasured_nets.add(net)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_UNPLATED_REQUIRED_PAD",
+                        "net": net,
+                        "pin": label,
+                        "message": f"Required pad {label} on '{net}' is non-plated through-hole.",
+                    }
+                )
+        elif p.layer_id in active_cu:
+            layers = {p.layer_id}
+        elif net in check_nets:
+            unmeasured_nets.add(net)
+            unmeasured_reasons.append(
+                {
+                    "code": "COPPER_UNKNOWN_PAD_LAYER",
+                    "net": net,
+                    "pin": label,
+                    "layer_id": p.layer_id,
+                    "message": f"Required pad {label} on '{net}' lies on non-copper layer {p.layer_id}.",
+                }
+            )
+        pad_layers.append(layers)
+        pad_valid.append(bool(geom_ok and layers))
+        if geom_ok:
+            pad_bboxes.append((p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0))
+        else:
+            pad_bboxes.append((0.0, 0.0, 0.0, 0.0))
+
+    # 3. Validate tracks, vias, and pours before building physical contact graph.
+    valid_tracks: list[Any] = []
+    for t in pcb.tracks:
+        tnet = (t.net or "").strip()
+        geom_ok = all(math.isfinite(v) for v in (t.x1, t.y1, t.x2, t.y2, t.width)) and t.width > 0.0
+        if not geom_ok:
+            if tnet in check_nets or not tnet:
+                if tnet:
+                    unmeasured_nets.add(tnet)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_INVALID_TRACK_GEOMETRY",
+                        "net": tnet or None,
+                        "track_id": t.track_id,
+                        "message": f"Track '{t.track_id}' has invalid width/coordinates.",
+                    }
+                )
+            continue
+        if not is_copper_layer_id(t.layer_id) or t.layer_id not in active_cu:
+            if tnet in check_nets:
+                unmeasured_nets.add(tnet)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_UNKNOWN_TRACK_LAYER",
+                        "net": tnet,
+                        "track_id": t.track_id,
+                        "layer_id": t.layer_id,
+                        "message": f"Track '{t.track_id}' on '{tnet}' uses non-copper layer {t.layer_id}.",
+                    }
+                )
+            continue
+        valid_tracks.append(t)
+
+    all_vias_raw = [*pcb.vias, *pcb.footprint_vias]
+    valid_vias: list[tuple[Any, float]] = []
+    for v in all_vias_raw:
+        vnet = (v.net or "").strip()
+        r = max(float(v.via_d), float(v.hole_d)) / 2.0 if all(math.isfinite(x) for x in (v.x, v.y, v.via_d, v.hole_d)) else -1.0
+        if r <= 0.0:
+            if vnet in check_nets or not vnet:
+                if vnet:
+                    unmeasured_nets.add(vnet)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_INVALID_VIA_GEOMETRY",
+                        "net": vnet or None,
+                        "via_id": v.via_id,
+                        "message": f"Via '{v.via_id}' has non-positive diameter or non-finite coordinates.",
+                    }
+                )
+            continue
+        valid_vias.append((v, r))
+
+    valid_pours: list[Any] = []
+    invalid_pour_nets: set[str] = set()
+    for pr in pcb.pours:
+        pnet = (pr.net or "").strip()
+        poly_ok = (
+            pr.layer_id in active_cu
+            and len(pr.polygon) >= 3
+            and all(math.isfinite(px) and math.isfinite(py) for px, py in pr.polygon)
+        )
+        if not poly_ok:
+            if pnet in check_nets:
+                invalid_pour_nets.add(pnet)
+            continue
+        if pnet:
+            valid_pours.append(pr)
+
+    # 4. Build physical copper union-find (spatial-hashed per layer; NEVER union by net string!).
+    n_t = len(valid_tracks)
+    n_v = len(valid_vias)
+    n_pr = len(valid_pours)
+    trk_off = n_p
+    via_off = n_p + n_t
+    pour_off = n_p + n_t + n_v
+    parent = list(range(n_p + n_t + n_v + n_pr))
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    cell = 100.0
+
+    def _cells(x1: float, y1: float, x2: float, y2: float) -> list[tuple[int, int]]:
+        cx0 = int(math.floor(x1 / cell))
+        cx1 = int(math.floor(x2 / cell))
+        cy0 = int(math.floor(y1 / cell))
+        cy1 = int(math.floor(y2 / cell))
+        return [(cx, cy) for cx in range(cx0, cx1 + 1) for cy in range(cy0, cy1 + 1)]
+
+    # Spatial index for valid pads per layer
+    pad_grid: dict[tuple[int, int, int], list[int]] = {}
+    for i in range(n_p):
+        if not pad_valid[i]:
+            continue
+        rx1, ry1, rx2, ry2 = pad_bboxes[i]
+        for lid in pad_layers[i]:
+            for cx, cy in _cells(rx1 - eps_mil, ry1 - eps_mil, rx2 + eps_mil, ry2 + eps_mil):
+                pad_grid.setdefault((lid, cx, cy), []).append(i)
+
+    # 4a. Pad <-> Pad physical contact on shared active layer
+    seen_pp: set[tuple[int, int]] = set()
+    for bucket in pad_grid.values():
+        if len(bucket) < 2:
+            continue
+        for bi in range(len(bucket)):
+            ia = bucket[bi]
+            ax1, ay1, ax2, ay2 = pad_bboxes[ia]
+            for bj in range(bi + 1, len(bucket)):
+                ib = bucket[bj]
+                pair = (ia, ib) if ia < ib else (ib, ia)
+                if pair in seen_pp or _find(ia) == _find(ib):
+                    continue
+                seen_pp.add(pair)
+                bx1, by1, bx2, by2 = pad_bboxes[ib]
+                dx = max(0.0, max(ax1 - bx2, bx1 - ax2))
+                dy = max(0.0, max(ay1 - by2, by1 - ay2))
+                if math.hypot(dx, dy) <= eps_mil:
+                    _union(ia, ib)
+
+    # Spatial index for vias (all copper layers)
+    via_grid: dict[tuple[int, int], list[int]] = {}
+    for vi, (v, vr) in enumerate(valid_vias):
+        for cx, cy in _cells(v.x - vr - eps_mil, v.y - vr - eps_mil, v.x + vr + eps_mil, v.y + vr + eps_mil):
+            via_grid.setdefault((cx, cy), []).append(vi)
+
+    # 4b. Via <-> Pad & Via <-> Via
+    for vi, (v, vr) in enumerate(valid_vias):
+        vnode = via_off + vi
+        rad_eps = vr + eps_mil
+        cand_pads: set[int] = set()
+        for cx, cy in _cells(v.x - rad_eps, v.y - rad_eps, v.x + rad_eps, v.y + rad_eps):
+            for lid in active_cu:
+                cand_pads.update(pad_grid.get((lid, cx, cy), ()))
+        for pi in cand_pads:
+            if _find(pi) == _find(vnode):
+                continue
+            rx1, ry1, rx2, ry2 = pad_bboxes[pi]
+            dx = max(0.0, max(rx1 - v.x, v.x - rx2))
+            dy = max(0.0, max(ry1 - v.y, v.y - ry2))
+            if math.hypot(dx, dy) <= rad_eps:
+                _union(pi, vnode)
+
+        cand_vias: set[int] = set()
+        for cx, cy in _cells(v.x - rad_eps, v.y - rad_eps, v.x + rad_eps, v.y + rad_eps):
+            cand_vias.update(via_grid.get((cx, cy), ()))
+        for vj in cand_vias:
+            if vj <= vi or _find(vnode) == _find(via_off + vj):
+                continue
+            v2, vr2 = valid_vias[vj]
+            if math.hypot(v.x - v2.x, v.y - v2.y) <= vr + vr2 + eps_mil:
+                _union(vnode, via_off + vj)
+
+    # 4c. Track <-> Pad, Track <-> Via, and Track <-> Track (same layer only!)
+    trk_grid: dict[tuple[int, int, int], list[int]] = {}
+    trk_bboxes: list[tuple[float, float, float, float]] = []
+    for ti, t in enumerate(valid_tracks):
+        hw = t.width / 2.0 + eps_mil
+        tx1, tx2 = min(t.x1, t.x2) - hw, max(t.x1, t.x2) + hw
+        ty1, ty2 = min(t.y1, t.y2) - hw, max(t.y1, t.y2) + hw
+        trk_bboxes.append((tx1, ty1, tx2, ty2))
+        tnode = trk_off + ti
+        tcells = _cells(tx1, ty1, tx2, ty2)
+
+        cand_pads: set[int] = set()
+        cand_vias: set[int] = set()
+        cand_trks: set[int] = set()
+        for cx, cy in tcells:
+            cand_pads.update(pad_grid.get((t.layer_id, cx, cy), ()))
+            cand_vias.update(via_grid.get((cx, cy), ()))
+            cand_trks.update(trk_grid.get((t.layer_id, cx, cy), ()))
+            trk_grid.setdefault((t.layer_id, cx, cy), []).append(ti)
+
+        for pi in cand_pads:
+            if _find(pi) == _find(tnode):
+                continue
+            rx1, ry1, rx2, ry2 = pad_bboxes[pi]
+            if tx2 < rx1 or tx1 > rx2 or ty2 < ry1 or ty1 > ry2:
+                continue
+            if _seg_rect_dist(t.x1, t.y1, t.x2, t.y2, rx1, ry1, rx2, ry2) <= hw:
+                _union(pi, tnode)
+
+        for vi in cand_vias:
+            vnode = via_off + vi
+            if _find(vnode) == _find(tnode):
+                continue
+            v, vr = valid_vias[vi]
+            if tx2 < v.x - vr or tx1 > v.x + vr or ty2 < v.y - vr or ty1 > v.y + vr:
+                continue
+            if _pt_seg_dist(v.x, v.y, t.x1, t.y1, t.x2, t.y2) <= vr + hw:
+                _union(vnode, tnode)
+
+        for tj in cand_trks:
+            onode = trk_off + tj
+            if _find(onode) == _find(tnode):
+                continue
+            ox1, oy1, ox2, oy2 = trk_bboxes[tj]
+            if tx2 < ox1 or tx1 > ox2 or ty2 < oy1 or ty1 > oy2:
+                continue
+            ot = valid_tracks[tj]
+            if _seg_seg_dist(t.x1, t.y1, t.x2, t.y2, ot.x1, ot.y1, ot.x2, ot.y2) <= (t.width + ot.width) / 2.0 + eps_mil:
+                _union(tnode, onode)
+
+    # 4d. Copper pours (design-level same-net copper polygon flood on matching layer)
+    for pi_pr, pr in enumerate(valid_pours):
+        prnode = pour_off + pi_pr
+        bx1, by1, bx2, by2 = pr.bbox
+        pnet = pr.net.strip()
+        plid = pr.layer_id
+
+        def _in_pour(px: float, py: float, _bx1: float = bx1, _by1: float = by1, _bx2: float = bx2, _by2: float = by2, _poly: list[tuple[float, float]] = pr.polygon) -> bool:
+            if not (_bx1 - eps_mil <= px <= _bx2 + eps_mil and _by1 - eps_mil <= py <= _by2 + eps_mil):
+                return False
+            return _pt_in_or_on_polygon(px, py, _poly, eps=eps_mil)
+
+        for i, (_k, _lbl, p) in enumerate(cand_entries):
+            if pad_valid[i] and (p.net or "").strip() == pnet and plid in pad_layers[i] and _in_pour(p.x, p.y):
+                _union(i, prnode)
+        for vi, (v, _vr) in enumerate(valid_vias):
+            if (v.net or "").strip() == pnet and _in_pour(v.x, v.y):
+                _union(via_off + vi, prnode)
+        for ti, t in enumerate(valid_tracks):
+            if (t.net or "").strip() == pnet and t.layer_id == plid:
+                mx, my = (t.x1 + t.x2) / 2.0, (t.y1 + t.y2) / 2.0
+                if _in_pour(t.x1, t.y1) or _in_pour(t.x2, t.y2) or _in_pour(mx, my):
+                    _union(trk_off + ti, prnode)
+
+    # 5. Evaluate every checked net against frozen baseline endpoints + global cross-net shorts.
+    missing_endpoint_nets: list[dict[str, Any]] = []
+    open_nets: list[dict[str, Any]] = []
+
+    for net in sorted(check_nets):
+        expected_eps = baseline_by_net.get(net, [])
+        if len(expected_eps) < 2:
+            missing_endpoint_nets.append(
+                {
+                    "code": "REQUIRED_NET_MISSING_ENDPOINTS",
+                    "severity": "error",
+                    "net": net,
+                    "expected_count": len(expected_eps),
+                    "missing_endpoints": [],
+                    "message": f"Required net '{net}' has only {len(expected_eps)} baseline pad(s) (need >= 2).",
+                }
+            )
+            continue
+
+        matched_indices: list[tuple[int, str]] = []
+        missing_labels: list[str] = []
+        used_fallback: set[int] = set()
+        for key, label in expected_eps:
+            pidx = key_to_pad_idx.get(key)
+            if pidx is None:
+                cands = [ci for ci in ref_num_to_pad_indices.get((key[0], key[1]), ()) if ci not in used_fallback]
+                if cands:
+                    pidx = cands[0]
+                    used_fallback.add(pidx)
+            if pidx is None:
+                missing_labels.append(label)
+            else:
+                matched_indices.append((pidx, label))
+
+        if missing_labels:
+            missing_endpoint_nets.append(
+                {
+                    "code": "REQUIRED_NET_MISSING_ENDPOINTS",
+                    "severity": "error",
+                    "net": net,
+                    "expected_count": len(expected_eps),
+                    "missing_endpoints": sorted(missing_labels),
+                    "message": f"Required net '{net}' lost frozen endpoint(s): {sorted(missing_labels)}.",
+                }
+            )
+            continue
+
+        if net in unmeasured_nets:
+            continue
+
+        groups_by_root: dict[int, list[str]] = {}
+        first_pad = cand_entries[matched_indices[0][0]][2]
+        for pidx, label in matched_indices:
+            groups_by_root.setdefault(_find(pidx), []).append(label)
+
+        if len(groups_by_root) > 1:
+            if net in invalid_pour_nets:
+                unmeasured_nets.add(net)
+                unmeasured_reasons.append(
+                    {
+                        "code": "COPPER_INVALID_POUR_GEOMETRY",
+                        "net": net,
+                        "message": f"Required net '{net}' has invalid pour polygon and is not connected by tracks alone.",
+                    }
+                )
+                continue
+            endpoint_groups = sorted(sorted(g) for g in groups_by_root.values())
+            open_nets.append(
+                {
+                    "code": "COPPER_OPEN",
+                    "severity": "error",
+                    "net": net,
+                    "pad_count": len(matched_indices),
+                    "islands": len(endpoint_groups),
+                    "endpoint_groups": endpoint_groups,
+                    "x_mil": round(first_pad.x, 3),
+                    "y_mil": round(first_pad.y, 3),
+                    "message": (
+                        f"Net '{net}' ({len(matched_indices)} frozen endpoints) is split into "
+                        f"{len(endpoint_groups)} disconnected copper islands: {endpoint_groups}."
+                    ),
+                }
+            )
+
+    # Global cross-net physical shorts (any copper island touching >= 2 distinct electrical nets).
+    island_nets: dict[int, set[str]] = {}
+    island_pins: dict[int, list[tuple[str, float, float]]] = {}
+    for i, (_k, label, p) in enumerate(cand_entries):
+        if not pad_valid[i]:
+            continue
+        net = (p.net or "").strip()
+        if not _is_electrical_net(net):
+            continue
+        r = _find(i)
+        island_nets.setdefault(r, set()).add(net)
+        island_pins.setdefault(r, []).append((label, p.x, p.y))
+
+    short_groups: list[dict[str, Any]] = []
+    for root_id, nset in island_nets.items():
+        if len(nset) >= 2:
+            pins = sorted(island_pins[root_id])
+            short_groups.append(
+                {
+                    "code": "COPPER_SHORT",
+                    "severity": "error",
+                    "nets": sorted(nset),
+                    "endpoints": [lbl for lbl, _, _ in pins],
+                    "x_mil": round(pins[0][1], 3),
+                    "y_mil": round(pins[0][2], 3),
+                    "message": f"Physical copper island shorts nets {sorted(nset)} across endpoints {[lbl for lbl, _, _ in pins][:8]}.",
+                }
+            )
+    short_groups.sort(key=lambda g: g["nets"])
+
+    return {
+        "verified": not unmeasured_reasons,
+        "unmeasured_reasons": unmeasured_reasons,
+        "unmeasured_nets": sorted(unmeasured_nets),
+        "missing_endpoint_nets": missing_endpoint_nets,
+        "open_nets": open_nets,
+        "short_groups": short_groups,
+        "checked_nets": sorted(check_nets),
+    }
+
+
+def _estimate_unrouted_required_nets(
+    pcb: ParsedPcb,
+    required_nets: set[str],
+    routing_res: dict[str, Any] | None,
+    *,
+    baseline_pcb: ParsedPcb | None = None,
+    connectivity: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return `(unrouted_required_nets, routing_report_contradiction)` backed by disk copper connectivity."""
+    conn = connectivity or verify_candidate_copper_connectivity(
+        pcb,
+        baseline_pcb if baseline_pcb is not None else pcb,
+        required_nets,
+    )
+    physical_open = {item["net"] for item in conn["open_nets"] if item["net"] in required_nets}
+    missing_ep = {item["net"] for item in conn["missing_endpoint_nets"] if item["net"] in required_nets}
+    router_unrouted: set[str] = set()
+    has_router_list = bool(routing_res and isinstance(routing_res.get("unrouted"), list))
+    if has_router_list:
+        assert routing_res is not None
         for item in routing_res["unrouted"]:
             net_name = str(item.get("net") if isinstance(item, dict) else item).strip()
             if net_name in required_nets:
-                unrouted.add(net_name)
-    else:
-        # Fallback topological check: a multi-pad non-GND net with 0 tracks and 0 pours is unrouted.
-        routed_nets = {t.net for t in pcb.tracks if t.net} | {p.net for p in pcb.pours if p.net}
-        for net in required_nets:
-            if net.upper() not in GND_NETS and net not in routed_nets:
-                unrouted.add(net)
-    return sorted(unrouted)
+                router_unrouted.add(net_name)
+
+    contradiction = sorted(physical_open - router_unrouted) if has_router_list else []
+    unrouted = sorted(physical_open | missing_ep | router_unrouted)
+    return unrouted, contradiction
 
 
 def measure_board_candidate(
@@ -394,9 +974,44 @@ def measure_board_candidate(
             )
 
     routing_res = (layout_res or {}).get("routing")
-    unrouted_nets = _estimate_unrouted_required_nets(pcb, frozen_required_nets, routing_res)
+    declared_path_nets = {
+        str(pspec.get("net") or "").strip()
+        for pspec in (vplan or {}).get("paths") or ()
+        if str(pspec.get("net") or "").strip()
+    }
+    # Authoritative disk-copper connectivity against frozen baseline endpoints (never relies on >20-track
+    # heuristic, GND net-name exemptions, track-existence checks, or lying router reports).
+    baseline_net_pads: dict[str, int] = {}
+    for comp in baseline_pcb.components.values():
+        for p in comp.pads:
+            n = (p.net or "").strip()
+            if _is_electrical_net(n):
+                baseline_net_pads[n] = baseline_net_pads.get(n, 0) + 1
+    existing_path_nets = {n for n in declared_path_nets if baseline_net_pads.get(n, 0) >= 2}
+    connectivity = verify_candidate_copper_connectivity(
+        pcb,
+        baseline_pcb,
+        frozen_required_nets,
+        extra_nets=existing_path_nets,
+    )
+    unrouted_nets, routing_contradiction = _estimate_unrouted_required_nets(
+        pcb,
+        frozen_required_nets,
+        routing_res,
+        baseline_pcb=baseline_pcb,
+        connectivity=connectivity,
+    )
+    open_by_net = {item["net"]: item for item in connectivity["open_nets"]}
+    missing_ep_by_net = {item["net"]: item for item in connectivity["missing_endpoint_nets"]}
+    short_groups = connectivity["short_groups"]
+    shorted_nets = {n for grp in short_groups for n in grp["nets"]}
+    unmeasured_conn_reasons = connectivity["unmeasured_reasons"]
+    unmeasured_conn_nets = set(connectivity["unmeasured_nets"])
+    connectivity_verified = bool(connectivity["verified"])
 
     # Independent disk audits (PCB 10-gate + 4th-order signoff)
+    # Exclude pcb_audit's >20-track pre-layout P0_UNROUTED_NET heuristic from pcb_errors here so
+    # 20-track vs 21-track boards never double-count or diverge; copper connectivity is accounted once above.
     pcb_audit = audit_pcb_file(project_dir)
     signoff4 = run_production_signoff(pcb)
 
@@ -421,26 +1036,24 @@ def measure_board_candidate(
         if isinstance(so.get("board_plan"), dict) and so["board_plan"].get("passed") is False:
             board_plan_failed = True
 
-    pcb_errors = int((pcb_audit.get("summary") or {}).get("error_count", 0))
+    pcb_non_conn_findings = [
+        f for f in (pcb_audit.get("findings") or []) if str(f.get("gate") or "") != "P0_UNROUTED_NET"
+    ]
+    pcb_errors = sum(1 for f in pcb_non_conn_findings if str(f.get("severity", "")).lower() == "error")
     pcb_warnings = int((pcb_audit.get("summary") or {}).get("warning_count", 0))
     s4_errors = int((signoff4.get("summary") or {}).get("error_count", 0))
     s4_warnings = int((signoff4.get("summary") or {}).get("warning_count", 0))
 
-    # Build frozen pad-count table per net from baseline_pcb so ghost / unrouted nets never pass as 0 mil!
-    baseline_net_pads: dict[str, int] = {}
-    for comp in baseline_pcb.components.values():
-        for p in comp.pads:
-            n = (p.net or "").strip()
-            if n and n.upper() not in {"NC", "N/C", "NO_CONNECT"}:
-                baseline_net_pads[n] = baseline_net_pads.get(n, 0) + 1
-    poured_nets = {p.net for p in pcb.pours if p.net}
+    poured_nets = {p.net.strip() for p in pcb.pours if p.net and len(p.polygon) >= 3}
 
-    # Measure declared verification-plan paths & power loops (no timing claim without limit_source!)
+    # Measure declared verification-plan paths & power loops (backed by the same copper connectivity result!)
     path_results: list[dict[str, Any]] = []
     path_violations = 0
     path_limit_violations = 0
     path_missing_findings: list[dict[str, Any]] = []
+    path_open_findings: list[dict[str, Any]] = []
     path_unrouted_findings: list[dict[str, Any]] = []
+    path_short_findings: list[dict[str, Any]] = []
     worst_path_excess = 0.0
     critical_nets: set[str] = set()
     for pspec in (vplan or {}).get("paths") or ():
@@ -485,35 +1098,92 @@ def measure_board_candidate(
             )
             continue
 
-        # 2. Verify net is actually routed (never let 0-length unrouted copper pass max_length_mil!).
-        is_poured = net in poured_nets or net.upper() in GND_NETS
-        if net in unrouted_nets or (not net_tracks and not is_poured):
+        # 2. Verify physical copper connectivity (no cross-net short, no open/broken trace, no missing endpoint).
+        if net in shorted_nets:
             path_violations += 1
-            path_unrouted_findings.append(
+            short_hits = [g for g in short_groups if net in g["nets"]]
+            path_short_findings.append(
                 {
-                    "code": "PATH_NET_UNROUTED",
+                    "code": "PATH_NET_SHORT",
                     "severity": "error",
                     "id": pid,
                     "net": net,
-                    "message": f"Declared path net '{net}' is unrouted (0 tracks and no plane pour).",
+                    "nets": short_hits[0]["nets"] if short_hits else [net],
+                    "message": f"Declared path net '{net}' is physically shorted to another net.",
                 }
             )
             path_results.append(
                 {
                     "id": pid,
                     "net": net,
-                    "length_mil": None,
+                    "length_mil": round(total_len, 3) if net_tracks else None,
                     "via_count": len(net_vias),
                     "layers": layers_used,
                     "limit_source": src or None,
                     "status": "FAIL",
-                    "reason": "PATH_NET_UNROUTED",
+                    "reason": "PATH_NET_SHORT",
+                    "short_with": sorted({n for g in short_hits for n in g["nets"] if n != net}),
                     "excess_mil": 0.0,
                 }
             )
             continue
 
-        # 3. Plane-only pour with 0 tracks cannot verify a trace-length limit -> UNMEASURED (never 0.0 mil PASS!).
+        is_poured = net in poured_nets
+        if net in open_by_net or net in missing_ep_by_net or net in unrouted_nets or (not net_tracks and not is_poured):
+            path_violations += 1
+            open_det = open_by_net.get(net)
+            has_copper = bool(net_tracks or is_poured)
+            reason_code = "PATH_NET_OPEN" if (open_det is not None and has_copper) else "PATH_NET_UNROUTED"
+            finding = {
+                "code": reason_code,
+                "severity": "error",
+                "id": pid,
+                "net": net,
+                "message": (
+                    open_det["message"]
+                    if open_det is not None
+                    else f"Declared path net '{net}' is unrouted or missing frozen endpoints."
+                ),
+            }
+            if reason_code == "PATH_NET_OPEN":
+                path_open_findings.append(finding)
+            else:
+                path_unrouted_findings.append(finding)
+            entry: dict[str, Any] = {
+                "id": pid,
+                "net": net,
+                "length_mil": round(total_len, 3) if net_tracks else None,
+                "via_count": len(net_vias),
+                "layers": layers_used,
+                "limit_source": src or None,
+                "status": "FAIL",
+                "reason": reason_code,
+                "excess_mil": 0.0,
+            }
+            if open_det is not None:
+                entry["disconnected_islands"] = open_det["islands"]
+                entry["endpoint_groups"] = open_det["endpoint_groups"]
+            path_results.append(entry)
+            continue
+
+        # 3. If copper connectivity could not be verified for this net (or board geometry), never claim PASS!
+        if net in unmeasured_conn_nets or not connectivity_verified:
+            path_results.append(
+                {
+                    "id": pid,
+                    "net": net,
+                    "length_mil": round(total_len, 3) if net_tracks else None,
+                    "via_count": len(net_vias),
+                    "layers": layers_used,
+                    "limit_source": src or None,
+                    "status": "UNMEASURED_CONNECTIVITY",
+                    "reason": "COPPER_CONNECTIVITY_UNMEASURED",
+                    "excess_mil": 0.0,
+                }
+            )
+            continue
+
+        # 4. Plane-only pour with 0 tracks cannot verify a trace-length limit -> UNMEASURED (never 0.0 mil PASS!).
         if not net_tracks and is_poured and max_len is not None:
             path_results.append(
                 {
@@ -656,16 +1326,25 @@ def measure_board_candidate(
     critical_vias = sum(1 for v in pcb.vias if v.net in critical_nets) if critical_nets else len(pcb.vias)
     total_track_length = sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in pcb.tracks)
 
+    copper_open_nets = sorted(open_by_net)
+    missing_endpoint_nets = sorted(missing_ep_by_net)
+    copper_hard_errors = len(unrouted_nets) + len(short_groups)
+
     hard_error_codes = sorted(
         {v["code"] for v in immutable_violations}
-        | {str(f.get("gate") or f.get("code")) for f in (pcb_audit.get("findings") or []) if str(f.get("severity", "")).lower() == "error"}
+        | {str(f.get("gate") or f.get("code")) for f in pcb_non_conn_findings if str(f.get("severity", "")).lower() == "error"}
         | {str(f.get("gate") or f.get("code")) for f in (signoff4.get("findings") or []) if str(f.get("severity", "")).lower() == "error"}
         | ({"EPRJ3_DRC_ERROR"} if drc_errors > 0 else set())
         | ({"EPRJ3_ERC_ERROR"} if erc_errors > 0 else set())
         | ({"EPRJ3_NETCHECK_FAILED"} if netcheck_failed else set())
         | ({"BOARD_PLAN_FAILED"} if board_plan_failed else set())
+        | ({"COPPER_OPEN"} if copper_open_nets else set())
+        | ({"COPPER_SHORT"} if short_groups else set())
+        | ({"REQUIRED_NET_MISSING_ENDPOINTS"} if missing_endpoint_nets else set())
         | ({"PATH_NET_MISSING"} if path_missing_findings else set())
+        | ({"PATH_NET_OPEN"} if path_open_findings else set())
         | ({"PATH_NET_UNROUTED"} if path_unrouted_findings else set())
+        | ({"PATH_NET_SHORT"} if path_short_findings else set())
         | ({"PATH_LIMIT_EXCEEDED"} if path_limit_violations > 0 else set())
         | ({"POWER_LOOP_EXCEEDED"} if loop_violations > len(loop_missing_refs) + len(loop_net_mismatches) else set())
         | ({"POWER_LOOP_REF_MISSING"} if loop_missing_refs else set())
@@ -680,19 +1359,26 @@ def measure_board_candidate(
         + (1 if board_plan_failed else 0)
         + pcb_errors
         + s4_errors
+        + copper_hard_errors
         + path_violations
         + loop_violations
     )
-    hard_ok = hard_errors == 0 and len(unrouted_nets) == 0
-    cand_verdict = "FAIL" if not hard_ok else ("UNMEASURED" if unmeasured_limits else "PASS")
+    hard_ok = hard_errors == 0 and len(unrouted_nets) == 0 and not short_groups and not missing_endpoint_nets
+    any_unmeasured = bool(unmeasured_limits or unmeasured_conn_reasons or not connectivity_verified)
+    cand_verdict = "FAIL" if not hard_ok else ("UNMEASURED" if any_unmeasured else "PASS")
 
     all_findings = [
         *immutable_violations,
+        *connectivity["missing_endpoint_nets"],
+        *connectivity["open_nets"],
+        *short_groups,
         *path_missing_findings,
+        *path_open_findings,
         *path_unrouted_findings,
+        *path_short_findings,
         *loop_missing_refs,
         *loop_net_mismatches,
-        *(pcb_audit.get("findings") or []),
+        *pcb_non_conn_findings,
         *(signoff4.get("findings") or []),
         *([{"code": "P0_UNROUTED_NET", "severity": "error", "nets": unrouted_nets}] if unrouted_nets else []),
     ]
@@ -702,6 +1388,13 @@ def measure_board_candidate(
         "verdict": cand_verdict,
         "passed": cand_verdict == "PASS",
         "hard_constraints_passed": hard_ok,
+        "connectivity_verified": connectivity_verified,
+        "unmeasured_connectivity": unmeasured_conn_reasons,
+        "copper_open_nets": copper_open_nets,
+        "copper_open_details": connectivity["open_nets"],
+        "copper_short_groups": short_groups,
+        "missing_endpoint_nets": missing_endpoint_nets,
+        "routing_report_contradiction": routing_contradiction,
         "unmeasured_limits": unmeasured_limits,
         "immutable_violations": immutable_violations,
         "unrouted_required_nets": unrouted_nets,
@@ -737,20 +1430,34 @@ def compare_candidates(
     *,
     length_epsilon_mil: float = 5.0,
 ) -> dict[str, Any]:
-    """Strict lexicographic comparison: hard constraints dominate, ties preserve baseline."""
+    """Strict lexicographic comparison: hard constraints & verified connectivity dominate, ties keep baseline."""
     if candidate["immutable_violations"]:
         return {"better": False, "decision": "REJECT", "reason": "IMMUTABLE_VIOLATION", "deliverable": False}
 
     base_ok = bool(baseline.get("hard_constraints_passed", baseline["passed"]))
     cand_ok = bool(candidate.get("hard_constraints_passed", candidate["passed"]))
-    cand_deliverable = bool(cand_ok and not candidate.get("unmeasured_limits"))
+    base_conn_ok = bool(baseline.get("connectivity_verified", True)) and not baseline.get("unmeasured_connectivity")
+    cand_conn_ok = bool(candidate.get("connectivity_verified", True)) and not candidate.get("unmeasured_connectivity")
+    base_deliverable = bool(base_ok and base_conn_ok and not baseline.get("unmeasured_limits"))
+    cand_deliverable = bool(cand_ok and cand_conn_ok and not candidate.get("unmeasured_limits"))
 
     # Case 1: Baseline passed -> candidate MUST also pass all hard constraints.
     if base_ok and not cand_ok:
         return {"better": False, "decision": "REJECT", "reason": "REGRESSED_HARD_CONSTRAINT", "deliverable": False}
 
-    # Case 2: Baseline failed, candidate passed -> strict win!
+    # Case 1b: Baseline has verified copper connectivity -> unverified candidate can NEVER beat it!
+    if base_ok and base_conn_ok and not cand_conn_ok:
+        return {"better": False, "decision": "REJECT", "reason": "UNVERIFIED_CONNECTIVITY", "deliverable": False}
+
+    # Case 2: Baseline failed, candidate passed hard constraints (and connectivity if baseline wasn't unverified) -> win!
     if not base_ok and cand_ok:
+        if not cand_conn_ok:
+            return {
+                "better": False,
+                "decision": "REJECT",
+                "reason": "UNVERIFIED_CONNECTIVITY",
+                "deliverable": False,
+            }
         return {"better": True, "decision": "ACCEPT", "reason": "RESOLVED_ALL_HARD_CONSTRAINTS", "deliverable": cand_deliverable}
 
     # Case 3: Both failed -> allow intermediate progress ONLY if 0 new hard error codes & strictly fewer faults.
@@ -774,7 +1481,17 @@ def compare_candidates(
             }
         return {"better": False, "decision": "KEEP_BASELINE", "reason": "NO_FAULT_REDUCTION", "deliverable": False}
 
-    # Case 4: Both passed all hard constraints -> compare secondary metrics lexicographically with tie epsilon.
+    # Case 4: Both passed hard constraints & connectivity status matches (if baseline wasn't verified, candidate verifying wins).
+    if not base_conn_ok and cand_conn_ok:
+        return {
+            "better": True,
+            "decision": "ACCEPT",
+            "reason": "VERIFIED_COPPER_CONNECTIVITY",
+            "deliverable": cand_deliverable,
+        }
+    if not base_conn_ok and not cand_conn_ok:
+        return {"better": False, "decision": "KEEP_BASELINE", "reason": "BOTH_CONNECTIVITY_UNMEASURED", "deliverable": False}
+
     comparisons = [
         ("worst_path_excess_mil", baseline["worst_path_excess_mil"], candidate["worst_path_excess_mil"], 0.01),
         ("return_path_risk_count", baseline["return_path_risk_count"], candidate["return_path_risk_count"], 0),
@@ -795,13 +1512,13 @@ def compare_candidates(
                 "better": False,
                 "decision": "KEEP_BASELINE",
                 "reason": f"WORSE_{metric_name.upper()}:{bval}->{cval}",
-                "deliverable": bool(base_ok and not baseline.get("unmeasured_limits")),
+                "deliverable": base_deliverable,
             }
     return {
         "better": False,
         "decision": "KEEP_BASELINE",
         "reason": "TIE_WITHIN_EPSILON",
-        "deliverable": bool(base_ok and not baseline.get("unmeasured_limits")),
+        "deliverable": base_deliverable,
     }
 
 
@@ -1043,10 +1760,19 @@ def optimize_board_candidates(
             replay_ok = (
                 replay_geom_sha == best_metrics["geometry_sha256"]
                 and replay_metrics["immutable_violations"] == best_metrics["immutable_violations"]
+                and replay_metrics["copper_open_nets"] == best_metrics["copper_open_nets"]
+                and replay_metrics["copper_short_groups"] == best_metrics["copper_short_groups"]
+                and replay_metrics["missing_endpoint_nets"] == best_metrics["missing_endpoint_nets"]
+                and replay_metrics["connectivity_verified"] == best_metrics["connectivity_verified"]
+                and replay_metrics["unmeasured_connectivity"] == best_metrics["unmeasured_connectivity"]
+                and set(replay_metrics["unrouted_required_nets"]).issubset(set(best_metrics["unrouted_required_nets"]))
                 and replay_metrics["pcb_errors"] == best_metrics["pcb_errors"]
                 and replay_metrics["signoff4_errors"] == best_metrics["signoff4_errors"]
                 and replay_metrics["path_violations"] == best_metrics["path_violations"]
+                and replay_metrics["paths"] == best_metrics["paths"]
                 and replay_metrics["loop_violations"] == best_metrics["loop_violations"]
+                and replay_metrics["unmeasured_limits"] == best_metrics["unmeasured_limits"]
+                and (not best_metrics["passed"] or replay_metrics["passed"])
             )
 
         # Optional test hook to simulate concurrent external modification of source project.
@@ -1086,13 +1812,34 @@ def optimize_board_candidates(
         "replay_geometry": replay_geom_sha,
         "verification_plan": digest(vplan) if vplan else sha(b"none"),
     }
+    conn_has_fail = bool(
+        final_metrics.get("copper_open_nets")
+        or final_metrics.get("copper_short_groups")
+        or final_metrics.get("missing_endpoint_nets")
+    )
+    conn_verified = bool(final_metrics.get("connectivity_verified", False)) and not final_metrics.get("unmeasured_connectivity")
+    conn_result: bool | None = False if conn_has_fail else (True if conn_verified else None)
+    routing_result: bool | None = (
+        False
+        if final_metrics["unrouted_count"] > 0
+        else (True if conn_verified else None)
+    )
     rows = [
         check("IMMUTABLE_CONSTRAINTS", not final_metrics["immutable_violations"]),
-        check("ROUTING_COMPLETENESS", final_metrics["unrouted_count"] == 0, unrouted=final_metrics["unrouted_count"]),
+        check(
+            "COPPER_CONNECTIVITY",
+            conn_result,
+            open_nets=final_metrics.get("copper_open_nets") or [],
+            open_details=final_metrics.get("copper_open_details") or [],
+            short_groups=final_metrics.get("copper_short_groups") or [],
+            missing_endpoint_nets=final_metrics.get("missing_endpoint_nets") or [],
+            unmeasured=final_metrics.get("unmeasured_connectivity") or [],
+        ),
+        check("ROUTING_COMPLETENESS", routing_result, unrouted=final_metrics["unrouted_count"], nets=final_metrics["unrouted_required_nets"]),
         check("HARD_CONSTRAINTS", final_metrics["hard_errors"] == 0, hard_errors=final_metrics["hard_errors"]),
         check("REPLAY_PARITY", replay_ok),
     ]
-    req_rules = {"IMMUTABLE_CONSTRAINTS", "ROUTING_COMPLETENESS", "HARD_CONSTRAINTS", "REPLAY_PARITY"}
+    req_rules = {"IMMUTABLE_CONSTRAINTS", "COPPER_CONNECTIVITY", "ROUTING_COMPLETENESS", "HARD_CONSTRAINTS", "REPLAY_PARITY"}
     if final_metrics.get("unmeasured_limits"):
         req_rules.add("DECLARED_LIMIT_PROVENANCE")
         rows.append(
@@ -1177,6 +1924,10 @@ def run_ab_benchmark(
                             not sel
                             or sel.get("hard_errors", 1) > 0
                             or sel.get("unrouted_count", 0) > 0
+                            or sel.get("copper_open_nets")
+                            or sel.get("copper_short_groups")
+                            or not sel.get("connectivity_verified", False)
+                            or sel.get("unmeasured_connectivity")
                             or sel.get("immutable_violations")
                             or sel.get("unmeasured_limits")
                         )
