@@ -208,7 +208,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **`pcb-place` / `pcb-route` / `pcb-silk`** (`v1.2.0` 零飞线升级) | **`Phase 2~4` 规则驱动 Layout -> 规则布线 -> 丝印编排（严禁调用嘉立创自带自动布局/布线）**：**工业子电路宏布局**（`Buck` 功率环、`INA226` 开尔文采样、水平 `LV-left -> HV-right` 继电器与端子列、`105 mil` 细间距 MCU 扇出护城河、`25 mil` 阻容齐排）、**前置四层内电腹底优先扇出（`100%` 平面焊盘连通）+ PAVA `45°` 逃逸 + 早停 PathFinder + `7.5 mil` 零短路救援（99 件四层 `OpenPLC-H750` 实现 `121/121 = 100.0%` 零飞线与 `0` 短路）**、开源混合级联（`Freerouting -> Builtin`）与 `on-body-tight` 避孔/防骑邻头丝印 |
 | **`pcb-pour` / `ground-stitch` / `review` / `signoff`** | **`Phase 5` 最后再 Layout 终调、铺铜与签核**：结合 `review` / `lens` 体检微调布局与重排丝印，生成四层 `POUR` 与 `24.2/12.1 mil` 缝合地孔，通过六重物理签核与原生 `pcb-drc` |
 | **`review` / `audit` / `physics` / `bom-optimize`** | 单次解析 `<1s` 全栈体检：网表防呆、跨 `0Ω/电感/磁珠/保险丝` 四阶轨压传播与电容耐压/Type-C `CC 5.1kΩ` 反向物理验算、**`audit --module-contracts` 四类可复用模块契约（含精确图同构重复通道，W6）**、嘉立创基础库省 `¥20/种` 优化与一键购物车 CSV（`--cart-csv`） |
-| **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、带高危风险分级与模块契约变更影响的 `ECO.md` 改版 Diff（`diff --module-contracts`）、**`spice --verify-spec` 受控 `ngspice` 数值断言/负载对照/角点与蒙特卡洛容差扫描（W4）**、**C/`.ioc` 双向固件引脚契约反向校验**（`--verify-firmware`）与 I2C 上拉/地址译码 |
+| **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、带高危风险分级与模块契约变更影响的 `ECO.md` 改版 Diff（`diff --module-contracts`）、**`spice --verify-spec` 受控 `ngspice` 数值断言/负载对照/角点与蒙特卡洛容差扫描（W4）**、**C/`.ioc` 双向固件引脚契约与 `BOARD_PINS_SPEC_SHA256` 防漂移反向校验**（`--verify-firmware`）、I2C 上拉/地址译码与机械包络辅助 `export_mechanical_envelope` |
 | **`mcp` / `mcp-install`**（53 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy、Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
 
 ---

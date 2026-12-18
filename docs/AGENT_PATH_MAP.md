@@ -149,7 +149,7 @@ agent-eda-flow/
     │   ├── ibom.py                  # 零 CDN 离线交互式装配 HTML BOM
     │   ├── diff_engine.py           # 硬件 PR 红绿 Diff SVG + 高危 ECO 分级
     │   ├── bom_optimizer.py         # 立创基础库省费与一键购物车 CSV
-    │   └── handoff.py               # C11 `board_pins.h` + `hardware_spec.json` 导出与双向固件逆校验
+    │   └── handoff.py               # C11 `board_pins.h`（含 `BOARD_PINS_SPEC_SHA256`）+ `hardware_spec.json` 导出、`export_mechanical_envelope` 机械包络与双向固件逆校验
     │
     └── [底层数据总线与解析写回底座（所有阶段共用）]
         ├── eprj3_parser.py          # 纯 Python V4 `.eprj3`/`.epro2` 高速解析（<0.5s）

@@ -13,12 +13,38 @@ Natively compatible with `agent-mcu-flow`, plus deterministic reverse verificati
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
 
+from .board_plan import BoardPlan
+from .eprj3_parser import ParsedPcb, PcbComponent, load_project_docs, parse_pcb_from_docs
 from .physics_solver import GND_NETS, parse_eng_value
+from .si_pi_engine import JLCPCB_STACKUPS
+
+MIL_TO_MM = 0.0254
+TALL_COMPONENT_MIN_HEIGHT_MM = 2.5
+
+_STACKUP_THICKNESS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mm", re.IGNORECASE)
+_STACKUP_CODE_THICK_RE = re.compile(r"^JLC0[46](08|10|12|16)", re.IGNORECASE)
+_MOUNTING_HOLE_REF_RE = re.compile(r"^(?:TP[1-4]|(?:M2(?:\.5)?|M3|M4|MH|HOLE|MOUNT)\d*)$", re.IGNORECASE)
+_MOUNTING_HOLE_FP_RE = re.compile(
+    r"(MOUNTING[-_]?HOLE|M[234](?:\.5)?[-_]?HOLE|NPTH[-_]?M[234]|HOLE[-_]?M[234])",
+    re.IGNORECASE,
+)
+_CONNECTOR_DES_RE = re.compile(r"^(CN|J|TB|USB|SMA|CON|JP|ANT|RF)\d*", re.IGNORECASE)
+_NON_CONNECTOR_DES_RE = re.compile(
+    r"^(R|C|L|D|Q|U|F|X|Y|LED|TVS|RV|RLY|TP|MARK|FB|ZD)\d+",
+    re.IGNORECASE,
+)
+_CONNECTOR_FP_RE = re.compile(
+    r"(RJ45|HR9111|TYPE[-_]?C|USB[-_]?|SMA[-_]?[KJ]?|SMA[-_]?RF|U\.?FL|WJ2EDG|WJ15EDG|"
+    r"KF301|MAINS|HDR|CONN|PH2\.?0|XH2\.?54|JST|FPC|MICROSD|TF[-_]?0|PINHD)",
+    re.IGNORECASE,
+)
 
 STM32_PIN_RE = re.compile(r"^P([A-I])(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
 ESP_PIN_RE = re.compile(r"^(?:GPIO|IO)(\d{1,2})(?:$|[^0-9])", re.IGNORECASE)
@@ -317,6 +343,9 @@ def generate_handoff_bundle(
         "peripherals": [{"ip": ip} for ip in sorted(peripherals_seen)],
         "pins": pins_spec,
     }
+    hw_bytes = _canonical_hardware_spec_bytes(hardware_spec)
+    spec_sha256 = hashlib.sha256(hw_bytes).hexdigest()
+    safe_mcu_c = mcu_mpn.replace("\\", "\\\\").replace('"', '\\"')
 
     header_lines = [
         "/* Auto-generated from EasyEDA Pro finalized schematic netlist (.enet) — DO NOT EDIT MANUALLY */",
@@ -324,6 +353,8 @@ def generate_handoff_bundle(
         "#define BOARD_PINS_H",
         "",
         f"/* Target MCU: {mcu_mpn} ({actual_mcu_des}), HSE={hse_mhz}MHz, Active Signal Pins={len(c_macros)} */",
+        f'#define BOARD_PINS_MCU_NAME      "{safe_mcu_c}"',
+        f'#define BOARD_PINS_SPEC_SHA256   "{spec_sha256}"',
         "",
     ]
     used_labels: set[str] = set()
@@ -391,9 +422,15 @@ def generate_handoff_bundle(
 
     return {
         "hardware_spec": hardware_spec,
-        "board_pins_h": "\n".join(header_lines),
+        "board_pins_h": "\n".join(header_lines).replace("\r\n", "\n"),
         "pcb_constraints": pcb_constraints,
+        "spec_sha256": spec_sha256,
     }
+
+
+def _canonical_hardware_spec_bytes(hardware_spec: dict[str, Any]) -> bytes:
+    """Serialize `hardware_spec` deterministically (UTF-8 + LF) so SHA-256 matches on Windows and Linux."""
+    return (json.dumps(hardware_spec, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def write_handoff_files(
@@ -405,13 +442,17 @@ def write_handoff_files(
     h_path = out_dir / "board_pins.h"
     pcb_path = out_dir / "pcb_constraints.json"
 
-    hw_path.write_text(json.dumps(bundle["hardware_spec"], ensure_ascii=False, indent=2), encoding="utf-8")
-    h_path.write_text(bundle["board_pins_h"], encoding="utf-8")
-    pcb_path.write_text(json.dumps(bundle["pcb_constraints"], ensure_ascii=False, indent=2), encoding="utf-8")
+    hw_bytes = _canonical_hardware_spec_bytes(bundle["hardware_spec"])
+    hw_path.write_bytes(hw_bytes)
+    h_path.write_bytes(bundle["board_pins_h"].replace("\r\n", "\n").encode("utf-8"))
+    pcb_path.write_bytes(
+        (json.dumps(bundle["pcb_constraints"], ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    )
     return {
         "ok": True,
         "mcu": bundle["hardware_spec"]["mcu"],
         "active_pin_count": len(bundle["hardware_spec"]["pins"]),
+        "spec_sha256": bundle["spec_sha256"],
         "files": {
             "hardware_spec": str(hw_path.resolve()),
             "board_pins_h": str(h_path.resolve()),
@@ -420,8 +461,8 @@ def write_handoff_files(
     }
 
 
-def _scan_firmware_pin_macros(firmware_path: Path) -> list[dict[str, Any]]:
-    """Extract `(label, pin_code, source_file, line_no)` declarations from C/C++ headers or CubeMX `.ioc`."""
+def _scan_firmware_files(firmware_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract pin macro declarations and `BOARD_PINS_SPEC_SHA256` metadata from C/C++ headers/sources or `.ioc`."""
     files: list[Path] = []
     if firmware_path.is_file():
         files.append(firmware_path)
@@ -430,11 +471,14 @@ def _scan_firmware_pin_macros(firmware_path: Path) -> list[dict[str, Any]]:
             files.extend(sorted(firmware_path.rglob(ext)))
 
     decls: list[dict[str, Any]] = []
+    sha_entries: list[dict[str, Any]] = []
     board_ports: dict[tuple[str, str], tuple[str, int]] = {}
     board_pins: dict[tuple[str, str], tuple[str, int]] = {}
     cubemx_ports: dict[tuple[str, str], tuple[str, int]] = {}
     cubemx_pins: dict[tuple[str, str], tuple[str, int]] = {}
 
+    re_b_mcu = re.compile(r'^\s*#define\s+BOARD_PINS_MCU_NAME\s+(?:"([^"]*)"|(\S+))')
+    re_b_sha = re.compile(r'^\s*#define\s+BOARD_PINS_SPEC_SHA256\s+(?:"([^"]*)"|(\S+))')
     re_b_port = re.compile(r'^\s*#define\s+BOARD_([A-Za-z0-9_]+)_PORT_NAME\s+"?GPIO([A-I])"?')
     re_b_pin = re.compile(r"^\s*#define\s+BOARD_([A-Za-z0-9_]+)_PIN_NUM\s+\(?(\d+)U?\)?")
     re_b_esp = re.compile(r"^\s*#define\s+BOARD_([A-Za-z0-9_]+)_GPIO_NUM\s+\(?(\d+)U?\)?")
@@ -463,6 +507,13 @@ def _scan_firmware_pin_macros(firmware_path: Path) -> list[dict[str, Any]]:
         for lno, raw in enumerate(txt.splitlines(), 1):
             line = raw.split("/*")[0].split("//")[0].strip()
             if not line.startswith("#define"):
+                continue
+            if re_b_mcu.match(line):
+                continue
+            m_sha = re_b_sha.match(line)
+            if m_sha:
+                sha_val = (m_sha.group(1) if m_sha.group(1) is not None else (m_sha.group(2) or "")).strip()
+                sha_entries.append({"sha256": sha_val, "file": fstr, "line": lno})
                 continue
             m = re_b_port.match(line)
             if m:
@@ -516,6 +567,12 @@ def _scan_firmware_pin_macros(firmware_path: Path) -> list[dict[str, Any]]:
             bit_n, plno = cubemx_pins[(fstr, lbl)]
             decls.append({"label": lbl, "pin": f"P{port_l}{bit_n}", "file": fstr, "line": plno})
 
+    return decls, sha_entries
+
+
+def _scan_firmware_pin_macros(firmware_path: Path) -> list[dict[str, Any]]:
+    """Extract `(label, pin_code, source_file, line_no)` declarations from C/C++ headers or CubeMX `.ioc`."""
+    decls, _sha = _scan_firmware_files(firmware_path)
     return decls
 
 
@@ -524,8 +581,9 @@ def verify_firmware_pin_contract(
     firmware_path: Path | None = None,
     *,
     mcu_des: str | None = None,
+    expected_spec_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Bidirectionally verify firmware pin macros, multi-controller contention & I2C bus straps against schematic `.enet`."""
+    """Bidirectionally verify firmware pin macros, spec SHA-256 contract, multi-controller contention & I2C straps."""
     comps = enet.get("components") or {}
     findings: list[dict[str, Any]] = []
 
@@ -643,7 +701,39 @@ def verify_firmware_pin_contract(
     # 3. Firmware source/header reverse drift audit
     mcu_found = _detect_mcu_component(comps, mcu_des)
     fw_checked_count = 0
+    spec_sha256_found: str | None = None
+    expected_norm = expected_spec_sha256.strip().lower() if expected_spec_sha256 else None
     if firmware_path is not None:
+        decls, sha_entries = _scan_firmware_files(firmware_path)
+        if sha_entries:
+            preferred_sha = next((e for e in sha_entries if e["file"].lower() == "board_pins.h"), sha_entries[0])
+            spec_sha256_found = preferred_sha["sha256"]
+
+        if expected_norm:
+            if not sha_entries:
+                add(
+                    "PIN_CONTRACT_SHA256_MISSING",
+                    "error",
+                    "BOARD_PINS_SPEC_SHA256",
+                    f"Expected BOARD_PINS_SPEC_SHA256 '{expected_norm}' in firmware sources, but macro was not found.",
+                    "Regenerate board_pins.h via `agent-eda handoff` so BOARD_PINS_SPEC_SHA256 matches hardware_spec.json.",
+                )
+            else:
+                mismatched_shas = [e for e in sha_entries if e["sha256"].lower() != expected_norm]
+                if mismatched_shas:
+                    first_bad = mismatched_shas[0]
+                    spec_sha256_found = first_bad["sha256"]
+                    add(
+                        "PIN_CONTRACT_SHA256_MISMATCH",
+                        "error",
+                        f"BOARD_PINS_SPEC_SHA256 ({first_bad['file']}:{first_bad['line']})",
+                        (
+                            f"Firmware BOARD_PINS_SPEC_SHA256='{first_bad['sha256']}' does not match "
+                            f"hardware_spec.json SHA-256 '{expected_norm}'."
+                        ),
+                        "Regenerate board_pins.h via `agent-eda handoff` after schematic changes.",
+                    )
+
         if not mcu_found:
             add("NO_MCU_IN_SCHEMATIC", "error", "MCU", "Cannot verify firmware macros: no supported MCU found in schematic.")
         else:
@@ -665,7 +755,6 @@ def verify_firmware_pin_contract(
                 sch_label_to_pin[lbl] = (pcode, net)
                 sch_label_to_pin[_sanitize_c_ident(net.replace("MCU_", ""))] = (pcode, net)
 
-            decls = _scan_firmware_pin_macros(firmware_path)
             fw_checked_count = len(decls)
             pin_owners: dict[str, list[tuple[str, str, int]]] = {}
 
@@ -730,6 +819,7 @@ def verify_firmware_pin_contract(
         "exit_code": 0 if passed else 1,
         "controllers_detected": [m[0] for m in mcus],
         "firmware_macros_checked": fw_checked_count,
+        "spec_sha256_found": spec_sha256_found,
         "i2c_buses": i2c_report,
         "i2c_address_straps": address_straps,
         "summary": {
@@ -738,3 +828,666 @@ def verify_firmware_pin_contract(
         },
         "findings": findings,
     }
+
+
+def _resolve_pcb_thickness_mm(stackup: str | None = None, explicit: Any = None) -> float:
+    if explicit is not None:
+        val = float(explicit)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"pcb_thickness_mm must be positive finite, got {explicit!r}")
+        return round(val, 3)
+    if stackup:
+        key = str(stackup).strip().upper()
+        preset = JLCPCB_STACKUPS.get(key)
+        if preset is None:
+            for k, v in JLCPCB_STACKUPS.items():
+                if key in k.upper():
+                    preset = v
+                    break
+        if preset is not None:
+            m = _STACKUP_THICKNESS_RE.search(preset.description)
+            if m:
+                return round(float(m.group(1)), 3)
+        m_txt = _STACKUP_THICKNESS_RE.search(key)
+        if m_txt:
+            return round(float(m_txt.group(1)), 3)
+        m_code = _STACKUP_CODE_THICK_RE.match(key)
+        if m_code:
+            return round(int(m_code.group(1)) / 10.0, 3)
+    return 1.6
+
+
+def _is_connector_designator(des: str, mpn: str = "", footprint: str = "", value: str = "") -> bool:
+    ud = des.strip().upper()
+    if _CONNECTOR_DES_RE.match(ud):
+        return True
+    if _NON_CONNECTOR_DES_RE.match(ud):
+        return False
+    return bool(_CONNECTOR_FP_RE.search(f"{mpn} {footprint} {value}"))
+
+
+def _is_mounting_hole_comp(des: str, comp: PcbComponent) -> bool:
+    ud = des.strip().upper()
+    meta = f"{comp.mpn} {comp.footprint_name} {comp.value}"
+    if _MOUNTING_HOLE_FP_RE.search(meta) and len(comp.pads) <= 1:
+        return True
+    if _MOUNTING_HOLE_REF_RE.match(ud) and len(comp.pads) <= 1:
+        if ud.startswith("TP") and comp.pads and comp.pads[0].hole_d < 70.0:
+            return False
+        return True
+    if len(comp.pads) == 1 and comp.pads[0].hole_d >= 75.0 and not _is_connector_designator(
+        des, comp.mpn, comp.footprint_name, comp.value
+    ):
+        return True
+    return False
+
+
+def _mounting_hole_diameter_mm(comp: PcbComponent) -> float:
+    if comp.pads and comp.pads[0].hole_d > 0:
+        return round(comp.pads[0].hole_d * MIL_TO_MM, 3)
+    meta = f"{comp.mpn} {comp.footprint_name} {comp.value}".upper()
+    for pat, diam in (("M2.5", 2.7), ("M2", 2.2), ("M3", 3.2), ("M4", 4.2)):
+        if pat in meta:
+            return diam
+    m_num = re.search(r"(?:HOLE|NPTH|D)[-_]?(\d+(?:\.\d+)?)\s*(?:MM)?", meta)
+    if m_num:
+        cand = float(m_num.group(1))
+        if 1.0 <= cand <= 12.0:
+            return round(cand, 3)
+    bw = abs(comp.bbox[2] - comp.bbox[0]) * MIL_TO_MM
+    bh = abs(comp.bbox[3] - comp.bbox[1]) * MIL_TO_MM
+    est = min(bw, bh)
+    if 1.5 <= est <= 8.0:
+        return round(est, 3)
+    return 3.2
+
+
+def _estimate_component_height_mm(
+    des: str, mpn: str = "", footprint: str = "", value: str = "", explicit_height: Any = None
+) -> float:
+    if explicit_height is not None:
+        val = float(explicit_height)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"component height_mm must be positive finite, got {explicit_height!r}")
+        return round(val, 2)
+    des_u = des.strip().upper()
+    txt = f"{des_u} {mpn} {footprint} {value}".upper()
+    if des_u.startswith("RLY") or re.search(r"(RELAY|HF32F|SRD-|HK4100|G5LE|JQ1P)", txt):
+        return 16.0
+    if re.search(r"(RJ45|HR9111)", txt):
+        return 13.5
+    if re.search(r"(WJ2EDG|WJ15EDG|KF301|MAINS|5\.08|3\.81|TERM)", txt) or des_u.startswith("TB"):
+        return 12.5
+    if re.search(r"(RV63V|CAP-SMD_BD|CAP-TH|ECAP|RADIAL|BD6\.3|BD8|BD10)", txt) or (
+        des_u.startswith("C")
+        and re.search(r"(47UF|100UF|220UF|470UF|1000UF)", txt)
+        and not re.search(r"(C0[468]0[235]|1206|1210)", txt)
+    ):
+        return 10.5
+    if re.search(r"(SMA[-_]?[KJ]|SMA[-_]?RF|BNC)", txt) and not re.search(r"(DO-214|SS310|SS510)", txt):
+        return 9.5
+    if re.search(r"(PH2\.0|JST|SH1\.0|GH1\.25)", txt):
+        return 6.5
+    if re.search(r"(XH2\.54|PZ254|HDR|PINHD|HEADER|CONN-TH)", txt):
+        return 8.5
+    if (des_u.startswith("L") and not des_u.startswith("LED")) or re.search(
+        r"(SWPA|CDRH|NR\d{4}|IND-SMD|POWER[-_]?IND)", txt
+    ):
+        return 4.5
+    if des_u.startswith("SW") or re.search(r"(TACT|SW-SMD|SW-TH|BUTTON)", txt):
+        return 3.5
+    if re.search(r"(TYPE[-_]?C|USB[-_]?C|MICRO[-_]?USB|\bUSB\b)", txt):
+        return 3.2
+    if re.search(r"(HC-?49|HC49)", txt):
+        return 3.5
+    if re.search(r"(TF[-_]?0|MICROSD|FPC|FFC|AFA07|U\.?FL|IPEX)", txt):
+        return 2.0
+    if _is_connector_designator(des, mpn, footprint, value):
+        return 8.5
+    if des_u.startswith("U") or re.search(r"(SOIC|LQFP|QFN|TSSOP|BGA)", txt):
+        return 1.6
+    return 0.8
+
+
+def _nearest_board_edge(x_mm: float, y_mm: float, length_mm: float, width_mm: float) -> tuple[str, float]:
+    dists = {
+        "WEST": abs(x_mm),
+        "EAST": abs(length_mm - x_mm),
+        "SOUTH": abs(y_mm),
+        "NORTH": abs(width_mm - y_mm),
+    }
+    return min(dists.items(), key=lambda kv: kv[1])
+
+
+def _clean_outline_polygon(pts: list[list[float]]) -> list[list[float]]:
+    if len(pts) > 3 and math.isclose(pts[0][0], pts[-1][0], abs_tol=1e-6) and math.isclose(
+        pts[0][1], pts[-1][1], abs_tol=1e-6
+    ):
+        return pts[:-1]
+    return pts
+
+
+def _envelope_from_parsed_pcb(
+    pcb: ParsedPcb,
+    *,
+    project_name: str | None = None,
+    stackup: str | None = None,
+    pcb_thickness_mm: Any = None,
+) -> dict[str, Any]:
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    if bx2 <= bx1 or by2 <= by1:
+        if not pcb.board_outline:
+            raise ValueError("ParsedPcb has empty board_bbox and board_outline.")
+        xs = [pt[0] for pt in pcb.board_outline]
+        ys = [pt[1] for pt in pcb.board_outline]
+        bx1, by1, bx2, by2 = min(xs), min(ys), max(xs), max(ys)
+
+    length_mm = round((bx2 - bx1) * MIL_TO_MM, 3)
+    width_mm = round((by2 - by1) * MIL_TO_MM, 3)
+    raw_outline = pcb.board_outline or [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    outline_mm = _clean_outline_polygon(
+        [[round((x - bx1) * MIL_TO_MM, 3), round((y - by1) * MIL_TO_MM, 3)] for x, y in raw_outline]
+    )
+
+    if stackup is None:
+        copper_layers = {lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46}
+        if len(copper_layers) >= 6:
+            stackup = "JLC06161H-3313"
+        elif len(copper_layers) >= 4:
+            stackup = "JLC04161H-7628"
+        else:
+            stackup = "JLC-2L-1.6MM"
+    thickness = _resolve_pcb_thickness_mm(stackup=stackup, explicit=pcb_thickness_mm)
+
+    mounting_holes_mm: list[dict[str, Any]] = []
+    tall_components_mm: list[dict[str, Any]] = []
+    edge_connectors_mm: list[dict[str, Any]] = []
+    edge_limit_mm = max(15.0, min(length_mm, width_mm) * 0.25)
+
+    for des, comp in sorted(pcb.components.items()):
+        cx_mm = round((comp.x - bx1) * MIL_TO_MM, 3)
+        cy_mm = round((comp.y - by1) * MIL_TO_MM, 3)
+        cw_mm = round(max(0.0, comp.bbox[2] - comp.bbox[0]) * MIL_TO_MM, 3)
+        cl_mm = round(max(0.0, comp.bbox[3] - comp.bbox[1]) * MIL_TO_MM, 3)
+
+        if _is_mounting_hole_comp(des, comp):
+            mounting_holes_mm.append(
+                {
+                    "ref": comp.designator or des,
+                    "x_mm": cx_mm,
+                    "y_mm": cy_mm,
+                    "diameter_mm": _mounting_hole_diameter_mm(comp),
+                    "plated": bool(comp.pads[0].plated) if comp.pads else False,
+                }
+            )
+            continue
+
+        est_h = _estimate_component_height_mm(des, comp.mpn, comp.footprint_name, comp.value)
+        is_conn = _is_connector_designator(des, comp.mpn, comp.footprint_name, comp.value)
+        if is_conn:
+            edge, edge_dist = _nearest_board_edge(cx_mm, cy_mm, length_mm, width_mm)
+            if edge_dist <= edge_limit_mm:
+                edge_connectors_mm.append(
+                    {
+                        "ref": comp.designator or des,
+                        "mpn": comp.mpn or comp.value,
+                        "footprint": comp.footprint_name,
+                        "edge": edge,
+                        "x_mm": cx_mm,
+                        "y_mm": cy_mm,
+                        "width_mm": cw_mm,
+                        "length_mm": cl_mm,
+                        "height_mm": est_h,
+                        "angle_deg": round(comp.angle % 360.0, 2),
+                    }
+                )
+
+        if comp.add_into_bom and est_h >= TALL_COMPONENT_MIN_HEIGHT_MM:
+            tall_components_mm.append(
+                {
+                    "ref": comp.designator or des,
+                    "mpn": comp.mpn or comp.value,
+                    "footprint": comp.footprint_name,
+                    "x_mm": cx_mm,
+                    "y_mm": cy_mm,
+                    "width_mm": cw_mm,
+                    "length_mm": cl_mm,
+                    "height_mm": est_h,
+                }
+            )
+
+    for idx, (hx1, hy1, hx2, hy2) in enumerate(pcb.footprint_holes, start=1):
+        hw_mm = abs(hx2 - hx1) * MIL_TO_MM
+        hh_mm = abs(hy2 - hy1) * MIL_TO_MM
+        if abs(hw_mm - hh_mm) <= 0.3 and 1.5 <= min(hw_mm, hh_mm) <= 8.0:
+            cx_mm = round(((hx1 + hx2) / 2.0 - bx1) * MIL_TO_MM, 3)
+            cy_mm = round(((hy1 + hy2) / 2.0 - by1) * MIL_TO_MM, 3)
+            if not any(math.hypot(cx_mm - h["x_mm"], cy_mm - h["y_mm"]) <= 0.5 for h in mounting_holes_mm):
+                mounting_holes_mm.append(
+                    {
+                        "ref": f"HOLE_{idx}",
+                        "x_mm": cx_mm,
+                        "y_mm": cy_mm,
+                        "diameter_mm": round((hw_mm + hh_mm) / 2.0, 3),
+                        "plated": False,
+                    }
+                )
+
+    tall_components_mm.sort(key=lambda item: (-float(item["height_mm"]), str(item["ref"])))
+    proj = project_name or (pcb.title if pcb.title and pcb.title.upper() != "PCB1" else "board_ctrl")
+    return {
+        "project": proj,
+        "pcb_thickness_mm": thickness,
+        "board_mm": {"length_mm": length_mm, "width_mm": width_mm},
+        "outline_mm": outline_mm,
+        "mounting_holes_mm": mounting_holes_mm,
+        "tall_components_mm": tall_components_mm,
+        "edge_connectors_mm": edge_connectors_mm,
+    }
+
+
+def _coord_from_item(item: dict[str, Any], mm_key: str, mil_key: str, plain_key: str, *, default_mil: bool = False) -> float:
+    if item.get(mm_key) is not None:
+        return round(float(item[mm_key]), 3)
+    if item.get(mil_key) is not None:
+        return round(float(item[mil_key]) * MIL_TO_MM, 3)
+    if item.get(plain_key) is not None:
+        val = float(item[plain_key])
+        return round(val * MIL_TO_MM if default_mil else val, 3)
+    raise ValueError(f"Missing coordinate key {mm_key!r} / {mil_key!r} in {item!r}")
+
+
+def _part_footprint_dims_mm(pinfo: dict[str, Any]) -> tuple[float, float]:
+    fp_obj = pinfo.get("footprint")
+    if isinstance(fp_obj, dict):
+        ol = fp_obj.get("outline")
+        if isinstance(ol, (list, tuple)) and len(ol) == 4:
+            w = abs(float(ol[2]) - float(ol[0])) * MIL_TO_MM
+            h = abs(float(ol[3]) - float(ol[1])) * MIL_TO_MM
+            if w > 0 and h > 0:
+                return (round(w, 3), round(h, 3))
+    return (5.0, 5.0)
+
+
+def _iter_placed_refs(anchors: list[Any], places: dict[str, Any]) -> list[tuple[str, float, float, float]]:
+    items: list[tuple[str, float, float, float]] = []
+    seen: set[str] = set()
+    for a in anchors:
+        if not isinstance(a, dict):
+            continue
+        ref = str(a.get("ref") or "").strip()
+        if not ref or ref in seen or a.get("x") is None or a.get("y") is None:
+            continue
+        seen.add(ref)
+        items.append((ref, float(a["x"]), float(a["y"]), float(a.get("angle", 0.0))))
+    for ref, xy in sorted(places.items()):
+        if ref in seen or not isinstance(xy, (list, tuple)) or len(xy) < 2:
+            continue
+        seen.add(ref)
+        ang = float(xy[2]) if len(xy) >= 3 else 0.0
+        items.append((ref, float(xy[0]), float(xy[1]), ang))
+    return items
+
+
+def _envelope_from_dict(
+    data: dict[str, Any],
+    *,
+    project_name: str | None = None,
+    stackup: str | None = None,
+    default_project: str = "board_ctrl",
+) -> dict[str, Any]:
+    hw_spec = data.get("hardware_spec") if isinstance(data.get("hardware_spec"), dict) else {}
+    pcb_c = data.get("pcb_constraints") if isinstance(data.get("pcb_constraints"), dict) else {}
+    board_obj = data.get("board") if isinstance(data.get("board"), dict) else {}
+    pcb_obj = data.get("pcb") if isinstance(data.get("pcb"), dict) else {}
+
+    proj = (
+        project_name
+        or data.get("project")
+        or data.get("board_name")
+        or data.get("name")
+        or data.get("title")
+        or hw_spec.get("project")
+        or pcb_c.get("project")
+        or default_project
+    )
+    eff_stackup = (
+        stackup
+        or data.get("stackup")
+        or board_obj.get("stackup")
+        or pcb_c.get("recommended_stackup")
+    )
+    explicit_thick = (
+        data.get("pcb_thickness_mm")
+        if data.get("pcb_thickness_mm") is not None
+        else data.get("thickness_mm")
+        if data.get("thickness_mm") is not None
+        else board_obj.get("thickness_mm")
+        if board_obj.get("thickness_mm") is not None
+        else pcb_obj.get("thickness_mm")
+    )
+    thickness = _resolve_pcb_thickness_mm(stackup=eff_stackup, explicit=explicit_thick)
+
+    outline_mm: list[list[float]] = []
+    length_mm: float | None = None
+    width_mm: float | None = None
+    ox_mm, oy_mm = 0.0, 0.0
+    ox_mil, oy_mil = 0.0, 0.0
+
+    raw_outline_mm = data.get("outline_mm")
+    if isinstance(raw_outline_mm, list) and len(raw_outline_mm) >= 3:
+        pts_mm: list[list[float]] = []
+        for pt in raw_outline_mm:
+            if isinstance(pt, dict):
+                pts_mm.append([float(pt["x_mm"]), float(pt["y_mm"])])
+            else:
+                pts_mm.append([float(pt[0]), float(pt[1])])
+        xs = [p[0] for p in pts_mm]
+        ys = [p[1] for p in pts_mm]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        ox_mm, oy_mm = min_x, min_y
+        outline_mm = _clean_outline_polygon(
+            [[round(p[0] - ox_mm, 3), round(p[1] - oy_mm, 3)] for p in pts_mm]
+        )
+        length_mm = round(max_x - min_x, 3)
+        width_mm = round(max_y - min_y, 3)
+
+    board_mm_val = data.get("board_mm")
+    if isinstance(board_mm_val, dict):
+        if board_mm_val.get("length_mm") is not None and board_mm_val.get("width_mm") is not None:
+            length_mm = round(float(board_mm_val["length_mm"]), 3)
+            width_mm = round(float(board_mm_val["width_mm"]), 3)
+        elif board_mm_val.get("width_mm") is not None and board_mm_val.get("height_mm") is not None:
+            length_mm = round(float(board_mm_val["width_mm"]), 3)
+            width_mm = round(float(board_mm_val["height_mm"]), 3)
+    elif isinstance(board_mm_val, (list, tuple)) and len(board_mm_val) == 2:
+        length_mm = round(float(board_mm_val[0]), 3)
+        width_mm = round(float(board_mm_val[1]), 3)
+
+    if length_mm is None or width_mm is None:
+        if board_obj.get("length_mm") is not None and board_obj.get("width_mm") is not None:
+            length_mm = round(float(board_obj["length_mm"]), 3)
+            width_mm = round(float(board_obj["width_mm"]), 3)
+        elif board_obj.get("width_mm") is not None and board_obj.get("height_mm") is not None:
+            length_mm = round(float(board_obj["width_mm"]), 3)
+            width_mm = round(float(board_obj["height_mm"]), 3)
+        elif board_obj.get("width_mil") is not None and board_obj.get("height_mil") is not None:
+            length_mm = round(float(board_obj["width_mil"]) * MIL_TO_MM, 3)
+            width_mm = round(float(board_obj["height_mil"]) * MIL_TO_MM, 3)
+        elif board_obj.get("width") is not None and board_obj.get("height") is not None:
+            length_mm = round(float(board_obj["width"]) * MIL_TO_MM, 3)
+            width_mm = round(float(board_obj["height"]) * MIL_TO_MM, 3)
+        elif isinstance(data.get("board_bbox_mil") or data.get("board_bbox"), (list, tuple)):
+            bx1, by1, bx2, by2 = (float(v) for v in (data.get("board_bbox_mil") or data.get("board_bbox")))
+            ox_mil, oy_mil = bx1, by1
+            length_mm = round((bx2 - bx1) * MIL_TO_MM, 3)
+            width_mm = round((by2 - by1) * MIL_TO_MM, 3)
+        elif isinstance(data.get("board_outline"), list) and len(data["board_outline"]) >= 3:
+            pts_mil = [(float(p[0]), float(p[1])) for p in data["board_outline"]]
+            bx1 = min(p[0] for p in pts_mil)
+            by1 = min(p[1] for p in pts_mil)
+            bx2 = max(p[0] for p in pts_mil)
+            by2 = max(p[1] for p in pts_mil)
+            ox_mil, oy_mil = bx1, by1
+            length_mm = round((bx2 - bx1) * MIL_TO_MM, 3)
+            width_mm = round((by2 - by1) * MIL_TO_MM, 3)
+            outline_mm = _clean_outline_polygon(
+                [[round((x - bx1) * MIL_TO_MM, 3), round((y - by1) * MIL_TO_MM, 3)] for x, y in pts_mil]
+            )
+
+    anchors = data.get("anchors") if isinstance(data.get("anchors"), list) else []
+    places = pcb_obj.get("place") if isinstance(pcb_obj.get("place"), dict) else {}
+    placed_refs = _iter_placed_refs(anchors, places)
+
+    if length_mm is None or width_mm is None:
+        if not placed_refs:
+            raise ValueError(
+                "Cannot determine board geometry: supply board_mm, board, outline_mm, board_bbox, or anchors."
+            )
+        length_mm = round((max(x for _, x, _, _ in placed_refs) + 250.0) * MIL_TO_MM, 3)
+        width_mm = round((max(y for _, _, y, _ in placed_refs) + 250.0) * MIL_TO_MM, 3)
+
+    if length_mm <= 0 or width_mm <= 0:
+        raise ValueError(f"Board dimensions must be positive, got length_mm={length_mm}, width_mm={width_mm}")
+
+    if not outline_mm:
+        outline_mm = [[0.0, 0.0], [length_mm, 0.0], [length_mm, width_mm], [0.0, width_mm]]
+
+    # 1. Mounting holes
+    mounting_holes_mm: list[dict[str, Any]] = []
+    raw_holes = data.get("mounting_holes_mm") if data.get("mounting_holes_mm") is not None else data.get("mounting_holes")
+    if isinstance(raw_holes, list):
+        default_mil = data.get("mounting_holes_mm") is None
+        for idx, h in enumerate(raw_holes, start=1):
+            if not isinstance(h, dict):
+                continue
+            has_mm = h.get("x_mm") is not None or h.get("y_mm") is not None
+            use_mil = default_mil and not has_mm and h.get("unit", "mm") == "mil"
+            xmm = _coord_from_item(h, "x_mm", "x_mil", "x", default_mil=use_mil)
+            ymm = _coord_from_item(h, "y_mm", "y_mil", "y", default_mil=use_mil)
+            if h.get("diameter_mm") is not None:
+                dmm = round(float(h["diameter_mm"]), 3)
+            elif h.get("hole_d_mm") is not None:
+                dmm = round(float(h["hole_d_mm"]), 3)
+            elif h.get("diameter_mil") is not None:
+                dmm = round(float(h["diameter_mil"]) * MIL_TO_MM, 3)
+            elif h.get("diameter") is not None:
+                dmm = round(float(h["diameter"]) * (MIL_TO_MM if use_mil else 1.0), 3)
+            else:
+                dmm = 3.2
+            mounting_holes_mm.append(
+                {
+                    "ref": str(h.get("ref") or h.get("designator") or f"MH{idx}"),
+                    "x_mm": round(xmm - ox_mm, 3) if ox_mm else xmm,
+                    "y_mm": round(ymm - oy_mm, 3) if oy_mm else ymm,
+                    "diameter_mm": dmm,
+                    "plated": bool(h.get("plated", False)),
+                }
+            )
+    else:
+        for ref, xm, ym, _ang in placed_refs:
+            if _MOUNTING_HOLE_REF_RE.match(ref):
+                mounting_holes_mm.append(
+                    {
+                        "ref": ref,
+                        "x_mm": round((xm - ox_mil) * MIL_TO_MM, 3),
+                        "y_mm": round((ym - oy_mil) * MIL_TO_MM, 3),
+                        "diameter_mm": 3.2,
+                        "plated": False,
+                    }
+                )
+
+    parts_by_id: dict[str, dict[str, Any]] = {}
+    for p in data.get("parts") or []:
+        if isinstance(p, dict) and p.get("id"):
+            parts_by_id[str(p["id"])] = p
+
+    # 2. Edge connectors
+    edge_connectors_mm: list[dict[str, Any]] = []
+    raw_conns = data.get("edge_connectors_mm") if data.get("edge_connectors_mm") is not None else data.get("edge_connectors")
+    if isinstance(raw_conns, list):
+        for c in raw_conns:
+            if not isinstance(c, dict):
+                continue
+            xmm = round(_coord_from_item(c, "x_mm", "x_mil", "x") - ox_mm, 3)
+            ymm = round(_coord_from_item(c, "y_mm", "y_mil", "y") - oy_mm, 3)
+            edge = str(c.get("edge") or "").strip().upper()
+            if edge not in {"NORTH", "SOUTH", "EAST", "WEST"}:
+                edge, _ = _nearest_board_edge(xmm, ymm, length_mm, width_mm)
+            ref = str(c.get("ref") or c.get("designator") or "J1")
+            mpn = str(c.get("mpn") or "")
+            fp = str(c.get("footprint") or "")
+            edge_connectors_mm.append(
+                {
+                    "ref": ref,
+                    "mpn": mpn,
+                    "footprint": fp,
+                    "edge": edge,
+                    "x_mm": xmm,
+                    "y_mm": ymm,
+                    "width_mm": round(float(c.get("width_mm", 5.0)), 3),
+                    "length_mm": round(float(c.get("length_mm", 5.0)), 3),
+                    "height_mm": _estimate_component_height_mm(ref, mpn, fp, "", c.get("height_mm")),
+                    "angle_deg": round(float(c.get("angle_deg", c.get("angle", 0.0))) % 360.0, 2),
+                }
+            )
+    else:
+        edge_limit_mm = max(15.0, min(length_mm, width_mm) * 0.25)
+        anchor_refs = {str(a.get("ref") or "") for a in anchors if isinstance(a, dict)}
+        for ref, xm, ym, ang in placed_refs:
+            pinfo = parts_by_id.get(ref, {})
+            mpn = str(pinfo.get("mpn") or pinfo.get("value") or "")
+            fp_raw = pinfo.get("footprint")
+            fp = str(fp_raw if isinstance(fp_raw, str) else (fp_raw or {}).get("name") or "")
+            if _is_connector_designator(ref, mpn, fp):
+                xmm = round((xm - ox_mil) * MIL_TO_MM, 3)
+                ymm = round((ym - oy_mil) * MIL_TO_MM, 3)
+                edge, dist_mm = _nearest_board_edge(xmm, ymm, length_mm, width_mm)
+                if ref in anchor_refs or dist_mm <= edge_limit_mm:
+                    w_mm, l_mm = _part_footprint_dims_mm(pinfo)
+                    edge_connectors_mm.append(
+                        {
+                            "ref": ref,
+                            "mpn": mpn,
+                            "footprint": fp,
+                            "edge": edge,
+                            "x_mm": xmm,
+                            "y_mm": ymm,
+                            "width_mm": w_mm,
+                            "length_mm": l_mm,
+                            "height_mm": _estimate_component_height_mm(ref, mpn, fp, str(pinfo.get("value") or "")),
+                            "angle_deg": round(ang % 360.0, 2),
+                        }
+                    )
+
+    # 3. Tall components
+    tall_components_mm: list[dict[str, Any]] = []
+    raw_tall = data.get("tall_components_mm") if data.get("tall_components_mm") is not None else data.get("tall_components")
+    if isinstance(raw_tall, list):
+        for tc in raw_tall:
+            if not isinstance(tc, dict):
+                continue
+            ref = str(tc.get("ref") or tc.get("designator") or "COMP")
+            mpn = str(tc.get("mpn") or "")
+            fp = str(tc.get("footprint") or "")
+            xmm = round(_coord_from_item(tc, "x_mm", "x_mil", "x") - ox_mm, 3)
+            ymm = round(_coord_from_item(tc, "y_mm", "y_mil", "y") - oy_mm, 3)
+            tall_components_mm.append(
+                {
+                    "ref": ref,
+                    "mpn": mpn,
+                    "footprint": fp,
+                    "x_mm": xmm,
+                    "y_mm": ymm,
+                    "width_mm": round(float(tc.get("width_mm", 5.0)), 3),
+                    "length_mm": round(float(tc.get("length_mm", 5.0)), 3),
+                    "height_mm": _estimate_component_height_mm(
+                        ref, mpn, fp, str(tc.get("value") or ""), tc.get("height_mm", tc.get("height"))
+                    ),
+                }
+            )
+    else:
+        for ref, xm, ym, _ang in placed_refs:
+            if _MOUNTING_HOLE_REF_RE.match(ref):
+                continue
+            pinfo = parts_by_id.get(ref, {})
+            mpn = str(pinfo.get("mpn") or pinfo.get("value") or "")
+            fp_raw = pinfo.get("footprint")
+            fp = str(fp_raw if isinstance(fp_raw, str) else (fp_raw or {}).get("name") or "")
+            est_h = _estimate_component_height_mm(ref, mpn, fp, str(pinfo.get("value") or ""))
+            if est_h >= TALL_COMPONENT_MIN_HEIGHT_MM:
+                w_mm, l_mm = _part_footprint_dims_mm(pinfo)
+                tall_components_mm.append(
+                    {
+                        "ref": ref,
+                        "mpn": mpn,
+                        "footprint": fp,
+                        "x_mm": round((xm - ox_mil) * MIL_TO_MM, 3),
+                        "y_mm": round((ym - oy_mil) * MIL_TO_MM, 3),
+                        "width_mm": w_mm,
+                        "length_mm": l_mm,
+                        "height_mm": est_h,
+                    }
+                )
+
+    tall_components_mm.sort(key=lambda item: (-float(item["height_mm"]), str(item["ref"])))
+    return {
+        "project": str(proj),
+        "pcb_thickness_mm": thickness,
+        "board_mm": {"length_mm": length_mm, "width_mm": width_mm},
+        "outline_mm": outline_mm,
+        "mounting_holes_mm": mounting_holes_mm,
+        "tall_components_mm": tall_components_mm,
+        "edge_connectors_mm": edge_connectors_mm,
+    }
+
+
+def export_mechanical_envelope(
+    board_plan_or_spec: Any,
+    *,
+    stackup: str | None = None,
+    project_name: str | None = None,
+) -> dict[str, Any]:
+    """Export a clean mechanical envelope JSON dict consumable by `agent-solidworks-flow`'s `eda_bridge.py`."""
+    if isinstance(board_plan_or_spec, (str, Path)):
+        p = Path(board_plan_or_spec)
+        if not p.exists():
+            raise FileNotFoundError(f"Mechanical envelope source not found: {p}")
+        if p.is_dir() or p.suffix.lower() in {".epro2", ".eprj3"}:
+            pcb = parse_pcb_from_docs(load_project_docs(p))
+            eff_stackup = stackup
+            eff_proj = project_name
+            eff_thick = None
+            if p.is_dir():
+                eprj_files = sorted(p.glob("*.eprj3"))
+                if eff_proj is None and eprj_files:
+                    eff_proj = eprj_files[0].stem
+                for cand in ("board_plan.json", "board-plan.json", "agent_sch_spec.json", "design.json"):
+                    cp = p / cand
+                    if cp.is_file():
+                        try:
+                            meta = json.loads(cp.read_text(encoding="utf-8-sig"))
+                        except (OSError, ValueError):
+                            meta = {}
+                        if isinstance(meta, dict):
+                            eff_stackup = eff_stackup or meta.get("stackup") or (meta.get("board") or {}).get("stackup")
+                            eff_proj = eff_proj or meta.get("project") or meta.get("board_name") or meta.get("name")
+                            eff_thick = eff_thick or meta.get("pcb_thickness_mm") or meta.get("thickness_mm")
+            return _envelope_from_parsed_pcb(
+                pcb,
+                project_name=eff_proj or (p.stem if p.is_file() else p.name),
+                stackup=eff_stackup,
+                pcb_thickness_mm=eff_thick,
+            )
+        if p.suffix.lower() == ".json":
+            loaded = json.loads(p.read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Expected JSON object in {p}")
+            return _envelope_from_dict(
+                loaded,
+                project_name=project_name,
+                stackup=stackup,
+                default_project=p.stem,
+            )
+        raise ValueError(f"Unsupported file type for mechanical envelope: {p}")
+
+    if isinstance(board_plan_or_spec, ParsedPcb):
+        return _envelope_from_parsed_pcb(board_plan_or_spec, project_name=project_name, stackup=stackup)
+
+    if isinstance(board_plan_or_spec, BoardPlan):
+        plan_dict: dict[str, Any] = {
+            "stackup": stackup or board_plan_or_spec.stackup,
+            "anchors": [
+                {"ref": a.ref, "x": a.x, "y": a.y, "angle": a.angle}
+                for a in board_plan_or_spec.anchors
+            ],
+        }
+        return _envelope_from_dict(plan_dict, project_name=project_name)
+
+    if isinstance(board_plan_or_spec, dict):
+        return _envelope_from_dict(board_plan_or_spec, project_name=project_name, stackup=stackup)
+
+    raise TypeError(
+        "export_mechanical_envelope expects a Path/str (.eprj3/.epro2/.json), ParsedPcb, BoardPlan, or dict."
+    )
