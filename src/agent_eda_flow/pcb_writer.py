@@ -95,6 +95,8 @@ class PourSpec:
     polygon: list[tuple[float, float]]
     name: str
     order: int = 0
+    fineness: int = 3
+    keep_island: bool = False
 
 
 @dataclass
@@ -103,8 +105,13 @@ class PcbPatch:
     clear_existing_tracks: bool = False
     clear_existing_vias: bool = False
     clear_existing_regions: bool = False
+    clear_all_regions: bool = False
     clear_existing_cutouts: bool = False
     clear_existing_pours: bool = False
+    remove_track_ids: list[str] = field(default_factory=list)
+    remove_via_ids: list[str] = field(default_factory=list)
+    remove_region_ids: list[str] = field(default_factory=list)
+    remove_pour_ids: list[str] = field(default_factory=list)
     tracks: list[TrackSpec] = field(default_factory=list)
     vias: list[ViaSpec] = field(default_factory=list)
     regions: list[RegionSpec] = field(default_factory=list)
@@ -397,6 +404,10 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         "M3_BODY_KEEPOUT_",
         "M3_ANTIBURR_",
     )
+    rm_tracks = set(patch.remove_track_ids or ())
+    rm_vias = set(patch.remove_via_ids or ())
+    rm_regions = set(patch.remove_region_ids or ())
+    rm_pours = set(patch.remove_pour_ids or ())
     filtered_ids: list[str] = []
     for key in ordered_ids:
         item = rec_by_id.get(key)
@@ -405,6 +416,22 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         _t, rtype, _rid, body = item
         is_locked = bool(body.get("locked", False)) if body else False
         rec_name = str(body.get("name") or "") if body else ""
+        if rtype == "LINE" and (key in rm_tracks or (_rid in rm_tracks)):
+            rec_by_id.pop(key, None)
+            continue
+        if rtype == "VIA" and (key in rm_vias or (_rid in rm_vias)):
+            rec_by_id.pop(key, None)
+            continue
+        if rtype == "REGION" and (key in rm_regions or (_rid in rm_regions) or rec_name in rm_regions):
+            rec_by_id.pop(key, None)
+            continue
+        if rtype == "POUR" and (key in rm_pours or (_rid in rm_pours) or rec_name in rm_pours):
+            rec_by_id.pop(key, None)
+            continue
+        if rtype == "POURED" and rm_pours:
+            if any(pid in str(_rid) for pid in rm_pours):
+                rec_by_id.pop(key, None)
+                continue
         if patch.clear_existing_tracks and rtype == "LINE" and not is_locked:
             rec_by_id.pop(key, None)
             continue
@@ -412,7 +439,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             rec_by_id.pop(key, None)
             continue
         is_owned_region = rec_name.startswith(auto_region_prefixes) or bool(body.get("agentEdaOwned")) if body else False
-        if patch.clear_existing_regions and rtype == "REGION" and is_owned_region:
+        if (patch.clear_all_regions or (patch.clear_existing_regions and is_owned_region)) and rtype == "REGION":
             rec_by_id.pop(key, None)
             continue
         is_owned_cutout = rec_name.startswith("HV_SLOT_") or bool(body.get("agentEdaOwned")) if body else False
@@ -556,8 +583,8 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 "name": pr.name,
                 "order": int(pr.order),
                 "path": [_pour_polygon_to_v4_path(pr.polygon)],
-                "pourType": {"pourType": "SOLID", "fineness": 8},
-                "keepIsland": False,
+                "pourType": {"pourType": "SOLID", "fineness": int(getattr(pr, "fineness", 3))},
+                "keepIsland": bool(getattr(pr, "keep_island", False)),
                 "locked": False,
                 "zIndex": -1,
             },
@@ -648,7 +675,8 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     sgl["content"] = [{"layerId": 1, "connType": "DIVERGENCE", "spoSpac": 6, "spoWidth": 6, "spoAng": 45}]
                 mul = rctx.get("mulPad")
                 if isinstance(mul, dict):
-                    mul["content"] = [{"layerId": 1, "connType": "DIRECT"}]
+                    all_cu_lids = sorted({1, 2} | used_inner_lids)
+                    mul["content"] = [{"layerId": lid_m, "connType": "DIRECT"} for lid_m in all_cu_lids]
 
     # Renumber tickets strictly 1..N in file order so V4 eventual-consistency & `validate.js` pass 100%
     rebuilt_pcb_lines = [dochead_line]
@@ -720,3 +748,181 @@ def write_pcb_patch(project_path: Path, patch: PcbPatch, out_path: Path | None =
         return dest_zip
 
     raise FileNotFoundError(f"Unsupported PCB target path: {project_path}")
+
+
+def _parse_xy_pair(item: dict[str, Any], k_mil: str, k_mm: str) -> tuple[float, float] | None:
+    if k_mil in item and item[k_mil] is not None:
+        v = item[k_mil]
+        return (float(v[0]), float(v[1]))
+    if k_mm in item and item[k_mm] is not None:
+        v = item[k_mm]
+        return (round(float(v[0]) / 0.0254, 3), round(float(v[1]) / 0.0254, 3))
+    return None
+
+
+def _parse_poly_from_dict(item: dict[str, Any]) -> list[tuple[float, float]]:
+    if "polygon_mil" in item and item["polygon_mil"]:
+        return [(float(pt[0]), float(pt[1])) for pt in item["polygon_mil"]]
+    if "polygon_mm" in item and item["polygon_mm"]:
+        return [(round(float(pt[0]) / 0.0254, 3), round(float(pt[1]) / 0.0254, 3)) for pt in item["polygon_mm"]]
+    if "rect_mil" in item and item["rect_mil"]:
+        x1, y1, x2, y2 = (float(v) for v in item["rect_mil"])
+        return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+    if "rect_mm" in item and item["rect_mm"]:
+        x1, y1, x2, y2 = (round(float(v) / 0.0254, 3) for v in item["rect_mm"])
+        return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+    if "polygon" in item and item["polygon"]:
+        return [(float(pt[0]), float(pt[1])) for pt in item["polygon"]]
+    return []
+
+
+def apply_pcb_patch_dict(
+    project_path: Path,
+    patch_dict: dict[str, Any],
+    *,
+    out_path: Path | None = None,
+    target_pcb_uuid: str | None = None,
+) -> dict[str, Any]:
+    """Apply an Agent-authored surgical JSON patch directly to an `.eprj3`/`.epcb2`/`.epro2` PCB."""
+    from .eprj3_parser import active_copper_layers, load_project_docs, parse_pcb_from_docs
+
+    docs = load_project_docs(project_path)
+    pcb = parse_pcb_from_docs(docs)
+    cu_layers = active_copper_layers(pcb)
+
+    placements: dict[str, PlacementUpdate] = {}
+    for ref, spec in (patch_dict.get("placements") or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        xy = _parse_xy_pair(spec, "pos_mil", "pos_mm")
+        if xy is None:
+            if "x_mm" in spec and "y_mm" in spec:
+                xy = (round(float(spec["x_mm"]) / 0.0254, 3), round(float(spec["y_mm"]) / 0.0254, 3))
+            elif "x" in spec and "y" in spec:
+                xy = (float(spec["x"]), float(spec["y"]))
+            else:
+                comp = pcb.components.get(ref)
+                if comp is None:
+                    raise ValueError(f"placements['{ref}'] missing x/y coordinates and component not found")
+                xy = (comp.x, comp.y)
+        side_raw = str(spec.get("side") or "").strip().lower()
+        lid = int(spec["layer_id"]) if "layer_id" in spec else (2 if side_raw in {"bottom", "bot", "back", "b"} else (1 if side_raw else (pcb.components[ref].layer_id if ref in pcb.components else 1)))
+        ang = float(spec.get("angle", pcb.components[ref].angle if ref in pcb.components else 0.0))
+        placements[ref] = PlacementUpdate(
+            x=xy[0],
+            y=xy[1],
+            angle=ang,
+            layer_id=lid,
+            silk_x=float(spec["silk_x"]) if spec.get("silk_x") is not None else None,
+            silk_y=float(spec["silk_y"]) if spec.get("silk_y") is not None else None,
+            silk_angle=float(spec.get("silk_angle", 0.0)),
+            silk_visible=bool(spec["silk_visible"]) if "silk_visible" in spec else None,
+            silk_font_size=float(spec["silk_font_size"]) if spec.get("silk_font_size") is not None else None,
+        )
+
+    tracks: list[TrackSpec] = []
+    for item in (patch_dict.get("add_tracks") or patch_dict.get("tracks") or ()):
+        scale = (1.0 / 0.0254) if str(item.get("unit") or "mil").lower() == "mm" else 1.0
+        w_mil = float(item["width_mm"]) / 0.0254 if "width_mm" in item else float(item.get("width", item.get("width_mil", 6.0))) * scale
+        if "points_mm" in item or "points_mil" in item or "points" in item:
+            pts = (
+                [(round(float(p[0]) / 0.0254, 3), round(float(p[1]) / 0.0254, 3)) for p in item["points_mm"]]
+                if "points_mm" in item
+                else [(float(p[0]) * scale, float(p[1]) * scale) for p in (item.get("points_mil") or item["points"])]
+            )
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
+                tracks.append(TrackSpec(str(item["net"]), int(item.get("layer_id", item.get("layer", 1))), x1, y1, x2, y2, w_mil, bool(item.get("locked", False))))
+        else:
+            x1 = float(item["x1_mm"]) / 0.0254 if "x1_mm" in item else float(item["x1"]) * scale
+            y1 = float(item["y1_mm"]) / 0.0254 if "y1_mm" in item else float(item["y1"]) * scale
+            x2 = float(item["x2_mm"]) / 0.0254 if "x2_mm" in item else float(item["x2"]) * scale
+            y2 = float(item["y2_mm"]) / 0.0254 if "y2_mm" in item else float(item["y2"]) * scale
+            tracks.append(TrackSpec(str(item["net"]), int(item.get("layer_id", item.get("layer", 1))), x1, y1, x2, y2, w_mil, bool(item.get("locked", False))))
+
+    vias: list[ViaSpec] = []
+    default_vd, default_hd = (14.0, 8.0) if len(cu_layers) >= 6 else (24.2, 12.1)
+    for item in (patch_dict.get("add_vias") or patch_dict.get("vias") or ()):
+        scale = (1.0 / 0.0254) if str(item.get("unit") or "mil").lower() == "mm" else 1.0
+        vx = float(item["x_mm"]) / 0.0254 if "x_mm" in item else float(item["x"]) * scale
+        vy = float(item["y_mm"]) / 0.0254 if "y_mm" in item else float(item["y"]) * scale
+        vd = float(item["via_d_mm"]) / 0.0254 if "via_d_mm" in item else float(item.get("via_d", item.get("via_od_mil", default_vd)))
+        hd = float(item["hole_d_mm"]) / 0.0254 if "hole_d_mm" in item else float(item.get("hole_d", item.get("via_drill_mil", default_hd)))
+        vias.append(ViaSpec(str(item["net"]), vx, vy, vd, hd, bool(item.get("locked", False))))
+
+    regions: list[RegionSpec] = []
+    for idx_r, item in enumerate(patch_dict.get("add_regions") or patch_dict.get("add_keepouts") or patch_dict.get("keepouts") or ()):
+        poly = _parse_poly_from_dict(item)
+        if len(poly) < 3:
+            raise ValueError(f"keepout[{idx_r}] requires rect_mm/rect_mil/polygon_mm/polygon_mil")
+        raw_layers = item.get("layers", item.get("layer_id", item.get("layer", [1])))
+        if raw_layers == "all" or raw_layers == ["all"]:
+            target_lids = list(cu_layers)
+        elif isinstance(raw_layers, int):
+            target_lids = [raw_layers]
+        else:
+            target_lids = [int(x) for x in raw_layers]
+        prohibit = list(item.get("prohibit", item.get("prohibit_types", ["POUR", "TRACK", "VIA"])))
+        base_name = str(item.get("name") or f"AGENT_KEEPOUT_{idx_r}")
+        for lid_r in target_lids:
+            regions.append(RegionSpec(lid_r, poly, prohibit, name=f"{base_name}_L{lid_r}" if len(target_lids) > 1 else base_name, locked=bool(item.get("locked", True))))
+
+    pours: list[PourSpec] = []
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    default_pour_poly = [(bx1 + 20.0, by1 + 20.0), (bx2 - 20.0, by1 + 20.0), (bx2 - 20.0, by2 - 20.0), (bx1 + 20.0, by2 - 20.0)]
+    for idx_p, item in enumerate(patch_dict.get("add_pours") or patch_dict.get("pours") or ()):
+        poly = _parse_poly_from_dict(item) or default_pour_poly
+        lid_p = int(item.get("layer_id", item.get("layer", 1)))
+        net_p = str(item["net"])
+        pours.append(
+            PourSpec(
+                net=net_p,
+                layer_id=lid_p,
+                polygon=poly,
+                name=str(item.get("name") or f"POUR_L{lid_p}_{net_p}_{idx_p}"),
+                order=int(item.get("order", 0)),
+                fineness=int(item.get("fineness", 3)),
+                keep_island=bool(item.get("keep_island", False)),
+            )
+        )
+
+    b_size = _parse_xy_pair(patch_dict, "board_size_mil", "board_size_mm")
+    cr_mil = float(patch_dict["corner_radius_mm"]) / 0.0254 if patch_dict.get("corner_radius_mm") is not None else float(patch_dict.get("corner_radius_mil", 0.0))
+    outline_poly = _parse_poly_from_dict({"polygon_mm": patch_dict.get("board_outline_mm"), "polygon_mil": patch_dict.get("board_outline_mil")}) or None
+
+    patch = PcbPatch(
+        placements=placements,
+        clear_existing_tracks=bool(patch_dict.get("clear_tracks", patch_dict.get("clear_existing_tracks", False))),
+        clear_existing_vias=bool(patch_dict.get("clear_vias", patch_dict.get("clear_existing_vias", False))),
+        clear_existing_regions=bool(patch_dict.get("clear_regions", patch_dict.get("clear_existing_regions", False))),
+        clear_all_regions=bool(patch_dict.get("clear_all_regions", False)),
+        clear_existing_cutouts=bool(patch_dict.get("clear_cutouts", False)),
+        clear_existing_pours=bool(patch_dict.get("clear_pours", patch_dict.get("clear_existing_pours", False))),
+        remove_track_ids=list(patch_dict.get("remove_track_ids") or ()),
+        remove_via_ids=list(patch_dict.get("remove_via_ids") or ()),
+        remove_region_ids=list(patch_dict.get("remove_region_ids") or ()),
+        remove_pour_ids=list(patch_dict.get("remove_pour_ids") or ()),
+        tracks=tracks,
+        vias=vias,
+        regions=regions,
+        pours=pours,
+        board_size_mil=b_size,
+        board_corner_radius_mil=cr_mil,
+        board_outline_polygon=outline_poly,
+        fab_rules=patch_dict.get("fab_rules"),
+    )
+    written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=target_pcb_uuid or pcb.uuid)
+    return {
+        "ok": True,
+        "written_path": str(written),
+        "applied": {
+            "placements": len(placements),
+            "added_tracks": len(tracks),
+            "added_vias": len(vias),
+            "added_regions": len(regions),
+            "added_pours": len(pours),
+            "removed_tracks": len(patch.remove_track_ids),
+            "removed_vias": len(patch.remove_via_ids),
+            "removed_regions": len(patch.remove_region_ids),
+            "removed_pours": len(patch.remove_pour_ids),
+        },
+    }

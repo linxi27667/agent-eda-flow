@@ -2397,7 +2397,12 @@ def synthesize_post_route_fanout_and_pours(
     *,
     include_plane_fanout: bool = True,
     include_perimeter_stitch: bool = True,
+    include_interior_stitch: bool = True,
+    interior_stitch_pitch_mil: float | None = None,
     include_pours: bool = True,
+    outer_layer_gnd_pour: str | None = None,
+    pour_l3_gnd: bool | None = None,
+    pour_fineness: int = 3,
     only_plane_nets: set[str] | None = None,
     skip_comp_refs: set[str] | None = None,
     only_pad_ids: set[int] | None = None,
@@ -2883,6 +2888,42 @@ def synthesize_post_route_fanout_and_pours(
                 _record_fanout_via(ViaSpec(net="GND", x=round(rvx, 2), y=round(rvy, 2), via_d=fan_vd, hole_d=fan_hd), fan_vr)
                 stitch_vias_added += 1
 
+    # v3.18: Stackup-aware interior GND stitching matrix + open-pocket sweep (eliminates outer-layer copper islands!)
+    interior_stitch_added = 0
+    bp_stitch = board_plan.stitching if board_plan is not None else None
+    stitch_enabled = (bp_stitch.enabled if bp_stitch is not None else True) and include_interior_stitch and include_perimeter_stitch
+    if stitch_enabled and "GND" in pcb.nets and (bx2 - bx1) >= 800.0 and (by2 - by1) >= 800.0:
+        hv_pads_int = [p for c in pcb.components.values() for p in c.pads if is_hv_net_name(p.net)]
+        if interior_stitch_pitch_mil is not None:
+            ip_s = float(interior_stitch_pitch_mil)
+        elif bp_stitch is not None and bp_stitch.interior_pitch_mil is not None:
+            ip_s = float(bp_stitch.interior_pitch_mil)
+        else:
+            ip_s = 180.0 if is_6layer else (260.0 if is_4layer else 300.0)
+        if ip_s >= 80.0:
+            inset_i = max(edge_guard_via + 45.0, 95.0 if is_6layer else 135.0)
+            use_stag = bp_stitch is not None and str(bp_stitch.grid_style).lower() == "staggered"
+            dam_int = 7.0 if is_6layer else 9.0
+            row_i = 0
+            yy_i = by1 + inset_i
+            while yy_i <= by2 - inset_i:
+                xx_i = bx1 + inset_i + (0.5 * ip_s if (use_stag and row_i % 2) else 0.0)
+                while xx_i <= bx2 - inset_i:
+                    if not any(math.hypot(xx_i - hp.x, yy_i - hp.y) < 140.0 for hp in hv_pads_int):
+                        for jx_i, jy_i in ((0.0, 0.0), (20.0, 0.0), (-20.0, 0.0), (0.0, 20.0), (0.0, -20.0)):
+                            cand_x, cand_y = round(xx_i + jx_i, 2), round(yy_i + jy_i, 2)
+                            if _via_legal(cand_x, cand_y, fan_vr, "GND", min_smd_dam=dam_int):
+                                _record_fanout_via(
+                                    ViaSpec(net="GND", x=cand_x, y=cand_y, via_d=fan_vd, hole_d=fan_hd),
+                                    fan_vr,
+                                )
+                                interior_stitch_added += 1
+                                stitch_vias_added += 1
+                                break
+                    xx_i += ip_s
+                yy_i += ip_s
+                row_i += 1
+
     pours: list[PourSpec] = []
     p_in = max(20.0, (fab_bp.edge_clearance_mil + 5.0) if fab_bp is not None else 30.0)
     full_poly = inset_board_polygon(pcb.board_outline, p_in, bbox=pcb.board_bbox)
@@ -2959,41 +3000,80 @@ def synthesize_post_route_fanout_and_pours(
                     gy_c += 40.0
 
         is_6layer = len(copper_layers) >= 6 and 17 in copper_layers and 18 in copper_layers
-        pours.append(PourSpec(net="GND", layer_id=1, polygon=full_poly, name="POUR_L1_GND", order=8))
-        pours.append(
-            PourSpec(net="GND", layer_id=2, polygon=full_poly, name="POUR_L6_GND" if is_6layer else "POUR_L4_GND", order=8)
+        eff_outer = (
+            str(outer_layer_gnd_pour).strip().lower()
+            if outer_layer_gnd_pour is not None
+            else (board_plan.outer_layer_gnd_pour if board_plan is not None else "both")
         )
-        if is_6layer:
-            # 6-layer EMC stackup: L1_SIG / L2(15)_SOLID_GND / L3(16)_SIG / L4(17)_PWR / L5(18)_SOLID_GND / L6(2)_SIG
-            pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0))
-            if primary_4l_pwr is not None:
+        eff_l3_gnd = (
+            bool(pour_l3_gnd)
+            if pour_l3_gnd is not None
+            else (board_plan.pour_l3_gnd if board_plan is not None else True)
+        )
+        eff_fine = int(pour_fineness)
+
+        if board_plan is not None and board_plan.pours:
+            for pp in board_plan.pours:
+                ppoly = list(pp.polygon_mil) if len(pp.polygon_mil) >= 3 else full_poly
                 pours.append(
                     PourSpec(
-                        net=primary_4l_pwr,
-                        layer_id=17,
-                        polygon=full_poly,
-                        name=f"POUR_L4_{primary_4l_pwr}",
-                        order=0,
+                        net=pp.net,
+                        layer_id=pp.layer_id,
+                        polygon=ppoly,
+                        name=pp.name,
+                        order=pp.order,
+                        fineness=pp.fineness,
+                        keep_island=pp.keep_island,
                     )
                 )
-            else:
-                pours.append(PourSpec(net="GND", layer_id=17, polygon=full_poly, name="POUR_L4_GND_SHIELD", order=10))
-            pours.append(PourSpec(net="GND", layer_id=18, polygon=full_poly, name="POUR_L5_SOLID_GND", order=0))
-        elif is_4layer:
-            pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0))
-            if primary_4l_pwr is not None:
-                # Full-board solid L3 power plane prevents split islands around keepouts & dense QFN via fields
+        else:
+            if eff_outer in {"both", "top-only"}:
+                pours.append(PourSpec(net="GND", layer_id=1, polygon=full_poly, name="POUR_L1_GND", order=8, fineness=eff_fine))
+            if eff_outer in {"both", "bottom-only"}:
                 pours.append(
                     PourSpec(
-                        net=primary_4l_pwr,
-                        layer_id=16,
+                        net="GND",
+                        layer_id=2,
                         polygon=full_poly,
-                        name=f"POUR_L3_{primary_4l_pwr}",
-                        order=0,
+                        name="POUR_L6_GND" if is_6layer else "POUR_L4_GND",
+                        order=8,
+                        fineness=eff_fine,
                     )
                 )
-            else:
-                pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10))
+            if is_6layer:
+                # 6-layer EMC stackup: L1_SIG / L2(15)_SOLID_GND / L3(16)_SIG(+GND shield) / L4(17)_PWR / L5(18)_SOLID_GND / L6(2)_SIG
+                pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0, fineness=eff_fine))
+                if eff_l3_gnd and 16 in copper_layers:
+                    pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND", order=8, fineness=eff_fine))
+                if primary_4l_pwr is not None:
+                    pours.append(
+                        PourSpec(
+                            net=primary_4l_pwr,
+                            layer_id=17,
+                            polygon=full_poly,
+                            name=f"POUR_L4_{primary_4l_pwr}",
+                            order=0,
+                            fineness=eff_fine,
+                        )
+                    )
+                else:
+                    pours.append(PourSpec(net="GND", layer_id=17, polygon=full_poly, name="POUR_L4_GND_SHIELD", order=10, fineness=eff_fine))
+                pours.append(PourSpec(net="GND", layer_id=18, polygon=full_poly, name="POUR_L5_SOLID_GND", order=0, fineness=eff_fine))
+            elif is_4layer:
+                pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0, fineness=eff_fine))
+                if primary_4l_pwr is not None:
+                    pours.append(
+                        PourSpec(
+                            net=primary_4l_pwr,
+                            layer_id=16,
+                            polygon=full_poly,
+                            name=f"POUR_L3_{primary_4l_pwr}",
+                            order=0,
+                            fineness=eff_fine,
+                        )
+                    )
+                else:
+                    pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10, fineness=eff_fine))
 
     return {
         "fanout_tracks": fanout_tracks,
@@ -3002,7 +3082,8 @@ def synthesize_post_route_fanout_and_pours(
         "stats": {
             "ep_thermal_vias_added": ep_vias_added,
             "dogbone_fanouts_added": dogbones_added,
-            "perimeter_stitch_vias_added": stitch_vias_added,
+            "perimeter_stitch_vias_added": stitch_vias_added - interior_stitch_added,
+            "interior_stitch_vias_added": interior_stitch_added,
             "pour_zones_created": len(pours),
             "plane_pads_total": plane_pads_total,
             "plane_pads_connected": plane_pads_connected,
@@ -4777,17 +4858,48 @@ def run_pcb_route_file(
     return out_payload
 
 
-def run_pcb_pour_file(project_path: Path, *, out_path: Path | None = None) -> dict[str, Any]:
+def run_pcb_pour_file(
+    project_path: Path,
+    *,
+    out_path: Path | None = None,
+    plan_path: Path | None = None,
+    outer_layer_gnd_pour: str | None = None,
+    pour_l3_gnd: bool | None = None,
+    interior_stitch_pitch_mil: float | None = None,
+    include_stitch: bool = True,
+    fineness: int = 3,
+) -> dict[str, Any]:
+    from .board_plan import load_board_plan
     from .provenance import record_build_provenance
 
+    bp = load_board_plan(plan_path) if plan_path is not None else None
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
-    fp_res = synthesize_post_route_fanout_and_pours(pcb)
+    fp_res = synthesize_post_route_fanout_and_pours(
+        pcb,
+        include_perimeter_stitch=include_stitch,
+        include_interior_stitch=include_stitch,
+        interior_stitch_pitch_mil=interior_stitch_pitch_mil,
+        outer_layer_gnd_pour=outer_layer_gnd_pour,
+        pour_l3_gnd=pour_l3_gnd,
+        pour_fineness=fineness,
+        board_plan=bp,
+    )
+    fab_sync = None
+    if bp is not None:
+        fab_sync = {
+            "copper_clearance_mil": bp.fabrication.copper_clearance_mil,
+            "min_track_mil": bp.fabrication.min_track_mil,
+            "min_drill_mil": bp.fabrication.min_drill_mil,
+            "min_annular_ring_mil": bp.fabrication.min_annular_ring_mil,
+            "min_hole_gap_mil": bp.fabrication.min_hole_gap_mil,
+        }
     patch = PcbPatch(
         clear_existing_pours=True,
         tracks=fp_res["fanout_tracks"],
         vias=fp_res["fanout_vias"],
         pours=fp_res["pours"],
+        fab_rules=fab_sync,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
     record_build_provenance(written, stage="pcb-pour")

@@ -190,10 +190,23 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
-    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stitch ring & multi-layer (4L/6L/8L+) POUR zones")
+    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stackup-aware full-field GND stitch & multi-layer (2L-12L+) POUR zones")
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_pr.add_argument("--out", default=None, help="Optional output file path")
+    p_pr.add_argument("--plan", default=None, help="Optional board-plan.json (honors custom pours, stitching, outer_layer_gnd_pour, pour_l3_gnd)")
+    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none"], default=None, help="Outer-layer GND pour policy (default: both or from --plan)")
+    p_pr.add_argument("--no-l3-gnd-pour", action="store_true", help="Disable L3 (Inner2) GND shield pour on 6L+ boards")
+    p_pr.add_argument("--interior-pitch", type=float, default=None, help="Interior GND stitching via grid pitch in mil (default: auto 180 mil 6L+ / 260 mil 4L; 0 disables)")
+    p_pr.add_argument("--fineness", type=int, default=3, help="EasyEDA Pro POUR fineness (default: 3, avoids micro-sliver copper islands)")
+    p_pr.add_argument("--no-stitch", action="store_true", help="Skip perimeter and interior GND stitching vias during pour")
     p_pr.add_argument("--json", action="store_true")
+
+    p_pp = sub.add_parser("pcb-patch", help="Apply an Agent-authored surgical JSON patch directly to a PCB (placements, add/remove tracks/vias/pours/keepouts, board outline)")
+    p_pp.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_pp.add_argument("--patch", required=True, help="Path to surgical PCB patch JSON file")
+    p_pp.add_argument("--out", default=None, help="Optional output path (in-place if omitted)")
+    p_pp.add_argument("--verify-drc", action="store_true", help="Run vendored easyeda-eprj3 offline DRC immediately after patching")
+    p_pp.add_argument("--json", action="store_true")
 
     p_slk = sub.add_parser("pcb-silk", help="Dual-mode Designator silkscreen solver with high-density declutter policies (all / dense-clean / ic-only)")
     p_slk.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
@@ -330,11 +343,18 @@ def main(argv: list[str] | None = None) -> int:
     p_so.add_argument("--rf-width", type=float, default=None, help="Optional target 50-ohm RF width in mil")
     p_so.add_argument("--svg", default=None, help="Optional 4-layer inspection sheet SVG output path")
 
-    p_gs = sub.add_parser("ground-stitch", help="Synthesize collision-free 24.2/12.1 mil GND perimeter & companion return stitch vias")
+    p_gs = sub.add_parser("ground-stitch", help="Synthesize collision-free stackup-aware (14/8 mil 6L+, 24.2/12.1 mil 2-4L) GND perimeter + interior matrix + island-seeking stitching vias")
     p_gs.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
     p_gs.add_argument("--out", default=None, help="Optional output path (in-place if omitted)")
     p_gs.add_argument("--gnd-net", default="GND", help="Ground net name (default GND)")
-    p_gs.add_argument("--pitch", type=float, default=350.0, help="Board perimeter stitch pitch in mil (default 350)")
+    p_gs.add_argument("--pitch", type=float, default=None, help="Board perimeter stitch pitch in mil (default: auto 200 mil 6L+ / 300 mil 2-4L)")
+    p_gs.add_argument("--interior-pitch", type=float, default=None, help="Interior GND stitch grid pitch in mil (default: auto 180 mil 6L+ / 260 mil 4L; 0 disables)")
+    p_gs.add_argument("--grid-style", choices=["ortho", "staggered"], default="ortho", help="Interior stitching matrix pattern (default: ortho)")
+    p_gs.add_argument("--via-od", type=float, default=None, help="Stitching via outer diameter in mil (default: auto 14.0 6L+ / 24.2 2-4L)")
+    p_gs.add_argument("--via-drill", type=float, default=None, help="Stitching via drill diameter in mil (default: auto 8.0 6L+ / 12.1 2-4L)")
+    p_gs.add_argument("--clearance", type=float, default=None, help="Clearance to other copper in mil (default: auto 8.5 6L+ / 14.0 2-4L)")
+    p_gs.add_argument("--edge-inset", type=float, default=None, help="Perimeter fence inset from board outline in mil (default: auto 45 6L+ / 70 2-4L)")
+    p_gs.add_argument("--no-stitch-islands", action="store_true", help="Disable Pass 5 rebuilt-island & open-pocket stitching")
 
     p_ps = sub.add_parser("pin-swap", help="PinMux-safe MCU four-edge zero-crossing pin-swap optimizer + ratsnest SVG + C11 header sync")
     p_ps.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -406,10 +426,11 @@ def main(argv: list[str] | None = None) -> int:
     p_xm.add_argument("--no-route", action="store_true", help="Place & sync keepouts without pre-routing L1 inline tracks")
     p_xm.add_argument("--json", action="store_true")
 
-    p_kg = sub.add_parser("keepout-gen", help="Synthesize 4-layer ST AN2867 / TI SLVA477 / RJ45 / 220VAC keepout regions + segmented 1.6mm milled slots (preserving solid L2_GND!)")
+    p_kg = sub.add_parser("keepout-gen", help="Synthesize multi-layer ST AN2867 / TI SLVA477 / RJ45 / 220VAC + custom board-plan/RF antenna keepout regions & milled slots")
     p_kg.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_kg.add_argument("--out", default=None, help="Optional output path")
     p_kg.add_argument("--pcb-title", default=None)
+    p_kg.add_argument("--plan", default=None, help="Optional board-plan.json containing custom keepouts (e.g. RF antenna all-layer void)")
     p_kg.add_argument("--no-slots", action="store_true", help="Skip physical layer-12 milled air-isolation slots")
     p_kg.add_argument("--json", action="store_true")
 
@@ -695,9 +716,33 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pcb-pour":
         op = Path(args.out) if args.out else None
-        pr_res = run_pcb_pour_file(Path(args.path), out_path=op)
+        pl = Path(args.plan) if args.plan else None
+        pr_res = run_pcb_pour_file(
+            Path(args.path),
+            out_path=op,
+            plan_path=pl,
+            outer_layer_gnd_pour=args.outer_gnd_pour,
+            pour_l3_gnd=(False if args.no_l3_gnd_pour else None),
+            interior_stitch_pitch_mil=args.interior_pitch,
+            include_stitch=(not args.no_stitch),
+            fineness=int(args.fineness),
+        )
         print(json.dumps(pr_res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "pcb-patch":
+        from .pcb_writer import apply_pcb_patch_dict
+
+        op = Path(args.out) if args.out else None
+        p_dict = json.loads(Path(args.patch).read_text(encoding="utf-8-sig"))
+        pp_res = apply_pcb_patch_dict(Path(args.path), p_dict, out_path=op)
+        if args.verify_drc:
+            drc_target = Path(pp_res["written_path"])
+            if drc_target.is_file() and drc_target.parent.name.lower() == "pcb":
+                drc_target = drc_target.parent.parent
+            pp_res["eprj3_gates"] = run_full_eprj3_gates(drc_target)
+        print(json.dumps(pp_res, ensure_ascii=False, indent=2))
+        return 0 if (not args.verify_drc or pp_res.get("eprj3_gates", {}).get("passed", True)) else 1
 
     if args.cmd == "pcb-silk":
         op = Path(args.out) if args.out else None
@@ -934,6 +979,13 @@ def main(argv: list[str] | None = None) -> int:
             out_path=op,
             gnd_net=args.gnd_net,
             perimeter_pitch_mil=args.pitch,
+            interior_pitch_mil=args.interior_pitch,
+            interior_grid_style=args.grid_style,
+            edge_inset_mil=args.edge_inset,
+            via_diam_mil=args.via_od,
+            hole_diam_mil=args.via_drill,
+            clearance_mil=args.clearance,
+            stitch_islands=(not args.no_stitch_islands),
         )
         print(json.dumps(gs_res, ensure_ascii=False, indent=2))
         return 0
@@ -1047,7 +1099,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "keepout-gen":
         op = Path(args.out) if args.out else None
-        kg_res = run_keepout_gen_file(Path(args.path), out_path=op, pcb_title=args.pcb_title, include_slots=(not args.no_slots))
+        pl_kg = Path(args.plan) if args.plan else None
+        kg_res = run_keepout_gen_file(Path(args.path), out_path=op, pcb_title=args.pcb_title, include_slots=(not args.no_slots), plan_path=pl_kg)
         print(json.dumps(kg_res, ensure_ascii=False, indent=2))
         return 0
 

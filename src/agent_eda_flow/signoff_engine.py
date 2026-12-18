@@ -35,8 +35,10 @@ from .eprj3_parser import (
     ParsedPcb,
     PcbTrack,
     active_copper_layers,
+    inset_board_polygon,
     load_project_docs,
     parse_pcb_from_docs,
+    point_in_polygon,
 )
 from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
@@ -1138,6 +1140,42 @@ def run_production_signoff(
             code="VIA_WALL_SLOT",
         )
 
+    # v3.18: Real POURED copper island & GND via stitching density audit
+    island_rep = analyze_poured_islands_and_stitching(pcb)
+    if island_rep["dead_islands_total"] > 0:
+        sample_dead = island_rep["unstitched_island_samples"][:4]
+        sx_d = float(sample_dead[0]["x"]) if sample_dead else 0.0
+        sy_d = float(sample_dead[0]["y"]) if sample_dead else 0.0
+        add(
+            "S8_DEAD_COPPER_ISLANDS",
+            "warning",
+            f"{island_rep['dead_islands_total']} dead / {island_rep['unstitched_islands_total']} zero-via islands",
+            sx_d,
+            sy_d,
+            (
+                f"Rebuilt copper pours contain {island_rep['dead_islands_total']} floating dead islands and "
+                f"{island_rep['unstitched_islands_total']} zero-via pockets across {len(island_rep['by_layer'])} layers "
+                f"(GND via density {island_rep['gnd_vias_per_cm2']:.2f}/cm²)."
+            ),
+            "Run `ground-stitch` (auto stackup via + interior matrix + island-seeking stitching) and re-pour with fineness=3, or disable outer-layer pours on ultra-dense 6L+ boards.",
+            code="DEAD_COPPER_ISLANDS",
+        )
+    elif island_rep["board_area_cm2"] >= 10.0 and len(active_copper_layers(pcb)) >= 4 and len(pcb.pours) >= 2 and island_rep["gnd_vias_per_cm2"] < 2.5:
+        bx1_i, by1_i, bx2_i, by2_i = pcb.board_bbox
+        add(
+            "S8_LOW_GND_STITCH_DENSITY",
+            "warning",
+            f"{island_rep['gnd_vias_total']} GND vias ({island_rep['gnd_vias_per_cm2']:.2f}/cm²)",
+            0.5 * (bx1_i + bx2_i),
+            0.5 * (by1_i + by2_i),
+            (
+                f"Multi-layer board ({island_rep['board_area_cm2']:.1f} cm²) has low GND stitching density "
+                f"({island_rep['gnd_vias_per_cm2']:.2f} GND vias/cm², interior={island_rep['gnd_vias_interior']})."
+            ),
+            "Run `agent-eda ground-stitch` to populate stackup-matched interior GND stitching vias across open board pockets.",
+            code="LOW_GND_STITCH",
+        )
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -1167,7 +1205,13 @@ def run_production_signoff(
             "via_drill_wall_errors": len(via_wall_rep["drill_wall_errors"]),
             "via_wall_slot_warnings": len(via_wall_rep["antipad_slot_warnings"]),
             "hv_min_gap_by_layer_mil": hv_min_gap_by_layer,
+            "gnd_vias_total": island_rep["gnd_vias_total"],
+            "gnd_vias_per_cm2": island_rep["gnd_vias_per_cm2"],
+            "poured_islands_total": island_rep["filled_islands_total"],
+            "dead_copper_islands": island_rep["dead_islands_total"],
+            "unstitched_copper_islands": island_rep["unstitched_islands_total"],
         },
+        "copper_island_metrics": island_rep,
         "via_wall_metrics": via_wall_rep,
         "series_bus_paths": series_bus_paths,
         "silkscreen_metrics": {
@@ -1184,32 +1228,176 @@ def run_production_signoff(
     }
 
 
+def analyze_poured_islands_and_stitching(pcb: ParsedPcb, *, gnd_net: str = "GND") -> dict[str, Any]:
+    """Audit EasyEDA Pro rebuilt `POURED` copper islands and full-board GND stitching via density (`v3.18`)."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    bw_mm = max(0.0, (bx2 - bx1) * 0.0254)
+    bh_mm = max(0.0, (by2 - by1) * 0.0254)
+    area_cm2 = round((bw_mm * bh_mm) / 100.0, 2)
+
+    gnd_u = (gnd_net or "GND").strip().upper()
+    all_vias = [*pcb.vias, *pcb.footprint_vias]
+    gnd_vias = [v for v in all_vias if (v.net or "").strip().upper() == gnd_u]
+    gnd_perim = sum(
+        1 for v in gnd_vias
+        if v.x < bx1 + 150.0 or v.x > bx2 - 150.0 or v.y < by1 + 150.0 or v.y > by2 - 150.0
+    )
+    gnd_interior = len(gnd_vias) - gnd_perim
+    density = round(len(gnd_vias) / area_cm2, 2) if area_cm2 > 0.05 else 0.0
+
+    by_layer: dict[str, dict[str, Any]] = {}
+    unstitched_samples: list[dict[str, Any]] = []
+    dead_total = 0
+    unstitched_total = 0
+    single_via_peninsulas = 0
+    tiny_slivers = 0
+
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+    for isl in getattr(pcb, "poured_islands", ()):
+        net_u = (isl.net or "").strip().upper()
+        lid = int(isl.layer_id)
+        key = f"L{lid}_{isl.pour_name}"
+        rec = by_layer.setdefault(
+            key,
+            {
+                "layer_id": lid,
+                "pour_name": isl.pour_name,
+                "net": isl.net,
+                "filled_islands": 0,
+                "dead_islands": 0,
+                "unstitched_zero_via": 0,
+                "single_via_peninsulas": 0,
+                "multi_via_stitched": 0,
+                "tiny_slivers": 0,
+            },
+        )
+        rec["filled_islands"] += 1
+        ix1, iy1, ix2, iy2 = isl.bbox
+        w_mil, h_mil = isl.width_mil, isl.height_mil
+        if min(w_mil, h_mil) < 20.0 or max(w_mil, h_mil) < 80.0:
+            rec["tiny_slivers"] += 1
+            tiny_slivers += 1
+
+        v_in = 0
+        for v in all_vias:
+            if (v.net or "").strip().upper() != net_u:
+                continue
+            if ix1 - 12.0 <= v.x <= ix2 + 12.0 and iy1 - 12.0 <= v.y <= iy2 + 12.0:
+                if len(isl.polygon) < 3 or point_in_polygon(v.x, v.y, isl.polygon, eps=12.0):
+                    v_in += 1
+
+        p_in = 0
+        for p in all_pads:
+            if (p.net or "").strip().upper() != net_u:
+                continue
+            if p.layer_id not in {lid, 12}:
+                continue
+            if ix1 - 12.0 <= p.x <= ix2 + 12.0 and iy1 - 12.0 <= p.y <= iy2 + 12.0:
+                p_in += 1
+
+        t_in = 0
+        for tr in pcb.tracks:
+            if tr.layer_id != lid or (tr.net or "").strip().upper() != net_u:
+                continue
+            if (ix1 - 12.0 <= tr.x1 <= ix2 + 12.0 and iy1 - 12.0 <= tr.y1 <= iy2 + 12.0) or (
+                ix1 - 12.0 <= tr.x2 <= ix2 + 12.0 and iy1 - 12.0 <= tr.y2 <= iy2 + 12.0
+            ):
+                t_in += 1
+
+        if v_in == 0:
+            rec["unstitched_zero_via"] += 1
+            unstitched_total += 1
+            is_dead = (p_in == 0 and t_in == 0)
+            if is_dead:
+                rec["dead_islands"] += 1
+                dead_total += 1
+            if len(unstitched_samples) < 25 and max(w_mil, h_mil) >= 25.0:
+                unstitched_samples.append(
+                    {
+                        "layer_id": lid,
+                        "net": isl.net,
+                        "pour_name": isl.pour_name,
+                        "x": round(0.5 * (ix1 + ix2), 1),
+                        "y": round(0.5 * (iy1 + iy2), 1),
+                        "w_mil": w_mil,
+                        "h_mil": h_mil,
+                        "area_sq_mil": isl.area_sq_mil,
+                        "dead": is_dead,
+                    }
+                )
+        elif v_in == 1 and max(w_mil, h_mil) >= 220.0:
+            rec["single_via_peninsulas"] += 1
+            single_via_peninsulas += 1
+        else:
+            rec["multi_via_stitched"] += 1
+
+    unstitched_samples.sort(key=lambda item: (-int(item["dead"]), -float(item["area_sq_mil"])))
+    return {
+        "board_area_cm2": area_cm2,
+        "gnd_net": gnd_net,
+        "gnd_vias_total": len(gnd_vias),
+        "gnd_vias_perimeter": gnd_perim,
+        "gnd_vias_interior": gnd_interior,
+        "gnd_vias_per_cm2": density,
+        "poured_records": pcb.poured_count,
+        "filled_islands_total": len(getattr(pcb, "poured_islands", ())),
+        "dead_islands_total": dead_total,
+        "unstitched_islands_total": unstitched_total,
+        "single_via_peninsulas_total": single_via_peninsulas,
+        "tiny_slivers_total": tiny_slivers,
+        "by_layer": by_layer,
+        "unstitched_island_samples": unstitched_samples[:12],
+    }
+
+
 def plan_ground_stitch_vias(
     pcb: ParsedPcb,
     *,
     gnd_net: str = "GND",
-    perimeter_pitch_mil: float = 350.0,
-    interior_pitch_mil: float = 0.0,
+    perimeter_pitch_mil: float | None = None,
+    interior_pitch_mil: float | None = None,
     interior_grid_style: str = "ortho",
-    corner_keepout_mil: float = 150.0,
-    edge_inset_mil: float = 75.0,
-    via_diam_mil: float = 24.2,
-    hole_diam_mil: float = 12.1,
-    clearance_mil: float = 18.0,
+    corner_keepout_mil: float = 0.0,
+    edge_inset_mil: float | None = None,
+    via_diam_mil: float | None = None,
+    hole_diam_mil: float | None = None,
+    clearance_mil: float | None = None,
     hv_clearance_mil: float = 120.0,
     protect_inner_power_necks: bool = True,
+    stitch_islands: bool = True,
 ) -> dict[str, Any]:
-    """Deterministically plan collision-free GND perimeter stitch + companion high-speed return + pour anchor vias.
+    """Deterministically plan collision-free stackup-aware GND perimeter + full-field interior + island-seeking stitching vias.
 
-    `v3.9` upgrades:
-      - `interior_grid_style="ortho"` (default ruler-straight zero-jitter grid) or `"staggered"`;
-      - `protect_inner_power_necks=True` skips stitching candidates that would pinch narrow inner power pour
-        corridors (`L16` non-GND zones) into disconnected islands.
+    `v3.18` upgrades:
+      - Auto-selects JLCPCB free via geometry per stackup (`14.0/8.0 mil`, `8.5 mil` clr on 6L+; `24.2/12.1 mil`, `14.0 mil` clr on 2-4L) while honoring any explicit override;
+      - Enables stackup-matched interior GND stitching grid by default (`180 mil` on 6L+, `260 mil` on 4L, `300 mil` on 2L when board >= 800 mil; pass `0.0` to disable);
+      - Walks real rounded/polygon `board_outline` for perimeter fence & enforces exact polygon containment;
+      - Respects keepouts across ALL copper layers (`1, 2, 12, 15..46`) and protects isolated non-main-GND pours (`AGND`/`PGND`);
+      - Pass 5 (`stitch_islands=True`) directly targets every 0-via / large 1-via rebuilt `POURED` island + open interior pockets!
     """
     bx1, by1, bx2, by2 = pcb.board_bbox
-    vr = via_diam_mil / 2.0
+    bw_mil, bh_mil = max(0.0, bx2 - bx1), max(0.0, by2 - by1)
+    cu_layers = active_copper_layers(pcb)
+    is_6plus = len(cu_layers) >= 6 or 17 in cu_layers or 18 in cu_layers
+    is_4plus = len(cu_layers) >= 4 or 15 in cu_layers
+
+    vd = float(via_diam_mil) if via_diam_mil is not None else (14.0 if is_6plus else 24.2)
+    hd = float(hole_diam_mil) if hole_diam_mil is not None else (8.0 if is_6plus else 12.1)
+    clr = float(clearance_mil) if clearance_mil is not None else (8.5 if is_6plus else 14.0)
+    perim_pitch = float(perimeter_pitch_mil) if perimeter_pitch_mil is not None else (200.0 if is_6plus else 300.0)
+    edge_in = float(edge_inset_mil) if edge_inset_mil is not None else (45.0 if is_6plus else 70.0)
+    if interior_pitch_mil is None:
+        if min(bw_mil, bh_mil) >= 800.0:
+            ip_val = 180.0 if is_6plus else (260.0 if is_4plus else 300.0)
+        else:
+            ip_val = 0.0
+    else:
+        ip_val = float(interior_pitch_mil)
+
+    vr = vd / 2.0
     hv_nets = detect_hv_nets(pcb)
-    gnd_upper = {gnd_net.upper(), "GND", "AGND", "PGND", "DGND", "VSS"}
+    gnd_u = (gnd_net or "GND").strip().upper()
+    gnd_upper = {gnd_u, "GND", "AGND", "PGND", "DGND", "VSS"}
 
     # Non-GND inner-layer power pours whose narrow necks must not be severed by GND anti-pads
     inner_pwr_pours = [
@@ -1217,15 +1405,29 @@ def plan_ground_stitch_vias(
         for pr in pcb.pours
         if 15 <= pr.layer_id <= 46 and (pr.net or "").strip().upper() not in gnd_upper
     ]
+    # Isolated alternate-ground pours (e.g. AGND island) that must not be punctured by main GND stitch vias
+    alt_gnd_pours = [
+        pr
+        for pr in pcb.pours
+        if (pr.net or "").strip().upper() in (gnd_upper - {gnd_u})
+    ]
     skipped_inner_power_neck = 0
+
+    safe_outline = (
+        inset_board_polygon(pcb.board_outline, max(28.0, vr + 16.0), bbox=pcb.board_bbox)
+        if len(pcb.board_outline) >= 3
+        else []
+    )
+    perim_outline = (
+        inset_board_polygon(pcb.board_outline, edge_in, bbox=pcb.board_bbox)
+        if len(pcb.board_outline) >= 3
+        else []
+    )
 
     # Gather obstacles
     all_pads = [p for c in pcb.components.values() for p in c.pads]
     hv_pads = [p for p in all_pads if p.net in hv_nets]
     hv_tracks = [t for t in pcb.tracks if t.net in hv_nets]
-    # Cluster HV pads into spatially contiguous islands, then flush any island edge within <= 260 mil
-    # of the board outline all the way to bx1/bx2/by1/by2 so GND stitching vias never sneak into narrow
-    # dead-end edge strips behind 220VAC relays/terminals (without merging separate HV islands across the board!).
     hv_edge_keepouts: list[tuple[float, float, float, float]] = []
     hv_edge_flush_mil = 260.0
     if hv_pads:
@@ -1260,34 +1462,48 @@ def plan_ground_stitch_vias(
             if by2 - hvy2 <= hv_edge_flush_mil:
                 hvy2 = by2
             hv_edge_keepouts.append((hvx1, hvy1, hvx2, hvy2))
+
+    # Build fast spatial lookup for pads, tracks, vias
     existing_vias = [
-        (v.x, v.y, max(v.via_d / 2.0, v.hole_d / 2.0)) for v in (*pcb.vias, *pcb.footprint_vias)
+        (v.x, v.y, max(v.via_d / 2.0, v.hole_d / 2.0), (v.net or "").strip().upper())
+        for v in (*pcb.vias, *pcb.footprint_vias)
+    ]
+    non_gnd_tracks = [t for t in pcb.tracks if (t.net or "").strip().upper() != gnd_u or t.net in hv_nets]
+    # Pre-filter active copper keepout regions across ALL copper layers (1, 2, 12, 15..46)
+    keepout_regions = [
+        reg
+        for reg in pcb.regions
+        if ({pt.upper() for pt in reg.prohibit_types} & {"VIA", "ALL", "TRACK", "POUR", "COPPER", "PLANE"})
+        and (reg.layer_id in {1, 2, 12} or 15 <= reg.layer_id <= 46)
     ]
     planned: list[ViaSpec] = []
 
     def _pinches_inner_power_neck(x: float, y: float) -> bool:
         if not protect_inner_power_necks or not inner_pwr_pours:
             return False
-        antipad_r = vr + 12.0
+        antipad_r = vr + (8.0 if is_6plus else 12.0)
         for pr in inner_pwr_pours:
             px1, py1, px2, py2 = pr.bbox
             if not (px1 - antipad_r <= x <= px2 + antipad_r and py1 - antipad_r <= y <= py2 + antipad_r):
                 continue
             pw, ph = px2 - px1, py2 - py1
-            # A narrow inner power pour strip (< 85 mil in either axis) would be severed by a 48 mil anti-pad
-            if min(pw, ph) < 85.0:
+            if min(pw, ph) < (55.0 if is_6plus else 85.0):
                 return True
-            # Near the edge of a non-GND inner power pour, leave >= 20 mil copper margin to avoid pinching corners
             near_edge_x = min(abs(x - px1), abs(px2 - x))
             near_edge_y = min(abs(y - py1), abs(py2 - y))
-            if (near_edge_x < antipad_r + 14.0 and near_edge_y < antipad_r + 14.0):
+            if near_edge_x < antipad_r + 12.0 and near_edge_y < antipad_r + 12.0:
                 return True
         return False
 
-    def _is_clear(x: float, y: float) -> bool:
+    def _is_clear(x: float, y: float, *, min_same_net_sep: float | None = None) -> bool:
         nonlocal skipped_inner_power_neck
-        if x < bx1 + 45.0 or x > bx2 - 45.0 or y < by1 + 45.0 or y > by2 - 45.0:
-            return False
+        if safe_outline:
+            if not point_in_polygon(x, y, safe_outline, eps=-0.5):
+                return False
+        else:
+            eb = max(28.0, vr + 18.0)
+            if x < bx1 + eb or x > bx2 - eb or y < by1 + eb or y > by2 - eb:
+                return False
         if corner_keepout_mil > 0.0:
             if (x - bx1) + (y - by1) < corner_keepout_mil:
                 return False
@@ -1297,22 +1513,33 @@ def plan_ground_stitch_vias(
                 return False
             if (bx2 - x) + (by2 - y) < corner_keepout_mil:
                 return False
+        hole_pad = vr + (12.0 if is_6plus else 18.0)
         for cx1, cy1, cx2, cy2 in (*pcb.cutouts, *pcb.footprint_holes):
-            if (cx1 - vr - 20.0) <= x <= (cx2 + vr + 20.0) and (cy1 - vr - 20.0) <= y <= (cy2 + vr + 20.0):
+            if (cx1 - hole_pad) <= x <= (cx2 + hole_pad) and (cy1 - hole_pad) <= y <= (cy2 + hole_pad):
                 return False
-        for reg in pcb.regions:
-            ptypes_u = {pt.upper() for pt in reg.prohibit_types}
-            if ptypes_u & {"VIA", "ALL", "TRACK", "POUR", "COPPER", "PLANE"}:
-                if reg.layer_id in {1, 2, 12, 15}:
-                    rx1, ry1, rx2, ry2 = reg.bbox
-                    if (rx1 - vr - 12.0) <= x <= (rx2 + vr + 12.0) and (ry1 - vr - 12.0) <= y <= (ry2 + vr + 12.0):
-                        return False
+        fp_ol_req = vr + 13.0
+        for ox1, oy1, ox2, oy2 in getattr(pcb, "footprint_outline_lines", ()):
+            if _seg_point_dist(ox1, oy1, ox2, oy2, x, y) < fp_ol_req:
+                return False
+        for reg in keepout_regions:
+            rx1, ry1, rx2, ry2 = reg.bbox
+            kpad = vr + (8.0 if is_6plus else 12.0)
+            if (rx1 - kpad) <= x <= (rx2 + kpad) and (ry1 - kpad) <= y <= (ry2 + kpad):
+                if len(reg.polygon) < 3 or point_in_polygon(x, y, reg.polygon, eps=kpad):
+                    return False
+        for apr in alt_gnd_pours:
+            ax1, ay1, ax2, ay2 = apr.bbox
+            if (ax1 - vr - 6.0) <= x <= (ax2 + vr + 6.0) and (ay1 - vr - 6.0) <= y <= (ay2 + vr + 6.0):
+                if len(apr.polygon) < 3 or point_in_polygon(x, y, apr.polygon, eps=vr + 6.0):
+                    return False
         if _pinches_inner_power_neck(x, y):
             skipped_inner_power_neck += 1
             return False
         for p in all_pads:
             pb = (p.x - p.width / 2.0, p.y - p.height / 2.0, p.x + p.width / 2.0, p.y + p.height / 2.0)
-            req = (hv_clearance_mil + vr) if p.net in hv_nets else (vr + clearance_mil)
+            req = (hv_clearance_mil + vr) if p.net in hv_nets else (vr + clr)
+            if x < pb[0] - req or x > pb[2] + req or y < pb[1] - req or y > pb[3] + req:
+                continue
             near_x = min(max(x, pb[0]), pb[2])
             near_y = min(max(y, pb[1]), pb[3])
             if math.hypot(x - near_x, y - near_y) < req:
@@ -1323,44 +1550,49 @@ def plan_ground_stitch_vias(
         for p in hv_pads:
             if math.hypot(x - p.x, y - p.y) < hv_clearance_mil:
                 return False
-        for t in pcb.tracks:
-            req = hv_clearance_mil if t.net in hv_nets else (vr + t.width / 2.0 + clearance_mil)
-            if t.net == gnd_net and t.net not in hv_nets:
+        for t in non_gnd_tracks:
+            req = hv_clearance_mil if t.net in hv_nets else (vr + t.width / 2.0 + clr)
+            if x < min(t.x1, t.x2) - req or x > max(t.x1, t.x2) + req or y < min(t.y1, t.y2) - req or y > max(t.y1, t.y2) + req:
                 continue
             if _seg_point_dist(t.x1, t.y1, t.x2, t.y2, x, y) < req:
                 return False
         for ht in hv_tracks:
             if _seg_point_dist(ht.x1, ht.y1, ht.x2, ht.y2, x, y) < hv_clearance_mil:
                 return False
-        for vx, vy, vrad in existing_vias:
-            if math.hypot(x - vx, y - vy) < (vr + vrad + clearance_mil):
+        for vx, vy, vrad, vnet in existing_vias:
+            req_v = (min_same_net_sep if (min_same_net_sep is not None and vnet == gnd_u) else (vr + vrad + clr))
+            if abs(x - vx) < req_v and abs(y - vy) < req_v and math.hypot(x - vx, y - vy) < req_v:
                 return False
         for pv in planned:
-            if math.hypot(x - pv.x, y - pv.y) < (via_diam_mil + clearance_mil):
+            req_p = min_same_net_sep if min_same_net_sep is not None else (vd + clr)
+            if abs(x - pv.x) < req_p and abs(y - pv.y) < req_p and math.hypot(x - pv.x, y - pv.y) < req_p:
                 return False
         return True
 
-    def _try_add(x: float, y: float) -> bool:
-        sx, sy = round(x / 5.0) * 5.0, round(y / 5.0) * 5.0
-        if _is_clear(sx, sy):
-            planned.append(ViaSpec(net=gnd_net, x=sx, y=sy, via_d=via_diam_mil, hole_d=hole_diam_mil))
+    def _try_add(x: float, y: float, *, snap_mil: float = 5.0, min_same_net_sep: float | None = None) -> bool:
+        sx = round(x / snap_mil) * snap_mil if snap_mil > 0 else round(x, 2)
+        sy = round(y / snap_mil) * snap_mil if snap_mil > 0 else round(y, 2)
+        if _is_clear(sx, sy, min_same_net_sep=min_same_net_sep):
+            planned.append(ViaSpec(net=gnd_net, x=round(sx, 2), y=round(sy, 2), via_d=vd, hole_d=hd))
             return True
         return False
 
     # 1. Companion return vias next to high-speed signal vias
     companion_added = 0
-    gnd_via_pts = [(v.x, v.y) for v in pcb.vias if v.net == gnd_net]
+    gnd_via_pts = [(v.x, v.y) for v in (*pcb.vias, *pcb.footprint_vias) if (v.net or "").strip().upper() == gnd_u]
+    hs_rad_cands = (32.0, 44.0, 58.0, 76.0, 96.0) if is_6plus else (55.0, 75.0, 95.0, 115.0)
+    hs_max_dist = 100.0 if is_6plus else 140.0
     for v in pcb.vias:
-        if v.net and HIGH_SPEED_NET_RE.search(v.net) and v.net != gnd_net:
+        if v.net and HIGH_SPEED_NET_RE.search(v.net) and (v.net or "").strip().upper() != gnd_u:
             min_d = min((math.hypot(v.x - gx, v.y - gy) for gx, gy in gnd_via_pts), default=9999.0)
-            if min_d > 140.0:
+            if min_d > hs_max_dist:
                 placed = False
-                for rad in (55.0, 75.0, 95.0, 115.0):
+                for rad in hs_rad_cands:
                     for deg in (0, 45, 90, 135, 180, 225, 270, 315):
                         cx = v.x + rad * math.cos(math.radians(deg))
                         cy = v.y + rad * math.sin(math.radians(deg))
-                        if _try_add(cx, cy):
-                            gnd_via_pts.append((cx, cy))
+                        if _try_add(cx, cy, snap_mil=2.0 if is_6plus else 5.0):
+                            gnd_via_pts.append((planned[-1].x, planned[-1].y))
                             companion_added += 1
                             placed = True
                             break
@@ -1370,14 +1602,11 @@ def plan_ground_stitch_vias(
     # 2. Ensure every GND pour zone has at least 2 interlayer anchor vias
     pour_anchors_added = 0
     for pr in pcb.pours:
-        if pr.net != gnd_net:
+        if (pr.net or "").strip().upper() != gnd_u:
             continue
         existing_in_pour = sum(
-            1 for v in pcb.vias
-            if v.net == gnd_net and _point_in_bbox(v.x, v.y, pr.bbox, pad=5.0)
-        ) + sum(
-            1 for v in planned
-            if _point_in_bbox(v.x, v.y, pr.bbox, pad=5.0)
+            1 for gx, gy in gnd_via_pts
+            if _point_in_bbox(gx, gy, pr.bbox, pad=5.0)
         )
         if existing_in_pour >= 2:
             continue
@@ -1387,50 +1616,133 @@ def plan_ground_stitch_vias(
             if existing_in_pour >= 2:
                 break
             if _try_add(cx + ox, cy + oy):
+                gnd_via_pts.append((planned[-1].x, planned[-1].y))
                 existing_in_pour += 1
                 pour_anchors_added += 1
 
-    # 3. Board perimeter Faraday fence stitch vias
+    # 3. Board perimeter Faraday fence stitch vias (walks real rounded/custom polygon outline!)
     perimeter_added = 0
-    x_lo, x_hi = bx1 + edge_inset_mil, bx2 - edge_inset_mil
-    y_lo, y_hi = by1 + edge_inset_mil, by2 - edge_inset_mil
-    if x_hi > x_lo + 100.0 and y_hi > y_lo + 100.0:
-        n_x = max(2, int((x_hi - x_lo) / perimeter_pitch_mil))
-        n_y = max(2, int((y_hi - y_lo) / perimeter_pitch_mil))
+    if len(perim_outline) >= 3:
         ring_pts: list[tuple[float, float]] = []
-        for i in range(n_x + 1):
-            px = x_lo + (x_hi - x_lo) * i / n_x
-            ring_pts.append((px, y_lo))
-            ring_pts.append((px, y_hi))
-        for j in range(1, n_y):
-            py = y_lo + (y_hi - y_lo) * j / n_y
-            ring_pts.append((x_lo, py))
-            ring_pts.append((x_hi, py))
+        for idx_e in range(len(perim_outline)):
+            ax_s, ay_s = perim_outline[idx_e]
+            bx_s, by_s = perim_outline[(idx_e + 1) % len(perim_outline)]
+            elen = math.hypot(bx_s - ax_s, by_s - ay_s)
+            if elen < 15.0:
+                continue
+            n_st = max(1, int(elen // perim_pitch))
+            for k_s in range(n_st):
+                frac_s = k_s / float(n_st)
+                ring_pts.append((ax_s + (bx_s - ax_s) * frac_s, ay_s + (by_s - ay_s) * frac_s))
         for rx, ry in ring_pts:
-            if _try_add(rx, ry):
+            if _try_add(rx, ry, snap_mil=2.0 if is_6plus else 5.0):
+                gnd_via_pts.append((planned[-1].x, planned[-1].y))
                 perimeter_added += 1
+    else:
+        x_lo, x_hi = bx1 + edge_in, bx2 - edge_in
+        y_lo, y_hi = by1 + edge_in, by2 - edge_in
+        if x_hi > x_lo + 100.0 and y_hi > y_lo + 100.0:
+            n_x = max(2, int((x_hi - x_lo) / perim_pitch))
+            n_y = max(2, int((y_hi - y_lo) / perim_pitch))
+            ring_pts = []
+            for i in range(n_x + 1):
+                px = x_lo + (x_hi - x_lo) * i / n_x
+                ring_pts.append((px, y_lo))
+                ring_pts.append((px, y_hi))
+            for j in range(1, n_y):
+                py = y_lo + (y_hi - y_lo) * j / n_y
+                ring_pts.append((x_lo, py))
+                ring_pts.append((x_hi, py))
+            for rx, ry in ring_pts:
+                if _try_add(rx, ry):
+                    gnd_via_pts.append((planned[-1].x, planned[-1].y))
+                    perimeter_added += 1
 
-    # 4. Optional interior GND stitching via matrix (zero-jitter ruler-straight ortho OR staggered)
+    # 4. Full-field interior GND stitching via matrix (zero-jitter ruler-straight ortho OR staggered)
     interior_added = 0
-    if interior_pitch_mil >= 100.0:
-        ip = float(interior_pitch_mil)
+    if ip_val >= 80.0:
         use_stagger = str(interior_grid_style or "ortho").strip().lower() == "staggered"
-        ix_lo, ix_hi = bx1 + max(edge_inset_mil + 60.0, 140.0), bx2 - max(edge_inset_mil + 60.0, 140.0)
-        iy_lo, iy_hi = by1 + max(edge_inset_mil + 60.0, 140.0), by2 - max(edge_inset_mil + 60.0, 140.0)
+        inset_int = max(edge_in + 45.0, 95.0 if is_6plus else 135.0)
+        ix_lo, ix_hi = bx1 + inset_int, bx2 - inset_int
+        iy_lo, iy_hi = by1 + inset_int, by2 - inset_int
         row = 0
         yy = iy_lo
         while yy <= iy_hi:
-            xx = ix_lo + (0.5 * ip if (use_stagger and row % 2) else 0.0)
+            xx = ix_lo + (0.5 * ip_val if (use_stagger and row % 2) else 0.0)
             while xx <= ix_hi:
                 if _try_add(xx, yy):
+                    gnd_via_pts.append((planned[-1].x, planned[-1].y))
                     interior_added += 1
-                xx += ip
-            yy += ip
+                xx += ip_val
+            yy += ip_val
             row += 1
+
+    # 5. Island-seeking & open-pocket stitcher (`v3.18`):
+    #    (5a) Directly probe every 0-via or large 1-via rebuilt POURED GND island;
+    #    (5b) Sweep open interior pockets whose nearest GND via is still > 0.85 * ip_val away.
+    island_vias_added = 0
+    if stitch_islands:
+        min_island_sep = max(vd + clr, 36.0 if is_6plus else 55.0)
+        for isl in getattr(pcb, "poured_islands", ()):
+            if (isl.net or "").strip().upper() != gnd_u:
+                continue
+            if isl.width_mil < 22.0 or isl.height_mil < 22.0:
+                continue
+            ix1, iy1, ix2, iy2 = isl.bbox
+            v_in = sum(
+                1 for gx, gy in gnd_via_pts
+                if ix1 - 10.0 <= gx <= ix2 + 10.0 and iy1 - 10.0 <= gy <= iy2 + 10.0
+                and (len(isl.polygon) < 3 or point_in_polygon(gx, gy, isl.polygon, eps=10.0))
+            )
+            target_v = 2 if max(isl.width_mil, isl.height_mil) >= 240.0 else 1
+            if v_in >= target_v:
+                continue
+            cx_i, cy_i = 0.5 * (ix1 + ix2), 0.5 * (iy1 + iy2)
+            step_i = max(14.0 if is_6plus else 24.0, min(isl.width_mil, isl.height_mil) * 0.25)
+            probe_pts: list[tuple[float, float]] = [(cx_i, cy_i)]
+            # Sample interior grid points inside the island polygon sorted by distance from centroid
+            nx_i = min(7, max(1, int(isl.width_mil // step_i)))
+            ny_i = min(7, max(1, int(isl.height_mil // step_i)))
+            for kx in range(nx_i):
+                for ky in range(ny_i):
+                    px_i = ix1 + (kx + 0.5) * (isl.width_mil / nx_i)
+                    py_i = iy1 + (ky + 0.5) * (isl.height_mil / ny_i)
+                    probe_pts.append((px_i, py_i))
+            for px_i, py_i in probe_pts:
+                if v_in >= target_v:
+                    break
+                if len(isl.polygon) >= 3 and not point_in_polygon(px_i, py_i, isl.polygon, eps=2.0):
+                    continue
+                if _try_add(px_i, py_i, snap_mil=1.0, min_same_net_sep=min_island_sep):
+                    gnd_via_pts.append((planned[-1].x, planned[-1].y))
+                    island_vias_added += 1
+                    v_in += 1
+
+        # (5b) Open-pocket sub-grid sweep when interior grid is active: rescues trapped pockets between grid lines
+        if ip_val >= 80.0:
+            sub_step = max(65.0 if is_6plus else 95.0, ip_val * 0.45)
+            gap_thresh = ip_val * 0.85
+            inset_sub = max(edge_in + 40.0, 85.0 if is_6plus else 120.0)
+            yy = by1 + inset_sub
+            while yy <= by2 - inset_sub:
+                xx = bx1 + inset_sub
+                while xx <= bx2 - inset_sub:
+                    near_d = min((math.hypot(xx - gx, yy - gy) for gx, gy in gnd_via_pts), default=9999.0)
+                    if near_d >= gap_thresh:
+                        # Try center and 4 small jitter offsets to fit cleanly between traces/pads
+                        for jx, jy in ((0.0, 0.0), (20.0, 0.0), (-20.0, 0.0), (0.0, 20.0), (0.0, -20.0)):
+                            if _try_add(xx + jx, yy + jy, snap_mil=2.0 if is_6plus else 5.0):
+                                gnd_via_pts.append((planned[-1].x, planned[-1].y))
+                                island_vias_added += 1
+                                break
+                    xx += sub_step
+                yy += sub_step
 
     return {
         "gnd_net": gnd_net,
-        "via_spec_mil": [via_diam_mil, hole_diam_mil],
+        "via_spec_mil": [vd, hd],
+        "clearance_mil": clr,
+        "interior_pitch_mil": ip_val,
         "interior_grid_style": "staggered" if str(interior_grid_style or "ortho").strip().lower() == "staggered" else "ortho",
         "vias": planned,
         "stats": {
@@ -1439,6 +1751,7 @@ def plan_ground_stitch_vias(
             "pour_anchor_vias": pour_anchors_added,
             "perimeter_fence_vias": perimeter_added,
             "interior_grid_vias": interior_added,
+            "island_pocket_vias": island_vias_added,
             "skipped_inner_power_neck": skipped_inner_power_neck,
         },
     }
@@ -1629,14 +1942,20 @@ def run_ground_stitch_file(
     out_path: Path | None = None,
     pcb_title: str | None = None,
     gnd_net: str = "GND",
-    perimeter_pitch_mil: float = 350.0,
-    interior_pitch_mil: float = 0.0,
+    perimeter_pitch_mil: float | None = None,
+    interior_pitch_mil: float | None = None,
     interior_grid_style: str = "ortho",
-    corner_keepout_mil: float = 150.0,
+    corner_keepout_mil: float = 0.0,
+    edge_inset_mil: float | None = None,
+    via_diam_mil: float | None = None,
+    hole_diam_mil: float | None = None,
+    clearance_mil: float | None = None,
+    stitch_islands: bool = True,
 ) -> dict[str, Any]:
-    """Synthesize and write collision-free 24.2/12.1 mil GND stitching vias into `.eprj3` / `.epro2` / `.epcb2`."""
+    """Synthesize and write collision-free stackup-aware GND stitching vias into `.eprj3` / `.epro2` / `.epcb2`."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
+    before_islands = analyze_poured_islands_and_stitching(pcb, gnd_net=gnd_net)
     plan = plan_ground_stitch_vias(
         pcb,
         gnd_net=gnd_net,
@@ -1644,6 +1963,11 @@ def run_ground_stitch_file(
         interior_pitch_mil=interior_pitch_mil,
         interior_grid_style=interior_grid_style,
         corner_keepout_mil=corner_keepout_mil,
+        edge_inset_mil=edge_inset_mil,
+        via_diam_mil=via_diam_mil,
+        hole_diam_mil=hole_diam_mil,
+        clearance_mil=clearance_mil,
+        stitch_islands=stitch_islands,
     )
     written = write_pcb_patch(
         project_path,
@@ -1659,6 +1983,14 @@ def run_ground_stitch_file(
         "pcb_title": pcb.title,
         "gnd_net": plan["gnd_net"],
         "via_spec_mil": plan["via_spec_mil"],
+        "clearance_mil": plan["clearance_mil"],
+        "interior_pitch_mil": plan["interior_pitch_mil"],
         "stats": plan["stats"],
+        "before_stitching": {
+            "gnd_vias_total": before_islands["gnd_vias_total"],
+            "gnd_vias_per_cm2": before_islands["gnd_vias_per_cm2"],
+            "dead_islands_total": before_islands["dead_islands_total"],
+            "unstitched_islands_total": before_islands["unstitched_islands_total"],
+        },
         "written_path": str(written),
     }

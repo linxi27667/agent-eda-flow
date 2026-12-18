@@ -226,12 +226,18 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_pour_and_fanout",
-        "description": "Synthesize post-route Dog-Bone vias (24/12 mil on 2-4L, 14/8 mil free vias on 6L+), EP thermal vias, Faraday stitch ring, and multi-layer positive POUR zones (follows rounded/custom polygon outlines).",
+        "description": "Synthesize post-route Dog-Bone vias (24/12 mil on 2-4L, 14/8 mil free vias on 6L+), EP thermal vias, stackup-aware full-field GND stitching vias, and multi-layer positive POUR zones (fineness=3 island-free default, honors board-plan.json pours/outer_layer_gnd_pour/pour_l3_gnd).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
+                "plan_path": {"type": "string", "description": "Optional board-plan.json with custom pours/stitching/outer_layer_gnd_pour"},
+                "outer_layer_gnd_pour": {"type": "string", "enum": ["both", "top-only", "bottom-only", "none"]},
+                "pour_l3_gnd": {"type": "boolean", "description": "Pour GND shield on L3 (Inner2) for 6L+ boards (default true)"},
+                "interior_stitch_pitch_mil": {"type": "number", "description": "Interior GND stitching grid pitch in mil (default auto 180 6L+ / 260 4L; 0 disables)"},
+                "include_stitch": {"type": "boolean"},
+                "fineness": {"type": "integer", "description": "EasyEDA Pro POUR fineness (default 3, avoids copper slivers)"},
             },
             "required": ["project_path"],
         },
@@ -480,7 +486,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_ground_stitch",
-        "description": "Synthesize collision-free JLCPCB free-spec (24.2/12.1 mil) GND perimeter fence, pour anchor & high-speed companion return stitching vias.",
+        "description": "Synthesize collision-free stackup-aware (14/8 mil 6L+, 24.2/12.1 mil 2-4L) GND perimeter fence, full-field interior stitching matrix, high-speed companion return vias, and rebuilt-island/open-pocket stitching vias to eliminate floating copper islands.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -488,7 +494,13 @@ TOOLS: list[dict[str, Any]] = [
                 "out_path": {"type": "string"},
                 "gnd_net": {"type": "string"},
                 "perimeter_pitch_mil": {"type": "number"},
-                "interior_pitch_mil": {"type": "number", "description": "Optional staggered interior GND stitching via matrix pitch in mil (e.g. 200-240 mil) to anchor outer copper pours and eliminate floating islands"},
+                "interior_pitch_mil": {"type": "number", "description": "Interior GND stitching matrix pitch in mil (default auto 180 6L+ / 260 4L; 0 disables)"},
+                "interior_grid_style": {"type": "string", "enum": ["ortho", "staggered"]},
+                "via_diam_mil": {"type": "number", "description": "Override via outer diameter in mil (auto 14.0 6L+ / 24.2 2-4L)"},
+                "hole_diam_mil": {"type": "number", "description": "Override via drill diameter in mil (auto 8.0 6L+ / 12.1 2-4L)"},
+                "clearance_mil": {"type": "number", "description": "Override copper clearance in mil (auto 8.5 6L+ / 14.0 2-4L)"},
+                "edge_inset_mil": {"type": "number"},
+                "stitch_islands": {"type": "boolean", "description": "Enable Pass 5 rebuilt-island & open-pocket stitching (default true)"},
             },
             "required": ["project_path"],
         },
@@ -617,13 +629,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_keepout_gen",
-        "description": "Synthesize 4-layer ST AN2867 crystal keepouts, TI SLVA477 pad-inset inductor belly keepouts, IEEE 802.3 RJ45 secondary keepouts, and IEC 60664-1 220VAC barriers + segmented 1.6mm physical milled slots while strictly preserving solid L2_GND.",
+        "description": "Synthesize multi-layer ST AN2867 crystal keepouts, TI SLVA477 inductor belly keepouts, RJ45/220VAC barriers + milled slots, plus optional custom/RF-antenna all-layer keepouts from board-plan.json or custom_keepouts.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "include_slots": {"type": "boolean"},
+                "plan_path": {"type": "string", "description": "Optional board-plan.json with custom keepouts"},
+                "custom_keepouts": {"type": "array", "items": {"type": "object"}, "description": "Optional list of custom keepout objects ({name, layers: 'all'|[...], prohibit, rect_mm|polygon_mm})"},
             },
             "required": ["project_path"],
         },
@@ -967,7 +981,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         )
     if name == "eda_pcb_pour_and_fanout":
         op = Path(args["out_path"]) if args.get("out_path") else None
-        return run_pcb_pour_file(Path(args["project_path"]), out_path=op)
+        return run_pcb_pour_file(
+            Path(args["project_path"]),
+            out_path=op,
+            plan_path=Path(args["plan_path"]) if args.get("plan_path") else None,
+            outer_layer_gnd_pour=args.get("outer_layer_gnd_pour"),
+            pour_l3_gnd=args.get("pour_l3_gnd"),
+            interior_stitch_pitch_mil=float(args["interior_stitch_pitch_mil"]) if args.get("interior_stitch_pitch_mil") is not None else None,
+            include_stitch=bool(args.get("include_stitch", True)),
+            fineness=int(args.get("fineness", 3)),
+        )
     if name == "eda_pcb_silk_align":
         op = Path(args["out_path"]) if args.get("out_path") else None
         return run_pcb_silk_file(
@@ -1119,8 +1142,14 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(args["project_path"]),
             out_path=op,
             gnd_net=str(args.get("gnd_net", "GND")),
-            perimeter_pitch_mil=float(args.get("perimeter_pitch_mil", 350.0)),
-            interior_pitch_mil=float(args.get("interior_pitch_mil", 0.0)),
+            perimeter_pitch_mil=float(args["perimeter_pitch_mil"]) if args.get("perimeter_pitch_mil") is not None else None,
+            interior_pitch_mil=float(args["interior_pitch_mil"]) if args.get("interior_pitch_mil") is not None else None,
+            interior_grid_style=str(args.get("interior_grid_style", "ortho")),
+            edge_inset_mil=float(args["edge_inset_mil"]) if args.get("edge_inset_mil") is not None else None,
+            via_diam_mil=float(args["via_diam_mil"]) if args.get("via_diam_mil") is not None else None,
+            hole_diam_mil=float(args["hole_diam_mil"]) if args.get("hole_diam_mil") is not None else None,
+            clearance_mil=float(args["clearance_mil"]) if args.get("clearance_mil") is not None else None,
+            stitch_islands=bool(args.get("stitch_islands", True)),
         )
     if name == "eda_pin_swap":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
@@ -1218,6 +1247,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(args["project_path"]),
             out_path=op,
             include_slots=bool(args.get("include_slots", True)),
+            plan_path=Path(args["plan_path"]) if args.get("plan_path") else None,
+            custom_keepouts=args.get("custom_keepouts"),
         )
     if name == "eda_route_plan":
         return build_staged_coroute_plan(

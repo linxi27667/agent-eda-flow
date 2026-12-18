@@ -56,6 +56,43 @@ class NetRule:
     priority: bool
     layers: tuple[int, ...]
     source: Source
+    clearance_mil: float | None = None
+    via_od_mil: float | None = None
+    via_drill_mil: float | None = None
+    diff_pair: str | None = None
+    diff_gap_mil: float | None = None
+
+
+@dataclass(frozen=True)
+class PourPlan:
+    net: str
+    layer_id: int
+    name: str
+    order: int = 0
+    fineness: int = 3
+    keep_island: bool = False
+    polygon_mil: tuple[tuple[float, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class KeepoutPlan:
+    name: str
+    layers: tuple[int, ...]
+    prohibit_types: tuple[str, ...]
+    polygon_mil: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
+class StitchingPlan:
+    enabled: bool = True
+    gnd_net: str = "GND"
+    perimeter_pitch_mil: float | None = None
+    interior_pitch_mil: float | None = None
+    via_od_mil: float | None = None
+    via_drill_mil: float | None = None
+    clearance_mil: float | None = None
+    grid_style: str = "ortho"
+    stitch_islands: bool = True
 
 
 @dataclass(frozen=True)
@@ -69,6 +106,11 @@ class BoardPlan:
     corner_radius_mil: float = 0.0
     board_outline_mil: tuple[tuple[float, float], ...] = ()
     silk_policy: str = "all"
+    pours: tuple[PourPlan, ...] = ()
+    outer_layer_gnd_pour: str = "both"
+    pour_l3_gnd: bool = True
+    keepouts: tuple[KeepoutPlan, ...] = ()
+    stitching: StitchingPlan | None = None
 
     def validate_board(self, pcb: ParsedPcb) -> None:
         copper = set(pcb.layers) & {1, 2, *range(15, 47)}
@@ -203,6 +245,8 @@ def load_board_plan(path: Path) -> BoardPlan:
             "passive_banks", "arrays", "silk_policy",
             "corner_radius_mil", "corner_radius_mm",
             "board_outline_mil", "board_outline_mm",
+            "pours", "outer_layer_gnd_pour", "pour_l3_gnd",
+            "keepouts", "stitching",
         },
     )
     if data["schema"] != "agent-eda-flow/board-plan/v1":
@@ -361,7 +405,10 @@ def load_board_plan(path: Path) -> BoardPlan:
     nets = []
     for value in _items(data.get("nets", []), "nets"):
         item = _fields(
-            value, {"name", "min_width_mil", "priority", "source"}, "net", optional={"layers"}
+            value,
+            {"name", "min_width_mil", "priority", "source"},
+            "net",
+            optional={"layers", "clearance_mil", "via_od_mil", "via_drill_mil", "diff_pair", "diff_gap_mil"},
         )
         if type(item["priority"]) is not bool:
             raise ValueError("net.priority must be a boolean")
@@ -374,6 +421,11 @@ def load_board_plan(path: Path) -> BoardPlan:
             raise ValueError(
                 f"net.layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}"
             )
+        clr_n = _number(item["clearance_mil"], "net.clearance_mil") if item.get("clearance_mil") is not None else None
+        vod_n = _number(item["via_od_mil"], "net.via_od_mil") if item.get("via_od_mil") is not None else None
+        vdr_n = _number(item["via_drill_mil"], "net.via_drill_mil") if item.get("via_drill_mil") is not None else None
+        dp_n = _text(item["diff_pair"], "net.diff_pair") if item.get("diff_pair") is not None else None
+        dg_n = _number(item["diff_gap_mil"], "net.diff_gap_mil") if item.get("diff_gap_mil") is not None else None
         nets.append(
             NetRule(
                 _text(item["name"], "net.name"),
@@ -381,8 +433,112 @@ def load_board_plan(path: Path) -> BoardPlan:
                 item["priority"],
                 tuple(layers),
                 _source(item["source"]),
+                clearance_mil=clr_n,
+                via_od_mil=vod_n,
+                via_drill_mil=vdr_n,
+                diff_pair=dp_n,
+                diff_gap_mil=dg_n,
             )
         )
+
+    def _parse_optional_poly(item_d: dict[str, Any], label: str) -> tuple[tuple[float, float], ...]:
+        if item_d.get("polygon_mil") is not None:
+            pts_o = _items(item_d["polygon_mil"], f"{label}.polygon_mil")
+            return tuple((_number(p[0], f"{label}.x", positive=False), _number(p[1], f"{label}.y", positive=False)) for p in pts_o)
+        if item_d.get("polygon_mm") is not None:
+            pts_o = _items(item_d["polygon_mm"], f"{label}.polygon_mm")
+            return tuple((round(_number(p[0], f"{label}.x", positive=False) / 0.0254, 3), round(_number(p[1], f"{label}.y", positive=False) / 0.0254, 3)) for p in pts_o)
+        if item_d.get("rect_mil") is not None:
+            r = _items(item_d["rect_mil"], f"{label}.rect_mil")
+            if len(r) != 4:
+                raise ValueError(f"{label}.rect_mil must be [x1, y1, x2, y2]")
+            x1r, y1r, x2r, y2r = (_number(v, f"{label}.rect_mil", positive=False) for v in r)
+            return ((x1r, y1r), (x2r, y1r), (x2r, y2r), (x1r, y2r))
+        if item_d.get("rect_mm") is not None:
+            r = _items(item_d["rect_mm"], f"{label}.rect_mm")
+            if len(r) != 4:
+                raise ValueError(f"{label}.rect_mm must be [x1, y1, x2, y2]")
+            x1r, y1r, x2r, y2r = (round(_number(v, f"{label}.rect_mm", positive=False) / 0.0254, 3) for v in r)
+            return ((x1r, y1r), (x2r, y1r), (x2r, y2r), (x1r, y2r))
+        return ()
+
+    all_stackup_cu = tuple(sorted({1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))))
+    pours_plan: list[PourPlan] = []
+    for idx_p, val_p in enumerate(_items(data.get("pours", []), "pours")):
+        ip_d = _fields(
+            val_p,
+            {"net"},
+            f"pours[{idx_p}]",
+            optional={"layer", "layer_id", "name", "order", "fineness", "keep_island", "polygon_mil", "polygon_mm", "rect_mil", "rect_mm"},
+        )
+        lid_p = int(ip_d.get("layer_id", ip_d.get("layer", 1)))
+        if lid_p not in all_stackup_cu:
+            raise ValueError(f"pours[{idx_p}]: layer {lid_p} not in stackup {stackup} copper layers {list(all_stackup_cu)}")
+        net_p = _text(ip_d["net"], f"pours[{idx_p}].net")
+        pours_plan.append(
+            PourPlan(
+                net=net_p,
+                layer_id=lid_p,
+                name=str(ip_d.get("name") or f"POUR_L{lid_p}_{net_p}"),
+                order=int(ip_d.get("order", 0)),
+                fineness=int(ip_d.get("fineness", 3)),
+                keep_island=bool(ip_d.get("keep_island", False)),
+                polygon_mil=_parse_optional_poly(ip_d, f"pours[{idx_p}]"),
+            )
+        )
+
+    keepouts_plan: list[KeepoutPlan] = []
+    for idx_k, val_k in enumerate(_items(data.get("keepouts", []), "keepouts")):
+        ik_d = _fields(
+            val_k,
+            set(),
+            f"keepouts[{idx_k}]",
+            optional={"name", "layers", "layer", "layer_id", "prohibit", "prohibit_types", "polygon_mil", "polygon_mm", "rect_mil", "rect_mm"},
+        )
+        poly_k = _parse_optional_poly(ik_d, f"keepouts[{idx_k}]")
+        if len(poly_k) < 3:
+            raise ValueError(f"keepouts[{idx_k}] requires rect_mm/rect_mil/polygon_mm/polygon_mil")
+        raw_lk = ik_d.get("layers", ik_d.get("layer_id", ik_d.get("layer", "all")))
+        if raw_lk == "all" or raw_lk == ["all"]:
+            lids_k = all_stackup_cu
+        elif isinstance(raw_lk, int):
+            lids_k = (raw_lk,)
+        else:
+            lids_k = tuple(int(x) for x in _items(raw_lk, f"keepouts[{idx_k}].layers"))
+        proh_k = tuple(str(x).upper() for x in _items(ik_d.get("prohibit", ik_d.get("prohibit_types", ["POUR", "TRACK", "VIA"])), f"keepouts[{idx_k}].prohibit"))
+        keepouts_plan.append(
+            KeepoutPlan(
+                name=str(ik_d.get("name") or f"PLAN_KEEPOUT_{idx_k}"),
+                layers=lids_k,
+                prohibit_types=proh_k,
+                polygon_mil=poly_k,
+            )
+        )
+
+    stitching_plan: StitchingPlan | None = None
+    if data.get("stitching") is not None:
+        st_d = _fields(
+            data["stitching"],
+            set(),
+            "stitching",
+            optional={"enabled", "gnd_net", "perimeter_pitch_mil", "interior_pitch_mil", "via_od_mil", "via_drill_mil", "clearance_mil", "grid_style", "stitch_islands"},
+        )
+        stitching_plan = StitchingPlan(
+            enabled=bool(st_d.get("enabled", True)),
+            gnd_net=str(st_d.get("gnd_net") or "GND"),
+            perimeter_pitch_mil=_number(st_d["perimeter_pitch_mil"], "stitching.perimeter_pitch_mil") if st_d.get("perimeter_pitch_mil") is not None else None,
+            interior_pitch_mil=_number(st_d["interior_pitch_mil"], "stitching.interior_pitch_mil", positive=False) if st_d.get("interior_pitch_mil") is not None else None,
+            via_od_mil=_number(st_d["via_od_mil"], "stitching.via_od_mil") if st_d.get("via_od_mil") is not None else None,
+            via_drill_mil=_number(st_d["via_drill_mil"], "stitching.via_drill_mil") if st_d.get("via_drill_mil") is not None else None,
+            clearance_mil=_number(st_d["clearance_mil"], "stitching.clearance_mil") if st_d.get("clearance_mil") is not None else None,
+            grid_style=str(st_d.get("grid_style") or "ortho"),
+            stitch_islands=bool(st_d.get("stitch_islands", True)),
+        )
+
+    outer_layer_gnd_pour = str(data.get("outer_layer_gnd_pour") or "both").strip().lower()
+    if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none"}:
+        raise ValueError("outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', or 'none'")
+    pour_l3_gnd = bool(data.get("pour_l3_gnd", True))
 
     for keys, name in [
         ([a.ref for a in anchors], "anchors"),
@@ -406,6 +562,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         corner_radius_mil,
         tuple(board_outline_mil),
         silk_policy,
+        tuple(pours_plan),
+        outer_layer_gnd_pour,
+        pour_l3_gnd,
+        tuple(keepouts_plan),
+        stitching_plan,
     )
 
 

@@ -807,7 +807,7 @@ function main() {
     if (b.skipFrame) continue;
     const em = emitters.get(b.sheet);
     const bw = Math.abs(b.rect.x2 - b.rect.x1);
-    // Carbon / Gaochang Bento style: crisp thin #333333 SOLID shared-border grid (or #000000 SHORT_DASH) + #AA00AA header
+    // Carbon / Industrial A4 Bento style: crisp thin #333333 SOLID shared-border grid (or #000000 SHORT_DASH) + #AA00AA header
     const solidZone = zoneStroke === 'SOLID';
     em.addLines([E.schRectLine({
       x1: b.rect.x1, y1: b.rect.y1, x2: b.rect.x2, y2: b.rect.y2,

@@ -117,6 +117,21 @@ class PcbPour:
     polygon: list[tuple[float, float]] = field(default_factory=list)
     raw_ring_count: int = 1
     unsupported_tokens: tuple[str, ...] = ()
+    fineness: int = 3
+    keep_island: bool = False
+
+
+@dataclass
+class PouredIsland:
+    pour_id: str
+    pour_name: str
+    net: str
+    layer_id: int
+    bbox: tuple[float, float, float, float]
+    polygon: list[tuple[float, float]] = field(default_factory=list)
+    width_mil: float = 0.0
+    height_mil: float = 0.0
+    area_sq_mil: float = 0.0
 
 
 @dataclass
@@ -152,6 +167,8 @@ class ParsedPcb:
     board_outline_unsupported: tuple[str, ...] = ()
     fills: list[PcbPour] = field(default_factory=list)
     layer_phys: dict[int, dict[str, Any]] = field(default_factory=dict)
+    poured_islands: list[PouredIsland] = field(default_factory=list)
+    footprint_outline_lines: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
 def is_copper_layer_id(layer_id: int) -> bool:
@@ -663,6 +680,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
         pads: list[dict[str, Any]] = []
         fp_vias: list[dict[str, Any]] = []
         fp_holes: list[list[tuple[float, float]]] = []
+        fp_outlines: list[list[tuple[float, float]]] = []
         outline_pts: list[tuple[float, float]] = []
         for rid, (_t, rtype, body) in d.records.items():
             if rtype == "META":
@@ -753,6 +771,12 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                 h_pts = parse_path_points(body.get("path"))
                 if h_pts:
                     fp_holes.append(h_pts)
+            elif rtype == "POLY" and (
+                int(body.get("layerId") or 0) == 11 or str(body.get("polyType") or "") == "BOARD_OUTLINE"
+            ):
+                o_pts = parse_path_points(body.get("path"))
+                if len(o_pts) >= 2:
+                    fp_outlines.append(o_pts)
             elif rtype == "POLY" and int(body.get("layerId") or 0) in {3, 48}:
                 outline_pts.extend(parse_path_points(body.get("path")))
         if origin_x != 0.0 or origin_y != 0.0:
@@ -763,6 +787,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                 rv["cx"] -= origin_x
                 rv["cy"] -= origin_y
             fp_holes = [[(hx - origin_x, hy - origin_y) for hx, hy in ring] for ring in fp_holes]
+            fp_outlines = [[(hx - origin_x, hy - origin_y) for hx, hy in ring] for ring in fp_outlines]
             outline_pts = [(ox - origin_x, oy - origin_y) for ox, oy in outline_pts]
         fp_map[d.uuid] = {
             "title": title,
@@ -771,6 +796,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
             "pads": pads,
             "vias": fp_vias,
             "holes": fp_holes,
+            "outlines": fp_outlines,
             "outline_pts": outline_pts,
         }
     return fp_map
@@ -824,6 +850,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     pours: list[PcbPour] = []
     fills: list[PcbPour] = []
     layer_phys: dict[int, dict[str, Any]] = {}
+    poured_raw: list[tuple[str, dict[str, Any]]] = []
     poured_count = 0
     silk_texts: list[PcbSilkText] = []
 
@@ -1100,6 +1127,8 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             net = str(body.get("netName") or "")
             if net:
                 nets.add(net)
+            pt_obj = body.get("pourType") if isinstance(body.get("pourType"), dict) else {}
+            fineness_val = int(pt_obj.get("fineness") or 3)
             pours.append(
                 PcbPour(
                     pour_id=rid,
@@ -1110,10 +1139,13 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     polygon=pts,
                     raw_ring_count=ring_cnt,
                     unsupported_tokens=utoks,
+                    fineness=fineness_val,
+                    keep_island=bool(body.get("keepIsland", False)),
                 )
             )
         elif rtype == "POURED":
             poured_count += 1
+            poured_raw.append((rid, body))
         elif rtype == "STRING":
             silk_texts.append(
                 PcbSilkText(
@@ -1131,6 +1163,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     components: dict[str, PcbComponent] = {}
     footprint_vias: list[PcbVia] = []
     footprint_holes: list[tuple[float, float, float, float]] = []
+    footprint_outline_lines: list[tuple[float, float, float, float]] = []
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
         des = ca.get("Designator", "").strip() or cid
@@ -1229,6 +1262,17 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             if w_hpts:
                 footprint_holes.append(points_bbox(w_hpts))
 
+        for ro_pts in fp_info.get("outlines", []):
+            w_opts = [
+                (
+                    cx + ox_l * cos_a - (-oy_l if clayer == 2 else oy_l) * sin_a,
+                    cy + ox_l * sin_a + (-oy_l if clayer == 2 else oy_l) * cos_a,
+                )
+                for ox_l, oy_l in ro_pts
+            ]
+            for (ax_o, ay_o), (bx_o, by_o) in zip(w_opts, w_opts[1:], strict=False):
+                footprint_outline_lines.append((ax_o, ay_o, bx_o, by_o))
+
         if not extent_pts:
             extent_pts = [(cx - 25.0, cy - 25.0), (cx + 25.0, cy + 25.0)]
 
@@ -1259,6 +1303,69 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         all_c = [pt for c in components.values() for pt in ((c.bbox[0], c.bbox[1]), (c.bbox[2], c.bbox[3]))]
         b_bbox = points_bbox(all_c)
 
+    # Reconstruct EasyEDA Pro V4 rebuilt POURED filled copper islands (scaled from 10-mil canvas units when detected)
+    poured_islands: list[PouredIsland] = []
+    if poured_raw and pours:
+        pour_by_id = {pr.pour_id: pr for pr in pours}
+        max_board_coord = max((abs(c) for c in b_bbox), default=0.0)
+        for pr_rid, pr_body in poured_raw:
+            parent_pid = ""
+            try:
+                parsed_pid = json.loads(pr_rid)
+                if isinstance(parsed_pid, list) and len(parsed_pid) >= 2:
+                    parent_pid = str(parsed_pid[1])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parent_pid = str(pr_body.get("pourId") or pr_body.get("parentId") or "")
+            parent_pour = pour_by_id.get(parent_pid)
+            if parent_pour is None:
+                continue
+            pf_entries = pr_body.get("pourFill")
+            if not isinstance(pf_entries, list):
+                continue
+            filled_rings: list[list[tuple[float, float]]] = []
+            max_pf = 0.0
+            for entry in pf_entries:
+                if not isinstance(entry, dict) or entry.get("fill") is not True:
+                    continue
+                rings = entry.get("path")
+                if not isinstance(rings, list) or not rings:
+                    continue
+                pts_r = parse_path_points(rings[0])
+                if len(pts_r) < 3:
+                    continue
+                for px_r, py_r in pts_r:
+                    max_pf = max(max_pf, abs(px_r), abs(py_r))
+                filled_rings.append(pts_r)
+            if not filled_rings:
+                continue
+            scale_pf = (
+                10.0
+                if (max_board_coord > 100.0 and 0.05 < (max_pf / max_board_coord) < 0.25)
+                else 1.0
+            )
+            for raw_ring in filled_rings:
+                scaled_ring = [(round(px_r * scale_pf, 3), round(py_r * scale_pf, 3)) for px_r, py_r in raw_ring]
+                ibx1, iby1, ibx2, iby2 = points_bbox(scaled_ring)
+                area2 = 0.0
+                n_r = len(scaled_ring)
+                for idx_r in range(n_r):
+                    x_a, y_a = scaled_ring[idx_r]
+                    x_b, y_b = scaled_ring[(idx_r + 1) % n_r]
+                    area2 += x_a * y_b - x_b * y_a
+                poured_islands.append(
+                    PouredIsland(
+                        pour_id=parent_pour.pour_id,
+                        pour_name=parent_pour.name,
+                        net=parent_pour.net,
+                        layer_id=parent_pour.layer_id,
+                        bbox=(ibx1, iby1, ibx2, iby2),
+                        polygon=scaled_ring,
+                        width_mil=round(ibx2 - ibx1, 2),
+                        height_mil=round(iby2 - iby1, 2),
+                        area_sq_mil=round(abs(area2) * 0.5, 1),
+                    )
+                )
+
     return ParsedPcb(
         title=title,
         uuid=selected.uuid,
@@ -1279,6 +1386,8 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         board_outline_unsupported=tuple(dict.fromkeys(outline_unsupported)),
         fills=fills,
         layer_phys=layer_phys,
+        poured_islands=poured_islands,
+        footprint_outline_lines=footprint_outline_lines,
     )
 
 

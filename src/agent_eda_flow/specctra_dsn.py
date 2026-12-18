@@ -615,7 +615,8 @@ def export_pcb_to_dsn(
         rf = bool(RF_NET_RE.search(_name))
         required_width = 55.0 if hv else (7.0 if (rf and is_6plus) else (13.3 if rf else default_width))
         required_clearance = 105.0 if hv else (6.0 if (rf and is_6plus) else (7.5 if rf else default_clearance_mil))
-        eff_clr = max(default_clearance_mil, required_clearance, elev_clr_map.get(_name, 0.0))
+        explicit_clr = float(rule.clearance_mil) if getattr(rule, "clearance_mil", None) is not None else 0.0
+        eff_clr = max(default_clearance_mil, required_clearance, explicit_clr, elev_clr_map.get(_name, 0.0))
         clr_arg = _fmt(eff_clr) if (eff_clr > default_clearance_mil + 0.01 or not is_4layer) else None
         explicit_l = tuple(lid for lid in rule.layers if lid in routing_layer_set)
         eff_layers = explicit_l if explicit_l else (_rf_pad_layers([qname]) if rf else default_route_layers)

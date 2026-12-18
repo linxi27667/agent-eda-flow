@@ -1154,3 +1154,171 @@ def test_v317_routing_unshackling_locked_tracks_and_6l_rules(tmp_path: Path) -> 
     # L1 on BottomLayer must have NO keepout on TopLayer (layer 1) trapping LED2!
     assert not any(r.layer_id == 1 and "L1" in r.name for r in regs6)
     assert any(r.layer_id == 2 and r.name == "BUCK_SLVA477_BELLY_L2_L1" for r in regs6)
+
+
+def test_v318_island_free_pours_full_field_ground_stitch_and_surgical_patch(tmp_path: Path) -> None:
+    """`v3.18` zero-island pouring, stackup-aware full-field + island-seeking ground-stitch,
+    declarative board-plan pours/keepouts/stitching/per-net clearance, and surgical `pcb-patch`."""
+    from agent_eda_flow.board_plan import load_board_plan
+    from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad, PcbPour, PouredIsland
+    from agent_eda_flow.pcb_router import synthesize_post_route_fanout_and_pours
+    from agent_eda_flow.pcb_writer import apply_pcb_patch_dict
+    from agent_eda_flow.signoff_engine import (
+        analyze_poured_islands_and_stitching,
+        plan_ground_stitch_vias,
+    )
+    from agent_eda_flow.specctra_dsn import export_pcb_to_dsn
+
+    # 1. BoardPlan declaratively accepts custom pours, all-layer keepouts (e.g. RF antenna void),
+    #    stitching policy, outer_layer_gnd_pour, pour_l3_gnd, and per-net clearance_mil!
+    plan_file = tmp_path / "v318-plan.json"
+    plan_file.write_text(
+        json.dumps(
+            {
+                "schema": "agent-eda-flow/board-plan/v1",
+                "stackup": "JLC06161H-3313",
+                "outer_layer_gnd_pour": "top-only",
+                "pour_l3_gnd": True,
+                "fabrication": {
+                    "min_track_mil": 4.5,
+                    "copper_clearance_mil": 4.5,
+                    "edge_clearance_mil": 15.0,
+                    "min_drill_mil": 8.0,
+                    "min_hole_gap_mil": 10.0,
+                    "min_annular_ring_mil": 3.0,
+                    "source": {"url": "https://jlcpcb.com/capabilities/pcb-capabilities", "section": "6L", "basis": "JLCPCB 6L"},
+                },
+                "nets": [
+                    {
+                        "name": "RF_ANT_50R",
+                        "min_width_mil": 6.0,
+                        "clearance_mil": 12.0,
+                        "priority": True,
+                        "layers": [1],
+                        "source": {"url": "https://jlcpcb.com/capabilities/pcb-capabilities", "section": "RF", "basis": "50 ohm CPWG"},
+                    }
+                ],
+                "keepouts": [
+                    {
+                        "name": "RF_ANTENNA_VOID",
+                        "layers": "all",
+                        "prohibit": ["POUR", "TRACK", "VIA"],
+                        "rect_mm": [28.0, 22.0, 35.0, 28.0],
+                    }
+                ],
+                "pours": [
+                    {"net": "GND", "layer": 1, "name": "POUR_L1_GND", "order": 8, "fineness": 3},
+                    {"net": "GND", "layer": 15, "name": "POUR_L2_SOLID_GND", "order": 0, "fineness": 3},
+                    {"net": "GND", "layer": 16, "name": "POUR_L3_GND", "order": 8, "fineness": 3},
+                ],
+                "stitching": {
+                    "enabled": True,
+                    "gnd_net": "GND",
+                    "perimeter_pitch_mil": 200.0,
+                    "interior_pitch_mil": 180.0,
+                    "via_od_mil": 14.0,
+                    "via_drill_mil": 8.0,
+                    "clearance_mil": 8.5,
+                    "grid_style": "ortho",
+                    "stitch_islands": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bp = load_board_plan(plan_file)
+    assert bp.outer_layer_gnd_pour == "top-only"
+    assert bp.pour_l3_gnd is True
+    assert len(bp.keepouts) == 1 and len(bp.keepouts[0].layers) == 6
+    assert len(bp.pours) == 3 and all(p.fineness == 3 for p in bp.pours)
+    assert bp.nets[0].clearance_mil == 12.0
+    assert bp.stitching is not None and bp.stitching.interior_pitch_mil == 180.0
+
+    # 2. 6-layer PCB with rebuilt 0-via POURED island -> stackup-aware ground-stitch auto-uses 14/8 mil vias,
+    #    runs default interior matrix, AND directly drops a stitching via inside the 0-via island!
+    u1 = PcbComponent(
+        comp_id="cu1", designator="U1", layer_id=1, x=300.0, y=300.0, angle=0.0,
+        pads=[
+            PcbPad("1", "ANT", "RF_ANT_50R", 1, 280.0, 300.0, 20.0, 20.0, 0.0),
+            PcbPad("2", "GND", "GND", 1, 320.0, 300.0, 20.0, 20.0, 0.0),
+        ],
+        bbox=(260.0, 280.0, 340.0, 320.0), value="RF_IC",
+    )
+    j1 = PcbComponent(
+        comp_id="cj1", designator="J1", layer_id=1, x=1100.0, y=300.0, angle=0.0,
+        pads=[
+            PcbPad("1", "SIG", "RF_ANT_50R", 1, 1080.0, 300.0, 20.0, 20.0, 0.0),
+            PcbPad("2", "GND", "GND", 1, 1120.0, 300.0, 20.0, 20.0, 0.0),
+        ],
+        bbox=(1060.0, 280.0, 1140.0, 320.0), value="ANT",
+    )
+    dead_island = PouredIsland(
+        pour_id="p_l6", pour_name="POUR_L6_GND", net="GND", layer_id=2,
+        bbox=(620.0, 520.0, 720.0, 620.0),
+        polygon=[(620.0, 520.0), (720.0, 520.0), (720.0, 620.0), (620.0, 620.0)],
+        width_mil=100.0, height_mil=100.0, area_sq_mil=10000.0,
+    )
+    pcb6 = ParsedPcb(
+        title="v318_6l", uuid="u_v318",
+        board_bbox=(0.0, 0.0, 1400.0, 1100.0),
+        board_outline=[(0.0, 0.0), (1400.0, 0.0), (1400.0, 1100.0), (0.0, 1100.0)],
+        cutouts=[], layers={1: {}, 2: {}, 15: {}, 16: {}, 17: {}, 18: {}},
+        nets={"RF_ANT_50R", "GND"},
+        components={"U1": u1, "J1": j1},
+        tracks=[], vias=[], regions=[],
+        pours=[PcbPour("p_l6", "GND", 2, "POUR_L6_GND", (20.0, 20.0, 1380.0, 1080.0))],
+        poured_count=1, silk_texts=[],
+        poured_islands=[dead_island],
+    )
+    # Audit detects the dead copper island cleanly
+    irep = analyze_poured_islands_and_stitching(pcb6)
+    assert irep["dead_islands_total"] == 1
+    assert irep["unstitched_islands_total"] == 1
+
+    # Auto stackup-aware ground-stitch uses 14/8 mil vias + interior matrix + hits the dead island!
+    gs = plan_ground_stitch_vias(pcb6)
+    assert gs["via_spec_mil"] == [14.0, 8.0]
+    assert gs["stats"]["interior_grid_vias"] > 0
+    assert any(620.0 <= v.x <= 720.0 and 520.0 <= v.y <= 620.0 for v in gs["vias"])
+
+    # Per-net clearance_mil (12.0 mil) reaches Specctra DSN
+    dsn_p = tmp_path / "v318.dsn"
+    export_pcb_to_dsn(pcb6, dsn_p, board_plan=bp)
+    assert "(clearance 12)" in dsn_p.read_text(encoding="utf-8")
+
+    # 6L default pours include L3 GND shield with fineness=3 + interior stitching vias
+    fp_res = synthesize_post_route_fanout_and_pours(pcb6)
+    assert any(pr.layer_id == 16 and pr.net == "GND" for pr in fp_res["pours"])
+    assert all(pr.fineness == 3 for pr in fp_res["pours"])
+    assert fp_res["stats"]["interior_stitch_vias_added"] > 0
+
+    # 3. Surgical `apply_pcb_patch_dict` works cleanly on a real built .eprj3 project
+    from agent_eda_flow.sch_builder import build_schematic_from_spec
+
+    mini_spec = {
+        "board_name": "V318MiniPatch",
+        "preset": "carbon-a4",
+        "board": {"width": 1400, "height": 1100, "layers": 6},
+        "sheets": ["01_测试"],
+        "blocks": [{"sheet": 1, "title": "测试", "parts": ["R1", "C1"], "keep_intact": True}],
+        "parts": [
+            {"id": "R1", "symbol": "RES", "footprint": "R0402", "value": "10k", "pins": {"1": "SIG1", "2": "GND"}},
+            {"id": "C1", "symbol": "CAP", "footprint": "C0402", "value": "100nF", "pins": {"1": "SIG1", "2": "GND"}},
+        ],
+    }
+    pdir = tmp_path / "v318_proj"
+    bres = build_schematic_from_spec(mini_spec, pdir, use_client_lib=False, auto_hydrate=False)
+    assert bres["ok"]
+    pres = apply_pcb_patch_dict(
+        pdir,
+        {
+            "add_vias": [{"net": "GND", "x_mm": 10.0, "y_mm": 10.0}],
+            "add_keepouts": [{"name": "RF_VOID", "layers": "all", "prohibit": ["POUR", "VIA"], "rect_mm": [20.0, 15.0, 25.0, 20.0]}],
+            "add_pours": [{"net": "GND", "layer": 1, "name": "POUR_L1_GND", "fineness": 3}],
+        },
+    )
+    assert pres["ok"] is True
+    assert pres["applied"]["added_vias"] == 1
+    assert pres["applied"]["added_regions"] >= 2
+    assert pres["applied"]["added_pours"] == 1
+

@@ -56,8 +56,9 @@ uv run agent-eda pcb-silk --path <EPRJ3_OR_EPRO2> --style on-body-tight --policy
 # Phase 5. 【最后再 Layout 终调、铺铜与签核】先看图/总审复盘 -> 有拥挤或丝印碰撞则回 Micro-Adjust 布局/丝印 -> 铺铜缝地 -> 真客户端 PCB-DRC & 制板导出 -> S2.5 LVS 签核 -> C11 交接
 uv run agent-eda review          --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle --html <OUT_DIR>/workbench.html --compact
 uv run agent-eda lens            --path <EPRJ3_OR_EPRO2> --focus active_ics --out <OUT_DIR>/lens_contact_sheet.svg
-uv run agent-eda pcb-pour        --path <EPRJ3_OR_EPRO2>
+uv run agent-eda pcb-pour        --path <EPRJ3_OR_EPRO2> --plan <BOARD_PLAN_JSON>
 uv run agent-eda ground-stitch   --path <EPRJ3_OR_EPRO2>
+uv run agent-eda pcb-patch       --path <EPRJ3_OR_EPRO2> --patch <SURGICAL_PATCH_JSON> --verify-drc
 uv run agent-eda signoff         --path <EPRJ3_OR_EPRO2> --rf-width 13.5 --svg <OUT_DIR>/signoff_4layer.svg
 uv run agent-eda client-verify   --path <EPRJ3_OR_EPRO2> --pcb-drc --export-fab <OUT_DIR>/fab --screenshot-dir <OUT_DIR>/screenshots
 uv run agent-eda tapeout-signoff --path <EPRJ3_OR_EPRO2> --fab-dir <OUT_DIR>/fab --require-full-fab
@@ -98,7 +99,7 @@ uv run agent-eda diff --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco
 > **零浪费选型与理性 BOM（`v3.2–v3.14`）**：常规 2 脚阻容/二极管/LED（`0Ω~1MΩ` **`0402`/`0603`**、`18pF~22uF` **`0402`/`0603`/`0805`**、`SS34`/`1N4148WS`/`S8050`）在 `agent_topology.json` 中直接写 `value` 与 `footprint`（或设顶层 `"passive_package": "0402"`，6 层及以上板自动默认 `0402`）、**留空 `lcsc`** 由 `sch-build` 自动绑定内置 JLCPCB Basic 基础库，严禁逐个对电阻电容调 `eda_parts_search(live=True)` 或 `eda_lcsc_pins`；严禁选用 `C99*` 私有编码；禁止多通道驱动芯片浪费重复；裸芯片 SoC 必须核验核心轨 DC-DC、射频 `ANT` CLC π 匹配、USB-C `CC1/CC2` 独立 `5.1kΩ` 下拉。
 
 ### B. 多层板（4L/6L/8L+）布局、布线与 SMT 量产十一条红线
-1. **全层 `SIGNAL` 正片 + 正片 `POUR`，参考地/电平面零信号线**：4 层采用 `L1 Top` / `L2 GND` / `L3 PWR` / `L4 Bottom`（`L2/L3` 禁走普通信号线）；6 层及以上（如 `JLC06161H-3313`：`L1_SIG / L2_GND / L3_SIG / L4_PWR / L5_GND / L6_SIG`）在锁死参考地/电平面完整性的前提下自动开放内层信号层（`L3` 等）走线；支持 `board_plan.json` 中的双面贴装（`side: "top"|"bottom"`）、圆弧倒角（`corner_radius_mm`）与任意自定义多边形板框（`board_outline_mm`）；**严禁内层翻负片 `PLANE`**。
+1. **全层 `SIGNAL` 正片 + 零孤岛 `POUR` + 全域缝地，参考地/电平面零信号线（`v3.18`）**：4 层采用 `L1 Top` / `L2 GND` / `L3 PWR` / `L4 Bottom`（`L2/L3` 禁走普通信号线）；6 层及以上（如 `JLC06161H-3313`：`L1_SIG / L2_GND / L3_SIG(+GND 屏蔽) / L4_PWR / L5_GND / L6_SIG`）在锁死参考地/电平面完整性的前提下自动开放内层信号层走线；铺铜默认 `fineness=3` + `keepIsland=false` 防微细铜刺孤岛，`ground-stitch` 自动按层数选用免费过孔（6L+ `14/8 mil`、2–4L `24.2/12.1 mil`）并默认执行板边+全域内部矩阵+重建孤岛/空腔精准缝地（`signoff` 实时审计 `POURED` 死铜孤岛数与地孔密度 `vias/cm²`）；`board_plan.json` 全面开放双面贴装（`side`）、圆角/多边形板框、自定义 `pours`/`outer_layer_gnd_pour`/`pour_l3_gnd`、全层 `keepouts`（如 RF 天线净空）、`stitching` 及单网 `clearance_mil`，并配 `pcb-patch` 外科手术命令行；**严禁内层翻负片 `PLANE`**。
 2. **晶振与屏蔽电感保留 100% 实心 `L2_GND`（ST `AN2867` §7.2 & TI `SLVA477`）**：顶层 `L1` 设 `no-pours`（2D 露出绿色 `L2_GND` 属标准现象），**严禁挖穿晶振或屏蔽电感正下方的 `L2_GND`**；晶振 `L3` 挖空窗外扩包入整圈法拉第地孔环，消除 `~806 MHz` $\lambda/4$ 悬浮谐振条。
 3. **`220VAC` 全四层安规挖空 + `pcb slot` 物理铣槽，共地光耦禁割地槽**：仅 `220VAC` 强电继电器触点与 `1500Vrms` 网变次级执行全四层挖空（`RLY` 初次级加开 `1.2~1.6mm` `pcb slot` 齐平四层屏障，四层强弱电净距 `>= 100 mil / 2.54 mm`，过孔距槽壁 `>= 28 mil`）；**无独立隔离电源的共地光耦下方严禁割断 `L2_GND`**！
 4. **MCU 四边零交叉顺向换脚 + `VCAP` 原脚紧贴**：按 PCB 上主控实际旋转角（`Pin 1` 方位）将可换外设（`SPI2<->SPI3`、`USART`、`GPIO`）顺向重分配至面朝目标象限的物理边；`VCAP_1/2` 贴死原引脚（`<3.5~9mm` 禁左右互换）。

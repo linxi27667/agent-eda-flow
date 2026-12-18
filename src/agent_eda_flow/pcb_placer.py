@@ -3336,6 +3336,18 @@ def auto_place_pcb(
     eff_silk_policy = getattr(board_plan, "silk_policy", "all") if board_plan is not None else "all"
     silk_det = solve_pcb_silkscreen_detailed(pcb, pos, policy=eff_silk_policy)
     keepouts, cutout_slots = synthesize_emc_keepouts_and_slots(pcb, pos, board_bbox=(bx1, by1, bx2, by2))
+    if board_plan is not None and getattr(board_plan, "keepouts", ()):
+        for kp in board_plan.keepouts:
+            for lid_k in kp.layers:
+                keepouts.append(
+                    RegionSpec(
+                        layer_id=int(lid_k),
+                        polygon=list(kp.polygon_mil),
+                        prohibit_types=list(kp.prohibit_types),
+                        name=f"{kp.name}_L{lid_k}" if len(kp.layers) > 1 else kp.name,
+                        locked=True,
+                    )
+                )
     crystal_tracks = synthesize_an2867_crystal_tracks(pcb, pos)
 
     updates: dict[str, PlacementUpdate] = {}
@@ -3725,11 +3737,64 @@ def run_keepout_gen_file(
     out_path: Path | None = None,
     pcb_title: str | None = None,
     include_slots: bool = True,
+    plan_path: Path | None = None,
+    custom_keepouts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Synthesize and write 4-layer industrial EMC/Safety keepout `REGION`s + segmented `1.6mm` `220VAC` milled slots."""
+    """Synthesize and write multi-layer EMC/Safety keepout `REGION`s + optional `board-plan.json` / RF antenna keepouts + milled slots."""
+    from .board_plan import load_board_plan
+    from .eprj3_parser import active_copper_layers
+
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
     regions, slots = synthesize_emc_keepouts_and_slots(pcb)
+    cu_layers = active_copper_layers(pcb)
+
+    custom_added = 0
+    if plan_path is not None:
+        bp = load_board_plan(plan_path)
+        for kp in bp.keepouts:
+            for lid_k in kp.layers:
+                regions.append(
+                    RegionSpec(
+                        layer_id=int(lid_k),
+                        polygon=list(kp.polygon_mil),
+                        prohibit_types=list(kp.prohibit_types),
+                        name=f"{kp.name}_L{lid_k}" if len(kp.layers) > 1 else kp.name,
+                        locked=True,
+                    )
+                )
+                custom_added += 1
+
+    for idx_ck, ck in enumerate(custom_keepouts or ()):
+        poly_ck: list[tuple[float, float]] = []
+        if ck.get("rect_mm"):
+            x1c, y1c, x2c, y2c = (round(float(v) / 0.0254, 3) for v in ck["rect_mm"])
+            poly_ck = [(x1c, y1c), (x2c, y1c), (x2c, y2c), (x1c, y2c)]
+        elif ck.get("rect_mil"):
+            x1c, y1c, x2c, y2c = (float(v) for v in ck["rect_mil"])
+            poly_ck = [(x1c, y1c), (x2c, y1c), (x2c, y2c), (x1c, y2c)]
+        elif ck.get("polygon_mm"):
+            poly_ck = [(round(float(p[0]) / 0.0254, 3), round(float(p[1]) / 0.0254, 3)) for p in ck["polygon_mm"]]
+        elif ck.get("polygon_mil"):
+            poly_ck = [(float(p[0]), float(p[1])) for p in ck["polygon_mil"]]
+        if len(poly_ck) < 3:
+            continue
+        raw_l = ck.get("layers", "all")
+        lids_ck = cu_layers if (raw_l == "all" or raw_l == ["all"]) else ([int(raw_l)] if isinstance(raw_l, int) else [int(x) for x in raw_l])
+        proh_ck = [str(x).upper() for x in (ck.get("prohibit") or ck.get("prohibit_types") or ["POUR", "TRACK", "VIA"])]
+        cname = str(ck.get("name") or f"CUSTOM_KEEPOUT_{idx_ck}")
+        for lid_k in lids_ck:
+            regions.append(
+                RegionSpec(
+                    layer_id=lid_k,
+                    polygon=poly_ck,
+                    prohibit_types=proh_ck,
+                    name=f"{cname}_L{lid_k}" if len(lids_ck) > 1 else cname,
+                    locked=True,
+                )
+            )
+            custom_added += 1
+
     patch = PcbPatch(
         clear_existing_regions=True,
         clear_existing_cutouts=include_slots,
@@ -3741,6 +3806,7 @@ def run_keepout_gen_file(
         "ok": True,
         "pcb_title": pcb.title,
         "regions_created": len(regions),
+        "custom_keepouts_created": custom_added,
         "milled_slots_created": len(slots) if include_slots else 0,
         "l2_gnd_crystal_inductor_solid_preserved": True,
         "written_path": str(written),
