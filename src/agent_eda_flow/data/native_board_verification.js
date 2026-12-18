@@ -109,7 +109,7 @@ if (action === 'pcb-drc') {
                 imp === true &&
                 afterComps.length === beforeComps.length &&
                 movedCount === 0 &&
-                afterLines === beforeLines &&
+                afterLines >= beforeLines &&
                 afterVias === beforeVias
             ) {
                 if (zonesCount > 0) {

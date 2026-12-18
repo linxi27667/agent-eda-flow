@@ -460,6 +460,27 @@ def export_pcb_to_dsn(
         for lid_v in routing_layer_ids:
             structure.append(["keepout", f"prot_via_{idx_pv}_{lid_v}", ["polygon", LAYER_ID_TO_DSN[lid_v], "0", *oct_pts]])
 
+    # Footprint-embedded thermal/stitch vias (e.g. QFP/QFN EP vias like PCM3168A): emit circumscribed keepouts
+    # on routing layers that do NOT hold the host EP pad so inner/opposite signal traces never cross embedded vias!
+    for idx_fv, fv in enumerate(pcb.footprint_vias):
+        vr_f = (max(fv.via_d, fv.hole_d) / 2.0 + max(0.5, via_ko_delta)) / math.cos(math.pi / 8.0)
+        oct_f: list[str] = []
+        for k_o in range(9):
+            ang_o = (k_o % 8) * (math.pi / 4.0) + math.pi / 8.0
+            oct_f.extend([_fmt(fv.x + vr_f * math.cos(ang_o)), _fmt(fv.y + vr_f * math.sin(ang_o))])
+        host_pad_lids = {
+            p.layer_id
+            for c in pcb.components.values()
+            for p in c.pads
+            if p.layer_id in {1, 2}
+            and abs(fv.x - p.x) <= p.width * 0.5 + 2.0
+            and abs(fv.y - p.y) <= p.height * 0.5 + 2.0
+        }
+        for lid_v in routing_layer_ids:
+            if lid_v in host_pad_lids:
+                continue
+            structure.append(["keepout", f"fpvia_{idx_fv}_{lid_v}", ["polygon", LAYER_ID_TO_DSN[lid_v], "0", *oct_f]])
+
     # Flatten board into single `board` image with exact world-transformed padstacks (zero rotation ambiguity!)
     via_layer_names = [LAYER_ID_TO_DSN[lid] for lid in routing_layer_ids]
     image: list[Any] = ["image", "board"]
