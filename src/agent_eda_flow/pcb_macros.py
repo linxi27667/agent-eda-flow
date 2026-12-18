@@ -2881,8 +2881,9 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         penalties += min(30, 10 * len(offboard))
         findings.append({"code": "L_OFFBOARD", "severity": "error", "count": len(offboard), "items": offboard[:8]})
 
-    # Exact physical THT-pad-only opposite-side clearance (`v3.16`):
-    # Same-side components check full body overlap; opposite-side SMD vs THT checks ONLY actual THT drill/pads (+16 mil).
+    # Exact physical THT-pad & footprint-embedded-via opposite-side clearance (`v3.17.2`):
+    # Same-side components check full body overlap; opposite-side checks actual THT drill/pads (+16 mil)
+    # AND footprint-embedded thermal vias (e.g. QFP/QFN EP vias) so opposite-side SMD pads never short to them!
     tht_pad_rects: dict[str, list[tuple[float, float, float, float]]] = {}
     for d, c in comps.items():
         t_list: list[tuple[float, float, float, float]] = []
@@ -2891,6 +2892,11 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
                 hw = max(p.width, p.hole_d) * 0.5 + 16.0
                 hh = max(p.height, p.hole_d) * 0.5 + 16.0
                 t_list.append((p.x - hw, p.y - hh, p.x + hw, p.y + hh))
+        bx_c = boxes[d]
+        for fv in pcb.footprint_vias:
+            if bx_c[0] <= fv.x <= bx_c[2] and bx_c[1] <= fv.y <= bx_c[3]:
+                vr_f = max(fv.via_d, fv.hole_d) * 0.5 + 8.0
+                t_list.append((fv.x - vr_f, fv.y - vr_f, fv.x + vr_f, fv.y + vr_f))
         tht_pad_rects[d] = t_list
     overlaps = 0
     refs = sorted(comps)

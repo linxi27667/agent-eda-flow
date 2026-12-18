@@ -344,13 +344,15 @@ def export_pcb_to_dsn(
         for lid in routing_layer_ids:
             structure.append(["keepout", f"cutout_{idx}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *kpts]])
 
-    # Footprint NPTH alignment holes/slots (e.g. Type-C mechanical bosses): EasyEDA Pro native DRC requires >= 11.8 mil
-    # copper-to-slot clearance; since Freerouting already applies default_clearance_mil (~4.6 mil) outside keepouts,
-    # inflate by `max(0, 12.4 - default_clearance_mil)` so effective copper-to-slot clearance is >= 12.4 mil without double-inflation!
+    # Footprint NPTH alignment holes/slots (e.g. Type-C / 3.5mm jack mechanical bosses): EasyEDA Pro native DRC
+    # requires >= 11.811 mil (0.30 mm) copper-to-slot clearance; circumscribe the octagon (`sec(pi/8) = 1.0824`)
+    # so even flat octagon faces stay >= 13.0 mil clear of the NPTH slot!
+    sec_oct = 1.0 / math.cos(math.pi / 8.0)
     for idx_h, (hx1, hy1, hx2, hy2) in enumerate(pcb.footprint_holes):
-        m_h = max(2.0, 12.4 - default_clearance_mil)
+        m_h = max(3.0, 13.2 - default_clearance_mil)
         cx_h, cy_h = 0.5 * (hx1 + hx2), 0.5 * (hy1 + hy2)
-        rx_h, ry_h = 0.5 * (hx2 - hx1) + m_h, 0.5 * (hy2 - hy1) + m_h
+        rx_h = (0.5 * (hx2 - hx1) + m_h) * sec_oct
+        ry_h = (0.5 * (hy2 - hy1) + m_h) * sec_oct
         oct_h: list[str] = []
         for k_h in range(9):
             ang_h = (k_h % 8) * (math.pi / 4.0) + math.pi / 8.0

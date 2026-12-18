@@ -114,6 +114,7 @@ class PcbPatch:
     board_corner_radius_mil: float = 0.0
     board_outline_polygon: list[tuple[float, float]] | None = None
     component_metadata_parents: dict[str, str] = field(default_factory=dict)
+    fab_rules: dict[str, float] | None = None
 
 
 def _polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
@@ -126,6 +127,21 @@ def _polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
     for px, py in closed[1:]:
         out.extend([round(px, 3), round(py, 3)])
     return out
+
+
+def _pour_polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
+    """Serialize `POUR` outline for EasyEDA Pro V4: use a 4-corner bounding rectangle whenever `pts` is a
+    high-vertex rounded/arc polygon (> 4 unique vertices), since EasyEDA Pro V4's copper-pour loader rejects
+    long multi-vertex `L`-chains and natively clips 4-corner pours to the rounded `BOARD_OUTLINE`."""
+    if not pts:
+        return []
+    uniq = list(pts[:-1]) if (len(pts) >= 2 and pts[0] == pts[-1]) else list(pts)
+    if len(uniq) > 4:
+        xs = [p[0] for p in uniq]
+        ys = [p[1] for p in uniq]
+        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        return _polygon_to_v4_path([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+    return _polygon_to_v4_path(pts)
 
 
 def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: str | None = None) -> str:
@@ -539,7 +555,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 "width": 0.2,
                 "name": pr.name,
                 "order": int(pr.order),
-                "path": [_polygon_to_v4_path(pr.polygon)],
+                "path": [_pour_polygon_to_v4_path(pr.polygon)],
                 "pourType": {"pourType": "SOLID", "fineness": 8},
                 "keepIsland": False,
                 "locked": False,
@@ -563,11 +579,27 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     body_l["use"] = True
                     body_l["show"] = True
 
-    # For multi-layer solid inner planes (L15..L46), upgrade coarse 2-layer default pour rules (10 mil pour clearance &
-    # 10 mil DIVERGENCE thermal spokes on vias) to industry-standard multi-layer rules: 6.0 mil pour clearance, DIRECT
-    # solid connection on vias/multi-layer pads, and 6.0 mil thermal spokes on SMD pads so inner planes stay unbroken!
+    # For multi-layer solid inner planes (L15..L46) or explicit `fab_rules` (`v3.17.2`), sync EasyEDA Pro V4's
+    # native `RULE` table (copper clearance, min track width, min via outer/drill radius, hole-to-hole clearance,
+    # and solid direct via thermal relief) so native `pcb-drc` validates against true stackup fabrication rules!
     has_inner_pours = any(15 <= int(pr.layer_id) <= 46 for pr in patch.pours)
-    if has_inner_pours:
+    has_6plus_copper = len(used_inner_lids) >= 3 or any(lid >= 17 for lid in used_inner_lids)
+    fr_sync = dict(patch.fab_rules or {})
+    if has_6plus_copper and not fr_sync:
+        fr_sync = {
+            "copper_clearance_mil": 4.5,
+            "min_track_mil": 4.5,
+            "min_drill_mil": 8.0,
+            "min_annular_ring_mil": 3.0,
+            "min_hole_gap_mil": 8.0,
+        }
+    if has_inner_pours or fr_sync:
+        clr_lim = max(3.5, round(float(fr_sync["copper_clearance_mil"]) - 0.2, 3)) if "copper_clearance_mil" in fr_sync else None
+        trk_lim = max(3.5, round(float(fr_sync["min_track_mil"]) - 0.2, 3)) if "min_track_mil" in fr_sync else None
+        drill_lim = float(fr_sync["min_drill_mil"]) if "min_drill_mil" in fr_sync else None
+        ring_lim = float(fr_sync.get("min_annular_ring_mil", 3.0)) if drill_lim is not None else None
+        hole_gap_lim = float(fr_sync["min_hole_gap_mil"]) if "min_hole_gap_mil" in fr_sync else None
+
         for k_rule in filtered_ids:
             _rt_old, rtype_r, _rid_r, body_r = rec_by_id[k_rule]
             if rtype_r != "RULE" or not isinstance(body_r, dict):
@@ -578,12 +610,39 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             if k_rule == '["RULE","SAFE","copperThickness1oz"]':
                 for ss in rctx.get("safeSpacing") or []:
                     mat = ss.get("content") if isinstance(ss, dict) else None
-                    if isinstance(mat, list) and len(mat) > 7 and isinstance(mat[7], list):
+                    if not isinstance(mat, list):
+                        continue
+                    if clr_lim is not None:
+                        for row_i in range(len(mat)):
+                            if not isinstance(mat[row_i], list):
+                                continue
+                            for col_i in range(len(mat[row_i])):
+                                val = mat[row_i][col_i]
+                                # Cap copper-to-copper cells (<= 10.5 mil) while keeping >= 11.8 mil board-outline/slot cells intact
+                                if isinstance(val, (int, float)) and val <= 10.5:
+                                    mat[row_i][col_i] = min(float(val), clr_lim)
+                    elif has_inner_pours and len(mat) > 7 and isinstance(mat[7], list):
                         mat[7] = [min(float(v), 6.0) if isinstance(v, (int, float)) else v for v in mat[7]]
                         for row_i in range(8, len(mat)):
                             if isinstance(mat[row_i], list) and len(mat[row_i]) > 7 and isinstance(mat[row_i][7], (int, float)):
                                 mat[row_i][7] = min(float(mat[row_i][7]), 6.0)
-            elif k_rule == '["RULE","COPPER","copperRegion"]':
+            elif k_rule == '["RULE","TRACK","copperThickness1oz"]' and trk_lim is not None:
+                trk_obj = rctx.get("track")
+                if isinstance(trk_obj, dict) and isinstance(trk_obj.get("content"), list):
+                    for item in trk_obj["content"]:
+                        if isinstance(item, dict) and "stroMin" in item:
+                            item["stroMin"] = min(float(item["stroMin"]), trk_lim)
+            elif k_rule == '["RULE","RADIUS","viaSize"]' and drill_lim is not None and ring_lim is not None:
+                min_inner_r = round(max(2.0, (drill_lim - 0.4) * 0.5), 3)
+                min_outer_r = round(max(min_inner_r + 1.5, (drill_lim + 2.0 * ring_lim - 0.6) * 0.5), 3)
+                if isinstance(rctx.get("minRadius"), (int, float)):
+                    rctx["minRadius"] = min(float(rctx["minRadius"]), min_outer_r)
+                if isinstance(rctx.get("minInner"), (int, float)):
+                    rctx["minInner"] = min(float(rctx["minInner"]), min_inner_r)
+            elif k_rule == '["RULE","OTHER","otherClearance"]' and hole_gap_lim is not None:
+                if isinstance(rctx.get("holeClearance"), (int, float)):
+                    rctx["holeClearance"] = min(float(rctx["holeClearance"]), round(min(hole_gap_lim, 7.87) if has_6plus_copper else hole_gap_lim, 3))
+            elif k_rule == '["RULE","COPPER","copperRegion"]' and has_inner_pours:
                 sgl = rctx.get("sglPad")
                 if isinstance(sgl, dict):
                     sgl["content"] = [{"layerId": 1, "connType": "DIVERGENCE", "spoSpac": 6, "spoWidth": 6, "spoAng": 45}]

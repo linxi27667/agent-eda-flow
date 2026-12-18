@@ -4556,6 +4556,17 @@ def run_pcb_route_file(
                     snapped_fr_tracks.append(t_it)
             all_fr_tracks = snapped_fr_tracks
 
+            fab_rules_patch = (
+                {
+                    "copper_clearance_mil": board_plan.fabrication.copper_clearance_mil,
+                    "min_track_mil": board_plan.fabrication.min_track_mil,
+                    "min_drill_mil": board_plan.fabrication.min_drill_mil,
+                    "min_annular_ring_mil": board_plan.fabrication.min_annular_ring_mil,
+                    "min_hole_gap_mil": board_plan.fabrication.min_hole_gap_mil,
+                }
+                if board_plan is not None
+                else None
+            )
             patch_fr = PcbPatch(
                 clear_existing_tracks=True,
                 clear_existing_vias=True,
@@ -4563,6 +4574,7 @@ def run_pcb_route_file(
                 tracks=all_fr_tracks,
                 vias=dedup_fr_vias,
                 pours=fr_pours,
+                fab_rules=fab_rules_patch,
             )
             written_fr = write_pcb_patch(project_path, patch_fr, out_path=out_path, target_pcb_uuid=pcb.uuid)
             from .provenance import record_build_provenance
@@ -4691,6 +4703,17 @@ def run_pcb_route_file(
         dedup_vias.append(v_item)
     all_vias = dedup_vias
 
+    fab_rules_bi = (
+        {
+            "copper_clearance_mil": board_plan.fabrication.copper_clearance_mil,
+            "min_track_mil": board_plan.fabrication.min_track_mil,
+            "min_drill_mil": board_plan.fabrication.min_drill_mil,
+            "min_annular_ring_mil": board_plan.fabrication.min_annular_ring_mil,
+            "min_hole_gap_mil": board_plan.fabrication.min_hole_gap_mil,
+        }
+        if board_plan is not None
+        else None
+    )
     patch = PcbPatch(
         clear_existing_tracks=True,
         clear_existing_vias=True,
@@ -4698,6 +4721,7 @@ def run_pcb_route_file(
         tracks=all_tracks,
         vias=all_vias,
         pours=pours,
+        fab_rules=fab_rules_bi,
     )
     from .provenance import check_artifact_freshness, record_build_provenance
 
