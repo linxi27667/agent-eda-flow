@@ -1108,3 +1108,49 @@ def test_v317_routing_unshackling_locked_tracks_and_6l_rules(tmp_path: Path) -> 
     assert res6["connections_routed"] == res6["connections_total"]
     assert res6["vias"], "Expected a cross-layer via for Top->Bottom SIG_6L"
     assert all(v.via_d <= 15.0 and v.hole_d <= 8.5 for v in res6["vias"])
+
+    # 3. Dual-side 6L EMI keepouts: bottom-mounted X1 crystal & L1 buck inductor must NEVER emit a TRACK
+    #    keepout on X1's own mounting layer (layer 2) or over opposite-side TopLayer LED2 (layer 1)!
+    from agent_eda_flow.pcb_placer import synthesize_emc_keepouts_and_slots
+
+    x1_bot = PcbComponent(
+        comp_id="cx1", designator="X1", layer_id=2, x=500.0, y=500.0, angle=0.0,
+        pads=[
+            PcbPad("1", "1", "OSC_IN", 2, 460.0, 500.0, 35.0, 35.0, 0.0),
+            PcbPad("3", "3", "OSC_OUT", 2, 540.0, 500.0, 35.0, 35.0, 0.0),
+        ],
+        bbox=(435.0, 450.0, 565.0, 550.0), value="25MHz",
+    )
+    l1_bot = PcbComponent(
+        comp_id="cl1", designator="L1", layer_id=2, x=900.0, y=500.0, angle=0.0,
+        pads=[
+            PcbPad("1", "1", "SW", 2, 810.0, 500.0, 55.0, 110.0, 0.0),
+            PcbPad("2", "2", "VDD", 2, 990.0, 500.0, 55.0, 110.0, 0.0),
+        ],
+        bbox=(780.0, 420.0, 1020.0, 580.0), value="4.7uH",
+    )
+    led2_top = PcbComponent(
+        comp_id="cled2", designator="LED2", layer_id=1, x=900.0, y=500.0, angle=0.0,
+        pads=[
+            PcbPad("1", "1", "LED_DIN", 1, 880.0, 500.0, 30.0, 30.0, 0.0),
+            PcbPad("2", "2", "LED_DOUT", 1, 920.0, 500.0, 30.0, 30.0, 0.0),
+        ],
+        bbox=(860.0, 470.0, 940.0, 530.0), value="WS2812B",
+    )
+    pcb_emi6 = ParsedPcb(
+        title="v317_emi6", uuid="u_emi6",
+        board_bbox=(0.0, 0.0, 1400.0, 1100.0),
+        board_outline=[(0.0, 0.0), (1400.0, 0.0), (1400.0, 1100.0), (0.0, 1100.0)],
+        cutouts=[], layers={1: {}, 2: {}, 15: {}, 16: {}, 17: {}, 18: {}},
+        nets={"OSC_IN", "OSC_OUT", "SW", "VDD", "LED_DIN", "LED_DOUT"},
+        components={"X1": x1_bot, "L1": l1_bot, "LED2": led2_top},
+        tracks=[], vias=[], regions=[], pours=[], poured_count=0, silk_texts=[],
+    )
+    regs6, _slots6 = synthesize_emc_keepouts_and_slots(pcb_emi6)
+    # X1 on BottomLayer must have NO TRACK keepout on BottomLayer (layer 2)!
+    assert not any(
+        r.layer_id == 2 and "X1" in r.name and "TRACK" in r.prohibit_types for r in regs6
+    )
+    # L1 on BottomLayer must have NO keepout on TopLayer (layer 1) trapping LED2!
+    assert not any(r.layer_id == 1 and "L1" in r.name for r in regs6)
+    assert any(r.layer_id == 2 and r.name == "BUCK_SLVA477_BELLY_L2_L1" for r in regs6)

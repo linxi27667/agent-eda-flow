@@ -1644,9 +1644,44 @@ def synthesize_emc_keepouts_and_slots(
             relay_hv_nets_by_ref[des] = set(rinfo["hv_nets"])
             hv_nets.update(rinfo["hv_nets"])
 
+    has_6layer = len(copper_layers) >= 6
+
+    # Precompute world pad boxes per copper layer so auto-synthesized EMI TRACK keepouts
+    # NEVER land on top of a crystal's own pads or an opposite-side component's pads!
+    world_pads_by_layer: dict[int, list[tuple[float, float, float, float]]] = {}
+    for p_des, p_comp in pcb.components.items():
+        if placements and p_des in placements:
+            px_c, py_c, pang_c, plid_c = placements[p_des]
+            rot90_c = int(round(abs(pang_c - p_comp.angle))) % 180 == 90
+            for pad_c in p_comp.pads:
+                odx_c, ody_c = _rotated_pad_offset(pad_c.x - p_comp.x, pad_c.y - p_comp.y, p_comp.angle, pang_c)
+                pwx = px_c + odx_c
+                pwy = py_c + ody_c
+                pw_c = pad_c.height if rot90_c else pad_c.width
+                ph_c = pad_c.width if rot90_c else pad_c.height
+                t_lids = (1, 2) if pad_c.layer_id == 12 else (int(plid_c),)
+                for tl in t_lids:
+                    world_pads_by_layer.setdefault(tl, []).append(
+                        (pwx - pw_c / 2.0, pwy - ph_c / 2.0, pwx + pw_c / 2.0, pwy + ph_c / 2.0)
+                    )
+        else:
+            for pad_c in p_comp.pads:
+                t_lids = (1, 2) if pad_c.layer_id == 12 else (pad_c.layer_id if pad_c.layer_id in {1, 2} else 1,)
+                for tl in t_lids:
+                    world_pads_by_layer.setdefault(tl, []).append(
+                        (pad_c.x - pad_c.width / 2.0, pad_c.y - pad_c.height / 2.0, pad_c.x + pad_c.width / 2.0, pad_c.y + pad_c.height / 2.0)
+                    )
+
+    def _rect_hits_layer_pad(rx0: float, ry0: float, rx1: float, ry1: float, lid_chk: int, pad_margin: float = 8.0) -> bool:
+        for px0, py0, px1, py1 in world_pads_by_layer.get(lid_chk, ()):
+            if min(rx1 + pad_margin, px1) > max(rx0 - pad_margin, px0) and min(ry1 + pad_margin, py1) > max(ry0 - pad_margin, py0):
+                return True
+        return False
+
     for des, comp in sorted(pcb.components.items()):
         if placements and des in placements:
             cx, cy, ang, _lid = placements[des]
+            mount_lid = int(_lid) if int(_lid) in {1, 2} else 1
             w, h = _rotated_comp_size(comp, ang)
             rot90 = int(round(abs(ang - comp.angle))) % 180 == 90
             pads_world = [
@@ -1661,12 +1696,14 @@ def synthesize_emc_keepouts_and_slots(
             ]
         else:
             cx, cy = comp.x, comp.y
+            mount_lid = comp.layer_id if comp.layer_id in {1, 2} else 1
             w, h = _comp_size(comp)
             pads_world = [(p.x, p.y, p.width, p.height, p.net) for p in comp.pads]
+        opp_lid = 2 if mount_lid == 1 else 1
 
         u_des = des.upper()
 
-        # (1) ST AN2867 §7.2 Full-Cluster `{X + C_L1 + C_L2}` Crystal / Oscillator Stack (NEVER cut L2=15!)
+        # (1) ST AN2867 §7.2 Full-Cluster `{X + C_L1 + C_L2}` Crystal / Oscillator Stack (layer-aware for dual-side & 6L!)
         if u_des.startswith(("X", "Y")) and des in xtal_clusters:
             cl_members = [
                 m
@@ -1685,13 +1722,13 @@ def synthesize_emc_keepouts_and_slots(
             halo1, halo34 = 14.0, 20.0
             regions.append(
                 RegionSpec(
-                    layer_id=1,
+                    layer_id=mount_lid,
                     polygon=_rect_poly(kx0 - halo1, ky0 - halo1, kx1 + halo1, ky1 + halo1),
                     prohibit_types=["COPPER", "PLANE"],
-                    name=f"XTAL_AN2867_L1_{des}",
+                    name=f"XTAL_AN2867_L1_{des}" if mount_lid == 1 else f"XTAL_AN2867_L{mount_lid}_{des}",
                 )
             )
-            if has_4layer:
+            if has_4layer and not has_6layer:
                 regions.append(
                     RegionSpec(
                         layer_id=16,
@@ -1700,26 +1737,28 @@ def synthesize_emc_keepouts_and_slots(
                         name=f"XTAL_AN2867_L3_{des}",
                     )
                 )
-            if 2 in copper_layers:
+            if opp_lid in copper_layers and not has_6layer and not _rect_hits_layer_pad(
+                kx0 - halo34, ky0 - halo34, kx1 + halo34, ky1 + halo34, opp_lid
+            ):
                 regions.append(
                     RegionSpec(
-                        layer_id=2,
+                        layer_id=opp_lid,
                         polygon=_rect_poly(kx0 - halo34, ky0 - halo34, kx1 + halo34, ky1 + halo34),
                         prohibit_types=["COMPONENT", "TRACK", "COPPER", "PLANE"],
-                        name=f"XTAL_AN2867_L4_{des}",
+                        name=f"XTAL_AN2867_L4_{des}" if opp_lid == 2 else f"XTAL_AN2867_OPP_L{opp_lid}_{des}",
                     )
                 )
         elif u_des.startswith("X"):
             halo1, halo34 = 16.0, 24.0
             regions.append(
                 RegionSpec(
-                    layer_id=1,
+                    layer_id=mount_lid,
                     polygon=_rect_poly(cx - w / 2 - halo1, cy - h / 2 - halo1, cx + w / 2 + halo1, cy + h / 2 + halo1),
                     prohibit_types=["COPPER", "PLANE"],
-                    name=f"XTAL_AN2867_L1_{des}",
+                    name=f"XTAL_AN2867_L1_{des}" if mount_lid == 1 else f"XTAL_AN2867_L{mount_lid}_{des}",
                 )
             )
-            if has_4layer:
+            if has_4layer and not has_6layer:
                 regions.append(
                     RegionSpec(
                         layer_id=16,
@@ -1728,24 +1767,26 @@ def synthesize_emc_keepouts_and_slots(
                         name=f"XTAL_AN2867_L3_{des}",
                     )
                 )
-            if 2 in copper_layers:
+            if opp_lid in copper_layers and not has_6layer and not _rect_hits_layer_pad(
+                cx - w / 2 - halo34, cy - h / 2 - halo34, cx + w / 2 + halo34, cy + h / 2 + halo34, opp_lid
+            ):
                 regions.append(
                     RegionSpec(
-                        layer_id=2,
+                        layer_id=opp_lid,
                         polygon=_rect_poly(cx - w / 2 - halo34, cy - h / 2 - halo34, cx + w / 2 + halo34, cy + h / 2 + halo34),
                         prohibit_types=["COMPONENT", "TRACK", "COPPER", "PLANE"],
-                        name=f"XTAL_AN2867_L4_{des}",
+                        name=f"XTAL_AN2867_L4_{des}" if opp_lid == 2 else f"XTAL_AN2867_OPP_L{opp_lid}_{des}",
                     )
                 )
 
-        # (2) TI SLVA477 Buck Shielded Power Inductor (body L1 no-pour + pad-inset central belly no-wires; NEVER cut L2=15!)
+        # (2) TI SLVA477 Buck Shielded Power Inductor (layer-aware for dual-side & 6L dual-GND isolation!)
         elif u_des.startswith("L") and not u_des.startswith("LED") and max(w, h) >= 120.0:
             regions.append(
                 RegionSpec(
-                    layer_id=1,
+                    layer_id=mount_lid,
                     polygon=_rect_poly(cx - w / 2 - 8.0, cy - h / 2 - 8.0, cx + w / 2 + 8.0, cy + h / 2 + 8.0),
                     prohibit_types=["COPPER", "PLANE"],
-                    name=f"BUCK_SLVA477_BODY_L1_{des}",
+                    name=f"BUCK_SLVA477_BODY_L{mount_lid}_{des}",
                 )
             )
             if len(pads_world) == 2:
@@ -1762,7 +1803,10 @@ def synthesize_emc_keepouts_and_slots(
                     gy0, gy1 = by_max + 18.0, ty_min - 18.0
                 if gx1 - gx0 >= 20.0 and gy1 - gy0 >= 20.0:
                     belly_poly = _rect_poly(gx0, gy0, gx1, gy1)
-                    for blid in [lid for lid in (1, 16, 2) if lid in copper_layers]:
+                    belly_lids = [mount_lid] if has_6layer else [lid for lid in (1, 16, 2) if lid in copper_layers]
+                    for blid in belly_lids:
+                        if blid != mount_lid and _rect_hits_layer_pad(gx0, gy0, gx1, gy1, blid):
+                            continue
                         regions.append(
                             RegionSpec(
                                 layer_id=blid,
