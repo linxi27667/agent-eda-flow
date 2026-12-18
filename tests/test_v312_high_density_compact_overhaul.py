@@ -1322,3 +1322,177 @@ def test_v318_island_free_pours_full_field_ground_stitch_and_surgical_patch(tmp_
     assert pres["applied"]["added_regions"] >= 2
     assert pres["applied"]["added_pours"] == 1
 
+
+def test_v319_multi_rail_split_power_xray_inspector_and_custom_layer_freedom(tmp_path: Path):
+    """v3.19: True N-vertex POUR polygons, multi-rail split power plane + seam audit, spatial X-ray inspector,
+    concise board-plan.json (routing_layers, per-net custom vias, optional source), and 53-tool MCP invariance."""
+    from agent_eda_flow.board_plan import load_board_plan
+    from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad, PcbPour, PcbTrack
+    from agent_eda_flow.mcp_server import TOOLS, dispatch_tool
+    from agent_eda_flow.pcb_inspector import inspect_pcb_spatial, plan_split_power_planes
+    from agent_eda_flow.pcb_router import synthesize_post_route_fanout_and_pours
+    from agent_eda_flow.pcb_writer import PourSpec, _pour_polygon_to_v4_path, apply_pcb_patch_dict
+    from agent_eda_flow.sch_builder import build_schematic_from_spec
+    from agent_eda_flow.specctra_dsn import export_pcb_to_dsn
+
+    # 1. N-vertex L-shaped / chamfered POUR polygon MUST be preserved verbatim (not collapsed to 4-corner rect!)
+    l_shape = [(100.0, 100.0), (500.0, 100.0), (500.0, 300.0), (300.0, 300.0), (300.0, 500.0), (100.0, 500.0)]
+    v4_l = _pour_polygon_to_v4_path(l_shape, force_rect=False)
+    assert v4_l[2] == "L" and len(v4_l) == 15  # 6-vertex closed L-polygon preserved (x0,y0,'L', 6 pairs)!
+    v4_rect = _pour_polygon_to_v4_path(l_shape, force_rect=True)
+    assert v4_rect[2] == "L" and len(v4_rect) == 11  # force_rect still collapses full-board rounded outlines cleanly!
+
+    # 2. Build a synthetic 6-layer multi-rail PCB (VDD_3V3_DIG + VBUS_5V + AVCC_5V_AUD + AGND + GND + HS seam trace)
+    comps: dict[str, PcbComponent] = {}
+    for k in range(12):
+        cx = 200.0 + (k % 6) * 180.0
+        cy = 200.0 + (k // 6) * 600.0
+        comps[f"D{k}"] = PcbComponent(
+            f"cd{k}", f"D{k}", 1, cx, cy, 0.0,
+            pads=[
+                PcbPad("1", "VDD", "VDD_3V3_DIG", 1, cx - 20, cy, 20, 20, 0.0),
+                PcbPad("2", "GND", "GND", 1, cx + 20, cy, 20, 20, 0.0),
+            ],
+            bbox=(cx - 35, cy - 15, cx + 35, cy + 15), value="DIG",
+        )
+    for k in range(8):
+        cx = 160.0 + (k % 4) * 110.0
+        cy = 420.0 + (k // 4) * 100.0
+        comps[f"V{k}"] = PcbComponent(
+            f"cv{k}", f"V{k}", 1, cx, cy, 0.0,
+            pads=[
+                PcbPad("1", "5V", "VBUS_5V", 1, cx - 18, cy, 20, 20, 0.0),
+                PcbPad("2", "GND", "GND", 1, cx + 18, cy, 20, 20, 0.0),
+            ],
+            bbox=(cx - 32, cy - 15, cx + 32, cy + 15), value="PWR",
+        )
+    for k in range(8):
+        cx = 920.0 + (k % 4) * 100.0
+        cy = 440.0 + (k // 4) * 110.0
+        comps[f"A{k}"] = PcbComponent(
+            f"ca{k}", f"A{k}", 1, cx, cy, 0.0,
+            pads=[
+                PcbPad("1", "AVCC", "AVCC_5V_AUD", 1, cx - 18, cy, 20, 20, 0.0),
+                PcbPad("2", "AGND", "AGND", 1, cx + 18, cy, 20, 20, 0.0),
+            ],
+            bbox=(cx - 32, cy - 15, cx + 32, cy + 15), value="AUD",
+        )
+    # High-speed SPI clock track on L3 (16) crossing the VBUS_5V island right seam on L4 (17)
+    hs_seam_trk = PcbTrack("t_clk", "SPI1_SCK", 16, 420.0, 460.0, 750.0, 460.0, 5.0)
+    pcb6 = ParsedPcb(
+        title="v319_split", uuid="u_v319",
+        board_bbox=(0.0, 0.0, 1500.0, 1100.0),
+        board_outline=[(0.0, 0.0), (1500.0, 0.0), (1500.0, 1100.0), (0.0, 1100.0)],
+        cutouts=[], layers={1: {}, 2: {}, 15: {}, 16: {}, 17: {}, 18: {}},
+        nets={"VDD_3V3_DIG", "VBUS_5V", "AVCC_5V_AUD", "GND", "AGND", "SPI1_SCK"},
+        components=comps, tracks=[hs_seam_trk], vias=[], regions=[],
+        pours=[PcbPour("p1", "GND", 15, "POUR_L2", (20.0, 20.0, 1480.0, 1080.0))],
+        poured_count=0, silk_texts=[],
+    )
+
+    # 3. Spatial X-ray inspector views (`summary`, `power`, `nets`, `components`, `region`, `islands`)
+    pw = inspect_pcb_spatial(pcb6, view="power")
+    assert pw["view"] == "power"
+    assert pw["suggested_split_power_plan"]["primary_net"] == "VDD_3V3_DIG"
+    assert set(pw["suggested_split_power_plan"]["secondary_nets"]) == {"VBUS_5V", "AVCC_5V_AUD"}
+    assert pw["suggested_split_power_plan"]["seam_crossing_count"] >= 1
+    assert inspect_pcb_spatial(pcb6, view="summary")["components"]["total"] == len(comps)
+    assert inspect_pcb_spatial(pcb6, view="nets", net_filter="VBUS")["count"] == 1
+    assert inspect_pcb_spatial(pcb6, view="components", side_filter="top")["count"] == len(comps)
+    assert len(inspect_pcb_spatial(pcb6, view="region", rect_mm=(0.0, 0.0, 20.0, 20.0))["components"]) >= 1
+
+    # 4. Split power plane synthesis + AGND island + multi-rail Dog-Bone & island anchor vias
+    sp = plan_split_power_planes(pcb6, include_agnd_island=True)
+    l4_pours = [pr for pr in sp["pours"] if pr.layer_id == 17]
+    assert len(l4_pours) == 3  # 2 chamfered 8-vertex secondary islands + 1 primary background
+    assert all(len(pr.polygon) == 8 for pr in l4_pours if pr.net != "VDD_3V3_DIG")
+    assert sp["agnd_island"] is not None and sp["agnd_island"]["layer_id"] == 18
+
+    fp_split = synthesize_post_route_fanout_and_pours(pcb6, split_power_plane=True, include_agnd_island=True)
+    poured_l4_nets = {pr.net for pr in fp_split["pours"] if pr.layer_id == 17}
+    assert poured_l4_nets == {"VDD_3V3_DIG", "VBUS_5V", "AVCC_5V_AUD"}
+    assert any(pr.layer_id == 18 and pr.net == "AGND" for pr in fp_split["pours"])
+    via_nets_added = {v.net for v in fp_split["fanout_vias"]}
+    assert {"VDD_3V3_DIG", "VBUS_5V", "AVCC_5V_AUD", "GND"} <= via_nets_added
+
+    # 5. Concise board-plan.json (optional source, custom routing_layers, per-net custom via_od/drill -> DSN!)
+    bp_file = tmp_path / "v319_plan.json"
+    bp_file.write_text(
+        json.dumps(
+            {
+                "schema": "agent-eda-flow/board-plan/v1",
+                "stackup": "JLC06161H-3313",
+                "notes": "AI-authored concise plan without repetitive source boilerplate",
+                "auto_split_power": True,
+                "include_agnd_island": True,
+                "routing_layers": [1, 16, 17, 2],
+                "fabrication": {
+                    "min_track_mil": 4.5,
+                    "copper_clearance_mil": 4.5,
+                    "edge_clearance_mil": 15.0,
+                    "min_drill_mil": 8.0,
+                    "min_hole_gap_mil": 10.0,
+                    "min_annular_ring_mil": 3.0,
+                },
+                "nets": [
+                    {
+                        "name": "VBUS_5V",
+                        "min_width_mil": 18.0,
+                        "layers": [1, 16, 17, 2],
+                        "via_od_mil": 22.0,
+                        "via_drill_mil": 12.0,
+                        "basis": "High-current 5V rail with 22/12 mil heavy vias",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bp = load_board_plan(bp_file)
+    assert bp.auto_split_power is True and bp.include_agnd_island is True
+    assert bp.routing_layers == (1, 16, 17, 2)
+    dsn_out = tmp_path / "v319_custom.dsn"
+    dsn_res = export_pcb_to_dsn(pcb6, dsn_out, board_plan=bp)
+    assert dsn_res["routing_layers"] == [1, 16, 17, 2]
+    assert "via_mil_22_12" in dsn_res["custom_vias"]
+    dsn_txt = dsn_out.read_text(encoding="utf-8")
+    assert "Inner3" in dsn_txt and "via_mil_22_12" in dsn_txt
+
+    # 6. MCP 53-tool invariant + inspect_view & surgical_patch via MCP!
+    assert len(TOOLS) == 53
+    mini_spec = {
+        "board_name": "V319McpTest",
+        "preset": "carbon-a4",
+        "board": {"width": 1200, "height": 900, "layers": 6},
+        "sheets": ["01_电源"],
+        "blocks": [{"sheet": 1, "title": "电源", "parts": ["R1", "C1"], "keep_intact": True}],
+        "parts": [
+            {"id": "R1", "symbol": "RES", "footprint": "R0402", "value": "10k", "pins": {"1": "VBUS_5V", "2": "GND"}},
+            {"id": "C1", "symbol": "CAP", "footprint": "C0402", "value": "100nF", "pins": {"1": "VBUS_5V", "2": "GND"}},
+        ],
+    }
+    pdir = tmp_path / "v319_mcp_proj"
+    assert build_schematic_from_spec(mini_spec, pdir, use_client_lib=False, auto_hydrate=False)["ok"]
+    mcp_ins = dispatch_tool("eda_plan_init", {"project_path": str(pdir), "inspect_view": "power"})
+    assert mcp_ins["view"] == "power"
+    mcp_sp = dispatch_tool(
+        "eda_pcb_pour_and_fanout",
+        {
+            "project_path": str(pdir),
+            "surgical_patch": {
+                "add_pours": [
+                    {
+                        "net": "VBUS_5V",
+                        "layer": 17,
+                        "name": "POUR_L4_CUSTOM_L",
+                        "polygon_mm": [[4.0, 4.0], [18.0, 4.0], [18.0, 12.0], [10.0, 12.0], [10.0, 18.0], [4.0, 18.0]],
+                    }
+                ]
+            },
+        },
+    )
+    assert mcp_sp["ok"] is True and mcp_sp["applied"]["added_pours"] == 1
+    assert PourSpec("VBUS_5V", 17, l_shape, "T", force_rect=False).force_rect is False
+    assert apply_pcb_patch_dict is not None
+
+

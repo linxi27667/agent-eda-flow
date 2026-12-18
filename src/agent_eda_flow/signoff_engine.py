@@ -44,7 +44,7 @@ from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
 
 HIGH_SPEED_NET_RE = re.compile(
-    r"(CLK|ETH_|RMII_|USB_|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|SDMMC\d*_|QSPI|QUADSPI|FLASH_C|FMC_|SDRAM_|SAI\d*_|CAN_|RS485_|485_|SPI_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
+    r"(CLK|SCK|ETH_|RMII_|USB_|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|SDMMC\d*_|QSPI|QUADSPI|FLASH_C|FMC_|SDRAM_|SAI\d*_|I2S\d*_|CAN_|RS485_|485_|SPI\d*_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
     re.IGNORECASE,
 )
 POWER_OR_GND_RE = re.compile(

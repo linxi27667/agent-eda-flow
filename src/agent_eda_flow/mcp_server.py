@@ -226,18 +226,22 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_pour_and_fanout",
-        "description": "Synthesize post-route Dog-Bone vias (24/12 mil on 2-4L, 14/8 mil free vias on 6L+), EP thermal vias, stackup-aware full-field GND stitching vias, and multi-layer positive POUR zones (fineness=3 island-free default, honors board-plan.json pours/outer_layer_gnd_pour/pour_l3_gnd).",
+        "description": "Synthesize post-route Dog-Bone vias (24/12 mil on 2-4L, 14/8 mil free vias on 6L+), EP thermal vias, stackup-aware full-field GND stitching vias, and multi-layer/multi-rail split POUR zones (supports split_power_plane, include_agnd_island, arbitrary N-vertex custom_pours, or direct surgical_patch JSON mutations).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
-                "plan_path": {"type": "string", "description": "Optional board-plan.json with custom pours/stitching/outer_layer_gnd_pour"},
+                "plan_path": {"type": "string", "description": "Optional board-plan.json with custom pours/stitching/auto_split_power/outer_layer_gnd_pour"},
                 "outer_layer_gnd_pour": {"type": "string", "enum": ["both", "top-only", "bottom-only", "none"]},
                 "pour_l3_gnd": {"type": "boolean", "description": "Pour GND shield on L3 (Inner2) for 6L+ boards (default true)"},
                 "interior_stitch_pitch_mil": {"type": "number", "description": "Interior GND stitching grid pitch in mil (default auto 180 6L+ / 260 4L; 0 disables)"},
                 "include_stitch": {"type": "boolean"},
                 "fineness": {"type": "integer", "description": "EasyEDA Pro POUR fineness (default 3, avoids copper slivers)"},
+                "split_power_plane": {"type": "boolean", "description": "Partition inner power plane (L4 on 6L+, L3 on 4L) into multi-rail chamfered copper islands using EasyEDA Pro V4 POUR.order priority"},
+                "include_agnd_island": {"type": "boolean", "description": "Carve an isolated AGND copper island on inner ground plane"},
+                "custom_pours": {"type": "array", "items": {"type": "object"}, "description": "Explicit Agent-authored POUR specs with arbitrary N-vertex polygon_mm/polygon_mil/rect_mm, net, layer_id, order, fineness"},
+                "surgical_patch": {"type": "object", "description": "Direct surgical PCB JSON patch (move components, add/remove tracks/vias/pours/keepouts, set outline) applied verbatim without overwriting untouched copper"},
             },
             "required": ["project_path"],
         },
@@ -581,13 +585,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_plan_init",
-        "description": "Auto-discover functional macro zones, human-seeded golden islands, isomorphic N-channel arrays (e.g. 10x Opto, 6x PMOS, 4x Relay), crossed symmetric RF/relay ports, 2D ASCII floorplan table & starter board-plan.json.",
+        "description": "Auto-discover functional macro zones, isomorphic N-channel arrays, 2D floorplan & starter board-plan.json — OR pass inspect_view ('summary'|'power'|'nets'|'components'|'islands'|'region') for spatial X-ray PCB inspection and multi-rail split-power planning.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
                 "out_plan_path": {"type": "string"},
+                "inspect_view": {"type": "string", "enum": ["summary", "power", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
+                "inspect_net": {"type": "string", "description": "Net substring filter for inspect_view='nets'"},
+                "inspect_side": {"type": "string", "enum": ["top", "bottom"], "description": "Side filter for inspect_view='components'"},
+                "inspect_rect_mm": {"type": "array", "items": {"type": "number"}, "description": "[x1, y1, x2, y2] mm query box for inspect_view='region'"},
             },
             "required": ["project_path"],
         },
@@ -990,6 +998,10 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             interior_stitch_pitch_mil=float(args["interior_stitch_pitch_mil"]) if args.get("interior_stitch_pitch_mil") is not None else None,
             include_stitch=bool(args.get("include_stitch", True)),
             fineness=int(args.get("fineness", 3)),
+            split_power_plane=args.get("split_power_plane"),
+            include_agnd_island=args.get("include_agnd_island"),
+            custom_pours=args.get("custom_pours"),
+            surgical_patch=args.get("surgical_patch"),
         )
     if name == "eda_pcb_silk_align":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -1208,6 +1220,22 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         fw_p = Path(args["firmware_path"]) if args.get("firmware_path") else None
         return verify_firmware_pin_contract(enet, fw_p, mcu_des=args.get("mcu_des"))
     if name == "eda_plan_init":
+        if args.get("inspect_view"):
+            from .pcb_inspector import run_pcb_inspect_file
+
+            raw_rect = args.get("inspect_rect_mm")
+            rect_t = (
+                (float(raw_rect[0]), float(raw_rect[1]), float(raw_rect[2]), float(raw_rect[3]))
+                if isinstance(raw_rect, list) and len(raw_rect) == 4
+                else None
+            )
+            return run_pcb_inspect_file(
+                Path(args["project_path"]),
+                view=str(args["inspect_view"]),
+                net_filter=args.get("inspect_net"),
+                side_filter=args.get("inspect_side"),
+                rect_mm=rect_t,
+            )
         arch = compile_board_architecture(
             Path(args["project_path"]),
             stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),

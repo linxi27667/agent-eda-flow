@@ -1482,10 +1482,24 @@ def build_schematic_from_spec(
                 frame_options.get("tightGrid")
                 or str(frame_options.get("zoneStroke") or "").strip().upper() == "SOLID"
             )
+            preserve_order = bool(
+                frame_options.get("preserveBlockOrder")
+                or frame_options.get("preserve_block_order")
+                or spec.get("preserve_block_order")
+            )
+            raw_sp = frame_options.get("sheetPapers") or frame_options.get("sheet_papers") or spec.get("sheet_papers") or {}
+            resolved_sheet_papers: dict[str, tuple[int, int]] = {}
+            if isinstance(raw_sp, dict):
+                for sp_k, sp_v in raw_sp.items():
+                    sp_tag = str(sp_v).strip().upper()
+                    if sp_tag in paper_limits and sp_tag != "A4-A3":
+                        resolved_sheet_papers[str(sp_k)] = paper_limits[sp_tag]
             built_sheet_names = pack_printed_sheets(
                 draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
                 paper_mode=paper,
                 tight_grid=tight_grid,
+                preserve_block_order=preserve_order,
+                sheet_papers=resolved_sheet_papers or None,
             )
             draft_design["sheets"] = len(built_sheet_names)
             draft_design["sheetNames"] = built_sheet_names

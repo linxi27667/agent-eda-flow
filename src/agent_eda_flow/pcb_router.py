@@ -2403,6 +2403,9 @@ def synthesize_post_route_fanout_and_pours(
     outer_layer_gnd_pour: str | None = None,
     pour_l3_gnd: bool | None = None,
     pour_fineness: int = 3,
+    split_power_plane: bool | None = None,
+    include_agnd_island: bool | None = None,
+    custom_pours: list[PourSpec] | None = None,
     only_plane_nets: set[str] | None = None,
     skip_comp_refs: set[str] | None = None,
     only_pad_ids: set[int] | None = None,
@@ -2505,6 +2508,140 @@ def synthesize_post_route_fanout_and_pours(
 
     primary_4l_pwr = _select_primary_4l_power_net(all_pads) if is_4layer else None
     hv_pads_all = [p for c in pcb.components.values() for p in c.pads if is_hv_net_name(p.net)]
+
+    # v3.19: Pre-plan copper pours (custom / board_plan / auto split-power islands / default) BEFORE plane fanout
+    # so multi-rail split power islands and optional AGND islands all receive vertical Dog-Bone & anchor vias!
+    p_in = max(20.0, (fab_bp.edge_clearance_mil + 5.0) if fab_bp is not None else 30.0)
+    full_poly = inset_board_polygon(pcb.board_outline, p_in, bbox=pcb.board_bbox)
+    eff_outer = (
+        str(outer_layer_gnd_pour).strip().lower()
+        if outer_layer_gnd_pour is not None
+        else (board_plan.outer_layer_gnd_pour if board_plan is not None else "both")
+    )
+    eff_l3_gnd = (
+        bool(pour_l3_gnd)
+        if pour_l3_gnd is not None
+        else (board_plan.pour_l3_gnd if board_plan is not None else True)
+    )
+    eff_fine = int(pour_fineness)
+    eff_split_power = (
+        bool(split_power_plane)
+        if split_power_plane is not None
+        else (bool(board_plan.auto_split_power) if board_plan is not None else False)
+    )
+    eff_agnd_island = (
+        bool(include_agnd_island)
+        if include_agnd_island is not None
+        else (bool(board_plan.include_agnd_island) if board_plan is not None else False)
+    )
+
+    planned_pours: list[PourSpec] = []
+    split_power_report: dict[str, Any] | None = None
+    if custom_pours:
+        planned_pours = list(custom_pours)
+    elif board_plan is not None and board_plan.pours:
+        for pp in board_plan.pours:
+            has_explicit_poly = len(pp.polygon_mil) >= 3
+            ppoly = list(pp.polygon_mil) if has_explicit_poly else full_poly
+            planned_pours.append(
+                PourSpec(
+                    net=pp.net,
+                    layer_id=pp.layer_id,
+                    polygon=ppoly,
+                    name=pp.name,
+                    order=pp.order,
+                    fineness=pp.fineness,
+                    keep_island=pp.keep_island,
+                    force_rect=(not has_explicit_poly),
+                )
+            )
+    elif "GND" in pcb.nets:
+        if eff_outer in {"both", "top-only"}:
+            planned_pours.append(PourSpec(net="GND", layer_id=1, polygon=full_poly, name="POUR_L1_GND", order=8, fineness=eff_fine, force_rect=True))
+        if eff_outer in {"both", "bottom-only"}:
+            planned_pours.append(
+                PourSpec(
+                    net="GND",
+                    layer_id=2,
+                    polygon=full_poly,
+                    name="POUR_L6_GND" if is_6layer else "POUR_L4_GND",
+                    order=8,
+                    fineness=eff_fine,
+                    force_rect=True,
+                )
+            )
+        if is_6layer:
+            planned_pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0, fineness=eff_fine, force_rect=True))
+            if eff_l3_gnd and 16 in copper_layers:
+                planned_pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND", order=8, fineness=eff_fine, force_rect=True))
+            if eff_split_power:
+                from .pcb_inspector import plan_split_power_planes
+
+                sp = plan_split_power_planes(
+                    pcb,
+                    power_layer_id=17,
+                    include_agnd_island=eff_agnd_island,
+                    agnd_layer_id=18,
+                    fineness=eff_fine,
+                    edge_inset_mil=p_in,
+                )
+                if sp["pours"]:
+                    planned_pours.extend(sp["pours"])
+                    split_power_report = {k: v for k, v in sp.items() if k != "pours"}
+                elif primary_4l_pwr is not None:
+                    planned_pours.append(PourSpec(net=primary_4l_pwr, layer_id=17, polygon=full_poly, name=f"POUR_L4_{primary_4l_pwr}", order=0, fineness=eff_fine, force_rect=True))
+            elif primary_4l_pwr is not None:
+                planned_pours.append(PourSpec(net=primary_4l_pwr, layer_id=17, polygon=full_poly, name=f"POUR_L4_{primary_4l_pwr}", order=0, fineness=eff_fine, force_rect=True))
+            else:
+                planned_pours.append(PourSpec(net="GND", layer_id=17, polygon=full_poly, name="POUR_L4_GND_SHIELD", order=10, fineness=eff_fine, force_rect=True))
+            planned_pours.append(
+                PourSpec(
+                    net="GND",
+                    layer_id=18,
+                    polygon=full_poly,
+                    name="POUR_L5_SOLID_GND",
+                    order=(2 if eff_agnd_island else 0),
+                    fineness=eff_fine,
+                    force_rect=True,
+                )
+            )
+        elif is_4layer:
+            planned_pours.append(
+                PourSpec(
+                    net="GND",
+                    layer_id=15,
+                    polygon=full_poly,
+                    name="POUR_L2_SOLID_GND",
+                    order=(2 if eff_agnd_island else 0),
+                    fineness=eff_fine,
+                    force_rect=True,
+                )
+            )
+            if eff_split_power:
+                from .pcb_inspector import plan_split_power_planes
+
+                sp = plan_split_power_planes(
+                    pcb,
+                    power_layer_id=16,
+                    include_agnd_island=eff_agnd_island,
+                    agnd_layer_id=15,
+                    fineness=eff_fine,
+                    edge_inset_mil=p_in,
+                )
+                if sp["pours"]:
+                    planned_pours.extend(sp["pours"])
+                    split_power_report = {k: v for k, v in sp.items() if k != "pours"}
+                elif primary_4l_pwr is not None:
+                    planned_pours.append(PourSpec(net=primary_4l_pwr, layer_id=16, polygon=full_poly, name=f"POUR_L3_{primary_4l_pwr}", order=0, fineness=eff_fine, force_rect=True))
+            elif primary_4l_pwr is not None:
+                planned_pours.append(PourSpec(net=primary_4l_pwr, layer_id=16, polygon=full_poly, name=f"POUR_L3_{primary_4l_pwr}", order=0, fineness=eff_fine, force_rect=True))
+            else:
+                planned_pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10, fineness=eff_fine, force_rect=True))
+
+    inner_pour_polys_by_net: dict[str, list[list[tuple[float, float]]]] = {}
+    for pr_ip in planned_pours:
+        if pr_ip.layer_id >= 15 and pr_ip.net and len(pr_ip.polygon) >= 3:
+            inner_pour_polys_by_net.setdefault(pr_ip.net, []).append(list(pr_ip.polygon))
 
     def _via_legal(vx: float, vy: float, via_r: float, net: str, min_smd_dam: float = 8.0) -> bool:
         if vx < bx1 + edge_guard_via or vx > bx2 - edge_guard_via or vy < by1 + edge_guard_via or vy > by2 - edge_guard_via:
@@ -2670,7 +2807,13 @@ def synthesize_post_route_fanout_and_pours(
                     continue
                 if not p.net or p.layer_id not in {1, 2}:
                     continue
-                if p.net.upper() not in gnd_plane_set and (primary_4l_pwr is None or p.net != primary_4l_pwr):
+                is_default_plane_net = p.net.upper() in gnd_plane_set or (primary_4l_pwr is not None and p.net == primary_4l_pwr)
+                split_polys_for_net = inner_pour_polys_by_net.get(p.net) if not is_default_plane_net else None
+                in_split_island = bool(
+                    split_polys_for_net
+                    and any(point_in_polygon(p.x, p.y, sp_poly, eps=15.0) for sp_poly in split_polys_for_net)
+                )
+                if not is_default_plane_net and not in_split_island:
                     continue
                 if only_plane_nets is not None and p.net not in only_plane_nets:
                     continue
@@ -2759,6 +2902,8 @@ def synthesize_post_route_fanout_and_pours(
                         scale_r = 1.0 if is_fine_pad else max(1.0, (max(p.width, p.height) / 2.0 + fan_vr + 8.0) / base_r_div)
                         vx = round(p.x + odx * scale_r, 2)
                         vy = round(p.y + ody * scale_r, 2)
+                        if split_polys_for_net and not any(point_in_polygon(vx, vy, sp_poly, eps=-2.0) for sp_poly in split_polys_for_net):
+                            continue
                         if not _via_legal(vx, vy, fan_vr, p.net, min_smd_dam=dam_req):
                             continue
                         pts = _merge_collinear_points(_octilinear_bridge((p.x, p.y), (vx, vy)))
@@ -2925,170 +3070,176 @@ def synthesize_post_route_fanout_and_pours(
                 row_i += 1
 
     pours: list[PourSpec] = []
-    p_in = max(20.0, (fab_bp.edge_clearance_mil + 5.0) if fab_bp is not None else 30.0)
-    full_poly = inset_board_polygon(pcb.board_outline, p_in, bbox=pcb.board_bbox)
-    if include_pours and "GND" in pcb.nets:
+    split_island_vias_added = 0
+    if include_pours and planned_pours:
         # Ensure poured GND planes ALWAYS have interlayer via/THT anchoring (prevents floating BottomLayer
         # GND pours on compact 2-layer all-SMD boards < 600 mil where perimeter stitch was skipped).
-        has_gnd_interlayer = any(
-            vnet.upper() == "GND" for _vx, _vy, _vr, vnet in via_records
-        ) or any(
-            p.net.upper() == "GND" and p.layer_id == 12 for p in all_pads
-        )
-        if not has_gnd_interlayer:
-            anchor_added = 0
-            # Strategy 1: drop stitch via directly along existing GND tracks (bonds trace + L1/L2 pours cleanly)
-            for tr_g in tracks:
-                if tr_g.net.upper() != "GND":
-                    continue
-                for frac_g in (0.5, 0.35, 0.65, 0.25, 0.75):
-                    gvx = round(tr_g.x1 + (tr_g.x2 - tr_g.x1) * frac_g, 2)
-                    gvy = round(tr_g.y1 + (tr_g.y2 - tr_g.y1) * frac_g, 2)
-                    if _via_legal(gvx, gvy, fan_vr, "GND", min_smd_dam=6.4):
-                        _record_fanout_via(ViaSpec(net="GND", x=gvx, y=gvy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
-                        stitch_vias_added += 1
-                        anchor_added += 1
-                        break
-                if anchor_added >= 2:
-                    break
-            # Strategy 2: short dogbone stitch off an SMD GND pad
-            if anchor_added == 0:
-                gnd_smd_pads = [p for p in all_pads if p.net.upper() == "GND" and p.layer_id in {1, 2}]
-                for gp in gnd_smd_pads:
-                    found_g = False
-                    for rad_g in (44.0, 56.0, 72.0, 92.0):
-                        for odx_g, ody_g in (
-                            (rad_g, 0.0), (-rad_g, 0.0), (0.0, rad_g), (0.0, -rad_g),
-                            (rad_g * 0.707, rad_g * 0.707), (-rad_g * 0.707, rad_g * 0.707),
-                            (rad_g * 0.707, -rad_g * 0.707), (-rad_g * 0.707, -rad_g * 0.707),
-                        ):
-                            gvx = round(gp.x + odx_g, 2)
-                            gvy = round(gp.y + ody_g, 2)
-                            if not _via_legal(gvx, gvy, fan_vr, "GND", min_smd_dam=6.4):
-                                continue
-                            br_g = _merge_collinear_points(_octilinear_bridge((gp.x, gp.y), (gvx, gvy)))
-                            if len(br_g) >= 2 and _stub_legal(br_g, gp.layer_id, max(min_track_floor, 10.0), "GND"):
-                                for (x1, y1), (x2, y2) in zip(br_g, br_g[1:], strict=False):
-                                    _record_fanout_track(
-                                        TrackSpec(net="GND", layer_id=gp.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=max(min_track_floor, 10.0))
-                                    )
-                                _record_fanout_via(ViaSpec(net="GND", x=gvx, y=gvy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
-                                stitch_vias_added += 1
-                                anchor_added += 1
-                                found_g = True
-                                break
-                        if found_g:
-                            break
-                    if anchor_added >= 1:
-                        break
-            # Strategy 3: open interior grid fallback inside pour polygon
-            if anchor_added == 0:
-                gx0 = bx1 + edge_guard_via + 10.0
-                gy0 = by1 + edge_guard_via + 10.0
-                gy_c = gy0
-                while gy_c <= by2 - edge_guard_via - 10.0 and anchor_added < 2:
-                    gx_c = gx0
-                    while gx_c <= bx2 - edge_guard_via - 10.0 and anchor_added < 2:
-                        if _via_legal(gx_c, gy_c, fan_vr, "GND", min_smd_dam=6.4):
-                            _record_fanout_via(
-                                ViaSpec(net="GND", x=round(gx_c, 2), y=round(gy_c, 2), via_d=fan_vd, hole_d=fan_hd),
-                                fan_vr,
-                            )
+        if "GND" in pcb.nets:
+            has_gnd_interlayer = any(
+                vnet.upper() == "GND" for _vx, _vy, _vr, vnet in via_records
+            ) or any(
+                p.net.upper() == "GND" and p.layer_id == 12 for p in all_pads
+            )
+            if not has_gnd_interlayer:
+                anchor_added = 0
+                for tr_g in tracks:
+                    if tr_g.net.upper() != "GND":
+                        continue
+                    for frac_g in (0.5, 0.35, 0.65, 0.25, 0.75):
+                        gvx = round(tr_g.x1 + (tr_g.x2 - tr_g.x1) * frac_g, 2)
+                        gvy = round(tr_g.y1 + (tr_g.y2 - tr_g.y1) * frac_g, 2)
+                        if _via_legal(gvx, gvy, fan_vr, "GND", min_smd_dam=6.4):
+                            _record_fanout_via(ViaSpec(net="GND", x=gvx, y=gvy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
                             stitch_vias_added += 1
                             anchor_added += 1
-                        gx_c += 40.0
-                    gy_c += 40.0
+                            break
+                    if anchor_added >= 2:
+                        break
+                if anchor_added == 0:
+                    gnd_smd_pads = [p for p in all_pads if p.net.upper() == "GND" and p.layer_id in {1, 2}]
+                    for gp in gnd_smd_pads:
+                        found_g = False
+                        for rad_g in (44.0, 56.0, 72.0, 92.0):
+                            for odx_g, ody_g in (
+                                (rad_g, 0.0), (-rad_g, 0.0), (0.0, rad_g), (0.0, -rad_g),
+                                (rad_g * 0.707, rad_g * 0.707), (-rad_g * 0.707, rad_g * 0.707),
+                                (rad_g * 0.707, -rad_g * 0.707), (-rad_g * 0.707, -rad_g * 0.707),
+                            ):
+                                gvx = round(gp.x + odx_g, 2)
+                                gvy = round(gp.y + ody_g, 2)
+                                if not _via_legal(gvx, gvy, fan_vr, "GND", min_smd_dam=6.4):
+                                    continue
+                                br_g = _merge_collinear_points(_octilinear_bridge((gp.x, gp.y), (gvx, gvy)))
+                                if len(br_g) >= 2 and _stub_legal(br_g, gp.layer_id, max(min_track_floor, 10.0), "GND"):
+                                    for (x1, y1), (x2, y2) in zip(br_g, br_g[1:], strict=False):
+                                        _record_fanout_track(
+                                            TrackSpec(net="GND", layer_id=gp.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=max(min_track_floor, 10.0))
+                                        )
+                                    _record_fanout_via(ViaSpec(net="GND", x=gvx, y=gvy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
+                                    stitch_vias_added += 1
+                                    anchor_added += 1
+                                    found_g = True
+                                    break
+                            if found_g:
+                                break
+                        if anchor_added >= 1:
+                            break
+                if anchor_added == 0:
+                    gx0 = bx1 + edge_guard_via + 10.0
+                    gy0 = by1 + edge_guard_via + 10.0
+                    gy_c = gy0
+                    while gy_c <= by2 - edge_guard_via - 10.0 and anchor_added < 2:
+                        gx_c = gx0
+                        while gx_c <= bx2 - edge_guard_via - 10.0 and anchor_added < 2:
+                            if _via_legal(gx_c, gy_c, fan_vr, "GND", min_smd_dam=6.4):
+                                _record_fanout_via(
+                                    ViaSpec(net="GND", x=round(gx_c, 2), y=round(gy_c, 2), via_d=fan_vd, hole_d=fan_hd),
+                                    fan_vr,
+                                )
+                                stitch_vias_added += 1
+                                anchor_added += 1
+                            gx_c += 40.0
+                        gy_c += 40.0
 
-        is_6layer = len(copper_layers) >= 6 and 17 in copper_layers and 18 in copper_layers
-        eff_outer = (
-            str(outer_layer_gnd_pour).strip().lower()
-            if outer_layer_gnd_pour is not None
-            else (board_plan.outer_layer_gnd_pour if board_plan is not None else "both")
-        )
-        eff_l3_gnd = (
-            bool(pour_l3_gnd)
-            if pour_l3_gnd is not None
-            else (board_plan.pour_l3_gnd if board_plan is not None else True)
-        )
-        eff_fine = int(pour_fineness)
+        # v3.19: Multi-Rail Split-Island Low-Impedance Via Anchoring — guarantees every secondary inner power
+        # or AGND island has multiple vertical vias stitching its surface network into the inner copper island!
+        has_custom_or_split = bool(eff_split_power or custom_pours or (board_plan is not None and board_plan.pours))
+        if has_custom_or_split and is_4layer:
+            island_dam = 4.8 if is_6layer else 6.4
+            for pr_a in planned_pours:
+                if pr_a.layer_id < 15 or not pr_a.net or pr_a.net.upper() == "GND" or len(pr_a.polygon) < 3:
+                    continue
+                if pr_a.net == primary_4l_pwr and pr_a.force_rect:
+                    continue
+                poly_a = list(pr_a.polygon)
+                pads_in_a = [p for p in all_pads if p.net == pr_a.net and point_in_polygon(p.x, p.y, poly_a, eps=12.0)]
+                if not pads_in_a:
+                    continue
+                target_vias_a = min(max(3, len(pads_in_a) // 4), 10)
+                existing_pts_a: list[tuple[float, float]] = [
+                    (vx, vy)
+                    for vx, vy, _vr, vnet in via_records
+                    if vnet == pr_a.net and point_in_polygon(vx, vy, poly_a, eps=-8.0)
+                ] + [
+                    (p.x, p.y)
+                    for p in pads_in_a
+                    if p.layer_id == 12 and point_in_polygon(p.x, p.y, poly_a, eps=-8.0)
+                ]
+                # Strategy 1: Drop vertical power vias directly along existing routed tracks of this rail inside the island
+                if len(existing_pts_a) < target_vias_a:
+                    rail_trks = [t for t in tracks if t.net == pr_a.net and t.layer_id in {1, 2, 16}]
+                    for tr_a in rail_trks:
+                        if len(existing_pts_a) >= target_vias_a:
+                            break
+                        for frac_a in (0.5, 0.25, 0.75, 0.1, 0.9):
+                            if len(existing_pts_a) >= target_vias_a:
+                                break
+                            avx = round(tr_a.x1 + (tr_a.x2 - tr_a.x1) * frac_a, 2)
+                            avy = round(tr_a.y1 + (tr_a.y2 - tr_a.y1) * frac_a, 2)
+                            if not point_in_polygon(avx, avy, poly_a, eps=-14.0):
+                                continue
+                            if any(math.hypot(avx - ex, avy - ey) < 90.0 for ex, ey in existing_pts_a):
+                                continue
+                            if _via_legal(avx, avy, fan_vr, pr_a.net, min_smd_dam=island_dam):
+                                _record_fanout_via(ViaSpec(net=pr_a.net, x=avx, y=avy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
+                                existing_pts_a.append((avx, avy))
+                                split_island_vias_added += 1
+                # Strategy 2: Short dogbone stubs from SMD pads inside the island if still short of target vias
+                if len(existing_pts_a) < target_vias_a:
+                    for sp_a in pads_in_a:
+                        if len(existing_pts_a) >= target_vias_a:
+                            break
+                        if sp_a.layer_id not in {1, 2}:
+                            continue
+                        if any(math.hypot(sp_a.x - ex, sp_a.y - ey) < 80.0 for ex, ey in existing_pts_a):
+                            continue
+                        found_sp = False
+                        for rad_sp in (26.0, 36.0, 48.0, 64.0) if is_6layer else (44.0, 58.0, 74.0):
+                            for odx_sp, ody_sp in (
+                                (rad_sp, 0.0), (-rad_sp, 0.0), (0.0, rad_sp), (0.0, -rad_sp),
+                                (rad_sp * 0.707, rad_sp * 0.707), (-rad_sp * 0.707, rad_sp * 0.707),
+                                (rad_sp * 0.707, -rad_sp * 0.707), (-rad_sp * 0.707, -rad_sp * 0.707),
+                            ):
+                                svx = round(sp_a.x + odx_sp, 2)
+                                svy = round(sp_a.y + ody_sp, 2)
+                                if not point_in_polygon(svx, svy, poly_a, eps=-10.0):
+                                    continue
+                                if not _via_legal(svx, svy, fan_vr, pr_a.net, min_smd_dam=island_dam):
+                                    continue
+                                br_sp = _merge_collinear_points(_octilinear_bridge((sp_a.x, sp_a.y), (svx, svy)))
+                                sw_sp = max(min_track_floor, 10.0 if is_6layer else 12.0)
+                                if len(br_sp) >= 2 and _stub_legal(br_sp, sp_a.layer_id, sw_sp, pr_a.net, pad_clr=eff_pad_clr_fine, track_clr=eff_pad_clr_fine):
+                                    for (x1, y1), (x2, y2) in zip(br_sp, br_sp[1:], strict=False):
+                                        _record_fanout_track(TrackSpec(net=pr_a.net, layer_id=sp_a.layer_id, x1=x1, y1=y1, x2=x2, y2=y2, width=sw_sp))
+                                    _record_fanout_via(ViaSpec(net=pr_a.net, x=svx, y=svy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
+                                    existing_pts_a.append((svx, svy))
+                                    split_island_vias_added += 1
+                                    found_sp = True
+                                    break
+                            if found_sp:
+                                break
 
-        if board_plan is not None and board_plan.pours:
-            for pp in board_plan.pours:
-                ppoly = list(pp.polygon_mil) if len(pp.polygon_mil) >= 3 else full_poly
-                pours.append(
-                    PourSpec(
-                        net=pp.net,
-                        layer_id=pp.layer_id,
-                        polygon=ppoly,
-                        name=pp.name,
-                        order=pp.order,
-                        fineness=pp.fineness,
-                        keep_island=pp.keep_island,
-                    )
-                )
-        else:
-            if eff_outer in {"both", "top-only"}:
-                pours.append(PourSpec(net="GND", layer_id=1, polygon=full_poly, name="POUR_L1_GND", order=8, fineness=eff_fine))
-            if eff_outer in {"both", "bottom-only"}:
-                pours.append(
-                    PourSpec(
-                        net="GND",
-                        layer_id=2,
-                        polygon=full_poly,
-                        name="POUR_L6_GND" if is_6layer else "POUR_L4_GND",
-                        order=8,
-                        fineness=eff_fine,
-                    )
-                )
-            if is_6layer:
-                # 6-layer EMC stackup: L1_SIG / L2(15)_SOLID_GND / L3(16)_SIG(+GND shield) / L4(17)_PWR / L5(18)_SOLID_GND / L6(2)_SIG
-                pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0, fineness=eff_fine))
-                if eff_l3_gnd and 16 in copper_layers:
-                    pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND", order=8, fineness=eff_fine))
-                if primary_4l_pwr is not None:
-                    pours.append(
-                        PourSpec(
-                            net=primary_4l_pwr,
-                            layer_id=17,
-                            polygon=full_poly,
-                            name=f"POUR_L4_{primary_4l_pwr}",
-                            order=0,
-                            fineness=eff_fine,
-                        )
-                    )
-                else:
-                    pours.append(PourSpec(net="GND", layer_id=17, polygon=full_poly, name="POUR_L4_GND_SHIELD", order=10, fineness=eff_fine))
-                pours.append(PourSpec(net="GND", layer_id=18, polygon=full_poly, name="POUR_L5_SOLID_GND", order=0, fineness=eff_fine))
-            elif is_4layer:
-                pours.append(PourSpec(net="GND", layer_id=15, polygon=full_poly, name="POUR_L2_SOLID_GND", order=0, fineness=eff_fine))
-                if primary_4l_pwr is not None:
-                    pours.append(
-                        PourSpec(
-                            net=primary_4l_pwr,
-                            layer_id=16,
-                            polygon=full_poly,
-                            name=f"POUR_L3_{primary_4l_pwr}",
-                            order=0,
-                            fineness=eff_fine,
-                        )
-                    )
-                else:
-                    pours.append(PourSpec(net="GND", layer_id=16, polygon=full_poly, name="POUR_L3_GND_SHIELD", order=10, fineness=eff_fine))
+        pours = list(planned_pours)
+
+    stats_out: dict[str, Any] = {
+        "ep_thermal_vias_added": ep_vias_added,
+        "dogbone_fanouts_added": dogbones_added,
+        "split_island_vias_added": split_island_vias_added,
+        "perimeter_stitch_vias_added": stitch_vias_added - interior_stitch_added,
+        "interior_stitch_vias_added": interior_stitch_added,
+        "pour_zones_created": len(pours),
+        "plane_pads_total": plane_pads_total,
+        "plane_pads_connected": plane_pads_connected,
+        "plane_pads_unconnected": max(0, plane_pads_total - plane_pads_connected),
+    }
+    if split_power_report is not None:
+        stats_out["split_power_plan"] = split_power_report
 
     return {
         "fanout_tracks": fanout_tracks,
         "fanout_vias": fanout_vias,
         "pours": pours,
-        "stats": {
-            "ep_thermal_vias_added": ep_vias_added,
-            "dogbone_fanouts_added": dogbones_added,
-            "perimeter_stitch_vias_added": stitch_vias_added - interior_stitch_added,
-            "interior_stitch_vias_added": interior_stitch_added,
-            "pour_zones_created": len(pours),
-            "plane_pads_total": plane_pads_total,
-            "plane_pads_connected": plane_pads_connected,
-            "plane_pads_unconnected": max(0, plane_pads_total - plane_pads_connected),
-        },
+        "stats": stats_out,
     }
 
 
@@ -3344,7 +3495,11 @@ def run_pcb_route_file(
     copper_ids_route = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) or [1, 2]
     is_4layer = len(copper_ids_route) >= 4
     is_6plus_route = len(copper_ids_route) >= 6
-    if is_6plus_route:
+    if board_plan is not None and board_plan.routing_layers:
+        forbid_inner_route = {lid for lid in copper_ids_route if lid not in set(board_plan.routing_layers)}
+    elif board_plan is not None and board_plan.plane_layers:
+        forbid_inner_route = set(board_plan.plane_layers)
+    elif is_6plus_route:
         inner_ids_r = [lid for lid in copper_ids_route if 15 <= lid <= 46]
         forbid_inner_route = (
             {inner_ids_r[0], inner_ids_r[2], inner_ids_r[3]}
@@ -4741,16 +4896,32 @@ def run_pcb_route_file(
     pour_stats: dict[str, Any] = {}
 
     if with_fanout_and_pour and board_plan is not None and not use_4l_plane_fanout_builtin:
-        if any(p.net == "GND" for c in pcb.components.values() for p in c.pads):
-            inset = max(25.0, board_plan.fabrication.edge_clearance_mil)
-            polygon = inset_board_polygon(pcb.board_outline, inset, bbox=pcb.board_bbox)
-            layer = 15 if is_4layer else 2
-            pours.append(PourSpec(net="GND", layer_id=layer, polygon=polygon, name="GND_REFERENCE", order=0))
-            if is_6plus_route and 18 in pcb.layers:
-                pours.append(PourSpec(net="GND", layer_id=18, polygon=polygon, name="L5_GND_REFERENCE", order=1))
-            if is_6plus_route and 17 in pcb.layers and primary_4l_pwr:
-                pours.append(PourSpec(net=primary_4l_pwr, layer_id=17, polygon=polygon, name="L4_PWR_PLANE", order=2))
-        pour_stats = {"pour_zones_created": len(pours), "explicit_copper_routing": True}
+        if board_plan.pours or board_plan.auto_split_power:
+            fp_bp = synthesize_post_route_fanout_and_pours(
+                pcb,
+                all_tracks,
+                all_vias,
+                include_plane_fanout=False,
+                include_perimeter_stitch=False,
+                include_interior_stitch=False,
+                include_pours=True,
+                board_plan=board_plan,
+            )
+            all_tracks.extend(fp_bp["fanout_tracks"])
+            all_vias.extend(fp_bp["fanout_vias"])
+            pours = fp_bp["pours"]
+            pour_stats = {**fp_bp["stats"], "explicit_copper_routing": True}
+        else:
+            if any(p.net == "GND" for c in pcb.components.values() for p in c.pads):
+                inset = max(25.0, board_plan.fabrication.edge_clearance_mil)
+                polygon = inset_board_polygon(pcb.board_outline, inset, bbox=pcb.board_bbox)
+                layer = 15 if is_4layer else 2
+                pours.append(PourSpec(net="GND", layer_id=layer, polygon=polygon, name="GND_REFERENCE", order=0, force_rect=True))
+                if is_6plus_route and 18 in pcb.layers:
+                    pours.append(PourSpec(net="GND", layer_id=18, polygon=polygon, name="L5_GND_REFERENCE", order=1, force_rect=True))
+                if is_6plus_route and 17 in pcb.layers and primary_4l_pwr:
+                    pours.append(PourSpec(net=primary_4l_pwr, layer_id=17, polygon=polygon, name="L4_PWR_PLANE", order=2, force_rect=True))
+            pour_stats = {"pour_zones_created": len(pours), "explicit_copper_routing": True}
     elif with_fanout_and_pour:
         fp_res = synthesize_post_route_fanout_and_pours(
             pcb,
@@ -4868,13 +5039,54 @@ def run_pcb_pour_file(
     interior_stitch_pitch_mil: float | None = None,
     include_stitch: bool = True,
     fineness: int = 3,
+    split_power_plane: bool | None = None,
+    include_agnd_island: bool | None = None,
+    custom_pours: list[dict[str, Any]] | None = None,
+    surgical_patch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .board_plan import load_board_plan
+    from .pcb_writer import apply_pcb_patch_dict
     from .provenance import record_build_provenance
+
+    if surgical_patch is not None:
+        return apply_pcb_patch_dict(project_path, surgical_patch, out_path=out_path)
 
     bp = load_board_plan(plan_path) if plan_path is not None else None
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs)
+
+    parsed_custom_pours: list[PourSpec] | None = None
+    if custom_pours:
+        full_fallback = inset_board_polygon(pcb.board_outline, 25.0, bbox=pcb.board_bbox)
+        parsed_custom_pours = []
+        for idx_cp, item_cp in enumerate(custom_pours):
+            poly_cp: list[tuple[float, float]] = []
+            if item_cp.get("polygon_mil"):
+                poly_cp = [(float(pt[0]), float(pt[1])) for pt in item_cp["polygon_mil"]]
+            elif item_cp.get("polygon_mm"):
+                poly_cp = [(round(float(pt[0]) / 0.0254, 3), round(float(pt[1]) / 0.0254, 3)) for pt in item_cp["polygon_mm"]]
+            elif item_cp.get("rect_mil") and len(item_cp["rect_mil"]) == 4:
+                x1r, y1r, x2r, y2r = (float(v) for v in item_cp["rect_mil"])
+                poly_cp = [(x1r, y1r), (x2r, y1r), (x2r, y2r), (x1r, y2r)]
+            elif item_cp.get("rect_mm") and len(item_cp["rect_mm"]) == 4:
+                x1r, y1r, x2r, y2r = (round(float(v) / 0.0254, 3) for v in item_cp["rect_mm"])
+                poly_cp = [(x1r, y1r), (x2r, y1r), (x2r, y2r), (x1r, y2r)]
+            has_explicit = len(poly_cp) >= 3
+            lid_cp = int(item_cp.get("layer_id", item_cp.get("layer", 17)))
+            net_cp = str(item_cp["net"])
+            parsed_custom_pours.append(
+                PourSpec(
+                    net=net_cp,
+                    layer_id=lid_cp,
+                    polygon=(poly_cp if has_explicit else full_fallback),
+                    name=str(item_cp.get("name") or f"POUR_L{lid_cp}_{net_cp}_{idx_cp}"),
+                    order=int(item_cp.get("order", idx_cp)),
+                    fineness=int(item_cp.get("fineness", fineness)),
+                    keep_island=bool(item_cp.get("keep_island", False)),
+                    force_rect=bool(item_cp.get("force_rect", not has_explicit)),
+                )
+            )
+
     fp_res = synthesize_post_route_fanout_and_pours(
         pcb,
         include_perimeter_stitch=include_stitch,
@@ -4883,6 +5095,9 @@ def run_pcb_pour_file(
         outer_layer_gnd_pour=outer_layer_gnd_pour,
         pour_l3_gnd=pour_l3_gnd,
         pour_fineness=fineness,
+        split_power_plane=split_power_plane,
+        include_agnd_island=include_agnd_island,
+        custom_pours=parsed_custom_pours,
         board_plan=bp,
     )
     fab_sync = None

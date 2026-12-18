@@ -190,16 +190,28 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
-    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stackup-aware full-field GND stitch & multi-layer (2L-12L+) POUR zones")
+    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stackup-aware full-field GND stitch & multi-layer/multi-rail split POUR zones")
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_pr.add_argument("--out", default=None, help="Optional output file path")
-    p_pr.add_argument("--plan", default=None, help="Optional board-plan.json (honors custom pours, stitching, outer_layer_gnd_pour, pour_l3_gnd)")
+    p_pr.add_argument("--plan", default=None, help="Optional board-plan.json (honors custom pours, stitching, auto_split_power, outer_layer_gnd_pour, pour_l3_gnd)")
     p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none"], default=None, help="Outer-layer GND pour policy (default: both or from --plan)")
     p_pr.add_argument("--no-l3-gnd-pour", action="store_true", help="Disable L3 (Inner2) GND shield pour on 6L+ boards")
     p_pr.add_argument("--interior-pitch", type=float, default=None, help="Interior GND stitching via grid pitch in mil (default: auto 180 mil 6L+ / 260 mil 4L; 0 disables)")
     p_pr.add_argument("--fineness", type=int, default=3, help="EasyEDA Pro POUR fineness (default: 3, avoids micro-sliver copper islands)")
+    p_pr.add_argument("--split-power", action="store_true", help="Partition inner power plane (L4 on 6L+, L3 on 4L) into multi-rail chamfered copper islands using native POUR.order priority")
+    p_pr.add_argument("--agnd-island", action="store_true", help="Carve an isolated AGND copper island on inner ground plane (requires --split-power or AGND net)")
     p_pr.add_argument("--no-stitch", action="store_true", help="Skip perimeter and interior GND stitching vias during pour")
     p_pr.add_argument("--json", action="store_true")
+
+    p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, nets, components, poured islands, region query)")
+    p_ins.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
+    p_ins.add_argument("--view", choices=["summary", "power", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--net", default=None, help="Substring filter for --view nets")
+    p_ins.add_argument("--side", choices=["top", "bottom"], default=None, help="Side filter for --view components")
+    p_ins.add_argument("--rect-mm", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Query box in mm for --view region")
+    p_ins.add_argument("--no-split-preview", action="store_true", help="Skip suggested split power plane synthesis in --view power")
+    p_ins.add_argument("--pcb-title", default=None, help="Optional PCB document title")
+    p_ins.add_argument("--json", action="store_true")
 
     p_pp = sub.add_parser("pcb-patch", help="Apply an Agent-authored surgical JSON patch directly to a PCB (placements, add/remove tracks/vias/pours/keepouts, board outline)")
     p_pp.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
@@ -726,8 +738,26 @@ def main(argv: list[str] | None = None) -> int:
             interior_stitch_pitch_mil=args.interior_pitch,
             include_stitch=(not args.no_stitch),
             fineness=int(args.fineness),
+            split_power_plane=(True if args.split_power else None),
+            include_agnd_island=(True if args.agnd_island else None),
         )
         print(json.dumps(pr_res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "pcb-inspect":
+        from .pcb_inspector import run_pcb_inspect_file
+
+        rect_arg = tuple(args.rect_mm) if args.rect_mm else None
+        ins_res = run_pcb_inspect_file(
+            Path(args.path),
+            view=args.view,
+            net_filter=args.net,
+            side_filter=args.side,
+            rect_mm=rect_arg,
+            include_split_preview=(not args.no_split_preview),
+            pcb_title=args.pcb_title,
+        )
+        print(json.dumps(ins_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "pcb-patch":

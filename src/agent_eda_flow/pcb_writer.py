@@ -97,6 +97,7 @@ class PourSpec:
     order: int = 0
     fineness: int = 3
     keep_island: bool = False
+    force_rect: bool = False
 
 
 @dataclass
@@ -136,19 +137,47 @@ def _polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
     return out
 
 
-def _pour_polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
-    """Serialize `POUR` outline for EasyEDA Pro V4: use a 4-corner bounding rectangle whenever `pts` is a
-    high-vertex rounded/arc polygon (> 4 unique vertices), since EasyEDA Pro V4's copper-pour loader rejects
-    long multi-vertex `L`-chains and natively clips 4-corner pours to the rounded `BOARD_OUTLINE`."""
+def _sanitize_pour_polygon(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Remove consecutive duplicate/micro-step (< 0.5 mil) and collinear vertices so EasyEDA Pro V4 accepts arbitrary N-vertex split polygons cleanly."""
     if not pts:
         return []
-    uniq = list(pts[:-1]) if (len(pts) >= 2 and pts[0] == pts[-1]) else list(pts)
-    if len(uniq) > 4:
-        xs = [p[0] for p in uniq]
-        ys = [p[1] for p in uniq]
+    raw = list(pts[:-1]) if (len(pts) >= 2 and pts[0] == pts[-1]) else list(pts)
+    dedup: list[tuple[float, float]] = []
+    for px, py in raw:
+        rp = (round(float(px), 3), round(float(py), 3))
+        if not dedup or abs(rp[0] - dedup[-1][0]) + abs(rp[1] - dedup[-1][1]) >= 0.5:
+            dedup.append(rp)
+    if len(dedup) >= 2 and abs(dedup[0][0] - dedup[-1][0]) + abs(dedup[0][1] - dedup[-1][1]) < 0.5:
+        dedup.pop()
+    if len(dedup) < 3:
+        return dedup
+    # Drop collinear interior points to keep V4 POUR paths crisp
+    cleaned: list[tuple[float, float]] = []
+    n = len(dedup)
+    for i in range(n):
+        ax, ay = dedup[(i - 1) % n]
+        bx, by = dedup[i]
+        cx, cy = dedup[(i + 1) % n]
+        cross = abs((bx - ax) * (cy - by) - (by - ay) * (cx - bx))
+        if cross > 1e-2:
+            cleaned.append((bx, by))
+    return cleaned if len(cleaned) >= 3 else dedup
+
+
+def _pour_polygon_to_v4_path(pts: list[tuple[float, float]], *, force_rect: bool = False) -> list[Any]:
+    """Serialize `POUR` outline for EasyEDA Pro V4:
+      - Preserves arbitrary custom N-vertex polygons (L-shapes, chamfered split power/AGND islands) verbatim after vertex sanitization;
+      - Uses a clean 4-corner bounding rectangle only when `force_rect=True` (for full-board background pours clipped natively to rounded `BOARD_OUTLINE`).
+    """
+    clean = _sanitize_pour_polygon(pts)
+    if not clean:
+        return []
+    if force_rect and len(clean) > 4:
+        xs = [p[0] for p in clean]
+        ys = [p[1] for p in clean]
         x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
         return _polygon_to_v4_path([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
-    return _polygon_to_v4_path(pts)
+    return _polygon_to_v4_path(clean)
 
 
 def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: str | None = None) -> str:
@@ -582,7 +611,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 "width": 0.2,
                 "name": pr.name,
                 "order": int(pr.order),
-                "path": [_pour_polygon_to_v4_path(pr.polygon)],
+                "path": [_pour_polygon_to_v4_path(pr.polygon, force_rect=bool(getattr(pr, "force_rect", False)))],
                 "pourType": {"pourType": "SOLID", "fineness": int(getattr(pr, "fineness", 3))},
                 "keepIsland": bool(getattr(pr, "keep_island", False)),
                 "locked": False,
@@ -882,6 +911,7 @@ def apply_pcb_patch_dict(
                 order=int(item.get("order", 0)),
                 fineness=int(item.get("fineness", 3)),
                 keep_island=bool(item.get("keep_island", False)),
+                force_rect=bool(item.get("force_rect", False)),
             )
         )
 

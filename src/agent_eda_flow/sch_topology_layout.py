@@ -1113,6 +1113,8 @@ def pack_printed_sheets(
     sch: dict, blocks: list[dict], source_sheets: list[int], sheet_names: list[str],
     groups: list[dict] | None, paper: tuple[int, int], *, paper_mode: str = "A3",
     tight_grid: bool = False,
+    preserve_block_order: bool = False,
+    sheet_papers: dict[str, tuple[int, int]] | None = None,
 ) -> list[str]:
     """Compose finished functional blocks onto A4/A3 sheets without scaling content or changing wires.
 
@@ -1276,6 +1278,7 @@ def pack_printed_sheets(
         return best_plan
 
     output_names: list[str] = []
+    sheet_papers_map = sheet_papers or {}
     for title, indices in indices_by_topic.items():
         first_page = len(output_names)
         # Auto-detect repeated homogeneous channel stacks (>=3 blocks with similar width/height)
@@ -1284,12 +1287,19 @@ def pack_printed_sheets(
             and max(bounds[i][2] for i in indices) - min(bounds[i][2] for i in indices) <= 120
             and max(bounds[i][3] for i in indices) - min(bounds[i][3] for i in indices) <= 80
         )
-        ordered = (title in ordered_topics) or is_uniform_channels
+        ordered = preserve_block_order or (title in ordered_topics) or is_uniform_channels
 
-        # Adaptive A4->A3 sizing: prefer compact A4 (1170x825) whenever all topic blocks fit cleanly on 1 A4 page!
-        chosen_dim = paper
+        # Per-sheet explicit paper override (`frame.sheetPapers`), else adaptive A4->A3 sizing
+        override_dim = sheet_papers_map.get(title)
+        if override_dim is None:
+            for idx_src in indices:
+                s_key = str(source_sheets[idx_src])
+                if s_key in sheet_papers_map:
+                    override_dim = sheet_papers_map[s_key]
+                    break
+        chosen_dim = override_dim if override_dim is not None else paper
         chosen_pages: list[list[tuple[int, int, int, int, int]]] | None = None
-        if paper_mode == "A4-A3":
+        if override_dim is None and paper_mode == "A4-A3":
             a4_dim = (1170, 825)
             a4_cand = _best_pack_for_dim(indices, ordered=ordered, dim=a4_dim, allow_fail=True)
             if a4_cand is not None and len(a4_cand) == 1:

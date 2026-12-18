@@ -111,8 +111,19 @@ class BoardPlan:
     pour_l3_gnd: bool = True
     keepouts: tuple[KeepoutPlan, ...] = ()
     stitching: StitchingPlan | None = None
+    auto_split_power: bool = False
+    include_agnd_island: bool = False
+    routing_layers: tuple[int, ...] = ()
+    plane_layers: tuple[int, ...] = ()
+    allow_existing_copper: bool = False
 
-    def validate_board(self, pcb: ParsedPcb) -> None:
+    def validate_board(
+        self,
+        pcb: ParsedPcb,
+        *,
+        allow_existing_copper: bool | None = None,
+        allow_cutouts: bool = True,
+    ) -> None:
         copper = set(pcb.layers) & {1, 2, *range(15, 47)}
         stackup_layers = JLCPCB_STACKUPS[self.stackup].layers
         expected = {1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
@@ -124,15 +135,17 @@ class BoardPlan:
         if (
             getattr(pcb, "board_outline_unsupported", ())
             or not is_valid_board_outline(pcb.board_outline)
-            or pcb.cutouts
+            or (not allow_cutouts and pcb.cutouts)
             or min(x2 - x1, y2 - y1) < 100
         ):
             raise ValueError(
-                "Board-plan layout requires a valid closed board outline (rectangular or rounded/arc polygon) without cutouts, at least 100 mil per side"
+                "Board-plan layout requires a valid closed board outline (rectangular or rounded/arc polygon), at least 100 mil per side"
             )
-        if pcb.tracks or pcb.vias or pcb.pours or pcb.regions:
+        eff_allow_copper = self.allow_existing_copper if allow_existing_copper is None else allow_existing_copper
+        has_unlocked_copper = any(not t.locked for t in pcb.tracks) or bool(pcb.pours)
+        if not eff_allow_copper and (has_unlocked_copper or (pcb.vias and not pcb.tracks) or pcb.regions):
             raise ValueError(
-                "Board-plan layout requires a clean placement seed without copper or keepouts"
+                "Board-plan layout requires a clean placement seed without unlocked copper or keepouts (set allow_existing_copper=true for ECO/pre-routed flows)"
             )
         if not pcb.components or any(not c.pads for c in pcb.components.values()):
             raise ValueError(
@@ -146,7 +159,8 @@ class BoardPlan:
                 pads_by_net.setdefault(pad.net, []).append(pad)
         for rule in self.nets:
             pads = pads_by_net.get(rule.name, [])
-            if len(pads) < 2 or any(p.layer_id not in {12, *rule.layers} for p in pads):
+            has_inner_route = any(15 <= lid <= 46 for lid in rule.layers)
+            if len(pads) < 2 or (not has_inner_route and any(p.layer_id not in {12, *rule.layers} for p in pads)):
                 raise ValueError(
                     f"nets: {rule.name!r} needs at least two pads compatible with layers {list(rule.layers)}"
                 )
@@ -207,7 +221,24 @@ def _items(value: Any, name: str) -> list[Any]:
     return value
 
 
-def _source(value: Any) -> Source:
+def _source(value: Any, *, default_basis: str | None = None) -> Source:
+    if value is None and default_basis is not None:
+        return Source("https://agent-eda-flow.local/agent-plan", "agent", default_basis)
+    if isinstance(value, str) and value.strip():
+        txt = value.strip()
+        parsed = urlsplit(txt)
+        if parsed.scheme in {"https", "http"} and parsed.hostname:
+            return Source(txt, "agent", default_basis or "Agent engineering rule")
+        return Source("https://agent-eda-flow.local/agent-plan", "agent", txt)
+    if default_basis is not None and isinstance(value, dict):
+        fields = _fields(value, set(), "source", optional={"url", "section", "basis"})
+        url = _text(fields["url"], "source.url") if fields.get("url") else "https://agent-eda-flow.local/agent-plan"
+        parsed_url = urlsplit(url)
+        if parsed_url.scheme not in {"https", "http"} or not parsed_url.hostname:
+            raise ValueError("source.url must be an absolute HTTP(S) URL")
+        sec = _text(fields["section"], "source.section") if fields.get("section") else "agent"
+        bas = _text(fields["basis"], "source.basis") if fields.get("basis") else default_basis
+        return Source(url, sec, bas)
     fields = _fields(value, {"url", "section", "basis"}, "source")
     url = _text(fields["url"], "source.url")
     parsed_url = urlsplit(url)
@@ -247,6 +278,9 @@ def load_board_plan(path: Path) -> BoardPlan:
             "board_outline_mil", "board_outline_mm",
             "pours", "outer_layer_gnd_pour", "pour_l3_gnd",
             "keepouts", "stitching",
+            "auto_split_power", "include_agnd_island",
+            "routing_layers", "plane_layers", "allow_existing_copper",
+            "notes", "description", "comment", "version", "author",
         },
     )
     if data["schema"] != "agent-eda-flow/board-plan/v1":
@@ -255,7 +289,8 @@ def load_board_plan(path: Path) -> BoardPlan:
     if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers < 2:
         raise ValueError(f"Unsupported stackup: {stackup}")
     stackup_layers = JLCPCB_STACKUPS[stackup].layers
-    allowed_net_layers = {1, 2} if stackup_layers <= 4 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
+    all_stackup_cu = tuple(sorted({1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))))
+    allowed_net_layers = set(all_stackup_cu)
     corner_radius_mil = 0.0
     if "corner_radius_mil" in data and data["corner_radius_mil"] is not None:
         corner_radius_mil = _number(data["corner_radius_mil"], "corner_radius_mil", positive=False)
@@ -288,9 +323,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         "min_hole_gap_mil",
         "min_annular_ring_mil",
     )
-    fab = _fields(data["fabrication"], {*fab_limits, "source"}, "fabrication")
+    fab = _fields(data["fabrication"], {*fab_limits}, "fabrication", optional={"source", "basis", "note"})
+    fab_src = fab.get("source") if fab.get("source") is not None else fab.get("basis", fab.get("note"))
     fabrication = Fabrication(
-        **{name: _number(fab[name], name) for name in fab_limits}, source=_source(fab["source"])
+        **{name: _number(fab[name], name) for name in fab_limits},
+        source=_source(fab_src, default_basis=f"Fabrication capability for {stackup}"),
     )
     anchors = []
     for value in _items(data.get("anchors", []), "anchors"):
@@ -392,13 +429,21 @@ def load_board_plan(path: Path) -> BoardPlan:
 
     proximity = []
     for value in _items(data.get("proximity", []), "proximity"):
-        item = _fields(value, {"moving", "reference", "max_distance_mil", "source"}, "proximity")
+        item = _fields(
+            value,
+            {"moving", "reference", "max_distance_mil"},
+            "proximity",
+            optional={"source", "basis", "note"},
+        )
+        p_mov = _text(item["moving"], "proximity.moving")
+        p_ref = _text(item["reference"], "proximity.reference")
+        p_src = item.get("source") if item.get("source") is not None else item.get("basis", item.get("note"))
         proximity.append(
             Proximity(
-                _text(item["moving"], "proximity.moving"),
-                _text(item["reference"], "proximity.reference"),
+                p_mov,
+                p_ref,
                 _number(item["max_distance_mil"], "proximity.max_distance_mil"),
-                _source(item["source"]),
+                _source(p_src, default_basis=f"Keep {p_mov} close to {p_ref}"),
             )
         )
 
@@ -406,11 +451,15 @@ def load_board_plan(path: Path) -> BoardPlan:
     for value in _items(data.get("nets", []), "nets"):
         item = _fields(
             value,
-            {"name", "min_width_mil", "priority", "source"},
+            {"name", "min_width_mil"},
             "net",
-            optional={"layers", "clearance_mil", "via_od_mil", "via_drill_mil", "diff_pair", "diff_gap_mil"},
+            optional={
+                "priority", "source", "basis", "note",
+                "layers", "clearance_mil", "via_od_mil", "via_drill_mil", "diff_pair", "diff_gap_mil",
+            },
         )
-        if type(item["priority"]) is not bool:
+        prio_raw = item.get("priority", False)
+        if type(prio_raw) is not bool:
             raise ValueError("net.priority must be a boolean")
         layers = _items(item.get("layers", [1, 2]), "net.layers")
         if (
@@ -426,13 +475,15 @@ def load_board_plan(path: Path) -> BoardPlan:
         vdr_n = _number(item["via_drill_mil"], "net.via_drill_mil") if item.get("via_drill_mil") is not None else None
         dp_n = _text(item["diff_pair"], "net.diff_pair") if item.get("diff_pair") is not None else None
         dg_n = _number(item["diff_gap_mil"], "net.diff_gap_mil") if item.get("diff_gap_mil") is not None else None
+        n_name = _text(item["name"], "net.name")
+        n_src = item.get("source") if item.get("source") is not None else item.get("basis", item.get("note"))
         nets.append(
             NetRule(
-                _text(item["name"], "net.name"),
+                n_name,
                 _number(item["min_width_mil"], "net.min_width_mil"),
-                item["priority"],
+                prio_raw,
                 tuple(layers),
-                _source(item["source"]),
+                _source(n_src, default_basis=f"Net rule for {n_name}"),
                 clearance_mil=clr_n,
                 via_od_mil=vod_n,
                 via_drill_mil=vdr_n,
@@ -462,7 +513,6 @@ def load_board_plan(path: Path) -> BoardPlan:
             return ((x1r, y1r), (x2r, y1r), (x2r, y2r), (x1r, y2r))
         return ()
 
-    all_stackup_cu = tuple(sorted({1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))))
     pours_plan: list[PourPlan] = []
     for idx_p, val_p in enumerate(_items(data.get("pours", []), "pours")):
         ip_d = _fields(
@@ -539,6 +589,26 @@ def load_board_plan(path: Path) -> BoardPlan:
     if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none"}:
         raise ValueError("outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', or 'none'")
     pour_l3_gnd = bool(data.get("pour_l3_gnd", True))
+    auto_split_power = bool(data.get("auto_split_power", False))
+    include_agnd_island = bool(data.get("include_agnd_island", False))
+    allow_existing_copper = bool(data.get("allow_existing_copper", False))
+
+    routing_layers: tuple[int, ...] = ()
+    if data.get("routing_layers") is not None:
+        rl_raw = _items(data["routing_layers"], "routing_layers")
+        if not rl_raw or any(type(lid) is not int or lid not in allowed_net_layers for lid in rl_raw) or len(set(rl_raw)) != len(rl_raw):
+            raise ValueError(f"routing_layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}")
+        routing_layers = tuple(rl_raw)
+
+    plane_layers: tuple[int, ...] = ()
+    if data.get("plane_layers") is not None:
+        pl_raw = _items(data["plane_layers"], "plane_layers")
+        if any(type(lid) is not int or lid not in allowed_net_layers for lid in pl_raw) or len(set(pl_raw)) != len(pl_raw):
+            raise ValueError(f"plane_layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}")
+        plane_layers = tuple(pl_raw)
+
+    if routing_layers and plane_layers and (set(routing_layers) & set(plane_layers)):
+        raise ValueError(f"routing_layers and plane_layers cannot overlap: {sorted(set(routing_layers) & set(plane_layers))}")
 
     for keys, name in [
         ([a.ref for a in anchors], "anchors"),
@@ -567,6 +637,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         pour_l3_gnd,
         tuple(keepouts_plan),
         stitching_plan,
+        auto_split_power=auto_split_power,
+        include_agnd_island=include_agnd_island,
+        routing_layers=routing_layers,
+        plane_layers=plane_layers,
+        allow_existing_copper=allow_existing_copper,
     )
 
 

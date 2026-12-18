@@ -231,10 +231,15 @@ def export_pcb_to_dsn(
     copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
     is_4layer = len(copper_ids) >= 4
     is_6plus = len(copper_ids) >= 6
-    # On 4-layer boards signals are strictly restricted to outer layers (L1/L4); on 6-layer boards keep
-    # L2 (15) GND, L4 (17) PWR, and L5 (18) GND as solid reference planes while routing signals on L1/L3(16)/L6(2).
-    # On 8+ layer boards protect L2 (inner[0]) and L(N-1) (inner[-1]) plus middle power plane if 6L-style.
-    if is_6plus:
+    # v3.19: Honor explicit Agent `board_plan.routing_layers` / `board_plan.plane_layers` first (no forced layer cage!),
+    # falling back to smart defaults (4L outer signals, 6L L1/L3/L6 signals over L2/L4/L5 planes) when unspecified.
+    explicit_routing = tuple(lid for lid in (board_plan.routing_layers if board_plan else ()) if lid in copper_ids)
+    explicit_planes = tuple(lid for lid in (board_plan.plane_layers if board_plan else ()) if lid in copper_ids)
+    if explicit_routing:
+        routing_layer_ids = list(explicit_routing)
+    elif explicit_planes:
+        routing_layer_ids = [lid for lid in copper_ids if lid not in set(explicit_planes)]
+    elif is_6plus:
         inner_ids = [lid for lid in copper_ids if 15 <= lid <= 46]
         if len(copper_ids) == 6 and len(inner_ids) == 4:
             plane_lids = {inner_ids[0], inner_ids[2], inner_ids[3]}  # L2(15)=GND, L4(17)=PWR, L5(18)=GND; L3(16)=SIG!
@@ -312,9 +317,23 @@ def export_pcb_to_dsn(
         b_coords.extend([_fmt(px_b), _fmt(py_b)])
     b_coords.extend([_fmt(inset_poly[0][0]), _fmt(inset_poly[0][1])])
     structure.append(["boundary", ["path", "pcb", "0", *b_coords]])
+    # v3.19: Collect custom per-net via padstacks declared via `board_plan.nets[*].via_od_mil` / `via_drill_mil`
+    extra_via_padstacks: dict[str, float] = {}
+    net_custom_via: dict[str, str] = {}
+    for r_name, rule_v in net_rules.items():
+        if rule_v.via_od_mil is not None or rule_v.via_drill_mil is not None:
+            v_dr = float(rule_v.via_drill_mil) if rule_v.via_drill_mil is not None else (fab.min_drill_mil if fab else sig_hole_floor)
+            v_od = float(rule_v.via_od_mil) if rule_v.via_od_mil is not None else max(sig_outer, v_dr + 2.0 * (fab.min_annular_ring_mil if fab else 3.0))
+            if v_od <= v_dr:
+                v_od = v_dr + 2.0 * (fab.min_annular_ring_mil if fab else 3.0)
+            cv_name = f"via_mil_{_fmt(v_od)}_{_fmt(v_dr)}".replace(".", "p")
+            if cv_name not in {sig_via, pwr_via}:
+                extra_via_padstacks[cv_name] = v_od
+            net_custom_via[r_name] = cv_name
+
     structure.extend(
         [
-            ["via", sig_via, pwr_via],
+            ["via", sig_via, pwr_via, *sorted(extra_via_padstacks.keys())],
             [
                 "rule",
                 ["width", _fmt(default_width)],
@@ -500,6 +519,15 @@ def export_pcb_to_dsn(
             ["attach", "off"],
         ],
     ]
+    for cv_name, cv_od in sorted(extra_via_padstacks.items()):
+        library.append(
+            [
+                "padstack",
+                cv_name,
+                *(["shape", ["circle", lname, _fmt(cv_od)]] for lname in via_layer_names),
+                ["attach", "off"],
+            ]
+        )
 
     nets_pins: dict[str, list[str]] = {}
     pin_by_xy: dict[tuple[int, int], str] = {}
@@ -621,7 +649,7 @@ def export_pcb_to_dsn(
         explicit_l = tuple(lid for lid in rule.layers if lid in routing_layer_set)
         eff_layers = explicit_l if explicit_l else (_rf_pad_layers([qname]) if rf else default_route_layers)
         w_str = _fmt(max(default_width, required_width, rule.min_width_mil))
-        v_str = pwr_via if hv else sig_via
+        v_str = net_custom_via.get(_name) or (pwr_via if hv else sig_via)
         planned_groups.setdefault((w_str, clr_arg, v_str, eff_layers), []).append(qname)
     for i_pg, ((w_str, clr_arg, v_str, eff_layers), qnames) in enumerate(planned_groups.items()):
         network.append(_make_class(f"planned_{i_pg}", qnames, w_str, clr_arg, v_str, eff_layers))
@@ -755,7 +783,9 @@ def export_pcb_to_dsn(
         "dsn_path": str(dsn_out.resolve()),
         "routable_nets": sum(1 for v in nets_pins.values() if len(v) >= 2),
         "pads_exported": pad_idx,
-        "four_layer_outer_only": is_4layer,
+        "four_layer_outer_only": is_4layer and not explicit_routing,
+        "routing_layers": routing_layer_ids,
+        "custom_vias": sorted(extra_via_padstacks.keys()),
     }
 
 
