@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "source": "Official EasyEDA Pro SYS_LIB (0819f05c4eef4c71ace90d822a990e87, client V4.1.126) & Vendor Datasheets",
-  "deviceCount": 72,
+  "deviceCount": 77,
   "devices": [
     {
       "mpn": "STM32H750",
@@ -16155,6 +16155,657 @@
         -43.46,
         120.59,
         43.46
+      ]
+    },
+    {
+      "mpn": "ESP32-S31NRV16",
+      "aliases": [
+        "ESP32-S31",
+        "ESP32-S31NRV16",
+        "ESP32-S31NRV16_C55601453",
+        "ESP32S31"
+      ],
+      "lcsc": "C55601453",
+      "uuid": "82081da1e5f04b3e93add390d183beb1",
+      "category": "mcu",
+      "designator": "U",
+      "footprintName": "QFN-80_L8.0-W8.0-P0.35-BL-EP6.5",
+      "pins": [
+        {
+          "num": "1",
+          "name": "ANT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "VDDA3",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "VDDA4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "CHIP_PU",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "5",
+          "name": "XTAL_32K_N/GPIO0",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "6",
+          "name": "XTAL_32K_P/GPIO1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "7",
+          "name": "GPIO2",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "8",
+          "name": "GPIO3",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "9",
+          "name": "GPIO4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "10",
+          "name": "GPIO5",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "11",
+          "name": "VDDPST_1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "12",
+          "name": "GPIO6",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "13",
+          "name": "GPIO7",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "14",
+          "name": "GPIO8",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "15",
+          "name": "GPIO9",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "16",
+          "name": "GPIO10",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "17",
+          "name": "GPIO11",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "18",
+          "name": "VREF_TOUCH",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "19",
+          "name": "GPIO12",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "20",
+          "name": "GPIO13",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "21",
+          "name": "GPIO14",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "22",
+          "name": "GPIO15",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "23",
+          "name": "GPIO16",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "24",
+          "name": "GPIO17",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "25",
+          "name": "GPIO18",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "26",
+          "name": "GPIO19",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "27",
+          "name": "SDIO_DATA0",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "28",
+          "name": "SDIO_DATA1",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "29",
+          "name": "SDIO_DATA2",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "30",
+          "name": "VDD_PSRAM_1P8_1",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "31",
+          "name": "SDIO_DATA3",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "32",
+          "name": "SDIO_CLK",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "33",
+          "name": "SDIO_CMD",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "34",
+          "name": "VDD_PSRAM_1P8_2",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "35",
+          "name": "VDD_LDO_1P8",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "36",
+          "name": "SPICS",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "37",
+          "name": "SPIQ",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "38",
+          "name": "SPIWP",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "39",
+          "name": "VDD_SPI",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "40",
+          "name": "SPIHD",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "41",
+          "name": "SPICLK",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "42",
+          "name": "SPID",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "43",
+          "name": "VCCA/VDDPST_2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "44",
+          "name": "USB_DP",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "45",
+          "name": "USB_DM",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "46",
+          "name": "GPIO33",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "47",
+          "name": "GPIO34",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "48",
+          "name": "GPIO35",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "49",
+          "name": "GPIO36",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "50",
+          "name": "GPIO37",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "51",
+          "name": "GPIO38",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "52",
+          "name": "GPIO39",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "53",
+          "name": "GPIO40",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "54",
+          "name": "VDDPST_3",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "55",
+          "name": "GPIO42",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "56",
+          "name": "GPIO43",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "57",
+          "name": "GPIO44",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "58",
+          "name": "GPIO45",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "59",
+          "name": "GPIO46",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "60",
+          "name": "GPIO47",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "61",
+          "name": "GPIO48",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "62",
+          "name": "GPIO49",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "63",
+          "name": "VREF_ADC",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "64",
+          "name": "VDDPST_4",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "65",
+          "name": "GPIO50",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "66",
+          "name": "GPIO51",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "67",
+          "name": "GPIO52",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "68",
+          "name": "GPIO53",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "69",
+          "name": "MTDO",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "70",
+          "name": "MTCK",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "71",
+          "name": "MTDI",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "72",
+          "name": "MTMS",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "73",
+          "name": "GPIO58",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "74",
+          "name": "GPIO59",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "75",
+          "name": "GPIO60",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "76",
+          "name": "GPIO61",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "77",
+          "name": "VDDA1",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "78",
+          "name": "XTAL_N",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "79",
+          "name": "XTAL_P",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "80",
+          "name": "VDDA2",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "81",
+          "name": "GND",
+          "side": "bottom",
+          "type": "Undefined"
+        }
+      ]
+    },
+    {
+      "mpn": "X322540MPB4SI",
+      "aliases": [
+        "X322540MPB4SI",
+        "40MHz",
+        "40MHz_3225"
+      ],
+      "lcsc": "C9010",
+      "uuid": "",
+      "category": "crystal",
+      "designator": "X",
+      "footprintName": "OSC-SMD_4P-L3.2-W2.5-BL_SIT8008BI",
+      "pins": [
+        {
+          "num": "1",
+          "name": "OSC1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "OSC2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        }
+      ]
+    },
+    {
+      "mpn": "ANT3216LL00R2400A",
+      "aliases": [
+        "ANT3216LL00R2400A",
+        "2.4GHz_CERAMIC_ANT"
+      ],
+      "lcsc": "C293767",
+      "uuid": "",
+      "category": "antenna",
+      "designator": "ANT",
+      "footprintName": "ANT-SMD_L3.2-W1.6",
+      "pins": [
+        {
+          "num": "1",
+          "name": "1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "2",
+          "side": "right",
+          "type": "Undefined"
+        }
+      ]
+    },
+    {
+      "mpn": "BWIPX-1-001E",
+      "aliases": [
+        "BWIPX-1-001E",
+        "IPEX-1",
+        "UFL"
+      ],
+      "lcsc": "C496552",
+      "uuid": "",
+      "category": "connector",
+      "designator": "RF",
+      "footprintName": "IPEX-SMD_BWIPX-1-001E",
+      "pins": [
+        {
+          "num": "1",
+          "name": "SIG",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "GND",
+          "side": "right",
+          "type": "Undefined"
+        }
+      ]
+    },
+    {
+      "mpn": "BC847BDW1T1G",
+      "aliases": [
+        "BC847BDW1T1G",
+        "UMH3N",
+        "DUAL_NPN_SOT363"
+      ],
+      "lcsc": "C82368",
+      "uuid": "",
+      "category": "transistor",
+      "designator": "Q",
+      "footprintName": "SOT-363_L2.0-W1.3-P0.65-LS2.1-TL",
+      "pins": [
+        {
+          "num": "1",
+          "name": "E",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "B",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "C",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "E",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "5",
+          "name": "B",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "6",
+          "name": "C",
+          "side": "bottom",
+          "type": "Undefined"
+        }
       ]
     }
   ]

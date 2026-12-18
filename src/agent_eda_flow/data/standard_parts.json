@@ -1125,6 +1125,17 @@
       "notes": "Wi-Fi 6 + BLE 5.3 + Zigbee/Thread bare VFQFN-32 chip with built-in 4MB SiP Flash & 4-bit SDIO slave (Pin1=ANT, Pin33=EP, live-verified)"
     },
     {
+      "id": "ic.esp32_s31nrv16",
+      "category": "mcu",
+      "value": "ESP32-S31NRV16",
+      "mpn": "ESP32-S31NRV16",
+      "lcsc": "C55601453",
+      "deviceUuid": "82081da1e5f04b3e93add390d183beb1",
+      "footprint": "QFN-80_L8.0-W8.0-P0.35-BL-EP6.5",
+      "basic": false,
+      "notes": "Dual-core 320MHz RISC-V Wi-Fi 6 + BLE 5.4 + IEEE 802.15.4 bare QFN-80 chip with 16MB in-package Octal PSRAM (Pin1=ANT 50ohm CLC pi-match; Pin2/3 VDDA3/4 via 2nH; Pin30/34 VDD_PSRAM_1P8 MUST be fed by Pin35 VDD_LDO_1P8 NEVER 3.3V; Pin79 XTAL_P needs series 24nH to 40MHz XTAL; Pin36-42 external QSPI Flash; Pin81=EP GND, live-verified)"
+    },
+    {
       "id": "ic.es8311",
       "category": "audio_ic",
       "value": "ES8311",

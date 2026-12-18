@@ -1216,6 +1216,36 @@ def client_project_ops(
     if act not in {"list", "create", "publish"}:
         return {"ok": False, "error": f"Unsupported action '{action}'. Use list | create | publish."}
 
+    # For `publish`, run offline quality & schematic perfection gates BEFORE requiring the
+    # desktop EasyEDA Pro CLI binary so imperfect designs fast-fail deterministically even on
+    # headless CI/offline environments.
+    if act == "publish":
+        if project_path is None:
+            return {"ok": False, "error": "--path <eprj3_dir> is required for publish."}
+        pdir = project_path.resolve()
+        from .quality_gate import audit_project_quality
+
+        design_quality = audit_project_quality(pdir)
+        if design_quality is not None and not design_quality["ok"]:
+            return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+        # Schematic Perfection Delivery Gate: refuse cloud publish if any real schematic sheet has
+        # symbol/flag/text/frame/port collisions unless explicitly bypassed (`allow_imperfect_schematic=True`).
+        if not allow_imperfect_schematic and any(pdir.rglob("*.esch*")):
+            from .sch_engine import audit_schematic_canvas
+
+            sch_perf = audit_schematic_canvas(pdir, strict_opc=True, strict_visual=True)
+            if not sch_perf.get("passed") or not sch_perf.get("delivery_ready"):
+                return {
+                    "ok": False,
+                    "stage": "schematic-perfection-gate",
+                    "error": (
+                        "Refusing to publish imperfect schematic: zero text/flag/symbol/frame/port collisions "
+                        "and zero wire-through-text hits are required before delivery."
+                    ),
+                    "delivery_blockers": sch_perf.get("delivery_blockers") or [],
+                    "canvas_audit": sch_perf,
+                }
+
     bin_path = _find_lceda_cli_bin()
     if not bin_path:
         return {"ok": False, "error": "EasyEDA Pro Desktop Client CLI not found on this host."}
@@ -1265,31 +1295,6 @@ def client_project_ops(
         return res
 
     # act == "publish": export local .eprj3 via isolated headless session -> import into EasyEDA workspace folder
-    if project_path is None:
-        return {"ok": False, "error": "--path <eprj3_dir> is required for publish."}
-    pdir = project_path.resolve()
-    from .quality_gate import audit_project_quality
-
-    design_quality = audit_project_quality(pdir)
-    if design_quality is not None and not design_quality["ok"]:
-        return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
-    # Schematic Perfection Delivery Gate: refuse cloud publish if any real schematic sheet has
-    # symbol/flag/text/frame/port collisions unless explicitly bypassed (`allow_imperfect_schematic=True`).
-    if not allow_imperfect_schematic and any(pdir.rglob("*.esch*")):
-        from .sch_engine import audit_schematic_canvas
-
-        sch_perf = audit_schematic_canvas(pdir, strict_opc=True, strict_visual=True)
-        if not sch_perf.get("passed") or not sch_perf.get("delivery_ready"):
-            return {
-                "ok": False,
-                "stage": "schematic-perfection-gate",
-                "error": (
-                    "Refusing to publish imperfect schematic: zero text/flag/symbol/frame/port collisions "
-                    "and zero wire-through-text hits are required before delivery."
-                ),
-                "delivery_blockers": sch_perf.get("delivery_blockers") or [],
-                "canvas_audit": sch_perf,
-            }
     idx_file = _resolve_eprj3_index(pdir)
     if not idx_file.exists():
         return {"ok": False, "error": f"Project index not found: {idx_file}"}
