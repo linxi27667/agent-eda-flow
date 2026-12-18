@@ -823,16 +823,17 @@ def plan_landscape_bento_placements(
             cur_cx = 120.0
             cur_ry = 0.0
             caps_in_row = 0
-            max_per_row = 8
-            comb_dx = 80.0
-            rail_gap = 95.0
-            comb_dy = 120.0
+            max_per_row = 6
+            multi_rail = len([lst for lst in decoupling_by_rail.values() if any(c not in assigned for c in lst)]) >= 2
+            comb_dx = 60.0
+            rail_gap = 75.0
+            comb_dy = 135.0
             for _rail, cap_list in sorted(decoupling_by_rail.items()):
                 rem_caps = [c for c in cap_list if c not in assigned]
                 if not rem_caps:
                     continue
                 decoupling_combs_total += 1
-                if caps_in_row > 0 and caps_in_row + len(rem_caps) > max_per_row:
+                if caps_in_row > 0 and (multi_rail or caps_in_row + len(rem_caps) > max_per_row):
                     cur_cx = 120.0
                     cur_ry -= comb_dy
                     caps_in_row = 0
@@ -916,7 +917,23 @@ def plan_landscape_bento_placements(
                     div_lane[first_p] = (cx_i, cy_base, rot_of[first_p])
             _commit_lane(div_lane, gap_below=85.0)
 
-        if block_placements and any(pid in block_placements for pid in pids):
+        blk_custom_layout = blk.get("layout") or blk.get("local_layout")
+        if isinstance(blk_custom_layout, dict) and blk_custom_layout:
+            missing_custom = [pid for pid in pids if pid not in blk_custom_layout]
+            if missing_custom:
+                raise ValueError(
+                    f"Block '{blk['title']}' custom `layout` must specify [x, y, rot] for all parts (missing: {missing_custom})"
+                )
+            placed_local = {}
+            for pid in pids:
+                pos_c = blk_custom_layout[pid]
+                if not isinstance(pos_c, (list, tuple)) or len(pos_c) != 3:
+                    raise ValueError(f"Block '{blk['title']}' layout['{pid}'] must be [x, y, rotation]")
+                rot_c = int(pos_c[2]) % 360
+                if rot_c not in (0, 90, 180, 270):
+                    raise ValueError(f"Block '{blk['title']}' layout['{pid}'] rotation must be 0/90/180/270")
+                placed_local[pid] = (_snap10(float(pos_c[0])), _snap10(float(pos_c[1])), rot_c)
+        elif block_placements and any(pid in block_placements for pid in pids):
             if not all(pid in block_placements for pid in pids):
                 raise ValueError(f"Manual placement must cover all symbols in {blk['title']}")
             placed_local = {pid: tuple(block_placements[pid]) for pid in pids}
@@ -1095,6 +1112,7 @@ def plan_landscape_bento_placements(
 def pack_printed_sheets(
     sch: dict, blocks: list[dict], source_sheets: list[int], sheet_names: list[str],
     groups: list[dict] | None, paper: tuple[int, int], *, paper_mode: str = "A3",
+    tight_grid: bool = False,
 ) -> list[str]:
     """Compose finished functional blocks onto A4/A3 sheets without scaling content or changing wires.
 
@@ -1123,9 +1141,9 @@ def pack_printed_sheets(
         for item in sch[key]:
             primitives.setdefault(item["sheet"], []).append((item, coordinate))
 
-    margin = 40
-    bottom = 40
-    gutter = 10
+    margin = 20 if tight_grid else 40
+    bottom = 20 if tight_grid else 40
+    gutter = 0 if tight_grid else 10
     bounds: dict[int, tuple[int, int, int, int]] = {}
     for index, block in enumerate(blocks):
         frame = sch["frames"][str(index + 1)]
@@ -1138,11 +1156,14 @@ def pack_printed_sheets(
         bounds[index] = (x1, y1, x2 - x1, y2 - y1)
 
     def _paper_geom(dim: tuple[int, int]) -> tuple[int, int, int, tuple[int, int, int, int]]:
-        p_top = math.floor((dim[1] - 35) / 10) * 10
-        p_right = math.floor((dim[0] - 35) / 10) * 10
+        p_top = math.floor((dim[1] - (20 if tight_grid else 35)) / 10) * 10
+        p_right = math.floor((dim[0] - (20 if tight_grid else 35)) / 10) * 10
         p_usable_h = p_top - bottom
-        # Native EasyEDA A4/A3 title table occupies the lower-right ~630 x 205 corner (keep generous margin!).
-        p_title = (p_right - 640, p_usable_h - 210, p_right, p_usable_h)
+        # Native EasyEDA A4/A3 title table is 700 x 180 mil anchored at lower-right (x = width - 710, y = 13..193).
+        # Keep >= 17..20 mil crisp white breathing room around the title table even when gutter == 0!
+        tb_w = 710 if tight_grid else 690
+        tb_h = 190 if tight_grid else 205
+        p_title = (p_right - tb_w, p_usable_h - tb_h, p_right, p_usable_h)
         return p_top, p_right, p_usable_h, p_title
 
     def _simulate_pack(
@@ -1161,7 +1182,10 @@ def pack_printed_sheets(
                     continue
                 page = pages_occ[page_no] if page_no < len(pages_occ) else []
                 obstacles = [p_title, *page]
-                candidates_x = sorted({margin, *(rx2 + gutter for _, _, rx2, _ in page)})
+                cand_x_set = {margin, *(rx2 + gutter for _, _, rx2, _ in page)}
+                if p_title[0] > margin:
+                    cand_x_set.add(p_title[0])
+                candidates_x = sorted(cand_x_set)
                 candidates_y = sorted({0, *(ry2 + gutter for _, _, _, ry2 in page)})
                 if col_first:
                     grid = ((x, y) for x in candidates_x for y in candidates_y)
@@ -1223,12 +1247,15 @@ def pack_printed_sheets(
             if plan_row is None:
                 return plan_col
             return plan_col if len(plan_col) <= len(plan_row) else plan_row
+        _p_top, _p_right, _p_uh, p_title_dim = _paper_geom(dim)
+        left_col_w = p_title_dim[0] - margin
         orderings = [
             list(indices),
             sorted(indices, key=lambda idx: (-bounds[idx][2] * bounds[idx][3], idx)),
             sorted(indices, key=lambda idx: (-bounds[idx][3], -bounds[idx][2], idx)),
             sorted(indices, key=lambda idx: (-bounds[idx][2], -bounds[idx][3], idx)),
             sorted(indices, key=lambda idx: (-max(bounds[idx][2], bounds[idx][3]), -bounds[idx][2] * bounds[idx][3], idx)),
+            sorted(indices, key=lambda idx: (bounds[idx][2] > left_col_w, -bounds[idx][3], -bounds[idx][2], idx)),
         ]
         best_plan = None
         best_score = None
@@ -1272,45 +1299,183 @@ def pack_printed_sheets(
             chosen_pages = _best_pack_for_dim(indices, ordered=ordered, dim=chosen_dim, allow_fail=False)
             assert chosen_pages is not None
 
-        top, _right, usable_h, title_table = _paper_geom(chosen_dim)
+        top, p_right, usable_h, title_table = _paper_geom(chosen_dim)
 
         for page_no, placements in enumerate(chosen_pages):
             output_names.append(title if page_no == 0 else f"{title} {page_no + 1}")
-            # Carbon Bento row-bottom equalization (outward-only expansion, strictly collision-free)
-            eq_heights: dict[int, int] = {idx: h for idx, _x, _y, _w, h in placements}
-            rows_by_y: dict[int, list[tuple[int, int, int, int, int]]] = {}
-            for item in placements:
-                rows_by_y.setdefault(item[2], []).append(item)
-            for row_y, row_items in rows_by_y.items():
-                if len(row_items) < 2:
-                    continue
-                target_h = max(it[4] for it in row_items)
-                if row_y + target_h > usable_h:
-                    continue
-                other_boxes = [title_table] + [
-                    (ox, oy, ox + ow, oy + oh)
-                    for oidx, ox, oy, ow, oh in placements
-                    if oy != row_y
-                ]
-                for idx, px, py, pw, ph in row_items:
-                    if ph >= target_h or target_h - ph > 180:
-                        continue
-                    expanded = (px, py, px + pw, py + target_h)
-                    if all(
-                        expanded[2] + gutter <= left_b or expanded[3] + gutter <= top_b or expanded[0] >= right_b + gutter or expanded[1] >= bot_b + gutter
-                        for left_b, top_b, right_b, bot_b in other_boxes
-                    ):
-                        eq_heights[idx] = target_h
+            # Industrial-grade Full-Canvas Bento Grid Tiling (v3.13–v3.14):
+            # 1) Expand each horizontal shelf proportionally to fill usable sheet width (margin..p_right,
+            #    stopping left of title_table on the bottom band);
+            # 2) Expand vertical shelves proportionally to fill usable sheet height (0..usable_h,
+            #    stopping above title_table on the right band);
+            # 3) Snap every Bento cell right/bottom edge cleanly against its neighbor or border (zero dead deserts!);
+            # 4) Rigid-body center each block's intact circuit inside its expanded Bento cell (5-mil grid, 0 electrical drift).
+            cells: dict[int, list[int]] = {
+                idx: [px, py, px + pw, py + ph] for idx, px, py, pw, ph in placements
+            }
+            t_x0, t_y0, t_x1, t_y1 = title_table
 
-            for index, dest_x, y_down, width, height in placements:
+            def _box_clear(
+                cand: tuple[int, int, int, int],
+                skip_idxs: set[int],
+                *,
+                _p_right: int = p_right,
+                _usable_h: int = usable_h,
+                _t_box: tuple[int, int, int, int] = title_table,
+                _cells: dict[int, list[int]] = cells,
+            ) -> bool:
+                cx0, cy0, cx1, cy1 = cand
+                tx0, ty0, tx1, ty1 = _t_box
+                if cx0 < margin or cy0 < 0 or cx1 > _p_right or cy1 > _usable_h:
+                    return False
+                # Check against title block
+                if not (cx1 + gutter <= tx0 or cy1 + gutter <= ty0 or cx0 >= tx1 + gutter or cy0 >= ty1 + gutter):
+                    return False
+                for oidx, oc in _cells.items():
+                    if oidx in skip_idxs:
+                        continue
+                    if not (cx1 + gutter <= oc[0] or cy1 + gutter <= oc[1] or cx0 >= oc[2] + gutter or cy0 >= oc[3] + gutter):
+                        return False
+                return True
+
+            # Pass 1: Proportional horizontal expansion per clean shelf (aligned to 10-mil EasyEDA grid!)
+            shelves_y: dict[int, list[int]] = {}
+            for idx, _px, py, _pw, _ph in placements:
+                shelves_y.setdefault(py, []).append(idx)
+            for sy in sorted(shelves_y.keys()):
+                s_idxs = sorted(shelves_y[sy], key=lambda i: cells[i][0])
+                s_set = set(s_idxs)
+                s_y0 = min(cells[i][1] for i in s_idxs)
+                s_y1 = max(cells[i][3] for i in s_idxs)
+                # Verify no non-shelf cell sits inside this vertical band
+                if any(
+                    oidx not in s_set and min(s_y1, oc[3]) > max(s_y0, oc[1])
+                    for oidx, oc in cells.items()
+                ):
+                    continue
+                row_rlim = (t_x0 - gutter) if (s_y1 > t_y0 - gutter) else p_right
+                slack_x = row_rlim - cells[s_idxs[-1]][2]
+                if slack_x >= 20:
+                    k_n = len(s_idxs)
+                    base_add = (slack_x // k_n // 10) * 10
+                    rem = ((slack_x - base_add * k_n) // 10) * 10
+                    trial: dict[int, list[int]] = {}
+                    shift = 0
+                    ok_shelf = True
+                    for pos_i, cid in enumerate(s_idxs):
+                        add_w = base_add + (rem if pos_i == k_n - 1 else 0)
+                        nc = [cells[cid][0] + shift, cells[cid][1], cells[cid][2] + shift + add_w, cells[cid][3]]
+                        if not _box_clear((nc[0], nc[1], nc[2], nc[3]), s_set):
+                            ok_shelf = False
+                            break
+                        trial[cid] = nc
+                        shift += add_w
+                    if ok_shelf:
+                        cells.update(trial)
+
+            # Pass 2: Proportional vertical expansion across non-overlapping horizontal bands (10-mil grid!)
+            sorted_all = sorted(cells.keys(), key=lambda i: (cells[i][1], cells[i][0]))
+            bands: list[list[int]] = []
+            for cid in sorted_all:
+                if not bands:
+                    bands.append([cid])
+                else:
+                    prev_max_y = max(cells[j][3] for j in bands[-1])
+                    if cells[cid][1] < prev_max_y:
+                        bands[-1].append(cid)
+                    else:
+                        bands.append([cid])
+            if bands:
+                last_band = bands[-1]
+                last_hits_title_x = any(cells[j][2] > t_x0 - gutter for j in last_band)
+                v_limit = (t_y0 - gutter) if last_hits_title_x else usable_h
+                max_y_end = max(cells[j][3] for j in last_band)
+                slack_y = v_limit - max_y_end
+                if slack_y >= 20:
+                    nb = len(bands)
+                    base_h = (slack_y // nb // 10) * 10
+                    rem_h = ((slack_y - base_h * nb) // 10) * 10
+                    trial_v: dict[int, list[int]] = {}
+                    y_shift = 0
+                    ok_v = True
+                    for b_pos, b_ids in enumerate(bands):
+                        add_h = base_h + (rem_h if b_pos == nb - 1 else 0)
+                        b_max_y = max(cells[j][3] for j in b_ids)
+                        for cid in b_ids:
+                            # Only expand height of cells reaching the bottom of this band; upper sub-cells inside
+                            # a tall-left / stacked-right band keep their own height so they never collide with lower sub-cells!
+                            my_add_h = add_h if (cells[cid][3] >= b_max_y - gutter) else 0
+                            nc = [cells[cid][0], cells[cid][1] + y_shift, cells[cid][2], cells[cid][3] + y_shift + my_add_h]
+                            if nc[3] > usable_h or (
+                                not (nc[2] + gutter <= t_x0 or nc[3] + gutter <= t_y0 or nc[0] >= t_x1 + gutter or nc[1] >= t_y1 + gutter)
+                            ):
+                                ok_v = False
+                                break
+                            trial_v[cid] = nc
+                        if not ok_v:
+                            break
+                        y_shift += add_h
+                    # Double-check strict pairwise disjointness across ALL cells in trial_v before committing!
+                    if ok_v:
+                        t_items = list(trial_v.items())
+                        for ia in range(len(t_items)):
+                            _, ca = t_items[ia]
+                            for ib in range(ia + 1, len(t_items)):
+                                _, cb = t_items[ib]
+                                if not (ca[2] + gutter <= cb[0] or ca[3] + gutter <= cb[1] or ca[0] >= cb[2] + gutter or ca[1] >= cb[3] + gutter):
+                                    ok_v = False
+                                    break
+                            if not ok_v:
+                                break
+                    if ok_v:
+                        cells.update(trial_v)
+
+            # Pass 3: Snap right & bottom edges flush to neighbor/border (zero jagged stair-step gaps!)
+            for cid in sorted(cells.keys(), key=lambda i: (cells[i][1], cells[i][0])):
+                x0, y0, x1_c, y1_c = cells[cid]
+                # Right frontier
+                r_lim = p_right
+                if not (y1_c + gutter <= t_y0 or y0 >= t_y1 + gutter) and t_x0 >= x1_c:
+                    r_lim = min(r_lim, t_x0 - gutter)
+                for oidx, oc in cells.items():
+                    if oidx == cid:
+                        continue
+                    if not (y1_c + gutter <= oc[1] or y0 >= oc[3] + gutter) and oc[0] >= x1_c:
+                        r_lim = min(r_lim, oc[0] - gutter)
+                r_lim = (r_lim // 10) * 10
+                if r_lim > x1_c and _box_clear((x0, y0, r_lim, y1_c), {cid}):
+                    cells[cid][2] = r_lim
+                    x1_c = r_lim
+                # Bottom frontier
+                b_lim = usable_h
+                if not (x1_c + gutter <= t_x0 or x0 >= t_x1 + gutter) and t_y0 >= y1_c:
+                    b_lim = min(b_lim, t_y0 - gutter)
+                for oidx, oc in cells.items():
+                    if oidx == cid:
+                        continue
+                    if not (x1_c + gutter <= oc[0] or x0 >= oc[2] + gutter) and oc[1] >= y1_c:
+                        b_lim = min(b_lim, oc[1] - gutter)
+                b_lim = (b_lim // 10) * 10
+                if b_lim > y1_c and _box_clear((x0, y0, x1_c, b_lim), {cid}):
+                    cells[cid][3] = b_lim
+
+            # Translate each block rigidly to dead-center inside its expanded Full-Canvas Bento cell (10-mil grid!)
+            updated_placements: list[tuple[int, int, int, int, int]] = []
+            for index, _orig_x, _orig_y, width, height in placements:
                 block = blocks[index]
                 x1, y1, _bw, _bh = bounds[index]
-                dest_y = top - y_down - height
+                cx0, cy0, cx1, cy1 = cells[index]
+                cell_w = cx1 - cx0
+                cell_h = cy1 - cy0
+                pad_x = int(round(max(0.0, (cell_w - width) / 2.0) / 10.0) * 10)
+                pad_y_down = int(round(max(0.0, min(cell_h - height, (cell_h - height + 10.0) / 2.0)) / 10.0) * 10)
+                dest_x = cx0 + pad_x
+                dest_y = top - (cy0 + pad_y_down) - height
                 dx, dy = dest_x - x1, dest_y - y1
                 items = primitives.get(block["sheet"], [])
                 block["sheet"] = first_page + page_no + 1
-                frame_bot = top - y_down - eq_heights[index]
-                sch["frames"][str(index + 1)] = [dest_x, frame_bot, dest_x + width, top - y_down]
+                sch["frames"][str(index + 1)] = [cx0, top - cy1, cx1, top - cy0]
+                updated_placements.append((index, cx0, cy0, cell_w, cell_h))
                 for ref in block["parts"]:
                     x, y, rot = sch["place"][ref]
                     sch["place"][ref] = [x + dx, y + dy, rot]
@@ -1325,7 +1490,7 @@ def pack_printed_sheets(
             # Carbon multi-channel frame merging: when >=2 strictly consecutive homogeneous channels
             # stack vertically in a column on the same A3 sheet, merge them into one clean Carbon group frame!
             by_col_x: dict[int, list[tuple[int, int, int, int, int]]] = {}
-            for pl_item in placements:
+            for pl_item in updated_placements:
                 by_col_x.setdefault(pl_item[1], []).append(pl_item)
             for _col_x, col_items in by_col_x.items():
                 if len(col_items) < 2:
@@ -1450,6 +1615,7 @@ def route_datasheet_schematic_wires(
     carbon_blocks: dict[int, tuple[dict, dict]] | None = None,
     link_all_islands: bool = False,
     compact_frames: bool = False,
+    tight_frames: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, list[float]], dict[str, Any]]:
     """Pass 2: Generate true collision-free orthogonal point-to-point wires, shared rail combs, flags, ports & frames.
 
@@ -1464,8 +1630,8 @@ def route_datasheet_schematic_wires(
     def _port_reach(net_name: str, default_len: float = 105.0) -> float:
         if not compact_frames:
             return default_len
-        # Official Off-Page-Connector body ends at ±15.5 and text begins at ±20 (~6.4 mil/char matching sch_engine)
-        return max(42.0, 24.0 + len(str(net_name)) * 6.4)
+        # Official EasyEDA docType 25 Off-Page-Connector body ends at ±15.5 and fontSize 8-9 text is ~4.4 mil/char.
+        return max(36.0, 18.0 + len(str(net_name)) * 4.4)
 
     def _infer_opc_kind(net_name: str, pin_name: str = "") -> str:
         """Infer Carbon Off-Page-Connector direction (`IN` >>-, `OUT` ->>, `BI` <->) cleanly."""
@@ -1489,6 +1655,7 @@ def route_datasheet_schematic_wires(
 
     # Collect per-sheet geometry obstacles & pin records
     sheet_body_rects: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {}
+    sheet_own_body_rects: dict[int, dict[str, tuple[float, float, float, float]]] = {}
     sheet_full_part_bboxes: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {}
     sheet_pins: dict[int, list[dict[str, Any]]] = {}
     net_all_sheets: dict[str, set[int]] = {}
@@ -1513,6 +1680,8 @@ def route_datasheet_schematic_wires(
         full_xs = [*wxs, *pin_xs] if pin_xs else list(wxs)
         full_ys = [*wys, *pin_ys] if pin_ys else list(wys)
         sheet_full_part_bboxes.setdefault(s_no, []).append((ref, (min(full_xs), min(full_ys), max(full_xs), max(full_ys))))
+        raw_body_rect = (min(wxs), min(wys), max(wxs), max(wys))
+        sheet_own_body_rects.setdefault(s_no, {})[ref] = raw_body_rect
         if len(pin_xs) >= 3:
             wxs.extend([min(pin_xs) + 2.0, max(pin_xs) - 2.0])
             wys.extend([min(pin_ys) + 2.0, max(pin_ys) - 2.0])
@@ -1520,7 +1689,9 @@ def route_datasheet_schematic_wires(
         sheet_body_rects.setdefault(s_no, []).append((ref, body_rect))
 
         pts_acc = block_extents.setdefault(b_idx, [])
-        pts_acc.extend([(body_rect[0] - 25.0, body_rect[1] - 25.0), (body_rect[2] + 35.0, body_rect[3] + 35.0)])
+        b_pad_lo = 15.0 if compact_frames else 25.0
+        b_pad_hi = 25.0 if compact_frames else 35.0
+        pts_acc.extend([(body_rect[0] - b_pad_lo, body_rect[1] - b_pad_lo), (body_rect[2] + b_pad_hi, body_rect[3] + b_pad_hi)])
 
         pins_list = gp.get("pins") or []
         min_px = min(pin_xs) if pin_xs else cx
@@ -1637,21 +1808,43 @@ def route_datasheet_schematic_wires(
                 return False
         # 3. Must NEVER enter or cross ANY component body interior (exact mirror of lib/lint.js L004!)
         allow = allowed_refs or set()
+        own_map = sheet_own_body_rects.get(s_no, {})
         for bref, brect in sheet_body_rects.get(s_no, []):
             if bref in allow:
-                # Sample interior fractions (10%..90%): none may land inside own body box!
-                b_in = (brect[0] - 0.5, brect[1] - 0.5, brect[2] + 0.5, brect[3] + 0.5)
+                # Only relax from `brect` (full pin-tip BBOX, matching lint.js L004) to `own_body_rect`
+                # for a straight outward pin-exit stub starting directly on one of `bref`'s own pins
+                # whose far endpoint exits strictly outside `brect`!
+                # Vertical trunks and short stubs stopping inside `brect` stay blocked so L004 == 0.
+                is_own_pin_exit = any(
+                    p["ref"] == bref
+                    and (
+                        (
+                            _pt_eq((p["x"], p["y"]), (x1, y1), eps=0.5)
+                            and (x2 - x1) * p["dir"][0] + (y2 - y1) * p["dir"][1] > 0.5
+                            and not (brect[0] - 0.5 < x2 < brect[2] + 0.5 and brect[1] - 0.5 < y2 < brect[3] + 0.5)
+                        )
+                        or (
+                            _pt_eq((p["x"], p["y"]), (x2, y2), eps=0.5)
+                            and (x1 - x2) * p["dir"][0] + (y1 - y2) * p["dir"][1] > 0.5
+                            and not (brect[0] - 0.5 < x1 < brect[2] + 0.5 and brect[1] - 0.5 < y1 < brect[3] + 0.5)
+                        )
+                    )
+                    for p in sheet_pins.get(s_no, [])
+                )
+                ob = own_map.get(bref, brect) if is_own_pin_exit else brect
+                # Sample interior fractions (15%..85%): none may land inside body box!
+                b_in = (ob[0] - 0.5, ob[1] - 0.5, ob[2] + 0.5, ob[3] + 0.5)
                 for frac in (0.15, 0.35, 0.50, 0.65, 0.85):
                     sx = x1 + (x2 - x1) * frac
                     sy = y1 + (y2 - y1) * frac
                     if b_in[0] < sx < b_in[2] and b_in[1] < sy < b_in[3]:
                         return False
                 # Also reject any segment crossing completely across own body
-                if abs(x1 - x2) < 0.05 and brect[0] - 1.0 <= x1 <= brect[2] + 1.0:
-                    if min(y1, y2) < brect[1] and max(y1, y2) > brect[3]:
+                if abs(x1 - x2) < 0.05 and ob[0] - 1.0 <= x1 <= ob[2] + 1.0:
+                    if min(y1, y2) < ob[1] and max(y1, y2) > ob[3]:
                         return False
-                if abs(y1 - y2) < 0.05 and brect[1] - 1.0 <= y1 <= brect[3] + 1.0:
-                    if min(x1, x2) < brect[0] and max(x1, x2) > brect[2]:
+                if abs(y1 - y2) < 0.05 and ob[1] - 1.0 <= y1 <= ob[3] + 1.0:
+                    if min(x1, x2) < ob[0] and max(x1, x2) > ob[2]:
                         return False
                 continue
             if _seg_intersects_rect(x1, y1, x2, y2, brect, margin=6.0):
@@ -2144,14 +2337,16 @@ def route_datasheet_schematic_wires(
         # Collects interspersed same-side power/GND pins on dense ICs (e.g. 105-pin ESP32-P4, 33-pin ESP32-C6,
         # 21-pin ES8311, 17-pin CH343P/FPC) onto dedicated inner vertical trunks rising ABOVE / dropping BELOW
         # the IC body, so zero VDD/GND flags ever collide with adjacent 10-mil signal wires/OPCs!
-        ic_side_all_pins: dict[tuple[int, str, float, float], list[dict[str, Any]]] = {}
+        ic_side_all_pins: dict[tuple[int, str, int], list[dict[str, Any]]] = {}
         for p in pins_on_sheet:
             dx_p, _dy_p = p["dir"]
             if abs(dx_p) >= 0.5:
-                ic_side_all_pins.setdefault((p["block"], p["ref"], round(p["x"], 1), dx_p), []).append(p)
-        for (b_idx, ic_ref, col_x, dx_p), side_pins in sorted(ic_side_all_pins.items()):
+                ic_side_all_pins.setdefault((p["block"], p["ref"], 1 if dx_p > 0 else -1), []).append(p)
+        for (b_idx, ic_ref, dx_sign), side_pins in sorted(ic_side_all_pins.items()):
             if len(side_pins) < 6:
                 continue
+            dx_p = float(dx_sign)
+            col_x = max(p["x"] for p in side_pins) if dx_sign > 0 else min(p["x"] for p in side_pins)
             unwired_pwr_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for p in side_pins:
                 if p["is_nc"] or (s_no, p["ref"], p["pin"]) in wired_pins:
@@ -2184,6 +2379,16 @@ def route_datasheet_schematic_wires(
             up_idx = 0
             dn_idx = 0
             max_used_off = 0.0
+            has_vert_top = any(
+                abs(p["dir"][1]) > 0.5 and p["dir"][1] > 0.0 and p["ref"] == ic_ref
+                for p in pins_on_sheet
+            )
+            has_vert_bot = any(
+                abs(p["dir"][1]) > 0.5 and p["dir"][1] < 0.0 and p["ref"] == ic_ref
+                for p in pins_on_sheet
+            )
+            top_edge_y = max((p["y"] for p in pins_on_sheet if p["ref"] == ic_ref), default=max_side_y)
+            bot_edge_y = min((p["y"] for p in pins_on_sheet if p["ref"] == ic_ref), default=min_side_y)
             for rnet, rkind, rpins in rails_to_trunk:
                 for bus_off in (15.0, 25.0, 35.0, 45.0, 55.0):
                     if bus_off in used_offs:
@@ -2191,15 +2396,27 @@ def route_datasheet_schematic_wires(
                     bus_x = col_x + dx_p * bus_off
                     if rkind == "up":
                         trunk_y0 = rpins[0]["y"]
-                        trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 25.0)
-                        flag_x = bus_x + dx_p * (up_idx * 45.0)
-                        flag_y = trunk_y1 + 10.0
+                        if has_vert_top and (top_edge_y - max_side_y) >= 35.0:
+                            # Keep left/right power comb flags strictly below the top vertical-pin staircase!
+                            trunk_y1 = _snap5(min(top_edge_y - 25.0, max(rpins[-1]["y"] + 15.0, max_side_y + 15.0)))
+                            flag_x = bus_x + dx_p * (30.0 + up_idx * 55.0)
+                            flag_y = trunk_y1 + 5.0
+                        else:
+                            trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 25.0)
+                            flag_x = bus_x + dx_p * (up_idx * 45.0)
+                            flag_y = trunk_y1 + 10.0
                         extra_segs = [(bus_x, trunk_y1, flag_x, trunk_y1), (flag_x, trunk_y1, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y1, bus_x, flag_y)]
                     else:
-                        trunk_y0 = min(rpins[0]["y"] - 25.0, min_side_y - 25.0 - dn_idx * 25.0)
                         trunk_y1 = rpins[-1]["y"]
-                        flag_x = bus_x + dx_p * (dn_idx * 45.0)
-                        flag_y = trunk_y0 - 10.0
+                        if has_vert_bot and (min_side_y - bot_edge_y) >= 35.0:
+                            # Keep left/right GND comb flags strictly above the bottom vertical-pin staircase!
+                            trunk_y0 = _snap5(max(bot_edge_y + 25.0, min(rpins[0]["y"] - 15.0, min_side_y - 15.0)))
+                            flag_x = bus_x + dx_p * (30.0 + dn_idx * 55.0)
+                            flag_y = trunk_y0 - 5.0
+                        else:
+                            trunk_y0 = min(rpins[0]["y"] - 25.0, min_side_y - 25.0 - dn_idx * 25.0)
+                            flag_x = bus_x + dx_p * (dn_idx * 45.0)
+                            flag_y = trunk_y0 - 10.0
                         extra_segs = [(bus_x, trunk_y0, flag_x, trunk_y0), (flag_x, trunk_y0, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y0, bus_x, flag_y)]
 
                     ok = all(
@@ -2380,7 +2597,7 @@ def route_datasheet_schematic_wires(
             fk = kind if strict_visual else ""
             # 1. Straight vertical rise/drop if pin already exits along flag direction
             if (dy_p > 0.5 and kind == "up") or (dy_p < -0.5 and kind == "down"):
-                for step in (10.0, 15.0, 20.0, 30.0, 45.0, 65.0, 90.0, 120.0):
+                for step in (10.0, 15.0, 20.0, 30.0, 45.0, 65.0, 90.0, 120.0, 160.0, 210.0, 270.0):
                     fy = py + v_dir * step
                     if _terminal_pos_is_safe(s_no, net, px, fy, flag_kind=fk) and _try_commit_poly(
                         s_no, net, [(px, py), (px, fy)], allow_r, protect_runways=False
@@ -2391,9 +2608,9 @@ def route_datasheet_schematic_wires(
                         return True
             # 2. Horizontal stub -> vertical flag tip (or vertical stub -> horizontal -> flag tip)
             if abs(dy_p) > 0.5:
-                for step in (10.0, 15.0, 25.0, 35.0, 50.0, 75.0, 100.0):
+                for step in (10.0, 15.0, 25.0, 35.0, 50.0, 75.0, 100.0, 140.0, 190.0, 250.0):
                     my = py + dy_p * step
-                    for sdx in (20.0, -20.0, 35.0, -35.0, 55.0, -55.0, 80.0, -80.0, 110.0, -110.0, 145.0, -145.0):
+                    for sdx in (20.0, -20.0, 35.0, -35.0, 55.0, -55.0, 80.0, -80.0, 110.0, -110.0, 145.0, -145.0, 195.0, -195.0, 260.0, -260.0, 340.0, -340.0):
                         sx = px + sdx
                         for tip_dy in (10.0, 20.0, 30.0):
                             fy = my + v_dir * tip_dy
@@ -2405,9 +2622,9 @@ def route_datasheet_schematic_wires(
                                 pts_acc.append((sx + (20.0 if sdx > 0 else -20.0), fy + v_dir * 20.0))
                                 return True
             else:
-                for stub_l in (15.0, 25.0, 40.0, 55.0, 75.0, 95.0, 120.0, 150.0, 185.0):
+                for stub_l in (10.0, 15.0, 25.0, 40.0, 55.0, 75.0, 95.0, 120.0, 150.0, 185.0, 225.0, 270.0, 320.0, 380.0, 450.0):
                     sx = px + h_pref * stub_l
-                    for dy_f in (5.0, 10.0, 20.0, 35.0, 55.0, 80.0, -15.0, -30.0, -50.0):
+                    for dy_f in (5.0, 10.0, 20.0, 35.0, 55.0, 80.0, 110.0, 150.0, 195.0, 245.0, -15.0, -30.0, -50.0, -80.0, -115.0):
                         my = py + v_dir * dy_f
                         fy = my + v_dir * 10.0 if dy_f < 0 else my
                         poly = [(px, py), (sx, py), (sx, my), (sx + h_pref * 15.0, my), (sx + h_pref * 15.0, fy)] if dy_f < 0 else [(px, py), (sx, py), (sx, fy)]
@@ -2420,6 +2637,171 @@ def route_datasheet_schematic_wires(
                             pts_acc.append((tx + h_pref * 25.0, ty + v_dir * 25.0))
                             return True
         return False
+
+    # --- Phase B.9: Symmetric Non-Crossing Staircase Fanout for Dense 4-Sided ICs (e.g., 64/100/144/176p SYS_LIB) ---
+    # Live EasyEDA SYS_LIB QFP/LQFP symbols (e.g. STM32H743ZIT6 C114408 with 36 vertical pins on Top and 36 on Bottom
+    # at 10-mil pitch) cannot fit into a fixed 8-slot offset table. First tie same-net power/GND pins on each dense
+    # vertical edge onto compact horizontal rail combs, then fan all remaining signal pins out outward-to-inward in
+    # symmetric left/right staircases with zero wire crossings and ruler-aligned Off-Page-Connector columns!
+    for s_no, pins_on_sheet in sorted(sheet_pins.items()):
+        vert_edges: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for p in pins_on_sheet:
+            if p["is_nc"] or (s_no, p["ref"], p["pin"]) in wired_pins:
+                continue
+            if abs(p["dir"][1]) > 0.5:
+                dy_s = 1 if p["dir"][1] > 0 else -1
+                vert_edges.setdefault((p["ref"], dy_s), []).append(p)
+
+        body_by_ref = {ref_b: rect_b for ref_b, rect_b in sheet_body_rects.get(s_no, [])}
+        full_by_ref = {ref_b: rect_b for ref_b, rect_b in sheet_full_part_bboxes.get(s_no, [])}
+
+        for (ic_ref, dy_sign), edge_pins in sorted(vert_edges.items()):
+            if len(edge_pins) < 4:
+                continue
+            allow_r = {ic_ref}
+            b_idx_ic = edge_pins[0]["block"]
+            pts_acc_ic = block_extents.setdefault(b_idx_ic, [])
+            ic_rect = full_by_ref.get(ic_ref) or body_by_ref.get(ic_ref)
+            if ic_rect is not None:
+                min_ic_x, max_ic_x = ic_rect[0], ic_rect[2]
+            else:
+                min_ic_x = min(p["x"] for p in edge_pins)
+                max_ic_x = max(p["x"] for p in edge_pins)
+            edge_y = edge_pins[0]["y"]
+            left_pad = max(35.0, dense_ic_opc_min_stub.get((s_no, ic_ref, -1), 25.0))
+            right_pad = max(35.0, dense_ic_opc_min_stub.get((s_no, ic_ref, 1), 25.0))
+            left_col_x = _snap5(min_ic_x - left_pad)
+            right_col_x = _snap5(max_ic_x + right_pad)
+
+            # 1) Tie power/GND pins on this vertical edge onto compact horizontal rail combs first
+            vert_pwr_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for p in edge_pins:
+                net = p["net"]
+                if is_gnd_down_fn(net):
+                    vert_pwr_groups.setdefault((net, "down"), []).append(p)
+                elif powers_dict.get(net) == "up" or is_power_up_fn(net):
+                    vert_pwr_groups.setdefault((net, "up"), []).append(p)
+
+            max_bus_off = 0.0
+            pwr_out_idx = {(-1, "up"): 0, (-1, "down"): 0, (1, "up"): 0, (1, "down"): 0}
+            used_bus_offs: set[float] = set()
+            for (rnet, rkind), rpins in sorted(
+                vert_pwr_groups.items(),
+                key=lambda kv: (-len(kv[1]), kv[0][1], kv[0][0]),
+            ):
+                rpins_s = sorted(rpins, key=lambda it: it["x"])
+                # Place top/bottom comb flags cleanly OUTSIDE the staircase port columns (away from IC Designator text!)
+                side_dir = 1 if rkind == "up" else -1
+                col_x_target = right_col_x if side_dir > 0 else left_col_x
+                hw_flag = max(18.0, len(rnet) * 3.0)
+                idx_slot = pwr_out_idx[(side_dir, rkind)]
+                for bus_off in (15.0, 25.0, 35.0, 45.0, 55.0, 65.0):
+                    if bus_off in used_bus_offs:
+                        continue
+                    bus_y = _snap5(edge_y + dy_sign * bus_off)
+                    flag_x = _snap5(col_x_target + side_dir * (max(30.0, hw_flag + 15.0) + idx_slot * 65.0))
+                    flag_y = _snap5(bus_y + (10.0 if rkind == "up" else -10.0))
+                    trunk_x0 = min(rpins_s[0]["x"], flag_x) if side_dir < 0 else rpins_s[0]["x"]
+                    trunk_x1 = max(rpins_s[-1]["x"], flag_x) if side_dir > 0 else rpins_s[-1]["x"]
+                    ok_v = all(
+                        _seg_is_safe(s_no, rnet, p["x"], p["y"], p["x"], bus_y, allowed_refs=allow_r, protect_pin_runways=False)
+                        for p in rpins_s
+                    )
+                    if ok_v and abs(trunk_x1 - trunk_x0) > 0.1:
+                        ok_v = _seg_is_safe(s_no, rnet, trunk_x0, bus_y, trunk_x1, bus_y, allowed_refs=allow_r, protect_pin_runways=False)
+                    if ok_v:
+                        ok_v = _seg_is_safe(s_no, rnet, flag_x, bus_y, flag_x, flag_y, allowed_refs=allow_r, protect_pin_runways=False) and _terminal_pos_is_safe(
+                            s_no, rnet, flag_x, flag_y, flag_kind=rkind
+                        )
+                    if not ok_v:
+                        continue
+                    for p in rpins_s:
+                        _add_segment_with_t_splits(s_no, rnet, p["x"], p["y"], p["x"], bus_y, label=False)
+                        wired_pins.add((s_no, p["ref"], p["pin"]))
+                    if abs(trunk_x1 - trunk_x0) > 0.1:
+                        _add_segment_with_t_splits(s_no, rnet, trunk_x0, bus_y, trunk_x1, bus_y, label=False)
+                    _add_segment_with_t_splits(s_no, rnet, flag_x, bus_y, flag_x, flag_y, label=False)
+                    flags_out.append({"net": rnet, "sheet": s_no, "at": [flag_x, flag_y], "kind": rkind})
+                    _record_terminal(s_no, flag_x, flag_y, rnet, flag_kind=rkind)
+                    pts_acc_ic.append((flag_x + side_dir * (hw_flag + 10.0), flag_y + (24.0 if rkind == "up" else -24.0)))
+                    used_bus_offs.add(bus_off)
+                    max_bus_off = max(max_bus_off, bus_off)
+                    pwr_out_idx[(side_dir, rkind)] = idx_slot + 1
+                    shared_comb_buses += 1
+                    break
+
+            # 2) Symmetric outward-to-inward staircase for all remaining vertical pins on this edge
+            rem_edge = sorted(
+                [p for p in edge_pins if (s_no, p["ref"], p["pin"]) not in wired_pins],
+                key=lambda it: it["x"],
+            )
+            if not rem_edge:
+                continue
+            mid_idx = len(rem_edge) // 2
+            left_half = rem_edge[:mid_idx]
+            right_half = list(reversed(rem_edge[mid_idx:]))
+            base_start_off = _snap5((max_bus_off + 25.0) if max_bus_off > 0.0 else 25.0)
+
+            for half_pins, p_dx, col_x in ((left_half, -1, left_col_x), (right_half, 1, right_col_x)):
+                cur_off = base_start_off
+                for p in half_pins:
+                    net = p["net"]
+                    px, py = p["x"], p["y"]
+                    pts_acc_p = block_extents.setdefault(p["block"], [])
+                    is_gnd_p = is_gnd_down_fn(net)
+                    is_pwr_p = (not is_gnd_p) and (powers_dict.get(net) == "up" or is_power_up_fn(net))
+                    placed_stair = False
+
+                    if is_gnd_p or is_pwr_p:
+                        fkind = "down" if is_gnd_p else "up"
+                        hw_f = max(18.0, len(net) * 3.0)
+                        if (dy_sign > 0 and fkind == "down") or (dy_sign < 0 and fkind == "up"):
+                            cur_off += 20.0
+                        for step_try in range(24):
+                            ny = _snap5(py + dy_sign * (cur_off + step_try * 10.0))
+                            for x_ext in (0.0, 25.0, 55.0, 90.0):
+                                tx_f = _snap5(col_x + p_dx * (hw_f + 15.0 + x_ext))
+                                fy_f = _snap5(ny + (5.0 if fkind == "up" else -5.0))
+                                if (
+                                    _seg_is_safe(s_no, net, px, py, px, ny, allowed_refs=allow_r)
+                                    and _seg_is_safe(s_no, net, px, ny, tx_f, ny, allowed_refs=allow_r)
+                                    and _seg_is_safe(s_no, net, tx_f, ny, tx_f, fy_f, allowed_refs=allow_r)
+                                    and _terminal_pos_is_safe(s_no, net, tx_f, fy_f, flag_kind=fkind)
+                                ):
+                                    _add_segment_with_t_splits(s_no, net, px, py, px, ny, label=False)
+                                    _add_segment_with_t_splits(s_no, net, px, ny, tx_f, ny, label=False)
+                                    _add_segment_with_t_splits(s_no, net, tx_f, ny, tx_f, fy_f, label=False)
+                                    flags_out.append({"net": net, "sheet": s_no, "at": [tx_f, fy_f], "kind": fkind})
+                                    _record_terminal(s_no, tx_f, fy_f, net, flag_kind=fkind)
+                                    pts_acc_p.append((tx_f + p_dx * (hw_f + 10.0), fy_f + (24.0 if fkind == "up" else -24.0)))
+                                    wired_pins.add((s_no, p["ref"], p["pin"]))
+                                    cur_off = abs(ny - py) + (25.0 if ((dy_sign > 0 and fkind == "up") or (dy_sign < 0 and fkind == "down")) else 10.0)
+                                    placed_stair = True
+                                    break
+                            if placed_stair:
+                                break
+                    else:
+                        opc_kind = _infer_opc_kind(net, p.get("name", ""))
+                        for step_try in range(32):
+                            ny = _snap5(py + dy_sign * (cur_off + step_try * 10.0))
+                            for x_ext in (0.0, 20.0, 45.0, 75.0, 110.0):
+                                tx_c = _snap5(col_x + p_dx * x_ext)
+                                if (
+                                    _seg_is_safe(s_no, net, px, py, px, ny, allowed_refs=allow_r)
+                                    and _seg_is_safe(s_no, net, px, ny, tx_c, ny, allowed_refs=allow_r)
+                                    and _terminal_pos_is_safe(s_no, net, tx_c, ny, port_dx=p_dx)
+                                ):
+                                    _add_segment_with_t_splits(s_no, net, px, py, px, ny, label=False)
+                                    _add_segment_with_t_splits(s_no, net, px, ny, tx_c, ny, label=False)
+                                    ports_out.append({"net": net, "sheet": s_no, "at": [tx_c, ny], "kind": opc_kind, "direction": [p_dx, 0]})
+                                    _record_terminal(s_no, tx_c, ny, net, port_dx=p_dx)
+                                    pts_acc_p.append((tx_c + p_dx * _port_reach(net, 105.0), ny))
+                                    wired_pins.add((s_no, p["ref"], p["pin"]))
+                                    cur_off = abs(ny - py) + 10.0
+                                    placed_stair = True
+                                    break
+                            if placed_stair:
+                                break
 
     # --- Phase C: Clean Directional Flags & Net Ports for All Remaining Unwired Pins ---
     for s_no, pins_on_sheet in sorted(sheet_pins.items()):
@@ -2565,10 +2947,10 @@ def route_datasheet_schematic_wires(
                 side = dx_p if abs(dx_p) > 0.5 else (-1.0 if p["x"] <= p["cx"] else 1.0)
                 placed = False
                 if abs(dy_p) > 0.5:
-                    # Vertical signal pin on shunt/pullup: staggered vertical exit then horizontal port
-                    for vy_off in (15.0, 30.0, 45.0, 20.0, 35.0, 55.0, 70.0, 90.0):
+                    # Vertical signal pin on shunt/pullup or dense edge: staggered vertical exit then horizontal port
+                    for vy_off in (15.0, 25.0, 35.0, 45.0, 55.0, 70.0, 85.0, 100.0, 120.0, 145.0, 175.0, 210.0, 250.0, 290.0):
                         ny = py + dy_p * vy_off
-                        for slen in (-25.0, 25.0, -40.0, 40.0, -60.0, 60.0, -85.0, 85.0, -110.0, 110.0):
+                        for slen in (-25.0, 25.0, -40.0, 40.0, -60.0, 60.0, -85.0, 85.0, -110.0, 110.0, -150.0, 150.0, -200.0, 200.0, -260.0, 260.0):
                             tx = px + slen
                             p_dx = 1 if slen > 0 else -1
                             if (
@@ -2607,9 +2989,9 @@ def route_datasheet_schematic_wires(
                             break
                 if not placed:
                     for vis_mode in ("full", "body_only", "none"):
-                        for distance in (5.0, 10.0, 20.0, 35.0, 55.0, 75.0, 95.0, 125.0, 160.0):
+                        for distance in (5.0, 10.0, 20.0, 35.0, 55.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0):
                             elbow = (px + dx_p * distance, py + dy_p * distance)
-                            for offset in (0.0, 10.0, -10.0, 20.0, -20.0, 35.0, -35.0, 50.0, -50.0, 70.0, -70.0, 100.0, -100.0, 140.0, -140.0):
+                            for offset in (0.0, 10.0, -10.0, 20.0, -20.0, 35.0, -35.0, 50.0, -50.0, 70.0, -70.0, 100.0, -100.0, 140.0, -140.0, 190.0, -190.0, 250.0, -250.0, 320.0, -320.0):
                                 at = (elbow[0] + abs(dy_p) * offset, elbow[1] + abs(dx_p) * offset)
                                 fb_dx = 1 if at[0] > elbow[0] else (-1 if at[0] < elbow[0] else (1 if side > 0 else -1))
                                 chk_dx = 0 if vis_mode == "none" else fb_dx
@@ -2836,9 +3218,9 @@ def route_datasheet_schematic_wires(
     # Compute crisp non-overlapping Bento frames wrapping each block (and resolve any tight edge overlap for L005=0!)
     frames_out: dict[str, list[float]] = {}
     block_sheet_map = {b_idx: int(norm_blocks[b_idx]["sheet"]) for b_idx in range(len(norm_blocks))}
-    f_pad_x = 15.0 if compact_frames else 25.0
-    f_pad_bot = 15.0 if compact_frames else 20.0
-    f_pad_top = 34.0 if compact_frames else 50.0
+    f_pad_x = 5.0 if tight_frames else (12.0 if compact_frames else 25.0)
+    f_pad_bot = 5.0 if tight_frames else (12.0 if compact_frames else 20.0)
+    f_pad_top = 22.0 if tight_frames else (34.0 if compact_frames else 50.0)
     for b_idx, pts in block_extents.items():
         if not pts:
             continue

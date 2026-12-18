@@ -225,7 +225,22 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
             # Verified against ST official STM32H743VITx/H750VBTx.xml (48/73) and STM32H743ZITx.xml (71/106)
             "vcap_pins": {"48", "73"} if is_100 else ({"71", "106"} if is_144 else set()),
         }
-    if "ESP32-S3" in u:
+    if "ESP32-S31" in u:
+        is_module = any(tok in u or tok in fp for tok in ("WROOM", "WROVER", "MINI", "WIRELM", "MODULE"))
+        is_qfn80 = ("80" in fp) or ("QFN80" in u) or ("QFN-80" in u) or (not is_module)
+        return {
+            "family": "ESP32-S31",
+            "max_pins": 81 if is_qfn80 else 65,
+            "is_module": is_module,
+            "legal_gpios": None,
+            "has_eth": False,
+            "has_qspi": True,
+            "has_usb": True,
+            "usb_dm": {"DM", "USB_DM", "IO31", "GPIO31"},
+            "usb_dp": {"DP", "USB_DP", "IO32", "GPIO32"},
+            "vcap_pins": set(),
+        }
+    if re.search(r"ESP32-S3(?![0-9])", u):
         has_octal_psram = "R8" in u or "R16" in u
         is_module = any(tok in u or tok in fp for tok in ("WROOM", "WROVER", "MINI", "WIRELM", "MODULE"))
         is_qfn56 = ("QFN" in fp and "56" in fp) or ("QFN56" in u) or (not is_module)

@@ -94,6 +94,7 @@ class PcbVia:
     end_layer_id: int | None = None
     unused_inner_layers: tuple[int, ...] = ()
     unsupported_reason: str | None = None
+    locked: bool = False
 
 
 @dataclass
@@ -149,6 +150,8 @@ class ParsedPcb:
     footprint_vias: list[PcbVia] = field(default_factory=list)
     footprint_holes: list[tuple[float, float, float, float]] = field(default_factory=list)
     board_outline_unsupported: tuple[str, ...] = ()
+    fills: list[PcbPour] = field(default_factory=list)
+    layer_phys: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
 def is_copper_layer_id(layer_id: int) -> bool:
@@ -168,7 +171,7 @@ def active_copper_layers(pcb: ParsedPcb) -> list[int]:
     return sorted(cu) if cu else [1, 2]
 
 
-def inspect_path_geometry(path_obj: Any) -> tuple[int, tuple[str, ...]]:
+def inspect_path_geometry(path_obj: Any, *, allow_arc: bool = False) -> tuple[int, tuple[str, ...]]:
     """Inspect an EasyEDA Pro path array for multi-ring contours, curve primitives, or malformed tokens."""
     if not isinstance(path_obj, list) or not path_obj:
         return 0, ("EMPTY_OR_MALFORMED_PATH",)
@@ -187,7 +190,11 @@ def inspect_path_geometry(path_obj: Any) -> tuple[int, tuple[str, ...]]:
             if float(arr[3]) <= 0.0 or float(arr[4]) <= 0.0:
                 issues.append("DEGENERATE_RECT")
             if len(arr) >= 6 and arr[5] not in (None, 0, 0.0):
-                issues.append("UNSUPPORTED_TOKEN:ROUNDED_RECT")
+                if isinstance(arr[5], bool) or not isinstance(arr[5], (int, float)) or not math.isfinite(float(arr[5])):
+                    issues.append("MALFORMED_RECT")
+            if len(arr) >= 7 and arr[6] not in (None, 0, 0.0):
+                if isinstance(arr[6], bool) or not isinstance(arr[6], (int, float)) or not math.isfinite(float(arr[6])) or float(arr[6]) < 0.0:
+                    issues.append("MALFORMED_RECT")
             return
         if isinstance(first, str) and first not in {"L"}:
             issues.append(f"UNSUPPORTED_TOKEN:{first}")
@@ -199,6 +206,15 @@ def inspect_path_geometry(path_obj: Any) -> tuple[int, tuple[str, ...]]:
             if isinstance(tok, str):
                 if tok == "L":
                     i += 1
+                    continue
+                if tok == "ARC" and allow_arc:
+                    if (
+                        i + 3 >= n
+                        or any(isinstance(arr[i + k], bool) or not isinstance(arr[i + k], (int, float)) or not math.isfinite(float(arr[i + k])) for k in (1, 2, 3))
+                        or not (1.0 <= abs(float(arr[i + 1])) <= 359.0)
+                    ):
+                        issues.append("MALFORMED_ARC")
+                    i += 4
                     continue
                 issues.append(f"UNSUPPORTED_TOKEN:{tok}")
                 if tok == "ARC":
@@ -244,9 +260,33 @@ def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
 
     tag = path_obj[0]
     if tag == "R" and len(path_obj) >= 5:
-        # EasyEDA Pro PCB rect anchor: (x, y) is min-x / max-y corner, h extends toward -y
+        # EasyEDA Pro PCB rect: ['R', x, y, w, h, rot_deg?, corner_radius?]
+        # Anchor (x, y) is local top-left (min-x, max-y), height extends toward -y, rotated CCW by rot_deg around (x, y).
         rx, ry, rw, rh = float(path_obj[1]), float(path_obj[2]), float(path_obj[3]), float(path_obj[4])
-        return [(rx, ry - rh), (rx + rw, ry - rh), (rx + rw, ry), (rx, ry)]
+        rot_deg = float(path_obj[5]) if len(path_obj) >= 6 and isinstance(path_obj[5], (int, float)) and not isinstance(path_obj[5], bool) else 0.0
+        corner_r = float(path_obj[6]) if len(path_obj) >= 7 and isinstance(path_obj[6], (int, float)) and not isinstance(path_obj[6], bool) else 0.0
+        corner_r = max(0.0, min(corner_r, 0.5 * min(abs(rw), abs(rh))))
+        if corner_r > 1e-6:
+            # Deterministic 4-corner quarter-circle sampling in local coords (CCW starting bottom-left)
+            local_pts: list[tuple[float, float]] = []
+            arcs = (
+                (corner_r, -rh + corner_r, math.pi, 1.5 * math.pi),
+                (rw - corner_r, -rh + corner_r, 1.5 * math.pi, 2.0 * math.pi),
+                (rw - corner_r, -corner_r, 0.0, 0.5 * math.pi),
+                (corner_r, -corner_r, 0.5 * math.pi, math.pi),
+            )
+            steps = 4
+            for acx, acy, a0, a1 in arcs:
+                for k in range(steps + 1):
+                    ang = a0 + (a1 - a0) * (k / steps)
+                    local_pts.append((acx + corner_r * math.cos(ang), acy + corner_r * math.sin(ang)))
+        else:
+            local_pts = [(0.0, -rh), (rw, -rh), (rw, 0.0), (0.0, 0.0)]
+        if abs(rot_deg % 360.0) > 1e-9:
+            rad = math.radians(rot_deg)
+            ca, sa = math.cos(rad), math.sin(rad)
+            return [(rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in local_pts]
+        return [(rx + lx, ry + ly) for lx, ly in local_pts]
     if tag == "CIRCLE" and len(path_obj) >= 4:
         cx, cy, r = float(path_obj[1]), float(path_obj[2]), abs(float(path_obj[3]))
         return [
@@ -261,9 +301,34 @@ def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
         tok = path_obj[i]
         if isinstance(tok, str):
             if tok == "ARC":
-                # ["ARC", angleDeg, endX, endY]
-                if i + 3 < n and isinstance(path_obj[i + 2], (int, float)) and isinstance(path_obj[i + 3], (int, float)):
-                    out.append((float(path_obj[i + 2]), float(path_obj[i + 3])))
+                # ["ARC", angleDeg, endX, endY]: deterministically sample the true circular arc
+                if (
+                    i + 3 < n
+                    and isinstance(path_obj[i + 1], (int, float))
+                    and not isinstance(path_obj[i + 1], bool)
+                    and isinstance(path_obj[i + 2], (int, float))
+                    and isinstance(path_obj[i + 3], (int, float))
+                ):
+                    ang_deg = float(path_obj[i + 1])
+                    ex, ey = float(path_obj[i + 2]), float(path_obj[i + 3])
+                    if out and 1.0 <= abs(ang_deg) <= 359.0:
+                        sx, sy = out[-1]
+                        dx, dy = ex - sx, ey - sy
+                        chord = math.hypot(dx, dy)
+                        tan_h = math.tan(math.radians(ang_deg) / 2.0)
+                        if chord > 1e-6 and abs(tan_h) > 1e-6:
+                            mx, my = 0.5 * (sx + ex), 0.5 * (sy + ey)
+                            dist_c = (0.5 * chord) / tan_h
+                            nx, ny = -dy / chord, dx / chord
+                            acx, acy = mx + nx * dist_c, my + ny * dist_c
+                            rad_a = math.hypot(sx - acx, sy - acy)
+                            a0 = math.atan2(sy - acy, sx - acx)
+                            sweep = math.radians(ang_deg)
+                            n_seg = max(2, min(12, int(math.ceil(abs(ang_deg) / 22.5))))
+                            for k in range(1, n_seg):
+                                ak = a0 + sweep * (k / n_seg)
+                                out.append((round(acx + rad_a * math.cos(ak), 3), round(acy + rad_a * math.sin(ak), 3)))
+                    out.append((ex, ey))
                     i += 4
                     continue
                 i += 2
@@ -290,6 +355,143 @@ def points_bbox(pts: list[tuple[float, float]]) -> tuple[float, float, float, fl
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _dedup_ring(poly: list[tuple[float, float]], eps: float = 1e-3) -> list[tuple[float, float]]:
+    ring: list[tuple[float, float]] = []
+    for px, py in poly:
+        if not ring or math.hypot(px - ring[-1][0], py - ring[-1][1]) > eps:
+            ring.append((float(px), float(py)))
+    if len(ring) >= 2 and math.hypot(ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]) <= eps:
+        ring.pop()
+    return ring
+
+
+def polygon_signed_area(poly: list[tuple[float, float]]) -> float:
+    ring = _dedup_ring(poly)
+    if len(ring) < 3:
+        return 0.0
+    acc = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return 0.5 * acc
+
+
+def is_valid_board_outline(poly: list[tuple[float, float]], *, min_area_mil2: float = 10_000.0) -> bool:
+    ring = _dedup_ring(poly)
+    if len(ring) < 3:
+        return False
+    if not all(math.isfinite(x) and math.isfinite(y) for x, y in ring):
+        return False
+    return abs(polygon_signed_area(ring)) >= min_area_mil2
+
+
+def point_in_polygon(px: float, py: float, poly: list[tuple[float, float]], *, eps: float = 0.25) -> bool:
+    ring = _dedup_ring(poly)
+    n = len(ring)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = ring[i]
+        xj, yj = ring[j]
+        dx, dy = xi - xj, yi - yj
+        l2 = dx * dx + dy * dy
+        if l2 > 1e-9:
+            t = max(0.0, min(1.0, ((px - xj) * dx + (py - yj) * dy) / l2))
+            if math.hypot(px - (xj + t * dx), py - (yj + t * dy)) <= eps:
+                return True
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def rounded_rect_polygon(
+    x1: float, y1: float, x2: float, y2: float, corner_radius_mil: float, *, arc_steps: int = 4
+) -> list[tuple[float, float]]:
+    """Build a CCW polygon for a rectangle or rounded-corner rectangle."""
+    w, h = x2 - x1, y2 - y1
+    r = max(0.0, min(float(corner_radius_mil), 0.5 * min(w, h) - 1.0))
+    if r <= 1e-3:
+        return [(round(x1, 3), round(y1, 3)), (round(x2, 3), round(y1, 3)), (round(x2, 3), round(y2, 3)), (round(x1, 3), round(y2, 3))]
+    pts: list[tuple[float, float]] = []
+    arcs = (
+        (x1 + r, y1 + r, math.pi, 1.5 * math.pi),
+        (x2 - r, y1 + r, 1.5 * math.pi, 2.0 * math.pi),
+        (x2 - r, y2 - r, 0.0, 0.5 * math.pi),
+        (x1 + r, y2 - r, 0.5 * math.pi, math.pi),
+    )
+    for acx, acy, a0, a1 in arcs:
+        for k in range(arc_steps + 1):
+            ang = a0 + (a1 - a0) * (k / arc_steps)
+            pts.append((round(acx + r * math.cos(ang), 3), round(acy + r * math.sin(ang), 3)))
+    return _dedup_ring(pts)
+
+
+def inset_board_polygon(
+    poly: list[tuple[float, float]],
+    inset_mil: float,
+    *,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> list[tuple[float, float]]:
+    """Inset a rectangular or rounded/convex board outline inward by `inset_mil` cleanly."""
+    bb = bbox if bbox is not None else points_bbox(poly)
+    bx1, by1, bx2, by2 = bb
+    fallback = [
+        (round(bx1 + inset_mil, 3), round(by1 + inset_mil, 3)),
+        (round(bx2 - inset_mil, 3), round(by1 + inset_mil, 3)),
+        (round(bx2 - inset_mil, 3), round(by2 - inset_mil, 3)),
+        (round(bx1 + inset_mil, 3), round(by2 - inset_mil, 3)),
+    ]
+    ring = _dedup_ring(poly)
+    if len(ring) <= 4 or inset_mil <= 0.0:
+        return fallback
+    area = polygon_signed_area(ring)
+    if abs(area) < 1e-3:
+        return fallback
+    if area < 0.0:
+        ring = list(reversed(ring))
+    # Shift each directed CCW edge inward by its left-hand unit normal `(-uy, ux)`
+    n = len(ring)
+    shifted_edges: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for i in range(n):
+        ax, ay = ring[i]
+        bx, by = ring[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        elen = math.hypot(dx, dy)
+        if elen < 1e-4:
+            continue
+        nx, ny = -dy / elen, dx / elen
+        shifted_edges.append(((ax + nx * inset_mil, ay + ny * inset_mil), (bx + nx * inset_mil, by + ny * inset_mil)))
+    m = len(shifted_edges)
+    if m < 3:
+        return fallback
+    out: list[tuple[float, float]] = []
+    for i in range(m):
+        (x1, y1), (x2, y2) = shifted_edges[i - 1]
+        (x3, y3), (x4, y4) = shifted_edges[i]
+        dx1, dy1 = x2 - x1, y2 - y1
+        dx2, dy2 = x4 - x3, y4 - y3
+        denom = dx1 * dy2 - dy1 * dx2
+        if abs(denom) < 1e-6:
+            ix, iy = 0.5 * (x2 + x3), 0.5 * (y2 + y3)
+        else:
+            t = ((x3 - x1) * dy2 - (y3 - y1) * dx2) / denom
+            ix, iy = x1 + t * dx1, y1 + t * dy1
+            # Clamp extreme miter spikes
+            if math.hypot(ix - x2, iy - y2) > inset_mil * 3.0:
+                ix, iy = 0.5 * (x2 + x3), 0.5 * (y2 + y3)
+        if bx1 < ix < bx2 and by1 < iy < by2:
+            out.append((round(ix, 3), round(iy, 3)))
+    out = _dedup_ring(out, eps=0.5)
+    if len(out) >= 3 and polygon_signed_area(out) > 100.0:
+        return out
+    return fallback
 
 
 def parse_container_text(text: str, docs_by_key: dict[tuple[str, str], RawDoc] | None = None) -> list[RawDoc]:
@@ -456,6 +658,8 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
         if d.doc_type != "FOOTPRINT":
             continue
         title = ""
+        origin_x = 0.0
+        origin_y = 0.0
         pads: list[dict[str, Any]] = []
         fp_vias: list[dict[str, Any]] = []
         fp_holes: list[list[tuple[float, float]]] = []
@@ -463,6 +667,9 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
         for rid, (_t, rtype, body) in d.records.items():
             if rtype == "META":
                 title = str(body.get("title") or "")
+            elif rtype == "CANVAS":
+                origin_x = float(body.get("originX") or 0.0)
+                origin_y = float(body.get("originY") or 0.0)
             elif rtype == "PAD":
                 dp = body.get("defaultPad") or {}
                 hole = body.get("hole") or {}
@@ -548,8 +755,19 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                     fp_holes.append(h_pts)
             elif rtype == "POLY" and int(body.get("layerId") or 0) in {3, 48}:
                 outline_pts.extend(parse_path_points(body.get("path")))
+        if origin_x != 0.0 or origin_y != 0.0:
+            for pd in pads:
+                pd["cx"] -= origin_x
+                pd["cy"] -= origin_y
+            for rv in fp_vias:
+                rv["cx"] -= origin_x
+                rv["cy"] -= origin_y
+            fp_holes = [[(hx - origin_x, hy - origin_y) for hx, hy in ring] for ring in fp_holes]
+            outline_pts = [(ox - origin_x, oy - origin_y) for ox, oy in outline_pts]
         fp_map[d.uuid] = {
             "title": title,
+            "origin_x": origin_x,
+            "origin_y": origin_y,
             "pads": pads,
             "vias": fp_vias,
             "holes": fp_holes,
@@ -599,11 +817,13 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     comp_raw: dict[str, dict[str, Any]] = {}
     comp_attrs: dict[str, dict[str, str]] = {}
     pad_nets: dict[tuple[str, str], str] = {}
-    pad_nets_by_elem: dict[tuple[str, str], str] = {}
+    pad_nets_by_elem: dict[tuple[str, str], tuple[str, str]] = {}
     tracks: list[PcbTrack] = []
     vias: list[PcbVia] = []
     regions: list[PcbRegion] = []
     pours: list[PcbPour] = []
+    fills: list[PcbPour] = []
+    layer_phys: dict[int, dict[str, Any]] = {}
     poured_count = 0
     silk_texts: list[PcbSilkText] = []
 
@@ -614,6 +834,13 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             lid = int(body.get("layerId") or 0)
             if body.get("use", True):
                 layers[lid] = body
+        elif rtype == "LAYER_PHYS":
+            try:
+                parsed_id = json.loads(rid)
+                if isinstance(parsed_id, list) and len(parsed_id) >= 2:
+                    layer_phys[int(parsed_id[1])] = dict(body)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
         elif rtype == "NET":
             try:
                 parsed_id = json.loads(rid)
@@ -630,17 +857,35 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     if pts:
                         cutouts.append(points_bbox(pts))
                 else:
-                    rc, utoks = inspect_path_geometry(body.get("path"))
+                    rc, utoks = inspect_path_geometry(body.get("path"), allow_arc=True)
                     if rc != 1 and "MULTI_RING" not in utoks:
                         outline_unsupported.append(f"OUTLINE_RING_COUNT:{rc}")
                     outline_unsupported.extend(utoks)
                     outline_pts.extend(pts)
         elif rtype == "FILL":
             lid = int(body.get("layerId") or 0)
+            raw_path = body.get("path")
+            pts = parse_path_points(raw_path)
             if lid == 12:
-                pts = parse_path_points(body.get("path"))
                 if pts:
                     cutouts.append(points_bbox(pts))
+            elif is_copper_layer_id(lid) and pts:
+                ring_cnt, utoks = inspect_path_geometry(raw_path)
+                net = str(body.get("netName") or "")
+                if net:
+                    nets.add(net)
+                fills.append(
+                    PcbPour(
+                        pour_id=rid,
+                        net=net,
+                        layer_id=lid,
+                        name=str(body.get("name") or rid),
+                        bbox=points_bbox(pts),
+                        polygon=pts,
+                        raw_ring_count=ring_cnt,
+                        unsupported_tokens=utoks,
+                    )
+                )
         elif rtype == "COMPONENT":
             comp_raw[rid] = body
         elif rtype == "ATTR":
@@ -649,7 +894,13 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             v = body.get("value")
             if pid and k:
                 comp_attrs.setdefault(pid, {})[k] = "" if v is None else str(v)
-                if k == "Designator" and v and body.get("showValue", True) is not False and body.get("x") is not None:
+                if (
+                    k == "Designator"
+                    and v
+                    and body.get("showValue", True) is not False
+                    and body.get("valueVisible", True) is not False
+                    and body.get("x") is not None
+                ):
                     silk_texts.append(
                         PcbSilkText(
                             text_id=rid,
@@ -671,7 +922,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 if isinstance(arr, list) and len(arr) >= 4:
                     cid_s, pnum_s, pelem_s = str(arr[1]), str(arr[2]), str(arr[3])
                     pad_nets[(cid_s, pnum_s)] = pnet
-                    pad_nets_by_elem[(cid_s, pelem_s)] = pnet
+                    pad_nets_by_elem[(cid_s, pelem_s)] = (pnum_s, pnet)
             except json.JSONDecodeError:
                 pass
         elif rtype == "LINE":
@@ -691,6 +942,65 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     locked=bool(body.get("locked", False)),
                 )
             )
+        elif rtype == "ARC":
+            lid = int(body.get("layerId") or 0)
+            if is_copper_layer_id(lid):
+                net = str(body.get("netName") or "")
+                if net:
+                    nets.add(net)
+                sx, sy = float(body.get("startX") or 0.0), float(body.get("startY") or 0.0)
+                ex, ey = float(body.get("endX") or 0.0), float(body.get("endY") or 0.0)
+                aw = float(body.get("width") or 0.0)
+                ang_deg = float(body.get("angle") or 0.0)
+                locked_a = bool(body.get("locked", False))
+                dx, dy = ex - sx, ey - sy
+                chord = math.hypot(dx, dy)
+                if chord > 1e-6 and 1.0 <= abs(ang_deg) <= 359.0:
+                    half_rad = math.radians(ang_deg) / 2.0
+                    tan_h = math.tan(half_rad)
+                    if abs(tan_h) > 1e-6:
+                        mx, my = 0.5 * (sx + ex), 0.5 * (sy + ey)
+                        # Perpendicular center offset from chord midpoint
+                        dist_c = (0.5 * chord) / tan_h
+                        nx, ny = -dy / chord, dx / chord
+                        acx, acy = mx + nx * dist_c, my + ny * dist_c
+                        rad_a = math.hypot(sx - acx, sy - acy)
+                        a0 = math.atan2(sy - acy, sx - acx)
+                        sweep = math.radians(ang_deg)
+                        n_seg = max(2, min(16, int(math.ceil(abs(ang_deg) / 15.0))))
+                        pts_a = [(sx, sy)]
+                        for k in range(1, n_seg):
+                            ak = a0 + sweep * (k / n_seg)
+                            pts_a.append((acx + rad_a * math.cos(ak), acy + rad_a * math.sin(ak)))
+                        pts_a.append((ex, ey))
+                        for k in range(len(pts_a) - 1):
+                            tracks.append(
+                                PcbTrack(
+                                    track_id=f"{rid}_arc{k}",
+                                    net=net,
+                                    layer_id=lid,
+                                    x1=pts_a[k][0],
+                                    y1=pts_a[k][1],
+                                    x2=pts_a[k + 1][0],
+                                    y2=pts_a[k + 1][1],
+                                    width=aw,
+                                    locked=locked_a,
+                                )
+                            )
+                        continue
+                tracks.append(
+                    PcbTrack(
+                        track_id=rid,
+                        net=net,
+                        layer_id=lid,
+                        x1=sx,
+                        y1=sy,
+                        x2=ex,
+                        y2=ey,
+                        width=aw,
+                        locked=locked_a,
+                    )
+                )
         elif rtype == "VIA":
             net = str(body.get("netName") or "")
             if net:
@@ -766,6 +1076,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     end_layer_id=end_lid,
                     unused_inner_layers=unused_tuple,
                     unsupported_reason=";".join(dict.fromkeys(via_reasons)) if via_reasons else None,
+                    locked=bool(body.get("locked", False)),
                 )
             )
         elif rtype == "REGION":
@@ -839,8 +1150,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         extent_pts: list[tuple[float, float]] = []
 
         for rp in fp_info["pads"]:
-            lx = -rp["cx"] if clayer == 2 else rp["cx"]
-            ly = rp["cy"]
+            # EasyEDA Pro V4 (Y-up): Bottom-layer (`layerId == 2`) flips local Y -> -Y before CCW rotation by `angle`.
+            lx = rp["cx"]
+            ly = -rp["cy"] if clayer == 2 else rp["cy"]
             wx = cx + lx * cos_a - ly * sin_a
             wy = cy + lx * sin_a + ly * cos_a
             plid = rp["layer_id"]
@@ -848,9 +1160,15 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 plid = 2
             elif clayer == 2 and plid == 2:
                 plid = 1
-            pnet = pad_nets_by_elem.get((cid, rp["elem_id"]))
-            if pnet is None:
-                pnet = pad_nets.get((cid, rp["num"]), "")
+            elem_hit = pad_nets_by_elem.get((cid, rp["elem_id"]))
+            if elem_hit is not None and (not rp["num"] or elem_hit[0] == rp["num"]):
+                pnet = elem_hit[1]
+            elif (cid, rp["num"]) in pad_nets:
+                pnet = pad_nets[(cid, rp["num"])]
+            elif elem_hit is not None:
+                pnet = elem_hit[1]
+            else:
+                pnet = ""
             total_rot = (cangle + rp["pad_angle"]) % 180.0
             pw, ph = (rp["h"], rp["w"]) if 45.0 <= total_rot <= 135.0 else (rp["w"], rp["h"])
             transformed_pads.append(
@@ -878,17 +1196,19 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])
 
         for ox, oy in fp_info["outline_pts"]:
-            lx = -ox if clayer == 2 else ox
-            wx = cx + lx * cos_a - oy * sin_a
-            wy = cy + lx * sin_a + oy * cos_a
+            lx = ox
+            ly = -oy if clayer == 2 else oy
+            wx = cx + lx * cos_a - ly * sin_a
+            wy = cy + lx * sin_a + ly * cos_a
             extent_pts.append((wx, wy))
 
         for rv in fp_info.get("vias", []):
-            lx = -rv["cx"] if clayer == 2 else rv["cx"]
-            ly = rv["cy"]
+            lx = rv["cx"]
+            ly = -rv["cy"] if clayer == 2 else rv["cy"]
             wx = cx + lx * cos_a - ly * sin_a
             wy = cy + lx * sin_a + ly * cos_a
-            vnet = pad_nets_by_elem.get((cid, rv["elem_id"]), "")
+            velem_hit = pad_nets_by_elem.get((cid, rv["elem_id"]))
+            vnet = velem_hit[1] if velem_hit is not None else ""
             footprint_vias.append(
                 PcbVia(
                     via_id=f"{cid}:{rv['elem_id']}",
@@ -903,8 +1223,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         for rh_pts in fp_info.get("holes", []):
             w_hpts: list[tuple[float, float]] = []
             for hx_l, hy_l in rh_pts:
-                lx = -hx_l if clayer == 2 else hx_l
-                w_hpts.append((cx + lx * cos_a - hy_l * sin_a, cy + lx * sin_a + hy_l * cos_a))
+                lx = hx_l
+                ly = -hy_l if clayer == 2 else hy_l
+                w_hpts.append((cx + lx * cos_a - ly * sin_a, cy + lx * sin_a + ly * cos_a))
             if w_hpts:
                 footprint_holes.append(points_bbox(w_hpts))
 
@@ -956,6 +1277,8 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         footprint_vias=footprint_vias,
         footprint_holes=footprint_holes,
         board_outline_unsupported=tuple(dict.fromkeys(outline_unsupported)),
+        fills=fills,
+        layer_phys=layer_phys,
     )
 
 

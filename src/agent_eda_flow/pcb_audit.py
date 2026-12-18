@@ -16,8 +16,16 @@ from typing import Any
 
 from .eprj3_parser import ParsedPcb, PcbPad, PcbTrack, load_project_docs, parse_pcb_from_docs
 
-HV_NET_RE = re.compile(r"(220V|AC_[LNAB]|_AC_[ABLN]|AC_COM|AC_NO|AC_NC|AC_LOAD|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|L_IN|N_IN)", re.IGNORECASE)
-LV_RELAY_SAFE_RE = re.compile(r"^(GND|AGND|PGND|DGND|VCC5V|VDD5V|VCC3V3|VDD3V3|VDD24V|VPP24V|ULN_|MCU_|RLY_DRV)", re.IGNORECASE)
+HV_NET_RE = re.compile(
+    r"(220V|AC_[LNAB]|_AC_[ABLN]|AC_COM|AC_NO|AC_NC|AC_LOAD|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|"
+    r"(?:^|(?:AC|MAINS|220V|HV|PWR)_)L_IN(?:$|_)|(?:^|(?:AC|MAINS|220V|HV|PWR)_)N_IN(?:$|_))",
+    re.IGNORECASE,
+)
+LV_RELAY_SAFE_RE = re.compile(
+    r"^(GND|AGND|PGND|DGND|VCC5V|VDD5V|VCC3V3|VDD3V3|VDD24V|VPP24V|ULN_|MCU_|RLY_DRV|"
+    r"AUD_|AUDIO_|LINE_|AUX_|MIC_|HP_|SPK_|DAC_|ADC_|CODEC_|AIN_|AOUT_|LOUT|ROUT|INL|INR|OUTL|OUTR|I2S_|SAI\d*_)",
+    re.IGNORECASE,
+)
 LV_COIL_OR_CONTROL_RE = re.compile(r"(_COIL\b|COIL_N\d*|FREEWHEEL|FLYBACK|RLY_DRV|RELAY\d*_EN)", re.IGNORECASE)
 
 
@@ -101,47 +109,56 @@ def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
       - its pads split into >=2 disconnected copper islands across tracks + vias + footprint_vias + pours.
     """
     nc_re = re.compile(r"^(?:NC|N/C|NO_CONNECT|DNC\d*)$", re.IGNORECASE)
-    pads_by_net: dict[str, list[PcbPad]] = {}
+    # EasyEDA Pro treats PCB net names case-insensitively (e.g. `VCC_3V3_mipi0` == `VCC_3V3_MIPI0`).
+    pads_by_key: dict[str, list[PcbPad]] = {}
+    display_name_by_key: dict[str, str] = {}
     for comp in pcb.components.values():
         for pad in comp.pads:
             net = (pad.net or "").strip()
             if net and not nc_re.match(net):
-                pads_by_net.setdefault(net, []).append(pad)
+                key = net.upper()
+                pads_by_key.setdefault(key, []).append(pad)
+                display_name_by_key.setdefault(key, net)
 
     tracks_by_net: dict[str, list[PcbTrack]] = {}
     for t in pcb.tracks:
         net = (t.net or "").strip()
         if net:
-            tracks_by_net.setdefault(net, []).append(t)
+            tracks_by_net.setdefault(net.upper(), []).append(t)
 
     vias_by_net: dict[str, list[tuple[float, float, float]]] = {}
     for v in pcb.vias:
         net = (v.net or "").strip()
         if net:
-            vias_by_net.setdefault(net, []).append((v.x, v.y, max(v.via_d, v.hole_d) / 2.0))
+            vias_by_net.setdefault(net.upper(), []).append((v.x, v.y, max(v.via_d, v.hole_d) / 2.0))
     for fv in pcb.footprint_vias:
         net = (fv.net or "").strip()
         if net:
-            vias_by_net.setdefault(net, []).append((fv.x, fv.y, max(fv.via_d, fv.hole_d) / 2.0))
+            vias_by_net.setdefault(net.upper(), []).append((fv.x, fv.y, max(fv.via_d, fv.hole_d) / 2.0))
 
     pours_by_net: dict[str, list[Any]] = {}
     for pr in pcb.pours:
         net = (pr.net or "").strip()
         if net:
-            pours_by_net.setdefault(net, []).append(pr)
+            pours_by_net.setdefault(net.upper(), []).append(pr)
+    for fl in getattr(pcb, "fills", ()):
+        net = (fl.net or "").strip()
+        if net:
+            pours_by_net.setdefault(net.upper(), []).append(fl)
 
     zero_track_nets: list[str] = []
     unrouted_nets: list[str] = []
     unrouted_details: list[dict[str, Any]] = []
     multi_pad_nets = 0
 
-    for net, pads in sorted(pads_by_net.items()):
+    for net_key, pads in sorted(pads_by_key.items()):
+        net = display_name_by_key[net_key]
         if len(pads) < 2:
             continue
         multi_pad_nets += 1
-        tlist = tracks_by_net.get(net, [])
-        vlist = vias_by_net.get(net, [])
-        prlist = pours_by_net.get(net, [])
+        tlist = tracks_by_net.get(net_key, [])
+        vlist = vias_by_net.get(net_key, [])
+        prlist = pours_by_net.get(net_key, [])
 
         if not tlist and not prlist:
             zero_track_nets.append(net)
@@ -316,11 +333,11 @@ def audit_pcb_geometry(
     pcb: ParsedPcb,
     *,
     hv_clearance_mil: float = 100.0,
-    min_free_via_drill_mil: float = 11.8,
-    min_free_via_diam_mil: float = 23.6,
+    min_free_via_drill_mil: float | None = None,
+    min_free_via_diam_mil: float | None = None,
     min_smd_via_dam_mil: float = 5.5,
 ) -> dict[str, Any]:
-    """Run the 8 deterministic industrial/EMC/JLCPCB-SMT checks on a `ParsedPcb`."""
+    """Run deterministic industrial/EMC/JLCPCB-SMT & high-speed SoC checks on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
 
     def add_finding(
@@ -424,19 +441,44 @@ def audit_pcb_geometry(
 
     # --- Gate P2: Multi-Layer Inner Reference Plane Integrity ---
     # 4-layer (L1/L2_GND/L3_PWR/L4): 0 signal tracks on inner planes 15 & 16.
-    # 6+ layer (e.g. L1/L2_GND/L3_SIG/L4_SIG_or_PWR/L5_GND/L6): allow intentional inner signal routing
-    # on non-GND inner layers while protecting primary L2_GND (15) and every GND-poured inner reference plane.
+    # 6+ layer (e.g. 6L/8L/10L/12L): allow intentional inner signal routing on dedicated signal layers
+    # (S03/S04/S08/S10 etc.) while protecting primary L2_GND (15) and every dedicated GND reference plane.
     if is_four_plus_layer:
+        gnd_net_names = {"GND", "AGND", "PGND", "DGND", "VSS", "VSSA", "AVSS", "DVSS"}
         if is_six_plus_layer:
-            gnd_inner_planes = {
-                pr.layer_id
-                for pr in pcb.pours
-                if 15 <= pr.layer_id <= 46 and (pr.net or "").strip().upper() in {"GND", "AGND", "PGND", "DGND", "VSS"}
-            }
-            protected_plane_layers = {15} | gnd_inner_planes
+            bx1_p, by1_p, bx2_p, by2_p = pcb.board_bbox
+            board_area = max(1.0, (bx2_p - bx1_p) * (by2_p - by1_p))
+            pours_per_inner: dict[int, list[Any]] = {}
+            for pr in pcb.pours:
+                if 15 <= pr.layer_id <= 46:
+                    pours_per_inner.setdefault(pr.layer_id, []).append(pr)
+            protected_plane_layers: set[int] = {15}
+            for lid in copper_layers:
+                if not (15 <= lid <= 46):
+                    continue
+                lname = str((pcb.layers.get(lid) or {}).get("layerName") or "").strip().upper()
+                if re.search(r"(?:^|[^A-Z])GND|GROUND", lname):
+                    protected_plane_layers.add(lid)
+                    continue
+                if re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL|PWR|POWER)", lname):
+                    continue
+                plist = pours_per_inner.get(lid, [])
+                gnd_pours = [p for p in plist if (p.net or "").strip().upper() in gnd_net_names]
+                non_gnd_pours = [p for p in plist if (p.net or "").strip().upper() not in gnd_net_names]
+                max_gnd_ratio = max(
+                    (((p.bbox[2] - p.bbox[0]) * (p.bbox[3] - p.bbox[1])) / board_area for p in gnd_pours),
+                    default=0.0,
+                )
+                if gnd_pours and max_gnd_ratio >= 0.50 and len(non_gnd_pours) <= 2:
+                    protected_plane_layers.add(lid)
         else:
             protected_plane_layers = {15, 16}
-        inner_tracks = [t for t in pcb.tracks if t.layer_id in protected_plane_layers]
+        inner_tracks = [
+            t
+            for t in pcb.tracks
+            if t.layer_id in protected_plane_layers
+            and not (is_six_plus_layer and (t.net or "").strip().upper() in gnd_net_names)
+        ]
         if inner_tracks:
             t0 = inner_tracks[0]
             prot_lbl = "/".join(str(x) for x in sorted(protected_plane_layers))
@@ -472,20 +514,24 @@ def audit_pcb_geometry(
                         )
                         break
 
-    # --- Gate P3: JLCPCB Paid Microvia / Small-Drill Trap (< 24/12 mil) ---
+    # --- Gate P3: JLCPCB Paid Microvia / Small-Drill Trap ---
+    # JLCPCB process tiers: 2-4L free floor = 23.6/11.8 mil (0.60/0.30 mm); 6-20L standard floor = 13.5/7.8 mil (0.35/0.20 mm).
+    eff_via_drill = min_free_via_drill_mil if min_free_via_drill_mil is not None else (7.8 if is_six_plus_layer else 11.8)
+    eff_via_diam = min_free_via_diam_mil if min_free_via_diam_mil is not None else (13.5 if is_six_plus_layer else 23.6)
     small_vias = [
-        v for v in pcb.vias if v.hole_d > 0 and (v.hole_d < min_free_via_drill_mil or v.via_d < min_free_via_diam_mil)
+        v for v in pcb.vias if v.hole_d > 0 and (v.hole_d < eff_via_drill or v.via_d < eff_via_diam)
     ]
     if small_vias:
         v0 = small_vias[0]
+        tier_lbl = f"{len(copper_layers) or 6}-layer standard floor (>={eff_via_diam:.1f}/{eff_via_drill:.1f} mil)" if is_six_plus_layer else "4-layer free floor (>=24/12 mil)"
         add_finding(
             "P3_JLCPCB_PAID_MICROVIA",
             "warning",
             f"{len(small_vias)} via(s), first={v0.via_id}",
             v0.x,
             v0.y,
-            f"Found {len(small_vias)} via(s) smaller than JLCPCB 4-layer free floor (>=24/12 mil): e.g. {v0.via_d:.1f}/{v0.hole_d:.1f} mil on '{v0.net}'.",
-            "Upgrade all vias to >= 24.0 mil outer / >= 12.0 mil drill (0.61/0.305 mm) to avoid microvia fabrication surcharges.",
+            f"Found {len(small_vias)} via(s) smaller than JLCPCB {tier_lbl}: e.g. {v0.via_d:.1f}/{v0.hole_d:.1f} mil on '{v0.net}'.",
+            "Upgrade vias to >= 14.0/8.0 mil (6-20L) or >= 24.0/12.0 mil (2-4L) to avoid laser-microvia fabrication surcharges.",
         )
 
     # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9`) ---
@@ -501,8 +547,21 @@ def audit_pcb_geometry(
         for pad in comp.pads:
             if pad.hole_d > 0 or not pad.net:
                 continue
-            # Large thermal EPADs (min(w,h) >= 75 mil) are intentionally allowed thermal vias
-            if min(pad.width, pad.height) >= 75.0 or max(pad.width, pad.height) > 95.0:
+            # Large thermal EPADs (min(w,h) >= 75 mil) or compact QFN/DFN center GND/AGND exposed thermal pads
+            # (e.g. 2x2mm DFN 31.5x63 mil, 3x3mm QFN 66.9x66.9 mil centered under IC) intentionally require thermal stitching vias.
+            fp_u = (comp.footprint_name or "").upper()
+            is_qfn_dfn_center_epad = (
+                des.upper().startswith("U")
+                and pad.net.upper() in {"GND", "AGND", "PGND", "DGND", "VSS"}
+                and min(pad.width, pad.height) >= 30.0
+                and max(pad.width, pad.height) >= 55.0
+                and math.hypot(pad.x - comp.x, pad.y - comp.y) <= 15.0
+                and (
+                    pad.num.upper() in {"EP", "EPAD", "PAD", "THERMAL"}
+                    or bool(re.search(r"(?:QFN|DFN|SON|WSON|MLF|[-_]EP\b|[-_]EP\d)", fp_u))
+                )
+            )
+            if min(pad.width, pad.height) >= 75.0 or max(pad.width, pad.height) > 95.0 or is_qfn_dfn_center_epad:
                 continue
             rx1, ry1 = pad.x - pad.width / 2.0, pad.y - pad.height / 2.0
             rx2, ry2 = pad.x + pad.width / 2.0, pad.y + pad.height / 2.0
@@ -603,9 +662,21 @@ def audit_pcb_geometry(
             tracks_by_net.setdefault(t.net, []).append(t)
 
     if is_four_plus_layer:
+        # Outer 50-Ohm microstrip/CPWG width depends on L1-L2 dielectric thickness:
+        # 4L JLC04161H-7628 (H~8.3 mil) -> ~13.5 mil [11.0..16.5]; 6+L / 3313 thin prepreg (H~3.9 mil) -> ~5.9..7.5 mil [4.0..10.5].
+        l1_dielectric_mil = None
+        for lp in (getattr(pcb, "layer_phys", None) or {}).values():
+            mat_u = str(lp.get("material") or "").upper()
+            thk = float(lp.get("thickness") or 0.0)
+            if thk > 0.0 and ("3313" in mat_u or "1080" in mat_u or "2116" in mat_u):
+                l1_dielectric_mil = thk
+                break
+        thin_rf_prepreg = is_six_plus_layer or (l1_dielectric_mil is not None and l1_dielectric_mil < 5.5)
+        rf_w_lo, rf_w_hi = (4.0, 10.5) if thin_rf_prepreg else (11.0, 16.5)
+        rf_target_lbl = "6+L/3313 thin-prepreg 50-Ohm target ~5.9..7.5 mil" if thin_rf_prepreg else "JLC 7628 4-layer 50-Ohm CPWG target ~13.5 mil"
         for net, tlist in tracks_by_net.items():
             if RF_NET_RE.search(net):
-                bad_w = [t for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 25.0 and not (11.0 <= t.width <= 16.5)]
+                bad_w = [t for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 25.0 and not (rf_w_lo <= t.width <= rf_w_hi)]
                 if bad_w:
                     t0 = bad_w[0]
                     add_finding(
@@ -614,12 +685,15 @@ def audit_pcb_geometry(
                         f"{net} ({t0.width:.1f} mil)",
                         (t0.x1 + t0.x2) / 2.0,
                         (t0.y1 + t0.y2) / 2.0,
-                        f"RF net '{net}' uses width {t0.width:.1f} mil (JLC 7628 4-layer 50-Ohm CPWG target is ~13.5 mil).",
-                        "Lock RF feedline width to 13.5 mil (12 mil coplanar GND gap) with zero-stub tangential DNP pads.",
+                        f"RF net '{net}' uses width {t0.width:.1f} mil ({rf_target_lbl}).",
+                        "Match RF feedline width to stackup 50-Ohm microstrip/CPWG impedance with zero-stub tangential DNP pads.",
                     )
 
+    non_hs_diff_re = re.compile(r"(?:^|_)(?:XTAL|OSC|XIN|XOUT|CLK32K|MIC\d*|SPK\d*|LOUT|ROUT|AOUT)(?:$|_|[PN\d])", re.IGNORECASE)
     checked_pairs: set[tuple[str, str]] = set()
     for net in list(tracks_by_net.keys()):
+        if non_hs_diff_re.search(net):
+            continue
         for s_pos, s_neg in DIFF_SUFFIX_PAIRS:
             if net.upper().endswith(s_pos):
                 prefix = net[: len(net) - len(s_pos)]
@@ -694,35 +768,56 @@ def audit_pcb_geometry(
                         "Add a 2x2 array of 24/12 mil GND thermal vias inside/adjacent to the exposed thermal pad.",
                     )
 
-    # --- Gate P9: High-Speed Layer-Transition Return Via & Orphan Via Stub Check ---
-    hs_re = re.compile(r"(CLK|HSE|RMII|ETH_TX|ETH_RX|SPI|USB_D|4G_D|MDIO|MDC)", re.IGNORECASE)
+    # --- Gate P9: High-Speed Layer-Transition Return Via & Multi-Layer Reference Stitching Check ---
+    hs_re = re.compile(
+        r"(?:CLK|HSE|RMII|RGMII|GMAC|ETH_TX|ETH_RX|MDI|SPI|USB_D|USB3|TYPEC\d?_(?:TX|RX)|4G_D|MDIO|MDC|PCIE|HDMI|MIPI|CSI|DSI|EDP|DP\d?_TX|LPDDR|DDR)",
+        re.IGNORECASE,
+    )
+    hs_pwr_skip_re = re.compile(r"^(?:GND|PGND|AGND|DGND|VCC|VDD|VCCA|VDDA|VBUS|3V3_|1V8_|1V05_)", re.IGNORECASE)
     if is_four_plus_layer and gnd_vias:
+        # Spatial index on GND vias for O(1) nearest-neighbor lookup on 3,000+ via SoC boards
+        gv_cell = 120.0
+        gv_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        for gv in gnd_vias:
+            gv_grid.setdefault((int(math.floor(gv.x / gv_cell)), int(math.floor(gv.y / gv_cell))), []).append((gv.x, gv.y))
+
+        def _nearest_gnd_via_dist(vx: float, vy: float) -> float:
+            cx_g, cy_g = int(math.floor(vx / gv_cell)), int(math.floor(vy / gv_cell))
+            best = 1e9
+            for r_step in (1, 2):
+                for dx in range(-r_step, r_step + 1):
+                    for dy in range(-r_step, r_step + 1):
+                        for gx, gy in gv_grid.get((cx_g + dx, cy_g + dy), ()):
+                            d = math.hypot(gx - vx, gy - vy)
+                            if d < best:
+                                best = d
+                if best < 1e8:
+                    return best
+            return min(math.hypot(gv.x - vx, gv.y - vy) for gv in gnd_vias)
+
         unpaired_hs = 0
+        ret_limit_mil = 160.0 if is_six_plus_layer else 220.0
         for v in pcb.vias:
-            if not v.net or v.net.upper() in {"GND", "PGND", "AGND"} or not hs_re.search(v.net):
+            if not v.net or hs_pwr_skip_re.match(v.net) or not hs_re.search(v.net):
                 continue
-            # Check if this via actually transitions between L1 (1) and L4 (2)
-            touches_l1 = any(
-                t.layer_id == 1 and (math.hypot(t.x1 - v.x, t.y1 - v.y) < 8.0 or math.hypot(t.x2 - v.x, t.y2 - v.y) < 8.0)
-                for t in tracks_by_net.get(v.net, ())
-            )
-            touches_l4 = any(
-                t.layer_id == 2 and (math.hypot(t.x1 - v.x, t.y1 - v.y) < 8.0 or math.hypot(t.x2 - v.x, t.y2 - v.y) < 8.0)
-                for t in tracks_by_net.get(v.net, ())
-            )
-            if touches_l1 and touches_l4:
-                min_gnd_d = min(math.hypot(gv.x - v.x, gv.y - v.y) for gv in gnd_vias)
-                if min_gnd_d > 220.0:
+            touched_layers: set[int] = set()
+            for t in tracks_by_net.get(v.net, ()):
+                if math.hypot(t.x1 - v.x, t.y1 - v.y) < 8.0 or math.hypot(t.x2 - v.x, t.y2 - v.y) < 8.0:
+                    touched_layers.add(t.layer_id)
+            if len(touched_layers) >= 2:
+                min_gnd_d = _nearest_gnd_via_dist(v.x, v.y)
+                if min_gnd_d > ret_limit_mil:
                     unpaired_hs += 1
-                    if unpaired_hs <= 3:
+                    if unpaired_hs <= 5:
+                        lyrs = "/".join(f"L{x}" for x in sorted(touched_layers))
                         add_finding(
                             "P9_MISSING_RETURN_VIA",
                             "warning",
                             f"VIA({v.net})",
                             v.x,
                             v.y,
-                            f"High-speed signal via on '{v.net}' transitions L1<->L4 with nearest GND return via {min_gnd_d:.0f} mil away (> 220 mil).",
-                            "Place a companion 24/12 mil GND stitch via within <= 100..150 mil so return current bridges L2_GND <-> L4_GND cleanly.",
+                            f"High-speed signal via on '{v.net}' transitions {lyrs} with nearest GND return via {min_gnd_d:.0f} mil away (> {ret_limit_mil:.0f} mil).",
+                            "Place a companion GND return stitch via within <= 60..120 mil of the layer-transition via so high-speed return current bridges reference planes cleanly.",
                         )
 
     # --- Gate P10: Unrebuilt Copper Pours & Narrow High-Current Power Trunk Check ---
@@ -785,6 +880,121 @@ def audit_pcb_geometry(
             "Stagger dense parallel via rows into 2 zig-zag ranks (center-to-center >= 45 mil) so inner copper bridges cleanly.",
         )
 
+    # --- Gate P12: High-Speed Series AC Coupling Capacitor Symmetry & Reference-Plane Cutout Audit ---
+    hs_ac_net_re = re.compile(r"(?:PCIE\d*.*_(?:TX|RX)|HDMI\d*_TX|EDP.*TX|DP\d*_TX|TYPEC\d*_(?:TX|RX)|USB3.*_(?:TX|RX)|SATA.*(?:TX|RX))", re.IGNORECASE)
+    non_sig_cap_re = re.compile(r"^(?:GND|AGND|PGND|DGND|VCC|VDD|VCCA|VDDA|VBUS)", re.IGNORECASE)
+    hs_ac_by_net: dict[str, tuple[str, Any, str]] = {}
+    hs_ac_caps_total = 0
+    hs_ac_caps_with_cutout = 0
+    copper_cutout_regions = [
+        reg for reg in pcb.regions if any(k in reg.prohibit_types for k in ("COPPER", "PLANE", "POUR"))
+    ]
+    for des, comp in sorted(pcb.components.items()):
+        if not re.match(r"^C\d+$", des, re.IGNORECASE) or len(comp.pads) != 2:
+            continue
+        cnets = [p.net.strip() for p in comp.pads if p.net and p.net.strip()]
+        if len(cnets) != 2 or any(non_sig_cap_re.match(cn) for cn in cnets):
+            continue
+        hs_sides = [cn for cn in cnets if hs_ac_net_re.search(cn)]
+        if not hs_sides:
+            continue
+        hs_ac_caps_total += 1
+        has_cutout = any(
+            reg.bbox[0] - 25.0 <= comp.x <= reg.bbox[2] + 25.0 and reg.bbox[1] - 25.0 <= comp.y <= reg.bbox[3] + 25.0
+            for reg in copper_cutout_regions
+        )
+        if has_cutout:
+            hs_ac_caps_with_cutout += 1
+        val_norm = (comp.value or comp.mpn or "").strip().upper().replace(" ", "")
+        for sn in hs_sides:
+            hs_ac_by_net[sn] = (des, comp, val_norm)
+        # On 6+L boards, warn if >=0402 high-speed AC coupling cap lacks an adjacent reference-plane anti-pad cutout
+        if is_six_plus_layer and not has_cutout and re.search(r"(?:0402|0603|0805)", comp.footprint_name or ""):
+            add_finding(
+                "P12_HS_AC_CAP_NO_CUTOUT",
+                "warning",
+                f"{des} ({hs_sides[0]})",
+                comp.x,
+                comp.y,
+                f"High-speed AC coupling capacitor '{des}' ({comp.footprint_name}) on '{hs_sides[0]}' lacks an adjacent-layer reference cutout REGION to compensate pad capacitance.",
+                "Add a copper-prohibit cutout on the immediate reference layer beneath 0402+ AC coupling pads (or use 0201) to keep 85/100-Ohm continuity.",
+            )
+
+    # Check differential-pair symmetry of AC coupling capacitors (`_P` / `_N` must both carry matched-value series caps)
+    seen_ac_bases: set[str] = set()
+    for net_a, (des_a, comp_a, val_a) in sorted(hs_ac_by_net.items()):
+        m_dp = re.match(r"^(.*?)(_P|_N|P|N)$", net_a)
+        if not m_dp:
+            continue
+        base, suf = m_dp.group(1), m_dp.group(2)
+        mate_suf = {"_P": "_N", "_N": "_P", "P": "N", "N": "P"}[suf]
+        mate = base + mate_suf
+        if base in seen_ac_bases or mate not in pcb.nets:
+            continue
+        seen_ac_bases.add(base)
+        if mate not in hs_ac_by_net:
+            add_finding(
+                "P12_HS_AC_COUPLING_ASYMMETRIC",
+                "error",
+                f"{net_a} / {mate}",
+                comp_a.x,
+                comp_a.y,
+                f"High-speed diff pair '{net_a}' has series AC coupling cap '{des_a}', but mate '{mate}' is missing its symmetric AC coupling cap!",
+                "Place identical-package, identical-capacitance (e.g. 100nF/220nF 0201) AC coupling capacitors symmetrically on both P and N legs.",
+            )
+        else:
+            des_b, _comp_b, val_b = hs_ac_by_net[mate]
+            if val_a and val_b and val_a != val_b:
+                add_finding(
+                    "P12_HS_AC_COUPLING_MISMATCH",
+                    "error",
+                    f"{des_a}({val_a}) vs {des_b}({val_b})",
+                    comp_a.x,
+                    comp_a.y,
+                    f"High-speed diff pair '{net_a}/{mate}' has mismatched AC coupling caps: {des_a}={val_a} vs {des_b}={val_b}.",
+                    "Use identical capacitance and package size on both legs of every AC-coupled differential lane.",
+                )
+
+    # --- Gate P13: Onboard Ceramic / PCB Antenna Copper Keepout Audit (`v3.11`) ---
+    # Ceramic chip antennas (e.g. ANT3216LL00R2400A) and PCB trace antennas require an all-layer (L12) or
+    # adjacent-plane copper PROHIBIT keepout region under/around the radiator; solid ground underneath detunes RF.
+    ant_keepout_regions = [
+        r for r in pcb.regions
+        if r.layer_id in {12, 15, 16, 17, 18, 1, 2}
+        and any(k in r.prohibit_types for k in ("COPPER", "PLANE", "POUR"))
+    ]
+    antennas_detected = 0
+    antennas_with_keepout = 0
+    chip_ant_re = re.compile(r"(?:ANT[-_]?SMD|ANT3216|ANT2450|2400A|PCB[-_]?ANT|CHIP[-_]?ANT|2\.4G[-_]?ANT)", re.IGNORECASE)
+    for des, comp in pcb.components.items():
+        ident = f"{comp.mpn} {comp.footprint_name} {comp.value}"
+        if not (chip_ant_re.search(ident) or (des.upper().startswith("ANT") and "IPEX" not in ident.upper() and "SMA" not in ident.upper())):
+            continue
+        antennas_detected += 1
+        ab = (comp.bbox[0] - 25.0, comp.bbox[1] - 25.0, comp.bbox[2] + 25.0, comp.bbox[3] + 25.0)
+        has_ko = any(
+            (r.layer_id == 12 or r.layer_id == 15 or r.layer_id == comp.layer_id)
+            and _bboxes_overlap(ab, r.bbox)
+            for r in ant_keepout_regions
+        )
+        if has_ko:
+            antennas_with_keepout += 1
+        else:
+            has_underlying_pour = any(
+                p.layer_id in {1, 2, 15, 16, 17, 18} and _bboxes_overlap(comp.bbox, p.bbox)
+                for p in (*pcb.pours, *getattr(pcb, "fills", ()))
+            )
+            if has_underlying_pour:
+                add_finding(
+                    "P13_RF_ANTENNA_NO_KEEPOUT",
+                    "error",
+                    f"{des} ({comp.mpn or comp.footprint_name})",
+                    comp.x,
+                    comp.y,
+                    f"Onboard RF antenna '{des}' ({comp.mpn or comp.footprint_name}) sits over copper pour with NO all-layer/GND copper PROHIBIT keepout region!",
+                    "Add a Multi-Layer (layerId=12) COPPER PROHIBIT region covering the antenna clearance zone per antenna datasheet.",
+                )
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -827,7 +1037,16 @@ def audit_pcb_geometry(
             "tracks": len(pcb.tracks),
             "vias": len(pcb.vias),
             "pours": len(pcb.pours),
+            "fills": len(getattr(pcb, "fills", ())),
             "poured_polygons": pcb.poured_count,
+            "hs_ac_coupling": {
+                "series_caps_detected": hs_ac_caps_total,
+                "caps_with_reference_cutout": hs_ac_caps_with_cutout,
+            },
+            "rf_antenna_keepout": {
+                "antennas_detected": antennas_detected,
+                "antennas_with_keepout": antennas_with_keepout,
+            },
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),
             "warning_count": len(warnings),

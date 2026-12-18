@@ -494,8 +494,8 @@ def run_production_signoff(
     rf_max_stub_mil: float = 18.0,
     crosstalk_min_parallel_mil: float = 250.0,
     crosstalk_w_factor: float = 3.0,
-    min_free_via_diam_mil: float = 23.6,
-    min_free_via_drill_mil: float = 11.8,
+    min_free_via_diam_mil: float | None = None,
+    min_free_via_drill_mil: float | None = None,
     min_soldermask_dam_mil: float = 4.4,
     hv_clearance_mil: float = 100.0,
     max_decap_loop_mil: float = 650.0,
@@ -713,9 +713,13 @@ def run_production_signoff(
                     )
 
     # --- Gate S3: JLCPCB Free-Via & Green Solder-Mask Dam Gate ---
+    # JLCPCB process tiers: 2-4L free floor = 0.60/0.30 mm (23.6/11.8 mil); 6-20L standard floor = 0.35/0.20 mm (13.5/7.8 mil).
+    cu_layer_count = len({lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46})
+    eff_via_diam = min_free_via_diam_mil if min_free_via_diam_mil is not None else (13.5 if cu_layer_count >= 6 else 23.6)
+    eff_via_drill = min_free_via_drill_mil if min_free_via_drill_mil is not None else (7.8 if cu_layer_count >= 6 else 11.8)
     sub_free_vias = [
         v for v in pcb.vias
-        if v.via_d < min_free_via_diam_mil or v.hole_d < min_free_via_drill_mil
+        if v.via_d < eff_via_diam or v.hole_d < eff_via_drill
     ]
     for v in sub_free_vias[:5]:
         add(
@@ -724,9 +728,37 @@ def run_production_signoff(
             f"VIA({v.net}) {v.via_d:.1f}/{v.hole_d:.1f}mil",
             v.x,
             v.y,
-            f"Via on '{v.net}' ({v.via_d:.1f}/{v.hole_d:.1f} mil) is below JLCPCB free-spec floor ({min_free_via_diam_mil:.1f}/{min_free_via_drill_mil:.1f} mil).",
-            "Upsize via to >= 24.2 / 12.1 mil (0.615 / 0.307 mm) to avoid paid microvia surcharges.",
+            f"Via on '{v.net}' ({v.via_d:.1f}/{v.hole_d:.1f} mil) is below JLCPCB {cu_layer_count}L standard floor ({eff_via_diam:.1f}/{eff_via_drill:.1f} mil).",
+            "Upsize via to >= 14/8 mil (6-20L) or >= 24.2/12.1 mil (2-4L) to avoid paid microvia surcharges.",
         )
+
+    # Detect mutually-exclusive 0-ohm RF V-switch resistor pairs (two 2-pin 0-ohm resistors sharing an
+    # intentionally overlapping common pad on the exact same net for zero-stub antenna switching, e.g. R1/R2).
+    rf_vswitch_pairs: set[tuple[str, str]] = set()
+    zero_r_comps = [
+        (des, c)
+        for des, c in pcb.components.items()
+        if re.match(r"^R\d+$", des, re.IGNORECASE)
+        and len(c.pads) == 2
+        and (
+            re.search(r"(?:^|\b)0(?:\.0+)?\s*(?:Ω|OHM|R)?(?:\b|$)", (c.value or "").strip(), re.IGNORECASE)
+            or re.search(r"0R0|0RL|0000", (c.mpn or "").upper())
+        )
+    ]
+    for a_i in range(len(zero_r_comps)):
+        da, ca = zero_r_comps[a_i]
+        for b_i in range(a_i + 1, len(zero_r_comps)):
+            db, cb = zero_r_comps[b_i]
+            if ca.layer_id != cb.layer_id:
+                continue
+            shared_overlap = any(
+                pa.net and pa.net == pb.net and math.hypot(pa.x - pb.x, pa.y - pb.y) < 4.0
+                for pa in ca.pads
+                for pb in cb.pads
+            )
+            if shared_overlap:
+                rf_vswitch_pairs.add((da, db))
+                rf_vswitch_pairs.add((db, da))
 
     # Solder-mask dam check across distinct-net SMD pads on same surface layer (inter-component bridges)
     smd_pads = [
@@ -741,7 +773,7 @@ def run_production_signoff(
         b1 = (p1.x - p1.width / 2.0, p1.y - p1.height / 2.0, p1.x + p1.width / 2.0, p1.y + p1.height / 2.0)
         for j in range(i + 1, len(smd_pads)):
             d2, p2 = smd_pads[j]
-            if d1 == d2 or p1.layer_id != p2.layer_id:
+            if d1 == d2 or p1.layer_id != p2.layer_id or (d1, d2) in rf_vswitch_pairs:
                 continue
             if p1.net and p1.net == p2.net:
                 continue

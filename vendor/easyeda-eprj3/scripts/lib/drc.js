@@ -108,37 +108,47 @@ function pcbGeometry(file) {
     // Footprint body extent: the FOOTPRINT doc's PART BBOX rotated into board
     // coordinates. Pads-only fallback when the doc has no PART record.
     let bodyRect = null;
+    const isBot = (b.layerId === 2);
     const partRec = fpDoc.records.find((pr) => pr.type === 'PART' && pr.body && Array.isArray(pr.body.BBOX));
     if (partRec) {
       const [x1, y1, x2, y2] = partRec.body.BBOX;
       const corners = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
-        .map(([cx, cy]) => G.rotate(cx, cy, b.angle || 0))
+        .map(([cx, cy]) => G.rotate(cx, isBot ? -cy : cy, b.angle || 0))
         .map((p) => ({ x: G.round(b.x + p.x), y: G.round(b.y + p.y) }));
       bodyRect = G.bboxOfPoints(corners);
     }
+    let hasTht = false;
+    const thtPadRects = [];
     for (const pr of fpDoc.records) {
       if (pr.type !== 'PAD') continue;
       const pb = pr.body;
       const d = pb.defaultPad || {};
-      const off = G.rotate(pb.centerX, pb.centerY, b.angle || 0);
+      const off = G.rotate(pb.centerX, isBot ? -pb.centerY : pb.centerY, b.angle || 0);
       const net = netByPad.get(`${r.id}|${pb.num}|${pr.id}`) || netByPad.get(`${r.id}|${pb.num}|${pb.elemId}`) || '';
-      // A pad rotated with the part no longer keeps its w/h orientation: the
-      // world AABB of a w×h pad turned by θ is (w|cosθ|+h|sinθ|, w|sinθ|+h|cosθ|).
-      // Using the raw w/h judged a 90° SOP pad by its SHORT side and let
-      // neighbours closer than the clearance pass.
       const rot = ((b.angle || 0) + (pb.padAngle || 0)) * Math.PI / 180;
       const cos = Math.abs(Math.cos(rot)); const sin = Math.abs(Math.sin(rot));
       const pw = d.width || 20; const ph = d.height || 20;
+      const padLayer = (pb.layerId === 1 && isBot ? 2 : (pb.layerId === 2 && isBot ? 1 : pb.layerId)) || 1;
+      const holeVal = typeof pb.hole === 'number' ? pb.hole : pb.hole?.width || null;
+      const px = G.round(b.x + off.x);
+      const py = G.round(b.y + off.y);
+      const rpw = G.round(pw * cos + ph * sin);
+      const rph = G.round(pw * sin + ph * cos);
+      if (padLayer === 12 || (holeVal && holeVal > 0.1)) {
+        hasTht = true;
+        const padMargin = 16; // ~0.4mm THT solder-fillet keepout on opposite assembly side
+        thtPadRects.push(G.rect(px - rpw / 2 - padMargin, py - rph / 2 - padMargin, px + rpw / 2 + padMargin, py + rph / 2 + padMargin));
+      }
       pads.push({
         ref,
         num: String(pb.num),
         net,
-        x: G.round(b.x + off.x),
-        y: G.round(b.y + off.y),
-        w: G.round(pw * cos + ph * sin),
-        h: G.round(pw * sin + ph * cos),
-        hole: typeof pb.hole === 'number' ? pb.hole : pb.hole?.width || null,
-        layer: (pb.layerId === 1 && b.layerId === 2 ? 2 : pb.layerId) || 1
+        x: px,
+        y: py,
+        w: rpw,
+        h: rph,
+        hole: holeVal,
+        layer: padLayer
       });
     }
     if (!bodyRect && pads.length) {
@@ -148,7 +158,7 @@ function pcbGeometry(file) {
         return [[r2.x1, r2.y1], [r2.x2, r2.y1], [r2.x2, r2.y2], [r2.x1, r2.y2]].map(([x, y]) => ({ x, y }));
       }));
     }
-    if (bodyRect) footprints.push({ ref, rect: bodyRect, layer: b.layerId || 1 });
+    if (bodyRect) footprints.push({ ref, rect: bodyRect, layer: b.layerId || 1, hasTht, thtPadRects });
   }
 
   const tracks = [];
@@ -170,7 +180,7 @@ function pcbGeometry(file) {
   for (const r of recs) {
     if (r.type === 'LAYER' && r.body && r.body.use !== false) {
       const lid = Number(r.body.layerId);
-      if (lid === 1 || lid === 2 || lid === 15 || lid === 16) copperLayers.add(lid);
+      if (lid === 1 || lid === 2 || (lid >= 15 && lid <= 46)) copperLayers.add(lid);
     } else if (r.type === 'LINE' && r.body) {
       tracks.push({
         net: r.body.netName || '',
@@ -216,7 +226,7 @@ function pcbGeometry(file) {
       if (pts.length >= 3) outlinePts = pts;
     }
   }
-  return { pads, footprints, tracks, vias, pours, regions, strings, outline, outlinePts, is4Layer: copperLayers.size >= 4 };
+  return { pads, footprints, tracks, vias, pours, regions, strings, outline, outlinePts, is4Layer: copperLayers.size >= 4, is6PlusLayer: copperLayers.size >= 6 };
 }
 
 function segRect(t) {
@@ -315,9 +325,11 @@ function runDrc(file, opts) {
   // Undefined overrides must not clobber the defaults.
   for (const k of Object.keys(given)) if (given[k] === undefined) delete given[k];
   const geo = pcbGeometry(file);
-  const baseDefaults = geo.is4Layer
-    ? Object.assign({}, DEFAULTS, { clearance: 5, minTrack: 6 })
-    : DEFAULTS;
+  const baseDefaults = geo.is6PlusLayer
+    ? Object.assign({}, DEFAULTS, { clearance: 4, minTrack: 4, viaMin: 13.5, minDrill: 7.8, minRing: 3 })
+    : (geo.is4Layer
+      ? Object.assign({}, DEFAULTS, { clearance: 5, minTrack: 6 })
+      : DEFAULTS);
   const rules = Object.assign({}, baseDefaults, given);
   const netWidths = (opts && opts.netWidths) || {};
   const pourNet = (opts && opts.pourNet) || 'GND';
@@ -443,7 +455,16 @@ function runDrc(file, opts) {
   for (let i = 0; i < fps.length; i += 1) {
     for (let j = i + 1; j < fps.length; j += 1) {
       if (fps[i].ref === fps[j].ref) continue;
-      if (!G.rectsOverlap(fps[i].rect, fps[j].rect)) continue;
+      // Dual-side opposite-layer check: SMD-vs-SMD never collides; SMD-vs-THT collides ONLY where the
+      // opposite-side footprint intersects an actual THT pad/drill fillet (freeing pin-free underside zones!).
+      if (fps[i].layer !== fps[j].layer) {
+        if (!fps[i].hasTht && !fps[j].hasTht) continue;
+        const hitI = fps[i].thtPadRects && fps[i].thtPadRects.some((tr) => G.rectsOverlap(tr, fps[j].rect));
+        const hitJ = fps[j].thtPadRects && fps[j].thtPadRects.some((tr) => G.rectsOverlap(tr, fps[i].rect));
+        if (!hitI && !hitJ) continue;
+      } else if (!G.rectsOverlap(fps[i].rect, fps[j].rect)) {
+        continue;
+      }
       add('D013', `footprints ${fps[i].ref} and ${fps[j].ref} overlap`, {
         refs: [fps[i].ref, fps[j].ref],
         at: [Math.round((Math.max(fps[i].rect.x1, fps[j].rect.x1) + Math.min(fps[i].rect.x2, fps[j].rect.x2)) / 2),

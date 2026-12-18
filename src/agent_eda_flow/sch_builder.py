@@ -156,7 +156,9 @@ def _two_pin_passive_footprint(fp_hint: str, p1: str, p2: str, ref_prefix: str) 
     return {"name": f"FP_{ref_prefix}_2P", "designator": ref_prefix, "pads": [[p1_n, -32.0, 0, 34, 40], [p2_n, 32.0, 0, 34, 40]], "outline": [-65, -35, 65, 35]}
 
 
-def _stamp_bom_metadata_into_eprj3(board_dir: Path, meta_by_refdes: dict[str, dict[str, Any]]) -> None:
+def _stamp_bom_metadata_into_eprj3(
+    board_dir: Path, meta_by_refdes: dict[str, dict[str, Any]], *, dnp_only: bool = False
+) -> None:
     """Stamp `Manufacturer Part`, `Supplier Part` (`Cxxxx`), `Value`, `Footprint`, and `Add into BOM` into `.eprj3`."""
     dev_to_ref: dict[str, str] = {}
     all_files = sorted(board_dir.rglob("*"))
@@ -190,6 +192,19 @@ def _stamp_bom_metadata_into_eprj3(board_dir: Path, meta_by_refdes: dict[str, di
 
     for fpath in target_files:
         lines = fpath.read_text(encoding="utf-8").splitlines()
+        comp_ref_local: dict[str, str] = {}
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "ATTR" and b.get("key") == "Designator" and b.get("parentId") and b.get("value"):
+                comp_ref_local[str(b["parentId"])] = str(b["value"])
         out_lines: list[str] = []
         cur_doc_type = ""
         cur_doc_uuid = ""
@@ -210,35 +225,48 @@ def _stamp_bom_metadata_into_eprj3(board_dir: Path, meta_by_refdes: dict[str, di
                 cur_doc_uuid = str(b.get("uuid") or "")
                 out_lines.append(ln)
                 continue
+            if h.get("type") == "ATTR" and b.get("key") == "Add into BOM" and b.get("parentId"):
+                rdes = comp_ref_local.get(str(b["parentId"]))
+                if rdes and rdes in meta_by_refdes:
+                    m = meta_by_refdes[rdes]
+                    b["value"] = "no" if m["dnp"] else "yes"
+                    hs_clean = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                    bs_clean = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                    out_lines.append(f"{hs_clean}||{bs_clean}|")
+                    continue
             if cur_doc_type == "DEVICE" and h.get("type") == "META" and cur_doc_uuid in dev_to_ref:
                 m = meta_by_refdes[dev_to_ref[cur_doc_uuid]]
+                if dnp_only and not m.get("dnp"):
+                    out_lines.append(ln)
+                    continue
                 attrs = dict(b.get("attributes") or {})
-                attrs["Manufacturer Part"] = m["mpn"]
-                if m["lcsc"]:
-                    attrs["Supplier Part"] = m["lcsc"]
-                attrs["Value"] = m["value"]
-                existing_fp = str(attrs.get("Footprint") or "").strip()
-                fp_title = str(m.get("footprint_title") or "").strip()
-                if fp_title:
-                    existing_fp_name = attrs.get("FootprintName")
-                    fp_uuid = existing_fp
-                    fp_source = ""
-                    if isinstance(existing_fp_name, str) and existing_fp_name.strip().startswith("{"):
-                        try:
-                            parsed_fpn = json.loads(existing_fp_name)
-                            if isinstance(parsed_fpn, dict):
-                                fp_uuid = str(parsed_fpn.get("uuid") or fp_uuid)
-                                fp_source = str(parsed_fpn.get("source") or "")
-                        except json.JSONDecodeError:
-                            pass
-                    if not existing_fp and fp_uuid:
-                        attrs["Footprint"] = fp_uuid
-                    if fp_uuid:
-                        attrs["FootprintName"] = json.dumps(
-                            {"name": fp_title, "uuid": fp_uuid, "source": fp_source},
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
+                if not dnp_only:
+                    attrs["Manufacturer Part"] = m["mpn"]
+                    if m["lcsc"]:
+                        attrs["Supplier Part"] = m["lcsc"]
+                    attrs["Value"] = m["value"]
+                    existing_fp = str(attrs.get("Footprint") or "").strip()
+                    fp_title = str(m.get("footprint_title") or "").strip()
+                    if fp_title:
+                        existing_fp_name = attrs.get("FootprintName")
+                        fp_uuid = existing_fp
+                        fp_source = ""
+                        if isinstance(existing_fp_name, str) and existing_fp_name.strip().startswith("{"):
+                            try:
+                                parsed_fpn = json.loads(existing_fp_name)
+                                if isinstance(parsed_fpn, dict):
+                                    fp_uuid = str(parsed_fpn.get("uuid") or fp_uuid)
+                                    fp_source = str(parsed_fpn.get("source") or "")
+                            except json.JSONDecodeError:
+                                pass
+                        if not existing_fp and fp_uuid:
+                            attrs["Footprint"] = fp_uuid
+                        if fp_uuid:
+                            attrs["FootprintName"] = json.dumps(
+                                {"name": fp_title, "uuid": fp_uuid, "source": fp_source},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
                 attrs["Add into BOM"] = "no" if m["dnp"] else "yes"
                 b["attributes"] = attrs
                 hs_clean = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
@@ -449,7 +477,17 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
             pids = [str(x) for x in (sb.get("parts") or []) if str(x) not in covered]
             if pids:
                 covered.update(pids)
-                norm_blocks.append({"title": str(sb.get("title") or sb.get("name") or "Module"), "parts": pids, "sheet": int(sb.get("sheet", 1))})
+                blk_entry: dict[str, Any] = {
+                    "title": str(sb.get("title") or sb.get("name") or "Module"),
+                    "parts": pids,
+                    "sheet": int(sb.get("sheet", 1)),
+                }
+                for opt_k in ("decompose", "keep_intact", "pattern", "layout", "local_layout"):
+                    if opt_k in sb:
+                        blk_entry[opt_k] = sb[opt_k]
+                if "layout" in blk_entry or "local_layout" in blk_entry:
+                    blk_entry.setdefault("keep_intact", True)
+                norm_blocks.append(blk_entry)
         for (s_no, b_title), pids in explicit_block_map.items():
             rem = [pid for pid in pids if pid not in covered]
             if rem:
@@ -877,10 +915,18 @@ def build_schematic_from_spec(
     if not isinstance(frame_options, dict):
         raise ValueError("frame must be an object")
     preset = str(spec.get("preset") or frame_options.get("preset") or "").strip().lower()
-    carbon_auto = preset in {"carbon", "carbon-auto", "carbon-a4-a3"}
+    compact_a4_mode = preset in {"carbon-a4", "a4-compact", "a4-solid", "a4", "compact"}
+    carbon_auto = compact_a4_mode or preset in {"carbon", "carbon-auto", "carbon-a4-a3"}
     carbon_a3 = preset == "carbon-a3"
     carbon_mode = carbon_a3 or carbon_auto
-    if carbon_auto:
+    if compact_a4_mode:
+        frame_options.setdefault("paper", "A4-A3")
+        frame_options.setdefault("cleanSchematic", True)
+        frame_options.setdefault("zoneStyle", "carbon")
+        frame_options.setdefault("zoneStroke", "SOLID")
+        frame_options.setdefault("tightGrid", True)
+        frame_options.setdefault("autoPack", True)
+    elif carbon_auto:
         frame_options.setdefault("paper", "A4-A3")
         frame_options.setdefault("cleanSchematic", True)
         frame_options.setdefault("zoneStyle", "carbon")
@@ -893,23 +939,29 @@ def build_schematic_from_spec(
     paper = frame_options.get("paper")
     if strict_quality and paper is None:
         paper = "A4-A3"
-    paper_limits = {"A4": (1170, 825), "A3": (1680, 1170), "A4-A3": (1680, 1170)}
+    paper_limits = {
+        "A4": (1170, 825),
+        "A3": (1680, 1170),
+        "A2": (2360, 1656),
+        "A1": (3350, 2360),
+        "A4-A3": (1680, 1170),
+    }
     if paper is not None and (not isinstance(paper, str) or paper not in paper_limits):
-        raise ValueError("frame.paper must be A4, A3 or A4-A3")
+        raise ValueError("frame.paper must be A4, A3, A2, A1 or A4-A3")
     sheet_groups = frame_options.get("sheetGroups")
     if sheet_groups is not None and (
-        paper not in {"A3", "A4-A3"} or not frame_options.get("cleanSchematic", True)
+        paper not in {"A3", "A2", "A1", "A4-A3"} or not frame_options.get("cleanSchematic", True)
         or not isinstance(sheet_groups, list)
         or any(not isinstance(group, dict) or not isinstance(group.get("title"), str)
                or not group["title"].strip() or not isinstance(group.get("sheets"), list) for group in sheet_groups)
     ):
-        raise ValueError("frame.sheetGroups requires cleanSchematic and A3/A4-A3, with title/sheets per group")
+        raise ValueError("frame.sheetGroups requires cleanSchematic and A3/A2/A1/A4-A3, with title/sheets per group")
     if spec.get("use_client_lib") is True:
         use_client_lib = True
     elif spec.get("use_client_lib") is False:
         use_client_lib = False
     pack_a3 = bool(
-        paper in {"A3", "A4-A3", "A4"}
+        paper in {"A4", "A3", "A2", "A1", "A4-A3"}
         and (sheet_groups is not None or frame_options.get("autoPack") or carbon_mode)
     )
     if pack_a3:
@@ -952,7 +1004,13 @@ def build_schematic_from_spec(
     hydrated_parts: list[str] = []
     auto_standardized_parts: list[str] = []
 
+    default_passive_pkg = str(
+        spec.get("passive_package")
+        or ("0402" if int((spec.get("board") or {}).get("layers") or 4) >= 6 else "0603")
+    ).strip().upper()
     for pt in norm_parts:
+        if not pt.get("footprint") and pt.get("ref_prefix") in {"R", "C"} and len(pt.get("pins") or {}) == 2 and default_passive_pkg in {"0402", "0603", "0805"}:
+            pt["footprint"] = default_passive_pkg
         pt, was_auto_std = standardize_part_spec(pt)
         # Live passive auto-resolver: if a 2-pin passive omitted `lcsc` and wasn't in `standard_parts.json`
         # (e.g. E96 `45.3kΩ 0603`, `4.02kΩ 0603`, `220Ω 0603`, `1pF 0402`), look up a real non-C99 SMD part
@@ -966,7 +1024,7 @@ def build_schematic_from_spec(
             val_q = str(pt.get("value") or pt.get("mpn") or "").strip().replace("Ω", "").replace("ω", "")
             fp_s = str(pt.get("footprint") or "").strip().upper()
             pkg_m = re.search(r"(0402|0603|0805|1206|1210|SMA|SMB|SMC|SOD-123|SOD-323)", fp_s)
-            pkg_tok = pkg_m.group(1) if pkg_m else ("0603" if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
+            pkg_tok = pkg_m.group(1) if pkg_m else (default_passive_pkg if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
             if val_q:
                 q_live = f"{val_q} {pkg_tok}".strip()
                 lres = lcsc_search_parts(q_live, live=True, limit=12)
@@ -1071,13 +1129,14 @@ def build_schematic_from_spec(
     unit_groups = spec.get("schematic_units") or {}
     if unit_groups and not auto_split_enabled:
         raise ValueError("schematic_units requires offline multi-unit symbols")
+    auto_decompose = bool(spec.get("auto_decompose", True))
     working_blocks = (
         decompose_carbon_subblocks(
             design_parts,
             norm_blocks,
             required_direct_links=spec.get("schematic_direct_links") or [],
         )
-        if (carbon_mode and not spec.get("schematic_positions") and not unit_groups)
+        if (carbon_mode and auto_decompose and not spec.get("schematic_positions") and not unit_groups)
         else norm_blocks
     )
     if auto_split_enabled:
@@ -1279,7 +1338,7 @@ def build_schematic_from_spec(
         protected_refs: set[str] = {
             r for pl, _ in [*(carbon_blocks or {}).values(), *(buck_blocks or {}).values()] for r in pl
         }
-        gparts_by_sheet: dict[int, list[tuple[str, int, tuple[float, float, float, float]]]] = {}
+        gparts_by_sheet: dict[int, list[tuple[str, int, tuple[float, float, float, float], float, float]]] = {}
         for gp in geom_res["data"].get("parts") or []:
             ref = str(gp.get("ref") or "")
             if ref not in sch_place:
@@ -1298,43 +1357,71 @@ def build_schematic_from_spec(
                 xs.append(float(p["sheetAt"][0]))
                 ys.append(float(p["sheetAt"][1]))
             bb = (min(xs), min(ys), max(xs), max(ys))
-            gparts_by_sheet.setdefault(s_no, []).append((ref, len(gpins), bb))
+            # Reserve vertical staircase halo above/below 4-sided dense SYS_LIB ICs (e.g. 64/100/144p LQFP)
+            # so neighboring passives on the same sheet never land inside the staircase fanout zone!
+            n_top_v = sum(1 for p in gpins if abs(float(p["sheetAt"][1]) - bb[3]) <= 2.0 and (bb[0] + 5.0 < float(p["sheetAt"][0]) < bb[2] - 5.0))
+            n_bot_v = sum(1 for p in gpins if abs(float(p["sheetAt"][1]) - bb[1]) <= 2.0 and (bb[0] + 5.0 < float(p["sheetAt"][0]) < bb[2] - 5.0))
+            stair_top = (35.0 + (n_top_v // 2 + 2) * 10.0) if n_top_v >= 4 else 35.0
+            stair_bot = (35.0 + (n_bot_v // 2 + 2) * 10.0) if n_bot_v >= 4 else 35.0
+            gparts_by_sheet.setdefault(s_no, []).append((ref, len(gpins), bb, stair_top, stair_bot))
         for _s_no, items in gparts_by_sheet.items():
-            anchors = [(r, pc, bb) for r, pc, bb in items if pc >= 8]
-            if not anchors:
-                continue
-            pushed_bot_xs: list[float] = []
-            pushed_top_xs: list[float] = []
-            for oref, opc, obb in items:
-                if oref in protected_refs:
-                    continue
-                hit_anchors = [
-                    abb for aref, apc, abb in anchors
-                    if aref != oref and opc < apc
-                    and min(obb[2], abb[2] + 35.0) > max(obb[0], abb[0] - 35.0)
-                    and min(obb[3], abb[3] + 35.0) > max(obb[1], abb[1] - 35.0)
-                ]
-                if not hit_anchors:
-                    continue
-                ocy = 0.5 * (obb[1] + obb[3])
-                acy = 0.5 * (min(abb[1] for abb in hit_anchors) + max(abb[3] for abb in hit_anchors))
-                oh = max(40.0, obb[3] - obb[1])
-                new_x = float(sch_place[oref][0])
-                if ocy >= acy:
-                    highest_y = max(abb[3] for abb in hit_anchors)
-                    new_y = math.ceil((highest_y + oh / 2.0 + 75.0) / 10.0) * 10.0
-                    while any(abs(new_x - px) < 75.0 for px in pushed_top_xs):
-                        new_x += 80.0
-                    pushed_top_xs.append(new_x)
-                else:
-                    lowest_y = min(abb[1] for abb in hit_anchors)
-                    new_y = math.floor((lowest_y - oh / 2.0 - 75.0) / 10.0) * 10.0
-                    while any(abs(new_x - px) < 75.0 for px in pushed_bot_xs):
-                        new_x += 80.0
-                    pushed_bot_xs.append(new_x)
-                sch_place[oref][0] = new_x
-                sch_place[oref][1] = new_y
-                recalibrated += 1
+            anchors = [(r, pc, bb, st, sb) for r, pc, bb, st, sb in items if pc >= 8]
+            if anchors:
+                pushed_bot_xs: list[float] = []
+                pushed_top_xs: list[float] = []
+                for oref, opc, obb, _ost, _osb in items:
+                    if oref in protected_refs:
+                        continue
+                    hit_anchors = [
+                        (abb, ast, asb) for aref, apc, abb, ast, asb in anchors
+                        if aref != oref and opc < apc
+                        and min(obb[2], abb[2] + 55.0) > max(obb[0], abb[0] - 55.0)
+                        and min(obb[3], abb[3] + ast) > max(obb[1], abb[1] - asb)
+                    ]
+                    if not hit_anchors:
+                        continue
+                    ocy = 0.5 * (obb[1] + obb[3])
+                    acy = 0.5 * (min(abb[1] for abb, _, _ in hit_anchors) + max(abb[3] for abb, _, _ in hit_anchors))
+                    oh = max(40.0, obb[3] - obb[1])
+                    new_x = float(sch_place[oref][0])
+                    if ocy >= acy:
+                        highest_y = max(abb[3] + ast for abb, ast, _ in hit_anchors)
+                        new_y = math.ceil((highest_y + oh / 2.0 + 45.0) / 10.0) * 10.0
+                        while any(abs(new_x - px) < 75.0 for px in pushed_top_xs):
+                            new_x += 80.0
+                        pushed_top_xs.append(new_x)
+                    else:
+                        lowest_y = min(abb[1] - asb for abb, _, asb in hit_anchors)
+                        new_y = math.floor((lowest_y - oh / 2.0 - 45.0) / 10.0) * 10.0
+                        while any(abs(new_x - px) < 75.0 for px in pushed_bot_xs):
+                            new_x += 80.0
+                        pushed_bot_xs.append(new_x)
+                    sch_place[oref][0] = new_x
+                    sch_place[oref][1] = new_y
+                    recalibrated += 1
+
+            # Also prevent tight horizontal crowding between real SYS_LIB multi-pin symbols (>=3 pins, e.g. WS2812B-V5
+            # LED chains, SOT-23-5/6 chips, connectors) whose live symbol width exceeds offline estimates!
+            multi_items = [
+                (r, pc, bb)
+                for r, pc, bb, _st, _sb in items
+                if r not in protected_refs and pc >= 3
+            ]
+            if len(multi_items) >= 2:
+                multi_items.sort(key=lambda it: (round(0.5 * (it[2][1] + it[2][3]) / 50.0), it[2][0]))
+                placed_rows: list[tuple[float, float, float, float]] = []
+                for ref_m, _pc_m, bb_m in multi_items:
+                    dx_shift = 0.0
+                    for px1, py1, px2, py2 in placed_rows:
+                        if min(bb_m[3], py2) > max(bb_m[1], py1) - 20.0:
+                            gap_x = (bb_m[0] + dx_shift) - px2
+                            if gap_x < 60.0 and (bb_m[2] + dx_shift) > px1:
+                                need = math.ceil((60.0 - gap_x) / 10.0) * 10.0
+                                dx_shift += need
+                    if dx_shift > 0.0:
+                        sch_place[ref_m][0] = float(sch_place[ref_m][0]) + dx_shift
+                        recalibrated += 1
+                    placed_rows.append((bb_m[0] + dx_shift, bb_m[1], bb_m[2] + dx_shift, bb_m[3]))
 
         if recalibrated > 0:
             draft_design["sch"]["place"] = sch_place
@@ -1364,6 +1451,10 @@ def build_schematic_from_spec(
         draft_design["board"]["width"] = board_w
         draft_design["board"]["height"] = board_h
 
+    tight_grid_mode = bool(
+        frame_options.get("tightGrid")
+        or str(frame_options.get("zoneStroke") or "").strip().upper() == "SOLID"
+    )
     wires, flags, ports, frames, wire_meta = route_datasheet_schematic_wires(
         geom_res["data"].get("parts") or [],
         sch_blocks,
@@ -1375,6 +1466,7 @@ def build_schematic_from_spec(
         carbon_blocks=carbon_blocks,
         link_all_islands=bool(draft_design["frame"]["cleanSchematic"]),
         compact_frames=pack_a3,
+        tight_frames=tight_grid_mode,
     )
 
     draft_design["sch"] = {
@@ -1386,9 +1478,14 @@ def build_schematic_from_spec(
     }
     if paper:
         if pack_a3:
+            tight_grid = bool(
+                frame_options.get("tightGrid")
+                or str(frame_options.get("zoneStroke") or "").strip().upper() == "SOLID"
+            )
             built_sheet_names = pack_printed_sheets(
                 draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
                 paper_mode=paper,
+                tight_grid=tight_grid,
             )
             draft_design["sheets"] = len(built_sheet_names)
             draft_design["sheetNames"] = built_sheet_names
@@ -1433,6 +1530,8 @@ def build_schematic_from_spec(
         # Authentic SYS_LIB devices already carry exact LCSC BOM metadata; stamping
         # synthetic Value overrides onto SYS_LIB DEVICE docs triggers ATTRMATCHCODE.
         _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
+    elif any(m.get("dnp") for m in meta_by_refdes.values()):
+        _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
     panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=(zone_style == "dashed"))
     labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] else 0
@@ -1553,8 +1652,16 @@ def build_schematic_from_spec(
         structural_ok and electrical_ok and pinmux_ok and
         (design_quality is None or design_quality["ok"] and eprj3_erc["ok"] and eprj3_lint["ok"])
     )
+    schematic_delivery_ready = bool(
+        all_passed
+        and erc_errors == 0
+        and erc_warnings == 0
+        and bool(sch_canvas_audit.get("delivery_ready"))
+    )
     return {
         "ok": all_passed,
+        "schematic_delivery_ready": schematic_delivery_ready,
+        "schematic_delivery_blockers": list(sch_canvas_audit.get("delivery_blockers") or []),
         "design_quality": design_quality,
         "structural_ok": structural_ok,
         "electrical_ok": electrical_ok,

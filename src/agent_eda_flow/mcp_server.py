@@ -167,14 +167,16 @@ TOOLS: list[dict[str, Any]] = [
                 "auto_plan": {"type": "boolean", "description": "Auto-synthesize a Carbon-grade datasheet-v1 board-plan.auto.json when no board_plan_path is provided (recommended true on fresh boards)"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean", "description": "Auto-size board outline from total component footprint area (recommended true on fresh boards)"},
-                "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm)"},
+                "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm, 157.5 = 4.0mm)"},
+                "compact": {"type": "boolean", "description": "Enable high-density compact passive packing and minimal board footprint"},
+                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2)"},
             },
             "required": ["project_path"],
         },
     },
     {
         "name": "eda_pcb_route",
-        "description": "Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning), headless Freerouting, or hybrid (EasyEDA native client autorouter is FORBIDDEN).",
+        "description": "Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning), headless Freerouting, or hybrid (protects solid GND/PWR planes while routing inner signal layers on 6L+; EasyEDA native client autorouter is FORBIDDEN).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -186,6 +188,8 @@ TOOLS: list[dict[str, Any]] = [
                 "grid_mil": {"type": "number"},
                 "with_fanout_and_pour": {"type": "boolean"},
                 "rescue_seconds": {"type": "number", "description": "Optional fine-grid rescue time budget"},
+                "max_passes": {"type": "integer", "description": "Optional explicit routing pass budget (honored without artificial caps)"},
+                "timeout_s": {"type": "integer", "description": "Optional explicit router timeout in seconds"},
             },
             "required": ["project_path"],
         },
@@ -203,7 +207,10 @@ TOOLS: list[dict[str, Any]] = [
                 "grid_mil": {"type": "number"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
-                "board_plan_path": {"type": "string", "description": "Path to an agent-eda-flow/board-plan/v1 JSON file"},
+                "compact": {"type": "boolean", "description": "Enable tight high-density passive packing and minimal board footprint"},
+                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)"},
+                "corner_radius_mil": {"type": "number", "description": "Optional rounded board corner fillet radius in mil (e.g. 118=3mm, 157.5=4mm, 196.85=5mm)"},
+                "board_plan_path": {"type": "string", "description": "Path to an agent-eda-flow/board-plan/v1 JSON file (supports side=top/bottom, corner_radius_mm, board_outline_mm polygon)"},
                 "native_verify": {"type": "boolean", "description": "Run the installed EasyEDA client headless on a copy and export Gerber after native DRC"},
                 "svg_out": {"type": "string"},
                 "ibom_out": {"type": "string"},
@@ -219,7 +226,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_pour_and_fanout",
-        "description": "Synthesize post-route >=8mil-dam Dog-Bone vias, EP 2x2 thermal vias, Faraday stitch ring, and 4-layer positive POUR zones.",
+        "description": "Synthesize post-route Dog-Bone vias (24/12 mil on 2-4L, 14/8 mil free vias on 6L+), EP thermal vias, Faraday stitch ring, and multi-layer positive POUR zones (follows rounded/custom polygon outlines).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -231,20 +238,21 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_silk_align",
-        "description": "Dual-mode aesthetic Designator silkscreen solver ('on-body-tight': dead-center on IC/relay/connector body + R133/R134 2-mil courtyard bracket hug; 'smt-outside': external courtyard).",
+        "description": "Dual-mode aesthetic Designator silkscreen solver with high-density policies ('all', 'dense-clean' for 0-collision 3D cleanliness, 'ic-only').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "style": {"type": "string", "enum": ["on-body-tight", "smt-outside"]},
+                "policy": {"type": "string", "enum": ["all", "dense-clean", "ic-only"], "description": "High-density silkscreen policy (default 'all'; use 'dense-clean' on dense 0402 boards for 0 silk collisions)"},
             },
             "required": ["project_path"],
         },
     },
     {
         "name": "eda_dsn_export",
-        "description": "Export .eprj3 / .epro2 PCB to Specctra .dsn with 4-layer outer-only signal lock and JLCPCB-free 24.2/12.1 mil vias.",
+        "description": "Export .eprj3 / .epro2 PCB to Specctra .dsn supporting 2L/4L/6L/8L+ stackups, rounded/custom outlines, and JLCPCB-free vias.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -676,11 +684,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_sch_build",
-        "description": "Build a schema-valid multi-sheet Bento .eprj3 schematic + right-side #D60000 PCB layout panels from an Agent-authored structured circuit spec (preserving 100% real physical pin numbers, auto-hydrating out-of-catalog LCSC C-codes via live SYS_LIB when available, and running immediate canvas/PinMux/physics verification).",
+        "description": "Build a schema-valid multi-sheet .eprj3 schematic + right-side #D60000 PCB panels from an Agent-authored spec. Recommended: preset='carbon-a4' (compact A4-first 1170x825, crisp thin solid shared borders, 11+ Left->Right datasheet topologies, zero vertical poles/floating sticks). Supports per-block keep_intact/layout ([x,y,rot]), auto_decompose=false, A4/A3/A2/A1/A4-A3 paper, 0402/0603 JLCPCB Basic auto-binding, 100% live SYS_LIB symbols & immediate canvas/PinMux/physics verification.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "spec": {"type": "object", "description": "Agent-authored structured circuit spec (board_name, board, sheets, block_instances, parts)"},
+                "spec": {"type": "object", "description": "Agent-authored structured circuit spec (board_name, preset='carbon-a4', passive_package='0402'|'0603', auto_decompose, board, sheets, blocks[title,sheet,parts,keep_intact,layout], block_instances, parts)"},
                 "spec_path": {"type": "string", "description": "Alternative path to spec JSON file"},
                 "out_dir": {"type": "string"},
                 "use_client_lib": {"type": ["boolean", "string"], "description": "Place authentic EasyEDA Pro SYS_LIB symbols, official PCB footprints & 3D models via desktop client ('auto' default: uses live SYS_LIB automatically when EasyEDA Pro client is running; pass false for offline CI builds)"},
@@ -778,13 +786,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_sch_audit",
-        "description": "6-gate schematic canvas visual & structural auditor on .eprj3 / .epro2 (>>- OPC vs NetPort, CJK/ASCII text collision, wire-through-label, LEFT_TOP alignment drift, Bento frame zero-overflow, right-side off-sheet #D60000 layout panel).",
+        "description": "9-gate schematic canvas visual & structural auditor on .eprj3 / .epro2 (>>- OPC vs NetPort, text collision, wire-through-label, LEFT_TOP drift, Bento overflow, symbol/port/flag collisions, delivery_ready gate, off-sheet #D60000 panel).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "strict_opc": {"type": "boolean"},
                 "require_offsheet_panel": {"type": "boolean"},
+                "strict_visual": {"type": "boolean"},
             },
             "required": ["project_path"],
         },
@@ -891,6 +900,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             board_plan=bp,
             auto_plan=bool(args.get("auto_plan", False)),
             corner_radius_mil=float(args.get("corner_radius_mil", 0.0)),
+            compact=bool(args.get("compact", False)),
+            dual_side=bool(args.get("dual_side", False)),
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -904,6 +915,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             rescue_seconds=args.get("rescue_seconds"),
             stackup_code=str(args.get("stackup_code", "JLC04161H-7628")),
             board_plan=bp,
+            max_passes=int(args["max_passes"]) if args.get("max_passes") is not None else None,
+            timeout_s=int(args["timeout_s"]) if args.get("timeout_s") is not None else None,
         )
     if name == "eda_auto_layout":
         if args.get("local_repair_patch"):
@@ -948,6 +961,9 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             board_plan_path=Path(args["board_plan_path"]) if args.get("board_plan_path") else None,
             native_verify=bool(args.get("native_verify", False)),
             with_ground_stitch=bool(args.get("with_ground_stitch", False)),
+            compact=bool(args.get("compact", False)),
+            dual_side=bool(args.get("dual_side", False)),
+            corner_radius_mil=float(args.get("corner_radius_mil", 0.0) or 0.0),
         )
     if name == "eda_pcb_pour_and_fanout":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -958,6 +974,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(args["project_path"]),
             out_path=op,
             style=str(args.get("style", "on-body-tight")),
+            policy=str(args.get("policy", "all")),
         )
     if name == "eda_dsn_export":
         docs = load_project_docs(Path(args["project_path"]))
@@ -1315,6 +1332,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             Path(args["project_path"]),
             strict_opc=bool(args.get("strict_opc", False)),
             require_offsheet_panel=bool(args.get("require_offsheet_panel", False)),
+            strict_visual=bool(args.get("strict_visual", False)),
         )
     if name == "eda_sch_panel":
         op = Path(args["out_path"]) if args.get("out_path") else None

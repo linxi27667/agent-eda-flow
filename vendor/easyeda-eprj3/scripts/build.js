@@ -725,8 +725,9 @@ function main() {
       x2 = Math.max(x2, t.x); y2 = Math.max(y2, t.y);
     }
     const paper = design.frame?.paper;
-    const needW = Math.ceil(Math.max(0, x2) + (paper ? 35 : 60));
-    const needH = Math.ceil(Math.max(0, y2) + (paper ? 35 : 60 + (design.frame?.titleBlock === true ? 100 : 0)));
+    const edgePad = (paper && design.frame?.tightGrid) ? 20 : (paper ? 35 : 60);
+    const needW = Math.ceil(Math.max(0, x2) + edgePad);
+    const needH = Math.ceil(Math.max(0, y2) + (paper ? edgePad : 60 + (design.frame?.titleBlock === true ? 100 : 0)));
     const stds = [['A4', 1170, 825], ['A3', 1680, 1170], ['A2', 2360, 1656], ['A1', 3350, 2360], ['A0', 4740, 3350]];
     const a4 = stds[0];
     let fit;
@@ -806,15 +807,20 @@ function main() {
     if (b.skipFrame) continue;
     const em = emitters.get(b.sheet);
     const bw = Math.abs(b.rect.x2 - b.rect.x1);
-    // Carbon Bento style: crisp #000000 dashed partition box (SHORT_DASH by default, or SOLID via frame.zoneStroke) + #AA00AA bold header
+    // Carbon / Gaochang Bento style: crisp thin #333333 SOLID shared-border grid (or #000000 SHORT_DASH) + #AA00AA header
+    const solidZone = zoneStroke === 'SOLID';
     em.addLines([E.schRectLine({
       x1: b.rect.x1, y1: b.rect.y1, x2: b.rect.x2, y2: b.rect.y2,
-      ...(carbonZones ? { strokeColor: '#000000', strokeStyle: zoneStroke, strokeWidth: 1.2 } : {}),
+      ...(carbonZones ? {
+        strokeColor: solidZone ? '#333333' : '#000000',
+        strokeStyle: zoneStroke,
+        strokeWidth: solidZone ? 0.9 : 1.2
+      } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     em.addLines([E.schTextLine({
       x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? 8 : 20),
-      value: b.title, fontSize: carbonZones ? (bw < 280 ? 12 : 15) : 14,
+      value: b.title, fontSize: carbonZones ? (bw < 280 ? 11 : (solidZone ? 13 : 15)) : 14,
       ...(carbonZones ? { color: '#AA00AA', fontWeight: true, align: 'LEFT_TOP' } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);

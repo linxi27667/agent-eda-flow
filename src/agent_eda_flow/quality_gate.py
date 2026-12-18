@@ -548,7 +548,15 @@ def audit_design_quality(spec: dict[str, Any], project: Path | None = None) -> d
             if not silks:
                 missing_footprints.add(fp.uuid)
                 emit("FOOTPRINT_SILK_MISSING", ref, "Footprint has no printable silk geometry")
-            if not designator.get("valueVisible") or designator.get("layerId") != (4 if component.get("layerId") == 2 else 3):
+            expected_silk_layer = 4 if component.get("layerId") == 2 else 3
+            is_tiny_dense_passive = (
+                physical_part is not None
+                and len(physical_part.pads) == 2
+                and ref[:1].upper() in {"R", "C"}
+                and max(physical_part.bbox[2] - physical_part.bbox[0], physical_part.bbox[3] - physical_part.bbox[1]) <= 95.0
+                and not any(p.layer_id == 12 or p.hole_d > 0.1 for p in physical_part.pads)
+            )
+            if designator.get("layerId") != expected_silk_layer or (not designator.get("valueVisible") and not is_tiny_dense_passive):
                 emit("DESIGNATOR_NOT_VISIBLE", ref, "PCB designator must be printable on the assembly side")
             actual_pads = {str(body.get("num")).upper() for _, kind, body in fp.records.values() if kind == "PAD"}
             marker = evidence.get(ref, {}).get("footprint_marker")

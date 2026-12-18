@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .eprj3_parser import ParsedPcb, PcbPad
+from .eprj3_parser import ParsedPcb, PcbPad, is_valid_board_outline, point_in_polygon
 from .si_pi_engine import JLCPCB_STACKUPS
 
 
@@ -38,6 +38,7 @@ class Anchor:
     x: float
     y: float
     angle: float
+    layer_id: int = 1
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,9 @@ class BoardPlan:
     proximity: tuple[Proximity, ...]
     nets: tuple[NetRule, ...]
     channel_arrays: tuple[tuple[str, int], ...] = ()
+    corner_radius_mil: float = 0.0
+    board_outline_mil: tuple[tuple[float, float], ...] = ()
+    silk_policy: str = "all"
 
     def validate_board(self, pcb: ParsedPcb) -> None:
         copper = set(pcb.layers) & {1, 2, *range(15, 47)}
@@ -75,10 +79,14 @@ class BoardPlan:
                 f"Stackup {self.stackup} expects copper layers {sorted(expected)}; found {sorted(copper)}"
             )
         x1, y1, x2, y2 = pcb.board_bbox
-        outline = {(x1, y1), (x2, y1), (x2, y2), (x1, y2)}
-        if set(pcb.board_outline) != outline or pcb.cutouts or min(x2 - x1, y2 - y1) < 100:
+        if (
+            getattr(pcb, "board_outline_unsupported", ())
+            or not is_valid_board_outline(pcb.board_outline)
+            or pcb.cutouts
+            or min(x2 - x1, y2 - y1) < 100
+        ):
             raise ValueError(
-                "Board-plan layout requires an existing rectangular outline without cutouts, at least 100 mil per side"
+                "Board-plan layout requires a valid closed board outline (rectangular or rounded/arc polygon) without cutouts, at least 100 mil per side"
             )
         if pcb.tracks or pcb.vias or pcb.pours or pcb.regions:
             raise ValueError(
@@ -88,8 +96,8 @@ class BoardPlan:
             raise ValueError(
                 "Board-plan layout requires placed or imported components with readable pad geometry"
             )
-        if any(comp.layer_id != 1 for comp in pcb.components.values()):
-            raise ValueError("Board-plan offline verification supports top-side assembly only")
+        if any(comp.layer_id not in {1, 2} for comp in pcb.components.values()):
+            raise ValueError("Board-plan offline verification supports top (1) and bottom (2) assembly layers only")
         pads_by_net: dict[str, list[PcbPad]] = {}
         for component in pcb.components.values():
             for pad in component.pads:
@@ -101,10 +109,17 @@ class BoardPlan:
                     f"nets: {rule.name!r} needs at least two pads compatible with layers {list(rule.layers)}"
                 )
         for anchor in self.anchors:
-            if anchor.ref not in pcb.components or not (x1 < anchor.x < x2 and y1 < anchor.y < y2):
+            in_board = (
+                point_in_polygon(anchor.x, anchor.y, pcb.board_outline, eps=-0.5)
+                if len(pcb.board_outline) >= 3
+                else (x1 < anchor.x < x2 and y1 < anchor.y < y2)
+            )
+            if anchor.ref not in pcb.components or not in_board:
                 raise ValueError(
                     f"anchors: {anchor.ref!r} must be a PCB component with coordinates inside the board"
                 )
+            if anchor.layer_id not in {1, 2}:
+                raise ValueError(f"anchors: {anchor.ref!r} layer_id must be 1 (top) or 2 (bottom)")
         for rule in self.proximity:
             moving_ref, reference_ref = split_pad(rule.moving)[0], split_pad(rule.reference)[0]
             moving = find_pad(pcb, rule.moving)
@@ -113,12 +128,9 @@ class BoardPlan:
                 raise ValueError(
                     f"proximity: {rule.moving} and {rule.reference} must be distinct components on the same connected net"
                 )
-            if moving.layer_id != reference.layer_id and 12 not in {
-                moving.layer_id,
-                reference.layer_id,
-            }:
+            if moving.layer_id not in {1, 2, 12} or reference.layer_id not in {1, 2, 12}:
                 raise ValueError(
-                    f"proximity: {rule.moving} and {rule.reference} must use a shared copper layer"
+                    f"proximity: {rule.moving} and {rule.reference} must lie on outer or through-hole copper layers"
                 )
 
 
@@ -164,20 +176,65 @@ def _source(value: Any) -> Source:
     )
 
 
+def _parse_side_layer(item: dict[str, Any], name: str) -> int:
+    raw_lid = item.get("layer_id")
+    raw_side = item.get("side")
+    if raw_lid is not None:
+        if type(raw_lid) is not int or raw_lid not in {1, 2}:
+            raise ValueError(f"{name}.layer_id must be 1 (top) or 2 (bottom)")
+        return raw_lid
+    if raw_side is not None:
+        s = _text(raw_side, f"{name}.side").lower()
+        if s in {"top", "front", "f", "t", "l1", "1"}:
+            return 1
+        if s in {"bottom", "bot", "back", "b", "l2", "2"}:
+            return 2
+        raise ValueError(f"{name}.side must be 'top' or 'bottom'")
+    return 1
+
+
 def load_board_plan(path: Path) -> BoardPlan:
     data = _fields(
         json.loads(path.read_text(encoding="utf-8-sig")),
         {"schema", "stackup", "fabrication"},
         "board plan",
-        optional={"anchors", "proximity", "nets", "channel_arrays"},
+        optional={
+            "anchors", "proximity", "nets", "channel_arrays",
+            "passive_banks", "arrays", "silk_policy",
+            "corner_radius_mil", "corner_radius_mm",
+            "board_outline_mil", "board_outline_mm",
+        },
     )
     if data["schema"] != "agent-eda-flow/board-plan/v1":
         raise ValueError("Unsupported board plan schema; expected agent-eda-flow/board-plan/v1")
     stackup = _text(data["stackup"], "stackup")
-    if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers not in {2, 4, 6}:
-        raise ValueError(f"Unsupported 2/4/6-layer stackup: {stackup}")
+    if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers < 2:
+        raise ValueError(f"Unsupported stackup: {stackup}")
     stackup_layers = JLCPCB_STACKUPS[stackup].layers
     allowed_net_layers = {1, 2} if stackup_layers <= 4 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
+    corner_radius_mil = 0.0
+    if "corner_radius_mil" in data and data["corner_radius_mil"] is not None:
+        corner_radius_mil = _number(data["corner_radius_mil"], "corner_radius_mil", positive=False)
+    elif "corner_radius_mm" in data and data["corner_radius_mm"] is not None:
+        corner_radius_mil = round(_number(data["corner_radius_mm"], "corner_radius_mm", positive=False) / 0.0254, 3)
+
+    board_outline_mil: list[tuple[float, float]] = []
+    raw_outline = data.get("board_outline_mil")
+    outline_scale = 1.0
+    if raw_outline is None and data.get("board_outline_mm") is not None:
+        raw_outline = data.get("board_outline_mm")
+        outline_scale = 1.0 / 0.0254
+    if raw_outline is not None:
+        if not isinstance(raw_outline, list) or len(raw_outline) < 3:
+            raise ValueError("board_outline_mil / board_outline_mm must be a list of >= 3 [x, y] vertices")
+        for idx_pt, pt in enumerate(raw_outline):
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise ValueError(f"board_outline vertex {idx_pt} must be [x, y]")
+            vx = round(float(pt[0]) * outline_scale, 3)
+            vy = round(float(pt[1]) * outline_scale, 3)
+            if not (math.isfinite(vx) and math.isfinite(vy)):
+                raise ValueError(f"board_outline vertex {idx_pt} contains non-finite coordinates")
+            board_outline_mil.append((vx, vy))
 
     fab_limits = (
         "min_track_mil",
@@ -193,18 +250,72 @@ def load_board_plan(path: Path) -> BoardPlan:
     )
     anchors = []
     for value in _items(data.get("anchors", []), "anchors"):
-        item = _fields(value, {"ref", "x", "y", "angle"}, "anchor")
-        angle = _number(item["angle"], "anchor.angle", positive=False)
-        if angle not in {0, 90, 180, 270}:
-            raise ValueError("anchor.angle must be 0, 90, 180 or 270 degrees")
+        item = _fields(value, {"ref", "x", "y", "angle"}, "anchor", optional={"side", "layer_id"})
+        angle = round(_number(item["angle"], "anchor.angle", positive=False) % 360.0, 2)
         anchors.append(
             Anchor(
                 _text(item["ref"], "anchor.ref"),
                 _number(item["x"], "anchor.x", positive=False),
                 _number(item["y"], "anchor.y", positive=False),
                 angle,
+                _parse_side_layer(item, "anchor"),
             )
         )
+
+    # Declarative 1D/2D aligned banks (`passive_banks` / `arrays`) expand into locked Anchors (`v3.16`)
+    for bank_key in ("passive_banks", "arrays"):
+        for idx_b, value in enumerate(_items(data.get(bank_key, []), bank_key)):
+            bank = _fields(
+                value,
+                {"refs"},
+                f"{bank_key}[{idx_b}]",
+                optional={
+                    "name", "origin", "origin_mm", "pitch", "pitch_mm",
+                    "cols", "angle", "side", "layer_id",
+                },
+            )
+            bname = str(bank.get("name") or f"{bank_key}[{idx_b}]")
+            raw_org = bank.get("origin")
+            scale = 1.0
+            if raw_org is None and bank.get("origin_mm") is not None:
+                raw_org = bank["origin_mm"]
+                scale = 1.0 / 0.0254
+            if not isinstance(raw_org, list) or len(raw_org) != 2:
+                raise ValueError(f"{bname}: requires origin [x, y] or origin_mm [x_mm, y_mm]")
+            ox_b = _number(raw_org[0], f"{bname}.origin[0]", positive=False) * scale
+            oy_b = _number(raw_org[1], f"{bname}.origin[1]", positive=False) * scale
+            raw_pitch = bank.get("pitch")
+            p_scale = 1.0
+            if raw_pitch is None and bank.get("pitch_mm") is not None:
+                raw_pitch = bank["pitch_mm"]
+                p_scale = 1.0 / 0.0254
+            if raw_pitch is None:
+                px_b, py_b = (70.0, 105.0)
+            else:
+                if not isinstance(raw_pitch, list) or len(raw_pitch) != 2:
+                    raise ValueError(f"{bname}: pitch / pitch_mm must be [dx, dy]")
+                px_b = _number(raw_pitch[0], f"{bname}.pitch[0]", positive=False) * p_scale
+                py_b = _number(raw_pitch[1], f"{bname}.pitch[1]", positive=False) * p_scale
+            refs_b = [_text(r, f"{bname}.refs") for r in _items(bank["refs"], f"{bname}.refs")]
+            if not refs_b:
+                raise ValueError(f"{bname}: refs must be non-empty")
+            cols_b = int(bank.get("cols") or len(refs_b))
+            if cols_b < 1:
+                raise ValueError(f"{bname}: cols must be >= 1")
+            ang_b = round(_number(bank.get("angle", 0.0), f"{bname}.angle", positive=False) % 360.0, 2)
+            lid_b = _parse_side_layer(bank, bname)
+            for k_r, ref_k in enumerate(refs_b):
+                c_idx = k_r % cols_b
+                r_idx = k_r // cols_b
+                anchors.append(
+                    Anchor(
+                        ref_k,
+                        round(ox_b + c_idx * px_b, 2),
+                        round(oy_b + r_idx * py_b, 2),
+                        ang_b,
+                        lid_b,
+                    )
+                )
 
     arrays = []
     for value in _items(data.get("channel_arrays", []), "channel_arrays"):
@@ -216,14 +327,13 @@ def load_board_plan(path: Path) -> BoardPlan:
             raise ValueError(f"{name}: repeated channels require a nonzero pitch")
         template = []
         for row in _items(array["template"], f"{name}.template"):
-            slot = _fields(row, {"dx", "dy", "angle"}, "channel role")
+            slot = _fields(row, {"dx", "dy", "angle"}, "channel role", optional={"side", "layer_id"})
             local_x, local_y, angle = (
                 _number(slot[key], f"{name}.template.{key}", positive=False)
                 for key in ("dx", "dy", "angle")
             )
-            if angle not in {0, 90, 180, 270}:
-                raise ValueError(f"{name}: channel role angle must be 0, 90, 180 or 270")
-            template.append((local_x, local_y, angle))
+            angle = round(angle % 360.0, 2)
+            template.append((local_x, local_y, angle, _parse_side_layer(slot, f"{name}.template")))
         channels = _items(array["channels"], f"{name}.channels")
         if not template or len(channels) < 2:
             raise ValueError(f"{name}: at least two channels and one role are required")
@@ -231,9 +341,9 @@ def load_board_plan(path: Path) -> BoardPlan:
             refs = _items(refs, f"{name}.channels[{index}]")
             if len(refs) != len(template):
                 raise ValueError(f"{name}: channel {index} must bind every template role")
-            for ref, (local_x, local_y, angle) in zip(refs, template, strict=True):
+            for ref, (local_x, local_y, angle, lid_slot) in zip(refs, template, strict=True):
                 anchors.append(Anchor(_text(ref, f"{name}.ref"), ox + index * dx + local_x,
-                                      oy + index * dy + local_y, angle))
+                                      oy + index * dy + local_y, angle, lid_slot))
         arrays.append((name, len(channels)))
 
     proximity = []
@@ -283,7 +393,20 @@ def load_board_plan(path: Path) -> BoardPlan:
             raise ValueError(f"{name} contains duplicate entries")
     if len({name for name, _ in arrays}) != len(arrays):
         raise ValueError("channel_arrays contains duplicate names")
-    return BoardPlan(stackup, fabrication, tuple(anchors), tuple(proximity), tuple(nets), tuple(arrays))
+    silk_policy = str(data.get("silk_policy") or "all").strip().lower()
+    if silk_policy not in {"all", "dense-clean", "ic-only"}:
+        raise ValueError("silk_policy must be 'all', 'dense-clean', or 'ic-only'")
+    return BoardPlan(
+        stackup,
+        fabrication,
+        tuple(anchors),
+        tuple(proximity),
+        tuple(nets),
+        tuple(arrays),
+        corner_radius_mil,
+        tuple(board_outline_mil),
+        silk_policy,
+    )
 
 
 def split_pad(ref: str) -> tuple[str, str]:

@@ -52,6 +52,9 @@ def run_autonomous_layout(
     board_plan_path: Path | None = None,
     native_verify: bool = False,
     with_ground_stitch: bool = False,
+    compact: bool = False,
+    dual_side: bool = False,
+    corner_radius_mil: float = 0.0,
 ) -> dict[str, Any]:
     """Compile an unplaced/unrouted `.eprj3` folder, `.epcb2`, or `.epro2` into a fully placed, routed, poured & DRC-verified board."""
     from .quality_gate import audit_project_quality
@@ -87,6 +90,9 @@ def run_autonomous_layout(
             engine=engine,
             freerouting_jar=freerouting_jar,
             with_ground_stitch=with_ground_stitch,
+            compact=compact,
+            dual_side=dual_side,
+            corner_radius_mil=corner_radius_mil,
         )
     if native_verify:
         raise ValueError("Native verification requires a board plan")
@@ -108,6 +114,9 @@ def run_autonomous_layout(
                 out_path=None,
                 seed=seed,
                 auto_resize_board=auto_resize_board,
+                compact=compact,
+                dual_side=dual_side,
+                corner_radius_mil=corner_radius_mil,
             )
             result = _route_and_verify(
                 work_target,
@@ -143,6 +152,9 @@ def run_autonomous_layout(
                         out_path=None,
                         seed=cand_seed,
                         auto_resize_board=auto_resize_board,
+                        compact=compact,
+                        dual_side=dual_side,
+                        corner_radius_mil=corner_radius_mil,
                     )
                     cand_res = _route_and_verify(
                         attempt_dir,
@@ -245,7 +257,7 @@ def _verify_native_candidate(
     result["outline_and_pad_nets_preserved"] = intact
     if not intact or not constraints["passed"] or not final_audit["passed"]:
         return result, None
-    copper_files = {1: ".gtl", 2: ".gbl", 15: ".g1", 16: ".g2"}
+    copper_files = {1: ".gtl", 2: ".gbl", **{14 + k: f".g{k}" for k in range(1, 15)}}
     copper = {item.layer_id for item in (*pcb.tracks, *pcb.pours)}
     required_files = {".gts", *(copper_files[layer] for layer in copper)}
     if constraints["drilled_copper_count"]:
@@ -272,6 +284,9 @@ def _run_board_plan(
     engine: str = "builtin",
     freerouting_jar: Path | None = None,
     with_ground_stitch: bool = False,
+    compact: bool = False,
+    dual_side: bool = False,
+    corner_radius_mil: float = 0.0,
 ) -> dict[str, Any]:
     if not math.isfinite(grid_mil) or not 1 <= grid_mil <= 100:
         raise ValueError("Board-plan routing grid must be between 1 and 100 mil")
@@ -355,7 +370,14 @@ def _run_board_plan(
         for index, (candidate_seed, candidate_grid) in enumerate(dict.fromkeys(candidates)):
             work = scratch / f"attempt-{index + 1}"
             shutil.copytree(template, work)
-            placement = run_pcb_place_file(work, seed=candidate_seed, board_plan=plan)
+            placement = run_pcb_place_file(
+                work,
+                seed=candidate_seed,
+                board_plan=plan,
+                compact=compact,
+                dual_side=dual_side,
+                corner_radius_mil=corner_radius_mil,
+            )
             eff_engine = "freerouting" if engine == "freerouting" else "builtin"
             result = _route_and_verify(
                 work,

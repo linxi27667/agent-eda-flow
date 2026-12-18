@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 
 MM = 1_000_000
 Point = tuple[int, int]
-MAX_VERTICES = 400_000
+MAX_VERTICES = 2_000_000
 MAX_OBJECTS = 50_000
 
 

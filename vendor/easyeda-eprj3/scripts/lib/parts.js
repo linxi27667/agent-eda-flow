@@ -214,23 +214,94 @@ function parseFootprintEntry(entry) {
   };
 }
 
-/** [x,y,'L',x,y,...] → [{x,y}] */
+/** [x,y,'L',x,y,...] / ['R',x,y,w,h,rot?,cornerR?] / [..., 'ARC', deg, ex, ey] → [{x,y}] */
 function pathToPoints(p) {
   const out = [];
   if (!Array.isArray(p)) return out;
   if (typeof p[0] === 'string') {
     if (p[0] === 'CIRCLE') return [{ x: p[1], y: p[2] }];
-    // ["R", x, yTop, w, h]: the anchor is the min-x/max-y corner and the height
-    // extends toward -y, so the rect covers x..x+w and yTop-h..yTop.
-    if (p[0] === 'R') return [
-      { x: p[1], y: p[2] }, { x: p[1] + p[3], y: p[2] },
-      { x: p[1] + p[3], y: p[2] - p[4] }, { x: p[1], y: p[2] - p[4] }
-    ];
+    // ["R", x, yTop, w, h, rotDeg?, cornerRadius?]: the anchor is the min-x/max-y
+    // corner and the height extends toward -y, so the rect covers x..x+w and yTop-h..yTop.
+    if (p[0] === 'R') {
+      const rx = Number(p[1]); const ry = Number(p[2]);
+      const rw = Number(p[3]); const rh = Number(p[4]);
+      const rot = (p.length >= 6 && typeof p[5] === 'number' && Number.isFinite(p[5])) ? p[5] : 0;
+      const rawCr = (p.length >= 7 && typeof p[6] === 'number' && Number.isFinite(p[6])) ? p[6] : 0;
+      const cr = Math.max(0, Math.min(rawCr, 0.5 * Math.min(Math.abs(rw), Math.abs(rh))));
+      const local = [];
+      if (cr > 1e-6) {
+        const arcs = [
+          [cr, -rh + cr, Math.PI, 1.5 * Math.PI],
+          [rw - cr, -rh + cr, 1.5 * Math.PI, 2.0 * Math.PI],
+          [rw - cr, -cr, 0.0, 0.5 * Math.PI],
+          [cr, -cr, 0.5 * Math.PI, Math.PI]
+        ];
+        const steps = 4;
+        for (const [acx, acy, a0, a1] of arcs) {
+          for (let k = 0; k <= steps; k += 1) {
+            const ang = a0 + (a1 - a0) * (k / steps);
+            local.push([acx + cr * Math.cos(ang), acy + cr * Math.sin(ang)]);
+          }
+        }
+      } else {
+        local.push([0, 0], [rw, 0], [rw, -rh], [0, -rh]);
+      }
+      const rad = rot * Math.PI / 180;
+      const ca = Math.cos(rad); const sa = Math.sin(rad);
+      return local.map(([lx, ly]) => (
+        Math.abs(rot % 360) > 1e-9
+          ? { x: rx + lx * ca - ly * sa, y: ry + lx * sa + ly * ca }
+          : { x: rx + lx, y: ry + ly }
+      ));
+    }
   }
   for (let i = 0; i < p.length;) {
-    if (typeof p[i] === 'string') { i += 1; continue; }
-    out.push({ x: p[i], y: p[i + 1] });
-    i += 2;
+    const tok = p[i];
+    if (typeof tok === 'string') {
+      if (tok === 'ARC' && i + 3 < p.length && typeof p[i + 1] === 'number'
+        && typeof p[i + 2] === 'number' && typeof p[i + 3] === 'number') {
+        const deg = Number(p[i + 1]);
+        const ex = Number(p[i + 2]);
+        const ey = Number(p[i + 3]);
+        if (out.length && Math.abs(deg) >= 1 && Math.abs(deg) <= 359) {
+          const sx = out[out.length - 1].x;
+          const sy = out[out.length - 1].y;
+          const dx = ex - sx; const dy = ey - sy;
+          const chord = Math.hypot(dx, dy);
+          const tanH = Math.tan((deg * Math.PI / 180) / 2);
+          if (chord > 1e-6 && Math.abs(tanH) > 1e-6) {
+            const mx = 0.5 * (sx + ex); const my = 0.5 * (sy + ey);
+            const distC = (0.5 * chord) / tanH;
+            const nx = -dy / chord; const ny = dx / chord;
+            const acx = mx + nx * distC; const acy = my + ny * distC;
+            const radA = Math.hypot(sx - acx, sy - acy);
+            const a0 = Math.atan2(sy - acy, sx - acx);
+            const sweep = deg * Math.PI / 180;
+            const nSeg = Math.max(2, Math.min(12, Math.ceil(Math.abs(deg) / 22.5)));
+            for (let k = 1; k < nSeg; k += 1) {
+              const ak = a0 + sweep * (k / nSeg);
+              out.push({ x: acx + radA * Math.cos(ak), y: acy + radA * Math.sin(ak) });
+            }
+          }
+        }
+        out.push({ x: ex, y: ey });
+        i += 4;
+        continue;
+      }
+      if (tok === 'C' && i + 6 < p.length && typeof p[i + 5] === 'number' && typeof p[i + 6] === 'number') {
+        out.push({ x: Number(p[i + 5]), y: Number(p[i + 6]) });
+        i += 7;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (i + 1 < p.length && typeof tok === 'number' && typeof p[i + 1] === 'number') {
+      out.push({ x: tok, y: p[i + 1] });
+      i += 2;
+    } else {
+      i += 1;
+    }
   }
   return out;
 }
@@ -679,7 +750,15 @@ function buildMultiPartSymbolEntry(spec, ctx) {
 function buildInlineFootprintEntry(spec, ctx) {
   const uuid = E.uuid16();
   const pads = (spec.pads || []).map((p) => (Array.isArray(p)
-    ? { num: String(p[0]), x: Number(p[1]), y: Number(p[2]), w: Number(p[3]), h: Number(p[4]), hole: p[5] === undefined ? null : Number(p[5]) }
+    ? {
+      num: String(p[0]),
+      x: Number(p[1]),
+      y: Number(p[2]),
+      w: Number(p[3]),
+      h: Number(p[4]),
+      hole: p[5] === undefined || p[5] === null ? null : Number(p[5]),
+      padAngle: p[6] === undefined || p[6] === null ? 0 : Number(p[6])
+    }
     : p));
   const box = spec.outline
     ? G.rect(spec.outline[0], spec.outline[1], spec.outline[2], spec.outline[3])

@@ -188,6 +188,51 @@ JLCPCB_STACKUPS: dict[str, StackupPreset] = {
         outer_cu_oz=1.0,
         inner_cu_oz=0.5,
     ),
+    "JLC08161H-3313": StackupPreset(
+        code="JLC08161H-3313",
+        layers=8,
+        description="JLCPCB High-Speed SoC 8-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1, 1oz/0.5oz)",
+        prepreg_h_mil=3.91,
+        er=4.1,
+        outer_cu_oz=1.0,
+        inner_cu_oz=0.5,
+    ),
+    "JLC08161H-2116": StackupPreset(
+        code="JLC08161H-2116",
+        layers=8,
+        description="JLCPCB Balanced 8-Layer 1.6mm (2116 Prepreg 4.55 mil, Er=4.16, 1oz/0.5oz)",
+        prepreg_h_mil=4.55,
+        er=4.16,
+        outer_cu_oz=1.0,
+        inner_cu_oz=0.5,
+    ),
+    "JLC10161H-3313": StackupPreset(
+        code="JLC10161H-3313",
+        layers=10,
+        description="JLCPCB High-Density SoC/DDR 10-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1, 1oz/0.5oz)",
+        prepreg_h_mil=3.91,
+        er=4.1,
+        outer_cu_oz=1.0,
+        inner_cu_oz=0.5,
+    ),
+    "JLC12161H-3313": StackupPreset(
+        code="JLC12161H-3313",
+        layers=12,
+        description="JLCPCB Flagship SoC/LPDDR5/PCIe3 12-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1, 1oz/0.5oz)",
+        prepreg_h_mil=3.91,
+        er=4.1,
+        outer_cu_oz=1.0,
+        inner_cu_oz=0.5,
+    ),
+    "JLC12161H-1080": StackupPreset(
+        code="JLC12161H-1080",
+        layers=12,
+        description="JLCPCB Ultra-Fine-Line 12-Layer 1.6mm (1080 Prepreg 3.01 mil, Er=3.91, 1oz/0.5oz)",
+        prepreg_h_mil=3.01,
+        er=3.91,
+        outer_cu_oz=1.0,
+        inner_cu_oz=0.5,
+    ),
 }
 
 
@@ -335,11 +380,13 @@ def solve_width_for_target_impedance(
 
 
 def build_stackup_design_profile(stackup_code: str = "JLC04161H-7628") -> dict[str, Any]:
-    """Compute a complete ready-to-route impedance rule sheet (`50Ω RF`, `90Ω USB`, `100Ω ETH/CAN`, plus CPWG pour-gap sweep)."""
+    """Compute a complete ready-to-route impedance rule sheet (`50Ω RF`, `80Ω LPDDR5`, `85Ω PCIe`, `90Ω USB`, `100Ω ETH/HDMI/MIPI`, plus CPWG pour-gap sweep)."""
     st = get_stackup(stackup_code)
     rf_cpwg = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=12.0)
     rf_cpwg_10 = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=10.0)
     rf_ms = solve_width_for_target_impedance(st.code, mode="microstrip", target_ohm=50.0, gap_or_space_mil=0.0)
+    pcie_85 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=85.0, gap_or_space_mil=6.0)
+    lpddr_80 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=80.0, gap_or_space_mil=6.0)
     usb_90 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=90.0, gap_or_space_mil=7.0)
     eth_100 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=100.0, gap_or_space_mil=8.0)
 
@@ -368,6 +415,8 @@ def build_stackup_design_profile(stackup_code: str = "JLC04161H-7628") -> dict[s
         "rf_50ohm_cpwg_10mil_gap": rf_cpwg_10,
         "rf_50ohm_cpwg_gap_sweep": cpwg_gap_sweep,
         "rf_50ohm_microstrip": rf_ms,
+        "lpddr_80ohm_diff_6mil_space": lpddr_80,
+        "pcie_85ohm_diff_6mil_space": pcie_85,
         "usb_90ohm_diff_7mil_space": usb_90,
         "eth_can_100ohm_diff_8mil_space": eth_100,
     }
@@ -419,13 +468,15 @@ def classify_impedance_tiers(
 
     by_upper = {n.upper(): n for n in clean}
     used_diff: set[str] = set()
+    tier1_pcie85: list[dict[str, Any]] = []
+    tier1_lpddr80: list[dict[str, Any]] = []
     tier1_usb90: list[dict[str, Any]] = []
     tier1_diff100: list[dict[str, Any]] = []
     tier3_ind_diff: list[dict[str, Any]] = []
 
     diff_suffixes = (
-        ("_DP", "_DN"), ("_D+", "_D-"), ("D+", "D-"), ("DP", "DN"),
-        ("_P", "_N"), ("TXP", "TXN"), ("RXP", "RXN"),
+        ("_DP", "_DN"), ("_DP", "_DM"), ("_D+", "_D-"), ("D+", "D-"), ("DP", "DN"), ("DP", "DM"),
+        ("_P", "_N"), ("TXP", "TXN"), ("RXP", "RXN"), ("P", "N"),
         ("CANH", "CANL"), ("CAN_H", "CAN_L"), ("485_A", "485_B"), ("RS485_A", "RS485_B"),
     )
     for net in clean:
@@ -438,7 +489,7 @@ def classify_impedance_tiers(
             if not u.endswith(sp):
                 continue
             base = u[: len(u) - len(sp)]
-            if sp == "DP" and base and not re.search(r"(?:USB|OTG|4G|CH34|HUB|PORT|HOST|DEV|_)$", base):
+            if sp in ("DP", "P") and base and not re.search(r"(?:USB|OTG|4G|CH34|HUB|PORT|HOST|DEV|PCIE|HDMI|MIPI|CSI|DSI|EDP|DP\d*|MDI|ETH|DDR|LPDDR|CLK\d*|DQS\d*|WCK\d*|TX\d*|RX\d*|D\d+|DATA\d*|_)$", base):
                 continue
             mate_u = base + sn
             if mate_u not in by_upper or mate_u in used_diff:
@@ -448,7 +499,23 @@ def classify_impedance_tiers(
             mate = by_upper[mate_u]
             if re.search(r"(?:CAN|485|RS485)", u):
                 tier3_ind_diff.append({"pos": net, "neg": mate, "nominal_ohm": 120, "fab_coupon_needed": False})
-            elif re.search(r"(?:USB|OTG|CH34|HUB|D\+|DP$)", u) and not re.search(r"(?:MIPI|CSI|DSI|ETH|RMII|HDMI|LVDS|PCIE)", u):
+            elif re.search(r"(?:DDR|LPDDR)", u):
+                tier1_lpddr80.append({
+                    "pos": net,
+                    "neg": mate,
+                    "target_ohm": 80,
+                    "width_mil": profile["lpddr_80ohm_diff_6mil_space"]["solved_width_mil"],
+                    "space_mil": 6.0,
+                })
+            elif re.search(r"PCIE", u):
+                tier1_pcie85.append({
+                    "pos": net,
+                    "neg": mate,
+                    "target_ohm": 85,
+                    "width_mil": profile["pcie_85ohm_diff_6mil_space"]["solved_width_mil"],
+                    "space_mil": 6.0,
+                })
+            elif re.search(r"(?:USB|OTG|CH34|HUB|D\+|DP$)", u) and not re.search(r"(?:MIPI|CSI|DSI|ETH|RMII|HDMI|LVDS|PCIE|EDP|DP0|DP1)", u):
                 tier1_usb90.append({
                     "pos": net,
                     "neg": mate,
@@ -491,6 +558,8 @@ def classify_impedance_tiers(
         "rf_cpwg_gap_sweep": profile["rf_50ohm_cpwg_gap_sweep"],
         "tier1_controlled": {
             "rf_50ohm": tier1_rf50,
+            "lpddr_80ohm_pairs": tier1_lpddr80,
+            "pcie_85ohm_pairs": tier1_pcie85,
             "usb_90ohm_pairs": tier1_usb90,
             "diff_100ohm_pairs": tier1_diff100,
         },
@@ -502,7 +571,7 @@ def classify_impedance_tiers(
         },
         "summary": {
             "total_named_nets": len(clean),
-            "tier1_count": len(tier1_rf50) + len(tier1_usb90) + len(tier1_diff100),
+            "tier1_count": len(tier1_rf50) + len(tier1_lpddr80) + len(tier1_pcie85) + len(tier1_usb90) + len(tier1_diff100),
             "tier2_count": len(tier2_ref),
             "tier3_count": len(tier3_ind_diff),
             "tier4_kelvin_count": len(tier4_kelvin),
@@ -552,56 +621,90 @@ def calc_ipc2152_trace_current(
     }
 
 
+def _infer_rail_peak_current_a(net: str) -> float:
+    u = net.upper()
+    if re.search(r"VDD_CPU_BIG|VDD_GPU|VDD_NPU", u):
+        return 4.0
+    if re.search(r"VPP24V|VIN_24V|VDD_12V|VCC12V|VCC4V0_SYS|VCC5V0_SYS|VDD24V", u):
+        return 3.0
+    if re.search(r"VDD_LOG|VDD_DDR|VDD2H_DDR|VDD_CPU_LIT|VDD_VDENC|VCC3V8|VCC3V3_PCIE|VSYS|VBAT", u):
+        return 2.0
+    if re.search(r"VCC5V|VDD5V|VBUS|OTG.*VBUS|PA_PVDD", u):
+        return 1.5
+    if re.search(r"VCCA|AVDD|VDDA|DOVDD|PLL|ADC|CODEC|RTC|VRTC|LDO_1V8|VBACKUP", u):
+        return 0.25
+    return 0.8
+
+
 def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str, Any]:
-    """Audit routed power rails on `ParsedPcb` for IPC-2152 neck ampacity & cumulative IR drop."""
-    power_re = re.compile(r"^(VPP24V|VDD24V|VIN_24V|VCC5V|VDD5V|VCC3V8|VDD3V3|VCC3V3|VDDA_3V3)$", re.IGNORECASE)
-    nominal_currents = {
-        "VPP24V": 3.0,
-        "VDD24V": 2.5,
-        "VIN_24V": 3.0,
-        "VCC3V8": 2.0,
-        "VCC5V": 1.5,
-        "VDD5V": 1.5,
-        "VDD3V3": 0.8,
-        "VCC3V3": 0.8,
-        "VDDA_3V3": 0.15,
-    }
+    """Audit routed power rails on `ParsedPcb` (industrial, wearable PMIC & multi-domain SoC rails) for IPC-2152 neck ampacity, via count & IR drop."""
+    gnd_re = re.compile(r"^(?:GND|AGND|DGND|PGND|VSS|VSSA|AVSS|DVSS|.*_A?GND)$", re.IGNORECASE)
+    non_pwr_ctrl_re = re.compile(
+        r"(?:_EN\d*|_EN_H|_EN_N|_FB\d*|_LX\d*|(?:^|_)BUCK\d*_SW\d*|_PG\d*|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|_DRV|_GATE|_PWM|_STAT|_FAULT|_CLK|_DATA|_SDA|_SCL|_INT|_CS|_TX|_RX|_DN|_DP|_DM|_RST|_RESET|_LED|_KEY|_IRQ|_ADDR)$",
+        re.IGNORECASE,
+    )
+    power_re = re.compile(
+        r"(?:^(?:VPP|VDD|VCC|VCCA|VCCD|VDDA|VDDQ|VDD2H|VDD2L|AVDD|DVDD|PVDD|VIN|VOUT|VSYS|VBAT|VBUS|OTG\d*_VBUS|USB\d*_VBUS|3V3_|1V8_|1V05_|5V_|12V_|24V_|EDP_3V3|HUB_3V3|MINIP[IC]+E_3V3)|(?:^|_)(?:VSYS|VBAT\+?|VBUS|VRTC|VMID|PVDD|AVDD|DVDD|DOVDD|VDD_SPI|VDD_3V3|LDO_1V8|3V3_SW|2V8_SW|1V5_SW|DC1SW|ALDO\d+|BLDO\d+|DLDO\d+|AF_VCC)(?:$|_|SW))",
+        re.IGNORECASE,
+    )
+
+    poured_or_filled_nets = {p.net.upper() for p in pcb.pours if p.net} | {f.net.upper() for f in getattr(pcb, "fills", ()) if f.net}
+    vias_by_net: dict[str, int] = {}
+    for v in pcb.vias:
+        if v.net:
+            vias_by_net[v.net.upper()] = vias_by_net.get(v.net.upper(), 0) + 1
 
     rails_report: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
     by_net: dict[str, list[Any]] = {}
     for t in pcb.tracks:
-        if t.net and power_re.match(t.net):
+        if not t.net or gnd_re.match(t.net) or non_pwr_ctrl_re.search(t.net):
+            continue
+        if power_re.search(t.net):
             by_net.setdefault(t.net, []).append(t)
+
+    # Also include poured/filled power rails with zero routed tracks (common on 8-12L power planes!)
+    for p in (*pcb.pours, *getattr(pcb, "fills", ())):
+        if p.net and not gnd_re.match(p.net) and not non_pwr_ctrl_re.search(p.net) and power_re.search(p.net):
+            by_net.setdefault(p.net, [])
 
     for net, tlist in sorted(by_net.items()):
         segs = [(math.hypot(t.x2 - t.x1, t.y2 - t.y1), t.width, t.layer_id) for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 5.0]
-        if not segs:
+        has_plane = net.upper() in poured_or_filled_nets
+        if not segs and not has_plane:
             continue
-        total_len = sum(s[0] for s in segs)
-        min_w = min(s[1] for s in segs)
-        avg_w = sum(s[0] * s[1] for s in segs) / max(1.0, total_len)
-        i_load = nominal_currents.get(net.upper(), 1.0)
-        neck_calc = calc_ipc2152_trace_current(min_w, total_len, cu_oz=cu_oz, delta_t_c=20.0, load_current_a=i_load)
-        avg_calc = calc_ipc2152_trace_current(avg_w, total_len, cu_oz=cu_oz, delta_t_c=20.0, load_current_a=i_load)
+        i_load = _infer_rail_peak_current_a(net)
+        via_cnt = vias_by_net.get(net.upper(), 0)
+        if segs:
+            total_len = sum(s[0] for s in segs)
+            min_w = min(s[1] for s in segs)
+            avg_w = sum(s[0] * s[1] for s in segs) / max(1.0, total_len)
+            neck_calc = calc_ipc2152_trace_current(min_w, total_len, cu_oz=cu_oz, delta_t_c=20.0, load_current_a=i_load)
+            avg_calc = calc_ipc2152_trace_current(avg_w, total_len, cu_oz=cu_oz, delta_t_c=20.0, load_current_a=i_load)
+            neck_i_max = neck_calc["max_current_a"]
+            ir_drop_mv = avg_calc["ir_drop_mv"]
+        else:
+            total_len, min_w, avg_w, neck_i_max, ir_drop_mv = 0.0, 0.0, 0.0, 99.0, 0.0
 
         rails_report.append(
             {
                 "rail": net,
                 "assumed_peak_current_a": i_load,
+                "has_copper_plane_or_fill": has_plane,
+                "via_count": via_cnt,
                 "routed_length_mil": round(total_len, 1),
                 "min_neck_width_mil": round(min_w, 1),
                 "weighted_avg_width_mil": round(avg_w, 1),
-                "neck_max_current_20c_a": neck_calc["max_current_a"],
-                "estimated_series_ir_drop_mv": avg_calc["ir_drop_mv"],
+                "neck_max_current_20c_a": neck_i_max,
+                "estimated_series_ir_drop_mv": ir_drop_mv,
             }
         )
-        if neck_calc["max_current_a"] < i_load * 0.75 and net.upper() not in {p.net.upper() for p in pcb.pours}:
+        if segs and neck_i_max < i_load * 0.75 and not has_plane:
             warnings.append(
                 {
                     "rail": net,
-                    "msg": f"Power rail '{net}' has {min_w:.1f} mil neck (IPC-2152 I_max={neck_calc['max_current_a']:.2f}A < {i_load:.1f}A target) with no dedicated copper pour.",
+                    "msg": f"Power rail '{net}' has {min_w:.1f} mil neck (IPC-2152 I_max={neck_i_max:.2f}A < {i_load:.1f}A target) with no dedicated copper pour.",
                 }
             )
 

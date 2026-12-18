@@ -679,8 +679,14 @@ def audit_schematic_canvas(
     *,
     strict_opc: bool = True,
     require_offsheet_panel: bool = False,
+    strict_visual: bool = False,
 ) -> dict[str, Any]:
-    """Run 6-gate visual & structural schematic canvas audit on `.eprj3` or `.epro2`."""
+    """Run 9-gate visual & structural schematic canvas audit on `.eprj3` or `.epro2`.
+
+    When `strict_visual=True` (enforced by default on cloud publish), ANY text overlap,
+    wire-through-text hit, or power/GND flag collision (`G_SCH9_FLAG_COLLISION`) escalates
+    to a hard error so an imperfect schematic cannot be delivered.
+    """
     docs = load_project_docs(project_path)
     sheets = parse_schematics_from_docs(docs)
     errors: list[dict[str, Any]] = []
@@ -717,6 +723,7 @@ def audit_schematic_canvas(
         # G_SCH2: Text-vs-text collisions (free TEXTs + visible component labels from distinct owners)
         all_labels = [*sh.texts, *sh.attr_labels]
         text_collisions = 0
+        visual_target = errors if strict_visual else warnings
         for i in range(len(all_labels)):
             la = all_labels[i]
             for j in range(i + 1, len(all_labels)):
@@ -727,7 +734,7 @@ def audit_schematic_canvas(
                 if ov:
                     text_collisions += 1
                     if text_collisions <= 5:
-                        warnings.append(
+                        visual_target.append(
                             {
                                 "gate": "G_SCH2_TEXT_COLLISION",
                                 "sheet": sh.title,
@@ -743,7 +750,7 @@ def audit_schematic_canvas(
                 if seg_crosses_rect(x1, y1, x2, y2, lb.bbox, margin=1.2):
                     wire_hits += 1
                     if wire_hits <= 4:
-                        warnings.append(
+                        visual_target.append(
                             {
                                 "gate": "G_SCH3_WIRE_THROUGH_TEXT",
                                 "sheet": sh.title,
@@ -830,6 +837,42 @@ def audit_schematic_canvas(
                             }
                         )
 
+        # G_SCH9: Power/GND flag-vs-flag piling & flag-vs-component body collision check
+        pwr_flags = [c for c in sh.components if c.kind == "power"]
+        flag_collisions = 0
+        for i in range(len(pwr_flags)):
+            fa = pwr_flags[i]
+            for j in range(i + 1, len(pwr_flags)):
+                fb = pwr_flags[j]
+                if math.hypot(fa.x - fb.x, fa.y - fb.y) < 15.0:
+                    flag_collisions += 1
+                    if flag_collisions <= 6:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH9_FLAG_COLLISION",
+                                "sheet": sh.title,
+                                "msg": f"Flag overlap on '{sh.title}': {fa.value}@({fa.x:.0f},{fa.y:.0f}) vs {fb.value}@({fb.x:.0f},{fb.y:.0f})",
+                            }
+                        )
+        for fl in pwr_flags:
+            fu = fl.value.upper()
+            is_gnd_fl = any(k in fu for k in ("GND", "VSS", "EARTH", "PE"))
+            fbox = (fl.x - 10.0, fl.y - 18.0, fl.x + 10.0, fl.y) if is_gnd_fl else (fl.x - 8.0, fl.y, fl.x + 8.0, fl.y + 14.0)
+            for pt in parts:
+                pb = (pt.bbox[0] + 2.0, pt.bbox[1] + 2.0, pt.bbox[2] - 2.0, pt.bbox[3] - 2.0)
+                if pb[0] < pb[2] and pb[1] < pb[3]:
+                    ov = rect_overlap(fbox, pb, eps=1.0)
+                    if ov:
+                        flag_collisions += 1
+                        if flag_collisions <= 6:
+                            visual_target.append(
+                                {
+                                    "gate": "G_SCH9_FLAG_COLLISION",
+                                    "sheet": sh.title,
+                                    "msg": f"Flag '{fl.value}'@({fl.x:.0f},{fl.y:.0f}) overlaps component '{pt.designator}' body {ov} on '{sh.title}'",
+                                }
+                            )
+
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
             target_list = errors if require_offsheet_panel else warnings
@@ -861,22 +904,40 @@ def audit_schematic_canvas(
                 "text_collisions": text_collisions,
                 "wire_text_hits": wire_hits,
                 "attr_wire_hits": attr_wire_hits,
+                "flag_collisions": flag_collisions,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
         )
 
     total_parts = sum(r["parts"] for r in sheet_reports)
+    total_text_collisions = sum(r["text_collisions"] for r in sheet_reports)
+    total_wire_text_hits = sum(r["wire_text_hits"] for r in sheet_reports)
+    total_flag_collisions = sum(r["flag_collisions"] for r in sheet_reports)
+    delivery_blockers: list[str] = []
+    if errors:
+        delivery_blockers.append(f"canvas_errors={len(errors)}")
+    if total_text_collisions > 0:
+        delivery_blockers.append(f"text_collisions={total_text_collisions}")
+    if total_wire_text_hits > 0:
+        delivery_blockers.append(f"wire_text_hits={total_wire_text_hits}")
+    if total_flag_collisions > 0:
+        delivery_blockers.append(f"flag_collisions={total_flag_collisions}")
+    delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
+        "delivery_ready": delivery_ready,
+        "delivery_blockers": delivery_blockers,
         "summary": {
             "sheet_count": len(sheets),
             "total_parts": total_parts,
             "avg_parts_per_sheet": round(total_parts / max(1, len(sheets)), 1),
             "sparse_sheets": [r["sheet"] for r in sheet_reports if r["parts"] < 4],
             "total_wires": sum(r["wires"] for r in sheet_reports),
-            "total_text_collisions": sum(r["text_collisions"] for r in sheet_reports),
+            "total_text_collisions": total_text_collisions,
+            "total_wire_text_hits": total_wire_text_hits,
             "total_attr_wire_hits": sum(r["attr_wire_hits"] for r in sheet_reports),
+            "total_flag_collisions": total_flag_collisions,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },

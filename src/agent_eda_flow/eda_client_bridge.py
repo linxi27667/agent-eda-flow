@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -97,15 +98,32 @@ def _match_device_in_list(ident: str, devices: list[dict[str, Any]]) -> dict[str
         if up in aliases:
             return dev
 
-    # Pass 2: Prefix / substring match on MPN or aliases (e.g. "STM32H750VBT6TR" -> "STM32H750VBT6")
+    # Pass 2: Prefix / substring match on MPN or aliases (e.g. "STM32H750VBT6TR" -> "STM32H750VBT6"),
+    # rejecting digit-boundary mismatches such as "ESP32-S31" matching "ESP32-S3"!
+    def _prefix_boundary_ok(longer: str, shorter: str) -> bool:
+        if not longer.startswith(shorter):
+            return False
+        if len(longer) > len(shorter) and shorter[-1].isdigit() and longer[len(shorter)].isdigit():
+            return False
+        return True
+
     for dev in devices:
         mpn_u = str(dev.get("mpn") or "").upper()
-        if mpn_u and (up.startswith(mpn_u) or mpn_u.startswith(up)):
+        if mpn_u and (_prefix_boundary_ok(up, mpn_u) or _prefix_boundary_ok(mpn_u, up)):
             return dev
         for alias in dev.get("aliases") or []:
             au = str(alias).upper()
-            if au and len(au) >= 6 and (up.startswith(au) or au in up):
+            if not au or len(au) < 6:
+                continue
+            if _prefix_boundary_ok(up, au):
                 return dev
+            idx_a = up.find(au)
+            if idx_a >= 0:
+                end_i = idx_a + len(au)
+                before_bad = idx_a > 0 and au[0].isalnum() and up[idx_a - 1].isalnum()
+                after_bad = end_i < len(up) and au[-1].isdigit() and up[end_i].isdigit()
+                if not before_bad and not after_bad:
+                    return dev
     return None
 
 
@@ -175,8 +193,13 @@ def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> di
             continue
         px = round(float(pd.get("x", 0.0)), 3)
         py = round(float(pd.get("y", 0.0)), 3)
-        pw = round(max(6.0, float(pd.get("width", pd.get("w", 24.0)))), 3)
-        ph = round(max(6.0, float(pd.get("height", pd.get("h", 24.0)))), 3)
+        raw_pw = round(max(6.0, float(pd.get("width", pd.get("w", 24.0)))), 3)
+        raw_ph = round(max(6.0, float(pd.get("height", pd.get("h", 24.0)))), 3)
+        rot_raw = float(pd.get("rotation", pd.get("padAngle", 0.0)) or 0.0) % 180.0
+        if 45.0 <= rot_raw <= 135.0:
+            pw, ph = raw_ph, raw_pw
+        else:
+            pw, ph = raw_pw, raw_ph
         hole = round(float(pd.get("holeDiameter", pd.get("hole_d", 0.0)) or 0.0), 3)
         xs.extend((px - pw / 2.0, px + pw / 2.0))
         ys.extend((py - ph / 2.0, py + ph / 2.0))
@@ -592,10 +615,39 @@ def run_client_pcb_drc(project_dir: Path, *, rebuild_pours: bool = True) -> dict
 
 
 def _normalize_exported_screenshots(sdir: Path) -> list[dict[str, Any]]:
-    """Unpack EasyEDA Pro ZIP-wrapped schematic PNG exports in-place into real PNG files."""
+    """Unpack EasyEDA Pro ZIP-wrapped schematic PNG exports (single-bundle or per-page) into real PNG files."""
     normalized: list[dict[str, Any]] = []
     if not sdir.is_dir():
         return normalized
+    bundle_zip = sdir / "_schematics_bundle.zip"
+    if bundle_zip.is_file():
+        try:
+            with zipfile.ZipFile(bundle_zip, "r") as zf:
+                png_entries = [
+                    n
+                    for n in zf.namelist()
+                    if not n.endswith("/") and "__MACOSX" not in n and n.lower().endswith(".png")
+                ]
+                for idx_e, entry in enumerate(png_entries, 1):
+                    cand = zf.read(entry)
+                    if not cand.startswith(b"\x89PNG"):
+                        continue
+                    base = Path(entry).name
+                    # EasyEDA Pro names entries `SCH_<Sch>_<PageIdx>-<PageName>_<YYYY-MM-DD>.png`
+                    m = re.search(r"-\s*(.+?)_\d{4}-\d{2}-\d{2}\.png$", base)
+                    raw_stem = m.group(1) if m else Path(base).stem
+                    safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", raw_stem).strip() or f"page-{idx_e}"
+                    out_p = sdir / f"{safe_stem}.png"
+                    out_p.write_bytes(cand)
+                    normalized.append(
+                        {"file": str(out_p), "size": out_p.stat().st_size, "unpacked_from_zip": True}
+                    )
+        except Exception:
+            pass
+        finally:
+            bundle_zip.unlink(missing_ok=True)
+        if normalized:
+            return normalized
     for fpath in sorted(sdir.glob("*.png")):
         unpacked = False
         try:
@@ -792,7 +844,10 @@ def run_client_verification(
                 val = dict(s_data.get("value") or {})
                 norm = _normalize_exported_screenshots(sdir)
                 norm_by_path = {str(Path(item["file"]).resolve()): item for item in norm}
-                if isinstance(val.get("written"), list):
+                if isinstance(val.get("files"), list) and any(isinstance(w, dict) and w.get("bundle") for w in val["files"]):
+                    val["files"] = norm
+                    val["written"] = norm
+                elif isinstance(val.get("written"), list):
                     for w in val["written"]:
                         if isinstance(w, dict) and w.get("file"):
                             hit = norm_by_path.get(str(Path(str(w["file"])).resolve()))
@@ -1154,6 +1209,7 @@ def client_project_ops(
     init_local_dir: Path | None = None,
     rebuild_pours: bool = True,
     open_gui: bool = False,
+    allow_imperfect_schematic: bool = False,
 ) -> dict[str, Any]:
     """Create, list, or publish EasyEDA Pro workspace projects (and optional local workspaces) safely."""
     act = (action or "").strip().lower()
@@ -1217,6 +1273,23 @@ def client_project_ops(
     design_quality = audit_project_quality(pdir)
     if design_quality is not None and not design_quality["ok"]:
         return {"ok": False, "stage": "design-quality", "design_quality": design_quality}
+    # Schematic Perfection Delivery Gate: refuse cloud publish if any real schematic sheet has
+    # symbol/flag/text/frame/port collisions unless explicitly bypassed (`allow_imperfect_schematic=True`).
+    if not allow_imperfect_schematic and any(pdir.rglob("*.esch*")):
+        from .sch_engine import audit_schematic_canvas
+
+        sch_perf = audit_schematic_canvas(pdir, strict_opc=True, strict_visual=True)
+        if not sch_perf.get("passed") or not sch_perf.get("delivery_ready"):
+            return {
+                "ok": False,
+                "stage": "schematic-perfection-gate",
+                "error": (
+                    "Refusing to publish imperfect schematic: zero text/flag/symbol/frame/port collisions "
+                    "and zero wire-through-text hits are required before delivery."
+                ),
+                "delivery_blockers": sch_perf.get("delivery_blockers") or [],
+                "canvas_audit": sch_perf,
+            }
     idx_file = _resolve_eprj3_index(pdir)
     if not idx_file.exists():
         return {"ok": False, "error": f"Project index not found: {idx_file}"}
@@ -1257,21 +1330,63 @@ def client_project_ops(
         if err or not ws_sid:
             return err or {"ok": False, "error": "Unable to acquire EasyEDA Pro workspace session for import."}
         try:
-            imported = _invoke_project_ops_in_session(
-                bin_path,
-                ws_sid,
-                {
-                    "action": "import-epro2",
-                    "friendlyName": friendly_name,
-                    "fileName": str(exported.get("name") or f"{friendly_name}.epro2"),
-                    "base64": str(exported["base64"]),
-                    "team": team,
-                    "folder": folder,
-                    "createFolder": bool(create_folder),
-                    "description": description,
-                },
-                timeout_ms=150000,
-            )
+            archive_data = str(exported["base64"])
+            max_inline_chars = 650_000
+            part_size = 450_000
+            if len(archive_data) > max_inline_chars:
+                transfer_id = uuid.uuid4().hex
+                parts = [archive_data[i : i + part_size] for i in range(0, len(archive_data), part_size)]
+                part_error: dict[str, Any] | None = None
+                for part_idx, part_text in enumerate(parts):
+                    part_res = _invoke_project_ops_in_session(
+                        bin_path,
+                        ws_sid,
+                        {
+                            "action": "import-epro2-chunk",
+                            "transferId": transfer_id,
+                            "index": part_idx,
+                            "total": len(parts),
+                            "chunk": part_text,
+                        },
+                        timeout_ms=60000,
+                    )
+                    if not part_res.get("ok"):
+                        part_error = part_res
+                        break
+                if part_error is not None:
+                    imported = part_error
+                else:
+                    imported = _invoke_project_ops_in_session(
+                        bin_path,
+                        ws_sid,
+                        {
+                            "action": "import-epro2",
+                            "friendlyName": friendly_name,
+                            "fileName": str(exported.get("name") or f"{friendly_name}.epro2"),
+                            "transferId": transfer_id,
+                            "team": team,
+                            "folder": folder,
+                            "createFolder": bool(create_folder),
+                            "description": description,
+                        },
+                        timeout_ms=180000,
+                    )
+            else:
+                imported = _invoke_project_ops_in_session(
+                    bin_path,
+                    ws_sid,
+                    {
+                        "action": "import-epro2",
+                        "friendlyName": friendly_name,
+                        "fileName": str(exported.get("name") or f"{friendly_name}.epro2"),
+                        "base64": archive_data,
+                        "team": team,
+                        "folder": folder,
+                        "createFolder": bool(create_folder),
+                        "description": description,
+                    },
+                    timeout_ms=150000,
+                )
         finally:
             if ws_close:
                 _close_lceda_session(bin_path, ws_sid)

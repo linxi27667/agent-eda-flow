@@ -22,7 +22,7 @@ import re
 from collections import deque
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad
+from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, point_in_polygon
 from .pcb_audit import is_hv_net_name
 
 _GLOBAL_POWER_RE = re.compile(
@@ -1165,30 +1165,48 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
     }
 
 
-def estimate_compact_board_size_mil(pcb: ParsedPcb) -> tuple[float, float]:
+def estimate_compact_board_size_mil(
+    pcb: ParsedPcb,
+    *,
+    compact: bool = False,
+    dual_side: bool = False,
+) -> tuple[float, float]:
     """Estimate compact Carbon-grade landscape board dimensions (mil) from real footprint areas."""
     total_area = 0.0
+    passive_area = 0.0
     for c in pcb.components.values():
         b = _exact_bbox(c, c.x, c.y, c.angle)
-        w = max(55.0, b[2] - b[0])
-        h = max(55.0, b[3] - b[1])
-        total_area += (w + 25.0) * (h + 25.0)
+        w = max(40.0 if compact else 55.0, b[2] - b[0])
+        h = max(40.0 if compact else 55.0, b[3] - b[1])
+        pad_gap = 12.0 if compact else 25.0
+        a = (w + pad_gap) * (h + pad_gap)
+        total_area += a
+        if len(c.pads) == 2 and not any(p.layer_id == 12 or p.hole_d > 0.1 for p in c.pads):
+            passive_area += a
+    eff_area = total_area - (0.45 * passive_area if dual_side else 0.0)
     arch = discover_pcb_architecture(pcb)
     n = len(pcb.components)
+    if compact:
+        fill_mult = (1.45 if dual_side else 1.80) if n >= 80 else (1.70 if dual_side else 2.10)
+        target_area = max(eff_area * fill_mult, 2_400_000.0)
+        aspect = 1.42
+        w = math.ceil(math.sqrt(target_area * aspect) / 100.0) * 100.0
+        h = math.ceil((w / aspect) / 100.0) * 100.0
+        return (max(1600.0, w), max(1200.0, h))
     if not arch.get("is_industrial") and any(
         arch.get(k) for k in ("usb_clusters", "rf_coproc", "audio_cluster", "mipi_cluster", "sd_cluster", "buck_stages")
     ):
         # Compact modern SMD devboard form factor (~90-100mm x 64-70mm for ~140 bare-chip parts!)
         fill_mult = 2.65 if n >= 100 else 3.1
-        target_area = max(total_area * fill_mult, 9_500_000.0 if n >= 100 else 6_200_000.0)
+        target_area = max(eff_area * fill_mult, 9_500_000.0 if n >= 100 else 6_200_000.0)
         aspect = 1.40
         w = math.ceil(math.sqrt(target_area * aspect) / 100.0) * 100.0
         h = math.ceil((w / aspect) / 100.0) * 100.0
         return (max(2400.0, w), max(1800.0, h))
     # Carbon PCB2 is 6300 x 4725 mil (160 x 120 mm, aspect 1.333) for 448 parts.
-    # For ~200-300 parts, ~6000 x 4600 mil (~152 x 117 mm) gives crisp Carbon density with zero desert.
     fill_mult = 2.25 if n >= 150 else (2.75 if n >= 50 else 3.3)
-    target_area = max(total_area * fill_mult, 24_000_000.0 if n >= 180 else (14_000_000.0 if n >= 80 else 7_000_000.0))
+    min_floor = 24_000_000.0 if (n >= 180 and arch.get("is_industrial")) else (14_000_000.0 if n >= 80 else 7_000_000.0)
+    target_area = max(eff_area * fill_mult, min_floor)
     aspect = 4.0 / 3.0
     w = math.ceil(math.sqrt(target_area * aspect) / 100.0) * 100.0
     h = math.ceil((w / aspect) / 100.0) * 100.0
@@ -2845,27 +2863,59 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     penalties = 0
 
-    # 1. Zero footprint overlap & zero off-board overhang (hard gates)
+    # 1. Zero footprint overlap & zero off-board overhang (hard gates, supporting dual-side & rounded outlines!)
     boxes = {d: _exact_bbox(c, c.x, c.y, c.angle) for d, c in comps.items()}
+    has_rounded_poly = len(pcb.board_outline) > 4
     offboard = [
         d for d, b in boxes.items()
         if b[0] < bx1 - 1.0 or b[1] < by1 - 1.0 or b[2] > bx2 + 1.0 or b[3] > by2 + 1.0
+        or (
+            has_rounded_poly
+            and not all(
+                point_in_polygon(px, py, pcb.board_outline, eps=1.5)
+                for px, py in ((b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3]))
+            )
+        )
     ]
     if offboard:
         penalties += min(30, 10 * len(offboard))
         findings.append({"code": "L_OFFBOARD", "severity": "error", "count": len(offboard), "items": offboard[:8]})
 
+    # Exact physical THT-pad-only opposite-side clearance (`v3.16`):
+    # Same-side components check full body overlap; opposite-side SMD vs THT checks ONLY actual THT drill/pads (+16 mil).
+    tht_pad_rects: dict[str, list[tuple[float, float, float, float]]] = {}
+    for d, c in comps.items():
+        t_list: list[tuple[float, float, float, float]] = []
+        for p in c.pads:
+            if p.layer_id == 12 or p.hole_d > 0.1:
+                hw = max(p.width, p.hole_d) * 0.5 + 16.0
+                hh = max(p.height, p.hole_d) * 0.5 + 16.0
+                t_list.append((p.x - hw, p.y - hh, p.x + hw, p.y + hh))
+        tht_pad_rects[d] = t_list
     overlaps = 0
     refs = sorted(comps)
     for i in range(len(refs)):
         d1 = refs[i]
         b1 = boxes[d1]
         l1 = comps[d1].layer_id
+        t1 = tht_pad_rects[d1]
         for j in range(i + 1, len(refs)):
             d2 = refs[j]
-            if comps[d2].layer_id != l1:
-                continue
             b2 = boxes[d2]
+            if comps[d2].layer_id != l1:
+                t2 = tht_pad_rects[d2]
+                if not t1 and not t2:
+                    continue
+                hit = any(
+                    min(tr[2], b2[2]) - max(tr[0], b2[0]) > 2.0 and min(tr[3], b2[3]) - max(tr[1], b2[1]) > 2.0
+                    for tr in t1
+                ) or any(
+                    min(tr[2], b1[2]) - max(tr[0], b1[0]) > 2.0 and min(tr[3], b1[3]) - max(tr[1], b1[1]) > 2.0
+                    for tr in t2
+                )
+                if hit:
+                    overlaps += 1
+                continue
             if min(b1[2], b2[2]) - max(b1[0], b2[0]) > 2.0 and min(b1[3], b2[3]) - max(b1[1], b2[1]) > 2.0:
                 overlaps += 1
     if overlaps:
@@ -2969,11 +3019,18 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     if arch.get("main_mcu"):
         for fl in arch.get("flash_ics") or []:
             pair_checks.append((f"MCU->Flash({fl})", arch["main_mcu"], fl, 900.0))  # <= 23 mm!
-        # Main MCU crystal proximity check
-        mcu_sn = {p.net for p in comps[arch["main_mcu"]].pads if p.net and not _is_global_rail(p.net)}
+        # Main MCU crystal proximity check: scale by actual IC half-body so large LQFP-144/176/BGA MCUs
+        # with tight <= 6.6 mm edge-to-edge crystal loops aren't falsely penalized (`v3.16`)!
+        mcu_ref = arch["main_mcu"]
+        mcu_b = boxes[mcu_ref]
+        mcu_half = 0.5 * max(mcu_b[2] - mcu_b[0], mcu_b[3] - mcu_b[1])
+        mcu_sn = {p.net for p in comps[mcu_ref].pads if p.net and not _is_global_rail(p.net)}
         for xd in sorted(comps, key=_ref_sort_key):
             if xd.upper().startswith(("X", "Y")) and any(p.net in mcu_sn for p in comps[xd].pads):
-                pair_checks.append((f"MCU->XTAL({xd})", arch["main_mcu"], xd, 520.0))  # <= 13 mm!
+                xb = boxes[xd]
+                x_half = 0.5 * max(xb[2] - xb[0], xb[3] - xb[1])
+                xtal_lim = round(max(520.0, mcu_half + x_half + 260.0), 1)
+                pair_checks.append((f"MCU->XTAL({xd})", mcu_ref, xd, xtal_lim))
 
     split_pairs = []
     for label, a, b, limit in pair_checks:
@@ -3110,6 +3167,44 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         penalties += min(30, 20 * len(remote_rexts))
         findings.append({"code": "L_REXT_REMOTE", "severity": "error", "items": remote_rexts})
 
+    # 8. Quantitative Visual Aesthetics & Industrial Regularity Telemetry (`v3.16`, non-blocking advisory)
+    from .signoff_engine import audit_silkscreen_quality
+
+    small_passives = [
+        c for d, c in comps.items()
+        if len(c.pads) == 2 and d[:1].upper() in {"R", "C"} and not tht_pad_rects[d]
+        and max(boxes[d][2] - boxes[d][0], boxes[d][3] - boxes[d][1]) <= 135.0
+    ]
+    aligned_passives = 0
+    if len(small_passives) >= 2:
+        by_side: dict[int, list[PcbComponent]] = {}
+        for pc in small_passives:
+            by_side.setdefault(pc.layer_id, []).append(pc)
+        for _lid, grp in by_side.items():
+            for idx_p, p1 in enumerate(grp):
+                if any(
+                    idx_p != idx_q and (abs(p1.x - p2.x) <= 8.0 or abs(p1.y - p2.y) <= 8.0)
+                    for idx_q, p2 in enumerate(grp)
+                ):
+                    aligned_passives += 1
+        passive_grid_pct = round(100.0 * aligned_passives / len(small_passives), 1)
+        orth_orient = [int(round(pc.angle)) % 180 for pc in small_passives]
+        dom_cnt = max((orth_orient.count(a) for a in set(orth_orient)), default=len(small_passives))
+        passive_angle_uniformity_pct = round(100.0 * dom_cnt / len(small_passives), 1)
+    else:
+        passive_grid_pct = 100.0
+        passive_angle_uniformity_pct = 100.0
+
+    mid_x = 0.5 * (bx1 + bx2)
+    mid_y = 0.5 * (by1 + by2)
+    quad_counts = [0, 0, 0, 0]
+    for c in comps.values():
+        qi = (0 if c.x < mid_x else 1) + (0 if c.y < mid_y else 2)
+        quad_counts[qi] += 1
+    avg_q = max(1.0, sum(quad_counts) / 4.0)
+    quad_balance_pct = round(max(0.0, 100.0 * (1.0 - (max(quad_counts) - min(quad_counts)) / (4.0 * avg_q))), 1)
+    silk_metrics = audit_silkscreen_quality(pcb)
+
     has_hard_error = any(f.get("severity") == "error" for f in findings)
     score = max(0, 100 - penalties)
     if has_hard_error:
@@ -3121,6 +3216,13 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         "grade": grade,
         "hard_blocked": has_hard_error,
         "board_mm": [round(bw * 0.0254, 1), round(bh * 0.0254, 1)],
+        "aesthetics": {
+            "passive_grid_alignment_pct": passive_grid_pct,
+            "passive_angle_uniformity_pct": passive_angle_uniformity_pct,
+            "quadrant_balance_pct": quad_balance_pct,
+            "visible_silk_count": silk_metrics["checked_designators"],
+            "silk_issues": silk_metrics["total_issues"],
+        },
         "overlaps": overlaps,
         "offboard": len(offboard),
         "external_connectors": len(ext_conns),
@@ -3172,20 +3274,28 @@ def synthesize_carbon_board_plan(
     is_ultra_fine_4l = is_4l and min_ic_pad_gap < 7.5
     fab_source = {
         "url": "https://jlcpcb.com/capabilities/pcb-capabilities",
-        "section": "Standard 4-Layer 1oz Copper Capabilities" if is_4l else "Standard 2-Layer 1oz Copper Capabilities",
+        "section": (
+            "Standard 6-Layer 1oz Copper Capabilities"
+            if is_6l
+            else ("Standard 4-Layer 1oz Copper Capabilities" if is_4l else "Standard 2-Layer 1oz Copper Capabilities")
+        ),
         "basis": (
-            "JLCPCB 4-layer 1oz free capability (3.5/3.5 mil floor) with 5.0 mil track / 4.6 mil spacing for <=0.40 mm QFN escape"
-            if is_ultra_fine_4l
-            else "JLCPCB 1oz manufacturing rules with 6 mil track/clearance margin"
+            "JLCPCB 6-layer free standard capability (3.5/3.5 mil trace/space, 0.20mm/0.35mm free through-via = 8/14 mil) with 4.5 mil high-density routing margin"
+            if is_6l
+            else (
+                "JLCPCB 4-layer 1oz free capability (3.5/3.5 mil floor) with 5.0 mil track / 4.6 mil spacing for <=0.40 mm QFN escape"
+                if is_ultra_fine_4l
+                else "JLCPCB 1oz manufacturing rules with 6 mil track/clearance margin"
+            )
         ),
     }
     fab = {
-        "min_track_mil": 5.0 if is_ultra_fine_4l else (6.0 if is_4l else 8.0),
-        "copper_clearance_mil": 4.6 if is_ultra_fine_4l else (6.0 if is_4l else 8.0),
+        "min_track_mil": 4.5 if is_6l else (5.0 if is_ultra_fine_4l else (6.0 if is_4l else 8.0)),
+        "copper_clearance_mil": 4.5 if is_6l else (4.6 if is_ultra_fine_4l else (6.0 if is_4l else 8.0)),
         "edge_clearance_mil": 15.0,
-        "min_drill_mil": 12.0,
-        "min_hole_gap_mil": 12.0,
-        "min_annular_ring_mil": 5.0,
+        "min_drill_mil": 8.0 if is_6l else 12.0,
+        "min_hole_gap_mil": 10.0 if is_6l else 12.0,
+        "min_annular_ring_mil": 3.0 if is_6l else 5.0,
         "source": fab_source,
     }
 

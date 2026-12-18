@@ -286,8 +286,23 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
                             }
                         )
 
-        # G8.3: Bare RF chip (ESP32-C6/S3/C3 QFN, not WROOM/MINI module) must connect ANT/LNA_IN (not NC or GND!)
-        if re.search(r"ESP32-(C6|C3|S3|H2)", mpn) and not re.search(r"(WROOM|WROVER|MINI|ZERO|DEV|MODULE)", mpn) and "QFN" in fp:
+        # G8.2b: ESP32-S31 bare-chip VDD_PSRAM_1P8_1/2 overvoltage guard (must be 1.8V from VDD_LDO_1P8 Pin 35, NEVER 3.3V!)
+        if "ESP32-S31" in mpn and "MODULE" not in mpn and "CORE" not in mpn:
+            for pno, pinfo in pmap.items():
+                pname = str((pinfo or {}).get("name") or "").upper()
+                pnet = str((pinfo or {}).get("net") or "").strip().upper()
+                if (pname.startswith("VDD_PSRAM_1P8") or str(pno) in {"30", "34"}) and pnet:
+                    if re.search(r"(3V3|3P3|3\.3V|5V|VBUS|24V)", pnet):
+                        errors.append(
+                            {
+                                "gate": "G8_CORE_RAIL_OVERVOLTAGE",
+                                "item": f"{des}.Pin{pno} ({pname or 'VDD_PSRAM_1P8'})",
+                                "msg": f"ESP32-S31 in-package Octal PSRAM rail {des}.Pin{pno} is tied to high-voltage rail '{pnet}'! VDD_PSRAM_1P8_1/2 (Pins 30/34) must connect to internal VDD_LDO_1P8 (Pin 35) or a dedicated 1.8V rail.",
+                            }
+                        )
+
+        # G8.3: Bare RF chip (ESP32-C6/C3/S31/S3/H2 QFN, not WROOM/MINI module) must connect ANT/LNA_IN (not NC or GND!)
+        if re.search(r"ESP32-(C6|C3|S31|S3|H2)", mpn) and not re.search(r"(WROOM|WROVER|MINI|ZERO|DEV|MODULE)", mpn) and "QFN" in fp:
             for pno, pinfo in pmap.items():
                 pname = str((pinfo or {}).get("name") or "").upper()
                 pnet = str((pinfo or {}).get("net") or "").strip().upper()

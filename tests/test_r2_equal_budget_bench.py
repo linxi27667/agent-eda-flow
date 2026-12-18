@@ -196,12 +196,12 @@ def test_r2_interleaved_four_arm_public_and_held_out_separation(tmp_path):
         assert tr["artifact_hash"] and tr["geometry_sha256"]
         assert tr["geometry_version"] == GEOMETRY_FINGERPRINT_VERSION
     by_key = {(t["task"], t["arm"]): t for t in rep["trials"]}
-    # On blink_2l s=42: A0 single fails S5_FLOATING_POUR_ZERO_VIA (honestly kept in denominator!),
-    # while A_first_pass retries s=43 and passes early on FIRST_PASS_FOUND!
-    assert by_key[("blink_2l", "A0_single_ref")]["independent_verdict"] == "FAIL"
-    assert by_key[("blink_2l", "A_first_pass")]["independent_verdict"] == "PASS"
+    # On blink_2l s=42: with v3.17 compact-2L interlayer GND pour anchoring, all 4 arms pass cleanly
+    # (zero floating-pour S5 regressions) and A_first_pass stops early on FIRST_PASS_FOUND.
+    for arm in ("A0_single_ref", "A_first_pass", "B_multi_seed", "C_guided_preset"):
+        assert by_key[("blink_2l", arm)]["independent_verdict"] == "PASS"
     assert by_key[("blink_2l", "A_first_pass")]["stop_reason"] == "FIRST_PASS_FOUND"
-    assert by_key[("blink_2l", "A_first_pass")]["attempts"] >= 2
+    assert by_key[("blink_2l", "A_first_pass")]["attempts"] >= 1
     # On held-out H1_analog_sense_4l s=42: all 4 arms pass, and A_first_pass stops at attempt 1
     for arm in ("A0_single_ref", "A_first_pass", "B_multi_seed", "C_guided_preset"):
         assert by_key[("H1_analog_sense_4l", arm)]["independent_verdict"] == "PASS"

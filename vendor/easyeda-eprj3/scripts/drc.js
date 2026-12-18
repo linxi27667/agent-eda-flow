@@ -92,6 +92,11 @@ function main() {
         if (rules.minTrack === undefined && typeof fab.min_track_mil === 'number') rules.minTrack = fab.min_track_mil;
         if (rules.clearance === undefined && typeof fab.copper_clearance_mil === 'number') rules.clearance = fab.copper_clearance_mil;
         if (rules.edge === undefined && typeof fab.edge_clearance_mil === 'number') rules.edge = fab.edge_clearance_mil;
+        if (rules.minDrill === undefined && typeof fab.min_drill_mil === 'number') rules.minDrill = fab.min_drill_mil;
+        if (rules.minRing === undefined && typeof fab.min_annular_ring_mil === 'number') rules.minRing = fab.min_annular_ring_mil;
+        if (rules.viaMin === undefined && typeof fab.min_drill_mil === 'number' && typeof fab.min_annular_ring_mil === 'number') {
+          rules.viaMin = Math.min(16, fab.min_drill_mil + 2 * fab.min_annular_ring_mil - 0.1);
+        }
       } catch {}
     }
     const specPath = path.join(path.resolve(opts.dir), 'agent_sch_spec.json');

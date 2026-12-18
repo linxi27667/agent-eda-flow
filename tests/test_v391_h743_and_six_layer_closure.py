@@ -208,8 +208,8 @@ def test_stm32h743zit6_pinmux_vcap_and_qspi_sai1_conflict_self_heal():
     disp_errs = [e for e in res_disp["errors"] if e["gate"] == "G7_PINMUX_SIGNAL_CONFLICT"]
     assert len(disp_errs) == 1
     assert "PE2" in disp_errs[0]["occupied_pins"]
-    assert "PF7" in disp_errs[0]["relocate_occupying_candidates"]
-    assert "PG7" in disp_errs[0]["legal_candidates"]
+    assert any(c == "PF7" or c.startswith("PF7 ") for c in disp_errs[0]["relocate_occupying_candidates"])
+    assert any(c == "PG7" or c.startswith("PG7 ") for c in disp_errs[0]["legal_candidates"])
 
     # Conflict Demo B: Both W25Q128JV IO2 and PCM3168A SCKI physically shorted onto PE2
     shorted = copy.deepcopy(clean)
@@ -220,7 +220,7 @@ def test_stm32h743zit6_pinmux_vcap_and_qspi_sai1_conflict_self_heal():
     assert res_short["passed"] is False
     bus_errs = [e for e in res_short["errors"] if e["gate"] == "G7_PINMUX_BUS_CONFLICT"]
     assert len(bus_errs) == 1
-    assert "PF7" in bus_errs[0]["qspi_candidates"]
+    assert any(c == "PF7" or c.startswith("PF7 ") for c in bus_errs[0]["qspi_candidates"])
 
     # Conflict Demo C: QSPI IO2 occupies PE2 and SAI1_MCLK_A is swapped onto illegal pin PF7
     swapped = copy.deepcopy(clean)
@@ -230,7 +230,7 @@ def test_stm32h743zit6_pinmux_vcap_and_qspi_sai1_conflict_self_heal():
     assert res_swap["passed"] is False
     af_errs = [e for e in res_swap["errors"] if e["gate"] == "G7_ILLEGAL_PINMUX_AF"]
     assert len(af_errs) == 1
-    assert "PG7" in af_errs[0]["legal_candidates"]
+    assert any(c == "PG7" or c.startswith("PG7 ") for c in af_errs[0]["legal_candidates"])
     assert any("PF7" in h for h in af_errs[0].get("relocate_hints", []))
 
 

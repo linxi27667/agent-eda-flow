@@ -105,16 +105,23 @@ def _already_whole_block_carbon(blk_parts: list[dict[str, Any]]) -> bool:
     if re.search(
         r"(?:TLV1117|AMS1117|AP2114|ME6217|ME6211|ME6206|RT9080|RT9013|XC6206|TLV700|TLV743|TLV755|MIC29302|"
         r"SY8089|TLV62569|MP1605|RY9121|MT3410|TPS5622|TPS5632|ETA3409|"
-        r"EL357|PC817|IRFR5305|ULN2003|TBD62003|"
+        r"EL357|PC817|6N137|IRFR5305|ULN2003|TBD62003|"
         r"INA226|INA219|THVD14\d\d|MAX3?485|TCAN10\d\d|TJA10\d\d|TYPE-C|USB-C|USBLC6|"
-        r"U\.FL|IPEX|LM358|MB85RC|FM24CL|AT24C|W25Q)",
+        r"U\.FL|IPEX|LM358|OPA1678|OPA2134|NE5532|TL072|TPA6132|CD74HC4051|EC11|"
+        r"MB85RC|FM24CL|AT24C|W25Q)",
         mpns,
         re.I,
     ):
-        # Note: STM32 block contains W25Q64 as a secondary IC -> only treat as standalone if NO >=16-pin Hero IC!
-        has_hero = any(_ref_prefix(p["id"]) == "U" and _part_pin_count(p) >= 16 for p in blk_parts)
+        # Note: STM32 block contains W25Q64 as a secondary IC -> only treat as standalone if NO >=20-pin Hero IC!
+        has_hero = any(_ref_prefix(p["id"]) == "U" and _part_pin_count(p) >= 20 for p in blk_parts)
         if not has_hero:
             return True
+    # Cohesive key/pad matrix (>=4 SW*), pot/fader array (>=3 multi-pin pots), or pure RGB LED strip (>=3 WS2812/SK6812)
+    sw_cnt = sum(1 for p in blk_parts if _ref_prefix(p["id"]) == "SW")
+    led_addr_cnt = sum(1 for p in blk_parts if re.search(r"WS2812|SK6812", f"{p.get('name') or ''} {p.get('value') or ''}", re.I))
+    has_hero = any(_ref_prefix(p["id"]) == "U" and _part_pin_count(p) >= 20 for p in blk_parts)
+    if not has_hero and (sw_cnt >= 3 or led_addr_cnt >= 3):
+        return True
     return False
 
 
@@ -323,11 +330,39 @@ def _decompose_mixed_peripherals(
         comps.append([x for x in pids if x in comp])
     if len(comps) < 2:
         return None
-    out: list[dict[str, Any]] = []
+    # Group standalone 2-pin decoupling capacitors sharing the same (power, gnd) rail pair into unified
+    # horizontal comb banks instead of emitting dozens of individual 1-cap "Cxx外设模块" boxes!
+    shunt_cap_groups: dict[tuple[str, str], list[str]] = {}
+    tiny_orphans: list[str] = []
+    non_shunt_comps: list[list[str]] = []
     for comp in comps:
+        if len(comp) == 1 and _ref_prefix(comp[0]) == "C":
+            pvals = [str(v).strip() for v in (dp_by_id[comp[0]].get("pins") or {}).values() if _is_conn(str(v))]
+            pwrs = [n for n in pvals if _is_pwr(n)]
+            gnds = [n for n in pvals if _is_gnd(n)]
+            if len(pvals) == 2 and len(pwrs) == 1 and len(gnds) == 1:
+                shunt_cap_groups.setdefault((pwrs[0], gnds[0]), []).append(comp[0])
+                continue
+        if len(comp) == 1 and _part_pin_count(dp_by_id[comp[0]]) <= 2 and _ref_prefix(comp[0]) in {"R", "C", "L", "FB", "TP", "D"}:
+            tiny_orphans.append(comp[0])
+            continue
+        non_shunt_comps.append(comp)
+    if tiny_orphans:
+        if len(non_shunt_comps) == 1 and not shunt_cap_groups:
+            return None  # Keep single real subcircuit together with its companion passive/TP!
+        non_shunt_comps.append(tiny_orphans)
+    if not non_shunt_comps and len(shunt_cap_groups) == 1:
+        only_caps = next(iter(shunt_cap_groups.values()))
+        if len(only_caps) <= 8:
+            return None
+
+    out: list[dict[str, Any]] = []
+    for comp in non_shunt_comps:
         mpns = " ".join(str(dp_by_id[r].get("name") or dp_by_id[r].get("value") or "") for r in comp)
         all_nets = " ".join(n for r in comp for n in part_sigs[r])
-        if re.search(r"TF-|MICROSD|SDCARD", mpns, re.I) or "SD1_CLK" in all_nets or "SD_CLK" in all_nets:
+        if comp is tiny_orphans:
+            title = "辅助端接与测试点"
+        elif re.search(r"TF-|MICROSD|SDCARD", mpns, re.I) or "SD1_CLK" in all_nets or "SD_CLK" in all_nets:
             title = "MicroSD卡槽"
         elif re.search(r"WS2812|SK6812", mpns, re.I) or "WS2812" in all_nets:
             title = "RGB状态灯与驱动"
@@ -339,6 +374,10 @@ def _decompose_mixed_peripherals(
         else:
             title = f"{comp[0]}外设模块"
         out.append({"sheet": sheet, "title": title, "parts": comp})
+    for (pnet, _gnet), cap_refs in shunt_cap_groups.items():
+        for chunk_idx in range(0, len(cap_refs), 8):
+            chunk = cap_refs[chunk_idx : chunk_idx + 8]
+            out.append({"sheet": sheet, "title": f"{pnet}供电滤波与退耦", "parts": chunk})
     return out
 
 
@@ -368,12 +407,16 @@ def decompose_carbon_subblocks(
 
     out_blocks: list[dict[str, Any]] = []
     for blk in norm_blocks:
+        # Respect explicit author/Agent modular boundaries (`decompose: false` / `keep_intact: true` / explicit `pattern`)
+        if blk.get("decompose") is False or blk.get("keep_intact") is True or blk.get("pattern"):
+            out_blocks.append(copy.deepcopy(blk))
+            continue
         pids = [str(r) for r in blk.get("parts") or [] if str(r) in dp_by_id]
         blk_dps = [dp_by_id[r] for r in pids]
         # Split standalone mixed blocks combining a passive crystal (`X*` + 2 load caps) with unrelated reset/pullup parts
         # so the crystal hits Carbon `_detect_crystal` cleanly and reset/strap hits `_detect_passive_bank`!
         xtal_refs = [r for r in pids if _ref_prefix(r) in {"X", "Y"}]
-        has_hero_in_blk = any(_ref_prefix(r) == "U" and _part_pin_count(dp_by_id[r]) >= 16 for r in pids)
+        has_hero_in_blk = any(_ref_prefix(r) == "U" and _part_pin_count(dp_by_id[r]) >= 20 for r in pids)
         if len(xtal_refs) == 1 and not has_hero_in_blk and len(pids) >= 4 and not _already_whole_block_carbon(blk_dps):
             xr = xtal_refs[0]
             xn = {str(v).strip().upper() for v in (dp_by_id[xr].get("pins") or {}).values() if _is_conn(str(v))}
@@ -413,10 +456,10 @@ def decompose_carbon_subblocks(
             out_blocks.append(copy.deepcopy(blk))
             continue
 
-        # Identify Hero ICs (`U*` with >=16 pins)
+        # Identify Hero ICs (`U*` with >=20 pins; keep 16-pin amps/muxes cohesive with their peripherals!)
         hero_ics = [
             r for r in pids
-            if _ref_prefix(r) == "U" and _part_pin_count(dp_by_id[r]) >= 16
+            if _ref_prefix(r) == "U" and _part_pin_count(dp_by_id[r]) >= 20
         ]
         if len(hero_ics) != 1:
             if not hero_ics:
@@ -716,24 +759,24 @@ def _wire_crystal(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple
     if x1 > x2:
         (p1, n1, c1, x1, y1), (p2, n2, c2, x2, y2) = (p2, n2, c2, x2, y2), (p1, n1, c1, x1, y1)
 
-    # GND pins on 4-pin crystal: route cleanly away from opposite-row signal wires & load-cap risers!
+    # GND pins on 4-pin crystal (sch-02 diagonal anti-symmetric independent GND flags, zero bottom loop!):
     for pk, info in points[x_ref].items():
         if pk in {p1, p2} or not _is_gnd(info["net"]):
             continue
         gx, gy = info["x"], info["y"]
         side = -1.0 if gx < info["cx"] else 1.0
         if gy > info["cy"]:
-            # Top-row GND pin sits above a bottom-row signal pin -> elbow UP-OUT-DOWN strictly above signal wire
-            mid_x = gx + side * 15.0
-            out_x = gx + side * 35.0
-            top_y = gy + 20.0
-            wires.append((info["net"], [(gx, gy), (mid_x, gy), (mid_x, top_y), (out_x, top_y), (out_x, top_y - 10.0)]))
-            flags.append((info["net"], (out_x, top_y - 10.0), "down"))
-        else:
-            # Bottom-row GND pin sits below a top-row signal pin -> drop cleanly DOWN clear of load caps
+            # Top-row metal-case GND pin: elbow outward 15 -> UP 20 -> short outward 15 -> down GND cleanly ABOVE signal line
             out_x = gx + side * 15.0
-            wires.append((info["net"], [(gx, gy), (out_x, gy), (out_x, gy - 15.0)]))
-            flags.append((info["net"], (out_x, gy - 15.0), "down"))
+            top_y = gy + 25.0
+            flg_x = gx + side * 30.0
+            wires.append((info["net"], [(gx, gy), (out_x, gy), (out_x, top_y), (flg_x, top_y), (flg_x, top_y - 10.0)]))
+            flags.append((info["net"], (flg_x, top_y - 10.0), "down"))
+        else:
+            # Bottom-row metal-case GND pin: stay strictly INSIDE load-cap X (`±75`), drop straight DOWN to independent GND
+            out_x = gx + side * 15.0
+            wires.append((info["net"], [(gx, gy), (out_x, gy), (out_x, gy - 20.0)]))
+            flags.append((info["net"], (out_x, gy - 20.0), "down"))
 
     # Left branch: X.p1 -> C1 top -> OPC LEFT
     c1_tx, c1_ty = term(c1, n1)
@@ -816,7 +859,7 @@ def _detect_decoupling_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str,
 
     placed: dict[str, tuple[float, float, int]] = {}
     group_specs: list[dict[str, Any]] = []
-    cap_pitch = 80.0
+    cap_pitch = 60.0
     max_row_caps = 6
     cur_x = 0.0
     cur_y = -10.0
@@ -830,7 +873,7 @@ def _detect_decoupling_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str,
             need_slots = len(chunk) + (1 if use_bead else 0)
             if caps_on_row > 0 and caps_on_row + need_slots > max_row_caps:
                 cur_x = 0.0
-                cur_y -= 130.0
+                cur_y -= 110.0
                 caps_on_row = 0
             if use_bead:
                 bref, bin_n = use_bead
@@ -919,15 +962,16 @@ def _wire_decoupling_bank(t: dict[str, Any], points: dict[str, dict[str, Any]]) 
             if len(c_tops) > 1:
                 wires.append((rail, [(min_x, ty), (max_x, ty)]))
                 wires.append((gnd, [(min_x, gy), (max_x, gy)]))
-            fx = round((min_x + max_x) / 10.0) * 5.0
+            fx_top = min_x if len(c_tops) >= 2 else round((min_x + max_x) / 10.0) * 5.0
+            fx_bot = max_x if len(c_tops) >= 2 else round((min_x + max_x) / 10.0) * 5.0
             if _is_pwr(rail):
-                wires.append((rail, [(fx, ty), (fx, ty + 15.0)]))
-                flags.append((rail, (fx, ty + 15.0), "up"))
+                wires.append((rail, [(fx_top, ty), (fx_top, ty + 15.0)]))
+                flags.append((rail, (fx_top, ty + 15.0), "up"))
             else:
                 wires.append((rail, [(min_x, ty), (min_x - 20.0, ty)]))
                 ports.append((rail, (min_x - 20.0, ty), "BI", -1))
-            wires.append((gnd, [(fx, gy), (fx, gy - 15.0)]))
-            flags.append((gnd, (fx, gy - 15.0), "down"))
+            wires.append((gnd, [(fx_bot, gy), (fx_bot, gy - 15.0)]))
+            flags.append((gnd, (fx_bot, gy - 15.0), "down"))
     return wires, flags, ports
 
 

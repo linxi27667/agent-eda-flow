@@ -729,7 +729,7 @@ function buildFootprintDoc(spec) {
     const hole = p.hole ? { holeType: 'ROUND', width: p.hole, height: p.hole } : null;
     const elemId = b.addElem('PAD', {
       groupId: 0, netName: '', layerId: hole ? 12 : 1,
-      num: p.num, centerX: p.x, centerY: p.y, padAngle: 0,
+      num: p.num, centerX: p.x, centerY: p.y, padAngle: Number(p.padAngle ?? p.angle ?? 0) || 0,
       hole,
       defaultPad: hole
         ? { padType: 'ELLIPSE', width, height }

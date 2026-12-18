@@ -19,6 +19,7 @@ import re
 from typing import Any
 
 from .carbon_decomposer import carbon_atomic_layout, carbon_atomic_wires
+from .sch_patterns import pattern_block_layout, pattern_block_wires, wire_usblc6_bridge
 
 GND_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VSSA|GND_.*)$", re.IGNORECASE)
 PWR_RE = re.compile(
@@ -199,7 +200,7 @@ def _put_2p(placed: dict[str, tuple[float, float, int]], rows: dict[str, dict[st
 # ---------------------------------------------------------------------------
 def _detect_ldo(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float, float, int]], dict[str, Any]] | None:
     ics = [ref for ref, p in parts.items() if p["ref_prefix"] == "U" and LDO_MPN_RE.search(p.get("mpn") or "")]
-    if len(ics) != 1 or len(parts) < 3 or len(parts) > 10:
+    if len(ics) != 1 or len(parts) < 3 or len(parts) > 12:
         return None
     u_ref = ics[0]
     u_pins = {str(k): str(v).strip().upper() for k, v in (parts[u_ref]["pins"] or {}).items()}
@@ -212,7 +213,7 @@ def _detect_ldo(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float
         return None
     gnd = u_pins[gnd_pins[0]]
     rows = _two_pin_rows(parts)
-    # Identify VIN vs VOUT by voltage magnitude or name heuristics
+
     def _rail_v(net: str) -> float:
         m = re.search(r"(\d+)V(\d*)", net)
         return float(f"{m[1]}.{m[2] or 0}") if m else 0.0
@@ -220,19 +221,47 @@ def _detect_ldo(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float
     rail_cands = [n for n in pwr_nets if _between(rows, ("C",), n, gnd)]
     if len(rail_cands) < 2:
         return None
-    rail_cands.sort(key=lambda n: (-_rail_v(n), n))
-    vin, vout = rail_cands[0], rail_cands[1]
+    # Detect optional input ferrite bead / series inductor feeding one of the candidate rails
+    l_in: str | None = None
+    vin_raw = ""
+    bead_fed: set[str] = set()
+    for r, rpins in rows.items():
+        if r.startswith(("L", "FB")) and not r.startswith("LED"):
+            vals = list(rpins.values())
+            for cand in rail_cands:
+                if cand in vals:
+                    other = next((v for v in vals if v != cand), "")
+                    if other and not _is_gnd(other):
+                        l_in = r
+                        vin_raw = other
+                        bead_fed.add(cand)
+                        break
+    # Identify VIN vs VOUT: bead-fed rail or pin-1/higher-voltage rail wins as VIN
+    if len(bead_fed) == 1:
+        vin = next(iter(bead_fed))
+        vout = next(n for n in rail_cands if n != vin)
+    else:
+        rail_cands.sort(key=lambda n: (-_rail_v(n), 0 if u_pins.get("1") == n else 1, n))
+        vin, vout = rail_cands[0], rail_cands[1]
+
     in_caps = _between(rows, ("C",), vin, gnd)
     out_caps = _between(rows, ("C",), vout, gnd)
-    covered = {u_ref, *in_caps, *out_caps}
+    tp_out = [r for r in rows if r.startswith("TP") and vout in rows[r].values() and gnd in rows[r].values()]
+    covered = {u_ref, *in_caps, *out_caps, *tp_out, *([l_in] if l_in else [])}
     if covered != set(parts.keys()):
         return None
 
     placed: dict[str, tuple[float, float, int]] = {u_ref: (0.0, 0.0, 0)}
     for i, c_ref in enumerate(in_caps):
-        _put_2p(placed, rows, c_ref, -105.0 - i * 80.0, -40.0, vin)
+        _put_2p(placed, rows, c_ref, -95.0 - i * 65.0, -40.0, vin)
+    if l_in:
+        lx = -95.0 - max(1, len(in_caps)) * 65.0 - 25.0
+        _put_2p(placed, rows, l_in, lx, 10.0, vin_raw, horizontal=True)
     for i, c_ref in enumerate(out_caps):
-        _put_2p(placed, rows, c_ref, 105.0 + i * 80.0, -40.0, vout)
+        _put_2p(placed, rows, c_ref, 95.0 + i * 65.0, -40.0, vout)
+    for i, tp_ref in enumerate(tp_out):
+        # Place 2-pin TP headers at rot=0 (pins facing LEFT) so wires never pierce TP body!
+        placed[tp_ref] = (95.0 + max(1, len(out_caps)) * 65.0 + 35.0 + i * 75.0, -35.0, 0)
 
     # Pin columns: VIN/EN/GND on LEFT, VOUT/NC on RIGHT (bottom-to-top)
     left_pins = [k for k, v in u_pins.items() if v in {gnd, vin}]
@@ -244,10 +273,13 @@ def _detect_ldo(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float
         "kind": "ldo",
         "ref": u_ref,
         "vin": vin,
+        "vin_raw": vin_raw,
+        "l_in": l_in,
         "vout": vout,
         "gnd": gnd,
         "in_caps": in_caps,
         "out_caps": out_caps,
+        "tp_out": tp_out,
         "symbol_pin_columns": {u_ref: {"L": tuple(left_pins), "R": tuple(right_pins), "pitch": 100 if len(u_pins) >= 5 else 20}},
     }
     return placed, topo
@@ -270,43 +302,78 @@ def _wire_ldo(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[lis
     vout_pins = [k for k, v in upins.items() if v["net"].upper() == vout]
     gnd_pins = [k for k, v in upins.items() if v["net"].upper() == gnd]
 
-    # Left VIN horizontal bus tying all VIN pins + input caps + VIN flag
+    # Left VIN horizontal bus tying optional input bead L_in + all VIN pins + input caps + VIN flag
     vin_pts = [tip(ref, k) for k in vin_pins]
     vin_y = max(y for _, y in vin_pts)
     vin_x_pin = min(x for x, _ in vin_pts)
-    in_left_x = min(term(c, vin)[0] for c in t["in_caps"]) - 25.0
-    wires.append((vin, [(in_left_x, vin_y), (vin_x_pin, vin_y)]))
+    if t.get("l_in"):
+        l_in = t["l_in"]
+        vin_raw = t["vin_raw"]
+        llx, lly = term(l_in, vin_raw)
+        lrx, lry = term(l_in, vin)
+        vin_y = lry
+        wires.append((vin, [(lrx, vin_y), (vin_x_pin, vin_y)]))
+        wires.append((vin_raw, [(llx, lly), (llx - 20.0, lly), (llx - 20.0, lly + 15.0)]))
+        flags.append((vin_raw, (llx - 20.0, lly + 15.0), "up"))
+    else:
+        in_left_x = min(term(c, vin)[0] for c in t["in_caps"]) - 25.0
+        wires.append((vin, [(in_left_x, vin_y), (vin_x_pin, vin_y)]))
+        wires.append((vin, [(in_left_x, vin_y), (in_left_x, vin_y + 15.0)]))
+        flags.append((vin, (in_left_x, vin_y + 15.0), "up"))
     for px, py in vin_pts:
         if abs(py - vin_y) > 0.1:
             wires.append((vin, [(px, py), (px - 15.0, py), (px - 15.0, vin_y)]))
     for c in t["in_caps"]:
         cx, cy = term(c, vin)
         wires.append((vin, [(cx, cy), (cx, vin_y)]))
-    wires.append((vin, [(in_left_x, vin_y), (in_left_x, vin_y + 15.0)]))
-    flags.append((vin, (in_left_x, vin_y + 15.0), "up"))
 
-    # Right VOUT horizontal bus tying all VOUT pins + output caps + VOUT flag
+    # Right VOUT horizontal bus tying all VOUT pins + output caps + optional TP + VOUT flag
     vout_pts = [tip(ref, k) for k in vout_pins]
     vout_y = max(y for _, y in vout_pts)
     vout_x_pin = max(x for x, _ in vout_pts)
-    out_right_x = max(term(c, vout)[0] for c in t["out_caps"]) + 25.0
-    wires.append((vout, [(vout_x_pin, vout_y), (out_right_x, vout_y)]))
+    out_xs: list[float] = [vout_x_pin + 25.0]
     for px, py in vout_pts:
         if abs(py - vout_y) > 0.1:
             wires.append((vout, [(px, py), (px + 15.0, py), (px + 15.0, vout_y)]))
     for c in t["out_caps"]:
         cx, cy = term(c, vout)
         wires.append((vout, [(cx, cy), (cx, vout_y)]))
+        out_xs.append(cx)
+    for tp_ref in (t.get("tp_out") or []):
+        tpx, tpy = term(tp_ref, vout)
+        tgx, tgy = term(tp_ref, gnd)
+        if abs(tpx - tgx) < 1.0:
+            # Same-side left-facing 2-pin header (rot=0): step cleanly LEFT (-15) then UP to vout_y!
+            tx = tpx - 15.0
+            wires.append((vout, [(tpx, tpy), (tx, tpy), (tx, vout_y)]))
+            out_xs.append(tx)
+        else:
+            wires.append((vout, [(tpx, tpy), (tpx, vout_y)]))
+            out_xs.append(tpx)
+    out_right_x = max(out_xs) + 25.0
+    wires.append((vout, [(vout_x_pin, vout_y), (out_right_x, vout_y)]))
     wires.append((vout, [(out_right_x, vout_y), (out_right_x, vout_y + 15.0)]))
     flags.append((vout, (out_right_x, vout_y + 15.0), "up"))
 
-    # Shared bottom GND bus tying IC GND + all input/output caps cleanly
+    # Shared bottom GND bus tying IC GND + all input/output caps + optional TP cleanly
     cap_gnds = [term(c, gnd) for c in [*t["in_caps"], *t["out_caps"]]]
-    gnd_bus_y = min(y for _, y in cap_gnds) - 20.0
-    min_gx = min(x for x, _ in cap_gnds)
-    max_gx = max(x for x, _ in cap_gnds)
+    tp_gnd_entries: list[tuple[float, float, bool]] = []
+    for tp_ref in (t.get("tp_out") or []):
+        tpx, _ = term(tp_ref, vout)
+        tgx, tgy = term(tp_ref, gnd)
+        tp_gnd_entries.append((tgx, tgy, abs(tpx - tgx) < 1.0))
+    all_gnd_ys = [y for _, y in cap_gnds] + [y for _, y, _ in tp_gnd_entries]
+    gnd_bus_y = min(all_gnd_ys) - 20.0
+    min_gx = min([x for x, _ in cap_gnds] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnd_entries])
+    max_gx = max([x for x, _ in cap_gnds] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnd_entries])
     for gx, gy in cap_gnds:
         wires.append((gnd, [(gx, gy), (gx, gnd_bus_y)]))
+    for gx, gy, same_side in tp_gnd_entries:
+        if same_side:
+            tx = gx - 20.0
+            wires.append((gnd, [(gx, gy), (tx, gy), (tx, gnd_bus_y)]))
+        else:
+            wires.append((gnd, [(gx, gy), (gx, gnd_bus_y)]))
     for k in gnd_pins:
         px, py = tip(ref, k)
         side = -1.0 if px <= points[ref][k]["cx"] else 1.0
@@ -1672,14 +1739,14 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         ref for ref, p in parts.items()
         if p["ref_prefix"] == "U" and SYNC_BUCK_MPN_RE.search(f"{p.get('mpn') or ''} {p.get('value') or ''}")
     ]
-    if len(ics) != 1 or len(parts) < 4 or len(parts) > 14:
+    if len(ics) != 1 or len(parts) < 4 or len(parts) > 18:
         return None
     u_ref = ics[0]
     u_pins = {str(k): str(v).strip().upper() for k, v in (parts[u_ref]["pins"] or {}).items()}
     if not {"1", "2", "3", "4", "5"} <= set(u_pins):
         return None
     rows = _two_pin_rows(parts)
-    inds = [r for r in rows if r.startswith("L")]
+    inds = [r for r in rows if r.startswith("L") and not r.startswith("LED")]
     if len(inds) != 1:
         return None
     l_ref = inds[0]
@@ -1740,14 +1807,28 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
                     r_en_rail = other
                     break
     r_en_pd = _between(rows, ("R",), en_net, gnd) if (en_net and en_net != vin_net and not _is_pwr(en_net)) else []
+    # Optional power indicator LED (VOUT -> R_led -> mid -> LED -> GND) & output test point (TP across VOUT/GND)
+    led_pair: tuple[str, str, str] | None = None
+    for lr in rows:
+        if lr.startswith(("LED", "D")) and gnd in rows[lr].values():
+            mid_n = next((v for v in rows[lr].values() if v != gnd), "")
+            if mid_n and mid_n != vout_net:
+                r_cands = _between(rows, ("R",), vout_net, mid_n)
+                if r_cands and r_cands[0] not in {*r_top, *r_bot, *r_en, *r_en_pd}:
+                    led_pair = (r_cands[0], lr, mid_n)
+                    break
+    tp_out = [r for r in rows if r.startswith("TP") and vout_net in rows[r].values() and gnd in rows[r].values()]
     r_sense = [
         r for r in rows
         if r.startswith("R")
-        and r not in {*r_top, *r_bot, *r_en, *r_en_pd}
+        and r not in {*r_top, *r_bot, *r_en, *r_en_pd, *([led_pair[0]] if led_pair else [])}
         and vout_net in rows[r].values()
         and not any(_is_gnd(v) for v in rows[r].values())
     ]
-    covered = {u_ref, l_ref, *in_caps, *out_caps, *r_top, *r_bot, *c_ff, *r_en, *r_en_pd, *r_sense}
+    covered = {
+        u_ref, l_ref, *in_caps, *out_caps, *r_top, *r_bot, *c_ff, *r_en, *r_en_pd, *r_sense, *tp_out,
+        *([led_pair[0], led_pair[1]] if led_pair else []),
+    }
     if covered != set(parts.keys()):
         return None
 
@@ -1756,30 +1837,40 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
     u_rot = 180 if (vin_pin == "4" and sw_pin == "3") else 0
     placed: dict[str, tuple[float, float, int]] = {u_ref: (0.0, 0.0, u_rot)}
     for i, c_ref in enumerate(in_caps):
-        _put_2p(placed, rows, c_ref, -105.0 - i * 80.0, -45.0, vin_net)
+        _put_2p(placed, rows, c_ref, -90.0 - i * 55.0, -30.0, vin_net)
     if r_en:
-        _put_2p(placed, rows, r_en[0], -105.0 - len(in_caps) * 80.0, 35.0, r_en_rail)
+        _put_2p(placed, rows, r_en[0], -90.0 - len(in_caps) * 55.0, 25.0, r_en_rail)
     if r_en_pd:
-        _put_2p(placed, rows, r_en_pd[0], -105.0 - len(in_caps) * 80.0, -45.0, en_net)
+        _put_2p(placed, rows, r_en_pd[0], -90.0 - len(in_caps) * 55.0, -30.0, en_net)
 
     # Power inductor L immediately RIGHT of LX pin, aligned horizontally with LX (`y = +10` at rot=180)
     l_y = 10.0 if u_rot == 180 else -10.0
-    _put_2p(placed, rows, l_ref, 105.0, l_y, sw_net, horizontal=True)
+    _put_2p(placed, rows, l_ref, 90.0, l_y, sw_net, horizontal=True)
 
-    # Output capacitors vertically in a clean comb to the right of L
+    # Output capacitors vertically in a clean compact comb to the right of L
     for i, c_ref in enumerate(out_caps):
-        _put_2p(placed, rows, c_ref, 190.0 + i * 80.0, -45.0, vout_net)
+        _put_2p(placed, rows, c_ref, 165.0 + i * 55.0, -30.0, vout_net)
 
     # Feedback divider column to the right of output capacitors (R_top directly above R_bot!)
-    fb_x = 190.0 + max(1, len(out_caps)) * 80.0
+    fb_x = 165.0 + max(1, len(out_caps)) * 55.0
     if r_top:
         _put_2p(placed, rows, r_top[0], fb_x, -15.0, vout_net)
     if r_bot:
-        _put_2p(placed, rows, r_bot[0], fb_x, -85.0, fb_net)
+        _put_2p(placed, rows, r_bot[0], fb_x, -70.0, fb_net)
+    right_cursor = fb_x + 55.0
     if c_ff:
-        _put_2p(placed, rows, c_ff[0], fb_x + 65.0, -15.0, vout_net)
+        _put_2p(placed, rows, c_ff[0], right_cursor, -15.0, vout_net)
+        right_cursor += 55.0
+    if led_pair:
+        _put_2p(placed, rows, led_pair[0], right_cursor, -15.0, vout_net)
+        _put_2p(placed, rows, led_pair[1], right_cursor, -70.0, led_pair[2])
+        right_cursor += 55.0
+    for tp_ref in tp_out:
+        # Place 2-pin TP headers at rot=0 (pins facing LEFT) so wires never pierce TP body!
+        placed[tp_ref] = (right_cursor + 25.0, -30.0, 0)
+        right_cursor += 70.0
     if r_sense:
-        _put_2p(placed, rows, r_sense[0], fb_x + (125.0 if c_ff else 80.0), l_y, vout_net, horizontal=True)
+        _put_2p(placed, rows, r_sense[0], right_cursor + 15.0, l_y, vout_net, horizontal=True)
 
     topo = {
         "kind": "sync_buck",
@@ -1805,6 +1896,8 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
         "r_en_rail": r_en_rail,
         "r_en_pd": r_en_pd,
         "r_sense": r_sense,
+        "led_pair": led_pair,
+        "tp_out": tp_out,
     }
     return placed, topo
 
@@ -1874,22 +1967,54 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
         cfx, cfy = term(t["c_ff"][0], vout)
         wires.append((vout, [(cfx, cfy), (cfx, vout_y)]))
         right_xs.append(cfx)
+    if t.get("led_pair"):
+        r_led, led_ref, led_mid = t["led_pair"]
+        rlx, rly = term(r_led, vout)
+        wires.append((vout, [(rlx, rly), (rlx, vout_y)]))
+        right_xs.append(rlx)
+        rmx, rmy = term(r_led, led_mid)
+        lmx, lmy = term(led_ref, led_mid)
+        wires.append((led_mid, [(rmx, rmy), (lmx, lmy)]))
+    for tp_ref in (t.get("tp_out") or []):
+        tpx, tpy = term(tp_ref, vout)
+        tgx, tgy = term(tp_ref, gnd)
+        if abs(tpx - tgx) < 1.0:
+            tx = tpx - 15.0
+            wires.append((vout, [(tpx, tpy), (tx, tpy), (tx, vout_y)]))
+            right_xs.append(tx)
+        else:
+            wires.append((vout, [(tpx, tpy), (tpx, vout_y)]))
+            right_xs.append(tpx)
     vout_end_x = max(right_xs) + 25.0
     wires.append((vout, [(l_vo_x, vout_y), (vout_end_x, vout_y)]))
     wires.append((vout, [(vout_end_x, vout_y), (vout_end_x, vout_y + 15.0)]))
     flags.append((vout, (vout_end_x, vout_y + 15.0), "up"))
 
-    # 4. Shared bottom GND bus tying U.GND + all input/output caps + R_bot
+    # 4. Shared bottom GND bus tying U.GND + all input/output caps + R_bot + optional LED & TP
     gnd_pts = [term(c, gnd) for c in [*t["in_caps"], *t["out_caps"]]]
     if t.get("r_bot"):
         gnd_pts.append(term(t["r_bot"][0], gnd))
     if t.get("r_en_pd"):
         gnd_pts.append(term(t["r_en_pd"][0], gnd))
-    gnd_bus_y = min(y for _, y in gnd_pts) - 20.0
-    min_gx = min(x for x, _ in gnd_pts)
-    max_gx = max(x for x, _ in gnd_pts)
+    if t.get("led_pair"):
+        gnd_pts.append(term(t["led_pair"][1], gnd))
+    tp_gnds: list[tuple[float, float, bool]] = []
+    for tp_ref in (t.get("tp_out") or []):
+        tpx, _ = term(tp_ref, vout)
+        tgx, tgy = term(tp_ref, gnd)
+        tp_gnds.append((tgx, tgy, abs(tpx - tgx) < 1.0))
+    all_ys = [y for _, y in gnd_pts] + [y for _, y, _ in tp_gnds]
+    gnd_bus_y = min(all_ys) - 20.0
+    min_gx = min([x for x, _ in gnd_pts] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnds])
+    max_gx = max([x for x, _ in gnd_pts] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnds])
     for gx, gy in gnd_pts:
         wires.append((gnd, [(gx, gy), (gx, gnd_bus_y)]))
+    for gx, gy, same_side in tp_gnds:
+        if same_side:
+            tx = gx - 20.0
+            wires.append((gnd, [(gx, gy), (tx, gy), (tx, gnd_bus_y)]))
+        else:
+            wires.append((gnd, [(gx, gy), (gx, gnd_bus_y)]))
     for gp in t["gnd_pins"]:
         px, py = tip(u_ref, gp)
         side = 1.0 if px >= points[u_ref][gp]["cx"] else -1.0
@@ -2127,7 +2252,7 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
         and USBC_MPN_RE.search(f"{p.get('mpn') or ''} {p.get('value') or ''}")
         and len(p.get("pins") or {}) >= 12
     ]
-    if len(cns) != 1 or len(parts) < 3 or len(parts) > 12:
+    if len(cns) != 1 or len(parts) < 3 or len(parts) > 16:
         return None
     cn_ref = cns[0]
     cpins = {str(k): str(v).strip().upper() for k, v in (parts[cn_ref]["pins"] or {}).items()}
@@ -2170,42 +2295,77 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
     vbus_out = cur_vbus
     caps_raw = _between(rows, ("C",), vbus_raw, gnd)
     caps_out = _between(rows, ("C",), vbus_out, gnd) if vbus_out != vbus_raw else []
+    tvs_out = _between(rows, ("D", "TVS"), vbus_out, gnd) if vbus_out != vbus_raw else []
+    # Optional VBUS sense divider (vbus_out -> vbus_sense_net -> gnd)
+    vs_div: tuple[str, str, str] | None = None
+    for r_top_c in rows:
+        if r_top_c.startswith("R") and r_top_c not in {*r_cc1, *r_cc2} and vbus_out in rows[r_top_c].values():
+            mid_n = next((v for v in rows[r_top_c].values() if v != vbus_out), "")
+            if mid_n and not _is_gnd(mid_n):
+                r_bots = [rb for rb in _between(rows, ("R",), mid_n, gnd) if rb not in {*r_cc1, *r_cc2}]
+                if r_bots:
+                    vs_div = (r_top_c, r_bots[0], mid_n)
+                    break
     esd_ics = [
         ref for ref, p in parts.items()
-        if p["ref_prefix"] == "U" and "USBLC6" in f"{p.get('mpn') or ''} {p.get('value') or ''}".upper()
+        if p["ref_prefix"] in {"U", "D"} and "USBLC6" in f"{p.get('mpn') or ''} {p.get('value') or ''}".upper()
     ]
-    esd_ref = esd_ics[0] if len(esd_ics) == 1 else None
+    esd_ref: str | None = None
+    esd_cc: str | None = None
+    for er in esd_ics:
+        enets = {str(v).strip().upper() for v in (parts[er]["pins"] or {}).values()}
+        if dp_raw and dp_raw in enets:
+            esd_ref = er
+        elif cc1_net in enets or cc2_net in enets:
+            esd_cc = er
+        elif esd_ref is None:
+            esd_ref = er
 
     covered = {
-        cn_ref, r_cc1[0], r_cc2[0], *caps_raw, *caps_out,
-        *([f_ref] if f_ref else []), *([d_ref] if d_ref else []), *([esd_ref] if esd_ref else []),
+        cn_ref, r_cc1[0], r_cc2[0], *caps_raw, *caps_out, *tvs_out,
+        *([f_ref] if f_ref else []), *([d_ref] if d_ref else []),
+        *([esd_ref] if esd_ref else []), *([esd_cc] if esd_cc else []),
+        *([vs_div[0], vs_div[1]] if vs_div else []),
     }
     if covered != set(parts.keys()):
         return None
 
     # Rotate TYPE-C-31-M-12 by 180° so all 12 signal/power pins face RIGHT directly toward F/D/USBLC6/CC!
     placed: dict[str, tuple[float, float, int]] = {cn_ref: (-150.0, 0.0, 180)}
-    # Top corridor (y = +105): VBUS -> F -> D -> C_out -> VBUS_5V UP
+    # Raise top power corridor cleanly above middle ESD corridor when both live in the same block!
+    top_rail_y = 115.0 if esd_ref else 75.0
+    top_shunt_y = top_rail_y - 35.0
     px_top = -30.0
     if f_ref:
-        _put_2p(placed, rows, f_ref, px_top, 105.0, vbus_raw, horizontal=True)
-        px_top += 90.0
+        _put_2p(placed, rows, f_ref, px_top, top_rail_y, vbus_raw, horizontal=True)
+        px_top += 80.0
     if d_ref:
         vbus_mid = next(v for v in rows[d_ref].values() if v != vbus_out)
-        _put_2p(placed, rows, d_ref, px_top, 105.0, vbus_mid, horizontal=True)
-        px_top += 90.0
+        _put_2p(placed, rows, d_ref, px_top, top_rail_y, vbus_mid, horizontal=True)
+        px_top += 80.0
     for i, c_r in enumerate(caps_raw):
-        _put_2p(placed, rows, c_r, -50.0 + i * 60.0, 50.0, vbus_raw)
-    for i, c_o in enumerate(caps_out):
-        _put_2p(placed, rows, c_o, px_top + 15.0 + i * 65.0, 60.0, vbus_out)
+        _put_2p(placed, rows, c_r, -50.0 + i * 55.0, top_shunt_y, vbus_raw)
+    shunt_x = px_top + 10.0
+    for tvs in tvs_out:
+        _put_2p(placed, rows, tvs, shunt_x, top_shunt_y, vbus_out)
+        shunt_x += 60.0
+    for c_o in caps_out:
+        _put_2p(placed, rows, c_o, shunt_x, top_shunt_y, vbus_out)
+        shunt_x += 60.0
+    if vs_div:
+        _put_2p(placed, rows, vs_div[0], shunt_x + 5.0, top_shunt_y + 5.0, vbus_out)
+        _put_2p(placed, rows, vs_div[1], shunt_x + 5.0, top_shunt_y - 55.0, vs_div[2])
 
-    # Middle corridor (y = -15): USBLC6-2SC6 flow-through ESD (clear below C_out GND!)
+    # Middle corridor (y = -25): USBLC6-2SC6 flow-through ESD (clear below C_out GND by >40 mil!)
     if esd_ref:
-        placed[esd_ref] = (75.0, -15.0, 0)
+        placed[esd_ref] = (95.0, -25.0, 0)
 
-    # Bottom corridor (y = -110): Dual 5.1kΩ CC1/CC2 pull-downs standing cleanly vertically!
-    _put_2p(placed, rows, r_cc1[0], -20.0, -110.0, cc1_net)
-    _put_2p(placed, rows, r_cc2[0], 55.0, -110.0, cc2_net)
+    # Bottom corridor (y = -115 decoupled, -145 with ESD): Dual 5.1kΩ CC1/CC2 pull-downs (+ optional CC ESD)
+    cc_y = -145.0 if (esd_ref or esd_cc) else -115.0
+    _put_2p(placed, rows, r_cc1[0], -20.0, cc_y, cc1_net)
+    _put_2p(placed, rows, r_cc2[0], 50.0, cc_y, cc2_net)
+    if esd_cc:
+        placed[esd_cc] = (200.0, cc_y, 0)
 
     topo = {
         "kind": "usbc_entry",
@@ -2221,6 +2381,9 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
         "f_ref": f_ref,
         "d_ref": d_ref,
         "esd_ref": esd_ref,
+        "esd_cc": esd_cc,
+        "tvs_out": tvs_out,
+        "vs_div": vs_div,
         "caps_raw": caps_raw,
         "caps_out": caps_out,
         "vbus_raw": vbus_raw,
@@ -2308,13 +2471,27 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
 
     out_y = cur_y
     out_end_x = cur_x + 30.0
-    for c_o in t["caps_out"]:
-        cx, cy = term(c_o, vbus_out)
+    for sh_ref in [*(t.get("tvs_out") or []), *t["caps_out"]]:
+        cx, cy = term(sh_ref, vbus_out)
         wires.append((vbus_out, [(cx, cy), (cx, out_y)]))
-        gx, gy = term(c_o, gnd)
+        gx, gy = term(sh_ref, gnd)
         wires.append((gnd, [(gx, gy), (gx, gy - 15.0)]))
         flags.append((gnd, (gx, gy - 15.0), "down"))
         out_end_x = max(out_end_x, cx + 25.0)
+    if t.get("vs_div"):
+        rt_v, rb_v, vs_net = t["vs_div"]
+        rtx, rty = term(rt_v, vbus_out)
+        wires.append((vbus_out, [(rtx, rty), (rtx, out_y)]))
+        out_end_x = max(out_end_x, rtx + 25.0)
+        rmx, rmy = term(rt_v, vs_net)
+        bmx, bmy = term(rb_v, vs_net)
+        wires.append((vs_net, [(rmx, rmy), (bmx, bmy)]))
+        tap_y = round((rmy + bmy) / 20.0) * 10.0
+        wires.append((vs_net, [(rmx, tap_y), (rmx + 30.0, tap_y)]))
+        ports.append((vs_net, (rmx + 30.0, tap_y), "OUT", 1))
+        bgx, bgy = term(rb_v, gnd)
+        wires.append((gnd, [(bgx, bgy), (bgx, bgy - 15.0)]))
+        flags.append((gnd, (bgx, bgy - 15.0), "down"))
     wires.append((vbus_out, [(cur_x, out_y), (out_end_x, out_y)]))
     wires.append((vbus_out, [(out_end_x, out_y), (out_end_x, out_y + 15.0)]))
     flags.append((vbus_out, (out_end_x, out_y + 15.0), "up"))
@@ -2337,40 +2514,32 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
 
     if t["esd_ref"]:
         esd = t["esd_ref"]
+        wire_usblc6_bridge(esd, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0)
         for _pk, pinfo in points[esd].items():
             enet = pinfo["net"]
-            if not _is_conn(enet):
+            if not _is_conn(enet) or _is_gnd(enet) or _is_pwr(enet):
                 continue
             px, py = pinfo["x"], pinfo["y"]
             eside = 1.0 if px >= pinfo["cx"] else -1.0
-            if enet.upper() == t["dp_raw"] and dp_pts:
+            if enet.upper() == t["dp_raw"] and dp_pts and eside < 0:
                 wires.append((enet, [(dp_bus_x, dp_pts[0][1]), (dp_bus_x, py), (px, py)]))
-            elif enet.upper() == t["dm_raw"] and dm_pts:
+            elif enet.upper() == t["dm_raw"] and dm_pts and eside < 0:
                 wires.append((enet, [(dm_bus_x, dm_pts[0][1]), (dm_bus_x, py), (px, py)]))
-            elif _is_gnd(enet):
-                gx = px + eside * 15.0
-                wires.append((enet, [(px, py), (gx, py), (gx, py - 25.0)]))
-                flags.append((enet, (gx, py - 25.0), "down"))
-            elif _is_pwr(enet):
-                vx = px + eside * 15.0
-                if enet.upper() == vbus_out:
-                    wires.append((enet, [(px, py), (vx, py), (vx, out_y)]))
-                else:
-                    wires.append((enet, [(px, py), (vx, py), (vx, py + 30.0)]))
-                    flags.append((enet, (vx, py + 30.0), "up"))
-            else:
-                tx = px + eside * 35.0
+            elif enet.upper() in {t["dp_raw"], t["dm_raw"]} and eside > 0:
+                tx = px + 45.0
                 wires.append((enet, [(px, py), (tx, py)]))
-                ports.append((enet, (tx, py), "BI", int(eside)))
+                ports.append((enet, (tx, py), "BI", 1))
     else:
+        # Decoupled CN1+CC block: exit DP at TOP DP pin (+15) and DM at BOTTOM DM pin (-15) -> 30 mil crisp gap!
+        port_x_dp = max(dp_bus_x, dm_bus_x) + 45.0
         if dp_pts:
-            tx = dp_bus_x + 30.0
-            wires.append((t["dp_raw"], [(dp_bus_x, dp_pts[0][1]), (tx, dp_pts[0][1])]))
-            ports.append((t["dp_raw"], (tx, dp_pts[0][1]), "BI", 1))
+            dp_exit_y = dp_pts[-1][1]
+            wires.append((t["dp_raw"], [(dp_bus_x, dp_exit_y), (port_x_dp, dp_exit_y)]))
+            ports.append((t["dp_raw"], (port_x_dp, dp_exit_y), "BI", 1))
         if dm_pts:
-            tx = dm_bus_x + 30.0
-            wires.append((t["dm_raw"], [(dm_bus_x, dm_pts[0][1]), (tx, dm_pts[0][1])]))
-            ports.append((t["dm_raw"], (tx, dm_pts[0][1]), "BI", 1))
+            dm_exit_y = dm_pts[0][1]
+            wires.append((t["dm_raw"], [(dm_bus_x, dm_exit_y), (port_x_dp, dm_exit_y)]))
+            ports.append((t["dm_raw"], (port_x_dp, dm_exit_y), "BI", 1))
 
     # 4. Bottom Corridor: CC1 -> R_cc1 -> GND; CC2 -> R_cc2 -> GND (independent 5.1kΩ!)
     cc1_x, cc1_y = tip(cn, t["cc1_pin"])
@@ -2381,8 +2550,10 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
     r2_bx, r2_by = term(t["r_cc2"], gnd)
     cc1_drop_x = cc1_x + 35.0
     cc2_drop_x = cc2_x + 65.0
-    wires.append((t["cc1_net"], [(cc1_x, cc1_y), (cc1_drop_x, cc1_y), (cc1_drop_x, r1_ty + 15.0), (r1_tx, r1_ty + 15.0), (r1_tx, r1_ty)]))
-    wires.append((t["cc2_net"], [(cc2_x, cc2_y), (cc2_drop_x, cc2_y), (cc2_drop_x, r2_ty + 25.0), (r2_tx, r2_ty + 25.0), (r2_tx, r2_ty)]))
+    r1_tap_y = r1_ty + 15.0
+    r2_tap_y = r2_ty + 35.0
+    wires.append((t["cc1_net"], [(cc1_x, cc1_y), (cc1_drop_x, cc1_y), (cc1_drop_x, r1_tap_y), (r1_tx, r1_tap_y), (r1_tx, r1_ty)]))
+    wires.append((t["cc2_net"], [(cc2_x, cc2_y), (cc2_drop_x, cc2_y), (cc2_drop_x, r2_tap_y), (r2_tx, r2_tap_y), (r2_tx, r2_ty)]))
     cc_gnd_y = min(r1_by, r2_by) - 15.0
     wires.append((gnd, [(r1_bx, r1_by), (r1_bx, cc_gnd_y)]))
     wires.append((gnd, [(r2_bx, r2_by), (r2_bx, cc_gnd_y)]))
@@ -2390,6 +2561,32 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
     mid_ccx = round((r1_bx + r2_bx) / 20.0) * 10.0
     wires.append((gnd, [(mid_ccx, cc_gnd_y), (mid_ccx, cc_gnd_y - 15.0)]))
     flags.append((gnd, (mid_ccx, cc_gnd_y - 15.0), "down"))
+    if t.get("esd_cc"):
+        ecc = t["esd_cc"]
+        bridge_info = wire_usblc6_bridge(ecc, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0, gnd_bus_y=cc_gnd_y)
+        if bridge_info["gnd_x"] > r2_bx:
+            wires.append((gnd, [(r2_bx, cc_gnd_y), (bridge_info["gnd_x"], cc_gnd_y)]))
+        for _pk, pinfo in points[ecc].items():
+            enet = pinfo["net"]
+            if not _is_conn(enet) or _is_gnd(enet) or _is_pwr(enet):
+                continue
+            px, py = pinfo["x"], pinfo["y"]
+            eside = 1.0 if px >= pinfo["cx"] else -1.0
+            if enet.upper() == t["cc1_net"] and eside < 0:
+                wires.append((enet, [(r1_tx, r1_tap_y), (px - 30.0, r1_tap_y), (px - 30.0, py), (px, py)]))
+            elif enet.upper() == t["cc2_net"] and eside < 0:
+                wires.append((enet, [(r2_tx, r2_tap_y), (px - 40.0, r2_tap_y), (px - 40.0, py), (px, py)]))
+            elif enet.upper() in {t["cc1_net"], t["cc2_net"]} and eside > 0:
+                tx = px + 45.0
+                wires.append((enet, [(px, py), (tx, py)]))
+                ports.append((enet, (tx, py), "BI", 1))
+    else:
+        # Decoupled CN1+CC block: emit crisp aligned right-side BI ports for USB_CC1 & USB_CC2 (20 mil gap!)
+        cc_port_x = r2_tx + 45.0
+        wires.append((t["cc1_net"], [(r1_tx, r1_tap_y), (cc_port_x, r1_tap_y)]))
+        ports.append((t["cc1_net"], (cc_port_x, r1_tap_y), "BI", 1))
+        wires.append((t["cc2_net"], [(r2_tx, r2_tap_y), (cc_port_x, r2_tap_y)]))
+        ports.append((t["cc2_net"], (cc_port_x, r2_tap_y), "BI", 1))
     return wires, flags, ports
 
 
@@ -2406,12 +2603,18 @@ def carbon_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
         hit = detector(parts)
         if hit is not None:
             return hit
+    hit_pat = pattern_block_layout(parts)
+    if hit_pat is not None:
+        return hit_pat
     return carbon_atomic_layout(parts)
 
 
 def carbon_block_wires(topo: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
     """Emit collision-free direct wires, flags, and Off-Page Connectors for a Carbon subcircuit."""
     kind = topo["kind"]
+    pat_res = pattern_block_wires(topo, points)
+    if pat_res is not None:
+        return pat_res
     if kind == "sync_buck":
         return _wire_sync_buck(topo, points)
     if kind == "ldo":

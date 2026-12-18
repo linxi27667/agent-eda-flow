@@ -236,9 +236,33 @@ if (action === 'export-epro2') {
     };
 }
 
+if (action === 'import-epro2-chunk') {
+    const transferId = String(args.transferId || '').trim();
+    const index = Number(args.index);
+    const total = Number(args.total);
+    const chunk = String(args.chunk || '');
+    if (!transferId || !Number.isInteger(index) || !Number.isInteger(total) || total < 1) {
+        return { ok: false, error: 'transferId, index, total, and chunk are required for import-epro2-chunk' };
+    }
+    if (!globalThis.__aef_epro2_chunks) globalThis.__aef_epro2_chunks = {};
+    if (index === 0 || !Array.isArray(globalThis.__aef_epro2_chunks[transferId])) {
+        globalThis.__aef_epro2_chunks[transferId] = new Array(total);
+    }
+    globalThis.__aef_epro2_chunks[transferId][index] = chunk;
+    return { ok: true, transferId, index, total, received: chunk.length };
+}
+
 if (action === 'import-epro2') {
     const friendlyName = String(args.friendlyName || '').trim();
-    const b64 = String(args.base64 || '');
+    let b64 = String(args.base64 || '');
+    const transferId = String(args.transferId || '').trim();
+    if (!b64 && transferId && globalThis.__aef_epro2_chunks && Array.isArray(globalThis.__aef_epro2_chunks[transferId])) {
+        try {
+            b64 = globalThis.__aef_epro2_chunks[transferId].join('');
+        } finally {
+            delete globalThis.__aef_epro2_chunks[transferId];
+        }
+    }
     if (!friendlyName || !b64) return { ok: false, error: 'friendlyName and base64 epro2 payload are required' };
     const ctx = await resolveTeamAndFolder(args.team || 'Personal', args.folder || null, !!args.createFolder);
     if (ctx.error) return { ok: false, ...ctx };

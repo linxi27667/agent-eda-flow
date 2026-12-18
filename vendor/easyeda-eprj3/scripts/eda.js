@@ -421,6 +421,16 @@ const pages = await pagesOf(); return pages.map((p) => ({ name: p.name }));`,
         { timeout: 60000 });
       for (let i = 0; i < pages.length; i += 1) {
         const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(i), { timeout: 120000 });
+        const hdr = r && r.base64 ? Buffer.from(String(r.base64).slice(0, 12), 'base64') : Buffer.alloc(0);
+        const isZip = hdr.length >= 4 && hdr[0] === 0x50 && hdr[1] === 0x4b && hdr[2] === 0x03 && hdr[3] === 0x04;
+        if (i === 0 && pages.length > 1 && isZip) {
+          // EasyEDA Pro V4.1+ packs ALL schematic pages into one ZIP on the first export call;
+          // avoid repeating N redundant full-project exports (up to 18x faster on 15+ sheet boards!).
+          const bundleFile = path.join(outDir, '_schematics_bundle.zip');
+          CLI.writeBase64(bundleFile, r.base64);
+          written.push({ file: bundleFile, size: r.size, bundle: true, pages: pages.map((p) => p.name) });
+          break;
+        }
         const safe = String(pages[i].name || `page-${i + 1}`).replace(/[\\/:*?"<>|]+/g, '_');
         const file = path.join(outDir, `${safe}${shotExt(r)}`);
         CLI.writeBase64(file, r.base64);

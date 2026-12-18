@@ -235,7 +235,11 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
         elif u_des.startswith("X"):
             lcsc_s = str(props.get("Supplier Part") or "").strip()
             fp_s = str(props.get("FootprintName") or "").strip()
-            crystals[des] = {"val_str": val_s or mpn, "mpn": mpn, "lcsc": lcsc_s, "footprint": fp_s, "pins": pins_clean}
+            # Exclude European/Chinese `X*` connector designators (e.g. GH125 / JST / HDR / WAFER) from crystal checks
+            if re.search(r"(?:CONN|HDR|HEADER|WAFER|JST|GH125|PH2\.0|XH2\.54|SH1\.0|PINHDR|SOCKET|JACK)", f"{mpn} {val_s} {fp_s}", re.IGNORECASE):
+                connectors[des] = {"mpn": mpn or val_s, "value": val_s, "footprint": fp_s, "pins": pins_clean}
+            else:
+                crystals[des] = {"val_str": val_s or mpn, "mpn": mpn, "lcsc": lcsc_s, "footprint": fp_s, "pins": pins_clean}
         elif u_des.startswith("U"):
             ics[des] = {"mpn": mpn or val_s, "pins": pins_clean}
         elif u_des.startswith(("CN", "J", "USB", "RJ", "SIM")) and not u_des.startswith("JP"):

@@ -46,6 +46,8 @@ class PlacementUpdate:
     silk_y: float | None = None
     silk_angle: float = 0.0
     silk_mirror: bool | None = None
+    silk_visible: bool | None = None
+    silk_font_size: float | None = None
 
 
 @dataclass
@@ -110,6 +112,7 @@ class PcbPatch:
     pours: list[PourSpec] = field(default_factory=list)
     board_size_mil: tuple[float, float] | None = None
     board_corner_radius_mil: float = 0.0
+    board_outline_polygon: list[tuple[float, float]] | None = None
     component_metadata_parents: dict[str, str] = field(default_factory=dict)
 
 
@@ -256,47 +259,66 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     existing["value"] = body.get("value")
                     rec_by_id.pop(key)
 
-    # Optional board outline resize (`board_size_mil`) and/or rounded corner radius (`board_corner_radius_mil`)
-    if patch.board_size_mil is not None or patch.board_corner_radius_mil > 0.0:
+    # Optional custom polygon outline (`board_outline_polygon`), board resize (`board_size_mil`),
+    # and/or rounded corner radius (`board_corner_radius_mil`)
+    if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3) or patch.board_size_mil is not None or patch.board_corner_radius_mil > 0.0:
+        from .eprj3_parser import parse_path_points, points_bbox
+
         cr = round(max(0.0, float(patch.board_corner_radius_mil)), 3)
+        custom_poly_path = (
+            _polygon_to_v4_path(list(patch.board_outline_polygon))
+            if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3)
+            else None
+        )
+
+        def _make_outline_path(rx0_i: float, ry0_i: float, bw_i: float, bh_i: float, cr_i: float) -> list[Any]:
+            if custom_poly_path is not None:
+                return custom_poly_path
+            if cr_i > 0.0:
+                x0_i, y0_i = round(rx0_i, 3), round(ry0_i - bh_i, 3)
+                x1_i, y1_i = round(rx0_i + bw_i, 3), round(ry0_i, 3)
+                r_i = round(min(cr_i, bw_i * 0.45, bh_i * 0.45), 3)
+                return [
+                    round(x0_i + r_i, 3), y0_i, "L", round(x1_i - r_i, 3), y0_i,
+                    "ARC", 90, x1_i, round(y0_i + r_i, 3), "L", x1_i, round(y1_i - r_i, 3),
+                    "ARC", 90, round(x1_i - r_i, 3), y1_i, "L", round(x0_i + r_i, 3), y1_i,
+                    "ARC", 90, x0_i, round(y1_i - r_i, 3), "L", x0_i, round(y0_i + r_i, 3),
+                    "ARC", 90, round(x0_i + r_i, 3), y0_i,
+                ]
+            return ["R", round(rx0_i, 3), round(ry0_i, 3), round(bw_i, 3), round(bh_i, 3), 0, 0]
+
         updated_outline = False
         for key in ordered_ids:
             item = rec_by_id.get(key)
             if item and item[1] == "POLY" and item[3] and (int(item[3].get("layerId") or 0) == 11 or item[3].get("polyType") == "BOARD_OUTLINE"):
                 new_b = dict(item[3])
-                if patch.board_size_mil is not None:
-                    bw, bh = patch.board_size_mil
-                    rx0, ry0 = 0.0, round(bh, 3)
+                if custom_poly_path is not None:
+                    new_b["path"] = custom_poly_path
                 else:
-                    old_p = new_b.get("path")
-                    if isinstance(old_p, list) and len(old_p) >= 5 and old_p[0] == "R":
-                        rx0, ry0, bw, bh = float(old_p[1]), float(old_p[2]), float(old_p[3]), float(old_p[4])
+                    if patch.board_size_mil is not None:
+                        bw, bh = patch.board_size_mil
+                        rx0, ry0 = 0.0, round(bh, 3)
                     else:
-                        break
-                if cr > 0.0:
-                    x0, y0 = round(rx0, 3), round(ry0 - bh, 3)
-                    x1, y1 = round(rx0 + bw, 3), round(ry0, 3)
-                    r = round(min(cr, bw * 0.25, bh * 0.25), 3)
-                    rect_path = [
-                        round(x0 + r, 3), y0, "L", round(x1 - r, 3), y0,
-                        "ARC", 90, x1, round(y0 + r, 3), "L", x1, round(y1 - r, 3),
-                        "ARC", 90, round(x1 - r, 3), y1, "L", round(x0 + r, 3), y1,
-                        "ARC", 90, x0, round(y1 - r, 3), "L", x0, round(y0 + r, 3),
-                        "ARC", 90, round(x0 + r, 3), y0,
-                    ]
-                else:
-                    rect_path = ["R", round(rx0, 3), round(ry0, 3), round(bw, 3), round(bh, 3), 0, 0]
-                new_b["path"] = rect_path
+                        old_p = new_b.get("path")
+                        if isinstance(old_p, list) and len(old_p) >= 5 and old_p[0] == "R":
+                            rx0, ry0, bw, bh = float(old_p[1]), float(old_p[2]), float(old_p[3]), float(old_p[4])
+                        else:
+                            old_pts = parse_path_points(old_p)
+                            if not old_pts:
+                                break
+                            ox1, oy1, ox2, oy2 = points_bbox(old_pts)
+                            rx0, ry0, bw, bh = ox1, oy2, ox2 - ox1, oy2 - oy1
+                    new_b["path"] = _make_outline_path(rx0, ry0, bw, bh, cr)
                 rec_by_id[key] = (item[0], item[1], item[2], new_b)
                 updated_outline = True
                 break
-        if not updated_outline and patch.board_size_mil is not None:
-            bw, bh = patch.board_size_mil
-            rect_path = (
-                ["R", 0, round(bh, 3), round(bw, 3), round(bh, 3), 0, 0, cr]
-                if cr > 0.0
-                else ["R", 0, round(bh, 3), round(bw, 3), round(bh, 3), 0, 0]
-            )
+        if not updated_outline and (custom_poly_path is not None or patch.board_size_mil is not None):
+            if custom_poly_path is not None:
+                rect_path = custom_poly_path
+            else:
+                assert patch.board_size_mil is not None
+                bw, bh = patch.board_size_mil
+                rect_path = _make_outline_path(0.0, round(bh, 3), bw, bh, cr)
             nid = _rand_id()
             ordered_ids.append(nid)
             rec_by_id[nid] = (
@@ -338,6 +360,14 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
             nab["mirror"] = bool(pupd.silk_mirror) if pupd.silk_mirror is not None else (int(pupd.layer_id) == 2)
             nab["origin"] = "CENTER_MIDDLE"
+            if pupd.silk_visible is not None:
+                nab["valueVisible"] = bool(pupd.silk_visible)
+                if "showValue" in nab:
+                    nab["showValue"] = bool(pupd.silk_visible)
+            if pupd.silk_font_size is not None and pupd.silk_font_size > 0.0:
+                fs = round(float(pupd.silk_font_size), 1)
+                nab["fontSize"] = fs
+                nab["strokeWidth"] = round(max(4.0, min(8.0, fs * 0.14)), 1)
             rec_by_id[akey] = (t1, rt1, rid1, nab)
 
     # Clear existing unlocked copper/regions/pours (plus idempotent auto-generated EMC keepouts/slots) when requested

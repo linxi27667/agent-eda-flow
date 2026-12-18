@@ -146,10 +146,13 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
     p_plc.add_argument("--auto-plan", action="store_true", help="Automatically synthesize a Carbon-grade datasheet-v1 board-plan.auto.json before placing")
     p_plc.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
-    p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline to ~2.6x part area")
+    p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline from total component footprint area")
+    p_plc.add_argument("--corner-radius-mil", type=float, default=0.0, help="Optional rounded board corner radius in mil (e.g. 157.5 = 4.0mm)")
+    p_plc.add_argument("--compact", action="store_true", help="Enable tight high-density passive spacing and minimal board footprint")
+    p_plc.add_argument("--dual-side", action="store_true", help="Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Rule-driven 4-layer outer-copper router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
+    p_rt = sub.add_parser("pcb-route", help="Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
     p_rt.add_argument("--rescue-seconds", type=float, default=None, help="Optional fine-grid rescue budget; preserve and report the partial result on exhaustion")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
@@ -159,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
     p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
+    p_rt.add_argument("--max-passes", type=int, default=None, help="Optional explicit routing pass budget (honored without artificial caps)")
+    p_rt.add_argument("--timeout", type=int, default=None, help="Optional explicit router timeout in seconds")
     p_rt.add_argument("--json", action="store_true")
 
     p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Rule Route -> Silk -> Final Pour/DRC; NO EasyEDA native auto-place/auto-route)")
@@ -171,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
     p_auto.add_argument("--seed", type=int, default=42)
     p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
+    p_auto.add_argument("--compact", action="store_true", help="Enable tight high-density passive packing and minimal board footprint")
+    p_auto.add_argument("--dual-side", action="store_true", help="Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)")
+    p_auto.add_argument("--corner-radius-mil", type=float, default=0.0, help="Optional rounded board corner radius in mil (e.g. 118=3mm, 157.5=4mm, 196.85=5mm)")
     p_auto.add_argument("--svg", default=None, help="Optional output path for Red-Circle PCB audit SVG")
     p_auto.add_argument("--ibom", default=None, help="Optional output path for standalone ibom.html")
     p_auto.add_argument("--with-ground-stitch", action="store_true", help="Run collision-free 24.2/12.1 mil GND via stitching before final DRC")
@@ -182,18 +190,19 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
-    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route >=8mil-dam Dog-Bone fanouts, EP thermal vias, stitch ring & 4-layer POUR zones")
+    p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stitch ring & multi-layer (4L/6L/8L+) POUR zones")
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_pr.add_argument("--out", default=None, help="Optional output file path")
     p_pr.add_argument("--json", action="store_true")
 
-    p_slk = sub.add_parser("pcb-silk", help="Dual-mode Designator silkscreen solver (on-body-tight: IC body center + R133/R134 2-mil bracket hug; smt-outside: external courtyard)")
+    p_slk = sub.add_parser("pcb-silk", help="Dual-mode Designator silkscreen solver with high-density declutter policies (all / dense-clean / ic-only)")
     p_slk.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_slk.add_argument("--out", default=None, help="Optional output file path")
     p_slk.add_argument("--style", choices=["on-body-tight", "smt-outside"], default="on-body-tight", help="Silkscreen aesthetic mode (default: on-body-tight)")
+    p_slk.add_argument("--policy", choices=["all", "dense-clean", "ic-only"], default="all", help="High-density silkscreen policy: all (default), dense-clean (0-collision dense 0402 hide), ic-only")
     p_slk.add_argument("--json", action="store_true")
 
-    p_dsn = sub.add_parser("dsn-export", help="Export .eprj3 / .epro2 PCB to Specctra .dsn (4-layer outer-only lock + net-class rules)")
+    p_dsn = sub.add_parser("dsn-export", help="Export .eprj3 / .epro2 PCB to Specctra .dsn (multi-layer 2L/4L/6L/8L+ stackup & net-class rules)")
     p_dsn.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_dsn.add_argument("--out", required=True, help="Output .dsn file path")
     p_dsn.add_argument("--json", action="store_true")
@@ -496,10 +505,11 @@ def main(argv: list[str] | None = None) -> int:
     p_copn.add_argument("--doc", choices=["pcb", "sch", "none"], default="pcb", help="Initial document tab to focus inside the opened window")
     p_copn.add_argument("--json", action="store_true")
 
-    p_saud = sub.add_parser("sch-audit", help="6-gate schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, LEFT_TOP align, Bento overflow, off-sheet #D60000 panel)")
+    p_saud = sub.add_parser("sch-audit", help="9-gate schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, LEFT_TOP align, Bento overflow, symbol/port/flag collisions, off-sheet #D60000 panel)")
     p_saud.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
     p_saud.add_argument("--strict-opc", action="store_true", help="Fail if pentagon NetPorts are used instead of >>- Off-Page-Connectors")
     p_saud.add_argument("--require-panel", action="store_true", help="Fail if right-side off-sheet #D60000 PCB layout callout panel is missing")
+    p_saud.add_argument("--strict-visual", action="store_true", help="Hard-fail on ANY text overlap, wire-through-text hit, or power/GND flag collision (required before schematic delivery)")
     p_saud.add_argument("--json", action="store_true")
 
     p_spnl = sub.add_parser("sch-panel", help="Synthesize right-side off-sheet (x = sheet_w + 60) #000000 dashed + #D60000 bold-red PCB layout guidance panels")
@@ -593,6 +603,9 @@ def main(argv: list[str] | None = None) -> int:
             auto_resize_board=args.auto_resize_board,
             board_plan=bp,
             auto_plan=bool(args.auto_plan),
+            corner_radius_mil=float(args.corner_radius_mil or 0.0),
+            compact=bool(args.compact),
+            dual_side=bool(args.dual_side),
         )
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0 if pl_res.get("ok") else 1
@@ -611,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
             freerouting_jar=fjar,
             stackup_code=args.stackup,
             board_plan=bp,
+            max_passes=args.max_passes,
+            timeout_s=args.timeout,
         )
         for w in rt_res.get("stale_warnings") or []:
             print(w, file=sys.stderr)
@@ -667,6 +682,9 @@ def main(argv: list[str] | None = None) -> int:
                     board_plan_path=args.board_plan,
                     native_verify=args.native_verify,
                     with_ground_stitch=args.with_ground_stitch,
+                    compact=bool(args.compact),
+                    dual_side=bool(args.dual_side),
+                    corner_radius_mil=float(args.corner_radius_mil or 0.0),
                 )
         except (OSError, ValueError) as exc:
             al_res = {"ok": False, "error": str(exc)}
@@ -683,7 +701,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pcb-silk":
         op = Path(args.out) if args.out else None
-        sk_res = run_pcb_silk_file(Path(args.path), out_path=op, style=args.style)
+        sk_res = run_pcb_silk_file(Path(args.path), out_path=op, style=args.style, policy=args.policy)
         print(json.dumps(sk_res, ensure_ascii=False, indent=2))
         return 0
 
@@ -1192,6 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.path),
             strict_opc=args.strict_opc,
             require_offsheet_panel=args.require_panel,
+            strict_visual=args.strict_visual,
         )
         print(json.dumps(sa_res, ensure_ascii=False, indent=2))
         return 0 if sa_res["passed"] else 2

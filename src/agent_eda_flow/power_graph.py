@@ -23,6 +23,9 @@ ESP32_P4_STRAP_SOURCE = "ESP32-P4 datasheet §3.1 Strapping Pins (GPIO35/GPIO36 
 ESP32_C6_SOURCE = "ESP32-C6 QFN32 datasheet & Hardware Design Guidelines"
 ESP32_C6_STRAP_SOURCE = "ESP32-C6 datasheet §2.5 Strapping Pins (GPIO8/GPIO9 Joint Download Boot)"
 ESP32_C6_CLOCK_SOURCE = "ESP32-C6 Hardware Design Guidelines (40 MHz Crystal XTAL_P Series Component)"
+ESP32_S31_SOURCE = "ESP32-S31 QFN-80 Hardware Reference & Design Guidelines (Candis-S31 EVT1)"
+ESP32_S31_PSRAM_SOURCE = "ESP32-S31 QFN-80 In-Package Octal PSRAM Supply (VDD_PSRAM_1P8 = 1.8V via VDD_LDO_1P8 Pin 35)"
+ESP32_S31_CLOCK_SOURCE = "ESP32-S31 Hardware Design Guidelines (40 MHz Crystal XTAL_P Pin 79 Series Component)"
 
 P4_SDMMC_SLOT0_ROLES: dict[str, str] = {
     "80": "D0",
@@ -617,6 +620,113 @@ def solve_dc_power_graph(
                 if _register_rail(sol, propagate_fuses=False):
                     progressed = True
 
+        # 4c-2. ESP32-S31 Internal 1.8 V LDO Output (Pin 35 = VDD_LDO_1P8 -> nominal 1.8 V when SoC 3.3 V pins energized)
+        for ref in sorted(parts):
+            part = parts[ref]
+            if part.get("dnp"):
+                continue
+            mpn_u = str(part.get("mpn") or "").upper()
+            if "ESP32-S31" not in mpn_u:
+                continue
+            pmap = pins.get(ref, {})
+            ldo18_net = pmap.get("35", "")
+            if not _is_connected(ldo18_net) or ldo18_net in gnd_nets:
+                continue
+            s31_vdd_pins = ("11", "43", "54", "64", "77", "80")
+            soc_powered = any(
+                (rs := rails.get(pmap.get(vp, ""))) is not None and rs.nominal_v is not None and rs.nominal_v >= 2.5
+                for vp in s31_vdd_pins
+            )
+            if soc_powered:
+                sol = RailSolution(
+                    net=ldo18_net,
+                    nominal_v=1.8,
+                    kind="internal_ldo",
+                    source_label=f"ESP32-S31 internal VDD_LDO_1P8 ({ref}.35)",
+                    contributors=[ref],
+                    path=[f"{ref}.35"],
+                    reg_ref=ref,
+                )
+                if _register_rail(sol, propagate_fuses=False):
+                    progressed = True
+
+        # 4d. Load Switches (TPS22917), Fixed 5V Boost (ISL9113), and ESP Wearable PMIC (TG28)
+        for ref in sorted(parts):
+            part = parts[ref]
+            if part.get("dnp"):
+                continue
+            mpn_u = str(part.get("mpn") or "").upper()
+            pmap = pins.get(ref, {})
+            if "TPS22917" in mpn_u:
+                vin_net = pmap.get("1", "")
+                en_net = pmap.get("3", "")
+                vout_net = pmap.get("6", "")
+                if _is_connected(vin_net) and _is_connected(vout_net) and vout_net not in gnd_nets and en_net not in gnd_nets:
+                    vin_sol = rails.get(vin_net)
+                    if vin_sol is not None and vin_sol.nominal_v is not None:
+                        sol = RailSolution(
+                            net=vout_net,
+                            nominal_v=vin_sol.nominal_v,
+                            kind=vin_sol.kind,
+                            source_label=f"{vin_sol.source_label} via TPS22917 ({ref})",
+                            contributors=[*vin_sol.contributors, ref],
+                            path=[*vin_sol.path, f"{ref}.1->{ref}.6"],
+                            reg_ref=ref,
+                        )
+                        if _register_rail(sol, propagate_fuses=False):
+                            progressed = True
+            elif "ISL9113" in mpn_u:
+                vin_net = pmap.get("7", "")
+                en_net = pmap.get("5", "")
+                vout_net = pmap.get("2", "")
+                if _vin_is_energized(vin_net) and _is_connected(vout_net) and vout_net not in gnd_nets and en_net not in gnd_nets:
+                    sol = RailSolution(
+                        net=vout_net,
+                        nominal_v=5.0,
+                        kind="fixed",
+                        source_label=f"ISL9113 5.0V synchronous Boost ({ref})",
+                        contributors=[ref],
+                        path=[f"{ref}.7->{ref}.2"],
+                        reg_ref=ref,
+                    )
+                    if _register_rail(sol, propagate_fuses=False):
+                        progressed = True
+            elif "TG28" in mpn_u:
+                vbus_net = pmap.get("37", "")
+                bat_net = pmap.get("33", "")
+                vsys_net = pmap.get("34", "")
+                if (_vin_is_energized(vbus_net) or _is_connected(bat_net)) and _is_connected(vsys_net) and vsys_net not in gnd_nets:
+                    if _register_rail(
+                        RailSolution(
+                            net=vsys_net,
+                            nominal_v=3.8,
+                            kind="fixed",
+                            source_label=f"TG28 PMIC VSYS ({ref}.34)",
+                            contributors=[ref],
+                            path=[f"{ref}.34"],
+                            reg_ref=ref,
+                        ),
+                        propagate_fuses=False,
+                    ):
+                        progressed = True
+                    # TG28 ESP OTP defaults: DCDC1 (FB1 Pin 21) = 3.3 V, RTCLDO (Pin 28) = 3.0 V
+                    for pno_o, nom_v, lbl_o in (("21", 3.3, "DCDC1"), ("28", 3.0, "RTCLDO")):
+                        onet = pmap.get(pno_o, "")
+                        if _is_connected(onet) and onet not in gnd_nets:
+                            if _register_rail(
+                                RailSolution(
+                                    net=onet,
+                                    nominal_v=nom_v,
+                                    kind="fixed",
+                                    source_label=f"TG28 PMIC {lbl_o} ({ref}.{pno_o})",
+                                    contributors=[ref],
+                                    path=[f"{ref}.{pno_o}"],
+                                    reg_ref=ref,
+                                ),
+                                propagate_fuses=False,
+                            ):
+                                progressed = True
+
         if not progressed:
             break
 
@@ -1176,6 +1286,93 @@ def evaluate_device_power_rules(
                             "evidence": {
                                 "kind": "topology",
                                 "pin": "31",
+                                "net": xtal_p_net,
+                                "direct_crystals": direct_xtals,
+                            },
+                        }
+                    )
+
+        # ------------------------------------------------------------------
+        # ESP32-S31 (QFN-80) Supply, In-Package Octal PSRAM 1.8 V & XTAL_P Rules
+        # ------------------------------------------------------------------
+        elif "ESP32-S31" in mpn_u:
+            # 1) Main 3.3V IO/Analog rails (VDDPST_1..4, VDDA1..4: Pins 2,3,11,43,54,64,77,80)
+            rules_evaluated += 1
+            s31_3v3_pins = ("2", "3", "11", "43", "54", "64", "77", "80")
+            for spin in s31_3v3_pins:
+                snet = pmap.get(spin, "")
+                if not _is_connected(snet):
+                    continue
+                sol = rails.get(snet)
+                if sol is not None and sol.nominal_v is not None and (sol.nominal_v < 3.0 or sol.nominal_v > 3.6):
+                    findings.append(
+                        {
+                            "code": "S31_SUPPLY_RANGE",
+                            "ref": f"{ref}.{spin}",
+                            "message": f"ESP32-S31 pin {spin} receives nominal {sol.nominal_v:.3f} V, outside 3.0–3.6 V.",
+                            "source": ESP32_S31_SOURCE,
+                            "evidence": {
+                                "kind": sol.kind,
+                                "nominal_v": round(sol.nominal_v, 6),
+                                "recommended_v": [3.0, 3.6],
+                                "contributors": list(sol.contributors),
+                                "path": list(sol.path) + [f"{ref}.{spin}"],
+                            },
+                        }
+                    )
+
+            # 2) In-Package Octal PSRAM 1.8 V rail (Pins 30/34 = VDD_PSRAM_1P8_1/2, fed by Pin 35 VDD_LDO_1P8 or 1.8 V LDO)
+            rules_evaluated += 1
+            for ppin in ("30", "34"):
+                pnet = pmap.get(ppin, "")
+                if not _is_connected(pnet):
+                    continue
+                sol = rails.get(pnet)
+                if sol is not None and sol.nominal_v is not None and (sol.nominal_v < 1.65 or sol.nominal_v > 1.98):
+                    findings.append(
+                        {
+                            "code": "PSRAM_OVERVOLT" if sol.nominal_v > 1.98 else "PSRAM_UNDERVOLT",
+                            "ref": f"{ref}.{ppin}",
+                            "message": (
+                                f"ESP32-S31 in-package Octal PSRAM pin {ppin} (VDD_PSRAM_1P8) receives {sol.nominal_v:.3f} V "
+                                "(must be 1.65–1.98 V from internal VDD_LDO_1P8 Pin 35 or dedicated 1.8 V LDO)."
+                            ),
+                            "source": ESP32_S31_PSRAM_SOURCE,
+                            "evidence": {
+                                "kind": sol.kind,
+                                "nominal_v": round(sol.nominal_v, 6),
+                                "recommended_v": [1.65, 1.98],
+                                "contributors": list(sol.contributors),
+                                "path": list(sol.path) + [f"{ref}.{ppin}"],
+                            },
+                        }
+                    )
+
+            # 3) 40 MHz Crystal XTAL_P (Pin 79) Series Component Check (24 nH RF-harmonic inductor or 0-ohm placeholder)
+            xtal_p_net = pmap.get("79", "")
+            if _is_connected(xtal_p_net) and xtal_p_net not in gnd_nets:
+                rules_evaluated += 1
+                direct_xtals = [
+                    xref
+                    for xref in sorted(parts)
+                    if xref != ref
+                    and not parts[xref].get("dnp")
+                    and _is_crystal_part(xref, parts[xref])
+                    and xtal_p_net in set(pins.get(xref, {}).values())
+                ]
+                if direct_xtals:
+                    findings.append(
+                        {
+                            "code": "CLOCK_SERIES",
+                            "ref": f"{ref}.79",
+                            "message": (
+                                f"ESP32-S31 pin 79 (XTAL_P, net '{xtal_p_net}') connects directly to crystal {direct_xtals} "
+                                "without a series component (24 nH inductor or 0Ω resistor placeholder) per Espressif Hardware Design Guidelines."
+                            ),
+                            "source": ESP32_S31_CLOCK_SOURCE,
+                            "evidence": {
+                                "kind": "topology",
+                                "pin": "79",
                                 "net": xtal_p_net,
                                 "direct_crystals": direct_xtals,
                             },

@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .env_paths import detect_external_autorouters
-from .eprj3_parser import ParsedPcb, PcbPad, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbPad,
+    inset_board_polygon,
+    load_project_docs,
+    parse_pcb_from_docs,
+)
 from .pcb_audit import RF_NET_RE, is_hv_net_name
 from .pcb_writer import PcbPatch, TrackSpec, ViaSpec, write_pcb_patch
 
@@ -35,14 +41,28 @@ PLANE_NET_SET = {
     "VCC3V3",
     "VDD_3V3",
     "VCC_3V3",
+    "VDD_3V3_DIG",
+    "VCC_3V3_DIG",
+    "VDD_3V3_SYS",
+    "VCC_3V3_SYS",
+    "V3V3",
+    "V3V3_DIG",
+    "V3V3_SYS",
     "3V3",
     "+3V3",
     "3.3V",
     "VDD3V3_ETH",
+    "VDD_CORE",
+    "VCC_CORE",
+    "VDD_1V8",
+    "VCC_1V8",
     "VCC5V",
     "VDD5V",
     "VCC_5V",
     "VDD_5V",
+    "VDD_5V_SYS",
+    "VCC_5V_SYS",
+    "V5V",
     "VBUS",
     "VBUS_5V",
     "5V",
@@ -56,8 +76,23 @@ PLANE_NET_SET = {
 }
 
 
+def select_poured_gnd_nets(all_pads: list[PcbPad], existing_pours: list[Any] | None = None) -> set[str]:
+    """Return uppercase ground net names actually served by poured reference planes (never drop unpoured AGND!)."""
+    present = {p.net.upper() for p in all_pads if p.net and p.net.upper() in GND_PLANE_SET}
+    if not present:
+        return set()
+    poured_explicit = {
+        pr.net.upper()
+        for pr in (existing_pours or ())
+        if getattr(pr, "net", "") and pr.net.upper() in GND_PLANE_SET
+    }
+    if "GND" in present:
+        return {"GND"} | (poured_explicit & present)
+    return present
+
+
 def select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
-    """Pick at most ONE dominant non-GND core power rail for L3 plane pour so L3 never gets overlapping split islands."""
+    """Pick at most ONE dominant non-GND core power rail for inner power plane pour (ranked by pad count)."""
     counts: dict[str, int] = {}
     for p in all_pads:
         if not p.net:
@@ -68,10 +103,13 @@ def select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
     eligible = {n: c for n, c in counts.items() if c >= 4}
     if not eligible:
         return None
-    for pref in ("VDD3V3", "VCC3V3", "VDD_3V3", "VCC_3V3", "3V3", "+3V3"):
-        for n in eligible:
-            if n.upper() == pref:
-                return n
+    core_3v3 = {
+        "VDD_3V3_DIG", "VCC_3V3_DIG", "VDD_3V3_SYS", "VCC_3V3_SYS",
+        "VDD3V3", "VCC3V3", "VDD_3V3", "VCC_3V3", "V3V3", "V3V3_DIG", "V3V3_SYS", "3V3", "+3V3", "3.3V",
+    }
+    elig_3v3 = {n: c for n, c in eligible.items() if n.upper() in core_3v3}
+    if elig_3v3:
+        return max(elig_3v3.items(), key=lambda kv: (kv[1], kv[0]))[0]
     return max(eligible.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
 
@@ -193,11 +231,15 @@ def export_pcb_to_dsn(
     copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
     is_4layer = len(copper_ids) >= 4
     is_6plus = len(copper_ids) >= 6
-    # On 4-layer boards signals are strictly restricted to outer layers (L1/L4); on 6+ layer boards keep
-    # L2 (15) and L(N-1) (e.g. 18) as solid GND reference planes while allowing inner signal layers (e.g. 16, 17).
+    # On 4-layer boards signals are strictly restricted to outer layers (L1/L4); on 6-layer boards keep
+    # L2 (15) GND, L4 (17) PWR, and L5 (18) GND as solid reference planes while routing signals on L1/L3(16)/L6(2).
+    # On 8+ layer boards protect L2 (inner[0]) and L(N-1) (inner[-1]) plus middle power plane if 6L-style.
     if is_6plus:
         inner_ids = [lid for lid in copper_ids if 15 <= lid <= 46]
-        plane_lids = {inner_ids[0], inner_ids[-1]}
+        if len(copper_ids) == 6 and len(inner_ids) == 4:
+            plane_lids = {inner_ids[0], inner_ids[2], inner_ids[3]}  # L2(15)=GND, L4(17)=PWR, L5(18)=GND; L3(16)=SIG!
+        else:
+            plane_lids = {inner_ids[0], inner_ids[-1]}
         routing_layer_ids = [lid for lid in copper_ids if lid not in plane_lids]
     elif is_4layer:
         routing_layer_ids = [lid for lid in copper_ids if lid in {1, 2}]
@@ -205,26 +247,44 @@ def export_pcb_to_dsn(
         routing_layer_ids = copper_ids
     if not routing_layer_ids:
         routing_layer_ids = [1, 2]
+    routing_layer_set = set(routing_layer_ids)
     bx1, by1, bx2, by2 = pcb.board_bbox
     fab = board_plan.fabrication if board_plan else None
-    default_width = fab.min_track_mil if fab else 8.0
+    default_width = fab.min_track_mil if fab else (5.0 if is_6plus else 8.0)
     net_rules = {rule.name: rule for rule in board_plan.nets} if board_plan else {}
-    sig_via, pwr_via = "via_sig_24_12", "via_pwr_28_14"
-    sig_outer, pwr_outer = 24.2, 28.0
+    if is_6plus:
+        # JLCPCB 6+ layer FREE standard via capability: 0.35/0.20mm (~14/8 mil) signal, 0.50/0.25mm (~20/10 mil) power
+        sig_hole_floor, pwr_hole_floor = 8.0, 10.0
+        sig_outer_floor, pwr_outer_floor = 14.0, 20.0
+        sig_via, pwr_via = "via_mil_14p0_8p0", "via_mil_20p0_10p0"
+        sig_outer, pwr_outer = 14.0, 20.0
+    else:
+        sig_hole_floor, pwr_hole_floor = 12.1, 14.0
+        sig_outer_floor, pwr_outer_floor = 24.2, 28.0
+        sig_via, pwr_via = "via_sig_24_12", "via_pwr_28_14"
+        sig_outer, pwr_outer = 24.2, 28.0
     if fab:
         default_clearance_mil = fab.copper_clearance_mil
-        sig_hole, pwr_hole = max(12.1, fab.min_drill_mil), max(14.0, fab.min_drill_mil)
-        sig_outer = max(24.2, sig_hole + 2 * fab.min_annular_ring_mil)
-        pwr_outer = max(28.0, pwr_hole + 2 * fab.min_annular_ring_mil)
+        sig_hole = max(sig_hole_floor, fab.min_drill_mil)
+        pwr_hole = max(pwr_hole_floor, fab.min_drill_mil)
+        sig_outer = max(sig_outer_floor, sig_hole + 2 * fab.min_annular_ring_mil)
+        pwr_outer = max(pwr_outer_floor, pwr_hole + 2 * fab.min_annular_ring_mil)
         sig_via = f"via_mil_{sig_outer}_{sig_hole}".replace(".", "p")
         pwr_via = f"via_mil_{pwr_outer}_{pwr_hole}".replace(".", "p")
         boundary_inset_mil = fab.edge_clearance_mil
+    elif is_6plus and default_clearance_mil > 6.0:
+        default_clearance_mil = 4.5
     if min(bx2 - bx1, by2 - by1) <= 2 * boundary_inset_mil:
         raise ValueError("Board edge clearance leaves no routing area")
 
-    smd_clr = max(default_clearance_mil, 6.15) if is_4layer else default_clearance_mil
-    smd_via_clr = max(default_clearance_mil, 6.25) if is_4layer else max(default_clearance_mil, 8.0)
-    via_clr = max(default_clearance_mil, 6.15) if is_4layer else default_clearance_mil
+    if is_6plus:
+        smd_clr = max(default_clearance_mil, 4.5)
+        smd_via_clr = max(default_clearance_mil, 4.8)
+        via_clr = max(default_clearance_mil, 4.5)
+    else:
+        smd_clr = max(default_clearance_mil, 6.15) if is_4layer else default_clearance_mil
+        smd_via_clr = max(default_clearance_mil, 6.25) if is_4layer else max(default_clearance_mil, 8.0)
+        via_clr = max(default_clearance_mil, 6.15) if is_4layer else default_clearance_mil
 
     # Determine exact plane nets served by L2_GND + L3_PWR:
     # Both GND (L2_GND) and the dominant core power rail (e.g. VDD_3V3 on L3_PWR) are skipped in the
@@ -246,18 +306,11 @@ def export_pcb_to_dsn(
             direction = "horizontal" if lid == 1 else ("vertical" if lid == 2 else "off")
             structure.append(["layer", lname, ["type", "signal"], ["property", ["direction", direction]]])
 
-    b_coords = [
-        _fmt(bx1 + boundary_inset_mil),
-        _fmt(by1 + boundary_inset_mil),
-        _fmt(bx2 - boundary_inset_mil),
-        _fmt(by1 + boundary_inset_mil),
-        _fmt(bx2 - boundary_inset_mil),
-        _fmt(by2 - boundary_inset_mil),
-        _fmt(bx1 + boundary_inset_mil),
-        _fmt(by2 - boundary_inset_mil),
-        _fmt(bx1 + boundary_inset_mil),
-        _fmt(by1 + boundary_inset_mil),
-    ]
+    inset_poly = inset_board_polygon(pcb.board_outline, boundary_inset_mil, bbox=pcb.board_bbox)
+    b_coords: list[str] = []
+    for px_b, py_b in inset_poly:
+        b_coords.extend([_fmt(px_b), _fmt(py_b)])
+    b_coords.extend([_fmt(inset_poly[0][0]), _fmt(inset_poly[0][1])])
     structure.append(["boundary", ["path", "pcb", "0", *b_coords]])
     structure.extend(
         [
@@ -288,7 +341,7 @@ def export_pcb_to_dsn(
             _fmt(cx1 - 12), _fmt(cy2 + 12),
             _fmt(cx1 - 12), _fmt(cy1 - 12),
         ]
-        for lid in (1, 2):
+        for lid in routing_layer_ids:
             structure.append(["keepout", f"cutout_{idx}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *kpts]])
 
     # Footprint NPTH alignment holes/slots (e.g. Type-C mechanical bosses): EasyEDA Pro native DRC requires >= 11.8 mil
@@ -306,18 +359,22 @@ def export_pcb_to_dsn(
             structure.append(["keepout", f"fphole_{idx_h}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *oct_h]])
 
     for idx, reg in enumerate(pcb.regions):
-        if reg.layer_id not in {1, 2} or not reg.polygon:
+        if not reg.polygon:
+            continue
+        target_lids = routing_layer_ids if reg.layer_id == 12 else ([reg.layer_id] if reg.layer_id in routing_layer_set else [])
+        if not target_lids:
             continue
         if any(pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types):
             rpts: list[str] = []
             for px, py in reg.polygon:
                 rpts.extend([_fmt(px), _fmt(py)])
             rpts.extend([_fmt(reg.polygon[0][0]), _fmt(reg.polygon[0][1])])
-            structure.append(["keepout", f"reg_{idx}", ["polygon", LAYER_ID_TO_DSN[reg.layer_id], "0", *rpts]])
+            for t_lid in target_lids:
+                structure.append(["keepout", f"reg_{idx}_{t_lid}", ["polygon", LAYER_ID_TO_DSN[t_lid], "0", *rpts]])
 
     plane_skip_upper: set[str] = set()
     if is_4layer and skip_plane_nets_on_4layer:
-        plane_skip_upper |= GND_PLANE_SET
+        plane_skip_upper |= select_poured_gnd_nets(all_pads, pcb.pours)
         if primary_4l_pwr:
             plane_skip_upper.add(primary_4l_pwr.upper())
     extra_skip = set(skip_nets or ())
@@ -371,7 +428,7 @@ def export_pcb_to_dsn(
     #   for tracks AND `default_via` (~6.15 mil >= 5.98 mil Track-Via) for vias — NEVER double-inflate with a second via_keepout!
     via_ko_delta = max(0.0, via_clr - default_clearance_mil + 0.05)
     for idx_pt, pt in enumerate(protected_tracks or ()):
-        if pt.layer_id not in {1, 2}:
+        if pt.layer_id not in routing_layer_set:
             continue
         if pt.net and pt.net not in extra_skip and pt.net.upper() not in plane_skip_upper:
             continue
@@ -497,10 +554,13 @@ def export_pcb_to_dsn(
         else:
             default_nets.append(qnet)
 
+    default_route_layers = tuple(routing_layer_ids)
+
     def _make_class(cname: str, members: list[str], width: str, clr: str | None,
-                    via_name: str, layers: tuple[int, ...] = (1, 2)) -> list[Any]:
+                    via_name: str, layers: tuple[int, ...] | None = None) -> list[Any]:
+        eff_l = tuple(layers) if layers is not None else default_route_layers
         # Omit class-level clearance when equal to structure default so `<structure>`'s per-type
-        # `default_smd` / `smd_via` / `via_via` (>= 6.1 mil) rules are inherited instead of overridden!
+        # `default_smd` / `smd_via` / `via_via` rules are inherited instead of overridden!
         rule_node: list[Any] = ["rule", ["width", width]]
         if clr is not None:
             rule_node.append(["clearance", clr])
@@ -508,38 +568,57 @@ def export_pcb_to_dsn(
             "class",
             cname,
             *members,
-            ["circuit", ["use_layer", *(LAYER_ID_TO_DSN[lid] for lid in layers)], ["use_via", via_name]],
+            ["circuit", ["use_layer", *(LAYER_ID_TO_DSN[lid] for lid in eff_l if lid in LAYER_ID_TO_DSN)], ["use_via", via_name]],
             rule_node,
         ]
 
-    for i, (name, qname) in enumerate(explicit_nets):
-        rule = net_rules[name]
-        hv = is_hv_net_name(name)
-        rf = bool(RF_NET_RE.search(name))
-        required_width = 55.0 if hv else 13.3 if rf else default_width
-        required_clearance = 105.0 if hv else 7.5 if rf else default_clearance_mil
-        eff_clr = max(default_clearance_mil, required_clearance, elev_clr_map.get(name, 0.0))
+    def _rf_pad_layers(net_names_q: list[str]) -> tuple[int, ...]:
+        found: set[int] = set()
+        raw_set = {qn.strip('"') for qn in net_names_q}
+        for comp_rf in pcb.components.values():
+            for p_rf in comp_rf.pads:
+                if p_rf.net in raw_set and p_rf.layer_id in routing_layer_set:
+                    found.add(p_rf.layer_id)
+        if not found:
+            return (1,) if 1 in routing_layer_set else default_route_layers
+        return tuple(sorted(found))
+
+    # Compact identical explicit net-rule classes (`planned_N`) so 200+ planned nets emit ~4 classes
+    # instead of exploding Freerouting's O(C^2) clearance matrix!
+    planned_groups: dict[tuple[str, str | None, str, tuple[int, ...]], list[str]] = {}
+    for _name, qname in explicit_nets:
+        rule = net_rules[_name]
+        hv = is_hv_net_name(_name)
+        rf = bool(RF_NET_RE.search(_name))
+        required_width = 55.0 if hv else (7.0 if (rf and is_6plus) else (13.3 if rf else default_width))
+        required_clearance = 105.0 if hv else (6.0 if (rf and is_6plus) else (7.5 if rf else default_clearance_mil))
+        eff_clr = max(default_clearance_mil, required_clearance, elev_clr_map.get(_name, 0.0))
         clr_arg = _fmt(eff_clr) if (eff_clr > default_clearance_mil + 0.01 or not is_4layer) else None
-        eff_layers = (1,) if rf else rule.layers
-        network.append(_make_class(
-            f"planned_{i}", [qname], _fmt(max(default_width, required_width, rule.min_width_mil)),
-            clr_arg, pwr_via if hv else sig_via, eff_layers,
-        ))
-    for i_el, (_name_el, qname_el, clr_el) in enumerate(elevated_default_nets):
-        network.append(_make_class(
-            f"polish_{i_el}", [qname_el], _fmt(default_width), _fmt(max(default_clearance_mil, clr_el)), sig_via
-        ))
+        explicit_l = tuple(lid for lid in rule.layers if lid in routing_layer_set)
+        eff_layers = explicit_l if explicit_l else (_rf_pad_layers([qname]) if rf else default_route_layers)
+        w_str = _fmt(max(default_width, required_width, rule.min_width_mil))
+        v_str = pwr_via if hv else sig_via
+        planned_groups.setdefault((w_str, clr_arg, v_str, eff_layers), []).append(qname)
+    for i_pg, ((w_str, clr_arg, v_str, eff_layers), qnames) in enumerate(planned_groups.items()):
+        network.append(_make_class(f"planned_{i_pg}", qnames, w_str, clr_arg, v_str, eff_layers))
+
+    polish_groups: dict[str, list[str]] = {}
+    for _name_el, qname_el, clr_el in elevated_default_nets:
+        polish_groups.setdefault(_fmt(max(default_clearance_mil, clr_el)), []).append(qname_el)
+    for i_el, (clr_str_el, qnames_el) in enumerate(polish_groups.items()):
+        network.append(_make_class(f"polish_{i_el}", qnames_el, _fmt(default_width), clr_str_el, sig_via, default_route_layers))
     if default_nets:
         sig_clr_arg = None if is_4layer else _fmt(default_clearance_mil)
-        network.append(_make_class("sig_default", default_nets, _fmt(default_width), sig_clr_arg, sig_via))
+        network.append(_make_class("sig_default", default_nets, _fmt(default_width), sig_clr_arg, sig_via, default_route_layers))
     if rf_nets:
-        # RF 50-ohm microstrip stays strictly on TopLayer (0 signal vias, A9-07); 7.5 mil clears 0.5 mm QFN pad gap (8.6 mil)
-        network.append(_make_class("rf_50ohm", rf_nets, _fmt(max(13.3, default_width)), _fmt(max(7.5, default_clearance_mil)), sig_via, (1,)))
+        rf_w_eff = max(6.8 if is_6plus else 13.3, default_width)
+        rf_clr_eff = max(6.0 if is_6plus else 7.5, default_clearance_mil)
+        network.append(_make_class("rf_50ohm", rf_nets, _fmt(rf_w_eff), _fmt(rf_clr_eff), sig_via, _rf_pad_layers(rf_nets)))
     if pwr_nets:
-        power_width = max(default_width, 14.0) if fab else 24.0
-        network.append(_make_class("pwr_trunks", pwr_nets, _fmt(power_width), _fmt(max(default_clearance_mil, smd_clr)), pwr_via))
+        power_width = max(default_width, 14.0 if is_6plus else 14.0) if fab else (16.0 if is_6plus else 24.0)
+        network.append(_make_class("pwr_trunks", pwr_nets, _fmt(power_width), _fmt(max(default_clearance_mil, smd_clr)), pwr_via, default_route_layers))
     if hv_nets:
-        network.append(_make_class("hv_220vac", hv_nets, _fmt(max(55.0, default_width)), _fmt(max(105.0, default_clearance_mil)), pwr_via))
+        network.append(_make_class("hv_220vac", hv_nets, _fmt(max(55.0, default_width)), _fmt(max(105.0, default_clearance_mil)), pwr_via, (1, 2)))
 
     # Preserve explicitly locked tracks as protected wiring, plus optional unprotected initial ECO wiring!
     # Snap any wire endpoint within exact pin/via tolerance to the exact exported pin/via coordinate so
@@ -589,7 +668,7 @@ def export_pcb_to_dsn(
     wiring: list[Any] = ["wiring"]
     seen_prot_w: set[tuple[Any, ...]] = set()
     for t in (*[tr for tr in pcb.tracks if tr.locked], *(protected_tracks or ())):
-        if t.layer_id in {1, 2} and t.net in routed_net_set:
+        if t.layer_id in routing_layer_set and t.net in routed_net_set:
             sx1, sy1 = _snap_dsn_pt(t.net, t.x1, t.y1)
             sx2, sy2 = _snap_dsn_pt(t.net, t.x2, t.y2)
             if math.hypot(sx2 - sx1, sy2 - sy1) < 0.05:
@@ -607,7 +686,7 @@ def export_pcb_to_dsn(
                 ]
             )
     for t_in in initial_wiring_tracks or ():
-        if t_in.layer_id in {1, 2} and t_in.net in routed_net_set:
+        if t_in.layer_id in routing_layer_set and t_in.net in routed_net_set:
             sx1, sy1 = _snap_dsn_pt(t_in.net, t_in.x1, t_in.y1)
             sx2, sy2 = _snap_dsn_pt(t_in.net, t_in.x2, t_in.y2)
             if math.hypot(sx2 - sx1, sy2 - sy1) < 0.05:
@@ -782,7 +861,7 @@ def import_ses_to_project(
     is_6plus = len(copper_ids) >= 6
     if is_6plus:
         inner_ids = [lid for lid in copper_ids if 15 <= lid <= 46]
-        forbid_set = {inner_ids[0], inner_ids[-1]}
+        forbid_set = {inner_ids[0], inner_ids[2], inner_ids[3]} if (len(copper_ids) == 6 and len(inner_ids) == 4) else {inner_ids[0], inner_ids[-1]}
     else:
         forbid_set = {15, 16}
     parsed = parse_ses_routes(ses_path, forbid_inner_layers=is_4layer, forbid_layers=forbid_set)

@@ -166,8 +166,11 @@ def test_v370_companion_eext_extension_build_and_marketplace_validation() -> Non
         check=True,
     )
     rep = json.loads(proc.stdout)
+    from agent_eda_flow.si_pi_engine import JLCPCB_STACKUPS
+
     assert rep["ok"] is True, rep
-    assert rep["stackup_count"] == 17
+    assert rep["stackup_count"] == len(JLCPCB_STACKUPS)
+    assert rep["stackup_count"] >= 22
     assert rep["basic_part_count"] >= 45
     assert rep["errors"] == []
     assert Path(rep["archive"]).is_file()
