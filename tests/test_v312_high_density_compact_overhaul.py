@@ -524,7 +524,8 @@ def test_v314_carbon_a4_solid_grid_and_horizontal_topologies(tmp_path: Path):
     from agent_eda_flow.sch_builder import build_schematic_from_spec
     from agent_eda_flow.sch_patterns import pattern_block_layout
 
-    # 1. `preset: "carbon-a4"` builds a pure A4 sheet with crisp SOLID #333333 borders, 100/100 lint & 0 warnings
+    # 1. `preset: "carbon-a4"` builds a pure A4 sheet with crisp #000000 SHORT_DASH dashed borders (10-mil gutter),
+    # 100/100 lint & 0 warnings; `preset: "a4-solid"` remains available for opt-in SOLID shared borders.
     spec = {
         "board_name": "CarbonA4Smoke",
         "preset": "carbon-a4",
@@ -574,8 +575,30 @@ def test_v314_carbon_a4_solid_grid_and_horizontal_topologies(tmp_path: Path):
     assert len(sch_files) == 1
     sch_txt = sch_files[0].read_text(encoding="utf-8")
     assert re.search(r'"Page Size":"A4"', sch_txt)
-    assert '"strokeColor":"#333333"' in sch_txt
-    assert '"strokeStyle":"SOLID"' in sch_txt
+    assert '"strokeColor":"#000000"' in sch_txt
+    assert '"strokeStyle":"SHORT_DASH"' in sch_txt
+    # Verify adjacent dashed module frames keep a clean >=10-mil gutter (no double-struck overlapping dashes)
+    from agent_eda_flow.sch_engine import load_project_docs, parse_schematics_from_docs
+
+    dashed_rects = [
+        r
+        for r in parse_schematics_from_docs(load_project_docs(pdir))[0].rects
+        if r.x2 <= 1195.0 and r.stroke_style == "SHORT_DASH"
+    ]
+    assert len(dashed_rects) == 2
+    r0, r1 = dashed_rects[0], dashed_rects[1]
+    gap_x = max(r0.x1 - r1.x2, r1.x1 - r0.x2)
+    gap_y = max(r0.y1 - r1.y2, r1.y1 - r0.y2)
+    assert max(gap_x, gap_y) >= 10.0, f"Dashed frames overlap/touch: {dashed_rects}"
+
+    # Explicit opt-in `preset: "a4-solid"` keeps thin #333333 SOLID shared borders unlocked
+    solid_spec = {**spec, "board_name": "CarbonA4SolidOptIn", "preset": "a4-solid"}
+    solid_dir = tmp_path / "carbon_a4_solid"
+    solid_res = build_schematic_from_spec(solid_spec, solid_dir, use_client_lib=False, auto_hydrate=False)
+    assert solid_res["ok"], solid_res
+    solid_txt = next((solid_dir / "sch" / "Schematic1").glob("*.esch2")).read_text(encoding="utf-8")
+    assert '"strokeColor":"#333333"' in solid_txt
+    assert '"strokeStyle":"SOLID"' in solid_txt
 
     # 2. SYNC Buck with LED17 indicator must NOT miscount LED17 as a 2nd inductor
     buck_parts = {

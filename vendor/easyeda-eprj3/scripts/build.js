@@ -807,20 +807,21 @@ function main() {
     if (b.skipFrame) continue;
     const em = emitters.get(b.sheet);
     const bw = Math.abs(b.rect.x2 - b.rect.x1);
-    // Carbon / Industrial A4 Bento style: crisp thin #333333 SOLID shared-border grid (or #000000 SHORT_DASH) + #AA00AA header
+    // Carbon / Industrial A4 Bento style: crisp #000000 SHORT_DASH dashed module boxes (default) or thin #333333 SOLID shared borders + #AA00AA header
     const solidZone = zoneStroke === 'SOLID';
+    const tightZone = Boolean(design.frame && design.frame.tightGrid);
     em.addLines([E.schRectLine({
       x1: b.rect.x1, y1: b.rect.y1, x2: b.rect.x2, y2: b.rect.y2,
       ...(carbonZones ? {
         strokeColor: solidZone ? '#333333' : '#000000',
         strokeStyle: zoneStroke,
-        strokeWidth: solidZone ? 0.9 : 1.2
+        strokeWidth: solidZone ? 0.9 : (tightZone ? 1.0 : 1.2)
       } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     em.addLines([E.schTextLine({
       x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? 8 : 20),
-      value: b.title, fontSize: carbonZones ? (bw < 280 ? 11 : (solidZone ? 13 : 15)) : 14,
+      value: b.title, fontSize: carbonZones ? (bw < 280 ? 11 : ((solidZone || tightZone) ? 13 : 15)) : 14,
       ...(carbonZones ? { color: '#AA00AA', fontWeight: true, align: 'LEFT_TOP' } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);

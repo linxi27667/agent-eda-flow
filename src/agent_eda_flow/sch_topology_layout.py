@@ -1113,6 +1113,7 @@ def pack_printed_sheets(
     sch: dict, blocks: list[dict], source_sheets: list[int], sheet_names: list[str],
     groups: list[dict] | None, paper: tuple[int, int], *, paper_mode: str = "A3",
     tight_grid: bool = False,
+    frame_gutter: int | None = None,
     preserve_block_order: bool = False,
     sheet_papers: dict[str, tuple[int, int]] | None = None,
 ) -> list[str]:
@@ -1145,7 +1146,7 @@ def pack_printed_sheets(
 
     margin = 20 if tight_grid else 40
     bottom = 20 if tight_grid else 40
-    gutter = 0 if tight_grid else 10
+    gutter = int(frame_gutter) if frame_gutter is not None else (0 if tight_grid else 10)
     bounds: dict[int, tuple[int, int, int, int]] = {}
     for index, block in enumerate(blocks):
         frame = sch["frames"][str(index + 1)]
@@ -1162,9 +1163,9 @@ def pack_printed_sheets(
         p_right = math.floor((dim[0] - (20 if tight_grid else 35)) / 10) * 10
         p_usable_h = p_top - bottom
         # Native EasyEDA A4/A3 title table is 700 x 180 mil anchored at lower-right (x = width - 710, y = 13..193).
-        # Keep >= 17..20 mil crisp white breathing room around the title table even when gutter == 0!
-        tb_w = 710 if tight_grid else 690
-        tb_h = 190 if tight_grid else 205
+        # Keep >= 17..20 mil crisp white breathing room around the title table (exact 440/590 boundary for both gutter=0 & 10).
+        tb_w = (710 - gutter) if tight_grid else 690
+        tb_h = (190 - gutter) if tight_grid else 205
         p_title = (p_right - tb_w, p_usable_h - tb_h, p_right, p_usable_h)
         return p_top, p_right, p_usable_h, p_title
 
@@ -1173,6 +1174,7 @@ def pack_printed_sheets(
     ) -> list[list[tuple[int, int, int, int, int]]] | None:
         """Return list of pages, each containing `(block_index, dest_x, y_down, width, height)`."""
         _p_top, p_right, p_usable_h, p_title = _paper_geom(dim)
+        p_title_occ = (p_title[0] - gutter, p_title[1] - gutter, p_title[2], p_title[3]) if (tight_grid and gutter > 0) else p_title
         pages_occ: list[list[tuple[int, int, int, int]]] = [[]]
         pages_res: list[list[tuple[int, int, int, int, int]]] = [[]]
         for index in order:
@@ -1183,10 +1185,10 @@ def pack_printed_sheets(
                 if ordered and page_no < len(pages_occ) - 1:
                     continue
                 page = pages_occ[page_no] if page_no < len(pages_occ) else []
-                obstacles = [p_title, *page]
+                obstacles = [p_title_occ, *page]
                 cand_x_set = {margin, *(rx2 + gutter for _, _, rx2, _ in page)}
-                if p_title[0] > margin:
-                    cand_x_set.add(p_title[0])
+                if p_title_occ[0] > margin:
+                    cand_x_set.add(p_title_occ[0])
                 candidates_x = sorted(cand_x_set)
                 candidates_y = sorted({0, *(ry2 + gutter for _, _, _, ry2 in page)})
                 if col_first:
@@ -3228,7 +3230,7 @@ def route_datasheet_schematic_wires(
     # Compute crisp non-overlapping Bento frames wrapping each block (and resolve any tight edge overlap for L005=0!)
     frames_out: dict[str, list[float]] = {}
     block_sheet_map = {b_idx: int(norm_blocks[b_idx]["sheet"]) for b_idx in range(len(norm_blocks))}
-    f_pad_x = 5.0 if tight_frames else (12.0 if compact_frames else 25.0)
+    f_pad_x = 10.0 if tight_frames else (12.0 if compact_frames else 25.0)
     f_pad_bot = 5.0 if tight_frames else (12.0 if compact_frames else 20.0)
     f_pad_top = 22.0 if tight_frames else (34.0 if compact_frames else 50.0)
     for b_idx, pts in block_extents.items():

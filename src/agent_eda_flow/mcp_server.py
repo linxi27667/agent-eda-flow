@@ -706,7 +706,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_sch_build",
-        "description": "Build a schema-valid multi-sheet .eprj3 schematic + right-side #D60000 PCB panels from an Agent-authored spec. Recommended: preset='carbon-a4' (compact A4-first 1170x825, crisp thin solid shared borders, 11+ Left->Right datasheet topologies, zero vertical poles/floating sticks). Supports per-block keep_intact/layout ([x,y,rot]), auto_decompose=false, A4/A3/A2/A1/A4-A3 paper, 0402/0603 JLCPCB Basic auto-binding, 100% live SYS_LIB symbols & immediate canvas/PinMux/physics verification.",
+        "description": "Build a schema-valid multi-sheet .eprj3 schematic + right-side #D60000 PCB panels from an Agent-authored spec. Recommended: preset='carbon-a4' (compact A4-first 1170x825, crisp #000000 SHORT_DASH dashed module frames w/ clean 10-mil inter-block gutter; 'a4-solid' / frame.zoneStroke='SOLID' also supported, 11+ Left->Right datasheet topologies, zero vertical poles/floating sticks). Supports per-block keep_intact/layout ([x,y,rot]), auto_decompose=false, A4/A3/A2/A1/A4-A3 paper, 0402/0603 JLCPCB Basic auto-binding, 100% live SYS_LIB symbols & immediate canvas/PinMux/physics verification.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -915,7 +915,7 @@ def build_schematic_from_spec(
     if not isinstance(frame_options, dict):
         raise ValueError("frame must be an object")
     preset = str(spec.get("preset") or frame_options.get("preset") or "").strip().lower()
-    compact_a4_mode = preset in {"carbon-a4", "a4-compact", "a4-solid", "a4", "compact"}
+    compact_a4_mode = preset in {"carbon-a4", "a4-compact", "a4-dashed", "a4-solid", "a4", "compact"}
     carbon_auto = compact_a4_mode or preset in {"carbon", "carbon-auto", "carbon-a4-a3"}
     carbon_a3 = preset == "carbon-a3"
     carbon_mode = carbon_a3 or carbon_auto
@@ -923,7 +923,7 @@ def build_schematic_from_spec(
         frame_options.setdefault("paper", "A4-A3")
         frame_options.setdefault("cleanSchematic", True)
         frame_options.setdefault("zoneStyle", "carbon")
-        frame_options.setdefault("zoneStroke", "SOLID")
+        frame_options.setdefault("zoneStroke", "SOLID" if preset == "a4-solid" else "SHORT_DASH")
         frame_options.setdefault("tightGrid", True)
         frame_options.setdefault("autoPack", True)
     elif carbon_auto:
@@ -1494,10 +1494,18 @@ def build_schematic_from_spec(
                     sp_tag = str(sp_v).strip().upper()
                     if sp_tag in paper_limits and sp_tag != "A4-A3":
                         resolved_sheet_papers[str(sp_k)] = paper_limits[sp_tag]
+            zone_stroke_upper = str(frame_options.get("zoneStroke") or "SHORT_DASH").strip().upper()
+            raw_gutter = frame_options.get("zoneGutter")
+            resolved_gutter = (
+                int(raw_gutter)
+                if isinstance(raw_gutter, (int, float))
+                else (0 if (tight_grid and zone_stroke_upper == "SOLID") else 10)
+            )
             built_sheet_names = pack_printed_sheets(
                 draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
                 paper_mode=paper,
                 tight_grid=tight_grid,
+                frame_gutter=resolved_gutter,
                 preserve_block_order=preserve_order,
                 sheet_papers=resolved_sheet_papers or None,
             )
