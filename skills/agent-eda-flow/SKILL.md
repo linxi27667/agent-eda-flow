@@ -1,6 +1,6 @@
 ---
 name: agent-eda-flow
-description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v2.0.0, 51 CLI / 53 MCP + 16 篇实战手册): AI-First 零束缚协同底座（v3.19），提供 PCB 空间 X 光透视（pcb-inspect）、任意 N 顶点多轨分块电源平面（--split-power / --agnd-island + 跨缝审计 + 多轨垂直电源过孔）、自由层角色/单网自定义过孔、Carbon-A4 紧凑细实线水平流原理图引擎、双面高密圆角/多边形板框、2L–12L 叠层、100% 实时 SYS_LIB 与 P0_UNROUTED_NET 零假绿灯签核，严格禁止嘉立创自带自动布局/自动布线。"
+description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v2.0.0, 51 CLI / 53 MCP + 16 篇实战手册): AI-First 零束缚协同与高速商业级 SI/PI 底座（v3.20），提供真耦合差分对预布与对称过孔、高速总线等长蛇形、3W 护城河与伴随回流过孔、PCB 空间/时序 X 光透视（pcb-inspect --view power|timing）、任意 N 顶点多轨分块电源平面（--split-power / --agnd-island + 跨缝与边界夹伤审计）、Carbon-A4 紧凑细实线水平流原理图、双面高密圆角/多边形板框、2L–12L 叠层、100% 实时 SYS_LIB 与 P0_UNROUTED_NET 零假绿灯签核，严格禁止嘉立创自带自动布局/自动布线。"
 ---
 
 # `agent-eda-flow` — Agent 主导「纯 A4 水平流原理图 → 双面紧凑圆角/异形多叠层 PCB → 规则布线 → 丝印 → 终调签核」全流程技能（`v2.0.0`）
@@ -57,6 +57,7 @@ uv run agent-eda pcb-silk --path <EPRJ3_OR_EPRO2> --style on-body-tight --policy
 uv run agent-eda review          --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle --html <OUT_DIR>/workbench.html --compact
 uv run agent-eda lens            --path <EPRJ3_OR_EPRO2> --focus active_ics --out <OUT_DIR>/lens_contact_sheet.svg
 uv run agent-eda pcb-inspect     --path <EPRJ3_OR_EPRO2> --view power
+uv run agent-eda pcb-inspect     --path <EPRJ3_OR_EPRO2> --view timing
 uv run agent-eda pcb-pour        --path <EPRJ3_OR_EPRO2> --split-power --plan <BOARD_PLAN_JSON>
 uv run agent-eda ground-stitch   --path <EPRJ3_OR_EPRO2>
 uv run agent-eda pcb-patch       --path <EPRJ3_OR_EPRO2> --patch <SURGICAL_PATCH_JSON> --verify-drc

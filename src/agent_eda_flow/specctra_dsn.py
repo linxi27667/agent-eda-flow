@@ -226,6 +226,7 @@ def export_pcb_to_dsn(
     initial_wiring_vias: list[ViaSpec] | None = None,
     locked_wiring_nets: set[str] | None = None,
     elevated_clearance_nets: dict[str, float] | None = None,
+    protected_track_clearance_map: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Export `ParsedPcb` to a Specctra `.dsn` file with 4-layer outer-only signal lock & net classes."""
     copper_ids = sorted(lid for lid in pcb.layers if lid in LAYER_ID_TO_DSN) or [1, 2]
@@ -444,10 +445,12 @@ def export_pcb_to_dsn(
             for lid_vk in routing_layer_ids:
                 structure.append(["via_keepout", f"vk_{des_vk}_{s_tag}_{lid_vk}", ["polygon", LAYER_ID_TO_DSN[lid_vk], "0", *r_vk]])
 
-    # Emit protected pre-routed copper (locked crystal traces & pre-placed plane dogbones/vias) as exact keepouts:
-    # - `<keepout>` at exact copper half-width already enforces `default_clearance_mil` (~4.6 mil >= 4.02 mil Track-Track)
-    #   for tracks AND `default_via` (~6.15 mil >= 5.98 mil Track-Via) for vias — NEVER double-inflate with a second via_keepout!
+    # Emit protected pre-routed copper (locked crystal/diff/clock traces & pre-placed plane dogbones/vias) as exact keepouts:
+    # - `<keepout>` at exact copper half-width enforces `default_clearance_mil` for tracks & `default_via` for vias;
+    # - When `protected_track_clearance_map` specifies a 3W guard halo (e.g. 14–16 mil on pre-routed USB/audio diff pairs
+    #   or clocks), add a trimmed mid-body guard halo clear of pin escape zones so adjacent 0.5 mm QFP pins stay 100% open!
     via_ko_delta = max(0.0, via_clr - default_clearance_mil + 0.05)
+    prot_clr_map = protected_track_clearance_map or {}
     for idx_pt, pt in enumerate(protected_tracks or ()):
         if pt.layer_id not in routing_layer_set:
             continue
@@ -467,6 +470,35 @@ def export_pcb_to_dsn(
         c4 = (pt.x1 - ex_t - nx_t, pt.y1 - ey_t - ny_t)
         poly_s = [_fmt(c1[0]), _fmt(c1[1]), _fmt(c2[0]), _fmt(c2[1]), _fmt(c3[0]), _fmt(c3[1]), _fmt(c4[0]), _fmt(c4[1]), _fmt(c1[0]), _fmt(c1[1])]
         structure.append(["keepout", f"prot_trk_{idx_pt}", ["polygon", LAYER_ID_TO_DSN[pt.layer_id], "0", *poly_s]])
+
+        # Optional 3W trunk guard halo (only on trunk body >= 32 mil clear of endpoints & foreign SMD pads!)
+        req_guard = prot_clr_map.get(pt.net, 0.0) if pt.net else 0.0
+        extra_halo = max(0.0, req_guard - default_clearance_mil)
+        if extra_halo >= 1.5 and seg_l >= 72.0:
+            trim = min(32.0, seg_l * 0.30)
+            gx1, gy1 = pt.x1 + ux_t * trim, pt.y1 + uy_t * trim
+            gx2, gy2 = pt.x2 - ux_t * trim, pt.y2 - uy_t * trim
+            ghw = hw_t + extra_halo
+            # Skip emitting guard halo if it would encroach on a nearby foreign SMD/THT pad fanout corridor
+            pad_conflict = False
+            for p_chk in all_pads:
+                if p_chk.net == pt.net or p_chk.layer_id not in {pt.layer_id, 12}:
+                    continue
+                if min(gx1, gx2) - ghw - 26.0 <= p_chk.x <= max(gx1, gx2) + ghw + 26.0 and min(gy1, gy2) - ghw - 26.0 <= p_chk.y <= max(gy1, gy2) + ghw + 26.0:
+                    ldx, ldy = gx2 - gx1, gy2 - gy1
+                    ll2 = max(1e-6, ldx * ldx + ldy * ldy)
+                    tt = max(0.0, min(1.0, ((p_chk.x - gx1) * ldx + (p_chk.y - gy1) * ldy) / ll2))
+                    if math.hypot(p_chk.x - (gx1 + tt * ldx), p_chk.y - (gy1 + tt * ldy)) < ghw + max(p_chk.width, p_chk.height) * 0.5 + 10.0:
+                        pad_conflict = True
+                        break
+            if not pad_conflict:
+                gnx, gny = -uy_t * ghw, ux_t * ghw
+                gc1 = (gx1 + gnx, gy1 + gny)
+                gc2 = (gx2 + gnx, gy2 + gny)
+                gc3 = (gx2 - gnx, gy2 - gny)
+                gc4 = (gx1 - gnx, gy1 - gny)
+                gpoly = [_fmt(gc1[0]), _fmt(gc1[1]), _fmt(gc2[0]), _fmt(gc2[1]), _fmt(gc3[0]), _fmt(gc3[1]), _fmt(gc4[0]), _fmt(gc4[1]), _fmt(gc1[0]), _fmt(gc1[1])]
+                structure.append(["keepout", f"prot_3w_{idx_pt}", ["polygon", LAYER_ID_TO_DSN[pt.layer_id], "0", *gpoly]])
 
     for idx_pv, pv in enumerate(protected_vias or ()):
         # Circumscribed 8-sided octagon (`1 / cos(pi/8)`) ensures apothem >= via_r + via_ko_delta
@@ -578,8 +610,72 @@ def export_pcb_to_dsn(
                 # Single-pin/single-via protected anchor still registers in network so its (type protect) wires/vias stay legal!
                 nets_pins[s_net] = pin_refs_s
 
+    # Compute per-net physical minimum edge-to-edge gap to any foreign pad on the same layer:
+    # Freerouting enforces class clearance across ALL pins between classes (ignoring class-level `smd_smd` overrides),
+    # so any non-HV class clearance exceeding `min_foreign_pad_gap(net) - 0.35` triggers unfixable pin-to-pin violations!
+    net_min_pad_gap: dict[str, float] = {}
+    pads_by_layer_dsn: dict[int, list[PcbPad]] = {}
+    for p_g in all_pads:
+        if p_g.layer_id == 12:
+            for lid_g in (1, 2):
+                pads_by_layer_dsn.setdefault(lid_g, []).append(p_g)
+        elif p_g.layer_id in {1, 2}:
+            pads_by_layer_dsn.setdefault(p_g.layer_id, []).append(p_g)
+    for _lid_g, lpads in pads_by_layer_dsn.items():
+        for i_a, pa in enumerate(lpads):
+            na = pa.net or ""
+            if not na:
+                continue
+            ax1, ay1, ax2, ay2 = pa.x - pa.width / 2.0, pa.y - pa.height / 2.0, pa.x + pa.width / 2.0, pa.y + pa.height / 2.0
+            for j_b in range(i_a + 1, len(lpads)):
+                pb = lpads[j_b]
+                nb = pb.net or ""
+                if nb == na:
+                    continue
+                if abs(pa.x - pb.x) > 90.0 or abs(pa.y - pb.y) > 90.0:
+                    continue
+                gx = max(0.0, ax1 - (pb.x + pb.width / 2.0), (pb.x - pb.width / 2.0) - ax2)
+                gy = max(0.0, ay1 - (pb.y + pb.height / 2.0), (pb.y - pb.height / 2.0) - ay2)
+                gap_ab = math.hypot(gx, gy)
+                if gap_ab < net_min_pad_gap.get(na, 999.0):
+                    net_min_pad_gap[na] = gap_ab
+                if nb and gap_ab < net_min_pad_gap.get(nb, 999.0):
+                    net_min_pad_gap[nb] = gap_ab
+
+    def _pin_safe_clearance(net_name_c: str, req_clr: float) -> float:
+        """Clamp non-HV class clearance safely below physical pin-to-pin gap (0.5 mil quantized to keep class matrix compact)."""
+        if req_clr >= 50.0 or is_hv_net_name(net_name_c):
+            return req_clr
+        max_safe = net_min_pad_gap.get(net_name_c, 999.0) - 0.45
+        eff = min(req_clr, max(default_clearance_mil, max_safe))
+        if eff <= default_clearance_mil + 0.25:
+            return default_clearance_mil
+        return round(math.floor(eff * 2.0) / 2.0, 2)
+
     network: list[Any] = ["network"]
-    elev_clr_map = elevated_clearance_nets or {}
+    elev_clr_map = dict(elevated_clearance_nets or {})
+    if board_plan and getattr(board_plan, "auto_3w_hs_clearance", False):
+        from .signoff_engine import HIGH_SPEED_NET_RE
+
+        _TIER1_SI_RE = re.compile(
+            r"(CLK|SCK|MCLK|SCKI|FS_|OSC_|HSE|LSE|XTAL|USB.*_D[PMN]|MIPI|LVDS|ETH_|CAN|DAC_VOUT|ADC_VIN|AUD_)",
+            re.IGNORECASE,
+        )
+        _LOW_SPEED_EXCL_RE = re.compile(r"(USB_CC\d|VBUS|SWDIO|SWCLK|NRST|RESET|BOOT)", re.IGNORECASE)
+        for n_hs in nets_pins:
+            if is_hv_net_name(n_hs) or _LOW_SPEED_EXCL_RE.search(n_hs):
+                continue
+            w_hs = net_rules[n_hs].min_width_mil if n_hs in net_rules else default_width
+            if _TIER1_SI_RE.search(n_hs):
+                raw_3w = max(default_clearance_mil, min(15.0, w_hs * 2.8))
+            elif HIGH_SPEED_NET_RE.search(n_hs):
+                # 6L prepreg H≈3.9-4.7 mil: 2H (~8.0-8.5 mil) delivers < -32 dB bus NEXT while fitting 0.5mm LQFP fanout cleanly!
+                raw_3w = max(default_clearance_mil, min(8.5 if is_6plus else 10.5, w_hs * 1.65))
+            else:
+                continue
+            safe_3w = _pin_safe_clearance(n_hs, raw_3w)
+            if safe_3w > elev_clr_map.get(n_hs, default_clearance_mil) + 0.25:
+                elev_clr_map[n_hs] = safe_3w
     default_nets: list[str] = []
     elevated_default_nets: list[tuple[str, str, float]] = []
     explicit_nets = []
@@ -608,13 +704,23 @@ def export_pcb_to_dsn(
     default_route_layers = tuple(routing_layer_ids)
 
     def _make_class(cname: str, members: list[str], width: str, clr: str | None,
-                    via_name: str, layers: tuple[int, ...] | None = None) -> list[Any]:
+                    via_name: str, layers: tuple[int, ...] | None = None,
+                    *, preserve_smd_escape: bool = False) -> list[Any]:
         eff_l = tuple(layers) if layers is not None else default_route_layers
         # Omit class-level clearance when equal to structure default so `<structure>`'s per-type
         # `default_smd` / `smd_via` / `via_via` rules are inherited instead of overridden!
         rule_node: list[Any] = ["rule", ["width", width]]
         if clr is not None:
             rule_node.append(["clearance", clr])
+            # For elevated 3W high-speed signal classes on fine-pitch boards, keep pin/SMD escape at fab smd_clr
+            # so 0.5 mm LQFP/QFN/USB-C pins exit cleanly while trunks hold full 3W wire-to-wire separation!
+            if preserve_smd_escape and float(clr) > smd_clr + 0.5:
+                rule_node.append(["clearance", _fmt(smd_clr), ["type", "default_smd"]])
+                rule_node.append(["clearance", _fmt(smd_clr), ["type", "smd_smd"]])
+                rule_node.append(["clearance", _fmt(smd_clr), ["type", "default_pin"]])
+                rule_node.append(["clearance", _fmt(smd_clr), ["type", "pin_pin"]])
+                rule_node.append(["clearance", _fmt(smd_via_clr), ["type", "smd_via"]])
+                rule_node.append(["clearance", _fmt(smd_via_clr), ["type", "pin_via"]])
         return [
             "class",
             cname,
@@ -644,7 +750,7 @@ def export_pcb_to_dsn(
         required_width = 55.0 if hv else (7.0 if (rf and is_6plus) else (13.3 if rf else default_width))
         required_clearance = 105.0 if hv else (6.0 if (rf and is_6plus) else (7.5 if rf else default_clearance_mil))
         explicit_clr = float(rule.clearance_mil) if getattr(rule, "clearance_mil", None) is not None else 0.0
-        eff_clr = max(default_clearance_mil, required_clearance, explicit_clr, elev_clr_map.get(_name, 0.0))
+        eff_clr = _pin_safe_clearance(_name, max(default_clearance_mil, required_clearance, explicit_clr, elev_clr_map.get(_name, 0.0)))
         clr_arg = _fmt(eff_clr) if (eff_clr > default_clearance_mil + 0.01 or not is_4layer) else None
         explicit_l = tuple(lid for lid in rule.layers if lid in routing_layer_set)
         eff_layers = explicit_l if explicit_l else (_rf_pad_layers([qname]) if rf else default_route_layers)
@@ -652,13 +758,18 @@ def export_pcb_to_dsn(
         v_str = net_custom_via.get(_name) or (pwr_via if hv else sig_via)
         planned_groups.setdefault((w_str, clr_arg, v_str, eff_layers), []).append(qname)
     for i_pg, ((w_str, clr_arg, v_str, eff_layers), qnames) in enumerate(planned_groups.items()):
-        network.append(_make_class(f"planned_{i_pg}", qnames, w_str, clr_arg, v_str, eff_layers))
+        is_hv_pg = clr_arg is not None and float(clr_arg) >= 50.0
+        network.append(_make_class(f"planned_{i_pg}", qnames, w_str, clr_arg, v_str, eff_layers, preserve_smd_escape=(not is_hv_pg)))
 
     polish_groups: dict[str, list[str]] = {}
     for _name_el, qname_el, clr_el in elevated_default_nets:
-        polish_groups.setdefault(_fmt(max(default_clearance_mil, clr_el)), []).append(qname_el)
+        safe_el = _pin_safe_clearance(_name_el, max(default_clearance_mil, clr_el))
+        if safe_el <= default_clearance_mil + 0.01:
+            default_nets.append(qname_el)
+        else:
+            polish_groups.setdefault(_fmt(safe_el), []).append(qname_el)
     for i_el, (clr_str_el, qnames_el) in enumerate(polish_groups.items()):
-        network.append(_make_class(f"polish_{i_el}", qnames_el, _fmt(default_width), clr_str_el, sig_via, default_route_layers))
+        network.append(_make_class(f"polish_{i_el}", qnames_el, _fmt(default_width), clr_str_el, sig_via, default_route_layers, preserve_smd_escape=True))
     if default_nets:
         sig_clr_arg = None if is_4layer else _fmt(default_clearance_mil)
         network.append(_make_class("sig_default", default_nets, _fmt(default_width), sig_clr_arg, sig_via, default_route_layers))

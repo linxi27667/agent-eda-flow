@@ -203,9 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--no-stitch", action="store_true", help="Skip perimeter and interior GND stitching vias during pour")
     p_pr.add_argument("--json", action="store_true")
 
-    p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, nets, components, poured islands, region query)")
+    p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, timing/diff-pair coupling, nets, components, poured islands, region query)")
     p_ins.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
-    p_ins.add_argument("--view", choices=["summary", "power", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--view", choices=["summary", "power", "timing", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
     p_ins.add_argument("--net", default=None, help="Substring filter for --view nets")
     p_ins.add_argument("--side", choices=["top", "bottom"], default=None, help="Side filter for --view components")
     p_ins.add_argument("--rect-mm", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Query box in mm for --view region")

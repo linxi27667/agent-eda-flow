@@ -1496,3 +1496,227 @@ def test_v319_multi_rail_split_power_xray_inspector_and_custom_layer_freedom(tmp
     assert apply_pcb_patch_dict is not None
 
 
+def test_v320_coupled_diff_pair_bus_length_groups_3w_return_vias_and_timing_xray(tmp_path: Path):
+    """Verify v3.20 commercial-grade high-speed SI engine:
+    1. True edge-coupled diff-pair pre-router (`route_coupled_diff_pairs`) across both IC->ESD->IC & IC->discrete R/C pairs;
+    2. Priority short clock pre-router (`route_priority_short_nets`) + trimmed 3W DSN guard halos & `auto_3w_hs_clearance` SMD-escape preservation;
+    3. Multi-net parallel bus length matching (`tune_length_groups`);
+    4. High-speed companion GND return-via injector (`plan_hs_companion_return_vias`, `still_missing_return == 0`);
+    5. High-Z resistor-divider voltage-sense awareness in `audit_pcb_power_integrity` (0 false warnings on `USB_OTG_FS_VBUS`);
+    6. `pcb-inspect --view timing` & MCP `eda_plan_init(inspect_view='timing')` with strict 53-tool invariant!
+    """
+    from agent_eda_flow.board_plan import load_board_plan
+    from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad, PcbTrack, PcbVia
+    from agent_eda_flow.hs_router import (
+        DiffPairSpec,
+        LengthGroupSpec,
+        audit_pcb_timing_and_diff_pairs,
+        plan_hs_companion_return_vias,
+        route_coupled_diff_pairs,
+        route_priority_short_nets,
+        tune_length_groups,
+    )
+    from agent_eda_flow.mcp_server import TOOLS, dispatch_tool
+    from agent_eda_flow.pcb_inspector import inspect_pcb_spatial
+    from agent_eda_flow.pcb_writer import TrackSpec, ViaSpec
+    from agent_eda_flow.sch_builder import build_schematic_from_spec
+    from agent_eda_flow.si_pi_engine import audit_pcb_power_integrity
+    from agent_eda_flow.specctra_dsn import export_pcb_to_dsn
+
+    # Synthetic 6-layer board (`2400 x 1600 mil`) with:
+    # - USB-C (`CN1`) -> Pass-through ESD (`D2`) -> MCU (`U1`) on `USB_DP`/`USB_DM`
+    # - Audio Codec (`U6`) -> Discrete cap pair (`C1`/`C2`) on `DAC_OUT_P`/`DAC_OUT_N`
+    # - Priority clock `SAI1_MCLK_A` between `U1` and `U6`
+    # - Resistor-divider VBUS sense `USB_OTG_FS_VBUS` (`R3` + `R4` + `U1.9`)
+    def _mk_comp(ref: str, cx: float, cy: float, pads_spec: list[tuple[str, str, float, float, float, float]]) -> PcbComponent:
+        pads = [PcbPad(num, num, net, 1, x, y, w, h, 0.0) for num, net, x, y, w, h in pads_spec]
+        x1 = min(p.x - p.width / 2.0 for p in pads)
+        y1 = min(p.y - p.height / 2.0 for p in pads)
+        x2 = max(p.x + p.width / 2.0 for p in pads)
+        y2 = max(p.y + p.height / 2.0 for p in pads)
+        return PcbComponent(f"c_{ref}", ref, 1, cx, cy, 0.0, pads=pads, bbox=(x1, y1, x2, y2), value=ref)
+
+    u1 = _mk_comp(
+        "U1", 400.0, 400.0,
+        [
+            ("1", "USB_DP", 400.0, 440.0, 12.0, 40.0),
+            ("2", "USB_DM", 424.0, 440.0, 12.0, 40.0),
+            ("3", "SAI1_MCLK_A", 460.0, 440.0, 12.0, 40.0),
+            ("4", "FMC_D0", 500.0, 440.0, 12.0, 40.0),
+            ("5", "FMC_D1", 530.0, 440.0, 12.0, 40.0),
+            ("9", "USB_OTG_FS_VBUS", 360.0, 440.0, 12.0, 40.0),
+            ("10", "GND", 340.0, 440.0, 12.0, 40.0),
+        ],
+    )
+    d2 = _mk_comp(
+        "D2", 412.0, 900.0,
+        [
+            ("1", "USB_DP", 390.0, 860.0, 18.0, 34.0),
+            ("3", "USB_DM", 434.0, 860.0, 18.0, 34.0),
+            ("6", "USB_DP", 390.0, 940.0, 18.0, 34.0),
+            ("4", "USB_DM", 434.0, 940.0, 18.0, 34.0),
+            ("2", "GND", 412.0, 860.0, 18.0, 34.0),
+        ],
+    )
+    cn1 = _mk_comp(
+        "CN1", 412.0, 1380.0,
+        [
+            ("A6", "USB_DP", 400.0, 1340.0, 12.0, 40.0),
+            ("A7", "USB_DM", 424.0, 1340.0, 12.0, 40.0),
+        ],
+    )
+    u6 = _mk_comp(
+        "U6", 1400.0, 600.0,
+        [
+            ("1", "DAC_OUT_P", 1440.0, 620.0, 40.0, 12.0),
+            ("2", "DAC_OUT_N", 1440.0, 596.0, 40.0, 12.0),
+            ("3", "SAI1_MCLK_A", 1360.0, 600.0, 40.0, 12.0),
+        ],
+    )
+    c1 = _mk_comp("C1", 1950.0, 660.0, [("1", "DAC_OUT_P", 1930.0, 660.0, 22.0, 20.0), ("2", "GND", 1970.0, 660.0, 22.0, 20.0)])
+    c2 = _mk_comp("C2", 1950.0, 590.0, [("1", "DAC_OUT_N", 1930.0, 590.0, 22.0, 20.0), ("2", "GND", 1970.0, 590.0, 22.0, 20.0)])
+    r3 = _mk_comp("R3", 300.0, 700.0, [("1", "VBUS_5V", 280.0, 700.0, 20.0, 20.0), ("2", "USB_OTG_FS_VBUS", 320.0, 700.0, 20.0, 20.0)])
+    r4 = _mk_comp("R4", 300.0, 620.0, [("1", "USB_OTG_FS_VBUS", 320.0, 620.0, 20.0, 20.0), ("2", "GND", 280.0, 620.0, 20.0, 20.0)])
+
+    pcb = ParsedPcb(
+        title="V320_SI_Test",
+        uuid="pcb_v320",
+        board_bbox=(0.0, 0.0, 2400.0, 1600.0),
+        board_outline=[(0.0, 0.0), (2400.0, 0.0), (2400.0, 1600.0), (0.0, 1600.0)],
+        cutouts=[],
+        layers={1: {}, 2: {}, 15: {}, 16: {}, 17: {}, 18: {}},
+        nets={"USB_DP", "USB_DM", "DAC_OUT_P", "DAC_OUT_N", "SAI1_MCLK_A", "FMC_D0", "FMC_D1", "USB_OTG_FS_VBUS", "VBUS_5V", "GND"},
+        components={c.designator: c for c in (u1, d2, cn1, u6, c1, c2, r3, r4)},
+        tracks=[],
+        vias=[],
+        regions=[],
+        pours=[],
+        poured_count=0,
+        silk_texts=[],
+    )
+
+    # 1. Coupled diff-pair pre-routing across BOTH IC->ESD->IC (`USB`) AND IC->discrete caps (`DAC_OUT`)!
+    dp_res = route_coupled_diff_pairs(
+        pcb,
+        [
+            DiffPairSpec("USB_DP", "USB_DM", width_mil=7.83, gap_mil=7.0, layers=(1, 16, 2), max_skew_mil=15.0, clearance_mil=15.0),
+            DiffPairSpec("DAC_OUT_P", "DAC_OUT_N", width_mil=5.0, gap_mil=5.0, layers=(1, 16, 2), max_skew_mil=15.0, clearance_mil=14.0),
+        ],
+        fab_clearance_mil=4.5,
+    )
+    assert {"USB_DP", "USB_DM", "DAC_OUT_P", "DAC_OUT_N"} <= dp_res["routed_nets"]
+    assert all(p["routed"] for p in dp_res["pairs"])
+    assert all(p["vias_pos"] == p["vias_neg"] for p in dp_res["pairs"])
+
+    # 2. Priority short clock pre-routing (`SAI1_MCLK_A`)
+    clk_res = route_priority_short_nets(
+        pcb,
+        [("SAI1_MCLK_A", 5.0, (1, 16, 2), 14.0, 1600.0)],
+        existing_tracks=dp_res["tracks"],
+        existing_vias=dp_res["vias"],
+        fab_clearance_mil=4.5,
+    )
+    assert "SAI1_MCLK_A" in clk_res["routed_nets"]
+
+    # 3. Multi-net parallel bus length matching (`tune_length_groups`)
+    bus_tracks = [
+        TrackSpec("FMC_D0", 1, 600.0, 300.0, 1100.0, 300.0, 5.0, False),
+        TrackSpec("FMC_D1", 1, 600.0, 200.0, 1400.0, 200.0, 5.0, False),
+    ]
+    tuned_tracks, lg_rep = tune_length_groups(
+        pcb,
+        dp_res["tracks"] + clk_res["tracks"] + bus_tracks,
+        dp_res["vias"] + clk_res["vias"],
+        [LengthGroupSpec("FMC_DATA", ("FMC_D0", "FMC_D1"), max_skew_mil=60.0)],
+        clearance_mil=5.0,
+    )
+    assert lg_rep and lg_rep[0]["new_spread_mm"] < lg_rep[0]["old_spread_mm"]
+
+    # 4. High-speed companion GND return-via injector (`hs_vias_missing_return -> 0`)
+    hs_vias_test = [ViaSpec("FMC_SDCLK", 1000.0, 1100.0, 14.0, 8.0), ViaSpec("SPI1_SCK", 1200.0, 1100.0, 14.0, 8.0)]
+    comp_res = plan_hs_companion_return_vias(pcb, tuned_tracks, dp_res["vias"] + hs_vias_test)
+    assert comp_res["companion_vias_added"] >= 2
+    assert comp_res["still_missing_return"] == 0
+
+    # 5. BoardPlan v3.20 schema + DSN trimmed 3W guard halos & auto_3w_hs_clearance SMD escape preservation
+    bp_file = tmp_path / "plan_v320.json"
+    bp_file.write_text(
+        json.dumps(
+            {
+                "schema": "agent-eda-flow/board-plan/v1",
+                "stackup": "JLC06161H-3313",
+                "auto_3w_hs_clearance": True,
+                "companion_return_vias": True,
+                "fabrication": {
+                    "min_track_mil": 4.5,
+                    "copper_clearance_mil": 4.5,
+                    "edge_clearance_mil": 15.0,
+                    "min_drill_mil": 8.0,
+                    "min_hole_gap_mil": 10.0,
+                    "min_annular_ring_mil": 3.0,
+                },
+                "diff_pairs": [
+                    {"pos": "USB_DP", "neg": "USB_DM", "width_mil": 7.83, "gap_mil": 7.0, "max_skew_mm": 0.3, "clearance_mil": 15.0}
+                ],
+                "length_groups": [
+                    {"name": "FMC_DATA", "nets": ["FMC_D0", "FMC_D1"], "max_skew_mm": 4.0}
+                ],
+                "nets": [
+                    {"name": "SAI1_MCLK_A", "min_width_mil": 5.0, "layers": [1, 16, 2], "max_length_mm": 45.0, "clearance_mil": 14.0}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bp = load_board_plan(bp_file)
+    assert len(bp.diff_pairs) == 1 and len(bp.length_groups) == 1 and bp.auto_3w_hs_clearance is True
+    dsn_file = tmp_path / "v320.dsn"
+    export_pcb_to_dsn(
+        pcb,
+        dsn_file,
+        board_plan=bp,
+        skip_nets={"USB_DP", "USB_DM"},
+        protected_tracks=dp_res["tracks"],
+        protected_vias=dp_res["vias"],
+        protected_track_clearance_map={"USB_DP": 15.0, "USB_DM": 15.0},
+    )
+    dsn_txt = dsn_file.read_text(encoding="utf-8")
+    assert "prot_3w_" in dsn_txt
+    assert "default_smd" in dsn_txt
+
+    # 6. Timing X-ray (`audit_pcb_timing_and_diff_pairs` & `inspect_pcb_spatial(..., view="timing")`) + PI voltage-sense fix
+    pcb.tracks = [PcbTrack(f"t{i}", t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, t.locked) for i, t in enumerate(tuned_tracks)] + [
+        PcbTrack("t_vbus_sns", "USB_OTG_FS_VBUS", 1, 320.0, 700.0, 360.0, 440.0, 4.5, False)
+    ]
+    pcb.vias = [PcbVia(f"v{i}", v.net, v.x, v.y, v.via_d, v.hole_d, v.locked) for i, v in enumerate(dp_res["vias"] + clk_res["vias"])]
+    xray = inspect_pcb_spatial(pcb, view="timing")
+    assert xray["view"] == "timing"
+    usb_rep = next(p for p in xray["diff_pairs"] if "USB_DP" in p["pair"])
+    assert usb_rep["same_layer_coupled_pct"] >= 65.0
+    assert usb_rep["median_center_gap_mil"] <= 16.5
+    assert usb_rep["vias_pos"] == usb_rep["vias_neg"]
+
+    pi_rep = audit_pcb_power_integrity(pcb)
+    assert pi_rep["pi_warnings"] == []
+
+    # 7. Strict 53-tool MCP invariant & `eda_plan_init(inspect_view='timing')`
+    assert len(TOOLS) == 53
+    mini_spec = {
+        "board_name": "V320McpTiming",
+        "preset": "carbon-a4",
+        "board": {"width": 1200, "height": 900, "layers": 6},
+        "sheets": ["01_时钟"],
+        "blocks": [{"sheet": 1, "title": "时钟", "parts": ["R1", "C1"], "keep_intact": True}],
+        "parts": [
+            {"id": "R1", "symbol": "RES", "footprint": "R0402", "value": "33R", "pins": {"1": "SAI1_MCLK_A", "2": "GND"}},
+            {"id": "C1", "symbol": "CAP", "footprint": "C0402", "value": "100nF", "pins": {"1": "SAI1_MCLK_A", "2": "GND"}},
+        ],
+    }
+    pdir = tmp_path / "v320_mcp"
+    assert build_schematic_from_spec(mini_spec, pdir, use_client_lib=False, auto_hydrate=False)["ok"]
+    mcp_t = dispatch_tool("eda_plan_init", {"project_path": str(pdir), "inspect_view": "timing"})
+    assert mcp_t["ok"] is True and mcp_t["view"] == "timing"
+    assert audit_pcb_timing_and_diff_pairs is not None
+
+
+

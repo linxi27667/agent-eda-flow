@@ -585,14 +585,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_plan_init",
-        "description": "Auto-discover functional macro zones, isomorphic N-channel arrays, 2D floorplan & starter board-plan.json — OR pass inspect_view ('summary'|'power'|'nets'|'components'|'islands'|'region') for spatial X-ray PCB inspection and multi-rail split-power planning.",
+        "description": "Auto-discover functional macro zones, isomorphic N-channel arrays, 2D floorplan & starter board-plan.json — OR pass inspect_view ('summary'|'power'|'timing'|'nets'|'components'|'islands'|'region') for spatial X-ray PCB inspection, diff-pair/bus timing X-ray, and multi-rail split-power planning.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
                 "out_plan_path": {"type": "string"},
-                "inspect_view": {"type": "string", "enum": ["summary", "power", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
+                "inspect_view": {"type": "string", "enum": ["summary", "power", "timing", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
                 "inspect_net": {"type": "string", "description": "Net substring filter for inspect_view='nets'"},
                 "inspect_side": {"type": "string", "enum": ["top", "bottom"], "description": "Side filter for inspect_view='components'"},
                 "inspect_rect_mm": {"type": "array", "items": {"type": "number"}, "description": "[x1, y1, x2, y2] mm query box for inspect_view='region'"},

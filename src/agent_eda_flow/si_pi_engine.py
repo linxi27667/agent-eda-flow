@@ -669,12 +669,42 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
         if p.net and not gnd_re.match(p.net) and not non_pwr_ctrl_re.search(p.net) and power_re.search(p.net):
             by_net.setdefault(p.net, [])
 
+    # Map connected components per net so high-impedance resistor-divider voltage-sense nets
+    # (e.g. `USB_OTG_FS_VBUS` connected only to `R3/R4` + MCU sense pin `PA9`, < 1 mA) are not
+    # falsely flagged as 1.5 A power trunks!
+    comps_by_net: dict[str, list[str]] = {}
+    for des_c, comp_c in pcb.components.items():
+        for p_c in comp_c.pads:
+            if p_c.net:
+                comps_by_net.setdefault(p_c.net.upper(), []).append(des_c)
+
+    def _is_high_z_voltage_sense_net(net_name: str) -> bool:
+        refs = comps_by_net.get(net_name.upper(), [])
+        if not refs:
+            return False
+        uniq = set(refs)
+        # Real power trunks connect to power connectors, fuses, inductors, switches, regulators, or >= 5 components
+        if len(uniq) >= 5:
+            return False
+        has_resistor = any(re.match(r"^R\d+", r, re.IGNORECASE) for r in uniq)
+        has_power_source = any(
+            re.match(r"^(?:CN|J|P|F|FB|L|SW|K|Q|BT|BAT)\d*", r, re.IGNORECASE) for r in uniq
+        )
+        # Multiple pads on the same IC usually indicate a VDD/VBUS supply pin bank rather than 1 sense pin
+        ic_pad_counts: dict[str, int] = {}
+        for r in refs:
+            if re.match(r"^U\d+", r, re.IGNORECASE):
+                ic_pad_counts[r] = ic_pad_counts.get(r, 0) + 1
+        multi_pin_ic = any(cnt >= 2 for cnt in ic_pad_counts.values())
+        return has_resistor and (not has_power_source) and (not multi_pin_ic) and len(ic_pad_counts) <= 1
+
     for net, tlist in sorted(by_net.items()):
         segs = [(math.hypot(t.x2 - t.x1, t.y2 - t.y1), t.width, t.layer_id) for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 5.0]
         has_plane = net.upper() in poured_or_filled_nets
         if not segs and not has_plane:
             continue
-        i_load = _infer_rail_peak_current_a(net)
+        is_sense_only = (not has_plane) and _is_high_z_voltage_sense_net(net)
+        i_load = 0.01 if is_sense_only else _infer_rail_peak_current_a(net)
         via_cnt = vias_by_net.get(net.upper(), 0)
         if segs:
             total_len = sum(s[0] for s in segs)

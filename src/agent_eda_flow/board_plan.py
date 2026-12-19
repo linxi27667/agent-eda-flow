@@ -61,6 +61,29 @@ class NetRule:
     via_drill_mil: float | None = None
     diff_pair: str | None = None
     diff_gap_mil: float | None = None
+    max_length_mil: float | None = None
+
+
+@dataclass(frozen=True)
+class DiffPairPlan:
+    pos: str
+    neg: str
+    width_mil: float
+    gap_mil: float
+    layers: tuple[int, ...] = (1, 16, 2)
+    max_skew_mil: float = 12.0
+    clearance_mil: float = 15.0
+    via_od_mil: float | None = None
+    via_drill_mil: float | None = None
+
+
+@dataclass(frozen=True)
+class LengthGroupPlan:
+    name: str
+    nets: tuple[str, ...]
+    max_skew_mil: float = 150.0
+    max_length_mil: float | None = None
+    ref_net: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +139,10 @@ class BoardPlan:
     routing_layers: tuple[int, ...] = ()
     plane_layers: tuple[int, ...] = ()
     allow_existing_copper: bool = False
+    diff_pairs: tuple[DiffPairPlan, ...] = ()
+    length_groups: tuple[LengthGroupPlan, ...] = ()
+    auto_3w_hs_clearance: bool = False
+    companion_return_vias: bool = True
 
     def validate_board(
         self,
@@ -280,6 +307,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             "keepouts", "stitching",
             "auto_split_power", "include_agnd_island",
             "routing_layers", "plane_layers", "allow_existing_copper",
+            "diff_pairs", "length_groups", "auto_3w_hs_clearance", "companion_return_vias",
             "notes", "description", "comment", "version", "author",
         },
     )
@@ -455,7 +483,8 @@ def load_board_plan(path: Path) -> BoardPlan:
             "net",
             optional={
                 "priority", "source", "basis", "note",
-                "layers", "clearance_mil", "via_od_mil", "via_drill_mil", "diff_pair", "diff_gap_mil",
+                "layers", "clearance_mil", "via_od_mil", "via_drill_mil",
+                "diff_pair", "diff_gap_mil", "max_length_mil", "max_length_mm",
             },
         )
         prio_raw = item.get("priority", False)
@@ -475,6 +504,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         vdr_n = _number(item["via_drill_mil"], "net.via_drill_mil") if item.get("via_drill_mil") is not None else None
         dp_n = _text(item["diff_pair"], "net.diff_pair") if item.get("diff_pair") is not None else None
         dg_n = _number(item["diff_gap_mil"], "net.diff_gap_mil") if item.get("diff_gap_mil") is not None else None
+        ml_n: float | None = None
+        if item.get("max_length_mil") is not None:
+            ml_n = _number(item["max_length_mil"], "net.max_length_mil")
+        elif item.get("max_length_mm") is not None:
+            ml_n = round(_number(item["max_length_mm"], "net.max_length_mm") / 0.0254, 2)
         n_name = _text(item["name"], "net.name")
         n_src = item.get("source") if item.get("source") is not None else item.get("basis", item.get("note"))
         nets.append(
@@ -489,6 +523,7 @@ def load_board_plan(path: Path) -> BoardPlan:
                 via_drill_mil=vdr_n,
                 diff_pair=dp_n,
                 diff_gap_mil=dg_n,
+                max_length_mil=ml_n,
             )
         )
 
@@ -592,6 +627,90 @@ def load_board_plan(path: Path) -> BoardPlan:
     auto_split_power = bool(data.get("auto_split_power", False))
     include_agnd_island = bool(data.get("include_agnd_island", False))
     allow_existing_copper = bool(data.get("allow_existing_copper", False))
+    auto_3w_hs_clearance = bool(data.get("auto_3w_hs_clearance", False))
+    companion_return_vias = bool(data.get("companion_return_vias", True))
+
+    diff_pairs_plan: list[DiffPairPlan] = []
+    seen_dp_keys: set[tuple[str, str]] = set()
+    for idx_dp, val_dp in enumerate(_items(data.get("diff_pairs", []), "diff_pairs")):
+        dp_d = _fields(
+            val_dp,
+            {"pos", "neg", "width_mil", "gap_mil"},
+            f"diff_pairs[{idx_dp}]",
+            optional={
+                "layers", "max_skew_mil", "max_skew_mm", "clearance_mil",
+                "via_od_mil", "via_drill_mil", "note", "basis",
+            },
+        )
+        dp_pos = _text(dp_d["pos"], f"diff_pairs[{idx_dp}].pos")
+        dp_neg = _text(dp_d["neg"], f"diff_pairs[{idx_dp}].neg")
+        if dp_pos == dp_neg:
+            raise ValueError(f"diff_pairs[{idx_dp}]: pos and neg cannot be the same net")
+        dp_w = _number(dp_d["width_mil"], f"diff_pairs[{idx_dp}].width_mil")
+        dp_g = _number(dp_d["gap_mil"], f"diff_pairs[{idx_dp}].gap_mil")
+        dp_l_raw = _items(dp_d.get("layers", [1, 16, 2] if stackup_layers >= 6 else [1, 2]), f"diff_pairs[{idx_dp}].layers")
+        dp_l = tuple(int(lid) for lid in dp_l_raw if int(lid) in allowed_net_layers)
+        if not dp_l:
+            dp_l = (1, 16, 2) if 16 in allowed_net_layers else (1, 2)
+        if dp_d.get("max_skew_mil") is not None:
+            dp_skew = _number(dp_d["max_skew_mil"], f"diff_pairs[{idx_dp}].max_skew_mil")
+        elif dp_d.get("max_skew_mm") is not None:
+            dp_skew = round(_number(dp_d["max_skew_mm"], f"diff_pairs[{idx_dp}].max_skew_mm") / 0.0254, 2)
+        else:
+            dp_skew = 12.0
+        dp_clr = _number(dp_d["clearance_mil"], f"diff_pairs[{idx_dp}].clearance_mil") if dp_d.get("clearance_mil") is not None else max(12.0, round(dp_w * 2.2, 2))
+        dp_vod = _number(dp_d["via_od_mil"], f"diff_pairs[{idx_dp}].via_od_mil") if dp_d.get("via_od_mil") is not None else None
+        dp_vdr = _number(dp_d["via_drill_mil"], f"diff_pairs[{idx_dp}].via_drill_mil") if dp_d.get("via_drill_mil") is not None else None
+        pk = (min(dp_pos, dp_neg), max(dp_pos, dp_neg))
+        if pk not in seen_dp_keys:
+            seen_dp_keys.add(pk)
+            diff_pairs_plan.append(DiffPairPlan(dp_pos, dp_neg, dp_w, dp_g, dp_l, dp_skew, dp_clr, dp_vod, dp_vdr))
+
+    # Also auto-synthesize DiffPairPlan entries from NetRule(diff_pair=..., diff_gap_mil=...)
+    for nr in nets:
+        if nr.diff_pair:
+            pk = (min(nr.name, nr.diff_pair), max(nr.name, nr.diff_pair))
+            if pk not in seen_dp_keys:
+                seen_dp_keys.add(pk)
+                diff_pairs_plan.append(
+                    DiffPairPlan(
+                        nr.name,
+                        nr.diff_pair,
+                        nr.min_width_mil,
+                        nr.diff_gap_mil if nr.diff_gap_mil is not None else max(fabrication.copper_clearance_mil, 6.0),
+                        nr.layers,
+                        12.0,
+                        nr.clearance_mil if nr.clearance_mil is not None else max(12.0, round(nr.min_width_mil * 2.2, 2)),
+                        nr.via_od_mil,
+                        nr.via_drill_mil,
+                    )
+                )
+
+    length_groups_plan: list[LengthGroupPlan] = []
+    for idx_lg, val_lg in enumerate(_items(data.get("length_groups", []), "length_groups")):
+        lg_d = _fields(
+            val_lg,
+            {"name", "nets"},
+            f"length_groups[{idx_lg}]",
+            optional={"max_skew_mil", "max_skew_mm", "max_length_mil", "max_length_mm", "ref_net", "note"},
+        )
+        lg_name = _text(lg_d["name"], f"length_groups[{idx_lg}].name")
+        lg_nets = tuple(_text(n, f"{lg_name}.nets") for n in _items(lg_d["nets"], f"{lg_name}.nets"))
+        if len(lg_nets) < 2:
+            raise ValueError(f"length_groups[{idx_lg}] ({lg_name}): requires at least 2 nets")
+        if lg_d.get("max_skew_mil") is not None:
+            lg_skew = _number(lg_d["max_skew_mil"], f"{lg_name}.max_skew_mil")
+        elif lg_d.get("max_skew_mm") is not None:
+            lg_skew = round(_number(lg_d["max_skew_mm"], f"{lg_name}.max_skew_mm") / 0.0254, 2)
+        else:
+            lg_skew = 150.0
+        lg_maxl: float | None = None
+        if lg_d.get("max_length_mil") is not None:
+            lg_maxl = _number(lg_d["max_length_mil"], f"{lg_name}.max_length_mil")
+        elif lg_d.get("max_length_mm") is not None:
+            lg_maxl = round(_number(lg_d["max_length_mm"], f"{lg_name}.max_length_mm") / 0.0254, 2)
+        lg_ref = _text(lg_d["ref_net"], f"{lg_name}.ref_net") if lg_d.get("ref_net") is not None else None
+        length_groups_plan.append(LengthGroupPlan(lg_name, lg_nets, lg_skew, lg_maxl, lg_ref))
 
     routing_layers: tuple[int, ...] = ()
     if data.get("routing_layers") is not None:
@@ -642,6 +761,10 @@ def load_board_plan(path: Path) -> BoardPlan:
         routing_layers=routing_layers,
         plane_layers=plane_layers,
         allow_existing_copper=allow_existing_copper,
+        diff_pairs=tuple(diff_pairs_plan),
+        length_groups=tuple(length_groups_plan),
+        auto_3w_hs_clearance=auto_3w_hs_clearance,
+        companion_return_vias=companion_return_vias,
     )
 
 

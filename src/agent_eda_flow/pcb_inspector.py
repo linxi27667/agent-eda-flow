@@ -578,6 +578,11 @@ def inspect_pcb_spatial(
             "nets": nets_out[:120] if not nf else nets_out,
         }
 
+    if v == "timing":
+        from .hs_router import audit_pcb_timing_and_diff_pairs
+
+        return audit_pcb_timing_and_diff_pairs(pcb)
+
     if v == "region":
         if rect_mm is None:
             raise ValueError("view='region' requires rect_mm=(x1, y1, x2, y2)")
