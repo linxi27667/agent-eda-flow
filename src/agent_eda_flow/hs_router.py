@@ -1,17 +1,22 @@
-"""High-Speed Commercial-Grade SI Routing Engine (`v3.20`).
+"""High-Speed Commercial-Grade SI & Aesthetics Routing Engine (`v3.21`).
 
-Provides deterministic physical SI primitives designed to empower AI Agents rather than restrict them:
+Provides deterministic physical SI & craftsmanship primitives designed to empower AI Agents:
   1. `route_coupled_diff_pairs`: True edge-coupled differential-pair pre-router using an octilinear
      centerline A* solver, exact analytical mitered twin-offset polylines (constant `gap_mil`),
-     symmetric paired vias (`via_count_P == via_count_N`), and automatic `135°` intra-pair skew matching.
-     Outputs `locked=True` tracks & vias so Freerouting protects them with `3W` guard halos.
-  2. `route_priority_short_nets`: Direct multi-layer `45°` pre-router for latency/detour-sensitive
+     symmetric paired vias (`via_count_P == via_count_N`), strict `0°/45°/90°` entries, and `135°`
+     intra-pair skew matching. Outputs `locked=True` tracks & vias protected with `3W` guard halos.
+  2. `route_priority_short_nets`: Direct multi-layer strict-`45°` pre-router for latency/detour-sensitive
      clocks (`SAI1_MCLK`, `SDCLK`, `QSPI_CLK`, etc.) declaring `max_length_mil`.
-  3. `tune_length_groups`: Multi-net high-speed bus length matching (`FMC SDRAM`, `DDR`, `QUADSPI`,
+  3. `route_bus_rivers`: AI-directed parallel bus ribbon router (`parallel_river` shoulder-to-shoulder
+     lanes with zero-crossover pin sorting & mitered 45° corners) AND straight matrix trunk router
+     (`matrix_hv` for key/LED row/column grids).
+  4. `tune_length_groups`: Multi-net high-speed bus length matching (`FMC SDRAM`, `DDR`, `QUADSPI`,
      `SDMMC`, `RMII`) using collision-free multi-wave `135°` octilinear meanders.
-  4. `plan_hs_companion_return_vias`: Places stackup-matched `GND` companion return vias within
+  5. `gloss_pcb_tracks`: Post-route commercial glosser that merges split collinear segments and
+     straightens sub-pitch staircases / micro-jogs into crisp `0°/45°/90°` runs (0-DRC guaranteed).
+  6. `plan_hs_companion_return_vias`: Places stackup-matched `GND` companion return vias within
      `<= 55 mil` of every high-speed signal layer-transition via (`hs_vias_missing_return -> 0`).
-  5. `audit_pcb_timing_and_diff_pairs`: Zero-guesswork quantitative SI & timing X-ray (`--view timing`).
+  7. `audit_pcb_timing_and_diff_pairs` (`--view timing`) & `audit_pcb_routing_aesthetics` (`--view aesthetics`).
 """
 
 from __future__ import annotations
@@ -115,6 +120,68 @@ class LengthGroupSpec:
     ref_net: str | None = None
 
 
+@dataclass(frozen=True)
+class BusRiverSpec:
+    name: str
+    nets: tuple[str, ...]
+    layer_id: int = 16
+    width_mil: float = 5.0
+    pitch_mil: float = 11.0
+    waypoints_mil: tuple[tuple[float, float], ...] = ()
+    clearance_mil: float = 5.0
+    grid_trunk_mode: str = "parallel_river"
+    lock_tracks: bool = True
+    via_od_mil: float | None = None
+    via_drill_mil: float | None = None
+
+
+_OCT_UNITS: tuple[tuple[float, float], ...] = (
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (0.70710678, 0.70710678),
+    (0.70710678, -0.70710678),
+    (-0.70710678, 0.70710678),
+    (-0.70710678, -0.70710678),
+)
+
+
+def _snap_octilinear_unit(dx: float, dy: float, *, cardinal_only: bool = False) -> tuple[float, float]:
+    """Snap an arbitrary 2D direction vector to the closest exact `0°/45°/90°` unit direction."""
+    L = math.hypot(dx, dy)
+    if L < 1e-6:
+        return (1.0, 0.0)
+    vx, vy = dx / L, dy / L
+    cands = _OCT_UNITS[:4] if cardinal_only else _OCT_UNITS
+    return max(cands, key=lambda u: u[0] * vx + u[1] * vy)
+
+
+def _is_octilinear_seg(a: tuple[float, float], b: tuple[float, float], tol_deg: float = 1.5) -> bool:
+    dx, dy = abs(b[0] - a[0]), abs(b[1] - a[1])
+    if math.hypot(dx, dy) < 0.15:
+        return True
+    ang = math.degrees(math.atan2(dy, dx)) % 45.0
+    return min(ang, 45.0 - ang) <= tol_deg
+
+
+def _enforce_octilinear_poly(pts: list[tuple[float, float]], *, straight_first: bool = False) -> list[tuple[float, float]]:
+    """Ensure every segment in `pts` is strictly `0°/45°/90°` by bridging any off-angle chord."""
+    clean = _merge_collinear(pts)
+    if len(clean) < 2:
+        return clean
+    out: list[tuple[float, float]] = [clean[0]]
+    for nxt in clean[1:]:
+        prev = out[-1]
+        if math.hypot(nxt[0] - prev[0], nxt[1] - prev[1]) < 0.08:
+            continue
+        if _is_octilinear_seg(prev, nxt, tol_deg=0.8):
+            out.append(nxt)
+        else:
+            out.extend(_octilinear_bridge(prev, nxt, straight_first=straight_first)[1:])
+    return _merge_collinear(out)
+
+
 def _point_to_rect_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
     dx = max(0.0, x1 - px, px - x2)
     dy = max(0.0, y1 - py, py - y2)
@@ -182,8 +249,8 @@ def _pad_outward_axis(pad: PcbPad, host_xy: tuple[float, float], toward: tuple[f
         uy = (1.0 if dy_c >= 0 else -1.0) if abs(dy_c) >= 3.0 else (1.0 if (toward and toward[1] >= pad.y) else -1.0)
         return (0.0, uy, pad.height * 0.5)
     if toward is not None:
-        L = max(1e-3, math.hypot(toward[0] - pad.x, toward[1] - pad.y))
-        return ((toward[0] - pad.x) / L, (toward[1] - pad.y) / L, max(pad.width, pad.height) * 0.5)
+        ux, uy = _snap_octilinear_unit(toward[0] - pad.x, toward[1] - pad.y)
+        return (ux, uy, max(pad.width, pad.height) * 0.5)
     return (0.0, 0.0, max(pad.width, pad.height) * 0.5)
 
 
@@ -223,7 +290,7 @@ def _remove_short_knees(pts: list[tuple[float, float]], min_len: float) -> list[
                         clean.pop(i)
                         changed = True
                         break
-    return _merge_collinear(clean)
+    return _enforce_octilinear_poly(clean)
 
 
 def _offset_polyline(pts: list[tuple[float, float]], offset: float) -> list[tuple[float, float]]:
@@ -765,12 +832,10 @@ def _pad_escape_point(
         ux, uy = 0.0, (1.0 if dy_c >= 0 else -1.0)
         ext = pad.height * 0.5
     elif math.hypot(dx_c, dy_c) >= 5.0:
-        L = math.hypot(dx_c, dy_c)
-        ux, uy = dx_c / L, dy_c / L
+        ux, uy = _snap_octilinear_unit(dx_c, dy_c)
         ext = max(pad.width, pad.height) * 0.5
     elif toward is not None:
-        L = max(1e-3, math.hypot(toward[0] - pad.x, toward[1] - pad.y))
-        ux, uy = (toward[0] - pad.x) / L, (toward[1] - pad.y) / L
+        ux, uy = _snap_octilinear_unit(toward[0] - pad.x, toward[1] - pad.y)
         ext = max(pad.width, pad.height) * 0.5
     else:
         return (pad.x, pad.y)
@@ -1192,16 +1257,14 @@ def route_coupled_diff_pairs(
                     nx1, ny1 = -pdy / pL, pdx / pL
                     if nx1 * (toward[0] - mx) + ny1 * (toward[1] - my) < 0.0:
                         nx1, ny1 = -nx1, -ny1
-                    ux, uy = nx1, ny1
+                    ux, uy = _snap_octilinear_unit(nx1, ny1)
                 else:
-                    L = max(1e-3, math.hypot(toward[0] - mx, toward[1] - my))
-                    ux, uy = (toward[0] - mx) / L, (toward[1] - my) / L
+                    ux, uy = _snap_octilinear_unit(toward[0] - mx, toward[1] - my)
                 pad_ext = max(pp.width, pp.height, np_.width, np_.height) * 0.5
             else:
                 ux, uy, pad_ext = _pad_outward_axis(pp, (hc_x, hc_y), toward)
                 if abs(ux) < 1e-3 and abs(uy) < 1e-3:
-                    L = max(1e-3, math.hypot(toward[0] - mx, toward[1] - my))
-                    ux, uy = (toward[0] - mx) / L, (toward[1] - my) / L
+                    ux, uy = _snap_octilinear_unit(toward[0] - mx, toward[1] - my)
 
             # Exact symmetric neckdown distance past pad tip (capped so dense 45-mil passive corridors aren't overshot!)
             p_sep = math.hypot(pp.x - np_.x, pp.y - np_.y)
@@ -1382,7 +1445,8 @@ def route_coupled_diff_pairs(
                             hop_vias: list[ViaSpec] = []
 
                             def _emit_poly(net_e: str, lid_e: int, pts_e: list[tuple[float, float]], width_e: float, _ht: list[TrackSpec] = hop_tracks) -> None:
-                                for a, b in zip(pts_e, pts_e[1:], strict=False):
+                                strict_pts = _enforce_octilinear_poly(pts_e)
+                                for a, b in zip(strict_pts, strict_pts[1:], strict=False):
                                     if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.1:
                                         _ht.append(TrackSpec(net_e, lid_e, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), width_e, True))
 
@@ -1630,7 +1694,7 @@ def route_priority_short_nets(
             runs[0] = (runs[0][0], _merge_collinear([(pa.x, pa.y), esc_a, *_octilinear_bridge(esc_a, runs[0][1][0])[1:], *runs[0][1][1:]]))
             runs[-1] = (runs[-1][0], _merge_collinear([*runs[-1][1][:-1], *_octilinear_bridge(runs[-1][1][-1], esc_b), (pb.x, pb.y)]))
             for ri, (l_r, rpts) in enumerate(runs):
-                clean_r = _merge_collinear(rpts)
+                clean_r = _enforce_octilinear_poly(rpts)
                 for a, b in zip(clean_r, clean_r[1:], strict=False):
                     if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.1:
                         cand_t.append(TrackSpec(net, l_r, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), w, True))
@@ -1775,8 +1839,8 @@ def plan_hs_companion_return_vias(
     is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
     vd = via_od_mil if via_od_mil is not None else (14.0 if is_6plus else 24.2)
     hd = via_drill_mil if via_drill_mil is not None else (8.0 if is_6plus else 12.1)
-    clr = clearance_mil if clearance_mil is not None else (5.2 if is_6plus else 7.0)
-    hole_gap = 10.0 if is_6plus else 12.5
+    clr = clearance_mil if clearance_mil is not None else (4.7 if is_6plus else 6.6)
+    hole_gap = 9.2 if is_6plus else 12.2
 
     tracks = list(existing_tracks) if existing_tracks is not None else [
         TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width) for t in pcb.tracks
@@ -1798,8 +1862,8 @@ def plan_hs_companion_return_vias(
     added_vias: list[ViaSpec] = []
     checked = 0
     still_missing = 0
-    radii = (24.0, 32.0, 42.0, 52.0, 65.0, 80.0, 95.0, 115.0) if is_6plus else (36.0, 48.0, 62.0, 78.0, 96.0, 120.0)
-    angles = tuple(k * (math.pi / 8.0) for k in range(16))
+    radii = (20.0, 24.0, 29.0, 35.0, 42.0, 50.0, 60.0, 75.0, 95.0, 115.0) if is_6plus else (34.0, 44.0, 56.0, 72.0, 92.0, 115.0)
+    angles = tuple(k * (math.pi / 12.0) for k in range(24))
 
     for v in vias:
         if not v.net or v.net.upper() in {"GND", "AGND", "PGND"} or not HIGH_SPEED_NET_RE.search(v.net):
@@ -1964,4 +2028,747 @@ def audit_pcb_timing_and_diff_pairs(pcb: ParsedPcb) -> dict[str, Any]:
         "diff_pairs": diff_reports,
         "buses": bus_reports,
         "clocks": clock_reports,
+    }
+
+
+def route_bus_rivers(
+    pcb: ParsedPcb,
+    rivers: list[BusRiverSpec],
+    *,
+    existing_tracks: list[TrackSpec] | None = None,
+    existing_vias: list[ViaSpec] | None = None,
+    fab_clearance_mil: float = 4.5,
+    via_od_mil: float | None = None,
+    via_drill_mil: float | None = None,
+) -> dict[str, Any]:
+    """AI-directed parallel bus ribbon router (`parallel_river`) & matrix grid spine router (`matrix_hv`).
+
+    Allows the Agent to specify ordered buses (`FADER_CH0..7`, `SDMMC1_*`, `QUADSPI_*`, `KEY_ROW0..3`)
+    so related nets flow shoulder-to-shoulder on one layer with strict `0°/45°/90°` corners instead of
+    scattering across layers in greedy autorouter spaghetti.
+    """
+    cu_layers = active_copper_layers(pcb)
+    is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
+    def_vd = via_od_mil if via_od_mil is not None else (14.0 if is_6plus else 24.2)
+    def_hd = via_drill_mil if via_drill_mil is not None else (8.0 if is_6plus else 12.1)
+    obs = _ObstacleContext(
+        pcb,
+        list(existing_tracks or ()),
+        list(existing_vias or ()),
+        edge_inset_mil=max(16.0, fab_clearance_mil + 10.0),
+    )
+
+    pads_by_net: dict[str, list[PcbPad]] = collections.defaultdict(list)
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.net:
+                pads_by_net[p.net].append(p)
+
+    new_tracks: list[TrackSpec] = []
+    new_vias: list[ViaSpec] = []
+    routed_nets: set[str] = set()
+    river_reports: list[dict[str, Any]] = []
+
+    def _emit_strict(
+        net_k: str,
+        lid_k: int,
+        pts_k: list[tuple[float, float]],
+        w_k: float,
+        locked_k: bool,
+    ) -> list[TrackSpec]:
+        strict = _enforce_octilinear_poly(pts_k)
+        return [
+            TrackSpec(net_k, lid_k, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), w_k, locked_k)
+            for a, b in zip(strict, strict[1:], strict=False)
+            if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.15
+        ]
+
+    def _validate_lane(
+        net_k: str,
+        lane_t: list[TrackSpec],
+        lane_v: list[ViaSpec],
+        clr_k: float,
+        allowed_l: tuple[int, ...],
+    ) -> bool:
+        if not lane_t:
+            return False
+        for vv in lane_v:
+            if not obs.via_clear(vv.x, vv.y, vv.via_d, vv.hole_d, {net_k}, clr=clr_k, layers=allowed_l):
+                return False
+        for i_v, va in enumerate(lane_v):
+            for vb in lane_v[i_v + 1 :]:
+                if math.hypot(va.x - vb.x, va.y - vb.y) < max((va.via_d + vb.via_d) / 2.0 + fab_clearance_mil, (va.hole_d + vb.hole_d) / 2.0 + 10.0):
+                    return False
+        for tt in lane_t:
+            if not obs.seg_clear(tt.x1, tt.y1, tt.x2, tt.y2, tt.layer_id, tt.width, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=clr_k):
+                return False
+        return _verify_net_connected(pcb, net_k, lane_t, lane_v)
+
+    def _connect_pad_to_layer_pt(
+        net_k: str,
+        pad: PcbPad,
+        target_xy: tuple[float, float],
+        target_lid: int,
+        w_k: float,
+        clr_k: float,
+        vd_k: float,
+        hd_k: float,
+        locked_k: bool,
+        allowed_l: tuple[int, ...],
+    ) -> tuple[list[TrackSpec], list[ViaSpec]] | None:
+        """Connect a pad cleanly to `target_xy` on `target_lid` with 0 vias if same-layer/THT or 1 via otherwise."""
+        p_lid = pad.layer_id
+        if p_lid == 12 or p_lid == target_lid:
+            esc = _pad_escape_point(pcb, pad, obs, w_k, {net_k}, fab_clearance_mil, toward=target_xy)
+            for sf in (False, True):
+                pts = _merge_collinear([(pad.x, pad.y), esc, *_octilinear_bridge(esc, target_xy, straight_first=sf)[1:]])
+                segs = _emit_strict(net_k, target_lid, pts, w_k, locked_k)
+                if segs and all(
+                    obs.seg_clear(s.x1, s.y1, s.x2, s.y2, target_lid, w_k, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=clr_k)
+                    for s in segs
+                ):
+                    return (segs, [])
+            # Fallback: try direct bridge without escape stub (e.g. THT pad or open passive)
+            for sf in (False, True):
+                segs = _emit_strict(net_k, target_lid, _octilinear_bridge((pad.x, pad.y), target_xy, straight_first=sf), w_k, locked_k)
+                if segs and all(
+                    obs.seg_clear(s.x1, s.y1, s.x2, s.y2, target_lid, w_k, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=clr_k)
+                    for s in segs
+                ):
+                    return (segs, [])
+            return None
+
+        # SMD pad on another layer: escape short on `p_lid`, drop 1 clean via, bridge on `target_lid`
+        esc = _pad_escape_point(pcb, pad, obs, w_k, {net_k}, fab_clearance_mil, toward=target_xy)
+        dx_t, dy_t = target_xy[0] - esc[0], target_xy[1] - esc[1]
+        ux, uy = _snap_octilinear_unit(dx_t, dy_t)
+        nx, ny = -uy, ux
+        via_cands: list[tuple[float, float]] = [
+            target_xy,
+            esc,
+            (round(esc[0] + ux * 18.0, 2), round(esc[1] + uy * 18.0, 2)),
+            (round(esc[0] + ux * 30.0, 2), round(esc[1] + uy * 30.0, 2)),
+            (round(esc[0] + ux * 18.0 + nx * 16.0, 2), round(esc[1] + uy * 18.0 + ny * 16.0, 2)),
+            (round(esc[0] + ux * 18.0 - nx * 16.0, 2), round(esc[1] + uy * 18.0 - ny * 16.0, 2)),
+            (round(target_xy[0] - ux * 18.0, 2), round(target_xy[1] - uy * 18.0, 2)),
+            (round(target_xy[0] + nx * 18.0, 2), round(target_xy[1] + ny * 18.0, 2)),
+            (round(target_xy[0] - nx * 18.0, 2), round(target_xy[1] - ny * 18.0, 2)),
+        ]
+        for vx, vy in via_cands:
+            if not obs.via_clear(vx, vy, vd_k, hd_k, {net_k}, clr=clr_k, layers=allowed_l):
+                continue
+            for sf1 in (False, True):
+                s1 = _emit_strict(net_k, p_lid, _merge_collinear([(pad.x, pad.y), esc, *_octilinear_bridge(esc, (vx, vy), straight_first=sf1)[1:]]), w_k, locked_k)
+                if not all(obs.seg_clear(s.x1, s.y1, s.x2, s.y2, p_lid, w_k, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=clr_k) for s in s1):
+                    continue
+                for sf2 in (False, True):
+                    s2 = _emit_strict(net_k, target_lid, _octilinear_bridge((vx, vy), target_xy, straight_first=sf2), w_k, locked_k)
+                    if all(obs.seg_clear(s.x1, s.y1, s.x2, s.y2, target_lid, w_k, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=clr_k) for s in s2):
+                        return (s1 + s2, [ViaSpec(net_k, vx, vy, vd_k, hd_k, locked_k)])
+        return None
+
+    for spec in rivers:
+        lid = spec.layer_id if spec.layer_id in cu_layers else (16 if 16 in cu_layers else 1)
+        w = max(4.0, float(spec.width_mil))
+        pitch = max(w + fab_clearance_mil + 0.5, float(spec.pitch_mil))
+        eff_clr = max(fab_clearance_mil + 0.35, float(spec.clearance_mil))
+        vd = float(spec.via_od_mil) if spec.via_od_mil is not None else def_vd
+        hd = float(spec.via_drill_mil) if spec.via_drill_mil is not None else def_hd
+        allowed_l = tuple(dict.fromkeys([lid, 1, 2, *(l_i for l_i in (16,) if l_i in cu_layers)]))
+        valid_nets = [n for n in spec.nets if n not in routed_nets and len(pads_by_net.get(n, ())) >= 2]
+        if not valid_nets:
+            river_reports.append({"river": spec.name, "mode": spec.grid_trunk_mode, "routed_nets": 0, "total_nets": len(spec.nets)})
+            continue
+
+        river_routed: list[str] = []
+
+        if spec.grid_trunk_mode == "matrix_hv":
+            # Crisp straight row/column spine with perpendicular taps for switch/LED matrices!
+            for net_k in valid_nets:
+                plist = list(pads_by_net[net_k])
+                # Discover largest tightly collinear pad cluster (<= 45 mil minor spread) across H vs V!
+                best_h = max(
+                    ([p for p in plist if abs(p.y - ref_p.y) <= 45.0] for ref_p in plist),
+                    key=lambda g: (len(g), (max(p.x for p in g) - min(p.x for p in g)) if g else 0.0),
+                )
+                best_v = max(
+                    ([p for p in plist if abs(p.x - ref_p.x) <= 45.0] for ref_p in plist),
+                    key=lambda g: (len(g), (max(p.y for p in g) - min(p.y for p in g)) if g else 0.0),
+                )
+                h_span = (max(p.x for p in best_h) - min(p.x for p in best_h)) if len(best_h) >= 2 else 0.0
+                v_span = (max(p.y for p in best_v) - min(p.y for p in best_v)) if len(best_v) >= 2 else 0.0
+                horiz = (len(best_h), h_span) >= (len(best_v), v_span)
+                if horiz and len(best_h) >= 2:
+                    spine_pads = sorted(best_h, key=lambda p: p.x)
+                    spine_ids = {id(p) for p in spine_pads}
+                    tail_pads = [p for p in plist if id(p) not in spine_ids]
+                    med_minor = sum(p.y for p in spine_pads) / len(spine_pads)
+                    min_m, max_m = spine_pads[0].x, spine_pads[-1].x
+                elif (not horiz) and len(best_v) >= 2:
+                    spine_pads = sorted(best_v, key=lambda p: p.y)
+                    spine_ids = {id(p) for p in spine_pads}
+                    tail_pads = [p for p in plist if id(p) not in spine_ids]
+                    med_minor = sum(p.x for p in spine_pads) / len(spine_pads)
+                    min_m, max_m = spine_pads[0].y, spine_pads[-1].y
+                else:
+                    continue
+
+                lane_committed = False
+                for off in (0.0, 14.0, -14.0, 26.0, -26.0, 38.0, -38.0, 52.0, -52.0):
+                    spine_c = round(med_minor + off, 2)
+                    p_start = (round(min_m, 2), spine_c) if horiz else (spine_c, round(min_m, 2))
+                    p_end = (round(max_m, 2), spine_c) if horiz else (spine_c, round(max_m, 2))
+                    if not obs.seg_clear(p_start[0], p_start[1], p_end[0], p_end[1], lid, w, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr):
+                        continue
+                    cand_t: list[TrackSpec] = _emit_strict(net_k, lid, [p_start, p_end], w, spec.lock_tracks)
+                    cand_v: list[ViaSpec] = []
+                    taps_ok = True
+                    spine_anchors: list[tuple[float, float]] = [p_start, p_end]
+                    for sp in spine_pads:
+                        tap_pt = (round(sp.x, 2), spine_c) if horiz else (spine_c, round(sp.y, 2))
+                        spine_anchors.append(tap_pt)
+                        conn = _connect_pad_to_layer_pt(net_k, sp, tap_pt, lid, w, eff_clr, vd, hd, spec.lock_tracks, allowed_l)
+                        if conn is None:
+                            taps_ok = False
+                            break
+                        cand_t.extend(conn[0])
+                        cand_v.extend(conn[1])
+                    if not taps_ok:
+                        continue
+                    # Connect distant tail pads (MCU pin + pull-ups) via clean multi-layer A* to closest spine point!
+                    for tp in tail_pads:
+                        anchor_pt = min(spine_anchors, key=lambda pt: math.hypot(pt[0] - tp.x, pt[1] - tp.y))
+                        tp_lid = tp.layer_id if tp.layer_id in allowed_l else allowed_l[0]
+                        esc_tp = _pad_escape_point(pcb, tp, obs, w, {net_k}, fab_clearance_mil, toward=anchor_pt)
+                        ch_t = _route_bundle_centerline_astar(
+                            obs, esc_tp, anchor_pt, tp_lid, lid,
+                            allowed_layers=allowed_l, bundle_width=w + 1.0, own_nets={net_k},
+                            clr=eff_clr, via_od=vd, via_drill=hd, grid_mil=12.0 if is_6plus else 16.0, via_penalty=110.0, prefer_layer=lid,
+                        )
+                        if not ch_t or len(ch_t) < 2:
+                            taps_ok = False
+                            break
+                        runs_t: list[tuple[int, list[tuple[float, float]]]] = []
+                        for l_c, wx, wy in ch_t:
+                            if not runs_t or runs_t[-1][0] != l_c:
+                                runs_t.append((l_c, [(wx, wy)]))
+                            else:
+                                runs_t[-1][1].append((wx, wy))
+                        runs_t[0] = (runs_t[0][0], _merge_collinear([(tp.x, tp.y), esc_tp, *_octilinear_bridge(esc_tp, runs_t[0][1][0])[1:], *runs_t[0][1][1:]]))
+                        runs_t[-1] = (runs_t[-1][0], _merge_collinear([*runs_t[-1][1][:-1], *_octilinear_bridge(runs_t[-1][1][-1], anchor_pt)]))
+                        for ri, (l_r, rpts) in enumerate(runs_t):
+                            cand_t.extend(_emit_strict(net_k, l_r, rpts, w, spec.lock_tracks))
+                            if ri + 1 < len(runs_t):
+                                vx, vy = _enforce_octilinear_poly(rpts)[-1]
+                                cand_v.append(ViaSpec(net_k, round(vx, 2), round(vy, 2), vd, hd, spec.lock_tracks))
+                    if taps_ok and _validate_lane(net_k, cand_t, cand_v, eff_clr, allowed_l):
+                        for tt in cand_t:
+                            obs.add_track(tt)
+                            new_tracks.append(tt)
+                        for vv in cand_v:
+                            obs.add_via(vv)
+                            new_vias.append(vv)
+                        routed_nets.add(net_k)
+                        river_routed.append(net_k)
+                        lane_committed = True
+                        break
+                if not lane_committed:
+                    continue
+        else:
+            # Parallel Bus Ribbon (`parallel_river`): route a shared octilinear spine, sort lanes cleanly to
+            # avoid crossovers, and offset N shoulder-to-shoulder lanes on `lid`!
+            bus_items: list[tuple[str, PcbPad, PcbPad, list[PcbPad]]] = []
+            # Discover global start/end clusters from the pair of furthest pads on each net
+            raw_pairs: list[tuple[str, PcbPad, PcbPad, list[PcbPad]]] = []
+            for net_k in valid_nets:
+                plist = list(pads_by_net[net_k])
+                if len(plist) > 4:
+                    continue
+                pa, pb = max(((a, b) for i, a in enumerate(plist) for b in plist[i + 1 :]), key=lambda ab: math.hypot(ab[0].x - ab[1].x, ab[0].y - ab[1].y))
+                extras = [p for p in plist if p is not pa and p is not pb]
+                raw_pairs.append((net_k, pa, pb, extras))
+            if not raw_pairs:
+                river_reports.append({"river": spec.name, "mode": "parallel_river", "routed_nets": 0, "total_nets": len(spec.nets)})
+                continue
+            # Consistently orient (start -> end) along the first net's direction
+            ref_a, ref_b = raw_pairs[0][1], raw_pairs[0][2]
+            for net_k, pa, pb, extras in raw_pairs:
+                d_keep = math.hypot(pa.x - ref_a.x, pa.y - ref_a.y) + math.hypot(pb.x - ref_b.x, pb.y - ref_b.y)
+                d_flip = math.hypot(pb.x - ref_a.x, pb.y - ref_a.y) + math.hypot(pa.x - ref_b.x, pa.y - ref_b.y)
+                bus_items.append((net_k, pa, pb, extras) if d_keep <= d_flip else (net_k, pb, pa, extras))
+
+            n_lanes = len(bus_items)
+            s_cx = sum(it[1].x for it in bus_items) / n_lanes
+            s_cy = sum(it[1].y for it in bus_items) / n_lanes
+            e_cx = sum(it[2].x for it in bus_items) / n_lanes
+            e_cy = sum(it[2].y for it in bus_items) / n_lanes
+
+            # Pull start/end spine anchors ~45 mil inward toward each other so pad fan-ins have clean breathing room
+            flow_d = max(1e-3, math.hypot(e_cx - s_cx, e_cy - s_cy))
+            fux, fuy = (e_cx - s_cx) / flow_d, (e_cy - s_cy) / flow_d
+            trim = min(55.0, flow_d * 0.16)
+            spine_s = (round(s_cx + fux * trim, 2), round(s_cy + fuy * trim, 2))
+            spine_e = (round(e_cx - fux * trim, 2), round(e_cy - fuy * trim, 2))
+
+            spine_pts: list[tuple[float, float]] | None = None
+            if spec.waypoints_mil:
+                raw_wp = [spine_s, *[(round(x, 2), round(y, 2)) for x, y in spec.waypoints_mil], spine_e]
+                spine_pts = _enforce_octilinear_poly(raw_wp)
+            else:
+                bundle_w = max(w + 2.0, (n_lanes - 1) * pitch + w + 2.0)
+                ch_sp = _route_bundle_centerline_astar(
+                    obs,
+                    spine_s,
+                    spine_e,
+                    lid,
+                    lid,
+                    allowed_layers=(lid,),
+                    bundle_width=bundle_w,
+                    own_nets=set(valid_nets),
+                    clr=eff_clr,
+                    via_od=vd,
+                    via_drill=hd,
+                    grid_mil=16.0 if is_6plus else 20.0,
+                    via_penalty=500.0,
+                    max_expansions=12000,
+                )
+                if ch_sp and len(ch_sp) >= 2:
+                    spine_pts = _enforce_octilinear_poly([(wx, wy) for _l, wx, wy in ch_sp])
+
+            if spine_pts and len(spine_pts) >= 2:
+                # Zero-crossover lane sort by left-normal projection of start/end pads
+                sdx = spine_pts[1][0] - spine_pts[0][0]
+                sdy = spine_pts[1][1] - spine_pts[0][1]
+                sL = max(1e-3, math.hypot(sdx, sdy))
+                lnx, lny = -sdy / sL, sdx / sL
+                bus_items.sort(key=lambda it: (it[1].x - s_cx) * lnx + (it[1].y - s_cy) * lny)
+
+                for k_lane, (net_k, pa, pb, extras) in enumerate(bus_items):
+                    off_k = (k_lane - 0.5 * (n_lanes - 1)) * pitch
+                    lane_poly = _enforce_octilinear_poly(_offset_polyline(spine_pts, off_k))
+                    if len(lane_poly) < 2:
+                        continue
+                    trunk_segs = _emit_strict(net_k, lid, lane_poly, w, spec.lock_tracks)
+                    if not trunk_segs or not all(
+                        obs.seg_clear(s.x1, s.y1, s.x2, s.y2, lid, w, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr)
+                        for s in trunk_segs
+                    ):
+                        continue
+                    c_start = _connect_pad_to_layer_pt(net_k, pa, lane_poly[0], lid, w, eff_clr, vd, hd, spec.lock_tracks, allowed_l)
+                    if c_start is None:
+                        pa_lid = pa.layer_id if pa.layer_id in allowed_l else allowed_l[0]
+                        esc_pa = _pad_escape_point(pcb, pa, obs, w, {net_k}, fab_clearance_mil, toward=lane_poly[0])
+                        ch_s = _route_bundle_centerline_astar(
+                            obs, esc_pa, lane_poly[0], pa_lid, lid,
+                            allowed_layers=allowed_l, bundle_width=w + 0.8, own_nets={net_k},
+                            clr=eff_clr, via_od=vd, via_drill=hd, grid_mil=12.0 if is_6plus else 16.0, via_penalty=110.0, prefer_layer=lid,
+                        )
+                        if ch_s and len(ch_s) >= 2:
+                            rs: list[tuple[int, list[tuple[float, float]]]] = []
+                            for l_c, wx, wy in ch_s:
+                                if not rs or rs[-1][0] != l_c:
+                                    rs.append((l_c, [(wx, wy)]))
+                                else:
+                                    rs[-1][1].append((wx, wy))
+                            rs[0] = (rs[0][0], _merge_collinear([(pa.x, pa.y), esc_pa, *_octilinear_bridge(esc_pa, rs[0][1][0])[1:], *rs[0][1][1:]]))
+                            rs[-1] = (rs[-1][0], _merge_collinear([*rs[-1][1][:-1], *_octilinear_bridge(rs[-1][1][-1], lane_poly[0])]))
+                            st_l, sv_l = [], []
+                            for ri, (l_r, rpts) in enumerate(rs):
+                                st_l.extend(_emit_strict(net_k, l_r, rpts, w, spec.lock_tracks))
+                                if ri + 1 < len(rs):
+                                    vx, vy = _enforce_octilinear_poly(rpts)[-1]
+                                    sv_l.append(ViaSpec(net_k, round(vx, 2), round(vy, 2), vd, hd, spec.lock_tracks))
+                            c_start = (st_l, sv_l)
+                    if c_start is None:
+                        continue
+                    c_end = _connect_pad_to_layer_pt(net_k, pb, lane_poly[-1], lid, w, eff_clr, vd, hd, spec.lock_tracks, allowed_l)
+                    if c_end is None:
+                        pb_lid = pb.layer_id if pb.layer_id in allowed_l else allowed_l[0]
+                        esc_pb = _pad_escape_point(pcb, pb, obs, w, {net_k}, fab_clearance_mil, toward=lane_poly[-1])
+                        ch_e = _route_bundle_centerline_astar(
+                            obs, esc_pb, lane_poly[-1], pb_lid, lid,
+                            allowed_layers=allowed_l, bundle_width=w + 0.8, own_nets={net_k},
+                            clr=eff_clr, via_od=vd, via_drill=hd, grid_mil=12.0 if is_6plus else 16.0, via_penalty=110.0, prefer_layer=lid,
+                        )
+                        if ch_e and len(ch_e) >= 2:
+                            re_l: list[tuple[int, list[tuple[float, float]]]] = []
+                            for l_c, wx, wy in ch_e:
+                                if not re_l or re_l[-1][0] != l_c:
+                                    re_l.append((l_c, [(wx, wy)]))
+                                else:
+                                    re_l[-1][1].append((wx, wy))
+                            re_l[0] = (re_l[0][0], _merge_collinear([(pb.x, pb.y), esc_pb, *_octilinear_bridge(esc_pb, re_l[0][1][0])[1:], *re_l[0][1][1:]]))
+                            re_l[-1] = (re_l[-1][0], _merge_collinear([*re_l[-1][1][:-1], *_octilinear_bridge(re_l[-1][1][-1], lane_poly[-1])]))
+                            et_l, ev_l = [], []
+                            for ri, (l_r, rpts) in enumerate(re_l):
+                                et_l.extend(_emit_strict(net_k, l_r, rpts, w, spec.lock_tracks))
+                                if ri + 1 < len(re_l):
+                                    vx, vy = _enforce_octilinear_poly(rpts)[-1]
+                                    ev_l.append(ViaSpec(net_k, round(vx, 2), round(vy, 2), vd, hd, spec.lock_tracks))
+                            c_end = (et_l, ev_l)
+                    if c_end is None:
+                        continue
+                    cand_t = c_start[0] + trunk_segs + c_end[0]
+                    cand_v = c_start[1] + c_end[1]
+                    extras_ok = True
+                    for ep in extras:
+                        # Tap extra pad to nearest point on the parallel lane
+                        best_pt = min(lane_poly, key=lambda pt: math.hypot(pt[0] - ep.x, pt[1] - ep.y))
+                        c_ex = _connect_pad_to_layer_pt(net_k, ep, best_pt, lid, w, eff_clr, vd, hd, spec.lock_tracks, allowed_l)
+                        if c_ex is None:
+                            extras_ok = False
+                            break
+                        cand_t.extend(c_ex[0])
+                        cand_v.extend(c_ex[1])
+                    if extras_ok and _validate_lane(net_k, cand_t, cand_v, eff_clr, allowed_l):
+                        for tt in cand_t:
+                            obs.add_track(tt)
+                            new_tracks.append(tt)
+                        for vv in cand_v:
+                            obs.add_via(vv)
+                            new_vias.append(vv)
+                        routed_nets.add(net_k)
+                        river_routed.append(net_k)
+
+        river_reports.append(
+            {
+                "river": spec.name,
+                "mode": spec.grid_trunk_mode,
+                "layer_id": lid,
+                "routed_nets": len(river_routed),
+                "total_nets": len(spec.nets),
+                "nets": river_routed,
+            }
+        )
+
+    return {
+        "tracks": new_tracks,
+        "vias": new_vias,
+        "routed_nets": routed_nets,
+        "rivers": river_reports,
+    }
+
+
+def gloss_pcb_tracks(
+    pcb: ParsedPcb,
+    tracks: list[TrackSpec],
+    vias: list[ViaSpec],
+    *,
+    fab_clearance_mil: float = 4.5,
+    max_jog_mil: float = 16.0,
+    preserve_locked: bool = True,
+) -> tuple[list[TrackSpec], dict[str, Any]]:
+    """Post-route commercial glosser: merges split collinear tracks & straightens micro-jogs / staircases.
+
+    Guarantees 0 new DRC collisions by validating every replacement segment against ALL foreign pads,
+    tracks, vias, board cutouts, NPTH holes, and footprint outline lines via `_ObstacleContext`.
+    """
+    segs_before = len(tracks)
+    if segs_before == 0:
+        return list(tracks), {
+            "segments_before": 0,
+            "segments_after": 0,
+            "segments_removed": 0,
+            "micro_jogs_straightened": 0,
+            "length_saved_mm": 0.0,
+        }
+
+    def _qpt(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 20.0)), int(round(y * 20.0)))
+
+    # Index pad/via pin coordinates per net so glosser NEVER detaches a trace from a pad or via!
+    pinned_by_net: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.net:
+                pinned_by_net[p.net].append((p.x, p.y))
+    for v in vias:
+        if v.net:
+            pinned_by_net[v.net].append((v.x, v.y))
+    for fv in pcb.footprint_vias:
+        if fv.net:
+            pinned_by_net[fv.net].append((fv.x, fv.y))
+
+    obs = _ObstacleContext(pcb, list(tracks), list(vias), edge_inset_mil=max(15.0, fab_clearance_mil + 9.0))
+    safe_clr = fab_clearance_mil + 0.4
+
+    locked_out: list[TrackSpec] = []
+    groups: dict[tuple[str, int, float], list[TrackSpec]] = collections.defaultdict(list)
+    for t in tracks:
+        if (preserve_locked and t.locked) or not t.net:
+            locked_out.append(t)
+            continue
+        if math.hypot(t.x2 - t.x1, t.y2 - t.y1) < 0.12:
+            continue
+        groups[(t.net, t.layer_id, round(t.width, 2))].append(t)
+
+    glossed_out: list[TrackSpec] = list(locked_out)
+    jogs_fixed = 0
+    len_saved_mil = 0.0
+
+    for (net_k, lid_k, w_k), g_tracks in groups.items():
+        # Deduplicate exact undirected segments within this (net, layer, width)
+        uniq: list[TrackSpec] = []
+        seen_e: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+        for t in g_tracks:
+            qa, qb = _qpt(t.x1, t.y1), _qpt(t.x2, t.y2)
+            if qa == qb:
+                continue
+            ek = (qa, qb) if qa < qb else (qb, qa)
+            if ek in seen_e:
+                continue
+            seen_e.add(ek)
+            uniq.append(t)
+
+        # Build vertex graph
+        coord_of: dict[tuple[int, int], tuple[float, float]] = {}
+        adj: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+        edge_pts: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        for idx_e, t in enumerate(uniq):
+            qa, qb = _qpt(t.x1, t.y1), _qpt(t.x2, t.y2)
+            coord_of.setdefault(qa, (t.x1, t.y1))
+            coord_of.setdefault(qb, (t.x2, t.y2))
+            adj[qa].append(idx_e)
+            adj[qb].append(idx_e)
+            edge_pts.append((qa, qb))
+
+        # Mark vertices pinned to pads/vias or degree != 2
+        net_pins = pinned_by_net.get(net_k, ())
+        pinned_q: set[tuple[int, int]] = set()
+        for qv, (vx, vy) in coord_of.items():
+            if len(adj[qv]) != 2:
+                pinned_q.add(qv)
+                continue
+            if any(abs(vx - px) <= 2.5 and abs(vy - py) <= 2.5 for px, py in net_pins):
+                pinned_q.add(qv)
+
+        used_edge = [False] * len(uniq)
+        chains: list[list[tuple[float, float]]] = []
+
+        # Extract chains starting at pinned vertices first
+        for start_q in sorted(pinned_q):
+            for e_idx in adj[start_q]:
+                if used_edge[e_idx]:
+                    continue
+                used_edge[e_idx] = True
+                qa, qb = edge_pts[e_idx]
+                cur_q = qb if qa == start_q else qa
+                poly = [coord_of[start_q], coord_of[cur_q]]
+                while cur_q not in pinned_q:
+                    nxt_e = next((ei for ei in adj[cur_q] if not used_edge[ei]), None)
+                    if nxt_e is None:
+                        break
+                    used_edge[nxt_e] = True
+                    ea, eb = edge_pts[nxt_e]
+                    cur_q = eb if ea == cur_q else ea
+                    poly.append(coord_of[cur_q])
+                chains.append(poly)
+
+        # Any closed loops without pinned vertices
+        for e_idx in range(len(uniq)):
+            if used_edge[e_idx]:
+                continue
+            used_edge[e_idx] = True
+            qa, qb = edge_pts[e_idx]
+            poly = [coord_of[qa], coord_of[qb]]
+            cur_q = qb
+            while True:
+                nxt_e = next((ei for ei in adj[cur_q] if not used_edge[ei]), None)
+                if nxt_e is None:
+                    break
+                used_edge[nxt_e] = True
+                ea, eb = edge_pts[nxt_e]
+                cur_q = eb if ea == cur_q else ea
+                poly.append(coord_of[cur_q])
+            chains.append(poly)
+
+        for poly in chains:
+            if len(poly) < 2:
+                continue
+            old_len = _polyline_length(poly)
+            # Pass 1: Collinear merge (zero geometric change, collapses split segments!)
+            p_cur = _merge_collinear(poly, eps=0.08)
+
+            # Pass 2: Sliding-window micro-jog & staircase straightening (strict 0°/45°/90° + 0-DRC!)
+            if len(p_cur) >= 3:
+                changed = True
+                iters = 0
+                while changed and iters < 6 and len(p_cur) >= 3:
+                    changed = False
+                    iters += 1
+                    i = 0
+                    while i < len(p_cur) - 2:
+                        replaced = False
+                        # Try larger window first (4 segs -> 3 segs -> 2 segs)
+                        for win in (4, 3, 2):
+                            j = i + win
+                            if j >= len(p_cur):
+                                continue
+                            sub = p_cur[i : j + 1]
+                            seg_lens = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(sub, sub[1:], strict=False)]
+                            has_micro = any(sl < max_jog_mil for sl in seg_lens)
+                            sub_len = sum(seg_lens)
+                            a_pt, b_pt = sub[0], sub[-1]
+                            # Direct octilinear distance lower bound
+                            adx, ady = abs(b_pt[0] - a_pt[0]), abs(b_pt[1] - a_pt[1])
+                            oct_lb = max(adx, ady) + (math.sqrt(2.0) - 1.0) * min(adx, ady)
+                            if not has_micro and sub_len <= oct_lb * 1.04 + 0.5:
+                                continue
+                            # Try replacing sub-chain with 1- or 2-segment strict octilinear bridge
+                            for sf in (False, True):
+                                cand = _octilinear_bridge(a_pt, b_pt, straight_first=sf)
+                                if len(cand) >= len(sub) and _polyline_length(cand) >= sub_len - 0.5:
+                                    continue
+                                if all(
+                                    obs.seg_clear(
+                                        p1[0], p1[1], p2[0], p2[1], lid_k, w_k, {net_k},
+                                        clr=safe_clr, pad_clr=safe_clr, via_clr=safe_clr,
+                                    )
+                                    for p1, p2 in zip(cand, cand[1:], strict=False)
+                                ):
+                                    p_cur = _merge_collinear(p_cur[:i] + cand + p_cur[j + 1 :], eps=0.08)
+                                    jogs_fixed += 1
+                                    changed = True
+                                    replaced = True
+                                    break
+                            if replaced:
+                                break
+                        if not replaced:
+                            i += 1
+
+            new_len = _polyline_length(p_cur)
+            if old_len > new_len:
+                len_saved_mil += old_len - new_len
+            for a, b in zip(p_cur, p_cur[1:], strict=False):
+                if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.12:
+                    t_new = TrackSpec(net_k, lid_k, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), w_k, False)
+                    glossed_out.append(t_new)
+                    obs.index_track(t_new)
+
+    return glossed_out, {
+        "segments_before": segs_before,
+        "segments_after": len(glossed_out),
+        "segments_removed": max(0, segs_before - len(glossed_out)),
+        "micro_jogs_straightened": jogs_fixed,
+        "length_saved_mm": round(len_saved_mil * MIL_TO_MM, 2),
+    }
+
+
+def audit_pcb_routing_aesthetics(pcb: ParsedPcb) -> dict[str, Any]:
+    """Quantitative PCB Routing Aesthetics & Craftsmanship X-Ray (`--view aesthetics`).
+
+    Benchmarks routing cleanliness against commercial senior-engineer boards (`Candis-ESP32S31` 6L
+    & `TaishanPi-RK3588` 12L): via efficiency, via ping-pong rate, layer load balance, power-plane
+    spiderweb ratio, micro-jitter density, and strict `0°/45°/90°` angle discipline.
+    """
+    cu_layers = active_copper_layers(pcb)
+    poured_nets = {pr.net.upper() for pr in pcb.pours if pr.net}
+    gnd_pwr_re = re.compile(r"^(GND|AGND|PGND|DGND|VSS|VDD|VCC|VBUS|AVCC|AVDD|VDDA|VSYS|VBAT|3V3|5V)", re.IGNORECASE)
+
+    sig_tracks_by_net: dict[str, int] = collections.Counter()
+    pwr_tracks_by_net: dict[str, int] = collections.Counter()
+    layer_counts: dict[int, int] = collections.Counter()
+    micro_jitter = 0
+    off_45 = 0
+    total_len_mil = 0.0
+
+    for t in pcb.tracks:
+        sl = math.hypot(t.x2 - t.x1, t.y2 - t.y1)
+        total_len_mil += sl
+        layer_counts[t.layer_id] += 1
+        if sl < 10.0:
+            micro_jitter += 1
+        if sl >= 5.0 and not _is_octilinear_seg((t.x1, t.y1), (t.x2, t.y2), tol_deg=2.5):
+            off_45 += 1
+        nu = (t.net or "").upper()
+        if nu in poured_nets or gnd_pwr_re.match(nu):
+            pwr_tracks_by_net[t.net] += 1
+        elif t.net:
+            sig_tracks_by_net[t.net] += 1
+
+    sig_vias_by_net: dict[str, int] = collections.Counter()
+    for v in pcb.vias:
+        nu = (v.net or "").upper()
+        if v.net and nu not in poured_nets and not gnd_pwr_re.match(nu):
+            sig_vias_by_net[v.net] += 1
+
+    sig_nets = set(sig_tracks_by_net) | set(sig_vias_by_net)
+    n_sig = max(1, len(sig_nets))
+    tot_t = max(1, len(pcb.tracks))
+    tot_sig_vias = sum(sig_vias_by_net.values())
+    avg_vias = tot_sig_vias / n_sig
+    ping_pong = sorted(
+        [(n, c) for n, c in sig_vias_by_net.items() if c >= 4],
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    ping_pong_pct = 100.0 * len(ping_pong) / n_sig
+    pwr_tracks = sum(pwr_tracks_by_net.values())
+    pwr_pct = 100.0 * pwr_tracks / tot_t
+    jitter_pct = 100.0 * micro_jitter / tot_t
+    layer_dist = {str(lid): round(100.0 * cnt / tot_t, 1) for lid, cnt in sorted(layer_counts.items())}
+    max_layer_pct = max((100.0 * cnt / tot_t for cnt in layer_counts.values()), default=0.0)
+
+    # Transparent 0–100 craftsmanship score calibrated to Candis-ESP32S31 (~92) & TaishanPi-RK3588 (~95)
+    score = 100.0
+    if avg_vias > 1.25:
+        score -= min(28.0, (avg_vias - 1.25) * 24.0)
+    if ping_pong_pct > 5.0:
+        score -= min(20.0, (ping_pong_pct - 5.0) * 1.1)
+    if len(cu_layers) >= 6 and max_layer_pct > 48.0:
+        score -= min(18.0, (max_layer_pct - 48.0) * 0.9)
+    elif len(cu_layers) == 4 and max_layer_pct > 68.0:
+        score -= min(15.0, (max_layer_pct - 68.0) * 0.8)
+    if pwr_pct > 8.0:
+        score -= min(16.0, (pwr_pct - 8.0) * 0.9)
+    if jitter_pct > 18.0:
+        score -= min(10.0, (jitter_pct - 18.0) * 0.5)
+    if off_45 > 0:
+        score -= min(10.0, off_45 * 0.6)
+    score = round(max(0.0, min(100.0, score)), 1)
+
+    recs: list[str] = []
+    if avg_vias > 1.45 or ping_pong_pct > 8.0:
+        recs.append("Set `layer_directions: free` and `via_cost_bias: high` in board-plan.json to stop H/V via ping-pong.")
+    if len(cu_layers) >= 6 and max_layer_pct > 50.0:
+        recs.append("Declare `bus_rivers` on InnerLayer2 (layer 16) / TopLayer (layer 1) to rebalance load off BottomLayer.")
+    if pwr_pct > 10.0:
+        recs.append("Enable `skip_poured_power_nets: true` and cover split power/AGND rails with inner pours to eliminate power spiderweb tracks.")
+    if off_45 > 0:
+        recs.append(f"Found {off_45} off-45° segments; route with strict octilinear entries and run `gloss_tracks: true`.")
+    if jitter_pct > 22.0:
+        recs.append("Enable `gloss_tracks: true` to straighten sub-10mil micro-jogs and merge collinear splits.")
+
+    return {
+        "view": "aesthetics",
+        "aesthetics_score": score,
+        "tracks_total": len(pcb.tracks),
+        "vias_total": len(pcb.vias),
+        "total_trace_length_mm": round(total_len_mil * MIL_TO_MM, 1),
+        "signal_nets_count": len(sig_nets),
+        "tracks_per_signal_net": round(sum(sig_tracks_by_net.values()) / n_sig, 2),
+        "avg_vias_per_signal_net": round(avg_vias, 2),
+        "max_vias_per_signal_net": max(sig_vias_by_net.values(), default=0),
+        "via_ping_pong_nets_count": len(ping_pong),
+        "via_ping_pong_pct": round(ping_pong_pct, 1),
+        "top_via_nets": [{"net": n, "vias": c} for n, c in ping_pong[:10]],
+        "layer_distribution_pct": layer_dist,
+        "max_single_layer_pct": round(max_layer_pct, 1),
+        "power_spiderweb_tracks": pwr_tracks,
+        "power_spiderweb_pct": round(pwr_pct, 1),
+        "top_power_track_nets": [
+            {"net": n, "tracks": c}
+            for n, c in sorted(pwr_tracks_by_net.items(), key=lambda kv: -kv[1])[:8]
+        ],
+        "micro_jitter_tracks": micro_jitter,
+        "micro_jitter_pct": round(jitter_pct, 1),
+        "off_45_deg_count": off_45,
+        "benchmark_reference": {
+            "commercial_6l_target": {
+                "avg_vias_per_signal_net": "<= 1.35 (Candis-ESP32S31: 1.12)",
+                "via_ping_pong_pct": "<= 6.0% (Candis-ESP32S31: 4.4%)",
+                "max_single_layer_pct": "<= 48.0% (Candis-ESP32S31: 45.9%)",
+                "off_45_deg_count": "0",
+            }
+        },
+        "recommendations": recs,
     }

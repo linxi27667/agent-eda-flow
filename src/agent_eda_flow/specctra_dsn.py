@@ -26,6 +26,7 @@ from .eprj3_parser import (
     inset_board_polygon,
     load_project_docs,
     parse_pcb_from_docs,
+    point_in_polygon,
 )
 from .pcb_audit import RF_NET_RE, is_hv_net_name
 from .pcb_writer import PcbPatch, TrackSpec, ViaSpec, write_pcb_patch
@@ -111,6 +112,51 @@ def select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
     if elig_3v3:
         return max(elig_3v3.items(), key=lambda kv: (kv[1], kv[0]))[0]
     return max(eligible.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def select_covered_inner_pour_nets(
+    pcb: ParsedPcb,
+    board_plan: BoardPlan | None,
+    routing_layer_set: set[int],
+    *,
+    pad_margin_mil: float = 32.0,
+) -> set[str]:
+    """Return non-overridden net names whose pads are 100% covered by a single inner-plane `board_plan.pours` island.
+
+    When `board_plan.skip_poured_power_nets` is True, skipping these covered split power/AGND islands
+    in the outer-layer signal DSN eliminates hundreds of spiderweb power traces on `L6` and lets
+    vertical plane dogbones drop every pad straight into its dedicated L4/L5 copper pour.
+    """
+    if board_plan is None or not getattr(board_plan, "skip_poured_power_nets", True) or not board_plan.pours:
+        return set()
+    explicit_route_nets_u = {r.name.upper() for r in board_plan.nets}
+    pours_by_net: dict[str, list[Any]] = {}
+    for pr in board_plan.pours:
+        if pr.layer_id >= 15 and pr.layer_id not in routing_layer_set and pr.net:
+            pours_by_net.setdefault(pr.net, []).append(pr)
+    if not pours_by_net:
+        return set()
+    pads_by_net: dict[str, list[PcbPad]] = {}
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.net:
+                pads_by_net.setdefault(p.net, []).append(p)
+    covered: set[str] = set()
+    for net_name, plist_pr in pours_by_net.items():
+        if net_name.upper() in explicit_route_nets_u:
+            continue
+        npads = pads_by_net.get(net_name, [])
+        if len(npads) < 2:
+            continue
+        # Require a single contiguous polygon (or full-board pour) so vias unify 100% of pads cleanly
+        if any(len(pr.polygon_mil) < 3 for pr in plist_pr):
+            covered.add(net_name)
+            continue
+        if len(plist_pr) == 1:
+            poly = list(plist_pr[0].polygon_mil)
+            if all(point_in_polygon(p.x, p.y, poly, eps=pad_margin_mil) for p in npads):
+                covered.add(net_name)
+    return covered
 
 
 def is_board_plane_net(net: str) -> bool:
@@ -301,16 +347,52 @@ def export_pcb_to_dsn(
     primary_4l_pwr = select_primary_4l_power_net(all_pads) if is_4layer else None
 
     structure: list[Any] = ["structure"]
-    for lid in routing_layer_ids:
+    plan_dirs = getattr(board_plan, "layer_directions", None) if board_plan is not None else None
+    via_bias = str(getattr(board_plan, "via_cost_bias", "balanced") or "balanced").strip().lower() if board_plan is not None else "balanced"
+    via_cost_val = 85 if via_bias == "high" else (50 if via_bias == "low" else (68 if is_4layer else 55))
+    ar_layer_rules: list[Any] = []
+    for idx_rl, lid in enumerate(routing_layer_ids):
         lname = LAYER_ID_TO_DSN[lid]
-        if is_4layer:
-            # On 4-layer boards (L1/L4 outer signals over solid L2/L3 reference planes), omit forced
-            # horizontal/vertical layer direction bias so vertical buses (MIPI/CSI, SDIO, USB) leave
-            # fine-pitch QFN top/bottom edges straight on TopLayer instead of slamming a via wall!
-            structure.append(["layer", lname, ["type", "signal"]])
+        if plan_dirs and lid in plan_dirs:
+            eff_dir = plan_dirs[lid]
+        elif is_4layer:
+            eff_dir = "free"
         else:
-            direction = "horizontal" if lid == 1 else ("vertical" if lid == 2 else "off")
-            structure.append(["layer", lname, ["type", "signal"], ["property", ["direction", direction]]])
+            eff_dir = "horizontal" if lid == 1 else ("vertical" if lid == 2 else "off")
+        if eff_dir == "free":
+            structure.append(["layer", lname, ["type", "signal"]])
+            # Emit A*-admissible (>= 1.0) gentle directional costs inside `.rules` `(autoroute_settings)` so
+            # Freerouting converges cleanly without gridlock while avoiding 3.2x H/V via ping-pong!
+            pref_dir_tok = "horizontal" if (idx_rl % 2 == 0) else "vertical"
+            # Balanced 6L base costs (L1=1.0, L3=1.0, L6=1.08) so L6 doesn't absorb 63% of tracks!
+            if is_6plus and len(routing_layer_ids) >= 3:
+                base_cost = 1.08 if lid == 2 else 1.0
+            else:
+                base_cost = 1.0
+            against_cost = round(base_cost + 0.22, 2)
+            ar_layer_rules.append(
+                [
+                    "layer_rule",
+                    lname,
+                    ["active", "on"],
+                    ["preferred_direction", pref_dir_tok],
+                    ["preferred_direction_trace_costs", _fmt(base_cost)],
+                    ["against_preferred_direction_trace_costs", _fmt(against_cost)],
+                ]
+            )
+        else:
+            structure.append(["layer", lname, ["type", "signal"], ["property", ["direction", eff_dir]]])
+            pref_dir_tok = eff_dir if eff_dir in {"horizontal", "vertical"} else "horizontal"
+            ar_layer_rules.append(
+                [
+                    "layer_rule",
+                    lname,
+                    ["active", "on"],
+                    ["preferred_direction", pref_dir_tok],
+                    ["preferred_direction_trace_costs", "1.0"],
+                    ["against_preferred_direction_trace_costs", "1.8" if eff_dir in {"horizontal", "vertical"} else "1.05"],
+                ]
+            )
 
     inset_poly = inset_board_polygon(pcb.board_outline, boundary_inset_mil, bbox=pcb.board_bbox)
     b_coords: list[str] = []
@@ -380,6 +462,52 @@ def export_pcb_to_dsn(
         for lid in routing_layer_ids:
             structure.append(["keepout", f"fphole_{idx_h}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *oct_h]])
 
+    # v3.21: Footprint internal board-outline lines (e.g. PJ-327A 3.5mm jack edge guides): EasyEDA Pro native DRC
+    # enforces >= 11.811 mil (0.30 mm) copper-to-outline clearance on these segments just like the outer board edge!
+    for idx_ol, (ox1, oy1, ox2, oy2) in enumerate(getattr(pcb, "footprint_outline_lines", ())):
+        odx, ody = ox2 - ox1, oy2 - oy1
+        olen = math.hypot(odx, ody)
+        if olen < 0.5:
+            continue
+        m_ol = max(3.5, 13.2 - default_clearance_mil)
+        ux_o, uy_o = odx / olen, ody / olen
+        nx_o, ny_o = -uy_o, ux_o
+        p1x, p1y = ox1 - ux_o * m_ol + nx_o * m_ol, oy1 - uy_o * m_ol + ny_o * m_ol
+        p2x, p2y = ox2 + ux_o * m_ol + nx_o * m_ol, oy2 + uy_o * m_ol + ny_o * m_ol
+        p3x, p3y = ox2 + ux_o * m_ol - nx_o * m_ol, oy2 + uy_o * m_ol - ny_o * m_ol
+        p4x, p4y = ox1 - ux_o * m_ol - nx_o * m_ol, oy1 - uy_o * m_ol - ny_o * m_ol
+        ol_pts = [
+            _fmt(p1x), _fmt(p1y), _fmt(p2x), _fmt(p2y),
+            _fmt(p3x), _fmt(p3y), _fmt(p4x), _fmt(p4y),
+            _fmt(p1x), _fmt(p1y),
+        ]
+        for lid in routing_layer_ids:
+            structure.append(["keepout", f"fpoline_{idx_ol}_{lid}", ["polygon", LAYER_ID_TO_DSN[lid], "0", *ol_pts]])
+
+    # v3.21: Write explicit Specctra `.rules` sidecar (`<dsn>.rules`) with `(autoroute_settings ...)` so
+    # Freerouting loads 100% of pins from `.dsn` AND applies free-direction 45° costs + high via penalty via `-dr`!
+    rules_out: Path | None = None
+    if ar_layer_rules:
+        rules_root = [
+            "rules",
+            "PCB",
+            _q(pcb.title),
+            [
+                "autoroute_settings",
+                ["fanout", "off"],
+                ["autoroute", "on"],
+                ["postroute", "on"],
+                ["vias", "on"],
+                ["via_costs", str(via_cost_val)],
+                ["plane_via_costs", "5"],
+                ["start_ripup_costs", "100"],
+                *ar_layer_rules,
+            ],
+        ]
+        rules_out = dsn_out.with_suffix(".rules")
+        rules_out.parent.mkdir(parents=True, exist_ok=True)
+        rules_out.write_text(_sexpr_dump(rules_root) + "\n", encoding="utf-8")
+
     for idx, reg in enumerate(pcb.regions):
         if not reg.polygon:
             continue
@@ -399,6 +527,8 @@ def export_pcb_to_dsn(
         plane_skip_upper |= select_poured_gnd_nets(all_pads, pcb.pours)
         if primary_4l_pwr:
             plane_skip_upper.add(primary_4l_pwr.upper())
+        covered_inner_pours = select_covered_inner_pour_nets(pcb, board_plan, routing_layer_set)
+        plane_skip_upper |= {n.upper() for n in covered_inner_pours}
     extra_skip = set(skip_nets or ())
 
     # Ultra-fine QFN/BGA (<= 0.40 mm pitch, >= 48 perimeter pads) via-keepout collar:
@@ -892,6 +1022,7 @@ def export_pcb_to_dsn(
     return {
         "ok": True,
         "dsn_path": str(dsn_out.resolve()),
+        "rules_path": str(rules_out.resolve()) if rules_out is not None else None,
         "routable_nets": sum(1 for v in nets_pins.values() if len(v) >= 2),
         "pads_exported": pad_idx,
         "four_layer_outer_only": is_4layer and not explicit_routing,
@@ -1099,6 +1230,8 @@ def run_freerouting_headless(
     java_bin: Path | None = None,
     max_passes: int = 20,
     timeout_s: int = 600,
+    optimizer_passes: int = 0,
+    rules_path: Path | None = None,
 ) -> dict[str, Any]:
     """Invoke headless `Freerouting` JAR or `fastroute` CLI on a `.dsn` file to produce `.ses`."""
     ar = detect_external_autorouters()
@@ -1125,21 +1258,30 @@ def run_freerouting_headless(
         )
 
     ses_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_rules = rules_path if rules_path is not None else (dsn_path.with_suffix(".rules") if dsn_path.with_suffix(".rules").is_file() else None)
     cmd = [
         str(jbin),
         "-jar",
         str(fjar),
         "-de",
         str(dsn_path),
-        "-do",
-        str(ses_path),
-        "--gui.enabled=false",
-        "--router.fanout.enabled=false",
-        "--router.optimizer.enabled=false",
-        "--router.automatic_neckdown=false",
-        "-da",
-        f"--router.autorouter.max_passes={max_passes}",
     ]
+    if eff_rules is not None and eff_rules.is_file():
+        cmd.extend(["-dr", str(eff_rules)])
+    cmd.extend(
+        [
+            "-do",
+            str(ses_path),
+            "--gui.enabled=false",
+            "--router.fanout.enabled=false",
+            f"--router.optimizer.enabled={'true' if optimizer_passes > 0 else 'false'}",
+            "--router.automatic_neckdown=false",
+            "-da",
+            f"--router.autorouter.max_passes={max_passes}",
+        ]
+    )
+    if optimizer_passes > 0:
+        cmd.append(f"--router.optimizer.max_passes={optimizer_passes}")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:

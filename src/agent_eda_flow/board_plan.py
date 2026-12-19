@@ -87,6 +87,21 @@ class LengthGroupPlan:
 
 
 @dataclass(frozen=True)
+class BusRiverPlan:
+    name: str
+    nets: tuple[str, ...]
+    layer_id: int = 16
+    width_mil: float = 5.0
+    pitch_mil: float = 11.0
+    waypoints_mil: tuple[tuple[float, float], ...] = ()
+    clearance_mil: float = 5.0
+    grid_trunk_mode: str = "parallel_river"
+    lock_tracks: bool = True
+    via_od_mil: float | None = None
+    via_drill_mil: float | None = None
+
+
+@dataclass(frozen=True)
 class PourPlan:
     net: str
     layer_id: int
@@ -143,6 +158,11 @@ class BoardPlan:
     length_groups: tuple[LengthGroupPlan, ...] = ()
     auto_3w_hs_clearance: bool = False
     companion_return_vias: bool = True
+    bus_rivers: tuple[BusRiverPlan, ...] = ()
+    layer_directions: dict[int, str] | None = None
+    via_cost_bias: str = "balanced"
+    skip_poured_power_nets: bool = True
+    gloss_tracks: bool = True
 
     def validate_board(
         self,
@@ -308,6 +328,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             "auto_split_power", "include_agnd_island",
             "routing_layers", "plane_layers", "allow_existing_copper",
             "diff_pairs", "length_groups", "auto_3w_hs_clearance", "companion_return_vias",
+            "bus_rivers", "layer_directions", "via_cost_bias", "skip_poured_power_nets", "gloss_tracks",
             "notes", "description", "comment", "version", "author",
         },
     )
@@ -629,6 +650,46 @@ def load_board_plan(path: Path) -> BoardPlan:
     allow_existing_copper = bool(data.get("allow_existing_copper", False))
     auto_3w_hs_clearance = bool(data.get("auto_3w_hs_clearance", False))
     companion_return_vias = bool(data.get("companion_return_vias", True))
+    skip_poured_power_nets = bool(data.get("skip_poured_power_nets", True))
+    gloss_tracks = bool(data.get("gloss_tracks", True))
+    via_cost_bias = str(data.get("via_cost_bias") or "balanced").strip().lower()
+    if via_cost_bias not in {"low", "balanced", "high"}:
+        raise ValueError("via_cost_bias must be 'low', 'balanced', or 'high'")
+
+    layer_directions: dict[int, str] | None = None
+    raw_ld = data.get("layer_directions")
+    if raw_ld is not None:
+        _ld_name_map = {
+            "top": 1, "toplayer": 1, "l1": 1, "1": 1,
+            "bottom": 2, "bottomlayer": 2, "bot": 2, "l2_bot": 2, "2": 2,
+            "inner1": 15, "innerlayer1": 15, "15": 15,
+            "inner2": 16, "innerlayer2": 16, "l3": 16, "16": 16,
+            "inner3": 17, "innerlayer3": 17, "l4": 17, "17": 17,
+            "inner4": 18, "innerlayer4": 18, "l5": 18, "18": 18,
+        }
+        if isinstance(raw_ld, str):
+            val_dir = raw_ld.strip().lower()
+            if val_dir not in {"free", "horizontal", "vertical", "off"}:
+                raise ValueError("layer_directions string must be 'free', 'horizontal', 'vertical', or 'off'")
+            layer_directions = {lid: val_dir for lid in all_stackup_cu}
+        elif isinstance(raw_ld, dict):
+            layer_directions = {}
+            for k_ld, v_ld in raw_ld.items():
+                k_str = str(k_ld).strip().lower()
+                lid_ld = _ld_name_map.get(k_str)
+                if lid_ld is None:
+                    try:
+                        lid_ld = int(k_str)
+                    except ValueError as exc:
+                        raise ValueError(f"layer_directions: unknown layer key {k_ld!r}") from exc
+                if lid_ld not in allowed_net_layers:
+                    raise ValueError(f"layer_directions: layer {lid_ld} is not in stackup {stackup}")
+                d_val = str(v_ld).strip().lower()
+                if d_val not in {"free", "horizontal", "vertical", "off"}:
+                    raise ValueError(f"layer_directions[{k_ld}]: must be 'free', 'horizontal', 'vertical', or 'off'")
+                layer_directions[lid_ld] = d_val
+        else:
+            raise ValueError("layer_directions must be a string ('free') or an object mapping layer_id -> direction")
 
     diff_pairs_plan: list[DiffPairPlan] = []
     seen_dp_keys: set[tuple[str, str]] = set()
@@ -712,6 +773,51 @@ def load_board_plan(path: Path) -> BoardPlan:
         lg_ref = _text(lg_d["ref_net"], f"{lg_name}.ref_net") if lg_d.get("ref_net") is not None else None
         length_groups_plan.append(LengthGroupPlan(lg_name, lg_nets, lg_skew, lg_maxl, lg_ref))
 
+    bus_rivers_plan: list[BusRiverPlan] = []
+    for idx_br, val_br in enumerate(_items(data.get("bus_rivers", []), "bus_rivers")):
+        br_d = _fields(
+            val_br,
+            {"name", "nets"},
+            f"bus_rivers[{idx_br}]",
+            optional={
+                "layer_id", "width_mil", "pitch_mil", "waypoints_mil", "waypoints_mm",
+                "clearance_mil", "grid_trunk_mode", "lock_tracks", "via_od_mil", "via_drill_mil", "note",
+            },
+        )
+        br_name = _text(br_d["name"], f"bus_rivers[{idx_br}].name")
+        br_nets = tuple(_text(n, f"{br_name}.nets") for n in _items(br_d["nets"], f"{br_name}.nets"))
+        if not br_nets:
+            raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): requires at least 1 net")
+        br_lid = int(br_d.get("layer_id", 16 if 16 in allowed_net_layers else 1))
+        if br_lid not in allowed_net_layers:
+            raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): layer_id {br_lid} not in stackup {stackup}")
+        br_w = _number(br_d["width_mil"], f"{br_name}.width_mil") if br_d.get("width_mil") is not None else max(fabrication.min_track_mil, 5.0)
+        br_pitch = _number(br_d["pitch_mil"], f"{br_name}.pitch_mil") if br_d.get("pitch_mil") is not None else round(br_w + fabrication.copper_clearance_mil + 1.5, 2)
+        br_clr = _number(br_d["clearance_mil"], f"{br_name}.clearance_mil") if br_d.get("clearance_mil") is not None else max(fabrication.copper_clearance_mil + 0.3, 5.0)
+        br_mode = str(br_d.get("grid_trunk_mode") or "parallel_river").strip().lower()
+        if br_mode not in {"parallel_river", "matrix_hv"}:
+            raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): grid_trunk_mode must be 'parallel_river' or 'matrix_hv'")
+        br_lock = bool(br_d.get("lock_tracks", True))
+        br_vod = _number(br_d["via_od_mil"], f"{br_name}.via_od_mil") if br_d.get("via_od_mil") is not None else None
+        br_vdr = _number(br_d["via_drill_mil"], f"{br_name}.via_drill_mil") if br_d.get("via_drill_mil") is not None else None
+        raw_wp = br_d.get("waypoints_mil")
+        wp_scale = 1.0
+        if raw_wp is None and br_d.get("waypoints_mm") is not None:
+            raw_wp = br_d["waypoints_mm"]
+            wp_scale = 1.0 / 0.0254
+        br_wps: list[tuple[float, float]] = []
+        if raw_wp is not None:
+            for idx_w, wpt in enumerate(_items(raw_wp, f"{br_name}.waypoints")):
+                if not isinstance(wpt, (list, tuple)) or len(wpt) != 2:
+                    raise ValueError(f"{br_name}.waypoints[{idx_w}] must be [x, y]")
+                br_wps.append((round(float(wpt[0]) * wp_scale, 2), round(float(wpt[1]) * wp_scale, 2)))
+        bus_rivers_plan.append(
+            BusRiverPlan(
+                br_name, br_nets, br_lid, br_w, br_pitch, tuple(br_wps),
+                br_clr, br_mode, br_lock, br_vod, br_vdr,
+            )
+        )
+
     routing_layers: tuple[int, ...] = ()
     if data.get("routing_layers") is not None:
         rl_raw = _items(data["routing_layers"], "routing_layers")
@@ -765,6 +871,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         length_groups=tuple(length_groups_plan),
         auto_3w_hs_clearance=auto_3w_hs_clearance,
         companion_return_vias=companion_return_vias,
+        bus_rivers=tuple(bus_rivers_plan),
+        layer_directions=layer_directions,
+        via_cost_bias=via_cost_bias,
+        skip_poured_power_nets=skip_poured_power_nets,
+        gloss_tracks=gloss_tracks,
     )
 
 

@@ -583,6 +583,11 @@ def inspect_pcb_spatial(
 
         return audit_pcb_timing_and_diff_pairs(pcb)
 
+    if v == "aesthetics":
+        from .hs_router import audit_pcb_routing_aesthetics
+
+        return audit_pcb_routing_aesthetics(pcb)
+
     if v == "region":
         if rect_mm is None:
             raise ValueError("view='region' requires rect_mm=(x1, y1, x2, y2)")

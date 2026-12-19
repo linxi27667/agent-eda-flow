@@ -1719,4 +1719,192 @@ def test_v320_coupled_diff_pair_bus_length_groups_3w_return_vias_and_timing_xray
     assert audit_pcb_timing_and_diff_pairs is not None
 
 
+def test_v321_bus_rivers_glosser_free_dsn_and_aesthetics_xray(tmp_path: Path) -> None:
+    """v3.21 commercial-engineer routing aesthetics overhaul:
+    1. Strict `0°/45°/90°` octilinear geometry (`off_45_deg_count == 0`);
+    2. `route_bus_rivers` (`parallel_river` shoulder-to-shoulder lanes & `matrix_hv` straight grid spines);
+    3. `gloss_pcb_tracks` (collinear merge + 0-DRC micro-jog straightening);
+    4. Specctra DSN free-direction `(autoroute_settings)`, `via_cost_bias`, `footprint_outline_lines` keepouts,
+       and `skip_poured_power_nets` multi-rail inner-plane promotion;
+    5. `pcb-inspect --view aesthetics` & MCP `eda_plan_init(inspect_view='aesthetics')` (`len(TOOLS) == 53`).
+    """
+    from agent_eda_flow.board_plan import load_board_plan
+    from agent_eda_flow.eprj3_parser import PcbTrack, PcbVia
+    from agent_eda_flow.hs_router import (
+        BusRiverSpec,
+        audit_pcb_routing_aesthetics,
+        gloss_pcb_tracks,
+        route_bus_rivers,
+    )
+    from agent_eda_flow.mcp_server import TOOLS, dispatch_tool
+    from agent_eda_flow.pcb_inspector import inspect_pcb_spatial
+    from agent_eda_flow.pcb_writer import TrackSpec
+    from agent_eda_flow.sch_builder import build_schematic_from_spec
+    from agent_eda_flow.specctra_dsn import export_pcb_to_dsn, select_covered_inner_pour_nets
 
+    # Build a synthetic 6L board with:
+    # - 4-lane parallel bus (BUS0..3 from U_SRC on left to U_DST on right)
+    # - 3-switch matrix row (KEY_ROW0 across S1, S2, S3)
+    # - Covered L4 split power island (AVCC_5V_AUD) + footprint outline line (PJ-327A edge guide)
+    u_src = PcbComponent(
+        comp_id="c_src", designator="U1", layer_id=1, x=400.0, y=600.0, angle=0.0,
+        pads=[
+            PcbPad("1", "1", "BUS0", 1, 460.0, 540.0, 32.0, 12.0, 0.0),
+            PcbPad("2", "2", "BUS1", 1, 460.0, 580.0, 32.0, 12.0, 0.0),
+            PcbPad("3", "3", "BUS2", 1, 460.0, 620.0, 32.0, 12.0, 0.0),
+            PcbPad("4", "4", "BUS3", 1, 460.0, 660.0, 32.0, 12.0, 0.0),
+            PcbPad("5", "5", "AVCC_5V_AUD", 1, 340.0, 580.0, 32.0, 12.0, 0.0),
+            PcbPad("6", "6", "GND", 1, 340.0, 620.0, 32.0, 12.0, 0.0),
+        ],
+        bbox=(320.0, 510.0, 480.0, 690.0),
+        value="MCU", footprint_name="QFN-16",
+    )
+    u_dst = PcbComponent(
+        comp_id="c_dst", designator="U2", layer_id=1, x=1500.0, y=600.0, angle=0.0,
+        pads=[
+            PcbPad("1", "1", "BUS0", 1, 1440.0, 540.0, 32.0, 12.0, 0.0),
+            PcbPad("2", "2", "BUS1", 1, 1440.0, 580.0, 32.0, 12.0, 0.0),
+            PcbPad("3", "3", "BUS2", 1, 1440.0, 620.0, 32.0, 12.0, 0.0),
+            PcbPad("4", "4", "BUS3", 1, 1440.0, 660.0, 32.0, 12.0, 0.0),
+            PcbPad("5", "5", "AVCC_5V_AUD", 1, 500.0, 460.0, 32.0, 12.0, 0.0),
+            PcbPad("6", "6", "GND", 1, 1560.0, 620.0, 32.0, 12.0, 0.0),
+        ],
+        bbox=(1420.0, 510.0, 1580.0, 690.0),
+        value="CODEC", footprint_name="QFN-16",
+    )
+    sws = {}
+    for idx_s, sx in enumerate((500.0, 850.0, 1200.0), start=1):
+        sws[f"SW{idx_s}"] = PcbComponent(
+            comp_id=f"c_sw{idx_s}", designator=f"SW{idx_s}", layer_id=1, x=sx, y=1050.0, angle=0.0,
+            pads=[
+                PcbPad("1", "1", "KEY_ROW0", 12, sx, 1050.0, 52.0, 52.0, 32.0),
+                PcbPad("2", "2", f"KEY_COL{idx_s}", 12, sx, 1180.0, 52.0, 52.0, 32.0),
+            ],
+            bbox=(sx - 40.0, 1010.0, sx + 40.0, 1220.0),
+            value="KEY", footprint_name="SW_THT",
+        )
+    pcb = ParsedPcb(
+        title="v321_art", uuid="u_v321",
+        board_bbox=(0.0, 0.0, 1900.0, 1400.0),
+        board_outline=[(0.0, 0.0), (1900.0, 0.0), (1900.0, 1400.0), (0.0, 1400.0)],
+        cutouts=[], layers={1: {}, 2: {}, 15: {}, 16: {}, 17: {}, 18: {}},
+        nets={"BUS0", "BUS1", "BUS2", "BUS3", "KEY_ROW0", "KEY_COL1", "KEY_COL2", "KEY_COL3", "AVCC_5V_AUD", "GND"},
+        components={"U1": u_src, "U2": u_dst, **sws},
+        tracks=[], vias=[], regions=[], pours=[], poured_count=0, silk_texts=[],
+        footprint_outline_lines=[(200.0, 1360.0, 420.0, 1360.0)],
+    )
+
+    # 1. Parallel bus river (L3 / layer 16) + matrix_hv spine (L1 / layer 1)
+    rv_res = route_bus_rivers(
+        pcb,
+        [
+            BusRiverSpec("DATA_BUS", ("BUS0", "BUS1", "BUS2", "BUS3"), layer_id=1, width_mil=5.0, pitch_mil=14.0, grid_trunk_mode="parallel_river"),
+            BusRiverSpec("KEY_ROWS", ("KEY_ROW0",), layer_id=1, width_mil=5.0, pitch_mil=12.0, grid_trunk_mode="matrix_hv"),
+        ],
+        fab_clearance_mil=4.5,
+    )
+    assert len(rv_res["routed_nets"]) == 5, rv_res
+    assert "KEY_ROW0" in rv_res["routed_nets"]
+    # Matrix spine should route 3 switches in <= 5 straight segments (not 50!)
+    row_segs = [t for t in rv_res["tracks"] if t.net == "KEY_ROW0"]
+    assert 1 <= len(row_segs) <= 5
+
+    # 2. Glosser merges collinear splits and straightens a 6-mil micro-jog staircase cleanly with 0 collisions
+    noisy_tracks = [
+        TrackSpec("SIG_GLOSS", 16, 200.0, 200.0, 350.0, 200.0, 5.0, False),
+        TrackSpec("SIG_GLOSS", 16, 350.0, 200.0, 500.0, 200.0, 5.0, False),  # collinear split!
+        TrackSpec("SIG_GLOSS", 16, 500.0, 200.0, 506.0, 206.0, 5.0, False),  # 8.5 mil micro-jog up!
+        TrackSpec("SIG_GLOSS", 16, 506.0, 206.0, 514.0, 206.0, 5.0, False),  # 8 mil top!
+        TrackSpec("SIG_GLOSS", 16, 514.0, 206.0, 520.0, 200.0, 5.0, False),  # 8.5 mil micro-jog down!
+        TrackSpec("SIG_GLOSS", 16, 520.0, 200.0, 900.0, 200.0, 5.0, False),
+    ]
+    glossed, g_stats = gloss_pcb_tracks(pcb, noisy_tracks, [], fab_clearance_mil=4.5)
+    assert g_stats["segments_after"] < g_stats["segments_before"]
+    assert g_stats["micro_jogs_straightened"] >= 1
+    assert len(glossed) <= 2
+
+    # 3. BoardPlan v3.21 schema + DSN `(autoroute_settings)`, `via_cost_bias`, `fpoline` keepout & covered inner pour skip
+    bp_file = tmp_path / "plan_v321.json"
+    bp_file.write_text(
+        json.dumps(
+            {
+                "schema": "agent-eda-flow/board-plan/v1",
+                "stackup": "JLC06161H-3313",
+                "layer_directions": {"1": "free", "16": "free", "2": "free"},
+                "via_cost_bias": "high",
+                "skip_poured_power_nets": True,
+                "gloss_tracks": True,
+                "fabrication": {
+                    "min_track_mil": 4.5,
+                    "copper_clearance_mil": 4.5,
+                    "edge_clearance_mil": 15.0,
+                    "min_drill_mil": 8.0,
+                    "min_hole_gap_mil": 10.0,
+                    "min_annular_ring_mil": 3.0,
+                },
+                "pours": [
+                    {
+                        "name": "POUR_L4_AVCC",
+                        "net": "AVCC_5V_AUD",
+                        "layer_id": 17,
+                        "order": 0,
+                        "polygon_mil": [[250, 400], [600, 400], [600, 700], [250, 700]],
+                    }
+                ],
+                "bus_rivers": [
+                    {
+                        "name": "DATA_BUS",
+                        "nets": ["BUS0", "BUS1", "BUS2", "BUS3"],
+                        "layer_id": 16,
+                        "width_mil": 5.0,
+                        "pitch_mil": 12.0,
+                        "grid_trunk_mode": "parallel_river",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bp = load_board_plan(bp_file)
+    assert bp.via_cost_bias == "high"
+    assert bp.layer_directions == {1: "free", 16: "free", 2: "free"}
+    assert len(bp.bus_rivers) == 1
+    covered = select_covered_inner_pour_nets(pcb, bp, {1, 16, 2})
+    assert "AVCC_5V_AUD" in covered
+
+    dsn_file = tmp_path / "v321.dsn"
+    export_pcb_to_dsn(pcb, dsn_file, board_plan=bp, skip_plane_nets_on_4layer=True)
+    dsn_txt = dsn_file.read_text(encoding="utf-8")
+    rules_txt = dsn_file.with_suffix(".rules").read_text(encoding="utf-8")
+    assert "(autoroute_settings" not in dsn_txt
+    assert "(autoroute_settings" in rules_txt
+    assert "(via_costs 85)" in rules_txt
+    assert "(against_preferred_direction_trace_costs 1.22)" in rules_txt
+    assert "fpoline_0_" in dsn_txt
+    assert '(net AVCC_5V_AUD' not in dsn_txt and '(net "AVCC_5V_AUD"' not in dsn_txt
+
+    # 4. Quantitative aesthetics X-ray (`audit_pcb_routing_aesthetics` + MCP `inspect_view='aesthetics'`)
+    pcb.tracks = [PcbTrack(f"t{i}", t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, t.locked) for i, t in enumerate(rv_res["tracks"] + glossed)]
+    pcb.vias = [PcbVia(f"v{i}", v.net, v.x, v.y, v.via_d, v.hole_d, v.locked) for i, v in enumerate(rv_res["vias"])]
+    aes = inspect_pcb_spatial(pcb, view="aesthetics")
+    assert aes["view"] == "aesthetics"
+    assert aes["off_45_deg_count"] == 0
+    assert aes["aesthetics_score"] >= 80.0
+    assert audit_pcb_routing_aesthetics(pcb)["aesthetics_score"] == aes["aesthetics_score"]
+
+    assert len(TOOLS) == 53
+    mini_spec = {
+        "board_name": "V321McpAes",
+        "preset": "carbon-a4",
+        "board": {"width": 1200, "height": 900, "layers": 6},
+        "sheets": ["01_总线"],
+        "blocks": [{"sheet": 1, "title": "总线", "parts": ["R1", "C1"], "keep_intact": True}],
+        "parts": [
+            {"id": "R1", "symbol": "RES", "footprint": "R0402", "value": "33R", "pins": {"1": "BUS0", "2": "GND"}},
+            {"id": "C1", "symbol": "CAP", "footprint": "C0402", "value": "100nF", "pins": {"1": "BUS0", "2": "GND"}},
+        ],
+    }
+    pdir = tmp_path / "v321_mcp"
+    assert build_schematic_from_spec(mini_spec, pdir, use_client_lib=False, auto_hydrate=False)["ok"]
+    mcp_a = dispatch_tool("eda_plan_init", {"project_path": str(pdir), "inspect_view": "aesthetics"})
+    assert mcp_a["ok"] is True and mcp_a["view"] == "aesthetics"
