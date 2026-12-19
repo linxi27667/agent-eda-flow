@@ -1555,7 +1555,12 @@ def build_schematic_from_spec(
     elif any(m.get("dnp") for m in meta_by_refdes.values()):
         _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
-    panel_res = synthesize_offsheet_layout_panels(board_dir, upgrade_bento_dashed=(zone_style == "dashed"))
+    eff_board_layers = int(draft_design.get("board", {}).get("layers") or 0) or None
+    panel_res = synthesize_offsheet_layout_panels(
+        board_dir,
+        upgrade_bento_dashed=(zone_style == "dashed"),
+        layer_count=eff_board_layers,
+    )
     labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] else 0
 
     # Persist normalized flat Agent spec inside project directory so `eda_sch_patch` can execute surgical incremental ECOs

@@ -1931,3 +1931,135 @@ def test_v321_bus_rivers_glosser_free_dsn_and_aesthetics_xray(tmp_path: Path) ->
     assert build_schematic_from_spec(mini_spec, pdir, use_client_lib=False, auto_hydrate=False)["ok"]
     mcp_a = dispatch_tool("eda_plan_init", {"project_path": str(pdir), "inspect_view": "aesthetics"})
     assert mcp_a["ok"] is True and mcp_a["view"] == "aesthetics"
+
+
+def test_v322_blind_test_unshackled_defaults(tmp_path: Path) -> None:
+    """v3.22 blind-test release fixes:
+    1. 6L+ DSN defaults all signal layers (L1/L3/L6) to `free` + via_costs=72 (never turns L3 `off`!).
+    2. Compact auto-sizer unlocks ultra-small/square boards (<40x30 mm) & preserves explicit `board_outline_mm`.
+    3. Schematic off-sheet redline panels emit stackup-accurate 2L/4L/6L/8L+ discipline (never hardcoded 4L on 6L!).
+    4. `eda_get_roadmap` surfaces v3.20–v3.21 capabilities (`bus_rivers`, `layer_directions`, `aesthetics`, `eda_pcb_inspect`).
+    """
+    from agent_eda_flow.board_plan import load_board_plan
+    from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad
+    from agent_eda_flow.pcb_macros import estimate_compact_board_size_mil
+    from agent_eda_flow.pcb_placer import auto_place_pcb
+    from agent_eda_flow.sch_builder import build_schematic_from_spec
+    from agent_eda_flow.specctra_dsn import export_pcb_to_dsn
+    from agent_eda_flow.workflow_compiler import build_agent_roadmap
+
+    # 1. 6-layer PCB without explicit `layer_directions` must default L1/L3/L6 to free (NOT `direction off`!)
+    pcb6 = ParsedPcb(
+        title="v322_6l",
+        uuid="pcb_v322_6l",
+        board_bbox=(0.0, 0.0, 1500.0, 1500.0),
+        board_outline=[(0.0, 0.0), (1500.0, 0.0), (1500.0, 1500.0), (0.0, 1500.0)],
+        cutouts=[],
+        layers={1: {}, 15: {}, 16: {}, 17: {}, 18: {}, 2: {}},
+        nets={"SIG_A", "GND"},
+        components={
+            "U1": PcbComponent(
+                comp_id="c_u1",
+                designator="U1",
+                layer_id=1,
+                x=750.0,
+                y=750.0,
+                angle=0.0,
+                pads=[
+                    PcbPad("1", "1", "SIG_A", 1, 650.0, 750.0, 12.0, 24.0, 0.0),
+                    PcbPad("2", "2", "GND", 1, 670.0, 750.0, 12.0, 24.0, 0.0),
+                ],
+                bbox=(590.0, 590.0, 910.0, 910.0),
+                value="ESP32-S31",
+                footprint_name="QFN-80",
+            ),
+            "R1": PcbComponent(
+                comp_id="c_r1",
+                designator="R1",
+                layer_id=1,
+                x=1100.0,
+                y=750.0,
+                angle=0.0,
+                pads=[
+                    PcbPad("1", "1", "SIG_A", 1, 1080.0, 750.0, 20.0, 24.0, 0.0),
+                    PcbPad("2", "2", "GND", 1, 1120.0, 750.0, 20.0, 24.0, 0.0),
+                ],
+                bbox=(1070.0, 730.0, 1130.0, 770.0),
+                value="10k",
+                footprint_name="R0402",
+            ),
+        },
+        tracks=[],
+        vias=[],
+        regions=[],
+        pours=[],
+        poured_count=0,
+        silk_texts=[],
+    )
+    dsn_path = tmp_path / "v322_6l_default.dsn"
+    export_pcb_to_dsn(pcb6, dsn_path, board_plan=None, skip_plane_nets_on_4layer=True)
+    dsn_txt = dsn_path.read_text(encoding="utf-8")
+    rules_txt = dsn_path.with_suffix(".rules").read_text(encoding="utf-8")
+    assert "(direction off)" not in dsn_txt
+    assert "(direction horizontal)" not in dsn_txt
+    assert "(direction vertical)" not in dsn_txt
+    assert "(via_costs 72)" in rules_txt
+
+    # 2. Compact auto-sizer unlocks tiny square boards (<1600x1200) & honors explicit `board_outline_mm` without anchors
+    est_w, est_h = estimate_compact_board_size_mil(pcb6, compact=True, dual_side=True)
+    assert est_w < 1200.0 and est_h < 1200.0
+    assert 0.85 <= (est_w / est_h) <= 1.15  # Preserves 1:1 square aspect ratio instead of forcing 1.42 landscape!
+
+    bp_path = tmp_path / "sq_plan.json"
+    bp_path.write_text(
+        json.dumps(
+            {
+                "schema": "agent-eda-flow/board-plan/v1",
+                "stackup": "JLC06161H-3313",
+                "fabrication": {
+                    "min_track_mil": 4.0,
+                    "copper_clearance_mil": 4.0,
+                    "edge_clearance_mil": 15.0,
+                    "min_drill_mil": 8.0,
+                    "min_hole_gap_mil": 10.0,
+                    "min_annular_ring_mil": 3.0,
+                },
+                "corner_radius_mm": 3.0,
+                "board_outline_mm": [[0, 0], [38, 0], [38, 38], [0, 38]],
+                "anchors": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bp_sq = load_board_plan(bp_path)
+    placed_sq = auto_place_pcb(pcb6, auto_resize_board=True, board_plan=bp_sq, compact=True, dual_side=True)
+    assert placed_sq.get("board_size_mil") is None  # Must NOT overwrite Agent's explicit 38x38 mm outline!
+
+    # 3. Schematic off-sheet redline panel matches real 6L stackup (no false "四层板铁律" on 6L board!)
+    spec6 = {
+        "board_name": "V322SixLayerPanel",
+        "preset": "carbon-a4",
+        "schematic_only": True,
+        "board": {"width_mil": 1500, "height_mil": 1500, "layers": 6, "stackup": "JLC06161H-3313"},
+        "sheets": ["01_电源"],
+        "blocks": [{"sheet": 1, "title": "电源退耦", "parts": ["R1", "C1", "C2"], "keep_intact": True}],
+        "parts": [
+            {"id": "R1", "sheet": 1, "mpn": "0402WGF1002TCE", "lcsc": "C25744", "footprint": "0402", "value": "10k", "pins": {"1": "VDD_3V3", "2": "EN_RC"}},
+            {"id": "C1", "sheet": 1, "mpn": "CL05B104KO5NNNC", "lcsc": "C1525", "footprint": "0402", "value": "100nF", "pins": {"1": "EN_RC", "2": "GND"}},
+            {"id": "C2", "sheet": 1, "mpn": "CL05B104KO5NNNC", "lcsc": "C1525", "footprint": "0402", "value": "100nF", "pins": {"1": "VDD_3V3", "2": "GND"}},
+        ],
+    }
+    pdir6 = tmp_path / "v322_6l_sch"
+    res6 = build_schematic_from_spec(spec6, pdir6, use_client_lib=False, auto_hydrate=False)
+    assert res6["ok"], res6
+    sch6_txt = next((pdir6 / "sch" / "Schematic1").glob("*.esch2")).read_text(encoding="utf-8")
+    assert "六层叠层纪律" in sch6_txt and "六层板铁律" in sch6_txt
+    assert "四层板铁律" not in sch6_txt
+
+    # 4. `build_agent_roadmap` exposes v3.21 capabilities to first-time Agents
+    rm = build_agent_roadmap()
+    rm_txt = json.dumps(rm, ensure_ascii=False)
+    assert "bus_rivers" in rm_txt
+    assert "layer_directions" in rm_txt
+    assert "pcb-inspect --path <OUT_DIR> --view aesthetics" in rm_txt
+    assert "eda_pcb_inspect" in rm_txt

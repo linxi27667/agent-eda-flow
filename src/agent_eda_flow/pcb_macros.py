@@ -1187,12 +1187,18 @@ def estimate_compact_board_size_mil(
     arch = discover_pcb_architecture(pcb)
     n = len(pcb.components)
     if compact:
-        fill_mult = (1.45 if dual_side else 1.80) if n >= 80 else (1.70 if dual_side else 2.10)
-        target_area = max(eff_area * fill_mult, 2_400_000.0)
-        aspect = 1.42
-        w = math.ceil(math.sqrt(target_area * aspect) / 100.0) * 100.0
-        h = math.ceil((w / aspect) / 100.0) * 100.0
-        return (max(1600.0, w), max(1200.0, h))
+        fill_mult = (1.40 if dual_side else 1.75) if n >= 80 else (1.55 if dual_side else 1.95)
+        target_area = max(eff_area * fill_mult, 400_000.0)
+        bx1_c, by1_c, bx2_c, by2_c = pcb.board_bbox
+        cur_w_c, cur_h_c = bx2_c - bx1_c, by2_c - by1_c
+        if cur_w_c >= 400.0 and cur_h_c >= 400.0 and 0.5 <= (cur_w_c / cur_h_c) <= 2.0:
+            aspect = cur_w_c / cur_h_c
+        else:
+            aspect = 1.35
+        snap_step = 50.0 if target_area < 2_400_000.0 else 100.0
+        w = math.ceil(math.sqrt(target_area * aspect) / snap_step) * snap_step
+        h = math.ceil((w / aspect) / snap_step) * snap_step
+        return (max(600.0, w), max(600.0, h))
     if not arch.get("is_industrial") and any(
         arch.get(k) for k in ("usb_clusters", "rf_coproc", "audio_cluster", "mipi_cluster", "sd_cluster", "buck_stages")
     ):

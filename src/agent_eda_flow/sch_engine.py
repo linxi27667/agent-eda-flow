@@ -947,7 +947,29 @@ def audit_schematic_canvas(
     }
 
 
-def _derive_sheet_layout_guidance_items(sh: ParsedSchSheet) -> list[tuple[str, str]]:
+def _detect_project_copper_layers(docs: list[Any], explicit_layers: int | None = None) -> int:
+    """Detect PCB copper layer count (2/4/6/8+) from project docs, defaulting to 4 when schematic-only."""
+    if explicit_layers is not None and int(explicit_layers) >= 2:
+        return int(explicit_layers)
+    cu_ids: set[int] = set()
+    for d in docs:
+        if getattr(d, "doc_type", "") != "PCB":
+            continue
+        for rec in getattr(d, "records", ()):
+            if getattr(rec, "rtype", "") != "LAYER":
+                continue
+            body = getattr(rec, "body", None)
+            if not isinstance(body, dict):
+                continue
+            lid = body.get("id")
+            if isinstance(lid, int) and (lid in {1, 2} or 15 <= lid <= 46):
+                cu_ids.add(lid)
+    if len(cu_ids) >= 2:
+        return len(cu_ids)
+    return 4
+
+
+def _derive_sheet_layout_guidance_items(sh: ParsedSchSheet, *, layer_count: int = 4) -> list[tuple[str, str]]:
     """Generate real-designator-bound `#D60000` PCB layout redlines for a schematic sheet."""
     parts = [c for c in sh.components if c.kind == "part"]
     by_prefix: dict[str, list[SchComponentItem]] = {}
@@ -1015,10 +1037,32 @@ def _derive_sheet_layout_guidance_items(sh: ParsedSchSheet) -> list[tuple[str, s
         if bus_ics:
             items.append(("P", "• 通信端口信号须按『接插件 -> TVS/ESD 焊盘直穿 -> 退耦/匹配 -> 收发器』顺流布置，严禁接插件与 TVS 之间绕蛇形或打过孔。"))
 
-    # 5. Universal 4-layer stackup & decoupling rule
+    # 5. Stackup-aware copper discipline & decoupling fanout rule (2L / 4L / 6L / 8L+)
     c_sample = "/".join(c.designator for c in caps[:3]) or "100nF"
-    items.append(("H2", "5. 四层叠层纪律与去耦贴脚扇出"))
-    items.append(("RED", "• [重点·四层板铁律] 锁死 L1(信号) / L2(100%完整GND主基准面) / L3(分割电源岛,内缩20mil) / L4(正交信号)；严禁在 L2/L3 走任何普通信号线！"))
+    if layer_count >= 8:
+        items.append(("H2", f"5. {layer_count}层高速叠层纪律与去耦贴脚扇出"))
+        items.append((
+            "RED",
+            f"• [重点·{layer_count}层叠层铁律] 高速差分/时钟优先走夹心内信号层（双侧完整 GND 屏蔽），电源岛与地参考面严禁跨缝，每颗高速换层过孔旁紧配回流 GND 过孔！",
+        ))
+    elif layer_count >= 6:
+        items.append(("H2", "5. 六层叠层纪律与去耦贴脚扇出"))
+        items.append((
+            "RED",
+            "• [重点·六层板铁律] L1(信号/RF) / L2(100%完整GND主参考面) / L3(高速时钟与总线河道) / L4(多轨分割电源岛,内缩20mil) / L5(完整GND/AGND) / L6(底层信号)；严禁在 L2/L5 完整地层走信号线！",
+        ))
+    elif layer_count <= 2:
+        items.append(("H2", "5. 双层板地回流纪律与去耦贴脚扇出"))
+        items.append((
+            "RED",
+            "• [重点·双层板铁律] L1 主走线、L2 尽量保持大面积连续 GND 回流铺铜；底层跳线尽量短直且每 3~5 mm 打地缝孔桥接，严禁割断芯片底地回流！",
+        ))
+    else:
+        items.append(("H2", "5. 四层叠层纪律与去耦贴脚扇出"))
+        items.append((
+            "RED",
+            "• [重点·四层板铁律] 锁死 L1(信号) / L2(100%完整GND主基准面) / L3(分割电源岛,内缩20mil) / L4(正交信号)；严禁在 L2/L3 走任何普通信号线！",
+        ))
     items.append(("P", f"• 去耦瓷片 ({c_sample} 等) 紧贴芯片电源脚 <2mm，电源须『先过电容焊盘再进芯片引脚』；全板丝印居中或贴框 2mil，严禁压焊盘(silkOverPad=0)。"))
     return items
 
@@ -1400,18 +1444,20 @@ def synthesize_offsheet_layout_panels(
     *,
     out_path: Path | None = None,
     upgrade_bento_dashed: bool = True,
+    layer_count: int | None = None,
 ) -> dict[str, Any]:
     """Synthesize idempotent right-side (`x = sheet_w + 60`) `#000000` dashed + `#D60000` red PCB layout panels."""
     docs = load_project_docs(project_path)
     sheets = parse_schematics_from_docs(docs)
     if not sheets:
         raise ValueError(f"No SCH_PAGE found in {project_path}")
+    eff_layers = _detect_project_copper_layers(docs, explicit_layers=layer_count)
 
     patches: dict[str, dict[str, Any]] = {}
     panel_summaries: list[dict[str, Any]] = []
 
     for sh in sheets:
-        items = _derive_sheet_layout_guidance_items(sh)
+        items = _derive_sheet_layout_guidance_items(sh, layer_count=eff_layers)
         x0 = sh.width + 60.0
         y_top = sh.height - 15.0
         panel_w = float(_snap5(max(540.0, min(920.0, sh.width * 0.28))))

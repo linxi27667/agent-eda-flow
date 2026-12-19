@@ -2064,21 +2064,29 @@ def auto_place_pcb(
     is_6plus_board = copper_cnt >= 6
 
     bx1, by1, bx2, by2 = pcb.board_bbox
+    plan_outline_pts = list(getattr(board_plan, "board_outline_mil", ())) if board_plan is not None else []
+    has_explicit_plan_outline = len(plan_outline_pts) >= 3
+    if has_explicit_plan_outline:
+        bx1 = min(pt[0] for pt in plan_outline_pts)
+        by1 = min(pt[1] for pt in plan_outline_pts)
+        bx2 = max(pt[0] for pt in plan_outline_pts)
+        by2 = max(pt[1] for pt in plan_outline_pts)
+    has_locked_board = bool(board_plan is not None and (board_plan.anchors or has_explicit_plan_outline))
     total_part_area = sum(_comp_size(c)[0] * _comp_size(c)[1] for c in comps.values())
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
     resized_dims: tuple[float, float] | None = None
     area_mult = (1.35 if dual_side else 1.75) if compact else (2.6 if auto_resize_board else 1.65)
     need_expand = cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * area_mult
     need_compact = False
-    if auto_resize_board and (board_plan is None or not board_plan.anchors) and not need_expand and len(comps) >= (20 if compact else 40):
+    if auto_resize_board and not has_locked_board and not need_expand and len(comps) >= (20 if compact else 40):
         est_w, est_h = estimate_compact_board_size_mil(pcb, compact=compact, dual_side=dual_side)
         if cur_bw * cur_bh > est_w * est_h * (1.05 if compact else 1.15):
             need_compact = True
             bw, bh = est_w, est_h
             bx1, by1, bx2, by2 = 0.0, 0.0, bw, bh
             resized_dims = (bw, bh)
-    if (board_plan is None or not board_plan.anchors) and need_expand:
-        target_area = max(total_part_area * area_mult, 600_000.0 if compact else 1_200_000.0)
+    if not has_locked_board and need_expand:
+        target_area = max(total_part_area * area_mult, 400_000.0 if compact else 1_200_000.0)
         bw = _snap5(math.sqrt(target_area * 1.35))
         bh = _snap5(target_area / bw)
         bx1, by1, bx2, by2 = 0.0, 0.0, bw, bh
@@ -2089,9 +2097,13 @@ def auto_place_pcb(
     margin = 30.0 if compact else 65.0
     ix1, iy1, ix2, iy2 = bx1 + margin, by1 + margin, bx2 - margin, by2 - margin
     eff_outline_poly = (
-        rounded_rect_polygon(bx1, by1, bx2, by2, eff_corner_r)
-        if eff_corner_r > 0.0
-        else (list(pcb.board_outline) if resized_dims is None and len(pcb.board_outline) > 4 else None)
+        plan_outline_pts
+        if (has_explicit_plan_outline and len(plan_outline_pts) > 4)
+        else (
+            rounded_rect_polygon(bx1, by1, bx2, by2, eff_corner_r)
+            if eff_corner_r > 0.0
+            else (list(pcb.board_outline) if resized_dims is None and len(pcb.board_outline) > 4 else None)
+        )
     )
     safe_outline_poly = (
         inset_board_polygon(eff_outline_poly, 18.0, bbox=(bx1, by1, bx2, by2))

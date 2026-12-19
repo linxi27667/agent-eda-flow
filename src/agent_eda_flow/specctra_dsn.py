@@ -349,13 +349,13 @@ def export_pcb_to_dsn(
     structure: list[Any] = ["structure"]
     plan_dirs = getattr(board_plan, "layer_directions", None) if board_plan is not None else None
     via_bias = str(getattr(board_plan, "via_cost_bias", "balanced") or "balanced").strip().lower() if board_plan is not None else "balanced"
-    via_cost_val = 85 if via_bias == "high" else (50 if via_bias == "low" else (68 if is_4layer else 55))
+    via_cost_val = 85 if via_bias == "high" else (50 if via_bias == "low" else (72 if is_6plus else (68 if is_4layer else 55)))
     ar_layer_rules: list[Any] = []
     for idx_rl, lid in enumerate(routing_layer_ids):
         lname = LAYER_ID_TO_DSN[lid]
         if plan_dirs and lid in plan_dirs:
             eff_dir = plan_dirs[lid]
-        elif is_4layer:
+        elif is_4layer or is_6plus:
             eff_dir = "free"
         else:
             eff_dir = "horizontal" if lid == 1 else ("vertical" if lid == 2 else "off")
