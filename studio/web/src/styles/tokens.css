@@ -1,0 +1,237 @@
+/* Flat-White high-clarity engineering desktop tokens (CAD viewport kept dark charcoal). */
+:root {
+  --bg: #ffffff;
+  --bg-subtle: #f8fafc;
+  --bg-muted: #f1f5f9;
+  --cad-bg: #181c22;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink-1: #111827;
+  --ink-2: #374151;
+  --ink-3: #64748b;
+  --brand: #1677ff;
+  --brand-hover: #0958d9;
+  --brand-tint: #eff6ff;
+  --pass: #16a34a;
+  --pass-tint: #f0fdf4;
+  --warn: #d97706;
+  --warn-tint: #fffbeb;
+  --fail: #dc2626;
+  --fail-tint: #fef2f2;
+  --unmeasured: #64748b;
+  --unmeasured-tint: #f8fafc;
+  --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink-1);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: auto;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  color: var(--ink-1);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--brand-hover);
+}
+
+.btn-soft {
+  background: var(--brand-tint);
+  border-color: #bfdbfe;
+  color: var(--brand);
+}
+
+.btn-danger {
+  background: #ffffff;
+  border-color: #fecaca;
+  color: var(--fail);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--fail-tint);
+}
+
+.btn-sm {
+  height: 25px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.input,
+.select,
+.textarea {
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: #ffffff;
+  color: var(--ink-1);
+  padding: 5px 8px;
+}
+
+.input,
+.select {
+  height: 30px;
+}
+
+.textarea {
+  resize: vertical;
+  min-height: 54px;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.dot-pass {
+  background: var(--pass);
+}
+
+.dot-fail {
+  background: var(--fail);
+}
+
+.dot-unmeasured {
+  background: var(--unmeasured);
+}
+
+.dot-warn {
+  background: var(--warn);
+}
+
+.dot-running {
+  background: var(--brand);
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 3px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.status-badge.pass {
+  background: var(--pass-tint);
+  border-color: #bbf7d0;
+  color: #15803d;
+}
+
+.status-badge.fail {
+  background: var(--fail-tint);
+  border-color: #fecaca;
+  color: var(--fail);
+}
+
+.status-badge.warn {
+  background: var(--warn-tint);
+  border-color: #fde68a;
+  color: #b45309;
+}
+
+.grid-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.grid-table th,
+.grid-table td {
+  border: 1px solid var(--border);
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.grid-table th {
+  background: var(--bg-subtle);
+  color: var(--ink-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.grid-table tr:hover td {
+  background: #fafcff;
+}
+
+.panel-empty {
+  padding: 24px 16px;
+  color: var(--ink-3);
+  font-size: 12px;
+  text-align: center;
+  border: 1px dashed var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+}
+
+.card-flat {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+  padding: 10px 12px;
+}

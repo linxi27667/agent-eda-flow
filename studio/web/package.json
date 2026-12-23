@@ -1,0 +1,21 @@
+{
+  "name": "@agent-eda/studio-web",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5178",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "check:slop": "node ../../scripts/check-ui-slop.cjs --offline-strict src ../../src/agent_eda_flow/data/studio_dist"
+  },
+  "dependencies": {
+    "pinia": "^2.3.1",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}
