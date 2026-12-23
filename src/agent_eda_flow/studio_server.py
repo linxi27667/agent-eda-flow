@@ -1,0 +1,811 @@
+"""Zero-dependency local HTTP + SSE Studio server & EasyEDA Pro Companion v4.0 bridge.
+
+Author: Jeason Liu · GitHub: @linxi27667
+Repository: https://github.com/linxi27667/agent-eda-flow (MIT)
+
+Security invariants:
+  - Listens strictly on loopback (`127.0.0.1` by default).
+  - Generates a 256-bit random session token (`X-AEF-Token`) injected into `index.html` over
+    same-origin loopback with `Cache-Control: no-store`.
+  - All write endpoints and plugin bridge endpoints enforce `X-AEF-Token`.
+  - `/api/projects/<id>/artifacts/file` strictly enforces `Path.resolve().is_relative_to(...)`
+    preventing path traversal outside `project_dir` and `run_dir`.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import queue
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .agent_runtime import (
+    DEFECT_CATEGORIES,
+    DEFECT_CATEGORY_LABELS,
+    STAGE_LABELS,
+    STAGES,
+    StudioProjectSession,
+)
+from .eda_client_bridge import open_project_in_client
+from .env_paths import detect_host_env, serialize_host_env
+from .llm_gateway import DEFAULT_CONFIG_DIR, ProfileStore, TransportFn, probe_profile
+from .mcp_server import TOOLS as MCP_TOOLS
+from .notify_webhook import WebhookNotifier
+from .part_facts import PartFactsStore
+from .studio_meta import STUDIO_VERSION, get_studio_metadata
+
+STUDIO_DIST_DIR = Path(__file__).resolve().parent / "data" / "studio_dist"
+ALLOWED_PLUGIN_ACTIONS = frozenset(
+    {
+        "highlight_locate",
+        "apply_rules",
+        "fix_microvias",
+        "add_stitch_vias",
+        "add_keepout",
+        "fix_silkscreen",
+    }
+)
+ARTIFACT_EXTS = frozenset({".png", ".svg", ".jpg", ".jpeg", ".json", ".md", ".html", ".cir", ".h", ".csv", ".txt"})
+
+
+def _safe_json_bytes(obj: Any) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    parsed = urllib.parse.urlparse(origin)
+    return parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_within(candidate: Path, root: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+class StudioBackend:
+    """Thread-safe container holding Studio projects, stores, and plugin action queue."""
+
+    def __init__(
+        self,
+        *,
+        workspace_root: Path | None = None,
+        config_dir: Path | None = None,
+        token: str | None = None,
+        static_dir: Path | None = None,
+        transport: TransportFn | None = None,
+    ) -> None:
+        self.workspace_root = Path(workspace_root or (Path.home() / "AgentEDA_Studio_Work")).resolve()
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        self.config_dir = Path(config_dir or DEFAULT_CONFIG_DIR).resolve()
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.static_dir = Path(static_dir or STUDIO_DIST_DIR).resolve()
+        self.token = token or secrets.token_urlsafe(32)
+        self.transport = transport
+
+        self.profile_store = ProfileStore(self.config_dir)
+        self.part_facts_store = PartFactsStore(self.config_dir / "part_facts")
+        self.webhook_notifier = WebhookNotifier(self.config_dir)
+
+        self._lock = threading.Lock()
+        self.registry_path = self.config_dir / "studio_projects.json"
+        self.sessions: dict[str, StudioProjectSession] = {}
+        self.plugin_actions: list[dict[str, Any]] = []
+        self.plugin_last_seen: str | None = None
+        self.plugin_context: dict[str, Any] | None = None
+        self._load_registered_projects()
+
+    def _load_registered_projects(self) -> None:
+        if not self.registry_path.is_file():
+            return
+        try:
+            items = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("project_id") or "")
+            pdir = Path(str(item.get("project_dir") or ""))
+            rdir = Path(str(item.get("run_dir") or ""))
+            name = str(item.get("name") or pid)
+            if pid and pdir and rdir:
+                try:
+                    self.sessions[pid] = StudioProjectSession(
+                        project_id=pid,
+                        name=name,
+                        project_dir=pdir,
+                        run_dir=rdir,
+                        profile_store=self.profile_store,
+                        part_facts_store=self.part_facts_store,
+                        webhook_notifier=self.webhook_notifier,
+                        transport=self.transport,
+                    )
+                except Exception:
+                    continue
+
+    def _persist_registry(self) -> None:
+        rows = [
+            {
+                "project_id": s.project_id,
+                "name": s.name,
+                "project_dir": str(s.project_dir),
+                "run_dir": str(s.run_dir),
+            }
+            for s in self.sessions.values()
+        ]
+        self.registry_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def create_or_open_project(
+        self,
+        *,
+        name: str,
+        project_dir: str | None = None,
+    ) -> StudioProjectSession:
+        with self._lock:
+            resolved_dir = (
+                Path(project_dir).resolve()
+                if project_dir
+                else (self.workspace_root / f"{_safe_slug(name)}_{uuid.uuid4().hex[:6]}").resolve()
+            )
+            for s in self.sessions.values():
+                if s.project_dir == resolved_dir:
+                    return s
+            resolved_dir.mkdir(parents=True, exist_ok=True)
+            pid = f"proj_{uuid.uuid4().hex[:10]}"
+            # Out-of-tree run directory per R5 safety invariant
+            run_dir = (self.workspace_root / "_runs" / pid).resolve()
+            if _is_within(run_dir, resolved_dir):
+                run_dir = (self.config_dir / "runs" / pid).resolve()
+            sess = StudioProjectSession(
+                project_id=pid,
+                name=name.strip() or resolved_dir.name,
+                project_dir=resolved_dir,
+                run_dir=run_dir,
+                profile_store=self.profile_store,
+                part_facts_store=self.part_facts_store,
+                webhook_notifier=self.webhook_notifier,
+                transport=self.transport,
+            )
+            self.sessions[pid] = sess
+            self._persist_registry()
+            return sess
+
+    def get_session(self, project_id: str) -> StudioProjectSession | None:
+        with self._lock:
+            return self.sessions.get(project_id)
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [s.snapshot() for s in self.sessions.values()]
+
+    def list_artifacts(self, sess: StudioProjectSession) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        roots = [("run_dir", sess.run_dir), ("project_dir", sess.project_dir)]
+        seen: set[str] = set()
+        for label, root in roots:
+            if not root.is_dir():
+                continue
+            for fp in sorted(root.rglob("*")):
+                if not fp.is_file():
+                    continue
+                if fp.suffix.lower() not in ARTIFACT_EXTS:
+                    continue
+                if any(part in {"node_modules", ".git", "__pycache__"} for part in fp.parts):
+                    continue
+                rp = str(fp.resolve())
+                if rp in seen:
+                    continue
+                seen.add(rp)
+                rel = str(fp.relative_to(root)).replace("\\", "/")
+                kind = _classify_artifact_kind(fp)
+                found.append(
+                    {
+                        "root": label,
+                        "rel_path": rel,
+                        "path": rp,
+                        "name": fp.name,
+                        "ext": fp.suffix.lower(),
+                        "kind": kind,
+                        "size_bytes": fp.stat().st_size,
+                    }
+                )
+                if len(found) >= 200:
+                    return found
+        return found
+
+    def resolve_artifact_file(self, sess: StudioProjectSession, requested: str) -> Path | None:
+        raw = Path(requested)
+        candidates = [raw] if raw.is_absolute() else [sess.run_dir / raw, sess.project_dir / raw]
+        for cand in candidates:
+            try:
+                resolved = cand.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_file():
+                continue
+            if _is_within(resolved, sess.run_dir) or _is_within(resolved, sess.project_dir):
+                return resolved
+        return None
+
+    def queue_plugin_action(self, *, action: str, params: dict[str, Any] | None = None, project_id: str | None = None) -> dict[str, Any]:
+        if action not in ALLOWED_PLUGIN_ACTIONS:
+            raise ValueError(f"Unsupported plugin action: {action}")
+        item = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "action": action,
+            "params": params or {},
+            "project_id": project_id or "",
+            "status": "pending",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        with self._lock:
+            self.plugin_actions.append(item)
+            if len(self.plugin_actions) > 100:
+                self.plugin_actions = self.plugin_actions[-100:]
+        return item
+
+    def poll_plugin_actions(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            self.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            picked: list[dict[str, Any]] = []
+            for item in self.plugin_actions:
+                if item["status"] == "pending":
+                    item["status"] = "dispatched"
+                    picked.append(dict(item))
+                    if len(picked) >= limit:
+                        break
+            return picked
+
+    def record_plugin_result(self, action_id: str, result: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            self.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            target = None
+            for item in self.plugin_actions:
+                if item["id"] == action_id:
+                    item["status"] = "completed" if result.get("ok") else "failed"
+                    item["result"] = result
+                    target = dict(item)
+                    break
+        if target and target.get("project_id"):
+            sess = self.get_session(str(target["project_id"]))
+            if sess:
+                sess.events.publish("plugin_action_result", target)
+        return target
+
+
+def _safe_slug(name: str) -> str:
+    chars = [c if c.isalnum() or c in {"-", "_"} else "_" for c in (name or "board").strip()]
+    return "".join(chars).strip("_")[:40] or "board"
+
+
+def _classify_artifact_kind(fp: Path) -> str:
+    low = str(fp).lower()
+    if fp.suffix.lower() in {".png", ".svg", ".jpg", ".jpeg"}:
+        if any(k in low for k in ("sch", "sheet", "page")):
+            return "schematic"
+        if any(k in low for k in ("pcb", "layer", "power", "timing", "aesthet", "lens", "xray")):
+            return "pcb"
+        return "image"
+    if "bom" in low:
+        return "bom"
+    if any(k in low for k in ("signoff", "drc", "lvs", "audit")):
+        return "signoff"
+    if any(k in low for k in ("ledger", "selection", "compaction")):
+        return "ledger"
+    return "file"
+
+
+def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
+    class StudioHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, payload: Any, *, cors_plugin: bool = False) -> None:
+            raw = _safe_json_bytes(payload)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            if cors_plugin:
+                self._write_plugin_cors()
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _write_plugin_cors(self) -> None:
+            origin = self.headers.get("Origin") or "*"
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-AEF-Token")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def _check_auth(self, *, require_token: bool = True, is_plugin: bool = False) -> bool:
+            if not is_plugin:
+                origin = self.headers.get("Origin") or ""
+                if origin and not _is_loopback_origin(origin):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "ORIGIN_REJECTED"})
+                    return False
+            if require_token:
+                supplied = self.headers.get("X-AEF-Token") or ""
+                if not supplied or not secrets.compare_digest(supplied, backend.token):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "INVALID_OR_MISSING_TOKEN"},
+                        cors_plugin=is_plugin,
+                    )
+                    return False
+            return True
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            if length > 8 * 1024 * 1024:
+                raise ValueError("Payload too large (>8 MiB)")
+            raw = self.rfile.read(length)
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/api/plugin/"):
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self._write_plugin_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/api/meta":
+                try:
+                    easyeda_info = serialize_host_env(detect_host_env())
+                except Exception:
+                    easyeda_info = {"status": "UNMEASURED"}
+                meta = get_studio_metadata(mcp_tools_count=len(MCP_TOOLS), easyeda_info=easyeda_info)
+                meta["stages"] = [{"id": s, "label": STAGE_LABELS[s]} for s in STAGES]
+                meta["defect_categories"] = [
+                    {"id": c, "label": DEFECT_CATEGORY_LABELS[c]} for c in DEFECT_CATEGORIES
+                ]
+                meta["plugin_status"] = {
+                    "last_seen": backend.plugin_last_seen,
+                    "has_context": backend.plugin_context is not None,
+                }
+                self._send_json(HTTPStatus.OK, meta)
+                return
+
+            if path == "/api/profiles":
+                if not self._check_auth(require_token=True):
+                    return
+                self._send_json(HTTPStatus.OK, backend.profile_store.list_public_config())
+                return
+
+            if path == "/api/settings/webhook":
+                if not self._check_auth(require_token=True):
+                    return
+                self._send_json(HTTPStatus.OK, backend.webhook_notifier.load_public_config())
+                return
+
+            if path == "/api/part-facts":
+                if not self._check_auth(require_token=True):
+                    return
+                q = (qs.get("q") or [""])[0]
+                facts = backend.part_facts_store.query_facts(q, limit=50)
+                self._send_json(HTTPStatus.OK, {"ok": True, "facts": facts})
+                return
+
+            if path == "/api/projects":
+                if not self._check_auth(require_token=True):
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "projects": backend.list_projects()})
+                return
+
+            if path == "/api/plugin/actions/poll":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                actions = backend.poll_plugin_actions(limit=10)
+                self._send_json(HTTPStatus.OK, {"ok": True, "actions": actions}, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/status":
+                if not self._check_auth(require_token=True):
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "last_seen": backend.plugin_last_seen,
+                        "context": backend.plugin_context,
+                        "pairing_token": backend.token,
+                        "pending_actions": len([a for a in backend.plugin_actions if a["status"] == "pending"]),
+                    },
+                )
+                return
+
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
+                pid = parts[2]
+                sess = backend.get_session(pid)
+                if not sess:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "PROJECT_NOT_FOUND"})
+                    return
+                if len(parts) == 3:
+                    if not self._check_auth(require_token=True):
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "project": sess.snapshot()})
+                    return
+                if len(parts) == 4 and parts[3] == "events":
+                    token_qs = (qs.get("token") or [""])[0]
+                    if token_qs and not self.headers.get("X-AEF-Token"):
+                        if not secrets.compare_digest(token_qs, backend.token):
+                            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "INVALID_OR_MISSING_TOKEN"})
+                            return
+                    elif not self._check_auth(require_token=True):
+                        return
+                    last_raw = self.headers.get("Last-Event-ID") or (qs.get("last_event_id") or ["0"])[0]
+                    try:
+                        last_id = max(0, int(last_raw))
+                    except ValueError:
+                        last_id = 0
+                    once = (qs.get("once") or ["0"])[0] == "1"
+                    self._handle_sse(sess, last_id=last_id, once=once)
+                    return
+                if len(parts) == 4 and parts[3] == "artifacts":
+                    if not self._check_auth(require_token=True):
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "artifacts": backend.list_artifacts(sess)})
+                    return
+                if len(parts) == 5 and parts[3] == "artifacts" and parts[4] == "file":
+                    token_qs = (qs.get("token") or [""])[0]
+                    if token_qs and not self.headers.get("X-AEF-Token"):
+                        if not secrets.compare_digest(token_qs, backend.token):
+                            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "INVALID_OR_MISSING_TOKEN"})
+                            return
+                    elif not self._check_auth(require_token=True):
+                        return
+                    req_path = (qs.get("path") or [""])[0]
+                    fp = backend.resolve_artifact_file(sess, req_path)
+                    if not fp:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "ARTIFACT_ACCESS_DENIED"})
+                        return
+                    data = fp.read_bytes()
+                    ctype, _ = mimetypes.guess_type(str(fp))
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+            self._serve_static(path)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not self._check_auth(require_token=True):
+                return
+            try:
+                body = self._read_json_body()
+                if path == "/api/profiles":
+                    self._send_json(HTTPStatus.OK, backend.profile_store.save_config(body))
+                    return
+                if path == "/api/settings/webhook":
+                    self._send_json(HTTPStatus.OK, backend.webhook_notifier.save_config(body))
+                    return
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "NOT_FOUND"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            is_plugin = path.startswith("/api/plugin/") and not path.endswith("/actions")
+            if not self._check_auth(require_token=True, is_plugin=is_plugin):
+                return
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, cors_plugin=is_plugin)
+                return
+
+            if path == "/api/projects":
+                sess = backend.create_or_open_project(
+                    name=str(body.get("name") or "NewBoard"),
+                    project_dir=body.get("project_dir") or None,
+                )
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "project": sess.snapshot()})
+                return
+
+            if path == "/api/part-facts":
+                try:
+                    saved = backend.part_facts_store.save_fact(body)
+                    self._send_json(HTTPStatus.CREATED, saved)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plugin/context":
+                backend.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                backend.plugin_context = body
+                pid = str(body.get("project_id") or "")
+                target = backend.get_session(pid) if pid else None
+                if target is None and len(backend.sessions) == 1:
+                    target = next(iter(backend.sessions.values()))
+                if target:
+                    target.state["plugin_context"] = body
+                    target._save_state()
+                    target.events.publish("plugin_context", body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "received": True}, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/actions":
+                try:
+                    item = backend.queue_plugin_action(
+                        action=str(body.get("action") or ""),
+                        params=body.get("params") if isinstance(body.get("params"), dict) else {},
+                        project_id=str(body.get("project_id") or "") or None,
+                    )
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "action": item})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 5 and parts[:3] == ["api", "plugin", "actions"] and parts[4] == "result":
+                rec = backend.record_plugin_result(parts[3], body)
+                if not rec:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "ACTION_NOT_FOUND"}, cors_plugin=True)
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "action": rec}, cors_plugin=True)
+                return
+
+            if len(parts) == 4 and parts[:2] == ["api", "profiles"] and parts[3] == "probe":
+                try:
+                    prof = backend.profile_store.get_profile(parts[2])
+                    api_key = backend.profile_store.resolve_api_key(prof)
+                    res = probe_profile(prof, api_key=api_key, transport=backend.transport)
+                    self._send_json(HTTPStatus.OK, res)
+                except KeyError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "PROFILE_NOT_FOUND"})
+                return
+
+            if len(parts) >= 4 and parts[:2] == ["api", "projects"]:
+                sess = backend.get_session(parts[2])
+                if not sess:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "PROJECT_NOT_FOUND"})
+                    return
+                sub = parts[3]
+                if sub == "chat" and len(parts) == 4:
+                    msg = str(body.get("message") or "").strip()
+                    if not msg:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "EMPTY_MESSAGE"})
+                        return
+                    turn_id = f"turn_{uuid.uuid4().hex[:8]}"
+                    role_ov = body.get("role") if body.get("role") in {"architect", "worker"} else None
+                    if body.get("sync") is True:
+                        res = sess.run_turn(msg, role_override=role_ov)
+                        self._send_json(HTTPStatus.OK, {"ok": res.get("ok", False), "turn_id": turn_id, "result": res})
+                    else:
+                        threading.Thread(
+                            target=sess.run_turn,
+                            args=(msg,),
+                            kwargs={"role_override": role_ov},
+                            daemon=True,
+                        ).start()
+                        self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "turn_id": turn_id})
+                    return
+                if sub == "cancel" and len(parts) == 4:
+                    sess.request_cancel()
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+                if sub == "compact" and len(parts) == 4:
+                    info = sess.compact_context(use_llm=bool(body.get("use_llm", True)))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "compaction": info})
+                    return
+                if sub == "gate" and len(parts) == 5:
+                    try:
+                        gate = sess.decide_plan_gate(
+                            parts[4],
+                            plan_hash=body.get("plan_hash"),
+                            note=str(body.get("note") or ""),
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, "plan_gate": gate})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                if sub == "open-in-easyeda" and len(parts) == 4:
+                    try:
+                        res = open_project_in_client(sess.project_dir)
+                        self._send_json(HTTPStatus.OK, {"ok": bool(res.get("ok")), "result": res})
+                    except Exception as exc:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": False, "verdict": "UNMEASURED", "error": str(exc)[:300]},
+                        )
+                    return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "NOT_FOUND"})
+
+        def _handle_sse(self, sess: StudioProjectSession, *, last_id: int, once: bool) -> None:
+            sub_q = sess.events.subscribe()
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close" if once else "keep-alive")
+                self.end_headers()
+                if once:
+                    self.close_connection = True
+
+                sent_max = last_id
+                for ev in sess.events.replay_since(last_id):
+                    chunk = f"id: {ev['id']}\nevent: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode()
+                    self.wfile.write(chunk)
+                    sent_max = max(sent_max, int(ev["id"]))
+                self.wfile.flush()
+                if once:
+                    return
+
+                while True:
+                    try:
+                        ev = sub_q.get(timeout=15.0)
+                        if int(ev["id"]) <= sent_max:
+                            continue
+                        sent_max = int(ev["id"])
+                        chunk = f"id: {ev['id']}\nevent: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode()
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            finally:
+                sess.events.unsubscribe(sub_q)
+
+        def _serve_static(self, req_path: str) -> None:
+            dist = backend.static_dir
+            if not dist.is_dir():
+                fallback = (
+                    f"<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+                    f"<title>AgentEDA-Flow Studio v{STUDIO_VERSION}</title>"
+                    f"<meta name='aef-token' content='{backend.token}'>"
+                    f"<body style='font-family:sans-serif;padding:32px;'>"
+                    f"<h1>AgentEDA-Flow Studio v{STUDIO_VERSION}</h1>"
+                    f"<p>作者：Jeason Liu · GitHub @linxi27667</p>"
+                    f"<p>未找到预构建前端目录 <code>{dist}</code>，请先执行 <code>npm --prefix studio/web run build</code>。</p>"
+                    f"</body></html>"
+                ).encode()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(fallback)))
+                self.end_headers()
+                self.wfile.write(fallback)
+                return
+
+            clean_rel = req_path.lstrip("/") or "index.html"
+            candidate = (dist / clean_rel).resolve()
+            if not _is_within(candidate, dist) or not candidate.is_file():
+                candidate = dist / "index.html"
+            raw = candidate.read_bytes()
+            if candidate.name == "index.html":
+                html = raw.decode("utf-8", errors="replace")
+                meta_tag = f'<meta name="aef-token" content="{backend.token}" />'
+                if "</head>" in html:
+                    html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
+                else:
+                    html = meta_tag + html
+                raw = html.encode("utf-8")
+                ctype = "text/html; charset=utf-8"
+                cc = "no-store"
+            else:
+                ctype, _ = mimetypes.guess_type(str(candidate))
+                ctype = ctype or "application/octet-stream"
+                cc = "public, max-age=300"
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", cc)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    return StudioHandler
+
+
+def create_studio_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    backend: StudioBackend | None = None,
+) -> tuple[ThreadingHTTPServer, StudioBackend]:
+    bk = backend or StudioBackend()
+    server = ThreadingHTTPServer((host, port), _make_handler(bk))
+    server.daemon_threads = True
+    return server, bk
+
+
+def _launch_app_window(url: str) -> bool:
+    for exe in (
+        "msedge",
+        "chrome",
+        "chromium",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ):
+        found = exe if os.path.isabs(exe) and os.path.isfile(exe) else shutil.which(exe)
+        if found:
+            try:
+                subprocess.Popen([found, f"--app={url}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def run_studio_cli(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    project_dir: str | None = None,
+    workspace_root: str | None = None,
+    app_mode: bool = False,
+    no_browser: bool = False,
+) -> int:
+    bk = StudioBackend(workspace_root=Path(workspace_root) if workspace_root else None)
+    if project_dir:
+        p = Path(project_dir).resolve()
+        bk.create_or_open_project(name=p.name, project_dir=str(p))
+    server, bk = create_studio_server(host=host, port=port, backend=bk)
+    actual_host, actual_port = server.server_address[:2]
+    url = f"http://{actual_host}:{actual_port}/"
+    print(f"AgentEDA-Flow Studio v{STUDIO_VERSION} (by Jeason Liu · GitHub @linxi27667)")
+    print(f"  URL:           {url}")
+    print(f"  Pairing Token: {bk.token}")
+    print("  Mode:          Local-First, Zero Python Runtime Deps, MIT License")
+    sys_flush = getattr(os.sys, "stdout", None)
+    if sys_flush:
+        sys_flush.flush()
+    if not no_browser:
+        if app_mode and _launch_app_window(url):
+            pass
+        else:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nAgentEDA-Flow Studio stopped.")
+    finally:
+        server.server_close()
+    return 0

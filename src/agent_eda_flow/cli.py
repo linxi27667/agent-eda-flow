@@ -68,6 +68,7 @@ from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_verify import run_spice_verification
+from .studio_server import run_studio_cli
 from .tapeout_signoff import (
     export_golden_fab_bundle,
     run_tapeout_mutation_benchmark,
@@ -586,6 +587,14 @@ def main(argv: list[str] | None = None) -> int:
     p_shw.add_argument("--json", action="store_true")
 
     sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (53 tools)")
+
+    p_st = sub.add_parser("studio", help="Start local AgentEDA-Flow Studio v4.0 web workbench & EasyEDA plugin bridge")
+    p_st.add_argument("--host", default="127.0.0.1", help="Bind address (default loopback 127.0.0.1)")
+    p_st.add_argument("--port", type=int, default=0, help="Port number (0 = auto free port)")
+    p_st.add_argument("--project", default=None, help="Optional initial board project directory")
+    p_st.add_argument("--workspace-root", default=None, help="Optional Studio workspace root directory")
+    p_st.add_argument("--app", action="store_true", help="Open via Edge/Chrome frameless --app window")
+    p_st.add_argument("--no-browser", action="store_true", help="Do not launch browser automatically")
 
     args = parser.parse_args(argv)
 
@@ -1355,6 +1364,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "mcp":
         return run_mcp_stdio()
+
+    if args.cmd == "studio":
+        return run_studio_cli(
+            host=args.host,
+            port=args.port,
+            project_dir=args.project,
+            workspace_root=args.workspace_root,
+            app_mode=args.app,
+            no_browser=args.no_browser,
+        )
 
     return 1
 
