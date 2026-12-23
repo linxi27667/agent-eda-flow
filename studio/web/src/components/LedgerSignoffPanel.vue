@@ -22,31 +22,31 @@ function highlight(refs: string[]) {
 <template>
   <div class="ls-wrap">
     <div class="kpi-row">
-      <div class="kpi-box">
-        <div class="kpi-label">发现问题 (opened)</div>
+      <div class="kpi-card">
+        <div class="kpi-label">累计发现</div>
         <div class="kpi-val tabular">{{ issues.opened }}</div>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">已闭环 (closed)</div>
-        <div class="kpi-val tabular pass-text">{{ issues.closed }}</div>
+      <div class="kpi-card">
+        <div class="kpi-label">已闭环</div>
+        <div class="kpi-val tabular ok">{{ issues.closed }}</div>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">仍待修 (stillOpen)</div>
-        <div class="kpi-val tabular" :class="{ 'fail-text': issues.still_open > 0 }">{{ issues.still_open }}</div>
+      <div class="kpi-card">
+        <div class="kpi-label">仍待修复</div>
+        <div class="kpi-val tabular" :class="{ bad: issues.still_open > 0 }">{{ issues.still_open }}</div>
       </div>
-      <div class="kpi-box">
-        <div class="kpi-label">总签核状态</div>
-        <div class="kpi-val">{{ verdictLabel(store.session.overallVerdict) }}</div>
+      <div class="kpi-card">
+        <div class="kpi-label">整板状态</div>
+        <div class="kpi-val-sm">{{ verdictLabel(store.session.overallVerdict) }}</div>
       </div>
     </div>
 
-    <div class="card-flat">
-      <strong>7 阶段门禁总览（严格三态：通过 / 未通过 / 未测）</strong>
-      <div class="stage-grid mt-6">
+    <div class="surface-card">
+      <div class="sec-title">阶段门禁清单</div>
+      <div class="stage-grid">
         <div v-for="s in STAGES" :key="s" class="sg-item">
-          <span>{{ STAGE_LABELS[s] }}</span>
+          <span class="sg-name">{{ STAGE_LABELS[s] }}</span>
           <span
-            class="status-badge"
+            class="pill"
             :class="{
               pass: store.session.stageVerdicts?.[s] === 'PASS',
               fail: store.session.stageVerdicts?.[s] === 'FAIL',
@@ -58,41 +58,45 @@ function highlight(refs: string[]) {
       </div>
     </div>
 
-    <div class="card-flat">
+    <div class="surface-card">
       <div class="sec-head">
-        <strong>问题账本与 7 类缺陷归因</strong>
-        <select v-model="catFilter" class="select">
+        <div>
+          <div class="sec-title">问题账本与缺陷归因</div>
+          <div class="sec-sub">按 7 类工程根因归档，配对伴生插件后可一键飞检定位</div>
+        </div>
+        <select v-model="catFilter" class="select filter-sel">
           <option value="all">全部类别</option>
           <option v-for="c in DEFECT_CATEGORIES" :key="c" :value="c">
-            {{ DEFECT_CATEGORY_LABELS[c] }} ({{ issues.by_category?.[c] || 0 }})
+            {{ DEFECT_CATEGORY_LABELS[c] }}（{{ issues.by_category?.[c] || 0 }}）
           </option>
         </select>
       </div>
 
-      <table class="grid-table mt-6">
+      <div v-if="filteredIssues.length === 0" class="empty-state mt-10">
+        当前没有需要处理的缺陷记录。
+      </div>
+      <table v-else class="clean-table mt-10">
         <thead>
           <tr>
-            <th>归因类别</th>
-            <th>代码</th>
+            <th>归因</th>
+            <th>编号</th>
             <th>位号</th>
             <th>说明</th>
             <th>状态</th>
-            <th>联动</th>
+            <th></th>
           </tr>
         </thead>
         <tbody>
-          <tr v-if="filteredIssues.length === 0">
-            <td colspan="6" class="muted">当前筛选下无记录。</td>
-          </tr>
           <tr v-for="row in filteredIssues" :key="row.id">
             <td>{{ DEFECT_CATEGORY_LABELS[row.category] || row.category }}</td>
             <td class="mono">{{ row.code }}</td>
             <td class="mono">{{ (row.refs || []).join(", ") || "—" }}</td>
             <td>{{ row.message }}</td>
-            <td>{{ row.status }}</td>
+            <td>{{ row.status === 'closed' ? '已闭环' : '待修' }}</td>
             <td>
               <button
                 class="btn btn-sm"
+                type="button"
                 :disabled="!(row.refs || []).length"
                 @click="highlight(row.refs)"
               >
@@ -110,17 +114,17 @@ function highlight(refs: string[]) {
 .ls-wrap {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .kpi-row {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
-.kpi-box {
+.kpi-card {
   border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 8px 10px;
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
   background: var(--bg-subtle);
 }
 .kpi-label {
@@ -128,41 +132,64 @@ function highlight(refs: string[]) {
   color: var(--ink-3);
 }
 .kpi-val {
-  margin-top: 2px;
-  font-size: 18px;
-  font-weight: 700;
+  margin-top: 4px;
+  font-size: 22px;
+  font-weight: 600;
   color: var(--ink-1);
+  line-height: 1.2;
 }
-.pass-text {
+.kpi-val.ok {
   color: var(--pass);
 }
-.fail-text {
+.kpi-val.bad {
   color: var(--fail);
 }
-.stage-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 6px;
-}
-.sg-item {
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 6px 8px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 12px;
+.kpi-val-sm {
+  margin-top: 6px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink-1);
 }
 .sec-head {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
+  gap: 10px;
 }
-.mt-6 {
-  margin-top: 6px;
+.sec-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-1);
 }
-.muted {
+.sec-sub {
+  font-size: 12px;
   color: var(--ink-3);
-  text-align: center;
+  margin-top: 2px;
+}
+.filter-sel {
+  height: 28px;
+  font-size: 12px;
+}
+.stage-grid {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 8px;
+}
+.sg-item {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 7px 10px;
+  background: var(--bg-subtle);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12.5px;
+}
+.sg-name {
+  color: var(--ink-1);
+}
+.mt-10 {
+  margin-top: 10px;
 }
 </style>

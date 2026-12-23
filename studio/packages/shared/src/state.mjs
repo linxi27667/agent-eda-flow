@@ -177,7 +177,12 @@ export function applyStudioEvent(state, ev) {
     }
     case "plan_gate": {
       next.planGate = d;
-      next.status = d.status === "WAITING_CONFIRMATION" ? "WAITING_CONFIRMATION" : "IDLE";
+      if (d.status === "WAITING_CONFIRMATION") {
+        next.stage = "plan";
+        next.status = "WAITING_CONFIRMATION";
+      } else {
+        next.status = "IDLE";
+      }
       return next;
     }
     case "compaction": {

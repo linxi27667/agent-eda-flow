@@ -1,42 +1,50 @@
 <script setup lang="ts">
 import { ref } from "vue";
 
-const props = defineProps<{ gate: Record<string, any> }>();
+defineProps<{ gate: Record<string, any> }>();
 const emit = defineEmits<{ (e: "decide", action: "approve" | "revise" | "reject", note: string): void }>();
 
 const note = ref("");
 </script>
 
 <template>
-  <div class="card-flat gate-card">
+  <div class="gate-card">
     <div class="gate-head">
-      <div>
-        <strong>计划门 rev {{ gate.rev }}</strong>
-        <span class="mono gate-hash">hash={{ gate.plan_hash }}</span>
+      <div class="gate-title">
+        <strong>方案确认门 · 第 {{ gate.rev }} 版</strong>
+        <span class="mono gate-hash">{{ gate.plan_hash }}</span>
       </div>
       <span
-        class="status-badge"
+        class="pill"
         :class="{
           warn: gate.status === 'WAITING_CONFIRMATION',
           pass: gate.status === 'APPROVED',
           fail: gate.status === 'REJECTED',
         }"
       >
-        {{ gate.status }}
+        {{
+          gate.status === 'WAITING_CONFIRMATION'
+            ? '等待批准'
+            : gate.status === 'APPROVED'
+              ? '已批准锁定'
+              : gate.status === 'REJECTED'
+                ? '已驳回'
+                : '修订中'
+        }}
       </span>
     </div>
 
     <p class="gate-summary">{{ gate.summary }}</p>
 
     <div v-if="gate.default_assumptions?.length" class="gate-sec">
-      <div class="gate-label">AI 默认假设（未经你显式确认）</div>
+      <div class="gate-label">AI 默认假设（未经你确认）</div>
       <ul>
         <li v-for="(item, idx) in gate.default_assumptions" :key="idx">{{ item }}</li>
       </ul>
     </div>
 
     <div v-if="gate.rejected_alternatives?.length" class="gate-sec">
-      <div class="gate-label">已否决方案及原因</div>
+      <div class="gate-label">已排除方案及原因</div>
       <ul>
         <li v-for="(item, idx) in gate.rejected_alternatives" :key="idx">
           <span class="mono">{{ item.mpn || item.module }}</span>：{{ item.reason }}
@@ -48,12 +56,12 @@ const note = ref("");
       <textarea
         v-model="note"
         class="textarea gate-note"
-        placeholder="如需局部修订（保留未提及部分），请在此填写修改要求；直接批准可留空。"
+        placeholder="如需局部调整（未提及部分保持不变），在此填写说明；直接批准可留空。"
       />
       <div class="gate-actions">
-        <button class="btn btn-danger btn-sm" @click="emit('decide', 'reject', note)">驳回方案</button>
-        <button class="btn btn-sm" @click="emit('decide', 'revise', note)">局部修订</button>
-        <button class="btn btn-primary btn-sm" @click="emit('decide', 'approve', note)">批准并锁定</button>
+        <button class="btn btn-danger btn-sm" type="button" @click="emit('decide', 'reject', note)">驳回</button>
+        <button class="btn btn-sm" type="button" @click="emit('decide', 'revise', note)">局部修订</button>
+        <button class="btn btn-primary btn-sm" type="button" @click="emit('decide', 'approve', note)">批准并开始建图</button>
       </div>
     </template>
   </div>
@@ -61,8 +69,10 @@ const note = ref("");
 
 <style scoped>
 .gate-card {
-  border-color: #bfdbfe;
-  background: var(--brand-tint);
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-tint);
 }
 .gate-head {
   display: flex;
@@ -70,21 +80,30 @@ const note = ref("");
   align-items: center;
   gap: 8px;
 }
+.gate-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
 .gate-hash {
-  margin-left: 8px;
   font-size: 12px;
   color: var(--ink-3);
 }
 .gate-summary {
-  margin: 6px 0 8px;
+  margin: 8px 0 6px;
   color: var(--ink-1);
+  font-size: 13.5px;
+  line-height: 1.55;
 }
 .gate-sec {
-  margin-top: 6px;
-  font-size: 12px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(14, 107, 71, 0.14);
+  font-size: 12.5px;
 }
 .gate-sec ul {
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   padding-left: 18px;
 }
 .gate-label {
@@ -93,13 +112,13 @@ const note = ref("");
 }
 .gate-note {
   width: 100%;
-  margin-top: 8px;
-  background: #fff;
+  margin-top: 10px;
+  background: #ffffff;
 }
 .gate-actions {
-  margin-top: 8px;
+  margin-top: 10px;
   display: flex;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
 }
 </style>

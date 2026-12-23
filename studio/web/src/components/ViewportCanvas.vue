@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { studioApi } from "../api/client";
 import { useStudioStore } from "../stores/studio";
+import Icon from "./Icon.vue";
 
 const props = defineProps<{ mode: "schematic" | "pcb" }>();
 const store = useStudioStore();
@@ -68,32 +69,41 @@ function onUp() {
 
 <template>
   <div class="vp-wrap">
-    <div class="vp-toolbar">
+    <div class="vp-bar">
       <div class="vp-files">
         <span v-if="images.length === 0" class="vp-hint">
-          {{ mode === "schematic" ? "尚未生成原理图渲染图" : "尚未生成 PCB / X 光透视图" }}
+          {{ mode === "schematic" ? "等待原理图生成" : "等待 PCB 视口渲染" }}
         </span>
         <button
           v-for="img in images"
           :key="img.path"
           class="btn btn-sm"
           :class="{ 'btn-soft': selectedPath === img.path }"
+          type="button"
           @click="selectedPath = img.path; resetView()"
         >
           {{ img.name }}
         </button>
       </div>
-      <div class="vp-controls">
+      <div class="vp-tools">
         <span class="mono tabular vp-zoom">{{ Math.round(scale * 100) }}%</span>
-        <button class="btn btn-sm" @click="scale = Math.max(0.25, scale * 0.8)">-</button>
-        <button class="btn btn-sm" @click="scale = Math.min(8, scale * 1.25)">+</button>
-        <button class="btn btn-sm" @click="resetView">适配</button>
-        <button class="btn btn-sm" @click="store.refreshArtifacts">刷新</button>
+        <button class="icon-btn" type="button" title="缩小" @click="scale = Math.max(0.25, scale * 0.8)">
+          <Icon name="zoom-out" :size="15" />
+        </button>
+        <button class="icon-btn" type="button" title="放大" @click="scale = Math.min(8, scale * 1.25)">
+          <Icon name="zoom-in" :size="15" />
+        </button>
+        <button class="icon-btn" type="button" title="适配窗口" @click="resetView">
+          <Icon name="fit" :size="15" />
+        </button>
+        <button class="icon-btn" type="button" title="刷新视口" @click="store.refreshArtifacts">
+          <Icon name="refresh" :size="15" />
+        </button>
       </div>
     </div>
 
     <div
-      class="vp-canvas"
+      class="vp-bench"
       @wheel.prevent="onWheel"
       @mousedown="onDown"
       @mousemove="onMove"
@@ -108,11 +118,15 @@ function onUp() {
         :style="{ transform: `translate(${offsetX}px, ${offsetY}px) scale(${scale})` }"
       />
       <div v-else class="vp-empty">
-        {{
-          mode === "schematic"
-            ? "完成原理图编译后，此处自动显示分页高清 SVG/PNG 供逐页缩放审图。"
-            : "完成布局布线或 X 光透视（pcb-inspect）后，此处自动展示分层图、电源岛与走线美学视图。"
-        }}
+        <Icon :name="mode === 'schematic' ? 'file' : 'layers'" :size="28" />
+        <div class="ve-title">{{ mode === "schematic" ? "原理图审图视口" : "PCB 分层与光学检视台" }}</div>
+        <div class="ve-desc">
+          {{
+            mode === "schematic"
+              ? "原理图编译完成后，在此逐页无损缩放检查标注、电源轨与跨页连接。"
+              : "布局布线或空间透视完成后，在此查看分层走线、电源分块平面与美学分析图。"
+          }}
+        </div>
       </div>
     </div>
   </div>
@@ -126,7 +140,7 @@ function onUp() {
   min-height: 0;
   gap: 8px;
 }
-.vp-toolbar {
+.vp-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -134,23 +148,28 @@ function onUp() {
   flex-wrap: wrap;
 }
 .vp-files,
-.vp-controls {
+.vp-tools {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-wrap: wrap;
 }
 .vp-hint,
 .vp-zoom {
   font-size: 12px;
   color: var(--ink-3);
+  padding: 0 4px;
 }
-.vp-canvas {
+.vp-bench {
   flex: 1;
-  min-height: 280px;
-  background: var(--cad-bg);
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
+  min-height: 300px;
+  border-radius: var(--radius-lg);
+  border: 1px solid #232934;
+  background-color: var(--cad-bench);
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 28px 28px;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -158,19 +177,33 @@ function onUp() {
   cursor: grab;
   user-select: none;
 }
-.vp-canvas:active {
+.vp-bench:active {
   cursor: grabbing;
 }
 .vp-img {
-  max-width: 96%;
-  max-height: 96%;
+  max-width: 94%;
+  max-height: 94%;
   transform-origin: center center;
   pointer-events: none;
 }
 .vp-empty {
-  color: #94a3b8;
-  font-size: 12px;
-  padding: 20px;
+  max-width: 340px;
   text-align: center;
+  color: #9ca3af;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px;
+}
+.ve-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e5e7eb;
+}
+.ve-desc {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #9ca3af;
 }
 </style>

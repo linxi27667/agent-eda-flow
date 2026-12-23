@@ -9,6 +9,17 @@ import { getSessionToken, studioApi } from "../api/client";
 
 let sseCtrl: SseReconnectController | null = null;
 
+function deriveProjectName(promptText: string, projectDir?: string): string {
+  if (projectDir && projectDir.trim()) {
+    const parts = projectDir.trim().replace(/[\\/]+$/, "").split(/[\\/]/);
+    const leaf = parts[parts.length - 1];
+    if (leaf) return leaf.slice(0, 32);
+  }
+  const cleaned = promptText.trim().replace(/\s+/g, " ");
+  if (!cleaned) return "新硬件工程";
+  return cleaned.length > 20 ? `${cleaned.slice(0, 20)}…` : cleaned;
+}
+
 export const useStudioStore = defineStore("studio", {
   state: () => ({
     meta: null as Record<string, any> | null,
@@ -20,12 +31,31 @@ export const useStudioStore = defineStore("studio", {
     artifacts: [] as Record<string, any>[],
     partFacts: [] as Record<string, any>[],
     pluginStatus: null as Record<string, any> | null,
+    viewMode: "welcome" as "welcome" | "workbench",
+    sidebarOpen: true,
+    inspectorOpen: true,
     activeRightTab: "plan" as "plan" | "schematic" | "pcb" | "bom" | "ledger",
     settingsOpen: false,
+    bridgeModalOpen: false,
     sseState: "idle" as string,
     toastMessage: "",
     errorBanner: "",
   }),
+
+  getters: {
+    activeArchitectModel(state): string {
+      const cfg = state.profilesConfig;
+      if (!cfg?.profiles?.length) return "未配置模型";
+      const p = cfg.profiles.find((x: any) => x.id === cfg.architect_profile_id) || cfg.profiles[0];
+      return p?.model || p?.name || "未配置模型";
+    },
+    hasConfiguredKey(state): boolean {
+      const cfg = state.profilesConfig;
+      if (!cfg?.profiles?.length) return false;
+      const p = cfg.profiles.find((x: any) => x.id === cfg.architect_profile_id) || cfg.profiles[0];
+      return Boolean(p?.has_api_key || p?.preset === "ollama");
+    },
+  },
 
   actions: {
     showToast(msg: string) {
@@ -35,7 +65,15 @@ export const useStudioStore = defineStore("studio", {
       }, 2800);
     },
 
+    goWelcome() {
+      this.viewMode = "welcome";
+      this.errorBanner = "";
+    },
+
     async bootstrap() {
+      const qs = new URLSearchParams(window.location.search);
+      const forcedView = qs.get("view");
+      const forcedPanel = qs.get("panel");
       try {
         this.meta = await studioApi.getMeta();
         const [profiles, webhook, projRes, factsRes, plugRes] = await Promise.all([
@@ -50,9 +88,17 @@ export const useStudioStore = defineStore("studio", {
         this.projects = projRes.projects || [];
         this.partFacts = factsRes.facts || [];
         this.pluginStatus = plugRes;
-        if (this.projects.length > 0 && !this.activeProjectId) {
+
+        if (forcedView === "welcome") {
+          this.viewMode = "welcome";
+        } else if (this.projects.length > 0 && !this.activeProjectId) {
           await this.selectProject(this.projects[0].project_id);
+        } else {
+          this.viewMode = "welcome";
         }
+
+        if (forcedPanel === "settings") this.settingsOpen = true;
+        if (forcedPanel === "bridge") this.bridgeModalOpen = true;
       } catch (err: any) {
         this.errorBanner = String(err?.message || err);
       }
@@ -79,9 +125,24 @@ export const useStudioStore = defineStore("studio", {
     async createProject(name: string, projectDir?: string) {
       const res = await studioApi.createProject(name, projectDir);
       const proj = res.project;
-      this.projects.unshift(proj);
+      const exists = this.projects.find((p) => p.project_id === proj.project_id);
+      if (!exists) this.projects.unshift(proj);
       await this.selectProject(proj.project_id);
-      this.showToast(`已创建工程：${proj.name}`);
+      return proj;
+    },
+
+    async startNewFromPrompt(promptText: string, projectDir?: string) {
+      const cleaned = promptText.trim();
+      const name = deriveProjectName(cleaned, projectDir);
+      this.errorBanner = "";
+      try {
+        await this.createProject(name, projectDir);
+        if (cleaned) {
+          await this.sendMessage(cleaned);
+        }
+      } catch (err: any) {
+        this.errorBanner = String(err?.message || err);
+      }
     },
 
     async selectProject(projectId: string) {
@@ -90,6 +151,7 @@ export const useStudioStore = defineStore("studio", {
         sseCtrl = null;
       }
       this.activeProjectId = projectId;
+      this.viewMode = "workbench";
       this.session = createInitialSessionState();
       const res = await studioApi.getProject(projectId);
       this.session = hydrateFromSnapshot(this.session, res.project);
@@ -134,7 +196,7 @@ export const useStudioStore = defineStore("studio", {
     async compactNow() {
       if (!this.activeProjectId) return;
       await studioApi.compactContext(this.activeProjectId);
-      this.showToast("已完成 5 条指针式上下文压缩");
+      this.showToast("已压缩上下文并保留关键指针");
     },
 
     async decideGate(action: "approve" | "revise" | "reject", note = "") {
@@ -144,8 +206,8 @@ export const useStudioStore = defineStore("studio", {
       if (res.plan_gate) {
         this.session = { ...this.session, planGate: res.plan_gate };
       }
-      if (action === "approve") this.showToast("计划门已批准并锁定");
-      if (action === "revise") this.showToast("已提交局部修订请求");
+      if (action === "approve") this.showToast("方案已批准并锁定");
+      if (action === "revise") this.showToast("已提交局部修订要求");
       if (action === "reject") this.showToast("已驳回当前方案");
     },
 
@@ -153,20 +215,20 @@ export const useStudioStore = defineStore("studio", {
       if (!this.activeProjectId) return;
       const res = await studioApi.openInEasyEda(this.activeProjectId);
       if (res.ok) {
-        this.showToast("已请求在嘉立创 EDA 专业版中打开工程");
+        this.showToast("已请求在嘉立创 EDA 专业版中打开");
       } else {
-        this.showToast(`未打开（${res.verdict || "UNMEASURED"}）：${res.error || "请确认本机已安装嘉立创桌面端"}`);
+        this.showToast(`未打开（${res.verdict || "未测"}）：${res.error || "请确认本机已安装嘉立创桌面端"}`);
       }
     },
 
     async saveProfiles(payload: Record<string, any>) {
       this.profilesConfig = await studioApi.saveProfiles(payload);
-      this.showToast("模型配置已保存（密钥仅存本机受限文件）");
+      this.showToast("模型配置已保存到本机");
     },
 
     async saveWebhook(payload: Record<string, any>) {
       this.webhookConfig = await studioApi.saveWebhook(payload);
-      this.showToast("Webhook 提醒设置已保存");
+      this.showToast("提醒设置已保存");
     },
 
     async searchFacts(q: string) {
@@ -177,13 +239,21 @@ export const useStudioStore = defineStore("studio", {
     async addFact(fact: Record<string, any>) {
       await studioApi.savePartFact(fact);
       await this.searchFacts("");
-      this.showToast(`已沉淀器件事实：${fact.mpn || fact.lcsc}`);
+      this.showToast(`已收录器件事实：${fact.mpn || fact.lcsc}`);
     },
 
     async dispatchPluginAction(action: string, params: Record<string, any> = {}) {
       await studioApi.queuePluginAction(action, params, this.activeProjectId);
-      this.showToast(`已下发插件指令：${action}（等待嘉立创伴生插件拉取）`);
+      this.showToast(`已发送画布动作：${action}`);
       await this.refreshPluginStatus();
+    },
+
+    openFactsLibrary() {
+      if (this.viewMode === "welcome" && this.projects.length > 0) {
+        void this.selectProject(this.projects[0].project_id);
+      }
+      this.inspectorOpen = true;
+      this.activeRightTab = "bom";
     },
   },
 });
