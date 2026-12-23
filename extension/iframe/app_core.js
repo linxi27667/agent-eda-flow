@@ -1356,6 +1356,68 @@
     };
   }
 
+  const ALLOWED_STUDIO_ACTIONS = [
+    "highlight_locate",
+    "apply_rules",
+    "fix_microvias",
+    "add_stitch_vias",
+    "add_keepout",
+    "fix_silkscreen",
+  ];
+
+  function validateLoopbackStudioUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
+    if (!trimmed) return { ok: false, error: "地址不能为空", url: "" };
+    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : "http://" + trimmed;
+    const m = withScheme.match(/^(http):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i);
+    if (!m) {
+      return {
+        ok: false,
+        error: "安全限制：仅允许本机回环地址 http://127.0.0.1:<port> 或 http://localhost:<port>",
+        url: "",
+      };
+    }
+    const port = m[3] ? Number(m[3]) : 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, error: "端口无效（1-65535）", url: "" };
+    }
+    return { ok: true, url: "http://" + m[2] + (m[3] ? ":" + port : ""), error: null };
+  }
+
+  function normalizeStudioBridgeAction(raw) {
+    if (!raw || typeof raw !== "object") return { ok: false, error: "无效指令对象" };
+    const action = String(raw.action || "").trim();
+    if (!ALLOWED_STUDIO_ACTIONS.includes(action)) {
+      return { ok: false, error: "不支持的桥接动作：" + action };
+    }
+    const params = raw.params && typeof raw.params === "object" ? raw.params : {};
+    const refs = Array.isArray(params.refs)
+      ? params.refs.map((r) => String(r || "").trim()).filter(Boolean)
+      : [];
+    return {
+      ok: true,
+      id: String(raw.id || ""),
+      action,
+      project_id: String(raw.project_id || ""),
+      params: Object.assign({}, params, { refs }),
+    };
+  }
+
+  function buildStudioCanvasSnapshot(info) {
+    const src = info && typeof info === "object" ? info : {};
+    return {
+      source: "easyeda-pro-companion-v4.0.0",
+      doc: src.doc || "unknown",
+      document_type: src.documentType || null,
+      copper_layers: Number(src.copperLayers || 0) || null,
+      outline_mm: src.outlineMm || null,
+      component_count: Number(src.componentCount || 0),
+      selected_refs: Array.isArray(src.selectedRefs) ? src.selectedRefs.slice(0, 60) : [],
+      nets_summary: src.netsSummary || null,
+      live_drc_count: Number(src.liveDrcCount || 0),
+    };
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -1379,5 +1441,9 @@
     auditSilkscreenItems,
     estimateSilkWidthMil,
     planTerminalSilkAlignment,
+    ALLOWED_STUDIO_ACTIONS,
+    validateLoopbackStudioUrl,
+    normalizeStudioBridgeAction,
+    buildStudioCanvasSnapshot,
   };
 });

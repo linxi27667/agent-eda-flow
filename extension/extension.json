@@ -2,8 +2,8 @@
   "name": "agent-eda-flow-companion",
   "uuid": "a4e0da10f1074c89b6e23a70f1e83700",
   "displayName": "AgentEDA-Flow 硬件工程师全能助手",
-  "description": "面向嘉立创EDA专业版的零权限工程伴生扩展：17套嘉立创叠层阻抗与CPWG铺铜间隙联动、四梯队规则一键灌入、免费打样/收费孔修复/过孔墙反焊盘连槽体检、立创基础库BOM省费、尺规正交缝合地孔（含禁布区与内层电源窄颈保护）、晶振电感禁布区、丝印锚点防压盘扶正与双面端子丝印放大对中、原理图网名拼写防呆与C11 board_pins.h一键导出。",
-  "version": "3.9.0",
+  "description": "面向嘉立创EDA专业版的工程伴生扩展 v4.0.0（Author: Jeason Liu / @linxi27667）：默认零权限离线运行5大工作台（叠层阻抗与规则灌入、免费打样/收费孔修复/反焊盘连槽、正交缝合地孔/禁布区/丝印医生、原理图防呆与board_pins.h导出、签核JSON飞检定位）；新增可选第6页签 Studio AI 协驾（显式开启后仅连接本机 127.0.0.1 并以 X-AEF-Token 鉴权双向联动）。",
+  "version": "4.0.0",
   "publisher": "linxi27667",
   "engines": {
     "eda": "^2.2.0"
@@ -52,6 +52,11 @@
             "registerFn": "openImpedance"
           },
           {
+            "id": "aef_home_studio",
+            "title": "Studio AI 协驾（可选本地桥接）",
+            "registerFn": "openStudioBridge"
+          },
+          {
             "id": "aef_home_about",
             "title": "关于 AgentEDA-Flow...",
             "registerFn": "about"
@@ -85,6 +90,11 @@
             "registerFn": "openReportLocator"
           },
           {
+            "id": "aef_sch_studio",
+            "title": "Studio AI 协驾（可选本地桥接）",
+            "registerFn": "openStudioBridge"
+          },
+          {
             "id": "aef_sch_about",
             "title": "关于 AgentEDA-Flow...",
             "registerFn": "about"
@@ -116,6 +126,11 @@
             "id": "aef_pcb_report",
             "title": "签核报告 JSON 画布定位 & AI 上下文",
             "registerFn": "openReportLocator"
+          },
+          {
+            "id": "aef_pcb_studio",
+            "title": "Studio AI 协驾（可选本地桥接）",
+            "registerFn": "openStudioBridge"
           },
           {
             "id": "aef_pcb_about",

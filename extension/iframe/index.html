@@ -379,6 +379,7 @@
       <button class="tab-btn" data-tab="craft" type="button">3. 地孔 / 禁布区 / 丝印</button>
       <button class="tab-btn" data-tab="schaudit" type="button">4. 原理图防呆与引脚导出</button>
       <button class="tab-btn" data-tab="report" type="button">5. 签核定位与 AI 桥接</button>
+      <button class="tab-btn" data-tab="studio" type="button">6. Studio AI 协驾</button>
     </nav>
 
     <!-- Tab 1: Impedance + IPC-2152 + One-Click Rule Injection -->
@@ -829,8 +830,51 @@ uv run agent-eda mcp-install --client cursor</div>
       </div>
     </section>
 
+    <!-- Tab 6: Optional Local Studio AI Copilot Bridge (Loopback-only + X-AEF-Token) -->
+    <section class="panel" id="panel-studio">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">本地 AgentEDA-Flow Studio 双向协驾（可选 · 默认断开）</h2>
+            <p class="caption">前 5 个工作台保持零外部权限纯离线运行。仅当你主动点击「测试连接」或「上报上下文」时，才会向本机回环地址 <code>127.0.0.1</code> 发送请求（拒绝一切外部域名）。</p>
+          </div>
+          <span class="ver-pill" id="studioConnBadge">默认未连接</span>
+        </div>
+
+        <div class="controls-row">
+          <label class="field" style="flex: 1 1 240px;">
+            本地 Studio 地址（仅限 127.0.0.1 / localhost）
+            <input id="studioUrlInput" type="text" placeholder="127.0.0.1:18432" />
+          </label>
+          <label class="field" style="flex: 1 1 260px;">
+            配对令牌（X-AEF-Token，从 Studio 顶栏复制）
+            <input id="studioTokenInput" type="text" placeholder="粘贴一次性随机配对令牌" />
+          </label>
+        </div>
+
+        <div class="controls-row mt-10">
+          <button class="btn btn-primary" id="btnStudioTest" type="button">测试连接</button>
+          <button class="btn" id="btnStudioPushCtx" type="button">上报当前画布上下文</button>
+          <button class="btn btn-warn" id="btnStudioPollToggle" type="button">开启指令轮询</button>
+          <button class="btn btn-sm" id="btnStudioDisconnect" type="button">断开并清空令牌</button>
+        </div>
+
+        <div id="studioBridgeStatus" class="notice mt-10">当前处于零网络离线状态。如需在嘉立创内与自研硬件 Agent 联动，请先在本机运行 <code>uv run agent-eda studio --app</code>。</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">桥接动作日志（支持 Ctrl+Z 撤销）</h2>
+            <p class="caption">支持接收飞检高亮定位（<code>highlight_locate</code>）及 5 类原地轻修（灌规则 / 修收费孔 / 补缝合地孔 / 加禁布区 / 扶正丝印）。</p>
+          </div>
+        </div>
+        <div class="cmd-box" id="studioBridgeLog">等待用户显式开启本地桥接...</div>
+      </div>
+    </section>
+
     <footer class="footer">
-      <span>AgentEDA-Flow Companion · MIT License · 零外部权限纯离线运行</span>
+      <span>AgentEDA-Flow Companion v4.0.0 · by Jeason Liu (@linxi27667) · MIT · 默认零外部权限</span>
       <span class="mono">github.com/linxi27667/agent-eda-flow</span>
     </footer>
   </div>

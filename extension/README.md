@@ -1,8 +1,8 @@
 # AgentEDA-Flow 硬件工程师全能助手（EasyEDA Pro 伴生扩展）
 
-> 开源仓库：https://github.com/linxi27667/agent-eda-flow ｜ 在线交互展台：https://linxi27667.github.io/agent-eda-flow/ ｜ 开源协议：MIT
+> Author: **Jeason Liu** · GitHub: [@linxi27667](https://github.com/linxi27667) · 开源仓库：https://github.com/linxi27667/agent-eda-flow ｜ 在线交互展台：https://linxi27667.github.io/agent-eda-flow/ ｜ 开源协议：MIT
 
-本扩展是开源硬件工程平台 **AgentEDA-Flow（v3.9.0）** 面向嘉立创 EDA 专业版（桌面端与网页端）的**零外部权限轻量工程伴生插件**。无需安装 Python、无需开启「允许外部交互」权限、无需配置本地服务即可开箱即用；同时与 AgentEDA-Flow CLI / MCP 引擎形成「AI 自动设计签核 -> 画布内一键灌入规则与飞检修复」的完整闭环。
+本扩展是开源硬件工程平台 **AgentEDA-Flow（v4.0.0）** 面向嘉立创 EDA 专业版（桌面端与网页端）的工程伴生插件。**前 5 大工作台默认保持零外部权限纯离线运行**（无需安装 Python、无需开启「允许外部交互」）；同时新增可选的第 6 页签 **`Studio AI 协驾`**，仅在用户显式填入本机 `127.0.0.1` 地址与一次性 `X-AEF-Token` 后建立双向联动。
 
 ## 五大核心工程工作台
 
@@ -22,9 +22,12 @@
 5. **AgentEDA-Flow 签核报告 JSON 画布飞检定位 & 一键复制 AI 诊断上下文**
    - 拖入 `agent-eda review / signoff / pcb-audit / tapeout-signoff / sch-audit` 生成的 JSON 报告，点击条目直接选中、居中放大并在画布绘制指示标记；
    - 一键汇总当前打开工程的板框、器件、网络分类与告警上下文，复制给 AI Agent 排障或生成 `board-plan.json`。
+6. **Studio AI 协驾（可选 · 默认断开 · 仅限本机回环）**
+   - 配合本机运行 `uv run agent-eda studio --app` 使用：拒绝一切非 `127.0.0.1` / `localhost` 的外部地址，强制携带 `X-AEF-Token`；
+   - 支持上报当前画布快照（器件数、板框、铜层、网络分类与实时 DRC），并接收 Studio 下发的飞检高亮定位（`highlight_locate`）及 5 类原地轻修引导（灌规则、修收费孔、补地孔、加禁布区、扶正丝印）。
 
 ## 离线安装与使用
 
 - **在线安装**：在嘉立创 EDA 专业版顶部菜单打开 `高级(A)` -> `扩展管理器(E)...` -> `扩展广场`，搜索「AgentEDA-Flow」直接安装。
-- **本地离线导入**：在 `高级(A)` -> `扩展管理器(E)...` 点击左下角 `导入`，选择 `agent-eda-flow-companion-3.9.0.eext`（导入后在「已安装」确认已启用，重启客户端或新开标签页后即可在顶部菜单栏看到 `AgentEDA-Flow` 入口）。
-- **权限说明**：本扩展**不申请**「允许外部交互」权限，不联网、不上传任何原理图或 PCB 设计数据，所有计算、规则写入与画布定位均在本地离线完成。
+- **本地离线导入**：在 `高级(A)` -> `扩展管理器(E)...` 点击左下角 `导入`，选择 `agent-eda-flow-companion-4.0.0.eext`（导入后在「已安装」确认已启用，重启客户端或新开标签页后即可在顶部菜单栏看到 `AgentEDA-Flow` 入口）。
+- **权限说明**：默认安装**不申请**后台联网或外传权限；前 5 大工作台 100% 离线完成。只有主动使用第 6 页签 `Studio AI 协驾` 时，才需按需开启「允许外部交互」并仅连接本机 `127.0.0.1`。

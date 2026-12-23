@@ -1777,4 +1777,208 @@
 
   el("btnCopyAiContext").addEventListener("click", () => copyText(latestAiContext, "已复制 AI 诊断上下文"));
   el("btnCopyCmd").addEventListener("click", () => copyText(el("cliSnippet").textContent || "", "已复制 AgentEDA-Flow 快速接入命令"));
+
+  // Tab 6: Optional Local Studio AI Copilot Bridge (explicit opt-in, loopback-only)
+  let studioPollTimer = null;
+  const studioLogLines = [];
+
+  function appendStudioLog(line) {
+    const stamp = new Date().toLocaleTimeString();
+    studioLogLines.unshift("[" + stamp + "] " + line);
+    if (studioLogLines.length > 40) studioLogLines.length = 40;
+    const box = el("studioBridgeLog");
+    if (box) box.textContent = studioLogLines.join("\n");
+  }
+
+  function setStudioStatus(cls, text, badge) {
+    const stEl = el("studioBridgeStatus");
+    const bdEl = el("studioConnBadge");
+    if (stEl) {
+      stEl.className = "notice mt-10" + (cls ? " " + cls : "");
+      stEl.textContent = text;
+    }
+    if (bdEl && badge) bdEl.textContent = badge;
+  }
+
+  function getValidatedStudioCreds() {
+    const check = Core.validateLoopbackStudioUrl(el("studioUrlInput") ? el("studioUrlInput").value : "");
+    const token = String((el("studioTokenInput") && el("studioTokenInput").value) || "").trim();
+    if (!check.ok) return { ok: false, error: check.error };
+    if (!token) return { ok: false, error: "请先粘贴 Studio 顶栏提供的配对令牌（X-AEF-Token）" };
+    return { ok: true, url: check.url, token };
+  }
+
+  async function studioFetch(path, opts, creds) {
+    const headers = Object.assign({ Accept: "application/json", "X-AEF-Token": creds.token }, (opts && opts.headers) || {});
+    const init = Object.assign({}, opts || {}, { headers });
+    const resp = await fetch(creds.url + path, init);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error((data && data.error) || ("HTTP " + resp.status));
+    return data;
+  }
+
+  async function collectCanvasSnapshot() {
+    const info = { doc: "offline-preview", componentCount: 0, selectedRefs: [], liveDrcCount: 0 };
+    if (!EDA) return Core.buildStudioCanvasSnapshot(info);
+    try {
+      if (EDA.dmt_SelectControl && typeof EDA.dmt_SelectControl.getCurrentDocumentInfo === "function") {
+        const doc = await EDA.dmt_SelectControl.getCurrentDocumentInfo();
+        if (doc) {
+          info.doc = doc.name || doc.uuid || "active-doc";
+          info.documentType = doc.documentType || null;
+        }
+      }
+    } catch (_e) {}
+    try {
+      const { bbox, comps } = await readPcbOutlineAndComps();
+      if (bbox) info.outlineMm = { width: Number(bbox.widthMm.toFixed(2)), height: Number(bbox.heightMm.toFixed(2)) };
+      info.componentCount = comps.length;
+    } catch (_e) {}
+    try {
+      if (EDA.pcb_Layer && typeof EDA.pcb_Layer.getTheNumberOfCopperLayers === "function") {
+        info.copperLayers = await EDA.pcb_Layer.getTheNumberOfCopperLayers();
+      }
+    } catch (_e) {}
+    try {
+      if (EDA.pcb_Net && typeof EDA.pcb_Net.getAllNetsName === "function") {
+        const nets = (await EDA.pcb_Net.getAllNetsName()) || [];
+        const cls = Core.classifyNetsForRules(nets);
+        info.netsSummary = { total: cls.totalNets, power: cls.powerNets.length, usb90: cls.usb90Pairs.length, diff100: cls.diff100Pairs.length, rf50: cls.rf50Nets.length };
+      }
+    } catch (_e) {}
+    try {
+      if (EDA.pcb_Drc && typeof EDA.pcb_Drc.check === "function") {
+        const drc = await EDA.pcb_Drc.check(false, false, true);
+        if (Array.isArray(drc)) info.liveDrcCount = drc.length;
+      }
+    } catch (_e) {}
+    return Core.buildStudioCanvasSnapshot(info);
+  }
+
+  async function executeBridgeAction(norm) {
+    if (norm.action === "highlight_locate") {
+      if (norm.params.refs && norm.params.refs.length) {
+        await locateDesignatorsOnCanvas(norm.params.refs);
+        return { ok: true, action: norm.action, focused: norm.params.refs };
+      }
+      return { ok: false, error: "缺少待定位位号 refs" };
+    }
+    const tabMap = {
+      apply_rules: "impedance",
+      fix_microvias: "preflight",
+      add_stitch_vias: "craft",
+      add_keepout: "craft",
+      fix_silkscreen: "craft",
+    };
+    const targetTab = tabMap[norm.action];
+    if (targetTab) {
+      switchTab(targetTab);
+      toast("Studio 请求执行「" + norm.action + "」，已切换至对应工作台请确认执行");
+      return { ok: true, action: norm.action, switched_to_tab: targetTab, requires_user_confirm: true };
+    }
+    return { ok: false, error: "未实现的桥接动作：" + norm.action };
+  }
+
+  function stopStudioPolling() {
+    if (studioPollTimer) {
+      clearInterval(studioPollTimer);
+      studioPollTimer = null;
+    }
+    const btn = el("btnStudioPollToggle");
+    if (btn) btn.textContent = "开启指令轮询";
+  }
+
+  if (el("btnStudioTest")) {
+    el("btnStudioTest").addEventListener("click", async () => {
+      const creds = getValidatedStudioCreds();
+      if (!creds.ok) {
+        setStudioStatus("err", creds.error, "配置有误");
+        return;
+      }
+      try {
+        const meta = await studioFetch("/api/meta", { method: "GET" }, creds);
+        setStudioStatus(
+          "ok",
+          "握手成功：" + (meta.name || "Studio") + " v" + (meta.studio_version || "4.0.0") + "（作者 " + (meta.author || "Jeason Liu") + " " + (meta.github_handle || "@linxi27667") + "）",
+          "本机已配对",
+        );
+        appendStudioLog("握手成功 -> " + creds.url + " (v" + meta.studio_version + ")");
+      } catch (err) {
+        setStudioStatus("err", "连接失败：" + (err && err.message ? err.message : String(err)), "未连接");
+        appendStudioLog("连接失败：" + (err && err.message ? err.message : String(err)));
+      }
+    });
+  }
+
+  if (el("btnStudioPushCtx")) {
+    el("btnStudioPushCtx").addEventListener("click", async () => {
+      const creds = getValidatedStudioCreds();
+      if (!creds.ok) {
+        setStudioStatus("err", creds.error, "未连接");
+        return;
+      }
+      try {
+        const snap = await collectCanvasSnapshot();
+        await studioFetch("/api/plugin/context", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(snap),
+        }, creds);
+        setStudioStatus("ok", "已上报当前画布上下文（器件 " + snap.component_count + "，DRC " + snap.live_drc_count + "）。", "本机已配对");
+        appendStudioLog("上报画布快照：doc=" + snap.doc + " comps=" + snap.component_count);
+      } catch (err) {
+        setStudioStatus("err", "上报失败：" + (err && err.message ? err.message : String(err)), "未连接");
+      }
+    });
+  }
+
+  if (el("btnStudioPollToggle")) {
+    el("btnStudioPollToggle").addEventListener("click", () => {
+      if (studioPollTimer) {
+        stopStudioPolling();
+        appendStudioLog("已停止轮询指令队列");
+        return;
+      }
+      const creds = getValidatedStudioCreds();
+      if (!creds.ok) {
+        setStudioStatus("err", creds.error, "未连接");
+        return;
+      }
+      el("btnStudioPollToggle").textContent = "停止指令轮询";
+      appendStudioLog("开始轮询本机指令队列（每 2.5 秒）");
+      studioPollTimer = setInterval(async () => {
+        try {
+          const res = await studioFetch("/api/plugin/actions/poll", { method: "GET" }, creds);
+          const actions = (res && res.actions) || [];
+          for (const raw of actions) {
+            const norm = Core.normalizeStudioBridgeAction(raw);
+            if (!norm.ok) {
+              appendStudioLog("忽略非法指令：" + norm.error);
+              continue;
+            }
+            const out = await executeBridgeAction(norm);
+            appendStudioLog("执行 " + norm.action + " -> " + (out.ok ? "完成" : out.error));
+            if (norm.id) {
+              await studioFetch("/api/plugin/actions/" + encodeURIComponent(norm.id) + "/result", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(out),
+              }, creds).catch(() => undefined);
+            }
+          }
+        } catch (err) {
+          appendStudioLog("轮询异常：" + (err && err.message ? err.message : String(err)));
+        }
+      }, 2500);
+    });
+  }
+
+  if (el("btnStudioDisconnect")) {
+    el("btnStudioDisconnect").addEventListener("click", () => {
+      stopStudioPolling();
+      if (el("studioTokenInput")) el("studioTokenInput").value = "";
+      setStudioStatus("", "已断开本机桥接并清空令牌，恢复纯离线模式。", "默认未连接");
+      appendStudioLog("已手动断开连接");
+    });
+  }
 })();

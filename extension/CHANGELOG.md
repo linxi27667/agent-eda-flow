@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.0 (2026-12-23)
+- **Author: Jeason Liu · GitHub: @linxi27667 (`https://github.com/linxi27667/agent-eda-flow`)**
+- **新增第 6 页签「Studio AI 协驾」（显式 opt-in，前 5 大离线工作台零改动）**：
+  - 仅在用户主动填写本机回环地址（`127.0.0.1` / `localhost`）与一次性 `X-AEF-Token` 时发起通信，严格拒绝一切非回环域名；
+  - 支持一键测试握手、上报当前打开画布上下文快照（板框/铜层/器件数/网络分类/实时 DRC），以及轮询接收飞检高亮定位（`highlight_locate`）与 5 类原地轻修引导；
+  - 同步升级 `extension.json`、`src/index.ts`、`dist/index.js`、`README.md` 与页脚署名至 `4.0.0`。
+
 ## 3.9.0 (2026-12-14)
 - **源自 445 件四层工业量产板 `0-DRC` 投板与第三方复审实战的五大硬核升级**：
   1. **尺规正交缝合地孔 + 全量器件焊盘避障、内层电源窄颈护航与 220VAC 板边强电拉通**：修复旧版硬编码 `r=22 mil` 焊盘与 `pcb_PrimitivePad.getAll()` 漏读器件焊盘的问题，现通过 `getAllPinsByPrimitiveId` 全量读取真实旋转焊盘尺寸、`pcb_PrimitiveRegion` 禁布区、Layer 12 铣槽与内层非地电源铜皮；默认提供零抖动「尺规正交矩阵 (`ortho`)」与「交错点阵 (`staggered`)」双模式，自动跳过会掐裂内层电源孤岛的窄颈孔位，并将近板边高压孤岛（`<= 260 mil`）聚类拉通至板边，杜绝缝合地孔钻入 220VAC 继电器/端子背侧窄边；

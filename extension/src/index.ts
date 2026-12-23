@@ -1,8 +1,9 @@
 /**
- * AgentEDA-Flow Hardware Engineering Companion Extension for EasyEDA Pro (v3.9.0)
+ * AgentEDA-Flow Hardware Engineering Companion Extension for EasyEDA Pro (v4.0.0)
+ * Author: Jeason Liu · GitHub: @linxi27667 (https://github.com/linxi27667/agent-eda-flow)
  *
- * Zero external interactions, zero external CDNs, 100% local & offline-capable.
- * Built for both EasyEDA Pro Web and Desktop Client (V2.2.0+ / V4.x).
+ * Default mode: zero external interactions, zero external CDNs, 100% local & offline-capable.
+ * Optional Tab 6 (`Studio AI 协驾`) connects strictly to loopback `127.0.0.1` when explicitly enabled.
  */
 
 declare const eda: {
@@ -89,9 +90,14 @@ export async function openReportLocator(): Promise<void> {
   await openTab("report", "签核报告 JSON 画布定位 & AI 上下文");
 }
 
+export async function openStudioBridge(): Promise<void> {
+  await openTab("studio", "Studio AI 协驾（可选本地桥接）");
+}
+
 export async function about(): Promise<void> {
   const msg = [
-    "AgentEDA-Flow Companion v3.9.0 (MIT)",
+    "AgentEDA-Flow Companion v4.0.0 (MIT)",
+    "Author: Jeason Liu · GitHub: @linxi27667",
     "GitHub: https://github.com/linxi27667/agent-eda-flow",
     "Showcase: https://linxi27667.github.io/agent-eda-flow/",
     "",
@@ -100,10 +106,11 @@ export async function about(): Promise<void> {
     "3. 尺规正交缝合地孔(含禁布区与内层电源窄颈护航)、晶振/电感L1禁铺框、丝印防压盘扶正与双面端子丝印放大对中",
     "4. 原理图单端悬空与网名拼写防呆(编辑距离纠错) + 一键导出 C11 board_pins.h",
     "5. 导入 AgentEDA-Flow 签核报告 JSON 画布飞检定位 & 一键复制 AI 诊断上下文",
+    "6. Studio AI 协驾（可选）：仅显式开启后连接本机 127.0.0.1 + X-AEF-Token 双向联动",
   ].join("\n");
   if (typeof eda !== "undefined" && eda.sys_Dialog?.showInformationMessage) {
     eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 伴生扩展");
   } else if (typeof eda !== "undefined" && eda.sys_ToastMessage?.showMessage) {
-    eda.sys_ToastMessage.showMessage("AgentEDA-Flow Companion v3.9.0 (MIT)");
+    eda.sys_ToastMessage.showMessage("AgentEDA-Flow Companion v4.0.0 (MIT) · @linxi27667");
   }
 }
