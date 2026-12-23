@@ -45,6 +45,8 @@ export const studioApi = {
     requestJson<Record<string, any>>("POST", `/api/projects/${encodeURIComponent(id)}/chat`, { message }),
   cancelTurn: (id: string) =>
     requestJson<Record<string, any>>("POST", `/api/projects/${encodeURIComponent(id)}/cancel`, {}),
+  setMode: (id: string, mode: "free" | "strict") =>
+    requestJson<Record<string, any>>("POST", `/api/projects/${encodeURIComponent(id)}/mode`, { mode }),
   compactContext: (id: string) =>
     requestJson<Record<string, any>>("POST", `/api/projects/${encodeURIComponent(id)}/compact`, {}),
   decideGate: (id: string, action: "approve" | "revise" | "reject", planHash: string, note: string) =>

@@ -1454,6 +1454,128 @@
   });
 
   // =========================================================================
+  // TAB 3D: Semantic Header / Connector Pin Silkscreen Auto-Labeler (v4.0)
+  // =========================================================================
+  let plannedPinSilkLabels = [];
+
+  if (el("btnScanPinSilk")) {
+    el("btnScanPinSilk").addEventListener("click", async () => {
+      if (!EDA) {
+        el("pinSilkStatus").className = "notice";
+        el("pinSilkStatus").textContent = "请在嘉立创 EDA 专业版 PCB 编辑页打开此插件后点击「扫描排针引脚网名」。";
+        return;
+      }
+      const { comps } = await readPcbOutlineAndComps();
+      let allPads = [];
+      let allStrings = [];
+      try {
+        if (EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
+          allPads = (await EDA.pcb_PrimitivePad.getAll()) || [];
+        }
+      } catch (_e) {}
+      try {
+        if (EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.getAll === "function") {
+          allStrings = (await EDA.pcb_PrimitiveString.getAll()) || [];
+        }
+      } catch (_e) {}
+
+      // Group pads by component primitiveId / designator heuristic
+      const headerRe = /^(?:J|P|CN|H|JP|TB)\d+$/i;
+      const padsByComp = new Map();
+      for (const p of allPads) {
+        const cid = String(safeGet(p, "getState_ComponentPrimitiveId", "componentPrimitiveId", "") || safeGet(p, "getState_ParentPrimitiveId", "parentPrimitiveId", "") || "");
+        if (!cid) continue;
+        if (!padsByComp.has(cid)) padsByComp.set(cid, []);
+        padsByComp.get(cid).push({
+          number: String(safeGet(p, "getState_PadNumber", "padNumber", "") || ""),
+          net: String(safeGet(p, "getState_Net", "net", "") || ""),
+          x: Number(safeGet(p, "getState_X", "x", NaN)),
+          y: Number(safeGet(p, "getState_Y", "y", NaN)),
+        });
+      }
+
+      const headers = [];
+      for (const c of comps) {
+        const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim().toUpperCase();
+        if (!headerRe.test(des)) continue;
+        const pid = String(safeGet(c, "getState_PrimitiveId", "primitiveId", "") || "");
+        const pins = padsByComp.get(pid) || [];
+        if (pins.length >= 2) {
+          headers.push({ designator: des, pid, pins });
+        }
+      }
+
+      const existingStrings = [];
+      for (const s of allStrings) {
+        const layer = Number(safeGet(s, "getState_Layer", "layer", 0));
+        if (layer !== 3 && layer !== 4) continue;
+        const txt = String(safeGet(s, "getState_Text", "text", "") || "").trim();
+        if (!txt) continue;
+        const x = Number(safeGet(s, "getState_X", "x", NaN));
+        const y = Number(safeGet(s, "getState_Y", "y", NaN));
+        const fs = Number(safeGet(s, "getState_FontSize", "fontSize", 30));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        existingStrings.push({ layer, text: txt, x, y, cx: x, cy: y - fs * 0.5 });
+      }
+
+      const plan = Core.planHeaderPinSemanticSilk(headers, existingStrings, {
+        fontSizeMil: Number(el("pinSilkFont").value) || 32,
+        lineWidthMil: Number(el("pinSilkStroke").value) || 5.2,
+        offsetMil: Number(el("pinSilkOffset").value) || 52,
+        layer: 3,
+      });
+      plannedPinSilkLabels = plan.labels;
+      el("btnApplyPinSilk").disabled = plannedPinSilkLabels.length === 0;
+      el("pinSilkStatus").className = plannedPinSilkLabels.length ? "notice warn" : "notice ok";
+      el("pinSilkStatus").textContent = "已扫描 " + plan.headersScanned + " 个排针/接插件：可自动新增 " + plannedPinSilkLabels.length + " 处语义引脚丝印（已跳过 NC/匿名网及已有同名标注）。";
+
+      if (!plannedPinSilkLabels.length) {
+        el("pinSilkTableBody").innerHTML = '<tr><td colspan="5"><span class="sev-tag sev-pass">PASS</span> 当前排针均已具备丝印或无可标注命名网络。</td></tr>';
+        return;
+      }
+      el("pinSilkTableBody").innerHTML = plannedPinSilkLabels.slice(0, 120).map((lb, idx) =>
+        "<tr>" +
+        '<td class="mono"><strong>' + escapeHtml(lb.header + "." + lb.pinNumber) + "</strong></td>" +
+        '<td class="mono">' + escapeHtml(lb.net) + "</td>" +
+        '<td class="mono"><strong>' + escapeHtml(lb.text) + "</strong></td>" +
+        '<td class="mono">(' + lb.x + ", " + lb.y + ") · " + lb.rotation + "°</td>" +
+        '<td><button class="btn btn-sm ps-loc-btn" data-idx="' + idx + '" type="button">定位</button></td>' +
+        "</tr>"
+      ).join("");
+      document.querySelectorAll(".ps-loc-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const lb = plannedPinSilkLabels[Number(btn.dataset.idx)];
+          locateDesignatorsOnCanvas([lb.header]);
+        });
+      });
+    });
+  }
+
+  if (el("btnApplyPinSilk")) {
+    el("btnApplyPinSilk").addEventListener("click", async () => {
+      if (!EDA || !EDA.pcb_PrimitiveString || typeof EDA.pcb_PrimitiveString.create !== "function" || !plannedPinSilkLabels.length) {
+        el("pinSilkStatus").className = "notice warn";
+        el("pinSilkStatus").textContent = "当前 EasyEDA API 不支持创建自由丝印或待写入列表为空。";
+        return;
+      }
+      let okCnt = 0;
+      for (const lb of plannedPinSilkLabels) {
+        try {
+          const res = await EDA.pcb_PrimitiveString.create(
+            lb.layer, lb.x, lb.y, lb.text, "default", lb.fontSize, lb.lineWidth, 0, 0, false, lb.rotation, false
+          );
+          if (res !== false && res !== null && res !== undefined) okCnt += 1;
+        } catch (_e) {}
+      }
+      el("pinSilkStatus").className = "notice ok";
+      el("pinSilkStatus").textContent = "已生成 " + okCnt + "/" + plannedPinSilkLabels.length + " 处排针语义引脚丝印（支持 Ctrl+Z 撤销）。";
+      toast("已自动标注 " + okCnt + " 个排针脚位丝印");
+      plannedPinSilkLabels = [];
+      el("btnApplyPinSilk").disabled = true;
+    });
+  }
+
+  // =========================================================================
   // TAB 4: Schematic Typo Auditor & C11 board_pins.h Exporter
   // =========================================================================
   let scannedMcus = [];
@@ -1869,6 +1991,7 @@
       add_stitch_vias: "craft",
       add_keepout: "craft",
       fix_silkscreen: "craft",
+      label_header_pins: "craft",
     };
     const targetTab = tabMap[norm.action];
     if (targetTab) {

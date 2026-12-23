@@ -163,7 +163,7 @@ export const useStudioStore = defineStore("studio", {
           `/api/projects/${encodeURIComponent(projectId)}/events?last_event_id=${lastId}&token=${encodeURIComponent(token)}`,
         onEvent: (ev: Record<string, any>) => {
           this.session = applyStudioEvent(this.session, ev);
-          if (ev.type === "stage_changed" || ev.type === "tool_end") {
+          if (ev.type === "stage_changed" || ev.type === "tool_end" || ev.type === "artifacts_updated") {
             void this.refreshArtifacts();
           }
           if (ev.type === "plugin_context") {
@@ -191,6 +191,17 @@ export const useStudioStore = defineStore("studio", {
       if (!this.activeProjectId) return;
       await studioApi.cancelTurn(this.activeProjectId);
       this.showToast("已发送暂停指令");
+    },
+
+    async setCopilotMode(mode: "free" | "strict") {
+      if (!this.activeProjectId) return;
+      try {
+        const res = await studioApi.setMode(this.activeProjectId, mode);
+        this.session = { ...this.session, copilotMode: res.copilot_mode || mode };
+        this.showToast(mode === "free" ? "已切换：自由协驾（薄编排解放强模型）" : "已切换：严审把关（分阶段确认门）");
+      } catch (err: any) {
+        this.errorBanner = String(err?.message || err);
+      }
     },
 
     async compactNow() {

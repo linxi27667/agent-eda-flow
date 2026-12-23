@@ -291,11 +291,56 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def get_tools_for_stage(stage: str) -> list[dict[str, Any]]:
-    """Return the compact stage-scoped tool schemas (never mutates external mcp_server.TOOLS)."""
-    allow = STAGE_TOOL_ALLOWLIST.get(stage, STAGE_TOOL_ALLOWLIST["requirements"])
+# Dual-mode copilot support: "free" liberates strong models with concise prompt & cross-stage power tools;
+# "strict" enforces narrow stage allowlists & step-by-step confirmation rules.
+COPILOT_MODES: tuple[str, ...] = ("free", "strict")
+
+# Curated 24-tool cross-stage power set for strong models in free mode (never mutates mcp_server.TOOLS)
+FREE_MODE_POWER_TOOLS: tuple[str, ...] = (
+    "studio_ask_user",
+    "studio_emit_plan_gate",
+    "studio_ledger_update",
+    "studio_selection_update",
+    "studio_part_fact_query",
+    "studio_part_fact_save",
+    "studio_datasheet_slice",
+    "eda_detect_env",
+    "eda_init_workspace",
+    "eda_parts_search",
+    "eda_lcsc_pins",
+    "eda_calc_impedance",
+    "eda_pinmux_check",
+    "eda_plan_init",
+    "eda_sch_build",
+    "eda_sch_patch",
+    "eda_sch_audit",
+    "eda_pcb_place",
+    "eda_pcb_route",
+    "eda_pcb_pour_and_fanout",
+    "eda_pcb_audit",
+    "eda_render_lens",
+    "eda_tapeout_signoff",
+    "eda_export_handoff",
+)
+
+_ARTIFACT_WATCH_EXTS = frozenset({".svg", ".png", ".jpg", ".jpeg", ".json", ".csv"})
+_ARTIFACT_SKIP_DIRS = frozenset({"checkpoints", "__pycache__", "node_modules", ".git"})
+_ARTIFACT_SKIP_FILES = frozenset({"events.jsonl", "session_state.json", "issues.jsonl"})
+
+
+def get_tools_for_stage(stage: str, *, copilot_mode: str = "strict") -> list[dict[str, Any]]:
+    """Return compact stage-scoped or free-mode power tool schemas (never mutates mcp_server.TOOLS)."""
+    allow = (
+        FREE_MODE_POWER_TOOLS
+        if copilot_mode == "free"
+        else STAGE_TOOL_ALLOWLIST.get(stage, STAGE_TOOL_ALLOWLIST["requirements"])
+    )
+    seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for name in allow:
+        if name in seen:
+            continue
+        seen.add(name)
         if name in _INTERNAL_TOOL_MAP:
             out.append(_INTERNAL_TOOL_MAP[name])
         elif name in _MCP_TOOL_MAP:
@@ -352,8 +397,25 @@ def _combine_verdicts(*verdicts: str | None) -> str:
     return "PASS"
 
 
-def build_system_prompt(stage: str, project_name: str, req_rev: int, sel_rev: int) -> str:
-    """Build concise, hardware-engineering system prompt tailored to the current stage."""
+def build_system_prompt(
+    stage: str,
+    project_name: str,
+    req_rev: int,
+    sel_rev: int,
+    *,
+    copilot_mode: str = "free",
+) -> str:
+    """Build hardware-engineering system prompt: concise/liberating for 'free', step-gated for 'strict'."""
+    if copilot_mode == "free":
+        return (
+            f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 硬件工程协驾（{AUTHOR_NAME} · @{AUTHOR_GITHUB}）。\n"
+            f"工程：{project_name} | 阶段：{STAGE_LABELS.get(stage, stage)} | ledger rev={req_rev} | selection rev={sel_rev}\n"
+            "原则（薄编排 · 厚物理外挂）：\n"
+            "1. 自主规划并按最优顺序调用物理计算、建模、审计与渲染工具，不必拘泥于固定流水线。\n"
+            "2. 所有数字结论（线宽、脚号、压降、BOM、DRC/LVS）必须来自真实工具输出，严禁编造；未测项标 UNMEASURED。\n"
+            "3. 仅在关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` 或 `studio_emit_plan_gate` 暂停确认。\n"
+            "4. 善用 `eda_pcb_audit` / `eda_render_lens` 做物理与视觉双闭环，据精确 (x, y) 坐标直接自修。"
+        )
     return (
         f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 的专属硬件工程 Agent（作者 {AUTHOR_NAME}，GitHub @{AUTHOR_GITHUB}）。\n"
         f"当前工程：{project_name}；当前阶段：{stage}（{STAGE_LABELS.get(stage, stage)}）；"
@@ -511,6 +573,7 @@ class StudioProjectSession:
         context_token_threshold: int = 28000,
         max_stage_retries: int = 4,
         max_tool_calls_per_turn: int = 24,
+        copilot_mode: str = "free",
         transport: TransportFn | None = None,
         tool_executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
@@ -533,6 +596,7 @@ class StudioProjectSession:
         self.context_token_threshold = context_token_threshold
         self.max_stage_retries = max_stage_retries
         self.max_tool_calls_per_turn = max_tool_calls_per_turn
+        self._default_copilot_mode = copilot_mode if copilot_mode in COPILOT_MODES else "free"
         self.transport = transport
         self.tool_executor = tool_executor
         self._lock = threading.Lock()
@@ -557,6 +621,9 @@ class StudioProjectSession:
                     loaded.setdefault("compaction_seq", 0)
                     loaded.setdefault("stage_retries", {})
                     loaded.setdefault("no_progress_streak", 0)
+                    loaded.setdefault("copilot_mode", self._default_copilot_mode)
+                    if loaded.get("copilot_mode") not in COPILOT_MODES:
+                        loaded["copilot_mode"] = "free"
                     return loaded
             except Exception:
                 pass
@@ -572,6 +639,7 @@ class StudioProjectSession:
             "run_dir": str(self.run_dir),
             "stage": "requirements",
             "status": "IDLE",
+            "copilot_mode": self._default_copilot_mode,
             "stage_verdicts": {s: ("PASS" if s == "created" else "UNMEASURED") for s in STAGES},
             "messages": [],
             "pending_question": None,
@@ -655,6 +723,43 @@ class StudioProjectSession:
             "items": list(by_id.values()),
         }
 
+    def set_copilot_mode(self, mode: str) -> str:
+        """Switch session copilot mode between 'free' (model-liberating) and 'strict' (stage-gated)."""
+        normalized = str(mode or "").strip().lower()
+        if normalized not in COPILOT_MODES:
+            raise ValueError(f"Unsupported copilot mode: {mode!r} (expected one of {COPILOT_MODES})")
+        self.state["copilot_mode"] = normalized
+        self._save_state()
+        self.events.publish("mode_changed", {"copilot_mode": normalized})
+        return normalized
+
+    def _artifact_signature(self) -> tuple[tuple[str, int], ...]:
+        """Lightweight depth-bounded snapshot of visual/report artifacts for live viewport pushes."""
+        entries: list[tuple[str, int]] = []
+        for root in (self.project_dir, self.run_dir):
+            if not root.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root):
+                rel_dir = Path(dirpath).relative_to(root)
+                if len(rel_dir.parts) >= 3:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = [d for d in dirnames if d not in _ARTIFACT_SKIP_DIRS]
+                for fn in filenames:
+                    if fn in _ARTIFACT_SKIP_FILES:
+                        continue
+                    ext = Path(fn).suffix.lower()
+                    if ext not in _ARTIFACT_WATCH_EXTS:
+                        continue
+                    fp = Path(dirpath) / fn
+                    try:
+                        st = fp.stat()
+                        entries.append((str(fp), int(st.st_mtime_ns)))
+                    except OSError:
+                        continue
+        entries.sort()
+        return tuple(entries)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "project_id": self.project_id,
@@ -664,6 +769,7 @@ class StudioProjectSession:
             "stage": self.state["stage"],
             "stage_label": STAGE_LABELS.get(self.state["stage"], self.state["stage"]),
             "status": self.state["status"],
+            "copilot_mode": self.state.get("copilot_mode", "free"),
             "busy": self._busy,
             "overall_verdict": _combine_verdicts(*self.state["stage_verdicts"].values()),
             "stage_verdicts": self.state["stage_verdicts"],
@@ -1080,10 +1186,15 @@ class StudioProjectSession:
 
                 req_data = self.req_ledger.load()
                 sel_data = self.sel_session.load()
+                mode = str(self.state.get("copilot_mode") or "free")
                 sys_prompt = build_system_prompt(
-                    self.state["stage"], self.name, int(req_data.get("rev", 0)), int(sel_data.get("rev", 0))
+                    self.state["stage"],
+                    self.name,
+                    int(req_data.get("rev", 0)),
+                    int(sel_data.get("rev", 0)),
+                    copilot_mode=mode,
                 )
-                stage_tools = get_tools_for_stage(self.state["stage"])
+                stage_tools = get_tools_for_stage(self.state["stage"], copilot_mode=mode)
                 messages = [{"role": "system", "content": sys_prompt}, *self.state["messages"]]
 
                 resp = chat_completion(
@@ -1143,6 +1254,7 @@ class StudioProjectSession:
                         return {"ok": False, "status": "PAUSED_BRAKE", "brake": brake}
 
                     t0 = time.monotonic()
+                    sig_before = self._artifact_signature()
                     self.events.publish(
                         "tool_start",
                         {"call_id": tc["id"], "name": tc["name"], "arguments": tc["arguments"]},
@@ -1161,12 +1273,16 @@ class StudioProjectSession:
                             "result": _truncate_payload(tool_res),
                         },
                     )
+                    sig_after = self._artifact_signature()
+                    if sig_after != sig_before:
+                        self.events.publish("artifacts_updated", {"count": len(sig_after)})
+                    llm_payload = compact_tool_payload_for_llm(tool_res)
                     self.state["messages"].append(
                         {
                             "role": "tool",
                             "tool_call_id": tc["id"],
                             "name": tc["name"],
-                            "content": json.dumps(_truncate_payload(tool_res), ensure_ascii=False)[:6000],
+                            "content": json.dumps(llm_payload, ensure_ascii=False)[:6000],
                         }
                     )
                     self._save_state()
@@ -1202,6 +1318,70 @@ def _compact_tool_summary(res: dict[str, Any]) -> str:
         if "verdict" in inner:
             return f"verdict={inner['verdict']}"
     return "已完成"
+
+
+def compact_tool_payload_for_llm(res: dict[str, Any], *, max_findings: int = 15) -> dict[str, Any]:
+    """Condense verbose audit/findings payloads into high-signal coordinates + summary for LLM self-repair."""
+    if not isinstance(res, dict):
+        return _truncate_payload(res)
+    inner = res.get("result")
+    if isinstance(inner, dict) and any(k in inner for k in ("findings", "errors", "warnings")):
+        raw_items: list[Any] = []
+        if isinstance(inner.get("findings"), list):
+            raw_items.extend(inner["findings"])
+        else:
+            for sev_key, sev_val in (("errors", "error"), ("warnings", "warning")):
+                seq = inner.get(sev_key)
+                if isinstance(seq, list):
+                    for item in seq:
+                        if isinstance(item, dict):
+                            raw_items.append({**item, "severity": item.get("severity") or sev_val})
+                        else:
+                            raw_items.append({"severity": sev_val, "message": str(item)})
+        # Prioritize blocking errors first, then warnings
+        def _sev_rank(item: Any) -> int:
+            if not isinstance(item, dict):
+                return 2
+            s = str(item.get("severity") or "").lower()
+            return 0 if s in {"error", "fail", "critical"} else (1 if s in {"warn", "warning"} else 2)
+
+        ordered = sorted(raw_items, key=_sev_rank)
+        top_findings: list[dict[str, Any]] = []
+        for item in ordered[:max_findings]:
+            if not isinstance(item, dict):
+                top_findings.append({"message": str(item)[:240]})
+                continue
+            compact_item: dict[str, Any] = {}
+            for src_k, dst_k in (
+                ("code", "code"),
+                ("rule", "rule"),
+                ("gate", "gate"),
+                ("severity", "severity"),
+                ("target", "target"),
+                ("item", "target"),
+                ("ref", "ref"),
+                ("x", "x"),
+                ("y", "y"),
+                ("message", "message"),
+                ("msg", "message"),
+                ("fix", "fix"),
+                ("recommendation", "fix"),
+            ):
+                if src_k in item and dst_k not in compact_item and item[src_k] is not None:
+                    val = item[src_k]
+                    compact_item[dst_k] = val[:240] if isinstance(val, str) else val
+            top_findings.append(compact_item)
+
+        condensed: dict[str, Any] = {"ok": bool(res.get("ok", True))}
+        for key in ("passed", "verdict", "pcb_title"):
+            if key in inner:
+                condensed[key] = inner[key]
+        if isinstance(inner.get("summary"), dict):
+            condensed["summary"] = _truncate_payload(inner["summary"], max_str=300)
+        condensed["top_findings"] = top_findings
+        condensed["omitted_findings_count"] = max(0, len(ordered) - len(top_findings))
+        return condensed
+    return _truncate_payload(res)
 
 
 def _truncate_payload(obj: Any, max_str: int = 1200) -> Any:

@@ -57,6 +57,26 @@ function dotClass(stageId: string): string {
           </div>
         </div>
       </div>
+      <div class="mode-seg" role="group" aria-label="协驾模式">
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: (store.session.copilotMode || 'free') === 'free' }"
+          title="自由协驾：极简提示词 + 24 个跨阶段物理外挂，解放强模型自主规划"
+          @click="store.setCopilotMode('free')"
+        >
+          自由协驾
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: store.session.copilotMode === 'strict' }"
+          title="严审把关：窄阶段工具白名单 + 分步计划门确认"
+          @click="store.setCopilotMode('strict')"
+        >
+          严审把关
+        </button>
+      </div>
     </div>
 
     <div class="wh-right">
@@ -147,6 +167,38 @@ function dotClass(stageId: string): string {
 }
 .stage-step {
   color: var(--ink-3);
+}
+
+.mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+.mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.mode-btn:hover {
+  color: var(--ink-1);
+}
+.mode-btn.active {
+  background: #ffffff;
+  color: var(--ink-1);
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
 }
 
 .stage-popover {

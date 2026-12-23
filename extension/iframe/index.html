@@ -6,21 +6,24 @@
   <title>AgentEDA-Flow 硬件工程师全能助手</title>
   <style>
     :root {
-      --bg-canvas: #F6F5F0;
+      --bg-canvas: #FAFAFA;
       --bg-card: #FFFFFF;
-      --bg-subtle: #F9F8F4;
-      --bg-head: #EFECE4;
-      --border: #DFDDD4;
-      --ink-1: #141517;
-      --ink-2: #3C4047;
-      --ink-3: #666B75;
-      --accent: #0E6B47;
-      --accent-tint: #EAF5EF;
-      --accent-border: #B7DEC9;
-      --copper: #9A5B13;
-      --copper-tint: #FEF7EC;
-      --copper-border: #F2D2A2;
-      --err: #B42318;
+      --bg-subtle: #F4F4F5;
+      --bg-head: #F4F4F5;
+      --border: #E4E4E7;
+      --ink-1: #18181B;
+      --ink-2: #52525B;
+      --ink-3: #8C8C96;
+      --accent: #18181B;
+      --accent-tint: #F4F4F5;
+      --accent-border: #D4D4D8;
+      --pass: #15803D;
+      --pass-tint: #F0FDF4;
+      --pass-border: #BBF7D0;
+      --copper: #B45309;
+      --copper-tint: #FFFBEB;
+      --copper-border: #FDE68A;
+      --err: #DC2626;
       --err-tint: #FEF2F2;
       --err-border: #FECACA;
       --font-sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -213,7 +216,7 @@
     .btn:hover { background: var(--bg-subtle); }
     .btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .btn-primary { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
-    .btn-primary:hover { background: #0B583A; }
+    .btn-primary:hover { background: #27272A; }
     .btn-warn { background: var(--copper-tint); color: var(--copper); border-color: var(--copper-border); }
     .btn-warn:hover { background: #FBEBD0; }
     .btn-sm { height: 26px; padding: 0 8px; font-size: 12px; }
@@ -248,8 +251,8 @@
       margin-top: 2px;
     }
 
-    .kpi.pass { background: var(--accent-tint); border-color: var(--accent-border); }
-    .kpi.pass .kpi-val { color: var(--accent); }
+    .kpi.pass { background: var(--pass-tint); border-color: var(--pass-border); }
+    .kpi.pass .kpi-val { color: var(--pass); }
     .kpi.warn { background: var(--copper-tint); border-color: var(--copper-border); }
     .kpi.warn .kpi-val { color: var(--copper); }
     .kpi.err { background: var(--err-tint); border-color: var(--err-border); }
@@ -307,7 +310,7 @@
 
     .sev-error { background: var(--err-tint); color: var(--err); border-color: var(--err-border); }
     .sev-warn { background: var(--copper-tint); color: var(--copper); border-color: var(--copper-border); }
-    .sev-pass { background: var(--accent-tint); color: var(--accent); border-color: var(--accent-border); }
+    .sev-pass { background: var(--pass-tint); color: var(--pass); border-color: var(--pass-border); }
 
     .dropzone {
       border: 1px dashed #9A988E;
@@ -329,7 +332,7 @@
       color: var(--ink-2);
     }
 
-    .notice.ok { background: var(--accent-tint); border-color: var(--accent-border); color: var(--accent); }
+    .notice.ok { background: var(--pass-tint); border-color: var(--pass-border); color: var(--pass); }
     .notice.warn { background: var(--copper-tint); border-color: var(--copper-border); color: var(--copper); }
     .notice.err { background: var(--err-tint); border-color: var(--err-border); color: var(--err); }
 
@@ -708,6 +711,41 @@
             </thead>
             <tbody id="termSilkTableBody">
               <tr><td colspan="5" class="caption">尚未执行端子丝印扫描。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">排针 / 接插件语义丝印一键标脚（读网表自动标 5V/GND/TX/RX）</h2>
+            <p class="caption">自动读取 J/P/CN/H/JP/TB 排针与接插件引脚网名，浓缩为简洁丝印（如 3V3、5V、GND、TX1、SDA）并在外侧批量生成（自动跳过 NC/匿名网及已有同名标注，支持 Ctrl+Z 撤销）。</p>
+          </div>
+          <div class="controls-row">
+            <button class="btn" id="btnScanPinSilk" type="button">扫描排针引脚网名</button>
+            <button class="btn btn-primary" id="btnApplyPinSilk" type="button" disabled>一键生成语义丝印</button>
+          </div>
+        </div>
+        <div class="controls-row">
+          <label class="field">字高 (mil)<input id="pinSilkFont" type="number" min="20" max="56" step="2" value="32" style="width: 88px;" /></label>
+          <label class="field">线宽 (mil)<input id="pinSilkStroke" type="number" min="4.0" max="9.0" step="0.2" value="5.2" style="width: 88px;" /></label>
+          <label class="field">外侧偏距 (mil)<input id="pinSilkOffset" type="number" min="24" max="120" step="4" value="52" style="width: 96px;" /></label>
+        </div>
+        <div id="pinSilkStatus" class="notice mt-10">在 PCB 编辑页点击「扫描排针引脚网名」预览待新增的语义引脚标注。</div>
+        <div class="table-wrap mt-10">
+          <table>
+            <thead>
+              <tr>
+                <th>排针 / 引脚</th>
+                <th>原始网络名</th>
+                <th>生成丝印</th>
+                <th>坐标 / 角度</th>
+                <th>定位</th>
+              </tr>
+            </thead>
+            <tbody id="pinSilkTableBody">
+              <tr><td colspan="5" class="caption">尚未执行排针语义丝印扫描。</td></tr>
             </tbody>
           </table>
         </div>

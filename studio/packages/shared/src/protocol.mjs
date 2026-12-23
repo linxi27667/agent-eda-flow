@@ -62,4 +62,5 @@ export const PLUGIN_ACTIONS = Object.freeze([
   { id: "add_stitch_vias", label: "补缝合地孔" },
   { id: "add_keepout", label: "加禁布区" },
   { id: "fix_silkscreen", label: "扶正丝印" },
+  { id: "label_header_pins", label: "排针语义丝印标脚" },
 ]);

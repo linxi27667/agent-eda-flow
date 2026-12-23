@@ -55,6 +55,7 @@ ALLOWED_PLUGIN_ACTIONS = frozenset(
         "add_stitch_vias",
         "add_keepout",
         "fix_silkscreen",
+        "label_header_pins",
     }
 )
 ARTIFACT_EXTS = frozenset({".png", ".svg", ".jpg", ".jpeg", ".json", ".md", ".html", ".cir", ".h", ".csv", ".txt"})
@@ -624,6 +625,16 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 if sub == "cancel" and len(parts) == 4:
                     sess.request_cancel()
                     self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+                if sub == "mode" and len(parts) == 4:
+                    try:
+                        mode = sess.set_copilot_mode(str(body.get("mode") or ""))
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "copilot_mode": mode, "project": sess.snapshot()},
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
                 if sub == "compact" and len(parts) == 4:
                     info = sess.compact_context(use_llm=bool(body.get("use_llm", True)))

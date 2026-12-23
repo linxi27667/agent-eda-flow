@@ -1363,7 +1363,121 @@
     "add_stitch_vias",
     "add_keepout",
     "fix_silkscreen",
+    "label_header_pins",
   ];
+
+  // -------------------------------------------------------------------------
+  // 8. Semantic Header / Connector Pin Silkscreen Auto-Labeler (v4.0)
+  // -------------------------------------------------------------------------
+  function formatSemanticPinLabel(netName) {
+    const raw = String(netName || "").trim();
+    if (!raw || isAnonNet(raw)) return "";
+    if (/^(?:NC|N\/C|NO_CONNECT|DNC\d*|\$1N\d+|NET_?\d+)$/i.test(raw)) return "";
+    const upper = raw.toUpperCase();
+    if (upper === "GND" || upper === "AGND" || upper === "DGND" || upper === "PGND") return upper;
+    if (/^GND[_-]/.test(upper)) return "GND";
+    // Compact power rails: VCC_3V3 / VDD_3V3 -> 3V3, VDD_5V / VCC5V -> 5V, VBAT -> VBAT
+    const pwrMatch = upper.match(/^(?:VCC|VDD|PWR)[_-]?(\d+V\d*|\d+P\d+V?)$/);
+    if (pwrMatch) return pwrMatch[1].replace("P", ".");
+    // Compact common buses
+    const uartMatch = upper.match(/^UART(\d*)[_-](TX|RX)D?$/);
+    if (uartMatch) return uartMatch[2] + (uartMatch[1] || "");
+    const i2cMatch = upper.match(/^I2C\d*[_-](SDA|SCL)$/);
+    if (i2cMatch) return i2cMatch[1];
+    const spiMatch = upper.match(/^SPI\d*[_-](MOSI|MISO|SCK|SCLK|CS\d*|SS\d*|NSS)$/);
+    if (spiMatch) return spiMatch[1];
+    const swdMatch = upper.match(/^(?:SWD[_-]?)(IO|CLK)$/);
+    if (swdMatch) return "SW" + swdMatch[1];
+    // Generic trim for clean readable pin legend
+    let cleaned = upper.replace(/^(?:MCU|ESP|STM|GPIO)[_-]/, "");
+    if (cleaned.length > 8) cleaned = cleaned.slice(0, 8);
+    return cleaned;
+  }
+
+  function planHeaderPinSemanticSilk(headers, existingStrings, opts) {
+    const fontSize = Math.max(20, Number((opts && opts.fontSizeMil) || 32));
+    const lineWidth = Math.max(4.0, Number((opts && opts.lineWidthMil) || 5.2));
+    const offsetMil = Math.max(24, Number((opts && opts.offsetMil) || 52));
+    const layer = Number((opts && opts.layer) || 3);
+    const dedupRadius = Math.max(20, Number((opts && opts.dedupRadiusMil) || 55));
+
+    const headerRe = /^(?:J|P|CN|H|JP|TB)\d+$/i;
+    const labels = [];
+    let headersScanned = 0;
+
+    for (const hdr of headers || []) {
+      const des = String(hdr.designator || "").trim().toUpperCase();
+      if (!headerRe.test(des)) continue;
+      const pins = (hdr.pins || []).filter((p) => Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)));
+      if (pins.length < 2 || pins.length > 40) continue;
+      headersScanned += 1;
+
+      const xs = pins.map((p) => Number(p.x));
+      const ys = pins.map((p) => Number(p.y));
+      const spanX = Math.max(...xs) - Math.min(...xs);
+      const spanY = Math.max(...ys) - Math.min(...ys);
+      const isHorizontal = spanX >= spanY;
+      const midX = (Math.min(...xs) + Math.max(...xs)) * 0.5;
+      const midY = (Math.min(...ys) + Math.max(...ys)) * 0.5;
+      const bb = hdr.bbox || {
+        minX: Math.min(...xs) - 45,
+        maxX: Math.max(...xs) + 45,
+        minY: Math.min(...ys) - 45,
+        maxY: Math.max(...ys) + 45,
+      };
+
+      for (const pin of pins) {
+        const text = formatSemanticPinLabel(pin.net);
+        if (!text) continue;
+        const px = Number(pin.x);
+        const py = Number(pin.y);
+        const estW = estimateSilkWidthMil(text, fontSize);
+        let cx;
+        let cy;
+        let rot = 0;
+        if (isHorizontal) {
+          cx = px;
+          const goUp = py >= midY;
+          cy = goUp ? (bb.maxY + offsetMil + fontSize * 0.5) : (bb.minY - offsetMil - fontSize * 0.5);
+          rot = 90;
+        } else {
+          cy = py;
+          const goRight = px >= midX;
+          cx = goRight ? (bb.maxX + offsetMil + estW * 0.5) : (bb.minX - offsetMil - estW * 0.5);
+          rot = 0;
+        }
+
+        // Skip if a matching label already exists nearby
+        const dup = (existingStrings || []).some((s) => {
+          if (Number(s.layer || 3) !== layer) return false;
+          const stxt = String(s.text || "").trim().toUpperCase();
+          if (stxt !== text.toUpperCase()) return false;
+          const sx = Number.isFinite(Number(s.cx)) ? Number(s.cx) : Number(s.x);
+          const sy = Number.isFinite(Number(s.cy)) ? Number(s.cy) : Number(s.y);
+          return Number.isFinite(sx) && Number.isFinite(sy) && Math.hypot(sx - cx, sy - cy) <= dedupRadius;
+        });
+        if (dup) continue;
+
+        const x = Math.round((rot === 0 ? (layer === 4 ? cx + estW * 0.5 : cx - estW * 0.5) : cx - fontSize * 0.5) * 10) / 10;
+        const y = Math.round((cy + (rot === 0 ? fontSize * 0.5 : estW * 0.5)) * 10) / 10;
+        labels.push({
+          header: des,
+          pinNumber: String(pin.number || ""),
+          net: String(pin.net || ""),
+          text,
+          layer,
+          x,
+          y,
+          rotation: rot,
+          fontSize,
+          lineWidth,
+          mirror: false,
+        });
+      }
+    }
+
+    return { headersScanned, totalLabels: labels.length, labels };
+  }
 
   function validateLoopbackStudioUrl(rawUrl) {
     const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
@@ -1441,6 +1555,8 @@
     auditSilkscreenItems,
     estimateSilkWidthMil,
     planTerminalSilkAlignment,
+    formatSemanticPinLabel,
+    planHeaderPinSemanticSilk,
     ALLOWED_STUDIO_ACTIONS,
     validateLoopbackStudioUrl,
     normalizeStudioBridgeAction,

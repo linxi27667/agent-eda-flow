@@ -995,6 +995,150 @@ def audit_pcb_geometry(
                     "Add a Multi-Layer (layerId=12) COPPER PROHIBIT region covering the antenna clearance zone per antenna datasheet.",
                 )
 
+    # --- Gate P14: Decoupling Capacitor Placement & GND Return Via Audit (`v4.0`) ---
+    decap_pwr_re = re.compile(
+        r"^(?:VCC|VDD|AVDD|DVDD|PVDD|VBAT|VBUS|\+?3V3|\+?5V|\+?1V8|\+?1V2|\+?2V5)",
+        re.IGNORECASE,
+    )
+    decap_gnd_re = re.compile(r"^(?:GND|DGND|AGND|PGND|VSS)", re.IGNORECASE)
+    ic_power_pads: dict[str, list[tuple[float, float]]] = {}
+    for des, comp in pcb.components.items():
+        if re.match(r"^U\d+", des, re.IGNORECASE) and len(comp.pads) >= 4:
+            for pad in comp.pads:
+                pnet = (pad.net or "").strip()
+                if pnet and decap_pwr_re.match(pnet) and not decap_gnd_re.match(pnet):
+                    ic_power_pads.setdefault(pnet.upper(), []).append((pad.x, pad.y))
+
+    gnd_via_pts: list[tuple[float, float]] = [
+        (v.x, v.y) for v in pcb.vias if v.net and decap_gnd_re.match(v.net.strip())
+    ]
+    for comp in pcb.components.values():
+        for pad in comp.pads:
+            if pad.net and decap_gnd_re.match(pad.net.strip()) and (pad.layer_id == 12 or pad.hole_d > 0.0):
+                gnd_via_pts.append((pad.x, pad.y))
+
+    decap_checked = 0
+    decap_far_ic = 0
+    decap_far_via = 0
+    for des, comp in pcb.components.items():
+        if not re.match(r"^C\d+", des, re.IGNORECASE) or len(comp.pads) != 2:
+            continue
+        p0, p1 = comp.pads[0], comp.pads[1]
+        n0, n1 = (p0.net or "").strip(), (p1.net or "").strip()
+        if decap_gnd_re.match(n0) and decap_pwr_re.match(n1) and not decap_gnd_re.match(n1):
+            gnd_pad, pwr_pad = p0, p1
+        elif decap_gnd_re.match(n1) and decap_pwr_re.match(n0) and not decap_gnd_re.match(n0):
+            gnd_pad, pwr_pad = p1, p0
+        else:
+            continue
+        decap_checked += 1
+        ic_pts = ic_power_pads.get(pwr_pad.net.strip().upper())
+        if ic_pts:
+            min_d = min(math.hypot(pwr_pad.x - ix, pwr_pad.y - iy) for ix, iy in ic_pts)
+            if min_d > 320.0:
+                decap_far_ic += 1
+                if decap_far_ic <= 12:
+                    add_finding(
+                        "P14_DECAP_TOO_FAR",
+                        "warning",
+                        f"{des} ({pwr_pad.net})",
+                        comp.x,
+                        comp.y,
+                        f"Decoupling cap '{des}' on '{pwr_pad.net}' is {min_d:.1f} mil ({min_d * 0.0254:.2f} mm) from nearest IC power pin (> 320 mil).",
+                        "Move decoupling capacitor closer to the target IC VDD/VCC pin (ideally <= 120 mil) to minimize loop inductance.",
+                    )
+        if len(copper_layers) >= 4 and len(pcb.tracks) > 20 and gnd_pad.layer_id in {1, 2} and gnd_pad.hole_d <= 0.0:
+            if not gnd_via_pts:
+                decap_far_via += 1
+                if decap_far_via <= 12:
+                    add_finding(
+                        "P14_DECAP_GND_VIA_FAR",
+                        "warning",
+                        f"{des}.{gnd_pad.num} ({gnd_pad.net})",
+                        gnd_pad.x,
+                        gnd_pad.y,
+                        f"SMD decoupling cap '{des}' GND pad has no GND via or through-hole return on this 4L+ board.",
+                        "Drop a dedicated GND stitching via within 50-100 mil of the capacitor GND pad directly to the reference plane.",
+                    )
+            else:
+                min_vd = min(math.hypot(gnd_pad.x - vx, gnd_pad.y - vy) for vx, vy in gnd_via_pts)
+                if min_vd > 180.0:
+                    decap_far_via += 1
+                    if decap_far_via <= 12:
+                        add_finding(
+                            "P14_DECAP_GND_VIA_FAR",
+                            "warning",
+                            f"{des}.{gnd_pad.num} ({gnd_pad.net})",
+                            gnd_pad.x,
+                            gnd_pad.y,
+                            f"Decoupling cap '{des}' GND pad is {min_vd:.1f} mil ({min_vd * 0.0254:.2f} mm) from nearest GND via (> 180 mil).",
+                            "Place a GND via close to the capacitor ground pad to keep the high-frequency return loop tight.",
+                        )
+
+    # --- Gate P15: Acute Acid-Trap (< 85 deg) & High-Speed 90 deg Corner Audit (`v4.0`) ---
+    hs_corner_re = re.compile(
+        r"(?:USB|ETH|MIPI|CLK|OSC|XTAL|RF|ANT|SDMMC|QSPI|DDR|HDMI|PCIE|_P$|_N$|DP$|DM$)",
+        re.IGNORECASE,
+    )
+    anchor_pts: set[tuple[int, int]] = set()
+    for comp in pcb.components.values():
+        for pad in comp.pads:
+            anchor_pts.add((round(pad.x * 2.0), round(pad.y * 2.0)))
+    for via in pcb.vias:
+        anchor_pts.add((round(via.x * 2.0), round(via.y * 2.0)))
+
+    adj_by_layer_net: dict[tuple[int, str], dict[tuple[int, int], list[tuple[float, float, float, float]]]] = {}
+    for tr in pcb.tracks:
+        seg_len = math.hypot(tr.x2 - tr.x1, tr.y2 - tr.y1)
+        if seg_len < 6.0:
+            continue
+        k1 = (round(tr.x1 * 2.0), round(tr.y1 * 2.0))
+        k2 = (round(tr.x2 * 2.0), round(tr.y2 * 2.0))
+        if k1 == k2:
+            continue
+        bucket = adj_by_layer_net.setdefault((tr.layer_id, tr.net or ""), {})
+        bucket.setdefault(k1, []).append((tr.x1, tr.y1, tr.x2, tr.y2))
+        bucket.setdefault(k2, []).append((tr.x2, tr.y2, tr.x1, tr.y1))
+
+    acute_count = 0
+    hs_right_count = 0
+    for (lid, tnet), verts in adj_by_layer_net.items():
+        for vkey, segs in verts.items():
+            if len(segs) != 2 or vkey in anchor_pts:
+                continue
+            vx, vy = segs[0][0], segs[0][1]
+            dx1, dy1 = segs[0][2] - vx, segs[0][3] - vy
+            dx2, dy2 = segs[1][2] - vx, segs[1][3] - vy
+            l1, l2 = math.hypot(dx1, dy1), math.hypot(dx2, dy2)
+            if l1 < 1e-6 or l2 < 1e-6:
+                continue
+            cos_a = max(-1.0, min(1.0, (dx1 * dx2 + dy1 * dy2) / (l1 * l2)))
+            angle_deg = math.degrees(math.acos(cos_a))
+            if angle_deg < 85.0:
+                acute_count += 1
+                if acute_count <= 12:
+                    add_finding(
+                        "P15_ACUTE_TRACE_CORNER",
+                        "warning",
+                        f"{tnet or 'UNNET'}@L{lid}",
+                        vx,
+                        vy,
+                        f"Acute trace corner {angle_deg:.1f}° on net '{tnet or 'UNNET'}' (L{lid}) may create an acid trap / impedance discontinuity.",
+                        "Reroute with two 45° chamfered bends instead of an acute angle.",
+                    )
+            elif 85.0 <= angle_deg <= 95.0 and tnet and hs_corner_re.search(tnet):
+                hs_right_count += 1
+                if hs_right_count <= 12:
+                    add_finding(
+                        "P15_HS_RIGHT_ANGLE_CORNER",
+                        "warning",
+                        f"{tnet}@L{lid}",
+                        vx,
+                        vy,
+                        f"High-speed net '{tnet}' (L{lid}) has a {angle_deg:.1f}° right-angle bend.",
+                        "Replace the 90° bend on high-speed/RF/clock nets with a 45° mitered corner or smooth arc.",
+                    )
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -1046,6 +1190,15 @@ def audit_pcb_geometry(
             "rf_antenna_keepout": {
                 "antennas_detected": antennas_detected,
                 "antennas_with_keepout": antennas_with_keepout,
+            },
+            "decoupling_audit": {
+                "caps_checked": decap_checked,
+                "far_from_ic_count": decap_far_ic,
+                "far_gnd_via_count": decap_far_via,
+            },
+            "corner_audit": {
+                "acute_count": acute_count,
+                "hs_right_angle_count": hs_right_count,
             },
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),

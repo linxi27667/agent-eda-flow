@@ -18,6 +18,7 @@ export function createInitialSessionState() {
     runDir: "",
     stage: "requirements",
     status: "IDLE",
+    copilotMode: "free",
     stageVerdicts,
     overallVerdict: "UNMEASURED",
     messages: [],
@@ -56,6 +57,7 @@ export function hydrateFromSnapshot(state, snap) {
     runDir: snap.run_dir || state.runDir,
     stage: snap.stage || state.stage,
     status: snap.status || state.status,
+    copilotMode: snap.copilot_mode || state.copilotMode || "free",
     stageVerdicts: nextVerdicts,
     overallVerdict: combineVerdicts(Object.values(nextVerdicts)),
     pendingQuestion: snap.pending_question ?? null,
@@ -210,6 +212,12 @@ export function applyStudioEvent(state, ev) {
     }
     case "plugin_context": {
       next.pluginContext = d;
+      return next;
+    }
+    case "mode_changed": {
+      if (d.copilot_mode === "free" || d.copilot_mode === "strict") {
+        next.copilotMode = d.copilot_mode;
+      }
       return next;
     }
     case "error": {
