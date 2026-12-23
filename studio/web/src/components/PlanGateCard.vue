@@ -61,7 +61,7 @@ const note = ref("");
       <div class="gate-actions">
         <button class="btn btn-danger btn-sm" type="button" @click="emit('decide', 'reject', note)">驳回</button>
         <button class="btn btn-sm" type="button" @click="emit('decide', 'revise', note)">局部修订</button>
-        <button class="btn btn-primary btn-sm" type="button" @click="emit('decide', 'approve', note)">批准并开始建图</button>
+        <button class="btn btn-primary btn-sm" type="button" @click="emit('decide', 'approve', note)">批准并建图</button>
       </div>
     </template>
   </div>
@@ -71,8 +71,9 @@ const note = ref("");
 .gate-card {
   padding: 14px 16px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--accent-border);
-  background: var(--accent-tint);
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
 }
 .gate-head {
   display: flex;
@@ -99,7 +100,7 @@ const note = ref("");
 .gate-sec {
   margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px solid rgba(14, 107, 71, 0.14);
+  border-top: 1px solid var(--border-subtle);
   font-size: 12.5px;
 }
 .gate-sec ul {

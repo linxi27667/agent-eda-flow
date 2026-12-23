@@ -371,7 +371,7 @@ function toolDot(v: string, pending?: boolean): string {
 }
 .composer-box:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(14, 107, 71, 0.1), var(--shadow-composer);
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08), var(--shadow-composer);
 }
 .c-textarea {
   width: 100%;

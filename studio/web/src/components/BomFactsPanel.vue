@@ -41,7 +41,7 @@ async function onAdd() {
         <div class="sec-actions">
           <input v-model="query" class="input search-in" placeholder="搜索型号或立创料号" @keyup.enter="onSearch" />
           <button class="btn btn-sm" type="button" @click="onSearch">检索</button>
-          <button class="btn btn-soft btn-sm" type="button" @click="adding = !adding">
+          <button class="btn btn-sm" type="button" @click="adding = !adding">
             <Icon name="plus" :size="13" />
             <span>{{ adding ? "收起" : "录入" }}</span>
           </button>

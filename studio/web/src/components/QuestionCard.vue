@@ -69,8 +69,9 @@ function submit() {
 .q-card {
   padding: 14px 16px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--warn-border);
-  background: var(--warn-tint);
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
 }
 .q-head {
   display: flex;
@@ -95,7 +96,7 @@ function submit() {
 .q-opt {
   padding: 7px 10px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--warn-border);
+  border: 1px solid var(--border);
   background: #ffffff;
   display: flex;
   align-items: center;

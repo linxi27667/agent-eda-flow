@@ -505,7 +505,7 @@ async function saveWh() {
   color: var(--ink-1);
 }
 .ar-link {
-  color: var(--accent);
+  color: var(--link);
   text-decoration: none;
 }
 .ar-link:hover {

@@ -6,7 +6,7 @@ defineProps<{
 </script>
 
 <template>
-  <!-- Custom emerald/copper PCB die mark -->
+  <!-- Custom obsidian/gold PCB die mark -->
   <svg
     v-if="name === 'logo'"
     :width="size || 24"
@@ -15,11 +15,11 @@ defineProps<{
     fill="none"
     aria-hidden="true"
   >
-    <rect x="2" y="2" width="24" height="24" rx="7" fill="#0E6B47" />
+    <rect x="2" y="2" width="24" height="24" rx="7" fill="#18181B" />
     <rect x="8.5" y="8.5" width="11" height="11" rx="2" stroke="#FFFFFF" stroke-width="1.6" />
-    <circle cx="11.8" cy="11.8" r="1.3" fill="#E3A84B" />
+    <circle cx="11.8" cy="11.8" r="1.3" fill="#D4A03E" />
     <path d="M12.5 16.5L16.8 12.2" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" />
-    <path d="M5.5 11H8.5M5.5 17H8.5M19.5 11H22.5M19.5 17H22.5M11 5.5V8.5M17 5.5V8.5M11 19.5V22.5M17 19.5V22.5" stroke="#D1FAE5" stroke-width="1.4" stroke-linecap="round" />
+    <path d="M5.5 11H8.5M5.5 17H8.5M19.5 11H22.5M19.5 17H22.5M11 5.5V8.5M17 5.5V8.5M11 19.5V22.5M17 19.5V22.5" stroke="#A1A1AA" stroke-width="1.4" stroke-linecap="round" />
   </svg>
 
   <svg

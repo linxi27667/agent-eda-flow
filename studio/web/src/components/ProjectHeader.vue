@@ -61,6 +61,7 @@ function dotClass(stageId: string): string {
 
     <div class="wh-right">
       <span
+        v-if="Number(store.session.usage?.total_tokens || 0) > 0"
         class="cost-chip mono tabular"
         :class="{ warn: usageView.budgetStatus === 'warning', fail: usageView.budgetStatus === 'exceeded' }"
         :title="`输入 ${usageView.inputText} / 缓存读 ${usageView.cacheReadText} / 缓存写 ${usageView.cacheWriteText} / 输出 ${usageView.outputText}`"
@@ -70,7 +71,7 @@ function dotClass(stageId: string): string {
 
       <button class="btn btn-sm" type="button" @click="store.openInEasyEda">
         <Icon name="external" :size="13" />
-        <span>在嘉立创打开</span>
+        <span>打开嘉立创</span>
       </button>
 
       <button
@@ -88,7 +89,7 @@ function dotClass(stageId: string): string {
 
 <style scoped>
 .wb-header {
-  height: 52px;
+  height: 48px;
   padding: 0 14px;
   border-bottom: 1px solid var(--border-subtle);
   background: #ffffff;
@@ -128,7 +129,7 @@ function dotClass(stageId: string): string {
   padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--bg-subtle);
+  background: #ffffff;
   color: var(--ink-2);
   font-size: 12px;
   font-weight: 500;
@@ -195,12 +196,12 @@ function dotClass(stageId: string): string {
 }
 
 .cost-chip {
-  height: 26px;
-  padding: 0 9px;
+  height: 24px;
+  padding: 0 4px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-subtle);
-  color: var(--ink-2);
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
   font-size: 12px;
   display: inline-flex;
   align-items: center;
@@ -208,13 +209,15 @@ function dotClass(stageId: string): string {
   flex-shrink: 0;
 }
 .cost-chip.warn {
+  padding: 0 8px;
+  border: 1px solid var(--warn-border);
   background: var(--warn-tint);
-  border-color: var(--warn-border);
   color: var(--warn);
 }
 .cost-chip.fail {
+  padding: 0 8px;
+  border: 1px solid var(--fail-border);
   background: var(--fail-tint);
-  border-color: var(--fail-border);
   color: var(--fail);
 }
 </style>

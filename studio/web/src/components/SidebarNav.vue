@@ -31,9 +31,9 @@ function dotClass(proj: Record<string, any>): string {
     </div>
 
     <div class="sb-cta">
-      <button class="btn btn-primary sb-new-btn" type="button" @click="store.goWelcome">
+      <button class="btn sb-new-btn" type="button" @click="store.goWelcome">
         <Icon name="plus" :size="15" />
-        <span>新建硬件工程</span>
+        <span>新建工程</span>
       </button>
     </div>
 
@@ -61,17 +61,17 @@ function dotClass(proj: Record<string, any>): string {
     <div class="sb-dock">
       <button class="sb-dock-btn" type="button" @click="store.openFactsLibrary">
         <Icon name="book" :size="15" />
-        <span class="sb-dock-label">器件实证库</span>
+        <span class="sb-dock-label">器件库</span>
         <span class="sb-dock-meta tabular">{{ store.partFacts.length }}</span>
       </button>
       <button class="sb-dock-btn" type="button" @click="store.bridgeModalOpen = true">
         <Icon name="plug" :size="15" />
-        <span class="sb-dock-label">嘉立创插件桥接</span>
+        <span class="sb-dock-label">插件桥接</span>
         <span v-if="store.pluginStatus?.last_seen" class="dot dot-pass"></span>
       </button>
       <button class="sb-dock-btn" type="button" @click="store.settingsOpen = true">
         <Icon name="sliders" :size="15" />
-        <span class="sb-dock-label">模型与偏好设置</span>
+        <span class="sb-dock-label">设置</span>
         <span class="sb-dock-meta mono">{{ store.activeArchitectModel.slice(0, 12) }}</span>
       </button>
 
@@ -91,7 +91,7 @@ function dotClass(proj: Record<string, any>): string {
 
 <style scoped>
 .sidebar {
-  width: 248px;
+  width: 228px;
   flex-shrink: 0;
   height: 100%;
   background: var(--bg-sidebar);
@@ -137,6 +137,7 @@ function dotClass(proj: Record<string, any>): string {
   width: 100%;
   height: 34px;
   font-size: 13px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 
 .sb-section-label {

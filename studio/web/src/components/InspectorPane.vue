@@ -10,11 +10,11 @@ const reqLedger = computed(() => store.session.requirementsLedger || {});
 const selSession = computed(() => store.session.selectionSession || {});
 
 const tabs: Array<{ id: "plan" | "schematic" | "pcb" | "bom" | "ledger"; label: string }> = [
-  { id: "plan", label: "方案规格" },
+  { id: "plan", label: "规格" },
   { id: "schematic", label: "原理图" },
-  { id: "pcb", label: "PCB 视口" },
-  { id: "bom", label: "BOM 与器件库" },
-  { id: "ledger", label: "签核与问题" },
+  { id: "pcb", label: "PCB" },
+  { id: "bom", label: "物料库" },
+  { id: "ledger", label: "签核" },
 ];
 </script>
 
@@ -35,7 +35,7 @@ const tabs: Array<{ id: "plan" | "schematic" | "pcb" | "bom" | "ledger"; label: 
 
     <div class="insp-body">
       <div v-if="store.activeRightTab === 'plan'" class="spec-sheet">
-        <div class="surface-card">
+        <div class="spec-sec">
           <div class="ss-head">
             <strong class="ss-title">设计需求规格</strong>
             <span class="pill">修订 {{ reqLedger.rev || 0 }}</span>
@@ -61,7 +61,7 @@ const tabs: Array<{ id: "plan" | "schematic" | "pcb" | "bom" | "ledger"; label: 
           </div>
         </div>
 
-        <div class="surface-card">
+        <div class="spec-sec">
           <div class="ss-head">
             <strong class="ss-title">核心器件选型</strong>
             <span class="pill">修订 {{ selSession.rev || 0 }}</span>
@@ -117,7 +117,7 @@ const tabs: Array<{ id: "plan" | "schematic" | "pcb" | "bom" | "ledger"; label: 
   height: 100%;
   min-height: 0;
   min-width: 0;
-  background: var(--bg-subtle);
+  background: #ffffff;
   border-left: 1px solid var(--border-subtle);
 }
 
@@ -159,13 +159,22 @@ const tabs: Array<{ id: "plan" | "schematic" | "pcb" | "bom" | "ledger"; label: 
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px;
+  padding: 16px;
 }
 
 .spec-sheet {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
+}
+
+.spec-sec {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.spec-sec:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 
 .ss-head {
