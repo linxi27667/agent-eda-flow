@@ -2137,6 +2137,768 @@
     return out.join("");
   }
 
+  // -------------------------------------------------------------------------
+  // 13. Floating Cursor-Style AI Copilot Engine (Presets, Tools, Parser,
+  //     Deterministic Placement & 45-degree Trace Planners)
+  // -------------------------------------------------------------------------
+  const LLM_PRESETS = [
+    {
+      id: "deepseek",
+      label: "DeepSeek 官方",
+      baseUrl: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      note: "推荐直连，支持 Function Calling",
+    },
+    {
+      id: "qwen",
+      label: "阿里云通义千问 (Qwen)",
+      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      model: "qwen-plus",
+      note: "OpenAI 兼容接口",
+    },
+    {
+      id: "glm",
+      label: "智谱 GLM",
+      baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+      model: "glm-4-plus",
+      note: "OpenAI 兼容接口",
+    },
+    {
+      id: "kimi",
+      label: "Moonshot Kimi",
+      baseUrl: "https://api.moonshot.cn/v1",
+      model: "moonshot-v1-auto",
+      note: "OpenAI 兼容接口",
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      baseUrl: "https://openrouter.ai/api/v1",
+      model: "deepseek/deepseek-chat-v3-0324",
+      note: "支持浏览器 CORS 直连",
+    },
+    {
+      id: "custom",
+      label: "自定义 OpenAI 兼容 / 华龙 / 中转站",
+      baseUrl: "",
+      model: "",
+      note: "无 CORS 时请切至「本机代理」模式",
+    },
+  ];
+
+  function buildLlmEndpointUrl(baseUrl) {
+    const raw = String(baseUrl || "").trim();
+    if (!raw) {
+      return { ok: false, url: "", reason: "API 地址不能为空" };
+    }
+    if (!/^https?:\/\//i.test(raw)) {
+      return { ok: false, url: "", reason: "API 地址必须以 http:// 或 https:// 开头" };
+    }
+    const clean = raw.replace(/\/+$/, "");
+    if (!/^https?:\/\/[^/\s]+/i.test(clean)) {
+      return { ok: false, url: "", reason: "API 地址域名无效" };
+    }
+    const url = /\/chat\/completions$/i.test(clean)
+      ? clean
+      : clean + "/chat/completions";
+    return { ok: true, url };
+  }
+
+  const COPILOT_TOOLS = [
+    {
+      type: "function",
+      function: {
+        name: "get_board_overview",
+        description: "读取当前嘉立创 EDA 激活文档概览（PCB 或原理图名称、板框尺寸 mil/mm、铜层数、器件总数、未布飞线数、选中器件、网络统计）。动手修改前务必先调用。",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "list_components",
+        description: "列出 PCB/原理图器件清单及当前坐标(mil)、角度、层、封装和器件值，支持按关键字或位号筛选。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "按位号/封装/名称子串筛选，可选" },
+            designators: { type: "array", items: { type: "string" }, description: "精确位号列表，可选" },
+            layer: { type: "string", enum: ["top", "bottom", "all"], description: "筛选顶层/底层，可选" },
+            limit: { type: "number", description: "最多返回条数，默认 60" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "get_component_pins",
+        description: "查询指定器件列表的真实焊盘/引脚绝对坐标(mil)、编号和网络名，用于精准贴脚布局或手工布短线。",
+        parameters: {
+          type: "object",
+          properties: {
+            designators: { type: "array", items: { type: "string" }, description: "位号数组，如 ['U1','C1','Y1']" },
+          },
+          required: ["designators"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "list_unrouted_ratlines",
+        description: "读取当前 PCB 未布通飞线列表（网络名、起终点 mil 坐标、长度 mil），用于决定分批布线策略。",
+        parameters: {
+          type: "object",
+          properties: {
+            net: { type: "string", description: "只查看指定网络，可选" },
+            limit: { type: "number", description: "最多返回条数，默认 80" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "move_components",
+        description: "移动、旋转或翻面 PCB 上的指定器件。坐标支持 mil（默认）或 mm，自动打包进可撤回命令组。",
+        parameters: {
+          type: "object",
+          properties: {
+            moves: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  designator: { type: "string" },
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  rotation: { type: "number", description: "绝对角度（度），可选" },
+                  layer: { type: "number", description: "1=顶层, 2=底层，可选" },
+                },
+                required: ["designator", "x", "y"],
+              },
+            },
+            unit: { type: "string", enum: ["mil", "mm"], description: "坐标单位，默认 mil" },
+          },
+          required: ["moves"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "auto_place_by_modules",
+        description: "按工程规则自动整理 PCB 布局：decouple_and_crystal 将去耦电容和晶振贴紧主控引脚；modular_floorplan 按接口贴边/电源区/主控核心区/外围就近重排；native_auto_layout 调用嘉立创原生自动布局引擎。",
+        parameters: {
+          type: "object",
+          properties: {
+            mode: {
+              type: "string",
+              enum: ["decouple_and_crystal", "modular_floorplan", "native_auto_layout"],
+            },
+            margin_mil: { type: "number", description: "板边安全边距 mil，默认 120" },
+          },
+          required: ["mode"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "route_traces",
+        description: "在 PCB 画布上精准画导线、打过孔，或按 connect_nets 自动用 45° 倒角短线直连同网未布飞线。",
+        parameters: {
+          type: "object",
+          properties: {
+            segments: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  net: { type: "string" },
+                  layer: { type: "number", description: "1=顶层, 2=底层" },
+                  x1: { type: "number" },
+                  y1: { type: "number" },
+                  x2: { type: "number" },
+                  y2: { type: "number" },
+                  width_mil: { type: "number" },
+                },
+                required: ["net", "layer", "x1", "y1", "x2", "y2"],
+              },
+            },
+            vias: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  net: { type: "string" },
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  hole_mil: { type: "number" },
+                  dia_mil: { type: "number" },
+                },
+                required: ["net", "x", "y"],
+              },
+            },
+            connect_nets: {
+              type: "array",
+              description: "自动将指定网络的短飞线以 45° 倒角折线直连",
+              items: {
+                type: "object",
+                properties: {
+                  net: { type: "string" },
+                  width_mil: { type: "number" },
+                  layer: { type: "number" },
+                },
+                required: ["net"],
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "run_native_autoroute",
+        description: "调用嘉立创 EDA Pro 原生自动布线引擎批量布线，支持先布指定关键网络并实时返回布通率。",
+        parameters: {
+          type: "object",
+          properties: {
+            nets: { type: "array", items: { type: "string" }, description: "仅布这些网络；省略则全板未布网" },
+            ignore_nets: { type: "array", items: { type: "string" }, description: "忽略网络（如 GND 留给铺铜）" },
+            keep_existing: { type: "boolean", description: "保留已有导线/过孔，默认 true" },
+            optimization: { type: "string", enum: ["completion", "faster"], description: "优先布通率或速度" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "run_fanout",
+        description: "调用嘉立创原生自动扇出接口，给 QFP/BGA/QFN 主控器件批量打免费过孔扇出。",
+        parameters: {
+          type: "object",
+          properties: {
+            designators: { type: "array", items: { type: "string" }, description: "目标器件位号数组，如 ['U1']" },
+            fanout_type: { type: "string", enum: ["Outward", "BGA", "OutOrIn"], description: "扇出方向，默认 Outward" },
+            via_hole_mil: { type: "number", description: "过孔内径 mil，默认 12（免费工艺）" },
+            via_dia_mil: { type: "number", description: "过孔外径 mil，默认 20" },
+          },
+          required: ["designators"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "run_drc_and_dfm_audit",
+        description: "执行 PCB 实时 DRC 检查并汇总收费微孔(<0.30mm)、倒置丝印、板框超免费尺寸等 DFM/省费问题。",
+        parameters: {
+          type: "object",
+          properties: {
+            include_bom: { type: "boolean", description: "是否同时检查 BOM 可换基础库省费项，默认 true" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "apply_safe_fixes",
+        description: "一键执行安全可撤回的 PCB 工艺修复项：fix_microvias(收费孔扩至12/20mil)、fix_silkscreen(扶正倒置丝印)、add_stitch_vias(四周补缝合地孔)、add_keepout(晶振/电感L1禁铺铜)、inject_impedance_rules(注入差分/等长规则)、label_header_pins(排针语义丝印标脚)。",
+        parameters: {
+          type: "object",
+          properties: {
+            actions: {
+              type: "array",
+              items: {
+                type: "string",
+                enum: [
+                  "fix_microvias",
+                  "fix_silkscreen",
+                  "add_stitch_vias",
+                  "add_keepout",
+                  "inject_impedance_rules",
+                  "label_header_pins",
+                ],
+              },
+            },
+            stackup: { type: "string", description: "叠层代号，可选，默认 JLC04161H-7628" },
+          },
+          required: ["actions"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "highlight_and_locate",
+        description: "在嘉立创 EDA 画布上高亮选中并平移缩放定位到指定位号、网络或坐标(mil)。",
+        parameters: {
+          type: "object",
+          properties: {
+            designators: { type: "array", items: { type: "string" } },
+            net: { type: "string" },
+            x_mil: { type: "number" },
+            y_mil: { type: "number" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "inspect_schematic_and_export_pins",
+        description: "扫描当前原理图网表检查单端悬空网、拼写相似错误，并可选生成 C11 board_pins.h 引脚头文件预览。",
+        parameters: {
+          type: "object",
+          properties: {
+            export_header: { type: "boolean", description: "是否生成 board_pins.h 内容，默认 true" },
+          },
+        },
+      },
+    },
+  ];
+
+  function _safeJsonParse(str) {
+    if (str && typeof str === "object") return str;
+    try {
+      return JSON.parse(String(str || "{}"));
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  function parseLlmResponse(rawResponse) {
+    const raw = rawResponse && typeof rawResponse === "object" ? rawResponse : {};
+    const choice = Array.isArray(raw.choices) && raw.choices[0] ? raw.choices[0] : {};
+    const msg = choice.message && typeof choice.message === "object" ? choice.message : {};
+    let content = typeof msg.content === "string"
+      ? msg.content
+      : (Array.isArray(msg.content) ? msg.content.map((p) => (p && p.text) || "").join("") : "");
+    const toolCalls = [];
+
+    if (Array.isArray(msg.tool_calls)) {
+      msg.tool_calls.forEach((tc, idx) => {
+        if (!tc || typeof tc !== "object") return;
+        const fn = tc.function && typeof tc.function === "object" ? tc.function : {};
+        const name = String(fn.name || tc.name || "").trim();
+        if (!name) return;
+        toolCalls.push({
+          id: String(tc.id || ("call_" + idx)),
+          name,
+          args: _safeJsonParse(fn.arguments != null ? fn.arguments : tc.arguments),
+        });
+      });
+    }
+
+    // Fallback for OpenAI-compatible models emitting fenced ```tool_call JSON blocks
+    if (!toolCalls.length && content) {
+      const re = /```tool_call\s*([\s\S]*?)```/gi;
+      let m;
+      let idx = 0;
+      let stripped = content;
+      while ((m = re.exec(content)) !== null) {
+        const parsed = _safeJsonParse(m[1].trim());
+        const name = String(parsed.name || "").trim();
+        if (name) {
+          toolCalls.push({
+            id: "fence_" + idx,
+            name,
+            args: parsed.arguments && typeof parsed.arguments === "object" ? parsed.arguments : (parsed.args || {}),
+          });
+          stripped = stripped.replace(m[0], "");
+          idx += 1;
+        }
+      }
+      content = stripped.trim();
+    }
+
+    return {
+      content: String(content || "").trim(),
+      toolCalls,
+      usage: raw.usage || null,
+      finishReason: choice.finish_reason || null,
+    };
+  }
+
+  function _clampToRect(val, minV, maxV) {
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV <= minV) return val;
+    return Math.max(minV, Math.min(maxV, val));
+  }
+
+  function _isOverlap(x, y, occupied, minDist) {
+    for (let i = 0; i < occupied.length; i += 1) {
+      if (Math.hypot(x - occupied[i].x, y - occupied[i].y) < minDist) return true;
+    }
+    return false;
+  }
+
+  function _findFreeNear(tx, ty, occupied, minDist, bounds, maxStep) {
+    const steps = Number(maxStep) || 14;
+    const bx = _clampToRect(tx, bounds.minX, bounds.maxX);
+    const by = _clampToRect(ty, bounds.minY, bounds.maxY);
+    if (!_isOverlap(bx, by, occupied, minDist)) return { x: bx, y: by };
+    const ringStep = Math.max(60, minDist * 0.85);
+    for (let r = 1; r <= steps; r += 1) {
+      const dist = r * ringStep;
+      const dirs = [
+        [0, dist], [dist, 0], [0, -dist], [-dist, 0],
+        [dist, dist], [dist, -dist], [-dist, -dist], [-dist, dist],
+      ];
+      for (let d = 0; d < dirs.length; d += 1) {
+        const cx = _clampToRect(tx + dirs[d][0], bounds.minX, bounds.maxX);
+        const cy = _clampToRect(ty + dirs[d][1], bounds.minY, bounds.maxY);
+        if (!_isOverlap(cx, cy, occupied, minDist)) return { x: cx, y: cy };
+      }
+    }
+    return { x: bx, y: by };
+  }
+
+  function _compMetaStr(c) {
+    return [c.designator, c.name, c.value, c.footprint].filter(Boolean).join(" ").toUpperCase();
+  }
+
+  function _isXtalNet(net) {
+    const n = String(net || "").toUpperCase();
+    return /(XTAL|OSC|HSE|LSE|XIN|XOUT|CLK_IN|CLK_OUT)/.test(n);
+  }
+
+  function planDecouplingPlacement(opts) {
+    const src = opts && typeof opts === "object" ? opts : {};
+    const components = Array.isArray(src.components) ? src.components : [];
+    const pinsByDes = src.pinsByDesignator && typeof src.pinsByDesignator === "object" ? src.pinsByDesignator : {};
+    const bbox = src.bbox && Number.isFinite(src.bbox.minX) && Number.isFinite(src.bbox.maxX)
+      ? src.bbox
+      : { minX: -2000, maxX: 2000, minY: -2000, maxY: 2000 };
+    const padMargin = 60;
+    const bounds = {
+      minX: bbox.minX + padMargin,
+      maxX: bbox.maxX - padMargin,
+      minY: bbox.minY + padMargin,
+      maxY: bbox.maxY - padMargin,
+    };
+
+    const ics = components.filter((c) => {
+      const des = String(c.designator || "").toUpperCase();
+      const pins = pinsByDes[des] || pinsByDes[c.designator] || [];
+      return /^U\d+/.test(des) || pins.length >= 6;
+    });
+
+    const occupied = ics.map((c) => ({ x: Number(c.x) || 0, y: Number(c.y) || 0 }));
+    const icByNet = new Map();
+    for (const ic of ics) {
+      const des = String(ic.designator || "").toUpperCase();
+      const pins = pinsByDes[des] || pinsByDes[ic.designator] || [];
+      for (const pin of pins) {
+        const net = String(pin.net || "").trim().toUpperCase();
+        if (!net || isGndNet(net)) continue;
+        if (!icByNet.has(net)) icByNet.set(net, []);
+        icByNet.get(net).push({ ic, pin });
+      }
+    }
+
+    const moves = [];
+    const skipped = [];
+    const offsetMil = 95;
+
+    for (const comp of components) {
+      const des = String(comp.designator || "").toUpperCase();
+      const isCap = /^C\d+/.test(des);
+      const isXtal = /^(Y|X)\d+/.test(des);
+      if (!isCap && !isXtal) continue;
+      const pins = pinsByDes[des] || pinsByDes[comp.designator] || [];
+      if (pins.length < 2) {
+        skipped.push({ designator: comp.designator, reason: "引脚数据不足" });
+        continue;
+      }
+      const pinNets = pins.map((p) => String(p.net || "").trim().toUpperCase()).filter(Boolean);
+      const hasGnd = pinNets.some((n) => isGndNet(n));
+
+      let targetMatch = null;
+      let kindLabel = "";
+      if (isCap && hasGnd && pins.length <= 3) {
+        const pwrNet = pinNets.find((n) => !isGndNet(n) && isPowerNet(n));
+        if (pwrNet && icByNet.has(pwrNet)) {
+          targetMatch = icByNet.get(pwrNet)[0];
+          kindLabel = "去耦电容贴近 " + targetMatch.ic.designator + " 电源脚(" + pwrNet + ")";
+        }
+      } else if (isXtal) {
+        const xNet = pinNets.find((n) => !isGndNet(n) && (_isXtalNet(n) || icByNet.has(n)));
+        if (xNet && icByNet.has(xNet)) {
+          targetMatch = icByNet.get(xNet)[0];
+          kindLabel = "晶振贴近 " + targetMatch.ic.designator + " 时钟脚(" + xNet + ")";
+        }
+      }
+
+      if (!targetMatch) continue;
+      const icX = Number(targetMatch.ic.x) || 0;
+      const icY = Number(targetMatch.ic.y) || 0;
+      const px = Number.isFinite(Number(targetMatch.pin.x)) ? Number(targetMatch.pin.x) : icX;
+      const py = Number.isFinite(Number(targetMatch.pin.y)) ? Number(targetMatch.pin.y) : icY;
+      const vx = px - icX;
+      const vy = py - icY;
+      let ox = 0;
+      let oy = 0;
+      let rot = 0;
+      if (Math.abs(vx) >= Math.abs(vy)) {
+        ox = vx >= 0 ? offsetMil : -offsetMil;
+        rot = 0;
+      } else {
+        oy = vy >= 0 ? offsetMil : -offsetMil;
+        rot = 90;
+      }
+      const placed = _findFreeNear(px + ox, py + oy, occupied, isXtal ? 130 : 78, bounds, 12);
+      occupied.push(placed);
+      moves.push({
+        designator: comp.designator,
+        x: Math.round(placed.x * 10) / 10,
+        y: Math.round(placed.y * 10) / 10,
+        rotation: rot,
+        reason: kindLabel,
+      });
+    }
+
+    return { moves, skipped };
+  }
+
+  function planModularFloorplan(opts) {
+    const src = opts && typeof opts === "object" ? opts : {};
+    const components = Array.isArray(src.components) ? src.components : [];
+    const pinsByDes = src.pinsByDesignator && typeof src.pinsByDesignator === "object" ? src.pinsByDesignator : {};
+    const marginMil = Math.max(40, Number(src.marginMil) || 120);
+    const bbox = src.bbox && Number.isFinite(src.bbox.minX) && Number.isFinite(src.bbox.maxX)
+      ? src.bbox
+      : { minX: 0, maxX: 3000, minY: 0, maxY: 2000 };
+
+    const usable = {
+      minX: bbox.minX + marginMil,
+      maxX: bbox.maxX - marginMil,
+      minY: bbox.minY + marginMil,
+      maxY: bbox.maxY - marginMil,
+    };
+    const w = Math.max(400, usable.maxX - usable.minX);
+    const h = Math.max(400, usable.maxY - usable.minY);
+    const cx = (usable.minX + usable.maxX) * 0.5;
+    const cy = (usable.minY + usable.maxY) * 0.5;
+
+    const connectors = [];
+    const primaryIcs = [];
+    const powerParts = [];
+    const restParts = [];
+
+    for (const c of components) {
+      const des = String(c.designator || "").toUpperCase();
+      const meta = _compMetaStr(c);
+      const pins = pinsByDes[des] || pinsByDes[c.designator] || [];
+      const isConn =
+        /^(J|CN|USB|CON|TB|JP|P)\d+/.test(des) ||
+        /(USB|TYPE-?C|RJ45|HDMI|HEADER|SMA|DC-?JACK|TERMINAL|PINHDR|FPC)/.test(meta);
+      const isPowerIc =
+        /^U\d+/.test(des) &&
+        /(LDO|BUCK|BOOST|AMS1117|MP1584|TPS\d|LM2596|SY8089|RT9013|XC6206|ME6211|DCDC)/.test(meta);
+      const isPowerDiscrete = /^(L|FB|D|TVS|F)\d+/.test(des) && !/LED/.test(meta);
+
+      if (isConn) {
+        connectors.push({ c, meta, pinCount: pins.length });
+      } else if (isPowerIc || isPowerDiscrete) {
+        powerParts.push({ c, meta, pinCount: pins.length });
+      } else if (/^U\d+/.test(des)) {
+        primaryIcs.push({ c, meta, pinCount: pins.length });
+      } else {
+        restParts.push({ c, meta, pinCount: pins.length });
+      }
+    }
+
+    primaryIcs.sort((a, b) => b.pinCount - a.pinCount);
+    const moves = [];
+    const placedPos = new Map();
+    const occupied = [];
+
+    function recordMove(comp, x, y, rot, zone, reason) {
+      const fx = Math.round(_clampToRect(x, usable.minX, usable.maxX) * 10) / 10;
+      const fy = Math.round(_clampToRect(y, usable.minY, usable.maxY) * 10) / 10;
+      moves.push({ designator: comp.designator, x: fx, y: fy, rotation: rot, zone, reason });
+      placedPos.set(String(comp.designator || "").toUpperCase(), { x: fx, y: fy });
+      occupied.push({ x: fx, y: fy });
+    }
+
+    // 1. Connectors snapped cleanly to board edges
+    const leftConns = [];
+    const rightConns = [];
+    connectors.forEach((item) => {
+      if (/(USB|TYPE-?C|DC-?JACK|PWR|POWER|BAT)/.test(item.meta)) leftConns.push(item);
+      else rightConns.push(item);
+    });
+    leftConns.forEach((item, idx) => {
+      const step = h / (leftConns.length + 1);
+      recordMove(item.c, usable.minX + 60, usable.minY + step * (idx + 1), 90, "connector", "接口/电源口贴左边沿");
+    });
+    rightConns.forEach((item, idx) => {
+      const step = h / (rightConns.length + 1);
+      recordMove(item.c, usable.maxX - 60, usable.minY + step * (idx + 1), 270, "connector", "排针/接口贴右边沿");
+    });
+
+    // 2. Primary ICs centered in core zone
+    const icCols = Math.max(1, Math.ceil(Math.sqrt(primaryIcs.length)));
+    const icRows = Math.max(1, Math.ceil(primaryIcs.length / icCols));
+    primaryIcs.forEach((item, idx) => {
+      const col = idx % icCols;
+      const row = Math.floor(idx / icCols);
+      const sx = icCols === 1 ? cx : (cx - w * 0.16 + (col / Math.max(1, icCols - 1)) * w * 0.32);
+      const sy = icRows === 1 ? cy : (cy - h * 0.16 + (row / Math.max(1, icRows - 1)) * h * 0.32);
+      recordMove(item.c, sx, sy, 0, "core", "主控/核心芯片居中摆放");
+    });
+
+    // 3. Power stage grouped in top-left/left power zone near power connector
+    const pwrBaseX = usable.minX + Math.min(340, w * 0.24);
+    const pwrBaseY = usable.maxY - Math.min(260, h * 0.22);
+    powerParts.forEach((item, idx) => {
+      const col = idx % 3;
+      const row = Math.floor(idx / 3);
+      const free = _findFreeNear(pwrBaseX + col * 140, pwrBaseY - row * 120, occupied, 110, usable, 12);
+      recordMove(item.c, free.x, free.y, 0, "power", "电源链路分区聚拢");
+    });
+
+    // 4. Decoupling caps & crystals snapped near their parent IC using virtual positions
+    const virtualComps = components.map((c) => {
+      const des = String(c.designator || "").toUpperCase();
+      const pos = placedPos.get(des);
+      return pos ? Object.assign({}, c, { x: pos.x, y: pos.y }) : c;
+    });
+    const virtualPins = {};
+    for (const [des, pins] of Object.entries(pinsByDes)) {
+      const up = String(des).toUpperCase();
+      const origC = components.find((x) => String(x.designator || "").toUpperCase() === up);
+      const nextPos = placedPos.get(up);
+      if (origC && nextPos) {
+        const dx = nextPos.x - (Number(origC.x) || 0);
+        const dy = nextPos.y - (Number(origC.y) || 0);
+        virtualPins[des] = pins.map((p) => Object.assign({}, p, { x: (Number(p.x) || 0) + dx, y: (Number(p.y) || 0) + dy }));
+      } else {
+        virtualPins[des] = pins;
+      }
+    }
+    const decoupleRes = planDecouplingPlacement({ components: virtualComps, pinsByDesignator: virtualPins, bbox });
+    for (const m of decoupleRes.moves) {
+      const orig = components.find((x) => String(x.designator || "").toUpperCase() === String(m.designator).toUpperCase());
+      if (!orig) continue;
+      recordMove(orig, m.x, m.y, m.rotation, "decouple", m.reason);
+    }
+
+    // 5. Remaining passives near connected centroid on collision-free spiral grid
+    const netCentroid = new Map();
+    const netSum = new Map();
+    for (const [des, pos] of placedPos.entries()) {
+      const pins = pinsByDes[des] || [];
+      for (const p of pins) {
+        const net = String(p.net || "").trim().toUpperCase();
+        if (!net || isGndNet(net)) continue;
+        const cur = netSum.get(net) || { sx: 0, sy: 0, n: 0 };
+        cur.sx += pos.x;
+        cur.sy += pos.y;
+        cur.n += 1;
+        netSum.set(net, cur);
+      }
+    }
+    for (const [net, s] of netSum.entries()) {
+      netCentroid.set(net, { x: s.sx / s.n, y: s.sy / s.n });
+    }
+
+    restParts.forEach((item) => {
+      const des = String(item.c.designator || "").toUpperCase();
+      if (placedPos.has(des)) return;
+      const pins = pinsByDes[des] || pinsByDes[item.c.designator] || [];
+      let tx = cx;
+      let ty = cy - Math.min(200, h * 0.22);
+      let cnt = 0;
+      let sx = 0;
+      let sy = 0;
+      for (const p of pins) {
+        const net = String(p.net || "").trim().toUpperCase();
+        if (net && netCentroid.has(net)) {
+          const nc = netCentroid.get(net);
+          sx += nc.x;
+          sy += nc.y;
+          cnt += 1;
+        }
+      }
+      if (cnt > 0) {
+        tx = sx / cnt;
+        ty = sy / cnt;
+      }
+      const free = _findFreeNear(tx, ty, occupied, 90, usable, 18);
+      recordMove(item.c, free.x, free.y, 0, "passive", cnt > 0 ? "就近归属相连网络" : "外围网格整理");
+    });
+
+    return {
+      moves,
+      zoneSummary: {
+        connectors: connectors.length,
+        coreIcs: primaryIcs.length,
+        power: powerParts.length,
+        decoupled: decoupleRes.moves.length,
+        passives: moves.filter((m) => m.zone === "passive").length,
+      },
+    };
+  }
+
+  function planManhattan45Route(startPt, endPt, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const x1 = Number(startPt && startPt.x);
+    const y1 = Number(startPt && startPt.y);
+    const x2 = Number(endPt && endPt.x);
+    const y2 = Number(endPt && endPt.y);
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+    if (adx < 0.5 && ady < 0.5) return [];
+
+    // Already straight horizontal, vertical, or exact 45-degree
+    if (adx < 0.5 || ady < 0.5 || Math.abs(adx - ady) < 1.0) {
+      return [{ x1, y1, x2, y2 }];
+    }
+
+    const preferDiagFirst = o.preferDiagFirst !== false;
+    const diagLen = Math.min(adx, ady);
+    const sx = dx >= 0 ? 1 : -1;
+    const sy = dy >= 0 ? 1 : -1;
+
+    // For short jogs (>15 mil both axes), emit clean 45-deg diagonal + orthogonal straight segment
+    if (diagLen > 15) {
+      if (preferDiagFirst) {
+        const mx = Math.round((x1 + sx * diagLen) * 10) / 10;
+        const my = Math.round((y1 + sy * diagLen) * 10) / 10;
+        return [
+          { x1, y1, x2: mx, y2: my },
+          { x1: mx, y1: my, x2, y2 },
+        ];
+      }
+      const mx = Math.round((x2 - sx * diagLen) * 10) / 10;
+      const my = Math.round((y2 - sy * diagLen) * 10) / 10;
+      return [
+        { x1, y1, x2: mx, y2: my },
+        { x1: mx, y1: my, x2, y2 },
+      ];
+    }
+
+    // Very tiny offset (<15 mil): single bevelled midpoint avoids 90-degree sharp corner
+    const chamfer = Math.max(2, Math.min(diagLen, 10));
+    const mx = Math.round((x1 + sx * chamfer) * 10) / 10;
+    const my = Math.round((y1 + sy * chamfer) * 10) / 10;
+    const ex = Math.round((x2 - (adx > ady ? 0 : sx * 0)) * 10) / 10;
+    const ey = Math.round((y2 - (ady > adx ? 0 : sy * 0)) * 10) / 10;
+    return [
+      { x1, y1, x2: mx, y2: my },
+      { x1: mx, y1: my, x2: ex, y2: ey },
+    ];
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -2177,5 +2939,12 @@
     generateHealthReportHtml,
     extractRefsFromText,
     renderSafeMarkdownLite,
+    LLM_PRESETS,
+    buildLlmEndpointUrl,
+    COPILOT_TOOLS,
+    parseLlmResponse,
+    planDecouplingPlacement,
+    planModularFloorplan,
+    planManhattan45Route,
   };
 });

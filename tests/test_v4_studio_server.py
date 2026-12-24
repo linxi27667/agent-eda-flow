@@ -236,3 +236,113 @@ def test_studio_plugin_ping_projects_and_chat_cabin(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_studio_plugin_llm_proxy_and_profiles(tmp_path: Path) -> None:
+    captured: dict = {}
+
+    def fake_transport(url: str, headers: dict, payload: dict, timeout: float) -> dict:
+        captured["url"] = url
+        captured["payload"] = payload
+        captured["has_auth"] = headers.get("Authorization") == "Bearer sk-proxy-secret-7777"
+        return {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_board_overview", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+        }
+
+    bk = StudioBackend(
+        workspace_root=tmp_path / "work",
+        config_dir=tmp_path / "cfg",
+        token="tok-proxy-123",
+        transport=fake_transport,
+    )
+    bk.profile_store.save_config(
+        {
+            "architect_profile_id": "arch1",
+            "worker_profile_id": "arch1",
+            "budget_limit_cny": 5.0,
+            "profiles": [
+                {
+                    "id": "arch1",
+                    "preset": "deepseek",
+                    "model": "deepseek-chat",
+                    "role": "both",
+                    "api_key": "sk-proxy-secret-7777",
+                }
+            ],
+        }
+    )
+    server, _bk = create_studio_server(host="127.0.0.1", port=0, backend=bk)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. GET /api/plugin/profiles rejects unauth (403)
+        code, _ = _req(base, "GET", "/api/plugin/profiles")
+        assert code == 403
+
+        # 2. Authenticated GET /api/plugin/profiles returns CORS header & masks secret key
+        req = urllib.request.Request(
+            f"{base}/api/plugin/profiles",
+            headers={"X-AEF-Token": "tok-proxy-123", "Origin": "https://pro.lceda.cn"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            profs = json.loads(resp.read().decode("utf-8"))
+            assert resp.headers.get("Access-Control-Allow-Origin") == "https://pro.lceda.cn"
+        assert profs["ok"] is True and profs["architect_profile_id"] == "arch1"
+        assert "sk-proxy-secret-7777" not in json.dumps(profs)
+
+        # 3. POST /api/plugin/llm_proxy rejects unauth (403) and empty messages (400)
+        code, _ = _req(base, "POST", "/api/plugin/llm_proxy", body={"messages": [{"role": "user", "content": "hi"}]})
+        assert code == 403
+        code, _ = _req(base, "POST", "/api/plugin/llm_proxy", token="tok-proxy-123", body={"messages": []})
+        assert code == 400
+
+        # 4. Valid proxy call forwards messages + tools, preserves tool_calls, includes CORS, never leaks key
+        tools = [{"type": "function", "function": {"name": "get_board_overview", "parameters": {"type": "object"}}}]
+        req2 = urllib.request.Request(
+            f"{base}/api/plugin/llm_proxy",
+            data=json.dumps(
+                {
+                    "use_studio_profile": True,
+                    "messages": [{"role": "user", "content": "看看板子情况"}],
+                    "tools": tools,
+                }
+            ).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-AEF-Token": "tok-proxy-123",
+                "Origin": "https://pro.lceda.cn",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as resp:
+            proxied = json.loads(resp.read().decode("utf-8"))
+            assert resp.headers.get("Access-Control-Allow-Origin") == "https://pro.lceda.cn"
+        assert proxied["ok"] is True
+        assert captured["url"].endswith("/chat/completions")
+        assert captured["has_auth"] is True
+        assert captured["payload"]["tools"] == tools
+        msg = proxied["response"]["choices"][0]["message"]
+        assert msg["tool_calls"][0]["function"]["name"] == "get_board_overview"
+        assert "sk-proxy-secret-7777" not in json.dumps(proxied)
+    finally:
+        server.shutdown()
+        server.server_close()

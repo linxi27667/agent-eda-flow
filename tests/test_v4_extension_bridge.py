@@ -33,15 +33,18 @@ def test_v4_extension_build_manifest_and_attribution() -> None:
         assert manifest["publisher"] == "linxi27667"
         assert "Jeason Liu" in manifest["description"]
         idx_js = zf.read("dist/index.js").decode("utf-8")
+        assert "openCopilot" in idx_js
+        assert "openTools" in idx_js
         assert "openCockpit" in idx_js
         assert "openStudioBridge" in idx_js
+        assert "grayscaleMask: false" in idx_js
         assert "/iframe/index.html?tab=" not in idx_js
         assert "Jeason Liu" in idx_js and "@linxi27667" in idx_js
         names = set(zf.namelist())
         assert {"dist/", "iframe/", "images/"}.issubset(names)
         html = zf.read("iframe/index.html").decode("utf-8")
-        assert 'data-tab="cockpit"' in html
-        assert 'data-tab="studio"' in html
+        assert 'data-tab="copilot"' in html
+        assert 'data-tab="tools"' in html
         assert "Jeason Liu" in html and "@linxi27667" in html
         # Scripts must be inlined in the packaged .eext so EasyEDA Pro V4 blob: iframes execute them
         assert 'src="./catalog_data.js"' not in html
@@ -120,3 +123,59 @@ def test_v4_extension_physics_radar_report_and_markdown() -> None:
     )
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
     assert "COCKPIT_PHYSICS_OK" in proc.stdout
+
+
+def test_v4_copilot_presets_tools_parser_and_planners() -> None:
+    script = (
+        "const assert = require('node:assert/strict');"
+        f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
+        "assert.ok(Array.isArray(core.LLM_PRESETS) && core.LLM_PRESETS.length >= 6);"
+        "assert.equal(core.buildLlmEndpointUrl('https://api.deepseek.com/v1/').url, 'https://api.deepseek.com/v1/chat/completions');"
+        "assert.equal(core.buildLlmEndpointUrl('https://example.com/v1/chat/completions').url, 'https://example.com/v1/chat/completions');"
+        "assert.equal(core.buildLlmEndpointUrl('ftp://bad.host').ok, false);"
+        "assert.equal(core.buildLlmEndpointUrl('').ok, false);"
+        "assert.ok(Array.isArray(core.COPILOT_TOOLS) && core.COPILOT_TOOLS.length >= 12);"
+        "const pNative = core.parseLlmResponse({choices:[{message:{content:'checking',tool_calls:[{id:'tc1',function:{name:'move_components',arguments:'{\"moves\":[{\"designator\":\"C1\",\"x\":100,\"y\":200}]}'}}]}}],usage:{total_tokens:42}});"
+        "assert.equal(pNative.toolCalls.length, 1);"
+        "assert.equal(pNative.toolCalls[0].name, 'move_components');"
+        "assert.equal(pNative.toolCalls[0].args.moves[0].designator, 'C1');"
+        "const pFence = core.parseLlmResponse({choices:[{message:{content:'plan\\n```tool_call\\n{\"name\":\"run_fanout\",\"arguments\":{\"designators\":[\"U1\"]}}\\n```\\ndone'}}]});"
+        "assert.equal(pFence.toolCalls.length, 1);"
+        "assert.equal(pFence.toolCalls[0].name, 'run_fanout');"
+        "assert.deepEqual(pFence.toolCalls[0].args.designators, ['U1']);"
+        "assert.ok(!pFence.content.includes('tool_call'));"
+        "const comps = ["
+        "  {designator:'U1', name:'STM32F407', footprint:'LQFP100', x:1500, y:1000},"
+        "  {designator:'U2', name:'AMS1117-3.3 LDO', footprint:'SOT223', x:400, y:1400},"
+        "  {designator:'J1', name:'USB TYPE-C', footprint:'TYPE-C-16P', x:100, y:1000},"
+        "  {designator:'J2', name:'PINHDR-4P', footprint:'HDR-1X4', x:2600, y:1000},"
+        "  {designator:'C1', name:'100nF', footprint:'C0402', x:2400, y:300},"
+        "  {designator:'Y1', name:'8MHz', footprint:'HC49', x:2200, y:1600},"
+        "  {designator:'R1', name:'10k', footprint:'R0402', x:1800, y:1600}"
+        "];"
+        "const pins = {"
+        "  U1: [{number:'1',net:'3V3',x:1300,y:1100},{number:'2',net:'HSE_IN',x:1700,y:1050},{number:'3',net:'GND',x:1300,y:900},{number:'4',net:'PA0',x:1500,y:1200},{number:'5',net:'PA1',x:1500,y:800},{number:'6',net:'NRST',x:1650,y:1150}],"
+        "  C1: [{number:'1',net:'3V3',x:2380,y:300},{number:'2',net:'GND',x:2420,y:300}],"
+        "  Y1: [{number:'1',net:'HSE_IN',x:2150,y:1600},{number:'2',net:'GND',x:2250,y:1600}],"
+        "  R1: [{number:'1',net:'NRST',x:1780,y:1600},{number:'2',net:'3V3',x:1820,y:1600}]"
+        "};"
+        "const bbox = {minX:0, maxX:3000, minY:0, maxY:2000};"
+        "const dec = core.planDecouplingPlacement({components:comps, pinsByDesignator:pins, bbox});"
+        "assert.equal(dec.moves.length, 2);"
+        "const c1m = dec.moves.find(m => m.designator==='C1');"
+        "assert.ok(Math.hypot(c1m.x - 1300, c1m.y - 1100) < 260, 'C1 should snap near U1 3V3 pin');"
+        "const fp = core.planModularFloorplan({components:comps, pinsByDesignator:pins, bbox, marginMil:120});"
+        "assert.equal(fp.moves.length, comps.length);"
+        "fp.moves.forEach(m => { assert.ok(m.x >= 120 && m.x <= 2880 && m.y >= 120 && m.y <= 1880, 'out of bounds ' + JSON.stringify(m)); });"
+        "const j1m = fp.moves.find(m => m.designator==='J1');"
+        "assert.ok(j1m.x <= 250, 'USB connector should snap to left edge');"
+        "const segs = core.planManhattan45Route({x:0,y:0},{x:100,y:40});"
+        "assert.equal(segs.length, 2);"
+        "assert.equal(Math.abs(segs[0].x2 - segs[0].x1), Math.abs(segs[0].y2 - segs[0].y1), 'first segment should be 45 deg');"
+        "assert.equal(segs[1].x2, 100); assert.equal(segs[1].y2, 40);"
+        "const straight = core.planManhattan45Route({x:10,y:20},{x:10,y:90});"
+        "assert.equal(straight.length, 1);"
+        "console.log('COPILOT_ENGINE_OK');"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert "COPILOT_ENGINE_OK" in proc.stdout

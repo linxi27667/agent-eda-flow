@@ -513,6 +513,22 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"ok": True, "projects": proj_rows}, cors_plugin=True)
                 return
 
+            if path == "/api/plugin/profiles":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                pub = backend.profile_store.list_public_config()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "architect_profile_id": pub.get("architect_profile_id"),
+                        "worker_profile_id": pub.get("worker_profile_id"),
+                        "profiles": pub.get("profiles") or [],
+                    },
+                    cors_plugin=True,
+                )
+                return
+
             if path == "/api/plugin/actions/poll":
                 if not self._check_auth(require_token=True, is_plugin=True):
                     return
@@ -651,6 +667,150 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     target._save_state()
                     target.events.publish("plugin_context", body)
                 self._send_json(HTTPStatus.OK, {"ok": True, "received": True}, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/llm_proxy":
+                import urllib.error as _urlerr
+                import urllib.request as _urlreq
+
+                messages = body.get("messages")
+                if not isinstance(messages, list) or not messages:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_OR_EMPTY_MESSAGES"},
+                        cors_plugin=True,
+                    )
+                    return
+
+                use_studio_profile = body.get("use_studio_profile", True)
+                explicit_base = str(body.get("base_url") or "").strip()
+                explicit_key = str(body.get("api_key") or "").strip()
+                explicit_model = str(body.get("model") or "").strip()
+
+                base_url = ""
+                api_key = ""
+                model = ""
+
+                if use_studio_profile or not explicit_base:
+                    pub = backend.profile_store.list_public_config()
+                    req_pid = str(body.get("profile_id") or "").strip()
+                    target_pid = (
+                        req_pid
+                        or str(pub.get("architect_profile_id") or "")
+                        or str(pub.get("worker_profile_id") or "")
+                    )
+                    prof_obj = None
+                    if target_pid:
+                        try:
+                            prof_obj = backend.profile_store.get_profile(target_pid)
+                        except KeyError:
+                            prof_obj = None
+                    if prof_obj is None:
+                        all_profs = pub.get("profiles") or []
+                        if all_profs:
+                            try:
+                                prof_obj = backend.profile_store.get_profile(str(all_profs[0].get("id") or ""))
+                            except KeyError:
+                                prof_obj = None
+                    if prof_obj is not None:
+                        base_url = str(prof_obj.get("base_url") or "").strip()
+                        model = explicit_model or str(prof_obj.get("model") or "").strip()
+                        api_key = str(backend.profile_store.resolve_api_key(prof_obj) or "").strip()
+                    elif not explicit_base:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "NO_PROFILE_CONFIGURED"},
+                            cors_plugin=True,
+                        )
+                        return
+
+                if explicit_base:
+                    base_url = explicit_base
+                    if explicit_key:
+                        api_key = explicit_key
+                    if explicit_model:
+                        model = explicit_model
+
+                parsed_ep = urllib.parse.urlparse(base_url)
+                if parsed_ep.scheme not in {"http", "https"} or not parsed_ep.netloc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_BASE_URL"},
+                        cors_plugin=True,
+                    )
+                    return
+
+                clean_base = base_url.rstrip("/")
+                endpoint_url = (
+                    clean_base
+                    if clean_base.endswith("/chat/completions")
+                    else f"{clean_base}/chat/completions"
+                )
+
+                payload: dict[str, Any] = {
+                    "model": model or "deepseek-chat",
+                    "messages": messages,
+                    "temperature": float(body.get("temperature", 0.2)),
+                }
+                if body.get("tools") is not None:
+                    payload["tools"] = body["tools"]
+                if body.get("tool_choice") is not None:
+                    payload["tool_choice"] = body["tool_choice"]
+                if body.get("max_tokens") is not None:
+                    payload["max_tokens"] = int(body["max_tokens"])
+
+                headers: dict[str, str] = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+
+                try:
+                    if backend.transport is not None:
+                        raw_json = backend.transport(endpoint_url, headers, payload, 90.0)
+                    else:
+                        req_data = json.dumps(payload).encode("utf-8")
+                        req = _urlreq.Request(endpoint_url, data=req_data, headers=headers, method="POST")
+                        with _urlreq.urlopen(req, timeout=90.0) as resp:
+                            raw_json = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "provider_url": endpoint_url,
+                            "model": payload["model"],
+                            "response": raw_json,
+                        },
+                        cors_plugin=True,
+                    )
+                except _urlerr.HTTPError as exc:
+                    err_body = ""
+                    try:
+                        err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                    except Exception:
+                        pass
+                    if api_key:
+                        err_body = err_body.replace(api_key, "***")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": False,
+                            "status_code": int(exc.code),
+                            "error": f"HTTP {exc.code}: {err_body or exc.reason}",
+                        },
+                        cors_plugin=True,
+                    )
+                except Exception as exc:
+                    err_msg = str(exc)[:400]
+                    if api_key:
+                        err_msg = err_msg.replace(api_key, "***")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": False,
+                            "status_code": 0,
+                            "error": err_msg,
+                        },
+                        cors_plugin=True,
+                    )
                 return
 
             if path == "/api/plugin/chat":
