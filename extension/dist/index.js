@@ -3,14 +3,14 @@
 var edaEsbuildExportName = (() => {
   "use strict";
   const PANEL_ID = "agent-eda-flow-companion-panel";
-  const PANEL_WIDTH = 980;
-  const PANEL_HEIGHT = 700;
+  const PANEL_WIDTH = 1080;
+  const PANEL_HEIGHT = 740;
 
   async function openTab(tab, subtitle) {
     const title = subtitle
       ? "AgentEDA-Flow — " + subtitle
       : "AgentEDA-Flow 硬件工程师全能助手";
-    const htmlPath = "/iframe/index.html?tab=" + encodeURIComponent(tab || "impedance");
+    const htmlPath = "/iframe/index.html?tab=" + encodeURIComponent(tab || "cockpit");
     try {
       if (typeof eda !== "undefined" && eda.sys_IFrame && typeof eda.sys_IFrame.closeIFrame === "function") {
         await Promise.resolve(eda.sys_IFrame.closeIFrame(PANEL_ID)).catch(() => undefined);
@@ -32,12 +32,16 @@ var edaEsbuildExportName = (() => {
     // Lazy activation on menu click; zero background traffic or external permissions required.
   }
 
+  async function openCockpit() {
+    await openTab("cockpit", "整板 X-Ray 体检驾驶舱");
+  }
+
   async function openWorkbench() {
-    await openTab("impedance", "硬件工程师全能工作台");
+    await openTab("cockpit", "整板 X-Ray 体检驾驶舱");
   }
 
   async function openImpedance() {
-    await openTab("impedance", "17套嘉立创叠层阻抗与规则一键灌入");
+    await openTab("impedance", "叠层横截面仿真与规则一键灌入");
   }
 
   async function openPreflight() {
@@ -75,12 +79,13 @@ var edaEsbuildExportName = (() => {
       "GitHub: https://github.com/linxi27667/agent-eda-flow",
       "Showcase: https://linxi27667.github.io/agent-eda-flow/",
       "",
-      "1. 17套嘉立创真实叠层阻抗/CPWG铺铜间隙联动 + 四梯队网络规则一键灌入",
-      "2. 免费打样100x100前检、收费微孔修复、过孔墙孔壁距/反焊盘连槽体检与基础库BOM省费",
-      "3. 尺规正交缝合地孔(含禁布区与内层电源窄颈护航)、晶振/电感L1禁铺框、丝印防压盘扶正与双面端子丝印放大对中",
-      "4. 原理图单端悬空与网名拼写防呆(编辑距离纠错) + 一键导出 C11 board_pins.h",
-      "5. 导入 AgentEDA-Flow 签核报告 JSON 画布飞检定位 & 一键复制 AI 诊断上下文",
-      "6. Studio AI 协驾（可选）：仅显式开启后连接本机 127.0.0.1 + X-AEF-Token 双向联动"
+      "1. 整板 X-Ray 体检驾驶舱：六轴健康雷达、省费汇总、画布标红、安全批量修复与离线 HTML 报告",
+      "2. 22套嘉立创叠层互动横截面 SVG + 实时阻抗/ΔT/ΔV 滑块仿真器与四梯队规则灌入",
+      "3. 免费打样100x100前检、收费微孔修复、过孔墙反焊盘连槽体检与78款基础库BOM省费",
+      "4. 尺规正交缝合地孔、晶振/电感L1禁铺框、丝印防压盘扶正、双面端子对中与排针语义标脚",
+      "5. 原理图单端悬空与网名拼写防呆(编辑距离纠错) + 一键导出 C11 board_pins.h",
+      "6. 签核报告 JSON 画布飞检定位 & AI 诊断上下文提取",
+      "7. AI 协驾舱（可选）：仅显式配对本机 127.0.0.1 + X-AEF-Token 后内嵌对话、位号直飞与轻修联动"
     ].join("\n");
     if (typeof eda !== "undefined" && eda.sys_Dialog && typeof eda.sys_Dialog.showInformationMessage === "function") {
       eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 伴生扩展");
@@ -91,6 +96,7 @@ var edaEsbuildExportName = (() => {
 
   return {
     activate,
+    openCockpit,
     openWorkbench,
     openImpedance,
     openPreflight,

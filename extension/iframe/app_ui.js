@@ -1,10 +1,11 @@
-/* AgentEDA-Flow Companion UI & EasyEDA Pro Host Controller (v3.9.0)
+/* AgentEDA-Flow Companion UI & EasyEDA Pro Host Controller (v4.0.0)
+ * Author: Jeason Liu · GitHub: @linxi27667
  * Pure offline vanilla JS, zero external network requests, zero CDNs.
  */
 (function () {
   "use strict";
 
-  const CATALOG = window.AGENT_EDA_CATALOG || { version: "3.9.0", stackups: [], basicParts: [] };
+  const CATALOG = window.AGENT_EDA_CATALOG || { version: "4.0.0", stackups: [], basicParts: [] };
   const Core = window.AgentEdaCore;
   const EDA = (typeof window !== "undefined" && (window.eda || (window.parent && window.parent.eda))) || null;
 
@@ -81,8 +82,14 @@
   }
 
   // Header & Tab Navigation
-  el("verPill").textContent = "v" + (CATALOG.version || "3.9.0");
-  el("envMeta").textContent = EDA ? "EasyEDA Pro 宿主已就绪（零权限离线模式）" : "独立浏览器预览模式（只读）";
+  el("verPill").textContent = "v" + (CATALOG.version || "4.0.0");
+  el("envMeta").textContent = EDA ? "EasyEDA Pro 宿主已就绪（默认零权限离线）" : "独立浏览器预览模式（只读）";
+  if (el("stackupCardTitle")) {
+    el("stackupCardTitle").textContent = "嘉立创 " + (CATALOG.stackupCount || (CATALOG.stackups || []).length) + " 套真实叠层阻抗速查（单源同步）";
+  }
+  if (el("bomCardCaption")) {
+    el("bomCardCaption").textContent = "比对 " + (CATALOG.basicPartCount || (CATALOG.basicParts || []).length) + " 款立创基础库阻容/二极管基准，按扩展库 ¥20/种 估算可省换料费，支持点击定位与 CSV 导出。";
+  }
 
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
   const panels = Array.from(document.querySelectorAll(".panel"));
@@ -94,7 +101,7 @@
   const urlTab = new URLSearchParams(window.location.search).get("tab");
   const tabAlias = { bom: "preflight", dfm: "preflight" };
   const resolvedTab = tabAlias[urlTab] || urlTab;
-  if (resolvedTab && ["impedance", "preflight", "craft", "schaudit", "report"].includes(resolvedTab)) {
+  if (resolvedTab && ["cockpit", "impedance", "preflight", "craft", "schaudit", "report", "studio"].includes(resolvedTab)) {
     switchTab(resolvedTab);
   }
 
@@ -217,7 +224,7 @@
   }
 
   // =========================================================================
-  // TAB 1: 17 Stackups + IPC-2152 + One-Click Rule Injection
+  // TAB 1: Interactive Cross-Section + Stackups + IPC-2152 + Rule Injection
   // =========================================================================
   const stackupSelect = el("stackupSelect");
   (CATALOG.stackups || []).forEach((st) => {
@@ -231,6 +238,125 @@
     const code = stackupSelect.value;
     return (CATALOG.stackups || []).find((x) => x.stackup === code) || (CATALOG.stackups || [])[0] || {};
   }
+
+  let simMode = "cpwg";
+
+  function snapSimulatorToOptimal() {
+    const st = currentStackup();
+    if (!st.stackup) return;
+    const wSl = el("simWidthSlider");
+    const gSl = el("simGapSlider");
+    if (!wSl || !gSl) return;
+    let optW = 13.0;
+    let optG = 12.0;
+    if (simMode === "cpwg") {
+      optW = Number((st.rf_50ohm_cpwg_12mil_gap && st.rf_50ohm_cpwg_12mil_gap.solved_width_mil) || 13.1);
+      optG = 12.0;
+    } else if (simMode === "microstrip") {
+      optW = Number((st.rf_50ohm_microstrip && st.rf_50ohm_microstrip.solved_width_mil) || 14.7);
+      optG = 12.0;
+    } else if (simMode === "diff90") {
+      optW = Number((st.usb_90ohm_diff_7mil_space && st.usb_90ohm_diff_7mil_space.solved_width_mil) || 11.9);
+      optG = 7.0;
+    } else if (simMode === "diff100") {
+      optW = Number((st.eth_can_100ohm_diff_8mil_space && st.eth_can_100ohm_diff_8mil_space.solved_width_mil) || 9.8);
+      optG = 8.0;
+    }
+    wSl.max = String(Math.max(40, Math.ceil(optW * 1.8)));
+    wSl.value = String(Math.max(3.5, optW));
+    gSl.value = String(Math.max(4.0, Math.min(25, optG)));
+    renderInteractiveSimulator();
+  }
+
+  function renderInteractiveSimulator() {
+    const wrap = el("stackupSvgWrap");
+    const wSl = el("simWidthSlider");
+    const gSl = el("simGapSlider");
+    const lSl = el("simLoadSlider");
+    if (!wrap || !wSl || !gSl || !lSl) return;
+    const st = currentStackup();
+    if (!st.stackup) return;
+    const ref = st.rf_50ohm_cpwg_12mil_gap || {};
+    const hMil = Number(ref.prepreg_h_mil) || 8.28;
+    const er = Number(ref.er) || 4.4;
+    const cuOz = String(st.stackup || "").includes("2OZ") ? 2.0 : 1.0;
+
+    const wMil = Number(wSl.value) || 13.0;
+    const gapMil = Number(gSl.value) || 12.0;
+    const loadA = Number(lSl.value) || 1.5;
+
+    const gapRow = el("simGapRow");
+    const gapLabel = el("simGapLabel");
+    if (gapRow) gapRow.style.opacity = simMode === "microstrip" ? "0.42" : "1";
+    gSl.disabled = simMode === "microstrip";
+    if (gapLabel) {
+      gapLabel.textContent = (simMode === "diff90" || simMode === "diff100") ? "差分边沿距 S" : "共面铺铜缝 G";
+    }
+
+    let targetZ = 50;
+    let computedZ = 50;
+    if (simMode === "microstrip") {
+      targetZ = 50;
+      computedZ = Core.calcMicrostripZ0(wMil, hMil, er, cuOz).z0;
+    } else if (simMode === "diff90") {
+      targetZ = 90;
+      computedZ = Core.calcDiffMicrostripZdiff(wMil, gapMil, hMil, er, cuOz).zDiff;
+    } else if (simMode === "diff100") {
+      targetZ = 100;
+      computedZ = Core.calcDiffMicrostripZdiff(wMil, gapMil, hMil, er, cuOz).zDiff;
+    } else {
+      targetZ = 50;
+      computedZ = Core.calcCpwgZ0(wMil, gapMil, hMil, er, cuOz).z0;
+    }
+
+    el("simWidthVal").textContent = wMil.toFixed(1) + " mil";
+    el("simGapVal").textContent = simMode === "microstrip" ? "无" : (gapMil.toFixed(1) + " mil");
+    el("simLoadVal").textContent = loadA.toFixed(1) + " A";
+
+    wrap.innerHTML = Core.renderStackupCrossSectionSvg(st, {
+      mode: simMode,
+      widthMil: wMil,
+      gapMil,
+      loadA,
+      cuOz,
+      computedZ,
+      targetZ,
+    });
+
+    const ipc = Core.calcIpc2152Metrics({
+      widthMil: wMil,
+      lengthMil: 1000,
+      cuOz,
+      isInner: false,
+      deltaTC: 20,
+      loadA,
+    });
+    const dtBadge = el("simDtBadge");
+    const fill = el("simThermalFill");
+    if (dtBadge) {
+      dtBadge.textContent = ipc.estDeltaTC.toFixed(1) + " °C";
+      dtBadge.style.color = ipc.estDeltaTC <= 20 ? "#15803D" : (ipc.estDeltaTC <= 40 ? "#B45309" : "#DC2626");
+    }
+    if (fill) {
+      const pct = Math.max(4, Math.min(100, (ipc.estDeltaTC / 60) * 100));
+      fill.style.width = pct.toFixed(1) + "%";
+      fill.style.backgroundColor = ipc.estDeltaTC <= 20 ? "#15803D" : (ipc.estDeltaTC <= 40 ? "#B45309" : "#DC2626");
+    }
+    if (el("simDropVal")) el("simDropVal").textContent = "压降 ΔV: " + ipc.vDropMv.toFixed(1) + " mV";
+    if (el("simImaxVal")) el("simImaxVal").textContent = "20°C载流: " + ipc.iMaxA.toFixed(2) + " A";
+  }
+
+  document.querySelectorAll("#simModeGroup .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#simModeGroup .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      simMode = btn.dataset.simMode || "cpwg";
+      snapSimulatorToOptimal();
+    });
+  });
+  if (el("btnSimReset")) el("btnSimReset").addEventListener("click", snapSimulatorToOptimal);
+  ["simWidthSlider", "simGapSlider", "simLoadSlider"].forEach((id) => {
+    if (el(id)) el(id).addEventListener("input", renderInteractiveSimulator);
+  });
 
   function renderStackup() {
     const st = currentStackup();
@@ -307,12 +433,16 @@
     ]);
   }
 
-  stackupSelect.addEventListener("change", renderStackup);
+  stackupSelect.addEventListener("change", () => {
+    renderStackup();
+    snapSimulatorToOptimal();
+  });
   ["ipcWidth", "ipcLen", "ipcCu", "ipcLayer", "ipcDt", "ipcLoad"].forEach((id) => {
     el(id).addEventListener("input", renderIpc);
     el(id).addEventListener("change", renderIpc);
   });
   renderStackup();
+  snapSimulatorToOptimal();
   renderIpc();
 
   // Rule Injection
@@ -1856,7 +1986,7 @@
   // AI Context Extractor
   let latestAiContext = "";
   el("btnGenAiContext").addEventListener("click", async () => {
-    const lines = ["# EasyEDA Pro Board Snapshot (AgentEDA-Flow Companion v3.9.0)"];
+    const lines = ["# EasyEDA Pro Board Snapshot (AgentEDA-Flow Companion v4.0.0)"];
     if (!EDA) {
       lines.push("- Mode: Offline Browser Preview (no active EasyEDA host)");
     } else {
@@ -1900,8 +2030,584 @@
   el("btnCopyAiContext").addEventListener("click", () => copyText(latestAiContext, "已复制 AI 诊断上下文"));
   el("btnCopyCmd").addEventListener("click", () => copyText(el("cliSnippet").textContent || "", "已复制 AgentEDA-Flow 快速接入命令"));
 
-  // Tab 6: Optional Local Studio AI Copilot Bridge (explicit opt-in, loopback-only)
+  // =========================================================================
+  // TAB 0: Whole-Board X-Ray Health Cockpit + Batch Fix + HTML Report Export
+  // =========================================================================
+  let lastCockpitState = null;
+  let cockpitFilter = "all";
+
+  if (el("cockpitRadarWrap")) {
+    el("cockpitRadarWrap").innerHTML = Core.renderHealthRadarSvg(null);
+  }
+
+  function renderCockpitState(state) {
+    lastCockpitState = state;
+    if (!state) {
+      el("cockpitScoreVal").textContent = "--";
+      el("cockpitGradePill").textContent = "待体检";
+      el("cockpitGradePill").className = "grade-pill";
+      el("cockpitRadarWrap").innerHTML = Core.renderHealthRadarSvg(null);
+      return;
+    }
+    const h = state.health;
+    el("cockpitScoreVal").textContent = String(h.score);
+    const gp = el("cockpitGradePill");
+    gp.textContent = "评级 " + h.grade;
+    gp.className = "grade-pill " + (h.score >= 85 ? "pass" : (h.score >= 65 ? "warn" : "err"));
+    el("cockpitRadarWrap").innerHTML = Core.renderHealthRadarSvg(h);
+
+    const errCnt = state.findings.filter((f) => f.sev === "ERROR").length;
+    const warnCnt = state.findings.filter((f) => f.sev === "WARN").length;
+    const s = state.boardSummary || {};
+    renderKpis("cockpitKpis", [
+      {
+        lbl: "板框尺寸 & 免费券",
+        val: s.outline || "未检出",
+        sub: s.freeSizeOk === true ? "符合 100×100mm" : (s.freeSizeOk === false ? "超出免费券" : "来自报告/待扫"),
+        cls: s.freeSizeOk === true ? "pass" : (s.freeSizeOk === false ? "warn" : ""),
+      },
+      {
+        lbl: "铜层 / 器件 / 过孔",
+        val: (s.layers ? s.layers + "L" : "-") + " / " + (s.components != null ? s.components : "-"),
+        sub: (s.vias != null ? s.vias : "-") + " 颗过孔",
+      },
+      {
+        lbl: "预计可省打样费用",
+        val: "¥" + h.savings.totalRmb,
+        sub: "BOM ¥" + h.savings.bomRmb + " · 微孔 ¥" + h.savings.microviaRmb,
+        cls: h.savings.totalRmb > 0 ? "warn" : "pass",
+      },
+      {
+        lbl: "待修问题汇总",
+        val: errCnt + "E / " + warnCnt + "W",
+        sub: "共 " + state.findings.length + " 条记录",
+        cls: errCnt ? "err" : (warnCnt ? "warn" : "pass"),
+      },
+    ]);
+
+    const fx = state.fixables || { paidViaPids: [], silkPatches: [], keepoutTargets: [], pinSilkLabels: [] };
+    if (el("cntFixPaidVias")) el("cntFixPaidVias").textContent = String(fx.paidViaPids.length);
+    if (el("cntFixSilk")) el("cntFixSilk").textContent = String(fx.silkPatches.length);
+    if (el("cntFixKeepout")) el("cntFixKeepout").textContent = String(fx.keepoutTargets.length);
+    if (el("cntFixPinSilk")) el("cntFixPinSilk").textContent = String(fx.pinSilkLabels.length);
+    const totalFixable = fx.paidViaPids.length + fx.silkPatches.length + fx.keepoutTargets.length + fx.pinSilkLabels.length;
+    el("btnCockpitBatchFix").disabled = !EDA || totalFixable === 0;
+    el("btnCockpitExportHtml").disabled = false;
+    el("btnCockpitMarkCanvas").disabled = !EDA || state.findings.length === 0;
+
+    renderCockpitTable();
+  }
+
+  function renderCockpitTable() {
+    const tbody = el("cockpitTableBody");
+    if (!tbody || !lastCockpitState) return;
+    const all = lastCockpitState.findings || [];
+    const filtered = cockpitFilter === "all" ? all : all.filter((f) => f.sev === cockpitFilter);
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="6"><span class="sev-tag sev-pass">PASS</span> 当前筛选下无问题条目。</td></tr>';
+      return;
+    }
+    tbody.innerHTML = filtered.slice(0, 160).map((f, idx) =>
+      "<tr>" +
+      '<td><span class="sev-tag ' + (f.sev === "ERROR" ? "sev-error" : "sev-warn") + '">' + escapeHtml(f.sev) + "</span></td>" +
+      '<td class="mono">' + escapeHtml(f.dim || "-") + "</td>" +
+      '<td class="mono">' + escapeHtml(f.rule || "-") + "</td>" +
+      '<td class="mono"><strong>' + escapeHtml(f.target || "-") + "</strong></td>" +
+      "<td>" + escapeHtml(f.msg || "-") + "</td>" +
+      '<td>' + ((f.pid || (f.refs && f.refs.length))
+        ? '<button class="btn btn-sm ck-loc-btn" data-idx="' + idx + '" type="button">定位</button>'
+        : '<span class="caption">-</span>') + "</td>" +
+      "</tr>"
+    ).join("");
+    tbody.querySelectorAll(".ck-loc-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = filtered[Number(btn.dataset.idx)];
+        if (item.pid) locatePrimitiveById(item.pid, item.domain || "pcb");
+        else if (item.refs && item.refs.length) locateDesignatorsOnCanvas(item.refs);
+      });
+    });
+  }
+
+  document.querySelectorAll("[data-ck-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      cockpitFilter = btn.dataset.ckFilter || "all";
+      document.querySelectorAll("[data-ck-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderCockpitTable();
+    });
+  });
+
+  async function runCockpitScan() {
+    if (!EDA) {
+      el("cockpitStatus").className = "notice warn";
+      el("cockpitStatus").textContent = "当前为独立浏览器预览模式，无法读取实时画布；可点击「导入 JSON 生成报告」离线体验完整体检驾驶舱。";
+      return;
+    }
+    el("cockpitStatus").className = "notice";
+    el("cockpitStatus").textContent = "正在并行执行 6 维整板 X-Ray 扫描（DFM / 过孔墙 / BOM / 丝印 / 禁布区 / 排针 / 网表）...";
+
+    let docName = "ActiveBoard";
+    try {
+      if (EDA.dmt_SelectControl && typeof EDA.dmt_SelectControl.getCurrentDocumentInfo === "function") {
+        const d = await EDA.dmt_SelectControl.getCurrentDocumentInfo();
+        if (d) docName = d.name || d.uuid || docName;
+      }
+    } catch (_e) {}
+
+    const { bbox, comps } = await readPcbOutlineAndComps();
+    let layerCount = 0;
+    try {
+      if (EDA.pcb_Layer && typeof EDA.pcb_Layer.getTheNumberOfCopperLayers === "function") {
+        layerCount = Number(await EDA.pcb_Layer.getTheNumberOfCopperLayers()) || 0;
+      }
+    } catch (_e) {}
+
+    const allPads = await collectAllBoardPads();
+    const smdPads = allPads.filter((p) => p.holeD <= 0 && (p.layer === 1 || p.layer === 2));
+
+    const findings = [];
+    const paidViaPids = [];
+    const silkPatchMap = new Map();
+    const keepoutTargets = [];
+    let pinSilkLabels = [];
+    let viaCount = 0;
+    let viaSlotWarnings = 0;
+    let skewWarnings = 0;
+    let silkUpsideDown = 0;
+    let silkBadMirror = 0;
+    let silkTinyCount = 0;
+    let bomSavableKinds = 0;
+    let schTypoCount = 0;
+    let schSinglePinCount = 0;
+    let schHwWarnings = 0;
+    let missingLcscCount = 0;
+
+    const freeSizeOk = bbox ? (bbox.widthMm <= 100.05 && bbox.heightMm <= 100.05) : null;
+    if (bbox && !freeSizeOk) {
+      findings.push({
+        sev: "WARN", dim: "成本", rule: "JLC_FREE_100X100", target: "BoardOutline",
+        msg: "板框 " + bbox.widthMm.toFixed(1) + "×" + bbox.heightMm.toFixed(1) + " mm 超过 100×100mm 免费打样门槛。",
+      });
+    }
+
+    // 1. Vias & drill-wall & small-SMD via-in-pad
+    try {
+      if (EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.getAll === "function") {
+        const vias = (await EDA.pcb_PrimitiveVia.getAll()) || [];
+        viaCount = vias.length;
+        const recs = [];
+        for (const v of vias) {
+          const pid = safeGet(v, "getState_PrimitiveId", "primitiveId", "");
+          const h = Number(safeGet(v, "getState_HoleDiameter", "holeDiameter", 0));
+          const d = Number(safeGet(v, "getState_Diameter", "diameter", 0));
+          const net = String(safeGet(v, "getState_Net", "net", "-") || "-");
+          const vx = Number(safeGet(v, "getState_X", "x", NaN));
+          const vy = Number(safeGet(v, "getState_Y", "y", NaN));
+          if (Number.isFinite(vx) && Number.isFinite(vy)) recs.push({ pid, x: vx, y: vy, diameter: d || 24, holeDiameter: h || 12, net });
+          if (h > 0 && (h < 11.7 || d < 19.5)) {
+            paidViaPids.push(pid);
+            findings.push({
+              sev: "WARN", dim: "成本", rule: "JLC_PAID_MICROVIA", target: "Via(" + net + ")", pid,
+              msg: "孔径 " + h.toFixed(1) + "/" + d.toFixed(1) + " mil 低于免费门槛，可一键升级为 24.2/12.1 mil。",
+            });
+          }
+        }
+        const vip = Core.auditSmallSmdViaInPad(smdPads, recs, { minDamMil: 0.0 });
+        for (const hit of vip.slice(0, 15)) {
+          findings.push({
+            sev: hit.drillInsidePad ? "ERROR" : "WARN", dim: "DFM", rule: "JLC_SMALL_SMD_VIA_IN_PAD",
+            target: hit.padRef, pid: hit.pid,
+            msg: (hit.drillInsidePad ? "钻孔落入小焊盘铜面" : "焊环压进小焊盘边缘") + "（环距 " + hit.ringGapMil + " mil）。",
+          });
+        }
+        const vw = Core.auditViaWallAndAntiPadSlots(recs);
+        viaSlotWarnings = vw.slotWarnings.length;
+        for (const dw of vw.drillWallErrors.slice(0, 10)) {
+          findings.push({
+            sev: "ERROR", dim: "DFM", rule: "JLC_VIA_DRILL_WALL", target: dw.nets.join("/"), pid: dw.pid,
+            msg: "不同网过孔孔壁距 " + dw.wallMil + " mil (< 0.254mm 红线)。",
+          });
+        }
+        for (const sl of vw.slotWarnings.slice(0, 8)) {
+          findings.push({
+            sev: "WARN", dim: "SI", rule: "VIA_WALL_ANTIPAD_SLOT", target: sl.viaCount + "孔/" + sl.spanMm + "mm", pid: sl.pid,
+            msg: "密集过孔形成 " + sl.spanMm + " mm 反焊盘连槽，建议交错排布。",
+          });
+        }
+      }
+    } catch (_e) {}
+
+    // 2. Min track width
+    try {
+      if (EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+        const lines = (await EDA.pcb_PrimitiveLine.getAll()) || [];
+        for (const ln of lines) {
+          const w = Number(safeGet(ln, "getState_LineWidth", "lineWidth", 0));
+          if (w > 0 && w < 3.9) {
+            findings.push({
+              sev: "ERROR", dim: "DFM", rule: "JLC_MIN_TRACE_WIDTH",
+              target: String(safeGet(ln, "getState_Net", "net", "Track") || "Track"),
+              pid: safeGet(ln, "getState_PrimitiveId", "primitiveId", ""),
+              msg: "线宽 " + w.toFixed(2) + " mil 低于 4 mil 常规下限。",
+            });
+          }
+        }
+      }
+    } catch (_e) {}
+
+    // 3. Diff-pair skew quick check
+    try {
+      if (EDA.pcb_Drc && EDA.pcb_Net && typeof EDA.pcb_Net.getNetLength === "function") {
+        const diffs = (await EDA.pcb_Drc.getAllDifferentialPairs()) || [];
+        if (Array.isArray(diffs)) {
+          for (const dp of diffs) {
+            const pNet = dp.positiveNet || dp.positive || "";
+            const nNet = dp.negativeNet || dp.negative || "";
+            if (!pNet || !nNet) continue;
+            const dl = Math.abs((Number(await EDA.pcb_Net.getNetLength(pNet)) || 0) - (Number(await EDA.pcb_Net.getNetLength(nNet)) || 0));
+            if (dl > 20) {
+              skewWarnings += 1;
+              findings.push({
+                sev: "WARN", dim: "SI", rule: "DIFF_SKEW", target: dp.name || pNet,
+                msg: "差分对线长偏差 " + dl.toFixed(1) + " mil (> 20 mil)。",
+              });
+            }
+          }
+        }
+      }
+    } catch (_e) {}
+
+    // 4. Silkscreen + Header semantic labels + Existing L1 no-pours
+    let existingRegionNames = new Set();
+    try {
+      if (EDA.pcb_PrimitiveRegion && typeof EDA.pcb_PrimitiveRegion.getAll === "function") {
+        const regs = (await EDA.pcb_PrimitiveRegion.getAll()) || [];
+        for (const r of regs) {
+          existingRegionNames.add(String(safeGet(r, "getState_Name", "name", "") || "").toUpperCase());
+        }
+      }
+    } catch (_e) {}
+    for (const c of comps) {
+      const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim();
+      const name = String(safeGet(c, "getState_Name", "name", "") || "").trim();
+      const pid = safeGet(c, "getState_PrimitiveId", "primitiveId", "");
+      const isXtal = /^(?:X|Y)\d+$/i.test(des) || /XTAL|CRYSTAL|MHZ|KHZ/i.test(name);
+      const isInd = /^L\d+$/i.test(des) && !/LED/i.test(des);
+      if ((isXtal || isInd) && !existingRegionNames.has(("AEF_L1_NOPOUR_" + des).toUpperCase())) {
+        const cx = Number(safeGet(c, "getState_X", "x", 0));
+        const cy = Number(safeGet(c, "getState_Y", "y", 0));
+        keepoutTargets.push({ des, pid, minX: cx - 70, minY: cy - 70, maxX: cx + 70, maxY: cy + 70 });
+        findings.push({
+          sev: "WARN", dim: "SI", rule: "MISSING_L1_NOPOUR", target: des, pid,
+          msg: (isXtal ? "晶振" : "功率电感") + "缺少 L1 no-pours 禁铺铜框（保 L2_GND 实心）。",
+        });
+      }
+    }
+
+    const silkItems = [];
+    const existingStrings = [];
+    try {
+      if (EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.getAll === "function") {
+        const strs = (await EDA.pcb_PrimitiveString.getAll()) || [];
+        for (const s of strs) {
+          const layer = Number(safeGet(s, "getState_Layer", "layer", 0));
+          if (layer !== 3 && layer !== 4) continue;
+          const txt = String(safeGet(s, "getState_Text", "text", "") || "");
+          const x = Number(safeGet(s, "getState_X", "x", NaN));
+          const y = Number(safeGet(s, "getState_Y", "y", NaN));
+          const fs = Number(safeGet(s, "getState_FontSize", "fontSize", 0));
+          existingStrings.push({ layer, text: txt, x, y, cx: x, cy: y - fs * 0.5 });
+          silkItems.push({
+            source: "string", layer, pid: safeGet(s, "getState_PrimitiveId", "primitiveId", ""),
+            text: txt, x, y, mirror: Boolean(safeGet(s, "getState_Mirror", "mirror", false)),
+            rotation: Number(safeGet(s, "getState_Rotation", "rotation", 0)),
+            fontSize: fs, lineWidth: Number(safeGet(s, "getState_LineWidth", "lineWidth", 0)),
+          });
+        }
+      }
+      if (EDA.pcb_PrimitiveAttribute && typeof EDA.pcb_PrimitiveAttribute.getAll === "function") {
+        const attrs = (await EDA.pcb_PrimitiveAttribute.getAll()) || [];
+        for (const a of attrs) {
+          const layer = Number(safeGet(a, "getState_Layer", "layer", 0));
+          if (layer !== 3 && layer !== 4) continue;
+          if (safeGet(a, "getState_ValueVisible", "valueVisible", false) !== true) continue;
+          silkItems.push({
+            source: "attr", layer, pid: safeGet(a, "getState_PrimitiveId", "primitiveId", ""),
+            text: String(safeGet(a, "getState_Value", "value", "") || safeGet(a, "getState_Key", "key", "") || ""),
+            x: Number(safeGet(a, "getState_X", "x", NaN)), y: Number(safeGet(a, "getState_Y", "y", NaN)),
+            mirror: Boolean(safeGet(a, "getState_Mirror", "mirror", false)),
+            rotation: Number(safeGet(a, "getState_Rotation", "rotation", 0)),
+            fontSize: Number(safeGet(a, "getState_FontSize", "fontSize", 0)),
+            lineWidth: Number(safeGet(a, "getState_LineWidth", "lineWidth", 0)),
+          });
+        }
+      }
+    } catch (_e) {}
+    const silkIssues = Core.auditSilkscreenItems(silkItems, { minFontMil: 22, minStrokeMil: 3.8 });
+    for (const si of silkIssues) {
+      if (si.kind === "UPSIDE_DOWN") silkUpsideDown += 1;
+      else if (si.kind === "BOT_WRONG_MIRROR") silkBadMirror += 1;
+      else silkTinyCount += 1;
+      if (si.kind === "UPSIDE_DOWN" || si.kind === "BOT_WRONG_MIRROR") {
+        const prev = silkPatchMap.get(si.pid) || { pid: si.pid, source: si.source, patch: {} };
+        Object.assign(prev.patch, si.fixPatch || { rotation: si.suggestedRot });
+        silkPatchMap.set(si.pid, prev);
+      }
+    }
+    if (silkUpsideDown || silkBadMirror) {
+      findings.push({
+        sev: "WARN", dim: "丝印", rule: "SILK_ORIENTATION", target: (silkUpsideDown + silkBadMirror) + " 处",
+        msg: "发现 " + silkUpsideDown + " 处倒置丝印与 " + silkBadMirror + " 处 L4 错误镜像，支持一键扶正。",
+      });
+    }
+
+    // Header semantic pin labels
+    const padsByRef = new Map();
+    for (const p of allPads) {
+      const m = String(p.ref || "").match(/^([A-Z]+\d+)\.(.+)$/i);
+      if (!m) continue;
+      const hd = m[1].toUpperCase();
+      if (!padsByRef.has(hd)) padsByRef.set(hd, []);
+      padsByRef.get(hd).push({ number: m[2], net: p.net, x: p.x, y: p.y });
+    }
+    const headers = [];
+    for (const c of comps) {
+      const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim().toUpperCase();
+      if (/^(?:J|P|CN|H|JP|TB)\d+$/i.test(des) && padsByRef.has(des)) {
+        headers.push({ designator: des, pins: padsByRef.get(des) });
+      }
+    }
+    pinSilkLabels = Core.planHeaderPinSemanticSilk(headers, existingStrings, { layer: 3 }).labels;
+
+    // 5. BOM basic-part savings
+    const uniqExt = new Set();
+    for (const c of comps) {
+      const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim();
+      if (!des || /^(?:FRAME|GND|PWR|TITLE)/i.test(des)) continue;
+      const val = String(safeGet(c, "getState_Name", "value", "") || safeGet(c, "getState_ManufacturerId", "name", "") || "").trim();
+      const attrs = safeGet(c, "getState_OtherProperty", "otherProperty", {}) || {};
+      const lcsc = String(attrs["Supplier Part"] || attrs.lcsc || safeGet(c, "getState_SupplierId", "supplierId", "") || "").trim().toUpperCase();
+      const fp = String(attrs["Supplier Footprint"] || attrs.Footprint || safeGet(c, "getState_FootprintName", "footprintName", "") || "").trim();
+      if (!lcsc || !/^C\d{4,}$/.test(lcsc)) missingLcscCount += 1;
+      if (lcsc && basicByLcsc.has(lcsc)) continue;
+      const rec = basicByValPkg.get(normVal(val) + "|" + normPkg(fp));
+      if (rec && rec.lcsc !== lcsc) uniqExt.add(lcsc || (normVal(val) + "|" + normPkg(fp)));
+    }
+    bomSavableKinds = uniqExt.size;
+    if (bomSavableKinds) {
+      findings.push({
+        sev: "WARN", dim: "成本", rule: "BOM_EXTENDED_SAVABLE", target: bomSavableKinds + " 种料",
+        msg: "发现 " + bomSavableKinds + " 种扩展库阻容可替换为立创基础库，预计省换料费 ¥" + (bomSavableKinds * 20) + "。",
+      });
+    }
+
+    // 6. Optional schematic/netlist typo check
+    try {
+      let rawNl = null;
+      if (EDA.sch_Netlist && typeof EDA.sch_Netlist.getNetlist === "function") rawNl = await EDA.sch_Netlist.getNetlist().catch(() => null);
+      if (!rawNl && EDA.pcb_Net && typeof EDA.pcb_Net.getNetlist === "function") rawNl = await EDA.pcb_Net.getNetlist().catch(() => null);
+      if (rawNl) {
+        const rich = Core.parseEasyEdaNetlistJson(rawNl, new Map());
+        const sr = Core.analyzeSchematicData(rich);
+        schTypoCount = sr.suspectedTypos.length;
+        schSinglePinCount = sr.singlePinNets.length;
+        schHwWarnings = sr.hardwareWarnings.length;
+        for (const tp of sr.suspectedTypos.slice(0, 10)) {
+          findings.push({
+            sev: "ERROR", dim: "网表", rule: "SUSPECTED_NET_TYPO", target: tp.hangingRef, refs: [tp.hangingRef.split(".")[0]],
+            msg: "悬空网「" + tp.hangingNet + "」疑似与「" + tp.candidateNet + "」拼写不一致。",
+          });
+        }
+      }
+    } catch (_e) {}
+
+    const dfmErrors = findings.filter((f) => f.dim === "DFM" && f.sev === "ERROR").length;
+    const dfmWarnings = findings.filter((f) => f.dim === "DFM" && f.sev === "WARN").length;
+    const health = Core.computeBoardHealthScore({
+      dfmErrors, dfmWarnings, paidViaCount: paidViaPids.length, bomSavableKinds,
+      over100mm: freeSizeOk === false, skewWarnings, viaSlotWarnings,
+      keepoutMissing: keepoutTargets.length, silkUpsideDown, silkBadMirror,
+      silkTinyCount, headerPinsMissing: pinSilkLabels.length, schTypoCount,
+      schSinglePinCount, schHwWarnings, missingLcscCount,
+    });
+
+    el("cockpitStatus").className = dfmErrors || schTypoCount ? "notice err" : (findings.length ? "notice warn" : "notice ok");
+    el("cockpitStatus").textContent = "整板体检完成（" + docName + "）：综合得分 " + health.score + "/100（" + health.grade + "），预计可省 ¥" + health.savings.totalRmb + "。";
+
+    renderCockpitState({
+      docName,
+      generatedAt: new Date().toLocaleString("zh-CN"),
+      boardSummary: {
+        outline: bbox ? (bbox.widthMm.toFixed(1) + "×" + bbox.heightMm.toFixed(1) + "mm") : null,
+        freeSizeOk, layers: layerCount || null, components: comps.length, vias: viaCount,
+      },
+      health,
+      findings,
+      fixables: {
+        paidViaPids,
+        silkPatches: Array.from(silkPatchMap.values()),
+        keepoutTargets,
+        pinSilkLabels,
+      },
+    });
+  }
+
+  function loadCockpitFromReport(rawText, fileName) {
+    try {
+      const parsed = JSON.parse(rawText);
+      const rawRows = extractFindingsFromReport(parsed);
+      const findings = rawRows.map((r) => {
+        const g = String(r.gate || "").toUpperCase();
+        let dim = "DFM";
+        if (/SILK|TERM|LEGEND/.test(g)) dim = "丝印";
+        else if (/BOM|COST|MICROVIA|100X100|LCSC/.test(g)) dim = "成本";
+        else if (/SKEW|RF|CPWG|IMP|SLOT|PLANE|KEEPOUT|DECAP|CORNER|SI/.test(g)) dim = "SI";
+        else if (/TYPO|NET|SCH|PIN|CC|I2C/.test(g)) dim = "网表";
+        return {
+          sev: r.sev, dim, rule: r.gate, target: (r.refs && r.refs.slice(0, 3).join(",")) || "-",
+          refs: r.refs || [], msg: r.msg,
+        };
+      });
+      const dfmErrors = findings.filter((f) => f.dim === "DFM" && f.sev === "ERROR").length;
+      const dfmWarnings = findings.filter((f) => f.dim === "DFM" && f.sev === "WARN").length;
+      const paidViaCount = findings.filter((f) => /MICROVIA|PAID_VIA/i.test(f.rule)).length;
+      const skewWarnings = findings.filter((f) => /SKEW|CORNER|DECAP/i.test(f.rule)).length;
+      const viaSlotWarnings = findings.filter((f) => /SLOT/i.test(f.rule)).length;
+      const silkUpsideDown = findings.filter((f) => /SILK/i.test(f.rule)).length;
+      const schTypoCount = findings.filter((f) => /TYPO/i.test(f.rule)).length;
+      const schSinglePinCount = findings.filter((f) => /SINGLE_PIN/i.test(f.rule)).length;
+      const bomSavableKinds = (parsed.bom_savings && Number(parsed.bom_savings.savable_kinds)) ||
+        findings.filter((f) => /BOM_EXTENDED/i.test(f.rule)).length;
+      const summaryObj = parsed.summary || {};
+      const layers = Number(parsed.copper_layers || summaryObj.layers || (parsed.pcb_audit && parsed.pcb_audit.summary && parsed.pcb_audit.summary.layers) || 0) || null;
+      const components = parsed.component_count != null ? Number(parsed.component_count) : (summaryObj.component_count != null ? Number(summaryObj.component_count) : null);
+      const vias = parsed.via_count != null ? Number(parsed.via_count) : (summaryObj.via_count != null ? Number(summaryObj.via_count) : null);
+
+      const health = Core.computeBoardHealthScore({
+        dfmErrors, dfmWarnings, paidViaCount, bomSavableKinds,
+        over100mm: Boolean(parsed.over_100mm), skewWarnings, viaSlotWarnings,
+        silkUpsideDown, schTypoCount, schSinglePinCount,
+      });
+
+      el("cockpitStatus").className = health.score >= 85 ? "notice ok" : (health.score >= 65 ? "notice warn" : "notice err");
+      el("cockpitStatus").textContent = "已从「" + fileName + "」导入体检数据：综合得分 " + health.score + "/100（" + health.grade + "），共 " + findings.length + " 条记录。";
+      renderCockpitState({
+        docName: parsed.title || parsed.board_name || fileName.replace(/\.json$/i, ""),
+        generatedAt: new Date().toLocaleString("zh-CN"),
+        boardSummary: {
+          outline: parsed.outline_mm ? (parsed.outline_mm.width + "×" + parsed.outline_mm.height + "mm") : (parsed.outline || "-"),
+          freeSizeOk: parsed.over_100mm === undefined ? null : !parsed.over_100mm,
+          layers, components, vias,
+        },
+        health,
+        findings,
+        fixables: { paidViaPids: [], silkPatches: [], keepoutTargets: [], pinSilkLabels: [] },
+      });
+    } catch (err) {
+      el("cockpitStatus").className = "notice err";
+      el("cockpitStatus").textContent = "JSON 解析失败：" + (err && err.message ? err.message : String(err));
+    }
+  }
+
+  // Expose helper for automated headless Edge verification without altering offline behavior
+  window.AgentEdaCockpit = { loadFromReport: loadCockpitFromReport };
+
+  if (el("btnCockpitScan")) el("btnCockpitScan").addEventListener("click", runCockpitScan);
+  if (el("btnCockpitImportJson") && el("cockpitJsonFile")) {
+    el("btnCockpitImportJson").addEventListener("click", () => el("cockpitJsonFile").click());
+    el("cockpitJsonFile").addEventListener("change", () => {
+      const f = el("cockpitJsonFile").files && el("cockpitJsonFile").files[0];
+      if (!f) return;
+      const rd = new FileReader();
+      rd.onload = () => loadCockpitFromReport(String(rd.result || ""), f.name);
+      rd.readAsText(f, "utf-8");
+    });
+  }
+  if (el("btnCockpitMarkCanvas")) {
+    el("btnCockpitMarkCanvas").addEventListener("click", async () => {
+      if (!lastCockpitState || !EDA) return;
+      const refs = [];
+      for (const f of lastCockpitState.findings) {
+        if (f.refs) refs.push(...f.refs);
+        else if (f.target && /^[A-Z]+\d+/i.test(f.target)) refs.push(f.target.split(".")[0]);
+      }
+      const uniq = Array.from(new Set(refs)).slice(0, 30);
+      if (uniq.length) await locateDesignatorsOnCanvas(uniq);
+      else toast("当前问题无可供画布标红的器件位号");
+    });
+  }
+  if (el("btnCockpitClearMarks")) {
+    el("btnCockpitClearMarks").addEventListener("click", async () => {
+      if (EDA && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.removeIndicatorMarkers === "function") {
+        await Promise.resolve(EDA.dmt_EditorControl.removeIndicatorMarkers()).catch(() => undefined);
+        toast("已清除画布标红标记");
+      }
+    });
+  }
+  if (el("btnCockpitExportHtml")) {
+    el("btnCockpitExportHtml").addEventListener("click", async () => {
+      if (!lastCockpitState) return;
+      const html = Core.generateHealthReportHtml(lastCockpitState);
+      const safeName = String(lastCockpitState.docName || "board").replace(/[^a-zA-Z0-9_-]+/g, "_");
+      await saveTextFile(html, safeName + "_health_report.html", "text/html;charset=utf-8");
+    });
+  }
+  if (el("btnCockpitBatchFix")) {
+    el("btnCockpitBatchFix").addEventListener("click", async () => {
+      if (!EDA || !lastCockpitState || !lastCockpitState.fixables) return;
+      const fx = lastCockpitState.fixables;
+      const log = [];
+      if (el("chkFixPaidVias").checked && fx.paidViaPids.length && EDA.pcb_PrimitiveVia) {
+        let n = 0;
+        for (const pid of fx.paidViaPids) {
+          try { if ((await EDA.pcb_PrimitiveVia.modify(pid, { holeDiameter: 12.1, diameter: 24.2 })) !== false) n += 1; } catch (_e) {}
+        }
+        log.push("收费孔→免费孔 " + n + "/" + fx.paidViaPids.length);
+      }
+      if (el("chkFixSilk").checked && fx.silkPatches.length) {
+        let n = 0;
+        for (const rec of fx.silkPatches) {
+          try {
+            if (rec.source === "attr" && EDA.pcb_PrimitiveAttribute) {
+              if ((await EDA.pcb_PrimitiveAttribute.modify(rec.pid, rec.patch)) !== false) n += 1;
+            } else if (EDA.pcb_PrimitiveString) {
+              if ((await EDA.pcb_PrimitiveString.modify(rec.pid, rec.patch)) !== false) n += 1;
+            }
+          } catch (_e) {}
+        }
+        log.push("丝印扶正/修镜像 " + n + "/" + fx.silkPatches.length);
+      }
+      if (el("chkFixKeepout").checked && fx.keepoutTargets.length) {
+        let n = 0;
+        for (const t of fx.keepoutTargets) {
+          try { if (await createL1NoPourRegion(t, 14)) n += 1; } catch (_e) {}
+        }
+        log.push("L1 禁铺框 " + n + "/" + fx.keepoutTargets.length);
+      }
+      if (el("chkFixPinSilk").checked && fx.pinSilkLabels.length && EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.create === "function") {
+        let n = 0;
+        for (const lb of fx.pinSilkLabels) {
+          try {
+            const ok = await EDA.pcb_PrimitiveString.create(
+              lb.layer, lb.x, lb.y, lb.text, "default", lb.fontSize, lb.lineWidth, 0, 0, false, lb.rotation, false
+            );
+            if (ok !== false && ok != null) n += 1;
+          } catch (_e) {}
+        }
+        log.push("排针语义丝印 " + n + "/" + fx.pinSilkLabels.length);
+      }
+      toast(log.length ? ("批量修复完成：" + log.join(" · ")) : "未勾选可执行项");
+      el("cockpitStatus").className = "notice ok";
+      el("cockpitStatus").textContent = "批量修复完成（" + (log.join(" · ") || "无") + "），正在复核分数（支持 Ctrl+Z 撤销）...";
+      await runCockpitScan();
+    });
+  }
+
+  // =========================================================================
+  // TAB 6: Optional Local Studio AI Copilot Chat Cabin (explicit opt-in)
+  // =========================================================================
   let studioPollTimer = null;
+  let studioMode = "free";
+  let studioChatHasMessages = false;
   const studioLogLines = [];
 
   function appendStudioLog(line) {
@@ -1922,11 +2628,90 @@
     if (bdEl && badge) bdEl.textContent = badge;
   }
 
+  function populateStudioProjects(projects) {
+    const sel = el("studioProjectSelect");
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">自动关联 / 新建工程</option>';
+    (projects || []).forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.project_id;
+      opt.textContent = p.name || p.project_id;
+      opt.title = (p.name || p.project_id) + " (" + (p.stage || "requirements") + ")";
+      sel.appendChild(opt);
+    });
+    if (cur && (projects || []).some((p) => p.project_id === cur)) sel.value = cur;
+    else if ((projects || []).length === 1) sel.value = projects[0].project_id;
+  }
+
+  function appendChatBubble(role, text, metaText, suggestedActions) {
+    const thread = el("studioChatThread");
+    if (!thread) return;
+    if (!studioChatHasMessages) {
+      thread.innerHTML = "";
+      studioChatHasMessages = true;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "chat-msg " + role;
+
+    const bubble = document.createElement("div");
+    bubble.className = "chat-bubble";
+    if (role === "assistant") {
+      bubble.innerHTML = Core.renderSafeMarkdownLite(text);
+      bubble.querySelectorAll(".ref-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const ref = chip.dataset.ref;
+          if (ref) locateDesignatorsOnCanvas([ref]);
+        });
+      });
+    } else {
+      bubble.textContent = text;
+    }
+    wrap.appendChild(bubble);
+
+    if (role === "assistant" && Array.isArray(suggestedActions) && suggestedActions.length) {
+      const actRow = document.createElement("div");
+      actRow.className = "chat-actions";
+      suggestedActions.forEach((act) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm";
+        btn.textContent = act.label || act.action;
+        btn.addEventListener("click", async () => {
+          const norm = Core.normalizeStudioBridgeAction(act);
+          if (norm.ok) {
+            await executeBridgeAction(norm);
+            appendStudioLog("对话动作触发：" + norm.action);
+          }
+        });
+        actRow.appendChild(btn);
+      });
+      wrap.appendChild(actRow);
+    }
+
+    if (metaText) {
+      const meta = document.createElement("div");
+      meta.className = "chat-meta";
+      meta.textContent = metaText;
+      wrap.appendChild(meta);
+    }
+
+    thread.appendChild(wrap);
+    thread.scrollTop = thread.scrollHeight;
+  }
+
+  document.querySelectorAll("#studioModeGroup .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      studioMode = btn.dataset.studioMode || "free";
+      document.querySelectorAll("#studioModeGroup .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
   function getValidatedStudioCreds() {
     const check = Core.validateLoopbackStudioUrl(el("studioUrlInput") ? el("studioUrlInput").value : "");
     const token = String((el("studioTokenInput") && el("studioTokenInput").value) || "").trim();
     if (!check.ok) return { ok: false, error: check.error };
-    if (!token) return { ok: false, error: "请先粘贴 Studio 顶栏提供的配对令牌（X-AEF-Token）" };
+    if (!token) return { ok: false, error: "请先粘贴 Studio 提供的配对令牌（X-AEF-Token）" };
     return { ok: true, url: check.url, token };
   }
 
@@ -1996,7 +2781,7 @@
     const targetTab = tabMap[norm.action];
     if (targetTab) {
       switchTab(targetTab);
-      toast("Studio 请求执行「" + norm.action + "」，已切换至对应工作台请确认执行");
+      toast("已切换至对应工作台，请确认执行「" + norm.action + "」");
       return { ok: true, action: norm.action, switched_to_tab: targetTab, requires_user_confirm: true };
     }
     return { ok: false, error: "未实现的桥接动作：" + norm.action };
@@ -2011,6 +2796,83 @@
     if (btn) btn.textContent = "开启指令轮询";
   }
 
+  async function sendStudioChat(promptText) {
+    const msg = String(promptText != null ? promptText : (el("studioChatInput") ? el("studioChatInput").value : "")).trim();
+    if (!msg) return;
+    const creds = getValidatedStudioCreds();
+    if (!creds.ok) {
+      setStudioStatus("err", creds.error, "未连接");
+      return;
+    }
+    const sendBtn = el("btnStudioChatSend");
+    const inp = el("studioChatInput");
+    if (inp && promptText == null) inp.value = "";
+    appendChatBubble("user", msg, "模式：" + (studioMode === "free" ? "自由协驾" : "严审把关"));
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = "思考中...";
+    }
+    try {
+      const payload = {
+        message: msg,
+        project_id: (el("studioProjectSelect") && el("studioProjectSelect").value) || "",
+        mode: studioMode,
+      };
+      if (el("chkStudioAttachCtx") && el("chkStudioAttachCtx").checked) {
+        payload.canvas_snapshot = await collectCanvasSnapshot();
+        if (lastCockpitState && lastCockpitState.health) {
+          payload.cockpit_summary = {
+            score: lastCockpitState.health.score,
+            grade: lastCockpitState.health.grade,
+            savings_rmb: lastCockpitState.health.savings.totalRmb,
+            top_findings: lastCockpitState.findings.slice(0, 8).map((f) => ({
+              sev: f.sev, rule: f.rule, target: f.target, msg: f.msg,
+            })),
+          };
+        }
+      }
+      const res = await studioFetch("/api/plugin/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }, creds);
+      if (res && res.ok) {
+        const metaParts = [res.project_name || res.project_id || "Studio"];
+        if (res.copilot_mode) metaParts.push(res.copilot_mode === "free" ? "自由协驾" : "严审把关");
+        if (res.usage && res.usage.total_tokens) metaParts.push(res.usage.total_tokens + " tokens");
+        appendChatBubble("assistant", res.content || "(空回复)", metaParts.join(" · "), res.suggested_actions || []);
+        setStudioStatus("ok", "对话完成（工程：" + (res.project_name || res.project_id) + "）。", "本机已配对");
+        appendStudioLog("对话回复成功 -> refs=" + ((res.refs || []).length));
+      } else {
+        appendChatBubble("error", (res && res.message) || "Studio 返回异常状态", res && res.code ? String(res.code) : "ERROR");
+        appendStudioLog("对话中断：" + ((res && res.code) || "ERROR"));
+      }
+    } catch (err) {
+      appendChatBubble("error", "请求失败：" + (err && err.message ? err.message : String(err)), "NETWORK");
+      appendStudioLog("对话失败：" + (err && err.message ? err.message : String(err)));
+    } finally {
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "发送";
+      }
+    }
+  }
+
+  document.querySelectorAll(".quick-ask-btn").forEach((btn) => {
+    btn.addEventListener("click", () => sendStudioChat(btn.dataset.prompt || btn.textContent));
+  });
+  if (el("btnStudioChatSend")) {
+    el("btnStudioChatSend").addEventListener("click", () => sendStudioChat());
+  }
+  if (el("studioChatInput")) {
+    el("studioChatInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        sendStudioChat();
+      }
+    });
+  }
+
   if (el("btnStudioTest")) {
     el("btnStudioTest").addEventListener("click", async () => {
       const creds = getValidatedStudioCreds();
@@ -2019,16 +2881,17 @@
         return;
       }
       try {
-        const meta = await studioFetch("/api/meta", { method: "GET" }, creds);
+        const res = await studioFetch("/api/plugin/ping", { method: "GET" }, creds);
+        populateStudioProjects(res.projects || []);
         setStudioStatus(
           "ok",
-          "握手成功：" + (meta.name || "Studio") + " v" + (meta.studio_version || "4.0.0") + "（作者 " + (meta.author || "Jeason Liu") + " " + (meta.github_handle || "@linxi27667") + "）",
-          "本机已配对",
+          "配对成功：Studio v" + (res.studio_version || "4.0.0") + "（" + (res.author || "Jeason Liu") + " " + (res.github_handle || "@linxi27667") + " · " + ((res.projects || []).length) + " 个工程）",
+          "本机已配对"
         );
-        appendStudioLog("握手成功 -> " + creds.url + " (v" + meta.studio_version + ")");
+        appendStudioLog("鉴权配对成功 -> " + creds.url + " (v" + res.studio_version + ")");
       } catch (err) {
-        setStudioStatus("err", "连接失败：" + (err && err.message ? err.message : String(err)), "未连接");
-        appendStudioLog("连接失败：" + (err && err.message ? err.message : String(err)));
+        setStudioStatus("err", "配对失败：" + (err && err.message ? err.message : String(err)), "未连接");
+        appendStudioLog("配对失败：" + (err && err.message ? err.message : String(err)));
       }
     });
   }

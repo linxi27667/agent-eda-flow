@@ -33,9 +33,11 @@ def test_v4_extension_build_manifest_and_attribution() -> None:
         assert manifest["publisher"] == "linxi27667"
         assert "Jeason Liu" in manifest["description"]
         idx_js = zf.read("dist/index.js").decode("utf-8")
+        assert "openCockpit" in idx_js
         assert "openStudioBridge" in idx_js
         assert "Jeason Liu" in idx_js and "@linxi27667" in idx_js
         html = zf.read("iframe/index.html").decode("utf-8")
+        assert 'data-tab="cockpit"' in html
         assert 'data-tab="studio"' in html
         assert "Jeason Liu" in html and "@linxi27667" in html
         # No external asset URLs allowed in iframe
@@ -62,3 +64,51 @@ def test_v4_extension_core_loopback_and_action_helpers() -> None:
     )
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
     assert "CORE_BRIDGE_OK" in proc.stdout
+
+
+def test_v4_extension_physics_radar_report_and_markdown() -> None:
+    from agent_eda_flow.si_pi_engine import (
+        calc_cpwg_z0,
+        calc_diff_microstrip_zdiff,
+        calc_microstrip_z0,
+    )
+
+    py_ms, _ = calc_microstrip_z0(14.73, 8.28, 4.4, 1.0)
+    py_cpwg, _ = calc_cpwg_z0(13.26, 12.0, 8.28, 4.4, 1.0)
+    py_diff, _ = calc_diff_microstrip_zdiff(11.9, 7.0, 8.28, 4.4, 1.0)
+
+    script = (
+        "const assert = require('node:assert/strict');"
+        f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
+        f"const ms = core.calcMicrostripZ0(14.73, 8.28, 4.4, 1.0);"
+        f"const cpwg = core.calcCpwgZ0(13.26, 12.0, 8.28, 4.4, 1.0);"
+        f"const diff = core.calcDiffMicrostripZdiff(11.9, 7.0, 8.28, 4.4, 1.0);"
+        f"assert.ok(Math.abs(ms.z0 - {py_ms}) <= 0.15, 'ms ' + ms.z0 + ' vs {py_ms}');"
+        f"assert.ok(Math.abs(cpwg.z0 - {py_cpwg}) <= 0.15, 'cpwg ' + cpwg.z0 + ' vs {py_cpwg}');"
+        f"assert.ok(Math.abs(diff.zDiff - {py_diff}) <= 0.15, 'diff ' + diff.zDiff + ' vs {py_diff}');"
+        "const ipc = core.calcIpc2152Metrics({widthMil:20, lengthMil:1000, cuOz:1.0, isInner:false, deltaTC:20, loadA:1.5});"
+        "assert.ok(ipc.iMaxA > 1.5 && ipc.vDropMv > 0 && ipc.estDeltaTC > 0);"
+        "const clean = core.computeBoardHealthScore({});"
+        "assert.ok(clean.score >= 95 && clean.grade === 'A+' && clean.savings.totalRmb === 0);"
+        "const bad = core.computeBoardHealthScore({dfmErrors:1, paidViaCount:3, bomSavableKinds:4, schTypoCount:1});"
+        "assert.ok(bad.score < 85 && bad.savings.bomRmb === 80 && bad.savings.microviaRmb === 50 && bad.savings.totalRmb === 130);"
+        "const radar = core.renderHealthRadarSvg(bad);"
+        "assert.ok(radar.includes('<svg') && radar.includes('工艺红线') && radar.includes('</svg>'));"
+        "const radarEmpty = core.renderHealthRadarSvg(null);"
+        "assert.ok(radarEmpty.includes('<svg') && radarEmpty.includes('等待执行体检'));"
+        "for (const layers of [2, 4, 6, 12]) {"
+        "  const svg = core.renderStackupCrossSectionSvg({stackup:'T'+layers+'L', layers, rf_50ohm_cpwg_12mil_gap:{prepreg_h_mil:8.28, er:4.4}}, {mode: layers===4?'diff90':'cpwg', widthMil:13, gapMil:12});"
+        "  assert.ok(svg.includes('<svg') && svg.includes('</svg>'));"
+        "}"
+        "const html = core.generateHealthReportHtml({docName:'TestBoard', health:bad, boardSummary:{outline:'80×60mm', layers:4, components:50}, findings:[{sev:'ERROR', dim:'DFM', rule:'R1', target:'U1', msg:'bad'}]});"
+        "assert.ok(html.includes('<!DOCTYPE html>') && html.includes('<svg') && html.includes('Jeason Liu') && html.includes('@linxi27667'));"
+        "const strippedHtml = html.replace(/http:\\/\\/www\\.w3\\.org\\/2000\\/svg/g, '');"
+        "assert.ok(!/https?:\\/\\//i.test(strippedHtml), 'HTML report must be 100% offline');"
+        "const md = core.renderSafeMarkdownLite('Check U1 and C12 <script>alert(1)</script> **now**\\n```\\nU99\\n```');"
+        "assert.ok(!md.includes('<script>'));"
+        "assert.ok(md.includes('data-ref=\"U1\"') && md.includes('data-ref=\"C12\"'));"
+        "assert.ok(!md.includes('data-ref=\"U99\"'));"
+        "console.log('COCKPIT_PHYSICS_OK');"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert "COCKPIT_PHYSICS_OK" in proc.stdout

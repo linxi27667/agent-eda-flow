@@ -1,4 +1,5 @@
-/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v3.9.0)
+/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v4.0.0)
+ * Author: Jeason Liu · GitHub: @linxi27667
  * Works both inside EasyEDA Pro iframe (`window.AgentEdaCore`) and Node.js tests (`module.exports`).
  * Zero external dependencies, zero network calls.
  */
@@ -992,7 +993,7 @@
     const headerLines = [
       "/**",
       " * @file board_pins.h",
-      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v3.9.0",
+      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v4.0.0",
       " * @mcu   " + mcuDesignator + " (" + (mcuName || "MCU") + ")",
       " */",
       "#ifndef " + guard,
@@ -1532,6 +1533,610 @@
     };
   }
 
+  // -------------------------------------------------------------------------
+  // 9. Exact SI/PI Transmission-Line & IPC-2152 Solvers (1:1 with si_pi_engine.py)
+  // -------------------------------------------------------------------------
+  function escXml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function ellipkRatio(k) {
+    const kc = Math.max(1e-9, Math.min(1.0 - 1e-9, Number(k) || 0.5));
+    const kp = Math.sqrt(Math.max(1e-18, 1.0 - kc * kc));
+    function agm(a, b) {
+      let x = a;
+      let y = b;
+      for (let i = 0; i < 25; i += 1) {
+        const xn = 0.5 * (x + y);
+        y = Math.sqrt(x * y);
+        if (Math.abs(xn - x) < 1e-14) return xn;
+        x = xn;
+      }
+      return x;
+    }
+    return agm(1.0, kc) / agm(1.0, kp);
+  }
+
+  function calcMicrostripZ0(wMil, hMil, er, cuOz) {
+    const cu = Number.isFinite(Number(cuOz)) ? Number(cuOz) : 1.0;
+    const tMil = Math.max(0.3, cu * 1.378);
+    const w = Math.max(1.0, Number(wMil) || 10.0);
+    const h = Math.max(1.0, Number(hMil) || 8.28);
+    const dk = Math.max(1.05, Number(er) || 4.4);
+    const th = Math.tanh(Math.sqrt((6.517 * w) / h));
+    const invTh = 1.0 / Math.max(1e-9, th);
+    const dw = (tMil / Math.PI) * Math.log(1.0 + (4.0 * Math.E) / ((tMil / h) * invTh * invTh));
+    const we = w + dw * 0.5 * (1.0 + 1.0 / dk);
+    const u = we / h;
+    const a =
+      1.0 +
+      (1.0 / 49.0) * Math.log((Math.pow(u, 4) + Math.pow(u / 52.0, 2)) / (Math.pow(u, 4) + 0.432)) +
+      (1.0 / 18.7) * Math.log(1.0 + Math.pow(u / 18.1, 3));
+    const b = 0.564 * Math.pow((dk - 0.9) / (dk + 3.0), 0.053);
+    const erEff = (dk + 1.0) / 2.0 + ((dk - 1.0) / 2.0) * Math.pow(1.0 + 10.0 / u, -a * b);
+    const fU = 6.0 + (2.0 * Math.PI - 6.0) * Math.exp(-Math.pow(30.666 / u, 0.7528));
+    const z0 = (60.0 / Math.sqrt(erEff)) * Math.log(fU / u + Math.sqrt(1.0 + Math.pow(2.0 / u, 2)));
+    return {
+      z0: Math.round(z0 * 100) / 100,
+      erEff: Math.round(erEff * 1000) / 1000,
+    };
+  }
+
+  function calcCpwgZ0(wMil, gapMil, hMil, er, cuOz) {
+    const cu = Number.isFinite(Number(cuOz)) ? Number(cuOz) : 1.0;
+    const h = Math.max(1.0, Number(hMil) || 8.28);
+    const dk = Math.max(1.05, Number(er) || 4.4);
+    const ms = calcMicrostripZ0(wMil, h, dk, cu);
+    const tMil = Math.max(0.3, cu * 1.378);
+    const g = Math.max(2.5, Number(gapMil) || 10.0);
+    const a = Math.max(0.5, (Number(wMil) || 10.0) / 2.0);
+
+    function confCapNorm(gapVal) {
+      const bVal = a + gapVal;
+      const k = a / bVal;
+      const ta = Math.tanh(Math.min(16.0, (Math.PI * a) / (2.0 * h)));
+      const tb = Math.tanh(Math.min(16.0, (Math.PI * bVal) / (2.0 * h)));
+      const k1 = Math.min(1.0 - 1e-9, ta / Math.max(ta + 1e-12, tb));
+      const rk = ellipkRatio(k);
+      const rk1 = ellipkRatio(k1);
+      const qFill = rk1 / (rk + rk1);
+      const erE = 1.0 + qFill * (dk - 1.0);
+      return { cNorm: 2.0 * erE * (rk + rk1), erE };
+    }
+
+    const cpw = confCapNorm(g);
+    const inf = confCapNorm(Math.max(200.0 * h, 1000.0));
+    const cWallNorm = 2.0 * 2.2 * (tMil / g);
+    const cRatio = Math.max(1.0, (cpw.cNorm + cWallNorm) / Math.max(1e-6, inf.cNorm));
+    const erEff = ms.erEff * (cpw.erE / Math.max(1.0, inf.erE));
+    const z0 = ms.z0 / Math.sqrt(cRatio);
+    return {
+      z0: Math.round(z0 * 100) / 100,
+      erEff: Math.round(erEff * 1000) / 1000,
+    };
+  }
+
+  function calcDiffMicrostripZdiff(wMil, spaceMil, hMil, er, cuOz) {
+    const cu = Number.isFinite(Number(cuOz)) ? Number(cuOz) : 1.0;
+    const h = Math.max(1.0, Number(hMil) || 8.28);
+    const dk = Math.max(1.05, Number(er) || 4.4);
+    const w = Math.max(1.0, Number(wMil) || 10.0);
+    const ms = calcMicrostripZ0(w, h, dk, cu);
+    const u = w / h;
+    const g = Math.max(2.0, Number(spaceMil) || 7.0) / h;
+    let coupling =
+      0.48 * Math.exp(-1.90 * g) * Math.pow(u, -0.12) +
+      0.14 * Math.exp(-0.58 * g - 0.35 * u);
+    coupling = Math.min(0.45, Math.max(0.0, coupling));
+    const zDiff = 2.0 * ms.z0 * (1.0 - coupling);
+    return {
+      zDiff: Math.round(zDiff * 100) / 100,
+      zSingle: ms.z0,
+    };
+  }
+
+  function calcIpc2152Metrics(params) {
+    const p = params && typeof params === "object" ? params : {};
+    const w = Math.max(2, Number(p.widthMil) || 20);
+    const len = Math.max(10, Number(p.lengthMil) || 1000);
+    const cu = Math.max(0.5, Number(p.cuOz) || 1.0);
+    const isInner = Boolean(p.isInner);
+    const dt = Math.max(1, Number(p.deltaTC) || 20);
+    const loadA = Math.max(0.01, Number(p.loadA) || 1.0);
+
+    const thickMil = cu * 1.378;
+    const areaSqMil = Math.max(1.0, w * thickMil);
+    const k = isInner ? 0.024 : 0.048;
+    const iMaxA = k * Math.pow(dt, 0.44) * Math.pow(areaSqMil, 0.725);
+    // Invert IPC-2152 formula to estimate actual ΔT at loadA
+    const estRaw = Math.pow(loadA / (k * Math.pow(areaSqMil, 0.725)), 1.0 / 0.44);
+    const estDeltaTC = Math.min(180, Math.max(0.1, estRaw));
+    const opT = 25.0 + estDeltaTC;
+    const rho = 0.6787 * (1.0 + 0.00393 * (opT - 20.0));
+    const rDcOhm = ((rho * 1e-6) * (len / 1000.0)) / (areaSqMil * 1e-6);
+    const vDropMv = loadA * rDcOhm * 1000.0;
+    const pLossMw = loadA * loadA * rDcOhm * 1000.0;
+
+    return {
+      iMaxA: Math.round(iMaxA * 100) / 100,
+      rDcOhm: Math.round(rDcOhm * 100000) / 100000,
+      vDropMv: Math.round(vDropMv * 10) / 10,
+      pLossMw: Math.round(pLossMw * 10) / 10,
+      estDeltaTC: Math.round(estDeltaTC * 10) / 10,
+      marginOk: iMaxA >= loadA,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 10. Interactive Stackup Cross-Section SVG Renderer (2/4/6/8/10/12L)
+  // -------------------------------------------------------------------------
+  function renderStackupCrossSectionSvg(stackupObj, simParams) {
+    const st = stackupObj && typeof stackupObj === "object" ? stackupObj : {};
+    const sp = simParams && typeof simParams === "object" ? simParams : {};
+    const layers = Math.max(2, Number(st.layers) || 4);
+    const refCpwg = st.rf_50ohm_cpwg_12mil_gap || {};
+    const hMil = Number(refCpwg.prepreg_h_mil) || (layers === 2 ? 59.0 : 8.28);
+    const er = Number(refCpwg.er) || 4.4;
+    const mode = String(sp.mode || "cpwg");
+    const wMil = Math.max(3.0, Number(sp.widthMil) || Number(refCpwg.solved_width_mil) || 13.0);
+    const gapMil = Math.max(3.0, Number(sp.gapMil) || 12.0);
+    const cuOz = Number(sp.cuOz) || (String(st.stackup || "").includes("2OZ") ? 2.0 : 1.0);
+    const targetZ = Number(sp.targetZ) || (mode === "diff90" ? 90 : (mode === "diff100" ? 100 : 50));
+
+    let computedZ = Number(sp.computedZ);
+    if (!Number.isFinite(computedZ)) {
+      if (mode === "microstrip") computedZ = calcMicrostripZ0(wMil, hMil, er, cuOz).z0;
+      else if (mode === "diff90" || mode === "diff100") computedZ = calcDiffMicrostripZdiff(wMil, gapMil, hMil, er, cuOz).zDiff;
+      else computedZ = calcCpwgZ0(wMil, gapMil, hMil, er, cuOz).z0;
+    }
+
+    const deltaPct = ((computedZ - targetZ) / targetZ) * 100;
+    const absPct = Math.abs(deltaPct);
+    const statusColor = absPct <= 5 ? "#15803D" : (absPct <= 10 ? "#B45309" : "#DC2626");
+    const statusLabel = absPct <= 5 ? "阻抗匹配" : (absPct <= 10 ? "边缘偏移" : "超差告警");
+
+    // Horizontal cross-section geometry spanning full widescreen card (viewBox 0 0 920 226)
+    const xLeft = 104;
+    const boardW = 548;
+    const cx = xLeft + boardW * 0.5;
+    const pxPerMil = 5.4;
+    const wPx = Math.max(30, Math.min(148, wMil * pxPerMil));
+    const gPx = Math.max(18, Math.min(92, gapMil * pxPerMil));
+
+    const parts = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 226" width="100%" height="226" role="img" aria-label="PCB 叠层横截面与阻抗偏差标尺">',
+      '<rect x="0" y="0" width="920" height="226" fill="#FFFFFF"/>',
+      '<text x="20" y="22" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700" fill="#18181B">' +
+        escXml((st.stackup || "JLC04161H-7628") + " · " + layers + "L") +
+        "</text>",
+      '<text x="652" y="22" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="11" fill="#71717A">' +
+        escXml("H=" + hMil.toFixed(2) + "mil (" + (hMil * 0.0254).toFixed(3) + "mm) · Er=" + er) +
+        "</text>",
+    ];
+
+    // Subtle soldermask background band above Top copper
+    const topCuY = 66;
+    const topCuH = cuOz >= 1.8 ? 14 : 11;
+    parts.push('<rect x="' + xLeft + '" y="' + (topCuY - 4) + '" width="' + boardW + '" height="' + (topCuH + 4) + '" fill="#F4F4F5"/>');
+
+    // Top Copper pattern by mode
+    if (mode === "cpwg") {
+      const sigX = cx - wPx * 0.5;
+      const leftGndW = Math.max(24, sigX - gPx - xLeft);
+      const rightGndX = sigX + wPx + gPx;
+      const rightGndW = Math.max(24, xLeft + boardW - rightGndX);
+      // Coplanar GND pours
+      parts.push('<rect x="' + xLeft + '" y="' + topCuY + '" width="' + leftGndW.toFixed(1) + '" height="' + topCuH + '" fill="#D4A03E" rx="1"/>');
+      parts.push('<rect x="' + rightGndX.toFixed(1) + '" y="' + topCuY + '" width="' + rightGndW.toFixed(1) + '" height="' + topCuH + '" fill="#D4A03E" rx="1"/>');
+      // Center RF signal trace
+      parts.push('<rect x="' + sigX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      // Clean non-overlapping dimension callouts
+      parts.push('<line x1="' + sigX.toFixed(1) + '" y1="53" x2="' + (sigX + wPx).toFixed(1) + '" y2="53" stroke="#18181B" stroke-width="1"/>');
+      parts.push('<text x="' + cx.toFixed(1) + '" y="47" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">W=' + wMil.toFixed(1) + " mil</text>");
+      parts.push('<line x1="' + (sigX + wPx).toFixed(1) + '" y1="56" x2="' + rightGndX.toFixed(1) + '" y2="56" stroke="#B45309" stroke-width="1.2"/>');
+      parts.push('<text x="' + (rightGndX + 4).toFixed(1) + '" y="47" text-anchor="start" font-family="ui-monospace, Consolas, monospace" font-size="10" font-weight="700" fill="#B45309">G=' + gapMil.toFixed(1) + " mil</text>");
+      parts.push('<text x="' + (xLeft + 12) + '" y="' + (topCuY - 8) + '" text-anchor="start" font-size="10" fill="#71717A">L1 GND</text>');
+      parts.push('<text x="' + (xLeft + boardW - 12) + '" y="' + (topCuY - 8) + '" text-anchor="end" font-size="10" fill="#71717A">L1 GND</text>');
+    } else if (mode === "diff90" || mode === "diff100") {
+      const pairSpan = wPx * 2 + gPx;
+      const pX = cx - pairSpan * 0.5;
+      const nX = pX + wPx + gPx;
+      parts.push('<rect x="' + pX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      parts.push('<rect x="' + nX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      parts.push('<text x="' + (pX + wPx * 0.5).toFixed(1) + '" y="' + (topCuY - 12) + '" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">D+ W=' + wMil.toFixed(1) + "</text>");
+      parts.push('<text x="' + (nX + wPx * 0.5).toFixed(1) + '" y="' + (topCuY - 12) + '" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">D- W=' + wMil.toFixed(1) + "</text>");
+      parts.push('<line x1="' + (pX + wPx).toFixed(1) + '" y1="56" x2="' + nX.toFixed(1) + '" y2="56" stroke="#B45309" stroke-width="1.2"/>');
+      parts.push('<text x="' + cx.toFixed(1) + '" y="47" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10" font-weight="700" fill="#B45309">S=' + gapMil.toFixed(1) + "</text>");
+    } else {
+      const sigX = cx - wPx * 0.5;
+      parts.push('<rect x="' + sigX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      parts.push('<line x1="' + sigX.toFixed(1) + '" y1="53" x2="' + (sigX + wPx).toFixed(1) + '" y2="53" stroke="#18181B" stroke-width="1"/>');
+      parts.push('<text x="' + cx.toFixed(1) + '" y="47" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">微带 W=' + wMil.toFixed(1) + " mil</text>");
+    }
+    parts.push('<text x="94" y="' + (topCuY + topCuH - 1.5) + '" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#52525B">L1 ' + cuOz.toFixed(1) + "oz</text>");
+
+    // Prepreg dielectric between L1 and L2 reference plane
+    const ppY = topCuY + topCuH;
+    const ppH = layers === 2 ? 96 : Math.max(20, Math.min(34, 14 + hMil * 2.0));
+    parts.push('<rect x="' + xLeft + '" y="' + ppY + '" width="' + boardW + '" height="' + ppH.toFixed(1) + '" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="0.8"/>');
+    parts.push('<text x="' + cx.toFixed(1) + '" y="' + (ppY + ppH * 0.5 + 3.5).toFixed(1) + '" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#71717A">' +
+      escXml((layers === 2 ? "FR-4 Core " : "Prepreg ") + hMil.toFixed(2) + " mil · Dk=" + er) +
+      "</text>");
+
+    // Remaining copper planes (L2 .. Bottom)
+    const botY = 196;
+    const innerTopY = ppY + ppH;
+    if (layers === 2) {
+      parts.push('<rect x="' + xLeft + '" y="' + innerTopY.toFixed(1) + '" width="' + boardW + '" height="10" fill="#C68A2E"/>');
+      parts.push('<text x="94" y="' + (innerTopY + 8.5).toFixed(1) + '" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#52525B">L2 GND ' + cuOz.toFixed(1) + "oz</text>");
+    } else {
+      const planeH = layers >= 8 ? 5 : (layers === 6 ? 6 : 8);
+      const totalAvail = Math.max(44, botY - innerTopY - planeH);
+      const step = totalAvail / (layers - 2);
+      for (let i = 1; i < layers; i += 1) {
+        const ly = innerTopY + (i - 1) * step;
+        const isRef = i === 1 || i === layers - 2;
+        const isBot = i === layers - 1;
+        const fill = isRef ? "#C68A2E" : (isBot ? "#52525B" : "#A1A1AA");
+        const label = isBot
+          ? ("L" + layers + " BOT")
+          : (i === 1 ? "L2 GND" : (i === layers - 2 ? ("L" + (i + 1) + " GND/PWR") : ("L" + (i + 1) + " SIG")));
+        if (i > 1) {
+          parts.push('<rect x="' + xLeft + '" y="' + (ly - (step - planeH)).toFixed(1) + '" width="' + boardW + '" height="' + Math.max(2, step - planeH).toFixed(1) + '" fill="' + (i % 2 === 0 ? "#ECECEF" : "#F4F4F5") + '"/>');
+        }
+        parts.push('<rect x="' + xLeft + '" y="' + ly.toFixed(1) + '" width="' + boardW + '" height="' + planeH + '" fill="' + fill + '"/>');
+        if (layers <= 8 || i === 1 || i === layers - 2 || i === layers - 1 || i === Math.floor(layers / 2)) {
+          parts.push('<text x="94" y="' + (ly + planeH - 0.5).toFixed(1) + '" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#52525B">' + escXml(label) + "</text>");
+        }
+      }
+    }
+
+    // Bottom ruler note
+    parts.push('<text x="' + cx.toFixed(1) + '" y="216" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#71717A">返回地参考平面连续耦合 · 严禁挖空 L2_GND</text>');
+
+    // Right-side Impedance Deviation Gauge (x=676..900)
+    const gx = 676;
+    const gw = 224;
+    const gcx = gx + gw * 0.5;
+    parts.push('<rect x="' + gx + '" y="22" width="' + gw + '" height="184" rx="6" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>');
+    parts.push('<text x="' + gcx + '" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#52525B">目标阻抗 ' + targetZ + " Ω</text>");
+    parts.push('<text x="' + gcx + '" y="90" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="34" font-weight="700" fill="' + statusColor + '">' + computedZ.toFixed(1) + "</text>");
+    parts.push('<text x="' + gcx + '" y="112" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700" fill="' + statusColor + '">Ω (' + (deltaPct >= 0 ? "+" : "") + deltaPct.toFixed(1) + "% · " + statusLabel + ")</text>");
+
+    // Gauge bar: -20% .. +20%
+    const barX = gx + 20;
+    const barW = gw - 40;
+    const barY = 140;
+    parts.push('<rect x="' + barX + '" y="' + barY + '" width="' + barW + '" height="11" rx="5" fill="#FECACA"/>');
+    parts.push('<rect x="' + (barX + barW * 0.25).toFixed(1) + '" y="' + barY + '" width="' + (barW * 0.5).toFixed(1) + '" height="11" fill="#FDE68A"/>');
+    parts.push('<rect x="' + (barX + barW * 0.375).toFixed(1) + '" y="' + barY + '" width="' + (barW * 0.25).toFixed(1) + '" height="11" fill="#86EFAC"/>');
+    const clampedPct = Math.max(-20, Math.min(20, deltaPct));
+    const markerX = barX + ((clampedPct + 20) / 40) * barW;
+    parts.push('<line x1="' + (barX + barW * 0.5).toFixed(1) + '" y1="' + (barY - 3) + '" x2="' + (barX + barW * 0.5).toFixed(1) + '" y2="' + (barY + 14) + '" stroke="#52525B" stroke-width="1"/>');
+    parts.push('<polygon points="' + markerX.toFixed(1) + "," + (barY - 2) + " " + (markerX - 5.5).toFixed(1) + "," + (barY - 10) + " " + (markerX + 5.5).toFixed(1) + "," + (barY - 10) + '" fill="#18181B"/>');
+    parts.push('<text x="' + barX + '" y="166" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#71717A">-20%</text>');
+    parts.push('<text x="' + (barX + barW * 0.5).toFixed(1) + '" y="166" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#15803D">±5%</text>');
+    parts.push('<text x="' + (barX + barW) + '" y="166" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#71717A">+20%</text>');
+    parts.push('<text x="' + gcx + '" y="190" text-anchor="middle" font-size="10.5" fill="#71717A">拖动下方滑块实时重绘</text>');
+    parts.push("</svg>");
+    return parts.join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // 11. 6-Axis Board Health Cockpit Scorer, Radar SVG & Offline HTML Report
+  // -------------------------------------------------------------------------
+  function clampScore(v) {
+    return Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  }
+
+  function computeBoardHealthScore(metrics) {
+    const m = metrics && typeof metrics === "object" ? metrics : {};
+    const dfmErrors = Math.max(0, Number(m.dfmErrors) || 0);
+    const dfmWarnings = Math.max(0, Number(m.dfmWarnings) || 0);
+    const paidViaCount = Math.max(0, Number(m.paidViaCount) || 0);
+    const bomSavableKinds = Math.max(0, Number(m.bomSavableKinds) || 0);
+    const over100mm = Boolean(m.over100mm);
+    const skewWarnings = Math.max(0, Number(m.skewWarnings) || 0);
+    const viaSlotWarnings = Math.max(0, Number(m.viaSlotWarnings) || 0);
+    const keepoutMissing = Math.max(0, Number(m.keepoutMissing) || 0);
+    const silkUpsideDown = Math.max(0, Number(m.silkUpsideDown) || 0);
+    const silkBadMirror = Math.max(0, Number(m.silkBadMirror) || 0);
+    const silkTinyCount = Math.max(0, Number(m.silkTinyCount) || 0);
+    const headerPinsMissing = Math.max(0, Number(m.headerPinsMissing) || 0);
+    const schTypoCount = Math.max(0, Number(m.schTypoCount) || 0);
+    const schSinglePinCount = Math.max(0, Number(m.schSinglePinCount) || 0);
+    const schHwWarnings = Math.max(0, Number(m.schHwWarnings) || 0);
+    const missingLcscCount = Math.max(0, Number(m.missingLcscCount) || 0);
+
+    const dfm = clampScore(100 - dfmErrors * 22 - dfmWarnings * 5);
+    const bomRmb = bomSavableKinds * 20;
+    const microviaRmb = paidViaCount > 0 ? 50 : 0;
+    const cost = clampScore(100 - Math.min(45, bomSavableKinds * 8) - (paidViaCount > 0 ? 18 : 0) - (over100mm ? 12 : 0));
+    const si = clampScore(100 - skewWarnings * 12 - viaSlotWarnings * 10 - keepoutMissing * 7);
+    const silk = clampScore(
+      100 -
+        Math.min(40, silkUpsideDown * 5) -
+        silkBadMirror * 8 -
+        Math.min(25, silkTinyCount * 2) -
+        Math.min(18, headerPinsMissing * 2)
+    );
+    const net = clampScore(100 - schTypoCount * 20 - schHwWarnings * 10 - Math.min(30, schSinglePinCount * 4));
+    const readiness = clampScore(
+      100 - dfmErrors * 25 - schTypoCount * 15 - (over100mm ? 10 : 0) - Math.min(25, missingLcscCount * 3) - (paidViaCount > 0 ? 8 : 0)
+    );
+
+    const score = clampScore(
+      dfm * 0.24 + cost * 0.14 + si * 0.18 + silk * 0.12 + net * 0.18 + readiness * 0.14
+    );
+    const grade = score >= 95 ? "A+" : (score >= 88 ? "A" : (score >= 76 ? "B" : (score >= 62 ? "C" : "D")));
+
+    const dimensions = [
+      { key: "dfm", label: "工艺红线", short: "DFM", score: dfm },
+      { key: "cost", label: "成本省费", short: "成本", score: cost },
+      { key: "si", label: "高速参考", short: "SI", score: si },
+      { key: "silk", label: "丝印装配", short: "丝印", score: silk },
+      { key: "net", label: "网表防呆", short: "网表", score: net },
+      { key: "readiness", label: "投板就绪", short: "就绪", score: readiness },
+    ];
+
+    return {
+      score,
+      grade,
+      dimensions,
+      savings: {
+        bomRmb,
+        microviaRmb,
+        totalRmb: bomRmb + microviaRmb,
+      },
+    };
+  }
+
+  function renderHealthRadarSvg(health) {
+    const cx = 160;
+    const cy = 132;
+    const maxR = 84;
+    const labels = [
+      { label: "工艺红线", short: "DFM", score: null },
+      { label: "成本省费", short: "成本", score: null },
+      { label: "高速参考", short: "SI", score: null },
+      { label: "丝印装配", short: "丝印", score: null },
+      { label: "网表防呆", short: "网表", score: null },
+      { label: "投板就绪", short: "就绪", score: null },
+    ];
+    const dims = health && Array.isArray(health.dimensions) && health.dimensions.length === 6 ? health.dimensions : labels;
+    const hasData = health && Array.isArray(health.dimensions) && health.dimensions.length === 6;
+
+    function vertex(i, ratio) {
+      const ang = -Math.PI / 2 + (i * 2 * Math.PI) / 6;
+      return [cx + Math.cos(ang) * maxR * ratio, cy + Math.sin(ang) * maxR * ratio];
+    }
+
+    const parts = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 264" width="100%" height="264" role="img" aria-label="六维硬件健康雷达图">',
+    ];
+
+    // 4 concentric hexagonal rings (25%, 50%, 75%, 100%)
+    for (const r of [0.25, 0.5, 0.75, 1.0]) {
+      const pts = [];
+      for (let i = 0; i < 6; i += 1) {
+        const [vx, vy] = vertex(i, r);
+        pts.push(vx.toFixed(1) + "," + vy.toFixed(1));
+      }
+      parts.push('<polygon points="' + pts.join(" ") + '" fill="' + (r === 1 ? "#FAFAFA" : "none") + '" stroke="#E4E4E7" stroke-width="1"/>');
+    }
+
+    // 6 spokes
+    for (let i = 0; i < 6; i += 1) {
+      const [vx, vy] = vertex(i, 1.0);
+      parts.push('<line x1="' + cx + '" y1="' + cy + '" x2="' + vx.toFixed(1) + '" y2="' + vy.toFixed(1) + '" stroke="#E4E4E7" stroke-width="1"/>');
+    }
+
+    // Data polygon & semantic nodes
+    if (hasData) {
+      const dataPts = dims.map((d, i) => {
+        const [vx, vy] = vertex(i, Math.max(0.08, Math.min(1, Number(d.score || 0) / 100)));
+        return vx.toFixed(1) + "," + vy.toFixed(1);
+      });
+      parts.push('<polygon points="' + dataPts.join(" ") + '" fill="rgba(24,24,27,0.12)" stroke="#18181B" stroke-width="2" stroke-linejoin="round"/>');
+      dims.forEach((d, i) => {
+        const sc = Number(d.score || 0);
+        const col = sc >= 85 ? "#15803D" : (sc >= 65 ? "#B45309" : "#DC2626");
+        const [vx, vy] = vertex(i, Math.max(0.08, Math.min(1, sc / 100)));
+        parts.push('<circle cx="' + vx.toFixed(1) + '" cy="' + vy.toFixed(1) + '" r="4" fill="' + col + '" stroke="#FFFFFF" stroke-width="1.5"/>');
+      });
+    } else {
+      parts.push('<text x="' + cx + '" y="' + (cy + 4) + '" text-anchor="middle" font-size="11.5" fill="#8C8C96">等待执行体检</text>');
+    }
+
+    // Axis labels around hexagon
+    dims.forEach((d, i) => {
+      const [lx, ly] = vertex(i, 1.24);
+      const anchor = i === 0 || i === 3 ? "middle" : (i === 1 || i === 2 ? "start" : "end");
+      const scoreText = hasData ? String(d.score) : "-";
+      const scCol = hasData ? (d.score >= 85 ? "#15803D" : (d.score >= 65 ? "#B45309" : "#DC2626")) : "#A1A1AA";
+      parts.push('<text x="' + lx.toFixed(1) + '" y="' + (ly - 2).toFixed(1) + '" text-anchor="' + anchor + '" font-size="11" font-weight="600" fill="#52525B">' + escXml(d.label) + "</text>");
+      parts.push('<text x="' + lx.toFixed(1) + '" y="' + (ly + 12).toFixed(1) + '" text-anchor="' + anchor + '" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700" fill="' + scCol + '">' + escXml(scoreText) + "</text>");
+    });
+    parts.push("</svg>");
+    return parts.join("");
+  }
+
+  function generateHealthReportHtml(reportData) {
+    const rd = reportData && typeof reportData === "object" ? reportData : {};
+    const docName = String(rd.docName || "EasyEDA_Project");
+    const generatedAt = String(rd.generatedAt || new Date().toISOString().slice(0, 19).replace("T", " "));
+    const summary = rd.boardSummary && typeof rd.boardSummary === "object" ? rd.boardSummary : {};
+    const health = rd.health || computeBoardHealthScore({});
+    const findings = Array.isArray(rd.findings) ? rd.findings : [];
+    const savings = health.savings || { bomRmb: 0, microviaRmb: 0, totalRmb: 0 };
+    const radarSvg = renderHealthRadarSvg(health);
+
+    const rowsHtml = findings.length
+      ? findings.map((f) => {
+        const sev = String(f.sev || "WARN").toUpperCase();
+        const sevCls = sev === "ERROR" ? "err" : (sev === "PASS" ? "ok" : "warn");
+        return (
+          "<tr>" +
+          '<td><span class="tag ' + sevCls + '">' + escXml(sev) + "</span></td>" +
+          '<td class="mono">' + escXml(f.dim || "-") + "</td>" +
+          '<td class="mono">' + escXml(f.rule || "-") + "</td>" +
+          '<td class="mono">' + escXml(f.target || "-") + "</td>" +
+          "<td>" + escXml(f.msg || "-") + "</td>" +
+          "</tr>"
+        );
+      }).join("")
+      : '<tr><td colspan="5" style="color:#15803D;font-weight:600;">未检出阻断错误或警告项。</td></tr>';
+
+    const dimCells = (health.dimensions || []).map((d) =>
+      "<tr><td>" + escXml(d.label) + '</td><td class="mono" style="text-align:right;font-weight:700;">' + escXml(d.score) + " / 100</td></tr>"
+    ).join("");
+
+    return (
+      '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/>' +
+      "<title>硬件体检报告 - " + escXml(docName) + "</title>" +
+      "<style>" +
+      "*{box-sizing:border-box}body{margin:0;background:#FAFAFA;color:#18181B;font-family:'Microsoft YaHei UI','PingFang SC',sans-serif;font-size:13px;line-height:1.55}" +
+      ".page{max-width:960px;margin:24px auto;background:#FFFFFF;border:1px solid #E4E4E7;border-radius:8px;padding:28px 32px}" +
+      ".head{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1px solid #E4E4E7;padding-bottom:14px;margin-bottom:20px}" +
+      ".head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-0.01em}" +
+      ".meta{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#71717A;text-align:right}" +
+      ".grid{display:grid;grid-template-columns:300px 1fr;gap:20px;align-items:center;margin-bottom:20px}" +
+      ".score-box{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}" +
+      ".score-num{font-family:ui-monospace,Consolas,monospace;font-size:42px;font-weight:700;line-height:1}" +
+      ".grade{font-family:ui-monospace,Consolas,monospace;font-size:15px;font-weight:700;padding:3px 10px;border-radius:4px;border:1px solid #D4D4D8;background:#F4F4F5}" +
+      ".kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}" +
+      ".kpi{border:1px solid #E4E4E7;border-radius:6px;padding:10px 12px;background:#FAFAFA}" +
+      ".kpi .lbl{font-size:11.5px;color:#71717A}.kpi .val{font-family:ui-monospace,Consolas,monospace;font-size:16px;font-weight:700;margin-top:2px}" +
+      "table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}" +
+      "th,td{border-bottom:1px solid #E4E4E7;padding:7px 9px;text-align:left;vertical-align:top}" +
+      "th{background:#F4F4F5;color:#52525B;font-weight:700}" +
+      ".mono{font-family:ui-monospace,Consolas,monospace}" +
+      ".tag{display:inline-block;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;border:1px solid #E4E4E7}" +
+      ".tag.err{color:#DC2626;background:#FEF2F2;border-color:#FECACA}" +
+      ".tag.warn{color:#B45309;background:#FFFBEB;border-color:#FDE68A}" +
+      ".tag.ok{color:#15803D;background:#F0FDF4;border-color:#BBF7D0}" +
+      ".foot{margin-top:24px;padding-top:12px;border-top:1px solid #E4E4E7;display:flex;justify-content:space-between;font-size:11.5px;color:#71717A}" +
+      "@media print{body{background:#FFFFFF}.page{margin:0;border:none;border-radius:0;max-width:none;padding:16px}}" +
+      "</style></head><body><div class='page'>" +
+      "<div class='head'><div><h1>AgentEDA-Flow 整板硬件健康体检报告</h1>" +
+      "<div style='color:#71717A;font-size:12px;margin-top:4px;'>工程文档：" + escXml(docName) + "</div></div>" +
+      "<div class='meta'>生成时间：" + escXml(generatedAt) + "<br/>离线单文件报告 · 可直接打印或另存 PDF</div></div>" +
+      "<div class='grid'><div>" + radarSvg + "</div><div>" +
+      "<div class='score-box'><span class='score-num'>" + escXml(health.score) + "</span><span style='color:#71717A'>/ 100</span><span class='grade'>" + escXml(health.grade) + "</span></div>" +
+      "<div class='kpis'>" +
+      "<div class='kpi'><div class='lbl'>板框尺寸</div><div class='val'>" + escXml(summary.outline || "-") + "</div></div>" +
+      "<div class='kpi'><div class='lbl'>层数 / 器件</div><div class='val'>" + escXml((summary.layers ? summary.layers + "L" : "-") + " / " + (summary.components != null ? summary.components : "-")) + "</div></div>" +
+      "<div class='kpi'><div class='lbl'>预计可省费用</div><div class='val'>¥" + escXml(savings.totalRmb) + "</div></div>" +
+      "</div>" +
+      "<table><thead><tr><th>评估维度</th><th style='text-align:right'>得分</th></tr></thead><tbody>" + dimCells + "</tbody></table>" +
+      "</div></div>" +
+      "<h2 style='font-size:14px;margin:18px 0 6px;'>成本节省估算明细</h2>" +
+      "<table><thead><tr><th>省费项</th><th>估算金额</th><th>依据</th></tr></thead><tbody>" +
+      "<tr><td>SMT 基础库替代</td><td class='mono'>¥" + escXml(savings.bomRmb) + "</td><td>按扩展库换料费 ¥20/种估算</td></tr>" +
+      "<tr><td>收费微孔改免费孔</td><td class='mono'>¥" + escXml(savings.microviaRmb) + "</td><td>小于 12/20 mil 微孔升级为 24.2/12.1 mil</td></tr>" +
+      "<tr><td><strong>合计预计节省</strong></td><td class='mono'><strong>¥" + escXml(savings.totalRmb) + "</strong></td><td>仅供参考，以嘉立创实时计价为准</td></tr>" +
+      "</tbody></table>" +
+      "<h2 style='font-size:14px;margin:18px 0 6px;'>体检问题明细（共 " + findings.length + " 项）</h2>" +
+      "<table><thead><tr><th>级别</th><th>维度</th><th>规则</th><th>目标</th><th>说明与建议</th></tr></thead><tbody>" + rowsHtml + "</tbody></table>" +
+      "<div class='foot'><span>AgentEDA-Flow Companion v4.0.0 · Jeason Liu (@linxi27667) · MIT</span>" +
+      "<span class='mono'>github.com/linxi27667/agent-eda-flow</span></div>" +
+      "</div></body></html>"
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 12. Chat Cabin Safe Markdown Renderer & Clickable Ref Chips
+  // -------------------------------------------------------------------------
+  const CHAT_REF_RE = /\b((?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+)\b/g;
+
+  function extractRefsFromText(text) {
+    const out = [];
+    const seen = new Set();
+    const raw = String(text || "");
+    let m;
+    CHAT_REF_RE.lastIndex = 0;
+    while ((m = CHAT_REF_RE.exec(raw)) !== null) {
+      const ref = m[1];
+      if (!seen.has(ref)) {
+        seen.add(ref);
+        out.push(ref);
+        if (out.length >= 24) break;
+      }
+    }
+    return out;
+  }
+
+  function decorateInlineRefs(escapedLine) {
+    return escapedLine.replace(
+      /\b((?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+)\b/g,
+      '<button type="button" class="ref-chip" data-ref="$1">$1</button>'
+    );
+  }
+
+  function renderSafeMarkdownLite(text) {
+    const raw = String(text || "");
+    if (!raw) return "";
+    // 1. Pull fenced code blocks out before any inline formatting
+    const codeBlocks = [];
+    const withPlaceholders = raw.replace(/```[^\n]*\n?([\s\S]*?)```/g, function (_all, code) {
+      const idx = codeBlocks.length;
+      codeBlocks.push('<pre class="chat-code"><code>' + escXml(code.replace(/\n$/, "")) + "</code></pre>");
+      return "\u0000CODEBLOCK_" + idx + "\u0000";
+    });
+
+    const lines = withPlaceholders.split(/\r?\n/);
+    const out = [];
+    let inList = false;
+
+    function formatInline(segment) {
+      // Split inline code spans so designators inside `code` remain clean monospace chips
+      const parts = String(segment).split(/(`[^`]+`)/g);
+      return parts.map((part) => {
+        if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+          return '<code class="chat-inline">' + escXml(part.slice(1, -1)) + "</code>";
+        }
+        let escaped = escXml(part);
+        escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        return decorateInlineRefs(escaped);
+      }).join("");
+    }
+
+    for (const line of lines) {
+      const cbMatch = line.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
+      if (cbMatch) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(codeBlocks[Number(cbMatch[1])] || "");
+        continue;
+      }
+      const trimmed = line.trim();
+      if (!trimmed) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        continue;
+      }
+      const hMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
+      if (hMatch) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push('<div class="chat-h">' + formatInline(hMatch[1]) + "</div>");
+        continue;
+      }
+      const liMatch = trimmed.match(/^[-*]\s+(.+)$/);
+      if (liMatch) {
+        if (!inList) { out.push('<ul class="chat-ul">'); inList = true; }
+        out.push("<li>" + formatInline(liMatch[1]) + "</li>");
+        continue;
+      }
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push('<p class="chat-p">' + formatInline(trimmed) + "</p>");
+    }
+    if (inList) out.push("</ul>");
+    return out.join("");
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -1561,5 +2166,16 @@
     validateLoopbackStudioUrl,
     normalizeStudioBridgeAction,
     buildStudioCanvasSnapshot,
+    ellipkRatio,
+    calcMicrostripZ0,
+    calcCpwgZ0,
+    calcDiffMicrostripZdiff,
+    calcIpc2152Metrics,
+    renderStackupCrossSectionSvg,
+    computeBoardHealthScore,
+    renderHealthRadarSvg,
+    generateHealthReportHtml,
+    extractRefsFromText,
+    renderSafeMarkdownLite,
   };
 });

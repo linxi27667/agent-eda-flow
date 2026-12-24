@@ -69,14 +69,14 @@ def _encode_png_rgba(width: int, height: int, rgba_rows: list[bytes]) -> bytes:
 def generate_swiss_logo_png(out_path: Path, size: int = 256) -> Path:
     """Render a crisp 256x256 1:1 Swiss Hardware Technical Monograph PCB mark as custom extension icon."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Palette aligned with DESIGN.md: deep solder-mask emerald (#0E6B47), ENIG copper (#C6862C),
-    # crisp ivory traces (#F6F5F0), and obsidian border frame (#141517).
-    bg = (14, 107, 71, 255)
-    bg_dark = (10, 78, 52, 255)
-    ivory = (246, 245, 240, 255)
-    copper = (212, 154, 62, 255)
-    border = (20, 21, 23, 255)
-    grid_c = (24, 126, 86, 255)
+    # Palette aligned with v4.0 monochrome Studio shell: obsidian PCB die (#18181B),
+    # matte zinc grid (#27272A), crisp chalk traces (#F4F4F5), and ENIG gold Pin-1/pads (#D4A03E).
+    bg = (24, 24, 27, 255)
+    bg_dark = (15, 15, 18, 255)
+    ivory = (244, 244, 245, 255)
+    copper = (212, 160, 62, 255)
+    border = (9, 9, 11, 255)
+    grid_c = (39, 39, 42, 255)
 
     def _px(x: int, y: int) -> tuple[int, int, int, int]:
         # Outer rounded card border (radius 34)

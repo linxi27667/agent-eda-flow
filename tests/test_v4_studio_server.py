@@ -143,3 +143,96 @@ def test_studio_server_full_lifecycle(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_studio_plugin_ping_projects_and_chat_cabin(tmp_path: Path) -> None:
+    captured_prompt: dict[str, str] = {}
+
+    def fake_transport(url: str, headers: dict, payload: dict, timeout: float) -> dict:
+        for msg in reversed(payload.get("messages") or []):
+            if msg.get("role") == "user":
+                captured_prompt["text"] = str(msg.get("content") or "")
+                break
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "建议检查 **U1** 旁的去耦电容 C12，并修复收费孔（<0.30mm）与倒置丝印。"
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 80, "completion_tokens": 40},
+        }
+
+    bk = StudioBackend(
+        workspace_root=tmp_path / "work",
+        config_dir=tmp_path / "cfg",
+        token="tok-chat-cabin-999",
+        transport=fake_transport,
+    )
+    bk.profile_store.save_config(
+        {
+            "architect_profile_id": "p1",
+            "worker_profile_id": "p1",
+            "budget_limit_cny": 5.0,
+            "profiles": [{"id": "p1", "preset": "deepseek", "model": "mock", "role": "both", "api_key": "sk-mock-0001"}],
+        }
+    )
+    server, _bk = create_studio_server(host="127.0.0.1", port=0, backend=bk)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Unauthenticated ping rejected
+        code, _ = _req(base, "GET", "/api/plugin/ping")
+        assert code == 403
+
+        # Authenticated ping succeeds with CORS header
+        req = urllib.request.Request(
+            f"{base}/api/plugin/ping",
+            headers={"X-AEF-Token": "tok-chat-cabin-999", "Origin": "https://pro.lceda.cn"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            ping = json.loads(resp.read().decode("utf-8"))
+            assert resp.headers.get("Access-Control-Allow-Origin") == "https://pro.lceda.cn"
+        assert ping["ok"] is True and ping["github_handle"] == "@linxi27667"
+
+        # Empty chat rejected with 400
+        code, _ = _req(base, "POST", "/api/plugin/chat", token="tok-chat-cabin-999", body={"message": "   "})
+        assert code == 400
+
+        # Missing token rejected with 403
+        code, _ = _req(base, "POST", "/api/plugin/chat", body={"message": "hi"})
+        assert code == 403
+
+        # Valid chat auto-creates project, forwards canvas + cockpit context, extracts refs & actions
+        code, chat = _req(
+            base,
+            "POST",
+            "/api/plugin/chat",
+            token="tok-chat-cabin-999",
+            body={
+                "message": "诊断一下这块板子",
+                "mode": "free",
+                "canvas_snapshot": {"doc": "CtrlBoard4L", "component_count": 48, "copper_layers": 4},
+                "cockpit_summary": {"score": 76, "grade": "B", "savings_rmb": 70},
+            },
+        )
+        assert code == 200 and chat["ok"] is True
+        assert chat["project_name"] == "CtrlBoard4L"
+        assert "U1" in chat["refs"] and "C12" in chat["refs"]
+        action_ids = {a["action"] for a in chat["suggested_actions"]}
+        assert "highlight_locate" in action_ids
+        assert "fix_microvias" in action_ids
+        assert "fix_silkscreen" in action_ids
+        assert "CtrlBoard4L" in captured_prompt["text"] and '"savings_rmb": 70' in captured_prompt["text"]
+
+        # /api/plugin/projects lists the auto-created project
+        code, projs = _req(base, "GET", "/api/plugin/projects", token="tok-chat-cabin-999")
+        assert code == 200 and len(projs["projects"]) == 1 and projs["projects"][0]["name"] == "CtrlBoard4L"
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -18,6 +18,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -59,6 +60,48 @@ ALLOWED_PLUGIN_ACTIONS = frozenset(
     }
 )
 ARTIFACT_EXTS = frozenset({".png", ".svg", ".jpg", ".jpeg", ".json", ".md", ".html", ".cir", ".h", ".csv", ".txt"})
+_PLUGIN_REF_RE = re.compile(r"\b(?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+\b")
+_PLUGIN_ACTION_KEYWORDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("fix_microvias", "检查并修复收费微孔", ("收费孔", "微孔", "microvia", "<0.30", "12/20")),
+    ("fix_silkscreen", "打开丝印医生一键修复", ("丝印", "倒置", "mirror", "silk")),
+    ("add_stitch_vias", "打开缝合地孔生成器", ("缝合地孔", "地孔", "stitch")),
+    ("add_keepout", "打开晶振/电感禁铺区", ("禁布区", "禁铺铜", "no-pour", "keepout")),
+    ("label_header_pins", "排针语义丝印一键标脚", ("排针", "标脚", "语义丝印")),
+    ("apply_rules", "一键灌入差分/等长规则", ("差分对", "等长", "阻抗规则")),
+)
+
+
+def _extract_plugin_suggestions(text: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract unique component designators and safe native EasyEDA actions from an AI reply."""
+    raw_text = str(text or "")
+    seen_refs: set[str] = set()
+    refs: list[str] = []
+    for match in _PLUGIN_REF_RE.findall(raw_text):
+        if match not in seen_refs:
+            seen_refs.add(match)
+            refs.append(match)
+            if len(refs) >= 16:
+                break
+
+    actions: list[dict[str, Any]] = []
+    if refs:
+        preview = ", ".join(refs[:5])
+        actions.append(
+            {
+                "action": "highlight_locate",
+                "label": f"画布标红定位 {preview}",
+                "params": {"refs": refs[:12]},
+            }
+        )
+    low = raw_text.lower()
+    seen_actions: set[str] = set()
+    for act_id, label, keywords in _PLUGIN_ACTION_KEYWORDS:
+        if act_id in seen_actions:
+            continue
+        if any(kw.lower() in low for kw in keywords):
+            seen_actions.add(act_id)
+            actions.append({"action": act_id, "label": label, "params": {}})
+    return refs, actions
 
 
 def _safe_json_bytes(obj: Any) -> bytes:
@@ -368,7 +411,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path.startswith("/api/plugin/"):
+            if parsed.path.startswith("/api/plugin/") or parsed.path == "/api/meta":
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self._write_plugin_cors()
                 self.send_header("Content-Length", "0")
@@ -397,7 +440,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     "last_seen": backend.plugin_last_seen,
                     "has_context": backend.plugin_context is not None,
                 }
-                self._send_json(HTTPStatus.OK, meta)
+                self._send_json(HTTPStatus.OK, meta, cors_plugin=True)
                 return
 
             if path == "/api/profiles":
@@ -424,6 +467,50 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 if not self._check_auth(require_token=True):
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "projects": backend.list_projects()})
+                return
+
+            if path == "/api/plugin/ping":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                with backend._lock:
+                    backend.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    proj_rows = [
+                        {
+                            "project_id": s.project_id,
+                            "name": s.name,
+                            "stage": s.state.get("stage", "requirements"),
+                            "copilot_mode": s.state.get("copilot_mode", "free"),
+                        }
+                        for s in backend.sessions.values()
+                    ]
+                meta = get_studio_metadata(mcp_tools_count=len(MCP_TOOLS))
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "studio_version": STUDIO_VERSION,
+                        "author": meta["author"],
+                        "github_handle": meta["github_handle"],
+                        "projects": proj_rows,
+                    },
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/projects":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                with backend._lock:
+                    proj_rows = [
+                        {
+                            "project_id": s.project_id,
+                            "name": s.name,
+                            "stage": s.state.get("stage", "requirements"),
+                            "copilot_mode": s.state.get("copilot_mode", "free"),
+                        }
+                        for s in backend.sessions.values()
+                    ]
+                self._send_json(HTTPStatus.OK, {"ok": True, "projects": proj_rows}, cors_plugin=True)
                 return
 
             if path == "/api/plugin/actions/poll":
@@ -564,6 +651,82 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     target._save_state()
                     target.events.publish("plugin_context", body)
                 self._send_json(HTTPStatus.OK, {"ok": True, "received": True}, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/chat":
+                message = str(body.get("message") or "").strip()
+                if not message:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "EMPTY_MESSAGE"},
+                        cors_plugin=True,
+                    )
+                    return
+                canvas_snapshot = body.get("canvas_snapshot") if isinstance(body.get("canvas_snapshot"), dict) else None
+                cockpit_summary = body.get("cockpit_summary") if isinstance(body.get("cockpit_summary"), dict) else None
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if sess is None:
+                    with backend._lock:
+                        if backend.sessions:
+                            sess = list(backend.sessions.values())[-1]
+                if sess is None:
+                    doc_name = str((canvas_snapshot or {}).get("doc") or "").strip()
+                    sess = backend.create_or_open_project(name=doc_name or "EasyEDA_Copilot")
+
+                backend.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                if canvas_snapshot:
+                    backend.plugin_context = canvas_snapshot
+                    sess.state["plugin_context"] = canvas_snapshot
+                    sess._save_state()
+                    sess.events.publish("plugin_context", canvas_snapshot)
+
+                req_mode = str(body.get("mode") or "").strip()
+                if req_mode in {"free", "strict"} and sess.state.get("copilot_mode") != req_mode:
+                    sess.set_copilot_mode(req_mode)
+
+                ctx_payload: dict[str, Any] = {}
+                if canvas_snapshot:
+                    ctx_payload["canvas"] = canvas_snapshot
+                if cockpit_summary:
+                    ctx_payload["cockpit"] = cockpit_summary
+                if ctx_payload:
+                    ctx_json = json.dumps(ctx_payload, ensure_ascii=False)[:2000]
+                    enriched_msg = f"[EasyEDA Pro 实时画布与体检上下文]\n{ctx_json}\n\n[用户提问]\n{message}"
+                else:
+                    enriched_msg = message
+
+                res = sess.run_turn(enriched_msg)
+                if res.get("ok"):
+                    reply_text = str(res.get("content") or "")
+                    refs, suggested_actions = _extract_plugin_suggestions(reply_text)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "project_id": sess.project_id,
+                            "project_name": sess.name,
+                            "copilot_mode": sess.state.get("copilot_mode", "free"),
+                            "status": res.get("status", "IDLE"),
+                            "content": reply_text,
+                            "refs": refs,
+                            "suggested_actions": suggested_actions,
+                            "usage": res.get("usage"),
+                        },
+                        cors_plugin=True,
+                    )
+                else:
+                    brake = res.get("brake") if isinstance(res.get("brake"), dict) else {}
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": False,
+                            "project_id": sess.project_id,
+                            "code": res.get("code") or res.get("status") or "ERROR",
+                            "message": res.get("message") or brake.get("reason") or "执行中断",
+                        },
+                        cors_plugin=True,
+                    )
                 return
 
             if path == "/api/plugin/actions":
