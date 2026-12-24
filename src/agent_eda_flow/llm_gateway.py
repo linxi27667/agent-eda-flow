@@ -545,6 +545,10 @@ def _gemini_tools_schema(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"functionDeclarations": decls}] if decls else []
 
 
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_RETRY_BACKOFF_S: tuple[float, ...] = (2.0, 5.0)
+
+
 def _default_http_json(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -553,12 +557,17 @@ def _default_http_json(url: str, headers: dict[str, str], payload: dict[str, Any
         headers={"Content-Type": "application/json", **headers},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+    for attempt in range(len(_RETRY_BACKOFF_S) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in _TRANSIENT_HTTP_CODES and attempt < len(_RETRY_BACKOFF_S):
+                time.sleep(_RETRY_BACKOFF_S[attempt])
+                continue
+            raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+    raise RuntimeError(f"HTTP retry exhausted for {url}")
 
 
 def _http_post_openai_stream(
@@ -577,71 +586,90 @@ def _http_post_openai_stream(
         headers={"Content-Type": "application/json", **headers},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "application/json" in ctype:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            finish_reason: str | None = None
-            tc_by_idx: dict[int, dict[str, Any]] = {}
-            usage_raw: dict[str, Any] = {}
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(chunk.get("usage"), dict):
-                    usage_raw = chunk["usage"]
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                c0 = choices[0]
-                if c0.get("finish_reason") is not None:
-                    finish_reason = c0.get("finish_reason")
-                delta = c0.get("delta") or {}
-                if delta.get("content"):
-                    piece = str(delta["content"])
-                    content_parts.append(piece)
-                    if stream_callback:
-                        stream_callback(piece)
-                if delta.get("reasoning_content"):
-                    reasoning_parts.append(str(delta["reasoning_content"]))
-                for tc in delta.get("tool_calls") or []:
-                    idx = int(tc.get("index", 0))
-                    slot = tc_by_idx.setdefault(
-                        idx,
-                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    if tc.get("id"):
-                        slot["id"] = str(tc["id"])
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["function"]["name"] += str(fn["name"])
-                    if fn.get("arguments"):
-                        slot["function"]["arguments"] += str(fn["arguments"])
-            msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
-            if reasoning_parts:
-                msg["reasoning_content"] = "".join(reasoning_parts)
-            if tc_by_idx:
-                msg["tool_calls"] = [tc_by_idx[k] for k in sorted(tc_by_idx)]
-            return {
-                "choices": [{"finish_reason": finish_reason, "message": msg}],
-                "usage": usage_raw,
-            }
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        # Some OpenAI-compatible relays reject stream_options; fall back to non-streaming JSON.
-        if exc.code == 400 and "stream_options" in body:
-            return _default_http_json(url, headers, {**payload, "stream": False}, timeout_s)
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+    read_timeout = min(65.0, float(timeout_s))
+    total_deadline = max(float(timeout_s), 180.0)
+    t0 = time.monotonic()
+    for attempt in range(len(_RETRY_BACKOFF_S) + 1):
+        streamed_any = False
+        try:
+            with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "application/json" in ctype:
+                    return json.loads(resp.read().decode("utf-8", errors="replace"))
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                finish_reason: str | None = None
+                tc_by_idx: dict[int, dict[str, Any]] = {}
+                usage_raw: dict[str, Any] = {}
+                for raw_line in resp:
+                    if time.monotonic() - t0 > total_deadline:
+                        raise TimeoutError(f"LLM stream exceeded total deadline ({total_deadline:.0f}s)")
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(body)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk.get("usage"), dict):
+                        usage_raw = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    c0 = choices[0]
+                    if c0.get("finish_reason") is not None:
+                        finish_reason = c0.get("finish_reason")
+                    delta = c0.get("delta") or {}
+                    if delta.get("content"):
+                        streamed_any = True
+                        piece = str(delta["content"])
+                        content_parts.append(piece)
+                        if stream_callback:
+                            stream_callback(piece)
+                    if delta.get("reasoning_content"):
+                        streamed_any = True
+                        reasoning_parts.append(str(delta["reasoning_content"]))
+                    for tc in delta.get("tool_calls") or []:
+                        streamed_any = True
+                        idx = int(tc.get("index", 0))
+                        slot = tc_by_idx.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc.get("id"):
+                            slot["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += str(fn["arguments"])
+                msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+                if reasoning_parts:
+                    msg["reasoning_content"] = "".join(reasoning_parts)
+                if tc_by_idx:
+                    msg["tool_calls"] = [tc_by_idx[k] for k in sorted(tc_by_idx)]
+                return {
+                    "choices": [{"finish_reason": finish_reason, "message": msg}],
+                    "usage": usage_raw,
+                }
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            # Some OpenAI-compatible relays reject stream_options; fall back to non-streaming JSON.
+            if exc.code == 400 and "stream_options" in body:
+                return _default_http_json(url, headers, {**payload, "stream": False}, timeout_s)
+            if (
+                exc.code in _TRANSIENT_HTTP_CODES
+                and not streamed_any
+                and attempt < len(_RETRY_BACKOFF_S)
+                and (time.monotonic() - t0 + _RETRY_BACKOFF_S[attempt]) < total_deadline
+            ):
+                time.sleep(_RETRY_BACKOFF_S[attempt])
+                continue
+            raise RuntimeError(f"HTTP {exc.code} from {url}: {body[:400]}") from exc
+    raise RuntimeError(f"HTTP stream retry exhausted for {url}")
 
 
 def _extract_usage_4d(protocol: str, raw_usage: dict[str, Any] | None) -> dict[str, int]:
@@ -697,7 +725,7 @@ def chat_completion(
     tools: list[dict[str, Any]] | None = None,
     stream_callback: StreamCallback | None = None,
     timeout_s: float = 180.0,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
     transport: TransportFn | None = None,
 ) -> dict[str, Any]:
     """Execute one unified LLM turn across OpenAI / Anthropic / Gemini protocols.

@@ -502,9 +502,13 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
         return {"ok": False, "error": "Component identifier (LCSC C-code or MPN) is required"}
 
     ident_up = ident.upper()
-    if not live:
-        cached = find_verified_device_pinout(ident)
-        if cached is not None:
+    is_explicit_lcsc = ident_up.startswith("C") and ident_up[1:].isdigit()
+    cached = find_verified_device_pinout(ident)
+    cached_lcsc = str((cached or {}).get("lcsc") or "").upper()
+    # Always prefer authoritative verified non-C99 snapshot over live community C99* clones,
+    # unless the caller asked for a DIFFERENT explicit LCSC C-code!
+    if cached is not None and not re.match(r"^C99\d{6,}$", cached_lcsc):
+        if (not live) or (not is_explicit_lcsc) or (cached_lcsc == ident_up):
             return {
                 "ok": True,
                 "source": "verified_sys_lib_snapshot",
@@ -517,6 +521,19 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                 "pinCount": len(cached.get("pins") or []),
                 "pins": cached.get("pins") or [],
             }
+    elif not live and cached is not None:
+        return {
+            "ok": True,
+            "source": "verified_sys_lib_snapshot",
+            "mpn": cached["mpn"],
+            "lcsc": cached.get("lcsc"),
+            "deviceUuid": cached.get("uuid"),
+            "footprintName": cached.get("footprintName"),
+            "autoFootprint": cached.get("autoFootprint"),
+            "pin_count": len(cached.get("pins") or []),
+            "pinCount": len(cached.get("pins") or []),
+            "pins": cached.get("pins") or [],
+        }
     # Fast-path for verified 2-pin passives in standard catalog (0.001s vs 8.7s!)
     from .parts_catalog import _load_merged_catalog_parts
     for pt in _load_merged_catalog_parts():
@@ -567,6 +584,19 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                 for p in (val.get("pins") or [])
             ],
         }
+        if re.match(r"^C99\d{6,}$", str(out_res.get("lcsc") or "").upper()) and cached is not None and not re.match(r"^C99\d{6,}$", cached_lcsc):
+            return {
+                "ok": True,
+                "source": "verified_sys_lib_snapshot",
+                "mpn": cached["mpn"],
+                "lcsc": cached.get("lcsc"),
+                "deviceUuid": cached.get("uuid"),
+                "footprintName": cached.get("footprintName"),
+                "autoFootprint": cached.get("autoFootprint"),
+                "pin_count": len(cached.get("pins") or []),
+                "pinCount": len(cached.get("pins") or []),
+                "pins": cached.get("pins") or [],
+            }
         pcache = _load_pins_cache()
         pcache[ident.upper()] = out_res
         if out_res.get("lcsc"):

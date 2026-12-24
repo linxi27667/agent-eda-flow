@@ -32,7 +32,8 @@
 
   const INTENT_PROMPTS = {
     engine_build_demo: "请严格按 agent-eda-flow 6 阶段流程，从零设计并编译一块名为 AgentEDA_Carbon_Demo 的 2 层演示板（Type-C 5V 输入、AMS1117-3.3 稳压、输入 10uF、输出 10uF + 100nF、1k 限流电阻、LED 电源指示灯、4P 排针 +3V3/5V/GND/LED_A）：1) 先查真实立创料号与物理脚序；2) 用 eda_sch_build（preset='carbon-a4'，带黑色虚线模块框）编译原理图并补右侧红字布局建议面板（eda_sch_panel），跑 eda_sch_audit(strict_opc=true, strict_visual=true)；3) 跑 eda_plan_init + eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)；4) 跑 eda_pcb_route(engine='builtin', with_fanout_and_pour=true)；5) 跑 eda_ground_stitch + eda_pcb_silk_align；6) 跑 eda_pcb_audit 与 eda_client_verify(run_sch_drc=true, run_pcb_drc=true, rebuild_pours=true) 并汇报实测结果。严禁调用嘉立创原生自动布局或自动布线。",
-    engine_deep_audit: "导出当前板卡 .epro2 至本机 AgentEDA-Flow 引擎，执行 P1–P15 PCB 工业审计、IPC-2152 电源完整性、原理图 9 门禁与 PinMux 深度体检。",
+    engine_pcb_pipeline: "对当前原理图/工程运行确定性 4 层规则 PCB 流水线（eda_plan_init → eda_pcb_place → eda_pcb_route → eda_ground_stitch → eda_pcb_silk_align → eda_pcb_audit）并自动导回 PCB。",
+    engine_deep_audit: "导出当前板卡 .epro2 至本机 AgentEDA-Flow 引擎，执行 P1–P15 PCB 工业审计、IPC-2152 电源完整性、原理图 10 门禁、芯片电源图规则与 PinMux 深度体检。",
     engine_reroute: "请对当前已上传的 active_board_path 板卡执行规则驱动重排与重布（禁止重跑 eda_sch_build、禁止调用嘉立创原生自动布线）：先跑 eda_plan_init + eda_pcb_audit 诊断现状，再用 eda_pcb_place(auto_plan=true) + eda_pcb_route(engine='builtin', with_fanout_and_pour=true) + eda_ground_stitch + eda_pcb_silk_align，最后跑 eda_pcb_audit 与 eda_client_verify 汇报结果并输出至 project_dir 内新路径。",
     audit_and_fix: "请对当前 PCB 做完整 DRC 与 DFM/省费体检，检查收费微孔(<0.30mm)、倒置丝印和板框尺寸；如果有安全可修项，直接修复并汇报前后对比。",
     sch_pins: "请扫描当前原理图网表，检查单端悬空网和网名拼写相似错误，并生成 C11 board_pins.h 引脚定义。",
@@ -1468,12 +1469,21 @@
         return { ok: false, error: "importProjectByProjectFile 未返回新工程 UUID（请确认嘉立创处于全在线状态）" };
       }
       lastImportedBoardInfo = { uuid: imported.uuid, name: imported.friendlyName || saveName };
-      const opened = await openProjectDoc(imported.uuid, openDoc || "pcb");
+      let resolvedDoc = openDoc || "auto";
+      if (resolvedDoc === "auto") {
+        const pcbsCheck = (EDA.dmt_Pcb && await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || [];
+        resolvedDoc = pcbsCheck.length ? "pcb" : "sch";
+      }
+      let opened = await openProjectDoc(imported.uuid, resolvedDoc);
+      if (!opened.ok && resolvedDoc === "pcb") {
+        opened = await openProjectDoc(imported.uuid, "sch");
+      }
       return {
         ok: true,
         project_uuid: imported.uuid,
         friendly_name: imported.friendlyName || saveName,
         opened_doc: opened.ok ? opened.doc : null,
+        opened_kind: opened.ok ? opened.kind : null,
         open_note: opened.ok ? "" : opened.error,
       };
     } catch (err) {
@@ -1868,20 +1878,32 @@
   }
 
   async function runEngineDeepAudit(ui) {
-    const s1 = ui.addStep("正在导出当前工程 .epro2 并上传至 AgentEDA 引擎...");
-    const up = await uploadActiveBoardToEngine();
-    if (!up || !up.ok) {
-      s1.done(false, (up && up.error) || "导出/上传失败");
-      ui.setMarkdown("### 无法上传当前板卡\n" + ((up && up.error) || "请先在嘉立创 EDA 打开工程文档。"), "warn");
-      ui.setActions({ showRetry: true, showBackHome: true });
-      return;
+    const s1 = engineProjectId
+      ? ui.addStep("同步当前工程（如已在 Studio 编译可直接体检）...")
+      : ui.addStep("正在导出当前工程 .epro2 并上传至 AgentEDA 引擎...");
+    let targetPid = engineProjectId;
+    let targetBoardPath = "";
+    let targetName = engineProjectName;
+    if (!targetPid) {
+      const up = await uploadActiveBoardToEngine();
+      if (!up || !up.ok) {
+        s1.done(false, (up && up.error) || "导出/上传失败");
+        ui.setMarkdown("### 无法上传当前板卡\n" + ((up && up.error) || "请先在嘉立创 EDA 打开工程文档，或点击顶部「拉取工程」绑定 Studio 工程。"), "warn");
+        ui.setActions({ showRetry: true, showBackHome: true });
+        return;
+      }
+      targetPid = up.project_id;
+      targetBoardPath = up.board_path || "";
+      targetName = up.project_name || targetName;
+      s1.done(true, "已上传 " + Math.round((up.size_bytes || 0) / 1024) + " KB -> " + targetName);
+    } else {
+      s1.done(true, "复用已绑定工程 -> " + (targetName || targetPid));
     }
-    s1.done(true, "已上传 " + Math.round((up.size_bytes || 0) / 1024) + " KB -> " + up.project_name);
 
-    const s2 = ui.addStep("运行 P1–P15 PCB 审计、IPC-2152 电源完整性、原理图 9 门禁与 PinMux...");
+    const s2 = ui.addStep("运行 P1–P15 PCB 审计、IPC-2152、原理图 10 门禁、电源图规则与 PinMux...");
     const aud = await engineRequest("/api/plugin/engine/audit_board", "POST", {
-      project_id: up.project_id,
-      board_path: up.board_path,
+      project_id: targetPid,
+      board_path: targetBoardPath || undefined,
     });
     if (!aud || !aud.ok) {
       s2.done(false, (aud && aud.error) || "审计失败");
@@ -1892,28 +1914,43 @@
     const pcb = aud.pcb_audit || {};
     const pi = aud.power_integrity || {};
     const sch = aud.schematic_audit || {};
+    const schSum = sch.summary || {};
+    const pg = aud.power_graph || {};
     const pm = aud.pinmux || {};
-    s2.done(pcb.verdict !== "FAIL" && sch.verdict !== "FAIL", "PCB=" + (pcb.verdict || "UNMEASURED") + " · SCH=" + (sch.verdict || "UNMEASURED"));
+    s2.done(
+      pcb.verdict !== "FAIL" && sch.verdict !== "FAIL" && pg.verdict !== "FAIL",
+      "SCH=" + (sch.verdict || "UNMEASURED") + " · PG=" + (pg.verdict || "UNMEASURED") + " · PCB=" + (pcb.verdict || "UNMEASURED")
+    );
     ui.collapseTrace();
 
+    const schDetail = schSum.error_count != null
+      ? ("（错误 " + schSum.error_count + " / 标志压线 " + (schSum.total_flag_collisions || 0) + " / 引脚区交叉 " + (schSum.total_pin_zone_wire_crossings || 0) + "）")
+      : "";
+    const pgDetail = pg.rules_evaluated != null
+      ? ("（核查 " + pg.rules_evaluated + " 规则 / 问题 " + ((pg.findings || []).length) + "）")
+      : "";
     const lines = [
       "### AgentEDA 53 工具引擎深度体检",
+      "- **原理图 10 门禁**：**" + (sch.verdict || "UNMEASURED") + "**" + schDetail + (sch.delivery_ready ? " · 可交付" : ""),
+      "- **芯片电源图规则（power_graph）**：**" + (pg.verdict || "UNMEASURED") + "**" + pgDetail,
       "- **PCB 15 门禁**：**" + (pcb.verdict || "UNMEASURED") + "**" + (pcb.error_count != null ? ("（错误 " + pcb.error_count + " / 告警 " + (pcb.warning_count || 0) + "）") : ""),
       "- **IPC-2152 电源完整性**：**" + (pi.verdict || "UNMEASURED") + "**" + (pi.rails_count != null ? ("（核查 " + pi.rails_count + " 轨）") : ""),
-      "- **原理图 9 门禁**：**" + (sch.verdict || "UNMEASURED") + "**" + (sch.delivery_ready ? " · 可交付" : ""),
       "- **MCU PinMux**：**" + (pm.verdict || "UNMEASURED") + "**",
     ];
     const topFindings = Array.isArray(pcb.findings) ? pcb.findings.slice(0, 8) : [];
     if (topFindings.length) {
       lines.push("", "**重点待修项**：");
       topFindings.forEach((f) => {
-        lines.push("- `[" + (f.gate || f.code || "CHECK") + "]` " + (f.target || f.ref || "") + " " + String(f.message || "").slice(0, 90));
+        const fTxt = String(f.message || f.msg || f.detail || "").slice(0, 90);
+        const fRef = String(f.target || f.ref || f.designator || "");
+        lines.push("- `[" + (f.gate || f.code || "CHECK") + "]` " + fRef + (fTxt ? (" " + fTxt) : ""));
       });
     }
     if (Array.isArray(aud.refs) && aud.refs.length) {
       lines.push("", "点击位号高亮定位：" + aud.refs.slice(0, 10).join(" "));
     }
-    ui.setMarkdown(lines.join("\n"), pcb.verdict === "FAIL" ? "warn" : null);
+    const anyFail = pcb.verdict === "FAIL" || sch.verdict === "FAIL" || pg.verdict === "FAIL";
+    ui.setMarkdown(lines.join("\n"), anyFail ? "warn" : null);
     ui.setActions({
       showBackHome: true,
       customButtons: (Array.isArray(aud.refs) && aud.refs.length)
@@ -1926,6 +1963,7 @@
     let cursor = startAfterId || 0;
     const stepByCall = new Map();
     let finalMd = "";
+    let hasError = false;
     let lastSnap = null;
     const deadline = Date.now() + 10 * 60 * 1000;
 
@@ -1962,13 +2000,18 @@
           else ui.addStep(txt).done(ok, txt);
         } else if (ev.type === "assistant_message" && d.content) {
           finalMd = String(d.content);
+          hasError = false;
           ui.setMarkdown(finalMd);
         } else if (ev.type === "usage_update") {
           const headTime = ui.card.querySelector(".msg-asst-head .num");
-          const tot = (Number(d.prompt_tokens) || 0) + (Number(d.completion_tokens) || 0);
-          if (headTime && tot > 0) headTime.textContent = nowTimeStr() + " · " + tot.toLocaleString() + " tok";
+          const badge = Core.formatUsageBadge(d);
+          if (headTime && badge) headTime.textContent = nowTimeStr() + " · " + badge;
         } else if (ev.type === "error") {
+          hasError = true;
           finalMd = "### 引擎执行报错\n" + String(d.message || d.code || "未知错误");
+          if (/502|503|504|429/.test(finalMd)) {
+            finalMd += "\n\n> 上游模型网关临时故障，请稍后重试，或点击右上角切换模型配置。你也可以直接使用「一键跑 4 层规则 PCB」「深度体检」等零 LLM 依赖能力。";
+          }
           ui.setMarkdown(finalMd, "err");
         } else if (ev.type === "brake_triggered") {
           finalMd = "### 引擎已自动刹车（" + esc(d.kind || "brake") + "）\n" + String(d.message || "") + (d.suggestion ? ("\n\n> " + d.suggestion) : "");
@@ -1990,7 +2033,12 @@
             });
             box.remove();
             if (action === "approve") {
-              await pollEngineTurn(projectId, cursor, ui);
+              const cont = await pollEngineTurn(projectId, cursor, ui);
+              if (cont.snap && cont.snap.has_exportable_board && el("chkAutoImport") && el("chkAutoImport").checked) {
+                const sImpG = ui.addStep("计划门已通过，正在自动导回 .epro2 至嘉立创 EDA...");
+                const impG = await pullAndImportEngineBoard("auto", sImpG);
+                sImpG.done(Boolean(impG && impG.ok), impG && impG.ok ? ("已打开 " + (impG.opened_doc || impG.friendly_name)) : ((impG && impG.error) || "导回失败"));
+              }
             }
           });
         }
@@ -2002,11 +2050,128 @@
         if (!lastSnap.busy) break;
       }
     }
-    return { finalMd, snap: lastSnap, lastEventId: cursor };
+    return { finalMd, hasError, snap: lastSnap, lastEventId: cursor };
+  }
+
+  async function runEnginePcbPipeline(ui) {
+    let targetPid = engineProjectId;
+    let uploaded = null;
+    if (!targetPid) {
+      const sUp = ui.addStep("导出当前工程 .epro2 上传至 AgentEDA 引擎...");
+      uploaded = await uploadActiveBoardToEngine();
+      if (!uploaded || !uploaded.ok) {
+        sUp.done(false, (uploaded && uploaded.error) || "导出/上传失败");
+        ui.setMarkdown("### 无法启动 4 层规则 PCB 流水线\n" + ((uploaded && uploaded.error) || "请先打开工程或点击顶部「拉取工程」绑定 Studio 工程。"), "warn");
+        ui.setActions({ showRetry: true, showBackHome: true });
+        return;
+      }
+      targetPid = uploaded.project_id;
+      sUp.done(true, "已上传 " + Math.round((uploaded.size_bytes || 0) / 1024) + " KB");
+    }
+    const sStart = ui.addStep("启动确定性 4 层规则 PCB 流水线（零 LLM 依赖）...");
+    const startRes = await engineRequest("/api/plugin/engine/run_pcb_pipeline", "POST", {
+      project_id: targetPid,
+      board_path: (uploaded && uploaded.board_path) || undefined,
+      layer_count: 4,
+      stackup: "JLC04161H-7628",
+      corner_radius_mil: 118,
+      route_engine: "builtin",
+    });
+    if (!startRes || !startRes.ok) {
+      sStart.done(false, (startRes && startRes.error) || "启动失败");
+      ui.setMarkdown("### 启动 4 层规则 PCB 失败\n" + ((startRes && startRes.error) || "未知错误"), "err");
+      ui.setActions({ showRetry: true, showBackHome: true });
+      return;
+    }
+    engineProjectId = startRes.project_id;
+    engineProjectName = startRes.project_name || engineProjectName;
+    sStart.done(true, "工程 " + engineProjectName + " · JLC04161H-7628");
+    const polled = await pollEngineTurn(engineProjectId, Number(startRes.last_event_id) || 0, ui);
+    ui.collapseTrace();
+    const customButtons = [];
+    if (!polled.hasError && el("chkAutoImport") && el("chkAutoImport").checked && !stopRequested) {
+      const sImp = ui.addStep("正在自动导回布好的 4 层 .epro2 至嘉立创 EDA...");
+      const imp = await pullAndImportEngineBoard("pcb", sImp);
+      if (imp && imp.ok) {
+        sImp.done(true, "已导入 " + imp.friendly_name + (imp.opened_doc ? (" · 已打开 " + imp.opened_doc) : ""));
+        customButtons.push(
+          { label: "切到原理图", onClick: () => openProjectDoc(imp.project_uuid, "sch") },
+          { label: "切到 PCB", primary: true, onClick: () => openProjectDoc(imp.project_uuid, "pcb") }
+        );
+      } else {
+        sImp.done(false, (imp && imp.error) || "导回失败");
+        customButtons.push({
+          label: "重试导回 PCB",
+          primary: true,
+          onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("pcb"); btn.disabled = false; },
+        });
+      }
+    }
+    if (polled.finalMd) ui.setMarkdown(polled.finalMd, polled.hasError ? "err" : null);
+    ui.setActions({ showRetry: polled.hasError, showBackHome: true, customButtons });
+  }
+
+  async function pullLatestStudioProjectToEasyEda() {
+    if (isRunning) return;
+    if (!isEngineConnected()) {
+      toast("请先配对本机 AgentEDA 引擎");
+      openSettingsModal();
+      return;
+    }
+    stopRequested = false;
+    setRunningState(true);
+    appendUserMessage("从本机 Studio 拉取工程并打开");
+    const ui = createAssistantCard(() => pullLatestStudioProjectToEasyEda());
+    try {
+      const s1 = ui.addStep("正在读取 Studio 工程列表...");
+      const listRes = await engineRequest("/api/plugin/engine/projects", "GET", null);
+      const projs = (listRes && Array.isArray(listRes.projects)) ? listRes.projects : [];
+      if (!projs.length) {
+        s1.done(false, "Studio 暂无工程");
+        ui.setMarkdown("### 暂无可拉取工程\n请先在 Studio 或插件内新建工程。", "warn");
+        ui.setActions({ showBackHome: true });
+        return;
+      }
+      const chosen = projs.slice().reverse().find((p) => p.has_exportable_board) || projs[projs.length - 1];
+      engineProjectId = chosen.project_id;
+      engineProjectName = chosen.name;
+      engineExportable = Boolean(chosen.has_exportable_board);
+      updateEngineStageUi(chosen.stage, chosen.stage_label);
+      s1.done(true, "已绑定：" + chosen.name + "（共 " + projs.length + " 个工程）");
+      const s2 = ui.addStep("正在导出并导入 .epro2 至嘉立创 EDA...");
+      const imp = await pullAndImportEngineBoard("auto", s2);
+      if (imp && imp.ok) {
+        s2.done(true, "已打开 " + (imp.opened_doc || imp.friendly_name));
+        ui.collapseTrace();
+        ui.setMarkdown(
+          "### 已从 Studio 拉取并打开：**" + esc(imp.friendly_name) + "**\n" +
+          "- 已绑定工程 ID：`" + esc(engineProjectId) + "`\n" +
+          "- 打开文档：**" + esc(imp.opened_doc || "未自动打开") + "**\n\n" +
+          "下一步可直接点 **「当前板 15 门禁 + PI 深度体检」** 或 **「从当前原理图一键跑 4 层规则 PCB」**。"
+        );
+        ui.setActions({
+          showBackHome: true,
+          customButtons: [
+            { label: "切到原理图", onClick: () => openProjectDoc(imp.project_uuid, "sch") },
+            { label: "切到 PCB", primary: true, onClick: () => openProjectDoc(imp.project_uuid, "pcb") },
+          ],
+        });
+      } else {
+        s2.done(false, (imp && imp.error) || "导回失败");
+        ui.setMarkdown("### 拉取 .epro2 失败\n" + ((imp && imp.error) || "未知错误"), "err");
+        ui.setActions({ showRetry: true, showBackHome: true });
+      }
+    } catch (err) {
+      ui.setMarkdown(formatLlmNetError(err, copilotCfg.mode), "err");
+      ui.setActions({ showRetry: true, showBackHome: true });
+    } finally {
+      setRunningState(false);
+      await refreshBoardCtxBar();
+    }
   }
 
   async function runEnginePrompt(text, intentId, ui) {
-    const isFromScratch = intentId === "engine_build_demo";
+    const isFromScratch = intentId === "engine_build_demo" || (!intentId && Core.isFromScratchDesignPrompt(text));
     let uploaded = null;
     if (!isFromScratch) {
       const st = await detectActiveDocState();
@@ -2026,7 +2191,7 @@
     const startRes = await engineRequest("/api/plugin/engine/chat", "POST", {
       project_id: isFromScratch ? undefined : (engineProjectId || undefined),
       new_project: isFromScratch,
-      project_name: isFromScratch ? "AgentEDA_Carbon_Demo" : undefined,
+      project_name: intentId === "engine_build_demo" ? "AgentEDA_Carbon_Demo" : undefined,
       message: text,
       mode: engineCopilotMode,
       board_path: (uploaded && uploaded.board_path) || undefined,
@@ -2045,11 +2210,11 @@
     const snap = polled.snap || {};
     const customButtons = [];
 
-    if (snap.has_exportable_board) {
+    if (snap.has_exportable_board && !polled.hasError) {
       const autoImp = el("chkAutoImport") && el("chkAutoImport").checked;
       if (autoImp && !stopRequested && snap.status !== "WAITING_CONFIRMATION" && snap.status !== "WAITING_USER") {
         const sImp = ui.addStep("准备导回 .epro2 至嘉立创 EDA...");
-        const imp = await pullAndImportEngineBoard("pcb", sImp);
+        const imp = await pullAndImportEngineBoard("auto", sImp);
         if (imp && imp.ok) {
           sImp.done(true, "已导入 " + imp.friendly_name + (imp.opened_doc ? (" · 已打开 " + imp.opened_doc) : ""));
           customButtons.push(
@@ -2072,9 +2237,9 @@
       }
     }
 
-    if (polled.finalMd) ui.setMarkdown(polled.finalMd);
+    if (polled.finalMd) ui.setMarkdown(polled.finalMd, polled.hasError ? "err" : null);
     else ui.setMarkdown("引擎本轮已结束（状态：**" + (snap.status || "IDLE") + "**）。");
-    ui.setActions({ showBackHome: true, customButtons });
+    ui.setActions({ showRetry: polled.hasError, showSettings: polled.hasError, showBackHome: true, customButtons });
   }
 
   async function runUserPrompt(userText, fallbackIntentId) {
@@ -2112,6 +2277,10 @@
         await runEngineDeepAudit(ui);
         return;
       }
+      if (fallbackIntentId === "engine_pcb_pipeline") {
+        await runEnginePcbPipeline(ui);
+        return;
+      }
 
       await runEnginePrompt(text, fallbackIntentId, ui);
     } catch (err) {
@@ -2135,6 +2304,9 @@
     });
   });
 
+  if (el("btnPullStudioProj")) {
+    el("btnPullStudioProj").addEventListener("click", pullLatestStudioProjectToEasyEda);
+  }
   document.querySelectorAll(".intent-card").forEach((btn) => {
     btn.addEventListener("click", () => {
       const intentId = btn.dataset.intent;

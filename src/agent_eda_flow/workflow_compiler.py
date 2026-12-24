@@ -1504,6 +1504,7 @@ def build_agent_roadmap(
             progress_assessment = {
                 "entry_mode": "greenfield_from_zero",
                 "start_at_phase": 0,
+                "recommended_next_command": "eda_sch_build(spec=..., out_dir='<project_dir>/board_eprj3', use_client_lib='auto')",
                 "note": "empty_workspace",
             }
     entry_branches = {
@@ -1704,5 +1705,5 @@ def build_agent_roadmap(
         out["progress_assessment"] = progress_assessment
         out["entry_mode"] = progress_assessment["entry_mode"]
         out["start_at_phase"] = progress_assessment["start_at_phase"]
-        out["recommended_next_command"] = progress_assessment["recommended_next_command"]
+        out["recommended_next_command"] = progress_assessment.get("recommended_next_command", "")
     return out

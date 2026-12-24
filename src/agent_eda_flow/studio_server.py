@@ -541,6 +541,28 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/api/plugin/engine/projects":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                with backend._lock:
+                    rows = []
+                    for s in backend.sessions.values():
+                        sn = s.snapshot()
+                        rows.append(
+                            {
+                                "project_id": s.project_id,
+                                "name": s.name,
+                                "stage": sn.get("stage", "requirements"),
+                                "stage_label": sn.get("stage_label", "需求"),
+                                "busy": bool(sn.get("busy")),
+                                "has_exportable_board": bool(sn.get("has_exportable_board")),
+                                "active_board_path": sn.get("active_board_path"),
+                                "project_dir": str(s.project_dir),
+                            }
+                        )
+                self._send_json(HTTPStatus.OK, {"ok": True, "projects": rows}, cors_plugin=True)
+                return
+
             if path == "/api/plugin/engine/poll":
                 if not self._check_auth(require_token=True, is_plugin=True):
                     return
@@ -1044,10 +1066,186 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, exp, cors_plugin=True)
                 return
 
+            if path == "/api/plugin/engine/run_pcb_pipeline":
+                from .mcp_server import dispatch_tool as _mcp_dispatch
+
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                if sess.snapshot().get("busy"):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"ok": False, "error": "PROJECT_BUSY"},
+                        cors_plugin=True,
+                    )
+                    return
+                req_board = str(body.get("board_path") or "").strip()
+                target = Path(req_board).resolve() if req_board else (
+                    Path(str(sess.state["active_board_path"])).resolve()
+                    if sess.state.get("active_board_path")
+                    else None
+                )
+                if target is None or not target.exists():
+                    eprj_hits = sorted(
+                        sess.project_dir.rglob("*.eprj3"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if eprj_hits:
+                        target = eprj_hits[0].parent.resolve()
+                if target is None or not target.exists():
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": False, "error": "NO_ACTIVE_BOARD"},
+                        cors_plugin=True,
+                    )
+                    return
+                if not (_is_within(target, sess.project_dir) or _is_within(target, sess.run_dir)):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "BOARD_PATH_OUT_OF_SCOPE"},
+                        cors_plugin=True,
+                    )
+                    return
+
+                layer_count = int(body.get("layer_count") or 4)
+                stackup = str(body.get("stackup") or "JLC04161H-7628").strip()
+                corner_radius_mil = float(body.get("corner_radius_mil") or 118.0)
+                route_engine = str(body.get("route_engine") or "builtin").strip()
+                start_last_id = int(sess.events.replay_since(0, limit=5000)[-1]["id"]) if sess.events.replay_since(0, limit=1) else 0
+                sess.state["active_board_path"] = str(target)
+                sess._save_state()
+
+                def _run_det_pcb() -> None:
+                    sess._busy = True
+                    sess.state["status"] = "RUNNING"
+                    sess._cancel_flag.clear()
+                    plan_path = str(target / "board_plan.json")
+                    steps: list[tuple[str, str, dict[str, Any]]] = [
+                        ("plan", "eda_plan_init", {"project_path": str(target), "out_path": plan_path, "layers": layer_count, "stackup": stackup}),
+                        ("pcb_place", "eda_pcb_place", {"project_path": str(target), "plan_path": plan_path, "auto_plan": True, "auto_resize_board": True, "corner_radius_mil": corner_radius_mil}),
+                        ("pcb_route", "eda_pcb_route", {"project_path": str(target), "engine": route_engine, "with_fanout_and_pour": True}),
+                        ("pcb_route", "eda_ground_stitch", {"project_path": str(target)}),
+                        ("pcb_route", "eda_pcb_silk_align", {"project_path": str(target)}),
+                        ("verify", "eda_pcb_audit", {"project_path": str(target)}),
+                    ]
+                    results_map: dict[str, Any] = {}
+                    lines: list[str] = ["### 确定性 4 层规则 PCB 流水线完成"]
+                    failed_step: str | None = None
+                    try:
+                        for st_stage, tname, targs in steps:
+                            if sess._cancel_flag.is_set():
+                                failed_step = "CANCELLED"
+                                break
+                            sess.state["stage"] = st_stage
+                            sess.events.publish("stage_changed", {"stage": st_stage, "label": STAGE_LABELS.get(st_stage, st_stage)})
+                            cid = f"det_{uuid.uuid4().hex[:8]}"
+                            sess.events.publish("tool_start", {"call_id": cid, "name": tname, "args": targs})
+                            t0 = time.monotonic()
+                            try:
+                                raw_out = _mcp_dispatch(tname, targs)
+                                dur = int((time.monotonic() - t0) * 1000)
+                                out_d = raw_out if isinstance(raw_out, dict) else {"result": raw_out}
+                                results_map[tname] = out_d
+                                verdict = "PASS"
+                                if out_d.get("ok") is False or out_d.get("error"):
+                                    verdict = "FAIL"
+                                elif tname == "eda_pcb_audit" and out_d.get("passed") is False:
+                                    verdict = "WARN"
+                                summ = ""
+                                if tname == "eda_pcb_place":
+                                    ls = out_d.get("layout_score")
+                                    if isinstance(ls, dict):
+                                        summ = f"评分 {ls.get('score', '-')} ({ls.get('grade', '-')}) · {ls.get('board_mm', '')}"
+                                    else:
+                                        summ = f"评分 {ls if ls is not None else '-'}"
+                                elif tname == "eda_pcb_route":
+                                    summ = f"布通率 {out_d.get('routing_completion_pct', '-')}% / 飞线 {out_d.get('remaining_ratlines', '-')}"
+                                elif tname == "eda_ground_stitch":
+                                    summ = f"地孔 +{out_d.get('vias_added', out_d.get('created_count', '-'))}"
+                                elif tname == "eda_pcb_silk_align":
+                                    summ = f"丝印对齐 {out_d.get('updated_count', out_d.get('aligned', '-'))}"
+                                elif tname == "eda_pcb_audit":
+                                    fnds = list(out_d.get("findings") or [])
+                                    errs = len([f for f in fnds if str(f.get("severity", "")).lower() in {"error", "fail", "critical"}])
+                                    summ = f"P1–P15 错误 {errs} / 总告警 {len(fnds)}"
+                                else:
+                                    summ = str(out_d.get("stackup") or "完成")[:48]
+                                sess.events.publish("tool_end", {"call_id": cid, "name": tname, "verdict": verdict, "duration_ms": dur, "summary": summ})
+                                if verdict == "FAIL" and tname == "eda_plan_init":
+                                    failed_step = f"{tname}: {str(out_d.get('error') or summ)[:180]}"
+                                    break
+                            except Exception as exc:
+                                dur = int((time.monotonic() - t0) * 1000)
+                                sess.events.publish("tool_end", {"call_id": cid, "name": tname, "verdict": "FAIL", "duration_ms": dur, "summary": str(exc)[:140]})
+                                if tname in {"eda_plan_init", "eda_pcb_place"}:
+                                    failed_step = f"{tname}: {str(exc)[:180]}"
+                                    break
+                                results_map[tname] = {"ok": False, "error": str(exc)[:200]}
+
+                        if failed_step == "CANCELLED":
+                            sess.state["status"] = "IDLE"
+                            sess.events.publish("assistant_message", {"content": "已按请求停止 PCB 规则流水线。"})
+                        elif failed_step:
+                            sess.state["status"] = "ERROR"
+                            sess.events.publish("error", {"code": "PCB_PIPELINE_FAILED", "message": failed_step})
+                        else:
+                            pl = results_map.get("eda_pcb_place") or {}
+                            pl_ls = pl.get("layout_score")
+                            pl_txt = (
+                                f"**{pl_ls.get('score', 'UNMEASURED')} / {pl_ls.get('grade', '-')}**"
+                                + (f"（`{pl_ls.get('board_mm')}`，硬阻断={bool(pl_ls.get('hard_blocked'))}）" if pl_ls.get("board_mm") else "")
+                                if isinstance(pl_ls, dict)
+                                else f"**{pl_ls if pl_ls is not None else 'UNMEASURED'}**"
+                            )
+                            rt = results_map.get("eda_pcb_route") or {}
+                            gs = results_map.get("eda_ground_stitch") or {}
+                            sk = results_map.get("eda_pcb_silk_align") or {}
+                            pa = results_map.get("eda_pcb_audit") or {}
+                            fnds = list(pa.get("findings") or [])
+                            errs = len([f for f in fnds if str(f.get("severity", "")).lower() in {"error", "fail", "critical"}])
+                            lines.extend([
+                                f"- **层数 / 叠层**：`{layer_count}L / {stackup}`",
+                                f"- **规则布局评分**：{pl_txt}",
+                                f"- **布线引擎（{route_engine}）**：布通率 **{rt.get('routing_completion_pct', 'UNMEASURED')}%**，剩余飞线 **{rt.get('remaining_ratlines', 'UNMEASURED')}**",
+                                f"- **缝合地孔**：新增 **{gs.get('vias_added', gs.get('created_count', 'UNMEASURED'))}** 个",
+                                f"- **丝印对齐**：调整 **{sk.get('updated_count', sk.get('aligned', 'UNMEASURED'))}** 处",
+                                f"- **P1–P15 工业审计**：{'PASS' if pa.get('passed') else 'WARN'}（错误 **{errs}**，总计 **{len(fnds)}** 条）",
+                            ])
+                            sess.state["active_board_path"] = str(target)
+                            sess.state["status"] = "IDLE"
+                            sess.events.publish("board_updated", {"board_path": str(target)})
+                            sess.events.publish("assistant_message", {"content": "\n".join(lines)})
+                    finally:
+                        sess._busy = False
+                        sess._save_state()
+
+                threading.Thread(target=_run_det_pcb, daemon=True).start()
+                self._send_json(
+                    HTTPStatus.ACCEPTED,
+                    {
+                        "ok": True,
+                        "project_id": sess.project_id,
+                        "project_name": sess.name,
+                        "board_path": str(target),
+                        "last_event_id": start_last_id,
+                        "stage": sess.state.get("stage", "plan"),
+                    },
+                    cors_plugin=True,
+                )
+                return
+
             if path == "/api/plugin/engine/audit_board":
                 from .eprj3_parser import extract_enet_from_project
                 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
                 from .pcb_audit import audit_pcb_file
+                from .power_graph import evaluate_device_power_rules, parts_and_pins_from_enet
                 from .sch_engine import audit_schematic_canvas
                 from .si_pi_engine import audit_pcb_power_integrity
 
@@ -1084,6 +1282,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 pcb_audit_res: dict[str, Any] = {"verdict": "UNMEASURED"}
                 pi_res: dict[str, Any] = {"verdict": "UNMEASURED"}
                 sch_audit_res: dict[str, Any] = {"verdict": "UNMEASURED"}
+                pg_res: dict[str, Any] = {"verdict": "UNMEASURED"}
                 pinmux_res: dict[str, Any] = {"verdict": "UNMEASURED"}
                 refs_found: list[str] = []
 
@@ -1114,10 +1313,22 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
 
                 try:
                     sa = audit_schematic_canvas(target, strict_opc=True, strict_visual=True)
+                    sa_sum = sa.get("summary") or {}
+                    sa_err = int(sa_sum.get("error_count", 0))
+                    sch_passed = bool(sa.get("delivery_ready")) and sa_err == 0
                     sch_audit_res = {
-                        "verdict": "PASS" if sa.get("passed") else "FAIL",
-                        "passed": bool(sa.get("passed")),
+                        "verdict": "PASS" if sch_passed else "FAIL",
+                        "passed": sch_passed,
                         "delivery_ready": bool(sa.get("delivery_ready")),
+                        "error_count": sa_err,
+                        "summary": {
+                            "total_text_collisions": int(sa_sum.get("total_text_collisions", 0)),
+                            "total_flag_collisions": int(sa_sum.get("total_flag_collisions", 0)),
+                            "total_pin_zone_wire_crossings": int(sa_sum.get("total_pin_zone_wire_crossings", 0)),
+                            "total_wire_crossings": int(sa_sum.get("total_wire_crossings", 0)),
+                            "error_count": sa_err,
+                            "warning_count": int(sa_sum.get("warning_count", 0)),
+                        },
                         "blockers": (sa.get("delivery_blockers") or [])[:20],
                     }
                 except Exception as exc:
@@ -1125,6 +1336,13 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
 
                 try:
                     enet = extract_enet_from_project(target)
+                    parts_d, pins_d = parts_and_pins_from_enet(enet)
+                    pg_findings, pg_rules = evaluate_device_power_rules(parts_d, pins_d)
+                    pg_res = {
+                        "verdict": "PASS" if not pg_findings else "FAIL",
+                        "rules_evaluated": int(pg_rules),
+                        "findings": list(pg_findings)[:20],
+                    }
                     pm = validate_mcu_and_board_pinmux(enet)
                     pinmux_res = {
                         "verdict": "PASS" if pm.get("passed", True) else "FAIL",
@@ -1150,6 +1368,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "pcb_audit": pcb_audit_res,
                         "power_integrity": pi_res,
                         "schematic_audit": sch_audit_res,
+                        "power_graph": pg_res,
                         "pinmux": pinmux_res,
                         "refs": uniq_refs,
                     },

@@ -872,6 +872,56 @@ def audit_schematic_canvas(
                                     "msg": f"Flag '{fl.value}'@({fl.x:.0f},{fl.y:.0f}) overlaps component '{pt.designator}' body {ov} on '{sh.title}'",
                                 }
                             )
+            # Also catch foreign wires slicing directly through a power/GND flag symbol body!
+            for _wid, wx1, wy1, wx2, wy2 in sh.wires:
+                if math.hypot(wx1 - fl.x, wy1 - fl.y) <= 1.5 or math.hypot(wx2 - fl.x, wy2 - fl.y) <= 1.5:
+                    continue
+                if seg_crosses_rect(wx1, wy1, wx2, wy2, fbox, margin=0.5):
+                    flag_collisions += 1
+                    if flag_collisions <= 6:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH9_FLAG_COLLISION",
+                                "sheet": sh.title,
+                                "msg": f"Flag '{fl.value}'@({fl.x:.0f},{fl.y:.0f}) overlaps foreign wire ({wx1:.0f},{wy1:.0f})->({wx2:.0f},{wy2:.0f}) on '{sh.title}'",
+                            }
+                        )
+
+        # G_SCH10: Orthogonal wire crossing telemetry & hard pin-zone wire crossing check (<=20-pin parts)
+        h_segs: list[tuple[str, float, float, float]] = []
+        v_segs: list[tuple[str, float, float, float]] = []
+        for lg_id, wx1, wy1, wx2, wy2 in sh.wires:
+            if abs(wy1 - wy2) < 0.05 and abs(wx1 - wx2) >= 0.05:
+                h_segs.append((lg_id, wy1, min(wx1, wx2), max(wx1, wx2)))
+            elif abs(wx1 - wx2) < 0.05 and abs(wy1 - wy2) >= 0.05:
+                v_segs.append((lg_id, wx1, min(wy1, wy2), max(wy1, wy2)))
+        small_parts = [pt for pt in parts if len(pt.pins) <= 20]
+        wire_crossings = 0
+        pin_zone_wire_crossings = 0
+        for lg_h, hy, hx1, hx2 in h_segs:
+            for lg_v, vx, vy1, vy2 in v_segs:
+                if lg_h == lg_v:
+                    continue
+                if (hx1 + 1.0 < vx < hx2 - 1.0) and (vy1 + 1.0 < hy < vy2 - 1.0):
+                    wire_crossings += 1
+                    near_pt = next(
+                        (
+                            pt for pt in small_parts
+                            if (pt.bbox[0] - 45.0 <= vx <= pt.bbox[2] + 45.0)
+                            and (pt.bbox[1] - 45.0 <= hy <= pt.bbox[3] + 45.0)
+                        ),
+                        None,
+                    )
+                    if near_pt is not None:
+                        pin_zone_wire_crossings += 1
+                        if pin_zone_wire_crossings <= 6:
+                            visual_target.append(
+                                {
+                                    "gate": "G_SCH10_PIN_ZONE_WIRE_CROSSING",
+                                    "sheet": sh.title,
+                                    "msg": f"Wire crossing at ({vx:.0f},{hy:.0f}) inside pin zone of '{near_pt.designator}' on '{sh.title}'",
+                                }
+                            )
 
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
@@ -905,6 +955,8 @@ def audit_schematic_canvas(
                 "wire_text_hits": wire_hits,
                 "attr_wire_hits": attr_wire_hits,
                 "flag_collisions": flag_collisions,
+                "wire_crossings": wire_crossings,
+                "pin_zone_wire_crossings": pin_zone_wire_crossings,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -914,6 +966,8 @@ def audit_schematic_canvas(
     total_text_collisions = sum(r["text_collisions"] for r in sheet_reports)
     total_wire_text_hits = sum(r["wire_text_hits"] for r in sheet_reports)
     total_flag_collisions = sum(r["flag_collisions"] for r in sheet_reports)
+    total_wire_crossings = sum(r["wire_crossings"] for r in sheet_reports)
+    total_pin_zone_wire_crossings = sum(r["pin_zone_wire_crossings"] for r in sheet_reports)
     delivery_blockers: list[str] = []
     if errors:
         delivery_blockers.append(f"canvas_errors={len(errors)}")
@@ -923,6 +977,8 @@ def audit_schematic_canvas(
         delivery_blockers.append(f"wire_text_hits={total_wire_text_hits}")
     if total_flag_collisions > 0:
         delivery_blockers.append(f"flag_collisions={total_flag_collisions}")
+    if total_pin_zone_wire_crossings > 0:
+        delivery_blockers.append(f"pin_zone_wire_crossings={total_pin_zone_wire_crossings}")
     delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
@@ -938,6 +994,8 @@ def audit_schematic_canvas(
             "total_wire_text_hits": total_wire_text_hits,
             "total_attr_wire_hits": sum(r["attr_wire_hits"] for r in sheet_reports),
             "total_flag_collisions": total_flag_collisions,
+            "total_wire_crossings": total_wire_crossings,
+            "total_pin_zone_wire_crossings": total_pin_zone_wire_crossings,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },

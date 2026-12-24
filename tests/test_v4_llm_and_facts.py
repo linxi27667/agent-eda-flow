@@ -265,3 +265,91 @@ def test_webhook_notifier_cooldown_and_redaction(tmp_path: Path) -> None:
     # WeCom payload shape
     wc = format_webhook_payload("wecom", event_type="phase_completed", project_name="B", summary="done")
     assert wc["msgtype"] == "text"
+
+
+def test_transient_http_502_retry_and_exhaustion(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+
+    from agent_eda_flow import llm_gateway
+
+    monkeypatch.setattr(llm_gateway, "_RETRY_BACKOFF_S", (0.0, 0.0))
+
+    class _FakeResp:
+        def __init__(self, data: bytes, ctype: str = "application/json") -> None:
+            self._buf = io.BytesIO(data)
+            self.headers = {"Content-Type": ctype}
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+        def __iter__(self):
+            return iter(self._buf)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # 1. _default_http_json: 2x HTTP 502 then 200 JSON succeeds on attempt 3
+    calls = {"n": 0}
+
+    def fake_open_json(req, timeout=0):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"error code: 502"))
+        return _FakeResp(json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open_json)
+    res_json = llm_gateway._default_http_json("https://x.invalid/v1/chat/completions", {}, {"model": "m"}, 10.0)
+    assert calls["n"] == 3 and res_json["choices"][0]["message"]["content"] == "ok"
+
+    # 2. _http_post_openai_stream: 2x HTTP 502 then 200 SSE succeeds on attempt 3
+    calls["n"] = 0
+    sse_payload = (
+        b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def fake_open_sse(req, timeout=0):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"error code: 502"))
+        return _FakeResp(sse_payload, ctype="text/event-stream")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open_sse)
+    chunks: list[str] = []
+    res_sse = llm_gateway._http_post_openai_stream(
+        "https://x.invalid/v1/chat/completions", {}, {"model": "m"}, timeout_s=10.0, stream_callback=chunks.append
+    )
+    assert calls["n"] == 3
+    assert res_sse["choices"][0]["message"]["content"] == "hi"
+    assert chunks == ["hi"]
+
+    # 3. 3x HTTP 502 exhausts retries and raises RuntimeError mentioning HTTP 502
+    calls["n"] = 0
+
+    def fake_open_always_502(req, timeout=0):
+        calls["n"] += 1
+        raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"error code: 502"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open_always_502)
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        llm_gateway._default_http_json("https://x.invalid/v1/chat/completions", {}, {"model": "m"}, 10.0)
+    assert calls["n"] == 3
+
+    # 4. Non-retryable HTTP 401 fails immediately on attempt 1
+    calls["n"] = 0
+
+    def fake_open_401(req, timeout=0):
+        calls["n"] += 1
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"bad key"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open_401)
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        llm_gateway._default_http_json("https://x.invalid/v1/chat/completions", {}, {"model": "m"}, 10.0)
+    assert calls["n"] == 1

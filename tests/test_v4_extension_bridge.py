@@ -173,3 +173,21 @@ def test_v4_extension_forbids_native_autoroute_and_blind_sch_draw() -> None:
         text = (EXT_DIR / "iframe" / fname).read_text(encoding="utf-8")
         for tok in banned_tokens:
             assert tok not in text, f"Forbidden token {tok!r} found in extension/iframe/{fname}"
+
+
+def test_v4_plugin_helpers_and_pipeline_card() -> None:
+    script = (
+        "const assert = require('node:assert/strict');"
+        f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
+        "assert.equal(core.isFromScratchDesignPrompt('帮我画一个ESP32-P4+C6核心板'), true);"
+        "assert.equal(core.isFromScratchDesignPrompt('从零设计一块4层电源板'), true);"
+        "assert.equal(core.isFromScratchDesignPrompt('检查一下当前板DRC并重布'), false);"
+        "assert.equal(core.formatUsageBadge({total_tokens: 12500, cost_cny: 0.058}), '12,500 tok · ¥0.058');"
+        "assert.equal(core.formatUsageBadge({input_tokens: 100, output_tokens: 50}), '150 tok');"
+        "console.log('PLUGIN_HELPERS_OK');"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert "PLUGIN_HELPERS_OK" in proc.stdout
+    html = (EXT_DIR / "iframe" / "index.html").read_text(encoding="utf-8")
+    assert 'data-intent="engine_pcb_pipeline"' in html
+    assert 'id="btnPullStudioProj"' in html

@@ -135,6 +135,10 @@ def wire_usblc6_bridge(
         by_net.setdefault(pnet.upper(), []).append(pv)
 
     # 1. Bridge any signal net that appears on BOTH left (x < ecx) and right (x > ecx) sides
+    top_bridge_y: float | None = None
+    bot_bridge_y: float | None = None
+    bx_l_out = ecx - 55.0
+    bx_r_out = ecx + 55.0
     for _nu, plist in by_net.items():
         if len(plist) < 2:
             continue
@@ -148,43 +152,60 @@ def wire_usblc6_bridge(
         lx, ly = float(lefts[0]["x"]), float(lefts[0]["y"])
         rx, ry = float(rights[-1]["x"]), float(rights[-1]["y"])
         if 0.5 * (ly + ry) >= ecy:
-            by = _snap5(max(ly, ry) + 25.0)
+            by = _snap5(max(ly, ry) + 30.0)
+            top_bridge_y = by
         else:
-            by = _snap5(min(ly, ry) - 25.0)
+            by = _snap5(min(ly, ry) - 30.0)
+            bot_bridge_y = by
         bx_l = _snap5(lx - 5.0)
         bx_r = _snap5(rx + 5.0)
+        bx_l_out = min(bx_l_out, bx_l)
+        bx_r_out = max(bx_r_out, bx_r)
         wires.append((pnet, [(lx, ly), (bx_l, ly), (bx_l, by), (bx_r, by), (bx_r, ry), (rx, ry)]))
 
-    # 2. GND pin (Pin 2): exit cleanly LEFT (-20 mil, clear of -5 mil bridge) and drop DOWN below bottom bridge
+    # 2. GND pin (Pin 2): exit cleanly LEFT into open middle pocket (above bottom bridge at gy-40)
     gnd_x_out = ecx - 65.0
     for pv in epins:
         pnet = str(pv["net"]).strip()
         if _is_gnd(pnet):
             gx, gy = float(pv["x"]), float(pv["y"])
             gside = -1.0 if gx < ecx else 1.0
-            ox = _snap5(gx + gside * 20.0)
-            oy = float(gnd_bus_y) if gnd_bus_y is not None else _snap5(gy - gnd_drop)
-            wires.append((pnet, [(gx, gy), (ox, gy), (ox, oy)]))
             if gnd_bus_y is None:
+                ox = _snap5(gx + gside * 25.0)
+                oy = _snap5(gy - 10.0)
+                wires.append((pnet, [(gx, gy), (ox, gy), (ox, oy)]))
                 flags.append((pnet, (ox, oy), "down"))
+            else:
+                ox = _snap5(gx + gside * 20.0)
+                oy = float(gnd_bus_y)
+                wires.append((pnet, [(gx, gy), (ox, gy), (ox, oy)]))
             gnd_x_out = ox
             break
 
-    # 3. Power pin (Pin 5): exit cleanly RIGHT (+20 mil, clear of +5 mil bridge) and rise UP above top bridge
+    # 3. Power pin (Pin 5): exit cleanly RIGHT into open middle pocket (below top bridge at vy+40)
     pwr_x_out = ecx + 65.0
     for pv in epins:
         pnet = str(pv["net"]).strip()
         if _is_pwr(pnet):
             vx, vy = float(pv["x"]), float(pv["y"])
             vside = 1.0 if vx >= ecx else -1.0
-            ox = _snap5(vx + vside * 20.0)
-            oy = _snap5(vy + pwr_rise)
+            ox = _snap5(vx + vside * 25.0)
+            oy = _snap5(vy + 10.0)
             wires.append((pnet, [(vx, vy), (ox, vy), (ox, oy)]))
             flags.append((pnet, (ox, oy), "up"))
             pwr_x_out = ox
             break
 
-    return {"gnd_x": gnd_x_out, "pwr_x": pwr_x_out, "cx": ecx, "cy": ecy}
+    return {
+        "gnd_x": gnd_x_out,
+        "pwr_x": pwr_x_out,
+        "cx": ecx,
+        "cy": ecy,
+        "top_bridge_y": top_bridge_y,
+        "bot_bridge_y": bot_bridge_y,
+        "bx_l": bx_l_out,
+        "bx_r": bx_r_out,
+    }
 
 
 # =============================================================================

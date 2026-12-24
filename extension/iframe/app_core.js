@@ -2984,6 +2984,31 @@
     ];
   }
 
+  function isFromScratchDesignPrompt(text) {
+    const t = String(text || "").trim();
+    if (!t) return false;
+    if (/(当前板|当前工程|改一下|优化当前|重排|重布|体检|审计|检查一下|导出)/i.test(t) && !/(从零|新建|重新画|画一个|画一块|设计一款)/.test(t)) {
+      return false;
+    }
+    return /(从零|新建.*板|画一个|画一块|设计一款|核心板|开发板|最小系统)/i.test(t);
+  }
+
+  function formatUsageBadge(data) {
+    const d = data && typeof data === "object" ? data : {};
+    const tot = Number(d.total_tokens) || (
+      (Number(d.prompt_tokens) || 0)
+      + (Number(d.input_tokens) || 0)
+      + (Number(d.cache_read_tokens) || 0)
+      + (Number(d.completion_tokens) || 0)
+      + (Number(d.output_tokens) || 0)
+    );
+    const cost = Number(d.cost_cny);
+    const parts = [];
+    if (tot > 0) parts.push(tot.toLocaleString() + " tok");
+    if (Number.isFinite(cost) && cost > 0) parts.push("¥" + cost.toFixed(cost < 0.01 ? 4 : 3));
+    return parts.join(" · ");
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -3030,5 +3055,7 @@
     ENGINE_TOOL_LABELS,
     formatEngineToolLabel,
     parseLlmResponse,
+    isFromScratchDesignPrompt,
+    formatUsageBadge,
   };
 });

@@ -304,8 +304,14 @@ def _wire_ldo(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[lis
 
     # Left VIN horizontal bus tying optional input bead L_in + all VIN pins + input caps + VIN flag
     vin_pts = [tip(ref, k) for k in vin_pins]
-    vin_y = max(y for _, y in vin_pts)
-    vin_x_pin = min(x for x, _ in vin_pts)
+    gnd_left_ys = [tip(ref, k)[1] for k in gnd_pins if tip(ref, k)[0] <= points[ref][k]["cx"]]
+    lower_vin_below_gnd = [
+        (px, py) for px, py in vin_pts
+        if gnd_left_ys and px <= points[ref][vin_pins[0]]["cx"] and py < min(gnd_left_ys) - 0.5
+    ]
+    upper_vin_pts = [(px, py) for px, py in vin_pts if (px, py) not in lower_vin_below_gnd] or vin_pts
+    vin_y = max(y for _, y in upper_vin_pts)
+    vin_x_pin = min(x for x, _ in upper_vin_pts)
     if t.get("l_in"):
         l_in = t["l_in"]
         vin_raw = t["vin_raw"]
@@ -320,9 +326,15 @@ def _wire_ldo(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[lis
         wires.append((vin, [(in_left_x, vin_y), (vin_x_pin, vin_y)]))
         wires.append((vin, [(in_left_x, vin_y), (in_left_x, vin_y + 15.0)]))
         flags.append((vin, (in_left_x, vin_y + 15.0), "up"))
-    for px, py in vin_pts:
+    for px, py in upper_vin_pts:
         if abs(py - vin_y) > 0.1:
             wires.append((vin, [(px, py), (px - 15.0, py), (px - 15.0, vin_y)]))
+    if lower_vin_below_gnd:
+        cx_u = points[ref][vin_pins[0]]["cx"]
+        for px, py_ce in lower_vin_below_gnd:
+            ce_y = py_ce - 30.0
+            wires.append((vin, [(px, py_ce), (px - 10.0, py_ce), (px - 10.0, ce_y), (cx_u + 15.0, ce_y), (cx_u + 15.0, ce_y + 5.0)]))
+            flags.append((vin, (cx_u + 15.0, ce_y + 5.0), "up"))
     for c in t["in_caps"]:
         cx, cy = term(c, vin)
         wires.append((vin, [(cx, cy), (cx, vin_y)]))
@@ -363,7 +375,7 @@ def _wire_ldo(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[lis
         tgx, tgy = term(tp_ref, gnd)
         tp_gnd_entries.append((tgx, tgy, abs(tpx - tgx) < 1.0))
     all_gnd_ys = [y for _, y in cap_gnds] + [y for _, y, _ in tp_gnd_entries]
-    gnd_bus_y = min(all_gnd_ys) - 20.0
+    gnd_bus_y = min(all_gnd_ys) - (35.0 if lower_vin_below_gnd else 20.0)
     min_gx = min([x for x, _ in cap_gnds] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnd_entries])
     max_gx = max([x for x, _ in cap_gnds] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnd_entries])
     for gx, gy in cap_gnds:
@@ -377,7 +389,7 @@ def _wire_ldo(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[lis
     for k in gnd_pins:
         px, py = tip(ref, k)
         side = -1.0 if px <= points[ref][k]["cx"] else 1.0
-        drop_x = px + side * (25.0 if len(vin_pins) > 1 and side < 0 else 20.0)
+        drop_x = px + side * (20.0 if lower_vin_below_gnd else (25.0 if len(vin_pins) > 1 and side < 0 else 20.0))
         wires.append((gnd, [(px, py), (drop_x, py), (drop_x, gnd_bus_y)]))
         min_gx = min(min_gx, drop_x)
         max_gx = max(max_gx, drop_x)
@@ -2004,7 +2016,13 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
         tgx, tgy = term(tp_ref, gnd)
         tp_gnds.append((tgx, tgy, abs(tpx - tgx) < 1.0))
     all_ys = [y for _, y in gnd_pts] + [y for _, y, _ in tp_gnds]
-    gnd_bus_y = min(all_ys) - 20.0
+    en_below_gnd_right = False
+    if t["en_pin"] and _is_conn(en):
+        _ex, _ey = tip(u_ref, t["en_pin"])
+        _eside = 1.0 if _ex >= points[u_ref][t["en_pin"]]["cx"] else -1.0
+        _min_gp_y = min((tip(u_ref, gp)[1] for gp in t["gnd_pins"]), default=_ey)
+        en_below_gnd_right = (_eside > 0) and (_ey < _min_gp_y - 0.5)
+    gnd_bus_y = min(all_ys) - (35.0 if en_below_gnd_right else 20.0)
     min_gx = min([x for x, _ in gnd_pts] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnds])
     max_gx = max([x for x, _ in gnd_pts] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnds])
     for gx, gy in gnd_pts:
@@ -2035,6 +2053,11 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
         if en == vin:
             if e_side < 0:
                 wires.append((vin, [(ex, ey), (ex - 15.0, ey), (ex - 15.0, vin_y)]))
+            elif en_below_gnd_right:
+                # SY8089AAAC rot=180 puts EN below GND/LX on right: route strictly inside GND's +20 drop, below body!
+                en_y = ey - 45.0
+                wires.append((vin, [(ex, ey), (ex + 10.0, ey), (ex + 10.0, en_y), (ex - 35.0, en_y), (ex - 35.0, en_y + 5.0)]))
+                flags.append((vin, (ex - 35.0, en_y + 5.0), "up"))
             else:
                 over_y = max(in_y, sw_y, vin_y) + 35.0
                 wires.append((vin, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (in_x - 15.0, over_y), (in_x - 15.0, vin_y)]))
@@ -2067,13 +2090,18 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
                     wires.append((en, [(rtx, rty), (rtx, ey)]))
                 ports.append((en, (px_port, ey), "IN", -1))
             else:
-                over_y = max(in_y, sw_y, vin_y) + 50.0
-                px_port = in_left_x - (55.0 if t.get("r_en_pd") else 0.0)
-                wires.append((en, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (px_port, over_y)]))
-                if t.get("r_en_pd"):
-                    rtx, rty = term(t["r_en_pd"][0], en)
-                    wires.append((en, [(rtx, rty), (rtx, over_y)]))
-                ports.append((en, (px_port, over_y), "IN", -1))
+                if en_below_gnd_right and not t.get("r_en_pd"):
+                    en_y = ey - 45.0
+                    wires.append((en, [(ex, ey), (ex + 10.0, ey), (ex + 10.0, en_y), (ex - 15.0, en_y)]))
+                    ports.append((en, (ex - 15.0, en_y), "IN", -1))
+                else:
+                    over_y = max(in_y, sw_y, vin_y) + 50.0
+                    px_port = in_left_x - (55.0 if t.get("r_en_pd") else 0.0)
+                    wires.append((en, [(ex, ey), (en_right_x, ey), (en_right_x, over_y), (px_port, over_y)]))
+                    if t.get("r_en_pd"):
+                        rtx, rty = term(t["r_en_pd"][0], en)
+                        wires.append((en, [(rtx, rty), (rtx, over_y)]))
+                    ports.append((en, (px_port, over_y), "IN", -1))
 
     # 5b. Optional 0Ω VOUT sense tap (e.g. VDD_HP -> R8 -> VDD_HP_SENSE / FB_DCDC)
     if t.get("r_sense"):
@@ -2333,7 +2361,7 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
     # Rotate TYPE-C-31-M-12 by 180° so all 12 signal/power pins face RIGHT directly toward F/D/USBLC6/CC!
     placed: dict[str, tuple[float, float, int]] = {cn_ref: (-150.0, 0.0, 180)}
     # Raise top power corridor cleanly above middle ESD corridor when both live in the same block!
-    top_rail_y = 115.0 if esd_ref else 75.0
+    top_rail_y = 125.0 if esd_ref else 75.0
     top_shunt_y = top_rail_y - 35.0
     px_top = -30.0
     if f_ref:
@@ -2344,7 +2372,7 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
         _put_2p(placed, rows, d_ref, px_top, top_rail_y, vbus_mid, horizontal=True)
         px_top += 80.0
     for i, c_r in enumerate(caps_raw):
-        _put_2p(placed, rows, c_r, -50.0 + i * 55.0, top_shunt_y, vbus_raw)
+        _put_2p(placed, rows, c_r, 15.0 + i * 55.0, top_shunt_y, vbus_raw)
     shunt_x = px_top + 10.0
     for tvs in tvs_out:
         _put_2p(placed, rows, tvs, shunt_x, top_shunt_y, vbus_out)
@@ -2424,24 +2452,79 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
         flags.append((gnd, (gx_l, fy_l), "down"))
     if right_gnds:
         gx_r = right_gnds[0][0] + 15.0
-        for px, py in right_gnds:
-            wires.append((gnd, [(px, py), (gx_r, py)]))
-        bot_gy = min(y for _, y in right_gnds) - 20.0
-        if len(right_gnds) > 1:
-            wires.append((gnd, [(gx_r, right_gnds[0][1]), (gx_r, right_gnds[-1][1])]))
-        wires.append((gnd, [(gx_r, right_gnds[0][1]), (gx_r, bot_gy)]))
-        flags.append((gnd, (gx_r, bot_gy), "down"))
+        if len(right_gnds) > 1 and (right_gnds[-1][1] - right_gnds[0][1]) > 35.0:
+            # Split top/bottom GND pins separated by intervening signal pins (avoid vertical trunk crossing CC1/CC2/DP/DM!)
+            top_rg = [q for q in right_gnds if q[1] >= right_gnds[-1][1] - 35.0]
+            bot_rg = [q for q in right_gnds if q[1] < right_gnds[-1][1] - 35.0]
+            if bot_rg:
+                for px, py in bot_rg:
+                    wires.append((gnd, [(px, py), (gx_r, py)]))
+                bot_min_y = min(y for _, y in bot_rg)
+                non_gnd_below = any(
+                    _is_conn(v["net"]) and not _is_gnd(v["net"]) and v["x"] >= cn_cx and v["y"] < bot_min_y - 0.5
+                    for v in points[cn].values()
+                )
+                if non_gnd_below:
+                    # Offline TYPE-C-31-M-12 places B1A12 above B4A9/CC2: tuck flag cleanly LEFT-free or above nearest NC gap
+                    fy_mid = bot_min_y + 10.0
+                    if len(bot_rg) > 1:
+                        wires.append((gnd, [(gx_r, bot_rg[0][1]), (gx_r, bot_rg[-1][1])]))
+                    wires.append((gnd, [(gx_r, bot_min_y), (gx_r, fy_mid), (gx_r + 10.0, fy_mid), (gx_r + 10.0, fy_mid - 10.0)]))
+                    flags.append((gnd, (gx_r + 10.0, fy_mid - 10.0), "down"))
+                else:
+                    bot_gy = bot_min_y - 35.0
+                    if len(bot_rg) > 1:
+                        wires.append((gnd, [(gx_r, bot_rg[0][1]), (gx_r, bot_rg[-1][1])]))
+                    wires.append((gnd, [(gx_r, bot_rg[0][1]), (gx_r, bot_gy)]))
+                    flags.append((gnd, (gx_r, bot_gy), "down"))
+            if top_rg:
+                for px, py in top_rg:
+                    wires.append((gnd, [(px, py), (gx_r, py)]))
+                top_gy = max(y for _, y in top_rg) + 45.0
+                if len(top_rg) > 1:
+                    wires.append((gnd, [(gx_r, top_rg[0][1]), (gx_r, top_rg[-1][1])]))
+                # Step cleanly to gx_r-10 well above B1A12 so GND triangle & text never touch B1A12 or VBUS!
+                wires.append((gnd, [(gx_r, top_rg[-1][1]), (gx_r, top_gy), (gx_r - 10.0, top_gy), (gx_r - 10.0, top_gy - 10.0)]))
+                flags.append((gnd, (gx_r - 10.0, top_gy - 10.0), "down"))
+        else:
+            for px, py in right_gnds:
+                wires.append((gnd, [(px, py), (gx_r, py)]))
+            bot_gy = min(y for _, y in right_gnds) - 20.0
+            if len(right_gnds) > 1:
+                wires.append((gnd, [(gx_r, right_gnds[0][1]), (gx_r, right_gnds[-1][1])]))
+            wires.append((gnd, [(gx_r, right_gnds[0][1]), (gx_r, bot_gy)]))
+            flags.append((gnd, (gx_r, bot_gy), "down"))
 
-    # 2. Top Corridor: VBUS_RAW (tie A4B9 & B4A9) -> F -> D -> C_out -> VBUS_5V UP
+    # 2. Top Corridor: VBUS_RAW (contiguous pins only — split if >35 mil across signal pins!) -> F -> D -> C_out -> VBUS_5V UP
     vbus_pts = sorted([tip(cn, p) for p in t["vbus_pins"]], key=lambda q: q[1])
     vbus_lane_x = vbus_pts[0][0] + 25.0
-    for px, py in vbus_pts:
-        wires.append((vbus_raw, [(px, py), (vbus_lane_x, py)]))
-    top_y = (
-        term(t["f_ref"], vbus_raw)[1] if t["f_ref"]
-        else (term(t["d_ref"], vbus_raw)[1] if t["d_ref"] else vbus_pts[-1][1] + 25.0)
-    )
-    wires.append((vbus_raw, [(vbus_lane_x, vbus_pts[0][1]), (vbus_lane_x, top_y)]))
+    caps_raw_top_y = [term(c_r, vbus_raw)[1] for c_r in t["caps_raw"]]
+    if len(vbus_pts) > 1 and (vbus_pts[-1][1] - vbus_pts[0][1]) > 35.0:
+        top_vp = [q for q in vbus_pts if q[1] >= vbus_pts[-1][1] - 35.0]
+        bot_vp = [q for q in vbus_pts if q[1] < vbus_pts[-1][1] - 35.0]
+        top_y = (
+            term(t["f_ref"], vbus_raw)[1] if t["f_ref"]
+            else (term(t["d_ref"], vbus_raw)[1] if t["d_ref"] else max([top_vp[-1][1] + 25.0, *caps_raw_top_y]))
+        )
+        for px, py in top_vp:
+            wires.append((vbus_raw, [(px, py), (vbus_lane_x, py)]))
+        wires.append((vbus_raw, [(vbus_lane_x, top_vp[0][1]), (vbus_lane_x, top_y)]))
+        if bot_vp:
+            bot_vx = bot_vp[0][0] + 25.0
+            bot_vy = min(q[1] for q in bot_vp) - 25.0
+            for px, py in bot_vp:
+                wires.append((vbus_raw, [(px, py), (bot_vx, py)]))
+            # Step +10 right (clear of both bot_vx vertical drop and CC1 at x+45!)
+            wires.append((vbus_raw, [(bot_vx, bot_vp[-1][1]), (bot_vx, bot_vy), (bot_vx + 10.0, bot_vy), (bot_vx + 10.0, bot_vy + 5.0)]))
+            flags.append((vbus_raw, (bot_vx + 10.0, bot_vy + 5.0), "up"))
+    else:
+        for px, py in vbus_pts:
+            wires.append((vbus_raw, [(px, py), (vbus_lane_x, py)]))
+        top_y = (
+            term(t["f_ref"], vbus_raw)[1] if t["f_ref"]
+            else (term(t["d_ref"], vbus_raw)[1] if t["d_ref"] else vbus_pts[-1][1] + 25.0)
+        )
+        wires.append((vbus_raw, [(vbus_lane_x, vbus_pts[0][1]), (vbus_lane_x, top_y)]))
     cur_x, cur_y = vbus_lane_x, top_y
     for c_r in t["caps_raw"]:
         cx, cy = term(c_r, vbus_raw)
@@ -2497,39 +2580,75 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
     flags.append((vbus_out, (out_end_x, out_y + 15.0), "up"))
 
     # 3. Middle Corridor: DP / DM -> USBLC6-2SC6 flow-through -> right OPCs
-    dp_pts = sorted([tip(cn, p) for p in t["dp_pins"]], key=lambda q: q[1]) if t["dp_pins"] else []
-    dm_pts = sorted([tip(cn, p) for p in t["dm_pins"]], key=lambda q: q[1]) if t["dm_pins"] else []
+    dp_pts = sorted([tip(cn, p) for p in t["dp_pins"]], key=lambda q: q[1]) if (t["dp_pins"] and _is_conn(t["dp_raw"])) else []
+    dm_pts = sorted([tip(cn, p) for p in t["dm_pins"]], key=lambda q: q[1]) if (t["dm_pins"] and _is_conn(t["dm_raw"])) else []
+    dp_dm_interleaved = bool(
+        dp_pts and dm_pts
+        and (min(y for _, y in dp_pts) < max(y for _, y in dm_pts))
+        and (min(y for _, y in dm_pts) < max(y for _, y in dp_pts))
+    )
     dp_bus_x = (dp_pts[0][0] + 45.0) if dp_pts else 0.0
     dm_bus_x = (dm_pts[0][0] + 55.0) if dm_pts else 0.0
-    if dp_pts:
+    if dp_dm_interleaved:
+        # Interleaved SYS_LIB pin order (e.g. DP2, DN1, DP1, DN2): emit clean zero-crossing horizontal BI stubs!
         for px, py in dp_pts:
-            wires.append((t["dp_raw"], [(px, py), (dp_bus_x, py)]))
-        if len(dp_pts) > 1:
-            wires.append((t["dp_raw"], [(dp_bus_x, dp_pts[0][1]), (dp_bus_x, dp_pts[-1][1])]))
-    if dm_pts:
+            wires.append((t["dp_raw"], [(px, py), (px + 20.0, py)]))
+            ports.append((t["dp_raw"], (px + 20.0, py), "BI", 1))
         for px, py in dm_pts:
-            wires.append((t["dm_raw"], [(px, py), (dm_bus_x, py)]))
-        if len(dm_pts) > 1:
-            wires.append((t["dm_raw"], [(dm_bus_x, dm_pts[0][1]), (dm_bus_x, dm_pts[-1][1])]))
+            wires.append((t["dm_raw"], [(px, py), (px + 20.0, py)]))
+            ports.append((t["dm_raw"], (px + 20.0, py), "BI", 1))
+    else:
+        if dp_pts:
+            for px, py in dp_pts:
+                wires.append((t["dp_raw"], [(px, py), (dp_bus_x, py)]))
+            if len(dp_pts) > 1:
+                wires.append((t["dp_raw"], [(dp_bus_x, dp_pts[0][1]), (dp_bus_x, dp_pts[-1][1])]))
+        if dm_pts:
+            for px, py in dm_pts:
+                wires.append((t["dm_raw"], [(px, py), (dm_bus_x, py)]))
+            if len(dm_pts) > 1:
+                wires.append((t["dm_raw"], [(dm_bus_x, dm_pts[0][1]), (dm_bus_x, dm_pts[-1][1])]))
 
     if t["esd_ref"]:
         esd = t["esd_ref"]
-        wire_usblc6_bridge(esd, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0)
-        for _pk, pinfo in points[esd].items():
-            enet = pinfo["net"]
-            if not _is_conn(enet) or _is_gnd(enet) or _is_pwr(enet):
-                continue
-            px, py = pinfo["x"], pinfo["y"]
-            eside = 1.0 if px >= pinfo["cx"] else -1.0
-            if enet.upper() == t["dp_raw"] and dp_pts and eside < 0:
-                wires.append((enet, [(dp_bus_x, dp_pts[0][1]), (dp_bus_x, py), (px, py)]))
-            elif enet.upper() == t["dm_raw"] and dm_pts and eside < 0:
-                wires.append((enet, [(dm_bus_x, dm_pts[0][1]), (dm_bus_x, py), (px, py)]))
-            elif enet.upper() in {t["dp_raw"], t["dm_raw"]} and eside > 0:
-                tx = px + 45.0
-                wires.append((enet, [(px, py), (tx, py)]))
-                ports.append((enet, (tx, py), "BI", 1))
-    else:
+        esd_info = wire_usblc6_bridge(esd, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0)
+        if dp_dm_interleaved:
+            # Feed & exit U6 along its top/bottom bridge heights -> zero crossings on both CN1 & U6 middle pockets!
+            bx_l = float(esd_info["bx_l"])
+            bx_r = float(esd_info["bx_r"])
+            top_by = esd_info.get("top_bridge_y")
+            bot_by = esd_info.get("bot_bridge_y")
+            seen_esd_nets: set[str] = set()
+            for _pk, pinfo in points[esd].items():
+                enet = str(pinfo["net"]).strip()
+                eu = enet.upper()
+                if eu not in {t["dp_raw"], t["dm_raw"]} or eu in seen_esd_nets:
+                    continue
+                seen_esd_nets.add(eu)
+                py_b = top_by if pinfo["y"] >= pinfo["cy"] else bot_by
+                if py_b is None:
+                    py_b = pinfo["y"]
+                wires.append((enet, [(bx_l, py_b), (bx_l - 25.0, py_b)]))
+                ports.append((enet, (bx_l - 25.0, py_b), "IN", -1))
+                wires.append((enet, [(bx_r, py_b), (bx_r + 25.0, py_b)]))
+                ports.append((enet, (bx_r + 25.0, py_b), "BI", 1))
+        else:
+            for _pk, pinfo in points[esd].items():
+                enet = pinfo["net"]
+                if not _is_conn(enet) or _is_gnd(enet) or _is_pwr(enet):
+                    continue
+                px, py = pinfo["x"], pinfo["y"]
+                eside = 1.0 if px >= pinfo["cx"] else -1.0
+                if enet.upper() == t["dp_raw"] and dp_pts and eside < 0:
+                    wires.append((enet, [(dp_bus_x, dp_pts[0][1]), (dp_bus_x, py), (px, py)]))
+                elif enet.upper() == t["dm_raw"] and dm_pts and eside < 0:
+                    wires.append((enet, [(dm_bus_x, dm_pts[0][1]), (dm_bus_x, py), (px, py)]))
+                elif enet.upper() in {t["dp_raw"], t["dm_raw"]} and eside > 0:
+                    tx = px + 45.0
+                    wires.append((enet, [(px, py), (tx, py)]))
+                    ports.append((enet, (tx, py), "BI", 1))
+        _ = esd_info
+    elif not dp_dm_interleaved:
         # Decoupled CN1+CC block: exit DP at TOP DP pin (+15) and DM at BOTTOM DM pin (-15) -> 30 mil crisp gap!
         port_x_dp = max(dp_bus_x, dm_bus_x) + 45.0
         if dp_pts:
@@ -2548,12 +2667,32 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
     r1_bx, r1_by = term(t["r_cc1"], gnd)
     r2_tx, r2_ty = term(t["r_cc2"], t["cc2_net"])
     r2_bx, r2_by = term(t["r_cc2"], gnd)
-    cc1_drop_x = cc1_x + 35.0
-    cc2_drop_x = cc2_x + 65.0
+    all_data_ys = [y for _, y in dp_pts] + [y for _, y in dm_pts]
+    cc1_crosses_data = any(min(cc1_y, r1_ty) < dy < max(cc1_y, r1_ty) for dy in all_data_ys)
+    cc2_crosses_data = any(min(cc2_y, r2_ty) < dy < max(cc2_y, r2_ty) for dy in all_data_ys)
+    # Sort CC1/CC2 drop X dynamically by Y: lower-Y pin takes inner drop, higher-Y pin takes outer drop.
+    # Shift past dp_bus_x/dm_bus_x (+45/+55) when USB DP/DM are routed so vertical trunks NEVER overlap!
+    cc_lane_base = (max(dp_bus_x, dm_bus_x) + 10.0) if ((dp_pts or dm_pts) and not dp_dm_interleaved) else (cc1_x + 45.0)
+    if cc1_y <= cc2_y:
+        cc1_drop_x = cc_lane_base
+        cc2_drop_x = cc_lane_base + 10.0
+    else:
+        cc1_drop_x = cc_lane_base + 10.0
+        cc2_drop_x = cc_lane_base
     r1_tap_y = r1_ty + 15.0
-    r2_tap_y = r2_ty + 35.0
-    wires.append((t["cc1_net"], [(cc1_x, cc1_y), (cc1_drop_x, cc1_y), (cc1_drop_x, r1_tap_y), (r1_tx, r1_tap_y), (r1_tx, r1_ty)]))
-    wires.append((t["cc2_net"], [(cc2_x, cc2_y), (cc2_drop_x, cc2_y), (cc2_drop_x, r2_tap_y), (r2_tx, r2_tap_y), (r2_tx, r2_ty)]))
+    r2_tap_y = r2_ty + 15.0 if t.get("esd_cc") is None else (r2_ty + 35.0)
+    if cc1_crosses_data:
+        wires.append((t["cc1_net"], [(cc1_x, cc1_y), (cc1_x + 20.0, cc1_y)]))
+        ports.append((t["cc1_net"], (cc1_x + 20.0, cc1_y), "BI", 1))
+        wires.append((t["cc1_net"], [(r1_tx, r1_ty), (r1_tx, r1_tap_y)]))
+    else:
+        wires.append((t["cc1_net"], [(cc1_x, cc1_y), (cc1_drop_x, cc1_y), (cc1_drop_x, r1_tap_y), (r1_tx, r1_tap_y), (r1_tx, r1_ty)]))
+    if cc2_crosses_data:
+        wires.append((t["cc2_net"], [(cc2_x, cc2_y), (cc2_x + 20.0, cc2_y)]))
+        ports.append((t["cc2_net"], (cc2_x + 20.0, cc2_y), "BI", 1))
+        wires.append((t["cc2_net"], [(r2_tx, r2_ty), (r2_tx, r2_tap_y)]))
+    else:
+        wires.append((t["cc2_net"], [(cc2_x, cc2_y), (cc2_drop_x, cc2_y), (cc2_drop_x, r2_tap_y), (r2_tx, r2_tap_y), (r2_tx, r2_ty)]))
     cc_gnd_y = min(r1_by, r2_by) - 15.0
     wires.append((gnd, [(r1_bx, r1_by), (r1_bx, cc_gnd_y)]))
     wires.append((gnd, [(r2_bx, r2_by), (r2_bx, cc_gnd_y)]))
@@ -2581,12 +2720,11 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
                 wires.append((enet, [(px, py), (tx, py)]))
                 ports.append((enet, (tx, py), "BI", 1))
     else:
-        # Decoupled CN1+CC block: emit crisp aligned right-side BI ports for USB_CC1 & USB_CC2 (20 mil gap!)
-        cc_port_x = r2_tx + 45.0
-        wires.append((t["cc1_net"], [(r1_tx, r1_tap_y), (cc_port_x, r1_tap_y)]))
-        ports.append((t["cc1_net"], (cc_port_x, r1_tap_y), "BI", 1))
-        wires.append((t["cc2_net"], [(r2_tx, r2_tap_y), (cc_port_x, r2_tap_y)]))
-        ports.append((t["cc2_net"], (cc_port_x, r2_tap_y), "BI", 1))
+        # Place R1's CC1 OPC pointing LEFT and R2's CC2 OPC pointing RIGHT -> zero crossing regardless of net-name length!
+        wires.append((t["cc1_net"], [(r1_tx, r1_tap_y), (r1_tx - 20.0, r1_tap_y)]))
+        ports.append((t["cc1_net"], (r1_tx - 20.0, r1_tap_y), "BI", -1))
+        wires.append((t["cc2_net"], [(r2_tx, r2_tap_y), (r2_tx + 20.0, r2_tap_y)]))
+        ports.append((t["cc2_net"], (r2_tx + 20.0, r2_tap_y), "BI", 1))
     return wires, flags, ports
 
 

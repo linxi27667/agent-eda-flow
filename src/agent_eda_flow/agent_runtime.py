@@ -604,7 +604,7 @@ class StudioProjectSession:
         webhook_notifier: WebhookNotifier,
         context_token_threshold: int = 28000,
         max_stage_retries: int = 4,
-        max_tool_calls_per_turn: int = 48,
+        max_tool_calls_per_turn: int = 64,
         copilot_mode: str = "free",
         transport: TransportFn | None = None,
         tool_executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
@@ -1355,6 +1355,7 @@ class StudioProjectSession:
                     api_key=api_key,
                     messages=messages,
                     tools=stage_tools,
+                    max_tokens=8192,
                     stream_callback=lambda piece: self.events.publish("assistant_delta", {"delta": piece}),
                     transport=self.transport,
                 )
@@ -1424,7 +1425,17 @@ class StudioProjectSession:
                         "tool_start",
                         {"call_id": tc["id"], "name": tc["name"], "arguments": tc["arguments"]},
                     )
-                    tool_res, should_pause = self._exec_tool(tc["name"], tc["arguments"])
+                    if isinstance(tc.get("arguments"), dict) and "_raw" in tc["arguments"]:
+                        tool_res = {
+                            "ok": False,
+                            "error": (
+                                "TOOL_ARGS_JSON_TRUNCATED: tool call arguments exceeded output token limit; "
+                                "omit unconnected NC pins (eda_sch_build auto-sets omitted pins to NC) or build core sheets first then eda_sch_patch."
+                            ),
+                        }
+                        should_pause = False
+                    else:
+                        tool_res, should_pause = self._exec_tool(tc["name"], tc["arguments"])
                     dur_ms = int((time.monotonic() - t0) * 1000)
                     verdict = "PASS" if tool_res.get("ok") else ("UNMEASURED" if tool_res.get("verdict") == "UNMEASURED" else "FAIL")
                     self.events.publish(
@@ -1448,7 +1459,7 @@ class StudioProjectSession:
                             "role": "tool",
                             "tool_call_id": tc["id"],
                             "name": tc["name"],
-                            "content": json.dumps(llm_payload, ensure_ascii=False)[:6000],
+                            "content": json.dumps(llm_payload, ensure_ascii=False)[:10000],
                         }
                     )
                     self._save_state()
@@ -1487,10 +1498,33 @@ def _compact_tool_summary(res: dict[str, Any]) -> str:
 
 
 def compact_tool_payload_for_llm(res: dict[str, Any], *, max_findings: int = 15) -> dict[str, Any]:
-    """Condense verbose audit/findings payloads into high-signal coordinates + summary for LLM self-repair."""
+    """Condense verbose audit/findings/pinout payloads into high-signal format for LLM self-repair."""
     if not isinstance(res, dict):
         return _truncate_payload(res)
     inner = res.get("result")
+    # Preserve EVERY pin of high-pin-count ICs (105-pin ESP32-P4, 144-pin STM32H7, etc.) in compact form!
+    pin_src = inner if (isinstance(inner, dict) and isinstance(inner.get("pins"), list)) else None
+    if pin_src is None and isinstance(inner, dict) and isinstance(inner.get("result"), dict) and isinstance(inner["result"].get("pins"), list):
+        pin_src = inner["result"]
+    if pin_src is not None and pin_src["pins"] and isinstance(pin_src["pins"][0], dict) and "num" in pin_src["pins"][0] and "name" in pin_src["pins"][0]:
+        pins_compact: list[str] = []
+        for p in pin_src["pins"][:300]:
+            side_raw = str(p.get("side") or "").strip().upper()
+            side_ch = side_raw[0] if side_raw[:1] in {"L", "R", "T", "B"} else ""
+            entry = f"{p.get('num')}:{p.get('name')}" + (f"({side_ch})" if side_ch else "")
+            pins_compact.append(entry)
+        compact_pins_out: dict[str, Any] = {
+            "ok": bool(res.get("ok", True) and pin_src.get("ok", True)),
+            "source": pin_src.get("source"),
+            "mpn": pin_src.get("mpn"),
+            "lcsc": pin_src.get("lcsc"),
+            "symbolName": pin_src.get("symbolName"),
+            "footprintName": pin_src.get("footprintName"),
+            "pin_count": int(pin_src.get("pin_count") or pin_src.get("pinCount") or len(pin_src["pins"])),
+            "pins_compact": pins_compact,
+            "note": "All pins included; omitted pins default to NC in eda_sch_build.",
+        }
+        return compact_pins_out
     if isinstance(inner, dict) and any(k in inner for k in ("findings", "errors", "warnings")):
         raw_items: list[Any] = []
         if isinstance(inner.get("findings"), list):

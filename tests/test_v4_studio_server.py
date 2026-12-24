@@ -529,10 +529,24 @@ def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
         assert code == 200 and exp["ok"] is True and exp["source"] == "direct_epro2"
         assert base64.b64decode(exp["base64"]) == epro_bytes
 
-        # 10. Deep audit returns honest UNMEASURED on dummy zip without crashing
+        # 10. Deep audit returns honest UNMEASURED on dummy zip without crashing (and includes power_graph)
         code, aud = _req(base, "POST", "/api/plugin/engine/audit_board", token="tok-eng-42", body={"project_id": pid})
         assert code == 200 and aud["ok"] is True
         assert aud["pcb_audit"]["verdict"] == "UNMEASURED"
+        assert "power_graph" in aud
+
+        # 11. Engine projects list & unauth rejection
+        code, _ = _req(base, "GET", "/api/plugin/engine/projects")
+        assert code == 403
+        code, projs = _req(base, "GET", "/api/plugin/engine/projects", token="tok-eng-42")
+        assert code == 200 and projs["ok"] is True
+        assert any(p["project_id"] == pid and p["has_exportable_board"] is True for p in projs["projects"])
+
+        # 12. run_pcb_pipeline rejects unauth (403) and unknown project (404)
+        code, _ = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", body={"project_id": pid})
+        assert code == 403
+        code, _ = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", token="tok-eng-42", body={"project_id": "missing"})
+        assert code == 404
     finally:
         server.shutdown()
         server.server_close()

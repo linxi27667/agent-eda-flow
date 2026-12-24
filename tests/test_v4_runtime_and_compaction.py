@@ -225,3 +225,49 @@ def test_four_brakes(tmp_path: Path) -> None:
     sess4 = _make_session(tmp_path / "b4", transport=looping_transport, max_tool_calls_per_turn=2)
     r4 = sess4.run_turn("loop")
     assert r4["ok"] is False and r4["brake"]["kind"] == "runaway_guard"
+
+
+def test_pinout_compaction_verified_live_pins_and_empty_roadmap(tmp_path: Path) -> None:
+    from agent_eda_flow.agent_runtime import compact_tool_payload_for_llm
+    from agent_eda_flow.eda_client_bridge import lcsc_get_pins
+    from agent_eda_flow.workflow_compiler import build_agent_roadmap
+
+    # 1. 105-pin ESP32-P4 payload must preserve ALL 105 pins in compact form without "...(+65 items)"
+    pins_105 = [
+        {"num": str(i), "name": "EP" if i == 105 else f"GPIO{i}", "side": "right" if i == 105 else "left"}
+        for i in range(1, 106)
+    ]
+    raw_tool_res = {
+        "ok": True,
+        "result": {
+            "ok": True,
+            "source": "verified_sys_lib_snapshot",
+            "mpn": "ESP32-P4NRW32",
+            "lcsc": "C22387510",
+            "symbolName": "ESP32-P4NRW32",
+            "footprintName": "QFN-104_L10.0-W10.0-P0.35-TL-EP7.5",
+            "pin_count": 105,
+            "pins": pins_105,
+        },
+    }
+    compacted = compact_tool_payload_for_llm(raw_tool_res)
+    assert len(compacted["pins_compact"]) == 105
+    assert "1:GPIO1(L)" in compacted["pins_compact"]
+    assert "105:EP(R)" in compacted["pins_compact"]
+    assert "truncated" not in json.dumps(compacted)
+    assert "...(+" not in json.dumps(compacted)
+
+    # 2. lcsc_get_pins(..., live=True) must prefer verified C22387510 snapshot over community C99* clones
+    p4_pins = lcsc_get_pins("ESP32-P4NRW32", live=True)
+    assert p4_pins["ok"] is True
+    assert p4_pins["lcsc"] == "C22387510"
+    assert p4_pins["pin_count"] == 105
+
+    # 3. build_agent_roadmap on empty directory must never raise KeyError('recommended_next_command')
+    empty_dir = tmp_path / "empty_ws"
+    empty_dir.mkdir()
+    rm = build_agent_roadmap(project_path=empty_dir)
+    assert rm["entry_mode"] == "greenfield_from_zero"
+    assert rm["start_at_phase"] == 0
+    assert "recommended_next_command" in rm and rm["recommended_next_command"]
+

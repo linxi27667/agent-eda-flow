@@ -100,6 +100,29 @@ def _segs_collinear_overlap(
     return False
 
 
+def _segs_properly_cross(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+    eps: float = 0.5,
+) -> bool:
+    """Return True iff one segment is strictly horizontal, the other vertical, and they cross internally."""
+    a_h = abs(a1[1] - a2[1]) < 0.05 and abs(a1[0] - a2[0]) >= 0.05
+    a_v = abs(a1[0] - a2[0]) < 0.05 and abs(a1[1] - a2[1]) >= 0.05
+    b_h = abs(b1[1] - b2[1]) < 0.05 and abs(b1[0] - b2[0]) >= 0.05
+    b_v = abs(b1[0] - b2[0]) < 0.05 and abs(b1[1] - b2[1]) >= 0.05
+    if a_h and b_v:
+        hy, hx1, hx2 = a1[1], min(a1[0], a2[0]), max(a1[0], a2[0])
+        vx, vy1, vy2 = b1[0], min(b1[1], b2[1]), max(b1[1], b2[1])
+    elif a_v and b_h:
+        hy, hx1, hx2 = b1[1], min(b1[0], b2[0]), max(b1[0], b2[0])
+        vx, vy1, vy2 = a1[0], min(a1[1], a2[1]), max(a1[1], a2[1])
+    else:
+        return False
+    return (hx1 + eps < vx < hx2 - eps) and (vy1 + eps < hy < vy2 - eps)
+
+
 def _pin_sort_key(pnum: str, pname: str) -> tuple[int, str, int, str]:
     up = (pname or "").upper()
     m_port = re.match(r"^P([A-K])(\d+)", up)
@@ -1765,6 +1788,7 @@ def route_datasheet_schematic_wires(
     segs_by_sheet: dict[int, list[dict[str, Any]]] = {}
     terminals_by_sheet: dict[int, list[tuple[float, float, str]]] = {}  # (x, y, net) for flags & ports
     terminal_bboxes_by_sheet: dict[int, list[tuple[float, float, float, float, str]]] = {}  # visual text/symbol boxes
+    flag_bboxes_by_sheet: dict[int, list[tuple[float, float, float, float, str]]] = {}  # physical VCC/GND symbol boxes
     flags_out: list[dict[str, Any]] = []
     ports_out: list[dict[str, Any]] = []
 
@@ -1787,6 +1811,10 @@ def route_datasheet_schematic_wires(
         terminals_by_sheet.setdefault(s_no, []).append((tx, ty, net))
         bx1, by1, bx2, by2 = _calc_terminal_bbox(tx, ty, net, port_dx=port_dx, flag_kind=flag_kind)
         terminal_bboxes_by_sheet.setdefault(s_no, []).append((bx1, by1, bx2, by2, net))
+        if flag_kind == "down":
+            flag_bboxes_by_sheet.setdefault(s_no, []).append((tx - 8.0, ty - 18.0, tx + 8.0, ty, net))
+        elif flag_kind == "up":
+            flag_bboxes_by_sheet.setdefault(s_no, []).append((tx - 8.0, ty, tx + 8.0, ty + 14.0, net))
 
     def _seg_is_safe(
         s_no: int,
@@ -1797,6 +1825,7 @@ def route_datasheet_schematic_wires(
         y2: float,
         allowed_refs: set[str] | None = None,
         protect_pin_runways: bool = False,
+        forbid_crossings: bool = False,
     ) -> bool:
         if _pt_eq((x1, y1), (x2, y2)):
             return False
@@ -1873,6 +1902,14 @@ def route_datasheet_schematic_wires(
             for pt in ((ex["x1"], ex["y1"]), (ex["x2"], ex["y2"])):
                 if _point_to_seg_dist(pt[0], pt[1], x1, y1, x2, y2) < 3.0:
                     return False
+            if forbid_crossings and _segs_properly_cross((x1, y1), (x2, y2), (ex["x1"], ex["y1"]), (ex["x2"], ex["y2"])):
+                return False
+        # 4b. NEVER slice through any already-placed foreign power/GND flag symbol body!
+        for fx1, fy1, fx2, fy2, fnet in flag_bboxes_by_sheet.get(s_no, []):
+            if fnet == net:
+                continue
+            if _seg_intersects_rect(x1, y1, x2, y2, (fx1, fy1, fx2, fy2), margin=0.0):
+                return False
         # 5. In strict-runway passes, avoid slicing across already-placed foreign terminal text boxes
         if protect_pin_runways:
             for tx1, ty1, tx2, ty2, tnet in terminal_bboxes_by_sheet.get(s_no, []):
@@ -1905,6 +1942,20 @@ def route_datasheet_schematic_wires(
         for ex in segs_by_sheet.get(s_no, []):
             if ex["net"] != net and _point_to_seg_dist(tx, ty, ex["x1"], ex["y1"], ex["x2"], ex["y2"]) < 3.5:
                 return False
+        if flag_kind in {"up", "down"}:
+            fbox = (tx - 10.0, ty - 18.0, tx + 10.0, ty) if flag_kind == "down" else (tx - 10.0, ty, tx + 10.0, ty + 14.0)
+            # Physical VCC/GND symbol must NEVER sit over any foreign-net wire!
+            for ex in segs_by_sheet.get(s_no, []):
+                if ex["net"] != net and _seg_intersects_rect(ex["x1"], ex["y1"], ex["x2"], ex["y2"], fbox, margin=0.0):
+                    return False
+            # Avoid landing directly in front of unwired sibling horizontal pin exit runways
+            if protect_runways:
+                for p in sheet_pins.get(s_no, []):
+                    if p["is_nc"] or p["net"] == net or abs(p["dir"][0]) < 0.5:
+                        continue
+                    rx2 = p["x"] + p["dir"][0] * 35.0
+                    if _seg_intersects_rect(p["x"], p["y"], rx2, p["y"], fbox, margin=0.0):
+                        return False
         if port_dx != 0 or flag_kind:
             px1, py1, px2, py2 = _calc_terminal_bbox(tx, ty, net, port_dx=port_dx, flag_kind=flag_kind)
             body_pad_x = 2.0
@@ -2044,6 +2095,7 @@ def route_datasheet_schematic_wires(
         allowed_refs: set[str],
         label: bool = False,
         protect_runways: bool = True,
+        forbid_crossings: bool = False,
     ) -> bool:
         # 1. Remove consecutive duplicates
         dedup: list[tuple[float, float]] = [pts[0]]
@@ -2084,6 +2136,7 @@ def route_datasheet_schematic_wires(
                 b_p[1],
                 allowed_refs=allowed_refs,
                 protect_pin_runways=protect_runways,
+                forbid_crossings=forbid_crossings,
             ):
                 return False
             # Ensure segment does not fold back onto an earlier segment in the same candidate polyline
@@ -2372,18 +2425,37 @@ def route_datasheet_schematic_wires(
                 continue
             min_side_y = min(p["y"] for p in side_pins)
             max_side_y = max(p["y"] for p in side_pins)
-            # Only trigger trunking for rails with >=2 pins OR a rail pin sandwiched within 15 mil of a foreign pin
+            # For connectors/small-medium ICs (<=20 pins/side), split same-net pins into contiguous runs so
+            # vertical power/GND trunks NEVER slice across intervening signal pins (e.g. TYPE-C-31-M-12 CC1/CC2/DP/DM!).
+            # For dense 4-sided MCUs (>20 pins/side, e.g. 104p ESP32-P4, 144p STM32H7), keep dedicated outer rail trunks.
+            is_dense_side = len(side_pins) > 20
             rails_to_trunk: list[tuple[str, str, list[dict[str, Any]]]] = []
             for (rnet, rkind), rpins in sorted(unwired_pwr_groups.items(), key=lambda kv: (-len(kv[1]), kv[0][1], kv[0][0])):
-                sandwiched = any(
-                    any(
-                        not fp["is_nc"] and fp["net"] != rnet and 0.1 < abs(fp["y"] - rp["y"]) <= 16.0
-                        for fp in side_pins
+                rpins_sorted = sorted(rpins, key=lambda it: it["y"])
+                if is_dense_side:
+                    sandwiched = any(
+                        any(not fp["is_nc"] and fp["net"] != rnet and 0.1 < abs(fp["y"] - rp["y"]) <= 16.0 for fp in side_pins)
+                        for rp in rpins_sorted
                     )
-                    for rp in rpins
-                )
-                if len(rpins) >= 2 or sandwiched:
-                    rails_to_trunk.append((rnet, rkind, sorted(rpins, key=lambda it: it["y"])))
+                    if len(rpins_sorted) >= 2 or sandwiched:
+                        rails_to_trunk.append((rnet, rkind, rpins_sorted))
+                else:
+                    clusters: list[list[dict[str, Any]]] = [[rpins_sorted[0]]]
+                    for rp in rpins_sorted[1:]:
+                        prev_rp = clusters[-1][-1]
+                        has_foreign_between = any(
+                            not fp["is_nc"] and fp["net"] != rnet and prev_rp["y"] < fp["y"] < rp["y"]
+                            for fp in side_pins
+                        )
+                        if has_foreign_between:
+                            clusters.append([rp])
+                        else:
+                            clusters[-1].append(rp)
+                    for cl in clusters:
+                        # For connectors/small-medium ICs (<=20 pins/side), ONLY trunk contiguous multi-pin runs (>=2);
+                        # leave single sandwiched power/GND pins to Phase C arch-over-top / drop-below-bottom routing!
+                        if len(cl) >= 2:
+                            rails_to_trunk.append((rnet, rkind, cl))
             if not rails_to_trunk:
                 continue
             allow_refs = {ic_ref}
@@ -2816,8 +2888,35 @@ def route_datasheet_schematic_wires(
                                 break
 
     # --- Phase C: Clean Directional Flags & Net Ports for All Remaining Unwired Pins ---
+    # Sort pins so horizontal signal OPCs claim clear straight exits FIRST, then upper power pins
+    # claim short stubs before lower power pins (top-to-bottom), then bottom GND pins drop first
+    # (bottom-to-top) so pins on the same IC/connector edge NEVER cross each other!
+    def _phase_c_sort_key(p: dict[str, Any]) -> tuple[int, float, str, str]:
+        net_s = p["net"]
+        dx_s, dy_s = p["dir"]
+        is_horiz = abs(dx_s) > 0.5 and abs(dy_s) <= 0.5
+        if not is_gnd_down_fn(net_s) and not (powers_dict.get(net_s) == "up" or is_power_up_fn(net_s)):
+            return (0 if is_horiz else 1, -p["y"], p["ref"], p["pin"])
+        if is_gnd_down_fn(net_s) and is_horiz:
+            # Bottom GND pins with no non-GND sibling below claim tight inner downward drops FIRST
+            # so lower power pins (e.g. TYPE-C B4A9 VBUS above B1A12) step cleanly outside with 0 crossings!
+            side_s = 1.0 if dx_s > 0 else -1.0
+            has_non_gnd_below_s = any(
+                q["ref"] == p["ref"]
+                and not q["is_nc"]
+                and (q["dir"][0] * side_s > 0.5)
+                and q["y"] < p["y"] - 0.5
+                and not is_gnd_down_fn(q["net"])
+                for q in sheet_pins.get(p["sheet"], [])
+            )
+            if not has_non_gnd_below_s:
+                return (2, p["y"], p["ref"], p["pin"])
+        if not is_gnd_down_fn(net_s) and (powers_dict.get(net_s) == "up" or is_power_up_fn(net_s)):
+            return (3, -p["y"], p["ref"], p["pin"])
+        return (4, p["y"], p["ref"], p["pin"])
+
     for s_no, pins_on_sheet in sorted(sheet_pins.items()):
-        for p in pins_on_sheet:
+        for p in sorted(pins_on_sheet, key=_phase_c_sort_key):
             if p["is_nc"] or (s_no, p["ref"], p["pin"]) in wired_pins:
                 continue
             net = p["net"]
@@ -2870,24 +2969,61 @@ def route_datasheet_schematic_wires(
                 else:
                     side = dx_p if abs(dx_p) > 0.5 else -1.0
                     placed = False
-                    for stub_l in (20.0, 35.0, 50.0, 65.0, 80.0, 95.0, 110.0, 125.0):
-                        for dy_f in (-5.0, -10.0, -15.0):
-                            sx = px + side * stub_l
-                            fy = py + dy_f
-                            if (
-                                _seg_is_safe(s_no, net, px, py, sx, py, allowed_refs=allow_r)
-                                and _seg_is_safe(s_no, net, sx, py, sx, fy, allowed_refs=allow_r)
-                                and _terminal_pos_is_safe(s_no, net, sx, fy, flag_kind="down")
-                            ):
-                                _add_segment_with_t_splits(s_no, net, px, py, sx, py, label=False)
-                                _add_segment_with_t_splits(s_no, net, sx, py, sx, fy, label=False)
-                                flags_out.append({"net": net, "sheet": s_no, "at": [sx, fy], "kind": "down"})
-                                _record_terminal(s_no, sx, fy, net, flag_kind="down")
-                                pts_acc.append((sx + side * 20.0, fy - 25.0))
-                                placed = True
+                    same_side_pins = [
+                        q for q in pins_on_sheet
+                        if q["ref"] == p["ref"] and not q["is_nc"] and (q["dir"][0] * side > 0.5)
+                    ]
+                    has_non_gnd_below = any(
+                        q["y"] < py - 0.5 and not is_gnd_down_fn(q["net"])
+                        for q in same_side_pins
+                    )
+                    if has_non_gnd_below:
+                        # Arch cleanly OVER the top of this side edge (e.g. AMS1117-3.3 Pin 1 GND above VOUT/VIN,
+                        # or TYPE-C-31-M-12 A1B12 above A4B9/CC1) so GND never drops across sibling pins/flags!
+                        max_y_side = max((q["y"] for q in same_side_pins), default=py)
+                        for step_x in (15.0, 25.0):
+                            sx1 = px + side * step_x
+                            for dy_over in (35.0, 45.0, 55.0):
+                                ty_top = max_y_side + dy_over
+                                for out_x in (95.0, 115.0, 135.0, 155.0):
+                                    sx2 = px + side * out_x
+                                    fy = ty_top - 10.0
+                                    if _terminal_pos_is_safe(s_no, net, sx2, fy, protect_runways=True, flag_kind="down") and _try_commit_poly(
+                                        s_no,
+                                        net,
+                                        [(px, py), (sx1, py), (sx1, ty_top), (sx2, ty_top), (sx2, fy)],
+                                        allow_r,
+                                        protect_runways=True,
+                                        forbid_crossings=True,
+                                    ):
+                                        flags_out.append({"net": net, "sheet": s_no, "at": [sx2, fy], "kind": "down"})
+                                        _record_terminal(s_no, sx2, fy, net, flag_kind="down")
+                                        pts_acc.append((sx2 + side * 20.0, ty_top + 10.0))
+                                        placed = True
+                                        break
+                                if placed:
+                                    break
+                            if placed:
                                 break
-                        if placed:
-                            break
+                    if not placed:
+                        for stub_l in (15.0, 20.0, 35.0, 50.0, 65.0, 80.0, 95.0, 110.0, 125.0):
+                            for dy_f in (-5.0, -10.0, -15.0):
+                                sx = px + side * stub_l
+                                fy = py + dy_f
+                                if (
+                                    _seg_is_safe(s_no, net, px, py, sx, py, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
+                                    and _seg_is_safe(s_no, net, sx, py, sx, fy, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
+                                    and _terminal_pos_is_safe(s_no, net, sx, fy, protect_runways=True, flag_kind="down")
+                                ):
+                                    _add_segment_with_t_splits(s_no, net, px, py, sx, py, label=False)
+                                    _add_segment_with_t_splits(s_no, net, sx, py, sx, fy, label=False)
+                                    flags_out.append({"net": net, "sheet": s_no, "at": [sx, fy], "kind": "down"})
+                                    _record_terminal(s_no, sx, fy, net, flag_kind="down")
+                                    pts_acc.append((sx + side * 20.0, fy - 25.0))
+                                    placed = True
+                                    break
+                            if placed:
+                                break
                     if not placed:
                         if not _place_safe_flag_fallback(s_no, net, "down", px, py, side, 0.0, allow_r, pts_acc):
                             raise ValueError(f"Sheet {s_no}: no collision-free GND flag for {p['ref']}.{p['pin']} ({net})")
@@ -2933,24 +3069,67 @@ def route_datasheet_schematic_wires(
                 else:
                     side = dx_p if abs(dx_p) > 0.5 else 1.0
                     placed = False
-                    for stub_l in (25.0, 40.0, 55.0, 70.0, 85.0, 100.0, 115.0, 130.0):
-                        for dy_f in (5.0, 10.0, 15.0):
-                            sx = px + side * stub_l
-                            fy = py + dy_f
-                            if (
-                                _seg_is_safe(s_no, net, px, py, sx, py, allowed_refs=allow_r)
-                                and _seg_is_safe(s_no, net, sx, py, sx, fy, allowed_refs=allow_r)
-                                and _terminal_pos_is_safe(s_no, net, sx, fy, flag_kind="up")
-                            ):
-                                _add_segment_with_t_splits(s_no, net, px, py, sx, py, label=False)
-                                _add_segment_with_t_splits(s_no, net, sx, py, sx, fy, label=False)
-                                flags_out.append({"net": net, "sheet": s_no, "at": [sx, fy], "kind": "up"})
-                                _record_terminal(s_no, sx, fy, net, flag_kind="up")
-                                pts_acc.append((sx + side * 30.0, fy + 25.0))
-                                placed = True
+                    same_side_pins = [
+                        q for q in pins_on_sheet
+                        if q["ref"] == p["ref"] and not q["is_nc"] and (q["dir"][0] * side > 0.5)
+                    ]
+                    has_sig_above = any(
+                        q["y"] > py + 0.5
+                        and not is_gnd_down_fn(q["net"])
+                        and not (powers_dict.get(q["net"]) == "up" or is_power_up_fn(q["net"]))
+                        for q in same_side_pins
+                    )
+                    if has_sig_above:
+                        # Drop cleanly BELOW the bottom of this side edge (e.g. TYPE-C-31-M-12 B4A9 VBUS below CC2)
+                        # so lower power rails never slice upward across signal wires!
+                        min_y_side = min((q["y"] for q in same_side_pins), default=py)
+                        for step_x in (25.0, 35.0, 45.0):
+                            sx1 = px + side * step_x
+                            for dy_under in (30.0, 40.0, 50.0):
+                                ty_bot = min_y_side - dy_under
+                                for out_x in (45.0, 65.0, 85.0, 110.0):
+                                    sx2 = px + side * out_x
+                                    fy = ty_bot + 10.0
+                                    if (
+                                        fy < py - 2.0
+                                        and _terminal_pos_is_safe(s_no, net, sx2, fy, protect_runways=True, flag_kind="up")
+                                        and _try_commit_poly(
+                                            s_no,
+                                            net,
+                                            [(px, py), (sx1, py), (sx1, ty_bot), (sx2, ty_bot), (sx2, fy)],
+                                            allow_r,
+                                            protect_runways=True,
+                                            forbid_crossings=True,
+                                        )
+                                    ):
+                                        flags_out.append({"net": net, "sheet": s_no, "at": [sx2, fy], "kind": "up"})
+                                        _record_terminal(s_no, sx2, fy, net, flag_kind="up")
+                                        pts_acc.append((sx2 + side * 25.0, ty_bot - 15.0))
+                                        placed = True
+                                        break
+                                if placed:
+                                    break
+                            if placed:
                                 break
-                        if placed:
-                            break
+                    if not placed:
+                        for stub_l in (25.0, 40.0, 55.0, 70.0, 85.0, 100.0, 115.0, 130.0):
+                            for dy_f in (5.0, 10.0, 15.0):
+                                sx = px + side * stub_l
+                                fy = py + dy_f
+                                if (
+                                    _seg_is_safe(s_no, net, px, py, sx, py, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
+                                    and _seg_is_safe(s_no, net, sx, py, sx, fy, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
+                                    and _terminal_pos_is_safe(s_no, net, sx, fy, protect_runways=True, flag_kind="up")
+                                ):
+                                    _add_segment_with_t_splits(s_no, net, px, py, sx, py, label=False)
+                                    _add_segment_with_t_splits(s_no, net, sx, py, sx, fy, label=False)
+                                    flags_out.append({"net": net, "sheet": s_no, "at": [sx, fy], "kind": "up"})
+                                    _record_terminal(s_no, sx, fy, net, flag_kind="up")
+                                    pts_acc.append((sx + side * 30.0, fy + 25.0))
+                                    placed = True
+                                    break
+                            if placed:
+                                break
                     if not placed:
                         if not _place_safe_flag_fallback(s_no, net, "up", px, py, side, 0.0, allow_r, pts_acc):
                             raise ValueError(f"Sheet {s_no}: no collision-free power flag for {p['ref']}.{p['pin']} ({net})")
