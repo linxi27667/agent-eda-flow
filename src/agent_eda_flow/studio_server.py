@@ -381,6 +381,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-AEF-Token")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
 
         def _check_auth(self, *, require_token: bool = True, is_plugin: bool = False) -> bool:
             if not is_plugin:
@@ -399,13 +400,47 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     return False
             return True
 
+        def _read_chunked_body(self, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                size_line = self.rfile.readline(65536)
+                if not size_line:
+                    break
+                size_tok = size_line.split(b";", 1)[0].strip()
+                if not size_tok:
+                    continue
+                chunk_size = int(size_tok, 16)
+                if chunk_size == 0:
+                    # Drain optional trailer headers until blank CRLF so HTTP/1.1 keep-alive stays aligned
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in {b"\r\n", b"\n"}:
+                            break
+                    break
+                total += chunk_size
+                if total > max_bytes:
+                    raise ValueError("Payload too large (>8 MiB)")
+                data = self.rfile.read(chunk_size)
+                chunks.append(data)
+                crlf = self.rfile.readline(65536)
+                if not crlf:
+                    break
+            return b"".join(chunks)
+
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                raw = self._read_chunked_body()
+            else:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    return {}
+                if length > 8 * 1024 * 1024:
+                    raise ValueError("Payload too large (>8 MiB)")
+                raw = self.rfile.read(length)
+            if not raw.strip():
                 return {}
-            if length > 8 * 1024 * 1024:
-                raise ValueError("Payload too large (>8 MiB)")
-            raw = self.rfile.read(length)
             parsed = json.loads(raw.decode("utf-8"))
             return parsed if isinstance(parsed, dict) else {}
 
@@ -483,6 +518,11 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         }
                         for s in backend.sessions.values()
                     ]
+                pub_cfg = backend.profile_store.list_public_config()
+                profs = pub_cfg.get("profiles") or []
+                arch_id = str(pub_cfg.get("architect_profile_id") or "")
+                active_prof = next((p for p in profs if str(p.get("id") or "") == arch_id), None) or (profs[0] if profs else None)
+                active_model = str((active_prof or {}).get("model") or "")
                 meta = get_studio_metadata(mcp_tools_count=len(MCP_TOOLS))
                 self._send_json(
                     HTTPStatus.OK,
@@ -491,6 +531,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "studio_version": STUDIO_VERSION,
                         "author": meta["author"],
                         "github_handle": meta["github_handle"],
+                        "active_model": active_model,
                         "projects": proj_rows,
                     },
                     cors_plugin=True,
@@ -759,17 +800,20 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 if body.get("max_tokens") is not None:
                     payload["max_tokens"] = int(body["max_tokens"])
 
-                headers: dict[str, str] = {"Content-Type": "application/json"}
+                headers: dict[str, str] = {
+                    "Content-Type": "application/json",
+                    "User-Agent": "AgentEDA-Flow/4.0",
+                }
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"
 
                 try:
                     if backend.transport is not None:
-                        raw_json = backend.transport(endpoint_url, headers, payload, 90.0)
+                        raw_json = backend.transport(endpoint_url, headers, payload, 180.0)
                     else:
                         req_data = json.dumps(payload).encode("utf-8")
                         req = _urlreq.Request(endpoint_url, data=req_data, headers=headers, method="POST")
-                        with _urlreq.urlopen(req, timeout=90.0) as resp:
+                        with _urlreq.urlopen(req, timeout=180.0) as resp:
                             raw_json = json.loads(resp.read().decode("utf-8", errors="replace"))
                     self._send_json(
                         HTTPStatus.OK,

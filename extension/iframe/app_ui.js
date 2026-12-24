@@ -26,22 +26,27 @@
 
   const SYSTEM_PROMPT = [
     "你是 AgentEDA-Flow，嵌在嘉立创 EDA 专业版内的资深硬件副驾（Author: Jeason Liu / @linxi27667）。",
-    "你可以通过工具直接读取、布局、扇出、布线、检查和修复当前激活的 PCB 或原理图。",
+    "你拥有完整的 21 个原生画布工具，可直接从零画原理图、同步 PCB、创建圆角板框、布局、扇出、自动布线、GND 铺铜、缝合地孔并完成 DRC/DFM 体检与导出。",
     "工作准则：",
-    "1. 动手改画布前，先调用 get_board_overview 了解当前文档、板框尺寸(mil)、器件数与飞线数。",
-    "2. 若当前未打开 PCB/原理图或无器件，诚实告知用户先打开工程文档，绝不要编造完成结果。",
-    "3. 布局优先用 auto_place_by_modules 或 move_components，所有器件必须留在板框内。",
-    "4. 短线/电源直连可用 route_traces；大批量信号网布线优先 run_fanout + run_native_autoroute。",
-    "5. 修改后尽可能调用 run_drc_and_dfm_audit 复检并简洁汇报（提及位号便于点击定位）。",
+    "1. 开始前调用 manage_project_and_docs(action='get_status')；若停留在开始页且用户要求新建工程，调用 manage_project_and_docs(action='create_project', project_name=...) 新建并打开默认 Board1 原理图。",
+    "2. 查器件务必批量一次完成：优先 search_lcsc_devices(lcsc_ids=[...]) 或 search_lcsc_devices(queries=[...])，严禁分 5 轮逐个查。",
+    "3. 放原理图器件坐标务必避开右下角标题栏（x >= 550 且 y <= 240 为标题栏禁区！），安全中心工作区为 x: 180~860, y: 360~650（间距 >= 160，A4 原点在左下角）。读取返回真实引脚坐标后，跨器件连接优先用 wire_schematic 的 net_flags（Power:'+5V'/'3V3', Ground:'GND'）或 net_ports（如 'LED_A'），严禁长导线横穿其他器件造成电源-地短路！仅在紧邻的两脚间用 connections 直连。电容1脚接电源、2脚接GND；LED正极接限流电阻(LED_A)、负极接GND。",
+    "4. 原理图完成后调用 run_schematic_drc_and_sync_to_pcb(sync_to_pcb=true) 校验 DRC 并确认 has_fatal_short===false 且 imported_components > 0。",
+    "5. PCB 标准流程：create_or_resize_board_outline（毫米圆角板框）-> auto_place_by_modules 或 move_components -> 按需 run_fanout -> run_native_autoroute(ignore_nets=['GND']) -> manage_copper_pour(action='create_and_rebuild', layers=[1,2], net='GND') -> apply_safe_fixes(actions=['add_stitch_vias','fix_microvias','fix_silkscreen']) -> run_drc_and_dfm_audit 复检汇报。",
+    "6. 严禁猜测器件 UUID 或引脚坐标；所有修改自动记入「历史回退」。汇报简洁清晰，提及位号便于点击定位。",
   ].join("\n");
 
   const INTENT_PROMPTS = {
+    ai_create_demo: "请帮我新建名为 AgentEDA_Demo_Pro0DRC 的测试工程。请一次性批量查询真实立创编号（lcsc_ids: ['C2765186','C6186','C15850','C14663','C25804','C2286','C124375']），在原理图 A4 上半安全区（x: 220~860, y: 400~620，避开标题栏）放置 Type-C 供电口、AMS1117-3.3、输入 10uF、输出 10uF、输出 100nF、1k 限流电阻、LED 电源指示灯、4P 排针（先核对每颗脚号！）。用 wire_schematic 的 net_flags（+5V / 3V3 / GND）与 net_ports（LED_A）规范连接（绝不要长线横穿器件造成电源对地短路！电容1脚接电源、2脚接GND，电阻1脚接3V3、2脚接LED_A，LED阳极接LED_A、阴极接GND）。校验 SCH DRC 确认无电源-地短路后同步导入 PCB1；创建 42×28mm 圆角板框，模块化布局，原生自动布线（忽略 GND），顶底层铺 GND 铜，补缝合地孔并执行 DRC/DFM 体检汇报结果。",
     modular_layout: "请先查看当前 PCB 板况，然后按功能模块化整理布局（接口贴板边、主控居中、电源聚拢、去耦贴脚），改完做一次 DRC 复检并汇报结果。",
     decouple_crystal: "请先查看当前 PCB 板况，然后把去耦电容和晶振自动贴紧对应芯片的电源/时钟引脚，改完复检并汇报移动了哪些器件。",
     fanout_route: "请先查看当前 PCB 板况和未布飞线，识别主控芯片后做免费孔自动扇出，再调用原生自动布线引擎布通网络（忽略 GND 留给铺铜），最后跑 DRC 汇报布通率。",
     audit_and_fix: "请对当前 PCB 做完整 DRC 与 DFM/省费体检，检查收费微孔(<0.30mm)、倒置丝印和板框尺寸；如果有安全可修项，直接修复并汇报前后对比。",
     sch_pins: "请扫描当前原理图网表，检查单端悬空网和网名拼写相似错误，并生成 C11 board_pins.h 引脚定义。",
   };
+
+  const MAX_AGENT_ROUNDS = 18;
+  let proxyActiveModel = "";
 
   function el(id) { return document.getElementById(id); }
   function safeGet(o, m, p, fb) { return Core.safeGet(o, m, p, fb); }
@@ -157,6 +162,16 @@
     return Boolean(copilotCfg.baseUrl && copilotCfg.model && copilotCfg.apiKey);
   }
 
+  function formatShortModelLabel(rawModel) {
+    const clean = String(rawModel || "").trim().replace(/^[a-z]{2,4}:/i, "");
+    if (!clean) return "本机代理";
+    const mDsVer = clean.match(/^deepseek[-_]?v(\d+(?:\.\d+)?)/i);
+    if (mDsVer) return "DS-V" + mDsVer[1];
+    if (/^deepseek[-_]?(chat|reasoner)/i.test(clean)) return "DeepSeek";
+    if (/^qwen/i.test(clean)) return clean.replace(/^qwen[-_]?/i, "Qwen ").trim().slice(0, 9);
+    return clean.slice(0, 9);
+  }
+
   function updateModelBadge() {
     const dot = el("modelDot");
     const lbl = el("modelBtnLabel");
@@ -164,7 +179,12 @@
     if (copilotCfg.mode === "proxy") {
       const ok = Boolean(copilotCfg.studioUrl && copilotCfg.studioToken);
       dot.classList.toggle("ready", ok);
-      lbl.textContent = ok ? "本机代理" : "配置代理";
+      if (!ok) {
+        lbl.textContent = "配置代理";
+      } else {
+        const effModel = String(copilotCfg.proxyModel || proxyActiveModel || "").trim();
+        lbl.textContent = formatShortModelLabel(effModel);
+      }
       return;
     }
     const ok = isLlmConfigured();
@@ -323,58 +343,76 @@
       return lastDocState;
     }
     const info = await getCurrentDocInfo();
-    const rawName = String((info && (info.name || info.title)) || "").trim();
-    const rawType = String((info && (info.documentType || info.type)) || "").toUpperCase();
-    const isStartOrEmptyName = !rawName || /开始页|start\s*page|home|未打开/i.test(rawName);
+    const rawDocType = info && info.documentType !== undefined ? info.documentType : (info && info.type);
+    const docTypeNum = (rawDocType !== undefined && rawDocType !== null && rawDocType !== "") ? Number(rawDocType) : NaN;
+    const rawTypeStr = String(rawDocType || "").toUpperCase();
 
-    let pcbComps = 0;
+    // EasyEDA Pro V4.1.128 EDMT_EditorDocumentType: HOME=-1, BLANK=0, SCHEMATIC_PAGE=1, PCB=3, PROJECT=5
+    let kind = "none";
+    if (!Number.isNaN(docTypeNum)) {
+      if (docTypeNum === 3) kind = "pcb";
+      else if (docTypeNum === 1) kind = "sch";
+      else kind = "none";
+    } else if (rawTypeStr.includes("PCB")) {
+      kind = "pcb";
+    } else if (rawTypeStr.includes("SCH")) {
+      kind = "sch";
+    }
+
+    let docName = String((info && (info.name || info.title)) || "").trim();
+    let compCount = 0;
     let pcbLines = 0;
     let ratCount = 0;
-    let schComps = 0;
 
-    let looksPcb = rawType.includes("PCB");
-    let looksSch = rawType.includes("SCH");
-
-    if (EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAll === "function") {
+    if (kind === "pcb") {
       try {
-        const cs = await EDA.pcb_PrimitiveComponent.getAll();
-        if (Array.isArray(cs)) pcbComps = cs.length;
+        if (!docName && EDA.dmt_Pcb && typeof EDA.dmt_Pcb.getCurrentPcbInfo === "function") {
+          const pi = await Promise.resolve(EDA.dmt_Pcb.getCurrentPcbInfo()).catch(() => null);
+          if (pi && pi.name) docName = String(pi.name);
+        }
       } catch (_e) {}
-    }
-    if (EDA.pcb_PrimitivePolyline && typeof EDA.pcb_PrimitivePolyline.getAll === "function") {
+      if (!docName) docName = "PCB1";
       try {
-        const pls = await EDA.pcb_PrimitivePolyline.getAll(undefined, 11);
-        if (Array.isArray(pls)) pcbLines = pls.length;
+        if (EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAll === "function") {
+          const cs = await EDA.pcb_PrimitiveComponent.getAll();
+          if (Array.isArray(cs)) compCount = cs.length;
+        }
       } catch (_e) {}
-    }
-    if (EDA.sch_PrimitiveComponent && typeof EDA.sch_PrimitiveComponent.getAll === "function") {
       try {
-        const sc = await EDA.sch_PrimitiveComponent.getAll();
-        if (Array.isArray(sc)) schComps = sc.length;
+        if (EDA.pcb_PrimitivePolyline && typeof EDA.pcb_PrimitivePolyline.getAll === "function") {
+          const pls = await EDA.pcb_PrimitivePolyline.getAll(undefined, 11);
+          if (Array.isArray(pls)) pcbLines = pls.length;
+        }
       } catch (_e) {}
-    }
-
-    let kind = "none";
-    if (!isStartOrEmptyName && looksPcb) kind = "pcb";
-    else if (!isStartOrEmptyName && looksSch) kind = "sch";
-    else if (pcbComps > 0 || pcbLines > 0) kind = "pcb";
-    else if (schComps > 0) kind = "sch";
-    else kind = "none";
-
-    if (kind === "pcb" && EDA.pcb_Document && typeof EDA.pcb_Document.getRatlines === "function") {
       try {
-        const rl = await EDA.pcb_Document.getRatlines({ pageSize: 1 });
-        ratCount = Number(rl && rl.total) || (rl && Array.isArray(rl.data) ? rl.data.length : 0);
+        if (EDA.pcb_Document && typeof EDA.pcb_Document.getRatlines === "function") {
+          const rl = await EDA.pcb_Document.getRatlines({ pageSize: 1 });
+          ratCount = Number(rl && rl.total) || (rl && Array.isArray(rl.data) ? rl.data.length : 0);
+        }
+      } catch (_e) {}
+    } else if (kind === "sch") {
+      try {
+        if (!docName && EDA.dmt_Schematic && typeof EDA.dmt_Schematic.getCurrentSchematicPageInfo === "function") {
+          const si = await Promise.resolve(EDA.dmt_Schematic.getCurrentSchematicPageInfo()).catch(() => null);
+          if (si && si.name) docName = String(si.name);
+        }
+      } catch (_e) {}
+      if (!docName) docName = "P1";
+      try {
+        if (EDA.sch_PrimitiveComponent && typeof EDA.sch_PrimitiveComponent.getAll === "function") {
+          const sc = await EDA.sch_PrimitiveComponent.getAll();
+          if (Array.isArray(sc)) compCount = sc.length;
+        }
       } catch (_e) {}
     }
 
     lastDocState = {
       hasHost: true,
       kind,
-      docName: kind === "none" ? "" : (rawName || (kind === "pcb" ? "PCB" : "原理图")),
-      compCount: kind === "pcb" ? pcbComps : (kind === "sch" ? schComps : 0),
+      docName: kind === "none" ? "" : docName,
+      compCount,
       ratCount,
-      hasGeometry: pcbComps > 0 || pcbLines > 0 || schComps > 0,
+      hasGeometry: compCount > 0 || pcbLines > 0,
     };
     return lastDocState;
   }
@@ -429,9 +467,17 @@
       createdViaIds: [],
       createdRegionIds: [],
       createdStringIds: [],
+      createdSchCompIds: [],
+      createdSchWireIds: [],
+      createdPolylineIds: [],
+      createdPourIds: [],
       modifiedRefs: [],
       describe() {
         const parts = [];
+        if (this.createdSchCompIds.length) parts.push("放置原理图器件 " + this.createdSchCompIds.length + " 件");
+        if (this.createdSchWireIds.length) parts.push("原理图连线 " + this.createdSchWireIds.length + " 段");
+        if (this.createdPolylineIds.length) parts.push("板框/折线 " + this.createdPolylineIds.length + " 条");
+        if (this.createdPourIds.length) parts.push("覆铜区 " + this.createdPourIds.length + " 个");
         if (this.compMoves.length) parts.push("移动 " + this.compMoves.length + " 件");
         if (this.createdLineIds.length) parts.push("画线 " + this.createdLineIds.length + " 段");
         if (this.createdViaIds.length) parts.push("新增过孔 " + this.createdViaIds.length + " 个");
@@ -453,7 +499,11 @@
           this.createdLineIds.length ||
           this.createdViaIds.length ||
           this.createdRegionIds.length ||
-          this.createdStringIds.length
+          this.createdStringIds.length ||
+          this.createdSchCompIds.length ||
+          this.createdSchWireIds.length ||
+          this.createdPolylineIds.length ||
+          this.createdPourIds.length
         );
       },
     };
@@ -520,6 +570,23 @@
       if (entry.createdStringIds.length && EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.delete === "function") {
         await EDA.pcb_PrimitiveString.delete(entry.createdStringIds);
         restored += entry.createdStringIds.length;
+      }
+      if (entry.createdPourIds.length && EDA.pcb_PrimitivePour && typeof EDA.pcb_PrimitivePour.delete === "function") {
+        await EDA.pcb_PrimitivePour.delete(entry.createdPourIds);
+        restored += entry.createdPourIds.length;
+        try { if (typeof EDA.pcb_PrimitivePour.rebuildAllCopperRegions === "function") await EDA.pcb_PrimitivePour.rebuildAllCopperRegions(); } catch (_e) {}
+      }
+      if (entry.createdPolylineIds.length && EDA.pcb_PrimitivePolyline && typeof EDA.pcb_PrimitivePolyline.delete === "function") {
+        await EDA.pcb_PrimitivePolyline.delete(entry.createdPolylineIds);
+        restored += entry.createdPolylineIds.length;
+      }
+      if (entry.createdSchWireIds.length && EDA.sch_PrimitiveWire && typeof EDA.sch_PrimitiveWire.delete === "function") {
+        await EDA.sch_PrimitiveWire.delete(entry.createdSchWireIds);
+        restored += entry.createdSchWireIds.length;
+      }
+      if (entry.createdSchCompIds.length && EDA.sch_PrimitiveComponent && typeof EDA.sch_PrimitiveComponent.delete === "function") {
+        await EDA.sch_PrimitiveComponent.delete(entry.createdSchCompIds);
+        restored += entry.createdSchCompIds.length;
       }
       if (EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.modify === "function") {
         for (const m of entry.compMoves) {
@@ -959,10 +1026,59 @@
         const { bbox } = await readPcbOutlineAndComps();
         if (bbox && EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.create === "function") {
           const existing = (await EDA.pcb_PrimitiveVia.getAll()) || [];
-          const exPts = existing.map((v) => ({ x: Number(safeGet(v, "getState_X", "x", 0)), y: Number(safeGet(v, "getState_Y", "y", 0)) }));
+          const exPts = existing.map((v) => ({
+            x: Number(safeGet(v, "getState_X", "x", 0)),
+            y: Number(safeGet(v, "getState_Y", "y", 0)),
+            r: Math.max(12, Number(safeGet(v, "getState_Diameter", "diameter", 20)) * 0.5),
+          }));
+          const padObs = [];
+          try {
+            if (EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
+              const allPads = (await EDA.pcb_PrimitivePad.getAll()) || [];
+              for (const pd of allPads) {
+                const px = Number(safeGet(pd, "getState_X", "x", NaN));
+                const py = Number(safeGet(pd, "getState_Y", "y", NaN));
+                if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+                const pw = Number(safeGet(pd, "getState_PadWidth", "padWidth", 0))
+                  || Number(safeGet(pd, "getState_Width", "width", 40));
+                const ph = Number(safeGet(pd, "getState_PadHeight", "padHeight", 0))
+                  || Number(safeGet(pd, "getState_Height", "height", 40));
+                const rot = Core.normAngle360(safeGet(pd, "getState_Rotation", "rotation", 0));
+                const swap = Math.abs((rot % 180) - 90) < 15;
+                const hw = Math.max(16, (swap ? ph : pw) * 0.5);
+                const hh = Math.max(16, (swap ? pw : ph) * 0.5);
+                padObs.push({ x: px, y: py, hw, hh, r: Math.hypot(hw, hh) });
+              }
+            }
+          } catch (_e) {}
+          const lineObs = [];
+          try {
+            if (EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+              const allLines = (await EDA.pcb_PrimitiveLine.getAll()) || [];
+              for (const ln of allLines.slice(0, 600)) {
+                const x1 = Number(safeGet(ln, "getState_StartX", "startX", NaN));
+                const y1 = Number(safeGet(ln, "getState_StartY", "startY", NaN));
+                const x2 = Number(safeGet(ln, "getState_EndX", "endX", NaN));
+                const y2 = Number(safeGet(ln, "getState_EndY", "endY", NaN));
+                const lw = Number(safeGet(ln, "getState_LineWidth", "lineWidth", 10));
+                if ([x1, y1, x2, y2].every(Number.isFinite)) {
+                  lineObs.push({ x1, y1, x2, y2, hw: Math.max(4, lw * 0.5) });
+                }
+              }
+            }
+          } catch (_e) {}
+          if (!padObs.length && EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAll === "function") {
+            const { comps } = await readPcbOutlineAndComps();
+            const pm = await readPinsMapForComps(comps, 120);
+            for (const des of Object.keys(pm)) {
+              for (const p of pm[des]) {
+                padObs.push({ x: p.x, y: p.y, hw: 28, hh: 28, r: 40 });
+              }
+            }
+          }
           const plan = Core.planGndStitchVias(
-            bbox, { pads: [], vias: exPts },
-            { pitchMil: 200, edgeInsetMil: 65, viaHoleMil: 12.1, viaDiamMil: 20.5, clearanceMil: 24, maxVias: 80 }
+            bbox, { pads: padObs, vias: exPts, lines: lineObs },
+            { pitchMil: 200, edgeInsetMil: 65, viaHoleMil: 12.1, viaDiamMil: 20.5, clearanceMil: 30, maxVias: 80 }
           );
           for (const pt of (plan.vias || [])) {
             try {
@@ -973,7 +1089,7 @@
             } catch (_e) {}
           }
         }
-        results.push({ action: act, ok: true, detail: "已在板框四周生成 GND 缝合地孔 " + created + " 个 (12/20mil)" });
+        results.push({ action: act, ok: true, detail: "已在板框四周生成避障 GND 缝合地孔 " + created + " 个 (12/20mil)" });
       } else if (act === "add_keepout") {
         let created = 0;
         const { comps } = await readPcbOutlineAndComps();
@@ -1169,10 +1285,689 @@
     return { moved, errors: errors.slice(0, 10) };
   }
 
+  // -------------------------------------------------------------------------
+  // Full-Flow Schematic / Project / Outline / Pour / Export Helpers
+  // -------------------------------------------------------------------------
+  async function readAllSchPinCoordsMap() {
+    const map = {};
+    if (!EDA || !EDA.sch_PrimitiveComponent || typeof EDA.sch_PrimitiveComponent.getAll !== "function") return map;
+    const comps = (await EDA.sch_PrimitiveComponent.getAll()) || [];
+    for (const c of comps) {
+      const pid = safeGet(c, "getState_PrimitiveId", "primitiveId", "");
+      const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim().toUpperCase();
+      if (!pid || !des) continue;
+      let pins = [];
+      try {
+        pins = (await EDA.sch_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
+      } catch (_e) {}
+      const list = pins.map((p) => ({
+        number: String(safeGet(p, "getState_PinNumber", "pinNumber", "") || "").trim(),
+        name: String(safeGet(p, "getState_PinName", "pinName", "") || "").trim(),
+        x: Math.round(Number(safeGet(p, "getState_X", "x", 0)) * 10) / 10,
+        y: Math.round(Number(safeGet(p, "getState_Y", "y", 0)) * 10) / 10,
+        rotation: Core.normAngle360(safeGet(p, "getState_Rotation", "rotation", 0)),
+      }));
+      map[des] = { pid, designator: des, pins: list };
+    }
+    return map;
+  }
+
+  function resolveSchPinRef(pinRef, schMap) {
+    const raw = String(pinRef || "").trim();
+    const dot = raw.indexOf(".");
+    if (dot <= 0) return null;
+    const des = raw.slice(0, dot).trim().toUpperCase();
+    const pKey = raw.slice(dot + 1).trim();
+    const entry = schMap[des];
+    if (!entry) return null;
+    const found = entry.pins.find((p) => p.number.toUpperCase() === pKey.toUpperCase())
+      || entry.pins.find((p) => p.name.toUpperCase() === pKey.toUpperCase());
+    return found ? Object.assign({ designator: des }, found) : null;
+  }
+
+  function schOutwardOffset(pin, stubLen) {
+    const d = Math.max(10, Math.round(Number(stubLen) || 20));
+    const r = Core.normAngle360(pin.rotation);
+    if (Math.abs(r - 0) < 15) return { dx: d, dy: 0 };
+    if (Math.abs(r - 90) < 15) return { dx: 0, dy: d };
+    if (Math.abs(r - 180) < 15) return { dx: -d, dy: 0 };
+    if (Math.abs(r - 270) < 15) return { dx: 0, dy: -d };
+    return { dx: d, dy: 0 };
+  }
+
+  async function ensureOpenBoardDoc(targetKind) {
+    if (!EDA || !EDA.dmt_Board || !EDA.dmt_EditorControl) return { ok: false, error: "当前 EasyEDA 环境不支持文档管理接口" };
+    try {
+      if (EDA.dmt_Project && typeof EDA.dmt_Project.waitForReady === "function") {
+        await Promise.resolve(EDA.dmt_Project.waitForReady(undefined, 10000)).catch(() => undefined);
+      }
+      const boards = (typeof EDA.dmt_Board.getAllBoardsInfo === "function"
+        ? (await Promise.resolve(EDA.dmt_Board.getAllBoardsInfo()).catch(() => []))
+        : []) || [];
+      const b0 = boards[0] || null;
+
+      if (targetKind === "sch") {
+        let pageUuid = b0 && b0.schematic && Array.isArray(b0.schematic.page) && b0.schematic.page[0] ? b0.schematic.page[0].uuid : "";
+        let pageName = b0 && b0.schematic && Array.isArray(b0.schematic.page) && b0.schematic.page[0] ? (b0.schematic.page[0].name || "P1") : "P1";
+        let schUuid = b0 && b0.schematic ? (b0.schematic.uuid || "") : "";
+        if (!pageUuid) {
+          const pages = (EDA.dmt_Schematic && typeof EDA.dmt_Schematic.getAllSchematicPagesInfo === "function")
+            ? ((await Promise.resolve(EDA.dmt_Schematic.getAllSchematicPagesInfo()).catch(() => [])) || [])
+            : [];
+          if (pages.length) {
+            pageUuid = pages[0].uuid;
+            pageName = pages[0].name || "P1";
+            schUuid = pages[0].parentSchematicUuid || schUuid;
+          }
+        }
+        if (!pageUuid && EDA.dmt_Schematic && typeof EDA.dmt_Schematic.createSchematic === "function") {
+          const newSch = await EDA.dmt_Schematic.createSchematic(b0 ? b0.name : undefined);
+          if (newSch) {
+            await Promise.resolve(EDA.dmt_Project.waitForReady(undefined, 8000)).catch(() => undefined);
+            const pages = (await EDA.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+            if (pages.length) {
+              pageUuid = pages[pages.length - 1].uuid;
+              pageName = pages[pages.length - 1].name || "P1";
+              schUuid = pages[pages.length - 1].parentSchematicUuid || newSch;
+            }
+          }
+        }
+        if (!pageUuid) return { ok: false, error: "未找到或未能创建原理图页面" };
+        const tabId = await EDA.dmt_EditorControl.openDocument(pageUuid);
+        if (tabId) {
+          if (typeof EDA.dmt_EditorControl.waitForDocumentReady === "function") {
+            await Promise.resolve(EDA.dmt_EditorControl.waitForDocumentReady(tabId, 10000)).catch(() => undefined);
+          }
+          if (typeof EDA.dmt_EditorControl.activateDocument === "function") {
+            await Promise.resolve(EDA.dmt_EditorControl.activateDocument(tabId)).catch(() => undefined);
+          }
+        }
+        return { ok: true, uuid: pageUuid, schematicUuid: schUuid, tabId, name: pageName };
+      }
+
+      let pcbUuid = b0 && b0.pcb ? (b0.pcb.uuid || "") : "";
+      let pcbName = b0 && b0.pcb ? (b0.pcb.name || "PCB1") : "PCB1";
+      if (!pcbUuid) {
+        const pcbs = (EDA.dmt_Pcb && typeof EDA.dmt_Pcb.getAllPcbsInfo === "function")
+          ? ((await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || [])
+          : [];
+        if (pcbs.length) {
+          pcbUuid = pcbs[0].uuid;
+          pcbName = pcbs[0].name || "PCB1";
+        }
+      }
+      if (!pcbUuid && EDA.dmt_Pcb && typeof EDA.dmt_Pcb.createPcb === "function") {
+        const createdPcb = await EDA.dmt_Pcb.createPcb(b0 ? b0.name : undefined);
+        if (createdPcb) {
+          pcbUuid = createdPcb;
+          await Promise.resolve(EDA.dmt_Project.waitForReady(undefined, 8000)).catch(() => undefined);
+        }
+      }
+      if (!pcbUuid) return { ok: false, error: "未找到或未能创建 PCB 文档" };
+      const tabId = await EDA.dmt_EditorControl.openDocument(pcbUuid);
+      if (tabId) {
+        if (typeof EDA.dmt_EditorControl.waitForDocumentReady === "function") {
+          await Promise.resolve(EDA.dmt_EditorControl.waitForDocumentReady(tabId, 10000)).catch(() => undefined);
+        }
+        if (typeof EDA.dmt_EditorControl.activateDocument === "function") {
+          await Promise.resolve(EDA.dmt_EditorControl.activateDocument(tabId)).catch(() => undefined);
+        }
+      }
+      return { ok: true, uuid: pcbUuid, tabId, name: pcbName };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || String(err) };
+    }
+  }
+
   async function executeCopilotTool(name, args, undoEntry, onProgress) {
     const a = args && typeof args === "object" ? args : {};
     if (!EDA && name !== "highlight_and_locate") {
       return { ok: false, code: "NO_HOST", error: "当前未接入 EasyEDA Pro 画布，请在嘉立创 EDA 专业版内打开插件。" };
+    }
+
+    if (name === "manage_project_and_docs") {
+      const act = String(a.action || "get_status");
+      if (act === "get_status") {
+        const curProj = (EDA.dmt_Project && typeof EDA.dmt_Project.getCurrentProjectInfo === "function")
+          ? await Promise.resolve(EDA.dmt_Project.getCurrentProjectInfo()).catch(() => null)
+          : null;
+        const st = await detectActiveDocState();
+        const pcbs = (curProj && EDA.dmt_Pcb && typeof EDA.dmt_Pcb.getAllPcbsInfo === "function")
+          ? (await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || []
+          : [];
+        const schPages = (curProj && EDA.dmt_Schematic && typeof EDA.dmt_Schematic.getAllSchematicPagesInfo === "function")
+          ? (await Promise.resolve(EDA.dmt_Schematic.getAllSchematicPagesInfo()).catch(() => [])) || []
+          : [];
+        return {
+          ok: true,
+          has_project: Boolean(curProj),
+          project_name: curProj ? (curProj.friendlyName || curProj.name || "") : "",
+          project_uuid: curProj ? (curProj.uuid || "") : "",
+          active_doc: st,
+          schematic_pages: schPages.map((p) => ({ uuid: p.uuid, name: p.name })),
+          pcbs: pcbs.map((p) => ({ uuid: p.uuid, name: p.name })),
+        };
+      }
+      if (act === "create_project") {
+        const rawName = String(a.project_name || ("AgentEDA_Demo_" + Date.now().toString(36))).trim();
+        const safeSlug = rawName.replace(/[^A-Za-z0-9_\-]/g, "_").slice(0, 48) || "AgentEDA_Demo";
+        if (!EDA.dmt_Project || typeof EDA.dmt_Project.createProject !== "function") {
+          return { ok: false, error: "当前环境不支持 dmt_Project.createProject" };
+        }
+        try {
+          const pUuid = await EDA.dmt_Project.createProject(safeSlug, safeSlug, undefined, undefined, "Created by AgentEDA-Flow v4.0 AI Copilot");
+          if (!pUuid) return { ok: false, error: "创建工程失败（返回空 UUID，请检查登录/云端或工作区权限）" };
+          const opened = await EDA.dmt_Project.openProject(pUuid);
+          if (typeof EDA.dmt_Project.waitForReady === "function") {
+            await Promise.resolve(EDA.dmt_Project.waitForReady(pUuid, 12000)).catch(() => undefined);
+          }
+          // Wait briefly for EasyEDA Pro to materialize default Board1/Schematic1/PCB1
+          for (let w = 0; w < 6; w += 1) {
+            const bs = (EDA.dmt_Board && typeof EDA.dmt_Board.getAllBoardsInfo === "function")
+              ? ((await Promise.resolve(EDA.dmt_Board.getAllBoardsInfo()).catch(() => [])) || [])
+              : [];
+            if (bs.length && bs[0].schematic) break;
+            await new Promise((r) => setTimeout(r, 350));
+          }
+          const schRes = await ensureOpenBoardDoc("sch");
+          await refreshBoardCtxBar();
+          return {
+            ok: Boolean(opened),
+            project_uuid: pUuid,
+            project_name: safeSlug,
+            opened_schematic: schRes.ok ? schRes.name : null,
+            sch_note: schRes.ok ? "已打开原理图页" : schRes.error,
+          };
+        } catch (err) {
+          return { ok: false, error: "创建/打开工程异常: " + ((err && err.message) || String(err)) };
+        }
+      }
+      if (act === "open_schematic") {
+        const r = await ensureOpenBoardDoc("sch");
+        await refreshBoardCtxBar();
+        return r;
+      }
+      if (act === "open_pcb") {
+        const r = await ensureOpenBoardDoc("pcb");
+        await refreshBoardCtxBar();
+        return r;
+      }
+      if (act === "save_current") {
+        const st = await detectActiveDocState();
+        try {
+          const ok = st.kind === "pcb"
+            ? await EDA.pcb_Document.save()
+            : (st.kind === "sch" ? await EDA.sch_Document.save() : false);
+          return { ok: Boolean(ok), saved_kind: st.kind };
+        } catch (err) {
+          return { ok: false, error: (err && err.message) || String(err) };
+        }
+      }
+      return { ok: false, error: "不支持的 action: " + act };
+    }
+
+    if (name === "search_lcsc_devices") {
+      if (!EDA.lib_Device) return { ok: false, error: "未检测到 lib_Device API" };
+      const out = [];
+      const lcscIds = Array.isArray(a.lcsc_ids) ? a.lcsc_ids.map((s) => String(s || "").trim().toUpperCase()).filter(Boolean) : [];
+      if (lcscIds.length && typeof EDA.lib_Device.getByLcscIds === "function") {
+        try {
+          const found = await EDA.lib_Device.getByLcscIds(lcscIds, undefined, false);
+          const arr = Array.isArray(found) ? found : (found ? [found] : []);
+          for (const d of arr) {
+            if (!d) continue;
+            out.push({
+              uuid: d.uuid, library_uuid: d.libraryUuid, name: d.name,
+              supplier_id: d.supplierId || "", footprint: d.footprintName || "",
+              symbol: d.symbolName || "",
+            });
+          }
+        } catch (err) {
+          return { ok: false, error: "getByLcscIds 失败: " + ((err && err.message) || String(err)) };
+        }
+      }
+      const queryList = [];
+      if (Array.isArray(a.queries)) a.queries.forEach((q) => { const s = String(q || "").trim(); if (s) queryList.push(s); });
+      if (a.query) { const s = String(a.query).trim(); if (s && !queryList.includes(s)) queryList.push(s); }
+      if (queryList.length && typeof EDA.lib_Device.search === "function") {
+        const limit = Math.max(1, Math.min(6, Number(a.limit) || (queryList.length > 1 ? 2 : 5)));
+        for (const q of queryList.slice(0, 8)) {
+          try {
+            const hits = (await EDA.lib_Device.search(q, undefined, undefined, undefined, limit, 1)) || [];
+            for (const d of hits.slice(0, limit)) {
+              if (!d) continue;
+              out.push({
+                query: q, uuid: d.uuid, library_uuid: d.libraryUuid, name: d.name,
+                supplier_id: d.supplierId || "", footprint: d.footprintName || "",
+                symbol: d.symbolName || "",
+              });
+            }
+          } catch (_e) {}
+        }
+      }
+      return { ok: out.length > 0, count: out.length, devices: out };
+    }
+
+    if (name === "place_schematic_components") {
+      const st = await detectActiveDocState();
+      if (st.kind !== "sch") {
+        const opened = await ensureOpenBoardDoc("sch");
+        if (!opened.ok) return { ok: false, error: "请先打开原理图文档: " + opened.error };
+      }
+      if (!EDA.sch_PrimitiveComponent || typeof EDA.sch_PrimitiveComponent.create !== "function") {
+        return { ok: false, error: "当前环境不支持 sch_PrimitiveComponent.create" };
+      }
+      const items = Array.isArray(a.items) ? a.items : [];
+      const placed = [];
+      const errors = [];
+      const lcscCache = new Map();
+
+      for (const it of items.slice(0, 40)) {
+        try {
+          let devRef = null;
+          if (it.uuid && it.library_uuid) {
+            devRef = { uuid: String(it.uuid), libraryUuid: String(it.library_uuid) };
+          } else if (it.lcsc) {
+            const code = String(it.lcsc).trim().toUpperCase();
+            if (lcscCache.has(code)) {
+              devRef = lcscCache.get(code);
+            } else {
+              const found = await EDA.lib_Device.getByLcscIds(code, undefined, false);
+              const d = Array.isArray(found) ? found[0] : found;
+              if (!d) { errors.push(code + ": 未在系统库找到"); continue; }
+              devRef = d;
+              lcscCache.set(code, d);
+            }
+          } else {
+            errors.push("缺少 lcsc 或 uuid+library_uuid");
+            continue;
+          }
+          const comp = await EDA.sch_PrimitiveComponent.create(
+            devRef,
+            Math.round(Number(it.x) || 0),
+            Math.round(Number(it.y) || 0),
+            undefined,
+            Number(it.rotation) || 0,
+            Boolean(it.mirror),
+            true,
+            true
+          );
+          if (!comp) { errors.push((it.lcsc || it.designator || "part") + ": create 返回空"); continue; }
+          const pid = safeGet(comp, "getState_PrimitiveId", "primitiveId", "");
+          if (pid && undoEntry) undoEntry.createdSchCompIds.push(pid);
+          if (it.designator || it.name) {
+            const mod = {};
+            if (it.designator) mod.designator = String(it.designator);
+            if (it.name) mod.name = String(it.name);
+            try { await EDA.sch_PrimitiveComponent.modify(pid, mod); } catch (_e) {}
+          }
+          const liveComp = (await Promise.resolve(EDA.sch_PrimitiveComponent.get(pid)).catch(() => comp)) || comp;
+          const liveDes = String(safeGet(liveComp, "getState_Designator", "designator", it.designator || "") || "");
+          if (liveDes && undoEntry) undoEntry.modifiedRefs.push(liveDes);
+          let pins = [];
+          try {
+            pins = (await EDA.sch_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
+          } catch (_e) {}
+          placed.push({
+            pid,
+            designator: liveDes,
+            lcsc: it.lcsc || "",
+            x: Math.round(Number(safeGet(liveComp, "getState_X", "x", it.x)) * 10) / 10,
+            y: Math.round(Number(safeGet(liveComp, "getState_Y", "y", it.y)) * 10) / 10,
+            pins: pins.map((p) => ({
+              num: String(safeGet(p, "getState_PinNumber", "pinNumber", "") || ""),
+              name: String(safeGet(p, "getState_PinName", "pinName", "") || ""),
+              x: Math.round(Number(safeGet(p, "getState_X", "x", 0)) * 10) / 10,
+              y: Math.round(Number(safeGet(p, "getState_Y", "y", 0)) * 10) / 10,
+              rot: Core.normAngle360(safeGet(p, "getState_Rotation", "rotation", 0)),
+            })),
+          });
+        } catch (err) {
+          errors.push((it.lcsc || it.designator || "part") + ": " + ((err && err.message) || String(err)));
+        }
+      }
+      try { if (EDA.dmt_EditorControl && EDA.dmt_EditorControl.zoomToAllPrimitives) await EDA.dmt_EditorControl.zoomToAllPrimitives(); } catch (_e) {}
+      await refreshBoardCtxBar();
+      return { ok: placed.length > 0, placed_count: placed.length, placed, errors: errors.slice(0, 12) };
+    }
+
+    if (name === "wire_schematic") {
+      const st = await detectActiveDocState();
+      if (st.kind !== "sch") return { ok: false, error: "当前未打开原理图文档" };
+      const schMap = await readAllSchPinCoordsMap();
+      let wiresCreated = 0;
+      let flagsCreated = 0;
+      let portsCreated = 0;
+      let labelsCreated = 0;
+      const errors = [];
+
+      if (Array.isArray(a.connections)) {
+        for (const conn of a.connections.slice(0, 80)) {
+          const p1 = resolveSchPinRef(conn.from, schMap);
+          const p2 = resolveSchPinRef(conn.to, schMap);
+          if (!p1 || !p2) { errors.push("未找到引脚: " + conn.from + " -> " + conn.to); continue; }
+          const pts = Core.planSchOrthogonalWire(p1, p2, { stubLen: 20 });
+          if (pts.length < 4) { errors.push("引脚重合或无效: " + conn.from + " -> " + conn.to); continue; }
+          try {
+            const w = await EDA.sch_PrimitiveWire.create(pts, conn.net ? String(conn.net) : undefined);
+            const wid = safeGet(w, "getState_PrimitiveId", "primitiveId", "");
+            if (wid && undoEntry) undoEntry.createdSchWireIds.push(wid);
+            wiresCreated += 1;
+          } catch (err) {
+            errors.push(conn.from + "->" + conn.to + ": " + ((err && err.message) || String(err)));
+          }
+        }
+      }
+
+      if (Array.isArray(a.net_flags)) {
+        for (const nf of a.net_flags.slice(0, 60)) {
+          const p = resolveSchPinRef(nf.pin, schMap);
+          if (!p) { errors.push("未找到旗标引脚: " + nf.pin); continue; }
+          const stub = schOutwardOffset(p, nf.stub_len || 20);
+          const fx = Math.round(p.x + stub.dx);
+          const fy = Math.round(p.y + stub.dy);
+          const netName = String(nf.net || (nf.kind === "Ground" ? "GND" : "+3V3"));
+          try {
+            const kind = nf.kind || "Ground";
+            // Draw vertical L-stub for horizontal pins so Power points cleanly UP (0°) and Ground points DOWN (0°)
+            let wirePts = [p.x, p.y, fx, fy];
+            let flagX = fx;
+            let flagY = fy;
+            if (stub.dy === 0) {
+              const vy = (kind === "Power") ? 15 : -15;
+              flagY = Math.round(p.y + vy);
+              wirePts = [p.x, p.y, fx, p.y, fx, flagY];
+            }
+            const w = await EDA.sch_PrimitiveWire.create(wirePts, netName);
+            const wid = safeGet(w, "getState_PrimitiveId", "primitiveId", "");
+            if (wid && undoEntry) undoEntry.createdSchWireIds.push(wid);
+            wiresCreated += 1;
+            const flagRot = (kind === "Power") ? (stub.dy < 0 ? 180 : 0) : (stub.dy > 0 ? 180 : 0);
+            const fg = await EDA.sch_PrimitiveComponent.createNetFlag(kind, netName, flagX, flagY, flagRot, false);
+            const fid = safeGet(fg, "getState_PrimitiveId", "primitiveId", "");
+            if (fid && undoEntry) undoEntry.createdSchCompIds.push(fid);
+            flagsCreated += 1;
+          } catch (err) {
+            errors.push("flag " + nf.pin + ": " + ((err && err.message) || String(err)));
+          }
+        }
+      }
+
+      if (Array.isArray(a.net_ports)) {
+        for (const np of a.net_ports.slice(0, 40)) {
+          const p = resolveSchPinRef(np.pin, schMap);
+          if (!p) { errors.push("未找到端口引脚: " + np.pin); continue; }
+          const stub = schOutwardOffset(p, np.stub_len || 20);
+          const fx = Math.round(p.x + stub.dx);
+          const fy = Math.round(p.y + stub.dy);
+          try {
+            const w = await EDA.sch_PrimitiveWire.create([p.x, p.y, fx, fy], String(np.net || ""));
+            const wid = safeGet(w, "getState_PrimitiveId", "primitiveId", "");
+            if (wid && undoEntry) undoEntry.createdSchWireIds.push(wid);
+            wiresCreated += 1;
+            const pt = await EDA.sch_PrimitiveComponent.createNetPort(np.direction || "BI", String(np.net || "NET"), fx, fy, 0, false);
+            const ptid = safeGet(pt, "getState_PrimitiveId", "primitiveId", "");
+            if (ptid && undoEntry) undoEntry.createdSchCompIds.push(ptid);
+            portsCreated += 1;
+          } catch (err) {
+            errors.push("port " + np.pin + ": " + ((err && err.message) || String(err)));
+          }
+        }
+      }
+
+      if (Array.isArray(a.wires)) {
+        for (const wr of a.wires.slice(0, 60)) {
+          if (!Array.isArray(wr.points) || wr.points.length < 4) continue;
+          try {
+            const w = await EDA.sch_PrimitiveWire.create(wr.points, wr.net ? String(wr.net) : undefined);
+            const wid = safeGet(w, "getState_PrimitiveId", "primitiveId", "");
+            if (wid && undoEntry) undoEntry.createdSchWireIds.push(wid);
+            wiresCreated += 1;
+          } catch (err) {
+            errors.push("raw wire: " + ((err && err.message) || String(err)));
+          }
+        }
+      }
+
+      if (Array.isArray(a.labels) && EDA.sch_PrimitiveText && typeof EDA.sch_PrimitiveText.create === "function") {
+        for (const lb of a.labels.slice(0, 30)) {
+          try {
+            await EDA.sch_PrimitiveText.create(Math.round(Number(lb.x) || 0), Math.round(Number(lb.y) || 0), String(lb.text || ""), 0, "#334155", null, 10, false, false, false);
+            labelsCreated += 1;
+          } catch (_e) {}
+        }
+      }
+
+      try { if (EDA.dmt_EditorControl && EDA.dmt_EditorControl.zoomToAllPrimitives) await EDA.dmt_EditorControl.zoomToAllPrimitives(); } catch (_e) {}
+      return {
+        ok: (wiresCreated + flagsCreated + portsCreated + labelsCreated) > 0 || !errors.length,
+        wires_created: wiresCreated, flags_created: flagsCreated,
+        ports_created: portsCreated, labels_created: labelsCreated,
+        errors: errors.slice(0, 12),
+      };
+    }
+
+    if (name === "run_schematic_drc_and_sync_to_pcb") {
+      let drcErrors = [];
+      let overlapRes = null;
+      const st = await detectActiveDocState();
+      if (st.kind !== "sch" && !a.sync_to_pcb) {
+        return { ok: false, error: "当前未打开原理图文档" };
+      }
+      let sourceSchUuid = "";
+      if (st.kind === "sch") {
+        try {
+          if (EDA.dmt_Schematic && typeof EDA.dmt_Schematic.getCurrentSchematicPageInfo === "function") {
+            const curPage = await Promise.resolve(EDA.dmt_Schematic.getCurrentSchematicPageInfo()).catch(() => null);
+            if (curPage && curPage.parentSchematicUuid) sourceSchUuid = String(curPage.parentSchematicUuid);
+          }
+        } catch (_e) {}
+        try {
+          if (EDA.sch_Drc && typeof EDA.sch_Drc.check === "function") {
+            const res = await EDA.sch_Drc.check(Boolean(a.strict), false, true);
+            if (Array.isArray(res)) drcErrors = res;
+          }
+        } catch (_e) {}
+        try {
+          if (EDA.sch_Document && typeof EDA.sch_Document.checkComponentOverlaps === "function") {
+            overlapRes = await EDA.sch_Document.checkComponentOverlaps();
+          }
+        } catch (_e) {}
+        try { if (EDA.sch_Document && typeof EDA.sch_Document.save === "function") await EDA.sch_Document.save(); } catch (_e) {}
+      }
+      if (!sourceSchUuid && EDA.dmt_Board && typeof EDA.dmt_Board.getAllBoardsInfo === "function") {
+        const bs = (await Promise.resolve(EDA.dmt_Board.getAllBoardsInfo()).catch(() => [])) || [];
+        if (bs[0] && bs[0].schematic && bs[0].schematic.uuid) sourceSchUuid = String(bs[0].schematic.uuid);
+      }
+      let synced = false;
+      let importedComponents = 0;
+      let syncNote = "";
+      if (a.sync_to_pcb) {
+        const pcbOpen = await ensureOpenBoardDoc("pcb");
+        if (!pcbOpen.ok) {
+          syncNote = "打开/创建 PCB 失败: " + pcbOpen.error;
+        } else {
+          try {
+            if (EDA.pcb_Document && typeof EDA.pcb_Document.importChanges === "function") {
+              synced = Boolean(await EDA.pcb_Document.importChanges(sourceSchUuid || undefined, true));
+              if (undoEntry && synced) undoEntry.usesNativeUndo = true;
+              await new Promise((r) => setTimeout(r, 600));
+              let pcs = (EDA.pcb_PrimitiveComponent && await Promise.resolve(EDA.pcb_PrimitiveComponent.getAll()).catch(() => [])) || [];
+              if (!pcs.length) {
+                await new Promise((r) => setTimeout(r, 900));
+                pcs = (EDA.pcb_PrimitiveComponent && await Promise.resolve(EDA.pcb_PrimitiveComponent.getAll()).catch(() => [])) || [];
+              }
+              importedComponents = Array.isArray(pcs) ? pcs.length : 0;
+              syncNote = synced ? ("已同步导入到 " + pcbOpen.name + "（" + importedComponents + " 颗器件）") : "importChanges 返回 false";
+            }
+          } catch (err) {
+            syncNote = "importChanges 异常: " + ((err && err.message) || String(err));
+          }
+          try { if (EDA.dmt_EditorControl && EDA.dmt_EditorControl.zoomToAllPrimitives) await EDA.dmt_EditorControl.zoomToAllPrimitives(); } catch (_e) {}
+        }
+        await refreshBoardCtxBar();
+      }
+      const fatalShorts = [];
+      for (const e of drcErrors) {
+        if (e && e.rule === "ONENETNAME") {
+          const nt = String(e.net || "").toUpperCase();
+          const hasGnd = /(^|[、,\s])(GND|VSS|AGND|DGND)([、,\s]|$)/.test(nt);
+          const hasPwr = /(\+?\d+(?:\.\d+)?V\d*|VDD|VCC|VBUS|VIN|VOUT)/.test(nt);
+          if (hasGnd && hasPwr) fatalShorts.push(String(e.net || ""));
+        }
+      }
+      if (fatalShorts.length && a.sync_to_pcb) {
+        return {
+          ok: false,
+          has_fatal_short: true,
+          power_gnd_shorts: fatalShorts,
+          sch_drc_errors: drcErrors.length,
+          sch_drc_sample: drcErrors.slice(0, 10).map((e) => String((e && (e.message || e.errorString || e.rule || e.name)) || JSON.stringify(e)).slice(0, 140)),
+          synced_to_pcb: false,
+          sync_note: "检测到原理图电源与地短路（" + fatalShorts.join("; ") + "），已拦截同步 PCB，请先修正连线/旗标！",
+        };
+      }
+      return {
+        ok: true,
+        has_fatal_short: fatalShorts.length > 0,
+        power_gnd_shorts: fatalShorts,
+        sch_drc_errors: drcErrors.length,
+        sch_drc_sample: drcErrors.slice(0, 10).map((e) => String((e && (e.message || e.errorString || e.rule || e.name)) || JSON.stringify(e)).slice(0, 140)),
+        overlaps: overlapRes,
+        synced_to_pcb: synced,
+        imported_components: importedComponents,
+        sync_note: syncNote,
+      };
+    }
+
+    if (name === "create_or_resize_board_outline") {
+      const guard0 = await requireActivePcb(true);
+      if (!guard0.ok) return guard0;
+      const wMm = Math.max(8, Number(a.width_mm) || 40);
+      const hMm = Math.max(8, Number(a.height_mm) || 30);
+      const rMm = Math.max(0, Number(a.corner_radius_mm != null ? a.corner_radius_mm : 1.5));
+      const wMil = wMm / 0.0254;
+      const hMil = hMm / 0.0254;
+      const rMil = rMm / 0.0254;
+
+      const { comps, polylines } = await readPcbOutlineAndComps();
+      let cx = Number(a.center_x_mil);
+      let cy = Number(a.center_y_mil);
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+        if (comps.length) {
+          let sx = 0, sy = 0, n = 0;
+          for (const c of comps) {
+            const px = Number(safeGet(c, "getState_X", "x", NaN));
+            const py = Number(safeGet(c, "getState_Y", "y", NaN));
+            if (Number.isFinite(px) && Number.isFinite(py)) { sx += px; sy += py; n += 1; }
+          }
+          cx = n ? sx / n : 1000;
+          cy = n ? sy / n : -1000;
+        } else {
+          cx = 1000;
+          cy = -1000;
+        }
+      }
+      if (a.replace_existing !== false && polylines.length && EDA.pcb_PrimitivePolyline && typeof EDA.pcb_PrimitivePolyline.delete === "function") {
+        const oldIds = polylines.map((p) => safeGet(p, "getState_PrimitiveId", "primitiveId", "")).filter(Boolean);
+        if (oldIds.length) {
+          try { await EDA.pcb_PrimitivePolyline.delete(oldIds); } catch (_e) {}
+        }
+      }
+      const polySrc = Core.buildRoundedRectOutlinePoly(cx, cy, wMil, hMil, rMil);
+      const polyObj = (EDA.pcb_MathPolygon && typeof EDA.pcb_MathPolygon.createPolygon === "function")
+        ? EDA.pcb_MathPolygon.createPolygon(polySrc)
+        : polySrc;
+      const created = await EDA.pcb_PrimitivePolyline.create("", 11, polyObj, 10);
+      const pid = safeGet(created, "getState_PrimitiveId", "primitiveId", "");
+      if (pid && undoEntry) undoEntry.createdPolylineIds.push(pid);
+      try { if (EDA.dmt_EditorControl && EDA.dmt_EditorControl.zoomToAllPrimitives) await EDA.dmt_EditorControl.zoomToAllPrimitives(); } catch (_e) {}
+      await refreshBoardCtxBar();
+      return {
+        ok: Boolean(pid),
+        width_mm: wMm, height_mm: hMm, corner_radius_mm: rMm,
+        bbox_mil: {
+          minX: Math.round(cx - wMil * 0.5), maxX: Math.round(cx + wMil * 0.5),
+          minY: Math.round(cy - hMil * 0.5), maxY: Math.round(cy + hMil * 0.5),
+        },
+      };
+    }
+
+    if (name === "manage_copper_pour") {
+      const guard0 = await requireActivePcb(true);
+      if (!guard0.ok) return guard0;
+      if (!EDA.pcb_PrimitivePour) return { ok: false, error: "当前环境不支持 pcb_PrimitivePour" };
+      const act = String(a.action || "create_and_rebuild");
+      const net = String(a.net || "GND");
+      const layers = Array.isArray(a.layers) && a.layers.length ? a.layers.map((x) => Number(x)).filter((x) => x >= 1) : [1, 2];
+      const inset = Math.max(5, Number(a.inset_mil != null ? a.inset_mil : 15));
+      let createdCount = 0;
+      if (act === "create_and_rebuild") {
+        const { bbox } = await readPcbOutlineAndComps();
+        if (!bbox) return { ok: false, error: "未检测到板框，请先调用 create_or_resize_board_outline" };
+        const x1 = Math.round((bbox.minX + inset) * 10) / 10;
+        const x2 = Math.round((bbox.maxX - inset) * 10) / 10;
+        const y1 = Math.round((bbox.minY + inset) * 10) / 10;
+        const y2 = Math.round((bbox.maxY - inset) * 10) / 10;
+        const src = [x1, y1, "L", x2, y1, x2, y2, x1, y2, x1, y1];
+        const poly = EDA.pcb_MathPolygon.createPolygon(src);
+        for (const ly of layers) {
+          try {
+            const pour = await EDA.pcb_PrimitivePour.create(net, ly, poly, "solid", Boolean(a.preserve_silos), "AEF_" + net + "_L" + ly, 0, 8, false);
+            const pid = safeGet(pour, "getState_PrimitiveId", "primitiveId", "");
+            if (pid && undoEntry) undoEntry.createdPourIds.push(pid);
+            createdCount += 1;
+          } catch (_e) {}
+        }
+      }
+      let pouredRegions = 0;
+      if (typeof EDA.pcb_PrimitivePour.rebuildAllCopperRegions === "function") {
+        const rebuilt = await EDA.pcb_PrimitivePour.rebuildAllCopperRegions();
+        pouredRegions = Array.isArray(rebuilt) ? rebuilt.length : 0;
+      }
+      return { ok: true, action: act, net, layers, pours_created: createdCount, poured_regions: pouredRegions };
+    }
+
+    if (name === "export_manufacturing_pack") {
+      const fmts = Array.isArray(a.formats) && a.formats.length ? a.formats : ["health_html"];
+      const exported = [];
+      const errors = [];
+      for (const fmt of fmts) {
+        try {
+          if (fmt === "health_html") {
+            const aud = await runFullPcbAudit(true);
+            if (!aud.ok) { errors.push("health_html: " + aud.message); continue; }
+            const html = Core.generateHealthReportHtml({
+              docName: lastAuditState.docName, health: lastAuditState.health,
+              boardSummary: { outline: lastAuditState.outlineMm, layers: lastAuditState.layers, components: lastAuditState.componentCount },
+              findings: lastAuditState.findings,
+            });
+            await saveTextFile(html, (lastAuditState.docName || "board") + "_health_report.html", "text/html;charset=utf-8");
+            exported.push("health_html");
+          } else if (fmt === "gerber" && EDA.pcb_ManufactureData && typeof EDA.pcb_ManufactureData.getGerberFile === "function") {
+            const f = await EDA.pcb_ManufactureData.getGerberFile("AgentEDA_Gerber.zip");
+            if (f) {
+              if (EDA.sys_FileSystem && EDA.sys_FileSystem.saveFile) await EDA.sys_FileSystem.saveFile(f, f.name || "AgentEDA_Gerber.zip");
+              exported.push("gerber");
+            } else { errors.push("gerber: 返回空文件"); }
+          } else if (fmt === "pnp" && EDA.pcb_ManufactureData && typeof EDA.pcb_ManufactureData.getPickAndPlaceFile === "function") {
+            const f = await EDA.pcb_ManufactureData.getPickAndPlaceFile("AgentEDA_PnP.csv", "csv");
+            if (f) {
+              if (EDA.sys_FileSystem && EDA.sys_FileSystem.saveFile) await EDA.sys_FileSystem.saveFile(f, f.name || "AgentEDA_PnP.csv");
+              exported.push("pnp");
+            } else { errors.push("pnp: 返回空文件"); }
+          } else if (fmt === "board_pins") {
+            const r = await scanSchematicAndBuildPins(true);
+            if (r.ok && lastPinsHeader) {
+              await saveTextFile(lastPinsHeader, "board_pins.h", "text/x-c;charset=utf-8");
+              exported.push("board_pins");
+            } else { errors.push("board_pins: " + (r.message || "未打开原理图")); }
+          }
+        } catch (err) {
+          errors.push(fmt + ": " + ((err && err.message) || String(err)));
+        }
+      }
+      return { ok: exported.length > 0, exported, errors };
     }
 
     if (name === "get_board_overview") {
@@ -1180,8 +1975,18 @@
       if (st.kind === "none") {
         return { ok: false, code: "NO_ACTIVE_DOC", error: "当前未打开 PCB 或原理图文档（停留在开始页）。请先打开工程后再试。" };
       }
+      const boards = (EDA.dmt_Board && typeof EDA.dmt_Board.getAllBoardsInfo === "function")
+        ? ((await Promise.resolve(EDA.dmt_Board.getAllBoardsInfo()).catch(() => [])) || [])
+        : [];
+      const boardsSummary = boards.map((b) => ({
+        name: b.name,
+        has_sch: Boolean(b.schematic),
+        sch_uuid: b.schematic ? b.schematic.uuid : "",
+        has_pcb: Boolean(b.pcb),
+        pcb_uuid: b.pcb ? b.pcb.uuid : "",
+      }));
       if (st.kind === "sch") {
-        return { ok: true, doc: st.docName, document_type: "SCH", component_count: st.compCount };
+        return { ok: true, doc: st.docName, document_type: "SCH", component_count: st.compCount, boards: boardsSummary };
       }
       const { bbox, comps } = await readPcbOutlineAndComps();
       let layers = 2;
@@ -1191,6 +1996,7 @@
       return {
         ok: true, doc: st.docName, document_type: "PCB", copper_layers: layers,
         component_count: comps.length, net_count: netCount, unrouted_ratlines: st.ratCount,
+        boards: boardsSummary,
         bbox_mil: bbox ? {
           minX: Math.round(bbox.minX), maxX: Math.round(bbox.maxX),
           minY: Math.round(bbox.minY), maxY: Math.round(bbox.maxY),
@@ -1198,6 +2004,69 @@
           height_mm: Math.round((bbox.maxY - bbox.minY) * 0.254) / 10,
         } : null,
       };
+    }
+
+    if (name === "list_components") {
+      const st = await detectActiveDocState();
+      if (st.kind === "none") {
+        return { ok: false, code: "NO_ACTIVE_DOC", error: "当前未打开 PCB 或原理图文档。" };
+      }
+      if (st.kind === "sch") {
+        const comps = (EDA.sch_PrimitiveComponent && await EDA.sch_PrimitiveComponent.getAll()) || [];
+        let rows = comps.map((c) => ({
+          pid: String(safeGet(c, "getState_PrimitiveId", "primitiveId", "") || ""),
+          designator: String(safeGet(c, "getState_Designator", "designator", "") || "").trim(),
+          name: String(safeGet(c, "getState_Name", "name", "") || ""),
+          x: Math.round(Number(safeGet(c, "getState_X", "x", 0)) * 10) / 10,
+          y: Math.round(Number(safeGet(c, "getState_Y", "y", 0)) * 10) / 10,
+          rotation: Math.round(Core.normAngle360(safeGet(c, "getState_Rotation", "rotation", 0)) * 10) / 10,
+        })).filter((r) => Boolean(r.designator));
+        if (Array.isArray(a.designators) && a.designators.length) {
+          const set = new Set(a.designators.map((d) => String(d).toUpperCase()));
+          rows = rows.filter((r) => set.has(r.designator.toUpperCase()));
+        }
+        if (a.query) {
+          const q = String(a.query).toLowerCase();
+          rows = rows.filter((r) => (r.designator + " " + r.name).toLowerCase().includes(q));
+        }
+        return { ok: true, document_type: "SCH", total: rows.length, components: rows.slice(0, Math.max(1, Math.min(200, Number(a.limit) || 60))) };
+      }
+      const comps = (EDA.pcb_PrimitiveComponent && await EDA.pcb_PrimitiveComponent.getAll()) || [];
+      let rows = comps.map(serializeComp);
+      if (Array.isArray(a.designators) && a.designators.length) {
+        const set = new Set(a.designators.map((d) => String(d).toUpperCase()));
+        rows = rows.filter((r) => set.has(r.designator.toUpperCase()));
+      }
+      if (a.query) {
+        const q = String(a.query).toLowerCase();
+        rows = rows.filter((r) => (r.designator + " " + r.name + " " + r.footprint).toLowerCase().includes(q));
+      }
+      if (a.layer === "top") rows = rows.filter((r) => r.layer === 1);
+      if (a.layer === "bottom") rows = rows.filter((r) => r.layer === 2);
+      return { ok: true, document_type: "PCB", total: rows.length, components: rows.slice(0, Math.max(1, Math.min(200, Number(a.limit) || 60))) };
+    }
+
+    if (name === "get_component_pins") {
+      const st = await detectActiveDocState();
+      if (st.kind === "none") {
+        return { ok: false, code: "NO_ACTIVE_DOC", error: "当前未打开 PCB 或原理图文档。" };
+      }
+      const reqList = Array.isArray(a.designators) ? a.designators.map((d) => String(d).toUpperCase()).filter(Boolean) : [];
+      if (st.kind === "sch") {
+        const schMap = await readAllSchPinCoordsMap();
+        const pinsOut = {};
+        const keys = reqList.length ? reqList : Object.keys(schMap);
+        for (const k of keys.slice(0, 40)) {
+          if (schMap[k]) pinsOut[k] = schMap[k].pins;
+        }
+        return { ok: true, document_type: "SCH", pins: pinsOut };
+      }
+      const raw = (EDA.pcb_PrimitiveComponent && await EDA.pcb_PrimitiveComponent.getAll()) || [];
+      const set = reqList.length ? new Set(reqList) : null;
+      const comps = set
+        ? raw.filter((c) => set.has(String(safeGet(c, "getState_Designator", "designator", "") || "").toUpperCase()))
+        : raw;
+      return { ok: true, document_type: "PCB", pins: await readPinsMapForComps(comps, 40) };
     }
 
     if (name === "inspect_schematic_and_export_pins") {
@@ -1226,28 +2095,6 @@
     // All remaining tools require an active PCB with components
     const guard = await requireActivePcb(false);
     if (!guard.ok) return guard;
-
-    if (name === "list_components") {
-      const comps = (await EDA.pcb_PrimitiveComponent.getAll()) || [];
-      let rows = comps.map(serializeComp);
-      if (Array.isArray(a.designators) && a.designators.length) {
-        const set = new Set(a.designators.map((d) => String(d).toUpperCase()));
-        rows = rows.filter((r) => set.has(r.designator.toUpperCase()));
-      }
-      if (a.query) {
-        const q = String(a.query).toLowerCase();
-        rows = rows.filter((r) => (r.designator + " " + r.name + " " + r.footprint).toLowerCase().includes(q));
-      }
-      if (a.layer === "top") rows = rows.filter((r) => r.layer === 1);
-      if (a.layer === "bottom") rows = rows.filter((r) => r.layer === 2);
-      return { ok: true, total: rows.length, components: rows.slice(0, Math.max(1, Math.min(200, Number(a.limit) || 60))) };
-    }
-
-    if (name === "get_component_pins") {
-      const set = new Set((a.designators || []).map((d) => String(d).toUpperCase()));
-      const comps = ((await EDA.pcb_PrimitiveComponent.getAll()) || []).filter((c) => set.has(String(safeGet(c, "getState_Designator", "designator", "") || "").toUpperCase()));
-      return { ok: true, pins: await readPinsMapForComps(comps, 40) };
-    }
 
     if (name === "list_unrouted_ratlines") {
       const limit = Math.max(1, Math.min(200, Number(a.limit) || 80));
@@ -1591,10 +2438,16 @@
     el("btnStopRun").classList.toggle("hidden", !running);
   }
 
-  const WRITE_TOOLS = new Set(["move_components", "auto_place_by_modules", "route_traces", "run_native_autoroute", "run_fanout", "apply_safe_fixes"]);
+  const WRITE_TOOLS = new Set([
+    "move_components", "auto_place_by_modules", "route_traces",
+    "run_native_autoroute", "run_fanout", "apply_safe_fixes",
+    "place_schematic_components", "wire_schematic",
+    "create_or_resize_board_outline", "manage_copper_pour",
+  ]);
 
   async function runLocalIntentFallback(intentId, ui) {
     const labelMap = {
+      ai_create_demo: "AI 从零画演示板",
       modular_layout: "按功能整理布局",
       decouple_crystal: "去耦电容与晶振贴脚",
       fanout_route: "自动扇出并布线",
@@ -1602,9 +2455,17 @@
       sch_pins: "原理图检查与导出引脚表",
     };
     const undoEntry = await beginTxn(labelMap[intentId] || intentId);
-    const hint = !isLlmConfigured() ? "\n\n> 提示：右上角「配置模型」填入 DeepSeek / 本机代理后，可直接说人话指定具体器件坐标与布线规则。" : "";
+    const hint = !isLlmConfigured() ? "\n\n> 提示：右上角「配置模型」填入 DeepSeek / 本机代理（如华龙 `cn:deepseek-v4.1-flash`）后，可直接说人话从零画原理图、同步 PCB 并布通全板。" : "";
 
     try {
+      if (intentId === "ai_create_demo") {
+        ui.setMarkdown(
+          "### 需要先连接大模型才能从零画板\n请先点击右上角「配置模型」，填入 DeepSeek API 或本机 Studio 代理（推荐华龙 `cn:deepseek-v4.1-flash`），再点此项即可让 AI 自动完成「新建工程 → 原理图放件正交连线 → DRC 0错 → 同步 PCB → 圆角板框 → 布局布线 → GND 铺铜 → 缝合地孔」。",
+          "warn"
+        );
+        ui.setActions({ showSettings: true, showBackHome: true });
+        return;
+      }
       if (intentId === "modular_layout") {
         const s1 = ui.addStep("检查当前 PCB 并按功能分区排布...");
         const res = await executeCopilotTool("auto_place_by_modules", { mode: "modular_floorplan" }, undoEntry);
@@ -1761,16 +2622,25 @@
       const messages = [{ role: "system", content: SYSTEM_PROMPT }].concat(chatHistory);
       const undoEntry = await beginTxn("AI 对话修改");
       let finalContent = "";
+      let totalTokens = 0;
 
-      for (let round = 0; round < 8; round += 1) {
+      for (let round = 0; round < MAX_AGENT_ROUNDS; round += 1) {
         if (stopRequested) { finalContent = "已手动停止当前任务。"; break; }
+        const thinkStep = ui.addStep("第 " + (round + 1) + "/" + MAX_AGENT_ROUNDS + " 轮 · 思考规划中...");
         const rawResp = await callCopilotLlm(messages, availableTools);
         const parsed = Core.parseLlmResponse(rawResp);
+        if (parsed.usage) {
+          totalTokens += Number(parsed.usage.total_tokens || ((parsed.usage.prompt_tokens || 0) + (parsed.usage.completion_tokens || 0))) || 0;
+          const headTime = ui.card.querySelector(".msg-asst-head .num");
+          if (headTime && totalTokens > 0) headTime.textContent = nowTimeStr() + " · " + totalTokens.toLocaleString() + " tok";
+        }
         if (!parsed.toolCalls.length) {
+          thinkStep.done(true, "第 " + (round + 1) + " 轮 · 规划完成");
           finalContent = parsed.content || "已完成处理。";
           chatHistory.push({ role: "assistant", content: finalContent });
           break;
         }
+        thinkStep.done(true, "第 " + (round + 1) + " 轮 · 调用 " + parsed.toolCalls.map((t) => t.name).join(", "));
         messages.push({
           role: "assistant",
           content: parsed.content || null,
@@ -1783,21 +2653,43 @@
           const step = ui.addStep("调用 " + tc.name + "...");
           let result;
           try {
-            result = (!allowWrite && WRITE_TOOLS.has(tc.name))
+            result = (!allowWrite && (WRITE_TOOLS.has(tc.name) || (tc.name === "run_schematic_drc_and_sync_to_pcb" && tc.args && tc.args.sync_to_pcb)))
               ? { ok: false, error: "当前已关闭「自动改画布」，仅允许只读分析。" }
               : await executeCopilotTool(tc.name, tc.args, undoEntry, (p) => step.update(tc.name + ": " + p));
           } catch (toolErr) {
             result = { ok: false, error: (toolErr && toolErr.message) || String(toolErr) };
           }
           const ok = result && result.ok !== false;
-          const shortInfo = result.moved != null ? ("移动 " + result.moved + " 件")
-            : (result.drc_errors != null ? ("DRC " + result.drc_errors + " 错")
-              : (result.routability_pct != null ? ("布通率 " + result.routability_pct + "%")
-                : (result.lines_created != null ? ("画线 " + result.lines_created + " 段")
-                  : (ok ? "完成" : String(result.error || result.message || "需处理").slice(0, 56)))));
+          const shortInfo = result.placed_count != null ? ("放件 " + result.placed_count + " 件")
+            : (result.wires_created != null ? ("连线 " + result.wires_created + " 段 / 旗标 " + (result.flags_created || 0))
+              : (result.sch_drc_errors != null ? ("SCH DRC " + result.sch_drc_errors + " 错" + (result.synced_to_pcb ? (" · 同步 " + (result.imported_components || 0) + " 件") : ""))
+                : (result.devices != null ? ("找到 " + result.devices.length + " 颗")
+                  : (result.project_name && result.opened_schematic ? ("工程 " + result.project_name + " 已就绪")
+                    : (result.moved != null ? ("移动 " + result.moved + " 件")
+                      : (result.drc_errors != null ? ("DRC " + result.drc_errors + " 错")
+                        : (result.routability_pct != null ? ("布通率 " + result.routability_pct + "%")
+                          : (result.lines_created != null ? ("画线 " + result.lines_created + " 段")
+                            : (result.poured_regions != null ? ("铺铜区域 " + result.poured_regions + " 个")
+                              : (ok ? "完成" : String(result.error || result.message || "需处理").slice(0, 56)))))))))));
           step.done(ok, tc.name + " — " + shortInfo);
-          messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 6000) });
+          messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 12000) });
         }
+      }
+
+      // If the agent spent all rounds calling tools, request a crisp final Chinese summary (no tools)
+      if (!finalContent && !stopRequested) {
+        try {
+          messages.push({
+            role: "user",
+            content: "请不要再调用工具，直接用简洁中文总结刚才已完成的工作（含工程名、原理图/PCB 状态、DRC 结果、关键位号及下一步建议）。",
+          });
+          const sumResp = await callCopilotLlm(messages, []);
+          const sumParsed = Core.parseLlmResponse(sumResp);
+          if (sumParsed && sumParsed.content) {
+            finalContent = sumParsed.content;
+            chatHistory.push({ role: "assistant", content: finalContent });
+          }
+        } catch (_e) {}
       }
 
       await commitTxn(undoEntry);
@@ -2075,8 +2967,9 @@
         if (!chk.ok) throw new Error(chk.error);
         const ping = await httpJsonRequest(chk.url + "/api/plugin/ping", "GET", null, { "X-AEF-Token": copilotCfg.studioToken });
         if (!ping.ok) throw new Error("本机 Studio 校验失败 (" + ping.status + ")");
+        if (ping.json && ping.json.active_model) proxyActiveModel = String(ping.json.active_model);
         box.className = "notice ok";
-        box.textContent = "本机代理测试通过（Studio v" + ((ping.json && ping.json.studio_version) || "4.0") + "）。";
+        box.textContent = "本机代理测试通过（Studio v" + ((ping.json && ping.json.studio_version) || "4.0") + (proxyActiveModel ? (" · " + proxyActiveModel) : "") + "）。";
       } else {
         const resp = await callCopilotLlm([{ role: "user", content: "Reply OK" }], []);
         const parsed = Core.parseLlmResponse(resp);
@@ -2099,8 +2992,21 @@
   });
 
   // Boot
-  loadConfig().then(() => {
+  loadConfig().then(async () => {
     renderHistoryPanel();
-    refreshBoardCtxBar();
+    await refreshBoardCtxBar();
+    if (copilotCfg.mode === "proxy" && copilotCfg.studioUrl && copilotCfg.studioToken) {
+      const chk = Core.validateLoopbackStudioUrl(copilotCfg.studioUrl);
+      if (chk.ok) {
+        httpJsonRequest(chk.url + "/api/plugin/ping", "GET", null, { "X-AEF-Token": copilotCfg.studioToken })
+          .then((ping) => {
+            if (ping.ok && ping.json && ping.json.active_model) {
+              proxyActiveModel = String(ping.json.active_model);
+              updateModelBadge();
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
   });
 })();

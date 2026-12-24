@@ -1328,12 +1328,25 @@
         <div class="welcome-box" id="welcomeBox">
           <div class="welcome-hero">
             <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 实时画布副驾</div>
-            <div class="hero-title">说人话直接改电路板，每一步都可回退</div>
-            <div class="hero-sub">支持模块化布局、去耦贴脚、自动扇出、原生布线与 DRC 复检；未配置大模型也能直接点下面 5 张快捷卡。</div>
+            <div class="hero-title">说人话从零画板，每一步都可回退</div>
+            <div class="hero-sub">支持原理图放件正交连线、同步 PCB、圆角板框、布局布线、GND 铺铜与 DRC 复检；未配模型也能直接点常用快捷项。</div>
           </div>
 
           <div class="action-list-card">
             <div class="action-list-hd">快捷操作</div>
+            <button class="intent-card" type="button" data-intent="ai_create_demo">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">AI 从零画演示板</span>
+                <span class="intent-sub" style="display:block;">Type-C 5V→3.3V 稳压指示板：原理图→PCB→铺铜→体检</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+
             <button class="intent-card" type="button" data-intent="modular_layout">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">

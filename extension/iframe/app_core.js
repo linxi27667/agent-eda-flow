@@ -2160,6 +2160,13 @@
   // -------------------------------------------------------------------------
   const LLM_PRESETS = [
     {
+      id: "hualong",
+      label: "华龙算力 (DeepSeek 百亿补贴)",
+      baseUrl: "https://api.hualong-ai.com/v1",
+      model: "cn:deepseek-v4.1-flash",
+      note: "无 CORS 头，推荐使用「本机代理」模式",
+    },
+    {
       id: "deepseek",
       label: "DeepSeek 官方",
       baseUrl: "https://api.deepseek.com/v1",
@@ -2478,6 +2485,215 @@
         },
       },
     },
+    {
+      type: "function",
+      function: {
+        name: "manage_project_and_docs",
+        description: "管理嘉立创 EDA 工程与文档标签页：查看工程状态、新建隔离测试工程、打开或切换到原理图/PCB、保存当前文档。即使停留在开始页也可调用。",
+        parameters: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["get_status", "create_project", "open_schematic", "open_pcb", "save_current"],
+            },
+            project_name: { type: "string", description: "新建工程名（仅 create_project 使用）" },
+          },
+          required: ["action"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "search_lcsc_devices",
+        description: "在嘉立创 EDA 专业版官方系统库 (SYS_LIB) 中批量按立创 C 编号或关键词检索真实器件（推荐一次传入 lcsc_ids 或 queries 数组减少轮数），返回 uuid、library_uuid、封装名与供应商编号。",
+        parameters: {
+          type: "object",
+          properties: {
+            lcsc_ids: { type: "array", items: { type: "string" }, description: "立创 C 编号数组，如 ['C2765186','C6186','C15850','C14663','C21190','C25804','C2286','C124375']" },
+            queries: { type: "array", items: { type: "string" }, description: "批量关键词数组（最多 8 个），一次查完所有器件，如 ['TYPE-C 6P','AMS1117-3.3','10uF 0805']" },
+            query: { type: "string", description: "单个关键词搜索（可选）" },
+            limit: { type: "number", description: "每个关键词最多返回条数，默认 2" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "place_schematic_components",
+        description: "在当前原理图画布批量放置真实立创/系统库器件（SCH 坐标单位为 10mil），并自动返回每颗器件的真实位号与所有引脚绝对坐标 (pinNumber, pinName, x, y, rotation)，严禁猜测引脚坐标。",
+        parameters: {
+          type: "object",
+          properties: {
+            items: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  lcsc: { type: "string", description: "立创 C 编号，如 C6186" },
+                  uuid: { type: "string", description: "器件 UUID（可选，与 lcsc 二选一）" },
+                  library_uuid: { type: "string", description: "所属库 UUID（可选）" },
+                  x: { type: "number", description: "原理图 X 坐标 (10mil 网格，推荐整 10/20)" },
+                  y: { type: "number", description: "原理图 Y 坐标 (10mil 网格，推荐整 10/20)" },
+                  rotation: { type: "number", description: "旋转角度，默认 0" },
+                  mirror: { type: "boolean", description: "是否镜像，默认 false" },
+                  designator: { type: "string", description: "指定位号如 U1/R1/C1，可选" },
+                  name: { type: "string", description: "器件名称/阻容值显示文本，可选" },
+                },
+                required: ["x", "y"],
+              },
+            },
+          },
+          required: ["items"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "wire_schematic",
+        description: "在当前原理图画布上按符号引用（如 'U1.3' 到 'C1.1'）自动正交连线、放置电源/地网络标识（Power/Ground/AnalogGround/ProtectGround）与网络端口（IN/OUT/BI），或绘制正交折线/文本说明。",
+        parameters: {
+          type: "object",
+          properties: {
+            connections: {
+              type: "array",
+              description: "用 '位号.引脚号' 连接两脚，自动读取真实引脚坐标并走正交 L/Z 折线",
+              items: {
+                type: "object",
+                properties: {
+                  from: { type: "string", description: "如 'U1.3'" },
+                  to: { type: "string", description: "如 'C1.1'" },
+                  net: { type: "string", description: "网络名（可选）" },
+                },
+                required: ["from", "to"],
+              },
+            },
+            net_flags: {
+              type: "array",
+              description: "给指定引脚引出短桩线并放置电源/地旗标",
+              items: {
+                type: "object",
+                properties: {
+                  pin: { type: "string", description: "如 'U1.1' 或 'C1.2'" },
+                  kind: { type: "string", enum: ["Power", "Ground", "AnalogGround", "ProtectGround"] },
+                  net: { type: "string", description: "网络名，如 '+5V'、'3V3'、'GND'" },
+                  stub_len: { type: "number", description: "引出短桩长度，默认 20 (SCH 单位)" },
+                },
+                required: ["pin", "kind", "net"],
+              },
+            },
+            net_ports: {
+              type: "array",
+              description: "给指定引脚引出短桩线并放置网络端口",
+              items: {
+                type: "object",
+                properties: {
+                  pin: { type: "string" },
+                  direction: { type: "string", enum: ["IN", "OUT", "BI"] },
+                  net: { type: "string" },
+                  stub_len: { type: "number" },
+                },
+                required: ["pin", "direction", "net"],
+              },
+            },
+            wires: {
+              type: "array",
+              description: "直接指定正交折线坐标数组 [x1,y1,x2,y2,...]（兜底）",
+              items: {
+                type: "object",
+                properties: {
+                  points: { type: "array", items: { type: "number" } },
+                  net: { type: "string" },
+                },
+                required: ["points"],
+              },
+            },
+            labels: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  text: { type: "string" },
+                },
+                required: ["x", "y", "text"],
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "run_schematic_drc_and_sync_to_pcb",
+        description: "执行原理图 DRC 与器件重叠检测；当 sync_to_pcb=true 时，自动打开或创建关联 PCB 并执行原理图导入变更 (importChanges)，将所有器件与网络同步到 PCB。",
+        parameters: {
+          type: "object",
+          properties: {
+            strict: { type: "boolean", description: "是否启用严格模式 DRC，默认 false" },
+            sync_to_pcb: { type: "boolean", description: "是否同时打开/创建 PCB 并导入原理图变更，默认 false" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "create_or_resize_board_outline",
+        description: "在当前 PCB 板框层 (Layer 11) 创建或替换为指定毫米尺寸的矩形/圆角板框。",
+        parameters: {
+          type: "object",
+          properties: {
+            width_mm: { type: "number", description: "板宽 (mm)" },
+            height_mm: { type: "number", description: "板高 (mm)" },
+            corner_radius_mm: { type: "number", description: "圆角半径 (mm)，默认 1.5" },
+            center_x_mil: { type: "number", description: "中心 X (mil)，可选，默认取当前器件中心或 1000" },
+            center_y_mil: { type: "number", description: "中心 Y (mil)，可选，默认取当前器件中心或 -1000" },
+            replace_existing: { type: "boolean", description: "是否移除旧板框，默认 true" },
+          },
+          required: ["width_mm", "height_mm"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "manage_copper_pour",
+        description: "在当前 PCB 顶层/底层创建实心覆铜边框并重建所有覆铜填充（默认 GND，缩进板框 15mil）。",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["create_and_rebuild", "rebuild_all"] },
+            layers: { type: "array", items: { type: "number" }, description: "铜层 ID 数组，默认 [1, 2]" },
+            net: { type: "string", description: "铺铜网络名，默认 'GND'" },
+            inset_mil: { type: "number", description: "相对板框内缩距离 (mil)，默认 15" },
+            preserve_silos: { type: "boolean", description: "是否保留孤岛，默认 false" },
+          },
+          required: ["action"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "export_manufacturing_pack",
+        description: "执行 DRC/DFM 摘要并按需导出 Gerber、贴片坐标 (PnP)、离线健康报告 HTML 或 board_pins.h。",
+        parameters: {
+          type: "object",
+          properties: {
+            formats: {
+              type: "array",
+              items: { type: "string", enum: ["gerber", "pnp", "health_html", "board_pins"] },
+            },
+          },
+        },
+      },
+    },
   ];
 
   function _safeJsonParse(str) {
@@ -2584,6 +2800,176 @@
     return /(XTAL|OSC|HSE|LSE|XIN|XOUT|CLK_IN|CLK_OUT)/.test(n);
   }
 
+  function _estimateCompRadiusMil(comp, pinsByDes) {
+    const des = String((comp && comp.designator) || "").toUpperCase();
+    const meta = _compMetaStr(comp || {});
+    const pins = pinsByDes ? (pinsByDes[des] || pinsByDes[comp.designator] || []) : [];
+    if (pins.length >= 2) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of pins) {
+        const px = Number(p.x);
+        const py = Number(p.y);
+        if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      if (Number.isFinite(minX)) {
+        const halfDiag = 0.5 * Math.hypot(maxX - minX, maxY - minY);
+        if (halfDiag >= 20) return Math.min(480, Math.max(48, halfDiag + 28));
+      }
+    }
+    if (/(BGA|LQFP144|LQFP100|ESP32|WROOM|MODULE)/.test(meta)) return 260;
+    if (/(LQFP64|LQFP48|QFP|TYPE-?C|USB-?C|RJ45|HDMI)/.test(meta)) return 190;
+    if (/(SOT-?223|TO-?252|DPAK|SOIC-?16|SOP-?16|HDR|PINHDR|2\.54)/.test(meta)) return 145;
+    if (/(SOIC-?8|SOP-?8|SOT-?23|TSSOP|MSOP|HC-?49|XTAL|3225|5032)/.test(meta)) return 95;
+    if (/(1206|1210|SMA|SMB)/.test(meta)) return 72;
+    if (/(0805|0603|LED)/.test(meta)) return 52;
+    if (/(0402|0201)/.test(meta)) return 38;
+    if (/^U\d+/.test(des)) return 150;
+    if (/^(J|CN|TB|JP|P)\d+/.test(des)) return 160;
+    if (/^(Y|X)\d+/.test(des)) return 95;
+    return 50;
+  }
+
+  function _isOverlapRadius(x, y, radius, occupied, gap) {
+    const pad = Number.isFinite(gap) ? gap : 35;
+    for (let i = 0; i < occupied.length; i += 1) {
+      const o = occupied[i];
+      const oR = Number.isFinite(o.r) ? o.r : 45;
+      if (Math.hypot(x - o.x, y - o.y) < (radius + oR + pad)) return true;
+    }
+    return false;
+  }
+
+  function _findFreeNearRadius(tx, ty, radius, occupied, bounds, gap, maxStep) {
+    const steps = Number(maxStep) || 18;
+    const bx = _clampToRect(tx, bounds.minX, bounds.maxX);
+    const by = _clampToRect(ty, bounds.minY, bounds.maxY);
+    if (!_isOverlapRadius(bx, by, radius, occupied, gap)) return { x: bx, y: by, r: radius };
+    const ringStep = Math.max(50, Math.min(110, radius + 20));
+    for (let r = 1; r <= steps; r += 1) {
+      const dist = r * ringStep;
+      const dirs = [
+        [0, dist], [dist, 0], [0, -dist], [-dist, 0],
+        [dist, dist], [dist, -dist], [-dist, -dist], [-dist, dist],
+      ];
+      for (let d = 0; d < dirs.length; d += 1) {
+        const cx = _clampToRect(tx + dirs[d][0], bounds.minX, bounds.maxX);
+        const cy = _clampToRect(ty + dirs[d][1], bounds.minY, bounds.maxY);
+        if (!_isOverlapRadius(cx, cy, radius, occupied, gap)) return { x: cx, y: cy, r: radius };
+      }
+    }
+    return { x: bx, y: by, r: radius };
+  }
+
+  function planSchOrthogonalWire(p1, p2, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const x1 = Math.round(Number(p1 && p1.x));
+    const y1 = Math.round(Number(p1 && p1.y));
+    const x2 = Math.round(Number(p2 && p2.x));
+    const y2 = Math.round(Number(p2 && p2.y));
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
+    if (x1 === x2 && y1 === y2) return [x1, y1];
+    if (x1 === x2 || y1 === y2) return [x1, y1, x2, y2];
+
+    const stub = Math.max(0, Math.round(Number(o.stubLen != null ? o.stubLen : 20)));
+    function outwardVec(rot) {
+      if (!Number.isFinite(rot)) return null;
+      const r = ((rot % 360) + 360) % 360;
+      if (Math.abs(r - 0) < 15) return [1, 0];
+      if (Math.abs(r - 90) < 15) return [0, 1];
+      if (Math.abs(r - 180) < 15) return [-1, 0];
+      if (Math.abs(r - 270) < 15) return [0, -1];
+      return null;
+    }
+
+    const v1 = stub > 0 ? outwardVec(Number(p1.rotation)) : null;
+    const v2 = stub > 0 ? outwardVec(Number(p2.rotation)) : null;
+    const s1x = v1 ? x1 + v1[0] * stub : x1;
+    const s1y = v1 ? y1 + v1[1] * stub : y1;
+    const s2x = v2 ? x2 + v2[0] * stub : x2;
+    const s2y = v2 ? y2 + v2[1] * stub : y2;
+
+    const raw = [];
+    function pushPt(px, py) {
+      if (raw.length >= 2 && raw[raw.length - 2] === px && raw[raw.length - 1] === py) return;
+      raw.push(px, py);
+    }
+
+    pushPt(x1, y1);
+    if (v1) pushPt(s1x, s1y);
+    if (s1x === s2x || s1y === s2y) {
+      pushPt(s2x, s2y);
+    } else if (o.preferHorizontalFirst !== false) {
+      const midX = Math.round((s1x + s2x) / 20) * 10;
+      if (Math.abs(s1x - s2x) >= 40) {
+        pushPt(midX, s1y);
+        pushPt(midX, s2y);
+      } else {
+        pushPt(s2x, s1y);
+      }
+      pushPt(s2x, s2y);
+    } else {
+      pushPt(s1x, s2y);
+      pushPt(s2x, s2y);
+    }
+    pushPt(x2, y2);
+
+    // Collapse collinear intermediate vertices so wires stay minimal & crisp
+    const pts = [];
+    for (let i = 0; i < raw.length; i += 2) {
+      pts.push([raw[i], raw[i + 1]]);
+    }
+    const clean = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      if (clean.length >= 2) {
+        const a = clean[clean.length - 2];
+        const b = clean[clean.length - 1];
+        const c = pts[i];
+        if ((a[0] === b[0] && b[0] === c[0]) || (a[1] === b[1] && b[1] === c[1])) {
+          clean[clean.length - 1] = c;
+          continue;
+        }
+      }
+      clean.push(pts[i]);
+    }
+    const flat = [];
+    clean.forEach(([px, py]) => flat.push(px, py));
+    return flat;
+  }
+
+  function buildRoundedRectOutlinePoly(cx, cy, wMil, hMil, rMil) {
+    const hw = Math.max(50, Number(wMil) * 0.5);
+    const hh = Math.max(50, Number(hMil) * 0.5);
+    const r = Math.max(0, Math.min(Number(rMil) || 0, Math.min(hw, hh) * 0.45));
+    const round1 = (v) => Math.round(v * 10) / 10;
+    const xL = round1(cx - hw);
+    const xR = round1(cx + hw);
+    const yB = round1(cy - hh);
+    const yT = round1(cy + hh);
+    if (r < 2) {
+      return [xL, yB, "L", xR, yB, xR, yT, xL, yT, xL, yB];
+    }
+    const rc = round1(r);
+    return [
+      round1(xL + rc), yB,
+      "L",
+      round1(xR - rc), yB,
+      "ARC", 90, xR, round1(yB + rc),
+      "L",
+      xR, round1(yT - rc),
+      "ARC", 90, round1(xR - rc), yT,
+      "L",
+      round1(xL + rc), yT,
+      "ARC", 90, xL, round1(yT - rc),
+      "L",
+      xL, round1(yB + rc),
+      "ARC", 90, round1(xL + rc), yB,
+    ];
+  }
+
   function planDecouplingPlacement(opts) {
     const src = opts && typeof opts === "object" ? opts : {};
     const components = Array.isArray(src.components) ? src.components : [];
@@ -2605,7 +2991,11 @@
       return /^U\d+/.test(des) || pins.length >= 6;
     });
 
-    const occupied = ics.map((c) => ({ x: Number(c.x) || 0, y: Number(c.y) || 0 }));
+    const occupied = ics.map((c) => ({
+      x: Number(c.x) || 0,
+      y: Number(c.y) || 0,
+      r: _estimateCompRadiusMil(c, pinsByDes),
+    }));
     const icByNet = new Map();
     for (const ic of ics) {
       const des = String(ic.designator || "").toUpperCase();
@@ -2618,6 +3008,7 @@
       }
     }
 
+    const netUseCounter = new Map();
     const moves = [];
     const skipped = [];
     const offsetMil = 95;
@@ -2640,7 +3031,10 @@
       if (isCap && hasGnd && pins.length <= 3) {
         const pwrNet = pinNets.find((n) => !isGndNet(n) && isPowerNet(n));
         if (pwrNet && icByNet.has(pwrNet)) {
-          targetMatch = icByNet.get(pwrNet)[0];
+          const candidates = icByNet.get(pwrNet);
+          const idx = netUseCounter.get(pwrNet) || 0;
+          netUseCounter.set(pwrNet, idx + 1);
+          targetMatch = candidates[idx % candidates.length];
           kindLabel = "去耦电容贴近 " + targetMatch.ic.designator + " 电源脚(" + pwrNet + ")";
         }
       } else if (isXtal) {
@@ -2668,7 +3062,8 @@
         oy = vy >= 0 ? offsetMil : -offsetMil;
         rot = 90;
       }
-      const placed = _findFreeNear(px + ox, py + oy, occupied, isXtal ? 130 : 78, bounds, 12);
+      const compR = _estimateCompRadiusMil(comp, pinsByDes);
+      const placed = _findFreeNearRadius(px + ox, py + oy, compR, occupied, bounds, isXtal ? 50 : 45, 16);
       occupied.push(placed);
       moves.push({
         designator: comp.designator,
@@ -2740,7 +3135,7 @@
       const fy = Math.round(_clampToRect(y, usable.minY, usable.maxY) * 10) / 10;
       moves.push({ designator: comp.designator, x: fx, y: fy, rotation: rot, zone, reason });
       placedPos.set(String(comp.designator || "").toUpperCase(), { x: fx, y: fy });
-      occupied.push({ x: fx, y: fy });
+      occupied.push({ x: fx, y: fy, r: _estimateCompRadiusMil(comp, pinsByDes) });
     }
 
     // 1. Connectors snapped cleanly to board edges
@@ -2776,7 +3171,8 @@
     powerParts.forEach((item, idx) => {
       const col = idx % 3;
       const row = Math.floor(idx / 3);
-      const free = _findFreeNear(pwrBaseX + col * 140, pwrBaseY - row * 120, occupied, 110, usable, 12);
+      const rP = _estimateCompRadiusMil(item.c, pinsByDes);
+      const free = _findFreeNearRadius(pwrBaseX + col * 170, pwrBaseY - row * 150, rP, occupied, usable, 35, 16);
       recordMove(item.c, free.x, free.y, 0, "power", "电源链路分区聚拢");
     });
 
@@ -2847,7 +3243,8 @@
         tx = sx / cnt;
         ty = sy / cnt;
       }
-      const free = _findFreeNear(tx, ty, occupied, 90, usable, 18);
+      const rP = _estimateCompRadiusMil(item.c, pinsByDes);
+      const free = _findFreeNearRadius(tx, ty, rP, occupied, usable, 32, 20);
       recordMove(item.c, free.x, free.y, 0, "passive", cnt > 0 ? "就近归属相连网络" : "外围网格整理");
     });
 
@@ -2963,5 +3360,7 @@
     planDecouplingPlacement,
     planModularFloorplan,
     planManhattan45Route,
+    planSchOrthogonalWire,
+    buildRoundedRectOutlinePoly,
   };
 });

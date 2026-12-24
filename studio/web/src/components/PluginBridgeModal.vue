@@ -40,13 +40,13 @@ async function copyText(val: string, msg: string) {
           <div class="sc-info">
             <div class="sc-title">{{ lastSeen ? "已收到伴生插件上报" : "尚未与嘉立创插件配对（可选）" }}</div>
             <div class="sc-sub mono tabular">
-              {{ lastSeen ? `最近通信 ${lastSeen} · 待拉取动作 ${pendingCount}` : "前 5 个离线工作台无需配对即可独立使用" }}
+              {{ lastSeen ? `最近通信 ${lastSeen} · 待拉取动作 ${pendingCount}` : "5 项常用快捷动作与工艺工具无需配对即可独立使用；配置本机代理后可免 CORS 直驱华龙/中转站/Ollama" }}
             </div>
           </div>
         </div>
 
         <div class="pair-box">
-          <div class="pb-label">配对参数（填入插件第 6 页签「Studio AI 协驾」）</div>
+          <div class="pb-label">配对参数（填入插件右上角「配置模型 → 本机代理」）</div>
           <div class="pb-row">
             <span class="pb-key">本机地址</span>
             <code class="pb-val mono">{{ currentUrl }}</code>

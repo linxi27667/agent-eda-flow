@@ -293,7 +293,13 @@ def test_studio_plugin_llm_proxy_and_profiles(tmp_path: Path) -> None:
     th = threading.Thread(target=server.serve_forever, daemon=True)
     th.start()
     try:
-        # 1. GET /api/plugin/profiles rejects unauth (403)
+        # 1. GET /api/plugin/ping reports active_model without leaking secret key
+        code, ping = _req(base, "GET", "/api/plugin/ping", token="tok-proxy-123")
+        assert code == 200 and ping["ok"] is True
+        assert ping["active_model"] == "deepseek-chat"
+        assert "sk-proxy-secret-7777" not in json.dumps(ping)
+
+        # 2. GET /api/plugin/profiles rejects unauth (403)
         code, _ = _req(base, "GET", "/api/plugin/profiles")
         assert code == 403
 
@@ -343,6 +349,50 @@ def test_studio_plugin_llm_proxy_and_profiles(tmp_path: Path) -> None:
         msg = proxied["response"]["choices"][0]["message"]
         assert msg["tool_calls"][0]["function"]["name"] == "get_board_overview"
         assert "sk-proxy-secret-7777" not in json.dumps(proxied)
+
+        # 5. Raw TCP HTTP/1.1 Transfer-Encoding: chunked (matching Electron/EasyEDA Pro V4.1.128)
+        import socket
+
+        chunk_payload = json.dumps(
+            {
+                "use_studio_profile": True,
+                "messages": [{"role": "user", "content": "chunked hello"}],
+            }
+        ).encode("utf-8")
+        part1, part2 = chunk_payload[:25], chunk_payload[25:]
+        chunked_body = (
+            f"{len(part1):x}\r\n".encode("ascii")
+            + part1
+            + b"\r\n"
+            + f"{len(part2):x}\r\n".encode("ascii")
+            + part2
+            + b"\r\n0\r\n\r\n"
+        )
+        raw_req = (
+            b"POST /api/plugin/llm_proxy HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+            + b"Origin: https://pro.lceda.cn\r\n"
+            + b"Content-Type: application/json\r\n"
+            + b"X-AEF-Token: tok-proxy-123\r\n"
+            + b"Transfer-Encoding: chunked\r\n"
+            + b"Connection: close\r\n\r\n"
+            + chunked_body
+        )
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(raw_req)
+            chunks_rx = []
+            while True:
+                buf = sock.recv(4096)
+                if not buf:
+                    break
+                chunks_rx.append(buf)
+        raw_resp = b"".join(chunks_rx).decode("utf-8", errors="replace")
+        head_txt, _, body_txt = raw_resp.partition("\r\n\r\n")
+        assert "200 OK" in head_txt
+        assert "Access-Control-Allow-Private-Network: true" in head_txt
+        parsed_chunked = json.loads(body_txt)
+        assert parsed_chunked["ok"] is True
+        assert captured["payload"]["messages"][0]["content"] == "chunked hello"
     finally:
         server.shutdown()
         server.server_close()
