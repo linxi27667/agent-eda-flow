@@ -479,10 +479,21 @@
       line-height: 1.48;
     }
 
-    .intent-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
+    /* Unified Apple-HIG / Linear Grouped Action List */
+    .action-list-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      overflow: hidden;
+    }
+
+    .action-list-hd {
+      padding: 9px 14px 5px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--aef-ink-3);
+      letter-spacing: 0.02em;
     }
 
     .intent-card {
@@ -490,22 +501,24 @@
       text-align: left;
       display: flex;
       align-items: center;
-      gap: 11px;
-      padding: 10px 12px;
-      border: 1px solid var(--aef-border);
-      border-radius: var(--aef-radius-md);
-      background: var(--aef-surface);
-      box-shadow: var(--aef-shadow-card);
+      gap: 12px;
+      padding: 11px 14px;
+      border: none;
+      border-top: 1px solid #F1F5F9;
+      background: transparent;
       color: var(--aef-ink-1);
       cursor: pointer;
       font-family: var(--aef-font-sans);
-      transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+      transition: background 0.14s ease;
     }
 
-    .intent-card:hover {
-      transform: translateY(-1px);
-      box-shadow: var(--aef-shadow-hover);
-      border-color: var(--aef-border-strong);
+    .intent-card:first-of-type { border-top: none; }
+
+    .intent-card:hover { background: #F8FAFC; }
+
+    .intent-card:hover .icon-well {
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
     }
 
     .intent-card:hover .intent-chev {
@@ -513,25 +526,28 @@
       color: var(--aef-primary);
     }
 
-    .icon-tile {
-      width: 36px;
-      height: 36px;
-      border-radius: 10px;
+    .icon-well {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
-      border: 1px solid transparent;
+      background: #F1F5F9;
+      color: #334155;
+      border: none;
+      transition: background 0.14s ease, color 0.14s ease;
     }
-    .icon-tile.cobalt { background: var(--aef-primary-soft); border-color: var(--aef-primary-border); color: var(--aef-primary); }
-    .icon-tile.cyan { background: var(--aef-cyan-soft); border-color: var(--aef-cyan-border); color: var(--aef-cyan); }
-    .icon-tile.emerald { background: var(--aef-pass-soft); border-color: var(--aef-pass-border); color: var(--aef-pass); }
-    .icon-tile.gold { background: var(--aef-gold-soft); border-color: var(--aef-gold-border); color: var(--aef-gold); }
-    .icon-tile.slate { background: var(--aef-surface-hover); border-color: var(--aef-border-strong); color: var(--aef-ink-2); }
-    .icon-tile.sm { width: 32px; height: 32px; border-radius: 8px; }
+
+    .icon-well.sm {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+    }
 
     .intent-main { min-width: 0; flex: 1; }
-    .intent-name { font-size: 13px; font-weight: 700; color: var(--aef-ink-1); margin-bottom: 1px; }
+    .intent-name { font-size: 13px; font-weight: 600; color: var(--aef-ink-1); margin-bottom: 1px; }
     .intent-sub { font-size: 11.5px; color: var(--aef-ink-3); line-height: 1.35; }
     .intent-chev { color: var(--aef-ink-4); flex-shrink: 0; transition: transform 0.14s ease, color 0.14s ease; }
 
@@ -1055,17 +1071,24 @@
       box-shadow: var(--aef-focus-ring);
     }
 
+    .craft-list {
+      border-top: 1px solid #F1F5F9;
+      margin: 0 -13px -13px;
+    }
     .quick-row {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 9px 10px;
-      border: 1px solid var(--aef-border);
-      border-radius: var(--aef-radius-md);
-      background: var(--aef-surface-subtle);
+      gap: 11px;
+      padding: 10px 13px;
+      border-top: 1px solid #F1F5F9;
+      background: transparent;
+      transition: background 0.14s ease;
     }
+    .quick-row:first-child { border-top: none; }
+    .quick-row:hover { background: #F8FAFC; }
+    .quick-row:hover .icon-well { background: var(--aef-primary-soft); color: var(--aef-primary); }
     .quick-row-text { min-width: 0; flex: 1; }
-    .quick-row-title { font-size: 12.5px; font-weight: 700; color: var(--aef-ink-1); }
+    .quick-row-title { font-size: 12.5px; font-weight: 600; color: var(--aef-ink-1); }
     .quick-row-sub { font-size: 11px; color: var(--aef-ink-3); }
 
     .notice {
@@ -1218,10 +1241,16 @@
       <div class="hdr-left">
         <div class="brand">
           <svg class="brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <rect width="32" height="32" rx="7" fill="#0F172A"/>
-            <rect x="9" y="9" width="14" height="14" rx="2" stroke="#F8FAFC" stroke-width="2"/>
-            <circle cx="13" cy="13" r="1.8" fill="#D97706"/>
-            <path d="M13 4v5M19 4v5M13 23v5M19 23v5M4 13h5M4 19h5M23 13h5M23 19h5" stroke="#D97706" stroke-width="1.8" stroke-linecap="round"/>
+            <defs>
+              <linearGradient id="aefBrandBg" x1="0" y1="0" x2="0" y2="32" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#2563EB"/>
+                <stop offset="100%" stop-color="#1D4ED8"/>
+              </linearGradient>
+            </defs>
+            <rect width="32" height="32" rx="8" fill="url(#aefBrandBg)"/>
+            <path d="M9.5 23.2L16 8.8L22.5 23.2" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M12.2 18.4H16.8" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/>
+            <circle cx="19.3" cy="18.4" r="2.2" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="2"/>
           </svg>
           <span class="brand-name">AgentEDA</span>
         </div>
@@ -1303,78 +1332,82 @@
             <div class="hero-sub">支持模块化布局、去耦贴脚、自动扇出、原生布线与 DRC 复检；未配置大模型也能直接点下面 5 张快捷卡。</div>
           </div>
 
-          <div class="intent-grid">
+          <div class="action-list-card">
+            <div class="action-list-hd">快捷操作</div>
             <button class="intent-card" type="button" data-intent="modular_layout">
-              <span class="icon-tile cobalt" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="3" width="7" height="7" rx="1"></rect>
-                  <rect x="14" y="3" width="7" height="7" rx="1"></rect>
-                  <rect x="14" y="14" width="7" height="7" rx="1"></rect>
-                  <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect width="7" height="9" x="3" y="3" rx="1.5"/>
+                  <rect width="7" height="5" x="14" y="3" rx="1.5"/>
+                  <rect width="7" height="9" x="14" y="12" rx="1.5"/>
+                  <rect width="7" height="5" x="3" y="16" rx="1.5"/>
                 </svg>
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">按功能整理布局</span>
                 <span class="intent-sub" style="display:block;">接口贴边、主控居中、电源聚拢、去耦自动贴脚</span>
               </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
             <button class="intent-card" type="button" data-intent="decouple_crystal">
-              <span class="icon-tile cyan" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="7" y="7" width="10" height="10" rx="1.5"></rect>
-                  <path d="M12 2v5M12 17v5M2 12h5M17 12h5"></path>
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="6" y="6" width="12" height="12" rx="2"/>
+                  <rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/>
+                  <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
                 </svg>
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">去耦电容与晶振贴脚</span>
                 <span class="intent-sub" style="display:block;">自动贴近对应芯片电源/时钟脚，缩短高频回流</span>
               </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
             <button class="intent-card" type="button" data-intent="fanout_route">
-              <span class="icon-tile emerald" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="5" cy="18" r="2"></circle>
-                  <circle cx="19" cy="6" r="2"></circle>
-                  <path d="M7 18h4l4-12h2"></path>
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="6" cy="19" r="2.5"/>
+                  <path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/>
+                  <circle cx="18" cy="5" r="2.5"/>
                 </svg>
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">自动扇出并布线</span>
                 <span class="intent-sub" style="display:block;">主控免费孔扇出 + 原生引擎分批布线并报布通率</span>
               </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
             <button class="intent-card" type="button" data-intent="audit_and_fix">
-              <span class="icon-tile gold" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                  <path d="M9 12l2 2 4-4"></path>
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="m9 12 2 2 4-4"/>
                 </svg>
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">一键查错并修收费项</span>
                 <span class="intent-sub" style="display:block;">查 DRC / &lt;0.3mm 收费微孔 / 倒置丝印并安全修复</span>
               </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
             <button class="intent-card" type="button" data-intent="sch_pins">
-              <span class="icon-tile slate" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="16 18 22 12 16 6"></polyline>
-                  <polyline points="8 6 2 12 8 18"></polyline>
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <path d="m10 13-2 2 2 2"/>
+                  <path d="m14 17 2-2-2-2"/>
                 </svg>
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">查原理图漏错 &amp; 导 board_pins.h</span>
                 <span class="intent-sub" style="display:block;">扫描悬空网与网名拼写相似错误，生成 C11 引脚表</span>
               </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
           </div>
         </div>
@@ -1482,37 +1515,39 @@
             <div class="card-title">3. 工艺快捷助手</div>
             <div class="card-sub">默认免费工艺参数，每次执行自动记入「历史回退」</div>
           </div>
-          <div class="quick-row">
-            <span class="icon-tile sm emerald" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="7"></circle><circle cx="12" cy="12" r="2.5"></circle></svg>
-            </span>
-            <div class="quick-row-text">
-              <div class="quick-row-title">生成缝合地孔 (12/20mil 免费孔)</div>
-              <div class="quick-row-sub">沿板框四周按 200mil 间距打 GND 过孔</div>
+          <div class="craft-list">
+            <div class="quick-row">
+              <span class="icon-well sm" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg>
+              </span>
+              <div class="quick-row-text">
+                <div class="quick-row-title">生成缝合地孔 (12/20mil 免费孔)</div>
+                <div class="quick-row-sub">沿板框四周按 200mil 间距打 GND 过孔</div>
+              </div>
+              <button class="btn" id="btnQuickStitch" type="button">执行</button>
             </div>
-            <button class="btn" id="btnQuickStitch" type="button">执行</button>
-          </div>
-          <div class="quick-row">
-            <span class="icon-tile sm gold" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"></rect><line x1="4" y1="20" x2="20" y2="4"></line></svg>
-            </span>
-            <div class="quick-row-text">
-              <div class="quick-row-title">晶振/电感加 L1 禁铺区</div>
-              <div class="quick-row-sub">识别 Y/X/L 器件并在顶层生成禁铺铜框</div>
+            <div class="quick-row">
+              <span class="icon-well sm" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="m9 15 6-6"/></svg>
+              </span>
+              <div class="quick-row-text">
+                <div class="quick-row-title">晶振/电感加 L1 禁铺区</div>
+                <div class="quick-row-sub">识别 Y/X/L 器件并在顶层生成禁铺铜框</div>
+              </div>
+              <button class="btn" id="btnQuickKeepout" type="button">执行</button>
             </div>
-            <button class="btn" id="btnQuickKeepout" type="button">执行</button>
-          </div>
-          <div class="quick-row">
-            <span class="icon-tile sm cobalt" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h10M4 17h12"></path></svg>
-            </span>
-            <div class="quick-row-text">
-              <div class="quick-row-title">排针语义丝印标脚</div>
-              <div class="quick-row-sub">给排针/端子外侧自动标注 GND/5V/TX/RX</div>
+            <div class="quick-row">
+              <span class="icon-well sm" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.42 0l8.58-8.58a1 1 0 0 0 0-1.42z"/><circle cx="7" cy="7" r="1.2" fill="currentColor" stroke="none"/></svg>
+              </span>
+              <div class="quick-row-text">
+                <div class="quick-row-title">排针语义丝印标脚</div>
+                <div class="quick-row-sub">给排针/端子外侧自动标注 GND/5V/TX/RX</div>
+              </div>
+              <button class="btn" id="btnQuickHeaderSilk" type="button">执行</button>
             </div>
-            <button class="btn" id="btnQuickHeaderSilk" type="button">执行</button>
           </div>
-          <div class="notice hidden" id="craftNotice"></div>
+          <div class="notice hidden" id="craftNotice" style="margin-top:10px;"></div>
         </div>
 
         <!-- Card 4: Schematic Audit & board_pins.h -->
