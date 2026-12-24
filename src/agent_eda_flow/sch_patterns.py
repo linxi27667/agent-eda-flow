@@ -42,7 +42,7 @@ def _is_pwr(net: str) -> bool:
         return False
     return bool(
         re.match(
-            r"^(?:\+?\d+(?:V\d+|\.\d+V)|V(?:CC|DD|DDA|DDQ|BUS|BAT|IN|OUT|SYS|REG|REF|PP|USB|CORE|IO|AUX|MEM|ANA|DIG)|AVCC|AVDD|DVDD|PVDD|HPVDD|P\d+V\d+)",
+            r"^(?:\+?\d+(?:V\d*|\.\d+V)|V(?:CC|DD|DDA|DDQ|BUS|BAT|IN|OUT|SYS|REG|REF|PP|USB|CORE|IO|AUX|MEM|ANA|DIG)|AVCC|AVDD|DVDD|PVDD|HPVDD|P\d+V\d+)",
             u,
         )
     )
@@ -2333,10 +2333,21 @@ def detect_dual_esd(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[f
 def wire_dual_esd(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
     wires, flags, ports = [], [], []
     for esd in t["esds"]:
-        wire_usblc6_bridge(esd, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0)
+        esd_info = wire_usblc6_bridge(esd, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0)
         epins = list(points[esd].values())
         ecx = float(epins[0]["cx"])
-        # Emit ONE crisp right-side `<->` BI port per protected signal (45 mil right, clear of +20 mil VBUS!)
+        ecy = float(epins[0]["cy"])
+        bx_r = float(esd_info["bx_r"])
+        bx_l = float(esd_info["bx_l"])
+        top_by = esd_info.get("top_bridge_y")
+        bot_by = esd_info.get("bot_bridge_y")
+        bridged = (top_by is not None) or (bot_by is not None)
+        pwr_ys = [float(pv["y"]) for pv in epins if _is_pwr(str(pv["net"]))]
+        vy = pwr_ys[0] if pwr_ys else ecy
+        gnd_ys = [float(pv["y"]) for pv in epins if _is_gnd(str(pv["net"]))]
+        gy = gnd_ys[0] if gnd_ys else ecy
+
+        # Right-side protected signal pins: stay strictly clear of Pin 5 VBUS/VDD stub & UP flag.
         seen_sigs: set[str] = set()
         right_sigs = sorted(
             [pv for pv in epins if float(pv["x"]) >= ecx and _is_conn(str(pv["net"])) and not _is_gnd(str(pv["net"])) and not _is_pwr(str(pv["net"]))],
@@ -2348,9 +2359,43 @@ def wire_dual_esd(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple
                 continue
             seen_sigs.add(snet.upper())
             px, py = float(pv["x"]), float(pv["y"])
-            tx = _snap5(px + 45.0)
-            wires.append((snet, [(px, py), (tx, py)]))
-            ports.append((snet, (tx, py), "BI", 1))
+            if bridged:
+                py_b = top_by if py >= ecy else bot_by
+                if py_b is None:
+                    py_b = py
+                tx = _snap5(bx_r + 25.0)
+                wires.append((snet, [(bx_r, py_b), (tx, py_b)]))
+                ports.append((snet, (tx, py_b), "BI", 1))
+            else:
+                step_x = _snap5(px + 10.0)
+                if py > vy or (abs(py - vy) < 0.1 and py >= ecy):
+                    tap_y = _snap5(max(py + 30.0, vy + 45.0))
+                else:
+                    tap_y = _snap5(min(py - 25.0, vy - 35.0))
+                tx = _snap5(px + 55.0)
+                wires.append((snet, [(px, py), (step_x, py), (step_x, tap_y), (tx, tap_y)]))
+                ports.append((snet, (tx, tap_y), "BI", 1))
+
+        # Left-side unbridged signal pins (e.g. DM_RAW/DP_RAW distinct from USB_DM/USB_DP):
+        # mirror cleanly clear of Pin 2 GND stub & DOWN flag.
+        left_sigs = sorted(
+            [pv for pv in epins if float(pv["x"]) < ecx and _is_conn(str(pv["net"])) and not _is_gnd(str(pv["net"])) and not _is_pwr(str(pv["net"]))],
+            key=lambda q: -float(q["y"]),
+        )
+        for pv in left_sigs:
+            snet = str(pv["net"]).strip()
+            if snet.upper() in seen_sigs:
+                continue
+            seen_sigs.add(snet.upper())
+            px, py = float(pv["x"]), float(pv["y"])
+            step_x = _snap5(min(px - 10.0, bx_l) if bridged else (px - 10.0))
+            if py >= gy:
+                tap_y = _snap5(max(py + 25.0, gy + 35.0))
+            else:
+                tap_y = _snap5(min(py - 30.0, gy - 45.0))
+            tx = _snap5(px - 55.0)
+            wires.append((snet, [(px, py), (step_x, py), (step_x, tap_y), (tx, tap_y)]))
+            ports.append((snet, (tx, tap_y), "BI", -1))
     return wires, flags, ports
 
 

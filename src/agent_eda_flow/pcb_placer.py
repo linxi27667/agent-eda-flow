@@ -55,7 +55,7 @@ from .pcb_writer import (
 )
 
 POWER_RAIL_RE = re.compile(
-    r"^(GND|AGND|PGND|DGND|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|3V3|5V|12V|24V|1V8)$",
+    r"^(GND|AGND|PGND|DGND|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|\+?3V3|\+?5V|\+?12V|\+?24V|\+?1V8|\+?1V2)$",
     re.IGNORECASE,
 )
 GND_RAIL_RE = re.compile(r"^(GND|AGND|PGND|DGND|VSS)$", re.IGNORECASE)
@@ -1027,9 +1027,19 @@ def solve_an2867_crystal_sandwich(
         net_pos, cap_pos = net_a, cluster.get("cap_a")
 
     series_parts = [s for s in (cluster.get("series_parts") or []) if s in pcb.components]
-    d_cap = 155.0 if series_parts else 135.0
+    d_cap = 185.0 if series_parts else 135.0
     lat_half = 67.5
     d_xtal = d_cap + 115.0
+
+    # Ensure inline series parts (e.g. 0603/0805 damping R) and back-to-back load caps never collide along exit normal `n`.
+    d_ser_eff = max(65.0, d_cap - 70.0)
+    if series_parts:
+        max_ser_half = max(max(_comp_size(pcb.components[s])) for s in series_parts) * 0.5
+        cap_list = [c for c in (cap_neg, cap_pos) if c and c in pcb.components]
+        max_cap_half = (max(min(_comp_size(pcb.components[c])) for c in cap_list) * 0.5) if cap_list else 28.0
+        d_ser_eff = max(65.0, max_ser_half + 26.0)
+        d_cap = max(d_cap, d_ser_eff + max_ser_half + max_cap_half + 22.0)
+        d_xtal = max(d_xtal, d_cap + 115.0)
 
     # Optional inward clamping if parent IC sits near board edge
     if board_inner_bbox is not None:
@@ -1114,7 +1124,7 @@ def solve_an2867_crystal_sandwich(
     # Inline series components (e.g. ESP32-C6 XTAL_P 24 nH / 0Ω series damping) placed directly
     # between IC XTAL pad and its matching load-cap/crystal arm, oriented along the exit normal `n`.
     if series_parts:
-        d_ser = max(65.0, d_cap - 70.0)
+        d_ser = d_ser_eff
         for s_idx, s_des in enumerate(series_parts):
             s_comp = pcb.components[s_des]
             s_nets = {pp.net for pp in s_comp.pads if pp.net}

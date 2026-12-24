@@ -2993,6 +2993,16 @@
     return /(从零|新建.*板|画一个|画一块|设计一款|核心板|开发板|最小系统)/i.test(t);
   }
 
+  function shouldStartNewEngineProject(text, intentId, currentProjectId) {
+    if (intentId === "engine_build_demo") return true;
+    if (intentId) return false;
+    const t = String(text || "").trim();
+    if (!t) return false;
+    const negatedNew = /(?:勿|不要|别|不|禁止|无需|不用)\s*(?:从零|新建|重新开始|重新画|另起)/i.test(t);
+    if (!negatedNew && /(从零|新建.*工程|新建.*板|重新开始|重新画|另起)/i.test(t)) return true;
+    return !currentProjectId && isFromScratchDesignPrompt(t);
+  }
+
   function formatUsageBadge(data) {
     const d = data && typeof data === "object" ? data : {};
     const tot = Number(d.total_tokens) || (
@@ -3007,6 +3017,14 @@
     if (tot > 0) parts.push(tot.toLocaleString() + " tok");
     if (Number.isFinite(cost) && cost > 0) parts.push("¥" + cost.toFixed(cost < 0.01 ? 4 : 3));
     return parts.join(" · ");
+  }
+
+  function formatProfileOptionLabel(prof) {
+    const p = prof && typeof prof === "object" ? prof : {};
+    const name = String(p.name || p.id || "默认档位").trim();
+    const model = String(p.model || "").trim();
+    if (!model) return name;
+    return name + " (" + model + ")";
   }
 
   return {
@@ -3056,6 +3074,8 @@
     formatEngineToolLabel,
     parseLlmResponse,
     isFromScratchDesignPrompt,
+    shouldStartNewEngineProject,
     formatUsageBadge,
+    formatProfileOptionLabel,
   };
 });

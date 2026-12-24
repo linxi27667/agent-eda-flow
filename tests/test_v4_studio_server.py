@@ -315,6 +315,27 @@ def test_studio_plugin_llm_proxy_and_profiles(tmp_path: Path) -> None:
         assert profs["ok"] is True and profs["architect_profile_id"] == "arch1"
         assert "sk-proxy-secret-7777" not in json.dumps(profs)
 
+        # 2b. POST /api/plugin/profiles/select switches active Studio profile & returns updated active_model
+        code, sel_err = _req(
+            base,
+            "POST",
+            "/api/plugin/profiles/select",
+            token="tok-proxy-123",
+            body={"profile_id": "missing_id", "role": "both"},
+        )
+        assert code == 404 and sel_err["error"] == "PROFILE_NOT_FOUND"
+        code, sel_ok = _req(
+            base,
+            "POST",
+            "/api/plugin/profiles/select",
+            token="tok-proxy-123",
+            body={"profile_id": "arch1", "role": "both"},
+        )
+        assert code == 200 and sel_ok["ok"] is True and sel_ok["active_profile_id"] == "arch1"
+        assert sel_ok["active_model"] == "deepseek-chat"
+        code, ping2 = _req(base, "GET", "/api/plugin/ping", token="tok-proxy-123")
+        assert code == 200 and ping2["active_profile_id"] == "arch1"
+
         # 3. POST /api/plugin/llm_proxy rejects unauth (403) and empty messages (400)
         code, _ = _req(base, "POST", "/api/plugin/llm_proxy", body={"messages": [{"role": "user", "content": "hi"}]})
         assert code == 403
@@ -547,6 +568,120 @@ def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
         assert code == 403
         code, _ = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", token="tok-eng-42", body={"project_id": "missing"})
         assert code == 404
+
+        # 13. profiles/select switches active profile & validates role
+        code, _ = _req(base, "POST", "/api/plugin/profiles/select", token="tok-eng-42", body={"profile_id": "p1", "role": "bad"})
+        assert code == 400
+        code, psel = _req(base, "POST", "/api/plugin/profiles/select", token="tok-eng-42", body={"profile_id": "p1", "role": "both"})
+        assert code == 200 and psel["ok"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_wire_dual_esd_plus_5v_and_atomic_staging(tmp_path: Path, monkeypatch) -> None:
+    from agent_eda_flow import sch_builder
+    from agent_eda_flow import sch_patterns as sp
+
+    # 1. _is_pwr recognizes +5V / 5V / +12V / 24V without matching signal nets
+    for pwr_net in ("+5V", "5V", "+3V3", "+12V", "24V"):
+        assert sp._is_pwr(pwr_net) is True, pwr_net
+    for sig_net in ("USB_DP", "USB_DM", "FB_5V", "5V_EN"):
+        assert sp._is_pwr(sig_net) is False, sig_net
+
+    # 2. wire_dual_esd keeps +5V UP flag cleanly separated from USB_DP / USB_DM
+    ymap = {
+        "1": {"x": 100, "y": 200, "cx": 140, "cy": 190, "net": "USB_DP_C"},
+        "2": {"x": 100, "y": 190, "cx": 140, "cy": 190, "net": "GND"},
+        "3": {"x": 100, "y": 180, "cx": 140, "cy": 190, "net": "USB_DM_C"},
+        "4": {"x": 180, "y": 180, "cx": 140, "cy": 190, "net": "USB_DM"},
+        "5": {"x": 180, "y": 190, "cx": 140, "cy": 190, "net": "+5V"},
+        "6": {"x": 180, "y": 200, "cx": 140, "cy": 190, "net": "USB_DP"},
+    }
+    wires, flags, ports = sp.wire_dual_esd({"esds": ["D1"]}, {"D1": ymap})
+    assert any(n == "+5V" and ori == "up" for n, _xy, ori in flags)
+    assert any(n == "GND" and ori == "down" for n, _xy, ori in flags)
+    assert {n for n, _xy, _d, _s in ports} == {"USB_DP", "USB_DM", "USB_DP_C", "USB_DM_C"}
+    pwr_pts = {tuple(pt) for n, pts in wires if n == "+5V" for pt in pts}
+    dp_pts = {tuple(pt) for n, pts in wires if n == "USB_DP" for pt in pts}
+    assert pwr_pts.isdisjoint(dp_pts)
+
+    # 3. Standalone D1 build has zero pin-zone wire crossings & zero flag collisions
+    spec = {
+        "schema": "agent-eda-flow/sch-spec/v1",
+        "name": "D1StageTest",
+        "sheets": ["Power_USB"],
+        "blocks": [{"title": "USB ESD", "parts": ["D1"], "sheet": 1}],
+        "parts": [
+            {
+                "id": "D1",
+                "lcsc": "C2687116",
+                "mpn": "USBLC6-2SC6",
+                "value": "USBLC6-2SC6",
+                "pins": {"1": "USB_DP_C", "2": "GND", "3": "USB_DM_C", "4": "USB_DM", "5": "+5V", "6": "USB_DP"},
+                "sheet": 1,
+                "block": "USB ESD",
+            }
+        ],
+    }
+    board_dir = tmp_path / "board_eprj3"
+    res = sch_builder.build_schematic_from_spec(spec, board_dir, use_client_lib=False)
+    ca = res["canvas_audit"]["summary"]
+    assert ca["total_pin_zone_wire_crossings"] == 0
+    assert ca["total_flag_collisions"] == 0
+    assert ca["error_count"] == 0
+
+    # 4. Atomic staging: when eprj3 build fails, existing working board_dir stays intact
+    sentinel_eprj3 = next(board_dir.glob("*.eprj3"))
+    orig_text = sentinel_eprj3.read_text(encoding="utf-8")
+    real_run = sch_builder.run_eprj3_script
+
+    def fail_build(cmd: str, args: list[str], *a, **kw):
+        if cmd == "build":
+            return {"ok": False, "stdout": "", "stderr": "Error: simulated build crash"}
+        return real_run(cmd, args, *a, **kw)
+
+    monkeypatch.setattr(sch_builder, "run_eprj3_script", fail_build)
+    try:
+        sch_builder.build_schematic_from_spec(spec, board_dir, use_client_lib=False)
+        raise AssertionError("Expected RuntimeError on failed build")
+    except RuntimeError as exc:
+        assert "simulated build crash" in str(exc)
+    assert sentinel_eprj3.exists()
+    assert sentinel_eprj3.read_text(encoding="utf-8") == orig_text
+    assert not list(tmp_path.glob("_board_eprj3_stage_*"))
+
+
+def test_audit_board_live_power_integrity(tmp_path: Path) -> None:
+    from agent_eda_flow import sch_builder
+
+    # Build a small real schematic+PCB fixture inside project_dir so audit_board passes path guard and returns non-UNMEASURED PI
+    spec = {
+        "schema": "agent-eda-flow/sch-spec/v1",
+        "name": "PiSmoke",
+        "sheets": ["Power"],
+        "blocks": [{"title": "Load", "parts": ["R1", "C1"], "sheet": 1}],
+        "parts": [
+            {"id": "R1", "lcsc": "C21190", "mpn": "0603WAF1001T5E", "value": "1k", "pins": {"1": "+3V3", "2": "GND"}, "sheet": 1},
+            {"id": "C1", "lcsc": "C14663", "mpn": "CC0603KRX7R9BB104", "value": "100nF", "pins": {"1": "+3V3", "2": "GND"}, "sheet": 1},
+        ],
+    }
+    bk = StudioBackend(workspace_root=tmp_path / "work", config_dir=tmp_path / "cfg", token="tok-pi-1")
+    server, bk = create_studio_server(host="127.0.0.1", port=0, backend=bk)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        code, created = _req(base, "POST", "/api/projects", token="tok-pi-1", body={"name": "PiSmoke"})
+        assert code == 201
+        pid = created["project"]["project_id"]
+        bdir = Path(created["project"]["project_dir"]) / "board_eprj3"
+        sch_builder.build_schematic_from_spec(spec, bdir, use_client_lib=False)
+        code, aud = _req(base, "POST", "/api/plugin/engine/audit_board", token="tok-pi-1", body={"project_id": pid, "board_path": str(bdir)})
+        assert code == 200 and aud["ok"] is True
+        assert aud["power_integrity"]["verdict"] in {"PASS", "FAIL"}
+        assert aud["schematic_audit"]["verdict"] in {"PASS", "FAIL"}
     finally:
         server.shutdown()
         server.server_close()

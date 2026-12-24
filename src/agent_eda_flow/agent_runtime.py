@@ -435,8 +435,8 @@ def build_system_prompt(
             f"工程：{project_name} | 阶段：{STAGE_LABELS.get(stage, stage)} | ledger rev={req_rev} | selection rev={sel_rev}\n"
             f"路径：project_dir={pdir} | run_dir={rdir} | {board_line}\n"
             "原则（薄编排 · 厚物理外挂，严禁嘉立创原生自动布局/布线与盲猜坐标）：\n"
-            "1. 从零建板走 6 阶段：`eda_parts_search`/`eda_lcsc_pins`/`eda_blocks_list` → `eda_sch_build(spec={board_name,preset:\"carbon-a4\",passive_package:\"0603\",sheets:[\"Power\"],parts:[{id,mpn,lcsc,value,sheet:1,block,pins:{\"1\":\"NET\"}}],blocks:[{title,sheet:1,parts:[...]}]},out_dir=\"<project_dir>/board_eprj3\",use_client_lib:\"auto\")` → `eda_sch_panel` → `eda_sch_audit(strict_opc=true,strict_visual=true)`+`eda_pinmux_check` → `eda_plan_init` → `eda_pcb_place(auto_plan=true,auto_resize_board=true,corner_radius_mil=118)` → `eda_pcb_route(engine=\"builtin\",with_fanout_and_pour=true)` → `eda_ground_stitch` → `eda_pcb_silk_align` → `eda_pcb_audit`+`eda_client_verify(run_sch_drc=true,run_pcb_drc=true,rebuild_pours=true)`。\n"
-            "2. 两脚阻容/LED(`R/C/L/LED`)优先查本地库(`live=false`)免调 `eda_lcsc_pins`，连接器位号用 `CN1/CN2`。结论必须来自真实工具返回，未测项标 UNMEASURED。\n"
+            "1. 从零建板走 6 阶段：`eda_parts_search`/`eda_lcsc_pins`/`eda_blocks_list` → `eda_sch_build(spec={board_name,preset:\"carbon-a4\",passive_package:\"0603\",sheets:[\"Power\"],parts:[{id,mpn,lcsc,value,sheet:1,block,pins:{\"1\":\"NET\"}}],blocks:[{title,sheet:1,parts:[...]}]},out_dir=\"<project_dir>/board_eprj3\",use_client_lib:\"auto\")` → `eda_sch_panel` → `eda_sch_audit(strict_opc=true,strict_visual=true)`+`eda_pinmux_check` → `eda_plan_init` → `eda_pcb_place(auto_plan=true,auto_resize_board=true,corner_radius_mil=118)` → `eda_pcb_route(engine=\"hybrid\"|\"builtin\",with_fanout_and_pour=true,timeout_s=240,max_passes=20)` → `eda_ground_stitch` → `eda_pcb_silk_align` → `eda_pcb_audit`+`eda_client_verify(run_sch_drc=true,run_pcb_drc=true,rebuild_pours=true)`。\n"
+            "2. 两脚阻容/LED(`R/C/L/LED`)优先查本地库(`live=false`)免调 `eda_lcsc_pins`，连接器位号用 `CN1/CN2`；`>=4` 层或 `>=35` 器件板优先 `eda_pcb_route(engine=\"hybrid\",with_fanout_and_pour=true,timeout_s=240,max_passes=20)`，简单 2 层板用 `engine=\"builtin\"`；`>30` 器件多页大板先用 `eda_sch_build` 编译第 1 页（省略未连 NC 脚），后续页用 `eda_sch_patch` 增量追加防 JSON 截断。结论必须来自真实工具返回，未测项标 UNMEASURED。\n"
             "3. 关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
         )
     return (
@@ -604,7 +604,7 @@ class StudioProjectSession:
         webhook_notifier: WebhookNotifier,
         context_token_threshold: int = 28000,
         max_stage_retries: int = 4,
-        max_tool_calls_per_turn: int = 64,
+        max_tool_calls_per_turn: int = 96,
         copilot_mode: str = "free",
         transport: TransportFn | None = None,
         tool_executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
@@ -1350,15 +1350,58 @@ class StudioProjectSession:
                 stage_tools = get_tools_for_stage(self.state["stage"], copilot_mode=mode)
                 messages = [{"role": "system", "content": sys_prompt}, *self.state["messages"]]
 
+                self.events.publish("thinking_start", {"model": profile["model"], "stage": self.state["stage"]})
+                _llm_t0 = time.monotonic()
+
+                def _make_batcher(ev_type: str) -> tuple[Callable[[str], None], Callable[[], int]]:
+                    buf: list[str] = []
+                    state = {"last_flush": time.monotonic(), "total": 0}
+
+                    def _flush() -> int:
+                        if buf:
+                            chunk = "".join(buf)
+                            buf.clear()
+                            state["last_flush"] = time.monotonic()
+                            self.events.publish(ev_type, {"delta": chunk})
+                        return state["total"]
+
+                    def _push(piece: str) -> None:
+                        if not piece:
+                            return
+                        buf.append(piece)
+                        state["total"] += len(piece)
+                        buffered_len = sum(len(x) for x in buf)
+                        if buffered_len >= 60 or (time.monotonic() - state["last_flush"]) >= 0.30:
+                            _flush()
+
+                    return _push, _flush
+
+                _push_content, _flush_content = _make_batcher("assistant_delta")
+                _push_think, _flush_think = _make_batcher("thinking_delta")
+
                 resp = chat_completion(
                     profile,
                     api_key=api_key,
                     messages=messages,
                     tools=stage_tools,
-                    max_tokens=8192,
-                    stream_callback=lambda piece: self.events.publish("assistant_delta", {"delta": piece}),
+                    max_tokens=16384,
+                    timeout_s=360.0,
+                    stream_callback=_push_content,
+                    reasoning_callback=_push_think,
                     transport=self.transport,
                 )
+                _think_chars = _flush_think()
+                _flush_content()
+                _llm_ms = int((time.monotonic() - _llm_t0) * 1000)
+                if _think_chars > 0 or resp.get("reasoning"):
+                    self.events.publish(
+                        "thinking_end",
+                        {
+                            "chars": max(_think_chars, len(str(resp.get("reasoning") or ""))),
+                            "duration_ms": _llm_ms,
+                            "model": profile["model"],
+                        },
+                    )
                 self.usage.record(
                     model=profile["model"],
                     role=role,

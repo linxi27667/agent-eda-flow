@@ -534,6 +534,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "github_handle": meta["github_handle"],
                         "engine_ready": True,
                         "mcp_tools_count": len(MCP_TOOLS),
+                        "active_profile_id": str((active_prof or {}).get("id") or ""),
                         "active_model": active_model,
                         "projects": proj_rows,
                     },
@@ -580,7 +581,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         cors_plugin=True,
                     )
                     return
-                events = sess.events.replay_since(after_id, limit=200)
+                events = sess.events.replay_since(after_id, limit=1000)
                 last_id = max([after_id, *[int(e.get("id") or 0) for e in events]])
                 refs: list[str] = []
                 for ev in reversed(events):
@@ -1117,20 +1118,46 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 layer_count = int(body.get("layer_count") or 4)
                 stackup = str(body.get("stackup") or "JLC04161H-7628").strip()
                 corner_radius_mil = float(body.get("corner_radius_mil") or 118.0)
-                route_engine = str(body.get("route_engine") or "builtin").strip()
+                route_engine_req = str(body.get("route_engine") or "auto").strip().lower()
                 start_last_id = int(sess.events.replay_since(0, limit=5000)[-1]["id"]) if sess.events.replay_since(0, limit=1) else 0
                 sess.state["active_board_path"] = str(target)
                 sess._save_state()
 
                 def _run_det_pcb() -> None:
+                    from .env_paths import detect_external_autorouters
+                    from .eprj3_parser import load_project_docs, parse_pcb_from_docs
+
                     sess._busy = True
                     sess.state["status"] = "RUNNING"
                     sess._cancel_flag.clear()
                     plan_path = str(target / "board_plan.json")
+                    resolved_engine = route_engine_req
+                    if resolved_engine == "auto":
+                        try:
+                            ext_ar = detect_external_autorouters()
+                            has_fr = bool(ext_ar.java_bin and ext_ar.freerouting_jar)
+                            comp_cnt = 0
+                            try:
+                                _docs_c = load_project_docs(target)
+                                _pcb_c = parse_pcb_from_docs(_docs_c)
+                                comp_cnt = len(_pcb_c.components)
+                            except Exception:
+                                comp_cnt = 0
+                            resolved_engine = "hybrid" if (has_fr and (comp_cnt >= 35 or layer_count >= 4)) else "builtin"
+                        except Exception:
+                            resolved_engine = "builtin"
+                    route_args: dict[str, Any] = {
+                        "project_path": str(target),
+                        "engine": resolved_engine,
+                        "with_fanout_and_pour": True,
+                    }
+                    if resolved_engine == "hybrid":
+                        route_args["timeout_s"] = 240
+                        route_args["max_passes"] = 20
                     steps: list[tuple[str, str, dict[str, Any]]] = [
                         ("plan", "eda_plan_init", {"project_path": str(target), "out_path": plan_path, "layers": layer_count, "stackup": stackup}),
                         ("pcb_place", "eda_pcb_place", {"project_path": str(target), "plan_path": plan_path, "auto_plan": True, "auto_resize_board": True, "corner_radius_mil": corner_radius_mil}),
-                        ("pcb_route", "eda_pcb_route", {"project_path": str(target), "engine": route_engine, "with_fanout_and_pour": True}),
+                        ("pcb_route", "eda_pcb_route", route_args),
                         ("pcb_route", "eda_ground_stitch", {"project_path": str(target)}),
                         ("pcb_route", "eda_pcb_silk_align", {"project_path": str(target)}),
                         ("verify", "eda_pcb_audit", {"project_path": str(target)}),
@@ -1166,11 +1193,22 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                                     else:
                                         summ = f"评分 {ls if ls is not None else '-'}"
                                 elif tname == "eda_pcb_route":
-                                    summ = f"布通率 {out_d.get('routing_completion_pct', '-')}% / 飞线 {out_d.get('remaining_ratlines', '-')}"
+                                    actual_eng = str(out_d.get("engine") or resolved_engine)
+                                    pct = out_d.get("routing_completion_pct")
+                                    unr = out_d.get("unrouted_net_count", out_d.get("remaining_ratlines", "-"))
+                                    summ = f"{actual_eng} · 布通率 {pct if pct is not None else '-'}% / 未通网 {unr}"
                                 elif tname == "eda_ground_stitch":
-                                    summ = f"地孔 +{out_d.get('vias_added', out_d.get('created_count', '-'))}"
+                                    st_stats = out_d.get("stats") if isinstance(out_d.get("stats"), dict) else {}
+                                    v_add = (
+                                        out_d.get("vias_added")
+                                        or out_d.get("created_count")
+                                        or st_stats.get("added_total")
+                                        or st_stats.get("total_added")
+                                        or "-"
+                                    )
+                                    summ = f"地孔 +{v_add}"
                                 elif tname == "eda_pcb_silk_align":
-                                    summ = f"丝印对齐 {out_d.get('updated_count', out_d.get('aligned', '-'))}"
+                                    summ = f"丝印对齐 {out_d.get('aligned_designators', out_d.get('updated_count', out_d.get('aligned', '-')))}"
                                 elif tname == "eda_pcb_audit":
                                     fnds = list(out_d.get("findings") or [])
                                     errs = len([f for f in fnds if str(f.get("severity", "")).lower() in {"error", "fail", "critical"}])
@@ -1205,17 +1243,22 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                                 else f"**{pl_ls if pl_ls is not None else 'UNMEASURED'}**"
                             )
                             rt = results_map.get("eda_pcb_route") or {}
+                            actual_eng = str(rt.get("engine") or resolved_engine)
                             gs = results_map.get("eda_ground_stitch") or {}
                             sk = results_map.get("eda_pcb_silk_align") or {}
                             pa = results_map.get("eda_pcb_audit") or {}
                             fnds = list(pa.get("findings") or [])
                             errs = len([f for f in fnds if str(f.get("severity", "")).lower() in {"error", "fail", "critical"}])
+                            rt_unr = rt.get("unrouted_net_count", rt.get("remaining_ratlines", "UNMEASURED"))
+                            gs_stats = gs.get("stats") if isinstance(gs.get("stats"), dict) else {}
+                            gs_add = gs.get("vias_added", gs.get("created_count", gs_stats.get("added_total", gs_stats.get("total_added", "UNMEASURED"))))
+                            sk_cnt = sk.get("aligned_designators", sk.get("updated_count", sk.get("aligned", "UNMEASURED")))
                             lines.extend([
                                 f"- **层数 / 叠层**：`{layer_count}L / {stackup}`",
                                 f"- **规则布局评分**：{pl_txt}",
-                                f"- **布线引擎（{route_engine}）**：布通率 **{rt.get('routing_completion_pct', 'UNMEASURED')}%**，剩余飞线 **{rt.get('remaining_ratlines', 'UNMEASURED')}**",
-                                f"- **缝合地孔**：新增 **{gs.get('vias_added', gs.get('created_count', 'UNMEASURED'))}** 个",
-                                f"- **丝印对齐**：调整 **{sk.get('updated_count', sk.get('aligned', 'UNMEASURED'))}** 处",
+                                f"- **布线引擎（{actual_eng}）**：布通率 **{rt.get('routing_completion_pct', 'UNMEASURED')}%**，未通网络 **{rt_unr}**",
+                                f"- **缝合地孔**：新增 **{gs_add}** 个",
+                                f"- **丝印对齐**：调整 **{sk_cnt}** 处",
                                 f"- **P1–P15 工业审计**：{'PASS' if pa.get('passed') else 'WARN'}（错误 **{errs}**，总计 **{len(fnds)}** 条）",
                             ])
                             sess.state["active_board_path"] = str(target)
@@ -1234,6 +1277,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "project_id": sess.project_id,
                         "project_name": sess.name,
                         "board_path": str(target),
+                        "route_engine_requested": route_engine_req,
                         "last_event_id": start_last_id,
                         "stage": sess.state.get("stage", "plan"),
                     },
@@ -1242,7 +1286,11 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/plugin/engine/audit_board":
-                from .eprj3_parser import extract_enet_from_project
+                from .eprj3_parser import (
+                    extract_enet_from_project,
+                    load_project_docs,
+                    parse_pcb_from_docs,
+                )
                 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
                 from .pcb_audit import audit_pcb_file
                 from .power_graph import evaluate_device_power_rules, parts_and_pins_from_enet
@@ -1301,12 +1349,17 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     pcb_audit_res = {"verdict": "UNMEASURED", "note": str(exc)[:180]}
 
                 try:
-                    pi = audit_pcb_power_integrity(target)
+                    pcb_docs = load_project_docs(target)
+                    pcb_obj = parse_pcb_from_docs(pcb_docs)
+                    pi = audit_pcb_power_integrity(pcb_obj)
+                    pi_rails = pi.get("rails") or pi.get("power_rails") or []
+                    pi_warns = pi.get("warnings") or pi.get("issues") or []
+                    pi_passed = bool(pi.get("passed", pi.get("ok", True)))
                     pi_res = {
-                        "verdict": "PASS" if pi.get("passed", True) else "FAIL",
-                        "rails_count": len(pi.get("rails") or pi.get("power_rails") or []),
-                        "warnings": (pi.get("warnings") or [])[:15],
-                        "summary": str(pi.get("summary") or "")[:240],
+                        "verdict": "PASS" if pi_passed else "FAIL",
+                        "rails_count": len(pi_rails) if isinstance(pi_rails, list) else 0,
+                        "warnings": list(pi_warns)[:15],
+                        "summary": str(pi.get("summary") or f"核查 {len(pi_rails)} 条电源轨")[:240],
                     }
                 except Exception as exc:
                     pi_res = {"verdict": "UNMEASURED", "note": str(exc)[:180]}
@@ -1371,6 +1424,44 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "power_graph": pg_res,
                         "pinmux": pinmux_res,
                         "refs": uniq_refs,
+                    },
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/profiles/select":
+                req_pid = str(body.get("profile_id") or "").strip()
+                req_role = str(body.get("role") or "both").strip().lower()
+                if req_role not in {"both", "architect", "worker"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_ROLE"},
+                        cors_plugin=True,
+                    )
+                    return
+                raw_cfg = backend.profile_store.load_config()
+                profs = raw_cfg.get("profiles") or []
+                match_p = next((p for p in profs if str(p.get("id") or "") == req_pid), None)
+                if match_p is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROFILE_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                if req_role in {"both", "architect"}:
+                    raw_cfg["architect_profile_id"] = req_pid
+                if req_role in {"both", "worker"}:
+                    raw_cfg["worker_profile_id"] = req_pid
+                saved_pub = backend.profile_store.save_config(raw_cfg)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "architect_profile_id": saved_pub.get("architect_profile_id"),
+                        "worker_profile_id": saved_pub.get("worker_profile_id"),
+                        "active_profile_id": req_pid,
+                        "active_model": str(match_p.get("model") or ""),
                     },
                     cors_plugin=True,
                 )

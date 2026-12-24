@@ -332,9 +332,10 @@ def _wire_ldo(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[lis
     if lower_vin_below_gnd:
         cx_u = points[ref][vin_pins[0]]["cx"]
         for px, py_ce in lower_vin_below_gnd:
-            ce_y = py_ce - 30.0
-            wires.append((vin, [(px, py_ce), (px - 10.0, py_ce), (px - 10.0, ce_y), (cx_u + 15.0, ce_y), (cx_u + 15.0, ce_y + 5.0)]))
-            flags.append((vin, (cx_u + 15.0, ce_y + 5.0), "up"))
+            ce_y = py_ce - 40.0
+            ce_flag_x = cx_u - 5.0
+            wires.append((vin, [(px, py_ce), (px - 10.0, py_ce), (px - 10.0, ce_y), (ce_flag_x, ce_y), (ce_flag_x, ce_y + 5.0)]))
+            flags.append((vin, (ce_flag_x, ce_y + 5.0), "up"))
     for c in t["in_caps"]:
         cx, cy = term(c, vin)
         wires.append((vin, [(cx, cy), (cx, vin_y)]))
@@ -2129,7 +2130,7 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
             if t["c_ff"]:
                 cf_fx, cf_fy = term(t["c_ff"][0], fb)
                 wires.append((fb, [(cf_fx, cf_fy), (cf_fx, tap_y), (rt_fx, tap_y)]))
-            fb_lane_y = gnd_bus_y - 25.0
+            fb_lane_y = gnd_bus_y - 45.0
             fb_drop_x = rt_fx + 20.0
             fb_turn_x = fbx + fb_side * 30.0
             wires.append((fb, [(rt_fx, tap_y), (fb_drop_x, tap_y), (fb_drop_x, fb_lane_y), (fb_turn_x, fb_lane_y), (fb_turn_x, fby), (fbx, fby)]))
@@ -2613,8 +2614,8 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
         esd = t["esd_ref"]
         esd_info = wire_usblc6_bridge(esd, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0)
         if dp_dm_interleaved:
-            # Feed & exit U6 along its top/bottom bridge heights -> zero crossings on both CN1 & U6 middle pockets!
-            bx_l = float(esd_info["bx_l"])
+            # Feed & exit U6 with ONE clean BI Off-Page Connector on the right side per net
+            # (wire_usblc6_bridge already bridges Pin 1<->Pin 6 and Pin 3<->Pin 4 into a single island).
             bx_r = float(esd_info["bx_r"])
             top_by = esd_info.get("top_bridge_y")
             bot_by = esd_info.get("bot_bridge_y")
@@ -2628,8 +2629,6 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
                 py_b = top_by if pinfo["y"] >= pinfo["cy"] else bot_by
                 if py_b is None:
                     py_b = pinfo["y"]
-                wires.append((enet, [(bx_l, py_b), (bx_l - 25.0, py_b)]))
-                ports.append((enet, (bx_l - 25.0, py_b), "IN", -1))
                 wires.append((enet, [(bx_r, py_b), (bx_r + 25.0, py_b)]))
                 ports.append((enet, (bx_r + 25.0, py_b), "BI", 1))
         else:
@@ -2693,13 +2692,13 @@ def _wire_usbc_entry(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tu
         wires.append((t["cc2_net"], [(r2_tx, r2_ty), (r2_tx, r2_tap_y)]))
     else:
         wires.append((t["cc2_net"], [(cc2_x, cc2_y), (cc2_drop_x, cc2_y), (cc2_drop_x, r2_tap_y), (r2_tx, r2_tap_y), (r2_tx, r2_ty)]))
-    cc_gnd_y = min(r1_by, r2_by) - 15.0
+    cc_gnd_y = min(r1_by, r2_by) - 10.0
     wires.append((gnd, [(r1_bx, r1_by), (r1_bx, cc_gnd_y)]))
     wires.append((gnd, [(r2_bx, r2_by), (r2_bx, cc_gnd_y)]))
     wires.append((gnd, [(r1_bx, cc_gnd_y), (r2_bx, cc_gnd_y)]))
     mid_ccx = round((r1_bx + r2_bx) / 20.0) * 10.0
-    wires.append((gnd, [(mid_ccx, cc_gnd_y), (mid_ccx, cc_gnd_y - 15.0)]))
-    flags.append((gnd, (mid_ccx, cc_gnd_y - 15.0), "down"))
+    wires.append((gnd, [(mid_ccx, cc_gnd_y), (mid_ccx, cc_gnd_y - 10.0)]))
+    flags.append((gnd, (mid_ccx, cc_gnd_y - 10.0), "down"))
     if t.get("esd_cc"):
         ecc = t["esd_cc"]
         bridge_info = wire_usblc6_bridge(ecc, points, wires, flags, gnd_drop=45.0, pwr_rise=50.0, gnd_bus_y=cc_gnd_y)

@@ -497,13 +497,13 @@ def inspect_pcb_spatial(
         if include_split_preview:
             sp = plan_split_power_planes(pcb)
             out["suggested_split_power_plan"] = {
-                "power_layer_id": sp["power_layer_id"],
-                "primary_net": sp["primary_net"],
-                "secondary_nets": sp["secondary_nets"],
-                "islands": sp["islands"],
-                "skipped_trace_rails": sp["skipped_trace_rails"],
-                "seam_crossing_count": sp["seam_crossing_count"],
-                "seam_crossings_sample": sp["seam_crossings"][:10],
+                "power_layer_id": sp.get("power_layer_id"),
+                "primary_net": sp.get("primary_net"),
+                "secondary_nets": sp.get("secondary_nets", []),
+                "islands": sp.get("islands", []),
+                "skipped_trace_rails": sp.get("skipped_trace_rails", []),
+                "seam_crossing_count": sp.get("seam_crossing_count", 0),
+                "seam_crossings_sample": (sp.get("seam_crossings") or [])[:10],
             }
         return out
 
@@ -657,10 +657,10 @@ def inspect_pcb_spatial(
             "unstitched_islands_total": isl["unstitched_islands_total"],
         },
         "power_plane_split_opportunity": {
-            "power_layer_id": sp["power_layer_id"],
-            "primary_net": sp["primary_net"],
-            "secondary_nets": sp["secondary_nets"],
-            "seam_crossing_count": sp["seam_crossing_count"],
+            "power_layer_id": sp.get("power_layer_id"),
+            "primary_net": sp.get("primary_net"),
+            "secondary_nets": sp.get("secondary_nets", []),
+            "seam_crossing_count": sp.get("seam_crossing_count", 0),
         },
     }
 

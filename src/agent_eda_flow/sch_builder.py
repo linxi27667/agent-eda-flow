@@ -1518,16 +1518,20 @@ def build_schematic_from_spec(
 
     build_json_tmp = board_dir.parent / f"_{board_dir.name}_design_build.json"
     build_json_tmp.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
+    stage_dir: Path | None = None
     try:
-        if any(board_dir.glob("*.eprj3")):
-            if strict_quality:
-                raise FileExistsError(f"Output directory acquired an existing project: {board_dir}")
-            for owned_dir in ("sch", "pcb", "panel", ".tmp"):
-                shutil.rmtree(board_dir / owned_dir, ignore_errors=True)
-            for idx_file in board_dir.glob("*.eprj3"):
-                idx_file.unlink(missing_ok=True)
-            (board_dir / ".easyeda-pro-client.json").unlink(missing_ok=True)
-        build_flags = ["--design", str(build_json_tmp), "--dir", str(board_dir), "--allow-intent", "--allow-lint", "--allow-drc"]
+        has_existing = any(board_dir.glob("*.eprj3"))
+        if has_existing and strict_quality:
+            raise FileExistsError(f"Output directory acquired an existing project: {board_dir}")
+        use_staging = not strict_quality
+        target_dir = board_dir
+        if use_staging:
+            stage_dir = board_dir.parent / f"_{board_dir.name}_stage_{os.getpid()}"
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            target_dir = stage_dir
+        build_flags = ["--design", str(build_json_tmp), "--dir", str(target_dir), "--allow-intent", "--allow-lint", "--allow-drc"]
         if schematic_only:
             build_flags.append("--schematic-only")
         if not strict_quality:
@@ -1535,8 +1539,26 @@ def build_schematic_from_spec(
         if use_client_lib:
             build_flags.append("--allow-sch-drc")
         build_res = run_eprj3_script("build", build_flags)
+        if build_res["ok"] and stage_dir is not None:
+            owned_dirs = ("sch", "pcb", "panel", ".tmp")
+            for owned_dir in owned_dirs:
+                shutil.rmtree(board_dir / owned_dir, ignore_errors=True)
+            for idx_file in board_dir.glob("*.eprj3"):
+                idx_file.unlink(missing_ok=True)
+            (board_dir / ".easyeda-pro-client.json").unlink(missing_ok=True)
+            for owned_dir in owned_dirs:
+                src_sub = stage_dir / owned_dir
+                if src_sub.exists():
+                    shutil.move(str(src_sub), str(board_dir / owned_dir))
+            for idx_file in stage_dir.glob("*.eprj3"):
+                shutil.move(str(idx_file), str(board_dir / idx_file.name))
+            client_meta = stage_dir / ".easyeda-pro-client.json"
+            if client_meta.exists():
+                shutil.move(str(client_meta), str(board_dir / client_meta.name))
     finally:
         build_json_tmp.unlink(missing_ok=True)
+        if stage_dir is not None and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     if not build_res["ok"]:
         out_tail = (build_res["stdout"] or "")[-1800:]

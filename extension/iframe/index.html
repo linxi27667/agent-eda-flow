@@ -676,6 +676,64 @@
       border-color: var(--aef-primary);
     }
 
+    .thinking-box {
+      border: 1px solid var(--aef-border);
+      border-radius: 9px;
+      background: var(--aef-surface-subtle);
+      padding: 5px 9px;
+      font-size: 11px;
+    }
+
+    .thinking-head {
+      cursor: pointer;
+      color: var(--aef-ink-2);
+      font-weight: 600;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      user-select: none;
+    }
+    .thinking-head::-webkit-details-marker { display: none; }
+
+    .think-head-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .think-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--aef-primary);
+      flex-shrink: 0;
+    }
+    .think-dot.done { background: var(--aef-pass); }
+
+    .think-meta {
+      font-family: var(--aef-font-mono);
+      font-size: 10px;
+      color: var(--aef-ink-4);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .thinking-body {
+      max-height: 150px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 11px;
+      line-height: 1.48;
+      color: var(--aef-ink-3);
+      border-top: 1px solid var(--aef-divider);
+      padding-top: 6px;
+      margin-top: 5px;
+    }
+
     .tool-trace {
       border: 1px solid var(--aef-border);
       border-radius: 9px;
@@ -1222,18 +1280,33 @@
     }
     .gate-title { font-weight: 700; color: var(--aef-gold); }
     .question-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-      border-radius: 999px;
-      background: var(--aef-primary-soft);
-      border: 1px solid var(--aef-primary-border);
-      color: var(--aef-primary);
-      font-family: var(--aef-font-mono);
-      font-size: 11px;
-      font-weight: 700;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
+
+    .proj-picker-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 6px;
     }
+    .proj-picker-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+    }
+    .proj-picker-main { min-width: 0; flex: 1; }
+    .proj-picker-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .proj-picker-meta { font-size: 11px; color: var(--aef-ink-3); }
 
     .cp-main { min-width: 0; flex: 1; }
     .cp-title { font-size: 12.5px; font-weight: 700; color: var(--aef-ink-1); }
@@ -1436,7 +1509,7 @@
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">从当前原理图一键跑 4 层规则 PCB</span>
-                <span class="intent-sub" style="display:block;">确定性零 LLM 依赖：规划 → 布局 → 布线 → 地孔 → 丝印 → 导回 PCB</span>
+                <span class="intent-sub" style="display:block;">零 LLM 依赖（自动 Freerouting / 45°）：规划 → 布局 → 布线 → 地孔 → 丝印 → 导回 PCB</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1751,6 +1824,12 @@
           <input type="checkbox" id="cfgUseStudioProfile" checked />
           <span>直接复用本机 Studio 已配置的模型（推荐）</span>
         </label>
+        <div id="studioProfileSelectWrap" class="field">
+          <label for="cfgStudioProfileSelect">当前引擎模型档位（切换即同步 Studio）</label>
+          <select id="cfgStudioProfileSelect" aria-label="选择 Studio 模型档位">
+            <option value="">配对后自动加载...</option>
+          </select>
+        </div>
         <div id="proxyOverrideFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
           <div class="field">
             <label for="cfgProxyBaseUrl">覆盖 API 地址（可选）</label>

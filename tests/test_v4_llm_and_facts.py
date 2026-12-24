@@ -353,3 +353,70 @@ def test_transient_http_502_retry_and_exhaustion(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(RuntimeError, match="HTTP 401"):
         llm_gateway._default_http_json("https://x.invalid/v1/chat/completions", {}, {"model": "m"}, 10.0)
     assert calls["n"] == 1
+
+
+def test_openai_sse_streams_reasoning_content_and_inline_think_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.request
+
+    from agent_eda_flow import llm_gateway
+
+    class _FakeSseResp:
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+            self.headers = {"Content-Type": "text/event-stream"}
+
+        def __iter__(self):
+            return iter(self._buf)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # Case 1: delta.reasoning_content streaming
+    sse_rc = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"check D1 "},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"delta":{"reasoning_content":"pin 5 +5V"},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"All clear."},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _FakeSseResp(sse_rc))
+    r_chunks: list[str] = []
+    c_chunks: list[str] = []
+    res1 = llm_gateway._http_post_openai_stream(
+        "https://x.invalid/v1/chat/completions",
+        {},
+        {"model": "deepseek-v4.1-flash-1214"},
+        timeout_s=10.0,
+        stream_callback=c_chunks.append,
+        reasoning_callback=r_chunks.append,
+    )
+    assert "".join(r_chunks) == "check D1 pin 5 +5V"
+    assert "".join(c_chunks) == "All clear."
+    assert res1["choices"][0]["message"]["content"] == "All clear."
+
+    # Case 2: inline <think>...</think> split out of delta.content
+    sse_inline = (
+        b'data: {"choices":[{"delta":{"content":"<think>step A "},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"step B</think>Final answer."},"finish_reason":null}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":6}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: _FakeSseResp(sse_inline))
+    r2: list[str] = []
+    c2: list[str] = []
+    res2 = llm_gateway._http_post_openai_stream(
+        "https://x.invalid/v1/chat/completions",
+        {},
+        {"model": "deepseek-r1"},
+        timeout_s=10.0,
+        stream_callback=c2.append,
+        reasoning_callback=r2.append,
+    )
+    assert "".join(r2) == "step A step B"
+    assert "<think>" not in "".join(c2) and "</think>" not in "".join(c2)
+    assert "".join(c2) == "Final answer."
+    assert res2["choices"][0]["message"]["content"] == "Final answer."

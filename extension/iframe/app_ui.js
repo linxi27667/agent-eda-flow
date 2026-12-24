@@ -46,6 +46,7 @@
   let engineExportable = false;
   let lastImportedBoardInfo = null;
   let proxyActiveModel = "";
+  let proxyActiveProfileId = "";
 
   function el(id) { return document.getElementById(id); }
   function safeGet(o, m, p, fb) { return Core.safeGet(o, m, p, fb); }
@@ -1383,22 +1384,38 @@
       } catch (_e) {}
     }
     try {
-      if (docKind === "sch") {
-        const pages = (EDA.dmt_Schematic && await Promise.resolve(EDA.dmt_Schematic.getAllSchematicPagesInfo()).catch(() => [])) || [];
-        if (pages.length) {
-          await EDA.dmt_EditorControl.openDocument(pages[0].uuid);
-          await refreshBoardCtxBar();
-          return { ok: true, doc: pages[0].name || "Schematic1", kind: "sch" };
+      let effKind = docKind || "auto";
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        let curKind = effKind;
+        if (curKind === "auto") {
+          const pcbsAuto = (EDA.dmt_Pcb && await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || [];
+          const pagesAuto = (EDA.dmt_Schematic && await Promise.resolve(EDA.dmt_Schematic.getAllSchematicPagesInfo()).catch(() => [])) || [];
+          if (pcbsAuto.length) curKind = "pcb";
+          else if (pagesAuto.length) curKind = "sch";
         }
-      } else {
-        const pcbs = (EDA.dmt_Pcb && await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || [];
-        if (pcbs.length) {
-          await EDA.dmt_EditorControl.openDocument(pcbs[0].uuid);
-          await refreshBoardCtxBar();
-          return { ok: true, doc: pcbs[0].name || "PCB1", kind: "pcb" };
+        if (curKind === "sch") {
+          const pages = (EDA.dmt_Schematic && await Promise.resolve(EDA.dmt_Schematic.getAllSchematicPagesInfo()).catch(() => [])) || [];
+          if (pages.length) {
+            await EDA.dmt_EditorControl.openDocument(pages[0].uuid);
+            await new Promise((r) => setTimeout(r, 400));
+            await refreshBoardCtxBar();
+            return { ok: true, doc: pages[0].name || "Schematic1", kind: "sch" };
+          }
+        } else if (curKind === "pcb") {
+          const pcbs = (EDA.dmt_Pcb && await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || [];
+          if (pcbs.length) {
+            await EDA.dmt_EditorControl.openDocument(pcbs[0].uuid);
+            await new Promise((r) => setTimeout(r, 400));
+            await refreshBoardCtxBar();
+            return { ok: true, doc: pcbs[0].name || "PCB1", kind: "pcb" };
+          }
+        }
+        if (attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, 800));
         }
       }
-      return { ok: false, error: "工程中暂未找到 " + (docKind === "sch" ? "原理图页" : "PCB 文档") };
+      return { ok: false, error: "工程中暂未找到 " + (effKind === "sch" ? "原理图页" : "PCB 文档") };
     } catch (err) {
       return { ok: false, error: (err && err.message) || String(err) };
     }
@@ -1410,13 +1427,20 @@
     }
     try {
       const bytes = base64ToBytes(base64);
-      const fname = fileName || ((friendlyName || "AgentEDA_Board") + ".epro2");
+      let baseFriendly = String(friendlyName || "").trim();
+      if ((!baseFriendly || /^(AgentEDA_Board|EasyEDA_Board|PCB1|P1)$/i.test(baseFriendly)) && EDA.dmt_Project && typeof EDA.dmt_Project.getCurrentProjectInfo === "function") {
+        const curInfo = await Promise.resolve(EDA.dmt_Project.getCurrentProjectInfo()).catch(() => null);
+        const curName = String((curInfo && (curInfo.friendlyName || curInfo.name)) || "").trim();
+        if (curName) baseFriendly = curName;
+      }
+      if (!baseFriendly) baseFriendly = "AgentEDA_Board";
+      const fname = fileName || (baseFriendly + ".epro2");
       const file = new File([bytes], fname, { type: "application/octet-stream" });
       const target = await findOrCreatePersonalFolder(team || "Personal", folder || "Agent测试");
       const stamp = new Date();
       const hh = String(stamp.getHours()).padStart(2, "0");
       const mm = String(stamp.getMinutes()).padStart(2, "0");
-      const saveName = (friendlyName || "AgentEDA_Board") + "_" + hh + mm;
+      const saveName = baseFriendly + "_" + hh + mm;
       const saveTo = {
         operation: "New Project",
         newProjectFriendlyName: saveName,
@@ -1469,13 +1493,9 @@
         return { ok: false, error: "importProjectByProjectFile 未返回新工程 UUID（请确认嘉立创处于全在线状态）" };
       }
       lastImportedBoardInfo = { uuid: imported.uuid, name: imported.friendlyName || saveName };
-      let resolvedDoc = openDoc || "auto";
-      if (resolvedDoc === "auto") {
-        const pcbsCheck = (EDA.dmt_Pcb && await Promise.resolve(EDA.dmt_Pcb.getAllPcbsInfo()).catch(() => [])) || [];
-        resolvedDoc = pcbsCheck.length ? "pcb" : "sch";
-      }
-      let opened = await openProjectDoc(imported.uuid, resolvedDoc);
-      if (!opened.ok && resolvedDoc === "pcb") {
+      const reqKind = openDoc || "auto";
+      let opened = await openProjectDoc(imported.uuid, reqKind);
+      if (!opened.ok && reqKind === "pcb") {
         opened = await openProjectDoc(imported.uuid, "sch");
       }
       return {
@@ -1587,6 +1607,11 @@
 
   function resetConversation() {
     chatHistory = [];
+    engineProjectId = "";
+    engineProjectName = "";
+    engineLastEventId = 0;
+    engineExportable = false;
+    updateEngineStageUi("requirements", "需求");
     Array.from(chatStream.querySelectorAll(".msg-row")).forEach((n) => n.remove());
     viewingHome = true;
     syncChatNavUi();
@@ -1617,6 +1642,19 @@
     head.className = "msg-asst-head";
     head.innerHTML = '<span class="msg-asst-name">AgentEDA 副驾</span><span class="num">' + nowTimeStr() + "</span>";
 
+    const thinkDetails = document.createElement("details");
+    thinkDetails.className = "thinking-box hidden";
+    thinkDetails.open = true;
+    const thinkSummary = document.createElement("summary");
+    thinkSummary.className = "thinking-head";
+    thinkSummary.innerHTML =
+      '<span class="think-head-left"><span class="think-dot"></span><span class="think-sum-txt">准备思考...</span></span>' +
+      '<span class="think-meta">展开/折叠</span>';
+    const thinkBody = document.createElement("div");
+    thinkBody.className = "thinking-body";
+    thinkDetails.appendChild(thinkSummary);
+    thinkDetails.appendChild(thinkBody);
+
     const traceDetails = document.createElement("details");
     traceDetails.className = "tool-trace hidden";
     traceDetails.open = true;
@@ -1635,6 +1673,7 @@
     actionsDiv.className = "msg-actions hidden";
 
     card.appendChild(head);
+    card.appendChild(thinkDetails);
     card.appendChild(traceDetails);
     card.appendChild(bodyDiv);
     card.appendChild(actionsDiv);
@@ -1642,6 +1681,32 @@
     chatStream.appendChild(row);
     syncChatNavUi();
     chatStream.scrollTop = chatStream.scrollHeight;
+
+    let thinkRound = 0;
+    let thinkActive = false;
+    let thinkChars = 0;
+    let thinkStartMs = 0;
+    let thinkTimer = null;
+    let thinkLabel = "";
+    let streamBuf = "";
+
+    function updateThinkHeader() {
+      const sumTxt = thinkSummary.querySelector(".think-sum-txt");
+      const meta = thinkSummary.querySelector(".think-meta");
+      const dot = thinkSummary.querySelector(".think-dot");
+      const elapsedS = thinkStartMs ? Math.max(0, (Date.now() - thinkStartMs) / 1000) : 0;
+      if (thinkActive) {
+        dot.classList.remove("done");
+        sumTxt.textContent = "正在思考" + (thinkLabel ? ("（" + thinkLabel + " · " + Math.floor(elapsedS) + "s）") : ("（" + Math.floor(elapsedS) + "s）")) + "...";
+        meta.textContent = thinkChars > 0 ? (thinkChars + " 字") : "等待首包";
+      } else {
+        dot.classList.add("done");
+        sumTxt.textContent = thinkChars > 0
+          ? ("已思考 " + Math.max(1, thinkRound) + " 轮 · " + thinkChars + " 字")
+          : ("已推理 " + Math.max(1, thinkRound) + " 轮");
+        meta.textContent = elapsedS > 0 ? (elapsedS.toFixed(1) + "s") : "展开/折叠";
+      }
+    }
 
     const stepNodes = [];
     function updateSummary() {
@@ -1656,6 +1721,62 @@
 
     return {
       card,
+      startThinking(modelName) {
+        thinkRound += 1;
+        thinkActive = true;
+        thinkLabel = formatShortModelLabel(modelName || "");
+        if (!thinkStartMs) thinkStartMs = Date.now();
+        thinkDetails.classList.remove("hidden");
+        thinkDetails.open = true;
+        if (thinkRound > 1 && thinkBody.textContent.length > 0) {
+          thinkBody.textContent += "\n\n── 第 " + thinkRound + " 轮思考 ──\n";
+        }
+        updateThinkHeader();
+        if (!thinkTimer) {
+          thinkTimer = setInterval(() => {
+            if (thinkActive) updateThinkHeader();
+          }, 1000);
+        }
+        chatStream.scrollTop = chatStream.scrollHeight;
+      },
+      appendThinking(delta) {
+        const piece = String(delta || "");
+        if (!piece) return;
+        if (thinkDetails.classList.contains("hidden")) {
+          thinkRound = Math.max(1, thinkRound);
+          thinkActive = true;
+          if (!thinkStartMs) thinkStartMs = Date.now();
+          thinkDetails.classList.remove("hidden");
+          thinkDetails.open = true;
+        }
+        thinkChars += piece.length;
+        thinkBody.textContent += piece;
+        thinkBody.scrollTop = thinkBody.scrollHeight;
+        updateThinkHeader();
+        chatStream.scrollTop = chatStream.scrollHeight;
+      },
+      finishThinking(collapse) {
+        thinkActive = false;
+        if (thinkTimer) {
+          clearInterval(thinkTimer);
+          thinkTimer = null;
+        }
+        if (thinkRound > 0 || thinkChars > 0) {
+          updateThinkHeader();
+          if (collapse) thinkDetails.open = false;
+        }
+      },
+      appendStreamMarkdown(delta) {
+        const piece = String(delta || "");
+        if (!piece) return;
+        streamBuf += piece;
+        bodyDiv.innerHTML = Core.renderSafeMarkdownLite(streamBuf);
+        bodyDiv.querySelectorAll(".ref-chip").forEach((chip) => {
+          chip.addEventListener("click", () => { if (chip.dataset.ref) locateDesignatorsOnCanvas([chip.dataset.ref]); });
+        });
+        chatStream.scrollTop = chatStream.scrollHeight;
+      },
+      resetStreamBuffer() { streamBuf = ""; },
       addStep(label) {
         traceDetails.classList.remove("hidden");
         const item = document.createElement("div");
@@ -1965,13 +2086,13 @@
     let finalMd = "";
     let hasError = false;
     let lastSnap = null;
-    const deadline = Date.now() + 10 * 60 * 1000;
+    const deadline = Date.now() + 20 * 60 * 1000;
 
     while (Date.now() < deadline) {
       if (stopRequested) {
         try { await engineRequest("/api/plugin/engine/cancel", "POST", { project_id: projectId }); } catch (_e) {}
       }
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => setTimeout(r, 450));
       let data;
       try {
         data = await engineRequest("/api/plugin/engine/poll?project_id=" + encodeURIComponent(projectId) + "&after_id=" + cursor, "GET", null);
@@ -1988,7 +2109,16 @@
         const d = ev.data || {};
         if (ev.type === "stage_changed") {
           updateEngineStageUi(d.stage, d.label);
+        } else if (ev.type === "thinking_start") {
+          ui.startThinking(d.model);
+        } else if (ev.type === "thinking_delta") {
+          ui.appendThinking(d.delta);
+        } else if (ev.type === "thinking_end") {
+          ui.finishThinking(false);
+        } else if (ev.type === "assistant_delta") {
+          ui.appendStreamMarkdown(d.delta);
         } else if (ev.type === "tool_start") {
+          ui.finishThinking(true);
           const lbl = Core.formatEngineToolLabel(d.name);
           const s = ui.addStep("执行 " + lbl + " (" + d.name + ")...");
           stepByCall.set(d.call_id, { step: s, label: lbl, name: d.name });
@@ -1999,6 +2129,7 @@
           if (rec) rec.step.done(ok, txt);
           else ui.addStep(txt).done(ok, txt);
         } else if (ev.type === "assistant_message" && d.content) {
+          ui.resetStreamBuffer();
           finalMd = String(d.content);
           hasError = false;
           ui.setMarkdown(finalMd);
@@ -2007,6 +2138,7 @@
           const badge = Core.formatUsageBadge(d);
           if (headTime && badge) headTime.textContent = nowTimeStr() + " · " + badge;
         } else if (ev.type === "error") {
+          ui.finishThinking(true);
           hasError = true;
           finalMd = "### 引擎执行报错\n" + String(d.message || d.code || "未知错误");
           if (/502|503|504|429/.test(finalMd)) {
@@ -2014,6 +2146,7 @@
           }
           ui.setMarkdown(finalMd, "err");
         } else if (ev.type === "brake_triggered") {
+          ui.finishThinking(true);
           finalMd = "### 引擎已自动刹车（" + esc(d.kind || "brake") + "）\n" + String(d.message || "") + (d.suggestion ? ("\n\n> " + d.suggestion) : "");
           ui.setMarkdown(finalMd, "warn");
         }
@@ -2047,9 +2180,13 @@
             runUserPrompt(answer, null);
           });
         }
-        if (!lastSnap.busy) break;
+        if (!lastSnap.busy) {
+          ui.finishThinking(true);
+          break;
+        }
       }
     }
+    ui.finishThinking(true);
     return { finalMd, hasError, snap: lastSnap, lastEventId: cursor };
   }
 
@@ -2075,7 +2212,7 @@
       layer_count: 4,
       stackup: "JLC04161H-7628",
       corner_radius_mil: 118,
-      route_engine: "builtin",
+      route_engine: "auto",
     });
     if (!startRes || !startRes.ok) {
       sStart.done(false, (startRes && startRes.error) || "启动失败");
@@ -2111,6 +2248,49 @@
     ui.setActions({ showRetry: polled.hasError, showBackHome: true, customButtons });
   }
 
+  async function bindAndImportStudioProject(chosen) {
+    if (isRunning || !chosen) return;
+    stopRequested = false;
+    setRunningState(true);
+    appendUserMessage("拉取 Studio 工程：" + (chosen.name || chosen.project_id));
+    const ui = createAssistantCard(() => bindAndImportStudioProject(chosen));
+    try {
+      engineProjectId = chosen.project_id;
+      engineProjectName = chosen.name;
+      engineExportable = Boolean(chosen.has_exportable_board);
+      updateEngineStageUi(chosen.stage, chosen.stage_label);
+      const s2 = ui.addStep("正在导出并导入 .epro2 至嘉立创 EDA：" + chosen.name + "...");
+      const imp = await pullAndImportEngineBoard("auto", s2);
+      if (imp && imp.ok) {
+        s2.done(true, "已打开 " + (imp.opened_doc || imp.friendly_name));
+        ui.collapseTrace();
+        ui.setMarkdown(
+          "### 已从 Studio 拉取并打开：**" + esc(imp.friendly_name) + "**\n" +
+          "- 已绑定工程 ID：`" + esc(engineProjectId) + "`\n" +
+          "- 打开文档：**" + esc(imp.opened_doc || "未自动打开") + "**\n\n" +
+          "下一步可直接点 **「当前板 15 门禁 + PI 深度体检」** 或 **「从当前原理图一键跑 4 层规则 PCB」**。"
+        );
+        ui.setActions({
+          showBackHome: true,
+          customButtons: [
+            { label: "切到原理图", onClick: () => openProjectDoc(imp.project_uuid, "sch") },
+            { label: "切到 PCB", primary: true, onClick: () => openProjectDoc(imp.project_uuid, "pcb") },
+          ],
+        });
+      } else {
+        s2.done(false, (imp && imp.error) || "导回失败");
+        ui.setMarkdown("### 拉取 .epro2 失败\n" + ((imp && imp.error) || "未知错误"), "err");
+        ui.setActions({ showRetry: true, showBackHome: true });
+      }
+    } catch (err) {
+      ui.setMarkdown(formatLlmNetError(err, copilotCfg.mode), "err");
+      ui.setActions({ showRetry: true, showBackHome: true });
+    } finally {
+      setRunningState(false);
+      await refreshBoardCtxBar();
+    }
+  }
+
   async function pullLatestStudioProjectToEasyEda() {
     if (isRunning) return;
     if (!isEngineConnected()) {
@@ -2132,12 +2312,45 @@
         ui.setActions({ showBackHome: true });
         return;
       }
-      const chosen = projs.slice().reverse().find((p) => p.has_exportable_board) || projs[projs.length - 1];
+      if (projs.length > 1) {
+        s1.done(true, "发现 " + projs.length + " 个工程，请选择要绑定的目标");
+        ui.collapseTrace();
+        ui.setMarkdown("### 请选择要从 Studio 拉取的工程\n点击右侧按钮即可绑定并在嘉立创 EDA 中打开。");
+        const listDiv = document.createElement("div");
+        listDiv.className = "proj-picker-list";
+        projs.slice().reverse().forEach((p) => {
+          const row = document.createElement("div");
+          row.className = "proj-picker-row";
+          const main = document.createElement("div");
+          main.className = "proj-picker-main";
+          const nm = document.createElement("div");
+          nm.className = "proj-picker-name";
+          nm.textContent = p.name || p.project_id;
+          const meta = document.createElement("div");
+          meta.className = "proj-picker-meta";
+          meta.textContent = (p.stage_label || p.stage || "-") + " · " + (p.has_exportable_board ? "可导出板卡" : "暂无板卡");
+          main.appendChild(nm);
+          main.appendChild(meta);
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "mini-btn" + (p.has_exportable_board ? " primary" : "");
+          btn.textContent = "绑定并导入";
+          btn.disabled = !p.has_exportable_board;
+          btn.addEventListener("click", () => bindAndImportStudioProject(p));
+          row.appendChild(main);
+          row.appendChild(btn);
+          listDiv.appendChild(row);
+        });
+        ui.card.appendChild(listDiv);
+        ui.setActions({ showBackHome: true });
+        return;
+      }
+      const chosen = projs[0];
       engineProjectId = chosen.project_id;
       engineProjectName = chosen.name;
       engineExportable = Boolean(chosen.has_exportable_board);
       updateEngineStageUi(chosen.stage, chosen.stage_label);
-      s1.done(true, "已绑定：" + chosen.name + "（共 " + projs.length + " 个工程）");
+      s1.done(true, "已绑定：" + chosen.name);
       const s2 = ui.addStep("正在导出并导入 .epro2 至嘉立创 EDA...");
       const imp = await pullAndImportEngineBoard("auto", s2);
       if (imp && imp.ok) {
@@ -2171,7 +2384,7 @@
   }
 
   async function runEnginePrompt(text, intentId, ui) {
-    const isFromScratch = intentId === "engine_build_demo" || (!intentId && Core.isFromScratchDesignPrompt(text));
+    const isFromScratch = Core.shouldStartNewEngineProject(text, intentId, engineProjectId);
     let uploaded = null;
     if (!isFromScratch) {
       const st = await detectActiveDocState();
@@ -2187,16 +2400,26 @@
     }
 
     const stNow = await detectActiveDocState();
+    let realProjName = "";
+    try {
+      if (EDA && EDA.dmt_Project && typeof EDA.dmt_Project.getCurrentProjectInfo === "function") {
+        const curP = await Promise.resolve(EDA.dmt_Project.getCurrentProjectInfo()).catch(() => null);
+        realProjName = String((curP && (curP.friendlyName || curP.name)) || "").trim();
+      }
+    } catch (_e) {}
+    const reqProjName = intentId === "engine_build_demo"
+      ? "AgentEDA_Carbon_Demo"
+      : (realProjName || undefined);
     const sStart = ui.addStep("提交任务至本机 AgentEDA 53 工具引擎...");
     const startRes = await engineRequest("/api/plugin/engine/chat", "POST", {
       project_id: isFromScratch ? undefined : (engineProjectId || undefined),
       new_project: isFromScratch,
-      project_name: intentId === "engine_build_demo" ? "AgentEDA_Carbon_Demo" : undefined,
+      project_name: reqProjName,
       message: text,
       mode: engineCopilotMode,
       board_path: (uploaded && uploaded.board_path) || undefined,
       canvas_snapshot: Core.buildStudioCanvasSnapshot({
-        doc: stNow.docName,
+        doc: realProjName || stNow.docName,
         componentCount: stNow.compCount,
       }),
     });
@@ -2207,39 +2430,68 @@
 
     const polled = await pollEngineTurn(engineProjectId, Number(startRes.last_event_id) || 0, ui);
     ui.collapseTrace();
-    const snap = polled.snap || {};
-    const customButtons = [];
+    const finalizeEngineTurn = async (curPolled) => {
+      const snap = curPolled.snap || {};
+      const stillBusy = Boolean(snap.busy);
+      const customButtons = [];
 
-    if (snap.has_exportable_board && !polled.hasError) {
-      const autoImp = el("chkAutoImport") && el("chkAutoImport").checked;
-      if (autoImp && !stopRequested && snap.status !== "WAITING_CONFIRMATION" && snap.status !== "WAITING_USER") {
-        const sImp = ui.addStep("准备导回 .epro2 至嘉立创 EDA...");
-        const imp = await pullAndImportEngineBoard("auto", sImp);
-        if (imp && imp.ok) {
-          sImp.done(true, "已导入 " + imp.friendly_name + (imp.opened_doc ? (" · 已打开 " + imp.opened_doc) : ""));
-          customButtons.push(
-            { label: "切到原理图", onClick: () => openProjectDoc(imp.project_uuid, "sch") },
-            { label: "切到 PCB", primary: true, onClick: () => openProjectDoc(imp.project_uuid, "pcb") }
-          );
-        } else {
-          sImp.done(false, (imp && imp.error) || "自动导回失败");
-          customButtons.push({
-            label: "重试导回 PCB",
-            primary: true,
-            onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("pcb"); btn.disabled = false; },
-          });
-        }
-      } else {
-        customButtons.push(
-          { label: "导回打开 PCB", primary: true, onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("pcb"); btn.disabled = false; } },
-          { label: "导回打开原理图", onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("sch"); btn.disabled = false; } }
-        );
+      if (stillBusy) {
+        const busyMsg = "### 引擎后台仍在执行中\n已超过单次轮询窗口，后台任务未被中断，暂不自动导回半成品 `.epro2`。点击下方按钮可继续跟踪并在完成后自动导回。";
+        ui.setMarkdown(curPolled.finalMd ? (curPolled.finalMd + "\n\n---\n" + busyMsg) : busyMsg, "warn");
+        customButtons.push({
+          label: "继续跟踪后台任务",
+          primary: true,
+          onClick: async (btn) => {
+            if (isRunning) return;
+            btn.disabled = true;
+            stopRequested = false;
+            setRunningState(true);
+            try {
+              const nextPolled = await pollEngineTurn(engineProjectId, curPolled.lastEventId, ui);
+              ui.collapseTrace();
+              await finalizeEngineTurn(nextPolled);
+            } finally {
+              setRunningState(false);
+              await refreshBoardCtxBar();
+            }
+          },
+        });
+        ui.setActions({ showBackHome: true, customButtons });
+        return;
       }
-    }
 
-    if (polled.finalMd) ui.setMarkdown(polled.finalMd, polled.hasError ? "err" : null);
-    else ui.setMarkdown("引擎本轮已结束（状态：**" + (snap.status || "IDLE") + "**）。");
-    ui.setActions({ showRetry: polled.hasError, showSettings: polled.hasError, showBackHome: true, customButtons });
+      if (snap.has_exportable_board && !curPolled.hasError) {
+        const autoImp = el("chkAutoImport") && el("chkAutoImport").checked;
+        if (autoImp && !stopRequested && snap.status !== "WAITING_CONFIRMATION" && snap.status !== "WAITING_USER") {
+          const sImp = ui.addStep("准备导回 .epro2 至嘉立创 EDA...");
+          const imp = await pullAndImportEngineBoard("auto", sImp);
+          if (imp && imp.ok) {
+            sImp.done(true, "已导入 " + imp.friendly_name + (imp.opened_doc ? (" · 已打开 " + imp.opened_doc) : ""));
+            customButtons.push(
+              { label: "切到原理图", onClick: () => openProjectDoc(imp.project_uuid, "sch") },
+              { label: "切到 PCB", primary: true, onClick: () => openProjectDoc(imp.project_uuid, "pcb") }
+            );
+          } else {
+            sImp.done(false, (imp && imp.error) || "自动导回失败");
+            customButtons.push({
+              label: "重试导回 PCB",
+              primary: true,
+              onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("pcb"); btn.disabled = false; },
+            });
+          }
+        } else {
+          customButtons.push(
+            { label: "导回打开 PCB", primary: true, onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("pcb"); btn.disabled = false; } },
+            { label: "导回打开原理图", onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("sch"); btn.disabled = false; } }
+          );
+        }
+      }
+
+      if (curPolled.finalMd) ui.setMarkdown(curPolled.finalMd, curPolled.hasError ? "err" : null);
+      else ui.setMarkdown("引擎本轮已结束（状态：**" + (snap.status || "IDLE") + "**）。");
+      ui.setActions({ showRetry: curPolled.hasError, showSettings: curPolled.hasError, showBackHome: true, customButtons });
+    };
+    await finalizeEngineTurn(polled);
   }
 
   async function runUserPrompt(userText, fallbackIntentId) {
@@ -2512,6 +2764,34 @@
     el("btnSwitchToProxy").style.display = "none";
   }
 
+  async function loadStudioProfilesIntoSelect(studioUrl, studioToken) {
+    const sel = el("cfgStudioProfileSelect");
+    if (!sel) return;
+    const chk = Core.validateLoopbackStudioUrl(studioUrl || copilotCfg.studioUrl);
+    const tok = String(studioToken || copilotCfg.studioToken || "").trim();
+    if (!chk.ok || !tok) {
+      sel.innerHTML = '<option value="">填写地址与令牌后自动加载...</option>';
+      return;
+    }
+    try {
+      const res = await httpJsonRequest(chk.url + "/api/plugin/profiles", "GET", null, { "X-AEF-Token": tok });
+      const profs = (res.ok && res.json && Array.isArray(res.json.profiles)) ? res.json.profiles : [];
+      if (!profs.length) {
+        sel.innerHTML = '<option value="">Studio 暂无可用模型档位</option>';
+        return;
+      }
+      const activeId = String((res.json && res.json.architect_profile_id) || proxyActiveProfileId || profs[0].id || "");
+      proxyActiveProfileId = activeId;
+      sel.innerHTML = profs.map((p) => {
+        const pid = String(p.id || "");
+        const lbl = Core.formatProfileOptionLabel(p);
+        return '<option value="' + esc(pid) + '"' + (pid === activeId ? " selected" : "") + ">" + esc(lbl) + "</option>";
+      }).join("");
+    } catch (_e) {
+      sel.innerHTML = '<option value="">无法读取 Studio 档位列表</option>';
+    }
+  }
+
   function openSettingsModal() {
     syncSettingsModeUi(copilotCfg.mode);
     cfgPreset.value = copilotCfg.preset || "deepseek";
@@ -2522,12 +2802,18 @@
     el("cfgStudioToken").value = copilotCfg.studioToken || "";
     el("cfgUseStudioProfile").checked = copilotCfg.useStudioProfile !== false;
     el("proxyOverrideFields").classList.toggle("hidden", el("cfgUseStudioProfile").checked);
+    if (el("studioProfileSelectWrap")) {
+      el("studioProfileSelectWrap").classList.toggle("hidden", !el("cfgUseStudioProfile").checked);
+    }
     el("cfgProxyBaseUrl").value = copilotCfg.proxyBaseUrl || "";
     el("cfgProxyApiKey").value = copilotCfg.proxyApiKey || "";
     el("cfgProxyModel").value = copilotCfg.proxyModel || "";
     el("settingsTestResult").classList.add("hidden");
     el("btnSwitchToProxy").style.display = "none";
     modal.classList.add("open");
+    if (editingMode === "proxy") {
+      loadStudioProfilesIntoSelect(el("cfgStudioUrl").value.trim(), el("cfgStudioToken").value.trim());
+    }
   }
   function closeSettingsModal() { modal.classList.remove("open"); }
   function readModalConfigDraft() {
@@ -2545,7 +2831,11 @@
     const p = (Core.LLM_PRESETS || []).find((x) => x.id === cfgPreset.value);
     if (p && p.id !== "custom") { el("cfgBaseUrl").value = p.baseUrl; el("cfgModel").value = p.model; }
   });
-  el("cfgUseStudioProfile").addEventListener("change", () => { el("proxyOverrideFields").classList.toggle("hidden", el("cfgUseStudioProfile").checked); });
+  el("cfgUseStudioProfile").addEventListener("change", () => {
+    const useProf = el("cfgUseStudioProfile").checked;
+    el("proxyOverrideFields").classList.toggle("hidden", useProf);
+    if (el("studioProfileSelectWrap")) el("studioProfileSelectWrap").classList.toggle("hidden", !useProf);
+  });
   el("btnModelSettings").addEventListener("click", openSettingsModal);
   el("btnCloseSettings").addEventListener("click", closeSettingsModal);
   if (el("btnCopyEngineCmd")) {
@@ -2568,6 +2858,8 @@
         const ping = await httpJsonRequest(chk.url + "/api/plugin/ping", "GET", null, { "X-AEF-Token": copilotCfg.studioToken });
         if (!ping.ok) throw new Error("本机 Studio 校验失败 (" + ping.status + ")");
         if (ping.json && ping.json.active_model) proxyActiveModel = String(ping.json.active_model);
+        if (ping.json && ping.json.active_profile_id) proxyActiveProfileId = String(ping.json.active_profile_id);
+        await loadStudioProfilesIntoSelect(chk.url, copilotCfg.studioToken);
         box.className = "notice ok";
         box.textContent = "本机代理测试通过（Studio v" + ((ping.json && ping.json.studio_version) || "4.0") + (proxyActiveModel ? (" · " + proxyActiveModel) : "") + "）。";
       } else {
@@ -2586,7 +2878,27 @@
   });
 
   el("btnSaveSettings").addEventListener("click", async () => {
-    await saveConfig(readModalConfigDraft());
+    const draft = readModalConfigDraft();
+    const sel = el("cfgStudioProfileSelect");
+    const chosenPid = sel && sel.value ? String(sel.value).trim() : "";
+    if (draft.mode === "proxy" && draft.useStudioProfile && chosenPid) {
+      const chk = Core.validateLoopbackStudioUrl(draft.studioUrl);
+      if (chk.ok && draft.studioToken) {
+        try {
+          const sw = await httpJsonRequest(
+            chk.url + "/api/plugin/profiles/select",
+            "POST",
+            { profile_id: chosenPid, role: "both" },
+            { "X-AEF-Token": draft.studioToken }
+          );
+          if (sw.ok && sw.json && sw.json.ok) {
+            proxyActiveProfileId = String(sw.json.active_profile_id || chosenPid);
+            proxyActiveModel = String(sw.json.active_model || proxyActiveModel);
+          }
+        } catch (_e) {}
+      }
+    }
+    await saveConfig(draft);
     closeSettingsModal();
     toast("模型连接设置已保存");
   });

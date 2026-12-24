@@ -167,6 +167,16 @@ def _collect_two_pin_smd_pad_ids(pcb: ParsedPcb) -> set[int]:
     return ids
 
 
+def _collect_non_epad_small_smd_pad_ids(pcb: ParsedPcb) -> set[int]:
+    """Return object ids of ALL non-EPAD small SMD pads (IC pins, USB-C, switches, Flash) prohibiting open via-in-pad."""
+    ids: set[int] = set()
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.hole_d <= 0 and p.layer_id in {1, 2} and min(p.width, p.height) < 70.0:
+                ids.add(id(p))
+    return ids
+
+
 def _octilinear_bridge(p_exact: tuple[float, float], p_grid: tuple[float, float]) -> list[tuple[float, float]]:
     px, py = round(p_exact[0], 3), round(p_exact[1], 3)
     gx, gy = round(p_grid[0], 3), round(p_grid[1], 3)
@@ -405,6 +415,7 @@ def _rescue_unrouted_fine_grid_once(
     fg = 4.0 if is_ultra_fine_rescue else 7.5
     pad_gaps = _compute_component_pad_gaps(pcb)
     two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
+    small_smd_ids = _collect_non_epad_small_smd_pad_ids(pcb)
 
     def _to_fg(wx: float, wy: float) -> tuple[int, int]:
         return (int(round((wx - rx_lo) / fg)), int(round((wy - ry_lo) / fg)))
@@ -495,13 +506,14 @@ def _rescue_unrouted_fine_grid_once(
         vx0, vy0 = _to_fg(px1 - r_via, py1 - r_via)
         vx1, vy1 = _to_fg(px2 + r_via, py2 + r_via)
         is_2p_smd = id(p) in two_pin_smd_ids
+        is_small_smd = id(p) in small_smd_ids
         for ix in range(max(0, vx0), min(max_ix, vx1) + 1):
             for iy in range(max(0, vy0), min(max_iy, vy1) + 1):
                 wx, wy = _from_fg(ix, iy)
                 dist_edge = _point_to_rect_dist(wx, wy, px1, py1, px2, py2)
                 if dist_edge <= r_via:
-                    if is_2p_smd:
-                        # Prevent same-net via-in-pad solder wicking / tombstoning on 2-pin SMD passives
+                    if is_2p_smd or (is_small_smd and dist_edge < via_r + 4.0):
+                        # Prevent open via-in-pad on 2-pin passives AND non-EPAD IC/USB/SW/Flash SMD pads
                         hard_via_blk.add((ix, iy))
                     else:
                         via_occ.setdefault((ix, iy), set()).add(owner)
@@ -1416,6 +1428,7 @@ def route_pcb_builtin(
 
     pad_gaps = _compute_component_pad_gaps(pcb)
     two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
+    small_smd_ids = _collect_non_epad_small_smd_pad_ids(pcb)
     has_fine_pitch = any(g < 16.0 for g in pad_gaps.values())
     pad_owner: dict[tuple[int, int, int], set[str]] = {}
     via_blocked: set[tuple[int, int]] = set()
@@ -1450,8 +1463,9 @@ def route_pcb_builtin(
                     via_blocked.add((ix, iy))
                     for li in p_layers:
                         pad_owner.setdefault((li, ix, iy), set()).add(owner_key)
-            if fabrication is not None or id(p) in two_pin_smd_ids:
-                v_clr = (clearance + via_diameter / 2.0 + 0.5) if fabrication is not None else (via_diameter / 2.0 + 5.8)
+            if fabrication is not None or id(p) in two_pin_smd_ids or id(p) in small_smd_ids:
+                dam_extra = 5.8 if id(p) in two_pin_smd_ids else 4.2
+                v_clr = (clearance + via_diameter / 2.0 + 0.5) if fabrication is not None else (via_diameter / 2.0 + dam_extra)
                 vix0, viy0 = to_grid(px1 - v_clr, py1 - v_clr)
                 vix1, viy1 = to_grid(px2 + v_clr, py2 + v_clr)
                 for vix in range(vix0, vix1 + 1):
@@ -2767,6 +2781,7 @@ def synthesize_post_route_fanout_and_pours(
     plane_pads_connected = 0
     pad_gaps = _compute_component_pad_gaps(pcb)
     two_pin_smd_ids = _collect_two_pin_smd_pad_ids(pcb)
+    small_smd_ids = _collect_non_epad_small_smd_pad_ids(pcb)
 
     if only_pad_ids is None:
         for des, comp in sorted(pcb.components.items()):
@@ -2996,8 +3011,15 @@ def synthesize_post_route_fanout_and_pours(
                         connected = True
 
                 if not connected:
-                    dam_fallback = (4.8 if is_6layer else 6.4) if id(p) in two_pin_smd_ids else -999.0
-                    span_r = 144 if id(p) in two_pin_smd_ids else 108
+                    if id(p) in two_pin_smd_ids:
+                        dam_fallback = 4.8 if is_6layer else 6.4
+                        span_r = 144
+                    elif id(p) in small_smd_ids:
+                        dam_fallback = 4.0
+                        span_r = 144
+                    else:
+                        dam_fallback = -999.0
+                        span_r = 108
                     pocket_w = max(min_track_floor, 4.5 if is_6layer else (5.5 if is_fine_pad else 6.0))
                     pocket_pts = sorted(
                         [(ox_p, oy_p) for ox_p in range(-span_r + 6, span_r, 6) for oy_p in range(-span_r + 6, span_r, 6)],
@@ -4420,7 +4442,7 @@ def run_pcb_route_file(
                             sp_ses,
                             freerouting_jar=freerouting_jar,
                             max_passes=eco_passes,
-                            timeout_s=300,
+                            timeout_s=(min(fr_timeout, 180) if timeout_s is not None else 300),
                         )
                         if not sp_res["ok"]:
                             break
@@ -4683,7 +4705,7 @@ def run_pcb_route_file(
                         eco_ses,
                         freerouting_jar=freerouting_jar,
                         max_passes=eco_passes,
-                        timeout_s=420,
+                        timeout_s=(min(fr_timeout, 180) if timeout_s is not None else 420),
                         optimizer_passes=(6 if want_gloss else 0),
                     )
                     if not eco_res["ok"]:

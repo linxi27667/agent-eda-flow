@@ -577,6 +577,7 @@ def _http_post_openai_stream(
     *,
     timeout_s: float,
     stream_callback: StreamCallback | None = None,
+    reasoning_callback: StreamCallback | None = None,
 ) -> dict[str, Any]:
     stream_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
     data = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
@@ -587,7 +588,7 @@ def _http_post_openai_stream(
         method="POST",
     )
     read_timeout = min(65.0, float(timeout_s))
-    total_deadline = max(float(timeout_s), 180.0)
+    total_deadline = max(float(timeout_s), 360.0)
     t0 = time.monotonic()
     for attempt in range(len(_RETRY_BACKOFF_S) + 1):
         streamed_any = False
@@ -595,12 +596,75 @@ def _http_post_openai_stream(
             with urllib.request.urlopen(req, timeout=read_timeout) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "application/json" in ctype:
-                    return json.loads(resp.read().decode("utf-8", errors="replace"))
+                    raw_obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if reasoning_callback:
+                        try:
+                            m0 = ((raw_obj.get("choices") or [{}])[0]).get("message") or {}
+                            r0 = m0.get("reasoning_content") or m0.get("reasoning") or ""
+                            if r0:
+                                reasoning_callback(str(r0))
+                        except Exception:
+                            pass
+                    return raw_obj
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 finish_reason: str | None = None
                 tc_by_idx: dict[int, dict[str, Any]] = {}
                 usage_raw: dict[str, Any] = {}
+                in_think_tag = False
+                tag_buf = ""
+
+                def _emit_content_piece(piece: str, _buf: list[str] = content_parts) -> None:
+                    _buf.append(piece)
+                    if stream_callback:
+                        stream_callback(piece)
+
+                def _emit_reasoning_piece(piece: str, _buf: list[str] = reasoning_parts) -> None:
+                    _buf.append(piece)
+                    if reasoning_callback:
+                        reasoning_callback(piece)
+
+                def _feed_content_with_think_split(text_chunk: str, *, flush: bool = False) -> None:
+                    nonlocal in_think_tag, tag_buf
+                    tag_buf += text_chunk
+                    open_tag = "<think>"
+                    close_tag = "</think>"
+                    while tag_buf:
+                        if not in_think_tag:
+                            idx = tag_buf.find(open_tag)
+                            if idx >= 0:
+                                if idx > 0:
+                                    _emit_content_piece(tag_buf[:idx])
+                                tag_buf = tag_buf[idx + len(open_tag):]
+                                in_think_tag = True
+                                continue
+                            if not flush and "<" in tag_buf:
+                                hold = tag_buf.rfind("<")
+                                if hold >= 0 and open_tag.startswith(tag_buf[hold:]):
+                                    if hold > 0:
+                                        _emit_content_piece(tag_buf[:hold])
+                                    tag_buf = tag_buf[hold:]
+                                    return
+                            _emit_content_piece(tag_buf)
+                            tag_buf = ""
+                        else:
+                            idx = tag_buf.find(close_tag)
+                            if idx >= 0:
+                                if idx > 0:
+                                    _emit_reasoning_piece(tag_buf[:idx])
+                                tag_buf = tag_buf[idx + len(close_tag):]
+                                in_think_tag = False
+                                continue
+                            if not flush and "<" in tag_buf:
+                                hold = tag_buf.rfind("<")
+                                if hold >= 0 and close_tag.startswith(tag_buf[hold:]):
+                                    if hold > 0:
+                                        _emit_reasoning_piece(tag_buf[:hold])
+                                    tag_buf = tag_buf[hold:]
+                                    return
+                            _emit_reasoning_piece(tag_buf)
+                            tag_buf = ""
+
                 for raw_line in resp:
                     if time.monotonic() - t0 > total_deadline:
                         raise TimeoutError(f"LLM stream exceeded total deadline ({total_deadline:.0f}s)")
@@ -623,15 +687,13 @@ def _http_post_openai_stream(
                     if c0.get("finish_reason") is not None:
                         finish_reason = c0.get("finish_reason")
                     delta = c0.get("delta") or {}
+                    r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                    if r_chunk:
+                        streamed_any = True
+                        _emit_reasoning_piece(str(r_chunk))
                     if delta.get("content"):
                         streamed_any = True
-                        piece = str(delta["content"])
-                        content_parts.append(piece)
-                        if stream_callback:
-                            stream_callback(piece)
-                    if delta.get("reasoning_content"):
-                        streamed_any = True
-                        reasoning_parts.append(str(delta["reasoning_content"]))
+                        _feed_content_with_think_split(str(delta["content"]))
                     for tc in delta.get("tool_calls") or []:
                         streamed_any = True
                         idx = int(tc.get("index", 0))
@@ -646,6 +708,8 @@ def _http_post_openai_stream(
                             slot["function"]["name"] += str(fn["name"])
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += str(fn["arguments"])
+                if tag_buf:
+                    _feed_content_with_think_split("", flush=True)
                 msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
                 if reasoning_parts:
                     msg["reasoning_content"] = "".join(reasoning_parts)
@@ -659,7 +723,13 @@ def _http_post_openai_stream(
             body = exc.read().decode("utf-8", errors="replace")
             # Some OpenAI-compatible relays reject stream_options; fall back to non-streaming JSON.
             if exc.code == 400 and "stream_options" in body:
-                return _default_http_json(url, headers, {**payload, "stream": False}, timeout_s)
+                raw_fb = _default_http_json(url, headers, {**payload, "stream": False}, timeout_s)
+                if reasoning_callback:
+                    m0 = ((raw_fb.get("choices") or [{}])[0]).get("message") or {}
+                    r0 = m0.get("reasoning_content") or m0.get("reasoning") or ""
+                    if r0:
+                        reasoning_callback(str(r0))
+                return raw_fb
             if (
                 exc.code in _TRANSIENT_HTTP_CODES
                 and not streamed_any
@@ -724,6 +794,7 @@ def chat_completion(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     stream_callback: StreamCallback | None = None,
+    reasoning_callback: StreamCallback | None = None,
     timeout_s: float = 180.0,
     max_tokens: int = 8192,
     transport: TransportFn | None = None,
@@ -764,14 +835,22 @@ def chat_completion(
             payload["tool_choice"] = "auto"
         if transport is not None:
             raw = transport(url, headers, payload, timeout_s)
-        elif stream_callback is not None:
+        elif stream_callback is not None or reasoning_callback is not None:
             raw = _http_post_openai_stream(
-                url, headers, payload, timeout_s=timeout_s, stream_callback=stream_callback
+                url,
+                headers,
+                payload,
+                timeout_s=timeout_s,
+                stream_callback=stream_callback,
+                reasoning_callback=reasoning_callback,
             )
         else:
             raw = _default_http_json(url, headers, payload, timeout_s)
         c0 = (raw.get("choices") or [{}])[0]
         msg = c0.get("message") or {}
+        r_text = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        if transport is not None and r_text and reasoning_callback is not None:
+            reasoning_callback(r_text)
         tcs = [
             {
                 "id": str(tc.get("id") or f"call_{idx}"),
@@ -782,7 +861,7 @@ def chat_completion(
         ]
         return {
             "content": str(msg.get("content") or ""),
-            "reasoning": str(msg.get("reasoning_content") or ""),
+            "reasoning": r_text,
             "tool_calls": tcs,
             "finish_reason": str(c0.get("finish_reason") or "stop"),
             "usage": _extract_usage_4d("openai", raw.get("usage")),
@@ -843,10 +922,13 @@ def chat_completion(
         fn = transport or _default_http_json
         raw = fn(url, headers, payload, timeout_s)
         texts: list[str] = []
+        think_texts: list[str] = []
         tcs = []
         for idx, blk in enumerate(raw.get("content") or []):
             if blk.get("type") == "text":
                 texts.append(str(blk.get("text") or ""))
+            elif blk.get("type") == "thinking":
+                think_texts.append(str(blk.get("thinking") or ""))
             elif blk.get("type") == "tool_use":
                 tcs.append(
                     {
@@ -856,11 +938,14 @@ def chat_completion(
                     }
                 )
         content_txt = "".join(texts)
+        think_txt = "".join(think_texts)
+        if think_txt and reasoning_callback:
+            reasoning_callback(think_txt)
         if content_txt and stream_callback:
             stream_callback(content_txt)
         return {
             "content": content_txt,
-            "reasoning": "",
+            "reasoning": think_txt,
             "tool_calls": tcs,
             "finish_reason": str(raw.get("stop_reason") or "stop"),
             "usage": _extract_usage_4d("anthropic", raw.get("usage")),

@@ -176,14 +176,22 @@ def test_v4_extension_forbids_native_autoroute_and_blind_sch_draw() -> None:
 
 
 def test_v4_plugin_helpers_and_pipeline_card() -> None:
+    # Ensure zero JS syntax errors across all iframe source files
+    for js_name in ("app_core.js", "app_ui.js", "catalog_data.js"):
+        subprocess.run(["node", "--check", str(EXT_DIR / "iframe" / js_name)], check=True)
+
     script = (
         "const assert = require('node:assert/strict');"
         f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
         "assert.equal(core.isFromScratchDesignPrompt('帮我画一个ESP32-P4+C6核心板'), true);"
         "assert.equal(core.isFromScratchDesignPrompt('从零设计一块4层电源板'), true);"
         "assert.equal(core.isFromScratchDesignPrompt('检查一下当前板DRC并重布'), false);"
+        "assert.equal(core.shouldStartNewEngineProject('新建一个4层核心板', null, 'proj_1'), true);"
+        "assert.equal(core.shouldStartNewEngineProject('继续当前工程（勿新建工程）', null, 'proj_1'), false);"
+        "assert.equal(core.shouldStartNewEngineProject('不要从零开始，继续改 D1', null, 'proj_1'), false);"
         "assert.equal(core.formatUsageBadge({total_tokens: 12500, cost_cny: 0.058}), '12,500 tok · ¥0.058');"
         "assert.equal(core.formatUsageBadge({input_tokens: 100, output_tokens: 50}), '150 tok');"
+        "assert.equal(core.formatProfileOptionLabel({id: 'p1', name: '华龙国模特惠', model: 'deepseek-v4-pro'}), '华龙国模特惠 (deepseek-v4-pro)');"
         "console.log('PLUGIN_HELPERS_OK');"
     )
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
@@ -191,3 +199,11 @@ def test_v4_plugin_helpers_and_pipeline_card() -> None:
     html = (EXT_DIR / "iframe" / "index.html").read_text(encoding="utf-8")
     assert 'data-intent="engine_pcb_pipeline"' in html
     assert 'id="btnPullStudioProj"' in html
+    assert 'id="cfgStudioProfileSelect"' in html
+    assert "thinking-box" in html
+    ui_js = (EXT_DIR / "iframe" / "app_ui.js").read_text(encoding="utf-8")
+    assert 'route_engine: "auto"' in ui_js
+    assert "/api/plugin/profiles/select" in ui_js
+    assert "maxAttempts = 5" in ui_js
+    assert "const stillBusy = Boolean(snap.busy);" in ui_js
+    assert "继续跟踪后台任务" in ui_js

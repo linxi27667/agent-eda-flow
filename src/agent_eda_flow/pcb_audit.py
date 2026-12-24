@@ -773,7 +773,7 @@ def audit_pcb_geometry(
         r"(?:CLK|HSE|RMII|RGMII|GMAC|ETH_TX|ETH_RX|MDI|SPI|USB_D|USB3|TYPEC\d?_(?:TX|RX)|4G_D|MDIO|MDC|PCIE|HDMI|MIPI|CSI|DSI|EDP|DP\d?_TX|LPDDR|DDR)",
         re.IGNORECASE,
     )
-    hs_pwr_skip_re = re.compile(r"^(?:GND|PGND|AGND|DGND|VCC|VDD|VCCA|VDDA|VBUS|3V3_|1V8_|1V05_)", re.IGNORECASE)
+    hs_pwr_skip_re = re.compile(r"^(?:GND|PGND|AGND|DGND|VCC|VDD|VCCA|VDDA|VBUS|\+?3V3|\+?1V8|\+?1V2|3V3_|1V8_|1V05_)", re.IGNORECASE)
     if is_four_plus_layer and gnd_vias:
         # Spatial index on GND vias for O(1) nearest-neighbor lookup on 3,000+ via SoC boards
         gv_cell = 120.0
