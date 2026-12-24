@@ -2092,6 +2092,13 @@
     const lines = withPlaceholders.split(/\r?\n/);
     const out = [];
     let inList = false;
+    let bqLines = [];
+    function flushBq() {
+      if (bqLines.length) {
+        out.push('<div class="chat-callout">' + bqLines.join("<br/>") + "</div>");
+        bqLines = [];
+      }
+    }
 
     function formatInline(segment) {
       // Split inline code spans so designators inside `code` remain clean monospace chips
@@ -2109,15 +2116,24 @@
     for (const line of lines) {
       const cbMatch = line.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
       if (cbMatch) {
+        flushBq();
         if (inList) { out.push("</ul>"); inList = false; }
         out.push(codeBlocks[Number(cbMatch[1])] || "");
         continue;
       }
       const trimmed = line.trim();
       if (!trimmed) {
+        flushBq();
         if (inList) { out.push("</ul>"); inList = false; }
         continue;
       }
+      const bqMatch = trimmed.match(/^>\s*(.+)$/);
+      if (bqMatch) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        bqLines.push(formatInline(bqMatch[1]));
+        continue;
+      }
+      flushBq();
       const hMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
       if (hMatch) {
         if (inList) { out.push("</ul>"); inList = false; }
@@ -2133,6 +2149,7 @@
       if (inList) { out.push("</ul>"); inList = false; }
       out.push('<p class="chat-p">' + formatInline(trimmed) + "</p>");
     }
+    flushBq();
     if (inList) out.push("</ul>");
     return out.join("");
   }

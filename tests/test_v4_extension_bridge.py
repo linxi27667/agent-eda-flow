@@ -45,6 +45,9 @@ def test_v4_extension_build_manifest_and_attribution() -> None:
         html = zf.read("iframe/index.html").decode("utf-8")
         assert 'data-tab="copilot"' in html
         assert 'data-tab="tools"' in html
+        assert 'data-tab="history"' in html
+        assert 'id="btnBackHome"' in html
+        assert 'id="historyList"' in html
         assert "Jeason Liu" in html and "@linxi27667" in html
         # Scripts must be inlined in the packaged .eext so EasyEDA Pro V4 blob: iframes execute them
         assert 'src="./catalog_data.js"' not in html
@@ -115,9 +118,10 @@ def test_v4_extension_physics_radar_report_and_markdown() -> None:
         "assert.ok(html.includes('<!DOCTYPE html>') && html.includes('<svg') && html.includes('Jeason Liu') && html.includes('@linxi27667'));"
         "const strippedHtml = html.replace(/http:\\/\\/www\\.w3\\.org\\/2000\\/svg/g, '');"
         "assert.ok(!/https?:\\/\\//i.test(strippedHtml), 'HTML report must be 100% offline');"
-        "const md = core.renderSafeMarkdownLite('Check U1 and C12 <script>alert(1)</script> **now**\\n```\\nU99\\n```');"
+        "const md = core.renderSafeMarkdownLite('Check U1 and C12 <script>alert(1)</script> **now**\\n> 提示：请先配置模型\\n```\\nU99\\n```');"
         "assert.ok(!md.includes('<script>'));"
         "assert.ok(md.includes('data-ref=\"U1\"') && md.includes('data-ref=\"C12\"'));"
+        "assert.ok(md.includes('<div class=\"chat-callout\">') && !md.includes('&gt; 提示：'));"
         "assert.ok(!md.includes('data-ref=\"U99\"'));"
         "console.log('COCKPIT_PHYSICS_OK');"
     )

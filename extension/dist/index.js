@@ -3,14 +3,14 @@
 var edaEsbuildExportName = (() => {
   "use strict";
   const PANEL_ID = "agent-eda-flow-companion-panel";
-  const PANEL_WIDTH = 440;
-  const PANEL_HEIGHT = 720;
+  const PANEL_WIDTH = 460;
+  const PANEL_HEIGHT = 740;
 
   async function openTab(tab, subtitle) {
     const title = subtitle
       ? "AgentEDA-Flow — " + subtitle
       : "AgentEDA-Flow AI 硬件副驾";
-    const targetTab = tab === "tools" ? "tools" : "copilot";
+    const targetTab = tab === "tools" ? "tools" : (tab === "history" ? "history" : "copilot");
     try {
       if (typeof eda !== "undefined" && eda.sys_Storage && typeof eda.sys_Storage.setExtensionUserConfig === "function") {
         await Promise.resolve(eda.sys_Storage.setExtensionUserConfig("aef_initial_tab", targetTab)).catch(() => undefined);

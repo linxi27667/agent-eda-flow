@@ -5,222 +5,353 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AgentEDA-Flow AI 硬件副驾</title>
   <style>
+    /* Cobalt Precision & ENIG Gold · Titanium Silver Elevated System */
     :root {
-      --bg-canvas: #FFFFFF;
-      --bg-subtle: #F4F4F5;
-      --bg-hover: #ECECEF;
-      --bg-user: #09090B;
-      --border: #E4E4E7;
-      --border-strong: #D4D4D8;
-      --ink-1: #18181B;
-      --ink-2: #52525B;
-      --ink-3: #71717A;
-      --pass: #15803D;
-      --pass-bg: #F0FDF4;
-      --pass-bd: #BBF7D0;
-      --warn: #B45309;
-      --warn-bg: #FFFBEB;
-      --warn-bd: #FDE68A;
-      --err: #DC2626;
-      --err-bg: #FEF2F2;
-      --err-bd: #FECACA;
-      --font-sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --font-mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
+      --aef-bg-canvas: #F3F5F8;
+      --aef-surface: #FFFFFF;
+      --aef-surface-subtle: #F8FAFC;
+      --aef-surface-hover: #F1F5F9;
+
+      --aef-border: #E2E8F0;
+      --aef-border-strong: #CBD5E1;
+      --aef-divider: #EDF1F7;
+
+      --aef-primary: #2563EB;
+      --aef-primary-hover: #1D4ED8;
+      --aef-primary-soft: #EFF6FF;
+      --aef-primary-border: #BFDBFE;
+      --aef-focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.14);
+
+      --aef-gold: #D97706;
+      --aef-gold-soft: #FFFBEB;
+      --aef-gold-border: #FDE68A;
+
+      --aef-pass: #059669;
+      --aef-pass-soft: #ECFDF5;
+      --aef-pass-border: #A7F3D0;
+
+      --aef-cyan: #0891B2;
+      --aef-cyan-soft: #ECFEFF;
+      --aef-cyan-border: #A5F3FC;
+
+      --aef-err: #DC2626;
+      --aef-err-soft: #FEF2F2;
+      --aef-err-border: #FECACA;
+
+      --aef-ink-1: #0F172A;
+      --aef-ink-2: #334155;
+      --aef-ink-3: #64748B;
+      --aef-ink-4: #94A3B8;
+
+      --aef-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --aef-shadow-card: 0 2px 8px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
+      --aef-shadow-hover: 0 8px 20px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+      --aef-shadow-float: 0 16px 36px rgba(15, 23, 42, 0.14);
+
+      --aef-radius-sm: 8px;
+      --aef-radius-md: 12px;
+      --aef-radius-lg: 14px;
+      --aef-radius-pill: 999px;
+
+      --aef-font-sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --aef-font-mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
     }
 
-    * { box-sizing: border-box; }
-    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    *, *::before, *::after { box-sizing: border-box; }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: #D4D4D8; border-radius: 999px; }
-    ::-webkit-scrollbar-thumb:hover { background: #A1A1AA; }
+    ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
 
     html, body {
       margin: 0;
       padding: 0;
-      height: 100%;
       width: 100%;
+      height: 100%;
       overflow: hidden;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
+      background: var(--aef-bg-canvas);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
       font-size: 13px;
-      line-height: 1.48;
+      line-height: 1.5;
       -webkit-font-smoothing: auto;
+      text-rendering: optimizeLegibility;
     }
+
+    .num { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--aef-font-mono); font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
 
     .app {
       height: 100vh;
       display: flex;
       flex-direction: column;
-      background: var(--bg-canvas);
+      background: var(--aef-bg-canvas);
       overflow: hidden;
     }
 
-    /* Header (44px) */
+    /* Elevated Header (50px) with Precision Underline Tabs */
     .hdr {
-      height: 44px;
+      height: 50px;
       flex-shrink: 0;
       display: flex;
-      align-items: center;
+      align-items: stretch;
       justify-content: space-between;
       gap: 6px;
       padding: 0 10px;
-      border-bottom: 1px solid var(--border);
-      background: var(--bg-canvas);
+      background: var(--aef-surface);
+      border-bottom: 1px solid var(--aef-border);
+      box-shadow: var(--aef-shadow-sm);
+      z-index: 10;
     }
 
     .hdr-left {
       display: flex;
-      align-items: center;
-      gap: 6px;
+      align-items: stretch;
+      gap: 9px;
       min-width: 0;
+      flex: 1;
     }
 
-    .brand-title {
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .brand-logo {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .brand-name {
       font-size: 13.5px;
       font-weight: 700;
       letter-spacing: -0.02em;
-      color: var(--ink-1);
+      color: var(--aef-ink-1);
       white-space: nowrap;
     }
 
-    .ver-pill {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--ink-2);
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 1px 5px;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .tab-group {
+    .tabs {
       display: inline-flex;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 2px;
-      gap: 2px;
-      margin-left: 2px;
-      flex-shrink: 0;
+      align-items: stretch;
+      gap: 10px;
+      min-width: 0;
     }
 
     .tab-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       border: none;
       background: transparent;
-      color: var(--ink-2);
-      font-family: var(--font-sans);
-      font-size: 11.5px;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-sans);
+      font-size: 12.5px;
       font-weight: 600;
-      padding: 3px 8px;
-      border-radius: 4px;
+      padding: 0 2px;
       cursor: pointer;
       white-space: nowrap;
-      transition: background 0.12s, color 0.12s;
+      flex-shrink: 0;
+      transition: color 0.14s ease;
     }
 
-    .tab-btn:hover { color: var(--ink-1); }
+    .tab-btn:hover { color: var(--aef-ink-1); }
 
     .tab-btn.active {
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+      color: var(--aef-primary);
+      font-weight: 700;
+    }
+
+    .tab-btn.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 2.5px;
+      border-radius: 2px 2px 0 0;
+      background: var(--aef-primary);
+    }
+
+    .tab-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 4px;
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-surface-hover);
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-mono);
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .tab-count.has-items {
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+      border: 1px solid var(--aef-primary-border);
     }
 
     .hdr-right {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
       flex-shrink: 0;
     }
 
-    .icon-btn {
-      height: 26px;
+    .model-pill {
+      height: 28px;
       display: inline-flex;
       align-items: center;
-      justify-content: center;
       gap: 4px;
-      padding: 0 7px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
-      font-size: 11px;
-      font-weight: 500;
+      padding: 0 8px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-surface-subtle);
+      color: var(--aef-ink-2);
+      font-family: var(--aef-font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      transition: all 0.14s ease;
     }
 
-    .icon-btn:hover {
-      background: var(--bg-subtle);
-      border-color: var(--border-strong);
-    }
-
-    .icon-btn.square {
-      width: 26px;
-      padding: 0;
+    .model-pill:hover {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
     }
 
     .model-dot {
       width: 6px;
       height: 6px;
       border-radius: 999px;
-      background: #A1A1AA;
+      background: var(--aef-ink-4);
       flex-shrink: 0;
     }
-    .model-dot.ready { background: var(--pass); }
+    .model-dot.ready { background: var(--aef-pass); }
 
     .model-label {
-      max-width: 82px;
+      max-width: 68px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
 
-    /* Live Board Context Bar (28px) */
-    .ctx-bar {
+    .icon-btn {
+      width: 28px;
       height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-2);
+      cursor: pointer;
+      transition: all 0.14s ease;
+      padding: 0;
       flex-shrink: 0;
+    }
+    .icon-btn:hover {
+      background: var(--aef-surface-hover);
+      color: var(--aef-ink-1);
+      border-color: var(--aef-border-strong);
+    }
+
+    /* Elevated Telemetry Strip Card */
+    .telemetry-wrap {
+      padding: 10px 12px 0;
+      flex-shrink: 0;
+    }
+
+    .telemetry-card {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 0 10px;
-      background: var(--bg-subtle);
-      border-bottom: 1px solid var(--border);
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--ink-2);
+      gap: 10px;
+      padding: 8px 12px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      box-shadow: var(--aef-shadow-card);
     }
 
-    .ctx-text {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+    .tele-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
       min-width: 0;
       flex: 1;
     }
 
-    .undo-pill {
-      height: 20px;
-      padding: 0 7px;
-      border: 1px solid var(--border-strong);
-      border-radius: 4px;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
-      font-size: 10.5px;
+    .tele-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--aef-ink-4);
+      flex-shrink: 0;
+    }
+    .tele-dot.pcb { background: var(--aef-pass); box-shadow: 0 0 0 3px var(--aef-pass-soft); }
+    .tele-dot.sch { background: var(--aef-primary); box-shadow: 0 0 0 3px var(--aef-primary-soft); }
+    .tele-dot.none { background: var(--aef-gold); box-shadow: 0 0 0 3px var(--aef-gold-soft); }
+
+    .tele-text { min-width: 0; flex: 1; }
+    .tele-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tele-meta {
+      font-size: 11px;
+      color: var(--aef-ink-3);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .undo-btn {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 10px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
+      transition: all 0.14s ease;
     }
-    .undo-pill:hover:not(:disabled) { background: var(--bg-hover); }
-    .undo-pill:disabled { opacity: 0.42; cursor: not-allowed; }
+    .undo-btn:hover:not(:disabled) {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+    .undo-btn:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
 
     /* Main Panels */
     .panel {
@@ -234,12 +365,73 @@
       flex-direction: column;
     }
 
-    /* Panel 1: Copilot Chat Stream */
+    /* Sub-Navigation Back Bar inside Copilot */
+    .chat-navbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px 0;
+      flex-shrink: 0;
+    }
+
+    .back-pill {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 11px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--aef-shadow-sm);
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .back-pill:hover {
+      border-color: var(--aef-primary);
+      color: var(--aef-primary);
+      background: var(--aef-primary-soft);
+    }
+
+    .nav-right-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .nav-turn-badge {
+      font-size: 11px;
+      color: var(--aef-ink-3);
+      font-weight: 600;
+    }
+
+    .resume-bar {
+      margin: 0 12px;
+      padding: 8px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      border-radius: var(--aef-radius-md);
+      font-size: 12px;
+      color: var(--aef-primary);
+      font-weight: 600;
+    }
+
+    /* Panel 1: Chat Stream */
     .chat-stream {
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding: 12px 12px 10px;
+      padding: 10px 12px 12px;
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -249,33 +441,48 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
-      padding: 6px 2px;
     }
 
-    .welcome-head {
-      padding: 10px 12px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--bg-subtle);
+    .welcome-hero {
+      padding: 13px 14px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
     }
 
-    .welcome-title {
-      font-size: 13.5px;
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-primary);
+      font-size: 10.5px;
       font-weight: 700;
-      color: var(--ink-1);
-      margin-bottom: 3px;
+      margin-bottom: 6px;
     }
 
-    .welcome-desc {
+    .hero-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      letter-spacing: -0.01em;
+      margin-bottom: 4px;
+    }
+
+    .hero-sub {
       font-size: 12px;
-      color: var(--ink-2);
-      line-height: 1.45;
+      color: var(--aef-ink-3);
+      line-height: 1.48;
     }
 
-    .intent-list {
+    .intent-grid {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 8px;
     }
 
     .intent-card {
@@ -283,119 +490,155 @@
       text-align: left;
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 9px 11px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
+      gap: 11px;
+      padding: 10px 12px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-surface);
+      box-shadow: var(--aef-shadow-card);
+      color: var(--aef-ink-1);
       cursor: pointer;
-      font-family: var(--font-sans);
-      transition: background 0.12s, border-color 0.12s;
+      font-family: var(--aef-font-sans);
+      transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
     }
 
     .intent-card:hover {
-      background: var(--bg-subtle);
-      border-color: var(--border-strong);
+      transform: translateY(-1px);
+      box-shadow: var(--aef-shadow-hover);
+      border-color: var(--aef-border-strong);
     }
 
-    .intent-main {
-      min-width: 0;
-      flex: 1;
+    .intent-card:hover .intent-chev {
+      transform: translateX(2px);
+      color: var(--aef-primary);
     }
 
-    .intent-name {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--ink-1);
-      margin-bottom: 1px;
-    }
-
-    .intent-sub {
-      font-size: 11px;
-      color: var(--ink-3);
-      line-height: 1.35;
-    }
-
-    .intent-arrow {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--ink-3);
+    .icon-tile {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       flex-shrink: 0;
+      border: 1px solid transparent;
     }
+    .icon-tile.cobalt { background: var(--aef-primary-soft); border-color: var(--aef-primary-border); color: var(--aef-primary); }
+    .icon-tile.cyan { background: var(--aef-cyan-soft); border-color: var(--aef-cyan-border); color: var(--aef-cyan); }
+    .icon-tile.emerald { background: var(--aef-pass-soft); border-color: var(--aef-pass-border); color: var(--aef-pass); }
+    .icon-tile.gold { background: var(--aef-gold-soft); border-color: var(--aef-gold-border); color: var(--aef-gold); }
+    .icon-tile.slate { background: var(--aef-surface-hover); border-color: var(--aef-border-strong); color: var(--aef-ink-2); }
+    .icon-tile.sm { width: 32px; height: 32px; border-radius: 8px; }
 
-    .msg-row {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
+    .intent-main { min-width: 0; flex: 1; }
+    .intent-name { font-size: 13px; font-weight: 700; color: var(--aef-ink-1); margin-bottom: 1px; }
+    .intent-sub { font-size: 11.5px; color: var(--aef-ink-3); line-height: 1.35; }
+    .intent-chev { color: var(--aef-ink-4); flex-shrink: 0; transition: transform 0.14s ease, color 0.14s ease; }
 
+    /* Conversation Bubbles */
+    .msg-row { display: flex; flex-direction: column; gap: 4px; }
     .msg-row.user { align-items: flex-end; }
     .msg-row.assistant { align-items: stretch; }
 
-    .msg-user-bubble {
-      max-width: 88%;
-      padding: 8px 11px;
-      border-radius: 10px 10px 2px 10px;
-      background: var(--bg-user);
-      color: #FFFFFF;
+    .msg-user-card {
+      max-width: 90%;
+      padding: 9px 12px;
+      border-radius: 14px 14px 4px 14px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-ink-1);
+      box-shadow: var(--aef-shadow-sm);
+    }
+
+    .msg-role-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--aef-primary);
+      margin-bottom: 2px;
+    }
+
+    .msg-user-text {
       font-size: 12.5px;
-      line-height: 1.45;
+      line-height: 1.48;
       white-space: pre-wrap;
       word-break: break-word;
     }
 
     .msg-asst-card {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--bg-canvas);
-      padding: 9px 11px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      padding: 11px 12px;
       display: flex;
       flex-direction: column;
-      gap: 7px;
-      font-size: 12.5px;
+      gap: 8px;
+    }
+
+    .msg-asst-card.warn {
+      border-color: var(--aef-gold-border);
+      background: var(--aef-gold-soft);
     }
 
     .msg-asst-card.err {
-      border-color: var(--err-bd);
-      background: var(--err-bg);
+      border-color: var(--aef-err-border);
+      background: var(--aef-err-soft);
     }
 
-    .msg-asst-body .chat-p { margin: 0 0 5px; }
-    .msg-asst-body .chat-p:last-child { margin-bottom: 0; }
-    .msg-asst-body .chat-h {
-      font-size: 12.5px;
-      font-weight: 700;
-      margin: 6px 0 3px;
-      color: var(--ink-1);
-    }
-    .msg-asst-body .chat-ul {
-      margin: 3px 0 6px;
-      padding-left: 16px;
-    }
-    .msg-asst-body .chat-ul li { margin-bottom: 2px; }
-    .msg-asst-body pre,
-    .code-pre {
-      margin: 5px 0;
-      padding: 8px 9px;
-      border-radius: 6px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      font-family: var(--font-mono);
+    .msg-asst-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       font-size: 11px;
-      line-height: 1.42;
+      color: var(--aef-ink-3);
+      font-weight: 600;
+    }
+
+    .msg-asst-name {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--aef-ink-2);
+      font-weight: 700;
+    }
+
+    .msg-asst-body { font-size: 12.5px; color: var(--aef-ink-1); line-height: 1.52; }
+    .msg-asst-body .chat-p { margin: 0 0 6px; }
+    .msg-asst-body .chat-p:last-child { margin-bottom: 0; }
+    .msg-asst-body .chat-h { font-size: 13px; font-weight: 700; margin: 6px 0 4px; color: var(--aef-ink-1); }
+    .msg-asst-body .chat-ul { margin: 3px 0 6px; padding-left: 18px; }
+    .msg-asst-body .chat-ul li { margin-bottom: 2px; }
+
+    .chat-callout {
+      margin: 6px 0;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: #1E3A8A;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .code-pre, .msg-asst-body pre {
+      margin: 6px 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--aef-surface-subtle);
+      border: 1px solid var(--aef-border);
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
       overflow-x: auto;
       white-space: pre;
     }
 
     .inline-code {
-      font-family: var(--font-mono);
+      font-family: var(--aef-font-mono);
       font-size: 11px;
-      padding: 1px 4px;
-      border-radius: 3px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
     }
 
     .ref-chip {
@@ -403,45 +646,45 @@
       margin: 0 1px;
       padding: 0 5px;
       border-radius: 4px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-subtle);
-      color: var(--ink-1);
-      font-family: var(--font-mono);
+      border: 1px solid var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-mono);
       font-size: 11px;
-      font-weight: 600;
+      font-weight: 700;
       cursor: pointer;
     }
     .ref-chip:hover {
-      background: var(--ink-1);
+      background: var(--aef-primary);
       color: #FFFFFF;
-      border-color: var(--ink-1);
+      border-color: var(--aef-primary);
     }
 
     .tool-trace {
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--bg-subtle);
-      padding: 4px 8px;
-      font-size: 11px;
+      border: 1px solid var(--aef-border);
+      border-radius: 9px;
+      background: var(--aef-surface-subtle);
+      padding: 5px 9px;
+      font-size: 11.5px;
     }
 
     .tool-trace summary {
       cursor: pointer;
-      color: var(--ink-2);
+      color: var(--aef-ink-2);
       font-weight: 600;
-      user-select: none;
       list-style: none;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
+      user-select: none;
     }
     .tool-trace summary::-webkit-details-marker { display: none; }
 
     .trace-steps {
       margin-top: 6px;
-      padding-top: 5px;
-      border-top: 1px solid var(--border);
+      padding-top: 6px;
+      border-top: 1px solid var(--aef-divider);
       display: flex;
       flex-direction: column;
       gap: 4px;
@@ -451,116 +694,109 @@
       display: flex;
       align-items: flex-start;
       gap: 6px;
-      font-family: var(--font-mono);
+      font-family: var(--aef-font-mono);
       font-size: 10.5px;
-      color: var(--ink-2);
-      line-height: 1.35;
+      color: var(--aef-ink-2);
+      line-height: 1.38;
       word-break: break-word;
     }
-
     .trace-icon { flex-shrink: 0; font-weight: 700; }
-    .trace-icon.ok { color: var(--pass); }
-    .trace-icon.run { color: var(--warn); }
-    .trace-icon.fail { color: var(--err); }
+    .trace-icon.ok { color: var(--aef-pass); }
+    .trace-icon.run { color: var(--aef-gold); }
+    .trace-icon.fail { color: var(--aef-err); }
 
     .msg-actions {
       display: flex;
       flex-wrap: wrap;
-      gap: 5px;
-      padding-top: 4px;
-      border-top: 1px solid var(--border);
+      gap: 6px;
+      padding-top: 7px;
+      border-top: 1px solid var(--aef-divider);
     }
 
-    .mini-btn {
-      height: 24px;
-      padding: 0 8px;
-      border: 1px solid var(--border-strong);
-      border-radius: 5px;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .mini-btn:hover { background: var(--bg-subtle); }
-    .mini-btn.primary {
-      background: var(--bg-user);
-      color: #FFFFFF;
-      border-color: var(--bg-user);
-    }
-    .mini-btn.primary:hover { background: #27272A; }
-
-    /* Bottom Composer */
-    .composer {
+    /* Floating Elevated Composer Card */
+    .composer-wrap {
       flex-shrink: 0;
-      border-top: 1px solid var(--border);
-      padding: 8px 10px 9px;
-      background: var(--bg-canvas);
+      padding: 0 12px 10px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
 
-    .composer textarea {
+    .composer-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      overflow: hidden;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .composer-card:focus-within {
+      border-color: var(--aef-primary);
+      box-shadow: var(--aef-focus-ring), var(--aef-shadow-card);
+    }
+
+    .composer-card textarea {
       width: 100%;
       height: 58px;
       resize: none;
-      border: 1px solid var(--border-strong);
-      border-radius: 7px;
-      padding: 7px 9px;
-      font-family: var(--font-sans);
-      font-size: 12.5px;
-      line-height: 1.4;
-      color: var(--ink-1);
-      background: var(--bg-canvas);
+      border: none;
       outline: none;
+      padding: 10px 12px 6px;
+      background: transparent;
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 12.5px;
+      line-height: 1.45;
     }
 
-    .composer textarea:focus { border-color: var(--ink-1); }
+    .composer-card textarea::placeholder { color: var(--aef-ink-4); }
 
     .composer-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 8px;
+      padding: 6px 10px 8px;
+      border-top: 1px solid var(--aef-divider);
+      background: var(--aef-surface-subtle);
     }
 
     .auto-toggle {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      font-size: 11px;
-      color: var(--ink-2);
+      gap: 5px;
+      font-size: 11.5px;
+      color: var(--aef-ink-2);
+      font-weight: 500;
       cursor: pointer;
       user-select: none;
       white-space: nowrap;
     }
-    .auto-toggle input { margin: 0; accent-color: var(--ink-1); }
+    .auto-toggle input { margin: 0; accent-color: var(--aef-primary); }
 
     .composer-btns {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
     }
 
     .author-line {
       text-align: center;
       font-size: 10px;
-      color: var(--ink-3);
-      font-family: var(--font-mono);
-      margin-top: -1px;
+      color: var(--aef-ink-4);
+      font-family: var(--aef-font-mono);
     }
 
+    /* Buttons */
     .btn {
-      height: 28px;
-      padding: 0 11px;
-      border: 1px solid var(--border-strong);
-      border-radius: 6px;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
+      height: 30px;
+      padding: 0 12px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
@@ -568,42 +804,78 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 4px;
+      gap: 5px;
+      transition: all 0.14s ease;
     }
-    .btn:hover:not(:disabled) { background: var(--bg-subtle); }
+    .btn:hover:not(:disabled) { background: var(--aef-surface-hover); }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn.primary {
-      background: var(--bg-user);
+      background: var(--aef-primary);
       color: #FFFFFF;
-      border-color: var(--bg-user);
+      border-color: var(--aef-primary);
     }
-    .btn.primary:hover:not(:disabled) { background: #27272A; }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--aef-primary-hover);
+      border-color: var(--aef-primary-hover);
+    }
     .btn.danger {
-      color: var(--err);
-      border-color: var(--err-bd);
-      background: var(--err-bg);
+      color: var(--aef-err);
+      border-color: var(--aef-err-border);
+      background: var(--aef-err-soft);
     }
+    .btn.danger:hover:not(:disabled) { background: #FEE2E2; }
     .btn.full { width: 100%; }
 
-    /* Panel 2: Practical 4-in-1 Tools */
-    .tools-scroll {
+    .mini-btn {
+      height: 26px;
+      padding: 0 9px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: 6px;
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.14s ease;
+    }
+    .mini-btn:hover:not(:disabled) {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+    .mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .mini-btn.primary {
+      background: var(--aef-primary);
+      color: #FFFFFF;
+      border-color: var(--aef-primary);
+    }
+    .mini-btn.primary:hover:not(:disabled) { background: var(--aef-primary-hover); color: #FFFFFF; }
+
+    /* Scrollable Tools & History Containers */
+    .scroll-body {
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding: 10px 10px 18px;
+      padding: 10px 12px 18px;
       display: flex;
       flex-direction: column;
       gap: 10px;
     }
 
     .card {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 11px;
-      background: var(--bg-canvas);
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      padding: 13px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 10px;
     }
 
     .card-hdr {
@@ -612,53 +884,74 @@
       justify-content: space-between;
       gap: 8px;
     }
+    .card-title { font-size: 13.5px; font-weight: 700; color: var(--aef-ink-1); }
+    .card-sub { font-size: 11.5px; color: var(--aef-ink-3); line-height: 1.38; }
 
-    .card-title {
-      font-size: 13px;
+    /* Apple-Health Ring + KPI Row */
+    .score-hero {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-surface-subtle);
+      border: 1px solid var(--aef-divider);
+    }
+
+    .ring-box {
+      position: relative;
+      width: 56px;
+      height: 56px;
+      flex-shrink: 0;
+    }
+    .ring-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--aef-font-mono);
+      font-size: 14px;
       font-weight: 700;
-      color: var(--ink-1);
+      color: var(--aef-ink-1);
     }
 
-    .card-sub {
-      font-size: 11px;
-      color: var(--ink-3);
-      line-height: 1.38;
-    }
-
-    .kpi-row {
+    .kpi-grid {
+      flex: 1;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
+      gap: 8px;
+      min-width: 0;
     }
-
-    .kpi-box {
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 8px;
-      background: var(--bg-subtle);
+    .kpi-cell { min-width: 0; }
+    .kpi-lbl { font-size: 10.5px; color: var(--aef-ink-3); }
+    .kpi-val {
+      font-family: var(--aef-font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      line-height: 1.25;
+      white-space: nowrap;
     }
-
-    .kpi-lbl { font-size: 10px; color: var(--ink-3); }
-    .kpi-val { font-family: var(--font-mono); font-size: 15px; font-weight: 700; color: var(--ink-1); }
-    .kpi-val.pass { color: var(--pass); }
-    .kpi-val.warn { color: var(--warn); }
-    .kpi-val.err { color: var(--err); }
+    .kpi-val.pass { color: var(--aef-pass); }
+    .kpi-val.warn { color: var(--aef-gold); }
+    .kpi-val.err { color: var(--aef-err); }
 
     .radar-wrap {
       display: flex;
       justify-content: center;
       align-items: center;
-      border: 1px solid var(--border);
-      border-radius: 6px;
       padding: 6px;
-      background: var(--bg-canvas);
+      border: 1px solid var(--aef-divider);
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-surface);
     }
     .radar-wrap svg { max-width: 240px; height: auto; }
 
     .findings-list {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
       max-height: 180px;
       overflow-y: auto;
     }
@@ -667,151 +960,194 @@
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 6px;
-      padding: 5px 7px;
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      font-size: 11px;
-      background: var(--bg-subtle);
+      gap: 8px;
+      padding: 7px 9px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-subtle);
+      font-size: 11.5px;
     }
 
     .sev-tag {
       display: inline-block;
-      font-family: var(--font-mono);
-      font-size: 9.5px;
+      font-family: var(--aef-font-mono);
+      font-size: 10px;
       font-weight: 700;
-      padding: 1px 4px;
-      border-radius: 3px;
-      margin-right: 4px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      margin-right: 5px;
       flex-shrink: 0;
     }
-    .sev-error { color: var(--err); background: var(--err-bg); border: 1px solid var(--err-bd); }
-    .sev-warn { color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-bd); }
-    .sev-pass { color: var(--pass); background: var(--pass-bg); border: 1px solid var(--pass-bd); }
+    .sev-error { color: var(--aef-err); background: var(--aef-err-soft); border: 1px solid var(--aef-err-border); }
+    .sev-warn { color: var(--aef-gold); background: var(--aef-gold-soft); border: 1px solid var(--aef-gold-border); }
+    .sev-pass { color: var(--aef-pass); background: var(--aef-pass-soft); border: 1px solid var(--aef-pass-border); }
 
-    .btn-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .btn-row .btn { flex: 1; min-width: 96px; font-size: 11.5px; }
 
-    .btn-row .btn { flex: 1; min-width: 100px; font-size: 11.5px; }
-
-    /* Impedance Card */
+    /* Impedance */
     .seg-group {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 4px;
+      padding: 3px;
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
     }
 
     .seg-btn {
-      height: 26px;
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      background: var(--bg-subtle);
-      color: var(--ink-2);
-      font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 600;
+      height: 28px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
       cursor: pointer;
+      transition: all 0.14s ease;
     }
     .seg-btn.active {
-      background: var(--ink-1);
-      color: #FFFFFF;
-      border-color: var(--ink-1);
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      box-shadow: var(--aef-shadow-sm);
     }
 
     .big-readout {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      padding: 7px 10px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--bg-subtle);
+      padding: 8px 12px;
+      border: 1px solid var(--aef-primary-border);
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-primary-soft);
     }
-    .big-num { font-family: var(--font-mono); font-size: 19px; font-weight: 700; color: var(--ink-1); }
-    .big-sub { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2); }
+    .big-num { font-family: var(--aef-font-mono); font-size: 20px; font-weight: 700; color: var(--aef-primary); }
+    .big-sub { font-family: var(--aef-font-mono); font-size: 11.5px; color: var(--aef-ink-2); }
 
     .svg-box {
-      border: 1px solid var(--border);
-      border-radius: 6px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
       overflow: hidden;
       background: #FFFFFF;
     }
     .svg-box svg { display: block; width: 100%; height: auto; }
 
-    .slider-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 11.5px;
-    }
-    .slider-row input[type="range"] {
-      flex: 1;
-      accent-color: var(--ink-1);
-    }
+    .slider-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--aef-ink-2); }
+    .slider-row input[type="range"] { flex: 1; accent-color: var(--aef-primary); }
 
     select, input[type="text"], input[type="password"], input[type="url"] {
       width: 100%;
-      height: 30px;
-      padding: 0 8px;
-      border: 1px solid var(--border-strong);
-      border-radius: 6px;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
-      font-size: 12px;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 12.5px;
       outline: none;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
     }
-    select:focus, input:focus { border-color: var(--ink-1); }
+    select:focus, input:focus {
+      border-color: var(--aef-primary);
+      box-shadow: var(--aef-focus-ring);
+    }
 
     .quick-row {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 7px 8px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--bg-subtle);
+      gap: 10px;
+      padding: 9px 10px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-surface-subtle);
     }
     .quick-row-text { min-width: 0; flex: 1; }
-    .quick-row-title { font-size: 12px; font-weight: 600; color: var(--ink-1); }
-    .quick-row-sub { font-size: 10.5px; color: var(--ink-3); }
+    .quick-row-title { font-size: 12.5px; font-weight: 700; color: var(--aef-ink-1); }
+    .quick-row-sub { font-size: 11px; color: var(--aef-ink-3); }
 
     .notice {
-      padding: 7px 9px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--bg-subtle);
-      color: var(--ink-2);
+      padding: 8px 10px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+      color: var(--aef-ink-2);
       font-size: 11.5px;
-      line-height: 1.4;
+      line-height: 1.45;
       word-break: break-word;
     }
-    .notice.ok { border-color: var(--pass-bd); background: var(--pass-bg); color: var(--pass); }
-    .notice.warn { border-color: var(--warn-bd); background: var(--warn-bg); color: var(--warn); }
-    .notice.err { border-color: var(--err-bd); background: var(--err-bg); color: var(--err); }
+    .notice.ok { border-color: var(--aef-pass-border); background: var(--aef-pass-soft); color: var(--aef-pass); }
+    .notice.warn { border-color: var(--aef-gold-border); background: var(--aef-gold-soft); color: var(--aef-gold); }
+    .notice.err { border-color: var(--aef-err-border); background: var(--aef-err-soft); color: var(--aef-err); }
 
     .pins-preview {
-      max-height: 130px;
+      max-height: 136px;
       overflow: auto;
-      padding: 7px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--bg-subtle);
-      font-family: var(--font-mono);
+      padding: 8px 10px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+      font-family: var(--aef-font-mono);
       font-size: 10.5px;
       white-space: pre;
       margin: 0;
     }
 
+    /* History Checkpoint Timeline */
+    .history-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 8px;
+      padding: 28px 18px;
+      background: var(--aef-surface);
+      border: 1px dashed var(--aef-border-strong);
+      border-radius: var(--aef-radius-lg);
+      color: var(--aef-ink-3);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .checkpoint-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 11px 12px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      box-shadow: var(--aef-shadow-card);
+    }
+
+    .cp-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .cp-main { min-width: 0; flex: 1; }
+    .cp-title { font-size: 12.5px; font-weight: 700; color: var(--aef-ink-1); }
+    .cp-meta { font-size: 11px; color: var(--aef-ink-3); margin-top: 2px; line-height: 1.4; }
+    .cp-time { font-family: var(--aef-font-mono); font-size: 10.5px; color: var(--aef-ink-4); margin-top: 3px; }
+
     /* Settings Modal */
     .modal-mask {
       position: fixed;
       inset: 0;
-      background: rgba(9, 9, 11, 0.35);
+      background: rgba(15, 23, 42, 0.38);
       display: none;
       align-items: center;
       justify-content: center;
@@ -822,91 +1158,92 @@
 
     .modal-card {
       width: 100%;
-      max-width: 396px;
+      max-width: 412px;
       max-height: 92vh;
       overflow-y: auto;
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-strong);
-      border-radius: 10px;
-      padding: 14px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: 16px;
+      padding: 16px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+      gap: 11px;
+      box-shadow: var(--aef-shadow-float);
     }
 
     .modal-hdr {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 8px;
+      border-bottom: 1px solid var(--aef-divider);
+      padding-bottom: 9px;
     }
-    .modal-title { font-size: 14px; font-weight: 700; }
+    .modal-title { font-size: 15px; font-weight: 700; color: var(--aef-ink-1); }
 
     .mode-switch {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 4px;
       padding: 3px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 7px;
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
     }
 
     .mode-opt {
-      height: 28px;
+      height: 30px;
       border: none;
-      border-radius: 5px;
+      border-radius: 6px;
       background: transparent;
-      color: var(--ink-2);
-      font-family: var(--font-sans);
-      font-size: 11.5px;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-sans);
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
     }
     .mode-opt.active {
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      box-shadow: var(--aef-shadow-sm);
     }
 
-    .field {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .field label {
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--ink-2);
-    }
-
-    .hidden { display: none !important; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11.5px; font-weight: 600; color: var(--aef-ink-2); }
   </style>
 </head>
 <body>
   <div class="app">
-    <!-- Top Header (44px) -->
+    <!-- Elevated Header (50px) -->
     <header class="hdr">
       <div class="hdr-left">
-        <span class="brand-title">AgentEDA</span>
-        <span class="ver-pill" id="verPill">v4.0</span>
-        <div class="tab-group" role="tablist">
+        <div class="brand">
+          <svg class="brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect width="32" height="32" rx="7" fill="#0F172A"/>
+            <rect x="9" y="9" width="14" height="14" rx="2" stroke="#F8FAFC" stroke-width="2"/>
+            <circle cx="13" cy="13" r="1.8" fill="#D97706"/>
+            <path d="M13 4v5M19 4v5M13 23v5M19 23v5M4 13h5M4 19h5M23 13h5M23 19h5" stroke="#D97706" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span class="brand-name">AgentEDA</span>
+        </div>
+        <nav class="tabs" role="tablist">
           <button class="tab-btn active" type="button" data-tab="copilot">AI 副驾</button>
           <button class="tab-btn" type="button" data-tab="tools">常用工具</button>
-        </div>
+          <button class="tab-btn" type="button" data-tab="history">
+            <span>历史回退</span>
+            <span class="tab-count num" id="historyTabCount">0</span>
+          </button>
+        </nav>
       </div>
       <div class="hdr-right">
-        <button class="icon-btn" id="btnModelSettings" type="button" title="配置大模型 API 或本机代理">
+        <button class="model-pill" id="btnModelSettings" type="button" title="配置大模型 API 或本机代理">
           <span class="model-dot" id="modelDot"></span>
           <span class="model-label" id="modelBtnLabel">配置模型</span>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"></circle>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
           </svg>
         </button>
-        <button class="icon-btn square" id="btnRefreshCtx" type="button" title="刷新当前画布状态">
+        <button class="icon-btn" id="btnRefreshCtx" type="button" title="刷新当前画布状态">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="23 4 23 10 17 10"></polyline>
             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
@@ -915,120 +1252,209 @@
       </div>
     </header>
 
-    <!-- Live Board Context Bar (28px) -->
-    <div class="ctx-bar">
-      <span class="ctx-text" id="boardCtxBar">正在读取当前文档...</span>
-      <button class="undo-pill" id="btnUndoLast" type="button" disabled title="撤回最近一次 AI 或工具改动">撤回上步</button>
+    <!-- Elevated Telemetry Strip -->
+    <div class="telemetry-wrap">
+      <div class="telemetry-card">
+        <div class="tele-left">
+          <span class="tele-dot" id="boardDocDot"></span>
+          <div class="tele-text">
+            <div class="tele-title" id="boardDocTitle">正在检测当前画布...</div>
+            <div class="tele-meta num" id="boardDocMeta">EasyEDA Pro v4.0</div>
+          </div>
+        </div>
+        <button class="undo-btn" id="btnUndoLast" type="button" disabled title="撤回最近一步画布操作">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 14 4 9 9 4"></polyline>
+            <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
+          </svg>
+          <span id="undoBtnText">撤回上步</span>
+        </button>
+      </div>
     </div>
 
-    <!-- Panel 1: Floating Cursor-Style AI Copilot -->
+    <!-- Panel 1: Copilot Workspace -->
     <section class="panel active" id="panel-copilot">
+      <!-- Sub-Navigation Back Bar (always shown when chat has messages) -->
+      <div class="chat-navbar hidden" id="chatNavBar">
+        <button class="back-pill" id="btnBackHome" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="19" y1="12" x2="5" y2="12"></line>
+            <polyline points="12 19 5 12 12 5"></polyline>
+          </svg>
+          <span>返回主页</span>
+        </button>
+        <div class="nav-right-group">
+          <span class="nav-turn-badge num" id="chatTurnBadge"></span>
+          <button class="mini-btn" id="btnNewChat" type="button">新建对话</button>
+        </div>
+      </div>
+
+      <!-- Optional Resume Bar when user returned to home while keeping prior conversation -->
+      <div class="resume-bar hidden" id="resumeChatBar" style="margin-top:8px;">
+        <span id="resumeChatText">有进行中的对话记录</span>
+        <button class="mini-btn primary" id="btnResumeChat" type="button">继续查看</button>
+      </div>
+
       <div class="chat-stream" id="chatStream">
         <div class="welcome-box" id="welcomeBox">
-          <div class="welcome-head">
-            <div class="welcome-title">嘉立创右侧 AI 硬件副驾</div>
-            <div class="welcome-desc">直接说人话指挥布局、去耦贴脚、自动扇出与原生布线，改完自动 DRC 复检，每一步可撤回。未配模型时也能直接点击下面 5 个快捷动作。</div>
+          <div class="welcome-hero">
+            <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 实时画布副驾</div>
+            <div class="hero-title">说人话直接改电路板，每一步都可回退</div>
+            <div class="hero-sub">支持模块化布局、去耦贴脚、自动扇出、原生布线与 DRC 复检；未配置大模型也能直接点下面 5 张快捷卡。</div>
           </div>
-          <div class="intent-list">
+
+          <div class="intent-grid">
             <button class="intent-card" type="button" data-intent="modular_layout">
-              <div class="intent-main">
-                <div class="intent-name">按功能整理布局</div>
-                <div class="intent-sub">分区摆放主控、电源、接口与外围，接口自动贴板边</div>
-              </div>
-              <span class="intent-arrow" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
+              <span class="icon-tile cobalt" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+                  <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+                  <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+                  <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">按功能整理布局</span>
+                <span class="intent-sub" style="display:block;">接口贴边、主控居中、电源聚拢、去耦自动贴脚</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
+
             <button class="intent-card" type="button" data-intent="decouple_crystal">
-              <div class="intent-main">
-                <div class="intent-name">去耦电容与晶振贴脚</div>
-                <div class="intent-sub">把去耦电容和晶振拉到对应芯片电源/时钟脚旁</div>
-              </div>
-              <span class="intent-arrow" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
+              <span class="icon-tile cyan" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="7" y="7" width="10" height="10" rx="1.5"></rect>
+                  <path d="M12 2v5M12 17v5M2 12h5M17 12h5"></path>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">去耦电容与晶振贴脚</span>
+                <span class="intent-sub" style="display:block;">自动贴近对应芯片电源/时钟脚，缩短高频回流</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
+
             <button class="intent-card" type="button" data-intent="fanout_route">
-              <div class="intent-main">
-                <div class="intent-name">自动扇出并布线</div>
-                <div class="intent-sub">主控免费孔扇出 + 调用嘉立创原生引擎分批布线并报布通率</div>
-              </div>
-              <span class="intent-arrow" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
+              <span class="icon-tile emerald" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="5" cy="18" r="2"></circle>
+                  <circle cx="19" cy="6" r="2"></circle>
+                  <path d="M7 18h4l4-12h2"></path>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">自动扇出并布线</span>
+                <span class="intent-sub" style="display:block;">主控免费孔扇出 + 原生引擎分批布线并报布通率</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
+
             <button class="intent-card" type="button" data-intent="audit_and_fix">
-              <div class="intent-main">
-                <div class="intent-name">一键查错并修收费项</div>
-                <div class="intent-sub">查 DRC / &lt;0.3mm 收费微孔 / 倒置丝印并安全修复</div>
-              </div>
-              <span class="intent-arrow" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
+              <span class="icon-tile gold" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <path d="M9 12l2 2 4-4"></path>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">一键查错并修收费项</span>
+                <span class="intent-sub" style="display:block;">查 DRC / &lt;0.3mm 收费微孔 / 倒置丝印并安全修复</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
+
             <button class="intent-card" type="button" data-intent="sch_pins">
-              <div class="intent-main">
-                <div class="intent-name">查原理图漏错 &amp; 导 board_pins.h</div>
-                <div class="intent-sub">扫描悬空网与网名拼写相似错误，生成 C11 引脚表</div>
-              </div>
-              <span class="intent-arrow" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
+              <span class="icon-tile slate" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="16 18 22 12 16 6"></polyline>
+                  <polyline points="8 6 2 12 8 18"></polyline>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">查原理图漏错 &amp; 导 board_pins.h</span>
+                <span class="intent-sub" style="display:block;">扫描悬空网与网名拼写相似错误，生成 C11 引脚表</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
           </div>
         </div>
       </div>
 
-      <div class="composer">
-        <textarea id="chatInput" placeholder="说人话下达指令，例如：把 Type-C 放左边缘居中，去耦电容贴紧 U1，再自动布通 I2C..."></textarea>
-        <div class="composer-bar">
-          <label class="auto-toggle" title="关闭后仅分析规划，不调用任何画布修改工具">
-            <input type="checkbox" id="chkAutoExec" checked />
-            <span>自动改画布 (可撤回)</span>
-          </label>
-          <div class="composer-btns">
-            <button class="btn" id="btnClearChat" type="button">清空</button>
-            <button class="btn danger hidden" id="btnStopRun" type="button">停止</button>
-            <button class="btn primary" id="btnSendChat" type="button">发送</button>
+      <!-- Elevated Composer Card -->
+      <div class="composer-wrap">
+        <div class="composer-card">
+          <textarea id="chatInput" placeholder="说人话下达指令，例如：把 Type-C 放左边缘居中，去耦电容贴紧 U1，再布通 I2C..."></textarea>
+          <div class="composer-bar">
+            <label class="auto-toggle" title="关闭后仅分析规划，不执行任何画布修改">
+              <input type="checkbox" id="chkAutoExec" checked />
+              <span>自动改画布 (可回退)</span>
+            </label>
+            <div class="composer-btns">
+              <button class="btn danger hidden" id="btnStopRun" type="button" style="height:28px;">停止</button>
+              <button class="btn primary" id="btnSendChat" type="button" style="height:28px;padding:0 13px;">
+                <span>发送</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="22" y1="2" x2="11" y2="13"></line>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
         <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
       </div>
     </section>
 
-    <!-- Panel 2: Clean 4-in-1 Practical Tools -->
+    <!-- Panel 2: Practical 4-in-1 Tools -->
     <section class="panel" id="panel-tools">
-      <div class="tools-scroll">
-        <!-- Card 1: One-Click Audit & Safe Fix -->
+      <div class="scroll-body">
+        <!-- Card 1: Audit + Apple-Health Circular Score Ring -->
         <div class="card">
           <div class="card-hdr">
             <div>
               <div class="card-title">1. 一键体检 &amp; 安全修板</div>
               <div class="card-sub">查 DRC、收费微孔(&lt;0.30mm)、倒置丝印与基础库省费</div>
             </div>
-            <button class="btn primary" id="btnToolAudit" type="button">一键整板体检</button>
+            <button class="btn primary" id="btnToolAudit" type="button">一键体检</button>
           </div>
-          <div class="kpi-row">
-            <div class="kpi-box">
-              <div class="kpi-lbl">健康评分</div>
-              <div class="kpi-val" id="toolScore">-</div>
+          <div class="score-hero">
+            <div class="ring-box">
+              <svg viewBox="0 0 48 48" width="56" height="56" aria-hidden="true">
+                <circle cx="24" cy="24" r="20" fill="none" stroke="#E2E8F0" stroke-width="4.5"></circle>
+                <circle id="toolRingProgress" cx="24" cy="24" r="20" fill="none" stroke="#CBD5E1" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="125.66" stroke-dashoffset="125.66" transform="rotate(-90 24 24)"></circle>
+              </svg>
+              <div class="ring-center num" id="toolRingText">-</div>
             </div>
-            <div class="kpi-box">
-              <div class="kpi-lbl">预计可省</div>
-              <div class="kpi-val" id="toolSavings">-</div>
-            </div>
-            <div class="kpi-box">
-              <div class="kpi-lbl">待修问题</div>
-              <div class="kpi-val" id="toolIssues">-</div>
+            <div class="kpi-grid">
+              <div class="kpi-cell">
+                <div class="kpi-lbl">评级</div>
+                <div class="kpi-val" id="toolScore">-</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-lbl">预计可省</div>
+                <div class="kpi-val" id="toolSavings">-</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-lbl">待修项</div>
+                <div class="kpi-val" id="toolIssues">-</div>
+              </div>
             </div>
           </div>
           <div class="radar-wrap" id="toolRadarWrap"></div>
           <div class="notice hidden" id="toolAuditNotice"></div>
           <div class="findings-list" id="toolFindingsList"></div>
           <div class="btn-row">
-            <button class="btn" id="btnToolFixSafe" type="button">一键修收费孔与丝印</button>
+            <button class="btn" id="btnToolFixSafe" type="button">修收费孔与丝印</button>
             <button class="btn" id="btnToolExportHtml" type="button">导出离线报告</button>
             <button class="btn" id="btnToolClearMark" type="button">清除标红</button>
           </div>
         </div>
 
-        <!-- Card 2: Impedance Quick Calc & Rule Injection -->
+        <!-- Card 2: Impedance Quick Calc -->
         <div class="card">
-          <div class="card-hdr">
-            <div>
-              <div class="card-title">2. 阻抗线宽速算 &amp; 写规则</div>
-              <div class="card-sub" id="impCardSub">22 套嘉立创真实叠层单源同步</div>
-            </div>
+          <div>
+            <div class="card-title">2. 阻抗线宽速算 &amp; 写规则</div>
+            <div class="card-sub" id="impCardSub">22 套嘉立创真实叠层单源同步</div>
           </div>
           <select id="stackupSelect" aria-label="选择嘉立创叠层"></select>
           <div class="seg-group" id="impModeGroup">
@@ -1037,14 +1463,14 @@
             <button class="seg-btn" type="button" data-sim-mode="diff100">100Ω ETH</button>
           </div>
           <div class="big-readout">
-            <span class="big-num" id="impWidthMil">- mil</span>
-            <span class="big-sub" id="impWidthMeta">- mm · - Ω</span>
+            <span class="big-num num" id="impWidthMil">- mil</span>
+            <span class="big-sub num" id="impWidthMeta">- mm · - Ω</span>
           </div>
           <div class="svg-box" id="stackupSvgWrap"></div>
           <div class="slider-row">
             <span>线宽微调</span>
             <input type="range" id="simWidthSlider" min="3.5" max="45" step="0.1" value="13.0" />
-            <span id="simWidthVal" style="font-family:var(--font-mono);width:56px;text-align:right;">13.0 mil</span>
+            <span class="mono" id="simWidthVal" style="width:58px;text-align:right;">13.0 mil</span>
           </div>
           <div class="notice hidden" id="impNotice"></div>
           <button class="btn primary full" id="btnInjectRules" type="button">一键灌入当前 PCB 规则</button>
@@ -1054,9 +1480,12 @@
         <div class="card">
           <div>
             <div class="card-title">3. 工艺快捷助手</div>
-            <div class="card-sub">默认免费工艺参数，一键执行且支持撤回</div>
+            <div class="card-sub">默认免费工艺参数，每次执行自动记入「历史回退」</div>
           </div>
           <div class="quick-row">
+            <span class="icon-tile sm emerald" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="7"></circle><circle cx="12" cy="12" r="2.5"></circle></svg>
+            </span>
             <div class="quick-row-text">
               <div class="quick-row-title">生成缝合地孔 (12/20mil 免费孔)</div>
               <div class="quick-row-sub">沿板框四周按 200mil 间距打 GND 过孔</div>
@@ -1064,6 +1493,9 @@
             <button class="btn" id="btnQuickStitch" type="button">执行</button>
           </div>
           <div class="quick-row">
+            <span class="icon-tile sm gold" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"></rect><line x1="4" y1="20" x2="20" y2="4"></line></svg>
+            </span>
             <div class="quick-row-text">
               <div class="quick-row-title">晶振/电感加 L1 禁铺区</div>
               <div class="quick-row-sub">识别 Y/X/L 器件并在顶层生成禁铺铜框</div>
@@ -1071,6 +1503,9 @@
             <button class="btn" id="btnQuickKeepout" type="button">执行</button>
           </div>
           <div class="quick-row">
+            <span class="icon-tile sm cobalt" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h10M4 17h12"></path></svg>
+            </span>
             <div class="quick-row-text">
               <div class="quick-row-title">排针语义丝印标脚</div>
               <div class="quick-row-sub">给排针/端子外侧自动标注 GND/5V/TX/RX</div>
@@ -1098,6 +1533,35 @@
         </div>
       </div>
     </section>
+
+    <!-- Panel 3: Dedicated Rollback & Checkpoint Timeline -->
+    <section class="panel" id="panel-history">
+      <div class="scroll-body">
+        <div class="card">
+          <div>
+            <div class="card-title">画布操作回退中心</div>
+            <div class="card-sub">每次布局、贴脚、布线与修复都会自动记录快照，支持逐级回退或一键还原至操作前状态。</div>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" id="btnHistUndoLast" type="button" disabled>撤回最近一步</button>
+            <button class="btn danger" id="btnHistRevertAll" type="button" disabled>全部恢复初始</button>
+          </div>
+          <button class="btn full" id="btnHistNativeUndo" type="button">执行嘉立创原生撤回 (Ctrl+Z)</button>
+          <div class="notice hidden" id="historyNotice"></div>
+        </div>
+
+        <div id="historyList" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="history-empty">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"></circle>
+              <polyline points="12 7 12 12 15 15"></polyline>
+            </svg>
+            <div>暂无画布修改记录</div>
+            <div style="font-size:11px;color:var(--aef-ink-4);">当你执行布局、去耦贴脚、扇出、布线或工艺修复后，每一步都会自动出现在这里支持回退。</div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- Settings Modal -->
@@ -1105,7 +1569,12 @@
     <div class="modal-card">
       <div class="modal-hdr">
         <span class="modal-title" id="settingsTitle">模型连接设置</span>
-        <button class="icon-btn square" id="btnCloseSettings" type="button" aria-label="关闭设置"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
+        <button class="icon-btn" id="btnCloseSettings" type="button" aria-label="关闭设置">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
 
       <div class="mode-switch">
@@ -1113,8 +1582,7 @@
         <button class="mode-opt" type="button" data-conn-mode="proxy">本机代理（免跨域）</button>
       </div>
 
-      <!-- Direct Mode -->
-      <div id="directFields" style="display:flex;flex-direction:column;gap:8px;">
+      <div id="directFields" style="display:flex;flex-direction:column;gap:9px;">
         <div class="field">
           <label for="cfgPreset">模型预设</label>
           <select id="cfgPreset"></select>
@@ -1134,8 +1602,7 @@
         <div class="notice">需在扩展管理勾选「允许外部交互」；若该接口不支持浏览器 CORS 跨域，请切换到「本机代理」。</div>
       </div>
 
-      <!-- Proxy Mode -->
-      <div id="proxyFields" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+      <div id="proxyFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
         <div class="field">
           <label for="cfgStudioUrl">本机 Studio 地址</label>
           <input id="cfgStudioUrl" type="url" placeholder="http://127.0.0.1:18432" />
@@ -1148,7 +1615,7 @@
           <input type="checkbox" id="cfgUseStudioProfile" checked />
           <span>直接复用本机 Studio 已配置的模型（推荐）</span>
         </label>
-        <div id="proxyOverrideFields" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+        <div id="proxyOverrideFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
           <div class="field">
             <label for="cfgProxyBaseUrl">覆盖 API 地址（可选）</label>
             <input id="cfgProxyBaseUrl" type="url" placeholder="https://..." />
