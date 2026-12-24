@@ -129,7 +129,7 @@ def test_v4_extension_physics_radar_report_and_markdown() -> None:
     assert "COCKPIT_PHYSICS_OK" in proc.stdout
 
 
-def test_v4_copilot_presets_tools_parser_and_planners() -> None:
+def test_v4_copilot_presets_tools_parser_and_engine_bridge() -> None:
     script = (
         "const assert = require('node:assert/strict');"
         f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
@@ -139,67 +139,37 @@ def test_v4_copilot_presets_tools_parser_and_planners() -> None:
         "assert.equal(core.buildLlmEndpointUrl('https://example.com/v1/chat/completions').url, 'https://example.com/v1/chat/completions');"
         "assert.equal(core.buildLlmEndpointUrl('ftp://bad.host').ok, false);"
         "assert.equal(core.buildLlmEndpointUrl('').ok, false);"
-        "assert.ok(Array.isArray(core.COPILOT_TOOLS) && core.COPILOT_TOOLS.length >= 20);"
-        "const toolNames = new Set(core.COPILOT_TOOLS.map(t => t.function.name));"
-        "['manage_project_and_docs','search_lcsc_devices','place_schematic_components','wire_schematic','run_schematic_drc_and_sync_to_pcb','create_or_resize_board_outline','manage_copper_pour','export_manufacturing_pack'].forEach(n => assert.ok(toolNames.has(n), 'missing tool ' + n));"
-        "const orth = core.planSchOrthogonalWire({x:100,y:100,rotation:0},{x:300,y:200,rotation:180},{stubLen:20});"
-        "assert.ok(orth.length >= 6 && orth.length % 2 === 0);"
-        "for (let i = 0; i + 3 < orth.length; i += 2) { assert.ok(orth[i] === orth[i+2] || orth[i+1] === orth[i+3], 'non-orthogonal segment in ' + JSON.stringify(orth)); }"
-        "const rrPoly = core.buildRoundedRectOutlinePoly(1000, -1000, 1600, 1000, 60);"
-        "assert.ok(Array.isArray(rrPoly) && rrPoly.includes('ARC') && rrPoly.length >= 16);"
-        "const rectPoly = core.buildRoundedRectOutlinePoly(0, 0, 1000, 800, 0);"
-        "assert.equal(rectPoly[2], 'L');"
-        "const pNative = core.parseLlmResponse({choices:[{message:{content:'checking',tool_calls:[{id:'tc1',function:{name:'move_components',arguments:'{\"moves\":[{\"designator\":\"C1\",\"x\":100,\"y\":200}]}'}}]}}],usage:{total_tokens:42}});"
+        "assert.ok(Array.isArray(core.LOCAL_SURGICAL_TOOLS) && core.LOCAL_SURGICAL_TOOLS.length >= 5);"
+        "const toolNames = new Set(core.LOCAL_SURGICAL_TOOLS.map(t => t.function.name));"
+        "['run_drc_and_dfm_audit','apply_safe_fixes','highlight_and_locate','inspect_schematic_and_export_pins','sync_epro2_to_engine','import_epro2_from_engine'].forEach(n => assert.ok(toolNames.has(n), 'missing tool ' + n));"
+        "assert.equal(core.COPILOT_TOOLS, undefined, 'legacy blind-drawing COPILOT_TOOLS must be removed');"
+        "assert.ok(core.formatEngineToolLabel('eda_sch_build').includes('Carbon-A4'));"
+        "assert.ok(core.formatEngineToolLabel('eda_pcb_route').includes('Freerouting'));"
+        "assert.ok(core.formatEngineToolLabel('eda_pcb_audit').includes('15'));"
+        "assert.equal(core.formatEngineToolLabel('custom_unknown_tool'), 'custom_unknown_tool');"
+        "const pNative = core.parseLlmResponse({choices:[{message:{content:'checking',tool_calls:[{id:'tc1',function:{name:'apply_safe_fixes',arguments:'{\"actions\":[\"fix_microvias\"]}'}}]}}],usage:{total_tokens:42}});"
         "assert.equal(pNative.toolCalls.length, 1);"
-        "assert.equal(pNative.toolCalls[0].name, 'move_components');"
-        "assert.equal(pNative.toolCalls[0].args.moves[0].designator, 'C1');"
-        "const pFence = core.parseLlmResponse({choices:[{message:{content:'plan\\n```tool_call\\n{\"name\":\"run_fanout\",\"arguments\":{\"designators\":[\"U1\"]}}\\n```\\ndone'}}]});"
+        "assert.equal(pNative.toolCalls[0].name, 'apply_safe_fixes');"
+        "assert.deepEqual(pNative.toolCalls[0].args.actions, ['fix_microvias']);"
+        "const pFence = core.parseLlmResponse({choices:[{message:{content:'plan\\n```tool_call\\n{\"name\":\"run_drc_and_dfm_audit\",\"arguments\":{\"include_bom\":true}}\\n```\\ndone'}}]});"
         "assert.equal(pFence.toolCalls.length, 1);"
-        "assert.equal(pFence.toolCalls[0].name, 'run_fanout');"
-        "assert.deepEqual(pFence.toolCalls[0].args.designators, ['U1']);"
+        "assert.equal(pFence.toolCalls[0].name, 'run_drc_and_dfm_audit');"
         "assert.ok(!pFence.content.includes('tool_call'));"
-        "const comps = ["
-        "  {designator:'U1', name:'STM32F407', footprint:'LQFP100', x:1500, y:1000},"
-        "  {designator:'U2', name:'AMS1117-3.3 LDO', footprint:'SOT223', x:400, y:1400},"
-        "  {designator:'J1', name:'USB TYPE-C', footprint:'TYPE-C-16P', x:100, y:1000},"
-        "  {designator:'J2', name:'PINHDR-4P', footprint:'HDR-1X4', x:2600, y:1000},"
-        "  {designator:'C1', name:'100nF', footprint:'C0402', x:2400, y:300},"
-        "  {designator:'Y1', name:'8MHz', footprint:'HC49', x:2200, y:1600},"
-        "  {designator:'R1', name:'10k', footprint:'R0402', x:1800, y:1600}"
-        "];"
-        "const pins = {"
-        "  U1: [{number:'1',net:'3V3',x:1300,y:1100},{number:'2',net:'HSE_IN',x:1700,y:1050},{number:'3',net:'GND',x:1300,y:900},{number:'4',net:'PA0',x:1500,y:1200},{number:'5',net:'PA1',x:1500,y:800},{number:'6',net:'NRST',x:1650,y:1150}],"
-        "  C1: [{number:'1',net:'3V3',x:2380,y:300},{number:'2',net:'GND',x:2420,y:300}],"
-        "  Y1: [{number:'1',net:'HSE_IN',x:2150,y:1600},{number:'2',net:'GND',x:2250,y:1600}],"
-        "  R1: [{number:'1',net:'NRST',x:1780,y:1600},{number:'2',net:'3V3',x:1820,y:1600}]"
-        "};"
-        "const bbox = {minX:0, maxX:3000, minY:0, maxY:2000};"
-        "const dec = core.planDecouplingPlacement({components:comps, pinsByDesignator:pins, bbox});"
-        "assert.equal(dec.moves.length, 2);"
-        "const c1m = dec.moves.find(m => m.designator==='C1');"
-        "assert.ok(Math.hypot(c1m.x - 1300, c1m.y - 1100) < 260, 'C1 should snap near U1 3V3 pin');"
-        "const fp = core.planModularFloorplan({components:comps, pinsByDesignator:pins, bbox, marginMil:120});"
-        "assert.equal(fp.moves.length, comps.length);"
-        "fp.moves.forEach(m => { assert.ok(m.x >= 120 && m.x <= 2880 && m.y >= 120 && m.y <= 1880, 'out of bounds ' + JSON.stringify(m)); });"
-        "const j1m = fp.moves.find(m => m.designator==='J1');"
-        "assert.ok(j1m.x <= 250, 'USB connector should snap to left edge');"
-        "const multiCap = core.planDecouplingPlacement({"
-        "  components:[{designator:'U1',name:'MCU',footprint:'LQFP48',x:1500,y:1000},{designator:'C1',name:'100nF',footprint:'C0402',x:100,y:100},{designator:'C2',name:'100nF',footprint:'C0402',x:200,y:100}],"
-        "  pinsByDesignator:{"
-        "    U1:[{number:'1',net:'3V3',x:1300,y:1100},{number:'2',net:'3V3',x:1700,y:900},{number:'3',net:'GND',x:1300,y:900},{number:'4',net:'PA0',x:1500,y:1200},{number:'5',net:'PA1',x:1500,y:800},{number:'6',net:'PA2',x:1700,y:1100}],"
-        "    C1:[{number:'1',net:'3V3',x:90,y:100},{number:'2',net:'GND',x:110,y:100}],"
-        "    C2:[{number:'1',net:'3V3',x:190,y:100},{number:'2',net:'GND',x:210,y:100}]"
-        "  }, bbox"
-        "});"
-        "assert.equal(multiCap.moves.length, 2);"
-        "assert.ok(Math.hypot(multiCap.moves[0].x - multiCap.moves[1].x, multiCap.moves[0].y - multiCap.moves[1].y) > 250, 'caps should spread across distinct VDD pins');"
-        "const segs = core.planManhattan45Route({x:0,y:0},{x:100,y:40});"
-        "assert.equal(segs.length, 2);"
-        "assert.equal(Math.abs(segs[0].x2 - segs[0].x1), Math.abs(segs[0].y2 - segs[0].y1), 'first segment should be 45 deg');"
-        "assert.equal(segs[1].x2, 100); assert.equal(segs[1].y2, 40);"
-        "const straight = core.planManhattan45Route({x:10,y:20},{x:10,y:90});"
-        "assert.equal(straight.length, 1);"
-        "console.log('COPILOT_ENGINE_OK');"
+        "console.log('ENGINE_THIN_CLIENT_OK');"
     )
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
-    assert "COPILOT_ENGINE_OK" in proc.stdout
+    assert "ENGINE_THIN_CLIENT_OK" in proc.stdout
+
+
+def test_v4_extension_forbids_native_autoroute_and_blind_sch_draw() -> None:
+    banned_tokens = (
+        "startAutoRouting",
+        "autoRouting",
+        "startAutoLayout",
+        "sch_PrimitiveComponent.create",
+        "sch_PrimitiveWire.create",
+    )
+    for fname in ("app_core.js", "app_ui.js", "index.html"):
+        text = (EXT_DIR / "iframe" / fname).read_text(encoding="utf-8")
+        for tok in banned_tokens:
+            assert tok not in text, f"Forbidden token {tok!r} found in extension/iframe/{fname}"

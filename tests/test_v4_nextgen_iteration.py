@@ -72,7 +72,20 @@ def test_dual_mode_prompt_tools_and_compact_feedback(tmp_path: Path) -> None:
     free_tools = get_tools_for_stage("requirements", copilot_mode="free")
     strict_tools = get_tools_for_stage("requirements", copilot_mode="strict")
     assert len(free_tools) == len(FREE_MODE_POWER_TOOLS)
-    assert len(free_tools) == 24
+    assert len(free_tools) >= 35
+    free_names = {t["name"] for t in free_tools}
+    for must_have in (
+        "eda_sch_build",
+        "eda_sch_audit",
+        "eda_pcb_place",
+        "eda_pcb_route",
+        "eda_ground_stitch",
+        "eda_pcb_silk_align",
+        "eda_client_verify",
+        "eda_client_project",
+        "eda_blocks_list",
+    ):
+        assert must_have in free_names, f"missing {must_have} in FREE_MODE_POWER_TOOLS"
     assert len(strict_tools) <= 12
 
     # Verbose audit payload must be condensed to summary + prioritized top_findings

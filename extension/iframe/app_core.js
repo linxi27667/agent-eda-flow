@@ -2228,202 +2228,16 @@
     return { ok: true, url };
   }
 
-  const COPILOT_TOOLS = [
-    {
-      type: "function",
-      function: {
-        name: "get_board_overview",
-        description: "读取当前嘉立创 EDA 激活文档概览（PCB 或原理图名称、板框尺寸 mil/mm、铜层数、器件总数、未布飞线数、选中器件、网络统计）。动手修改前务必先调用。",
-        parameters: { type: "object", properties: {} },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "list_components",
-        description: "列出 PCB/原理图器件清单及当前坐标(mil)、角度、层、封装和器件值，支持按关键字或位号筛选。",
-        parameters: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "按位号/封装/名称子串筛选，可选" },
-            designators: { type: "array", items: { type: "string" }, description: "精确位号列表，可选" },
-            layer: { type: "string", enum: ["top", "bottom", "all"], description: "筛选顶层/底层，可选" },
-            limit: { type: "number", description: "最多返回条数，默认 60" },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "get_component_pins",
-        description: "查询指定器件列表的真实焊盘/引脚绝对坐标(mil)、编号和网络名，用于精准贴脚布局或手工布短线。",
-        parameters: {
-          type: "object",
-          properties: {
-            designators: { type: "array", items: { type: "string" }, description: "位号数组，如 ['U1','C1','Y1']" },
-          },
-          required: ["designators"],
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "list_unrouted_ratlines",
-        description: "读取当前 PCB 未布通飞线列表（网络名、起终点 mil 坐标、长度 mil），用于决定分批布线策略。",
-        parameters: {
-          type: "object",
-          properties: {
-            net: { type: "string", description: "只查看指定网络，可选" },
-            limit: { type: "number", description: "最多返回条数，默认 80" },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "move_components",
-        description: "移动、旋转或翻面 PCB 上的指定器件。坐标支持 mil（默认）或 mm，自动打包进可撤回命令组。",
-        parameters: {
-          type: "object",
-          properties: {
-            moves: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  designator: { type: "string" },
-                  x: { type: "number" },
-                  y: { type: "number" },
-                  rotation: { type: "number", description: "绝对角度（度），可选" },
-                  layer: { type: "number", description: "1=顶层, 2=底层，可选" },
-                },
-                required: ["designator", "x", "y"],
-              },
-            },
-            unit: { type: "string", enum: ["mil", "mm"], description: "坐标单位，默认 mil" },
-          },
-          required: ["moves"],
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "auto_place_by_modules",
-        description: "按工程规则自动整理 PCB 布局：decouple_and_crystal 将去耦电容和晶振贴紧主控引脚；modular_floorplan 按接口贴边/电源区/主控核心区/外围就近重排；native_auto_layout 调用嘉立创原生自动布局引擎。",
-        parameters: {
-          type: "object",
-          properties: {
-            mode: {
-              type: "string",
-              enum: ["decouple_and_crystal", "modular_floorplan", "native_auto_layout"],
-            },
-            margin_mil: { type: "number", description: "板边安全边距 mil，默认 120" },
-          },
-          required: ["mode"],
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "route_traces",
-        description: "在 PCB 画布上精准画导线、打过孔，或按 connect_nets 自动用 45° 倒角短线直连同网未布飞线。",
-        parameters: {
-          type: "object",
-          properties: {
-            segments: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  net: { type: "string" },
-                  layer: { type: "number", description: "1=顶层, 2=底层" },
-                  x1: { type: "number" },
-                  y1: { type: "number" },
-                  x2: { type: "number" },
-                  y2: { type: "number" },
-                  width_mil: { type: "number" },
-                },
-                required: ["net", "layer", "x1", "y1", "x2", "y2"],
-              },
-            },
-            vias: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  net: { type: "string" },
-                  x: { type: "number" },
-                  y: { type: "number" },
-                  hole_mil: { type: "number" },
-                  dia_mil: { type: "number" },
-                },
-                required: ["net", "x", "y"],
-              },
-            },
-            connect_nets: {
-              type: "array",
-              description: "自动将指定网络的短飞线以 45° 倒角折线直连",
-              items: {
-                type: "object",
-                properties: {
-                  net: { type: "string" },
-                  width_mil: { type: "number" },
-                  layer: { type: "number" },
-                },
-                required: ["net"],
-              },
-            },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "run_native_autoroute",
-        description: "调用嘉立创 EDA Pro 原生自动布线引擎批量布线，支持先布指定关键网络并实时返回布通率。",
-        parameters: {
-          type: "object",
-          properties: {
-            nets: { type: "array", items: { type: "string" }, description: "仅布这些网络；省略则全板未布网" },
-            ignore_nets: { type: "array", items: { type: "string" }, description: "忽略网络（如 GND 留给铺铜）" },
-            keep_existing: { type: "boolean", description: "保留已有导线/过孔，默认 true" },
-            optimization: { type: "string", enum: ["completion", "faster"], description: "优先布通率或速度" },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "run_fanout",
-        description: "调用嘉立创原生自动扇出接口，给 QFP/BGA/QFN 主控器件批量打免费过孔扇出。",
-        parameters: {
-          type: "object",
-          properties: {
-            designators: { type: "array", items: { type: "string" }, description: "目标器件位号数组，如 ['U1']" },
-            fanout_type: { type: "string", enum: ["Outward", "BGA", "OutOrIn"], description: "扇出方向，默认 Outward" },
-            via_hole_mil: { type: "number", description: "过孔内径 mil，默认 12（免费工艺）" },
-            via_dia_mil: { type: "number", description: "过孔外径 mil，默认 20" },
-          },
-          required: ["designators"],
-        },
-      },
-    },
+  const LOCAL_SURGICAL_TOOLS = [
     {
       type: "function",
       function: {
         name: "run_drc_and_dfm_audit",
-        description: "执行 PCB 实时 DRC 检查并汇总收费微孔(<0.30mm)、倒置丝印、板框超免费尺寸等 DFM/省费问题。",
+        description: "离线执行当前 PCB 实时 DRC 与 DFM/省费体检（收费微孔<0.30mm、倒置丝印、板框尺寸）。",
         parameters: {
           type: "object",
           properties: {
-            include_bom: { type: "boolean", description: "是否同时检查 BOM 可换基础库省费项，默认 true" },
+            include_bom: { type: "boolean", description: "是否同时检查基础库可替省费项，默认 true" },
           },
         },
       },
@@ -2432,7 +2246,7 @@
       type: "function",
       function: {
         name: "apply_safe_fixes",
-        description: "一键执行安全可撤回的 PCB 工艺修复项：fix_microvias(收费孔扩至12/20mil)、fix_silkscreen(扶正倒置丝印)、add_stitch_vias(四周补缝合地孔)、add_keepout(晶振/电感L1禁铺铜)、inject_impedance_rules(注入差分/等长规则)、label_header_pins(排针语义丝印标脚)。",
+        description: "执行安全可撤回的局域工艺修复：fix_microvias、fix_silkscreen、add_stitch_vias、add_keepout、inject_impedance_rules、label_header_pins。",
         parameters: {
           type: "object",
           properties: {
@@ -2450,7 +2264,7 @@
                 ],
               },
             },
-            stackup: { type: "string", description: "叠层代号，可选，默认 JLC04161H-7628" },
+            stackup: { type: "string" },
           },
           required: ["actions"],
         },
@@ -2476,11 +2290,11 @@
       type: "function",
       function: {
         name: "inspect_schematic_and_export_pins",
-        description: "扫描当前原理图网表检查单端悬空网、拼写相似错误，并可选生成 C11 board_pins.h 引脚头文件预览。",
+        description: "扫描当前原理图网表检查单端悬空网、拼写相似错误，并生成 C11 board_pins.h 引脚头文件。",
         parameters: {
           type: "object",
           properties: {
-            export_header: { type: "boolean", description: "是否生成 board_pins.h 内容，默认 true" },
+            export_header: { type: "boolean" },
           },
         },
       },
@@ -2488,213 +2302,70 @@
     {
       type: "function",
       function: {
-        name: "manage_project_and_docs",
-        description: "管理嘉立创 EDA 工程与文档标签页：查看工程状态、新建隔离测试工程、打开或切换到原理图/PCB、保存当前文档。即使停留在开始页也可调用。",
-        parameters: {
-          type: "object",
-          properties: {
-            action: {
-              type: "string",
-              enum: ["get_status", "create_project", "open_schematic", "open_pcb", "save_current"],
-            },
-            project_name: { type: "string", description: "新建工程名（仅 create_project 使用）" },
-          },
-          required: ["action"],
-        },
+        name: "sync_epro2_to_engine",
+        description: "将当前打开的嘉立创工程导出为 .epro2 上传至本机 AgentEDA-Flow 引擎进行深度审计或规则布局布线。",
+        parameters: { type: "object", properties: {} },
       },
     },
     {
       type: "function",
       function: {
-        name: "search_lcsc_devices",
-        description: "在嘉立创 EDA 专业版官方系统库 (SYS_LIB) 中批量按立创 C 编号或关键词检索真实器件（推荐一次传入 lcsc_ids 或 queries 数组减少轮数），返回 uuid、library_uuid、封装名与供应商编号。",
+        name: "import_epro2_from_engine",
+        description: "从本机 AgentEDA-Flow 引擎导回已编译/已布线的 .epro2 工程并在嘉立创 EDA 中打开。",
         parameters: {
           type: "object",
           properties: {
-            lcsc_ids: { type: "array", items: { type: "string" }, description: "立创 C 编号数组，如 ['C2765186','C6186','C15850','C14663','C21190','C25804','C2286','C124375']" },
-            queries: { type: "array", items: { type: "string" }, description: "批量关键词数组（最多 8 个），一次查完所有器件，如 ['TYPE-C 6P','AMS1117-3.3','10uF 0805']" },
-            query: { type: "string", description: "单个关键词搜索（可选）" },
-            limit: { type: "number", description: "每个关键词最多返回条数，默认 2" },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "place_schematic_components",
-        description: "在当前原理图画布批量放置真实立创/系统库器件（SCH 坐标单位为 10mil），并自动返回每颗器件的真实位号与所有引脚绝对坐标 (pinNumber, pinName, x, y, rotation)，严禁猜测引脚坐标。",
-        parameters: {
-          type: "object",
-          properties: {
-            items: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  lcsc: { type: "string", description: "立创 C 编号，如 C6186" },
-                  uuid: { type: "string", description: "器件 UUID（可选，与 lcsc 二选一）" },
-                  library_uuid: { type: "string", description: "所属库 UUID（可选）" },
-                  x: { type: "number", description: "原理图 X 坐标 (10mil 网格，推荐整 10/20)" },
-                  y: { type: "number", description: "原理图 Y 坐标 (10mil 网格，推荐整 10/20)" },
-                  rotation: { type: "number", description: "旋转角度，默认 0" },
-                  mirror: { type: "boolean", description: "是否镜像，默认 false" },
-                  designator: { type: "string", description: "指定位号如 U1/R1/C1，可选" },
-                  name: { type: "string", description: "器件名称/阻容值显示文本，可选" },
-                },
-                required: ["x", "y"],
-              },
-            },
-          },
-          required: ["items"],
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "wire_schematic",
-        description: "在当前原理图画布上按符号引用（如 'U1.3' 到 'C1.1'）自动正交连线、放置电源/地网络标识（Power/Ground/AnalogGround/ProtectGround）与网络端口（IN/OUT/BI），或绘制正交折线/文本说明。",
-        parameters: {
-          type: "object",
-          properties: {
-            connections: {
-              type: "array",
-              description: "用 '位号.引脚号' 连接两脚，自动读取真实引脚坐标并走正交 L/Z 折线",
-              items: {
-                type: "object",
-                properties: {
-                  from: { type: "string", description: "如 'U1.3'" },
-                  to: { type: "string", description: "如 'C1.1'" },
-                  net: { type: "string", description: "网络名（可选）" },
-                },
-                required: ["from", "to"],
-              },
-            },
-            net_flags: {
-              type: "array",
-              description: "给指定引脚引出短桩线并放置电源/地旗标",
-              items: {
-                type: "object",
-                properties: {
-                  pin: { type: "string", description: "如 'U1.1' 或 'C1.2'" },
-                  kind: { type: "string", enum: ["Power", "Ground", "AnalogGround", "ProtectGround"] },
-                  net: { type: "string", description: "网络名，如 '+5V'、'3V3'、'GND'" },
-                  stub_len: { type: "number", description: "引出短桩长度，默认 20 (SCH 单位)" },
-                },
-                required: ["pin", "kind", "net"],
-              },
-            },
-            net_ports: {
-              type: "array",
-              description: "给指定引脚引出短桩线并放置网络端口",
-              items: {
-                type: "object",
-                properties: {
-                  pin: { type: "string" },
-                  direction: { type: "string", enum: ["IN", "OUT", "BI"] },
-                  net: { type: "string" },
-                  stub_len: { type: "number" },
-                },
-                required: ["pin", "direction", "net"],
-              },
-            },
-            wires: {
-              type: "array",
-              description: "直接指定正交折线坐标数组 [x1,y1,x2,y2,...]（兜底）",
-              items: {
-                type: "object",
-                properties: {
-                  points: { type: "array", items: { type: "number" } },
-                  net: { type: "string" },
-                },
-                required: ["points"],
-              },
-            },
-            labels: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  x: { type: "number" },
-                  y: { type: "number" },
-                  text: { type: "string" },
-                },
-                required: ["x", "y", "text"],
-              },
-            },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "run_schematic_drc_and_sync_to_pcb",
-        description: "执行原理图 DRC 与器件重叠检测；当 sync_to_pcb=true 时，自动打开或创建关联 PCB 并执行原理图导入变更 (importChanges)，将所有器件与网络同步到 PCB。",
-        parameters: {
-          type: "object",
-          properties: {
-            strict: { type: "boolean", description: "是否启用严格模式 DRC，默认 false" },
-            sync_to_pcb: { type: "boolean", description: "是否同时打开/创建 PCB 并导入原理图变更，默认 false" },
-          },
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "create_or_resize_board_outline",
-        description: "在当前 PCB 板框层 (Layer 11) 创建或替换为指定毫米尺寸的矩形/圆角板框。",
-        parameters: {
-          type: "object",
-          properties: {
-            width_mm: { type: "number", description: "板宽 (mm)" },
-            height_mm: { type: "number", description: "板高 (mm)" },
-            corner_radius_mm: { type: "number", description: "圆角半径 (mm)，默认 1.5" },
-            center_x_mil: { type: "number", description: "中心 X (mil)，可选，默认取当前器件中心或 1000" },
-            center_y_mil: { type: "number", description: "中心 Y (mil)，可选，默认取当前器件中心或 -1000" },
-            replace_existing: { type: "boolean", description: "是否移除旧板框，默认 true" },
-          },
-          required: ["width_mm", "height_mm"],
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "manage_copper_pour",
-        description: "在当前 PCB 顶层/底层创建实心覆铜边框并重建所有覆铜填充（默认 GND，缩进板框 15mil）。",
-        parameters: {
-          type: "object",
-          properties: {
-            action: { type: "string", enum: ["create_and_rebuild", "rebuild_all"] },
-            layers: { type: "array", items: { type: "number" }, description: "铜层 ID 数组，默认 [1, 2]" },
-            net: { type: "string", description: "铺铜网络名，默认 'GND'" },
-            inset_mil: { type: "number", description: "相对板框内缩距离 (mil)，默认 15" },
-            preserve_silos: { type: "boolean", description: "是否保留孤岛，默认 false" },
-          },
-          required: ["action"],
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "export_manufacturing_pack",
-        description: "执行 DRC/DFM 摘要并按需导出 Gerber、贴片坐标 (PnP)、离线健康报告 HTML 或 board_pins.h。",
-        parameters: {
-          type: "object",
-          properties: {
-            formats: {
-              type: "array",
-              items: { type: "string", enum: ["gerber", "pnp", "health_html", "board_pins"] },
-            },
+            open_doc: { type: "string", enum: ["pcb", "sch"] },
           },
         },
       },
     },
   ];
+
+  const ENGINE_TOOL_LABELS = {
+    studio_ask_user: "发起结构化追问",
+    studio_emit_plan_gate: "提交方案计划门",
+    studio_ledger_update: "更新需求账本",
+    studio_selection_update: "更新选型记录",
+    studio_part_fact_query: "检索器件实证库",
+    studio_part_fact_save: "沉淀器件实证",
+    studio_datasheet_slice: "切片查询数据手册",
+    eda_get_roadmap: "检查工程进度与路线图",
+    eda_detect_env: "检测本机 EDA 工具链",
+    eda_init_workspace: "初始化隔离工程目录",
+    eda_blocks_list: "浏览已验证 EMC 电路块",
+    eda_block_show: "查看电路块拓扑",
+    eda_parts_search: "检索立创基础库器件",
+    eda_lcsc_pins: "核验真实物理脚序",
+    eda_calc_impedance: "计算嘉立创叠层阻抗",
+    eda_pinmux_check: "校验 MCU PinMux 合法性",
+    eda_audit_netlist: "审计原理图网表电气规则",
+    eda_solve_physics: "校核功率/热/浪涌降额",
+    eda_plan_init: "PCB 架构与分区规划",
+    eda_sch_build: "Carbon-A4 原理图编译",
+    eda_sch_patch: "原理图增量 ECO 补丁",
+    eda_sch_panel: "生成右侧红字布局建议面板",
+    eda_sch_audit: "原理图 9 门禁视觉审计",
+    eda_pcb_place: "规则驱动模块化布局",
+    eda_pcb_route: "规则驱动 45°/Freerouting 布线",
+    eda_pcb_pour_and_fanout: "执行扇出与规范铺铜",
+    eda_ground_stitch: "无冲突缝合地孔",
+    eda_keepout_gen: "生成晶振/电感禁铺与铣槽",
+    eda_pcb_silk_align: "零压盘丝印对齐",
+    eda_audit_power_integrity: "IPC-2152 电源完整性审计",
+    eda_pcb_audit: "PCB 15 门禁工业审计",
+    eda_render_lens: "渲染 PCB 局部透视 SVG",
+    eda_client_verify: "嘉立创原生 DRC 闭环验证",
+    eda_client_project: "同步工程到工作区",
+    eda_client_open: "在嘉立创中打开工程",
+    eda_tapeout_signoff: "4 源投板签核核验",
+    eda_export_handoff: "导出固件交接包",
+  };
+
+  function formatEngineToolLabel(toolName) {
+    const k = String(toolName || "").trim();
+    return ENGINE_TOOL_LABELS[k] || k || "引擎工具";
+  }
 
   function _safeJsonParse(str) {
     if (str && typeof str === "object") return str;
@@ -3355,12 +3026,9 @@
     renderSafeMarkdownLite,
     LLM_PRESETS,
     buildLlmEndpointUrl,
-    COPILOT_TOOLS,
+    LOCAL_SURGICAL_TOOLS,
+    ENGINE_TOOL_LABELS,
+    formatEngineToolLabel,
     parseLlmResponse,
-    planDecouplingPlacement,
-    planModularFloorplan,
-    planManhattan45Route,
-    planSchOrthogonalWire,
-    buildRoundedRectOutlinePoly,
   };
 });

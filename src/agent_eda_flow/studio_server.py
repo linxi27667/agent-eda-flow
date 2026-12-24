@@ -39,7 +39,7 @@ from .agent_runtime import (
     STAGES,
     StudioProjectSession,
 )
-from .eda_client_bridge import open_project_in_client
+from .eda_client_bridge import export_project_to_epro2_bytes, open_project_in_client
 from .env_paths import detect_host_env, serialize_host_env
 from .llm_gateway import DEFAULT_CONFIG_DIR, ProfileStore, TransportFn, probe_profile
 from .mcp_server import TOOLS as MCP_TOOLS
@@ -400,7 +400,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     return False
             return True
 
-        def _read_chunked_body(self, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+        def _read_chunked_body(self, max_bytes: int = 24 * 1024 * 1024) -> bytes:
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -436,8 +436,8 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0:
                     return {}
-                if length > 8 * 1024 * 1024:
-                    raise ValueError("Payload too large (>8 MiB)")
+                if length > 24 * 1024 * 1024:
+                    raise ValueError("Payload too large (>24 MiB)")
                 raw = self.rfile.read(length)
             if not raw.strip():
                 return {}
@@ -515,6 +515,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                             "name": s.name,
                             "stage": s.state.get("stage", "requirements"),
                             "copilot_mode": s.state.get("copilot_mode", "free"),
+                            "active_board_path": s.state.get("active_board_path"),
                         }
                         for s in backend.sessions.values()
                     ]
@@ -531,8 +532,66 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "studio_version": STUDIO_VERSION,
                         "author": meta["author"],
                         "github_handle": meta["github_handle"],
+                        "engine_ready": True,
+                        "mcp_tools_count": len(MCP_TOOLS),
                         "active_model": active_model,
                         "projects": proj_rows,
+                    },
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/engine/poll":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                pid = (qs.get("project_id") or [""])[0].strip()
+                after_raw = (qs.get("after_id") or ["0"])[0]
+                try:
+                    after_id = max(0, int(after_raw))
+                except ValueError:
+                    after_id = 0
+                sess = backend.get_session(pid) if pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                events = sess.events.replay_since(after_id, limit=200)
+                last_id = max([after_id, *[int(e.get("id") or 0) for e in events]])
+                refs: list[str] = []
+                for ev in reversed(events):
+                    if ev.get("type") == "assistant_message":
+                        c_txt = str((ev.get("data") or {}).get("content") or "")
+                        if c_txt:
+                            refs, _ = _extract_plugin_suggestions(c_txt)
+                            break
+                snap = sess.snapshot()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "project_id": sess.project_id,
+                        "project_name": sess.name,
+                        "events": events,
+                        "last_event_id": last_id,
+                        "refs": refs,
+                        "snapshot": {
+                            "busy": bool(snap.get("busy")),
+                            "status": snap.get("status"),
+                            "stage": snap.get("stage"),
+                            "stage_label": snap.get("stage_label"),
+                            "copilot_mode": snap.get("copilot_mode"),
+                            "pending_question": snap.get("pending_question"),
+                            "plan_gate": snap.get("plan_gate"),
+                            "brake_state": snap.get("brake_state"),
+                            "usage": snap.get("usage"),
+                            "active_board_path": snap.get("active_board_path"),
+                            "has_exportable_board": bool(snap.get("has_exportable_board")),
+                            "issues_summary": snap.get("issues_summary"),
+                            "overall_verdict": snap.get("overall_verdict"),
+                        },
                     },
                     cors_plugin=True,
                 )
@@ -694,6 +753,408 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.CREATED, saved)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plugin/epro2/upload":
+                import base64 as _b64
+
+                b64_raw = str(body.get("base64") or "").strip()
+                if not b64_raw:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "MISSING_BASE64"},
+                        cors_plugin=True,
+                    )
+                    return
+                try:
+                    raw_bytes = _b64.b64decode(b64_raw, validate=True)
+                except Exception:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_BASE64"},
+                        cors_plugin=True,
+                    )
+                    return
+                if not raw_bytes.startswith(b"PK\x03\x04"):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_EPRO2_ZIP_MAGIC"},
+                        cors_plugin=True,
+                    )
+                    return
+
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                raw_name = str(body.get("name") or body.get("filename") or "EasyEDA_Board").strip()
+                stem = _safe_slug(Path(raw_name).stem or raw_name)
+                if sess is None:
+                    sess = backend.create_or_open_project(name=Path(raw_name).stem or stem)
+                target_file = (sess.project_dir / f"{stem}.epro2").resolve()
+                if not _is_within(target_file, sess.project_dir):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "INVALID_TARGET_PATH"},
+                        cors_plugin=True,
+                    )
+                    return
+                target_file.write_bytes(raw_bytes)
+                sess.set_active_board_path(target_file)
+                backend.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                canvas_snapshot = body.get("canvas_snapshot") if isinstance(body.get("canvas_snapshot"), dict) else None
+                if canvas_snapshot:
+                    backend.plugin_context = canvas_snapshot
+                    sess.state["plugin_context"] = canvas_snapshot
+                    sess._save_state()
+                    sess.events.publish("plugin_context", canvas_snapshot)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "project_id": sess.project_id,
+                        "project_name": sess.name,
+                        "board_path": str(target_file),
+                        "size_bytes": len(raw_bytes),
+                    },
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/engine/chat":
+                message = str(body.get("message") or "").strip()
+                if not message:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "EMPTY_MESSAGE"},
+                        cors_plugin=True,
+                    )
+                    return
+                new_project = bool(body.get("new_project", False))
+                req_pid = str(body.get("project_id") or "").strip()
+                proj_name = str(body.get("project_name") or "").strip()
+                canvas_snapshot = body.get("canvas_snapshot") if isinstance(body.get("canvas_snapshot"), dict) else None
+                cockpit_summary = body.get("cockpit_summary") if isinstance(body.get("cockpit_summary"), dict) else None
+                sess = None if new_project else (backend.get_session(req_pid) if req_pid else None)
+                if sess is None and not new_project:
+                    with backend._lock:
+                        if backend.sessions:
+                            sess = list(backend.sessions.values())[-1]
+                if sess is None:
+                    doc_name = proj_name or str((canvas_snapshot or {}).get("doc") or "").strip() or "AgentEDA_Board"
+                    sess = backend.create_or_open_project(name=doc_name)
+
+                board_arg = str(body.get("board_path") or "").strip()
+                if board_arg:
+                    bp = Path(board_arg)
+                    if bp.exists() and (_is_within(bp, sess.project_dir) or _is_within(bp, sess.run_dir)):
+                        sess.set_active_board_path(bp)
+
+                req_mode = str(body.get("mode") or "").strip()
+                if req_mode in {"free", "strict"} and sess.state.get("copilot_mode") != req_mode:
+                    sess.set_copilot_mode(req_mode)
+
+                backend.plugin_last_seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                if canvas_snapshot:
+                    backend.plugin_context = canvas_snapshot
+                    sess.state["plugin_context"] = canvas_snapshot
+                    sess._save_state()
+                    sess.events.publish("plugin_context", canvas_snapshot)
+
+                ctx_lines: list[str] = [f"project_dir={sess.project_dir}"]
+                if sess.state.get("active_board_path"):
+                    ctx_lines.append(f"active_board_path={sess.state['active_board_path']}")
+                if canvas_snapshot:
+                    ctx_lines.append(f"canvas={json.dumps(canvas_snapshot, ensure_ascii=False)[:600]}")
+                if cockpit_summary:
+                    ctx_lines.append(f"cockpit={json.dumps(cockpit_summary, ensure_ascii=False)[:400]}")
+                enriched_msg = f"[EasyEDA 引擎上下文] {' | '.join(ctx_lines)}\n\n{message}"
+
+                last_ev_id = max(0, sess.events._next_id - 1)
+                if body.get("sync") is True:
+                    res = sess.run_turn(enriched_msg)
+                    snap = sess.snapshot()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": bool(res.get("ok")),
+                            "project_id": sess.project_id,
+                            "project_name": sess.name,
+                            "stage": snap.get("stage"),
+                            "copilot_mode": snap.get("copilot_mode"),
+                            "active_board_path": snap.get("active_board_path"),
+                            "last_event_id": last_ev_id,
+                            "result": res,
+                        },
+                        cors_plugin=True,
+                    )
+                    return
+
+                threading.Thread(
+                    target=sess.run_turn,
+                    args=(enriched_msg,),
+                    daemon=True,
+                ).start()
+                self._send_json(
+                    HTTPStatus.ACCEPTED,
+                    {
+                        "ok": True,
+                        "project_id": sess.project_id,
+                        "project_name": sess.name,
+                        "stage": sess.state.get("stage", "requirements"),
+                        "copilot_mode": sess.state.get("copilot_mode", "free"),
+                        "active_board_path": sess.state.get("active_board_path"),
+                        "last_event_id": last_ev_id,
+                    },
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/engine/gate":
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                action = str(body.get("action") or "").strip()
+                try:
+                    gate = sess.decide_plan_gate(
+                        action,
+                        plan_hash=body.get("plan_hash"),
+                        note=str(body.get("note") or ""),
+                    )
+                except Exception as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": str(exc)},
+                        cors_plugin=True,
+                    )
+                    return
+                auto_continued = False
+                if action.lower() == "approve" and bool(body.get("auto_continue", True)):
+                    auto_continued = True
+                    threading.Thread(
+                        target=sess.run_turn,
+                        args=("方案计划门已批准，请严格按已批准方案与 agent-eda-flow 6 阶段流程继续执行原理图编译、规则布局、规则布线、丝印对齐与原生 DRC 验证。",),
+                        daemon=True,
+                    ).start()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "plan_gate": gate, "auto_continued": auto_continued},
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/engine/cancel":
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                sess.request_cancel()
+                self._send_json(HTTPStatus.OK, {"ok": True}, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/engine/mode":
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                try:
+                    mode = sess.set_copilot_mode(str(body.get("mode") or ""))
+                except ValueError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": str(exc)},
+                        cors_plugin=True,
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "copilot_mode": mode}, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/engine/export_epro2":
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                target: Path | None = None
+                req_board = str(body.get("board_path") or "").strip()
+                if req_board:
+                    cand = Path(req_board).resolve()
+                    if not (_is_within(cand, sess.project_dir) or _is_within(cand, sess.run_dir)):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "BOARD_PATH_OUT_OF_SCOPE"},
+                            cors_plugin=True,
+                        )
+                        return
+                    target = cand
+                elif sess.state.get("active_board_path"):
+                    cand = Path(str(sess.state["active_board_path"])).resolve()
+                    if cand.exists():
+                        target = cand
+                if target is None:
+                    eprj_hits = sorted(
+                        sess.project_dir.rglob("*.eprj3"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    epro_hits = sorted(
+                        sess.project_dir.rglob("*.epro2"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if eprj_hits:
+                        target = eprj_hits[0].parent
+                    elif epro_hits:
+                        target = epro_hits[0]
+                if target is None or not target.exists():
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": False, "error": "NO_EXPORTABLE_BOARD"},
+                        cors_plugin=True,
+                    )
+                    return
+                friendly = str(body.get("friendly_name") or sess.name).strip() or sess.name
+                out_epro = sess.run_dir / "exports" / f"{_safe_slug(friendly)}.epro2"
+                exp = export_project_to_epro2_bytes(
+                    target,
+                    friendly_name=friendly,
+                    rebuild_pours=bool(body.get("rebuild_pours", True)),
+                    out_epro2_path=out_epro,
+                )
+                if exp.get("ok"):
+                    exp["project_name"] = sess.name
+                self._send_json(HTTPStatus.OK, exp, cors_plugin=True)
+                return
+
+            if path == "/api/plugin/engine/audit_board":
+                from .eprj3_parser import extract_enet_from_project
+                from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
+                from .pcb_audit import audit_pcb_file
+                from .sch_engine import audit_schematic_canvas
+                from .si_pi_engine import audit_pcb_power_integrity
+
+                req_pid = str(body.get("project_id") or "").strip()
+                sess = backend.get_session(req_pid) if req_pid else None
+                if not sess:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "PROJECT_NOT_FOUND"},
+                        cors_plugin=True,
+                    )
+                    return
+                req_board = str(body.get("board_path") or "").strip()
+                target = Path(req_board).resolve() if req_board else (
+                    Path(str(sess.state["active_board_path"])).resolve()
+                    if sess.state.get("active_board_path")
+                    else None
+                )
+                if target is None or not target.exists():
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": False, "error": "NO_ACTIVE_BOARD"},
+                        cors_plugin=True,
+                    )
+                    return
+                if not (_is_within(target, sess.project_dir) or _is_within(target, sess.run_dir)):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "BOARD_PATH_OUT_OF_SCOPE"},
+                        cors_plugin=True,
+                    )
+                    return
+
+                pcb_audit_res: dict[str, Any] = {"verdict": "UNMEASURED"}
+                pi_res: dict[str, Any] = {"verdict": "UNMEASURED"}
+                sch_audit_res: dict[str, Any] = {"verdict": "UNMEASURED"}
+                pinmux_res: dict[str, Any] = {"verdict": "UNMEASURED"}
+                refs_found: list[str] = []
+
+                try:
+                    pa = audit_pcb_file(target)
+                    raw_findings = list(pa.get("findings") or [])
+                    pcb_audit_res = {
+                        "verdict": "PASS" if pa.get("passed") else "FAIL",
+                        "passed": bool(pa.get("passed")),
+                        "error_count": len([f for f in raw_findings if str(f.get("severity", "")).lower() in {"error", "fail", "critical"}]),
+                        "warning_count": len([f for f in raw_findings if str(f.get("severity", "")).lower() in {"warn", "warning"}]),
+                        "findings": raw_findings[:40],
+                    }
+                    refs_found.extend(_extract_plugin_suggestions(json.dumps(raw_findings[:40], ensure_ascii=False))[0])
+                except Exception as exc:
+                    pcb_audit_res = {"verdict": "UNMEASURED", "note": str(exc)[:180]}
+
+                try:
+                    pi = audit_pcb_power_integrity(target)
+                    pi_res = {
+                        "verdict": "PASS" if pi.get("passed", True) else "FAIL",
+                        "rails_count": len(pi.get("rails") or pi.get("power_rails") or []),
+                        "warnings": (pi.get("warnings") or [])[:15],
+                        "summary": str(pi.get("summary") or "")[:240],
+                    }
+                except Exception as exc:
+                    pi_res = {"verdict": "UNMEASURED", "note": str(exc)[:180]}
+
+                try:
+                    sa = audit_schematic_canvas(target, strict_opc=True, strict_visual=True)
+                    sch_audit_res = {
+                        "verdict": "PASS" if sa.get("passed") else "FAIL",
+                        "passed": bool(sa.get("passed")),
+                        "delivery_ready": bool(sa.get("delivery_ready")),
+                        "blockers": (sa.get("delivery_blockers") or [])[:20],
+                    }
+                except Exception as exc:
+                    sch_audit_res = {"verdict": "UNMEASURED", "note": str(exc)[:180]}
+
+                try:
+                    enet = extract_enet_from_project(target)
+                    pm = validate_mcu_and_board_pinmux(enet)
+                    pinmux_res = {
+                        "verdict": "PASS" if pm.get("passed", True) else "FAIL",
+                        "issues": (pm.get("issues") or pm.get("errors") or [])[:20],
+                    }
+                except Exception as exc:
+                    pinmux_res = {"verdict": "UNMEASURED", "note": str(exc)[:180]}
+
+                uniq_refs: list[str] = []
+                seen_r: set[str] = set()
+                for r in refs_found:
+                    if r not in seen_r:
+                        seen_r.add(r)
+                        uniq_refs.append(r)
+                        if len(uniq_refs) >= 16:
+                            break
+
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "board_path": str(target),
+                        "pcb_audit": pcb_audit_res,
+                        "power_integrity": pi_res,
+                        "schematic_audit": sch_audit_res,
+                        "pinmux": pinmux_res,
+                        "refs": uniq_refs,
+                    },
+                    cors_plugin=True,
+                )
                 return
 
             if path == "/api/plugin/context":

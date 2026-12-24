@@ -1496,7 +1496,16 @@ def build_agent_roadmap(
         }
     )
 
-    progress_assessment = evaluate_workflow_gates(Path(project_path)) if project_path is not None else None
+    progress_assessment: dict[str, Any] | None = None
+    if project_path is not None:
+        try:
+            progress_assessment = evaluate_workflow_gates(Path(project_path))
+        except (ValueError, FileNotFoundError):
+            progress_assessment = {
+                "entry_mode": "greenfield_from_zero",
+                "start_at_phase": 0,
+                "note": "empty_workspace",
+            }
     entry_branches = {
         "step_0_rule": "ALWAYS check project progress FIRST via `eda_workflow_check` (or `eda_get_roadmap` with `project_path`) before generating schematics or placing components.",
         "branches": [

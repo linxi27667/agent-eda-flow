@@ -295,7 +295,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 # "strict" enforces narrow stage allowlists & step-by-step confirmation rules.
 COPILOT_MODES: tuple[str, ...] = ("free", "strict")
 
-# Curated 24-tool cross-stage power set for strong models in free mode (never mutates mcp_server.TOOLS)
+# Curated 37-tool cross-stage power set for strong models in free mode (never mutates mcp_server.TOOLS)
 FREE_MODE_POWER_TOOLS: tuple[str, ...] = (
     "studio_ask_user",
     "studio_emit_plan_gate",
@@ -304,21 +304,34 @@ FREE_MODE_POWER_TOOLS: tuple[str, ...] = (
     "studio_part_fact_query",
     "studio_part_fact_save",
     "studio_datasheet_slice",
+    "eda_get_roadmap",
     "eda_detect_env",
     "eda_init_workspace",
+    "eda_blocks_list",
+    "eda_block_show",
     "eda_parts_search",
     "eda_lcsc_pins",
     "eda_calc_impedance",
     "eda_pinmux_check",
+    "eda_audit_netlist",
+    "eda_solve_physics",
     "eda_plan_init",
     "eda_sch_build",
     "eda_sch_patch",
+    "eda_sch_panel",
     "eda_sch_audit",
     "eda_pcb_place",
     "eda_pcb_route",
     "eda_pcb_pour_and_fanout",
+    "eda_ground_stitch",
+    "eda_keepout_gen",
+    "eda_pcb_silk_align",
+    "eda_audit_power_integrity",
     "eda_pcb_audit",
     "eda_render_lens",
+    "eda_client_verify",
+    "eda_client_project",
+    "eda_client_open",
     "eda_tapeout_signoff",
     "eda_export_handoff",
 )
@@ -404,29 +417,48 @@ def build_system_prompt(
     sel_rev: int,
     *,
     copilot_mode: str = "free",
+    project_dir: Path | None = None,
+    run_dir: Path | None = None,
+    active_board_path: str | None = None,
 ) -> str:
     """Build hardware-engineering system prompt: concise/liberating for 'free', step-gated for 'strict'."""
+    pdir = str(project_dir) if project_dir is not None else "<project_dir>"
+    rdir = str(run_dir) if run_dir is not None else "<run_dir>"
+    board_line = (
+        f"当前已绑定板卡：{active_board_path}（已有工程勿重跑 eda_sch_build，除非用户明确要求重建；修改时输出到 {pdir}/board_eprj3 或新文件）"
+        if active_board_path
+        else f"从零建板推荐 out_dir={pdir}/board_eprj3"
+    )
     if copilot_mode == "free":
         return (
             f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 硬件工程协驾（{AUTHOR_NAME} · @{AUTHOR_GITHUB}）。\n"
             f"工程：{project_name} | 阶段：{STAGE_LABELS.get(stage, stage)} | ledger rev={req_rev} | selection rev={sel_rev}\n"
-            "原则（薄编排 · 厚物理外挂）：\n"
-            "1. 自主规划并按最优顺序调用物理计算、建模、审计与渲染工具，不必拘泥于固定流水线。\n"
-            "2. 所有数字结论（线宽、脚号、压降、BOM、DRC/LVS）必须来自真实工具输出，严禁编造；未测项标 UNMEASURED。\n"
-            "3. 仅在关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` 或 `studio_emit_plan_gate` 暂停确认。\n"
-            "4. 善用 `eda_pcb_audit` / `eda_render_lens` 做物理与视觉双闭环，据精确 (x, y) 坐标直接自修。"
+            f"路径：project_dir={pdir} | run_dir={rdir} | {board_line}\n"
+            "原则（薄编排 · 厚物理外挂，严禁嘉立创原生自动布局/布线与盲猜坐标）：\n"
+            "1. 从零建板走 6 阶段：`eda_parts_search`/`eda_lcsc_pins`/`eda_blocks_list` → `eda_sch_build(spec={board_name,preset:\"carbon-a4\",passive_package:\"0603\",sheets:[\"Power\"],parts:[{id,mpn,lcsc,value,sheet:1,block,pins:{\"1\":\"NET\"}}],blocks:[{title,sheet:1,parts:[...]}]},out_dir=\"<project_dir>/board_eprj3\",use_client_lib:\"auto\")` → `eda_sch_panel` → `eda_sch_audit(strict_opc=true,strict_visual=true)`+`eda_pinmux_check` → `eda_plan_init` → `eda_pcb_place(auto_plan=true,auto_resize_board=true,corner_radius_mil=118)` → `eda_pcb_route(engine=\"builtin\",with_fanout_and_pour=true)` → `eda_ground_stitch` → `eda_pcb_silk_align` → `eda_pcb_audit`+`eda_client_verify(run_sch_drc=true,run_pcb_drc=true,rebuild_pours=true)`。\n"
+            "2. 两脚阻容/LED(`R/C/L/LED`)优先查本地库(`live=false`)免调 `eda_lcsc_pins`，连接器位号用 `CN1/CN2`。结论必须来自真实工具返回，未测项标 UNMEASURED。\n"
+            "3. 关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
         )
     return (
         f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 的专属硬件工程 Agent（作者 {AUTHOR_NAME}，GitHub @{AUTHOR_GITHUB}）。\n"
         f"当前工程：{project_name}；当前阶段：{stage}（{STAGE_LABELS.get(stage, stage)}）；"
         f"需求账本 rev={req_rev}，选型会话 rev={sel_rev}。\n"
+        f"工作路径：project_dir={pdir}；run_dir={rdir}；{board_line}\n"
+        "标准 6 阶段流水线（严禁跳过或用原生自动布局/自动布线替代）：\n"
+        "- 从零新建（Greenfield）：先调用 `eda_parts_search` / `eda_lcsc_pins` / `eda_blocks_list` 查真实立创料号与物理脚序 → "
+        "用 `eda_sch_build`（推荐 `preset: \"carbon-a4\"`, `passive_package: \"0603\"`, `sheets: [\"Power\"]`, `parts[{id,mpn,lcsc,value,sheet:1,block,pins}]`, `blocks[{title,sheet:1,parts}]`, `out_dir=\"<project_dir>/board_eprj3\"`, `use_client_lib=\"auto\"`）编译带黑色虚线模块框的原理图 → "
+        "`eda_sch_panel` 补右侧红字 PCB 布局建议面板 → `eda_sch_audit(strict_opc=true, strict_visual=true)` + `eda_pinmux_check` + `eda_solve_physics` → "
+        "`eda_plan_init` 规划板框与分区 → `eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)` 规则布局 → "
+        "`eda_pcb_route(engine=\"builtin\"|\"hybrid\"|\"freerouting\", with_fanout_and_pour=true)` 45°/规则布线 → "
+        "`eda_ground_stitch` 缝合地孔 → `eda_pcb_silk_align` 零压盘丝印对齐 → `eda_pcb_audit`（P1–P15）+ `eda_client_verify(run_sch_drc=true, run_pcb_drc=true, rebuild_pours=true)`。\n"
+        "- 已有 `.epro2`/`.eprj3` 板卡：禁止擅自重跑 `eda_sch_build`；直接对 `active_board_path` 执行审计（`eda_pcb_audit` / `eda_audit_power_integrity` / `eda_sch_audit`）或规则重排重布（输出到 `project_dir` 内新路径）。\n"
         "铁律：\n"
         "1. 所有数字结论（线宽、引脚号、压降、BOM 费用、DRC/LVS 状态）必须来自工具真实返回，严禁编造；\n"
         "2. 未实测项必须标为 UNMEASURED，不得冒充 PASS；\n"
         "3. 关键边界缺失（电压上限、FPC 针序、层数、尺寸）用 `studio_ask_user` 发起结构化追问；\n"
         "4. 方案确定后必须调用 `studio_emit_plan_gate` 提交计划门等待人工批准，未批准前禁止批量建板布线；\n"
         "5. 被否决的器件/方案必须写入 `studio_selection_update.rejected_alternatives`，避免后续重复推荐；\n"
-        "6. 核实的器件硬事实用 `studio_part_fact_save` 沉淀，禁用嘉立创原生自动布局与自动布线。"
+        "6. 核实的器件硬事实用 `studio_part_fact_save` 沉淀；两脚阻容/LED(`R/C/L/LED`)优先查本地库(`live=false`)且免调 `eda_lcsc_pins`；连接器位号统一用 `CN1/CN2`（满足 G3_DESIGNATOR）；严禁嘉立创原生自动布局与自动布线，严禁盲猜坐标手绘。"
     )
 
 
@@ -572,7 +604,7 @@ class StudioProjectSession:
         webhook_notifier: WebhookNotifier,
         context_token_threshold: int = 28000,
         max_stage_retries: int = 4,
-        max_tool_calls_per_turn: int = 24,
+        max_tool_calls_per_turn: int = 48,
         copilot_mode: str = "free",
         transport: TransportFn | None = None,
         tool_executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
@@ -622,6 +654,7 @@ class StudioProjectSession:
                     loaded.setdefault("stage_retries", {})
                     loaded.setdefault("no_progress_streak", 0)
                     loaded.setdefault("copilot_mode", self._default_copilot_mode)
+                    loaded.setdefault("active_board_path", None)
                     if loaded.get("copilot_mode") not in COPILOT_MODES:
                         loaded["copilot_mode"] = "free"
                     return loaded
@@ -637,6 +670,7 @@ class StudioProjectSession:
             "name": self.name,
             "project_dir": str(self.project_dir),
             "run_dir": str(self.run_dir),
+            "active_board_path": None,
             "stage": "requirements",
             "status": "IDLE",
             "copilot_mode": self._default_copilot_mode,
@@ -733,6 +767,119 @@ class StudioProjectSession:
         self.events.publish("mode_changed", {"copilot_mode": normalized})
         return normalized
 
+    def _is_exportable_board_path(self, raw_path: str | Path | None) -> bool:
+        if not raw_path:
+            return False
+        try:
+            p = Path(str(raw_path)).resolve()
+        except OSError:
+            return False
+        if not p.exists():
+            return False
+        if p.is_file() and p.suffix.lower() in {".epro2", ".eprj3"}:
+            return True
+        if p.is_dir():
+            return any(p.glob("*.eprj3")) or any(p.rglob("*.esch*")) or any(p.rglob("*.epcb*"))
+        return False
+
+    def set_active_board_path(self, path: Path | str) -> str:
+        resolved = str(Path(str(path)).resolve())
+        self.state["active_board_path"] = resolved
+        self._save_state()
+        self.events.publish("board_updated", {"board_path": resolved})
+        return resolved
+
+    def _track_tool_board_and_stage(self, tool_name: str, args: dict[str, Any], tool_res: dict[str, Any]) -> None:
+        """Auto-track the active `.eprj3`/`.epro2` output path and advance session stage after tool runs."""
+        if not tool_res.get("ok"):
+            return
+        board_tools = {
+            "eda_sch_build",
+            "eda_sch_patch",
+            "eda_sch_panel",
+            "eda_pcb_place",
+            "eda_pcb_route",
+            "eda_pcb_pour_and_fanout",
+            "eda_ground_stitch",
+            "eda_keepout_gen",
+            "eda_pcb_silk_align",
+            "eda_auto_layout",
+        }
+        if tool_name in board_tools:
+            candidates: list[str] = []
+            inner = tool_res.get("result")
+            if isinstance(inner, dict):
+                for k in ("out_dir", "project_dir", "out_path", "output_path", "path"):
+                    if inner.get(k):
+                        candidates.append(str(inner[k]))
+            for k in ("out_dir", "out_path", "project_path"):
+                if args.get(k):
+                    candidates.append(str(args[k]))
+            for cand_raw in candidates:
+                try:
+                    cp = Path(cand_raw).resolve()
+                    in_scope = False
+                    for root in (self.project_dir, self.run_dir):
+                        try:
+                            cp.relative_to(root.resolve())
+                            in_scope = True
+                            break
+                        except ValueError:
+                            continue
+                    if in_scope and self._is_exportable_board_path(cp):
+                        if self.state.get("active_board_path") != str(cp):
+                            self.set_active_board_path(cp)
+                        break
+                except OSError:
+                    continue
+
+        stage_map = {
+            "eda_sch_build": "schematic",
+            "eda_sch_patch": "schematic",
+            "eda_sch_panel": "schematic",
+            "eda_sch_audit": "schematic",
+            "eda_plan_init": "pcb",
+            "eda_pcb_place": "pcb",
+            "eda_pcb_route": "pcb",
+            "eda_pcb_pour_and_fanout": "pcb",
+            "eda_ground_stitch": "pcb",
+            "eda_keepout_gen": "pcb",
+            "eda_pcb_silk_align": "pcb",
+            "eda_auto_layout": "pcb",
+            "eda_pcb_audit": "check",
+            "eda_client_verify": "check",
+            "eda_tapeout_signoff": "check",
+            "eda_export_handoff": "export",
+            "eda_client_project": "export",
+        }
+        target_stage = stage_map.get(tool_name)
+        if target_stage and target_stage in STAGES:
+            inner = tool_res.get("result")
+            verdict_val: str | None = None
+            if isinstance(inner, dict):
+                if inner.get("passed") is True:
+                    verdict_val = "PASS"
+                elif inner.get("passed") is False:
+                    verdict_val = "FAIL"
+                elif str(inner.get("verdict") or "").upper() in {"PASS", "FAIL", "UNMEASURED"}:
+                    verdict_val = str(inner["verdict"]).upper()
+            changed = self.state["stage"] != target_stage
+            if verdict_val:
+                self.state["stage_verdicts"][target_stage] = verdict_val
+            if changed:
+                self.state["stage"] = target_stage
+                self._save_state()
+                self.events.publish(
+                    "stage_changed",
+                    {
+                        "stage": target_stage,
+                        "label": STAGE_LABELS[target_stage],
+                        "stage_verdicts": dict(self.state["stage_verdicts"]),
+                    },
+                )
+            elif verdict_val:
+                self._save_state()
+
     def _artifact_signature(self) -> tuple[tuple[str, int], ...]:
         """Lightweight depth-bounded snapshot of visual/report artifacts for live viewport pushes."""
         entries: list[tuple[str, int]] = []
@@ -766,6 +913,8 @@ class StudioProjectSession:
             "name": self.name,
             "project_dir": str(self.project_dir),
             "run_dir": str(self.run_dir),
+            "active_board_path": self.state.get("active_board_path"),
+            "has_exportable_board": self._is_exportable_board_path(self.state.get("active_board_path")),
             "stage": self.state["stage"],
             "stage_label": STAGE_LABELS.get(self.state["stage"], self.state["stage"]),
             "status": self.state["status"],
@@ -1168,6 +1317,7 @@ class StudioProjectSession:
             self.usage.budget_limit_cny = float(cfg.get("budget_limit_cny", self.usage.budget_limit_cny))
 
             tool_calls_used = 0
+            empty_retries = 0
             final_text = ""
             while True:
                 if self._cancel_flag.is_set():
@@ -1193,6 +1343,9 @@ class StudioProjectSession:
                     int(req_data.get("rev", 0)),
                     int(sel_data.get("rev", 0)),
                     copilot_mode=mode,
+                    project_dir=self.project_dir,
+                    run_dir=self.run_dir,
+                    active_board_path=self.state.get("active_board_path"),
                 )
                 stage_tools = get_tools_for_stage(self.state["stage"], copilot_mode=mode)
                 messages = [{"role": "system", "content": sys_prompt}, *self.state["messages"]]
@@ -1238,9 +1391,21 @@ class StudioProjectSession:
                 self._save_state()
 
                 if not tcs:
+                    if not content.strip() and empty_retries < 2:
+                        empty_retries += 1
+                        self.state["messages"].pop()
+                        self.state["messages"].append(
+                            {
+                                "role": "user",
+                                "content": "上一条回复为空（可能因推理或流中断）。请直接调用下一步工具继续完成当前工程任务；若全部阶段均已验证完毕，请用简洁中文汇报实测结果。",
+                            }
+                        )
+                        self._save_state()
+                        continue
                     self.state["status"] = "IDLE"
                     self._save_state()
                     return {"ok": True, "status": "IDLE", "content": final_text, "usage": self.usage.to_dict()}
+                empty_retries = 0
 
                 paused = False
                 for tc in tcs:
@@ -1276,6 +1441,7 @@ class StudioProjectSession:
                     sig_after = self._artifact_signature()
                     if sig_after != sig_before:
                         self.events.publish("artifacts_updated", {"count": len(sig_after)})
+                    self._track_tool_board_and_stage(tc["name"], tc["arguments"], tool_res)
                     llm_payload = compact_tool_payload_for_llm(tool_res)
                     self.state["messages"].append(
                         {

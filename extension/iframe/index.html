@@ -1161,6 +1161,80 @@
       flex-shrink: 0;
     }
 
+    .engine-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      margin-bottom: 6px;
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-subtle);
+      border: 1px solid var(--aef-border);
+      font-size: 11px;
+      color: var(--aef-ink-2);
+    }
+    .engine-stage-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+      font-weight: 600;
+    }
+    .mode-pills {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 999px;
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
+    }
+    .mode-pill {
+      border: none;
+      background: transparent;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-sans);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .mode-pill.active {
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      box-shadow: var(--aef-shadow-sm);
+    }
+    .gate-card {
+      margin-top: 8px;
+      padding: 10px 11px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-gold-border);
+      background: var(--aef-gold-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--aef-ink-1);
+    }
+    .gate-title { font-weight: 700; color: var(--aef-gold); }
+    .question-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+      border-radius: 999px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
     .cp-main { min-width: 0; flex: 1; }
     .cp-title { font-size: 12.5px; font-weight: 700; color: var(--aef-ink-1); }
     .cp-meta { font-size: 11px; color: var(--aef-ink-3); margin-top: 2px; line-height: 1.4; }
@@ -1327,58 +1401,41 @@
       <div class="chat-stream" id="chatStream">
         <div class="welcome-box" id="welcomeBox">
           <div class="welcome-hero">
-            <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 实时画布副驾</div>
-            <div class="hero-title">说人话从零画板，每一步都可回退</div>
-            <div class="hero-sub">支持原理图放件正交连线、同步 PCB、圆角板框、布局布线、GND 铺铜与 DRC 复检；未配模型也能直接点常用快捷项。</div>
+            <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 53 工具真引擎客户端</div>
+            <div class="hero-title">全流程交给 AgentEDA 引擎，一键导回嘉立创</div>
+            <div class="hero-sub">严格走 Carbon-A4 虚线原理图 → 规则布局 → 45°/Freerouting 布线 → 零压盘丝印 → 原生 DRC 闭环，彻底禁用盲猜手绘与原生自动布线。</div>
           </div>
 
           <div class="action-list-card">
-            <div class="action-list-hd">快捷操作</div>
-            <button class="intent-card" type="button" data-intent="ai_create_demo">
+            <div class="action-list-hd">核心工程流程</div>
+            <button class="intent-card" type="button" data-intent="engine_build_demo">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z"/>
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">AI 从零画演示板</span>
-                <span class="intent-sub" style="display:block;">Type-C 5V→3.3V 稳压指示板：原理图→PCB→铺铜→体检</span>
+                <span class="intent-name" style="display:block;">AI 从零建板（AgentEDA 引擎）</span>
+                <span class="intent-sub" style="display:block;">Carbon-A4 虚线原理图 → 规则布局 → 45°/Freerouting 布线 → 0-DRC 导回</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
-            <button class="intent-card" type="button" data-intent="modular_layout">
+            <button class="intent-card" type="button" data-intent="engine_deep_audit">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                  <rect width="7" height="9" x="3" y="3" rx="1.5"/>
-                  <rect width="7" height="5" x="14" y="3" rx="1.5"/>
-                  <rect width="7" height="9" x="14" y="12" rx="1.5"/>
-                  <rect width="7" height="5" x="3" y="16" rx="1.5"/>
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="m9 12 2 2 4-4"/>
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">按功能整理布局</span>
-                <span class="intent-sub" style="display:block;">接口贴边、主控居中、电源聚拢、去耦自动贴脚</span>
+                <span class="intent-name" style="display:block;">当前板 15 门禁 + PI 深度体检</span>
+                <span class="intent-sub" style="display:block;">导出 .epro2 进引擎全检（P1–P15 / 压降 / PinMux），点位号标红画布</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
-            <button class="intent-card" type="button" data-intent="decouple_crystal">
-              <span class="icon-well" aria-hidden="true">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="6" y="6" width="12" height="12" rx="2"/>
-                  <rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/>
-                  <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
-                </svg>
-              </span>
-              <span class="intent-main">
-                <span class="intent-name" style="display:block;">去耦电容与晶振贴脚</span>
-                <span class="intent-sub" style="display:block;">自动贴近对应芯片电源/时钟脚，缩短高频回流</span>
-              </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-            </button>
-
-            <button class="intent-card" type="button" data-intent="fanout_route">
+            <button class="intent-card" type="button" data-intent="engine_reroute">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="6" cy="19" r="2.5"/>
@@ -1387,8 +1444,8 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">自动扇出并布线</span>
-                <span class="intent-sub" style="display:block;">主控免费孔扇出 + 原生引擎分批布线并报布通率</span>
+                <span class="intent-name" style="display:block;">规则驱动重排与 45°/Freerouting 重布</span>
+                <span class="intent-sub" style="display:block;">用 board-plan + 规则路由重布当前板并导回新版本（禁用原生自动布线）</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1396,13 +1453,14 @@
             <button class="intent-card" type="button" data-intent="audit_and_fix">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                  <path d="m9 12 2 2 4-4"/>
+                  <rect x="6" y="6" width="12" height="12" rx="2"/>
+                  <rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/>
+                  <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">一键查错并修收费项</span>
-                <span class="intent-sub" style="display:block;">查 DRC / &lt;0.3mm 收费微孔 / 倒置丝印并安全修复</span>
+                <span class="intent-name" style="display:block;">一键查错并修收费孔 / 倒置丝印</span>
+                <span class="intent-sub" style="display:block;">离线即时：DRC / &lt;0.30mm 收费微孔 / 倒置丝印安全修复（可撤回）</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1417,8 +1475,8 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">查原理图漏错 &amp; 导 board_pins.h</span>
-                <span class="intent-sub" style="display:block;">扫描悬空网与网名拼写相似错误，生成 C11 引脚表</span>
+                <span class="intent-name" style="display:block;">原理图审计 &amp; 导出 C11 board_pins.h</span>
+                <span class="intent-sub" style="display:block;">扫描悬空网、PinMux/视觉碰撞并生成固件引脚头文件</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1428,12 +1486,19 @@
 
       <!-- Elevated Composer Card -->
       <div class="composer-wrap">
+        <div class="engine-bar" id="engineStatusBar">
+          <span class="engine-stage-pill" id="engineStagePill">阶段：需求</span>
+          <div class="mode-pills" role="group" aria-label="引擎模式">
+            <button class="mode-pill active" type="button" data-engine-mode="free">自由协驾</button>
+            <button class="mode-pill" type="button" data-engine-mode="strict">严审把关</button>
+          </div>
+        </div>
         <div class="composer-card">
-          <textarea id="chatInput" placeholder="说人话下达指令，例如：把 Type-C 放左边缘居中，去耦电容贴紧 U1，再布通 I2C..."></textarea>
+          <textarea id="chatInput" placeholder="向 AgentEDA 引擎下达设计需求，例如：设计一块 Type-C 5V→3.3V 带 LED 与 4P 排针的 2 层演示板并导回嘉立创..."></textarea>
           <div class="composer-bar">
-            <label class="auto-toggle" title="关闭后仅分析规划，不执行任何画布修改">
-              <input type="checkbox" id="chkAutoExec" checked />
-              <span>自动改画布 (可回退)</span>
+            <label class="auto-toggle" title="引擎生成/重布完成后自动导出 .epro2 并导入嘉立创打开">
+              <input type="checkbox" id="chkAutoImport" checked />
+              <span>引擎编完自动导回嘉立创</span>
             </label>
             <div class="composer-btns">
               <button class="btn danger hidden" id="btnStopRun" type="button" style="height:28px;">停止</button>
@@ -1616,7 +1681,7 @@
   <div class="modal-mask" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="modal-card">
       <div class="modal-hdr">
-        <span class="modal-title" id="settingsTitle">模型连接设置</span>
+        <span class="modal-title" id="settingsTitle">AgentEDA 引擎配对</span>
         <button class="icon-btn" id="btnCloseSettings" type="button" aria-label="关闭设置">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -1626,11 +1691,11 @@
       </div>
 
       <div class="mode-switch">
-        <button class="mode-opt active" type="button" data-conn-mode="direct">直连大模型（零安装）</button>
-        <button class="mode-opt" type="button" data-conn-mode="proxy">本机代理（免跨域）</button>
+        <button class="mode-opt active" type="button" data-conn-mode="proxy">本机引擎（推荐 · 53 工具）</button>
+        <button class="mode-opt" type="button" data-conn-mode="direct">仅离线体检（直连 API）</button>
       </div>
 
-      <div id="directFields" style="display:flex;flex-direction:column;gap:9px;">
+      <div id="directFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
         <div class="field">
           <label for="cfgPreset">模型预设</label>
           <select id="cfgPreset"></select>
@@ -1647,10 +1712,10 @@
           <label for="cfgModel">模型名 (Model)</label>
           <input id="cfgModel" type="text" placeholder="deepseek-chat" />
         </div>
-        <div class="notice">需在扩展管理勾选「允许外部交互」；若该接口不支持浏览器 CORS 跨域，请切换到「本机代理」。</div>
+        <div class="notice">直连模式仅提供离线审计与微修复，无法调用 Carbon-A4 原理图编译器与规则布线引擎；推荐使用「本机引擎」。</div>
       </div>
 
-      <div id="proxyFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
+      <div id="proxyFields" style="display:flex;flex-direction:column;gap:9px;">
         <div class="field">
           <label for="cfgStudioUrl">本机 Studio 地址</label>
           <input id="cfgStudioUrl" type="url" placeholder="http://127.0.0.1:18432" />
@@ -1658,6 +1723,9 @@
         <div class="field">
           <label for="cfgStudioToken">配对令牌 (X-AEF-Token)</label>
           <input id="cfgStudioToken" type="password" placeholder="从 Studio 启动日志复制" autocomplete="off" />
+        </div>
+        <div class="btn-row">
+          <button class="btn" id="btnCopyEngineCmd" type="button">复制引擎启动命令</button>
         </div>
         <label class="auto-toggle">
           <input type="checkbox" id="cfgUseStudioProfile" checked />
@@ -1677,7 +1745,7 @@
             <input id="cfgProxyModel" type="text" placeholder="留空则跟随 Studio" />
           </div>
         </div>
-        <div class="notice">本机代理通过 Python 后端转发，通吃华龙、私有中转站、Ollama 与无 CORS 接口。</div>
+        <div class="notice">连接本机 Python 引擎驱动 53 个确定性工具（Carbon-A4 原理图、规则布局、45°/Freerouting 布线、P1–P15 审计与原生 DRC），支持双向 `.epro2` 同步。</div>
       </div>
 
       <div class="notice hidden" id="settingsTestResult"></div>

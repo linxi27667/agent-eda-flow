@@ -1406,6 +1406,105 @@ def client_project_ops(
             _close_lceda_session(bin_path, boot_sid)
 
 
+def export_project_to_epro2_bytes(
+    project_path: Path,
+    *,
+    friendly_name: str | None = None,
+    rebuild_pours: bool = True,
+    out_epro2_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export a local `.eprj3` folder or `.epro2` file into base64 `.epro2` bytes without touching user GUI windows."""
+    raw_p = Path(project_path).resolve()
+    if not raw_p.exists():
+        return {"ok": False, "error": f"Project path not found: {raw_p}"}
+
+    if raw_p.is_file() and raw_p.suffix.lower() == ".epro2":
+        data = raw_p.read_bytes()
+        if out_epro2_path is not None and out_epro2_path.resolve() != raw_p:
+            out_p = out_epro2_path.resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(data)
+            saved_path: str | None = str(out_p)
+        else:
+            saved_path = str(raw_p)
+        return {
+            "ok": True,
+            "name": raw_p.name,
+            "size": len(data),
+            "base64": base64.b64encode(data).decode("ascii"),
+            "source": "direct_epro2",
+            "board_path": str(raw_p),
+            "saved_epro2": saved_path,
+        }
+
+    idx_file = _resolve_eprj3_index(raw_p)
+    if not idx_file.exists():
+        return {"ok": False, "error": f"Project index not found: {idx_file}"}
+    base_name = (friendly_name or (raw_p.name if raw_p.is_dir() else raw_p.stem)).strip() or "AgentEDA_Board"
+
+    sch_audit_passed: bool | None = None
+    pdir = raw_p if raw_p.is_dir() else raw_p.parent
+    if any(pdir.rglob("*.esch*")):
+        try:
+            from .sch_engine import audit_schematic_canvas
+
+            aud = audit_schematic_canvas(pdir, strict_opc=True, strict_visual=True)
+            sch_audit_passed = bool(aud.get("passed"))
+        except Exception:
+            sch_audit_passed = None
+
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return {"ok": False, "error": "EasyEDA Pro Desktop Client CLI not found on this host."}
+    conn = _ensure_lceda_server_connected(bin_path)
+    if not conn.get("ok"):
+        return conn
+    boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
+
+    try:
+        opened = _run_lceda_cli(bin_path, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
+        src_sid = oval.get("sessionId")
+        if not (opened.get("ok") and src_sid):
+            return {"ok": False, "error": opened.get("error") or f"Failed to open {idx_file} headless for export."}
+        try:
+            exported = _invoke_project_ops_in_session(
+                bin_path,
+                str(src_sid),
+                {"action": "export-epro2", "friendlyName": base_name, "rebuildPours": bool(rebuild_pours)},
+                timeout_ms=150000,
+            )
+        finally:
+            _close_lceda_session(bin_path, str(src_sid))
+
+        if not exported.get("ok") or not exported.get("base64"):
+            return {"ok": False, "error": exported.get("error") or "Failed to export .epro2 bundle from local .eprj3"}
+
+        b64 = str(exported["base64"])
+        saved_path = None
+        if out_epro2_path is not None:
+            raw_bytes = base64.b64decode(b64)
+            out_p = out_epro2_path.resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out_p.with_suffix(out_p.suffix + f".tmp.{os.getpid()}")
+            tmp.write_bytes(raw_bytes)
+            os.replace(tmp, out_p)
+            saved_path = str(out_p)
+        return {
+            "ok": True,
+            "name": str(exported.get("name") or f"{base_name}.epro2"),
+            "size": int(exported.get("size") or 0),
+            "base64": b64,
+            "source": "headless_lceda_export",
+            "board_path": str(raw_p),
+            "saved_epro2": saved_path,
+            "sch_audit_passed": sch_audit_passed,
+        }
+    finally:
+        if boot_sid:
+            _close_lceda_session(bin_path, boot_sid)
+
+
 def run_client_autoroute(project_dir: Path, *, timeout_ms: int = 300_000) -> dict[str, Any]:
     """Forbidden stub: EasyEDA Pro native client auto-routing (`pcb_Document.autoRouting`) and auto-placement are disabled."""
     raise RuntimeError(

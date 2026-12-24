@@ -396,3 +396,143 @@ def test_studio_plugin_llm_proxy_and_profiles(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
+    import base64
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("project.json", json.dumps({"name": "DemoZip"}))
+    epro_bytes = buf.getvalue()
+    epro_b64 = base64.b64encode(epro_bytes).decode("ascii")
+
+    turn_calls = {"n": 0}
+
+    def fake_transport(url: str, headers: dict, payload: dict, timeout: float) -> dict:
+        turn_calls["n"] += 1
+        if turn_calls["n"] == 1:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_gate",
+                                    "function": {
+                                        "name": "studio_emit_plan_gate",
+                                        "arguments": json.dumps({"summary": "2L Carbon-A4 演示板方案"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+        return {
+            "choices": [{"finish_reason": "stop", "message": {"content": "已完成 **U1** 审查与验证"}}],
+            "usage": {"prompt_tokens": 25, "completion_tokens": 12},
+        }
+
+    bk = StudioBackend(
+        workspace_root=tmp_path / "work",
+        config_dir=tmp_path / "cfg",
+        token="tok-eng-42",
+        transport=fake_transport,
+    )
+    bk.profile_store.save_config(
+        {
+            "architect_profile_id": "p1",
+            "worker_profile_id": "p1",
+            "budget_limit_cny": 5.0,
+            "profiles": [{"id": "p1", "preset": "deepseek", "model": "mock-eng", "role": "both", "api_key": "sk-mock-eng-9999"}],
+        }
+    )
+    server, _bk = create_studio_server(host="127.0.0.1", port=0, backend=bk)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. Ping exposes engine_ready + mcp_tools_count
+        code, ping = _req(base, "GET", "/api/plugin/ping", token="tok-eng-42")
+        assert code == 200 and ping["engine_ready"] is True and ping["mcp_tools_count"] == 53
+
+        # 2. Upload rejects non-ZIP bytes and accepts real ZIP magic
+        code, _ = _req(base, "POST", "/api/plugin/epro2/upload", token="tok-eng-42", body={"base64": base64.b64encode(b"not-a-zip").decode()})
+        assert code == 400
+        code, up = _req(
+            base,
+            "POST",
+            "/api/plugin/epro2/upload",
+            token="tok-eng-42",
+            body={"name": "DemoBoard", "base64": epro_b64, "canvas_snapshot": {"doc": "PCB1", "component_count": 8}},
+        )
+        assert code == 200 and up["ok"] is True and up["size_bytes"] == len(epro_bytes)
+        pid = up["project_id"]
+
+        # 3. Mode switch works
+        code, mres = _req(base, "POST", "/api/plugin/engine/mode", token="tok-eng-42", body={"project_id": pid, "mode": "strict"})
+        assert code == 200 and mres["copilot_mode"] == "strict"
+
+        # 4. Sync chat pauses on plan gate
+        code, chat = _req(
+            base,
+            "POST",
+            "/api/plugin/engine/chat",
+            token="tok-eng-42",
+            body={"project_id": pid, "message": "先出方案", "mode": "free", "sync": True},
+        )
+        assert code == 200 and chat["ok"] is True
+        assert chat["result"]["status"] == "WAITING_CONFIRMATION"
+
+        # 5. Poll returns events + snapshot with exportable board
+        code, polled = _req(base, "GET", f"/api/plugin/engine/poll?project_id={pid}&after_id=0", token="tok-eng-42")
+        assert code == 200 and polled["ok"] is True
+        assert polled["snapshot"]["has_exportable_board"] is True
+        gate = polled["snapshot"]["plan_gate"]
+        assert gate and gate["status"] == "WAITING_CONFIRMATION"
+
+        # 6. Approve plan gate (without auto_continue thread race)
+        code, gres = _req(
+            base,
+            "POST",
+            "/api/plugin/engine/gate",
+            token="tok-eng-42",
+            body={"project_id": pid, "action": "approve", "plan_hash": gate["plan_hash"], "auto_continue": False},
+        )
+        assert code == 200 and gres["ok"] is True and gres["plan_gate"]["status"] == "APPROVED"
+
+        # 7. Follow-up sync chat finishes & poll extracts refs
+        code, chat2 = _req(
+            base,
+            "POST",
+            "/api/plugin/engine/chat",
+            token="tok-eng-42",
+            body={"project_id": pid, "message": "继续验收", "sync": True},
+        )
+        assert code == 200 and chat2["ok"] is True
+        code, polled2 = _req(base, "GET", f"/api/plugin/engine/poll?project_id={pid}&after_id={chat2['last_event_id']}", token="tok-eng-42")
+        assert code == 200 and "U1" in polled2["refs"]
+
+        # 8. Cancel endpoint responds cleanly
+        code, cres = _req(base, "POST", "/api/plugin/engine/cancel", token="tok-eng-42", body={"project_id": pid})
+        assert code == 200 and cres["ok"] is True
+
+        # 9. Direct .epro2 export round-trip returns identical bytes
+        code, exp = _req(base, "POST", "/api/plugin/engine/export_epro2", token="tok-eng-42", body={"project_id": pid})
+        assert code == 200 and exp["ok"] is True and exp["source"] == "direct_epro2"
+        assert base64.b64decode(exp["base64"]) == epro_bytes
+
+        # 10. Deep audit returns honest UNMEASURED on dummy zip without crashing
+        code, aud = _req(base, "POST", "/api/plugin/engine/audit_board", token="tok-eng-42", body={"project_id": pid})
+        assert code == 200 and aud["ok"] is True
+        assert aud["pcb_audit"]["verdict"] == "UNMEASURED"
+    finally:
+        server.shutdown()
+        server.server_close()
