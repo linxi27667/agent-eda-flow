@@ -98,8 +98,8 @@
       display: flex;
       align-items: stretch;
       justify-content: space-between;
-      gap: 6px;
-      padding: 0 10px;
+      gap: 4px;
+      padding: 0 7px;
       background: var(--aef-surface);
       border-bottom: 1px solid var(--aef-border);
       box-shadow: var(--aef-shadow-sm);
@@ -109,7 +109,7 @@
     .hdr-left {
       display: flex;
       align-items: stretch;
-      gap: 9px;
+      gap: 7px;
       min-width: 0;
       flex: 1;
     }
@@ -117,30 +117,34 @@
     .brand {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       flex-shrink: 0;
     }
 
     .brand-logo {
-      width: 22px;
-      height: 22px;
-      border-radius: 6px;
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
       display: block;
       flex-shrink: 0;
     }
 
     .brand-name {
-      font-size: 13.5px;
+      font-size: 12.5px;
       font-weight: 700;
       letter-spacing: -0.02em;
       color: var(--aef-ink-1);
       white-space: nowrap;
     }
 
+    @media (max-width: 445px) {
+      .brand-name { display: none; }
+    }
+
     .tabs {
       display: inline-flex;
       align-items: stretch;
-      gap: 10px;
+      gap: 8px;
       min-width: 0;
     }
 
@@ -148,12 +152,12 @@
       position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
       border: none;
       background: transparent;
       color: var(--aef-ink-3);
       font-family: var(--aef-font-sans);
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 600;
       padding: 0 2px;
       cursor: pointer;
@@ -242,7 +246,7 @@
     .model-dot.ready { background: var(--aef-pass); }
 
     .model-label {
-      max-width: 68px;
+      max-width: 54px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -839,8 +843,8 @@
     .auto-toggle {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      font-size: 11.5px;
+      gap: 4px;
+      font-size: 11px;
       color: var(--aef-ink-2);
       font-weight: 500;
       cursor: pointer;
@@ -848,6 +852,169 @@
       white-space: nowrap;
     }
     .auto-toggle input { margin: 0; accent-color: var(--aef-primary); }
+
+    .auto-toggles-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .chat-stream-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .scroll-bottom-btn {
+      position: absolute;
+      right: 16px;
+      bottom: 10px;
+      z-index: 20;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: var(--aef-radius-pill);
+      border: 1px solid var(--aef-primary-border);
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-sans);
+      font-size: 11.5px;
+      font-weight: 700;
+      box-shadow: var(--aef-shadow-hover);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .scroll-bottom-btn:hover {
+      background: var(--aef-primary-soft);
+    }
+
+    .jlc-speed-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: var(--aef-radius-pill);
+      font-size: 10px;
+      font-weight: 600;
+      background: var(--aef-surface-hover);
+      color: var(--aef-ink-3);
+      border: 1px solid var(--aef-border);
+      white-space: nowrap;
+    }
+    .jlc-speed-pill.online {
+      background: var(--aef-pass-soft);
+      color: var(--aef-pass);
+      border-color: var(--aef-pass-border);
+    }
+
+    .live-stage-card {
+      margin-top: 2px;
+      border: 1px solid var(--aef-primary-border);
+      border-radius: 10px;
+      background: var(--aef-surface-subtle);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .live-stage-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--aef-primary);
+    }
+    .live-stage-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .live-sheet-tab {
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface);
+      color: var(--aef-ink-2);
+      border-radius: 6px;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      cursor: pointer;
+    }
+    .live-sheet-tab.active {
+      border-color: var(--aef-primary);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+    .live-stage-svg {
+      border-radius: 7px;
+      overflow: hidden;
+      background: #FFFFFF;
+    }
+    .live-stage-svg svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .live-progress-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--aef-ink-2);
+    }
+    .live-progress-bar {
+      flex: 1;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--aef-border);
+      overflow: hidden;
+    }
+    .live-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--aef-primary);
+      transition: width 0.18s ease;
+    }
+    .live-block-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .live-block-chip {
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface);
+      color: var(--aef-ink-2);
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1.5px 6px;
+      cursor: pointer;
+      max-width: 140px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: all 0.12s ease;
+    }
+    .live-block-chip:hover,
+    .live-block-chip.active {
+      border-color: var(--aef-primary);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+
+    .icon-btn.dock-active {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
 
     .composer-btns {
       display: flex;
@@ -1419,6 +1586,13 @@
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
           </svg>
         </button>
+        <button class="icon-btn dock-active" id="btnToggleDock" type="button" title="切换靠右停靠 / 悬浮模式">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <line x1="15" y1="3" x2="15" y2="21"></line>
+            <rect x="15" y="3" width="6" height="18" fill="currentColor" fill-opacity="0.2"></rect>
+          </svg>
+        </button>
         <button class="icon-btn" id="btnRefreshCtx" type="button" title="刷新当前画布状态">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="23 4 23 10 17 10"></polyline>
@@ -1476,7 +1650,8 @@
         <button class="mini-btn primary" id="btnResumeChat" type="button">继续查看</button>
       </div>
 
-      <div class="chat-stream" id="chatStream">
+      <div class="chat-stream-wrap">
+        <div class="chat-stream" id="chatStream">
         <div class="welcome-box" id="welcomeBox">
           <div class="welcome-hero">
             <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 53 工具真引擎客户端</div>
@@ -1575,12 +1750,17 @@
             </button>
           </div>
         </div>
+        </div>
+        <button class="scroll-bottom-btn hidden" id="btnScrollBottom" type="button" title="回到底部并恢复自动跟随">↓ 回到底部</button>
       </div>
 
       <!-- Elevated Composer Card -->
       <div class="composer-wrap">
         <div class="engine-bar" id="engineStatusBar">
-          <span class="engine-stage-pill" id="engineStagePill">阶段：需求</span>
+          <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+            <span class="engine-stage-pill" id="engineStagePill">阶段：需求</span>
+            <span class="jlc-speed-pill" id="jlcBridgePill" title="嘉立创官方库直连反向RPC状态">立创库待机</span>
+          </div>
           <div class="mode-pills" role="group" aria-label="引擎模式">
             <button class="mode-pill active" type="button" data-engine-mode="free">自由协驾</button>
             <button class="mode-pill" type="button" data-engine-mode="strict">严审把关</button>
@@ -1589,10 +1769,16 @@
         <div class="composer-card">
           <textarea id="chatInput" placeholder="向 AgentEDA 引擎下达设计需求，例如：设计一块 Type-C 5V→3.3V 带 LED 与 4P 排针的 2 层演示板并导回嘉立创..."></textarea>
           <div class="composer-bar">
-            <label class="auto-toggle" title="引擎生成/重布完成后自动导出 .epro2 并导入嘉立创打开">
-              <input type="checkbox" id="chkAutoImport" checked />
-              <span>引擎编完自动导回嘉立创</span>
-            </label>
+            <div class="auto-toggles-row">
+              <label class="auto-toggle" title="引擎生成/重布完成后自动导出 .epro2 并导入嘉立创打开">
+                <input type="checkbox" id="chkAutoImport" checked />
+                <span>编完自动导回</span>
+              </label>
+              <label class="auto-toggle" title="原理图编译后在左侧嘉立创画布按模块分步实时绘制出来">
+                <input type="checkbox" id="chkLiveDraw" checked />
+                <span>实时绘制</span>
+              </label>
+            </div>
             <div class="composer-btns">
               <button class="btn danger hidden" id="btnStopRun" type="button" style="height:28px;">停止</button>
               <button class="btn primary" id="btnSendChat" type="button" style="height:28px;padding:0 13px;">

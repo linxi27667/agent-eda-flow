@@ -3027,6 +3027,383 @@
     return name + " (" + model + ")";
   }
 
+  // -------------------------------------------------------------------------
+  // Sticky-Bottom Scroll State Machine (prevents jumping when user scrolls up)
+  // -------------------------------------------------------------------------
+  function createStickyScrollState(thresholdPx) {
+    const thresh = Number.isFinite(Number(thresholdPx)) ? Math.max(8, Number(thresholdPx)) : 40;
+    let pinned = true;
+    return {
+      isPinned() { return pinned; },
+      shouldAutoScroll() { return pinned; },
+      pin() { pinned = true; },
+      unpin() { pinned = false; },
+      onUserWheelUp() { pinned = false; },
+      onScroll(scrollTop, scrollHeight, clientHeight) {
+        const st = Number(scrollTop) || 0;
+        const sh = Number(scrollHeight) || 0;
+        const ch = Number(clientHeight) || 0;
+        const gap = Math.max(0, sh - st - ch);
+        pinned = gap <= thresh;
+        return pinned;
+      },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Progressive `.esch2` Schematic Frame Builder (100% Verbatim Final Restore)
+  // -------------------------------------------------------------------------
+  function _parseEsch2Record(line) {
+    if (!line || line.indexOf("||") < 0) return null;
+    const sep = line.indexOf("||");
+    const hs = line.slice(0, sep);
+    let bs = line.slice(sep + 2);
+    if (bs.endsWith("|")) bs = bs.slice(0, -1);
+    try {
+      const h = JSON.parse(hs);
+      const b = bs.trim() ? JSON.parse(bs) : {};
+      return { h, b, type: String(h.type || ""), id: h.id != null ? String(h.id) : "" };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function _eschRecordPoint(rec) {
+    if (!rec || !rec.b) return null;
+    const b = rec.b;
+    if (Number.isFinite(Number(b.x)) && Number.isFinite(Number(b.y))) {
+      return { x: Number(b.x), y: Number(b.y) };
+    }
+    const pts = b.points || b.line;
+    if (Array.isArray(pts) && pts.length >= 2) {
+      if (Number.isFinite(Number(pts[0])) && Number.isFinite(Number(pts[1]))) {
+        return { x: Number(pts[0]), y: Number(pts[1]) };
+      }
+      if (Array.isArray(pts[0]) && pts[0].length >= 2) {
+        return { x: Number(pts[0][0]) || 0, y: Number(pts[0][1]) || 0 };
+      }
+    }
+    if (Number.isFinite(Number(b.startX)) && Number.isFinite(Number(b.startY))) {
+      return { x: Number(b.startX), y: Number(b.startY) };
+    }
+    return null;
+  }
+
+  function buildProgressiveSchFrames(esch2Source, maxFrames) {
+    const raw = String(esch2Source || "");
+    const limit = Math.max(2, Math.min(12, Number(maxFrames) || 8));
+    if (!raw.trim()) {
+      return { frames: [{ label: "完成", compCount: 0, wireCount: 0, source: raw }], originalSource: raw };
+    }
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+    const lines = raw.split(/\r?\n/);
+
+    // First pass: find the SCH_PAGE section range & collect structural preamble vs drawable records
+    const parsed = lines.map((ln) => _parseEsch2Record(ln));
+    let inSchPage = false;
+    let sawSchPage = false;
+    const preambleIdx = [];
+    const suffixIdx = [];
+    const pageRecords = []; // { lineIdx, rec }
+    const compIds = new Set();
+    const attrsByParent = new Map();
+    const bentoRects = []; // { x1, y1, x2, y2, cx }
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const p = parsed[i];
+      if (!p) {
+        if (!sawSchPage) preambleIdx.push(i);
+        else suffixIdx.push(i);
+        continue;
+      }
+      if (p.type === "DOCHEAD") {
+        const dt = String((p.b && p.b.docType) || "").toUpperCase();
+        if (dt === "SCH_PAGE" || dt === "SCHEMATIC_PAGE" || dt === "SCH") {
+          inSchPage = true;
+          sawSchPage = true;
+        } else {
+          inSchPage = false;
+        }
+        if (inSchPage) preambleIdx.push(i);
+        else if (!sawSchPage) preambleIdx.push(i);
+        else suffixIdx.push(i);
+        continue;
+      }
+      if (!inSchPage) {
+        if (!sawSchPage) preambleIdx.push(i);
+        else suffixIdx.push(i);
+        continue;
+      }
+      if (p.type === "CANVAS" || p.type === "OBJ" || p.type === "TABLE" || p.type === "PREFERENCE" || p.type === "META" || p.type === "LAYER" || p.type === "ACTIVE_LAYER" || p.type === "LAYER_PHYS" || p.type === "PART" || p.type === "PIN" || p.type === "PAD" || p.type === "FILL" || p.type === "ELLIPSE" || p.type === "CIRCLE" || p.type === "ELE_PLACEHOLDER") {
+        preambleIdx.push(i);
+        continue;
+      }
+      if (p.type === "COMPONENT" && p.id) {
+        compIds.add(p.id);
+        pageRecords.push({ lineIdx: i, rec: p });
+        continue;
+      }
+      if (p.type === "ATTR") {
+        const pid = p.b && p.b.parentId != null ? String(p.b.parentId) : "";
+        if (pid) {
+          if (!attrsByParent.has(pid)) attrsByParent.set(pid, []);
+          attrsByParent.get(pid).push(i);
+        } else {
+          preambleIdx.push(i);
+        }
+        continue;
+      }
+      if (p.type === "RECT") {
+        const rw = Math.abs(Number(p.b.width) || 0);
+        const rh = Math.abs(Number(p.b.height) || 0);
+        if (rw >= 120 && rh >= 80 && rw <= 1050 && rh <= 760) {
+          const rx1 = Number(p.b.x) || 0;
+          const ry1 = Number(p.b.y) || 0;
+          const x1 = Math.min(rx1, rx1 + (Number(p.b.width) || 0));
+          const x2 = Math.max(rx1, rx1 + (Number(p.b.width) || 0));
+          const y1 = Math.min(ry1, ry1 + (Number(p.b.height) || 0));
+          const y2 = Math.max(ry1, ry1 + (Number(p.b.height) || 0));
+          bentoRects.push({ x1, y1, x2, y2, cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, lineIdx: i });
+        }
+        pageRecords.push({ lineIdx: i, rec: p });
+        continue;
+      }
+      if (p.type === "WIRE" || p.type === "TEXT" || p.type === "LINE" || p.type === "POLY") {
+        pageRecords.push({ lineIdx: i, rec: p });
+        continue;
+      }
+      preambleIdx.push(i);
+    }
+
+    // Any ATTR belonging to a non-COMPONENT parent stays in preamble
+    for (const [pid, idxs] of attrsByParent.entries()) {
+      if (!compIds.has(pid)) {
+        for (const ix of idxs) preambleIdx.push(ix);
+      }
+    }
+
+    if (!sawSchPage || pageRecords.length < 4) {
+      return { frames: [{ label: "已渲染原理图", compCount: compIds.size, wireCount: 0, source: raw }], originalSource: raw };
+    }
+
+    // Group drawable records into spatial Bento blocks (or left-to-right columns)
+    let groups = [];
+    if (bentoRects.length >= 2) {
+      bentoRects.sort((a, b) => (Math.round(a.cy / 200) - Math.round(b.cy / 200)) || (a.cx - b.cx));
+      groups = bentoRects.map((br, bi) => ({ label: "模块 " + (bi + 1), indices: [], comps: 0, wires: 0, rect: br }));
+      const unassigned = [];
+      for (const item of pageRecords) {
+        const pt = _eschRecordPoint(item.rec);
+        let hit = -1;
+        if (pt) {
+          let bestArea = Infinity;
+          for (let gi = 0; gi < groups.length; gi += 1) {
+            const r = groups[gi].rect;
+            if (pt.x >= r.x1 - 30 && pt.x <= r.x2 + 30 && pt.y >= r.y1 - 30 && pt.y <= r.y2 + 30) {
+              const area = (r.x2 - r.x1) * (r.y2 - r.y1);
+              if (area < bestArea) {
+                bestArea = area;
+                hit = gi;
+              }
+            }
+          }
+        }
+        if (hit >= 0) {
+          groups[hit].indices.push(item.lineIdx);
+          if (item.rec.type === "COMPONENT") {
+            groups[hit].comps += 1;
+            const ch = attrsByParent.get(item.rec.id) || [];
+            for (const cix of ch) groups[hit].indices.push(cix);
+          } else if (item.rec.type === "WIRE") {
+            groups[hit].wires += 1;
+          }
+        } else {
+          unassigned.push(item);
+        }
+      }
+      groups = groups.filter((g) => g.indices.length > 0);
+      if (unassigned.length) {
+        const extra = { label: "互联与标注", indices: [], comps: 0, wires: 0 };
+        for (const item of unassigned) {
+          extra.indices.push(item.lineIdx);
+          if (item.rec.type === "COMPONENT") {
+            extra.comps += 1;
+            const ch = attrsByParent.get(item.rec.id) || [];
+            for (const cix of ch) extra.indices.push(cix);
+          } else if (item.rec.type === "WIRE") {
+            extra.wires += 1;
+          }
+        }
+        groups.push(extra);
+      }
+    } else {
+      // Fallback: spatial left-to-right column bucketing
+      const pts = pageRecords.map((it) => _eschRecordPoint(it.rec)).filter(Boolean);
+      const minX = pts.length ? Math.min(...pts.map((p) => p.x)) : 0;
+      const maxX = pts.length ? Math.max(...pts.map((p) => p.x)) : 1000;
+      const span = Math.max(1, maxX - minX);
+      const nBuckets = Math.max(2, Math.min(limit - 1, 5));
+      groups = Array.from({ length: nBuckets }, (_, bi) => ({ label: "区域 " + (bi + 1), indices: [], comps: 0, wires: 0 }));
+      for (const item of pageRecords) {
+        const pt = _eschRecordPoint(item.rec);
+        const bi = pt ? Math.max(0, Math.min(nBuckets - 1, Math.floor(((pt.x - minX) / span) * nBuckets))) : nBuckets - 1;
+        groups[bi].indices.push(item.lineIdx);
+        if (item.rec.type === "COMPONENT") {
+          groups[bi].comps += 1;
+          const ch = attrsByParent.get(item.rec.id) || [];
+          for (const cix of ch) groups[bi].indices.push(cix);
+        } else if (item.rec.type === "WIRE") {
+          groups[bi].wires += 1;
+        }
+      }
+      groups = groups.filter((g) => g.indices.length > 0);
+    }
+
+    // Merge if too many groups
+    while (groups.length > limit - 1) {
+      const b = groups.pop();
+      const a = groups[groups.length - 1];
+      a.indices.push(...b.indices);
+      a.comps += b.comps;
+      a.wires += b.wires;
+    }
+
+    function assembleSource(includedSet) {
+      const kept = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        if (includedSet.has(i)) kept.push(lines[i]);
+      }
+      return kept.join(eol);
+    }
+
+    const included = new Set([...preambleIdx, ...suffixIdx]);
+    const frames = [];
+    let accComps = 0;
+    let accWires = 0;
+    frames.push({ label: "初始化图框", compCount: 0, wireCount: 0, source: assembleSource(included) });
+    for (let gi = 0; gi < groups.length; gi += 1) {
+      const g = groups[gi];
+      for (const ix of g.indices) included.add(ix);
+      accComps += g.comps;
+      accWires += g.wires;
+      const isLast = gi === groups.length - 1;
+      frames.push({
+        label: isLast ? "完成全部连线与标注" : ("绘制 " + g.label),
+        compCount: accComps,
+        wireCount: accWires,
+        // CRITICAL INVARIANT: final frame MUST be byte-identical to originalSource!
+        source: isLast ? raw : assembleSource(included),
+      });
+    }
+    return { frames, originalSource: raw };
+  }
+
+  // -------------------------------------------------------------------------
+  // Offline Cobalt Precision Vector Schematic Blueprint SVG
+  // -------------------------------------------------------------------------
+  function _normPreviewBlock(item) {
+    if (Array.isArray(item) && item.length === 4) {
+      return { title: "", x1: Number(item[0]) || 0, y1: Number(item[1]) || 0, x2: Number(item[2]) || 0, y2: Number(item[3]) || 0 };
+    }
+    if (item && typeof item === "object" && item.x1 != null && item.x2 != null && item.y1 != null && item.y2 != null) {
+      return {
+        title: String(item.title || ""),
+        x1: Number(item.x1) || 0,
+        y1: Number(item.y1) || 0,
+        x2: Number(item.x2) || 0,
+        y2: Number(item.y2) || 0,
+      };
+    }
+    return null;
+  }
+
+  function renderLiveSchematicPreviewSvg(previewData, sheetIdx, revealStep, totalSteps) {
+    const sheets = (previewData && Array.isArray(previewData.sheets)) ? previewData.sheets : [];
+    const idx = Math.max(0, Math.min(sheets.length - 1, Number(sheetIdx) || 0));
+    const sh = sheets[idx];
+    if (!sh) {
+      return '<svg viewBox="0 0 360 150" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="等待原理图蓝图"><rect x="1" y="1" width="358" height="148" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 3"/><text x="180" y="79" text-anchor="middle" fill="#64748B" font-size="11" font-family="sans-serif">等待原理图编译结果...</text></svg>';
+    }
+    const bb = Array.isArray(sh.bbox) && sh.bbox.length === 4 ? sh.bbox : [0, 0, 1170, 825];
+    const minX = Number(bb[0]) || 0;
+    const minY = Number(bb[1]) || 0;
+    const w = Math.max(100, (Number(bb[2]) || 1170) - minX);
+    const h = Math.max(80, (Number(bb[3]) || 825) - minY);
+    const vw = 360;
+    const vh = 196;
+    const pad = 10;
+    const scale = Math.min((vw - pad * 2) / w, (vh - pad * 2) / h);
+    const offX = (vw - w * scale) / 2;
+    const offY = (vh - h * scale) / 2;
+    const tx = (x) => (offX + (x - minX) * scale).toFixed(1);
+    const ty = (y) => (vh - offY - (y - minY) * scale).toFixed(1);
+
+    const hasReveal = Number.isFinite(Number(revealStep)) && Number.isFinite(Number(totalSteps)) && Number(totalSteps) > 0;
+    const frac = hasReveal ? Math.max(0, Math.min(1, Number(revealStep) / Number(totalSteps))) : 1;
+
+    const normBlocks = (sh.blocks || []).map(_normPreviewBlock).filter(Boolean);
+    const showBlockCount = hasReveal && normBlocks.length > 0
+      ? Math.max(1, Math.min(normBlocks.length, Math.ceil(normBlocks.length * frac)))
+      : normBlocks.length;
+    const activeBlocks = normBlocks.slice(0, showBlockCount);
+
+    const allWires = Array.isArray(sh.wires) ? sh.wires.slice(0, 500) : [];
+    const allParts = Array.isArray(sh.parts) ? sh.parts.slice(0, 180) : [];
+    const isProgressiveBlocks = hasReveal && normBlocks.length >= 2 && frac < 0.999;
+
+    function _insideActiveBlock(x, y) {
+      for (const bk of activeBlocks) {
+        if (x >= bk.x1 - 24 && x <= bk.x2 + 24 && y >= bk.y1 - 24 && y <= bk.y2 + 24) return true;
+      }
+      return false;
+    }
+
+    const visWires = isProgressiveBlocks
+      ? allWires.filter((sg) => Array.isArray(sg) && sg.length === 4 && (_insideActiveBlock(sg[0], sg[1]) || _insideActiveBlock(sg[2], sg[3])))
+      : allWires.slice(0, Math.ceil(allWires.length * frac));
+    const visParts = isProgressiveBlocks
+      ? allParts.filter((pt) => _insideActiveBlock(Number(pt.x) || 0, Number(pt.y) || 0))
+      : allParts.slice(0, Math.ceil(allParts.length * frac));
+
+    const blocksSvg = activeBlocks.map((bk, bi) => {
+      const x1 = Number(tx(bk.x1));
+      const x2 = Number(tx(bk.x2));
+      const y1 = Number(ty(bk.y2));
+      const y2 = Number(ty(bk.y1));
+      const isFocused = hasReveal && frac < 0.999 && bi === activeBlocks.length - 1;
+      const stroke = isFocused ? "#2563EB" : "#64748B";
+      const fillOp = isFocused ? "0.62" : "0.28";
+      const sw = isFocused ? "1.4" : "0.9";
+      const title = bk.title.replace(/[<>&"']/g, "").slice(0, 22);
+      const rectEl = '<rect x="' + x1.toFixed(1) + '" y="' + y1.toFixed(1) + '" width="' + Math.max(4, x2 - x1).toFixed(1) + '" height="' + Math.max(4, y2 - y1).toFixed(1) + '" rx="3" fill="#EFF6FF" fill-opacity="' + fillOp + '" stroke="' + stroke + '" stroke-width="' + sw + '" stroke-dasharray="3 2"/>';
+      const txtEl = title && (x2 - x1) >= 34 && (y2 - y1) >= 18
+        ? '<text x="' + (x1 + 3).toFixed(1) + '" y="' + (y1 + 8.5).toFixed(1) + '" font-size="6.4" font-weight="600" fill="' + (isFocused ? "#1D4ED8" : "#475569") + '" font-family="sans-serif">' + title + "</text>"
+        : "";
+      return rectEl + txtEl;
+    }).join("");
+
+    const wiresSvg = visWires.map((sg) => {
+      if (!Array.isArray(sg) || sg.length !== 4) return "";
+      return '<line x1="' + tx(sg[0]) + '" y1="' + ty(sg[1]) + '" x2="' + tx(sg[2]) + '" y2="' + ty(sg[3]) + '" stroke="#059669" stroke-width="0.95" stroke-opacity="0.88"/>';
+    }).join("");
+
+    const partsSvg = visParts.map((pt) => {
+      const px = Number(tx(pt.x));
+      const py = Number(ty(pt.y));
+      const label = String(pt.id || "").replace(/[<>&"']/g, "");
+      const showLbl = /^(U|CN|J|SW|D|Y|X)\d+/.test(label);
+      return '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + (showLbl ? "2.6" : "1.8") + '" fill="' + (showLbl ? "#2563EB" : "#334155") + '"/>' +
+        (showLbl ? '<text x="' + (px + 3.5).toFixed(1) + '" y="' + (py + 2.5).toFixed(1) + '" font-size="6.5" fill="#0F172A" font-family="monospace">' + label + "</text>" : "");
+    }).join("");
+
+    return (
+      '<svg viewBox="0 0 ' + vw + " " + vh + '" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="原理图实时蓝图">' +
+      '<rect x="0.5" y="0.5" width="' + (vw - 1) + '" height="' + (vh - 1) + '" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>' +
+      blocksSvg + wiresSvg + partsSvg +
+      "</svg>"
+    );
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -3077,5 +3454,8 @@
     shouldStartNewEngineProject,
     formatUsageBadge,
     formatProfileOptionLabel,
+    createStickyScrollState,
+    buildProgressiveSchFrames,
+    renderLiveSchematicPreviewSvg,
   };
 });

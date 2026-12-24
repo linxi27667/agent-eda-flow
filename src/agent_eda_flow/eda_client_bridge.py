@@ -19,8 +19,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,24 @@ from .eprj3_bridge import run_eprj3_script
 from .native_board import run_native_board_action, verify_gerber_archive
 from .parts_catalog import search_standard_parts
 from .spec_gate import init_task_workspace
+
+_LIVE_JLC_BRIDGE_LOCK = threading.Lock()
+_LIVE_JLC_BRIDGE: Callable[[str, dict[str, Any], float], dict[str, Any] | None] | None = None
+
+
+def set_live_jlc_bridge(
+    fn: Callable[[str, dict[str, Any], float], dict[str, Any] | None] | None,
+) -> None:
+    """Register (or clear) the live EasyEDA Pro companion plugin reverse-RPC bridge."""
+    global _LIVE_JLC_BRIDGE
+    with _LIVE_JLC_BRIDGE_LOCK:
+        _LIVE_JLC_BRIDGE = fn
+
+
+def get_live_jlc_bridge() -> Callable[[str, dict[str, Any], float], dict[str, Any] | None] | None:
+    """Return the currently registered live JLC reverse-RPC callable, if any."""
+    with _LIVE_JLC_BRIDGE_LOCK:
+        return _LIVE_JLC_BRIDGE
 
 
 def get_verified_pinouts_path() -> Path:
@@ -247,6 +268,252 @@ def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> di
     }
 
 
+def convert_plugin_jlc_item_to_verified_device(raw_item: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a companion-plugin live JLC RPC item into the verified/hydrated device schema."""
+    if not isinstance(raw_item, dict) or raw_item.get("error"):
+        return None
+    sym = raw_item.get("symbol") if isinstance(raw_item.get("symbol"), dict) else {}
+    fp = raw_item.get("footprint") if isinstance(raw_item.get("footprint"), dict) else {}
+    raw_pins = raw_item.get("pins") if isinstance(raw_item.get("pins"), list) else (sym.get("pins") or [])
+    raw_pads = raw_item.get("pads") if isinstance(raw_item.get("pads"), list) else (fp.get("pads") or [])
+    if not raw_pins:
+        return None
+    norm_raw = {
+        "name": raw_item.get("mpn") or raw_item.get("name") or raw_item.get("lcsc") or "IC",
+        "manufacturerPart": raw_item.get("mpn") or raw_item.get("name") or "",
+        "supplierId": raw_item.get("lcsc") or raw_item.get("supplierId") or "",
+        "uuid": raw_item.get("uuid") or "",
+        "designator": raw_item.get("designator") or "U",
+        "symbolName": raw_item.get("symbolName") or sym.get("name") or "",
+        "footprintName": raw_item.get("footprintName") or fp.get("name") or "",
+        "symbol": {"pins": raw_pins},
+        "footprint": {
+            "pads": raw_pads if raw_pads else [{"padNumber": str(p.get("pinNumber") or p.get("num") or i + 1), "x": i * 25.0, "y": 0.0, "width": 16.0, "height": 28.0} for i, p in enumerate(raw_pins[:16])],
+            "bbox": raw_item.get("bbox") or fp.get("bbox"),
+        },
+    }
+    return convert_resolved_syslib_to_verified_device(norm_raw)
+
+
+def _format_compact_pins_list(pins: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for p in pins[:160]:
+        pnum = str(p.get("num") or p.get("pinNumber") or "").strip()
+        pname = str(p.get("name") or p.get("pinName") or pnum).strip()
+        if not pnum:
+            continue
+        side_raw = str(p.get("side") or "").strip().upper()
+        sc = side_raw[:1] if side_raw[:1] in {"L", "R", "T", "B"} else ""
+        parts.append(f"{pnum}:{pname}" + (f"({sc})" if sc else ""))
+    return ", ".join(parts)
+
+
+def batch_resolve_parts_live(
+    items: list[dict[str, Any]],
+    *,
+    limit_per_item: int = 5,
+    cache_path: Path | None = None,
+    timeout_s: float = 18.0,
+) -> dict[str, Any]:
+    """Resolve up to 30 parts in 1 turn: local verified cache first, then 1 live plugin RPC batch."""
+    t0 = time.monotonic()
+    clean_items = [it for it in (items or []) if isinstance(it, dict)][:30]
+    results: list[dict[str, Any] | None] = [None] * len(clean_items)
+    missing: list[dict[str, Any]] = []
+
+    for idx, it in enumerate(clean_items):
+        lcsc_req = str(it.get("lcsc") or "").strip().upper()
+        query_req = str(it.get("query") or it.get("mpn") or lcsc_req).strip()
+        need_pins = bool(it.get("need_pins", False))
+        force_live = bool(it.get("force_live", False))
+        lim = max(1, min(int(it.get("limit") or limit_per_item), 12))
+        if not query_req and not lcsc_req:
+            results[idx] = {"ok": False, "error": "empty query/lcsc"}
+            continue
+
+        if not force_live:
+            ident = lcsc_req or query_req
+            vdev = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
+            if vdev is not None:
+                v_pins = list(vdev.get("pins") or [])
+                entry: dict[str, Any] = {
+                    "ok": True,
+                    "query": query_req,
+                    "source": "local_verified",
+                    "lcsc": vdev.get("lcsc") or lcsc_req,
+                    "mpn": vdev.get("mpn") or query_req,
+                    "footprint": vdev.get("footprintName") or "",
+                    "pin_count": len(v_pins),
+                }
+                if need_pins and v_pins:
+                    entry["pins"] = _format_compact_pins_list(v_pins)
+                results[idx] = entry
+                continue
+            if not need_pins:
+                local_hits = search_standard_parts(ident)
+                if local_hits:
+                    top = local_hits[0]
+                    results[idx] = {
+                        "ok": True,
+                        "query": query_req,
+                        "source": "local_standard",
+                        "lcsc": top.get("lcsc") or "",
+                        "mpn": top.get("mpn") or top.get("value") or query_req,
+                        "footprint": top.get("footprint") or "",
+                        "basic": bool(top.get("basic")),
+                        "pin_count": 2 if top.get("category") in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"} else None,
+                    }
+                    continue
+
+        missing.append(
+            {
+                "idx": idx,
+                "query": query_req,
+                "lcsc": lcsc_req,
+                "need_pins": need_pins,
+                "limit": lim,
+            }
+        )
+
+    jlc_bridge_used = False
+    bridge_error: str | None = None
+    hydrated_saved = 0
+    if missing:
+        bridge = get_live_jlc_bridge()
+        if bridge is not None:
+            try:
+                rpc_res = bridge(
+                    "jlc_batch_resolve",
+                    {"queries": missing, "limit": limit_per_item},
+                    timeout_s,
+                )
+            except Exception as exc:
+                rpc_res = None
+                bridge_error = str(exc)[:180]
+            if isinstance(rpc_res, dict) and rpc_res.get("ok"):
+                jlc_bridge_used = True
+                rows_map: dict[int, dict[str, Any]] = {}
+                for row in rpc_res.get("results") or []:
+                    if isinstance(row, dict) and row.get("idx") is not None:
+                        try:
+                            rows_map[int(row["idx"])] = row
+                        except (TypeError, ValueError):
+                            pass
+                pcache = _load_pins_cache()
+                pcache_dirty = False
+                for m in missing:
+                    idx = int(m["idx"])
+                    r = rows_map.get(idx)
+                    if not r or not r.get("ok"):
+                        results[idx] = {
+                            "ok": False,
+                            "query": m["query"],
+                            "source": "live_jlc_rpc",
+                            "error": str((r or {}).get("error") or "not found in JLC SYS_LIB"),
+                        }
+                        continue
+                    cands = [c for c in (r.get("items") or []) if isinstance(c, dict)]
+                    if not cands:
+                        results[idx] = {
+                            "ok": False,
+                            "query": m["query"],
+                            "source": "live_jlc_rpc",
+                            "error": "0 matches in JLC SYS_LIB",
+                        }
+                        continue
+                    top_raw = cands[0]
+                    has_real_pads = isinstance(top_raw.get("pads"), list) and len(top_raw["pads"]) > 0
+                    has_real_pins = isinstance(top_raw.get("pins"), list) and len(top_raw["pins"]) > 0
+                    if has_real_pins and has_real_pads:
+                        vdev = convert_plugin_jlc_item_to_verified_device(top_raw)
+                        if vdev is not None:
+                            save_hydrated_device_pinout(vdev, cache_path=cache_path)
+                            hydrated_saved += 1
+                    if has_real_pins:
+                        norm_pins = [
+                            {
+                                "num": str(p.get("pinNumber") if p.get("pinNumber") is not None else p.get("num")),
+                                "name": str(p.get("pinName") or p.get("name") or ""),
+                                "side": p.get("side"),
+                                "type": p.get("direction") or p.get("type"),
+                            }
+                            for p in top_raw["pins"]
+                            if (p.get("pinNumber") is not None or p.get("num") is not None)
+                        ]
+                        pin_rec = {
+                            "ok": True,
+                            "source": "easyeda_plugin_live_rpc",
+                            "mpn": str(top_raw.get("mpn") or top_raw.get("name") or m["query"]),
+                            "lcsc": str(top_raw.get("lcsc") or ""),
+                            "symbolName": str(top_raw.get("symbolName") or ""),
+                            "footprintName": str(top_raw.get("footprintName") or ""),
+                            "pin_count": len(norm_pins),
+                            "pinCount": len(norm_pins),
+                            "pins": norm_pins,
+                        }
+                        if pin_rec["lcsc"]:
+                            pcache[pin_rec["lcsc"].upper()] = pin_rec
+                            pcache_dirty = True
+                        if pin_rec["mpn"]:
+                            pcache[pin_rec["mpn"].upper()] = pin_rec
+                            pcache_dirty = True
+                    else:
+                        norm_pins = []
+                    entry_live: dict[str, Any] = {
+                        "ok": True,
+                        "query": m["query"],
+                        "source": "live_jlc_rpc",
+                        "lcsc": str(top_raw.get("lcsc") or ""),
+                        "mpn": str(top_raw.get("mpn") or top_raw.get("name") or m["query"]),
+                        "footprint": str(top_raw.get("footprintName") or ""),
+                        "hydrated": bool(has_real_pins and has_real_pads),
+                        "pin_count": len(norm_pins) if norm_pins else None,
+                    }
+                    if m["need_pins"] and norm_pins:
+                        entry_live["pins"] = _format_compact_pins_list(norm_pins)
+                    if len(cands) > 1:
+                        entry_live["alternatives"] = [
+                            {
+                                "lcsc": str(c.get("lcsc") or ""),
+                                "mpn": str(c.get("mpn") or c.get("name") or ""),
+                                "footprint": str(c.get("footprintName") or ""),
+                            }
+                            for c in cands[1:3]
+                        ]
+                    results[idx] = entry_live
+                if pcache_dirty:
+                    _save_pins_cache(pcache)
+            elif rpc_res is None:
+                bridge_error = bridge_error or "plugin RPC offline or timed out"
+            else:
+                bridge_error = str(rpc_res.get("error") or "plugin RPC error")[:180]
+        else:
+            bridge_error = "plugin RPC bridge not registered"
+
+    # Fill remaining unresolved items via local fallback (never spawn slow eda.js in batch mode)
+    for m in missing:
+        idx = int(m["idx"])
+        if results[idx] is None:
+            results[idx] = {
+                "ok": False,
+                "query": m["query"],
+                "source": "unresolved",
+                "error": bridge_error or "not found locally and live JLC bridge offline",
+            }
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "ok": True,
+        "count": len(clean_items),
+        "resolved_count": sum(1 for r in results if r and r.get("ok")),
+        "hydrated_saved": hydrated_saved,
+        "jlc_bridge_used": jlc_bridge_used,
+        "bridge_error": bridge_error,
+        "elapsed_ms": elapsed_ms,
+        "results": [r for r in results if r is not None],
+    }
+
+
 def hydrate_device_pinout_live(
     identifier: str,
     *,
@@ -261,6 +528,25 @@ def hydrate_device_pinout_live(
         existing = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
         if existing is not None:
             return existing
+
+    # Fast path: live companion plugin reverse-RPC (~200 ms, stays in Full Online mode!)
+    bridge = get_live_jlc_bridge()
+    if bridge is not None:
+        is_lcsc_b = ident.upper().startswith("C") and ident[1:].isdigit()
+        q_item = {"idx": 0, "query": ident, "lcsc": ident.upper() if is_lcsc_b else "", "need_pins": True, "limit": 3}
+        try:
+            rpc_res = bridge("jlc_batch_resolve", {"queries": [q_item], "limit": 3}, 12.0)
+        except Exception:
+            rpc_res = None
+        if isinstance(rpc_res, dict) and rpc_res.get("ok"):
+            rows_b = rpc_res.get("results") or []
+            if rows_b and isinstance(rows_b[0], dict) and rows_b[0].get("ok"):
+                cands_b = rows_b[0].get("items") or []
+                if cands_b:
+                    dev_b = convert_plugin_jlc_item_to_verified_device(cands_b[0])
+                    if dev_b is not None:
+                        save_hydrated_device_pinout(dev_b, cache_path=cache_path)
+                        return dev_b
 
     doc = client_doctor()
     if not doc.get("ok"):
@@ -381,28 +667,61 @@ def lcsc_search_parts(
             raw_items = search_cache[cache_key]
             live_used = True
         else:
-            args_cmd = ["search", "--lcsc", lcsc.strip()] if lcsc else ["search", "--q", q_eff, "--limit", str(max(1, min(limit, 30)))]
-            res = run_eprj3_script("eda", args_cmd)
-            payload = res.get("data") if isinstance(res.get("data"), dict) else {}
-            if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
-                live_used = True
-                raw_items = list(payload["value"].get("items") or [])
-                # Smart fallback: if multi-word query returned 0 hits, retry the leading MPN/part token!
-                if not raw_items and not lcsc and " " in q_eff:
-                    first_tok = q_eff.split()[0]
-                    if len(first_tok) >= 3:
-                        res2 = run_eprj3_script("eda", ["search", "--q", first_tok, "--limit", str(max(1, min(limit, 30)))])
-                        pay2 = res2.get("data") if isinstance(res2.get("data"), dict) else {}
-                        if res2["ok"] and pay2.get("ok") and isinstance(pay2.get("value"), dict):
-                            raw_items = list(pay2["value"].get("items") or [])
+            bridge = get_live_jlc_bridge()
+            if bridge is not None:
                 try:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    search_cache[cache_key] = raw_items
-                    cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+                    rpc_s = bridge(
+                        "jlc_search",
+                        {"query": q_eff, "lcsc": lcsc.strip().upper() if lcsc else "", "limit": max(1, min(limit, 30))},
+                        10.0,
+                    )
                 except Exception:
-                    pass
-            else:
-                live_error = payload.get("error") or res.get("stderr") or "Live EasyEDA client search unavailable"
+                    rpc_s = None
+                if isinstance(rpc_s, dict) and rpc_s.get("ok") and isinstance(rpc_s.get("items"), list):
+                    live_used = True
+                    raw_items = [
+                        {
+                            "supplierId": r.get("lcsc") or r.get("supplierId") or "",
+                            "manufacturerPart": r.get("mpn") or r.get("name") or "",
+                            "name": r.get("name") or r.get("mpn") or "",
+                            "uuid": r.get("uuid") or "",
+                            "libraryUuid": r.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87",
+                            "footprintName": r.get("footprintName") or "",
+                            "symbolName": r.get("symbolName") or "",
+                            "description": r.get("description") or "",
+                        }
+                        for r in rpc_s["items"]
+                        if isinstance(r, dict)
+                    ]
+                    try:
+                        cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        search_cache[cache_key] = raw_items
+                        cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+                    except Exception:
+                        pass
+            if raw_items is None:
+                args_cmd = ["search", "--lcsc", lcsc.strip()] if lcsc else ["search", "--q", q_eff, "--limit", str(max(1, min(limit, 30)))]
+                res = run_eprj3_script("eda", args_cmd)
+                payload = res.get("data") if isinstance(res.get("data"), dict) else {}
+                if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
+                    live_used = True
+                    raw_items = list(payload["value"].get("items") or [])
+                    # Smart fallback: if multi-word query returned 0 hits, retry the leading MPN/part token!
+                    if not raw_items and not lcsc and " " in q_eff:
+                        first_tok = q_eff.split()[0]
+                        if len(first_tok) >= 3:
+                            res2 = run_eprj3_script("eda", ["search", "--q", first_tok, "--limit", str(max(1, min(limit, 30)))])
+                            pay2 = res2.get("data") if isinstance(res2.get("data"), dict) else {}
+                            if res2["ok"] and pay2.get("ok") and isinstance(pay2.get("value"), dict):
+                                raw_items = list(pay2["value"].get("items") or [])
+                    try:
+                        cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        search_cache[cache_key] = raw_items
+                        cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+                    except Exception:
+                        pass
+                else:
+                    live_error = payload.get("error") or res.get("stderr") or "Live EasyEDA client search unavailable"
 
         if raw_items:
             for raw in raw_items:
@@ -558,6 +877,52 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
     pcache = _load_pins_cache()
     if ident_up in pcache and isinstance(pcache[ident_up], dict):
         return dict(pcache[ident_up])
+
+    # Fast path: live companion plugin reverse-RPC (~200 ms, stays in Full Online mode!)
+    bridge = get_live_jlc_bridge()
+    if bridge is not None:
+        try:
+            rpc_p = bridge(
+                "jlc_batch_resolve",
+                {"queries": [{"idx": 0, "query": ident, "lcsc": ident_up if is_explicit_lcsc else "", "need_pins": True, "limit": 3}], "limit": 3},
+                12.0,
+            )
+        except Exception:
+            rpc_p = None
+        if isinstance(rpc_p, dict) and rpc_p.get("ok"):
+            rows_p = rpc_p.get("results") or []
+            if rows_p and isinstance(rows_p[0], dict) and rows_p[0].get("ok") and (rows_p[0].get("items") or []):
+                top_p = rows_p[0]["items"][0]
+                if isinstance(top_p.get("pins"), list) and top_p["pins"]:
+                    vdev_p = convert_plugin_jlc_item_to_verified_device(top_p)
+                    if vdev_p is not None and isinstance(top_p.get("pads"), list) and top_p["pads"]:
+                        save_hydrated_device_pinout(vdev_p)
+                    pins_norm_p = [
+                        {
+                            "num": str(p.get("pinNumber") if p.get("pinNumber") is not None else p.get("num")),
+                            "name": str(p.get("pinName") or p.get("name") or ""),
+                            "side": p.get("side"),
+                            "type": p.get("direction") or p.get("type"),
+                        }
+                        for p in top_p["pins"]
+                        if (p.get("pinNumber") is not None or p.get("num") is not None)
+                    ]
+                    out_p = {
+                        "ok": True,
+                        "source": "easyeda_plugin_live_rpc",
+                        "mpn": str(top_p.get("mpn") or top_p.get("name") or ident),
+                        "lcsc": str(top_p.get("lcsc") or ""),
+                        "symbolName": str(top_p.get("symbolName") or ""),
+                        "footprintName": str(top_p.get("footprintName") or ""),
+                        "pin_count": len(pins_norm_p),
+                        "pinCount": len(pins_norm_p),
+                        "pins": pins_norm_p,
+                    }
+                    pcache[ident_up] = out_p
+                    if out_p["lcsc"]:
+                        pcache[out_p["lcsc"].upper()] = out_p
+                    _save_pins_cache(pcache)
+                    return out_p
 
     flag = "--lcsc" if ident.upper().startswith("C") and ident[1:].isdigit() else "--q"
     res = run_eprj3_script("eda", ["pins", flag, ident])

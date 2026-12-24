@@ -1941,6 +1941,21 @@ def patch_schematic_project(
         base_spec.setdefault("board", {}).update(patch["board"])
     if isinstance(patch.get("sheets"), list):
         base_spec["sheets"] = list(patch["sheets"])
+    raw_sheet_names = patch.get("sheet_names")
+    if isinstance(raw_sheet_names, list) and raw_sheet_names:
+        base_spec["sheets"] = [str(s).strip() or f"Sheet{i}" for i, s in enumerate(raw_sheet_names, 1)]
+    elif isinstance(raw_sheet_names, dict) and raw_sheet_names:
+        cur_sheets = list(base_spec.get("sheets") or ["01_主原理图"])
+        for k, v in raw_sheet_names.items():
+            try:
+                idx_1 = int(str(k).strip())
+            except ValueError:
+                continue
+            if idx_1 >= 1:
+                while len(cur_sheets) < idx_1:
+                    cur_sheets.append(f"Sheet{len(cur_sheets) + 1}")
+                cur_sheets[idx_1 - 1] = str(v).strip() or cur_sheets[idx_1 - 1]
+        base_spec["sheets"] = cur_sheets
 
     # 1. Remove parts
     remove_ids = {str(x).strip() for x in (patch.get("remove_parts") or [])}
@@ -2029,3 +2044,184 @@ def patch_schematic_project(
     }
     build_out["eco_diff_summary"] = diff_summary
     return build_out
+
+
+def extract_live_schematic_preview(board_dir: Path, *, max_sheets: int = 6) -> dict[str, Any]:
+    """Extract compact vector blueprint data from `.esch2` sheets for instant inline live preview."""
+    root = Path(board_dir)
+    if not root.is_dir():
+        return {"sheets": []}
+    esch_files = sorted(root.rglob("*.esch2"))
+    spec_file = root / SPEC_FILENAME
+    if spec_file.is_file():
+        try:
+            spec_sheets = [str(s).strip() for s in (json.loads(spec_file.read_text(encoding="utf-8")).get("sheets") or [])]
+            order_map = {name: i for i, name in enumerate(spec_sheets)}
+            esch_files.sort(key=lambda p: (order_map.get(p.stem, 9999), p.name))
+        except Exception:
+            pass
+    esch_files = esch_files[:max_sheets]
+    if not esch_files:
+        return {"sheets": []}
+    sheets_out: list[dict[str, Any]] = []
+    for ef in esch_files:
+        comp_pos: dict[str, tuple[float, float]] = {}
+        comp_des: dict[str, str] = {}
+        wire_ids: set[str] = set()
+        raw_lines: list[tuple[str, list[float]]] = []
+        legacy_wires: list[list[float]] = []
+        raw_boxes: list[tuple[float, float, float, float]] = []
+        texts: list[dict[str, Any]] = []
+        try:
+            lines = ef.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        has_dochead = any('"type":"DOCHEAD"' in ln or '"type": "DOCHEAD"' in ln for ln in lines[:400])
+        in_sch_page = not has_dochead
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            rt = h.get("type")
+            if rt == "DOCHEAD":
+                dt = str(b.get("docType") or "").upper()
+                in_sch_page = dt in {"SCH_PAGE", "SCHEMATIC_PAGE", "SCH"}
+                continue
+            if not in_sch_page:
+                continue
+            if rt == "COMPONENT" and h.get("id"):
+                x, y = float(b.get("x") or 0.0), float(b.get("y") or 0.0)
+                comp_pos[str(h["id"])] = (x, y)
+            elif rt == "ATTR" and b.get("key") == "Designator" and b.get("parentId") and b.get("value"):
+                comp_des[str(b["parentId"])] = str(b["value"])
+            elif rt == "WIRE":
+                if h.get("id"):
+                    wire_ids.add(str(h["id"]))
+                pts = b.get("points") or b.get("line") or []
+                if isinstance(pts, list) and len(pts) >= 4 and all(isinstance(v, (int, float)) for v in pts[:4]):
+                    legacy_wires.append([round(float(pts[0]), 1), round(float(pts[1]), 1), round(float(pts[2]), 1), round(float(pts[3]), 1)])
+                elif isinstance(pts, list) and len(pts) >= 2 and isinstance(pts[0], (list, tuple)) and len(pts[0]) >= 2:
+                    for p1, p2 in zip(pts, pts[1:], strict=False):
+                        if len(p1) >= 2 and len(p2) >= 2:
+                            legacy_wires.append([round(float(p1[0]), 1), round(float(p1[1]), 1), round(float(p2[0]), 1), round(float(p2[1]), 1)])
+            elif rt == "LINE":
+                lg = str(b.get("lineGroup") or "")
+                sx = b.get("startX")
+                sy = b.get("startY")
+                ex = b.get("endX")
+                ey = b.get("endY")
+                if all(isinstance(v, (int, float)) for v in (sx, sy, ex, ey)):
+                    raw_lines.append((lg, [round(float(sx), 1), round(float(sy), 1), round(float(ex), 1), round(float(ey), 1)]))
+            elif rt == "RECT" and not b.get("partId"):
+                if all(isinstance(b.get(k), (int, float)) for k in ("dotX1", "dotY1", "dotX2", "dotY2")):
+                    rx1, ry1 = float(b["dotX1"]), float(b["dotY1"])
+                    rx2, ry2 = float(b["dotX2"]), float(b["dotY2"])
+                else:
+                    rx1 = float(b.get("x") or 0.0)
+                    ry1 = float(b.get("y") or 0.0)
+                    rx2 = rx1 + float(b.get("width") or 0.0)
+                    ry2 = ry1 + float(b.get("height") or 0.0)
+                bx1, bx2 = min(rx1, rx2), max(rx1, rx2)
+                by1, by2 = min(ry1, ry2), max(ry1, ry2)
+                bw, bh = bx2 - bx1, by2 - by1
+                if 120.0 <= bw <= 1150.0 and 80.0 <= bh <= 800.0:
+                    raw_boxes.append((round(bx1, 1), round(by1, 1), round(bx2, 1), round(by2, 1)))
+            elif rt == "POLY" and not b.get("partId"):
+                pts = b.get("points")
+                if isinstance(pts, list) and len(pts) >= 4:
+                    p_xs = [float(p[0]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2 and isinstance(p[0], (int, float))]
+                    p_ys = [float(p[1]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2 and isinstance(p[1], (int, float))]
+                    if p_xs and p_ys:
+                        bx1, bx2, by1, by2 = min(p_xs), max(p_xs), min(p_ys), max(p_ys)
+                        if 120.0 <= (bx2 - bx1) <= 1150.0 and 80.0 <= (by2 - by1) <= 800.0:
+                            raw_boxes.append((round(bx1, 1), round(by1, 1), round(bx2, 1), round(by2, 1)))
+            elif rt == "TEXT":
+                val = str(b.get("value") or "").strip()
+                tx = b.get("x")
+                ty = b.get("y")
+                if val and isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
+                    texts.append({
+                        "value": val,
+                        "x": float(tx),
+                        "y": float(ty),
+                        "color": str(b.get("color") or "").upper(),
+                    })
+
+        wires: list[list[float]] = [
+            seg for lg, seg in raw_lines if (lg in wire_ids if wire_ids else True)
+        ]
+        if not wires and legacy_wires:
+            wires = legacy_wires
+
+        blocks_out: list[dict[str, Any]] = []
+        for bx1, by1, bx2, by2 in raw_boxes:
+            best_title = ""
+            best_score = 1e9
+            for t in texts:
+                tx, ty = t["x"], t["y"]
+                if (bx1 - 15.0) <= tx <= (bx2 - 20.0) and (by2 - 48.0) <= ty <= (by2 + 24.0):
+                    dist = abs(tx - bx1) + abs(by2 - ty) * 2.0
+                    # Strongly prefer magenta Bento module headers (#AA00AA)
+                    if t["color"] == "#AA00AA":
+                        dist -= 100.0
+                    if dist < best_score:
+                        best_score = dist
+                        best_title = t["value"]
+            if best_title.startswith("[PCB布局与走线红线"):
+                continue
+            blocks_out.append({
+                "title": best_title[:40] if best_title else "",
+                "x1": bx1,
+                "y1": by1,
+                "x2": bx2,
+                "y2": by2,
+            })
+
+        # Ignore off-sheet right-hand boxes if schematic has main-sheet blocks
+        main_blocks = [bk for bk in blocks_out if bk["x1"] < 1185.0]
+        if main_blocks:
+            blocks_out = main_blocks
+        # Sort top-to-bottom (higher y2 first), then left-to-right (lower x1 first)
+        blocks_out.sort(key=lambda bk: (-round(bk["y2"] / 120.0), bk["x1"]))
+        for bi, bk in enumerate(blocks_out, 1):
+            if not bk["title"]:
+                bk["title"] = f"模块 {bi}"
+
+        parts_list = [
+            {"id": comp_des.get(cid, ""), "x": round(xy[0], 1), "y": round(xy[1], 1)}
+            for cid, xy in comp_pos.items()
+            if comp_des.get(cid)
+        ]
+
+        xs: list[float] = []
+        ys: list[float] = []
+        for bk in blocks_out:
+            xs.extend([bk["x1"], bk["x2"]])
+            ys.extend([bk["y1"], bk["y2"]])
+        for pt in parts_list:
+            xs.append(pt["x"])
+            ys.append(pt["y"])
+        for sg in wires[:500]:
+            xs.extend([sg[0], sg[2]])
+            ys.extend([sg[1], sg[3]])
+        if not xs or not ys:
+            xs, ys = [0.0, 1170.0], [0.0, 825.0]
+
+        sheets_out.append(
+            {
+                "name": ef.stem,
+                "bbox": [round(min(xs) - 30, 1), round(min(ys) - 30, 1), round(max(xs) + 30, 1), round(max(ys) + 30, 1)],
+                "blocks": blocks_out[:24],
+                "parts": parts_list[:180],
+                "wires": wires[:500],
+                "part_count": len(parts_list),
+                "wire_count": len(wires),
+            }
+        )
+    return {"sheets": sheets_out}

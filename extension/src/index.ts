@@ -37,7 +37,7 @@ declare const eda: {
 };
 
 const PANEL_ID = "agent-eda-flow-companion-panel";
-const PANEL_WIDTH = 460;
+const PANEL_WIDTH = 410;
 const PANEL_HEIGHT = 740;
 
 async function openTab(tab: string, subtitle?: string): Promise<void> {
@@ -61,6 +61,7 @@ async function openTab(tab: string, subtitle?: string): Promise<void> {
     return;
   }
 
+  let dynHeight = PANEL_HEIGHT;
   const opts: {
     title: string;
     minimizeButton: boolean;
@@ -78,16 +79,21 @@ async function openTab(tab: string, subtitle?: string): Promise<void> {
   };
 
   try {
-    if (typeof window !== "undefined" && Number(window.innerWidth) > 520) {
-      opts.x = Math.max(24, Math.round(window.innerWidth - PANEL_WIDTH - 24));
-      opts.y = 56;
+    if (typeof window !== "undefined") {
+      if (Number(window.innerHeight) > 520) {
+        dynHeight = Math.max(600, Math.min(960, Math.round(window.innerHeight - 92)));
+      }
+      if (Number(window.innerWidth) > 520) {
+        opts.x = Math.max(0, Math.round(window.innerWidth - PANEL_WIDTH));
+        opts.y = 65;
+      }
     }
   } catch {
     // Ignore viewport query failures
   }
 
   // EasyEDA Pro V4 `openIFrame` looks up exact archive member paths; query strings like `?tab=` fail lookup.
-  await eda.sys_IFrame.openIFrame("/iframe/index.html", PANEL_WIDTH, PANEL_HEIGHT, PANEL_ID, opts);
+  await eda.sys_IFrame.openIFrame("/iframe/index.html", PANEL_WIDTH, dynHeight, PANEL_ID, opts);
 }
 
 export function activate(): void {

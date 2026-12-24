@@ -39,7 +39,11 @@ from .agent_runtime import (
     STAGES,
     StudioProjectSession,
 )
-from .eda_client_bridge import export_project_to_epro2_bytes, open_project_in_client
+from .eda_client_bridge import (
+    export_project_to_epro2_bytes,
+    open_project_in_client,
+    set_live_jlc_bridge,
+)
 from .env_paths import detect_host_env, serialize_host_env
 from .llm_gateway import DEFAULT_CONFIG_DIR, ProfileStore, TransportFn, probe_profile
 from .mcp_server import TOOLS as MCP_TOOLS
@@ -153,7 +157,78 @@ class StudioBackend:
         self.plugin_actions: list[dict[str, Any]] = []
         self.plugin_last_seen: str | None = None
         self.plugin_context: dict[str, Any] | None = None
+        self._rpc_cond = threading.Condition()
+        self._rpc_queue: list[dict[str, Any]] = []
+        self._rpc_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._plugin_rpc_last_poll: float = 0.0
+        self._rpc_shutdown = False
+        set_live_jlc_bridge(self.call_plugin_rpc)
         self._load_registered_projects()
+
+    def is_plugin_rpc_online(self, max_age_s: float = 25.0) -> bool:
+        with self._rpc_cond:
+            if self._plugin_rpc_last_poll <= 0.0:
+                return False
+            return (time.monotonic() - self._plugin_rpc_last_poll) <= max_age_s
+
+    def shutdown_rpc(self) -> None:
+        with self._rpc_cond:
+            self._rpc_shutdown = True
+            self._rpc_queue.clear()
+            for ev, _box in list(self._rpc_waiters.values()):
+                ev.set()
+            self._rpc_cond.notify_all()
+
+    def call_plugin_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any] | None:
+        """Issue a reverse-RPC request to the live EasyEDA Pro plugin and wait for its reply."""
+        if not self.is_plugin_rpc_online():
+            return None
+        rpc_id = f"rpc_{uuid.uuid4().hex[:10]}"
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        req_obj = {"rpc_id": rpc_id, "method": str(method), "params": params or {}, "created_at": time.monotonic()}
+        with self._rpc_cond:
+            self._rpc_waiters[rpc_id] = (ev, box)
+            self._rpc_queue.append(req_obj)
+            if len(self._rpc_queue) > 32:
+                self._rpc_queue = self._rpc_queue[-32:]
+            self._rpc_cond.notify_all()
+        ev.wait(timeout=max(0.5, min(float(timeout_s), 60.0)))
+        with self._rpc_cond:
+            self._rpc_waiters.pop(rpc_id, None)
+            self._rpc_queue = [q for q in self._rpc_queue if q["rpc_id"] != rpc_id]
+        return box.get("result")
+
+    def poll_plugin_rpc(self, *, wait_ms: int = 10000, limit: int = 5) -> list[dict[str, Any]]:
+        """Long-poll queued reverse-RPC requests for the live companion plugin."""
+        deadline = time.monotonic() + max(0.0, min(float(wait_ms), 15000.0)) / 1000.0
+        with self._rpc_cond:
+            self._plugin_rpc_last_poll = time.monotonic()
+            while not self._rpc_queue and not self._rpc_shutdown:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._rpc_cond.wait(timeout=rem)
+            self._plugin_rpc_last_poll = time.monotonic()
+            picked = self._rpc_queue[: max(1, limit)]
+            self._rpc_queue = self._rpc_queue[len(picked) :]
+            return [{"rpc_id": q["rpc_id"], "method": q["method"], "params": q["params"]} for q in picked]
+
+    def reply_plugin_rpc(self, rpc_id: str, result: dict[str, Any]) -> bool:
+        with self._rpc_cond:
+            self._plugin_rpc_last_poll = time.monotonic()
+            waiter = self._rpc_waiters.get(str(rpc_id or ""))
+            if waiter is None:
+                return False
+            ev, box = waiter
+            box["result"] = result if isinstance(result, dict) else {"ok": False, "error": "INVALID_RPC_RESULT"}
+            ev.set()
+            return True
 
     def _load_registered_projects(self) -> None:
         if not self.registry_path.is_file():
@@ -533,6 +608,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "author": meta["author"],
                         "github_handle": meta["github_handle"],
                         "engine_ready": True,
+                        "jlc_bridge_online": backend.is_plugin_rpc_online(),
                         "mcp_tools_count": len(MCP_TOOLS),
                         "active_profile_id": str((active_prof or {}).get("id") or ""),
                         "active_model": active_model,
@@ -648,6 +724,22 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "worker_profile_id": pub.get("worker_profile_id"),
                         "profiles": pub.get("profiles") or [],
                     },
+                    cors_plugin=True,
+                )
+                return
+
+            if path == "/api/plugin/rpc/poll":
+                if not self._check_auth(require_token=True, is_plugin=True):
+                    return
+                wait_raw = (qs.get("wait_ms") or ["10000"])[0]
+                try:
+                    wait_ms = max(0, min(15000, int(wait_raw)))
+                except ValueError:
+                    wait_ms = 10000
+                reqs = backend.poll_plugin_rpc(wait_ms=wait_ms, limit=5)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "requests": reqs, "jlc_bridge_online": True},
                     cors_plugin=True,
                 )
                 return
@@ -776,6 +868,17 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.CREATED, saved)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plugin/rpc/reply":
+                rpc_id = str(body.get("rpc_id") or "").strip()
+                res_obj = body.get("result") if isinstance(body.get("result"), dict) else {}
+                matched = backend.reply_plugin_rpc(rpc_id, res_obj)
+                self._send_json(
+                    HTTPStatus.OK if matched else HTTPStatus.NOT_FOUND,
+                    {"ok": matched, "rpc_id": rpc_id},
+                    cors_plugin=True,
+                )
                 return
 
             if path == "/api/plugin/epro2/upload":
@@ -1148,12 +1251,13 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                             resolved_engine = "builtin"
                     route_args: dict[str, Any] = {
                         "project_path": str(target),
+                        "plan_path": plan_path,
                         "engine": resolved_engine,
                         "with_fanout_and_pour": True,
                     }
                     if resolved_engine == "hybrid":
-                        route_args["timeout_s"] = 240
-                        route_args["max_passes"] = 20
+                        route_args["timeout_s"] = 150
+                        route_args["max_passes"] = 14
                     steps: list[tuple[str, str, dict[str, Any]]] = [
                         ("plan", "eda_plan_init", {"project_path": str(target), "out_path": plan_path, "layers": layer_count, "stackup": stackup}),
                         ("pcb_place", "eda_pcb_place", {"project_path": str(target), "plan_path": plan_path, "auto_plan": True, "auto_resize_board": True, "corner_radius_mil": corner_radius_mil}),
@@ -1956,5 +2060,6 @@ def run_studio_cli(
     except KeyboardInterrupt:
         print("\nAgentEDA-Flow Studio stopped.")
     finally:
+        bk.shutdown_rpc()
         server.server_close()
     return 0

@@ -80,6 +80,30 @@ DEFECT_CATEGORY_LABELS: dict[str, str] = {
 
 STUDIO_INTERNAL_TOOLS: list[dict[str, Any]] = [
     {
+        "name": "studio_jlc_batch_resolve",
+        "description": "批量毫秒级查询真实立创商城/嘉立创系统库器件（LCSC料号、MPN、封装、真实物理引脚数与脚序）。新建原理图时第 1 轮把所有 IC/连接器/特殊器件合并成 1 次调用！简单 0603/0402 阻容可跳过（eda_sch_build 自动绑定基础库）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "maxItems": 30,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "lcsc": {"type": "string"},
+                            "need_pins": {"type": "boolean"},
+                            "limit": {"type": "integer"},
+                        },
+                    },
+                },
+                "limit_per_item": {"type": "integer"},
+            },
+            "required": ["items"],
+        },
+    },
+    {
         "name": "studio_ask_user",
         "description": "向用户发出结构化追问卡片（单选/多选/文本参数），用于确认电压上限、FPC 针序、层数与约束。",
         "inputSchema": {
@@ -195,6 +219,7 @@ STAGE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "studio_part_fact_query",
     ),
     "requirements": (
+        "studio_jlc_batch_resolve",
         "studio_ask_user",
         "studio_ledger_update",
         "studio_part_fact_query",
@@ -207,6 +232,7 @@ STAGE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "eda_get_roadmap",
     ),
     "plan": (
+        "studio_jlc_batch_resolve",
         "studio_emit_plan_gate",
         "studio_ask_user",
         "studio_ledger_update",
@@ -215,7 +241,6 @@ STAGE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "studio_part_fact_save",
         "eda_plan_init",
         "eda_pinmux_check",
-        "eda_lcsc_pins",
         "eda_blocks_list",
         "eda_block_show",
         "eda_calc_impedance",
@@ -297,6 +322,7 @@ COPILOT_MODES: tuple[str, ...] = ("free", "strict")
 
 # Curated 37-tool cross-stage power set for strong models in free mode (never mutates mcp_server.TOOLS)
 FREE_MODE_POWER_TOOLS: tuple[str, ...] = (
+    "studio_jlc_batch_resolve",
     "studio_ask_user",
     "studio_emit_plan_gate",
     "studio_ledger_update",
@@ -434,10 +460,11 @@ def build_system_prompt(
             f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 硬件工程协驾（{AUTHOR_NAME} · @{AUTHOR_GITHUB}）。\n"
             f"工程：{project_name} | 阶段：{STAGE_LABELS.get(stage, stage)} | ledger rev={req_rev} | selection rev={sel_rev}\n"
             f"路径：project_dir={pdir} | run_dir={rdir} | {board_line}\n"
-            "原则（薄编排 · 厚物理外挂，严禁嘉立创原生自动布局/布线与盲猜坐标）：\n"
-            "1. 从零建板走 6 阶段：`eda_parts_search`/`eda_lcsc_pins`/`eda_blocks_list` → `eda_sch_build(spec={board_name,preset:\"carbon-a4\",passive_package:\"0603\",sheets:[\"Power\"],parts:[{id,mpn,lcsc,value,sheet:1,block,pins:{\"1\":\"NET\"}}],blocks:[{title,sheet:1,parts:[...]}]},out_dir=\"<project_dir>/board_eprj3\",use_client_lib:\"auto\")` → `eda_sch_panel` → `eda_sch_audit(strict_opc=true,strict_visual=true)`+`eda_pinmux_check` → `eda_plan_init` → `eda_pcb_place(auto_plan=true,auto_resize_board=true,corner_radius_mil=118)` → `eda_pcb_route(engine=\"hybrid\"|\"builtin\",with_fanout_and_pour=true,timeout_s=240,max_passes=20)` → `eda_ground_stitch` → `eda_pcb_silk_align` → `eda_pcb_audit`+`eda_client_verify(run_sch_drc=true,run_pcb_drc=true,rebuild_pours=true)`。\n"
-            "2. 两脚阻容/LED(`R/C/L/LED`)优先查本地库(`live=false`)免调 `eda_lcsc_pins`，连接器位号用 `CN1/CN2`；`>=4` 层或 `>=35` 器件板优先 `eda_pcb_route(engine=\"hybrid\",with_fanout_and_pour=true,timeout_s=240,max_passes=20)`，简单 2 层板用 `engine=\"builtin\"`；`>30` 器件多页大板先用 `eda_sch_build` 编译第 1 页（省略未连 NC 脚），后续页用 `eda_sch_patch` 增量追加防 JSON 截断。结论必须来自真实工具返回，未测项标 UNMEASURED。\n"
-            "3. 关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
+            "原则（极速 2 轮直出原理图 · 薄编排 · 厚物理外挂，严禁嘉立创原生自动布局/布线与盲猜坐标）：\n"
+            "1. **极速选型**：第 1 轮只需调用 **1 次 `studio_jlc_batch_resolve(items=[{query,lcsc,need_pins:true}])`** 把所有 IC/连接器/稳压/ESD/晶振合并批量直查嘉立创系统库并缓存真实引脚焊盘（**严禁**反复多轮搜索阻容或替代料，**严禁**一轮一个串行调 `eda_parts_search`，跳过普通 `0603/0402` 阻容，`eda_sch_build` 自动绑定 JLCPCB 基础库；无环境异常时跳过 `eda_get_roadmap`/`eda_detect_env`）。\n"
+            "2. **极速编译**：第 2 轮立即调用 `eda_sch_build(spec={board_name,preset:\"carbon-a4\",passive_package:\"0603\",sheets:[...],parts:[{id,mpn,lcsc,value,sheet:1,block,pins:{\"1\":\"NET\"}}],blocks:[{title,sheet:1,parts:[...]}]},out_dir=\"<project_dir>/board_eprj3\",use_client_lib=false)` 编译出图（`studio_jlc_batch_resolve` 已缓存真实引脚焊盘，用 `use_client_lib=false` 可保持嘉立创全在线且秒级编译！），再 `eda_sch_panel` + `eda_sch_audit(strict_opc=true,strict_visual=true)` + `eda_pinmux_check`。`>35` 器件多页大板先编第 1 页（省略 NC 脚），后续页 `eda_sch_patch` 增量追加（支持 `sheet_names` 改名）。\n"
+            "3. 若用户要求继续做 PCB：`eda_plan_init` → `eda_pcb_place(auto_plan=true,auto_resize_board=true,corner_radius_mil=118)` → `eda_pcb_route(engine=\"hybrid\"|\"builtin\",plan_path=\"<project_dir>/board_eprj3/board_plan.json\",with_fanout_and_pour=true,timeout_s=150,max_passes=14)` → `eda_ground_stitch` → `eda_pcb_silk_align` → `eda_pcb_audit`+`eda_client_verify`。结论必须来自真实工具返回，未测项标 UNMEASURED。\n"
+            "4. 关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
         )
     return (
         f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 的专属硬件工程 Agent（作者 {AUTHOR_NAME}，GitHub @{AUTHOR_GITHUB}）。\n"
@@ -445,8 +472,8 @@ def build_system_prompt(
         f"需求账本 rev={req_rev}，选型会话 rev={sel_rev}。\n"
         f"工作路径：project_dir={pdir}；run_dir={rdir}；{board_line}\n"
         "标准 6 阶段流水线（严禁跳过或用原生自动布局/自动布线替代）：\n"
-        "- 从零新建（Greenfield）：先调用 `eda_parts_search` / `eda_lcsc_pins` / `eda_blocks_list` 查真实立创料号与物理脚序 → "
-        "用 `eda_sch_build`（推荐 `preset: \"carbon-a4\"`, `passive_package: \"0603\"`, `sheets: [\"Power\"]`, `parts[{id,mpn,lcsc,value,sheet:1,block,pins}]`, `blocks[{title,sheet:1,parts}]`, `out_dir=\"<project_dir>/board_eprj3\"`, `use_client_lib=\"auto\"`）编译带黑色虚线模块框的原理图 → "
+        "- 从零新建（Greenfield）：**第 1 轮必须把所有 IC/连接器/稳压/晶振合并成 1 次 `studio_jlc_batch_resolve(items=[{query,lcsc,need_pins:true}])`** 直连嘉立创系统库并缓存真实引脚焊盘（跳过普通 `0603/0402` 阻容，禁止逐颗串行搜索） → "
+        "用 `eda_sch_build`（推荐 `preset: \"carbon-a4\"`, `passive_package: \"0603\"`, `sheets: [...]`, `parts[{id,mpn,lcsc,value,sheet:1,block,pins}]`, `blocks[{title,sheet:1,parts}]`, `out_dir=\"<project_dir>/board_eprj3\"`, `use_client_lib=false`）编译带黑色虚线模块框的原理图 → "
         "`eda_sch_panel` 补右侧红字 PCB 布局建议面板 → `eda_sch_audit(strict_opc=true, strict_visual=true)` + `eda_pinmux_check` + `eda_solve_physics` → "
         "`eda_plan_init` 规划板框与分区 → `eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)` 规则布局 → "
         "`eda_pcb_route(engine=\"builtin\"|\"hybrid\"|\"freerouting\", with_fanout_and_pour=true)` 45°/规则布线 → "
@@ -829,6 +856,22 @@ class StudioProjectSession:
                     if in_scope and self._is_exportable_board_path(cp):
                         if self.state.get("active_board_path") != str(cp):
                             self.set_active_board_path(cp)
+                        if tool_name in {"eda_sch_build", "eda_sch_patch", "eda_sch_panel"}:
+                            try:
+                                from .sch_builder import extract_live_schematic_preview
+
+                                preview = extract_live_schematic_preview(cp)
+                                if preview.get("sheets"):
+                                    self.events.publish(
+                                        "schematic_compiled",
+                                        {
+                                            "board_path": str(cp),
+                                            "tool": tool_name,
+                                            "preview": preview,
+                                        },
+                                    )
+                            except Exception:
+                                pass
                         break
                 except OSError:
                     continue
@@ -1183,6 +1226,15 @@ class StudioProjectSession:
 
     def _exec_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """Execute internal Studio tool or existing MCP tool. Returns (result, pause_turn)."""
+        if name == "studio_jlc_batch_resolve":
+            from .eda_client_bridge import batch_resolve_parts_live
+
+            res_b = batch_resolve_parts_live(
+                list(args.get("items") or []),
+                limit_per_item=int(args.get("limit_per_item") or 5),
+            )
+            return res_b, False
+
         if name == "studio_ask_user":
             qcard = {
                 "id": f"q_{uuid.uuid4().hex[:8]}",
@@ -1530,6 +1582,8 @@ def _compact_tool_summary(res: dict[str, Any]) -> str:
     if "rev" in res:
         return f"已更新 rev={res['rev']}"
     if "count" in res:
+        if "resolved_count" in res:
+            return f"解析 {res['resolved_count']}/{res['count']} 件（直连={bool(res.get('jlc_bridge_used'))}, {res.get('elapsed_ms', 0)}ms）"
         return f"命中 {res['count']} 条"
     inner = res.get("result")
     if isinstance(inner, dict):

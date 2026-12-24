@@ -207,3 +207,51 @@ def test_v4_plugin_helpers_and_pipeline_card() -> None:
     assert "maxAttempts = 5" in ui_js
     assert "const stillBusy = Boolean(snap.busy);" in ui_js
     assert "继续跟踪后台任务" in ui_js
+    assert 'id="btnToggleDock"' in html
+    assert 'id="btnScrollBottom"' in html
+    assert 'id="chkLiveDraw"' in html
+    assert 'id="jlcBridgePill"' in html
+    assert "/api/plugin/rpc/poll" in ui_js
+    assert "/api/plugin/rpc/reply" in ui_js
+
+
+def test_v4_sticky_scroll_progressive_esch2_and_live_svg() -> None:
+    sample_esch2 = "\n".join([
+        '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"p1"}|',
+        '{"type":"CANVAS","id":"CANVAS"}||{"originX":0,"originY":0}|',
+        '{"type":"RECT","id":"r1"}||{"x":20,"y":20,"width":300,"height":240}|',
+        '{"type":"RECT","id":"r2"}||{"x":360,"y":20,"width":300,"height":240}|',
+        '{"type":"COMPONENT","id":"c1"}||{"x":120,"y":120}|',
+        '{"type":"ATTR","id":"a1"}||{"parentId":"c1","key":"Designator","value":"U1"}|',
+        '{"type":"WIRE","id":"w1"}||{"points":[100,120,160,120]}|',
+        '{"type":"COMPONENT","id":"c2"}||{"x":480,"y":120}|',
+        '{"type":"ATTR","id":"a2"}||{"parentId":"c2","key":"Designator","value":"U2"}|',
+        '{"type":"WIRE","id":"w2"}||{"points":[460,120,520,120]}|',
+    ])
+    script = (
+        "const assert = require('node:assert/strict');"
+        f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
+        # 1. Sticky scroll state machine
+        "const sc = core.createStickyScrollState(40);"
+        "assert.equal(sc.shouldAutoScroll(), true);"
+        "sc.onScroll(100, 500, 200); assert.equal(sc.isPinned(), false);"
+        "assert.equal(sc.shouldAutoScroll(), false);"
+        "sc.onScroll(275, 500, 200); assert.equal(sc.isPinned(), true);"
+        "sc.onUserWheelUp(); assert.equal(sc.isPinned(), false);"
+        "sc.pin(); assert.equal(sc.isPinned(), true);"
+        # 2. Progressive .esch2 frames + verbatim final restore invariant
+        f"const raw = {json.dumps(sample_esch2)};"
+        "const prog = core.buildProgressiveSchFrames(raw, 6);"
+        "assert.ok(prog.frames.length >= 3, 'expected >= 3 frames, got ' + prog.frames.length);"
+        "assert.equal(prog.frames[0].compCount, 0);"
+        "assert.ok(prog.frames[1].compCount >= 1);"
+        "assert.equal(prog.frames[prog.frames.length - 1].source, raw, 'final frame must be verbatim originalSource');"
+        # 3. Offline live schematic blueprint SVG
+        "const svg = core.renderLiveSchematicPreviewSvg({sheets:[{name:'Power',bbox:[0,0,700,400],blocks:[[20,20,320,260]],parts:[{id:'U1',x:120,y:120}],wires:[[100,120,160,120]]}]}, 0);"
+        "assert.ok(svg.includes('<svg') && svg.includes('U1') && svg.includes('</svg>'));"
+        "const stripped = svg.replace(/http:\\/\\/www\\.w3\\.org\\/2000\\/svg/g, '');"
+        "assert.ok(!/https?:\\/\\//i.test(stripped), 'SVG preview must be 100% offline');"
+        "console.log('STICKY_LIVE_DRAW_OK');"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert "STICKY_LIVE_DRAW_OK" in proc.stdout

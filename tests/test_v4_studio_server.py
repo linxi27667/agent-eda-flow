@@ -652,6 +652,132 @@ def test_wire_dual_esd_plus_5v_and_atomic_staging(tmp_path: Path, monkeypatch) -
     assert not list(tmp_path.glob("_board_eprj3_stage_*"))
 
 
+def test_plugin_reverse_rpc_batch_resolve_and_sheet_names(tmp_path: Path) -> None:
+    import time
+
+    from agent_eda_flow import eda_client_bridge, mcp_server, sch_builder
+    from agent_eda_flow.studio_server import StudioBackend, create_studio_server
+
+    assert len(mcp_server.TOOLS) == 53
+
+    # 1. Reverse-RPC round-trip over live ThreadingHTTPServer (<100ms)
+    bk = StudioBackend(
+        workspace_root=tmp_path / "ws_rpc",
+        config_dir=tmp_path / "cfg_rpc",
+        token="tok-rpc-99",
+    )
+    server, _ = create_studio_server(host="127.0.0.1", port=0, backend=bk)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        def _fake_plugin_worker() -> None:
+            code, p = _req(base, "GET", "/api/plugin/rpc/poll?wait_ms=3000", token="tok-rpc-99")
+            assert code == 200 and p["requests"]
+            req0 = p["requests"][0]
+            assert req0["method"] == "jlc_batch_resolve"
+            reply_payload = {
+                "ok": True,
+                "results": [
+                    {
+                        "idx": 1,
+                        "ok": True,
+                        "items": [
+                            {
+                                "lcsc": "C555555",
+                                "mpn": "MOCK-IC-8",
+                                "symbolName": "MOCK-IC-8",
+                                "footprintName": "SOIC-8",
+                                "pins": [
+                                    {"pinNumber": "1", "pinName": "VDD", "side": "left"},
+                                    {"pinNumber": "2", "pinName": "GND", "side": "right"},
+                                ],
+                                "pads": [
+                                    {"padNumber": "1", "x": -25, "y": 0, "width": 20, "height": 30},
+                                    {"padNumber": "2", "x": 25, "y": 0, "width": 20, "height": 30},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+            code_r, rr = _req(
+                base,
+                "POST",
+                "/api/plugin/rpc/reply",
+                token="tok-rpc-99",
+                body={"rpc_id": req0["rpc_id"], "result": reply_payload},
+            )
+            assert code_r == 200 and rr["ok"] is True
+
+        # Wait briefly so poll registers plugin online
+        worker_th = threading.Thread(target=_fake_plugin_worker, daemon=True)
+        worker_th.start()
+        deadline = time.monotonic() + 2.0
+        while not bk.is_plugin_rpc_online() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert bk.is_plugin_rpc_online() is True
+
+        code_ping, ping = _req(base, "GET", "/api/plugin/ping", token="tok-rpc-99")
+        assert code_ping == 200 and ping["jlc_bridge_online"] is True
+
+        hyd_cache = tmp_path / "hydrated_test.json"
+        batch_out = eda_client_bridge.batch_resolve_parts_live(
+            [
+                {"lcsc": "C2687116", "need_pins": True},  # local hit -> no RPC
+                {"query": "MOCK-IC-8", "need_pins": True},  # miss -> live RPC
+            ],
+            cache_path=hyd_cache,
+            timeout_s=5.0,
+        )
+        worker_th.join(timeout=3.0)
+        assert batch_out["jlc_bridge_used"] is True
+        assert batch_out["resolved_count"] == 2
+        assert batch_out["hydrated_saved"] == 1
+        assert batch_out["results"][0]["source"] == "local_verified"
+        assert batch_out["results"][1]["source"] == "live_jlc_rpc"
+        assert batch_out["results"][1]["mpn"] == "MOCK-IC-8"
+        assert "1:VDD" in batch_out["results"][1]["pins"]
+        assert hyd_cache.is_file()
+    finally:
+        eda_client_bridge.set_live_jlc_bridge(None)
+        bk.shutdown_rpc()
+        server.shutdown()
+        server.server_close()
+
+    # 2. patch_schematic_project supports sheet_names dict rename
+    spec = {
+        "schema": "agent-eda-flow/sch-spec/v1",
+        "board_name": "SheetRenameTest",
+        "sheets": ["Power_USB", "Core"],
+        "blocks": [{"title": "USB ESD", "parts": ["D1"], "sheet": 1}],
+        "parts": [
+            {
+                "id": "D1",
+                "lcsc": "C2687116",
+                "mpn": "USBLC6-2SC6",
+                "value": "USBLC6-2SC6",
+                "pins": {"1": "USB_DP_C", "2": "GND", "3": "USB_DM_C", "4": "USB_DM", "5": "+5V", "6": "USB_DP"},
+                "sheet": 1,
+                "block": "USB ESD",
+            }
+        ],
+    }
+    bdir = tmp_path / "rename_board"
+    sch_builder.build_schematic_from_spec(spec, bdir, use_client_lib=False)
+    patched = sch_builder.patch_schematic_project(bdir, {"sheet_names": {"2": "ESP32C6_RF"}})
+    saved_spec = json.loads((bdir / sch_builder.SPEC_FILENAME).read_text(encoding="utf-8"))
+    assert saved_spec["sheets"] == ["Power_USB", "ESP32C6_RF"]
+    assert patched["structural_ok"] is True
+    prev = sch_builder.extract_live_schematic_preview(bdir)
+    assert prev["sheets"] and prev["sheets"][0]["part_count"] >= 1
+    assert prev["sheets"][0]["wire_count"] > 0
+    if prev["sheets"][0]["blocks"]:
+        bk0 = prev["sheets"][0]["blocks"][0]
+        assert isinstance(bk0, dict)
+        assert {"title", "x1", "y1", "x2", "y2"} <= set(bk0.keys())
+
+
 def test_audit_board_live_power_integrity(tmp_path: Path) -> None:
     from agent_eda_flow import sch_builder
 

@@ -45,8 +45,350 @@
   let engineCopilotMode = "free";
   let engineExportable = false;
   let lastImportedBoardInfo = null;
+  let lastMidTurnImportedBoardPath = "";
   let proxyActiveModel = "";
   let proxyActiveProfileId = "";
+
+  // -------------------------------------------------------------------------
+  // Right-Side Dock Manager (`right` default | `narrow` | `float`)
+  // -------------------------------------------------------------------------
+  const DOCK_KEY = "aef_dock_mode_v4";
+  const DOCK_MODAL_ID = "iframe-a4e0da10f1074c89b6e23a70f1e83700-agent-eda-flow-companion-panel";
+  let dockMode = "right";
+  let closedHostRightPanel = false;
+  let dockResizeBound = false;
+
+  function applyDockMode(nextMode, persist) {
+    dockMode = (nextMode === "float" || nextMode === "narrow") ? nextMode : "right";
+    if (persist) {
+      try { localStorage.setItem(DOCK_KEY, dockMode); } catch (_e) {}
+      try {
+        if (EDA && EDA.sys_Storage && typeof EDA.sys_Storage.setExtensionUserConfig === "function") {
+          Promise.resolve(EDA.sys_Storage.setExtensionUserConfig(DOCK_KEY, dockMode)).catch(() => undefined);
+        }
+      } catch (_e) {}
+    }
+    const dockBtn = el("btnToggleDock");
+    if (dockBtn) {
+      dockBtn.classList.toggle("dock-active", dockMode !== "float");
+      dockBtn.title = dockMode === "right"
+        ? "当前：靠右停靠（点击切到窄屏 360px）"
+        : (dockMode === "narrow" ? "当前：窄屏停靠 360px（点击切到悬浮）" : "当前：悬浮窗口（点击靠右停靠）");
+    }
+    try {
+      const pWin = window.parent;
+      const pDoc = pWin && pWin.document;
+      if (!pDoc) return;
+      const modalEl = pDoc.getElementById(DOCK_MODAL_ID);
+      if (!modalEl) return;
+      const boxEl = modalEl.querySelector('[class*="lc_modal_dialog_box_"]');
+      const dialogEls = Array.from(modalEl.querySelectorAll('[class*="lc_modal_dialog_"]')).filter(
+        (elNode) => !String(elNode.className || "").includes("__")
+      );
+      const bodyEl = modalEl.querySelector('[class*="lc_modal_dialog__body_"]');
+      const containerEl = pDoc.getElementById("iframeContainer" + DOCK_MODAL_ID);
+      if (dockMode === "float") {
+        modalEl.style.removeProperty("left");
+        modalEl.style.removeProperty("right");
+        modalEl.style.removeProperty("top");
+        modalEl.style.removeProperty("bottom");
+        modalEl.style.removeProperty("margin");
+        modalEl.style.removeProperty("transform");
+        modalEl.style.setProperty("width", "unset");
+        modalEl.style.setProperty("height", "unset");
+        dialogEls.forEach((de) => {
+          de.style.removeProperty("width");
+          de.style.removeProperty("height");
+          de.style.removeProperty("margin");
+          de.style.removeProperty("border-radius");
+        });
+        if (boxEl) {
+          boxEl.style.setProperty("width", "410px");
+          boxEl.style.setProperty("height", "720px");
+        }
+        if (bodyEl) {
+          bodyEl.style.setProperty("max-height", "700px");
+          bodyEl.style.removeProperty("height");
+          bodyEl.style.removeProperty("width");
+        }
+        if (containerEl) {
+          containerEl.style.removeProperty("width");
+          containerEl.style.removeProperty("height");
+        }
+        if (closedHostRightPanel && EDA && EDA.sys_PanelControl && typeof EDA.sys_PanelControl.openRightPanel === "function") {
+          Promise.resolve(EDA.sys_PanelControl.openRightPanel()).catch(() => undefined);
+          closedHostRightPanel = false;
+        }
+      } else {
+        const vw = pWin.innerWidth || 1200;
+        const targetW = dockMode === "narrow" ? 360 : Math.min(410, Math.max(360, Math.round(vw * 0.35)));
+        const topPx = 65;
+        const bottomGap = 24;
+        if (EDA && EDA.sys_PanelControl && typeof EDA.sys_PanelControl.closeRightPanel === "function") {
+          Promise.resolve(EDA.sys_PanelControl.closeRightPanel()).catch(() => undefined);
+          closedHostRightPanel = true;
+        }
+        modalEl.style.setProperty("position", "fixed", "important");
+        modalEl.style.setProperty("left", "auto", "important");
+        modalEl.style.setProperty("right", "0px", "important");
+        modalEl.style.setProperty("top", topPx + "px", "important");
+        modalEl.style.setProperty("bottom", bottomGap + "px", "important");
+        modalEl.style.setProperty("margin", "0px", "important");
+        modalEl.style.setProperty("transform", "none", "important");
+        modalEl.style.setProperty("width", targetW + "px", "important");
+        modalEl.style.setProperty("height", "calc(100vh - " + (topPx + bottomGap) + "px)", "important");
+        modalEl.style.setProperty("z-index", "8000", "important");
+        dialogEls.forEach((de) => {
+          de.style.setProperty("width", "100%", "important");
+          de.style.setProperty("height", "100%", "important");
+          de.style.setProperty("max-width", "100%", "important");
+          de.style.setProperty("margin", "0px", "important");
+          de.style.setProperty("border-radius", "8px 0px 0px 8px", "important");
+        });
+        if (bodyEl) {
+          bodyEl.style.setProperty("max-height", "none", "important");
+          bodyEl.style.setProperty("width", "100%", "important");
+          bodyEl.style.setProperty("height", "calc(100% - 28px)", "important");
+          bodyEl.style.setProperty("overflow", "hidden", "important");
+        }
+        if (containerEl) {
+          containerEl.style.setProperty("width", "100%", "important");
+          containerEl.style.setProperty("height", "100%", "important");
+        }
+        if (!dockResizeBound && pWin && typeof pWin.addEventListener === "function") {
+          dockResizeBound = true;
+          let rTimer = null;
+          pWin.addEventListener("resize", () => {
+            if (rTimer) clearTimeout(rTimer);
+            rTimer = setTimeout(() => {
+              if (dockMode !== "float") applyDockMode(dockMode, false);
+            }, 120);
+          });
+        }
+      }
+    } catch (_e) {
+      // Cross-origin preview fallback: silently keep default window
+    }
+  }
+
+  function loadDockPreference() {
+    let saved = "";
+    try { saved = localStorage.getItem(DOCK_KEY) || ""; } catch (_e) {}
+    const eff = (saved === "float" || saved === "narrow" || saved === "right") ? saved : "right";
+    applyDockMode(eff, false);
+    // Re-apply after EasyEDA Pro finishes its initial modal centering pass
+    setTimeout(() => { if (dockMode !== "float") applyDockMode(dockMode, false); }, 250);
+    setTimeout(() => { if (dockMode !== "float") applyDockMode(dockMode, false); }, 850);
+  }
+
+  // -------------------------------------------------------------------------
+  // Live JLC Library Reverse-RPC Worker (`lib_Device` + `getGeometry` ~200ms)
+  // -------------------------------------------------------------------------
+  let rpcLoopGen = 0;
+  let rpcLoopRunning = false;
+
+  function setJlcBridgeStatus(online, text) {
+    const pill = el("jlcBridgePill");
+    if (!pill) return;
+    pill.classList.toggle("online", Boolean(online));
+    pill.textContent = text || (online ? "立创库直连" : "立创库待机");
+  }
+
+  function rankJlcDevices(items, reqLcsc) {
+    const upReq = String(reqLcsc || "").toUpperCase();
+    return items.slice().sort((a, b) => {
+      const aL = String((a && a.supplierId) || (a && a.otherProperty && a.otherProperty["Supplier Part"]) || "").toUpperCase();
+      const bL = String((b && b.supplierId) || (b && b.otherProperty && b.otherProperty["Supplier Part"]) || "").toUpperCase();
+      const aEx = upReq && aL === upReq ? 0 : 1;
+      const bEx = upReq && bL === upReq ? 0 : 1;
+      if (aEx !== bEx) return aEx - bEx;
+      const aC99 = /^C99\d{6,}$/.test(aL) ? 1 : 0;
+      const bC99 = /^C99\d{6,}$/.test(bL) ? 1 : 0;
+      return aC99 - bC99;
+    });
+  }
+
+  function mapRawJlcDevice(d, sysLib) {
+    const sup = String((d && (d.supplierId || (d.otherProperty && d.otherProperty["Supplier Part"]))) || "").trim();
+    const symObj = d && d.symbol && typeof d.symbol === "object" ? d.symbol : {};
+    const fpObj = d && d.footprint && typeof d.footprint === "object" ? d.footprint : {};
+    return {
+      lcsc: sup,
+      mpn: String((d && (d.manufacturerPart || d.name)) || sup || "").trim(),
+      name: String((d && d.name) || "").trim(),
+      uuid: String((d && d.uuid) || ""),
+      libraryUuid: String((d && d.libraryUuid) || sysLib || ""),
+      designator: String((d && d.otherProperty && d.otherProperty.Designator) || "U").replace(/\?+$/, "") || "U",
+      symbolUuid: String((d && d.symbolUuid) || symObj.uuid || ""),
+      symbolLib: String(symObj.libraryUuid || (d && d.libraryUuid) || sysLib || ""),
+      symbolName: String((d && d.symbolName) || symObj.name || ""),
+      footprintUuid: String((d && d.footprintUuid) || fpObj.uuid || ""),
+      footprintLib: String(fpObj.libraryUuid || (d && d.libraryUuid) || sysLib || ""),
+      footprintName: String((d && d.footprintName) || fpObj.name || ""),
+      description: String((d && d.description) || "").slice(0, 160),
+    };
+  }
+
+  async function handlePluginRpcRequest(req) {
+    const method = String((req && req.method) || "");
+    const params = (req && req.params) || {};
+    if (!EDA || !EDA.lib_Device || !EDA.lib_LibrariesList) {
+      return { ok: false, error: "EasyEDA lib_Device API unavailable" };
+    }
+    const sysLib = await Promise.resolve(EDA.lib_LibrariesList.getSystemLibraryUuid()).catch(() => "0819f05c4eef4c71ace90d822a990e87");
+    if (method === "jlc_search") {
+      const q = String(params.query || "").trim();
+      const lcsc = String(params.lcsc || "").trim().toUpperCase();
+      const lim = Math.max(1, Math.min(20, Number(params.limit) || 8));
+      let rawItems = [];
+      if (lcsc && typeof EDA.lib_Device.getByLcscIds === "function") {
+        const resL = await Promise.resolve(EDA.lib_Device.getByLcscIds([lcsc], sysLib, false)).catch(() => []);
+        if (Array.isArray(resL)) rawItems = resL;
+      }
+      if (!rawItems.length && q && typeof EDA.lib_Device.search === "function") {
+        const resS = await Promise.resolve(EDA.lib_Device.search(q, sysLib, undefined, undefined, lim, 1)).catch(() => []);
+        if (Array.isArray(resS)) rawItems = resS;
+      }
+      const mapped = rankJlcDevices(rawItems.filter(Boolean), lcsc).slice(0, lim).map((d) => mapRawJlcDevice(d, sysLib));
+      return { ok: true, items: mapped };
+    }
+    if (method === "jlc_batch_resolve") {
+      const queries = Array.isArray(params.queries) ? params.queries.slice(0, 30) : [];
+      const lcscIds = Array.from(new Set(
+        queries.map((q) => String((q && q.lcsc) || "").trim().toUpperCase()).filter((s) => /^C\d{3,}$/.test(s))
+      ));
+      const lcscMap = new Map();
+      if (lcscIds.length && typeof EDA.lib_Device.getByLcscIds === "function") {
+        const batchRes = await Promise.resolve(EDA.lib_Device.getByLcscIds(lcscIds, sysLib, false)).catch(() => []);
+        if (Array.isArray(batchRes)) {
+          for (const d of batchRes) {
+            if (!d) continue;
+            const sup = String(d.supplierId || (d.otherProperty && d.otherProperty["Supplier Part"]) || "").toUpperCase();
+            if (sup) lcscMap.set(sup, d);
+          }
+        }
+      }
+      // Run keyword searches in parallel chunks of 6
+      const kwItems = queries.filter((q) => {
+        const l = String((q && q.lcsc) || "").trim().toUpperCase();
+        return !l || !lcscMap.has(l);
+      });
+      const kwMap = new Map();
+      for (let i = 0; i < kwItems.length; i += 6) {
+        const chunk = kwItems.slice(i, i + 6);
+        await Promise.all(chunk.map(async (q) => {
+          const lim = Math.max(1, Math.min(8, Number(q.limit) || 4));
+          const key = String(q.query || q.lcsc || "").trim();
+          let found = [];
+          if (q.lcsc && typeof EDA.lib_Device.searchByProperties === "function") {
+            const sp = await Promise.resolve(EDA.lib_Device.searchByProperties({ supplierId: q.lcsc }, sysLib, undefined, undefined, lim, 1)).catch(() => []);
+            if (Array.isArray(sp)) found = sp;
+          }
+          if (!found.length && key && typeof EDA.lib_Device.search === "function") {
+            const sr = await Promise.resolve(EDA.lib_Device.search(key, sysLib, undefined, undefined, lim, 1)).catch(() => []);
+            if (Array.isArray(sr)) found = sr;
+          }
+          kwMap.set(q.idx, found);
+        }));
+      }
+
+      const outRows = [];
+      for (let i = 0; i < queries.length; i += 4) {
+        const chunk = queries.slice(i, i + 4);
+        const chunkRows = await Promise.all(chunk.map(async (q) => {
+          const reqL = String((q && q.lcsc) || "").trim().toUpperCase();
+          const rawList = (reqL && lcscMap.has(reqL)) ? [lcscMap.get(reqL)] : (kwMap.get(q.idx) || []);
+          const ranked = rankJlcDevices(rawList.filter(Boolean), reqL);
+          if (!ranked.length) return { idx: q.idx, ok: false, error: "0 matches in JLC SYS_LIB" };
+          const mapped = ranked.slice(0, 3).map((d) => mapRawJlcDevice(d, sysLib));
+          const top = mapped[0];
+          if (q.need_pins) {
+            const tasks = [];
+            if (top.symbolUuid && EDA.lib_Symbol && typeof EDA.lib_Symbol.getGeometry === "function") {
+              tasks.push(
+                Promise.resolve(EDA.lib_Symbol.getGeometry(top.symbolUuid, top.symbolLib || sysLib))
+                  .then((sg) => {
+                    if (sg && Array.isArray(sg.pins)) {
+                      top.pins = sg.pins.map((p) => ({
+                        pinNumber: p.pinNumber != null ? String(p.pinNumber) : String(p.num || ""),
+                        pinName: String(p.pinName || p.name || ""),
+                        side: p.side || "left",
+                        direction: p.direction || p.electricType || "Undefined",
+                      }));
+                    }
+                  })
+                  .catch(() => undefined)
+              );
+            }
+            if (top.footprintUuid && EDA.lib_Footprint && typeof EDA.lib_Footprint.getGeometry === "function") {
+              tasks.push(
+                Promise.resolve(EDA.lib_Footprint.getGeometry(top.footprintUuid, top.footprintLib || sysLib))
+                  .then((fg) => {
+                    if (fg && Array.isArray(fg.pads)) {
+                      top.pads = fg.pads;
+                      top.bbox = fg.bbox || fg.fullBBox || null;
+                    }
+                  })
+                  .catch(() => undefined)
+              );
+            }
+            if (tasks.length) await Promise.all(tasks);
+          }
+          return { idx: q.idx, ok: true, items: mapped };
+        }));
+        outRows.push(...chunkRows);
+      }
+      return { ok: true, results: outRows };
+    }
+    return { ok: false, error: "Unsupported RPC method: " + method };
+  }
+
+  function startPluginRpcLoop() {
+    rpcLoopGen += 1;
+    const myGen = rpcLoopGen;
+    if (!isEngineConnected() || !EDA || !EDA.lib_Device) {
+      setJlcBridgeStatus(false, "立创库待机");
+      return;
+    }
+    rpcLoopRunning = true;
+    setJlcBridgeStatus(true, "立创库直连");
+    (async () => {
+      let backoffMs = 500;
+      while (myGen === rpcLoopGen && isEngineConnected()) {
+        try {
+          const { baseUrl, token } = engineStudioUrlCheck();
+          const res = await httpJsonRequest(baseUrl + "/api/plugin/rpc/poll?wait_ms=10000", "GET", null, { "X-AEF-Token": token });
+          if (myGen !== rpcLoopGen) break;
+          if (!res.ok) {
+            setJlcBridgeStatus(false, "立创库重连中");
+            await new Promise((r) => setTimeout(r, backoffMs));
+            backoffMs = Math.min(5000, backoffMs * 2);
+            continue;
+          }
+          backoffMs = 500;
+          setJlcBridgeStatus(true, "立创库直连");
+          const reqs = (res.json && Array.isArray(res.json.requests)) ? res.json.requests : [];
+          for (const req of reqs) {
+            let replyObj;
+            try {
+              replyObj = await handlePluginRpcRequest(req);
+            } catch (err) {
+              replyObj = { ok: false, error: String((err && err.message) || err) };
+            }
+            try {
+              await httpJsonRequest(baseUrl + "/api/plugin/rpc/reply", "POST", { rpc_id: req.rpc_id, result: replyObj }, { "X-AEF-Token": token });
+            } catch (_e) {}
+          }
+        } catch (_e) {
+          if (myGen !== rpcLoopGen) break;
+          setJlcBridgeStatus(false, "立创库离线");
+          await new Promise((r) => setTimeout(r, backoffMs));
+          backoffMs = Math.min(5000, backoffMs * 2);
+        }
+      }
+      if (myGen === rpcLoopGen) rpcLoopRunning = false;
+    })();
+  }
 
   function el(id) { return document.getElementById(id); }
   function safeGet(o, m, p, fb) { return Core.safeGet(o, m, p, fb); }
@@ -450,6 +792,13 @@
     await refreshBoardCtxBar();
     toast("已刷新当前画布状态");
   });
+  if (el("btnToggleDock")) {
+    el("btnToggleDock").addEventListener("click", () => {
+      const next = dockMode === "right" ? "narrow" : (dockMode === "narrow" ? "float" : "right");
+      applyDockMode(next, true);
+      toast(next === "right" ? "已靠右停靠（不挡画布）" : (next === "narrow" ? "已切换窄屏停靠 360px" : "已切换悬浮模式"));
+    });
+  }
 
   // -------------------------------------------------------------------------
   // Complete Checkpoint Rollback & Native Undo Engine
@@ -1567,9 +1916,42 @@
   const welcomeBox = el("welcomeBox");
   const chatNavBar = el("chatNavBar");
   const resumeChatBar = el("resumeChatBar");
+  const btnScrollBottom = el("btnScrollBottom");
+  const chatScrollState = Core.createStickyScrollState(44);
   let chatHistory = [];
   let isRunning = false;
   let viewingHome = true;
+
+  function syncScrollBottomBtn() {
+    if (!btnScrollBottom) return;
+    const hide = viewingHome || chatScrollState.isPinned();
+    btnScrollBottom.classList.toggle("hidden", hide);
+  }
+
+  function scrollChatIfPinned() {
+    if (chatScrollState.shouldAutoScroll()) {
+      chatStream.scrollTop = chatStream.scrollHeight;
+    }
+    syncScrollBottomBtn();
+  }
+
+  chatStream.addEventListener("scroll", () => {
+    chatScrollState.onScroll(chatStream.scrollTop, chatStream.scrollHeight, chatStream.clientHeight);
+    syncScrollBottomBtn();
+  }, { passive: true });
+  chatStream.addEventListener("wheel", (ev) => {
+    if (ev.deltaY < 0) {
+      chatScrollState.onUserWheelUp();
+      syncScrollBottomBtn();
+    }
+  }, { passive: true });
+  if (btnScrollBottom) {
+    btnScrollBottom.addEventListener("click", () => {
+      chatScrollState.pin();
+      chatStream.scrollTop = chatStream.scrollHeight;
+      syncScrollBottomBtn();
+    });
+  }
 
   function countMessageRows() {
     return chatStream.querySelectorAll(".msg-row").length;
@@ -1601,8 +1983,10 @@
 
   function resumeConversation() {
     viewingHome = false;
+    chatScrollState.pin();
     syncChatNavUi();
     chatStream.scrollTop = chatStream.scrollHeight;
+    syncScrollBottomBtn();
   }
 
   function resetConversation() {
@@ -1611,10 +1995,13 @@
     engineProjectName = "";
     engineLastEventId = 0;
     engineExportable = false;
+    lastMidTurnImportedBoardPath = "";
+    chatScrollState.pin();
     updateEngineStageUi("requirements", "需求");
     Array.from(chatStream.querySelectorAll(".msg-row")).forEach((n) => n.remove());
     viewingHome = true;
     syncChatNavUi();
+    syncScrollBottomBtn();
   }
 
   el("btnBackHome").addEventListener("click", showWelcomeHome);
@@ -1623,12 +2010,14 @@
 
   function appendUserMessage(text) {
     viewingHome = false;
+    chatScrollState.pin();
     const row = document.createElement("div");
     row.className = "msg-row user";
     row.innerHTML = '<div class="msg-user-card"><div class="msg-role-tag">我</div><div class="msg-user-text">' + esc(text) + "</div></div>";
     chatStream.appendChild(row);
     syncChatNavUi();
     chatStream.scrollTop = chatStream.scrollHeight;
+    syncScrollBottomBtn();
   }
 
   function createAssistantCard(retryFn) {
@@ -1672,15 +2061,112 @@
     const actionsDiv = document.createElement("div");
     actionsDiv.className = "msg-actions hidden";
 
+    const liveStageDiv = document.createElement("div");
+    liveStageDiv.className = "live-stage-card hidden";
+
     card.appendChild(head);
     card.appendChild(thinkDetails);
     card.appendChild(traceDetails);
+    card.appendChild(liveStageDiv);
     card.appendChild(bodyDiv);
     card.appendChild(actionsDiv);
     row.appendChild(card);
     chatStream.appendChild(row);
     syncChatNavUi();
-    chatStream.scrollTop = chatStream.scrollHeight;
+    scrollChatIfPinned();
+
+    const thinkScrollState = Core.createStickyScrollState(28);
+    thinkBody.addEventListener("scroll", () => {
+      thinkScrollState.onScroll(thinkBody.scrollTop, thinkBody.scrollHeight, thinkBody.clientHeight);
+    }, { passive: true });
+    thinkBody.addEventListener("wheel", (ev) => {
+      if (ev.deltaY < 0) thinkScrollState.onUserWheelUp();
+    }, { passive: true });
+
+    let liveSkipFlag = false;
+    let liveActiveSheetIdx = 0;
+    let livePreviewData = null;
+    let liveActiveBlockIdx = -1;
+    let liveRevealStep = null;
+    let liveTotalSteps = null;
+
+    async function switchEasyEdaSheetByName(sheetName) {
+      if (!sheetName || !EDA || !EDA.dmt_Schematic || typeof EDA.dmt_Schematic.getAllSchematicPagesInfo !== "function") return;
+      try {
+        const pages = (await Promise.resolve(EDA.dmt_Schematic.getAllSchematicPagesInfo()).catch(() => [])) || [];
+        const target = pages.find((p) => {
+          const nm = String((p && (p.name || p.title || p.friendlyName)) || "").trim();
+          return nm === sheetName || nm.toLowerCase() === sheetName.toLowerCase();
+        });
+        if (target && target.uuid && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.openDocument === "function") {
+          await Promise.resolve(EDA.dmt_EditorControl.openDocument(target.uuid)).catch(() => undefined);
+        }
+      } catch (_e) {}
+    }
+
+    async function zoomEasyEdaToBlock(bk) {
+      if (!bk || !EDA || !EDA.dmt_EditorControl || typeof EDA.dmt_EditorControl.zoomToRegion !== "function") return;
+      const x1 = Number(Array.isArray(bk) ? bk[0] : bk.x1);
+      const y1 = Number(Array.isArray(bk) ? bk[1] : bk.y1);
+      const x2 = Number(Array.isArray(bk) ? bk[2] : bk.x2);
+      const y2 = Number(Array.isArray(bk) ? bk[3] : bk.y2);
+      if (![x1, y1, x2, y2].every(Number.isFinite)) return;
+      const pad = 25;
+      try {
+        await Promise.resolve(
+          EDA.dmt_EditorControl.zoomToRegion(Math.min(x1, x2) - pad, Math.max(x1, x2) + pad, Math.max(y1, y2) + pad, Math.min(y1, y2) - pad)
+        ).catch(() => undefined);
+      } catch (_e) {}
+    }
+
+    function renderLiveStageCard() {
+      const sheets = (livePreviewData && Array.isArray(livePreviewData.sheets)) ? livePreviewData.sheets : [];
+      if (!sheets.length) return;
+      liveStageDiv.classList.remove("hidden");
+      const sh = sheets[Math.max(0, Math.min(sheets.length - 1, liveActiveSheetIdx))];
+      const tabsHtml = sheets.length > 1
+        ? ('<div class="live-stage-tabs">' + sheets.map((s, i) => '<button type="button" class="live-sheet-tab' + (i === liveActiveSheetIdx ? " active" : "") + '" data-ls-idx="' + i + '">' + esc(s.name || ("P" + (i + 1))) + "</button>").join("") + "</div>")
+        : "";
+      const blocks = Array.isArray(sh.blocks) ? sh.blocks : [];
+      const chipsHtml = blocks.length
+        ? ('<div class="live-block-chips">' + blocks.map((bk, bi) => {
+          const ttl = (bk && typeof bk === "object" && bk.title) ? bk.title : ("模块 " + (bi + 1));
+          return '<button type="button" class="live-block-chip' + (bi === liveActiveBlockIdx ? " active" : "") + '" data-lb-idx="' + bi + '" title="' + esc(ttl) + '">' + esc(ttl) + "</button>";
+        }).join("") + "</div>")
+        : "";
+      const prevProgTxt = (liveStageDiv.querySelector(".live-prog-txt") && liveStageDiv.querySelector(".live-prog-txt").textContent) || "等待画布同步...";
+      const prevFillW = (liveStageDiv.querySelector(".live-progress-fill") && liveStageDiv.querySelector(".live-progress-fill").style.width) || "0%";
+      liveStageDiv.innerHTML =
+        '<div class="live-stage-hdr"><span>原理图实时预览 · ' + esc(sh.name || "Sheet1") + " (" + (sh.part_count || 0) + " 件 / " + (sh.wire_count || 0) + ' 线)</span><button type="button" class="mini-btn" data-ls-skip="1">跳过巡游</button></div>' +
+        tabsHtml +
+        '<div class="live-stage-svg">' + Core.renderLiveSchematicPreviewSvg(livePreviewData, liveActiveSheetIdx, liveRevealStep, liveTotalSteps) + "</div>" +
+        chipsHtml +
+        '<div class="live-progress-row"><span class="live-prog-txt">' + esc(prevProgTxt) + '</span><div class="live-progress-bar"><div class="live-progress-fill" style="width:' + esc(prevFillW) + '"></div></div></div>';
+      liveStageDiv.querySelectorAll("[data-ls-idx]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          liveActiveSheetIdx = Number(btn.dataset.lsIdx) || 0;
+          liveActiveBlockIdx = -1;
+          liveRevealStep = null;
+          liveTotalSteps = null;
+          renderLiveStageCard();
+          const chosen = sheets[liveActiveSheetIdx];
+          if (chosen && chosen.name) await switchEasyEdaSheetByName(chosen.name);
+        });
+      });
+      liveStageDiv.querySelectorAll("[data-lb-idx]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const bi = Number(btn.dataset.lbIdx);
+          liveActiveBlockIdx = Number.isFinite(bi) ? bi : -1;
+          liveStageDiv.querySelectorAll("[data-lb-idx]").forEach((b, k) => b.classList.toggle("active", k === liveActiveBlockIdx));
+          if (blocks[bi]) await zoomEasyEdaToBlock(blocks[bi]);
+        });
+      });
+      const skipBtn = liveStageDiv.querySelector("[data-ls-skip]");
+      if (skipBtn) {
+        skipBtn.addEventListener("click", () => { liveSkipFlag = true; skipBtn.disabled = true; skipBtn.textContent = "已跳过"; });
+      }
+      scrollChatIfPinned();
+    }
 
     let thinkRound = 0;
     let thinkActive = false;
@@ -1737,7 +2223,7 @@
             if (thinkActive) updateThinkHeader();
           }, 1000);
         }
-        chatStream.scrollTop = chatStream.scrollHeight;
+        scrollChatIfPinned();
       },
       appendThinking(delta) {
         const piece = String(delta || "");
@@ -1751,9 +2237,11 @@
         }
         thinkChars += piece.length;
         thinkBody.textContent += piece;
-        thinkBody.scrollTop = thinkBody.scrollHeight;
+        if (thinkScrollState.shouldAutoScroll()) {
+          thinkBody.scrollTop = thinkBody.scrollHeight;
+        }
         updateThinkHeader();
-        chatStream.scrollTop = chatStream.scrollHeight;
+        scrollChatIfPinned();
       },
       finishThinking(collapse) {
         thinkActive = false;
@@ -1766,6 +2254,32 @@
           if (collapse) thinkDetails.open = false;
         }
       },
+      setLivePreview(preview) {
+        livePreviewData = preview;
+        liveSkipFlag = false;
+        liveActiveSheetIdx = 0;
+        liveActiveBlockIdx = -1;
+        liveRevealStep = null;
+        liveTotalSteps = null;
+        renderLiveStageCard();
+      },
+      setLiveRevealFrame(sheetIdx, revealStep, totalSteps, focusBlockIdx) {
+        liveActiveSheetIdx = Number(sheetIdx) || 0;
+        liveRevealStep = revealStep;
+        liveTotalSteps = totalSteps;
+        liveActiveBlockIdx = Number.isFinite(Number(focusBlockIdx)) ? Number(focusBlockIdx) : -1;
+        renderLiveStageCard();
+      },
+      getLivePreviewData() { return livePreviewData; },
+      setLiveProgress(text, pct) {
+        const txt = liveStageDiv.querySelector(".live-prog-txt");
+        const fill = liveStageDiv.querySelector(".live-progress-fill");
+        if (txt) txt.textContent = String(text || "");
+        if (fill && Number.isFinite(Number(pct))) fill.style.width = Math.max(0, Math.min(100, Number(pct))) + "%";
+      },
+      isLiveSkipRequested() { return liveSkipFlag; },
+      async switchEasyEdaSheetByName(name) { return switchEasyEdaSheetByName(name); },
+      async zoomEasyEdaToBlock(bk) { return zoomEasyEdaToBlock(bk); },
       appendStreamMarkdown(delta) {
         const piece = String(delta || "");
         if (!piece) return;
@@ -1774,7 +2288,7 @@
         bodyDiv.querySelectorAll(".ref-chip").forEach((chip) => {
           chip.addEventListener("click", () => { if (chip.dataset.ref) locateDesignatorsOnCanvas([chip.dataset.ref]); });
         });
-        chatStream.scrollTop = chatStream.scrollHeight;
+        scrollChatIfPinned();
       },
       resetStreamBuffer() { streamBuf = ""; },
       addStep(label) {
@@ -1786,9 +2300,9 @@
         const rec = { el: item, state: "run" };
         stepNodes.push(rec);
         updateSummary();
-        chatStream.scrollTop = chatStream.scrollHeight;
+        scrollChatIfPinned();
         return {
-          update(t) { item.querySelector(".trace-txt").textContent = t; chatStream.scrollTop = chatStream.scrollHeight; },
+          update(t) { item.querySelector(".trace-txt").textContent = t; scrollChatIfPinned(); },
           done(ok, t) {
             rec.state = ok ? "ok" : "fail";
             const ic = item.querySelector(".trace-icon");
@@ -1796,7 +2310,7 @@
             ic.textContent = ok ? "✓" : "!";
             if (t) item.querySelector(".trace-txt").textContent = t;
             updateSummary();
-            chatStream.scrollTop = chatStream.scrollHeight;
+            scrollChatIfPinned();
           },
         };
       },
@@ -1809,7 +2323,7 @@
         bodyDiv.querySelectorAll(".ref-chip").forEach((chip) => {
           chip.addEventListener("click", () => { if (chip.dataset.ref) locateDesignatorsOnCanvas([chip.dataset.ref]); });
         });
-        chatStream.scrollTop = chatStream.scrollHeight;
+        scrollChatIfPinned();
       },
       setActions({ undoEntry, showRetry, showBackHome, showSettings, customButtons }) {
         actionsDiv.innerHTML = "";
@@ -2080,6 +2594,53 @@
     });
   }
 
+  async function replaySchematicLiveOnCanvas(ui, previewData) {
+    // Zero-error Dual Live Reveal: NEVER mutate live document source (V4.1.128 rejects partial .esch2).
+    // Instead, animate the inline SVG blueprint progressively while steering EasyEDA's read-only camera
+    // across Bento modules (zoomToRegion -> zoomToAllPrimitives).
+    const data = previewData || (ui.getLivePreviewData && ui.getLivePreviewData()) || null;
+    const sheets = (data && Array.isArray(data.sheets)) ? data.sheets : [];
+    const sh = sheets[0] || null;
+    const blocks = (sh && Array.isArray(sh.blocks)) ? sh.blocks : [];
+    const total = blocks.length > 0 ? blocks.length : 3;
+
+    try {
+      if (sh && sh.name && typeof ui.switchEasyEdaSheetByName === "function") {
+        await ui.switchEasyEdaSheetByName(sh.name);
+      }
+      if (blocks.length > 0) {
+        for (let i = 0; i < blocks.length; i += 1) {
+          if (ui.isLiveSkipRequested() || stopRequested) break;
+          const bk = blocks[i];
+          const ttl = (bk && typeof bk === "object" && bk.title) ? bk.title : ("模块 " + (i + 1));
+          const pct = Math.round(((i + 1) / (blocks.length + 1)) * 100);
+          ui.setLiveRevealFrame(0, i + 1, total, i);
+          ui.setLiveProgress("模块巡游 " + (i + 1) + "/" + blocks.length + " · " + ttl, pct);
+          if (typeof ui.zoomEasyEdaToBlock === "function") {
+            await ui.zoomEasyEdaToBlock(bk);
+          }
+          await new Promise((r) => setTimeout(r, 340));
+        }
+      } else {
+        for (let i = 1; i <= total; i += 1) {
+          if (ui.isLiveSkipRequested() || stopRequested) break;
+          ui.setLiveRevealFrame(0, i, total, -1);
+          ui.setLiveProgress("蓝图展开 " + i + "/" + total, Math.round((i / (total + 1)) * 100));
+          await new Promise((r) => setTimeout(r, 260));
+        }
+      }
+    } finally {
+      ui.setLiveRevealFrame(0, null, null, -1);
+      if (EDA && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToAllPrimitives === "function") {
+        await Promise.resolve(EDA.dmt_EditorControl.zoomToAllPrimitives()).catch(() => undefined);
+      }
+    }
+    ui.setLiveProgress("蓝图展开与全图定位完成（点上方模块标签可跳转）", 100);
+    return { ok: true, blocks: blocks.length };
+  }
+
+  let midTurnImportInFlight = false;
+
   async function pollEngineTurn(projectId, startAfterId, ui) {
     let cursor = startAfterId || 0;
     const stepByCall = new Map();
@@ -2117,6 +2678,33 @@
           ui.finishThinking(false);
         } else if (ev.type === "assistant_delta") {
           ui.appendStreamMarkdown(d.delta);
+        } else if (ev.type === "schematic_compiled") {
+          if (d.preview) ui.setLivePreview(d.preview);
+          const compiledBoardPath = String(d.board_path || "");
+          const wantAutoImp = el("chkAutoImport") && el("chkAutoImport").checked;
+          const wantLiveDraw = el("chkLiveDraw") && el("chkLiveDraw").checked;
+          if (wantAutoImp && !midTurnImportInFlight && !stopRequested) {
+            midTurnImportInFlight = true;
+            const sMid = ui.addStep("原理图已编译，正在立即同步至左侧嘉立创画布...");
+            (async () => {
+              try {
+                const impMid = await pullAndImportEngineBoard("sch", sMid);
+                if (impMid && impMid.ok) {
+                  lastMidTurnImportedBoardPath = compiledBoardPath || "synced";
+                  sMid.done(true, "已实时打开原理图：" + (impMid.opened_doc || impMid.friendly_name));
+                  if (wantLiveDraw) {
+                    await replaySchematicLiveOnCanvas(ui, d.preview);
+                  } else {
+                    ui.setLiveProgress("已同步打开（未开分步巡游）", 100);
+                  }
+                } else {
+                  sMid.done(false, (impMid && impMid.error) || "实时同步失败");
+                }
+              } finally {
+                midTurnImportInFlight = false;
+              }
+            })();
+          }
         } else if (ev.type === "tool_start") {
           ui.finishThinking(true);
           const lbl = Core.formatEngineToolLabel(d.name);
@@ -2462,7 +3050,17 @@
 
       if (snap.has_exportable_board && !curPolled.hasError) {
         const autoImp = el("chkAutoImport") && el("chkAutoImport").checked;
-        if (autoImp && !stopRequested && snap.status !== "WAITING_CONFIRMATION" && snap.status !== "WAITING_USER") {
+        const alreadyMidSynced = Boolean(
+          midTurnImportInFlight
+          || (lastMidTurnImportedBoardPath
+            && snap.stage === "schematic"
+            && (!snap.active_board_path || snap.active_board_path === lastMidTurnImportedBoardPath))
+        );
+        if (autoImp && alreadyMidSynced) {
+          customButtons.push(
+            { label: "重新导回最新工程", onClick: async (btn) => { btn.disabled = true; await pullAndImportEngineBoard("auto"); btn.disabled = false; } }
+          );
+        } else if (autoImp && !alreadyMidSynced && !stopRequested && snap.status !== "WAITING_CONFIRMATION" && snap.status !== "WAITING_USER") {
           const sImp = ui.addStep("准备导回 .epro2 至嘉立创 EDA...");
           const imp = await pullAndImportEngineBoard("auto", sImp);
           if (imp && imp.ok) {
@@ -2899,14 +3497,17 @@
       }
     }
     await saveConfig(draft);
+    startPluginRpcLoop();
     closeSettingsModal();
     toast("模型连接设置已保存");
   });
 
   // Boot
+  loadDockPreference();
   loadConfig().then(async () => {
     renderHistoryPanel();
     await refreshBoardCtxBar();
+    startPluginRpcLoop();
     if (copilotCfg.mode === "proxy" && copilotCfg.studioUrl && copilotCfg.studioToken) {
       const chk = Core.validateLoopbackStudioUrl(copilotCfg.studioUrl);
       if (chk.ok) {

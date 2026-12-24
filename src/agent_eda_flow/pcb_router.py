@@ -3659,6 +3659,7 @@ def run_pcb_route_file(
 
     if engine == "freerouting":
         fr_timeout = int(timeout_s) if (timeout_s is not None and timeout_s > 0) else max(360, min(900, len(pcb.components) * 2 + 240))
+        fr_deadline = monotonic() + fr_timeout
         fr_passes = int(max_passes) if (max_passes is not None and max_passes > 0) else (26 if len(pcb.components) >= 100 else (16 if len(pcb.components) >= 60 else 10))
         fr_clr = board_plan.fabrication.copper_clearance_mil if board_plan else (4.5 if is_6plus_route else 10.0)
         pre_xtal_tracks, pre_xtal_nets = _valid_pre_xtal(fr_clr)
@@ -4437,12 +4438,15 @@ def run_pcb_route_file(
                             elevated_clearance_nets=({n_sv: eco_elev_clr for n_sv in cur_sv_viol} if cur_sv_viol else None),
                             protected_track_clearance_map=prot_3w_map or None,
                         )
+                        sp_rem_s = fr_deadline - monotonic()
+                        if sp_rem_s < 20.0:
+                            break
                         sp_res = run_freerouting_headless(
                             sp_dsn,
                             sp_ses,
                             freerouting_jar=freerouting_jar,
                             max_passes=eco_passes,
-                            timeout_s=(min(fr_timeout, 180) if timeout_s is not None else 300),
+                            timeout_s=int(min(180.0, sp_rem_s)),
                         )
                         if not sp_res["ok"]:
                             break
@@ -4700,12 +4704,15 @@ def run_pcb_route_file(
                         locked_wiring_nets=locked_w_nets,
                         protected_track_clearance_map=prot_3w_map or None,
                     )
+                    eco_rem_s = fr_deadline - monotonic()
+                    if eco_rem_s < 20.0:
+                        break
                     eco_res = run_freerouting_headless(
                         eco_dsn,
                         eco_ses,
                         freerouting_jar=freerouting_jar,
                         max_passes=eco_passes,
-                        timeout_s=(min(fr_timeout, 180) if timeout_s is not None else 420),
+                        timeout_s=int(min(180.0, eco_rem_s)),
                         optimizer_passes=(6 if want_gloss else 0),
                     )
                     if not eco_res["ok"]:
@@ -4888,6 +4895,15 @@ def run_pcb_route_file(
                         lg_specs,
                         clearance_mil=max(4.8 if is_6plus_route else 6.5, fr_clr + 0.4),
                     )
+
+            # Enforce >=5.0 mil minimum track width on <=4L boards unless explicitly overridden below 5.0 mil
+            if not is_6plus_route and (board_plan is None or board_plan.fabrication.min_track_mil >= 5.0):
+                all_fr_tracks = [
+                    TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, max(5.0, t.width), t.locked)
+                    if t.width < 5.0
+                    else t
+                    for t in all_fr_tracks
+                ]
 
             # v3.21: Commercial Post-Route Glosser (collinear merge + 0-DRC micro-jog straightening!)
             gloss_stats_fr: dict[str, Any] = {}
