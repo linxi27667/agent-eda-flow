@@ -35,11 +35,19 @@ def test_v4_extension_build_manifest_and_attribution() -> None:
         idx_js = zf.read("dist/index.js").decode("utf-8")
         assert "openCockpit" in idx_js
         assert "openStudioBridge" in idx_js
+        assert "/iframe/index.html?tab=" not in idx_js
         assert "Jeason Liu" in idx_js and "@linxi27667" in idx_js
+        names = set(zf.namelist())
+        assert {"dist/", "iframe/", "images/"}.issubset(names)
         html = zf.read("iframe/index.html").decode("utf-8")
         assert 'data-tab="cockpit"' in html
         assert 'data-tab="studio"' in html
         assert "Jeason Liu" in html and "@linxi27667" in html
+        # Scripts must be inlined in the packaged .eext so EasyEDA Pro V4 blob: iframes execute them
+        assert 'src="./catalog_data.js"' not in html
+        assert 'src="./app_core.js"' not in html
+        assert 'src="./app_ui.js"' not in html
+        assert "window.AGENT_EDA_CATALOG" in html and "AgentEdaCore" in html
         # No external asset URLs allowed in iframe
         assert 'href="https://' not in html and 'src="https://' not in html
 

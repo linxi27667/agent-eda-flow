@@ -187,6 +187,7 @@ def package_eext(manifest: dict[str, Any]) -> Path:
     out_eext = EXT_DIR / "dist" / f"{name}-{version}.eext"
     out_eext.parent.mkdir(parents=True, exist_ok=True)
 
+    include_dirs = ("dist/", "images/", "iframe/")
     include_files = [
         "extension.json",
         "README.md",
@@ -199,12 +200,32 @@ def package_eext(manifest: dict[str, Any]) -> Path:
         "iframe/app_ui.js",
         "iframe/catalog_data.js",
     ]
+    def _build_inlined_iframe_html() -> bytes:
+        """Inline local JS bundles into packaged iframe/index.html so EasyEDA Pro V4 `blob:` iframes execute cleanly."""
+        html = (EXT_DIR / "iframe" / "index.html").read_text(encoding="utf-8")
+        for script_name in ("catalog_data.js", "app_core.js", "app_ui.js"):
+            js_src = (EXT_DIR / "iframe" / script_name).read_text(encoding="utf-8")
+            # Escape closing script tags defensively to avoid breaking inline HTML parsing
+            safe_js = js_src.replace("</script>", "<\\/script>").replace("</SCRIPT>", "<\\/SCRIPT>")
+            tag = f'<script src="./{script_name}"></script>'
+            if tag not in html:
+                raise ValueError(f"Expected script tag not found in iframe/index.html: {tag}")
+            html = html.replace(tag, f"<script>\n{safe_js}\n</script>", 1)
+        return html.encode("utf-8")
+
     with zipfile.ZipFile(out_eext, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for dir_arc in include_dirs:
+            zinfo = zipfile.ZipInfo(dir_arc)
+            zinfo.external_attr = 0o40755 << 16
+            zf.writestr(zinfo, b"")
         for rel in include_files:
             src = EXT_DIR / rel
             if not src.is_file():
                 raise FileNotFoundError(f"Missing required extension file: {src}")
-            zf.write(src, arcname=rel)
+            if rel == "iframe/index.html":
+                zf.writestr(rel, _build_inlined_iframe_html())
+            else:
+                zf.write(src, arcname=rel)
     return out_eext
 
 

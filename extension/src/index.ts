@@ -22,6 +22,9 @@ declare const eda: {
     ) => Promise<boolean>;
     closeIFrame?: (id?: string) => Promise<boolean>;
   };
+  sys_Storage?: {
+    setExtensionUserConfig?: (key: string, value: unknown) => Promise<boolean> | boolean;
+  };
   sys_Dialog?: {
     showInformationMessage?: (content: string, title?: string) => void;
   };
@@ -36,7 +39,14 @@ const PANEL_HEIGHT = 740;
 
 async function openTab(tab: string, subtitle?: string): Promise<void> {
   const title = subtitle ? `AgentEDA-Flow — ${subtitle}` : "AgentEDA-Flow 硬件工程师全能助手";
-  const htmlPath = `/iframe/index.html?tab=${encodeURIComponent(tab || "cockpit")}`;
+  const targetTab = tab || "cockpit";
+  try {
+    if (typeof eda !== "undefined" && eda.sys_Storage?.setExtensionUserConfig) {
+      await Promise.resolve(eda.sys_Storage.setExtensionUserConfig("aef_initial_tab", targetTab)).catch(() => undefined);
+    }
+  } catch {
+    // Ignore storage failures in preview environments
+  }
   try {
     if (typeof eda !== "undefined" && eda.sys_IFrame?.closeIFrame) {
       await Promise.resolve(eda.sys_IFrame.closeIFrame(PANEL_ID)).catch(() => undefined);
@@ -47,7 +57,8 @@ async function openTab(tab: string, subtitle?: string): Promise<void> {
   if (typeof eda === "undefined" || !eda.sys_IFrame?.openIFrame) {
     return;
   }
-  await eda.sys_IFrame.openIFrame(htmlPath, PANEL_WIDTH, PANEL_HEIGHT, PANEL_ID, {
+  // EasyEDA Pro V4 `openIFrame` looks up exact archive member paths; query strings like `?tab=` fail lookup.
+  await eda.sys_IFrame.openIFrame("/iframe/index.html", PANEL_WIDTH, PANEL_HEIGHT, PANEL_ID, {
     title,
     minimizeButton: true,
     maximizeButton: true,

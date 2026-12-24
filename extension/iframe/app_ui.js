@@ -100,9 +100,17 @@
   tabBtns.forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   const urlTab = new URLSearchParams(window.location.search).get("tab");
   const tabAlias = { bom: "preflight", dfm: "preflight" };
+  const validTabs = ["cockpit", "impedance", "preflight", "craft", "schaudit", "report", "studio"];
   const resolvedTab = tabAlias[urlTab] || urlTab;
-  if (resolvedTab && ["cockpit", "impedance", "preflight", "craft", "schaudit", "report", "studio"].includes(resolvedTab)) {
+  if (resolvedTab && validTabs.includes(resolvedTab)) {
     switchTab(resolvedTab);
+  } else if (EDA && EDA.sys_Storage && typeof EDA.sys_Storage.getExtensionUserConfig === "function") {
+    Promise.resolve(EDA.sys_Storage.getExtensionUserConfig("aef_initial_tab"))
+      .then((saved) => {
+        const mapped = tabAlias[saved] || saved;
+        if (mapped && validTabs.includes(mapped)) switchTab(mapped);
+      })
+      .catch(() => undefined);
   }
 
   // -------------------------------------------------------------------------
