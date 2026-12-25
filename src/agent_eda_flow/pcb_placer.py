@@ -3317,12 +3317,37 @@ def auto_place_pcb(
                 inline_chains[d] = (sorted(touched_conns)[0], sorted(touched_ics)[0], t_ratio)
                 continue
 
-        # Kill the Passive "Orphan Parking Lot": EVERY unanchored 2-pin passive (decoupling cap, pull-up/down,
-        # series damping R, FB divider, ZQ/RSET, bulk cap) is routed through our nearest-same-net-pin satellite
-        # binder instead of being dumped into `masters` where global power rails have 0 HPWL!
-        if len(comps[d].pads) == 2 and ud.startswith(("R", "C", "L", "FB", "D", "LED", "F", "Z")):
+        # Kill the Passive "Orphan Parking Lot" on compact/commercial/dual-side and real multi-part boards (>= 16 parts):
+        # route unanchored 2-pin passives through our nearest-same-net-pin satellite binder instead of dumping them into
+        # `masters` where global power rails have 0 HPWL. Tiny (<16 part) legacy standard-mode boards stay on SA/satellites.
+        use_universal_sat_binder = is_compact or dual_side or len(comps) >= 16
+        if use_universal_sat_binder and len(comps[d].pads) == 2 and ud.startswith(("R", "C", "L", "FB", "D", "LED", "F", "Z")):
             nearest_pin_passives.append(d)
             continue
+
+        if not use_universal_sat_binder:
+            # Legacy standard-mode satellite coupling for tiny (<16 part) boards (preserves exact tiny-board ergonomics)
+            best_parent: tuple[float, str, float, float] | None = None
+            for p in comps[d].pads:
+                if not p.net or POWER_RAIL_RE.match(p.net):
+                    continue
+                for peer_d, pdx, pdy, _ in net_members.get(p.net, []):
+                    if peer_d == d or peer_d not in master_set:
+                        continue
+                    pw, ph = _comp_size(comps[peer_d])
+                    cw, ch = _comp_size(comps[d])
+                    ox = (pw / 2.0 + cw / 2.0 + 40.0) if pdx >= 0 else -(pw / 2.0 + cw / 2.0 + 40.0)
+                    oy = (ph / 2.0 + ch / 2.0 + 40.0) if pdy >= 0 else -(ph / 2.0 + ch / 2.0 + 40.0)
+                    if abs(pdx) >= abs(pdy):
+                        oy = pdy
+                    else:
+                        ox = pdx
+                    prio = (0.0 if peer_d in ic_set else 50.0) + len(net_members.get(p.net, []))
+                    if best_parent is None or prio < best_parent[0]:
+                        best_parent = (prio, peer_d, ox, oy)
+            if best_parent is not None:
+                satellites[d] = (best_parent[1], best_parent[2], best_parent[3])
+                continue
 
         masters.append(d)
 
@@ -3647,6 +3672,22 @@ def auto_place_pcb(
                 cost += 25_000.0 + 50.0 * (over_x + over_y)
             elif safe_outline_poly and not _bbox_inside_outline(xb_m, safe_outline_poly):
                 cost += 25_000.0
+        # Preserve inline protector corridor room between Connector <-> IC (`CN1 -> D1(TVS)/F1 -> U1`) during SA!
+        for pdes_i, (cdes_i, udes_i, _trat_i) in inline_chains.items():
+            if cdes_i in m_boxes and udes_i in m_boxes and pdes_i in comps:
+                cb_i, ub_i = m_boxes[cdes_i], m_boxes[udes_i]
+                cx_i, cy_i = 0.5 * (cb_i[0] + cb_i[2]), 0.5 * (cb_i[1] + cb_i[3])
+                ux_i, uy_i = 0.5 * (ub_i[0] + ub_i[2]), 0.5 * (ub_i[1] + ub_i[3])
+                pw_i, ph_i = _comp_size(comps[pdes_i])
+                cw_i, ch_i = cb_i[2] - cb_i[0], cb_i[3] - cb_i[1]
+                uw_i, uh_i = ub_i[2] - ub_i[0], ub_i[3] - ub_i[1]
+                if abs(ux_i - cx_i) >= abs(uy_i - cy_i):
+                    req_span_i = 0.5 * (cw_i + uw_i) + pw_i + 45.0
+                else:
+                    req_span_i = 0.5 * (ch_i + uh_i) + ph_i + 45.0
+                dist_cu_i = math.hypot(ux_i - cx_i, uy_i - cy_i)
+                if dist_cu_i < req_span_i:
+                    cost += 12.0 * (req_span_i - dist_cu_i) ** 2
         m_keys = list(m_boxes.keys())
         m_idx = {k: i for i, k in enumerate(m_keys)}
         for i, d1 in enumerate(m_keys):
@@ -4051,9 +4092,10 @@ def auto_place_pcb(
                     break
 
     # 4c & 4d. Universal Nearest-Same-Net-Pin Commercial Passive Satellite Placer + Dual-Side BGA Belly Packing!
-    #          Kills the Passive "Orphan Parking Lot" (S4 PP-5, S2 P1-9, S3 P0-6) across ALL density modes
+    #          Kills the Passive "Orphan Parking Lot" (S4 PP-5, S2 P1-9, S3 P0-6) across compact/commercial/real boards
     #          and packs Bottom-side BGA decoupling caps tightly while strictly avoiding VIPPO drills & footprint slots!
     structured_bank_locked: set[str] = set()
+    use_universal_sat_binder_p4 = is_compact or dual_side or len(comps) >= 16
     sat_clear = 12.0 if is_commercial else (15.0 if is_compact else 25.0)
     sat_ic_clear = 15.0 if is_commercial else (18.0 if is_compact else 28.0)
 
@@ -4063,41 +4105,50 @@ def auto_place_pcb(
 
     # Index ALL placed host pins by net (INCLUDING power rails like VDD_3V3 / VDD_CPU / VDD_DDR / VCC_1V8!)
     host_pins_by_net: dict[str, list[tuple[str, float, float, int]]] = {}
-    for h_ref in sorted(occupied_bank):
+
+    def _register_host_pins(h_ref: str, h_prio: int) -> None:
         if h_ref not in comps or h_ref not in pos:
-            continue
-        # Priority: 0 = BGA/IC/PMIC, 1 = PMIC inductor / ESD / transistor / crystal, 2 = connector
-        if h_ref in ic_set:
-            h_prio = 0
-        elif h_ref in conn_set:
-            h_prio = 2
-        else:
-            h_prio = 1
+            return
         for hp in comps[h_ref].pads:
             if not hp.net or GND_RAIL_RE.match(hp.net):
                 continue
             hpx, hpy = pad_position(h_ref, hp.x, hp.y, pos)
             host_pins_by_net.setdefault(hp.net, []).append((h_ref, hpx, hpy, h_prio))
 
+    for h_ref in sorted(occupied_bank):
+        # Priority: 0 = BGA/IC/PMIC, 1 = PMIC inductor / ESD / transistor / crystal / placed passive, 2 = connector
+        if h_ref in ic_set:
+            h_prio = 0
+        elif h_ref in conn_set:
+            h_prio = 2
+        else:
+            h_prio = 1
+        _register_host_pins(h_ref, h_prio)
+
     # Track per-pin passive assignment count so multiple decoupling caps on the same rail fan evenly across ALL BGA power balls!
     pin_load_count: dict[tuple[str, int, int], int] = {}
 
-    bank_candidates = [
-        d for d in sorted(
-            {*(nearest_pin_passives), *(d for d in all_movable if len(comps[d].pads) == 2 and d.upper().startswith(("C", "R", "L", "FB", "D")))},
-            key=_bank_ref_key,
-        )
-        if d in comps
-        and d in pos
-        and d not in locked_refs
-        and d not in esd_locked
-        and d not in pmic_inductor_locked
-        and d not in hv_refs
-        and d not in ic_set
-        and d not in connectors
-        and len(comps[d].pads) == 2
-        and (not _comp_has_tht(comps[d]) or d in nearest_pin_passives)
-    ]
+    bank_candidates = (
+        [
+            d for d in sorted(
+                {*(nearest_pin_passives), *(d for d in all_movable if len(comps[d].pads) == 2 and d.upper().startswith(("C", "R", "L", "FB", "D")))},
+                key=_bank_ref_key,
+            )
+            if d in comps
+            and d in pos
+            and d not in locked_refs
+            and d not in inline_chains
+            and d not in esd_locked
+            and d not in pmic_inductor_locked
+            and d not in hv_refs
+            and d not in ic_set
+            and d not in connectors
+            and len(comps[d].pads) == 2
+            and (not _comp_has_tht(comps[d]) or d in nearest_pin_passives)
+        ]
+        if use_universal_sat_binder_p4
+        else []
+    )
 
     # Sort passives: signal/local-net passives (FB dividers, ZQ/RSET, series damping, pull-ups) FIRST,
     # then BGA/IC decoupling caps, so critical single-pin passives claim prime pin-adjacent slots first!
@@ -4111,211 +4162,225 @@ def auto_place_pcb(
 
     bank_candidates.sort(key=_passive_priority_key)
 
-    for m_ref in bank_candidates:
-        c_m = comps[m_ref]
-        lid_m = pos[m_ref][3]
-        non_gnd_nets = [p.net for p in c_m.pads if p.net and not GND_RAIL_RE.match(p.net)]
-        if not non_gnd_nets:
-            continue
+    pending_bank = list(bank_candidates)
+    for _bank_round in range(2):
+        next_pending: list[str] = []
+        placed_this_round = 0
+        for m_ref in pending_bank:
+            c_m = comps[m_ref]
+            lid_m = pos[m_ref][3]
+            non_gnd_nets = [p.net for p in c_m.pads if p.net and not GND_RAIL_RE.match(p.net)]
+            if not non_gnd_nets:
+                continue
 
-        # Choose exact nearest same-net host pin `(host_ref, tx, ty, active_net)` (NOT IC center!)
-        chosen_target: tuple[str, float, float, str] | None = None
-        # Case A: Series passive with TWO non-GND signal nets (e.g. series damping R, AC coupling C, ferrite bead)
-        sig_nets_m = [pn for pn in non_gnd_nets if not POWER_RAIL_RE.match(pn)]
-        if len(sig_nets_m) == 2:
-            pins_a = host_pins_by_net.get(sig_nets_m[0], [])
-            pins_b = host_pins_by_net.get(sig_nets_m[1], [])
-            if pins_a and pins_b:
-                # Pick nearest pin pair across the two nets; place right beside the higher-priority IC pin (or midpoint if close)
-                best_ab = min(
-                    (
-                        (math.hypot(pa[1] - pb[1], pa[2] - pb[2]), pa, pb)
-                        for pa in pins_a[:24]
-                        for pb in pins_b[:24]
-                        if pa[0] != pb[0]
-                    ),
-                    key=lambda item: item[0],
-                    default=None,
-                )
-                if best_ab is not None:
-                    dab, pa, pb = best_ab
-                    if pa[3] <= pb[3]:
-                        chosen_target = (pa[0], pa[1], pa[2], sig_nets_m[0])
-                    else:
-                        chosen_target = (pb[0], pb[1], pb[2], sig_nets_m[1])
-                    if dab <= 450.0 and pa[0] != pb[0] and lid_m == pos[pa[0]][3]:
-                        chosen_target = (chosen_target[0], 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]), chosen_target[3])
+            # Choose exact nearest same-net host pin `(host_ref, tx, ty, active_net)` (NOT IC center!)
+            chosen_target: tuple[str, float, float, str] | None = None
+            # Case A: Series passive with TWO non-GND signal nets (e.g. series damping R, AC coupling C, ferrite bead)
+            sig_nets_m = [pn for pn in non_gnd_nets if not POWER_RAIL_RE.match(pn)]
+            if len(sig_nets_m) == 2:
+                pins_a = host_pins_by_net.get(sig_nets_m[0], [])
+                pins_b = host_pins_by_net.get(sig_nets_m[1], [])
+                if pins_a and pins_b:
+                    # Pick nearest pin pair across the two nets; place right beside the higher-priority IC pin (or midpoint if close)
+                    best_ab = min(
+                        (
+                            (math.hypot(pa[1] - pb[1], pa[2] - pb[2]), pa, pb)
+                            for pa in pins_a[:24]
+                            for pb in pins_b[:24]
+                            if pa[0] != pb[0]
+                        ),
+                        key=lambda item: item[0],
+                        default=None,
+                    )
+                    if best_ab is not None:
+                        dab, pa, pb = best_ab
+                        if pa[3] <= pb[3]:
+                            chosen_target = (pa[0], pa[1], pa[2], sig_nets_m[0])
+                        else:
+                            chosen_target = (pb[0], pb[1], pb[2], sig_nets_m[1])
+                        if dab <= 450.0 and pa[0] != pb[0] and lid_m == pos[pa[0]][3]:
+                            chosen_target = (chosen_target[0], 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]), chosen_target[3])
 
-        # Case B: Single signal / local net (FB divider, pull-up/down, ZQ/RSET, VCAP, boot strap)
-        if chosen_target is None and sig_nets_m:
-            best_sig: tuple[tuple[int, int, float], str, float, float, str] | None = None
-            cur_x_m, cur_y_m = pos[m_ref][0], pos[m_ref][1]
-            for pn in sig_nets_m:
-                cand_pins = host_pins_by_net.get(pn, [])
-                deg_n = len(all_net_to_comps.get(pn, set()))
-                for h_ref, hpx, hpy, h_prio in cand_pins:
-                    if h_ref == m_ref:
-                        continue
-                    pk = (h_ref, round(hpx), round(hpy))
-                    load = pin_load_count.get(pk, 0)
-                    # Prefer low-degree exclusive nets, IC over connector, unloaded pins, and nearest pin
-                    score_k = (h_prio, deg_n + load * 4, math.hypot(hpx - cur_x_m, hpy - cur_y_m))
-                    if best_sig is None or score_k < best_sig[0]:
-                        best_sig = (score_k, h_ref, hpx, hpy, pn)
-            if best_sig is not None:
-                chosen_target = (best_sig[1], best_sig[2], best_sig[3], best_sig[4])
-
-        # Case C: Power decoupling / bulk cap `(pwr_rail, GND)` -> bind to exact nearest/balanced power ball/pin on IC/BGA/PMIC!
-        if chosen_target is None:
-            pwr_nets_m = [pn for pn in non_gnd_nets if pn in host_pins_by_net]
-            if pwr_nets_m:
+            # Case B: Single signal / local net (FB divider, pull-up/down, ZQ/RSET, VCAP, boot strap, R->LED chains)
+            if chosen_target is None and sig_nets_m:
+                best_sig: tuple[tuple[int, int, float], str, float, float, str] | None = None
                 cur_x_m, cur_y_m = pos[m_ref][0], pos[m_ref][1]
-                is_bulk_cap = bool(re.search(r"\b(?:10|22|47|100|220|470)\s*U", (c_m.value or c_m.mpn or "").upper()))
-                best_pwr: tuple[tuple[int, int, float], str, float, float, str] | None = None
-                for pn in pwr_nets_m:
-                    for h_ref, hpx, hpy, h_prio in host_pins_by_net[pn]:
+                for pn in sig_nets_m:
+                    cand_pins = host_pins_by_net.get(pn, [])
+                    deg_n = len(all_net_to_comps.get(pn, set()))
+                    for h_ref, hpx, hpy, h_prio in cand_pins:
                         if h_ref == m_ref:
                             continue
-                        # Prefer opposite-side BGA belly for Bottom-side bypass caps, and PMIC/inductor for bulk caps
-                        side_pref = 0
-                        if lid_m == 2 and h_ref in bga_refs:
-                            side_pref = -1
-                        elif is_bulk_cap and (h_ref in pmic_inductor_locked or "PMIC" in (comps[h_ref].mpn or "").upper()):
-                            side_pref = -1
                         pk = (h_ref, round(hpx), round(hpy))
                         load = pin_load_count.get(pk, 0)
-                        score_p = (h_prio + side_pref, load, math.hypot(hpx - cur_x_m, hpy - cur_y_m))
-                        if best_pwr is None or score_p < best_pwr[0]:
-                            best_pwr = (score_p, h_ref, hpx, hpy, pn)
-                if best_pwr is not None:
-                    chosen_target = (best_pwr[1], best_pwr[2], best_pwr[3], best_pwr[4])
+                        # Prefer low-degree exclusive nets, IC over connector, unloaded pins, and nearest pin
+                        score_k = (h_prio, deg_n + load * 4, math.hypot(hpx - cur_x_m, hpy - cur_y_m))
+                        if best_sig is None or score_k < best_sig[0]:
+                            best_sig = (score_k, h_ref, hpx, hpy, pn)
+                if best_sig is not None:
+                    chosen_target = (best_sig[1], best_sig[2], best_sig[3], best_sig[4])
 
-        if chosen_target is None:
-            continue
+            # Case C: Power decoupling / bulk cap `(pwr_rail, GND)` -> bind to exact nearest/balanced power ball/pin on IC/BGA/PMIC!
+            if chosen_target is None:
+                pwr_nets_m = [pn for pn in non_gnd_nets if pn in host_pins_by_net]
+                if pwr_nets_m:
+                    cur_x_m, cur_y_m = pos[m_ref][0], pos[m_ref][1]
+                    is_bulk_cap = bool(re.search(r"\b(?:10|22|47|100|220|470)\s*U", (c_m.value or c_m.mpn or "").upper()))
+                    best_pwr: tuple[tuple[int, int, float], str, float, float, str] | None = None
+                    for pn in pwr_nets_m:
+                        for h_ref, hpx, hpy, h_prio in host_pins_by_net[pn]:
+                            if h_ref == m_ref:
+                                continue
+                            # Prefer opposite-side BGA belly for Bottom-side bypass caps, and PMIC/inductor for bulk caps
+                            side_pref = 0
+                            if lid_m == 2 and h_ref in bga_refs:
+                                side_pref = -1
+                            elif is_bulk_cap and (h_ref in pmic_inductor_locked or "PMIC" in (comps[h_ref].mpn or "").upper()):
+                                side_pref = -1
+                            pk = (h_ref, round(hpx), round(hpy))
+                            load = pin_load_count.get(pk, 0)
+                            score_p = (h_prio + side_pref, load, math.hypot(hpx - cur_x_m, hpy - cur_y_m))
+                            if best_pwr is None or score_p < best_pwr[0]:
+                                best_pwr = (score_p, h_ref, hpx, hpy, pn)
+                    if best_pwr is not None:
+                        chosen_target = (best_pwr[1], best_pwr[2], best_pwr[3], best_pwr[4])
 
-        host_ref, tx_t, ty_t, active_net = chosen_target
-        pin_key_chosen = (host_ref, round(tx_t), round(ty_t))
-        pin_load_count[pin_key_chosen] = pin_load_count.get(pin_key_chosen, 0) + 1
-        hb = occ_boxes.get(host_ref) or _exact_comp_bbox(comps[host_ref], *pos[host_ref])
-        mw, mh = _comp_size(c_m)
-        short_s = min(mw, mh)
-        long_s = max(mw, mh)
-        pitch_par = max(35.0 if is_commercial else 48.0, round((short_s + sat_clear) / 5.0) * 5.0)
-        pitch_row = max(55.0 if is_commercial else 75.0, round((long_s + sat_clear + 4.0) / 5.0) * 5.0)
-        ang_ns = 90.0 if mw >= mh else 0.0
-        ang_ew = 0.0 if mw >= mh else 90.0
-        placed_sat = False
+            if chosen_target is None:
+                next_pending.append(m_ref)
+                continue
 
-        # Branch 1: Opposite-Side BGA/IC Belly Packing (Bottom cap right beneath Top BGA power ball, VIPPO & Slot safe!)
-        if lid_m != pos[host_ref][3]:
-            belly_cands: list[tuple[float, float, float, float]] = []
-            # Tight concentric offset grid centered directly on exact power ball (tx_t, ty_t)
-            b_step = max(20.0, round((short_s + sat_clear) * 0.5 / 5.0) * 5.0)
-            max_k = 10 if host_ref in bga_refs else 8
-            for ky in range(-max_k, max_k + 1):
-                for kx in range(-max_k, max_k + 1):
-                    sx = _snap5(tx_t + kx * b_step)
-                    sy = _snap5(ty_t + ky * b_step)
-                    dist_b = math.hypot(sx - tx_t, sy - ty_t)
-                    if dist_b > 560.0:
-                        continue
-                    belly_cands.append((dist_b, sx, sy, ang_ns))
-                    if abs(ang_ew - ang_ns) > 1.0:
-                        belly_cands.append((dist_b + 3.0, sx, sy, ang_ew))
-            belly_cands.sort(key=lambda it: it[0])
-            for _db, sx, sy, base_a in belly_cands:
-                opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
-                if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True):
-                    pos[m_ref] = (sx, sy, opt_a, lid_m)
-                    _occ_add(m_ref)
-                    structured_bank_locked.add(m_ref)
-                    placed_sat = True
-                    break
-            # Fallback for ultra-dense solid VIPPO grid where interior gaps are smaller than 0402 pad:
-            # hug immediate BGA perimeter belly apron on Bottom (strictly avoiding VIPPO drills & footprint slots!)
-            if not placed_sat:
-                apron_cands: list[tuple[float, float, float, float]] = []
-                for ring_a in range(3):
-                    off_ns = sat_clear + long_s * 0.5 + 8.0 + ring_a * pitch_row
-                    off_ew = sat_clear + long_s * 0.5 + 8.0 + ring_a * pitch_row
-                    for k_a in range(-12, 13):
-                        sx_a = _snap5(tx_t + k_a * pitch_par)
-                        sy_a = _snap5(ty_t + k_a * pitch_par)
-                        for cx_a, cy_a, ba_a in (
-                            (sx_a, _snap5(hb[3] + off_ns), ang_ns),
-                            (sx_a, _snap5(hb[1] - off_ns), ang_ns),
-                            (_snap5(hb[2] + off_ew), sy_a, ang_ew),
-                            (_snap5(hb[0] - off_ew), sy_a, ang_ew),
-                        ):
-                            apron_cands.append((math.hypot(cx_a - tx_t, cy_a - ty_t) + ring_a * 20.0, cx_a, cy_a, ba_a))
-                apron_cands.sort(key=lambda it: it[0])
-                for _da, sx, sy, base_a in apron_cands:
+            host_ref, tx_t, ty_t, active_net = chosen_target
+            pin_key_chosen = (host_ref, round(tx_t), round(ty_t))
+            pin_load_count[pin_key_chosen] = pin_load_count.get(pin_key_chosen, 0) + 1
+            hb = occ_boxes.get(host_ref) or _exact_comp_bbox(comps[host_ref], *pos[host_ref])
+            mw, mh = _comp_size(c_m)
+            short_s = min(mw, mh)
+            long_s = max(mw, mh)
+            pitch_par = max(35.0 if is_commercial else 48.0, round((short_s + sat_clear) / 5.0) * 5.0)
+            pitch_row = max(55.0 if is_commercial else 75.0, round((long_s + sat_clear + 4.0) / 5.0) * 5.0)
+            ang_ns = 90.0 if mw >= mh else 0.0
+            ang_ew = 0.0 if mw >= mh else 90.0
+            placed_sat = False
+
+            # Branch 1: Opposite-Side BGA/IC Belly Packing (Bottom cap right beneath Top BGA power ball, VIPPO & Slot safe!)
+            if lid_m != pos[host_ref][3]:
+                belly_cands: list[tuple[float, float, float, float]] = []
+                # Tight concentric offset grid centered directly on exact power ball (tx_t, ty_t)
+                b_step = max(20.0, round((short_s + sat_clear) * 0.5 / 5.0) * 5.0)
+                max_k = 10 if host_ref in bga_refs else 8
+                for ky in range(-max_k, max_k + 1):
+                    for kx in range(-max_k, max_k + 1):
+                        sx = _snap5(tx_t + kx * b_step)
+                        sy = _snap5(ty_t + ky * b_step)
+                        dist_b = math.hypot(sx - tx_t, sy - ty_t)
+                        if dist_b > 560.0:
+                            continue
+                        belly_cands.append((dist_b, sx, sy, ang_ns))
+                        if abs(ang_ew - ang_ns) > 1.0:
+                            belly_cands.append((dist_b + 3.0, sx, sy, ang_ew))
+                belly_cands.sort(key=lambda it: it[0])
+                for _db, sx, sy, base_a in belly_cands:
                     opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
                     if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True):
                         pos[m_ref] = (sx, sy, opt_a, lid_m)
                         _occ_add(m_ref)
+                        _register_host_pins(m_ref, 1)
                         structured_bank_locked.add(m_ref)
                         placed_sat = True
                         break
-
-        # Branch 2: Same-Side Satellite Slot Right Beside Exact Nearest Same-Net Pin `(tx_t, ty_t)`
-        if not placed_sat:
-            # Determine tight commercial standoff moat around host IC (keeping ultra-fine escape moat only outside commercial mode)
-            if is_commercial:
-                moat = sat_ic_clear
-            elif is_compact:
-                moat = 42.0 if host_ref in ultra_fine_ics else sat_ic_clear
-            else:
-                moat = 58.0 if host_ref in fine_pitch_ics else sat_ic_clear
-            # Build crisp perimeter rails anchored directly at `(tx_t, ty_t)` projected onto all 4 edges of `hb`
-            # (closest edge to the exact pin automatically wins by distance!)
-            sat_cands: list[tuple[float, float, float, float]] = []
-            max_rings = 5 if is_commercial else 4
-            for ring in range(max_rings):
-                off_ns = moat + long_s * 0.5 + ring * pitch_row
-                off_ew = moat + long_s * 0.5 + ring * pitch_row
-                for k_s in range(-10, 11):
-                    sx_p = _snap5(tx_t + k_s * pitch_par)
-                    sy_p = _snap5(ty_t + k_s * pitch_par)
-                    for cx_p, cy_p, ba_p in (
-                        (sx_p, _snap5(hb[3] + off_ns), ang_ns),
-                        (sx_p, _snap5(hb[1] - off_ns), ang_ns),
-                        (_snap5(hb[2] + off_ew), sy_p, ang_ew),
-                        (_snap5(hb[0] - off_ew), sy_p, ang_ew),
-                    ):
-                        if ix1 <= cx_p <= ix2 and iy1 <= cy_p <= iy2:
-                            sat_cands.append((math.hypot(cx_p - tx_t, cy_p - ty_t) + ring * 18.0, cx_p, cy_p, ba_p))
-            sat_cands.sort(key=lambda it: it[0])
-            seen_sat_xy: set[tuple[float, float]] = set()
-            for _ds, sx, sy, base_a in sat_cands:
-                if (sx, sy) in seen_sat_xy:
-                    continue
-                seen_sat_xy.add((sx, sy))
-                opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
-                if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear):
-                    pos[m_ref] = (sx, sy, opt_a, lid_m)
-                    _occ_add(m_ref)
-                    structured_bank_locked.add(m_ref)
-                    placed_sat = True
-                    break
-            if not placed_sat:
-                # Radial fallback right around `(tx_t, ty_t)` before any global fallback
-                for rad_f in range(30, 650, 25):
-                    hit_f: tuple[float, float, float] | None = None
-                    for k_f in range(16):
-                        th_f = k_f * (math.pi / 8.0)
-                        tx_f = _snap5(tx_t + rad_f * math.cos(th_f))
-                        ty_f = _snap5(ty_t + rad_f * math.sin(th_f))
-                        opt_f = _orient_passive_toward(m_ref, active_net, tx_f, ty_f, lid_m, tx_t, ty_t)
-                        if _sat_slot_free(m_ref, tx_f, ty_f, opt_f, lid_m, max(8.0, sat_clear - 4.0)):
-                            hit_f = (tx_f, ty_f, opt_f)
+                # Fallback for ultra-dense solid VIPPO grid where interior gaps are smaller than 0402 pad:
+                # hug immediate BGA perimeter belly apron on Bottom (strictly avoiding VIPPO drills & footprint slots!)
+                if not placed_sat:
+                    apron_cands: list[tuple[float, float, float, float]] = []
+                    for ring_a in range(3):
+                        off_ns = sat_clear + long_s * 0.5 + 8.0 + ring_a * pitch_row
+                        off_ew = sat_clear + long_s * 0.5 + 8.0 + ring_a * pitch_row
+                        for k_a in range(-12, 13):
+                            sx_a = _snap5(tx_t + k_a * pitch_par)
+                            sy_a = _snap5(ty_t + k_a * pitch_par)
+                            for cx_a, cy_a, ba_a in (
+                                (sx_a, _snap5(hb[3] + off_ns), ang_ns),
+                                (sx_a, _snap5(hb[1] - off_ns), ang_ns),
+                                (_snap5(hb[2] + off_ew), sy_a, ang_ew),
+                                (_snap5(hb[0] - off_ew), sy_a, ang_ew),
+                            ):
+                                apron_cands.append((math.hypot(cx_a - tx_t, cy_a - ty_t) + ring_a * 20.0, cx_a, cy_a, ba_a))
+                    apron_cands.sort(key=lambda it: it[0])
+                    for _da, sx, sy, base_a in apron_cands:
+                        opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
+                        if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True):
+                            pos[m_ref] = (sx, sy, opt_a, lid_m)
+                            _occ_add(m_ref)
+                            _register_host_pins(m_ref, 1)
+                            structured_bank_locked.add(m_ref)
+                            placed_sat = True
                             break
-                    if hit_f is not None:
-                        pos[m_ref] = (hit_f[0], hit_f[1], hit_f[2], lid_m)
+
+            # Branch 2: Same-Side Satellite Slot Right Beside Exact Nearest Same-Net Pin `(tx_t, ty_t)`
+            if not placed_sat:
+                # Determine tight commercial standoff moat around host IC (keeping ultra-fine escape moat only outside commercial mode)
+                if is_commercial:
+                    moat = sat_ic_clear
+                elif is_compact:
+                    moat = 42.0 if host_ref in ultra_fine_ics else sat_ic_clear
+                else:
+                    moat = 58.0 if host_ref in fine_pitch_ics else sat_ic_clear
+                # Build crisp perimeter rails anchored directly at `(tx_t, ty_t)` projected onto all 4 edges of `hb`
+                # (closest edge to the exact pin automatically wins by distance!)
+                sat_cands: list[tuple[float, float, float, float]] = []
+                max_rings = 5 if is_commercial else 4
+                for ring in range(max_rings):
+                    off_ns = moat + long_s * 0.5 + ring * pitch_row
+                    off_ew = moat + long_s * 0.5 + ring * pitch_row
+                    for k_s in range(-10, 11):
+                        sx_p = _snap5(tx_t + k_s * pitch_par)
+                        sy_p = _snap5(ty_t + k_s * pitch_par)
+                        for cx_p, cy_p, ba_p in (
+                            (sx_p, _snap5(hb[3] + off_ns), ang_ns),
+                            (sx_p, _snap5(hb[1] - off_ns), ang_ns),
+                            (_snap5(hb[2] + off_ew), sy_p, ang_ew),
+                            (_snap5(hb[0] - off_ew), sy_p, ang_ew),
+                        ):
+                            if ix1 <= cx_p <= ix2 and iy1 <= cy_p <= iy2:
+                                sat_cands.append((math.hypot(cx_p - tx_t, cy_p - ty_t) + ring * 18.0, cx_p, cy_p, ba_p))
+                sat_cands.sort(key=lambda it: it[0])
+                seen_sat_xy: set[tuple[float, float]] = set()
+                for _ds, sx, sy, base_a in sat_cands:
+                    if (sx, sy) in seen_sat_xy:
+                        continue
+                    seen_sat_xy.add((sx, sy))
+                    opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
+                    if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear):
+                        pos[m_ref] = (sx, sy, opt_a, lid_m)
                         _occ_add(m_ref)
+                        _register_host_pins(m_ref, 1)
                         structured_bank_locked.add(m_ref)
                         placed_sat = True
                         break
+                if not placed_sat:
+                    # Radial fallback right around `(tx_t, ty_t)` before any global fallback
+                    for rad_f in range(30, 650, 25):
+                        hit_f: tuple[float, float, float] | None = None
+                        for k_f in range(16):
+                            th_f = k_f * (math.pi / 8.0)
+                            tx_f = _snap5(tx_t + rad_f * math.cos(th_f))
+                            ty_f = _snap5(ty_t + rad_f * math.sin(th_f))
+                            opt_f = _orient_passive_toward(m_ref, active_net, tx_f, ty_f, lid_m, tx_t, ty_t)
+                            if _sat_slot_free(m_ref, tx_f, ty_f, opt_f, lid_m, max(8.0, sat_clear - 4.0)):
+                                hit_f = (tx_f, ty_f, opt_f)
+                                break
+                        if hit_f is not None:
+                            pos[m_ref] = (hit_f[0], hit_f[1], hit_f[2], lid_m)
+                            _occ_add(m_ref)
+                            _register_host_pins(m_ref, 1)
+                            structured_bank_locked.add(m_ref)
+                            placed_sat = True
+                            break
+            if placed_sat:
+                placed_this_round += 1
+        if not next_pending or placed_this_round == 0:
+            break
+        pending_bank = next_pending
 
     locked_refs |= esd_locked | pmic_inductor_locked | structured_bank_locked
 
@@ -4718,6 +4783,22 @@ def auto_place_pcb(
                     row_boxes[dp] = cand_b
                     row_grid.update(dp, cand_b)
                     passives_row_aligned += 1
+        # Also count structured-bank passives aligned cleanly onto shared horizontal/vertical perimeter rails
+        if structured_bank_locked:
+            rail_y_counts: dict[tuple[int, int], int] = {}
+            rail_x_counts: dict[tuple[int, int], int] = {}
+            for dp_s in structured_bank_locked:
+                if dp_s in pos:
+                    sx_s, sy_s, _sa_s, sl_s = pos[dp_s]
+                    ky = (sl_s, round(sy_s / 5.0))
+                    kx = (sl_s, round(sx_s / 5.0))
+                    rail_y_counts[ky] = rail_y_counts.get(ky, 0) + 1
+                    rail_x_counts[kx] = rail_x_counts.get(kx, 0) + 1
+            for dp_s in structured_bank_locked:
+                if dp_s in pos:
+                    sx_s, sy_s, _sa_s, sl_s = pos[dp_s]
+                    if rail_y_counts.get((sl_s, round(sy_s / 5.0)), 0) >= 2 or rail_x_counts.get((sl_s, round(sx_s / 5.0)), 0) >= 2:
+                        passives_row_aligned += 1
 
     # 6. Post-Legalization 180-deg Polarity Flip Sweep (O(deg(d)) local-delta HPWL + proximity — 1000x faster!)
     rotations_optimized = 0

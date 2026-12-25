@@ -117,7 +117,42 @@ def detect_isolated_domains(pcb: ParsedPcb) -> dict[str, set[str]]:
         if dom is not None:
             domains.setdefault(dom, set()).add(net)
 
-    # Secondary propagation: a field-side signal net (e.g. `RS485_A_BUS` or anonymous `$1N24`
+    # Secondary propagation 1: component-level propagation for pure isolated-domain components
+    # (e.g. isolated CAN/RS-485 transceivers like TCAN1044/TJA1051, field-side TVS, termination resistors,
+    # and connectors that have isolated-domain power/GND pins and ZERO primary power/GND/MCU pins).
+    # Galvanic barrier parts (ISO7721/ISO1042/B0505S/EL357N) touch BOTH primary and isolated power/GND
+    # and are strictly excluded from propagating across the barrier.
+    if domains:
+        iso_net_map: dict[str, str] = {n.upper(): dom for dom, ns in domains.items() for n in ns}
+        _primary_seed_re = re.compile(
+            r"^(?:GND|DGND|PGND|VSS|DVSS|AGND|GNDA|VSSA|AVSS|V(?:CC|DD|BUS|BAT|IN|PP|OUT)\w*|MCU_\w*|\+\d+V\w*)$",
+            re.IGNORECASE,
+        )
+        changed_dom = True
+        while changed_dom:
+            changed_dom = False
+            for comp in pcb.components.values():
+                comp_nets = [p.net for p in comp.pads if p.net]
+                if not comp_nets:
+                    continue
+                touched_iso = {iso_net_map[n.upper()] for n in comp_nets if n.upper() in iso_net_map}
+                if len(touched_iso) != 1:
+                    continue
+                dom = next(iter(touched_iso))
+                has_primary_seed = any(
+                    n.upper() not in iso_net_map and bool(_primary_seed_re.match(n.strip()))
+                    for n in comp_nets
+                )
+                if has_primary_seed:
+                    continue
+                for n in comp_nets:
+                    nu = n.upper()
+                    if nu not in iso_net_map:
+                        domains[dom].add(n)
+                        iso_net_map[nu] = dom
+                        changed_dom = True
+
+    # Secondary propagation 2: a field-side signal net (e.g. `RS485_A_BUS` or anonymous `$1N24`
     # on isolated terminal blocks/TVS/chokes) whose pads ALL sit strictly inside a single
     # isolated domain's pour polygon(s) physically belongs to that isolated domain, not PRIMARY.
     if domains:
@@ -700,6 +735,10 @@ def audit_pcb_geometry(
             return "PRIMARY_GND"
         return None
 
+    iso_domains_with_pours = {
+        tag for pr in all_pours_and_fills if (tag := _pour_domain_tag(pr.net)) and tag.startswith("ISO")
+    }
+
     domain_via_leak_count = 0
     seen_via_leaks: set[tuple[str, str, int]] = set()
     for v_lk in (*pcb.vias, *pcb.footprint_vias):
@@ -745,11 +784,18 @@ def audit_pcb_geometry(
             if lkey in seen_via_leaks:
                 continue
             seen_via_leaks.add(lkey)
+            # Hard error whenever a primary/AGND via intrudes into an explicit AGND/*ISO* island OR an isolated domain
+            # with its own dedicated split pour leaks into another domain; warning only when no isolated plane exists.
+            leak_sev = (
+                "warning"
+                if (v_tag.startswith("ISO") and p_tag == "PRIMARY_GND" and v_tag not in iso_domains_with_pours)
+                else "error"
+            )
             domain_via_leak_count += 1
             if domain_via_leak_count <= 20:
                 add_finding(
                     "P1_DOMAIN_VIA_LEAK",
-                    "error",
+                    leak_sev,
                     f"VIA({vnet}) in {pr.name}({pnet}@L{pr.layer_id})",
                     v_lk.x,
                     v_lk.y,
@@ -767,8 +813,8 @@ def audit_pcb_geometry(
     if iso_domains:
         all_cu_iso = copper_layers or {1, 2, 15, 16}
         # Represent each copper primitive per layer & domain as:
-        #   ("pt", label, bbox, (x, y, r)) | ("seg", label, bbox, (x1, y1, x2, y2, hw)) | ("poly", label, bbox, poly)
-        dom_prims: dict[tuple[int, str], list[tuple[str, str, tuple[float, float, float, float], Any]]] = {}
+        #   ("pt", label, bbox, (x, y, r), comp_ref) | ("seg", label, bbox, (x1, y1, x2, y2, hw), None) | ("poly", label, bbox, poly, None)
+        dom_prims: dict[tuple[int, str], list[tuple[str, str, tuple[float, float, float, float], Any, str | None]]] = {}
 
         def _dom_for_net(net_s: str) -> str:
             return iso_net_to_domain.get((net_s or "").strip().upper(), "PRIMARY")
@@ -782,7 +828,7 @@ def audit_pcb_geometry(
                 bb = (pad.x - rad, pad.y - rad, pad.x + rad, pad.y + rad)
                 lbl = f"{comp.designator}.{pad.num}({pad.net})"
                 for lid_p in (all_cu_iso if pad.layer_id == 12 else {pad.layer_id}):
-                    dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (pad.x, pad.y, rad)))
+                    dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (pad.x, pad.y, rad), comp.designator))
 
         for v_i in (*pcb.vias, *pcb.footprint_vias):
             if not v_i.net:
@@ -792,7 +838,7 @@ def audit_pcb_geometry(
             bb = (v_i.x - rad, v_i.y - rad, v_i.x + rad, v_i.y + rad)
             lbl = f"VIA({v_i.net})"
             for lid_p in all_cu_iso:
-                dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (v_i.x, v_i.y, rad)))
+                dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (v_i.x, v_i.y, rad), None))
 
         for tr in pcb.tracks:
             if not tr.net:
@@ -801,7 +847,7 @@ def audit_pcb_geometry(
             hw = tr.width * 0.5
             bb = (min(tr.x1, tr.x2) - hw, min(tr.y1, tr.y2) - hw, max(tr.x1, tr.x2) + hw, max(tr.y1, tr.y2) + hw)
             lbl = f"Track({tr.net},L{tr.layer_id})"
-            dom_prims.setdefault((int(tr.layer_id), dom), []).append(("seg", lbl, bb, (tr.x1, tr.y1, tr.x2, tr.y2, hw)))
+            dom_prims.setdefault((int(tr.layer_id), dom), []).append(("seg", lbl, bb, (tr.x1, tr.y1, tr.x2, tr.y2, hw), None))
 
         for pr in all_pours_and_fills:
             if not pr.net:
@@ -811,11 +857,11 @@ def audit_pcb_geometry(
                 continue
             dom = _dom_for_net(pr.net)
             lbl = f"Pour({pr.name}:{pr.net},L{pr.layer_id})"
-            dom_prims.setdefault((int(pr.layer_id), dom), []).append(("poly", lbl, pr.bbox, ppoly))
+            dom_prims.setdefault((int(pr.layer_id), dom), []).append(("poly", lbl, pr.bbox, ppoly, None))
 
-        def _prim_dist(a: tuple[str, str, tuple[float, float, float, float], Any], b: tuple[str, str, tuple[float, float, float, float], Any]) -> tuple[float, float, float]:
-            ka, _, ba, da = a
-            kb, _, bb, db = b
+        def _prim_dist(a: tuple[str, str, tuple[float, float, float, float], Any, str | None], b: tuple[str, str, tuple[float, float, float, float], Any, str | None]) -> tuple[float, float, float]:
+            ka, _, ba, da, _ = a
+            kb, _, bb, db, _ = b
             mx = 0.25 * (ba[0] + ba[2] + bb[0] + bb[2])
             my = 0.25 * (ba[1] + ba[3] + bb[1] + bb[3])
             if ka == "pt" and kb == "pt":
@@ -856,6 +902,9 @@ def audit_pcb_geometry(
                     if _bbox_gap(ba, lb_bbox) >= best_gap and _bbox_gap(ba, lb_bbox) >= layer_best:
                         continue
                     for pb in lb:
+                        # Exempt intra-component barrier pads (e.g. B0505S SIP-4 Pin 2 vs Pin 3 fixed by vendor footprint)
+                        if pa[4] is not None and pa[4] == pb[4]:
+                            continue
                         if _bbox_gap(ba, pb[2]) >= best_gap and _bbox_gap(ba, pb[2]) >= layer_best:
                             continue
                         g, gx, gy = _prim_dist(pa, pb)
@@ -876,9 +925,10 @@ def audit_pcb_geometry(
             if gap_p is not None and info_p is not None:
                 primary_to_iso_min[dom_k] = gap_p
                 if gap_p < iso_clearance_mil:
+                    sev_iso = "error" if dom_k in iso_domains_with_pours else "warning"
                     add_finding(
                         "P1_ISOLATION_CLEARANCE",
-                        "error",
+                        sev_iso,
                         f"PRIMARY <-> {dom_k} (L{info_p[2]}: {info_p[0]} / {info_p[1]})",
                         info_p[3],
                         info_p[4],

@@ -2,7 +2,7 @@
 window.AGENT_EDA_CATALOG = {
   "version": "4.0.0",
   "stackupCount": 22,
-  "basicPartCount": 78,
+  "basicPartCount": 85,
   "stackups": [
     {
       "stackup": "JLC04161H-7628",
@@ -3743,6 +3743,69 @@ window.AGENT_EDA_CATALOG = {
       "lcsc": "C59461",
       "footprint": "C0603",
       "notes": "22uF 6.3V X5R 0603 Buck output bulk capacitor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.240r_0402",
+      "category": "resistor",
+      "value": "240Ω",
+      "mpn": "0402WGF2400TCE",
+      "lcsc": "C25094",
+      "footprint": "R0402",
+      "notes": "240Ω 1% 0402 LPDDR4/DDR4 ZQ calibration precision resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.2k49_0402",
+      "category": "resistor",
+      "value": "2.49kΩ",
+      "mpn": "0402WGF2491TCE",
+      "lcsc": "C25884",
+      "footprint": "R0402",
+      "notes": "2.49kΩ 1% 0402 RTL8211FI/RTL8125BG RSET precision reference resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.0r_0402_basic",
+      "category": "resistor",
+      "value": "0Ω",
+      "mpn": "RC0402FR-070RL",
+      "lcsc": "C24289",
+      "footprint": "R0402",
+      "notes": "0Ω 1% 0402 YAGEO RF/config jumper resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "tvs.srv05_4",
+      "category": "protection",
+      "value": "SRV05-4",
+      "mpn": "SRV05-4",
+      "lcsc": "C384887",
+      "footprint": "SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BR",
+      "notes": "4-channel 5V low-capacitance rail-to-rail SOT-23-6 ESD diode array (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "xtal.24m_3225_12pf",
+      "category": "crystal",
+      "value": "24MHz",
+      "mpn": "X322524MSB4SI",
+      "lcsc": "C15643",
+      "footprint": "CRYSTAL-SMD_4P-L3.2-W2.5-BL",
+      "notes": "24MHz ±10ppm CL=12pF SMD3225-4P crystal for RK3588 / SoC / USB-hub reference clock (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "xtal.32k768_fc135",
+      "category": "crystal",
+      "value": "32.768kHz",
+      "mpn": "Q13FC13500004",
+      "lcsc": "C32346",
+      "footprint": "FC-135R_L3.2-W1.5",
+      "notes": "32.768kHz 12.5pF SMD 3.2x1.5mm RTC tuning-fork crystal (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "led.red_0603",
+      "category": "led",
+      "value": "Red",
+      "mpn": "KT-0603R",
+      "lcsc": "C2286",
+      "footprint": "LED0603",
+      "notes": "Red 0603 status / power indicator LED 贴片发光二极管 红灯 (JLCPCB Basic, live-verified)"
     }
   ]
 };
