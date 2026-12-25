@@ -11,8 +11,104 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, is_valid_board_outline, point_in_polygon
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    circle_vertices,
+    distance_point_to_polygon_edges,
+    expand_filleted_polygon,
+    is_valid_board_outline,
+    point_in_polygon,
+    stadium_slot_vertices,
+)
 from .si_pi_engine import JLCPCB_STACKUPS
+
+MM_TO_MIL = 1.0 / 0.0254
+
+# Commercial form-factor outline presets in millimeters: list of `(x_mm, y_mm, fillet_r_mm)` control vertices
+OUTLINE_PRESETS: dict[str, dict[str, Any]] = {
+    "taishanpi_4m": {
+        "description": "116x82 mm commercial SBC outline with R3 mm rounded corners",
+        "vertices_mm": ((0.0, 0.0, 3.0), (116.0, 0.0, 3.0), (116.0, 82.0, 3.0), (0.0, 82.0, 3.0)),
+    },
+    "rpi_standard": {
+        "description": "85x56 mm Raspberry Pi standard HAT/SBC form factor with R3 mm corners",
+        "vertices_mm": ((0.0, 0.0, 3.0), (85.0, 0.0, 3.0), (85.0, 56.0, 3.0), (0.0, 56.0, 3.0)),
+    },
+    "cm4_carrier": {
+        "description": "100x80 mm CM4 carrier board form factor with R3 mm corners",
+        "vertices_mm": ((0.0, 0.0, 3.0), (100.0, 0.0, 3.0), (100.0, 80.0, 3.0), (0.0, 80.0, 3.0)),
+    },
+    "credit_card": {
+        "description": "85.6x54 mm ISO/IEC 7810 ID-1 credit-card form factor with R3.18 mm corners",
+        "vertices_mm": ((0.0, 0.0, 3.18), (85.6, 0.0, 3.18), (85.6, 54.0, 3.18), (0.0, 54.0, 3.18)),
+    },
+    "m2_2280": {
+        "description": "22x80 mm M.2 2280 module outline with top standoff notch",
+        "vertices_mm": (
+            (0.0, 0.0, 0.5),
+            (22.0, 0.0, 0.5),
+            (22.0, 80.0, 0.5),
+            (13.75, 80.0, 0.3),
+            (13.75, 76.75, 1.5),
+            (8.25, 76.75, 1.5),
+            (8.25, 80.0, 0.3),
+            (0.0, 80.0, 0.5),
+        ),
+    },
+    "round_45mm": {
+        "description": "45 mm diameter circular wearable/sensor PCB outline",
+        "vertices_mm": ((0.0, 0.0, 22.5), (45.0, 0.0, 22.5), (45.0, 45.0, 22.5), (0.0, 45.0, 22.5)),
+    },
+    "l_notch_demo": {
+        "description": "100x80 mm L-shaped notched commercial enclosure outline (35x30 mm top-right cutout)",
+        "vertices_mm": (
+            (0.0, 0.0, 2.0),
+            (100.0, 0.0, 2.0),
+            (100.0, 50.0, 2.0),
+            (65.0, 50.0, 2.0),
+            (65.0, 80.0, 2.0),
+            (0.0, 80.0, 2.0),
+        ),
+    },
+}
+
+
+def get_outline_preset_vertices_mil(name: str) -> tuple[tuple[float, float, float], ...]:
+    """Return `(x_mil, y_mil, fillet_r_mil)` control vertices for a named form-factor preset."""
+    key = str(name).strip().lower().replace("-", "_")
+    if key not in OUTLINE_PRESETS:
+        raise ValueError(f"Unknown outline_preset {name!r}; expected one of {sorted(OUTLINE_PRESETS)}")
+    return tuple(
+        (round(x * MM_TO_MIL, 3), round(y * MM_TO_MIL, 3), round(r * MM_TO_MIL, 3))
+        for x, y, r in OUTLINE_PRESETS[key]["vertices_mm"]
+    )
+
+
+def _parse_vertex_list_mil(
+    raw_verts: Any,
+    label: str,
+    *,
+    scale: float = 1.0,
+    default_radius_mil: float = 0.0,
+) -> tuple[tuple[float, float, float], ...]:
+    """Parse `[x, y]` or `[x, y, fillet_r]` vertices into finite mil tuples `(x, y, fillet_r)`."""
+    if not isinstance(raw_verts, list) or len(raw_verts) < 3:
+        raise ValueError(f"{label} must be a list of >= 3 [x, y] or [x, y, fillet_r] vertices")
+    out: list[tuple[float, float, float]] = []
+    for idx_pt, pt in enumerate(raw_verts):
+        if not isinstance(pt, (list, tuple)) or len(pt) not in {2, 3}:
+            raise ValueError(f"{label} vertex {idx_pt} must be [x, y] or [x, y, fillet_r]")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pt):
+            raise ValueError(f"{label} vertex {idx_pt} coordinates must be numbers")
+        vx = round(float(pt[0]) * scale, 3)
+        vy = round(float(pt[1]) * scale, 3)
+        vr = round(float(pt[2]) * scale, 3) if len(pt) == 3 else round(float(default_radius_mil), 3)
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vr)) or vr < 0.0:
+            raise ValueError(f"{label} vertex {idx_pt} contains invalid coordinates or negative fillet radius")
+        out.append((vx, vy, vr))
+    return tuple(out)
 
 _FIDUCIAL_REF_RE = re.compile(r"^(?:MARK|FID)(?:[\d_-].*)?$", re.IGNORECASE)
 _FIDUCIAL_META_RE = re.compile(r"(?:fiducial|mark[-_ ]?point|optical[-_ ]?mark)", re.IGNORECASE)
@@ -172,6 +268,14 @@ class KeepoutPlan:
 
 
 @dataclass(frozen=True)
+class CutoutPlan:
+    name: str
+    polygon_mil: tuple[tuple[float, float], ...]
+    vertices_mil: tuple[tuple[float, float, float], ...] = ()
+    shape: str = "polygon"
+
+
+@dataclass(frozen=True)
 class StitchingPlan:
     enabled: bool = True
     gnd_net: str = "GND"
@@ -218,6 +322,11 @@ class BoardPlan:
     allow_custom_crystal_geometry: bool = False
     bga_vippo: bool | None = None
     master_tier: str | None = None
+    outline_preset: str | None = None
+    outline_vertices_mil: tuple[tuple[float, float, float], ...] = ()
+    cutouts: tuple[CutoutPlan, ...] = ()
+    density_mode: str = "standard"
+    edge_overhang_allow: bool = True
 
     def validate_board(
         self,
@@ -271,11 +380,18 @@ class BoardPlan:
                     f"nets: {rule.name!r} needs at least two pads compatible with layers {list(rule.layers)}"
                 )
         for anchor in self.anchors:
+            comp_a = pcb.components.get(anchor.ref)
             in_board = (
                 point_in_polygon(anchor.x, anchor.y, pcb.board_outline, eps=-0.5)
                 if len(pcb.board_outline) >= 3
                 else (x1 < anchor.x < x2 and y1 < anchor.y < y2)
             )
+            if not in_board and self.edge_overhang_allow and comp_a is not None:
+                from .pcb_macros import is_edge_overhang_allowed_component
+
+                if is_edge_overhang_allowed_component(anchor.ref, comp_a):
+                    poly_chk = pcb.board_outline if len(pcb.board_outline) >= 3 else [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+                    in_board = distance_point_to_polygon_edges(anchor.x, anchor.y, poly_chk) <= 100.0
             if anchor.ref not in pcb.components or not in_board:
                 raise ValueError(
                     f"anchors: {anchor.ref!r} must be a PCB component with coordinates inside the board"
@@ -382,6 +498,9 @@ def load_board_plan(path: Path) -> BoardPlan:
             "passive_banks", "arrays", "silk_policy",
             "corner_radius_mil", "corner_radius_mm",
             "board_outline_mil", "board_outline_mm",
+            "outline_polygon_mil", "outline_polygon_mm", "outline_preset",
+            "cutouts_mil", "cutouts_mm", "cutouts",
+            "density_mode", "edge_overhang_allow",
             "pours", "outer_layer_gnd_pour", "pour_l3_gnd",
             "keepouts", "stitching",
             "auto_split_power", "include_agnd_island",
@@ -404,25 +523,139 @@ def load_board_plan(path: Path) -> BoardPlan:
     if "corner_radius_mil" in data and data["corner_radius_mil"] is not None:
         corner_radius_mil = _number(data["corner_radius_mil"], "corner_radius_mil", positive=False)
     elif "corner_radius_mm" in data and data["corner_radius_mm"] is not None:
-        corner_radius_mil = round(_number(data["corner_radius_mm"], "corner_radius_mm", positive=False) / 0.0254, 3)
+        corner_radius_mil = round(_number(data["corner_radius_mm"], "corner_radius_mm", positive=False) * MM_TO_MIL, 3)
 
+    outline_preset: str | None = None
+    if data.get("outline_preset") is not None:
+        outline_preset = _text(data["outline_preset"], "outline_preset").lower().replace("-", "_")
+        if outline_preset not in OUTLINE_PRESETS:
+            raise ValueError(f"Unknown outline_preset {data['outline_preset']!r}; expected one of {sorted(OUTLINE_PRESETS)}")
+
+    outline_vertices_mil: tuple[tuple[float, float, float], ...] = ()
     board_outline_mil: list[tuple[float, float]] = []
-    raw_outline = data.get("board_outline_mil")
+    raw_outline = None
     outline_scale = 1.0
-    if raw_outline is None and data.get("board_outline_mm") is not None:
-        raw_outline = data.get("board_outline_mm")
-        outline_scale = 1.0 / 0.0254
+    outline_key_name = "board_outline"
+    for k_out, sc_out in (
+        ("outline_polygon_mil", 1.0),
+        ("outline_polygon_mm", MM_TO_MIL),
+        ("board_outline_mil", 1.0),
+        ("board_outline_mm", MM_TO_MIL),
+    ):
+        if data.get(k_out) is not None:
+            raw_outline = data[k_out]
+            outline_scale = sc_out
+            outline_key_name = k_out
+            break
     if raw_outline is not None:
-        if not isinstance(raw_outline, list) or len(raw_outline) < 3:
-            raise ValueError("board_outline_mil / board_outline_mm must be a list of >= 3 [x, y] vertices")
-        for idx_pt, pt in enumerate(raw_outline):
-            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
-                raise ValueError(f"board_outline vertex {idx_pt} must be [x, y]")
-            vx = round(float(pt[0]) * outline_scale, 3)
-            vy = round(float(pt[1]) * outline_scale, 3)
-            if not (math.isfinite(vx) and math.isfinite(vy)):
-                raise ValueError(f"board_outline vertex {idx_pt} contains non-finite coordinates")
-            board_outline_mil.append((vx, vy))
+        outline_vertices_mil = _parse_vertex_list_mil(
+            raw_outline,
+            outline_key_name,
+            scale=outline_scale,
+            default_radius_mil=corner_radius_mil,
+        )
+    elif outline_preset is not None:
+        outline_vertices_mil = get_outline_preset_vertices_mil(outline_preset)
+
+    if outline_vertices_mil:
+        has_fillet = any(v[2] > 1e-3 for v in outline_vertices_mil)
+        if has_fillet:
+            board_outline_mil = expand_filleted_polygon(outline_vertices_mil)
+        else:
+            board_outline_mil = [(v[0], v[1]) for v in outline_vertices_mil]
+
+    def _parse_cutout_item(item_c: Any, label_c: str, default_scale: float) -> CutoutPlan:
+        if isinstance(item_c, list):
+            if len(item_c) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item_c):
+                x1c, y1c, x2c, y2c = (round(float(v) * default_scale, 3) for v in item_c)
+                verts_c = ((x1c, y1c, 0.0), (x2c, y1c, 0.0), (x2c, y2c, 0.0), (x1c, y2c, 0.0))
+                return CutoutPlan(label_c, tuple((v[0], v[1]) for v in verts_c), verts_c, shape="rect")
+            verts_c = _parse_vertex_list_mil(item_c, label_c, scale=default_scale)
+            poly_c = tuple(expand_filleted_polygon(verts_c)) if any(v[2] > 1e-3 for v in verts_c) else tuple((v[0], v[1]) for v in verts_c)
+            return CutoutPlan(label_c, poly_c, verts_c, shape="polygon")
+        if not isinstance(item_c, dict):
+            raise ValueError(f"{label_c} must be an object or coordinate list")
+        cname = str(item_c.get("name") or label_c)
+        c_type = str(item_c.get("type") or item_c.get("shape") or "").strip().lower()
+        # Circle cutout
+        raw_circ = item_c.get("circle_mil") or item_c.get("circle_mm") or item_c.get("circle")
+        if raw_circ is not None or c_type == "circle" or ("cx" in item_c and "cy" in item_c and ("r" in item_c or "radius" in item_c or "d" in item_c or "diameter" in item_c)):
+            sc_c = MM_TO_MIL if ("circle_mm" in item_c or (default_scale != 1.0 and "circle_mil" not in item_c)) else 1.0
+            src_c = raw_circ if raw_circ is not None else item_c
+            if isinstance(src_c, (list, tuple)) and len(src_c) == 3:
+                cx_c, cy_c, r_c = (float(src_c[0]) * sc_c, float(src_c[1]) * sc_c, float(src_c[2]) * sc_c)
+            elif isinstance(src_c, dict):
+                cx_c = _number(src_c["cx"], f"{label_c}.cx", positive=False) * sc_c
+                cy_c = _number(src_c["cy"], f"{label_c}.cy", positive=False) * sc_c
+                if "r" in src_c or "radius" in src_c:
+                    r_c = _number(src_c.get("r", src_c.get("radius")), f"{label_c}.r") * sc_c
+                elif "d" in src_c or "diameter" in src_c:
+                    r_c = _number(src_c.get("d", src_c.get("diameter")), f"{label_c}.d") * 0.5 * sc_c
+                else:
+                    raise ValueError(f"{label_c}: circle cutout requires r/radius or d/diameter")
+            else:
+                raise ValueError(f"{label_c}: invalid circle cutout spec")
+            verts_c = tuple(circle_vertices(cx_c, cy_c, r_c))
+            return CutoutPlan(cname, tuple(expand_filleted_polygon(verts_c)), verts_c, shape="circle")
+        # Stadium slot cutout
+        raw_slot = item_c.get("slot_mil") or item_c.get("slot_mm") or item_c.get("slot")
+        if raw_slot is not None or c_type == "slot" or ({"x1", "y1", "x2", "y2", "width"} <= item_c.keys()):
+            sc_s = MM_TO_MIL if ("slot_mm" in item_c or (default_scale != 1.0 and "slot_mil" not in item_c)) else 1.0
+            src_s = raw_slot if raw_slot is not None else item_c
+            if isinstance(src_s, (list, tuple)) and len(src_s) == 5:
+                sx1, sy1, sx2, sy2, sw = (float(v) * sc_s for v in src_s)
+            elif isinstance(src_s, dict):
+                sx1 = _number(src_s["x1"], f"{label_c}.x1", positive=False) * sc_s
+                sy1 = _number(src_s["y1"], f"{label_c}.y1", positive=False) * sc_s
+                sx2 = _number(src_s["x2"], f"{label_c}.x2", positive=False) * sc_s
+                sy2 = _number(src_s["y2"], f"{label_c}.y2", positive=False) * sc_s
+                sw = _number(src_s.get("width", src_s.get("w")), f"{label_c}.width") * sc_s
+            else:
+                raise ValueError(f"{label_c}: slot cutout requires [x1, y1, x2, y2, width] or dict")
+            verts_c = tuple(stadium_slot_vertices(sx1, sy1, sx2, sy2, sw))
+            return CutoutPlan(cname, tuple(expand_filleted_polygon(verts_c)), verts_c, shape="slot")
+        # Rectangle cutout
+        raw_rect = item_c.get("rect_mil") or item_c.get("rect_mm") or item_c.get("rect")
+        if raw_rect is not None or c_type == "rect" or ({"x1", "y1", "x2", "y2"} <= item_c.keys()) or ({"x", "y", "w", "h"} <= item_c.keys()):
+            sc_r = MM_TO_MIL if ("rect_mm" in item_c or (default_scale != 1.0 and "rect_mil" not in item_c)) else 1.0
+            if raw_rect is not None:
+                if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+                    raise ValueError(f"{label_c}.rect must be [x1, y1, x2, y2]")
+                x1r, y1r, x2r, y2r = (round(float(v) * sc_r, 3) for v in raw_rect)
+            elif {"x1", "y1", "x2", "y2"} <= item_c.keys():
+                x1r = round(_number(item_c["x1"], f"{label_c}.x1", positive=False) * sc_r, 3)
+                y1r = round(_number(item_c["y1"], f"{label_c}.y1", positive=False) * sc_r, 3)
+                x2r = round(_number(item_c["x2"], f"{label_c}.x2", positive=False) * sc_r, 3)
+                y2r = round(_number(item_c["y2"], f"{label_c}.y2", positive=False) * sc_r, 3)
+            else:
+                x1r = round(_number(item_c["x"], f"{label_c}.x", positive=False) * sc_r, 3)
+                y1r = round(_number(item_c["y"], f"{label_c}.y", positive=False) * sc_r, 3)
+                x2r = round(x1r + _number(item_c["w"], f"{label_c}.w") * sc_r, 3)
+                y2r = round(y1r + _number(item_c["h"], f"{label_c}.h") * sc_r, 3)
+            cr_c = round(float(item_c.get("corner_radius", item_c.get("r", 0.0))) * sc_r, 3)
+            verts_c = ((x1r, y1r, cr_c), (x2r, y1r, cr_c), (x2r, y2r, cr_c), (x1r, y2r, cr_c))
+            poly_c = tuple(expand_filleted_polygon(verts_c)) if cr_c > 1e-3 else tuple((v[0], v[1]) for v in verts_c)
+            return CutoutPlan(cname, poly_c, verts_c, shape="rect")
+        # Polygon cutout
+        for pk, psc in (
+            ("polygon_mil", 1.0),
+            ("polygon_mm", MM_TO_MIL),
+            ("polygon", default_scale),
+            ("points_mil", 1.0),
+            ("points_mm", MM_TO_MIL),
+            ("points", default_scale),
+        ):
+            if item_c.get(pk) is not None:
+                cr_p = round(float(item_c.get("corner_radius", 0.0)) * psc, 3)
+                verts_c = _parse_vertex_list_mil(item_c[pk], f"{label_c}.{pk}", scale=psc, default_radius_mil=cr_p)
+                poly_c = tuple(expand_filleted_polygon(verts_c)) if any(v[2] > 1e-3 for v in verts_c) else tuple((v[0], v[1]) for v in verts_c)
+                return CutoutPlan(cname, poly_c, verts_c, shape="polygon")
+        raise ValueError(f"{label_c}: cutout requires rect/slot/circle/polygon geometry")
+
+    cutouts_plan: list[CutoutPlan] = []
+    for ckey, cscale in (("cutouts_mm", MM_TO_MIL), ("cutouts_mil", 1.0), ("cutouts", 1.0)):
+        for raw_c in _items(data.get(ckey, []), ckey):
+            cutouts_plan.append(_parse_cutout_item(raw_c, f"PLAN_CUTOUT_{len(cutouts_plan)}", cscale))
 
     fab_limits = (
         "min_track_mil",
@@ -709,9 +942,18 @@ def load_board_plan(path: Path) -> BoardPlan:
         outer_layer_gnd_pour_explicit = False
     else:
         outer_layer_gnd_pour = str(raw_outer_pour).strip().lower()
-        if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none"}:
-            raise ValueError("outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', 'none', or 'auto'")
+        if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none", "pruned"}:
+            raise ValueError(
+                "outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', 'none', 'pruned', or 'auto'"
+            )
         outer_layer_gnd_pour_explicit = True
+    density_mode = str(data.get("density_mode") or "standard").strip().lower()
+    if density_mode not in {"standard", "compact", "commercial"}:
+        raise ValueError("density_mode must be 'standard', 'compact', or 'commercial'")
+    raw_edge_ov = data.get("edge_overhang_allow", True)
+    if type(raw_edge_ov) is not bool:
+        raise ValueError("edge_overhang_allow must be a boolean")
+    edge_overhang_allow = raw_edge_ov
     pour_l3_gnd = bool(data.get("pour_l3_gnd", True))
     auto_split_power = bool(data.get("auto_split_power", False))
     include_agnd_island = bool(data.get("include_agnd_island", False))
@@ -964,6 +1206,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         allow_custom_crystal_geometry=allow_custom_crystal_geometry,
         bga_vippo=bga_vippo,
         master_tier=master_tier,
+        outline_preset=outline_preset,
+        outline_vertices_mil=outline_vertices_mil,
+        cutouts=tuple(cutouts_plan),
+        density_mode=density_mode,
+        edge_overhang_allow=edge_overhang_allow,
     )
 
 

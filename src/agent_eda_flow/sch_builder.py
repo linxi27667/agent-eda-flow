@@ -58,6 +58,7 @@ from .sch_topology_layout import (
     pack_printed_sheets,
     plan_landscape_bento_placements,
     route_datasheet_schematic_wires,
+    truncate_mux_pin_name,
 )
 
 SPEC_FILENAME = "agent_sch_spec.json"
@@ -94,7 +95,19 @@ _POWER_VOLT_RE = re.compile(
 _NON_POWER_SIGNAL_SUFFIX_RE = re.compile(
     r"(?:_EN|_FB|_SW|_LX|_PG|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|"
     r"_DRV|_GATE|_PWM|_STAT|_FAULT|_GOOD|_OK|_MODE|_SYNC|_RST|_CLK|_DATA|_SDA|_SCL|"
-    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE)$",
+    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE|"
+    r"_P|_N|_POS|_NEG|_PLUS|_MINUS|_[CFDRLUQ]\d+)$",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_POWER_OR_BUS_NET_RE = re.compile(
+    r"^(?:"
+    r"(?:VCC|VDD|VBUS|VPP|VTT|VIN|VBAT|VOUT|AVDD|DVDD|PVDD|VDDA|VREF|VSYS|VMOT|VPWR|PWR)(?:_|$|[0-9])|"
+    r"(?:SW|LX|BOOT|BST)(?:_|$|[0-9])|"
+    r"(?:USB|ETH|RGMII|RMII|MDIO|MDC|HDMI|PCIE|DDR|LPDDR|MIPI|CSI|DSI|RF|ANT|CAN|CANFD|RS485|RS232|"
+    r"I2C|SPI|QSPI|FSPI|SDMMC|SDIO|UART|I2S|PCM|CLK|XTAL|OSC|SWD|JTAG|FMC|FSMC)(?:_|$|[0-9])"
+    r")|"
+    r"(?:_SW|_LX|_BOOT|_BST|_DP|_DM|_TXP|_TXN|_RXP|_RXN|_CLKP|_CLKN|_DIFF_P|_DIFF_N|_SDA|_SCL|_SCK|_MOSI|_MISO|_CLK)$",
     re.IGNORECASE,
 )
 
@@ -105,9 +118,135 @@ def _is_power_up_net(net: str) -> bool:
         return False
     return bool(
         u in POWER_RAILS_UP
-        or u.startswith(("VCC", "VDD", "24V_EXT", "VCC5V_ISO", "VDD3V3_ISO", "AVDD", "DVDD", "PVDD", "VDDA"))
+        or u in {"VBUS", "VBAT", "VIN"}
+        or u.startswith((
+            "VCC",
+            "VDD",
+            "VIN_",
+            "VBUS_",
+            "VBAT_",
+            "24V_EXT",
+            "VCC5V_ISO",
+            "VDD3V3_ISO",
+            "AVDD",
+            "DVDD",
+            "PVDD",
+            "VDDA",
+        ))
         or _POWER_VOLT_RE.match(u)
     )
+
+
+def _infer_layers_from_stackup(stackup: str | None) -> int | None:
+    s = str(stackup or "").strip().upper()
+    if not s:
+        return None
+    m_jlc = re.search(r"JLC(\d{2})\d{3}", s)
+    if m_jlc:
+        val = int(m_jlc.group(1))
+        if val in {2, 4, 6, 8, 10, 12}:
+            return val
+    m_l = re.search(r"(?:^|[-_])(\d{1,2})L(?:[-_]|$)", s)
+    if m_l:
+        val = int(m_l.group(1))
+        if val in {2, 4, 6, 8, 10, 12}:
+            return val
+    return None
+
+
+def _default_stackup_for_layers(layers: int) -> str:
+    if layers >= 8:
+        return "JLC08161H-3313"
+    if layers >= 6:
+        return "JLC06161H-3313"
+    if layers <= 2:
+        return "JLC-2L-1.6MM"
+    return "JLC04161H-7628"
+
+
+def _resolve_board_layers_and_stackup(spec: dict[str, Any]) -> tuple[int, str]:
+    """Resolve `(layers, stackup)` accepting BOTH nested `board.layers`/`board.stackup` AND top-level `pcb_layers`/`stackup`."""
+    board_cfg = spec.get("board") if isinstance(spec.get("board"), dict) else {}
+    raw_stackup = board_cfg.get("stackup") or spec.get("stackup")
+    raw_layers = board_cfg.get("layers")
+    if raw_layers is None:
+        raw_layers = spec.get("pcb_layers")
+    if raw_layers is None:
+        raw_layers = spec.get("layers")
+    layers: int | None = None
+    if raw_layers is not None:
+        try:
+            layers = int(raw_layers)
+        except (TypeError, ValueError):
+            layers = None
+    if layers is None:
+        layers = _infer_layers_from_stackup(raw_stackup)
+    if layers is None or layers < 2:
+        layers = 4
+    stackup = str(raw_stackup).strip() if raw_stackup else _default_stackup_for_layers(layers)
+    return layers, stackup
+
+
+def _extract_declared_net_names(raw: Any) -> set[str]:
+    out: set[str] = set()
+    if raw is None:
+        return out
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            out.add(s)
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and k.strip() and k.lower() not in {"p", "n", "pos", "neg", "plus", "minus", "name", "net", "width", "width_mil", "impedance", "target_ohm"}:
+                out.add(k.strip())
+            if isinstance(v, (str, list, tuple, dict)):
+                if isinstance(k, str) and k.lower() in {"p", "n", "pos", "neg", "plus", "minus", "name", "net", "nets", "pair", "members"}:
+                    out.update(_extract_declared_net_names(v))
+                elif isinstance(v, (list, tuple, dict)):
+                    out.update(_extract_declared_net_names(v))
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            out.update(_extract_declared_net_names(item))
+    return out
+
+
+def _collect_preserved_intra_block_nets(
+    spec: dict[str, Any],
+    wires: list[dict[str, Any]],
+    flags: list[dict[str, Any]],
+    ports: list[dict[str, Any]],
+) -> dict[int, set[str]]:
+    """Collect intra-block named nets per sheet that must emit native `ATTR key="NET"` instead of collapsing to `$...`."""
+    declared_explicit: set[str] = set()
+    containers = [
+        spec,
+        spec.get("board") if isinstance(spec.get("board"), dict) else {},
+        spec.get("routing") if isinstance(spec.get("routing"), dict) else {},
+        spec.get("constraints") if isinstance(spec.get("constraints"), dict) else {},
+    ]
+    for box in containers:
+        for key in ("power_nets", "diff_pairs", "rf_nets", "custom_widths", "preserved_nets"):
+            if key in box:
+                declared_explicit.update(_extract_declared_net_names(box.get(key)))
+    declared_upper = {n.upper() for n in declared_explicit if n}
+
+    flagged_or_ported: set[tuple[int, str]] = set()
+    for term in [*flags, *ports]:
+        t_net = str(term.get("net") or "").strip()
+        if t_net:
+            flagged_or_ported.add((int(term.get("sheet", 1)), t_net))
+
+    labeled_by_sheet: dict[int, set[str]] = {}
+    for w in wires:
+        s_no = int(w.get("sheet", 1))
+        net = str(w.get("net") or "").strip()
+        if not net or net.upper() == "NC" or net.startswith(("_", "$")):
+            continue
+        if (s_no, net) in flagged_or_ported:
+            continue
+        if net in declared_explicit or net.upper() in declared_upper or _EXPLICIT_POWER_OR_BUS_NET_RE.search(net):
+            labeled_by_sheet.setdefault(s_no, set()).add(net)
+    return labeled_by_sheet
 
 
 def _is_gnd_down_net(net: str) -> bool:
@@ -787,7 +926,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
             "pin_defs": ep.get("pin_defs"),
             "pinout_source": ep.get("pinout_source"),
         }
-        for opt_pk in ("sub_parts", "native_sub_parts", "deviceUuid", "supplier"):
+        for opt_pk in ("sub_parts", "native_sub_parts", "deviceUuid", "supplier", "preserve_pin_order"):
             if ep.get(opt_pk) is not None:
                 part_norm[opt_pk] = ep[opt_pk]
         norm_parts.append(part_norm)
@@ -893,6 +1032,7 @@ def resolve_multi_unit_splits(
     hydrated_cache_path: Path | None = None,
     syslib_cache_path: Path | None = None,
     raw_parts_by_id: dict[str, dict[str, Any]] | None = None,
+    preserve_pin_order: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
     """Unified Live + Offline multi-unit splitter for large ICs/BGAs (`>=48` offline, `>=64` live).
 
@@ -918,6 +1058,7 @@ def resolve_multi_unit_splits(
                 min_pins_to_split=48,
                 unit_groups=unit_groups or None,
                 split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
+                preserve_pin_order=preserve_pin_order,
             )
         return design_parts, copy.deepcopy(working_blocks), {}
 
@@ -1055,12 +1196,23 @@ def resolve_multi_unit_splits(
                 "an explicit footprint dict, or schematic_only=True."
             )
 
+        keep_caller_order = bool(
+            preserve_pin_order
+            or raw_pt.get("preserve_pin_order")
+            or any(isinstance(r, dict) and r.get("preserve_pin_order") for r in (unit_groups.get(base_id) or []))
+        )
+        pin_items_iter = (
+            list(pin_defs_map.items())
+            if keep_caller_order
+            else sorted(
+                pin_defs_map.items(),
+                key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 99999, kv[0]),
+            )
+        )
         pin_specs = []
-        for pnum, pname in sorted(
-            pin_defs_map.items(),
-            key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 99999, kv[0]),
-        ):
-            clean_pn = re.sub(r"[:;\s]+", "_", str(pname or pnum)).strip("_") or pnum
+        for pnum, pname in pin_items_iter:
+            short_pn = truncate_mux_pin_name(str(pname or pnum))
+            clean_pn = re.sub(r"[:;\s]+", "_", short_pn).strip("_") or pnum
             pin_specs.append(f"{pnum}:{clean_pn}")
         full_pins = {pnum: raw_pins.get(pnum, "NC") for pnum in pin_defs_map}
         out_entry: dict[str, Any] = {
@@ -1175,6 +1327,7 @@ def resolve_multi_unit_splits(
             min_pins_to_split=64,
             unit_groups=remaining_unit_groups or None,
             split_extra_units_to_blocks=bool(carbon_mode and not remaining_unit_groups),
+            preserve_pin_order=preserve_pin_order,
         )
         multi_unit_map.update(extra_map)
 
@@ -1415,7 +1568,8 @@ def _build_design_part_entry(
         pin_specs: list[str] = []
         for vp in v_pins_list:
             pnum = str(vp["num"])
-            pname = re.sub(r"[:;\s]+", "_", str(vp["name"] or pnum)).strip("_") or pnum
+            short_nm = truncate_mux_pin_name(str(vp["name"] or pnum))
+            pname = re.sub(r"[:;\s]+", "_", short_nm).strip("_") or pnum
             full_real_pins[pnum] = raw_pins.get(pnum, "NC")
             side_hint = "L" if str(vp.get("side") or "").lower().startswith("l") else ("R" if str(vp.get("side") or "").lower().startswith("r") else "")
             if side_hint:
@@ -1474,9 +1628,15 @@ def _build_design_part_entry(
 
     full_custom_pins: dict[str, str] = {}
     custom_pin_specs: list[str] = []
-    for pnum_k, pname_v in sorted(pin_defs.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 9999, str(kv[0]))):
+    custom_items = (
+        list(pin_defs.items())
+        if pt.get("preserve_pin_order")
+        else sorted(pin_defs.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 9999, str(kv[0])))
+    )
+    for pnum_k, pname_v in custom_items:
         pnum_s = str(pnum_k)
-        clean_nm = re.sub(r"[:;\s]+", "_", str(pname_v or pnum_s)).strip("_") or pnum_s
+        short_nm = truncate_mux_pin_name(str(pname_v or pnum_s))
+        clean_nm = re.sub(r"[:;\s]+", "_", short_nm).strip("_") or pnum_s
         full_custom_pins[pnum_s] = raw_pins.get(pnum_s, "NC")
         custom_pin_specs.append(f"{pnum_s}:{clean_nm}")
 
@@ -1634,9 +1794,10 @@ def build_schematic_from_spec(
     hydrated_parts: list[str] = []
     auto_standardized_parts: list[str] = []
 
+    resolved_layers, resolved_stackup = _resolve_board_layers_and_stackup(spec)
     default_passive_pkg = str(
         spec.get("passive_package")
-        or ("0402" if int((spec.get("board") or {}).get("layers") or 4) >= 6 else "0603")
+        or ("0402" if resolved_layers >= 6 else "0603")
     ).strip().upper()
     for pt in norm_parts:
         if not pt.get("footprint") and pt.get("ref_prefix") in {"R", "C"} and len(pt.get("pins") or {}) == 2 and default_passive_pkg in {"0402", "0603", "0805"}:
@@ -1730,7 +1891,7 @@ def build_schematic_from_spec(
     default_h = max(1800, int(math.ceil(default_w * 0.70 / 100.0) * 100))
     board_w = int(board_cfg.get("width_mil") or default_w)
     board_h = int(board_cfg.get("height_mil") or default_h)
-    layers = int(board_cfg.get("layers") or 4)
+    layers = resolved_layers
 
     pcb_place: dict[str, list[float]] = {}
     kept_pcb_count = 0
@@ -1848,6 +2009,7 @@ def build_schematic_from_spec(
         hydrated_cache_path=hydrated_cache_path,
         syslib_cache_path=syslib_cache_path,
         raw_parts_by_id=raw_parts_by_id,
+        preserve_pin_order=bool(spec.get("preserve_pin_order", False)),
     )
 
     unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
@@ -1891,6 +2053,15 @@ def build_schematic_from_spec(
         built_sheet_names.extend(sheet_names[max(sheet_sources):])
     sch_entries = {part["id"]: part for part in design_parts_sch}
     arranged_refs: set[str] = set(pin_sides.keys())
+    if bool(spec.get("preserve_pin_order", False)):
+        arranged_refs.update(sch_entries.keys())
+    for u_base, u_rows in (unit_groups or {}).items():
+        if isinstance(u_rows, list) and any(isinstance(r, dict) and r.get("preserve_pin_order") for r in u_rows):
+            arranged_refs.add(str(u_base))
+            arranged_refs.update(multi_unit_map.get(str(u_base), []))
+    for pt_raw in norm_parts:
+        if pt_raw.get("preserve_pin_order"):
+            arranged_refs.add(str(pt_raw["id"]))
     for placement, topology in (buck_blocks or {}).values():
         b_entry = sch_entries[topology["ref"]]
         if isinstance(b_entry.get("symbol"), dict):
@@ -2211,7 +2382,16 @@ def build_schematic_from_spec(
         else:
             align_to_paper_margin(draft_design["sch"], sch_blocks, 195 if draft_design["frame"]["titleBlock"] else 35)
     if draft_design["frame"]["cleanSchematic"]:
-        draft_design["sch"]["wires"] = group_schematic_conductors(wires)
+        preserved_by_sheet = _collect_preserved_intra_block_nets(
+            spec,
+            draft_design["sch"]["wires"],
+            draft_design["sch"]["flags"],
+            draft_design["sch"]["ports"],
+        )
+        draft_design["sch"]["wires"] = group_schematic_conductors(
+            draft_design["sch"]["wires"],
+            labeled_nets_by_sheet=preserved_by_sheet,
+        )
 
     build_json_tmp = board_dir.parent / f"_{board_dir.name}_design_build.json"
     build_json_tmp.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2335,7 +2515,7 @@ def build_schematic_from_spec(
         "schema": "agent-eda-flow/sch-spec/v1",
         "board_name": board_name,
         "use_client_lib": bool(use_client_lib),
-        "board": {"width_mil": board_w, "height_mil": board_h, "layers": layers, "stackup": str(board_cfg.get("stackup") or "JLC04161H-7628")},
+        "board": {"width_mil": board_w, "height_mil": board_h, "layers": layers, "stackup": resolved_stackup},
         "sheets": sheet_names,
         "blocks": orig_norm_blocks,
         "parts": [
@@ -2379,6 +2559,13 @@ def build_schematic_from_spec(
         "schematic_pin_sides",
         "schematic_rotations",
         "schematic_positions",
+        "pcb_layers",
+        "stackup",
+        "preserve_pin_order",
+        "power_nets",
+        "diff_pairs",
+        "rf_nets",
+        "custom_widths",
     ):
         if key in spec:
             canonical_spec[key] = spec[key]

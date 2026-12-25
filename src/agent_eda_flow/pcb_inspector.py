@@ -177,14 +177,29 @@ def audit_split_plane_seam_crossings(
         return []
     power_lids = {int(pr.layer_id) for pr in split_pours}
     cu_layers = active_copper_layers(pcb)
-    is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
     if adjacent_signal_layers is None:
-        # On 6L (JLC06161H-3313), L3 (16) sits 4.3 mil from L4 (17); on 4L, L4 (2) sits next to L3 (16).
+        from .master_rules import get_master_profile
+
+        prof = get_master_profile(len(cu_layers))
+        gnd_ref_set = set(prof.gnd_reference_layers)
+        # Physical stack order: Top(1), Inner1..InnerN(15..46 sorted), Bottom(2)
+        inner_sorted = sorted(lid for lid in cu_layers if 15 <= lid <= 46)
+        stack_order = [1, *inner_sorted, 2]
         adj: set[int] = set()
-        if 17 in power_lids and is_6plus:
-            adj.add(16)
-        if 16 in power_lids and not is_6plus:
-            adj.add(2)
+        for idx_l, lid in enumerate(stack_order):
+            if lid not in power_lids:
+                continue
+            for nb_idx in (idx_l - 1, idx_l + 1):
+                if 0 <= nb_idx < len(stack_order):
+                    nb = stack_order[nb_idx]
+                    if nb not in power_lids and nb not in gnd_ref_set:
+                        adj.add(nb)
+        if not adj:
+            is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
+            if 17 in power_lids and is_6plus:
+                adj.add(16)
+            if 16 in power_lids and not is_6plus:
+                adj.add(2)
         adjacent_signal_layers = tuple(sorted(adj))
     if not adjacent_signal_layers:
         return []
@@ -387,6 +402,81 @@ def _de_pinch_island_rect(
     return _chamfered_rect(x1, y1, x2, y2, chamfer=chamfer), adjustments
 
 
+_PWR_LAYER_NAME_RE = re.compile(r"(?:^|[^A-Z])(?:PWR|POWER|VCC|VDD)(?:[^A-Z]|$)", re.IGNORECASE)
+_GND_LAYER_NAME_RE = re.compile(r"(?:^|[^A-Z])(?:GND|GROUND|VSS)(?:[^A-Z]|$)", re.IGNORECASE)
+
+
+def _resolve_power_layer_ids(pcb: ParsedPcb, cu_layers: list[int] | None = None) -> list[int]:
+    """Derive actual inner power plane layer IDs dynamically from `pcb.pours`, `pcb.layers`, or `MasterLayerProfile`."""
+    from .master_rules import get_master_profile
+
+    cu = list(cu_layers) if cu_layers is not None else active_copper_layers(pcb)
+    cu_set = set(cu)
+    inner_cu = sorted(lid for lid in cu if 15 <= lid <= 46)
+
+    # 1. Explicit non-GND power pours/fills already placed on inner layers take highest precedence
+    pwr_pour_stats: dict[int, list[float]] = {}
+    for pr in (*pcb.pours, *getattr(pcb, "fills", ())):
+        lid = int(pr.layer_id)
+        if not (15 <= lid <= 46):
+            continue
+        pnet = (pr.net or "").strip()
+        if not pnet or _GND_NET_RE.match(pnet):
+            continue
+        if not _is_power_plane_candidate(pnet):
+            continue
+        bx1, by1, bx2, by2 = pr.bbox
+        area = max(0.0, (bx2 - bx1) * (by2 - by1))
+        st = pwr_pour_stats.setdefault(lid, [0.0, 0.0])
+        st[0] += 1.0
+        st[1] += area
+    if pwr_pour_stats:
+        return [
+            lid
+            for lid, _ in sorted(
+                pwr_pour_stats.items(),
+                key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
+            )
+        ]
+
+    # 2. Declared inner layer names in `pcb.layers` (e.g. `Inner4_PWR`, `L5_POWER`, `PWR05`)
+    named_pwr: list[int] = []
+    for lid in inner_cu:
+        lname = str((pcb.layers.get(lid) or {}).get("layerName") or "").strip()
+        if lname and _PWR_LAYER_NAME_RE.search(lname) and not _GND_LAYER_NAME_RE.search(lname):
+            named_pwr.append(lid)
+    if named_pwr:
+        return named_pwr
+
+    # 3. Stackup-aware MasterLayerProfile default (4L->[16], 6L->[17], 8L->[18], 10L->[19], 12L->[18,19])
+    prof = get_master_profile(len(cu))
+    prof_pwr = [lid for lid in prof.power_plane_layers if lid in cu_set]
+    if prof_pwr:
+        return prof_pwr
+
+    if 17 in cu_set and len(cu) >= 6:
+        return [17]
+    if 16 in cu_set:
+        return [16]
+    return [2]
+
+
+def _resolve_agnd_layer_id(pcb: ParsedPcb, cu_layers: list[int] | None = None) -> int:
+    """Resolve the preferred inner GND reference layer ID for an optional isolated AGND island."""
+    from .master_rules import get_master_profile
+
+    cu = list(cu_layers) if cu_layers is not None else active_copper_layers(pcb)
+    cu_set = set(cu)
+    for pr in pcb.pours:
+        if 15 <= int(pr.layer_id) <= 46 and (pr.net or "").strip().upper() == "AGND":
+            return int(pr.layer_id)
+    prof = get_master_profile(len(cu))
+    inner_gnd = [lid for lid in prof.gnd_reference_layers if 15 <= lid <= 46 and lid in cu_set]
+    if inner_gnd:
+        return inner_gnd[-1]
+    return 18 if 18 in cu_set else (15 if 15 in cu_set else 2)
+
+
 def plan_split_power_planes(
     pcb: ParsedPcb,
     *,
@@ -409,9 +499,11 @@ def plan_split_power_planes(
     bounding box, and island boundaries auto-avoid `< 12 mil` foreign-via half-edge DRC pinch traps.
     """
     cu_layers = active_copper_layers(pcb)
-    is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
+    resolved_power_lids = _resolve_power_layer_ids(pcb, cu_layers)
     if power_layer_id is None:
-        power_layer_id = 17 if (is_6plus and 17 in cu_layers) else (16 if 16 in cu_layers else 2)
+        power_layer_id = resolved_power_lids[0]
+    elif power_layer_id not in resolved_power_lids:
+        resolved_power_lids = [power_layer_id, *resolved_power_lids]
 
     bx1, by1, bx2, by2 = pcb.board_bbox
     board_area = max(1.0, (bx2 - bx1) * (by2 - by1))
@@ -460,6 +552,7 @@ def plan_split_power_planes(
     if not candidates:
         return {
             "power_layer_id": power_layer_id,
+            "power_layer_ids": resolved_power_lids,
             "primary_net": None,
             "secondary_nets": [],
             "pours": [],
@@ -593,10 +686,10 @@ def plan_split_power_planes(
         }
     )
 
-    # Optional isolated AGND island on an inner ground plane (e.g. L5=18 on 6L or L2=15)
+    # Optional isolated AGND island on an inner ground plane (derived dynamically from stackup/pours)
     agnd_island_info = None
     if include_agnd_island and "AGND" in rail_pads and len(rail_pads["AGND"]) >= 8:
-        ag_lid = agnd_layer_id if agnd_layer_id is not None else (18 if 18 in cu_layers else 15)
+        ag_lid = agnd_layer_id if agnd_layer_id is not None else _resolve_agnd_layer_id(pcb, cu_layers)
         apts = rail_pads["AGND"]
         ax1 = max(clip_x1, min(p[0] for p in apts) - island_margin_mil)
         ay1 = max(clip_y1, min(p[1] for p in apts) - island_margin_mil)
@@ -632,6 +725,7 @@ def plan_split_power_planes(
     boundary_pinch_risks = audit_pour_boundary_via_clearance(pcb, pours, clearance_mil=12.0)
     return {
         "power_layer_id": power_layer_id,
+        "power_layer_ids": resolved_power_lids,
         "primary_net": primary["net"],
         "secondary_nets": [s["net"] for s in secondaries],
         "islands": island_reports,
@@ -1009,16 +1103,20 @@ def inspect_pcb_spatial(
                     "existing_pours": poured_by_net.get(net, []),
                 }
             )
+        power_lids = _resolve_power_layer_ids(pcb, cu_layers)
         out: dict[str, Any] = {
             "view": "power",
             "board_mm": [bw_mm, bh_mm],
             "copper_layers": cu_layers,
+            "power_layer_id": power_lids[0],
+            "power_layer_ids": power_lids,
             "rails": rails_out,
         }
         if include_split_preview:
             sp = plan_split_power_planes(pcb)
             out["suggested_split_power_plan"] = {
                 "power_layer_id": sp.get("power_layer_id"),
+                "power_layer_ids": sp.get("power_layer_ids", power_lids),
                 "primary_net": sp.get("primary_net"),
                 "secondary_nets": sp.get("secondary_nets", []),
                 "islands": sp.get("islands", []),
@@ -1188,6 +1286,7 @@ def inspect_pcb_spatial(
         },
         "power_plane_split_opportunity": {
             "power_layer_id": sp.get("power_layer_id"),
+            "power_layer_ids": sp.get("power_layer_ids", []),
             "primary_net": sp.get("primary_net"),
             "secondary_nets": sp.get("secondary_nets", []),
             "seam_crossing_count": sp.get("seam_crossing_count", 0),

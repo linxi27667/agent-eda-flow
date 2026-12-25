@@ -23,12 +23,15 @@ Non-BGA ordinary SMD pads (`0402`/`0603`/`QFP`/`QFN`) are never treated as VIPPO
 
 from __future__ import annotations
 
+import collections
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, active_copper_layers
+from .master_rules import recommend_bus_layer
 from .pcb_writer import TrackSpec, ViaSpec
 
 MIL_PER_MM = 1.0 / 0.0254
@@ -42,6 +45,69 @@ PWR_NET_RE = re.compile(
     r"^(?:VDD|VCC|VPP|VBAT|VBUS|VIN|DVDD|AVDD|VDDIO|VDDC|VREF|VCAP|VSYS|V3V3|V1V8|3V3|1V8|1V2|1V1|0V8|5V|\+?\d+[VP]\d*)",
     re.IGNORECASE,
 )
+
+_BGA_BUS_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("FMC_D", re.compile(r"^(FMC\d*_D(?:Q|ATA)?)\d+$", re.IGNORECASE)),
+    ("FMC_A", re.compile(r"^(FMC\d*_A(?:DDR)?)\d+$", re.IGNORECASE)),
+    ("FMC", re.compile(r"^(FMC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("SDRAM", re.compile(r"^(SDRAM\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("LPDDR", re.compile(r"^(LPDDR\d*X?(?:_CH\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("DDR", re.compile(r"^(DDR\d*(?:_CH\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("MIPI_CSI", re.compile(r"^(MIPI_CSI\d*|CSI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("MIPI_DSI", re.compile(r"^(MIPI_DSI\d*|DSI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("MIPI", re.compile(r"^(MIPI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("HDMI", re.compile(r"^(HDMI\d*|TMDS\d*|EDP\d*|DP\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("PCIE", re.compile(r"^(PCIE\d*(?:_X\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("RGMII", re.compile(r"^(RGMII\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("RMII", re.compile(r"^(RMII\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("ETH", re.compile(r"^(ETH\d*|GMAC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("SDIO", re.compile(r"^(SDMMC\d*|SDIO\d*|EMMC\d*|MMC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("RGB", re.compile(r"^(RGB\d*|LCD\d*|LTDC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+)
+
+
+def classify_bga_bus_group(net: str) -> str | None:
+    """Return canonical functional bus group key for BGA bus nets (`LPDDR4`, `MIPI`, `HDMI`, `PCIE`, `RGMII`, `SDIO`, `FMC`, `RGB`)."""
+    s = (net or "").strip()
+    if not s or NC_NET_RE.match(s) or GND_NET_RE.match(s) or PWR_NET_RE.match(s):
+        return None
+    for _label, rx in _BGA_BUS_GROUP_PATTERNS:
+        m = rx.match(s)
+        if m:
+            return m.group(1).upper()
+    return None
+
+
+def _stratify_inner_signal_layers(inner_sig_layers: Sequence[int]) -> tuple[list[int], list[int]]:
+    """Split inner signal layers into `(upper_inner, lower_inner)` for BGA ring-depth stratification.
+
+    Ring 1-3 -> upper inner layers (`L3/L4` = `[16, 17]`);
+    Deep Ring 4+ -> lower inner layers (`L6/L8/L9/L10` = `[19]` on 8L, `[20, 21]` on 10L, `[21, 23]` on 12L).
+    """
+    lids = list(inner_sig_layers)
+    if not lids:
+        return ([1], [1])
+    if len(lids) == 1:
+        return (lids, lids)
+    if len(lids) == 2:
+        return ([lids[0]], [lids[1]])
+    return (lids[:2], lids[2:])
+
+
+@dataclass(frozen=True)
+class BgaBusPortal:
+    """Ordered BGA perimeter bus-escape portal feeding `river_router.route_master_bus_rivers()`."""
+
+    bga_designator: str
+    bus_group: str
+    net: str
+    layer_id: int
+    portal_xy: tuple[float, float]
+    via_xy: tuple[float, float]
+    exit_edge: str  # "E" | "W" | "N" | "S"
+    lane_order: int
+    ring_depth: int
+    tracks: tuple[TrackSpec, ...]
 
 
 def _collect_crystal_nets(pcb: ParsedPcb) -> set[str]:
@@ -580,7 +646,43 @@ def synthesize_bga_fanout(
         bga_gnd_bridges = 0
         used_via_xy: list[tuple[float, float, float, float, str]] = []
         outer_stub_len = max(bga.pitch_mil * 0.75, 16.0)
-        sig_rr_idx = 0
+        upper_inner_sig, lower_inner_sig = _stratify_inner_signal_layers(inner_sig_layers)
+        upper_rr_idx = 0
+        lower_rr_idx = 0
+
+        # Pre-assign functional bus groups (`LPDDR4/DDR`, `MIPI`, `HDMI`, `PCIE`, `ETH/RGMII`, `SDIO/MMC`, `FMC`, `RGB`)
+        # onto a SINGLE dedicated inner signal layer per bus group, stratified by ring depth!
+        bus_balls_map: dict[str, list[BgaBall]] = collections.defaultdict(list)
+        for bb in bga.balls:
+            if bb.net_role != "sig" or bb.ring_depth == 0:
+                continue
+            if _is_crystal_net(bb.pad.net, crystal_nets_upper) or bb.pad.net in extra_excluded:
+                continue
+            bgrp = classify_bga_bus_group(bb.pad.net)
+            if bgrp is not None:
+                bus_balls_map[bgrp].append(bb)
+        bus_group_layer_map: dict[str, int] = {}
+        bus_layer_occ: dict[int, int] = collections.Counter()
+        for bgrp, blist in sorted(bus_balls_map.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(blist) < 2:
+                continue
+            med_ring = sorted(b.ring_depth for b in blist)[len(blist) // 2]
+            pref_pool = lower_inner_sig if med_ring >= 4 else upper_inner_sig
+            # If the preferred ring tier is already occupied while another inner tier is empty, balance cleanly
+            pool_to_use = pref_pool
+            if all(bus_layer_occ.get(l_c, 0) > 0 for l_c in pref_pool) and any(
+                bus_layer_occ.get(l_c, 0) == 0 for l_c in inner_sig_layers
+            ):
+                pool_to_use = inner_sig_layers
+            chosen_bus_lid = recommend_bus_layer(
+                bgrp,
+                layer_count,
+                net_names=[b.pad.net for b in blist],
+                available_layers=pool_to_use,
+                occupied_counts=bus_layer_occ,
+            )
+            bus_group_layer_map[bgrp] = chosen_bus_lid
+            bus_layer_occ[chosen_bus_lid] += 1
 
         # Nearby non-BGA foreign component pads (including opposite-side decoupling caps!)
         bx0, by0, bx1_b, by1_b = bga.bbox
@@ -883,14 +985,25 @@ def synthesize_bga_fanout(
                     if not do_outer_escape:
                         continue
 
-            # Assign destination layer for vertical via drop
+            # Assign destination layer for vertical via drop with BGA ring-depth stratification & bus co-layer grouping:
+            #   - Ring 0 -> L1 outer escape (handled above);
+            #   - Functional bus groups (`>= 2` balls) -> SAME single dedicated inner signal layer;
+            #   - Non-bus Ring 1-3 -> upper inner signal layers (`L3/L4`);
+            #   - Non-bus deep Ring 4+ -> lower inner signal layers (`L6/L8/L9/L10`).
             if ball.net_role == "gnd":
                 target_lid = gnd_planes[0]
             elif ball.net_role == "pwr":
                 target_lid = pwr_planes[0]
             else:
-                target_lid = inner_sig_layers[sig_rr_idx % len(inner_sig_layers)]
-                sig_rr_idx += 1
+                bgrp_net = classify_bga_bus_group(net)
+                if bgrp_net is not None and bgrp_net in bus_group_layer_map:
+                    target_lid = bus_group_layer_map[bgrp_net]
+                elif ball.ring_depth >= 4:
+                    target_lid = lower_inner_sig[lower_rr_idx % len(lower_inner_sig)]
+                    lower_rr_idx += 1
+                else:
+                    target_lid = upper_inner_sig[upper_rr_idx % len(upper_inner_sig)]
+                    upper_rr_idx += 1
             layer_assignments[net] = target_lid
 
             if mode == "vippo":
@@ -1016,5 +1129,374 @@ def synthesize_bga_fanout(
             "nc_skipped": total_nc,
             "xtal_skipped": total_xtal,
             "gnd_shared_via_bridges": total_gnd_bridges,
+        },
+    }
+
+
+def plan_bga_bus_escape_portals(
+    pcb: ParsedPcb,
+    *,
+    fanout_tracks: Sequence[TrackSpec] = (),
+    fanout_vias: Sequence[ViaSpec] = (),
+    layer_assignments: dict[str, int] | None = None,
+    bga_vippo: bool | None = None,
+    trace_width_mil: float = 3.5,
+    clearance_mil: float = 3.5,
+    routing_layers: tuple[int, ...] = (),
+    plane_layers: tuple[int, ...] = (),
+    exclude_nets: set[str] | None = None,
+    min_bus_nets: int = 2,
+    moat_offset_mil: float | None = None,
+) -> dict[str, Any]:
+    """Fan BGA functional bus nets out on a single inner layer through `0.5 * pitch` midpoint channels to ordered perimeter portals.
+
+    Each functional bus group (`LPDDR4`/`DDR*`, `MIPI*`, `HDMI*`, `PCIE*`, `ETH*`/`RGMII*`,
+    `SDIO*`/`MMC*`/`EMMC*`, `FMC*`, `RGB*`) is assigned a single inner signal layer stratified by
+    ring depth (`Ring 0 -> L1`, `Ring 1-3 -> L3/L4`, `Ring 4+ -> L6/L8/L9/L10`), and every fanned-out
+    bus via escapes through an unclaimed `0.5 * pitch_mil` (`12.795 mil` on `0.65 mm` BGA) inter-via
+    channel at `3.5-4.0 mil` width to an ordered perimeter portal just outside the BGA moat so
+    `river_router.route_master_bus_rivers()` can launch zero-crossover parallel bus ribbons directly!
+    """
+    cu_layers = active_copper_layers(pcb)
+    layer_count = len(cu_layers)
+    bga_arrays = detect_bga_arrays(pcb)
+    if not bga_arrays or layer_count < 6:
+        return {
+            "ok": True,
+            "portals": [],
+            "portals_by_net": {},
+            "tracks": [],
+            "bus_groups": [],
+            "stats": {"portals_created": 0, "tracks_added": 0, "bus_groups_count": 0},
+        }
+
+    inner_sig_layers, _gnd_planes, _pwr_planes = _resolve_layer_roles(
+        pcb, routing_layers=routing_layers, plane_layers=plane_layers
+    )
+    upper_inner, lower_inner = _stratify_inner_signal_layers(inner_sig_layers)
+    inner_sig_set = set(inner_sig_layers)
+    crystal_nets_upper = _collect_crystal_nets(pcb)
+    excluded = {n.strip() for n in (exclude_nets or ()) if n}
+    assigned_in = dict(layer_assignments or {})
+    bx_bd0, by_bd0, bx_bd1, by_bd1 = pcb.board_bbox
+    edge_guard = 18.0
+
+    # Index external component pads per net (for dominant exit-edge selection)
+    ext_pads_by_net: dict[str, list[tuple[str, PcbPad]]] = collections.defaultdict(list)
+    for des_c, comp_c in pcb.components.items():
+        for p_c in comp_c.pads:
+            if p_c.net:
+                ext_pads_by_net[p_c.net].append((des_c, p_c))
+
+    all_existing_vias: list[ViaSpec] = list(fanout_vias) + [
+        ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d)
+        for v in (*pcb.vias, *pcb.footprint_vias)
+    ]
+    vias_by_net: dict[str, list[ViaSpec]] = collections.defaultdict(list)
+    for vv in all_existing_vias:
+        if vv.net:
+            vias_by_net[vv.net].append(vv)
+
+    existing_tracks_by_layer: dict[int, list[TrackSpec]] = collections.defaultdict(list)
+    for tr_ex in fanout_tracks:
+        existing_tracks_by_layer[tr_ex.layer_id].append(tr_ex)
+
+    emitted_tracks: list[TrackSpec] = []
+    portals_out: list[BgaBusPortal] = []
+    portals_by_net: dict[str, tuple[int, float, float]] = {}
+    bus_group_reports: list[dict[str, Any]] = []
+    occupied_layer_counts: dict[int, int] = collections.Counter()
+
+    for bga in bga_arrays:
+        bx0, by0, bx1, by1 = bga.bbox
+        p_mil = bga.pitch_mil
+        hp_mil = 0.5 * p_mil
+        moat_d = float(moat_offset_mil) if moat_offset_mil is not None else max(24.0, round(p_mil * 1.05, 2))
+        eff_clr = max(3.5, float(clearance_mil))
+
+        # Collect vias inside/near this BGA for exact collision checking
+        bga_local_vias = [
+            v
+            for v in all_existing_vias
+            if (bx0 - moat_d - 60.0) <= v.x <= (bx1 + moat_d + 60.0)
+            and (by0 - moat_d - 60.0) <= v.y <= (by1 + moat_d + 60.0)
+        ]
+        # Estimate dominant via OD inside this BGA to bound safe midpoint-channel trace width (3.5-4.0 mil)
+        bga_via_ods = [v.via_d for v in bga_local_vias if v.via_d > 0]
+        dom_via_od = max(bga_via_ods) if bga_via_ods else 14.0
+        max_chan_w = max(3.5, round(p_mil - dom_via_od - 2.0 * eff_clr - 0.1, 2))
+        esc_w = min(max(3.5, float(trace_width_mil)), min(4.0, max_chan_w))
+
+        # Collect THT pads & keepouts near BGA perimeter
+        near_tht_pads = [
+            p
+            for des_o, comp_o in pcb.components.items()
+            if des_o != bga.designator
+            for p in comp_o.pads
+            if p.layer_id == 12
+            and (bx0 - moat_d - 60.0) <= p.x <= (bx1 + moat_d + 60.0)
+            and (by0 - moat_d - 60.0) <= p.y <= (by1 + moat_d + 60.0)
+        ]
+        near_holes = [
+            h
+            for h in (*pcb.cutouts, *pcb.footprint_holes)
+            if h[2] >= bx0 - moat_d - 60.0
+            and h[0] <= bx1 + moat_d + 60.0
+            and h[3] >= by0 - moat_d - 60.0
+            and h[1] <= by1 + moat_d + 60.0
+        ]
+
+        # Group signal balls belonging to functional buses that have a fanout via inside the BGA
+        grouped: dict[str, list[tuple[BgaBall, ViaSpec]]] = collections.defaultdict(list)
+        for ball in bga.balls:
+            if ball.net_role != "sig":
+                continue
+            net = ball.pad.net
+            if not net or net in excluded or _is_crystal_net(net, crystal_nets_upper):
+                continue
+            bgrp = classify_bga_bus_group(net)
+            if bgrp is None:
+                continue
+            cand_vias = [
+                v
+                for v in vias_by_net.get(net, ())
+                if math.hypot(v.x - ball.pad.x, v.y - ball.pad.y) <= p_mil * 1.15
+            ]
+            if not cand_vias:
+                continue
+            via_best = min(cand_vias, key=lambda v: math.hypot(v.x - ball.pad.x, v.y - ball.pad.y))
+            grouped[bgrp].append((ball, via_best))
+
+        # Unique ball row/col center coordinates for exact `0.5 * pitch_mil` midpoint-channel alignment
+        xs_cols = _cluster_coords([b.pad.x for b in bga.balls], tol=p_mil * 0.35)
+        ys_rows = _cluster_coords([b.pad.y for b in bga.balls], tol=p_mil * 0.35)
+        x_mids = [round(xs_cols[0] - hp_mil, 3)] + [
+            round(0.5 * (xs_cols[i] + xs_cols[i + 1]), 3) for i in range(len(xs_cols) - 1)
+        ] + [round(xs_cols[-1] + hp_mil, 3)]
+        y_mids = [round(ys_rows[0] - hp_mil, 3)] + [
+            round(0.5 * (ys_rows[i] + ys_rows[i + 1]), 3) for i in range(len(ys_rows) - 1)
+        ] + [round(ys_rows[-1] + hp_mil, 3)]
+
+        def _inner_seg_clear(
+            x1: float,
+            y1: float,
+            x2: float,
+            y2: float,
+            lid_s: int,
+            w_s: float,
+            net_s: str,
+            *,
+            _lvias: list[ViaSpec] = bga_local_vias,
+            _tht: list[PcbPad] = near_tht_pads,
+            _holes: list[tuple[float, float, float, float]] = near_holes,
+            _clr: float = eff_clr,
+        ) -> bool:
+            hw = 0.5 * w_s
+            if (
+                min(x1, x2) < bx_bd0 + edge_guard + hw
+                or max(x1, x2) > bx_bd1 - edge_guard - hw
+                or min(y1, y2) < by_bd0 + edge_guard + hw
+                or max(y1, y2) > by_bd1 - edge_guard - hw
+            ):
+                return False
+            for hx1, hy1, hx2, hy2 in _holes:
+                if _seg_rect_dist(x1, y1, x2, y2, hx1, hy1, hx2, hy2) < hw + 12.5:
+                    return False
+            for reg in pcb.regions:
+                if reg.layer_id in {lid_s, 12} and any(
+                    pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types
+                ):
+                    rb = reg.bbox
+                    if _seg_rect_dist(x1, y1, x2, y2, rb[0], rb[1], rb[2], rb[3]) < hw + 5.0:
+                        return False
+            for ov in _lvias:
+                if ov.net == net_s:
+                    continue
+                if _seg_pt_dist(x1, y1, x2, y2, ov.x, ov.y) < hw + 0.5 * ov.via_d + _clr - 0.05:
+                    return False
+            for tp in _tht:
+                if tp.net == net_s:
+                    continue
+                if _seg_rect_dist(
+                    x1, y1, x2, y2,
+                    tp.x - 0.5 * tp.width, tp.y - 0.5 * tp.height,
+                    tp.x + 0.5 * tp.width, tp.y + 0.5 * tp.height,
+                ) < hw + _clr:
+                    return False
+            for ot in existing_tracks_by_layer.get(lid_s, ()):
+                if ot.net == net_s:
+                    continue
+                if _seg_seg_dist(x1, y1, x2, y2, ot.x1, ot.y1, ot.x2, ot.y2) < hw + 0.5 * ot.width + _clr - 0.05:
+                    return False
+            return True
+
+        for bgrp, items in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(items) < min_bus_nets:
+                continue
+
+            # Resolve single dedicated inner signal layer for this bus group
+            assigned_counts = collections.Counter(
+                assigned_in[b.pad.net]
+                for b, _v in items
+                if b.pad.net in assigned_in and assigned_in[b.pad.net] in inner_sig_set
+            )
+            if assigned_counts:
+                target_lid = assigned_counts.most_common(1)[0][0]
+            else:
+                med_ring = sorted(b.ring_depth for b, _v in items)[len(items) // 2]
+                pref_pool = lower_inner if med_ring >= 4 else upper_inner
+                target_lid = recommend_bus_layer(
+                    bgrp,
+                    layer_count,
+                    net_names=[b.pad.net for b, _v in items],
+                    available_layers=pref_pool,
+                    occupied_counts=occupied_layer_counts,
+                )
+
+            # Determine dominant exit edge ("E" / "W" / "N" / "S"): toward external destination pads if present,
+            # otherwise toward the closest BGA perimeter edge!
+            bus_cx = sum(v.x for _b, v in items) / len(items)
+            bus_cy = sum(v.y for _b, v in items) / len(items)
+            ext_pts: list[tuple[float, float]] = []
+            for b_it, _v_it in items:
+                for des_e, p_e in ext_pads_by_net.get(b_it.pad.net, ()):
+                    if des_e != bga.designator:
+                        ext_pts.append((p_e.x, p_e.y))
+
+            edge_meta: dict[str, tuple[float, float, float]] = {
+                "E": (1.0, 0.0, round(bx1 + moat_d, 3)),
+                "W": (-1.0, 0.0, round(bx0 - moat_d, 3)),
+                "N": (0.0, 1.0, round(by1 + moat_d, 3)),
+                "S": (0.0, -1.0, round(by0 - moat_d, 3)),
+            }
+            if ext_pts:
+                ext_cx = sum(pt[0] for pt in ext_pts) / len(ext_pts)
+                ext_cy = sum(pt[1] for pt in ext_pts) / len(ext_pts)
+                dx_ext, dy_ext = ext_cx - bus_cx, ext_cy - bus_cy
+                if abs(dx_ext) >= abs(dy_ext):
+                    exit_edge = "E" if dx_ext >= 0.0 else "W"
+                else:
+                    exit_edge = "N" if dy_ext >= 0.0 else "S"
+            else:
+                d_edges = [
+                    (abs(bx1 - bus_cx), "E"),
+                    (abs(bus_cx - bx0), "W"),
+                    (abs(by1 - bus_cy), "N"),
+                    (abs(bus_cy - by0), "S"),
+                ]
+                exit_edge = min(d_edges, key=lambda pair: pair[0])[1]
+
+            ux, uy, exit_axis = edge_meta[exit_edge]
+            tx, ty = -uy, ux
+            # Midpoint channel coordinates perpendicular to exit direction `(ux, uy)`
+            is_horiz_exit = abs(ux) > 0.5
+            mid_axis_coords = y_mids if is_horiz_exit else x_mids
+
+            ordered_items = sorted(
+                items,
+                key=lambda item, _tx=tx, _ty=ty, _ux=ux, _uy=uy: (
+                    round(item[1].x * _tx + item[1].y * _ty, 2),
+                    round(-(item[1].x * _ux + item[1].y * _uy), 2),
+                    item[0].pad.net,
+                ),
+            )
+            used_portal_lats: list[float] = []
+            group_portals: list[BgaBusPortal] = []
+            min_portal_sep = esc_w + eff_clr + 0.5
+
+            for lane_i, (ball, via) in enumerate(ordered_items):
+                net = ball.pad.net
+                v_lat = via.y if is_horiz_exit else via.x
+                v_ax = via.x if is_horiz_exit else via.y
+
+                # Rank candidate midpoint channels closest to `v_lat` first (including dogbone straight ray `v_lat`!)
+                chan_cands: list[float] = sorted(mid_axis_coords, key=lambda mc: abs(mc - v_lat))[:8]
+                if all(abs(mc - v_lat) > 1.0 for mc in chan_cands):
+                    chan_cands.insert(0, round(v_lat, 3))
+
+                placed_portal: BgaBusPortal | None = None
+                for ch_lat in chan_cands:
+                    if any(abs(ch_lat - ul) < min_portal_sep for ul in used_portal_lats):
+                        continue
+                    lat_delta = ch_lat - v_lat
+                    step_ax = abs(lat_delta)
+                    # Build exact 45-deg step into midpoint channel, then straight out along `(ux, uy)` to `exit_axis`
+                    if is_horiz_exit:
+                        mid_pt = (round(v_ax + ux * step_ax, 3), round(ch_lat, 3))
+                        portal_pt = (exit_axis, round(ch_lat, 3))
+                        # Ensure mid_pt doesn't overshoot exit_axis
+                        if (portal_pt[0] - mid_pt[0]) * ux < -0.5:
+                            continue
+                    else:
+                        mid_pt = (round(ch_lat, 3), round(v_ax + uy * step_ax, 3))
+                        portal_pt = (round(ch_lat, 3), exit_axis)
+                        if (portal_pt[1] - mid_pt[1]) * uy < -0.5:
+                            continue
+
+                    raw_pts: list[tuple[float, float]] = [(round(via.x, 3), round(via.y, 3))]
+                    if math.hypot(mid_pt[0] - raw_pts[-1][0], mid_pt[1] - raw_pts[-1][1]) >= 0.1:
+                        raw_pts.append(mid_pt)
+                    if math.hypot(portal_pt[0] - raw_pts[-1][0], portal_pt[1] - raw_pts[-1][1]) >= 0.1:
+                        raw_pts.append(portal_pt)
+                    if len(raw_pts) < 2:
+                        continue
+
+                    if all(
+                        _inner_seg_clear(a[0], a[1], b[0], b[1], target_lid, esc_w, net)
+                        for a, b in zip(raw_pts, raw_pts[1:], strict=False)
+                    ):
+                        segs = tuple(
+                            TrackSpec(net, target_lid, a[0], a[1], b[0], b[1], esc_w, True)
+                            for a, b in zip(raw_pts, raw_pts[1:], strict=False)
+                        )
+                        for sg in segs:
+                            existing_tracks_by_layer[target_lid].append(sg)
+                            emitted_tracks.append(sg)
+                        used_portal_lats.append(ch_lat)
+                        placed_portal = BgaBusPortal(
+                            bga_designator=bga.designator,
+                            bus_group=bgrp,
+                            net=net,
+                            layer_id=target_lid,
+                            portal_xy=portal_pt,
+                            via_xy=(round(via.x, 3), round(via.y, 3)),
+                            exit_edge=exit_edge,
+                            lane_order=lane_i,
+                            ring_depth=ball.ring_depth,
+                            tracks=segs,
+                        )
+                        portals_out.append(placed_portal)
+                        portals_by_net[net] = (target_lid, portal_pt[0], portal_pt[1])
+                        group_portals.append(placed_portal)
+                        break
+
+            if group_portals:
+                # Re-index `lane_order` strictly monotonically along `(tx, ty)` across committed portals
+                group_portals.sort(key=lambda bp: bp.portal_xy[0] * tx + bp.portal_xy[1] * ty)
+                occupied_layer_counts[target_lid] += 1
+                bus_group_reports.append(
+                    {
+                        "bga": bga.designator,
+                        "bus_group": bgrp,
+                        "layer_id": target_lid,
+                        "exit_edge": exit_edge,
+                        "escaped_count": len(group_portals),
+                        "total_bus_vias": len(items),
+                        "trace_width_mil": esc_w,
+                        "nets": [bp.net for bp in group_portals],
+                        "portals": [list(bp.portal_xy) for bp in group_portals],
+                    }
+                )
+
+    return {
+        "ok": True,
+        "portals": portals_out,
+        "portals_by_net": portals_by_net,
+        "tracks": emitted_tracks,
+        "bus_groups": bus_group_reports,
+        "stats": {
+            "portals_created": len(portals_out),
+            "tracks_added": len(emitted_tracks),
+            "bus_groups_count": len(bus_group_reports),
         },
     }

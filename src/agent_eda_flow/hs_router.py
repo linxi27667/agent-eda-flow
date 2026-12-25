@@ -1377,6 +1377,262 @@ def _bridge_sibling_pad_clean(
     return None
 
 
+def plan_bga_diff_pair_perimeter_portal(
+    bga: Any,
+    obs: _ObstacleContext,
+    p_pos: PcbPad,
+    p_neg: PcbPad,
+    pos_net: str,
+    neg_net: str,
+    inner_lids: tuple[int, ...],
+    *,
+    trunk_w: float,
+    trunk_gap: float,
+    w_neck: float,
+    via_od: float,
+    via_drill: float,
+    fab_clr: float,
+    trunk_clr: float = 5.0,
+    dest_p_xy: tuple[float, float] | None = None,
+    dest_n_xy: tuple[float, float] | None = None,
+) -> dict[str, Any] | None:
+    """Deterministic BGA-perimeter differential breakout portal (`S2 P0-4`).
+
+    When a differential pair starts inside a dense BGA VIPPO/dogbone array (e.g. `0.65 mm = 25.59 mil`
+    pitch with `14/8 mil` vias -> `11.59 mil` inter-via gap) where coupled trunk `2*w + gap > inter_via_gap`,
+    cleanly necks down both traces (`3.5-4.0 mil`) through adjacent `11.59 mil` midpoint channels straight
+    to the BGA perimeter (matching destination P/N polarity), returning perimeter portal pads from which
+    `route_coupled_diff_pairs` launches full-width coupled centerline A*!
+    """
+    if bga is None or not inner_lids:
+        return None
+    bx0, by0, bx1, by1 = bga.bbox
+    p_mil = float(bga.pitch_mil)
+    hp_mil = 0.5 * p_mil
+    inter_via_gap = max(1.0, p_mil - float(via_od))
+    trunk_env = 2.0 * float(trunk_w) + float(trunk_gap)
+    needs_neck = trunk_env > inter_via_gap - 0.1
+
+    # If the pair starts on raw inner BGA balls without vias yet, require layer 12 via portals OR drop VIPPO vias
+    extra_vias: list[ViaSpec] = []
+    if p_pos.layer_id != 12 or p_neg.layer_id != 12:
+        if not needs_neck:
+            return None
+        # Only synthesize VIPPO via portals when both balls lie strictly inside BGA bbox and via_clear passes
+        if not (
+            bx0 - 2.0 <= p_pos.x <= bx1 + 2.0
+            and by0 - 2.0 <= p_pos.y <= by1 + 2.0
+            and bx0 - 2.0 <= p_neg.x <= bx1 + 2.0
+            and by0 - 2.0 <= p_neg.y <= by1 + 2.0
+        ):
+            return None
+        own_v = {pos_net, neg_net}
+        if not (
+            obs.via_clear(p_pos.x, p_pos.y, via_od, via_drill, own_v, clr=max(2.0, fab_clr - 0.5), layers=inner_lids)
+            and obs.via_clear(p_neg.x, p_neg.y, via_od, via_drill, own_v, clr=max(2.0, fab_clr - 0.5), layers=inner_lids)
+        ):
+            return None
+        if math.hypot(p_pos.x - p_neg.x, p_pos.y - p_neg.y) < via_od + 2.0:
+            return None
+        extra_vias = [
+            ViaSpec(pos_net, round(p_pos.x, 3), round(p_pos.y, 3), via_od, via_drill, True),
+            ViaSpec(neg_net, round(p_neg.x, 3), round(p_neg.y, 3), via_od, via_drill, True),
+        ]
+
+    # Exact safe neck-down width inside the `11.59 mil` inter-via alley
+    max_alley_w = max(3.5, round(inter_via_gap - 2.0 * fab_clr - 0.15, 2))
+    w_esc = min(float(w_neck), min(4.0, max_alley_w)) if needs_neck else float(w_neck)
+    own_p = {pos_net, neg_net}
+    mx, my = 0.5 * (p_pos.x + p_neg.x), 0.5 * (p_pos.y + p_neg.y)
+    moat_d = max(24.0, round(p_mil * 1.0, 2))
+
+    # Build exact BGA row/col midpoint channel coordinates (`0.5 * pitch_mil` = 12.795 mil)
+    ball_xs = sorted({round(b.pad.x, 2) for b in bga.balls})
+    ball_ys = sorted({round(b.pad.y, 2) for b in bga.balls})
+
+    def _dedup_axis(vals: list[float], tol: float) -> list[float]:
+        if not vals:
+            return []
+        grp: list[list[float]] = [[vals[0]]]
+        for v in vals[1:]:
+            if abs(v - grp[-1][-1]) <= tol:
+                grp[-1].append(v)
+            else:
+                grp.append([v])
+        return [sum(g) / len(g) for g in grp]
+
+    c_xs = _dedup_axis(ball_xs, p_mil * 0.35)
+    c_ys = _dedup_axis(ball_ys, p_mil * 0.35)
+    x_mids = (
+        [round(c_xs[0] - hp_mil, 3)]
+        + [round(0.5 * (c_xs[i] + c_xs[i + 1]), 3) for i in range(len(c_xs) - 1)]
+        + [round(c_xs[-1] + hp_mil, 3)]
+        if c_xs
+        else []
+    )
+    y_mids = (
+        [round(c_ys[0] - hp_mil, 3)]
+        + [round(0.5 * (c_ys[i] + c_ys[i + 1]), 3) for i in range(len(c_ys) - 1)]
+        + [round(c_ys[-1] + hp_mil, 3)]
+        if c_ys
+        else []
+    )
+
+    # Order exit edges: prefer destination-facing edge first, then closest BGA perimeter edge!
+    dest_mid = (
+        (0.5 * (dest_p_xy[0] + dest_n_xy[0]), 0.5 * (dest_p_xy[1] + dest_n_xy[1]))
+        if (dest_p_xy is not None and dest_n_xy is not None)
+        else None
+    )
+    raw_edges = [
+        (bx1 - mx, (1.0, 0.0), round(bx1 + moat_d, 3), "E"),
+        (mx - bx0, (-1.0, 0.0), round(bx0 - moat_d, 3), "W"),
+        (by1 - my, (0.0, 1.0), round(by1 + moat_d, 3), "N"),
+        (my - by0, (0.0, -1.0), round(by0 - moat_d, 3), "S"),
+    ]
+    if dest_mid is not None:
+        ddx, ddy = dest_mid[0] - mx, dest_mid[1] - my
+        dlen = max(1e-3, math.hypot(ddx, ddy))
+        dux, duy = ddx / dlen, ddy / dlen
+        edge_dirs = sorted(raw_edges, key=lambda it: (-(it[1][0] * dux + it[1][1] * duy), it[0]))
+    else:
+        edge_dirs = sorted(raw_edges, key=lambda it: it[0])
+
+    best_esc: tuple[float, dict[str, Any]] | None = None
+    for lid_idx, lid_b in enumerate(inner_lids):
+        for _edist, (ux, uy), target_axis, edge_label in edge_dirs[:3]:
+            tx, ty = -uy, ux
+            is_h = abs(ux) > 0.5
+            mid_coords = y_mids if is_h else x_mids
+
+            want_p_gt_n: bool | None = None
+            if dest_p_xy is not None and dest_n_xy is not None:
+                d_tan_pn = (dest_p_xy[0] - dest_n_xy[0]) * tx + (dest_p_xy[1] - dest_n_xy[1]) * ty
+                if abs(d_tan_pn) >= 2.0:
+                    want_p_gt_n = d_tan_pn > 0.0
+
+            p_lat = p_pos.y if is_h else p_pos.x
+            n_lat = p_neg.y if is_h else p_neg.x
+            p_ax = p_pos.x if is_h else p_pos.y
+            n_ax = p_neg.x if is_h else p_neg.y
+
+            # Build adjacent midpoint-channel pairs `(ch_p, ch_n)` (separated by ~1 * pitch_mil so P & N
+            # run shoulder-to-shoulder through neighboring 11.59 mil alleys with matched escape lengths!)
+            p_mids_near = sorted(mid_coords, key=lambda m: abs(m - p_lat))[:5] if mid_coords else [round(p_lat + hp_mil, 3), round(p_lat - hp_mil, 3)]
+            n_mids_near = sorted(mid_coords, key=lambda m: abs(m - n_lat))[:5] if mid_coords else [round(n_lat + hp_mil, 3), round(n_lat - hp_mil, 3)]
+            if all(abs(m - p_lat) > 1.0 for m in p_mids_near):
+                p_mids_near.append(round(p_lat, 3))
+            if all(abs(m - n_lat) > 1.0 for m in n_mids_near):
+                n_mids_near.append(round(n_lat, 3))
+
+            chan_pairs: list[tuple[float, float, float]] = []
+            for ch_p in p_mids_near:
+                for ch_n in n_mids_near:
+                    sep = abs(ch_p - ch_n)
+                    if sep < w_esc + fab_clr + 0.5 or sep > 2.25 * p_mil:
+                        continue
+                    # Strongly prefer exact adjacent midpoint channels (`sep ~= p_mil`) + polarity match!
+                    adj_pen = abs(sep - p_mil) * 1.5
+                    pol_pen = 0.0
+                    if want_p_gt_n is not None:
+                        actual_p_gt_n = (ch_p - ch_n) * (ty if is_h else tx) > 0.0
+                        if actual_p_gt_n != want_p_gt_n:
+                            pol_pen = 80.0
+                    shift_pen = abs(ch_p - p_lat) + abs(ch_n - n_lat)
+                    chan_pairs.append((adj_pen + pol_pen + shift_pen, ch_p, ch_n))
+            chan_pairs.sort(key=lambda z: z[0])
+
+            for _cp_sc, ch_p, ch_n in chan_pairs[:16]:
+                legs_pts: list[tuple[list[tuple[float, float]], tuple[float, float]]] = []
+                valid_legs = True
+                for v_pad, v_ax, v_lat, ch_c in (
+                    (p_pos, p_ax, p_lat, ch_p),
+                    (p_neg, n_ax, n_lat, ch_n),
+                ):
+                    st_d = abs(ch_c - v_lat)
+                    if is_h:
+                        p_mid = (round(v_ax + ux * st_d, 3), round(ch_c, 3))
+                        p_end = (target_axis, round(ch_c, 3))
+                        if (p_end[0] - p_mid[0]) * ux < -0.5:
+                            valid_legs = False
+                            break
+                    else:
+                        p_mid = (round(ch_c, 3), round(v_ax + uy * st_d, 3))
+                        p_end = (round(ch_c, 3), target_axis)
+                        if (p_end[1] - p_mid[1]) * uy < -0.5:
+                            valid_legs = False
+                            break
+                    pts_l = _merge_collinear([(round(v_pad.x, 3), round(v_pad.y, 3)), p_mid, p_end])
+                    if len(pts_l) < 2:
+                        valid_legs = False
+                        break
+                    if not all(
+                        obs.seg_clear(a[0], a[1], b[0], b[1], lid_b, w_esc, own_p, clr=fab_clr, pad_clr=fab_clr, via_clr=fab_clr)
+                        for a, b in zip(pts_l, pts_l[1:], strict=False)
+                    ):
+                        valid_legs = False
+                        break
+                    legs_pts.append((pts_l, p_end))
+                if not valid_legs or len(legs_pts) != 2:
+                    continue
+
+                pts_p, end_p = legs_pts[0]
+                pts_n, end_n = legs_pts[1]
+                # Ensure P & N legs never cross or violate intra-pair clearance inside the BGA!
+                sep_ok = True
+                for a1, b1 in zip(pts_p, pts_p[1:], strict=False):
+                    for a2, b2 in zip(pts_n, pts_n[1:], strict=False):
+                        if _seg_to_seg_dist(a1[0], a1[1], b1[0], b1[1], a2[0], a2[1], b2[0], b2[1]) < w_esc + fab_clr - 0.1:
+                            sep_ok = False
+                            break
+                    if not sep_ok:
+                        break
+                if not sep_ok:
+                    continue
+
+                # Score open coupled-trunk sky outside BGA perimeter + polarity match + adjacent-channel alignment!
+                emx, emy = 0.5 * (end_p[0] + end_n[0]), 0.5 * (end_p[1] + end_n[1])
+                sky_sc = 0.0
+                for sk_d in (18.0, 34.0, 52.0):
+                    if obs.seg_clear(emx + ux * 6.0, emy + uy * 6.0, emx + ux * sk_d, emy + uy * sk_d, lid_b, trunk_env, own_p, clr=trunk_clr, pad_own_nets=set()):
+                        sky_sc += 100.0
+                    else:
+                        break
+                pol_bonus = 0.0
+                if want_p_gt_n is not None:
+                    actual_p_gt_n = ((end_p[0] - end_n[0]) * tx + (end_p[1] - end_n[1]) * ty) > 0.0
+                    if actual_p_gt_n == want_p_gt_n:
+                        pol_bonus = 150.0
+                adj_bonus = 60.0 if abs(abs(ch_p - ch_n) - p_mil) <= 2.0 else 0.0
+                skew_esc = abs(_polyline_length(pts_p) - _polyline_length(pts_n))
+                sc_e = sky_sc + pol_bonus + adj_bonus - skew_esc * 0.5 - lid_idx * 5.0 - _edist * 0.05
+
+                trks_b: list[TrackSpec] = []
+                for net_l, pts_l in ((pos_net, pts_p), (neg_net, pts_n)):
+                    for a, b in zip(pts_l, pts_l[1:], strict=False):
+                        if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.1:
+                            trks_b.append(TrackSpec(net_l, lid_b, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), w_esc, True))
+                ep_pos = PcbPad(f"{p_pos.num}_E", f"{p_pos.elem_id}_E", pos_net, lid_b, end_p[0], end_p[1], w_esc, w_esc, 0.0)
+                ep_neg = PcbPad(f"{p_neg.num}_E", f"{p_neg.elem_id}_E", neg_net, lid_b, end_n[0], end_n[1], w_esc, w_esc, 0.0)
+                payload = {
+                    "tracks": trks_b,
+                    "vias": extra_vias,
+                    "portal_pos": ep_pos,
+                    "portal_neg": ep_neg,
+                    "layer_id": lid_b,
+                    "exit_edge": edge_label,
+                    "neck_width_mil": w_esc,
+                    "inter_via_gap_mil": round(inter_via_gap, 2),
+                    "channel_spacing_mil": round(abs(ch_p - ch_n), 2),
+                }
+                if best_esc is None or sc_e > best_esc[0]:
+                    best_esc = (sc_e, payload)
+                if sky_sc >= 300.0 and adj_bonus > 0.0 and (want_p_gt_n is None or pol_bonus > 0.0):
+                    return payload
+
+    return best_esc[1] if best_esc is not None else None
+
+
 def route_coupled_diff_pairs(
     pcb: ParsedPcb,
     pairs: list[DiffPairSpec],
@@ -1677,6 +1933,7 @@ def route_coupled_diff_pairs(
         pair_tracks_cand: list[TrackSpec] = []
         pair_vias_cand: list[ViaSpec] = []
         all_hops_ok = True
+        bga_perimeter_breakout_used = False
 
         def _is_fine_end(nd_label: str, pad_p: PcbPad, pad_n: PcbPad) -> bool:
             if pad_p.num.endswith(("_E", "_V")) or pad_n.num.endswith(("_E", "_V")):
@@ -1756,25 +2013,60 @@ def route_coupled_diff_pairs(
                 p_out_p = _resolve_bga_portal_pad(nd.pos_out, spec.pos_net, allowed_l_set)
                 p_out_n = _resolve_bga_portal_pad(nd.neg_out, spec.neg_net, allowed_l_set)
 
-                # Deep Ring-2+ BGA inner-via pair relay: escape out of BGA via array at `w_neck` on an open inner layer
-                # Rotate inner layer preference across pairs so adjacent inner pairs alternate L16/L19!
-                if nd.label in bga_by_des and p_out_p.layer_id == 12 and p_out_n.layer_id == 12:
+                # Deep Ring-1/2+ BGA VIPPO/dogbone pair relay (`S2 P0-4`): when coupled trunk `2*w + gap > inter_via_gap`
+                # inside a dense 0.65 mm BGA array, deterministically escape both traces through adjacent `11.59 mil`
+                # midpoint channels to the BGA perimeter, then launch full-width coupled centerline A* from the perimeter!
+                if nd.label in bga_by_des and (
+                    (p_out_p.layer_id == 12 and p_out_n.layer_id == 12)
+                    or (
+                        is_6plus
+                        and inner_allowed_l
+                        and (2.0 * w + gap > max(1.0, bga_by_des[nd.label].pitch_mil - vd))
+                        and not (p_out_p.num.endswith("_E") and p_out_n.num.endswith("_E"))
+                    )
+                ):
                     rot_off = len(pair_reports) % max(1, len(inner_allowed_l))
                     inner_rot = tuple(inner_allowed_l[rot_off:]) + tuple(inner_allowed_l[:rot_off])
                     esc_lids = tuple(dict.fromkeys([*inner_rot, *(lid_e for lid_e in allowed_l if lid_e != 1)]))
                     adj_nd = chain_nodes[ni + 1] if ni + 1 < len(chain_nodes) else (chain_nodes[ni - 1] if ni > 0 else None)
                     dest_p_xy = (adj_nd.pos_in.x, adj_nd.pos_in.y) if adj_nd is not None else None
                     dest_n_xy = (adj_nd.neg_in.x, adj_nd.neg_in.y) if adj_nd is not None else None
-                    esc_res = _escape_bga_via_pair_neckdown(
-                        nd.label, p_out_p, p_out_n, spec.pos_net, spec.neg_net,
-                        esc_lids, w_neck, own_pair, fab_clearance_mil,
-                        trunk_bundle_w=2.0 * w + gap, trunk_clr=eff_clr,
-                        dest_p_xy=dest_p_xy, dest_n_xy=dest_n_xy,
+                    perim_portal = plan_bga_diff_pair_perimeter_portal(
+                        bga_by_des[nd.label],
+                        obs,
+                        p_out_p,
+                        p_out_n,
+                        spec.pos_net,
+                        spec.neg_net,
+                        esc_lids,
+                        trunk_w=w,
+                        trunk_gap=gap,
+                        w_neck=w_neck,
+                        via_od=vd,
+                        via_drill=hd,
+                        fab_clr=fab_clearance_mil,
+                        trunk_clr=eff_clr,
+                        dest_p_xy=dest_p_xy,
+                        dest_n_xy=dest_n_xy,
                     )
-                    if esc_res is not None:
-                        pair_tracks_cand.extend(esc_res[0])
-                        p_in_p = p_out_p = esc_res[1]
-                        p_in_n = p_out_n = esc_res[2]
+                    if perim_portal is not None:
+                        pair_tracks_cand.extend(perim_portal["tracks"])
+                        pair_vias_cand.extend(perim_portal["vias"])
+                        p_in_p = p_out_p = perim_portal["portal_pos"]
+                        p_in_n = p_out_n = perim_portal["portal_neg"]
+                        bga_perimeter_breakout_used = True
+                    elif p_out_p.layer_id == 12 and p_out_n.layer_id == 12:
+                        esc_res = _escape_bga_via_pair_neckdown(
+                            nd.label, p_out_p, p_out_n, spec.pos_net, spec.neg_net,
+                            esc_lids, w_neck, own_pair, fab_clearance_mil,
+                            trunk_bundle_w=2.0 * w + gap, trunk_clr=eff_clr,
+                            dest_p_xy=dest_p_xy, dest_n_xy=dest_n_xy,
+                        )
+                        if esc_res is not None:
+                            pair_tracks_cand.extend(esc_res[0])
+                            p_in_p = p_out_p = esc_res[1]
+                            p_in_n = p_out_n = esc_res[2]
+                            bga_perimeter_breakout_used = True
 
                 # Intermediate shunt ESD node (`not nd.is_passthrough`), OR pass-through ESD whose `out` side is
                 # tightly pinched by a neighbor IC (e.g. U10 above U21, U11 above U22): build ONE shared coupled portal
@@ -3120,6 +3412,7 @@ def route_coupled_diff_pairs(
                 "vias_pos": sum(1 for v in pair_vias_cand if v.net == spec.pos_net),
                 "vias_neg": sum(1 for v in pair_vias_cand if v.net == spec.neg_net),
                 "tracks": len(pair_tracks_cand),
+                "bga_perimeter_breakout": bga_perimeter_breakout_used,
             }
         )
 
@@ -3444,6 +3737,271 @@ def build_lpddr4_length_groups(
     return groups
 
 
+def _meander_coupled_pair_common_mode(
+    seg_p: TrackSpec,
+    seg_n: TrackSpec,
+    delta_mil: float,
+    obs: _ObstacleContext,
+    *,
+    clr: float = 5.0,
+    max_amp: float = 52.0,
+    min_amp: float = 12.0,
+) -> tuple[list[TrackSpec], list[TrackSpec], float] | None:
+    """Insert a common-mode coupled 45° twin-track trombone along two parallel coupled segments.
+
+    Both P and N legs meander TOGETHER at constant differential spacing (`pair_pitch`), preserving
+    100% edge coupling AND adding equal physical length to both legs (0.00 mil net intra-pair skew)!
+    """
+    if seg_p.layer_id != seg_n.layer_id or delta_mil <= 2.0:
+        return None
+    lid = seg_p.layer_id
+    dx_p, dy_p = seg_p.x2 - seg_p.x1, seg_p.y2 - seg_p.y1
+    lp = math.hypot(dx_p, dy_p)
+    dx_n, dy_n = seg_n.x2 - seg_n.x1, seg_n.y2 - seg_n.y1
+    ln = math.hypot(dx_n, dy_n)
+    if min(lp, ln) < 70.0:
+        return None
+    ux, uy = dx_p / lp, dy_p / lp
+    unx, uny = dx_n / ln, dy_n / ln
+    dot_dir = ux * unx + uy * uny
+    if abs(dot_dir) < 0.995:
+        return None
+    # Orient seg_n endpoints along `(ux, uy)` while remembering if seg_n was reversed
+    n_rev = dot_dir < 0.0
+    n_a = (seg_n.x2, seg_n.y2) if n_rev else (seg_n.x1, seg_n.y1)
+    n_b = (seg_n.x1, seg_n.y1) if n_rev else (seg_n.x2, seg_n.y2)
+    p_a, p_b = (seg_p.x1, seg_p.y1), (seg_p.x2, seg_p.y2)
+
+    nx, ny = -uy, ux
+    lat_p = p_a[0] * nx + p_a[1] * ny
+    lat_n = n_a[0] * nx + n_a[1] * ny
+    pair_pitch = abs(lat_p - lat_n)
+    avg_w = 0.5 * (seg_p.width + seg_n.width)
+    if pair_pitch < avg_w + 2.0 or pair_pitch > 32.0:
+        return None
+    hp_pair = 0.5 * pair_pitch
+    sgn_p = 1.0 if lat_p >= lat_n else -1.0
+    pair_gap = max(2.5, pair_pitch - avg_w)
+
+    # Common axial overlap interval `[s_lo, s_hi]`
+    sp0, sp1 = p_a[0] * ux + p_a[1] * uy, p_b[0] * ux + p_b[1] * uy
+    sn0, sn1 = n_a[0] * ux + n_a[1] * uy, n_b[0] * ux + n_b[1] * uy
+    s_lo = max(sp0, sn0)
+    s_hi = min(sp1, sn1)
+    span = s_hi - s_lo
+    lead_pad = max(12.0, pair_pitch + 6.0)
+    avail_span = span - 2.0 * lead_pad
+    if avail_span < max(44.0, 2.5 * pair_pitch + 16.0):
+        return None
+
+    lat_mid = 0.5 * (lat_p + lat_n)
+    # Centerline trapezoid wave parameters chosen analytically so EVERY inner-leg offset segment
+    # (45° miter bevel, flat crest, vertical riser, trough) stays >= 10.5 mil (zero P18 sawtooth!)
+    # and inner-side ±hp_pair miters NEVER fold!
+    sqrt2 = math.sqrt(2.0)
+    miter_shrink = 2.0 * hp_pair * (sqrt2 - 1.0)
+    c = max(10.5, round((12.4 + miter_shrink) / sqrt2, 2))
+    flat = max(13.0, round(12.4 + miter_shrink, 2))
+    bump_span = 4.0 * c + flat
+    gap_span = max(16.0, round(12.5 + miter_shrink + max(clr, pair_gap), 2))
+    unit_pitch = bump_span + gap_span
+    max_bumps = max(1, int((avail_span + gap_span) // unit_pitch))
+    if max_bumps < 1 or bump_span > avail_span:
+        return None
+
+    const_loss = 4.0 * c * (2.0 - sqrt2)
+    eff_max_amp = max(float(max_amp), 2.0 * c + 26.0 + miter_shrink)
+    eff_min_amp = max(float(min_amp), 2.0 * c + 12.4 + miter_shrink)
+    own_pair = {seg_p.net, seg_n.net}
+    min_pair_cc = avg_w + max(2.5, min(pair_gap - 0.35, clr))
+
+    # Try cleanest wave counts (fewest uniform bumps fitting `[eff_min_amp, eff_max_amp]`) on both sides `±N`
+    gain_nom = max(10.0, 2.0 * min(eff_max_amp, eff_min_amp + 14.0) - const_loss)
+    n_ideal = max(1, min(max_bumps, int(math.ceil(delta_mil / gain_nom))))
+    wave_cands = list(
+        dict.fromkeys(
+            w_n
+            for w_n in (
+                n_ideal,
+                n_ideal + 1,
+                n_ideal + 2,
+                max(1, n_ideal - 1),
+                1, 2, 3, 4, 6, 8, 10, 12,
+            )
+            if 1 <= w_n <= max_bumps
+        )
+    )
+
+    best_sol: tuple[float, list[TrackSpec], list[TrackSpec], float] | None = None
+    for side in (1.0, -1.0):
+        for n_bumps in wave_cands:
+            total_used = n_bumps * bump_span + max(0, n_bumps - 1) * gap_span
+            if total_used > avail_span + 1e-3:
+                continue
+            amp_raw = (delta_mil / n_bumps + const_loss) / 2.0
+            amp = max(eff_min_amp, min(eff_max_amp, amp_raw))
+            if amp < 2.0 * c + 1.5:
+                continue
+
+            s_cur = s_lo + 0.5 * (span - total_used)
+
+            def _c_pt(s_val: float, n_off: float, _side: float = side) -> tuple[float, float]:
+                lat_val = lat_mid + n_off * _side
+                return (round(ux * s_val + nx * lat_val, 3), round(uy * s_val + ny * lat_val, 3))
+
+            c_pts: list[tuple[float, float]] = [_c_pt(s_lo, 0.0)]
+            for bi in range(n_bumps):
+                c_pts.append(_c_pt(s_cur, 0.0))
+                c_pts.append(_c_pt(s_cur + c, c))
+                if amp - 2.0 * c > 0.2:
+                    c_pts.append(_c_pt(s_cur + c, amp - c))
+                c_pts.append(_c_pt(s_cur + 2.0 * c, amp))
+                c_pts.append(_c_pt(s_cur + 2.0 * c + flat, amp))
+                if amp - 2.0 * c > 0.2:
+                    c_pts.append(_c_pt(s_cur + 3.0 * c + flat, amp - c))
+                c_pts.append(_c_pt(s_cur + 3.0 * c + flat, c))
+                c_pts.append(_c_pt(s_cur + 4.0 * c + flat, 0.0))
+                s_cur += bump_span + (gap_span if bi + 1 < n_bumps else 0.0)
+            c_pts.append(_c_pt(s_hi, 0.0))
+            c_pts = _merge_collinear(c_pts)
+
+            # Offset centerline analytically by ±hp_pair to form constant-gap twin coupled trombones!
+            p_mid_pts = _offset_polyline(c_pts, sgn_p * hp_pair)
+            n_mid_pts = _offset_polyline(c_pts, -sgn_p * hp_pair)
+            p_full = _merge_collinear([p_a, *p_mid_pts, p_b])
+            n_full = _merge_collinear([n_a, *n_mid_pts, n_b])
+            if n_rev:
+                n_full.reverse()
+            if len(p_full) < 2 or len(n_full) < 2:
+                continue
+
+            # Verify strict octilinearity on every emitted segment
+            if not (
+                all(_is_octilinear_seg(a, b, tol_deg=1.5) for a, b in zip(p_full, p_full[1:], strict=False))
+                and all(_is_octilinear_seg(a, b, tol_deg=1.5) for a, b in zip(n_full, n_full[1:], strict=False))
+            ):
+                continue
+
+            p_segs = [
+                TrackSpec(seg_p.net, lid, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg_p.width, seg_p.locked)
+                for a, b in zip(p_full, p_full[1:], strict=False)
+                if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.08
+            ]
+            n_segs = [
+                TrackSpec(seg_n.net, lid, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg_n.width, seg_n.locked)
+                for a, b in zip(n_full, n_full[1:], strict=False)
+                if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.08
+            ]
+            if not p_segs or not n_segs:
+                continue
+
+            # Check foreign clearance on BOTH legs
+            if not all(obs.seg_clear(s.x1, s.y1, s.x2, s.y2, lid, s.width, own_pair, clr=clr) for s in (*p_segs, *n_segs)):
+                continue
+
+            # Check inter-leg clearance & zero crossing across all P vs N segments
+            pair_ok = True
+            for sp in p_segs:
+                for sn in n_segs:
+                    if _seg_to_seg_dist(sp.x1, sp.y1, sp.x2, sp.y2, sn.x1, sn.y1, sn.x2, sn.y2) < min_pair_cc:
+                        pair_ok = False
+                        break
+                if not pair_ok:
+                    break
+            if not pair_ok:
+                continue
+
+            added_p = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in p_segs) - lp
+            added_n = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in n_segs) - ln
+            if added_p <= 1.0 or added_n <= 1.0 or abs(added_p - added_n) > 1.8:
+                continue
+            avg_added = 0.5 * (added_p + added_n)
+            err = abs(avg_added - delta_mil)
+            if best_sol is None or err < best_sol[0]:
+                best_sol = (err, p_segs, n_segs, avg_added)
+            if err <= 2.5:
+                return p_segs, n_segs, avg_added
+
+    if best_sol is not None:
+        return best_sol[1], best_sol[2], best_sol[3]
+    return None
+
+
+def tune_coupled_diff_pair_common_mode(
+    pcb: ParsedPcb,
+    tracks: list[TrackSpec],
+    vias: list[ViaSpec],
+    pos_net: str,
+    neg_net: str,
+    delta_mil: float,
+    *,
+    clearance_mil: float = 4.5,
+    max_amp_mil: float = 52.0,
+) -> tuple[list[TrackSpec], float]:
+    """Tune common-mode length of a coupled differential pair `(pos_net, neg_net)` by `delta_mil` without breaking coupling."""
+    cur_tracks = list(tracks)
+    total_added = 0.0
+    rem = float(delta_mil)
+    if rem <= 2.0:
+        return cur_tracks, 0.0
+
+    for _pass in range(6):
+        if rem <= 2.0:
+            break
+        obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
+        p_idxs = [i for i, t in enumerate(cur_tracks) if t.net == pos_net]
+        n_idxs = [i for i, t in enumerate(cur_tracks) if t.net == neg_net]
+        # Rank parallel coupled straight segment pairs longest-overlap-first
+        pair_cands: list[tuple[float, int, int]] = []
+        for ip in p_idxs:
+            sp = cur_tracks[ip]
+            lp = math.hypot(sp.x2 - sp.x1, sp.y2 - sp.y1)
+            if lp < 70.0:
+                continue
+            ux, uy = (sp.x2 - sp.x1) / lp, (sp.y2 - sp.y1) / lp
+            nx, ny = -uy, ux
+            lat_p = sp.x1 * nx + sp.y1 * ny
+            sp0, sp1 = sp.x1 * ux + sp.y1 * uy, sp.x2 * ux + sp.y2 * uy
+            for in_ in n_idxs:
+                sn = cur_tracks[in_]
+                if sn.layer_id != sp.layer_id:
+                    continue
+                ln = math.hypot(sn.x2 - sn.x1, sn.y2 - sn.y1)
+                if ln < 70.0:
+                    continue
+                if abs(ux * (sn.x2 - sn.x1) / ln + uy * (sn.y2 - sn.y1) / ln) < 0.995:
+                    continue
+                lat_n = sn.x1 * nx + sn.y1 * ny
+                pp = abs(lat_p - lat_n)
+                if not (0.5 * (sp.width + sn.width) + 2.0 <= pp <= 32.0):
+                    continue
+                sn0_raw, sn1_raw = sn.x1 * ux + sn.y1 * uy, sn.x2 * ux + sn.y2 * uy
+                ov = min(sp1, max(sn0_raw, sn1_raw)) - max(sp0, min(sn0_raw, sn1_raw))
+                if ov >= 75.0:
+                    pair_cands.append((ov, ip, in_))
+        pair_cands.sort(key=lambda z: -z[0])
+        did_add = False
+        for _ov, ip, in_ in pair_cands:
+            res = _meander_coupled_pair_common_mode(
+                cur_tracks[ip], cur_tracks[in_], rem, obs, clr=clearance_mil, max_amp=max_amp_mil
+            )
+            if res is None:
+                continue
+            p_new, n_new, added = res
+            # Replace both segment indices cleanly (highest index first so indices stay valid!)
+            hi_i, lo_i = (ip, in_) if ip > in_ else (in_, ip)
+            hi_rep, lo_rep = (p_new, n_new) if ip > in_ else (n_new, p_new)
+            cur_tracks = cur_tracks[:hi_i] + hi_rep + cur_tracks[hi_i + 1 :]
+            cur_tracks = cur_tracks[:lo_i] + lo_rep + cur_tracks[lo_i + 1 :]
+            total_added += added
+            rem = max(0.0, rem - added)
+            did_add = True
+            break
+        if not did_add:
+            break
+    return cur_tracks, total_added
+
+
 def tune_length_groups(
     pcb: ParsedPcb,
     tracks: list[TrackSpec],
@@ -3452,7 +4010,12 @@ def tune_length_groups(
     *,
     clearance_mil: float = 5.0,
 ) -> tuple[list[TrackSpec], list[dict[str, Any]]]:
-    """Insert collision-free `135°` multi-wave meanders to equalize high-speed parallel bus length groups."""
+    """Insert collision-free `135°` multi-wave meanders to equalize high-speed parallel bus & inter-pair MIPI/DDR length groups.
+
+    Automatically detects coupled differential pairs (`P/N`, `DP/DN`, etc.) inside a length group and
+    tunes them with **common-mode coupled twin-track trombones** so inter-pair skew converges without
+    reducing differential coupling or introducing intra-pair skew!
+    """
     if not groups:
         return tracks, []
 
@@ -3461,6 +4024,26 @@ def tune_length_groups(
 
     def _net_len(tracks_list: list[TrackSpec], net_k: str) -> float:
         return sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in tracks_list if t.net == net_k)
+
+    def _discover_group_diff_pairs(net_list: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+        net_set_u = {n.upper(): n for n in net_list}
+        paired: set[str] = set()
+        dp_out: list[tuple[str, str]] = []
+        for n in net_list:
+            if n in paired:
+                continue
+            nu = n.upper()
+            for s_pos, s_neg in DIFF_SUFFIX_PAIRS:
+                if nu.endswith(s_pos):
+                    mate_u = nu[: len(nu) - len(s_pos)] + s_neg
+                    mate = net_set_u.get(mate_u)
+                    if mate and mate != n and mate not in paired:
+                        dp_out.append((n, mate))
+                        paired.add(n)
+                        paired.add(mate)
+                        break
+        singles = [n for n in net_list if n not in paired]
+        return dp_out, singles
 
     for grp in groups:
         grp_nets = [n for n in grp.nets if any(t.net == n for t in cur_tracks)]
@@ -3479,6 +4062,7 @@ def tune_length_groups(
                     "new_spread_mil": round(old_spread, 2),
                     "converged": True,
                     "tuned_nets": 0,
+                    "coupled_pairs_tuned": 0,
                 }
             )
             continue
@@ -3494,10 +4078,40 @@ def tune_length_groups(
             target_len = min(target_len, grp.max_length_mil)
 
         tuned_cnt = 0
-        obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
+        coupled_pairs_tuned = 0
         eff_tol = min(grp.max_skew_mil * 0.75, max(2.5, grp.max_skew_mil * 0.5))
         eff_min_amp = 12.0
-        for net_k in sorted(grp_nets, key=lambda n: lens_before[n]):
+
+        # 1) Common-mode coupled trombone tuning for differential pairs (e.g. MIPI/LPDDR4 DQS/CLK inter-pair skew!)
+        grp_dps, grp_singles = _discover_group_diff_pairs(grp_nets)
+        fallback_singles: list[str] = []
+        for pos_n, neg_n in sorted(grp_dps, key=lambda pn: 0.5 * (lens_before[pn[0]] + lens_before[pn[1]])):
+            avg_cur = 0.5 * (_net_len(cur_tracks, pos_n) + _net_len(cur_tracks, neg_n))
+            deficit_cm = target_len - avg_cur
+            if deficit_cm <= eff_tol:
+                continue
+            cur_tracks, cm_added = tune_coupled_diff_pair_common_mode(
+                pcb,
+                cur_tracks,
+                vias,
+                pos_n,
+                neg_n,
+                deficit_cm,
+                clearance_mil=clearance_mil,
+                max_amp_mil=52.0,
+            )
+            if cm_added > 1.0:
+                coupled_pairs_tuned += 1
+                tuned_cnt += 2
+            else:
+                # If these P/N nets are unlocked and uncoupled (e.g. standalone single-ended traces),
+                # fall back to standard single-ended serpentine tuning so group skew still converges.
+                if not any(t.locked for t in cur_tracks if t.net in (pos_n, neg_n)):
+                    fallback_singles.extend((pos_n, neg_n))
+
+        # 2) Single-ended parallel bus traces (DQ/CA/FMC/RGMII + uncoupled fallback P/N traces)
+        obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
+        for net_k in sorted([*grp_singles, *fallback_singles], key=lambda n: lens_before[n]):
             deficit = target_len - _net_len(cur_tracks, net_k)
             if deficit <= eff_tol:
                 continue
@@ -3547,6 +4161,7 @@ def tune_length_groups(
                 "min_mm": round(min(lens_after.values()) * MIL_TO_MM, 2),
                 "max_mm": round(max(lens_after.values()) * MIL_TO_MM, 2),
                 "tuned_nets": tuned_cnt,
+                "coupled_pairs_tuned": coupled_pairs_tuned,
             }
         )
 

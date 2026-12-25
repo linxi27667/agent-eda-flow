@@ -22,29 +22,52 @@ from typing import Any
 GND_NETS = {"GND", "AGND", "PGND", "DGND", "EARTH", "PE", "CHASSIS"}
 
 REGULATOR_VREF_TABLE: list[tuple[re.Pattern[str], float, str]] = [
-    (re.compile(r"TPS54360|TPS54331|TPS54560|MP1584|MP2359|MP2451|MP2459", re.IGNORECASE), 0.800, "Buck 0.80V Vref"),
+    (re.compile(r"TPS54360|TPS54331|TPS54560|TPS6213\d|TPS62140|TPS62150|MP1584|MP2359|MP2451|MP2459", re.IGNORECASE), 0.800, "Buck 0.80V Vref"),
     (re.compile(r"TPS54202|TPS562200|TPS563200", re.IGNORECASE), 0.768, "Buck 0.768V Vref"),
     (re.compile(r"MIC29302|MIC29502|MIC29152", re.IGNORECASE), 1.240, "LDO 1.24V Vref"),
     (re.compile(r"AMS1117|TLV1117|LM1117|LD1117|LM317", re.IGNORECASE), 1.250, "LDO 1.25V Vref"),
     (re.compile(r"LM2596|LM2576|XL4015|XL1509", re.IGNORECASE), 1.230, "Buck 1.23V Vref"),
-    (re.compile(r"SY8089|SY8088|MT2492|TLV62569|AP63200", re.IGNORECASE), 0.600, "Buck 0.60V Vref"),
+    (re.compile(r"SY8089|SY8088|SY8113|MP8759|MT2492|TLV62569|AP63200", re.IGNORECASE), 0.600, "Buck 0.60V Vref"),
 ]
 
 FIXED_LDO_VOUT_TABLE: list[tuple[re.Pattern[str], float]] = [
-    (re.compile(r"(AMS1117|TLV1117|LM1117|LD1117)[-_.]?3\.?3|ME6217C33|HT7333|XC6206P33|RT9013[-_]?33", re.IGNORECASE), 3.3),
+    (re.compile(r"(AMS1117|TLV1117|LM1117|LD1117)[-_.]?3\.?3|ME6217C33|HT7333|XC6206P33|RT9013[-_]?33|LP5907(?:[A-Z]{2,4})?[-_.]?3\.?3", re.IGNORECASE), 3.3),
     (re.compile(r"(AMS1117|TLV1117|LM1117)[-_.]?5\.?0|78M05|L7805|HT7550", re.IGNORECASE), 5.0),
-    (re.compile(r"(AMS1117|TLV1117)[-_.]?1\.?8|RT9013[-_]?18|XC6206P18", re.IGNORECASE), 1.8),
-    (re.compile(r"(AMS1117|TLV1117)[-_.]?1\.?2", re.IGNORECASE), 1.2),
+    (re.compile(r"LP5907(?:[A-Z]{2,4})?[-_.]?3\.?0", re.IGNORECASE), 3.0),
+    (re.compile(r"LP5907(?:[A-Z]{2,4})?[-_.]?2\.?8", re.IGNORECASE), 2.8),
+    (re.compile(r"(AMS1117|TLV1117)[-_.]?1\.?8|RT9013[-_]?18|XC6206P18|LP5907(?:[A-Z]{2,4})?[-_.]?1\.?8", re.IGNORECASE), 1.8),
+    (re.compile(r"(AMS1117|TLV1117)[-_.]?1\.?2|LP5907(?:[A-Z]{2,4})?[-_.]?1\.?2", re.IGNORECASE), 1.2),
 ]
 
 RAIL_VOLTAGE_HINTS: list[tuple[re.Pattern[str], float]] = [
+    (re.compile(r"(?:^|[_-])(?:NEG|N|VEE|AVEE)[_-]?15V|^-15V", re.IGNORECASE), -15.0),
+    (re.compile(r"(?:^|[_-])(?:NEG|N|VEE|AVEE)[_-]?12V|^-12V", re.IGNORECASE), -12.0),
+    (re.compile(r"(?:^|[_-])(?:NEG|N|VEE|AVEE)[_-]?5V|^-5V", re.IGNORECASE), -5.0),
+    (re.compile(r"(?:^|[_-])(?:NEG|N|VEE|AVEE)[_-]?3V3|^-3\.?3V", re.IGNORECASE), -3.3),
     (re.compile(r"24V", re.IGNORECASE), 24.0),
     (re.compile(r"12V", re.IGNORECASE), 12.0),
     (re.compile(r"(5V|VBUS)", re.IGNORECASE), 5.0),
     (re.compile(r"3V8|3\.8V|VBAT", re.IGNORECASE), 3.8),
     (re.compile(r"3V3|3\.3V", re.IGNORECASE), 3.3),
+    (re.compile(r"2V8|2\.8V", re.IGNORECASE), 2.8),
+    (re.compile(r"2V5|2\.5V", re.IGNORECASE), 2.5),
     (re.compile(r"1V8|1\.8V", re.IGNORECASE), 1.8),
+    (re.compile(r"1V5|1\.5V", re.IGNORECASE), 1.5),
+    (re.compile(r"1V35|1\.35V", re.IGNORECASE), 1.35),
     (re.compile(r"1V2|1\.2V", re.IGNORECASE), 1.2),
+    (re.compile(r"1V1|1\.1V", re.IGNORECASE), 1.1),
+    (re.compile(r"0V9|0\.9V", re.IGNORECASE), 0.9),
+    (re.compile(r"0V85|0\.85V", re.IGNORECASE), 0.85),
+    (re.compile(r"0V8|0\.8V", re.IGNORECASE), 0.8),
+    (re.compile(r"0V75|0\.75V", re.IGNORECASE), 0.75),
+    (re.compile(r"0V6|0\.6V", re.IGNORECASE), 0.6),
+    (re.compile(r"0V55|0\.55V", re.IGNORECASE), 0.55),
+]
+
+RK806_DEFAULT_RAIL_HINTS: list[tuple[re.Pattern[str], float]] = [
+    (re.compile(r"VDD_CPU_BIG[01]|VDD_CPU_LIT|VDD_DDR(?!Q|2)", re.IGNORECASE), 0.85),
+    (re.compile(r"VDD_GPU|VDD_NPU|VDD_LOG|VDD_VDENC", re.IGNORECASE), 0.75),
+    (re.compile(r"VDDQ_DDR|VDD2_DDR|VDD_DDR_S0", re.IGNORECASE), 1.1),
 ]
 
 PROTECTION_MPN_RE = re.compile(
@@ -255,25 +278,221 @@ def solve_schematic_physics(enet: dict[str, Any]) -> dict[str, Any]:
 
     for n in net_to_parts:
         v_hint = infer_rail_voltage(n)
-        if v_hint is not None and v_hint > 0.0:
+        if v_hint is not None and abs(v_hint) > 0.0:
             rail_voltages[n] = v_hint
 
-    # 1. Regulator Feedback Dividers (`FB` / `ADJ`) & Fixed-Output LDO Propagation
+    # 1. Regulator Feedback Dividers (`FB` / `ADJ`), Fixed-Output LDOs, LM27762 Dual-Rail, TPS51200 VTT & RK806 PMIC
     used_divider_nodes: set[str] = set()
     for u_des, ic in ics.items():
-        # Check fixed-output LDOs first
-        fixed_match = next((v for pat, v in FIXED_LDO_VOUT_TABLE if pat.search(ic["mpn"])), None)
+        mpn_ic = ic["mpn"]
+
+        # 1a. Dual +/- Charge-Pump + LDO: LM27762 (`FB+` Vref=+1.20V, `FB-` Vref=-1.22V)
+        if re.search(r"LM27762", mpn_ic, re.IGNORECASE):
+            for _pno, pname, fb_net in ic["pins"]:
+                pn_u = pname.strip().upper()
+                fn_u = fb_net.strip().upper()
+                is_fb_pos = bool(re.match(r"^(?:FB\+|FBP|FB_?POS|FB_?P)$", pn_u) or re.search(r"(?:^|_)FB_?(?:POS|P)(?:$|_)", fn_u))
+                is_fb_neg = bool(re.match(r"^(?:FB-|FBN|FB_?NEG|FB_?N)$", pn_u) or re.search(r"(?:^|_)FB_?(?:NEG|N)(?:$|_)", fn_u))
+                if not (is_fb_pos or is_fb_neg):
+                    continue
+                if fn_u in GND_NETS:
+                    continue
+                vref_lm = -1.220 if is_fb_neg else 1.200
+                r_connected = [
+                    (r_des, r_info, r_info["nets"][1] if r_info["nets"][0] == fb_net else r_info["nets"][0])
+                    for r_des, r_info in resistors.items()
+                    if fb_net in r_info["nets"]
+                ]
+                r_gnd = [(rd, ri, onet) for rd, ri, onet in r_connected if onet.upper() in GND_NETS]
+                r_top = [(rd, ri, onet) for rd, ri, onet in r_connected if onet.upper() not in GND_NETS]
+                if len(r_gnd) == 1 and len(r_top) == 1:
+                    used_divider_nodes.add(fb_net)
+                    rt_des, rt_info, out_rail = r_top[0]
+                    rb_des, rb_info, _ = r_gnd[0]
+                    vout = vref_lm * (1.0 + rt_info["val"] / rb_info["val"])
+                    expected_v = infer_rail_voltage(out_rail)
+                    if expected_v is not None and is_fb_neg and expected_v > 0:
+                        expected_v = -expected_v
+                    status = "ok"
+                    if expected_v is not None and abs(expected_v) > 0.0 and abs(abs(vout) - abs(expected_v)) / abs(expected_v) > 0.08:
+                        status = "error"
+                        findings.append(
+                            {
+                                "severity": "error",
+                                "category": "REGULATOR_VOUT_MISMATCH",
+                                "item": f"{u_des} ({rt_des}/{rb_des})",
+                                "msg": f"{u_des} ({mpn_ic}) feedback {rt_des}={rt_info['raw']} / {rb_des}={rb_info['raw']} produces Vout={vout:.2f}V, mismatching rail '{out_rail}' ({expected_v:.2f}V)!",
+                            }
+                        )
+                    else:
+                        rail_voltages[out_rail] = round(vout, 3)
+                    regulators_solved.append(
+                        {
+                            "ic": u_des,
+                            "mpn": mpn_ic,
+                            "type": "LM27762 Negative LDO -1.22V Vref" if is_fb_neg else "LM27762 Positive LDO +1.20V Vref",
+                            "fb_net": fb_net,
+                            "output_rail": out_rail,
+                            "r_top": f"{rt_des} ({rt_info['raw']})",
+                            "r_bot": f"{rb_des} ({rb_info['raw']})",
+                            "computed_vout_v": round(vout, 3),
+                            "expected_rail_v": expected_v,
+                            "status": status,
+                        }
+                    )
+            continue
+
+        # 1b. DDR VTT Termination LDO: TPS51200 (`VTT = 0.5 * VDDQ`, `REFOUT = REFIN`)
+        if re.search(r"TPS51200", mpn_ic, re.IGNORECASE):
+            vldoin_v: float | None = None
+            refin_v: float | None = None
+            vtt_net: str | None = None
+            refout_net: str | None = None
+            for _pno, pname, pnet in ic["pins"]:
+                pn_u = pname.strip().upper()
+                if pn_u in {"VLDOIN", "VDDQ", "VDDQSNS"} and pnet.upper() not in GND_NETS:
+                    vv = rail_voltages.get(pnet) or infer_rail_voltage(pnet)
+                    if vv and vv > 0.0:
+                        vldoin_v = vv
+                elif pn_u == "REFIN" and pnet.upper() not in GND_NETS:
+                    # Check if REFIN has a resistor divider from VDDQ to GND
+                    r_conn_ref = [
+                        (r_des, r_info, r_info["nets"][1] if r_info["nets"][0] == pnet else r_info["nets"][0])
+                        for r_des, r_info in resistors.items()
+                        if pnet in r_info["nets"]
+                    ]
+                    rg_ref = [(rd, ri, onet) for rd, ri, onet in r_conn_ref if onet.upper() in GND_NETS]
+                    rt_ref = [(rd, ri, onet) for rd, ri, onet in r_conn_ref if onet.upper() not in GND_NETS]
+                    if len(rg_ref) == 1 and len(rt_ref) == 1:
+                        used_divider_nodes.add(pnet)
+                        src_v = rail_voltages.get(rt_ref[0][2]) or infer_rail_voltage(rt_ref[0][2])
+                        if src_v and src_v > 0.0:
+                            refin_v = src_v * (rg_ref[0][1]["val"] / (rt_ref[0][1]["val"] + rg_ref[0][1]["val"]))
+                    else:
+                        rv_dir = rail_voltages.get(pnet) or infer_rail_voltage(pnet)
+                        if rv_dir and rv_dir > 0.0:
+                            refin_v = rv_dir
+                elif pn_u in {"VO", "VTT", "VOUT"} and pnet.upper() not in GND_NETS:
+                    vtt_net = pnet
+                elif pn_u == "REFOUT" and pnet.upper() not in GND_NETS:
+                    refout_net = pnet
+            solved_vtt = refin_v if refin_v is not None else (0.5 * vldoin_v if vldoin_v is not None else None)
+            if solved_vtt is not None and vtt_net:
+                expected_vtt = infer_rail_voltage(vtt_net)
+                status_vtt = "ok"
+                if expected_vtt and abs(solved_vtt - expected_vtt) / expected_vtt > 0.08:
+                    status_vtt = "error"
+                    findings.append(
+                        {
+                            "severity": "error",
+                            "category": "REGULATOR_VOUT_MISMATCH",
+                            "item": f"{u_des} (VTT)",
+                            "msg": f"{u_des} ({mpn_ic}) produces VTT={solved_vtt:.3f}V (0.5*VDDQ), mismatching rail '{vtt_net}' ({expected_vtt:.3f}V)!",
+                        }
+                    )
+                else:
+                    rail_voltages[vtt_net] = round(solved_vtt, 3)
+                if refout_net:
+                    rail_voltages.setdefault(refout_net, round(solved_vtt, 3))
+                regulators_solved.append(
+                    {
+                        "ic": u_des,
+                        "mpn": mpn_ic,
+                        "type": "DDR VTT Termination LDO (0.5 * VDDQ)",
+                        "fb_net": "REFIN",
+                        "output_rail": vtt_net,
+                        "r_top": "",
+                        "r_bot": "",
+                        "computed_vout_v": round(solved_vtt, 3),
+                        "expected_rail_v": expected_vtt,
+                        "status": status_vtt,
+                    }
+                )
+            continue
+
+        # 1c. Rockchip Multi-Buck/LDO Programmable PMIC: RK806 (`RK806-1`, `RK806-2`)
+        if re.search(r"RK806", mpn_ic, re.IGNORECASE):
+            pmic_rails: dict[str, float] = {}
+            ind_adj: dict[str, list[str]] = {}
+            for na, nb in pass_through_edges:
+                ind_adj.setdefault(na, []).append(nb)
+                ind_adj.setdefault(nb, []).append(na)
+            for _pno, pname, pnet in ic["pins"]:
+                pn_u = pname.strip().upper()
+                if pnet.upper() in GND_NETS:
+                    continue
+                cand_rails: list[str] = []
+                if re.match(r"^(?:FB\d+|PLDO\d+|NLDO\d+|LDO\d+)$", pn_u):
+                    cand_rails.append(pnet)
+                elif re.match(r"^SW\d+$", pn_u):
+                    cand_rails.extend(ind_adj.get(pnet, []))
+                for cr in cand_rails:
+                    if cr.upper() in GND_NETS or NON_RAIL_SIGNAL_RE.search(cr):
+                        continue
+                    v_cr = rail_voltages.get(cr) or infer_rail_voltage(cr)
+                    if v_cr is None:
+                        v_cr = next((v for pat, v in RK806_DEFAULT_RAIL_HINTS if pat.search(cr)), None)
+                    if v_cr is not None and v_cr > 0.0:
+                        rail_voltages[cr] = round(v_cr, 3)
+                        pmic_rails[cr] = round(v_cr, 3)
+            if pmic_rails:
+                regulators_solved.append(
+                    {
+                        "ic": u_des,
+                        "mpn": mpn_ic,
+                        "type": "Multi-Buck/LDO PMIC (SPI/I2C programmable)",
+                        "fb_net": "KELVIN_SENSE",
+                        "output_rail": ", ".join(sorted(pmic_rails)[:6]),
+                        "r_top": "",
+                        "r_bot": "",
+                        "computed_vout_v": next(iter(pmic_rails.values())),
+                        "expected_rail_v": None,
+                        "rails": dict(sorted(pmic_rails.items())),
+                        "status": "ok",
+                    }
+                )
+            continue
+
+        # Check fixed-output LDOs next (AMS1117/TLV1117/ME6217/LP5907/etc.)
+        fixed_match = next((v for pat, v in FIXED_LDO_VOUT_TABLE if pat.search(mpn_ic)), None)
         if fixed_match is not None:
             for _pno, pname, pnet in ic["pins"]:
                 if re.search(r"^(V?OUT|OUTPUT)$", pname, re.IGNORECASE) and pnet.upper() not in GND_NETS:
                     rail_voltages.setdefault(pnet, fixed_match)
+                    if re.search(r"LP5907", mpn_ic, re.IGNORECASE):
+                        expected_ldo = infer_rail_voltage(pnet)
+                        ldo_st = "ok"
+                        if expected_ldo and abs(fixed_match - expected_ldo) / expected_ldo > 0.08:
+                            ldo_st = "error"
+                            findings.append(
+                                {
+                                    "severity": "error",
+                                    "category": "REGULATOR_VOUT_MISMATCH",
+                                    "item": f"{u_des} ({mpn_ic})",
+                                    "msg": f"{u_des} ({mpn_ic}) fixed LDO outputs {fixed_match:.2f}V, mismatching rail '{pnet}' ({expected_ldo:.2f}V)!",
+                                }
+                            )
+                        regulators_solved.append(
+                            {
+                                "ic": u_des,
+                                "mpn": mpn_ic,
+                                "type": f"Fixed LDO {fixed_match:.1f}V",
+                                "fb_net": "INTERNAL",
+                                "output_rail": pnet,
+                                "r_top": "",
+                                "r_bot": "",
+                                "computed_vout_v": fixed_match,
+                                "expected_rail_v": expected_ldo,
+                                "status": ldo_st,
+                            }
+                        )
 
-        vref_match = next(((vref, desc) for pat, vref, desc in REGULATOR_VREF_TABLE if pat.search(ic["mpn"])), None)
+        vref_match = next(((vref, desc) for pat, vref, desc in REGULATOR_VREF_TABLE if pat.search(mpn_ic)), None)
         if not vref_match:
             continue
         vref, reg_desc = vref_match
         for _pno, pname, fb_net in ic["pins"]:
-            if not re.search(r"^(FB|ADJ|VFB|FEEDBACK)$", pname, re.IGNORECASE) and "FB" not in fb_net.upper():
+            if not re.search(r"^(FB[+-]?|FB_?(?:POS|NEG|P|N)|FBP|FBN|ADJ|VFB|FEEDBACK)$", pname, re.IGNORECASE) and "FB" not in fb_net.upper():
                 continue
             if fb_net.upper() in GND_NETS or infer_rail_voltage(fb_net) not in (None, 0.0):
                 continue
