@@ -87,7 +87,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_detect_env",
-        "description": "Detect EasyEDA Pro Desktop CLI (lceda-pro/easyeda-pro), Freerouting/Fastroute, vendored eprj3 v2.2.11, and external workspace root.",
+        "description": "Detect EasyEDA Pro Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11, and external workspace root.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -179,13 +179,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_route",
-        "description": "Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning), headless Freerouting, or hybrid (protects solid GND/PWR planes while routing inner signal layers on 6L+; EasyEDA native client autorouter is FORBIDDEN).",
+        "description": "Rule-driven pure in-house multi-layer (2L/4L/6L/8L+) router via BGA fanout, high-speed coupled diff-pair/bus router, N-layer 45-deg Steiner A* (+ 135-deg length tuning), and multi-layer fine-grid rescue (protects solid GND/PWR planes while routing inner signal layers on 6L+; EasyEDA native and external autorouters are FORBIDDEN).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
+                "engine": {"type": "string", "enum": ["builtin"]},
                 "stackup_code": {"type": "string"},
                 "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
                 "grid_mil": {"type": "number"},
@@ -199,14 +199,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_auto_layout",
-        "description": "Rule-driven end-to-end PCB pipeline (NO EasyEDA native auto-place/auto-route). Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
+        "description": "Rule-driven end-to-end PCB pipeline using the pure in-house N-layer builtin engine (EasyEDA native and external autorouters are FORBIDDEN). Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
+                "engine": {"type": "string", "enum": ["builtin"]},
                 "grid_mil": {"type": "number"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
@@ -277,7 +277,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_ses_import",
-        "description": "Import routed Specctra .ses session (from Freerouting or Fastroute) back into .eprj3 / .epro2.",
+        "description": "Import Specctra .ses interchange file back into .eprj3 / .epro2 (read/import interchange utility only).",
         "inputSchema": {
             "type": "object",
             "properties": {

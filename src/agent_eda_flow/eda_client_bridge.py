@@ -2936,8 +2936,8 @@ def export_project_to_epro2_bytes(
 def run_client_autoroute(project_dir: Path, *, timeout_ms: int = 300_000) -> dict[str, Any]:
     """Forbidden stub: EasyEDA Pro native client auto-routing (`pcb_Document.autoRouting`) and auto-placement are disabled."""
     raise RuntimeError(
-        "Forbidden by project architecture policy: EasyEDA Pro built-in auto-routing (`pcb_Document.autoRouting`) "
-        "and native auto-placement are disabled. Schematic, layout placement (`board-plan.json` / `pcb-place`), "
-        "routing (`builtin` / `freerouting` / `hybrid`), silkscreen, and final layout refinement MUST be driven "
-        "by the AI Agent using project rules and Knowledge Base manuals."
+        "Forbidden by project architecture policy: EasyEDA Pro built-in auto-routing (`pcb_Document.autoRouting`), "
+        "native auto-placement, and external autorouters (Freerouting / Fastroute) are disabled. Schematic, layout "
+        "placement (`board-plan.json` / `pcb-place`), pure in-house routing (`builtin` or AI-authored explicit tracks), "
+        "silkscreen, and final layout refinement MUST be driven by the AI Agent using project rules and Knowledge Base manuals."
     )

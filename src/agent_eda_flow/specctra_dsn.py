@@ -15,11 +15,9 @@ from __future__ import annotations
 
 import math
 import re
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .env_paths import detect_external_autorouters
 from .eprj3_parser import (
     ParsedPcb,
     PcbPad,
@@ -1267,74 +1265,10 @@ def run_freerouting_headless(
     optimizer_passes: int = 0,
     rules_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Invoke headless `Freerouting` JAR or `fastroute` CLI on a `.dsn` file to produce `.ses`."""
-    ar = detect_external_autorouters()
-    if ar.fastroute_bin and freerouting_jar is None:
-        try:
-            proc = subprocess.run(
-                [str(ar.fastroute_bin), str(dsn_path), "-o", str(ses_path)],
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "engine": "fastroute", "returncode": -1, "error": f"timeout_after_{timeout_s}s", "stderr": ""}
-        return {"ok": proc.returncode == 0 and ses_path.is_file(), "engine": "fastroute", "returncode": proc.returncode, "stderr": proc.stderr[-500:]}
-
-    jbin = java_bin or ar.java_bin
-    fjar = freerouting_jar or ar.freerouting_jar
-    if not jbin or not fjar:
-        raise FileNotFoundError(
-            "Headless Freerouting requires Java + freerouting.jar (or fastroute). "
-            "Use `--engine builtin` (zero-dependency 45-deg A*) or pass `--freerouting-jar <path>`."
-        )
-
-    ses_path.parent.mkdir(parents=True, exist_ok=True)
-    eff_rules = rules_path if rules_path is not None else (dsn_path.with_suffix(".rules") if dsn_path.with_suffix(".rules").is_file() else None)
-    cmd = [
-        str(jbin),
-        "-jar",
-        str(fjar),
-        "-de",
-        str(dsn_path),
-    ]
-    if eff_rules is not None and eff_rules.is_file():
-        cmd.extend(["-dr", str(eff_rules)])
-    cmd.extend(
-        [
-            "-do",
-            str(ses_path),
-            "--gui.enabled=false",
-            "--router.fanout.enabled=false",
-            f"--router.optimizer.enabled={'true' if optimizer_passes > 0 else 'false'}",
-            "--router.automatic_neckdown=false",
-            "-da",
-            f"--router.autorouter.max_passes={max_passes}",
-        ]
+    """Permanently disabled: external autorouters (Freerouting / Fastroute) are forbidden by architecture policy."""
+    _ = (dsn_path, ses_path, freerouting_jar, java_bin, max_passes, timeout_s, optimizer_passes, rules_path)
+    raise RuntimeError(
+        "EXTERNAL_AUTOROUTER_FORBIDDEN: External autorouters (Freerouting / Fastroute / Specctra autorouting) "
+        "are permanently disabled by architecture policy. Route exclusively with the pure in-house N-layer "
+        "`builtin` engine (`--engine builtin`) or explicit AI-authored tracks."
     )
-    if optimizer_passes > 0:
-        cmd.append(f"--router.optimizer.max_passes={optimizer_passes}")
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, encoding="utf-8", errors="replace")
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "engine": "freerouting",
-            "returncode": -1,
-            "ses_path": str(ses_path),
-            "error": f"timeout_after_{timeout_s}s",
-            "stderr": f"Freerouting exceeded timeout ({timeout_s}s) on {dsn_path.name}.",
-        }
-    runtime_error = ""
-    if "UnsupportedClassVersionError" in proc.stderr:
-        runtime_error = "The selected Java runtime cannot run this Freerouting JAR. Match the JAR class-file version to the installed JRE."
-    return {
-        "ok": proc.returncode == 0 and ses_path.is_file(),
-        "error": runtime_error,
-        "engine": "freerouting",
-        "returncode": proc.returncode,
-        "ses_path": str(ses_path),
-        "stderr": proc.stderr[-500:],
-    }

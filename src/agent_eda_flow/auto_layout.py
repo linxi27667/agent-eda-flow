@@ -4,7 +4,7 @@ Executes the complete Principal-Hardware-Engineer physical implementation pipeli
   1. Stackup SI Field Profile (`build_stackup_design_profile`: `50Ω` CPWG/Microstrip, `90Ω` USB, `100Ω` ETH/CAN);
   2. Pin-Rotation-Aware (`0°/90°/180°/270°`) SA Auto-Placer + Collinear `Connector -> Fuse/TVS -> IC` Chains
      + 220VAC Creepage Moat + AN2867/SLVA477 Keepout Synthesis (`run_pcb_place_file`);
-  3. Stackup-Width Steiner `45° Octilinear` A* (or headless `Freerouting 2.5.0`) + `135°` Diff Trombone Length Tuning
+  3. Pure In-House N-Layer (`2L/4L/6L/8L+`) BGA/HS + Stackup-Width Steiner `45° Octilinear` A* + `135°` Diff Trombone Length Tuning
      + Post-Route `>=8 mil` Dam Dog-Bone Fanouts + `EP` Thermal Vias + 4-Layer `POUR` Zones (`run_pcb_route_file`);
   4. Courtyard-Aware 8-Slot Zero-Overlap Silkscreen Solver (`run_pcb_silk_file`);
   5. Full Sign-Off Verification: 10-Gate Industrial 4-Layer PCB Auditor + IPC-2152 Power-Integrity / IR-Drop Audit
@@ -57,6 +57,12 @@ def run_autonomous_layout(
     corner_radius_mil: float = 0.0,
 ) -> dict[str, Any]:
     """Compile an unplaced/unrouted `.eprj3` folder, `.epcb2`, or `.epro2` into a fully placed, routed, poured & DRC-verified board."""
+    if engine in {"client", "freerouting", "hybrid"} or engine != "builtin":
+        raise ValueError(
+            f"EXTERNAL_AUTOROUTER_FORBIDDEN: `--engine {engine}` is disabled by architecture policy. "
+            "EasyEDA native auto-routing (`client`) and external autorouters (`freerouting` / `hybrid`) are strictly forbidden. "
+            "Use the pure in-house N-layer engine `--engine builtin`."
+        )
     from .quality_gate import audit_project_quality
 
     design_quality = audit_project_quality(project_path)
@@ -74,9 +80,10 @@ def run_autonomous_layout(
             raise ValueError(
                 f"Requested stackup {stackup_code} disagrees with board plan {board_plan.stackup}"
             )
-        if engine not in {"builtin", "hybrid", "freerouting"}:
+        if engine != "builtin":
             raise ValueError(
-                "Board-plan routing requires engine 'builtin', 'hybrid', or 'freerouting' (when nets list is empty)"
+                f"EXTERNAL_AUTOROUTER_FORBIDDEN: `--engine {engine}` is disabled by architecture policy. "
+                "Board-plan routing requires pure in-house engine 'builtin'."
             )
         return _run_board_plan(
             src,
@@ -378,14 +385,14 @@ def _run_board_plan(
                 dual_side=dual_side,
                 corner_radius_mil=corner_radius_mil,
             )
-            eff_engine = "freerouting" if engine == "freerouting" else "builtin"
+            eff_engine = "builtin"
             result = _route_and_verify(
                 work,
                 placement,
                 plan.stackup,
                 candidate_grid,
                 engine=eff_engine,
-                freerouting_jar=freerouting_jar,
+                freerouting_jar=None,
                 board_plan=plan,
                 with_ground_stitch=with_ground_stitch,
             )
@@ -420,50 +427,6 @@ def _run_board_plan(
                 selected = (rank, work, result, index)
             if result["ok"]:
                 break
-        if engine == "hybrid" and selected is not None and not selected[2]["ok"]:
-            from .env_paths import detect_external_autorouters
-
-            ext = detect_external_autorouters()
-            resolved_jar = freerouting_jar or ext.freerouting_jar
-            if resolved_jar:
-                fr_work = scratch / "attempt-hybrid-fr"
-                shutil.copytree(template, fr_work)
-                fr_place = run_pcb_place_file(fr_work, seed=seed, board_plan=plan)
-                fr_res = _route_and_verify(
-                    fr_work,
-                    fr_place,
-                    plan.stackup,
-                    grid_mil,
-                    engine="hybrid",
-                    freerouting_jar=Path(resolved_jar),
-                    board_plan=plan,
-                    with_ground_stitch=with_ground_stitch,
-                )
-                fr_pcb = parse_pcb_from_docs(load_project_docs(fr_work))
-                fr_intact = fr_pcb.board_outline == source_pcb.board_outline and _pad_assignments(
-                    fr_pcb
-                ) == _pad_assignments(source_pcb)
-                fr_signoff = fr_res["signoff"]
-                fr_signoff["outline_and_pad_nets_preserved"] = fr_intact
-                fr_res["ok"] &= fr_intact
-                fr_drc = fr_signoff["eprj3_gates"]["drc"]
-                fr_drc_score = fr_drc.get("score") if isinstance(fr_drc, dict) else None
-                fr_failed = sum(not check["passed"] for check in fr_signoff["board_plan"]["checks"])
-                fr_unrouted = len(fr_res["routing"].get("unrouted") or [])
-                attempts.append(
-                    {
-                        "seed": seed,
-                        "grid_mil": grid_mil,
-                        "engine": "hybrid_freerouting",
-                        "passed": fr_res["ok"],
-                        "unrouted": fr_unrouted,
-                        "drc_score": fr_drc_score,
-                        "failed_plan_checks": fr_failed,
-                    }
-                )
-                fr_rank = (not fr_res["ok"], not fr_intact, fr_failed, -(fr_drc_score or 0), fr_unrouted)
-                if fr_rank < selected[0]:
-                    selected = (fr_rank, fr_work, fr_res, len(attempts) - 1)
         assert selected is not None
         _, work, result, index = selected
         published = work

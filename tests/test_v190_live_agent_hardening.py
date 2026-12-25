@@ -274,18 +274,13 @@ def test_openai_sse_stream_reassembly(monkeypatch: pytest.MonkeyPatch) -> None:
     assert json.loads(msg["tool_calls"][1]["function"]["arguments"]) == {"target_ohm": 50}
 
 
-def test_hybrid_engine_uses_autorouter_info_dataclass(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    import agent_eda_flow.env_paths as ep
-    import agent_eda_flow.pcb_router as pr
-
-    fake_jar = tmp_path / "freerouting.jar"
-    fake_jar.write_text("stub", encoding="utf-8")
-    monkeypatch.setattr(ep, "detect_external_autorouters", lambda: ep.AutorouterInfo(java_bin=None, freerouting_jar=fake_jar, fastroute_bin=None))
-    monkeypatch.setattr(pr, "run_freerouting_headless", lambda *a, **k: {"ok": False, "reason": "stub"})
-
+def test_hybrid_engine_uses_autorouter_info_dataclass(tmp_path: Path) -> None:
     work = tmp_path / "case1_copy"
     shutil.copytree(CASE1_DIR, work)
-    res = run_pcb_route_file(work, engine="hybrid", grid_mil=15.0)
+    for forbidden_engine in ("hybrid", "freerouting", "client"):
+        with pytest.raises(ValueError, match="EXTERNAL_AUTOROUTER_FORBIDDEN"):
+            run_pcb_route_file(work, engine=forbidden_engine, grid_mil=15.0)
+    res = run_pcb_route_file(work, engine="builtin", grid_mil=15.0)
     assert res["ok"] is True
     assert res["routing_completion_pct"] == 100.0
 

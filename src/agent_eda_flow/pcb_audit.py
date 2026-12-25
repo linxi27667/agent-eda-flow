@@ -1392,7 +1392,7 @@ def audit_pcb_geometry(
                     f"Net '{udet['net']}' ({udet['pad_count']} pads) has {udet['islands']} disconnected copper island(s) "
                     f"(tracks={udet['tracks']}, pours={udet['pours']}) — real unrouted airwire!"
                 ),
-                "Run `agent-eda pcb-route --engine hybrid` (or fix congested placement) until unrouted_nets == 0.",
+                "Run `agent-eda pcb-route --engine builtin` (or fix congested placement) until unrouted_nets == 0.",
             )
 
     errors = [f for f in findings if f["severity"] == "error"]

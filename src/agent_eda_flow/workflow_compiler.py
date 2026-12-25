@@ -1584,10 +1584,10 @@ def build_agent_roadmap(
             "phase": 3,
             "id": "PHASE_3_RULE_ROUTING",
             "title": "再根据规则布线（Rule-Driven Multi-Layer 2L–12L Routing & Length Tuning）",
-            "goal": "Decompose 6 co-routing waves per stackup impedance rules (4L outer-copper or 6L+ inner signal layers such as L3 with 14/8 mil JLCPCB free vias while protecting solid GND/PWR planes); support declarative `bus_rivers`, free `layer_directions` (default on 4L/6L+), `via_cost_bias`, `power_direct_drop_vias`, coupled diff pairs, L3 stripline clocks, and post-route strict-45° glossing (EasyEDA native client autorouter STRICTLY FORBIDDEN). Inspect via `pcb-inspect --view aesthetics|timing|islands|layer`.",
+            "goal": "Decompose 6 co-routing waves per stackup impedance rules (4L outer-copper or 6L+ inner signal layers such as L3/L4/L6 with 14/8 mil JLCPCB free vias while protecting solid GND/PWR planes); support declarative `bus_rivers`, free `layer_directions`, `via_cost_bias`, `power_direct_drop_vias`, coupled diff pairs, stripline clocks, and post-route strict-45° glossing via the pure in-house N-layer `builtin` engine (EasyEDA native and external autorouters STRICTLY FORBIDDEN). Inspect via `pcb-inspect --view aesthetics|timing|islands|layer`.",
             "cli_sequence": [
                 "uv run agent-eda route-plan --path <OUT_DIR> --stackup JLC06161H-3313",
-                "uv run agent-eda pcb-route --path <OUT_DIR> --engine hybrid --plan <WORK_DIR>/board-plan.json --stackup JLC06161H-3313",
+                "uv run agent-eda pcb-route --path <OUT_DIR> --engine builtin --plan <WORK_DIR>/board-plan.json --stackup JLC06161H-3313",
                 "uv run agent-eda pcb-pour --path <OUT_DIR> --plan <WORK_DIR>/board-plan.json --split-power",
                 "uv run agent-eda pcb-inspect --path <OUT_DIR> --view aesthetics",
                 "uv run agent-eda pcb-inspect --path <OUT_DIR> --view timing",

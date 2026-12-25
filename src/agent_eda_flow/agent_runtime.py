@@ -428,7 +428,7 @@ def build_system_prompt(
             f"路径：project_dir={pdir} | run_dir={rdir} | {board_line}\n"
             "原则（薄编排 · 厚物理外挂 · 模型完全自主规划）：\n"
             "1. 你拥有全部 53 个确定性 MCP 工具与 Studio 内部工具的自由调用权，可按工程实际自主决定调用顺序、批量查料（`studio_jlc_batch_resolve` 可一次并发解析多颗立创真实引脚）、分模块/多页构建（`eda_sch_build`/`eda_sch_patch`）、拥堵 X 光与解堵（`eda_plan_init(inspect_view=\"congestion\")` / `eda_pcb_place(decongest=true)`）、电源树/SPICE/ECO 差异证明（`eda_audit_netlist`/`eda_export_spice`/`eda_diff_revisions(declared_scope=...)`）。\n"
-            "2. **仅守硬物理与事实底线**：严禁调用嘉立创原生自动布局/自动布线与盲猜引脚/坐标；器件引脚与料号以真实库返回为准；所有数值、DRC/LVS 状态必须源自真实工具结果，未实测项标 `UNMEASURED`。\n"
+            "2. **仅守硬物理与事实底线**：严禁调用嘉立创原生自动布局/自动布线、外部自动布线器（Freerouting/Fastroute）与盲猜引脚/坐标；器件引脚与料号以真实库返回为准；所有数值、DRC/LVS 状态必须源自真实工具结果，未实测项标 `UNMEASURED`。\n"
             "3. 关键电气边界缺失或需人工拍板时，按需使用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
         )
     return (
@@ -441,7 +441,7 @@ def build_system_prompt(
         "用 `eda_sch_build`（推荐 `preset: \"carbon-a4\"`, `passive_package: \"0603\"`, `sheets: [...]`, `parts[{id,mpn,lcsc,value,sheet:1,block,pins}]`, `blocks[{title,sheet:1,parts}]`, `out_dir=\"<project_dir>/board_eprj3\"`, `use_client_lib=false`）编译带黑色虚线模块框的原理图 → "
         "`eda_sch_panel` 补右侧红字 PCB 布局建议面板 → `eda_sch_audit(strict_opc=true, strict_visual=true)` + `eda_pinmux_check` + `eda_solve_physics` → "
         "`eda_plan_init` 规划板框与分区 → `eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)` 规则布局 → "
-        "`eda_pcb_route(engine=\"builtin\"|\"hybrid\"|\"freerouting\", with_fanout_and_pour=true)` 45°/规则布线 → "
+        "`eda_pcb_route(engine=\"builtin\", with_fanout_and_pour=true)` 纯自研多层 45° 规则布线 → "
         "`eda_ground_stitch` 缝合地孔 → `eda_pcb_silk_align` 零压盘丝印对齐 → `eda_pcb_audit`（P1–P15）+ `eda_client_verify(run_sch_drc=true, run_pcb_drc=true, rebuild_pours=true)`。\n"
         "- 已有 `.epro2`/`.eprj3` 板卡：禁止擅自重跑 `eda_sch_build`；直接对 `active_board_path` 执行审计（`eda_pcb_audit` / `eda_audit_power_integrity` / `eda_sch_audit`）或规则重排重布（输出到 `project_dir` 内新路径）。\n"
         "铁律：\n"

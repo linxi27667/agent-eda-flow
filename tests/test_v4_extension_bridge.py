@@ -144,7 +144,7 @@ def test_v4_copilot_presets_tools_parser_and_engine_bridge() -> None:
         "['run_drc_and_dfm_audit','apply_safe_fixes','highlight_and_locate','inspect_schematic_and_export_pins','sync_epro2_to_engine','import_epro2_from_engine'].forEach(n => assert.ok(toolNames.has(n), 'missing tool ' + n));"
         "assert.equal(core.COPILOT_TOOLS, undefined, 'legacy blind-drawing COPILOT_TOOLS must be removed');"
         "assert.ok(core.formatEngineToolLabel('eda_sch_build').includes('Carbon-A4'));"
-        "assert.ok(core.formatEngineToolLabel('eda_pcb_route').includes('Freerouting'));"
+        "assert.ok(core.formatEngineToolLabel('eda_pcb_route').includes('纯自研多层 45°'));"
         "assert.ok(core.formatEngineToolLabel('eda_pcb_audit').includes('15'));"
         "assert.equal(core.formatEngineToolLabel('custom_unknown_tool'), 'custom_unknown_tool');"
         "const pNative = core.parseLlmResponse({choices:[{message:{content:'checking',tool_calls:[{id:'tc1',function:{name:'apply_safe_fixes',arguments:'{\"actions\":[\"fix_microvias\"]}'}}]}}],usage:{total_tokens:42}});"
@@ -166,6 +166,7 @@ def test_v4_extension_forbids_native_autoroute_and_blind_sch_draw() -> None:
         "startAutoRouting",
         "autoRouting",
         "startAutoLayout",
+        "Freerouting",
         "sch_PrimitiveComponent.create",
         "sch_PrimitiveWire.create",
     )

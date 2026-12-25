@@ -2347,7 +2347,7 @@
     eda_sch_panel: "生成右侧红字布局建议面板",
     eda_sch_audit: "原理图 9 门禁视觉审计",
     eda_pcb_place: "规则驱动模块化布局",
-    eda_pcb_route: "规则驱动 45°/Freerouting 布线",
+    eda_pcb_route: "纯自研多层 45° 规则布线",
     eda_pcb_pour_and_fanout: "执行扇出与规范铺铜",
     eda_ground_stitch: "无冲突缝合地孔",
     eda_keepout_gen: "生成晶振/电感禁铺与铣槽",

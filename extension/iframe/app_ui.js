@@ -3190,7 +3190,7 @@
       if (!isEngineConnected()) {
         ui.setMarkdown(
           "### 需要连接本机 AgentEDA-Flow 53 工具引擎\n" +
-          "为保证严格遵循 **Carbon-A4 虚线原理图 → 规则布局 → 45°/Freerouting 布线 → 零压盘丝印 → 原生 DRC** 规范，全流程设计已全部交由本机 Python 引擎执行（彻底禁用盲猜手绘与原生自动布线）。\n\n" +
+          "为保证严格遵循 **Carbon-A4 虚线原理图 → 规则布局 → 纯自研多层 45° 规则布线 → 零压盘丝印 → 原生 DRC** 规范，全流程设计已全部交由本机 Python 引擎执行（彻底禁用盲猜手绘、原生自动布线与外部自动布线器）。\n\n" +
           "启动命令：\n```bash\n" + ENGINE_START_CMD + "\n```\n\n" +
           "> 提示：启动后将终端打印的 `Pairing Token` 填入右上角「配对引擎」。离线模式下仍可使用「一键查错并修收费孔/倒置丝印」「原理图审计 & board_pins.h」及「常用工具」。",
           "warn"

@@ -1837,7 +1837,7 @@
               </span>
               <span class="intent-main">
                 <span class="intent-name" style="display:block;">从当前原理图一键跑 4 层规则 PCB</span>
-                <span class="intent-sub" style="display:block;">零 LLM 依赖（自动 Freerouting / 45°）：规划 → 布局 → 布线 → 地孔 → 丝印 → 导回 PCB</span>
+                <span class="intent-sub" style="display:block;">零 LLM 依赖（纯自研多层 45° 规则布线）：规划 → 布局 → 布线 → 地孔 → 丝印 → 导回 PCB</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1851,7 +1851,7 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">规则驱动重排与 45°/Freerouting 重布</span>
+                <span class="intent-name" style="display:block;">规则驱动重排与纯自研多层 45° 重布</span>
                 <span class="intent-sub" style="display:block;">用 board-plan + 规则路由重布当前板并导回新版本（禁用原生自动布线）</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -2251,7 +2251,7 @@
             <input id="cfgProxyModel" type="text" placeholder="留空则跟随 Studio" />
           </div>
         </div>
-        <div class="notice">连接本机 Python 引擎驱动 53 个确定性工具（Carbon-A4 原理图、规则布局、45°/Freerouting 布线、P1–P15 审计与原生 DRC），支持双向 `.epro2` 同步。</div>
+        <div class="notice">连接本机 Python 引擎驱动 53 个确定性工具（Carbon-A4 原理图、规则布局、纯自研多层 45° 规则布线、P1–P15 审计与原生 DRC），支持双向 `.epro2` 同步。</div>
       </div>
 
       <details class="setup-wizard" id="setupWizardDetails">
