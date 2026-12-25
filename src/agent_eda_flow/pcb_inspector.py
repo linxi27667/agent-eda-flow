@@ -1107,7 +1107,7 @@ def inspect_pcb_spatial(
     if v == "aesthetics":
         from .hs_router import audit_pcb_routing_aesthetics
 
-        return audit_pcb_routing_aesthetics(pcb)
+        return _refine_aesthetics_for_bga_and_meanders(pcb, audit_pcb_routing_aesthetics(pcb))
 
     if v == "congestion":
         return analyze_pcb_congestion(pcb, svg_out=svg_out)
@@ -1187,6 +1187,196 @@ def inspect_pcb_spatial(
             "seam_crossing_count": sp.get("seam_crossing_count", 0),
         },
     }
+
+
+def _is_octilinear_seg_deg(
+    x1: float, y1: float, x2: float, y2: float, tol_deg: float = 2.5
+) -> bool:
+    dx, dy = x2 - x1, y2 - y1
+    if dx == 0.0 and dy == 0.0:
+        return True
+    ang = abs(math.degrees(math.atan2(dy, dx))) % 180.0
+    return any(abs(ang - t) <= tol_deg for t in (0.0, 45.0, 90.0, 135.0, 180.0))
+
+
+def _count_length_tuning_meander_segments(pcb: ParsedPcb) -> int:
+    """Identify short (<10 mil) octilinear segments belonging to intentional tuning meanders."""
+    short_indices_by_net_layer: dict[tuple[str, int], list[int]] = collections.defaultdict(list)
+    by_net_layer: dict[tuple[str, int], list[tuple[int, Any, float]]] = collections.defaultdict(list)
+    for idx, tr in enumerate(pcb.tracks):
+        sl = math.hypot(tr.x2 - tr.x1, tr.y2 - tr.y1)
+        key = (tr.net or "", int(tr.layer_id))
+        by_net_layer[key].append((idx, tr, sl))
+        if sl < 10.0 and _is_octilinear_seg_deg(tr.x1, tr.y1, tr.x2, tr.y2, tol_deg=2.5):
+            short_indices_by_net_layer[key].append(idx)
+
+    def _pt_key(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 2.0)), int(round(y * 2.0)))
+
+    meander_ids: set[int] = set()
+    for key, short_list in short_indices_by_net_layer.items():
+        if not key[0] or len(short_list) < 2:
+            continue
+        items = by_net_layer[key]
+        # Endpoint adjacency over ALL octilinear segments on this (net, layer)
+        ep_map: dict[tuple[int, int], list[tuple[int, Any, float, tuple[int, int]]]] = collections.defaultdict(list)
+        for idx, tr, sl in items:
+            if not _is_octilinear_seg_deg(tr.x1, tr.y1, tr.x2, tr.y2, tol_deg=2.5):
+                continue
+            k1, k2 = _pt_key(tr.x1, tr.y1), _pt_key(tr.x2, tr.y2)
+            ep_map[k1].append((idx, tr, sl, k2))
+            ep_map[k2].append((idx, tr, sl, k1))
+
+        # 1) Connected runs of >= 3 short (<10 mil) octilinear segments
+        short_set = set(short_list)
+        visited: set[int] = set()
+        for s_idx in short_list:
+            if s_idx in visited:
+                continue
+            comp: set[int] = set()
+            stack = [s_idx]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                tr_c = pcb.tracks[cur]
+                for ek in (_pt_key(tr_c.x1, tr_c.y1), _pt_key(tr_c.x2, tr_c.y2)):
+                    for n_idx, _, _, _ in ep_map.get(ek, ()):
+                        if n_idx in short_set and n_idx not in comp:
+                            stack.append(n_idx)
+            visited |= comp
+            if len(comp) >= 3:
+                meander_ids |= comp
+
+        # 2) Hairpin / trombone U-bend caps: short (<10 mil) bridge between two antiparallel legs
+        cap_candidates: set[int] = set()
+        for s_idx in short_list:
+            tr_s = pcb.tracks[s_idx]
+            sl_s = math.hypot(tr_s.x2 - tr_s.x1, tr_s.y2 - tr_s.y1)
+            if sl_s < 0.5:
+                continue
+            ux, uy = (tr_s.x2 - tr_s.x1) / sl_s, (tr_s.y2 - tr_s.y1) / sl_s
+            k1, k2 = _pt_key(tr_s.x1, tr_s.y1), _pt_key(tr_s.x2, tr_s.y2)
+            legs1 = [e for e in ep_map.get(k1, ()) if e[0] != s_idx and e[2] >= 6.0]
+            legs2 = [e for e in ep_map.get(k2, ()) if e[0] != s_idx and e[2] >= 6.0]
+            is_cap = False
+            for _, t1, l1, _ in legs1:
+                # Vector pointing INTO leg1 away from k1
+                if _pt_key(t1.x1, t1.y1) == k1:
+                    v1x, v1y = (t1.x2 - t1.x1) / l1, (t1.y2 - t1.y1) / l1
+                else:
+                    v1x, v1y = (t1.x1 - t1.x2) / l1, (t1.y1 - t1.y2) / l1
+                if abs(v1x * ux + v1y * uy) > 0.75:
+                    continue
+                for _, t2, l2, _ in legs2:
+                    if _pt_key(t2.x1, t2.y1) == k2:
+                        v2x, v2y = (t2.x2 - t2.x1) / l2, (t2.y2 - t2.y1) / l2
+                    else:
+                        v2x, v2y = (t2.x1 - t2.x2) / l2, (t2.y1 - t2.y2) / l2
+                    # Both legs leave the cap in the SAME parallel direction (hairpin U-turn!)
+                    if (v1x * v2x + v1y * v2y) >= 0.90 and abs(v2x * ux + v2y * uy) <= 0.75:
+                        is_cap = True
+                        break
+                if is_cap:
+                    break
+            if is_cap:
+                cap_candidates.add(s_idx)
+        if len(cap_candidates) >= 2:
+            meander_ids |= cap_candidates
+
+    return len(meander_ids)
+
+
+def _scaled_single_layer_target_pct(n_copper_layers: int, bga_max_pin_count: int) -> float:
+    """Scale single-layer track share benchmark gracefully for 8L/10L/12L and dense BGA boards."""
+    if n_copper_layers <= 4:
+        return 68.0
+    if n_copper_layers == 6:
+        return 54.0 if bga_max_pin_count >= 144 else 48.0
+    if n_copper_layers == 8:
+        return 58.0 if bga_max_pin_count >= 144 else 55.0
+    if n_copper_layers == 10:
+        return 60.0 if bga_max_pin_count >= 144 else 57.0
+    return 62.0 if bga_max_pin_count >= 144 else 58.0
+
+
+def _refine_aesthetics_for_bga_and_meanders(pcb: ParsedPcb, raw: dict[str, Any]) -> dict[str, Any]:
+    """Post-process aesthetics metrics to exclude length-tuning meanders and scale 8L-12L BGA targets (`PP16`)."""
+    cu_layers = active_copper_layers(pcb)
+    n_cu = len(cu_layers)
+    bga_max_pins = max(
+        (
+            len(c.pads)
+            for c in pcb.components.values()
+            if "BGA" in (c.footprint_name or "").upper()
+            or "BGA" in (c.mpn or "").upper()
+            or len(c.pads) >= 144
+        ),
+        default=0,
+    )
+    target_layer_pct = _scaled_single_layer_target_pct(n_cu, bga_max_pins)
+    excluded_meanders = _count_length_tuning_meander_segments(pcb)
+
+    if excluded_meanders == 0 and (
+        (n_cu == 4 and target_layer_pct == 68.0)
+        or (n_cu == 6 and target_layer_pct == 48.0)
+        or n_cu < 4
+    ):
+        return raw
+
+    out = dict(raw)
+    tot_t = max(1, int(raw.get("tracks_total") or len(pcb.tracks)))
+    old_jitter = int(raw.get("micro_jitter_tracks") or 0)
+    old_jitter_pct = float(raw.get("micro_jitter_pct") or 0.0)
+    new_jitter = max(0, old_jitter - excluded_meanders)
+    new_jitter_pct = round(100.0 * new_jitter / tot_t, 1)
+
+    max_layer_pct = float(raw.get("max_single_layer_pct") or 0.0)
+    old_score = float(raw.get("aesthetics_score") or 0.0)
+
+    old_layer_pen = (
+        min(18.0, (max_layer_pct - 48.0) * 0.9)
+        if (n_cu >= 6 and max_layer_pct > 48.0)
+        else (min(15.0, (max_layer_pct - 68.0) * 0.8) if (n_cu == 4 and max_layer_pct > 68.0) else 0.0)
+    )
+    new_layer_pen = (
+        min(18.0, (max_layer_pct - target_layer_pct) * 0.9)
+        if (n_cu >= 6 and max_layer_pct > target_layer_pct)
+        else (min(15.0, (max_layer_pct - target_layer_pct) * 0.8) if (n_cu == 4 and max_layer_pct > target_layer_pct) else 0.0)
+    )
+    old_jitter_pen = min(10.0, (old_jitter_pct - 18.0) * 0.5) if old_jitter_pct > 18.0 else 0.0
+    new_jitter_pen = min(10.0, (new_jitter_pct - 18.0) * 0.5) if new_jitter_pct > 18.0 else 0.0
+
+    new_score = round(
+        max(0.0, min(100.0, old_score + (old_layer_pen - new_layer_pen) + (old_jitter_pen - new_jitter_pen))),
+        1,
+    )
+
+    out["aesthetics_score"] = new_score
+    out["micro_jitter_tracks"] = new_jitter
+    out["micro_jitter_pct"] = new_jitter_pct
+    out["excluded_meander_tracks"] = excluded_meanders
+    out["layer_balance_target_pct"] = target_layer_pct
+    out["board_layers"] = n_cu
+    out["bga_max_pin_count"] = bga_max_pins
+
+    recs = list(raw.get("recommendations") or [])
+    if max_layer_pct <= target_layer_pct:
+        recs = [r for r in recs if "rebalance load off BottomLayer" not in r]
+    if new_jitter_pct <= 22.0:
+        recs = [r for r in recs if "straighten sub-10mil micro-jogs" not in r]
+    out["recommendations"] = recs
+
+    bench = dict(raw.get("benchmark_reference") or {})
+    bench["scaled_target"] = {
+        "layers": n_cu,
+        "bga_max_pin_count": bga_max_pins,
+        "max_single_layer_pct": f"<= {target_layer_pct:.1f}%",
+        "excluded_meander_tracks": excluded_meanders,
+    }
+    out["benchmark_reference"] = bench
+    return out
 
 
 def run_pcb_inspect_file(

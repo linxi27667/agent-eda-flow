@@ -223,7 +223,11 @@ def auto_split_multi_unit_parts(
                 "designator": sym.get("designator", "U"), "symbolName": sym.get("name", base_id),
                 "pitch": 100, "halfW": 450, "footprint": dp["footprint"], "units": units,
             }
-            for meta_k in ("lcsc", "supplier", "mpn", "deviceUuid", "pinoutSource", "liveSplitFromSysLib"):
+            for meta_k in (
+                "lcsc", "supplier", "mpn", "deviceUuid", "libraryUuid", "deviceSource",
+                "manufacturer", "description", "supplierFootprint", "footprintName",
+                "pinoutSource", "liveSplitFromSysLib",
+            ):
                 if dp.get(meta_k) is not None:
                     mu_entry[meta_k] = dp[meta_k]
             out_parts.append(mu_entry)
@@ -324,7 +328,11 @@ def auto_split_multi_unit_parts(
             "pinoutSource": dp.get("pinoutSource") or "Verified Multi-Unit Datasheet Symbol",
             "units": units_spec,
         }
-        for meta_k in ("lcsc", "supplier", "mpn", "deviceUuid", "liveSplitFromSysLib"):
+        for meta_k in (
+            "lcsc", "supplier", "mpn", "deviceUuid", "libraryUuid", "deviceSource",
+            "manufacturer", "description", "supplierFootprint", "footprintName",
+            "liveSplitFromSysLib",
+        ):
             if dp.get(meta_k) is not None:
                 mu_part[meta_k] = dp[meta_k]
         out_parts.append(mu_part)
@@ -2322,7 +2330,7 @@ def route_datasheet_schematic_wires(
                             break
                 flag_x = cl[0]["x"]
                 flag_y = bus_y + (15.0 if kind == "up" else -15.0)
-                if all_ok and _seg_is_safe(s_no, net, flag_x, bus_y, flag_x, flag_y, allowed_refs=allow_refs) and _terminal_pos_is_safe(s_no, net, flag_x, flag_y):
+                if all_ok and _seg_is_safe(s_no, net, flag_x, bus_y, flag_x, flag_y, allowed_refs=allow_refs) and _terminal_pos_is_safe(s_no, net, flag_x, flag_y, flag_kind=kind):
                     for p in cl:
                         _add_segment_with_t_splits(s_no, net, p["x"], p["y"], p["x"], bus_y, label=False)
                         wired_pins.add((s_no, p["ref"], p["pin"]))
@@ -2367,11 +2375,34 @@ def route_datasheet_schematic_wires(
                     vclusters[-1].append(p_it)
                 else:
                     vclusters.append([p_it])
+            # Count distinct positive power rails sharing this `(block, col_x, dx_p)` edge so
+            # multi-rail `power: true` units receive distinct horizontal spacing columns per rail
+            # and never trigger `G_SCH9_FLAG_COLLISION`.
+            col_pos_rails = sorted({
+                k_net for (k_b, k_net, k_x, k_dx, k_kind), k_pins in vert_rail_cols.items()
+                if k_b == b_idx and k_x == col_x and k_dx == dx_p and k_kind == "up" and len(k_pins) >= 2
+            })
+            multi_pos_col = (kind == "up" and len(col_pos_rails) >= 2)
+            pos_col_step = (
+                min(120.0, max(55.0, max(len(rn) for rn in col_pos_rails) * 6.5 + 18.0))
+                if multi_pos_col
+                else 15.0
+            )
+            pos_rail_order = sorted(
+                col_pos_rails,
+                key=lambda rn: -max(p["y"] for p in vert_rail_cols[(b_idx, rn, col_x, dx_p, "up")]),
+            ) if multi_pos_col else []
+            pos_slot = pos_rail_order.index(net) if multi_pos_col else 0
+            col_bus_cands = (
+                tuple(25.0 + (pos_slot + extra_i) * pos_col_step for extra_i in range(4))
+                if multi_pos_col
+                else (25.0, 40.0, 55.0, 70.0)
+            )
             for cl in vclusters:
                 if len(cl) < 2:
                     continue
                 allow_refs = {p["ref"] for p in cl}
-                for bus_off in (25.0, 40.0, 55.0, 70.0):
+                for bus_off in col_bus_cands:
                     bus_x = col_x + dx_p * bus_off
                     all_ok = True
                     for p in cl:
@@ -2398,7 +2429,7 @@ def route_datasheet_schematic_wires(
                     flag_y = end_y + (10.0 if kind == "up" else -10.0)
                     if (
                         _seg_is_safe(s_no, net, bus_x, end_y, bus_x, flag_y, allowed_refs=allow_refs, protect_pin_runways=True)
-                        and _terminal_pos_is_safe(s_no, net, bus_x, flag_y, protect_runways=True)
+                        and _terminal_pos_is_safe(s_no, net, bus_x, flag_y, protect_runways=True, flag_kind=kind)
                     ):
                         for p in cl:
                             _add_segment_with_t_splits(s_no, net, p["x"], p["y"], bus_x, p["y"], label=False)
@@ -2498,6 +2529,10 @@ def route_datasheet_schematic_wires(
                 if is_dense_pin_side
                 else (15.0, 25.0, 35.0, 45.0, 55.0)
             )
+            up_rail_step = min(
+                120.0,
+                max(55.0, max((len(rn) for rn, rk, _ in rails_to_trunk if rk == "up"), default=6) * 6.5 + 18.0),
+            )
             for rnet, rkind, rpins in rails_to_trunk:
                 for bus_off in bus_off_cands:
                     if bus_off in used_offs:
@@ -2508,11 +2543,11 @@ def route_datasheet_schematic_wires(
                         if has_vert_top and (top_edge_y - max_side_y) >= 35.0:
                             # Keep left/right power comb flags strictly below the top vertical-pin staircase!
                             trunk_y1 = _snap5(min(top_edge_y - 25.0, max(rpins[-1]["y"] + 15.0, max_side_y + 15.0)))
-                            flag_x = bus_x + dx_p * (30.0 + up_idx * 55.0)
+                            flag_x = bus_x + dx_p * (30.0 + up_idx * up_rail_step)
                             flag_y = trunk_y1 + 5.0
                         else:
                             trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 25.0)
-                            flag_x = bus_x + dx_p * (up_idx * 45.0)
+                            flag_x = bus_x + dx_p * (up_idx * up_rail_step)
                             flag_y = trunk_y1 + 10.0
                         extra_segs = [(bus_x, trunk_y1, flag_x, trunk_y1), (flag_x, trunk_y1, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y1, bus_x, flag_y)]
                     else:
@@ -3146,7 +3181,21 @@ def route_datasheet_schematic_wires(
                             if placed:
                                 break
                     if not placed:
-                        for stub_l in (25.0, 40.0, 55.0, 70.0, 85.0, 100.0, 115.0, 130.0):
+                        distinct_pos_side = sorted({
+                            q["net"] for q in same_side_pins
+                            if not is_gnd_down_fn(q["net"]) and (powers_dict.get(q["net"]) == "up" or is_power_up_fn(q["net"]))
+                        })
+                        if len(distinct_pos_side) >= 2:
+                            col_step_p = min(120.0, max(55.0, max(len(rn) for rn in distinct_pos_side) * 6.5 + 18.0))
+                            pos_order_p = sorted(
+                                distinct_pos_side,
+                                key=lambda rn: -max(q["y"] for q in same_side_pins if q["net"] == rn),
+                            )
+                            p_slot = pos_order_p.index(net)
+                            pwr_stubs = tuple(25.0 + (p_slot + extra_i) * col_step_p for extra_i in range(4))
+                        else:
+                            pwr_stubs = (25.0, 40.0, 55.0, 70.0, 85.0, 100.0, 115.0, 130.0)
+                        for stub_l in pwr_stubs:
                             for dy_f in (5.0, 10.0, 15.0):
                                 sx = px + side * stub_l
                                 fy = py + dy_f

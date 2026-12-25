@@ -9,7 +9,16 @@ from dataclasses import dataclass
 import shapely as sg
 from shapely import Point, box
 
-from .copper_geometry import GRID_NM, PASSES, GeometryGap, prepare, reconstruct
+from .copper_geometry import (
+    GRID_NM,
+    PASSES,
+    GeometryGap,
+    _heal_polygonal,
+    _safe_binary_overlay,
+    _safe_union_all,
+    prepare,
+    reconstruct,
+)
 from .gerber_ir import MM
 
 MIL = 25400
@@ -53,11 +62,13 @@ def terminals(pcb, images):
                 if nearby:
                     d = min(nearby)[0]
                     offset = min(offset, d) if offset is not None else d
-                    land = sg.union_all(
+                    land = _safe_union_all(
                         [img.shapes[i] for distance, i in nearby if distance == d],
                         grid_size=GRID_NM,
                     )
-                    lands[lid] = sg.intersection(mask, land, grid_size=GRID_NM)
+                    lands[lid] = _safe_binary_overlay(
+                        sg.intersection, mask, land, grid_size=GRID_NM
+                    )
                 else:
                     lands[lid] = mask
             result.append(Terminal(f"{ref}.{pad.num}", net, x, y, lands, offset))
@@ -70,7 +81,10 @@ def map_contacts(copper, pads):
         touched = []
         for lid, land in pad.lands.items():
             for k in sorted(map(int, copper.trees[lid].query(land))):
-                if sg.intersection(copper.parts[lid][k], land, grid_size=GRID_NM).area > 0:
+                hit = _safe_binary_overlay(
+                    sg.intersection, copper.parts[lid][k], _heal_polygonal(land), grid_size=GRID_NM
+                )
+                if hit.area > 0:
                     touched.append((lid, k))
         pins.append(touched)
     return pins
@@ -427,7 +441,7 @@ def inspect(pcb, fab, bridges=()):
                 "gap": "FAB_GEOMETRY_LIMIT"
                 if isinstance(exc, (MemoryError, OverflowError))
                 else "FAB_GEOMETRY_ERROR",
-                "location": {"reason": type(exc).__name__},
+                "location": {"reason": f"{type(exc).__name__}: {exc}"},
             },
             [],
             None,

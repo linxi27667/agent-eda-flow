@@ -26,6 +26,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from .carbon_topologies import auto_arrange_ic_symbol_pins
 from .diff_engine import diff_projects
 from .eda_client_bridge import (
     client_doctor,
+    convert_resolved_syslib_to_verified_device,
     find_verified_device_pinout,
     hydrate_device_pinout_live,
     lcsc_search_parts,
@@ -154,6 +156,325 @@ def _two_pin_passive_footprint(fp_hint: str, p1: str, p2: str, ref_prefix: str) 
     if "RES-TH" in h or "MOV" in h:
         return {"name": "FP_MOV_TH", "designator": ref_prefix, "pads": [[p1_n, -147.6, 0, 70, 70, 39.4], [p2_n, 147.6, 0, 70, 70, 39.4]], "outline": [-210, -85, 210, 85]}
     return {"name": f"FP_{ref_prefix}_2P", "designator": ref_prefix, "pads": [[p1_n, -32.0, 0, 34, 40], [p2_n, 32.0, 0, 34, 40]], "outline": [-65, -35, 65, 35]}
+
+
+def _get_syslib_geo_cache_path(syslib_cache_path: Path | None = None) -> Path:
+    if syslib_cache_path is not None:
+        return syslib_cache_path.resolve()
+    return Path(tempfile.gettempdir()) / "agent-eda-syslib-geo-cache-v1.json"
+
+
+def _extract_syslib_record_meta(raw_row: dict[str, Any]) -> dict[str, str]:
+    """Extract catalog parity fields (`manufacturer`, `description`, `supplierFootprint`, `libraryUuid`, `footprintName`) from a `SYS_LIB` row."""
+    other = raw_row.get("otherProperty") if isinstance(raw_row.get("otherProperty"), dict) else {}
+    out: dict[str, str] = {}
+    pairs = (
+        ("manufacturer", raw_row.get("manufacturer") or other.get("Manufacturer")),
+        ("description", raw_row.get("description") or other.get("Description")),
+        ("supplierFootprint", raw_row.get("supplierFootprint") or other.get("Supplier Footprint")),
+        ("footprintName", raw_row.get("footprintName") or (raw_row.get("footprint") or {}).get("name") if isinstance(raw_row.get("footprint"), dict) else raw_row.get("footprintName")),
+        ("libraryUuid", raw_row.get("libraryUuid")),
+        ("deviceUuid", raw_row.get("uuid") or raw_row.get("deviceUuid")),
+        ("deviceSource", raw_row.get("source")),
+    )
+    for k, v in pairs:
+        s = str(v or "").strip()
+        if s:
+            out[k] = s
+    return out
+
+
+def _lookup_syslib_geo_cache_row(
+    identifier: str,
+    *,
+    syslib_cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    ident_up = (identifier or "").strip().upper()
+    if not ident_up:
+        return None
+    p = _get_syslib_geo_cache_path(syslib_cache_path)
+    if not p.is_file():
+        return None
+    try:
+        cache = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cache, dict):
+        return None
+
+    best: dict[str, Any] | None = None
+    best_score = -1
+    for ck, row in cache.items():
+        if not isinstance(row, dict) or row.get("error"):
+            continue
+        sym = row.get("symbol") or {}
+        if not isinstance(sym, dict) or not (sym.get("pins") or []):
+            continue
+        sup = str(row.get("supplierId") or row.get("lcsc") or "").strip().upper()
+        name = str(row.get("name") or row.get("manufacturerPart") or "").strip().upper()
+        key_lcsc = ""
+        key_name = ""
+        if isinstance(ck, str) and ck.startswith("["):
+            try:
+                parsed_ck = json.loads(ck)
+                if isinstance(parsed_ck, list) and len(parsed_ck) >= 2:
+                    key_lcsc = str(parsed_ck[0] or "").strip().upper()
+                    key_name = str(parsed_ck[1] or "").strip().upper()
+            except json.JSONDecodeError:
+                pass
+        if ident_up not in {sup, name, key_lcsc, key_name}:
+            continue
+        has_pads = isinstance(row.get("footprint"), dict) and bool(row["footprint"].get("pads") or [])
+        pin_cnt = len(sym.get("pins") or [])
+        score = (1000 if has_pads else 0) + (50 if sup == ident_up else 0) + min(pin_cnt, 500)
+        if score > best_score:
+            best_score = score
+            best = row
+    return best
+
+
+def _find_pinout_with_syslib_fallback(
+    identifier: str,
+    *,
+    hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Unified lookup across verified catalog, `hydrated_pinouts.json`, and `agent-eda-syslib-geo-cache-v1.json`."""
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    hit = find_verified_device_pinout(ident, include_hydrated=True, cache_path=hydrated_cache_path)
+    geo_row = _lookup_syslib_geo_cache_row(ident, syslib_cache_path=syslib_cache_path)
+    if hit is not None:
+        if geo_row is not None:
+            merged = dict(hit)
+            extra = _extract_syslib_record_meta(geo_row)
+            for k, v in extra.items():
+                if not merged.get(k) or (k == "footprintName" and merged.get(k) == "SMD"):
+                    merged[k] = v
+            return merged
+        return hit
+    if geo_row is None:
+        return None
+    converted = convert_resolved_syslib_to_verified_device(geo_row)
+    if converted is None:
+        return None
+    extra = _extract_syslib_record_meta(geo_row)
+    for k, v in extra.items():
+        if not converted.get(k) or (k == "footprintName" and converted.get(k) == "SMD"):
+            converted[k] = v
+    return converted
+
+
+def _align_live_split_syslib_devices(
+    board_dir: Path,
+    live_split_meta: dict[str, dict[str, Any]],
+) -> int:
+    """Align Wave-2 `liveSplitFromSysLib` DEVICE/FOOTPRINT META and SCH_PAGE ATTR rows with native `SYS_LIB`.
+
+    Eliminates EasyEDA Pro `ATTRMATCHCODE` warnings by restoring verbatim catalog `Manufacturer`,
+    `Description`, `Supplier Footprint`, and `FOOTPRINT META title`, setting `Name="={Manufacturer Part}"`,
+    and stripping conflicting component-level `ATTR` overrides (`Value`, `Add into BOM`, `Convert to PCB`).
+    """
+    if not live_split_meta:
+        return 0
+    drop_comp_attrs = {"Value", "Add into BOM", "Convert to PCB"}
+    target_files = [
+        f for f in sorted(board_dir.rglob("*"))
+        if f.is_file() and f.suffix.lower() in {".epru", ".esch2", ".epcb2"}
+    ]
+    # Pass 1: discover component IDs, DEVICE UUIDs, and FOOTPRINT UUIDs for live-split refs
+    dev_to_meta: dict[str, dict[str, Any]] = {}
+    fp_to_meta: dict[str, dict[str, Any]] = {}
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        comp_ref: dict[str, str] = {}
+        comp_dev: dict[str, str] = {}
+        comp_fp: dict[str, str] = {}
+        cur_doc = ""
+        cur_uuid = ""
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                continue
+            if cur_doc == "SCH_PAGE":
+                rt = h.get("type")
+                if rt == "COMPONENT" and h.get("id"):
+                    if b.get("deviceUuid"):
+                        comp_dev[str(h["id"])] = str(b["deviceUuid"])
+                    if b.get("footprintUuid"):
+                        comp_fp[str(h["id"])] = str(b["footprintUuid"])
+                elif rt == "ATTR" and b.get("parentId"):
+                    pid = str(b["parentId"])
+                    key = str(b.get("key") or "")
+                    val = str(b.get("value") or "").strip()
+                    if key == "Designator" and val:
+                        base_ref = val.split(".", 1)[0]
+                        if base_ref in live_split_meta:
+                            comp_ref[pid] = base_ref
+                    elif key == "Device" and val:
+                        comp_dev[pid] = val
+                    elif key == "Footprint" and val:
+                        comp_fp[pid] = val
+            elif cur_doc == "DEVICE" and h.get("type") == "META" and cur_uuid in dev_to_meta:
+                fp_u = str((b.get("attributes") or {}).get("Footprint") or "").strip()
+                if fp_u:
+                    fp_to_meta[fp_u] = dev_to_meta[cur_uuid]
+        for pid, base_ref in comp_ref.items():
+            meta = live_split_meta[base_ref]
+            if pid in comp_dev:
+                dev_to_meta[comp_dev[pid]] = meta
+            if pid in comp_fp:
+                fp_to_meta[comp_fp[pid]] = meta
+
+    # Collect any footprint UUIDs linked from matched DEVICE META docs across all files
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        cur_doc = ""
+        cur_uuid = ""
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                continue
+            if cur_doc == "DEVICE" and h.get("type") == "META" and cur_uuid in dev_to_meta:
+                fp_u = str((b.get("attributes") or {}).get("Footprint") or "").strip()
+                if fp_u:
+                    fp_to_meta[fp_u] = dev_to_meta[cur_uuid]
+
+    # Pass 2: rewrite FOOTPRINT META title, DEVICE META attributes, and drop conflicting SCH_PAGE ATTR rows
+    updated_records = 0
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        split_comp_ids: set[str] = set()
+        cur_doc = ""
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                continue
+            if cur_doc == "SCH_PAGE" and h.get("type") == "ATTR" and b.get("key") == "Designator" and b.get("parentId"):
+                val = str(b.get("value") or "").strip()
+                if val.split(".", 1)[0] in live_split_meta:
+                    split_comp_ids.add(str(b["parentId"]))
+
+        out_lines: list[str] = []
+        cur_doc = ""
+        cur_uuid = ""
+        dirty = False
+        for ln in lines:
+            if "||" not in ln:
+                out_lines.append(ln)
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                out_lines.append(ln)
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                out_lines.append(ln)
+                continue
+            if cur_doc == "FOOTPRINT" and h.get("type") == "META" and cur_uuid in fp_to_meta:
+                fp_title = str(fp_to_meta[cur_uuid].get("footprintName") or "").strip()
+                if fp_title and b.get("title") != fp_title:
+                    b["title"] = fp_title
+                    hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                    bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                    out_lines.append(f"{hs_c}||{bs_c}|")
+                    dirty = True
+                    updated_records += 1
+                    continue
+            if cur_doc == "DEVICE" and h.get("type") == "META" and cur_uuid in dev_to_meta:
+                meta = dev_to_meta[cur_uuid]
+                dev_src = str(meta.get("deviceSource") or "").strip()
+                if not dev_src and meta.get("deviceUuid") and meta.get("libraryUuid"):
+                    dev_src = f"{meta['deviceUuid']}|{meta['libraryUuid']}"
+                if dev_src:
+                    b["source"] = dev_src
+                attrs = dict(b.get("attributes") or {})
+                des_pref = str(meta.get("designator") or "U").rstrip("?").strip() or "U"
+                attrs["Designator"] = f"{des_pref}?"
+                if meta.get("mpn"):
+                    attrs["Name"] = "={Manufacturer Part}"
+                    attrs["Manufacturer Part"] = str(meta["mpn"])
+                if meta.get("manufacturer"):
+                    attrs["Manufacturer"] = str(meta["manufacturer"])
+                if meta.get("lcsc"):
+                    attrs["Supplier"] = str(meta.get("supplier") or "LCSC")
+                    attrs["Supplier Part"] = str(meta["lcsc"])
+                if meta.get("supplierFootprint"):
+                    attrs["Supplier Footprint"] = str(meta["supplierFootprint"])
+                if meta.get("description"):
+                    attrs["Description"] = str(meta["description"])
+                attrs.pop("Value", None)
+                fp_uuid = str(attrs.get("Footprint") or "").strip()
+                fp_title = str(meta.get("footprintName") or "").strip()
+                if fp_uuid and fp_title:
+                    attrs["FootprintName"] = json.dumps(
+                        {"name": fp_title, "uuid": fp_uuid, "source": ""},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                if meta.get("dnp"):
+                    attrs["Add into BOM"] = "no"
+                b["attributes"] = attrs
+                hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                out_lines.append(f"{hs_c}||{bs_c}|")
+                dirty = True
+                updated_records += 1
+                continue
+            if cur_doc == "SCH_PAGE" and h.get("type") == "ATTR" and str(b.get("parentId")) in split_comp_ids:
+                ak = str(b.get("key") or "")
+                if ak in drop_comp_attrs:
+                    dirty = True
+                    updated_records += 1
+                    continue
+                if ak == "Footprint" and b.get("value") is not None:
+                    b["value"] = None
+                    hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                    bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                    out_lines.append(f"{hs_c}||{bs_c}|")
+                    dirty = True
+                    updated_records += 1
+                    continue
+            out_lines.append(ln)
+        if dirty:
+            with fpath.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(out_lines) + "\n")
+    return updated_records
 
 
 def _stamp_bom_metadata_into_eprj3(
@@ -568,7 +889,9 @@ def resolve_multi_unit_splits(
     unit_groups: dict[str, list[dict[str, Any]]] | None = None,
     carbon_mode: bool = False,
     schematic_only: bool = False,
+    auto_hydrate: bool = True,
     hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
     raw_parts_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
     """Unified Live + Offline multi-unit splitter for large ICs/BGAs (`>=48` offline, `>=64` live).
@@ -664,7 +987,25 @@ def resolve_multi_unit_splits(
         mpn = str(dp_in.get("mpn") or raw_pt.get("mpn") or dp_in.get("ic") or base_id)
         pref_m = re.match(r"^([A-Za-z]+)", base_id)
         pref = str(raw_pt.get("ref_prefix") or (pref_m.group(1).upper() if pref_m else "U"))
-        verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
+        verified = _find_pinout_with_syslib_fallback(
+            lcsc or mpn,
+            hydrated_cache_path=hydrated_cache_path,
+            syslib_cache_path=syslib_cache_path,
+        )
+        if (
+            verified is None
+            and auto_hydrate
+            and not isinstance(raw_pt.get("pin_defs"), dict)
+            and lcsc
+            and re.fullmatch(r"C\d{4,}", lcsc, re.IGNORECASE)
+        ):
+            hydrated = hydrate_device_pinout_live(lcsc, cache_path=hydrated_cache_path)
+            if hydrated is not None:
+                verified = _find_pinout_with_syslib_fallback(
+                    lcsc or mpn,
+                    hydrated_cache_path=hydrated_cache_path,
+                    syslib_cache_path=syslib_cache_path,
+                ) or hydrated
 
         pin_defs_map: dict[str, str] = {}
         if isinstance(raw_pt.get("pin_defs"), dict) and raw_pt["pin_defs"]:
@@ -692,8 +1033,14 @@ def resolve_multi_unit_splits(
             fp_obj = copy.deepcopy(fp_override)
         elif verified and verified.get("pads"):
             pads_clean = [[int(pad[0]) if str(pad[0]).isdigit() else str(pad[0]), *pad[1:]] for pad in verified["pads"]]
+            verbatim_fp_name = str(verified.get("footprintName") or "").strip()
+            fp_name = (
+                verbatim_fp_name
+                if verbatim_fp_name and verbatim_fp_name.upper() != "SMD"
+                else f"FP_{base_id}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:18]}"
+            )
             fp_obj = {
-                "name": f"FP_{base_id}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:18]}",
+                "name": fp_name,
                 "designator": pref,
                 "pads": pads_clean,
                 "outline": verified.get("outline") or [-120, -120, 120, 120],
@@ -739,6 +1086,10 @@ def resolve_multi_unit_splits(
         dev_uuid = dp_in.get("deviceUuid") or raw_pt.get("deviceUuid") or (verified.get("uuid") if verified else None)
         if dev_uuid:
             out_entry["deviceUuid"] = str(dev_uuid)
+        for meta_k in ("manufacturer", "description", "supplierFootprint", "footprintName", "libraryUuid", "deviceSource"):
+            meta_v = raw_pt.get(meta_k) or (verified.get(meta_k) if verified else None)
+            if meta_v and (meta_k != "footprintName" or str(meta_v).strip().upper() != "SMD"):
+                out_entry[meta_k] = str(meta_v).strip()
         return out_entry
 
     for dp in design_parts:
@@ -954,6 +1305,7 @@ def _build_design_part_entry(
     powers_dict: dict[str, str],
     auto_hydrate: bool = True,
     hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
     hydrated_log: list[str] | None = None,
 ) -> dict[str, Any]:
     """Convert a normalized part into a `build.js` `design.json` entry with 100% REAL physical pin numbers."""
@@ -995,7 +1347,11 @@ def _build_design_part_entry(
         return entry_ic
 
     # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds)
-    verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
+    verified = _find_pinout_with_syslib_fallback(
+        lcsc or mpn,
+        hydrated_cache_path=hydrated_cache_path,
+        syslib_cache_path=syslib_cache_path,
+    )
     if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
         pkeys = sorted(raw_pins.keys(), key=lambda x: (int(x) if x.isdigit() else 999, x))
         fp_spec = (
@@ -1171,6 +1527,7 @@ def build_schematic_from_spec(
     use_client_lib: bool | str = False,
     auto_hydrate: bool = True,
     hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
     preserve_pcb_placements: dict[str, list[float]] | None = None,
 ) -> dict[str, Any]:
     """Build a schema-valid multi-sheet `.eprj3` project from an Agent-authored structured circuit spec."""
@@ -1324,6 +1681,7 @@ def build_schematic_from_spec(
             powers_dict=powers_dict,
             auto_hydrate=auto_hydrate,
             hydrated_cache_path=hydrated_cache_path,
+            syslib_cache_path=syslib_cache_path,
             hydrated_log=hydrated_parts,
         )
         if pt.get("lcsc"):
@@ -1355,7 +1713,7 @@ def build_schematic_from_spec(
             symbol["pins"] = rows
         design_parts.append(d_entry)
         fp_title = pt["footprint"] if isinstance(pt["footprint"], str) and pt["footprint"] else (
-            (find_verified_device_pinout(pt["lcsc"] or pt["mpn"], include_hydrated=True, cache_path=hydrated_cache_path) or {}).get("footprintName") or "SMD"
+            (_find_pinout_with_syslib_fallback(pt["lcsc"] or pt["mpn"], hydrated_cache_path=hydrated_cache_path, syslib_cache_path=syslib_cache_path) or {}).get("footprintName") or "SMD"
         )
         meta_by_refdes[pt["id"]] = {
             "mpn": pt["mpn"],
@@ -1402,15 +1760,82 @@ def build_schematic_from_spec(
     unit_groups = spec.get("schematic_units") or {}
     auto_decompose = bool(spec.get("auto_decompose", True))
     raw_parts_by_id = {str(p["id"]): p for p in norm_parts}
-    working_blocks = (
-        decompose_carbon_subblocks(
-            design_parts,
-            norm_blocks,
-            required_direct_links=spec.get("schematic_direct_links") or [],
-        )
-        if (carbon_mode and auto_decompose and not spec.get("schematic_positions") and not unit_groups)
-        else norm_blocks
-    )
+    if carbon_mode and auto_decompose and not spec.get("schematic_positions"):
+        if not unit_groups:
+            working_blocks = decompose_carbon_subblocks(
+                design_parts,
+                norm_blocks,
+                required_direct_links=spec.get("schematic_direct_links") or [],
+            )
+        else:
+            # Scope the schematic_units bypass strictly to blocks carrying split multi-unit IC
+            # references (or explicit unit destinations), keeping peripheral/power sheets eligible.
+            split_refs = {str(k) for k in unit_groups}
+            split_dest_keys = {
+                (int(row["sheet"]), str(row["block"]).strip())
+                for rows in unit_groups.values()
+                if isinstance(rows, list)
+                for row in rows
+                if isinstance(row, dict) and row.get("sheet") is not None and row.get("block")
+            }
+            protected_idxs: set[int] = set()
+            for idx_b, blk in enumerate(norm_blocks):
+                blk_key = (int(blk.get("sheet", 1)), str(blk.get("title") or "").strip())
+                blk_parts = {str(p) for p in (blk.get("parts") or [])}
+                if (blk_parts & split_refs) or (blk_key in split_dest_keys):
+                    protected_idxs.add(idx_b)
+            eligible_blocks = [b for i, b in enumerate(norm_blocks) if i not in protected_idxs]
+            if eligible_blocks:
+                decomposed_eligible = decompose_carbon_subblocks(
+                    design_parts,
+                    eligible_blocks,
+                    required_direct_links=spec.get("schematic_direct_links") or [],
+                )
+                # Preserve original sheet order so protected multi-unit sheets never jump ahead of Sheet 1
+                merged_by_sheet: dict[int, list[dict[str, Any]]] = {}
+                for blk in norm_blocks:
+                    s_no_b = int(blk.get("sheet", 1))
+                    merged_by_sheet.setdefault(s_no_b, [])
+                for idx_b, blk in enumerate(norm_blocks):
+                    if idx_b in protected_idxs:
+                        merged_by_sheet[int(blk.get("sheet", 1))].append(blk)
+                for blk in decomposed_eligible:
+                    merged_by_sheet.setdefault(int(blk.get("sheet", 1)), []).append(blk)
+                working_blocks = [
+                    blk
+                    for s_no_b in sorted(merged_by_sheet)
+                    for blk in merged_by_sheet[s_no_b]
+                ]
+            else:
+                working_blocks = norm_blocks
+    else:
+        working_blocks = norm_blocks
+
+    # Ensure live pinout hydration runs BEFORE resolve_multi_unit_splits() even when
+    # use_client_lib=True (Case B), whenever pinout data is missing from both caches.
+    if use_client_lib and auto_hydrate:
+        for dp in design_parts:
+            if dp.get("units") or not dp.get("ic"):
+                continue
+            ref_id = str(dp["id"])
+            lcsc_id = str(dp.get("lcsc") or "").strip().upper()
+            raw_pt = raw_parts_by_id.get(ref_id) or {}
+            pref_id = str(raw_pt.get("ref_prefix") or (re.match(r"^([A-Za-z]+)", ref_id).group(1).upper() if re.match(r"^([A-Za-z]+)", ref_id) else "U"))
+            if not lcsc_id or not re.fullmatch(r"C\d{4,}", lcsc_id):
+                continue
+            if lcsc_id in CLIENT_LIB_MULTIPARTS or raw_pt.get("sub_parts") or raw_pt.get("native_sub_parts") or isinstance(raw_pt.get("pin_defs"), dict):
+                continue
+            if ref_id not in unit_groups and pref_id not in {"U", "IC"}:
+                continue
+            if _find_pinout_with_syslib_fallback(
+                lcsc_id or str(dp.get("mpn") or ""),
+                hydrated_cache_path=hydrated_cache_path,
+                syslib_cache_path=syslib_cache_path,
+            ) is None:
+                hyd_res = hydrate_device_pinout_live(lcsc_id, cache_path=hydrated_cache_path)
+                if hyd_res is not None:
+                    hydrated_parts.append(f"{ref_id}:{lcsc_id}({hyd_res.get('mpn')})")
+
     design_parts_sch, sch_blocks, multi_unit_map = resolve_multi_unit_splits(
         design_parts,
         working_blocks,
@@ -1419,7 +1844,9 @@ def build_schematic_from_spec(
         unit_groups=unit_groups or None,
         carbon_mode=carbon_mode,
         schematic_only=schematic_only,
+        auto_hydrate=auto_hydrate,
         hydrated_cache_path=hydrated_cache_path,
+        syslib_cache_path=syslib_cache_path,
         raw_parts_by_id=raw_parts_by_id,
     )
 
@@ -1844,8 +2271,44 @@ def build_schematic_from_spec(
         # Authentic SYS_LIB devices already carry exact LCSC BOM metadata; stamping
         # synthetic Value overrides onto SYS_LIB DEVICE docs triggers ATTRMATCHCODE.
         _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
-    elif any(m.get("dnp") for m in meta_by_refdes.values()):
-        _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
+    else:
+        live_split_meta: dict[str, dict[str, Any]] = {}
+        for dp_s in design_parts_sch:
+            if not dp_s.get("liveSplitFromSysLib"):
+                continue
+            ref_s = str(dp_s["id"])
+            raw_s = raw_parts_by_id.get(ref_s) or {}
+            ver_s = _find_pinout_with_syslib_fallback(
+                str(dp_s.get("lcsc") or dp_s.get("mpn") or ""),
+                hydrated_cache_path=hydrated_cache_path,
+                syslib_cache_path=syslib_cache_path,
+            ) or {}
+            fp_n = str(
+                dp_s.get("footprintName")
+                or ver_s.get("footprintName")
+                or (dp_s.get("footprint") or {}).get("name")
+                or ""
+            ).strip()
+            if fp_n.upper() == "SMD":
+                fp_n = ""
+            live_split_meta[ref_s] = {
+                "designator": str(dp_s.get("designator") or raw_s.get("ref_prefix") or "U"),
+                "mpn": str(dp_s.get("mpn") or raw_s.get("mpn") or ver_s.get("mpn") or ""),
+                "lcsc": str(dp_s.get("lcsc") or raw_s.get("lcsc") or ver_s.get("lcsc") or ""),
+                "supplier": str(dp_s.get("supplier") or raw_s.get("supplier") or "LCSC"),
+                "manufacturer": str(dp_s.get("manufacturer") or raw_s.get("manufacturer") or ver_s.get("manufacturer") or ""),
+                "description": str(dp_s.get("description") or raw_s.get("description") or ver_s.get("description") or ""),
+                "supplierFootprint": str(dp_s.get("supplierFootprint") or raw_s.get("supplierFootprint") or ver_s.get("supplierFootprint") or ""),
+                "footprintName": fp_n,
+                "deviceUuid": str(dp_s.get("deviceUuid") or raw_s.get("deviceUuid") or ver_s.get("uuid") or ""),
+                "libraryUuid": str(dp_s.get("libraryUuid") or raw_s.get("libraryUuid") or ver_s.get("libraryUuid") or ""),
+                "deviceSource": str(dp_s.get("deviceSource") or raw_s.get("deviceSource") or ver_s.get("deviceSource") or ""),
+                "dnp": bool(raw_s.get("dnp", False)),
+            }
+        if live_split_meta:
+            _align_live_split_syslib_devices(board_dir, live_split_meta)
+        if any(m.get("dnp") for m in meta_by_refdes.values()):
+            _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
     eff_board_layers = int(draft_design.get("board", {}).get("layers") or 0) or None
     panel_res = synthesize_offsheet_layout_panels(

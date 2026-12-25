@@ -28,12 +28,77 @@ class GeometryGap(Exception):
 
 
 def polygons(geometry):
+    if geometry is None or geometry.is_empty:
+        return
     if geometry.geom_type == "Polygon":
-        if not geometry.is_empty:
-            yield geometry
+        yield geometry
     elif hasattr(geometry, "geoms"):
         for part in geometry.geoms:
             yield from polygons(part)
+
+
+def _heal_polygonal(geometry):
+    """Repair invalid GEOS geometry and strip stray 0D/1D slivers so overlays stay purely 2D."""
+    if geometry is None or geometry.is_empty:
+        return Polygon()
+    cur = geometry
+    if not cur.is_valid:
+        try:
+            cur = sg.make_valid(cur)
+        except sg.errors.GEOSException:
+            cur = cur.buffer(0)
+        if not cur.is_valid:
+            cur = cur.buffer(0)
+    polys = [p for p in polygons(cur) if p.area > 0]
+    if not polys:
+        return Polygon()
+    if len(polys) == 1:
+        return polys[0]
+    mp = sg.MultiPolygon(polys)
+    if mp.is_valid:
+        return mp
+    try:
+        unioned = sg.unary_union(polys)
+    except sg.errors.GEOSException:
+        unioned = sg.unary_union([p.buffer(0) for p in polys])
+    clean = [p for p in polygons(unioned) if p.area > 0]
+    if not clean:
+        return Polygon()
+    return clean[0] if len(clean) == 1 else sg.MultiPolygon(clean)
+
+
+def _safe_union_all(geoms, *, grid_size=GRID_NM):
+    items = [_heal_polygonal(g) for g in geoms]
+    items = [g for g in items if not g.is_empty]
+    if not items:
+        return Polygon()
+    if len(items) == 1:
+        return items[0]
+    try:
+        res = sg.union_all(items, grid_size=grid_size)
+    except sg.errors.GEOSException:
+        try:
+            res = sg.union_all([g.buffer(0) for g in items])
+        except sg.errors.GEOSException:
+            res = sg.unary_union([sg.make_valid(g) for g in items])
+    return _heal_polygonal(res)
+
+
+def _safe_binary_overlay(op_fn, a, b, *, grid_size=GRID_NM):
+    ha = _heal_polygonal(a)
+    hb = _heal_polygonal(b)
+    if hb.is_empty:
+        return Polygon() if op_fn is sg.intersection else ha
+    if ha.is_empty:
+        return hb if op_fn is sg.union else Polygon()
+    try:
+        res = op_fn(ha, hb, grid_size=grid_size)
+    except sg.errors.GEOSException:
+        try:
+            res = op_fn(ha.buffer(0), hb.buffer(0), grid_size=grid_size)
+        except sg.errors.GEOSException:
+            res = op_fn(sg.make_valid(ha), sg.make_valid(hb))
+    return _heal_polygonal(res)
 
 
 def buffer(geometry, radius, sag):
@@ -88,9 +153,15 @@ def _shape(op, sag):
         for path in op.paths:
             ring = Polygon(path)
             if not ring.is_valid:
-                ring = _cut_in(path)
-            parts.append(ring)
-        return sg.union_all(parts, grid_size=GRID_NM)
+                try:
+                    ring = _cut_in(path)
+                except GeometryGap:
+                    ring = _heal_polygonal(ring)
+            else:
+                ring = _heal_polygonal(ring)
+            if not ring.is_empty:
+                parts.append(ring)
+        return _safe_union_all(parts, grid_size=GRID_NM)
     ap = op.aperture
     path = op.paths[0]
     w, h = ap.width / 2, ap.height / 2
@@ -105,8 +176,10 @@ def _shape(op, sag):
         center = Point(x, y) if len(path) == 1 or len(set(path)) == 1 else LineString(path)
         shape = buffer(center, w, sag)
     if ap.hole:
-        shape = sg.difference(shape, buffer(Point(x, y), ap.hole / 2, sag), grid_size=GRID_NM)
-    return shape
+        shape = _safe_binary_overlay(
+            sg.difference, shape, buffer(Point(x, y), ap.hole / 2, sag), grid_size=GRID_NM
+        )
+    return _heal_polygonal(shape)
 
 
 def _expanded(shape, amount, sag):
@@ -129,22 +202,41 @@ class Image:
     hole_errors: list
 
     def compose(self, direction):
-        copper = Polygon()
-        for dark, merged in self.groups:
-            delta = direction * self.uncertainty * (1 if dark else -1)
-            operand = _expanded(merged, delta, 25)
-            copper = (sg.union if dark else sg.difference)(copper, operand, grid_size=GRID_NM)
-        walls = [
-            _expanded(h, -direction * e, 25)
-            for h, e in zip(self.holes, self.hole_errors, strict=True)
-        ]
-        if walls:
-            copper = sg.difference(
-                copper, sg.union_all(walls, grid_size=GRID_NM), grid_size=GRID_NM
-            )
-        if not copper.is_valid:
-            raise GeometryGap("FAB_INVALID_BOOLEAN_RESULT", {"layer": self.layer.layer_id})
-        return copper, walls
+        try:
+            copper = Polygon()
+            for dark, merged in self.groups:
+                delta = direction * self.uncertainty * (1 if dark else -1)
+                operand = _expanded(merged, delta, 25)
+                copper = _safe_binary_overlay(
+                    sg.union if dark else sg.difference, copper, operand, grid_size=GRID_NM
+                )
+            walls = [
+                _expanded(h, -direction * e, 25)
+                for h, e in zip(self.holes, self.hole_errors, strict=True)
+            ]
+            if walls:
+                copper = _safe_binary_overlay(
+                    sg.difference,
+                    copper,
+                    _safe_union_all(walls, grid_size=GRID_NM),
+                    grid_size=GRID_NM,
+                )
+            copper = _heal_polygonal(copper)
+            if not copper.is_valid:
+                raise GeometryGap(
+                    "FAB_INVALID_BOOLEAN_RESULT",
+                    {"file": self.layer.filename, "layer": self.layer.layer_id},
+                )
+            return copper, walls
+        except sg.errors.GEOSException as exc:
+            raise GeometryGap(
+                "FAB_GEOMETRY_ERROR",
+                {
+                    "file": self.layer.filename,
+                    "layer": self.layer.layer_id,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                },
+            ) from exc
 
 
 def prepare(layers, drills, sag):
@@ -189,7 +281,7 @@ def prepare(layers, drills, sag):
         ):
             raise GeometryGap("FAB_INCOMPLETE_IR", {"file": layer.filename, "layer": lid})
         shapes = []
-        for op in layer.operations:
+        for op_idx, op in enumerate(layer.operations):
             try:
                 shape = _shape(op, sag)
                 used += int(sg.get_num_coordinates(shape))
@@ -199,11 +291,26 @@ def prepare(layers, drills, sag):
                     raise GeometryGap("FAB_GRID_UNRESOLVED")
                 shapes.append(shape)
             except GeometryGap as exc:
-                exc.location = op.location(layer)
+                loc = dict(op.location(layer))
+                loc["primitive_index"] = op_idx
+                exc.location = loc
                 raise
+            except sg.errors.GEOSException as exc:
+                loc = dict(op.location(layer))
+                loc["primitive_index"] = op_idx
+                loc["reason"] = f"{type(exc).__name__}: {exc}"
+                raise GeometryGap("FAB_GEOMETRY_ERROR", loc) from exc
         runs = []
         for dark, items in groupby(enumerate(layer.operations), key=lambda pair: pair[1].dark):
-            operand = sg.union_all([shapes[i] for i, _ in items], grid_size=GRID_NM)
+            item_list = list(items)
+            try:
+                operand = _safe_union_all([shapes[i] for i, _ in item_list], grid_size=GRID_NM)
+            except sg.errors.GEOSException as exc:
+                first_idx, first_op = item_list[0]
+                loc = dict(first_op.location(layer))
+                loc["primitive_index"] = first_idx
+                loc["reason"] = f"{type(exc).__name__}: {exc}"
+                raise GeometryGap("FAB_GEOMETRY_ERROR", loc) from exc
             # (A \ B) union C = A union C when B is covered by C.
             if dark and runs and not runs[-1][0] and sg.covers(operand, runs[-1][1]):
                 runs.pop()

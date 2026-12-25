@@ -340,6 +340,104 @@ def _classify_pcb_island(des: str, comp: PcbComponent, hv_refs: set[str]) -> str
     return "mcu"
 
 
+def _crystal_exit_normal_from_pin_centroid(
+    pa: tuple[float, float],
+    pb: tuple[float, float],
+    ic_pads: list[tuple[float, float, float, float, str, int]],
+    ux: float,
+    uy: float,
+) -> tuple[float, float]:
+    """Choose cardinal crystal exit normal from the normalized centroid quadrant of connected IC pins.
+
+    Correctly handles both perimeter QFP/QFN pins and interior radial BGA ball pairs (where e.g.
+    WEST-side balls `A15/B15` vary along X rather than Y, and NORTH-side balls `D15/D16` vary along Y).
+    """
+    mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
+    if ic_pads:
+        xs = [p[0] for p in ic_pads]
+        ys = [p[1] for p in ic_pads]
+        cx_ic = 0.5 * (min(xs) + max(xs))
+        cy_ic = 0.5 * (min(ys) + max(ys))
+        hw = max(1.0, 0.5 * (max(xs) - min(xs)))
+        hh = max(1.0, 0.5 * (max(ys) - min(ys)))
+    else:
+        cx_ic, cy_ic, hw, hh = ux, uy, 1.0, 1.0
+    qn_x = (mx - cx_ic) / hw
+    qn_y = (my - cy_ic) / hh
+    if abs(abs(qn_x) - abs(qn_y)) <= 1e-6:
+        # Exact 45° diagonal tie: fall back to pin-pair alignment
+        if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
+            return ((1.0 if qn_x >= 0 else -1.0), 0.0)
+        return (0.0, (1.0 if qn_y >= 0 else -1.0))
+    if abs(qn_x) > abs(qn_y):
+        return ((1.0 if qn_x >= 0 else -1.0), 0.0)
+    return (0.0, (1.0 if qn_y >= 0 else -1.0))
+
+
+def _build_crystal_corridor_keepouts(
+    pcb: ParsedPcb,
+    clusters: list[dict[str, Any]],
+    pos_map: dict[str, tuple[float, float, float, int]],
+    *,
+    pad_margin_mil: float = 12.0,
+    max_span_mil: float = 700.0,
+) -> list[tuple[int, tuple[float, float, float, float], set[str]]]:
+    """Reserve placement keepout corridors between crystal load caps and their connected SoC pins.
+
+    Returns `(layer_id, (x1, y1, x2, y2), exempt_refs)` tuples active even when
+    `allow_custom_crystal_geometry=True` so unanchored passives (e.g. resistors) cannot land
+    inside the short resonant routing corridor between `parent_ic` OSC pins and `C_L1`/`C_L2`.
+    """
+    corridors: list[tuple[int, tuple[float, float, float, float], set[str]]] = []
+    comps = pcb.components
+    for cl in clusters:
+        if cl.get("kind") != "passive_pi_sandwich":
+            continue
+        pic = cl.get("parent_ic")
+        if not pic or pic not in comps or pic not in pos_map:
+            continue
+        ic_pos = pos_map[pic]
+        ic_lid = int(ic_pos[3])
+        ic_pads = _world_pads_for_comp(comps[pic], ic_pos)
+        pin_pairs: list[tuple[float, float]] = []
+        for net_k in (cl.get("ic_net_a") or cl.get("net_a"), cl.get("ic_net_b") or cl.get("net_b")):
+            if not net_k:
+                continue
+            hit = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == net_k), None)
+            if hit is not None:
+                pin_pairs.append(hit)
+        if not pin_pairs:
+            continue
+        mx = sum(p[0] for p in pin_pairs) / len(pin_pairs)
+        my = sum(p[1] for p in pin_pairs) / len(pin_pairs)
+        exempt = {pic, *(m for m in cl.get("members", ()) if m in comps)}
+        cap_refs = [
+            r
+            for r in (cl.get("cap_a"), cl.get("cap_b"), *(cl.get("series_parts") or ()))
+            if r and r in comps and r in pos_map
+        ]
+        if not cap_refs and cl.get("xtal") in comps and cl.get("xtal") in pos_map:
+            cap_refs = [cl["xtal"]]
+        valid_boxes: list[tuple[float, float, float, float]] = []
+        for r_c in cap_refs:
+            cx_c, cy_c, ca_c, cl_c = pos_map[r_c]
+            if int(cl_c) != ic_lid or math.hypot(cx_c - mx, cy_c - my) > max_span_mil:
+                continue
+            valid_boxes.append(_exact_comp_bbox(comps[r_c], cx_c, cy_c, ca_c, cl_c))
+        if not valid_boxes:
+            continue
+        xs = [p[0] for p in pin_pairs] + [b[0] for b in valid_boxes] + [b[2] for b in valid_boxes]
+        ys = [p[1] for p in pin_pairs] + [b[1] for b in valid_boxes] + [b[3] for b in valid_boxes]
+        corridors.append(
+            (
+                ic_lid,
+                (min(xs) - pad_margin_mil, min(ys) - pad_margin_mil, max(xs) + pad_margin_mil, max(ys) + pad_margin_mil),
+                exempt,
+            )
+        )
+    return corridors
+
+
 def _legalize_zero_overlaps(
     comps: dict[str, PcbComponent],
     pos: dict[str, tuple[float, float, float, int]],
@@ -352,10 +450,21 @@ def _legalize_zero_overlaps(
     *,
     edge_guard: float = 20.0,
     safe_poly: list[tuple[float, float]] | None = None,
+    keepout_corridors: list[tuple[int, tuple[float, float, float, float], set[str]]] | None = None,
 ) -> None:
     """Resolve any remaining same-side (or THT) footprint/pad overlaps & rounded-corner overhang deterministically."""
     margin_primary = 2.0
     margin_floor = 0.0
+
+    def _hits_corridor(d: str, b: tuple[float, float, float, float], lid: int) -> tuple[float, float, float, float] | None:
+        if not keepout_corridors:
+            return None
+        for c_lid, cb, exempt in keepout_corridors:
+            if c_lid != lid or d in exempt:
+                continue
+            if min(b[2], cb[2]) > max(b[0], cb[0]) and min(b[3], cb[3]) > max(b[1], cb[1]):
+                return cb
+        return None
 
     def _collides_at(
         d: str, cx: float, cy: float, ang: float, lid: int, margin: float
@@ -364,6 +473,8 @@ def _legalize_zero_overlaps(
         if b[0] < bx1 + edge_guard or b[2] > bx2 - edge_guard or b[1] < by1 + edge_guard or b[3] > by2 - edge_guard:
             return True
         if safe_poly and len(safe_poly) > 4 and not _bbox_inside_outline(b, safe_poly):
+            return True
+        if _hits_corridor(d, b, lid) is not None:
             return True
         for od in all_movable:
             if od == d:
@@ -1014,11 +1125,8 @@ def solve_an2867_crystal_sandwich(
         return {}
 
     mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
-    # Determine cardinal exit normal `n` from pin-pair orientation (immune to corner pins on QFP/QFN!)
-    if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
-        nx, ny = (1.0 if mx >= ux else -1.0), 0.0
-    else:
-        nx, ny = 0.0, (1.0 if my >= uy else -1.0)
+    # Determine cardinal exit normal `n` from normalized centroid quadrant of connected IC pins
+    nx, ny = _crystal_exit_normal_from_pin_centroid(pa, pb, ic_pads, ux, uy)
     tx, ty = -ny, nx
 
     # Order `neg` (-t) vs `pos` (+t) arms so IC -> Cap tracks never cross!
@@ -2751,6 +2859,7 @@ def auto_place_pcb(
 
     def _energy(pmap: dict[str, tuple[float, float, float, int]]) -> float:
         cost = _compute_hpwl(pmap)
+        xtal_corridors_e = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pmap)
         for a, b, a_pad, b_pad, maximum in proximity:
             distance = math.dist(pad_position(a, a_pad.x, a_pad.y, pmap), pad_position(b, b_pad.x, b_pad.y, pmap))
             cost += 4.0 * distance + 12.0 * max(0.0, distance - maximum) ** 2
@@ -2761,6 +2870,12 @@ def auto_place_pcb(
             tb = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
             if tb[0] < ix1 or tb[2] > ix2 or tb[1] < iy1 or tb[3] > iy2:
                 cost += 20_000.0
+            for c_lid, cb, exempt in xtal_corridors_e:
+                if c_lid == _l and d not in exempt:
+                    ox_c = min(tb[2], cb[2]) - max(tb[0], cb[0])
+                    oy_c = min(tb[3], cb[3]) - max(tb[1], cb[1])
+                    if ox_c > 0.0 and oy_c > 0.0:
+                        cost += 15_000.0 + 20.0 * ox_c * oy_c
             # Soft 5-island zone preservation (keeps central MCU centered & LV/HV isolated while allowing free HPWL pull!)
             if board_plan is None and d in master_island_box:
                 zx0, zy0, zx1, zy1 = master_island_box[d]
@@ -2961,6 +3076,7 @@ def auto_place_pcb(
         ]
         if bank_candidates:
             occupied_bank = set(locked_refs) | (set(ic_set) & set(pos))
+            bank_xtal_corridors = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
 
             def _bank_slot_free(
                 ref_b: str, cx_s: float, cy_s: float, ang_s: float, lid_s: int, clear_m: float = 12.0
@@ -2970,6 +3086,10 @@ def auto_place_pcb(
                     return False
                 if safe_outline_poly and not _bbox_inside_outline(bb, safe_outline_poly):
                     return False
+                for c_lid, cb, exempt in bank_xtal_corridors:
+                    if c_lid == lid_s and ref_b not in exempt:
+                        if min(bb[2], cb[2]) > max(bb[0], cb[0]) and min(bb[3], cb[3]) > max(bb[1], cb[1]):
+                            return False
                 for od in occupied_bank:
                     if od == ref_b or od not in pos:
                         continue
@@ -3222,8 +3342,10 @@ def auto_place_pcb(
                 pos[d] = (found_free[0], found_free[1], ad, ld)
 
     hard_locked_overlap = set(anchored) | set(xtal_macro_members) | locked_relays
+    xtal_corridors_mid = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
     _legalize_zero_overlaps(
-        comps, pos, hard_locked_overlap, all_movable, bx1, by1, bx2, by2, edge_guard=18.0, safe_poly=safe_outline_poly
+        comps, pos, hard_locked_overlap, all_movable, bx1, by1, bx2, by2,
+        edge_guard=18.0, safe_poly=safe_outline_poly, keepout_corridors=xtal_corridors_mid,
     )
 
     # 5c. VCAP Critical-Cap Pin-Tether Legalizer (ensure true VCAP/VDDCR caps stay < 300 mil from their exact MCU pad)
@@ -3527,6 +3649,7 @@ def auto_place_pcb(
         r for r in carbon_locked
         if r in comps and (len(comps[r].pads) >= 3 or r.upper().startswith(("CN", "J", "TB", "RLY", "JP", "U", "Q")))
     }
+    xtal_corridors_final = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
     _legalize_zero_overlaps(
         comps,
         pos,
@@ -3538,6 +3661,7 @@ def auto_place_pcb(
         by2,
         edge_guard=edge_guard,
         safe_poly=safe_outline_poly,
+        keepout_corridors=xtal_corridors_final,
     )
 
     # Evaluate final proximity constraint compliance (`v2.0.0`, closes P1-6 — never silently drop violations!)

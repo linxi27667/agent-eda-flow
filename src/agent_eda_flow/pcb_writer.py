@@ -13,12 +13,16 @@ by directly reading and writing EasyEDA Pro V4 eventual-consistency records insi
 from __future__ import annotations
 
 import json
+import logging
+import math
 import shutil
 import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 
 def _rand_id() -> str:
@@ -578,7 +582,82 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         rec_by_id[cid_s] = (0, "FILL", cid_s, fbody)
         filtered_ids.append(cid_s)
 
+    def _via_cell(vx: float, vy: float) -> tuple[int, int]:
+        return (int(math.floor(vx)), int(math.floor(vy)))
+
+    def _canon_track_key(
+        net: str, layer_id: int, x1: float, y1: float, x2: float, y2: float, width: float
+    ) -> tuple[str, int, float, float, float, float, float]:
+        p1 = (round(float(x1), 2), round(float(y1), 2))
+        p2 = (round(float(x2), 2), round(float(y2), 2))
+        if p2 < p1:
+            p1, p2 = p2, p1
+        return (str(net or ""), int(layer_id), p1[0], p1[1], p2[0], p2[1], round(float(width), 2))
+
+    # Index surviving vias & tracks (e.g. preserved locked BGA vias/tracks when
+    # `clear_existing_vias=True, clear_locked_vias=False`) so re-emitting cloned
+    # lists never creates 0.000 mil duplicate-via / duplicate-track shorts (`PP15`).
+    via_grid: dict[tuple[int, int], list[tuple[float, float, float, str, bool]]] = {}
+    seen_tracks: dict[tuple[str, int, float, float, float, float, float], bool] = {}
+
+    def _register_via(vx: float, vy: float, hole_d: float, net: str, locked: bool) -> None:
+        via_grid.setdefault(_via_cell(vx, vy), []).append((vx, vy, hole_d, net, locked))
+
+    def _find_overlapping_via(
+        vx: float, vy: float, hole_d: float, net: str, *, pos_tol: float = 0.25, drill_tol: float = 0.25
+    ) -> tuple[float, float, float, str, bool] | None:
+        cx, cy = _via_cell(vx, vy)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ex, ey, eh, enet, elocked in via_grid.get((cx + dx, cy + dy), ()):
+                    if enet != net:
+                        continue
+                    dist = math.hypot(vx - ex, vy - ey)
+                    if dist <= pos_tol or (dist <= 0.05 and abs(hole_d - eh) <= drill_tol):
+                        return (ex, ey, eh, enet, elocked)
+        return None
+
+    for key_surv in filtered_ids:
+        _ts, rtype_s, _rids, body_s = rec_by_id[key_surv]
+        if not body_s:
+            continue
+        is_locked_s = bool(body_s.get("locked", False))
+        if rtype_s == "VIA":
+            try:
+                _register_via(
+                    float(body_s.get("centerX") or 0.0),
+                    float(body_s.get("centerY") or 0.0),
+                    float(body_s.get("holeDiameter") or 0.0),
+                    str(body_s.get("netName") or ""),
+                    is_locked_s,
+                )
+            except (TypeError, ValueError):
+                pass
+        elif rtype_s == "LINE":
+            try:
+                tk_s = _canon_track_key(
+                    str(body_s.get("netName") or ""),
+                    int(body_s.get("layerId") or 0),
+                    float(body_s.get("startX") or 0.0),
+                    float(body_s.get("startY") or 0.0),
+                    float(body_s.get("endX") or 0.0),
+                    float(body_s.get("endY") or 0.0),
+                    float(body_s.get("width") or 0.0),
+                )
+                seen_tracks[tk_s] = is_locked_s
+            except (TypeError, ValueError):
+                pass
+
+    skipped_dup_tracks = 0
+    skipped_dup_locked_tracks = 0
     for tr in patch.tracks:
+        tk = _canon_track_key(tr.net, tr.layer_id, tr.x1, tr.y1, tr.x2, tr.y2, tr.width)
+        if tk in seen_tracks:
+            skipped_dup_tracks += 1
+            if seen_tracks[tk]:
+                skipped_dup_locked_tracks += 1
+            continue
+        seen_tracks[tk] = bool(tr.locked)
         tid = _rand_id()
         rec_by_id[tid] = (
             0,
@@ -600,7 +679,18 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         )
         filtered_ids.append(tid)
 
+    skipped_dup_vias = 0
+    skipped_dup_locked_vias = 0
     for v in patch.vias:
+        vx_r, vy_r, vh_r = round(float(v.x), 3), round(float(v.y), 3), round(float(v.hole_d), 3)
+        vnet = str(v.net or "")
+        dup_hit = _find_overlapping_via(vx_r, vy_r, vh_r, vnet)
+        if dup_hit is not None:
+            skipped_dup_vias += 1
+            if dup_hit[4]:
+                skipped_dup_locked_vias += 1
+            continue
+        _register_via(vx_r, vy_r, vh_r, vnet, bool(v.locked))
         vid = _rand_id()
         rec_by_id[vid] = (
             0,
@@ -611,9 +701,9 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 "groupId": 0,
                 "netName": v.net,
                 "ruleName": "viaSize",
-                "centerX": round(v.x, 3),
-                "centerY": round(v.y, 3),
-                "holeDiameter": round(v.hole_d, 3),
+                "centerX": vx_r,
+                "centerY": vy_r,
+                "holeDiameter": vh_r,
                 "viaDiameter": round(v.via_d, 3),
                 "viaType": "NORMAL",
                 "topSolderExpansion": None,
@@ -624,6 +714,15 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             },
         )
         filtered_ids.append(vid)
+
+    if skipped_dup_vias or skipped_dup_tracks:
+        _LOG.warning(
+            "pcb_writer deduplicated %d via(s) (%d overlapping preserved locked) and %d track(s) (%d matching preserved locked)",
+            skipped_dup_vias,
+            skipped_dup_locked_vias,
+            skipped_dup_tracks,
+            skipped_dup_locked_tracks,
+        )
 
     for pr in patch.pours:
         pid = _rand_id()
@@ -951,6 +1050,8 @@ def apply_pcb_patch_dict(
         placements=placements,
         clear_existing_tracks=bool(patch_dict.get("clear_tracks", patch_dict.get("clear_existing_tracks", False))),
         clear_existing_vias=bool(patch_dict.get("clear_vias", patch_dict.get("clear_existing_vias", False))),
+        clear_locked_tracks=bool(patch_dict.get("clear_locked_tracks", False)),
+        clear_locked_vias=bool(patch_dict.get("clear_locked_vias", False)),
         clear_existing_regions=bool(patch_dict.get("clear_regions", patch_dict.get("clear_existing_regions", False))),
         clear_all_regions=bool(patch_dict.get("clear_all_regions", False)),
         clear_existing_cutouts=bool(patch_dict.get("clear_cutouts", False)),
