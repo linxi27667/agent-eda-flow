@@ -271,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
+    p_paud.add_argument("--plan", default=None, help="Optional board-plan.json path to enable P18 diff-pair coupling audit")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--json", action="store_true")
 
@@ -872,7 +873,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pcb-audit":
         target = Path(args.path)
         svg_path = Path(args.svg) if args.svg else None
-        pcb_rep = audit_pcb_file(target, pcb_title=args.pcb_title, svg_out=svg_path)
+        plan_path = Path(args.plan) if getattr(args, "plan", None) else None
+        pcb_rep = audit_pcb_file(target, pcb_title=args.pcb_title, svg_out=svg_path, board_plan_path=plan_path)
         if args.include_eprj3_drc and (target.is_dir() or target.suffix.lower() == ".eprj3"):
             edir = target if target.is_dir() else target.parent
             eprj_gates = run_full_eprj3_gates(edir)

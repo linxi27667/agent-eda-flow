@@ -486,6 +486,7 @@ def synthesize_bga_fanout(
     exclude_nets: set[str] | None = None,
     net_min_widths: dict[str, float] | None = None,
     poured_plane_nets: set[str] | None = None,
+    diff_pair_mates: dict[str, str] | None = None,
     obstacle_tracks: list[TrackSpec] | None = None,
     obstacle_vias: list[ViaSpec] | None = None,
     min_hole_gap_mil: float | None = None,
@@ -522,6 +523,7 @@ def synthesize_bga_fanout(
     extra_excluded = {n.strip() for n in (exclude_nets or ()) if n}
     net_widths_map = dict(net_min_widths or {})
     poured_upper = {n.strip().upper() for n in (poured_plane_nets or ()) if n}
+    dp_mates_map = dict(diff_pair_mates or {})
     obs_tracks_in = list(obstacle_tracks or ())
     obs_vias_in = list(obstacle_vias or ())
     eff_hole_gap = float(min_hole_gap_mil) if min_hole_gap_mil is not None else (8.0 if is_6plus else 10.0)
@@ -732,6 +734,47 @@ def synthesize_bga_fanout(
         avg_ball_d = sum(max(b.pad.width, b.pad.height) for b in bga.balls) / len(bga.balls)
         channel_gap = bga.pitch_mil - avg_ball_d
         ring1_outer_ok = channel_gap >= trace_width_mil + 2.0 * max(3.0, eff_clr - 0.3)
+        ring0_balls_by_net: dict[str, BgaBall] = {
+            b.pad.net: b for b in bga.balls if b.ring_depth == 0 and b.pad.net
+        }
+        # Checkerboard Diff-Pair Layer Alternation: on 6L/8L+ BGAs (`>= 2` inner signal layers), adjacent diff pairs
+        # (`<= 1.55 * pitch` apart along the same BGA edge) alternate between L1 outer escape and inner-layer dogbone
+        # vias so every outer pair AND every inner pair gets `>= 2 * pitch` (51+ mil) lateral breathing room!
+        # Also force a Ring-0 diff pair to an inner layer if a nearby foreign L1 component sits straight ahead
+        # blocking its L1 coupled launch corridor (within `outer_stub_len + 36 mil`).
+        dp_force_inner_nets: set[str] = set()
+        if mode == "dogbone" and len(inner_sig_layers) >= 2 and dp_mates_map:
+            r0_dp_balls = sorted(
+                (b for b in bga.balls if b.ring_depth == 0 and b.pad.net in dp_mates_map),
+                key=lambda b: (_outer_escape_dir(b, bga), b.row_idx, b.col_idx),
+            )
+            used_outer_dp_by_edge: dict[tuple[float, float], list[tuple[float, float]]] = {}
+            for rb in r0_dp_balls:
+                if rb.pad.net in dp_force_inner_nets:
+                    continue
+                mate_n = dp_mates_map[rb.pad.net]
+                edir = _outer_escape_dir(rb, bga)
+                # Check if a foreign L1 component pad sits straight ahead of this BGA diff pair's outer launch corridor
+                ex_probe = rb.pad.x + edir[0] * (outer_stub_len + 36.0)
+                ey_probe = rb.pad.y + edir[1] * (outer_stub_len + 36.0)
+                sx_probe = rb.pad.x + edir[0] * (outer_stub_len * 0.5)
+                sy_probe = rb.pad.y + edir[1] * (outer_stub_len * 0.5)
+                corridor_blocked = any(
+                    op.layer_id in {bga.layer_id, 12}
+                    and op.net not in {rb.pad.net, mate_n}
+                    and _seg_rect_dist(
+                        sx_probe, sy_probe, ex_probe, ey_probe,
+                        op.x - op.width * 0.5, op.y - op.height * 0.5,
+                        op.x + op.width * 0.5, op.y + op.height * 0.5,
+                    ) < 15.0
+                    for op in nearby_foreign_pads
+                )
+                prev_pts = used_outer_dp_by_edge.setdefault(edir, [])
+                if corridor_blocked or any(math.hypot(rb.pad.x - px, rb.pad.y - py) <= bga.pitch_mil * 1.55 for px, py in prev_pts):
+                    dp_force_inner_nets.add(rb.pad.net)
+                    dp_force_inner_nets.add(mate_n)
+                else:
+                    prev_pts.append((rb.pad.x, rb.pad.y))
 
         for ball in ordered_balls:
             if ball.net_role == "nc":
@@ -747,7 +790,10 @@ def synthesize_bga_fanout(
                 continue
 
             plan_w_ball = net_widths_map.get(net, 0.0)
-            w_ball = max(trace_width_mil, plan_w_ball)
+            is_dp_ball = net in dp_mates_map
+            # Differential-pair balls neck down cleanly inside the BGA envelope (`trace_width_mil`)
+            # and expand to full impedance width once outside the BGA ball field.
+            w_ball = trace_width_mil if is_dp_ball else max(trace_width_mil, plan_w_ball)
 
             # GND Picket-Fence Shared-Via Relief: connect redundant odd-parity GND ball straight to adjacent
             # already-fanned-out GND ball on mounting layer (0 redundant via -> opens 37 mil inner power highway!)
@@ -782,17 +828,30 @@ def synthesize_bga_fanout(
                     continue
 
             # Ring 0 escapes straight outward on mounting layer at full ball pitch (25.59 mil -> zero pinching!);
-            # On 8L+ stackups (>=3 inner signal layers), send Ring 1+ straight down via dogbones to inner highways
-            # (`L16/L17/L19`) so L1 stays uncongested; on 4L/6L, keep Ring 1 45-deg staggered outer escape.
+            # On 8L+ stackups (>=3 inner signal layers), send ordinary Ring 1+ straight down via dogbones to inner
+            # highways (`L16/L17/L19`), EXCEPT Ring-1 radial differential-pair mates whose Ring-0 partner already
+            # escaped on the outer layer: escape the Ring-1 mate right alongside Ring-0 via 45-deg neck-down so
+            # both legs emerge side-by-side outside the BGA at 0.5*pitch for zero-stub coupled routing!
+            mate_r0_ball: BgaBall | None = None
+            if is_dp_ball and ball.ring_depth == 1 and net not in dp_force_inner_nets:
+                cand_m = ring0_balls_by_net.get(dp_mates_map[net])
+                if cand_m is not None and abs(cand_m.row_idx - ball.row_idx) + abs(cand_m.col_idx - ball.col_idx) <= 2:
+                    mate_r0_ball = cand_m
             do_outer_escape = (
                 ball.net_role == "sig"
+                and net not in dp_force_inner_nets
                 and (
                     ball.ring_depth == 0
-                    or (mode == "dogbone" and ball.ring_depth == 1 and ring1_outer_ok and len(inner_sig_layers) < 3)
+                    or (
+                        mode == "dogbone"
+                        and ball.ring_depth == 1
+                        and ring1_outer_ok
+                        and (len(inner_sig_layers) < 3 or mate_r0_ball is not None)
+                    )
                 )
             )
             if do_outer_escape:
-                ux, uy = _outer_escape_dir(ball, bga)
+                ux, uy = _outer_escape_dir(mate_r0_ball if mate_r0_ball is not None else ball, bga)
                 if ball.ring_depth == 0:
                     ex = round(p.x + ux * (bga.pitch_mil * 0.5 + outer_stub_len * 0.45), 3)
                     ey = round(p.y + uy * (bga.pitch_mil * 0.5 + outer_stub_len * 0.45), 3)
@@ -806,9 +865,12 @@ def synthesize_bga_fanout(
                     sx_q, sy_q = _quadrant_escape_vec(ball, bga)
                     tx = sx_q if abs(ux) < 0.5 else 0.0
                     ty = sy_q if abs(uy) < 0.5 else 0.0
+                    if abs(tx) < 0.5 and abs(ty) < 0.5:
+                        tx, ty = (-uy, ux)
                     for sign_t in (1.0, -1.0):
                         mx = round(p.x + (ux + sign_t * tx) * 0.5 * bga.pitch_mil, 3)
                         my = round(p.y + (uy + sign_t * ty) * 0.5 * bga.pitch_mil, 3)
+                        # Align escape tip coordinate with Ring-0 partner tip outside the BGA boundary
                         ex = round(mx + ux * (bga.pitch_mil + outer_stub_len * 0.45), 3)
                         ey = round(my + uy * (bga.pitch_mil + outer_stub_len * 0.45), 3)
                         if _seg_ok(p.x, p.y, mx, my, lid, w_ball, net) and _seg_ok(mx, my, ex, ey, lid, w_ball, net):
@@ -858,8 +920,12 @@ def synthesize_bga_fanout(
                 (-sx * diag_offset, -sy * diag_offset),
             ]
             placed_db = False
-            # Try exact required net_min_width first (so BoardPlan power rules pass 100%!), then fallback width
-            w_try_seq = (w_ball, trace_width_mil) if w_ball > trace_width_mil + 0.05 else (trace_width_mil,)
+            # Try exact required net_min_width first (so BoardPlan power rules pass 100%!), then safe neck-down steps
+            w_cands: list[float] = [w_ball]
+            for w_step in (10.0, 8.0, trace_width_mil):
+                if trace_width_mil - 0.01 <= w_step < w_ball - 0.05:
+                    w_cands.append(w_step)
+            w_try_seq = tuple(dict.fromkeys(w_cands))
             for w_stub in w_try_seq:
                 for ox, oy in cand_offsets:
                     vx = round(p.x + ox, 3)

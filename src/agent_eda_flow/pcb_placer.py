@@ -1092,6 +1092,90 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
     return clusters
 
 
+def _segments_properly_cross_2d(
+    a: tuple[float, float], b: tuple[float, float], c: tuple[float, float], d: tuple[float, float]
+) -> bool:
+    """Return True iff open 2D segments `a-b` and `c-d` cross each other (or overlap collinearly)."""
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    return (o1 * o2 < -1e-3) and (o3 * o4 < -1e-3)
+
+
+def detect_crystal_sector_crossings(
+    pcb: ParsedPcb,
+    clusters: list[dict[str, Any]],
+    pos_map: dict[str, tuple[float, float, float, int]],
+) -> list[dict[str, Any]]:
+    """Detect `L1` topological crossings between `>= 2` passive crystal clusters sharing a parent IC.
+
+    Flags a crossing when two crystals' `IC-pin centroid -> crystal center` corridors intersect on the same
+    layer or when their placed sectors swap angular order around the parent IC relative to their pin order.
+    """
+    by_parent: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for cl in clusters:
+        if cl.get("kind") != "passive_pi_sandwich":
+            continue
+        pic = cl.get("parent_ic")
+        xdes = cl.get("xtal")
+        if not pic or not xdes or pic not in pos_map or xdes not in pos_map or pic not in pcb.components:
+            continue
+        by_parent.setdefault((pic, pos_map[xdes][3]), []).append(cl)
+
+    crossings: list[dict[str, Any]] = []
+    for (pic, lid), grp in sorted(by_parent.items()):
+        if len(grp) < 2:
+            continue
+        ic_comp = pcb.components[pic]
+        ic_x, ic_y, ic_ang, ic_lid = pos_map[pic]
+        entries: list[tuple[str, tuple[float, float], tuple[float, float], float, float]] = []
+        for cl in grp:
+            xdes = cl["xtal"]
+            xx, xy, _xa, _xl = pos_map[xdes]
+            sig_nets = {
+                str(cl.get(k))
+                for k in ("ic_net_a", "ic_net_b", "net_a", "net_b")
+                if cl.get(k)
+            }
+            pin_pts = [
+                _transform_comp_pt(ic_comp, p.x, p.y, ic_x, ic_y, ic_ang, ic_lid)
+                for p in ic_comp.pads
+                if p.net in sig_nets
+            ]
+            if not pin_pts:
+                continue
+            px = sum(pt[0] for pt in pin_pts) / len(pin_pts)
+            py = sum(pt[1] for pt in pin_pts) / len(pin_pts)
+            th_pin = math.atan2(py - ic_y, px - ic_x)
+            th_xtal = math.atan2(xy - ic_y, xx - ic_x)
+            entries.append((xdes, (px, py), (xx, xy), th_pin, th_xtal))
+
+        for i in range(len(entries)):
+            xa, pa_c, xa_c, th_pa, th_xa = entries[i]
+            for j in range(i + 1, len(entries)):
+                xb, pb_c, xb_c, th_pb, th_xb = entries[j]
+                seg_cross = _segments_properly_cross_2d(pa_c, xa_c, pb_c, xb_c)
+                # Also detect angular inversion inside the same hemisphere (e.g. X1 pins West / X2 pins North, placed swapped)
+                d_pin = math.atan2(math.sin(th_pb - th_pa), math.cos(th_pb - th_pa))
+                d_xtal = math.atan2(math.sin(th_xb - th_xa), math.cos(th_xb - th_xa))
+                ang_swap = (abs(d_pin) >= 0.08 and abs(d_xtal) >= 0.15 and abs(d_pin) < 2.2 and (d_pin * d_xtal) < 0.0)
+                if seg_cross or ang_swap:
+                    crossings.append(
+                        {
+                            "parent_ic": pic,
+                            "layer_id": lid,
+                            "xtal_a": xa,
+                            "xtal_b": xb,
+                            "reason": "corridor_intersection" if seg_cross else "angular_sector_inversion",
+                        }
+                    )
+    return crossings
+
+
 def solve_an2867_crystal_sandwich(
     pcb: ParsedPcb,
     cluster: dict[str, Any],
@@ -2829,6 +2913,8 @@ def auto_place_pcb(
             pmap[sdes] = (_snap5(sx), _snap5(sy), cur_sang, plid)
 
         # 3. ST AN2867 Inline Back-to-Back Pi-Sandwich Crystal Macros (`IC -> C_L1/C_L2 -> X`)
+        # Track placed crystal bboxes as mutual obstacles & enforce zero multi-crystal L1 sector crossings!
+        placed_xtal_obs_s: dict[int, list[tuple[float, float, float, float]]] = {}
         for cl in passive_xtal_clusters:
             pic = cl.get("parent_ic")
             if pic and pic in pmap:
@@ -2838,7 +2924,7 @@ def auto_place_pcb(
                     _exact_comp_bbox(comps[ar], ax, ay, aang, alid)
                     for ar, (ax, ay, aang, alid) in anchored_effective.items()
                     if ar in comps and ar not in cl_excl and alid == pic_lid
-                ]
+                ] + list(placed_xtal_obs_s.get(pic_lid, ()))
                 macro_pos = solve_an2867_crystal_sandwich(
                     pcb,
                     cl,
@@ -2849,6 +2935,33 @@ def auto_place_pcb(
                 )
                 for m_des, m_val in macro_pos.items():
                     pmap[m_des] = m_val
+                    if m_des in comps:
+                        placed_xtal_obs_s.setdefault(m_val[3], []).append(_exact_comp_bbox(comps[m_des], *m_val))
+        if len(passive_xtal_clusters) >= 2 and detect_crystal_sector_crossings(pcb, passive_xtal_clusters, pmap):
+            # Re-solve without crossed user/board-plan hint_xy so each crystal exits cleanly out its own IC pin sector!
+            placed_xtal_obs_s2: dict[int, list[tuple[float, float, float, float]]] = {}
+            for cl in passive_xtal_clusters:
+                pic = cl.get("parent_ic")
+                if pic and pic in pmap:
+                    pic_lid = pmap[pic][3]
+                    cl_excl = {pic, *cl["members"]}
+                    anc_obs = [
+                        _exact_comp_bbox(comps[ar], ax, ay, aang, alid)
+                        for ar, (ax, ay, aang, alid) in anchored_effective.items()
+                        if ar in comps and ar not in cl_excl and alid == pic_lid
+                    ] + list(placed_xtal_obs_s2.get(pic_lid, ()))
+                    macro_pos = solve_an2867_crystal_sandwich(
+                        pcb,
+                        cl,
+                        pmap[pic],
+                        (ix1, iy1, ix2, iy2),
+                        hint_xy=None,
+                        obstacle_bboxes=anc_obs,
+                    )
+                    for m_des, m_val in macro_pos.items():
+                        pmap[m_des] = m_val
+                        if m_des in comps:
+                            placed_xtal_obs_s2.setdefault(m_val[3], []).append(_exact_comp_bbox(comps[m_des], *m_val))
 
     _sync_dependents(pos)
 
@@ -3623,7 +3736,9 @@ def auto_place_pcb(
             pos[d] = (cx_fix, cy_fix, nang, nlid)
 
     pos.update(anchored_effective)
-    # Re-lock ST AN2867 crystal sandwich clusters after final anchor restoration so `IC -> C_L -> X` is never overwritten!
+    # Re-lock ST AN2867 crystal sandwich clusters after final anchor restoration so `IC -> C_L -> X` is never overwritten
+    # and enforce zero multi-crystal `L1` sector crossings across sibling crystals sharing the same IC!
+    placed_xtal_obs_f: dict[int, list[tuple[float, float, float, float]]] = {}
     for cl in passive_xtal_clusters:
         pic = cl.get("parent_ic")
         if pic and pic in pos:
@@ -3633,7 +3748,7 @@ def auto_place_pcb(
                 _exact_comp_bbox(comps[ar], ax, ay, aang, alid)
                 for ar, (ax, ay, aang, alid) in anchored_effective.items()
                 if ar in comps and ar not in cl_excl and alid == pic_lid
-            ]
+            ] + list(placed_xtal_obs_f.get(pic_lid, ()))
             macro_pos = solve_an2867_crystal_sandwich(
                 pcb,
                 cl,
@@ -3644,6 +3759,34 @@ def auto_place_pcb(
             )
             for m_des, m_val in macro_pos.items():
                 pos[m_des] = m_val
+                if m_des in comps:
+                    placed_xtal_obs_f.setdefault(m_val[3], []).append(_exact_comp_bbox(comps[m_des], *m_val))
+    xtal_crossings_final = detect_crystal_sector_crossings(pcb, passive_xtal_clusters, pos) if len(passive_xtal_clusters) >= 2 else []
+    if xtal_crossings_final:
+        placed_xtal_obs_f2: dict[int, list[tuple[float, float, float, float]]] = {}
+        for cl in passive_xtal_clusters:
+            pic = cl.get("parent_ic")
+            if pic and pic in pos:
+                pic_lid = pos[pic][3]
+                cl_excl = {pic, *cl["members"]}
+                anc_obs = [
+                    _exact_comp_bbox(comps[ar], ax, ay, aang, alid)
+                    for ar, (ax, ay, aang, alid) in anchored_effective.items()
+                    if ar in comps and ar not in cl_excl and alid == pic_lid
+                ] + list(placed_xtal_obs_f2.get(pic_lid, ()))
+                macro_pos = solve_an2867_crystal_sandwich(
+                    pcb,
+                    cl,
+                    pos[pic],
+                    (ix1, iy1, ix2, iy2),
+                    hint_xy=None,
+                    obstacle_bboxes=anc_obs,
+                )
+                for m_des, m_val in macro_pos.items():
+                    pos[m_des] = m_val
+                    if m_des in comps:
+                        placed_xtal_obs_f2.setdefault(m_val[3], []).append(_exact_comp_bbox(comps[m_des], *m_val))
+        xtal_crossings_final = detect_crystal_sector_crossings(pcb, passive_xtal_clusters, pos)
     # Keep big ICs/connectors/relays/optos/PMOS rigid during final zero-overlap sweep while allowing minor 2-pin passive nudges if needed
     carbon_rigid = {
         r for r in carbon_locked
@@ -3729,6 +3872,7 @@ def auto_place_pcb(
             "masters_count": len(masters),
             "satellites_bound": len(satellites),
             "crystal_macros_bound": len(passive_xtal_clusters),
+            "crystal_sector_crossings": len(xtal_crossings_final),
             "crystal_inline_tracks": len(crystal_tracks),
             "subcircuit_macros_bound": subcircuit_macros_bound,
             "structured_bank_passives": len(structured_bank_locked),

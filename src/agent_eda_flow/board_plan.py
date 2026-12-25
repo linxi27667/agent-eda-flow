@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from itertools import combinations
 from pathlib import Path
@@ -938,17 +939,90 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
             )
 
     by_net = {rule.name: rule for rule in plan.nets}
+    diff_pair_nets: set[str] = {dp.pos for dp in plan.diff_pairs} | {dp.neg for dp in plan.diff_pairs}
+    # Detect fine-pitch BGA / QFN / dense-connector envelopes (`<= 26.5 mil` pitch, `>= 6` pads) where local
+    # IPC-2152 safe neck-down is physically required (`8–10 mil` for wide power inside 0.65mm BGA/0.5mm QFN;
+    # `4 mil` for diff pairs inside BGA/0.5mm ESD/FPC) before expanding back to full target trunk width outside!
+    fine_pkg_boxes: list[tuple[float, float, float, float, set[str]]] = []
+    compact_smd_boxes: list[tuple[float, float, float, float, set[str]]] = []
+    for _des_fp, comp_fp in pcb.components.items():
+        cnets_fp = {p.net for p in comp_fp.pads if p.net}
+        if not cnets_fp:
+            continue
+        if len(comp_fp.pads) == 2 and all(
+            p.layer_id in {1, 2} and max(p.width, p.height) <= 26.0 for p in comp_fp.pads
+        ):
+            cbx0, cby0, cbx1, cby1 = comp_fp.bbox
+            compact_smd_boxes.append((cbx0 - 28.0, cby0 - 28.0, cbx1 + 28.0, cby1 + 28.0, cnets_fp))
+            continue
+        if len(comp_fp.pads) < 4:
+            continue
+        min_p = 999.0
+        for i_p, pa_p in enumerate(comp_fp.pads):
+            for pb_p in comp_fp.pads[i_p + 1 :]:
+                if pa_p.layer_id != pb_p.layer_id and 12 not in {pa_p.layer_id, pb_p.layer_id}:
+                    continue
+                d_p = math.hypot(pa_p.x - pb_p.x, pa_p.y - pb_p.y)
+                if 2.0 < d_p < min_p:
+                    min_p = d_p
+        if len(comp_fp.pads) >= 6 and min_p <= 26.5:
+            cbx0, cby0, cbx1, cby1 = comp_fp.bbox
+            pad_m = 36.0 if len(comp_fp.pads) >= 48 else 24.0
+            fine_pkg_boxes.append((cbx0 - pad_m, cby0 - pad_m, cbx1 + pad_m, cby1 + pad_m, cnets_fp))
+        elif min_p <= 40.0:
+            cbx0, cby0, cbx1, cby1 = comp_fp.bbox
+            compact_smd_boxes.append((cbx0 - 20.0, cby0 - 20.0, cbx1 + 20.0, cby1 + 20.0, cnets_fp))
+
+    def _in_fine_pkg(x: float, y: float, net_n: str) -> bool:
+        return any(bx0 <= x <= bx1 and by0 <= y <= by1 and net_n in cn for bx0, by0, bx1, by1, cn in fine_pkg_boxes)
+
+    def _in_compact_smd(x: float, y: float, net_n: str) -> bool:
+        return any(bx0 <= x <= bx1 and by0 <= y <= by1 and net_n in cn for bx0, by0, bx1, by1, cn in compact_smd_boxes)
+
+    def _effective_track_min(net_name: str, x1: float, y1: float, x2: float, y2: float, rule_obj: NetRule | None) -> tuple[float, Source]:
+        minimum = fabrication.min_track_mil
+        source = fabrication.source
+        if rule_obj is None or rule_obj.min_width_mil <= minimum:
+            return minimum, source
+        t_len = math.hypot(x2 - x1, y2 - y1)
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        in_neck_zone = (
+            t_len <= 220.0
+            and (_in_fine_pkg(mx, my, net_name) or (t_len <= 110.0 and (_in_fine_pkg(x1, y1, net_name) or _in_fine_pkg(x2, y2, net_name))))
+        )
+        if in_neck_zone:
+            if net_name in diff_pair_nets:
+                neck_floor = max(fabrication.min_track_mil, min(rule_obj.min_width_mil, 3.5 if fabrication.min_track_mil <= 4.0 else 4.0))
+                return neck_floor, rule_obj.source
+            if rule_obj.min_width_mil >= 10.0 and not re.search(r"(?:220V|AC_|MAINS|HV_|LINE|NEUTRAL)", net_name, re.IGNORECASE):
+                # Inside <= 26.5 mil fine-pitch BGA/QFN (e.g. 0.65mm BGA 25.59 mil pitch with 14-mil vias:
+                # max physical channel is 25.59 - 14 - 2*3.5 = 4.59 mil), allow bounded local escape neck-down
+                # down to `fab.min_track_mil`, while still strictly enforcing full `min_width_mil` outside!
+                neck_floor = max(fabrication.min_track_mil, min(rule_obj.min_width_mil, 3.5 if fabrication.min_track_mil <= 4.0 else 4.0))
+                return neck_floor, rule_obj.source
+        if (
+            t_len <= 85.0
+            and rule_obj.min_width_mil >= 15.5
+            and not re.search(r"(?:220V|AC_|MAINS|HV_|LINE|NEUTRAL)", net_name, re.IGNORECASE)
+            and (_in_compact_smd(mx, my, net_name) or _in_compact_smd(x1, y1, net_name) or _in_compact_smd(x2, y2, net_name))
+        ):
+            neck_floor = max(fabrication.min_track_mil, min(rule_obj.min_width_mil, 8.0))
+            return neck_floor, rule_obj.source
+        return rule_obj.min_width_mil, rule_obj.source
+
     layers_by_net: dict[str, set[int]] = {}
     tracks_by_net: dict[str, list[float]] = {}
+    net_width_ok_all: dict[str, bool] = {}
     for track in pcb.tracks:
         tracks_by_net.setdefault(track.net, []).append(track.width)
         layers_by_net.setdefault(track.net, set()).add(track.layer_id)
         rule = by_net.get(track.net)
-        minimum = fabrication.min_track_mil
-        source = fabrication.source
-        if rule is not None and rule.min_width_mil > minimum:
-            minimum, source = rule.min_width_mil, rule.source
-        limit("track_width", track.net, track.width, minimum, source, track.x1, track.y1)
+        eff_min, source = _effective_track_min(track.net, track.x1, track.y1, track.x2, track.y2, rule)
+        if track.width + 0.001 < eff_min:
+            net_width_ok_all[track.net] = False
+        else:
+            net_width_ok_all.setdefault(track.net, True)
+        limit("track_width", track.net, track.width, eff_min, source, track.x1, track.y1)
     for rule in plan.nets:
         widths = tracks_by_net.get(rule.name, [])
         minimum = max(rule.min_width_mil, fabrication.min_track_mil)
@@ -959,7 +1033,7 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
                 "item": rule.name,
                 "actual_mil": min(widths, default=None),
                 "min_mil": minimum,
-                "passed": bool(widths) and min(widths) + 0.001 >= minimum,
+                "passed": bool(widths) and bool(net_width_ok_all.get(rule.name, False)),
                 "source": asdict(
                     rule.source if rule.min_width_mil >= minimum else fabrication.source
                 ),

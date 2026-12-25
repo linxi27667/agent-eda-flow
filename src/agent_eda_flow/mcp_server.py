@@ -341,6 +341,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "pcb_title": {"type": "string", "description": "Optional PCB document title (e.g. 'PCB1'); omit to auto-select the active PCB document"},
                 "svg_out": {"type": "string"},
+                "board_plan_path": {"type": "string", "description": "Optional board-plan.json path to audit declared diff-pair coupling (P18)"},
             },
             "required": ["project_path"],
         },
@@ -1076,7 +1077,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return bres
     if name == "eda_pcb_audit":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
-        return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p)
+        bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
+        return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p, board_plan_path=bp_p)
     if name == "eda_export_ibom":
         return export_ibom_html(Path(args["project_path"]), Path(args["out_html"]), pcb_title=args.get("pcb_title"))
     if name == "eda_diff_revisions":

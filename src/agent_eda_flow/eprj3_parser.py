@@ -119,6 +119,7 @@ class PcbPour:
     unsupported_tokens: tuple[str, ...] = ()
     fineness: int = 3
     keep_island: bool = False
+    order: int = 0
 
 
 @dataclass
@@ -1141,6 +1142,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     unsupported_tokens=utoks,
                     fineness=fineness_val,
                     keep_island=bool(body.get("keepIsland", False)),
+                    order=int(body.get("order") or 0),
                 )
             )
         elif rtype == "POURED":

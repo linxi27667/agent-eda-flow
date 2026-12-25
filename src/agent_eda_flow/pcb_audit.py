@@ -14,7 +14,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbPad, PcbTrack, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbPad,
+    PcbTrack,
+    load_project_docs,
+    parse_pcb_from_docs,
+    point_in_polygon,
+)
 
 HV_NET_RE = re.compile(
     r"(220V|AC_[LNAB]|_AC_[ABLN]|AC_COM|AC_NO|AC_NC|AC_LOAD|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|"
@@ -137,14 +144,37 @@ def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
             vias_by_net.setdefault(net.upper(), []).append((fv.x, fv.y, max(fv.via_d, fv.hole_d) / 2.0))
 
     pours_by_net: dict[str, list[Any]] = {}
+    all_pours_by_layer: dict[int, list[Any]] = {}
     for pr in pcb.pours:
         net = (pr.net or "").strip()
         if net:
             pours_by_net.setdefault(net.upper(), []).append(pr)
+            all_pours_by_layer.setdefault(pr.layer_id, []).append(pr)
     for fl in getattr(pcb, "fills", ()):
         net = (fl.net or "").strip()
         if net:
             pours_by_net.setdefault(net.upper(), []).append(fl)
+            all_pours_by_layer.setdefault(fl.layer_id, []).append(fl)
+
+    def _pt_in_pour_effective(px: float, py: float, pr_obj: Any, net_key_u: str) -> bool:
+        bx1, by1, bx2, by2 = pr_obj.bbox
+        if not (bx1 - 5.0 <= px <= bx2 + 5.0 and by1 - 5.0 <= py <= by2 + 5.0):
+            return False
+        poly = getattr(pr_obj, "polygon", None)
+        if poly and len(poly) >= 3 and not point_in_polygon(px, py, poly, eps=5.0):
+            return False
+        # Respect same-layer multi-rail split-plane pour priority (`other.order < pr.order` carves out `pr`)
+        pr_ord = int(getattr(pr_obj, "order", 0))
+        for other in all_pours_by_layer.get(pr_obj.layer_id, ()):
+            if other is pr_obj or (other.net or "").strip().upper() == net_key_u:
+                continue
+            if int(getattr(other, "order", 0)) < pr_ord:
+                obx1, oby1, obx2, oby2 = other.bbox
+                if obx1 <= px <= obx2 and oby1 <= py <= oby2:
+                    opoly = getattr(other, "polygon", None)
+                    if not opoly or len(opoly) < 3 or point_in_polygon(px, py, opoly, eps=-1.0):
+                        return False
+        return True
 
     zero_track_nets: list[str] = []
     unrouted_nets: list[str] = []
@@ -199,22 +229,21 @@ def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
         via_off = n_pads + n_trks
         pour_off = n_pads + n_trks + n_vias
 
-        # 1. Pour connectivity (pad/via/track inside pour bbox on matching layer)
+        # 1. Pour connectivity (exact polygon + same-layer priority-order carve-out on matching layer)
         if prlist:
             for pi, pr in enumerate(prlist):
                 pnode = pour_off + pi
-                bx1, by1, bx2, by2 = pr.bbox
                 plid = pr.layer_id
                 for i, p in enumerate(pads):
-                    if (p.layer_id == plid or p.layer_id == 12) and (bx1 - 5.0 <= p.x <= bx2 + 5.0 and by1 - 5.0 <= p.y <= by2 + 5.0):
+                    if (p.layer_id == plid or p.layer_id == 12) and _pt_in_pour_effective(p.x, p.y, pr, net_key):
                         _union(i, pnode)
                 for vi, (vx, vy, _vr) in enumerate(vlist):
-                    if bx1 - 5.0 <= vx <= bx2 + 5.0 and by1 - 5.0 <= vy <= by2 + 5.0:
+                    if _pt_in_pour_effective(vx, vy, pr, net_key):
                         _union(via_off + vi, pnode)
                 for ti, t in enumerate(tlist):
                     if t.layer_id == plid and (
-                        (bx1 - 5.0 <= t.x1 <= bx2 + 5.0 and by1 - 5.0 <= t.y1 <= by2 + 5.0)
-                        or (bx1 - 5.0 <= t.x2 <= bx2 + 5.0 and by1 - 5.0 <= t.y2 <= by2 + 5.0)
+                        _pt_in_pour_effective(t.x1, t.y1, pr, net_key)
+                        or _pt_in_pour_effective(t.x2, t.y2, pr, net_key)
                     ):
                         _union(trk_off + ti, pnode)
 
@@ -337,6 +366,7 @@ def audit_pcb_geometry(
     min_free_via_diam_mil: float | None = None,
     min_smd_via_dam_mil: float = 5.5,
     bga_vippo: bool | None = None,
+    board_plan: Any | None = None,
 ) -> dict[str, Any]:
     """Run deterministic industrial/EMC/JLCPCB-SMT & high-speed SoC checks on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
@@ -1376,6 +1406,102 @@ def audit_pcb_geometry(
                     fix_hint_p17,
                 )
 
+    # --- Gate P18: High-Speed Coupled Differential-Pair Coupling & Serpentine Hygiene (`v4.6`) ---
+    p18_pairs: list[dict[str, Any]] = []
+    p18_errors = 0
+    p18_warnings = 0
+    declared_dps = list(getattr(board_plan, "diff_pairs", ()) or ()) if board_plan is not None else []
+    if declared_dps and len(pcb.tracks) > 0:
+        from .hs_router import compute_diff_pair_coupling_metrics
+
+        all_pcb_pads = [p for c in pcb.components.values() for p in c.pads]
+        for dp_p in declared_dps:
+            pos_n = getattr(dp_p, "pos", None) or getattr(dp_p, "pos_net", "")
+            neg_n = getattr(dp_p, "neg", None) or getattr(dp_p, "neg_net", "")
+            if not pos_n or not neg_n:
+                continue
+            tp_p18 = [t for t in pcb.tracks if t.net == pos_n]
+            tn_p18 = [t for t in pcb.tracks if t.net == neg_n]
+            if not tp_p18 and not tn_p18:
+                continue
+            vp_p18 = [v for v in pcb.vias if v.net == pos_n]
+            vn_p18 = [v for v in pcb.vias if v.net == neg_n]
+            pp_p18 = [p for p in all_pcb_pads if p.net == pos_n]
+            pn_p18 = [p for p in all_pcb_pads if p.net == neg_n]
+            w_p18 = float(getattr(dp_p, "width_mil", 6.5) or 6.5)
+            g_p18 = float(getattr(dp_p, "gap_mil", 8.0) or 8.0)
+            ms_p18 = float(getattr(dp_p, "max_skew_mil", 25.0) or 25.0)
+            m18 = compute_diff_pair_coupling_metrics(
+                tp_p18, tn_p18, vp_p18, vn_p18, pp_p18, pn_p18,
+                width_mil=w_p18, gap_mil=g_p18, max_skew_mil=ms_p18,
+            )
+            cpct = float(m18["coupling_pct"])
+            skew_m = float(m18["skew_mil"])
+            saw_m = int(m18["sawtooth_micro_segs"])
+            # Representative callout location (midpoint of first track or first pad)
+            ref_trks = tp_p18 or tn_p18
+            fx_18 = 0.5 * (ref_trks[0].x1 + ref_trks[0].x2) if ref_trks else 0.5 * (pcb.board_bbox[0] + pcb.board_bbox[2])
+            fy_18 = 0.5 * (ref_trks[0].y1 + ref_trks[0].y2) if ref_trks else 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
+
+            p18_status = "pass"
+            if cpct < 35.0 or saw_m >= 28:
+                p18_status = "error"
+                p18_errors += 1
+                reasons_18 = []
+                if cpct < 35.0:
+                    reasons_18.append(f"parallel coupling {cpct:.1f}% < 35.0% (degraded to uncoupled single-ended routing)")
+                if saw_m >= 28:
+                    reasons_18.append(f"{saw_m} sawtooth micro-segments (>= 28 caterpillar meander threshold)")
+                add_finding(
+                    "P18_DIFF_PAIR_COUPLING",
+                    "error",
+                    f"{pos_n}/{neg_n}",
+                    fx_18,
+                    fy_18,
+                    f"Declared diff pair {pos_n}/{neg_n} failed high-speed coupling gate: {'; '.join(reasons_18)} (skew={skew_m:.1f} mil).",
+                    "Route with coupled diff-pair engine (`route_coupled_diff_pairs`) using BGA/ESD neck-down + single-pass smooth length tuning (>=12 mil trapezoid waves).",
+                )
+            elif cpct < 60.0 or skew_m > max(ms_p18 * 1.5, 45.0) or saw_m >= 16:
+                p18_status = "warning"
+                p18_warnings += 1
+                reasons_18 = []
+                if cpct < 60.0:
+                    reasons_18.append(f"parallel coupling {cpct:.1f}% < 60.0% target")
+                if skew_m > max(ms_p18 * 1.5, 45.0):
+                    reasons_18.append(f"intra-pair skew {skew_m:.1f} mil > {max(ms_p18 * 1.5, 45.0):.1f} mil")
+                if saw_m >= 16:
+                    reasons_18.append(f"{saw_m} short micro-segments (>= 16)")
+                add_finding(
+                    "P18_DIFF_PAIR_COUPLING",
+                    "warning",
+                    f"{pos_n}/{neg_n}",
+                    fx_18,
+                    fy_18,
+                    f"Declared diff pair {pos_n}/{neg_n} coupling/hygiene warning: {'; '.join(reasons_18)}.",
+                    "Inspect pair launch/landing stubs and gloss before single-pass skew tuning.",
+                )
+            p18_pairs.append(
+                {
+                    "pair": f"{pos_n}/{neg_n}",
+                    "coupling_pct": cpct,
+                    "skew_mil": skew_m,
+                    "max_skew_mil": round(ms_p18, 1),
+                    "sawtooth_micro_segs": saw_m,
+                    "vias_pos": int(m18["vias_pos"]),
+                    "vias_neg": int(m18["vias_neg"]),
+                    "status": p18_status,
+                }
+            )
+
+    p18_summary: dict[str, Any] = {
+        "pairs_checked": len(p18_pairs),
+        "avg_coupling_pct": round(sum(r["coupling_pct"] for r in p18_pairs) / len(p18_pairs), 1) if p18_pairs else None,
+        "min_coupling_pct": round(min(r["coupling_pct"] for r in p18_pairs), 1) if p18_pairs else None,
+        "p18_error_count": p18_errors,
+        "p18_warning_count": p18_warnings,
+        "pairs": p18_pairs,
+    }
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -1440,6 +1566,7 @@ def audit_pcb_geometry(
                 "passive_clusters_checked": xtal_clusters_checked,
                 "p16_violation_count": xtal_topology_violations,
             },
+            "diff_pair_coupling_summary": p18_summary,
             "hs_ac_coupling": {
                 "series_caps_detected": hs_ac_caps_total,
                 "caps_with_reference_cutout": hs_ac_caps_with_cutout,
@@ -1613,11 +1740,17 @@ def audit_pcb_file(
     svg_out: Path | None = None,
     *,
     bga_vippo: bool | None = None,
+    board_plan_path: Path | None = None,
 ) -> dict[str, Any]:
     """High-level entry point: load `.eprj3` / `.epro2` / `.epcb2`, run PCB audit, and optionally emit annotated SVG."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    report = audit_pcb_geometry(pcb, bga_vippo=bga_vippo)
+    plan_obj = None
+    if board_plan_path is not None and Path(board_plan_path).exists():
+        from .board_plan import load_board_plan
+
+        plan_obj = load_board_plan(Path(board_plan_path))
+    report = audit_pcb_geometry(pcb, bga_vippo=bga_vippo, board_plan=plan_obj)
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_pcb_audit_svg(pcb, report), encoding="utf-8")
