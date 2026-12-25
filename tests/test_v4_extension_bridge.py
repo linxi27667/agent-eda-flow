@@ -283,3 +283,71 @@ def test_v4_sticky_scroll_progressive_esch2_and_live_svg() -> None:
     )
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
     assert "STICKY_LIVE_DRAW_OK" in proc.stdout
+
+
+def test_v42_selection_inspector_micro_calcs_setup_and_sample_mode() -> None:
+    html = (EXT_DIR / "iframe" / "index.html").read_text(encoding="utf-8")
+    for elem_id in (
+        'id="selInspectorCard"',
+        'id="btnScanStudio"',
+        'id="setupWizardDetails"',
+        'id="btnLoadSampleBoard"',
+        'id="calcCard"',
+    ):
+        assert elem_id in html, f"missing {elem_id} in extension/iframe/index.html"
+
+    script = (
+        "const assert = require('node:assert/strict');"
+        f"const core = require({json.dumps(str(EXT_DIR / 'iframe' / 'app_core.js'))});"
+        # 1. Selection inspector: component (basic part), track, pad
+        "const comp = core.inspectSelectedPrimitive("
+        "  {kind:'component',designator:'C1',value:'100nF',footprint:'C0402',lcsc:'C1525',layer:1,pins:[{number:'1',net:'VDD_3V3'},{number:'2',net:'GND'}]},"
+        "  {basicParts:[{lcsc:'C1525'}]}"
+        ");"
+        "assert.equal(comp.bomTone, 'pass');"
+        "assert.ok(comp.bomBadge.includes('基础库'));"
+        "const trk = core.inspectSelectedPrimitive({kind:'track',net:'VBUS_5V',widthMil:10,lengthMil:1200,layer:1});"
+        "assert.equal(trk.kind, 'track');"
+        "assert.ok(trk.metrics.some(m => m.includes('载流')));"
+        "const pad = core.inspectSelectedPrimitive({kind:'pad',designator:'U1',padNumber:'5',net:'GND',layer:1,widthMil:20,heightMil:20});"
+        "assert.equal(pad.title, 'U1.5');"
+        # 2. Micro-calculators: divider (FB & ADC) + LED E24
+        "const fb = core.calcDividerAndLed({mode:'divider',fbMode:true,vref:0.6,rTopKohm:100,rBotKohm:22});"
+        "assert.ok(fb.ok && Math.abs(fb.vout - 3.327) < 0.01 && fb.adcSafe3v3 === true);"
+        "const dv = core.calcDividerAndLed({mode:'divider',fbMode:false,vin:24,rTopKohm:10,rBotKohm:10});"
+        "assert.ok(dv.ok && Math.abs(dv.vout - 12.0) < 0.01 && dv.adcSafe3v3 === false);"
+        "const led = core.calcDividerAndLed({mode:'led',vin:5,vf:2,ifMa:10});"
+        "assert.ok(led.ok && led.rE24Ohm === 300 && led.minPkg === '0402');"
+        "const ledBad = core.calcDividerAndLed({mode:'led',vin:1.8,vf:2.1,ifMa:10});"
+        "assert.equal(ledBad.ok, false);"
+        # 3. Setup / MCP snippet builder
+        "for (const id of ['win_setup','unix_setup','cursor','claude','codex','antigravity','workbuddy']) {"
+        "  const sn = core.buildMcpClientSnippet(id, '/repo/agent-eda-flow');"
+        "  assert.ok(sn.code.length > 20 && sn.title.length > 0);"
+        "}"
+        # 4. Offline sample board bundle
+        "const sample = core.getOfflineSampleBoardBundle();"
+        "assert.equal(sample.docName, 'IndCtrl_4L_Sample');"
+        "assert.ok(sample.health && sample.findings.length >= 4 && sample.schematicComponents.length >= 5);"
+        "const ptree = core.analyzeSchematicPowerTree(sample.schematicComponents);"
+        "assert.ok(ptree.warnings.some(w => w.code === 'LED_NO_RESISTOR'));"
+        "console.log('EXT_V42_HELPERS_OK');"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert "EXT_V42_HELPERS_OK" in proc.stdout
+
+    # 5. Verify 1-click setup scripts exist and setup.ps1 parses + runs cleanly in dry-run mode
+    setup_ps1 = REPO_ROOT / "scripts" / "setup.ps1"
+    setup_sh = REPO_ROOT / "scripts" / "setup.sh"
+    assert setup_ps1.is_file() and setup_sh.is_file()
+    sh_txt = setup_sh.read_text(encoding="utf-8")
+    assert "uv sync" in sh_txt and "agent-eda detect" in sh_txt and "mcp-install" in sh_txt
+    ps_run = subprocess.run(
+        ["pwsh", "-NoProfile", "-File", str(setup_ps1), "-DryRun", "-SkipInstall", "-Client", "antigravity"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert ps_run.returncode == 0, f"setup.ps1 failed:\n{ps_run.stdout}\n{ps_run.stderr}"
+    assert "DRY-RUN" in ps_run.stdout

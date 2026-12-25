@@ -3623,6 +3623,345 @@
   if (el("btnCopyEngineCmd")) {
     el("btnCopyEngineCmd").addEventListener("click", () => copyText(ENGINE_START_CMD, "已复制引擎启动命令"));
   }
+  if (el("btnScanStudio")) {
+    el("btnScanStudio").addEventListener("click", async () => {
+      const box = el("settingsTestResult");
+      const ports = [18432, 18433, 18434, 18435, 18436, 18437, 18438];
+      box.classList.remove("hidden");
+      box.className = "notice";
+      box.textContent = "正在扫描本机回环端口 18432–18438...";
+      let foundUrl = "";
+      for (const port of ports) {
+        const candidate = "http://127.0.0.1:" + port;
+        try {
+          const resp = await httpJsonRequest(candidate + "/api/plugin/ping", "GET", null, {});
+          if (resp && (resp.ok || resp.status === 401 || resp.status === 403)) {
+            foundUrl = candidate;
+            break;
+          }
+        } catch (_e) {}
+      }
+      if (foundUrl) {
+        el("cfgStudioUrl").value = foundUrl;
+        box.className = "notice ok";
+        box.textContent = "已发现本机 Studio 服务：" + foundUrl + "，请填入启动日志中的配对令牌后点「测试连接」。";
+        toast("已发现 Studio：" + foundUrl);
+      } else {
+        box.className = "notice warn";
+        box.textContent = "未发现运行中的 Studio（18432–18438）。可点「复制引擎启动命令」或展开下方一键配置脚本启动。";
+      }
+    });
+  }
+  const setupSel = el("setupTargetSelect");
+  function renderSetupWizardSnippet() {
+    if (!setupSel || !el("setupSnippetPre")) return;
+    const snip = Core.buildMcpClientSnippet(setupSel.value);
+    el("setupSnippetPre").textContent = snip.code;
+    if (el("setupTargetHint")) el("setupTargetHint").textContent = snip.hint;
+  }
+  if (setupSel) {
+    setupSel.addEventListener("change", renderSetupWizardSnippet);
+    renderSetupWizardSnippet();
+  }
+  if (el("btnCopySetupSnippet")) {
+    el("btnCopySetupSnippet").addEventListener("click", () => {
+      const pre = el("setupSnippetPre");
+      if (pre && pre.textContent) copyText(pre.textContent, "已复制环境/MCP 配置");
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // v4.2 Card 0: Live Selection Inspector (offline, follows canvas clicks)
+  // -------------------------------------------------------------------------
+  let lastSelFingerprint = "";
+  let lastSelInfo = null;
+
+  function renderSelectedInfo(info) {
+    lastSelInfo = info || null;
+    const titleEl = el("selTitle");
+    const subEl = el("selSubtitle");
+    const bodyEl = el("selDetailBody");
+    const badgeEl = el("selBomBadge");
+    const metricsEl = el("selMetricsText");
+    const pinGrid = el("selPinGrid");
+    const noteList = el("selNoteList");
+    const btnHl = el("btnSelHighlightNet");
+    const btnCp = el("btnSelCrossProbe");
+    if (!titleEl || !bodyEl) return;
+
+    if (!info) {
+      titleEl.textContent = "画布选中件透视";
+      subEl.textContent = EDA ? "在原理图或 PCB 点选任意器件 / 焊盘 / 走线即可实时解读" : "独立预览模式：可点顶部「试玩示例板」查看选中解读效果";
+      bodyEl.classList.add("hidden");
+      if (btnHl) btnHl.disabled = true;
+      if (btnCp) btnCp.disabled = true;
+      return;
+    }
+
+    titleEl.textContent = info.title + (info.lcsc ? " · " + info.lcsc : "");
+    subEl.textContent = info.subtitle || "";
+    bodyEl.classList.remove("hidden");
+
+    if (badgeEl) {
+      if (info.bomBadge) {
+        badgeEl.textContent = info.bomBadge;
+        badgeEl.className = "sev-tag " + (info.bomTone === "pass" ? "sev-pass" : (info.bomTone === "warn" ? "sev-warn" : ""));
+        badgeEl.classList.remove("hidden");
+      } else {
+        badgeEl.classList.add("hidden");
+      }
+    }
+    if (metricsEl) metricsEl.textContent = (info.metrics || []).join(" · ");
+    if (pinGrid) {
+      const chips = (info.pins || []).map((p) => '<span class="sel-pin-chip">' + esc(p.num) + ":" + esc(p.net || "NC") + "</span>");
+      if (info.extraPinsCount > 0) chips.push('<span class="sel-pin-chip">+' + info.extraPinsCount + "</span>");
+      pinGrid.innerHTML = chips.join("");
+    }
+    if (noteList) {
+      noteList.innerHTML = (info.notes || []).map((nt) => "<li>" + esc(nt) + "</li>").join("");
+    }
+    if (btnHl) btnHl.disabled = !info.primaryNet;
+    if (btnCp) btnCp.disabled = !info.designator;
+  }
+
+  async function pollActiveSelection(force) {
+    if (!EDA) return;
+    if (!force && activeTab !== "tools") return;
+    try {
+      const st = await detectActiveDocState();
+      if (st.kind !== "pcb" && st.kind !== "sch") {
+        if (force) renderSelectedInfo(null);
+        return;
+      }
+      const ctrl = st.kind === "pcb" ? EDA.pcb_SelectControl : EDA.sch_SelectControl;
+      if (!ctrl) return;
+      let prims = [];
+      if (typeof ctrl.getAllSelectedPrimitives === "function") {
+        prims = (await ctrl.getAllSelectedPrimitives()) || [];
+      } else if (typeof ctrl.getSelectedPrimitives === "function") {
+        prims = (await ctrl.getSelectedPrimitives()) || [];
+      }
+      if (!Array.isArray(prims) || !prims.length) {
+        if (force && lastSelFingerprint !== "") {
+          lastSelFingerprint = "";
+          renderSelectedInfo(null);
+        }
+        return;
+      }
+      const p0 = prims[0];
+      const pid = String(safeGet(p0, "getState_PrimitiveId", "primitiveId", "") || "");
+      const des = String(safeGet(p0, "getState_Designator", "designator", "") || "");
+      const net = String(safeGet(p0, "getState_Net", "net", "") || "");
+      const fpKey = st.kind + ":" + pid + ":" + des + ":" + net;
+      if (!force && fpKey === lastSelFingerprint) return;
+      lastSelFingerprint = fpKey;
+
+      let rawItem = null;
+      if (des && !safeGet(p0, "getState_PadNumber", "padNumber", "")) {
+        let pins = [];
+        try {
+          if (st.kind === "pcb" && pid && EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId === "function") {
+            const rawPins = (await EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
+            pins = rawPins.map((rp) => ({
+              number: safeGet(rp, "getState_PadNumber", "padNumber", safeGet(rp, "getState_Number", "number", "")),
+              name: safeGet(rp, "getState_Name", "name", ""),
+              net: safeGet(rp, "getState_Net", "net", ""),
+            }));
+          } else if (st.kind === "sch" && pid && EDA.sch_PrimitiveComponent && typeof EDA.sch_PrimitiveComponent.getAllPinsByPrimitiveId === "function") {
+            const rawPins = (await EDA.sch_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
+            pins = rawPins.map((rp) => ({
+              number: safeGet(rp, "getState_PinNumber", "pinNumber", ""),
+              name: safeGet(rp, "getState_PinName", "pinName", ""),
+              net: safeGet(rp, "getState_Net", "net", ""),
+            }));
+          }
+        } catch (_ep) {}
+        rawItem = {
+          kind: "component",
+          designator: des,
+          value: safeGet(p0, "getState_Value", "value", safeGet(p0, "getState_Name", "name", "")),
+          mpn: safeGet(p0, "getState_ManufacturerId", "manufacturerId", ""),
+          lcsc: safeGet(p0, "getState_SupplierId", "supplierId", ""),
+          footprint: safeGet(p0, "getState_FootprintName", "footprintName", ""),
+          layer: safeGet(p0, "getState_Layer", "layer", 1),
+          x: safeGet(p0, "getState_X", "x", undefined),
+          y: safeGet(p0, "getState_Y", "y", undefined),
+          pins,
+        };
+      } else if (safeGet(p0, "getState_LineWidth", "lineWidth", undefined) !== undefined && net) {
+        const sx = Number(safeGet(p0, "getState_StartX", "startX", 0));
+        const sy = Number(safeGet(p0, "getState_StartY", "startY", 0));
+        const ex = Number(safeGet(p0, "getState_EndX", "endX", sx));
+        const ey = Number(safeGet(p0, "getState_EndY", "endY", sy));
+        rawItem = {
+          kind: "track",
+          net,
+          widthMil: Number(safeGet(p0, "getState_LineWidth", "lineWidth", 8)),
+          lengthMil: Math.hypot(ex - sx, ey - sy),
+          layer: safeGet(p0, "getState_Layer", "layer", 1),
+        };
+      } else if (net || safeGet(p0, "getState_PadNumber", "padNumber", "")) {
+        rawItem = {
+          kind: "pad",
+          designator: des,
+          padNumber: safeGet(p0, "getState_PadNumber", "padNumber", "1"),
+          net,
+          layer: safeGet(p0, "getState_Layer", "layer", 1),
+          widthMil: safeGet(p0, "getState_Width", "width", 0),
+          heightMil: safeGet(p0, "getState_Height", "height", 0),
+        };
+      }
+      renderSelectedInfo(Core.inspectSelectedPrimitive(rawItem, { basicParts: CATALOG.basicParts || [] }));
+    } catch (_e) {}
+  }
+
+  if (el("btnRefreshSel")) {
+    el("btnRefreshSel").addEventListener("click", () => pollActiveSelection(true));
+  }
+  if (el("btnSelHighlightNet")) {
+    el("btnSelHighlightNet").addEventListener("click", async () => {
+      if (!lastSelInfo || !lastSelInfo.primaryNet) return;
+      if (!EDA) { toast("示例模式：目标网络 " + lastSelInfo.primaryNet); return; }
+      try {
+        if (EDA.pcb_SelectControl && typeof EDA.pcb_SelectControl.doSelectPrimitives === "function" && EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+          const lines = (await EDA.pcb_PrimitiveLine.getAll(lastSelInfo.primaryNet)) || [];
+          const ids = lines.map((ln) => safeGet(ln, "getState_PrimitiveId", "primitiveId", "")).filter(Boolean);
+          if (ids.length) await EDA.pcb_SelectControl.doSelectPrimitives(ids);
+          toast("已选中网络 " + lastSelInfo.primaryNet + "（" + ids.length + " 段）");
+        } else {
+          toast("当前视图不支持自动高亮网络：" + lastSelInfo.primaryNet);
+        }
+      } catch (_e) {
+        toast("高亮网络未成功：" + lastSelInfo.primaryNet);
+      }
+    });
+  }
+  if (el("btnSelCrossProbe")) {
+    el("btnSelCrossProbe").addEventListener("click", async () => {
+      if (!lastSelInfo || !lastSelInfo.designator) return;
+      if (!EDA) { toast("示例模式：跨探针目标 " + lastSelInfo.designator); return; }
+      try {
+        if (EDA.dmt_SelectControl && typeof EDA.dmt_SelectControl.doCrossProbeSelect === "function") {
+          await EDA.dmt_SelectControl.doCrossProbeSelect([lastSelInfo.designator]);
+          toast("已发起跨探针定位：" + lastSelInfo.designator);
+        } else {
+          await focusRefsOnCanvas([lastSelInfo.designator]);
+          toast("已尝试定位：" + lastSelInfo.designator);
+        }
+      } catch (_e) {
+        toast("跨探针定位未成功：" + lastSelInfo.designator);
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // v4.2 Card 5: Offline Hardware Micro-Calculators (IPC-2152 / Divider / LED)
+  // -------------------------------------------------------------------------
+  let calcMode = "ipc";
+  function renderMicroCalc() {
+    const mainEl = el("calcMainOut");
+    const subEl = el("calcSubOut");
+    if (!mainEl || !subEl) return;
+    if (calcMode === "ipc") {
+      const res = Core.calcIpc2152Metrics({
+        widthMil: Number(el("calcIpcW").value) || 20,
+        lengthMil: Number(el("calcIpcL").value) || 1000,
+        cuOz: Number(el("calcIpcCu").value) || 1,
+        deltaTC: Number(el("calcIpcDt").value) || 20,
+        loadA: 1.0,
+      });
+      mainEl.textContent = res.iMaxA.toFixed(2) + " A";
+      subEl.textContent = "R=" + (res.rDcOhm * 1000).toFixed(1) + " mΩ · 1A压降 " + (res.vDropMv || res.rDcOhm * 1000).toFixed(1) + " mV";
+    } else if (calcMode === "divider") {
+      const fb = el("calcDivMode").value === "fb";
+      if (el("calcDivVinLbl")) el("calcDivVinLbl").textContent = fb ? "Vref (V)" : "Vin (V)";
+      const res = Core.calcDividerAndLed({
+        mode: "divider",
+        fbMode: fb,
+        vref: fb ? (Number(el("calcDivVin").value) || 0.6) : 0.6,
+        vin: fb ? 5.0 : (Number(el("calcDivVin").value) || 24.0),
+        rTopKohm: Number(el("calcDivRtop").value) || 100,
+        rBotKohm: Number(el("calcDivRbot").value) || 22,
+      });
+      mainEl.textContent = res.vout.toFixed(3) + " V";
+      subEl.textContent = "漏流 " + (res.currentMa * 1000).toFixed(1) + " µA · " + (res.adcSafe3v3 ? "3.3V IO 安全" : "超 3.35V 红线");
+    } else {
+      const res = Core.calcDividerAndLed({
+        mode: "led",
+        vin: Number(el("calcLedVin").value) || 5.0,
+        vf: Number(el("calcLedVf").value) || 2.0,
+        ifMa: Number(el("calcLedIf").value) || 10,
+      });
+      if (!res.ok) {
+        mainEl.textContent = "-";
+        subEl.textContent = res.error;
+      } else {
+        mainEl.textContent = res.rE24Ohm + " Ω (E24)";
+        subEl.textContent = "实流 " + res.actualIfMa + " mA · " + res.powerMw + " mW · ≥" + res.minPkg;
+      }
+    }
+  }
+  document.querySelectorAll("#calcModeGroup .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#calcModeGroup .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      calcMode = btn.dataset.calcMode || "ipc";
+      el("calcPaneIpc").classList.toggle("hidden", calcMode !== "ipc");
+      el("calcPaneDiv").classList.toggle("hidden", calcMode !== "divider");
+      el("calcPaneLed").classList.toggle("hidden", calcMode !== "led");
+      renderMicroCalc();
+    });
+  });
+  ["calcIpcW", "calcIpcL", "calcIpcCu", "calcIpcDt", "calcDivMode", "calcDivVin", "calcDivRtop", "calcDivRbot", "calcLedVin", "calcLedVf", "calcLedIf"].forEach((id) => {
+    const node = el(id);
+    if (node) {
+      node.addEventListener("input", renderMicroCalc);
+      node.addEventListener("change", renderMicroCalc);
+    }
+  });
+  renderMicroCalc();
+
+  // -------------------------------------------------------------------------
+  // v4.2 Zero-Install Browser Sample Board Preview (only when outside EasyEDA)
+  // -------------------------------------------------------------------------
+  if (el("btnLoadSampleBoard")) {
+    if (!EDA) el("btnLoadSampleBoard").classList.remove("hidden");
+    el("btnLoadSampleBoard").addEventListener("click", () => {
+      const sample = Core.getOfflineSampleBoardBundle();
+      lastAuditState = sample;
+      renderToolsAuditUi(sample);
+      const an = el("toolAuditNotice");
+      if (an) {
+        an.classList.remove("hidden");
+        an.className = "notice warn";
+        an.textContent = "已加载示例板 " + sample.docName + "（4L " + sample.outlineMm + "，仅用于浏览器试玩体验）。";
+      }
+      renderSelectedInfo(Core.inspectSelectedPrimitive(sample.sampleSelection, { basicParts: CATALOG.basicParts || [] }));
+      const ptree = Core.analyzeSchematicPowerTree(sample.schematicComponents);
+      const ptWrap = el("schPowerTreeWrap");
+      if (ptWrap) {
+        ptWrap.innerHTML = Core.renderMiniPowerTreeSvg(ptree);
+        ptWrap.classList.remove("hidden");
+      }
+      const mcu = sample.schematicComponents.find((c) => c.designator === "U2");
+      if (mcu) {
+        const pins = Core.generateBoardPinsArtifacts(mcu.designator, mcu.name, mcu.pins);
+        if (pins && pins.headerCode) {
+          lastPinsHeader = pins.headerCode;
+          el("pinsPreview").textContent = pins.headerCode.slice(0, 2000);
+          el("pinsPreview").classList.remove("hidden");
+          el("btnCopyPins").disabled = false;
+          el("btnExportPins").disabled = false;
+        }
+      }
+      const sn = el("schNotice");
+      if (sn) {
+        sn.classList.remove("hidden");
+        sn.className = "notice warn";
+        sn.textContent = "示例板电源树检出 " + ptree.warnings.length + " 项排雷预警（含 LED1 缺限流电阻），已同步预览 board_pins.h。";
+      }
+      toast("已加载示例板试玩数据");
+    });
+  }
   modal.addEventListener("click", (ev) => { if (ev.target === modal) closeSettingsModal(); });
   el("btnSwitchToProxy").addEventListener("click", () => { syncSettingsModeUi("proxy"); el("settingsTestResult").classList.add("hidden"); });
 
@@ -3701,6 +4040,10 @@
   loadConfig().then(async () => {
     renderHistoryPanel();
     await refreshBoardCtxBar();
+    renderSelectedInfo(null);
+    if (EDA) {
+      setInterval(() => pollActiveSelection(false), 1500);
+    }
     startPluginRpcLoop();
     if (copilotCfg.mode === "proxy" && copilotCfg.studioUrl && copilotCfg.studioToken) {
       const chk = Core.validateLoopbackStudioUrl(copilotCfg.studioUrl);

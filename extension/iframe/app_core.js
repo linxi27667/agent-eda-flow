@@ -3685,6 +3685,425 @@
     return { ok: true, count: out.length, findings: out };
   }
 
+  // -------------------------------------------------------------------------
+  // Companion v4.2 Offline Helpers: Selection Inspector, Micro-Calcs, Setup & Sample Board
+  // -------------------------------------------------------------------------
+  function inspectSelectedPrimitive(rawItem, opts) {
+    if (!rawItem || typeof rawItem !== "object") return null;
+    const o = opts && typeof opts === "object" ? opts : {};
+    const kind = String(rawItem.kind || "component").toLowerCase();
+    const basicSet = new Set(
+      (Array.isArray(o.basicParts) ? o.basicParts : []).map((bp) => String(bp.lcsc || bp || "").trim().toUpperCase()).filter(Boolean)
+    );
+    const layerLabel = (lid) => {
+      const n = Number(lid);
+      if (n === 1) return "Top (L1)";
+      if (n === 2) return "Bottom (L2)";
+      if (n === 12) return "Multi (THT)";
+      if (n >= 15 && n <= 46) return "Inner" + (n - 14);
+      return lid ? "L" + lid : "Top";
+    };
+
+    if (kind === "track") {
+      const wMil = Math.max(0.5, Number(rawItem.widthMil) || 8);
+      const lenMil = Math.max(0, Number(rawItem.lengthMil) || 0);
+      const net = String(rawItem.net || "").trim();
+      const lid = Number(rawItem.layer || 1);
+      const isInner = lid >= 15 && lid <= 46;
+      const ipc = calcIpc2152Metrics({
+        widthMil: wMil,
+        lengthMil: Math.max(10, lenMil || 500),
+        cuOz: isInner ? 0.5 : 1.0,
+        isInner,
+        deltaTC: 20,
+        loadA: isPowerNet(net) ? 1.0 : 0.3,
+      });
+      const notes = [];
+      if (isPowerNet(net) && wMil < 12) notes.push("电源线偏细，大电流时建议加宽或铺铜");
+      if (RF_RE.test(net)) notes.push("射频信号线，请对照 50Ω CPWG 叠层线宽");
+      if (!notes.length) notes.push("按 " + (isInner ? "0.5oz 内层" : "1oz 外层") + " ΔT=20°C 估算载流");
+      return {
+        kind: "track",
+        title: (net || "未命名走线"),
+        subtitle: wMil.toFixed(2) + " mil (" + (wMil * 0.0254).toFixed(3) + " mm) · " + layerLabel(lid),
+        bomBadge: null,
+        bomTone: "neutral",
+        metrics: [
+          "线长 " + lenMil.toFixed(1) + " mil (" + (lenMil * 0.0254).toFixed(2) + " mm)",
+          "载流约 " + ipc.iMaxA.toFixed(2) + " A",
+        ],
+        pins: net ? [{ num: "NET", net }] : [],
+        notes,
+        primaryNet: net,
+        designator: "",
+        x: Number.isFinite(Number(rawItem.x)) ? Number(rawItem.x) : undefined,
+        y: Number.isFinite(Number(rawItem.y)) ? Number(rawItem.y) : undefined,
+      };
+    }
+
+    if (kind === "pad") {
+      const des = String(rawItem.designator || "").trim().toUpperCase();
+      const pnum = String(rawItem.padNumber || rawItem.number || "1").trim();
+      const net = String(rawItem.net || "").trim();
+      const lid = Number(rawItem.layer || 1);
+      const notes = [];
+      if (isGndNet(net)) notes.push("地焊盘：建议伴随铺铜十字连接或打免费 12/20mil 地孔");
+      else if (isPowerNet(net)) notes.push("电源焊盘：退耦电容应紧贴此焊盘放置");
+      else if (isAnonNet(net)) notes.push("未命名或悬空焊盘，请确认是否为 NC 引脚");
+      else notes.push("普通信号焊盘，可点下方按钮高亮同网");
+      return {
+        kind: "pad",
+        title: (des ? des + "." : "PAD ") + pnum,
+        subtitle: (net || "NC") + " · " + layerLabel(lid),
+        bomBadge: null,
+        bomTone: "neutral",
+        metrics: rawItem.widthMil ? ["焊盘 " + Number(rawItem.widthMil).toFixed(1) + "×" + Number(rawItem.heightMil || rawItem.widthMil).toFixed(1) + " mil"] : [],
+        pins: [{ num: pnum, net: net || "NC" }],
+        notes,
+        primaryNet: isAnonNet(net) ? "" : net,
+        designator: des,
+        x: Number.isFinite(Number(rawItem.x)) ? Number(rawItem.x) : undefined,
+        y: Number.isFinite(Number(rawItem.y)) ? Number(rawItem.y) : undefined,
+      };
+    }
+
+    // Default: component
+    const des = String(rawItem.designator || "PART").trim().toUpperCase();
+    const val = String(rawItem.value || rawItem.name || "").trim();
+    const mpn = String(rawItem.mpn || "").trim();
+    const lcsc = String(rawItem.lcsc || "").trim().toUpperCase();
+    const fp = String(rawItem.footprint || "").trim();
+    const lid = Number(rawItem.layer || 1);
+    const pins = (Array.isArray(rawItem.pins) ? rawItem.pins : []).map((p) => ({
+      num: String(p.number || p.num || p.pin || "?").trim(),
+      name: String(p.name || "").trim(),
+      net: String(p.net || "").trim(),
+    }));
+    const uniqueNets = Array.from(new Set(pins.map((p) => p.net).filter((n) => n && !isAnonNet(n))));
+    const hasGnd = uniqueNets.some((n) => isGndNet(n));
+    const pwrNets = uniqueNets.filter((n) => isPowerNet(n));
+    const primaryNet = uniqueNets.find((n) => !isGndNet(n)) || uniqueNets[0] || "";
+
+    let bomBadge = "未标 LCSC 料号";
+    let bomTone = "neutral";
+    if (/^C\d{3,12}$/.test(lcsc)) {
+      if (basicSet.has(lcsc)) {
+        bomBadge = "基础库免换料费";
+        bomTone = "pass";
+      } else {
+        bomBadge = /^(R|C|L|D|LED)\d+$/.test(des) ? "扩展库阻容可换省¥20" : "扩展库 (" + lcsc + ")";
+        bomTone = /^(R|C|L|D|LED)\d+$/.test(des) ? "warn" : "neutral";
+      }
+    }
+
+    const notes = [];
+    if (/^C\d+$/.test(des) && hasGnd && pwrNets.length) {
+      notes.push("电源退耦电容（" + pwrNets[0] + "）：建议紧贴主芯片供电脚并短路径打地孔");
+    }
+    if (pins.length >= 24) {
+      notes.push("高脚数器件（" + pins.length + " 脚）：周边建议保留 1.6–2.0mm 扇出逃逸通道");
+    }
+    if (uniqueNets.some((n) => RF_RE.test(n))) {
+      notes.push("涉及射频/天线网络，注意 50Ω 阻抗控制与净空区");
+    }
+    if (uniqueNets.some((n) => /(?:USB|ETH|RMII|CAN|485|MIPI)/i.test(n))) {
+      notes.push("涉及高速/差分接口网络，建议配对等长并保持完整参考地平面");
+    }
+    if (!notes.length) {
+      notes.push(uniqueNets.length ? ("已识别 " + uniqueNets.length + " 个有效网络，支持一键高亮同网或图板跨探针") : "暂无连接网络信息（可切到原理图/PCB 视图再点选）");
+    }
+
+    const subParts = [val || mpn, fp, layerLabel(lid)].filter(Boolean);
+    return {
+      kind: "component",
+      title: des,
+      subtitle: subParts.join(" · ") || layerLabel(lid),
+      lcsc,
+      bomBadge,
+      bomTone,
+      metrics: [
+        pins.length + " 引脚",
+        uniqueNets.length + " 网络",
+      ],
+      pins: pins.slice(0, 10),
+      extraPinsCount: Math.max(0, pins.length - 10),
+      notes,
+      primaryNet,
+      designator: des,
+      x: Number.isFinite(Number(rawItem.x)) ? Number(rawItem.x) : undefined,
+      y: Number.isFinite(Number(rawItem.y)) ? Number(rawItem.y) : undefined,
+    };
+  }
+
+  const E24_MANTISSAS = [1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0, 3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1];
+
+  function nearestE24Ohm(rawOhm) {
+    const val = Math.max(1, Number(rawOhm) || 1);
+    const exp = Math.floor(Math.log10(val));
+    let best = val;
+    let bestDiff = Infinity;
+    for (let e = exp - 1; e <= exp + 1; e += 1) {
+      const base = Math.pow(10, e);
+      for (const m of E24_MANTISSAS) {
+        const cand = m * base;
+        const diff = Math.abs(Math.log(cand / val));
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          best = cand;
+        }
+      }
+    }
+    return Math.round(best * 100) / 100;
+  }
+
+  function calcDividerAndLed(params) {
+    const p = params && typeof params === "object" ? params : {};
+    const mode = String(p.mode || "divider").toLowerCase();
+    if (mode === "led") {
+      const vin = Math.max(0.5, Number(p.vin) || 5.0);
+      const vf = Math.max(0.5, Number(p.vf) || 2.0);
+      const ifMa = Math.max(0.5, Number(p.ifMa) || 10.0);
+      if (vin <= vf) {
+        return { mode: "led", ok: false, error: "输入电压需大于 LED 正向压降 Vf" };
+      }
+      const rExactOhm = (vin - vf) / (ifMa / 1000.0);
+      const rE24Ohm = nearestE24Ohm(rExactOhm);
+      const actualIfMa = ((vin - vf) / rE24Ohm) * 1000.0;
+      const powerMw = (vin - vf) * actualIfMa;
+      const minPkg = powerMw <= 50 ? "0402" : (powerMw <= 85 ? "0603" : (powerMw <= 110 ? "0805" : "1206"));
+      return {
+        mode: "led",
+        ok: true,
+        rExactOhm: Math.round(rExactOhm * 10) / 10,
+        rE24Ohm,
+        actualIfMa: Math.round(actualIfMa * 100) / 100,
+        powerMw: Math.round(powerMw * 100) / 100,
+        minPkg,
+      };
+    }
+
+    const rTopOhm = Math.max(10, (Number(p.rTopKohm) || 100) * 1000);
+    const rBotOhm = Math.max(10, (Number(p.rBotKohm) || 22) * 1000);
+    const fbMode = Boolean(p.fbMode);
+    if (fbMode) {
+      const vref = Math.max(0.1, Number(p.vref) || 0.6);
+      const vout = vref * (1.0 + rTopOhm / rBotOhm);
+      const currentMa = (vout / (rTopOhm + rBotOhm)) * 1000.0;
+      const powerMw = vout * currentMa;
+      return {
+        mode: "divider",
+        ok: true,
+        fbMode: true,
+        vout: Math.round(vout * 1000) / 1000,
+        currentMa: Math.round(currentMa * 1000) / 1000,
+        powerMw: Math.round(powerMw * 1000) / 1000,
+        adcSafe3v3: vout <= 3.35,
+      };
+    }
+
+    const vin = Math.max(0.1, Number(p.vin) || 24.0);
+    const vout = vin * (rBotOhm / (rTopOhm + rBotOhm));
+    const currentMa = (vin / (rTopOhm + rBotOhm)) * 1000.0;
+    const powerMw = vin * currentMa;
+    return {
+      mode: "divider",
+      ok: true,
+      fbMode: false,
+      vout: Math.round(vout * 1000) / 1000,
+      currentMa: Math.round(currentMa * 1000) / 1000,
+      powerMw: Math.round(powerMw * 1000) / 1000,
+      adcSafe3v3: vout <= 3.35,
+    };
+  }
+
+  function buildMcpClientSnippet(targetId, repoDir) {
+    const id = String(targetId || "win_setup").trim().toLowerCase();
+    const dir = String(repoDir || "<path-to-agent-eda-flow>").trim().replace(/\/+$/, "");
+    if (id === "win_setup") {
+      return {
+        title: "Windows 一键安装环境 + 体检 + 写入 MCP",
+        hint: "在仓库根目录执行（自动保留你原有的其他 MCP 配置）",
+        lang: "powershell",
+        code: "pwsh -NoProfile -File scripts/setup.ps1 -Client all\n# 可选：加 -StartStudio 自动拉起本机 Studio",
+      };
+    }
+    if (id === "unix_setup") {
+      return {
+        title: "macOS / Linux 一键安装环境 + 写入 MCP",
+        hint: "在仓库根目录执行（自动保留已有 MCP 配置）",
+        lang: "bash",
+        code: "bash scripts/setup.sh --client all\n# 可选：加 --start-studio 自动拉起本机 Studio",
+      };
+    }
+    if (id === "codex") {
+      return {
+        title: "Codex CLI (~/.codex/config.toml)",
+        hint: "推荐直接运行 uv run agent-eda mcp-install --client codex 自动合并",
+        lang: "toml",
+        code: '[mcp_servers.agent-eda-flow]\ncommand = "uv"\nargs = ["--directory", "' + dir + '", "run", "agent-eda", "mcp"]',
+      };
+    }
+    const pathMap = {
+      cursor: "~/.cursor/mcp.json",
+      claude: "~/.claude.json",
+      antigravity: "~/.gemini/antigravity/mcp_config.json",
+      workbuddy: "~/.workbuddy/mcp.json",
+    };
+    const labelMap = {
+      cursor: "Cursor",
+      claude: "Claude Code / Desktop",
+      antigravity: "Antigravity",
+      workbuddy: "WorkBuddy",
+    };
+    const cfgObj = {
+      mcpServers: {
+        "agent-eda-flow": {
+          command: "uv",
+          args: ["--directory", dir, "run", "agent-eda", "mcp"],
+        },
+      },
+    };
+    return {
+      title: (labelMap[id] || "MCP 客户端") + " (" + (pathMap[id] || "mcp.json") + ")",
+      hint: "推荐直接运行 uv run agent-eda mcp-install --client " + (labelMap[id] ? id : "all"),
+      lang: "json",
+      code: JSON.stringify(cfgObj, null, 2),
+    };
+  }
+
+  function getOfflineSampleBoardBundle() {
+    const components = [
+      {
+        designator: "CN1",
+        name: "TYPE-C-16P",
+        value: "USB-C",
+        footprint: "USB-C-SMD_16P",
+        lcsc: "C165948",
+        layer: 1,
+        x: 420,
+        y: 800,
+        pins: [
+          { number: "A4", name: "VBUS", net: "VBUS_5V" },
+          { number: "A1", name: "GND", net: "GND" },
+          { number: "A5", name: "CC1", net: "USB_CC1" },
+          { number: "B5", name: "CC2", net: "USB_CC2" },
+          { number: "A6", name: "DP1", net: "USB_DP" },
+          { number: "A7", name: "DN1", net: "USB_DN" },
+        ],
+      },
+      {
+        designator: "U1",
+        name: "SY8089AAAC",
+        value: "SY8089",
+        footprint: "SOT-23-5",
+        lcsc: "C78989",
+        layer: 1,
+        x: 920,
+        y: 820,
+        pins: [
+          { number: "1", name: "EN", net: "VBUS_5V" },
+          { number: "2", name: "GND", net: "GND" },
+          { number: "3", name: "LX", net: "SW_3V3" },
+          { number: "4", name: "IN", net: "VBUS_5V" },
+          { number: "5", name: "FB", net: "FB_3V3" },
+        ],
+      },
+      {
+        designator: "U2",
+        name: "STM32F407VET6",
+        value: "STM32F407",
+        footprint: "LQFP-100",
+        lcsc: "C28730",
+        layer: 1,
+        x: 1680,
+        y: 920,
+        pins: [
+          { number: "1", name: "PE2", net: "SPI1_SCK" },
+          { number: "11", name: "VDD", net: "VDD_3V3" },
+          { number: "12", name: "VSS", net: "GND" },
+          { number: "48", name: "VDD", net: "VDD_3V3" },
+          { number: "71", name: "PA12", net: "USB_DP" },
+          { number: "70", name: "PA11", net: "USB_DN" },
+          { number: "68", name: "PA9", net: "UART1_TX" },
+          { number: "69", name: "PA10", net: "UART1_RX" },
+          { number: "94", name: "BOOT0", net: "MCU_BOOT0" },
+        ],
+      },
+      {
+        designator: "C1",
+        name: "100nF",
+        value: "100nF",
+        footprint: "C0402",
+        lcsc: "C1525",
+        layer: 1,
+        x: 1450,
+        y: 920,
+        pins: [
+          { number: "1", net: "VDD_3V3" },
+          { number: "2", net: "GND" },
+        ],
+      },
+      {
+        designator: "C2",
+        name: "10uF",
+        value: "10uF",
+        footprint: "C0805",
+        lcsc: "C15850",
+        layer: 1,
+        x: 1080,
+        y: 820,
+        pins: [
+          { number: "1", net: "VBUS_5V" },
+          { number: "2", net: "GND" },
+        ],
+      },
+      {
+        designator: "LED1",
+        name: "LED_RED",
+        value: "RED",
+        footprint: "LED0603",
+        lcsc: "C2286",
+        layer: 1,
+        x: 2150,
+        y: 620,
+        pins: [
+          { number: "1", net: "VDD_3V3" },
+          { number: "2", net: "GND" },
+        ],
+      },
+    ];
+    const health = computeBoardHealthScore({
+      drcCount: 1,
+      paidViaCount: 2,
+      upsideDownSilkCount: 3,
+      extBomCount: 2,
+      overFreeSize: false,
+      layers: 4,
+    });
+    return {
+      docName: "IndCtrl_4L_Sample",
+      layers: 4,
+      outlineMm: "72.0×54.0mm",
+      componentCount: 68,
+      totalVias: 124,
+      paidVias: [{ x: 1080, y: 820, holeMil: 8, diaMil: 16 }],
+      upsideDownSilks: [{ x: 1450, y: 920 }],
+      drcCount: 1,
+      extBomKinds: 2,
+      overFreeSize: false,
+      health,
+      findings: [
+        { sev: "ERROR", dim: "DRC", target: "U2.71", msg: "示例：USB_DP 差分间距不足 5 mil", x: 1680, y: 920 },
+        { sev: "WARN", dim: "拥堵", target: "CN1 挡住 U2", msg: "示例：细间距器件(0.50mm)逃逸区间距仅 0.72mm", x: 1480, y: 920 },
+        { sev: "WARN", dim: "成本", target: "2 个收费孔", msg: "示例：孔径 < 11.8mil (0.30mm)，扩至 12/20mil 可省微孔费 ¥50", x: 1080, y: 820 },
+        { sev: "WARN", dim: "丝印", target: "3 处倒置", msg: "示例：丝印旋转角倒置，建议一键扶正", x: 1450, y: 920 },
+        { sev: "WARN", dim: "BOM", target: "2 种扩展库", msg: "示例：阻容可换立创基础库预计省 ¥40" },
+      ],
+      schematicComponents: components,
+      sampleSelection: { kind: "component", ...components[2] },
+    };
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -3742,5 +4161,9 @@
     renderMiniPowerTreeSvg,
     auditPcbCongestionOffline,
     parseExternalReportFindings,
+    inspectSelectedPrimitive,
+    calcDividerAndLed,
+    buildMcpClientSnippet,
+    getOfflineSampleBoardBundle,
   };
 });
