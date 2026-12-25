@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+import numpy as np
 import shapely as sg
 from shapely import Point, box
 
@@ -23,6 +26,7 @@ from .gerber_ir import MM
 
 MIL = 25400
 PAD_OFFSET_TOL_NM = 140000
+_MAX_WORKERS = min(12, max(1, os.cpu_count() or 1))
 
 
 def _dark_region_coverage_in_mask(img, mask):
@@ -112,8 +116,8 @@ def terminals(pcb, images):
                         [img.shapes[i] for distance, i in nearby if distance == d],
                         grid_size=GRID_NM,
                     )
-                    lands[lid] = _safe_binary_overlay(
-                        sg.intersection, mask, land, grid_size=GRID_NM
+                    lands[lid] = _heal_polygonal(
+                        _safe_binary_overlay(sg.intersection, mask, land, grid_size=GRID_NM)
                     )
                     continue
 
@@ -137,7 +141,7 @@ def terminals(pcb, images):
                     nearby, img, width, height, max_reg_area, mask.area
                 ):
                     offset = 0.0
-                    lands[lid] = net_reg
+                    lands[lid] = _heal_polygonal(net_reg)
                 elif nearby:
                     d = min(nearby)[0]
                     offset = min(offset, d) if offset is not None else d
@@ -145,8 +149,8 @@ def terminals(pcb, images):
                         [img.shapes[i] for distance, i in nearby if distance == d],
                         grid_size=GRID_NM,
                     )
-                    lands[lid] = _safe_binary_overlay(
-                        sg.intersection, mask, land, grid_size=GRID_NM
+                    lands[lid] = _heal_polygonal(
+                        _safe_binary_overlay(sg.intersection, mask, land, grid_size=GRID_NM)
                     )
                 else:
                     lands[lid] = mask
@@ -154,18 +158,61 @@ def terminals(pcb, images):
     return result
 
 
+def _map_contacts_layer(lid, items, tree, entries):
+    for poly in items:
+        if len(poly.interiors) >= 4:
+            sg.prepare(poly)
+    lands_arr = np.array([land for _, land in entries], dtype=object)
+    q_left, q_right = tree.query(lands_arr, predicate="intersects")
+    cands_by_pos: dict[int, list[int]] = defaultdict(list)
+    for pos, k in zip(q_left.tolist(), q_right.tolist(), strict=True):
+        cands_by_pos[pos].append(k)
+    hits = []
+    for pos, ks in cands_by_pos.items():
+        pad_idx, land = entries[pos]
+        healed_land = None
+        for k in sorted(ks):
+            part = items[k]
+            if land.area > 0 and sg.contains_properly(part, land):
+                hits.append((pad_idx, lid, k))
+                continue
+            if sg.touches(part, land):
+                continue
+            if healed_land is None:
+                healed_land = _heal_polygonal(land)
+            hit = _safe_binary_overlay(
+                sg.intersection, part, healed_land, grid_size=GRID_NM, healed=True
+            )
+            if hit.area > 0:
+                hits.append((pad_idx, lid, k))
+    return hits
+
+
 def map_contacts(copper, pads):
-    pins = []
-    for pad in pads:
-        touched = []
+    # Batch STRtree queries per layer in parallel across independent copper layers
+    # and prepare multi-hole plane polygons once for O(log V) containment / boundary checks.
+    pins = [[] for _ in pads]
+    by_layer: dict[int, list[tuple[int, object]]] = defaultdict(list)
+    for pad_idx, pad in enumerate(pads):
         for lid, land in pad.lands.items():
-            for k in sorted(map(int, copper.trees[lid].query(land))):
-                hit = _safe_binary_overlay(
-                    sg.intersection, copper.parts[lid][k], _heal_polygonal(land), grid_size=GRID_NM
-                )
-                if hit.area > 0:
-                    touched.append((lid, k))
-        pins.append(touched)
+            if land is not None and not land.is_empty:
+                by_layer[lid].append((pad_idx, land))
+
+    layer_tasks = [
+        (lid, copper.parts[lid], copper.trees[lid], entries)
+        for lid, entries in sorted(by_layer.items())
+        if copper.parts.get(lid)
+    ]
+    use_threads = len(layer_tasks) > 1 and len(pads) >= 64 and _MAX_WORKERS > 1
+    if use_threads:
+        with ThreadPoolExecutor(max_workers=min(len(layer_tasks), _MAX_WORKERS)) as ex:
+            results = list(ex.map(lambda args: _map_contacts_layer(*args), layer_tasks))
+    else:
+        results = [_map_contacts_layer(*args) for args in layer_tasks]
+
+    for layer_hits in results:
+        for pad_idx, lid, k in layer_hits:
+            pins[pad_idx].append((lid, k))
     return pins
 
 
@@ -239,60 +286,125 @@ def _barrel_witness(copper, pins):
     return None
 
 
-def _witness(copper, pins, ids, kind):
-    """Localize a suspect edit. Only attribute a clear operation if it spans both sides."""
-    choices = []
+def _scan_split_holes_layer(lid, parts, tree, ids, holes, hole_bufs):
+    for poly in parts:
+        if len(poly.interiors) >= 4:
+            sg.prepare(poly)
+    q_left, q_right = tree.query(hole_bufs, predicate="intersects")
+    touched_by_h: dict[int, set[int]] = defaultdict(set)
+    for h_idx, k_idx in zip(q_left.tolist(), q_right.tolist(), strict=True):
+        touched_by_h[h_idx].add(ids[lid, k_idx])
+    out = []
+    for h_idx in sorted(touched_by_h):
+        nodes = touched_by_h[h_idx]
+        if len(nodes) > 1:
+            out.append((lid, h_idx, nodes, holes[h_idx]))
+    return out
+
+
+def _build_witness_cache(copper):
+    """Precompute clear-op lists and hole-to-component adjacency once per `compare()` call."""
+    clear_ops = {}
     for lid, img in copper.images.items():
-        source = img.layer
-        for idx, op in enumerate(source.operations):
-            shape = img.shapes[idx]
-            if kind == "ARTWORK_OPEN" and not op.dark:
+        clear_ops[lid] = [
+            (idx, op, img.shapes[idx])
+            for idx, op in enumerate(img.layer.operations)
+            if not op.dark
+        ]
+    # Only holes touching >= 2 distinct copper components can bridge/split an ARTWORK_OPEN.
+    split_holes = []
+    if copper.images:
+        first_img = next(iter(copper.images.values()))
+        if first_img.holes:
+            d_tol = 2
+            holes_arr = np.array(first_img.holes, dtype=object)
+            hole_bufs = sg.buffer(holes_arr, d_tol, quad_segs=2)
+            layer_tasks = [
+                (lid, copper.parts[lid], copper.trees[lid], copper.ids, img.holes, hole_bufs)
+                for lid, img in copper.images.items()
+                if len(copper.parts.get(lid) or ()) > 1
+            ]
+            use_threads = len(layer_tasks) > 1 and len(first_img.holes) >= 64 and _MAX_WORKERS > 1
+            if use_threads:
+                with ThreadPoolExecutor(max_workers=min(len(layer_tasks), _MAX_WORKERS)) as ex:
+                    for chunk in ex.map(lambda args: _scan_split_holes_layer(*args), layer_tasks):
+                        split_holes.extend(chunk)
+            else:
+                for args in layer_tasks:
+                    split_holes.extend(_scan_split_holes_layer(*args))
+    return {"clear_ops": clear_ops, "split_holes": split_holes, "pad_locs": {}}
+
+
+def _witness(copper, pins, ids, kind, cache=None):
+    """Localize a suspect edit using STRtree indices. Only attribute a clear operation if it spans both sides."""
+    if cache is None:
+        cache = _build_witness_cache(copper)
+
+    if kind == "ARTWORK_OPEN":
+        for lid, clr_list in cache["clear_ops"].items():
+            for _idx, op, shape in clr_list:
                 touched = {
                     copper.ids[lid, int(k)]
-                    for k in copper.trees[lid].query(shape.buffer(2), predicate="intersects")
+                    for k in copper.trees[lid].query(shape, predicate="dwithin", distance=2)
                 }
                 if len(touched & ids) > 1:
                     return lid, op, shape
-            if kind == "ARTWORK_SHORT" and op.dark:
-                nets = set()
-                for pad in pins:
-                    if lid in pad.lands and shape.intersects(pad.lands[lid]):
-                        nets.add(pad.net)
-                if len(nets) > 1:
-                    return lid, op, shape
-            if (
-                kind == "ARTWORK_PAD_NO_COPPER"
-                and not op.dark
-                and shape.intersects(Point(pins[0].x, pins[0].y))
-            ):
-                return lid, op, shape
-            if lid in pins[0].lands and shape.intersects(pins[0].lands[lid]):
-                choices.append((lid, op, shape))
+
+    if kind == "ARTWORK_SHORT":
+        # Check only dark operations touching >= 2 pins of distinct nets via STRtree
+        for lid, img in copper.images.items():
+            pins_on_lid = [p for p in pins if lid in p.lands]
+            if len({p.net for p in pins_on_lid}) < 2:
+                continue
+            op_nets: dict[int, set[str]] = defaultdict(set)
+            for pad in pins_on_lid:
+                for idx in img.tree.query(pad.lands[lid], predicate="intersects"):
+                    ii = int(idx)
+                    if img.layer.operations[ii].dark:
+                        op_nets[ii].add(pad.net)
+            for ii in sorted(op_nets):
+                if len(op_nets[ii]) > 1:
+                    return lid, img.layer.operations[ii], img.shapes[ii]
+
+    if kind == "ARTWORK_PAD_NO_COPPER":
+        pt0 = Point(pins[0].x, pins[0].y)
+        for lid, img in copper.images.items():
+            for idx in sorted(map(int, img.tree.query(pt0, predicate="intersects"))):
+                op = img.layer.operations[idx]
+                if not op.dark:
+                    return lid, op, img.shapes[idx]
+
     if kind == "ARTWORK_SHORT":
         barrel = _barrel_witness(copper, pins)
         if barrel:
             return barrel
+
     if kind == "ARTWORK_OPEN":
-        for lid, img in copper.images.items():
-            for h, hole in enumerate(img.holes):
-                nodes = {
-                    copper.ids[lid, int(k)]
-                    for k in copper.trees[lid].query(hole.buffer(2), predicate="intersects")
-                }
-                if len(nodes & ids) > 1:
-                    return lid, copper.drills[h], hole
-    if choices:
-        return choices[0]
+        for lid, h_idx, nodes, hole in cache["split_holes"]:
+            if len(nodes & ids) > 1:
+                return lid, copper.drills[h_idx], hole
+
+    # Fallback: first operation touching pins[0] on any of its lands (STRtree O(log N))
+    for lid, land in pins[0].lands.items():
+        img = copper.images[lid]
+        hits = sorted(map(int, img.tree.query(land, predicate="intersects")))
+        if hits:
+            i0 = hits[0]
+            return lid, img.layer.operations[i0], img.shapes[i0]
     return next(iter(pins[0].lands), None), None, None
 
 
-def _finding(copper, code, pins, ids, ref, message):
-    lid, op, shape = _witness(copper, pins, ids, code)
-    direct = [
-        p
-        for p in pins
-        if shape is not None and lid in p.lands and shape.intersection(p.lands[lid]).area > 0
-    ]
+def _finding(copper, code, pins, ids, ref, message, cache=None):
+    if cache is None:
+        cache = _build_witness_cache(copper)
+    lid, op, shape = _witness(copper, pins, ids, code, cache=cache)
+    direct = []
+    if shape is not None:
+        sg.prepare(shape)
+        for p in pins:
+            if lid in p.lands and sg.intersects(shape, p.lands[lid]):
+                if sg.contains_properly(shape, p.lands[lid]) or shape.intersection(p.lands[lid]).area > 0:
+                    direct.append(p)
     first = direct[0] if direct else pins[0]
     if code == "ARTWORK_SHORT":
         ref = first.name
@@ -300,9 +412,17 @@ def _finding(copper, code, pins, ids, ref, message):
     if op is not None and (not getattr(op, "dark", False) or not direct):
         x, y = shape.centroid.x / MM, shape.centroid.y / MM
     sources = []
+    seen_src = set()
+
+    def _add_source(loc):
+        key = (loc.get("file"), loc.get("layer"), loc.get("operation"), loc.get("line"), loc.get("kind"))
+        if key not in seen_src:
+            seen_src.add(key)
+            sources.append(loc)
+
     if op is not None:
         if hasattr(op, "source_file"):
-            sources.append(
+            _add_source(
                 {
                     "file": op.source_file,
                     "line": op.line,
@@ -311,14 +431,22 @@ def _finding(copper, code, pins, ids, ref, message):
                 }
             )
         else:
-            sources.append(op.location(copper.images[lid].layer))
+            _add_source(op.location(copper.images[lid].layer))
+
+    pad_locs_cache = cache.setdefault("pad_locs", {})
     for pad in pins:
         for n, land in pad.lands.items():
-            img = copper.images[n]
-            for i in sorted(map(int, img.tree.query(land, predicate="intersects"))):
-                loc = img.layer.operations[i].location(img.layer)
-                if loc not in sources:
-                    sources.append(loc)
+            ckey = (pad.name, n)
+            locs = pad_locs_cache.get(ckey)
+            if locs is None:
+                img = copper.images[n]
+                locs = [
+                    img.layer.operations[i].location(img.layer)
+                    for i in sorted(map(int, img.tree.query(land, predicate="intersects")))
+                ]
+                pad_locs_cache[ckey] = locs
+            for loc in locs:
+                _add_source(loc)
     bbox = [x - 0.5, y - 0.5, x + 0.5, y + 0.5]
     if shape is not None:
         bbox = [round(v / MM, 6) for v in shape.bounds]
@@ -350,6 +478,14 @@ def compare(copper, pads, contacts, bridges=()):
     diagnostics = []
     mapping = []
     honoured = []
+    witness_cache = None
+
+    def _get_cache():
+        nonlocal witness_cache
+        if witness_cache is None:
+            witness_cache = _build_witness_cache(copper)
+        return witness_cache
+
     for pad, touches in zip(pads, contacts, strict=True):
         ids = {copper.ids[key] for key in touches}
         mapping.append(
@@ -369,6 +505,7 @@ def compare(copper, pads, contacts, bridges=()):
                     ids,
                     pad.name,
                     f"No finished copper at {pad.name} ({pad.net}).",
+                    cache=_get_cache(),
                 )
             )
             continue
@@ -381,6 +518,7 @@ def compare(copper, pads, contacts, bridges=()):
                     ids,
                     pad.name,
                     f"Matched flash offset {pad.offset / MM:.4f} mm exceeds 0.14 mm.",
+                    cache=_get_cache(),
                 )
             )
         for island in sorted(ids):
@@ -415,6 +553,7 @@ def compare(copper, pads, contacts, bridges=()):
                 {island},
                 pins[0].name,
                 f"Copper component {island} joins {' + '.join(sorted(names))}.",
+                cache=_get_cache(),
             )
         )
     for name, rows in sorted(nets.items()):
@@ -429,6 +568,7 @@ def compare(copper, pads, contacts, bridges=()):
                     ids,
                     name,
                     f"Net {name} touches {len(ids)} disconnected copper components.",
+                    cache=_get_cache(),
                 )
             )
     return diagnostics, mapping, honoured

@@ -623,6 +623,18 @@ def calc_ipc2152_trace_current(
 
 def _infer_rail_peak_current_a(net: str) -> float:
     u = net.upper()
+    # Micro-amp analog reference / bias pins (never high-current power trunks)
+    if re.search(r"(?:VMID|VREF|VBIAS|MICBIAS|(?:^|_)VBG\d*(?:$|_)|(?:^|_)AREF(?:$|_))", u):
+        return 0.01
+    # Low-current debug USB / UART utility rails (e.g. CH343P VBUS_DBG <= 20..100 mA)
+    if re.search(r"(?:VBUS_?DBG|DBG_?VBUS|DEBUG_?VBUS|VBUS_?DEBUG|(?:^|_)UART\d*(?:_|$))", u):
+        return 0.1
+    # Filtered / analog / PLL / codec / RTC low-current rails (must precede generic VCC5V/VDD5V)
+    if re.search(
+        r"(?:_FILT(?:$|_)|FILT_(?:VCC|VDD|AVDD|VDDA|5V|3V3)|_ANA(?:$|_)|VCCA|AVDD|VDDA|AVCC|DOVDD|PLL|ADC|DAC|CODEC|RTC|VRTC|LDO_1V8|VBACKUP)",
+        u,
+    ):
+        return 0.25
     if re.search(r"VDD_CPU_BIG|VDD_GPU|VDD_NPU", u):
         return 4.0
     if re.search(r"VPP24V|VIN_24V|VDD_12V|VCC12V|VCC4V0_SYS|VCC5V0_SYS|VDD24V", u):
@@ -631,8 +643,6 @@ def _infer_rail_peak_current_a(net: str) -> float:
         return 2.0
     if re.search(r"VCC5V|VDD5V|VBUS|OTG.*VBUS|PA_PVDD", u):
         return 1.5
-    if re.search(r"VCCA|AVDD|VDDA|DOVDD|PLL|ADC|CODEC|RTC|VRTC|LDO_1V8|VBACKUP", u):
-        return 0.25
     return 0.8
 
 
@@ -842,8 +852,13 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
         r"(?:_EN\d*|_EN_H|_EN_N|_FB\d*|_LX\d*|(?:^|_)BUCK\d*_SW\d*|_PG\d*|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|_DRV|_GATE|_PWM|_STAT|_FAULT|_CLK|_DATA|_SDA|_SCL|_INT|_CS|_TX|_RX|_DN|_DP|_DM|_RST|_RESET|_LED|_KEY|_IRQ|_ADDR)$",
         re.IGNORECASE,
     )
+    # Micro-amp analog reference / bias pins (e.g. AUD_VMID, ADC_VREF, VREF_DDR, VBG, MIC_VBIAS)
+    analog_ref_bias_re = re.compile(
+        r"(?:VMID|VREF|VBIAS|MICBIAS|(?:^|_)VBG\d*(?:$|_)|(?:^|_)AREF(?:$|_))",
+        re.IGNORECASE,
+    )
     power_re = re.compile(
-        r"(?:^(?:VPP|VDD|VCC|VCCA|VCCD|VDDA|VDDQ|VDD2H|VDD2L|AVDD|DVDD|PVDD|VIN|VOUT|VSYS|VBAT|VBUS|OTG\d*_VBUS|USB\d*_VBUS|3V3_|1V8_|1V05_|5V_|12V_|24V_|EDP_3V3|HUB_3V3|MINIP[IC]+E_3V3)|(?:^|_)(?:VSYS|VBAT\+?|VBUS|VRTC|VMID|PVDD|AVDD|DVDD|DOVDD|VDD_SPI|VDD_3V3|LDO_1V8|3V3_SW|2V8_SW|1V5_SW|DC1SW|ALDO\d+|BLDO\d+|DLDO\d+|AF_VCC)(?:$|_|SW))",
+        r"(?:^(?:VPP|VDD|VCC|VCCA|VCCD|VDDA|VDDQ|VDD2H|VDD2L|AVDD|DVDD|PVDD|VIN|VOUT|VSYS|VBAT|VBUS|OTG\d*_VBUS|USB\d*_VBUS|3V3_|1V8_|1V05_|5V_|12V_|24V_|EDP_3V3|HUB_3V3|MINIP[IC]+E_3V3)|(?:^|_)(?:VSYS|VBAT\+?|VBUS|VRTC|PVDD|AVDD|DVDD|DOVDD|VDD_SPI|VDD_3V3|LDO_1V8|3V3_SW|2V8_SW|1V5_SW|DC1SW|ALDO\d+|BLDO\d+|DLDO\d+|AF_VCC)(?:$|_|SW))",
         re.IGNORECASE,
     )
 
@@ -858,14 +873,20 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
 
     by_net: dict[str, list[Any]] = {}
     for t in pcb.tracks:
-        if not t.net or gnd_re.match(t.net) or non_pwr_ctrl_re.search(t.net):
+        if not t.net or gnd_re.match(t.net) or non_pwr_ctrl_re.search(t.net) or analog_ref_bias_re.search(t.net):
             continue
         if power_re.search(t.net):
             by_net.setdefault(t.net, []).append(t)
 
     # Also include poured/filled power rails with zero routed tracks (common on 8-12L power planes!)
     for p in (*pcb.pours, *getattr(pcb, "fills", ())):
-        if p.net and not gnd_re.match(p.net) and not non_pwr_ctrl_re.search(p.net) and power_re.search(p.net):
+        if (
+            p.net
+            and not gnd_re.match(p.net)
+            and not non_pwr_ctrl_re.search(p.net)
+            and not analog_ref_bias_re.search(p.net)
+            and power_re.search(p.net)
+        ):
             by_net.setdefault(p.net, [])
 
     # Map connected components per net so high-impedance resistor-divider voltage-sense nets

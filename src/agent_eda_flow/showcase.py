@@ -101,14 +101,17 @@ def _sanitize_header_paths(text: str) -> str:
     return _sanitize_cleanroom_text(text).rstrip() + "\n"
 
 
-def _poly_points_str(pts: list[tuple[float, float]], vx1: float, vy1: float, vh: float) -> str:
+def _poly_points_str(pts: list[tuple[float, float]], vx1: float, vy1: float, vh: float, *, max_pts: int = 1200) -> str:
     # Map EasyEDA mil coords (y-up) to SVG viewBox (y-down) cleanly with 1-decimal rounding
+    clean_pts = list(pts)
+    if len(clean_pts) >= 4 and clean_pts[0] == clean_pts[-1]:
+        clean_pts = clean_pts[:-1]
     out: list[str] = []
     step = 1
-    if len(pts) > 360:
-        step = max(1, len(pts) // 240)
-    for idx, (x, y) in enumerate(pts):
-        if idx % step != 0 and idx != len(pts) - 1:
+    if len(clean_pts) > max_pts:
+        step = max(1, len(clean_pts) // max_pts)
+    for idx, (x, y) in enumerate(clean_pts):
+        if idx % step != 0 and idx != len(clean_pts) - 1:
             continue
         sx = x - vx1
         sy = (vy1 + vh) - y
@@ -116,9 +119,64 @@ def _poly_points_str(pts: list[tuple[float, float]], vx1: float, vy1: float, vh:
     return " ".join(out)
 
 
+def _poly_to_svg_subpath(pts: list[tuple[float, float]], vx1: float, vy1: float, vh: float, *, max_pts: int = 1200) -> str:
+    """Convert an arbitrary N-vertex polygon to a closed SVG path subpath (`M x0,y0 L ... Z`)."""
+    clean_pts = list(pts)
+    if len(clean_pts) >= 4 and clean_pts[0] == clean_pts[-1]:
+        clean_pts = clean_pts[:-1]
+    if len(clean_pts) < 3:
+        return ""
+    step = 1
+    if len(clean_pts) > max_pts:
+        step = max(1, len(clean_pts) // max_pts)
+    cmds: list[str] = []
+    for idx, (x, y) in enumerate(clean_pts):
+        if idx % step != 0 and idx != len(clean_pts) - 1:
+            continue
+        sx = x - vx1
+        sy = (vy1 + vh) - y
+        cmds.append(f"{'M' if not cmds else 'L'}{sx:.1f},{sy:.1f}")
+    return " ".join(cmds) + " Z"
+
+
+def _extract_cutout_geometries(pcb: ParsedPcb) -> list[tuple[str, Any]]:
+    """Normalize internal milled cutouts (`pcb.cutouts` / optional `cutout_polygons`) into SVG-ready shapes.
+
+    Supports legacy 4-tuple rectangular bboxes `(x1, y1, x2, y2)`, arbitrary N-vertex polygons
+    `[(x0, y0), ...]`, and dict descriptors `{"polygon": [...]} / {"rect": [...]}`.
+    """
+    out: list[tuple[str, Any]] = []
+    raw_items: list[Any] = list(getattr(pcb, "cutouts", ()) or ())
+    extra_polys = getattr(pcb, "cutout_polygons", None) or ()
+    if extra_polys:
+        raw_items.extend(extra_polys)
+    for item in raw_items:
+        if isinstance(item, dict):
+            if isinstance(item.get("polygon"), (list, tuple)) and len(item["polygon"]) >= 3:
+                pts = [(float(p[0]), float(p[1])) for p in item["polygon"]]
+                out.append(("poly", pts))
+            elif isinstance(item.get("rect"), (list, tuple)) and len(item["rect"]) == 4:
+                x1, y1, x2, y2 = (float(v) for v in item["rect"])
+                out.append(("rect", (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))))
+            continue
+        if isinstance(item, (list, tuple)):
+            if len(item) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item):
+                x1, y1, x2, y2 = (float(v) for v in item)
+                out.append(("rect", (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))))
+            elif len(item) >= 3 and all(isinstance(p, (list, tuple)) and len(p) >= 2 for p in item):
+                pts = [(float(p[0]), float(p[1])) for p in item]
+                out.append(("poly", pts))
+    return out
+
+
 def _render_interactive_pcb_svg(pcb: ParsedPcb, enet: dict[str, Any]) -> str:
     """Build a lightweight multi-layer SVG (`data-layer` + `pcb-comp` hitboxes) inside the CAD bench."""
     bx1, by1, bx2, by2 = pcb.board_bbox
+    if len(pcb.board_outline) >= 3:
+        oxs = [float(p[0]) for p in pcb.board_outline]
+        oys = [float(p[1]) for p in pcb.board_outline]
+        bx1, by1 = min(bx1, min(oxs)), min(by1, min(oys))
+        bx2, by2 = max(bx2, max(oxs)), max(by2, max(oys))
     bw = max(bx2 - bx1, 200.0)
     bh = max(by2 - by1, 200.0)
     pad = max(bw, bh) * 0.045
@@ -144,40 +202,96 @@ def _render_interactive_pcb_svg(pcb: ParsedPcb, enet: dict[str, Any]) -> str:
             str(pr.get("Footprint") or ""),
         )
 
-    parts: list[str] = [
-        f'<svg id="pcb-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw:.1f} {vh:.1f}" '
-        f'width="100%" height="100%" role="img" aria-label="Interactive {max(2, len(active_copper_layers(pcb)))}-Layer PCB Vector">',
+    has_poly_outline = len(pcb.board_outline) >= 3
+    outline_pts_str = _poly_points_str(pcb.board_outline, vx1, vy1, vh) if has_poly_outline else ""
+    outline_subpath = _poly_to_svg_subpath(pcb.board_outline, vx1, vy1, vh) if has_poly_outline else ""
+    cutout_geoms = _extract_cutout_geometries(pcb)
+
+    defs_chunks: list[str] = [
         '<defs>',
         '<pattern id="cad-grid" width="200" height="200" patternUnits="userSpaceOnUse">',
         '<path d="M 200 0 L 0 0 0 200" fill="none" stroke="rgba(255,255,255,0.045)" stroke-width="2"/>',
         '</pattern>',
-        '</defs>',
+    ]
+    if has_poly_outline:
+        defs_chunks.append(
+            f'<clipPath id="board-outline-clip"><polygon points="{outline_pts_str}"/></clipPath>'
+        )
+    defs_chunks.append('</defs>')
+
+    parts: list[str] = [
+        f'<svg id="pcb-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw:.1f} {vh:.1f}" '
+        f'width="100%" height="100%" role="img" aria-label="Interactive {max(2, len(active_copper_layers(pcb)))}-Layer PCB Vector">',
+        *defs_chunks,
         f'<rect x="0" y="0" width="{vw:.1f}" height="{vh:.1f}" fill="#121519"/>',
         f'<rect x="0" y="0" width="{vw:.1f}" height="{vh:.1f}" fill="url(#cad-grid)"/>',
     ]
 
-    # Board substrate & outline
+    # Board substrate & outline (supports arbitrary non-rectangular polygons & even-odd milled cutouts)
+    outline_sw = max(vw, vh) * 0.0025
+    cutout_subpaths: list[str] = []
+    for ckind, cdata in cutout_geoms:
+        if ckind == "poly":
+            sp = _poly_to_svg_subpath(cdata, vx1, vy1, vh)
+            if sp:
+                cutout_subpaths.append(sp)
+        else:
+            cx1, cy1, cx2, cy2 = cdata
+            rect_pts = [(cx1, cy1), (cx2, cy1), (cx2, cy2), (cx1, cy2)]
+            sp = _poly_to_svg_subpath(rect_pts, vx1, vy1, vh)
+            if sp:
+                cutout_subpaths.append(sp)
+
     parts.append('<g data-layer="outline">')
-    if len(pcb.board_outline) >= 3:
-        pts_s = _poly_points_str(pcb.board_outline, vx1, vy1, vh)
-        parts.append(
-            f'<polygon points="{pts_s}" fill="#122B22" stroke="#D9A441" stroke-width="{max(vw, vh) * 0.0025:.2f}"/>'
-        )
+    if has_poly_outline:
+        if cutout_subpaths:
+            d_all = " ".join([outline_subpath, *cutout_subpaths])
+            parts.append(
+                f'<path class="board-substrate" d="{d_all}" fill="#122B22" fill-rule="evenodd" stroke="none"/>'
+            )
+            parts.append(
+                f'<polygon points="{outline_pts_str}" fill="none" stroke="#D9A441" stroke-width="{outline_sw:.2f}" stroke-linejoin="round"/>'
+            )
+        else:
+            parts.append(
+                f'<polygon points="{outline_pts_str}" fill="#122B22" stroke="#D9A441" stroke-width="{outline_sw:.2f}" stroke-linejoin="round"/>'
+            )
     else:
-        parts.append(
-            f'<rect x="{sx(bx1):.1f}" y="{sy(by2):.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-            f'rx="40" fill="#122B22" stroke="#D9A441" stroke-width="{max(vw, vh) * 0.0025:.2f}"/>'
-        )
+        if cutout_subpaths:
+            rect_outer = _poly_to_svg_subpath(
+                [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)], vx1, vy1, vh
+            )
+            d_all = " ".join([rect_outer, *cutout_subpaths])
+            parts.append(
+                f'<path class="board-substrate" d="{d_all}" fill="#122B22" fill-rule="evenodd" stroke="none"/>'
+            )
+            parts.append(
+                f'<rect x="{sx(bx1):.1f}" y="{sy(by2):.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                f'rx="40" fill="none" stroke="#D9A441" stroke-width="{outline_sw:.2f}"/>'
+            )
+        else:
+            parts.append(
+                f'<rect x="{sx(bx1):.1f}" y="{sy(by2):.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                f'rx="40" fill="#122B22" stroke="#D9A441" stroke-width="{outline_sw:.2f}"/>'
+            )
     parts.append('</g>')
 
-    # Slots / cutouts
+    # Slots / internal milled cutouts (rendered as exact polygons or milled rectangles)
     parts.append('<g data-layer="slots">')
-    for cx1, cy1, cx2, cy2 in pcb.cutouts:
-        parts.append(
-            f'<rect x="{sx(cx1):.1f}" y="{sy(cy2):.1f}" width="{max(2.0, cx2 - cx1):.1f}" '
-            f'height="{max(2.0, cy2 - cy1):.1f}" fill="#0A0C0E" stroke="#E0A94F" '
-            f'stroke-dasharray="14 8" stroke-width="3"/>'
-        )
+    for ckind, cdata in cutout_geoms:
+        if ckind == "poly":
+            cpts_s = _poly_points_str(cdata, vx1, vy1, vh)
+            parts.append(
+                f'<polygon class="board-cutout" points="{cpts_s}" fill="#0A0C0E" fill-opacity="0.88" '
+                f'stroke="#E0A94F" stroke-dasharray="14 8" stroke-width="3" stroke-linejoin="round"/>'
+            )
+        else:
+            cx1, cy1, cx2, cy2 = cdata
+            parts.append(
+                f'<rect class="board-cutout" x="{sx(cx1):.1f}" y="{sy(cy2):.1f}" width="{max(2.0, cx2 - cx1):.1f}" '
+                f'height="{max(2.0, cy2 - cy1):.1f}" fill="#0A0C0E" fill-opacity="0.88" stroke="#E0A94F" '
+                f'stroke-dasharray="14 8" stroke-width="3"/>'
+            )
     parts.append('</g>')
 
     # Pours & tracks per layer (supports 2L/4L/6L/8L/10L/12L copper stacks cleanly)
@@ -212,25 +326,28 @@ def _render_interactive_pcb_svg(pcb: ParsedPcb, enet: dict[str, Any]) -> str:
             (2, "l4", "#4A8FE7", 0.18),
             (1, "l1", "#D9483B", 0.16),
         ]
+    pour_clip_attr = ' clip-path="url(#board-outline-clip)"' if has_poly_outline else ""
     for lid, lname, col, op in layer_cfg:
         parts.append(f'<g data-layer="{lname}">')
-        for pr in pcb.pours:
-            if pr.layer_id != lid:
-                continue
-            if len(pr.polygon) >= 3:
-                pts_s = _poly_points_str(pr.polygon, vx1, vy1, vh)
-                parts.append(
-                    f'<polygon points="{pts_s}" fill="{col}" fill-opacity="{op:.2f}" '
-                    f'stroke="{col}" stroke-opacity="0.45" stroke-width="2"/>'
-                )
-            else:
-                px1, py1, px2, py2 = pr.bbox
-                if px2 > px1 and py2 > py1:
+        layer_pours = [pr for pr in pcb.pours if pr.layer_id == lid]
+        if layer_pours:
+            parts.append(f"<g{pour_clip_attr}>")
+            for pr in layer_pours:
+                if len(pr.polygon) >= 3:
+                    pts_s = _poly_points_str(pr.polygon, vx1, vy1, vh)
                     parts.append(
-                        f'<rect x="{sx(px1):.1f}" y="{sy(py2):.1f}" width="{px2 - px1:.1f}" '
-                        f'height="{py2 - py1:.1f}" fill="{col}" fill-opacity="{op:.2f}" '
+                        f'<polygon points="{pts_s}" fill="{col}" fill-opacity="{op:.2f}" '
                         f'stroke="{col}" stroke-opacity="0.45" stroke-width="2"/>'
                     )
+                else:
+                    px1, py1, px2, py2 = pr.bbox
+                    if px2 > px1 and py2 > py1:
+                        parts.append(
+                            f'<rect x="{sx(px1):.1f}" y="{sy(py2):.1f}" width="{px2 - px1:.1f}" '
+                            f'height="{py2 - py1:.1f}" fill="{col}" fill-opacity="{op:.2f}" '
+                            f'stroke="{col}" stroke-opacity="0.45" stroke-width="2"/>'
+                        )
+            parts.append("</g>")
         # Tracks on this layer
         line_chunks: list[str] = []
         for tr in pcb.tracks:
