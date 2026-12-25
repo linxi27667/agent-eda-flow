@@ -3623,7 +3623,7 @@ window.AGENT_EDA_CATALOG = {
       "category": "resistor",
       "value": "45.3kΩ",
       "mpn": "0402WGF4532TCE",
-      "lcsc": "C25893",
+      "lcsc": "C26980",
       "footprint": "R0402",
       "notes": "45.3kΩ 1% 0402 3.3V Buck (0.6V Vref) upper feedback resistor (JLCPCB Basic, live-verified)"
     },
@@ -3659,9 +3659,9 @@ window.AGENT_EDA_CATALOG = {
       "category": "capacitor",
       "value": "18pF",
       "mpn": "CL05C180JB5NNNC",
-      "lcsc": "C1550",
+      "lcsc": "C307443",
       "footprint": "C0402",
-      "notes": "18pF 50V C0G/NP0 0402 crystal load / Buck feed-forward capacitor (JLCPCB Basic, live-verified)"
+      "notes": "18pF 50V C0G/NP0 0402 crystal load / Buck feed-forward capacitor (JLCPCB, live-verified)"
     },
     {
       "id": "cap.22pf_0402_c0g",

@@ -453,14 +453,33 @@ def audit_pcb_geometry(
                 if 15 <= pr.layer_id <= 46:
                     pours_per_inner.setdefault(pr.layer_id, []).append(pr)
             protected_plane_layers: set[int] = {15}
-            for lid in copper_layers:
-                if not (15 <= lid <= 46):
-                    continue
+            inner_cu_layers = sorted(lid for lid in copper_layers if 15 <= lid <= 46)
+            l18_is_gnd_plane = False
+            if 18 in inner_cu_layers:
+                l18_name = str((pcb.layers.get(18) or {}).get("layerName") or "").strip().upper()
+                if re.search(r"(?:^|[^A-Z])GND|GROUND", l18_name):
+                    l18_is_gnd_plane = True
+                elif not re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL|PWR|POWER)", l18_name):
+                    l18_plist = pours_per_inner.get(18, [])
+                    l18_gnd = [p for p in l18_plist if (p.net or "").strip().upper() in gnd_net_names]
+                    l18_non_gnd = [p for p in l18_plist if (p.net or "").strip().upper() not in gnd_net_names]
+                    l18_ratio = max(
+                        (((p.bbox[2] - p.bbox[0]) * (p.bbox[3] - p.bbox[1])) / board_area for p in l18_gnd),
+                        default=0.0,
+                    )
+                    l18_is_gnd_plane = bool(l18_gnd and l18_ratio >= 0.50 and len(l18_non_gnd) <= 2)
+            is_canonical_6l_inner = len(copper_layers) == 6 and inner_cu_layers == [15, 16, 17, 18]
+            for lid in inner_cu_layers:
                 lname = str((pcb.layers.get(lid) or {}).get("layerName") or "").strip().upper()
                 if re.search(r"(?:^|[^A-Z])GND|GROUND", lname):
                     protected_plane_layers.add(lid)
                     continue
                 if re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL|PWR|POWER)", lname):
+                    continue
+                # On canonical 6L stackup (L1 / L2_GND(15) / L3_Sig1(16) / L4_PWR(17) / L5_GND(18) / L6),
+                # a generically named Inner2 (16) with coplanar GND pour (`pour_l3_gnd`) is a signal layer
+                # whenever L5(18) already serves as the bottom-adjacent GND reference plane.
+                if is_canonical_6l_inner and lid == 16 and l18_is_gnd_plane:
                     continue
                 plist = pours_per_inner.get(lid, [])
                 gnd_pours = [p for p in plist if (p.net or "").strip().upper() in gnd_net_names]

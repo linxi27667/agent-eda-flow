@@ -2181,6 +2181,15 @@ def route_bus_rivers(
             continue
 
         river_routed: list[str] = []
+        river_tracks: list[TrackSpec] = []
+        river_vias: list[ViaSpec] = []
+        saved_obs = obs
+        obs = _ObstacleContext(
+            pcb,
+            list(existing_tracks or ()) + new_tracks,
+            list(existing_vias or ()) + new_vias,
+            edge_inset_mil=max(16.0, fab_clearance_mil + 10.0),
+        )
 
         if spec.grid_trunk_mode == "matrix_hv":
             # Crisp straight row/column spine with perpendicular taps for switch/LED matrices!
@@ -2264,11 +2273,10 @@ def route_bus_rivers(
                     if taps_ok and _validate_lane(net_k, cand_t, cand_v, eff_clr, allowed_l):
                         for tt in cand_t:
                             obs.add_track(tt)
-                            new_tracks.append(tt)
+                            river_tracks.append(tt)
                         for vv in cand_v:
                             obs.add_via(vv)
-                            new_vias.append(vv)
-                        routed_nets.add(net_k)
+                            river_vias.append(vv)
                         river_routed.append(net_k)
                         lane_committed = True
                         break
@@ -2423,21 +2431,34 @@ def route_bus_rivers(
                     if extras_ok and _validate_lane(net_k, cand_t, cand_v, eff_clr, allowed_l):
                         for tt in cand_t:
                             obs.add_track(tt)
-                            new_tracks.append(tt)
+                            river_tracks.append(tt)
                         for vv in cand_v:
                             obs.add_via(vv)
-                            new_vias.append(vv)
-                        routed_nets.add(net_k)
+                            river_vias.append(vv)
                         river_routed.append(net_k)
 
+        # Atomic river commit: either ALL valid nets in the river succeed and lock,
+        # or roll back the entire river so partial traces never block interleaved pins.
+        obs = saved_obs
+        rolled_back = len(river_routed) != len(valid_nets)
+        if not rolled_back:
+            for tt in river_tracks:
+                obs.add_track(tt)
+                new_tracks.append(tt)
+            for vv in river_vias:
+                obs.add_via(vv)
+                new_vias.append(vv)
+            routed_nets.update(river_routed)
         river_reports.append(
             {
                 "river": spec.name,
                 "mode": spec.grid_trunk_mode,
                 "layer_id": lid,
-                "routed_nets": len(river_routed),
+                "routed_nets": 0 if rolled_back else len(river_routed),
+                "attempted_nets": len(river_routed),
                 "total_nets": len(spec.nets),
-                "nets": river_routed,
+                "rolled_back": rolled_back,
+                "nets": [] if rolled_back else river_routed,
             }
         )
 

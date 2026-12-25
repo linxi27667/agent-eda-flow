@@ -105,6 +105,8 @@ class PcbPatch:
     placements: dict[str, PlacementUpdate] = field(default_factory=dict)  # keyed by designator (e.g. "U1")
     clear_existing_tracks: bool = False
     clear_existing_vias: bool = False
+    clear_locked_tracks: bool = False
+    clear_locked_vias: bool = False
     clear_existing_regions: bool = False
     clear_all_regions: bool = False
     clear_existing_cutouts: bool = False
@@ -317,9 +319,28 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         from .eprj3_parser import parse_path_points, points_bbox
 
         cr = round(max(0.0, float(patch.board_corner_radius_mil)), 3)
+
+        def _axis_aligned_rect_bbox(pts: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+            ring = list(pts[:-1]) if (len(pts) >= 2 and pts[0] == pts[-1]) else list(pts)
+            if len(ring) != 4:
+                return None
+            xs = sorted({round(float(p[0]), 2) for p in ring})
+            ys = sorted({round(float(p[1]), 2) for p in ring})
+            if len(xs) != 2 or len(ys) != 2:
+                return None
+            corners = {(xs[0], ys[0]), (xs[1], ys[0]), (xs[1], ys[1]), (xs[0], ys[1])}
+            if {(round(float(p[0]), 2), round(float(p[1]), 2)) for p in ring} != corners:
+                return None
+            return (xs[0], ys[0], xs[1], ys[1])
+
+        rect_outline_bb = (
+            _axis_aligned_rect_bbox(list(patch.board_outline_polygon))
+            if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3)
+            else None
+        )
         custom_poly_path = (
             _polygon_to_v4_path(list(patch.board_outline_polygon))
-            if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3)
+            if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3 and not (cr > 0.0 and rect_outline_bb is not None))
             else None
         )
 
@@ -347,7 +368,10 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 if custom_poly_path is not None:
                     new_b["path"] = custom_poly_path
                 else:
-                    if patch.board_size_mil is not None:
+                    if rect_outline_bb is not None and cr > 0.0:
+                        ox1, oy1, ox2, oy2 = rect_outline_bb
+                        rx0, ry0, bw, bh = ox1, oy2, ox2 - ox1, oy2 - oy1
+                    elif patch.board_size_mil is not None:
                         bw, bh = patch.board_size_mil
                         rx0, ry0 = 0.0, round(bh, 3)
                     else:
@@ -364,9 +388,12 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 rec_by_id[key] = (item[0], item[1], item[2], new_b)
                 updated_outline = True
                 break
-        if not updated_outline and (custom_poly_path is not None or patch.board_size_mil is not None):
+        if not updated_outline and (custom_poly_path is not None or patch.board_size_mil is not None or rect_outline_bb is not None):
             if custom_poly_path is not None:
                 rect_path = custom_poly_path
+            elif rect_outline_bb is not None:
+                ox1, oy1, ox2, oy2 = rect_outline_bb
+                rect_path = _make_outline_path(ox1, oy2, ox2 - ox1, oy2 - oy1, cr)
             else:
                 assert patch.board_size_mil is not None
                 bw, bh = patch.board_size_mil
@@ -461,10 +488,10 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             if any(pid in str(_rid) for pid in rm_pours):
                 rec_by_id.pop(key, None)
                 continue
-        if patch.clear_existing_tracks and rtype == "LINE" and not is_locked:
+        if patch.clear_existing_tracks and rtype == "LINE" and (patch.clear_locked_tracks or not is_locked):
             rec_by_id.pop(key, None)
             continue
-        if patch.clear_existing_vias and rtype == "VIA" and not is_locked:
+        if patch.clear_existing_vias and rtype == "VIA" and (patch.clear_locked_vias or not is_locked):
             rec_by_id.pop(key, None)
             continue
         is_owned_region = rec_name.startswith(auto_region_prefixes) or bool(body.get("agentEdaOwned")) if body else False

@@ -1193,6 +1193,7 @@ def tune_diff_pair_lengths(
     all_vias: list[ViaSpec] | None = None,
     clearance_mil: float = 9.0,
     keepout_rects: list[tuple[float, float, float, float]] | None = None,
+    explicit_pairs: set[tuple[str, str]] | None = None,
 ) -> tuple[list[TrackSpec], list[dict[str, Any]]]:
     """Insert clean `135°` octilinear trapezoid trombone meanders on shorter differential-pair nets."""
     by_net: dict[str, list[int]] = {}
@@ -1207,16 +1208,24 @@ def tune_diff_pair_lengths(
     pad_clr_req = max(4.8, clearance_mil + 0.3)
     via_clr_req = max(4.8, clearance_mil + 0.3)
     ko_list = list(keepout_rects or ())
+    exp_set = {
+        (min(a.upper(), b.upper()), max(a.upper(), b.upper()))
+        for a, b in (explicit_pairs or set())
+    }
 
-    _ANALOG_AUDIO_DIFF_RE = re.compile(r"^(DAC_|ADC_|AUD_|MIC_|LINE_|SPK_|HP_|AIN)", re.IGNORECASE)
+    _NON_DIFF_SIGNAL_RE = re.compile(
+        r"(?:^|_)(?:XTAL|OSC|HSE|LSE|CLKIN|CLKOUT|AMP|SPK|MIC|DAC|ADC|AUD|LINE|HP|AIN|CSA|SHUNT|SENSE)(?:_|$)",
+        re.IGNORECASE,
+    )
     for net in sorted(by_net):
-        if _ANALOG_AUDIO_DIFF_RE.match(net):
-            continue
         for s_pos, s_neg in DIFF_SUFFIX_PAIRS:
             if net.upper().endswith(s_pos):
                 mate_cand = net[: len(net) - len(s_pos)] + s_neg
                 mate = next((n for n in by_net if n.upper() == mate_cand.upper() and n != net), None)
                 if not mate:
+                    continue
+                pair_up = (min(net.upper(), mate.upper()), max(net.upper(), mate.upper()))
+                if pair_up not in exp_set and (_NON_DIFF_SIGNAL_RE.search(net) or _NON_DIFF_SIGNAL_RE.search(mate)):
                     continue
                 pkey = (min(net, mate), max(net, mate))
                 if pkey in seen_pairs:
@@ -3507,6 +3516,7 @@ def run_pcb_route_file(
     board_plan: BoardPlan | None = None,
     max_passes: int | None = None,
     timeout_s: int | None = None,
+    clean: bool = False,
 ) -> dict[str, Any]:
     """High-level PCB routing orchestrator (`builtin` 45° Escape+PathFinder+5mil Rescue, `freerouting`, `client`, or 3-tier `hybrid`)."""
     from .quality_gate import audit_project_electrical_rules, audit_project_quality
@@ -3640,21 +3650,31 @@ def run_pcb_route_file(
                 board_plan=board_plan,
                 max_passes=max_passes,
                 timeout_s=timeout_s,
+                clean=clean,
             )
             if fr_try.get("ok") or fr_try.get("written_path"):
                 return {**fr_try, "engine": "hybrid_freerouting_plus_4layer_fanout"}
 
     # Preserve any explicitly locked hand-routed tracks & vias authored by the user/model (`v3.17`)!
-    user_locked_tracks: list[TrackSpec] = [
-        TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, True)
-        for t in pcb.tracks
-        if t.locked and t.net
-    ]
-    user_locked_vias: list[ViaSpec] = [
-        ViaSpec(v.net, v.x, v.y, v.via_d, v.hole_d, True)
-        for v in pcb.vias
-        if v.locked and v.net
-    ]
+    # Pass `clean=True` (`--clean`) to discard prior locked tracks/vias before a fresh route.
+    user_locked_tracks: list[TrackSpec] = (
+        []
+        if clean
+        else [
+            TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, True)
+            for t in pcb.tracks
+            if t.locked and t.net
+        ]
+    )
+    user_locked_vias: list[ViaSpec] = (
+        []
+        if clean
+        else [
+            ViaSpec(v.net, v.x, v.y, v.via_d, v.hole_d, True)
+            for v in pcb.vias
+            if v.locked and v.net
+        ]
+    )
     user_locked_nets = {t.net for t in user_locked_tracks} | {v.net for v in user_locked_vias}
 
     if engine == "freerouting":
@@ -4864,6 +4884,11 @@ def run_pcb_route_file(
                 for r in pcb.regions
                 if r.layer_id in {1, 2, 12} and any(pt.upper() in {"TRACK", "ALL"} for pt in r.prohibit_types)
             ]
+            exp_diff_pairs = (
+                {(dp.pos, dp.neg) for dp in board_plan.diff_pairs}
+                if board_plan is not None
+                else None
+            )
             all_fr_tracks, diff_tuned_fr = tune_diff_pair_lengths(
                 all_fr_tracks,
                 all_pads_route,
@@ -4871,6 +4896,7 @@ def run_pcb_route_file(
                 all_vias=all_fr_vias,
                 clearance_mil=(max(4.5 if is_6plus_route else 6.2, fr_clr + 0.3) if board_plan else (4.8 if is_6plus_route else 9.0)),
                 keepout_rects=ko_rects_tune,
+                explicit_pairs=exp_diff_pairs,
             )
 
             # v3.20: Multi-net high-speed parallel bus length matching (`FMC`, `DDR`, `QUADSPI`, `SDMMC`, `RMII`)
@@ -5042,6 +5068,8 @@ def run_pcb_route_file(
             patch_fr = PcbPatch(
                 clear_existing_tracks=True,
                 clear_existing_vias=True,
+                clear_locked_tracks=True,
+                clear_locked_vias=True,
                 clear_existing_pours=with_fanout_and_pour,
                 tracks=all_fr_tracks,
                 vias=dedup_fr_vias,
@@ -5197,6 +5225,7 @@ def run_pcb_route_file(
         }
 
     # Deduplicate any coincident via drills (prevents DRILL_DUPLICATE_HIT in Excellon signoff)
+    # and duplicate collinear track segments (makes re-runs idempotent)
     dedup_vias: list[ViaSpec] = []
     seen_via_xy: set[tuple[int, int]] = set()
     for v_item in all_vias:
@@ -5206,6 +5235,18 @@ def run_pcb_route_file(
         seen_via_xy.add(vkey)
         dedup_vias.append(v_item)
     all_vias = dedup_vias
+
+    dedup_bi_tracks: list[TrackSpec] = []
+    seen_bi_seg: set[tuple[Any, ...]] = set()
+    for t_item in all_tracks:
+        p_a = (round(t_item.x1, 1), round(t_item.y1, 1))
+        p_b = (round(t_item.x2, 1), round(t_item.y2, 1))
+        sk_bi = (t_item.net, t_item.layer_id, min(p_a, p_b), max(p_a, p_b))
+        if sk_bi in seen_bi_seg:
+            continue
+        seen_bi_seg.add(sk_bi)
+        dedup_bi_tracks.append(t_item)
+    all_tracks = dedup_bi_tracks
 
     fab_rules_bi = (
         {
@@ -5221,6 +5262,8 @@ def run_pcb_route_file(
     patch = PcbPatch(
         clear_existing_tracks=True,
         clear_existing_vias=True,
+        clear_locked_tracks=True,
+        clear_locked_vias=True,
         clear_existing_pours=with_fanout_and_pour,
         tracks=all_tracks,
         vias=all_vias,

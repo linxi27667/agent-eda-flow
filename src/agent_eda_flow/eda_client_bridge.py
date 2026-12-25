@@ -861,8 +861,17 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
             or str(pt.get("mpn") or "").upper() == ident_up
         ):
             cat = str(pt.get("category") or "").lower()
-            if cat in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"}:
-                p1, p2 = ("K", "A") if cat in {"diode", "led"} else ("1", "2")
+            fp_norm = str(pt.get("footprint") or "").strip().upper()
+            meta_txt = f"{pt.get('mpn') or ''} {pt.get('notes') or ''}".upper()
+            pin_cnt_hint = pt.get("pinCount")
+            is_std_2pin_smd = bool(re.fullmatch(r"[RCL]?_?(?:0201|0402|0603|0805|1206|1210)", fp_norm))
+            if (
+                cat in {"resistor", "capacitor", "inductor"}
+                and is_std_2pin_smd
+                and (pin_cnt_hint is None or int(pin_cnt_hint) == 2)
+                and "ARRAY" not in meta_txt
+                and "NETWORK" not in meta_txt
+            ):
                 return {
                     "ok": True,
                     "source": "standard_2pin_passive_fastpath",
@@ -871,7 +880,7 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                     "footprintName": pt.get("footprint") or "",
                     "pin_count": 2,
                     "pinCount": 2,
-                    "pins": [{"num": "1", "name": p1, "side": "left"}, {"num": "2", "name": p2, "side": "right"}],
+                    "pins": [{"num": "1", "name": "1", "side": "left"}, {"num": "2", "name": "2", "side": "right"}],
                 }
     # Disk cache of live EasyEDA SYS_LIB pin queries (reused across live/cached calls for <1ms hits!)
     pcache = _load_pins_cache()

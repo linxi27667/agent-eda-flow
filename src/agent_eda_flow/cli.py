@@ -163,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rt.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
+    p_rt.add_argument("--clean", action="store_true", help="Discard prior locked tracks/vias before routing for a clean idempotent re-run")
     p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
     p_rt.add_argument("--max-passes", type=int, default=None, help="Optional explicit routing pass budget (honored without artificial caps)")
     p_rt.add_argument("--timeout", type=int, default=None, help="Optional explicit router timeout in seconds")
@@ -673,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
             board_plan=bp,
             max_passes=args.max_passes,
             timeout_s=args.timeout,
+            clean=bool(args.clean),
         )
         for w in rt_res.get("stale_warnings") or []:
             print(w, file=sys.stderr)

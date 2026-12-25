@@ -1501,7 +1501,7 @@
       "category": "resistor",
       "value": "45.3kΩ",
       "mpn": "0402WGF4532TCE",
-      "lcsc": "C25893",
+      "lcsc": "C26980",
       "deviceUuid": "",
       "footprint": "R0402",
       "basic": true,
@@ -1549,12 +1549,12 @@
       "category": "capacitor",
       "value": "18pF",
       "mpn": "CL05C180JB5NNNC",
-      "lcsc": "C1550",
+      "lcsc": "C307443",
       "deviceUuid": "",
       "footprint": "C0402",
       "basic": true,
       "symPinHalfSpan": 20,
-      "notes": "18pF 50V C0G/NP0 0402 crystal load / Buck feed-forward capacitor (JLCPCB Basic, live-verified)"
+      "notes": "18pF 50V C0G/NP0 0402 crystal load / Buck feed-forward capacitor (JLCPCB, live-verified)"
     },
     {
       "id": "cap.22pf_0402_c0g",

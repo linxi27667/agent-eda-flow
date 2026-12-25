@@ -180,13 +180,25 @@ def _render_interactive_pcb_svg(pcb: ParsedPcb, enet: dict[str, Any]) -> str:
         )
     parts.append('</g>')
 
-    # Pours per layer (L2 GND, L3 PWR, L1/L4 copper pours)
-    layer_cfg = [
-        (15, "l2", "#1F8A5B", 0.24),
-        (16, "l3", "#D99126", 0.26),
-        (2, "l4", "#4A8FE7", 0.18),
-        (1, "l1", "#D9483B", 0.16),
-    ]
+    # Pours per layer (supports 4-layer and 6-layer copper stacks cleanly)
+    cu_ids = set(active_copper_layers(pcb))
+    is_six_plus = len(cu_ids) >= 6 or 17 in cu_ids or 18 in cu_ids
+    if is_six_plus:
+        layer_cfg = [
+            (15, "l2", "#1F8A5B", 0.24),
+            (16, "l3", "#9A67EA", 0.22),
+            (17, "l4", "#D99126", 0.26),
+            (18, "l5", "#19806F", 0.24),
+            (2, "l6", "#4A8FE7", 0.18),
+            (1, "l1", "#D9483B", 0.16),
+        ]
+    else:
+        layer_cfg = [
+            (15, "l2", "#1F8A5B", 0.24),
+            (16, "l3", "#D99126", 0.26),
+            (2, "l4", "#4A8FE7", 0.18),
+            (1, "l1", "#D9483B", 0.16),
+        ]
     for lid, lname, col, op in layer_cfg:
         parts.append(f'<g data-layer="{lname}">')
         for pr in pcb.pours:
@@ -705,8 +717,8 @@ def generate_showcase_site(
             stem = _sanitize_cleanroom_text(png.stem)
             if png.stem.lower() == "pcb":
                 dest_name = "pcb.png"
-                cap_zh = f"{board_title} 嘉立创专业版 4 层 PCB 实机铺铜视图"
-                cap_en = f"{board_title} EasyEDA Pro Native Filled PCB View"
+                cap_zh = f"{board_title} 嘉立创专业版 {layer_count} 层 PCB 实机铺铜视图"
+                cap_en = f"{board_title} EasyEDA Pro Native Filled {layer_count}L PCB View"
             else:
                 dest_name = f"sch_{sch_idx:02d}.png"
                 sch_idx += 1
@@ -1071,6 +1083,89 @@ def _build_html_document(
             '<div class="cap-sub" data-zh="构建时传入 --video-url <mp4> 即可嵌入真实双屏演示。" data-en="Pass --video-url <mp4> during generation to embed recorded playback.">构建时传入 --video-url &lt;mp4&gt; 即可嵌入真实双屏演示。</div>'
             '</div></div>'
         )
+
+    is_6l_doc = layer_count >= 6
+    if is_6l_doc:
+        layer_pills_html = (
+            '<button type="button" class="layer-btn active" data-layer-toggle="l1"><span class="swatch" style="background:#D9483B"></span>L1 Top</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l2"><span class="swatch" style="background:#1F8A5B"></span>L2 GND</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l3"><span class="swatch" style="background:#9A67EA"></span>L3 Sig</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l4"><span class="swatch" style="background:#D99126"></span>L4 PWR</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l5"><span class="swatch" style="background:#19806F"></span>L5 GND</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l6"><span class="swatch" style="background:#4A8FE7"></span>L6 Bot</button>'
+        )
+        stackup_svg_html = """<svg viewBox="0 0 920 336" width="100%" style="max-width:920px;display:block;margin:0 auto;" role="img" aria-label="JLC06161H-3313 6-Layer Stackup">
+            <rect x="0" y="0" width="920" height="336" fill="#FFFFFF"/>
+            <text x="16" y="26" font-family="ui-monospace,Consolas,monospace" font-size="13" font-weight="700" fill="#141517">STACKUP: JLC06161H-3313 (1.60 mm Standard 6-Layer · Er = 4.10 / 4.40)</text>
+            <rect x="16" y="44" width="520" height="22" fill="#D9483B" rx="2"/>
+            <text x="28" y="59" font-family="ui-monospace,Consolas,monospace" font-size="12" font-weight="700" fill="#FFFFFF">L1 Top Signal · 1 oz (1.38 mil / 35 um)</text>
+            <rect x="16" y="68" width="520" height="20" fill="#EFECE4" stroke="#DFDDD4"/>
+            <text x="28" y="82" font-family="ui-monospace,Consolas,monospace" font-size="11" fill="#3C4047">Prepreg 3313 · 3.94 mil (0.100 mm) · Dk = 4.10</text>
+            <rect x="16" y="90" width="520" height="18" fill="#0E6B47" rx="2"/>
+            <text x="28" y="103" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L2 Solid Reference GND · 0.5 oz (0.69 mil) — Uncut Shield</text>
+            <rect x="16" y="110" width="520" height="24" fill="#F6F5F0" stroke="#DFDDD4"/>
+            <text x="28" y="126" font-family="ui-monospace,Consolas,monospace" font-size="11" fill="#3C4047">FR4 Core · 21.65 mil (0.550 mm)</text>
+            <rect x="16" y="136" width="520" height="18" fill="#334155" rx="2"/>
+            <text x="28" y="149" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L3 Inner Signal (Inner2) · 0.5 oz + Coplanar GND Pour</text>
+            <rect x="16" y="156" width="520" height="24" fill="#EFECE4" stroke="#DFDDD4"/>
+            <text x="28" y="172" font-family="ui-monospace,Consolas,monospace" font-size="11" fill="#3C4047">Prepreg 7628×2 · 16.54 mil (0.420 mm)</text>
+            <rect x="16" y="182" width="520" height="18" fill="#9A5B13" rx="2"/>
+            <text x="28" y="195" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L4 Split Power Islands (Inner3) · 0.5 oz</text>
+            <rect x="16" y="202" width="520" height="24" fill="#F6F5F0" stroke="#DFDDD4"/>
+            <text x="28" y="218" font-family="ui-monospace,Consolas,monospace" font-size="11" fill="#3C4047">FR4 Core · 21.65 mil (0.550 mm)</text>
+            <rect x="16" y="228" width="520" height="18" fill="#0F766E" rx="2"/>
+            <text x="28" y="241" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L5 Solid Reference GND (Inner4) · 0.5 oz</text>
+            <rect x="16" y="248" width="520" height="20" fill="#EFECE4" stroke="#DFDDD4"/>
+            <text x="28" y="262" font-family="ui-monospace,Consolas,monospace" font-size="11" fill="#3C4047">Prepreg 3313 · 3.94 mil (0.100 mm) · Dk = 4.10</text>
+            <rect x="16" y="270" width="520" height="22" fill="#2563EB" rx="2"/>
+            <text x="28" y="285" font-family="ui-monospace,Consolas,monospace" font-size="12" font-weight="700" fill="#FFFFFF">L6 Bottom Signal / Passive Bank · 1 oz (1.38 mil / 35 um)</text>
+            <rect x="560" y="44" width="344" height="248" fill="#F9F8F4" stroke="#DFDDD4" rx="4"/>
+            <text x="578" y="72" font-family="ui-monospace,Consolas,monospace" font-size="12.5" font-weight="700" fill="#141517">6-LAYER PROCESS FLOOR</text>
+            <line x1="578" y1="84" x2="886" y2="84" stroke="#DFDDD4"/>
+            <text x="578" y="114" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#0E6B47" font-weight="700">Min Trace/Space : 4.0 / 4.0 mil</text>
+            <text x="578" y="146" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">Free Via Floor  : 14.0 / 8.0 mil (0.35/0.20mm)</text>
+            <text x="578" y="178" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">50 Ohm Single   : W ≈ 5.8 mil (L1→L2)</text>
+            <text x="578" y="210" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">90/100 Ohm Diff : Fine-pitch CSI/USB/CAN</text>
+            <text x="578" y="242" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Hole-to-Hole    : >= 10.0 mil</text>
+            <text x="578" y="274" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Edge Clearance  : >= 15.0 mil (rounded corners)</text>
+          </svg>"""
+        stackup_hint_zh = "JLC06161H-3313 标准六层叠层与免费过孔工艺"
+        stackup_hint_en = "JLC06161H-3313 6-layer stackup & free via floor"
+    else:
+        layer_pills_html = (
+            '<button type="button" class="layer-btn active" data-layer-toggle="l1"><span class="swatch" style="background:#D9483B"></span>L1 Top</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l2"><span class="swatch" style="background:#1F8A5B"></span>L2 GND</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l3"><span class="swatch" style="background:#D99126"></span>L3 PWR</button>\n'
+            '            <button type="button" class="layer-btn active" data-layer-toggle="l4"><span class="swatch" style="background:#4A8FE7"></span>L4 Bot</button>'
+        )
+        stackup_svg_html = """<svg viewBox="0 0 920 290" width="100%" style="max-width:920px;display:block;margin:0 auto;" role="img" aria-label="JLC04161H-7628 4-Layer Stackup">
+            <rect x="0" y="0" width="920" height="290" fill="#FFFFFF"/>
+            <text x="16" y="26" font-family="ui-monospace,Consolas,monospace" font-size="13" font-weight="700" fill="#141517">STACKUP: JLC04161H-7628 (1.60 mm Standard 4-Layer · Er = 4.4 / 4.2)</text>
+            <rect x="16" y="46" width="520" height="22" fill="#D9483B" rx="2"/>
+            <text x="28" y="61" font-family="ui-monospace,Consolas,monospace" font-size="12" font-weight="700" fill="#FFFFFF">L1 Top Signal · 1 oz (1.38 mil / 35 um)</text>
+            <rect x="16" y="72" width="520" height="32" fill="#EFECE4" stroke="#DFDDD4"/>
+            <text x="28" y="92" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Prepreg 7628 · 8.28 mil (0.210 mm) · Dk = 4.4</text>
+            <rect x="16" y="108" width="520" height="18" fill="#0E6B47" rx="2"/>
+            <text x="28" y="121" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L2 Solid Reference GND · 0.5 oz (0.69 mil) — No Splits</text>
+            <rect x="16" y="130" width="520" height="58" fill="#F6F5F0" stroke="#DFDDD4"/>
+            <text x="28" y="163" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">FR4 Core · 47.24 mil (1.20 mm)</text>
+            <rect x="16" y="192" width="520" height="18" fill="#9A5B13" rx="2"/>
+            <text x="28" y="205" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L3 Power Islands (VDD3V3 / VDD24V / VCC5V) · 0.5 oz</text>
+            <rect x="16" y="214" width="520" height="32" fill="#EFECE4" stroke="#DFDDD4"/>
+            <text x="28" y="234" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Prepreg 7628 · 8.28 mil (0.210 mm)</text>
+            <rect x="16" y="250" width="520" height="22" fill="#2563EB" rx="2"/>
+            <text x="28" y="265" font-family="ui-monospace,Consolas,monospace" font-size="12" font-weight="700" fill="#FFFFFF">L4 Bottom Signal · 1 oz (1.38 mil / 35 um)</text>
+            <rect x="560" y="46" width="344" height="226" fill="#F9F8F4" stroke="#DFDDD4" rx="4"/>
+            <text x="578" y="74" font-family="ui-monospace,Consolas,monospace" font-size="12.5" font-weight="700" fill="#141517">CALCULATED IMPEDANCE GEOMETRIES</text>
+            <line x1="578" y1="86" x2="886" y2="86" stroke="#DFDDD4"/>
+            <text x="578" y="114" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#0E6B47" font-weight="700">50 Ohm RF CPWG  : W = 13.26 mil, G = 12.0 mil</text>
+            <text x="578" y="146" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">90 Ohm USB Diff : W =  8.00 mil, S =  6.5 mil</text>
+            <text x="578" y="178" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">100 Ohm CAN/ETH : W =  6.80 mil, S =  7.5 mil</text>
+            <text x="578" y="210" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">1oz Min Trace   : >= 6.12 mil (Router &gt;= 7.5 mil)</text>
+            <text x="578" y="242" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Hole-to-Hole    : &gt;= 12.2 mil (Std &gt;= 11.8 mil)</text>
+          </svg>"""
+        stackup_hint_zh = "JLC04161H-7628 免费四层标准叠层与阻抗参数"
+        stackup_hint_en = "JLC04161H-7628 4-layer stackup & Z0 geometries"
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2150,7 +2245,7 @@ pre.code-box {{
       <h1 class="hero-title" data-zh="{hero_subtitle_zh}" data-en="{hero_subtitle_en}">{hero_subtitle_zh}</h1>
       <p class="hero-lead" data-zh="{hero_lead_zh}" data-en="{hero_lead_en}">{hero_lead_zh}</p>
       <div class="hero-cta">
-        <a href="#workbench" class="btn-primary" data-zh="打开 4 层 PCB 检验台" data-en="Inspect 4-Layer PCB">打开 4 层 PCB 检验台</a>
+        <a href="#workbench" class="btn-primary" data-zh="打开 {layer_count} 层 PCB 检验台" data-en="Inspect {layer_count}-Layer PCB">打开 {layer_count} 层 PCB 检验台</a>
         <a href="#deliverables" class="btn-secondary" data-zh="下载 Gerber / BOM / 固件头" data-en="Download Gerber / BOM / C11">下载 Gerber / BOM / 固件头</a>
       </div>
       <div class="cli-strip">
@@ -2190,10 +2285,10 @@ pre.code-box {{
     <div class="workbench">
       <div class="wb-tabs">
         <div class="tab-group" role="tablist">
-          <button type="button" class="wb-tab active" data-tab="pcb" role="tab" aria-selected="true" data-zh="4 层矢量 PCB" data-en="4-Layer Vector PCB">4 层矢量 PCB</button>
+          <button type="button" class="wb-tab active" data-tab="pcb" role="tab" aria-selected="true" data-zh="{layer_count} 层矢量 PCB" data-en="{layer_count}-Layer Vector PCB">{layer_count} 层矢量 PCB</button>
           <button type="button" class="wb-tab" data-tab="shots" role="tab" aria-selected="false" data-zh="嘉立创真机截图" data-en="Client Screenshots">嘉立创真机截图</button>
           <button type="button" class="wb-tab" data-tab="ibom" role="tab" aria-selected="false" data-zh="交互装配表 iBOM" data-en="Interactive iBOM">交互装配表 iBOM</button>
-          <button type="button" class="wb-tab" data-tab="stackup" role="tab" aria-selected="false" data-zh="4 层叠层剖面" data-en="4L Stackup &amp; Z0">4 层叠层剖面</button>
+          <button type="button" class="wb-tab" data-tab="stackup" role="tab" aria-selected="false" data-zh="{layer_count} 层叠层剖面" data-en="{layer_count}L Stackup &amp; Z0">{layer_count} 层叠层剖面</button>
         </div>
         <span id="wb-hint" class="mono" style="font-size:12px;color:var(--ink-muted);" data-zh="点击任意器件框读取真实焊盘与封装" data-en="Click any component outline to inspect pads &amp; LCSC">点击任意器件框读取真实焊盘与封装</span>
       </div>
@@ -2202,10 +2297,7 @@ pre.code-box {{
       <div class="wb-panel active" id="panel-pcb">
         <div class="cad-toolbar">
           <div class="layer-pills">
-            <button type="button" class="layer-btn active" data-layer-toggle="l1"><span class="swatch" style="background:#D9483B"></span>L1 Top</button>
-            <button type="button" class="layer-btn active" data-layer-toggle="l2"><span class="swatch" style="background:#1F8A5B"></span>L2 GND</button>
-            <button type="button" class="layer-btn active" data-layer-toggle="l3"><span class="swatch" style="background:#D99126"></span>L3 PWR</button>
-            <button type="button" class="layer-btn active" data-layer-toggle="l4"><span class="swatch" style="background:#4A8FE7"></span>L4 Bot</button>
+            {layer_pills_html}
             <button type="button" class="layer-btn active" data-layer-toggle="pads"><span class="swatch" style="background:#E0B45A"></span>Pads</button>
             <button type="button" class="layer-btn active" data-layer-toggle="vias"><span class="swatch" style="background:#C8D0D8"></span>Vias</button>
             <button type="button" class="layer-btn active" data-layer-toggle="silk"><span class="swatch" style="background:#F3F4F6"></span>Silk</button>
@@ -2256,44 +2348,10 @@ pre.code-box {{
         <iframe class="ibom-frame" data-src="assets/ibom.html" title="Interactive BOM"></iframe>
       </div>
 
-      <!-- Tab 4: 4-Layer Stackup Diagram -->
+      <!-- Tab 4: Stackup Diagram -->
       <div class="wb-panel" id="panel-stackup">
         <div class="stackup-wrap">
-          <svg viewBox="0 0 920 290" width="100%" style="max-width:920px;display:block;margin:0 auto;" role="img" aria-label="JLC04161H-7628 4-Layer Stackup">
-            <rect x="0" y="0" width="920" height="290" fill="#FFFFFF"/>
-            <text x="16" y="26" font-family="ui-monospace,Consolas,monospace" font-size="13" font-weight="700" fill="#141517">STACKUP: JLC04161H-7628 (1.60 mm Standard 4-Layer · Er = 4.4 / 4.2)</text>
-            <!-- L1 -->
-            <rect x="16" y="46" width="520" height="22" fill="#D9483B" rx="2"/>
-            <text x="28" y="61" font-family="ui-monospace,Consolas,monospace" font-size="12" font-weight="700" fill="#FFFFFF">L1 Top Signal · 1 oz (1.38 mil / 35 um)</text>
-            <!-- PP1 -->
-            <rect x="16" y="72" width="520" height="32" fill="#EFECE4" stroke="#DFDDD4"/>
-            <text x="28" y="92" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Prepreg 7628 · 8.28 mil (0.210 mm) · Dk = 4.4</text>
-            <!-- L2 -->
-            <rect x="16" y="108" width="520" height="18" fill="#0E6B47" rx="2"/>
-            <text x="28" y="121" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L2 Solid Reference GND · 0.5 oz (0.69 mil) — No Splits</text>
-            <!-- Core -->
-            <rect x="16" y="130" width="520" height="58" fill="#F6F5F0" stroke="#DFDDD4"/>
-            <text x="28" y="163" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">FR4 Core · 47.24 mil (1.20 mm)</text>
-            <!-- L3 -->
-            <rect x="16" y="192" width="520" height="18" fill="#9A5B13" rx="2"/>
-            <text x="28" y="205" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">L3 Power Islands (VDD3V3 / VDD24V / VCC5V) · 0.5 oz</text>
-            <!-- PP2 -->
-            <rect x="16" y="214" width="520" height="32" fill="#EFECE4" stroke="#DFDDD4"/>
-            <text x="28" y="234" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Prepreg 7628 · 8.28 mil (0.210 mm)</text>
-            <!-- L4 -->
-            <rect x="16" y="250" width="520" height="22" fill="#2563EB" rx="2"/>
-            <text x="28" y="265" font-family="ui-monospace,Consolas,monospace" font-size="12" font-weight="700" fill="#FFFFFF">L4 Bottom Signal · 1 oz (1.38 mil / 35 um)</text>
-
-            <!-- Impedance Targets Right Column -->
-            <rect x="560" y="46" width="344" height="226" fill="#F9F8F4" stroke="#DFDDD4" rx="4"/>
-            <text x="578" y="74" font-family="ui-monospace,Consolas,monospace" font-size="12.5" font-weight="700" fill="#141517">CALCULATED IMPEDANCE GEOMETRIES</text>
-            <line x1="578" y1="86" x2="886" y2="86" stroke="#DFDDD4"/>
-            <text x="578" y="114" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#0E6B47" font-weight="700">50 Ohm RF CPWG  : W = 13.26 mil, G = 12.0 mil</text>
-            <text x="578" y="146" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">90 Ohm USB Diff : W =  8.00 mil, S =  6.5 mil</text>
-            <text x="578" y="178" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">100 Ohm CAN/ETH : W =  6.80 mil, S =  7.5 mil</text>
-            <text x="578" y="210" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">1oz Min Trace   : >= 6.12 mil (Router &gt;= 7.5 mil)</text>
-            <text x="578" y="242" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Hole-to-Hole    : &gt;= 12.2 mil (Std &gt;= 11.8 mil)</text>
-          </svg>
+          {stackup_svg_html}
         </div>
       </div>
     </div>
@@ -2534,7 +2592,7 @@ Release eligible · false</pre>
     pcb: ['点击任意器件框读取真实焊盘与封装', 'Click any component outline to inspect pads & LCSC'],
     shots: ['点击缩略图打开嘉立创 V4.1.126 高清大图', 'Click any thumbnail to inspect native client PNG'],
     ibom: ['离线 HTML 装配定位表，支持按位号高亮排查', 'Self-contained offline iBOM viewer'],
-    stackup: ['JLC04161H-7628 免费四层标准叠层与阻抗参数', 'JLC04161H-7628 4-layer stackup & Z0 geometries'],
+    stackup: ['{stackup_hint_zh}', '{stackup_hint_en}'],
   }};
   tabs.forEach((btn) => {{
     btn.addEventListener('click', () => {{

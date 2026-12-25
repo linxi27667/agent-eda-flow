@@ -3762,6 +3762,14 @@ def run_pcb_place_file(
         0.0,
         float(corner_radius_mil or (board_plan.corner_radius_mil if board_plan is not None else 0.0)),
     )
+    if custom_outline_poly is not None and eff_cr > 0.0:
+        from .eprj3_parser import rounded_rect_polygon as _rr_poly
+
+        _ring_c = list(custom_outline_poly[:-1]) if (len(custom_outline_poly) >= 2 and custom_outline_poly[0] == custom_outline_poly[-1]) else list(custom_outline_poly)
+        _xs_c = sorted({round(float(p[0]), 2) for p in _ring_c})
+        _ys_c = sorted({round(float(p[1]), 2) for p in _ring_c})
+        if len(_ring_c) == 4 and len(_xs_c) == 2 and len(_ys_c) == 2:
+            pcb.board_outline = _rr_poly(_xs_c[0], _ys_c[0], _xs_c[1], _ys_c[1], eff_cr, arc_steps=6)
     plan = auto_place_pcb(
         pcb,
         seed=seed,
@@ -3771,10 +3779,19 @@ def run_pcb_place_file(
         dual_side=dual_side,
         corner_radius_mil=eff_cr,
     )
+    moved_or_resized = bool(plan["board_size_mil"] or auto_resized_for_plan)
+    if not moved_or_resized:
+        for _des_m, _pupd_m in plan["placements"].items():
+            _old_c = pcb.components.get(_des_m)
+            if _old_c is None or math.hypot(_pupd_m.x - _old_c.x, _pupd_m.y - _old_c.y) > 1.0 or int(_pupd_m.layer_id) != int(_old_c.layer_id):
+                moved_or_resized = True
+                break
     patch = PcbPatch(
         placements=plan["placements"],
         clear_existing_tracks=True,
         clear_existing_vias=True,
+        clear_locked_tracks=moved_or_resized,
+        clear_locked_vias=moved_or_resized,
         clear_existing_regions=True,
         regions=plan["regions"],
         cutouts=plan["cutout_slots"],
