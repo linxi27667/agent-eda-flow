@@ -13,12 +13,16 @@ by directly reading and writing EasyEDA Pro V4 eventual-consistency records insi
 from __future__ import annotations
 
 import json
+import logging
+import math
 import shutil
 import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 
 def _rand_id() -> str:
@@ -86,6 +90,7 @@ class CutoutSlotSpec:
     polygon: list[tuple[float, float]]
     name: str = ""
     locked: bool = True
+    vertices: list[tuple[float, float, float]] | None = None
 
 
 @dataclass
@@ -105,6 +110,8 @@ class PcbPatch:
     placements: dict[str, PlacementUpdate] = field(default_factory=dict)  # keyed by designator (e.g. "U1")
     clear_existing_tracks: bool = False
     clear_existing_vias: bool = False
+    clear_locked_tracks: bool = False
+    clear_locked_vias: bool = False
     clear_existing_regions: bool = False
     clear_all_regions: bool = False
     clear_existing_cutouts: bool = False
@@ -120,7 +127,8 @@ class PcbPatch:
     pours: list[PourSpec] = field(default_factory=list)
     board_size_mil: tuple[float, float] | None = None
     board_corner_radius_mil: float = 0.0
-    board_outline_polygon: list[tuple[float, float]] | None = None
+    board_outline_polygon: list[tuple[float, float]] | list[tuple[float, float, float]] | None = None
+    board_outline_vertices: list[tuple[float, float, float]] | None = None
     component_metadata_parents: dict[str, str] = field(default_factory=dict)
     fab_rules: dict[str, float] | None = None
 
@@ -311,17 +319,45 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     existing["value"] = body.get("value")
                     rec_by_id.pop(key)
 
-    # Optional custom polygon outline (`board_outline_polygon`), board resize (`board_size_mil`),
-    # and/or rounded corner radius (`board_corner_radius_mil`)
-    if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3) or patch.board_size_mil is not None or patch.board_corner_radius_mil > 0.0:
-        from .eprj3_parser import parse_path_points, points_bbox
+    # Optional custom polygon outline (`board_outline_vertices` / `board_outline_polygon`),
+    # board resize (`board_size_mil`), and/or rounded corner radius (`board_corner_radius_mil`)
+    has_outline_verts = bool(patch.board_outline_vertices and len(patch.board_outline_vertices) >= 3)
+    has_outline_poly = bool(patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3)
+    if has_outline_verts or has_outline_poly or patch.board_size_mil is not None or patch.board_corner_radius_mil > 0.0:
+        from .eprj3_parser import filleted_polygon_to_v4_path, parse_path_points, points_bbox
 
         cr = round(max(0.0, float(patch.board_corner_radius_mil)), 3)
-        custom_poly_path = (
-            _polygon_to_v4_path(list(patch.board_outline_polygon))
-            if (patch.board_outline_polygon and len(patch.board_outline_polygon) >= 3)
-            else None
+
+        def _axis_aligned_rect_bbox(pts: list[Any]) -> tuple[float, float, float, float] | None:
+            ring = list(pts[:-1]) if (len(pts) >= 2 and (pts[0][0], pts[0][1]) == (pts[-1][0], pts[-1][1])) else list(pts)
+            if len(ring) != 4:
+                return None
+            if any(len(p) >= 3 and float(p[2]) > 1e-3 for p in ring):
+                return None
+            xs = sorted({round(float(p[0]), 2) for p in ring})
+            ys = sorted({round(float(p[1]), 2) for p in ring})
+            if len(xs) != 2 or len(ys) != 2:
+                return None
+            corners = {(xs[0], ys[0]), (xs[1], ys[0]), (xs[1], ys[1]), (xs[0], ys[1])}
+            if {(round(float(p[0]), 2), round(float(p[1]), 2)) for p in ring} != corners:
+                return None
+            return (xs[0], ys[0], xs[1], ys[1])
+
+        raw_custom_verts: list[Any] | None = (
+            list(patch.board_outline_vertices)
+            if has_outline_verts
+            else (list(patch.board_outline_polygon) if has_outline_poly else None)
         )
+        has_per_vertex_fillet = bool(
+            raw_custom_verts and any(len(v) >= 3 and float(v[2]) > 1e-3 for v in raw_custom_verts)
+        )
+        rect_outline_bb = _axis_aligned_rect_bbox(raw_custom_verts) if raw_custom_verts else None
+        custom_poly_path: list[Any] | None = None
+        if raw_custom_verts is not None:
+            if has_per_vertex_fillet or (cr > 0.0 and rect_outline_bb is None):
+                custom_poly_path = filleted_polygon_to_v4_path(raw_custom_verts, default_radius_mil=cr)
+            elif not (cr > 0.0 and rect_outline_bb is not None):
+                custom_poly_path = _polygon_to_v4_path([(float(v[0]), float(v[1])) for v in raw_custom_verts])
 
         def _make_outline_path(rx0_i: float, ry0_i: float, bw_i: float, bh_i: float, cr_i: float) -> list[Any]:
             if custom_poly_path is not None:
@@ -342,12 +378,23 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         updated_outline = False
         for key in ordered_ids:
             item = rec_by_id.get(key)
-            if item and item[1] == "POLY" and item[3] and (int(item[3].get("layerId") or 0) == 11 or item[3].get("polyType") == "BOARD_OUTLINE"):
+            if (
+                item
+                and item[1] == "POLY"
+                and item[3]
+                and str(item[3].get("polyType") or "").upper() != "BOARD_CUTOUT"
+                and (int(item[3].get("layerId") or 0) == 11 or item[3].get("polyType") == "BOARD_OUTLINE")
+            ):
                 new_b = dict(item[3])
+                new_b["layerId"] = 11
+                new_b["polyType"] = "BOARD_OUTLINE"
                 if custom_poly_path is not None:
                     new_b["path"] = custom_poly_path
                 else:
-                    if patch.board_size_mil is not None:
+                    if rect_outline_bb is not None and cr > 0.0:
+                        ox1, oy1, ox2, oy2 = rect_outline_bb
+                        rx0, ry0, bw, bh = ox1, oy2, ox2 - ox1, oy2 - oy1
+                    elif patch.board_size_mil is not None:
                         bw, bh = patch.board_size_mil
                         rx0, ry0 = 0.0, round(bh, 3)
                     else:
@@ -364,9 +411,12 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 rec_by_id[key] = (item[0], item[1], item[2], new_b)
                 updated_outline = True
                 break
-        if not updated_outline and (custom_poly_path is not None or patch.board_size_mil is not None):
+        if not updated_outline and (custom_poly_path is not None or patch.board_size_mil is not None or rect_outline_bb is not None):
             if custom_poly_path is not None:
                 rect_path = custom_poly_path
+            elif rect_outline_bb is not None:
+                ox1, oy1, ox2, oy2 = rect_outline_bb
+                rect_path = _make_outline_path(ox1, oy2, ox2 - ox1, oy2 - oy1, cr)
             else:
                 assert patch.board_size_mil is not None
                 bw, bh = patch.board_size_mil
@@ -432,6 +482,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         "HV_RELAY_BARRIER_",
         "M3_BODY_KEEPOUT_",
         "M3_ANTIBURR_",
+        "CLEAN_ISLAND_",
     )
     rm_tracks = set(patch.remove_track_ids or ())
     rm_vias = set(patch.remove_via_ids or ())
@@ -461,23 +512,29 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             if any(pid in str(_rid) for pid in rm_pours):
                 rec_by_id.pop(key, None)
                 continue
-        if patch.clear_existing_tracks and rtype == "LINE" and not is_locked:
+        if patch.clear_existing_tracks and rtype == "LINE" and (patch.clear_locked_tracks or not is_locked):
             rec_by_id.pop(key, None)
             continue
-        if patch.clear_existing_vias and rtype == "VIA" and not is_locked:
+        if patch.clear_existing_vias and rtype == "VIA" and (patch.clear_locked_vias or not is_locked):
             rec_by_id.pop(key, None)
             continue
         is_owned_region = rec_name.startswith(auto_region_prefixes) or bool(body.get("agentEdaOwned")) if body else False
         if (patch.clear_all_regions or (patch.clear_existing_regions and is_owned_region)) and rtype == "REGION":
             rec_by_id.pop(key, None)
             continue
-        is_owned_cutout = rec_name.startswith("HV_SLOT_") or bool(body.get("agentEdaOwned")) if body else False
-        if patch.clear_existing_cutouts and (
-            (rtype == "FILL" and int(body.get("layerId") or 0) == 12)
-            or (rtype == "POLY" and str(body.get("polyType") or "") == "BOARD_CUTOUT")
-        ) and is_owned_cutout:
-            rec_by_id.pop(key, None)
-            continue
+        if patch.clear_existing_cutouts and body is not None:
+            lid_c = int(body.get("layerId") or 0)
+            ptype_c = str(body.get("polyType") or "").upper()
+            rtype_c = str(body.get("regionType") or "").upper()
+            is_cutout_rec = (
+                (rtype == "FILL" and lid_c in {12, 47})
+                or (rtype == "POLY" and (ptype_c in {"BOARD_CUTOUT", "SLOT", "SLOTREGION", "SLOT_REGION"} or lid_c in {12, 47}))
+                or (rtype in {"SLOT", "SLOTREGION", "SLOT_REGION"})
+                or (rtype == "REGION" and (lid_c in {12, 47} or rtype_c in {"SLOT", "SLOTREGION", "SLOT_REGION", "BOARD_CUTOUT", "CUTOUT"}))
+            )
+            if is_cutout_rec:
+                rec_by_id.pop(key, None)
+                continue
         if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:
             rec_by_id.pop(key, None)
             continue
@@ -532,25 +589,110 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         rec_by_id[rid] = (0, "REGION", rid, rbody)
         filtered_ids.append(rid)
 
-    for cut in patch.cutouts:
-        cid_s = _rand_id()
-        fbody: dict[str, Any] = {
-            "partitionId": "",
-            "groupId": 0,
-            "netName": "",
-            "layerId": 12,
-            "width": 0.2,
-            "path": [_polygon_to_v4_path(cut.polygon)],
-            "fillMode": "SOLID",
-            "locked": bool(cut.locked),
-            "zIndex": -1,
-        }
-        if cut.name:
-            fbody["name"] = cut.name
-        rec_by_id[cid_s] = (0, "FILL", cid_s, fbody)
-        filtered_ids.append(cid_s)
+    if patch.cutouts:
+        from .eprj3_parser import filleted_polygon_to_v4_path as _filleted_cut_path
 
+        for cut in patch.cutouts:
+            cid_s = _rand_id()
+            if cut.vertices and len(cut.vertices) >= 3:
+                cut_path = _filleted_cut_path(cut.vertices)
+            else:
+                cut_path = _polygon_to_v4_path(cut.polygon)
+            if not cut_path:
+                continue
+            fbody: dict[str, Any] = {
+                "partitionId": "",
+                "groupId": 0,
+                "netName": "",
+                "layerId": 12,
+                "width": 0.2,
+                "path": [cut_path],
+                "fillStyle": "SOLID",
+                "locked": bool(cut.locked),
+                "zIndex": -1,
+                "agentEdaOwned": True,
+            }
+            if cut.name:
+                fbody["name"] = cut.name
+            rec_by_id[cid_s] = (0, "FILL", cid_s, fbody)
+            filtered_ids.append(cid_s)
+
+    def _via_cell(vx: float, vy: float) -> tuple[int, int]:
+        return (int(math.floor(vx)), int(math.floor(vy)))
+
+    def _canon_track_key(
+        net: str, layer_id: int, x1: float, y1: float, x2: float, y2: float, width: float
+    ) -> tuple[str, int, float, float, float, float, float]:
+        p1 = (round(float(x1), 2), round(float(y1), 2))
+        p2 = (round(float(x2), 2), round(float(y2), 2))
+        if p2 < p1:
+            p1, p2 = p2, p1
+        return (str(net or ""), int(layer_id), p1[0], p1[1], p2[0], p2[1], round(float(width), 2))
+
+    # Index surviving vias & tracks (e.g. preserved locked BGA vias/tracks when
+    # `clear_existing_vias=True, clear_locked_vias=False`) so re-emitting cloned
+    # lists never creates 0.000 mil duplicate-via / duplicate-track shorts (`PP15`).
+    via_grid: dict[tuple[int, int], list[tuple[float, float, float, str, bool]]] = {}
+    seen_tracks: dict[tuple[str, int, float, float, float, float, float], bool] = {}
+
+    def _register_via(vx: float, vy: float, hole_d: float, net: str, locked: bool) -> None:
+        via_grid.setdefault(_via_cell(vx, vy), []).append((vx, vy, hole_d, net, locked))
+
+    def _find_overlapping_via(
+        vx: float, vy: float, hole_d: float, net: str, *, pos_tol: float = 0.25, drill_tol: float = 0.25
+    ) -> tuple[float, float, float, str, bool] | None:
+        cx, cy = _via_cell(vx, vy)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ex, ey, eh, enet, elocked in via_grid.get((cx + dx, cy + dy), ()):
+                    if enet != net:
+                        continue
+                    dist = math.hypot(vx - ex, vy - ey)
+                    if dist <= pos_tol or (dist <= 0.05 and abs(hole_d - eh) <= drill_tol):
+                        return (ex, ey, eh, enet, elocked)
+        return None
+
+    for key_surv in filtered_ids:
+        _ts, rtype_s, _rids, body_s = rec_by_id[key_surv]
+        if not body_s:
+            continue
+        is_locked_s = bool(body_s.get("locked", False))
+        if rtype_s == "VIA":
+            try:
+                _register_via(
+                    float(body_s.get("centerX") or 0.0),
+                    float(body_s.get("centerY") or 0.0),
+                    float(body_s.get("holeDiameter") or 0.0),
+                    str(body_s.get("netName") or ""),
+                    is_locked_s,
+                )
+            except (TypeError, ValueError):
+                pass
+        elif rtype_s == "LINE":
+            try:
+                tk_s = _canon_track_key(
+                    str(body_s.get("netName") or ""),
+                    int(body_s.get("layerId") or 0),
+                    float(body_s.get("startX") or 0.0),
+                    float(body_s.get("startY") or 0.0),
+                    float(body_s.get("endX") or 0.0),
+                    float(body_s.get("endY") or 0.0),
+                    float(body_s.get("width") or 0.0),
+                )
+                seen_tracks[tk_s] = is_locked_s
+            except (TypeError, ValueError):
+                pass
+
+    skipped_dup_tracks = 0
+    skipped_dup_locked_tracks = 0
     for tr in patch.tracks:
+        tk = _canon_track_key(tr.net, tr.layer_id, tr.x1, tr.y1, tr.x2, tr.y2, tr.width)
+        if tk in seen_tracks:
+            skipped_dup_tracks += 1
+            if seen_tracks[tk]:
+                skipped_dup_locked_tracks += 1
+            continue
+        seen_tracks[tk] = bool(tr.locked)
         tid = _rand_id()
         rec_by_id[tid] = (
             0,
@@ -572,7 +714,18 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         )
         filtered_ids.append(tid)
 
+    skipped_dup_vias = 0
+    skipped_dup_locked_vias = 0
     for v in patch.vias:
+        vx_r, vy_r, vh_r = round(float(v.x), 3), round(float(v.y), 3), round(float(v.hole_d), 3)
+        vnet = str(v.net or "")
+        dup_hit = _find_overlapping_via(vx_r, vy_r, vh_r, vnet)
+        if dup_hit is not None:
+            skipped_dup_vias += 1
+            if dup_hit[4]:
+                skipped_dup_locked_vias += 1
+            continue
+        _register_via(vx_r, vy_r, vh_r, vnet, bool(v.locked))
         vid = _rand_id()
         rec_by_id[vid] = (
             0,
@@ -583,9 +736,9 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 "groupId": 0,
                 "netName": v.net,
                 "ruleName": "viaSize",
-                "centerX": round(v.x, 3),
-                "centerY": round(v.y, 3),
-                "holeDiameter": round(v.hole_d, 3),
+                "centerX": vx_r,
+                "centerY": vy_r,
+                "holeDiameter": vh_r,
                 "viaDiameter": round(v.via_d, 3),
                 "viaType": "NORMAL",
                 "topSolderExpansion": None,
@@ -596,6 +749,15 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             },
         )
         filtered_ids.append(vid)
+
+    if skipped_dup_vias or skipped_dup_tracks:
+        _LOG.warning(
+            "pcb_writer deduplicated %d via(s) (%d overlapping preserved locked) and %d track(s) (%d matching preserved locked)",
+            skipped_dup_vias,
+            skipped_dup_locked_vias,
+            skipped_dup_tracks,
+            skipped_dup_locked_tracks,
+        )
 
     for pr in patch.pours:
         pid = _rand_id()
@@ -895,6 +1057,100 @@ def apply_pcb_patch_dict(
         for lid_r in target_lids:
             regions.append(RegionSpec(lid_r, poly, prohibit, name=f"{base_name}_L{lid_r}" if len(target_lids) > 1 else base_name, locked=bool(item.get("locked", True))))
 
+    cutouts: list[CutoutSlotSpec] = []
+    mm2mil = 1.0 / 0.0254
+    from .eprj3_parser import circle_vertices, expand_filleted_polygon, stadium_slot_vertices
+
+    def _parse_patch_cutout(item_c: Any, idx_c: int, default_scale: float) -> CutoutSlotSpec:
+        if isinstance(item_c, list):
+            if len(item_c) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item_c):
+                x1c, y1c, x2c, y2c = (round(float(v) * default_scale, 3) for v in item_c)
+                poly_c = [(x1c, y1c), (x2c, y1c), (x2c, y2c), (x1c, y2c)]
+                return CutoutSlotSpec(polygon=poly_c, name=f"AGENT_CUTOUT_{idx_c}", locked=True)
+            verts_c = [
+                (
+                    round(float(pt[0]) * default_scale, 3),
+                    round(float(pt[1]) * default_scale, 3),
+                    round(float(pt[2]) * default_scale, 3) if len(pt) >= 3 else 0.0,
+                )
+                for pt in item_c
+            ]
+            poly_c = expand_filleted_polygon(verts_c) if any(v[2] > 1e-3 for v in verts_c) else [(v[0], v[1]) for v in verts_c]
+            return CutoutSlotSpec(polygon=poly_c, name=f"AGENT_CUTOUT_{idx_c}", locked=True, vertices=verts_c if any(v[2] > 1e-3 for v in verts_c) else None)
+        if not isinstance(item_c, dict):
+            raise ValueError(f"cutout[{idx_c}] must be an object or coordinate list")
+        cname = str(item_c.get("name") or f"AGENT_CUTOUT_{idx_c}")
+        locked_c = bool(item_c.get("locked", True))
+        ctype = str(item_c.get("type") or item_c.get("shape") or "").strip().lower()
+        raw_circ = item_c.get("circle_mil") or item_c.get("circle_mm") or item_c.get("circle")
+        if raw_circ is not None or ctype == "circle" or ("cx" in item_c and "cy" in item_c and any(k in item_c for k in ("r", "radius", "d", "diameter"))):
+            sc_c = mm2mil if ("circle_mm" in item_c or (default_scale != 1.0 and "circle_mil" not in item_c)) else 1.0
+            src_c = raw_circ if raw_circ is not None else item_c
+            if isinstance(src_c, (list, tuple)) and len(src_c) == 3:
+                cx_c, cy_c, r_c = (float(src_c[0]) * sc_c, float(src_c[1]) * sc_c, float(src_c[2]) * sc_c)
+            else:
+                cx_c = float(src_c["cx"]) * sc_c
+                cy_c = float(src_c["cy"]) * sc_c
+                r_c = (float(src_c["r"]) if "r" in src_c else (float(src_c["radius"]) if "radius" in src_c else float(src_c.get("d", src_c["diameter"])) * 0.5)) * sc_c
+            verts_c = circle_vertices(cx_c, cy_c, r_c)
+            return CutoutSlotSpec(polygon=expand_filleted_polygon(verts_c), name=cname, locked=locked_c, vertices=verts_c)
+        raw_slot = item_c.get("slot_mil") or item_c.get("slot_mm") or item_c.get("slot")
+        if raw_slot is not None or ctype == "slot" or ({"x1", "y1", "x2", "y2", "width"} <= item_c.keys()):
+            sc_s = mm2mil if ("slot_mm" in item_c or (default_scale != 1.0 and "slot_mil" not in item_c)) else 1.0
+            src_s = raw_slot if raw_slot is not None else item_c
+            if isinstance(src_s, (list, tuple)) and len(src_s) == 5:
+                sx1, sy1, sx2, sy2, sw = (float(v) * sc_s for v in src_s)
+            else:
+                sx1, sy1, sx2, sy2 = (float(src_s["x1"]) * sc_s, float(src_s["y1"]) * sc_s, float(src_s["x2"]) * sc_s, float(src_s["y2"]) * sc_s)
+                sw = float(src_s.get("width", src_s.get("w"))) * sc_s
+            verts_c = stadium_slot_vertices(sx1, sy1, sx2, sy2, sw)
+            return CutoutSlotSpec(polygon=expand_filleted_polygon(verts_c), name=cname, locked=locked_c, vertices=verts_c)
+        for pk, psc in (
+            ("vertices_mil", 1.0),
+            ("vertices_mm", mm2mil),
+            ("polygon_mil", 1.0),
+            ("polygon_mm", mm2mil),
+            ("polygon", default_scale),
+        ):
+            if item_c.get(pk):
+                cr_p = round(float(item_c.get("corner_radius", 0.0)) * psc, 3)
+                verts_c = [
+                    (
+                        round(float(pt[0]) * psc, 3),
+                        round(float(pt[1]) * psc, 3),
+                        round(float(pt[2]) * psc, 3) if len(pt) >= 3 else cr_p,
+                    )
+                    for pt in item_c[pk]
+                ]
+                has_r = any(v[2] > 1e-3 for v in verts_c)
+                poly_c = expand_filleted_polygon(verts_c) if has_r else [(v[0], v[1]) for v in verts_c]
+                return CutoutSlotSpec(polygon=poly_c, name=cname, locked=locked_c, vertices=verts_c if has_r else None)
+        poly_c = _parse_poly_from_dict(item_c)
+        if not poly_c and ({"x1", "y1", "x2", "y2"} <= item_c.keys() or "rect" in item_c):
+            raw_r = item_c.get("rect")
+            if isinstance(raw_r, (list, tuple)) and len(raw_r) == 4:
+                x1r, y1r, x2r, y2r = (round(float(v) * default_scale, 3) for v in raw_r)
+            else:
+                x1r, y1r, x2r, y2r = (
+                    round(float(item_c["x1"]) * default_scale, 3),
+                    round(float(item_c["y1"]) * default_scale, 3),
+                    round(float(item_c["x2"]) * default_scale, 3),
+                    round(float(item_c["y2"]) * default_scale, 3),
+                )
+            poly_c = [(x1r, y1r), (x2r, y1r), (x2r, y2r), (x1r, y2r)]
+        if len(poly_c) < 3:
+            raise ValueError(f"cutout[{idx_c}] requires rect/slot/circle/polygon geometry")
+        return CutoutSlotSpec(polygon=poly_c, name=cname, locked=locked_c)
+
+    for c_key, c_sc in (
+        ("add_cutouts", 1.0),
+        ("cutouts", 1.0),
+        ("cutouts_mil", 1.0),
+        ("cutouts_mm", mm2mil),
+    ):
+        for raw_cut in (patch_dict.get(c_key) or ()):
+            cutouts.append(_parse_patch_cutout(raw_cut, len(cutouts), c_sc))
+
     pours: list[PourSpec] = []
     bx1, by1, bx2, by2 = pcb.board_bbox
     default_pour_poly = [(bx1 + 20.0, by1 + 20.0), (bx2 - 20.0, by1 + 20.0), (bx2 - 20.0, by2 - 20.0), (bx1 + 20.0, by2 - 20.0)]
@@ -916,16 +1172,42 @@ def apply_pcb_patch_dict(
         )
 
     b_size = _parse_xy_pair(patch_dict, "board_size_mil", "board_size_mm")
-    cr_mil = float(patch_dict["corner_radius_mm"]) / 0.0254 if patch_dict.get("corner_radius_mm") is not None else float(patch_dict.get("corner_radius_mil", 0.0))
-    outline_poly = _parse_poly_from_dict({"polygon_mm": patch_dict.get("board_outline_mm"), "polygon_mil": patch_dict.get("board_outline_mil")}) or None
+    cr_mil = float(patch_dict["corner_radius_mm"]) * mm2mil if patch_dict.get("corner_radius_mm") is not None else float(patch_dict.get("corner_radius_mil", 0.0))
+    outline_verts: list[tuple[float, float, float]] | None = None
+    outline_poly: list[tuple[float, float]] | None = None
+    for o_key, o_sc in (
+        ("outline_polygon_mil", 1.0),
+        ("outline_polygon_mm", mm2mil),
+        ("board_outline_mil", 1.0),
+        ("board_outline_mm", mm2mil),
+    ):
+        if patch_dict.get(o_key):
+            raw_ov = patch_dict[o_key]
+            outline_verts = [
+                (
+                    round(float(pt[0]) * o_sc, 3),
+                    round(float(pt[1]) * o_sc, 3),
+                    round(float(pt[2]) * o_sc, 3) if len(pt) >= 3 else cr_mil,
+                )
+                for pt in raw_ov
+            ]
+            outline_poly = [(v[0], v[1]) for v in outline_verts]
+            break
+    if outline_verts is None and patch_dict.get("outline_preset"):
+        from .board_plan import get_outline_preset_vertices_mil
+
+        outline_verts = list(get_outline_preset_vertices_mil(str(patch_dict["outline_preset"])))
+        outline_poly = [(v[0], v[1]) for v in outline_verts]
 
     patch = PcbPatch(
         placements=placements,
         clear_existing_tracks=bool(patch_dict.get("clear_tracks", patch_dict.get("clear_existing_tracks", False))),
         clear_existing_vias=bool(patch_dict.get("clear_vias", patch_dict.get("clear_existing_vias", False))),
+        clear_locked_tracks=bool(patch_dict.get("clear_locked_tracks", False)),
+        clear_locked_vias=bool(patch_dict.get("clear_locked_vias", False)),
         clear_existing_regions=bool(patch_dict.get("clear_regions", patch_dict.get("clear_existing_regions", False))),
         clear_all_regions=bool(patch_dict.get("clear_all_regions", False)),
-        clear_existing_cutouts=bool(patch_dict.get("clear_cutouts", False)),
+        clear_existing_cutouts=bool(patch_dict.get("clear_cutouts", patch_dict.get("clear_existing_cutouts", False))),
         clear_existing_pours=bool(patch_dict.get("clear_pours", patch_dict.get("clear_existing_pours", False))),
         remove_track_ids=list(patch_dict.get("remove_track_ids") or ()),
         remove_via_ids=list(patch_dict.get("remove_via_ids") or ()),
@@ -934,10 +1216,12 @@ def apply_pcb_patch_dict(
         tracks=tracks,
         vias=vias,
         regions=regions,
+        cutouts=cutouts,
         pours=pours,
         board_size_mil=b_size,
         board_corner_radius_mil=cr_mil,
         board_outline_polygon=outline_poly,
+        board_outline_vertices=outline_verts,
         fab_rules=patch_dict.get("fab_rules"),
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=target_pcb_uuid or pcb.uuid)
@@ -949,6 +1233,7 @@ def apply_pcb_patch_dict(
             "added_tracks": len(tracks),
             "added_vias": len(vias),
             "added_regions": len(regions),
+            "added_cutouts": len(cutouts),
             "added_pours": len(pours),
             "removed_tracks": len(patch.remove_track_ids),
             "removed_vias": len(patch.remove_via_ids),

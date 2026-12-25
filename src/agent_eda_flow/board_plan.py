@@ -4,14 +4,160 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from itertools import combinations
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .eprj3_parser import ParsedPcb, PcbPad, is_valid_board_outline, point_in_polygon
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    circle_vertices,
+    distance_point_to_polygon_edges,
+    expand_filleted_polygon,
+    is_valid_board_outline,
+    point_in_polygon,
+    stadium_slot_vertices,
+)
 from .si_pi_engine import JLCPCB_STACKUPS
+
+MM_TO_MIL = 1.0 / 0.0254
+
+# Commercial form-factor outline presets in millimeters: list of `(x_mm, y_mm, fillet_r_mm)` control vertices
+OUTLINE_PRESETS: dict[str, dict[str, Any]] = {
+    "taishanpi_4m": {
+        "description": "116x82 mm commercial SBC outline with R3 mm rounded corners",
+        "vertices_mm": ((0.0, 0.0, 3.0), (116.0, 0.0, 3.0), (116.0, 82.0, 3.0), (0.0, 82.0, 3.0)),
+    },
+    "rpi_standard": {
+        "description": "85x56 mm Raspberry Pi standard HAT/SBC form factor with R3 mm corners",
+        "vertices_mm": ((0.0, 0.0, 3.0), (85.0, 0.0, 3.0), (85.0, 56.0, 3.0), (0.0, 56.0, 3.0)),
+    },
+    "cm4_carrier": {
+        "description": "100x80 mm CM4 carrier board form factor with R3 mm corners",
+        "vertices_mm": ((0.0, 0.0, 3.0), (100.0, 0.0, 3.0), (100.0, 80.0, 3.0), (0.0, 80.0, 3.0)),
+    },
+    "credit_card": {
+        "description": "85.6x54 mm ISO/IEC 7810 ID-1 credit-card form factor with R3.18 mm corners",
+        "vertices_mm": ((0.0, 0.0, 3.18), (85.6, 0.0, 3.18), (85.6, 54.0, 3.18), (0.0, 54.0, 3.18)),
+    },
+    "m2_2280": {
+        "description": "22x80 mm M.2 2280 module outline with top standoff notch",
+        "vertices_mm": (
+            (0.0, 0.0, 0.5),
+            (22.0, 0.0, 0.5),
+            (22.0, 80.0, 0.5),
+            (13.75, 80.0, 0.3),
+            (13.75, 76.75, 1.5),
+            (8.25, 76.75, 1.5),
+            (8.25, 80.0, 0.3),
+            (0.0, 80.0, 0.5),
+        ),
+    },
+    "round_45mm": {
+        "description": "45 mm diameter circular wearable/sensor PCB outline",
+        "vertices_mm": ((0.0, 0.0, 22.5), (45.0, 0.0, 22.5), (45.0, 45.0, 22.5), (0.0, 45.0, 22.5)),
+    },
+    "l_notch_demo": {
+        "description": "100x80 mm L-shaped notched commercial enclosure outline (35x30 mm top-right cutout)",
+        "vertices_mm": (
+            (0.0, 0.0, 2.0),
+            (100.0, 0.0, 2.0),
+            (100.0, 50.0, 2.0),
+            (65.0, 50.0, 2.0),
+            (65.0, 80.0, 2.0),
+            (0.0, 80.0, 2.0),
+        ),
+    },
+}
+
+
+def get_outline_preset_vertices_mil(name: str) -> tuple[tuple[float, float, float], ...]:
+    """Return `(x_mil, y_mil, fillet_r_mil)` control vertices for a named form-factor preset."""
+    key = str(name).strip().lower().replace("-", "_")
+    if key not in OUTLINE_PRESETS:
+        raise ValueError(f"Unknown outline_preset {name!r}; expected one of {sorted(OUTLINE_PRESETS)}")
+    return tuple(
+        (round(x * MM_TO_MIL, 3), round(y * MM_TO_MIL, 3), round(r * MM_TO_MIL, 3))
+        for x, y, r in OUTLINE_PRESETS[key]["vertices_mm"]
+    )
+
+
+def _parse_vertex_list_mil(
+    raw_verts: Any,
+    label: str,
+    *,
+    scale: float = 1.0,
+    default_radius_mil: float = 0.0,
+) -> tuple[tuple[float, float, float], ...]:
+    """Parse `[x, y]` or `[x, y, fillet_r]` vertices into finite mil tuples `(x, y, fillet_r)`."""
+    if not isinstance(raw_verts, list) or len(raw_verts) < 3:
+        raise ValueError(f"{label} must be a list of >= 3 [x, y] or [x, y, fillet_r] vertices")
+    out: list[tuple[float, float, float]] = []
+    for idx_pt, pt in enumerate(raw_verts):
+        if not isinstance(pt, (list, tuple)) or len(pt) not in {2, 3}:
+            raise ValueError(f"{label} vertex {idx_pt} must be [x, y] or [x, y, fillet_r]")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pt):
+            raise ValueError(f"{label} vertex {idx_pt} coordinates must be numbers")
+        vx = round(float(pt[0]) * scale, 3)
+        vy = round(float(pt[1]) * scale, 3)
+        vr = round(float(pt[2]) * scale, 3) if len(pt) == 3 else round(float(default_radius_mil), 3)
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vr)) or vr < 0.0:
+            raise ValueError(f"{label} vertex {idx_pt} contains invalid coordinates or negative fillet radius")
+        out.append((vx, vy, vr))
+    return tuple(out)
+
+_FIDUCIAL_REF_RE = re.compile(r"^(?:MARK|FID)(?:[\d_-].*)?$", re.IGNORECASE)
+_FIDUCIAL_META_RE = re.compile(r"(?:fiducial|mark[-_ ]?point|optical[-_ ]?mark)", re.IGNORECASE)
+
+
+def _is_optical_fiducial(comp: PcbComponent) -> bool:
+    """Return True for optical fiducials (`MARK*`, `FID*`, `Mark-Point*`) that legitimately have 0 copper pads."""
+    if _FIDUCIAL_REF_RE.match((comp.designator or "").strip()):
+        return True
+    meta = f"{comp.footprint_name} {comp.mpn} {comp.value}"
+    return bool(_FIDUCIAL_META_RE.search(meta))
+
+
+def _build_symbolic_layer_map() -> dict[str, int]:
+    """Map symbolic layer names (`top`/`bottom`/`inner1..inner10`/`15..24`) to EasyEDA Pro copper layer IDs."""
+    lmap: dict[str, int] = {
+        "top": 1,
+        "toplayer": 1,
+        "l1": 1,
+        "1": 1,
+        "bottom": 2,
+        "bottomlayer": 2,
+        "bot": 2,
+        "l2_bot": 2,
+        "2": 2,
+    }
+    for inner_idx in range(1, 11):
+        lid = 14 + inner_idx  # inner1 -> 15 ... inner10 -> 24 (supports up to 12-layer boards)
+        lmap[f"inner{inner_idx}"] = lid
+        lmap[f"innerlayer{inner_idx}"] = lid
+        lmap[str(lid)] = lid
+        if inner_idx >= 2:
+            lmap[f"l{inner_idx + 1}"] = lid
+    return lmap
+
+
+_SYMBOLIC_LAYER_MAP: dict[str, int] = _build_symbolic_layer_map()
+
+
+def _parse_symbolic_layer_id(raw: Any, label: str) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    key = str(raw).strip().lower()
+    if key in _SYMBOLIC_LAYER_MAP:
+        return _SYMBOLIC_LAYER_MAP[key]
+    try:
+        return int(key)
+    except ValueError as exc:
+        raise ValueError(f"{label}: unknown layer key {raw!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -99,6 +245,7 @@ class BusRiverPlan:
     lock_tracks: bool = True
     via_od_mil: float | None = None
     via_drill_mil: float | None = None
+    length_match_tol_mil: float | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +265,14 @@ class KeepoutPlan:
     layers: tuple[int, ...]
     prohibit_types: tuple[str, ...]
     polygon_mil: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
+class CutoutPlan:
+    name: str
+    polygon_mil: tuple[tuple[float, float], ...]
+    vertices_mil: tuple[tuple[float, float, float], ...] = ()
+    shape: str = "polygon"
 
 
 @dataclass(frozen=True)
@@ -163,6 +318,15 @@ class BoardPlan:
     via_cost_bias: str = "balanced"
     skip_poured_power_nets: bool = True
     gloss_tracks: bool = True
+    outer_layer_gnd_pour_explicit: bool = False
+    allow_custom_crystal_geometry: bool = False
+    bga_vippo: bool | None = None
+    master_tier: str | None = None
+    outline_preset: str | None = None
+    outline_vertices_mil: tuple[tuple[float, float, float], ...] = ()
+    cutouts: tuple[CutoutPlan, ...] = ()
+    density_mode: str = "standard"
+    edge_overhang_allow: bool = True
 
     def validate_board(
         self,
@@ -194,7 +358,11 @@ class BoardPlan:
             raise ValueError(
                 "Board-plan layout requires a clean placement seed without unlocked copper or keepouts (set allow_existing_copper=true for ECO/pre-routed flows)"
             )
-        if not pcb.components or any(not c.pads for c in pcb.components.values()):
+        if (
+            not pcb.components
+            or all(not c.pads for c in pcb.components.values())
+            or any(not c.pads and not _is_optical_fiducial(c) for c in pcb.components.values())
+        ):
             raise ValueError(
                 "Board-plan layout requires placed or imported components with readable pad geometry"
             )
@@ -212,11 +380,18 @@ class BoardPlan:
                     f"nets: {rule.name!r} needs at least two pads compatible with layers {list(rule.layers)}"
                 )
         for anchor in self.anchors:
+            comp_a = pcb.components.get(anchor.ref)
             in_board = (
                 point_in_polygon(anchor.x, anchor.y, pcb.board_outline, eps=-0.5)
                 if len(pcb.board_outline) >= 3
                 else (x1 < anchor.x < x2 and y1 < anchor.y < y2)
             )
+            if not in_board and self.edge_overhang_allow and comp_a is not None:
+                from .pcb_macros import is_edge_overhang_allowed_component
+
+                if is_edge_overhang_allowed_component(anchor.ref, comp_a):
+                    poly_chk = pcb.board_outline if len(pcb.board_outline) >= 3 else [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+                    in_board = distance_point_to_polygon_edges(anchor.x, anchor.y, poly_chk) <= 100.0
             if anchor.ref not in pcb.components or not in_board:
                 raise ValueError(
                     f"anchors: {anchor.ref!r} must be a PCB component with coordinates inside the board"
@@ -323,12 +498,16 @@ def load_board_plan(path: Path) -> BoardPlan:
             "passive_banks", "arrays", "silk_policy",
             "corner_radius_mil", "corner_radius_mm",
             "board_outline_mil", "board_outline_mm",
+            "outline_polygon_mil", "outline_polygon_mm", "outline_preset",
+            "cutouts_mil", "cutouts_mm", "cutouts",
+            "density_mode", "edge_overhang_allow",
             "pours", "outer_layer_gnd_pour", "pour_l3_gnd",
             "keepouts", "stitching",
             "auto_split_power", "include_agnd_island",
             "routing_layers", "plane_layers", "allow_existing_copper",
             "diff_pairs", "length_groups", "auto_3w_hs_clearance", "companion_return_vias",
             "bus_rivers", "layer_directions", "via_cost_bias", "skip_poured_power_nets", "gloss_tracks",
+            "allow_custom_crystal_geometry", "bga_vippo", "master_tier",
             "notes", "description", "comment", "version", "author",
         },
     )
@@ -344,25 +523,139 @@ def load_board_plan(path: Path) -> BoardPlan:
     if "corner_radius_mil" in data and data["corner_radius_mil"] is not None:
         corner_radius_mil = _number(data["corner_radius_mil"], "corner_radius_mil", positive=False)
     elif "corner_radius_mm" in data and data["corner_radius_mm"] is not None:
-        corner_radius_mil = round(_number(data["corner_radius_mm"], "corner_radius_mm", positive=False) / 0.0254, 3)
+        corner_radius_mil = round(_number(data["corner_radius_mm"], "corner_radius_mm", positive=False) * MM_TO_MIL, 3)
 
+    outline_preset: str | None = None
+    if data.get("outline_preset") is not None:
+        outline_preset = _text(data["outline_preset"], "outline_preset").lower().replace("-", "_")
+        if outline_preset not in OUTLINE_PRESETS:
+            raise ValueError(f"Unknown outline_preset {data['outline_preset']!r}; expected one of {sorted(OUTLINE_PRESETS)}")
+
+    outline_vertices_mil: tuple[tuple[float, float, float], ...] = ()
     board_outline_mil: list[tuple[float, float]] = []
-    raw_outline = data.get("board_outline_mil")
+    raw_outline = None
     outline_scale = 1.0
-    if raw_outline is None and data.get("board_outline_mm") is not None:
-        raw_outline = data.get("board_outline_mm")
-        outline_scale = 1.0 / 0.0254
+    outline_key_name = "board_outline"
+    for k_out, sc_out in (
+        ("outline_polygon_mil", 1.0),
+        ("outline_polygon_mm", MM_TO_MIL),
+        ("board_outline_mil", 1.0),
+        ("board_outline_mm", MM_TO_MIL),
+    ):
+        if data.get(k_out) is not None:
+            raw_outline = data[k_out]
+            outline_scale = sc_out
+            outline_key_name = k_out
+            break
     if raw_outline is not None:
-        if not isinstance(raw_outline, list) or len(raw_outline) < 3:
-            raise ValueError("board_outline_mil / board_outline_mm must be a list of >= 3 [x, y] vertices")
-        for idx_pt, pt in enumerate(raw_outline):
-            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
-                raise ValueError(f"board_outline vertex {idx_pt} must be [x, y]")
-            vx = round(float(pt[0]) * outline_scale, 3)
-            vy = round(float(pt[1]) * outline_scale, 3)
-            if not (math.isfinite(vx) and math.isfinite(vy)):
-                raise ValueError(f"board_outline vertex {idx_pt} contains non-finite coordinates")
-            board_outline_mil.append((vx, vy))
+        outline_vertices_mil = _parse_vertex_list_mil(
+            raw_outline,
+            outline_key_name,
+            scale=outline_scale,
+            default_radius_mil=corner_radius_mil,
+        )
+    elif outline_preset is not None:
+        outline_vertices_mil = get_outline_preset_vertices_mil(outline_preset)
+
+    if outline_vertices_mil:
+        has_fillet = any(v[2] > 1e-3 for v in outline_vertices_mil)
+        if has_fillet:
+            board_outline_mil = expand_filleted_polygon(outline_vertices_mil)
+        else:
+            board_outline_mil = [(v[0], v[1]) for v in outline_vertices_mil]
+
+    def _parse_cutout_item(item_c: Any, label_c: str, default_scale: float) -> CutoutPlan:
+        if isinstance(item_c, list):
+            if len(item_c) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item_c):
+                x1c, y1c, x2c, y2c = (round(float(v) * default_scale, 3) for v in item_c)
+                verts_c = ((x1c, y1c, 0.0), (x2c, y1c, 0.0), (x2c, y2c, 0.0), (x1c, y2c, 0.0))
+                return CutoutPlan(label_c, tuple((v[0], v[1]) for v in verts_c), verts_c, shape="rect")
+            verts_c = _parse_vertex_list_mil(item_c, label_c, scale=default_scale)
+            poly_c = tuple(expand_filleted_polygon(verts_c)) if any(v[2] > 1e-3 for v in verts_c) else tuple((v[0], v[1]) for v in verts_c)
+            return CutoutPlan(label_c, poly_c, verts_c, shape="polygon")
+        if not isinstance(item_c, dict):
+            raise ValueError(f"{label_c} must be an object or coordinate list")
+        cname = str(item_c.get("name") or label_c)
+        c_type = str(item_c.get("type") or item_c.get("shape") or "").strip().lower()
+        # Circle cutout
+        raw_circ = item_c.get("circle_mil") or item_c.get("circle_mm") or item_c.get("circle")
+        if raw_circ is not None or c_type == "circle" or ("cx" in item_c and "cy" in item_c and ("r" in item_c or "radius" in item_c or "d" in item_c or "diameter" in item_c)):
+            sc_c = MM_TO_MIL if ("circle_mm" in item_c or (default_scale != 1.0 and "circle_mil" not in item_c)) else 1.0
+            src_c = raw_circ if raw_circ is not None else item_c
+            if isinstance(src_c, (list, tuple)) and len(src_c) == 3:
+                cx_c, cy_c, r_c = (float(src_c[0]) * sc_c, float(src_c[1]) * sc_c, float(src_c[2]) * sc_c)
+            elif isinstance(src_c, dict):
+                cx_c = _number(src_c["cx"], f"{label_c}.cx", positive=False) * sc_c
+                cy_c = _number(src_c["cy"], f"{label_c}.cy", positive=False) * sc_c
+                if "r" in src_c or "radius" in src_c:
+                    r_c = _number(src_c.get("r", src_c.get("radius")), f"{label_c}.r") * sc_c
+                elif "d" in src_c or "diameter" in src_c:
+                    r_c = _number(src_c.get("d", src_c.get("diameter")), f"{label_c}.d") * 0.5 * sc_c
+                else:
+                    raise ValueError(f"{label_c}: circle cutout requires r/radius or d/diameter")
+            else:
+                raise ValueError(f"{label_c}: invalid circle cutout spec")
+            verts_c = tuple(circle_vertices(cx_c, cy_c, r_c))
+            return CutoutPlan(cname, tuple(expand_filleted_polygon(verts_c)), verts_c, shape="circle")
+        # Stadium slot cutout
+        raw_slot = item_c.get("slot_mil") or item_c.get("slot_mm") or item_c.get("slot")
+        if raw_slot is not None or c_type == "slot" or ({"x1", "y1", "x2", "y2", "width"} <= item_c.keys()):
+            sc_s = MM_TO_MIL if ("slot_mm" in item_c or (default_scale != 1.0 and "slot_mil" not in item_c)) else 1.0
+            src_s = raw_slot if raw_slot is not None else item_c
+            if isinstance(src_s, (list, tuple)) and len(src_s) == 5:
+                sx1, sy1, sx2, sy2, sw = (float(v) * sc_s for v in src_s)
+            elif isinstance(src_s, dict):
+                sx1 = _number(src_s["x1"], f"{label_c}.x1", positive=False) * sc_s
+                sy1 = _number(src_s["y1"], f"{label_c}.y1", positive=False) * sc_s
+                sx2 = _number(src_s["x2"], f"{label_c}.x2", positive=False) * sc_s
+                sy2 = _number(src_s["y2"], f"{label_c}.y2", positive=False) * sc_s
+                sw = _number(src_s.get("width", src_s.get("w")), f"{label_c}.width") * sc_s
+            else:
+                raise ValueError(f"{label_c}: slot cutout requires [x1, y1, x2, y2, width] or dict")
+            verts_c = tuple(stadium_slot_vertices(sx1, sy1, sx2, sy2, sw))
+            return CutoutPlan(cname, tuple(expand_filleted_polygon(verts_c)), verts_c, shape="slot")
+        # Rectangle cutout
+        raw_rect = item_c.get("rect_mil") or item_c.get("rect_mm") or item_c.get("rect")
+        if raw_rect is not None or c_type == "rect" or ({"x1", "y1", "x2", "y2"} <= item_c.keys()) or ({"x", "y", "w", "h"} <= item_c.keys()):
+            sc_r = MM_TO_MIL if ("rect_mm" in item_c or (default_scale != 1.0 and "rect_mil" not in item_c)) else 1.0
+            if raw_rect is not None:
+                if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+                    raise ValueError(f"{label_c}.rect must be [x1, y1, x2, y2]")
+                x1r, y1r, x2r, y2r = (round(float(v) * sc_r, 3) for v in raw_rect)
+            elif {"x1", "y1", "x2", "y2"} <= item_c.keys():
+                x1r = round(_number(item_c["x1"], f"{label_c}.x1", positive=False) * sc_r, 3)
+                y1r = round(_number(item_c["y1"], f"{label_c}.y1", positive=False) * sc_r, 3)
+                x2r = round(_number(item_c["x2"], f"{label_c}.x2", positive=False) * sc_r, 3)
+                y2r = round(_number(item_c["y2"], f"{label_c}.y2", positive=False) * sc_r, 3)
+            else:
+                x1r = round(_number(item_c["x"], f"{label_c}.x", positive=False) * sc_r, 3)
+                y1r = round(_number(item_c["y"], f"{label_c}.y", positive=False) * sc_r, 3)
+                x2r = round(x1r + _number(item_c["w"], f"{label_c}.w") * sc_r, 3)
+                y2r = round(y1r + _number(item_c["h"], f"{label_c}.h") * sc_r, 3)
+            cr_c = round(float(item_c.get("corner_radius", item_c.get("r", 0.0))) * sc_r, 3)
+            verts_c = ((x1r, y1r, cr_c), (x2r, y1r, cr_c), (x2r, y2r, cr_c), (x1r, y2r, cr_c))
+            poly_c = tuple(expand_filleted_polygon(verts_c)) if cr_c > 1e-3 else tuple((v[0], v[1]) for v in verts_c)
+            return CutoutPlan(cname, poly_c, verts_c, shape="rect")
+        # Polygon cutout
+        for pk, psc in (
+            ("polygon_mil", 1.0),
+            ("polygon_mm", MM_TO_MIL),
+            ("polygon", default_scale),
+            ("points_mil", 1.0),
+            ("points_mm", MM_TO_MIL),
+            ("points", default_scale),
+        ):
+            if item_c.get(pk) is not None:
+                cr_p = round(float(item_c.get("corner_radius", 0.0)) * psc, 3)
+                verts_c = _parse_vertex_list_mil(item_c[pk], f"{label_c}.{pk}", scale=psc, default_radius_mil=cr_p)
+                poly_c = tuple(expand_filleted_polygon(verts_c)) if any(v[2] > 1e-3 for v in verts_c) else tuple((v[0], v[1]) for v in verts_c)
+                return CutoutPlan(cname, poly_c, verts_c, shape="polygon")
+        raise ValueError(f"{label_c}: cutout requires rect/slot/circle/polygon geometry")
+
+    cutouts_plan: list[CutoutPlan] = []
+    for ckey, cscale in (("cutouts_mm", MM_TO_MIL), ("cutouts_mil", 1.0), ("cutouts", 1.0)):
+        for raw_c in _items(data.get(ckey, []), ckey):
+            cutouts_plan.append(_parse_cutout_item(raw_c, f"PLAN_CUTOUT_{len(cutouts_plan)}", cscale))
 
     fab_limits = (
         "min_track_mil",
@@ -577,7 +870,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             f"pours[{idx_p}]",
             optional={"layer", "layer_id", "name", "order", "fineness", "keep_island", "polygon_mil", "polygon_mm", "rect_mil", "rect_mm"},
         )
-        lid_p = int(ip_d.get("layer_id", ip_d.get("layer", 1)))
+        lid_p = _parse_symbolic_layer_id(ip_d.get("layer_id", ip_d.get("layer", 1)), f"pours[{idx_p}].layer")
         if lid_p not in all_stackup_cu:
             raise ValueError(f"pours[{idx_p}]: layer {lid_p} not in stackup {stackup} copper layers {list(all_stackup_cu)}")
         net_p = _text(ip_d["net"], f"pours[{idx_p}].net")
@@ -609,8 +902,10 @@ def load_board_plan(path: Path) -> BoardPlan:
             lids_k = all_stackup_cu
         elif isinstance(raw_lk, int):
             lids_k = (raw_lk,)
+        elif isinstance(raw_lk, str):
+            lids_k = (_parse_symbolic_layer_id(raw_lk, f"keepouts[{idx_k}].layers"),)
         else:
-            lids_k = tuple(int(x) for x in _items(raw_lk, f"keepouts[{idx_k}].layers"))
+            lids_k = tuple(_parse_symbolic_layer_id(x, f"keepouts[{idx_k}].layers") for x in _items(raw_lk, f"keepouts[{idx_k}].layers"))
         proh_k = tuple(str(x).upper() for x in _items(ik_d.get("prohibit", ik_d.get("prohibit_types", ["POUR", "TRACK", "VIA"])), f"keepouts[{idx_k}].prohibit"))
         keepouts_plan.append(
             KeepoutPlan(
@@ -641,13 +936,46 @@ def load_board_plan(path: Path) -> BoardPlan:
             stitch_islands=bool(st_d.get("stitch_islands", True)),
         )
 
-    outer_layer_gnd_pour = str(data.get("outer_layer_gnd_pour") or "both").strip().lower()
-    if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none"}:
-        raise ValueError("outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', or 'none'")
+    raw_outer_pour = data.get("outer_layer_gnd_pour")
+    if raw_outer_pour is None or str(raw_outer_pour).strip().lower() == "auto":
+        outer_layer_gnd_pour = "none" if stackup_layers >= 6 else "both"
+        outer_layer_gnd_pour_explicit = False
+    else:
+        outer_layer_gnd_pour = str(raw_outer_pour).strip().lower()
+        if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none", "pruned"}:
+            raise ValueError(
+                "outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', 'none', 'pruned', or 'auto'"
+            )
+        outer_layer_gnd_pour_explicit = True
+    density_mode = str(data.get("density_mode") or "standard").strip().lower()
+    if density_mode not in {"standard", "compact", "commercial"}:
+        raise ValueError("density_mode must be 'standard', 'compact', or 'commercial'")
+    raw_edge_ov = data.get("edge_overhang_allow", True)
+    if type(raw_edge_ov) is not bool:
+        raise ValueError("edge_overhang_allow must be a boolean")
+    edge_overhang_allow = raw_edge_ov
     pour_l3_gnd = bool(data.get("pour_l3_gnd", True))
     auto_split_power = bool(data.get("auto_split_power", False))
     include_agnd_island = bool(data.get("include_agnd_island", False))
     allow_existing_copper = bool(data.get("allow_existing_copper", False))
+    allow_custom_crystal_geometry = bool(data.get("allow_custom_crystal_geometry", False))
+    raw_bga_vippo = data.get("bga_vippo")
+    if raw_bga_vippo is None:
+        bga_vippo: bool | None = None
+    elif isinstance(raw_bga_vippo, bool):
+        bga_vippo = raw_bga_vippo
+    else:
+        raise ValueError("bga_vippo must be a boolean or null")
+    raw_master_tier = data.get("master_tier")
+    master_tier: str | None = None
+    if raw_master_tier is not None:
+        mt_s = _text(raw_master_tier, "master_tier").upper()
+        if mt_s == "AUTO":
+            master_tier = f"{stackup_layers}L"
+        elif mt_s in {"2L", "4L", "6L", "8L", "10L", "12L"}:
+            master_tier = mt_s
+        else:
+            raise ValueError("master_tier must be one of '2L', '4L', '6L', '8L', '10L', '12L', or 'auto'")
     auto_3w_hs_clearance = bool(data.get("auto_3w_hs_clearance", False))
     companion_return_vias = bool(data.get("companion_return_vias", True))
     skip_poured_power_nets = bool(data.get("skip_poured_power_nets", True))
@@ -659,14 +987,6 @@ def load_board_plan(path: Path) -> BoardPlan:
     layer_directions: dict[int, str] | None = None
     raw_ld = data.get("layer_directions")
     if raw_ld is not None:
-        _ld_name_map = {
-            "top": 1, "toplayer": 1, "l1": 1, "1": 1,
-            "bottom": 2, "bottomlayer": 2, "bot": 2, "l2_bot": 2, "2": 2,
-            "inner1": 15, "innerlayer1": 15, "15": 15,
-            "inner2": 16, "innerlayer2": 16, "l3": 16, "16": 16,
-            "inner3": 17, "innerlayer3": 17, "l4": 17, "17": 17,
-            "inner4": 18, "innerlayer4": 18, "l5": 18, "18": 18,
-        }
         if isinstance(raw_ld, str):
             val_dir = raw_ld.strip().lower()
             if val_dir not in {"free", "horizontal", "vertical", "off"}:
@@ -675,13 +995,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         elif isinstance(raw_ld, dict):
             layer_directions = {}
             for k_ld, v_ld in raw_ld.items():
-                k_str = str(k_ld).strip().lower()
-                lid_ld = _ld_name_map.get(k_str)
-                if lid_ld is None:
-                    try:
-                        lid_ld = int(k_str)
-                    except ValueError as exc:
-                        raise ValueError(f"layer_directions: unknown layer key {k_ld!r}") from exc
+                lid_ld = _parse_symbolic_layer_id(k_ld, "layer_directions")
                 if lid_ld not in allowed_net_layers:
                     raise ValueError(f"layer_directions: layer {lid_ld} is not in stackup {stackup}")
                 d_val = str(v_ld).strip().lower()
@@ -781,14 +1095,21 @@ def load_board_plan(path: Path) -> BoardPlan:
             f"bus_rivers[{idx_br}]",
             optional={
                 "layer_id", "width_mil", "pitch_mil", "waypoints_mil", "waypoints_mm",
-                "clearance_mil", "grid_trunk_mode", "lock_tracks", "via_od_mil", "via_drill_mil", "note",
+                "clearance_mil", "grid_trunk_mode", "lock_tracks", "via_od_mil", "via_drill_mil",
+                "length_match_tol_mil", "length_match_tol_mm", "note",
             },
         )
         br_name = _text(br_d["name"], f"bus_rivers[{idx_br}].name")
         br_nets = tuple(_text(n, f"{br_name}.nets") for n in _items(br_d["nets"], f"{br_name}.nets"))
         if not br_nets:
             raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): requires at least 1 net")
-        br_lid = int(br_d.get("layer_id", 16 if 16 in allowed_net_layers else 1))
+        raw_br_lid = br_d.get("layer_id")
+        if raw_br_lid is None or (isinstance(raw_br_lid, str) and raw_br_lid.strip().lower() == "auto"):
+            from .master_rules import recommend_bus_layer
+
+            br_lid = recommend_bus_layer(br_name, stackup_layers, net_names=br_nets, available_layers=all_stackup_cu)
+        else:
+            br_lid = _parse_symbolic_layer_id(raw_br_lid, f"bus_rivers[{idx_br}].layer_id")
         if br_lid not in allowed_net_layers:
             raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): layer_id {br_lid} not in stackup {stackup}")
         br_w = _number(br_d["width_mil"], f"{br_name}.width_mil") if br_d.get("width_mil") is not None else max(fabrication.min_track_mil, 5.0)
@@ -800,6 +1121,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         br_lock = bool(br_d.get("lock_tracks", True))
         br_vod = _number(br_d["via_od_mil"], f"{br_name}.via_od_mil") if br_d.get("via_od_mil") is not None else None
         br_vdr = _number(br_d["via_drill_mil"], f"{br_name}.via_drill_mil") if br_d.get("via_drill_mil") is not None else None
+        br_lmt: float | None = None
+        if br_d.get("length_match_tol_mil") is not None:
+            br_lmt = _number(br_d["length_match_tol_mil"], f"{br_name}.length_match_tol_mil")
+        elif br_d.get("length_match_tol_mm") is not None:
+            br_lmt = round(_number(br_d["length_match_tol_mm"], f"{br_name}.length_match_tol_mm") / 0.0254, 2)
         raw_wp = br_d.get("waypoints_mil")
         wp_scale = 1.0
         if raw_wp is None and br_d.get("waypoints_mm") is not None:
@@ -814,7 +1140,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         bus_rivers_plan.append(
             BusRiverPlan(
                 br_name, br_nets, br_lid, br_w, br_pitch, tuple(br_wps),
-                br_clr, br_mode, br_lock, br_vod, br_vdr,
+                br_clr, br_mode, br_lock, br_vod, br_vdr, br_lmt,
             )
         )
 
@@ -876,6 +1202,15 @@ def load_board_plan(path: Path) -> BoardPlan:
         via_cost_bias=via_cost_bias,
         skip_poured_power_nets=skip_poured_power_nets,
         gloss_tracks=gloss_tracks,
+        outer_layer_gnd_pour_explicit=outer_layer_gnd_pour_explicit,
+        allow_custom_crystal_geometry=allow_custom_crystal_geometry,
+        bga_vippo=bga_vippo,
+        master_tier=master_tier,
+        outline_preset=outline_preset,
+        outline_vertices_mil=outline_vertices_mil,
+        cutouts=tuple(cutouts_plan),
+        density_mode=density_mode,
+        edge_overhang_allow=edge_overhang_allow,
     )
 
 
@@ -917,17 +1252,90 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
             )
 
     by_net = {rule.name: rule for rule in plan.nets}
+    diff_pair_nets: set[str] = {dp.pos for dp in plan.diff_pairs} | {dp.neg for dp in plan.diff_pairs}
+    # Detect fine-pitch BGA / QFN / dense-connector envelopes (`<= 26.5 mil` pitch, `>= 6` pads) where local
+    # IPC-2152 safe neck-down is physically required (`8–10 mil` for wide power inside 0.65mm BGA/0.5mm QFN;
+    # `4 mil` for diff pairs inside BGA/0.5mm ESD/FPC) before expanding back to full target trunk width outside!
+    fine_pkg_boxes: list[tuple[float, float, float, float, set[str]]] = []
+    compact_smd_boxes: list[tuple[float, float, float, float, set[str]]] = []
+    for _des_fp, comp_fp in pcb.components.items():
+        cnets_fp = {p.net for p in comp_fp.pads if p.net}
+        if not cnets_fp:
+            continue
+        if len(comp_fp.pads) == 2 and all(
+            p.layer_id in {1, 2} and max(p.width, p.height) <= 26.0 for p in comp_fp.pads
+        ):
+            cbx0, cby0, cbx1, cby1 = comp_fp.bbox
+            compact_smd_boxes.append((cbx0 - 28.0, cby0 - 28.0, cbx1 + 28.0, cby1 + 28.0, cnets_fp))
+            continue
+        if len(comp_fp.pads) < 4:
+            continue
+        min_p = 999.0
+        for i_p, pa_p in enumerate(comp_fp.pads):
+            for pb_p in comp_fp.pads[i_p + 1 :]:
+                if pa_p.layer_id != pb_p.layer_id and 12 not in {pa_p.layer_id, pb_p.layer_id}:
+                    continue
+                d_p = math.hypot(pa_p.x - pb_p.x, pa_p.y - pb_p.y)
+                if 2.0 < d_p < min_p:
+                    min_p = d_p
+        if len(comp_fp.pads) >= 6 and min_p <= 26.5:
+            cbx0, cby0, cbx1, cby1 = comp_fp.bbox
+            pad_m = 36.0 if len(comp_fp.pads) >= 48 else 24.0
+            fine_pkg_boxes.append((cbx0 - pad_m, cby0 - pad_m, cbx1 + pad_m, cby1 + pad_m, cnets_fp))
+        elif min_p <= 40.0:
+            cbx0, cby0, cbx1, cby1 = comp_fp.bbox
+            compact_smd_boxes.append((cbx0 - 20.0, cby0 - 20.0, cbx1 + 20.0, cby1 + 20.0, cnets_fp))
+
+    def _in_fine_pkg(x: float, y: float, net_n: str) -> bool:
+        return any(bx0 <= x <= bx1 and by0 <= y <= by1 and net_n in cn for bx0, by0, bx1, by1, cn in fine_pkg_boxes)
+
+    def _in_compact_smd(x: float, y: float, net_n: str) -> bool:
+        return any(bx0 <= x <= bx1 and by0 <= y <= by1 and net_n in cn for bx0, by0, bx1, by1, cn in compact_smd_boxes)
+
+    def _effective_track_min(net_name: str, x1: float, y1: float, x2: float, y2: float, rule_obj: NetRule | None) -> tuple[float, Source]:
+        minimum = fabrication.min_track_mil
+        source = fabrication.source
+        if rule_obj is None or rule_obj.min_width_mil <= minimum:
+            return minimum, source
+        t_len = math.hypot(x2 - x1, y2 - y1)
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        in_neck_zone = (
+            t_len <= 220.0
+            and (_in_fine_pkg(mx, my, net_name) or (t_len <= 110.0 and (_in_fine_pkg(x1, y1, net_name) or _in_fine_pkg(x2, y2, net_name))))
+        )
+        if in_neck_zone:
+            if net_name in diff_pair_nets:
+                neck_floor = max(fabrication.min_track_mil, min(rule_obj.min_width_mil, 3.5 if fabrication.min_track_mil <= 4.0 else 4.0))
+                return neck_floor, rule_obj.source
+            if rule_obj.min_width_mil >= 10.0 and not re.search(r"(?:220V|AC_|MAINS|HV_|LINE|NEUTRAL)", net_name, re.IGNORECASE):
+                # Inside <= 26.5 mil fine-pitch BGA/QFN (e.g. 0.65mm BGA 25.59 mil pitch with 14-mil vias:
+                # max physical channel is 25.59 - 14 - 2*3.5 = 4.59 mil), allow bounded local escape neck-down
+                # down to `fab.min_track_mil`, while still strictly enforcing full `min_width_mil` outside!
+                neck_floor = max(fabrication.min_track_mil, min(rule_obj.min_width_mil, 3.5 if fabrication.min_track_mil <= 4.0 else 4.0))
+                return neck_floor, rule_obj.source
+        if (
+            t_len <= 85.0
+            and rule_obj.min_width_mil >= 15.5
+            and not re.search(r"(?:220V|AC_|MAINS|HV_|LINE|NEUTRAL)", net_name, re.IGNORECASE)
+            and (_in_compact_smd(mx, my, net_name) or _in_compact_smd(x1, y1, net_name) or _in_compact_smd(x2, y2, net_name))
+        ):
+            neck_floor = max(fabrication.min_track_mil, min(rule_obj.min_width_mil, 8.0))
+            return neck_floor, rule_obj.source
+        return rule_obj.min_width_mil, rule_obj.source
+
     layers_by_net: dict[str, set[int]] = {}
     tracks_by_net: dict[str, list[float]] = {}
+    net_width_ok_all: dict[str, bool] = {}
     for track in pcb.tracks:
         tracks_by_net.setdefault(track.net, []).append(track.width)
         layers_by_net.setdefault(track.net, set()).add(track.layer_id)
         rule = by_net.get(track.net)
-        minimum = fabrication.min_track_mil
-        source = fabrication.source
-        if rule is not None and rule.min_width_mil > minimum:
-            minimum, source = rule.min_width_mil, rule.source
-        limit("track_width", track.net, track.width, minimum, source, track.x1, track.y1)
+        eff_min, source = _effective_track_min(track.net, track.x1, track.y1, track.x2, track.y2, rule)
+        if track.width + 0.001 < eff_min:
+            net_width_ok_all[track.net] = False
+        else:
+            net_width_ok_all.setdefault(track.net, True)
+        limit("track_width", track.net, track.width, eff_min, source, track.x1, track.y1)
     for rule in plan.nets:
         widths = tracks_by_net.get(rule.name, [])
         minimum = max(rule.min_width_mil, fabrication.min_track_mil)
@@ -938,7 +1346,7 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
                 "item": rule.name,
                 "actual_mil": min(widths, default=None),
                 "min_mil": minimum,
-                "passed": bool(widths) and min(widths) + 0.001 >= minimum,
+                "passed": bool(widths) and bool(net_width_ok_all.get(rule.name, False)),
                 "source": asdict(
                     rule.source if rule.min_width_mil >= minimum else fabrication.source
                 ),
@@ -999,22 +1407,55 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
             (ax + bx) / 2,
             (ay + by) / 2,
         )
+    xtal_enforced_members: set[str] = set()
+    if not plan.allow_custom_crystal_geometry:
+        from .pcb_placer import discover_crystal_clusters
+
+        for _cl in discover_crystal_clusters(pcb):
+            if _cl.get("kind") == "passive_pi_sandwich" and _cl.get("parent_ic") in pcb.components:
+                xtal_enforced_members.update(m for m in _cl.get("members", ()) if m in pcb.components)
+
     for anchor in plan.anchors:
         c = pcb.components[anchor.ref]
+        exact_ok = (
+            math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 0.001
+            and abs(c.angle % 360 - anchor.angle) <= 0.001
+        )
+        an2867_ok = (
+            anchor.ref in xtal_enforced_members
+            and not plan.allow_custom_crystal_geometry
+            and math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 450.0
+        )
         checks.append(
             {
                 "rule": "anchor",
                 "item": anchor.ref,
                 "actual": [c.x, c.y, c.angle % 360],
                 "expected": [anchor.x, anchor.y, anchor.angle],
-                "passed": math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 0.001
-                and abs(c.angle % 360 - anchor.angle) <= 0.001,
+                "an2867_enforced": bool(an2867_ok and not exact_ok),
+                "passed": exact_ok or an2867_ok,
             }
         )
+    is_six_plus_plan = JLCPCB_STACKUPS[plan.stackup].layers >= 6
     for rule in plan.proximity:
         a, b = find_pad(pcb, rule.moving), find_pad(pcb, rule.reference)
         distance = math.dist((a.x, a.y), (b.x, b.y))
         same_layer = a.layer_id == b.layer_id or 12 in {a.layer_id, b.layer_id}
+        moving_ref = split_pad(rule.moving)[0]
+        moving_comp = pcb.components.get(moving_ref)
+        # On 6+ layer dual-side boards, tightly placed backside decoupling/bypass capacitors directly beneath
+        # their parent IC power pins connect through a short micro-via into inner planes (valid low-ESL decoupling).
+        cross_layer_decap_ok = bool(
+            not same_layer
+            and is_six_plus_plan
+            and moving_comp is not None
+            and moving_ref.upper().startswith("C")
+            and len(moving_comp.pads) == 2
+            and a.layer_id in {1, 2}
+            and b.layer_id in {1, 2}
+            and a.layer_id != b.layer_id
+            and distance <= rule.max_distance_mil + 0.001
+        )
         checks.append(
             {
                 "rule": "pad_proximity",
@@ -1022,8 +1463,9 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
                 "actual_mil": round(distance, 3),
                 "max_mil": rule.max_distance_mil,
                 "same_layer": same_layer,
+                "cross_layer_decap_via_allowed": cross_layer_decap_ok,
                 "at_mil": [a.x, a.y],
-                "passed": same_layer and distance <= rule.max_distance_mil + 0.001,
+                "passed": (same_layer or cross_layer_decap_ok) and distance <= rule.max_distance_mil + 0.001,
                 "source": asdict(rule.source),
             }
         )

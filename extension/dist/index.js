@@ -1,15 +1,23 @@
-// EasyEDA Pro IIFE Runtime Bundle (`edaEsbuildExportName`) — AgentEDA-Flow Companion v3.9.0
+// EasyEDA Pro IIFE Runtime Bundle (`edaEsbuildExportName`) — AgentEDA-Flow Companion v4.0.0
+// Author: Jeason Liu · GitHub: @linxi27667 (https://github.com/linxi27667/agent-eda-flow)
 var edaEsbuildExportName = (() => {
   "use strict";
   const PANEL_ID = "agent-eda-flow-companion-panel";
-  const PANEL_WIDTH = 980;
-  const PANEL_HEIGHT = 700;
+  const PANEL_WIDTH = 410;
+  const PANEL_HEIGHT = 740;
 
   async function openTab(tab, subtitle) {
     const title = subtitle
       ? "AgentEDA-Flow — " + subtitle
-      : "AgentEDA-Flow 硬件工程师全能助手";
-    const htmlPath = "/iframe/index.html?tab=" + encodeURIComponent(tab || "impedance");
+      : "AgentEDA-Flow 硬件工具箱与引擎桥";
+    const targetTab = tab === "copilot" ? "copilot" : (tab === "history" ? "history" : "tools");
+    try {
+      if (typeof eda !== "undefined" && eda.sys_Storage && typeof eda.sys_Storage.setExtensionUserConfig === "function") {
+        await Promise.resolve(eda.sys_Storage.setExtensionUserConfig("aef_initial_tab", targetTab)).catch(() => undefined);
+      }
+    } catch (_err) {
+      // Ignore storage errors
+    }
     try {
       if (typeof eda !== "undefined" && eda.sys_IFrame && typeof eda.sys_IFrame.closeIFrame === "function") {
         await Promise.resolve(eda.sys_IFrame.closeIFrame(PANEL_ID)).catch(() => undefined);
@@ -20,71 +28,109 @@ var edaEsbuildExportName = (() => {
     if (typeof eda === "undefined" || !eda.sys_IFrame || typeof eda.sys_IFrame.openIFrame !== "function") {
       return;
     }
-    await eda.sys_IFrame.openIFrame(htmlPath, PANEL_WIDTH, PANEL_HEIGHT, PANEL_ID, {
+
+    let dynHeight = PANEL_HEIGHT;
+    const opts = {
       title,
       minimizeButton: true,
-      maximizeButton: true
-    });
+      maximizeButton: true,
+      minimizeStyle: "collapsed",
+      grayscaleMask: false
+    };
+    try {
+      if (typeof window !== "undefined") {
+        if (Number(window.innerHeight) > 520) {
+          dynHeight = Math.max(600, Math.min(960, Math.round(window.innerHeight - 92)));
+        }
+        if (Number(window.innerWidth) > 520) {
+          opts.x = Math.max(0, Math.round(window.innerWidth - PANEL_WIDTH));
+          opts.y = 65;
+        }
+      }
+    } catch (_err) {
+      // Ignore viewport query errors
+    }
+
+    // EasyEDA Pro V4 openIFrame requires exact archive member path without query string.
+    await eda.sys_IFrame.openIFrame("/iframe/index.html", PANEL_WIDTH, dynHeight, PANEL_ID, opts);
   }
 
   function activate() {
-    // Lazy activation on menu click; zero background traffic or external permissions required.
+    // Lazy activation on menu click; zero background traffic.
+  }
+
+  async function openTools() {
+    await openTab("tools", "离线体检与快捷工具");
+  }
+
+  async function openCopilot() {
+    await openTab("copilot", "引擎桥接与立创库加速");
+  }
+
+  // Backward-compatible aliases
+  async function openCockpit() {
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openWorkbench() {
-    await openTab("impedance", "硬件工程师全能工作台");
+    await openTab("tools", "离线体检与快捷工具");
+  }
+
+  async function openStudioBridge() {
+    await openTab("copilot", "引擎桥接与立创库加速");
   }
 
   async function openImpedance() {
-    await openTab("impedance", "17套嘉立创叠层阻抗与规则一键灌入");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openPreflight() {
-    await openTab("preflight", "嘉立创免费打样前检与 BOM 省费");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openBomSaver() {
-    await openTab("preflight", "立创基础库 BOM 省费体检");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openQuickAudit() {
-    await openTab("preflight", "PCB 工艺红线与收费微孔修复");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openCraft() {
-    await openTab("craft", "缝合地孔 / 禁布区 / 丝印医生");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openSchAudit() {
-    await openTab("schaudit", "原理图拼写防呆 & board_pins.h 导出");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function openReportLocator() {
-    await openTab("report", "签核报告 JSON 画布定位 & AI 上下文");
+    await openTab("tools", "离线体检与快捷工具");
   }
 
   async function about() {
     const msg = [
-      "AgentEDA-Flow Companion v3.9.0 (MIT)",
+      "AgentEDA-Flow 硬件工具箱与引擎桥 v4.0.0 (MIT)",
+      "Author: Jeason Liu · GitHub: @linxi27667",
       "GitHub: https://github.com/linxi27667/agent-eda-flow",
-      "Showcase: https://linxi27667.github.io/agent-eda-flow/",
       "",
-      "1. 17套嘉立创真实叠层阻抗/CPWG铺铜间隙联动 + 四梯队网络规则一键灌入",
-      "2. 免费打样100x100前检、收费微孔修复、过孔墙孔壁距/反焊盘连槽体检与基础库BOM省费",
-      "3. 尺规正交缝合地孔(含禁布区与内层电源窄颈护航)、晶振/电感L1禁铺框、丝印防压盘扶正与双面端子丝印放大对中",
-      "4. 原理图单端悬空与网名拼写防呆(编辑距离纠错) + 一键导出 C11 board_pins.h",
-      "5. 导入 AgentEDA-Flow 签核报告 JSON 画布飞检定位 & 一键复制 AI 诊断上下文"
+      "• 纯离线零权限硬件工具箱（默认即用，无需 Python/API Key）：一键体检标红与修收费微孔/倒置丝印、22 套叠层阻抗写规则、避障地孔/禁铺区/排针标脚、原理图防呆与 board_pins.h 导出，支持全操作回退。",
+      "• 可选本机引擎桥接（仅回环 127.0.0.1 + X-AEF-Token）：立创官方库 1 秒直连反向 RPC 加速桥、双向 .epro2 同步、53 工具引擎 P1–P15 深度体检与 4 层规则 PCB 流水线（禁用原生自动布线与盲猜手绘）。"
     ].join("\n");
     if (typeof eda !== "undefined" && eda.sys_Dialog && typeof eda.sys_Dialog.showInformationMessage === "function") {
-      eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 伴生扩展");
+      eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 硬件工具箱与引擎桥");
     } else if (typeof eda !== "undefined" && eda.sys_ToastMessage && typeof eda.sys_ToastMessage.showMessage === "function") {
-      eda.sys_ToastMessage.showMessage("AgentEDA-Flow Companion v3.9.0 (MIT)");
+      eda.sys_ToastMessage.showMessage("AgentEDA-Flow v4.0.0 (MIT) · @linxi27667");
     }
   }
 
   return {
     activate,
+    openTools,
+    openCopilot,
+    openCockpit,
     openWorkbench,
+    openStudioBridge,
     openImpedance,
     openPreflight,
     openBomSaver,

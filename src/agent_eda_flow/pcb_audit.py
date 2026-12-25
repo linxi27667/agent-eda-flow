@@ -14,7 +14,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbPad, PcbTrack, load_project_docs, parse_pcb_from_docs
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbPad,
+    PcbTrack,
+    load_project_docs,
+    parse_pcb_from_docs,
+    point_in_polygon,
+)
 
 HV_NET_RE = re.compile(
     r"(220V|AC_[LNAB]|_AC_[ABLN]|AC_COM|AC_NO|AC_NC|AC_LOAD|VAC|MAINS|HV_|RELAY_AC|RLY\d+_AC|"
@@ -35,6 +42,149 @@ def is_hv_net_name(net: str) -> bool:
         return False
     stripped = re.sub(r"^_?(?:RELAY|RLY)_[A-Z0-9_]*?ULN\d+_\d+_", "", net, flags=re.IGNORECASE)
     return bool(HV_NET_RE.search(stripped))
+
+
+# Galvanically isolated domain nets (e.g. GND_ISO_CAN, ISO_5V_485, GNDI1, CAN_H_ISO, VISO_5V)
+# Explicitly uses delimiter boundaries so SPI_MISO / ISO1042_TXD are never falsely flagged.
+ISO_DOMAIN_NET_RE = re.compile(
+    r"(?:^|_)(?:GNDI\d*|GND_?ISO(?:\w*)?|V_?ISO(?:\w*)?|VCC_?ISO(?:\w*)?|VDD_?ISO(?:\w*)?|ISO(?:\d{1,2})?(?:_|$))",
+    re.IGNORECASE,
+)
+_ISO_BUS_TAG_RE = re.compile(
+    r"(?:^|_)(CANFD|CAN\d*|RS485|485\d*|RS232|232\d*|ETH\d*|POE|SPI\d*|UART\d*|I2C\d*|ADC\d*|DAC\d*|CH\d+)(?:_|$)",
+    re.IGNORECASE,
+)
+_ISO_NUM_TAG_RE = re.compile(r"(?:^|_)(?:ISO|GNDI)(\d{1,2})(?:_|$)", re.IGNORECASE)
+_ISO_GENERIC_TOKENS = frozenset(
+    {
+        "GND", "GNDI", "ISO", "VCC", "VDD", "VISO", "V", "PWR", "POWER",
+        "5V", "5V0", "3V3", "3P3", "12V", "24V", "1V8", "2V5", "1V2",
+        "H", "L", "A", "B", "P", "N", "TX", "RX", "TXD", "RXD", "DE", "RE",
+        "BUS", "OUT", "IN", "POS", "NEG", "PLUS", "MINUS",
+    }
+)
+_PRIMARY_GND_NETS = frozenset({"GND", "DGND", "PGND", "VSS", "DVSS"})
+_ANALOG_GND_NETS = frozenset({"AGND", "GNDA", "VSSA", "AVSS"})
+
+
+def classify_isolated_domain(net: str) -> str | None:
+    """Return canonical isolated domain label (e.g. `ISO_CAN`, `ISO_485`, `ISO1`, `ISO`) or None."""
+    n = (net or "").strip()
+    if not n or not ISO_DOMAIN_NET_RE.search(n):
+        return None
+    u = n.upper()
+    m_bus = _ISO_BUS_TAG_RE.search(u)
+    if m_bus:
+        tag = m_bus.group(1)
+        if tag.startswith("RS485"):
+            tag = "485"
+        elif tag.startswith("RS232"):
+            tag = "232"
+        elif tag.startswith("CANFD"):
+            tag = "CAN"
+        return f"ISO_{tag}"
+    m_num = _ISO_NUM_TAG_RE.search(u)
+    if m_num:
+        return f"ISO{m_num.group(1)}"
+    for tok in re.split(r"[_\-\s]+", u):
+        if tok and tok not in _ISO_GENERIC_TOKENS and not re.fullmatch(r"\d+(?:V\d*)?", tok):
+            if tok.startswith("GNDI") and len(tok) > 4:
+                return f"ISO_{tok[4:]}"
+            return f"ISO_{tok}"
+    return "ISO"
+
+
+def detect_isolated_domains(pcb: ParsedPcb) -> dict[str, set[str]]:
+    """Group all detected galvanically isolated nets by canonical isolation domain."""
+    all_nets: set[str] = set(pcb.nets)
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.net:
+                all_nets.add(p.net)
+    for t in pcb.tracks:
+        if t.net:
+            all_nets.add(t.net)
+    for v in (*pcb.vias, *pcb.footprint_vias):
+        if v.net:
+            all_nets.add(v.net)
+    for pr in (*pcb.pours, *getattr(pcb, "fills", ())):
+        if pr.net:
+            all_nets.add(pr.net)
+
+    domains: dict[str, set[str]] = {}
+    for net in all_nets:
+        dom = classify_isolated_domain(net)
+        if dom is not None:
+            domains.setdefault(dom, set()).add(net)
+
+    # Secondary propagation 1: component-level propagation for pure isolated-domain components
+    # (e.g. isolated CAN/RS-485 transceivers like TCAN1044/TJA1051, field-side TVS, termination resistors,
+    # and connectors that have isolated-domain power/GND pins and ZERO primary power/GND/MCU pins).
+    # Galvanic barrier parts (ISO7721/ISO1042/B0505S/EL357N) touch BOTH primary and isolated power/GND
+    # and are strictly excluded from propagating across the barrier.
+    if domains:
+        iso_net_map: dict[str, str] = {n.upper(): dom for dom, ns in domains.items() for n in ns}
+        _primary_seed_re = re.compile(
+            r"^(?:GND|DGND|PGND|VSS|DVSS|AGND|GNDA|VSSA|AVSS|V(?:CC|DD|BUS|BAT|IN|PP|OUT)\w*|MCU_\w*|\+\d+V\w*)$",
+            re.IGNORECASE,
+        )
+        changed_dom = True
+        while changed_dom:
+            changed_dom = False
+            for comp in pcb.components.values():
+                comp_nets = [p.net for p in comp.pads if p.net]
+                if not comp_nets:
+                    continue
+                touched_iso = {iso_net_map[n.upper()] for n in comp_nets if n.upper() in iso_net_map}
+                if len(touched_iso) != 1:
+                    continue
+                dom = next(iter(touched_iso))
+                has_primary_seed = any(
+                    n.upper() not in iso_net_map and bool(_primary_seed_re.match(n.strip()))
+                    for n in comp_nets
+                )
+                if has_primary_seed:
+                    continue
+                for n in comp_nets:
+                    nu = n.upper()
+                    if nu not in iso_net_map:
+                        domains[dom].add(n)
+                        iso_net_map[nu] = dom
+                        changed_dom = True
+
+    # Secondary propagation 2: a field-side signal net (e.g. `RS485_A_BUS` or anonymous `$1N24`
+    # on isolated terminal blocks/TVS/chokes) whose pads ALL sit strictly inside a single
+    # isolated domain's pour polygon(s) physically belongs to that isolated domain, not PRIMARY.
+    if domains:
+        iso_pours_by_dom: dict[str, list[list[tuple[float, float]]]] = {}
+        for pr in (*pcb.pours, *getattr(pcb, "fills", ())):
+            dom = classify_isolated_domain(pr.net)
+            if dom is not None:
+                ppoly = _pour_polygon_or_rect(pr)
+                if ppoly:
+                    iso_pours_by_dom.setdefault(dom, []).append(ppoly)
+        if iso_pours_by_dom:
+            pads_by_net_iso: dict[str, list[tuple[float, float]]] = {}
+            for comp in pcb.components.values():
+                for p in comp.pads:
+                    if p.net:
+                        pads_by_net_iso.setdefault(p.net, []).append((p.x, p.y))
+            already_assigned = {n.upper() for ns in domains.values() for n in ns}
+            for net, pts in pads_by_net_iso.items():
+                nu = net.upper()
+                if nu in already_assigned or nu in _PRIMARY_GND_NETS or nu in _ANALOG_GND_NETS:
+                    continue
+                if not pts:
+                    continue
+                matched_dom: str | None = None
+                for dom, polys in iso_pours_by_dom.items():
+                    if all(any(point_in_polygon(px, py, poly) for poly in polys) for px, py in pts):
+                        matched_dom = dom
+                        break
+                if matched_dom is not None:
+                    domains[matched_dom].add(net)
+                    already_assigned.add(nu)
+    return domains
 VCAP_NET_RE = re.compile(r"(VCAP|VDDCR|PN532_DVDD)", re.IGNORECASE)
 XTAL_NET_RE = re.compile(r"(HSE|LSE|XTAL|OSC_IN|OSC_OUT|XI|XO)", re.IGNORECASE)
 RF_NET_RE = re.compile(r"(?:^(?:ANT_|RF_|NFC_ANT|GNSS_ANT|4G_ANT)|(?:_ANT|_RF_OUT|_RF_FEED|_RF_IN)$)", re.IGNORECASE)
@@ -75,6 +225,99 @@ def _rect_point_gap(rx1: float, ry1: float, rx2: float, ry2: float, px: float, p
 
 def _bboxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
     return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _bbox_gap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    dx = max(a[0] - b[2], b[0] - a[2], 0.0)
+    dy = max(a[1] - b[3], b[1] - a[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _orient2d(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _segs_intersect(
+    ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float
+) -> bool:
+    if max(ax, bx) < min(cx, dx) or max(cx, dx) < min(ax, bx) or max(ay, by) < min(cy, dy) or max(cy, dy) < min(ay, by):
+        return False
+    o1 = _orient2d(ax, ay, bx, by, cx, cy)
+    o2 = _orient2d(ax, ay, bx, by, dx, dy)
+    o3 = _orient2d(cx, cy, dx, dy, ax, ay)
+    o4 = _orient2d(cx, cy, dx, dy, bx, by)
+    if (o1 > 0.0 and o2 < 0.0 or o1 < 0.0 and o2 > 0.0) and (o3 > 0.0 and o4 < 0.0 or o3 < 0.0 and o4 > 0.0):
+        return True
+    return (
+        _seg_point_dist(ax, ay, bx, by, cx, cy) <= 1e-6
+        or _seg_point_dist(ax, ay, bx, by, dx, dy) <= 1e-6
+        or _seg_point_dist(cx, cy, dx, dy, ax, ay) <= 1e-6
+        or _seg_point_dist(cx, cy, dx, dy, bx, by) <= 1e-6
+    )
+
+
+def _seg_seg_dist(
+    ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float
+) -> float:
+    if _segs_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+        return 0.0
+    return min(
+        _seg_point_dist(ax, ay, bx, by, cx, cy),
+        _seg_point_dist(ax, ay, bx, by, dx, dy),
+        _seg_point_dist(cx, cy, dx, dy, ax, ay),
+        _seg_point_dist(cx, cy, dx, dy, bx, by),
+    )
+
+
+def _poly_edges(poly: list[tuple[float, float]]) -> list[tuple[float, float, float, float]]:
+    n = len(poly)
+    if n < 3:
+        return []
+    return [(poly[i][0], poly[i][1], poly[(i + 1) % n][0], poly[(i + 1) % n][1]) for i in range(n)]
+
+
+def _poly_point_dist(poly: list[tuple[float, float]], px: float, py: float) -> float:
+    if len(poly) < 3:
+        return 999999.0
+    if point_in_polygon(px, py, poly):
+        return 0.0
+    return min(_seg_point_dist(ax, ay, bx, by, px, py) for ax, ay, bx, by in _poly_edges(poly))
+
+
+def _poly_seg_dist(poly: list[tuple[float, float]], x1: float, y1: float, x2: float, y2: float) -> float:
+    if len(poly) < 3:
+        return 999999.0
+    if point_in_polygon(x1, y1, poly) or point_in_polygon(x2, y2, poly):
+        return 0.0
+    return min(_seg_seg_dist(ax, ay, bx, by, x1, y1, x2, y2) for ax, ay, bx, by in _poly_edges(poly))
+
+
+def _poly_poly_dist(poly_a: list[tuple[float, float]], poly_b: list[tuple[float, float]]) -> float:
+    if len(poly_a) < 3 or len(poly_b) < 3:
+        return 999999.0
+    if point_in_polygon(poly_a[0][0], poly_a[0][1], poly_b) or point_in_polygon(poly_b[0][0], poly_b[0][1], poly_a):
+        return 0.0
+    ea = _poly_edges(poly_a)
+    eb = _poly_edges(poly_b)
+    best = 999999.0
+    for ax, ay, bx, by in ea:
+        for cx, cy, dx, dy in eb:
+            d = _seg_seg_dist(ax, ay, bx, by, cx, cy, dx, dy)
+            if d < best:
+                best = d
+                if best <= 1e-6:
+                    return 0.0
+    return best
+
+
+def _pour_polygon_or_rect(pr: Any) -> list[tuple[float, float]]:
+    poly = getattr(pr, "polygon", None)
+    if poly and len(poly) >= 3:
+        return list(poly)
+    bx1, by1, bx2, by2 = pr.bbox
+    if bx2 > bx1 and by2 > by1:
+        return [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    return []
 
 
 def detect_hv_nets(pcb: ParsedPcb) -> set[str]:
@@ -137,14 +380,37 @@ def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
             vias_by_net.setdefault(net.upper(), []).append((fv.x, fv.y, max(fv.via_d, fv.hole_d) / 2.0))
 
     pours_by_net: dict[str, list[Any]] = {}
+    all_pours_by_layer: dict[int, list[Any]] = {}
     for pr in pcb.pours:
         net = (pr.net or "").strip()
         if net:
             pours_by_net.setdefault(net.upper(), []).append(pr)
+            all_pours_by_layer.setdefault(pr.layer_id, []).append(pr)
     for fl in getattr(pcb, "fills", ()):
         net = (fl.net or "").strip()
         if net:
             pours_by_net.setdefault(net.upper(), []).append(fl)
+            all_pours_by_layer.setdefault(fl.layer_id, []).append(fl)
+
+    def _pt_in_pour_effective(px: float, py: float, pr_obj: Any, net_key_u: str) -> bool:
+        bx1, by1, bx2, by2 = pr_obj.bbox
+        if not (bx1 - 5.0 <= px <= bx2 + 5.0 and by1 - 5.0 <= py <= by2 + 5.0):
+            return False
+        poly = getattr(pr_obj, "polygon", None)
+        if poly and len(poly) >= 3 and not point_in_polygon(px, py, poly, eps=5.0):
+            return False
+        # Respect same-layer multi-rail split-plane pour priority (`other.order < pr.order` carves out `pr`)
+        pr_ord = int(getattr(pr_obj, "order", 0))
+        for other in all_pours_by_layer.get(pr_obj.layer_id, ()):
+            if other is pr_obj or (other.net or "").strip().upper() == net_key_u:
+                continue
+            if int(getattr(other, "order", 0)) < pr_ord:
+                obx1, oby1, obx2, oby2 = other.bbox
+                if obx1 <= px <= obx2 and oby1 <= py <= oby2:
+                    opoly = getattr(other, "polygon", None)
+                    if not opoly or len(opoly) < 3 or point_in_polygon(px, py, opoly, eps=-1.0):
+                        return False
+        return True
 
     zero_track_nets: list[str] = []
     unrouted_nets: list[str] = []
@@ -199,22 +465,21 @@ def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
         via_off = n_pads + n_trks
         pour_off = n_pads + n_trks + n_vias
 
-        # 1. Pour connectivity (pad/via/track inside pour bbox on matching layer)
+        # 1. Pour connectivity (exact polygon + same-layer priority-order carve-out on matching layer)
         if prlist:
             for pi, pr in enumerate(prlist):
                 pnode = pour_off + pi
-                bx1, by1, bx2, by2 = pr.bbox
                 plid = pr.layer_id
                 for i, p in enumerate(pads):
-                    if (p.layer_id == plid or p.layer_id == 12) and (bx1 - 5.0 <= p.x <= bx2 + 5.0 and by1 - 5.0 <= p.y <= by2 + 5.0):
+                    if (p.layer_id == plid or p.layer_id == 12) and _pt_in_pour_effective(p.x, p.y, pr, net_key):
                         _union(i, pnode)
                 for vi, (vx, vy, _vr) in enumerate(vlist):
-                    if bx1 - 5.0 <= vx <= bx2 + 5.0 and by1 - 5.0 <= vy <= by2 + 5.0:
+                    if _pt_in_pour_effective(vx, vy, pr, net_key):
                         _union(via_off + vi, pnode)
                 for ti, t in enumerate(tlist):
                     if t.layer_id == plid and (
-                        (bx1 - 5.0 <= t.x1 <= bx2 + 5.0 and by1 - 5.0 <= t.y1 <= by2 + 5.0)
-                        or (bx1 - 5.0 <= t.x2 <= bx2 + 5.0 and by1 - 5.0 <= t.y2 <= by2 + 5.0)
+                        _pt_in_pour_effective(t.x1, t.y1, pr, net_key)
+                        or _pt_in_pour_effective(t.x2, t.y2, pr, net_key)
                     ):
                         _union(trk_off + ti, pnode)
 
@@ -333,9 +598,13 @@ def audit_pcb_geometry(
     pcb: ParsedPcb,
     *,
     hv_clearance_mil: float = 100.0,
+    iso_clearance_mil: float = 80.0,
+    inter_iso_clearance_mil: float = 40.0,
     min_free_via_drill_mil: float | None = None,
     min_free_via_diam_mil: float | None = None,
     min_smd_via_dam_mil: float = 5.5,
+    bga_vippo: bool | None = None,
+    board_plan: Any | None = None,
 ) -> dict[str, Any]:
     """Run deterministic industrial/EMC/JLCPCB-SMT & high-speed SoC checks on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
@@ -439,6 +708,258 @@ def audit_pcb_geometry(
                 "Pull back all L1..L4 low-voltage copper/vias >= 100 mil from HV nets and add a 1.6 mm BOARD_CUTOUT slot.",
             )
 
+    # --- Gate P1-ISO: Galvanic Isolation Fieldbus Clearance & Cross-Domain Via Leak Audit (`v5.2`) ---
+    iso_domains = detect_isolated_domains(pcb)
+    iso_net_to_domain: dict[str, str] = {}
+    for dom_k, dom_nets in iso_domains.items():
+        for dn in dom_nets:
+            iso_net_to_domain[dn.upper()] = dom_k
+
+    # P1_DOMAIN_VIA_LEAK: Flag any primary GND via intruding inside AGND or *ISO* pour polygons
+    # (and any AGND / isolated via leaking into an incompatible ground/isolated pour polygon).
+    all_pours_and_fills = [*pcb.pours, *getattr(pcb, "fills", ())]
+    pours_by_layer_iso: dict[int, list[Any]] = {}
+    for pr in all_pours_and_fills:
+        pours_by_layer_iso.setdefault(int(pr.layer_id), []).append(pr)
+
+    def _pour_domain_tag(net_name: str) -> str | None:
+        u = (net_name or "").strip().upper()
+        if not u:
+            return None
+        iso_d = iso_net_to_domain.get(u) or classify_isolated_domain(u)
+        if iso_d is not None:
+            return iso_d
+        if u in _ANALOG_GND_NETS:
+            return "AGND"
+        if u in _PRIMARY_GND_NETS:
+            return "PRIMARY_GND"
+        return None
+
+    iso_domains_with_pours = {
+        tag for pr in all_pours_and_fills if (tag := _pour_domain_tag(pr.net)) and tag.startswith("ISO")
+    }
+
+    domain_via_leak_count = 0
+    seen_via_leaks: set[tuple[str, str, int]] = set()
+    for v_lk in (*pcb.vias, *pcb.footprint_vias):
+        vnet = (v_lk.net or "").strip()
+        if not vnet:
+            continue
+        v_tag = _pour_domain_tag(vnet)
+        if v_tag is None:
+            continue
+        vr = max(0.0, float(v_lk.via_d) * 0.5)
+        for pr in all_pours_and_fills:
+            pnet = (pr.net or "").strip()
+            p_tag = _pour_domain_tag(pnet)
+            if p_tag is None or p_tag == v_tag:
+                continue
+            # Always check primary GND -> AGND/*ISO*, AGND -> *ISO*, and *ISO_A* -> PRIMARY_GND/AGND/*ISO_B*
+            if v_tag == "PRIMARY_GND" and p_tag not in {"AGND"} and not p_tag.startswith("ISO"):
+                continue
+            if v_tag == "AGND" and not p_tag.startswith("ISO"):
+                continue
+            pbx1, pby1, pbx2, pby2 = pr.bbox
+            if not (pbx1 - vr <= v_lk.x <= pbx2 + vr and pby1 - vr <= v_lk.y <= pby2 + vr):
+                continue
+            ppoly = _pour_polygon_or_rect(pr)
+            if not ppoly:
+                continue
+            if not (point_in_polygon(v_lk.x, v_lk.y, ppoly) or _poly_point_dist(ppoly, v_lk.x, v_lk.y) < vr):
+                continue
+            # Check if a higher-priority same-layer pour of v's own domain carves out this exact spot
+            pr_ord = int(getattr(pr, "order", 0))
+            carved_by_own = False
+            for other_pr in pours_by_layer_iso.get(int(pr.layer_id), ()):
+                if other_pr is pr or int(getattr(other_pr, "order", 0)) >= pr_ord:
+                    continue
+                if _pour_domain_tag(other_pr.net) == v_tag:
+                    opoly = _pour_polygon_or_rect(other_pr)
+                    if opoly and point_in_polygon(v_lk.x, v_lk.y, opoly):
+                        carved_by_own = True
+                        break
+            if carved_by_own:
+                continue
+            lkey = (v_lk.via_id or f"{v_lk.x:.1f},{v_lk.y:.1f}", p_tag, int(pr.layer_id))
+            if lkey in seen_via_leaks:
+                continue
+            seen_via_leaks.add(lkey)
+            # Hard error whenever a primary/AGND via intrudes into an explicit AGND/*ISO* island OR an isolated domain
+            # with its own dedicated split pour leaks into another domain; warning only when no isolated plane exists.
+            leak_sev = (
+                "warning"
+                if (v_tag.startswith("ISO") and p_tag == "PRIMARY_GND" and v_tag not in iso_domains_with_pours)
+                else "error"
+            )
+            domain_via_leak_count += 1
+            if domain_via_leak_count <= 20:
+                add_finding(
+                    "P1_DOMAIN_VIA_LEAK",
+                    leak_sev,
+                    f"VIA({vnet}) in {pr.name}({pnet}@L{pr.layer_id})",
+                    v_lk.x,
+                    v_lk.y,
+                    (
+                        f"Cross-domain via leak: '{vnet}' via ({v_tag}) intrudes inside '{pnet}' ({p_tag}) "
+                        f"pour '{pr.name}' on L{pr.layer_id} at ({v_lk.x:.1f}, {v_lk.y:.1f}) mil."
+                    ),
+                    "Restrict ground-stitching and companion return vias strictly to their own domain pour polygon minus all AGND/*ISO* islands.",
+                )
+
+    # All-layer primary <-> isolated and inter-isolated Cu-to-Cu minimum clearance calculation
+    primary_to_iso_min: dict[str, float] = {}
+    inter_iso_min: dict[str, float] = {}
+    iso_min_by_layer: dict[int, float] = {}
+    if iso_domains:
+        all_cu_iso = copper_layers or {1, 2, 15, 16}
+        # Represent each copper primitive per layer & domain as:
+        #   ("pt", label, bbox, (x, y, r), comp_ref) | ("seg", label, bbox, (x1, y1, x2, y2, hw), None) | ("poly", label, bbox, poly, None)
+        dom_prims: dict[tuple[int, str], list[tuple[str, str, tuple[float, float, float, float], Any, str | None]]] = {}
+
+        def _dom_for_net(net_s: str) -> str:
+            return iso_net_to_domain.get((net_s or "").strip().upper(), "PRIMARY")
+
+        for comp in pcb.components.values():
+            for pad in comp.pads:
+                if not pad.net:
+                    continue
+                dom = _dom_for_net(pad.net)
+                rad = max(pad.width, pad.height) * 0.5
+                bb = (pad.x - rad, pad.y - rad, pad.x + rad, pad.y + rad)
+                lbl = f"{comp.designator}.{pad.num}({pad.net})"
+                for lid_p in (all_cu_iso if pad.layer_id == 12 else {pad.layer_id}):
+                    dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (pad.x, pad.y, rad), comp.designator))
+
+        for v_i in (*pcb.vias, *pcb.footprint_vias):
+            if not v_i.net:
+                continue
+            dom = _dom_for_net(v_i.net)
+            rad = v_i.via_d * 0.5
+            bb = (v_i.x - rad, v_i.y - rad, v_i.x + rad, v_i.y + rad)
+            lbl = f"VIA({v_i.net})"
+            for lid_p in all_cu_iso:
+                dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (v_i.x, v_i.y, rad), None))
+
+        for tr in pcb.tracks:
+            if not tr.net:
+                continue
+            dom = _dom_for_net(tr.net)
+            hw = tr.width * 0.5
+            bb = (min(tr.x1, tr.x2) - hw, min(tr.y1, tr.y2) - hw, max(tr.x1, tr.x2) + hw, max(tr.y1, tr.y2) + hw)
+            lbl = f"Track({tr.net},L{tr.layer_id})"
+            dom_prims.setdefault((int(tr.layer_id), dom), []).append(("seg", lbl, bb, (tr.x1, tr.y1, tr.x2, tr.y2, hw), None))
+
+        for pr in all_pours_and_fills:
+            if not pr.net:
+                continue
+            ppoly = _pour_polygon_or_rect(pr)
+            if not ppoly:
+                continue
+            dom = _dom_for_net(pr.net)
+            lbl = f"Pour({pr.name}:{pr.net},L{pr.layer_id})"
+            dom_prims.setdefault((int(pr.layer_id), dom), []).append(("poly", lbl, pr.bbox, ppoly, None))
+
+        def _prim_dist(a: tuple[str, str, tuple[float, float, float, float], Any, str | None], b: tuple[str, str, tuple[float, float, float, float], Any, str | None]) -> tuple[float, float, float]:
+            ka, _, ba, da, _ = a
+            kb, _, bb, db, _ = b
+            mx = 0.25 * (ba[0] + ba[2] + bb[0] + bb[2])
+            my = 0.25 * (ba[1] + ba[3] + bb[1] + bb[3])
+            if ka == "pt" and kb == "pt":
+                return (math.hypot(da[0] - db[0], da[1] - db[1]) - da[2] - db[2], 0.5 * (da[0] + db[0]), 0.5 * (da[1] + db[1]))
+            if ka == "pt" and kb == "seg":
+                return (_seg_point_dist(db[0], db[1], db[2], db[3], da[0], da[1]) - da[2] - db[4], da[0], da[1])
+            if ka == "seg" and kb == "pt":
+                return (_seg_point_dist(da[0], da[1], da[2], da[3], db[0], db[1]) - db[2] - da[4], db[0], db[1])
+            if ka == "seg" and kb == "seg":
+                return (_seg_seg_dist(da[0], da[1], da[2], da[3], db[0], db[1], db[2], db[3]) - da[4] - db[4], mx, my)
+            if ka == "poly" and kb == "pt":
+                return (_poly_point_dist(da, db[0], db[1]) - db[2], db[0], db[1])
+            if ka == "pt" and kb == "poly":
+                return (_poly_point_dist(db, da[0], da[1]) - da[2], da[0], da[1])
+            if ka == "poly" and kb == "seg":
+                return (_poly_seg_dist(da, db[0], db[1], db[2], db[3]) - db[4], 0.5 * (db[0] + db[2]), 0.5 * (db[1] + db[3]))
+            if ka == "seg" and kb == "poly":
+                return (_poly_seg_dist(db, da[0], da[1], da[2], da[3]) - da[4], 0.5 * (da[0] + da[2]), 0.5 * (da[1] + da[3]))
+            return (_poly_poly_dist(da, db), mx, my)
+
+        def _min_clearance_between_domains(dom_a: str, dom_b: str) -> tuple[float | None, tuple[str, str, int, float, float] | None]:
+            best_gap = 999999.0
+            best_info: tuple[str, str, int, float, float] | None = None
+            for lid_c in sorted(all_cu_iso):
+                la = dom_prims.get((lid_c, dom_a))
+                lb = dom_prims.get((lid_c, dom_b))
+                if not la or not lb:
+                    continue
+                layer_best = 999999.0
+                lb_bbox = (
+                    min(p[2][0] for p in lb),
+                    min(p[2][1] for p in lb),
+                    max(p[2][2] for p in lb),
+                    max(p[2][3] for p in lb),
+                )
+                for pa in la:
+                    ba = pa[2]
+                    if _bbox_gap(ba, lb_bbox) >= best_gap and _bbox_gap(ba, lb_bbox) >= layer_best:
+                        continue
+                    for pb in lb:
+                        # Exempt intra-component barrier pads (e.g. B0505S SIP-4 Pin 2 vs Pin 3 fixed by vendor footprint)
+                        if pa[4] is not None and pa[4] == pb[4]:
+                            continue
+                        if _bbox_gap(ba, pb[2]) >= best_gap and _bbox_gap(ba, pb[2]) >= layer_best:
+                            continue
+                        g, gx, gy = _prim_dist(pa, pb)
+                        if g < layer_best:
+                            layer_best = g
+                        if g < best_gap:
+                            best_gap = g
+                            best_info = (pa[1], pb[1], lid_c, gx, gy)
+                if layer_best < 999998.0:
+                    prev_l = iso_min_by_layer.get(lid_c)
+                    if prev_l is None or layer_best < prev_l:
+                        iso_min_by_layer[lid_c] = round(layer_best, 2)
+            return (round(best_gap, 2), best_info) if best_info is not None else (None, None)
+
+        sorted_iso_doms = sorted(iso_domains.keys())
+        for dom_k in sorted_iso_doms:
+            gap_p, info_p = _min_clearance_between_domains("PRIMARY", dom_k)
+            if gap_p is not None and info_p is not None:
+                primary_to_iso_min[dom_k] = gap_p
+                if gap_p < iso_clearance_mil:
+                    sev_iso = "error" if dom_k in iso_domains_with_pours else "warning"
+                    add_finding(
+                        "P1_ISOLATION_CLEARANCE",
+                        sev_iso,
+                        f"PRIMARY <-> {dom_k} (L{info_p[2]}: {info_p[0]} / {info_p[1]})",
+                        info_p[3],
+                        info_p[4],
+                        (
+                            f"Galvanic isolation clearance violation between PRIMARY and {dom_k} on L{info_p[2]}: "
+                            f"{gap_p:.1f} mil ({gap_p * 0.0254:.2f} mm < {iso_clearance_mil:.0f} mil limit)."
+                        ),
+                        "Pull back primary/isolated copper on all layers to meet IEC 60664-1 isolation creepage/clearance and add milled isolation slots where needed.",
+                    )
+
+        for idx_a in range(len(sorted_iso_doms)):
+            for idx_b in range(idx_a + 1, len(sorted_iso_doms)):
+                da_k, db_k = sorted_iso_doms[idx_a], sorted_iso_doms[idx_b]
+                gap_i, info_i = _min_clearance_between_domains(da_k, db_k)
+                if gap_i is not None and info_i is not None:
+                    pair_lbl = f"{da_k}<->{db_k}"
+                    inter_iso_min[pair_lbl] = gap_i
+                    if gap_i < inter_iso_clearance_mil:
+                        add_finding(
+                            "P1_ISOLATION_CLEARANCE",
+                            "error",
+                            f"{pair_lbl} (L{info_i[2]}: {info_i[0]} / {info_i[1]})",
+                            info_i[3],
+                            info_i[4],
+                            (
+                                f"Inter-isolated domain clearance violation between {da_k} and {db_k} on L{info_i[2]}: "
+                                f"{gap_i:.1f} mil ({gap_i * 0.0254:.2f} mm < {inter_iso_clearance_mil:.0f} mil limit)."
+                            ),
+                            "Maintain clean channel-to-channel isolation gap between independent isolated fieldbus domains across all copper layers.",
+                        )
+
     # --- Gate P2: Multi-Layer Inner Reference Plane Integrity ---
     # 4-layer (L1/L2_GND/L3_PWR/L4): 0 signal tracks on inner planes 15 & 16.
     # 6+ layer (e.g. 6L/8L/10L/12L): allow intentional inner signal routing on dedicated signal layers
@@ -453,14 +974,33 @@ def audit_pcb_geometry(
                 if 15 <= pr.layer_id <= 46:
                     pours_per_inner.setdefault(pr.layer_id, []).append(pr)
             protected_plane_layers: set[int] = {15}
-            for lid in copper_layers:
-                if not (15 <= lid <= 46):
-                    continue
+            inner_cu_layers = sorted(lid for lid in copper_layers if 15 <= lid <= 46)
+            l18_is_gnd_plane = False
+            if 18 in inner_cu_layers:
+                l18_name = str((pcb.layers.get(18) or {}).get("layerName") or "").strip().upper()
+                if re.search(r"(?:^|[^A-Z])GND|GROUND", l18_name):
+                    l18_is_gnd_plane = True
+                elif not re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL|PWR|POWER)", l18_name):
+                    l18_plist = pours_per_inner.get(18, [])
+                    l18_gnd = [p for p in l18_plist if (p.net or "").strip().upper() in gnd_net_names]
+                    l18_non_gnd = [p for p in l18_plist if (p.net or "").strip().upper() not in gnd_net_names]
+                    l18_ratio = max(
+                        (((p.bbox[2] - p.bbox[0]) * (p.bbox[3] - p.bbox[1])) / board_area for p in l18_gnd),
+                        default=0.0,
+                    )
+                    l18_is_gnd_plane = bool(l18_gnd and l18_ratio >= 0.50 and len(l18_non_gnd) <= 2)
+            is_canonical_6l_inner = len(copper_layers) == 6 and inner_cu_layers == [15, 16, 17, 18]
+            for lid in inner_cu_layers:
                 lname = str((pcb.layers.get(lid) or {}).get("layerName") or "").strip().upper()
                 if re.search(r"(?:^|[^A-Z])GND|GROUND", lname):
                     protected_plane_layers.add(lid)
                     continue
                 if re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL|PWR|POWER)", lname):
+                    continue
+                # On canonical 6L stackup (L1 / L2_GND(15) / L3_Sig1(16) / L4_PWR(17) / L5_GND(18) / L6),
+                # a generically named Inner2 (16) with coplanar GND pour (`pour_l3_gnd`) is a signal layer
+                # whenever L5(18) already serves as the bottom-adjacent GND reference plane.
+                if is_canonical_6l_inner and lid == 16 and l18_is_gnd_plane:
                     continue
                 plist = pours_per_inner.get(lid, [])
                 gnd_pours = [p for p in plist if (p.net or "").strip().upper() in gnd_net_names]
@@ -534,7 +1074,34 @@ def audit_pcb_geometry(
             "Upgrade vias to >= 14.0/8.0 mil (6-20L) or >= 24.0/12.0 mil (2-4L) to avoid laser-microvia fabrication surcharges.",
         )
 
-    # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9`) ---
+    # --- Gate P3b: Footprint Thermal Via Min-OD Audit (`v5.2`, catches SYS_LIB 11.81 mil WSON-10 vias) ---
+    fp_min_via_od = 13.4 if is_six_plus_layer else 20.0
+    small_fp_vias = [
+        fv for fv in pcb.footprint_vias if fv.via_d > 0.0 and fv.via_d < fp_min_via_od
+    ]
+    if small_fp_vias:
+        fv0 = small_fp_vias[0]
+        fp_tier = f"{len(copper_layers) or 6}L+ stackup min OD (>={fp_min_via_od:.1f} mil)" if is_six_plus_layer else f"4L stackup min OD (>={fp_min_via_od:.1f} mil)"
+        add_finding(
+            "P3_FOOTPRINT_VIA_MIN_OD",
+            "warning",
+            f"{len(small_fp_vias)} footprint via(s), first={fv0.via_id}",
+            fv0.x,
+            fv0.y,
+            (
+                f"Found {len(small_fp_vias)} embedded footprint thermal via(s) below {fp_tier}: "
+                f"e.g. {fv0.via_d:.2f}/{fv0.hole_d:.2f} mil on '{fv0.net or 'UNNET'}' (will fail EasyEDA Pro DRC)."
+            ),
+            "Widen embedded footprint thermal vias to >= 14.0/8.0 mil (6L+) or >= 20.0/10.0 mil (4L) before native DRC.",
+        )
+
+    # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9` + `v4.4` 6L+ BGA VIPPO) ---
+    from .bga_fanout import detect_bga_arrays, is_exempt_bga_vippo_pad
+
+    eff_bga_vippo = bga_vippo if bga_vippo is not None else getattr(board_plan, "bga_vippo", None)
+    bga_arrays_p4 = detect_bga_arrays(pcb) if is_six_plus_layer else []
+    n_cu_p4 = len(copper_layers) or (6 if is_six_plus_layer else 4)
+
     vias_by_net: dict[str, list[Any]] = {}
     for v in pcb.vias:
         if v.net:
@@ -563,6 +1130,10 @@ def audit_pcb_geometry(
             )
             if min(pad.width, pad.height) >= 75.0 or max(pad.width, pad.height) > 95.0 or is_qfn_dfn_center_epad:
                 continue
+            # Strict 6L+ 2D BGA VIPPO exemption: NEVER applies to 2-pin passives (0402/0603), QFP, or QFN!
+            is_bga_vippo_ok = (not is_two_pin_passive) and is_exempt_bga_vippo_pad(
+                bga_arrays_p4, des, pad, n_cu_p4, bga_vippo=eff_bga_vippo
+            )
             rx1, ry1 = pad.x - pad.width / 2.0, pad.y - pad.height / 2.0
             rx2, ry2 = pad.x + pad.width / 2.0, pad.y + pad.height / 2.0
             for v in vias_by_net.get(pad.net, ()):
@@ -585,6 +1156,8 @@ def audit_pcb_geometry(
                         )
                     break
                 if (not is_two_pin_passive) and dam < 0.0:
+                    if is_bga_vippo_ok and math.hypot(v.x - pad.x, v.y - pad.y) <= max(pad.width, pad.height) * 0.55 + 2.0:
+                        continue
                     small_smd_vip_hits += 1
                     if small_smd_vip_hits <= 8:
                         sev_kind = "drill inside pad" if drill_gap < 0.0 else "annular ring overlaps pad"
@@ -773,7 +1346,7 @@ def audit_pcb_geometry(
         r"(?:CLK|HSE|RMII|RGMII|GMAC|ETH_TX|ETH_RX|MDI|SPI|USB_D|USB3|TYPEC\d?_(?:TX|RX)|4G_D|MDIO|MDC|PCIE|HDMI|MIPI|CSI|DSI|EDP|DP\d?_TX|LPDDR|DDR)",
         re.IGNORECASE,
     )
-    hs_pwr_skip_re = re.compile(r"^(?:GND|PGND|AGND|DGND|VCC|VDD|VCCA|VDDA|VBUS|3V3_|1V8_|1V05_)", re.IGNORECASE)
+    hs_pwr_skip_re = re.compile(r"^(?:GND|PGND|AGND|DGND|VCC|VDD|VCCA|VDDA|VBUS|\+?3V3|\+?1V8|\+?1V2|3V3_|1V8_|1V05_)", re.IGNORECASE)
     if is_four_plus_layer and gnd_vias:
         # Spatial index on GND vias for O(1) nearest-neighbor lookup on 3,000+ via SoC boards
         gv_cell = 120.0
@@ -958,9 +1531,10 @@ def audit_pcb_geometry(
     # --- Gate P13: Onboard Ceramic / PCB Antenna Copper Keepout Audit (`v3.11`) ---
     # Ceramic chip antennas (e.g. ANT3216LL00R2400A) and PCB trace antennas require an all-layer (L12) or
     # adjacent-plane copper PROHIBIT keepout region under/around the radiator; solid ground underneath detunes RF.
+    ant_cu_layers = {1, 2} | copper_layers
     ant_keepout_regions = [
         r for r in pcb.regions
-        if r.layer_id in {12, 15, 16, 17, 18, 1, 2}
+        if r.layer_id in ({12} | ant_cu_layers)
         and any(k in r.prohibit_types for k in ("COPPER", "PLANE", "POUR"))
     ]
     antennas_detected = 0
@@ -981,7 +1555,7 @@ def audit_pcb_geometry(
             antennas_with_keepout += 1
         else:
             has_underlying_pour = any(
-                p.layer_id in {1, 2, 15, 16, 17, 18} and _bboxes_overlap(comp.bbox, p.bbox)
+                p.layer_id in ant_cu_layers and _bboxes_overlap(comp.bbox, p.bbox)
                 for p in (*pcb.pours, *getattr(pcb, "fills", ()))
             )
             if has_underlying_pour:
@@ -994,6 +1568,558 @@ def audit_pcb_geometry(
                     f"Onboard RF antenna '{des}' ({comp.mpn or comp.footprint_name}) sits over copper pour with NO all-layer/GND copper PROHIBIT keepout region!",
                     "Add a Multi-Layer (layerId=12) COPPER PROHIBIT region covering the antenna clearance zone per antenna datasheet.",
                 )
+
+    # --- Gate P14: Decoupling Capacitor Placement & GND Return Via Audit (`v4.0`) ---
+    decap_pwr_re = re.compile(
+        r"^(?:VCC|VDD|AVDD|DVDD|PVDD|VBAT|VBUS|\+?3V3|\+?5V|\+?1V8|\+?1V2|\+?2V5)",
+        re.IGNORECASE,
+    )
+    decap_gnd_re = re.compile(r"^(?:GND|DGND|AGND|PGND|VSS)", re.IGNORECASE)
+    ic_power_pads: dict[str, list[tuple[float, float]]] = {}
+    inductor_power_pads: dict[str, list[tuple[float, float]]] = {}
+    for des, comp in pcb.components.items():
+        des_u = des.strip().upper()
+        if re.match(r"^U\d+", des, re.IGNORECASE) and len(comp.pads) >= 4:
+            for pad in comp.pads:
+                pnet = (pad.net or "").strip()
+                if pnet and decap_pwr_re.match(pnet) and not decap_gnd_re.match(pnet):
+                    ic_power_pads.setdefault(pnet.upper(), []).append((pad.x, pad.y))
+        elif des_u.startswith("L") and not des_u.startswith(("LED", "LCD", "LOGO")):
+            for pad in comp.pads:
+                pnet = (pad.net or "").strip()
+                if pnet and decap_pwr_re.match(pnet) and not decap_gnd_re.match(pnet):
+                    inductor_power_pads.setdefault(pnet.upper(), []).append((pad.x, pad.y))
+
+    gnd_via_pts: list[tuple[float, float]] = [
+        (v.x, v.y) for v in pcb.vias if v.net and decap_gnd_re.match(v.net.strip())
+    ]
+    for comp in pcb.components.values():
+        for pad in comp.pads:
+            if pad.net and decap_gnd_re.match(pad.net.strip()) and (pad.layer_id == 12 or pad.hole_d > 0.0):
+                gnd_via_pts.append((pad.x, pad.y))
+
+    decap_checked = 0
+    decap_far_ic = 0
+    decap_far_via = 0
+    decap_smps_exempt = 0
+    for des, comp in pcb.components.items():
+        if not re.match(r"^C\d+", des, re.IGNORECASE) or len(comp.pads) != 2:
+            continue
+        p0, p1 = comp.pads[0], comp.pads[1]
+        n0, n1 = (p0.net or "").strip(), (p1.net or "").strip()
+        if decap_gnd_re.match(n0) and decap_pwr_re.match(n1) and not decap_gnd_re.match(n1):
+            gnd_pad, pwr_pad = p0, p1
+        elif decap_gnd_re.match(n1) and decap_pwr_re.match(n0) and not decap_gnd_re.match(n0):
+            gnd_pad, pwr_pad = p1, p0
+        else:
+            continue
+        decap_checked += 1
+        pwr_key = pwr_pad.net.strip().upper()
+        ind_pts = inductor_power_pads.get(pwr_key)
+        is_smps_output_cap = bool(
+            ind_pts and min(math.hypot(pwr_pad.x - lx, pwr_pad.y - ly) for lx, ly in ind_pts) <= 160.0
+        )
+        if is_smps_output_cap:
+            decap_smps_exempt += 1
+        ic_pts = ic_power_pads.get(pwr_key)
+        if ic_pts and not is_smps_output_cap:
+            min_d = min(math.hypot(pwr_pad.x - ix, pwr_pad.y - iy) for ix, iy in ic_pts)
+            if min_d > 320.0:
+                decap_far_ic += 1
+                if decap_far_ic <= 12:
+                    add_finding(
+                        "P14_DECAP_TOO_FAR",
+                        "warning",
+                        f"{des} ({pwr_pad.net})",
+                        comp.x,
+                        comp.y,
+                        f"Decoupling cap '{des}' on '{pwr_pad.net}' is {min_d:.1f} mil ({min_d * 0.0254:.2f} mm) from nearest IC power pin (> 320 mil).",
+                        "Move decoupling capacitor closer to the target IC VDD/VCC pin (ideally <= 120 mil) to minimize loop inductance.",
+                    )
+        if len(copper_layers) >= 4 and len(pcb.tracks) > 20 and gnd_pad.layer_id in {1, 2} and gnd_pad.hole_d <= 0.0:
+            if not gnd_via_pts:
+                decap_far_via += 1
+                if decap_far_via <= 12:
+                    add_finding(
+                        "P14_DECAP_GND_VIA_FAR",
+                        "warning",
+                        f"{des}.{gnd_pad.num} ({gnd_pad.net})",
+                        gnd_pad.x,
+                        gnd_pad.y,
+                        f"SMD decoupling cap '{des}' GND pad has no GND via or through-hole return on this 4L+ board.",
+                        "Drop a dedicated GND stitching via within 50-100 mil of the capacitor GND pad directly to the reference plane.",
+                    )
+            else:
+                min_vd = min(math.hypot(gnd_pad.x - vx, gnd_pad.y - vy) for vx, vy in gnd_via_pts)
+                if min_vd > 180.0:
+                    decap_far_via += 1
+                    if decap_far_via <= 12:
+                        add_finding(
+                            "P14_DECAP_GND_VIA_FAR",
+                            "warning",
+                            f"{des}.{gnd_pad.num} ({gnd_pad.net})",
+                            gnd_pad.x,
+                            gnd_pad.y,
+                            f"Decoupling cap '{des}' GND pad is {min_vd:.1f} mil ({min_vd * 0.0254:.2f} mm) from nearest GND via (> 180 mil).",
+                            "Place a GND via close to the capacitor ground pad to keep the high-frequency return loop tight.",
+                        )
+
+    # --- Gate P15: Acute Acid-Trap (< 85 deg) & High-Speed 90 deg Corner Audit (`v4.0`) ---
+    hs_corner_re = re.compile(
+        r"(?:USB|ETH|MIPI|CLK|OSC|XTAL|RF|ANT|SDMMC|QSPI|DDR|HDMI|PCIE|_P$|_N$|DP$|DM$)",
+        re.IGNORECASE,
+    )
+    anchor_pts: set[tuple[int, int]] = set()
+    for comp in pcb.components.values():
+        for pad in comp.pads:
+            anchor_pts.add((round(pad.x * 2.0), round(pad.y * 2.0)))
+    for via in pcb.vias:
+        anchor_pts.add((round(via.x * 2.0), round(via.y * 2.0)))
+
+    adj_by_layer_net: dict[tuple[int, str], dict[tuple[int, int], list[tuple[float, float, float, float]]]] = {}
+    for tr in pcb.tracks:
+        seg_len = math.hypot(tr.x2 - tr.x1, tr.y2 - tr.y1)
+        if seg_len < 6.0:
+            continue
+        k1 = (round(tr.x1 * 2.0), round(tr.y1 * 2.0))
+        k2 = (round(tr.x2 * 2.0), round(tr.y2 * 2.0))
+        if k1 == k2:
+            continue
+        bucket = adj_by_layer_net.setdefault((tr.layer_id, tr.net or ""), {})
+        bucket.setdefault(k1, []).append((tr.x1, tr.y1, tr.x2, tr.y2))
+        bucket.setdefault(k2, []).append((tr.x2, tr.y2, tr.x1, tr.y1))
+
+    acute_count = 0
+    hs_right_count = 0
+    for (lid, tnet), verts in adj_by_layer_net.items():
+        for vkey, segs in verts.items():
+            if len(segs) != 2 or vkey in anchor_pts:
+                continue
+            vx, vy = segs[0][0], segs[0][1]
+            dx1, dy1 = segs[0][2] - vx, segs[0][3] - vy
+            dx2, dy2 = segs[1][2] - vx, segs[1][3] - vy
+            l1, l2 = math.hypot(dx1, dy1), math.hypot(dx2, dy2)
+            if l1 < 1e-6 or l2 < 1e-6:
+                continue
+            cos_a = max(-1.0, min(1.0, (dx1 * dx2 + dy1 * dy2) / (l1 * l2)))
+            angle_deg = math.degrees(math.acos(cos_a))
+            if angle_deg < 85.0:
+                acute_count += 1
+                if acute_count <= 12:
+                    add_finding(
+                        "P15_ACUTE_TRACE_CORNER",
+                        "warning",
+                        f"{tnet or 'UNNET'}@L{lid}",
+                        vx,
+                        vy,
+                        f"Acute trace corner {angle_deg:.1f}° on net '{tnet or 'UNNET'}' (L{lid}) may create an acid trap / impedance discontinuity.",
+                        "Reroute with two 45° chamfered bends instead of an acute angle.",
+                    )
+            elif 85.0 <= angle_deg <= 95.0 and tnet and hs_corner_re.search(tnet):
+                hs_right_count += 1
+                if hs_right_count <= 12:
+                    add_finding(
+                        "P15_HS_RIGHT_ANGLE_CORNER",
+                        "warning",
+                        f"{tnet}@L{lid}",
+                        vx,
+                        vy,
+                        f"High-speed net '{tnet}' (L{lid}) has a {angle_deg:.1f}° right-angle bend.",
+                        "Replace the 90° bend on high-speed/RF/clock nets with a 45° mitered corner or smooth arc.",
+                    )
+
+    # --- Gate P16: ST AN2867 Passive Crystal Inline Sandwich & Zero-Via Topology Hard Gate (`v4.3`) ---
+    from .pcb_placer import discover_crystal_clusters
+
+    xtal_clusters_checked = 0
+    xtal_topology_violations = 0
+    gnd_pad_re_p16 = re.compile(r"^(?:GND|AGND|PGND|DGND|VSS|VSSA|AVSS|DVSS)$", re.IGNORECASE)
+    for cl_x in discover_crystal_clusters(pcb):
+        if cl_x.get("kind") != "passive_pi_sandwich":
+            continue
+        x_des = str(cl_x.get("xtal") or "")
+        pic_des = str(cl_x.get("parent_ic") or "")
+        cap_a = cl_x.get("cap_a")
+        cap_b = cl_x.get("cap_b")
+        if x_des not in pcb.components or pic_des not in pcb.components:
+            continue
+        xtal_clusters_checked += 1
+        x_comp = pcb.components[x_des]
+        ic_comp = pcb.components[pic_des]
+        ic_net_a = str(cl_x.get("ic_net_a") or cl_x.get("net_a") or "")
+        ic_net_b = str(cl_x.get("ic_net_b") or cl_x.get("net_b") or "")
+        net_a = str(cl_x.get("net_a") or "")
+        net_b = str(cl_x.get("net_b") or "")
+        pa_ic = next((p for p in ic_comp.pads if p.net == ic_net_a), None)
+        pb_ic = next((p for p in ic_comp.pads if p.net == ic_net_b), None)
+        mx_ic = 0.5 * (pa_ic.x + pb_ic.x) if (pa_ic and pb_ic) else ic_comp.x
+        my_ic = 0.5 * (pa_ic.y + pb_ic.y) if (pa_ic and pb_ic) else ic_comp.y
+
+        vx_ic = x_comp.x - mx_ic
+        vy_ic = x_comp.y - my_ic
+        dist_x = math.hypot(vx_ic, vy_ic)
+        cap_refs = [c for c in (cap_a, cap_b) if c and c in pcb.components]
+
+        # 1) Same-side mounting & IC -> C_L -> X axial sandwich order (reject sideways C_L1—X—C_L2 or reverse IC -> X -> C_L)
+        if dist_x > 1.0:
+            ux_ic, uy_ic = vx_ic / dist_x, vy_ic / dist_x
+            for c_ref in cap_refs:
+                c_comp = pcb.components[c_ref]
+                if c_comp.layer_id != x_comp.layer_id:
+                    xtal_topology_violations += 1
+                    add_finding(
+                        "P16_XTAL_TOPOLOGY_VIOLATION",
+                        "error",
+                        f"{x_des}/{c_ref}",
+                        c_comp.x,
+                        c_comp.y,
+                        f"Crystal load cap '{c_ref}' is on L{c_comp.layer_id} opposite crystal '{x_des}' (L{x_comp.layer_id}).",
+                        "Keep crystal and both C0G load capacitors on the same outer layer with zero vias.",
+                    )
+                proj_c = (c_comp.x - mx_ic) * ux_ic + (c_comp.y - my_ic) * uy_ic
+                if proj_c <= 0.0 or proj_c >= dist_x - 20.0:
+                    xtal_topology_violations += 1
+                    add_finding(
+                        "P16_XTAL_TOPOLOGY_VIOLATION",
+                        "error",
+                        f"{x_des}/{c_ref}",
+                        c_comp.x,
+                        c_comp.y,
+                        (
+                            f"Passive crystal '{x_des}' violates ST AN2867 inline sandwich order (IC -> C_L -> X): "
+                            f"load cap '{c_ref}' projects to {proj_c:.1f} mil vs crystal {dist_x:.1f} mil along IC->X axis "
+                            "(sideways flanking or open-stub tail)."
+                        ),
+                        "Place C_L1/C_L2 strictly between IC OSC pins and crystal X (`IC -> C_L -> X`, zero open stub).",
+                    )
+
+        # 2) Back-to-back 'inner-signal, outer-GND' load capacitor polarity check
+        if cap_a and cap_b and cap_a in pcb.components and cap_b in pcb.components:
+            ca_comp, cb_comp = pcb.components[cap_a], pcb.components[cap_b]
+            cm_x = 0.5 * (ca_comp.x + cb_comp.x)
+            cm_y = 0.5 * (ca_comp.y + cb_comp.y)
+            if math.hypot(ca_comp.x - cb_comp.x, ca_comp.y - cb_comp.y) >= 20.0:
+                for c_ref, osc_net in ((cap_a, net_a), (cap_b, net_b)):
+                    c_comp = pcb.components[c_ref]
+                    p_sig = next((p for p in c_comp.pads if p.net == osc_net), None)
+                    p_gnd = next((p for p in c_comp.pads if gnd_pad_re_p16.match(p.net or "")), None)
+                    if p_sig is not None and p_gnd is not None:
+                        d_sig = math.hypot(p_sig.x - cm_x, p_sig.y - cm_y)
+                        d_gnd = math.hypot(p_gnd.x - cm_x, p_gnd.y - cm_y)
+                        if d_sig >= d_gnd - 1.0:
+                            xtal_topology_violations += 1
+                            add_finding(
+                                "P16_XTAL_TOPOLOGY_VIOLATION",
+                                "error",
+                                f"{x_des}/{c_ref}",
+                                c_comp.x,
+                                c_comp.y,
+                                (
+                                    f"Crystal load cap '{c_ref}' violates ST AN2867 back-to-back 'inner-signal, outer-GND' "
+                                    f"polarity (signal pad {d_sig:.1f} mil from centerline >= GND pad {d_gnd:.1f} mil)."
+                                ),
+                                "Rotate C_L1 & C_L2 180° back-to-back so both oscillation pads face inward and both GND pads face outward.",
+                            )
+
+        # 3) Zero layer-changing vias & same-layer direct routing on passive crystal oscillation nets
+        osc_nets = {n for n in (net_a, net_b, ic_net_a, ic_net_b) if n}
+        for v_x in pcb.vias:
+            if v_x.net in osc_nets:
+                xtal_topology_violations += 1
+                add_finding(
+                    "P16_XTAL_TOPOLOGY_VIOLATION",
+                    "error",
+                    f"VIA({v_x.net})",
+                    v_x.x,
+                    v_x.y,
+                    f"Passive crystal net '{v_x.net}' ({x_des}) uses a layer-transition via at ({v_x.x:.1f}, {v_x.y:.1f}).",
+                    "Route passive crystal oscillation nets 100% on the crystal's outer layer with 0 vias.",
+                )
+        for onet in sorted(osc_nets):
+            otrks = tracks_by_net.get(onet, [])
+            if not otrks:
+                continue
+            wrong_lyrs = sorted({t.layer_id for t in otrks if t.layer_id != x_comp.layer_id})
+            if wrong_lyrs:
+                t0_x = next(t for t in otrks if t.layer_id != x_comp.layer_id)
+                xtal_topology_violations += 1
+                add_finding(
+                    "P16_XTAL_TOPOLOGY_VIOLATION",
+                    "error",
+                    f"{x_des}:{onet}",
+                    0.5 * (t0_x.x1 + t0_x.x2),
+                    0.5 * (t0_x.y1 + t0_x.y2),
+                    f"Passive crystal net '{onet}' ({x_des}) routes on layer(s) {wrong_lyrs} instead of L{x_comp.layer_id}.",
+                    "Keep passive crystal oscillation traces strictly on the crystal mounting layer.",
+                )
+            tot_len_x = sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in otrks)
+            max_allowed_x = max(550.0, 3.8 * dist_x + 180.0)
+            if dist_x > 1.0 and tot_len_x > max_allowed_x:
+                xtal_topology_violations += 1
+                add_finding(
+                    "P16_XTAL_TOPOLOGY_VIOLATION",
+                    "error",
+                    f"{x_des}:{onet}",
+                    x_comp.x,
+                    x_comp.y,
+                    f"Passive crystal net '{onet}' ({x_des}) has excessive detour length {tot_len_x:.0f} mil (> {max_allowed_x:.0f} mil limit).",
+                    "Route direct 45° zero-stub tracks IC -> C_L -> X through the crystal central corridor.",
+                )
+
+    # --- Gate P17: Rebuilt POURED Copper Island & Dead-Copper Fragmentation Hard Gate (`v4.3`) ---
+    from .signoff_engine import analyze_poured_islands_and_stitching
+
+    island_rep = analyze_poured_islands_and_stitching(pcb)
+    p17_island_errors = 0
+    if island_rep["filled_islands_total"] > 0:
+        gnd_names_p17 = {"GND", "AGND", "PGND", "DGND", "VSS"}
+        inner_cu_p17 = (
+            {int(lid) for lid in pcb.layers if 15 <= int(lid) <= 46}
+            | {int(pr.layer_id) for pr in pcb.pours if 15 <= int(pr.layer_id) <= 46}
+            | {int(isl.layer_id) for isl in pcb.poured_islands if 15 <= int(isl.layer_id) <= 46}
+        )
+        inner_sig_track_layers_p17 = {
+            int(t.layer_id)
+            for t in pcb.tracks
+            if 15 <= int(t.layer_id) <= 46 and (t.net or "").strip().upper() not in gnd_names_p17
+        }
+        for _lkey, lrec in sorted(island_rep["by_layer"].items()):
+            lid_p17 = int(lrec["layer_id"])
+            pname_p17 = str(lrec["pour_name"])
+            net_p17 = str(lrec["net"])
+            n_isl = int(lrec["filled_islands"])
+            n_dead = int(lrec["dead_islands"])
+            n_unst = int(lrec["unstitched_zero_via"])
+            n_sliv = int(lrec["tiny_slivers"])
+
+            # Locate representative sample coordinates for callout circle
+            sample_isl = next(
+                (s for s in island_rep["unstitched_island_samples"] if s["layer_id"] == lid_p17 and s["pour_name"] == pname_p17),
+                None,
+            )
+            if sample_isl is not None:
+                fx_i, fy_i = float(sample_isl["x"]), float(sample_isl["y"])
+            else:
+                first_match = next(
+                    (isl for isl in pcb.poured_islands if isl.layer_id == lid_p17 and isl.pour_name == pname_p17),
+                    None,
+                )
+                if first_match is not None:
+                    fx_i = 0.5 * (first_match.bbox[0] + first_match.bbox[2])
+                    fy_i = 0.5 * (first_match.bbox[1] + first_match.bbox[3])
+                else:
+                    fx_i, fy_i = 0.5 * (pcb.board_bbox[0] + pcb.board_bbox[2]), 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
+
+            reasons_p17: list[str] = []
+            if n_dead > 0:
+                reasons_p17.append(f"{n_dead} unanchored dead copper island(s)")
+            if lid_p17 in {1, 2}:
+                if n_unst > 0 and n_dead == 0:
+                    reasons_p17.append(f"{n_unst} unstitched 0-via outer island(s)")
+                if n_sliv > 2:
+                    reasons_p17.append(f"{n_sliv} tiny sliver island(s)")
+                # Support valid "pruned" outer GND pours: stitched outer copper with 0 dead islands,
+                # 0 unstitched islands, and 0 slivers passes regardless of island count.
+                if n_isl > 8 and (n_dead > 0 or n_unst > 0 or n_sliv > 0):
+                    reasons_p17.append(f"{n_isl} fragmented outer-layer islands (> 8 limit)")
+            else:
+                if n_unst > 0 and n_dead == 0:
+                    reasons_p17.append(f"{n_unst} unstitched 0-via inner island(s)")
+                lname_p17 = str((pcb.layers.get(lid_p17) or {}).get("layerName") or "").strip().upper()
+                is_explicit_solid_p17 = "SOLID" in pname_p17.upper().split("_") or bool(
+                    re.search(r"(?:^|[^A-Z])GND|GROUND", lname_p17)
+                )
+                is_inner_sig_p17 = (not is_explicit_solid_p17) and (
+                    bool(re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL)", lname_p17))
+                    or lid_p17 in inner_sig_track_layers_p17
+                )
+                if lid_p17 in inner_cu_p17 and not is_inner_sig_p17 and net_p17.upper() in gnd_names_p17 and n_isl > 2:
+                    reasons_p17.append(f"solid GND plane fragmented into {n_isl} islands (> 2)")
+
+            if reasons_p17:
+                p17_island_errors += 1
+                fix_hint_p17 = (
+                    "Use `outer_layer_gnd_pour: 'pruned'` (or `'none'`) and run island-zeroing closure to stitch legal GND vias and prune dead/sliver outer islands."
+                    if lid_p17 in {1, 2}
+                    else "Stitch legal via(s) into each isolated inner island or reshape the pour polygon to eliminate dead copper."
+                )
+                add_finding(
+                    "P17_POUR_COPPER_ISLANDS",
+                    "error",
+                    f"L{lid_p17}:{pname_p17} ({n_isl} islands)",
+                    fx_i,
+                    fy_i,
+                    f"Copper pour '{pname_p17}' ({net_p17} on L{lid_p17}) has {', '.join(reasons_p17)}.",
+                    fix_hint_p17,
+                )
+
+    # --- Gate P17b: Pre-Client Inner Split-Pour Boundary Outside-Via Pinch Check (`v5.2`) ---
+    # EasyEDA Pro V4 carves antipads for foreign vias INSIDE a pour outline, but does NOT notch
+    # the exterior boundary for foreign vias sitting strictly OUTSIDE in `(0, via_r + clearance)`.
+    fab_plan = getattr(board_plan, "fabrication", None) if board_plan is not None else None
+    eff_pour_clr = (
+        float(fab_plan.copper_clearance_mil)
+        if fab_plan is not None and getattr(fab_plan, "copper_clearance_mil", None)
+        else (4.5 if is_six_plus_layer else 6.0)
+    )
+    bx1_b, by1_b, bx2_b, by2_b = pcb.board_bbox
+    pour_pinch_samples: list[dict[str, Any]] = []
+    for pr_b in pcb.pours:
+        if not (15 <= int(pr_b.layer_id) <= 46):
+            continue
+        pts_b = list(pr_b.polygon)
+        if len(pts_b) < 3:
+            continue
+        edges_b = _poly_edges(pts_b)
+        interior_edges = [
+            (ax, ay, bx, by)
+            for ax, ay, bx, by in edges_b
+            if not (
+                (abs(ax - bx1_b) <= 35.0 and abs(bx - bx1_b) <= 35.0)
+                or (abs(ax - bx2_b) <= 35.0 and abs(bx - bx2_b) <= 35.0)
+                or (abs(ay - by1_b) <= 35.0 and abs(by - by1_b) <= 35.0)
+                or (abs(ay - by2_b) <= 35.0 and abs(by - by2_b) <= 35.0)
+            )
+        ]
+        if not interior_edges:
+            continue
+        pnet_u = (pr_b.net or "").strip().upper()
+        pbx1, pby1, pbx2, pby2 = pr_b.bbox
+        for v_p in (*pcb.vias, *pcb.footprint_vias):
+            vnet_u = (v_p.net or "").strip().upper()
+            if not vnet_u or vnet_u == pnet_u:
+                continue
+            vr_p = v_p.via_d * 0.5
+            limit_p = vr_p + eff_pour_clr
+            if not (pbx1 - limit_p <= v_p.x <= pbx2 + limit_p and pby1 - limit_p <= v_p.y <= pby2 + limit_p):
+                continue
+            if point_in_polygon(v_p.x, v_p.y, pts_b):
+                continue
+            md_p = min(_seg_point_dist(ax, ay, bx, by, v_p.x, v_p.y) for ax, ay, bx, by in interior_edges)
+            if 0.0 < md_p < limit_p:
+                gap_cu = md_p - vr_p
+                sample = {
+                    "pour_name": pr_b.name,
+                    "pour_net": pr_b.net,
+                    "layer_id": int(pr_b.layer_id),
+                    "via_id": v_p.via_id,
+                    "via_net": v_p.net,
+                    "x": round(v_p.x, 1),
+                    "y": round(v_p.y, 1),
+                    "edge_dist_mil": round(md_p, 2),
+                    "copper_gap_mil": round(gap_cu, 2),
+                }
+                pour_pinch_samples.append(sample)
+                if len(pour_pinch_samples) <= 15:
+                    add_finding(
+                        "P17_POUR_BOUNDARY_VIA_PINCH",
+                        "warning",
+                        f"L{pr_b.layer_id}:{pr_b.name} vs VIA({v_p.net})",
+                        v_p.x,
+                        v_p.y,
+                        (
+                            f"Foreign via '{v_p.net}' sits outside inner split pour '{pr_b.name}' ({pr_b.net} on L{pr_b.layer_id}) "
+                            f"at edge_dist={md_p:.2f} mil (copper gap={gap_cu:.2f} mil < {eff_pour_clr:.1f} mil); "
+                            "EasyEDA Pro will not notch the exterior pour edge."
+                        ),
+                        "Pull back the split pour edge by >= clearance or expand it to fully enclose the foreign via so native antipad carving applies.",
+                    )
+
+    # --- Gate P18: High-Speed Coupled Differential-Pair Coupling & Serpentine Hygiene (`v4.6`) ---
+    p18_pairs: list[dict[str, Any]] = []
+    p18_errors = 0
+    p18_warnings = 0
+    declared_dps = list(getattr(board_plan, "diff_pairs", ()) or ()) if board_plan is not None else []
+    if declared_dps and len(pcb.tracks) > 0:
+        from .hs_router import compute_diff_pair_coupling_metrics
+
+        all_pcb_pads = [p for c in pcb.components.values() for p in c.pads]
+        for dp_p in declared_dps:
+            pos_n = getattr(dp_p, "pos", None) or getattr(dp_p, "pos_net", "")
+            neg_n = getattr(dp_p, "neg", None) or getattr(dp_p, "neg_net", "")
+            if not pos_n or not neg_n:
+                continue
+            tp_p18 = [t for t in pcb.tracks if t.net == pos_n]
+            tn_p18 = [t for t in pcb.tracks if t.net == neg_n]
+            if not tp_p18 and not tn_p18:
+                continue
+            vp_p18 = [v for v in pcb.vias if v.net == pos_n]
+            vn_p18 = [v for v in pcb.vias if v.net == neg_n]
+            pp_p18 = [p for p in all_pcb_pads if p.net == pos_n]
+            pn_p18 = [p for p in all_pcb_pads if p.net == neg_n]
+            w_p18 = float(getattr(dp_p, "width_mil", 6.5) or 6.5)
+            g_p18 = float(getattr(dp_p, "gap_mil", 8.0) or 8.0)
+            ms_p18 = float(getattr(dp_p, "max_skew_mil", 25.0) or 25.0)
+            m18 = compute_diff_pair_coupling_metrics(
+                tp_p18, tn_p18, vp_p18, vn_p18, pp_p18, pn_p18,
+                width_mil=w_p18, gap_mil=g_p18, max_skew_mil=ms_p18,
+            )
+            cpct = float(m18["coupling_pct"])
+            skew_m = float(m18["skew_mil"])
+            saw_m = int(m18["sawtooth_micro_segs"])
+            # Representative callout location (midpoint of first track or first pad)
+            ref_trks = tp_p18 or tn_p18
+            fx_18 = 0.5 * (ref_trks[0].x1 + ref_trks[0].x2) if ref_trks else 0.5 * (pcb.board_bbox[0] + pcb.board_bbox[2])
+            fy_18 = 0.5 * (ref_trks[0].y1 + ref_trks[0].y2) if ref_trks else 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
+
+            p18_status = "pass"
+            if cpct < 35.0 or saw_m >= 28:
+                p18_status = "error"
+                p18_errors += 1
+                reasons_18 = []
+                if cpct < 35.0:
+                    reasons_18.append(f"parallel coupling {cpct:.1f}% < 35.0% (degraded to uncoupled single-ended routing)")
+                if saw_m >= 28:
+                    reasons_18.append(f"{saw_m} sawtooth micro-segments (>= 28 caterpillar meander threshold)")
+                add_finding(
+                    "P18_DIFF_PAIR_COUPLING",
+                    "error",
+                    f"{pos_n}/{neg_n}",
+                    fx_18,
+                    fy_18,
+                    f"Declared diff pair {pos_n}/{neg_n} failed high-speed coupling gate: {'; '.join(reasons_18)} (skew={skew_m:.1f} mil).",
+                    "Route with coupled diff-pair engine (`route_coupled_diff_pairs`) using BGA/ESD neck-down + single-pass smooth length tuning (>=12 mil trapezoid waves).",
+                )
+            elif cpct < 60.0 or skew_m > max(ms_p18 * 1.5, 45.0) or saw_m >= 16:
+                p18_status = "warning"
+                p18_warnings += 1
+                reasons_18 = []
+                if cpct < 60.0:
+                    reasons_18.append(f"parallel coupling {cpct:.1f}% < 60.0% target")
+                if skew_m > max(ms_p18 * 1.5, 45.0):
+                    reasons_18.append(f"intra-pair skew {skew_m:.1f} mil > {max(ms_p18 * 1.5, 45.0):.1f} mil")
+                if saw_m >= 16:
+                    reasons_18.append(f"{saw_m} short micro-segments (>= 16)")
+                add_finding(
+                    "P18_DIFF_PAIR_COUPLING",
+                    "warning",
+                    f"{pos_n}/{neg_n}",
+                    fx_18,
+                    fy_18,
+                    f"Declared diff pair {pos_n}/{neg_n} coupling/hygiene warning: {'; '.join(reasons_18)}.",
+                    "Inspect pair launch/landing stubs and gloss before single-pass skew tuning.",
+                )
+            p18_pairs.append(
+                {
+                    "pair": f"{pos_n}/{neg_n}",
+                    "coupling_pct": cpct,
+                    "skew_mil": skew_m,
+                    "max_skew_mil": round(ms_p18, 1),
+                    "sawtooth_micro_segs": saw_m,
+                    "vias_pos": int(m18["vias_pos"]),
+                    "vias_neg": int(m18["vias_neg"]),
+                    "status": p18_status,
+                }
+            )
+
+    p18_summary: dict[str, Any] = {
+        "pairs_checked": len(p18_pairs),
+        "avg_coupling_pct": round(sum(r["coupling_pct"] for r in p18_pairs) / len(p18_pairs), 1) if p18_pairs else None,
+        "min_coupling_pct": round(min(r["coupling_pct"] for r in p18_pairs), 1) if p18_pairs else None,
+        "p18_error_count": p18_errors,
+        "p18_warning_count": p18_warnings,
+        "pairs": p18_pairs,
+    }
 
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
@@ -1011,7 +2137,7 @@ def audit_pcb_geometry(
                     f"Net '{udet['net']}' ({udet['pad_count']} pads) has {udet['islands']} disconnected copper island(s) "
                     f"(tracks={udet['tracks']}, pours={udet['pours']}) — real unrouted airwire!"
                 ),
-                "Run `agent-eda pcb-route --engine hybrid` (or fix congested placement) until unrouted_nets == 0.",
+                "Run `agent-eda pcb-route --engine builtin` (or fix congested placement) until unrouted_nets == 0.",
             )
 
     errors = [f for f in findings if f["severity"] == "error"]
@@ -1020,10 +2146,20 @@ def audit_pcb_geometry(
 
     from .pcb_macros import score_pcb_layout
 
+    layout_score_out = dict(score_pcb_layout(pcb))
+    if errors:
+        # Never report a misleading 100 / CARBON / GOOD score when hard physical audit errors exist!
+        from .pcb_placer import normalize_layout_score_grade
+
+        penalty = min(65, 15 * len(errors))
+        layout_score_out["score"] = max(0, min(int(layout_score_out.get("score", 100)) - penalty, 79))
+        layout_score_out["hard_blocked"] = True
+        layout_score_out = normalize_layout_score_grade(layout_score_out)
+
     return {
         "passed": len(errors) == 0,
         "pcb_title": pcb.title,
-        "layout_score": score_pcb_layout(pcb),
+        "layout_score": layout_score_out,
         "summary": {
             "board_size_mil": [round(bx2 - bx1, 1), round(by2 - by1, 1)],
             "board_size_mm": [round((bx2 - bx1) * 0.0254, 2), round((by2 - by1) * 0.0254, 2)],
@@ -1039,6 +2175,37 @@ def audit_pcb_geometry(
             "pours": len(pcb.pours),
             "fills": len(getattr(pcb, "fills", ())),
             "poured_polygons": pcb.poured_count,
+            "poured_islands_audit": {
+                "filled_islands_total": island_rep["filled_islands_total"],
+                "dead_islands_total": island_rep["dead_islands_total"],
+                "unstitched_islands_total": island_rep["unstitched_islands_total"],
+                "tiny_slivers_total": island_rep["tiny_slivers_total"],
+                "p17_error_count": p17_island_errors,
+            },
+            "pour_boundary_pinch_audit": {
+                "count": len(pour_pinch_samples),
+                "clearance_mil": eff_pour_clr,
+                "samples": pour_pinch_samples[:15],
+            },
+            "footprint_via_audit": {
+                "checked": len(pcb.footprint_vias),
+                "min_od_limit_mil": fp_min_via_od,
+                "violations": len(small_fp_vias),
+            },
+            "isolation_audit": {
+                "domains_detected": {d: sorted(ns) for d, ns in sorted(iso_domains.items())},
+                "primary_to_isolated_min_mil": primary_to_iso_min,
+                "inter_isolated_min_mil": inter_iso_min,
+                "min_clearance_by_layer_mil": iso_min_by_layer,
+                "domain_via_leaks": domain_via_leak_count,
+                "iso_clearance_limit_mil": iso_clearance_mil,
+                "inter_iso_clearance_limit_mil": inter_iso_clearance_mil,
+            },
+            "xtal_topology_audit": {
+                "passive_clusters_checked": xtal_clusters_checked,
+                "p16_violation_count": xtal_topology_violations,
+            },
+            "diff_pair_coupling_summary": p18_summary,
             "hs_ac_coupling": {
                 "series_caps_detected": hs_ac_caps_total,
                 "caps_with_reference_cutout": hs_ac_caps_with_cutout,
@@ -1046,6 +2213,16 @@ def audit_pcb_geometry(
             "rf_antenna_keepout": {
                 "antennas_detected": antennas_detected,
                 "antennas_with_keepout": antennas_with_keepout,
+            },
+            "decoupling_audit": {
+                "caps_checked": decap_checked,
+                "far_from_ic_count": decap_far_ic,
+                "far_gnd_via_count": decap_far_via,
+                "smps_output_caps_exempted": decap_smps_exempt,
+            },
+            "corner_audit": {
+                "acute_count": acute_count,
+                "hs_right_angle_count": hs_right_count,
             },
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),
@@ -1197,11 +2374,25 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
     return "\n".join(svg)
 
 
-def audit_pcb_file(project_path: Path, pcb_title: str | None = None, svg_out: Path | None = None) -> dict[str, Any]:
+def audit_pcb_file(
+    project_path: Path,
+    pcb_title: str | None = None,
+    svg_out: Path | None = None,
+    *,
+    bga_vippo: bool | None = None,
+    board_plan: Any | None = None,
+    board_plan_path: Path | None = None,
+) -> dict[str, Any]:
     """High-level entry point: load `.eprj3` / `.epro2` / `.epcb2`, run PCB audit, and optionally emit annotated SVG."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    report = audit_pcb_geometry(pcb)
+    plan_obj = board_plan
+    if plan_obj is None and board_plan_path is not None and Path(board_plan_path).exists():
+        from .board_plan import load_board_plan
+
+        plan_obj = load_board_plan(Path(board_plan_path))
+    eff_bga_vippo = bga_vippo if bga_vippo is not None else getattr(plan_obj, "bga_vippo", None)
+    report = audit_pcb_geometry(pcb, bga_vippo=eff_bga_vippo, board_plan=plan_obj)
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_pcb_audit_svg(pcb, report), encoding="utf-8")

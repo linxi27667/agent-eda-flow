@@ -723,6 +723,26 @@ def _project_root(path: Path) -> Path:
     return path.parent
 
 
+def _read_owned_manifest(path: Path) -> dict[str, Any] | None:
+    """Return parsed agent build manifest when it proves `agent-eda-flow` ownership."""
+    mpath = path / MANIFEST_FILENAME
+    if not mpath.is_file():
+        return None
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    gen = data.get("generator") if isinstance(data.get("generator"), dict) else {}
+    last_st = data.get("last_stage") if isinstance(data.get("last_stage"), dict) else {}
+    schema = str(data.get("schema") or "")
+    tool = str(data.get("tool") or gen.get("tool") or last_st.get("tool") or "")
+    if tool == "agent-eda-flow" or schema.startswith("agent-eda-flow/"):
+        return data
+    return None
+
+
 def check_build_destination(path: Path, *, strict: bool) -> None:
     """Accept a fresh directory or a single owned legacy build; never clear a foreign project."""
     if not path.exists():
@@ -737,9 +757,12 @@ def check_build_destination(path: Path, *, strict: bool) -> None:
             raise ValueError(f"Build destination already contains unowned board files: {path}")
         return
     stamp = _read_eprj3_stamp(path)
-    if len(indexes) != 1 or not stamp or stamp.get("tool") != "agent-eda-flow" or not (path / MANIFEST_FILENAME).is_file():
+    manifest = _read_owned_manifest(path)
+    stamp_owned = bool(stamp and stamp.get("tool") == "agent-eda-flow")
+    manifest_owned = bool(not stamp and manifest is not None)
+    if len(indexes) != 1 or manifest is None or not (stamp_owned or manifest_owned):
         raise ValueError(f"Build destination is an existing foreign project. Use a separate output directory: {path}")
-    if stamp.get("quality_profile"):
+    if (stamp and stamp.get("quality_profile")) or manifest.get("quality_profile"):
         raise ValueError(f"Datasheet-profile project cannot be rebuilt in place: {path}")
     if len(list((path / "pcb").glob("*.epcb2"))) != 1 or len(list((path / "sch").glob("*/"))) != 1:
         raise ValueError(f"Existing destination contains multiple boards or schematic documents: {path}")

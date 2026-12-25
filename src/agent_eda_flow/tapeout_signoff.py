@@ -740,7 +740,7 @@ def _endpoint_token(des: str, pin: str, non_polar_set: set[str]) -> str:
 
 
 def _build_net_groups_from_enet(enet: dict[str, Any], non_polar_set: set[str]) -> dict[str, list[str]]:
-    nets: dict[str, list[str]] = {}
+    nets: dict[str, set[tuple[str, str]]] = {}
     for _cid, comp in (enet.get("components") or {}).items():
         props = comp.get("props") or {}
         des = str(props.get("Designator") or "").strip()
@@ -750,12 +750,16 @@ def _build_net_groups_from_enet(enet: dict[str, Any], non_polar_set: set[str]) -
             net = str((pinfo or {}).get("net") or "").strip()
             if not net or net.upper() in {"NC", "N/C", "NO_CONNECT"}:
                 continue
-            nets.setdefault(net, []).append(_endpoint_token(des, str(pnum), non_polar_set))
-    return {k: sorted(v) for k, v in nets.items() if len(v) >= 2}
+            nets.setdefault(net, set()).add((des, str(pnum).strip()))
+    return {
+        k: sorted(_endpoint_token(des, pin, non_polar_set) for des, pin in pairs)
+        for k, pairs in nets.items()
+        if len(pairs) >= 2
+    }
 
 
 def _build_net_groups_from_pcb(pcb: ParsedPcb, non_polar_set: set[str]) -> dict[str, list[str]]:
-    nets: dict[str, list[str]] = {}
+    nets: dict[str, set[tuple[str, str]]] = {}
     for des, comp in pcb.components.items():
         if IGNORED_MECH_RE.match(des):
             continue
@@ -763,8 +767,12 @@ def _build_net_groups_from_pcb(pcb: ParsedPcb, non_polar_set: set[str]) -> dict[
             net = (p.net or "").strip()
             if not net or net.upper() in {"NC", "N/C", "NO_CONNECT"}:
                 continue
-            nets.setdefault(net, []).append(_endpoint_token(des, str(p.num), non_polar_set))
-    return {k: sorted(v) for k, v in nets.items() if len(v) >= 2}
+            nets.setdefault(net, set()).add((des, str(p.num).strip()))
+    return {
+        k: sorted(_endpoint_token(des, pin, non_polar_set) for des, pin in pairs)
+        for k, pairs in nets.items()
+        if len(pairs) >= 2
+    }
 
 
 def _decide_signoff(report: dict, *, strict: bool, full_stack: bool = False) -> dict:
@@ -1550,6 +1558,7 @@ def run_tapeout_signoff_file(
     if (not lvs_only) and is_eprj3_dir:
         drc_options: list[str] | None = None
         fab_cfg: dict[str, Any] | None = None
+        bp: Any | None = None
         if board_plan_path is not None:
             bp = load_board_plan(Path(board_plan_path))
             fab_cfg = {
@@ -1599,7 +1608,7 @@ def run_tapeout_signoff_file(
             report["unmeasured_gates"].extend(f"EPRJ3_{key.upper()}" for key in missing_results)
         eprj3_gates["passed"] = bool(eprj3_gates.get("passed")) and bool(netcheck_res.get("ok"))
 
-        pcb_audit_res = audit_pcb_file(proj_p)
+        pcb_audit_res = audit_pcb_file(proj_p, board_plan=bp)
         pi_res = audit_pcb_power_integrity(pcb)
 
         val_data = eprj3_gates.get("validate")

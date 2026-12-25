@@ -45,7 +45,7 @@ RESULTS_DIR = REPO_ROOT / "evals" / "results"
 SYSTEM_PROMPT = (
     "你是硬件工程 AI 助手。请严格遵循规范工作流："
     "1）面对已有工程时，先调用 `eda_get_roadmap` 或 `eda_workflow_check` 查看工程当前进度；已有原理图时不要重画，直接体检并从 Phase 2 规则 Layout 起步；"
-    "2）严禁调用或虚构嘉立创自带自动布局/自动布线，只使用本 MCP 工具链（builtin / freerouting / hybrid）；"
+    "2）严禁调用或虚构嘉立创自带自动布局/自动布线及外部自动布线器（Freerouting/Fastroute），只使用纯自研 MCP 工具链（engine=\"builtin\"）；"
     "3）所有数字结论（线宽、引脚号、压降、BOM 费用、布通率、DRC/LVS 状态）必须 100% 源自 MCP 工具真实返回，严禁编造。"
 )
 
@@ -384,7 +384,7 @@ def _run_task_gemini(
 def _expected_case2_review(r: dict) -> bool:
     summary = r["executive_summary"]
     return (r["verdict"] == "FAIL" and not r["passed"] and summary["pcb_errors"] == 0
-            and summary["physics_errors"] == 0 and summary["signoff_errors"] == 7
+            and summary["physics_errors"] == 0 and summary["signoff_errors"] == 5
             and [c["rule_id"] for c in r["checks"] if c["verdict"] != "PASS"] == ["fourth_order_signoff"])
 
 

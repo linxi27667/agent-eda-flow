@@ -84,7 +84,7 @@ def test_cleanroom_hygiene_zero_employer_leaks():
             continue
         if any(
             part in p.parts
-            for part in (".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "out")
+            for part in (".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", "out")
         ):
             continue
         if p.name == "test_agent_eda_flow.py":

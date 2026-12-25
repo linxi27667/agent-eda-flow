@@ -623,6 +623,18 @@ def calc_ipc2152_trace_current(
 
 def _infer_rail_peak_current_a(net: str) -> float:
     u = net.upper()
+    # Micro-amp analog reference / bias pins (never high-current power trunks)
+    if re.search(r"(?:VMID|VREF|VBIAS|MICBIAS|(?:^|_)VBG\d*(?:$|_)|(?:^|_)AREF(?:$|_))", u):
+        return 0.01
+    # Low-current debug USB / UART utility rails (e.g. CH343P VBUS_DBG <= 20..100 mA)
+    if re.search(r"(?:VBUS_?DBG|DBG_?VBUS|DEBUG_?VBUS|VBUS_?DEBUG|(?:^|_)UART\d*(?:_|$))", u):
+        return 0.1
+    # Filtered / analog / PLL / codec / RTC low-current rails (must precede generic VCC5V/VDD5V)
+    if re.search(
+        r"(?:_FILT(?:$|_)|FILT_(?:VCC|VDD|AVDD|VDDA|5V|3V3)|_ANA(?:$|_)|VCCA|AVDD|VDDA|AVCC|DOVDD|PLL|ADC|DAC|CODEC|RTC|VRTC|LDO_1V8|VBACKUP)",
+        u,
+    ):
+        return 0.25
     if re.search(r"VDD_CPU_BIG|VDD_GPU|VDD_NPU", u):
         return 4.0
     if re.search(r"VPP24V|VIN_24V|VDD_12V|VCC12V|VCC4V0_SYS|VCC5V0_SYS|VDD24V", u):
@@ -631,9 +643,206 @@ def _infer_rail_peak_current_a(net: str) -> float:
         return 2.0
     if re.search(r"VCC5V|VDD5V|VBUS|OTG.*VBUS|PA_PVDD", u):
         return 1.5
-    if re.search(r"VCCA|AVDD|VDDA|DOVDD|PLL|ADC|CODEC|RTC|VRTC|LDO_1V8|VBACKUP", u):
-        return 0.25
     return 0.8
+
+
+_ESD_TVS_PART_RE = re.compile(
+    r"(?:USBLC|PESD|PRTR|TPD\d|SRV05|RCLAMP|LESD|SMBJ|SMAJ|SMF|SM712|P6KE|1\.5KE|\bESD\b|\bTVS\b)",
+    re.IGNORECASE,
+)
+
+
+def _parse_resistor_ohms(raw_value: str | None) -> float | None:
+    """Parse common resistor value strings (`100k`, `4k7`, `10 kΩ`, `1M`, `22R`, `0.1R`, `4700`)."""
+    txt = str(raw_value or "").strip().replace("Ω", "").replace("ohm", "").replace("OHM", "").replace(" ", "")
+    if not txt:
+        return None
+    # Handle shorthand decimal-in-multiplier like `4k7`, `10K2`, `1M5`, `4R7`
+    m_sh = re.match(r"^(\d+)([rRkKmMgG])(\d+)", txt)
+    if m_sh:
+        base = float(f"{m_sh.group(1)}.{m_sh.group(3)}")
+        mult = {"r": 1.0, "k": 1e3, "m": 1e6, "g": 1e9}[m_sh.group(2).lower()]
+        return base * mult
+    m_std = re.match(r"^(\d+(?:\.\d+)?)([rRkKmMgG]?)", txt)
+    if not m_std:
+        return None
+    val = float(m_std.group(1))
+    unit = m_std.group(2).lower()
+    if unit == "r" or unit == "":
+        return val
+    if unit == "k":
+        return val * 1e3
+    if unit == "m":
+        return val * 1e6
+    if unit == "g":
+        return val * 1e9
+    return None
+
+
+def _classify_high_z_stub_segments(
+    pcb: ParsedPcb,
+    net_name: str,
+    tlist: list[Any],
+) -> tuple[list[Any], list[Any]]:
+    """Split a power rail's track segments into `(high_current_segs, high_z_or_esd_stub_segs)`.
+
+    Uses leaf-peeling on the rail's routed segment/via graph: any dead-end branch whose leaf pad(s)
+    belong exclusively to high-value resistors (`>= 1 kΩ`) or ESD/TVS clamp pins — and that does not
+    sit on any simple path between high-current pins (regulators, connectors, inductors, fuses, low-R
+    resistors, or non-ESD IC pins) — is isolated as a high-impedance sense/divider/pull-up/ESD stub.
+    """
+    net_u = net_name.upper()
+    valid_tracks = [t for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 5.0]
+    if not valid_tracks:
+        return [], []
+
+    def _is_high_z_component(des: str, comp: Any) -> bool:
+        ud = des.upper()
+        if re.match(r"^(?:R|RN)\d*", ud) and not ud.startswith(("RLY", "RV")):
+            ohms = _parse_resistor_ohms(getattr(comp, "value", None))
+            if ohms is None:
+                ohms = _parse_resistor_ohms(getattr(comp, "mpn", None))
+            return ohms is not None and ohms >= 1000.0
+        desc = f"{getattr(comp, 'mpn', '') or ''} {getattr(comp, 'value', '') or ''} {getattr(comp, 'footprint_name', '') or ''}"
+        if _ESD_TVS_PART_RE.search(desc) or re.match(r"^(?:ESD|TVS)\d*", ud):
+            return True
+        return False
+
+    # Collect world-space pad anchors on this net
+    high_z_pads: list[tuple[float, float, float, float]] = []
+    high_i_pads: list[tuple[float, float, float, float]] = []
+    for des_c, comp_c in pcb.components.items():
+        is_hz = _is_high_z_component(des_c, comp_c)
+        for p_c in comp_c.pads:
+            if not p_c.net or p_c.net.upper() != net_u:
+                continue
+            hw = max(6.0, float(p_c.width) * 0.5 + 4.0)
+            hh = max(6.0, float(p_c.height) * 0.5 + 4.0)
+            box = (p_c.x - hw, p_c.y - hh, p_c.x + hw, p_c.y + hh)
+            if is_hz:
+                high_z_pads.append(box)
+            elif not des_c.upper().startswith(("C", "TP", "MARK", "H", "MH")):
+                high_i_pads.append(box)
+
+    if not high_z_pads:
+        return valid_tracks, []
+
+    # Union-find endpoints snapped to 2 mil grid (linking across layers at vias on this net)
+    def _pt_key(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x / 2.0)), int(round(y / 2.0)))
+
+    node_id_by_key: dict[tuple[int, int], int] = {}
+    node_xy: list[tuple[float, float]] = []
+
+    def _get_node(x: float, y: float) -> int:
+        k = _pt_key(x, y)
+        idx = node_id_by_key.get(k)
+        if idx is None:
+            idx = len(node_xy)
+            node_id_by_key[k] = idx
+            node_xy.append((x, y))
+        return idx
+
+    edges: list[tuple[int, int]] = []
+    adj: dict[int, set[int]] = {}
+    for e_idx, tr in enumerate(valid_tracks):
+        u = _get_node(tr.x1, tr.y1)
+        v = _get_node(tr.x2, tr.y2)
+        edges.append((u, v))
+        adj.setdefault(u, set()).add(e_idx)
+        adj.setdefault(v, set()).add(e_idx)
+
+    # Also bridge near-coincident endpoints (within 8 mil) via a tiny spatial pass when on same pad/via
+    n_nodes = len(node_xy)
+    parent = list(range(n_nodes))
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # Merge endpoints that sit on the same pad box so T-taps from a pad share one node
+    for box in (*high_i_pads, *high_z_pads):
+        hits = [
+            idx
+            for idx, (nx, ny) in enumerate(node_xy)
+            if box[0] <= nx <= box[2] and box[1] <= ny <= box[3]
+        ]
+        for h_i in hits[1:]:
+            _union(hits[0], h_i)
+    for v_obj in pcb.vias:
+        if v_obj.net and v_obj.net.upper() == net_u:
+            vr = max(8.0, float(v_obj.via_d) * 0.5 + 3.0)
+            hits = [
+                idx
+                for idx, (nx, ny) in enumerate(node_xy)
+                if math.hypot(nx - v_obj.x, ny - v_obj.y) <= vr
+            ]
+            for h_i in hits[1:]:
+                _union(hits[0], h_i)
+
+    # Build canonical edge adjacency over merged cluster nodes
+    c_adj: dict[int, set[int]] = {}
+    c_edges: list[tuple[int, int]] = []
+    for e_idx, (u, v) in enumerate(edges):
+        ru, rv = _find(u), _find(v)
+        c_edges.append((ru, rv))
+        if ru != rv:
+            c_adj.setdefault(ru, set()).add(e_idx)
+            c_adj.setdefault(rv, set()).add(e_idx)
+
+    node_is_hi: set[int] = set()
+    node_is_hz: set[int] = set()
+    for idx, (nx, ny) in enumerate(node_xy):
+        r = _find(idx)
+        if any(bx0 <= nx <= bx1 and by0 <= ny <= by1 for bx0, by0, bx1, by1 in high_i_pads):
+            node_is_hi.add(r)
+        if any(bx0 <= nx <= bx1 and by0 <= ny <= by1 for bx0, by0, bx1, by1 in high_z_pads):
+            node_is_hz.add(r)
+    # A node touching both a high-current pin and a high-Z pin acts as a trunk junction
+    node_is_hz_only = node_is_hz - node_is_hi
+
+    # Iterative leaf-peeling strictly from high-Z/ESD-only leaf nodes
+    active_edges = set(range(len(valid_tracks)))
+    peeled_edges: set[int] = set()
+    hz_tainted_nodes = set(node_is_hz_only)
+
+    while True:
+        progressed = False
+        for node_r in list(c_adj.keys()):
+            if node_r in node_is_hi or node_r not in hz_tainted_nodes:
+                continue
+            inc = [ei for ei in c_adj[node_r] if ei in active_edges]
+            if len(inc) == 1:
+                ei = inc[0]
+                active_edges.remove(ei)
+                peeled_edges.add(ei)
+                ru, rv = c_edges[ei]
+                other = rv if ru == node_r else ru
+                if other not in node_is_hi:
+                    hz_tainted_nodes.add(other)
+                progressed = True
+        if not progressed:
+            break
+
+    # Also treat isolated 1-edge/2-edge disconnected stubs anchored solely to high-Z/ESD pads as stubs
+    for ei in list(active_edges):
+        ru, rv = c_edges[ei]
+        if (ru in node_is_hz_only and rv not in node_is_hi and len([x for x in c_adj.get(rv, ()) if x in active_edges]) <= 1 and rv in hz_tainted_nodes) or (
+            rv in node_is_hz_only and ru not in node_is_hi and len([x for x in c_adj.get(ru, ()) if x in active_edges]) <= 1 and ru in hz_tainted_nodes
+        ):
+            active_edges.remove(ei)
+            peeled_edges.add(ei)
+
+    high_i_segs = [valid_tracks[i] for i in range(len(valid_tracks)) if i not in peeled_edges]
+    stub_segs = [valid_tracks[i] for i in range(len(valid_tracks)) if i in peeled_edges]
+    return high_i_segs, stub_segs
 
 
 def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str, Any]:
@@ -643,8 +852,13 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
         r"(?:_EN\d*|_EN_H|_EN_N|_FB\d*|_LX\d*|(?:^|_)BUCK\d*_SW\d*|_PG\d*|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|_DRV|_GATE|_PWM|_STAT|_FAULT|_CLK|_DATA|_SDA|_SCL|_INT|_CS|_TX|_RX|_DN|_DP|_DM|_RST|_RESET|_LED|_KEY|_IRQ|_ADDR)$",
         re.IGNORECASE,
     )
+    # Micro-amp analog reference / bias pins (e.g. AUD_VMID, ADC_VREF, VREF_DDR, VBG, MIC_VBIAS)
+    analog_ref_bias_re = re.compile(
+        r"(?:VMID|VREF|VBIAS|MICBIAS|(?:^|_)VBG\d*(?:$|_)|(?:^|_)AREF(?:$|_))",
+        re.IGNORECASE,
+    )
     power_re = re.compile(
-        r"(?:^(?:VPP|VDD|VCC|VCCA|VCCD|VDDA|VDDQ|VDD2H|VDD2L|AVDD|DVDD|PVDD|VIN|VOUT|VSYS|VBAT|VBUS|OTG\d*_VBUS|USB\d*_VBUS|3V3_|1V8_|1V05_|5V_|12V_|24V_|EDP_3V3|HUB_3V3|MINIP[IC]+E_3V3)|(?:^|_)(?:VSYS|VBAT\+?|VBUS|VRTC|VMID|PVDD|AVDD|DVDD|DOVDD|VDD_SPI|VDD_3V3|LDO_1V8|3V3_SW|2V8_SW|1V5_SW|DC1SW|ALDO\d+|BLDO\d+|DLDO\d+|AF_VCC)(?:$|_|SW))",
+        r"(?:^(?:VPP|VDD|VCC|VCCA|VCCD|VDDA|VDDQ|VDD2H|VDD2L|AVDD|DVDD|PVDD|VIN|VOUT|VSYS|VBAT|VBUS|OTG\d*_VBUS|USB\d*_VBUS|3V3_|1V8_|1V05_|5V_|12V_|24V_|EDP_3V3|HUB_3V3|MINIP[IC]+E_3V3)|(?:^|_)(?:VSYS|VBAT\+?|VBUS|VRTC|PVDD|AVDD|DVDD|DOVDD|VDD_SPI|VDD_3V3|LDO_1V8|3V3_SW|2V8_SW|1V5_SW|DC1SW|ALDO\d+|BLDO\d+|DLDO\d+|AF_VCC)(?:$|_|SW))",
         re.IGNORECASE,
     )
 
@@ -659,14 +873,20 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
 
     by_net: dict[str, list[Any]] = {}
     for t in pcb.tracks:
-        if not t.net or gnd_re.match(t.net) or non_pwr_ctrl_re.search(t.net):
+        if not t.net or gnd_re.match(t.net) or non_pwr_ctrl_re.search(t.net) or analog_ref_bias_re.search(t.net):
             continue
         if power_re.search(t.net):
             by_net.setdefault(t.net, []).append(t)
 
     # Also include poured/filled power rails with zero routed tracks (common on 8-12L power planes!)
     for p in (*pcb.pours, *getattr(pcb, "fills", ())):
-        if p.net and not gnd_re.match(p.net) and not non_pwr_ctrl_re.search(p.net) and power_re.search(p.net):
+        if (
+            p.net
+            and not gnd_re.match(p.net)
+            and not non_pwr_ctrl_re.search(p.net)
+            and not analog_ref_bias_re.search(p.net)
+            and power_re.search(p.net)
+        ):
             by_net.setdefault(p.net, [])
 
     # Map connected components per net so high-impedance resistor-divider voltage-sense nets
@@ -699,17 +919,21 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
         return has_resistor and (not has_power_source) and (not multi_pin_ic) and len(ic_pad_counts) <= 1
 
     for net, tlist in sorted(by_net.items()):
-        segs = [(math.hypot(t.x2 - t.x1, t.y2 - t.y1), t.width, t.layer_id) for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 5.0]
+        all_segs = [(math.hypot(t.x2 - t.x1, t.y2 - t.y1), t.width, t.layer_id) for t in tlist if math.hypot(t.x2 - t.x1, t.y2 - t.y1) > 5.0]
         has_plane = net.upper() in poured_or_filled_nets
-        if not segs and not has_plane:
+        if not all_segs and not has_plane:
             continue
-        is_sense_only = (not has_plane) and _is_high_z_voltage_sense_net(net)
+        high_i_tracks, stub_tracks = _classify_high_z_stub_segments(pcb, net, tlist)
+        high_i_segs = [(math.hypot(t.x2 - t.x1, t.y2 - t.y1), t.width, t.layer_id) for t in high_i_tracks]
+        stub_segs = [(math.hypot(t.x2 - t.x1, t.y2 - t.y1), t.width, t.layer_id) for t in stub_tracks]
+        is_sense_only = (not has_plane) and (_is_high_z_voltage_sense_net(net) or (bool(stub_segs) and not high_i_segs))
+        eval_segs = high_i_segs if high_i_segs else all_segs
         i_load = 0.01 if is_sense_only else _infer_rail_peak_current_a(net)
         via_cnt = vias_by_net.get(net.upper(), 0)
-        if segs:
-            total_len = sum(s[0] for s in segs)
-            min_w = min(s[1] for s in segs)
-            avg_w = sum(s[0] * s[1] for s in segs) / max(1.0, total_len)
+        if eval_segs:
+            total_len = sum(s[0] for s in eval_segs)
+            min_w = min(s[1] for s in eval_segs)
+            avg_w = sum(s[0] * s[1] for s in eval_segs) / max(1.0, total_len)
             neck_calc = calc_ipc2152_trace_current(min_w, total_len, cu_oz=cu_oz, delta_t_c=20.0, load_current_a=i_load)
             avg_calc = calc_ipc2152_trace_current(avg_w, total_len, cu_oz=cu_oz, delta_t_c=20.0, load_current_a=i_load)
             neck_i_max = neck_calc["max_current_a"]
@@ -717,20 +941,22 @@ def audit_pcb_power_integrity(pcb: ParsedPcb, *, cu_oz: float = 1.0) -> dict[str
         else:
             total_len, min_w, avg_w, neck_i_max, ir_drop_mv = 0.0, 0.0, 0.0, 99.0, 0.0
 
-        rails_report.append(
-            {
-                "rail": net,
-                "assumed_peak_current_a": i_load,
-                "has_copper_plane_or_fill": has_plane,
-                "via_count": via_cnt,
-                "routed_length_mil": round(total_len, 1),
-                "min_neck_width_mil": round(min_w, 1),
-                "weighted_avg_width_mil": round(avg_w, 1),
-                "neck_max_current_20c_a": neck_i_max,
-                "estimated_series_ir_drop_mv": ir_drop_mv,
-            }
-        )
-        if segs and neck_i_max < i_load * 0.75 and not has_plane:
+        row: dict[str, Any] = {
+            "rail": net,
+            "assumed_peak_current_a": i_load,
+            "has_copper_plane_or_fill": has_plane,
+            "via_count": via_cnt,
+            "routed_length_mil": round(total_len, 1),
+            "min_neck_width_mil": round(min_w, 1),
+            "weighted_avg_width_mil": round(avg_w, 1),
+            "neck_max_current_20c_a": neck_i_max,
+            "estimated_series_ir_drop_mv": ir_drop_mv,
+        }
+        if stub_segs:
+            row["excluded_high_z_stub_count"] = len(stub_segs)
+            row["excluded_high_z_stub_min_width_mil"] = round(min(s[1] for s in stub_segs), 1)
+        rails_report.append(row)
+        if eval_segs and neck_i_max < i_load * 0.75 and not has_plane:
             warnings.append(
                 {
                     "rail": net,

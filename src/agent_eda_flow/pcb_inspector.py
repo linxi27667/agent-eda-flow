@@ -12,6 +12,7 @@ Built to empower strong AI models rather than constrain them:
 from __future__ import annotations
 
 import collections
+import html
 import math
 import re
 from pathlib import Path
@@ -176,14 +177,29 @@ def audit_split_plane_seam_crossings(
         return []
     power_lids = {int(pr.layer_id) for pr in split_pours}
     cu_layers = active_copper_layers(pcb)
-    is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
     if adjacent_signal_layers is None:
-        # On 6L (JLC06161H-3313), L3 (16) sits 4.3 mil from L4 (17); on 4L, L4 (2) sits next to L3 (16).
+        from .master_rules import get_master_profile
+
+        prof = get_master_profile(len(cu_layers))
+        gnd_ref_set = set(prof.gnd_reference_layers)
+        # Physical stack order: Top(1), Inner1..InnerN(15..46 sorted), Bottom(2)
+        inner_sorted = sorted(lid for lid in cu_layers if 15 <= lid <= 46)
+        stack_order = [1, *inner_sorted, 2]
         adj: set[int] = set()
-        if 17 in power_lids and is_6plus:
-            adj.add(16)
-        if 16 in power_lids and not is_6plus:
-            adj.add(2)
+        for idx_l, lid in enumerate(stack_order):
+            if lid not in power_lids:
+                continue
+            for nb_idx in (idx_l - 1, idx_l + 1):
+                if 0 <= nb_idx < len(stack_order):
+                    nb = stack_order[nb_idx]
+                    if nb not in power_lids and nb not in gnd_ref_set:
+                        adj.add(nb)
+        if not adj:
+            is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
+            if 17 in power_lids and is_6plus:
+                adj.add(16)
+            if 16 in power_lids and not is_6plus:
+                adj.add(2)
         adjacent_signal_layers = tuple(sorted(adj))
     if not adjacent_signal_layers:
         return []
@@ -237,13 +253,237 @@ def audit_split_plane_seam_crossings(
     return crossings
 
 
+def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone-chain 2D convex hull in CCW order."""
+    uniq = sorted({(round(p[0], 3), round(p[1], 3)) for p in pts})
+    if len(uniq) <= 2:
+        return uniq
+
+    def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in uniq:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _poly_area(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    acc = 0.0
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def _padded_hull_polygon(
+    pts: list[tuple[float, float]],
+    margin: float,
+    clip_bbox: tuple[float, float, float, float],
+) -> list[tuple[float, float]]:
+    """Expand a point cloud into an octilinear-padded convex hull clipped to board inset."""
+    cx1, cy1, cx2, cy2 = clip_bbox
+    d_diag = margin * 0.7071
+    expanded: list[tuple[float, float]] = []
+    for px, py in pts:
+        for ox, oy in (
+            (margin, 0.0), (-margin, 0.0), (0.0, margin), (0.0, -margin),
+            (d_diag, d_diag), (-d_diag, d_diag), (d_diag, -d_diag), (-d_diag, -d_diag),
+        ):
+            expanded.append(
+                (
+                    round(min(cx2, max(cx1, px + ox)), 2),
+                    round(min(cy2, max(cy1, py + oy)), 2),
+                )
+            )
+    return _convex_hull_2d(expanded)
+
+
+def _de_pinch_island_rect(
+    pcb: ParsedPcb,
+    net: str,
+    sx1: float,
+    sy1: float,
+    sx2: float,
+    sy2: float,
+    own_pts: list[tuple[float, float]],
+    clip_bbox: tuple[float, float, float, float],
+    chamfer: float = 25.0,
+    clearance_mil: float = 12.0,
+) -> tuple[list[tuple[float, float]], list[dict[str, Any]]]:
+    """Adjust chamfered-rect island edges so foreign vias/THT pads never sit in EasyEDA's `<12 mil` outside pinch band."""
+    cx1, cy1, cx2, cy2 = clip_bbox
+    foreign_objs: list[tuple[float, float, float, str]] = []
+    for v in (*pcb.vias, *pcb.footprint_vias):
+        if v.net != net:
+            foreign_objs.append((v.x, v.y, v.via_d / 2.0, v.net or ""))
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.layer_id == 12 and p.net != net:
+                foreign_objs.append((p.x, p.y, max(p.width, p.height) / 2.0, p.net or ""))
+
+    def _pinch_count(poly: list[tuple[float, float]]) -> int:
+        n_p = len(poly)
+        cnt = 0
+        for fx, fy, fr, _fn in foreign_objs:
+            if point_in_polygon(fx, fy, poly):
+                continue
+            md = min(_seg_pt_dist(fx, fy, poly[k][0], poly[k][1], poly[(k + 1) % n_p][0], poly[(k + 1) % n_p][1]) for k in range(n_p))
+            if md < fr + clearance_mil:
+                cnt += 1
+        return cnt
+
+    def _owns_all(poly: list[tuple[float, float]]) -> bool:
+        return all(point_in_polygon(ox, oy, poly, eps=4.0) for ox, oy in own_pts)
+
+    x1, y1, x2, y2 = sx1, sy1, sx2, sy2
+    adjustments: list[dict[str, Any]] = []
+    for _pass in range(4):
+        poly = _chamfered_rect(x1, y1, x2, y2, chamfer=chamfer)
+        n_p = len(poly)
+        pinched: list[tuple[float, float, float, float, str]] = []
+        for fx, fy, fr, fnet in foreign_objs:
+            if point_in_polygon(fx, fy, poly):
+                continue
+            md = min(_seg_pt_dist(fx, fy, poly[k][0], poly[k][1], poly[(k + 1) % n_p][0], poly[(k + 1) % n_p][1]) for k in range(n_p))
+            if md < fr + clearance_mil:
+                pinched.append((fx, fy, fr, md, fnet))
+        if not pinched:
+            break
+        cur_cnt = len(pinched)
+        # Try expanding or retracting the nearest edge to either cleanly enclose the foreign via (native anti-pad)
+        # or cleanly push the edge > 12 mil outside it, accepting whichever strictly reduces total pinch count!
+        best_box: tuple[float, float, float, float] | None = None
+        best_cnt = cur_cnt
+        best_note = ""
+        fx0, fy0, fr0, _md0, fnet0 = pinched[0]
+        enclose_pad = fr0 + 8.0
+        retract_pad = fr0 + clearance_mil + 2.5
+        edge_cands: list[tuple[str, float, float, float, float]] = []
+        if fy0 <= y1 + fr0 + clearance_mil:
+            edge_cands.append(("expand_south", x1, max(cy1, fy0 - enclose_pad), x2, y2))
+            edge_cands.append(("retract_south", x1, min(y2 - 60.0, fy0 + retract_pad), x2, y2))
+        if fy0 >= y2 - fr0 - clearance_mil:
+            edge_cands.append(("expand_north", x1, y1, x2, min(cy2, fy0 + enclose_pad)))
+            edge_cands.append(("retract_north", x1, y1, x2, max(y1 + 60.0, fy0 - retract_pad)))
+        if fx0 <= x1 + fr0 + clearance_mil:
+            edge_cands.append(("expand_west", max(cx1, fx0 - enclose_pad), y1, x2, y2))
+            edge_cands.append(("retract_west", min(x2 - 60.0, fx0 + retract_pad), y1, x2, y2))
+        if fx0 >= x2 - fr0 - clearance_mil:
+            edge_cands.append(("expand_east", x1, y1, min(cx2, fx0 + enclose_pad), y2))
+            edge_cands.append(("retract_east", x1, y1, max(x1 + 60.0, fx0 - retract_pad), y2))
+
+        for label, bx1c, by1c, bx2c, by2c in edge_cands:
+            if bx2c - bx1c < 50.0 or by2c - by1c < 50.0:
+                continue
+            cand_poly = _chamfered_rect(bx1c, by1c, bx2c, by2c, chamfer=chamfer)
+            if not _owns_all(cand_poly):
+                continue
+            cc = _pinch_count(cand_poly)
+            if cc < best_cnt:
+                best_cnt = cc
+                best_box = (bx1c, by1c, bx2c, by2c)
+                best_note = f"{label} for {fnet0}@({fx0:.1f},{fy0:.1f})"
+        if best_box is None:
+            break
+        x1, y1, x2, y2 = best_box
+        adjustments.append({"net": net, "action": best_note, "pinches_after": best_cnt})
+    return _chamfered_rect(x1, y1, x2, y2, chamfer=chamfer), adjustments
+
+
+_PWR_LAYER_NAME_RE = re.compile(r"(?:^|[^A-Z])(?:PWR|POWER|VCC|VDD)(?:[^A-Z]|$)", re.IGNORECASE)
+_GND_LAYER_NAME_RE = re.compile(r"(?:^|[^A-Z])(?:GND|GROUND|VSS)(?:[^A-Z]|$)", re.IGNORECASE)
+
+
+def _resolve_power_layer_ids(pcb: ParsedPcb, cu_layers: list[int] | None = None) -> list[int]:
+    """Derive actual inner power plane layer IDs dynamically from `pcb.pours`, `pcb.layers`, or `MasterLayerProfile`."""
+    from .master_rules import get_master_profile
+
+    cu = list(cu_layers) if cu_layers is not None else active_copper_layers(pcb)
+    cu_set = set(cu)
+    inner_cu = sorted(lid for lid in cu if 15 <= lid <= 46)
+
+    # 1. Explicit non-GND power pours/fills already placed on inner layers take highest precedence
+    pwr_pour_stats: dict[int, list[float]] = {}
+    for pr in (*pcb.pours, *getattr(pcb, "fills", ())):
+        lid = int(pr.layer_id)
+        if not (15 <= lid <= 46):
+            continue
+        pnet = (pr.net or "").strip()
+        if not pnet or _GND_NET_RE.match(pnet):
+            continue
+        if not _is_power_plane_candidate(pnet):
+            continue
+        bx1, by1, bx2, by2 = pr.bbox
+        area = max(0.0, (bx2 - bx1) * (by2 - by1))
+        st = pwr_pour_stats.setdefault(lid, [0.0, 0.0])
+        st[0] += 1.0
+        st[1] += area
+    if pwr_pour_stats:
+        return [
+            lid
+            for lid, _ in sorted(
+                pwr_pour_stats.items(),
+                key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
+            )
+        ]
+
+    # 2. Declared inner layer names in `pcb.layers` (e.g. `Inner4_PWR`, `L5_POWER`, `PWR05`)
+    named_pwr: list[int] = []
+    for lid in inner_cu:
+        lname = str((pcb.layers.get(lid) or {}).get("layerName") or "").strip()
+        if lname and _PWR_LAYER_NAME_RE.search(lname) and not _GND_LAYER_NAME_RE.search(lname):
+            named_pwr.append(lid)
+    if named_pwr:
+        return named_pwr
+
+    # 3. Stackup-aware MasterLayerProfile default (4L->[16], 6L->[17], 8L->[18], 10L->[19], 12L->[18,19])
+    prof = get_master_profile(len(cu))
+    prof_pwr = [lid for lid in prof.power_plane_layers if lid in cu_set]
+    if prof_pwr:
+        return prof_pwr
+
+    if 17 in cu_set and len(cu) >= 6:
+        return [17]
+    if 16 in cu_set:
+        return [16]
+    return [2]
+
+
+def _resolve_agnd_layer_id(pcb: ParsedPcb, cu_layers: list[int] | None = None) -> int:
+    """Resolve the preferred inner GND reference layer ID for an optional isolated AGND island."""
+    from .master_rules import get_master_profile
+
+    cu = list(cu_layers) if cu_layers is not None else active_copper_layers(pcb)
+    cu_set = set(cu)
+    for pr in pcb.pours:
+        if 15 <= int(pr.layer_id) <= 46 and (pr.net or "").strip().upper() == "AGND":
+            return int(pr.layer_id)
+    prof = get_master_profile(len(cu))
+    inner_gnd = [lid for lid in prof.gnd_reference_layers if 15 <= lid <= 46 and lid in cu_set]
+    if inner_gnd:
+        return inner_gnd[-1]
+    return 18 if 18 in cu_set else (15 if 15 in cu_set else 2)
+
+
 def plan_split_power_planes(
     pcb: ParsedPcb,
     *,
     power_layer_id: int | None = None,
     min_pads: int = 6,
     island_margin_mil: float = 55.0,
-    max_secondary_area_ratio: float = 0.68,
+    max_secondary_area_ratio: float = 0.35,
     include_agnd_island: bool = False,
     agnd_layer_id: int | None = None,
     explicit_secondary_nets: list[str] | None = None,
@@ -252,28 +492,33 @@ def plan_split_power_planes(
 ) -> dict[str, Any]:
     """Synthesize multi-rail partitioned power-plane `PourSpec`s using EasyEDA Pro V4 `POUR.order` priority.
 
-    The dominant main power rail fills the background (`order = 6`, clean 4-corner rect clipped to board
-    outline), while localized secondary power domains (`VBUS_5V`, `AVCC_5V_AUD`, `VDDA_3V3_AUD`, `1V8`,
-    `24V`, etc.) receive chamfered high-priority (`order = 0..4`) copper islands sorted smallest-area-first
-    so EasyEDA Pro V4 natively subtracts higher-priority islands with exact DRC clearance and zero shorts.
+    The dominant main power rail fills the background (`order = N+2`, clean board-clipped contour),
+    while localized secondary power domains (`VBUS_5V`, `AVCC_5V_AUD`, `VDDA_3V3_AUD`, `1V8`, `24V`, etc.)
+    receive tight local convex-hull or chamfered high-priority (`order = 0..N-1`) copper islands sorted
+    smallest-area-first so secondary rails NEVER blindly blanket the primary power rail with an oversized
+    bounding box, and island boundaries auto-avoid `< 12 mil` foreign-via half-edge DRC pinch traps.
     """
     cu_layers = active_copper_layers(pcb)
-    is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
+    resolved_power_lids = _resolve_power_layer_ids(pcb, cu_layers)
     if power_layer_id is None:
-        power_layer_id = 17 if (is_6plus and 17 in cu_layers) else (16 if 16 in cu_layers else 2)
+        power_layer_id = resolved_power_lids[0]
+    elif power_layer_id not in resolved_power_lids:
+        resolved_power_lids = [power_layer_id, *resolved_power_lids]
 
     bx1, by1, bx2, by2 = pcb.board_bbox
     board_area = max(1.0, (bx2 - bx1) * (by2 - by1))
     clip_x1, clip_y1 = bx1 + edge_inset_mil, by1 + edge_inset_mil
     clip_x2, clip_y2 = bx2 - edge_inset_mil, by2 - edge_inset_mil
+    clip_bbox = (clip_x1, clip_y1, clip_x2, clip_y2)
     full_poly = inset_board_polygon(pcb.board_outline, edge_inset_mil, bbox=pcb.board_bbox)
 
-    # Gather pads per power/ground rail
+    # Gather pads per power/ground rail + routed track lengths per rail
     rail_pads: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
     for comp in pcb.components.values():
         for pad in comp.pads:
             if pad.net:
                 rail_pads[pad.net].append((pad.x, pad.y))
+    tracks_per_net: dict[str, int] = collections.Counter(t.net for t in pcb.tracks if t.net)
 
     explicit_set = {n.strip().upper() for n in (explicit_secondary_nets or ()) if n.strip()}
     candidates: list[dict[str, Any]] = []
@@ -284,13 +529,20 @@ def plan_split_power_planes(
         ys = [p[1] for p in pts]
         rx1, ry1 = max(clip_x1, min(xs) - island_margin_mil), max(clip_y1, min(ys) - island_margin_mil)
         rx2, ry2 = min(clip_x2, max(xs) + island_margin_mil), min(clip_y2, max(ys) + island_margin_mil)
-        area_ratio = ((rx2 - rx1) * (ry2 - ry1)) / board_area
+        rect_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
+        hull_poly = _padded_hull_polygon(pts, island_margin_mil, clip_bbox) if len(pts) >= 3 else []
+        hull_area = _poly_area(hull_poly) if len(hull_poly) >= 3 else rect_area
+        use_hull = len(hull_poly) >= 3 and hull_area < 0.78 * rect_area
+        eff_area = hull_area if use_hull else rect_area
+        area_ratio = eff_area / board_area
         candidates.append(
             {
                 "net": net,
                 "pad_count": len(pts),
                 "bbox_mil": (round(rx1, 2), round(ry1, 2), round(rx2, 2), round(ry2, 2)),
-                "area_sq_mil": round((rx2 - rx1) * (ry2 - ry1), 1),
+                "rect_area_ratio": round(rect_area / board_area, 3),
+                "hull_poly": hull_poly if use_hull else None,
+                "area_sq_mil": round(eff_area, 1),
                 "area_ratio": round(area_ratio, 3),
                 "pts": pts,
             }
@@ -300,6 +552,7 @@ def plan_split_power_planes(
     if not candidates:
         return {
             "power_layer_id": power_layer_id,
+            "power_layer_ids": resolved_power_lids,
             "primary_net": None,
             "secondary_nets": [],
             "pours": [],
@@ -308,6 +561,7 @@ def plan_split_power_planes(
         }
 
     primary = candidates[0]
+    primary_pts = list(primary["pts"])
     secondaries: list[dict[str, Any]] = []
     skipped_rails: list[dict[str, Any]] = []
     for cand in candidates[1:]:
@@ -315,9 +569,47 @@ def plan_split_power_planes(
         if not is_explicit and cand["pad_count"] < min_pads:
             skipped_rails.append({"net": cand["net"], "pad_count": cand["pad_count"], "reason": f"pad_count < {min_pads} (better routed as wide trace)"})
             continue
+        # Prevent a sprawling secondary rail bbox from blindly blanketing the primary power plane!
         if not is_explicit and cand["area_ratio"] > max_secondary_area_ratio:
-            skipped_rails.append({"net": cand["net"], "pad_count": cand["pad_count"], "area_ratio": cand["area_ratio"], "reason": "spans > 68% of board (overlaps primary plane too broadly; declare explicit custom polygon if needed)"})
+            tr_cnt = tracks_per_net.get(cand["net"], 0)
+            skipped_rails.append(
+                {
+                    "net": cand["net"],
+                    "pad_count": cand["pad_count"],
+                    "area_ratio": cand["area_ratio"],
+                    "routed_tracks": tr_cnt,
+                    "reason": (
+                        f"spans {cand['area_ratio'] * 100:.1f}% > {max_secondary_area_ratio * 100:.0f}% of board "
+                        "(avoiding blind rectangle blanking over primary plane; route as wide trace or pass explicit custom polygon)"
+                    ),
+                }
+            )
             continue
+        # Also block ANY auto secondary polygon that blankets >= 1 primary rail pad (unless explicit):
+        # when the primary power rail is connected by local plane-fanout vias (skip_poured_power_nets=True),
+        # even a single primary pad covered by a higher-priority secondary island (order < primary.order)
+        # loses access to the primary power plane and triggers a native EasyEDA Connection Error!
+        if not is_explicit and primary_pts:
+            test_poly = (
+                cand["hull_poly"]
+                if cand["hull_poly"] is not None
+                else _chamfered_rect(*cand["bbox_mil"], chamfer=25.0)
+            )
+            blanketed = sum(1 for px, py in primary_pts if point_in_polygon(px, py, test_poly))
+            if blanketed >= 1:
+                skipped_rails.append(
+                    {
+                        "net": cand["net"],
+                        "pad_count": cand["pad_count"],
+                        "area_ratio": cand["area_ratio"],
+                        "primary_pads_blanketed": blanketed,
+                        "reason": (
+                            f"polygon would blanket {blanketed}/{len(primary_pts)} primary '{primary['net']}' pad(s) "
+                            "(skipped to prevent primary power plane Connection Errors)"
+                        ),
+                    }
+                )
+                continue
         secondaries.append(cand)
 
     # Sort secondary islands smallest-area-first so smaller clean islands get lower `order` (higher priority)
@@ -326,9 +618,18 @@ def plan_split_power_planes(
 
     pours: list[PourSpec] = []
     island_reports: list[dict[str, Any]] = []
+    boundary_adjustments: list[dict[str, Any]] = []
     for idx_s, sec in enumerate(secondaries):
         sx1, sy1, sx2, sy2 = sec["bbox_mil"]
-        poly_s = _chamfered_rect(sx1, sy1, sx2, sy2, chamfer=25.0)
+        if sec["hull_poly"] is not None:
+            poly_s = list(sec["hull_poly"])
+            shape_kind = "local_convex_hull"
+        else:
+            poly_s, adj_s = _de_pinch_island_rect(
+                pcb, sec["net"], sx1, sy1, sx2, sy2, sec["pts"], clip_bbox, chamfer=25.0, clearance_mil=12.0
+            )
+            boundary_adjustments.extend(adj_s)
+            shape_kind = "chamfered_rect_depinched" if adj_s else "chamfered_rect"
         pname = f"POUR_L{power_layer_id}_{sec['net']}"
         pours.append(
             PourSpec(
@@ -348,6 +649,7 @@ def plan_split_power_planes(
                 "net": sec["net"],
                 "layer_id": power_layer_id,
                 "role": "secondary_island",
+                "shape": shape_kind,
                 "order": idx_s,
                 "pad_count": sec["pad_count"],
                 "area_ratio": sec["area_ratio"],
@@ -384,16 +686,19 @@ def plan_split_power_planes(
         }
     )
 
-    # Optional isolated AGND island on an inner ground plane (e.g. L5=18 on 6L or L2=15)
+    # Optional isolated AGND island on an inner ground plane (derived dynamically from stackup/pours)
     agnd_island_info = None
     if include_agnd_island and "AGND" in rail_pads and len(rail_pads["AGND"]) >= 8:
-        ag_lid = agnd_layer_id if agnd_layer_id is not None else (18 if 18 in cu_layers else 15)
+        ag_lid = agnd_layer_id if agnd_layer_id is not None else _resolve_agnd_layer_id(pcb, cu_layers)
         apts = rail_pads["AGND"]
         ax1 = max(clip_x1, min(p[0] for p in apts) - island_margin_mil)
         ay1 = max(clip_y1, min(p[1] for p in apts) - island_margin_mil)
         ax2 = min(clip_x2, max(p[0] for p in apts) + island_margin_mil)
         ay2 = min(clip_y2, max(p[1] for p in apts) + island_margin_mil)
-        apoly = _chamfered_rect(ax1, ay1, ax2, ay2, chamfer=30.0)
+        apoly, adj_ag = _de_pinch_island_rect(
+            pcb, "AGND", ax1, ay1, ax2, ay2, apts, clip_bbox, chamfer=30.0, clearance_mil=12.0
+        )
+        boundary_adjustments.extend(adj_ag)
         aname = f"POUR_L{ag_lid}_AGND"
         pours.append(
             PourSpec(
@@ -417,9 +722,10 @@ def plan_split_power_planes(
         }
 
     seam_crossings = audit_split_plane_seam_crossings(pcb, [pr for pr in pours if pr.layer_id == power_layer_id])
-    boundary_pinch_risks = audit_pour_boundary_via_clearance(pcb, pours)
+    boundary_pinch_risks = audit_pour_boundary_via_clearance(pcb, pours, clearance_mil=12.0)
     return {
         "power_layer_id": power_layer_id,
+        "power_layer_ids": resolved_power_lids,
         "primary_net": primary["net"],
         "secondary_nets": [s["net"] for s in secondaries],
         "islands": island_reports,
@@ -427,10 +733,318 @@ def plan_split_power_planes(
         "agnd_island": agnd_island_info,
         "seam_crossings": seam_crossings,
         "seam_crossing_count": len(seam_crossings),
+        "boundary_adjustments": boundary_adjustments,
         "boundary_pinch_risks": boundary_pinch_risks[:25],
         "boundary_pinch_risk_count": len(boundary_pinch_risks),
         "pours": pours,
     }
+
+
+def _min_pad_pitch_mm(comp: Any) -> float | None:
+    """Compute minimum center-to-center pad pitch (mm) among distinct pads on a component."""
+    pads = getattr(comp, "pads", None) or ()
+    n = len(pads)
+    if n < 2:
+        return None
+    best = float("inf")
+    cap = min(n, 64)
+    for i in range(cap):
+        pi = pads[i]
+        for j in range(i + 1, cap):
+            pj = pads[j]
+            d = math.hypot(pi.x - pj.x, pi.y - pj.y)
+            if d > 1.0 and d < best:
+                best = d
+    return round(best * MIL_TO_MM, 3) if best < float("inf") else None
+
+
+def render_congestion_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
+    """Render dark-canvas PCB pre-route congestion X-ray heatmap SVG (moats, intruders & hotspot cells)."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    bw = max(bx2 - bx1, 400.0)
+    bh = max(by2 - by1, 300.0)
+    margin = max(bw, bh) * 0.08
+    vx1, vy1 = bx1 - margin, by1 - margin
+    vw, vh = bw + 2.0 * margin, bh + 2.0 * margin
+
+    canvas_w = 1280
+    header_h = 74
+    footer_h = 52
+    board_h = max(480, min(920, int(canvas_w * (vh / vw))))
+    scale = min((canvas_w - 80.0) / vw, (board_h - 60.0) / vh)
+    ox = (canvas_w - vw * scale) / 2.0
+    oy = (board_h - vh * scale) / 2.0
+    total_h = header_h + board_h + footer_h
+
+    def tx(x: float) -> float:
+        return ox + (x - vx1) * scale
+
+    def ty(y: float) -> float:
+        return oy + (vy1 + vh - y) * scale
+
+    score = report.get("congestion_score", 0)
+    verdict = report.get("routable_verdict", "READY")
+    v_col = "#10B981" if verdict == "READY" else ("#F59E0B" if verdict == "CONGESTED" else "#EF4444")
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas_w}" height="{total_h}" viewBox="0 0 {canvas_w} {total_h}">',
+        '<rect width="100%" height="100%" fill="#091016"/>',
+        f'<rect x="0" y="0" width="{canvas_w}" height="{header_h}" fill="#111C26"/>',
+        f'<text x="24" y="30" fill="#F8FAFC" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="18" font-weight="bold">'
+        f'Pre-Route Congestion X-Ray — {html.escape(pcb.title)}</text>',
+        f'<text x="24" y="54" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
+        f'Score: {score}/100  |  Fine-Pitch ICs: {len(report.get("fine_pitch_ics") or [])}  |  '
+        f'Moat Intruders: {len(report.get("moat_intruders") or [])}  |  '
+        f'Hotspots: {len(report.get("hotspots") or [])}</text>',
+        f'<rect x="{canvas_w - 172}" y="18" width="148" height="36" rx="8" fill="{v_col}" fill-opacity="0.18" stroke="{v_col}" stroke-width="1.5"/>',
+        f'<text x="{canvas_w - 98}" y="41" text-anchor="middle" fill="{v_col}" font-family="Consolas, monospace" font-size="13" font-weight="bold">{html.escape(verdict)}</text>',
+        f'<g transform="translate(0, {header_h})">',
+    ]
+
+    if len(pcb.board_outline) >= 3:
+        pts_str = " ".join(f"{tx(px):.1f},{ty(py):.1f}" for px, py in pcb.board_outline)
+        svg.append(f'<polygon points="{pts_str}" fill="#0D1917" stroke="#475569" stroke-width="2"/>')
+    else:
+        svg.append(
+            f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#0D1917" stroke="#475569" stroke-width="2"/>'
+        )
+
+    # Heatmap cells
+    cell_mil = float(report.get("cell_mm", 2.5)) / MIL_TO_MM
+    for hs in report.get("hotspots") or []:
+        hx1 = hs["x_mm"] / MIL_TO_MM - cell_mil / 2.0
+        hy1 = hs["y_mm"] / MIL_TO_MM - cell_mil / 2.0
+        col = "#EF4444" if hs["severity"] == "HIGH" else "#F59E0B"
+        op = "0.34" if hs["severity"] == "HIGH" else "0.20"
+        svg.append(
+            f'<rect x="{tx(hx1):.1f}" y="{ty(hy1 + cell_mil):.1f}" width="{max(6.0, cell_mil * scale):.1f}" '
+            f'height="{max(6.0, cell_mil * scale):.1f}" fill="{col}" fill-opacity="{op}" stroke="{col}" stroke-opacity="0.55" stroke-width="0.8"/>'
+        )
+
+    # Fine-pitch escape moats
+    moat_mil = float(report.get("moat_mm", 1.8)) / MIL_TO_MM
+    for ic in report.get("fine_pitch_ics") or []:
+        comp = pcb.components.get(ic["ref"])
+        if comp is None:
+            continue
+        mx1, my1, mx2, my2 = comp.bbox[0] - moat_mil, comp.bbox[1] - moat_mil, comp.bbox[2] + moat_mil, comp.bbox[3] + moat_mil
+        svg.append(
+            f'<rect x="{tx(mx1):.1f}" y="{ty(my2):.1f}" width="{max(4.0, (mx2 - mx1) * scale):.1f}" '
+            f'height="{max(4.0, (my2 - my1) * scale):.1f}" fill="none" stroke="#38BDF8" stroke-width="1.3" stroke-dasharray="5,3"/>'
+        )
+
+    intruder_refs = {it["ref"] for it in (report.get("moat_intruders") or [])}
+    fine_refs = {ic["ref"] for ic in (report.get("fine_pitch_ics") or [])}
+    for des, comp in pcb.components.items():
+        cx1, cy1, cx2, cy2 = comp.bbox
+        if des in intruder_refs:
+            col, fop, sw = "#EF4444", "0.26", "1.8"
+        elif des in fine_refs:
+            col, fop, sw = "#38BDF8", "0.18", "1.6"
+        else:
+            col, fop, sw = "#64748B", "0.08", "0.9"
+        svg.append(
+            f'<rect x="{tx(cx1):.1f}" y="{ty(cy2):.1f}" width="{max(3.0, (cx2 - cx1) * scale):.1f}" '
+            f'height="{max(3.0, (cy2 - cy1) * scale):.1f}" fill="{col}" fill-opacity="{fop}" stroke="{col}" stroke-width="{sw}"/>'
+        )
+        if des in (intruder_refs | fine_refs):
+            svg.append(
+                f'<text x="{tx(comp.x):.1f}" y="{ty(comp.y) + 3:.1f}" text-anchor="middle" fill="#F8FAFC" '
+                f'font-family="Consolas, monospace" font-size="10" font-weight="bold">{html.escape(des)}</text>'
+            )
+
+    # Push vectors for intruders
+    for it in report.get("moat_intruders") or []:
+        comp = pcb.components.get(it["ref"])
+        if comp is None:
+            continue
+        dx_mil = float(it["push_vector_mm"][0]) / MIL_TO_MM
+        dy_mil = float(it["push_vector_mm"][1]) / MIL_TO_MM
+        svg.append(
+            f'<line x1="{tx(comp.x):.1f}" y1="{ty(comp.y):.1f}" x2="{tx(comp.x + dx_mil):.1f}" y2="{ty(comp.y + dy_mil):.1f}" '
+            f'stroke="#FDE047" stroke-width="2.0" stroke-linecap="round"/>'
+        )
+
+    svg.append("</g>")
+    fy0 = header_h + board_h
+    svg.append(f'<rect x="0" y="{fy0}" width="{canvas_w}" height="{footer_h}" fill="#0F172A"/>')
+    svg.append(
+        f'<text x="24" y="{fy0 + 31}" fill="#E2E8F0" font-family="Consolas, monospace" font-size="12.5">'
+        f'[CYAN DASH] Fine-Pitch Escape Moat ({report.get("moat_mm", 1.8)}mm)   '
+        f'[RED BOX] Moat Intruder   [YELLOW LINE] Decongestion Push Vector   '
+        f'[RED/AMBER GRID] Demand Hotspot</text>'
+    )
+    svg.append("</svg>")
+    return "\n".join(svg)
+
+
+def analyze_pcb_congestion(
+    pcb: ParsedPcb,
+    *,
+    moat_mm: float = 1.8,
+    cell_mm: float = 2.5,
+    svg_out: Path | None = None,
+) -> dict[str, Any]:
+    """Pre-route PCB congestion X-ray: fine-pitch escape moats, intruder push vectors & 2D hotspot grid."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    moat_mil = max(0.5, float(moat_mm)) / MIL_TO_MM
+    cell_mil = max(1.0, float(cell_mm)) / MIL_TO_MM
+
+    # 1. Identify fine-pitch / high-pin-count ICs and their net sets
+    fine_pitch_ics: list[dict[str, Any]] = []
+    ic_nets: dict[str, set[str]] = {}
+    for des, comp in sorted(pcb.components.items()):
+        if len(comp.pads) < 12:
+            continue
+        pitch = _min_pad_pitch_mm(comp)
+        if pitch is None or pitch > 0.65:
+            continue
+        nets = {p.net for p in comp.pads if p.net and not _GND_NET_RE.match(p.net)}
+        ic_nets[des] = nets
+        fine_pitch_ics.append(
+            {
+                "ref": des,
+                "pad_count": len(comp.pads),
+                "min_pitch_mm": pitch,
+                "ultra_fine": pitch <= 0.50,
+                "side": "bottom" if comp.layer_id == 2 else "top",
+                "x_mm": round(comp.x * MIL_TO_MM, 2),
+                "y_mm": round(comp.y * MIL_TO_MM, 2),
+            }
+        )
+
+    # 2. Detect moat intruders (non-decoupling neighbors choking fine-pitch IC escape corridors)
+    moat_intruders: list[dict[str, Any]] = []
+    for ic in fine_pitch_ics:
+        ic_ref = ic["ref"]
+        ic_comp = pcb.components[ic_ref]
+        ix1, iy1, ix2, iy2 = ic_comp.bbox
+        mx1, my1, mx2, my2 = ix1 - moat_mil, iy1 - moat_mil, ix2 + moat_mil, iy2 + moat_mil
+        for des, comp in sorted(pcb.components.items()):
+            if des == ic_ref or comp.layer_id != ic_comp.layer_id:
+                continue
+            cx1, cy1, cx2, cy2 = comp.bbox
+            if cx2 < mx1 or cx1 > mx2 or cy2 < my1 or cy1 > my2:
+                continue
+            # Allow true decoupling capacitors sharing a power rail or GND + one IC signal pin
+            comp_nets = {p.net for p in comp.pads if p.net}
+            is_decap = (
+                des.upper().startswith("C")
+                and len(comp.pads) == 2
+                and any(_GND_NET_RE.match(n) for n in comp_nets)
+                and any(_is_power_plane_candidate(n) for n in comp_nets)
+                and bool(comp_nets & ic_nets.get(ic_ref, set()))
+            )
+            if is_decap:
+                continue
+            # Compute edge-to-edge clearance (negative if overlapping)
+            gap_x = max(ix1 - cx2, cx1 - ix2, 0.0)
+            gap_y = max(iy1 - cy2, cy1 - iy2, 0.0)
+            clr_mil = math.hypot(gap_x, gap_y)
+            if clr_mil >= moat_mil:
+                continue
+            # Radial outward push vector so part leaves the escape moat with 0.35mm safety margin
+            vx = comp.x - ic_comp.x
+            vy = comp.y - ic_comp.y
+            vlen = math.hypot(vx, vy)
+            if vlen < 1.0:
+                vx, vy, vlen = 1.0, 0.0, 1.0
+            need_mil = (moat_mil - clr_mil) + (0.35 / MIL_TO_MM)
+            px_mm = round((vx / vlen) * need_mil * MIL_TO_MM, 2)
+            py_mm = round((vy / vlen) * need_mil * MIL_TO_MM, 2)
+            action = (
+                "rotate_or_shift_header"
+                if (des.upper().startswith(("CN", "J", "H", "P")) and len(comp.pads) >= 6)
+                else "shift_out_of_moat"
+            )
+            moat_intruders.append(
+                {
+                    "ref": des,
+                    "blocked_ic": ic_ref,
+                    "clearance_mm": round(clr_mil * MIL_TO_MM, 2),
+                    "push_vector_mm": [px_mm, py_mm],
+                    "suggested_action": action,
+                    "x_mm": round(comp.x * MIL_TO_MM, 2),
+                    "y_mm": round(comp.y * MIL_TO_MM, 2),
+                }
+            )
+
+    # 3. 2D grid pad-density + multi-pin net HPWL crossing demand heatmap
+    nx = max(1, min(60, int(math.ceil((bx2 - bx1) / cell_mil))))
+    ny = max(1, min(60, int(math.ceil((by2 - by1) / cell_mil))))
+    eff_cw = max(1.0, (bx2 - bx1) / nx)
+    eff_ch = max(1.0, (by2 - by1) / ny)
+    grid: list[list[float]] = [[0.0] * nx for _ in range(ny)]
+
+    net_pts: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            ci = min(nx - 1, max(0, int((p.x - bx1) / eff_cw)))
+            ri = min(ny - 1, max(0, int((p.y - by1) / eff_ch)))
+            grid[ri][ci] += 1.0
+            if p.net and not _GND_NET_RE.match(p.net):
+                net_pts[p.net].append((p.x, p.y))
+
+    for net, pts in net_pts.items():
+        if len(pts) < 2 or len(pts) > 40:
+            continue
+        xs = [q[0] for q in pts]
+        ys = [q[1] for q in pts]
+        c0 = min(nx - 1, max(0, int((min(xs) - bx1) / eff_cw)))
+        c1 = min(nx - 1, max(0, int((max(xs) - bx1) / eff_cw)))
+        r0 = min(ny - 1, max(0, int((min(ys) - by1) / eff_ch)))
+        r1 = min(ny - 1, max(0, int((max(ys) - by1) / eff_ch)))
+        span = max(1, (c1 - c0 + 1) * (r1 - r0 + 1))
+        if span > 120:
+            continue
+        w = (1.5 if _is_power_plane_candidate(net) else 1.0) * (len(pts) - 1) / math.sqrt(span)
+        for ri in range(r0, r1 + 1):
+            for ci in range(c0, c1 + 1):
+                grid[ri][ci] += w
+
+    hotspots: list[dict[str, Any]] = []
+    for ri in range(ny):
+        for ci in range(nx):
+            val = grid[ri][ci]
+            if val < 10.0:
+                continue
+            sev = "HIGH" if val >= 18.0 else "MEDIUM"
+            cx = bx1 + (ci + 0.5) * eff_cw
+            cy = by1 + (ri + 0.5) * eff_ch
+            hotspots.append(
+                {
+                    "x_mm": round(cx * MIL_TO_MM, 2),
+                    "y_mm": round(cy * MIL_TO_MM, 2),
+                    "demand": round(val, 1),
+                    "severity": sev,
+                }
+            )
+    hotspots.sort(key=lambda h: -h["demand"])
+    high_hotspots = sum(1 for h in hotspots if h["severity"] == "HIGH")
+    high_risk_count = len(moat_intruders) + high_hotspots
+    penalty = len(moat_intruders) * 9.0 + high_hotspots * 5.0 + max(0, len(hotspots) - high_hotspots) * 1.2
+    congestion_score = max(0, min(100, int(round(100.0 - penalty))))
+    verdict = "READY" if (not moat_intruders and high_hotspots <= 1) else ("SEVERE" if high_risk_count >= 5 else "CONGESTED")
+
+    report: dict[str, Any] = {
+        "view": "congestion",
+        "pcb_title": pcb.title,
+        "board_mm": [round((bx2 - bx1) * MIL_TO_MM, 2), round((by2 - by1) * MIL_TO_MM, 2)],
+        "moat_mm": round(float(moat_mm), 2),
+        "cell_mm": round(float(cell_mm), 2),
+        "congestion_score": congestion_score,
+        "routable_verdict": verdict,
+        "high_risk_count": high_risk_count,
+        "fine_pitch_ics": fine_pitch_ics,
+        "moat_intruders": moat_intruders,
+        "hotspots": hotspots[:40],
+        "svg_path": None,
+    }
+    if svg_out is not None:
+        svg_out.parent.mkdir(parents=True, exist_ok=True)
+        svg_out.write_text(render_congestion_svg(pcb, report), encoding="utf-8")
+        report["svg_path"] = str(svg_out.resolve())
+    return report
 
 
 def inspect_pcb_spatial(
@@ -441,6 +1055,7 @@ def inspect_pcb_spatial(
     side_filter: str | None = None,
     rect_mm: tuple[float, float, float, float] | None = None,
     include_split_preview: bool = True,
+    svg_out: Path | None = None,
 ) -> dict[str, Any]:
     """Spatial X-ray inspector giving AI Agents complete geometric visibility into any PCB."""
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -488,22 +1103,26 @@ def inspect_pcb_spatial(
                     "existing_pours": poured_by_net.get(net, []),
                 }
             )
+        power_lids = _resolve_power_layer_ids(pcb, cu_layers)
         out: dict[str, Any] = {
             "view": "power",
             "board_mm": [bw_mm, bh_mm],
             "copper_layers": cu_layers,
+            "power_layer_id": power_lids[0],
+            "power_layer_ids": power_lids,
             "rails": rails_out,
         }
         if include_split_preview:
             sp = plan_split_power_planes(pcb)
             out["suggested_split_power_plan"] = {
-                "power_layer_id": sp["power_layer_id"],
-                "primary_net": sp["primary_net"],
-                "secondary_nets": sp["secondary_nets"],
-                "islands": sp["islands"],
-                "skipped_trace_rails": sp["skipped_trace_rails"],
-                "seam_crossing_count": sp["seam_crossing_count"],
-                "seam_crossings_sample": sp["seam_crossings"][:10],
+                "power_layer_id": sp.get("power_layer_id"),
+                "power_layer_ids": sp.get("power_layer_ids", power_lids),
+                "primary_net": sp.get("primary_net"),
+                "secondary_nets": sp.get("secondary_nets", []),
+                "islands": sp.get("islands", []),
+                "skipped_trace_rails": sp.get("skipped_trace_rails", []),
+                "seam_crossing_count": sp.get("seam_crossing_count", 0),
+                "seam_crossings_sample": (sp.get("seam_crossings") or [])[:10],
             }
         return out
 
@@ -585,8 +1204,14 @@ def inspect_pcb_spatial(
 
     if v == "aesthetics":
         from .hs_router import audit_pcb_routing_aesthetics
+        from .master_rules import score_master_taishan_aesthetics
 
-        return audit_pcb_routing_aesthetics(pcb)
+        aes = _refine_aesthetics_for_bga_and_meanders(pcb, audit_pcb_routing_aesthetics(pcb))
+        aes["master_taishan_score"] = score_master_taishan_aesthetics(pcb)
+        return aes
+
+    if v == "congestion":
+        return analyze_pcb_congestion(pcb, svg_out=svg_out)
 
     if v == "region":
         if rect_mm is None:
@@ -630,9 +1255,12 @@ def inspect_pcb_spatial(
         }
 
     # Default: concise executive X-ray summary
+    from .master_rules import score_master_taishan_aesthetics
+
     trk_by_layer = dict(collections.Counter(t.layer_id for t in pcb.tracks))
     isl = analyze_poured_islands_and_stitching(pcb)
     sp = plan_split_power_planes(pcb)
+    mt_score = score_master_taishan_aesthetics(pcb)
     return {
         "view": "summary",
         "pcb_title": pcb.title,
@@ -657,12 +1285,216 @@ def inspect_pcb_spatial(
             "unstitched_islands_total": isl["unstitched_islands_total"],
         },
         "power_plane_split_opportunity": {
-            "power_layer_id": sp["power_layer_id"],
-            "primary_net": sp["primary_net"],
-            "secondary_nets": sp["secondary_nets"],
-            "seam_crossing_count": sp["seam_crossing_count"],
+            "power_layer_id": sp.get("power_layer_id"),
+            "power_layer_ids": sp.get("power_layer_ids", []),
+            "primary_net": sp.get("primary_net"),
+            "secondary_nets": sp.get("secondary_nets", []),
+            "seam_crossing_count": sp.get("seam_crossing_count", 0),
+        },
+        "master_taishan_score": {
+            "tier": mt_score["tier"],
+            "score": mt_score["score"],
+            "grade": mt_score["grade"],
+            "single_inner_layer_pct": mt_score["metrics"]["single_inner_layer_pct"],
+            "avg_vias_per_sig_net": mt_score["metrics"]["avg_vias_per_sig_net"],
+            "octilinear_45deg_pct": mt_score["metrics"]["octilinear_45deg_pct"],
+            "bus_parallelism_pct": mt_score["metrics"]["bus_parallelism_pct"],
+            "reference_plane_purity_pct": mt_score["metrics"]["reference_plane_purity_pct"],
+            "via_standardization_pct": mt_score["metrics"]["via_standardization_pct"],
+            "micro_jitter_pct": mt_score["metrics"]["micro_jitter_pct"],
+            "gaps": mt_score["gaps"],
         },
     }
+
+
+def _is_octilinear_seg_deg(
+    x1: float, y1: float, x2: float, y2: float, tol_deg: float = 2.5
+) -> bool:
+    dx, dy = x2 - x1, y2 - y1
+    if dx == 0.0 and dy == 0.0:
+        return True
+    ang = abs(math.degrees(math.atan2(dy, dx))) % 180.0
+    return any(abs(ang - t) <= tol_deg for t in (0.0, 45.0, 90.0, 135.0, 180.0))
+
+
+def _count_length_tuning_meander_segments(pcb: ParsedPcb) -> int:
+    """Identify short (<10 mil) octilinear segments belonging to intentional tuning meanders."""
+    short_indices_by_net_layer: dict[tuple[str, int], list[int]] = collections.defaultdict(list)
+    by_net_layer: dict[tuple[str, int], list[tuple[int, Any, float]]] = collections.defaultdict(list)
+    for idx, tr in enumerate(pcb.tracks):
+        sl = math.hypot(tr.x2 - tr.x1, tr.y2 - tr.y1)
+        key = (tr.net or "", int(tr.layer_id))
+        by_net_layer[key].append((idx, tr, sl))
+        if sl < 10.0 and _is_octilinear_seg_deg(tr.x1, tr.y1, tr.x2, tr.y2, tol_deg=2.5):
+            short_indices_by_net_layer[key].append(idx)
+
+    def _pt_key(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 2.0)), int(round(y * 2.0)))
+
+    meander_ids: set[int] = set()
+    for key, short_list in short_indices_by_net_layer.items():
+        if not key[0] or len(short_list) < 2:
+            continue
+        items = by_net_layer[key]
+        # Endpoint adjacency over ALL octilinear segments on this (net, layer)
+        ep_map: dict[tuple[int, int], list[tuple[int, Any, float, tuple[int, int]]]] = collections.defaultdict(list)
+        for idx, tr, sl in items:
+            if not _is_octilinear_seg_deg(tr.x1, tr.y1, tr.x2, tr.y2, tol_deg=2.5):
+                continue
+            k1, k2 = _pt_key(tr.x1, tr.y1), _pt_key(tr.x2, tr.y2)
+            ep_map[k1].append((idx, tr, sl, k2))
+            ep_map[k2].append((idx, tr, sl, k1))
+
+        # 1) Connected runs of >= 3 short (<10 mil) octilinear segments
+        short_set = set(short_list)
+        visited: set[int] = set()
+        for s_idx in short_list:
+            if s_idx in visited:
+                continue
+            comp: set[int] = set()
+            stack = [s_idx]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                tr_c = pcb.tracks[cur]
+                for ek in (_pt_key(tr_c.x1, tr_c.y1), _pt_key(tr_c.x2, tr_c.y2)):
+                    for n_idx, _, _, _ in ep_map.get(ek, ()):
+                        if n_idx in short_set and n_idx not in comp:
+                            stack.append(n_idx)
+            visited |= comp
+            if len(comp) >= 3:
+                meander_ids |= comp
+
+        # 2) Hairpin / trombone U-bend caps: short (<10 mil) bridge between two antiparallel legs
+        cap_candidates: set[int] = set()
+        for s_idx in short_list:
+            tr_s = pcb.tracks[s_idx]
+            sl_s = math.hypot(tr_s.x2 - tr_s.x1, tr_s.y2 - tr_s.y1)
+            if sl_s < 0.5:
+                continue
+            ux, uy = (tr_s.x2 - tr_s.x1) / sl_s, (tr_s.y2 - tr_s.y1) / sl_s
+            k1, k2 = _pt_key(tr_s.x1, tr_s.y1), _pt_key(tr_s.x2, tr_s.y2)
+            legs1 = [e for e in ep_map.get(k1, ()) if e[0] != s_idx and e[2] >= 6.0]
+            legs2 = [e for e in ep_map.get(k2, ()) if e[0] != s_idx and e[2] >= 6.0]
+            is_cap = False
+            for _, t1, l1, _ in legs1:
+                # Vector pointing INTO leg1 away from k1
+                if _pt_key(t1.x1, t1.y1) == k1:
+                    v1x, v1y = (t1.x2 - t1.x1) / l1, (t1.y2 - t1.y1) / l1
+                else:
+                    v1x, v1y = (t1.x1 - t1.x2) / l1, (t1.y1 - t1.y2) / l1
+                if abs(v1x * ux + v1y * uy) > 0.75:
+                    continue
+                for _, t2, l2, _ in legs2:
+                    if _pt_key(t2.x1, t2.y1) == k2:
+                        v2x, v2y = (t2.x2 - t2.x1) / l2, (t2.y2 - t2.y1) / l2
+                    else:
+                        v2x, v2y = (t2.x1 - t2.x2) / l2, (t2.y1 - t2.y2) / l2
+                    # Both legs leave the cap in the SAME parallel direction (hairpin U-turn!)
+                    if (v1x * v2x + v1y * v2y) >= 0.90 and abs(v2x * ux + v2y * uy) <= 0.75:
+                        is_cap = True
+                        break
+                if is_cap:
+                    break
+            if is_cap:
+                cap_candidates.add(s_idx)
+        if len(cap_candidates) >= 2:
+            meander_ids |= cap_candidates
+
+    return len(meander_ids)
+
+
+def _scaled_single_layer_target_pct(n_copper_layers: int, bga_max_pin_count: int) -> float:
+    """Scale single-layer track share benchmark gracefully for 8L/10L/12L and dense BGA boards."""
+    if n_copper_layers <= 4:
+        return 68.0
+    if n_copper_layers == 6:
+        return 54.0 if bga_max_pin_count >= 144 else 48.0
+    if n_copper_layers == 8:
+        return 58.0 if bga_max_pin_count >= 144 else 55.0
+    if n_copper_layers == 10:
+        return 60.0 if bga_max_pin_count >= 144 else 57.0
+    return 62.0 if bga_max_pin_count >= 144 else 58.0
+
+
+def _refine_aesthetics_for_bga_and_meanders(pcb: ParsedPcb, raw: dict[str, Any]) -> dict[str, Any]:
+    """Post-process aesthetics metrics to exclude length-tuning meanders and scale 8L-12L BGA targets (`PP16`)."""
+    cu_layers = active_copper_layers(pcb)
+    n_cu = len(cu_layers)
+    bga_max_pins = max(
+        (
+            len(c.pads)
+            for c in pcb.components.values()
+            if "BGA" in (c.footprint_name or "").upper()
+            or "BGA" in (c.mpn or "").upper()
+            or len(c.pads) >= 144
+        ),
+        default=0,
+    )
+    target_layer_pct = _scaled_single_layer_target_pct(n_cu, bga_max_pins)
+    excluded_meanders = _count_length_tuning_meander_segments(pcb)
+
+    if excluded_meanders == 0 and (
+        (n_cu == 4 and target_layer_pct == 68.0)
+        or (n_cu == 6 and target_layer_pct == 48.0)
+        or n_cu < 4
+    ):
+        return raw
+
+    out = dict(raw)
+    tot_t = max(1, int(raw.get("tracks_total") or len(pcb.tracks)))
+    old_jitter = int(raw.get("micro_jitter_tracks") or 0)
+    old_jitter_pct = float(raw.get("micro_jitter_pct") or 0.0)
+    new_jitter = max(0, old_jitter - excluded_meanders)
+    new_jitter_pct = round(100.0 * new_jitter / tot_t, 1)
+
+    max_layer_pct = float(raw.get("max_single_layer_pct") or 0.0)
+    old_score = float(raw.get("aesthetics_score") or 0.0)
+
+    old_layer_pen = (
+        min(18.0, (max_layer_pct - 48.0) * 0.9)
+        if (n_cu >= 6 and max_layer_pct > 48.0)
+        else (min(15.0, (max_layer_pct - 68.0) * 0.8) if (n_cu == 4 and max_layer_pct > 68.0) else 0.0)
+    )
+    new_layer_pen = (
+        min(18.0, (max_layer_pct - target_layer_pct) * 0.9)
+        if (n_cu >= 6 and max_layer_pct > target_layer_pct)
+        else (min(15.0, (max_layer_pct - target_layer_pct) * 0.8) if (n_cu == 4 and max_layer_pct > target_layer_pct) else 0.0)
+    )
+    old_jitter_pen = min(10.0, (old_jitter_pct - 18.0) * 0.5) if old_jitter_pct > 18.0 else 0.0
+    new_jitter_pen = min(10.0, (new_jitter_pct - 18.0) * 0.5) if new_jitter_pct > 18.0 else 0.0
+
+    new_score = round(
+        max(0.0, min(100.0, old_score + (old_layer_pen - new_layer_pen) + (old_jitter_pen - new_jitter_pen))),
+        1,
+    )
+
+    out["aesthetics_score"] = new_score
+    out["micro_jitter_tracks"] = new_jitter
+    out["micro_jitter_pct"] = new_jitter_pct
+    out["excluded_meander_tracks"] = excluded_meanders
+    out["layer_balance_target_pct"] = target_layer_pct
+    out["board_layers"] = n_cu
+    out["bga_max_pin_count"] = bga_max_pins
+
+    recs = list(raw.get("recommendations") or [])
+    if max_layer_pct <= target_layer_pct:
+        recs = [r for r in recs if "rebalance load off BottomLayer" not in r]
+    if new_jitter_pct <= 22.0:
+        recs = [r for r in recs if "straighten sub-10mil micro-jogs" not in r]
+    out["recommendations"] = recs
+
+    bench = dict(raw.get("benchmark_reference") or {})
+    bench["scaled_target"] = {
+        "layers": n_cu,
+        "bga_max_pin_count": bga_max_pins,
+        "max_single_layer_pct": f"<= {target_layer_pct:.1f}%",
+        "excluded_meander_tracks": excluded_meanders,
+    }
+    out["benchmark_reference"] = bench
+    return out
 
 
 def run_pcb_inspect_file(
@@ -674,6 +1506,7 @@ def run_pcb_inspect_file(
     side_filter: str | None = None,
     rect_mm: tuple[float, float, float, float] | None = None,
     include_split_preview: bool = True,
+    svg_out: Path | None = None,
 ) -> dict[str, Any]:
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
@@ -684,6 +1517,7 @@ def run_pcb_inspect_file(
         side_filter=side_filter,
         rect_mm=rect_mm,
         include_split_preview=include_split_preview,
+        svg_out=svg_out,
     )
     res["ok"] = True
     return res

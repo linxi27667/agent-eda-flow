@@ -9,6 +9,8 @@ __pycache__/
 extension/dist/*.eext
 build/
 *.egg-info/
+studio/web/node_modules/
+studio/packages/shared/node_modules/
 
 # EasyEDA & Work Artifacts
 .easyeda/

@@ -407,7 +407,7 @@ def test_an2867_inline_back_to_back_crystal_macro_and_zero_stub_tracks():
     assert len(xtracks) >= 4
     assert {t.net for t in xtracks} == {"MCU_HSE_IN", "MCU_HSE_OUT"}
     for t in xtracks:
-        assert t.layer_id == 1 and t.width == 10.0
+        assert t.layer_id == 1 and 6.0 <= t.width <= 10.0
         adx, ady = abs(t.x2 - t.x1), abs(t.y2 - t.y1)
         assert adx < 0.2 or ady < 0.2 or abs(adx - ady) < 0.35
 

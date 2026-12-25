@@ -15,6 +15,7 @@ import json
 import math
 import re
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,7 @@ class PcbPour:
     unsupported_tokens: tuple[str, ...] = ()
     fineness: int = 3
     keep_island: bool = False
+    order: int = 0
 
 
 @dataclass
@@ -169,6 +171,8 @@ class ParsedPcb:
     layer_phys: dict[int, dict[str, Any]] = field(default_factory=dict)
     poured_islands: list[PouredIsland] = field(default_factory=list)
     footprint_outline_lines: list[tuple[float, float, float, float]] = field(default_factory=list)
+    cutout_polygons: list[list[tuple[float, float]]] = field(default_factory=list)
+    footprint_hole_polygons: list[list[tuple[float, float]]] = field(default_factory=list)
 
 
 def is_copper_layer_id(layer_id: int) -> bool:
@@ -213,6 +217,14 @@ def inspect_path_geometry(path_obj: Any, *, allow_arc: bool = False) -> tuple[in
                 if isinstance(arr[6], bool) or not isinstance(arr[6], (int, float)) or not math.isfinite(float(arr[6])) or float(arr[6]) < 0.0:
                     issues.append("MALFORMED_RECT")
             return
+        if first == "CIRCLE":
+            if (
+                len(arr) < 4
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in arr[1:4])
+                or float(arr[3]) <= 0.0
+            ):
+                issues.append("MALFORMED_CIRCLE")
+            return
         if isinstance(first, str) and first not in {"L"}:
             issues.append(f"UNSUPPORTED_TOKEN:{first}")
             return
@@ -224,7 +236,7 @@ def inspect_path_geometry(path_obj: Any, *, allow_arc: bool = False) -> tuple[in
                 if tok == "L":
                     i += 1
                     continue
-                if tok == "ARC" and allow_arc:
+                if tok in {"ARC", "CARC"} and allow_arc:
                     if (
                         i + 3 >= n
                         or any(isinstance(arr[i + k], bool) or not isinstance(arr[i + k], (int, float)) or not math.isfinite(float(arr[i + k])) for k in (1, 2, 3))
@@ -234,7 +246,7 @@ def inspect_path_geometry(path_obj: Any, *, allow_arc: bool = False) -> tuple[in
                     i += 4
                     continue
                 issues.append(f"UNSUPPORTED_TOKEN:{tok}")
-                if tok == "ARC":
+                if tok in {"ARC", "CARC"}:
                     i += 4
                 elif tok == "C":
                     i += 7
@@ -263,6 +275,21 @@ def inspect_path_geometry(path_obj: Any, *, allow_arc: bool = False) -> tuple[in
 
     _inspect_flat(path_obj)
     return 1, tuple(dict.fromkeys(issues))
+
+
+def parse_path_subpaths(path_obj: Any) -> list[list[tuple[float, float]]]:
+    """Decode an EasyEDA Pro single or complex path into independent point-list subpaths (preserving parallel FILL slots)."""
+    if not isinstance(path_obj, list) or not path_obj:
+        return []
+    if isinstance(path_obj[0], list):
+        subpaths: list[list[tuple[float, float]]] = []
+        for sub in path_obj:
+            pts = parse_path_points(sub)
+            if pts:
+                subpaths.append(pts)
+        return subpaths
+    pts = parse_path_points(path_obj)
+    return [pts] if pts else []
 
 
 def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
@@ -317,8 +344,8 @@ def parse_path_points(path_obj: Any) -> list[tuple[float, float]]:
     while i < n:
         tok = path_obj[i]
         if isinstance(tok, str):
-            if tok == "ARC":
-                # ["ARC", angleDeg, endX, endY]: deterministically sample the true circular arc
+            if tok in {"ARC", "CARC"}:
+                # ["ARC"|"CARC", angleDeg, endX, endY]: deterministically sample the true circular arc
                 if (
                     i + 3 < n
                     and isinstance(path_obj[i + 1], (int, float))
@@ -428,6 +455,180 @@ def point_in_polygon(px: float, py: float, poly: list[tuple[float, float]], *, e
     return inside
 
 
+def distance_point_to_polygon_edges(
+    px: float, py: float, poly: Sequence[tuple[float, float]]
+) -> float:
+    """Return the minimum Euclidean distance from `(px, py)` to all edges of closed polygon `poly`."""
+    ring = _dedup_ring(list(poly))
+    n = len(ring)
+    if n < 2:
+        return float("inf")
+    best = float("inf")
+    for i in range(n):
+        ax, ay = ring[i]
+        bx, by = ring[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            d = math.hypot(px - ax, py - ay)
+        else:
+            t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+            d = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+        if d < best:
+            best = d
+    return best
+
+
+def circle_vertices(cx: float, cy: float, radius_mil: float) -> list[tuple[float, float, float]]:
+    """Represent a true circle as 4 filleted square control vertices (`r == half-width`) for exact 4x90° ARC V4 output."""
+    r = abs(float(radius_mil))
+    return [
+        (round(cx - r, 3), round(cy - r, 3), round(r, 3)),
+        (round(cx + r, 3), round(cy - r, 3), round(r, 3)),
+        (round(cx + r, 3), round(cy + r, 3), round(r, 3)),
+        (round(cx - r, 3), round(cy + r, 3), round(r, 3)),
+    ]
+
+
+def stadium_slot_vertices(
+    x1: float, y1: float, x2: float, y2: float, width_mil: float
+) -> list[tuple[float, float, float]]:
+    """Build 4 filleted control vertices for a milled stadium slot from `(x1, y1)` to `(x2, y2)` of width `width_mil`."""
+    r = max(0.5, abs(float(width_mil)) * 0.5)
+    dx, dy = float(x2) - float(x1), float(y2) - float(y1)
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 1e-3:
+        return circle_vertices(float(x1), float(y1), r)
+    ux, uy = dx / seg_len, dy / seg_len
+    nx, ny = -uy, ux
+    # Extend endpoints outward by `r` so total slot length = seg_len + width_mil and semicircles center at (x1,y1)/(x2,y2)
+    p1x, p1y = float(x1) - ux * r, float(y1) - uy * r
+    p2x, p2y = float(x2) + ux * r, float(y2) + uy * r
+    return [
+        (round(p1x - nx * r, 3), round(p1y - ny * r, 3), round(r, 3)),
+        (round(p2x - nx * r, 3), round(p2y - ny * r, 3), round(r, 3)),
+        (round(p2x + nx * r, 3), round(p2y + ny * r, 3), round(r, 3)),
+        (round(p1x + nx * r, 3), round(p1y + ny * r, 3), round(r, 3)),
+    ]
+
+
+def filleted_polygon_to_v4_path(
+    vertices: Sequence[tuple[float, float] | tuple[float, float, float]],
+    *,
+    default_radius_mil: float = 0.0,
+) -> list[Any]:
+    """Convert arbitrary `[x, y]` or `[x, y, fillet_r]` vertices (convex, concave L/T/notched, stadium, circle)
+    into a closed EasyEDA Pro V4 `TPcbSinglePolygon` path using exact `"L"` and `"ARC"` primitives.
+    """
+    raw: list[tuple[float, float, float]] = []
+    def_r = max(0.0, float(default_radius_mil))
+    for v in vertices:
+        vx = float(v[0])
+        vy = float(v[1])
+        vr = max(0.0, float(v[2])) if len(v) >= 3 else def_r
+        if not raw or math.hypot(vx - raw[-1][0], vy - raw[-1][1]) > 1e-3:
+            raw.append((vx, vy, vr))
+    if len(raw) >= 2 and math.hypot(raw[0][0] - raw[-1][0], raw[0][1] - raw[-1][1]) <= 1e-3:
+        raw.pop()
+    n = len(raw)
+    if n < 3:
+        return []
+
+    # Edge lengths & unit direction vectors from vertex i to (i + 1) % n
+    edge_len: list[float] = []
+    edge_u: list[tuple[float, float]] = []
+    for i in range(n):
+        ax, ay, _ = raw[i]
+        bx, by, _ = raw[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        elen = math.hypot(dx, dy)
+        edge_len.append(elen)
+        edge_u.append((dx / elen, dy / elen) if elen > 1e-9 else (0.0, 0.0))
+
+    # Signed corner turn angle and tangent setback t_i = r_i * tan(|turn_i| / 2)
+    turns: list[float] = []
+    setbacks: list[float] = []
+    for i in range(n):
+        u_in = edge_u[(i - 1) % n]
+        u_out = edge_u[i]
+        cross = u_in[0] * u_out[1] - u_in[1] * u_out[0]
+        dot = u_in[0] * u_out[0] + u_in[1] * u_out[1]
+        turn = math.atan2(cross, dot)
+        turns.append(turn)
+        r_i = raw[i][2]
+        if r_i > 1e-3 and 1.0 <= abs(math.degrees(turn)) <= 179.5:
+            setbacks.append(r_i * math.tan(abs(turn) * 0.5))
+        else:
+            setbacks.append(0.0)
+
+    # Scale overlapping adjacent setbacks on shared edges proportionally (supports tangent circles/stadiums cleanly!)
+    for i in range(n):
+        j = (i + 1) % n
+        elen = edge_len[i]
+        tot = setbacks[i] + setbacks[j]
+        if elen > 1e-6 and tot > elen:
+            scale = elen / tot
+            setbacks[i] *= scale
+            setbacks[j] *= scale
+
+    # Build start/end tangency points for each vertex
+    corners: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    for i in range(n):
+        px, py, _ = raw[i]
+        t_i = setbacks[i]
+        deg_i = math.degrees(turns[i])
+        if t_i > 1e-3 and 1.0 <= abs(deg_i) <= 359.0:
+            u_in = edge_u[(i - 1) % n]
+            u_out = edge_u[i]
+            s_pt = (round(px - t_i * u_in[0], 3), round(py - t_i * u_in[1], 3))
+            e_pt = (round(px + t_i * u_out[0], 3), round(py + t_i * u_out[1], 3))
+            corners.append((s_pt, e_pt, round(deg_i, 3)))
+        else:
+            pt = (round(px, 3), round(py, 3))
+            corners.append((pt, pt, 0.0))
+
+    start_pt = corners[0][0]
+    path: list[Any] = [start_pt[0], start_pt[1]]
+    cur_pt = start_pt
+    in_line = False
+
+    def _emit_line_to(pt: tuple[float, float]) -> None:
+        nonlocal cur_pt, in_line
+        if math.hypot(pt[0] - cur_pt[0], pt[1] - cur_pt[1]) <= 1e-3:
+            return
+        if not in_line:
+            path.append("L")
+            in_line = True
+        path.extend([pt[0], pt[1]])
+        cur_pt = pt
+
+    def _emit_arc_to(pt: tuple[float, float], sweep_deg: float) -> None:
+        nonlocal cur_pt, in_line
+        if math.hypot(pt[0] - cur_pt[0], pt[1] - cur_pt[1]) <= 1e-3:
+            return
+        in_line = False
+        path.extend(["ARC", sweep_deg, pt[0], pt[1]])
+        cur_pt = pt
+
+    for i in range(n):
+        s_pt, e_pt, sweep_deg = corners[i]
+        _emit_line_to(s_pt)
+        if abs(sweep_deg) >= 1.0:
+            _emit_arc_to(e_pt, sweep_deg)
+    _emit_line_to(start_pt)
+    return path
+
+
+def expand_filleted_polygon(
+    vertices: Sequence[tuple[float, float] | tuple[float, float, float]],
+    *,
+    default_radius_mil: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Sample `[x, y]` or `[x, y, fillet_r]` vertices identically to EasyEDA Pro V4 `ARC` roundtrip decoding."""
+    v4_path = filleted_polygon_to_v4_path(vertices, default_radius_mil=default_radius_mil)
+    return _dedup_ring(parse_path_points(v4_path))
+
+
 def rounded_rect_polygon(
     x1: float, y1: float, x2: float, y2: float, corner_radius_mil: float, *, arc_steps: int = 4
 ) -> list[tuple[float, float]]:
@@ -456,7 +657,7 @@ def inset_board_polygon(
     *,
     bbox: tuple[float, float, float, float] | None = None,
 ) -> list[tuple[float, float]]:
-    """Inset a rectangular or rounded/convex board outline inward by `inset_mil` cleanly."""
+    """Inset a rectangular, rounded, circular, or concave (L/T/notched) board outline inward by `inset_mil` cleanly."""
     bb = bbox if bbox is not None else points_bbox(poly)
     bx1, by1, bx2, by2 = bb
     fallback = [
@@ -473,7 +674,24 @@ def inset_board_polygon(
         return fallback
     if area < 0.0:
         ring = list(reversed(ring))
-    # Shift each directed CCW edge inward by its left-hand unit normal `(-uy, ux)`
+    # Prefer exact Shapely negative buffer for arbitrary concave L/T/notched & circular polygons when available
+    try:
+        from shapely.geometry import MultiPolygon, Polygon
+
+        shp = Polygon(ring)
+        if not shp.is_valid:
+            shp = shp.buffer(0)
+        shrunk = shp.buffer(-float(inset_mil), join_style="mitre", mitre_limit=2.0)
+        if isinstance(shrunk, MultiPolygon) and shrunk.geoms:
+            shrunk = max(shrunk.geoms, key=lambda g: g.area)
+        if isinstance(shrunk, Polygon) and not shrunk.is_empty and shrunk.area > 100.0:
+            coords = [(round(float(x), 3), round(float(y), 3)) for x, y in list(shrunk.exterior.coords)[:-1]]
+            coords = _dedup_ring(coords, eps=0.25)
+            if len(coords) >= 3:
+                return coords
+    except Exception:
+        pass
+    # Pure-Python fallback: shift each directed CCW edge inward by its left-hand unit normal `(-uy, ux)`
     n = len(ring)
     shifted_edges: list[tuple[tuple[float, float], tuple[float, float]]] = []
     for i in range(n):
@@ -716,6 +934,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                     pad_w = 20.0
                 if pad_h <= 0.0:
                     pad_h = 20.0
+                is_plated = bool(body.get("plated", True))
                 pads.append(
                     {
                         "elem_id": rid,
@@ -733,9 +952,33 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                         "hole_rel_angle": float(body.get("relativeAngle") or 0.0),
                         "pad_offset_x": float(body.get("padOffsetX") or 0.0),
                         "pad_offset_y": float(body.get("padOffsetY") or 0.0),
-                        "plated": bool(body.get("plated", True)),
+                        "plated": is_plated,
                     }
                 )
+                # Unplated (NPTH) mechanical mounting holes / slots in footprints also populate `fp_holes`
+                if not is_plated and eff_hole_d > 0.1:
+                    if htype == "SLOT" and hw > 0.1 and hh > 0.1:
+                        slot_ang = math.radians(float(body.get("padAngle") or 0.0) + float(body.get("relativeAngle") or 0.0))
+                        ca_s, sa_s = math.cos(slot_ang), math.sin(slot_ang)
+                        half_span = max(0.0, 0.5 * (max(hw, hh) - min(hw, hh)))
+                        s_verts = stadium_slot_vertices(
+                            pad_cx - half_span * ca_s,
+                            pad_cy - half_span * sa_s,
+                            pad_cx + half_span * ca_s,
+                            pad_cy + half_span * sa_s,
+                            min(hw, hh),
+                        )
+                        s_pts = expand_filleted_polygon(s_verts)
+                        if s_pts:
+                            fp_holes.append(s_pts)
+                    else:
+                        r_h = eff_hole_d * 0.5
+                        fp_holes.append(
+                            [
+                                (pad_cx + r_h * math.cos(2.0 * math.pi * k / 12), pad_cy + r_h * math.sin(2.0 * math.pi * k / 12))
+                                for k in range(12)
+                            ]
+                        )
             elif rtype == "VIA":
                 fp_vias.append(
                     {
@@ -748,29 +991,62 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                 )
             elif rtype == "HOLE":
                 hd = float(body.get("diameter") or body.get("holeDiameter") or 0.0)
+                hcx = float(body.get("centerX") or 0.0)
+                hcy = float(body.get("centerY") or 0.0)
                 if hd > 0.0:
                     fp_vias.append(
                         {
                             "elem_id": rid,
-                            "cx": float(body.get("centerX") or 0.0),
-                            "cy": float(body.get("centerY") or 0.0),
+                            "cx": hcx,
+                            "cy": hcy,
                             "hole_d": hd,
                             "via_d": hd,
                         }
                     )
-            elif rtype == "FILL" and (
-                (int(body.get("layerId") or 0) == 12 and not str(body.get("netName") or "").strip())
-                or int(body.get("layerId") or 0) == 47
+                    r_h = hd * 0.5
+                    fp_holes.append(
+                        [
+                            (hcx + r_h * math.cos(2.0 * math.pi * k / 12), hcy + r_h * math.sin(2.0 * math.pi * k / 12))
+                            for k in range(12)
+                        ]
+                    )
+            elif rtype == "FILL" and int(body.get("layerId") or 0) in {12, 47}:
+                # EasyEDA Pro V4 Slot Region: `FILL` on layer 12 (MULTI) or 47 (HOLE); parallel subpaths are independent slots!
+                for h_sub in parse_path_subpaths(body.get("path")):
+                    if h_sub:
+                        fp_holes.append(h_sub)
+            elif rtype in {"SLOT", "SLOTREGION", "SLOT_REGION"}:
+                sub_slots = parse_path_subpaths(body.get("path"))
+                if sub_slots:
+                    fp_holes.extend(sub_slots)
+                else:
+                    scx = float(body.get("centerX") or body.get("x") or 0.0)
+                    scy = float(body.get("centerY") or body.get("y") or 0.0)
+                    sw = float(body.get("width") or body.get("diameter") or 0.0)
+                    sh = float(body.get("height") or sw)
+                    if sw > 0.1 and sh > 0.1:
+                        fp_holes.append(
+                            [
+                                (scx - sw * 0.5, scy - sh * 0.5),
+                                (scx + sw * 0.5, scy - sh * 0.5),
+                                (scx + sw * 0.5, scy + sh * 0.5),
+                                (scx - sw * 0.5, scy + sh * 0.5),
+                            ]
+                        )
+            elif rtype == "REGION" and (
+                int(body.get("layerId") or 0) in {12, 47}
+                or str(body.get("regionType") or "").upper() in {"SLOT", "SLOTREGION", "SLOT_REGION", "BOARD_CUTOUT", "CUTOUT"}
             ):
-                h_pts = parse_path_points(body.get("path"))
-                if h_pts:
-                    fp_holes.append(h_pts)
+                for h_sub in parse_path_subpaths(body.get("path")):
+                    if h_sub:
+                        fp_holes.append(h_sub)
             elif rtype == "POLY" and (
-                int(body.get("layerId") or 0) == 47 or str(body.get("polyType") or "") == "BOARD_CUTOUT"
+                int(body.get("layerId") or 0) in {12, 47}
+                or str(body.get("polyType") or "").upper() in {"BOARD_CUTOUT", "SLOT", "SLOTREGION", "SLOT_REGION"}
             ):
-                h_pts = parse_path_points(body.get("path"))
-                if h_pts:
-                    fp_holes.append(h_pts)
+                for h_sub in parse_path_subpaths(body.get("path")):
+                    if h_sub:
+                        fp_holes.append(h_sub)
             elif rtype == "POLY" and (
                 int(body.get("layerId") or 0) == 11 or str(body.get("polyType") or "") == "BOARD_OUTLINE"
             ):
@@ -839,7 +1115,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     nets: set[str] = set()
     outline_pts: list[tuple[float, float]] = []
     outline_unsupported: list[str] = []
+    outline_candidates: list[tuple[str, Any, list[tuple[float, float]]]] = []
     cutouts: list[tuple[float, float, float, float]] = []
+    cutout_polygons: list[list[tuple[float, float]]] = []
     comp_raw: dict[str, dict[str, Any]] = {}
     comp_attrs: dict[str, dict[str, str]] = {}
     pad_nets: dict[tuple[str, str], str] = {}
@@ -877,42 +1155,74 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 pass
         elif rtype == "POLY":
             lid = int(body.get("layerId") or 0)
-            ptype = str(body.get("polyType") or "")
-            pts = parse_path_points(body.get("path"))
-            if lid == 11 or ptype in {"BOARD_OUTLINE", "BOARD_CUTOUT"}:
-                if ptype == "BOARD_CUTOUT" or (outline_pts and ptype != "BOARD_OUTLINE"):
-                    if pts:
-                        cutouts.append(points_bbox(pts))
-                else:
-                    rc, utoks = inspect_path_geometry(body.get("path"), allow_arc=True)
-                    if rc != 1 and "MULTI_RING" not in utoks:
-                        outline_unsupported.append(f"OUTLINE_RING_COUNT:{rc}")
-                    outline_unsupported.extend(utoks)
-                    outline_pts.extend(pts)
+            ptype = str(body.get("polyType") or "").upper()
+            raw_path = body.get("path")
+            if ptype in {"BOARD_CUTOUT", "SLOT", "SLOTREGION", "SLOT_REGION"} or lid in {12, 47}:
+                for sub_pts in parse_path_subpaths(raw_path):
+                    cutouts.append(points_bbox(sub_pts))
+                    cutout_polygons.append(sub_pts)
+            elif lid == 11 or ptype == "BOARD_OUTLINE":
+                pts = parse_path_points(raw_path)
+                if pts:
+                    outline_candidates.append((ptype, raw_path, pts))
+        elif rtype in {"SLOT", "SLOTREGION", "SLOT_REGION"}:
+            sub_slots = parse_path_subpaths(body.get("path"))
+            if sub_slots:
+                for sub_pts in sub_slots:
+                    cutouts.append(points_bbox(sub_pts))
+                    cutout_polygons.append(sub_pts)
+            else:
+                scx = float(body.get("centerX") or body.get("x") or 0.0)
+                scy = float(body.get("centerY") or body.get("y") or 0.0)
+                sw = float(body.get("width") or body.get("diameter") or 0.0)
+                sh = float(body.get("height") or sw)
+                if sw > 0.1 and sh > 0.1:
+                    s_poly = [
+                        (scx - sw * 0.5, scy - sh * 0.5),
+                        (scx + sw * 0.5, scy - sh * 0.5),
+                        (scx + sw * 0.5, scy + sh * 0.5),
+                        (scx - sw * 0.5, scy + sh * 0.5),
+                    ]
+                    cutouts.append(points_bbox(s_poly))
+                    cutout_polygons.append(s_poly)
+        elif rtype == "HOLE":
+            hd = float(body.get("diameter") or body.get("holeDiameter") or 0.0)
+            if hd > 0.1:
+                hcx = float(body.get("centerX") or 0.0)
+                hcy = float(body.get("centerY") or 0.0)
+                r_h = hd * 0.5
+                h_poly = [
+                    (hcx + r_h * math.cos(2.0 * math.pi * k / 12), hcy + r_h * math.sin(2.0 * math.pi * k / 12))
+                    for k in range(12)
+                ]
+                cutouts.append(points_bbox(h_poly))
+                cutout_polygons.append(h_poly)
         elif rtype == "FILL":
             lid = int(body.get("layerId") or 0)
             raw_path = body.get("path")
-            pts = parse_path_points(raw_path)
-            if lid == 12:
+            if lid in {12, 47}:
+                for sub_pts in parse_path_subpaths(raw_path):
+                    cutouts.append(points_bbox(sub_pts))
+                    cutout_polygons.append(sub_pts)
+            elif is_copper_layer_id(lid):
+                pts = parse_path_points(raw_path)
                 if pts:
-                    cutouts.append(points_bbox(pts))
-            elif is_copper_layer_id(lid) and pts:
-                ring_cnt, utoks = inspect_path_geometry(raw_path)
-                net = str(body.get("netName") or "")
-                if net:
-                    nets.add(net)
-                fills.append(
-                    PcbPour(
-                        pour_id=rid,
-                        net=net,
-                        layer_id=lid,
-                        name=str(body.get("name") or rid),
-                        bbox=points_bbox(pts),
-                        polygon=pts,
-                        raw_ring_count=ring_cnt,
-                        unsupported_tokens=utoks,
+                    ring_cnt, utoks = inspect_path_geometry(raw_path)
+                    net = str(body.get("netName") or "")
+                    if net:
+                        nets.add(net)
+                    fills.append(
+                        PcbPour(
+                            pour_id=rid,
+                            net=net,
+                            layer_id=lid,
+                            name=str(body.get("name") or rid),
+                            bbox=points_bbox(pts),
+                            polygon=pts,
+                            raw_ring_count=ring_cnt,
+                            unsupported_tokens=utoks,
+                        )
                     )
-                )
         elif rtype == "COMPONENT":
             comp_raw[rid] = body
         elif rtype == "ATTR":
@@ -1107,13 +1417,20 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 )
             )
         elif rtype == "REGION":
+            reg_lid = int(body.get("layerId") or 1)
+            reg_type = str(body.get("regionType") or "").upper()
+            if reg_lid in {12, 47} or reg_type in {"SLOT", "SLOTREGION", "SLOT_REGION", "BOARD_CUTOUT", "CUTOUT"}:
+                for sub_pts in parse_path_subpaths(body.get("path")):
+                    cutouts.append(points_bbox(sub_pts))
+                    cutout_polygons.append(sub_pts)
+                continue
             pts = parse_path_points(body.get("path"))
             raw_pt = body.get("prohibitType") or []
             pt_list = [str(x) for x in raw_pt] if isinstance(raw_pt, list) else [str(raw_pt)]
             regions.append(
                 PcbRegion(
                     region_id=rid,
-                    layer_id=int(body.get("layerId") or 1),
+                    layer_id=reg_lid,
                     prohibit_types=pt_list,
                     bbox=points_bbox(pts),
                     polygon=pts,
@@ -1141,6 +1458,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     unsupported_tokens=utoks,
                     fineness=fineness_val,
                     keep_island=bool(body.get("keepIsland", False)),
+                    order=int(body.get("order") or 0),
                 )
             )
         elif rtype == "POURED":
@@ -1160,9 +1478,35 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 )
             )
 
+    # Resolve primary outer board outline vs internal layer-11 cutouts order-independently
+    if outline_candidates:
+        explicit_outlines = [c for c in outline_candidates if c[0] == "BOARD_OUTLINE"]
+        closed_cands = [c for c in (explicit_outlines or outline_candidates) if is_valid_board_outline(c[2], min_area_mil2=1.0)]
+        if closed_cands:
+            primary = max(closed_cands, key=lambda c: abs(polygon_signed_area(c[2])))
+            rc, utoks = inspect_path_geometry(primary[1], allow_arc=True)
+            if rc != 1 and "MULTI_RING" not in utoks:
+                outline_unsupported.append(f"OUTLINE_RING_COUNT:{rc}")
+            outline_unsupported.extend(utoks)
+            outline_pts = list(primary[2])
+            for cand in outline_candidates:
+                if cand is primary:
+                    continue
+                if cand[2]:
+                    cutouts.append(points_bbox(cand[2]))
+                    cutout_polygons.append(cand[2])
+        else:
+            for _pt, raw_p, pts_c in outline_candidates:
+                rc, utoks = inspect_path_geometry(raw_p, allow_arc=True)
+                if rc != 1 and "MULTI_RING" not in utoks:
+                    outline_unsupported.append(f"OUTLINE_RING_COUNT:{rc}")
+                outline_unsupported.extend(utoks)
+                outline_pts.extend(pts_c)
+
     components: dict[str, PcbComponent] = {}
     footprint_vias: list[PcbVia] = []
     footprint_holes: list[tuple[float, float, float, float]] = []
+    footprint_hole_polygons: list[list[tuple[float, float]]] = []
     footprint_outline_lines: list[tuple[float, float, float, float]] = []
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
@@ -1261,6 +1605,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 w_hpts.append((cx + lx * cos_a - ly * sin_a, cy + lx * sin_a + ly * cos_a))
             if w_hpts:
                 footprint_holes.append(points_bbox(w_hpts))
+                footprint_hole_polygons.append(w_hpts)
 
         for ro_pts in fp_info.get("outlines", []):
             w_opts = [
@@ -1307,6 +1652,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     poured_islands: list[PouredIsland] = []
     if poured_raw and pours:
         pour_by_id = {pr.pour_id: pr for pr in pours}
+        pour_by_layer_net: dict[tuple[int, str], list[PcbPour]] = {}
+        for pr in pours:
+            pour_by_layer_net.setdefault((pr.layer_id, pr.net), []).append(pr)
         max_board_coord = max((abs(c) for c in b_bbox), default=0.0)
         for pr_rid, pr_body in poured_raw:
             parent_pid = ""
@@ -1318,11 +1666,19 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 parent_pid = str(pr_body.get("pourId") or pr_body.get("parentId") or "")
             parent_pour = pour_by_id.get(parent_pid)
             if parent_pour is None:
+                pr_lid = pr_body.get("layerId")
+                pr_net = str(pr_body.get("netName") or "")
+                if pr_lid is not None and pr_net:
+                    cands_ln = pour_by_layer_net.get((int(pr_lid), pr_net)) or []
+                    if len(cands_ln) == 1:
+                        parent_pour = cands_ln[0]
+            if parent_pour is None:
                 continue
             pf_entries = pr_body.get("pourFill")
             if not isinstance(pf_entries, list):
                 continue
             filled_rings: list[list[tuple[float, float]]] = []
+            all_raw_pts: list[tuple[float, float]] = []
             max_pf = 0.0
             for entry in pf_entries:
                 if not isinstance(entry, dict) or entry.get("fill") is not True:
@@ -1335,14 +1691,40 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     continue
                 for px_r, py_r in pts_r:
                     max_pf = max(max_pf, abs(px_r), abs(py_r))
+                all_raw_pts.extend(pts_r)
                 filled_rings.append(pts_r)
             if not filled_rings:
                 continue
+            # Compare against the matching parent POUR polygon's max coordinate (falling back to board max only
+            # when parent POUR has no geometry) so left-quadrant copper islands on large boards never fail the
+            # 10-mil canvas unit scale detection and shrink 10x into false P17 slivers!
+            max_parent_pour_coord = max(
+                (max(abs(px), abs(py)) for px, py in parent_pour.polygon),
+                default=max((abs(c) for c in parent_pour.bbox), default=0.0),
+            )
+            ref_coord = max_parent_pour_coord if max_parent_pour_coord > 10.0 else max_board_coord
             scale_pf = (
                 10.0
-                if (max_board_coord > 100.0 and 0.05 < (max_pf / max_board_coord) < 0.25)
+                if (ref_coord > 50.0 and 0.04 < (max_pf / ref_coord) < 0.25)
                 else 1.0
             )
+            if scale_pf == 1.0 and max_pf > 0.0 and parent_pour.bbox != (0.0, 0.0, 0.0, 0.0):
+                pbx1, pby1, pbx2, pby2 = parent_pour.bbox
+                rbx1, rby1, rbx2, rby2 = points_bbox(all_raw_pts)
+                fits_x10 = (
+                    rbx1 * 10.0 >= pbx1 - 25.0
+                    and rby1 * 10.0 >= pby1 - 25.0
+                    and rbx2 * 10.0 <= pbx2 + 25.0
+                    and rby2 * 10.0 <= pby2 + 25.0
+                )
+                outside_x1 = (
+                    (rbx2 < pbx1 - 1.0)
+                    or (rby2 < pby1 - 1.0)
+                    or (rbx1 > pbx2 + 1.0)
+                    or (rby1 > pby2 + 1.0)
+                )
+                if fits_x10 and outside_x1:
+                    scale_pf = 10.0
             for raw_ring in filled_rings:
                 scaled_ring = [(round(px_r * scale_pf, 3), round(py_r * scale_pf, 3)) for px_r, py_r in raw_ring]
                 ibx1, iby1, ibx2, iby2 = points_bbox(scaled_ring)
@@ -1388,6 +1770,8 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         layer_phys=layer_phys,
         poured_islands=poured_islands,
         footprint_outline_lines=footprint_outline_lines,
+        cutout_polygons=cutout_polygons,
+        footprint_hole_polygons=footprint_hole_polygons,
     )
 
 

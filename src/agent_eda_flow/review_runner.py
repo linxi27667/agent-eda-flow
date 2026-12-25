@@ -25,6 +25,7 @@ from .ibom import render_ibom_html
 from .lens import render_contact_sheet_svg, render_signoff_workbench_html
 from .pcb_audit import audit_pcb_geometry, render_pcb_audit_svg
 from .physics_solver import solve_schematic_physics
+from .power_graph import build_power_tree_report, render_power_tree_svg
 from .si_pi_engine import audit_pcb_power_integrity
 from .signoff_engine import render_signoff_layers_svg, run_production_signoff
 from .spec_gate import validate_design_spec
@@ -59,6 +60,12 @@ def run_one_shot_review(
     layers_svg_str = ""
     lens_svg_str = ""
     pins_h_str = ""
+    power_tree_rep = build_power_tree_report(enet)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pt_file = out_dir / "power_tree.svg"
+        pt_file.write_text(render_power_tree_svg(power_tree_rep), encoding="utf-8")
+        artifacts["power_tree_svg"] = str(pt_file.resolve())
 
     try:
         pins_h_str = generate_handoff_bundle(enet, project_name=project_path.stem)["board_pins_h"]
@@ -132,6 +139,7 @@ def run_one_shot_review(
             "signoff_errors": signoff_res["summary"]["error_count"] if signoff_res else None,
             "return_path_split_crossings": signoff_res["summary"]["return_path_split_crossings"] if signoff_res else 0,
             "power_rails_ir_drop": pi_res["rails"] if pi_res else [],
+            "power_tree_summary": power_tree_rep["summary"],
             "eprj3_gates_passed": eprj3_gates["passed"] if eprj3_gates else None,
         },
         "artifacts": artifacts,

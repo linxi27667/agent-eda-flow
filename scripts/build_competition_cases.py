@@ -531,9 +531,9 @@ def _make_case2_design(is_fixed: bool) -> dict[str, Any]:
         "C1": [1120, 1100, 0],
         "C4": [860, 775, 0],
         "U1": [1100, 700, 0],
-        "X1": [1550, 700, 0],
-        "C2": [1460, 520, 0],
-        "C3": [1640, 520, 0],
+        "X1": [1500, 675, 90] if is_fixed else [1550, 700, 0],
+        "C2": [1345, 605, 270] if is_fixed else [1460, 520, 0],
+        "C3": [1345, 745, 90] if is_fixed else [1640, 520, 0],
         "R3": [1550, 960, 0],
         "CN2": [1950, 960, 0],
     }
@@ -674,11 +674,11 @@ def build_case2_4layer_mcu_emc_audit() -> None:
             tracks=fixed_route["tracks"],
             vias=fixed_route["vias"],
             regions=[
-                # Fixed E: L1-only AN2867 keepout under X1; L2_GND stays 100% solid Faraday shield!
+                # Fixed E: L1-only AN2867 keepout covering full {C2, C3, X1} cluster; L2_GND stays 100% solid Faraday shield!
                 RegionSpec(
                     layer_id=1,
                     prohibit_types=["POUR"],
-                    polygon=[(1430, 610), (1670, 610), (1670, 790), (1430, 790)],
+                    polygon=[(1295, 540), (1580, 540), (1580, 810), (1295, 810)],
                     name="AN2867_L1_XTAL_NOPOUR",
                 )
             ],

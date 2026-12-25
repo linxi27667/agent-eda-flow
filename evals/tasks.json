@@ -27,7 +27,7 @@
         "fixed_adc_v": 2.182,
         "fixed_passed": false,
         "fixed_pcb_errors": 0,
-        "fixed_signoff_errors": 7
+        "fixed_signoff_errors": 5
       },
       "answer_checks": ["12", "80", "2.18"]
     },

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -17,7 +18,9 @@ from .diff_engine import diff_projects
 from .eda_client_bridge import (
     client_project_ops,
     lcsc_get_pins,
+    lcsc_get_pins_batch,
     lcsc_search_parts,
+    lcsc_search_parts_batch,
     open_project_in_client,
     run_client_verification,
 )
@@ -68,6 +71,7 @@ from .signoff_engine import run_ground_stitch_file, run_signoff_file
 from .spec_gate import init_task_workspace, validate_design_spec
 from .specctra_dsn import export_pcb_to_dsn, import_ses_to_project
 from .spice_verify import run_spice_verification
+from .studio_server import run_studio_cli
 from .tapeout_signoff import (
     export_golden_fab_bundle,
     run_tapeout_mutation_benchmark,
@@ -103,11 +107,11 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="agent-eda",
-        description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, 45-deg A* & Specctra/Freerouting routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 10-gate PCB auditor, PR diff & MCU handoff",
+        description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, pure in-house N-layer BGA/HS 45-deg Steiner A* routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 17-gate PCB auditor, PR diff & MCU handoff",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), Freerouting, vendored eprj3 v2.2.11 & work root")
+    p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11 & work root")
     p_det.add_argument("--json", action="store_true")
 
     p_init = sub.add_parser("init", help="Initialize an external schematic workspace + 5-table design-spec.md")
@@ -149,30 +153,34 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline from total component footprint area")
     p_plc.add_argument("--corner-radius-mil", type=float, default=0.0, help="Optional rounded board corner radius in mil (e.g. 157.5 = 4.0mm)")
     p_plc.add_argument("--compact", action="store_true", help="Enable tight high-density passive spacing and minimal board footprint")
+    p_plc.add_argument("--density", choices=["standard", "compact", "commercial"], default=None, help="Placement density mode (standard|compact|commercial)")
     p_plc.add_argument("--dual-side", action="store_true", help="Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)")
+    p_plc.add_argument("--single-side", action="store_true", help="Explicitly reset non-bottom-anchored Bottom SMD components back to Top layer 1")
+    p_plc.add_argument("--decongest", action="store_true", help="Run post-place fine-pitch moat decongestion pass")
+    p_plc.add_argument("--allow-nudge-anchors", action="store_true", help="Allow --decongest to nudge locked anchor parts out of fine-pitch escape moats")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
+    p_rt = sub.add_parser("pcb-route", help="Rule-driven pure in-house multi-layer (2L/4L/6L/8L+) router via BGA/HS + 45-deg Steiner A* + fine-grid rescue (NO EasyEDA native or external autorouter)")
     p_rt.add_argument("--rescue-seconds", type=float, default=None, help="Optional fine-grid rescue budget; preserve and report the partial result on exhaustion")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
-    p_rt.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
+    p_rt.add_argument("--engine", choices=["builtin"], default="builtin")
     p_rt.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup impedance preset")
     p_rt.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
-    p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
+    p_rt.add_argument("--clean", action="store_true", help="Discard prior locked tracks/vias before routing for a clean idempotent re-run")
     p_rt.add_argument("--max-passes", type=int, default=None, help="Optional explicit routing pass budget (honored without artificial caps)")
     p_rt.add_argument("--timeout", type=int, default=None, help="Optional explicit router timeout in seconds")
     p_rt.add_argument("--json", action="store_true")
 
-    p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Rule Route -> Silk -> Final Pour/DRC; NO EasyEDA native auto-place/auto-route)")
+    p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Pure In-House Rule Route -> Silk -> Final Pour/DRC; NO native/external auto-place/auto-route)")
     p_auto.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_auto.add_argument("--out", default=None, help="Optional output path (leave empty to compile .eprj3 in place)")
     p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), help="JLCPCB stackup code (defaults to the board plan or JLC04161H-7628)")
     p_auto.add_argument("--board-plan", type=Path, help="Apply a source-backed board plan to a clean .eprj3 seed in a new --out folder")
     p_auto.add_argument("--native-verify", action="store_true", help="Verify the board-plan output in a headless EasyEDA client and export Gerber")
-    p_auto.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
+    p_auto.add_argument("--engine", choices=["builtin"], default="builtin")
     p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
     p_auto.add_argument("--seed", type=int, default=42)
     p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
@@ -187,14 +195,13 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--verification-plan", type=Path, default=None, help="Optional agent-eda-flow/verification-plan/v1 JSON path")
     p_auto.add_argument("--max-rounds", type=int, default=None, help="Max W5 optimization rounds (default from plan or 3)")
     p_auto.add_argument("--max-wall-seconds", type=float, default=None, help="Wall-clock budget in seconds for W5 candidate search")
-    p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
     p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stackup-aware full-field GND stitch & multi-layer/multi-rail split POUR zones")
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_pr.add_argument("--out", default=None, help="Optional output file path")
     p_pr.add_argument("--plan", default=None, help="Optional board-plan.json (honors custom pours, stitching, auto_split_power, outer_layer_gnd_pour, pour_l3_gnd)")
-    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none"], default=None, help="Outer-layer GND pour policy (default: both or from --plan)")
+    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none", "pruned", "auto"], default=None, help="Outer-layer GND pour policy (default: none on 6L+ with L2/L5 solid GND, both on 2/4L, or from --plan)")
     p_pr.add_argument("--no-l3-gnd-pour", action="store_true", help="Disable L3 (Inner2) GND shield pour on 6L+ boards")
     p_pr.add_argument("--interior-pitch", type=float, default=None, help="Interior GND stitching via grid pitch in mil (default: auto 180 mil 6L+ / 260 mil 4L; 0 disables)")
     p_pr.add_argument("--fineness", type=int, default=3, help="EasyEDA Pro POUR fineness (default: 3, avoids micro-sliver copper islands)")
@@ -205,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, timing/diff-pair coupling, aesthetics craftsmanship score, nets, components, poured islands, region query)")
     p_ins.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
-    p_ins.add_argument("--view", choices=["summary", "power", "timing", "aesthetics", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--view", choices=["summary", "power", "timing", "aesthetics", "congestion", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--svg", default=None, help="Optional SVG output path for --view congestion")
     p_ins.add_argument("--net", default=None, help="Substring filter for --view nets")
     p_ins.add_argument("--side", choices=["top", "bottom"], default=None, help="Side filter for --view components")
     p_ins.add_argument("--rect-mm", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Query box in mm for --view region")
@@ -232,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dsn.add_argument("--out", required=True, help="Output .dsn file path")
     p_dsn.add_argument("--json", action="store_true")
 
-    p_ses = sub.add_parser("ses-import", help="Import routed Specctra .ses session (Freerouting / Fastroute) back into .eprj3 / .epro2")
+    p_ses = sub.add_parser("ses-import", help="Import Specctra .ses interchange file back into .eprj3 / .epro2 (data-exchange utility only)")
     p_ses.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_ses.add_argument("--ses", required=True, help="Input .ses file path")
     p_ses.add_argument("--out", default=None, help="Optional output file path")
@@ -247,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--module-contracts", default=None, help="Optional W6 agent-eda-flow/module-contract/v1 JSON path")
     p_aud.add_argument("--firmware", default=None, help="Optional firmware header/dir for W6 digital-interface contract cross-check")
     p_aud.add_argument("--verify-spice", action="store_true", help="Run embedded W4 SPICE specs inside W6 analog module contracts")
+    p_aud.add_argument("--power-tree-svg", default=None, help="Optional output path for topology-derived DC power-tree & burn-board SVG")
     p_aud.add_argument("--json", action="store_true")
 
     p_phy = sub.add_parser("physics", help="Reverse-calculate regulator Vout, ADC full-scale dividers, RC cutoffs, crystal CL & Connector ESD coverage")
@@ -266,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
+    p_paud.add_argument("--plan", "--board-plan", dest="plan", default=None, help="Optional board-plan.json path to enable P18 diff-pair coupling, bga_vippo & fabrication DRC rules")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--json", action="store_true")
 
@@ -282,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("--board-plan", default=None, help="Optional board-plan JSON to verify 0-drift on locked anchors")
     p_diff.add_argument("--eco-md", default=None, help="Optional output path for structured Markdown ECO report")
     p_diff.add_argument("--module-contracts", default=None, help="Optional W6 module-contract/v1 JSON for change-impact & invalidated-evidence analysis")
+    p_diff.add_argument("--declared-scope", action="append", default=None, help="Expected changed component/wildcard/net scope (repeatable or comma-separated) for zero-collateral ECO proof")
     p_diff.add_argument("--json", action="store_true")
 
     p_lib = sub.add_parser("lib-build", help="Validate Datasheet JSON spec & stage custom Symbol + Footprint into .eprj3/.tmp/library")
@@ -354,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     p_so.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_so.add_argument("--rf-width", type=float, default=None, help="Optional target 50-ohm RF width in mil")
     p_so.add_argument("--svg", default=None, help="Optional 4-layer inspection sheet SVG output path")
+    p_so.add_argument("--json", action="store_true")
 
     p_gs = sub.add_parser("ground-stitch", help="Synthesize collision-free stackup-aware (14/8 mil 6L+, 24.2/12.1 mil 2-4L) GND perimeter + interior matrix + island-seeking stitching vias")
     p_gs.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -367,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gs.add_argument("--clearance", type=float, default=None, help="Clearance to other copper in mil (default: auto 8.5 6L+ / 14.0 2-4L)")
     p_gs.add_argument("--edge-inset", type=float, default=None, help="Perimeter fence inset from board outline in mil (default: auto 45 6L+ / 70 2-4L)")
     p_gs.add_argument("--no-stitch-islands", action="store_true", help="Disable Pass 5 rebuilt-island & open-pocket stitching")
+    p_gs.add_argument("--json", action="store_true")
 
     p_ps = sub.add_parser("pin-swap", help="PinMux-safe MCU four-edge zero-crossing pin-swap optimizer + ratsnest SVG + C11 header sync")
     p_ps.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -387,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--variant", default=None, help="Optional assembly variant name (.evar)")
     p_tp.add_argument("--self-test", action="store_true", help="Synthesize golden fab package in memory and run full 4-source verification")
     p_tp.add_argument("--export-golden-fab", default=None, help="Optional directory to export deterministic RS-274X Gerber ZIP + BOM + UTF-16LE CPL")
-    p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100% recall check)")
+    p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100%% recall check)")
     p_tp.add_argument("--require-full-fab", action="store_true", help="Return exit code 2 (UNMEASURED) if Gerber/BOM/CPL inputs are missing")
     p_tp.add_argument("--lvs-only", action="store_true", help="Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only")
     p_tp.add_argument("--strict-freshness", action="store_true", default=True, help="Fail sign-off if artifact generator version is older or spec_sha256 drifted (enabled by default)")
@@ -399,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--report-md", default=None, help="Write sign-off card plus full .md.json evidence (offline only)")
     p_tp.add_argument("--compact", action="store_true", help="Summarize after saving full --report-md evidence")
     p_tp.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional board-plan JSON path whose fabrication DRC rules apply")
+    p_tp.add_argument("--json", action="store_true")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
     p_ln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -468,15 +482,19 @@ def main(argv: list[str] | None = None) -> int:
     # --- v1.1.0 Agent-Native LCSC SYS_LIB Introspection, Structured Schematic Build/Patch & PinMux/Client Verification ---
     p_pts = sub.add_parser("parts", help="Search curated JLCPCB Basic-first & EasyEDA Pro SYS_LIB standard hardware components")
     p_pts.add_argument("--query", default="", help="Keyword, value, MPN, or LCSC C-code substring")
+    p_pts.add_argument("--batch", default=None, help="Comma-separated search queries or LCSC C-codes resolved in ONE bridge session")
     p_pts.add_argument("--lcsc", default=None, help="Exact LCSC C-code (e.g. C404010)")
     p_pts.add_argument("--category", default=None, help="Filter by category (resistor/capacitor/crystal/oscillator/diode/protection/power_ic/mcu)")
+    p_pts.add_argument("--package", default=None, help="Filter by package substring (e.g. 0402, QFN, DFN, SOT-23)")
     p_pts.add_argument("--basic-only", action="store_true", help="Only return JLCPCB Basic Library parts (zero feeder swap fee)")
+    p_pts.add_argument("--limit", type=int, default=10, help="Maximum results returned per query (default: 10)")
     p_pts.add_argument("--live", action="store_true", help="Also query live EasyEDA Pro Desktop Client SYS_LIB (V4.1.94+)")
     p_pts.add_argument("--resolve", default=None, help="Exact part catalog id or LCSC C-number to resolve")
     p_pts.add_argument("--json", action="store_true")
 
     p_lpins = sub.add_parser("lcsc-pins", help="Query authoritative physical datasheet / EasyEDA SYS_LIB pin numbers & names for an IC or LCSC part")
-    p_lpins.add_argument("identifier", help="LCSC C-code (e.g. C404010) or MPN (e.g. STM32H750VBT6)")
+    p_lpins.add_argument("identifier", nargs="?", default=None, help="LCSC C-code (e.g. C404010) or MPN (e.g. STM32H750VBT6)")
+    p_lpins.add_argument("--batch", default=None, help="Comma-separated LCSC C-codes or MPNs to hydrate in ONE bridge session")
     p_lpins.add_argument("--live", action="store_true", help="Force live query against EasyEDA Pro Desktop Client SYS_LIB")
     p_lpins.add_argument("--json", action="store_true")
 
@@ -587,6 +605,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("mcp", help="Start zero-dependency stdio MCP server (53 tools)")
 
+    p_st = sub.add_parser("studio", help="Start local AgentEDA-Flow Studio v4.0 web workbench & EasyEDA plugin bridge")
+    p_st.add_argument("--host", default="127.0.0.1", help="Bind address (default loopback 127.0.0.1)")
+    p_st.add_argument("--port", type=int, default=0, help="Port number (0 = auto free port)")
+    p_st.add_argument("--project", default=None, help="Optional initial board project directory")
+    p_st.add_argument("--workspace-root", default=None, help="Optional Studio workspace root directory")
+    p_st.add_argument("--app", action="store_true", help="Open via Edge/Chrome frameless --app window")
+    p_st.add_argument("--no-browser", action="store_true", help="Do not launch browser automatically")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "detect":
@@ -629,23 +655,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pcb-place":
         op = Path(args.out) if args.out else None
         bp = load_board_plan(Path(args.board_plan)) if args.board_plan else None
-        pl_res = run_pcb_place_file(
-            Path(args.path),
-            out_path=op,
-            seed=args.seed,
-            auto_resize_board=args.auto_resize_board,
-            board_plan=bp,
-            auto_plan=bool(args.auto_plan),
-            corner_radius_mil=float(args.corner_radius_mil or 0.0),
-            compact=bool(args.compact),
-            dual_side=bool(args.dual_side),
-        )
+        plc_kwargs: dict[str, Any] = {
+            "out_path": op,
+            "seed": args.seed,
+            "auto_resize_board": args.auto_resize_board,
+            "board_plan": bp,
+            "auto_plan": bool(args.auto_plan),
+            "corner_radius_mil": float(args.corner_radius_mil or 0.0),
+            "compact": bool(args.compact),
+            "dual_side": bool(args.dual_side),
+            "single_side": bool(args.single_side),
+            "decongest": bool(args.decongest),
+            "allow_nudge_anchors": bool(args.allow_nudge_anchors),
+        }
+        if args.density:
+            sig_params = inspect.signature(run_pcb_place_file).parameters
+            if "density_mode" in sig_params:
+                plc_kwargs["density_mode"] = args.density
+            elif args.density in {"compact", "commercial"}:
+                plc_kwargs["compact"] = True
+        pl_res = run_pcb_place_file(Path(args.path), **plc_kwargs)
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0 if pl_res.get("ok") else 1
 
     if args.cmd == "pcb-route":
         op = Path(args.out) if args.out else None
-        fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
         bp = load_board_plan(Path(args.board_plan)) if args.board_plan else None
         rt_res = run_pcb_route_file(
             Path(args.path),
@@ -654,11 +688,11 @@ def main(argv: list[str] | None = None) -> int:
             grid_mil=args.grid,
             with_fanout_and_pour=(not args.no_pour),
             rescue_seconds=args.rescue_seconds,
-            freerouting_jar=fjar,
             stackup_code=args.stackup,
             board_plan=bp,
             max_passes=args.max_passes,
             timeout_s=args.timeout,
+            clean=bool(args.clean),
         )
         for w in rt_res.get("stale_warnings") or []:
             print(w, file=sys.stderr)
@@ -669,7 +703,6 @@ def main(argv: list[str] | None = None) -> int:
         op = Path(args.out) if args.out else None
         svg_p = Path(args.svg) if args.svg else None
         ibom_p = Path(args.ibom) if args.ibom else None
-        fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
         try:
             if args.local_repair_patch is not None:
                 from .local_repair import run_local_repair_from_spec
@@ -711,7 +744,6 @@ def main(argv: list[str] | None = None) -> int:
                     auto_resize_board=(not args.no_resize_board),
                     svg_out=svg_p,
                     ibom_out=ibom_p,
-                    freerouting_jar=fjar,
                     board_plan_path=args.board_plan,
                     native_verify=args.native_verify,
                     with_ground_stitch=args.with_ground_stitch,
@@ -756,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
             rect_mm=rect_arg,
             include_split_preview=(not args.no_split_preview),
             pcb_title=args.pcb_title,
+            svg_out=(Path(args.svg) if args.svg else None),
         )
         print(json.dumps(ins_res, ensure_ascii=False, indent=2))
         return 0
@@ -826,6 +859,15 @@ def main(argv: list[str] | None = None) -> int:
                 report["passed"] = False
                 exit_code = 2
                 verdict = "UNMEASURED"
+        if args.power_tree_svg:
+            from .power_graph import build_power_tree_report, render_power_tree_svg
+
+            pt_rep = build_power_tree_report(enet)
+            pt_out = Path(args.power_tree_svg)
+            pt_out.parent.mkdir(parents=True, exist_ok=True)
+            pt_out.write_text(render_power_tree_svg(pt_rep), encoding="utf-8")
+            report["power_tree_svg"] = str(pt_out.resolve())
+            report["power_tree_summary"] = pt_rep["summary"]
         report["verdict"] = verdict
         report["exit_code"] = exit_code
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -848,10 +890,34 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pcb-audit":
         target = Path(args.path)
         svg_path = Path(args.svg) if args.svg else None
-        pcb_rep = audit_pcb_file(target, pcb_title=args.pcb_title, svg_out=svg_path)
+        plan_path = Path(args.plan) if getattr(args, "plan", None) else None
+        bp = load_board_plan(plan_path) if plan_path is not None else None
+        pcb_rep = audit_pcb_file(
+            target,
+            pcb_title=args.pcb_title,
+            svg_out=svg_path,
+            board_plan=bp,
+            board_plan_path=plan_path,
+        )
         if args.include_eprj3_drc and (target.is_dir() or target.suffix.lower() == ".eprj3"):
             edir = target if target.is_dir() else target.parent
-            eprj_gates = run_full_eprj3_gates(edir)
+            drc_options: list[str] | None = None
+            if bp is not None and bp.fabrication is not None:
+                min_track = getattr(bp.fabrication, "min_track_mil", None)
+                min_clr = getattr(bp.fabrication, "copper_clearance_mil", None)
+                if min_clr is None:
+                    min_clr = getattr(bp.fabrication, "min_clearance_mil", None)
+                edge_clr = getattr(bp.fabrication, "edge_clearance_mil", None)
+                drc_opts: list[str] = ["--routed", "--strict"]
+                if min_track is not None:
+                    drc_opts.extend(["--min-track", str(min_track)])
+                if min_clr is not None:
+                    drc_opts.extend(["--clearance", str(min_clr)])
+                if edge_clr is not None:
+                    drc_opts.extend(["--edge", str(edge_clr)])
+                if len(drc_opts) > 2:
+                    drc_options = drc_opts
+            eprj_gates = run_full_eprj3_gates(edir, drc_options=drc_options)
             pcb_rep["eprj3_gates"] = eprj_gates
             if not eprj_gates["passed"]:
                 pcb_rep["passed"] = False
@@ -868,6 +934,9 @@ def main(argv: list[str] | None = None) -> int:
         bp_p = Path(args.board_plan) if args.board_plan else None
         eco_p = Path(args.eco_md) if args.eco_md else None
         mc_p = Path(args.module_contracts) if args.module_contracts else None
+        scope_items: list[str] = []
+        for raw_s in args.declared_scope or []:
+            scope_items.extend(tok.strip() for tok in str(raw_s).split(",") if tok.strip())
         dres = diff_projects(
             Path(args.old),
             Path(args.new),
@@ -875,9 +944,11 @@ def main(argv: list[str] | None = None) -> int:
             board_plan_path=bp_p,
             eco_md_out=eco_p,
             module_contracts_path=mc_p,
+            declared_scope=scope_items or None,
         )
         print(json.dumps(dres, ensure_ascii=False, indent=2))
-        return 0 if dres["risk_assessment"]["anchor_lock_violations"] == 0 else 1
+        zcp_ok = True if "zero_collateral_proof" not in dres else bool(dres["zero_collateral_proof"]["passed"])
+        return 0 if (dres["risk_assessment"]["anchor_lock_violations"] == 0 and zcp_ok) else 1
 
     if args.cmd == "lib-build":
         lres = build_custom_part_from_file(Path(args.spec), Path(args.dir))
@@ -1189,19 +1260,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "parts":
         if args.resolve:
             pt_res: Any = resolve_part_by_lcsc_or_id(args.resolve)
+        elif args.batch:
+            batch_queries = [q.strip() for q in str(args.batch).split(",") if q.strip()]
+            pt_res = lcsc_search_parts_batch(
+                batch_queries,
+                live=args.live,
+                package_filter=args.package,
+                basic_only=args.basic_only,
+                category=args.category,
+                limit=args.limit,
+            )
         else:
             pt_res = lcsc_search_parts(
                 args.query,
                 lcsc=args.lcsc,
                 category=args.category,
+                package_filter=args.package,
                 basic_only=args.basic_only,
                 live=args.live,
+                limit=args.limit,
             )
         print(json.dumps(pt_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "lcsc-pins":
-        lp_res = lcsc_get_pins(args.identifier, live=args.live)
+        if args.batch:
+            batch_codes = [c.strip() for c in str(args.batch).split(",") if c.strip()]
+            lp_res = lcsc_get_pins_batch(batch_codes, live=args.live)
+        elif args.identifier:
+            lp_res = lcsc_get_pins(args.identifier, live=args.live)
+        else:
+            p_lpins.error("Provide <identifier> or --batch <C1,C2,...>")
         print(json.dumps(lp_res, ensure_ascii=False, indent=2))
         return 0 if lp_res.get("ok") else 1
 
@@ -1355,6 +1444,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "mcp":
         return run_mcp_stdio()
+
+    if args.cmd == "studio":
+        return run_studio_cli(
+            host=args.host,
+            port=args.port,
+            project_dir=args.project,
+            workspace_root=args.workspace_root,
+            app_mode=args.app,
+            no_browser=args.no_browser,
+        )
 
     return 1
 

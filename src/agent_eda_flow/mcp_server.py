@@ -87,7 +87,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_detect_env",
-        "description": "Detect EasyEDA Pro Desktop CLI (lceda-pro/easyeda-pro), Freerouting/Fastroute, vendored eprj3 v2.2.11, and external workspace root.",
+        "description": "Detect EasyEDA Pro Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11, and external workspace root.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -169,20 +169,23 @@ TOOLS: list[dict[str, Any]] = [
                 "auto_resize_board": {"type": "boolean", "description": "Auto-size board outline from total component footprint area (recommended true on fresh boards)"},
                 "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm, 157.5 = 4.0mm)"},
                 "compact": {"type": "boolean", "description": "Enable high-density compact passive packing and minimal board footprint"},
-                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2)"},
+                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2; auto-exempts crystals, RF, and L1-only nets)"},
+                "single_side": {"type": "boolean", "description": "Explicitly reset non-bottom-anchored Bottom SMD components back to Top layer 1"},
+                "decongest": {"type": "boolean", "description": "Run post-place fine-pitch moat decongestion pass"},
+                "allow_nudge_anchors": {"type": "boolean", "description": "Allow decongest to gently nudge locked anchor parts out of fine-pitch escape moats"},
             },
             "required": ["project_path"],
         },
     },
     {
         "name": "eda_pcb_route",
-        "description": "Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A* (+ 135-deg diff length tuning), headless Freerouting, or hybrid (protects solid GND/PWR planes while routing inner signal layers on 6L+; EasyEDA native client autorouter is FORBIDDEN).",
+        "description": "Rule-driven pure in-house multi-layer (2L/4L/6L/8L+) router via BGA fanout, high-speed coupled diff-pair/bus router, N-layer 45-deg Steiner A* (+ 135-deg length tuning), and multi-layer fine-grid rescue (protects solid GND/PWR planes while routing inner signal layers on 6L+; EasyEDA native and external autorouters are FORBIDDEN).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
+                "engine": {"type": "string", "enum": ["builtin"]},
                 "stackup_code": {"type": "string"},
                 "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
                 "grid_mil": {"type": "number"},
@@ -196,14 +199,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_auto_layout",
-        "description": "Rule-driven end-to-end PCB pipeline (NO EasyEDA native auto-place/auto-route). Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
+        "description": "Rule-driven end-to-end PCB pipeline using the pure in-house N-layer builtin engine (EasyEDA native and external autorouters are FORBIDDEN). Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin", "freerouting", "hybrid"]},
+                "engine": {"type": "string", "enum": ["builtin"]},
                 "grid_mil": {"type": "number"},
                 "seed": {"type": "integer"},
                 "auto_resize_board": {"type": "boolean"},
@@ -233,7 +236,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "plan_path": {"type": "string", "description": "Optional board-plan.json with custom pours/stitching/auto_split_power/outer_layer_gnd_pour"},
-                "outer_layer_gnd_pour": {"type": "string", "enum": ["both", "top-only", "bottom-only", "none"]},
+                "outer_layer_gnd_pour": {"type": "string", "enum": ["both", "top-only", "bottom-only", "none", "auto"]},
                 "pour_l3_gnd": {"type": "boolean", "description": "Pour GND shield on L3 (Inner2) for 6L+ boards (default true)"},
                 "interior_stitch_pitch_mil": {"type": "number", "description": "Interior GND stitching grid pitch in mil (default auto 180 6L+ / 260 4L; 0 disables)"},
                 "include_stitch": {"type": "boolean"},
@@ -274,7 +277,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_ses_import",
-        "description": "Import routed Specctra .ses session (from Freerouting or Fastroute) back into .eprj3 / .epro2.",
+        "description": "Import Specctra .ses interchange file back into .eprj3 / .epro2 (read/import interchange utility only).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -301,6 +304,7 @@ TOOLS: list[dict[str, Any]] = [
                 "module_contracts": {"type": "string", "description": "Optional path to agent-eda-flow/module-contract/v1 JSON"},
                 "firmware_path": {"type": "string", "description": "Optional firmware header/dir for digital-interface contract verification"},
                 "verify_spice": {"type": "boolean", "description": "Execute embedded W4 SPICE specs inside analog contracts"},
+                "power_tree_svg": {"type": "string", "description": "Optional output path for topology-derived DC power-tree & burn-board SVG"},
             },
             "required": ["enet_path"],
         },
@@ -337,6 +341,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "pcb_title": {"type": "string", "description": "Optional PCB document title (e.g. 'PCB1'); omit to auto-select the active PCB document"},
                 "svg_out": {"type": "string"},
+                "board_plan_path": {"type": "string", "description": "Optional board-plan.json path to audit declared diff-pair coupling (P18)"},
             },
             "required": ["project_path"],
         },
@@ -366,6 +371,7 @@ TOOLS: list[dict[str, Any]] = [
                 "board_plan_path": {"type": "string"},
                 "eco_md_out": {"type": "string"},
                 "module_contracts": {"type": "string", "description": "Optional path to agent-eda-flow/module-contract/v1 JSON for change-impact analysis"},
+                "declared_scope": {"type": "array", "items": {"type": "string"}, "description": "Expected changed component/wildcard/net scope for zero-collateral ECO proof"},
             },
             "required": ["old_path", "new_path"],
         },
@@ -592,7 +598,8 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
                 "out_plan_path": {"type": "string"},
-                "inspect_view": {"type": "string", "enum": ["summary", "power", "timing", "aesthetics", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
+                "inspect_view": {"type": "string", "enum": ["summary", "power", "timing", "aesthetics", "congestion", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
+                "svg_out": {"type": "string", "description": "Optional SVG output path for inspect_view='congestion'"},
                 "inspect_net": {"type": "string", "description": "Net substring filter for inspect_view='nets'"},
                 "inspect_side": {"type": "string", "enum": ["top", "bottom"], "description": "Side filter for inspect_view='components'"},
                 "inspect_rect_mm": {"type": "array", "items": {"type": "number"}, "description": "[x1, y1, x2, y2] mm query box for inspect_view='region'"},
@@ -924,6 +931,9 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             corner_radius_mil=float(args.get("corner_radius_mil", 0.0)),
             compact=bool(args.get("compact", False)),
             dual_side=bool(args.get("dual_side", False)),
+            single_side=bool(args.get("single_side", False)),
+            decongest=bool(args.get("decongest", False)),
+            allow_nudge_anchors=bool(args.get("allow_nudge_anchors", False)),
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -1046,6 +1056,15 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
                 out["passed"] = False
                 out["exit_code"] = 2
                 out["verdict"] = "UNMEASURED"
+        from .power_graph import build_power_tree_report, render_power_tree_svg
+
+        pt_rep = build_power_tree_report(enet)
+        out["power_tree_summary"] = pt_rep["summary"]
+        if args.get("power_tree_svg"):
+            pt_out = Path(args["power_tree_svg"])
+            pt_out.parent.mkdir(parents=True, exist_ok=True)
+            pt_out.write_text(render_power_tree_svg(pt_rep), encoding="utf-8")
+            out["power_tree_svg"] = str(pt_out.resolve())
         return out
     if name == "eda_solve_physics":
         return solve_schematic_physics(_load_any_netlist(args["project_path"]))
@@ -1058,7 +1077,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return bres
     if name == "eda_pcb_audit":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
-        return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p)
+        bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
+        return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p, board_plan_path=bp_p)
     if name == "eda_export_ibom":
         return export_ibom_html(Path(args["project_path"]), Path(args["out_html"]), pcb_title=args.get("pcb_title"))
     if name == "eda_diff_revisions":
@@ -1066,6 +1086,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
         eco_p = Path(args["eco_md_out"]) if args.get("eco_md_out") else None
         mc_p = Path(args["module_contracts"]) if args.get("module_contracts") else None
+        raw_scope = args.get("declared_scope")
+        scope_arg = [str(x).strip() for x in raw_scope if str(x).strip()] if isinstance(raw_scope, list) else None
         return diff_projects(
             Path(args["old_path"]),
             Path(args["new_path"]),
@@ -1073,6 +1095,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             board_plan_path=bp_p,
             eco_md_out=eco_p,
             module_contracts_path=mc_p,
+            declared_scope=scope_arg or None,
         )
     if name == "eda_build_custom_part":
         return build_custom_part_in_eprj3(args["spec"], Path(args["eprj3_dir"]))
@@ -1235,6 +1258,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
                 net_filter=args.get("inspect_net"),
                 side_filter=args.get("inspect_side"),
                 rect_mm=rect_t,
+                svg_out=(Path(args["svg_out"]) if args.get("svg_out") else None),
             )
         arch = compile_board_architecture(
             Path(args["project_path"]),

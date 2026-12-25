@@ -26,6 +26,7 @@ import math
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from .carbon_topologies import auto_arrange_ic_symbol_pins
 from .diff_engine import diff_projects
 from .eda_client_bridge import (
     client_doctor,
+    convert_resolved_syslib_to_verified_device,
     find_verified_device_pinout,
     hydrate_device_pinout_live,
     lcsc_search_parts,
@@ -56,6 +58,7 @@ from .sch_topology_layout import (
     pack_printed_sheets,
     plan_landscape_bento_placements,
     route_datasheet_schematic_wires,
+    truncate_mux_pin_name,
 )
 
 SPEC_FILENAME = "agent_sch_spec.json"
@@ -92,7 +95,19 @@ _POWER_VOLT_RE = re.compile(
 _NON_POWER_SIGNAL_SUFFIX_RE = re.compile(
     r"(?:_EN|_FB|_SW|_LX|_PG|_PGOOD|_BST|_BOOT|_SS|_COMP|_SENSE|_ISNS|_CTRL|_MON|_DET|"
     r"_DRV|_GATE|_PWM|_STAT|_FAULT|_GOOD|_OK|_MODE|_SYNC|_RST|_CLK|_DATA|_SDA|_SCL|"
-    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE)$",
+    r"_INT|_IRQ|_CS|_TX|_RX|_DN|_DP|_DM|_LED|_DIV|_ADC|_DAC|_SHDN|_SLEEP|_WAKE|"
+    r"_P|_N|_POS|_NEG|_PLUS|_MINUS|_[CFDRLUQ]\d+)$",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_POWER_OR_BUS_NET_RE = re.compile(
+    r"^(?:"
+    r"(?:VCC|VDD|VBUS|VPP|VTT|VIN|VBAT|VOUT|AVDD|DVDD|PVDD|VDDA|VREF|VSYS|VMOT|VPWR|PWR)(?:_|$|[0-9])|"
+    r"(?:SW|LX|BOOT|BST)(?:_|$|[0-9])|"
+    r"(?:USB|ETH|RGMII|RMII|MDIO|MDC|HDMI|PCIE|DDR|LPDDR|MIPI|CSI|DSI|RF|ANT|CAN|CANFD|RS485|RS232|"
+    r"I2C|SPI|QSPI|FSPI|SDMMC|SDIO|UART|I2S|PCM|CLK|XTAL|OSC|SWD|JTAG|FMC|FSMC)(?:_|$|[0-9])"
+    r")|"
+    r"(?:_SW|_LX|_BOOT|_BST|_DP|_DM|_TXP|_TXN|_RXP|_RXN|_CLKP|_CLKN|_DIFF_P|_DIFF_N|_SDA|_SCL|_SCK|_MOSI|_MISO|_CLK)$",
     re.IGNORECASE,
 )
 
@@ -103,9 +118,135 @@ def _is_power_up_net(net: str) -> bool:
         return False
     return bool(
         u in POWER_RAILS_UP
-        or u.startswith(("VCC", "VDD", "24V_EXT", "VCC5V_ISO", "VDD3V3_ISO", "AVDD", "DVDD", "PVDD", "VDDA"))
+        or u in {"VBUS", "VBAT", "VIN"}
+        or u.startswith((
+            "VCC",
+            "VDD",
+            "VIN_",
+            "VBUS_",
+            "VBAT_",
+            "24V_EXT",
+            "VCC5V_ISO",
+            "VDD3V3_ISO",
+            "AVDD",
+            "DVDD",
+            "PVDD",
+            "VDDA",
+        ))
         or _POWER_VOLT_RE.match(u)
     )
+
+
+def _infer_layers_from_stackup(stackup: str | None) -> int | None:
+    s = str(stackup or "").strip().upper()
+    if not s:
+        return None
+    m_jlc = re.search(r"JLC(\d{2})\d{3}", s)
+    if m_jlc:
+        val = int(m_jlc.group(1))
+        if val in {2, 4, 6, 8, 10, 12}:
+            return val
+    m_l = re.search(r"(?:^|[-_])(\d{1,2})L(?:[-_]|$)", s)
+    if m_l:
+        val = int(m_l.group(1))
+        if val in {2, 4, 6, 8, 10, 12}:
+            return val
+    return None
+
+
+def _default_stackup_for_layers(layers: int) -> str:
+    if layers >= 8:
+        return "JLC08161H-3313"
+    if layers >= 6:
+        return "JLC06161H-3313"
+    if layers <= 2:
+        return "JLC-2L-1.6MM"
+    return "JLC04161H-7628"
+
+
+def _resolve_board_layers_and_stackup(spec: dict[str, Any]) -> tuple[int, str]:
+    """Resolve `(layers, stackup)` accepting BOTH nested `board.layers`/`board.stackup` AND top-level `pcb_layers`/`stackup`."""
+    board_cfg = spec.get("board") if isinstance(spec.get("board"), dict) else {}
+    raw_stackup = board_cfg.get("stackup") or spec.get("stackup")
+    raw_layers = board_cfg.get("layers")
+    if raw_layers is None:
+        raw_layers = spec.get("pcb_layers")
+    if raw_layers is None:
+        raw_layers = spec.get("layers")
+    layers: int | None = None
+    if raw_layers is not None:
+        try:
+            layers = int(raw_layers)
+        except (TypeError, ValueError):
+            layers = None
+    if layers is None:
+        layers = _infer_layers_from_stackup(raw_stackup)
+    if layers is None or layers < 2:
+        layers = 4
+    stackup = str(raw_stackup).strip() if raw_stackup else _default_stackup_for_layers(layers)
+    return layers, stackup
+
+
+def _extract_declared_net_names(raw: Any) -> set[str]:
+    out: set[str] = set()
+    if raw is None:
+        return out
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            out.add(s)
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and k.strip() and k.lower() not in {"p", "n", "pos", "neg", "plus", "minus", "name", "net", "width", "width_mil", "impedance", "target_ohm"}:
+                out.add(k.strip())
+            if isinstance(v, (str, list, tuple, dict)):
+                if isinstance(k, str) and k.lower() in {"p", "n", "pos", "neg", "plus", "minus", "name", "net", "nets", "pair", "members"}:
+                    out.update(_extract_declared_net_names(v))
+                elif isinstance(v, (list, tuple, dict)):
+                    out.update(_extract_declared_net_names(v))
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            out.update(_extract_declared_net_names(item))
+    return out
+
+
+def _collect_preserved_intra_block_nets(
+    spec: dict[str, Any],
+    wires: list[dict[str, Any]],
+    flags: list[dict[str, Any]],
+    ports: list[dict[str, Any]],
+) -> dict[int, set[str]]:
+    """Collect intra-block named nets per sheet that must emit native `ATTR key="NET"` instead of collapsing to `$...`."""
+    declared_explicit: set[str] = set()
+    containers = [
+        spec,
+        spec.get("board") if isinstance(spec.get("board"), dict) else {},
+        spec.get("routing") if isinstance(spec.get("routing"), dict) else {},
+        spec.get("constraints") if isinstance(spec.get("constraints"), dict) else {},
+    ]
+    for box in containers:
+        for key in ("power_nets", "diff_pairs", "rf_nets", "custom_widths", "preserved_nets"):
+            if key in box:
+                declared_explicit.update(_extract_declared_net_names(box.get(key)))
+    declared_upper = {n.upper() for n in declared_explicit if n}
+
+    flagged_or_ported: set[tuple[int, str]] = set()
+    for term in [*flags, *ports]:
+        t_net = str(term.get("net") or "").strip()
+        if t_net:
+            flagged_or_ported.add((int(term.get("sheet", 1)), t_net))
+
+    labeled_by_sheet: dict[int, set[str]] = {}
+    for w in wires:
+        s_no = int(w.get("sheet", 1))
+        net = str(w.get("net") or "").strip()
+        if not net or net.upper() == "NC" or net.startswith(("_", "$")):
+            continue
+        if (s_no, net) in flagged_or_ported:
+            continue
+        if net in declared_explicit or net.upper() in declared_upper or _EXPLICIT_POWER_OR_BUS_NET_RE.search(net):
+            labeled_by_sheet.setdefault(s_no, set()).add(net)
+    return labeled_by_sheet
 
 
 def _is_gnd_down_net(net: str) -> bool:
@@ -154,6 +295,325 @@ def _two_pin_passive_footprint(fp_hint: str, p1: str, p2: str, ref_prefix: str) 
     if "RES-TH" in h or "MOV" in h:
         return {"name": "FP_MOV_TH", "designator": ref_prefix, "pads": [[p1_n, -147.6, 0, 70, 70, 39.4], [p2_n, 147.6, 0, 70, 70, 39.4]], "outline": [-210, -85, 210, 85]}
     return {"name": f"FP_{ref_prefix}_2P", "designator": ref_prefix, "pads": [[p1_n, -32.0, 0, 34, 40], [p2_n, 32.0, 0, 34, 40]], "outline": [-65, -35, 65, 35]}
+
+
+def _get_syslib_geo_cache_path(syslib_cache_path: Path | None = None) -> Path:
+    if syslib_cache_path is not None:
+        return syslib_cache_path.resolve()
+    return Path(tempfile.gettempdir()) / "agent-eda-syslib-geo-cache-v1.json"
+
+
+def _extract_syslib_record_meta(raw_row: dict[str, Any]) -> dict[str, str]:
+    """Extract catalog parity fields (`manufacturer`, `description`, `supplierFootprint`, `libraryUuid`, `footprintName`) from a `SYS_LIB` row."""
+    other = raw_row.get("otherProperty") if isinstance(raw_row.get("otherProperty"), dict) else {}
+    out: dict[str, str] = {}
+    pairs = (
+        ("manufacturer", raw_row.get("manufacturer") or other.get("Manufacturer")),
+        ("description", raw_row.get("description") or other.get("Description")),
+        ("supplierFootprint", raw_row.get("supplierFootprint") or other.get("Supplier Footprint")),
+        ("footprintName", raw_row.get("footprintName") or (raw_row.get("footprint") or {}).get("name") if isinstance(raw_row.get("footprint"), dict) else raw_row.get("footprintName")),
+        ("libraryUuid", raw_row.get("libraryUuid")),
+        ("deviceUuid", raw_row.get("uuid") or raw_row.get("deviceUuid")),
+        ("deviceSource", raw_row.get("source")),
+    )
+    for k, v in pairs:
+        s = str(v or "").strip()
+        if s:
+            out[k] = s
+    return out
+
+
+def _lookup_syslib_geo_cache_row(
+    identifier: str,
+    *,
+    syslib_cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    ident_up = (identifier or "").strip().upper()
+    if not ident_up:
+        return None
+    p = _get_syslib_geo_cache_path(syslib_cache_path)
+    if not p.is_file():
+        return None
+    try:
+        cache = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cache, dict):
+        return None
+
+    best: dict[str, Any] | None = None
+    best_score = -1
+    for ck, row in cache.items():
+        if not isinstance(row, dict) or row.get("error"):
+            continue
+        sym = row.get("symbol") or {}
+        if not isinstance(sym, dict) or not (sym.get("pins") or []):
+            continue
+        sup = str(row.get("supplierId") or row.get("lcsc") or "").strip().upper()
+        name = str(row.get("name") or row.get("manufacturerPart") or "").strip().upper()
+        key_lcsc = ""
+        key_name = ""
+        if isinstance(ck, str) and ck.startswith("["):
+            try:
+                parsed_ck = json.loads(ck)
+                if isinstance(parsed_ck, list) and len(parsed_ck) >= 2:
+                    key_lcsc = str(parsed_ck[0] or "").strip().upper()
+                    key_name = str(parsed_ck[1] or "").strip().upper()
+            except json.JSONDecodeError:
+                pass
+        if ident_up not in {sup, name, key_lcsc, key_name}:
+            continue
+        has_pads = isinstance(row.get("footprint"), dict) and bool(row["footprint"].get("pads") or [])
+        pin_cnt = len(sym.get("pins") or [])
+        score = (1000 if has_pads else 0) + (50 if sup == ident_up else 0) + min(pin_cnt, 500)
+        if score > best_score:
+            best_score = score
+            best = row
+    return best
+
+
+def _find_pinout_with_syslib_fallback(
+    identifier: str,
+    *,
+    hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Unified lookup across verified catalog, `hydrated_pinouts.json`, and `agent-eda-syslib-geo-cache-v1.json`."""
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    hit = find_verified_device_pinout(ident, include_hydrated=True, cache_path=hydrated_cache_path)
+    geo_row = _lookup_syslib_geo_cache_row(ident, syslib_cache_path=syslib_cache_path)
+    if hit is not None:
+        if geo_row is not None:
+            merged = dict(hit)
+            extra = _extract_syslib_record_meta(geo_row)
+            for k, v in extra.items():
+                if not merged.get(k) or (k == "footprintName" and merged.get(k) == "SMD"):
+                    merged[k] = v
+            return merged
+        return hit
+    if geo_row is None:
+        return None
+    converted = convert_resolved_syslib_to_verified_device(geo_row)
+    if converted is None:
+        return None
+    extra = _extract_syslib_record_meta(geo_row)
+    for k, v in extra.items():
+        if not converted.get(k) or (k == "footprintName" and converted.get(k) == "SMD"):
+            converted[k] = v
+    return converted
+
+
+def _align_live_split_syslib_devices(
+    board_dir: Path,
+    live_split_meta: dict[str, dict[str, Any]],
+) -> int:
+    """Align Wave-2 `liveSplitFromSysLib` DEVICE/FOOTPRINT META and SCH_PAGE ATTR rows with native `SYS_LIB`.
+
+    Eliminates EasyEDA Pro `ATTRMATCHCODE` warnings by restoring verbatim catalog `Manufacturer`,
+    `Description`, `Supplier Footprint`, and `FOOTPRINT META title`, setting `Name="={Manufacturer Part}"`,
+    and stripping conflicting component-level `ATTR` overrides (`Value`, `Add into BOM`, `Convert to PCB`).
+    """
+    if not live_split_meta:
+        return 0
+    drop_comp_attrs = {"Value", "Add into BOM", "Convert to PCB"}
+    target_files = [
+        f for f in sorted(board_dir.rglob("*"))
+        if f.is_file() and f.suffix.lower() in {".epru", ".esch2", ".epcb2"}
+    ]
+    # Pass 1: discover component IDs, DEVICE UUIDs, and FOOTPRINT UUIDs for live-split refs
+    dev_to_meta: dict[str, dict[str, Any]] = {}
+    fp_to_meta: dict[str, dict[str, Any]] = {}
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        comp_ref: dict[str, str] = {}
+        comp_dev: dict[str, str] = {}
+        comp_fp: dict[str, str] = {}
+        cur_doc = ""
+        cur_uuid = ""
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                continue
+            if cur_doc == "SCH_PAGE":
+                rt = h.get("type")
+                if rt == "COMPONENT" and h.get("id"):
+                    if b.get("deviceUuid"):
+                        comp_dev[str(h["id"])] = str(b["deviceUuid"])
+                    if b.get("footprintUuid"):
+                        comp_fp[str(h["id"])] = str(b["footprintUuid"])
+                elif rt == "ATTR" and b.get("parentId"):
+                    pid = str(b["parentId"])
+                    key = str(b.get("key") or "")
+                    val = str(b.get("value") or "").strip()
+                    if key == "Designator" and val:
+                        base_ref = val.split(".", 1)[0]
+                        if base_ref in live_split_meta:
+                            comp_ref[pid] = base_ref
+                    elif key == "Device" and val:
+                        comp_dev[pid] = val
+                    elif key == "Footprint" and val:
+                        comp_fp[pid] = val
+            elif cur_doc == "DEVICE" and h.get("type") == "META" and cur_uuid in dev_to_meta:
+                fp_u = str((b.get("attributes") or {}).get("Footprint") or "").strip()
+                if fp_u:
+                    fp_to_meta[fp_u] = dev_to_meta[cur_uuid]
+        for pid, base_ref in comp_ref.items():
+            meta = live_split_meta[base_ref]
+            if pid in comp_dev:
+                dev_to_meta[comp_dev[pid]] = meta
+            if pid in comp_fp:
+                fp_to_meta[comp_fp[pid]] = meta
+
+    # Collect any footprint UUIDs linked from matched DEVICE META docs across all files
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        cur_doc = ""
+        cur_uuid = ""
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                continue
+            if cur_doc == "DEVICE" and h.get("type") == "META" and cur_uuid in dev_to_meta:
+                fp_u = str((b.get("attributes") or {}).get("Footprint") or "").strip()
+                if fp_u:
+                    fp_to_meta[fp_u] = dev_to_meta[cur_uuid]
+
+    # Pass 2: rewrite FOOTPRINT META title, DEVICE META attributes, and drop conflicting SCH_PAGE ATTR rows
+    updated_records = 0
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        split_comp_ids: set[str] = set()
+        cur_doc = ""
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                continue
+            if cur_doc == "SCH_PAGE" and h.get("type") == "ATTR" and b.get("key") == "Designator" and b.get("parentId"):
+                val = str(b.get("value") or "").strip()
+                if val.split(".", 1)[0] in live_split_meta:
+                    split_comp_ids.add(str(b["parentId"]))
+
+        out_lines: list[str] = []
+        cur_doc = ""
+        cur_uuid = ""
+        dirty = False
+        for ln in lines:
+            if "||" not in ln:
+                out_lines.append(ln)
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                out_lines.append(ln)
+                continue
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                out_lines.append(ln)
+                continue
+            if cur_doc == "FOOTPRINT" and h.get("type") == "META" and cur_uuid in fp_to_meta:
+                fp_title = str(fp_to_meta[cur_uuid].get("footprintName") or "").strip()
+                if fp_title and b.get("title") != fp_title:
+                    b["title"] = fp_title
+                    hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                    bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                    out_lines.append(f"{hs_c}||{bs_c}|")
+                    dirty = True
+                    updated_records += 1
+                    continue
+            if cur_doc == "DEVICE" and h.get("type") == "META" and cur_uuid in dev_to_meta:
+                meta = dev_to_meta[cur_uuid]
+                dev_src = str(meta.get("deviceSource") or "").strip()
+                if not dev_src and meta.get("deviceUuid") and meta.get("libraryUuid"):
+                    dev_src = f"{meta['deviceUuid']}|{meta['libraryUuid']}"
+                if dev_src:
+                    b["source"] = dev_src
+                attrs = dict(b.get("attributes") or {})
+                des_pref = str(meta.get("designator") or "U").rstrip("?").strip() or "U"
+                attrs["Designator"] = f"{des_pref}?"
+                if meta.get("mpn"):
+                    attrs["Name"] = "={Manufacturer Part}"
+                    attrs["Manufacturer Part"] = str(meta["mpn"])
+                if meta.get("manufacturer"):
+                    attrs["Manufacturer"] = str(meta["manufacturer"])
+                if meta.get("lcsc"):
+                    attrs["Supplier"] = str(meta.get("supplier") or "LCSC")
+                    attrs["Supplier Part"] = str(meta["lcsc"])
+                if meta.get("supplierFootprint"):
+                    attrs["Supplier Footprint"] = str(meta["supplierFootprint"])
+                if meta.get("description"):
+                    attrs["Description"] = str(meta["description"])
+                attrs.pop("Value", None)
+                fp_uuid = str(attrs.get("Footprint") or "").strip()
+                fp_title = str(meta.get("footprintName") or "").strip()
+                if fp_uuid and fp_title:
+                    attrs["FootprintName"] = json.dumps(
+                        {"name": fp_title, "uuid": fp_uuid, "source": ""},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                if meta.get("dnp"):
+                    attrs["Add into BOM"] = "no"
+                b["attributes"] = attrs
+                hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                out_lines.append(f"{hs_c}||{bs_c}|")
+                dirty = True
+                updated_records += 1
+                continue
+            if cur_doc == "SCH_PAGE" and h.get("type") == "ATTR" and str(b.get("parentId")) in split_comp_ids:
+                ak = str(b.get("key") or "")
+                if ak in drop_comp_attrs:
+                    dirty = True
+                    updated_records += 1
+                    continue
+                if ak == "Footprint" and b.get("value") is not None:
+                    b["value"] = None
+                    hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                    bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                    out_lines.append(f"{hs_c}||{bs_c}|")
+                    dirty = True
+                    updated_records += 1
+                    continue
+            out_lines.append(ln)
+        if dirty:
+            with fpath.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(out_lines) + "\n")
+    return updated_records
 
 
 def _stamp_bom_metadata_into_eprj3(
@@ -452,22 +912,24 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         sheet_no = int(ep.get("sheet", 1))
         blk_title = str(ep.get("block") or f"Sheet{sheet_no}_Module")
         mpn = str(ep.get("mpn") or ep.get("value") or rid)
-        norm_parts.append(
-            {
-                "id": rid,
-                "ref_prefix": pref,
-                "mpn": mpn,
-                "lcsc": str(ep.get("lcsc") or ""),
-                "value": str(ep.get("value") or mpn),
-                "footprint": ep.get("footprint") or "",
-                "dnp": bool(ep.get("dnp", False)),
-                "role": str(ep.get("role") or ""),
-                "sheet": sheet_no,
-                "pins": {str(k): _sanitize_user_net_name(v) for k, v in (ep.get("pins") or {}).items()},
-                "pin_defs": ep.get("pin_defs"),
-                "pinout_source": ep.get("pinout_source"),
-            }
-        )
+        part_norm: dict[str, Any] = {
+            "id": rid,
+            "ref_prefix": pref,
+            "mpn": mpn,
+            "lcsc": str(ep.get("lcsc") or ""),
+            "value": str(ep.get("value") or mpn),
+            "footprint": ep.get("footprint") or "",
+            "dnp": bool(ep.get("dnp", False)),
+            "role": str(ep.get("role") or ""),
+            "sheet": sheet_no,
+            "pins": {str(k): _sanitize_user_net_name(v) for k, v in (ep.get("pins") or {}).items()},
+            "pin_defs": ep.get("pin_defs"),
+            "pinout_source": ep.get("pinout_source"),
+        }
+        for opt_pk in ("sub_parts", "native_sub_parts", "deviceUuid", "supplier", "preserve_pin_order"):
+            if ep.get(opt_pk) is not None:
+                part_norm[opt_pk] = ep[opt_pk]
+        norm_parts.append(part_norm)
         explicit_block_map.setdefault((sheet_no, blk_title), []).append(rid)
 
     # Merge explicit blocks defined in `spec["blocks"]` or synthesized from `(sheet, block)` tags
@@ -555,6 +1017,321 @@ CLIENT_LIB_MULTIPARTS: dict[str, list[tuple[str, tuple[str, ...], bool]]] = {
         ), True),
     ],
 }
+
+
+def resolve_multi_unit_splits(
+    design_parts: list[dict[str, Any]],
+    working_blocks: list[dict[str, Any]],
+    *,
+    use_client_lib: bool,
+    auto_multi_unit: bool = True,
+    unit_groups: dict[str, list[dict[str, Any]]] | None = None,
+    carbon_mode: bool = False,
+    schematic_only: bool = False,
+    auto_hydrate: bool = True,
+    hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
+    raw_parts_by_id: dict[str, dict[str, Any]] | None = None,
+    preserve_pin_order: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
+    """Unified Live + Offline multi-unit splitter for large ICs/BGAs (`>=48` offline, `>=64` live).
+
+    Priority in Live (`use_client_lib=True`) mode:
+      1. Native `SYS_LIB` `subPartName` definitions (from `CLIENT_LIB_MULTIPARTS`, `raw_parts_by_id[*].sub_parts`,
+         or `schematic_units[*][*].subPartName`).
+      2. Explicit `schematic_units` domain splits (e.g., `.DDR` / `.PWR` / `.MIPI` / `.IO`) or automatic
+         splits for single-unit `>= 64`-pin BGA/SoC symbols, keeping base designator, `lcsc`/`mpn`/`deviceUuid`,
+         and 100% pin mapping conservation (never silently dropping pins).
+    """
+    unit_groups = dict(unit_groups or {})
+    raw_meta_map = raw_parts_by_id or {}
+    part_ids_set = {str(dp["id"]) for dp in design_parts}
+    missing = unit_groups.keys() - part_ids_set
+    if missing:
+        raise ValueError(f"schematic_units targets unknown parts: {sorted(missing)}")
+
+    if not use_client_lib:
+        if auto_multi_unit or unit_groups:
+            return auto_split_multi_unit_parts(
+                design_parts,
+                working_blocks,
+                min_pins_to_split=48,
+                unit_groups=unit_groups or None,
+                split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
+                preserve_pin_order=preserve_pin_order,
+            )
+        return design_parts, copy.deepcopy(working_blocks), {}
+
+    # --- Live (`use_client_lib=True`) Dual-Track Multi-Unit Splitting ---
+    working_parts: list[dict[str, Any]] = []
+    cur_blocks = copy.deepcopy(working_blocks)
+    multi_unit_map: dict[str, list[str]] = {}
+    unit_destinations: dict[str, tuple[int, str]] = {}
+    power_unit_splits: dict[str, tuple[str, str]] = {}
+    remaining_unit_groups: dict[str, list[dict[str, Any]]] = {}
+
+    def _apply_native_subparts(
+        dp_in: dict[str, Any],
+        native_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        base_id = str(dp_in["id"])
+        raw_pins = {str(k): str(v) for k, v in (dp_in.get("pins") or {}).items()}
+        seen_p: set[str] = set()
+        seen_ids: set[str] = set()
+        units_list: list[dict[str, Any]] = []
+        unit_ids: list[str] = []
+        for idx, row in enumerate(native_rows, 1):
+            sp_name = str(row.get("subPartName") or "").strip()
+            if not sp_name:
+                raise ValueError(f"{base_id}: native subPart entry {idx} missing subPartName")
+            pins = [str(p) for p in (row.get("pins") or ())]
+            if not pins or len(pins) != len(set(pins)) or (set(pins) & seen_p):
+                raise ValueError(f"{base_id}: invalid or duplicate pin(s) in native subPart '{sp_name}'")
+            seen_p.update(pins)
+            raw_uid = str(row.get("id") or "").strip()
+            suffix = f".{raw_uid.lstrip('.')}" if raw_uid else f".{idx}"
+            if suffix in seen_ids:
+                raise ValueError(f"{base_id}: duplicate schematic unit id '{suffix}'")
+            seen_ids.add(suffix)
+            uid = f"{base_id}{suffix}"
+            unit_ids.append(uid)
+            units_list.append(
+                {
+                    "id": suffix,
+                    "subPartName": sp_name,
+                    "pins": {p: raw_pins.get(p, "NC") for p in pins},
+                }
+            )
+            if row.get("sheet") is not None and row.get("block"):
+                dest_sheet = int(row["sheet"])
+                dest_block = str(row["block"]).strip()
+                if dest_sheet < 1 or not dest_block:
+                    raise ValueError(f"{base_id}: invalid sheet/block in native subPart '{sp_name}'")
+                unit_destinations[uid] = (dest_sheet, dest_block)
+            elif row.get("power") and carbon_mode:
+                power_unit_splits[base_id] = (uid, f"{dp_in.get('ic') or base_id}供电与退耦")
+        # Guard against silently dropping any non-NC mapped pin on the device
+        missing_mapped = sorted(p for p, net in raw_pins.items() if net and str(net).upper() != "NC" and p not in seen_p)
+        if missing_mapped:
+            raise ValueError(f"{base_id}: native subParts omit mapped physical pin(s): {missing_mapped}")
+        new_dp = dict(dp_in)
+        new_dp["units"] = units_list
+        new_dp.pop("pins", None)
+        multi_unit_map[base_id] = unit_ids
+        return new_dp
+
+    def _prepare_inline_live_part(dp_in: dict[str, Any], *, require_split: bool) -> dict[str, Any] | None:
+        base_id = str(dp_in["id"])
+        raw_pt = raw_meta_map.get(base_id) or {}
+        raw_pins = {str(k): str(v) for k, v in (dp_in.get("pins") or {}).items()}
+        lcsc = str(dp_in.get("lcsc") or raw_pt.get("lcsc") or "").strip().upper()
+        mpn = str(dp_in.get("mpn") or raw_pt.get("mpn") or dp_in.get("ic") or base_id)
+        pref_m = re.match(r"^([A-Za-z]+)", base_id)
+        pref = str(raw_pt.get("ref_prefix") or (pref_m.group(1).upper() if pref_m else "U"))
+        verified = _find_pinout_with_syslib_fallback(
+            lcsc or mpn,
+            hydrated_cache_path=hydrated_cache_path,
+            syslib_cache_path=syslib_cache_path,
+        )
+        if (
+            verified is None
+            and auto_hydrate
+            and not isinstance(raw_pt.get("pin_defs"), dict)
+            and lcsc
+            and re.fullmatch(r"C\d{4,}", lcsc, re.IGNORECASE)
+        ):
+            hydrated = hydrate_device_pinout_live(lcsc, cache_path=hydrated_cache_path)
+            if hydrated is not None:
+                verified = _find_pinout_with_syslib_fallback(
+                    lcsc or mpn,
+                    hydrated_cache_path=hydrated_cache_path,
+                    syslib_cache_path=syslib_cache_path,
+                ) or hydrated
+
+        pin_defs_map: dict[str, str] = {}
+        if isinstance(raw_pt.get("pin_defs"), dict) and raw_pt["pin_defs"]:
+            pin_defs_map = {str(k): str(v or k) for k, v in raw_pt["pin_defs"].items()}
+        elif verified and verified.get("pins"):
+            pin_defs_map = {str(p["num"]): str(p.get("name") or p["num"]) for p in verified["pins"]}
+        elif raw_pins:
+            pin_defs_map = {pnum: pnum for pnum in raw_pins}
+
+        # Include any declared unit pin names as labels when pin_defs wasn't supplied
+        if base_id in unit_groups:
+            for row in unit_groups[base_id]:
+                r_pnames = row.get("pin_names") or {}
+                if isinstance(r_pnames, dict):
+                    for pk, pv in r_pnames.items():
+                        if str(pk) in pin_defs_map and pv:
+                            pin_defs_map[str(pk)] = str(pv)
+
+        pin_count = len(pin_defs_map)
+        if not require_split and pin_count < 64:
+            return None
+
+        fp_override = raw_pt.get("footprint") if isinstance(raw_pt.get("footprint"), dict) else None
+        if fp_override is not None:
+            fp_obj = copy.deepcopy(fp_override)
+        elif verified and verified.get("pads"):
+            pads_clean = [[int(pad[0]) if str(pad[0]).isdigit() else str(pad[0]), *pad[1:]] for pad in verified["pads"]]
+            verbatim_fp_name = str(verified.get("footprintName") or "").strip()
+            fp_name = (
+                verbatim_fp_name
+                if verbatim_fp_name and verbatim_fp_name.upper() != "SMD"
+                else f"FP_{base_id}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:18]}"
+            )
+            fp_obj = {
+                "name": fp_name,
+                "designator": pref,
+                "pads": pads_clean,
+                "outline": verified.get("outline") or [-120, -120, 120, 120],
+                "silks": verified.get("silks") or [],
+            }
+        elif schematic_only:
+            fp_obj = {"name": f"FP_SCHONLY_{base_id}", "designator": pref, "pads": []}
+        else:
+            raise ValueError(
+                f"{base_id} ({mpn} / {lcsc or 'no-LCSC'}): live single-unit multi-unit split requires "
+                "native SYS_LIB subPartName definitions, a hydrated footprint via eda_lcsc_pins, "
+                "an explicit footprint dict, or schematic_only=True."
+            )
+
+        keep_caller_order = bool(
+            preserve_pin_order
+            or raw_pt.get("preserve_pin_order")
+            or any(isinstance(r, dict) and r.get("preserve_pin_order") for r in (unit_groups.get(base_id) or []))
+        )
+        pin_items_iter = (
+            list(pin_defs_map.items())
+            if keep_caller_order
+            else sorted(
+                pin_defs_map.items(),
+                key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 99999, kv[0]),
+            )
+        )
+        pin_specs = []
+        for pnum, pname in pin_items_iter:
+            short_pn = truncate_mux_pin_name(str(pname or pnum))
+            clean_pn = re.sub(r"[:;\s]+", "_", short_pn).strip("_") or pnum
+            pin_specs.append(f"{pnum}:{clean_pn}")
+        full_pins = {pnum: raw_pins.get(pnum, "NC") for pnum in pin_defs_map}
+        out_entry: dict[str, Any] = {
+            "id": base_id,
+            "name": mpn,
+            "value": str(dp_in.get("value") or mpn),
+            "symbol": {
+                "name": f"SYM_{base_id}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:18]}",
+                "designator": pref,
+                "pitch": 100,
+                "pins": pin_specs,
+            },
+            "footprint": fp_obj,
+            "pins": full_pins,
+            "pinoutSource": str(raw_pt.get("pinout_source") or f"Live SYS_LIB multi-unit split ({lcsc or mpn})"),
+            "liveSplitFromSysLib": True,
+        }
+        if lcsc:
+            out_entry["lcsc"] = lcsc
+            out_entry["supplier"] = str(dp_in.get("supplier") or raw_pt.get("supplier") or "LCSC")
+        if mpn:
+            out_entry["mpn"] = mpn
+        dev_uuid = dp_in.get("deviceUuid") or raw_pt.get("deviceUuid") or (verified.get("uuid") if verified else None)
+        if dev_uuid:
+            out_entry["deviceUuid"] = str(dev_uuid)
+        for meta_k in ("manufacturer", "description", "supplierFootprint", "footprintName", "libraryUuid", "deviceSource"):
+            meta_v = raw_pt.get(meta_k) or (verified.get(meta_k) if verified else None)
+            if meta_v and (meta_k != "footprintName" or str(meta_v).strip().upper() != "SMD"):
+                out_entry[meta_k] = str(meta_v).strip()
+        return out_entry
+
+    for dp in design_parts:
+        base_id = str(dp["id"])
+        if dp.get("units") or not dp.get("ic"):
+            working_parts.append(dp)
+            continue
+        lcsc = str(dp.get("lcsc") or "").strip().upper()
+        raw_pt = raw_meta_map.get(base_id) or {}
+        declared = unit_groups.get(base_id)
+        native_rows_raw = raw_pt.get("sub_parts") or raw_pt.get("native_sub_parts")
+
+        # Priority 1a: Explicit schematic_units carrying native SYS_LIB subPartName
+        if declared is not None and declared and all(str(r.get("subPartName") or "").strip() for r in declared):
+            working_parts.append(_apply_native_subparts(dp, declared))
+            continue
+
+        # Priority 1b: No custom schematic_units override -> built-in / live-provided native subParts
+        if declared is None and lcsc in CLIENT_LIB_MULTIPARTS:
+            sub_specs = [
+                {"subPartName": sp_name, "pins": list(pin_nums), "power": bool(is_pwr)}
+                for sp_name, pin_nums, is_pwr in CLIENT_LIB_MULTIPARTS[lcsc]
+            ]
+            working_parts.append(_apply_native_subparts(dp, sub_specs))
+            continue
+        if declared is None and isinstance(native_rows_raw, list) and native_rows_raw and all(
+            isinstance(r, dict) and str(r.get("subPartName") or "").strip() for r in native_rows_raw
+        ):
+            working_parts.append(_apply_native_subparts(dp, native_rows_raw))
+            continue
+
+        # Priority 2: Single-unit oversized BGA/SoC (`>=64` pins) or explicit domain `schematic_units`
+        if declared is not None or auto_multi_unit:
+            converted = _prepare_inline_live_part(dp, require_split=(declared is not None))
+            if converted is not None:
+                working_parts.append(converted)
+                if declared is not None:
+                    remaining_unit_groups[base_id] = declared
+                continue
+
+        working_parts.append(dp)
+
+    # Apply native subPart block routing first
+    if multi_unit_map:
+        updated_blocks: list[dict[str, Any]] = []
+        for blk in cur_blocks:
+            new_pids: list[str] = []
+            extra_blocks: list[dict[str, Any]] = []
+            for pid in blk.get("parts") or []:
+                if pid in multi_unit_map:
+                    uids = list(multi_unit_map[pid])
+                    if pid in power_unit_splits:
+                        pwr_uid, pwr_title = power_unit_splits[pid]
+                        new_pids.extend([u for u in uids if u != pwr_uid and u not in unit_destinations])
+                        extra_blocks.append({
+                            "title": pwr_title,
+                            "desc": "",
+                            "sheet": blk.get("sheet", 1),
+                            "parts": [pwr_uid],
+                        })
+                    else:
+                        new_pids.extend(u for u in uids if u not in unit_destinations)
+                else:
+                    new_pids.append(pid)
+            updated_blocks.append({**blk, "parts": new_pids})
+            updated_blocks.extend(extra_blocks)
+        by_title = {(int(b["sheet"]), str(b["title"])): b for b in updated_blocks}
+        for uid, (sh, title) in unit_destinations.items():
+            target_b = by_title.get((sh, title))
+            if target_b is None:
+                target_b = {"sheet": sh, "title": title, "desc": "", "parts": []}
+                by_title[(sh, title)] = target_b
+                updated_blocks.append(target_b)
+            target_b["parts"].insert(0, uid)
+        cur_blocks = [b for b in updated_blocks if b["parts"]]
+
+    # Now run the shared multi-unit domain splitter on any converted single-unit oversized parts
+    has_converted = any(p.get("liveSplitFromSysLib") for p in working_parts)
+    if has_converted or remaining_unit_groups:
+        working_parts, cur_blocks, extra_map = auto_split_multi_unit_parts(
+            working_parts,
+            cur_blocks,
+            min_pins_to_split=64,
+            unit_groups=remaining_unit_groups or None,
+            split_extra_units_to_blocks=bool(carbon_mode and not remaining_unit_groups),
+            preserve_pin_order=preserve_pin_order,
+        )
+        multi_unit_map.update(extra_map)
+
+    return working_parts, cur_blocks, multi_unit_map
 
 
 def _split_client_lib_multiparts(
@@ -681,6 +1458,7 @@ def _build_design_part_entry(
     powers_dict: dict[str, str],
     auto_hydrate: bool = True,
     hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
     hydrated_log: list[str] | None = None,
 ) -> dict[str, Any]:
     """Convert a normalized part into a `build.js` `design.json` entry with 100% REAL physical pin numbers."""
@@ -722,7 +1500,11 @@ def _build_design_part_entry(
         return entry_ic
 
     # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds)
-    verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
+    verified = _find_pinout_with_syslib_fallback(
+        lcsc or mpn,
+        hydrated_cache_path=hydrated_cache_path,
+        syslib_cache_path=syslib_cache_path,
+    )
     if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
         pkeys = sorted(raw_pins.keys(), key=lambda x: (int(x) if x.isdigit() else 999, x))
         fp_spec = (
@@ -786,7 +1568,8 @@ def _build_design_part_entry(
         pin_specs: list[str] = []
         for vp in v_pins_list:
             pnum = str(vp["num"])
-            pname = re.sub(r"[:;\s]+", "_", str(vp["name"] or pnum)).strip("_") or pnum
+            short_nm = truncate_mux_pin_name(str(vp["name"] or pnum))
+            pname = re.sub(r"[:;\s]+", "_", short_nm).strip("_") or pnum
             full_real_pins[pnum] = raw_pins.get(pnum, "NC")
             side_hint = "L" if str(vp.get("side") or "").lower().startswith("l") else ("R" if str(vp.get("side") or "").lower().startswith("r") else "")
             if side_hint:
@@ -845,9 +1628,15 @@ def _build_design_part_entry(
 
     full_custom_pins: dict[str, str] = {}
     custom_pin_specs: list[str] = []
-    for pnum_k, pname_v in sorted(pin_defs.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 9999, str(kv[0]))):
+    custom_items = (
+        list(pin_defs.items())
+        if pt.get("preserve_pin_order")
+        else sorted(pin_defs.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 9999, str(kv[0])))
+    )
+    for pnum_k, pname_v in custom_items:
         pnum_s = str(pnum_k)
-        clean_nm = re.sub(r"[:;\s]+", "_", str(pname_v or pnum_s)).strip("_") or pnum_s
+        short_nm = truncate_mux_pin_name(str(pname_v or pnum_s))
+        clean_nm = re.sub(r"[:;\s]+", "_", short_nm).strip("_") or pnum_s
         full_custom_pins[pnum_s] = raw_pins.get(pnum_s, "NC")
         custom_pin_specs.append(f"{pnum_s}:{clean_nm}")
 
@@ -898,6 +1687,7 @@ def build_schematic_from_spec(
     use_client_lib: bool | str = False,
     auto_hydrate: bool = True,
     hydrated_cache_path: Path | None = None,
+    syslib_cache_path: Path | None = None,
     preserve_pcb_placements: dict[str, list[float]] | None = None,
 ) -> dict[str, Any]:
     """Build a schema-valid multi-sheet `.eprj3` project from an Agent-authored structured circuit spec."""
@@ -1004,9 +1794,10 @@ def build_schematic_from_spec(
     hydrated_parts: list[str] = []
     auto_standardized_parts: list[str] = []
 
+    resolved_layers, resolved_stackup = _resolve_board_layers_and_stackup(spec)
     default_passive_pkg = str(
         spec.get("passive_package")
-        or ("0402" if int((spec.get("board") or {}).get("layers") or 4) >= 6 else "0603")
+        or ("0402" if resolved_layers >= 6 else "0603")
     ).strip().upper()
     for pt in norm_parts:
         if not pt.get("footprint") and pt.get("ref_prefix") in {"R", "C"} and len(pt.get("pins") or {}) == 2 and default_passive_pkg in {"0402", "0603", "0805"}:
@@ -1051,6 +1842,7 @@ def build_schematic_from_spec(
             powers_dict=powers_dict,
             auto_hydrate=auto_hydrate,
             hydrated_cache_path=hydrated_cache_path,
+            syslib_cache_path=syslib_cache_path,
             hydrated_log=hydrated_parts,
         )
         if pt.get("lcsc"):
@@ -1082,7 +1874,7 @@ def build_schematic_from_spec(
             symbol["pins"] = rows
         design_parts.append(d_entry)
         fp_title = pt["footprint"] if isinstance(pt["footprint"], str) and pt["footprint"] else (
-            (find_verified_device_pinout(pt["lcsc"] or pt["mpn"], include_hydrated=True, cache_path=hydrated_cache_path) or {}).get("footprintName") or "SMD"
+            (_find_pinout_with_syslib_fallback(pt["lcsc"] or pt["mpn"], hydrated_cache_path=hydrated_cache_path, syslib_cache_path=syslib_cache_path) or {}).get("footprintName") or "SMD"
         )
         meta_by_refdes[pt["id"]] = {
             "mpn": pt["mpn"],
@@ -1099,7 +1891,7 @@ def build_schematic_from_spec(
     default_h = max(1800, int(math.ceil(default_w * 0.70 / 100.0) * 100))
     board_w = int(board_cfg.get("width_mil") or default_w)
     board_h = int(board_cfg.get("height_mil") or default_h)
-    layers = int(board_cfg.get("layers") or 4)
+    layers = resolved_layers
 
     pcb_place: dict[str, list[float]] = {}
     kept_pcb_count = 0
@@ -1120,38 +1912,105 @@ def build_schematic_from_spec(
             new_idx += 1
 
     orig_norm_blocks = copy.deepcopy(norm_blocks)
-    # v2.0.0 Datasheet-Grade Schematic Engine:
-    #   1) Auto-split >=48-pin ICs into clean functional Multi-Units (.1 Core/IO, .2 Ext/Clk, .P Power/GND);
-    #   2) Rotate shunt/pull-up/divider passives vertically (power UP, GND DOWN) and arrange decoupling combs,
-    #      crystal sandwiches & left-to-right signal spines on landscape A3/A2/A1 Bento shelves;
-    #   3) Route collision-free orthogonal point-to-point intra-block wires + shared rail buses.
-    auto_split_enabled = bool(spec.get("auto_multi_unit", True)) and not use_client_lib
+    # v4.4 Unified Live + Offline Multi-Unit Schematic Engine:
+    #   1) Supports BOTH Offline (`>=48` pins) and Live `SYS_LIB` (`>=64` pins or explicit `schematic_units`);
+    #   2) Native `SYS_LIB` `subPartName` definitions take priority; single-unit oversized BGAs/SoCs split
+    #      cleanly into validated functional domains (`.DDR`/`.PWR`/`.MIPI`/`.IO`) with 100% pin conservation;
+    #   3) Routes collision-free orthogonal point-to-point intra-block wires + shared rail buses.
+    auto_split_enabled = bool(spec.get("auto_multi_unit", True))
     unit_groups = spec.get("schematic_units") or {}
-    if unit_groups and not auto_split_enabled:
-        raise ValueError("schematic_units requires offline multi-unit symbols")
     auto_decompose = bool(spec.get("auto_decompose", True))
-    working_blocks = (
-        decompose_carbon_subblocks(
-            design_parts,
-            norm_blocks,
-            required_direct_links=spec.get("schematic_direct_links") or [],
-        )
-        if (carbon_mode and auto_decompose and not spec.get("schematic_positions") and not unit_groups)
-        else norm_blocks
-    )
-    if auto_split_enabled:
-        design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(
-            design_parts, working_blocks, unit_groups=unit_groups,
-            split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
-        )
-    elif use_client_lib:
-        design_parts_sch, sch_blocks, multi_unit_map = _split_client_lib_multiparts(
-            design_parts,
-            copy.deepcopy(working_blocks),
-            split_power_unit_to_block=bool(carbon_mode),
-        )
+    raw_parts_by_id = {str(p["id"]): p for p in norm_parts}
+    if carbon_mode and auto_decompose and not spec.get("schematic_positions"):
+        if not unit_groups:
+            working_blocks = decompose_carbon_subblocks(
+                design_parts,
+                norm_blocks,
+                required_direct_links=spec.get("schematic_direct_links") or [],
+            )
+        else:
+            # Scope the schematic_units bypass strictly to blocks carrying split multi-unit IC
+            # references (or explicit unit destinations), keeping peripheral/power sheets eligible.
+            split_refs = {str(k) for k in unit_groups}
+            split_dest_keys = {
+                (int(row["sheet"]), str(row["block"]).strip())
+                for rows in unit_groups.values()
+                if isinstance(rows, list)
+                for row in rows
+                if isinstance(row, dict) and row.get("sheet") is not None and row.get("block")
+            }
+            protected_idxs: set[int] = set()
+            for idx_b, blk in enumerate(norm_blocks):
+                blk_key = (int(blk.get("sheet", 1)), str(blk.get("title") or "").strip())
+                blk_parts = {str(p) for p in (blk.get("parts") or [])}
+                if (blk_parts & split_refs) or (blk_key in split_dest_keys):
+                    protected_idxs.add(idx_b)
+            eligible_blocks = [b for i, b in enumerate(norm_blocks) if i not in protected_idxs]
+            if eligible_blocks:
+                decomposed_eligible = decompose_carbon_subblocks(
+                    design_parts,
+                    eligible_blocks,
+                    required_direct_links=spec.get("schematic_direct_links") or [],
+                )
+                # Preserve original sheet order so protected multi-unit sheets never jump ahead of Sheet 1
+                merged_by_sheet: dict[int, list[dict[str, Any]]] = {}
+                for blk in norm_blocks:
+                    s_no_b = int(blk.get("sheet", 1))
+                    merged_by_sheet.setdefault(s_no_b, [])
+                for idx_b, blk in enumerate(norm_blocks):
+                    if idx_b in protected_idxs:
+                        merged_by_sheet[int(blk.get("sheet", 1))].append(blk)
+                for blk in decomposed_eligible:
+                    merged_by_sheet.setdefault(int(blk.get("sheet", 1)), []).append(blk)
+                working_blocks = [
+                    blk
+                    for s_no_b in sorted(merged_by_sheet)
+                    for blk in merged_by_sheet[s_no_b]
+                ]
+            else:
+                working_blocks = norm_blocks
     else:
-        design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(working_blocks), {}
+        working_blocks = norm_blocks
+
+    # Ensure live pinout hydration runs BEFORE resolve_multi_unit_splits() even when
+    # use_client_lib=True (Case B), whenever pinout data is missing from both caches.
+    if use_client_lib and auto_hydrate:
+        for dp in design_parts:
+            if dp.get("units") or not dp.get("ic"):
+                continue
+            ref_id = str(dp["id"])
+            lcsc_id = str(dp.get("lcsc") or "").strip().upper()
+            raw_pt = raw_parts_by_id.get(ref_id) or {}
+            pref_id = str(raw_pt.get("ref_prefix") or (re.match(r"^([A-Za-z]+)", ref_id).group(1).upper() if re.match(r"^([A-Za-z]+)", ref_id) else "U"))
+            if not lcsc_id or not re.fullmatch(r"C\d{4,}", lcsc_id):
+                continue
+            if lcsc_id in CLIENT_LIB_MULTIPARTS or raw_pt.get("sub_parts") or raw_pt.get("native_sub_parts") or isinstance(raw_pt.get("pin_defs"), dict):
+                continue
+            if ref_id not in unit_groups and pref_id not in {"U", "IC"}:
+                continue
+            if _find_pinout_with_syslib_fallback(
+                lcsc_id or str(dp.get("mpn") or ""),
+                hydrated_cache_path=hydrated_cache_path,
+                syslib_cache_path=syslib_cache_path,
+            ) is None:
+                hyd_res = hydrate_device_pinout_live(lcsc_id, cache_path=hydrated_cache_path)
+                if hyd_res is not None:
+                    hydrated_parts.append(f"{ref_id}:{lcsc_id}({hyd_res.get('mpn')})")
+
+    design_parts_sch, sch_blocks, multi_unit_map = resolve_multi_unit_splits(
+        design_parts,
+        working_blocks,
+        use_client_lib=use_client_lib,
+        auto_multi_unit=auto_split_enabled,
+        unit_groups=unit_groups or None,
+        carbon_mode=carbon_mode,
+        schematic_only=schematic_only,
+        auto_hydrate=auto_hydrate,
+        hydrated_cache_path=hydrated_cache_path,
+        syslib_cache_path=syslib_cache_path,
+        raw_parts_by_id=raw_parts_by_id,
+        preserve_pin_order=bool(spec.get("preserve_pin_order", False)),
+    )
 
     unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
     block_placements = spec.get("schematic_positions") or {}
@@ -1194,6 +2053,15 @@ def build_schematic_from_spec(
         built_sheet_names.extend(sheet_names[max(sheet_sources):])
     sch_entries = {part["id"]: part for part in design_parts_sch}
     arranged_refs: set[str] = set(pin_sides.keys())
+    if bool(spec.get("preserve_pin_order", False)):
+        arranged_refs.update(sch_entries.keys())
+    for u_base, u_rows in (unit_groups or {}).items():
+        if isinstance(u_rows, list) and any(isinstance(r, dict) and r.get("preserve_pin_order") for r in u_rows):
+            arranged_refs.add(str(u_base))
+            arranged_refs.update(multi_unit_map.get(str(u_base), []))
+    for pt_raw in norm_parts:
+        if pt_raw.get("preserve_pin_order"):
+            arranged_refs.add(str(pt_raw["id"]))
     for placement, topology in (buck_blocks or {}).values():
         b_entry = sch_entries[topology["ref"]]
         if isinstance(b_entry.get("symbol"), dict):
@@ -1514,20 +2382,33 @@ def build_schematic_from_spec(
         else:
             align_to_paper_margin(draft_design["sch"], sch_blocks, 195 if draft_design["frame"]["titleBlock"] else 35)
     if draft_design["frame"]["cleanSchematic"]:
-        draft_design["sch"]["wires"] = group_schematic_conductors(wires)
+        preserved_by_sheet = _collect_preserved_intra_block_nets(
+            spec,
+            draft_design["sch"]["wires"],
+            draft_design["sch"]["flags"],
+            draft_design["sch"]["ports"],
+        )
+        draft_design["sch"]["wires"] = group_schematic_conductors(
+            draft_design["sch"]["wires"],
+            labeled_nets_by_sheet=preserved_by_sheet,
+        )
 
     build_json_tmp = board_dir.parent / f"_{board_dir.name}_design_build.json"
     build_json_tmp.write_text(json.dumps(draft_design, ensure_ascii=False, indent=2), encoding="utf-8")
+    stage_dir: Path | None = None
     try:
-        if any(board_dir.glob("*.eprj3")):
-            if strict_quality:
-                raise FileExistsError(f"Output directory acquired an existing project: {board_dir}")
-            for owned_dir in ("sch", "pcb", "panel", ".tmp"):
-                shutil.rmtree(board_dir / owned_dir, ignore_errors=True)
-            for idx_file in board_dir.glob("*.eprj3"):
-                idx_file.unlink(missing_ok=True)
-            (board_dir / ".easyeda-pro-client.json").unlink(missing_ok=True)
-        build_flags = ["--design", str(build_json_tmp), "--dir", str(board_dir), "--allow-intent", "--allow-lint", "--allow-drc"]
+        has_existing = any(board_dir.glob("*.eprj3"))
+        if has_existing and strict_quality:
+            raise FileExistsError(f"Output directory acquired an existing project: {board_dir}")
+        use_staging = not strict_quality
+        target_dir = board_dir
+        if use_staging:
+            stage_dir = board_dir.parent / f"_{board_dir.name}_stage_{os.getpid()}"
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            target_dir = stage_dir
+        build_flags = ["--design", str(build_json_tmp), "--dir", str(target_dir), "--allow-intent", "--allow-lint", "--allow-drc"]
         if schematic_only:
             build_flags.append("--schematic-only")
         if not strict_quality:
@@ -1535,8 +2416,26 @@ def build_schematic_from_spec(
         if use_client_lib:
             build_flags.append("--allow-sch-drc")
         build_res = run_eprj3_script("build", build_flags)
+        if build_res["ok"] and stage_dir is not None:
+            owned_dirs = ("sch", "pcb", "panel", ".tmp")
+            for owned_dir in owned_dirs:
+                shutil.rmtree(board_dir / owned_dir, ignore_errors=True)
+            for idx_file in board_dir.glob("*.eprj3"):
+                idx_file.unlink(missing_ok=True)
+            (board_dir / ".easyeda-pro-client.json").unlink(missing_ok=True)
+            for owned_dir in owned_dirs:
+                src_sub = stage_dir / owned_dir
+                if src_sub.exists():
+                    shutil.move(str(src_sub), str(board_dir / owned_dir))
+            for idx_file in stage_dir.glob("*.eprj3"):
+                shutil.move(str(idx_file), str(board_dir / idx_file.name))
+            client_meta = stage_dir / ".easyeda-pro-client.json"
+            if client_meta.exists():
+                shutil.move(str(client_meta), str(board_dir / client_meta.name))
     finally:
         build_json_tmp.unlink(missing_ok=True)
+        if stage_dir is not None and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     if not build_res["ok"]:
         out_tail = (build_res["stdout"] or "")[-1800:]
@@ -1552,8 +2451,44 @@ def build_schematic_from_spec(
         # Authentic SYS_LIB devices already carry exact LCSC BOM metadata; stamping
         # synthetic Value overrides onto SYS_LIB DEVICE docs triggers ATTRMATCHCODE.
         _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes)
-    elif any(m.get("dnp") for m in meta_by_refdes.values()):
-        _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
+    else:
+        live_split_meta: dict[str, dict[str, Any]] = {}
+        for dp_s in design_parts_sch:
+            if not dp_s.get("liveSplitFromSysLib"):
+                continue
+            ref_s = str(dp_s["id"])
+            raw_s = raw_parts_by_id.get(ref_s) or {}
+            ver_s = _find_pinout_with_syslib_fallback(
+                str(dp_s.get("lcsc") or dp_s.get("mpn") or ""),
+                hydrated_cache_path=hydrated_cache_path,
+                syslib_cache_path=syslib_cache_path,
+            ) or {}
+            fp_n = str(
+                dp_s.get("footprintName")
+                or ver_s.get("footprintName")
+                or (dp_s.get("footprint") or {}).get("name")
+                or ""
+            ).strip()
+            if fp_n.upper() == "SMD":
+                fp_n = ""
+            live_split_meta[ref_s] = {
+                "designator": str(dp_s.get("designator") or raw_s.get("ref_prefix") or "U"),
+                "mpn": str(dp_s.get("mpn") or raw_s.get("mpn") or ver_s.get("mpn") or ""),
+                "lcsc": str(dp_s.get("lcsc") or raw_s.get("lcsc") or ver_s.get("lcsc") or ""),
+                "supplier": str(dp_s.get("supplier") or raw_s.get("supplier") or "LCSC"),
+                "manufacturer": str(dp_s.get("manufacturer") or raw_s.get("manufacturer") or ver_s.get("manufacturer") or ""),
+                "description": str(dp_s.get("description") or raw_s.get("description") or ver_s.get("description") or ""),
+                "supplierFootprint": str(dp_s.get("supplierFootprint") or raw_s.get("supplierFootprint") or ver_s.get("supplierFootprint") or ""),
+                "footprintName": fp_n,
+                "deviceUuid": str(dp_s.get("deviceUuid") or raw_s.get("deviceUuid") or ver_s.get("uuid") or ""),
+                "libraryUuid": str(dp_s.get("libraryUuid") or raw_s.get("libraryUuid") or ver_s.get("libraryUuid") or ""),
+                "deviceSource": str(dp_s.get("deviceSource") or raw_s.get("deviceSource") or ver_s.get("deviceSource") or ""),
+                "dnp": bool(raw_s.get("dnp", False)),
+            }
+        if live_split_meta:
+            _align_live_split_syslib_devices(board_dir, live_split_meta)
+        if any(m.get("dnp") for m in meta_by_refdes.values()):
+            _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
     eff_board_layers = int(draft_design.get("board", {}).get("layers") or 0) or None
     panel_res = synthesize_offsheet_layout_panels(
@@ -1580,7 +2515,7 @@ def build_schematic_from_spec(
         "schema": "agent-eda-flow/sch-spec/v1",
         "board_name": board_name,
         "use_client_lib": bool(use_client_lib),
-        "board": {"width_mil": board_w, "height_mil": board_h, "layers": layers, "stackup": str(board_cfg.get("stackup") or "JLC04161H-7628")},
+        "board": {"width_mil": board_w, "height_mil": board_h, "layers": layers, "stackup": resolved_stackup},
         "sheets": sheet_names,
         "blocks": orig_norm_blocks,
         "parts": [
@@ -1601,10 +2536,44 @@ def build_schematic_from_spec(
             for p in norm_parts
         ],
     }
-    for key in ("preset", "quality", "frame", "schematic_only", "schematic_units", "schematic_direct_links",
-                "schematic_pin_sides", "schematic_rotations", "schematic_positions"):
+    # Preserve `preset` (including nested `frame.preset` or prior on-disk `agent_sch_spec.json` preset)
+    # and authoring fields so `sch-build` never silently strips `"preset": "carbon-a4"` on rebuild!
+    prior_spec_preset: str | None = None
+    existing_spec_file = board_dir / SPEC_FILENAME
+    if existing_spec_file.is_file():
+        try:
+            _prev_spec = json.loads(existing_spec_file.read_text(encoding="utf-8"))
+            if isinstance(_prev_spec, dict) and _prev_spec.get("preset"):
+                prior_spec_preset = str(_prev_spec["preset"])
+        except (OSError, ValueError, TypeError):
+            prior_spec_preset = None
+    for key in (
+        "preset",
+        "passive_package",
+        "auto_decompose",
+        "quality",
+        "frame",
+        "schematic_only",
+        "schematic_units",
+        "schematic_direct_links",
+        "schematic_pin_sides",
+        "schematic_rotations",
+        "schematic_positions",
+        "pcb_layers",
+        "stackup",
+        "preserve_pin_order",
+        "power_nets",
+        "diff_pairs",
+        "rf_nets",
+        "custom_widths",
+    ):
         if key in spec:
             canonical_spec[key] = spec[key]
+    if "preset" not in canonical_spec:
+        if preset:
+            canonical_spec["preset"] = preset
+        elif prior_spec_preset:
+            canonical_spec["preset"] = prior_spec_preset
     (board_dir / SPEC_FILENAME).write_text(json.dumps(canonical_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Record deterministic artifact provenance (tool version + timestamp + canonical spec SHA-256)
@@ -1919,6 +2888,21 @@ def patch_schematic_project(
         base_spec.setdefault("board", {}).update(patch["board"])
     if isinstance(patch.get("sheets"), list):
         base_spec["sheets"] = list(patch["sheets"])
+    raw_sheet_names = patch.get("sheet_names")
+    if isinstance(raw_sheet_names, list) and raw_sheet_names:
+        base_spec["sheets"] = [str(s).strip() or f"Sheet{i}" for i, s in enumerate(raw_sheet_names, 1)]
+    elif isinstance(raw_sheet_names, dict) and raw_sheet_names:
+        cur_sheets = list(base_spec.get("sheets") or ["01_主原理图"])
+        for k, v in raw_sheet_names.items():
+            try:
+                idx_1 = int(str(k).strip())
+            except ValueError:
+                continue
+            if idx_1 >= 1:
+                while len(cur_sheets) < idx_1:
+                    cur_sheets.append(f"Sheet{len(cur_sheets) + 1}")
+                cur_sheets[idx_1 - 1] = str(v).strip() or cur_sheets[idx_1 - 1]
+        base_spec["sheets"] = cur_sheets
 
     # 1. Remove parts
     remove_ids = {str(x).strip() for x in (patch.get("remove_parts") or [])}
@@ -2007,3 +2991,184 @@ def patch_schematic_project(
     }
     build_out["eco_diff_summary"] = diff_summary
     return build_out
+
+
+def extract_live_schematic_preview(board_dir: Path, *, max_sheets: int = 6) -> dict[str, Any]:
+    """Extract compact vector blueprint data from `.esch2` sheets for instant inline live preview."""
+    root = Path(board_dir)
+    if not root.is_dir():
+        return {"sheets": []}
+    esch_files = sorted(root.rglob("*.esch2"))
+    spec_file = root / SPEC_FILENAME
+    if spec_file.is_file():
+        try:
+            spec_sheets = [str(s).strip() for s in (json.loads(spec_file.read_text(encoding="utf-8")).get("sheets") or [])]
+            order_map = {name: i for i, name in enumerate(spec_sheets)}
+            esch_files.sort(key=lambda p: (order_map.get(p.stem, 9999), p.name))
+        except Exception:
+            pass
+    esch_files = esch_files[:max_sheets]
+    if not esch_files:
+        return {"sheets": []}
+    sheets_out: list[dict[str, Any]] = []
+    for ef in esch_files:
+        comp_pos: dict[str, tuple[float, float]] = {}
+        comp_des: dict[str, str] = {}
+        wire_ids: set[str] = set()
+        raw_lines: list[tuple[str, list[float]]] = []
+        legacy_wires: list[list[float]] = []
+        raw_boxes: list[tuple[float, float, float, float]] = []
+        texts: list[dict[str, Any]] = []
+        try:
+            lines = ef.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        has_dochead = any('"type":"DOCHEAD"' in ln or '"type": "DOCHEAD"' in ln for ln in lines[:400])
+        in_sch_page = not has_dochead
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            rt = h.get("type")
+            if rt == "DOCHEAD":
+                dt = str(b.get("docType") or "").upper()
+                in_sch_page = dt in {"SCH_PAGE", "SCHEMATIC_PAGE", "SCH"}
+                continue
+            if not in_sch_page:
+                continue
+            if rt == "COMPONENT" and h.get("id"):
+                x, y = float(b.get("x") or 0.0), float(b.get("y") or 0.0)
+                comp_pos[str(h["id"])] = (x, y)
+            elif rt == "ATTR" and b.get("key") == "Designator" and b.get("parentId") and b.get("value"):
+                comp_des[str(b["parentId"])] = str(b["value"])
+            elif rt == "WIRE":
+                if h.get("id"):
+                    wire_ids.add(str(h["id"]))
+                pts = b.get("points") or b.get("line") or []
+                if isinstance(pts, list) and len(pts) >= 4 and all(isinstance(v, (int, float)) for v in pts[:4]):
+                    legacy_wires.append([round(float(pts[0]), 1), round(float(pts[1]), 1), round(float(pts[2]), 1), round(float(pts[3]), 1)])
+                elif isinstance(pts, list) and len(pts) >= 2 and isinstance(pts[0], (list, tuple)) and len(pts[0]) >= 2:
+                    for p1, p2 in zip(pts, pts[1:], strict=False):
+                        if len(p1) >= 2 and len(p2) >= 2:
+                            legacy_wires.append([round(float(p1[0]), 1), round(float(p1[1]), 1), round(float(p2[0]), 1), round(float(p2[1]), 1)])
+            elif rt == "LINE":
+                lg = str(b.get("lineGroup") or "")
+                sx = b.get("startX")
+                sy = b.get("startY")
+                ex = b.get("endX")
+                ey = b.get("endY")
+                if all(isinstance(v, (int, float)) for v in (sx, sy, ex, ey)):
+                    raw_lines.append((lg, [round(float(sx), 1), round(float(sy), 1), round(float(ex), 1), round(float(ey), 1)]))
+            elif rt == "RECT" and not b.get("partId"):
+                if all(isinstance(b.get(k), (int, float)) for k in ("dotX1", "dotY1", "dotX2", "dotY2")):
+                    rx1, ry1 = float(b["dotX1"]), float(b["dotY1"])
+                    rx2, ry2 = float(b["dotX2"]), float(b["dotY2"])
+                else:
+                    rx1 = float(b.get("x") or 0.0)
+                    ry1 = float(b.get("y") or 0.0)
+                    rx2 = rx1 + float(b.get("width") or 0.0)
+                    ry2 = ry1 + float(b.get("height") or 0.0)
+                bx1, bx2 = min(rx1, rx2), max(rx1, rx2)
+                by1, by2 = min(ry1, ry2), max(ry1, ry2)
+                bw, bh = bx2 - bx1, by2 - by1
+                if 120.0 <= bw <= 1150.0 and 80.0 <= bh <= 800.0:
+                    raw_boxes.append((round(bx1, 1), round(by1, 1), round(bx2, 1), round(by2, 1)))
+            elif rt == "POLY" and not b.get("partId"):
+                pts = b.get("points")
+                if isinstance(pts, list) and len(pts) >= 4:
+                    p_xs = [float(p[0]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2 and isinstance(p[0], (int, float))]
+                    p_ys = [float(p[1]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2 and isinstance(p[1], (int, float))]
+                    if p_xs and p_ys:
+                        bx1, bx2, by1, by2 = min(p_xs), max(p_xs), min(p_ys), max(p_ys)
+                        if 120.0 <= (bx2 - bx1) <= 1150.0 and 80.0 <= (by2 - by1) <= 800.0:
+                            raw_boxes.append((round(bx1, 1), round(by1, 1), round(bx2, 1), round(by2, 1)))
+            elif rt == "TEXT":
+                val = str(b.get("value") or "").strip()
+                tx = b.get("x")
+                ty = b.get("y")
+                if val and isinstance(tx, (int, float)) and isinstance(ty, (int, float)):
+                    texts.append({
+                        "value": val,
+                        "x": float(tx),
+                        "y": float(ty),
+                        "color": str(b.get("color") or "").upper(),
+                    })
+
+        wires: list[list[float]] = [
+            seg for lg, seg in raw_lines if (lg in wire_ids if wire_ids else True)
+        ]
+        if not wires and legacy_wires:
+            wires = legacy_wires
+
+        blocks_out: list[dict[str, Any]] = []
+        for bx1, by1, bx2, by2 in raw_boxes:
+            best_title = ""
+            best_score = 1e9
+            for t in texts:
+                tx, ty = t["x"], t["y"]
+                if (bx1 - 15.0) <= tx <= (bx2 - 20.0) and (by2 - 48.0) <= ty <= (by2 + 24.0):
+                    dist = abs(tx - bx1) + abs(by2 - ty) * 2.0
+                    # Strongly prefer magenta Bento module headers (#AA00AA)
+                    if t["color"] == "#AA00AA":
+                        dist -= 100.0
+                    if dist < best_score:
+                        best_score = dist
+                        best_title = t["value"]
+            if best_title.startswith("[PCB布局与走线红线"):
+                continue
+            blocks_out.append({
+                "title": best_title[:40] if best_title else "",
+                "x1": bx1,
+                "y1": by1,
+                "x2": bx2,
+                "y2": by2,
+            })
+
+        # Ignore off-sheet right-hand boxes if schematic has main-sheet blocks
+        main_blocks = [bk for bk in blocks_out if bk["x1"] < 1185.0]
+        if main_blocks:
+            blocks_out = main_blocks
+        # Sort top-to-bottom (higher y2 first), then left-to-right (lower x1 first)
+        blocks_out.sort(key=lambda bk: (-round(bk["y2"] / 120.0), bk["x1"]))
+        for bi, bk in enumerate(blocks_out, 1):
+            if not bk["title"]:
+                bk["title"] = f"模块 {bi}"
+
+        parts_list = [
+            {"id": comp_des.get(cid, ""), "x": round(xy[0], 1), "y": round(xy[1], 1)}
+            for cid, xy in comp_pos.items()
+            if comp_des.get(cid)
+        ]
+
+        xs: list[float] = []
+        ys: list[float] = []
+        for bk in blocks_out:
+            xs.extend([bk["x1"], bk["x2"]])
+            ys.extend([bk["y1"], bk["y2"]])
+        for pt in parts_list:
+            xs.append(pt["x"])
+            ys.append(pt["y"])
+        for sg in wires[:500]:
+            xs.extend([sg[0], sg[2]])
+            ys.extend([sg[1], sg[3]])
+        if not xs or not ys:
+            xs, ys = [0.0, 1170.0], [0.0, 825.0]
+
+        sheets_out.append(
+            {
+                "name": ef.stem,
+                "bbox": [round(min(xs) - 30, 1), round(min(ys) - 30, 1), round(max(xs) + 30, 1), round(max(ys) + 30, 1)],
+                "blocks": blocks_out[:24],
+                "parts": parts_list[:180],
+                "wires": wires[:500],
+                "part_count": len(parts_list),
+                "wire_count": len(wires),
+            }
+        )
+    return {"sheets": sheets_out}

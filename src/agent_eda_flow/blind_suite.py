@@ -769,6 +769,7 @@ def _build_sealed_cases(baseline: dict[str, Any], work_dir: Path) -> tuple[list[
         num = "".join(ch for ch in old if ch.isdigit()) or "0"
         ref_map[old] = f"{prefix}{int(num) + 100}"
     _renumber_eprj3_project(base_pcb, pcb_c01, ref_map)
+    _clear_silk_overlaps(pcb_c01)
     c_ren = copy.deepcopy(base_contract)
     c_ren["modules"][0]["load_domains"][0]["ref"] = ref_map["U30"]
     _add(

@@ -30,7 +30,7 @@ def test_competition_3_eprj3_cases_end_to_end():
         assert rep["case2_4layer_emc_audit"]["faulty_bom_potential_savings_cny"] == 80.0
         assert rep["case2_4layer_emc_audit"]["fixed_passed"] is False
         assert rep["case2_4layer_emc_audit"]["fixed_pcb_errors"] == 0
-        assert rep["case2_4layer_emc_audit"]["fixed_signoff_errors"] == 7
+        assert rep["case2_4layer_emc_audit"]["fixed_signoff_errors"] == 5
         assert rep["case3_spice_diff_handoff"]["handoff_mcu"] == "STM32F407ZET6"
         assert rep["case4_4layer_signoff"]["before_passed"] is False
         assert rep["case4_4layer_signoff"]["before_rf_stubs"] == 1

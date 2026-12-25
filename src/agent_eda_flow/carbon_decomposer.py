@@ -21,7 +21,7 @@ from .buck_schematic import is_tps54360
 
 GND_RE = re.compile(r"^(?:GND|AGND|DGND|PGND|VSS|VSSA|AVSS|DVSS|TVSS|GND_.*|.*_GND)$", re.I)
 PWR_RE = re.compile(
-    r"^(?:VDD|VCC|VPP|VBUS|VBAT|VREF|3V3|5V|12V|24V|1V8|3V8|24V_EXT|\+?\d+(?:\.\d+)?V\d*).*$",
+    r"^(?:VDD|VCC|VPP|VBUS|VBAT|VIN_|VREF|3V3|5V|12V|24V|1V8|3V8|24V_EXT|\+?\d+(?:\.\d+)?V\d*).*$",
     re.I,
 )
 IC_LOCAL_RAIL_RE = re.compile(r"(?:VCAP|VDDCR|VMID|AVDD|DVDD|TVDD|SVDD|VDDA|VREF)", re.I)
@@ -347,21 +347,39 @@ def _decompose_mixed_peripherals(
             tiny_orphans.append(comp[0])
             continue
         non_shunt_comps.append(comp)
+    tiny_orphan_chunks: list[list[str]] = []
     if tiny_orphans:
-        if len(non_shunt_comps) == 1 and not shunt_cap_groups:
+        if len(non_shunt_comps) == 1 and not shunt_cap_groups and len(tiny_orphans) <= 6:
             return None  # Keep single real subcircuit together with its companion passive/TP!
-        non_shunt_comps.append(tiny_orphans)
+        # Auto-chunk tiny_orphans so each row stays <= 1200 mil wide and never overflows A4/A3 in pack_printed_sheets!
+        max_orphan_net_len = max(
+            (
+                len(str(v).strip())
+                for r in tiny_orphans
+                for v in (dp_by_id[r].get("pins") or {}).values()
+                if _is_conn(str(v))
+            ),
+            default=8,
+        )
+        est_slot_w = max(130.0, min(200.0, max_orphan_net_len * 6.8 + 70.0))
+        max_per_row_chunk = max(3, min(8, int(1200.0 // est_slot_w)))
+        for ch_i in range(0, len(tiny_orphans), max_per_row_chunk):
+            chunk = tiny_orphans[ch_i : ch_i + max_per_row_chunk]
+            tiny_orphan_chunks.append(chunk)
+            non_shunt_comps.append(chunk)
     if not non_shunt_comps and len(shunt_cap_groups) == 1:
         only_caps = next(iter(shunt_cap_groups.values()))
         if len(only_caps) <= 8:
             return None
 
     out: list[dict[str, Any]] = []
+    orphan_chunk_ids = {id(ch): idx_o + 1 for idx_o, ch in enumerate(tiny_orphan_chunks)}
     for comp in non_shunt_comps:
         mpns = " ".join(str(dp_by_id[r].get("name") or dp_by_id[r].get("value") or "") for r in comp)
         all_nets = " ".join(n for r in comp for n in part_sigs[r])
-        if comp is tiny_orphans:
-            title = "辅助端接与测试点"
+        if id(comp) in orphan_chunk_ids:
+            o_no = orphan_chunk_ids[id(comp)]
+            title = "辅助端接与测试点" if len(tiny_orphan_chunks) == 1 else f"辅助端接与测试点 #{o_no}"
         elif re.search(r"TF-|MICROSD|SDCARD", mpns, re.I) or "SD1_CLK" in all_nets or "SD_CLK" in all_nets:
             title = "MicroSD卡槽"
         elif re.search(r"WS2812|SK6812", mpns, re.I) or "WS2812" in all_nets:
@@ -1062,11 +1080,12 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
         cur_x += 95.0
 
     # Place vertical straps cleanly in rows (pull-ups grouped before pull-downs) with net-name-width-aware
-    # column pitch so left-exiting OPC labels NEVER collide with adjacent resistors or neighboring OPC text!
+    # column pitch capped cleanly so total row width stays <= 1200 mil on A4/A3 sheets!
     straps.sort(key=lambda item: (0 if item[3] else 1, item[0]))
     max_sig_len = max((len(str(item[2])) for item in straps), default=8)
     strap_col_pitch = max(115.0, min(160.0, round((max_sig_len * 6.4 + 45.0) / 10.0) * 10.0))
-    strap_cols = 3 if (strap_col_pitch >= 145.0 or len(straps) in {5, 6, 9}) else 4
+    max_cols_by_width = max(2, int(max(300.0, 1050.0 - cur_x) // strap_col_pitch))
+    strap_cols = min(max_cols_by_width, 3 if (strap_col_pitch >= 145.0 or len(straps) in {5, 6, 9}) else 4)
     strap_row_pitch = 130.0
     for idx_s, (ref, rail, sig, is_up) in enumerate(straps):
         sx = cur_x + (idx_s % strap_cols) * strap_col_pitch

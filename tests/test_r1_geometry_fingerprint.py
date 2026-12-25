@@ -120,17 +120,35 @@ def _mutate_single_record(
     return {"id": head["id"], "old": old_body, "new": body}
 
 
-def _find_ctrl_cap_diagonal_coords(pcb: Any) -> tuple[float, float, float, float]:
-    """Locate the Case 1 CTRL_CAP 45-deg diagonal segment (745,820)->(820,895), or fallback diagonal."""
+def _find_signal_diagonal_segment(pcb: Any) -> tuple[str, float, float, float, float]:
+    """Locate the Case 1 CTRL_CAP 45-deg diagonal segment (745,820)->(820,895), or longest 2-pin signal diagonal > 10 mil."""
     for t in pcb.tracks:
         if t.net == "CTRL_CAP":
             pts = {(round(t.x1, 3), round(t.y1, 3)), (round(t.x2, 3), round(t.y2, 3))}
             if pts == {(745.0, 820.0), (820.0, 895.0)}:
-                return (t.x1, t.y1, t.x2, t.y2)
+                return (t.net, t.x1, t.y1, t.x2, t.y2)
     for t in pcb.tracks:
         if t.net == "CTRL_CAP" and abs(t.x2 - t.x1) > 10.0 and abs(t.y2 - t.y1) > 10.0:
-            return (t.x1, t.y1, t.x2, t.y2)
-    raise AssertionError("No diagonal CTRL_CAP track found in routed Case 1.")
+            return (t.net, t.x1, t.y1, t.x2, t.y2)
+    pad_counts: dict[str, int] = {}
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.net:
+                pad_counts[p.net] = pad_counts.get(p.net, 0) + 1
+    cands = [
+        (min(abs(t.x2 - t.x1), abs(t.y2 - t.y1)), t)
+        for t in pcb.tracks
+        if t.net
+        and t.net not in {"GND", "VBUS5V", "VCC5V", "VDD3V3"}
+        and pad_counts.get(t.net, 0) == 2
+        and abs(t.x2 - t.x1) > 10.0
+        and abs(t.y2 - t.y1) > 10.0
+    ]
+    if cands:
+        cands.sort(key=lambda item: item[0], reverse=True)
+        t = cands[0][1]
+        return (t.net, t.x1, t.y1, t.x2, t.y2)
+    raise AssertionError("No diagonal 2-pin signal track (> 10 mil) found in routed Case 1.")
 
 
 def _plan_for(locked_nets: list[str], *, preserve_outline: bool = True) -> dict[str, Any]:
@@ -168,7 +186,6 @@ def test_r1_case1_four_group_counterexamples_locked_and_unlocked(tmp_path):
     base_files_sha = digest(project_files(routed))
     base_geom_sha = _pcb_geometry_fingerprint(base_pcb)
     base_gnd_sig = _net_copper_signature(base_pcb, "GND")
-    base_ctrl_sig = _net_copper_signature(base_pcb, "CTRL_CAP")
 
     plan_gnd = _plan_for(["GND"])
     plan_ctrl = _plan_for(["CTRL_CAP"])
@@ -228,8 +245,10 @@ def test_r1_case1_four_group_counterexamples_locked_and_unlocked(tmp_path):
     assert m_pour_unlocked["verdict"] == "PASS" and m_pour_unlocked["immutable_violations"] == []
     assert m_pour_unlocked["geometry_sha256"] != base_geom_sha
 
-    # (3) CTRL_CAP diagonal (745,820)->(820,895) swapped to (745,895)->(820,820)
-    sx, sy, ex, ey = _find_ctrl_cap_diagonal_coords(base_pcb)
+    # (3) Signal-net 45-deg diagonal (sx,sy)->(ex,ey) swapped to (sx,ey)->(ex,sy)
+    diag_net, sx, sy, ex, ey = _find_signal_diagonal_segment(base_pcb)
+    base_diag_sig = _net_copper_signature(base_pcb, diag_net)
+    plan_diag = _plan_for([diag_net])
     diag_dir = tmp_path / "c1_diag_swap"
     shutil.copytree(routed, diag_dir)
 
@@ -239,7 +258,7 @@ def test_r1_case1_four_group_counterexamples_locked_and_unlocked(tmp_path):
     _mutate_single_record(
         diag_dir,
         rec_type="LINE",
-        predicate=lambda _h, b: b.get("netName") == "CTRL_CAP"
+        predicate=lambda _h, b: b.get("netName") == diag_net
         and {(round(float(b["startX"]), 3), round(float(b["startY"]), 3)), (round(float(b["endX"]), 3), round(float(b["endY"]), 3))}
         == {(round(sx, 3), round(sy, 3)), (round(ex, 3), round(ey, 3))},
         mutator=_swap_diag,
@@ -247,23 +266,23 @@ def test_r1_case1_four_group_counterexamples_locked_and_unlocked(tmp_path):
     diag_pcb = parse_pcb_from_docs(load_project_docs(diag_dir))
     assert digest(project_files(diag_dir)) != base_files_sha
     assert _pcb_geometry_fingerprint(diag_pcb) != base_geom_sha
-    assert _net_copper_signature(diag_pcb, "CTRL_CAP")["sha256"] != base_ctrl_sig["sha256"]
-    m_diag_locked = measure_board_candidate(diag_dir, baseline_pcb=base_pcb, frozen_required_nets=req_nets, vplan=plan_ctrl, layout_res=None)
+    assert _net_copper_signature(diag_pcb, diag_net)["sha256"] != base_diag_sig["sha256"]
+    m_diag_locked = measure_board_candidate(diag_dir, baseline_pcb=base_pcb, frozen_required_nets=req_nets, vplan=plan_diag, layout_res=None)
     m_diag_unlocked = measure_board_candidate(diag_dir, baseline_pcb=base_pcb, frozen_required_nets=req_nets, vplan=plan_unlock, layout_res=None)
     assert m_diag_locked["verdict"] == "FAIL"
     # Must independently report BOTH locked-net violation AND real open circuit!
     assert any(
-        v["code"] == "IMMUTABLE_LOCKED_NET_CHANGED" and v["net"] == "CTRL_CAP" and "tracks" in v["changed_kinds"]
+        v["code"] == "IMMUTABLE_LOCKED_NET_CHANGED" and v["net"] == diag_net and "tracks" in v["changed_kinds"]
         for v in m_diag_locked["immutable_violations"]
     )
-    assert "CTRL_CAP" in m_diag_locked["copper_open_nets"]
+    assert diag_net in m_diag_locked["copper_open_nets"]
     assert "IMMUTABLE_LOCKED_NET_CHANGED" in m_diag_locked["hard_error_codes"]
     assert "COPPER_OPEN" in m_diag_locked["hard_error_codes"]
     # Unlocked: NO locked-net violation, still detects real open circuit
     assert m_diag_unlocked["immutable_violations"] == []
-    assert m_diag_unlocked["verdict"] == "FAIL" and "CTRL_CAP" in m_diag_unlocked["copper_open_nets"]
+    assert m_diag_unlocked["verdict"] == "FAIL" and diag_net in m_diag_unlocked["copper_open_nets"]
 
-    # (4) CTRL_CAP original segment endpoint reversal (745,820)->(820,895) => (820,895)->(745,820)
+    # (4) Signal-net original segment endpoint reversal (sx,sy)->(ex,ey) => (ex,ey)->(sx,sy)
     rev_dir = tmp_path / "c1_endpoint_rev"
     shutil.copytree(routed, rev_dir)
 
@@ -273,7 +292,7 @@ def test_r1_case1_four_group_counterexamples_locked_and_unlocked(tmp_path):
     _mutate_single_record(
         rev_dir,
         rec_type="LINE",
-        predicate=lambda _h, b: b.get("netName") == "CTRL_CAP"
+        predicate=lambda _h, b: b.get("netName") == diag_net
         and {(round(float(b["startX"]), 3), round(float(b["startY"]), 3)), (round(float(b["endX"]), 3), round(float(b["endY"]), 3))}
         == {(round(sx, 3), round(sy, 3)), (round(ex, 3), round(ey, 3))},
         mutator=_reverse_ep,
@@ -281,8 +300,8 @@ def test_r1_case1_four_group_counterexamples_locked_and_unlocked(tmp_path):
     rev_pcb = parse_pcb_from_docs(load_project_docs(rev_dir))
     assert digest(project_files(rev_dir)) != base_files_sha
     assert _pcb_geometry_fingerprint(rev_pcb) == base_geom_sha
-    assert _net_copper_signature(rev_pcb, "CTRL_CAP")["sha256"] == base_ctrl_sig["sha256"]
-    m_rev_locked = measure_board_candidate(rev_dir, baseline_pcb=base_pcb, frozen_required_nets=req_nets, vplan=plan_ctrl, layout_res=None)
+    assert _net_copper_signature(rev_pcb, diag_net)["sha256"] == base_diag_sig["sha256"]
+    m_rev_locked = measure_board_candidate(rev_dir, baseline_pcb=base_pcb, frozen_required_nets=req_nets, vplan=plan_diag, layout_res=None)
     assert m_rev_locked["verdict"] == "PASS" and m_rev_locked["immutable_violations"] == []
     assert m_rev_locked["project_files_sha256"] != base_files_sha
     assert m_rev_locked["geometry_sha256"] == base_geom_sha

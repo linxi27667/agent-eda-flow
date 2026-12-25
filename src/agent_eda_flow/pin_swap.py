@@ -49,6 +49,13 @@ DEDICATED_BUS_RE = re.compile(
     r"I2C\d+_(?:SCL|SDA)|CAN\d+_(?:TX|RX)|SDIO_\w+|QSPI_\w+|DAC\d*_\w+|MCO\d*)",
     re.IGNORECASE,
 )
+# JEDEC LPDDR4 / DDR3 / DDR4: only DQ bits inside the SAME byte lane may swap; CLK/DQS/DM/CA/CS/CKE/ODT/ZQ/RESET stay fixed.
+DDR_FIXED_RE = re.compile(
+    r"^(?:LP)?DDR\d*_(?:CH\d+_)?(?:(?:DQS\d*(?:_[PN]|[PN])?)|(?:DM[I]?\d*)|(?:CA\d+)|(?:CL?K\d*(?:_[PN]|[PN])?)|"
+    r"(?:CS\d*_?N?)|(?:CKE\d*)|(?:ODT\d*)|(?:RAS|CAS|WE|ACT|RESET|ZQ)\w*)$",
+    re.IGNORECASE,
+)
+DDR_DQ_RE = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DQ(\d+)$", re.IGNORECASE)
 
 STM_PORT_PIN_RE = re.compile(r"^P([A-I])(\d{1,2})\b", re.IGNORECASE)
 ESP_GPIO_PIN_RE = re.compile(r"^(?:GPIO|IO)(\d{1,2})\b", re.IGNORECASE)
@@ -116,6 +123,13 @@ def _extract_exti_line(pin_token: str) -> int | None:
 
 def _classify_signal_domain(net_name: str, *, is_esp32: bool = False) -> tuple[str, str | None]:
     """Return `(domain_class, bus_role)` for a signal net."""
+    if DDR_FIXED_RE.match(net_name):
+        return ("DDR_FIXED", net_name.upper())
+    m_dq = DDR_DQ_RE.match(net_name)
+    if m_dq:
+        prefix = m_dq.group(1).upper().rstrip("_")
+        byte_idx = int(m_dq.group(2)) // 8
+        return ("DDR_BYTE_LANE", f"{prefix}_BYTE{byte_idx}")
     if ADC_SIGNAL_RE.search(net_name):
         return ("ADC_ANALOG", None)
     m_bus = DEDICATED_BUS_RE.search(net_name)
@@ -322,7 +336,20 @@ def optimize_mcu_pin_swap(
 
     swappable_pads: list[dict[str, Any]] = []
     for c in raw_candidates:
-        if enforce_pinmux and c["domain"] == "DEDICATED_AF":
+        if enforce_pinmux and c["domain"] == "DDR_FIXED":
+            fixed_pins.append(
+                {
+                    "pin": c["pin"],
+                    "pin_name": c["pin_token"],
+                    "net": c["net"],
+                    "edge": c["edge"],
+                    "reason": f"ddr_fixed_timing_pin:{c['bus_role'] or c['net']}",
+                }
+            )
+            continue
+        if enforce_pinmux and c["domain"] == "DDR_BYTE_LANE":
+            c["swap_group"] = f"DDR:{c['bus_role']}"
+        elif enforce_pinmux and c["domain"] == "DEDICATED_AF":
             role = c["bus_role"] or ""
             if af_role_counts.get(role, 0) < 2:
                 fixed_pins.append(

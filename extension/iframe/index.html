@@ -3,836 +3,2282 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AgentEDA-Flow 硬件工程师全能助手</title>
+  <title>AgentEDA-Flow 硬件工具箱与引擎桥</title>
   <style>
+    /* Cobalt Precision & ENIG Gold · Titanium Silver Elevated System */
     :root {
-      --bg-canvas: #F6F5F0;
-      --bg-card: #FFFFFF;
-      --bg-subtle: #F9F8F4;
-      --bg-head: #EFECE4;
-      --border: #DFDDD4;
-      --ink-1: #141517;
-      --ink-2: #3C4047;
-      --ink-3: #666B75;
-      --accent: #0E6B47;
-      --accent-tint: #EAF5EF;
-      --accent-border: #B7DEC9;
-      --copper: #9A5B13;
-      --copper-tint: #FEF7EC;
-      --copper-border: #F2D2A2;
-      --err: #B42318;
-      --err-tint: #FEF2F2;
-      --err-border: #FECACA;
-      --font-sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --font-mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
+      --aef-bg-canvas: #F3F5F8;
+      --aef-surface: #FFFFFF;
+      --aef-surface-subtle: #F8FAFC;
+      --aef-surface-hover: #F1F5F9;
+
+      --aef-border: #E2E8F0;
+      --aef-border-strong: #CBD5E1;
+      --aef-divider: #EDF1F7;
+
+      --aef-primary: #2563EB;
+      --aef-primary-hover: #1D4ED8;
+      --aef-primary-soft: #EFF6FF;
+      --aef-primary-border: #BFDBFE;
+      --aef-focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.14);
+
+      --aef-gold: #D97706;
+      --aef-gold-soft: #FFFBEB;
+      --aef-gold-border: #FDE68A;
+
+      --aef-pass: #059669;
+      --aef-pass-soft: #ECFDF5;
+      --aef-pass-border: #A7F3D0;
+
+      --aef-cyan: #0891B2;
+      --aef-cyan-soft: #ECFEFF;
+      --aef-cyan-border: #A5F3FC;
+
+      --aef-err: #DC2626;
+      --aef-err-soft: #FEF2F2;
+      --aef-err-border: #FECACA;
+
+      --aef-ink-1: #0F172A;
+      --aef-ink-2: #334155;
+      --aef-ink-3: #64748B;
+      --aef-ink-4: #94A3B8;
+
+      --aef-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --aef-shadow-card: 0 2px 8px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
+      --aef-shadow-hover: 0 8px 20px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+      --aef-shadow-float: 0 16px 36px rgba(15, 23, 42, 0.14);
+
+      --aef-radius-sm: 8px;
+      --aef-radius-md: 12px;
+      --aef-radius-lg: 14px;
+      --aef-radius-pill: 999px;
+
+      --aef-font-sans: "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --aef-font-mono: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
 
-    body {
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
+
+    html, body {
       margin: 0;
-      background: var(--bg-canvas);
-      color: var(--ink-1);
-      font-family: var(--font-sans);
-      font-size: 14px;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--aef-bg-canvas);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 13px;
       line-height: 1.5;
       -webkit-font-smoothing: auto;
+      text-rendering: optimizeLegibility;
     }
 
-    .shell {
-      max-width: 1120px;
-      margin: 0 auto;
-      padding: 14px 16px 24px;
+    .num { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--aef-font-mono); font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
+
+    .app {
+      height: 100vh;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      background: var(--aef-bg-canvas);
+      overflow: hidden;
     }
 
-    .topbar {
+    /* Elevated Header (50px) with Precision Underline Tabs */
+    .hdr {
+      height: 50px;
+      flex-shrink: 0;
       display: flex;
-      align-items: center;
+      align-items: stretch;
       justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      padding-bottom: 10px;
-      border-bottom: 1px solid var(--border);
+      gap: 4px;
+      padding: 0 7px;
+      background: var(--aef-surface);
+      border-bottom: 1px solid var(--aef-border);
+      box-shadow: var(--aef-shadow-sm);
+      z-index: 10;
+    }
+
+    .hdr-left {
+      display: flex;
+      align-items: stretch;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
     }
 
     .brand {
-      display: flex;
-      align-items: baseline;
-      gap: 10px;
-      min-width: 0;
-    }
-
-    .brand h1 {
-      margin: 0;
-      font-size: 17px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: var(--ink-1);
-    }
-
-    .ver-pill {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--accent);
-      background: var(--accent-tint);
-      border: 1px solid var(--accent-border);
-      border-radius: 4px;
-      padding: 1px 7px;
-      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
       flex-shrink: 0;
     }
 
-    .env-meta {
-      font-size: 12px;
-      color: var(--ink-3);
-      font-family: var(--font-mono);
+    .brand-logo {
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .brand-name {
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--aef-ink-1);
       white-space: nowrap;
+    }
+
+    @media (max-width: 445px) {
+      .brand-name { display: none; }
+    }
+
+    @media (max-width: 390px) {
+      .hdr { padding: 0 6px; gap: 4px; }
+      .hdr-left { gap: 5px; }
+      .tabs { gap: 7px; }
+      .tab-btn { font-size: 11.5px; }
+      .model-pill { padding: 0 7px; gap: 4px; }
+      .model-label { display: none; }
     }
 
     .tabs {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 8px;
+      display: inline-flex;
+      align-items: stretch;
+      gap: 8px;
+      min-width: 0;
     }
 
     .tab-btn {
-      appearance: none;
-      background: var(--bg-card);
-      color: var(--ink-2);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 6px 12px;
-      font-size: 13px;
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      border: none;
+      background: transparent;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 0 2px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: color 0.14s ease;
+    }
+
+    .tab-btn:hover { color: var(--aef-ink-1); }
+
+    .tab-btn.active {
+      color: var(--aef-primary);
+      font-weight: 700;
+    }
+
+    .tab-btn.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 2.5px;
+      border-radius: 2px 2px 0 0;
+      background: var(--aef-primary);
+    }
+
+    .tab-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 4px;
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-surface-hover);
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-mono);
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .tab-count.has-items {
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+      border: 1px solid var(--aef-primary-border);
+    }
+
+    .hdr-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .model-pill {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 8px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-surface-subtle);
+      color: var(--aef-ink-2);
+      font-family: var(--aef-font-sans);
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
-      min-width: 0;
-      flex-shrink: 0;
       white-space: nowrap;
-      font-family: var(--font-sans);
+      transition: all 0.14s ease;
     }
 
-    .tab-btn:hover { background: var(--bg-subtle); color: var(--ink-1); }
-    .tab-btn.active { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
-
-    .panel { display: none; flex-direction: column; gap: 12px; }
-    .panel.active { display: flex; }
-
-    .card {
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 14px 16px;
+    .model-pill:hover {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
     }
 
-    .card-head {
+    .model-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--aef-ink-4);
+      flex-shrink: 0;
+    }
+    .model-dot.ready { background: var(--aef-pass); }
+
+    .model-label {
+      max-width: 54px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-2);
+      cursor: pointer;
+      transition: all 0.14s ease;
+      padding: 0;
+      flex-shrink: 0;
+    }
+    .icon-btn:hover {
+      background: var(--aef-surface-hover);
+      color: var(--aef-ink-1);
+      border-color: var(--aef-border-strong);
+    }
+
+    /* Elevated Telemetry Strip Card */
+    .telemetry-wrap {
+      padding: 10px 12px 0;
+      flex-shrink: 0;
+    }
+
+    .telemetry-card {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      flex-wrap: wrap;
-      margin-bottom: 10px;
+      padding: 8px 12px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      box-shadow: var(--aef-shadow-card);
     }
 
-    .card-head > div:first-child {
-      flex: 1 1 380px;
-      min-width: 0;
-    }
-
-    code {
-      font-family: var(--font-mono);
-      font-size: 0.92em;
-      background: var(--bg-head);
-      color: var(--ink-1);
-      padding: 1px 5px;
-      border-radius: 3px;
-    }
-
-    .card-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--ink-1); }
-    .caption { margin: 0; font-size: 12px; color: var(--ink-3); }
-
-    .controls-row {
+    .tele-left {
       display: flex;
-      align-items: flex-end;
-      gap: 10px;
-      flex-wrap: wrap;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
     }
 
-    label.field {
+    .tele-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--aef-ink-4);
+      flex-shrink: 0;
+    }
+    .tele-dot.pcb { background: var(--aef-pass); box-shadow: 0 0 0 3px var(--aef-pass-soft); }
+    .tele-dot.sch { background: var(--aef-primary); box-shadow: 0 0 0 3px var(--aef-primary-soft); }
+    .tele-dot.none { background: var(--aef-gold); box-shadow: 0 0 0 3px var(--aef-gold-soft); }
+
+    .tele-text { min-width: 0; flex: 1; }
+    .tele-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tele-meta {
+      font-size: 11px;
+      color: var(--aef-ink-3);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .undo-btn {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 10px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: all 0.14s ease;
+    }
+    .undo-btn:hover:not(:disabled) {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+    .undo-btn:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .bridge-status-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      padding: 11px 13px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      font-size: 12px;
-      color: var(--ink-2);
-      font-weight: 600;
-      min-width: 0;
+      gap: 8px;
     }
 
-    label.check-inline {
+    .bridge-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--aef-ink-2);
+    }
+
+    .bridge-status-label {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+
+    .bridge-status-meta {
+      font-family: var(--aef-font-mono);
+      font-size: 10.5px;
+      color: var(--aef-ink-3);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .bridge-status-meta.online {
+      color: var(--aef-pass);
+      font-weight: 700;
+    }
+
+    .bridge-status-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* Main Panels */
+    .panel {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .panel.active {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Sub-Navigation Back Bar inside Copilot */
+    .chat-navbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px 0;
+      flex-shrink: 0;
+    }
+
+    .back-pill {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 11px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--aef-shadow-sm);
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .back-pill:hover {
+      border-color: var(--aef-primary);
+      color: var(--aef-primary);
+      background: var(--aef-primary-soft);
+    }
+
+    .nav-right-group {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      height: 32px;
-      font-size: 13px;
-      color: var(--ink-2);
+    }
+
+    .nav-turn-badge {
+      font-size: 11px;
+      color: var(--aef-ink-3);
       font-weight: 600;
-      cursor: pointer;
     }
 
-    select, input[type="number"], input[type="text"] {
-      height: 32px;
-      padding: 4px 9px;
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      background: var(--bg-card);
-      color: var(--ink-1);
-      font-size: 13px;
-      font-family: var(--font-mono);
-    }
-
-    .btn {
-      appearance: none;
-      height: 32px;
-      padding: 0 12px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--ink-1);
-      font-size: 13px;
+    .resume-bar {
+      margin: 0 12px;
+      padding: 8px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      border-radius: var(--aef-radius-md);
+      font-size: 12px;
+      color: var(--aef-primary);
       font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-      flex-shrink: 0;
-      font-family: var(--font-sans);
     }
 
-    .btn:hover { background: var(--bg-subtle); }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
-    .btn-primary:hover { background: #0B583A; }
-    .btn-warn { background: var(--copper-tint); color: var(--copper); border-color: var(--copper-border); }
-    .btn-warn:hover { background: #FBEBD0; }
-    .btn-sm { height: 26px; padding: 0 8px; font-size: 12px; }
-
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    /* Panel 1: Chat Stream */
+    .chat-stream {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
       gap: 10px;
     }
 
-    .kpi {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 10px 12px;
-      min-width: 0;
+    .welcome-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
     }
 
-    .kpi-label { font-size: 12px; color: var(--ink-3); margin-bottom: 4px; }
-    .kpi-val {
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 18px;
+    .welcome-hero {
+      padding: 13px 14px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--aef-radius-pill);
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-primary);
+      font-size: 10.5px;
       font-weight: 700;
-      color: var(--ink-1);
+      margin-bottom: 6px;
     }
-    .kpi-sub {
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
+
+    .hero-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      letter-spacing: -0.01em;
+      margin-bottom: 4px;
+    }
+
+    .hero-sub {
       font-size: 12px;
-      color: var(--ink-3);
-      margin-top: 2px;
+      color: var(--aef-ink-3);
+      line-height: 1.48;
     }
 
-    .kpi.pass { background: var(--accent-tint); border-color: var(--accent-border); }
-    .kpi.pass .kpi-val { color: var(--accent); }
-    .kpi.warn { background: var(--copper-tint); border-color: var(--copper-border); }
-    .kpi.warn .kpi-val { color: var(--copper); }
-    .kpi.err { background: var(--err-tint); border-color: var(--err-border); }
-    .kpi.err .kpi-val { color: var(--err); }
-
-    .table-wrap {
-      overflow-x: auto;
-      max-height: 300px;
-      overflow-y: auto;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--bg-card);
+    /* Unified Apple-HIG / Linear Grouped Action List */
+    .action-list-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      overflow: hidden;
     }
 
-    table {
+    .action-list-hd {
+      padding: 9px 14px 5px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--aef-ink-3);
+      letter-spacing: 0.02em;
+    }
+
+    .intent-card {
       width: 100%;
-      border-collapse: collapse;
-      font-size: 13px;
-      font-variant-numeric: tabular-nums;
-    }
-
-    th, td {
       text-align: left;
-      padding: 7px 10px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: middle;
-    }
-
-    th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      background: var(--bg-head);
-      color: var(--ink-2);
-      font-size: 12px;
-      font-weight: 700;
-      white-space: nowrap;
-    }
-
-    tr:last-child td { border-bottom: none; }
-    tbody tr:hover { background: var(--bg-subtle); }
-
-    .mono { font-family: var(--font-mono); }
-
-    .sev-tag {
-      display: inline-block;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 700;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-      white-space: nowrap;
-    }
-
-    .sev-error { background: var(--err-tint); color: var(--err); border-color: var(--err-border); }
-    .sev-warn { background: var(--copper-tint); color: var(--copper); border-color: var(--copper-border); }
-    .sev-pass { background: var(--accent-tint); color: var(--accent); border-color: var(--accent-border); }
-
-    .dropzone {
-      border: 1px dashed #9A988E;
-      border-radius: 6px;
-      background: var(--bg-subtle);
-      padding: 16px;
-      text-align: center;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 14px;
+      border: none;
+      border-top: 1px solid #F1F5F9;
+      background: transparent;
+      color: var(--aef-ink-1);
       cursor: pointer;
+      font-family: var(--aef-font-sans);
+      transition: background 0.14s ease;
     }
 
-    .dropzone.dragover { border-color: var(--accent); background: var(--accent-tint); }
+    .intent-card:first-of-type { border-top: none; }
 
-    .notice {
+    .intent-card:hover { background: #F8FAFC; }
+
+    .intent-card:hover .icon-well {
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+
+    .intent-card:hover .intent-chev {
+      transform: translateX(2px);
+      color: var(--aef-primary);
+    }
+
+    .icon-well {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: #F1F5F9;
+      color: #334155;
+      border: none;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .icon-well.sm {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+    }
+
+    .intent-main { min-width: 0; flex: 1; }
+    .intent-name { font-size: 13px; font-weight: 600; color: var(--aef-ink-1); margin-bottom: 1px; }
+    .intent-sub { font-size: 11.5px; color: var(--aef-ink-3); line-height: 1.35; }
+    .intent-chev { color: var(--aef-ink-4); flex-shrink: 0; transition: transform 0.14s ease, color 0.14s ease; }
+
+    /* Conversation Bubbles */
+    .msg-row { display: flex; flex-direction: column; gap: 4px; }
+    .msg-row.user { align-items: flex-end; }
+    .msg-row.assistant { align-items: stretch; }
+
+    .msg-user-card {
+      max-width: 90%;
       padding: 9px 12px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--bg-subtle);
-      font-size: 12px;
-      color: var(--ink-2);
+      border-radius: 14px 14px 4px 14px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-ink-1);
+      box-shadow: var(--aef-shadow-sm);
     }
 
-    .notice.ok { background: var(--accent-tint); border-color: var(--accent-border); color: var(--accent); }
-    .notice.warn { background: var(--copper-tint); border-color: var(--copper-border); color: var(--copper); }
-    .notice.err { background: var(--err-tint); border-color: var(--err-border); color: var(--err); }
+    .msg-role-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--aef-primary);
+      margin-bottom: 2px;
+    }
 
-    .cmd-box {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 4px;
+    .msg-user-text {
+      font-size: 12.5px;
+      line-height: 1.48;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg-asst-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .msg-asst-card.warn {
+      border-color: var(--aef-gold-border);
+      background: var(--aef-gold-soft);
+    }
+
+    .msg-asst-card.err {
+      border-color: var(--aef-err-border);
+      background: var(--aef-err-soft);
+    }
+
+    .msg-asst-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--aef-ink-3);
+      font-weight: 600;
+    }
+
+    .msg-asst-name {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--aef-ink-2);
+      font-weight: 700;
+    }
+
+    .msg-asst-body { font-size: 12.5px; color: var(--aef-ink-1); line-height: 1.52; }
+    .msg-asst-body .chat-p { margin: 0 0 6px; }
+    .msg-asst-body .chat-p:last-child { margin-bottom: 0; }
+    .msg-asst-body .chat-h { font-size: 13px; font-weight: 700; margin: 6px 0 4px; color: var(--aef-ink-1); }
+    .msg-asst-body .chat-ul { margin: 3px 0 6px; padding-left: 18px; }
+    .msg-asst-body .chat-ul li { margin-bottom: 2px; }
+
+    .chat-callout {
+      margin: 6px 0;
       padding: 8px 10px;
-      color: var(--ink-1);
+      border-radius: 9px;
+      border: 1px solid var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: #1E3A8A;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .code-pre, .msg-asst-body pre {
+      margin: 6px 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--aef-surface-subtle);
+      border: 1px solid var(--aef-border);
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
       overflow-x: auto;
-      max-height: 240px;
-      overflow-y: auto;
       white-space: pre;
     }
 
-    .mt-10 { margin-top: 10px; }
-    .mt-12 { margin-top: 12px; }
+    .inline-code {
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
+    }
 
-    .footer {
+    .ref-chip {
+      display: inline-block;
+      margin: 0 1px;
+      padding: 0 5px;
+      border-radius: 4px;
+      border: 1px solid var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .ref-chip:hover {
+      background: var(--aef-primary);
+      color: #FFFFFF;
+      border-color: var(--aef-primary);
+    }
+
+    .thinking-box {
+      border: 1px solid var(--aef-border);
+      border-radius: 9px;
+      background: var(--aef-surface-subtle);
+      padding: 5px 9px;
+      font-size: 11px;
+    }
+
+    .thinking-head {
+      cursor: pointer;
+      color: var(--aef-ink-2);
+      font-weight: 600;
+      list-style: none;
       display: flex;
-      justify-content: space-between;
       align-items: center;
-      gap: 10px;
+      justify-content: space-between;
+      gap: 6px;
+      user-select: none;
+    }
+    .thinking-head::-webkit-details-marker { display: none; }
+
+    .think-head-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .think-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--aef-primary);
+      flex-shrink: 0;
+    }
+    .think-dot.done { background: var(--aef-pass); }
+
+    .think-meta {
+      font-family: var(--aef-font-mono);
+      font-size: 10px;
+      color: var(--aef-ink-4);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .thinking-body {
+      max-height: 150px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 11px;
+      line-height: 1.48;
+      color: var(--aef-ink-3);
+      border-top: 1px solid var(--aef-divider);
+      padding-top: 6px;
+      margin-top: 5px;
+    }
+
+    .tool-trace {
+      border: 1px solid var(--aef-border);
+      border-radius: 9px;
+      background: var(--aef-surface-subtle);
+      padding: 5px 9px;
+      font-size: 11.5px;
+    }
+
+    .tool-trace summary {
+      cursor: pointer;
+      color: var(--aef-ink-2);
+      font-weight: 600;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      user-select: none;
+    }
+    .tool-trace summary::-webkit-details-marker { display: none; }
+
+    .trace-steps {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--aef-divider);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .trace-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      font-family: var(--aef-font-mono);
+      font-size: 10.5px;
+      color: var(--aef-ink-2);
+      line-height: 1.38;
+      word-break: break-word;
+    }
+    .trace-icon { flex-shrink: 0; font-weight: 700; }
+    .trace-icon.ok { color: var(--aef-pass); }
+    .trace-icon.run { color: var(--aef-gold); }
+    .trace-icon.fail { color: var(--aef-err); }
+
+    .msg-actions {
+      display: flex;
       flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 7px;
+      border-top: 1px solid var(--aef-divider);
+    }
+
+    /* Floating Elevated Composer Card */
+    .composer-wrap {
+      flex-shrink: 0;
+      padding: 0 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .composer-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      overflow: hidden;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .composer-card:focus-within {
+      border-color: var(--aef-primary);
+      box-shadow: var(--aef-focus-ring), var(--aef-shadow-card);
+    }
+
+    .composer-card textarea {
+      width: 100%;
+      height: 58px;
+      resize: none;
+      border: none;
+      outline: none;
+      padding: 10px 12px 6px;
+      background: transparent;
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+
+    .composer-card textarea::placeholder { color: var(--aef-ink-4); }
+
+    .composer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px 8px;
+      border-top: 1px solid var(--aef-divider);
+      background: var(--aef-surface-subtle);
+    }
+
+    .auto-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--aef-ink-2);
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+    .auto-toggle input { margin: 0; accent-color: var(--aef-primary); }
+
+    .auto-toggles-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .chat-stream-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .scroll-bottom-btn {
+      position: absolute;
+      right: 16px;
+      bottom: 10px;
+      z-index: 20;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: var(--aef-radius-pill);
+      border: 1px solid var(--aef-primary-border);
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-sans);
+      font-size: 11.5px;
+      font-weight: 700;
+      box-shadow: var(--aef-shadow-hover);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .scroll-bottom-btn:hover {
+      background: var(--aef-primary-soft);
+    }
+
+    .jlc-speed-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: var(--aef-radius-pill);
+      font-size: 10px;
+      font-weight: 600;
+      background: var(--aef-surface-hover);
+      color: var(--aef-ink-3);
+      border: 1px solid var(--aef-border);
+      white-space: nowrap;
+    }
+    .jlc-speed-pill.online {
+      background: var(--aef-pass-soft);
+      color: var(--aef-pass);
+      border-color: var(--aef-pass-border);
+    }
+
+    .live-stage-card {
+      margin-top: 2px;
+      border: 1px solid var(--aef-primary-border);
+      border-radius: 10px;
+      background: var(--aef-surface-subtle);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .live-stage-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--aef-primary);
+    }
+    .live-stage-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .live-sheet-tab {
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface);
+      color: var(--aef-ink-2);
+      border-radius: 6px;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      cursor: pointer;
+    }
+    .live-sheet-tab.active {
+      border-color: var(--aef-primary);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+    .live-stage-svg {
+      border-radius: 7px;
+      overflow: hidden;
+      background: #FFFFFF;
+    }
+    .live-stage-svg svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .live-progress-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--aef-ink-2);
+    }
+    .live-progress-bar {
+      flex: 1;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--aef-border);
+      overflow: hidden;
+    }
+    .live-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--aef-primary);
+      transition: width 0.18s ease;
+    }
+    .live-block-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .live-block-chip {
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface);
+      color: var(--aef-ink-2);
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1.5px 6px;
+      cursor: pointer;
+      max-width: 140px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: all 0.12s ease;
+    }
+    .live-block-chip:hover,
+    .live-block-chip.active {
+      border-color: var(--aef-primary);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+
+    .icon-btn.dock-active {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+
+    .composer-btns {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .author-line {
+      text-align: center;
+      font-size: 10px;
+      color: var(--aef-ink-4);
+      font-family: var(--aef-font-mono);
+    }
+
+    /* Buttons */
+    .btn {
+      height: 30px;
+      padding: 0 12px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
       font-size: 12px;
-      color: var(--ink-3);
-      padding-top: 8px;
-      border-top: 1px solid var(--border);
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: all 0.14s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--aef-surface-hover); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.primary {
+      background: var(--aef-primary);
+      color: #FFFFFF;
+      border-color: var(--aef-primary);
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--aef-primary-hover);
+      border-color: var(--aef-primary-hover);
+    }
+    .btn.danger {
+      color: var(--aef-err);
+      border-color: var(--aef-err-border);
+      background: var(--aef-err-soft);
+    }
+    .btn.danger:hover:not(:disabled) { background: #FEE2E2; }
+    .btn.full { width: 100%; }
+
+    .mini-btn {
+      height: 26px;
+      padding: 0 9px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: 6px;
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.14s ease;
+    }
+    .mini-btn:hover:not(:disabled) {
+      border-color: var(--aef-primary-border);
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+    }
+    .mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .mini-btn.primary {
+      background: var(--aef-primary);
+      color: #FFFFFF;
+      border-color: var(--aef-primary);
+    }
+    .mini-btn.primary:hover:not(:disabled) { background: var(--aef-primary-hover); color: #FFFFFF; }
+
+    /* Scrollable Tools & History Containers */
+    .scroll-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-title { font-size: 13.5px; font-weight: 700; color: var(--aef-ink-1); }
+    .card-sub { font-size: 11.5px; color: var(--aef-ink-3); line-height: 1.38; }
+
+    /* Apple-Health Ring + KPI Row */
+    .score-hero {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-surface-subtle);
+      border: 1px solid var(--aef-divider);
+    }
+
+    .ring-box {
+      position: relative;
+      width: 56px;
+      height: 56px;
+      flex-shrink: 0;
+    }
+    .ring-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--aef-font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+    }
+
+    .kpi-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      min-width: 0;
+    }
+    .kpi-cell { min-width: 0; }
+    .kpi-lbl { font-size: 10.5px; color: var(--aef-ink-3); }
+    .kpi-val {
+      font-family: var(--aef-font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      line-height: 1.25;
+      white-space: nowrap;
+    }
+    .kpi-val.pass { color: var(--aef-pass); }
+    .kpi-val.warn { color: var(--aef-gold); }
+    .kpi-val.err { color: var(--aef-err); }
+
+    .radar-wrap {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 6px;
+      border: 1px solid var(--aef-divider);
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-surface);
+    }
+    .radar-wrap svg { max-width: 240px; height: auto; }
+
+    .findings-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+
+    .finding-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-subtle);
+      font-size: 11.5px;
+    }
+
+    .sev-tag {
+      display: inline-block;
+      font-family: var(--aef-font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      margin-right: 5px;
+      flex-shrink: 0;
+    }
+    .sev-error { color: var(--aef-err); background: var(--aef-err-soft); border: 1px solid var(--aef-err-border); }
+    .sev-warn { color: var(--aef-gold); background: var(--aef-gold-soft); border: 1px solid var(--aef-gold-border); }
+    .sev-pass { color: var(--aef-pass); background: var(--aef-pass-soft); border: 1px solid var(--aef-pass-border); }
+
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .btn-row .btn { flex: 1; min-width: 96px; font-size: 11.5px; }
+
+    /* Impedance */
+    .seg-group {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 3px;
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
+    }
+
+    .seg-btn {
+      height: 28px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .seg-btn.active {
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      box-shadow: var(--aef-shadow-sm);
+    }
+
+    .big-readout {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border: 1px solid var(--aef-primary-border);
+      border-radius: var(--aef-radius-md);
+      background: var(--aef-primary-soft);
+    }
+    .big-num { font-family: var(--aef-font-mono); font-size: 20px; font-weight: 700; color: var(--aef-primary); }
+    .big-sub { font-family: var(--aef-font-mono); font-size: 11.5px; color: var(--aef-ink-2); }
+
+    .svg-box {
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      overflow: hidden;
+      background: #FFFFFF;
+    }
+    .svg-box svg { display: block; width: 100%; height: auto; }
+
+    .slider-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--aef-ink-2); }
+    .slider-row input[type="range"] { flex: 1; accent-color: var(--aef-primary); }
+
+    select, input[type="text"], input[type="password"], input[type="url"] {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid var(--aef-border-strong);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface);
+      color: var(--aef-ink-1);
+      font-family: var(--aef-font-sans);
+      font-size: 12.5px;
+      outline: none;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    select:focus, input:focus {
+      border-color: var(--aef-primary);
+      box-shadow: var(--aef-focus-ring);
+    }
+
+    .craft-list {
+      border-top: 1px solid #F1F5F9;
+      margin: 0 -13px -13px;
+    }
+    .quick-row {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 10px 13px;
+      border-top: 1px solid #F1F5F9;
+      background: transparent;
+      transition: background 0.14s ease;
+    }
+    .quick-row:first-child { border-top: none; }
+    .quick-row:hover { background: #F8FAFC; }
+    .quick-row:hover .icon-well { background: var(--aef-primary-soft); color: var(--aef-primary); }
+    .quick-row-text { min-width: 0; flex: 1; }
+    .quick-row-title { font-size: 12.5px; font-weight: 600; color: var(--aef-ink-1); }
+    .quick-row-sub { font-size: 11px; color: var(--aef-ink-3); }
+
+    .notice {
+      padding: 8px 10px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+      color: var(--aef-ink-2);
+      font-size: 11.5px;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .notice.ok { border-color: var(--aef-pass-border); background: var(--aef-pass-soft); color: var(--aef-pass); }
+    .notice.warn { border-color: var(--aef-gold-border); background: var(--aef-gold-soft); color: var(--aef-gold); }
+    .notice.err { border-color: var(--aef-err-border); background: var(--aef-err-soft); color: var(--aef-err); }
+
+    .pins-preview {
+      max-height: 136px;
+      overflow: auto;
+      padding: 8px 10px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+      font-family: var(--aef-font-mono);
+      font-size: 10.5px;
+      white-space: pre;
+      margin: 0;
+    }
+
+    /* History Checkpoint Timeline */
+    .history-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 8px;
+      padding: 28px 18px;
+      background: var(--aef-surface);
+      border: 1px dashed var(--aef-border-strong);
+      border-radius: var(--aef-radius-lg);
+      color: var(--aef-ink-3);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .checkpoint-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 11px 12px;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-md);
+      box-shadow: var(--aef-shadow-card);
+    }
+
+    .cp-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      background: var(--aef-primary-soft);
+      border: 1px solid var(--aef-primary-border);
+      color: var(--aef-primary);
+      font-family: var(--aef-font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .engine-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      margin-bottom: 6px;
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-subtle);
+      border: 1px solid var(--aef-border);
+      font-size: 11px;
+      color: var(--aef-ink-2);
+    }
+    .engine-stage-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--aef-primary-soft);
+      color: var(--aef-primary);
+      font-weight: 600;
+    }
+    .mode-pills {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 999px;
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
+    }
+    .mode-pill {
+      border: none;
+      background: transparent;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-sans);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .mode-pill.active {
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      box-shadow: var(--aef-shadow-sm);
+    }
+    .gate-card {
+      margin-top: 8px;
+      padding: 10px 11px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-gold-border);
+      background: var(--aef-gold-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--aef-ink-1);
+    }
+    .gate-title { font-weight: 700; color: var(--aef-gold); }
+    .question-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+
+    .proj-picker-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .proj-picker-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+    }
+    .proj-picker-main { min-width: 0; flex: 1; }
+    .proj-picker-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--aef-ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .proj-picker-meta { font-size: 11px; color: var(--aef-ink-3); }
+
+    .cp-main { min-width: 0; flex: 1; }
+    .cp-title { font-size: 12.5px; font-weight: 700; color: var(--aef-ink-1); }
+    .cp-meta { font-size: 11px; color: var(--aef-ink-3); margin-top: 2px; line-height: 1.4; }
+    .cp-time { font-family: var(--aef-font-mono); font-size: 10.5px; color: var(--aef-ink-4); margin-top: 3px; }
+
+    /* Settings Modal */
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.38);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      z-index: 90;
+    }
+    .modal-mask.open { display: flex; }
+
+    .modal-card {
+      width: 100%;
+      max-width: 412px;
+      max-height: 92vh;
+      overflow-y: auto;
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: 16px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      box-shadow: var(--aef-shadow-float);
+    }
+
+    .modal-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--aef-divider);
+      padding-bottom: 9px;
+    }
+    .modal-title { font-size: 15px; font-weight: 700; color: var(--aef-ink-1); }
+
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      background: var(--aef-surface-hover);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
+    }
+
+    .mode-opt {
+      height: 30px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--aef-ink-3);
+      font-family: var(--aef-font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mode-opt.active {
+      background: var(--aef-surface);
+      color: var(--aef-primary);
+      box-shadow: var(--aef-shadow-sm);
+    }
+
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11.5px; font-weight: 600; color: var(--aef-ink-2); }
+
+    /* v4.2 Offline Inspector, Micro-Calc & Setup Wizard */
+    .sel-compact-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .sel-pin-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+    .sel-pin-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+      font-family: var(--aef-font-mono);
+      font-size: 10.5px;
+      color: var(--aef-ink-2);
+    }
+    .sel-note-list {
+      margin: 4px 0 0;
+      padding-left: 16px;
+      font-size: 11.5px;
+      color: var(--aef-ink-2);
+      line-height: 1.45;
+    }
+    .calc-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .calc-out-box {
+      padding: 8px 10px;
+      border-radius: var(--aef-radius-sm);
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .setup-wizard {
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-sm);
+      background: var(--aef-surface-subtle);
+      padding: 8px 10px;
+    }
+    .setup-wizard summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--aef-primary);
+      list-style: none;
+    }
+    .setup-wizard-body {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 8px;
+    }
+    .snippet-pre {
+      margin: 0;
+      padding: 8px 9px;
+      max-height: 124px;
+      overflow: auto;
+      border-radius: 6px;
+      border: 1px solid var(--aef-border);
+      background: var(--aef-surface);
+      font-family: var(--aef-font-mono);
+      font-size: 10.5px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: var(--aef-ink-1);
     }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <h1>AgentEDA-Flow 硬件工程师全能助手</h1>
-        <span class="ver-pill" id="verPill">v3.9.0</span>
+  <div class="app">
+    <!-- Elevated Header (50px) -->
+    <header class="hdr">
+      <div class="hdr-left">
+        <div class="brand">
+          <svg class="brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="aefBrandBg" x1="0" y1="0" x2="0" y2="32" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#2563EB"/>
+                <stop offset="100%" stop-color="#1D4ED8"/>
+              </linearGradient>
+            </defs>
+            <rect width="32" height="32" rx="8" fill="url(#aefBrandBg)"/>
+            <path d="M9.5 23.2L16 8.8L22.5 23.2" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M12.2 18.4H16.8" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/>
+            <circle cx="19.3" cy="18.4" r="2.2" fill="#1D4ED8" stroke="#FFFFFF" stroke-width="2"/>
+          </svg>
+          <span class="brand-name">AgentEDA</span>
+        </div>
+        <nav class="tabs" role="tablist">
+          <button class="tab-btn active" type="button" data-tab="tools">离线工具</button>
+          <button class="tab-btn" type="button" data-tab="copilot">引擎桥接</button>
+          <button class="tab-btn" type="button" data-tab="history">
+            <span>历史回退</span>
+            <span class="tab-count num" id="historyTabCount">0</span>
+          </button>
+        </nav>
       </div>
-      <div class="env-meta" id="envMeta">正在检测编辑器上下文...</div>
+      <div class="hdr-right">
+        <button class="model-pill" id="btnModelSettings" type="button" title="配置大模型 API 或本机代理">
+          <span class="model-dot" id="modelDot"></span>
+          <span class="model-label" id="modelBtnLabel">配置模型</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+        <button class="icon-btn dock-active" id="btnToggleDock" type="button" title="切换靠右停靠 / 悬浮模式">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <line x1="15" y1="3" x2="15" y2="21"></line>
+            <rect x="15" y="3" width="6" height="18" fill="currentColor" fill-opacity="0.2"></rect>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btnRefreshCtx" type="button" title="刷新当前画布状态">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
+      </div>
     </header>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab-btn active" data-tab="impedance" type="button">1. 叠层阻抗与规则灌入</button>
-      <button class="tab-btn" data-tab="preflight" type="button">2. 免费打样前检与省费</button>
-      <button class="tab-btn" data-tab="craft" type="button">3. 地孔 / 禁布区 / 丝印</button>
-      <button class="tab-btn" data-tab="schaudit" type="button">4. 原理图防呆与引脚导出</button>
-      <button class="tab-btn" data-tab="report" type="button">5. 签核定位与 AI 桥接</button>
-    </nav>
-
-    <!-- Tab 1: Impedance + IPC-2152 + One-Click Rule Injection -->
-    <section class="panel active" id="panel-impedance">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">一键识别整板高速/电源网络并灌入 PCB 规则</h2>
-            <p class="caption">自动识别 USB 90Ω、ETH/CAN/MIPI 100Ω 差分对、50Ω 射频、电源轨与 MIPI/QSPI/SDMMC/RMII 等长组，勾选后一键写入当前 PCB。</p>
-          </div>
-          <div class="controls-row">
-            <button class="btn" id="btnScanRules" type="button">扫描当前 PCB 网络</button>
-            <button class="btn btn-primary" id="btnApplyRules" type="button" disabled>灌入选中规则到 PCB</button>
+    <!-- Elevated Telemetry Strip -->
+    <div class="telemetry-wrap">
+      <div class="telemetry-card">
+        <div class="tele-left">
+          <span class="tele-dot" id="boardDocDot"></span>
+          <div class="tele-text">
+            <div class="tele-title" id="boardDocTitle">正在检测当前画布...</div>
+            <div class="tele-meta num" id="boardDocMeta">EasyEDA Pro v4.0</div>
           </div>
         </div>
-        <div id="ruleStatus" class="notice">在 PCB 页面点击「扫描当前 PCB 网络」即可预览即将创建的差分对、网络类与等长组（绝不覆盖已有规则）。</div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th style="width: 36px;"><input id="chkAllRules" type="checkbox" checked /></th>
-                <th>规则类型</th>
-                <th>规则名称</th>
-                <th>包含网络</th>
-                <th>推荐线宽 / 规格</th>
-              </tr>
-            </thead>
-            <tbody id="ruleTableBody">
-              <tr><td colspan="5" class="caption">尚未扫描网络。</td></tr>
-            </tbody>
-          </table>
+        <div style="display:flex;gap:5px;flex-shrink:0;">
+          <button class="undo-btn hidden" id="btnLoadSampleBoard" type="button" title="无需安装客户端，一键加载示例板数据体验全部离线功能">
+            <span>试玩示例板</span>
+          </button>
+          <button class="undo-btn" id="btnPullStudioProj" type="button" title="从本机 AgentEDA Studio 拉取最新工程 .epro2 到嘉立创">
+            <span>拉取工程</span>
+          </button>
+          <button class="undo-btn" id="btnUndoLast" type="button" disabled title="撤回最近一步画布操作">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 14 4 9 9 4"></polyline>
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
+            </svg>
+            <span id="undoBtnText">撤回上步</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Panel 1: Engine Bridge & Companion Portal -->
+    <section class="panel" id="panel-copilot">
+      <!-- Sub-Navigation Back Bar (always shown when chat has messages) -->
+      <div class="chat-navbar hidden" id="chatNavBar">
+        <button class="back-pill" id="btnBackHome" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="19" y1="12" x2="5" y2="12"></line>
+            <polyline points="12 19 5 12 12 5"></polyline>
+          </svg>
+          <span>返回主页</span>
+        </button>
+        <div class="nav-right-group">
+          <span class="nav-turn-badge num" id="chatTurnBadge"></span>
+          <button class="mini-btn" id="btnNewChat" type="button">新建对话</button>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">嘉立创 17 套真实叠层阻抗速查（单源同步）</h2>
-            <p class="caption" id="stackupDesc">覆盖 2/4/6 层常见免费与高速工艺叠层，数据由 AgentEDA-Flow 电磁场求解器同步导出。</p>
-          </div>
-          <label class="field">
-            选择嘉立创叠层型号
-            <select id="stackupSelect"></select>
-          </label>
-        </div>
-        <div class="kpi-grid" id="impKpis"></div>
-        <div class="table-wrap mt-12">
-          <table>
-            <thead>
-              <tr>
-                <th>阻抗目标</th>
-                <th>模式与参考间距</th>
-                <th>推荐线宽 (mil)</th>
-                <th>推荐线宽 (mm)</th>
-                <th>求解阻抗 (Ω)</th>
-              </tr>
-            </thead>
-            <tbody id="impTableBody"></tbody>
-          </table>
-        </div>
-        <div class="mt-10">
-          <div class="caption" style="margin-bottom: 6px;"><strong>50Ω RF 顶层铺铜间隙联动预警（CPWG Gap Sweep）</strong>：铺铜前核对射频微带两侧地铜间隙，避免 6 mil 紧隙把 50Ω 射频拉偏。</div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>射频线宽 (mil)</th>
-                  <th>顶层铺铜间隙 (mil)</th>
-                  <th>实算 CPWG 阻抗 (Ω)</th>
-                  <th>偏离 50Ω</th>
-                  <th>铺铜建议</th>
-                </tr>
-              </thead>
-              <tbody id="cpwgSweepBody"></tbody>
-            </table>
-          </div>
-        </div>
+      <!-- Optional Resume Bar when user returned to home while keeping prior conversation -->
+      <div class="resume-bar hidden" id="resumeChatBar" style="margin-top:8px;">
+        <span id="resumeChatText">有进行中的对话记录</span>
+        <button class="mini-btn primary" id="btnResumeChat" type="button">继续查看</button>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">IPC-2152 走线载流、铜阻与直流压降 ΔV 速算</h2>
-            <p class="caption">实时核算外层 / 内层电源主干温升与压降，提前发现电源咽喉。</p>
+      <div class="chat-stream-wrap">
+        <div class="chat-stream" id="chatStream">
+        <div class="welcome-box" id="welcomeBox">
+          <div class="welcome-hero">
+            <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 本机引擎桥接 &amp; 立创库加速</div>
+            <div class="hero-title">立创库 1 秒直连桥 + 53 工具引擎传送门</div>
+            <div class="hero-sub">配对本机 AgentEDA Studio（127.0.0.1）即可开启立创官方库反向 RPC 加速与双向 .epro2 同步；复杂多页大板建议在 Studio 大屏或 IDE MCP 中完成，再用顶部「拉取工程」一键导回。</div>
           </div>
-        </div>
-        <div class="controls-row">
-          <label class="field">线宽 (mil)<input id="ipcWidth" type="number" min="3" max="500" step="1" value="20" /></label>
-          <label class="field">走线长度 (mil)<input id="ipcLen" type="number" min="50" max="20000" step="50" value="1000" /></label>
-          <label class="field">铜厚 (oz)
-            <select id="ipcCu">
-              <option value="0.5">0.5 oz (内层)</option>
-              <option value="1.0" selected>1.0 oz (常规外层)</option>
-              <option value="2.0">2.0 oz (重铜外层)</option>
-            </select>
-          </label>
-          <label class="field">层位置
-            <select id="ipcLayer">
-              <option value="outer" selected>外层 (Top/Bottom)</option>
-              <option value="inner">内层 (Inner)</option>
-            </select>
-          </label>
-          <label class="field">允许温升 ΔT (°C)<input id="ipcDt" type="number" min="5" max="60" step="5" value="20" /></label>
-          <label class="field">负载电流 (A)<input id="ipcLoad" type="number" min="0.05" max="30" step="0.1" value="1.5" /></label>
-        </div>
-        <div class="kpi-grid mt-12" id="ipcKpis"></div>
-      </div>
-    </section>
 
-    <!-- Tab 2: Free-Prototype Pre-Flight, Paid-Via One-Click Fix, Skew & BOM Cost Saver -->
-    <section class="panel" id="panel-preflight">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">嘉立创免费打样前检、收费微孔修复 & 过孔墙反焊盘连槽体检</h2>
-            <p class="caption">核查 100×100mm 免费打样券、收费小孔（&lt;0.30mm）、盘中孔、&lt;4mil 极细走线，以及不同网孔壁距（&lt;0.254mm）与内层反焊盘连槽（邮票孔效应）。</p>
+          <div class="bridge-status-card" id="bridgeStatusCard">
+            <div class="bridge-status-row">
+              <span class="bridge-status-label" id="bridgeEngineStatus">本机引擎：未配对（纯离线工具照常可用）</span>
+              <span class="bridge-status-meta" id="bridgeRpcStatus">立创库未配对</span>
+            </div>
+            <div class="bridge-status-actions">
+              <button class="mini-btn primary" id="btnBridgeOpenSettings" type="button">配对本机引擎</button>
+              <button class="mini-btn" id="btnBridgeCopyStudioCmd" type="button">复制启动命令</button>
+            </div>
           </div>
-          <div class="controls-row">
-            <button class="btn btn-primary" id="btnScanPreflight" type="button">扫描当前 PCB 前检</button>
-            <button class="btn btn-warn" id="btnFixPaidVias" type="button" disabled>一键修复收费小孔 -> 24.2/12.1 mil</button>
-          </div>
-        </div>
-        <div id="dfmStatus" class="notice">在 PCB 页面点击「扫描当前 PCB 前检」秒出免费打样资格、收费孔与差分等长偏差报告。</div>
-        <div class="kpi-grid mt-10" id="dfmKpis"></div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>级别</th>
-                <th>规则项</th>
-                <th>目标</th>
-                <th>说明</th>
-                <th>画布定位</th>
-              </tr>
-            </thead>
-            <tbody id="dfmTableBody">
-              <tr><td colspan="5" class="caption">尚未执行扫描。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">高速差分对 & 等长组实测线长偏差体检</h2>
-            <p class="caption">自动读取当前 PCB 已建差分对与等长组线长，标出最大偏差 ΔL（mil / mm），点击高亮网络。</p>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>组类型</th>
-                <th>名称</th>
-                <th>最短 / 最长 (mil)</th>
-                <th>偏差 ΔL (mil / mm)</th>
-                <th>状态</th>
-                <th>高亮定位</th>
-              </tr>
-            </thead>
-            <tbody id="skewTableBody">
-              <tr><td colspan="6" class="caption">请先点击上方「扫描当前 PCB 前检」。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
+          <div class="action-list-card">
+            <div class="action-list-hd">引擎联动与快捷操作</div>
+            <button class="intent-card" type="button" data-intent="engine_deep_audit">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="m9 12 2 2 4-4"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">当前板 15 门禁 + PI 深度体检</span>
+                <span class="intent-sub" style="display:block;">导出 .epro2 进引擎全检（P1–P15 / 压降 / PinMux），点位号标红画布</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">立创 SMT 基础库 BOM 省费体检（SCH / PCB 通用）</h2>
-            <p class="caption">比对 51 款立创基础库阻容/二极管基准，按扩展库 ¥20/种 估算可省换料费，支持点击定位与 CSV 导出。</p>
-          </div>
-          <div class="controls-row">
-            <button class="btn btn-primary" id="btnScanBom" type="button">扫描当前文档 BOM</button>
-            <button class="btn" id="btnExportBomCsv" type="button" disabled>导出省费清单 CSV</button>
-          </div>
-        </div>
-        <div id="bomStatus" class="notice">点击「扫描当前文档 BOM」自动识别原理图或 PCB 元件。</div>
-        <div class="kpi-grid mt-10" id="bomKpis"></div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>位号</th>
-                <th>阻容值 / 名称</th>
-                <th>封装</th>
-                <th>当前料号</th>
-                <th>推荐基础库替代</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="bomTableBody">
-              <tr><td colspan="6" class="caption">尚未执行扫描。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+            <button class="intent-card" type="button" data-intent="engine_pcb_pipeline">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3"/>
+                  <path d="M7 8h4v4H7z"/>
+                  <path d="M11 10h6M13 14h4M7 16h3"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">从当前原理图一键跑 4 层规则 PCB</span>
+                <span class="intent-sub" style="display:block;">零 LLM 依赖（纯自研多层 45° 规则布线）：规划 → 布局 → 布线 → 地孔 → 丝印 → 导回 PCB</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
 
-    <!-- Tab 3: PCB Craft Toolkit (GND Stitch + Keepout + Silkscreen Doctor) -->
-    <section class="panel" id="panel-craft">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">一键免费尺规缝合地孔（GND Stitching Vias）</h2>
-            <p class="caption">读取真实焊盘尺寸、全部禁布区、板槽与内层电源铜皮窄颈保护，生成零抖动 24.2 / 12.1 mil 免费规格地孔（支持 Ctrl+Z 撤销）。</p>
-          </div>
-          <div class="controls-row">
-            <button class="btn" id="btnPreviewStitch" type="button">计算预览孔位</button>
-            <button class="btn btn-primary" id="btnApplyStitch" type="button" disabled>一键写入缝合地孔</button>
+            <button class="intent-card" type="button" data-intent="engine_reroute">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="6" cy="19" r="2.5"/>
+                  <path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/>
+                  <circle cx="18" cy="5" r="2.5"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">规则驱动重排与纯自研多层 45° 重布</span>
+                <span class="intent-sub" style="display:block;">用 board-plan + 规则路由重布当前板并导回新版本（禁用原生自动布线）</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+
+            <button class="intent-card" type="button" data-intent="engine_build_demo">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">轻量 2 层演示板联调（Carbon-A4 闭环）</span>
+                <span class="intent-sub" style="display:block;">经引擎跑通原理图 → 规则布局 → 布线 → 0-DRC 导回联调</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+
+            <button class="intent-card" type="button" data-intent="audit_and_fix">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="6" y="6" width="12" height="12" rx="2"/>
+                  <rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/>
+                  <path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">离线快修：查错并修收费孔 / 倒置丝印</span>
+                <span class="intent-sub" style="display:block;">离线即时：DRC / &lt;0.30mm 收费微孔 / 倒置丝印安全修复（可撤回）</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+
+            <button class="intent-card" type="button" data-intent="sch_pins">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <path d="m10 13-2 2 2 2"/>
+                  <path d="m14 17 2-2-2-2"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">离线快查：原理图防呆 &amp; board_pins.h</span>
+                <span class="intent-sub" style="display:block;">扫描悬空网、PinMux/视觉碰撞并生成固件引脚头文件</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
           </div>
         </div>
-        <div class="controls-row">
-          <label class="field">地网络名<input id="stNet" type="text" value="GND" style="width: 88px;" /></label>
-          <label class="field">板边间距 (mil)<input id="stPitch" type="number" min="100" max="800" step="20" value="160" style="width: 92px;" /></label>
-          <label class="field">板边退距 (mil)<input id="stInset" type="number" min="45" max="200" step="5" value="60" style="width: 92px;" /></label>
-          <label class="field">避障净空 (mil)<input id="stClear" type="number" min="10" max="60" step="2" value="16" style="width: 92px;" /></label>
-          <label class="field">内区网格距 (mil)<input id="stIntPitch" type="number" min="140" max="600" step="20" value="180" style="width: 96px;" /></label>
-          <label class="field">阵列排布
-            <select id="stGridStyle">
-              <option value="ortho" selected>尺规正交矩阵 (零抖动)</option>
-              <option value="staggered">交错蜂窝点阵</option>
-            </select>
-          </label>
-          <label class="check-inline"><input id="stIncludeInterior" type="checkbox" checked />同时生成内区地孔阵</label>
         </div>
-        <div id="stitchStatus" class="notice mt-10">先点击「计算预览孔位」查看可安全放置的地孔数量，确认无误后再一键写入。</div>
+        <button class="scroll-bottom-btn hidden" id="btnScrollBottom" type="button" title="回到底部并恢复自动跟随">↓ 回到底部</button>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">晶振 / 功率电感 L1 禁铺铜框生成器（ST AN2867 / TI SLVA477）</h2>
-            <p class="caption">仅在 TopLayer (1) 建锁定 no-pours 禁铺铜框，严保 L2_GND (15) 100% 实心法拉第屏蔽层不被误挖空。</p>
+      <!-- Elevated Composer Card -->
+      <div class="composer-wrap">
+        <div class="engine-bar" id="engineStatusBar">
+          <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+            <span class="engine-stage-pill" id="engineStagePill">阶段：需求</span>
+            <span class="jlc-speed-pill" id="jlcBridgePill" title="嘉立创官方库直连反向RPC状态">立创库待机</span>
           </div>
-          <div class="controls-row">
-            <button class="btn" id="btnScanKeepout" type="button">识别晶振与功率电感</button>
-            <button class="btn btn-primary" id="btnApplyAllKeepout" type="button" disabled>批量生成全部 L1 禁铺铜框</button>
-          </div>
-        </div>
-        <div id="keepoutStatus" class="notice">点击「识别晶振与功率电感」列出当前 PCB 的 X* 晶振与 L* 电感（支持外扩裕量设置）。</div>
-        <div class="controls-row mt-10">
-          <label class="field">外扩裕量 (mil)<input id="koMargin" type="number" min="6" max="40" step="2" value="14" style="width: 96px;" /></label>
-        </div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>位号</th>
-                <th>类型与器件名</th>
-                <th>包围盒 (mil)</th>
-                <th>建议规则</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="keepoutTableBody">
-              <tr><td colspan="5" class="caption">尚未扫描。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">丝印医生（倒置锚点防压盘扶正 & 底层镜像修复）</h2>
-            <p class="caption">抓出倒置位号（含 V4 锚点补偿，扶正不压焊盘）、底层 L4 错误 mirror=true 与字高/线宽过小问题，支持一键修复。</p>
-          </div>
-          <div class="controls-row">
-            <button class="btn" id="btnScanSilk" type="button">扫描 PCB 丝印</button>
-            <button class="btn btn-primary" id="btnFixSilk" type="button" disabled>一键扶正 & 修镜像</button>
+          <div class="mode-pills" role="group" aria-label="引擎模式">
+            <button class="mode-pill active" type="button" data-engine-mode="free">自由协驾</button>
+            <button class="mode-pill" type="button" data-engine-mode="strict">严审把关</button>
           </div>
         </div>
-        <div class="controls-row">
-          <label class="field">最小字高门槛 (mil)<input id="silkMinFont" type="number" min="16" max="60" step="2" value="22" style="width: 100px;" /></label>
-          <label class="field">最小线宽门槛 (mil)<input id="silkMinStroke" type="number" min="3.0" max="10" step="0.2" value="3.8" style="width: 100px;" /></label>
-        </div>
-        <div id="silkStatus" class="notice mt-10">点击「扫描 PCB 丝印」检查丝印可读性。</div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>问题类型</th>
-                <th>丝印内容</th>
-                <th>当前角度 / 字高 / 线宽</th>
-                <th>说明</th>
-                <th>定位</th>
-              </tr>
-            </thead>
-            <tbody id="silkTableBody">
-              <tr><td colspan="5" class="caption">尚未执行扫描。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">双面端子丝印一键放大对中（PLC / 排针共线对齐）</h2>
-            <p class="caption">匹配边缘端子（CN/J/TB/P）与周边顶/底层自由丝印（X0~X9、Y0~Y5、GND、24V+ 等），修正移位偏移、统一 L4 镜像并按引脚中心放大共线对齐。</p>
-          </div>
-          <div class="controls-row">
-            <button class="btn" id="btnScanTermSilk" type="button">扫描端子丝印偏差</button>
-            <button class="btn btn-primary" id="btnApplyTermSilk" type="button" disabled>一键放大对中写入</button>
+        <div class="composer-card">
+          <textarea id="chatInput" placeholder="输入局部修改或轻量建板指令（复杂多页大板建议在 Studio 大屏运行后点「拉取工程」导回）..."></textarea>
+          <div class="composer-bar">
+            <div class="auto-toggles-row">
+              <label class="auto-toggle" title="引擎生成/重布完成后自动导出 .epro2 并导入嘉立创打开">
+                <input type="checkbox" id="chkAutoImport" checked />
+                <span>编完自动导回</span>
+              </label>
+              <label class="auto-toggle" title="导回原理图后自动在画布逐模块缩放巡游（只读无弹窗）">
+                <input type="checkbox" id="chkLiveDraw" />
+                <span>导回模块巡游</span>
+              </label>
+            </div>
+            <div class="composer-btns">
+              <button class="btn danger hidden" id="btnStopRun" type="button" style="height:28px;">停止</button>
+              <button class="btn primary" id="btnSendChat" type="button" style="height:28px;padding:0 13px;">
+                <span>发送</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="22" y1="2" x2="11" y2="13"></line>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
-        <div class="controls-row">
-          <label class="field">目标字高 (mil)<input id="termSilkFont" type="number" min="28" max="64" step="2" value="46" style="width: 96px;" /></label>
-          <label class="field">目标线宽 (mil)<input id="termSilkStroke" type="number" min="4.5" max="10" step="0.5" value="7.5" style="width: 96px;" /></label>
-          <label class="field">外框退距 (mil)<input id="termSilkGap" type="number" min="10" max="40" step="2" value="18" style="width: 96px;" /></label>
-        </div>
-        <div id="termSilkStatus" class="notice mt-10">点击「扫描端子丝印偏差」核查接线端子与引脚标识的对中误差与字号。</div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>端子 / 引脚</th>
-                <th>层</th>
-                <th>丝印内容</th>
-                <th>偏心漂移 / 字高变化</th>
-                <th>定位</th>
-              </tr>
-            </thead>
-            <tbody id="termSilkTableBody">
-              <tr><td colspan="5" class="caption">尚未执行端子丝印扫描。</td></tr>
-            </tbody>
-          </table>
-        </div>
+        <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
       </div>
     </section>
 
-    <!-- Tab 4: Schematic Typo/Physics Auditor + C11 board_pins.h Exporter -->
-    <section class="panel" id="panel-schaudit">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">原理图网名拼写防呆 & 硬件基础体检（跨页全扫描）</h2>
-            <p class="caption">抓出单端悬空网、编辑距离 &lt;= 2 疑似拼错网名对（如 UART_TX vs UART_TXD）、Type-C CC 5.1kΩ、I2C 上拉与缺失 LCSC 料号。</p>
+    <!-- Panel 2: Zero-Config Offline 4-in-1 Toolbox (Default Active View) -->
+    <section class="panel active" id="panel-tools">
+      <div class="scroll-body">
+        <div class="welcome-hero">
+          <div class="hero-eyebrow">AgentEDA v4.0 · 纯离线零配置即用</div>
+          <div class="hero-title">随手体检、阻抗与工艺救火箱</div>
+          <div class="hero-sub">无需 Python、无需 API Key、零外网请求即可直接使用，每次画布修改均自动记入「历史回退」。</div>
+        </div>
+        <!-- Card 0: Live Selection Inspector (follow canvas click, zero network) -->
+        <div class="card" id="selInspectorCard">
+          <div class="sel-compact-bar">
+            <div style="min-width:0;flex:1;">
+              <div class="card-title" style="font-size:12.5px;" id="selTitle">画布选中件透视</div>
+              <div class="card-sub" id="selSubtitle" style="margin-top:1px;">在原理图或 PCB 点选任意器件 / 焊盘 / 走线即可实时解读</div>
+            </div>
+            <button class="mini-btn" id="btnRefreshSel" type="button">刷新选中</button>
           </div>
-          <div class="controls-row">
-            <button class="btn btn-primary" id="btnScanSch" type="button">全页扫描原理图</button>
+          <div id="selDetailBody" class="hidden" style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+              <span class="sev-tag sev-pass hidden" id="selBomBadge"></span>
+              <span class="mono" style="font-size:10.5px;color:var(--aef-ink-3);" id="selMetricsText"></span>
+            </div>
+            <div class="sel-pin-grid" id="selPinGrid"></div>
+            <ul class="sel-note-list" id="selNoteList"></ul>
+            <div class="btn-row">
+              <button class="btn" id="btnSelHighlightNet" type="button" disabled>高亮同网</button>
+              <button class="btn" id="btnSelCrossProbe" type="button" disabled>图↔板跨探针</button>
+            </div>
           </div>
         </div>
-        <div id="schStatus" class="notice">请在原理图标签页点击「全页扫描原理图」开始检查（大型多页原理图约需 1–3 秒读取引脚网表）。</div>
-        <div class="kpi-grid mt-10" id="schKpis"></div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>级别</th>
-                <th>检查项</th>
-                <th>涉及引脚 / 位号</th>
-                <th>问题描述与纠错建议</th>
-                <th>画布定位</th>
-              </tr>
-            </thead>
-            <tbody id="schTableBody">
-              <tr><td colspan="5" class="caption">尚未执行原理图扫描。</td></tr>
-            </tbody>
-          </table>
+        <!-- Card 1: Audit + Apple-Health Circular Score Ring -->
+        <div class="card">
+          <div class="card-hdr">
+            <div>
+              <div class="card-title">1. 一键体检 &amp; 安全修板</div>
+              <div class="card-sub">查 DRC、收费微孔(&lt;0.30mm)、倒置丝印与基础库省费</div>
+            </div>
+            <button class="btn primary" id="btnToolAudit" type="button">一键体检</button>
+          </div>
+          <div class="score-hero">
+            <div class="ring-box">
+              <svg viewBox="0 0 48 48" width="56" height="56" aria-hidden="true">
+                <circle cx="24" cy="24" r="20" fill="none" stroke="#E2E8F0" stroke-width="4.5"></circle>
+                <circle id="toolRingProgress" cx="24" cy="24" r="20" fill="none" stroke="#CBD5E1" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="125.66" stroke-dashoffset="125.66" transform="rotate(-90 24 24)"></circle>
+              </svg>
+              <div class="ring-center num" id="toolRingText">-</div>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi-cell">
+                <div class="kpi-lbl">评级</div>
+                <div class="kpi-val" id="toolScore">-</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-lbl">预计可省</div>
+                <div class="kpi-val" id="toolSavings">-</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-lbl">待修项</div>
+                <div class="kpi-val" id="toolIssues">-</div>
+              </div>
+            </div>
+          </div>
+          <div class="radar-wrap" id="toolRadarWrap"></div>
+          <div class="notice hidden" id="toolAuditNotice"></div>
+          <div class="findings-list" id="toolFindingsList"></div>
+          <div class="btn-row">
+            <button class="btn" id="btnToolFixSafe" type="button">修收费孔与丝印</button>
+            <button class="btn" id="btnToolMarkCanvas" type="button">画布标红</button>
+            <button class="btn" id="btnToolImportReport" type="button" title="导入任意 agent-eda CLI/MCP 输出的 JSON 报告在画布定位与标红（无需启动 Studio）">导入报告定位</button>
+            <button class="btn" id="btnToolExportHtml" type="button">导出离线报告</button>
+            <button class="btn" id="btnToolClearMark" type="button">清除标红</button>
+            <input type="file" id="inpToolImportReport" accept=".json,application/json" class="hidden" />
+          </div>
         </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
+        <!-- Card 2: Impedance Quick Calc -->
+        <div class="card">
           <div>
-            <h2 class="card-title">一键导出 C11 <code>board_pins.h</code> 与 Markdown 引脚总表</h2>
-            <p class="caption">先执行上方「全页扫描原理图」，再选择任意主控/大芯片 (&gt;=16 脚)，即时生成嵌入式固件可直接引用的引脚定义头文件。</p>
+            <div class="card-title">2. 阻抗线宽速算 &amp; 写规则</div>
+            <div class="card-sub" id="impCardSub">22 套嘉立创真实叠层单源同步</div>
           </div>
-          <div class="controls-row">
-            <label class="field">
-              选择目标芯片
-              <select id="mcuSelect" style="min-width: 210px;"></select>
-            </label>
-            <button class="btn btn-primary" id="btnCopyHeader" type="button" disabled>复制 board_pins.h</button>
-            <button class="btn" id="btnSaveHeader" type="button" disabled>下载 .h 文件</button>
-            <button class="btn" id="btnCopyPinMd" type="button" disabled>复制 Markdown 表</button>
+          <select id="stackupSelect" aria-label="选择嘉立创叠层"></select>
+          <div class="seg-group" id="impModeGroup">
+            <button class="seg-btn active" type="button" data-sim-mode="cpwg">50Ω CPWG</button>
+            <button class="seg-btn" type="button" data-sim-mode="diff90">90Ω USB</button>
+            <button class="seg-btn" type="button" data-sim-mode="diff100">100Ω ETH</button>
+          </div>
+          <div class="big-readout">
+            <span class="big-num num" id="impWidthMil">- mil</span>
+            <span class="big-sub num" id="impWidthMeta">- mm · - Ω</span>
+          </div>
+          <div class="svg-box" id="stackupSvgWrap"></div>
+          <div class="slider-row">
+            <span>线宽微调</span>
+            <input type="range" id="simWidthSlider" min="3.5" max="45" step="0.1" value="13.0" />
+            <span class="mono" id="simWidthVal" style="width:58px;text-align:right;">13.0 mil</span>
+          </div>
+          <div class="notice hidden" id="impNotice"></div>
+          <button class="btn primary full" id="btnInjectRules" type="button">一键灌入当前 PCB 规则</button>
+        </div>
+
+        <!-- Card 3: Quick Craft Helpers -->
+        <div class="card">
+          <div>
+            <div class="card-title">3. 工艺快捷助手</div>
+            <div class="card-sub">默认免费工艺参数，每次执行自动记入「历史回退」</div>
+          </div>
+          <div class="craft-list">
+            <div class="quick-row">
+              <span class="icon-well sm" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg>
+              </span>
+              <div class="quick-row-text">
+                <div class="quick-row-title">生成缝合地孔 (12/20mil 免费孔)</div>
+                <div class="quick-row-sub">沿板框四周按 200mil 间距打 GND 过孔</div>
+              </div>
+              <button class="btn" id="btnQuickStitch" type="button">执行</button>
+            </div>
+            <div class="quick-row">
+              <span class="icon-well sm" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="m9 15 6-6"/></svg>
+              </span>
+              <div class="quick-row-text">
+                <div class="quick-row-title">晶振/电感加 L1 禁铺区</div>
+                <div class="quick-row-sub">识别 Y/X/L 器件并在顶层生成禁铺铜框</div>
+              </div>
+              <button class="btn" id="btnQuickKeepout" type="button">执行</button>
+            </div>
+            <div class="quick-row">
+              <span class="icon-well sm" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.42 0l8.58-8.58a1 1 0 0 0 0-1.42z"/><circle cx="7" cy="7" r="1.2" fill="currentColor" stroke="none"/></svg>
+              </span>
+              <div class="quick-row-text">
+                <div class="quick-row-title">排针语义丝印标脚</div>
+                <div class="quick-row-sub">给排针/端子外侧自动标注 GND/5V/TX/RX</div>
+              </div>
+              <button class="btn" id="btnQuickHeaderSilk" type="button">执行</button>
+            </div>
+          </div>
+          <div class="notice hidden" id="craftNotice" style="margin-top:10px;"></div>
+        </div>
+
+        <!-- Card 4: Schematic Audit & board_pins.h -->
+        <div class="card">
+          <div class="card-hdr">
+            <div>
+              <div class="card-title">4. 原理图防呆 &amp; 导 board_pins.h</div>
+              <div class="card-sub">查单端悬空、拼写相似误写并生成固件宏定义</div>
+            </div>
+            <button class="btn primary" id="btnToolScanSch" type="button">扫描原理图</button>
+          </div>
+          <div class="notice hidden" id="schNotice"></div>
+          <div class="svg-box hidden" id="schPowerTreeWrap" style="margin-top:8px;"></div>
+          <pre class="pins-preview hidden" id="pinsPreview"></pre>
+          <div class="btn-row">
+            <button class="btn" id="btnCopyPins" type="button" disabled>复制头文件</button>
+            <button class="btn" id="btnExportPins" type="button" disabled>导出 board_pins.h</button>
           </div>
         </div>
-        <div class="cmd-box" id="pinHeaderPreview">/* 请先在原理图页点击上方「全页扫描原理图」加载芯片引脚... */</div>
+
+        <!-- Card 5: Offline Hardware Micro-Calculators -->
+        <div class="card" id="calcCard">
+          <div>
+            <div class="card-title">5. 硬件实用速算器</div>
+            <div class="card-sub">纯离线随手算：IPC-2152 载流、Buck 反馈/分压、LED 限流电阻</div>
+          </div>
+          <div class="seg-group" id="calcModeGroup">
+            <button class="seg-btn active" type="button" data-calc-mode="ipc">载流温升</button>
+            <button class="seg-btn" type="button" data-calc-mode="divider">反馈/分压</button>
+            <button class="seg-btn" type="button" data-calc-mode="led">LED 限流</button>
+          </div>
+          <div id="calcPaneIpc" class="calc-grid">
+            <div class="field"><label for="calcIpcW">线宽 (mil)</label><input id="calcIpcW" type="number" min="2" step="1" value="20" /></div>
+            <div class="field"><label for="calcIpcL">长度 (mil)</label><input id="calcIpcL" type="number" min="10" step="100" value="1000" /></div>
+            <div class="field"><label for="calcIpcCu">铜厚 (oz)</label><input id="calcIpcCu" type="number" min="0.5" step="0.5" value="1" /></div>
+            <div class="field"><label for="calcIpcDt">允许温升 (°C)</label><input id="calcIpcDt" type="number" min="5" step="5" value="20" /></div>
+          </div>
+          <div id="calcPaneDiv" class="calc-grid hidden">
+            <div class="field"><label for="calcDivMode">模式</label><select id="calcDivMode"><option value="fb">Buck/LDO 反馈 (Vref)</option><option value="div">普通电阻分压 (Vin)</option></select></div>
+            <div class="field"><label for="calcDivVin" id="calcDivVinLbl">Vref (V)</label><input id="calcDivVin" type="number" min="0.1" step="0.1" value="0.6" /></div>
+            <div class="field"><label for="calcDivRtop">上拉 R1 (kΩ)</label><input id="calcDivRtop" type="number" min="0.1" step="1" value="100" /></div>
+            <div class="field"><label for="calcDivRbot">下拉 R2 (kΩ)</label><input id="calcDivRbot" type="number" min="0.1" step="1" value="22" /></div>
+          </div>
+          <div id="calcPaneLed" class="calc-grid hidden">
+            <div class="field"><label for="calcLedVin">供电 Vin (V)</label><input id="calcLedVin" type="number" min="1" step="0.1" value="5.0" /></div>
+            <div class="field"><label for="calcLedVf">灯珠 Vf (V)</label><input id="calcLedVf" type="number" min="0.5" step="0.1" value="2.0" /></div>
+            <div class="field"><label for="calcLedIf">目标电流 (mA)</label><input id="calcLedIf" type="number" min="0.5" step="1" value="10" /></div>
+            <div class="field"><label>说明</label><div class="card-sub" style="padding-top:6px;">自动对齐标准 E24</div></div>
+          </div>
+          <div class="calc-out-box">
+            <span class="big-num num" style="font-size:18px;" id="calcMainOut">-</span>
+            <span class="big-sub num" id="calcSubOut">-</span>
+          </div>
+        </div>
+        <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
       </div>
     </section>
 
-    <!-- Tab 5: Signoff JSON Locator + AI Context Bridge -->
-    <section class="panel" id="panel-report">
-      <div class="card">
-        <div class="card-head">
+    <!-- Panel 3: Dedicated Rollback & Checkpoint Timeline -->
+    <section class="panel" id="panel-history">
+      <div class="scroll-body">
+        <div class="card">
           <div>
-            <h2 class="card-title">AgentEDA-Flow 签核报告 JSON 画布飞检定位</h2>
-            <p class="caption">拖入本地 <code>review</code> / <code>signoff</code> / <code>pcb-audit</code> / <code>tapeout-signoff</code> / <code>sch-audit</code> 输出的 JSON，点击问题直飞画布居中选中。</p>
+            <div class="card-title">画布操作回退中心</div>
+            <div class="card-sub">每次布局、贴脚、布线与修复都会自动记录快照，支持逐级回退或一键还原至操作前状态。</div>
           </div>
-          <button class="btn btn-sm" id="btnClearMarkers" type="button">清除画布指示标记</button>
+          <div class="btn-row">
+            <button class="btn primary" id="btnHistUndoLast" type="button" disabled>撤回最近一步</button>
+            <button class="btn danger" id="btnHistRevertAll" type="button" disabled>全部恢复初始</button>
+          </div>
+          <button class="btn full" id="btnHistNativeUndo" type="button">执行嘉立创原生撤回 (Ctrl+Z)</button>
+          <div class="notice hidden" id="historyNotice"></div>
         </div>
-        <div class="dropzone" id="reportDrop">
-          <div style="font-weight: 700; color: var(--ink-1); margin-bottom: 4px;">点击选择或拖拽 AgentEDA-Flow 签核报告 <code>.json</code> 文件到此处</div>
-          <div class="caption">纯本地前端读取，不上传任何数据 · 自动识别位号（如 U1 / R12 / C24 / X1）并在画布选中聚焦</div>
-          <input id="reportFile" type="file" accept=".json,application/json" style="display:none;" />
-        </div>
-        <div id="reportStatus" class="notice mt-10">等待导入 JSON 报告。</div>
-        <div class="kpi-grid mt-10" id="reportKpis"></div>
-        <div class="table-wrap mt-10">
-          <table>
-            <thead>
-              <tr>
-                <th>级别</th>
-                <th>门禁项</th>
-                <th>涉及位号</th>
-                <th>问题描述</th>
-                <th>画布定位</th>
-              </tr>
-            </thead>
-            <tbody id="reportTableBody">
-              <tr><td colspan="5" class="caption">尚未导入报告。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">一键提取当前板 AI 诊断上下文（联动 AgentEDA-Flow MCP）</h2>
-            <p class="caption">汇总当前打开的板框、层数、器件数、差分/电源网分类与待修项，复制给 AI Agent 直接生成 board-plan.json 或排障。</p>
-          </div>
-          <div class="controls-row">
-            <button class="btn btn-primary" id="btnGenAiContext" type="button">提取当前板上下文</button>
-            <button class="btn" id="btnCopyAiContext" type="button" disabled>复制 AI 上下文</button>
+        <div id="historyList" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="history-empty">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"></circle>
+              <polyline points="12 7 12 12 15 15"></polyline>
+            </svg>
+            <div>暂无画布修改记录</div>
+            <div style="font-size:11px;color:var(--aef-ink-4);">当你执行布局、去耦贴脚、扇出、布线或工艺修复后，每一步都会自动出现在这里支持回退。</div>
           </div>
         </div>
-        <div class="cmd-box" id="aiContextBox">点击「提取当前板上下文」自动采集当前打开文档的结构化工程摘要...</div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">联动 AgentEDA-Flow CLI / MCP 主引擎</h2>
-            <p class="caption">完整 AI 原理图自动构建、Carbon 分层布局、四层混合布线与四源光绘签核请通过主仓库运行：</p>
-          </div>
-          <button class="btn btn-sm" id="btnCopyCmd" type="button">复制快速接入命令</button>
-        </div>
-        <div class="cmd-box" id="cliSnippet">git clone https://github.com/linxi27667/agent-eda-flow.git
-cd agent-eda-flow &amp;&amp; uv sync
-uv run agent-eda review --path &lt;你的工程目录&gt; --out-dir out/review --json &gt; out/review_report.json
-uv run agent-eda mcp-install --client cursor</div>
+        <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
       </div>
     </section>
+  </div>
 
-    <footer class="footer">
-      <span>AgentEDA-Flow Companion · MIT License · 零外部权限纯离线运行</span>
-      <span class="mono">github.com/linxi27667/agent-eda-flow</span>
-    </footer>
+  <!-- Settings Modal -->
+  <div class="modal-mask" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-hdr">
+        <span class="modal-title" id="settingsTitle">AgentEDA 引擎配对</span>
+        <button class="icon-btn" id="btnCloseSettings" type="button" aria-label="关闭设置">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="mode-switch">
+        <button class="mode-opt active" type="button" data-conn-mode="proxy">本机引擎桥接（推荐 · 库加速 + 53 工具）</button>
+        <button class="mode-opt" type="button" data-conn-mode="direct">离线微修直连 API（可选）</button>
+      </div>
+
+      <div id="directFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
+        <div class="field">
+          <label for="cfgPreset">模型预设</label>
+          <select id="cfgPreset"></select>
+        </div>
+        <div class="field">
+          <label for="cfgBaseUrl">API 地址 (Base URL)</label>
+          <input id="cfgBaseUrl" type="url" placeholder="https://api.deepseek.com/v1" />
+        </div>
+        <div class="field">
+          <label for="cfgApiKey">API Key（仅保存在本机扩展配置）</label>
+          <input id="cfgApiKey" type="password" placeholder="sk-..." autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="cfgModel">模型名 (Model)</label>
+          <input id="cfgModel" type="text" placeholder="deepseek-chat" />
+        </div>
+        <div class="notice">直连模式仅提供离线审计与微修复，无法调用 Carbon-A4 原理图编译器与规则布线引擎；推荐使用「本机引擎」。</div>
+      </div>
+
+      <div id="proxyFields" style="display:flex;flex-direction:column;gap:9px;">
+        <div class="field">
+          <label for="cfgStudioUrl">本机 Studio 地址</label>
+          <input id="cfgStudioUrl" type="url" placeholder="http://127.0.0.1:18432" />
+        </div>
+        <div class="field">
+          <label for="cfgStudioToken">配对令牌 (X-AEF-Token)</label>
+          <input id="cfgStudioToken" type="password" placeholder="从 Studio 启动日志复制" autocomplete="off" />
+        </div>
+        <div class="btn-row">
+          <button class="btn" id="btnScanStudio" type="button">自动扫描本机</button>
+          <button class="btn" id="btnCopyEngineCmd" type="button">复制引擎启动命令</button>
+        </div>
+        <label class="auto-toggle">
+          <input type="checkbox" id="cfgUseStudioProfile" checked />
+          <span>直接复用本机 Studio 已配置的模型（推荐）</span>
+        </label>
+        <div id="studioProfileSelectWrap" class="field">
+          <label for="cfgStudioProfileSelect">当前引擎模型档位（切换即同步 Studio）</label>
+          <select id="cfgStudioProfileSelect" aria-label="选择 Studio 模型档位">
+            <option value="">配对后自动加载...</option>
+          </select>
+        </div>
+        <div id="proxyOverrideFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">
+          <div class="field">
+            <label for="cfgProxyBaseUrl">覆盖 API 地址（可选）</label>
+            <input id="cfgProxyBaseUrl" type="url" placeholder="https://..." />
+          </div>
+          <div class="field">
+            <label for="cfgProxyApiKey">覆盖 API Key（可选）</label>
+            <input id="cfgProxyApiKey" type="password" placeholder="sk-..." autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="cfgProxyModel">覆盖模型名（可选）</label>
+            <input id="cfgProxyModel" type="text" placeholder="留空则跟随 Studio" />
+          </div>
+        </div>
+        <div class="notice">连接本机 Python 引擎驱动 53 个确定性工具（Carbon-A4 原理图、规则布局、纯自研多层 45° 规则布线、P1–P15 审计与原生 DRC），支持双向 `.epro2` 同步。</div>
+      </div>
+
+      <details class="setup-wizard" id="setupWizardDetails">
+        <summary>一键配置本机环境 &amp; IDE MCP（可选）</summary>
+        <div class="setup-wizard-body">
+          <select id="setupTargetSelect" aria-label="选择配置目标">
+            <option value="win_setup">Windows 一键脚本 (scripts/setup.ps1)</option>
+            <option value="unix_setup">macOS / Linux 脚本 (scripts/setup.sh)</option>
+            <option value="antigravity">Antigravity MCP 配置</option>
+            <option value="cursor">Cursor MCP 配置</option>
+            <option value="claude">Claude Code / Desktop MCP 配置</option>
+            <option value="codex">Codex CLI MCP 配置</option>
+            <option value="workbuddy">WorkBuddy MCP 配置</option>
+          </select>
+          <div class="card-sub" id="setupTargetHint"></div>
+          <pre class="snippet-pre" id="setupSnippetPre"></pre>
+          <button class="btn" id="btnCopySetupSnippet" type="button">复制配置</button>
+        </div>
+      </details>
+
+      <div class="notice hidden" id="settingsTestResult"></div>
+      <div class="btn-row">
+        <button class="btn" id="btnSwitchToProxy" type="button" style="display:none;">切到本机代理</button>
+        <button class="btn" id="btnTestConn" type="button">测试连接</button>
+        <button class="btn primary" id="btnSaveSettings" type="button">保存并关闭</button>
+      </div>
+    </div>
   </div>
 
   <script src="./catalog_data.js"></script>

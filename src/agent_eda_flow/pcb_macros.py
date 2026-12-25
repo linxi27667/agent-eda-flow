@@ -22,11 +22,18 @@ import re
 from collections import deque
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, point_in_polygon
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    distance_point_to_polygon_edges,
+    point_in_polygon,
+    polygon_signed_area,
+)
 from .pcb_audit import is_hv_net_name
 
 _GLOBAL_POWER_RE = re.compile(
-    r"^(GND|AGND|PGND|DGND|VSS|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|3V3|5V|12V|24V|1V8|1V2|3V3_.*|5V_.*|1V8_.*)$",
+    r"^(GND|AGND|PGND|DGND|VSS|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|\+?3V3|\+?5V|\+?12V|\+?24V|\+?1V8|\+?1V2|\+?2V5|\+?3V8|\+?3\.3V|\+?3V3_.*|\+?5V_.*|\+?1V8_.*|\+?1V2_.*)$",
     re.IGNORECASE,
 )
 _MODERN_ASYM_CONN_RE = re.compile(
@@ -130,6 +137,182 @@ def _is_global_rail(net: str) -> bool:
     if _LOCAL_REG_SIG_RE.search(net):
         return False
     return bool(_GLOBAL_POWER_RE.match(net))
+
+
+_EDGE_OVERHANG_META_RE = re.compile(
+    r"(TYPE[-_ ]?C|USB[-_ ]?C|USB_C|MICRO[-_ ]?USB|HDMI|RJ45|HR9111|SMA[-_ ]?[KJM]?|SMA[-_ ]?RF|"
+    r"U\.?FL|IPEX|TF[-_ ]?0|KH[-_ ]?TF|MICROSD|SD[-_ ]?CARD|AUDIO|PJ[-_ ]?3|3\.5MM|PHONE[-_ ]?JACK|"
+    r"DC[-_ ]?00|DC[-_ ]?JACK|BARREL|SIDE[-_ ]?TACT|RIGHT[-_ ]?ANGLE|TS[-_ ]?1|KFC|SKRT|TACT|"
+    r"FPC|FFC|AFA07|PH2\.?0|XH2\.?54|JST|XT30|XT60|KF301|WJ2EDG|WJ15EDG|2EDG|SFP|QSFP|"
+    r"DISPLAYPORT|VGA|DB9|RS232|BNC|NANO[-_ ]?SIM|SIM[-_ ]?CARD|SIM[-_ ]?SLOT|CONN[-_ ]?TH|HDR[-_ ]?RA)",
+    re.IGNORECASE,
+)
+_NON_OVERHANG_REF_RE = re.compile(
+    r"^(U|R|C|L|D|Q|F|X|Y|LED|TVS|RV|RLY|TP|MARK|FID|FB|ZD|MH|M3|HOLE)\d+",
+    re.IGNORECASE,
+)
+
+
+def is_edge_overhang_allowed_component(des: str, comp: PcbComponent) -> bool:
+    """Return True for right-angle / edge-launch connectors & side switches allowed to overhang <= 180 mil off board edge."""
+    ud = (des or "").strip().upper()
+    if ud.startswith(("CN", "J", "USB", "HDMI", "RJ", "SMA", "TF", "CON", "TB", "ANT", "RF", "FPC", "JACK", "AUD", "SIM", "SW")):
+        # Exclude internal jumpers (`JP*`) only if clearly non-edge? Keep `J*` and `CN*` allowed, exclude `R*`/`C*`/`U*`/`D*`!
+        return True
+    if _NON_OVERHANG_REF_RE.match(ud):
+        return False
+    meta = f"{comp.mpn} {comp.value} {comp.footprint_name}".upper()
+    return bool(_EDGE_OVERHANG_META_RE.search(meta))
+
+
+def _seg_to_rect_dist(
+    ax: float, ay: float, bx: float, by: float, rx1: float, ry1: float, rx2: float, ry2: float
+) -> float:
+    """Exact minimum Euclidean distance between segment `(ax,ay)-(bx,by)` and axis-aligned rect `[rx1,ry1,rx2,ry2]`."""
+    def _pt_rect(px: float, py: float) -> float:
+        dx = max(0.0, rx1 - px, px - rx2)
+        dy = max(0.0, ry1 - py, py - ry2)
+        return math.hypot(dx, dy)
+
+    # Check if segment intersects rect via Liang-Barsky clipping
+    dx, dy = bx - ax, by - ay
+    t0, t1 = 0.0, 1.0
+    intersects = True
+    for p, q in ((-dx, ax - rx1), (dx, rx2 - ax), (-dy, ay - ry1), (dy, ry2 - ay)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                intersects = False
+                break
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    intersects = False
+                    break
+                t0 = max(t0, r)
+            else:
+                if r < t0:
+                    intersects = False
+                    break
+                t1 = min(t1, r)
+    if intersects and t0 <= t1:
+        return 0.0
+    best = min(_pt_rect(ax, ay), _pt_rect(bx, by))
+    l2 = dx * dx + dy * dy
+    for cx, cy in ((rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)):
+        if l2 > 1e-12:
+            t = max(0.0, min(1.0, ((cx - ax) * dx + (cy - ay) * dy) / l2))
+            d = math.hypot(cx - (ax + t * dx), cy - (ay + t * dy))
+        else:
+            d = math.hypot(cx - ax, cy - ay)
+        if d < best:
+            best = d
+    return best
+
+
+def check_component_board_containment(
+    des: str,
+    comp: PcbComponent,
+    b: tuple[float, float, float, float],
+    outline_poly: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+    *,
+    edge_overhang_allow: bool = True,
+    max_overhang_mil: float = 180.0,
+) -> tuple[bool, bool, float]:
+    """Check whether component `des` with world bbox `b` lies legally inside `outline_poly` (or validly overhangs edge).
+
+    Returns `(is_onboard, is_edge_overhanging, max_outside_mil)`.
+    """
+    bx1, by1, bx2, by2 = board_bbox
+    poly = outline_poly if len(outline_poly) >= 3 else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    mx, my = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
+    sample_pts = (
+        (b[0], b[1]),
+        (b[2], b[1]),
+        (b[2], b[3]),
+        (b[0], b[3]),
+        (mx, b[1]),
+        (mx, b[3]),
+        (b[0], my),
+        (b[2], my),
+        (mx, my),
+    )
+    max_out = 0.0
+    corners_in = 0
+    for idx_s, (px, py) in enumerate(sample_pts):
+        if point_in_polygon(px, py, poly, eps=1.5):
+            if idx_s < 4:
+                corners_in += 1
+            continue
+        d_out = distance_point_to_polygon_edges(px, py, poly)
+        if d_out > max_out:
+            max_out = d_out
+    if max_out <= 1.5:
+        return (True, False, 0.0)
+    if edge_overhang_allow and is_edge_overhang_allowed_component(des, comp):
+        if max_out <= max_overhang_mil + 0.5:
+            # Verify component is physically docked to the board (not floating completely detached outside!)
+            pads_on = sum(1 for p in comp.pads if point_in_polygon(p.x, p.y, poly, eps=25.0))
+            anchored_on_board = (
+                corners_in >= 1
+                or point_in_polygon(mx, my, poly, eps=35.0)
+                or (bool(comp.pads) and pads_on * 2 >= len(comp.pads))
+            )
+            if anchored_on_board:
+                return (True, True, round(max_out, 2))
+    return (False, False, round(max_out, 2))
+
+
+def _bbox_dist_to_outline_edges(
+    b: tuple[float, float, float, float],
+    outline_poly: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+) -> float:
+    bx1, by1, bx2, by2 = board_bbox
+    poly = outline_poly if len(outline_poly) >= 3 else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    n = len(poly)
+    best = float("inf")
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        d = _seg_to_rect_dist(ax, ay, bx, by, b[0], b[1], b[2], b[3])
+        if d < best:
+            best = d
+            if best <= 1e-6:
+                return 0.0
+    return best
+
+
+def _nearest_outline_edge_cardinal(
+    b: tuple[float, float, float, float],
+    outline_poly: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+) -> tuple[float, str]:
+    bx1, by1, bx2, by2 = board_bbox
+    poly = list(outline_poly) if len(outline_poly) >= 3 else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    if polygon_signed_area(poly) < 0.0:
+        poly.reverse()
+    n = len(poly)
+    best_d = float("inf")
+    best_edge = "WEST"
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        elen = math.hypot(dx, dy)
+        if elen < 1e-3:
+            continue
+        d = _seg_to_rect_dist(ax, ay, bx, by, b[0], b[1], b[2], b[3])
+        if d < best_d:
+            best_d = d
+            # Outward normal for CCW polygon edge (dx, dy) is (dy/L, -dx/L)
+            onx, ony = dy / elen, -dx / elen
+            if abs(onx) >= abs(ony):
+                best_edge = "EAST" if onx >= 0.0 else "WEST"
+            else:
+                best_edge = "NORTH" if ony >= 0.0 else "SOUTH"
+    return (best_d, best_edge)
 
 
 def _is_connector_comp(des: str, comp: PcbComponent) -> bool:
@@ -451,7 +634,7 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                 # Check if any 2-pin resistor on this net ties to VDD3V3 (pull-up -> MCU side)
                 for peer in peers:
                     if peer.upper().startswith("R") and len(comps[peer].pads) == 2:
-                        if any((dp.net or "").upper() in {"VDD3V3", "VCC3V3", "3V3"} for dp in comps[peer].pads):
+                        if any((dp.net or "").upper() in {"VDD3V3", "VCC3V3", "VDD_3V3", "VCC_3V3", "3V3", "+3V3"} for dp in comps[peer].pads):
                             is_mcu_side = True
             for peer in peers:
                 if peer in claimed or peer == main_mcu:
@@ -504,7 +687,14 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
     # Helper: BFS local signal neighborhood around a seed set (stops at MCU, shared buses & already-claimed parts)
     _shared_bus_re = re.compile(r"(I2C\d?_|SPI\d?_|UART\d?_|USART\d?_|MCU_)", re.IGNORECASE)
 
-    def _collect_local_cluster(seeds: set[str], max_hops: int = 2, stop_at: set[str] | None = None) -> set[str]:
+    def _collect_local_cluster(
+        seeds: set[str],
+        max_hops: int = 2,
+        stop_at: set[str] | None = None,
+        *,
+        exclude_conns: bool = False,
+        exclude_switches: bool = False,
+    ) -> set[str]:
         block_set = set(claimed) | (stop_at or set())
         if main_mcu:
             block_set.add(main_mcu)
@@ -523,6 +713,10 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                     continue
                 for nb in net_refs.get(net, set()):
                     if nb == cur or nb in found or nb in block_set:
+                        continue
+                    if exclude_conns and _is_connector_comp(nb, comps[nb]):
+                        continue
+                    if exclude_switches and nb.upper().startswith("SW"):
                         continue
                     if len(comps[nb].pads) >= 16 and not _is_connector_comp(nb, comps[nb]) and nb not in seeds:
                         continue
@@ -623,7 +817,12 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
             rf_ic = rf_ic_cands[0] if rf_ic_cands else None
             rf_ant = rf_ant_cands[0] if rf_ant_cands else None
             rf_seeds = {x for x in (rf_ic, rf_ant) if x}
-            rf_mems = _collect_local_cluster(rf_seeds, max_hops=3)
+            rf_mems = _collect_local_cluster(
+                rf_seeds,
+                max_hops=3,
+                exclude_conns=True,
+                exclude_switches=True,
+            )
             # Capture SDIO pull-ups/damping & C6 boot/EN pull-ups connected to rf_ic
             if rf_ic:
                 c6_nets = {p.net for p in comps[rf_ic].pads if p.net and not _is_global_rail(p.net)}
@@ -673,7 +872,7 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
             if rf_ic:
                 c6_pwr_rails = {
                     (p.net or "").upper() for p in comps[rf_ic].pads
-                    if p.net and re.match(r"^(VDD_?3V3|VCC_?3V3|3V3|VDDA|C6_VDD)", p.net, re.IGNORECASE)
+                    if p.net and re.match(r"^(VDD_?3V3|VCC_?3V3|\+?3V3|VDDA|C6_VDD)", p.net, re.IGNORECASE)
                 }
                 if c6_pwr_rails:
                     # Prefer small high-frequency bypass caps (100nF/1uF); never steal Buck bulk 22uF/47uF output caps!
@@ -682,7 +881,7 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                             if d in claimed or d in rf_mems or not d.upper().startswith("C") or len(comps[d].pads) != 2:
                                 continue
                             cval_u = (comps[d].value or "").upper()
-                            is_bulk = bool(re.search(r"\b(22|47|100|220)\s*UF", cval_u))
+                            is_bulk = bool(re.search(r"\b(10|22|47|100|220)\s*UF", cval_u))
                             if is_bulk and not allow_bulk:
                                 continue
                             pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
@@ -963,31 +1162,46 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
                         if any((p.net or "").upper() == vout_rail.upper() for p in comps[d].pads):
                             bmems.add(d)
                             out_caps.append(d)
-            # Also grab 22uF bulk caps on 3V3/5V for main 3.3V Buck (up to 4)
+            # Also grab 22uF/10uF bulk caps + 1 high-freq 100nF bypass cap on 3V3/5V for main Buck
             elif vout_rail:
+                bulk_added = 0
+                hf_added = 0
                 for d in sorted(comps, key=_ref_sort_key):
                     if d not in claimed and d not in bmems and d.upper().startswith("C") and len(comps[d].pads) == 2:
+                        if not any((p.net or "").upper() == vout_rail.upper() for p in comps[d].pads):
+                            continue
                         cval = (comps[d].value or "").upper()
-                        if any((p.net or "").upper() == vout_rail.upper() for p in comps[d].pads) and ("22UF" in cval or "10UF" in cval):
+                        if ("22UF" in cval or "10UF" in cval) and bulk_added < 3:
                             bmems.add(d)
                             out_caps.append(d)
-                            if len(out_caps) >= 3:
-                                break
+                            bulk_added += 1
+                        elif ("100NF" in cval or "0.1UF" in cval) and hf_added < 1:
+                            bmems.add(d)
+                            out_caps.append(d)
+                            hf_added += 1
+                        if bulk_added >= 3 and hf_added >= 1:
+                            break
             is_core_rail = bool(vout_rail and re.search(r"(VDD_HP|1V2|1V1|CORE)", vout_rail, re.IGNORECASE))
             # Claim up to 2 dedicated VIN input bypass caps (CIN) right onto this Buck stage so CIN stays <= 4 mm!
+            # Prefer bulk 10uF/22uF/4.7uF capacitors first so identical Bucks never starve for their own local Cin.
             vin_pin = "2" if re.search(r"(TPS54360|TPS54331|MP2315|SY8303)", _mpn(bic)) else "4"
             vin_rail = next((p.net for p in comps[bic].pads if str(p.num) == vin_pin and p.net), "")
             in_caps: list[str] = []
             if vin_rail and not re.match(r"^(GND|AGND|PGND|DGND)$", vin_rail, re.IGNORECASE):
+                vin_cands: list[tuple[int, tuple[str, int, str], str]] = []
                 for d in sorted(comps, key=_ref_sort_key):
                     if d in claimed or d in bmems or not d.upper().startswith("C") or len(comps[d].pads) != 2:
                         continue
                     pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
                     if vin_rail.upper() in pnets_u and (pnets_u & {"GND", "AGND", "PGND", "DGND"}):
-                        bmems.add(d)
-                        in_caps.append(d)
-                        if len(in_caps) >= 2:
-                            break
+                        cval = (comps[d].value or "").upper()
+                        rank = 0 if ("10UF" in cval or "22UF" in cval) else (1 if "4.7UF" in cval else 2)
+                        vin_cands.append((rank, _ref_sort_key(d), d))
+                for _rank, _rk, d in sorted(vin_cands):
+                    bmems.add(d)
+                    in_caps.append(d)
+                    if len(in_caps) >= 2:
+                        break
             buck_stages.append(
                 {
                     "ic": bic,
@@ -1011,9 +1225,63 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
             ],
             key=_ref_sort_key,
         )
+        def _rail_voltage_hint(rail: str) -> float:
+            m_v = re.search(r"(\d+)(?:V(\d*)|\.(\d+)V)", rail.upper())
+            if not m_v:
+                return 0.0
+            frac = m_v.group(2) if m_v.group(2) is not None else (m_v.group(3) or "")
+            return float(f"{m_v.group(1)}.{frac or '0'}")
+
         for lic in rem_ldos:
             lmems = _collect_local_cluster({lic}, max_hops=1)
-            ldo_stages.append({"ic": lic, "members": sorted(lmems, key=_ref_sort_key)})
+            ldo_rails: list[str] = []
+            for lp in comps[lic].pads:
+                ln = (lp.net or "").strip()
+                if not ln or re.match(r"^(GND|AGND|PGND|DGND|NC|N/C)$", ln, re.IGNORECASE):
+                    continue
+                if ln not in ldo_rails:
+                    ldo_rails.append(ln)
+            ldo_rails.sort(key=lambda r: (-_rail_voltage_hint(r), r))
+            l_vin = ldo_rails[0] if len(ldo_rails) >= 2 else (ldo_rails[0] if ldo_rails else "")
+            l_vout = ldo_rails[-1] if len(ldo_rails) >= 2 else ""
+            l_out_caps: list[str] = []
+            l_in_caps: list[str] = []
+            if l_vout:
+                for d in sorted(comps, key=_ref_sort_key):
+                    if d in claimed or d in lmems or not d.upper().startswith("C") or len(comps[d].pads) != 2:
+                        continue
+                    pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
+                    if l_vout.upper() in pnets_u and (pnets_u & {"GND", "AGND", "PGND", "DGND"}):
+                        lmems.add(d)
+                        l_out_caps.append(d)
+                        if len(l_out_caps) >= 2:
+                            break
+            if l_vin and l_vin.upper() != l_vout.upper():
+                in_cands: list[tuple[int, tuple[str, int, str], str]] = []
+                for d in sorted(comps, key=_ref_sort_key):
+                    if d in claimed or d in lmems or not d.upper().startswith("C") or len(comps[d].pads) != 2:
+                        continue
+                    pnets_u = {(p.net or "").upper() for p in comps[d].pads if p.net}
+                    if l_vin.upper() in pnets_u and (pnets_u & {"GND", "AGND", "PGND", "DGND"}):
+                        cval = (comps[d].value or "").upper()
+                        # Prefer 1uF/4.7uF/100nF LDO input caps over 22uF Buck bulk caps
+                        rank = 0 if "1UF" in cval else (1 if "4.7UF" in cval else (2 if "100NF" in cval else 3))
+                        in_cands.append((rank, _ref_sort_key(d), d))
+                for _rank, _rk, d in sorted(in_cands):
+                    lmems.add(d)
+                    l_in_caps.append(d)
+                    if len(l_in_caps) >= 1:
+                        break
+            ldo_stages.append(
+                {
+                    "ic": lic,
+                    "vin_rail": l_vin,
+                    "vout_rail": l_vout,
+                    "in_caps": l_in_caps,
+                    "out_caps": l_out_caps,
+                    "members": sorted(lmems, key=_ref_sort_key),
+                }
+            )
             claimed.update(lmems)
 
         # 2m-8. HMI & Expansion Cluster (2x10 / dual 1x10 GPIO Headers + WS2812B + 74AHCT1G125 + Switches + Status LEDs)
@@ -1060,8 +1328,8 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
     }
     power_members = _collect_local_cluster(power_seeds, max_hops=3) if power_seeds else set()
     # Also sweep bulk/bypass caps solely on 24V/5V/3V8 power rails into power_members (including VDD24V_RAW / VIN_24V!)
-    pwr_cap_rail_re = re.compile(r"^(VDD24|VPP24|VIN_24|VCC5V|VDD5V|VBUS_5V|5V|VCC3V8|24V_)", re.IGNORECASE)
-    mcu_cap_rail_re = re.compile(r"^(VDD_?3V3|VCC_?3V3|VDDA_?3V3|3V3|VCAP|VDDCR|VO[1-4]|VDD_?HP|VDD_?1V8|VDDPST)", re.IGNORECASE)
+    pwr_cap_rail_re = re.compile(r"^(VDD24|VPP24|VIN_24|VCC5V|VDD5V|VBUS_5V|\+?5V|\+?12V|\+?24V|VCC3V8|24V_)", re.IGNORECASE)
+    mcu_cap_rail_re = re.compile(r"^(VDD_?3V3|VCC_?3V3|VDDA_?3V3|\+?3V3|VCAP|VDDCR|VO[1-4]|VDD_?HP|\+?1V8|\+?1V2|VDD_?1V8|VDDPST)", re.IGNORECASE)
     for d, c in comps.items():
         if d in claimed or d in power_members or len(c.pads) != 2:
             continue
@@ -1093,7 +1361,7 @@ def discover_pcb_architecture(pcb: ParsedPcb) -> dict[str, Any]:
     for fref in list(flash_ics) + list(fram_ics):
         f_rails = {
             (p.net or "").upper() for p in comps[fref].pads
-            if p.net and re.match(r"^(VDD_?3V3|VCC_?3V3|3V3|VDD_?1V8|VDD_FLASH)", p.net, re.IGNORECASE)
+            if p.net and re.match(r"^(VDD_?3V3|VCC_?3V3|\+?3V3|\+?1V8|VDD_?1V8|VDD_FLASH)", p.net, re.IGNORECASE)
         }
         if not f_rails:
             continue
@@ -1170,25 +1438,67 @@ def estimate_compact_board_size_mil(
     *,
     compact: bool = False,
     dual_side: bool = False,
+    density_mode: str = "standard",
 ) -> tuple[float, float]:
-    """Estimate compact Carbon-grade landscape board dimensions (mil) from real footprint areas."""
+    """Estimate compact Carbon-grade or tight commercial board dimensions (mil) from real footprint areas."""
+    mode = str(density_mode or ("compact" if compact else "standard")).strip().lower()
+    if mode not in {"standard", "compact", "commercial"}:
+        mode = "compact" if compact else "standard"
+    is_commercial = mode == "commercial"
+    is_compact = compact or mode == "compact"
+
     total_area = 0.0
     passive_area = 0.0
+    fine_pitch_escape_area = 0.0
     for c in pcb.components.values():
         b = _exact_bbox(c, c.x, c.y, c.angle)
-        w = max(40.0 if compact else 55.0, b[2] - b[0])
-        h = max(40.0 if compact else 55.0, b[3] - b[1])
-        pad_gap = 12.0 if compact else 25.0
+        w = max(30.0 if is_commercial else (40.0 if is_compact else 55.0), b[2] - b[0])
+        h = max(30.0 if is_commercial else (40.0 if is_compact else 55.0), b[3] - b[1])
+        pad_gap = 10.0 if is_commercial else (12.0 if is_compact else 25.0)
         a = (w + pad_gap) * (h + pad_gap)
         total_area += a
         if len(c.pads) == 2 and not any(p.layer_id == 12 or p.hole_d > 0.1 for p in c.pads):
             passive_area += a
-    eff_area = total_area - (0.45 * passive_area if dual_side else 0.0)
+        # Fine-pitch QFN/QFP/BGA (>= 32 pins) requires a dedicated escape moat + routing fanout apron
+        if len(c.pads) >= 32:
+            smd_p = [p for p in c.pads if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)]
+            min_pitch = 999.0
+            for i_p in range(min(len(smd_p), 48)):
+                pa = smd_p[i_p]
+                for j_p in range(i_p + 1, min(len(smd_p), 48)):
+                    pb = smd_p[j_p]
+                    d_p = math.hypot(pa.x - pb.x, pa.y - pb.y)
+                    if 1.0 < d_p < min_pitch:
+                        min_pitch = d_p
+            if min_pitch <= 22.0:  # <= ~0.55 mm fine-pitch QFP/QFN
+                if is_commercial:
+                    moat_expand = 140.0 if (min_pitch <= 16.0 or len(c.pads) >= 80) else 95.0
+                else:
+                    moat_expand = 380.0 if (min_pitch <= 16.0 or len(c.pads) >= 80) else 220.0
+                fine_pitch_escape_area += (w + 2.0 * moat_expand) * (h + 2.0 * moat_expand)
+    eff_area = total_area - ((0.50 if is_commercial else 0.45) * passive_area if dual_side else 0.0)
     arch = discover_pcb_architecture(pcb)
     n = len(pcb.components)
-    if compact:
+    if is_commercial:
+        fill_mult = (1.25 if dual_side else 1.48) if n >= 60 else (1.38 if dual_side else 1.62)
+        escape_floor = fine_pitch_escape_area * (1.25 if dual_side else 1.45)
+        target_area = max(eff_area * fill_mult, escape_floor, 220_000.0)
+        bx1_c, by1_c, bx2_c, by2_c = pcb.board_bbox
+        cur_w_c, cur_h_c = bx2_c - bx1_c, by2_c - by1_c
+        if cur_w_c >= 400.0 and cur_h_c >= 400.0 and 0.5 <= (cur_w_c / cur_h_c) <= 2.0:
+            aspect = cur_w_c / cur_h_c
+        else:
+            aspect = 1.35
+        snap_step = 50.0
+        w = math.ceil(math.sqrt(target_area * aspect) / snap_step) * snap_step
+        h = math.ceil((w / aspect) / snap_step) * snap_step
+        return (max(500.0, w), max(500.0, h))
+    if is_compact:
         fill_mult = (1.40 if dual_side else 1.75) if n >= 80 else (1.55 if dual_side else 1.95)
-        target_area = max(eff_area * fill_mult, 400_000.0)
+        escape_floor = fine_pitch_escape_area * (1.85 if dual_side else 2.20) + (
+            (1_600_000.0 if dual_side else 2_100_000.0) if fine_pitch_escape_area > 0.0 else 0.0
+        )
+        target_area = max(eff_area * fill_mult, escape_floor, 400_000.0)
         bx1_c, by1_c, bx2_c, by2_c = pcb.board_bbox
         cur_w_c, cur_h_c = bx2_c - bx1_c, by2_c - by1_c
         if cur_w_c >= 400.0 and cur_h_c >= 400.0 and 0.5 <= (cur_w_c / cur_h_c) <= 2.0:
@@ -1573,6 +1883,29 @@ def _solve_modern_soc_carbon_layout(
             )
             locked.update(d for d in b_rest if d in pos)
 
+    # Standalone LDO Stages (e.g. 1.8V PSRAM LDO): tuck neatly in West-North power corridor above core Buck
+    ldos = arch.get("ldo_stages") or []
+    for li_idx, lst in enumerate(ldos):
+        lic = lst["ic"]
+        if lic in pos or lic not in comps:
+            continue
+        lx_t = buck_base_x + 120.0 + li_idx * 320.0
+        ly_t = _snap5(by1 + bh * 0.78)
+        _dock(lic, lx_t, ly_t, 0.0, margin=24.0)
+        lb_w = _exact_bbox(comps[lic], pos[lic][0], pos[lic][1], pos[lic][2])
+        for ci_in, cin_ref in enumerate(lst.get("in_caps") or []):
+            _dock(cin_ref, lb_w[0] - 58.0 - ci_in * 70.0, pos[lic][1], 90.0, margin=14.0)
+        for co_i, cout_ref in enumerate(lst.get("out_caps") or []):
+            _dock(cout_ref, lb_w[2] + 58.0 + co_i * 72.0, pos[lic][1] + (28.0 if co_i % 2 == 0 else -28.0), 90.0, margin=14.0)
+        l_rest = [d for d in lst["members"] if d not in pos]
+        if l_rest:
+            _pack_strip_horizontal(
+                comps, pos, l_rest,
+                lb_w[0] - 40.0, lb_w[1] - 90.0, lb_w[2] + 180.0,
+                bx1, by1, bx2, by2, gap_x=26.0, gap_y=38.0, row_dir=-1.0, margin=16.0,
+            )
+            locked.update(d for d in l_rest if d in pos)
+
     # Any remaining bulk 5V power caps (`C1/C2/C3`) right next to main Buck / USB power entry
     rem_pwr = [d for d in (arch.get("power_members") or []) if d not in pos]
     if rem_pwr:
@@ -1769,28 +2102,68 @@ def _solve_modern_soc_carbon_layout(
     hmi = arch.get("hmi_cluster")
     if hmi:
         ghdrs = [g for g in (hmi.get("gpio_hdrs") or ([hmi["gpio_hdr"]] if hmi.get("gpio_hdr") else [])) if g in comps]
-        prev_hdr_x: float | None = None
-        for g_idx, ghdr in enumerate(ghdrs):
-            g_ang = _edge_connector_angle(comps[ghdr], "EAST")
-            gb0 = _exact_bbox(comps[ghdr], 0.0, 0.0, g_ang)
-            if g_idx == 0:
-                tx_g = bx2 - 36.0 - gb0[2]
-                ty_g = by1 + bh * 0.48
-            else:
-                # Pair dual 1xN GPIO headers cleanly side-by-side at 2.54mm+ parallel pitch on EAST edge
-                gh_w = gb0[2] - gb0[0]
-                step_x = max(115.0, gh_w + 35.0)
-                tx_g = (prev_hdr_x if prev_hdr_x is not None else bx2 - 36.0 - gb0[2]) - step_x
-                ty_g = pos[ghdrs[0]][1] if ghdrs[0] in pos else (by1 + bh * 0.48)
-            _dock(ghdr, tx_g, ty_g, g_ang, axis="y", margin=22.0, edge_guard=28.0)
-            if ghdr in pos:
-                prev_hdr_x = pos[ghdr][0]
-        # Tact switches lined up cleanly along accessible SOUTH-WEST edge!
-        sw_x = bx1 + 260.0
+        wide_dual_hdrs = (
+            len(ghdrs) >= 2
+            and max(
+                max(
+                    _exact_bbox(comps[g], 0.0, 0.0, 0.0)[2] - _exact_bbox(comps[g], 0.0, 0.0, 0.0)[0],
+                    _exact_bbox(comps[g], 0.0, 0.0, 0.0)[3] - _exact_bbox(comps[g], 0.0, 0.0, 0.0)[1],
+                )
+                for g in ghdrs[:2]
+            )
+            >= 600.0
+        )
+        south_hdr_left_x: float | None = None
+        if wide_dual_hdrs:
+            free_edges: list[tuple[str, float]] = []
+            if not arch.get("mipi_cluster") and not arch.get("audio_cluster"):
+                free_edges.append(("SOUTH", bx1 + bw * 0.56))
+            if not arch.get("sd_cluster"):
+                free_edges.append(("NORTH", bx1 + bw * 0.42))
+            free_edges.append(("EAST", by1 + bh * 0.52))
+            for g_idx, ghdr in enumerate(ghdrs):
+                edge_name, anchor_c = free_edges[g_idx % len(free_edges)]
+                g_ang = _edge_connector_angle(comps[ghdr], edge_name)
+                gb0 = _exact_bbox(comps[ghdr], 0.0, 0.0, g_ang)
+                if edge_name == "SOUTH":
+                    _dock(ghdr, anchor_c, by1 + 28.0 - gb0[1], g_ang, axis="x", margin=22.0, edge_guard=28.0)
+                    if ghdr in pos:
+                        south_hdr_left_x = _exact_bbox(comps[ghdr], pos[ghdr][0], pos[ghdr][1], pos[ghdr][2])[0]
+                elif edge_name == "NORTH":
+                    # Stay strictly clear west of RF U.FL antenna connector when present
+                    max_north_x = bx2 - 1100.0 if arch.get("rf_coproc") else bx2 - 420.0
+                    tx_n = min(anchor_c, max_north_x - (gb0[2] - gb0[0]) * 0.5)
+                    _dock(ghdr, tx_n, by2 - 28.0 - gb0[3], g_ang, axis="x", margin=22.0, edge_guard=28.0)
+                else:
+                    y_slot = by1 + bh * (0.34 if g_idx % 2 == 0 else 0.72)
+                    _dock(ghdr, bx2 - 28.0 - gb0[2], y_slot, g_ang, axis="y", margin=22.0, edge_guard=28.0)
+        else:
+            prev_hdr_x: float | None = None
+            for g_idx, ghdr in enumerate(ghdrs):
+                g_ang = _edge_connector_angle(comps[ghdr], "EAST")
+                gb0 = _exact_bbox(comps[ghdr], 0.0, 0.0, g_ang)
+                if g_idx == 0:
+                    tx_g = bx2 - 36.0 - gb0[2]
+                    ty_g = by1 + bh * 0.48
+                else:
+                    # Pair dual 1xN GPIO headers cleanly side-by-side at 2.54mm+ parallel pitch on EAST edge
+                    gh_w = gb0[2] - gb0[0]
+                    step_x = max(115.0, gh_w + 35.0)
+                    tx_g = (prev_hdr_x if prev_hdr_x is not None else bx2 - 36.0 - gb0[2]) - step_x
+                    ty_g = pos[ghdrs[0]][1] if ghdrs[0] in pos else (by1 + bh * 0.48)
+                _dock(ghdr, tx_g, ty_g, g_ang, axis="y", margin=22.0, edge_guard=28.0)
+                if ghdr in pos:
+                    prev_hdr_x = pos[ghdr][0]
+        # Tact switches lined up cleanly along accessible SOUTH-WEST edge (clear of any South-docked wide header)!
+        sw_x = bx1 + 220.0
         for sw in hmi.get("switches") or []:
             swb0 = _exact_bbox(comps[sw], 0.0, 0.0, 0.0)
-            _dock(sw, sw_x, by1 + 95.0, 0.0, axis="x", margin=22.0, edge_guard=26.0)
-            sw_x += (swb0[2] - swb0[0]) + 85.0
+            sw_w = swb0[2] - swb0[0]
+            if south_hdr_left_x is not None and sw_x + sw_w > south_hdr_left_x - 80.0:
+                _dock(sw, bx1 + 190.0, by1 + 260.0 + ((sw_x - (bx1 + 220.0)) // 220.0) * 140.0, 0.0, margin=22.0, edge_guard=26.0)
+            else:
+                _dock(sw, sw_x, by1 + 95.0, 0.0, axis="x", margin=22.0, edge_guard=26.0)
+            sw_x += sw_w + 85.0
         # WS2812B + 74AHCT1G125 level shifter + status LEDs right beside switches on South-West perimeter
         rgb = hmi.get("rgb_led")
         ls = hmi.get("level_shifter")
@@ -2860,29 +3233,48 @@ def solve_carbon_hierarchical_layout(
 # ---------------------------------------------------------------------------
 
 
-def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
-    """Compute an objective 0-100 Carbon-grade PCB Layout Quality Score with actionable findings."""
+def score_pcb_layout(
+    pcb: ParsedPcb,
+    *,
+    edge_overhang_allow: bool = True,
+    max_overhang_mil: float = 180.0,
+) -> dict[str, Any]:
+    """Compute an objective 0-100 commercial & Carbon-grade PCB Layout Quality Score with actionable findings.
+
+    Supports arbitrary non-rectangular polygon outlines (L/T/notched/filleted/circular via `point_in_polygon`),
+    allows valid flush / edge-launch connector overhangs (`<= 180 mil` / `4.5 mm`) without false `L_OFFBOARD`,
+    and evaluates decoupling & subsystem proximity to nearest same-net pins (not BGA center!).
+    """
     arch = discover_pcb_architecture(pcb)
     comps = pcb.components
     bx1, by1, bx2, by2 = pcb.board_bbox
     bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+    outline_poly = (
+        list(pcb.board_outline)
+        if len(pcb.board_outline) >= 3
+        else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    )
     findings: list[dict[str, Any]] = []
     penalties = 0
 
-    # 1. Zero footprint overlap & zero off-board overhang (hard gates, supporting dual-side & rounded outlines!)
+    # 1. Zero footprint overlap & polygon-aware off-board check (allowing valid <=180 mil flush edge connectors!)
     boxes = {d: _exact_bbox(c, c.x, c.y, c.angle) for d, c in comps.items()}
-    has_rounded_poly = len(pcb.board_outline) > 4
-    offboard = [
-        d for d, b in boxes.items()
-        if b[0] < bx1 - 1.0 or b[1] < by1 - 1.0 or b[2] > bx2 + 1.0 or b[3] > by2 + 1.0
-        or (
-            has_rounded_poly
-            and not all(
-                point_in_polygon(px, py, pcb.board_outline, eps=1.5)
-                for px, py in ((b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3]))
-            )
+    offboard: list[str] = []
+    flush_overhang_refs: list[str] = []
+    for d, b in boxes.items():
+        on_ok, is_flush, _out_d = check_component_board_containment(
+            d,
+            comps[d],
+            b,
+            outline_poly,
+            pcb.board_bbox,
+            edge_overhang_allow=edge_overhang_allow,
+            max_overhang_mil=max_overhang_mil,
         )
-    ]
+        if not on_ok:
+            offboard.append(d)
+        elif is_flush:
+            flush_overhang_refs.append(d)
     if offboard:
         penalties += min(30, 10 * len(offboard))
         findings.append({"code": "L_OFFBOARD", "severity": "error", "count": len(offboard), "items": offboard[:8]})
@@ -2934,7 +3326,7 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         penalties += min(35, 8 * overlaps)
         findings.append({"code": "L_OVERLAP", "severity": "error", "count": overlaps})
 
-    # 2. Edge connector docking (external terminals within 180 mil of perimeter)
+    # 2. Edge connector docking (external terminals within 180 mil of real polygon perimeter, including inner steps!)
     debug_set = set(arch["debug_headers"])
     ext_conns = [
         d for d, c in comps.items()
@@ -2943,7 +3335,7 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     undocked = []
     for cd in ext_conns:
         b = boxes[cd]
-        edge_dist = min(b[0] - bx1, bx2 - b[2], b[1] - by1, by2 - b[3])
+        edge_dist = 0.0 if cd in flush_overhang_refs else _bbox_dist_to_outline_edges(b, outline_poly, pcb.board_bbox)
         if edge_dist > 180.0:
             undocked.append({"ref": cd, "edge_dist_mil": round(edge_dist, 1)})
     if undocked:
@@ -2958,13 +3350,7 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         if not _MODERN_ASYM_CONN_RE.search(mpn_u):
             continue
         b = boxes[cd]
-        dists_edge = [
-            (b[0] - bx1, "WEST"),
-            (bx2 - b[2], "EAST"),
-            (b[1] - by1, "SOUTH"),
-            (by2 - b[3], "NORTH"),
-        ]
-        min_d, near_edge = min(dists_edge, key=lambda x: x[0])
+        min_d, near_edge = _nearest_outline_edge_cardinal(b, outline_poly, pcb.board_bbox)
         if min_d > 220.0:
             continue
         expected_ang = _edge_connector_angle(c, near_edge)
@@ -3047,6 +3433,19 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     split_pairs = []
     for label, a, b, limit in pair_checks:
         dist = math.hypot(comps[a].x - comps[b].x, comps[a].y - comps[b].y)
+        # On large BGAs/SoCs (>= 400 mil), measure nearest shared-net pin distance so large package half-width
+        # never falsely penalizes tightly-docked Flash/XTAL/PHY/peripherals!
+        ba, bb = boxes[a], boxes[b]
+        if dist > limit and max(ba[2] - ba[0], ba[3] - ba[1], bb[2] - bb[0], bb[3] - bb[1]) >= 400.0:
+            shared_sig = (
+                {p.net for p in comps[a].pads if p.net and not _is_global_rail(p.net)}
+                & {p.net for p in comps[b].pads if p.net and not _is_global_rail(p.net)}
+            )
+            if shared_sig:
+                pa_s = [p for p in comps[a].pads if p.net in shared_sig]
+                pb_s = [p for p in comps[b].pads if p.net in shared_sig]
+                if pa_s and pb_s:
+                    dist = min(dist, min(math.hypot(pa.x - pb.x, pa.y - pb.y) for pa in pa_s for pb in pb_s))
         if dist > limit:
             split_pairs.append({"pair": label, "a": a, "b": b, "dist_mil": round(dist, 1), "limit_mil": limit})
     if split_pairs:
@@ -3088,9 +3487,12 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
                 "required_regions": len(expected_regs),
             }
         )
-    if len(pcb.regions) > max(60, len(comps) // 3):
+    non_pruned_regions = [
+        r for r in pcb.regions if not str(getattr(r, "name", "") or "").upper().startswith("PRUNED_NO_POUR")
+    ]
+    if len(non_pruned_regions) > max(60, len(comps) // 3):
         penalties += 5
-        findings.append({"code": "L_EXCESS_KEEPOUTS", "severity": "warning", "regions": len(pcb.regions)})
+        findings.append({"code": "L_EXCESS_KEEPOUTS", "severity": "warning", "regions": len(non_pruned_regions)})
 
     # 7. A8 Pad-to-Pad Physical Hard Checks (Crystal loop, Buck CIN, REXT — zero gaming!)
     def _min_pad_dist_mil(ref_a: str, ref_b: str, shared_nets: set[str] | None = None) -> float:
@@ -3217,6 +3619,42 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     quad_balance_pct = round(max(0.0, 100.0 * (1.0 - (max(quad_counts) - min(quad_counts)) / (4.0 * avg_q))), 1)
     silk_metrics = audit_silkscreen_quality(pcb)
 
+    # 8b. Commercial High-Density & Nearest-Pin Decoupling Telemetry (measured to nearest same-net IC pin, NOT BGA center!)
+    poly_area_mil2 = abs(polygon_signed_area(outline_poly)) if len(outline_poly) >= 3 else (bw * bh)
+    board_area_cm2 = round(max(0.01, poly_area_mil2 * (0.00254 * 0.00254)), 2)
+    density_comps_per_cm2 = round(len(comps) / board_area_cm2, 2)
+    bottom_count = sum(1 for c in comps.values() if c.layer_id == 2)
+    bottom_pct = round(100.0 * bottom_count / max(1, len(comps)), 1)
+
+    ic_pwr_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+    for d_ic, c_ic in comps.items():
+        if len(c_ic.pads) < 4 or _is_connector_comp(d_ic, c_ic):
+            continue
+        for p_ic in c_ic.pads:
+            if p_ic.net and not re.match(r"^(GND|AGND|PGND|DGND|VSS)$", p_ic.net, re.IGNORECASE):
+                ic_pwr_pads_by_net.setdefault(p_ic.net, []).append((p_ic.x, p_ic.y))
+    decap_pin_dists: list[float] = []
+    for d_c, c_c in comps.items():
+        if not d_c.upper().startswith("C") or len(c_c.pads) != 2:
+            continue
+        has_gnd = any(re.match(r"^(GND|AGND|PGND|DGND|VSS)$", p.net or "", re.IGNORECASE) for p in c_c.pads)
+        if not has_gnd:
+            continue
+        pwr_pads_c = [p for p in c_c.pads if p.net and not re.match(r"^(GND|AGND|PGND|DGND|VSS)$", p.net, re.IGNORECASE)]
+        for pp_c in pwr_pads_c:
+            ic_pts = ic_pwr_pads_by_net.get(pp_c.net)
+            if ic_pts:
+                decap_pin_dists.append(min(math.hypot(pp_c.x - ix, pp_c.y - iy) for ix, iy in ic_pts))
+                break
+    decap_pin_dists.sort()
+    decap_med = round(decap_pin_dists[len(decap_pin_dists) // 2], 1) if decap_pin_dists else 0.0
+    decap_max = round(max(decap_pin_dists), 1) if decap_pin_dists else 0.0
+    decap_close_pct = (
+        round(100.0 * sum(1 for d_v in decap_pin_dists if d_v <= 300.0) / len(decap_pin_dists), 1)
+        if decap_pin_dists
+        else 100.0
+    )
+
     has_hard_error = any(f.get("severity") == "error" for f in findings)
     score = max(0, 100 - penalties)
     if has_hard_error:
@@ -3234,6 +3672,17 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
             "quadrant_balance_pct": quad_balance_pct,
             "visible_silk_count": silk_metrics["checked_designators"],
             "silk_issues": silk_metrics["total_issues"],
+        },
+        "commercial_metrics": {
+            "board_area_cm2": board_area_cm2,
+            "density_comps_per_cm2": density_comps_per_cm2,
+            "bottom_pct": bottom_pct,
+            "edge_flush_overhang_connectors": len(flush_overhang_refs),
+            "edge_flush_overhang_refs": sorted(flush_overhang_refs),
+            "decap_checked": len(decap_pin_dists),
+            "decap_nearest_pin_median_mil": decap_med,
+            "decap_nearest_pin_max_mil": decap_max,
+            "decap_within_300mil_pct": decap_close_pct,
         },
         "overlaps": overlaps,
         "offboard": len(offboard),
@@ -3640,6 +4089,7 @@ def synthesize_carbon_board_plan(
     return {
         "schema": "agent-eda-flow/board-plan/v1",
         "stackup": chosen_stackup,
+        "outer_layer_gnd_pour": ("none" if is_6l else "both"),
         "fabrication": fab,
         "anchors": anchors,
         "proximity": proximity,

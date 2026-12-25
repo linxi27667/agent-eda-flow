@@ -13,14 +13,21 @@ Offline / CI Determinism Guarantee:
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +35,36 @@ from .eprj3_bridge import run_eprj3_script
 from .native_board import run_native_board_action, verify_gerber_archive
 from .parts_catalog import search_standard_parts
 from .spec_gate import init_task_workspace
+
+_LIVE_JLC_BRIDGE_LOCK = threading.Lock()
+_LIVE_JLC_BRIDGE: Callable[[str, dict[str, Any], float], dict[str, Any] | None] | None = None
+
+_PRIVATE_C99_FOOTPRINT_RE = re.compile(r"_C99\d+", re.IGNORECASE)
+_IGNORED_MECH_REF_RE = re.compile(r"^(TP|MARK|MH|H|FID|LOGO)\d*$", re.IGNORECASE)
+_DESIGNATOR_HEADER_KEYS = frozenset(
+    {"designator", "位号", "ref", "refdes", "reference", "component", "元件位号"}
+)
+_BOM_FITTED_HEADER_KEYS = frozenset(
+    {"add into bom", "addintobom", "加入bom", "fitted", "populate", "贴片", "是否贴片"}
+)
+_BOM_DNP_HEADER_KEYS = frozenset({"dnp", "do not populate", "不贴片"})
+_FALSY_ATTR_VALUES = frozenset({"no", "false", "0", "n", "否", "dnp"})
+_TRUTHY_ATTR_VALUES = frozenset({"yes", "true", "1", "y", "是", "dnp"})
+
+
+def set_live_jlc_bridge(
+    fn: Callable[[str, dict[str, Any], float], dict[str, Any] | None] | None,
+) -> None:
+    """Register (or clear) the live EasyEDA Pro companion plugin reverse-RPC bridge."""
+    global _LIVE_JLC_BRIDGE
+    with _LIVE_JLC_BRIDGE_LOCK:
+        _LIVE_JLC_BRIDGE = fn
+
+
+def get_live_jlc_bridge() -> Callable[[str, dict[str, Any], float], dict[str, Any] | None] | None:
+    """Return the currently registered live JLC reverse-RPC callable, if any."""
+    with _LIVE_JLC_BRIDGE_LOCK:
+        return _LIVE_JLC_BRIDGE
 
 
 def get_verified_pinouts_path() -> Path:
@@ -38,6 +75,223 @@ def get_hydrated_pinouts_cache_path(cache_path: Path | None = None) -> Path:
     if cache_path is not None:
         return cache_path.resolve()
     return Path.home() / ".cache" / "agent-eda-flow" / "hydrated_pinouts.json"
+
+
+def get_syslib_geo_cache_path(geo_cache_path: Path | None = None) -> Path:
+    """Return path to `agent-eda-syslib-geo-cache-v1.json` (shared with `cli-lib.js`)."""
+    if geo_cache_path is not None:
+        return geo_cache_path.resolve()
+    return Path(tempfile.gettempdir()) / "agent-eda-syslib-geo-cache-v1.json"
+
+
+def load_syslib_geo_cache(geo_cache_path: Path | None = None) -> dict[str, Any]:
+    p = get_syslib_geo_cache_path(geo_cache_path)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _is_valid_symbol_bbox(bbox: Any) -> bool:
+    if not isinstance(bbox, dict):
+        return False
+    for k in ("minX", "minY", "maxX", "maxY"):
+        if not _is_finite_number(bbox.get(k)):
+            return False
+    min_x, min_y = float(bbox["minX"]), float(bbox["minY"])
+    max_x, max_y = float(bbox["maxX"]), float(bbox["maxY"])
+    return max_x >= min_x and max_y >= min_y and (max_x > min_x or max_y > min_y)
+
+
+def has_valid_syslib_symbol_geometry(symbol: Any) -> bool:
+    """Return True iff `symbol` carries real numeric `bodyBBox`/`fullBBox` AND finite numeric pin `(x, y)` coords."""
+    if not isinstance(symbol, dict):
+        return False
+    if not (_is_valid_symbol_bbox(symbol.get("bodyBBox")) or _is_valid_symbol_bbox(symbol.get("fullBBox"))):
+        return False
+    pins = symbol.get("pins")
+    if not isinstance(pins, list):
+        return False
+    for p in pins:
+        if not isinstance(p, dict):
+            return False
+        if not (_is_finite_number(p.get("x")) and _is_finite_number(p.get("y"))):
+            return False
+    return True
+
+
+def _atomic_replace(src: Path, dst: Path, *, max_attempts: int = 6) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows `WinError 5/32` locks with jittered backoff."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            base = min(0.35, 0.05 * (2**attempt))
+            delay = min(0.35, max(0.05, base * random.uniform(0.7, 1.3)))
+            time.sleep(delay)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in {5, 32} and attempt + 1 < attempts:
+                base = min(0.35, 0.05 * (2**attempt))
+                delay = min(0.35, max(0.05, base * random.uniform(0.7, 1.3)))
+                time.sleep(delay)
+            else:
+                raise
+
+
+def _unique_temp_path(dst: Path) -> Path:
+    return dst.with_name(
+        f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}.{random.randint(100000, 999999)}"
+    )
+
+
+def _atomic_write_text(dst: Path, content: str, *, encoding: str = "utf-8", max_attempts: int = 6) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_temp_path(dst)
+    try:
+        tmp.write_text(content, encoding=encoding)
+        _atomic_replace(tmp, dst, max_attempts=max_attempts)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_bytes(dst: Path, content: bytes, *, max_attempts: int = 6) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_temp_path(dst)
+    try:
+        tmp.write_bytes(content)
+        _atomic_replace(tmp, dst, max_attempts=max_attempts)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
+    """Build a `cli-lib.js`-compatible geo-cache record preserving multi-part & catalog metadata."""
+    lcsc = str(device.get("lcsc") or device.get("supplierId") or "").strip().upper()
+    mpn = str(device.get("mpn") or device.get("name") or lcsc or "IC").strip()
+    fp_name = str(device.get("footprintName") or "").strip()
+    fp_title = str(device.get("footprint_title") or fp_name).strip()
+    raw_sym = device.get("symbol") if isinstance(device.get("symbol"), dict) else {}
+    raw_fp = device.get("footprint") if isinstance(device.get("footprint"), dict) else {}
+
+    raw_sym_pins = raw_sym.get("pins") if isinstance(raw_sym.get("pins"), list) else None
+    src_pins = raw_sym_pins if raw_sym_pins is not None else (device.get("pins") or [])
+    sym_pins_geo: list[dict[str, Any]] = []
+    for p in src_pins:
+        if not isinstance(p, dict):
+            continue
+        pnum = p.get("num") if p.get("num") is not None else p.get("pinNumber")
+        if pnum is None:
+            continue
+        p_out: dict[str, Any] = {
+            "pinNumber": str(pnum).strip(),
+            "pinName": str(p.get("name") or p.get("pinName") or pnum).strip(),
+            "side": str(p.get("side") or "left"),
+            "direction": str(p.get("type") or p.get("direction") or p.get("electricType") or "Undefined"),
+        }
+        if _is_finite_number(p.get("x")) and _is_finite_number(p.get("y")):
+            p_out["x"] = float(p["x"])
+            p_out["y"] = float(p["y"])
+        if _is_finite_number(p.get("length")):
+            p_out["length"] = float(p["length"])
+        if _is_finite_number(p.get("rotation")):
+            p_out["rotation"] = float(p["rotation"])
+        if p.get("unit_index") is not None:
+            p_out["unit_index"] = int(p["unit_index"])
+        if p.get("sub_part_name"):
+            p_out["sub_part_name"] = str(p["sub_part_name"])
+        sym_pins_geo.append(p_out)
+
+    pads_geo: list[dict[str, Any]] = []
+    for pd in device.get("pads") or raw_fp.get("pads") or []:
+        if isinstance(pd, dict):
+            pads_geo.append(dict(pd))
+        elif isinstance(pd, (list, tuple)) and len(pd) >= 5:
+            pd_out: dict[str, Any] = {
+                "padNumber": str(pd[0]),
+                "x": pd[1],
+                "y": pd[2],
+                "width": pd[3],
+                "height": pd[4],
+            }
+            if len(pd) >= 6:
+                pd_out["holeDiameter"] = pd[5]
+            pads_geo.append(pd_out)
+
+    sym_payload: dict[str, Any] = {"bbox": raw_sym.get("bbox"), "pins": sym_pins_geo}
+    if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")):
+        sym_payload["bodyBBox"] = dict(raw_sym["bodyBBox"])
+    if _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
+        sym_payload["fullBBox"] = dict(raw_sym["fullBBox"])
+
+    sub_parts = list(device.get("sub_parts") or device.get("subParts") or [])
+    entry: dict[str, Any] = {
+        "key": lcsc or mpn,
+        "name": mpn,
+        "mpn": mpn,
+        "uuid": str(device.get("uuid") or ""),
+        "libraryUuid": str(device.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87"),
+        "designator": str(device.get("designator") or "U"),
+        "supplierId": lcsc or None,
+        "symbolName": str(device.get("symbolName") or mpn),
+        "footprintName": fp_name,
+        "footprint_title": fp_title,
+        "manufacturer": str(device.get("manufacturer") or ""),
+        "description": str(device.get("description") or ""),
+        "supplierFootprint": str(device.get("supplierFootprint") or fp_title or fp_name),
+        "otherProperty": dict(device.get("otherProperty") or {}),
+        "symbol": sym_payload,
+        "footprint": {
+            "name": fp_name,
+            "title": fp_title,
+            "bbox": raw_fp.get("bbox") if raw_fp.get("bbox") is not None else device.get("outline"),
+            "pads": pads_geo,
+        },
+    }
+    if sub_parts:
+        entry["subParts"] = sub_parts
+        entry["sub_parts"] = sub_parts
+        entry["unit_count"] = len(sub_parts)
+    if device.get("warnings"):
+        entry["warnings"] = list(device["warnings"])
+        entry["warning"] = entry["warnings"][0]
+    return entry
+
+
+def save_syslib_geo_cache_entry(
+    device: dict[str, Any],
+    *,
+    geo_cache_path: Path | None = None,
+) -> Path | None:
+    """Atomically write a device record into `agent-eda-syslib-geo-cache-v1.json` iff symbol geometry is complete.
+
+    Refuses to write pinout-only records (missing numeric `bodyBBox`/`fullBBox` or missing/non-finite pin `x`/`y`)
+    so `cli-lib.js` / `build.js` never receives poisoned zero-coordinate symbols; pinout-only hydration belongs
+    strictly in `hydrated_pinouts.json`.
+    """
+    entry = _build_syslib_geo_cache_entry(device)
+    if not has_valid_syslib_symbol_geometry(entry.get("symbol")):
+        return None
+    p = get_syslib_geo_cache_path(geo_cache_path)
+    cache = load_syslib_geo_cache(p)
+    lcsc_up = str(entry.get("supplierId") or "").upper()
+    name_str = str(entry.get("name") or "")
+    ck = json.dumps([lcsc_up, name_str, ""], separators=(",", ":"), ensure_ascii=False)
+    cache[ck] = entry
+    _atomic_write_text(p, json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    return p
 
 
 def load_verified_ic_pinouts(pinouts_path: Path | None = None) -> dict[str, Any]:
@@ -58,8 +312,13 @@ def load_hydrated_ic_pinouts(cache_path: Path | None = None) -> dict[str, Any]:
         return {"schemaVersion": "1.2.0", "devices": []}
 
 
-def save_hydrated_device_pinout(device: dict[str, Any], *, cache_path: Path | None = None) -> Path:
-    """Atomically cache a live-hydrated `SYS_LIB` device pinout + footprint outside the repo."""
+def save_hydrated_device_pinout(
+    device: dict[str, Any],
+    *,
+    cache_path: Path | None = None,
+    geo_cache_path: Path | None = None,
+) -> Path:
+    """Atomically cache a live-hydrated `SYS_LIB` device pinout in both local caches."""
     p = get_hydrated_pinouts_cache_path(cache_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     data = load_hydrated_ic_pinouts(p)
@@ -80,9 +339,9 @@ def save_hydrated_device_pinout(device: dict[str, Any], *, cache_path: Path | No
         "deviceCount": len(devices),
         "devices": devices,
     }
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    _atomic_write_text(p, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if geo_cache_path is not None or cache_path is None:
+        save_syslib_geo_cache_entry(device, geo_cache_path=geo_cache_path)
     return p
 
 
@@ -148,37 +407,282 @@ def find_verified_device_pinout(
     return None
 
 
-def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert a `cli-lib.js resolveDevices` row (`symbol.pins` + `footprint.pads`) into a verified device record."""
-    if not isinstance(raw_device, dict) or raw_device.get("error"):
-        return None
-    sym = raw_device.get("symbol") or {}
-    fp = raw_device.get("footprint") or {}
-    raw_pins = sym.get("pins") or []
-    raw_pads = fp.get("pads") or []
-    if not raw_pins or not raw_pads:
-        return None
+def _extract_catalog_metadata(raw_device: dict[str, Any], fp: dict[str, Any]) -> dict[str, Any]:
+    """Extract verbatim catalog metadata (`Manufacturer`, `Description`, `Supplier Footprint`, `footprint_title`)."""
+    other_raw = raw_device.get("otherProperty") if isinstance(raw_device.get("otherProperty"), dict) else {}
+    other_prop = {str(k): v for k, v in other_raw.items() if v is not None and str(v).strip() != ""}
+    mpn = str(
+        raw_device.get("manufacturerPart")
+        or other_prop.get("Manufacturer Part")
+        or raw_device.get("mpn")
+        or raw_device.get("name")
+        or raw_device.get("supplierId")
+        or raw_device.get("lcsc")
+        or ""
+    ).strip()
+    lcsc = str(
+        raw_device.get("supplierId")
+        or other_prop.get("Supplier Part")
+        or raw_device.get("lcsc")
+        or ""
+    ).strip().upper()
+    manufacturer = str(
+        raw_device.get("manufacturer") or other_prop.get("Manufacturer") or ""
+    ).strip()
+    description = str(
+        raw_device.get("description") or other_prop.get("Description") or ""
+    ).strip()
+    fp_title = str(
+        raw_device.get("footprint_title")
+        or raw_device.get("footprintTitle")
+        or fp.get("title")
+        or raw_device.get("footprintName")
+        or fp.get("name")
+        or ""
+    ).strip()
+    fp_name = str(
+        raw_device.get("footprintName") or fp.get("name") or fp_title or "SMD"
+    ).strip()
+    supplier_footprint = str(
+        raw_device.get("supplierFootprint")
+        or raw_device.get("supplier_footprint")
+        or other_prop.get("Supplier Footprint")
+        or fp_title
+        or fp_name
+        or ""
+    ).strip()
+    des_raw = str(
+        raw_device.get("designator") or other_prop.get("Designator") or "U"
+    ).rstrip("?").strip() or "U"
 
+    if manufacturer and "Manufacturer" not in other_prop:
+        other_prop["Manufacturer"] = manufacturer
+    if description and "Description" not in other_prop:
+        other_prop["Description"] = description
+    if supplier_footprint and "Supplier Footprint" not in other_prop:
+        other_prop["Supplier Footprint"] = supplier_footprint
+    if lcsc and "Supplier Part" not in other_prop:
+        other_prop["Supplier Part"] = lcsc
+    if mpn and "Manufacturer Part" not in other_prop:
+        other_prop["Manufacturer Part"] = mpn
+
+    c99_warnings: list[str] = []
+    for candidate in (fp_title, fp_name):
+        if candidate and _PRIVATE_C99_FOOTPRINT_RE.search(candidate):
+            msg = (
+                f"Private/community footprint suffix detected in '{candidate}' "
+                "(matches _C99*); verify pad geometry and prefer a standard SYS_LIB part."
+            )
+            if msg not in c99_warnings:
+                c99_warnings.append(msg)
+
+    return {
+        "mpn": mpn,
+        "lcsc": lcsc,
+        "designator": des_raw,
+        "manufacturer": manufacturer,
+        "description": description,
+        "supplierFootprint": supplier_footprint,
+        "footprintName": fp_name,
+        "footprint_title": fp_title,
+        "otherProperty": other_prop,
+        "warnings": c99_warnings,
+    }
+
+
+def _normalize_single_pin(
+    p: dict[str, Any],
+    *,
+    unit_index: int | None = None,
+    sub_part_name: str | None = None,
+) -> dict[str, Any] | None:
+    pnum = p.get("pinNumber") if p.get("pinNumber") is not None else p.get("num")
+    if pnum is None:
+        return None
+    pnum_s = str(pnum).strip()
+    if not pnum_s:
+        return None
+    pname = str(p.get("pinName") or p.get("name") or pnum_s).strip()
+    pin_out: dict[str, Any] = {
+        "num": pnum_s,
+        "name": pname,
+        "side": p.get("side") or "left",
+        "type": p.get("direction") or p.get("electricType") or p.get("type") or "Undefined",
+    }
+    if _is_finite_number(p.get("x")) and _is_finite_number(p.get("y")):
+        pin_out["x"] = float(p["x"])
+        pin_out["y"] = float(p["y"])
+    if _is_finite_number(p.get("length")):
+        pin_out["length"] = float(p["length"])
+    if _is_finite_number(p.get("rotation")):
+        pin_out["rotation"] = float(p["rotation"])
+    raw_uidx = unit_index if unit_index is not None else (p.get("unit_index") if p.get("unit_index") is not None else p.get("unitIndex"))
+    raw_sp = sub_part_name if sub_part_name else (p.get("sub_part_name") or p.get("subPartName"))
+    if raw_uidx is not None:
+        try:
+            pin_out["unit_index"] = int(raw_uidx)
+        except (TypeError, ValueError):
+            pass
+    if raw_sp:
+        pin_out["sub_part_name"] = str(raw_sp).strip()
+    return pin_out
+
+
+def _merge_syslib_multipart_pins(
+    raw_device: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Merge pins across all native multi-part `SYS_LIB` symbol units preserving `unit_index`/`sub_part_name`."""
+    sym = raw_device.get("symbol") if isinstance(raw_device.get("symbol"), dict) else {}
+    warnings_out: list[str] = []
+    for w in raw_device.get("warnings") or []:
+        ws = str(w or "").strip()
+        if ws and ws not in warnings_out:
+            warnings_out.append(ws)
+
+    unit_candidates: list[Any] = []
+    for src in (
+        raw_device.get("subParts"),
+        raw_device.get("sub_parts"),
+        raw_device.get("symbolUnits"),
+        sym.get("subParts"),
+        sym.get("sub_parts"),
+        sym.get("units"),
+    ):
+        if isinstance(src, list) and src:
+            unit_candidates = src
+            break
+
+    units_with_pins: list[dict[str, Any]] = []
+    declared_unit_count = 0
+    for item in unit_candidates:
+        if isinstance(item, dict):
+            declared_unit_count += 1
+            item_sym = item.get("symbol") if isinstance(item.get("symbol"), dict) else {}
+            item_pins = item.get("pins") if isinstance(item.get("pins"), list) else item_sym.get("pins")
+            if isinstance(item_pins, list) and item_pins:
+                units_with_pins.append(item)
+        elif isinstance(item, str) and item.strip():
+            declared_unit_count += 1
+
+    sym_uuids = raw_device.get("symbolUuids") or sym.get("symbolUuids") or []
+    if isinstance(sym_uuids, list):
+        declared_unit_count = max(declared_unit_count, len([u for u in sym_uuids if u]))
+
+    raw_flat_pins = sym.get("pins") if isinstance(sym.get("pins"), list) else (raw_device.get("pins") or [])
     pins_out: list[dict[str, Any]] = []
     seen_pnums: set[str] = set()
-    for p in raw_pins:
-        pnum = p.get("pinNumber") if p.get("pinNumber") is not None else p.get("num")
-        if pnum is None:
-            continue
-        pnum_s = str(pnum).strip()
-        if not pnum_s or pnum_s in seen_pnums:
-            continue
-        seen_pnums.add(pnum_s)
-        pname = str(p.get("pinName") or p.get("name") or pnum_s).strip()
-        pins_out.append(
-            {
-                "num": pnum_s,
-                "name": pname,
-                "side": p.get("side") or "left",
-                "type": p.get("direction") or p.get("electricType") or p.get("type") or "Undefined",
-            }
+    sub_parts_summary: list[dict[str, Any]] = []
+
+    if units_with_pins:
+        for enum_idx, u in enumerate(units_with_pins, 1):
+            raw_ui = u.get("unit_index") if u.get("unit_index") is not None else u.get("unitIndex")
+            try:
+                unit_idx = int(raw_ui) if raw_ui is not None and int(raw_ui) >= 1 else enum_idx
+            except (TypeError, ValueError):
+                unit_idx = enum_idx
+            sp_name = str(
+                u.get("subPartName")
+                or u.get("sub_part_name")
+                or u.get("partName")
+                or u.get("name")
+                or f"Part{unit_idx}"
+            ).strip()
+            u_sym_uuid = str(u.get("symbolUuid") or u.get("uuid") or "").strip()
+            u_sym = u.get("symbol") if isinstance(u.get("symbol"), dict) else {}
+            u_pins_raw = u.get("pins") if isinstance(u.get("pins"), list) else (u_sym.get("pins") or [])
+            u_pin_nums: list[str] = []
+            for p in u_pins_raw:
+                if not isinstance(p, dict):
+                    continue
+                norm = _normalize_single_pin(p, unit_index=unit_idx, sub_part_name=sp_name)
+                if norm is None:
+                    continue
+                if norm["num"] not in u_pin_nums:
+                    u_pin_nums.append(norm["num"])
+                if norm["num"] not in seen_pnums:
+                    seen_pnums.add(norm["num"])
+                    pins_out.append(norm)
+            if u_pin_nums:
+                sub_parts_summary.append(
+                    {
+                        "id": str(u.get("id") or unit_idx),
+                        "unit_index": unit_idx,
+                        "subPartName": sp_name,
+                        "sub_part_name": sp_name,
+                        "symbolUuid": u_sym_uuid,
+                        "pins": u_pin_nums,
+                        "pin_count": len(u_pin_nums),
+                    }
+                )
+        for p in raw_flat_pins:
+            if not isinstance(p, dict):
+                continue
+            norm = _normalize_single_pin(p)
+            if norm is not None and norm["num"] not in seen_pnums:
+                seen_pnums.add(norm["num"])
+                pins_out.append(norm)
+    else:
+        grouped_order: list[tuple[int, str]] = []
+        grouped_pins: dict[tuple[int, str], list[str]] = {}
+        has_unit_annotations = False
+        for p in raw_flat_pins:
+            if not isinstance(p, dict):
+                continue
+            norm = _normalize_single_pin(p)
+            if norm is None or norm["num"] in seen_pnums:
+                continue
+            seen_pnums.add(norm["num"])
+            pins_out.append(norm)
+            if "unit_index" in norm or "sub_part_name" in norm:
+                has_unit_annotations = True
+                u_idx = int(norm.get("unit_index") or 1)
+                sp_nm = str(norm.get("sub_part_name") or f"Part{u_idx}")
+                gkey = (u_idx, sp_nm)
+                if gkey not in grouped_pins:
+                    grouped_order.append(gkey)
+                    grouped_pins[gkey] = []
+                grouped_pins[gkey].append(norm["num"])
+        if has_unit_annotations:
+            for u_idx, sp_nm in grouped_order:
+                p_list = grouped_pins[(u_idx, sp_nm)]
+                sub_parts_summary.append(
+                    {
+                        "id": str(u_idx),
+                        "unit_index": u_idx,
+                        "subPartName": sp_nm,
+                        "sub_part_name": sp_nm,
+                        "symbolUuid": "",
+                        "pins": p_list,
+                        "pin_count": len(p_list),
+                    }
+                )
+
+    if declared_unit_count > 1 and len(sub_parts_summary) < declared_unit_count:
+        warn_mp = (
+            f"Device declares {declared_unit_count} native sub-parts but only "
+            f"{len(sub_parts_summary) or 1} unit(s) provided pins; pinout may be incomplete."
         )
+        if warn_mp not in warnings_out:
+            warnings_out.append(warn_mp)
+
+    return pins_out, sub_parts_summary, warnings_out
+
+
+def convert_resolved_syslib_to_verified_device(
+    raw_device: dict[str, Any],
+    *,
+    allow_missing_pads: bool = False,
+) -> dict[str, Any] | None:
+    """Convert a `cli-lib.js resolveDevices` row (single- or multi-part) into a verified device record."""
+    if not isinstance(raw_device, dict) or raw_device.get("error"):
+        return None
+    fp = raw_device.get("footprint") if isinstance(raw_device.get("footprint"), dict) else {}
+    raw_pads = fp.get("pads") or []
+
+    pins_out, sub_parts_summary, mp_warnings = _merge_syslib_multipart_pins(raw_device)
     if not pins_out:
+        return None
+    if not raw_pads and not allow_missing_pads:
         return None
 
     pads_out: list[list[Any]] = []
@@ -207,7 +711,7 @@ def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> di
             pads_out.append([str(pnum), px, py, pw, ph, hole])
         else:
             pads_out.append([str(pnum), px, py, pw, ph])
-    if not pads_out:
+    if not pads_out and not allow_missing_pads:
         return None
 
     bbox = fp.get("bbox")
@@ -220,30 +724,589 @@ def convert_resolved_syslib_to_verified_device(raw_device: dict[str, Any]) -> di
             round(float(bbox["x2"]), 2),
             round(float(bbox["y2"]), 2),
         ]
-    else:
+    elif xs and ys:
         outline = [
             round(min(xs) - 10.0, 2),
             round(min(ys) - 10.0, 2),
             round(max(xs) + 10.0, 2),
             round(max(ys) + 10.0, 2),
         ]
+    else:
+        outline = [0.0, 0.0, 0.0, 0.0]
 
-    mpn = str(raw_device.get("name") or raw_device.get("manufacturerPart") or raw_device.get("supplierId") or "IC").strip()
-    lcsc = str(raw_device.get("supplierId") or "").strip().upper()
-    des_raw = str(raw_device.get("designator") or "U").rstrip("?").strip() or "U"
-    return {
+    meta = _extract_catalog_metadata(raw_device, fp)
+    mpn = meta["mpn"] or str(raw_device.get("name") or raw_device.get("supplierId") or "IC").strip()
+    lcsc = meta["lcsc"]
+    all_warnings = list(mp_warnings)
+    for wm in meta["warnings"]:
+        if wm not in all_warnings:
+            all_warnings.append(wm)
+
+    out_dev: dict[str, Any] = {
         "mpn": mpn,
         "aliases": [mpn],
         "lcsc": lcsc,
         "uuid": str(raw_device.get("uuid") or ""),
+        "libraryUuid": str(raw_device.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87"),
         "category": "hydrated_sys_lib",
-        "designator": des_raw,
-        "footprintName": str(raw_device.get("footprintName") or "SMD"),
+        "designator": meta["designator"],
+        "manufacturer": meta["manufacturer"],
+        "description": meta["description"],
+        "supplierFootprint": meta["supplierFootprint"],
+        "footprintName": meta["footprintName"],
+        "footprint_title": meta["footprint_title"],
+        "otherProperty": meta["otherProperty"],
         "symbolName": str(raw_device.get("symbolName") or mpn),
         "pins": pins_out,
         "pads": pads_out,
         "outline": outline,
         "source": "easyeda_sys_lib_live_hydrated",
+    }
+    raw_sym = raw_device.get("symbol") if isinstance(raw_device.get("symbol"), dict) else {}
+    if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")) or _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
+        sym_kept: dict[str, Any] = {"pins": pins_out}
+        if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")):
+            sym_kept["bodyBBox"] = dict(raw_sym["bodyBBox"])
+        if _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
+            sym_kept["fullBBox"] = dict(raw_sym["fullBBox"])
+        if raw_sym.get("bbox") is not None:
+            sym_kept["bbox"] = raw_sym["bbox"]
+        out_dev["symbol"] = sym_kept
+    if sub_parts_summary:
+        out_dev["sub_parts"] = sub_parts_summary
+        out_dev["subParts"] = sub_parts_summary
+        out_dev["unit_count"] = len(sub_parts_summary)
+    if all_warnings:
+        out_dev["warnings"] = all_warnings
+        out_dev["warning"] = all_warnings[0]
+    return out_dev
+
+
+def convert_plugin_jlc_item_to_verified_device(
+    raw_item: dict[str, Any],
+    *,
+    allow_missing_pads: bool = False,
+) -> dict[str, Any] | None:
+    """Convert a companion-plugin live JLC RPC item into the verified/hydrated device schema."""
+    if not isinstance(raw_item, dict) or raw_item.get("error"):
+        return None
+    sym = raw_item.get("symbol") if isinstance(raw_item.get("symbol"), dict) else {}
+    fp = raw_item.get("footprint") if isinstance(raw_item.get("footprint"), dict) else {}
+    raw_pins = raw_item.get("pins") if isinstance(raw_item.get("pins"), list) else (sym.get("pins") or [])
+    has_sub_part_pins = any(
+        isinstance(src, list)
+        and any(isinstance(u, dict) and (u.get("pins") or (isinstance(u.get("symbol"), dict) and u["symbol"].get("pins"))) for u in src)
+        for src in (
+            raw_item.get("subParts"),
+            raw_item.get("sub_parts"),
+            raw_item.get("symbolUnits"),
+            sym.get("subParts"),
+            sym.get("sub_parts"),
+            sym.get("units"),
+        )
+    )
+    if not raw_pins and not has_sub_part_pins:
+        return None
+    raw_pads = raw_item.get("pads") if isinstance(raw_item.get("pads"), list) else (fp.get("pads") or [])
+    pads_norm = raw_pads
+    if not pads_norm and not allow_missing_pads and raw_pins:
+        pads_norm = [
+            {"padNumber": str(p.get("pinNumber") or p.get("num") or i + 1), "x": i * 25.0, "y": 0.0, "width": 16.0, "height": 28.0}
+            for i, p in enumerate(raw_pins[:16])
+        ]
+    norm_raw: dict[str, Any] = {
+        "name": raw_item.get("mpn") or raw_item.get("name") or raw_item.get("lcsc") or "IC",
+        "manufacturerPart": raw_item.get("mpn") or raw_item.get("name") or "",
+        "supplierId": raw_item.get("lcsc") or raw_item.get("supplierId") or "",
+        "uuid": raw_item.get("uuid") or "",
+        "libraryUuid": raw_item.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87",
+        "designator": raw_item.get("designator") or "U",
+        "manufacturer": raw_item.get("manufacturer") or "",
+        "description": raw_item.get("description") or "",
+        "supplierFootprint": raw_item.get("supplierFootprint") or raw_item.get("supplier_footprint") or "",
+        "otherProperty": raw_item.get("otherProperty") if isinstance(raw_item.get("otherProperty"), dict) else {},
+        "symbolName": raw_item.get("symbolName") or sym.get("name") or "",
+        "footprintName": raw_item.get("footprintName") or fp.get("name") or "",
+        "footprint_title": raw_item.get("footprint_title") or raw_item.get("footprintTitle") or fp.get("title") or "",
+        "symbol": {**sym, "pins": raw_pins},
+        "footprint": {
+            **fp,
+            "pads": pads_norm,
+            "bbox": raw_item.get("bbox") or fp.get("bbox"),
+        },
+    }
+    for k in ("subParts", "sub_parts", "symbolUnits", "symbolUuids", "warnings"):
+        if raw_item.get(k):
+            norm_raw[k] = raw_item[k]
+    return convert_resolved_syslib_to_verified_device(norm_raw, allow_missing_pads=allow_missing_pads)
+
+
+def _fetch_syslib_device_multipart_live(
+    identifier: str,
+    *,
+    timeout_ms: int = 90_000,
+) -> dict[str, Any] | None:
+    """Query EasyEDA Pro `SYS_LIB` directly via headless CLI, enumerating ALL sub-part symbol units."""
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return None
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    is_lcsc = ident.upper().startswith("C") and ident[1:].isdigit()
+    lcsc_val = ident.upper() if is_lcsc else ""
+
+    sid, should_close, err = _open_workspace_session(bin_path, isolate=True)
+    if err or not sid:
+        return None
+
+    js_body = f"""
+'use strict';
+async function try2(fn) {{
+  let last;
+  for (let i = 0; i < 3; i += 1) {{
+    try {{ return await fn(); }} catch (e) {{ last = e; await new Promise((r) => setTimeout(r, 800)); }}
+  }}
+  throw last;
+}}
+const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
+await eda.lib_LibrariesList.getAllLibrariesList().catch(() => {{}});
+try {{ await eda.lib_Device.searchByProperties({{ supplierId: 'C7950' }}, sys, undefined, undefined, 1, 1); }} catch (e) {{ /* warm-up */ }}
+
+const reqLcsc = {json.dumps(lcsc_val)};
+const reqQuery = {json.dumps(ident)};
+let items = [];
+if (reqLcsc) {{
+  items = await try2(() => eda.lib_Device.searchByProperties({{ supplierId: reqLcsc }}, sys, undefined, undefined, 5, 1)).catch(() => []);
+  if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {{
+    let r = await try2(() => eda.lib_Device.getByLcscIds([reqLcsc], sys, true)).catch(() => null);
+    if (!r || (Array.isArray(r) && !r.length)) {{
+      r = await try2(() => eda.lib_Device.getByLcscIds(reqLcsc, sys, true)).catch(() => null);
+    }}
+    items = Array.isArray(r) ? r : (r ? [r] : []);
+  }}
+}}
+if (!items || !items.length) {{
+  items = await try2(() => eda.lib_Device.search(reqQuery, sys, undefined, undefined, 10, 1)).catch(() => []);
+}}
+const exact = (items || []).find((x) => {{
+  const sup = String((x && (x.supplierId || (x.otherProperty && x.otherProperty['Supplier Part']))) || '').toUpperCase();
+  return (reqLcsc && sup === reqLcsc) || String((x && x.name) || '').toLowerCase() === reqQuery.toLowerCase();
+}});
+const d = exact || (items && items[0]) || null;
+if (!d) return null;
+
+let dFull = d;
+if (d.uuid && typeof eda.lib_Device.get === 'function') {{
+  const got = await eda.lib_Device.get(d.uuid, d.libraryUuid || sys).catch(() => null);
+  if (got && typeof got === 'object') dFull = Object.assign({{}}, d, got);
+}}
+const otherProp = Object.assign({{}}, (d.otherProperty || {{}}), (dFull.otherProperty || {{}}));
+const symObj = (dFull.symbol && typeof dFull.symbol === 'object') ? dFull.symbol : ((d.symbol && typeof d.symbol === 'object') ? d.symbol : {{}});
+const fpObj = (dFull.footprint && typeof dFull.footprint === 'object') ? dFull.footprint : ((d.footprint && typeof d.footprint === 'object') ? d.footprint : {{}});
+const symUuid = symObj.uuid || dFull.symbolUuid || d.symbolUuid || '';
+const fpUuid = fpObj.uuid || dFull.footprintUuid || d.footprintUuid || '';
+
+let symDoc = null;
+if (symUuid && eda.lib_Symbol && typeof eda.lib_Symbol.get === 'function') {{
+  symDoc = await eda.lib_Symbol.get(symUuid, symObj.libraryUuid || sys).catch(() => null);
+}}
+
+const unitNames = [];
+const unitUuids = [];
+const pushName = (n) => {{
+  const s = String(n || '').trim();
+  if (s && !unitNames.includes(s)) unitNames.push(s);
+}};
+const pushUuid = (u, nm) => {{
+  const us = String(u || '').trim();
+  if (us && !unitUuids.some((x) => x.uuid === us)) unitUuids.push({{ uuid: us, name: String(nm || '').trim() }});
+}};
+const collectFrom = (src) => {{
+  if (!Array.isArray(src)) return;
+  for (const it of src) {{
+    if (typeof it === 'string') pushName(it);
+    else if (it && typeof it === 'object') {{
+      const u = it.symbolUuid || it.uuid;
+      const nm = it.subPartName || it.sub_part_name || it.partName || it.name || it.title;
+      if (u && u !== symUuid) pushUuid(u, nm);
+      else if (nm) pushName(nm);
+    }}
+  }}
+}};
+for (const obj of [d, dFull, symObj, symDoc]) {{
+  if (!obj || typeof obj !== 'object') continue;
+  collectFrom(obj.subParts);
+  collectFrom(obj.subPartList);
+  collectFrom(obj.subPartNames);
+  collectFrom(obj.symbolUnits);
+  collectFrom(obj.units);
+  collectFrom(obj.symbolUuids);
+}}
+
+const subPartsOut = [];
+const warningsOut = [];
+const fetchGeo = async (u, spName) => {{
+  if (!u || !eda.lib_Symbol || typeof eda.lib_Symbol.getGeometry !== 'function') return null;
+  return await try2(() => eda.lib_Symbol.getGeometry(u, symObj.libraryUuid || sys, spName || undefined)).catch(() => null);
+}};
+
+if (unitUuids.length > 0) {{
+  for (let i = 0; i < unitUuids.length; i += 1) {{
+    const entry = unitUuids[i];
+    const g = await fetchGeo(entry.uuid, undefined);
+    const pins = (g && Array.isArray(g.pins)) ? g.pins : [];
+    subPartsOut.push({{
+      unit_index: i + 1,
+      subPartName: entry.name || (g && (g.subPartName || g.name)) || ('Part' + (i + 1)),
+      symbolUuid: entry.uuid,
+      bbox: (g && g.bbox) || null,
+      bodyBBox: (g && g.bodyBBox) || null,
+      fullBBox: (g && g.fullBBox) || null,
+      pins,
+    }});
+    if (!pins.length) warningsOut.push('Sub-part ' + (i + 1) + ' (' + entry.uuid + ') returned 0 pins.');
+  }}
+}} else if (unitNames.length > 0 && symUuid) {{
+  for (let i = 0; i < unitNames.length; i += 1) {{
+    const nm = unitNames[i];
+    const g = await fetchGeo(symUuid, nm);
+    const pins = (g && Array.isArray(g.pins)) ? g.pins : [];
+    subPartsOut.push({{
+      unit_index: i + 1,
+      subPartName: nm,
+      symbolUuid: symUuid,
+      bbox: (g && g.bbox) || null,
+      bodyBBox: (g && g.bodyBBox) || null,
+      fullBBox: (g && g.fullBBox) || null,
+      pins,
+    }});
+    if (!pins.length) warningsOut.push('Sub-part ' + (i + 1) + ' (' + nm + ') returned 0 pins.');
+  }}
+}} else if (symUuid) {{
+  const g0 = await fetchGeo(symUuid, undefined);
+  const innerUnits = [];
+  if (g0 && typeof g0 === 'object') {{
+    for (const k of ['subParts', 'subPartNames', 'units']) {{
+      if (Array.isArray(g0[k]) && g0[k].length > 1) {{
+        for (const it of g0[k]) {{
+          if (typeof it === 'string' && it.trim() && !innerUnits.includes(it.trim())) innerUnits.push(it.trim());
+          else if (it && typeof it === 'object') {{
+            const nm = String(it.subPartName || it.name || '').trim();
+            if (nm && !innerUnits.includes(nm)) innerUnits.push(nm);
+          }}
+        }}
+      }}
+    }}
+  }}
+  if (innerUnits.length > 1) {{
+    for (let i = 0; i < innerUnits.length; i += 1) {{
+      const nm = innerUnits[i];
+      const gi = await fetchGeo(symUuid, nm);
+      subPartsOut.push({{
+        unit_index: i + 1,
+        subPartName: nm,
+        symbolUuid: symUuid,
+        bbox: (gi && gi.bbox) || null,
+        bodyBBox: (gi && gi.bodyBBox) || null,
+        fullBBox: (gi && gi.fullBBox) || null,
+        pins: (gi && Array.isArray(gi.pins)) ? gi.pins : [],
+      }});
+    }}
+  }} else if (g0) {{
+    subPartsOut.push({{
+      unit_index: 1,
+      subPartName: g0.subPartName || dFull.symbolName || symObj.name || 'Part1',
+      symbolUuid: symUuid,
+      bbox: g0.bbox || null,
+      bodyBBox: g0.bodyBBox || null,
+      fullBBox: g0.fullBBox || null,
+      pins: Array.isArray(g0.pins) ? g0.pins : [],
+    }});
+  }}
+}}
+
+const mergedPins = [];
+const seenNums = new Set();
+for (const sp of subPartsOut) {{
+  for (const p of sp.pins || []) {{
+    const num = p.pinNumber != null ? String(p.pinNumber) : (p.num != null ? String(p.num) : '');
+    if (!num || seenNums.has(num)) continue;
+    seenNums.add(num);
+    mergedPins.push(Object.assign({{}}, p, {{ unit_index: sp.unit_index, sub_part_name: sp.subPartName }}));
+  }}
+}}
+
+const fp = (fpUuid && eda.lib_Footprint && typeof eda.lib_Footprint.getGeometry === 'function')
+  ? await try2(() => eda.lib_Footprint.getGeometry(fpUuid, fpObj.libraryUuid || sys)).catch(() => null)
+  : null;
+const fpTitle = String(dFull.footprintName || d.footprintName || fpObj.title || fpObj.name || (fp && (fp.title || fp.name)) || '').trim();
+if (/_C99\\d+/i.test(fpTitle)) {{
+  warningsOut.push('Private/community footprint suffix detected in ' + fpTitle + ' (matches _C99*).');
+}}
+
+return {{
+  key: reqLcsc || reqQuery,
+  name: dFull.name || d.name || reqQuery,
+  manufacturerPart: otherProp['Manufacturer Part'] || dFull.manufacturerPart || d.manufacturerId || dFull.name || d.name || '',
+  manufacturer: otherProp.Manufacturer || dFull.manufacturer || d.manufacturer || '',
+  description: dFull.description || d.description || otherProp.Description || '',
+  supplierFootprint: otherProp['Supplier Footprint'] || dFull.supplierFootprint || fpTitle || '',
+  otherProperty: otherProp,
+  uuid: dFull.uuid || d.uuid || '',
+  libraryUuid: dFull.libraryUuid || d.libraryUuid || sys,
+  designator: otherProp.Designator || 'U?',
+  supplierId: otherProp['Supplier Part'] || dFull.supplierId || d.supplierId || reqLcsc || null,
+  symbolName: dFull.symbolName || d.symbolName || symObj.name || null,
+  footprintName: fpTitle || null,
+  footprint_title: fpTitle || null,
+  subParts: subPartsOut,
+  symbol: {{
+    pins: mergedPins,
+    bbox: (subPartsOut[0] && subPartsOut[0].bbox) || null,
+    bodyBBox: (subPartsOut[0] && subPartsOut[0].bodyBBox) || null,
+    fullBBox: (subPartsOut[0] && subPartsOut[0].fullBBox) || null,
+  }},
+  footprint: fp || null,
+  warnings: warningsOut,
+}};
+"""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            cf = Path(td) / "multipart_pins.js"
+            cf.write_text(js_body, encoding="utf-8")
+            res = _run_lceda_cli(
+                bin_path,
+                ["invoke", "--session", str(sid), "--code-file", str(cf), "--timeout", str(timeout_ms)],
+                timeout=max(60, int(timeout_ms // 1000) + 30),
+            )
+        if not res.get("ok"):
+            return None
+        val = res.get("value")
+        return val if isinstance(val, dict) and not val.get("error") else None
+    except Exception:
+        return None
+    finally:
+        if should_close:
+            _close_lceda_session(bin_path, sid)
+
+
+def _format_compact_pins_list(pins: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for p in pins[:160]:
+        pnum = str(p.get("num") or p.get("pinNumber") or "").strip()
+        pname = str(p.get("name") or p.get("pinName") or pnum).strip()
+        if not pnum:
+            continue
+        side_raw = str(p.get("side") or "").strip().upper()
+        sc = side_raw[:1] if side_raw[:1] in {"L", "R", "T", "B"} else ""
+        parts.append(f"{pnum}:{pname}" + (f"({sc})" if sc else ""))
+    return ", ".join(parts)
+
+
+def batch_resolve_parts_live(
+    items: list[dict[str, Any]],
+    *,
+    limit_per_item: int = 5,
+    cache_path: Path | None = None,
+    timeout_s: float = 18.0,
+) -> dict[str, Any]:
+    """Resolve up to 30 parts in 1 turn: local verified cache first, then 1 live plugin RPC batch."""
+    t0 = time.monotonic()
+    clean_items = [it for it in (items or []) if isinstance(it, dict)][:30]
+    results: list[dict[str, Any] | None] = [None] * len(clean_items)
+    missing: list[dict[str, Any]] = []
+
+    for idx, it in enumerate(clean_items):
+        lcsc_req = str(it.get("lcsc") or "").strip().upper()
+        query_req = str(it.get("query") or it.get("mpn") or lcsc_req).strip()
+        need_pins = bool(it.get("need_pins", False))
+        force_live = bool(it.get("force_live", False))
+        lim = max(1, min(int(it.get("limit") or limit_per_item), 12))
+        if not query_req and not lcsc_req:
+            results[idx] = {"ok": False, "error": "empty query/lcsc"}
+            continue
+
+        if not force_live:
+            ident = lcsc_req or query_req
+            vdev = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
+            if vdev is not None:
+                v_pins = list(vdev.get("pins") or [])
+                entry: dict[str, Any] = {
+                    "ok": True,
+                    "query": query_req,
+                    "source": "local_verified",
+                    "lcsc": vdev.get("lcsc") or lcsc_req,
+                    "mpn": vdev.get("mpn") or query_req,
+                    "footprint": vdev.get("footprintName") or "",
+                    "pin_count": len(v_pins),
+                }
+                if need_pins and v_pins:
+                    entry["pins"] = _format_compact_pins_list(v_pins)
+                results[idx] = entry
+                continue
+            if not need_pins:
+                local_hits = search_standard_parts(ident)
+                if local_hits:
+                    top = local_hits[0]
+                    results[idx] = {
+                        "ok": True,
+                        "query": query_req,
+                        "source": "local_standard",
+                        "lcsc": top.get("lcsc") or "",
+                        "mpn": top.get("mpn") or top.get("value") or query_req,
+                        "footprint": top.get("footprint") or "",
+                        "basic": bool(top.get("basic")),
+                        "pin_count": 2 if top.get("category") in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"} else None,
+                    }
+                    continue
+
+        missing.append(
+            {
+                "idx": idx,
+                "query": query_req,
+                "lcsc": lcsc_req,
+                "need_pins": need_pins,
+                "limit": lim,
+            }
+        )
+
+    jlc_bridge_used = False
+    bridge_error: str | None = None
+    hydrated_saved = 0
+    if missing:
+        bridge = get_live_jlc_bridge()
+        if bridge is not None:
+            try:
+                rpc_res = bridge(
+                    "jlc_batch_resolve",
+                    {"queries": missing, "limit": limit_per_item},
+                    timeout_s,
+                )
+            except Exception as exc:
+                rpc_res = None
+                bridge_error = str(exc)[:180]
+            if isinstance(rpc_res, dict) and rpc_res.get("ok"):
+                jlc_bridge_used = True
+                rows_map: dict[int, dict[str, Any]] = {}
+                for row in rpc_res.get("results") or []:
+                    if isinstance(row, dict) and row.get("idx") is not None:
+                        try:
+                            rows_map[int(row["idx"])] = row
+                        except (TypeError, ValueError):
+                            pass
+                pcache = _load_pins_cache()
+                pcache_dirty = False
+                for m in missing:
+                    idx = int(m["idx"])
+                    r = rows_map.get(idx)
+                    if not r or not r.get("ok"):
+                        results[idx] = {
+                            "ok": False,
+                            "query": m["query"],
+                            "source": "live_jlc_rpc",
+                            "error": str((r or {}).get("error") or "not found in JLC SYS_LIB"),
+                        }
+                        continue
+                    cands = [c for c in (r.get("items") or []) if isinstance(c, dict)]
+                    if not cands:
+                        results[idx] = {
+                            "ok": False,
+                            "query": m["query"],
+                            "source": "live_jlc_rpc",
+                            "error": "0 matches in JLC SYS_LIB",
+                        }
+                        continue
+                    top_raw = cands[0]
+                    has_real_pads = isinstance(top_raw.get("pads"), list) and len(top_raw["pads"]) > 0
+                    has_real_pins = isinstance(top_raw.get("pins"), list) and len(top_raw["pins"]) > 0
+                    if has_real_pins and has_real_pads:
+                        vdev = convert_plugin_jlc_item_to_verified_device(top_raw)
+                        if vdev is not None:
+                            save_hydrated_device_pinout(vdev, cache_path=cache_path)
+                            hydrated_saved += 1
+                    if has_real_pins:
+                        norm_pins = [
+                            {
+                                "num": str(p.get("pinNumber") if p.get("pinNumber") is not None else p.get("num")),
+                                "name": str(p.get("pinName") or p.get("name") or ""),
+                                "side": p.get("side"),
+                                "type": p.get("direction") or p.get("type"),
+                            }
+                            for p in top_raw["pins"]
+                            if (p.get("pinNumber") is not None or p.get("num") is not None)
+                        ]
+                        pin_rec = {
+                            "ok": True,
+                            "source": "easyeda_plugin_live_rpc",
+                            "mpn": str(top_raw.get("mpn") or top_raw.get("name") or m["query"]),
+                            "lcsc": str(top_raw.get("lcsc") or ""),
+                            "symbolName": str(top_raw.get("symbolName") or ""),
+                            "footprintName": str(top_raw.get("footprintName") or ""),
+                            "pin_count": len(norm_pins),
+                            "pinCount": len(norm_pins),
+                            "pins": norm_pins,
+                        }
+                        if pin_rec["lcsc"]:
+                            pcache[pin_rec["lcsc"].upper()] = pin_rec
+                            pcache_dirty = True
+                        if pin_rec["mpn"]:
+                            pcache[pin_rec["mpn"].upper()] = pin_rec
+                            pcache_dirty = True
+                    else:
+                        norm_pins = []
+                    entry_live: dict[str, Any] = {
+                        "ok": True,
+                        "query": m["query"],
+                        "source": "live_jlc_rpc",
+                        "lcsc": str(top_raw.get("lcsc") or ""),
+                        "mpn": str(top_raw.get("mpn") or top_raw.get("name") or m["query"]),
+                        "footprint": str(top_raw.get("footprintName") or ""),
+                        "hydrated": bool(has_real_pins and has_real_pads),
+                        "pin_count": len(norm_pins) if norm_pins else None,
+                    }
+                    if m["need_pins"] and norm_pins:
+                        entry_live["pins"] = _format_compact_pins_list(norm_pins)
+                    if len(cands) > 1:
+                        entry_live["alternatives"] = [
+                            {
+                                "lcsc": str(c.get("lcsc") or ""),
+                                "mpn": str(c.get("mpn") or c.get("name") or ""),
+                                "footprint": str(c.get("footprintName") or ""),
+                            }
+                            for c in cands[1:3]
+                        ]
+                    results[idx] = entry_live
+                if pcache_dirty:
+                    _save_pins_cache(pcache)
+            elif rpc_res is None:
+                bridge_error = bridge_error or "plugin RPC offline or timed out"
+            else:
+                bridge_error = str(rpc_res.get("error") or "plugin RPC error")[:180]
+        else:
+            bridge_error = "plugin RPC bridge not registered"
+
+    # Fill remaining unresolved items via local fallback (never spawn slow eda.js in batch mode)
+    for m in missing:
+        idx = int(m["idx"])
+        if results[idx] is None:
+            results[idx] = {
+                "ok": False,
+                "query": m["query"],
+                "source": "unresolved",
+                "error": bridge_error or "not found locally and live JLC bridge offline",
+            }
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "ok": True,
+        "count": len(clean_items),
+        "resolved_count": sum(1 for r in results if r and r.get("ok")),
+        "hydrated_saved": hydrated_saved,
+        "jlc_bridge_used": jlc_bridge_used,
+        "bridge_error": bridge_error,
+        "elapsed_ms": elapsed_ms,
+        "results": [r for r in results if r is not None],
     }
 
 
@@ -251,9 +1314,10 @@ def hydrate_device_pinout_live(
     identifier: str,
     *,
     cache_path: Path | None = None,
+    geo_cache_path: Path | None = None,
     force_live: bool = False,
 ) -> dict[str, Any] | None:
-    """Resolve an out-of-catalog part live from EasyEDA Pro `SYS_LIB` (real pins + real pad geometry) and cache it."""
+    """Resolve an out-of-catalog part live from EasyEDA Pro `SYS_LIB` (all sub-parts + metadata) and dual-cache it."""
     ident = (identifier or "").strip()
     if not ident:
         return None
@@ -261,6 +1325,35 @@ def hydrate_device_pinout_live(
         existing = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
         if existing is not None:
             return existing
+
+    # Fast path: live companion plugin reverse-RPC (~200 ms, stays in Full Online mode!)
+    bridge = get_live_jlc_bridge()
+    if bridge is not None:
+        is_lcsc_b = ident.upper().startswith("C") and ident[1:].isdigit()
+        q_item = {"idx": 0, "query": ident, "lcsc": ident.upper() if is_lcsc_b else "", "need_pins": True, "limit": 3}
+        try:
+            rpc_res = bridge("jlc_batch_resolve", {"queries": [q_item], "limit": 3}, 12.0)
+        except Exception:
+            rpc_res = None
+        if isinstance(rpc_res, dict) and rpc_res.get("ok"):
+            rows_b = rpc_res.get("results") or []
+            if rows_b and isinstance(rows_b[0], dict) and rows_b[0].get("ok"):
+                cands_b = rows_b[0].get("items") or []
+                if cands_b:
+                    dev_b = convert_plugin_jlc_item_to_verified_device(cands_b[0])
+                    if dev_b is not None:
+                        mp_incomplete = any("may be incomplete" in str(w) for w in (dev_b.get("warnings") or []))
+                        if not mp_incomplete:
+                            save_hydrated_device_pinout(dev_b, cache_path=cache_path, geo_cache_path=geo_cache_path)
+                            return dev_b
+
+    # Direct headless EasyEDA Pro SYS_LIB multi-part enumerator (handles sub-parts 2..N + full metadata)
+    mp_raw = _fetch_syslib_device_multipart_live(ident)
+    if mp_raw is not None:
+        dev_mp = convert_resolved_syslib_to_verified_device(mp_raw)
+        if dev_mp is not None:
+            save_hydrated_device_pinout(dev_mp, cache_path=cache_path, geo_cache_path=geo_cache_path)
+            return dev_mp
 
     doc = client_doctor()
     if not doc.get("ok"):
@@ -284,7 +1377,7 @@ def hydrate_device_pinout_live(
     dev = convert_resolved_syslib_to_verified_device(rows[0])
     if dev is None:
         return None
-    save_hydrated_device_pinout(dev, cache_path=cache_path)
+    save_hydrated_device_pinout(dev, cache_path=cache_path, geo_cache_path=geo_cache_path)
     return dev
 
 
@@ -304,17 +1397,393 @@ def client_doctor() -> dict[str, Any]:
     }
 
 
-def lcsc_search_parts(
-    query: str = "",
+def _matches_package_filter(item: dict[str, Any], package_filter: str | None) -> bool:
+    """Return True if `item` matches a comma-separated package filter (e.g. `0402`, `QFN`, `DFN`, `SOT-23`)."""
+    raw = (package_filter or "").strip()
+    if not raw:
+        return True
+    tokens = [tok.strip().upper() for tok in re.split(r"[,;|/]+", raw) if tok.strip()]
+    if not tokens:
+        return True
+    hay_parts = [
+        str(item.get("footprint") or ""),
+        str(item.get("footprintName") or ""),
+        str(item.get("supplierFootprint") or ""),
+        str(item.get("footprint_title") or ""),
+        str(item.get("value") or ""),
+        str(item.get("mpn") or ""),
+        str(item.get("id") or ""),
+        str(item.get("notes") or ""),
+    ]
+    hay_upper = " ".join(hay_parts).upper()
+    hay_compact = re.sub(r"[-_\s]+", "", hay_upper)
+    for tok in tokens:
+        tok_compact = re.sub(r"[-_\s]+", "", tok)
+        if tok in hay_upper or (tok_compact and tok_compact in hay_compact):
+            return True
+    return False
+
+
+def _fetch_syslib_devices_multipart_batch_live(
+    identifiers: list[str],
     *,
-    lcsc: str | None = None,
+    timeout_ms: int = 120_000,
+) -> dict[str, dict[str, Any]] | None:
+    """Query multiple EasyEDA Pro `SYS_LIB` devices (all sub-parts + pads) in ONE headless CLI session."""
+    clean_idents = [str(x).strip() for x in (identifiers or []) if str(x).strip()]
+    if not clean_idents:
+        return {}
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return None
+    sid, should_close, err = _open_workspace_session(bin_path, isolate=True)
+    if err or not sid:
+        return None
+
+    req_rows = [
+        {
+            "ident": ident,
+            "lcsc": ident.upper() if (ident.upper().startswith("C") and ident[1:].isdigit()) else "",
+        }
+        for ident in clean_idents
+    ]
+    js_body = f"""
+'use strict';
+async function try2(fn) {{
+  let last;
+  for (let i = 0; i < 3; i += 1) {{
+    try {{ return await fn(); }} catch (e) {{ last = e; await new Promise((r) => setTimeout(r, 800)); }}
+  }}
+  throw last;
+}}
+const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
+await eda.lib_LibrariesList.getAllLibrariesList().catch(() => {{}});
+try {{ await eda.lib_Device.searchByProperties({{ supplierId: 'C7950' }}, sys, undefined, undefined, 1, 1); }} catch (e) {{ /* warm-up */ }}
+
+const reqList = {json.dumps(req_rows, ensure_ascii=False)};
+const results = {{}};
+
+for (const row of reqList) {{
+  const reqQuery = row.ident;
+  const reqLcsc = row.lcsc;
+  try {{
+    let items = [];
+    if (reqLcsc) {{
+      items = await try2(() => eda.lib_Device.searchByProperties({{ supplierId: reqLcsc }}, sys, undefined, undefined, 5, 1)).catch(() => []);
+      if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {{
+        let r = await try2(() => eda.lib_Device.getByLcscIds([reqLcsc], sys, true)).catch(() => null);
+        if (!r || (Array.isArray(r) && !r.length)) {{
+          r = await try2(() => eda.lib_Device.getByLcscIds(reqLcsc, sys, true)).catch(() => null);
+        }}
+        items = Array.isArray(r) ? r : (r ? [r] : []);
+      }}
+    }}
+    if (!items || !items.length) {{
+      items = await try2(() => eda.lib_Device.search(reqQuery, sys, undefined, undefined, 10, 1)).catch(() => []);
+    }}
+    const exact = (items || []).find((x) => {{
+      const sup = String((x && (x.supplierId || (x.otherProperty && x.otherProperty['Supplier Part']))) || '').toUpperCase();
+      return (reqLcsc && sup === reqLcsc) || String((x && x.name) || '').toLowerCase() === reqQuery.toLowerCase();
+    }});
+    const d = exact || (items && items[0]) || null;
+    if (!d) {{
+      results[reqQuery] = {{ error: 'Not found in SYS_LIB' }};
+      continue;
+    }}
+    let dFull = d;
+    if (d.uuid && typeof eda.lib_Device.get === 'function') {{
+      const got = await eda.lib_Device.get(d.uuid, d.libraryUuid || sys).catch(() => null);
+      if (got && typeof got === 'object') dFull = Object.assign({{}}, d, got);
+    }}
+    const otherProp = Object.assign({{}}, (d.otherProperty || {{}}), (dFull.otherProperty || {{}}));
+    const symObj = (dFull.symbol && typeof dFull.symbol === 'object') ? dFull.symbol : ((d.symbol && typeof d.symbol === 'object') ? d.symbol : {{}});
+    const fpObj = (dFull.footprint && typeof dFull.footprint === 'object') ? dFull.footprint : ((d.footprint && typeof d.footprint === 'object') ? d.footprint : {{}});
+    const symUuid = symObj.uuid || dFull.symbolUuid || d.symbolUuid || '';
+    const fpUuid = fpObj.uuid || dFull.footprintUuid || d.footprintUuid || '';
+
+    let symDoc = null;
+    if (symUuid && eda.lib_Symbol && typeof eda.lib_Symbol.get === 'function') {{
+      symDoc = await eda.lib_Symbol.get(symUuid, symObj.libraryUuid || sys).catch(() => null);
+    }}
+    const unitNames = [];
+    const unitUuids = [];
+    const pushName = (n) => {{
+      const s = String(n || '').trim();
+      if (s && !unitNames.includes(s)) unitNames.push(s);
+    }};
+    const pushUuid = (u, nm) => {{
+      const us = String(u || '').trim();
+      if (us && !unitUuids.some((x) => x.uuid === us)) unitUuids.push({{ uuid: us, name: String(nm || '').trim() }});
+    }};
+    const collectFrom = (src) => {{
+      if (!Array.isArray(src)) return;
+      for (const it of src) {{
+        if (typeof it === 'string') pushName(it);
+        else if (it && typeof it === 'object') {{
+          const u = it.symbolUuid || it.uuid;
+          const nm = it.subPartName || it.sub_part_name || it.partName || it.name || it.title;
+          if (u && u !== symUuid) pushUuid(u, nm);
+          else if (nm) pushName(nm);
+        }}
+      }}
+    }};
+    for (const obj of [d, dFull, symObj, symDoc]) {{
+      if (!obj || typeof obj !== 'object') continue;
+      collectFrom(obj.subParts);
+      collectFrom(obj.subPartList);
+      collectFrom(obj.subPartNames);
+      collectFrom(obj.symbolUnits);
+      collectFrom(obj.units);
+      collectFrom(obj.symbolUuids);
+    }}
+    const subPartsOut = [];
+    const warningsOut = [];
+    const fetchGeo = async (u, spName) => {{
+      if (!u || !eda.lib_Symbol || typeof eda.lib_Symbol.getGeometry !== 'function') return null;
+      return await try2(() => eda.lib_Symbol.getGeometry(u, symObj.libraryUuid || sys, spName || undefined)).catch(() => null);
+    }};
+    if (unitUuids.length > 0) {{
+      for (let i = 0; i < unitUuids.length; i += 1) {{
+        const entry = unitUuids[i];
+        const g = await fetchGeo(entry.uuid, undefined);
+        const pins = (g && Array.isArray(g.pins)) ? g.pins : [];
+        subPartsOut.push({{
+          unit_index: i + 1,
+          subPartName: entry.name || (g && (g.subPartName || g.name)) || ('Part' + (i + 1)),
+          symbolUuid: entry.uuid,
+          bbox: (g && g.bbox) || null,
+          bodyBBox: (g && g.bodyBBox) || null,
+          fullBBox: (g && g.fullBBox) || null,
+          pins,
+        }});
+      }}
+    }} else if (unitNames.length > 0 && symUuid) {{
+      for (let i = 0; i < unitNames.length; i += 1) {{
+        const nm = unitNames[i];
+        const g = await fetchGeo(symUuid, nm);
+        const pins = (g && Array.isArray(g.pins)) ? g.pins : [];
+        subPartsOut.push({{
+          unit_index: i + 1,
+          subPartName: nm,
+          symbolUuid: symUuid,
+          bbox: (g && g.bbox) || null,
+          bodyBBox: (g && g.bodyBBox) || null,
+          fullBBox: (g && g.fullBBox) || null,
+          pins,
+        }});
+      }}
+    }} else if (symUuid) {{
+      const g0 = await fetchGeo(symUuid, undefined);
+      if (g0) {{
+        subPartsOut.push({{
+          unit_index: 1,
+          subPartName: g0.subPartName || dFull.symbolName || symObj.name || 'Part1',
+          symbolUuid: symUuid,
+          bbox: g0.bbox || null,
+          bodyBBox: g0.bodyBBox || null,
+          fullBBox: g0.fullBBox || null,
+          pins: Array.isArray(g0.pins) ? g0.pins : [],
+        }});
+      }}
+    }}
+    const mergedPins = [];
+    const seenNums = new Set();
+    for (const sp of subPartsOut) {{
+      for (const p of sp.pins || []) {{
+        const num = p.pinNumber != null ? String(p.pinNumber) : (p.num != null ? String(p.num) : '');
+        if (!num || seenNums.has(num)) continue;
+        seenNums.add(num);
+        mergedPins.push(Object.assign({{}}, p, {{ unit_index: sp.unit_index, sub_part_name: sp.subPartName }}));
+      }}
+    }}
+    const fp = (fpUuid && eda.lib_Footprint && typeof eda.lib_Footprint.getGeometry === 'function')
+      ? await try2(() => eda.lib_Footprint.getGeometry(fpUuid, fpObj.libraryUuid || sys)).catch(() => null)
+      : null;
+    const fpTitle = String(dFull.footprintName || d.footprintName || fpObj.title || fpObj.name || (fp && (fp.title || fp.name)) || '').trim();
+    if (/_C99\\d+/i.test(fpTitle)) {{
+      warningsOut.push('Private/community footprint suffix detected in ' + fpTitle + ' (matches _C99*).');
+    }}
+    results[reqQuery] = {{
+      key: reqLcsc || reqQuery,
+      name: dFull.name || d.name || reqQuery,
+      manufacturerPart: otherProp['Manufacturer Part'] || dFull.manufacturerPart || d.manufacturerId || dFull.name || d.name || '',
+      manufacturer: otherProp.Manufacturer || dFull.manufacturer || d.manufacturer || '',
+      description: dFull.description || d.description || otherProp.Description || '',
+      supplierFootprint: otherProp['Supplier Footprint'] || dFull.supplierFootprint || fpTitle || '',
+      otherProperty: otherProp,
+      uuid: dFull.uuid || d.uuid || '',
+      libraryUuid: dFull.libraryUuid || d.libraryUuid || sys,
+      designator: otherProp.Designator || 'U?',
+      supplierId: otherProp['Supplier Part'] || dFull.supplierId || d.supplierId || reqLcsc || null,
+      symbolName: dFull.symbolName || d.symbolName || symObj.name || null,
+      footprintName: fpTitle || null,
+      footprint_title: fpTitle || null,
+      subParts: subPartsOut,
+      symbol: {{
+        pins: mergedPins,
+        bbox: (subPartsOut[0] && subPartsOut[0].bbox) || null,
+        bodyBBox: (subPartsOut[0] && subPartsOut[0].bodyBBox) || null,
+        fullBBox: (subPartsOut[0] && subPartsOut[0].fullBBox) || null,
+      }},
+      footprint: fp || null,
+      warnings: warningsOut,
+    }};
+  }} catch (e) {{
+    results[reqQuery] = {{ error: String(e && e.message ? e.message : e) }};
+  }}
+}}
+return results;
+"""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            cf = Path(td) / "multipart_pins_batch.js"
+            cf.write_text(js_body, encoding="utf-8")
+            res = _run_lceda_cli(
+                bin_path,
+                ["invoke", "--session", str(sid), "--code-file", str(cf), "--timeout", str(timeout_ms)],
+                timeout=max(90, int(timeout_ms // 1000) + 30),
+            )
+        if not res.get("ok"):
+            return None
+        val = res.get("value")
+        return val if isinstance(val, dict) else None
+    except Exception:
+        return None
+    finally:
+        if should_close:
+            _close_lceda_session(bin_path, sid)
+
+
+def _search_syslib_parts_batch_live(
+    queries: list[str],
+    *,
+    limit: int = 12,
+    timeout_ms: int = 120_000,
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Execute multiple EasyEDA Pro `SYS_LIB` device searches inside ONE single headless CLI session."""
+    clean_queries = [str(q).strip() for q in (queries or []) if str(q).strip()]
+    if not clean_queries:
+        return {}
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return None
+    sid, should_close, err = _open_workspace_session(bin_path, isolate=True)
+    if err or not sid:
+        return None
+
+    lim = max(1, min(int(limit or 12), 30))
+    js_body = f"""
+'use strict';
+async function try2(fn) {{
+  let last;
+  for (let i = 0; i < 3; i += 1) {{
+    try {{ return await fn(); }} catch (e) {{ last = e; await new Promise((r) => setTimeout(r, 800)); }}
+  }}
+  throw last;
+}}
+const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
+await eda.lib_LibrariesList.getAllLibrariesList().catch(() => {{}});
+try {{ await eda.lib_Device.searchByProperties({{ supplierId: 'C7950' }}, sys, undefined, undefined, 1, 1); }} catch (e) {{ /* warm-up */ }}
+
+const queries = {json.dumps(clean_queries, ensure_ascii=False)};
+const lim = {lim};
+const results = {{}};
+
+for (const q of queries) {{
+  try {{
+    const isLcsc = /^C\\d{{3,12}}$/i.test(q);
+    const lcscUp = isLcsc ? q.toUpperCase() : '';
+    let items = [];
+    if (lcscUp) {{
+      items = await try2(() => eda.lib_Device.searchByProperties({{ supplierId: lcscUp }}, sys, undefined, undefined, Math.min(lim, 10), 1)).catch(() => []);
+      if ((!items || !items.length) && typeof eda.lib_Device.getByLcscIds === 'function') {{
+        let r = await try2(() => eda.lib_Device.getByLcscIds([lcscUp], sys, true)).catch(() => null);
+        if (!r || (Array.isArray(r) && !r.length)) {{
+          r = await try2(() => eda.lib_Device.getByLcscIds(lcscUp, sys, true)).catch(() => null);
+        }}
+        items = Array.isArray(r) ? r : (r ? [r] : []);
+      }}
+    }}
+    if (!items || !items.length) {{
+      items = await try2(() => eda.lib_Device.search(q, sys, undefined, undefined, lim, 1)).catch(() => []);
+      if ((!items || !items.length) && !lcscUp && q.includes(' ')) {{
+        const firstTok = q.split(/\\s+/)[0];
+        if (firstTok && firstTok.length >= 3) {{
+          items = await try2(() => eda.lib_Device.search(firstTok, sys, undefined, undefined, lim, 1)).catch(() => []);
+        }}
+      }}
+    }}
+    results[q] = (items || []).slice(0, lim).map((x) => {{
+      const op = (x && typeof x.otherProperty === 'object' && x.otherProperty) ? x.otherProperty : {{}};
+      return {{
+        supplierId: op['Supplier Part'] || x.supplierId || '',
+        manufacturerPart: op['Manufacturer Part'] || x.manufacturerPart || x.name || '',
+        name: x.name || op['Manufacturer Part'] || '',
+        uuid: x.uuid || '',
+        libraryUuid: x.libraryUuid || sys,
+        footprintName: x.footprintName || op['Supplier Footprint'] || '',
+        symbolName: x.symbolName || '',
+        description: x.description || op.Description || '',
+      }};
+    }});
+  }} catch (e) {{
+    results[q] = [];
+  }}
+}}
+return results;
+"""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            cf = Path(td) / "search_parts_batch.js"
+            cf.write_text(js_body, encoding="utf-8")
+            res = _run_lceda_cli(
+                bin_path,
+                ["invoke", "--session", str(sid), "--code-file", str(cf), "--timeout", str(timeout_ms)],
+                timeout=max(90, int(timeout_ms // 1000) + 30),
+            )
+        if not res.get("ok"):
+            return None
+        val = res.get("value")
+        return val if isinstance(val, dict) else None
+    except Exception:
+        return None
+    finally:
+        if should_close:
+            _close_lceda_session(bin_path, sid)
+
+
+def _rank_search_items(items: list[dict[str, Any]], q_eff: str, package_filter: str | None = None) -> None:
+    req_smd_m = re.search(r"\b(0201|0402|0603|0805|1206|1210)\b", f"{q_eff} {package_filter or ''}")
+    req_smd = req_smd_m.group(1) if req_smd_m else ""
+
+    def _sort_rank(it: dict[str, Any]) -> tuple[int, int, int, int]:
+        sup_u = str(it.get("lcsc") or "").upper()
+        is_c99 = 1 if re.match(r"^C99\d{6,}$", sup_u) else 0
+        fp_u = str(it.get("footprint") or "").upper()
+        pkg_pen = 0
+        if req_smd:
+            if req_smd in fp_u:
+                pkg_pen = 0
+            elif "-TH" in fp_u or "AXIAL" in fp_u or "0201" in fp_u:
+                pkg_pen = 2
+            else:
+                pkg_pen = 1
+        src_rank = 0 if it.get("source") in {"curated_verified", "verified_pinout_catalog"} else 1
+        basic_rank = 0 if it.get("basic") else 1
+        return (is_c99, pkg_pen, src_rank, basic_rank)
+
+    items.sort(key=_sort_rank)
+    for it in items:
+        if it.get("category") in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"} or it.get("pinCount") == 2:
+            it.setdefault("pinNote", "2-pin passive (pins 1 & 2) — no need to call eda_lcsc_pins")
+
+
+def _collect_local_search_items(
+    q_eff: str,
+    *,
     category: str | None = None,
     basic_only: bool = False,
-    live: bool = False,
-    limit: int = 12,
-) -> dict[str, Any]:
-    """Search verified standard parts + pinout catalog, optionally querying live EasyEDA Pro `SYS_LIB`."""
-    q_eff = (lcsc or query or "").strip()
+) -> tuple[list[dict[str, Any]], set[str]]:
     local_matches = search_standard_parts(q_eff, category=category, basic_only=basic_only)
     seen_keys: set[str] = set()
     items: list[dict[str, Any]] = []
@@ -333,7 +1802,6 @@ def lcsc_search_parts(
             }
         )
 
-    # Also check `verified_ic_pinouts.json` for ICs not yet matched above
     if not basic_only:
         ql = q_eff.lower()
         for dev in load_verified_ic_pinouts().get("devices") or []:
@@ -361,14 +1829,86 @@ def lcsc_search_parts(
                         "source": "verified_pinout_catalog",
                     }
                 )
+    return items, seen_keys
+
+
+def _append_live_raw_search_items(
+    items: list[dict[str, Any]],
+    seen_keys: set[str],
+    raw_items: list[dict[str, Any]],
+    *,
+    category: str | None = None,
+    prefer_live_override: bool = False,
+) -> None:
+    index_by_key = {
+        (str(it.get("lcsc") or "") or str(it.get("mpn") or "")).upper(): idx
+        for idx, it in enumerate(items)
+        if (it.get("lcsc") or it.get("mpn"))
+    }
+    for raw in raw_items or []:
+        if not isinstance(raw, dict):
+            continue
+        sup = str(raw.get("supplierId") or raw.get("lcsc") or "")
+        mpn = str(raw.get("manufacturerPart") or raw.get("mpn") or raw.get("name") or "")
+        key = (sup or mpn).upper()
+        is_c99 = bool(re.match(r"^C99\d{6,}$", sup.upper()))
+        entry: dict[str, Any] = {
+            "id": f"syslib.{sup.lower() or mpn.lower()}",
+            "category": category or "sys_lib",
+            "value": mpn,
+            "mpn": mpn,
+            "lcsc": sup,
+            "deviceUuid": raw.get("uuid", ""),
+            "libraryUuid": raw.get("libraryUuid", "0819f05c4eef4c71ace90d822a990e87"),
+            "footprint": raw.get("footprintName", ""),
+            "symbolName": raw.get("symbolName", ""),
+            "basic": False,
+            "hasVerifiedPinout": True,
+            "notes": raw.get("description", ""),
+            "source": "easyeda_sys_lib_live",
+        }
+        if is_c99:
+            entry["nonStandardPrivateCode"] = True
+            entry["warning"] = "Non-standard C99* private code — prefer a standard LCSC stock code if available"
+        if key and key in seen_keys:
+            if prefer_live_override and not is_c99 and key in index_by_key:
+                existing = items[index_by_key[key]]
+                if existing.get("source") != "curated_verified":
+                    items[index_by_key[key]] = {**existing, **entry, "basic": bool(existing.get("basic"))}
+                elif entry.get("deviceUuid") and not existing.get("deviceUuid"):
+                    existing["deviceUuid"] = entry["deviceUuid"]
+            continue
+        if key:
+            seen_keys.add(key)
+            index_by_key[key] = len(items)
+        items.append(entry)
+
+
+def lcsc_search_parts(
+    query: str = "",
+    *,
+    lcsc: str | None = None,
+    category: str | None = None,
+    package_filter: str | None = None,
+    basic_only: bool = False,
+    live: bool = False,
+    limit: int = 12,
+) -> dict[str, Any]:
+    """Search verified standard parts + pinout catalog, optionally querying live EasyEDA Pro `SYS_LIB`.
+
+    When `live=True`, bypasses stale offline search caches and queries live EasyEDA Pro `SYS_LIB` first,
+    falling back gracefully to cached/local entries only if live discovery is unavailable.
+    """
+    q_eff = (lcsc or query or "").strip()
+    items, seen_keys = _collect_local_search_items(q_eff, category=category, basic_only=basic_only)
 
     live_used = False
     live_error: Any = None
-    # Short-circuit live query if exact `lcsc` was already resolved locally (avoids 8.5s client roundtrip!)
-    exact_lcsc_hit = bool(lcsc and lcsc.strip().upper() in seen_keys)
-    if live and not basic_only and not exact_lcsc_hit:
+    fetch_limit = min(30, max(limit * 3, 15)) if package_filter else max(1, min(limit, 30))
+
+    if live and not basic_only:
         cache_file = Path.home() / ".agent-eda-cache" / "syslib_search_cache.json"
-        cache_key = f"LCSC:{lcsc.strip().upper()}" if lcsc else f"Q:{q_eff.lower()}:{max(1, min(limit, 30))}"
+        cache_key = f"LCSC:{lcsc.strip().upper()}" if lcsc else f"Q:{q_eff.lower()}:{fetch_limit}"
         search_cache: dict[str, Any] = {}
         try:
             if cache_file.is_file():
@@ -377,95 +1917,236 @@ def lcsc_search_parts(
             search_cache = {}
 
         raw_items: list[dict[str, Any]] | None = None
-        if cache_key in search_cache and isinstance(search_cache[cache_key], list):
-            raw_items = search_cache[cache_key]
-            live_used = True
-        else:
-            args_cmd = ["search", "--lcsc", lcsc.strip()] if lcsc else ["search", "--q", q_eff, "--limit", str(max(1, min(limit, 30)))]
+        bridge = get_live_jlc_bridge()
+        if bridge is not None:
+            try:
+                rpc_s = bridge(
+                    "jlc_search",
+                    {"query": q_eff, "lcsc": lcsc.strip().upper() if lcsc else "", "limit": fetch_limit},
+                    10.0,
+                )
+            except Exception as exc:
+                rpc_s = None
+                live_error = str(exc)[:180]
+            if isinstance(rpc_s, dict) and rpc_s.get("ok") and isinstance(rpc_s.get("items"), list):
+                live_used = True
+                raw_items = [
+                    {
+                        "supplierId": r.get("lcsc") or r.get("supplierId") or "",
+                        "manufacturerPart": r.get("mpn") or r.get("name") or "",
+                        "name": r.get("name") or r.get("mpn") or "",
+                        "uuid": r.get("uuid") or "",
+                        "libraryUuid": r.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87",
+                        "footprintName": r.get("footprintName") or "",
+                        "symbolName": r.get("symbolName") or "",
+                        "description": r.get("description") or "",
+                    }
+                    for r in rpc_s["items"]
+                    if isinstance(r, dict)
+                ]
+        if raw_items is None:
+            args_cmd = ["search", "--lcsc", lcsc.strip()] if lcsc else ["search", "--q", q_eff, "--limit", str(fetch_limit)]
             res = run_eprj3_script("eda", args_cmd)
             payload = res.get("data") if isinstance(res.get("data"), dict) else {}
             if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
                 live_used = True
                 raw_items = list(payload["value"].get("items") or [])
-                # Smart fallback: if multi-word query returned 0 hits, retry the leading MPN/part token!
                 if not raw_items and not lcsc and " " in q_eff:
                     first_tok = q_eff.split()[0]
                     if len(first_tok) >= 3:
-                        res2 = run_eprj3_script("eda", ["search", "--q", first_tok, "--limit", str(max(1, min(limit, 30)))])
+                        res2 = run_eprj3_script("eda", ["search", "--q", first_tok, "--limit", str(fetch_limit)])
                         pay2 = res2.get("data") if isinstance(res2.get("data"), dict) else {}
                         if res2["ok"] and pay2.get("ok") and isinstance(pay2.get("value"), dict):
                             raw_items = list(pay2["value"].get("items") or [])
-                try:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    search_cache[cache_key] = raw_items
-                    cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
-                except Exception:
-                    pass
             else:
-                live_error = payload.get("error") or res.get("stderr") or "Live EasyEDA client search unavailable"
+                live_error = payload.get("error") or res.get("stderr") or live_error or "Live EasyEDA client search unavailable"
+
+        if live_used and raw_items is not None:
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                search_cache[cache_key] = raw_items
+                cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+        elif raw_items is None and cache_key in search_cache and isinstance(search_cache[cache_key], list):
+            # Graceful fallback to cached search snapshot only when live query was unavailable
+            raw_items = search_cache[cache_key]
 
         if raw_items:
-            for raw in raw_items:
-                sup = str(raw.get("supplierId") or "")
-                mpn = str(raw.get("manufacturerPart") or raw.get("name") or "")
-                key = (sup or mpn).upper()
-                if key and key in seen_keys:
-                    continue
-                if key:
-                    seen_keys.add(key)
-                is_c99 = bool(re.match(r"^C99\d{6,}$", sup.upper()))
-                entry: dict[str, Any] = {
-                    "id": f"syslib.{sup.lower() or mpn.lower()}",
-                    "category": category or "sys_lib",
-                    "value": mpn,
-                    "mpn": mpn,
-                    "lcsc": sup,
-                    "deviceUuid": raw.get("uuid", ""),
-                    "libraryUuid": raw.get("libraryUuid", "0819f05c4eef4c71ace90d822a990e87"),
-                    "footprint": raw.get("footprintName", ""),
-                    "symbolName": raw.get("symbolName", ""),
-                    "basic": False,
-                    "hasVerifiedPinout": True,
-                    "notes": raw.get("description", ""),
-                    "source": "easyeda_sys_lib_live",
+            _append_live_raw_search_items(
+                items,
+                seen_keys,
+                raw_items,
+                category=category,
+                prefer_live_override=live_used,
+            )
+
+    if package_filter:
+        items = [it for it in items if _matches_package_filter(it, package_filter)]
+    if basic_only:
+        items = [it for it in items if it.get("basic")]
+
+    _rank_search_items(items, q_eff, package_filter=package_filter)
+    sliced = items[: max(1, int(limit))]
+    out: dict[str, Any] = {
+        "ok": True,
+        "query": q_eff,
+        "count": len(sliced),
+        "live_queried": live_used,
+        "live_error": live_error,
+        "items": sliced,
+    }
+    if package_filter:
+        out["package_filter"] = package_filter
+    if basic_only:
+        out["basic_only"] = True
+    return out
+
+
+def lcsc_search_parts_batch(
+    queries: list[str],
+    *,
+    live: bool = True,
+    package_filter: str | None = None,
+    basic_only: bool = False,
+    category: str | None = None,
+    limit: int = 10,
+    timeout_ms: int = 120_000,
+) -> dict[str, Any]:
+    """Search multiple queries/LCSC codes in ONE single EasyEDA Pro bridge session with graceful fallback."""
+    t0 = time.monotonic()
+    clean_queries: list[str] = []
+    seen_q: set[str] = set()
+    for raw_q in queries or []:
+        qs = str(raw_q or "").strip()
+        if qs and qs.lower() not in seen_q:
+            seen_q.add(qs.lower())
+            clean_queries.append(qs)
+
+    fetch_limit = min(30, max(int(limit) * 3, 15)) if package_filter else max(1, min(int(limit), 30))
+    live_map: dict[str, list[dict[str, Any]]] = {}
+    live_queried = False
+    bridge_used = False
+    session_count = 0
+    batch_live_error: str | None = None
+
+    if live and not basic_only and clean_queries:
+        bridge = get_live_jlc_bridge()
+        remaining = list(clean_queries)
+        if bridge is not None:
+            rpc_queries = [
+                {
+                    "idx": idx,
+                    "query": q,
+                    "lcsc": q.upper() if (q.upper().startswith("C") and q[1:].isdigit()) else "",
+                    "need_pins": False,
+                    "limit": fetch_limit,
                 }
-                if is_c99:
-                    entry["nonStandardPrivateCode"] = True
-                    entry["warning"] = "Non-standard C99* private code — prefer a standard LCSC stock code if available"
-                items.append(entry)
+                for idx, q in enumerate(clean_queries)
+            ]
+            try:
+                rpc_res = bridge("jlc_batch_resolve", {"queries": rpc_queries, "limit": fetch_limit}, 20.0)
+            except Exception as exc:
+                rpc_res = None
+                batch_live_error = str(exc)[:180]
+            if isinstance(rpc_res, dict) and rpc_res.get("ok"):
+                bridge_used = True
+                live_queried = True
+                session_count = 1
+                rows_by_idx = {
+                    int(r["idx"]): r
+                    for r in (rpc_res.get("results") or [])
+                    if isinstance(r, dict) and r.get("idx") is not None
+                }
+                remaining = []
+                for idx, q in enumerate(clean_queries):
+                    row = rows_by_idx.get(idx)
+                    if row and row.get("ok") and isinstance(row.get("items"), list):
+                        live_map[q] = list(row["items"])
+                    else:
+                        remaining.append(q)
 
-    # Always rank curated/verified, package-matched SMD & standard LCSC stock codes AHEAD of C99* private codes!
-    req_smd_m = re.search(r"\b(0402|0603|0805|1206|1210)\b", q_eff)
-    req_smd = req_smd_m.group(1) if req_smd_m else ""
-
-    def _sort_rank(it: dict[str, Any]) -> tuple[int, int, int, int]:
-        sup_u = str(it.get("lcsc") or "").upper()
-        is_c99 = 1 if re.match(r"^C99\d{6,}$", sup_u) else 0
-        fp_u = str(it.get("footprint") or "").upper()
-        pkg_pen = 0
-        if req_smd:
-            if req_smd in fp_u:
-                pkg_pen = 0
-            elif "-TH" in fp_u or "AXIAL" in fp_u or "0201" in fp_u:
-                pkg_pen = 2
+        if remaining and not bridge_used:
+            cli_batch = _search_syslib_parts_batch_live(remaining, limit=fetch_limit, timeout_ms=timeout_ms)
+            if cli_batch is not None:
+                live_queried = True
+                session_count = max(session_count, 1)
+                for q in remaining:
+                    if isinstance(cli_batch.get(q), list):
+                        live_map[q] = list(cli_batch[q])
             else:
-                pkg_pen = 1
-        src_rank = 0 if it.get("source") in {"curated_verified", "verified_pinout_catalog"} else 1
-        basic_rank = 0 if it.get("basic") else 1
-        return (is_c99, pkg_pen, src_rank, basic_rank)
+                batch_live_error = batch_live_error or "Live EasyEDA client batch search unavailable"
 
-    items.sort(key=_sort_rank)
-    for it in items:
-        if it.get("category") in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"} or it.get("pinCount") == 2:
-            it.setdefault("pinNote", "2-pin passive (pins 1 & 2) — no need to call eda_lcsc_pins")
+    # Update disk search cache for live hits
+    cache_file = Path.home() / ".agent-eda-cache" / "syslib_search_cache.json"
+    search_cache: dict[str, Any] = {}
+    try:
+        if cache_file.is_file():
+            search_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    except Exception:
+        search_cache = {}
+    if live_map:
+        try:
+            for q, raws in live_map.items():
+                is_lcsc_q = q.upper().startswith("C") and q[1:].isdigit()
+                ck = f"LCSC:{q.upper()}" if is_lcsc_q else f"Q:{q.lower()}:{fetch_limit}"
+                search_cache[ck] = raws
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    results_list: list[dict[str, Any]] = []
+    by_query: dict[str, dict[str, Any]] = {}
+    for q in clean_queries:
+        items, seen_keys = _collect_local_search_items(q, category=category, basic_only=basic_only)
+        q_live_used = q in live_map
+        q_raws = live_map.get(q)
+        if q_raws is None and live and not basic_only:
+            is_lcsc_q = q.upper().startswith("C") and q[1:].isdigit()
+            ck = f"LCSC:{q.upper()}" if is_lcsc_q else f"Q:{q.lower()}:{fetch_limit}"
+            if isinstance(search_cache.get(ck), list):
+                q_raws = search_cache[ck]
+        if q_raws:
+            _append_live_raw_search_items(
+                items,
+                seen_keys,
+                q_raws,
+                category=category,
+                prefer_live_override=q_live_used,
+            )
+        if package_filter:
+            items = [it for it in items if _matches_package_filter(it, package_filter)]
+        if basic_only:
+            items = [it for it in items if it.get("basic")]
+        _rank_search_items(items, q, package_filter=package_filter)
+        sliced = items[: max(1, int(limit))]
+        entry_res: dict[str, Any] = {
+            "ok": True,
+            "query": q,
+            "count": len(sliced),
+            "live_queried": q_live_used,
+            "live_error": None if q_live_used else (batch_live_error if (live and not basic_only) else None),
+            "items": sliced,
+        }
+        if package_filter:
+            entry_res["package_filter"] = package_filter
+        results_list.append(entry_res)
+        by_query[q] = entry_res
 
     return {
         "ok": True,
-        "query": q_eff,
-        "count": len(items[:limit]),
-        "live_queried": live_used,
-        "live_error": live_error,
-        "items": items[:limit],
+        "count": len(clean_queries),
+        "live_queried": live_queried,
+        "session_count": session_count,
+        "bridge_used": bridge_used,
+        "package_filter": package_filter,
+        "basic_only": basic_only,
+        "limit": limit,
+        "live_error": batch_live_error,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        "results": results_list,
+        "by_query": by_query,
     }
 
 
@@ -487,46 +2168,67 @@ def _load_pins_cache() -> dict[str, Any]:
 def _save_pins_cache(cache: dict[str, Any]) -> None:
     p = _pins_cache_path()
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
+        _atomic_write_text(p, json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
 
-def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
-    """Return authoritative physical pin numbers & names for a component (`Cxxxx` or MPN)."""
-    ident = (identifier or "").strip()
-    if not ident:
-        return {"ok": False, "error": "Component identifier (LCSC C-code or MPN) is required"}
+def _build_live_pin_response(ident: str, val_raw: dict[str, Any], source_tag: str) -> dict[str, Any]:
+    pins_merged, sub_parts_sum, mp_warns = _merge_syslib_multipart_pins(val_raw)
+    fp_obj = val_raw.get("footprint") if isinstance(val_raw.get("footprint"), dict) else {}
+    meta = _extract_catalog_metadata(val_raw, fp_obj)
+    all_warns = list(mp_warns)
+    for wm in meta["warnings"]:
+        if wm not in all_warns:
+            all_warns.append(wm)
+    p_cnt = len(pins_merged) if pins_merged else int(val_raw.get("pinCount", 0) or 0)
+    res_obj: dict[str, Any] = {
+        "ok": True,
+        "source": source_tag,
+        "mpn": meta["mpn"] or val_raw.get("device") or val_raw.get("name") or ident,
+        "lcsc": meta["lcsc"] or val_raw.get("lcsc") or "",
+        "symbolName": str(val_raw.get("symbolName") or ""),
+        "footprintName": meta["footprintName"],
+        "footprint_title": meta["footprint_title"],
+        "manufacturer": meta["manufacturer"],
+        "description": meta["description"],
+        "supplierFootprint": meta["supplierFootprint"],
+        "otherProperty": meta["otherProperty"],
+        "pin_count": p_cnt,
+        "pinCount": p_cnt,
+        "pins": pins_merged,
+    }
+    if sub_parts_sum:
+        res_obj["sub_parts"] = sub_parts_sum
+        res_obj["subParts"] = sub_parts_sum
+        res_obj["unit_count"] = len(sub_parts_sum)
+    if all_warns:
+        res_obj["warnings"] = all_warns
+        res_obj["warning"] = all_warns[0]
+    return res_obj
+
+
+def _lookup_2pin_passive_fastpath(ident: str) -> dict[str, Any] | None:
+    from .parts_catalog import _load_merged_catalog_parts
 
     ident_up = ident.upper()
-    if not live:
-        cached = find_verified_device_pinout(ident)
-        if cached is not None:
-            return {
-                "ok": True,
-                "source": "verified_sys_lib_snapshot",
-                "mpn": cached["mpn"],
-                "lcsc": cached.get("lcsc"),
-                "deviceUuid": cached.get("uuid"),
-                "footprintName": cached.get("footprintName"),
-                "autoFootprint": cached.get("autoFootprint"),
-                "pin_count": len(cached.get("pins") or []),
-                "pinCount": len(cached.get("pins") or []),
-                "pins": cached.get("pins") or [],
-            }
-    # Fast-path for verified 2-pin passives in standard catalog (0.001s vs 8.7s!)
-    from .parts_catalog import _load_merged_catalog_parts
     for pt in _load_merged_catalog_parts():
         if (
             str(pt.get("lcsc") or "").upper() == ident_up
             or str(pt.get("mpn") or "").upper() == ident_up
         ):
             cat = str(pt.get("category") or "").lower()
-            if cat in {"resistor", "capacitor", "inductor", "diode", "led", "fuse"}:
-                p1, p2 = ("K", "A") if cat in {"diode", "led"} else ("1", "2")
+            fp_norm = str(pt.get("footprint") or "").strip().upper()
+            meta_txt = f"{pt.get('mpn') or ''} {pt.get('notes') or ''}".upper()
+            pin_cnt_hint = pt.get("pinCount")
+            is_std_2pin_smd = bool(re.fullmatch(r"[RCL]?_?(?:0201|0402|0603|0805|1206|1210)", fp_norm))
+            if (
+                cat in {"resistor", "capacitor", "inductor"}
+                and is_std_2pin_smd
+                and (pin_cnt_hint is None or int(pin_cnt_hint) == 2)
+                and "ARRAY" not in meta_txt
+                and "NETWORK" not in meta_txt
+            ):
                 return {
                     "ok": True,
                     "source": "standard_2pin_passive_fastpath",
@@ -535,65 +2237,304 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                     "footprintName": pt.get("footprint") or "",
                     "pin_count": 2,
                     "pinCount": 2,
-                    "pins": [{"num": "1", "name": p1, "side": "left"}, {"num": "2", "name": p2, "side": "right"}],
+                    "pins": [{"num": "1", "name": "1", "side": "left"}, {"num": "2", "name": "2", "side": "right"}],
                 }
-    # Disk cache of live EasyEDA SYS_LIB pin queries (reused across live/cached calls for <1ms hits!)
-    pcache = _load_pins_cache()
-    if ident_up in pcache and isinstance(pcache[ident_up], dict):
-        return dict(pcache[ident_up])
+    return None
 
-    flag = "--lcsc" if ident.upper().startswith("C") and ident[1:].isdigit() else "--q"
-    res = run_eprj3_script("eda", ["pins", flag, ident])
-    payload = res.get("data") if isinstance(res.get("data"), dict) else {}
-    if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
-        val = payload["value"]
-        p_cnt = int(val.get("pinCount", len(val.get("pins") or [])))
-        out_res = {
-            "ok": True,
-            "source": "easyeda_sys_lib_live",
-            "mpn": val.get("device"),
-            "lcsc": val.get("lcsc"),
-            "symbolName": val.get("symbolName"),
-            "footprintName": val.get("footprintName"),
-            "pin_count": p_cnt,
-            "pinCount": p_cnt,
-            "pins": [
-                {
-                    "num": str(p.get("num")),
-                    "name": str(p.get("name") or p.get("num")),
-                    "side": p.get("side"),
-                    "type": p.get("type"),
-                }
-                for p in (val.get("pins") or [])
-            ],
-        }
+
+def _snapshot_pin_response(cached: dict[str, Any], *, source: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "source": source,
+        "mpn": cached["mpn"],
+        "lcsc": cached.get("lcsc"),
+        "deviceUuid": cached.get("uuid"),
+        "footprintName": cached.get("footprintName"),
+        "autoFootprint": cached.get("autoFootprint"),
+        "pin_count": len(cached.get("pins") or []),
+        "pinCount": len(cached.get("pins") or []),
+        "pins": cached.get("pins") or [],
+    }
+
+
+def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
+    """Return authoritative physical pin numbers & names for a component (`Cxxxx` or MPN).
+
+    When `live=True`, explicit LCSC C-codes and hydrated snapshots bypass stale offline snapshots and query
+    live EasyEDA Pro `SYS_LIB` first, falling back gracefully to offline snapshots if live is unavailable.
+    """
+    ident = (identifier or "").strip()
+    if not ident:
+        return {"ok": False, "error": "Component identifier (LCSC C-code or MPN) is required"}
+
+    ident_up = ident.upper()
+    is_explicit_lcsc = ident_up.startswith("C") and ident_up[1:].isdigit()
+    builtin_cached = find_verified_device_pinout(ident, include_hydrated=False)
+    cached = find_verified_device_pinout(ident, include_hydrated=True)
+    cached_lcsc = str((cached or {}).get("lcsc") or "").upper()
+    builtin_lcsc = str((builtin_cached or {}).get("lcsc") or "").upper()
+
+    if not live:
+        if cached is not None:
+            return _snapshot_pin_response(cached, source="verified_sys_lib_snapshot")
+        fast_2p = _lookup_2pin_passive_fastpath(ident)
+        if fast_2p is not None:
+            return fast_2p
         pcache = _load_pins_cache()
-        pcache[ident.upper()] = out_res
+        if ident_up in pcache and isinstance(pcache[ident_up], dict):
+            return dict(pcache[ident_up])
+    elif (not is_explicit_lcsc) and builtin_cached is not None and not re.match(r"^C99\d{6,}$", builtin_lcsc):
+        # Built-in verified MPN snapshots (e.g. ESP32-P4NRW32 -> C22387510) stay immune to C99* community clones
+        return _snapshot_pin_response(builtin_cached, source="verified_sys_lib_snapshot")
+
+    pcache = _load_pins_cache()
+
+    # Fast path: live companion plugin reverse-RPC (~200 ms, stays in Full Online mode!)
+    bridge = get_live_jlc_bridge()
+    if bridge is not None:
+        try:
+            rpc_p = bridge(
+                "jlc_batch_resolve",
+                {"queries": [{"idx": 0, "query": ident, "lcsc": ident_up if is_explicit_lcsc else "", "need_pins": True, "limit": 3}], "limit": 3},
+                12.0,
+            )
+        except Exception:
+            rpc_p = None
+        if isinstance(rpc_p, dict) and rpc_p.get("ok"):
+            rows_p = rpc_p.get("results") or []
+            if rows_p and isinstance(rows_p[0], dict) and rows_p[0].get("ok") and (rows_p[0].get("items") or []):
+                top_p = rows_p[0]["items"][0]
+                out_p = _build_live_pin_response(ident, top_p, "easyeda_plugin_live_rpc")
+                mp_incomplete_p = any("may be incomplete" in str(w) for w in (out_p.get("warnings") or []))
+                if out_p["pins"] and not mp_incomplete_p:
+                    vdev_p = convert_plugin_jlc_item_to_verified_device(top_p, allow_missing_pads=True)
+                    if vdev_p is not None:
+                        hyd_path = save_hydrated_device_pinout(vdev_p)
+                        written_p = [str(hyd_path)]
+                        if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(vdev_p).get("symbol")):
+                            written_p.append(str(get_syslib_geo_cache_path()))
+                        out_p["caches_written"] = written_p
+                    pcache[ident_up] = out_p
+                    if out_p["lcsc"]:
+                        pcache[out_p["lcsc"].upper()] = out_p
+                    _save_pins_cache(pcache)
+                    return out_p
+
+    # Direct headless EasyEDA Pro SYS_LIB multi-part enumerator (handles sub-parts 2..N + full metadata)
+    mp_raw = _fetch_syslib_device_multipart_live(ident)
+    val: dict[str, Any] | None = mp_raw if isinstance(mp_raw, dict) else None
+    payload: dict[str, Any] = {}
+    res: dict[str, Any] = {"ok": False, "stderr": ""}
+    if val is None:
+        flag = "--lcsc" if is_explicit_lcsc else "--q"
+        res = run_eprj3_script("eda", ["pins", flag, ident])
+        payload = res.get("data") if isinstance(res.get("data"), dict) else {}
+        if res["ok"] and payload.get("ok") and isinstance(payload.get("value"), dict):
+            val = payload["value"]
+
+    if val is not None:
+        out_res = _build_live_pin_response(ident, val, "easyeda_sys_lib_live")
+        if re.match(r"^C99\d{6,}$", str(out_res.get("lcsc") or "").upper()) and cached is not None and not re.match(r"^C99\d{6,}$", cached_lcsc):
+            return _snapshot_pin_response(cached, source="verified_sys_lib_snapshot")
+        raw_for_dev = dict(val)
+        if not raw_for_dev.get("symbol"):
+            raw_for_dev["symbol"] = {"pins": out_res["pins"]}
+        if not raw_for_dev.get("name"):
+            raw_for_dev["name"] = out_res["mpn"]
+        if not raw_for_dev.get("supplierId") and out_res["lcsc"]:
+            raw_for_dev["supplierId"] = out_res["lcsc"]
+        dev_hyd = convert_resolved_syslib_to_verified_device(raw_for_dev, allow_missing_pads=True)
+        if dev_hyd is not None:
+            hyd_p = save_hydrated_device_pinout(dev_hyd)
+            written_h = [str(hyd_p)]
+            if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(dev_hyd).get("symbol")):
+                written_h.append(str(get_syslib_geo_cache_path()))
+            out_res["caches_written"] = written_h
+        pcache = _load_pins_cache()
+        pcache[ident_up] = out_res
         if out_res.get("lcsc"):
             pcache[str(out_res["lcsc"]).upper()] = out_res
         _save_pins_cache(pcache)
         return out_res
 
-    # Fallback to snapshot if live client wasn't running
-    cached = find_verified_device_pinout(ident)
+    # Fallback to snapshot / 2-pin fastpath / disk cache if live client wasn't running
     if cached is not None:
-        return {
-            "ok": True,
-            "source": "verified_sys_lib_snapshot_fallback",
-            "mpn": cached["mpn"],
-            "lcsc": cached.get("lcsc"),
-            "deviceUuid": cached.get("uuid"),
-            "footprintName": cached.get("footprintName"),
-            "autoFootprint": cached.get("autoFootprint"),
-            "pin_count": len(cached.get("pins") or []),
-            "pinCount": len(cached.get("pins") or []),
-            "pins": cached.get("pins") or [],
-        }
+        return _snapshot_pin_response(cached, source="verified_sys_lib_snapshot_fallback")
+    fast_2p_fb = _lookup_2pin_passive_fastpath(ident)
+    if fast_2p_fb is not None:
+        return fast_2p_fb
+    if ident_up in pcache and isinstance(pcache[ident_up], dict):
+        fb = dict(pcache[ident_up])
+        fb["source"] = str(fb.get("source") or "disk_cache") + "_fallback"
+        return fb
 
     return {
         "ok": False,
         "identifier": ident,
         "error": payload.get("error") or res.get("stderr") or f"Pinout not found in verified snapshot or live client for '{ident}'",
+    }
+
+
+def lcsc_get_pins_batch(
+    lcsc_codes: list[str],
+    *,
+    live: bool = True,
+    cache_path: Path | None = None,
+    geo_cache_path: Path | None = None,
+    timeout_ms: int = 120_000,
+) -> dict[str, Any]:
+    """Resolve physical pinouts for multiple LCSC codes/MPNs in ONE single EasyEDA Pro bridge session.
+
+    When `live=True`, bypasses stale offline snapshots and queries live `SYS_LIB` in a single batched
+    session (plugin RPC or headless CLI), with graceful per-item fallback to offline verified snapshots.
+    """
+    t0 = time.monotonic()
+    clean_codes: list[str] = []
+    seen_codes: set[str] = set()
+    for raw_c in lcsc_codes or []:
+        cs = str(raw_c or "").strip()
+        if cs and cs.upper() not in seen_codes:
+            seen_codes.add(cs.upper())
+            clean_codes.append(cs)
+
+    results_by_code: dict[str, dict[str, Any]] = {}
+    live_queried = False
+    bridge_used = False
+    session_count = 0
+    batch_error: str | None = None
+    pcache = _load_pins_cache()
+    pcache_dirty = False
+
+    def _persist_live_item(ident: str, raw_val: dict[str, Any], source_tag: str, *, from_plugin: bool = False) -> dict[str, Any]:
+        nonlocal pcache_dirty
+        out_item = _build_live_pin_response(ident, raw_val, source_tag)
+        cached_snap = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
+        cached_lcsc = str((cached_snap or {}).get("lcsc") or "").upper()
+        if (
+            re.match(r"^C99\d{6,}$", str(out_item.get("lcsc") or "").upper())
+            and cached_snap is not None
+            and not re.match(r"^C99\d{6,}$", cached_lcsc)
+        ):
+            return _snapshot_pin_response(cached_snap, source="verified_sys_lib_snapshot")
+        if from_plugin:
+            dev_h = convert_plugin_jlc_item_to_verified_device(raw_val, allow_missing_pads=True)
+        else:
+            raw_copy = dict(raw_val)
+            if not raw_copy.get("symbol"):
+                raw_copy["symbol"] = {"pins": out_item["pins"]}
+            if not raw_copy.get("name"):
+                raw_copy["name"] = out_item["mpn"]
+            if not raw_copy.get("supplierId") and out_item["lcsc"]:
+                raw_copy["supplierId"] = out_item["lcsc"]
+            dev_h = convert_resolved_syslib_to_verified_device(raw_copy, allow_missing_pads=True)
+        if dev_h is not None:
+            hyd_p = save_hydrated_device_pinout(dev_h, cache_path=cache_path, geo_cache_path=geo_cache_path)
+            written = [str(hyd_p)]
+            if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(dev_h).get("symbol")):
+                written.append(str(geo_cache_path or get_syslib_geo_cache_path()))
+            out_item["caches_written"] = written
+        pcache[ident.upper()] = out_item
+        if out_item.get("lcsc"):
+            pcache[str(out_item["lcsc"]).upper()] = out_item
+        pcache_dirty = True
+        return out_item
+
+    if live and clean_codes:
+        remaining = list(clean_codes)
+        bridge = get_live_jlc_bridge()
+        if bridge is not None:
+            rpc_queries = [
+                {
+                    "idx": idx,
+                    "query": code,
+                    "lcsc": code.upper() if (code.upper().startswith("C") and code[1:].isdigit()) else "",
+                    "need_pins": True,
+                    "limit": 3,
+                }
+                for idx, code in enumerate(clean_codes)
+            ]
+            try:
+                rpc_res = bridge("jlc_batch_resolve", {"queries": rpc_queries, "limit": 3}, 25.0)
+            except Exception as exc:
+                rpc_res = None
+                batch_error = str(exc)[:180]
+            if isinstance(rpc_res, dict) and rpc_res.get("ok"):
+                bridge_used = True
+                live_queried = True
+                session_count = 1
+                rows_by_idx = {
+                    int(r["idx"]): r
+                    for r in (rpc_res.get("results") or [])
+                    if isinstance(r, dict) and r.get("idx") is not None
+                }
+                remaining = []
+                for idx, code in enumerate(clean_codes):
+                    row = rows_by_idx.get(idx)
+                    cands = (row.get("items") or []) if (row and row.get("ok")) else []
+                    if cands and isinstance(cands[0], dict):
+                        out_p = _persist_live_item(code, cands[0], "easyeda_plugin_live_rpc", from_plugin=True)
+                        mp_inc = any("may be incomplete" in str(w) for w in (out_p.get("warnings") or []))
+                        if out_p.get("pins") and not mp_inc:
+                            results_by_code[code] = out_p
+                            continue
+                    remaining.append(code)
+
+        if remaining:
+            raw_batch = _fetch_syslib_devices_multipart_batch_live(remaining, timeout_ms=timeout_ms)
+            if isinstance(raw_batch, dict):
+                live_queried = True
+                session_count = max(session_count, 1)
+                for code in remaining:
+                    raw_dev = raw_batch.get(code)
+                    if isinstance(raw_dev, dict) and not raw_dev.get("error"):
+                        out_d = _persist_live_item(code, raw_dev, "easyeda_sys_lib_live", from_plugin=False)
+                        if out_d.get("pins"):
+                            results_by_code[code] = out_d
+            else:
+                batch_error = batch_error or "Live EasyEDA client batch pin hydration unavailable"
+
+    if pcache_dirty:
+        _save_pins_cache(pcache)
+
+    # Graceful per-item local fallback (or direct offline path when live=False)
+    ordered_results: list[dict[str, Any]] = []
+    for code in clean_codes:
+        item_res = results_by_code.get(code)
+        if item_res is None:
+            cached = find_verified_device_pinout(code, include_hydrated=True, cache_path=cache_path)
+            if cached is not None:
+                src = "verified_sys_lib_snapshot_fallback" if live else "verified_sys_lib_snapshot"
+                item_res = _snapshot_pin_response(cached, source=src)
+            else:
+                fast_2p = _lookup_2pin_passive_fastpath(code)
+                if fast_2p is not None:
+                    item_res = fast_2p
+                elif code.upper() in pcache and isinstance(pcache[code.upper()], dict):
+                    item_res = dict(pcache[code.upper()])
+                    if live:
+                        item_res["source"] = str(item_res.get("source") or "disk_cache") + "_fallback"
+                else:
+                    item_res = {
+                        "ok": False,
+                        "identifier": code,
+                        "error": batch_error or f"Pinout not found in live SYS_LIB or offline snapshot for '{code}'",
+                    }
+        item_res = {"identifier": code, **item_res}
+        results_by_code[code] = item_res
+        ordered_results.append(item_res)
+
+    resolved_count = sum(1 for r in ordered_results if r.get("ok"))
+    return {
+        "ok": resolved_count > 0 or len(clean_codes) == 0,
+        "count": len(clean_codes),
+        "resolved_count": resolved_count,
+        "failed_count": len(clean_codes) - resolved_count,
+        "live_queried": live_queried,
+        "session_count": session_count,
+        "bridge_used": bridge_used,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        "results": ordered_results,
+        "by_code": results_by_code,
     }
 
 
@@ -678,9 +2619,7 @@ def _normalize_exported_screenshots(sdir: Path) -> list[dict[str, Any]]:
                         if cand.startswith(b"\x89PNG"):
                             data = cand
             if data is not None:
-                tmp_out = fpath.with_name(f".{fpath.name}.tmp")
-                tmp_out.write_bytes(data)
-                tmp_out.replace(fpath)
+                _atomic_write_bytes(fpath, data)
                 unpacked = True
         except (OSError, zipfile.BadZipFile):
             pass
@@ -694,13 +2633,335 @@ def _normalize_exported_screenshots(sdir: Path) -> list[dict[str, Any]]:
     return normalized
 
 
+def _detect_csv_encoding(raw: bytes) -> tuple[str, bool]:
+    """Detect `(encoding, has_bom)` for EasyEDA Pro BOM/CPL exports (UTF-8/UTF-8-SIG/UTF-16/GB18030)."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return ("utf-8-sig", True)
+    if raw.startswith(b"\xff\xfe"):
+        return ("utf-16-le", True)
+    if raw.startswith(b"\xfe\xff"):
+        return ("utf-16-be", True)
+    sample = raw[:256]
+    if len(sample) >= 4 and sum(1 for i in range(1, len(sample), 2) if sample[i] == 0) >= max(2, len(sample) // 8):
+        return ("utf-16-le", False)
+    if len(sample) >= 4 and sum(1 for i in range(0, len(sample), 2) if sample[i] == 0) >= max(2, len(sample) // 8):
+        return ("utf-16-be", False)
+    for enc in ("utf-8", "gb18030", "latin-1"):
+        try:
+            raw.decode(enc)
+            return (enc, False)
+        except UnicodeDecodeError:
+            continue
+    return ("utf-8", False)
+
+
+def _decode_csv_bytes(raw: bytes) -> tuple[str, str, bool]:
+    enc, has_bom = _detect_csv_encoding(raw)
+    text = raw.decode(enc, errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return (text, enc, has_bom)
+
+
+def _encode_csv_text(text: str, enc: str, has_bom: bool) -> bytes:
+    if enc == "utf-8-sig":
+        return text.lstrip("\ufeff").encode("utf-8-sig")
+    if enc in {"utf-16-le", "utf-16-be"} and has_bom:
+        return ("\ufeff" + text.lstrip("\ufeff")).encode(enc)
+    return text.encode(enc, errors="replace")
+
+
+def _parse_tabular_rows_preserve(raw: bytes) -> tuple[list[str], list[list[str]], str, str, str, bool]:
+    text, enc, has_bom = _decode_csv_bytes(raw)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    first_line = next((ln for ln in text.splitlines() if ln.strip()), "")
+    delim = "\t" if "\t" in first_line else ","
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim)
+    all_rows = [row for row in reader if any(cell.strip() for cell in row)]
+    if not all_rows:
+        return ([], [], delim, newline, enc, has_bom)
+    header = [c.lstrip("\ufeff") for c in all_rows[0]]
+    return (header, all_rows[1:], delim, newline, enc, has_bom)
+
+
+def _find_col_idx(header: list[str], candidates: frozenset[str]) -> int | None:
+    for idx, col in enumerate(header):
+        norm = col.strip().lstrip("\ufeff").strip('"').strip().lower()
+        if norm in candidates:
+            return idx
+    return None
+
+
+def _parse_xlsx_first_sheet_rows(raw: bytes) -> list[list[str]]:
+    """Best-effort stdlib reader for OOXML `.xlsx` BOM exports (returns [] on malformed bytes)."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            names = set(zf.namelist())
+            sheet_name = next(
+                (n for n in sorted(names) if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
+                None,
+            )
+            if not sheet_name:
+                return []
+            shared: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in sroot.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        txt_parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                        shared.append("".join(txt_parts))
+            root = ET.fromstring(zf.read(sheet_name))
+            rows_out: list[list[str]] = []
+            for row_el in root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                vals: list[str] = []
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ctype = c_el.attrib.get("t", "")
+                    val = ""
+                    if ctype == "inlineStr":
+                        val = "".join(t.text or "" for t in c_el.iter() if t.tag.endswith("}t") or t.tag == "t")
+                    else:
+                        v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                        if v_el is not None and v_el.text is not None:
+                            if ctype == "s":
+                                try:
+                                    val = shared[int(v_el.text)]
+                                except (ValueError, IndexError):
+                                    val = v_el.text
+                            else:
+                                val = v_el.text
+                    vals.append(val)
+                if any(v.strip() for v in vals):
+                    rows_out.append(vals)
+            return rows_out
+    except Exception:
+        return []
+
+
+def _extract_bom_fitted_and_dnp_refs(bom_path: Path | None) -> tuple[set[str], set[str]]:
+    """Return `(fitted_upper_refs, explicit_dnp_upper_refs)` parsed from a BOM CSV/XLSX file."""
+    fitted: set[str] = set()
+    dnp: set[str] = set()
+    if bom_path is None or not bom_path.is_file():
+        return (fitted, dnp)
+    raw = bom_path.read_bytes()
+    if bom_path.suffix.lower() == ".xlsx" or raw.startswith(b"PK\x03\x04"):
+        xrows = _parse_xlsx_first_sheet_rows(raw)
+        if not xrows:
+            return (fitted, dnp)
+        header, data_rows = xrows[0], xrows[1:]
+    else:
+        header, data_rows, _, _, _, _ = _parse_tabular_rows_preserve(raw)
+    if not header:
+        return (fitted, dnp)
+    des_col = _find_col_idx(header, _DESIGNATOR_HEADER_KEYS)
+    if des_col is None:
+        return (fitted, dnp)
+    fit_col = _find_col_idx(header, _BOM_FITTED_HEADER_KEYS)
+    dnp_col = _find_col_idx(header, _BOM_DNP_HEADER_KEYS)
+    for row in data_rows:
+        if des_col >= len(row):
+            continue
+        refs = [r.strip().upper() for r in re.split(r"[,;\s]+", row[des_col]) if r.strip()]
+        if not refs:
+            continue
+        is_dnp_row = False
+        if fit_col is not None and fit_col < len(row):
+            fv = row[fit_col].strip().lower()
+            if fv in _FALSY_ATTR_VALUES:
+                is_dnp_row = True
+        if dnp_col is not None and dnp_col < len(row):
+            dv = row[dnp_col].strip().lower()
+            if dv in _TRUTHY_ATTR_VALUES:
+                is_dnp_row = True
+        if is_dnp_row:
+            dnp.update(refs)
+        else:
+            fitted.update(refs)
+    return (fitted, dnp)
+
+
+def _extract_project_dnp_and_fitted_refs(project_dir: Path | None) -> tuple[set[str], set[str]]:
+    """Scan `.esch`/`.esch2`, `.evar`, and `agent_sch_spec.json` for explicit DNP vs fitted designators."""
+    dnp: set[str] = set()
+    fitted: set[str] = set()
+    if project_dir is None or not project_dir.is_dir():
+        return (dnp, fitted)
+
+    spec_file = project_dir / "agent_sch_spec.json"
+    if spec_file.is_file():
+        try:
+            spec = json.loads(spec_file.read_text(encoding="utf-8-sig"))
+            for pt in spec.get("parts") or []:
+                if not isinstance(pt, dict):
+                    continue
+                ref = str(pt.get("id") or pt.get("designator") or "").strip().upper()
+                if not ref:
+                    continue
+                if pt.get("dnp") is True or pt.get("add_into_bom") is False or pt.get("fitted") is False:
+                    dnp.add(ref)
+                else:
+                    fitted.add(ref)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    for ev in sorted(project_dir.rglob("*.evar")):
+        try:
+            txt = ev.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not txt:
+            continue
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict) and isinstance(obj.get("dnp"), list):
+                dnp.update(str(x).strip().upper() for x in obj["dnp"] if str(x).strip())
+        except json.JSONDecodeError:
+            for line in txt.splitlines():
+                if "||" not in line:
+                    continue
+                _, rest = line.split("||", 1)
+                try:
+                    b = json.loads(rest.rstrip("|") or "{}")
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(b, dict) and (b.get("fitted") is False or b.get("addIntoBom") is False):
+                    des = str(b.get("designator") or b.get("Designator") or "").strip().upper()
+                    if des:
+                        dnp.add(des)
+
+    sch_files = sorted(list(project_dir.rglob("*.esch2")) + list(project_dir.rglob("*.esch")))
+    for sf in sch_files:
+        try:
+            lines = sf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        cur_doc_type = ""
+        cur_doc_uuid = ""
+        dev_add_bom: dict[str, str] = {}
+        dev_dnp: dict[str, str] = {}
+        comp_des: dict[str, str] = {}
+        comp_dev: dict[str, str] = {}
+        comp_add_bom: dict[str, str] = {}
+        comp_dnp: dict[str, str] = {}
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs.rstrip("|") or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(h, dict) or not isinstance(b, dict):
+                continue
+            ht = h.get("type")
+            if ht == "DOCHEAD":
+                cur_doc_type = str(b.get("docType") or "")
+                cur_doc_uuid = str(b.get("uuid") or "")
+            elif cur_doc_type == "DEVICE" and ht == "META" and cur_doc_uuid:
+                attrs = b.get("attributes") if isinstance(b.get("attributes"), dict) else {}
+                for ak, av in attrs.items():
+                    akl = str(ak).strip().lower()
+                    if akl == "add into bom":
+                        dev_add_bom[cur_doc_uuid] = str(av).strip().lower()
+                    elif akl == "dnp":
+                        dev_dnp[cur_doc_uuid] = str(av).strip().lower()
+            elif ht == "ATTR" and b.get("parentId"):
+                pid = str(b["parentId"])
+                kl = str(b.get("key") or "").strip().lower()
+                val = str(b.get("value") if b.get("value") is not None else "").strip()
+                if kl == "designator" and val:
+                    comp_des[pid] = val.upper()
+                elif kl == "device" and val:
+                    comp_dev[pid] = val
+                elif kl == "add into bom":
+                    comp_add_bom[pid] = val.lower()
+                elif kl == "dnp":
+                    comp_dnp[pid] = val.lower()
+        for pid, des_u in comp_des.items():
+            duuid = comp_dev.get(pid, "")
+            add_val = comp_add_bom.get(pid, dev_add_bom.get(duuid, ""))
+            dnp_val = comp_dnp.get(pid, dev_dnp.get(duuid, ""))
+            if add_val in _FALSY_ATTR_VALUES or dnp_val in _TRUTHY_ATTR_VALUES:
+                dnp.add(des_u)
+            elif add_val in _TRUTHY_ATTR_VALUES:
+                fitted.add(des_u)
+    return (dnp, fitted)
+
+
+def filter_cpl_dnp_rows(
+    cpl_path: Path,
+    *,
+    bom_path: Path | None = None,
+    project_dir: Path | None = None,
+    backup_name: str = "CPL_raw_with_dnp.csv",
+) -> dict[str, Any]:
+    """Cross-check `CPL.csv` against `BOM.*` and project DNP attributes; archive raw export if stripped."""
+    raw = cpl_path.read_bytes()
+    header, data_rows, delim, newline, enc, has_bom = _parse_tabular_rows_preserve(raw)
+    if not header:
+        return {"cpl_dnp_filtered": False, "stripped_dnp_designators": []}
+    des_col = _find_col_idx(header, _DESIGNATOR_HEADER_KEYS)
+    if des_col is None:
+        return {
+            "cpl_dnp_filtered": False,
+            "stripped_dnp_designators": [],
+            "cpl_filter_warning": "CPL designator column not found (expected Designator / 位号)",
+        }
+
+    bom_fitted, bom_dnp = _extract_bom_fitted_and_dnp_refs(bom_path)
+    proj_dnp, proj_fitted = _extract_project_dnp_and_fitted_refs(project_dir)
+    explicit_dnp = bom_dnp | proj_dnp
+
+    kept_rows: list[list[str]] = []
+    stripped_refs: list[str] = []
+    for row in data_rows:
+        des = row[des_col].strip() if des_col < len(row) else ""
+        if not des:
+            kept_rows.append(row)
+            continue
+        des_u = des.upper()
+        is_explicit_dnp = des_u in explicit_dnp
+        is_missing_from_bom = bool(
+            bom_fitted
+            and des_u not in bom_fitted
+            and des_u not in proj_fitted
+            and not _IGNORED_MECH_REF_RE.match(des)
+        )
+        if is_explicit_dnp or is_missing_from_bom:
+            stripped_refs.append(des)
+        else:
+            kept_rows.append(row)
+
+    out_info: dict[str, Any] = {
+        "cpl_dnp_filtered": True,
+        "stripped_dnp_designators": sorted(set(stripped_refs)),
+    }
+    if stripped_refs:
+        backup_path = cpl_path.parent / backup_name
+        backup_path.write_bytes(raw)
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, delimiter=delim, lineterminator=newline)
+        writer.writerow(header)
+        writer.writerows(kept_rows)
+        cpl_path.write_bytes(_encode_csv_text(buf.getvalue(), enc, has_bom))
+        out_info["cpl_raw_backup_path"] = str(backup_path)
+    return out_info
+
+
 def export_client_fab_package(
     project_dir: Path,
     out_dir: Path,
     *,
     rebuild_pours: bool = True,
 ) -> dict[str, Any]:
-    """Export real RS-274X Gerber ZIP + BOM + CPL via EasyEDA Pro Desktop Client (`pcb_ManufactureData`)."""
+    """Export real RS-274X Gerber ZIP + BOM + DNP-filtered CPL via EasyEDA Pro Desktop Client (`pcb_ManufactureData`)."""
     pdir = project_dir.resolve()
     odir = out_dir.resolve()
     odir.mkdir(parents=True, exist_ok=True)
@@ -752,11 +3013,20 @@ def export_client_fab_package(
         dest.write_bytes(raw_bytes)
         written[f"{key}_path"] = str(dest)
 
+    cpl_filter_info: dict[str, Any] = {}
+    if "cpl_path" in written and Path(written["cpl_path"]).suffix.lower() == ".csv":
+        cpl_filter_info = filter_cpl_dnp_rows(
+            Path(written["cpl_path"]),
+            bom_path=Path(written["bom_path"]) if "bom_path" in written else None,
+            project_dir=pdir,
+        )
+
     out_payload: dict[str, Any] = {
         "ok": bool(gerber_valid and "gerber_path" in written),
         "out_dir": str(odir),
         "gerber_files": gerber_files,
         **written,
+        **cpl_filter_info,
     }
     if validation_errors:
         out_payload["error"] = "; ".join(validation_errors)
@@ -1406,11 +3676,107 @@ def client_project_ops(
             _close_lceda_session(bin_path, boot_sid)
 
 
+def export_project_to_epro2_bytes(
+    project_path: Path,
+    *,
+    friendly_name: str | None = None,
+    rebuild_pours: bool = True,
+    out_epro2_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export a local `.eprj3` folder or `.epro2` file into base64 `.epro2` bytes without touching user GUI windows."""
+    raw_p = Path(project_path).resolve()
+    if not raw_p.exists():
+        return {"ok": False, "error": f"Project path not found: {raw_p}"}
+
+    if raw_p.is_file() and raw_p.suffix.lower() == ".epro2":
+        data = raw_p.read_bytes()
+        if out_epro2_path is not None and out_epro2_path.resolve() != raw_p:
+            out_p = out_epro2_path.resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(data)
+            saved_path: str | None = str(out_p)
+        else:
+            saved_path = str(raw_p)
+        return {
+            "ok": True,
+            "name": raw_p.name,
+            "size": len(data),
+            "base64": base64.b64encode(data).decode("ascii"),
+            "source": "direct_epro2",
+            "board_path": str(raw_p),
+            "saved_epro2": saved_path,
+        }
+
+    idx_file = _resolve_eprj3_index(raw_p)
+    if not idx_file.exists():
+        return {"ok": False, "error": f"Project index not found: {idx_file}"}
+    base_name = (friendly_name or (raw_p.name if raw_p.is_dir() else raw_p.stem)).strip() or "AgentEDA_Board"
+
+    sch_audit_passed: bool | None = None
+    pdir = raw_p if raw_p.is_dir() else raw_p.parent
+    if any(pdir.rglob("*.esch*")):
+        try:
+            from .sch_engine import audit_schematic_canvas
+
+            aud = audit_schematic_canvas(pdir, strict_opc=True, strict_visual=True)
+            sch_audit_passed = bool(aud.get("passed"))
+        except Exception:
+            sch_audit_passed = None
+
+    bin_path = _find_lceda_cli_bin()
+    if not bin_path:
+        return {"ok": False, "error": "EasyEDA Pro Desktop Client CLI not found on this host."}
+    conn = _ensure_lceda_server_connected(bin_path)
+    if not conn.get("ok"):
+        return conn
+    boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
+
+    try:
+        opened = _run_lceda_cli(bin_path, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
+        src_sid = oval.get("sessionId")
+        if not (opened.get("ok") and src_sid):
+            return {"ok": False, "error": opened.get("error") or f"Failed to open {idx_file} headless for export."}
+        try:
+            exported = _invoke_project_ops_in_session(
+                bin_path,
+                str(src_sid),
+                {"action": "export-epro2", "friendlyName": base_name, "rebuildPours": bool(rebuild_pours)},
+                timeout_ms=150000,
+            )
+        finally:
+            _close_lceda_session(bin_path, str(src_sid))
+
+        if not exported.get("ok") or not exported.get("base64"):
+            return {"ok": False, "error": exported.get("error") or "Failed to export .epro2 bundle from local .eprj3"}
+
+        b64 = str(exported["base64"])
+        saved_path = None
+        if out_epro2_path is not None:
+            raw_bytes = base64.b64decode(b64)
+            out_p = out_epro2_path.resolve()
+            _atomic_write_bytes(out_p, raw_bytes)
+            saved_path = str(out_p)
+        return {
+            "ok": True,
+            "name": str(exported.get("name") or f"{base_name}.epro2"),
+            "size": int(exported.get("size") or 0),
+            "base64": b64,
+            "source": "headless_lceda_export",
+            "board_path": str(raw_p),
+            "saved_epro2": saved_path,
+            "sch_audit_passed": sch_audit_passed,
+        }
+    finally:
+        if boot_sid:
+            _close_lceda_session(bin_path, boot_sid)
+
+
 def run_client_autoroute(project_dir: Path, *, timeout_ms: int = 300_000) -> dict[str, Any]:
     """Forbidden stub: EasyEDA Pro native client auto-routing (`pcb_Document.autoRouting`) and auto-placement are disabled."""
     raise RuntimeError(
-        "Forbidden by project architecture policy: EasyEDA Pro built-in auto-routing (`pcb_Document.autoRouting`) "
-        "and native auto-placement are disabled. Schematic, layout placement (`board-plan.json` / `pcb-place`), "
-        "routing (`builtin` / `freerouting` / `hybrid`), silkscreen, and final layout refinement MUST be driven "
-        "by the AI Agent using project rules and Knowledge Base manuals."
+        "Forbidden by project architecture policy: EasyEDA Pro built-in auto-routing (`pcb_Document.autoRouting`), "
+        "native auto-placement, and external autorouters (Freerouting / Fastroute) are disabled. Schematic, layout "
+        "placement (`board-plan.json` / `pcb-place`), pure in-house routing (`builtin` or AI-authored explicit tracks), "
+        "silkscreen, and final layout refinement MUST be driven by the AI Agent using project rules and Knowledge Base manuals."
     )

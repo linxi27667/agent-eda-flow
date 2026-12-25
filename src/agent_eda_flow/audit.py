@@ -7,7 +7,7 @@ from typing import Any
 
 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 
-VALID_PREFIX_RE = re.compile(r"^(U|R|C|L|D|Q|F|CN|JP|SW|LED|RLY|X|TP|MARK)\d+$")
+VALID_PREFIX_RE = re.compile(r"^(U|R|C|L|D|Q|F|FB|CN|J|JP|H|MH|ANT|SW|LED|RLY|X|Y|TP|MARK)\d+$")
 LCSC_RE = re.compile(r"^C\d{3,12}$")
 NONSTANDARD_C99_RE = re.compile(r"^C99000\d+$", re.IGNORECASE)
 

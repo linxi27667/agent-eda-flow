@@ -38,9 +38,11 @@ from .eprj3_parser import (
 )
 from .pcb_audit import is_hv_net_name
 from .pcb_macros import (
+    check_component_board_containment,
     classify_relay_pads,
     collect_true_hv_nets_and_refs,
     estimate_compact_board_size_mil,
+    is_edge_overhang_allowed_component,
     score_pcb_layout,
     solve_carbon_hierarchical_layout,
     synthesize_carbon_board_plan,
@@ -55,11 +57,308 @@ from .pcb_writer import (
 )
 
 POWER_RAIL_RE = re.compile(
-    r"^(GND|AGND|PGND|DGND|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|3V3|5V|12V|24V|1V8)$",
+    r"^(GND|AGND|PGND|DGND|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|\+?3V3|\+?5V|\+?12V|\+?24V|\+?1V8|\+?1V2)$",
     re.IGNORECASE,
 )
 GND_RAIL_RE = re.compile(r"^(GND|AGND|PGND|DGND|VSS)$", re.IGNORECASE)
 VCAP_OR_XTAL_RE = re.compile(r"(VCAP|OSC_IN|OSC_OUT|HSE|LSE|XTAL|XIN|XOUT)", re.IGNORECASE)
+_FIDUCIAL_REF_RE = re.compile(r"^(?:MARK|FID)(?:[\d_-].*)?$", re.IGNORECASE)
+_FIDUCIAL_META_RE = re.compile(r"(?:fiducial|mark[-_ ]?point|optical[-_ ]?mark)", re.IGNORECASE)
+_OSC_PWR_RE = re.compile(
+    r"^(?:\+?(?:1V\d|2V\d|3V3|5V)\w*|P\dV\d\w*|V(?:DD|CC|IO|PP|3P3|1P8)\w*|.*_(?:VDD|VCC|3V3|1V8|5V))$",
+    re.IGNORECASE,
+)
+_OSC_ACTIVE_CTRL_OR_OUT_RE = re.compile(
+    r"(?:^|_)(?:EN|OE|STBY|TRI|INH|ENABLE|STANDBY|OUT|CLK|REF_?CLK|MCLK|SCLK|SYSCLK|50M|25M|24M|27M|OSC_?OUT)(?:$|_|\d)",
+    re.IGNORECASE,
+)
+_OSC_ACTIVE_META_RE = re.compile(r"(?:^|[^A-Z])(?:OSC|XO|TCXO|VCXO|SG-8018|SIT\d{4}|CMOS[-_ ]?OSC|ACTIVE[-_ ]?OSC)(?:[^A-Z]|$)", re.IGNORECASE)
+_CMC_META_RE = re.compile(r"(?:ACT45B|\bCMC\d*\b|COMMON[-_ ]?MODE|DLW[0-9A-Z]*|ACM\d{3,4}|WCM\d{3,4}|CHOKE)", re.IGNORECASE)
+_INLINE_ESD_RE = re.compile(
+    r"(?:USBLC6|SRV05|ESD\d{3,4}|TPD\dE|PESD|PRTR5V|RCLAMP|NUP\d{3,4}|LESD|SMF05|SP050|AZ1045|TPD1E|TCLAMP|TVS)",
+    re.IGNORECASE,
+)
+_PMIC_SW_NET_RE = re.compile(
+    r"(?:^|_)(?:SW\d*|LX\d*|PH\d*|VLX\d*|BUCK\d*_?(?:SW|LX|OUT)?|DCDC\d*_?(?:SW|LX)?)(?:$|_|\d)",
+    re.IGNORECASE,
+)
+_POWER_OUTPUT_RAIL_RE = re.compile(
+    r"^(?:\+?(?:0V\d+|1V\d+|2V\d+|3V\d+|5V|12V|24V)\w*|V(?:DD|CC|OUT|BUCK|LDO|PP|SYS|CORE|CPU|GPU|NPU|DDR|LOGIC|IO|MEM)\w*|P\dV\d\w*)$",
+    re.IGNORECASE,
+)
+
+
+def _is_inline_esd_chip(des: str, comp: PcbComponent) -> bool:
+    """Return True for inline ESD/TVS protection arrays (`USBLC6*`, `SRV05*`, `ESD5304*`, `TPD4E*`, `PESD*`)."""
+    ud = (des or "").strip().upper()
+    if len(comp.pads) > 12 or len(comp.pads) < 2:
+        return False
+    if ud.startswith(("ESD", "TVS")):
+        return True
+    meta = f"{comp.mpn} {comp.value} {comp.footprint_name}"
+    if _INLINE_ESD_RE.search(meta):
+        return True
+    return False
+
+
+def _is_bga_comp(comp: PcbComponent) -> bool:
+    """Return True for multi-row BGA/FBGA/WLCSP area-array packages."""
+    meta = f"{comp.footprint_name} {comp.mpn} {comp.value}".upper()
+    if len(comp.pads) >= 25 and re.search(r"\b(?:F?BGA|TFBGA|LFBGA|VFBGA|UFBGA|WLCSP|CSP)[-_]?\d*", meta):
+        return True
+    if len(comp.pads) < 36:
+        return False
+    bx1, by1, bx2, by2 = comp.bbox
+    bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+    ix1, ix2 = bx1 + bw * 0.18, bx2 - bw * 0.18
+    iy1, iy2 = by1 + bh * 0.18, by2 - bh * 0.18
+    interior = sum(1 for p in comp.pads if ix1 <= p.x <= ix2 and iy1 <= p.y <= iy2)
+    return interior >= max(9, int(len(comp.pads) * 0.25))
+
+
+def _pt_to_rect_dist(px: float, py: float, rx1: float, ry1: float, rx2: float, ry2: float) -> float:
+    dx = max(0.0, rx1 - px, px - rx2)
+    dy = max(0.0, ry1 - py, py - ry2)
+    return math.hypot(dx, dy)
+
+
+class _SpatialGrid:
+    """O(1)-amortized 2D spatial hash grid for fast O(N) placement legalization & overlap queries."""
+
+    def __init__(self, cell_size: float = 200.0) -> None:
+        self.cell_size = max(20.0, float(cell_size))
+        self._buckets: dict[tuple[int, int], set[str]] = {}
+        self._key_cells: dict[str, list[tuple[int, int]]] = {}
+
+    def _cells_for(self, bbox: tuple[float, float, float, float], margin: float = 0.0) -> list[tuple[int, int]]:
+        cs = self.cell_size
+        x0 = int(math.floor((bbox[0] - margin) / cs))
+        y0 = int(math.floor((bbox[1] - margin) / cs))
+        x1 = int(math.floor((bbox[2] + margin) / cs))
+        y1 = int(math.floor((bbox[3] + margin) / cs))
+        return [(cx, cy) for cx in range(x0, x1 + 1) for cy in range(y0, y1 + 1)]
+
+    def insert(self, key: str, bbox: tuple[float, float, float, float]) -> None:
+        if key in self._key_cells:
+            self.remove(key)
+        cells = self._cells_for(bbox)
+        self._key_cells[key] = cells
+        for cell in cells:
+            self._buckets.setdefault(cell, set()).add(key)
+
+    def remove(self, key: str) -> None:
+        old = self._key_cells.pop(key, None)
+        if not old:
+            return
+        for cell in old:
+            b = self._buckets.get(cell)
+            if b is not None:
+                b.discard(key)
+                if not b:
+                    del self._buckets[cell]
+
+    def update(self, key: str, bbox: tuple[float, float, float, float]) -> None:
+        new_cells = self._cells_for(bbox)
+        old_cells = self._key_cells.get(key)
+        if old_cells == new_cells:
+            return
+        if old_cells:
+            for cell in old_cells:
+                b = self._buckets.get(cell)
+                if b is not None:
+                    b.discard(key)
+                    if not b:
+                        del self._buckets[cell]
+        self._key_cells[key] = new_cells
+        for cell in new_cells:
+            self._buckets.setdefault(cell, set()).add(key)
+
+    def query(self, bbox: tuple[float, float, float, float], margin: float = 0.0) -> set[str]:
+        cs = self.cell_size
+        x0 = int(math.floor((bbox[0] - margin) / cs))
+        y0 = int(math.floor((bbox[1] - margin) / cs))
+        x1 = int(math.floor((bbox[2] + margin) / cs))
+        y1 = int(math.floor((bbox[3] + margin) / cs))
+        hits: set[str] = set()
+        buckets = self._buckets
+        for cx in range(x0, x1 + 1):
+            for cy in range(y0, y1 + 1):
+                b = buckets.get((cx, cy))
+                if b:
+                    hits.update(b)
+        return hits
+
+
+class _RectSpatialGrid:
+    """Append-only spatial grid for fast silkscreen pad / via / text rectangle collision tests."""
+
+    def __init__(self, cell_size: float = 150.0) -> None:
+        self.cell_size = max(20.0, float(cell_size))
+        self._buckets: dict[tuple[int, int], list[tuple[float, float, float, float, int]]] = {}
+
+    def add(self, x1: float, y1: float, x2: float, y2: float, tag: int = 0) -> None:
+        cs = self.cell_size
+        cx0 = int(math.floor(x1 / cs))
+        cy0 = int(math.floor(y1 / cs))
+        cx1 = int(math.floor(x2 / cs))
+        cy1 = int(math.floor(y2 / cs))
+        item = (x1, y1, x2, y2, tag)
+        buckets = self._buckets
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                buckets.setdefault((cx, cy), []).append(item)
+
+    def query_rects(
+        self, bbox: tuple[float, float, float, float], margin: float = 0.0
+    ) -> list[tuple[float, float, float, float, int]]:
+        cs = self.cell_size
+        cx0 = int(math.floor((bbox[0] - margin) / cs))
+        cy0 = int(math.floor((bbox[1] - margin) / cs))
+        cx1 = int(math.floor((bbox[2] + margin) / cs))
+        cy1 = int(math.floor((bbox[3] + margin) / cs))
+        out: list[tuple[float, float, float, float, int]] = []
+        buckets = self._buckets
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                items = buckets.get((cx, cy))
+                if items:
+                    out.extend(items)
+        return out
+
+
+def _is_optical_fiducial(des: str, comp: PcbComponent) -> bool:
+    """Return True for optical fiducials (`MARK*`, `FID*`, `Mark-Point*`) — never M3 mounting holes."""
+    if _FIDUCIAL_REF_RE.match((des or "").strip()):
+        return True
+    meta = f"{comp.footprint_name} {comp.mpn} {comp.value}"
+    return bool(_FIDUCIAL_META_RE.search(meta))
+
+
+def _is_active_cmos_oscillator(
+    des: str,
+    comp: PcbComponent,
+    xtal_cluster: dict[str, Any] | None = None,
+) -> bool:
+    """Return True for 4-pin active CMOS oscillators (`VDD`/`VCC` + `EN`/`OE`/`STBY` + `OUT`/`CLK`), NOT passive XTALs."""
+    if xtal_cluster is not None and xtal_cluster.get("kind") == "active_xo":
+        return True
+    if len(comp.pads) < 4:
+        return False
+    nets = [str(p.net or "").strip() for p in comp.pads if p.net]
+    has_pwr = any(_OSC_PWR_RE.match(n) and not GND_RAIL_RE.match(n) for n in nets)
+    if not has_pwr:
+        return False
+    has_active_sig = any(
+        _OSC_ACTIVE_CTRL_OR_OUT_RE.search(n) and not GND_RAIL_RE.match(n) and not _OSC_PWR_RE.match(n)
+        for n in nets
+    )
+    meta = f"{des} {comp.mpn} {comp.value} {comp.footprint_name}"
+    if has_active_sig or _OSC_ACTIVE_META_RE.search(meta) or any(GND_RAIL_RE.match(n) for n in nets):
+        return True
+    return False
+
+
+def _is_common_mode_choke(des: str, comp: PcbComponent) -> bool:
+    """Return True for 4-pin common-mode chokes (`ACT45B`, `CMC`, `DLW*`) — excluded from `BUCK_SLVA477` keepouts."""
+    meta = f"{des} {comp.mpn} {comp.value} {comp.footprint_name}"
+    if _CMC_META_RE.search(meta):
+        return True
+    if len(comp.pads) == 4:
+        non_gnd_nets = {p.net for p in comp.pads if p.net and not GND_RAIL_RE.match(p.net)}
+        if len(non_gnd_nets) >= 3 or all(not GND_RAIL_RE.match(p.net or "") for p in comp.pads):
+            return True
+    return False
+
+
+def _region_geom_signature(
+    layer_id: int,
+    prohibit_types: list[str] | tuple[str, ...],
+    polygon: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    bbox: tuple[float, float, float, float] | None = None,
+) -> tuple[int, tuple[str, ...], tuple[float, ...]]:
+    proh_key = tuple(sorted(str(t).upper() for t in prohibit_types))
+    if polygon:
+        xs = [float(p[0]) for p in polygon]
+        ys = [float(p[1]) for p in polygon]
+        box_key = (
+            round(min(xs) * 2.0) / 2.0,
+            round(min(ys) * 2.0) / 2.0,
+            round(max(xs) * 2.0) / 2.0,
+            round(max(ys) * 2.0) / 2.0,
+            float(len(polygon)),
+        )
+    elif bbox is not None:
+        box_key = (
+            round(float(bbox[0]) * 2.0) / 2.0,
+            round(float(bbox[1]) * 2.0) / 2.0,
+            round(float(bbox[2]) * 2.0) / 2.0,
+            round(float(bbox[3]) * 2.0) / 2.0,
+            0.0,
+        )
+    else:
+        box_key = (0.0, 0.0, 0.0, 0.0, 0.0)
+    return (int(layer_id), proh_key, box_key)
+
+
+def _dedup_region_specs(regions: list[RegionSpec]) -> list[RegionSpec]:
+    """Deduplicate `RegionSpec`s by `(layer_id, name)` and geometric signature so repeated runs never double keepouts."""
+    out: list[RegionSpec] = []
+    seen_names: set[tuple[int, str]] = set()
+    seen_geoms: set[tuple[int, tuple[str, ...], tuple[float, ...]]] = set()
+    for reg in regions:
+        nm = (reg.name or "").strip()
+        nk = (int(reg.layer_id), nm) if nm else None
+        gk = _region_geom_signature(reg.layer_id, reg.prohibit_types, reg.polygon)
+        if (nk is not None and nk in seen_names) or gk in seen_geoms:
+            continue
+        if nk is not None:
+            seen_names.add(nk)
+        seen_geoms.add(gk)
+        out.append(reg)
+    return out
+
+
+def _existing_duplicate_region_ids(pcb: ParsedPcb, new_regions: list[RegionSpec]) -> list[str]:
+    """Return existing `pcb.regions` IDs superseded by `new_regions` (or exact pre-existing clones) to prevent doubling."""
+    new_names = {(int(r.layer_id), r.name.strip()) for r in new_regions if (r.name or "").strip()}
+    new_geoms = {_region_geom_signature(r.layer_id, r.prohibit_types, r.polygon) for r in new_regions}
+    rm_ids: list[str] = []
+    kept_names: set[tuple[int, str]] = set()
+    kept_geoms: set[tuple[int, tuple[str, ...], tuple[float, ...]]] = set()
+    for ex in pcb.regions:
+        nm = (ex.name or "").strip()
+        nk = (int(ex.layer_id), nm) if nm else None
+        gk = _region_geom_signature(ex.layer_id, ex.prohibit_types, ex.polygon, ex.bbox)
+        if (nk is not None and nk in new_names) or gk in new_geoms:
+            rm_ids.append(ex.region_id)
+            continue
+        if (nk is not None and nk in kept_names) or gk in kept_geoms:
+            rm_ids.append(ex.region_id)
+            continue
+        if nk is not None:
+            kept_names.add(nk)
+        kept_geoms.add(gk)
+    return rm_ids
+
+
+def normalize_layout_score_grade(layout_score: dict[str, Any]) -> dict[str, Any]:
+    """Guarantee a low layout score (`< 60`) or `hard_blocked=True` NEVER maps to `'GOOD'` or `'CARBON'`."""
+    out = dict(layout_score)
+    score = int(out.get("score", 0))
+    hard_blocked = bool(out.get("hard_blocked", False))
+    overlaps = int(out.get("overlaps", 0) or 0)
+    offboard = int(out.get("offboard", 0) or 0)
+    if hard_blocked:
+        out["grade"] = "BLOCKED" if score >= 55 else "POOR"
+    elif score >= 92 and overlaps == 0 and offboard == 0:
+        out["grade"] = "CARBON"
+    elif score >= 75:
+        out["grade"] = "GOOD"
+    elif score >= 55:
+        out["grade"] = "FAIR"
+    else:
+        out["grade"] = "POOR"
+    return out
 
 
 def _snap5(v: float) -> float:
@@ -340,6 +639,104 @@ def _classify_pcb_island(des: str, comp: PcbComponent, hv_refs: set[str]) -> str
     return "mcu"
 
 
+def _crystal_exit_normal_from_pin_centroid(
+    pa: tuple[float, float],
+    pb: tuple[float, float],
+    ic_pads: list[tuple[float, float, float, float, str, int]],
+    ux: float,
+    uy: float,
+) -> tuple[float, float]:
+    """Choose cardinal crystal exit normal from the normalized centroid quadrant of connected IC pins.
+
+    Correctly handles both perimeter QFP/QFN pins and interior radial BGA ball pairs (where e.g.
+    WEST-side balls `A15/B15` vary along X rather than Y, and NORTH-side balls `D15/D16` vary along Y).
+    """
+    mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
+    if ic_pads:
+        xs = [p[0] for p in ic_pads]
+        ys = [p[1] for p in ic_pads]
+        cx_ic = 0.5 * (min(xs) + max(xs))
+        cy_ic = 0.5 * (min(ys) + max(ys))
+        hw = max(1.0, 0.5 * (max(xs) - min(xs)))
+        hh = max(1.0, 0.5 * (max(ys) - min(ys)))
+    else:
+        cx_ic, cy_ic, hw, hh = ux, uy, 1.0, 1.0
+    qn_x = (mx - cx_ic) / hw
+    qn_y = (my - cy_ic) / hh
+    if abs(abs(qn_x) - abs(qn_y)) <= 1e-6:
+        # Exact 45° diagonal tie: fall back to pin-pair alignment
+        if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
+            return ((1.0 if qn_x >= 0 else -1.0), 0.0)
+        return (0.0, (1.0 if qn_y >= 0 else -1.0))
+    if abs(qn_x) > abs(qn_y):
+        return ((1.0 if qn_x >= 0 else -1.0), 0.0)
+    return (0.0, (1.0 if qn_y >= 0 else -1.0))
+
+
+def _build_crystal_corridor_keepouts(
+    pcb: ParsedPcb,
+    clusters: list[dict[str, Any]],
+    pos_map: dict[str, tuple[float, float, float, int]],
+    *,
+    pad_margin_mil: float = 12.0,
+    max_span_mil: float = 700.0,
+) -> list[tuple[int, tuple[float, float, float, float], set[str]]]:
+    """Reserve placement keepout corridors between crystal load caps and their connected SoC pins.
+
+    Returns `(layer_id, (x1, y1, x2, y2), exempt_refs)` tuples active even when
+    `allow_custom_crystal_geometry=True` so unanchored passives (e.g. resistors) cannot land
+    inside the short resonant routing corridor between `parent_ic` OSC pins and `C_L1`/`C_L2`.
+    """
+    corridors: list[tuple[int, tuple[float, float, float, float], set[str]]] = []
+    comps = pcb.components
+    for cl in clusters:
+        if cl.get("kind") != "passive_pi_sandwich":
+            continue
+        pic = cl.get("parent_ic")
+        if not pic or pic not in comps or pic not in pos_map:
+            continue
+        ic_pos = pos_map[pic]
+        ic_lid = int(ic_pos[3])
+        ic_pads = _world_pads_for_comp(comps[pic], ic_pos)
+        pin_pairs: list[tuple[float, float]] = []
+        for net_k in (cl.get("ic_net_a") or cl.get("net_a"), cl.get("ic_net_b") or cl.get("net_b")):
+            if not net_k:
+                continue
+            hit = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == net_k), None)
+            if hit is not None:
+                pin_pairs.append(hit)
+        if not pin_pairs:
+            continue
+        mx = sum(p[0] for p in pin_pairs) / len(pin_pairs)
+        my = sum(p[1] for p in pin_pairs) / len(pin_pairs)
+        exempt = {pic, *(m for m in cl.get("members", ()) if m in comps)}
+        cap_refs = [
+            r
+            for r in (cl.get("cap_a"), cl.get("cap_b"), *(cl.get("series_parts") or ()))
+            if r and r in comps and r in pos_map
+        ]
+        if not cap_refs and cl.get("xtal") in comps and cl.get("xtal") in pos_map:
+            cap_refs = [cl["xtal"]]
+        valid_boxes: list[tuple[float, float, float, float]] = []
+        for r_c in cap_refs:
+            cx_c, cy_c, ca_c, cl_c = pos_map[r_c]
+            if int(cl_c) != ic_lid or math.hypot(cx_c - mx, cy_c - my) > max_span_mil:
+                continue
+            valid_boxes.append(_exact_comp_bbox(comps[r_c], cx_c, cy_c, ca_c, cl_c))
+        if not valid_boxes:
+            continue
+        xs = [p[0] for p in pin_pairs] + [b[0] for b in valid_boxes] + [b[2] for b in valid_boxes]
+        ys = [p[1] for p in pin_pairs] + [b[1] for b in valid_boxes] + [b[3] for b in valid_boxes]
+        corridors.append(
+            (
+                ic_lid,
+                (min(xs) - pad_margin_mil, min(ys) - pad_margin_mil, max(xs) + pad_margin_mil, max(ys) + pad_margin_mil),
+                exempt,
+            )
+        )
+    return corridors
+
+
 def _legalize_zero_overlaps(
     comps: dict[str, PcbComponent],
     pos: dict[str, tuple[float, float, float, int]],
@@ -352,10 +749,103 @@ def _legalize_zero_overlaps(
     *,
     edge_guard: float = 20.0,
     safe_poly: list[tuple[float, float]] | None = None,
+    keepout_corridors: list[tuple[int, tuple[float, float, float, float], set[str]]] | None = None,
+    forbidden_hole_boxes: list[tuple[float, float, float, float]] | None = None,
+    vippo_drills: list[tuple[float, float, str, float]] | None = None,
 ) -> None:
-    """Resolve any remaining same-side (or THT) footprint/pad overlaps & rounded-corner overhang deterministically."""
+    """Resolve any remaining same-side (or THT) footprint/pad overlaps & rounded-corner overhang in O(N) via spatial grid."""
     margin_primary = 2.0
     margin_floor = 0.0
+
+    # Precompute THT flags, exact bboxes, and spatial grid once -> O(N) per pass instead of O(N^2)!
+    has_tht_map = {d: _comp_has_tht(comps[d]) for d in all_movable}
+    exact_boxes: dict[str, tuple[float, float, float, float]] = {}
+    tht_cache: dict[str, list[tuple[float, float, float, float]]] = {}
+    grid = _SpatialGrid(cell_size=220.0)
+    for d in all_movable:
+        xd, yd, ad, ld = pos[d]
+        eb = _exact_comp_bbox(comps[d], xd, yd, ad, ld)
+        exact_boxes[d] = eb
+        grid.insert(d, eb)
+        if has_tht_map[d]:
+            tht_cache[d] = _tht_pad_boxes(comps[d], xd, yd, ad, ld)
+        else:
+            tht_cache[d] = []
+
+    vippo_grid: _RectSpatialGrid | None = None
+    if vippo_drills:
+        vippo_grid = _RectSpatialGrid(cell_size=120.0)
+        for vx, vy, _vnet, vr in vippo_drills:
+            r_box = vr + 6.0
+            vippo_grid.add(vx - r_box, vy - r_box, vx + r_box, vy + r_box, 0)
+
+    def _set_pos(d: str, nx: float, ny: float, na: float, nl: int) -> tuple[float, float, float, float]:
+        pos[d] = (nx, ny, na, nl)
+        eb = _exact_comp_bbox(comps[d], nx, ny, na, nl)
+        exact_boxes[d] = eb
+        grid.update(d, eb)
+        if has_tht_map[d]:
+            tht_cache[d] = _tht_pad_boxes(comps[d], nx, ny, na, nl)
+        return eb
+
+    def _fast_overlap(
+        d1: str,
+        b1: tuple[float, float, float, float],
+        l1: int,
+        d2: str,
+        b2: tuple[float, float, float, float],
+        l2: int,
+        margin: float,
+        t1_override: list[tuple[float, float, float, float]] | None = None,
+    ) -> tuple[float, float]:
+        if l1 == l2:
+            ox = min(b1[2] + margin, b2[2]) - max(b1[0] - margin, b2[0])
+            oy = min(b1[3] + margin, b2[3]) - max(b1[1] - margin, b2[1])
+            return (ox, oy) if (ox > 0.0 and oy > 0.0) else (0.0, 0.0)
+        t1 = t1_override if t1_override is not None else tht_cache[d1]
+        t2 = tht_cache[d2]
+        if not t1 and not t2:
+            return (0.0, 0.0)
+        best_area = 0.0
+        best_xy = (0.0, 0.0)
+        for pb in t1:
+            ox = min(pb[2], b2[2]) - max(pb[0], b2[0])
+            oy = min(pb[3], b2[3]) - max(pb[1], b2[1])
+            if ox > 0.0 and oy > 0.0 and ox * oy > best_area:
+                best_area = ox * oy
+                best_xy = (ox, oy)
+        for pb in t2:
+            ox = min(pb[2], b1[2]) - max(pb[0], b1[0])
+            oy = min(pb[3], b1[3]) - max(pb[1], b1[1])
+            if ox > 0.0 and oy > 0.0 and ox * oy > best_area:
+                best_area = ox * oy
+                best_xy = (ox, oy)
+        return best_xy
+
+    def _hits_corridor(d: str, b: tuple[float, float, float, float], lid: int) -> tuple[float, float, float, float] | None:
+        if not keepout_corridors:
+            return None
+        for c_lid, cb, exempt in keepout_corridors:
+            if c_lid != lid or d in exempt:
+                continue
+            if min(b[2], cb[2]) > max(b[0], cb[0]) and min(b[3], cb[3]) > max(b[1], cb[1]):
+                return cb
+        return None
+
+    def _hits_holes_or_vippo(d: str, cx: float, cy: float, ang: float, lid: int, b: tuple[float, float, float, float]) -> bool:
+        if forbidden_hole_boxes and lid in {1, 2} and not d.upper().startswith(("CN", "J", "TB", "RLY")):
+            for hx1, hy1, hx2, hy2 in forbidden_hole_boxes:
+                if min(b[2], hx2 + 12.0) > max(b[0], hx1 - 12.0) and min(b[3], hy2 + 12.0) > max(b[1], hy1 - 12.0):
+                    return True
+        if vippo_grid is not None and lid == 2 and len(comps[d].pads) == 2:
+            nearby = vippo_grid.query_rects(b, margin=4.0)
+            if nearby:
+                for vx1, vy1, vx2, vy2, _ in nearby:
+                    vcx, vcy = 0.5 * (vx1 + vx2), 0.5 * (vy1 + vy2)
+                    vr_eff = 0.5 * (vx2 - vx1)
+                    if _pt_to_rect_dist(vcx, vcy, b[0], b[1], b[2], b[3]) < vr_eff - 1.5:
+                        return True
+        return False
 
     def _collides_at(
         d: str, cx: float, cy: float, ang: float, lid: int, margin: float
@@ -365,14 +855,17 @@ def _legalize_zero_overlaps(
             return True
         if safe_poly and len(safe_poly) > 4 and not _bbox_inside_outline(b, safe_poly):
             return True
-        for od in all_movable:
+        if _hits_corridor(d, b, lid) is not None:
+            return True
+        if _hits_holes_or_vippo(d, cx, cy, ang, lid, b):
+            return True
+        t1_ovr = _tht_pad_boxes(comps[d], cx, cy, ang, lid) if has_tht_map[d] else []
+        for od in grid.query(b, margin=margin + 24.0):
             if od == d:
                 continue
-            ox, oy, oa, ol = pos[od]
-            if _pair_collides(
-                comps[d], cx, cy, ang, lid, comps[od], ox, oy, oa, ol,
-                margin=margin, b1=b,
-            ):
+            ol = pos[od][3]
+            ox, oy = _fast_overlap(d, b, lid, od, exact_boxes[od], ol, margin, t1_override=t1_ovr)
+            if ox > 0.0 and oy > 0.0:
                 return True
         return False
 
@@ -386,23 +879,22 @@ def _legalize_zero_overlaps(
             d,
         ),
     )
-    # Phase 0: Simultaneous pairwise push-apart over physically intersecting exact footprints & THT pads
+    order_idx = {d: idx for idx, d in enumerate(ordered)}
+    # Phase 0: Simultaneous spatial-grid push-apart over physically intersecting exact footprints & THT pads
     push_margin = 0.0
     for _pass in range(40):
         moved_push = False
-        for i in range(len(ordered)):
-            d1 = ordered[i]
+        for i, d1 in enumerate(ordered):
             x1, y1, a1, l1 = pos[d1]
-            b1 = _exact_comp_bbox(comps[d1], x1, y1, a1, l1)
+            b1 = exact_boxes[d1]
             w1, h1 = b1[2] - b1[0], b1[3] - b1[1]
-            for j in range(i + 1, len(ordered)):
-                d2 = ordered[j]
+            for d2 in sorted(grid.query(b1, margin=24.0), key=lambda k: order_idx.get(k, 0)):
+                j = order_idx.get(d2, -1)
+                if j <= i:
+                    continue
                 x2, y2, a2, l2 = pos[d2]
-                b2 = _exact_comp_bbox(comps[d2], x2, y2, a2, l2)
-                ox, oy = _pair_overlap_xy(
-                    comps[d1], x1, y1, a1, l1, comps[d2], x2, y2, a2, l2,
-                    margin=push_margin, b1=b1, b2=b2,
-                )
+                b2 = exact_boxes[d2]
+                ox, oy = _fast_overlap(d1, b1, l1, d2, b2, l2, push_margin)
                 if ox <= 0.0 or oy <= 0.0:
                     continue
                 w2, h2 = b2[2] - b2[0], b2[3] - b2[1]
@@ -434,9 +926,8 @@ def _legalize_zero_overlaps(
                         y1 = _snap5(min(by2 - edge_guard - h1 / 2.0, max(by1 + edge_guard + h1 / 2.0, y1 - s * full_y)))
                     if not d2_locked:
                         y2 = _snap5(min(by2 - edge_guard - h2 / 2.0, max(by1 + edge_guard + h2 / 2.0, y2 + s * full_y)))
-                pos[d1] = (x1, y1, a1, l1)
-                pos[d2] = (x2, y2, a2, l2)
-                b1 = _exact_comp_bbox(comps[d1], x1, y1, a1, l1)
+                b1 = _set_pos(d1, x1, y1, a1, l1)
+                _set_pos(d2, x2, y2, a2, l2)
         if not moved_push:
             break
 
@@ -449,8 +940,9 @@ def _legalize_zero_overlaps(
             continue
         ang_cands = (ad, (ad + 90.0) % 360.0)
         best_slot: tuple[float, float, float] | None = None
+        rad_step = 25 if max_span <= 3000.0 else 35
         for cur_margin in (margin_primary, margin_floor):
-            for rad in range(25, int(max_span), 25):
+            for rad in range(rad_step, int(max_span), rad_step):
                 ring_hits: list[tuple[float, float, float]] = []
                 for ang_t in ang_cands:
                     for k in range(16):
@@ -472,6 +964,7 @@ def _legalize_zero_overlaps(
             gx_max = _snap5(bx2 - edge_guard - 20.0)
             gy_min = _snap5(by1 + edge_guard + 20.0)
             gy_max = _snap5(by2 - edge_guard - 20.0)
+            g_step = 30.0 if max_span <= 3000.0 else 45.0
             grid_hits: list[tuple[float, float, float]] = []
             ty = gy_min
             while ty <= gy_max:
@@ -481,13 +974,13 @@ def _legalize_zero_overlaps(
                         if not _collides_at(d, tx, ty, ang_t, ld, cur_margin):
                             grid_hits.append((tx, ty, ang_t))
                             break
-                    tx += 30.0
-                ty += 30.0
+                    tx += g_step
+                ty += g_step
             if grid_hits:
                 best_slot = min(grid_hits, key=lambda pt: math.hypot(pt[0] - xd, pt[1] - yd))
                 break
         if best_slot is not None:
-            pos[d] = (best_slot[0], best_slot[1], best_slot[2], ld)
+            _set_pos(d, best_slot[0], best_slot[1], best_slot[2], ld)
 
 
 def _boxes_overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float], margin: float = 15.0) -> float:
@@ -562,8 +1055,17 @@ def solve_pcb_silkscreen_detailed(
             pad_boxes.append((cx_h - 115.0, cy_h - 115.0, cx_h + 115.0, cy_h + 115.0, 12))
 
     via_pts = [(v.x, v.y, v.via_d / 2.0 + 4.0) for v in pcb.vias]
-    cutout_boxes = list(pcb.cutouts)
-    placed_silk: list[tuple[float, float, float, float, int]] = []
+    cutout_boxes = list(pcb.cutouts) + list(pcb.footprint_holes)
+    pad_grid = _RectSpatialGrid(cell_size=140.0)
+    for px1, py1, px2, py2, plid in pad_boxes:
+        pad_grid.add(px1, py1, px2, py2, plid)
+    via_grid_s = _RectSpatialGrid(cell_size=140.0)
+    for vx, vy, vr in via_pts:
+        via_grid_s.add(vx - vr, vy - vr, vx + vr, vy + vr, 0)
+    silk_grid = _RectSpatialGrid(cell_size=140.0)
+    comp_grid = _SpatialGrid(cell_size=180.0)
+    for c_ref_g, (ocx1, ocy1, ocx2, ocy2, _olid) in comp_boxes.items():
+        comp_grid.insert(c_ref_g, (ocx1, ocy1, ocx2, ocy2))
     result: dict[str, dict[str, Any]] = {}
     row_side_memory: dict[tuple[int, int, int], str] = {}
 
@@ -590,15 +1092,16 @@ def solve_pcb_silkscreen_detailed(
         for ct in cutout_boxes:
             if _boxes_overlap_area(tb, ct, margin=8.0) > 0:
                 return True
-        for px1, py1, px2, py2, plid in pad_boxes:
+        for px1, py1, px2, py2, plid in pad_grid.query_rects(tb, margin=pad_margin + 2.0):
             if plid in {lid, 12} and _boxes_overlap_area(tb, (px1, py1, px2, py2), margin=pad_margin) > 0:
                 return True
-        for vx, vy, vr in via_pts:
+        for vx1, vy1, vx2, vy2, _ in via_grid_s.query_rects(tb, margin=2.0):
+            vx, vy, vr = 0.5 * (vx1 + vx2), 0.5 * (vy1 + vy2), 0.5 * (vx2 - vx1)
             near_x = min(max(vx, tb[0]), tb[2])
             near_y = min(max(vy, tb[1]), tb[3])
             if math.hypot(vx - near_x, vy - near_y) < vr:
                 return True
-        for ox1, oy1, ox2, oy2, olid in placed_silk:
+        for ox1, oy1, ox2, oy2, olid in silk_grid.query_rects(tb, margin=silk_margin + 2.0):
             if olid == lid and _boxes_overlap_area(tb, (ox1, oy1, ox2, oy2), margin=silk_margin) > 0:
                 return True
         return False
@@ -722,7 +1225,8 @@ def solve_pcb_silkscreen_detailed(
                     in_own_span = (ccx1 - 4.0 <= sx <= ccx2 + 4.0) or (ccy1 - 4.0 <= sy <= ccy2 + 4.0)
                     if not in_own_span:
                         score += 320.0
-                    for odes, (ocx1, ocy1, ocx2, ocy2, olid) in comp_boxes.items():
+                    for odes in comp_grid.query(tb, margin=max(d_own_c + 20.0, 60.0)):
+                        ocx1, ocy1, ocx2, ocy2, olid = comp_boxes[odes]
                         if olid != lid:
                             continue
                         if odes != des:
@@ -773,10 +1277,10 @@ def solve_pcb_silkscreen_detailed(
                     pen = abs(dx_off) * 0.3
                     if tb[0] < bx1 + board_margin or tb[2] > bx2 - board_margin or tb[1] < by1 + board_margin or tb[3] > by2 - board_margin:
                         pen += 5000.0
-                    for px1, py1, px2, py2, plid in pad_boxes:
+                    for px1, py1, px2, py2, plid in pad_grid.query_rects(tb, margin=5.0):
                         if plid in {lid, 12} and _boxes_overlap_area(tb, (px1, py1, px2, py2), margin=3.0) > 0:
                             pen += 2000.0
-                    for ox1, oy1, ox2, oy2, olid in placed_silk:
+                    for ox1, oy1, ox2, oy2, olid in silk_grid.query_rects(tb, margin=4.0):
                         if olid == lid and _boxes_overlap_area(tb, (ox1, oy1, ox2, oy2), margin=2.0) > 0:
                             pen += 1200.0
                     if pen < best_pen:
@@ -786,7 +1290,7 @@ def solve_pcb_silkscreen_detailed(
 
         sx_f, sy_f, sang_f = chosen_pose
         ehw_f, ehh_f = (half_th, half_tw) if sang_f == 90.0 else (half_tw, half_th)
-        placed_silk.append((sx_f - ehw_f, sy_f - ehh_f, sx_f + ehw_f, sy_f + ehh_f, lid))
+        silk_grid.add(sx_f - ehw_f, sy_f - ehh_f, sx_f + ehw_f, sy_f + ehh_f, lid)
         result[des] = {
             "x": sx_f,
             "y": sy_f,
@@ -865,7 +1369,7 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
                 continue
             if GND_RAIL_RE.match(p.net):
                 continue
-            if POWER_RAIL_RE.match(p.net):
+            if POWER_RAIL_RE.match(p.net) or _OSC_PWR_RE.match(p.net):
                 if p.net not in vdd_nets:
                     vdd_nets.append(p.net)
             elif p.net not in sig_nets:
@@ -981,17 +1485,107 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
     return clusters
 
 
+def _segments_properly_cross_2d(
+    a: tuple[float, float], b: tuple[float, float], c: tuple[float, float], d: tuple[float, float]
+) -> bool:
+    """Return True iff open 2D segments `a-b` and `c-d` cross each other (or overlap collinearly)."""
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    return (o1 * o2 < -1e-3) and (o3 * o4 < -1e-3)
+
+
+def detect_crystal_sector_crossings(
+    pcb: ParsedPcb,
+    clusters: list[dict[str, Any]],
+    pos_map: dict[str, tuple[float, float, float, int]],
+) -> list[dict[str, Any]]:
+    """Detect `L1` topological crossings between `>= 2` passive crystal clusters sharing a parent IC.
+
+    Flags a crossing when two crystals' `IC-pin centroid -> crystal center` corridors intersect on the same
+    layer or when their placed sectors swap angular order around the parent IC relative to their pin order.
+    """
+    by_parent: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for cl in clusters:
+        if cl.get("kind") != "passive_pi_sandwich":
+            continue
+        pic = cl.get("parent_ic")
+        xdes = cl.get("xtal")
+        if not pic or not xdes or pic not in pos_map or xdes not in pos_map or pic not in pcb.components:
+            continue
+        by_parent.setdefault((pic, pos_map[xdes][3]), []).append(cl)
+
+    crossings: list[dict[str, Any]] = []
+    for (pic, lid), grp in sorted(by_parent.items()):
+        if len(grp) < 2:
+            continue
+        ic_comp = pcb.components[pic]
+        ic_x, ic_y, ic_ang, ic_lid = pos_map[pic]
+        entries: list[tuple[str, tuple[float, float], tuple[float, float], float, float]] = []
+        for cl in grp:
+            xdes = cl["xtal"]
+            xx, xy, _xa, _xl = pos_map[xdes]
+            sig_nets = {
+                str(cl.get(k))
+                for k in ("ic_net_a", "ic_net_b", "net_a", "net_b")
+                if cl.get(k)
+            }
+            pin_pts = [
+                _transform_comp_pt(ic_comp, p.x, p.y, ic_x, ic_y, ic_ang, ic_lid)
+                for p in ic_comp.pads
+                if p.net in sig_nets
+            ]
+            if not pin_pts:
+                continue
+            px = sum(pt[0] for pt in pin_pts) / len(pin_pts)
+            py = sum(pt[1] for pt in pin_pts) / len(pin_pts)
+            th_pin = math.atan2(py - ic_y, px - ic_x)
+            th_xtal = math.atan2(xy - ic_y, xx - ic_x)
+            entries.append((xdes, (px, py), (xx, xy), th_pin, th_xtal))
+
+        for i in range(len(entries)):
+            xa, pa_c, xa_c, th_pa, th_xa = entries[i]
+            for j in range(i + 1, len(entries)):
+                xb, pb_c, xb_c, th_pb, th_xb = entries[j]
+                seg_cross = _segments_properly_cross_2d(pa_c, xa_c, pb_c, xb_c)
+                # Also detect angular inversion inside the same hemisphere (e.g. X1 pins West / X2 pins North, placed swapped)
+                d_pin = math.atan2(math.sin(th_pb - th_pa), math.cos(th_pb - th_pa))
+                d_xtal = math.atan2(math.sin(th_xb - th_xa), math.cos(th_xb - th_xa))
+                ang_swap = (abs(d_pin) >= 0.08 and abs(d_xtal) >= 0.15 and abs(d_pin) < 2.2 and (d_pin * d_xtal) < 0.0)
+                if seg_cross or ang_swap:
+                    crossings.append(
+                        {
+                            "parent_ic": pic,
+                            "layer_id": lid,
+                            "xtal_a": xa,
+                            "xtal_b": xb,
+                            "reason": "corridor_intersection" if seg_cross else "angular_sector_inversion",
+                        }
+                    )
+    return crossings
+
+
 def solve_an2867_crystal_sandwich(
     pcb: ParsedPcb,
     cluster: dict[str, Any],
     ic_placement: tuple[float, float, float, int],
     board_inner_bbox: tuple[float, float, float, float] | None = None,
+    *,
+    hint_xy: tuple[float, float] | None = None,
+    obstacle_bboxes: list[tuple[float, float, float, float]] | None = None,
+    lat_bias: float = 0.0,
+    d_cap_extra: float = 0.0,
 ) -> dict[str, tuple[float, float, float, int]]:
     """Deterministically place `{C_L1, C_L2, X}` in the ST `AN2867` Inline Back-to-Back Pi-Sandwich geometry:
 
-      - Order along IC exit normal `n`: `IC (OSC_IN/OUT)` -> `+145 mil` **`C_L1 / C_L2` FIRST** (`±67.5 mil` split) -> `+115 mil` **`Crystal X` SECOND** (`0.0 mil` stub!).
+      - Order along IC exit normal `n`: `IC (OSC_IN/OUT)` -> `+135 mil` **`C_L1 / C_L2` FIRST** (`±67.5 mil` split) -> `+115 mil` **`Crystal X` SECOND** (`0.0 mil` stub!).
       - Load-capacitor polarity: `C_L1` & `C_L2` rotated back-to-back so **both signal pads point INWARD** toward the centerline and **both `GND` pads point OUTWARD** toward the perimeter Faraday guard ring.
-      - Crystal `X` rotation: discrete `0/90/180/270°` angle minimizing lateral offset & eliminating net crossing between `(C_L1.sig -> X.OSC_A)` and `(C_L2.sig -> X.OSC_B)`.
+      - Crystal `X` rotation: discrete `0/90/180/270°` angle minimizing total non-crossing `XI/XO` Manhattan length between `(C_L1.sig -> X.OSC_A)` and `(C_L2.sig -> X.OSC_B)`.
+      - Twin-crystal stagger (`lat_bias`, `d_cap_extra`) & expanded obstacle search prevent sibling HSE/LSE collisions on the same MCU edge.
     """
     parent_ic = cluster.get("parent_ic")
     xtal_des = cluster["xtal"]
@@ -1009,11 +1603,8 @@ def solve_an2867_crystal_sandwich(
         return {}
 
     mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
-    # Determine cardinal exit normal `n` from pin-pair orientation (immune to corner pins on QFP/QFN!)
-    if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
-        nx, ny = (1.0 if mx >= ux else -1.0), 0.0
-    else:
-        nx, ny = 0.0, (1.0 if my >= uy else -1.0)
+    # Determine cardinal exit normal `n` from normalized centroid quadrant of connected IC pins
+    nx, ny = _crystal_exit_normal_from_pin_centroid(pa, pb, ic_pads, ux, uy)
     tx, ty = -ny, nx
 
     # Order `neg` (-t) vs `pos` (+t) arms so IC -> Cap tracks never cross!
@@ -1022,27 +1613,128 @@ def solve_an2867_crystal_sandwich(
     if proj_a <= proj_b:
         net_neg, cap_neg = net_a, cluster.get("cap_a")
         net_pos, cap_pos = net_b, cluster.get("cap_b")
+        ic_pt_neg, ic_pt_pos = pa, pb
     else:
         net_neg, cap_neg = net_b, cluster.get("cap_b")
         net_pos, cap_pos = net_a, cluster.get("cap_a")
+        ic_pt_neg, ic_pt_pos = pb, pa
 
     series_parts = [s for s in (cluster.get("series_parts") or []) if s in pcb.components]
-    d_cap = 155.0 if series_parts else 135.0
+    d_cap = (185.0 if series_parts else 135.0) + max(0.0, float(d_cap_extra))
     lat_half = 67.5
     d_xtal = d_cap + 115.0
 
-    # Optional inward clamping if parent IC sits near board edge
+    # If a `board-plan.json` anchor gave an approximate crystal quadrant/position along the exit normal,
+    # honor its stand-off distance within safe ST AN2867 limits while locking `IC -> C_L1/C_L2 -> X`!
+    if hint_xy is not None and not series_parts and abs(d_cap_extra) < 1e-3:
+        h_proj = (hint_xy[0] - mx) * nx + (hint_xy[1] - my) * ny
+        if 175.0 <= h_proj <= 360.0:
+            d_xtal = max(195.0, min(310.0, h_proj))
+            d_cap = max(90.0, d_xtal - 105.0)
+
+    # Collision-aware compaction & twin-crystal stagger against anchored/sibling same-layer neighbors
+    lat_shift = round(float(lat_bias), 2)
+    if obstacle_bboxes and not series_parts:
+        ic_b_n = _exact_comp_bbox(ic_comp, ux, uy, uang, ulid)
+        ic_edge_reach = (
+            (ic_b_n[2] - mx) if nx > 0.5 else ((mx - ic_b_n[0]) if nx < -0.5 else ((ic_b_n[3] - my) if ny > 0.5 else (my - ic_b_n[1])))
+        )
+        cap_list_o = [c for c in (cap_neg, cap_pos) if c and c in pcb.components]
+        cap_n_half = (max(min(_comp_size(pcb.components[c])) for c in cap_list_o) * 0.5) if cap_list_o else 20.0
+        xw_o, xh_o = _comp_size(pcb.components[xtal_des])
+        xtal_n_half = (xw_o if abs(nx) > 0.5 else xh_o) * 0.5
+        xtal_t_half = (xh_o if abs(nx) > 0.5 else xw_o) * 0.5
+        min_d_cap = max(80.0, ic_edge_reach + cap_n_half + 18.0)
+        min_cap_to_x = cap_n_half + xtal_n_half + 18.0
+
+        def _sandwich_clear(dc_t: float, dx_t: float, ls_t: float) -> bool:
+            cx_x = _snap5(mx + dx_t * nx + ls_t * tx)
+            cy_x = _snap5(my + dx_t * ny + ls_t * ty)
+            xb = (cx_x - (xtal_n_half if abs(nx) > 0.5 else xtal_t_half) - 10.0,
+                  cy_x - (xtal_t_half if abs(nx) > 0.5 else xtal_n_half) - 10.0,
+                  cx_x + (xtal_n_half if abs(nx) > 0.5 else xtal_t_half) + 10.0,
+                  cy_x + (xtal_t_half if abs(nx) > 0.5 else xtal_n_half) + 10.0)
+            test_boxes = [xb]
+            for sgn_c in (-1.0, 1.0):
+                ccx = _snap5(mx + dc_t * nx + (ls_t + sgn_c * lat_half) * tx)
+                ccy = _snap5(my + dc_t * ny + (ls_t + sgn_c * lat_half) * ty)
+                test_boxes.append((ccx - 38.0, ccy - 38.0, ccx + 38.0, ccy + 38.0))
+            for tb in test_boxes:
+                if board_inner_bbox is not None:
+                    ix1, iy1, ix2, iy2 = board_inner_bbox
+                    if tb[0] < ix1 or tb[1] < iy1 or tb[2] > ix2 or tb[3] > iy2:
+                        return False
+                for ob in obstacle_bboxes:
+                    if not (tb[2] <= ob[0] or ob[2] <= tb[0] or tb[3] <= ob[1] or ob[3] <= tb[1]):
+                        return False
+            return True
+
+        if not _sandwich_clear(d_cap, d_xtal, lat_shift):
+            found_clear = False
+            ls_deltas = (
+                0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0,
+                -65.0, 65.0, -90.0, 90.0, -120.0, 120.0, -155.0, 155.0, -190.0, 190.0,
+            )
+            dc_cands = (d_cap, d_cap - 15.0, d_cap - 30.0, d_cap - 45.0, min_d_cap, d_cap + 35.0, d_cap + 70.0)
+            for ls_d in ls_deltas:
+                ls_cand = lat_shift + ls_d
+                for dc_cand in dc_cands:
+                    if dc_cand < min_d_cap - 0.5:
+                        continue
+                    for gap_cand in (115.0, 105.0, max(min_cap_to_x, 95.0), min_cap_to_x):
+                        dx_cand = dc_cand + gap_cand
+                        if _sandwich_clear(dc_cand, dx_cand, ls_cand):
+                            d_cap, d_xtal, lat_shift = dc_cand, dx_cand, ls_cand
+                            found_clear = True
+                            break
+                    if found_clear:
+                        break
+                if found_clear:
+                    break
+
+    # Ensure inline series parts (e.g. 0603/0805 damping R) and back-to-back load caps never collide along exit normal `n`.
+    d_ser_eff = max(65.0, d_cap - 70.0)
+    if series_parts:
+        max_ser_half = max(max(_comp_size(pcb.components[s])) for s in series_parts) * 0.5
+        cap_list = [c for c in (cap_neg, cap_pos) if c and c in pcb.components]
+        max_cap_half = (max(min(_comp_size(pcb.components[c])) for c in cap_list) * 0.5) if cap_list else 28.0
+        d_ser_eff = max(65.0, max_ser_half + 26.0)
+        d_cap = max(d_cap, d_ser_eff + max_ser_half + max_cap_half + 22.0)
+        d_xtal = max(d_xtal, d_cap + 115.0)
+
+    # Optional inward clamping if parent IC sits near board edge (NEVER allow crystal to hang off-board!)
     if board_inner_bbox is not None:
         ix1, iy1, ix2, iy2 = board_inner_bbox
         xw0, xh0 = _comp_size(pcb.components[xtal_des])
-        max_reach = d_xtal + max(xw0, xh0) / 2.0 + 15.0
+        x_half_n = (xw0 if abs(nx) > 0.5 else xh0) / 2.0
+        max_reach = d_xtal + x_half_n + 15.0
         avail = (
             (ix2 - mx) if nx > 0.5 else ((mx - ix1) if nx < -0.5 else ((iy2 - my) if ny > 0.5 else (my - iy1)))
         )
-        if avail < max_reach and avail >= 195.0:
-            scale = max(0.75, (avail - max(xw0, xh0) / 2.0 - 15.0) / d_xtal)
+        if avail < max_reach and d_xtal > 1.0:
+            max_d_xtal = max(60.0, avail - x_half_n - 10.0)
+            scale = max(0.35, min(1.0, max_d_xtal / d_xtal))
             d_cap *= scale
-            d_xtal *= scale
+            d_xtal = min(d_xtal * scale, max_d_xtal)
+        # Also clamp lateral stagger so crystal + load caps stay strictly inside tangent board edges
+        x_half_t = (xh0 if abs(nx) > 0.5 else xw0) / 2.0
+        t_margin = max(x_half_t, lat_half + 32.0) + 12.0
+        if abs(tx) > 0.5:
+            min_t = (ix1 + t_margin) if tx > 0 else -(ix2 - t_margin)
+            max_t = (ix2 - t_margin) if tx > 0 else -(ix1 + t_margin)
+            cur_t = mx * tx + lat_shift
+            if cur_t < min_t:
+                lat_shift += min_t - cur_t
+            elif cur_t > max_t:
+                lat_shift -= cur_t - max_t
+        else:
+            min_t = (iy1 + t_margin) if ty > 0 else -(iy2 - t_margin)
+            max_t = (iy2 - t_margin) if ty > 0 else -(iy1 + t_margin)
+            cur_t = my * ty + lat_shift
+            if cur_t < min_t:
+                lat_shift += min_t - cur_t
+            elif cur_t > max_t:
+                lat_shift -= cur_t - max_t
 
     out: dict[str, tuple[float, float, float, int]] = {}
 
@@ -1065,30 +1757,34 @@ def solve_an2867_crystal_sandwich(
 
     cap_neg_sig_xy: tuple[float, float] | None = None
     cap_pos_sig_xy: tuple[float, float] | None = None
+    cap_boxes_check: list[tuple[float, float, float, float]] = []
 
     if cap_neg and cap_neg in pcb.components:
-        cnx = _snap5(mx + d_cap * nx - lat_half * tx)
-        cny = _snap5(my + d_cap * ny - lat_half * ty)
+        cnx = _snap5(mx + d_cap * nx + (lat_shift - lat_half) * tx)
+        cny = _snap5(my + d_cap * ny + (lat_shift - lat_half) * ty)
         cn_ang = _orient_cap(cap_neg, net_neg, cnx, cny, inward_sign=+1.0)
         out[cap_neg] = (cnx, cny, cn_ang, ulid)
+        cap_boxes_check.append(_exact_comp_bbox(pcb.components[cap_neg], cnx, cny, cn_ang, ulid))
         wp_n = _world_pads_for_comp(pcb.components[cap_neg], out[cap_neg])
         cap_neg_sig_xy = next(((x, y) for x, y, _, _, pn, _ in wp_n if pn == net_neg), (cnx, cny))
 
     if cap_pos and cap_pos in pcb.components:
-        cpx = _snap5(mx + d_cap * nx + lat_half * tx)
-        cpy = _snap5(my + d_cap * ny + lat_half * ty)
+        cpx = _snap5(mx + d_cap * nx + (lat_shift + lat_half) * tx)
+        cpy = _snap5(my + d_cap * ny + (lat_shift + lat_half) * ty)
         cp_ang = _orient_cap(cap_pos, net_pos, cpx, cpy, inward_sign=-1.0)
         out[cap_pos] = (cpx, cpy, cp_ang, ulid)
+        cap_boxes_check.append(_exact_comp_bbox(pcb.components[cap_pos], cpx, cpy, cp_ang, ulid))
         wp_p = _world_pads_for_comp(pcb.components[cap_pos], out[cap_pos])
         cap_pos_sig_xy = next(((x, y) for x, y, _, _, pn, _ in wp_p if pn == net_pos), (cpx, cpy))
 
-    xx = _snap5(mx + d_xtal * nx)
-    xy = _snap5(my + d_xtal * ny)
+    xx = _snap5(mx + d_xtal * nx + lat_shift * tx)
+    xy = _snap5(my + d_xtal * ny + lat_shift * ty)
     x_comp = pcb.components[xtal_des]
     best_x_ang = x_comp.angle
     best_x_cost = float("inf")
     ref_neg = cap_neg_sig_xy or (mx - 35.0 * tx, my - 35.0 * ty)
     ref_pos = cap_pos_sig_xy or (mx + 35.0 * tx, my + 35.0 * ty)
+    # Evaluate all 4 cardinal angles (0/90/180/270 deg) minimizing total non-crossing XI/XO Manhattan wirelength!
     for cand_ang in (0.0, 90.0, 180.0, 270.0):
         wpx = _world_pads_for_comp(x_comp, (xx, xy, cand_ang, ulid))
         x_neg = next(((x, y) for x, y, _, _, pn, _ in wpx if pn == net_neg), None)
@@ -1097,14 +1793,24 @@ def solve_an2867_crystal_sandwich(
             continue
         t_neg = (x_neg[0] - xx) * tx + (x_neg[1] - xy) * ty
         t_pos = (x_pos[0] - xx) * tx + (x_pos[1] - xy) * ty
-        cross_pen = 5000.0 if t_neg > t_pos + 1.0 else 0.0
-        lat_err = abs((x_neg[0] - ref_neg[0]) * tx + (x_neg[1] - ref_neg[1]) * ty) + abs(
-            (x_pos[0] - ref_pos[0]) * tx + (x_pos[1] - ref_pos[1]) * ty
+        seg_cross = _segments_properly_cross_2d(ref_neg, x_neg, ref_pos, x_pos)
+        cross_pen = 5000.0 if (t_neg > t_pos + 1.0 or seg_cross) else 0.0
+        # Exact non-crossing Manhattan length from load-cap signal pads to crystal XI/XO pads
+        manh_cap = (
+            abs(x_neg[0] - ref_neg[0]) + abs(x_neg[1] - ref_neg[1])
+            + abs(x_pos[0] - ref_pos[0]) + abs(x_pos[1] - ref_pos[1])
         )
-        norm_dist = ((x_neg[0] - ref_neg[0]) * nx + (x_neg[1] - ref_neg[1]) * ny) + (
-            (x_pos[0] - ref_pos[0]) * nx + (x_pos[1] - ref_pos[1]) * ny
+        # Tie-breaker: total IC-pin-to-crystal-pad Manhattan length & zero cap collision
+        manh_ic = (
+            abs(x_neg[0] - ic_pt_neg[0]) + abs(x_neg[1] - ic_pt_neg[1])
+            + abs(x_pos[0] - ic_pt_pos[0]) + abs(x_pos[1] - ic_pt_pos[1])
         )
-        cost = cross_pen + lat_err + 0.25 * max(0.0, norm_dist)
+        xb_c = _exact_comp_bbox(x_comp, xx, xy, cand_ang, ulid)
+        cap_hit_pen = 0.0
+        for cb_chk in cap_boxes_check:
+            if min(xb_c[2] + 8.0, cb_chk[2]) > max(xb_c[0] - 8.0, cb_chk[0]) and min(xb_c[3] + 8.0, cb_chk[3]) > max(xb_c[1] - 8.0, cb_chk[1]):
+                cap_hit_pen += 800.0
+        cost = cross_pen + cap_hit_pen + manh_cap + 0.05 * manh_ic
         if cost < best_x_cost:
             best_x_cost = cost
             best_x_ang = cand_ang
@@ -1114,7 +1820,7 @@ def solve_an2867_crystal_sandwich(
     # Inline series components (e.g. ESP32-C6 XTAL_P 24 nH / 0Ω series damping) placed directly
     # between IC XTAL pad and its matching load-cap/crystal arm, oriented along the exit normal `n`.
     if series_parts:
-        d_ser = max(65.0, d_cap - 70.0)
+        d_ser = d_ser_eff
         for s_idx, s_des in enumerate(series_parts):
             s_comp = pcb.components[s_des]
             s_nets = {pp.net for pp in s_comp.pads if pp.net}
@@ -1144,6 +1850,100 @@ def solve_an2867_crystal_sandwich(
             out[s_des] = (sx, sy, best_s_ang, ulid)
 
     return out
+
+
+def _solve_passive_crystal_clusters_for_pos(
+    pcb: ParsedPcb,
+    clusters: list[dict[str, Any]],
+    pmap: dict[str, tuple[float, float, float, int]],
+    inner_bbox: tuple[float, float, float, float] | None,
+    anchored_effective: dict[str, tuple[float, float, float, int]],
+    xtal_hint_xy: dict[str, tuple[float, float]],
+    *,
+    ignore_hints: bool = False,
+) -> None:
+    """Place all passive crystal clusters with automatic twin-crystal lateral/standoff stagger on shared IC edges."""
+    comps = pcb.components
+    # Group by (parent_ic, exit_normal) to detect closely spaced sibling crystals (e.g. STM32H7 HSE + LSE 79 mil apart!)
+    edge_groups: dict[tuple[str, float, float], list[tuple[float, dict[str, Any]]]] = {}
+    for cl in clusters:
+        pic = cl.get("parent_ic")
+        if not pic or pic not in pmap or pic not in comps:
+            continue
+        ic_pos = pmap[pic]
+        ic_pads = _world_pads_for_comp(comps[pic], ic_pos)
+        ic_na = cl.get("ic_net_a") or cl["net_a"]
+        ic_nb = cl.get("ic_net_b") or cl["net_b"]
+        pa = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == ic_na), None)
+        pb = next(((px, py) for px, py, _, _, pn, _ in ic_pads if pn == ic_nb), None)
+        if pa is None or pb is None:
+            continue
+        nx, ny = _crystal_exit_normal_from_pin_centroid(pa, pb, ic_pads, ic_pos[0], ic_pos[1])
+        tx, ty = -ny, nx
+        mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
+        t_mid = mx * tx + my * ty
+        edge_groups.setdefault((pic, nx, ny), []).append((t_mid, cl))
+
+    stagger_plan: dict[str, tuple[float, float]] = {}  # xtal_des -> (lat_bias, d_cap_extra)
+    for (_pic, _nx, _ny), grp in edge_groups.items():
+        if len(grp) < 2:
+            continue
+        grp.sort(key=lambda kv: (kv[0], kv[1]["xtal"]))
+        # Compute required lateral center-to-center spacing for each sibling crystal sandwich (~215 mil)
+        half_spans: list[float] = []
+        for _tm, cl in grp:
+            xw, xh = _comp_size(comps[cl["xtal"]]) if cl["xtal"] in comps else (130.0, 100.0)
+            half_spans.append(max(95.0, 67.5 + 32.0, 0.5 * max(xw, xh) + 25.0))
+        desired_ts = [kv[0] for kv in grp]
+        # Iterative symmetric spread along tangent axis preserving exact pin ordering (0 crossings!)
+        for _it in range(6):
+            changed = False
+            for idx_g in range(len(grp) - 1):
+                req_sep = half_spans[idx_g] + half_spans[idx_g + 1] + 22.0
+                gap_t = desired_ts[idx_g + 1] - desired_ts[idx_g]
+                if gap_t < req_sep:
+                    push = 0.5 * (req_sep - gap_t)
+                    desired_ts[idx_g] -= push
+                    desired_ts[idx_g + 1] += push
+                    changed = True
+            if not changed:
+                break
+        for idx_g, (orig_t, cl) in enumerate(grp):
+            lat_b = desired_ts[idx_g] - orig_t
+            # Mild alternating standoff stagger when pins are ultra-close (< 120 mil) for extra cap-routing room
+            is_tight_twin = any(
+                abs(grp[k][0] - orig_t) < 130.0 for k in range(len(grp)) if k != idx_g
+            )
+            d_ext = (35.0 * (idx_g % 2)) if is_tight_twin else 0.0
+            stagger_plan[cl["xtal"]] = (round(lat_b, 2), d_ext)
+
+    placed_xtal_obs: dict[int, list[tuple[float, float, float, float]]] = {}
+    for cl in clusters:
+        pic = cl.get("parent_ic")
+        if not pic or pic not in pmap:
+            continue
+        pic_lid = pmap[pic][3]
+        cl_excl = {pic, *cl["members"]}
+        anc_obs = [
+            _exact_comp_bbox(comps[ar], ax, ay, aang, alid)
+            for ar, (ax, ay, aang, alid) in anchored_effective.items()
+            if ar in comps and ar not in cl_excl and alid == pic_lid
+        ] + list(placed_xtal_obs.get(pic_lid, ()))
+        lat_b, d_ext = stagger_plan.get(cl["xtal"], (0.0, 0.0))
+        macro_pos = solve_an2867_crystal_sandwich(
+            pcb,
+            cl,
+            pmap[pic],
+            inner_bbox,
+            hint_xy=(None if ignore_hints else xtal_hint_xy.get(cl["xtal"])),
+            obstacle_bboxes=anc_obs,
+            lat_bias=lat_b,
+            d_cap_extra=d_ext,
+        )
+        for m_des, m_val in macro_pos.items():
+            pmap[m_des] = m_val
+            if m_des in comps:
+                placed_xtal_obs.setdefault(m_val[3], []).append(_exact_comp_bbox(comps[m_des], *m_val))
 
 
 def solve_active_xo_cluster(
@@ -1437,21 +2237,32 @@ def synthesize_an2867_crystal_tracks(
         if pa is None or pb is None:
             continue
 
-        # Pitch-adaptive crystal trace width (Astra §10.5): prevent 10 mil traces from violating clearance on 0.35 mm QFNs
+        # Pitch-adaptive 45-deg crystal trace width: on parallel 45-deg launches, perpendicular pitch shrinks by
+        # `1 / sqrt(2)`, so enforce `w_xtal = min(width_mil, pitch / sqrt(2) - max(clearance_mil, 4.5))`
+        # (clamped `>= min(width_mil, 6.0)`) — e.g. 0.50 mm LQFP uses ~7.92 mil instead of 10.0 mil!
         pin_pitch = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+        eff_pitch = pin_pitch
         min_peer_edge = 999.0
         for p_pt, p_net in ((pa, ic_net_a), (pb, ic_net_b)):
             for ox, oy, ow, oh, onet, _onum in ic_pads:
                 if onet == p_net:
                     continue
+                d_c = math.hypot(p_pt[0] - ox, p_pt[1] - oy)
+                if 1.0 < d_c < eff_pitch:
+                    eff_pitch = d_c
                 dx_e = max(0.0, abs(p_pt[0] - ox) - ow / 2.0)
                 dy_e = max(0.0, abs(p_pt[1] - oy) - oh / 2.0)
                 d_e = math.hypot(dx_e, dy_e)
                 if d_e > 0.5 and d_e < min_peer_edge:
                     min_peer_edge = d_e
-        max_w_pitch = (pin_pitch - min_clearance_mil - 1.5) if pin_pitch > 1.0 else width_mil
-        max_w_pad = (2.0 * (min_peer_edge - min_clearance_mil - 0.75)) if min_peer_edge < 900.0 else width_mil
-        cluster_w = round(max(4.5, min(width_mil, max_w_pitch, max_w_pad)) * 2.0) / 2.0
+        eff_clr = max(float(min_clearance_mil), 4.5)
+        min_w_floor = min(float(width_mil), 6.0)
+        if eff_pitch > 1.0:
+            w_xtal = max(min_w_floor, min(float(width_mil), eff_pitch / math.sqrt(2.0) - eff_clr))
+        else:
+            w_xtal = float(width_mil)
+        max_w_pad = (2.0 * (min_peer_edge - eff_clr - 0.75)) if min_peer_edge < 900.0 else float(width_mil)
+        cluster_w = round(max(min_w_floor, min(w_xtal, max_w_pad)), 2)
 
         mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
         if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
@@ -1517,15 +2328,38 @@ def synthesize_an2867_crystal_tracks(
                 vm = vb if abs(dv_o) <= abs(du_o) else va + math.copysign(diag_o, dv_o)
                 _emit_poly(net_o, [(ua, va), (um, vm), (ub, vb)])
 
-        def _emit_forward_leg(net_l: str, u0: float, v0: float, u1: float, v1: float) -> None:
+        # Measure IC OSC pad half-extent along exit normal `n` so 45-deg knees NEVER turn inside the IC pad row!
+        ic_pad_half_u = 22.0
+        for _px_u, _py_u, pw_u, ph_u, pn_u, _pnum_u in ic_pads:
+            if pn_u in {ic_net_a, ic_net_b}:
+                ic_pad_half_u = max(ic_pad_half_u, (pw_u if abs(nx) > 0.5 else ph_u) * 0.5)
+        exit_clear_u = max(22.0, ic_pad_half_u + max(8.0, cluster_w * 0.75 + 4.0))
+
+        def _emit_forward_leg(
+            net_l: str,
+            u0: float,
+            v0: float,
+            u1: float,
+            v1: float,
+            *,
+            from_ic: bool = False,
+            _ec_u: float = exit_clear_u,
+        ) -> None:
             du_l = u1 - u0
             dv_l = v1 - v0
-            if du_l >= abs(dv_l) + 8.0:
-                u_knee = min(u0 + 22.0, u1 - abs(dv_l))
+            min_stem = _ec_u if from_ic else 22.0
+            if du_l >= abs(dv_l) + 4.0:
+                u_knee = max(u0 + 4.0, min(u0 + min_stem, u1 - abs(dv_l)))
                 _emit_poly(net_l, [(u0, v0), (u_knee, v0), (u_knee + abs(dv_l), v1), (u1, v1)])
             elif du_l > 0.0:
+                # If lateral span exceeds forward gap, still exit straight past IC pad tips first before turning 45-deg!
+                u_tip = min(u1, u0 + min_stem) if from_ic else u0
+                rem_u = u1 - u_tip
                 sgn_l = 1.0 if dv_l >= 0 else -1.0
-                _emit_poly(net_l, [(u0, v0), (u1, v0 + sgn_l * du_l), (u1, v1)])
+                if rem_u > 0.5:
+                    _emit_poly(net_l, [(u0, v0), (u_tip, v0), (u1, v0 + sgn_l * rem_u), (u1, v1)])
+                else:
+                    _emit_poly(net_l, [(u0, v0), (u1, v0 + sgn_l * du_l), (u1, v1)])
             else:
                 _emit_uv_octi(net_l, u0, v0, u1, v1)
 
@@ -1540,6 +2374,7 @@ def synthesize_an2867_crystal_tracks(
             u_xt, v_xt = _uv(x_pt)
 
             # Series component bridge (e.g., ESP32-C6 XTAL_P -> L3 24nH -> C_L -> X2)
+            leg_from_ic = True
             if ic_net != osc_net:
                 sp_ic_pt: tuple[float, float] | None = None
                 sp_osc_pt: tuple[float, float] | None = None
@@ -1553,8 +2388,9 @@ def synthesize_an2867_crystal_tracks(
                 if sp_ic_pt is None or sp_osc_pt is None:
                     continue
                 u_sp1, v_sp1 = _uv(sp_ic_pt)
-                _emit_forward_leg(ic_net, u_src, v_src, u_sp1, v_sp1)
+                _emit_forward_leg(ic_net, u_src, v_src, u_sp1, v_sp1, from_ic=True)
                 u_src, v_src = _uv(sp_osc_pt)
+                leg_from_ic = False
 
             if cap_des and cap_des in pcb.components:
                 cap_pads = _world_pads_for_comp(pcb.components[cap_des], _get_placement(cap_des))
@@ -1564,7 +2400,7 @@ def synthesize_an2867_crystal_tracks(
 
             if c_pt is not None:
                 u_cp, v_cp = _uv(c_pt)
-                _emit_forward_leg(osc_net, u_src, v_src, u_cp, v_cp)
+                _emit_forward_leg(osc_net, u_src, v_src, u_cp, v_cp, from_ic=leg_from_ic)
 
                 # Leg 2: Cap.sig -> X.OSC (direct near-pad or 45-deg central channel glide to far diagonal pad!)
                 du2 = u_xt - u_cp
@@ -1703,8 +2539,10 @@ def synthesize_emc_keepouts_and_slots(
 
         u_des = des.upper()
 
-        # (1) ST AN2867 §7.2 Full-Cluster `{X + C_L1 + C_L2}` Crystal / Oscillator Stack (layer-aware for dual-side & 6L!)
-        if u_des.startswith(("X", "Y")) and des in xtal_clusters:
+        # (1) ST AN2867 §7.2 Full-Cluster `{X + C_L1 + C_L2}` Passive Crystal Stack (layer-aware for dual-side & 6L!)
+        #     Exclude 4-pin active CMOS oscillators (`VDD`/`VCC` + `EN`/`OE`/`STBY` + `OUT`/`CLK`) from passive XTAL keepouts!
+        is_active_xo = u_des.startswith(("X", "Y")) and _is_active_cmos_oscillator(des, comp, xtal_clusters.get(des))
+        if u_des.startswith(("X", "Y")) and des in xtal_clusters and not is_active_xo:
             cl_members = [
                 m
                 for m in xtal_clusters[des]["members"]
@@ -1720,10 +2558,35 @@ def synthesize_emc_keepouts_and_slots(
             kx1 = max(b[2] for b in m_boxes)
             ky1 = max(b[3] for b in m_boxes)
             halo1, halo34 = 14.0, 20.0
+            rx0, ry0, rx1, ry1 = kx0 - halo1, ky0 - halo1, kx1 + halo1, ky1 + halo1
+            # Clamp L1 XTAL keepout >= 15 mil away from neighboring connector GND pads (never starve connector ground pours)
+            cl_set_ko = set(cl_members)
+            for c_des_k, c_comp_k in pcb.components.items():
+                if c_des_k in cl_set_ko or not c_des_k.upper().startswith(("CN", "J", "USB", "RJ", "TB")):
+                    continue
+                if placements and c_des_k in placements:
+                    cpads_k = _world_pads_for_comp(c_comp_k, placements[c_des_k])
+                else:
+                    cpads_k = [(p.x, p.y, p.width, p.height, p.net, p.layer_id) for p in c_comp_k.pads]
+                for px_k, py_k, pw_k, ph_k, pn_k, pl_k in cpads_k:
+                    if pl_k not in {mount_lid, 12} or not GND_RAIL_RE.match(pn_k or ""):
+                        continue
+                    px0, py0, px1, py1 = px_k - pw_k / 2.0 - 15.0, py_k - ph_k / 2.0 - 15.0, px_k + pw_k / 2.0 + 15.0, py_k + ph_k / 2.0 + 15.0
+                    if rx1 <= px0 or rx0 >= px1 or ry1 <= py0 or ry0 >= py1:
+                        continue
+                    # Trim only the overlapping halo side while preserving full {X, C_L1, C_L2} coverage
+                    if py0 > ky1 and ry1 > py0:
+                        ry1 = max(ky1 + 2.0, py0)
+                    elif py1 < ky0 and ry0 < py1:
+                        ry0 = min(ky0 - 2.0, py1)
+                    elif px0 > kx1 and rx1 > px0:
+                        rx1 = max(kx1 + 2.0, px0)
+                    elif px1 < kx0 and rx0 < px1:
+                        rx0 = min(kx0 - 2.0, px1)
             regions.append(
                 RegionSpec(
                     layer_id=mount_lid,
-                    polygon=_rect_poly(kx0 - halo1, ky0 - halo1, kx1 + halo1, ky1 + halo1),
+                    polygon=_rect_poly(rx0, ry0, rx1, ry1),
                     prohibit_types=["COPPER", "PLANE"],
                     name=f"XTAL_AN2867_L1_{des}" if mount_lid == 1 else f"XTAL_AN2867_L{mount_lid}_{des}",
                 )
@@ -1748,7 +2611,7 @@ def synthesize_emc_keepouts_and_slots(
                         name=f"XTAL_AN2867_L4_{des}" if opp_lid == 2 else f"XTAL_AN2867_OPP_L{opp_lid}_{des}",
                     )
                 )
-        elif u_des.startswith("X"):
+        elif u_des.startswith("X") and not is_active_xo:
             halo1, halo34 = 16.0, 24.0
             regions.append(
                 RegionSpec(
@@ -1780,7 +2643,13 @@ def synthesize_emc_keepouts_and_slots(
                 )
 
         # (2) TI SLVA477 Buck Shielded Power Inductor (layer-aware for dual-side & 6L dual-GND isolation!)
-        elif u_des.startswith("L") and not u_des.startswith("LED") and max(w, h) >= 120.0:
+        #     Exclude 4-pin common-mode chokes (`ACT45B`, `CMC`, `DLW*`) from Buck power-inductor keepouts!
+        elif (
+            u_des.startswith("L")
+            and not u_des.startswith("LED")
+            and max(w, h) >= 120.0
+            and not _is_common_mode_choke(des, comp)
+        ):
             regions.append(
                 RegionSpec(
                     layer_id=mount_lid,
@@ -1863,19 +2732,50 @@ def synthesize_emc_keepouts_and_slots(
                 p_types = ["TRACK", "COPPER", "PLANE"] if 15 <= clid <= 46 else ["COPPER", "PLANE"]
                 regions.append(RegionSpec(layer_id=clid, polygon=poly_hv, prohibit_types=p_types, name=f"KEEP_HV_ALL_{des}_L{clid}"))
 
-        # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` / `M3*` / `HOLE*` zero-pad holes):
-        #     `r >= 145 mil` top/bottom screw-head/copper keepout + inner-layer `>= 115 mil` anti-burr pullback
-        mount_ref = re.fullmatch(r"(M3|MH|HOLE|MARK)\d*", u_des)
+        # (5) Surgical Mounting-Hole Keepouts (`M3*` / `MH*` / `HOLE*` / explicit mounting `TP1..TP4`):
+        #     Exclude optical fiducials (`MARK*`, `FID*`, `Mark-Point*`), SMD testpoints/logos, and non-mounting parts
+        #     so we NEVER emit bloated 290x290 mil keepout clutter on non-mounting components!
+        is_fiducial = _is_optical_fiducial(des, comp)
+        max_drill_mil = max((max(pad.hole_d, pad.hole_w, pad.hole_h) for pad in comp.pads), default=0.0)
+        mount_ref = re.fullmatch(r"(M[2345]|MH|HOLE)_?\d*", u_des)
+        meta_m = f"{comp.mpn} {comp.footprint_name} {comp.value}"
+        is_explicit_mount_meta = bool(re.search(r"(?:M[2345](?:_|\b)|MOUNT|HOLE|NPTH|STANDOFF|SCREW)", meta_m, re.IGNORECASE))
+        is_tp_mount = (
+            (not pads_world)
+            and (u_des in {"TP1", "TP2", "TP3", "TP4"})
+            and (is_explicit_mount_meta or max(w, h) >= 110.0)
+        )
         grounded_hole = bool(
-            mount_ref and comp.pads and any(pad.hole_d >= 95 for pad in comp.pads)
+            not is_fiducial
+            and mount_ref
+            and comp.pads
+            and max_drill_mil >= 70.0
+            and any(pad.hole_d >= 70.0 for pad in comp.pads)
             and all(not pad.net or pad.net.upper() in {"GND", "CHASSIS_GND", "PE"} for pad in comp.pads)
         )
-        if grounded_hole or not pads_world and (mount_ref or u_des in {"TP1", "TP2", "TP3", "TP4"}):
-            m3_outer_poly = _rect_poly(cx - 145.0, cy - 145.0, cx + 145.0, cy + 145.0)
+        if not is_fiducial and not (comp.pads and max_drill_mil < 70.0) and (
+            grounded_hole or (not pads_world and (mount_ref or is_tp_mount))
+        ):
+            # Scale keepout radius surgically to actual mounting hole size (M3 keeps exact 145/115 mil; M2/M2.5 uses smaller radius)
+            is_small_mount = (
+                (70.0 <= max_drill_mil < 110.0)
+                or (
+                    max_drill_mil == 0.0
+                    and bool(re.search(r"\bM2(?:\.5)?\b", f"{u_des} {meta_m}", re.IGNORECASE))
+                    and not bool(re.search(r"\bM3\b", f"{u_des} {meta_m}", re.IGNORECASE))
+                )
+            )
+            if is_small_mount:
+                eff_drill = max_drill_mil if max_drill_mil >= 70.0 else 86.6
+                outer_r = round(eff_drill * 0.5 + 55.0, 1)
+                inner_r = round(eff_drill * 0.5 + 32.0, 1)
+            else:
+                outer_r, inner_r = 145.0, 115.0
+            m3_outer_poly = _rect_poly(cx - outer_r, cy - outer_r, cx + outer_r, cy + outer_r)
             for olid in (l_id for l_id in (1, 2) if l_id in copper_layers):
                 regions.append(RegionSpec(layer_id=olid, polygon=m3_outer_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_BODY_KEEPOUT_L{olid}_{des}"))
             if has_4layer:
-                m3_inner_poly = _rect_poly(cx - 115.0, cy - 115.0, cx + 115.0, cy + 115.0)
+                m3_inner_poly = _rect_poly(cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r)
                 for ilid in inner_copper_layers:
                     regions.append(RegionSpec(layer_id=ilid, polygon=m3_inner_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_ANTIBURR_L{ilid}_{des}"))
 
@@ -2027,7 +2927,7 @@ def synthesize_emc_keepouts_and_slots(
                 name=f"HV_RELAY_BARRIER_{ref}_L{layer}",
             ))
 
-    return regions, slots
+    return _dedup_region_specs(regions), slots
 
 
 def synthesize_emc_keepouts(
@@ -2048,13 +2948,30 @@ def auto_place_pcb(
     board_plan: BoardPlan | None = None,
     compact: bool = False,
     dual_side: bool = False,
+    single_side: bool = False,
     corner_radius_mil: float = 0.0,
+    density_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Compute zero-overlap, pin-rotation-untangled, dual-side/compact & rounded-outline aware PCB placement."""
+    """Compute zero-overlap, pin-rotation-untangled, commercial high-density, dual-side & freeform-outline PCB placement."""
     rng = random.Random(seed)
     comps = pcb.components
     if not comps:
         return {"placements": {}, "regions": [], "stats": {"components": 0, "hpwl_before": 0.0, "hpwl_after": 0.0}}
+
+    eff_density_mode = (
+        str(density_mode).strip().lower()
+        if density_mode is not None
+        else (
+            str(getattr(board_plan, "density_mode", "standard") or "standard").strip().lower()
+            if board_plan is not None
+            else ("compact" if compact else "standard")
+        )
+    )
+    if eff_density_mode not in {"standard", "compact", "commercial"}:
+        raise ValueError(f"Unsupported density_mode {eff_density_mode!r}; expected 'standard', 'compact', or 'commercial'")
+    is_commercial = eff_density_mode == "commercial"
+    is_compact = compact or eff_density_mode in {"compact", "commercial"}
+    edge_overhang_allow = bool(getattr(board_plan, "edge_overhang_allow", True)) if board_plan is not None else True
 
     eff_corner_r = max(
         0.0,
@@ -2075,18 +2992,28 @@ def auto_place_pcb(
     total_part_area = sum(_comp_size(c)[0] * _comp_size(c)[1] for c in comps.values())
     cur_bw, cur_bh = bx2 - bx1, by2 - by1
     resized_dims: tuple[float, float] | None = None
-    area_mult = (1.35 if dual_side else 1.75) if compact else (2.6 if auto_resize_board else 1.65)
+    if is_commercial:
+        area_mult = 1.22 if dual_side else 1.48
+    elif is_compact:
+        area_mult = 1.35 if dual_side else 1.75
+    else:
+        area_mult = 2.6 if auto_resize_board else 1.65
     need_expand = cur_bw < 300.0 or cur_bh < 300.0 or cur_bw * cur_bh < total_part_area * area_mult
     need_compact = False
-    if auto_resize_board and not has_locked_board and not need_expand and len(comps) >= (20 if compact else 40):
-        est_w, est_h = estimate_compact_board_size_mil(pcb, compact=compact, dual_side=dual_side)
-        if cur_bw * cur_bh > est_w * est_h * (1.05 if compact else 1.15):
+    compact_min_parts = 8 if is_commercial else (20 if is_compact else 40)
+    if auto_resize_board and not has_locked_board and not need_expand and len(comps) >= compact_min_parts:
+        est_w, est_h = estimate_compact_board_size_mil(
+            pcb, compact=is_compact, dual_side=dual_side, density_mode=eff_density_mode
+        )
+        shrink_ratio = 1.02 if is_commercial else (1.05 if is_compact else 1.15)
+        if cur_bw * cur_bh > est_w * est_h * shrink_ratio:
             need_compact = True
             bw, bh = est_w, est_h
             bx1, by1, bx2, by2 = 0.0, 0.0, bw, bh
             resized_dims = (bw, bh)
     if not has_locked_board and need_expand:
-        target_area = max(total_part_area * area_mult, 400_000.0 if compact else 1_200_000.0)
+        min_area_floor = 220_000.0 if is_commercial else (400_000.0 if is_compact else 1_200_000.0)
+        target_area = max(total_part_area * area_mult, min_area_floor)
         bw = _snap5(math.sqrt(target_area * 1.35))
         bh = _snap5(target_area / bw)
         bx1, by1, bx2, by2 = 0.0, 0.0, bw, bh
@@ -2094,7 +3021,7 @@ def auto_place_pcb(
     elif not need_compact:
         bw, bh = cur_bw, cur_bh
 
-    margin = 30.0 if compact else 65.0
+    margin = 20.0 if is_commercial else (30.0 if is_compact else 65.0)
     ix1, iy1, ix2, iy2 = bx1 + margin, by1 + margin, bx2 - margin, by2 - margin
     eff_outline_poly = (
         plan_outline_pts
@@ -2106,7 +3033,7 @@ def auto_place_pcb(
         )
     )
     safe_outline_poly = (
-        inset_board_polygon(eff_outline_poly, 18.0, bbox=(bx1, by1, bx2, by2))
+        inset_board_polygon(eff_outline_poly, 15.0 if is_commercial else 18.0, bbox=(bx1, by1, bx2, by2))
         if eff_outline_poly and len(eff_outline_poly) > 4
         else None
     )
@@ -2170,12 +3097,43 @@ def auto_place_pcb(
     masters: list[str] = []
     satellites: dict[str, tuple[str, float, float]] = {}
     inline_chains: dict[str, tuple[str, str, float]] = {}  # prot_des -> (conn_des, ic_des, t_ratio)
+    inline_esd_chains: dict[str, tuple[str, str, list[str]]] = {}  # esd_des -> (conn_des, ic_des, prot_nets)
+    pmic_inductor_bindings: dict[str, tuple[str, str]] = {}  # ind_des -> (pmic_des, sw_net)
+    nearest_pin_passives: list[str] = []
     fiducials: list[str] = []
     connectors: list[str] = []
 
-    ic_set = {d for d, c in comps.items() if d.upper().startswith("U") or len(c.pads) >= 6}
-    master_set = conn_set | ic_set | {d for d in comps if d.upper().startswith(("RLY", "K", "SW"))}
     anchored = {a.ref: (a.x, a.y, a.angle, int(getattr(a, "layer_id", 1) or 1)) for a in board_plan.anchors} if board_plan else {}
+
+    # Detect multi-pin inline ESD chips (`USBLC6*`, `SRV05*`, `ESD5304*`, `TPD4E*`, `PESD*`) BEFORE classifying `ic_set`
+    # so `U*`-prefixed 4..10 pin ESD arrays gravitate onto the connector <-> PHY/SoC midpoint instead of drifting as free ICs!
+    raw_ic_set = {d for d, c in comps.items() if (d.upper().startswith("U") or len(c.pads) >= 6) and d not in conn_set}
+    esd_candidates = {d for d in comps if d not in anchored and d not in conn_set and _is_inline_esd_chip(d, comps[d])}
+    ic_set = raw_ic_set - esd_candidates
+    for esd_d in sorted(esd_candidates):
+        touched_conns_e: set[str] = set()
+        touched_ics_e: set[str] = set()
+        prot_nets_e: list[str] = []
+        for p in comps[esd_d].pads:
+            if not p.net or POWER_RAIL_RE.match(p.net) or GND_RAIL_RE.match(p.net):
+                continue
+            c_hits = [m[0] for m in net_members.get(p.net, []) if m[0] in conn_set]
+            u_hits = [m[0] for m in net_members.get(p.net, []) if m[0] in ic_set and m[0] != esd_d]
+            if c_hits and u_hits:
+                touched_conns_e.update(c_hits)
+                touched_ics_e.update(u_hits)
+                if p.net not in prot_nets_e:
+                    prot_nets_e.append(p.net)
+            elif c_hits:
+                touched_conns_e.update(c_hits)
+            elif u_hits:
+                touched_ics_e.update(u_hits)
+        if touched_conns_e and touched_ics_e:
+            inline_esd_chains[esd_d] = (sorted(touched_conns_e)[0], sorted(touched_ics_e)[0], prot_nets_e)
+        elif esd_d in raw_ic_set:
+            ic_set.add(esd_d)
+
+    master_set = conn_set | ic_set | {d for d in comps if d.upper().startswith(("RLY", "K", "SW"))}
     proximity_refs: set[str] = set()
     if board_plan is not None:
         for rule in board_plan.proximity:
@@ -2183,19 +3141,27 @@ def auto_place_pcb(
             proximity_refs.add(split_pad(rule.reference)[0])
 
     # Discover ST AN2867 Inline Back-to-Back Pi-Sandwich Crystal Macros (`IC -> C_L1/C_L2 -> X`)!
-    # Respect explicit `board_plan` anchors/proximity overrides when provided.
+    # v4.3 Hard Lock: NEVER silently skip ST AN2867 sandwich geometry just because `X1` / `C_L` appeared in
+    # `board_plan.anchors` or `proximity`! Only honor custom crystal geometry when `allow_custom_crystal_geometry=True`.
+    allow_custom_xtal = bool(getattr(board_plan, "allow_custom_crystal_geometry", False)) if board_plan is not None else False
+    all_xtal_clusters = discover_crystal_clusters(pcb)
     passive_xtal_clusters = [
         cl
-        for cl in discover_crystal_clusters(pcb)
+        for cl in all_xtal_clusters
         if cl["kind"] == "passive_pi_sandwich"
         and cl.get("parent_ic") in comps
-        and not any(m in anchored or m in proximity_refs for m in cl["members"])
+        and (not allow_custom_xtal or not any(m in anchored or m in proximity_refs for m in cl["members"]))
     ]
     xtal_macro_members: dict[str, str] = {}  # member_des -> xtal_des
+    xtal_hint_xy: dict[str, tuple[float, float]] = {}
     for cl in passive_xtal_clusters:
+        xd_cl = cl["xtal"]
+        if xd_cl in anchored:
+            xtal_hint_xy[xd_cl] = (anchored[xd_cl][0], anchored[xd_cl][1])
         for m in cl["members"]:
             if m in comps:
-                xtal_macro_members[m] = cl["xtal"]
+                xtal_macro_members[m] = xd_cl
+    anchored_effective = {k: v for k, v in anchored.items() if k not in xtal_macro_members}
 
     proximity = []
     if board_plan is not None:
@@ -2207,10 +3173,11 @@ def auto_place_pcb(
             if b not in xtal_macro_members:
                 master_set.add(b)
 
+    explicit_prox_pairs: set[tuple[str, str]] = {(a, b) for a, b, *_ in proximity}
     # Auto-add critical IC decoupling caps (`VCAP`, `VDDCR`, `PN532_DVDD`, `VDD3P3_CPU`) into enforced `proximity`
     # even when `board_plan` is omitted or incomplete (scans ALL pads directly, including `POWER_RAIL_RE` nets!)
     crit_cap_re = re.compile(r"(VCAP|VDDCR|PN532_DVDD|VDD_?CORE|VDD3P3_CPU|^VO[1-4]$)", re.IGNORECASE)
-    existing_prox_pairs = {(a, b) for a, b, *_ in proximity}
+    existing_prox_pairs = set(explicit_prox_pairs)
     ic_pads_by_net: dict[str, list[tuple[str, PcbPad]]] = {}
     for ic_d in sorted(comps):
         if not (ic_d in ic_set or ic_d.upper().startswith("U")):
@@ -2234,48 +3201,87 @@ def auto_place_pcb(
                 existing_prox_pairs.add((c_des, peer_d))
                 break
 
-    # Discover Industrial Sub-Circuit Macros (`Buck SW Loop` & `INA226 Kelvin Shunt`) when no explicit board_plan overrides
+    # Multi-Inductor PMIC & Switching Buck Bank Discovery (runs WITH OR WITHOUT `board_plan`! Fixes S2 P1-9!)
+    # Captures ALL buck channels (`SW1..SW10`, `LX1..LX10`, `PH*`) on PMICs (RK806/RK809/TPS65xxx/AXP/SY8089/TPS54xxx)
+    # so power inductors stay strictly <= 350 mil from their exact PMIC SW/LX pins instead of scattering 70 mm away!
+    all_net_to_comps: dict[str, set[str]] = {}
+    for _dn, _cn in comps.items():
+        for _pn in _cn.pads:
+            if _pn.net:
+                all_net_to_comps.setdefault(_pn.net, set()).add(_dn)
+
     subcircuit_macros_bound = 0
     macro_locked_satellites: dict[str, tuple[str, float, float]] = {}
-    if board_plan is None:
-        for udes in sorted(ic_set):
-            ucomp = comps[udes]
-            u_mpn = (ucomp.mpn or "").upper()
-            uw, uh = _comp_size(ucomp)
-            # 1) Buck Converter Power-Loop Macro: U_buck + Shielded Inductor L* (+ Catch Diode D* on SW/PH net)
-            if re.search(r"(TPS54|LM2596|MP2315|SY8303|XL4015|LMR14)", u_mpn):
-                sw_nets = {
-                    p.net for p in ucomp.pads
-                    if p.net and re.search(r"(SW|PH|LX)$", p.net, re.IGNORECASE)
-                }
-                for sn in sorted(sw_nets):
-                    ind_ref = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("L") and not m[0].upper().startswith("LED")), None)
-                    if ind_ref and ind_ref in comps and ind_ref not in anchored:
-                        lw, lh = _comp_size(comps[ind_ref])
-                        macro_locked_satellites[ind_ref] = (udes, uw / 2.0 + lw / 2.0 + 75.0, 0.0)
-                        subcircuit_macros_bound += 1
-                        catch_d = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("D") and m[0] != ind_ref), None)
-                        if catch_d and catch_d in comps and catch_d not in anchored:
+    for udes in sorted(ic_set):
+        ucomp = comps[udes]
+        u_mpn = (ucomp.mpn or "").upper()
+        uw, uh = _comp_size(ucomp)
+        u_local_nets = {
+            p.net
+            for p in ucomp.pads
+            if p.net and not GND_RAIL_RE.match(p.net) and len(all_net_to_comps.get(p.net, set())) <= 8
+        }
+        for sn in sorted(u_local_nets):
+            is_sw_name = bool(_PMIC_SW_NET_RE.search(sn))
+            for peer_l in sorted(all_net_to_comps.get(sn, set()) - {udes}):
+                if (
+                    peer_l in anchored
+                    or peer_l in xtal_macro_members
+                    or peer_l in pmic_inductor_bindings
+                    or not peer_l.upper().startswith("L")
+                    or peer_l.upper().startswith("LED")
+                ):
+                    continue
+                l_comp = comps[peer_l]
+                if len(l_comp.pads) != 2 or _is_common_mode_choke(peer_l, l_comp):
+                    continue
+                other_l_nets = [lp.net for lp in l_comp.pads if lp.net and lp.net != sn]
+                other_is_pwr = any(
+                    bool(_POWER_OUTPUT_RAIL_RE.match(on) or POWER_RAIL_RE.match(on))
+                    for on in other_l_nets
+                )
+                if is_sw_name or (other_is_pwr and not VCAP_OR_XTAL_RE.search(sn) and "RF" not in sn.upper()):
+                    pmic_inductor_bindings[peer_l] = (udes, sn)
+                    subcircuit_macros_bound += 1
+                    # Also keep catch diode on same SW node nearby when no board_plan overrides
+                    if board_plan is None and re.search(r"(TPS54|LM2596|MP2315|SY8303|XL4015|LMR14)", u_mpn):
+                        catch_d = next(
+                            (
+                                m_d
+                                for m_d in sorted(all_net_to_comps.get(sn, set()))
+                                if m_d.upper().startswith("D") and m_d != peer_l and m_d not in anchored
+                            ),
+                            None,
+                        )
+                        if catch_d and catch_d in comps and catch_d not in macro_locked_satellites:
                             dw, dh = _comp_size(comps[catch_d])
-                            macro_locked_satellites[catch_d] = (udes, uw / 2.0 + dw / 2.0 + 65.0, -(max(uh, lh) / 2.0 + dh / 2.0 + 45.0))
-                        break
-            # 2) INA226 / INA219 High-Side Kelvin Current-Sense Shunt Macro
-            if re.search(r"(INA226|INA219|INA240)", u_mpn):
-                shunt_nets = {
-                    p.net for p in ucomp.pads
-                    if p.net and re.search(r"(KELVIN|SHUNT|SENSE|BUS_24V)", p.net, re.IGNORECASE)
-                }
-                for sn in sorted(shunt_nets):
-                    sh_ref = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("R") and m[0] not in anchored), None)
-                    if sh_ref and sh_ref in comps and sh_ref not in macro_locked_satellites:
-                        rw_s, rh_s = _comp_size(comps[sh_ref])
-                        macro_locked_satellites[sh_ref] = (udes, -(uw / 2.0 + rw_s / 2.0 + 65.0), 0.0)
-                        subcircuit_macros_bound += 1
-                        break
+                            lw, lh = _comp_size(l_comp)
+                            macro_locked_satellites[catch_d] = (
+                                udes,
+                                uw / 2.0 + dw / 2.0 + 65.0,
+                                -(max(uh, lh) / 2.0 + dh / 2.0 + 45.0),
+                            )
+        # INA226 / INA219 High-Side Kelvin Current-Sense Shunt Macro
+        if board_plan is None and re.search(r"(INA226|INA219|INA240)", u_mpn):
+            shunt_nets = {
+                p.net for p in ucomp.pads
+                if p.net and re.search(r"(KELVIN|SHUNT|SENSE|BUS_24V)", p.net, re.IGNORECASE)
+            }
+            for sn in sorted(shunt_nets):
+                sh_ref = next((m[0] for m in net_members.get(sn, []) if m[0].upper().startswith("R") and m[0] not in anchored), None)
+                if sh_ref and sh_ref in comps and sh_ref not in macro_locked_satellites:
+                    rw_s, rh_s = _comp_size(comps[sh_ref])
+                    macro_locked_satellites[sh_ref] = (udes, -(uw / 2.0 + rw_s / 2.0 + 65.0), 0.0)
+                    subcircuit_macros_bound += 1
+                    break
 
     for d in sorted(comps):
         ud = d.upper()
         if d in xtal_macro_members:
+            continue
+        if d in inline_esd_chains:
+            continue
+        if d in pmic_inductor_bindings:
             continue
         if d in macro_locked_satellites:
             satellites[d] = macro_locked_satellites[d]
@@ -2311,31 +3317,39 @@ def auto_place_pcb(
                 inline_chains[d] = (sorted(touched_conns)[0], sorted(touched_ics)[0], t_ratio)
                 continue
 
-        # Otherwise bind passive satellite to its tightest-coupled master IC/connector (prefer ICs over edge connectors!)
-        best_parent: tuple[float, str, float, float] | None = None
-        for p in comps[d].pads:
-            if not p.net or POWER_RAIL_RE.match(p.net):
+        # Kill the Passive "Orphan Parking Lot" on compact/commercial/dual-side and real multi-part boards (>= 16 parts):
+        # route unanchored 2-pin passives through our nearest-same-net-pin satellite binder instead of dumping them into
+        # `masters` where global power rails have 0 HPWL. Tiny (<16 part) legacy standard-mode boards stay on SA/satellites.
+        use_universal_sat_binder = is_compact or dual_side or len(comps) >= 16
+        if use_universal_sat_binder and len(comps[d].pads) == 2 and ud.startswith(("R", "C", "L", "FB", "D", "LED", "F", "Z")):
+            nearest_pin_passives.append(d)
+            continue
+
+        if not use_universal_sat_binder:
+            # Legacy standard-mode satellite coupling for tiny (<16 part) boards (preserves exact tiny-board ergonomics)
+            best_parent: tuple[float, str, float, float] | None = None
+            for p in comps[d].pads:
+                if not p.net or POWER_RAIL_RE.match(p.net):
+                    continue
+                for peer_d, pdx, pdy, _ in net_members.get(p.net, []):
+                    if peer_d == d or peer_d not in master_set:
+                        continue
+                    pw, ph = _comp_size(comps[peer_d])
+                    cw, ch = _comp_size(comps[d])
+                    ox = (pw / 2.0 + cw / 2.0 + 40.0) if pdx >= 0 else -(pw / 2.0 + cw / 2.0 + 40.0)
+                    oy = (ph / 2.0 + ch / 2.0 + 40.0) if pdy >= 0 else -(ph / 2.0 + ch / 2.0 + 40.0)
+                    if abs(pdx) >= abs(pdy):
+                        oy = pdy
+                    else:
+                        ox = pdx
+                    prio = (0.0 if peer_d in ic_set else 50.0) + len(net_members.get(p.net, []))
+                    if best_parent is None or prio < best_parent[0]:
+                        best_parent = (prio, peer_d, ox, oy)
+            if best_parent is not None:
+                satellites[d] = (best_parent[1], best_parent[2], best_parent[3])
                 continue
-            peers = sorted(
-                [m for m in net_members.get(p.net, []) if m[0] in master_set and m[0] != d],
-                key=lambda m: (0 if m[0] not in conn_set else 1, m[0]),
-            )
-            if peers:
-                par_d, pdx, pdy, _ba = peers[0]
-                prio = 10.0 if VCAP_OR_XTAL_RE.search(p.net) else (3.0 if par_d not in conn_set else 1.5)
-                if best_parent is None or prio > best_parent[0]:
-                    pw, ph = _comp_size(comps[par_d])
-                    sw, sh = _comp_size(comps[d])
-                    norm = math.hypot(pdx, pdy) or 1.0
-                    # Leave a generous fanout moat around >=32-pin fine-pitch MCUs (except VCAP caps!)
-                    sat_gap = 35.0 if (d in vcap_refs or par_d not in fine_pitch_ics) else 115.0
-                    ox = (pw / 2.0 + sw / 2.0 + sat_gap) * (pdx / norm)
-                    oy = (ph / 2.0 + sh / 2.0 + sat_gap) * (pdy / norm)
-                    best_parent = (prio, par_d, ox, oy)
-        if best_parent is not None:
-            satellites[d] = (best_parent[1], best_parent[2], best_parent[3])
-        else:
-            masters.append(d)
+
+        masters.append(d)
 
     pos: dict[str, tuple[float, float, float, int]] = dict(anchored)
 
@@ -2583,13 +3597,26 @@ def auto_place_pcb(
             cur_sang = pmap.get(sdes, (0.0, 0.0, pang, plid))[2]
             pmap[sdes] = (_snap5(sx), _snap5(sy), cur_sang, plid)
 
-        # 3. ST AN2867 Inline Back-to-Back Pi-Sandwich Crystal Macros (`IC -> C_L1/C_L2 -> X`)
-        for cl in passive_xtal_clusters:
-            pic = cl.get("parent_ic")
-            if pic and pic in pmap:
-                macro_pos = solve_an2867_crystal_sandwich(pcb, cl, pmap[pic], (ix1, iy1, ix2, iy2))
-                for m_des, m_val in macro_pos.items():
-                    pmap[m_des] = m_val
+        # 3. ST AN2867 Inline Back-to-Back Pi-Sandwich Crystal Macros with automatic twin-crystal stagger!
+        _solve_passive_crystal_clusters_for_pos(
+            pcb,
+            passive_xtal_clusters,
+            pmap,
+            (ix1, iy1, ix2, iy2),
+            anchored_effective,
+            xtal_hint_xy,
+            ignore_hints=False,
+        )
+        if len(passive_xtal_clusters) >= 2 and detect_crystal_sector_crossings(pcb, passive_xtal_clusters, pmap):
+            _solve_passive_crystal_clusters_for_pos(
+                pcb,
+                passive_xtal_clusters,
+                pmap,
+                (ix1, iy1, ix2, iy2),
+                anchored_effective,
+                xtal_hint_xy,
+                ignore_hints=True,
+            )
 
     _sync_dependents(pos)
 
@@ -2600,16 +3627,28 @@ def auto_place_pcb(
 
     def _energy(pmap: dict[str, tuple[float, float, float, int]]) -> float:
         cost = _compute_hpwl(pmap)
+        xtal_corridors_e = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pmap)
         for a, b, a_pad, b_pad, maximum in proximity:
+            if a not in pmap or b not in pmap:
+                continue
             distance = math.dist(pad_position(a, a_pad.x, a_pad.y, pmap), pad_position(b, b_pad.x, b_pad.y, pmap))
             cost += 4.0 * distance + 12.0 * max(0.0, distance - maximum) ** 2
-        m_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+        m_boxes: dict[str, tuple[float, float, float, float]] = {}
+        e_grid = _SpatialGrid(cell_size=260.0) if len(masters) >= 20 else None
         for d in masters:
+            if d not in pmap:
+                continue
             x, y, ang, _l = pmap[d]
             w, h = _rotated_comp_size(comps[d], ang)
             tb = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
             if tb[0] < ix1 or tb[2] > ix2 or tb[1] < iy1 or tb[3] > iy2:
                 cost += 20_000.0
+            for c_lid, cb, exempt in xtal_corridors_e:
+                if c_lid == _l and d not in exempt:
+                    ox_c = min(tb[2], cb[2]) - max(tb[0], cb[0])
+                    oy_c = min(tb[3], cb[3]) - max(tb[1], cb[1])
+                    if ox_c > 0.0 and oy_c > 0.0:
+                        cost += 15_000.0 + 20.0 * ox_c * oy_c
             # Soft 5-island zone preservation (keeps central MCU centered & LV/HV isolated while allowing free HPWL pull!)
             if board_plan is None and d in master_island_box:
                 zx0, zy0, zx1, zy1 = master_island_box[d]
@@ -2618,21 +3657,56 @@ def auto_place_pcb(
                 if ox_i > 0.0 or oy_i > 0.0:
                     w_isl = 3.5 if d in fine_pitch_ics else (1.5 if d in hv_refs else 0.25)
                     cost += w_isl * (ox_i + oy_i)
-            m_boxes.append((d, tb))
-        for i in range(len(m_boxes)):
-            d1, b1 = m_boxes[i]
+            m_boxes[d] = tb
+            if e_grid is not None:
+                e_grid.insert(d, tb)
+        # Keep passive crystal clusters strictly inside the board outline during SA (prevents MCU hugging crystal edge!)
+        for xm_d in xtal_macro_members:
+            if xm_d not in pmap:
+                continue
+            xx_m, xy_m, xa_m, xl_m = pmap[xm_d]
+            xb_m = _exact_comp_bbox(comps[xm_d], xx_m, xy_m, xa_m, xl_m)
+            if xb_m[0] < ix1 or xb_m[2] > ix2 or xb_m[1] < iy1 or xb_m[3] > iy2:
+                over_x = max(0.0, ix1 - xb_m[0], xb_m[2] - ix2)
+                over_y = max(0.0, iy1 - xb_m[1], xb_m[3] - iy2)
+                cost += 25_000.0 + 50.0 * (over_x + over_y)
+            elif safe_outline_poly and not _bbox_inside_outline(xb_m, safe_outline_poly):
+                cost += 25_000.0
+        # Preserve inline protector corridor room between Connector <-> IC (`CN1 -> D1(TVS)/F1 -> U1`) during SA!
+        for pdes_i, (cdes_i, udes_i, _trat_i) in inline_chains.items():
+            if cdes_i in m_boxes and udes_i in m_boxes and pdes_i in comps:
+                cb_i, ub_i = m_boxes[cdes_i], m_boxes[udes_i]
+                cx_i, cy_i = 0.5 * (cb_i[0] + cb_i[2]), 0.5 * (cb_i[1] + cb_i[3])
+                ux_i, uy_i = 0.5 * (ub_i[0] + ub_i[2]), 0.5 * (ub_i[1] + ub_i[3])
+                pw_i, ph_i = _comp_size(comps[pdes_i])
+                cw_i, ch_i = cb_i[2] - cb_i[0], cb_i[3] - cb_i[1]
+                uw_i, uh_i = ub_i[2] - ub_i[0], ub_i[3] - ub_i[1]
+                if abs(ux_i - cx_i) >= abs(uy_i - cy_i):
+                    req_span_i = 0.5 * (cw_i + uw_i) + pw_i + 45.0
+                else:
+                    req_span_i = 0.5 * (ch_i + uh_i) + ph_i + 45.0
+                dist_cu_i = math.hypot(ux_i - cx_i, uy_i - cy_i)
+                if dist_cu_i < req_span_i:
+                    cost += 12.0 * (req_span_i - dist_cu_i) ** 2
+        m_keys = list(m_boxes.keys())
+        m_idx = {k: i for i, k in enumerate(m_keys)}
+        for i, d1 in enumerate(m_keys):
+            b1 = m_boxes[d1]
             l1_m = pmap[d1][3]
             hv1 = d1 in hv_refs
             fp1 = d1 in fine_pitch_ics
-            for j in range(i + 1, len(m_boxes)):
-                d2, b2 = m_boxes[j]
+            x1_m, y1_m, a1_m, _ = pmap[d1]
+            cands_j = e_grid.query(b1, margin=140.0) if e_grid is not None else m_keys[i + 1 :]
+            for d2 in cands_j:
+                if e_grid is not None and m_idx[d2] <= i:
+                    continue
+                b2 = m_boxes[d2]
                 if hv1 != (d2 in hv_refs):
                     req_margin = 135.0
                 elif board_plan is None and (fp1 or (d2 in fine_pitch_ics)):
-                    req_margin = 40.0 if (compact or is_6plus_board) else 105.0
+                    req_margin = 28.0 if is_commercial else (40.0 if (is_compact or is_6plus_board) else 105.0)
                 else:
-                    req_margin = 12.0 if compact else 25.0
-                x1_m, y1_m, a1_m, _ = pmap[d1]
+                    req_margin = 12.0 if is_compact else 25.0
                 x2_m, y2_m, a2_m, l2_m = pmap[d2]
                 ox_m, oy_m = _pair_overlap_xy(
                     comps[d1], x1_m, y1_m, a1_m, l1_m,
@@ -2674,8 +3748,8 @@ def auto_place_pcb(
                 _sync_dependents(pos)
             temp *= 0.996
 
-    # 5. Deterministic Push-Apart Courtyard Legalization across ALL components
-    #    (Locks Carbon macros, AN2867 crystal macros & HV relay columns while keeping MCU fanout moat!)
+    # 5. Commercial Unchained Satellite, ESD, Multi-Inductor PMIC & Dual-Side BGA Belly Binding
+    #    Followed by Spatial-Grid O(N) Legalization across ALL components!
     locked_refs = set(connectors) | set(anchored) | set(xtal_macro_members) | locked_relays | carbon_locked
     all_movable = [d for d in sorted(comps) if d not in fiducials]
     for d in all_movable:
@@ -2688,19 +3762,82 @@ def auto_place_pcb(
                 c0.layer_id,
             )
 
-    # Optional Dual-Side High-Density Passive Placement (`dual_side=True`):
-    # Moves eligible 2-pin SMD decoupling/bypass capacitors (and small 0402/0603 resistors in `compact` mode)
-    # onto Bottom (`layer_id = 2`) right beneath their parent Top-side IC power/signal pads!
+    # Optional Single-Side Reset (`--single-side`): explicitly flip any historical Bottom-layer SMD parts
+    # back to Top (layer_id=1) unless explicitly anchored on Bottom in board-plan.json!
+    if single_side and not dual_side:
+        for d_ss, p_ss in list(pos.items()):
+            if p_ss[3] == 2 and not (d_ss in anchored_effective and anchored_effective[d_ss][3] == 2):
+                pos[d_ss] = (p_ss[0], p_ss[1], p_ss[2], 1)
+
+    # Precompute physical forbidden holes (`pcb.cutouts` + `pcb.footprint_holes`) & VIPPO drill map for Bottom-side safety
+    forbidden_hole_boxes: list[tuple[float, float, float, float]] = list(pcb.cutouts) + list(pcb.footprint_holes)
+    bga_refs = {d for d, c in comps.items() if d in pos and _is_bga_comp(c)}
+    vippo_enabled = bool(getattr(board_plan, "bga_vippo", False)) if board_plan is not None else False
+    vippo_drills: list[tuple[float, float, str, float]] = []
+    if dual_side:
+        for v_ex in pcb.vias:
+            vippo_drills.append((v_ex.x, v_ex.y, v_ex.net or "", max(6.0, v_ex.via_d * 0.5)))
+        if vippo_enabled:
+            for bga_d in sorted(bga_refs):
+                if pos[bga_d][3] != 1:
+                    continue
+                for bp in comps[bga_d].pads:
+                    bwx, bwy = pad_position(bga_d, bp.x, bp.y, pos)
+                    vippo_drills.append((bwx, bwy, bp.net or "", 7.0))
+    vippo_grid_p: _RectSpatialGrid | None = None
+    if vippo_drills:
+        vippo_grid_p = _RectSpatialGrid(cell_size=120.0)
+        for vx_v, vy_v, _vn_v, vr_v in vippo_drills:
+            r_b = vr_v + 5.5
+            vippo_grid_p.add(vx_v - r_b, vy_v - r_b, vx_v + r_b, vy_v + r_b, 0)
+
+    # Optional Dual-Side High-Density Passive Assignment (`dual_side=True`)
     bottom_placed_refs: set[str] = set()
     if dual_side:
+        xtal_all_exempt: set[str] = set(xtal_macro_members)
+        for _cl_ex in all_xtal_clusters:
+            xtal_all_exempt.update(m for m in _cl_ex.get("members", ()) if m in comps)
+        _xtal_net_ex_re = re.compile(r"(?:^|_)(?:XTAL|OSC_IN|OSC_OUT|HSE_IN|HSE_OUT|LSE_IN|LSE_OUT|XIN|XOUT|CLKIN|CLKOUT)(?:_|$)", re.IGNORECASE)
+        _rf_net_ex_re = re.compile(
+            r"(?:^(?:ANT_|RF_|NFC_ANT|GNSS_ANT|4G_ANT|WIFI_ANT|BLE_ANT)|(?:_ANT|_RF_ANT|_RF_OUT|_RF_IN|_RF_FEED|_RF_MATCH)$)",
+            re.IGNORECASE,
+        )
+        l1_only_nets: set[str] = set()
+        if board_plan is not None:
+            for _nr_ex in board_plan.nets:
+                if tuple(_nr_ex.layers) == (1,):
+                    l1_only_nets.add(_nr_ex.name)
+            for _dp_ex in board_plan.diff_pairs:
+                if tuple(_dp_ex.layers) == (1,):
+                    l1_only_nets.add(_dp_ex.pos)
+                    l1_only_nets.add(_dp_ex.neg)
+        rf_or_l1_exempt: set[str] = set()
+        for d_ex, c_ex in comps.items():
+            if d_ex.upper().startswith(("X", "Y", "ANT", "AE")):
+                xtal_all_exempt.add(d_ex)
+            mpn_ex = f"{c_ex.mpn or ''} {c_ex.value or ''}".upper()
+            if any(k in mpn_ex for k in ("ANTENNA", "BALUN", "CRYSTAL", "OSCILLATOR", "TCXO", "SAW")):
+                rf_or_l1_exempt.add(d_ex)
+            for p_ex in c_ex.pads:
+                pn_ex = p_ex.net or ""
+                if not pn_ex:
+                    continue
+                if _xtal_net_ex_re.search(pn_ex):
+                    xtal_all_exempt.add(d_ex)
+                if _rf_net_ex_re.search(pn_ex) or pn_ex in l1_only_nets:
+                    rf_or_l1_exempt.add(d_ex)
+
         for d_b, c_b in sorted(comps.items()):
             ud_b = d_b.upper()
             if (
                 d_b in anchored
                 or d_b in connectors
-                or d_b in xtal_macro_members
+                or d_b in xtal_all_exempt
+                or d_b in rf_or_l1_exempt
                 or d_b in hv_refs
                 or d_b in locked_relays
+                or d_b in pmic_inductor_bindings
+                or d_b in inline_esd_chains
                 or len(c_b.pads) != 2
                 or _comp_has_tht(c_b)
             ):
@@ -2709,30 +3846,34 @@ def auto_place_pcb(
             if max(bw_b, bh_b) > 130.0:
                 continue
             is_bypass_cap = ud_b.startswith("C")
-            is_small_res = compact and ud_b.startswith("R") and max(bw_b, bh_b) <= 95.0
+            is_small_res = is_compact and ud_b.startswith("R") and max(bw_b, bh_b) <= 95.0
             if not (is_bypass_cap or is_small_res):
                 continue
-            # Prefer placing right beneath or beside a connected parent IC/channel part on EITHER side (`v3.16`)
-            p_nets_b = [p.net for p in c_b.pads if p.net and not GND_RAIL_RE.match(p.net)]
-            target_xy: tuple[float, float] | None = None
-            for pn_b in p_nets_b:
-                for ic_d in sorted(ic_set):
-                    if ic_d in pos:
-                        hit_p = next((pp for pp in comps[ic_d].pads if pp.net == pn_b), None)
-                        if hit_p is not None:
-                            target_xy = pad_position(ic_d, hit_p.x, hit_p.y, pos)
-                            break
-                if target_xy is not None:
-                    break
-            if target_xy is not None:
-                pos[d_b] = (_snap5(target_xy[0]), _snap5(target_xy[1]), pos.get(d_b, (0.0, 0.0, 0.0, 2))[2], 2)
-            elif d_b in pos:
-                x_cur, y_cur, a_cur, _l_cur = pos[d_b]
-                pos[d_b] = (x_cur, y_cur, a_cur, 2)
-            else:
-                pos[d_b] = (_snap5(0.5 * (bx1 + bx2)), _snap5(0.5 * (by1 + by2)), 0.0, 2)
+            # Assign layer 2; exact nearest-pin / BGA belly coordinates are resolved cleanly in Pass 4c/4d!
+            x_cur, y_cur, a_cur, _l_cur = pos[d_b]
+            pos[d_b] = (x_cur, y_cur, a_cur, 2)
             bottom_placed_refs.add(d_b)
             carbon_locked.discard(d_b)
+            locked_refs.discard(d_b)
+
+    # Release any unanchored 2-pin carbon_locked passive whose host IC is explicitly anchored elsewhere in board_plan
+    # (prevents Carbon's West power corridor from freezing Buck FB/BST passives 3,000 mil away from East-anchored Bucks!)
+    if anchored and carbon_locked:
+        anchored_ic_set = set(anchored) & set(ic_set)
+        if anchored_ic_set:
+            for d_cl in list(carbon_locked):
+                if d_cl in anchored or d_cl not in comps or len(comps[d_cl].pads) != 2:
+                    continue
+                if not d_cl.upper().startswith(("C", "R", "D", "FB")):
+                    continue
+                touches_anchored_ic = any(
+                    any(m in anchored_ic_set for m in all_net_to_comps.get(p.net, ()))
+                    for p in comps[d_cl].pads
+                    if p.net and not GND_RAIL_RE.match(p.net) and not POWER_RAIL_RE.match(p.net)
+                )
+                if touches_anchored_ic:
+                    carbon_locked.discard(d_cl)
+                    locked_refs.discard(d_cl)
 
     def _pair_clearance(da: str, db: str) -> float:
         if (da in hv_refs) != (db in hv_refs):
@@ -2740,255 +3881,624 @@ def auto_place_pcb(
         if board_plan is None and ((da in fine_pitch_ics) or (db in fine_pitch_ics)):
             other = db if da in fine_pitch_ics else da
             if other not in vcap_refs and other not in xtal_macro_members:
-                return 35.0 if (compact or is_6plus_board) else 105.0
-        if compact:
-            return 10.0 if (len(comps[da].pads) == 2 and len(comps[db].pads) == 2) else 14.0
-        return 22.0
+                return 18.0 if is_commercial else (35.0 if (is_compact or is_6plus_board) else 105.0)
+        if is_commercial:
+            return 12.0 if (len(comps[da].pads) == 2 and len(comps[db].pads) == 2) else 15.0
+        if is_compact:
+            return 12.0 if (len(comps[da].pads) == 2 and len(comps[db].pads) == 2) else 16.0
+        return 25.0
 
-    # 4b. Structured Passive Bank & Channel-Matched Grid Placer (`v3.16`):
-    #     Replaces chaotic billiard-ball repulsion confetti with ruler-straight, uniform-pitch,
-    #     uniform-angle passive rows/columns grouped by parent channel or IC BEFORE repulsion!
+    # Shared O(1) spatial occupancy grid for Passes 4a (Inline ESD), 4b (PMIC Inductors),
+    # 4c (Dual-Side BGA Belly), and 4d (Universal Nearest-Pin Passive Satellite Binder)!
+    has_tht_all = {d: _comp_has_tht(comps[d]) for d in all_movable}
+    occ_grid = _SpatialGrid(cell_size=200.0)
+    occ_boxes: dict[str, tuple[float, float, float, float]] = {}
+    occ_tht: dict[str, list[tuple[float, float, float, float]]] = {}
+    occupied_bank: set[str] = set()
+    sat_xtal_corridors = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
+    sat_edge_guard = 16.0 if is_commercial else (18.0 if is_compact else 20.0)
+
+    def _occ_add(ref_o: str) -> None:
+        if ref_o not in pos or ref_o not in comps:
+            return
+        ox, oy, oa, ol = pos[ref_o]
+        eb = _exact_comp_bbox(comps[ref_o], ox, oy, oa, ol)
+        occ_boxes[ref_o] = eb
+        occ_tht[ref_o] = _tht_pad_boxes(comps[ref_o], ox, oy, oa, ol) if has_tht_all.get(ref_o, False) else []
+        occ_grid.insert(ref_o, eb)
+        occupied_bank.add(ref_o)
+
+    for seed_occ in sorted(locked_refs | (set(ic_set) & set(pos)) | (set(masters) & set(pos))):
+        if seed_occ in pos and seed_occ not in nearest_pin_passives and seed_occ not in inline_esd_chains and seed_occ not in pmic_inductor_bindings:
+            _occ_add(seed_occ)
+
+    def _sat_slot_free(
+        ref_b: str,
+        cx_s: float,
+        cy_s: float,
+        ang_s: float,
+        lid_s: int,
+        clear_m: float,
+        *,
+        check_holes: bool = True,
+        check_vippo: bool = True,
+    ) -> bool:
+        bb = _exact_comp_bbox(comps[ref_b], cx_s, cy_s, ang_s, lid_s)
+        if bb[0] < bx1 + sat_edge_guard or bb[2] > bx2 - sat_edge_guard or bb[1] < by1 + sat_edge_guard or bb[3] > by2 - sat_edge_guard:
+            return False
+        if safe_outline_poly and not _bbox_inside_outline(bb, safe_outline_poly):
+            return False
+        for c_lid, cb, exempt in sat_xtal_corridors:
+            if c_lid == lid_s and ref_b not in exempt:
+                if min(bb[2], cb[2]) > max(bb[0], cb[0]) and min(bb[3], cb[3]) > max(bb[1], cb[1]):
+                    return False
+        if check_holes and forbidden_hole_boxes:
+            for hx1, hy1, hx2, hy2 in forbidden_hole_boxes:
+                if min(bb[2], hx2 + 12.0) > max(bb[0], hx1 - 12.0) and min(bb[3], hy2 + 12.0) > max(bb[1], hy1 - 12.0):
+                    return False
+        if check_vippo and lid_s == 2 and vippo_grid_p is not None:
+            nearby_v = vippo_grid_p.query_rects(bb, margin=4.0)
+            if nearby_v:
+                for vx1, vy1, vx2, vy2, _ in nearby_v:
+                    vcx, vcy = 0.5 * (vx1 + vx2), 0.5 * (vy1 + vy2)
+                    vr_eff = 0.5 * (vx2 - vx1)
+                    if _pt_to_rect_dist(vcx, vcy, bb[0], bb[1], bb[2], bb[3]) < vr_eff - 1.0:
+                        return False
+        t1_b = _tht_pad_boxes(comps[ref_b], cx_s, cy_s, ang_s, lid_s) if has_tht_all.get(ref_b, False) else []
+        for od in occ_grid.query(bb, margin=clear_m + 24.0):
+            if od == ref_b:
+                continue
+            ol0 = pos[od][3]
+            ob = occ_boxes[od]
+            if lid_s == ol0:
+                if min(bb[2] + clear_m, ob[2]) > max(bb[0] - clear_m, ob[0]) and min(bb[3] + clear_m, ob[3]) > max(bb[1] - clear_m, ob[1]):
+                    return False
+            else:
+                for pb in t1_b:
+                    if min(pb[2], ob[2]) > max(pb[0], ob[0]) and min(pb[3], ob[3]) > max(pb[1], ob[1]):
+                        return False
+                for pb in occ_tht[od]:
+                    if min(pb[2], bb[2]) > max(pb[0], bb[0]) and min(pb[3], bb[3]) > max(pb[1], bb[1]):
+                        return False
+        return True
+
+    def _orient_passive_toward(ref_p: str, active_net: str, cx_p: float, cy_p: float, lid_p: int, tx: float, ty: float, allowed: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0)) -> float:
+        comp_p = comps[ref_p]
+        best_a = allowed[0]
+        best_d = float("inf")
+        for cand_a in allowed:
+            for p_i in comp_p.pads:
+                if p_i.net == active_net:
+                    px_w, py_w = _transform_comp_pt(comp_p, p_i.x, p_i.y, cx_p, cy_p, cand_a, lid_p)
+                    dist_i = math.hypot(px_w - tx, py_w - ty)
+                    if dist_i < best_d:
+                        best_d = dist_i
+                        best_a = cand_a
+                    break
+        return best_a
+
+    # 4a. Inline ESD Midpoint Binding (`USBLC6*`, `SRV05*`, `ESD5304*`, `TPD4E*`, `PESD*`, fixes S3 P0-6!)
+    esd_locked: set[str] = set()
+    for esd_d, (c_ref, u_ref, prot_nets) in sorted(inline_esd_chains.items()):
+        if esd_d in anchored:
+            continue
+        if esd_d in carbon_locked and esd_d in pos:
+            _occ_add(esd_d)
+            esd_locked.add(esd_d)
+            continue
+        if c_ref not in pos or u_ref not in pos:
+            continue
+        pnet_set = set(prot_nets)
+        c_pts = [pad_position(c_ref, p.x, p.y, pos) for p in comps[c_ref].pads if p.net in pnet_set]
+        u_pts = [pad_position(u_ref, p.x, p.y, pos) for p in comps[u_ref].pads if p.net in pnet_set]
+        pc = (sum(pt[0] for pt in c_pts) / len(c_pts), sum(pt[1] for pt in c_pts) / len(c_pts)) if c_pts else (pos[c_ref][0], pos[c_ref][1])
+        pu = (sum(pt[0] for pt in u_pts) / len(u_pts), sum(pt[1] for pt in u_pts) / len(u_pts)) if u_pts else (pos[u_ref][0], pos[u_ref][1])
+        mid_x, mid_y = _snap5(0.5 * (pc[0] + pu[0])), _snap5(0.5 * (pc[1] + pu[1]))
+        esd_lid = pos[c_ref][3] if pos[c_ref][3] in {1, 2} else 1
+        esd_clear = 12.0 if is_compact else 18.0
+
+        def _esd_rot_cost(cx_e: float, cy_e: float, ang_e: float, _esd_d: str = esd_d, _c_ref: str = c_ref, _u_ref: str = u_ref, _pnet_set: set[str] = pnet_set, _esd_lid: int = esd_lid) -> float:
+            tot = 0.0
+            for pe in comps[_esd_d].pads:
+                if pe.net not in _pnet_set:
+                    continue
+                ex, ey = _transform_comp_pt(comps[_esd_d], pe.x, pe.y, cx_e, cy_e, ang_e, _esd_lid)
+                c_hit = next((pad_position(_c_ref, cp.x, cp.y, pos) for cp in comps[_c_ref].pads if cp.net == pe.net), None)
+                u_hit = next((pad_position(_u_ref, up.x, up.y, pos) for up in comps[_u_ref].pads if up.net == pe.net), None)
+                if c_hit:
+                    tot += abs(ex - c_hit[0]) + abs(ey - c_hit[1])
+                if u_hit:
+                    tot += abs(ex - u_hit[0]) + abs(ey - u_hit[1])
+            return tot
+
+        best_esd: tuple[float, float, float, float] | None = None
+        for rad_e in range(0, 600, 20):
+            angles_s = [0] if rad_e == 0 else list(range(16))
+            for k_e in angles_s:
+                th_e = k_e * (math.pi / 8.0)
+                tx_e = _snap5(mid_x + rad_e * math.cos(th_e))
+                ty_e = _snap5(mid_y + rad_e * math.sin(th_e))
+                for cand_a in (0.0, 90.0, 180.0, 270.0):
+                    if not _sat_slot_free(esd_d, tx_e, ty_e, cand_a, esd_lid, esd_clear):
+                        continue
+                    sc_e = rad_e * 2.0 + _esd_rot_cost(tx_e, ty_e, cand_a) * 0.1
+                    if best_esd is None or sc_e < best_esd[0]:
+                        best_esd = (sc_e, tx_e, ty_e, cand_a)
+            if best_esd is not None:
+                break
+        if best_esd is not None:
+            pos[esd_d] = (best_esd[1], best_esd[2], best_esd[3], esd_lid)
+        else:
+            pos[esd_d] = (mid_x, mid_y, comps[esd_d].angle, esd_lid)
+        _occ_add(esd_d)
+        esd_locked.add(esd_d)
+
+    # 4b. Multi-Inductor PMIC Bank Binding (locks ALL buck inductors strictly <= 350 mil from PMIC SW/LX pins! Fixes S2 P1-9!)
+    pmic_inductor_locked: set[str] = set()
+    for ind_d, (pmic_d, sw_net) in sorted(pmic_inductor_bindings.items()):
+        if ind_d in anchored or pmic_d not in pos:
+            continue
+        sw_pts = [pad_position(pmic_d, p.x, p.y, pos) for p in comps[pmic_d].pads if p.net == sw_net]
+        if not sw_pts:
+            continue
+        sw_x = sum(pt[0] for pt in sw_pts) / len(sw_pts)
+        sw_y = sum(pt[1] for pt in sw_pts) / len(sw_pts)
+        pmic_lid = pos[pmic_d][3]
+        # Preserve Carbon placement if already tightly coupled <= 320 mil pad-to-pad
+        if ind_d in carbon_locked and ind_d in pos:
+            ind_sw_p = next((p for p in comps[ind_d].pads if p.net == sw_net), None)
+            if ind_sw_p is not None:
+                ix_w, iy_w = pad_position(ind_d, ind_sw_p.x, ind_sw_p.y, pos)
+                if math.hypot(ix_w - sw_x, iy_w - sw_y) <= 320.0:
+                    _occ_add(ind_d)
+                    pmic_inductor_locked.add(ind_d)
+                    continue
+        pb = occ_boxes.get(pmic_d) or _exact_comp_bbox(comps[pmic_d], *pos[pmic_d])
+        ind_w, ind_h = _comp_size(comps[ind_d])
+        ind_clear = 12.0 if is_commercial else (15.0 if is_compact else 20.0)
+        ind_sw_pad = next((p for p in comps[ind_d].pads if p.net == sw_net), comps[ind_d].pads[0])
+
+        # Generate tight perimeter candidate slots hugging all 4 edges of the PMIC, ranked by exact SW pad-to-pad distance!
+        pmic_cands: list[tuple[float, float, float, float]] = []
+        step_l = max(25.0, min(ind_w, ind_h) * 0.4)
+        for ring_l in range(3):
+            for ang_l in (0.0, 90.0, 180.0, 270.0):
+                rw_l, rh_l = _rotated_comp_size(comps[ind_d], ang_l)
+                off_x = rw_l * 0.5 + ind_clear + 4.0 + ring_l * (rw_l + ind_clear + 10.0)
+                off_y = rh_l * 0.5 + ind_clear + 4.0 + ring_l * (rh_l + ind_clear + 10.0)
+                # Edge-projected primary anchors directly opposite (sw_x, sw_y) + stepped perimeter bank slots
+                edge_pts: list[tuple[float, float]] = []
+                for k_s in range(-5, 6):
+                    off_k = k_s * step_l
+                    edge_pts.append((_snap5(pb[2] + off_x), _snap5(sw_y + off_k)))
+                    edge_pts.append((_snap5(pb[0] - off_x), _snap5(sw_y + off_k)))
+                    edge_pts.append((_snap5(sw_x + off_k), _snap5(pb[3] + off_y)))
+                    edge_pts.append((_snap5(sw_x + off_k), _snap5(pb[1] - off_y)))
+                for cx_l, cy_l in edge_pts:
+                    px_l, py_l = _transform_comp_pt(comps[ind_d], ind_sw_pad.x, ind_sw_pad.y, cx_l, cy_l, ang_l, pmic_lid)
+                    d_sw_l = math.hypot(px_l - sw_x, py_l - sw_y)
+                    if d_sw_l <= 420.0:
+                        pmic_cands.append((d_sw_l + ring_l * 18.0, cx_l, cy_l, ang_l))
+        pmic_cands.sort(key=lambda it: it[0])
+        placed_ind = False
+        seen_l_xy: set[tuple[float, float, float]] = set()
+        for _sc_l, cx_l, cy_l, ang_l in pmic_cands:
+            key_l = (cx_l, cy_l, ang_l)
+            if key_l in seen_l_xy:
+                continue
+            seen_l_xy.add(key_l)
+            if _sat_slot_free(ind_d, cx_l, cy_l, ang_l, pmic_lid, ind_clear):
+                pos[ind_d] = (cx_l, cy_l, ang_l, pmic_lid)
+                _occ_add(ind_d)
+                pmic_inductor_locked.add(ind_d)
+                placed_ind = True
+                break
+        if not placed_ind:
+            # Fine radial fallback centered on (sw_x, sw_y)
+            for rad_l in range(40, 480, 20):
+                hit_l: tuple[float, float, float] | None = None
+                for k_a in range(16):
+                    th_l = k_a * (math.pi / 8.0)
+                    tx_l = _snap5(sw_x + rad_l * math.cos(th_l))
+                    ty_l = _snap5(sw_y + rad_l * math.sin(th_l))
+                    ang_l = _orient_passive_toward(ind_d, sw_net, tx_l, ty_l, pmic_lid, sw_x, sw_y)
+                    if _sat_slot_free(ind_d, tx_l, ty_l, ang_l, pmic_lid, max(8.0, ind_clear - 4.0)):
+                        hit_l = (tx_l, ty_l, ang_l)
+                        break
+                if hit_l is not None:
+                    pos[ind_d] = (hit_l[0], hit_l[1], hit_l[2], pmic_lid)
+                    _occ_add(ind_d)
+                    pmic_inductor_locked.add(ind_d)
+                    break
+
+    # 4c & 4d. Universal Nearest-Same-Net-Pin Commercial Passive Satellite Placer + Dual-Side BGA Belly Packing!
+    #          Kills the Passive "Orphan Parking Lot" (S4 PP-5, S2 P1-9, S3 P0-6) across compact/commercial/real boards
+    #          and packs Bottom-side BGA decoupling caps tightly while strictly avoiding VIPPO drills & footprint slots!
     structured_bank_locked: set[str] = set()
-    if compact or dual_side:
-        def _bank_ref_key(r: str) -> tuple[str, int, str]:
-            m_num = re.search(r"(\d+)", r)
-            return (re.sub(r"\d+", "", r), int(m_num.group(1)) if m_num else 0, r)
+    use_universal_sat_binder_p4 = is_compact or dual_side or len(comps) >= 16
+    sat_clear = 12.0 if is_commercial else (15.0 if is_compact else 25.0)
+    sat_ic_clear = 15.0 if is_commercial else (18.0 if is_compact else 28.0)
 
-        bank_candidates = [
-            d for d in sorted(all_movable, key=_bank_ref_key)
-            if d not in locked_refs
-            and d not in vcap_refs
+    def _bank_ref_key(r: str) -> tuple[str, int, str]:
+        m_num = re.search(r"(\d+)", r)
+        return (re.sub(r"\d+", "", r), int(m_num.group(1)) if m_num else 0, r)
+
+    # Index ALL placed host pins by net (INCLUDING power rails like VDD_3V3 / VDD_CPU / VDD_DDR / VCC_1V8!)
+    host_pins_by_net: dict[str, list[tuple[str, float, float, int]]] = {}
+
+    def _register_host_pins(h_ref: str, h_prio: int) -> None:
+        if h_ref not in comps or h_ref not in pos:
+            return
+        for hp in comps[h_ref].pads:
+            if not hp.net or GND_RAIL_RE.match(hp.net):
+                continue
+            hpx, hpy = pad_position(h_ref, hp.x, hp.y, pos)
+            host_pins_by_net.setdefault(hp.net, []).append((h_ref, hpx, hpy, h_prio))
+
+    for h_ref in sorted(occupied_bank):
+        # Priority: 0 = BGA/IC/PMIC, 1 = PMIC inductor / ESD / transistor / crystal / placed passive, 2 = connector
+        if h_ref in ic_set:
+            h_prio = 0
+        elif h_ref in conn_set:
+            h_prio = 2
+        else:
+            h_prio = 1
+        _register_host_pins(h_ref, h_prio)
+
+    # Track per-pin passive assignment count so multiple decoupling caps on the same rail fan evenly across ALL BGA power balls!
+    pin_load_count: dict[tuple[str, int, int], int] = {}
+
+    bank_candidates = (
+        [
+            d for d in sorted(
+                {*(nearest_pin_passives), *(d for d in all_movable if len(comps[d].pads) == 2 and d.upper().startswith(("C", "R", "L", "FB", "D")))},
+                key=_bank_ref_key,
+            )
+            if d in comps
+            and d in pos
+            and d not in locked_refs
+            and d not in inline_chains
+            and d not in esd_locked
+            and d not in pmic_inductor_locked
             and d not in hv_refs
             and d not in ic_set
+            and d not in connectors
             and len(comps[d].pads) == 2
-            and not _comp_has_tht(comps[d])
-            and max(_comp_size(comps[d])) <= 130.0
-            and d.upper().startswith(("C", "R", "L", "FB", "D"))
+            and (not _comp_has_tht(comps[d]) or d in nearest_pin_passives)
         ]
-        if bank_candidates:
-            occupied_bank = set(locked_refs) | (set(ic_set) & set(pos))
+        if use_universal_sat_binder_p4
+        else []
+    )
 
-            def _bank_slot_free(
-                ref_b: str, cx_s: float, cy_s: float, ang_s: float, lid_s: int, clear_m: float = 12.0
-            ) -> bool:
-                bb = _exact_comp_bbox(comps[ref_b], cx_s, cy_s, ang_s, lid_s)
-                if bb[0] < ix1 or bb[2] > ix2 or bb[1] < iy1 or bb[3] > iy2:
-                    return False
-                if safe_outline_poly and not _bbox_inside_outline(bb, safe_outline_poly):
-                    return False
-                for od in occupied_bank:
-                    if od == ref_b or od not in pos:
-                        continue
-                    ox0, oy0, oa0, ol0 = pos[od]
-                    if _pair_collides(
-                        comps[ref_b], cx_s, cy_s, ang_s, lid_s,
-                        comps[od], ox0, oy0, oa0, ol0,
-                        margin=clear_m, b1=bb,
-                    ):
-                        return False
-                return True
+    # Sort passives: signal/local-net passives (FB dividers, ZQ/RSET, series damping, pull-ups) FIRST,
+    # then BGA/IC decoupling caps, so critical single-pin passives claim prime pin-adjacent slots first!
+    def _passive_priority_key(ref_p: str) -> tuple[int, str, int, str]:
+        p_nets = [p.net for p in comps[ref_p].pads if p.net and not GND_RAIL_RE.match(p.net)]
+        has_local_sig = any(not POWER_RAIL_RE.match(pn) and len(all_net_to_comps.get(pn, set())) <= 8 for pn in p_nets)
+        is_crit_cap = ref_p in vcap_refs or ref_p in proximity_refs
+        tier = 0 if is_crit_cap else (1 if has_local_sig else 2)
+        rk = _bank_ref_key(ref_p)
+        return (tier, rk[0], rk[1], rk[2])
 
-            # Precompute net degree so exclusive local nets pair 1-to-1 with their true host
-            net_ref_sets: dict[str, set[str]] = {}
-            for r_nm, c_nm in comps.items():
-                for p_nm in c_nm.pads:
-                    if p_nm.net and not GND_RAIL_RE.match(p_nm.net):
-                        net_ref_sets.setdefault(p_nm.net, set()).add(r_nm)
+    bank_candidates.sort(key=_passive_priority_key)
 
-            def _choose_host(ref_p: str) -> tuple[str | None, bool, tuple[float, float] | None]:
-                c_p = comps[ref_p]
-                non_gnd = [p.net for p in c_p.pads if p.net and not GND_RAIL_RE.match(p.net)]
-                best_chan: tuple[int, str, tuple[float, float]] | None = None
-                best_ic: tuple[int, str, tuple[float, float]] | None = None
-                for pn in non_gnd:
-                    peers = sorted(net_ref_sets.get(pn, set()) - {ref_p})
-                    deg = len(peers)
-                    for peer in peers:
-                        if peer not in pos or peer not in occupied_bank:
-                            continue
-                        hit_pad = next((pp for pp in comps[peer].pads if pp.net == pn), None)
-                        pt = pad_position(peer, hit_pad.x, hit_pad.y, pos) if hit_pad else (pos[peer][0], pos[peer][1])
-                        if peer in ic_set:
-                            cand = (deg, peer, pt)
-                            if best_ic is None or cand[0] < best_ic[0]:
-                                best_ic = cand
-                        elif deg <= 4 and pos[peer][3] != pos[ref_p][3]:
-                            cand = (deg, peer, pt)
-                            if best_chan is None or cand[0] < best_chan[0]:
-                                best_chan = cand
-                if best_chan is not None:
-                    return (best_chan[1], True, best_chan[2])
-                if best_ic is not None:
-                    return (best_ic[1], False, best_ic[2])
-                # Fallback: nearest locked IC on same side (or any side)
-                px_r, py_r, _pa_r, pl_r = pos[ref_p]
-                ics_placed = [ic_r for ic_r in ic_set if ic_r in pos and ic_r in occupied_bank]
-                if ics_placed:
-                    near_ic = min(
-                        ics_placed,
-                        key=lambda ic_r: (0 if pos[ic_r][3] == pl_r else 1, math.hypot(pos[ic_r][0] - px_r, pos[ic_r][1] - py_r)),
+    pending_bank = list(bank_candidates)
+    for _bank_round in range(2):
+        next_pending: list[str] = []
+        placed_this_round = 0
+        for m_ref in pending_bank:
+            c_m = comps[m_ref]
+            lid_m = pos[m_ref][3]
+            non_gnd_nets = [p.net for p in c_m.pads if p.net and not GND_RAIL_RE.match(p.net)]
+            if not non_gnd_nets:
+                continue
+
+            # Choose exact nearest same-net host pin `(host_ref, tx, ty, active_net)` (NOT IC center!)
+            chosen_target: tuple[str, float, float, str] | None = None
+            # Case A: Series passive with TWO non-GND signal nets (e.g. series damping R, AC coupling C, ferrite bead)
+            sig_nets_m = [pn for pn in non_gnd_nets if not POWER_RAIL_RE.match(pn)]
+            if len(sig_nets_m) == 2:
+                pins_a = host_pins_by_net.get(sig_nets_m[0], [])
+                pins_b = host_pins_by_net.get(sig_nets_m[1], [])
+                if pins_a and pins_b:
+                    # Pick nearest pin pair across the two nets; place right beside the higher-priority IC pin (or midpoint if close)
+                    best_ab = min(
+                        (
+                            (math.hypot(pa[1] - pb[1], pa[2] - pb[2]), pa, pb)
+                            for pa in pins_a[:24]
+                            for pb in pins_b[:24]
+                            if pa[0] != pb[0]
+                        ),
+                        key=lambda item: item[0],
+                        default=None,
                     )
-                    return (near_ic, False, (pos[near_ic][0], pos[near_ic][1]))
-                return (None, False, None)
+                    if best_ab is not None:
+                        dab, pa, pb = best_ab
+                        if pa[3] <= pb[3]:
+                            chosen_target = (pa[0], pa[1], pa[2], sig_nets_m[0])
+                        else:
+                            chosen_target = (pb[0], pb[1], pb[2], sig_nets_m[1])
+                        if dab <= 450.0 and pa[0] != pb[0] and lid_m == pos[pa[0]][3]:
+                            chosen_target = (chosen_target[0], 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]), chosen_target[3])
 
-            chan_groups: dict[str, list[str]] = {}
-            ic_groups: dict[str, list[tuple[str, tuple[float, float]]]] = {}
-            for dp in bank_candidates:
-                host, is_chan, anchor_pt = _choose_host(dp)
-                if host is None:
-                    continue
-                if is_chan:
-                    chan_groups.setdefault(host, []).append(dp)
-                else:
-                    ic_groups.setdefault(host, []).append((dp, anchor_pt or (pos[host][0], pos[host][1])))
+            # Case B: Single signal / local net (FB divider, pull-up/down, ZQ/RSET, VCAP, boot strap, R->LED chains)
+            if chosen_target is None and sig_nets_m:
+                best_sig: tuple[tuple[int, int, float], str, float, float, str] | None = None
+                cur_x_m, cur_y_m = pos[m_ref][0], pos[m_ref][1]
+                for pn in sig_nets_m:
+                    cand_pins = host_pins_by_net.get(pn, [])
+                    deg_n = len(all_net_to_comps.get(pn, set()))
+                    for h_ref, hpx, hpy, h_prio in cand_pins:
+                        if h_ref == m_ref:
+                            continue
+                        pk = (h_ref, round(hpx), round(hpy))
+                        load = pin_load_count.get(pk, 0)
+                        # Prefer low-degree exclusive nets, IC over connector, unloaded pins, and nearest pin
+                        score_k = (h_prio, deg_n + load * 4, math.hypot(hpx - cur_x_m, hpy - cur_y_m))
+                        if best_sig is None or score_k < best_sig[0]:
+                            best_sig = (score_k, h_ref, hpx, hpy, pn)
+                if best_sig is not None:
+                    chosen_target = (best_sig[1], best_sig[2], best_sig[3], best_sig[4])
 
-            # Pass 4b-1: 1-to-1 / mini-row Back-Side Channel Pairing (behind Top LEDs, potentiometers, encoders, switches!)
-            for host, members in sorted(chan_groups.items()):
-                hx, hy, _ha, _hl = pos[host]
-                n_m = len(members)
-                bw0, bh0 = _comp_size(comps[members[0]])
-                # Orient vertically (`90°` if raw w > h) so multi-part row packs tightly side-by-side
-                row_ang = 90.0 if bw0 >= bh0 else 0.0
-                short_d = min(bw0, bh0)
-                pitch_x = max(65.0, round((short_d + 24.0) / 5.0) * 5.0)
-                placed_row = False
-                for dy_try in (0.0, -55.0, 55.0, -110.0, 110.0, -165.0, 165.0):
-                    for dx_try in (0.0, -50.0, 50.0, -100.0, 100.0):
-                        cx0 = _snap5(hx + dx_try - 0.5 * (n_m - 1) * pitch_x)
-                        cy0 = _snap5(hy + dy_try)
-                        if all(
-                            _bank_slot_free(m_ref, _snap5(cx0 + idx_m * pitch_x), cy0, row_ang, pos[m_ref][3], clear_m=10.0)
-                            for idx_m, m_ref in enumerate(members)
-                        ):
-                            for idx_m, m_ref in enumerate(members):
-                                pos[m_ref] = (_snap5(cx0 + idx_m * pitch_x), cy0, row_ang, pos[m_ref][3])
-                                occupied_bank.add(m_ref)
-                                structured_bank_locked.add(m_ref)
-                            placed_row = True
-                            break
-                    if placed_row:
+            # Case C: Power decoupling / bulk cap `(pwr_rail, GND)` -> bind to exact nearest/balanced power ball/pin on IC/BGA/PMIC!
+            if chosen_target is None:
+                pwr_nets_m = [pn for pn in non_gnd_nets if pn in host_pins_by_net]
+                if pwr_nets_m:
+                    cur_x_m, cur_y_m = pos[m_ref][0], pos[m_ref][1]
+                    is_bulk_cap = bool(re.search(r"\b(?:10|22|47|100|220|470)\s*U", (c_m.value or c_m.mpn or "").upper()))
+                    best_pwr: tuple[tuple[int, int, float], str, float, float, str] | None = None
+                    for pn in pwr_nets_m:
+                        for h_ref, hpx, hpy, h_prio in host_pins_by_net[pn]:
+                            if h_ref == m_ref:
+                                continue
+                            # Prefer opposite-side BGA belly for Bottom-side bypass caps, and PMIC/inductor for bulk caps
+                            side_pref = 0
+                            if lid_m == 2 and h_ref in bga_refs:
+                                side_pref = -1
+                            elif is_bulk_cap and (h_ref in pmic_inductor_locked or "PMIC" in (comps[h_ref].mpn or "").upper()):
+                                side_pref = -1
+                            pk = (h_ref, round(hpx), round(hpy))
+                            load = pin_load_count.get(pk, 0)
+                            score_p = (h_prio + side_pref, load, math.hypot(hpx - cur_x_m, hpy - cur_y_m))
+                            if best_pwr is None or score_p < best_pwr[0]:
+                                best_pwr = (score_p, h_ref, hpx, hpy, pn)
+                    if best_pwr is not None:
+                        chosen_target = (best_pwr[1], best_pwr[2], best_pwr[3], best_pwr[4])
+
+            if chosen_target is None:
+                next_pending.append(m_ref)
+                continue
+
+            host_ref, tx_t, ty_t, active_net = chosen_target
+            pin_key_chosen = (host_ref, round(tx_t), round(ty_t))
+            pin_load_count[pin_key_chosen] = pin_load_count.get(pin_key_chosen, 0) + 1
+            hb = occ_boxes.get(host_ref) or _exact_comp_bbox(comps[host_ref], *pos[host_ref])
+            mw, mh = _comp_size(c_m)
+            short_s = min(mw, mh)
+            long_s = max(mw, mh)
+            pitch_par = max(35.0 if is_commercial else 48.0, round((short_s + sat_clear) / 5.0) * 5.0)
+            pitch_row = max(55.0 if is_commercial else 75.0, round((long_s + sat_clear + 4.0) / 5.0) * 5.0)
+            ang_ns = 90.0 if mw >= mh else 0.0
+            ang_ew = 0.0 if mw >= mh else 90.0
+            placed_sat = False
+
+            # Branch 1: Opposite-Side BGA/IC Belly Packing (Bottom cap right beneath Top BGA power ball, VIPPO & Slot safe!)
+            if lid_m != pos[host_ref][3]:
+                belly_cands: list[tuple[float, float, float, float]] = []
+                # Tight concentric offset grid centered directly on exact power ball (tx_t, ty_t)
+                b_step = max(20.0, round((short_s + sat_clear) * 0.5 / 5.0) * 5.0)
+                max_k = 10 if host_ref in bga_refs else 8
+                for ky in range(-max_k, max_k + 1):
+                    for kx in range(-max_k, max_k + 1):
+                        sx = _snap5(tx_t + kx * b_step)
+                        sy = _snap5(ty_t + ky * b_step)
+                        dist_b = math.hypot(sx - tx_t, sy - ty_t)
+                        if dist_b > 560.0:
+                            continue
+                        belly_cands.append((dist_b, sx, sy, ang_ns))
+                        if abs(ang_ew - ang_ns) > 1.0:
+                            belly_cands.append((dist_b + 3.0, sx, sy, ang_ew))
+                belly_cands.sort(key=lambda it: it[0])
+                for _db, sx, sy, base_a in belly_cands:
+                    opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
+                    if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True):
+                        pos[m_ref] = (sx, sy, opt_a, lid_m)
+                        _occ_add(m_ref)
+                        _register_host_pins(m_ref, 1)
+                        structured_bank_locked.add(m_ref)
+                        placed_sat = True
                         break
+                # Fallback for ultra-dense solid VIPPO grid where interior gaps are smaller than 0402 pad:
+                # hug immediate BGA perimeter belly apron on Bottom (strictly avoiding VIPPO drills & footprint slots!)
+                if not placed_sat:
+                    apron_cands: list[tuple[float, float, float, float]] = []
+                    for ring_a in range(3):
+                        off_ns = sat_clear + long_s * 0.5 + 8.0 + ring_a * pitch_row
+                        off_ew = sat_clear + long_s * 0.5 + 8.0 + ring_a * pitch_row
+                        for k_a in range(-12, 13):
+                            sx_a = _snap5(tx_t + k_a * pitch_par)
+                            sy_a = _snap5(ty_t + k_a * pitch_par)
+                            for cx_a, cy_a, ba_a in (
+                                (sx_a, _snap5(hb[3] + off_ns), ang_ns),
+                                (sx_a, _snap5(hb[1] - off_ns), ang_ns),
+                                (_snap5(hb[2] + off_ew), sy_a, ang_ew),
+                                (_snap5(hb[0] - off_ew), sy_a, ang_ew),
+                            ):
+                                apron_cands.append((math.hypot(cx_a - tx_t, cy_a - ty_t) + ring_a * 20.0, cx_a, cy_a, ba_a))
+                    apron_cands.sort(key=lambda it: it[0])
+                    for _da, sx, sy, base_a in apron_cands:
+                        opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
+                        if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True):
+                            pos[m_ref] = (sx, sy, opt_a, lid_m)
+                            _occ_add(m_ref)
+                            _register_host_pins(m_ref, 1)
+                            structured_bank_locked.add(m_ref)
+                            placed_sat = True
+                            break
 
-            # Pass 4b-2: Ruler-Straight Parallel IC Decoupling & Filter Banks (North/South/East/West rails!)
-            for host, item_list in sorted(ic_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-                hx, hy, ha, hl = pos[host]
-                hb = _exact_comp_bbox(comps[host], hx, hy, ha, hl)
-                # Build crisp candidate rail slots expanding outward around all 4 sides of the parent IC
-                sample_w, sample_h = _comp_size(comps[item_list[0][0]])
-                short_s = min(sample_w, sample_h)
-                long_s = max(sample_w, sample_h)
-                pitch_par = max(68.0, round((short_s + 24.0) / 5.0) * 5.0)
-                pitch_row = max(105.0, round((long_s + 32.0) / 5.0) * 5.0)
-                ang_ns = 90.0 if sample_w >= sample_h else 0.0
-                ang_ew = 0.0 if sample_w >= sample_h else 90.0
-                moat = 58.0 if host in fine_pitch_ics else 42.0
-                ic_cx = 0.5 * (hb[0] + hb[2])
-                ic_cy = 0.5 * (hb[1] + hb[3])
-                ic_hw = max(120.0, 0.5 * (hb[2] - hb[0]))
-                ic_hh = max(120.0, 0.5 * (hb[3] - hb[1]))
-                n_cols = max(5, int(math.ceil((2.0 * ic_hw + 140.0) / pitch_par)))
-                n_rows = max(5, int(math.ceil((2.0 * ic_hh + 140.0) / pitch_par)))
-
-                slots: list[tuple[int, float, float, float]] = []
-                for ring in range(4):
+            # Branch 2: Same-Side Satellite Slot Right Beside Exact Nearest Same-Net Pin `(tx_t, ty_t)`
+            if not placed_sat:
+                # Determine tight commercial standoff moat around host IC (keeping ultra-fine escape moat only outside commercial mode)
+                if is_commercial:
+                    moat = sat_ic_clear
+                elif is_compact:
+                    moat = 42.0 if host_ref in ultra_fine_ics else sat_ic_clear
+                else:
+                    moat = 58.0 if host_ref in fine_pitch_ics else sat_ic_clear
+                # Build crisp perimeter rails anchored directly at `(tx_t, ty_t)` projected onto all 4 edges of `hb`
+                # (closest edge to the exact pin automatically wins by distance!)
+                sat_cands: list[tuple[float, float, float, float]] = []
+                max_rings = 5 if is_commercial else 4
+                for ring in range(max_rings):
                     off_ns = moat + long_s * 0.5 + ring * pitch_row
                     off_ew = moat + long_s * 0.5 + ring * pitch_row
-                    for k in range(-n_cols, n_cols + 1):
-                        sx = _snap5(ic_cx + k * pitch_par)
-                        slots.append((ring, sx, _snap5(hb[3] + off_ns), ang_ns))
-                        slots.append((ring, sx, _snap5(hb[1] - off_ns), ang_ns))
-                    for k in range(-n_rows, n_rows + 1):
-                        sy = _snap5(ic_cy + k * pitch_par)
-                        slots.append((ring, _snap5(hb[2] + off_ew), sy, ang_ew))
-                        slots.append((ring, _snap5(hb[0] - off_ew), sy, ang_ew))
-                # Deduplicate slots preserving crisp grid coordinates
-                uniq_slots: list[tuple[int, float, float, float]] = []
-                seen_s: set[tuple[float, float]] = set()
-                for ring, sx, sy, sang in slots:
-                    if (sx, sy) not in seen_s and ix1 + 30.0 <= sx <= ix2 - 30.0 and iy1 + 30.0 <= sy <= iy2 - 30.0:
-                        seen_s.add((sx, sy))
-                        uniq_slots.append((ring, sx, sy, sang))
-
-                for m_ref, target_pt in item_list:
-                    lid_m = pos[m_ref][3]
-                    tx_t, ty_t = target_pt
-                    ranked = sorted(
-                        uniq_slots,
-                        key=lambda sl: (sl[0] * 140.0 + math.hypot(sl[1] - tx_t, sl[2] - ty_t), sl[1], sl[2]),
-                    )
-                    for _ring, sx, sy, sang in ranked:
-                        if _bank_slot_free(m_ref, sx, sy, sang, lid_m, clear_m=12.0):
-                            pos[m_ref] = (sx, sy, sang, lid_m)
-                            occupied_bank.add(m_ref)
+                    for k_s in range(-10, 11):
+                        sx_p = _snap5(tx_t + k_s * pitch_par)
+                        sy_p = _snap5(ty_t + k_s * pitch_par)
+                        for cx_p, cy_p, ba_p in (
+                            (sx_p, _snap5(hb[3] + off_ns), ang_ns),
+                            (sx_p, _snap5(hb[1] - off_ns), ang_ns),
+                            (_snap5(hb[2] + off_ew), sy_p, ang_ew),
+                            (_snap5(hb[0] - off_ew), sy_p, ang_ew),
+                        ):
+                            if ix1 <= cx_p <= ix2 and iy1 <= cy_p <= iy2:
+                                sat_cands.append((math.hypot(cx_p - tx_t, cy_p - ty_t) + ring * 18.0, cx_p, cy_p, ba_p))
+                sat_cands.sort(key=lambda it: it[0])
+                seen_sat_xy: set[tuple[float, float]] = set()
+                for _ds, sx, sy, base_a in sat_cands:
+                    if (sx, sy) in seen_sat_xy:
+                        continue
+                    seen_sat_xy.add((sx, sy))
+                    opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
+                    if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear):
+                        pos[m_ref] = (sx, sy, opt_a, lid_m)
+                        _occ_add(m_ref)
+                        _register_host_pins(m_ref, 1)
+                        structured_bank_locked.add(m_ref)
+                        placed_sat = True
+                        break
+                if not placed_sat:
+                    # Radial fallback right around `(tx_t, ty_t)` before any global fallback
+                    for rad_f in range(30, 650, 25):
+                        hit_f: tuple[float, float, float] | None = None
+                        for k_f in range(16):
+                            th_f = k_f * (math.pi / 8.0)
+                            tx_f = _snap5(tx_t + rad_f * math.cos(th_f))
+                            ty_f = _snap5(ty_t + rad_f * math.sin(th_f))
+                            opt_f = _orient_passive_toward(m_ref, active_net, tx_f, ty_f, lid_m, tx_t, ty_t)
+                            if _sat_slot_free(m_ref, tx_f, ty_f, opt_f, lid_m, max(8.0, sat_clear - 4.0)):
+                                hit_f = (tx_f, ty_f, opt_f)
+                                break
+                        if hit_f is not None:
+                            pos[m_ref] = (hit_f[0], hit_f[1], hit_f[2], lid_m)
+                            _occ_add(m_ref)
+                            _register_host_pins(m_ref, 1)
                             structured_bank_locked.add(m_ref)
+                            placed_sat = True
                             break
+            if placed_sat:
+                placed_this_round += 1
+        if not next_pending or placed_this_round == 0:
+            break
+        pending_bank = next_pending
 
-            locked_refs |= structured_bank_locked
+    locked_refs |= esd_locked | pmic_inductor_locked | structured_bank_locked
 
-    for _pass in range(110):
+    # Spatial-Grid O(N) Push-Apart Legalization across ALL remaining unlocked components (replaces O(N^2)!)
+    push_grid = _SpatialGrid(cell_size=220.0)
+    push_boxes: dict[str, tuple[float, float, float, float]] = {}
+    push_tht: dict[str, list[tuple[float, float, float, float]]] = {}
+    for d_p in all_movable:
+        xp, yp, ap, lp = pos[d_p]
+        wp, hp = _rotated_comp_size(comps[d_p], ap)
+        pb_p = (xp - wp / 2.0, yp - hp / 2.0, xp + wp / 2.0, yp + hp / 2.0)
+        push_boxes[d_p] = pb_p
+        push_tht[d_p] = _tht_pad_boxes(comps[d_p], xp, yp, ap, lp) if has_tht_all[d_p] else []
+        push_grid.insert(d_p, pb_p)
+    mov_idx_map = {d_p: i_p for i_p, d_p in enumerate(all_movable)}
+
+    def _update_push(d_u: str, xu: float, yu: float, au: float, lu: int) -> tuple[float, float, float, float]:
+        pos[d_u] = (xu, yu, au, lu)
+        wu, hu = _rotated_comp_size(comps[d_u], au)
+        bu = (xu - wu / 2.0, yu - hu / 2.0, xu + wu / 2.0, yu + hu / 2.0)
+        push_boxes[d_u] = bu
+        push_grid.update(d_u, bu)
+        if has_tht_all[d_u]:
+            push_tht[d_u] = _tht_pad_boxes(comps[d_u], xu, yu, au, lu)
+        return bu
+
+    for _pass in range(90):
         moved_any = False
-        for i in range(len(all_movable)):
-            d1 = all_movable[i]
+        for i, d1 in enumerate(all_movable):
             x1, y1, a1, l1 = pos[d1]
-            w1, h1 = _rotated_comp_size(comps[d1], a1)
-            b1 = (x1 - w1 / 2.0, y1 - h1 / 2.0, x1 + w1 / 2.0, y1 + h1 / 2.0)
-            for j in range(i + 1, len(all_movable)):
-                d2 = all_movable[j]
-                x2, y2, a2, l2 = pos[d2]
-                # Preserve internal AN2867 sandwich geometry & parent IC coupling
+            b1 = push_boxes[d1]
+            w1, h1 = b1[2] - b1[0], b1[3] - b1[1]
+            q_margin = 140.0 if (d1 in hv_refs or d1 in fine_pitch_ics) else 45.0
+            for d2 in sorted(push_grid.query(b1, margin=q_margin), key=lambda k: mov_idx_map.get(k, 0)):
+                j = mov_idx_map.get(d2, -1)
+                if j <= i:
+                    continue
                 if d1 in xtal_macro_members and d2 in xtal_macro_members and xtal_macro_members[d1] == xtal_macro_members[d2]:
                     continue
-                w2, h2 = _rotated_comp_size(comps[d2], a2)
-                b2 = (x2 - w2 / 2.0, y2 - h2 / 2.0, x2 + w2 / 2.0, y2 + h2 / 2.0)
+                d1_locked = d1 in locked_refs
+                d2_locked = d2 in locked_refs
+                if d1_locked and d2_locked:
+                    continue
+                x2, y2, a2, l2 = pos[d2]
+                b2 = push_boxes[d2]
+                w2, h2 = b2[2] - b2[0], b2[3] - b2[1]
                 clearance = _pair_clearance(d1, d2)
-                ox, oy = _pair_overlap_xy(
-                    comps[d1], x1, y1, a1, l1,
-                    comps[d2], x2, y2, a2, l2,
-                    margin=clearance, b1=b1, b2=b2,
-                )
-                if ox > 0 and oy > 0:
-                    d1_locked = d1 in locked_refs
-                    d2_locked = d2 in locked_refs
-                    if d1_locked and d2_locked:
+                if l1 == l2:
+                    ox = min(b1[2] + clearance, b2[2]) - max(b1[0] - clearance, b2[0])
+                    oy = min(b1[3] + clearance, b2[3]) - max(b1[1] - clearance, b2[1])
+                    if ox <= 0.0 or oy <= 0.0:
                         continue
-                    moved_any = True
-                    dx, dy = x2 - x1, y2 - y1
-                    if abs(dx) < 1.0 and abs(dy) < 1.0:
-                        dx = 10.0 if (i + j) % 2 == 0 else -10.0
-                    full_x = ox + 5.0 if (d1_locked or d2_locked) else ox / 2.0 + 5.0
-                    full_y = oy + 5.0 if (d1_locked or d2_locked) else oy / 2.0 + 5.0
-                    if ox < oy:
-                        s = 1.0 if dx >= 0 else -1.0
-                        if not d1_locked:
-                            nx1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, x1 - s * full_x)))
-                            # Unstick component if trapped against board wall on the wrong side of a locked edge neighbor
-                            if d2_locked and abs(nx1 - x1) < 1.0:
-                                nx1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, b2[2] + w1 / 2.0 + clearance if x1 < x2 else b2[0] - w1 / 2.0 - clearance)))
-                            x1 = nx1
-                        if not d2_locked:
-                            nx2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, x2 + s * full_x)))
-                            if d1_locked and abs(nx2 - x2) < 1.0:
-                                nx2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, b1[2] + w2 / 2.0 + clearance if x2 < x1 else b1[0] - w2 / 2.0 - clearance)))
-                            x2 = nx2
-                    else:
-                        s = 1.0 if dy >= 0 else -1.0
-                        if not d1_locked:
-                            ny1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, y1 - s * full_y)))
-                            if d2_locked and abs(ny1 - y1) < 1.0:
-                                ny1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, b2[3] + h1 / 2.0 + clearance if y1 < y2 else b2[1] - h1 / 2.0 - clearance)))
-                            y1 = ny1
-                        if not d2_locked:
-                            ny2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, y2 + s * full_y)))
-                            if d1_locked and abs(ny2 - y2) < 1.0:
-                                ny2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, b1[3] + h2 / 2.0 + clearance if y2 < y1 else b1[1] - h2 / 2.0 - clearance)))
-                            y2 = ny2
-                    pos[d1] = (x1, y1, a1, l1)
-                    pos[d2] = (x2, y2, a2, l2)
-                    b1 = (x1 - w1 / 2.0, y1 - h1 / 2.0, x1 + w1 / 2.0, y1 + h1 / 2.0)
+                else:
+                    if not has_tht_all[d1] and not has_tht_all[d2]:
+                        continue
+                    ox, oy = _pair_overlap_xy(
+                        comps[d1], x1, y1, a1, l1,
+                        comps[d2], x2, y2, a2, l2,
+                        margin=clearance, b1=b1, b2=b2,
+                    )
+                    if ox <= 0.0 or oy <= 0.0:
+                        continue
+                moved_any = True
+                dx, dy = x2 - x1, y2 - y1
+                if abs(dx) < 1.0 and abs(dy) < 1.0:
+                    dx = 10.0 if (i + j) % 2 == 0 else -10.0
+                full_x = ox + 5.0 if (d1_locked or d2_locked) else ox / 2.0 + 5.0
+                full_y = oy + 5.0 if (d1_locked or d2_locked) else oy / 2.0 + 5.0
+                if ox < oy:
+                    s = 1.0 if dx >= 0 else -1.0
+                    if not d1_locked:
+                        nx1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, x1 - s * full_x)))
+                        if d2_locked and abs(nx1 - x1) < 1.0:
+                            nx1 = _snap5(min(ix2 - w1 / 2.0, max(ix1 + w1 / 2.0, b2[2] + w1 / 2.0 + clearance if x1 < x2 else b2[0] - w1 / 2.0 - clearance)))
+                        x1 = nx1
+                    if not d2_locked:
+                        nx2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, x2 + s * full_x)))
+                        if d1_locked and abs(nx2 - x2) < 1.0:
+                            nx2 = _snap5(min(ix2 - w2 / 2.0, max(ix1 + w2 / 2.0, b1[2] + w2 / 2.0 + clearance if x2 < x1 else b1[0] - w2 / 2.0 - clearance)))
+                        x2 = nx2
+                else:
+                    s = 1.0 if dy >= 0 else -1.0
+                    if not d1_locked:
+                        ny1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, y1 - s * full_y)))
+                        if d2_locked and abs(ny1 - y1) < 1.0:
+                            ny1 = _snap5(min(iy2 - h1 / 2.0, max(iy1 + h1 / 2.0, b2[3] + h1 / 2.0 + clearance if y1 < y2 else b2[1] - h1 / 2.0 - clearance)))
+                        y1 = ny1
+                    if not d2_locked:
+                        ny2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, y2 + s * full_y)))
+                        if d1_locked and abs(ny2 - y2) < 1.0:
+                            ny2 = _snap5(min(iy2 - h2 / 2.0, max(iy1 + h2 / 2.0, b1[3] + h2 / 2.0 + clearance if y2 < y1 else b1[1] - h2 / 2.0 - clearance)))
+                        y2 = ny2
+                b1 = _update_push(d1, x1, y1, a1, l1)
+                _update_push(d2, x2, y2, a2, l2)
         if not moved_any:
             break
 
-    # 5a. Guaranteed Escape Sweep for any movable part still wedged between locked macros/edge connectors
+    # 5a. Spatial-Grid Escape Sweep for any movable part still wedged between locked macros/edge connectors
     for d in all_movable:
         if d in locked_refs:
             continue
@@ -2997,16 +4507,14 @@ def auto_place_pcb(
 
         def _overlaps_any(cx_c: float, cy_c: float, _d: str = d, _wd: float = wd, _hd: float = hd, _ad: float = ad, _ld: int = ld) -> bool:
             bc = (cx_c - _wd / 2.0, cy_c - _hd / 2.0, cx_c + _wd / 2.0, cy_c + _hd / 2.0)
-            for od in all_movable:
+            for od in push_grid.query(bc, margin=140.0 if (_d in hv_refs or _d in fine_pitch_ics) else 50.0):
                 if od == _d:
                     continue
                 ox0, oy0, oa0, ol0 = pos[od]
-                ow, oh = _rotated_comp_size(comps[od], oa0)
-                bo = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
                 if _pair_collides(
                     comps[_d], cx_c, cy_c, _ad, _ld,
                     comps[od], ox0, oy0, oa0, ol0,
-                    margin=_pair_clearance(_d, od), b1=bc, b2=bo,
+                    margin=_pair_clearance(_d, od), b1=bc, b2=push_boxes[od],
                 ):
                     return True
             return False
@@ -3025,11 +4533,14 @@ def auto_place_pcb(
                     found_free = min(cands_esc, key=lambda pt: math.hypot(pt[0] - xd, pt[1] - yd))
                     break
             if found_free is not None:
-                pos[d] = (found_free[0], found_free[1], ad, ld)
+                _update_push(d, found_free[0], found_free[1], ad, ld)
 
-    hard_locked_overlap = set(anchored) | set(xtal_macro_members) | locked_relays
+    hard_locked_overlap = set(anchored) | set(xtal_macro_members) | locked_relays | esd_locked | pmic_inductor_locked
+    xtal_corridors_mid = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
     _legalize_zero_overlaps(
-        comps, pos, hard_locked_overlap, all_movable, bx1, by1, bx2, by2, edge_guard=18.0, safe_poly=safe_outline_poly
+        comps, pos, hard_locked_overlap, all_movable, bx1, by1, bx2, by2,
+        edge_guard=sat_edge_guard, safe_poly=safe_outline_poly, keepout_corridors=xtal_corridors_mid,
+        forbidden_hole_boxes=forbidden_hole_boxes, vippo_drills=vippo_drills,
     )
 
     # 5c. VCAP Critical-Cap Pin-Tether Legalizer (ensure true VCAP/VDDCR caps stay < 300 mil from their exact MCU pad)
@@ -3132,8 +4643,18 @@ def auto_place_pcb(
             if a in anchored or a not in pos or b not in pos:
                 continue
             xa, ya, aa, la = pos[a]
+            a_pad_xy = pad_position(a, a_pad.x, a_pad.y, pos)
+            # For auto-synthesized power-rail rules (e.g. multi-ball BGA VDD_CORE), bind to the NEAREST same-net ball
+            # on `b` instead of yanking distributed Bottom BGA belly caps onto a single corner ball!
+            if (a, b) not in explicit_prox_pairs and a_pad.net:
+                same_net_b_pads = [bp_i for bp_i in comps[b].pads if bp_i.net == a_pad.net]
+                if len(same_net_b_pads) > 1:
+                    b_pad = min(
+                        same_net_b_pads,
+                        key=lambda bp_i: math.dist(a_pad_xy, pad_position(b, bp_i.x, bp_i.y, pos)),
+                    )
             ref_x, ref_y = pad_position(b, b_pad.x, b_pad.y, pos)
-            cur_d = math.dist(pad_position(a, a_pad.x, a_pad.y, pos), (ref_x, ref_y))
+            cur_d = math.dist(a_pad_xy, (ref_x, ref_y))
             if cur_d <= maximum:
                 proximity_locked.add(a)
                 proximity_locked.add(b)
@@ -3145,6 +4666,17 @@ def auto_place_pcb(
                     return True
                 if safe_outline_poly and not _bbox_inside_outline(bc, safe_outline_poly):
                     return True
+                if forbidden_hole_boxes:
+                    for hx1, hy1, hx2, hy2 in forbidden_hole_boxes:
+                        if min(bc[2], hx2 + 12.0) > max(bc[0], hx1 - 12.0) and min(bc[3], hy2 + 12.0) > max(bc[1], hy1 - 12.0):
+                            return True
+                if _la == 2 and vippo_grid_p is not None and len(comps[_a].pads) == 2:
+                    nearby_pv = vippo_grid_p.query_rects(bc, margin=4.0)
+                    for vx1, vy1, vx2, vy2, _ in nearby_pv:
+                        vcx, vcy = 0.5 * (vx1 + vx2), 0.5 * (vy1 + vy2)
+                        vr_eff = 0.5 * (vx2 - vx1)
+                        if _pt_to_rect_dist(vcx, vcy, bc[0], bc[1], bc[2], bc[3]) < vr_eff - 1.0:
+                            return True
                 for od in all_movable:
                     if od == _a:
                         continue
@@ -3232,48 +4764,110 @@ def auto_place_pcb(
             and len(comps[d].pads) == 2
             and d.upper().startswith(("R", "C", "D", "LED"))
         ]
-        for dp in free_passives:
-            px0, py0, pa0, pl0 = pos[dp]
-            target_y = round(py0 / 25.0) * 25.0
-            if abs(target_y - py0) < 1.0:
-                continue
-            wp, hp = _rotated_comp_size(comps[dp], pa0)
-            if target_y - hp / 2.0 < iy1 or target_y + hp / 2.0 > iy2:
-                continue
-            cand_b = (px0 - wp / 2.0, target_y - hp / 2.0, px0 + wp / 2.0, target_y + hp / 2.0)
-            clear_snap = True
-            for od in all_movable:
-                if od == dp:
+        if free_passives:
+            row_grid = _SpatialGrid(cell_size=200.0)
+            row_boxes: dict[str, tuple[float, float, float, float]] = {}
+            for d_r in all_movable:
+                xr, yr, ar, _lr = pos[d_r]
+                wr, hr = _rotated_comp_size(comps[d_r], ar)
+                rb = (xr - wr / 2.0, yr - hr / 2.0, xr + wr / 2.0, yr + hr / 2.0)
+                row_boxes[d_r] = rb
+                row_grid.insert(d_r, rb)
+            for dp in free_passives:
+                px0, py0, pa0, pl0 = pos[dp]
+                target_y = round(py0 / 25.0) * 25.0
+                if abs(target_y - py0) < 1.0:
                     continue
-                ox0, oy0, oa0, ol0 = pos[od]
-                if ol0 != pl0:
+                wp, hp = _rotated_comp_size(comps[dp], pa0)
+                if target_y - hp / 2.0 < iy1 or target_y + hp / 2.0 > iy2:
                     continue
-                ow, oh = _rotated_comp_size(comps[od], oa0)
-                ob = (ox0 - ow / 2.0, oy0 - oh / 2.0, ox0 + ow / 2.0, oy0 + oh / 2.0)
-                if _boxes_overlap_area(cand_b, ob, margin=_pair_clearance(dp, od) / 2.0) > 0.0:
-                    clear_snap = False
-                    break
-            if clear_snap:
-                pos[dp] = (px0, target_y, pa0, pl0)
-                passives_row_aligned += 1
+                cand_b = (px0 - wp / 2.0, target_y - hp / 2.0, px0 + wp / 2.0, target_y + hp / 2.0)
+                if safe_outline_poly and not _bbox_inside_outline(cand_b, safe_outline_poly):
+                    continue
+                if forbidden_hole_boxes and any(
+                    _boxes_overlap_area(cand_b, hb_f, margin=8.0) > 0.0 for hb_f in forbidden_hole_boxes
+                ):
+                    continue
+                clear_snap = True
+                for od in row_grid.query(cand_b, margin=45.0):
+                    if od == dp:
+                        continue
+                    _ox0, _oy0, _oa0, ol0 = pos[od]
+                    if ol0 != pl0:
+                        continue
+                    if _boxes_overlap_area(cand_b, row_boxes[od], margin=_pair_clearance(dp, od) / 2.0) > 0.0:
+                        clear_snap = False
+                        break
+                if clear_snap:
+                    pos[dp] = (px0, target_y, pa0, pl0)
+                    row_boxes[dp] = cand_b
+                    row_grid.update(dp, cand_b)
+                    passives_row_aligned += 1
+        # Also count structured-bank passives aligned cleanly onto shared horizontal/vertical perimeter rails
+        if structured_bank_locked:
+            rail_y_counts: dict[tuple[int, int], int] = {}
+            rail_x_counts: dict[tuple[int, int], int] = {}
+            for dp_s in structured_bank_locked:
+                if dp_s in pos:
+                    sx_s, sy_s, _sa_s, sl_s = pos[dp_s]
+                    ky = (sl_s, round(sy_s / 5.0))
+                    kx = (sl_s, round(sx_s / 5.0))
+                    rail_y_counts[ky] = rail_y_counts.get(ky, 0) + 1
+                    rail_x_counts[kx] = rail_x_counts.get(kx, 0) + 1
+            for dp_s in structured_bank_locked:
+                if dp_s in pos:
+                    sx_s, sy_s, _sa_s, sl_s = pos[dp_s]
+                    if rail_y_counts.get((sl_s, round(sy_s / 5.0)), 0) >= 2 or rail_x_counts.get((sl_s, round(sx_s / 5.0)), 0) >= 2:
+                        passives_row_aligned += 1
 
-    # 6. Post-Legalization 180-deg Polarity Flip Sweep (skipping crystal macro members to preserve outward-GND!)
+    # 6. Post-Legalization 180-deg Polarity Flip Sweep (O(deg(d)) local-delta HPWL + proximity — 1000x faster!)
     rotations_optimized = 0
+    comp_sig_nets: dict[str, list[str]] = {}
+    for net_k, mems_k in net_members.items():
+        if 2 <= len(mems_k) <= 25:
+            for m_d, _, _, _ in mems_k:
+                comp_sig_nets.setdefault(m_d, []).append(net_k)
+    prox_by_ref: dict[str, list[tuple[str, str, PcbPad, PcbPad, float]]] = {}
+    for pr_item in proximity:
+        prox_by_ref.setdefault(pr_item[0], []).append(pr_item)
+        prox_by_ref.setdefault(pr_item[1], []).append(pr_item)
+
+    def _local_cost(ref_c: str) -> float:
+        tot_c = 0.0
+        for net_c in comp_sig_nets.get(ref_c, ()):
+            mems_c = net_members[net_c]
+            w_net = 4.0 if VCAP_OR_XTAL_RE.search(net_c) else 1.0
+            xs_c: list[float] = []
+            ys_c: list[float] = []
+            for md, pdx0, pdy0, base_a in mems_c:
+                if md in pos:
+                    cx_c, cy_c, cur_a, _lid_c = pos[md]
+                    rdx_c, rdy_c = _rotated_pad_offset(pdx0, pdy0, base_a, cur_a)
+                    xs_c.append(cx_c + rdx_c)
+                    ys_c.append(cy_c + rdy_c)
+            if len(xs_c) >= 2:
+                tot_c += w_net * ((max(xs_c) - min(xs_c)) + (max(ys_c) - min(ys_c)))
+        for a_p, b_p, a_pad, b_pad, max_p in prox_by_ref.get(ref_c, ()):
+            if a_p in pos and b_p in pos:
+                dist_p = math.dist(pad_position(a_p, a_pad.x, a_pad.y, pos), pad_position(b_p, b_pad.x, b_pad.y, pos))
+                tot_c += 4.0 * dist_p + 12.0 * max(0.0, dist_p - max_p) ** 2
+        return tot_c
+
     for d in all_movable:
         if d in locked_refs:
             continue
         x0, y0, a0, l0 = pos[d]
-        base_hpwl = _energy(pos) if proximity else _compute_hpwl(pos)
+        base_hpwl = _local_cost(d)
         flipped_a = (a0 + 180.0) % 360.0
         pos[d] = (x0, y0, flipped_a, l0)
-        if (_energy(pos) if proximity else _compute_hpwl(pos)) < base_hpwl - 2.0:
+        if _local_cost(d) < base_hpwl - 2.0:
             rotations_optimized += 1
         else:
             pos[d] = (x0, y0, a0, l0)
 
     # 6b. Enforce real rotated pad & footprint-body clearance inside board_bbox across ALL parts (prevents D003/D014/RLY overhang!)
     #     Shift crystal macro clusters (`X + C1 + C2`) atomically so board-edge clamping NEVER crushes caps into their crystal!
-    edge_guard = 18.0
+    edge_guard = sat_edge_guard
     xtal_groups_by_x: dict[str, list[str]] = {}
     for mem_d, x_root in xtal_macro_members.items():
         if mem_d in pos:
@@ -3298,6 +4892,8 @@ def auto_place_pcb(
     for d in all_movable:
         if d in xtal_macro_members or d in anchored:
             continue
+        if edge_overhang_allow and d in connectors and is_edge_overhang_allowed_component(d, comps[d]):
+            continue
         nx, ny, nang, nlid = pos[d]
         cx_fix, cy_fix = _clamp_to_board_exact(
             comps[d], nx, ny, nang, bx1, by1, bx2, by2,
@@ -3306,16 +4902,77 @@ def auto_place_pcb(
         if abs(cx_fix - nx) > 0.1 or abs(cy_fix - ny) > 0.1:
             pos[d] = (cx_fix, cy_fix, nang, nlid)
 
-    pos.update(anchored)
-    # Keep big ICs/connectors/relays/optos/PMOS rigid during final zero-overlap sweep while allowing minor 2-pin passive nudges if needed
+    pos.update(anchored_effective)
+    # Give unanchored crystal-hosting ICs >= 310 mil breathing room on their crystal exit edge so staggered
+    # twin crystals (`C_L1/C_L2 + X`) never press into a board wall!
+    for cl_pad in passive_xtal_clusters:
+        pic_p = cl_pad.get("parent_ic")
+        if not pic_p or pic_p in anchored_effective or pic_p not in pos or pic_p not in comps:
+            continue
+        ux_p, uy_p, ua_p, ul_p = pos[pic_p]
+        ic_pads_p = _world_pads_for_comp(comps[pic_p], (ux_p, uy_p, ua_p, ul_p))
+        ic_na_p = cl_pad.get("ic_net_a") or cl_pad["net_a"]
+        ic_nb_p = cl_pad.get("ic_net_b") or cl_pad["net_b"]
+        pa_p = next(((px, py) for px, py, _, _, pn, _ in ic_pads_p if pn == ic_na_p), None)
+        pb_p = next(((px, py) for px, py, _, _, pn, _ in ic_pads_p if pn == ic_nb_p), None)
+        if pa_p is None or pb_p is None:
+            continue
+        nx_p, ny_p = _crystal_exit_normal_from_pin_centroid(pa_p, pb_p, ic_pads_p, ux_p, uy_p)
+        mx_p, my_p = 0.5 * (pa_p[0] + pb_p[0]), 0.5 * (pa_p[1] + pb_p[1])
+        req_room = 320.0
+        avail_p = (
+            (ix2 - mx_p) if nx_p > 0.5 else ((mx_p - ix1) if nx_p < -0.5 else ((iy2 - my_p) if ny_p > 0.5 else (my_p - iy1)))
+        )
+        if avail_p < req_room:
+            shift_in = req_room - avail_p
+            nu_x, nu_y = _clamp_to_board_exact(
+                comps[pic_p],
+                _snap5(ux_p - nx_p * shift_in),
+                _snap5(uy_p - ny_p * shift_in),
+                ua_p,
+                bx1,
+                by1,
+                bx2,
+                by2,
+                edge_guard=edge_guard,
+                layer_id=ul_p,
+                safe_poly=safe_outline_poly,
+            )
+            pos[pic_p] = (nu_x, nu_y, ua_p, ul_p)
+
+    # Re-lock ST AN2867 crystal sandwich clusters (with twin-crystal auto-stagger) after final anchor restoration
+    # and enforce zero multi-crystal `L1` sector crossings across sibling crystals sharing the same IC!
+    _solve_passive_crystal_clusters_for_pos(
+        pcb,
+        passive_xtal_clusters,
+        pos,
+        (ix1, iy1, ix2, iy2),
+        anchored_effective,
+        xtal_hint_xy,
+        ignore_hints=False,
+    )
+    xtal_crossings_final = detect_crystal_sector_crossings(pcb, passive_xtal_clusters, pos) if len(passive_xtal_clusters) >= 2 else []
+    if xtal_crossings_final:
+        _solve_passive_crystal_clusters_for_pos(
+            pcb,
+            passive_xtal_clusters,
+            pos,
+            (ix1, iy1, ix2, iy2),
+            anchored_effective,
+            xtal_hint_xy,
+            ignore_hints=True,
+        )
+        xtal_crossings_final = detect_crystal_sector_crossings(pcb, passive_xtal_clusters, pos)
+    # Keep big ICs/connectors/relays/optos/PMOS/ESD/PMIC-inductors rigid during final O(N) zero-overlap sweep
     carbon_rigid = {
         r for r in carbon_locked
         if r in comps and (len(comps[r].pads) >= 3 or r.upper().startswith(("CN", "J", "TB", "RLY", "JP", "U", "Q")))
     }
+    xtal_corridors_final = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
     _legalize_zero_overlaps(
         comps,
         pos,
-        set(anchored) | set(connectors) | locked_relays | set(xtal_macro_members) | proximity_locked | carbon_rigid,
+        set(anchored_effective) | set(connectors) | locked_relays | set(xtal_macro_members) | proximity_locked | carbon_rigid | esd_locked | pmic_inductor_locked,
         all_movable,
         bx1,
         by1,
@@ -3323,6 +4980,9 @@ def auto_place_pcb(
         by2,
         edge_guard=edge_guard,
         safe_poly=safe_outline_poly,
+        keepout_corridors=xtal_corridors_final,
+        forbidden_hole_boxes=forbidden_hole_boxes,
+        vippo_drills=vippo_drills,
     )
 
     # Evaluate final proximity constraint compliance (`v2.0.0`, closes P1-6 — never silently drop violations!)
@@ -3360,6 +5020,7 @@ def auto_place_pcb(
                         locked=True,
                     )
                 )
+    keepouts = _dedup_region_specs(keepouts)
     crystal_tracks = synthesize_an2867_crystal_tracks(pcb, pos)
 
     updates: dict[str, PlacementUpdate] = {}
@@ -3387,14 +5048,18 @@ def auto_place_pcb(
         "violated_proximity": violated_proximity,
         "stats": {
             "components_placed": len(updates),
+            "density_mode": eff_density_mode,
             "masters_count": len(masters),
-            "satellites_bound": len(satellites),
+            "satellites_bound": len(satellites) + len(structured_bank_locked),
+            "inline_esd_bound": len(esd_locked),
+            "pmic_inductors_bound": len(pmic_inductor_locked),
             "crystal_macros_bound": len(passive_xtal_clusters),
+            "crystal_sector_crossings": len(xtal_crossings_final),
             "crystal_inline_tracks": len(crystal_tracks),
             "subcircuit_macros_bound": subcircuit_macros_bound,
             "structured_bank_passives": len(structured_bank_locked),
             "passives_row_aligned": passives_row_aligned,
-            "inline_protectors_aligned": len(inline_chains),
+            "inline_protectors_aligned": len(inline_chains) + len(esd_locked),
             "rotations_untangled": rotations_optimized,
             "fiducials_placed": len(fiducials),
             "keepouts_generated": len(keepouts),
@@ -3561,6 +5226,7 @@ def run_crystal_macro_file(
         clear_existing_tracks=bool(rebuilt_nets and route_tracks),
         tracks=(kept_tracks + new_xtal_tracks) if (rebuilt_nets and route_tracks) else [],
         clear_existing_regions=True,
+        remove_region_ids=_existing_duplicate_region_ids(pcb, regions),
         regions=regions,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
@@ -3577,6 +5243,123 @@ def run_crystal_macro_file(
     }
 
 
+def decongest_pcb_placement(
+    pcb: ParsedPcb,
+    *,
+    locked_refs: set[str] | None = None,
+    allow_nudge_anchors: bool = False,
+    moat_mm: float = 1.8,
+    max_iters: int = 8,
+    edge_guard_mil: float = 20.0,
+) -> dict[str, Any]:
+    """Iteratively push non-locked moat intruders outward from fine-pitch IC escape corridors.
+
+    Preserves locked anchors by default (reporting concrete `suggested_moves` coordinates for any locked
+    intruder), or gently nudges locked anchors when `allow_nudge_anchors=True`, clamping strictly inside
+    board outline with zero overlap.
+    """
+    from .pcb_inspector import MIL_TO_MM, analyze_pcb_congestion
+
+    locked = set() if allow_nudge_anchors else set(locked_refs or ())
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    before = analyze_pcb_congestion(pcb, moat_mm=moat_mm)
+    moved_map: dict[str, dict[str, Any]] = {}
+    suggested_map: dict[str, dict[str, Any]] = {}
+    all_refs = list(pcb.components.keys())
+
+    def _free_at(ref: str, nx: float, ny: float) -> bool:
+        c = pcb.components[ref]
+        dx, dy = nx - c.x, ny - c.y
+        nb = (c.bbox[0] + dx, c.bbox[1] + dy, c.bbox[2] + dx, c.bbox[3] + dy)
+        if nb[0] < bx1 + edge_guard_mil or nb[1] < by1 + edge_guard_mil or nb[2] > bx2 - edge_guard_mil or nb[3] > by2 - edge_guard_mil:
+            return False
+        if len(pcb.board_outline) >= 3:
+            for px, py in ((nb[0], nb[1]), (nb[2], nb[1]), (nb[2], nb[3]), (nb[0], nb[3])):
+                if not point_in_polygon(px, py, pcb.board_outline, eps=1.5):
+                    return False
+        for oref in all_refs:
+            if oref == ref:
+                continue
+            oc = pcb.components[oref]
+            if not _layers_collide(c, c.layer_id, oc, oc.layer_id):
+                continue
+            if _pair_collides(c, nx, ny, c.angle, c.layer_id, oc, oc.x, oc.y, oc.angle, oc.layer_id, margin=12.0, b1=nb, b2=oc.bbox):
+                return False
+        return True
+
+    def _apply_shift(ref: str, nx: float, ny: float) -> None:
+        c = pcb.components[ref]
+        dx, dy = nx - c.x, ny - c.y
+        if ref not in moved_map:
+            moved_map[ref] = {"ref": ref, "from_xy_mil": [round(c.x, 1), round(c.y, 1)], "to_xy_mil": [round(nx, 1), round(ny, 1)]}
+        else:
+            moved_map[ref]["to_xy_mil"] = [round(nx, 1), round(ny, 1)]
+        c.x = nx
+        c.y = ny
+        c.bbox = (c.bbox[0] + dx, c.bbox[1] + dy, c.bbox[2] + dx, c.bbox[3] + dy)
+        for p in c.pads:
+            p.x += dx
+            p.y += dy
+
+    for _it in range(max(1, int(max_iters))):
+        rep = analyze_pcb_congestion(pcb, moat_mm=moat_mm)
+        intruders = rep.get("moat_intruders") or []
+        if not intruders:
+            break
+        moved_this_iter = False
+        for it in intruders:
+            ref = it["ref"]
+            if ref not in pcb.components:
+                continue
+            c = pcb.components[ref]
+            pvx = float(it["push_vector_mm"][0]) / MIL_TO_MM
+            pvy = float(it["push_vector_mm"][1]) / MIL_TO_MM
+            plen = math.hypot(pvx, pvy)
+            if plen < 1.0:
+                continue
+            ux, uy = pvx / plen, pvy / plen
+            # Try requested push, then slightly smaller fractions and lateral detents
+            found_xy: tuple[float, float] | None = None
+            for scale in (1.0, 0.85, 0.7, 1.15, 0.5):
+                for rx, ry in ((ux, uy), (ux * 0.866 - uy * 0.5, ux * 0.5 + uy * 0.866), (ux * 0.866 + uy * 0.5, -ux * 0.5 + uy * 0.866)):
+                    tx = _snap5(c.x + rx * plen * scale)
+                    ty = _snap5(c.y + ry * plen * scale)
+                    if math.hypot(tx - c.x, ty - c.y) < 5.0:
+                        continue
+                    if _free_at(ref, tx, ty):
+                        found_xy = (tx, ty)
+                        break
+                if found_xy is not None:
+                    break
+            if ref in locked:
+                if found_xy is not None and ref not in suggested_map:
+                    suggested_map[ref] = {
+                        "ref": ref,
+                        "reason": "locked_anchor",
+                        "from_xy_mil": [round(c.x, 1), round(c.y, 1)],
+                        "suggested_xy_mil": [round(found_xy[0], 1), round(found_xy[1], 1)],
+                        "suggested_xy_mm": [round(found_xy[0] * MIL_TO_MM, 2), round(found_xy[1] * MIL_TO_MM, 2)],
+                    }
+                continue
+            if found_xy is not None:
+                _apply_shift(ref, found_xy[0], found_xy[1])
+                moved_this_iter = True
+        if not moved_this_iter:
+            break
+
+    after = analyze_pcb_congestion(pcb, moat_mm=moat_mm)
+    return {
+        "before_score": before["congestion_score"],
+        "after_score": after["congestion_score"],
+        "before_intruders": len(before["moat_intruders"]),
+        "after_intruders": len(after["moat_intruders"]),
+        "allow_nudge_anchors": bool(allow_nudge_anchors),
+        "moved_count": len(moved_map),
+        "moved_parts": list(moved_map.values()),
+        "suggested_moves": list(suggested_map.values()),
+    }
+
+
 def run_pcb_place_file(
     project_path: Path,
     *,
@@ -3589,6 +5372,10 @@ def run_pcb_place_file(
     corner_radius_mil: float = 0.0,
     compact: bool = False,
     dual_side: bool = False,
+    single_side: bool = False,
+    decongest: bool = False,
+    allow_nudge_anchors: bool = False,
+    density_mode: str | None = None,
 ) -> dict[str, Any]:
     from .quality_gate import audit_project_electrical_rules, audit_project_quality
 
@@ -3602,15 +5389,30 @@ def run_pcb_place_file(
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
 
+    eff_density_mode = (
+        str(density_mode).strip().lower()
+        if density_mode is not None
+        else (
+            str(getattr(board_plan, "density_mode", "standard") or "standard").strip().lower()
+            if board_plan is not None
+            else ("compact" if compact else "standard")
+        )
+    )
+    is_commercial_run = eff_density_mode == "commercial"
+    is_compact_run = compact or eff_density_mode in {"compact", "commercial"}
+
     auto_plan_path: str | None = None
     auto_resized_for_plan: tuple[float, float] | None = None
     if board_plan is None and auto_plan:
         target_bbox = pcb.board_bbox
-        if auto_resize_board and len(pcb.components) >= (20 if compact else 40):
-            est_w, est_h = estimate_compact_board_size_mil(pcb, compact=compact, dual_side=dual_side)
+        min_resize_n = 8 if is_commercial_run else (20 if is_compact_run else 40)
+        if auto_resize_board and len(pcb.components) >= min_resize_n:
+            est_w, est_h = estimate_compact_board_size_mil(
+                pcb, compact=is_compact_run, dual_side=dual_side, density_mode=eff_density_mode
+            )
             cur_bw = pcb.board_bbox[2] - pcb.board_bbox[0]
             cur_bh = pcb.board_bbox[3] - pcb.board_bbox[1]
-            if cur_bw * cur_bh > est_w * est_h * (1.05 if compact else 1.15) or cur_bw * cur_bh < est_w * est_h * 0.70:
+            if cur_bw * cur_bh > est_w * est_h * (1.02 if is_commercial_run else (1.05 if is_compact_run else 1.15)) or cur_bw * cur_bh < est_w * est_h * 0.70:
                 target_bbox = (0.0, 0.0, est_w, est_h)
                 auto_resized_for_plan = (est_w, est_h)
                 pcb.board_bbox = target_bbox
@@ -3618,6 +5420,8 @@ def run_pcb_place_file(
         raw_plan = synthesize_carbon_board_plan(pcb, target_bbox=target_bbox)
         if corner_radius_mil > 0.0:
             raw_plan["corner_radius_mil"] = round(float(corner_radius_mil), 3)
+        if eff_density_mode != "standard":
+            raw_plan["density_mode"] = eff_density_mode
         plan_dir = (out_path or project_path)
         plan_dir = plan_dir.parent if plan_dir.is_file() else plan_dir
         plan_dir.mkdir(parents=True, exist_ok=True)
@@ -3640,6 +5444,11 @@ def run_pcb_place_file(
         if (board_plan is not None and len(getattr(board_plan, "board_outline_mil", ())) >= 3)
         else None
     )
+    custom_outline_verts = (
+        list(board_plan.outline_vertices_mil)
+        if (board_plan is not None and len(getattr(board_plan, "outline_vertices_mil", ())) >= 3)
+        else None
+    )
     if custom_outline_poly is not None:
         from .eprj3_parser import points_bbox as _pts_bbox
 
@@ -3650,6 +5459,14 @@ def run_pcb_place_file(
         0.0,
         float(corner_radius_mil or (board_plan.corner_radius_mil if board_plan is not None else 0.0)),
     )
+    if custom_outline_poly is not None and eff_cr > 0.0 and not custom_outline_verts:
+        from .eprj3_parser import rounded_rect_polygon as _rr_poly
+
+        _ring_c = list(custom_outline_poly[:-1]) if (len(custom_outline_poly) >= 2 and custom_outline_poly[0] == custom_outline_poly[-1]) else list(custom_outline_poly)
+        _xs_c = sorted({round(float(p[0]), 2) for p in _ring_c})
+        _ys_c = sorted({round(float(p[1]), 2) for p in _ring_c})
+        if len(_ring_c) == 4 and len(_xs_c) == 2 and len(_ys_c) == 2:
+            pcb.board_outline = _rr_poly(_xs_c[0], _ys_c[0], _xs_c[1], _ys_c[1], eff_cr, arc_steps=6)
     plan = auto_place_pcb(
         pcb,
         seed=seed,
@@ -3657,21 +5474,65 @@ def run_pcb_place_file(
         board_plan=board_plan,
         compact=compact,
         dual_side=dual_side,
+        single_side=single_side,
         corner_radius_mil=eff_cr,
+        density_mode=eff_density_mode,
     )
+    all_cutout_specs = list(plan["cutout_slots"])
+    if board_plan is not None and getattr(board_plan, "cutouts", ()):
+        for cp in board_plan.cutouts:
+            all_cutout_specs.append(
+                CutoutSlotSpec(
+                    polygon=list(cp.polygon_mil),
+                    name=cp.name,
+                    locked=True,
+                    vertices=(list(cp.vertices_mil) if cp.vertices_mil else None),
+                )
+            )
+    moved_or_resized = bool(plan["board_size_mil"] or auto_resized_for_plan)
+    if not moved_or_resized:
+        for _des_m, _pupd_m in plan["placements"].items():
+            _old_c = pcb.components.get(_des_m)
+            if _old_c is None or math.hypot(_pupd_m.x - _old_c.x, _pupd_m.y - _old_c.y) > 1.0 or int(_pupd_m.layer_id) != int(_old_c.layer_id):
+                moved_or_resized = True
+                break
     patch = PcbPatch(
         placements=plan["placements"],
         clear_existing_tracks=True,
         clear_existing_vias=True,
+        clear_locked_tracks=moved_or_resized,
+        clear_locked_vias=moved_or_resized,
         clear_existing_regions=True,
+        remove_region_ids=_existing_duplicate_region_ids(pcb, plan["regions"]),
         regions=plan["regions"],
-        cutouts=plan["cutout_slots"],
-        clear_existing_cutouts=bool(plan["cutout_slots"]),
+        cutouts=all_cutout_specs,
+        clear_existing_cutouts=bool(all_cutout_specs),
         board_size_mil=(None if custom_outline_poly is not None else (plan["board_size_mil"] or auto_resized_for_plan)),
         board_corner_radius_mil=eff_cr,
         board_outline_polygon=custom_outline_poly,
+        board_outline_vertices=custom_outline_verts,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
+    decongestion_report: dict[str, Any] | None = None
+    if decongest:
+        placed_pcb = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
+        locked_for_dec = {a.ref for a in board_plan.anchors} if board_plan is not None else set()
+        decongestion_report = decongest_pcb_placement(
+            placed_pcb,
+            locked_refs=locked_for_dec,
+            allow_nudge_anchors=allow_nudge_anchors,
+        )
+        if decongestion_report["moved_count"] > 0:
+            dec_updates = {
+                mp["ref"]: PlacementUpdate(
+                    x=placed_pcb.components[mp["ref"]].x,
+                    y=placed_pcb.components[mp["ref"]].y,
+                    angle=placed_pcb.components[mp["ref"]].angle,
+                    layer_id=placed_pcb.components[mp["ref"]].layer_id,
+                )
+                for mp in decongestion_report["moved_parts"]
+            }
+            write_pcb_patch(written, PcbPatch(placements=dec_updates), out_path=written, target_pcb_uuid=pcb.uuid)
     from .provenance import record_build_provenance
 
     fab_extra: dict[str, Any] | None = None
@@ -3701,34 +5562,47 @@ def run_pcb_place_file(
         layout_failures.append("Declare pad-to-pad proximity for critical peripherals in the board plan")
     actual = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
     if board_plan is not None:
+        an2867_overridden_refs: set[str] = set()
+        if not getattr(board_plan, "allow_custom_crystal_geometry", False):
+            for _cl_a in discover_crystal_clusters(actual):
+                if _cl_a.get("kind") == "passive_pi_sandwich" and _cl_a.get("parent_ic") in actual.components:
+                    an2867_overridden_refs.update(m for m in _cl_a.get("members", ()) if m in actual.components)
+        enforced_anchors_used: list[str] = []
         for anchor in board_plan.anchors:
             landed = actual.components.get(anchor.ref)
-            if (
-                landed is None
-                or math.dist((landed.x, landed.y), (anchor.x, anchor.y)) > 0.02
-                or abs(landed.angle % 360 - anchor.angle) > 0.01
-                or int(landed.layer_id) != int(getattr(anchor, "layer_id", 1) or 1)
-            ):
-                layout_failures.append(f"Placement did not preserve anchor {anchor.ref}")
-            elif (
-                landed.bbox[0] < actual.board_bbox[0] or landed.bbox[1] < actual.board_bbox[1]
-                or landed.bbox[2] > actual.board_bbox[2] or landed.bbox[3] > actual.board_bbox[3]
-                or (
-                    len(actual.board_outline) > 4
-                    and not all(
-                        point_in_polygon(px, py, actual.board_outline, eps=1.5)
-                        for px, py in (
-                            (landed.bbox[0], landed.bbox[1]),
-                            (landed.bbox[2], landed.bbox[1]),
-                            (landed.bbox[2], landed.bbox[3]),
-                            (landed.bbox[0], landed.bbox[3]),
-                        )
-                    )
-                )
-            ):
+            exact_anchor = (
+                landed is not None
+                and math.dist((landed.x, landed.y), (anchor.x, anchor.y)) <= 0.02
+                and abs(landed.angle % 360 - anchor.angle) <= 0.01
+                and int(landed.layer_id) == int(getattr(anchor, "layer_id", 1) or 1)
+            )
+            if not exact_anchor:
+                if (
+                    landed is not None
+                    and anchor.ref in an2867_overridden_refs
+                    and math.dist((landed.x, landed.y), (anchor.x, anchor.y)) <= 450.0
+                ):
+                    enforced_anchors_used.append(anchor.ref)
+                else:
+                    layout_failures.append(f"Placement did not preserve anchor {anchor.ref}")
+            elif not check_component_board_containment(
+                anchor.ref,
+                landed,
+                landed.bbox,
+                actual.board_outline,
+                actual.board_bbox,
+                edge_overhang_allow=bool(getattr(board_plan, "edge_overhang_allow", True)),
+            )[0]:
                 layout_failures.append(f"Requested anchor {anchor.ref} leaves part of its footprint outside the board")
         plan["stats"]["declared_channel_arrays"] = dict(board_plan.channel_arrays)
-    layout_score = score_pcb_layout(actual)
+        if enforced_anchors_used:
+            plan["stats"]["an2867_enforced_anchors"] = sorted(enforced_anchors_used)
+    eff_ov_allow = bool(getattr(board_plan, "edge_overhang_allow", True)) if board_plan is not None else True
+    layout_score = score_pcb_layout(actual, edge_overhang_allow=eff_ov_allow)
+    if layout_failures or plan["violated_proximity"]:
+        layout_score = dict(layout_score)
+        layout_score["hard_blocked"] = True
+    layout_score = normalize_layout_score_grade(layout_score)
     out_res: dict[str, Any] = {
         "ok": not plan["violated_proximity"] and not layout_failures,
         "layout_failures": layout_failures,
@@ -3740,6 +5614,8 @@ def run_pcb_place_file(
     }
     if auto_plan_path:
         out_res["auto_board_plan_path"] = auto_plan_path
+    if decongestion_report is not None:
+        out_res["decongestion"] = decongestion_report
     return out_res
 
 
@@ -3807,8 +5683,10 @@ def run_keepout_gen_file(
             )
             custom_added += 1
 
+    regions = _dedup_region_specs(regions)
     patch = PcbPatch(
         clear_existing_regions=True,
+        remove_region_ids=_existing_duplicate_region_ids(pcb, regions),
         clear_existing_cutouts=include_slots,
         regions=regions,
         cutouts=slots if include_slots else [],

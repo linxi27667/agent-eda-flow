@@ -1,4 +1,5 @@
-/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v3.9.0)
+/* AgentEDA-Flow Companion Core Logic & Pure Hardware Algorithms (v4.0.0)
+ * Author: Jeason Liu · GitHub: @linxi27667
  * Works both inside EasyEDA Pro iframe (`window.AgentEdaCore`) and Node.js tests (`module.exports`).
  * Zero external dependencies, zero network calls.
  */
@@ -992,7 +993,7 @@
     const headerLines = [
       "/**",
       " * @file board_pins.h",
-      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v3.9.0",
+      " * @brief Auto-generated from EasyEDA Pro schematic by AgentEDA-Flow Companion v4.0.0",
       " * @mcu   " + mcuDesignator + " (" + (mcuName || "MCU") + ")",
       " */",
       "#ifndef " + guard,
@@ -1356,6 +1357,2753 @@
     };
   }
 
+  const ALLOWED_STUDIO_ACTIONS = [
+    "highlight_locate",
+    "apply_rules",
+    "fix_microvias",
+    "add_stitch_vias",
+    "add_keepout",
+    "fix_silkscreen",
+    "label_header_pins",
+  ];
+
+  // -------------------------------------------------------------------------
+  // 8. Semantic Header / Connector Pin Silkscreen Auto-Labeler (v4.0)
+  // -------------------------------------------------------------------------
+  function formatSemanticPinLabel(netName) {
+    const raw = String(netName || "").trim();
+    if (!raw || isAnonNet(raw)) return "";
+    if (/^(?:NC|N\/C|NO_CONNECT|DNC\d*|\$1N\d+|NET_?\d+)$/i.test(raw)) return "";
+    const upper = raw.toUpperCase();
+    if (upper === "GND" || upper === "AGND" || upper === "DGND" || upper === "PGND") return upper;
+    if (/^GND[_-]/.test(upper)) return "GND";
+    // Compact power rails: VCC_3V3 / VDD_3V3 -> 3V3, VDD_5V / VCC5V -> 5V, VBAT -> VBAT
+    const pwrMatch = upper.match(/^(?:VCC|VDD|PWR)[_-]?(\d+V\d*|\d+P\d+V?)$/);
+    if (pwrMatch) return pwrMatch[1].replace("P", ".");
+    // Compact common buses
+    const uartMatch = upper.match(/^UART(\d*)[_-](TX|RX)D?$/);
+    if (uartMatch) return uartMatch[2] + (uartMatch[1] || "");
+    const i2cMatch = upper.match(/^I2C\d*[_-](SDA|SCL)$/);
+    if (i2cMatch) return i2cMatch[1];
+    const spiMatch = upper.match(/^SPI\d*[_-](MOSI|MISO|SCK|SCLK|CS\d*|SS\d*|NSS)$/);
+    if (spiMatch) return spiMatch[1];
+    const swdMatch = upper.match(/^(?:SWD[_-]?)(IO|CLK)$/);
+    if (swdMatch) return "SW" + swdMatch[1];
+    // Generic trim for clean readable pin legend
+    let cleaned = upper.replace(/^(?:MCU|ESP|STM|GPIO)[_-]/, "");
+    if (cleaned.length > 8) cleaned = cleaned.slice(0, 8);
+    return cleaned;
+  }
+
+  function planHeaderPinSemanticSilk(headers, existingStrings, opts) {
+    const fontSize = Math.max(20, Number((opts && opts.fontSizeMil) || 32));
+    const lineWidth = Math.max(4.0, Number((opts && opts.lineWidthMil) || 5.2));
+    const offsetMil = Math.max(24, Number((opts && opts.offsetMil) || 52));
+    const layer = Number((opts && opts.layer) || 3);
+    const dedupRadius = Math.max(20, Number((opts && opts.dedupRadiusMil) || 55));
+
+    const headerRe = /^(?:J|P|CN|H|JP|TB)\d+$/i;
+    const labels = [];
+    let headersScanned = 0;
+
+    for (const hdr of headers || []) {
+      const des = String(hdr.designator || "").trim().toUpperCase();
+      if (!headerRe.test(des)) continue;
+      const pins = (hdr.pins || []).filter((p) => Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)));
+      if (pins.length < 2 || pins.length > 40) continue;
+      headersScanned += 1;
+
+      const xs = pins.map((p) => Number(p.x));
+      const ys = pins.map((p) => Number(p.y));
+      const spanX = Math.max(...xs) - Math.min(...xs);
+      const spanY = Math.max(...ys) - Math.min(...ys);
+      const isHorizontal = spanX >= spanY;
+      const midX = (Math.min(...xs) + Math.max(...xs)) * 0.5;
+      const midY = (Math.min(...ys) + Math.max(...ys)) * 0.5;
+      const bb = hdr.bbox || {
+        minX: Math.min(...xs) - 45,
+        maxX: Math.max(...xs) + 45,
+        minY: Math.min(...ys) - 45,
+        maxY: Math.max(...ys) + 45,
+      };
+
+      for (const pin of pins) {
+        const text = formatSemanticPinLabel(pin.net);
+        if (!text) continue;
+        const px = Number(pin.x);
+        const py = Number(pin.y);
+        const estW = estimateSilkWidthMil(text, fontSize);
+        let cx;
+        let cy;
+        let rot = 0;
+        if (isHorizontal) {
+          cx = px;
+          const goUp = py >= midY;
+          cy = goUp ? (bb.maxY + offsetMil + fontSize * 0.5) : (bb.minY - offsetMil - fontSize * 0.5);
+          rot = 90;
+        } else {
+          cy = py;
+          const goRight = px >= midX;
+          cx = goRight ? (bb.maxX + offsetMil + estW * 0.5) : (bb.minX - offsetMil - estW * 0.5);
+          rot = 0;
+        }
+
+        // Skip if a matching label already exists nearby
+        const dup = (existingStrings || []).some((s) => {
+          if (Number(s.layer || 3) !== layer) return false;
+          const stxt = String(s.text || "").trim().toUpperCase();
+          if (stxt !== text.toUpperCase()) return false;
+          const sx = Number.isFinite(Number(s.cx)) ? Number(s.cx) : Number(s.x);
+          const sy = Number.isFinite(Number(s.cy)) ? Number(s.cy) : Number(s.y);
+          return Number.isFinite(sx) && Number.isFinite(sy) && Math.hypot(sx - cx, sy - cy) <= dedupRadius;
+        });
+        if (dup) continue;
+
+        const x = Math.round((rot === 0 ? (layer === 4 ? cx + estW * 0.5 : cx - estW * 0.5) : cx - fontSize * 0.5) * 10) / 10;
+        const y = Math.round((cy + (rot === 0 ? fontSize * 0.5 : estW * 0.5)) * 10) / 10;
+        labels.push({
+          header: des,
+          pinNumber: String(pin.number || ""),
+          net: String(pin.net || ""),
+          text,
+          layer,
+          x,
+          y,
+          rotation: rot,
+          fontSize,
+          lineWidth,
+          mirror: false,
+        });
+      }
+    }
+
+    return { headersScanned, totalLabels: labels.length, labels };
+  }
+
+  function validateLoopbackStudioUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
+    if (!trimmed) return { ok: false, error: "地址不能为空", url: "" };
+    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : "http://" + trimmed;
+    const m = withScheme.match(/^(http):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i);
+    if (!m) {
+      return {
+        ok: false,
+        error: "安全限制：仅允许本机回环地址 http://127.0.0.1:<port> 或 http://localhost:<port>",
+        url: "",
+      };
+    }
+    const port = m[3] ? Number(m[3]) : 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, error: "端口无效（1-65535）", url: "" };
+    }
+    return { ok: true, url: "http://" + m[2] + (m[3] ? ":" + port : ""), error: null };
+  }
+
+  function normalizeStudioBridgeAction(raw) {
+    if (!raw || typeof raw !== "object") return { ok: false, error: "无效指令对象" };
+    const action = String(raw.action || "").trim();
+    if (!ALLOWED_STUDIO_ACTIONS.includes(action)) {
+      return { ok: false, error: "不支持的桥接动作：" + action };
+    }
+    const params = raw.params && typeof raw.params === "object" ? raw.params : {};
+    const refs = Array.isArray(params.refs)
+      ? params.refs.map((r) => String(r || "").trim()).filter(Boolean)
+      : [];
+    return {
+      ok: true,
+      id: String(raw.id || ""),
+      action,
+      project_id: String(raw.project_id || ""),
+      params: Object.assign({}, params, { refs }),
+    };
+  }
+
+  function buildStudioCanvasSnapshot(info) {
+    const src = info && typeof info === "object" ? info : {};
+    return {
+      source: "easyeda-pro-companion-v4.0.0",
+      doc: src.doc || "unknown",
+      document_type: src.documentType || null,
+      copper_layers: Number(src.copperLayers || 0) || null,
+      outline_mm: src.outlineMm || null,
+      component_count: Number(src.componentCount || 0),
+      selected_refs: Array.isArray(src.selectedRefs) ? src.selectedRefs.slice(0, 60) : [],
+      nets_summary: src.netsSummary || null,
+      live_drc_count: Number(src.liveDrcCount || 0),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 9. Exact SI/PI Transmission-Line & IPC-2152 Solvers (1:1 with si_pi_engine.py)
+  // -------------------------------------------------------------------------
+  function escXml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function ellipkRatio(k) {
+    const kc = Math.max(1e-9, Math.min(1.0 - 1e-9, Number(k) || 0.5));
+    const kp = Math.sqrt(Math.max(1e-18, 1.0 - kc * kc));
+    function agm(a, b) {
+      let x = a;
+      let y = b;
+      for (let i = 0; i < 25; i += 1) {
+        const xn = 0.5 * (x + y);
+        y = Math.sqrt(x * y);
+        if (Math.abs(xn - x) < 1e-14) return xn;
+        x = xn;
+      }
+      return x;
+    }
+    return agm(1.0, kc) / agm(1.0, kp);
+  }
+
+  function calcMicrostripZ0(wMil, hMil, er, cuOz) {
+    const cu = Number.isFinite(Number(cuOz)) ? Number(cuOz) : 1.0;
+    const tMil = Math.max(0.3, cu * 1.378);
+    const w = Math.max(1.0, Number(wMil) || 10.0);
+    const h = Math.max(1.0, Number(hMil) || 8.28);
+    const dk = Math.max(1.05, Number(er) || 4.4);
+    const th = Math.tanh(Math.sqrt((6.517 * w) / h));
+    const invTh = 1.0 / Math.max(1e-9, th);
+    const dw = (tMil / Math.PI) * Math.log(1.0 + (4.0 * Math.E) / ((tMil / h) * invTh * invTh));
+    const we = w + dw * 0.5 * (1.0 + 1.0 / dk);
+    const u = we / h;
+    const a =
+      1.0 +
+      (1.0 / 49.0) * Math.log((Math.pow(u, 4) + Math.pow(u / 52.0, 2)) / (Math.pow(u, 4) + 0.432)) +
+      (1.0 / 18.7) * Math.log(1.0 + Math.pow(u / 18.1, 3));
+    const b = 0.564 * Math.pow((dk - 0.9) / (dk + 3.0), 0.053);
+    const erEff = (dk + 1.0) / 2.0 + ((dk - 1.0) / 2.0) * Math.pow(1.0 + 10.0 / u, -a * b);
+    const fU = 6.0 + (2.0 * Math.PI - 6.0) * Math.exp(-Math.pow(30.666 / u, 0.7528));
+    const z0 = (60.0 / Math.sqrt(erEff)) * Math.log(fU / u + Math.sqrt(1.0 + Math.pow(2.0 / u, 2)));
+    return {
+      z0: Math.round(z0 * 100) / 100,
+      erEff: Math.round(erEff * 1000) / 1000,
+    };
+  }
+
+  function calcCpwgZ0(wMil, gapMil, hMil, er, cuOz) {
+    const cu = Number.isFinite(Number(cuOz)) ? Number(cuOz) : 1.0;
+    const h = Math.max(1.0, Number(hMil) || 8.28);
+    const dk = Math.max(1.05, Number(er) || 4.4);
+    const ms = calcMicrostripZ0(wMil, h, dk, cu);
+    const tMil = Math.max(0.3, cu * 1.378);
+    const g = Math.max(2.5, Number(gapMil) || 10.0);
+    const a = Math.max(0.5, (Number(wMil) || 10.0) / 2.0);
+
+    function confCapNorm(gapVal) {
+      const bVal = a + gapVal;
+      const k = a / bVal;
+      const ta = Math.tanh(Math.min(16.0, (Math.PI * a) / (2.0 * h)));
+      const tb = Math.tanh(Math.min(16.0, (Math.PI * bVal) / (2.0 * h)));
+      const k1 = Math.min(1.0 - 1e-9, ta / Math.max(ta + 1e-12, tb));
+      const rk = ellipkRatio(k);
+      const rk1 = ellipkRatio(k1);
+      const qFill = rk1 / (rk + rk1);
+      const erE = 1.0 + qFill * (dk - 1.0);
+      return { cNorm: 2.0 * erE * (rk + rk1), erE };
+    }
+
+    const cpw = confCapNorm(g);
+    const inf = confCapNorm(Math.max(200.0 * h, 1000.0));
+    const cWallNorm = 2.0 * 2.2 * (tMil / g);
+    const cRatio = Math.max(1.0, (cpw.cNorm + cWallNorm) / Math.max(1e-6, inf.cNorm));
+    const erEff = ms.erEff * (cpw.erE / Math.max(1.0, inf.erE));
+    const z0 = ms.z0 / Math.sqrt(cRatio);
+    return {
+      z0: Math.round(z0 * 100) / 100,
+      erEff: Math.round(erEff * 1000) / 1000,
+    };
+  }
+
+  function calcDiffMicrostripZdiff(wMil, spaceMil, hMil, er, cuOz) {
+    const cu = Number.isFinite(Number(cuOz)) ? Number(cuOz) : 1.0;
+    const h = Math.max(1.0, Number(hMil) || 8.28);
+    const dk = Math.max(1.05, Number(er) || 4.4);
+    const w = Math.max(1.0, Number(wMil) || 10.0);
+    const ms = calcMicrostripZ0(w, h, dk, cu);
+    const u = w / h;
+    const g = Math.max(2.0, Number(spaceMil) || 7.0) / h;
+    let coupling =
+      0.48 * Math.exp(-1.90 * g) * Math.pow(u, -0.12) +
+      0.14 * Math.exp(-0.58 * g - 0.35 * u);
+    coupling = Math.min(0.45, Math.max(0.0, coupling));
+    const zDiff = 2.0 * ms.z0 * (1.0 - coupling);
+    return {
+      zDiff: Math.round(zDiff * 100) / 100,
+      zSingle: ms.z0,
+    };
+  }
+
+  function calcIpc2152Metrics(params) {
+    const p = params && typeof params === "object" ? params : {};
+    const w = Math.max(2, Number(p.widthMil) || 20);
+    const len = Math.max(10, Number(p.lengthMil) || 1000);
+    const cu = Math.max(0.5, Number(p.cuOz) || 1.0);
+    const isInner = Boolean(p.isInner);
+    const dt = Math.max(1, Number(p.deltaTC) || 20);
+    const loadA = Math.max(0.01, Number(p.loadA) || 1.0);
+
+    const thickMil = cu * 1.378;
+    const areaSqMil = Math.max(1.0, w * thickMil);
+    const k = isInner ? 0.024 : 0.048;
+    const iMaxA = k * Math.pow(dt, 0.44) * Math.pow(areaSqMil, 0.725);
+    // Invert IPC-2152 formula to estimate actual ΔT at loadA
+    const estRaw = Math.pow(loadA / (k * Math.pow(areaSqMil, 0.725)), 1.0 / 0.44);
+    const estDeltaTC = Math.min(180, Math.max(0.1, estRaw));
+    const opT = 25.0 + estDeltaTC;
+    const rho = 0.6787 * (1.0 + 0.00393 * (opT - 20.0));
+    const rDcOhm = ((rho * 1e-6) * (len / 1000.0)) / (areaSqMil * 1e-6);
+    const vDropMv = loadA * rDcOhm * 1000.0;
+    const pLossMw = loadA * loadA * rDcOhm * 1000.0;
+
+    return {
+      iMaxA: Math.round(iMaxA * 100) / 100,
+      rDcOhm: Math.round(rDcOhm * 100000) / 100000,
+      vDropMv: Math.round(vDropMv * 10) / 10,
+      pLossMw: Math.round(pLossMw * 10) / 10,
+      estDeltaTC: Math.round(estDeltaTC * 10) / 10,
+      marginOk: iMaxA >= loadA,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 10. Interactive Stackup Cross-Section SVG Renderer (2/4/6/8/10/12L)
+  // -------------------------------------------------------------------------
+  function renderStackupCrossSectionSvg(stackupObj, simParams) {
+    const st = stackupObj && typeof stackupObj === "object" ? stackupObj : {};
+    const sp = simParams && typeof simParams === "object" ? simParams : {};
+    const layers = Math.max(2, Number(st.layers) || 4);
+    const refCpwg = st.rf_50ohm_cpwg_12mil_gap || {};
+    const hMil = Number(refCpwg.prepreg_h_mil) || (layers === 2 ? 59.0 : 8.28);
+    const er = Number(refCpwg.er) || 4.4;
+    const mode = String(sp.mode || "cpwg");
+    const wMil = Math.max(3.0, Number(sp.widthMil) || Number(refCpwg.solved_width_mil) || 13.0);
+    const gapMil = Math.max(3.0, Number(sp.gapMil) || 12.0);
+    const cuOz = Number(sp.cuOz) || (String(st.stackup || "").includes("2OZ") ? 2.0 : 1.0);
+    const targetZ = Number(sp.targetZ) || (mode === "diff90" ? 90 : (mode === "diff100" ? 100 : 50));
+
+    let computedZ = Number(sp.computedZ);
+    if (!Number.isFinite(computedZ)) {
+      if (mode === "microstrip") computedZ = calcMicrostripZ0(wMil, hMil, er, cuOz).z0;
+      else if (mode === "diff90" || mode === "diff100") computedZ = calcDiffMicrostripZdiff(wMil, gapMil, hMil, er, cuOz).zDiff;
+      else computedZ = calcCpwgZ0(wMil, gapMil, hMil, er, cuOz).z0;
+    }
+
+    const deltaPct = ((computedZ - targetZ) / targetZ) * 100;
+    const absPct = Math.abs(deltaPct);
+    const statusColor = absPct <= 5 ? "#15803D" : (absPct <= 10 ? "#B45309" : "#DC2626");
+    const statusLabel = absPct <= 5 ? "阻抗匹配" : (absPct <= 10 ? "边缘偏移" : "超差告警");
+
+    // Horizontal cross-section geometry spanning full widescreen card (viewBox 0 0 920 226)
+    const xLeft = 104;
+    const boardW = 548;
+    const cx = xLeft + boardW * 0.5;
+    const pxPerMil = 5.4;
+    const wPx = Math.max(30, Math.min(148, wMil * pxPerMil));
+    const gPx = Math.max(18, Math.min(92, gapMil * pxPerMil));
+
+    const parts = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 226" width="100%" height="226" role="img" aria-label="PCB 叠层横截面与阻抗偏差标尺">',
+      '<rect x="0" y="0" width="920" height="226" fill="#FFFFFF"/>',
+      '<text x="20" y="22" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700" fill="#18181B">' +
+        escXml((st.stackup || "JLC04161H-7628") + " · " + layers + "L") +
+        "</text>",
+      '<text x="652" y="22" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="11" fill="#71717A">' +
+        escXml("H=" + hMil.toFixed(2) + "mil (" + (hMil * 0.0254).toFixed(3) + "mm) · Er=" + er) +
+        "</text>",
+    ];
+
+    // Subtle soldermask background band above Top copper
+    const topCuY = 66;
+    const topCuH = cuOz >= 1.8 ? 14 : 11;
+    parts.push('<rect x="' + xLeft + '" y="' + (topCuY - 4) + '" width="' + boardW + '" height="' + (topCuH + 4) + '" fill="#F4F4F5"/>');
+
+    // Top Copper pattern by mode
+    if (mode === "cpwg") {
+      const sigX = cx - wPx * 0.5;
+      const leftGndW = Math.max(24, sigX - gPx - xLeft);
+      const rightGndX = sigX + wPx + gPx;
+      const rightGndW = Math.max(24, xLeft + boardW - rightGndX);
+      // Coplanar GND pours
+      parts.push('<rect x="' + xLeft + '" y="' + topCuY + '" width="' + leftGndW.toFixed(1) + '" height="' + topCuH + '" fill="#D4A03E" rx="1"/>');
+      parts.push('<rect x="' + rightGndX.toFixed(1) + '" y="' + topCuY + '" width="' + rightGndW.toFixed(1) + '" height="' + topCuH + '" fill="#D4A03E" rx="1"/>');
+      // Center RF signal trace
+      parts.push('<rect x="' + sigX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      // Clean non-overlapping dimension callouts
+      parts.push('<line x1="' + sigX.toFixed(1) + '" y1="53" x2="' + (sigX + wPx).toFixed(1) + '" y2="53" stroke="#18181B" stroke-width="1"/>');
+      parts.push('<text x="' + cx.toFixed(1) + '" y="47" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">W=' + wMil.toFixed(1) + " mil</text>");
+      parts.push('<line x1="' + (sigX + wPx).toFixed(1) + '" y1="56" x2="' + rightGndX.toFixed(1) + '" y2="56" stroke="#B45309" stroke-width="1.2"/>');
+      parts.push('<text x="' + (rightGndX + 4).toFixed(1) + '" y="47" text-anchor="start" font-family="ui-monospace, Consolas, monospace" font-size="10" font-weight="700" fill="#B45309">G=' + gapMil.toFixed(1) + " mil</text>");
+      parts.push('<text x="' + (xLeft + 12) + '" y="' + (topCuY - 8) + '" text-anchor="start" font-size="10" fill="#71717A">L1 GND</text>');
+      parts.push('<text x="' + (xLeft + boardW - 12) + '" y="' + (topCuY - 8) + '" text-anchor="end" font-size="10" fill="#71717A">L1 GND</text>');
+    } else if (mode === "diff90" || mode === "diff100") {
+      const pairSpan = wPx * 2 + gPx;
+      const pX = cx - pairSpan * 0.5;
+      const nX = pX + wPx + gPx;
+      parts.push('<rect x="' + pX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      parts.push('<rect x="' + nX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      parts.push('<text x="' + (pX + wPx * 0.5).toFixed(1) + '" y="' + (topCuY - 12) + '" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">D+ W=' + wMil.toFixed(1) + "</text>");
+      parts.push('<text x="' + (nX + wPx * 0.5).toFixed(1) + '" y="' + (topCuY - 12) + '" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">D- W=' + wMil.toFixed(1) + "</text>");
+      parts.push('<line x1="' + (pX + wPx).toFixed(1) + '" y1="56" x2="' + nX.toFixed(1) + '" y2="56" stroke="#B45309" stroke-width="1.2"/>');
+      parts.push('<text x="' + cx.toFixed(1) + '" y="47" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10" font-weight="700" fill="#B45309">S=' + gapMil.toFixed(1) + "</text>");
+    } else {
+      const sigX = cx - wPx * 0.5;
+      parts.push('<rect x="' + sigX.toFixed(1) + '" y="' + topCuY + '" width="' + wPx.toFixed(1) + '" height="' + topCuH + '" fill="#18181B" rx="1"/>');
+      parts.push('<line x1="' + sigX.toFixed(1) + '" y1="53" x2="' + (sigX + wPx).toFixed(1) + '" y2="53" stroke="#18181B" stroke-width="1"/>');
+      parts.push('<text x="' + cx.toFixed(1) + '" y="47" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#18181B">微带 W=' + wMil.toFixed(1) + " mil</text>");
+    }
+    parts.push('<text x="94" y="' + (topCuY + topCuH - 1.5) + '" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#52525B">L1 ' + cuOz.toFixed(1) + "oz</text>");
+
+    // Prepreg dielectric between L1 and L2 reference plane
+    const ppY = topCuY + topCuH;
+    const ppH = layers === 2 ? 96 : Math.max(20, Math.min(34, 14 + hMil * 2.0));
+    parts.push('<rect x="' + xLeft + '" y="' + ppY + '" width="' + boardW + '" height="' + ppH.toFixed(1) + '" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="0.8"/>');
+    parts.push('<text x="' + cx.toFixed(1) + '" y="' + (ppY + ppH * 0.5 + 3.5).toFixed(1) + '" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#71717A">' +
+      escXml((layers === 2 ? "FR-4 Core " : "Prepreg ") + hMil.toFixed(2) + " mil · Dk=" + er) +
+      "</text>");
+
+    // Remaining copper planes (L2 .. Bottom)
+    const botY = 196;
+    const innerTopY = ppY + ppH;
+    if (layers === 2) {
+      parts.push('<rect x="' + xLeft + '" y="' + innerTopY.toFixed(1) + '" width="' + boardW + '" height="10" fill="#C68A2E"/>');
+      parts.push('<text x="94" y="' + (innerTopY + 8.5).toFixed(1) + '" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#52525B">L2 GND ' + cuOz.toFixed(1) + "oz</text>");
+    } else {
+      const planeH = layers >= 8 ? 5 : (layers === 6 ? 6 : 8);
+      const totalAvail = Math.max(44, botY - innerTopY - planeH);
+      const step = totalAvail / (layers - 2);
+      for (let i = 1; i < layers; i += 1) {
+        const ly = innerTopY + (i - 1) * step;
+        const isRef = i === 1 || i === layers - 2;
+        const isBot = i === layers - 1;
+        const fill = isRef ? "#C68A2E" : (isBot ? "#52525B" : "#A1A1AA");
+        const label = isBot
+          ? ("L" + layers + " BOT")
+          : (i === 1 ? "L2 GND" : (i === layers - 2 ? ("L" + (i + 1) + " GND/PWR") : ("L" + (i + 1) + " SIG")));
+        if (i > 1) {
+          parts.push('<rect x="' + xLeft + '" y="' + (ly - (step - planeH)).toFixed(1) + '" width="' + boardW + '" height="' + Math.max(2, step - planeH).toFixed(1) + '" fill="' + (i % 2 === 0 ? "#ECECEF" : "#F4F4F5") + '"/>');
+        }
+        parts.push('<rect x="' + xLeft + '" y="' + ly.toFixed(1) + '" width="' + boardW + '" height="' + planeH + '" fill="' + fill + '"/>');
+        if (layers <= 8 || i === 1 || i === layers - 2 || i === layers - 1 || i === Math.floor(layers / 2)) {
+          parts.push('<text x="94" y="' + (ly + planeH - 0.5).toFixed(1) + '" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#52525B">' + escXml(label) + "</text>");
+        }
+      }
+    }
+
+    // Bottom ruler note
+    parts.push('<text x="' + cx.toFixed(1) + '" y="216" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10" fill="#71717A">返回地参考平面连续耦合 · 严禁挖空 L2_GND</text>');
+
+    // Right-side Impedance Deviation Gauge (x=676..900)
+    const gx = 676;
+    const gw = 224;
+    const gcx = gx + gw * 0.5;
+    parts.push('<rect x="' + gx + '" y="22" width="' + gw + '" height="184" rx="6" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>');
+    parts.push('<text x="' + gcx + '" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="#52525B">目标阻抗 ' + targetZ + " Ω</text>");
+    parts.push('<text x="' + gcx + '" y="90" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="34" font-weight="700" fill="' + statusColor + '">' + computedZ.toFixed(1) + "</text>");
+    parts.push('<text x="' + gcx + '" y="112" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="11.5" font-weight="700" fill="' + statusColor + '">Ω (' + (deltaPct >= 0 ? "+" : "") + deltaPct.toFixed(1) + "% · " + statusLabel + ")</text>");
+
+    // Gauge bar: -20% .. +20%
+    const barX = gx + 20;
+    const barW = gw - 40;
+    const barY = 140;
+    parts.push('<rect x="' + barX + '" y="' + barY + '" width="' + barW + '" height="11" rx="5" fill="#FECACA"/>');
+    parts.push('<rect x="' + (barX + barW * 0.25).toFixed(1) + '" y="' + barY + '" width="' + (barW * 0.5).toFixed(1) + '" height="11" fill="#FDE68A"/>');
+    parts.push('<rect x="' + (barX + barW * 0.375).toFixed(1) + '" y="' + barY + '" width="' + (barW * 0.25).toFixed(1) + '" height="11" fill="#86EFAC"/>');
+    const clampedPct = Math.max(-20, Math.min(20, deltaPct));
+    const markerX = barX + ((clampedPct + 20) / 40) * barW;
+    parts.push('<line x1="' + (barX + barW * 0.5).toFixed(1) + '" y1="' + (barY - 3) + '" x2="' + (barX + barW * 0.5).toFixed(1) + '" y2="' + (barY + 14) + '" stroke="#52525B" stroke-width="1"/>');
+    parts.push('<polygon points="' + markerX.toFixed(1) + "," + (barY - 2) + " " + (markerX - 5.5).toFixed(1) + "," + (barY - 10) + " " + (markerX + 5.5).toFixed(1) + "," + (barY - 10) + '" fill="#18181B"/>');
+    parts.push('<text x="' + barX + '" y="166" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#71717A">-20%</text>');
+    parts.push('<text x="' + (barX + barW * 0.5).toFixed(1) + '" y="166" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#15803D">±5%</text>');
+    parts.push('<text x="' + (barX + barW) + '" y="166" text-anchor="end" font-family="ui-monospace, Consolas, monospace" font-size="9.5" fill="#71717A">+20%</text>');
+    parts.push('<text x="' + gcx + '" y="190" text-anchor="middle" font-size="10.5" fill="#71717A">拖动下方滑块实时重绘</text>');
+    parts.push("</svg>");
+    return parts.join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // 11. 6-Axis Board Health Cockpit Scorer, Radar SVG & Offline HTML Report
+  // -------------------------------------------------------------------------
+  function clampScore(v) {
+    return Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  }
+
+  function computeBoardHealthScore(metrics) {
+    const m = metrics && typeof metrics === "object" ? metrics : {};
+    const dfmErrors = Math.max(0, Number(m.dfmErrors) || 0);
+    const dfmWarnings = Math.max(0, Number(m.dfmWarnings) || 0);
+    const paidViaCount = Math.max(0, Number(m.paidViaCount) || 0);
+    const bomSavableKinds = Math.max(0, Number(m.bomSavableKinds) || 0);
+    const over100mm = Boolean(m.over100mm);
+    const skewWarnings = Math.max(0, Number(m.skewWarnings) || 0);
+    const viaSlotWarnings = Math.max(0, Number(m.viaSlotWarnings) || 0);
+    const keepoutMissing = Math.max(0, Number(m.keepoutMissing) || 0);
+    const silkUpsideDown = Math.max(0, Number(m.silkUpsideDown) || 0);
+    const silkBadMirror = Math.max(0, Number(m.silkBadMirror) || 0);
+    const silkTinyCount = Math.max(0, Number(m.silkTinyCount) || 0);
+    const headerPinsMissing = Math.max(0, Number(m.headerPinsMissing) || 0);
+    const schTypoCount = Math.max(0, Number(m.schTypoCount) || 0);
+    const schSinglePinCount = Math.max(0, Number(m.schSinglePinCount) || 0);
+    const schHwWarnings = Math.max(0, Number(m.schHwWarnings) || 0);
+    const missingLcscCount = Math.max(0, Number(m.missingLcscCount) || 0);
+
+    const dfm = clampScore(100 - dfmErrors * 22 - dfmWarnings * 5);
+    const bomRmb = bomSavableKinds * 20;
+    const microviaRmb = paidViaCount > 0 ? 50 : 0;
+    const cost = clampScore(100 - Math.min(45, bomSavableKinds * 8) - (paidViaCount > 0 ? 18 : 0) - (over100mm ? 12 : 0));
+    const si = clampScore(100 - skewWarnings * 12 - viaSlotWarnings * 10 - keepoutMissing * 7);
+    const silk = clampScore(
+      100 -
+        Math.min(40, silkUpsideDown * 5) -
+        silkBadMirror * 8 -
+        Math.min(25, silkTinyCount * 2) -
+        Math.min(18, headerPinsMissing * 2)
+    );
+    const net = clampScore(100 - schTypoCount * 20 - schHwWarnings * 10 - Math.min(30, schSinglePinCount * 4));
+    const readiness = clampScore(
+      100 - dfmErrors * 25 - schTypoCount * 15 - (over100mm ? 10 : 0) - Math.min(25, missingLcscCount * 3) - (paidViaCount > 0 ? 8 : 0)
+    );
+
+    const score = clampScore(
+      dfm * 0.24 + cost * 0.14 + si * 0.18 + silk * 0.12 + net * 0.18 + readiness * 0.14
+    );
+    const grade = score >= 95 ? "A+" : (score >= 88 ? "A" : (score >= 76 ? "B" : (score >= 62 ? "C" : "D")));
+
+    const dimensions = [
+      { key: "dfm", label: "工艺红线", short: "DFM", score: dfm },
+      { key: "cost", label: "成本省费", short: "成本", score: cost },
+      { key: "si", label: "高速参考", short: "SI", score: si },
+      { key: "silk", label: "丝印装配", short: "丝印", score: silk },
+      { key: "net", label: "网表防呆", short: "网表", score: net },
+      { key: "readiness", label: "投板就绪", short: "就绪", score: readiness },
+    ];
+
+    return {
+      score,
+      grade,
+      dimensions,
+      savings: {
+        bomRmb,
+        microviaRmb,
+        totalRmb: bomRmb + microviaRmb,
+      },
+    };
+  }
+
+  function renderHealthRadarSvg(health) {
+    const cx = 160;
+    const cy = 132;
+    const maxR = 84;
+    const labels = [
+      { label: "工艺红线", short: "DFM", score: null },
+      { label: "成本省费", short: "成本", score: null },
+      { label: "高速参考", short: "SI", score: null },
+      { label: "丝印装配", short: "丝印", score: null },
+      { label: "网表防呆", short: "网表", score: null },
+      { label: "投板就绪", short: "就绪", score: null },
+    ];
+    const dims = health && Array.isArray(health.dimensions) && health.dimensions.length === 6 ? health.dimensions : labels;
+    const hasData = health && Array.isArray(health.dimensions) && health.dimensions.length === 6;
+
+    function vertex(i, ratio) {
+      const ang = -Math.PI / 2 + (i * 2 * Math.PI) / 6;
+      return [cx + Math.cos(ang) * maxR * ratio, cy + Math.sin(ang) * maxR * ratio];
+    }
+
+    const parts = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 264" width="100%" height="264" role="img" aria-label="六维硬件健康雷达图">',
+    ];
+
+    // 4 concentric hexagonal rings (25%, 50%, 75%, 100%)
+    for (const r of [0.25, 0.5, 0.75, 1.0]) {
+      const pts = [];
+      for (let i = 0; i < 6; i += 1) {
+        const [vx, vy] = vertex(i, r);
+        pts.push(vx.toFixed(1) + "," + vy.toFixed(1));
+      }
+      parts.push('<polygon points="' + pts.join(" ") + '" fill="' + (r === 1 ? "#FAFAFA" : "none") + '" stroke="#E4E4E7" stroke-width="1"/>');
+    }
+
+    // 6 spokes
+    for (let i = 0; i < 6; i += 1) {
+      const [vx, vy] = vertex(i, 1.0);
+      parts.push('<line x1="' + cx + '" y1="' + cy + '" x2="' + vx.toFixed(1) + '" y2="' + vy.toFixed(1) + '" stroke="#E4E4E7" stroke-width="1"/>');
+    }
+
+    // Data polygon & semantic nodes
+    if (hasData) {
+      const dataPts = dims.map((d, i) => {
+        const [vx, vy] = vertex(i, Math.max(0.08, Math.min(1, Number(d.score || 0) / 100)));
+        return vx.toFixed(1) + "," + vy.toFixed(1);
+      });
+      parts.push('<polygon points="' + dataPts.join(" ") + '" fill="rgba(24,24,27,0.12)" stroke="#18181B" stroke-width="2" stroke-linejoin="round"/>');
+      dims.forEach((d, i) => {
+        const sc = Number(d.score || 0);
+        const col = sc >= 85 ? "#15803D" : (sc >= 65 ? "#B45309" : "#DC2626");
+        const [vx, vy] = vertex(i, Math.max(0.08, Math.min(1, sc / 100)));
+        parts.push('<circle cx="' + vx.toFixed(1) + '" cy="' + vy.toFixed(1) + '" r="4" fill="' + col + '" stroke="#FFFFFF" stroke-width="1.5"/>');
+      });
+    } else {
+      parts.push('<text x="' + cx + '" y="' + (cy + 4) + '" text-anchor="middle" font-size="11.5" fill="#8C8C96">等待执行体检</text>');
+    }
+
+    // Axis labels around hexagon
+    dims.forEach((d, i) => {
+      const [lx, ly] = vertex(i, 1.24);
+      const anchor = i === 0 || i === 3 ? "middle" : (i === 1 || i === 2 ? "start" : "end");
+      const scoreText = hasData ? String(d.score) : "-";
+      const scCol = hasData ? (d.score >= 85 ? "#15803D" : (d.score >= 65 ? "#B45309" : "#DC2626")) : "#A1A1AA";
+      parts.push('<text x="' + lx.toFixed(1) + '" y="' + (ly - 2).toFixed(1) + '" text-anchor="' + anchor + '" font-size="11" font-weight="600" fill="#52525B">' + escXml(d.label) + "</text>");
+      parts.push('<text x="' + lx.toFixed(1) + '" y="' + (ly + 12).toFixed(1) + '" text-anchor="' + anchor + '" font-family="ui-monospace, Consolas, monospace" font-size="11" font-weight="700" fill="' + scCol + '">' + escXml(scoreText) + "</text>");
+    });
+    parts.push("</svg>");
+    return parts.join("");
+  }
+
+  function generateHealthReportHtml(reportData) {
+    const rd = reportData && typeof reportData === "object" ? reportData : {};
+    const docName = String(rd.docName || "EasyEDA_Project");
+    const generatedAt = String(rd.generatedAt || new Date().toISOString().slice(0, 19).replace("T", " "));
+    const summary = rd.boardSummary && typeof rd.boardSummary === "object" ? rd.boardSummary : {};
+    const health = rd.health || computeBoardHealthScore({});
+    const findings = Array.isArray(rd.findings) ? rd.findings : [];
+    const savings = health.savings || { bomRmb: 0, microviaRmb: 0, totalRmb: 0 };
+    const radarSvg = renderHealthRadarSvg(health);
+
+    const rowsHtml = findings.length
+      ? findings.map((f) => {
+        const sev = String(f.sev || "WARN").toUpperCase();
+        const sevCls = sev === "ERROR" ? "err" : (sev === "PASS" ? "ok" : "warn");
+        return (
+          "<tr>" +
+          '<td><span class="tag ' + sevCls + '">' + escXml(sev) + "</span></td>" +
+          '<td class="mono">' + escXml(f.dim || "-") + "</td>" +
+          '<td class="mono">' + escXml(f.rule || "-") + "</td>" +
+          '<td class="mono">' + escXml(f.target || "-") + "</td>" +
+          "<td>" + escXml(f.msg || "-") + "</td>" +
+          "</tr>"
+        );
+      }).join("")
+      : '<tr><td colspan="5" style="color:#15803D;font-weight:600;">未检出阻断错误或警告项。</td></tr>';
+
+    const dimCells = (health.dimensions || []).map((d) =>
+      "<tr><td>" + escXml(d.label) + '</td><td class="mono" style="text-align:right;font-weight:700;">' + escXml(d.score) + " / 100</td></tr>"
+    ).join("");
+
+    return (
+      '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/>' +
+      "<title>硬件体检报告 - " + escXml(docName) + "</title>" +
+      "<style>" +
+      "*{box-sizing:border-box}body{margin:0;background:#FAFAFA;color:#18181B;font-family:'Microsoft YaHei UI','PingFang SC',sans-serif;font-size:13px;line-height:1.55}" +
+      ".page{max-width:960px;margin:24px auto;background:#FFFFFF;border:1px solid #E4E4E7;border-radius:8px;padding:28px 32px}" +
+      ".head{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:1px solid #E4E4E7;padding-bottom:14px;margin-bottom:20px}" +
+      ".head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-0.01em}" +
+      ".meta{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#71717A;text-align:right}" +
+      ".grid{display:grid;grid-template-columns:300px 1fr;gap:20px;align-items:center;margin-bottom:20px}" +
+      ".score-box{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}" +
+      ".score-num{font-family:ui-monospace,Consolas,monospace;font-size:42px;font-weight:700;line-height:1}" +
+      ".grade{font-family:ui-monospace,Consolas,monospace;font-size:15px;font-weight:700;padding:3px 10px;border-radius:4px;border:1px solid #D4D4D8;background:#F4F4F5}" +
+      ".kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}" +
+      ".kpi{border:1px solid #E4E4E7;border-radius:6px;padding:10px 12px;background:#FAFAFA}" +
+      ".kpi .lbl{font-size:11.5px;color:#71717A}.kpi .val{font-family:ui-monospace,Consolas,monospace;font-size:16px;font-weight:700;margin-top:2px}" +
+      "table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}" +
+      "th,td{border-bottom:1px solid #E4E4E7;padding:7px 9px;text-align:left;vertical-align:top}" +
+      "th{background:#F4F4F5;color:#52525B;font-weight:700}" +
+      ".mono{font-family:ui-monospace,Consolas,monospace}" +
+      ".tag{display:inline-block;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;border:1px solid #E4E4E7}" +
+      ".tag.err{color:#DC2626;background:#FEF2F2;border-color:#FECACA}" +
+      ".tag.warn{color:#B45309;background:#FFFBEB;border-color:#FDE68A}" +
+      ".tag.ok{color:#15803D;background:#F0FDF4;border-color:#BBF7D0}" +
+      ".foot{margin-top:24px;padding-top:12px;border-top:1px solid #E4E4E7;display:flex;justify-content:space-between;font-size:11.5px;color:#71717A}" +
+      "@media print{body{background:#FFFFFF}.page{margin:0;border:none;border-radius:0;max-width:none;padding:16px}}" +
+      "</style></head><body><div class='page'>" +
+      "<div class='head'><div><h1>AgentEDA-Flow 整板硬件健康体检报告</h1>" +
+      "<div style='color:#71717A;font-size:12px;margin-top:4px;'>工程文档：" + escXml(docName) + "</div></div>" +
+      "<div class='meta'>生成时间：" + escXml(generatedAt) + "<br/>离线单文件报告 · 可直接打印或另存 PDF</div></div>" +
+      "<div class='grid'><div>" + radarSvg + "</div><div>" +
+      "<div class='score-box'><span class='score-num'>" + escXml(health.score) + "</span><span style='color:#71717A'>/ 100</span><span class='grade'>" + escXml(health.grade) + "</span></div>" +
+      "<div class='kpis'>" +
+      "<div class='kpi'><div class='lbl'>板框尺寸</div><div class='val'>" + escXml(summary.outline || "-") + "</div></div>" +
+      "<div class='kpi'><div class='lbl'>层数 / 器件</div><div class='val'>" + escXml((summary.layers ? summary.layers + "L" : "-") + " / " + (summary.components != null ? summary.components : "-")) + "</div></div>" +
+      "<div class='kpi'><div class='lbl'>预计可省费用</div><div class='val'>¥" + escXml(savings.totalRmb) + "</div></div>" +
+      "</div>" +
+      "<table><thead><tr><th>评估维度</th><th style='text-align:right'>得分</th></tr></thead><tbody>" + dimCells + "</tbody></table>" +
+      "</div></div>" +
+      "<h2 style='font-size:14px;margin:18px 0 6px;'>成本节省估算明细</h2>" +
+      "<table><thead><tr><th>省费项</th><th>估算金额</th><th>依据</th></tr></thead><tbody>" +
+      "<tr><td>SMT 基础库替代</td><td class='mono'>¥" + escXml(savings.bomRmb) + "</td><td>按扩展库换料费 ¥20/种估算</td></tr>" +
+      "<tr><td>收费微孔改免费孔</td><td class='mono'>¥" + escXml(savings.microviaRmb) + "</td><td>小于 12/20 mil 微孔升级为 24.2/12.1 mil</td></tr>" +
+      "<tr><td><strong>合计预计节省</strong></td><td class='mono'><strong>¥" + escXml(savings.totalRmb) + "</strong></td><td>仅供参考，以嘉立创实时计价为准</td></tr>" +
+      "</tbody></table>" +
+      "<h2 style='font-size:14px;margin:18px 0 6px;'>体检问题明细（共 " + findings.length + " 项）</h2>" +
+      "<table><thead><tr><th>级别</th><th>维度</th><th>规则</th><th>目标</th><th>说明与建议</th></tr></thead><tbody>" + rowsHtml + "</tbody></table>" +
+      "<div class='foot'><span>AgentEDA-Flow Companion v4.0.0 · Jeason Liu (@linxi27667) · MIT</span>" +
+      "<span class='mono'>github.com/linxi27667/agent-eda-flow</span></div>" +
+      "</div></body></html>"
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 12. Chat Cabin Safe Markdown Renderer & Clickable Ref Chips
+  // -------------------------------------------------------------------------
+  const CHAT_REF_RE = /\b((?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+)\b/g;
+
+  function extractRefsFromText(text) {
+    const out = [];
+    const seen = new Set();
+    const raw = String(text || "");
+    let m;
+    CHAT_REF_RE.lastIndex = 0;
+    while ((m = CHAT_REF_RE.exec(raw)) !== null) {
+      const ref = m[1];
+      if (!seen.has(ref)) {
+        seen.add(ref);
+        out.push(ref);
+        if (out.length >= 24) break;
+      }
+    }
+    return out;
+  }
+
+  function decorateInlineRefs(escapedLine) {
+    return escapedLine.replace(
+      /\b((?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+)\b/g,
+      '<button type="button" class="ref-chip" data-ref="$1">$1</button>'
+    );
+  }
+
+  function renderSafeMarkdownLite(text) {
+    const raw = String(text || "");
+    if (!raw) return "";
+    // 1. Pull fenced code blocks out before any inline formatting
+    const codeBlocks = [];
+    const withPlaceholders = raw.replace(/```[^\n]*\n?([\s\S]*?)```/g, function (_all, code) {
+      const idx = codeBlocks.length;
+      codeBlocks.push('<pre class="chat-code"><code>' + escXml(code.replace(/\n$/, "")) + "</code></pre>");
+      return "\u0000CODEBLOCK_" + idx + "\u0000";
+    });
+
+    const lines = withPlaceholders.split(/\r?\n/);
+    const out = [];
+    let inList = false;
+    let bqLines = [];
+    function flushBq() {
+      if (bqLines.length) {
+        out.push('<div class="chat-callout">' + bqLines.join("<br/>") + "</div>");
+        bqLines = [];
+      }
+    }
+
+    function formatInline(segment) {
+      // Split inline code spans so designators inside `code` remain clean monospace chips
+      const parts = String(segment).split(/(`[^`]+`)/g);
+      return parts.map((part) => {
+        if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+          return '<code class="chat-inline">' + escXml(part.slice(1, -1)) + "</code>";
+        }
+        let escaped = escXml(part);
+        escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        return decorateInlineRefs(escaped);
+      }).join("");
+    }
+
+    for (const line of lines) {
+      const cbMatch = line.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
+      if (cbMatch) {
+        flushBq();
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(codeBlocks[Number(cbMatch[1])] || "");
+        continue;
+      }
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushBq();
+        if (inList) { out.push("</ul>"); inList = false; }
+        continue;
+      }
+      const bqMatch = trimmed.match(/^>\s*(.+)$/);
+      if (bqMatch) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        bqLines.push(formatInline(bqMatch[1]));
+        continue;
+      }
+      flushBq();
+      const hMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
+      if (hMatch) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push('<div class="chat-h">' + formatInline(hMatch[1]) + "</div>");
+        continue;
+      }
+      const liMatch = trimmed.match(/^[-*]\s+(.+)$/);
+      if (liMatch) {
+        if (!inList) { out.push('<ul class="chat-ul">'); inList = true; }
+        out.push("<li>" + formatInline(liMatch[1]) + "</li>");
+        continue;
+      }
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push('<p class="chat-p">' + formatInline(trimmed) + "</p>");
+    }
+    flushBq();
+    if (inList) out.push("</ul>");
+    return out.join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // 13. Floating Cursor-Style AI Copilot Engine (Presets, Tools, Parser,
+  //     Deterministic Placement & 45-degree Trace Planners)
+  // -------------------------------------------------------------------------
+  const LLM_PRESETS = [
+    {
+      id: "hualong",
+      label: "华龙算力 (DeepSeek 百亿补贴)",
+      baseUrl: "https://api.hualong-ai.com/v1",
+      model: "cn:deepseek-v4.1-flash",
+      note: "无 CORS 头，推荐使用「本机代理」模式",
+    },
+    {
+      id: "deepseek",
+      label: "DeepSeek 官方",
+      baseUrl: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      note: "推荐直连，支持 Function Calling",
+    },
+    {
+      id: "qwen",
+      label: "阿里云通义千问 (Qwen)",
+      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      model: "qwen-plus",
+      note: "OpenAI 兼容接口",
+    },
+    {
+      id: "glm",
+      label: "智谱 GLM",
+      baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+      model: "glm-4-plus",
+      note: "OpenAI 兼容接口",
+    },
+    {
+      id: "kimi",
+      label: "Moonshot Kimi",
+      baseUrl: "https://api.moonshot.cn/v1",
+      model: "moonshot-v1-auto",
+      note: "OpenAI 兼容接口",
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      baseUrl: "https://openrouter.ai/api/v1",
+      model: "deepseek/deepseek-chat-v3-0324",
+      note: "支持浏览器 CORS 直连",
+    },
+    {
+      id: "custom",
+      label: "自定义 OpenAI 兼容 / 华龙 / 中转站",
+      baseUrl: "",
+      model: "",
+      note: "无 CORS 时请切至「本机代理」模式",
+    },
+  ];
+
+  function buildLlmEndpointUrl(baseUrl) {
+    const raw = String(baseUrl || "").trim();
+    if (!raw) {
+      return { ok: false, url: "", reason: "API 地址不能为空" };
+    }
+    if (!/^https?:\/\//i.test(raw)) {
+      return { ok: false, url: "", reason: "API 地址必须以 http:// 或 https:// 开头" };
+    }
+    const clean = raw.replace(/\/+$/, "");
+    if (!/^https?:\/\/[^/\s]+/i.test(clean)) {
+      return { ok: false, url: "", reason: "API 地址域名无效" };
+    }
+    const url = /\/chat\/completions$/i.test(clean)
+      ? clean
+      : clean + "/chat/completions";
+    return { ok: true, url };
+  }
+
+  const LOCAL_SURGICAL_TOOLS = [
+    {
+      type: "function",
+      function: {
+        name: "run_drc_and_dfm_audit",
+        description: "离线执行当前 PCB 实时 DRC 与 DFM/省费体检（收费微孔<0.30mm、倒置丝印、板框尺寸）。",
+        parameters: {
+          type: "object",
+          properties: {
+            include_bom: { type: "boolean", description: "是否同时检查基础库可替省费项，默认 true" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "apply_safe_fixes",
+        description: "执行安全可撤回的局域工艺修复：fix_microvias、fix_silkscreen、add_stitch_vias、add_keepout、inject_impedance_rules、label_header_pins。",
+        parameters: {
+          type: "object",
+          properties: {
+            actions: {
+              type: "array",
+              items: {
+                type: "string",
+                enum: [
+                  "fix_microvias",
+                  "fix_silkscreen",
+                  "add_stitch_vias",
+                  "add_keepout",
+                  "inject_impedance_rules",
+                  "label_header_pins",
+                ],
+              },
+            },
+            stackup: { type: "string" },
+          },
+          required: ["actions"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "highlight_and_locate",
+        description: "在嘉立创 EDA 画布上高亮选中并平移缩放定位到指定位号、网络或坐标(mil)。",
+        parameters: {
+          type: "object",
+          properties: {
+            designators: { type: "array", items: { type: "string" } },
+            net: { type: "string" },
+            x_mil: { type: "number" },
+            y_mil: { type: "number" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "inspect_schematic_and_export_pins",
+        description: "扫描当前原理图网表检查单端悬空网、拼写相似错误，并生成 C11 board_pins.h 引脚头文件。",
+        parameters: {
+          type: "object",
+          properties: {
+            export_header: { type: "boolean" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "sync_epro2_to_engine",
+        description: "将当前打开的嘉立创工程导出为 .epro2 上传至本机 AgentEDA-Flow 引擎进行深度审计或规则布局布线。",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "import_epro2_from_engine",
+        description: "从本机 AgentEDA-Flow 引擎导回已编译/已布线的 .epro2 工程并在嘉立创 EDA 中打开。",
+        parameters: {
+          type: "object",
+          properties: {
+            open_doc: { type: "string", enum: ["pcb", "sch"] },
+          },
+        },
+      },
+    },
+  ];
+
+  const ENGINE_TOOL_LABELS = {
+    studio_ask_user: "发起结构化追问",
+    studio_emit_plan_gate: "提交方案计划门",
+    studio_ledger_update: "更新需求账本",
+    studio_selection_update: "更新选型记录",
+    studio_part_fact_query: "检索器件实证库",
+    studio_part_fact_save: "沉淀器件实证",
+    studio_datasheet_slice: "切片查询数据手册",
+    eda_get_roadmap: "检查工程进度与路线图",
+    eda_detect_env: "检测本机 EDA 工具链",
+    eda_init_workspace: "初始化隔离工程目录",
+    eda_blocks_list: "浏览已验证 EMC 电路块",
+    eda_block_show: "查看电路块拓扑",
+    eda_parts_search: "检索立创基础库器件",
+    eda_lcsc_pins: "核验真实物理脚序",
+    eda_calc_impedance: "计算嘉立创叠层阻抗",
+    eda_pinmux_check: "校验 MCU PinMux 合法性",
+    eda_audit_netlist: "审计原理图网表电气规则",
+    eda_solve_physics: "校核功率/热/浪涌降额",
+    eda_plan_init: "PCB 架构与分区规划",
+    eda_sch_build: "Carbon-A4 原理图编译",
+    eda_sch_patch: "原理图增量 ECO 补丁",
+    eda_sch_panel: "生成右侧红字布局建议面板",
+    eda_sch_audit: "原理图 9 门禁视觉审计",
+    eda_pcb_place: "规则驱动模块化布局",
+    eda_pcb_route: "纯自研多层 45° 规则布线",
+    eda_pcb_pour_and_fanout: "执行扇出与规范铺铜",
+    eda_ground_stitch: "无冲突缝合地孔",
+    eda_keepout_gen: "生成晶振/电感禁铺与铣槽",
+    eda_pcb_silk_align: "零压盘丝印对齐",
+    eda_audit_power_integrity: "IPC-2152 电源完整性审计",
+    eda_pcb_audit: "PCB 15 门禁工业审计",
+    eda_render_lens: "渲染 PCB 局部透视 SVG",
+    eda_client_verify: "嘉立创原生 DRC 闭环验证",
+    eda_client_project: "同步工程到工作区",
+    eda_client_open: "在嘉立创中打开工程",
+    eda_tapeout_signoff: "4 源投板签核核验",
+    eda_export_handoff: "导出固件交接包",
+  };
+
+  function formatEngineToolLabel(toolName) {
+    const k = String(toolName || "").trim();
+    return ENGINE_TOOL_LABELS[k] || k || "引擎工具";
+  }
+
+  function _safeJsonParse(str) {
+    if (str && typeof str === "object") return str;
+    try {
+      return JSON.parse(String(str || "{}"));
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  function parseLlmResponse(rawResponse) {
+    const raw = rawResponse && typeof rawResponse === "object" ? rawResponse : {};
+    const choice = Array.isArray(raw.choices) && raw.choices[0] ? raw.choices[0] : {};
+    const msg = choice.message && typeof choice.message === "object" ? choice.message : {};
+    let content = typeof msg.content === "string"
+      ? msg.content
+      : (Array.isArray(msg.content) ? msg.content.map((p) => (p && p.text) || "").join("") : "");
+    const toolCalls = [];
+
+    if (Array.isArray(msg.tool_calls)) {
+      msg.tool_calls.forEach((tc, idx) => {
+        if (!tc || typeof tc !== "object") return;
+        const fn = tc.function && typeof tc.function === "object" ? tc.function : {};
+        const name = String(fn.name || tc.name || "").trim();
+        if (!name) return;
+        toolCalls.push({
+          id: String(tc.id || ("call_" + idx)),
+          name,
+          args: _safeJsonParse(fn.arguments != null ? fn.arguments : tc.arguments),
+        });
+      });
+    }
+
+    // Fallback for OpenAI-compatible models emitting fenced ```tool_call JSON blocks
+    if (!toolCalls.length && content) {
+      const re = /```tool_call\s*([\s\S]*?)```/gi;
+      let m;
+      let idx = 0;
+      let stripped = content;
+      while ((m = re.exec(content)) !== null) {
+        const parsed = _safeJsonParse(m[1].trim());
+        const name = String(parsed.name || "").trim();
+        if (name) {
+          toolCalls.push({
+            id: "fence_" + idx,
+            name,
+            args: parsed.arguments && typeof parsed.arguments === "object" ? parsed.arguments : (parsed.args || {}),
+          });
+          stripped = stripped.replace(m[0], "");
+          idx += 1;
+        }
+      }
+      content = stripped.trim();
+    }
+
+    return {
+      content: String(content || "").trim(),
+      toolCalls,
+      usage: raw.usage || null,
+      finishReason: choice.finish_reason || null,
+    };
+  }
+
+  function _clampToRect(val, minV, maxV) {
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV <= minV) return val;
+    return Math.max(minV, Math.min(maxV, val));
+  }
+
+  function _isOverlap(x, y, occupied, minDist) {
+    for (let i = 0; i < occupied.length; i += 1) {
+      if (Math.hypot(x - occupied[i].x, y - occupied[i].y) < minDist) return true;
+    }
+    return false;
+  }
+
+  function _findFreeNear(tx, ty, occupied, minDist, bounds, maxStep) {
+    const steps = Number(maxStep) || 14;
+    const bx = _clampToRect(tx, bounds.minX, bounds.maxX);
+    const by = _clampToRect(ty, bounds.minY, bounds.maxY);
+    if (!_isOverlap(bx, by, occupied, minDist)) return { x: bx, y: by };
+    const ringStep = Math.max(60, minDist * 0.85);
+    for (let r = 1; r <= steps; r += 1) {
+      const dist = r * ringStep;
+      const dirs = [
+        [0, dist], [dist, 0], [0, -dist], [-dist, 0],
+        [dist, dist], [dist, -dist], [-dist, -dist], [-dist, dist],
+      ];
+      for (let d = 0; d < dirs.length; d += 1) {
+        const cx = _clampToRect(tx + dirs[d][0], bounds.minX, bounds.maxX);
+        const cy = _clampToRect(ty + dirs[d][1], bounds.minY, bounds.maxY);
+        if (!_isOverlap(cx, cy, occupied, minDist)) return { x: cx, y: cy };
+      }
+    }
+    return { x: bx, y: by };
+  }
+
+  function _compMetaStr(c) {
+    return [c.designator, c.name, c.value, c.footprint].filter(Boolean).join(" ").toUpperCase();
+  }
+
+  function _isXtalNet(net) {
+    const n = String(net || "").toUpperCase();
+    return /(XTAL|OSC|HSE|LSE|XIN|XOUT|CLK_IN|CLK_OUT)/.test(n);
+  }
+
+  function _estimateCompRadiusMil(comp, pinsByDes) {
+    const des = String((comp && comp.designator) || "").toUpperCase();
+    const meta = _compMetaStr(comp || {});
+    const pins = pinsByDes ? (pinsByDes[des] || pinsByDes[comp.designator] || []) : [];
+    if (pins.length >= 2) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of pins) {
+        const px = Number(p.x);
+        const py = Number(p.y);
+        if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      if (Number.isFinite(minX)) {
+        const halfDiag = 0.5 * Math.hypot(maxX - minX, maxY - minY);
+        if (halfDiag >= 20) return Math.min(480, Math.max(48, halfDiag + 28));
+      }
+    }
+    if (/(BGA|LQFP144|LQFP100|ESP32|WROOM|MODULE)/.test(meta)) return 260;
+    if (/(LQFP64|LQFP48|QFP|TYPE-?C|USB-?C|RJ45|HDMI)/.test(meta)) return 190;
+    if (/(SOT-?223|TO-?252|DPAK|SOIC-?16|SOP-?16|HDR|PINHDR|2\.54)/.test(meta)) return 145;
+    if (/(SOIC-?8|SOP-?8|SOT-?23|TSSOP|MSOP|HC-?49|XTAL|3225|5032)/.test(meta)) return 95;
+    if (/(1206|1210|SMA|SMB)/.test(meta)) return 72;
+    if (/(0805|0603|LED)/.test(meta)) return 52;
+    if (/(0402|0201)/.test(meta)) return 38;
+    if (/^U\d+/.test(des)) return 150;
+    if (/^(J|CN|TB|JP|P)\d+/.test(des)) return 160;
+    if (/^(Y|X)\d+/.test(des)) return 95;
+    return 50;
+  }
+
+  function _isOverlapRadius(x, y, radius, occupied, gap) {
+    const pad = Number.isFinite(gap) ? gap : 35;
+    for (let i = 0; i < occupied.length; i += 1) {
+      const o = occupied[i];
+      const oR = Number.isFinite(o.r) ? o.r : 45;
+      if (Math.hypot(x - o.x, y - o.y) < (radius + oR + pad)) return true;
+    }
+    return false;
+  }
+
+  function _findFreeNearRadius(tx, ty, radius, occupied, bounds, gap, maxStep) {
+    const steps = Number(maxStep) || 18;
+    const bx = _clampToRect(tx, bounds.minX, bounds.maxX);
+    const by = _clampToRect(ty, bounds.minY, bounds.maxY);
+    if (!_isOverlapRadius(bx, by, radius, occupied, gap)) return { x: bx, y: by, r: radius };
+    const ringStep = Math.max(50, Math.min(110, radius + 20));
+    for (let r = 1; r <= steps; r += 1) {
+      const dist = r * ringStep;
+      const dirs = [
+        [0, dist], [dist, 0], [0, -dist], [-dist, 0],
+        [dist, dist], [dist, -dist], [-dist, -dist], [-dist, dist],
+      ];
+      for (let d = 0; d < dirs.length; d += 1) {
+        const cx = _clampToRect(tx + dirs[d][0], bounds.minX, bounds.maxX);
+        const cy = _clampToRect(ty + dirs[d][1], bounds.minY, bounds.maxY);
+        if (!_isOverlapRadius(cx, cy, radius, occupied, gap)) return { x: cx, y: cy, r: radius };
+      }
+    }
+    return { x: bx, y: by, r: radius };
+  }
+
+  function planSchOrthogonalWire(p1, p2, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const x1 = Math.round(Number(p1 && p1.x));
+    const y1 = Math.round(Number(p1 && p1.y));
+    const x2 = Math.round(Number(p2 && p2.x));
+    const y2 = Math.round(Number(p2 && p2.y));
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
+    if (x1 === x2 && y1 === y2) return [x1, y1];
+    if (x1 === x2 || y1 === y2) return [x1, y1, x2, y2];
+
+    const stub = Math.max(0, Math.round(Number(o.stubLen != null ? o.stubLen : 20)));
+    function outwardVec(rot) {
+      if (!Number.isFinite(rot)) return null;
+      const r = ((rot % 360) + 360) % 360;
+      if (Math.abs(r - 0) < 15) return [1, 0];
+      if (Math.abs(r - 90) < 15) return [0, 1];
+      if (Math.abs(r - 180) < 15) return [-1, 0];
+      if (Math.abs(r - 270) < 15) return [0, -1];
+      return null;
+    }
+
+    const v1 = stub > 0 ? outwardVec(Number(p1.rotation)) : null;
+    const v2 = stub > 0 ? outwardVec(Number(p2.rotation)) : null;
+    const s1x = v1 ? x1 + v1[0] * stub : x1;
+    const s1y = v1 ? y1 + v1[1] * stub : y1;
+    const s2x = v2 ? x2 + v2[0] * stub : x2;
+    const s2y = v2 ? y2 + v2[1] * stub : y2;
+
+    const raw = [];
+    function pushPt(px, py) {
+      if (raw.length >= 2 && raw[raw.length - 2] === px && raw[raw.length - 1] === py) return;
+      raw.push(px, py);
+    }
+
+    pushPt(x1, y1);
+    if (v1) pushPt(s1x, s1y);
+    if (s1x === s2x || s1y === s2y) {
+      pushPt(s2x, s2y);
+    } else if (o.preferHorizontalFirst !== false) {
+      const midX = Math.round((s1x + s2x) / 20) * 10;
+      if (Math.abs(s1x - s2x) >= 40) {
+        pushPt(midX, s1y);
+        pushPt(midX, s2y);
+      } else {
+        pushPt(s2x, s1y);
+      }
+      pushPt(s2x, s2y);
+    } else {
+      pushPt(s1x, s2y);
+      pushPt(s2x, s2y);
+    }
+    pushPt(x2, y2);
+
+    // Collapse collinear intermediate vertices so wires stay minimal & crisp
+    const pts = [];
+    for (let i = 0; i < raw.length; i += 2) {
+      pts.push([raw[i], raw[i + 1]]);
+    }
+    const clean = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      if (clean.length >= 2) {
+        const a = clean[clean.length - 2];
+        const b = clean[clean.length - 1];
+        const c = pts[i];
+        if ((a[0] === b[0] && b[0] === c[0]) || (a[1] === b[1] && b[1] === c[1])) {
+          clean[clean.length - 1] = c;
+          continue;
+        }
+      }
+      clean.push(pts[i]);
+    }
+    const flat = [];
+    clean.forEach(([px, py]) => flat.push(px, py));
+    return flat;
+  }
+
+  function buildRoundedRectOutlinePoly(cx, cy, wMil, hMil, rMil) {
+    const hw = Math.max(50, Number(wMil) * 0.5);
+    const hh = Math.max(50, Number(hMil) * 0.5);
+    const r = Math.max(0, Math.min(Number(rMil) || 0, Math.min(hw, hh) * 0.45));
+    const round1 = (v) => Math.round(v * 10) / 10;
+    const xL = round1(cx - hw);
+    const xR = round1(cx + hw);
+    const yB = round1(cy - hh);
+    const yT = round1(cy + hh);
+    if (r < 2) {
+      return [xL, yB, "L", xR, yB, xR, yT, xL, yT, xL, yB];
+    }
+    const rc = round1(r);
+    return [
+      round1(xL + rc), yB,
+      "L",
+      round1(xR - rc), yB,
+      "ARC", 90, xR, round1(yB + rc),
+      "L",
+      xR, round1(yT - rc),
+      "ARC", 90, round1(xR - rc), yT,
+      "L",
+      round1(xL + rc), yT,
+      "ARC", 90, xL, round1(yT - rc),
+      "L",
+      xL, round1(yB + rc),
+      "ARC", 90, round1(xL + rc), yB,
+    ];
+  }
+
+  function planDecouplingPlacement(opts) {
+    const src = opts && typeof opts === "object" ? opts : {};
+    const components = Array.isArray(src.components) ? src.components : [];
+    const pinsByDes = src.pinsByDesignator && typeof src.pinsByDesignator === "object" ? src.pinsByDesignator : {};
+    const bbox = src.bbox && Number.isFinite(src.bbox.minX) && Number.isFinite(src.bbox.maxX)
+      ? src.bbox
+      : { minX: -2000, maxX: 2000, minY: -2000, maxY: 2000 };
+    const padMargin = 60;
+    const bounds = {
+      minX: bbox.minX + padMargin,
+      maxX: bbox.maxX - padMargin,
+      minY: bbox.minY + padMargin,
+      maxY: bbox.maxY - padMargin,
+    };
+
+    const ics = components.filter((c) => {
+      const des = String(c.designator || "").toUpperCase();
+      const pins = pinsByDes[des] || pinsByDes[c.designator] || [];
+      return /^U\d+/.test(des) || pins.length >= 6;
+    });
+
+    const occupied = ics.map((c) => ({
+      x: Number(c.x) || 0,
+      y: Number(c.y) || 0,
+      r: _estimateCompRadiusMil(c, pinsByDes),
+    }));
+    const icByNet = new Map();
+    for (const ic of ics) {
+      const des = String(ic.designator || "").toUpperCase();
+      const pins = pinsByDes[des] || pinsByDes[ic.designator] || [];
+      for (const pin of pins) {
+        const net = String(pin.net || "").trim().toUpperCase();
+        if (!net || isGndNet(net)) continue;
+        if (!icByNet.has(net)) icByNet.set(net, []);
+        icByNet.get(net).push({ ic, pin });
+      }
+    }
+
+    const netUseCounter = new Map();
+    const moves = [];
+    const skipped = [];
+    const offsetMil = 95;
+
+    for (const comp of components) {
+      const des = String(comp.designator || "").toUpperCase();
+      const isCap = /^C\d+/.test(des);
+      const isXtal = /^(Y|X)\d+/.test(des);
+      if (!isCap && !isXtal) continue;
+      const pins = pinsByDes[des] || pinsByDes[comp.designator] || [];
+      if (pins.length < 2) {
+        skipped.push({ designator: comp.designator, reason: "引脚数据不足" });
+        continue;
+      }
+      const pinNets = pins.map((p) => String(p.net || "").trim().toUpperCase()).filter(Boolean);
+      const hasGnd = pinNets.some((n) => isGndNet(n));
+
+      let targetMatch = null;
+      let kindLabel = "";
+      if (isCap && hasGnd && pins.length <= 3) {
+        const pwrNet = pinNets.find((n) => !isGndNet(n) && isPowerNet(n));
+        if (pwrNet && icByNet.has(pwrNet)) {
+          const candidates = icByNet.get(pwrNet);
+          const idx = netUseCounter.get(pwrNet) || 0;
+          netUseCounter.set(pwrNet, idx + 1);
+          targetMatch = candidates[idx % candidates.length];
+          kindLabel = "去耦电容贴近 " + targetMatch.ic.designator + " 电源脚(" + pwrNet + ")";
+        }
+      } else if (isXtal) {
+        const xNet = pinNets.find((n) => !isGndNet(n) && (_isXtalNet(n) || icByNet.has(n)));
+        if (xNet && icByNet.has(xNet)) {
+          targetMatch = icByNet.get(xNet)[0];
+          kindLabel = "晶振贴近 " + targetMatch.ic.designator + " 时钟脚(" + xNet + ")";
+        }
+      }
+
+      if (!targetMatch) continue;
+      const icX = Number(targetMatch.ic.x) || 0;
+      const icY = Number(targetMatch.ic.y) || 0;
+      const px = Number.isFinite(Number(targetMatch.pin.x)) ? Number(targetMatch.pin.x) : icX;
+      const py = Number.isFinite(Number(targetMatch.pin.y)) ? Number(targetMatch.pin.y) : icY;
+      const vx = px - icX;
+      const vy = py - icY;
+      let ox = 0;
+      let oy = 0;
+      let rot = 0;
+      if (Math.abs(vx) >= Math.abs(vy)) {
+        ox = vx >= 0 ? offsetMil : -offsetMil;
+        rot = 0;
+      } else {
+        oy = vy >= 0 ? offsetMil : -offsetMil;
+        rot = 90;
+      }
+      const compR = _estimateCompRadiusMil(comp, pinsByDes);
+      const placed = _findFreeNearRadius(px + ox, py + oy, compR, occupied, bounds, isXtal ? 50 : 45, 16);
+      occupied.push(placed);
+      moves.push({
+        designator: comp.designator,
+        x: Math.round(placed.x * 10) / 10,
+        y: Math.round(placed.y * 10) / 10,
+        rotation: rot,
+        reason: kindLabel,
+      });
+    }
+
+    return { moves, skipped };
+  }
+
+  function planModularFloorplan(opts) {
+    const src = opts && typeof opts === "object" ? opts : {};
+    const components = Array.isArray(src.components) ? src.components : [];
+    const pinsByDes = src.pinsByDesignator && typeof src.pinsByDesignator === "object" ? src.pinsByDesignator : {};
+    const marginMil = Math.max(40, Number(src.marginMil) || 120);
+    const bbox = src.bbox && Number.isFinite(src.bbox.minX) && Number.isFinite(src.bbox.maxX)
+      ? src.bbox
+      : { minX: 0, maxX: 3000, minY: 0, maxY: 2000 };
+
+    const usable = {
+      minX: bbox.minX + marginMil,
+      maxX: bbox.maxX - marginMil,
+      minY: bbox.minY + marginMil,
+      maxY: bbox.maxY - marginMil,
+    };
+    const w = Math.max(400, usable.maxX - usable.minX);
+    const h = Math.max(400, usable.maxY - usable.minY);
+    const cx = (usable.minX + usable.maxX) * 0.5;
+    const cy = (usable.minY + usable.maxY) * 0.5;
+
+    const connectors = [];
+    const primaryIcs = [];
+    const powerParts = [];
+    const restParts = [];
+
+    for (const c of components) {
+      const des = String(c.designator || "").toUpperCase();
+      const meta = _compMetaStr(c);
+      const pins = pinsByDes[des] || pinsByDes[c.designator] || [];
+      const isConn =
+        /^(J|CN|USB|CON|TB|JP|P)\d+/.test(des) ||
+        /(USB|TYPE-?C|RJ45|HDMI|HEADER|SMA|DC-?JACK|TERMINAL|PINHDR|FPC)/.test(meta);
+      const isPowerIc =
+        /^U\d+/.test(des) &&
+        /(LDO|BUCK|BOOST|AMS1117|MP1584|TPS\d|LM2596|SY8089|RT9013|XC6206|ME6211|DCDC)/.test(meta);
+      const isPowerDiscrete = /^(L|FB|D|TVS|F)\d+/.test(des) && !/LED/.test(meta);
+
+      if (isConn) {
+        connectors.push({ c, meta, pinCount: pins.length });
+      } else if (isPowerIc || isPowerDiscrete) {
+        powerParts.push({ c, meta, pinCount: pins.length });
+      } else if (/^U\d+/.test(des)) {
+        primaryIcs.push({ c, meta, pinCount: pins.length });
+      } else {
+        restParts.push({ c, meta, pinCount: pins.length });
+      }
+    }
+
+    primaryIcs.sort((a, b) => b.pinCount - a.pinCount);
+    const moves = [];
+    const placedPos = new Map();
+    const occupied = [];
+
+    function recordMove(comp, x, y, rot, zone, reason) {
+      const fx = Math.round(_clampToRect(x, usable.minX, usable.maxX) * 10) / 10;
+      const fy = Math.round(_clampToRect(y, usable.minY, usable.maxY) * 10) / 10;
+      moves.push({ designator: comp.designator, x: fx, y: fy, rotation: rot, zone, reason });
+      placedPos.set(String(comp.designator || "").toUpperCase(), { x: fx, y: fy });
+      occupied.push({ x: fx, y: fy, r: _estimateCompRadiusMil(comp, pinsByDes) });
+    }
+
+    // 1. Connectors snapped cleanly to board edges
+    const leftConns = [];
+    const rightConns = [];
+    connectors.forEach((item) => {
+      if (/(USB|TYPE-?C|DC-?JACK|PWR|POWER|BAT)/.test(item.meta)) leftConns.push(item);
+      else rightConns.push(item);
+    });
+    leftConns.forEach((item, idx) => {
+      const step = h / (leftConns.length + 1);
+      recordMove(item.c, usable.minX + 60, usable.minY + step * (idx + 1), 90, "connector", "接口/电源口贴左边沿");
+    });
+    rightConns.forEach((item, idx) => {
+      const step = h / (rightConns.length + 1);
+      recordMove(item.c, usable.maxX - 60, usable.minY + step * (idx + 1), 270, "connector", "排针/接口贴右边沿");
+    });
+
+    // 2. Primary ICs centered in core zone
+    const icCols = Math.max(1, Math.ceil(Math.sqrt(primaryIcs.length)));
+    const icRows = Math.max(1, Math.ceil(primaryIcs.length / icCols));
+    primaryIcs.forEach((item, idx) => {
+      const col = idx % icCols;
+      const row = Math.floor(idx / icCols);
+      const sx = icCols === 1 ? cx : (cx - w * 0.16 + (col / Math.max(1, icCols - 1)) * w * 0.32);
+      const sy = icRows === 1 ? cy : (cy - h * 0.16 + (row / Math.max(1, icRows - 1)) * h * 0.32);
+      recordMove(item.c, sx, sy, 0, "core", "主控/核心芯片居中摆放");
+    });
+
+    // 3. Power stage grouped in top-left/left power zone near power connector
+    const pwrBaseX = usable.minX + Math.min(340, w * 0.24);
+    const pwrBaseY = usable.maxY - Math.min(260, h * 0.22);
+    powerParts.forEach((item, idx) => {
+      const col = idx % 3;
+      const row = Math.floor(idx / 3);
+      const rP = _estimateCompRadiusMil(item.c, pinsByDes);
+      const free = _findFreeNearRadius(pwrBaseX + col * 170, pwrBaseY - row * 150, rP, occupied, usable, 35, 16);
+      recordMove(item.c, free.x, free.y, 0, "power", "电源链路分区聚拢");
+    });
+
+    // 4. Decoupling caps & crystals snapped near their parent IC using virtual positions
+    const virtualComps = components.map((c) => {
+      const des = String(c.designator || "").toUpperCase();
+      const pos = placedPos.get(des);
+      return pos ? Object.assign({}, c, { x: pos.x, y: pos.y }) : c;
+    });
+    const virtualPins = {};
+    for (const [des, pins] of Object.entries(pinsByDes)) {
+      const up = String(des).toUpperCase();
+      const origC = components.find((x) => String(x.designator || "").toUpperCase() === up);
+      const nextPos = placedPos.get(up);
+      if (origC && nextPos) {
+        const dx = nextPos.x - (Number(origC.x) || 0);
+        const dy = nextPos.y - (Number(origC.y) || 0);
+        virtualPins[des] = pins.map((p) => Object.assign({}, p, { x: (Number(p.x) || 0) + dx, y: (Number(p.y) || 0) + dy }));
+      } else {
+        virtualPins[des] = pins;
+      }
+    }
+    const decoupleRes = planDecouplingPlacement({ components: virtualComps, pinsByDesignator: virtualPins, bbox });
+    for (const m of decoupleRes.moves) {
+      const orig = components.find((x) => String(x.designator || "").toUpperCase() === String(m.designator).toUpperCase());
+      if (!orig) continue;
+      recordMove(orig, m.x, m.y, m.rotation, "decouple", m.reason);
+    }
+
+    // 5. Remaining passives near connected centroid on collision-free spiral grid
+    const netCentroid = new Map();
+    const netSum = new Map();
+    for (const [des, pos] of placedPos.entries()) {
+      const pins = pinsByDes[des] || [];
+      for (const p of pins) {
+        const net = String(p.net || "").trim().toUpperCase();
+        if (!net || isGndNet(net)) continue;
+        const cur = netSum.get(net) || { sx: 0, sy: 0, n: 0 };
+        cur.sx += pos.x;
+        cur.sy += pos.y;
+        cur.n += 1;
+        netSum.set(net, cur);
+      }
+    }
+    for (const [net, s] of netSum.entries()) {
+      netCentroid.set(net, { x: s.sx / s.n, y: s.sy / s.n });
+    }
+
+    restParts.forEach((item) => {
+      const des = String(item.c.designator || "").toUpperCase();
+      if (placedPos.has(des)) return;
+      const pins = pinsByDes[des] || pinsByDes[item.c.designator] || [];
+      let tx = cx;
+      let ty = cy - Math.min(200, h * 0.22);
+      let cnt = 0;
+      let sx = 0;
+      let sy = 0;
+      for (const p of pins) {
+        const net = String(p.net || "").trim().toUpperCase();
+        if (net && netCentroid.has(net)) {
+          const nc = netCentroid.get(net);
+          sx += nc.x;
+          sy += nc.y;
+          cnt += 1;
+        }
+      }
+      if (cnt > 0) {
+        tx = sx / cnt;
+        ty = sy / cnt;
+      }
+      const rP = _estimateCompRadiusMil(item.c, pinsByDes);
+      const free = _findFreeNearRadius(tx, ty, rP, occupied, usable, 32, 20);
+      recordMove(item.c, free.x, free.y, 0, "passive", cnt > 0 ? "就近归属相连网络" : "外围网格整理");
+    });
+
+    return {
+      moves,
+      zoneSummary: {
+        connectors: connectors.length,
+        coreIcs: primaryIcs.length,
+        power: powerParts.length,
+        decoupled: decoupleRes.moves.length,
+        passives: moves.filter((m) => m.zone === "passive").length,
+      },
+    };
+  }
+
+  function planManhattan45Route(startPt, endPt, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const x1 = Number(startPt && startPt.x);
+    const y1 = Number(startPt && startPt.y);
+    const x2 = Number(endPt && endPt.x);
+    const y2 = Number(endPt && endPt.y);
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+    if (adx < 0.5 && ady < 0.5) return [];
+
+    // Already straight horizontal, vertical, or exact 45-degree
+    if (adx < 0.5 || ady < 0.5 || Math.abs(adx - ady) < 1.0) {
+      return [{ x1, y1, x2, y2 }];
+    }
+
+    const preferDiagFirst = o.preferDiagFirst !== false;
+    const diagLen = Math.min(adx, ady);
+    const sx = dx >= 0 ? 1 : -1;
+    const sy = dy >= 0 ? 1 : -1;
+
+    // For short jogs (>15 mil both axes), emit clean 45-deg diagonal + orthogonal straight segment
+    if (diagLen > 15) {
+      if (preferDiagFirst) {
+        const mx = Math.round((x1 + sx * diagLen) * 10) / 10;
+        const my = Math.round((y1 + sy * diagLen) * 10) / 10;
+        return [
+          { x1, y1, x2: mx, y2: my },
+          { x1: mx, y1: my, x2, y2 },
+        ];
+      }
+      const mx = Math.round((x2 - sx * diagLen) * 10) / 10;
+      const my = Math.round((y2 - sy * diagLen) * 10) / 10;
+      return [
+        { x1, y1, x2: mx, y2: my },
+        { x1: mx, y1: my, x2, y2 },
+      ];
+    }
+
+    // Very tiny offset (<15 mil): single bevelled midpoint avoids 90-degree sharp corner
+    const chamfer = Math.max(2, Math.min(diagLen, 10));
+    const mx = Math.round((x1 + sx * chamfer) * 10) / 10;
+    const my = Math.round((y1 + sy * chamfer) * 10) / 10;
+    const ex = Math.round((x2 - (adx > ady ? 0 : sx * 0)) * 10) / 10;
+    const ey = Math.round((y2 - (ady > adx ? 0 : sy * 0)) * 10) / 10;
+    return [
+      { x1, y1, x2: mx, y2: my },
+      { x1: mx, y1: my, x2: ex, y2: ey },
+    ];
+  }
+
+  function isFromScratchDesignPrompt(text) {
+    const t = String(text || "").trim();
+    if (!t) return false;
+    if (/(当前板|当前工程|改一下|优化当前|重排|重布|体检|审计|检查一下|导出)/i.test(t) && !/(从零|新建|重新画|画一个|画一块|设计一款)/.test(t)) {
+      return false;
+    }
+    return /(从零|新建.*板|画一个|画一块|设计一款|核心板|开发板|最小系统)/i.test(t);
+  }
+
+  function shouldStartNewEngineProject(text, intentId, currentProjectId) {
+    if (intentId === "engine_build_demo") return true;
+    if (intentId) return false;
+    const t = String(text || "").trim();
+    if (!t) return false;
+    const negatedNew = /(?:勿|不要|别|不|禁止|无需|不用)\s*(?:从零|新建|重新开始|重新画|另起)/i.test(t);
+    if (!negatedNew && /(从零|新建.*工程|新建.*板|重新开始|重新画|另起)/i.test(t)) return true;
+    return !currentProjectId && isFromScratchDesignPrompt(t);
+  }
+
+  function formatUsageBadge(data) {
+    const d = data && typeof data === "object" ? data : {};
+    const tot = Number(d.total_tokens) || (
+      (Number(d.prompt_tokens) || 0)
+      + (Number(d.input_tokens) || 0)
+      + (Number(d.cache_read_tokens) || 0)
+      + (Number(d.completion_tokens) || 0)
+      + (Number(d.output_tokens) || 0)
+    );
+    const cost = Number(d.cost_cny);
+    const parts = [];
+    if (tot > 0) parts.push(tot.toLocaleString() + " tok");
+    if (Number.isFinite(cost) && cost > 0) parts.push("¥" + cost.toFixed(cost < 0.01 ? 4 : 3));
+    return parts.join(" · ");
+  }
+
+  function formatProfileOptionLabel(prof) {
+    const p = prof && typeof prof === "object" ? prof : {};
+    const name = String(p.name || p.id || "默认档位").trim();
+    const model = String(p.model || "").trim();
+    if (!model) return name;
+    return name + " (" + model + ")";
+  }
+
+  // -------------------------------------------------------------------------
+  // Sticky-Bottom Scroll State Machine (prevents jumping when user scrolls up)
+  // -------------------------------------------------------------------------
+  function createStickyScrollState(thresholdPx) {
+    const thresh = Number.isFinite(Number(thresholdPx)) ? Math.max(8, Number(thresholdPx)) : 40;
+    let pinned = true;
+    return {
+      isPinned() { return pinned; },
+      shouldAutoScroll() { return pinned; },
+      pin() { pinned = true; },
+      unpin() { pinned = false; },
+      onUserWheelUp() { pinned = false; },
+      onScroll(scrollTop, scrollHeight, clientHeight) {
+        const st = Number(scrollTop) || 0;
+        const sh = Number(scrollHeight) || 0;
+        const ch = Number(clientHeight) || 0;
+        const gap = Math.max(0, sh - st - ch);
+        pinned = gap <= thresh;
+        return pinned;
+      },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Progressive `.esch2` Schematic Frame Builder (100% Verbatim Final Restore)
+  // -------------------------------------------------------------------------
+  function _parseEsch2Record(line) {
+    if (!line || line.indexOf("||") < 0) return null;
+    const sep = line.indexOf("||");
+    const hs = line.slice(0, sep);
+    let bs = line.slice(sep + 2);
+    if (bs.endsWith("|")) bs = bs.slice(0, -1);
+    try {
+      const h = JSON.parse(hs);
+      const b = bs.trim() ? JSON.parse(bs) : {};
+      return { h, b, type: String(h.type || ""), id: h.id != null ? String(h.id) : "" };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function _eschRecordPoint(rec) {
+    if (!rec || !rec.b) return null;
+    const b = rec.b;
+    if (Number.isFinite(Number(b.x)) && Number.isFinite(Number(b.y))) {
+      return { x: Number(b.x), y: Number(b.y) };
+    }
+    const pts = b.points || b.line;
+    if (Array.isArray(pts) && pts.length >= 2) {
+      if (Number.isFinite(Number(pts[0])) && Number.isFinite(Number(pts[1]))) {
+        return { x: Number(pts[0]), y: Number(pts[1]) };
+      }
+      if (Array.isArray(pts[0]) && pts[0].length >= 2) {
+        return { x: Number(pts[0][0]) || 0, y: Number(pts[0][1]) || 0 };
+      }
+    }
+    if (Number.isFinite(Number(b.startX)) && Number.isFinite(Number(b.startY))) {
+      return { x: Number(b.startX), y: Number(b.startY) };
+    }
+    return null;
+  }
+
+  function buildProgressiveSchFrames(esch2Source, maxFrames) {
+    const raw = String(esch2Source || "");
+    const limit = Math.max(2, Math.min(12, Number(maxFrames) || 8));
+    if (!raw.trim()) {
+      return { frames: [{ label: "完成", compCount: 0, wireCount: 0, source: raw }], originalSource: raw };
+    }
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+    const lines = raw.split(/\r?\n/);
+
+    // First pass: find the SCH_PAGE section range & collect structural preamble vs drawable records
+    const parsed = lines.map((ln) => _parseEsch2Record(ln));
+    let inSchPage = false;
+    let sawSchPage = false;
+    const preambleIdx = [];
+    const suffixIdx = [];
+    const pageRecords = []; // { lineIdx, rec }
+    const compIds = new Set();
+    const attrsByParent = new Map();
+    const bentoRects = []; // { x1, y1, x2, y2, cx }
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const p = parsed[i];
+      if (!p) {
+        if (!sawSchPage) preambleIdx.push(i);
+        else suffixIdx.push(i);
+        continue;
+      }
+      if (p.type === "DOCHEAD") {
+        const dt = String((p.b && p.b.docType) || "").toUpperCase();
+        if (dt === "SCH_PAGE" || dt === "SCHEMATIC_PAGE" || dt === "SCH") {
+          inSchPage = true;
+          sawSchPage = true;
+        } else {
+          inSchPage = false;
+        }
+        if (inSchPage) preambleIdx.push(i);
+        else if (!sawSchPage) preambleIdx.push(i);
+        else suffixIdx.push(i);
+        continue;
+      }
+      if (!inSchPage) {
+        if (!sawSchPage) preambleIdx.push(i);
+        else suffixIdx.push(i);
+        continue;
+      }
+      if (p.type === "CANVAS" || p.type === "OBJ" || p.type === "TABLE" || p.type === "PREFERENCE" || p.type === "META" || p.type === "LAYER" || p.type === "ACTIVE_LAYER" || p.type === "LAYER_PHYS" || p.type === "PART" || p.type === "PIN" || p.type === "PAD" || p.type === "FILL" || p.type === "ELLIPSE" || p.type === "CIRCLE" || p.type === "ELE_PLACEHOLDER") {
+        preambleIdx.push(i);
+        continue;
+      }
+      if (p.type === "COMPONENT" && p.id) {
+        compIds.add(p.id);
+        pageRecords.push({ lineIdx: i, rec: p });
+        continue;
+      }
+      if (p.type === "ATTR") {
+        const pid = p.b && p.b.parentId != null ? String(p.b.parentId) : "";
+        if (pid) {
+          if (!attrsByParent.has(pid)) attrsByParent.set(pid, []);
+          attrsByParent.get(pid).push(i);
+        } else {
+          preambleIdx.push(i);
+        }
+        continue;
+      }
+      if (p.type === "RECT") {
+        const rw = Math.abs(Number(p.b.width) || 0);
+        const rh = Math.abs(Number(p.b.height) || 0);
+        if (rw >= 120 && rh >= 80 && rw <= 1050 && rh <= 760) {
+          const rx1 = Number(p.b.x) || 0;
+          const ry1 = Number(p.b.y) || 0;
+          const x1 = Math.min(rx1, rx1 + (Number(p.b.width) || 0));
+          const x2 = Math.max(rx1, rx1 + (Number(p.b.width) || 0));
+          const y1 = Math.min(ry1, ry1 + (Number(p.b.height) || 0));
+          const y2 = Math.max(ry1, ry1 + (Number(p.b.height) || 0));
+          bentoRects.push({ x1, y1, x2, y2, cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, lineIdx: i });
+        }
+        pageRecords.push({ lineIdx: i, rec: p });
+        continue;
+      }
+      if (p.type === "WIRE" || p.type === "TEXT" || p.type === "LINE" || p.type === "POLY") {
+        pageRecords.push({ lineIdx: i, rec: p });
+        continue;
+      }
+      preambleIdx.push(i);
+    }
+
+    // Any ATTR belonging to a non-COMPONENT parent stays in preamble
+    for (const [pid, idxs] of attrsByParent.entries()) {
+      if (!compIds.has(pid)) {
+        for (const ix of idxs) preambleIdx.push(ix);
+      }
+    }
+
+    if (!sawSchPage || pageRecords.length < 4) {
+      return { frames: [{ label: "已渲染原理图", compCount: compIds.size, wireCount: 0, source: raw }], originalSource: raw };
+    }
+
+    // Group drawable records into spatial Bento blocks (or left-to-right columns)
+    let groups = [];
+    if (bentoRects.length >= 2) {
+      bentoRects.sort((a, b) => (Math.round(a.cy / 200) - Math.round(b.cy / 200)) || (a.cx - b.cx));
+      groups = bentoRects.map((br, bi) => ({ label: "模块 " + (bi + 1), indices: [], comps: 0, wires: 0, rect: br }));
+      const unassigned = [];
+      for (const item of pageRecords) {
+        const pt = _eschRecordPoint(item.rec);
+        let hit = -1;
+        if (pt) {
+          let bestArea = Infinity;
+          for (let gi = 0; gi < groups.length; gi += 1) {
+            const r = groups[gi].rect;
+            if (pt.x >= r.x1 - 30 && pt.x <= r.x2 + 30 && pt.y >= r.y1 - 30 && pt.y <= r.y2 + 30) {
+              const area = (r.x2 - r.x1) * (r.y2 - r.y1);
+              if (area < bestArea) {
+                bestArea = area;
+                hit = gi;
+              }
+            }
+          }
+        }
+        if (hit >= 0) {
+          groups[hit].indices.push(item.lineIdx);
+          if (item.rec.type === "COMPONENT") {
+            groups[hit].comps += 1;
+            const ch = attrsByParent.get(item.rec.id) || [];
+            for (const cix of ch) groups[hit].indices.push(cix);
+          } else if (item.rec.type === "WIRE") {
+            groups[hit].wires += 1;
+          }
+        } else {
+          unassigned.push(item);
+        }
+      }
+      groups = groups.filter((g) => g.indices.length > 0);
+      if (unassigned.length) {
+        const extra = { label: "互联与标注", indices: [], comps: 0, wires: 0 };
+        for (const item of unassigned) {
+          extra.indices.push(item.lineIdx);
+          if (item.rec.type === "COMPONENT") {
+            extra.comps += 1;
+            const ch = attrsByParent.get(item.rec.id) || [];
+            for (const cix of ch) extra.indices.push(cix);
+          } else if (item.rec.type === "WIRE") {
+            extra.wires += 1;
+          }
+        }
+        groups.push(extra);
+      }
+    } else {
+      // Fallback: spatial left-to-right column bucketing
+      const pts = pageRecords.map((it) => _eschRecordPoint(it.rec)).filter(Boolean);
+      const minX = pts.length ? Math.min(...pts.map((p) => p.x)) : 0;
+      const maxX = pts.length ? Math.max(...pts.map((p) => p.x)) : 1000;
+      const span = Math.max(1, maxX - minX);
+      const nBuckets = Math.max(2, Math.min(limit - 1, 5));
+      groups = Array.from({ length: nBuckets }, (_, bi) => ({ label: "区域 " + (bi + 1), indices: [], comps: 0, wires: 0 }));
+      for (const item of pageRecords) {
+        const pt = _eschRecordPoint(item.rec);
+        const bi = pt ? Math.max(0, Math.min(nBuckets - 1, Math.floor(((pt.x - minX) / span) * nBuckets))) : nBuckets - 1;
+        groups[bi].indices.push(item.lineIdx);
+        if (item.rec.type === "COMPONENT") {
+          groups[bi].comps += 1;
+          const ch = attrsByParent.get(item.rec.id) || [];
+          for (const cix of ch) groups[bi].indices.push(cix);
+        } else if (item.rec.type === "WIRE") {
+          groups[bi].wires += 1;
+        }
+      }
+      groups = groups.filter((g) => g.indices.length > 0);
+    }
+
+    // Merge if too many groups
+    while (groups.length > limit - 1) {
+      const b = groups.pop();
+      const a = groups[groups.length - 1];
+      a.indices.push(...b.indices);
+      a.comps += b.comps;
+      a.wires += b.wires;
+    }
+
+    function assembleSource(includedSet) {
+      const kept = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        if (includedSet.has(i)) kept.push(lines[i]);
+      }
+      return kept.join(eol);
+    }
+
+    const included = new Set([...preambleIdx, ...suffixIdx]);
+    const frames = [];
+    let accComps = 0;
+    let accWires = 0;
+    frames.push({ label: "初始化图框", compCount: 0, wireCount: 0, source: assembleSource(included) });
+    for (let gi = 0; gi < groups.length; gi += 1) {
+      const g = groups[gi];
+      for (const ix of g.indices) included.add(ix);
+      accComps += g.comps;
+      accWires += g.wires;
+      const isLast = gi === groups.length - 1;
+      frames.push({
+        label: isLast ? "完成全部连线与标注" : ("绘制 " + g.label),
+        compCount: accComps,
+        wireCount: accWires,
+        // CRITICAL INVARIANT: final frame MUST be byte-identical to originalSource!
+        source: isLast ? raw : assembleSource(included),
+      });
+    }
+    return { frames, originalSource: raw };
+  }
+
+  // -------------------------------------------------------------------------
+  // Offline Cobalt Precision Vector Schematic Blueprint SVG
+  // -------------------------------------------------------------------------
+  function _normPreviewBlock(item) {
+    if (Array.isArray(item) && item.length === 4) {
+      return { title: "", x1: Number(item[0]) || 0, y1: Number(item[1]) || 0, x2: Number(item[2]) || 0, y2: Number(item[3]) || 0 };
+    }
+    if (item && typeof item === "object" && item.x1 != null && item.x2 != null && item.y1 != null && item.y2 != null) {
+      return {
+        title: String(item.title || ""),
+        x1: Number(item.x1) || 0,
+        y1: Number(item.y1) || 0,
+        x2: Number(item.x2) || 0,
+        y2: Number(item.y2) || 0,
+      };
+    }
+    return null;
+  }
+
+  function renderLiveSchematicPreviewSvg(previewData, sheetIdx, revealStep, totalSteps) {
+    const sheets = (previewData && Array.isArray(previewData.sheets)) ? previewData.sheets : [];
+    const idx = Math.max(0, Math.min(sheets.length - 1, Number(sheetIdx) || 0));
+    const sh = sheets[idx];
+    if (!sh) {
+      return '<svg viewBox="0 0 360 150" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="等待原理图蓝图"><rect x="1" y="1" width="358" height="148" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 3"/><text x="180" y="79" text-anchor="middle" fill="#64748B" font-size="11" font-family="sans-serif">等待原理图编译结果...</text></svg>';
+    }
+    const bb = Array.isArray(sh.bbox) && sh.bbox.length === 4 ? sh.bbox : [0, 0, 1170, 825];
+    const minX = Number(bb[0]) || 0;
+    const minY = Number(bb[1]) || 0;
+    const w = Math.max(100, (Number(bb[2]) || 1170) - minX);
+    const h = Math.max(80, (Number(bb[3]) || 825) - minY);
+    const vw = 360;
+    const vh = 196;
+    const pad = 10;
+    const scale = Math.min((vw - pad * 2) / w, (vh - pad * 2) / h);
+    const offX = (vw - w * scale) / 2;
+    const offY = (vh - h * scale) / 2;
+    const tx = (x) => (offX + (x - minX) * scale).toFixed(1);
+    const ty = (y) => (vh - offY - (y - minY) * scale).toFixed(1);
+
+    const hasReveal = Number.isFinite(Number(revealStep)) && Number.isFinite(Number(totalSteps)) && Number(totalSteps) > 0;
+    const frac = hasReveal ? Math.max(0, Math.min(1, Number(revealStep) / Number(totalSteps))) : 1;
+
+    const normBlocks = (sh.blocks || []).map(_normPreviewBlock).filter(Boolean);
+    const showBlockCount = hasReveal && normBlocks.length > 0
+      ? Math.max(1, Math.min(normBlocks.length, Math.ceil(normBlocks.length * frac)))
+      : normBlocks.length;
+    const activeBlocks = normBlocks.slice(0, showBlockCount);
+
+    const allWires = Array.isArray(sh.wires) ? sh.wires.slice(0, 500) : [];
+    const allParts = Array.isArray(sh.parts) ? sh.parts.slice(0, 180) : [];
+    const isProgressiveBlocks = hasReveal && normBlocks.length >= 2 && frac < 0.999;
+
+    function _insideActiveBlock(x, y) {
+      for (const bk of activeBlocks) {
+        if (x >= bk.x1 - 24 && x <= bk.x2 + 24 && y >= bk.y1 - 24 && y <= bk.y2 + 24) return true;
+      }
+      return false;
+    }
+
+    const visWires = isProgressiveBlocks
+      ? allWires.filter((sg) => Array.isArray(sg) && sg.length === 4 && (_insideActiveBlock(sg[0], sg[1]) || _insideActiveBlock(sg[2], sg[3])))
+      : allWires.slice(0, Math.ceil(allWires.length * frac));
+    const visParts = isProgressiveBlocks
+      ? allParts.filter((pt) => _insideActiveBlock(Number(pt.x) || 0, Number(pt.y) || 0))
+      : allParts.slice(0, Math.ceil(allParts.length * frac));
+
+    const clipDefs = [];
+    const blocksSvg = activeBlocks.map((bk, bi) => {
+      const x1 = Number(tx(bk.x1));
+      const x2 = Number(tx(bk.x2));
+      const y1 = Number(ty(bk.y2));
+      const y2 = Number(ty(bk.y1));
+      const bw = Math.max(4, x2 - x1);
+      const bh = Math.max(4, y2 - y1);
+      const isFocused = hasReveal && frac < 0.999 && bi === activeBlocks.length - 1;
+      const stroke = isFocused ? "#2563EB" : "#64748B";
+      const fillOp = isFocused ? "0.62" : "0.28";
+      const sw = isFocused ? "1.4" : "0.9";
+      const title = bk.title.replace(/[<>&"']/g, "").slice(0, 22);
+      const clipId = "aef-blk-" + idx + "-" + bi;
+      if (title && bw >= 34 && bh >= 18) {
+        clipDefs.push('<clipPath id="' + clipId + '"><rect x="' + (x1 + 1).toFixed(1) + '" y="' + (y1 + 1).toFixed(1) + '" width="' + Math.max(2, bw - 2).toFixed(1) + '" height="' + Math.max(2, bh - 2).toFixed(1) + '"/></clipPath>');
+      }
+      const rectEl = '<rect x="' + x1.toFixed(1) + '" y="' + y1.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="3" fill="#EFF6FF" fill-opacity="' + fillOp + '" stroke="' + stroke + '" stroke-width="' + sw + '" stroke-dasharray="3 2"/>';
+      const txtEl = title && bw >= 34 && bh >= 18
+        ? '<text x="' + (x1 + 3).toFixed(1) + '" y="' + (y1 + 8.5).toFixed(1) + '" font-size="6.4" font-weight="600" fill="' + (isFocused ? "#1D4ED8" : "#475569") + '" font-family="sans-serif" clip-path="url(#' + clipId + ')">' + title + "</text>"
+        : "";
+      return rectEl + txtEl;
+    }).join("");
+
+    const defsSvg = clipDefs.length ? ("<defs>" + clipDefs.join("") + "</defs>") : "";
+
+    const wiresSvg = visWires.map((sg) => {
+      if (!Array.isArray(sg) || sg.length !== 4) return "";
+      return '<line x1="' + tx(sg[0]) + '" y1="' + ty(sg[1]) + '" x2="' + tx(sg[2]) + '" y2="' + ty(sg[3]) + '" stroke="#059669" stroke-width="0.95" stroke-opacity="0.88"/>';
+    }).join("");
+
+    const partsSvg = visParts.map((pt) => {
+      const px = Number(tx(pt.x));
+      const py = Number(ty(pt.y));
+      const label = String(pt.id || "").replace(/[<>&"']/g, "");
+      const showLbl = /^(U|CN|J|SW|D|Y|X)\d+/.test(label);
+      return '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + (showLbl ? "2.6" : "1.8") + '" fill="' + (showLbl ? "#2563EB" : "#334155") + '"/>' +
+        (showLbl ? '<text x="' + (px + 3.5).toFixed(1) + '" y="' + (py + 2.5).toFixed(1) + '" font-size="6.5" fill="#0F172A" font-family="monospace">' + label + "</text>" : "");
+    }).join("");
+
+    return (
+      '<svg viewBox="0 0 ' + vw + " " + vh + '" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="原理图实时蓝图">' +
+      defsSvg +
+      '<rect x="0.5" y="0.5" width="' + (vw - 1) + '" height="' + (vh - 1) + '" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>' +
+      blocksSvg + wiresSvg + partsSvg +
+      "</svg>"
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Offline Companion v4.1 Upgrades (100% standalone — zero Studio/Python needed)
+  // -------------------------------------------------------------------------
+  function analyzeSchematicPowerTree(components) {
+    const list = Array.isArray(components) ? components : [];
+    const sources = [];
+    const regulators = [];
+    const railMap = new Map();
+    const warnings = [];
+    const netToRefs = new Map();
+
+    function ensureRail(netName) {
+      const key = String(netName || "").trim().toUpperCase();
+      if (!key) return null;
+      if (!railMap.has(key)) {
+        railMap.set(key, { net: key, decaps: 0, loads: 0, sources: [] });
+      }
+      return railMap.get(key);
+    }
+
+    for (const comp of list) {
+      const des = String(comp.designator || "").trim().toUpperCase();
+      const nameU = (String(comp.name || "") + " " + String(comp.value || "") + " " + String(comp.footprint || "")).toUpperCase();
+      const pins = Array.isArray(comp.pins) ? comp.pins : [];
+      const pNets = [];
+      for (const p of pins) {
+        const net = String(p.net || "").trim().toUpperCase();
+        if (!net || isAnonNet(net)) continue;
+        pNets.push(net);
+        if (!netToRefs.has(net)) netToRefs.set(net, new Set());
+        netToRefs.get(net).add(des);
+      }
+      const uniqueNets = Array.from(new Set(pNets));
+      const pwrNets = uniqueNets.filter((n) => isPowerNet(n));
+      const hasGnd = uniqueNets.some((n) => isGndNet(n));
+      const isCap = /^C\d+$/.test(des) && pins.length === 2;
+
+      if (isCap && hasGnd) {
+        for (const rn of pwrNets) {
+          ensureRail(rn).decaps += 1;
+        }
+        continue;
+      }
+
+      if (/TYPE[-_ ]?C|USB[-_ ]?C|KH-TYPE|TYPEC/.test(nameU) && pins.length >= 6) {
+        sources.push({ ref: des, label: String(comp.name || comp.value || "USB-C"), nets: pwrNets });
+        let cc1 = "";
+        let cc2 = "";
+        for (const p of pins) {
+          const pn = String(p.name || "").toUpperCase();
+          const pno = String(p.number || p.pin || "").toUpperCase();
+          const net = String(p.net || "").trim().toUpperCase();
+          if (pn.includes("CC1") || pno === "A5") cc1 = net;
+          if (pn.includes("CC2") || pno === "B5") cc2 = net;
+        }
+        if (cc1 && cc2 && cc1 === cc2 && !isAnonNet(cc1)) {
+          warnings.push({ sev: "ERROR", code: "USBC_CC_SHORTED", ref: des, msg: des + " 的 CC1/CC2 短接在同一网络 " + cc1 + "，应各接独立 5.1kΩ 下拉。" });
+        } else if ((!cc1 || isAnonNet(cc1)) || (!cc2 || isAnonNet(cc2))) {
+          warnings.push({ sev: "WARN", code: "USBC_CC_NC", ref: des, msg: des + " 存在悬空 CC 引脚，部分充电器/E-Mark 线可能拒绝 5V 供电。" });
+        }
+      } else if (/^(?:CN|J|P)\d+$/.test(des) && pwrNets.length) {
+        sources.push({ ref: des, label: String(comp.value || comp.name || des), nets: pwrNets });
+      }
+
+      if (/AMS1117|ME6211|ME6217|RT9080|AP2112|TLV743|XC6206|SY8089|SY8088|TPS54\d+|MP2315|MP1605|LM2596|XL1509|TLV62569/.test(nameU)) {
+        const regKind = /SY808|TPS54|MP2315|MP1605|LM2596|XL1509|TLV6256/.test(nameU) ? "Buck" : "LDO";
+        regulators.push({ ref: des, kind: regKind, mpn: String(comp.name || comp.value || regKind), nets: pwrNets });
+      }
+
+      if ((/^LED\d+$/.test(des) || (/^D\d+$/.test(des) && /LED/.test(nameU) && !/WS2812/.test(nameU))) && pins.length === 2) {
+        if (hasGnd && pwrNets.length) {
+          warnings.push({ sev: "ERROR", code: "LED_NO_RESISTOR", ref: des, msg: des + " 直接跨接在 " + pwrNets[0] + " 与 GND 间，缺限流电阻易烧灯。" });
+        }
+      }
+
+      if (!isCap) {
+        for (const rn of pwrNets) {
+          const r = ensureRail(rn);
+          r.loads += 1;
+        }
+      }
+    }
+
+    const rails = Array.from(railMap.values()).map((r) => {
+      const hasErr = warnings.some((w) => w.sev === "ERROR" && w.msg.includes(r.net));
+      const needsDecap = r.loads >= 2 && r.decaps === 0;
+      if (needsDecap) {
+        warnings.push({ sev: "WARN", code: "RAIL_NO_DECAP", ref: r.net, msg: "电源轨 " + r.net + " 挂接 " + r.loads + " 个器件但未检出退耦电容。" });
+      }
+      return {
+        net: r.net,
+        decaps: r.decaps,
+        loads: r.loads,
+        status: hasErr ? "ERROR" : (needsDecap ? "WARN" : "OK"),
+      };
+    });
+    rails.sort((a, b) => b.loads - a.loads || a.net.localeCompare(b.net));
+
+    return { sources, regulators, rails, warnings };
+  }
+
+  function renderMiniPowerTreeSvg(tree) {
+    const t = tree || { sources: [], regulators: [], rails: [], warnings: [] };
+    const srcs = (t.sources || []).slice(0, 4);
+    const regs = (t.regulators || []).slice(0, 4);
+    const rails = (t.rails || []).slice(0, 6);
+    const rows = Math.max(1, srcs.length, regs.length, rails.length);
+    const vw = 360;
+    const rowH = 34;
+    const vh = Math.max(92, 34 + rows * rowH);
+    const esc = (s) => escXml(String(s || ""));
+
+    const parts = [
+      '<svg viewBox="0 0 ' + vw + " " + vh + '" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="离线电源树速览">',
+      '<rect x="0.5" y="0.5" width="' + (vw - 1) + '" height="' + (vh - 1) + '" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>',
+      '<text x="10" y="16" font-size="8.5" font-weight="700" fill="#64748B" font-family="sans-serif">1. 入口</text>',
+      '<text x="122" y="16" font-size="8.5" font-weight="700" fill="#64748B" font-family="sans-serif">2. 稳压</text>',
+      '<text x="234" y="16" font-size="8.5" font-weight="700" fill="#64748B" font-family="sans-serif">3. 电源轨 / 退耦</text>',
+    ];
+
+    srcs.forEach((s, i) => {
+      const y = 24 + i * rowH;
+      parts.push('<rect x="8" y="' + y + '" width="98" height="26" rx="5" fill="#EFF6FF" stroke="#BFDBFE"/>');
+      parts.push('<text x="14" y="' + (y + 11) + '" font-size="8.5" font-weight="700" fill="#1D4ED8" font-family="monospace">' + esc(s.ref) + "</text>");
+      parts.push('<text x="14" y="' + (y + 21) + '" font-size="7.5" fill="#475569" font-family="monospace">' + esc((s.nets || []).join(",").slice(0, 14)) + "</text>");
+    });
+    if (!srcs.length) parts.push('<text x="10" y="42" font-size="8" fill="#94A3B8" font-family="sans-serif">未检出供电口</text>');
+
+    regs.forEach((r, i) => {
+      const y = 24 + i * rowH;
+      parts.push('<rect x="120" y="' + y + '" width="98" height="26" rx="5" fill="#F5F3FF" stroke="#DDD6FE"/>');
+      parts.push('<text x="126" y="' + (y + 11) + '" font-size="8.5" font-weight="700" fill="#6D28D9" font-family="monospace">' + esc(r.ref + " " + r.kind) + "</text>");
+      parts.push('<text x="126" y="' + (y + 21) + '" font-size="7.5" fill="#475569" font-family="monospace">' + esc(String(r.mpn || "").slice(0, 15)) + "</text>");
+    });
+    if (!regs.length) parts.push('<text x="122" y="42" font-size="8" fill="#94A3B8" font-family="sans-serif">未检出稳压IC</text>');
+
+    rails.forEach((rl, i) => {
+      const y = 24 + i * rowH;
+      const fill = rl.status === "ERROR" ? "#FEF2F2" : (rl.status === "WARN" ? "#FFFBEB" : "#ECFDF5");
+      const stroke = rl.status === "ERROR" ? "#FECACA" : (rl.status === "WARN" ? "#FDE68A" : "#A7F3D0");
+      const ink = rl.status === "ERROR" ? "#DC2626" : (rl.status === "WARN" ? "#D97706" : "#059669");
+      parts.push('<rect x="232" y="' + y + '" width="120" height="26" rx="5" fill="' + fill + '" stroke="' + stroke + '"/>');
+      parts.push('<text x="238" y="' + (y + 11) + '" font-size="8.5" font-weight="700" fill="' + ink + '" font-family="monospace">' + esc(rl.net.slice(0, 14)) + "</text>");
+      parts.push('<text x="238" y="' + (y + 21) + '" font-size="7.5" fill="#475569" font-family="monospace">' + "退耦:" + rl.decaps + " 负载:" + rl.loads + "</text>");
+    });
+    if (!rails.length) parts.push('<text x="234" y="42" font-size="8" fill="#94A3B8" font-family="sans-serif">未检出电源轨</text>');
+
+    parts.push("</svg>");
+    return parts.join("");
+  }
+
+  function auditPcbCongestionOffline(components, opts) {
+    const comps = Array.isArray(components) ? components : [];
+    const moatMil = ((opts && Number(opts.moatMm)) || 1.6) / 0.0254;
+    const fineIcs = [];
+    for (const c of comps) {
+      const pads = Array.isArray(c.pads) ? c.pads : [];
+      if (pads.length < 12) continue;
+      let minPitch = Infinity;
+      const cap = Math.min(pads.length, 48);
+      for (let i = 0; i < cap; i += 1) {
+        for (let j = i + 1; j < cap; j += 1) {
+          const d = Math.hypot(Number(pads[i].x || 0) - Number(pads[j].x || 0), Number(pads[i].y || 0) - Number(pads[j].y || 0));
+          if (d > 1.0 && d < minPitch) minPitch = d;
+        }
+      }
+      const pitchMm = minPitch * 0.0254;
+      if (Number.isFinite(pitchMm) && pitchMm <= 0.65) {
+        fineIcs.push({ c, pitchMm });
+      }
+    }
+
+    const intruders = [];
+    for (const fi of fineIcs) {
+      const ic = fi.c;
+      const ix = Number(ic.x || 0);
+      const iy = Number(ic.y || 0);
+      const ihw = Math.max(40, Number(ic.w || 160) / 2);
+      const ihh = Math.max(40, Number(ic.h || 160) / 2);
+      for (const nb of comps) {
+        if (nb === ic || String(nb.designator || "") === String(ic.designator || "")) continue;
+        const nLayer = Number(nb.layer || 1);
+        const iLayer = Number(ic.layer || 1);
+        if (nLayer !== iLayer) continue;
+        const nd = String(nb.designator || "").toUpperCase();
+        if (/^C\d+$/.test(nd)) continue; // skip decoupling caps near IC
+        const nx = Number(nb.x || 0);
+        const ny = Number(nb.y || 0);
+        const nhw = Math.max(15, Number(nb.w || 40) / 2);
+        const nhh = Math.max(15, Number(nb.h || 40) / 2);
+        const gx = Math.max((ix - ihw) - (nx + nhw), (nx - nhw) - (ix + ihw), 0);
+        const gy = Math.max((iy - ihh) - (ny + nhh), (ny - nhh) - (iy + nhh), 0);
+        const clr = Math.hypot(gx, gy);
+        if (clr < moatMil) {
+          intruders.push({
+            sev: "WARN",
+            dim: "拥堵",
+            target: nd + " 挡住 " + String(ic.designator || "IC"),
+            msg: "细间距器件(" + fi.pitchMm.toFixed(2) + "mm)逃逸区间距仅 " + (clr * 0.0254).toFixed(2) + "mm，建议适当外移以利布通",
+            x: nx,
+            y: ny,
+          });
+        }
+      }
+    }
+    return {
+      fineIcCount: fineIcs.length,
+      intruders: intruders.slice(0, 12),
+    };
+  }
+
+  function parseExternalReportFindings(rawJsonText) {
+    let data = rawJsonText;
+    if (typeof rawJsonText === "string") {
+      data = JSON.parse(rawJsonText);
+    }
+    if (!data || typeof data !== "object") {
+      return { ok: false, error: "无效的 JSON 报告内容", findings: [] };
+    }
+    const out = [];
+    const pushItem = (dim, sev, target, msg, xMil, yMil) => {
+      if (out.length >= 40) return;
+      const item = {
+        dim: String(dim || "报告"),
+        sev: String(sev || "WARN").toUpperCase().includes("ERR") || String(sev || "").toUpperCase() === "HIGH" ? "ERROR" : "WARN",
+        target: String(target || "定位项"),
+        msg: String(msg || "").slice(0, 120),
+      };
+      if (Number.isFinite(Number(xMil)) && Number.isFinite(Number(yMil))) {
+        item.x = Number(xMil);
+        item.y = Number(yMil);
+      }
+      out.push(item);
+    };
+
+    // 1. congestion X-ray report (`moat_intruders`, `hotspots`)
+    if (Array.isArray(data.moat_intruders)) {
+      for (const it of data.moat_intruders) {
+        const xm = it.x_mm !== undefined ? Number(it.x_mm) / 0.0254 : it.x;
+        const ym = it.y_mm !== undefined ? Number(it.y_mm) / 0.0254 : it.y;
+        pushItem("拥堵", "WARN", it.ref || "侵入器件", "阻挡 " + (it.blocked_ic || "IC") + " 逃逸区 (" + (it.clearance_mm || 0) + "mm)", xm, ym);
+      }
+    }
+    if (Array.isArray(data.hotspots)) {
+      for (const hs of data.hotspots.slice(0, 10)) {
+        const xm = hs.x_mm !== undefined ? Number(hs.x_mm) / 0.0254 : hs.x;
+        const ym = hs.y_mm !== undefined ? Number(hs.y_mm) / 0.0254 : hs.y;
+        pushItem("热区", hs.severity === "HIGH" ? "ERROR" : "WARN", "拥堵热点", "需求密度 " + (hs.demand || 0), xm, ym);
+      }
+    }
+    // 2. generic `findings` (pcb-audit / signoff / review)
+    const fList = Array.isArray(data.findings) ? data.findings : (data.top_findings && Array.isArray(data.top_findings.pcb) ? data.top_findings.pcb : []);
+    for (const f of fList) {
+      const xm = f.x !== undefined ? f.x : (f.x_mm !== undefined ? Number(f.x_mm) / 0.0254 : undefined);
+      const ym = f.y !== undefined ? f.y : (f.y_mm !== undefined ? Number(f.y_mm) / 0.0254 : undefined);
+      pushItem(f.gate || f.code || "审计", f.severity || "WARN", f.target || f.ref || "条目", f.message || f.msg || "", xm, ym);
+    }
+    // 3. diff `pcb_diff.moved_components`
+    if (data.pcb_diff && Array.isArray(data.pcb_diff.moved_components)) {
+      for (const mv of data.pcb_diff.moved_components.slice(0, 12)) {
+        const xy = Array.isArray(mv.new_xy) ? mv.new_xy : [];
+        pushItem("ECO", "WARN", mv.designator || "器件", "位移 " + (mv.shift_mil || 0) + " mil", xy[0], xy[1]);
+      }
+    }
+    // 4. zero_collateral_proof alert
+    if (data.zero_collateral_proof && !data.zero_collateral_proof.passed) {
+      pushItem("ECO锁", "ERROR", "作用域外改动", "误伤器件: " + (data.zero_collateral_proof.collateral_components || []).join(", "));
+    }
+    return { ok: true, count: out.length, findings: out };
+  }
+
+  // -------------------------------------------------------------------------
+  // Companion v4.2 Offline Helpers: Selection Inspector, Micro-Calcs, Setup & Sample Board
+  // -------------------------------------------------------------------------
+  function inspectSelectedPrimitive(rawItem, opts) {
+    if (!rawItem || typeof rawItem !== "object") return null;
+    const o = opts && typeof opts === "object" ? opts : {};
+    const kind = String(rawItem.kind || "component").toLowerCase();
+    const basicSet = new Set(
+      (Array.isArray(o.basicParts) ? o.basicParts : []).map((bp) => String(bp.lcsc || bp || "").trim().toUpperCase()).filter(Boolean)
+    );
+    const layerLabel = (lid) => {
+      const n = Number(lid);
+      if (n === 1) return "Top (L1)";
+      if (n === 2) return "Bottom (L2)";
+      if (n === 12) return "Multi (THT)";
+      if (n >= 15 && n <= 46) return "Inner" + (n - 14);
+      return lid ? "L" + lid : "Top";
+    };
+
+    if (kind === "track") {
+      const wMil = Math.max(0.5, Number(rawItem.widthMil) || 8);
+      const lenMil = Math.max(0, Number(rawItem.lengthMil) || 0);
+      const net = String(rawItem.net || "").trim();
+      const lid = Number(rawItem.layer || 1);
+      const isInner = lid >= 15 && lid <= 46;
+      const ipc = calcIpc2152Metrics({
+        widthMil: wMil,
+        lengthMil: Math.max(10, lenMil || 500),
+        cuOz: isInner ? 0.5 : 1.0,
+        isInner,
+        deltaTC: 20,
+        loadA: isPowerNet(net) ? 1.0 : 0.3,
+      });
+      const notes = [];
+      if (isPowerNet(net) && wMil < 12) notes.push("电源线偏细，大电流时建议加宽或铺铜");
+      if (RF_RE.test(net)) notes.push("射频信号线，请对照 50Ω CPWG 叠层线宽");
+      if (!notes.length) notes.push("按 " + (isInner ? "0.5oz 内层" : "1oz 外层") + " ΔT=20°C 估算载流");
+      return {
+        kind: "track",
+        title: (net || "未命名走线"),
+        subtitle: wMil.toFixed(2) + " mil (" + (wMil * 0.0254).toFixed(3) + " mm) · " + layerLabel(lid),
+        bomBadge: null,
+        bomTone: "neutral",
+        metrics: [
+          "线长 " + lenMil.toFixed(1) + " mil (" + (lenMil * 0.0254).toFixed(2) + " mm)",
+          "载流约 " + ipc.iMaxA.toFixed(2) + " A",
+        ],
+        pins: net ? [{ num: "NET", net }] : [],
+        notes,
+        primaryNet: net,
+        designator: "",
+        x: Number.isFinite(Number(rawItem.x)) ? Number(rawItem.x) : undefined,
+        y: Number.isFinite(Number(rawItem.y)) ? Number(rawItem.y) : undefined,
+      };
+    }
+
+    if (kind === "pad") {
+      const des = String(rawItem.designator || "").trim().toUpperCase();
+      const pnum = String(rawItem.padNumber || rawItem.number || "1").trim();
+      const net = String(rawItem.net || "").trim();
+      const lid = Number(rawItem.layer || 1);
+      const notes = [];
+      if (isGndNet(net)) notes.push("地焊盘：建议伴随铺铜十字连接或打免费 12/20mil 地孔");
+      else if (isPowerNet(net)) notes.push("电源焊盘：退耦电容应紧贴此焊盘放置");
+      else if (isAnonNet(net)) notes.push("未命名或悬空焊盘，请确认是否为 NC 引脚");
+      else notes.push("普通信号焊盘，可点下方按钮高亮同网");
+      return {
+        kind: "pad",
+        title: (des ? des + "." : "PAD ") + pnum,
+        subtitle: (net || "NC") + " · " + layerLabel(lid),
+        bomBadge: null,
+        bomTone: "neutral",
+        metrics: rawItem.widthMil ? ["焊盘 " + Number(rawItem.widthMil).toFixed(1) + "×" + Number(rawItem.heightMil || rawItem.widthMil).toFixed(1) + " mil"] : [],
+        pins: [{ num: pnum, net: net || "NC" }],
+        notes,
+        primaryNet: isAnonNet(net) ? "" : net,
+        designator: des,
+        x: Number.isFinite(Number(rawItem.x)) ? Number(rawItem.x) : undefined,
+        y: Number.isFinite(Number(rawItem.y)) ? Number(rawItem.y) : undefined,
+      };
+    }
+
+    // Default: component
+    const des = String(rawItem.designator || "PART").trim().toUpperCase();
+    const val = String(rawItem.value || rawItem.name || "").trim();
+    const mpn = String(rawItem.mpn || "").trim();
+    const lcsc = String(rawItem.lcsc || "").trim().toUpperCase();
+    const fp = String(rawItem.footprint || "").trim();
+    const lid = Number(rawItem.layer || 1);
+    const pins = (Array.isArray(rawItem.pins) ? rawItem.pins : []).map((p) => ({
+      num: String(p.number || p.num || p.pin || "?").trim(),
+      name: String(p.name || "").trim(),
+      net: String(p.net || "").trim(),
+    }));
+    const uniqueNets = Array.from(new Set(pins.map((p) => p.net).filter((n) => n && !isAnonNet(n))));
+    const hasGnd = uniqueNets.some((n) => isGndNet(n));
+    const pwrNets = uniqueNets.filter((n) => isPowerNet(n));
+    const primaryNet = uniqueNets.find((n) => !isGndNet(n)) || uniqueNets[0] || "";
+
+    let bomBadge = "未标 LCSC 料号";
+    let bomTone = "neutral";
+    if (/^C\d{3,12}$/.test(lcsc)) {
+      if (basicSet.has(lcsc)) {
+        bomBadge = "基础库免换料费";
+        bomTone = "pass";
+      } else {
+        bomBadge = /^(R|C|L|D|LED)\d+$/.test(des) ? "扩展库阻容可换省¥20" : "扩展库 (" + lcsc + ")";
+        bomTone = /^(R|C|L|D|LED)\d+$/.test(des) ? "warn" : "neutral";
+      }
+    }
+
+    const notes = [];
+    if (/^C\d+$/.test(des) && hasGnd && pwrNets.length) {
+      notes.push("电源退耦电容（" + pwrNets[0] + "）：建议紧贴主芯片供电脚并短路径打地孔");
+    }
+    if (pins.length >= 24) {
+      notes.push("高脚数器件（" + pins.length + " 脚）：周边建议保留 1.6–2.0mm 扇出逃逸通道");
+    }
+    if (uniqueNets.some((n) => RF_RE.test(n))) {
+      notes.push("涉及射频/天线网络，注意 50Ω 阻抗控制与净空区");
+    }
+    if (uniqueNets.some((n) => /(?:USB|ETH|RMII|CAN|485|MIPI)/i.test(n))) {
+      notes.push("涉及高速/差分接口网络，建议配对等长并保持完整参考地平面");
+    }
+    if (!notes.length) {
+      notes.push(uniqueNets.length ? ("已识别 " + uniqueNets.length + " 个有效网络，支持一键高亮同网或图板跨探针") : "暂无连接网络信息（可切到原理图/PCB 视图再点选）");
+    }
+
+    const subParts = [val || mpn, fp, layerLabel(lid)].filter(Boolean);
+    return {
+      kind: "component",
+      title: des,
+      subtitle: subParts.join(" · ") || layerLabel(lid),
+      lcsc,
+      bomBadge,
+      bomTone,
+      metrics: [
+        pins.length + " 引脚",
+        uniqueNets.length + " 网络",
+      ],
+      pins: pins.slice(0, 10),
+      extraPinsCount: Math.max(0, pins.length - 10),
+      notes,
+      primaryNet,
+      designator: des,
+      x: Number.isFinite(Number(rawItem.x)) ? Number(rawItem.x) : undefined,
+      y: Number.isFinite(Number(rawItem.y)) ? Number(rawItem.y) : undefined,
+    };
+  }
+
+  const E24_MANTISSAS = [1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0, 3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1];
+
+  function nearestE24Ohm(rawOhm) {
+    const val = Math.max(1, Number(rawOhm) || 1);
+    const exp = Math.floor(Math.log10(val));
+    let best = val;
+    let bestDiff = Infinity;
+    for (let e = exp - 1; e <= exp + 1; e += 1) {
+      const base = Math.pow(10, e);
+      for (const m of E24_MANTISSAS) {
+        const cand = m * base;
+        const diff = Math.abs(Math.log(cand / val));
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          best = cand;
+        }
+      }
+    }
+    return Math.round(best * 100) / 100;
+  }
+
+  function calcDividerAndLed(params) {
+    const p = params && typeof params === "object" ? params : {};
+    const mode = String(p.mode || "divider").toLowerCase();
+    if (mode === "led") {
+      const vin = Math.max(0.5, Number(p.vin) || 5.0);
+      const vf = Math.max(0.5, Number(p.vf) || 2.0);
+      const ifMa = Math.max(0.5, Number(p.ifMa) || 10.0);
+      if (vin <= vf) {
+        return { mode: "led", ok: false, error: "输入电压需大于 LED 正向压降 Vf" };
+      }
+      const rExactOhm = (vin - vf) / (ifMa / 1000.0);
+      const rE24Ohm = nearestE24Ohm(rExactOhm);
+      const actualIfMa = ((vin - vf) / rE24Ohm) * 1000.0;
+      const powerMw = (vin - vf) * actualIfMa;
+      const minPkg = powerMw <= 50 ? "0402" : (powerMw <= 85 ? "0603" : (powerMw <= 110 ? "0805" : "1206"));
+      return {
+        mode: "led",
+        ok: true,
+        rExactOhm: Math.round(rExactOhm * 10) / 10,
+        rE24Ohm,
+        actualIfMa: Math.round(actualIfMa * 100) / 100,
+        powerMw: Math.round(powerMw * 100) / 100,
+        minPkg,
+      };
+    }
+
+    const rTopOhm = Math.max(10, (Number(p.rTopKohm) || 100) * 1000);
+    const rBotOhm = Math.max(10, (Number(p.rBotKohm) || 22) * 1000);
+    const fbMode = Boolean(p.fbMode);
+    if (fbMode) {
+      const vref = Math.max(0.1, Number(p.vref) || 0.6);
+      const vout = vref * (1.0 + rTopOhm / rBotOhm);
+      const currentMa = (vout / (rTopOhm + rBotOhm)) * 1000.0;
+      const powerMw = vout * currentMa;
+      return {
+        mode: "divider",
+        ok: true,
+        fbMode: true,
+        vout: Math.round(vout * 1000) / 1000,
+        currentMa: Math.round(currentMa * 1000) / 1000,
+        powerMw: Math.round(powerMw * 1000) / 1000,
+        adcSafe3v3: vout <= 3.35,
+      };
+    }
+
+    const vin = Math.max(0.1, Number(p.vin) || 24.0);
+    const vout = vin * (rBotOhm / (rTopOhm + rBotOhm));
+    const currentMa = (vin / (rTopOhm + rBotOhm)) * 1000.0;
+    const powerMw = vin * currentMa;
+    return {
+      mode: "divider",
+      ok: true,
+      fbMode: false,
+      vout: Math.round(vout * 1000) / 1000,
+      currentMa: Math.round(currentMa * 1000) / 1000,
+      powerMw: Math.round(powerMw * 1000) / 1000,
+      adcSafe3v3: vout <= 3.35,
+    };
+  }
+
+  function buildMcpClientSnippet(targetId, repoDir) {
+    const id = String(targetId || "win_setup").trim().toLowerCase();
+    const dir = String(repoDir || "<path-to-agent-eda-flow>").trim().replace(/\/+$/, "");
+    if (id === "win_setup") {
+      return {
+        title: "Windows 一键安装环境 + 体检 + 写入 MCP",
+        hint: "在仓库根目录执行（自动保留你原有的其他 MCP 配置）",
+        lang: "powershell",
+        code: "pwsh -NoProfile -File scripts/setup.ps1 -Client all\n# 可选：加 -StartStudio 自动拉起本机 Studio",
+      };
+    }
+    if (id === "unix_setup") {
+      return {
+        title: "macOS / Linux 一键安装环境 + 写入 MCP",
+        hint: "在仓库根目录执行（自动保留已有 MCP 配置）",
+        lang: "bash",
+        code: "bash scripts/setup.sh --client all\n# 可选：加 --start-studio 自动拉起本机 Studio",
+      };
+    }
+    if (id === "codex") {
+      return {
+        title: "Codex CLI (~/.codex/config.toml)",
+        hint: "推荐直接运行 uv run agent-eda mcp-install --client codex 自动合并",
+        lang: "toml",
+        code: '[mcp_servers.agent-eda-flow]\ncommand = "uv"\nargs = ["--directory", "' + dir + '", "run", "agent-eda", "mcp"]',
+      };
+    }
+    const pathMap = {
+      cursor: "~/.cursor/mcp.json",
+      claude: "~/.claude.json",
+      antigravity: "~/.gemini/antigravity/mcp_config.json",
+      workbuddy: "~/.workbuddy/mcp.json",
+    };
+    const labelMap = {
+      cursor: "Cursor",
+      claude: "Claude Code / Desktop",
+      antigravity: "Antigravity",
+      workbuddy: "WorkBuddy",
+    };
+    const cfgObj = {
+      mcpServers: {
+        "agent-eda-flow": {
+          command: "uv",
+          args: ["--directory", dir, "run", "agent-eda", "mcp"],
+        },
+      },
+    };
+    return {
+      title: (labelMap[id] || "MCP 客户端") + " (" + (pathMap[id] || "mcp.json") + ")",
+      hint: "推荐直接运行 uv run agent-eda mcp-install --client " + (labelMap[id] ? id : "all"),
+      lang: "json",
+      code: JSON.stringify(cfgObj, null, 2),
+    };
+  }
+
+  function getOfflineSampleBoardBundle() {
+    const components = [
+      {
+        designator: "CN1",
+        name: "TYPE-C-16P",
+        value: "USB-C",
+        footprint: "USB-C-SMD_16P",
+        lcsc: "C165948",
+        layer: 1,
+        x: 420,
+        y: 800,
+        pins: [
+          { number: "A4", name: "VBUS", net: "VBUS_5V" },
+          { number: "A1", name: "GND", net: "GND" },
+          { number: "A5", name: "CC1", net: "USB_CC1" },
+          { number: "B5", name: "CC2", net: "USB_CC2" },
+          { number: "A6", name: "DP1", net: "USB_DP" },
+          { number: "A7", name: "DN1", net: "USB_DN" },
+        ],
+      },
+      {
+        designator: "U1",
+        name: "SY8089AAAC",
+        value: "SY8089",
+        footprint: "SOT-23-5",
+        lcsc: "C78989",
+        layer: 1,
+        x: 920,
+        y: 820,
+        pins: [
+          { number: "1", name: "EN", net: "VBUS_5V" },
+          { number: "2", name: "GND", net: "GND" },
+          { number: "3", name: "LX", net: "SW_3V3" },
+          { number: "4", name: "IN", net: "VBUS_5V" },
+          { number: "5", name: "FB", net: "FB_3V3" },
+        ],
+      },
+      {
+        designator: "U2",
+        name: "STM32F407VET6",
+        value: "STM32F407",
+        footprint: "LQFP-100",
+        lcsc: "C28730",
+        layer: 1,
+        x: 1680,
+        y: 920,
+        pins: [
+          { number: "1", name: "PE2", net: "SPI1_SCK" },
+          { number: "11", name: "VDD", net: "VDD_3V3" },
+          { number: "12", name: "VSS", net: "GND" },
+          { number: "48", name: "VDD", net: "VDD_3V3" },
+          { number: "71", name: "PA12", net: "USB_DP" },
+          { number: "70", name: "PA11", net: "USB_DN" },
+          { number: "68", name: "PA9", net: "UART1_TX" },
+          { number: "69", name: "PA10", net: "UART1_RX" },
+          { number: "94", name: "BOOT0", net: "MCU_BOOT0" },
+        ],
+      },
+      {
+        designator: "C1",
+        name: "100nF",
+        value: "100nF",
+        footprint: "C0402",
+        lcsc: "C1525",
+        layer: 1,
+        x: 1450,
+        y: 920,
+        pins: [
+          { number: "1", net: "VDD_3V3" },
+          { number: "2", net: "GND" },
+        ],
+      },
+      {
+        designator: "C2",
+        name: "10uF",
+        value: "10uF",
+        footprint: "C0805",
+        lcsc: "C15850",
+        layer: 1,
+        x: 1080,
+        y: 820,
+        pins: [
+          { number: "1", net: "VBUS_5V" },
+          { number: "2", net: "GND" },
+        ],
+      },
+      {
+        designator: "LED1",
+        name: "LED_RED",
+        value: "RED",
+        footprint: "LED0603",
+        lcsc: "C2286",
+        layer: 1,
+        x: 2150,
+        y: 620,
+        pins: [
+          { number: "1", net: "VDD_3V3" },
+          { number: "2", net: "GND" },
+        ],
+      },
+    ];
+    const health = computeBoardHealthScore({
+      drcCount: 1,
+      paidViaCount: 2,
+      upsideDownSilkCount: 3,
+      extBomCount: 2,
+      overFreeSize: false,
+      layers: 4,
+    });
+    return {
+      docName: "IndCtrl_4L_Sample",
+      layers: 4,
+      outlineMm: "72.0×54.0mm",
+      componentCount: 68,
+      totalVias: 124,
+      paidVias: [{ x: 1080, y: 820, holeMil: 8, diaMil: 16 }],
+      upsideDownSilks: [{ x: 1450, y: 920 }],
+      drcCount: 1,
+      extBomKinds: 2,
+      overFreeSize: false,
+      health,
+      findings: [
+        { sev: "ERROR", dim: "DRC", target: "U2.71", msg: "示例：USB_DP 差分间距不足 5 mil", x: 1680, y: 920 },
+        { sev: "WARN", dim: "拥堵", target: "CN1 挡住 U2", msg: "示例：细间距器件(0.50mm)逃逸区间距仅 0.72mm", x: 1480, y: 920 },
+        { sev: "WARN", dim: "成本", target: "2 个收费孔", msg: "示例：孔径 < 11.8mil (0.30mm)，扩至 12/20mil 可省微孔费 ¥50", x: 1080, y: 820 },
+        { sev: "WARN", dim: "丝印", target: "3 处倒置", msg: "示例：丝印旋转角倒置，建议一键扶正", x: 1450, y: 920 },
+        { sev: "WARN", dim: "BOM", target: "2 种扩展库", msg: "示例：阻容可换立创基础库预计省 ¥40" },
+      ],
+      schematicComponents: components,
+      sampleSelection: { kind: "component", ...components[2] },
+    };
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -1379,5 +4127,43 @@
     auditSilkscreenItems,
     estimateSilkWidthMil,
     planTerminalSilkAlignment,
+    formatSemanticPinLabel,
+    planHeaderPinSemanticSilk,
+    ALLOWED_STUDIO_ACTIONS,
+    validateLoopbackStudioUrl,
+    normalizeStudioBridgeAction,
+    buildStudioCanvasSnapshot,
+    ellipkRatio,
+    calcMicrostripZ0,
+    calcCpwgZ0,
+    calcDiffMicrostripZdiff,
+    calcIpc2152Metrics,
+    renderStackupCrossSectionSvg,
+    computeBoardHealthScore,
+    renderHealthRadarSvg,
+    generateHealthReportHtml,
+    extractRefsFromText,
+    renderSafeMarkdownLite,
+    LLM_PRESETS,
+    buildLlmEndpointUrl,
+    LOCAL_SURGICAL_TOOLS,
+    ENGINE_TOOL_LABELS,
+    formatEngineToolLabel,
+    parseLlmResponse,
+    isFromScratchDesignPrompt,
+    shouldStartNewEngineProject,
+    formatUsageBadge,
+    formatProfileOptionLabel,
+    createStickyScrollState,
+    buildProgressiveSchFrames,
+    renderLiveSchematicPreviewSvg,
+    analyzeSchematicPowerTree,
+    renderMiniPowerTreeSvg,
+    auditPcbCongestionOffline,
+    parseExternalReportFindings,
+    inspectSelectedPrimitive,
+    calcDividerAndLed,
+    buildMcpClientSnippet,
+    getOfflineSampleBoardBundle,
   };
 });
