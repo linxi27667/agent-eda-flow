@@ -1,0 +1,49 @@
+# Reference & Historical Architecture Notes (`agent-eda-flow`)
+
+> Archived from the root `AGENTS.md` during Wave 2 cleanup so the root entry file stays lean (`<= 4.5 KB`) and never biases modern AI models with legacy board-specific layouts or v1–v3 release notes. Consult sections below **on demand only**.
+
+---
+
+## 1. Historical v1–v3 Chronicle & Industrial Controller Notes
+
+- **Legacy 5-Island 4-Edge Industrial Controller Standard (`v2.0.0`)**:
+  - Originally tailored to 4-layer industrial PLC controllers (e.g., `STM32F407` + `EG800AK` 4G/GNSS + `LAN8720A` + `PN532` + 10-ch opto DI + 6-ch 24V high-side DO + 3-ch 220VAC relays).
+  - East edge: `220VAC` HV terminals + horizontal relays + `1.6 mm` milled creepage slots (`>= 100 mil / 2.54 mm`).
+  - West edge: `24V` power / USB / RJ45 / RS485 / CAN / debug headers.
+  - South edge: DI/DO terminal rows. North edge: RF/SMA/aux ports. Corner M3 mounting holes.
+  - 5 zones: NW power/surge, Center MCU+XTAL+storage, SW opto DI/bus, NE wireless/RF/Ethernet, SE LV PMOS outputs + East HV relay zone.
+  - Modern SoC/Linux/AI boards (e.g., `K230`, `ESP32-P4`, `RK3588`) do **NOT** follow the industrial 5-island 4-edge template — plan placement strictly from the target board's own interfaces, high-speed buses, and thermal domains.
+
+- **Legacy Release Highlights (`v3.1–v3.21`, `v4.1–v4.3`)**:
+  - `v3.1.0`: Default real `SYS_LIB` placement (`use_client_lib="auto"`), `docType 25` Off-Page Connectors (`>>-`, `->>`, `<->`) forbidding boxy `Netport` (`docType 19`).
+  - `v3.2–v3.14`: Built-in JLCPCB Basic `0402`/`0603` passive lookup (`27` `0402` + `32` `0603` verified codes; 6+ layer boards auto-default to `0402`), avoiding `C99*` private codes; `carbon-a4` compact A4 horizontal-flow schematic preset with `SHORT_DASH` module frames (auto-upgrades oversized sheets to A3/A2/A1).
+  - `v3.9`: Zero-permission offline EasyEDA Pro companion extension (`.eext`) synced from Python via `scripts/build_extension.py`.
+  - `v3.12–v3.16`: Dual-side Top/Bottom assembly, arbitrary rotation, declarative `passive_banks` / `arrays`, rounded-arc (`ARC`) and polygon outlines, THT-pad-only opposite-side collision checks, `dense-clean` / `ic-only` silkscreen.
+  - `v3.17–v3.21`: 22 official JLCPCB 2L–12L stackups, `pcb-inspect` X-ray views (`summary`, `power`, `timing`, `aesthetics`, `congestion`), `bus_rivers` (`parallel_river` / `matrix_hv`), free-direction Specctra `.rules`, `hs_router.py` edge-coupled diff pairs + `tune_length_groups` + `plan_hs_companion_return_vias`, multi-vertex N-order `POUR` split power planes, and surgical `pcb-patch`.
+  - `v4.1–v4.3`: Dual-mode Studio runtime (`free` vs `strict`), congestion X-ray & decongest, power-tree SVG, zero-collateral ECO diff proofs, `P16` ST AN2867 inline crystal sandwich gate, `P17` rebuilt `POURED` copper-island fragmentation gate, and 6L+ `outer_layer_gnd_pour="none"` default.
+
+---
+
+## 2. Detailed Schematic & BOM Conventions (On Demand)
+
+- **Standard Passive Auto-Binding**: For 2-pin `0402`/`0603`/`0805` passives (`R`/`C`/`SS34`/`1N4148WS`/`S8050`/`LED`), omit `lcsc` and specify `value` + `footprint` (or top-level `"passive_package": "0402"`). `sch-build` binds verified JLCPCB Basic codes automatically. Only call live `eda_parts_search(live=True)` + `eda_lcsc_pins` for ICs, SoCs, connectors, crystals, inductors, RF/audio parts, and switches.
+- **Schematic Presets & Overrides**: `"preset": "carbon-a4"` (aliases `"a4"`, `"compact"`, `"a4-dashed"`), `"a4-solid"`, `"carbon"`, `"carbon-a3"`. Agents retain full override freedom via `"keep_intact": true`, `"auto_decompose": false`, `"schematic_positions"`, `"frame.preserveBlockOrder"`, and per-sheet `"frame.sheetPapers"`.
+- **Multi-Unit Large IC Splitting**: Offline and Live (`use_client_lib=True`) modes both support multi-unit splitting via `schematic_units` or automatic splitting (`>= 48` pins offline, `>= 64` pins live). Native `SYS_LIB` `subPartName` definitions take priority when available; single-unit oversized BGA/SoC symbols fall back cleanly to validated multi-unit functional domains while keeping unique base designators, `lcsc`/`mpn` metadata, and 100% pin conservation.
+- **Rational BOM Checks**: Reuse multi-channel drivers (e.g., one `ULN2003` for up to 7 loads); on bare-chip SoC boards verify core DC-DC rail, external Flash when required, crystal load caps, RF π-match, and two separate `5.1 kΩ` USB-C `CC1`/`CC2` pull-downs.
+- **Fast Multi-Sheet Verification**: EasyEDA Pro `V4.1+` multi-sheet ZIP exports unpack all sheets in one shot via `eda.js` + `eda_client_bridge.py`.
+
+---
+
+## 3. High-Density Routing, BGA Fanout & Provenance Details
+
+- **Provenance (`agent_build_manifest.json`)**: `sch-build` / `sch-patch` stamp `tool_version`, `built_at`, and canonical `spec_sha256` inside `agent_build_manifest.json` and `.eprj3` metadata. Always rebuild from a fresh directory for cross-version comparisons (`tapeout-signoff` enforces `strict_freshness=True` unless `--allow-stale` is explicitly passed).
+- **Real Copper & Native Evidence**: Inspect `scope / source_kind / verdict / missing` before trusting any signoff result. Disk-level artwork checks require `uv run --extra geometry`. See [`docs/W02_ARTWORK_LVS.md`](W02_ARTWORK_LVS.md), [`docs/W03_NATIVE_VERIFICATION.md`](W03_NATIVE_VERIFICATION.md), and [`docs/DESIGN_QUALITY.md`](DESIGN_QUALITY.md).
+- **2D BGA Fanout (`bga_fanout.py`)**:
+  - Auto-detects genuine 2D ball arrays (`>= 36` SMD balls, `0.40–1.00 mm` pitch, interior grid balls present; never matches single-ring QFNs/QFPs).
+  - `>= 0.65 mm` pitch (or `bga_vippo: false`): 4-quadrant Dogbone fanout (`14/8 mil` free via on `6L+`, Ring 0/1 straight outer escapes, inner rings 45° quadrant midpoint stubs).
+  - `6L+` with `0.40–0.65 mm` pitch when `bga_vippo: true` (or `bga_vippo: null` and `pitch < 0.65 mm`): centered VIPPO vias skipping NC balls, assigning GND/PWR balls to inner reference planes and signal balls round-robin across inner signal layers.
+  - `pcb_audit.py` exempts legal `6L+` BGA VIPPO vias from `P4_SMALL_SMD_VIA_IN_PAD` **without** relaxing `P4_SMD_TOMBSTONE_DAM` or `P4_SMALL_SMD_VIA_IN_PAD` for any `0402`/`0603`/QFN/QFP pad.
+- **LPDDR4 Byte-Lane Safety**:
+  - `pin_swap.py` locks `CLK/CK`, `DQS`, `DM/DMI`, `CA`, `CS`, `CKE`, `ODT`, `RESET`, and `ZQ` pins, and permits `DQ` swapping strictly within the same byte lane (`DQ0..7`, `DQ8..15`, etc.).
+  - `hs_router.py` supports multi-wave `135°` meanders in `tune_length_groups` plus `build_lpddr4_length_groups()` for `DQ0..7+DQS0+DM0`, `DQ8..15+DQS1+DM1`, and `CLK+CA`.
+- **Canonical 6-Phase Hardware Flow & Diagrams**: See [`docs/AGENT_PATH_MAP.md`](AGENT_PATH_MAP.md).

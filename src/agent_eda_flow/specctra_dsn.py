@@ -536,7 +536,30 @@ def export_pcb_to_dsn(
     # Ultra-fine QFN/BGA (<= 0.40 mm pitch, >= 48 perimeter pads) via-keepout collar:
     # Keeps 24.2 mil vias from dropping 5-20 mil outside 0.35 mm QFN-104 pins (13.78 mil pitch) and bricking
     # both neighbors; 0.50 mm QFNs (e.g. U2/U10) are left unconstrained so their perimeter fans out freely.
+    # On 6L+ boards, genuine 2D BGA arrays using VIPPO / dogbone fanout are EXEMPT from this collar so
+    # centered 14/8 mil vias stay legal inside the ball field (non-BGA QFNs remain strictly guarded).
+    from .bga_fanout import detect_bga_arrays, is_exempt_bga_vippo_pad
+
+    bga_arrays_dsn = detect_bga_arrays(pcb) if is_6plus else []
+    bga_vippo_flag = getattr(board_plan, "bga_vippo", None) if board_plan is not None else None
+    exempt_bga_des = {
+        arr.designator
+        for arr in bga_arrays_dsn
+        if (bga_vippo_flag is True) or (bga_vippo_flag is None and 0.40 <= arr.pitch_mm <= 0.65)
+    }
+    bga_vippo_pad_locs: list[tuple[float, float, int, float]] = []
+    if bga_arrays_dsn:
+        for arr in bga_arrays_dsn:
+            comp_arr = pcb.components.get(arr.designator)
+            if comp_arr is None:
+                continue
+            for p_b in comp_arr.pads:
+                if is_exempt_bga_vippo_pad(bga_arrays_dsn, arr.designator, p_b, len(copper_ids), bga_vippo=bga_vippo_flag):
+                    bga_vippo_pad_locs.append((p_b.x, p_b.y, p_b.layer_id, max(p_b.width, p_b.height) * 0.5 + 1.5))
+
     for des_vk, comp_vk in sorted(pcb.components.items()):
+        if des_vk in exempt_bga_des:
+            continue
         perim_vk = [
             p for p in comp_vk.pads
             if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)
@@ -640,7 +663,16 @@ def export_pcb_to_dsn(
         for k_o in range(9):
             ang_o = (k_o % 8) * (math.pi / 4.0) + math.pi / 8.0
             oct_pts.extend([_fmt(pv.x + vr * math.cos(ang_o)), _fmt(pv.y + vr * math.sin(ang_o))])
+        vippo_host_lids = {
+            hlid
+            for hx, hy, hlid, hrad in bga_vippo_pad_locs
+            if math.hypot(pv.x - hx, pv.y - hy) <= hrad
+        }
         for lid_v in routing_layer_ids:
+            # Skip redundant inflated octagon on the host SMD layer of a legal 6L+ BGA VIPPO ball
+            # (the pad itself guards Top/Bottom copper clearance without choking diagonal inter-ball lanes).
+            if lid_v in vippo_host_lids:
+                continue
             structure.append(["keepout", f"prot_via_{idx_pv}_{lid_v}", ["polygon", LAYER_ID_TO_DSN[lid_v], "0", *oct_pts]])
 
     # Footprint-embedded thermal/stitch vias (e.g. QFP/QFN EP vias like PCM3168A): emit circumscribed keepouts

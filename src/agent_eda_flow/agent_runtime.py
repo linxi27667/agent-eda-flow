@@ -596,7 +596,7 @@ class StudioProjectSession:
         webhook_notifier: WebhookNotifier,
         context_token_threshold: int = 28000,
         max_stage_retries: int = 4,
-        max_tool_calls_per_turn: int = 96,
+        max_tool_calls_per_turn: int = 256,
         copilot_mode: str = "free",
         transport: TransportFn | None = None,
         tool_executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,

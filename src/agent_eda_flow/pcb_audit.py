@@ -336,6 +336,7 @@ def audit_pcb_geometry(
     min_free_via_drill_mil: float | None = None,
     min_free_via_diam_mil: float | None = None,
     min_smd_via_dam_mil: float = 5.5,
+    bga_vippo: bool | None = None,
 ) -> dict[str, Any]:
     """Run deterministic industrial/EMC/JLCPCB-SMT & high-speed SoC checks on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
@@ -553,7 +554,12 @@ def audit_pcb_geometry(
             "Upgrade vias to >= 14.0/8.0 mil (6-20L) or >= 24.0/12.0 mil (2-4L) to avoid laser-microvia fabrication surcharges.",
         )
 
-    # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9`) ---
+    # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9` + `v4.4` 6L+ BGA VIPPO) ---
+    from .bga_fanout import detect_bga_arrays, is_exempt_bga_vippo_pad
+
+    bga_arrays_p4 = detect_bga_arrays(pcb) if is_six_plus_layer else []
+    n_cu_p4 = len(copper_layers) or (6 if is_six_plus_layer else 4)
+
     vias_by_net: dict[str, list[Any]] = {}
     for v in pcb.vias:
         if v.net:
@@ -582,6 +588,10 @@ def audit_pcb_geometry(
             )
             if min(pad.width, pad.height) >= 75.0 or max(pad.width, pad.height) > 95.0 or is_qfn_dfn_center_epad:
                 continue
+            # Strict 6L+ 2D BGA VIPPO exemption: NEVER applies to 2-pin passives (0402/0603), QFP, or QFN!
+            is_bga_vippo_ok = (not is_two_pin_passive) and is_exempt_bga_vippo_pad(
+                bga_arrays_p4, des, pad, n_cu_p4, bga_vippo=bga_vippo
+            )
             rx1, ry1 = pad.x - pad.width / 2.0, pad.y - pad.height / 2.0
             rx2, ry2 = pad.x + pad.width / 2.0, pad.y + pad.height / 2.0
             for v in vias_by_net.get(pad.net, ()):
@@ -604,6 +614,8 @@ def audit_pcb_geometry(
                         )
                     break
                 if (not is_two_pin_passive) and dam < 0.0:
+                    if is_bga_vippo_ok and math.hypot(v.x - pad.x, v.y - pad.y) <= max(pad.width, pad.height) * 0.55 + 2.0:
+                        continue
                     small_smd_vip_hits += 1
                     if small_smd_vip_hits <= 8:
                         sev_kind = "drill inside pad" if drill_gap < 0.0 else "annular ring overlaps pad"
@@ -1595,11 +1607,17 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
     return "\n".join(svg)
 
 
-def audit_pcb_file(project_path: Path, pcb_title: str | None = None, svg_out: Path | None = None) -> dict[str, Any]:
+def audit_pcb_file(
+    project_path: Path,
+    pcb_title: str | None = None,
+    svg_out: Path | None = None,
+    *,
+    bga_vippo: bool | None = None,
+) -> dict[str, Any]:
     """High-level entry point: load `.eprj3` / `.epro2` / `.epcb2`, run PCB audit, and optionally emit annotated SVG."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    report = audit_pcb_geometry(pcb)
+    report = audit_pcb_geometry(pcb, bga_vippo=bga_vippo)
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_pcb_audit_svg(pcb, report), encoding="utf-8")

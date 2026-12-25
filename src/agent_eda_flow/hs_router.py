@@ -687,11 +687,14 @@ def _meander_segment_chain(
     ux, uy = dx / slen, dy / slen
     nx, ny = -uy, ux
 
-    # Try single or multi-wave accordion along this segment
-    for n_waves in (1, 2, 3, 4):
+    # Try single or multi-wave accordion along this segment (up to 16 waves for dense LPDDR4 byte lanes)
+    for n_waves in (1, 2, 3, 4, 6, 8, 12, 16):
         per_wave_delta = delta_mil / n_waves
         # A 45-deg trapezoid of height h adds 2 * h * (sqrt(2) - 1) = 0.828427 * h
         h_ideal = per_wave_delta / (2.0 * (math.sqrt(2.0) - 1.0))
+        if h_ideal < min_amp and n_waves > 1:
+            # Skip excessive wave counts whose amplitude drops below min_amp (prevents overshoot!)
+            continue
         for h_cand in (
             min(max_amp, max(min_amp, h_ideal)),
             min(max_amp, max(min_amp, h_ideal * 0.7)),
@@ -702,13 +705,14 @@ def _meander_segment_chain(
         ):
             if h_cand < min_amp:
                 continue
-            flat_top = max(6.0, seg.width + clr)
-            wave_pitch = 2.0 * h_cand + flat_top + max(6.0, seg.width + clr)
-            total_span = n_waves * wave_pitch - max(6.0, seg.width + clr)
+            flat_top = max(4.0, seg.width + clr)
+            gap_w = max(4.0, seg.width + clr)
+            wave_pitch = 2.0 * h_cand + flat_top + gap_w
+            total_span = n_waves * wave_pitch - gap_w
             if total_span >= slen - 10.0:
                 continue
             slack = slen - total_span - 10.0
-            for frac in (0.5, 0.25, 0.75, 0.15, 0.85):
+            for frac in (0.5, 0.25, 0.75, 0.12, 0.88):
                 lead = 5.0 + slack * frac
                 for side in (1.0, -1.0):
                     pts: list[tuple[float, float]] = [(seg.x1, seg.y1)]
@@ -729,11 +733,13 @@ def _meander_segment_chain(
                             ok = False
                             break
                     if ok:
+                        added = _polyline_length(pts) - slen
+                        if added > delta_mil + max(4.0, delta_mil * 0.2):
+                            continue
                         out_segs = [
                             TrackSpec(own_net, seg.layer_id, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg.width, seg.locked)
                             for a, b in zip(pts, pts[1:], strict=False)
                         ]
-                        added = _polyline_length(pts) - slen
                         return out_segs, max(0.0, added)
     return [seg], 0.0
 
@@ -1733,6 +1739,72 @@ def route_priority_short_nets(
     return {"tracks": new_tracks, "vias": new_vias, "routed_nets": routed_nets, "nets": reports}
 
 
+def build_lpddr4_length_groups(
+    net_names: list[str] | set[str],
+    *,
+    byte_skew_mil: float = 25.0,
+    ca_skew_mil: float = 25.0,
+) -> list[LengthGroupSpec]:
+    """Auto-partition 16-bit (or 32-bit) LPDDR4 nets into Byte-lane and CLK+CA length-matching groups."""
+    byte_buckets: dict[tuple[str, int], list[str]] = collections.defaultdict(list)
+    ca_buckets: dict[str, list[str]] = collections.defaultdict(list)
+    dq_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DQ(\d+)$", re.IGNORECASE)
+    dqs_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DQS(\d*)(?:_[PNTC]|[PNTC])$", re.IGNORECASE)
+    dm_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DM[I]?(\d*)$", re.IGNORECASE)
+    ca_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)((?:CL?K\d*(?:_[PNTC]|[PNTC])?)|(?:CA\d+))$", re.IGNORECASE)
+
+    for raw in sorted(set(net_names)):
+        s = (raw or "").strip()
+        if not s:
+            continue
+        m_dq = dq_re.match(s)
+        if m_dq:
+            pref = m_dq.group(1).upper().rstrip("_")
+            byte_buckets[(pref, int(m_dq.group(2)) // 8)].append(s)
+            continue
+        m_dqs = dqs_re.match(s)
+        if m_dqs:
+            pref = m_dqs.group(1).upper().rstrip("_")
+            b_idx = int(m_dqs.group(2)) if m_dqs.group(2) else 0
+            byte_buckets[(pref, b_idx)].append(s)
+            continue
+        m_dm = dm_re.match(s)
+        if m_dm:
+            pref = m_dm.group(1).upper().rstrip("_")
+            b_idx = int(m_dm.group(2)) if m_dm.group(2) else 0
+            byte_buckets[(pref, b_idx)].append(s)
+            continue
+        m_ca = ca_re.match(s)
+        if m_ca:
+            pref = m_ca.group(1).upper().rstrip("_")
+            ca_buckets[pref].append(s)
+
+    groups: list[LengthGroupSpec] = []
+    for (pref, b_idx), bnets in sorted(byte_buckets.items()):
+        if len(bnets) >= 2:
+            dqs_ref = next((n for n in bnets if "DQS" in n.upper() and (n.upper().endswith(("_P", "_T", "P", "T")))), None)
+            groups.append(
+                LengthGroupSpec(
+                    name=f"{pref}_BYTE{b_idx}",
+                    nets=tuple(bnets),
+                    max_skew_mil=byte_skew_mil,
+                    ref_net=dqs_ref,
+                )
+            )
+    for pref, cnets in sorted(ca_buckets.items()):
+        if len(cnets) >= 2:
+            clk_ref = next((n for n in cnets if ("CLK" in n.upper() or "CK" in n.upper()) and (n.upper().endswith(("_P", "_T", "P", "T")))), None)
+            groups.append(
+                LengthGroupSpec(
+                    name=f"{pref}_CA_CLK",
+                    nets=tuple(cnets),
+                    max_skew_mil=ca_skew_mil,
+                    ref_net=clk_ref,
+                )
+            )
+    return groups
+
+
 def tune_length_groups(
     pcb: ParsedPcb,
     tracks: list[TrackSpec],
@@ -1765,36 +1837,47 @@ def tune_length_groups(
                     "net_count": len(grp_nets),
                     "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
                     "new_spread_mm": round(old_spread * MIL_TO_MM, 2),
+                    "new_spread_mil": round(old_spread, 2),
+                    "converged": True,
                     "tuned_nets": 0,
                 }
             )
             continue
 
-        target_len = lens_before[grp.ref_net] if (grp.ref_net and grp.ref_net in lens_before) else max(lens_before.values())
+        # Standard meander tuning can only lengthen traces; never clamp target below the longest trace in the lane
+        # unless max_length_mil forces an upper bound.
+        max_len_now = max(lens_before.values())
+        if grp.ref_net and grp.ref_net in lens_before and lens_before[grp.ref_net] >= max_len_now - grp.max_skew_mil:
+            target_len = max(lens_before[grp.ref_net], max_len_now)
+        else:
+            target_len = max_len_now
         if grp.max_length_mil is not None:
             target_len = min(target_len, grp.max_length_mil)
 
         tuned_cnt = 0
         obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
+        eff_tol = min(grp.max_skew_mil * 0.75, max(2.5, grp.max_skew_mil * 0.5))
+        eff_min_amp = 4.0 if grp.max_skew_mil <= 35.0 else 7.0
         for net_k in sorted(grp_nets, key=lambda n: lens_before[n]):
             deficit = target_len - _net_len(cur_tracks, net_k)
-            if deficit <= grp.max_skew_mil * 0.85:
+            if deficit <= eff_tol:
                 continue
             net_added = 0.0
-            for _pass in range(6):
+            for _pass in range(16):
                 cur_def = target_len - _net_len(cur_tracks, net_k)
-                if cur_def <= grp.max_skew_mil * 0.85:
+                if cur_def <= eff_tol:
                     break
-                # Find longest unlocked segments on net_k
                 idxs = sorted(
                     (i for i, t in enumerate(cur_tracks) if t.net == net_k and not t.locked),
                     key=lambda i: -math.hypot(cur_tracks[i].x2 - cur_tracks[i].x1, cur_tracks[i].y2 - cur_tracks[i].y1),
                 )
                 did_add = False
-                for idx_s in idxs[:10]:
+                for idx_s in idxs:
                     seg = cur_tracks[idx_s]
-                    m_segs, added = _meander_segment_chain(seg, cur_def, obs, net_k, clr=clearance_mil, max_amp=42.0, min_amp=7.0)
-                    if added > 1.5:
+                    m_segs, added = _meander_segment_chain(
+                        seg, cur_def, obs, net_k, clr=clearance_mil, max_amp=42.0, min_amp=eff_min_amp
+                    )
+                    if added > 1.0:
                         cur_tracks = cur_tracks[:idx_s] + m_segs + cur_tracks[idx_s + 1 :]
                         for ms in m_segs:
                             obs.add_track(ms)
@@ -1814,6 +1897,8 @@ def tune_length_groups(
                 "net_count": len(grp_nets),
                 "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
                 "new_spread_mm": round(new_spread * MIL_TO_MM, 2),
+                "new_spread_mil": round(new_spread, 2),
+                "converged": new_spread <= grp.max_skew_mil,
                 "min_mm": round(min(lens_after.values()) * MIL_TO_MM, 2),
                 "max_mm": round(max(lens_after.values()) * MIL_TO_MM, 2),
                 "tuned_nets": tuned_cnt,

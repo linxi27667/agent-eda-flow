@@ -452,22 +452,24 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         sheet_no = int(ep.get("sheet", 1))
         blk_title = str(ep.get("block") or f"Sheet{sheet_no}_Module")
         mpn = str(ep.get("mpn") or ep.get("value") or rid)
-        norm_parts.append(
-            {
-                "id": rid,
-                "ref_prefix": pref,
-                "mpn": mpn,
-                "lcsc": str(ep.get("lcsc") or ""),
-                "value": str(ep.get("value") or mpn),
-                "footprint": ep.get("footprint") or "",
-                "dnp": bool(ep.get("dnp", False)),
-                "role": str(ep.get("role") or ""),
-                "sheet": sheet_no,
-                "pins": {str(k): _sanitize_user_net_name(v) for k, v in (ep.get("pins") or {}).items()},
-                "pin_defs": ep.get("pin_defs"),
-                "pinout_source": ep.get("pinout_source"),
-            }
-        )
+        part_norm: dict[str, Any] = {
+            "id": rid,
+            "ref_prefix": pref,
+            "mpn": mpn,
+            "lcsc": str(ep.get("lcsc") or ""),
+            "value": str(ep.get("value") or mpn),
+            "footprint": ep.get("footprint") or "",
+            "dnp": bool(ep.get("dnp", False)),
+            "role": str(ep.get("role") or ""),
+            "sheet": sheet_no,
+            "pins": {str(k): _sanitize_user_net_name(v) for k, v in (ep.get("pins") or {}).items()},
+            "pin_defs": ep.get("pin_defs"),
+            "pinout_source": ep.get("pinout_source"),
+        }
+        for opt_pk in ("sub_parts", "native_sub_parts", "deviceUuid", "supplier"):
+            if ep.get(opt_pk) is not None:
+                part_norm[opt_pk] = ep[opt_pk]
+        norm_parts.append(part_norm)
         explicit_block_map.setdefault((sheet_no, blk_title), []).append(rid)
 
     # Merge explicit blocks defined in `spec["blocks"]` or synthesized from `(sheet, block)` tags
@@ -555,6 +557,277 @@ CLIENT_LIB_MULTIPARTS: dict[str, list[tuple[str, tuple[str, ...], bool]]] = {
         ), True),
     ],
 }
+
+
+def resolve_multi_unit_splits(
+    design_parts: list[dict[str, Any]],
+    working_blocks: list[dict[str, Any]],
+    *,
+    use_client_lib: bool,
+    auto_multi_unit: bool = True,
+    unit_groups: dict[str, list[dict[str, Any]]] | None = None,
+    carbon_mode: bool = False,
+    schematic_only: bool = False,
+    hydrated_cache_path: Path | None = None,
+    raw_parts_by_id: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
+    """Unified Live + Offline multi-unit splitter for large ICs/BGAs (`>=48` offline, `>=64` live).
+
+    Priority in Live (`use_client_lib=True`) mode:
+      1. Native `SYS_LIB` `subPartName` definitions (from `CLIENT_LIB_MULTIPARTS`, `raw_parts_by_id[*].sub_parts`,
+         or `schematic_units[*][*].subPartName`).
+      2. Explicit `schematic_units` domain splits (e.g., `.DDR` / `.PWR` / `.MIPI` / `.IO`) or automatic
+         splits for single-unit `>= 64`-pin BGA/SoC symbols, keeping base designator, `lcsc`/`mpn`/`deviceUuid`,
+         and 100% pin mapping conservation (never silently dropping pins).
+    """
+    unit_groups = dict(unit_groups or {})
+    raw_meta_map = raw_parts_by_id or {}
+    part_ids_set = {str(dp["id"]) for dp in design_parts}
+    missing = unit_groups.keys() - part_ids_set
+    if missing:
+        raise ValueError(f"schematic_units targets unknown parts: {sorted(missing)}")
+
+    if not use_client_lib:
+        if auto_multi_unit or unit_groups:
+            return auto_split_multi_unit_parts(
+                design_parts,
+                working_blocks,
+                min_pins_to_split=48,
+                unit_groups=unit_groups or None,
+                split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
+            )
+        return design_parts, copy.deepcopy(working_blocks), {}
+
+    # --- Live (`use_client_lib=True`) Dual-Track Multi-Unit Splitting ---
+    working_parts: list[dict[str, Any]] = []
+    cur_blocks = copy.deepcopy(working_blocks)
+    multi_unit_map: dict[str, list[str]] = {}
+    unit_destinations: dict[str, tuple[int, str]] = {}
+    power_unit_splits: dict[str, tuple[str, str]] = {}
+    remaining_unit_groups: dict[str, list[dict[str, Any]]] = {}
+
+    def _apply_native_subparts(
+        dp_in: dict[str, Any],
+        native_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        base_id = str(dp_in["id"])
+        raw_pins = {str(k): str(v) for k, v in (dp_in.get("pins") or {}).items()}
+        seen_p: set[str] = set()
+        seen_ids: set[str] = set()
+        units_list: list[dict[str, Any]] = []
+        unit_ids: list[str] = []
+        for idx, row in enumerate(native_rows, 1):
+            sp_name = str(row.get("subPartName") or "").strip()
+            if not sp_name:
+                raise ValueError(f"{base_id}: native subPart entry {idx} missing subPartName")
+            pins = [str(p) for p in (row.get("pins") or ())]
+            if not pins or len(pins) != len(set(pins)) or (set(pins) & seen_p):
+                raise ValueError(f"{base_id}: invalid or duplicate pin(s) in native subPart '{sp_name}'")
+            seen_p.update(pins)
+            raw_uid = str(row.get("id") or "").strip()
+            suffix = f".{raw_uid.lstrip('.')}" if raw_uid else f".{idx}"
+            if suffix in seen_ids:
+                raise ValueError(f"{base_id}: duplicate schematic unit id '{suffix}'")
+            seen_ids.add(suffix)
+            uid = f"{base_id}{suffix}"
+            unit_ids.append(uid)
+            units_list.append(
+                {
+                    "id": suffix,
+                    "subPartName": sp_name,
+                    "pins": {p: raw_pins.get(p, "NC") for p in pins},
+                }
+            )
+            if row.get("sheet") is not None and row.get("block"):
+                dest_sheet = int(row["sheet"])
+                dest_block = str(row["block"]).strip()
+                if dest_sheet < 1 or not dest_block:
+                    raise ValueError(f"{base_id}: invalid sheet/block in native subPart '{sp_name}'")
+                unit_destinations[uid] = (dest_sheet, dest_block)
+            elif row.get("power") and carbon_mode:
+                power_unit_splits[base_id] = (uid, f"{dp_in.get('ic') or base_id}供电与退耦")
+        # Guard against silently dropping any non-NC mapped pin on the device
+        missing_mapped = sorted(p for p, net in raw_pins.items() if net and str(net).upper() != "NC" and p not in seen_p)
+        if missing_mapped:
+            raise ValueError(f"{base_id}: native subParts omit mapped physical pin(s): {missing_mapped}")
+        new_dp = dict(dp_in)
+        new_dp["units"] = units_list
+        new_dp.pop("pins", None)
+        multi_unit_map[base_id] = unit_ids
+        return new_dp
+
+    def _prepare_inline_live_part(dp_in: dict[str, Any], *, require_split: bool) -> dict[str, Any] | None:
+        base_id = str(dp_in["id"])
+        raw_pt = raw_meta_map.get(base_id) or {}
+        raw_pins = {str(k): str(v) for k, v in (dp_in.get("pins") or {}).items()}
+        lcsc = str(dp_in.get("lcsc") or raw_pt.get("lcsc") or "").strip().upper()
+        mpn = str(dp_in.get("mpn") or raw_pt.get("mpn") or dp_in.get("ic") or base_id)
+        pref_m = re.match(r"^([A-Za-z]+)", base_id)
+        pref = str(raw_pt.get("ref_prefix") or (pref_m.group(1).upper() if pref_m else "U"))
+        verified = find_verified_device_pinout(lcsc or mpn, include_hydrated=True, cache_path=hydrated_cache_path)
+
+        pin_defs_map: dict[str, str] = {}
+        if isinstance(raw_pt.get("pin_defs"), dict) and raw_pt["pin_defs"]:
+            pin_defs_map = {str(k): str(v or k) for k, v in raw_pt["pin_defs"].items()}
+        elif verified and verified.get("pins"):
+            pin_defs_map = {str(p["num"]): str(p.get("name") or p["num"]) for p in verified["pins"]}
+        elif raw_pins:
+            pin_defs_map = {pnum: pnum for pnum in raw_pins}
+
+        # Include any declared unit pin names as labels when pin_defs wasn't supplied
+        if base_id in unit_groups:
+            for row in unit_groups[base_id]:
+                r_pnames = row.get("pin_names") or {}
+                if isinstance(r_pnames, dict):
+                    for pk, pv in r_pnames.items():
+                        if str(pk) in pin_defs_map and pv:
+                            pin_defs_map[str(pk)] = str(pv)
+
+        pin_count = len(pin_defs_map)
+        if not require_split and pin_count < 64:
+            return None
+
+        fp_override = raw_pt.get("footprint") if isinstance(raw_pt.get("footprint"), dict) else None
+        if fp_override is not None:
+            fp_obj = copy.deepcopy(fp_override)
+        elif verified and verified.get("pads"):
+            pads_clean = [[int(pad[0]) if str(pad[0]).isdigit() else str(pad[0]), *pad[1:]] for pad in verified["pads"]]
+            fp_obj = {
+                "name": f"FP_{base_id}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:18]}",
+                "designator": pref,
+                "pads": pads_clean,
+                "outline": verified.get("outline") or [-120, -120, 120, 120],
+                "silks": verified.get("silks") or [],
+            }
+        elif schematic_only:
+            fp_obj = {"name": f"FP_SCHONLY_{base_id}", "designator": pref, "pads": []}
+        else:
+            raise ValueError(
+                f"{base_id} ({mpn} / {lcsc or 'no-LCSC'}): live single-unit multi-unit split requires "
+                "native SYS_LIB subPartName definitions, a hydrated footprint via eda_lcsc_pins, "
+                "an explicit footprint dict, or schematic_only=True."
+            )
+
+        pin_specs = []
+        for pnum, pname in sorted(
+            pin_defs_map.items(),
+            key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 99999, kv[0]),
+        ):
+            clean_pn = re.sub(r"[:;\s]+", "_", str(pname or pnum)).strip("_") or pnum
+            pin_specs.append(f"{pnum}:{clean_pn}")
+        full_pins = {pnum: raw_pins.get(pnum, "NC") for pnum in pin_defs_map}
+        out_entry: dict[str, Any] = {
+            "id": base_id,
+            "name": mpn,
+            "value": str(dp_in.get("value") or mpn),
+            "symbol": {
+                "name": f"SYM_{base_id}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:18]}",
+                "designator": pref,
+                "pitch": 100,
+                "pins": pin_specs,
+            },
+            "footprint": fp_obj,
+            "pins": full_pins,
+            "pinoutSource": str(raw_pt.get("pinout_source") or f"Live SYS_LIB multi-unit split ({lcsc or mpn})"),
+            "liveSplitFromSysLib": True,
+        }
+        if lcsc:
+            out_entry["lcsc"] = lcsc
+            out_entry["supplier"] = str(dp_in.get("supplier") or raw_pt.get("supplier") or "LCSC")
+        if mpn:
+            out_entry["mpn"] = mpn
+        dev_uuid = dp_in.get("deviceUuid") or raw_pt.get("deviceUuid") or (verified.get("uuid") if verified else None)
+        if dev_uuid:
+            out_entry["deviceUuid"] = str(dev_uuid)
+        return out_entry
+
+    for dp in design_parts:
+        base_id = str(dp["id"])
+        if dp.get("units") or not dp.get("ic"):
+            working_parts.append(dp)
+            continue
+        lcsc = str(dp.get("lcsc") or "").strip().upper()
+        raw_pt = raw_meta_map.get(base_id) or {}
+        declared = unit_groups.get(base_id)
+        native_rows_raw = raw_pt.get("sub_parts") or raw_pt.get("native_sub_parts")
+
+        # Priority 1a: Explicit schematic_units carrying native SYS_LIB subPartName
+        if declared is not None and declared and all(str(r.get("subPartName") or "").strip() for r in declared):
+            working_parts.append(_apply_native_subparts(dp, declared))
+            continue
+
+        # Priority 1b: No custom schematic_units override -> built-in / live-provided native subParts
+        if declared is None and lcsc in CLIENT_LIB_MULTIPARTS:
+            sub_specs = [
+                {"subPartName": sp_name, "pins": list(pin_nums), "power": bool(is_pwr)}
+                for sp_name, pin_nums, is_pwr in CLIENT_LIB_MULTIPARTS[lcsc]
+            ]
+            working_parts.append(_apply_native_subparts(dp, sub_specs))
+            continue
+        if declared is None and isinstance(native_rows_raw, list) and native_rows_raw and all(
+            isinstance(r, dict) and str(r.get("subPartName") or "").strip() for r in native_rows_raw
+        ):
+            working_parts.append(_apply_native_subparts(dp, native_rows_raw))
+            continue
+
+        # Priority 2: Single-unit oversized BGA/SoC (`>=64` pins) or explicit domain `schematic_units`
+        if declared is not None or auto_multi_unit:
+            converted = _prepare_inline_live_part(dp, require_split=(declared is not None))
+            if converted is not None:
+                working_parts.append(converted)
+                if declared is not None:
+                    remaining_unit_groups[base_id] = declared
+                continue
+
+        working_parts.append(dp)
+
+    # Apply native subPart block routing first
+    if multi_unit_map:
+        updated_blocks: list[dict[str, Any]] = []
+        for blk in cur_blocks:
+            new_pids: list[str] = []
+            extra_blocks: list[dict[str, Any]] = []
+            for pid in blk.get("parts") or []:
+                if pid in multi_unit_map:
+                    uids = list(multi_unit_map[pid])
+                    if pid in power_unit_splits:
+                        pwr_uid, pwr_title = power_unit_splits[pid]
+                        new_pids.extend([u for u in uids if u != pwr_uid and u not in unit_destinations])
+                        extra_blocks.append({
+                            "title": pwr_title,
+                            "desc": "",
+                            "sheet": blk.get("sheet", 1),
+                            "parts": [pwr_uid],
+                        })
+                    else:
+                        new_pids.extend(u for u in uids if u not in unit_destinations)
+                else:
+                    new_pids.append(pid)
+            updated_blocks.append({**blk, "parts": new_pids})
+            updated_blocks.extend(extra_blocks)
+        by_title = {(int(b["sheet"]), str(b["title"])): b for b in updated_blocks}
+        for uid, (sh, title) in unit_destinations.items():
+            target_b = by_title.get((sh, title))
+            if target_b is None:
+                target_b = {"sheet": sh, "title": title, "desc": "", "parts": []}
+                by_title[(sh, title)] = target_b
+                updated_blocks.append(target_b)
+            target_b["parts"].insert(0, uid)
+        cur_blocks = [b for b in updated_blocks if b["parts"]]
+
+    # Now run the shared multi-unit domain splitter on any converted single-unit oversized parts
+    has_converted = any(p.get("liveSplitFromSysLib") for p in working_parts)
+    if has_converted or remaining_unit_groups:
+        working_parts, cur_blocks, extra_map = auto_split_multi_unit_parts(
+            working_parts,
+            cur_blocks,
+            min_pins_to_split=64,
+            unit_groups=remaining_unit_groups or None,
+            split_extra_units_to_blocks=bool(carbon_mode and not remaining_unit_groups),
+        )
+        multi_unit_map.update(extra_map)
+
+    return working_parts, cur_blocks, multi_unit_map
 
 
 def _split_client_lib_multiparts(
@@ -1120,16 +1393,15 @@ def build_schematic_from_spec(
             new_idx += 1
 
     orig_norm_blocks = copy.deepcopy(norm_blocks)
-    # v2.0.0 Datasheet-Grade Schematic Engine:
-    #   1) Auto-split >=48-pin ICs into clean functional Multi-Units (.1 Core/IO, .2 Ext/Clk, .P Power/GND);
-    #   2) Rotate shunt/pull-up/divider passives vertically (power UP, GND DOWN) and arrange decoupling combs,
-    #      crystal sandwiches & left-to-right signal spines on landscape A3/A2/A1 Bento shelves;
-    #   3) Route collision-free orthogonal point-to-point intra-block wires + shared rail buses.
-    auto_split_enabled = bool(spec.get("auto_multi_unit", True)) and not use_client_lib
+    # v4.4 Unified Live + Offline Multi-Unit Schematic Engine:
+    #   1) Supports BOTH Offline (`>=48` pins) and Live `SYS_LIB` (`>=64` pins or explicit `schematic_units`);
+    #   2) Native `SYS_LIB` `subPartName` definitions take priority; single-unit oversized BGAs/SoCs split
+    #      cleanly into validated functional domains (`.DDR`/`.PWR`/`.MIPI`/`.IO`) with 100% pin conservation;
+    #   3) Routes collision-free orthogonal point-to-point intra-block wires + shared rail buses.
+    auto_split_enabled = bool(spec.get("auto_multi_unit", True))
     unit_groups = spec.get("schematic_units") or {}
-    if unit_groups and not auto_split_enabled:
-        raise ValueError("schematic_units requires offline multi-unit symbols")
     auto_decompose = bool(spec.get("auto_decompose", True))
+    raw_parts_by_id = {str(p["id"]): p for p in norm_parts}
     working_blocks = (
         decompose_carbon_subblocks(
             design_parts,
@@ -1139,19 +1411,17 @@ def build_schematic_from_spec(
         if (carbon_mode and auto_decompose and not spec.get("schematic_positions") and not unit_groups)
         else norm_blocks
     )
-    if auto_split_enabled:
-        design_parts_sch, sch_blocks, multi_unit_map = auto_split_multi_unit_parts(
-            design_parts, working_blocks, unit_groups=unit_groups,
-            split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
-        )
-    elif use_client_lib:
-        design_parts_sch, sch_blocks, multi_unit_map = _split_client_lib_multiparts(
-            design_parts,
-            copy.deepcopy(working_blocks),
-            split_power_unit_to_block=bool(carbon_mode),
-        )
-    else:
-        design_parts_sch, sch_blocks, multi_unit_map = design_parts, copy.deepcopy(working_blocks), {}
+    design_parts_sch, sch_blocks, multi_unit_map = resolve_multi_unit_splits(
+        design_parts,
+        working_blocks,
+        use_client_lib=use_client_lib,
+        auto_multi_unit=auto_split_enabled,
+        unit_groups=unit_groups or None,
+        carbon_mode=carbon_mode,
+        schematic_only=schematic_only,
+        hydrated_cache_path=hydrated_cache_path,
+        raw_parts_by_id=raw_parts_by_id,
+    )
 
     unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
     block_placements = spec.get("schematic_positions") or {}

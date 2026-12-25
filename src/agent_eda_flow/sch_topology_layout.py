@@ -190,15 +190,20 @@ def auto_split_multi_unit_parts(
         if declared is not None:
             names = dict(parsed_pins)
             placed: set[str] = set()
+            seen_suffixes: set[str] = set()
             units = []
             for i, row in enumerate(declared, 1):
                 pins = [str(pin) for pin in row["pins"]]
                 destination = (int(row["sheet"]), str(row["block"]).strip())
-                if (not 0 < len(pins) <= 32 or set(pins) - names.keys() or set(pins) & placed
+                if (not 0 < len(pins) <= 96 or set(pins) - names.keys() or set(pins) & placed
                         or len(pins) != len(set(pins)) or destination[0] < 1 or not destination[1]):
                     raise ValueError(f"{base_id}: invalid or duplicate physical pins/block in schematic unit {i}")
                 placed.update(pins)
-                suffix = f".{i}"
+                raw_uid = str(row.get("id") or "").strip()
+                suffix = f".{raw_uid.lstrip('.')}" if raw_uid else f".{i}"
+                if suffix in seen_suffixes:
+                    raise ValueError(f"{base_id}: duplicate schematic unit id '{suffix}'")
+                seen_suffixes.add(suffix)
                 unit_destinations[f"{base_id}{suffix}"] = destination
                 unit = {"id": suffix, "name": str(row["name"]),
                         "pins": {pin: raw_pins_map.get(pin, "NC") for pin in pins},
@@ -213,9 +218,15 @@ def auto_split_multi_unit_parts(
                 units.append(unit)
             if placed != names.keys():
                 raise ValueError(f"{base_id}: schematic units omit physical pins {sorted(names.keys() - placed)}")
-            out_parts.append({"id": base_id, "name": dp["name"], "value": dp["value"],
-                              "designator": sym.get("designator", "U"), "symbolName": sym.get("name", base_id),
-                              "pitch": 100, "halfW": 450, "footprint": dp["footprint"], "units": units})
+            mu_entry: dict[str, Any] = {
+                "id": base_id, "name": dp["name"], "value": dp["value"],
+                "designator": sym.get("designator", "U"), "symbolName": sym.get("name", base_id),
+                "pitch": 100, "halfW": 450, "footprint": dp["footprint"], "units": units,
+            }
+            for meta_k in ("lcsc", "supplier", "mpn", "deviceUuid", "pinoutSource", "liveSplitFromSysLib"):
+                if dp.get(meta_k) is not None:
+                    mu_entry[meta_k] = dp[meta_k]
+            out_parts.append(mu_entry)
             multi_unit_map[base_id] = [f"{base_id}{unit['id']}" for unit in units]
             continue
 
@@ -313,6 +324,9 @@ def auto_split_multi_unit_parts(
             "pinoutSource": dp.get("pinoutSource") or "Verified Multi-Unit Datasheet Symbol",
             "units": units_spec,
         }
+        for meta_k in ("lcsc", "supplier", "mpn", "deviceUuid", "liveSplitFromSysLib"):
+            if dp.get(meta_k) is not None:
+                mu_part[meta_k] = dp[meta_k]
         out_parts.append(mu_part)
         multi_unit_map[base_id] = unit_ids
         # In Carbon A3 mode, give secondary signal units (`.2`, `.3`, ...) of >=3-unit auto-split MCUs

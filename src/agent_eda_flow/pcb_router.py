@@ -3830,16 +3830,34 @@ def run_pcb_route_file(
         # Do not duplicate crystal pre-routes for nets already hand-routed & locked by the user/model
         pre_xtal_tracks = [t for t in pre_xtal_tracks if t.net not in user_locked_nets]
         pre_xtal_nets = {t.net for t in pre_xtal_tracks}
+        # v4.4: 2D BGA Dogbone / 6L+ Free VIPPO fanout synthesized BEFORE Freerouting!
+        from .bga_fanout import synthesize_bga_fanout
+
+        bga_res_fr = synthesize_bga_fanout(
+            pcb,
+            bga_vippo=(board_plan.bga_vippo if board_plan is not None else None),
+            trace_width_mil=max(4.0, board_plan.fabrication.min_track_mil if board_plan else (4.0 if is_6plus_route else 5.0)),
+            clearance_mil=max(3.5, fr_clr - 0.5),
+            routing_layers=(board_plan.routing_layers if board_plan is not None else ()),
+            plane_layers=(board_plan.plane_layers if board_plan is not None else ()),
+        )
+        pre_bga_tracks: list[TrackSpec] = list(bga_res_fr["tracks"])
+        pre_bga_vias: list[ViaSpec] = list(bga_res_fr["vias"])
+        pre_bga_stats: dict[str, Any] = dict(bga_res_fr["stats"])
+        if bga_res_fr["arrays"]:
+            pre_bga_stats["arrays"] = bga_res_fr["arrays"]
+            pre_bga_stats["warnings"] = bga_res_fr["warnings"]
+
         # Pre-place ONLY QFN EP thermal vias (inside exposed center pads, zero outer perimeter congestion!)
-        # BEFORE Freerouting; locked crystal & user hand-routed tracks are exported natively via Specctra `(wiring ... (type protect))`!
+        # BEFORE Freerouting; locked crystal, BGA fanout & user hand-routed tracks are exported natively via Specctra `(wiring ... (type protect))`!
         pre_ep_tracks: list[TrackSpec] = []
         pre_ep_vias: list[ViaSpec] = []
         pre_ep_stats: dict[str, Any] = {}
         if use_4l_plane_fanout:
             pre_ep = synthesize_post_route_fanout_and_pours(
                 pcb,
-                existing_tracks=pre_xtal_tracks + user_locked_tracks,
-                existing_vias=user_locked_vias,
+                existing_tracks=pre_xtal_tracks + pre_bga_tracks + user_locked_tracks,
+                existing_vias=pre_bga_vias + user_locked_vias,
                 include_plane_fanout=False,
                 include_perimeter_stitch=False,
                 include_pours=False,
@@ -3847,6 +3865,8 @@ def run_pcb_route_file(
             pre_ep_tracks = list(pre_ep["fanout_tracks"])
             pre_ep_vias = list(pre_ep["fanout_vias"])
             pre_ep_stats = dict(pre_ep["stats"])
+        pre_ep_tracks = pre_bga_tracks + pre_ep_tracks
+        pre_ep_vias = pre_bga_vias + pre_ep_vias
         sunburst_sig, _sunburst_pwr_stems = _synthesize_ultra_fine_sunburst_escapes(
             pcb,
             pre_tracks=pre_xtal_tracks + pre_ep_tracks + user_locked_tracks,
@@ -5262,6 +5282,7 @@ def run_pcb_route_file(
                 "pre_routed_diff_pairs": pre_diff_report,
                 "pre_routed_clocks": pre_clk_report,
                 "pre_routed_bus_rivers": pre_river_report,
+                "bga_fanout": pre_bga_stats,
                 "covered_inner_pour_nets": sorted(covered_inner_pours_r),
                 "gloss": gloss_stats_fr,
                 "fine_grid_rescued": fr_rescued,
@@ -5285,8 +5306,26 @@ def run_pcb_route_file(
 
     # v1.2.0 Industrial 4-Layer Order: Fan out plane power/GND pads FIRST on empty copper (100% connection,
     # LQFP inward-belly fanout keeps outer perimeter open), then route signals cleanly around those fanouts!
-    pre_fanout_tracks: list[TrackSpec] = []
-    pre_fanout_vias: list[ViaSpec] = []
+    # v4.4: Pre-synthesize 2D BGA Dogbone / 6L+ Free VIPPO fanout before builtin routing too!
+    from .bga_fanout import synthesize_bga_fanout
+
+    bga_res_bi = synthesize_bga_fanout(
+        pcb,
+        bga_vippo=(board_plan.bga_vippo if board_plan is not None else None),
+        trace_width_mil=max(4.0, board_plan.fabrication.min_track_mil if board_plan else (4.0 if is_6plus_route else 5.0)),
+        clearance_mil=max(3.5, (board_plan.fabrication.copper_clearance_mil if board_plan else 4.5) - 0.5),
+        routing_layers=(board_plan.routing_layers if board_plan is not None else ()),
+        plane_layers=(board_plan.plane_layers if board_plan is not None else ()),
+    )
+    pre_bga_tracks_bi: list[TrackSpec] = list(bga_res_bi["tracks"])
+    pre_bga_vias_bi: list[ViaSpec] = list(bga_res_bi["vias"])
+    pre_bga_stats_bi: dict[str, Any] = dict(bga_res_bi["stats"])
+    if bga_res_bi["arrays"]:
+        pre_bga_stats_bi["arrays"] = bga_res_bi["arrays"]
+        pre_bga_stats_bi["warnings"] = bga_res_bi["warnings"]
+
+    pre_fanout_tracks: list[TrackSpec] = list(pre_bga_tracks_bi)
+    pre_fanout_vias: list[ViaSpec] = list(pre_bga_vias_bi)
     pre_fanout_stats: dict[str, Any] = {}
     use_4l_plane_fanout_builtin = is_4layer and with_fanout_and_pour and (board_plan is None or not board_plan.nets)
     plane_fanout_disabled_reason_bi = plane_fanout_disabled_reason
@@ -5299,14 +5338,14 @@ def run_pcb_route_file(
         pre_xtal_obstacles, _ = _valid_pre_xtal(clr_pre)
         pre_fp = synthesize_post_route_fanout_and_pours(
             pcb,
-            existing_tracks=pre_xtal_obstacles,
-            existing_vias=[],
+            existing_tracks=pre_xtal_obstacles + pre_bga_tracks_bi,
+            existing_vias=list(pre_bga_vias_bi),
             include_plane_fanout=True,
             include_perimeter_stitch=False,
             include_pours=False,
         )
-        pre_fanout_tracks = list(pre_fp["fanout_tracks"])
-        pre_fanout_vias = list(pre_fp["fanout_vias"])
+        pre_fanout_tracks.extend(pre_fp["fanout_tracks"])
+        pre_fanout_vias.extend(pre_fp["fanout_vias"])
         pre_fanout_stats = dict(pre_fp["stats"])
 
     r_res = route_pcb_builtin(
@@ -5483,6 +5522,7 @@ def run_pcb_route_file(
         "companion_gnd_vias_added": r_res["companion_gnd_vias_added"],
         "diff_pairs_tuned": r_res["diff_pairs_tuned"],
         "post_route_fanout_and_pours": pour_stats,
+        "bga_fanout": pre_bga_stats_bi,
         "plane_fanout_disabled_reason": plane_fanout_disabled_reason_bi,
     }
     return out_payload

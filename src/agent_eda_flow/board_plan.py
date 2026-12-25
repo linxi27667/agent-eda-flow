@@ -165,6 +165,7 @@ class BoardPlan:
     gloss_tracks: bool = True
     outer_layer_gnd_pour_explicit: bool = False
     allow_custom_crystal_geometry: bool = False
+    bga_vippo: bool | None = None
 
     def validate_board(
         self,
@@ -331,7 +332,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             "routing_layers", "plane_layers", "allow_existing_copper",
             "diff_pairs", "length_groups", "auto_3w_hs_clearance", "companion_return_vias",
             "bus_rivers", "layer_directions", "via_cost_bias", "skip_poured_power_nets", "gloss_tracks",
-            "allow_custom_crystal_geometry",
+            "allow_custom_crystal_geometry", "bga_vippo",
             "notes", "description", "comment", "version", "author",
         },
     )
@@ -658,6 +659,13 @@ def load_board_plan(path: Path) -> BoardPlan:
     include_agnd_island = bool(data.get("include_agnd_island", False))
     allow_existing_copper = bool(data.get("allow_existing_copper", False))
     allow_custom_crystal_geometry = bool(data.get("allow_custom_crystal_geometry", False))
+    raw_bga_vippo = data.get("bga_vippo")
+    if raw_bga_vippo is None:
+        bga_vippo: bool | None = None
+    elif isinstance(raw_bga_vippo, bool):
+        bga_vippo = raw_bga_vippo
+    else:
+        raise ValueError("bga_vippo must be a boolean or null")
     auto_3w_hs_clearance = bool(data.get("auto_3w_hs_clearance", False))
     companion_return_vias = bool(data.get("companion_return_vias", True))
     skip_poured_power_nets = bool(data.get("skip_poured_power_nets", True))
@@ -888,6 +896,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         gloss_tracks=gloss_tracks,
         outer_layer_gnd_pour_explicit=outer_layer_gnd_pour_explicit,
         allow_custom_crystal_geometry=allow_custom_crystal_geometry,
+        bga_vippo=bga_vippo,
     )
 
 
