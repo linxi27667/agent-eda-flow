@@ -1106,8 +1106,11 @@ def inspect_pcb_spatial(
 
     if v == "aesthetics":
         from .hs_router import audit_pcb_routing_aesthetics
+        from .master_rules import score_master_taishan_aesthetics
 
-        return _refine_aesthetics_for_bga_and_meanders(pcb, audit_pcb_routing_aesthetics(pcb))
+        aes = _refine_aesthetics_for_bga_and_meanders(pcb, audit_pcb_routing_aesthetics(pcb))
+        aes["master_taishan_score"] = score_master_taishan_aesthetics(pcb)
+        return aes
 
     if v == "congestion":
         return analyze_pcb_congestion(pcb, svg_out=svg_out)
@@ -1154,9 +1157,12 @@ def inspect_pcb_spatial(
         }
 
     # Default: concise executive X-ray summary
+    from .master_rules import score_master_taishan_aesthetics
+
     trk_by_layer = dict(collections.Counter(t.layer_id for t in pcb.tracks))
     isl = analyze_poured_islands_and_stitching(pcb)
     sp = plan_split_power_planes(pcb)
+    mt_score = score_master_taishan_aesthetics(pcb)
     return {
         "view": "summary",
         "pcb_title": pcb.title,
@@ -1185,6 +1191,19 @@ def inspect_pcb_spatial(
             "primary_net": sp.get("primary_net"),
             "secondary_nets": sp.get("secondary_nets", []),
             "seam_crossing_count": sp.get("seam_crossing_count", 0),
+        },
+        "master_taishan_score": {
+            "tier": mt_score["tier"],
+            "score": mt_score["score"],
+            "grade": mt_score["grade"],
+            "single_inner_layer_pct": mt_score["metrics"]["single_inner_layer_pct"],
+            "avg_vias_per_sig_net": mt_score["metrics"]["avg_vias_per_sig_net"],
+            "octilinear_45deg_pct": mt_score["metrics"]["octilinear_45deg_pct"],
+            "bus_parallelism_pct": mt_score["metrics"]["bus_parallelism_pct"],
+            "reference_plane_purity_pct": mt_score["metrics"]["reference_plane_purity_pct"],
+            "via_standardization_pct": mt_score["metrics"]["via_standardization_pct"],
+            "micro_jitter_pct": mt_score["metrics"]["micro_jitter_pct"],
+            "gaps": mt_score["gaps"],
         },
     }
 

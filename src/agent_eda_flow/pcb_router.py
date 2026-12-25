@@ -1567,7 +1567,9 @@ def _rescue_unrouted_fine_grid_once(
                                             cf_v = _cf_c.get(vnxt)
                                             ok_v = cf_v if cf_v is not None else _cf_fn(olid, cix, ciy)
                                         if ok_v:
-                                            ng_v = gc + via_step_cost
+                                            # Single-inner-layer preference: strongly penalize inner-to-inner mid-run ping-pong
+                                            inner_hop_pen = 8.5 if (15 <= clid <= 46 and 15 <= olid <= 46) else 0.0
+                                            ng_v = gc + via_step_cost + inner_hop_pen
                                             if ng_v < _g_get(vnxt, _inf):
                                                 g_r[vnxt] = ng_v
                                                 prev_r[vnxt] = cur
@@ -2834,7 +2836,8 @@ def route_pcb_builtin(
                     if vnxt not in hard_blocked and not (owners_o and (len(owners_o) > 1 or net not in owners_o)):
                         occ_o = node_usage.get(vnxt)
                         foreign_o = (len(occ_o) - (1 if net in occ_o else 0)) if occ_o else 0
-                        via_cost = via_base_cost + foreign_o * present_penalty * (1.0 + history_cost.get(vnxt, 0.0))
+                        inner_hop_pen = 6.5 if (15 <= idx_to_lid[cl] <= 46 and 15 <= idx_to_lid[ol] <= 46) else 0.0
+                        via_cost = via_base_cost + inner_hop_pen + foreign_o * present_penalty * (1.0 + history_cost.get(vnxt, 0.0))
                         ng_v = gc + via_cost
                         if ng_v < g_score.get(vnxt, float("inf")):
                             g_score[vnxt] = ng_v
@@ -4901,9 +4904,7 @@ def run_pcb_route_file(
     pre_river_report: list[dict[str, Any]] = []
     if board_plan is not None:
         from .hs_router import (
-            BusRiverSpec,
             DiffPairSpec,
-            route_bus_rivers,
             route_coupled_diff_pairs,
             route_priority_short_nets,
         )
@@ -4969,39 +4970,93 @@ def run_pcb_route_file(
             pre_hs_nets.update(clk_res["routed_nets"])
             pre_clk_report = list(clk_res["nets"])
 
-        if board_plan.bus_rivers:
-            br_specs = [
-                BusRiverSpec(
-                    name=br.name,
-                    nets=tuple(
-                        n
-                        for n in br.nets
-                        if n not in user_locked_nets and n not in pre_xtal_nets and n not in pre_hs_nets
-                    ),
-                    layer_id=br.layer_id,
-                    width_mil=br.width_mil,
-                    pitch_mil=br.pitch_mil,
-                    waypoints_mil=br.waypoints_mil,
-                    clearance_mil=br.clearance_mil,
-                    grid_trunk_mode=br.grid_trunk_mode,
-                    lock_tracks=br.lock_tracks,
-                    via_od_mil=br.via_od_mil,
-                    via_drill_mil=br.via_drill_mil,
-                )
-                for br in board_plan.bus_rivers
-            ]
+    # Wave 3.5 (v5.0): Topology-First Parallel Bus River Engine (explicit parallel rivers + auto-discovered buses)
+    from .river_router import MasterBusRiverSpec, route_master_bus_rivers
+
+    explicit_parallel_specs = (
+        [
+            MasterBusRiverSpec(
+                name=br.name,
+                nets=tuple(
+                    n
+                    for n in br.nets
+                    if n not in user_locked_nets and n not in pre_xtal_nets and n not in pre_hs_nets
+                ),
+                layer_id=br.layer_id,
+                width_mil=br.width_mil,
+                pitch_mil=br.pitch_mil,
+                clearance_mil=br.clearance_mil,
+                length_match_tol_mil=getattr(br, "length_match_tol_mil", None),
+                waypoints_mil=br.waypoints_mil,
+                lock_tracks=br.lock_tracks,
+                via_od_mil=br.via_od_mil,
+                via_drill_mil=br.via_drill_mil,
+            )
+            for br in board_plan.bus_rivers
+            if br.grid_trunk_mode == "parallel_river"
+        ]
+        if board_plan is not None
+        else []
+    )
+    mr_res = route_master_bus_rivers(
+        pcb,
+        explicit_parallel_specs,
+        auto_discover=True,
+        existing_tracks=pre_xtal_tracks + pre_bga_tracks + pre_plane_tracks + user_locked_tracks + pre_hs_tracks,
+        existing_vias=pre_bga_vias + pre_plane_vias + user_locked_vias + pre_hs_vias,
+        exclude_nets=user_locked_nets | pre_xtal_nets | pre_hs_nets | poured_plane_nets,
+        net_allowed_layers=plan_layers_lids,
+        net_min_widths=plan_net_widths or None,
+        fab_clearance_mil=fab_clr,
+        min_hole_gap_mil=(fab_r.min_hole_gap_mil if fab_r is not None else (10.0 if is_6plus_route else 12.0)),
+        total_timeout_s=15.0,
+    )
+    pre_hs_tracks.extend(mr_res["tracks"])
+    pre_hs_vias.extend(mr_res["vias"])
+    pre_hs_nets.update(mr_res["routed_nets"])
+    pre_river_report.extend(mr_res["rivers"])
+
+    if board_plan is not None and board_plan.bus_rivers:
+        from .hs_router import BusRiverSpec, route_bus_rivers
+
+        # Fallback for matrix_hv rivers or any explicit parallel river that rolled back
+        rem_hs_rivers = [
+            BusRiverSpec(
+                name=br.name,
+                nets=tuple(
+                    n
+                    for n in br.nets
+                    if n not in user_locked_nets and n not in pre_xtal_nets and n not in pre_hs_nets
+                ),
+                layer_id=br.layer_id,
+                width_mil=br.width_mil,
+                pitch_mil=br.pitch_mil,
+                waypoints_mil=br.waypoints_mil,
+                clearance_mil=br.clearance_mil,
+                grid_trunk_mode=br.grid_trunk_mode,
+                lock_tracks=br.lock_tracks,
+                via_od_mil=br.via_od_mil,
+                via_drill_mil=br.via_drill_mil,
+            )
+            for br in board_plan.bus_rivers
+            if any(
+                n not in user_locked_nets and n not in pre_xtal_nets and n not in pre_hs_nets
+                for n in br.nets
+            )
+        ]
+        if rem_hs_rivers:
             br_res = route_bus_rivers(
                 pcb,
-                br_specs,
+                rem_hs_rivers,
                 existing_tracks=pre_xtal_tracks + pre_bga_tracks + pre_plane_tracks + user_locked_tracks + pre_hs_tracks,
                 existing_vias=pre_bga_vias + pre_plane_vias + user_locked_vias + pre_hs_vias,
                 fab_clearance_mil=fab_clr,
-                total_timeout_s=20.0,
+                total_timeout_s=15.0,
             )
             pre_hs_tracks.extend(br_res["tracks"])
             pre_hs_vias.extend(br_res["vias"])
             pre_hs_nets.update(br_res["routed_nets"])
-            pre_river_report = list(br_res["rivers"])
+            pre_river_report.extend(br_res["rivers"])
 
     # Wave 4: True N-Layer (`2L/4L/6L/8L+`) BGA-Portal + 45-deg Negotiated-Congestion Steiner PathFinder + Fine-Grid Rescue
     pre_all_tracks = pre_xtal_tracks + pre_bga_tracks + pre_plane_tracks + user_locked_tracks + pre_hs_tracks
@@ -5456,6 +5511,7 @@ def run_pcb_route_file(
     gloss_stats: dict[str, Any] = {}
     if want_gloss:
         from .hs_router import gloss_pcb_tracks
+        from .river_router import rubber_band_gloss_tracks
 
         all_tracks, gloss_stats = gloss_pcb_tracks(
             pcb,
@@ -5463,6 +5519,14 @@ def run_pcb_route_file(
             all_vias,
             fab_clearance_mil=fab_clr,
         )
+        all_tracks, rb_stats = rubber_band_gloss_tracks(
+            pcb,
+            all_tracks,
+            all_vias,
+            fab_clearance_mil=fab_clr,
+            preserve_locked=True,
+        )
+        gloss_stats["rubber_band"] = rb_stats
 
     pours: list[PourSpec] = []
     bi_cleanup_regions: list[RegionSpec] = []

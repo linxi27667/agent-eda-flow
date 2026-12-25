@@ -19,7 +19,8 @@ Minimal physical & repository ground rules. Full architecture, historical notes,
 | **Prep & Catalog** | `workflow_compiler.py`, `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` |
 | **Schematic** | `sch_builder.py`, `sch_topology_layout.py`, `carbon_decomposer.py`, `carbon_topologies.py`, `sch_engine.py`, `power_graph.py`, `blocks.py`, `module_contracts.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `spice_verify.py` |
 | **Layout & Pin Swap** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `pcb_macros.py` |
-| **Routing & High-Speed** | `pcb_router.py`, `bga_fanout.py`, `hs_router.py`, `specctra_dsn.py`, `pcb_inspector.py` |
+| **Routing & High-Speed** | `pcb_router.py`, `bga_fanout.py`, `hs_router.py`, `river_router.py`, `master_rules.py`, `specctra_dsn.py`, `pcb_inspector.py` |
+| **Master Rules & Rivers** | `master_rules.py` (`2L–12L` profiles & TaishanPi aesthetics scorer) + `river_router.py` (topology-first parallel bus ribbons & zero-gap rubber-band glosser) |
 | **Audit & Sign-Off** | `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `quality_gate.py`, `provenance.py`, `native_board.py`, `diff_engine.py`, `lens.py`, `ibom.py`, `handoff.py` |
 | **Core I/O & Extension** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py`, `extension/` + `scripts/build_extension.py` |
 

@@ -99,6 +99,7 @@ class BusRiverPlan:
     lock_tracks: bool = True
     via_od_mil: float | None = None
     via_drill_mil: float | None = None
+    length_match_tol_mil: float | None = None
 
 
 @dataclass(frozen=True)
@@ -166,6 +167,7 @@ class BoardPlan:
     outer_layer_gnd_pour_explicit: bool = False
     allow_custom_crystal_geometry: bool = False
     bga_vippo: bool | None = None
+    master_tier: str | None = None
 
     def validate_board(
         self,
@@ -332,7 +334,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             "routing_layers", "plane_layers", "allow_existing_copper",
             "diff_pairs", "length_groups", "auto_3w_hs_clearance", "companion_return_vias",
             "bus_rivers", "layer_directions", "via_cost_bias", "skip_poured_power_nets", "gloss_tracks",
-            "allow_custom_crystal_geometry", "bga_vippo",
+            "allow_custom_crystal_geometry", "bga_vippo", "master_tier",
             "notes", "description", "comment", "version", "author",
         },
     )
@@ -666,6 +668,16 @@ def load_board_plan(path: Path) -> BoardPlan:
         bga_vippo = raw_bga_vippo
     else:
         raise ValueError("bga_vippo must be a boolean or null")
+    raw_master_tier = data.get("master_tier")
+    master_tier: str | None = None
+    if raw_master_tier is not None:
+        mt_s = _text(raw_master_tier, "master_tier").upper()
+        if mt_s == "AUTO":
+            master_tier = f"{stackup_layers}L"
+        elif mt_s in {"2L", "4L", "6L", "8L", "10L", "12L"}:
+            master_tier = mt_s
+        else:
+            raise ValueError("master_tier must be one of '2L', '4L', '6L', '8L', '10L', '12L', or 'auto'")
     auto_3w_hs_clearance = bool(data.get("auto_3w_hs_clearance", False))
     companion_return_vias = bool(data.get("companion_return_vias", True))
     skip_poured_power_nets = bool(data.get("skip_poured_power_nets", True))
@@ -799,14 +811,21 @@ def load_board_plan(path: Path) -> BoardPlan:
             f"bus_rivers[{idx_br}]",
             optional={
                 "layer_id", "width_mil", "pitch_mil", "waypoints_mil", "waypoints_mm",
-                "clearance_mil", "grid_trunk_mode", "lock_tracks", "via_od_mil", "via_drill_mil", "note",
+                "clearance_mil", "grid_trunk_mode", "lock_tracks", "via_od_mil", "via_drill_mil",
+                "length_match_tol_mil", "length_match_tol_mm", "note",
             },
         )
         br_name = _text(br_d["name"], f"bus_rivers[{idx_br}].name")
         br_nets = tuple(_text(n, f"{br_name}.nets") for n in _items(br_d["nets"], f"{br_name}.nets"))
         if not br_nets:
             raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): requires at least 1 net")
-        br_lid = int(br_d.get("layer_id", 16 if 16 in allowed_net_layers else 1))
+        raw_br_lid = br_d.get("layer_id")
+        if raw_br_lid is None or (isinstance(raw_br_lid, str) and raw_br_lid.strip().lower() == "auto"):
+            from .master_rules import recommend_bus_layer
+
+            br_lid = recommend_bus_layer(br_name, stackup_layers, net_names=br_nets, available_layers=all_stackup_cu)
+        else:
+            br_lid = int(raw_br_lid)
         if br_lid not in allowed_net_layers:
             raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): layer_id {br_lid} not in stackup {stackup}")
         br_w = _number(br_d["width_mil"], f"{br_name}.width_mil") if br_d.get("width_mil") is not None else max(fabrication.min_track_mil, 5.0)
@@ -818,6 +837,11 @@ def load_board_plan(path: Path) -> BoardPlan:
         br_lock = bool(br_d.get("lock_tracks", True))
         br_vod = _number(br_d["via_od_mil"], f"{br_name}.via_od_mil") if br_d.get("via_od_mil") is not None else None
         br_vdr = _number(br_d["via_drill_mil"], f"{br_name}.via_drill_mil") if br_d.get("via_drill_mil") is not None else None
+        br_lmt: float | None = None
+        if br_d.get("length_match_tol_mil") is not None:
+            br_lmt = _number(br_d["length_match_tol_mil"], f"{br_name}.length_match_tol_mil")
+        elif br_d.get("length_match_tol_mm") is not None:
+            br_lmt = round(_number(br_d["length_match_tol_mm"], f"{br_name}.length_match_tol_mm") / 0.0254, 2)
         raw_wp = br_d.get("waypoints_mil")
         wp_scale = 1.0
         if raw_wp is None and br_d.get("waypoints_mm") is not None:
@@ -832,7 +856,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         bus_rivers_plan.append(
             BusRiverPlan(
                 br_name, br_nets, br_lid, br_w, br_pitch, tuple(br_wps),
-                br_clr, br_mode, br_lock, br_vod, br_vdr,
+                br_clr, br_mode, br_lock, br_vod, br_vdr, br_lmt,
             )
         )
 
@@ -897,6 +921,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         outer_layer_gnd_pour_explicit=outer_layer_gnd_pour_explicit,
         allow_custom_crystal_geometry=allow_custom_crystal_geometry,
         bga_vippo=bga_vippo,
+        master_tier=master_tier,
     )
 
 
