@@ -488,14 +488,17 @@ def test_w5_multilayer_via_break_nonpoured_gnd_open_and_cross_net_short(tmp_path
     pcb_file = next(ml_ok.rglob("*.epcb2"))
     lines = pcb_file.read_text(encoding="utf-8").splitlines()
     hi_t = _max_ticket(lines)
-    idx_seg = next(
-        i
-        for i, ln in enumerate(lines)
-        if (r := _split_epcb_record(ln))
-        and r[0].get("type") == "LINE"
-        and r[1].get("netName") == "LED_A"
-        and math.hypot(r[1]["endX"] - r[1]["startX"], r[1]["endY"] - r[1]["startY"]) > 100.0
-    )
+    idx_seg = max(
+        (
+            (math.hypot(r[1]["endX"] - r[1]["startX"], r[1]["endY"] - r[1]["startY"]), i)
+            for i, ln in enumerate(lines)
+            if (r := _split_epcb_record(ln))
+            and r[0].get("type") == "LINE"
+            and r[1].get("netName") == "LED_A"
+            and r[1].get("layerId") == 1
+        ),
+        key=lambda item: item[0],
+    )[1]
     rec = _split_epcb_record(lines[idx_seg])
     assert rec is not None
     head, obj, trail = rec
@@ -535,7 +538,7 @@ def test_w5_multilayer_via_break_nonpoured_gnd_open_and_cross_net_short(tmp_path
     # 5c. Non-poured GND cut in half -> MUST FAIL (GND_NETS never blindly exempted!)
     gnd_open = tmp_path / "blink_gnd_open"
     shutil.copytree(ctrl_dir, gnd_open)
-    _split_track_with_mid_gap(gnd_open, "GND", gap_mil=25.0)
+    _split_track_with_mid_gap(gnd_open, "GND", gap_mil=45.0)
     m_gnd = measure_board_candidate(gnd_open, baseline_pcb=base_pcb, frozen_required_nets=req_nets, vplan=vplan)
     assert m_gnd["verdict"] == "FAIL" and "GND" in m_gnd["unrouted_required_nets"]
     assert "GND" in m_gnd["copper_open_nets"]

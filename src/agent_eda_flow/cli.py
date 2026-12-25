@@ -104,11 +104,11 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="agent-eda",
-        description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, 45-deg A* & Specctra/Freerouting routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 10-gate PCB auditor, PR diff & MCU handoff",
+        description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, pure in-house N-layer BGA/HS 45-deg Steiner A* routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 17-gate PCB auditor, PR diff & MCU handoff",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), Freerouting, vendored eprj3 v2.2.11 & work root")
+    p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11 & work root")
     p_det.add_argument("--json", action="store_true")
 
     p_init = sub.add_parser("init", help="Initialize an external schematic workspace + 5-table design-spec.md")
@@ -156,28 +156,27 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--allow-nudge-anchors", action="store_true", help="Allow --decongest to nudge locked anchor parts out of fine-pitch escape moats")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
+    p_rt = sub.add_parser("pcb-route", help="Rule-driven pure in-house multi-layer (2L/4L/6L/8L+) router via BGA/HS + 45-deg Steiner A* + fine-grid rescue (NO EasyEDA native or external autorouter)")
     p_rt.add_argument("--rescue-seconds", type=float, default=None, help="Optional fine-grid rescue budget; preserve and report the partial result on exhaustion")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
-    p_rt.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
+    p_rt.add_argument("--engine", choices=["builtin"], default="builtin")
     p_rt.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), default="JLC04161H-7628", help="JLCPCB stackup impedance preset")
     p_rt.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
     p_rt.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil (default: 15.0)")
     p_rt.add_argument("--no-pour", action="store_true", help="Skip automatic post-route Dog-Bone fanout & POUR zone synthesis")
     p_rt.add_argument("--clean", action="store_true", help="Discard prior locked tracks/vias before routing for a clean idempotent re-run")
-    p_rt.add_argument("--freerouting-jar", default=None, help="Optional explicit path to freerouting.jar")
     p_rt.add_argument("--max-passes", type=int, default=None, help="Optional explicit routing pass budget (honored without artificial caps)")
     p_rt.add_argument("--timeout", type=int, default=None, help="Optional explicit router timeout in seconds")
     p_rt.add_argument("--json", action="store_true")
 
-    p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Rule Route -> Silk -> Final Pour/DRC; NO EasyEDA native auto-place/auto-route)")
+    p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Pure In-House Rule Route -> Silk -> Final Pour/DRC; NO native/external auto-place/auto-route)")
     p_auto.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_auto.add_argument("--out", default=None, help="Optional output path (leave empty to compile .eprj3 in place)")
     p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), help="JLCPCB stackup code (defaults to the board plan or JLC04161H-7628)")
     p_auto.add_argument("--board-plan", type=Path, help="Apply a source-backed board plan to a clean .eprj3 seed in a new --out folder")
     p_auto.add_argument("--native-verify", action="store_true", help="Verify the board-plan output in a headless EasyEDA client and export Gerber")
-    p_auto.add_argument("--engine", choices=["builtin", "freerouting", "hybrid"], default="builtin")
+    p_auto.add_argument("--engine", choices=["builtin"], default="builtin")
     p_auto.add_argument("--grid", type=float, default=15.0, help="Routing grid step in mil")
     p_auto.add_argument("--seed", type=int, default=42)
     p_auto.add_argument("--no-resize-board", action="store_true", help="Preserve existing board outline dimensions")
@@ -192,7 +191,6 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--verification-plan", type=Path, default=None, help="Optional agent-eda-flow/verification-plan/v1 JSON path")
     p_auto.add_argument("--max-rounds", type=int, default=None, help="Max W5 optimization rounds (default from plan or 3)")
     p_auto.add_argument("--max-wall-seconds", type=float, default=None, help="Wall-clock budget in seconds for W5 candidate search")
-    p_auto.add_argument("--freerouting-jar", default=None)
     p_auto.add_argument("--json", action="store_true")
 
     p_pr = sub.add_parser("pcb-pour", help="Synthesize post-route Dog-Bone fanouts, EP thermal vias, stackup-aware full-field GND stitch & multi-layer/multi-rail split POUR zones")
@@ -238,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dsn.add_argument("--out", required=True, help="Output .dsn file path")
     p_dsn.add_argument("--json", action="store_true")
 
-    p_ses = sub.add_parser("ses-import", help="Import routed Specctra .ses session (Freerouting / Fastroute) back into .eprj3 / .epro2")
+    p_ses = sub.add_parser("ses-import", help="Import Specctra .ses interchange file back into .eprj3 / .epro2 (data-exchange utility only)")
     p_ses.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_ses.add_argument("--ses", required=True, help="Input .ses file path")
     p_ses.add_argument("--out", default=None, help="Optional output file path")
@@ -664,7 +662,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pcb-route":
         op = Path(args.out) if args.out else None
-        fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
         bp = load_board_plan(Path(args.board_plan)) if args.board_plan else None
         rt_res = run_pcb_route_file(
             Path(args.path),
@@ -673,7 +670,6 @@ def main(argv: list[str] | None = None) -> int:
             grid_mil=args.grid,
             with_fanout_and_pour=(not args.no_pour),
             rescue_seconds=args.rescue_seconds,
-            freerouting_jar=fjar,
             stackup_code=args.stackup,
             board_plan=bp,
             max_passes=args.max_passes,
@@ -689,7 +685,6 @@ def main(argv: list[str] | None = None) -> int:
         op = Path(args.out) if args.out else None
         svg_p = Path(args.svg) if args.svg else None
         ibom_p = Path(args.ibom) if args.ibom else None
-        fjar = Path(args.freerouting_jar) if args.freerouting_jar else None
         try:
             if args.local_repair_patch is not None:
                 from .local_repair import run_local_repair_from_spec
@@ -731,7 +726,6 @@ def main(argv: list[str] | None = None) -> int:
                     auto_resize_board=(not args.no_resize_board),
                     svg_out=svg_p,
                     ibom_out=ibom_p,
-                    freerouting_jar=fjar,
                     board_plan_path=args.board_plan,
                     native_verify=args.native_verify,
                     with_ground_stitch=args.with_ground_stitch,

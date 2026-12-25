@@ -618,11 +618,9 @@ def test_roadmap_split_power_attribution_and_mcp_tool_count() -> None:
 
 
 def test_router_preflight_blocks_impossible_launch_width_and_reports_plane_fanout_reason(tmp_path: Path) -> None:
-    from unittest.mock import patch
-
     from agent_eda_flow.pcb_router import run_pcb_route_file
 
-    # Copy case2 fixed_board and declare impossible 45-mil width on tight pins + override VDD3V3/GND plane net
+    # Copy case2 fixed_board and declare impossible 95-mil width on tight pins + override GND plane net
     src_case = Path(__file__).resolve().parent.parent / "examples" / "case2-4layer-mcu-emc-audit" / "fixed_board"
     dst = tmp_path / "preflight_case"
     import shutil
@@ -639,9 +637,12 @@ def test_router_preflight_blocks_impossible_launch_width_and_reports_plane_fanou
             NetRule("MCU_HSE_IN", 95.0, True, (1,), src),
         ),
     )
-    # Must fail at 1s pre-flight BEFORE invoking Freerouting (verified via mock assertion)
-    with patch("agent_eda_flow.pcb_router.run_freerouting_headless", side_effect=AssertionError("should not run freerouting")):
-        res = run_pcb_route_file(dst, engine="hybrid", board_plan=bp, with_fanout_and_pour=True)
+    # External autorouters are forbidden; pure builtin fails fast at 1s pre-flight BEFORE routing
+    import pytest
+
+    with pytest.raises(ValueError, match="EXTERNAL_AUTOROUTER_FORBIDDEN"):
+        run_pcb_route_file(dst, engine="hybrid", board_plan=bp, with_fanout_and_pour=True)
+    res = run_pcb_route_file(dst, engine="builtin", board_plan=bp, with_fanout_and_pour=True)
     assert res["ok"] is False
     assert res["stage"] == "pad-escape-feasibility"
     assert res["launch_conflicts"]

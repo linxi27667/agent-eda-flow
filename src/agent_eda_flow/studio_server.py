@@ -1221,43 +1221,34 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 layer_count = int(body.get("layer_count") or 4)
                 stackup = str(body.get("stackup") or "JLC04161H-7628").strip()
                 corner_radius_mil = float(body.get("corner_radius_mil") or 118.0)
-                route_engine_req = str(body.get("route_engine") or "auto").strip().lower()
+                route_engine_req = str(body.get("route_engine") or "builtin").strip().lower()
+                if route_engine_req in {"client", "freerouting", "hybrid"}:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "error": "EXTERNAL_AUTOROUTER_FORBIDDEN",
+                            "message": f"Routing engine {route_engine_req!r} is forbidden; only pure in-house 'builtin' is allowed.",
+                        },
+                        cors_plugin=True,
+                    )
+                    return
                 start_last_id = int(sess.events.replay_since(0, limit=5000)[-1]["id"]) if sess.events.replay_since(0, limit=1) else 0
                 sess.state["active_board_path"] = str(target)
                 sess._save_state()
 
                 def _run_det_pcb() -> None:
-                    from .env_paths import detect_external_autorouters
-                    from .eprj3_parser import load_project_docs, parse_pcb_from_docs
-
                     sess._busy = True
                     sess.state["status"] = "RUNNING"
                     sess._cancel_flag.clear()
                     plan_path = str(target / "board_plan.json")
-                    resolved_engine = route_engine_req
-                    if resolved_engine == "auto":
-                        try:
-                            ext_ar = detect_external_autorouters()
-                            has_fr = bool(ext_ar.java_bin and ext_ar.freerouting_jar)
-                            comp_cnt = 0
-                            try:
-                                _docs_c = load_project_docs(target)
-                                _pcb_c = parse_pcb_from_docs(_docs_c)
-                                comp_cnt = len(_pcb_c.components)
-                            except Exception:
-                                comp_cnt = 0
-                            resolved_engine = "hybrid" if (has_fr and (comp_cnt >= 35 or layer_count >= 4)) else "builtin"
-                        except Exception:
-                            resolved_engine = "builtin"
+                    resolved_engine = "builtin"
                     route_args: dict[str, Any] = {
                         "project_path": str(target),
                         "plan_path": plan_path,
                         "engine": resolved_engine,
                         "with_fanout_and_pour": True,
                     }
-                    if resolved_engine == "hybrid":
-                        route_args["timeout_s"] = 150
-                        route_args["max_passes"] = 14
                     steps: list[tuple[str, str, dict[str, Any]]] = [
                         ("plan", "eda_plan_init", {"project_path": str(target), "out_path": plan_path, "layers": layer_count, "stackup": stackup}),
                         ("pcb_place", "eda_pcb_place", {"project_path": str(target), "plan_path": plan_path, "auto_plan": True, "auto_resize_board": True, "corner_radius_mil": corner_radius_mil}),

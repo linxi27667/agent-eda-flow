@@ -33,11 +33,36 @@ from .pcb_writer import TrackSpec, ViaSpec
 
 MIL_PER_MM = 1.0 / 0.0254
 NC_NET_RE = re.compile(r"^(?:|NC|N/C|DNC\d*|NO_CONNECT)$", re.IGNORECASE)
+XTAL_NET_RE = re.compile(
+    r"(?:^|_)(?:CLK24M|CLK32K|XTAL\d*|OSC|HSE|LSE)(?:_?(?:XIN|XOUT|XI|XO|IN|OUT|P|N|\d*))?$",
+    re.IGNORECASE,
+)
 GND_NET_RE = re.compile(r"^(?:GND|AGND|PGND|DGND|VSS|VSSA|AVSS|DVSS|GND_\w+|VSS_\w+)$", re.IGNORECASE)
 PWR_NET_RE = re.compile(
     r"^(?:VDD|VCC|VPP|VBAT|VBUS|VIN|DVDD|AVDD|VDDIO|VDDC|VREF|VCAP|VSYS|V3V3|V1V8|3V3|1V8|1V2|1V1|0V8|5V|\+?\d+[VP]\d*)",
     re.IGNORECASE,
 )
+
+
+def _collect_crystal_nets(pcb: ParsedPcb) -> set[str]:
+    """Return uppercase net names belonging to passive crystal clusters (never fan out via dogbone/VIPPO!)."""
+    from .pcb_placer import discover_crystal_clusters
+
+    out: set[str] = set()
+    for cl in discover_crystal_clusters(pcb):
+        for key in ("net_a", "net_b", "ic_net_a", "ic_net_b"):
+            val = cl.get(key)
+            if val:
+                out.add(str(val).strip().upper())
+    return out
+
+
+def _is_crystal_net(net: str, crystal_nets_upper: set[str]) -> bool:
+    s = (net or "").strip()
+    if not s:
+        return False
+    u = s.upper()
+    return u in crystal_nets_upper or bool(XTAL_NET_RE.search(s))
 
 
 @dataclass(frozen=True)
@@ -346,6 +371,47 @@ def _seg_pt_dist(x1: float, y1: float, x2: float, y2: float, px: float, py: floa
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
+def _seg_seg_dist(
+    ax1: float, ay1: float, ax2: float, ay2: float, bx1: float, by1: float, bx2: float, by2: float
+) -> float:
+    def _o(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    o1 = _o(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = _o(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = _o(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = _o(bx1, by1, bx2, by2, ax2, ay2)
+    if (o1 * o2 < 0.0) and (o3 * o4 < 0.0):
+        return 0.0
+    return min(
+        _seg_pt_dist(ax1, ay1, ax2, ay2, bx1, by1),
+        _seg_pt_dist(ax1, ay1, ax2, ay2, bx2, by2),
+        _seg_pt_dist(bx1, by1, bx2, by2, ax1, ay1),
+        _seg_pt_dist(bx1, by1, bx2, by2, ax2, ay2),
+    )
+
+
+def _pt_rect_dist(px: float, py: float, rx1: float, ry1: float, rx2: float, ry2: float) -> float:
+    dx = max(0.0, rx1 - px, px - rx2)
+    dy = max(0.0, ry1 - py, py - ry2)
+    return math.hypot(dx, dy)
+
+
+def _seg_rect_dist(
+    x1: float, y1: float, x2: float, y2: float, rx1: float, ry1: float, rx2: float, ry2: float
+) -> float:
+    if (rx1 <= x1 <= rx2 and ry1 <= y1 <= ry2) or (rx1 <= x2 <= rx2 and ry1 <= y2 <= ry2):
+        return 0.0
+    return min(
+        _pt_rect_dist(x1, y1, rx1, ry1, rx2, ry2),
+        _pt_rect_dist(x2, y2, rx1, ry1, rx2, ry2),
+        _seg_seg_dist(x1, y1, x2, y2, rx1, ry1, rx2, ry1),
+        _seg_seg_dist(x1, y1, x2, y2, rx2, ry1, rx2, ry2),
+        _seg_seg_dist(x1, y1, x2, y2, rx2, ry2, rx1, ry2),
+        _seg_seg_dist(x1, y1, x2, y2, rx1, ry2, rx1, ry1),
+    )
+
+
 def _check_fanout_integrity(
     bga: BgaArrayInfo,
     tracks: list[TrackSpec],
@@ -417,6 +483,12 @@ def synthesize_bga_fanout(
     via_drill_mil: float | None = None,
     routing_layers: tuple[int, ...] = (),
     plane_layers: tuple[int, ...] = (),
+    exclude_nets: set[str] | None = None,
+    net_min_widths: dict[str, float] | None = None,
+    poured_plane_nets: set[str] | None = None,
+    obstacle_tracks: list[TrackSpec] | None = None,
+    obstacle_vias: list[ViaSpec] | None = None,
+    min_hole_gap_mil: float | None = None,
 ) -> dict[str, Any]:
     """Synthesize 4-quadrant Dogbone or 6L/8L+ VIPPO fanout for all 2D BGA arrays in `pcb`.
 
@@ -436,8 +508,23 @@ def synthesize_bga_fanout(
             "layer_assignments": {},
             "vippo_pad_keys": set(),
             "warnings": [],
-            "stats": {"bga_count": 0, "tracks_added": 0, "vias_added": 0, "nc_skipped": 0},
+            "stats": {
+                "bga_count": 0,
+                "tracks_added": 0,
+                "vias_added": 0,
+                "nc_skipped": 0,
+                "xtal_skipped": 0,
+                "gnd_shared_via_bridges": 0,
+            },
         }
+
+    crystal_nets_upper = _collect_crystal_nets(pcb)
+    extra_excluded = {n.strip() for n in (exclude_nets or ()) if n}
+    net_widths_map = dict(net_min_widths or {})
+    poured_upper = {n.strip().upper() for n in (poured_plane_nets or ()) if n}
+    obs_tracks_in = list(obstacle_tracks or ())
+    obs_vias_in = list(obstacle_vias or ())
+    eff_hole_gap = float(min_hole_gap_mil) if min_hole_gap_mil is not None else (8.0 if is_6plus else 10.0)
 
     inner_sig_layers, gnd_planes, pwr_planes = _resolve_layer_roles(
         pcb, routing_layers=routing_layers, plane_layers=plane_layers
@@ -449,9 +536,11 @@ def synthesize_bga_fanout(
     warnings: list[str] = []
     array_reports: list[dict[str, Any]] = []
     total_nc = 0
+    total_xtal = 0
     total_gnd_pwr_vias = 0
     total_sig_vias = 0
     total_outer_escapes = 0
+    total_gnd_bridges = 0
     all_ok = True
 
     for bga in bga_arrays:
@@ -471,8 +560,6 @@ def synthesize_bga_fanout(
         requires_hdi_microvia = False
 
         if mode == "vippo" and (bga.pitch_mil - eff_od) < 3.5:
-            # Below ~0.46 mm pitch, 14 mil OD via rings cannot maintain >=3.5 mil ring-to-ring gap.
-            # Clamp cleanly and flag HDI microvia requirement honestly rather than emitting shorted rings.
             eff_od = round(max(10.0, bga.pitch_mil - 4.0), 2)
             eff_dr = round(min(eff_dr, max(4.0, eff_od - 4.0)), 2)
             requires_hdi_microvia = True
@@ -484,21 +571,167 @@ def synthesize_bga_fanout(
         bga_tracks: list[TrackSpec] = []
         bga_vias: list[ViaSpec] = []
         bga_nc = 0
+        bga_xtal = 0
         bga_outer = 0
         bga_gp_vias = 0
         bga_sig_vias = 0
-        used_via_xy: list[tuple[float, float, str]] = []
+        bga_gnd_bridges = 0
+        used_via_xy: list[tuple[float, float, float, float, str]] = []
         outer_stub_len = max(bga.pitch_mil * 0.75, 16.0)
         sig_rr_idx = 0
 
-        # Deterministic sorting: outer rings first, then quadrant, then distance from center
+        # Nearby non-BGA foreign component pads (including opposite-side decoupling caps!)
+        bx0, by0, bx1_b, by1_b = bga.bbox
+        nearby_foreign_pads: list[PcbPad] = [
+            p
+            for des_o, comp_o in pcb.components.items()
+            if des_o != bga.designator
+            for p in comp_o.pads
+            if bx0 - 120.0 <= p.x <= bx1_b + 120.0 and by0 - 120.0 <= p.y <= by1_b + 120.0
+        ]
+        eff_clr = max(3.5, float(clearance_mil))
+
+        def _seg_ok(
+            x1: float,
+            y1: float,
+            x2: float,
+            y2: float,
+            lid_s: int,
+            w_s: float,
+            net_s: str,
+            *,
+            _bga: BgaArrayInfo = bga,
+            _fpads: list[PcbPad] = nearby_foreign_pads,
+            _btrks: list[TrackSpec] = bga_tracks,
+            _bvias: list[ViaSpec] = bga_vias,
+            _clr: float = eff_clr,
+        ) -> bool:
+            hw = w_s * 0.5
+            if lid_s == _bga.layer_id:
+                for ob in _bga.balls:
+                    if ob.pad.net == net_s:
+                        continue
+                    pr = max(ob.pad.width, ob.pad.height) * 0.5
+                    if _seg_pt_dist(x1, y1, x2, y2, ob.pad.x, ob.pad.y) < hw + pr + _clr:
+                        return False
+            for op in _fpads:
+                if op.net == net_s or op.layer_id not in {lid_s, 12}:
+                    continue
+                if _seg_rect_dist(
+                    x1, y1, x2, y2,
+                    op.x - op.width * 0.5, op.y - op.height * 0.5,
+                    op.x + op.width * 0.5, op.y + op.height * 0.5,
+                ) < hw + _clr:
+                    return False
+            for ot in (*obs_tracks_in, *_btrks):
+                if ot.layer_id != lid_s or ot.net == net_s:
+                    continue
+                if _seg_seg_dist(x1, y1, x2, y2, ot.x1, ot.y1, ot.x2, ot.y2) < hw + ot.width * 0.5 + _clr:
+                    return False
+            for ov in (*obs_vias_in, *_bvias):
+                if ov.net == net_s:
+                    continue
+                if _seg_pt_dist(x1, y1, x2, y2, ov.x, ov.y) < hw + ov.via_d * 0.5 + _clr:
+                    return False
+            return True
+
+        def _via_ok(
+            vx: float,
+            vy: float,
+            od_v: float,
+            dr_v: float,
+            net_v: str,
+            *,
+            _bga: BgaArrayInfo = bga,
+            _fpads: list[PcbPad] = nearby_foreign_pads,
+            _btrks: list[TrackSpec] = bga_tracks,
+            _uvias: list[tuple[float, float, float, float, str]] = used_via_xy,
+            _clr: float = eff_clr,
+        ) -> bool:
+            vr = od_v * 0.5
+            hr = dr_v * 0.5
+            for uvx, uvy, uod, udr, _un in _uvias:
+                d = math.hypot(vx - uvx, vy - uvy)
+                if d < vr + uod * 0.5 + max(2.0, _clr - 0.5) or d < hr + udr * 0.5 + eff_hole_gap:
+                    return False
+            for ov in obs_vias_in:
+                d = math.hypot(vx - ov.x, vy - ov.y)
+                if d < vr + ov.via_d * 0.5 + _clr or d < hr + ov.hole_d * 0.5 + eff_hole_gap:
+                    return False
+            for ob in _bga.balls:
+                if ob.pad.net == net_v:
+                    continue
+                pr = max(ob.pad.width, ob.pad.height) * 0.5
+                if math.hypot(vx - ob.pad.x, vy - ob.pad.y) < vr + pr + max(2.0, _clr - 0.5):
+                    return False
+            for op in _fpads:
+                if op.hole_d > 0.1 and math.hypot(vx - op.x, vy - op.y) < hr + op.hole_d * 0.5 + eff_hole_gap:
+                    return False
+                if op.net == net_v:
+                    continue
+                if _pt_rect_dist(
+                    vx, vy,
+                    op.x - op.width * 0.5, op.y - op.height * 0.5,
+                    op.x + op.width * 0.5, op.y + op.height * 0.5,
+                ) < vr + _clr:
+                    return False
+            for ot in (*obs_tracks_in, *_btrks):
+                if ot.net == net_v:
+                    continue
+                if _seg_pt_dist(ot.x1, ot.y1, ot.x2, ot.y2, vx, vy) < vr + ot.width * 0.5 + _clr:
+                    return False
+            return True
+
+        # Identify wide non-poured internal power balls (e.g. VDD_0V8_CORE, VDD_0V8_KPU, VDD_1V1_DDR) so
+        # redundant picket-fence GND vias next to them can share an adjacent GND ball's via on L1,
+        # opening 37+ mil wide inner-layer power corridors!
+        wide_pwr_rc: list[tuple[int, int]] = []
+        if mode == "dogbone" and is_6plus and net_widths_map:
+            for wb in bga.balls:
+                if wb.net_role == "pwr":
+                    w_req = net_widths_map.get(wb.pad.net, 0.0)
+                    if w_req >= 10.0 and wb.pad.net.upper() not in poured_upper:
+                        wide_pwr_rc.append((wb.row_idx, wb.col_idx))
+
+        gnd_by_rc: dict[tuple[int, int], BgaBall] = {
+            (b.row_idx, b.col_idx): b for b in bga.balls if b.net_role == "gnd"
+        }
+        gnd_deferred_bridge: set[tuple[int, int]] = set()
+        if wide_pwr_rc:
+            for (gr, gc), _gb in gnd_by_rc.items():
+                if (gr + gc) % 2 != 1:
+                    continue
+                near_wide_pwr = any(
+                    max(abs(gr - pr), abs(gc - pc)) <= 1
+                    or (gr == pr and abs(gc - pc) <= 2)
+                    or (gc == pc and abs(gr - pr) <= 2)
+                    for pr, pc in wide_pwr_rc
+                )
+                if not near_wide_pwr:
+                    continue
+                has_even_gnd_nbr = any(
+                    (gr + dr_g, gc + dc_g) in gnd_by_rc and ((gr + dr_g) + (gc + dc_g)) % 2 == 0
+                    for dr_g, dc_g in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                )
+                if has_even_gnd_nbr:
+                    gnd_deferred_bridge.add((gr, gc))
+
+        gnd_via_rc: set[tuple[int, int]] = set()
+
+        # Deterministic sorting: primary balls first, deferred shared-via GND bridges last so their anchor via exists
         ordered_balls = sorted(
             bga.balls,
-            key=lambda b: (b.ring_depth, b.quadrant, b.row_idx, b.col_idx),
+            key=lambda b: (
+                1 if (b.row_idx, b.col_idx) in gnd_deferred_bridge else 0,
+                b.ring_depth,
+                b.quadrant,
+                b.row_idx,
+                b.col_idx,
+            ),
         )
         avg_ball_d = sum(max(b.pad.width, b.pad.height) for b in bga.balls) / len(bga.balls)
         channel_gap = bga.pitch_mil - avg_ball_d
-        ring1_outer_ok = (channel_gap >= trace_width_mil + 2.0 * max(3.0, clearance_mil - 0.5))
+        ring1_outer_ok = channel_gap >= trace_width_mil + 2.0 * max(3.0, eff_clr - 0.3)
 
         for ball in ordered_balls:
             if ball.net_role == "nc":
@@ -508,33 +741,85 @@ def synthesize_bga_fanout(
             net = p.net
             lid = bga.layer_id
 
-            # Ring 0 always escapes cleanly outward on mounting layer for signals (zero wasted vias on perimeter!)
-            # Ring 1 also escapes straight outward in dogbone mode when inter-ball channel fits a trace cleanly.
+            # v4.5 Hard Crystal Whitelist: NEVER drop dogbone/VIPPO vias or stubs on crystal oscillation balls!
+            if _is_crystal_net(net, crystal_nets_upper) or net in extra_excluded:
+                bga_xtal += 1
+                continue
+
+            plan_w_ball = net_widths_map.get(net, 0.0)
+            w_ball = max(trace_width_mil, plan_w_ball)
+
+            # GND Picket-Fence Shared-Via Relief: connect redundant odd-parity GND ball straight to adjacent
+            # already-fanned-out GND ball on mounting layer (0 redundant via -> opens 37 mil inner power highway!)
+            if (ball.row_idx, ball.col_idx) in gnd_deferred_bridge:
+                bridged = False
+                g_bridge_w = max(trace_width_mil, min(8.0, plan_w_ball or 6.0))
+                for dr_g, dc_g in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nrc = (ball.row_idx + dr_g, ball.col_idx + dc_g)
+                    if nrc not in gnd_via_rc:
+                        continue
+                    nbr_b = gnd_by_rc[nrc]
+                    if nbr_b.pad.net != net:
+                        continue
+                    if _seg_ok(p.x, p.y, nbr_b.pad.x, nbr_b.pad.y, lid, g_bridge_w, net):
+                        bga_tracks.append(
+                            TrackSpec(
+                                net,
+                                lid,
+                                round(p.x, 3),
+                                round(p.y, 3),
+                                round(nbr_b.pad.x, 3),
+                                round(nbr_b.pad.y, 3),
+                                g_bridge_w,
+                                True,
+                            )
+                        )
+                        layer_assignments.setdefault(net, gnd_planes[0])
+                        bga_gnd_bridges += 1
+                        bridged = True
+                        break
+                if bridged:
+                    continue
+
+            # Ring 0 escapes straight outward on mounting layer at full ball pitch (25.59 mil -> zero pinching!);
+            # On 8L+ stackups (>=3 inner signal layers), send Ring 1+ straight down via dogbones to inner highways
+            # (`L16/L17/L19`) so L1 stays uncongested; on 4L/6L, keep Ring 1 45-deg staggered outer escape.
             do_outer_escape = (
                 ball.net_role == "sig"
                 and (
                     ball.ring_depth == 0
-                    or (mode == "dogbone" and ball.ring_depth == 1 and ring1_outer_ok)
+                    or (mode == "dogbone" and ball.ring_depth == 1 and ring1_outer_ok and len(inner_sig_layers) < 3)
                 )
             )
             if do_outer_escape:
                 ux, uy = _outer_escape_dir(ball, bga)
-                # Escape straight out past the perimeter ball row (+ stagger for ring 1)
-                dist_steps = ball.ring_depth + 1
-                ex = round(p.x + ux * (dist_steps * bga.pitch_mil * 0.5 + outer_stub_len * 0.45), 3)
-                ey = round(p.y + uy * (dist_steps * bga.pitch_mil * 0.5 + outer_stub_len * 0.45), 3)
-                # Confirm outer stub clears neighboring foreign balls cleanly; otherwise drop a via instead.
-                stub_ok = all(
-                    ob.pad.net == net
-                    or _seg_pt_dist(p.x, p.y, ex, ey, ob.pad.x, ob.pad.y)
-                    >= (trace_width_mil * 0.5 + max(ob.pad.width, ob.pad.height) * 0.5 + max(2.5, clearance_mil - 1.0))
-                    for ob in bga.balls
-                )
-                if stub_ok:
-                    bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), ex, ey, trace_width_mil, True))
-                    layer_assignments.setdefault(net, lid)
-                    bga_outer += 1
-                    continue
+                if ball.ring_depth == 0:
+                    ex = round(p.x + ux * (bga.pitch_mil * 0.5 + outer_stub_len * 0.45), 3)
+                    ey = round(p.y + uy * (bga.pitch_mil * 0.5 + outer_stub_len * 0.45), 3)
+                    if _seg_ok(p.x, p.y, ex, ey, lid, w_ball, net):
+                        bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), ex, ey, w_ball, True))
+                        layer_assignments.setdefault(net, lid)
+                        bga_outer += 1
+                        continue
+                else:
+                    # Ring 1: 45-deg step into unique midpoint channel between adjacent Ring 0 balls, then straight out!
+                    sx_q, sy_q = _quadrant_escape_vec(ball, bga)
+                    tx = sx_q if abs(ux) < 0.5 else 0.0
+                    ty = sy_q if abs(uy) < 0.5 else 0.0
+                    for sign_t in (1.0, -1.0):
+                        mx = round(p.x + (ux + sign_t * tx) * 0.5 * bga.pitch_mil, 3)
+                        my = round(p.y + (uy + sign_t * ty) * 0.5 * bga.pitch_mil, 3)
+                        ex = round(mx + ux * (bga.pitch_mil + outer_stub_len * 0.45), 3)
+                        ey = round(my + uy * (bga.pitch_mil + outer_stub_len * 0.45), 3)
+                        if _seg_ok(p.x, p.y, mx, my, lid, w_ball, net) and _seg_ok(mx, my, ex, ey, lid, w_ball, net):
+                            bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), mx, my, w_ball, True))
+                            bga_tracks.append(TrackSpec(net, lid, mx, my, ex, ey, w_ball, True))
+                            layer_assignments.setdefault(net, lid)
+                            bga_outer += 1
+                            do_outer_escape = False
+                            break
+                    if not do_outer_escape:
+                        continue
 
             # Assign destination layer for vertical via drop
             if ball.net_role == "gnd":
@@ -548,10 +833,15 @@ def synthesize_bga_fanout(
 
             if mode == "vippo":
                 vx, vy = round(p.x, 3), round(p.y, 3)
+                if not _via_ok(vx, vy, eff_od, eff_dr, net):
+                    warnings.append(f"{bga.designator}.{p.num} ({net}): VIPPO via blocked by nearby obstacle.")
+                    continue
                 v = ViaSpec(net, vx, vy, eff_od, eff_dr, True)
                 bga_vias.append(v)
-                used_via_xy.append((vx, vy, net))
+                used_via_xy.append((vx, vy, eff_od, eff_dr, net))
                 vippo_pad_keys.add((bga.designator, p.num))
+                if ball.net_role == "gnd":
+                    gnd_via_rc.add((ball.row_idx, ball.col_idx))
                 if ball.net_role in {"gnd", "pwr"}:
                     bga_gp_vias += 1
                 else:
@@ -568,33 +858,29 @@ def synthesize_bga_fanout(
                 (-sx * diag_offset, -sy * diag_offset),
             ]
             placed_db = False
-            for ox, oy in cand_offsets:
-                vx = round(p.x + ox, 3)
-                vy = round(p.y + oy, 3)
-                # Ensure zero via-to-via overlap and zero foreign ball collision
-                v_ok = all(
-                    math.hypot(vx - uvx, vy - uvy) >= eff_od + max(2.0, clearance_mil - 1.5)
-                    for uvx, uvy, _un in used_via_xy
-                )
-                if not v_ok:
-                    continue
-                p_ok = all(
-                    ob.pad.net == net
-                    or math.hypot(vx - ob.pad.x, vy - ob.pad.y)
-                    >= 0.5 * (eff_od + max(ob.pad.width, ob.pad.height)) + max(2.0, clearance_mil - 1.5)
-                    for ob in bga.balls
-                )
-                if not p_ok:
-                    continue
-                bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), vx, vy, trace_width_mil, True))
-                bga_vias.append(ViaSpec(net, vx, vy, eff_od, eff_dr, True))
-                used_via_xy.append((vx, vy, net))
-                if ball.net_role in {"gnd", "pwr"}:
-                    bga_gp_vias += 1
-                else:
-                    bga_sig_vias += 1
-                placed_db = True
-                break
+            # Try exact required net_min_width first (so BoardPlan power rules pass 100%!), then fallback width
+            w_try_seq = (w_ball, trace_width_mil) if w_ball > trace_width_mil + 0.05 else (trace_width_mil,)
+            for w_stub in w_try_seq:
+                for ox, oy in cand_offsets:
+                    vx = round(p.x + ox, 3)
+                    vy = round(p.y + oy, 3)
+                    if not _via_ok(vx, vy, eff_od, eff_dr, net):
+                        continue
+                    if not _seg_ok(p.x, p.y, vx, vy, lid, w_stub, net):
+                        continue
+                    bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), vx, vy, w_stub, True))
+                    bga_vias.append(ViaSpec(net, vx, vy, eff_od, eff_dr, True))
+                    used_via_xy.append((vx, vy, eff_od, eff_dr, net))
+                    if ball.net_role == "gnd":
+                        gnd_via_rc.add((ball.row_idx, ball.col_idx))
+                    if ball.net_role in {"gnd", "pwr"}:
+                        bga_gp_vias += 1
+                    else:
+                        bga_sig_vias += 1
+                    placed_db = True
+                    break
+                if placed_db:
+                    break
 
             if not placed_db:
                 warnings.append(
@@ -617,9 +903,11 @@ def synthesize_bga_fanout(
         all_tracks.extend(bga_tracks)
         all_vias.extend(bga_vias)
         total_nc += bga_nc
+        total_xtal += bga_xtal
         total_outer_escapes += bga_outer
         total_gnd_pwr_vias += bga_gp_vias
         total_sig_vias += bga_sig_vias
+        total_gnd_bridges += bga_gnd_bridges
         array_reports.append(
             {
                 "designator": bga.designator,
@@ -637,6 +925,8 @@ def synthesize_bga_fanout(
                 "plane_vias": bga_gp_vias,
                 "signal_vias": bga_sig_vias,
                 "nc_skipped": bga_nc,
+                "xtal_skipped": bga_xtal,
+                "gnd_shared_via_bridges": bga_gnd_bridges,
                 "inner_signal_layers": inner_sig_layers,
                 "integrity_issues": integrity_issues,
             }
@@ -658,5 +948,7 @@ def synthesize_bga_fanout(
             "plane_vias": total_gnd_pwr_vias,
             "signal_vias": total_sig_vias,
             "nc_skipped": total_nc,
+            "xtal_skipped": total_xtal,
+            "gnd_shared_via_bridges": total_gnd_bridges,
         },
     }
