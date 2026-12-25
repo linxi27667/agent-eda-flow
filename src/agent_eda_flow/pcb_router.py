@@ -1035,7 +1035,7 @@ def _rescue_unrouted_fine_grid_once(
     )
     route_lids_set = set(route_lids_fg)
     dir_map_fg = dict(layer_directions) if layer_directions else _resolve_layer_dir_map(route_lids_fg)
-    via_step_cost = 5.5 if via_cost_bias == "low" else (11.0 if via_cost_bias == "high" else 7.5)
+    via_step_cost = 5.5 if via_cost_bias == "low" else (24.0 if via_cost_bias == "high" else 7.5)
 
     is_ultra_fine_rescue = bool(has_fine_pitch and fabrication is not None and fabrication.min_track_mil <= 5.5)
     fg = 4.0 if is_ultra_fine_rescue else 7.5
@@ -2242,7 +2242,7 @@ def _rescue_unrouted_fine_grid_once(
                                             ok_v = cf_v if cf_v is not None else _cf_fn(olid, cix, ciy)
                                         if ok_v:
                                             # Single-inner-layer preference: strongly penalize inner-to-inner mid-run ping-pong
-                                            inner_hop_pen = 8.5 if (15 <= clid <= 46 and 15 <= olid <= 46) else 0.0
+                                            inner_hop_pen = (65.0 if via_cost_bias == "high" else 8.5) if (15 <= clid <= 46 and 15 <= olid <= 46) else 0.0
                                             ng_v = gc + via_step_cost + inner_hop_pen
                                             if ng_v < _g_get(vnxt, _inf):
                                                 g_r[vnxt] = ng_v
@@ -3335,7 +3335,7 @@ def flatten_multihop_signal_nets(
     locked_nets: set[str] | None = None,
     plan_layers_lids: dict[str, set[int]] | None = None,
     board_plan: BoardPlan | None = None,
-    max_wall_s: float = 4.0,
+    max_wall_s: float = 10.0,
 ) -> tuple[list[TrackSpec], list[ViaSpec], dict[str, int]]:
     """Fast, 100% DRC-safe post-route multi-hop via & multi-inner-layer flattener (`v5.1`).
 
@@ -3637,6 +3637,138 @@ def flatten_multihop_signal_nets(
                 cands.append(_merge_collinear_points(_octilinear_bridge(p1, wp) + _octilinear_bridge(wp, p2)[1:]))
         return cands
 
+    def _astar_2d_single_layer(
+        p1: tuple[float, float],
+        p2: tuple[float, float],
+        lid: int,
+        w: float,
+        net: str,
+        *,
+        max_pops: int = 900,
+    ) -> list[tuple[float, float]] | None:
+        """Fast 2D single-layer octilinear A* fallback around obstacles (~5-15 ms/net)."""
+        dist_p = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if dist_p < 4.0:
+            return [p1, p2] if _seg_clear(p1[0], p1[1], p2[0], p2[1], lid, w, net) else None
+        step = 8.0 if dist_p < 700.0 else 12.0
+        pad_win = 260.0
+        wx0 = max(bx1 + edge_inset + w * 0.5, min(p1[0], p2[0]) - pad_win)
+        wy0 = max(by1 + edge_inset + w * 0.5, min(p1[1], p2[1]) - pad_win)
+        wx1 = min(bx2 - edge_inset - w * 0.5, max(p1[0], p2[0]) + pad_win)
+        wy1 = min(by2 - edge_inset - w * 0.5, max(p1[1], p2[1]) + pad_win)
+        gx0 = int(round(p1[0] / step))
+        gy0 = int(round(p1[1] / step))
+        gx1 = int(round(p2[0] / step))
+        gy1 = int(round(p2[1] / step))
+        sx_pt, sy_pt = gx0 * step, gy0 * step
+        ex_pt, ey_pt = gx1 * step, gy1 * step
+        # Connect exact start/end endpoints to grid via octilinear entry/exit bridges
+        entry_pts = _merge_collinear_points(_octilinear_bridge(p1, (sx_pt, sy_pt)))
+        exit_pts = _merge_collinear_points(_octilinear_bridge((ex_pt, ey_pt), p2))
+        if not all(_seg_clear(a[0], a[1], b[0], b[1], lid, w, net) for a, b in zip(entry_pts, entry_pts[1:], strict=False)):
+            return None
+        if not all(_seg_clear(a[0], a[1], b[0], b[1], lid, w, net) for a, b in zip(exit_pts, exit_pts[1:], strict=False)):
+            return None
+        if (gx0, gy0) == (gx1, gy1):
+            return _merge_collinear_points(entry_pts + exit_pts[1:])
+
+        dirs_2d = (
+            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+            (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142),
+        )
+        start_nd = (gx0, gy0)
+        goal_nd = (gx1, gy1)
+        g_map: dict[tuple[int, int], float] = {start_nd: 0.0}
+        prev_map: dict[tuple[int, int], tuple[int, int]] = {}
+        pq_2d: list[tuple[float, float, tuple[int, int]]] = [
+            (math.hypot(gx1 - gx0, gy1 - gy0), 0.0, start_nd)
+        ]
+        closed_2d: set[tuple[int, int]] = set()
+        pops = 0
+        found_2d = False
+        while pq_2d and pops < max_pops:
+            if monotonic() >= deadline:
+                break
+            _f, gc_2d, cur_2d = heapq.heappop(pq_2d)
+            if cur_2d in closed_2d:
+                continue
+            closed_2d.add(cur_2d)
+            pops += 1
+            if cur_2d == goal_nd:
+                found_2d = True
+                break
+            cx_i, cy_i = cur_2d
+            cx_f, cy_f = cx_i * step, cy_i * step
+            # Direct line-of-sight jump to goal when close
+            if max(abs(gx1 - cx_i), abs(gy1 - cy_i)) <= 8:
+                los = _merge_collinear_points(_octilinear_bridge((cx_f, cy_f), (ex_pt, ey_pt)))
+                if all(_seg_clear(a[0], a[1], b[0], b[1], lid, w, net) for a, b in zip(los, los[1:], strict=False)):
+                    prev_map[goal_nd] = cur_2d
+                    found_2d = True
+                    break
+            for dxi, dyi, scost in dirs_2d:
+                nxi, nyi = cx_i + dxi, cy_i + dyi
+                nxt_2d = (nxi, nyi)
+                if nxt_2d in closed_2d:
+                    continue
+                nxf, nyf = nxi * step, nyi * step
+                if nxf < wx0 or nxf > wx1 or nyf < wy0 or nyf > wy1:
+                    continue
+                ng_2d = gc_2d + scost
+                if ng_2d >= g_map.get(nxt_2d, 1e18):
+                    continue
+                if not _seg_clear(cx_f, cy_f, nxf, nyf, lid, w, net):
+                    continue
+                g_map[nxt_2d] = ng_2d
+                prev_map[nxt_2d] = cur_2d
+                adx_h, ady_h = abs(gx1 - nxi), abs(gy1 - nyi)
+                h_2d = (max(adx_h, ady_h) - min(adx_h, ady_h)) + min(adx_h, ady_h) * 1.4142
+                heapq.heappush(pq_2d, (ng_2d + h_2d * 1.35, ng_2d, nxt_2d))
+
+        if not found_2d:
+            return None
+        chain_2d: list[tuple[float, float]] = []
+        walk_2d = goal_nd
+        while True:
+            chain_2d.append((walk_2d[0] * step, walk_2d[1] * step))
+            if walk_2d == start_nd or walk_2d not in prev_map:
+                break
+            walk_2d = prev_map[walk_2d]
+        chain_2d.reverse()
+        # Re-bridge final hop if direct LOS shortcut was used
+        raw_pts: list[tuple[float, float]] = list(entry_pts[:-1])
+        for a, b in zip(chain_2d, chain_2d[1:], strict=False):
+            adx_s, ady_s = abs(b[0] - a[0]), abs(b[1] - a[1])
+            if adx_s > 0.1 and ady_s > 0.1 and abs(adx_s - ady_s) > 0.2:
+                br_s = _octilinear_bridge(a, b)
+                raw_pts.extend(br_s[:-1])
+            else:
+                raw_pts.append(a)
+        raw_pts.append(chain_2d[-1])
+        raw_pts.extend(exit_pts[1:])
+        pts_m = _merge_collinear_points(raw_pts)
+        # Greedy octilinear pull-tight shortcutting over merged vertices
+        if len(pts_m) >= 4:
+            tight: list[tuple[float, float]] = [pts_m[0]]
+            idx_t = 0
+            while idx_t < len(pts_m) - 1:
+                jumped = False
+                for j_t in range(len(pts_m) - 1, idx_t + 1, -1):
+                    for br_t in _octilinear_bridge_variants(pts_m[idx_t], pts_m[j_t]):
+                        br_m = _merge_collinear_points(br_t)
+                        if all(_seg_clear(a[0], a[1], b[0], b[1], lid, w, net) for a, b in zip(br_m, br_m[1:], strict=False)):
+                            tight.extend(br_m[1:])
+                            idx_t = j_t
+                            jumped = True
+                            break
+                    if jumped:
+                        break
+                if not jumped:
+                    idx_t += 1
+                    tight.append(pts_m[idx_t])
+            pts_m = _merge_collinear_points(tight)
+        return pts_m
+
     def _poly_to_tracks(net: str, lid: int, pts: list[tuple[float, float]], w: float) -> list[TrackSpec]:
         out_t: list[TrackSpec] = []
         for a, b in zip(pts, pts[1:], strict=False):
@@ -3701,7 +3833,7 @@ def flatten_multihop_signal_nets(
         if v.net:
             vids_by_net.setdefault(v.net, []).append(vid)
 
-    cand_nets: list[tuple[int, int, float, str, PcbPad, PcbPad]] = []
+    cand_nets: list[tuple[int, int, float, str, PcbPad, PcbPad, list[int]]] = []
     for net, net_tids in tids_by_net.items():
         if net in skip or net in fp_via_nets or _is_power_or_gnd_net(net, poured_nets_u):
             continue
@@ -3709,14 +3841,19 @@ def flatten_multihop_signal_nets(
         if len(npads) != 2:
             continue
         net_vids = vids_by_net.get(net, [])
-        if any(active_trk[tid].locked for tid in net_tids) or any(active_via[vid].locked for vid in net_vids):
+        if any(active_trk[tid].locked for tid in net_tids):
+            continue
+        locked_vids = [vid for vid in net_vids if active_via[vid].locked]
+        # Allow up to 2 locked BGA VIPPO portal vias (kept intact during single-inner flattening!)
+        if len(locked_vids) > 2:
             continue
         cur_inner = {active_trk[tid].layer_id for tid in net_tids if 15 <= active_trk[tid].layer_id <= 46}
         cur_v_cnt = len(net_vids)
-        if cur_v_cnt < 3 and len(cur_inner) < 2:
-            continue
         pa, pb = npads[0], npads[1]
-        cand_nets.append((-len(cur_inner), -cur_v_cnt, math.hypot(pa.x - pb.x, pa.y - pb.y), net, pa, pb))
+        same_outer_2via = (cur_v_cnt >= 2 and not locked_vids and pa.layer_id == pb.layer_id and pa.layer_id in {1, 2})
+        if cur_v_cnt < 3 and len(cur_inner) < 2 and not same_outer_2via:
+            continue
+        cand_nets.append((-len(cur_inner), -cur_v_cnt, math.hypot(pa.x - pb.x, pa.y - pb.y), net, pa, pb, locked_vids))
 
     cand_nets.sort()
 
@@ -3768,17 +3905,20 @@ def flatten_multihop_signal_nets(
     vias_removed = 0
     inner_layers_reduced = 0
 
-    for _neg_in, _neg_v, _dist, net, pa, pb in cand_nets:
+    for _neg_in, _neg_v, _dist, net, pa, pb, locked_vids in cand_nets:
         if monotonic() >= deadline:
             break
         nets_inspected += 1
         old_tids = tids_by_net.get(net, [])
         old_vids = vids_by_net.get(net, [])
+        locked_vid_set = set(locked_vids)
+        unlocked_vids = [vid for vid in old_vids if vid not in locked_vid_set]
         old_trks = [active_trk[tid] for tid in old_tids]
         old_vs = [active_via[vid] for vid in old_vids]
+        locked_vs = [active_via[vid] for vid in locked_vids]
         cur_v_cnt = len(old_vs)
         cur_inner_cnt = len({t.layer_id for t in old_trks if 15 <= t.layer_id <= 46})
-        w_net = max(t.width for t in old_trks)
+        w_net = min(t.width for t in old_trks)
         if board_plan is not None:
             for nr in board_plan.nets:
                 if nr.name == net:
@@ -3789,31 +3929,57 @@ def flatten_multihop_signal_nets(
         best_key: tuple[int, int, float] | None = None
         best_result: tuple[list[TrackSpec], list[ViaSpec]] | None = None
 
-        # (i) 0-via direct octilinear route when both pads share an outer (or THT-compatible) layer
+        # Match any locked BGA VIPPO portal vias directly to pa / pb
+        locked_va: ViaSpec | None = None
+        locked_vb: ViaSpec | None = None
+        for lv in locked_vs:
+            da_lv = math.hypot(lv.x - pa.x, lv.y - pa.y)
+            db_lv = math.hypot(lv.x - pb.x, lv.y - pb.y)
+            if da_lv <= max(pa.width, pa.height) * 0.6 + 22.0 and da_lv <= db_lv and locked_va is None:
+                locked_va = lv
+            elif db_lv <= max(pb.width, pb.height) * 0.6 + 22.0 and locked_vb is None:
+                locked_vb = lv
+
+        # (i) 0-via direct octilinear / 2D-A* route when both pads share an outer (or THT-compatible) layer and no locked vias
         pa_lids = sig_set if pa.layer_id == 12 else {pa.layer_id}
         pb_lids = sig_set if pb.layer_id == 12 else {pb.layer_id}
         shared_lids = sorted(pa_lids & pb_lids & allowed_l, key=lambda lid_s: (0 if lid_s in {1, 2} else 1, lid_s))
-        for lid_0 in shared_lids:
-            for pts in _octilinear_candidates((pa.x, pa.y), (pb.x, pb.y)):
-                segs = _poly_to_tracks(net, lid_0, pts, w_net)
-                if not segs:
-                    continue
-                if all(_seg_clear(s.x1, s.y1, s.x2, s.y2, lid_0, w_net, net) for s in segs):
-                    if _route_connected_and_clean(pa, pb, segs, []):
-                        tot_len = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in segs)
-                        cand_in = 1 if 15 <= lid_0 <= 46 else 0
-                        ckey = (0, cand_in, tot_len)
-                        if best_key is None or ckey < best_key:
-                            best_key = ckey
-                            best_result = (segs, [])
-                        break
-            if best_result is not None and best_key is not None and best_key[0] == 0:
-                break
+        if not locked_vs:
+            for lid_0 in shared_lids:
+                found_0 = False
+                for pts in _octilinear_candidates((pa.x, pa.y), (pb.x, pb.y)):
+                    segs = _poly_to_tracks(net, lid_0, pts, w_net)
+                    if not segs:
+                        continue
+                    if all(_seg_clear(s.x1, s.y1, s.x2, s.y2, lid_0, w_net, net) for s in segs):
+                        if _route_connected_and_clean(pa, pb, segs, []):
+                            tot_len = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in segs)
+                            cand_in = 1 if 15 <= lid_0 <= 46 else 0
+                            ckey = (0, cand_in, tot_len)
+                            if best_key is None or ckey < best_key:
+                                best_key = ckey
+                                best_result = (segs, [])
+                            found_0 = True
+                            break
+                if not found_0 and monotonic() < deadline:
+                    pts_a0 = _astar_2d_single_layer((pa.x, pa.y), (pb.x, pb.y), lid_0, w_net, net)
+                    if pts_a0:
+                        segs = _poly_to_tracks(net, lid_0, pts_a0, w_net)
+                        if segs and all(_seg_clear(s.x1, s.y1, s.x2, s.y2, lid_0, w_net, net) for s in segs):
+                            if _route_connected_and_clean(pa, pb, segs, []):
+                                tot_len = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in segs)
+                                cand_in = 1 if 15 <= lid_0 <= 46 else 0
+                                ckey = (0, cand_in, tot_len)
+                                if best_key is None or ckey < best_key:
+                                    best_key = ckey
+                                    best_result = (segs, [])
+                if best_result is not None and best_key is not None and best_key[0] == 0:
+                    break
 
-        # (ii) <= 2-via single-inner-layer (or 1-via opposite-outer) clean routes
+        # (ii) <= 2-via single-inner-layer (or 1-via opposite-outer) clean routes (preserving locked VIPPO portals!)
         if best_result is None or (best_key is not None and best_key[0] > 0):
             target_lids: list[int] = [lid for lid in inner_sig_lids if lid in allowed_l]
-            if pa.layer_id in {1, 2} and pb.layer_id in {1, 2} and pa.layer_id != pb.layer_id:
+            if not locked_vs and pa.layer_id in {1, 2} and pb.layer_id in {1, 2} and pa.layer_id != pb.layer_id:
                 for ol in (pa.layer_id, pb.layer_id):
                     if ol in allowed_l and ol not in target_lids:
                         target_lids.insert(0, ol)
@@ -3824,9 +3990,33 @@ def flatten_multihop_signal_nets(
             for lid_t in target_lids:
                 if monotonic() >= deadline:
                     break
-                need_va = pa.layer_id not in {lid_t, 12}
-                need_vb = pb.layer_id not in {lid_t, 12}
-                n_vias_req = (1 if need_va else 0) + (1 if need_vb else 0)
+                if locked_va is not None:
+                    stub_la = _poly_to_tracks(net, pa.layer_id, _merge_collinear_points(_octilinear_bridge((pa.x, pa.y), (locked_va.x, locked_va.y))), w_net) if math.hypot(locked_va.x - pa.x, locked_va.y - pa.y) > 1.0 else []
+                    list_a: list[tuple[tuple[float, float], list[TrackSpec], ViaSpec | None]] = [((locked_va.x, locked_va.y), stub_la, None)]
+                    va_cnt = 1
+                elif pa.layer_id not in {lid_t, 12}:
+                    if opts_a_cache is None:
+                        opts_a_cache = _pad_via_options(pa, pb, net, w_net, old_vs)
+                    list_a = [(xy, st, vv) for xy, st, vv in opts_a_cache]
+                    va_cnt = 1
+                else:
+                    list_a = [((pa.x, pa.y), [], None)]
+                    va_cnt = 0
+
+                if locked_vb is not None:
+                    stub_lb = _poly_to_tracks(net, pb.layer_id, _merge_collinear_points(_octilinear_bridge((pb.x, pb.y), (locked_vb.x, locked_vb.y))), w_net) if math.hypot(locked_vb.x - pb.x, locked_vb.y - pb.y) > 1.0 else []
+                    list_b: list[tuple[tuple[float, float], list[TrackSpec], ViaSpec | None]] = [((locked_vb.x, locked_vb.y), stub_lb, None)]
+                    vb_cnt = 1
+                elif pb.layer_id not in {lid_t, 12}:
+                    if opts_b_cache is None:
+                        opts_b_cache = _pad_via_options(pb, pa, net, w_net, old_vs)
+                    list_b = [(xy, st, vv) for xy, st, vv in opts_b_cache]
+                    vb_cnt = 1
+                else:
+                    list_b = [((pb.x, pb.y), [], None)]
+                    vb_cnt = 0
+
+                n_vias_req = va_cnt + vb_cnt
                 cand_in = 1 if 15 <= lid_t <= 46 else 0
                 if n_vias_req > cur_v_cnt:
                     continue
@@ -3834,24 +4024,10 @@ def flatten_multihop_signal_nets(
                     continue
                 if best_key is not None and (n_vias_req, cand_in) > (best_key[0], best_key[1]):
                     continue
-
-                if need_va:
-                    if opts_a_cache is None:
-                        opts_a_cache = _pad_via_options(pa, pb, net, w_net, old_vs)
-                    list_a: list[tuple[tuple[float, float], list[TrackSpec], ViaSpec | None]] = [(xy, st, vv) for xy, st, vv in opts_a_cache]
-                else:
-                    list_a = [((pa.x, pa.y), [], None)]
-
-                if need_vb:
-                    if opts_b_cache is None:
-                        opts_b_cache = _pad_via_options(pb, pa, net, w_net, old_vs)
-                    list_b: list[tuple[tuple[float, float], list[TrackSpec], ViaSpec | None]] = [(xy, st, vv) for xy, st, vv in opts_b_cache]
-                else:
-                    list_b = [((pb.x, pb.y), [], None)]
-
                 if not list_a or not list_b:
                     continue
 
+                found_on_layer = False
                 for anc_a, stub_a, via_a in list_a:
                     for anc_b, stub_b, via_b in list_b:
                         if via_a is not None and via_b is not None:
@@ -3863,23 +4039,47 @@ def flatten_multihop_signal_nets(
                                 continue
                             if all(_seg_clear(s.x1, s.y1, s.x2, s.y2, lid_t, w_net, net) for s in in_segs):
                                 cand_t = stub_a + in_segs + stub_b
-                                cand_v = [vv for vv in (via_a, via_b) if vv is not None]
-                                if _route_connected_and_clean(pa, pb, cand_t, cand_v):
+                                new_unlocked_v = [vv for vv in (via_a, via_b) if vv is not None]
+                                all_check_v = locked_vs + new_unlocked_v
+                                if _route_connected_and_clean(pa, pb, cand_t, all_check_v):
                                     tot_len = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in cand_t)
-                                    ckey = (len(cand_v), cand_in, tot_len)
+                                    ckey = (len(all_check_v), cand_in, tot_len)
                                     if best_key is None or ckey < best_key:
                                         best_key = ckey
-                                        best_result = (cand_t, cand_v)
+                                        best_result = (cand_t, new_unlocked_v)
+                                    found_on_layer = True
                                     break
+                        if found_on_layer:
+                            break
+                    if found_on_layer:
+                        break
+                # 2D single-layer A* fallback on first clean portal pair if straight L/Z was blocked
+                if not found_on_layer and monotonic() < deadline:
+                    anc_a, stub_a, via_a = list_a[0]
+                    anc_b, stub_b, via_b = list_b[0]
+                    if via_a is None or via_b is None or math.hypot(via_a.x - via_b.x, via_a.y - via_b.y) >= max(vd + clr_req, hd + hole_gap):
+                        pts_2d = _astar_2d_single_layer(anc_a, anc_b, lid_t, w_net, net)
+                        if pts_2d:
+                            in_segs = _poly_to_tracks(net, lid_t, pts_2d, w_net)
+                            if in_segs and all(_seg_clear(s.x1, s.y1, s.x2, s.y2, lid_t, w_net, net) for s in in_segs):
+                                cand_t = stub_a + in_segs + stub_b
+                                new_unlocked_v = [vv for vv in (via_a, via_b) if vv is not None]
+                                all_check_v = locked_vs + new_unlocked_v
+                                if _route_connected_and_clean(pa, pb, cand_t, all_check_v):
+                                    tot_len = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in cand_t)
+                                    ckey = (len(all_check_v), cand_in, tot_len)
+                                    if best_key is None or ckey < best_key:
+                                        best_key = ckey
+                                        best_result = (cand_t, new_unlocked_v)
 
         if best_result is not None and best_key is not None:
             new_t, new_v = best_result
             new_v_cnt, new_in_cnt, _ = best_key
             if new_in_cnt <= 1 and new_v_cnt <= cur_v_cnt and (new_v_cnt < cur_v_cnt or new_in_cnt < cur_inner_cnt):
-                # Atomic swap in live obstacle index
+                # Atomic swap in live obstacle index (strictly preserving locked BGA portal vias!)
                 for tid in old_tids:
                     active_trk.pop(tid, None)
-                for vid in old_vids:
+                for vid in unlocked_vids:
                     active_via.pop(vid, None)
                 new_tids: list[int] = []
                 for t_add in new_t:
@@ -3888,7 +4088,7 @@ def flatten_multihop_signal_nets(
                     active_trk[tid] = t_add
                     _idx_trk(tid, t_add)
                     new_tids.append(tid)
-                new_vids: list[int] = []
+                new_vids: list[int] = list(locked_vids)
                 for v_add in new_v:
                     vid = next_vid
                     next_vid += 1
@@ -4975,7 +5175,7 @@ def route_pcb_builtin(
                     if vnxt not in hard_blocked and not (owners_o and (len(owners_o) > 1 or net not in owners_o)):
                         occ_o = node_usage.get(vnxt)
                         foreign_o = (len(occ_o) - (1 if net in occ_o else 0)) if occ_o else 0
-                        inner_hop_pen = (12.0 if via_bias == "high" else 6.5) if (15 <= idx_to_lid[cl] <= 46 and 15 <= idx_to_lid[ol] <= 46) else 0.0
+                        inner_hop_pen = (45.0 if via_bias == "high" else 6.5) if (15 <= idx_to_lid[cl] <= 46 and 15 <= idx_to_lid[ol] <= 46) else 0.0
                         via_cost = via_base_cost + inner_hop_pen + foreign_o * present_penalty * (1.0 + history_cost.get(vnxt, 0.0))
                         ng_v = gc + via_cost
                         if ng_v < g_score.get(vnxt, float("inf")):
@@ -6091,6 +6291,30 @@ def synthesize_post_route_fanout_and_pours(
                         connected = True
                         break
                     if connected:
+                        break
+                if not connected and p.hole_d == 0.0 and p.width >= 35.0 and p.height >= 35.0 and p.net.upper() in gnd_plane_set:
+                    # Large SMD GND pads (e.g. M3 mounting-hole quarter-ring POLY pads when outer pour is disabled):
+                    # place a clean chassis-ground via inside the pad copper with a short origin bridge stub.
+                    dx_in = min(18.0, p.width * 0.24)
+                    dy_in = min(18.0, p.height * 0.24)
+                    in_cands = [
+                        (p.x, p.y),
+                        (p.x + dx_in, p.y + dy_in),
+                        (p.x - dx_in, p.y + dy_in),
+                        (p.x + dx_in, p.y - dy_in),
+                        (p.x - dx_in, p.y - dy_in),
+                    ]
+                    for vx_raw, vy_raw in in_cands:
+                        vx, vy = round(vx_raw, 2), round(vy_raw, 2)
+                        if has_inner_pours_net and not _pt_in_inner_pour_effective(vx, vy, p.net, eps_m=-2.0):
+                            continue
+                        if not _via_legal(vx, vy, fan_vr, p.net, min_smd_dam=0.0, allow_pad_id=id(p)):
+                            continue
+                        if math.hypot(vx - p.x, vy - p.y) >= 0.5:
+                            _record_fanout_track(TrackSpec(net=p.net, layer_id=p.layer_id, x1=p.x, y1=p.y, x2=vx, y2=vy, width=max(min_track_floor, 8.0)))
+                        _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=fan_vd, hole_d=fan_hd), fan_vr)
+                        dogbones_added += 1
+                        connected = True
                         break
 
                 if not connected:
