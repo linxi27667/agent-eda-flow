@@ -3487,9 +3487,12 @@ def score_pcb_layout(
                 "required_regions": len(expected_regs),
             }
         )
-    if len(pcb.regions) > max(60, len(comps) // 3):
+    non_pruned_regions = [
+        r for r in pcb.regions if not str(getattr(r, "name", "") or "").upper().startswith("PRUNED_NO_POUR")
+    ]
+    if len(non_pruned_regions) > max(60, len(comps) // 3):
         penalties += 5
-        findings.append({"code": "L_EXCESS_KEEPOUTS", "severity": "warning", "regions": len(pcb.regions)})
+        findings.append({"code": "L_EXCESS_KEEPOUTS", "severity": "warning", "regions": len(non_pruned_regions)})
 
     # 7. A8 Pad-to-Pad Physical Hard Checks (Crystal loop, Buck CIN, REXT — zero gaming!)
     def _min_pad_dist_mil(ref_a: str, ref_b: str, shared_nets: set[str] | None = None) -> float:

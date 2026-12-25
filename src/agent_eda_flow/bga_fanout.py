@@ -1138,6 +1138,8 @@ def plan_bga_bus_escape_portals(
     *,
     fanout_tracks: Sequence[TrackSpec] = (),
     fanout_vias: Sequence[ViaSpec] = (),
+    obstacle_tracks: Sequence[TrackSpec] = (),
+    obstacle_vias: Sequence[ViaSpec] = (),
     layer_assignments: dict[str, int] | None = None,
     bga_vippo: bool | None = None,
     trace_width_mil: float = 3.5,
@@ -1188,7 +1190,7 @@ def plan_bga_bus_escape_portals(
             if p_c.net:
                 ext_pads_by_net[p_c.net].append((des_c, p_c))
 
-    all_existing_vias: list[ViaSpec] = list(fanout_vias) + [
+    all_existing_vias: list[ViaSpec] = list(fanout_vias) + list(obstacle_vias) + [
         ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d)
         for v in (*pcb.vias, *pcb.footprint_vias)
     ]
@@ -1198,7 +1200,7 @@ def plan_bga_bus_escape_portals(
             vias_by_net[vv.net].append(vv)
 
     existing_tracks_by_layer: dict[int, list[TrackSpec]] = collections.defaultdict(list)
-    for tr_ex in fanout_tracks:
+    for tr_ex in (*fanout_tracks, *obstacle_tracks):
         existing_tracks_by_layer[tr_ex.layer_id].append(tr_ex)
 
     emitted_tracks: list[TrackSpec] = []

@@ -925,7 +925,14 @@ def select_bga_aligned_fine_grid(
     bga_arrays = detect_bga_arrays(pcb)
     if not bga_arrays:
         return 4.0, None
-    bga0 = min(bga_arrays, key=lambda b: (b.pitch_mil, -b.ball_count))
+    bga0 = max(
+        bga_arrays,
+        key=lambda b: (
+            sum(1 for bl in b.balls if bl.net_role == "sig"),
+            b.ball_count,
+            -b.pitch_mil,
+        ),
+    )
     p_mil = float(bga0.pitch_mil)
     if not (14.5 <= p_mil <= 41.0):
         return 4.0, None
@@ -1011,8 +1018,8 @@ def _rescue_unrouted_fine_grid(
     assert best is not None
     best_nt, best_nv, best_su = list(best[1]), list(best[2]), list(best[3])
 
-    # Adaptive Final-Pass Via-Penalty Relaxation for the last 1..8 stuck nets under `via_cost_bias == 'high'`
-    if via_cost_bias == "high" and 1 <= len(best_su) <= 8 and monotonic() < deadline:
+    # Adaptive Final-Pass Via-Penalty Relaxation for the last 1..32 stuck nets under `via_cost_bias == 'high'`
+    if via_cost_bias == "high" and 1 <= len(best_su) <= 32 and monotonic() < deadline:
         stuck_sigs = {(item["net"], tuple(item["from"]), tuple(item["to"])) for item in best_su}
         stuck_edges = [e for e in unrouted_edges if _edge_sig(e) in stuck_sigs]
         if stuck_edges:
@@ -3676,9 +3683,9 @@ def pathfinder_negotiated_fine_grid_rescue(
 
     _run_pf_rounds(via_cost_bias, max_rounds, is_relax_phase=False)
 
-    # Adaptive Final-Pass Via-Penalty Relaxation: when `via_cost_bias == 'high'` leaves `1..8` stuck connections,
+    # Adaptive Final-Pass Via-Penalty Relaxation: when `via_cost_bias == 'high'` leaves `1..32` stuck connections,
     # run a targeted relaxation sub-pass ONLY for those stuck nets with `via_step_cost=7.5, inner_hop_pen=8.5`!
-    if via_cost_bias == "high" and 1 <= len(pending) <= 8 and monotonic() < end_dl:
+    if via_cost_bias == "high" and 1 <= len(pending) <= 32 and monotonic() < end_dl:
         _run_pf_rounds("balanced", 2, is_relax_phase=True)
 
     return tracks_cur, vias_cur, {
@@ -8618,7 +8625,7 @@ def run_pcb_route_file(
                 via_od_mil=vd_r,
                 via_drill_mil=vh_r,
                 pair_timeout_s=5.0,
-                total_timeout_s=35.0,
+                total_timeout_s=max(35.0, min(120.0, 4.5 * len(dp_specs))),
             )
             pre_hs_tracks.extend(dp_res["tracks"])
             pre_hs_vias.extend(dp_res["vias"])

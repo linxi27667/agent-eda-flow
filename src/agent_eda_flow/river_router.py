@@ -1848,8 +1848,9 @@ def route_master_bus_rivers(
                 cur_r = []
         return best_r
 
-    for spec in rivers_queue:
-        if monotonic() >= total_deadline:
+    for r_idx, spec in enumerate(rivers_queue):
+        now_r = monotonic()
+        if now_r >= total_deadline:
             river_reports.append(
                 {
                     "river": spec.name,
@@ -1860,6 +1861,10 @@ def route_master_bus_rivers(
                 }
             )
             continue
+        rem_rivers = max(1, len(rivers_queue) - r_idx)
+        rem_budget = max(0.5, total_deadline - now_r)
+        per_river_cap = max(6.0, min(15.0, rem_budget / rem_rivers * 1.35))
+        river_deadline = min(total_deadline, now_r + per_river_cap)
 
         valid_nets = [
             n
@@ -1951,7 +1956,7 @@ def route_master_bus_rivers(
         best_layer_choice: tuple[int, dict[str, Any], list[tuple[str, PcbPad, PcbPad, list[PcbPad]]], int] | None = None
 
         for lid_idx, lid in enumerate(candidate_lids):
-            if lid_idx > 0 and monotonic() >= total_deadline:
+            if lid_idx > 0 and monotonic() >= river_deadline:
                 break
             allowed_l = tuple(dict.fromkeys([lid, *avail_for_river]))
 
@@ -2023,7 +2028,7 @@ def route_master_bus_rivers(
 
             best_att_lid: dict[str, Any] | None = None
             for p_idx, cur_pitch in enumerate(pitch_cands):
-                if p_idx > 0 and monotonic() >= total_deadline:
+                if p_idx > 0 and monotonic() >= river_deadline:
                     break
                 bundle_w = (n_lanes - 1) * cur_pitch + w
                 max_lat_delta = max(
@@ -2096,7 +2101,7 @@ def route_master_bus_rivers(
                         own_river_nets,
                         clr=eff_clr,
                         grid_mil=max(20.0, min(36.0, bundle_w * 0.22)),
-                        deadline=total_deadline,
+                        deadline=river_deadline,
                     )
 
                 if not centerline or len(centerline) < 2:

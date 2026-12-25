@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_pr.add_argument("--out", default=None, help="Optional output file path")
     p_pr.add_argument("--plan", default=None, help="Optional board-plan.json (honors custom pours, stitching, auto_split_power, outer_layer_gnd_pour, pour_l3_gnd)")
-    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none", "auto"], default=None, help="Outer-layer GND pour policy (default: none on 6L+ with L2/L5 solid GND, both on 2/4L, or from --plan)")
+    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none", "pruned", "auto"], default=None, help="Outer-layer GND pour policy (default: none on 6L+ with L2/L5 solid GND, both on 2/4L, or from --plan)")
     p_pr.add_argument("--no-l3-gnd-pour", action="store_true", help="Disable L3 (Inner2) GND shield pour on 6L+ boards")
     p_pr.add_argument("--interior-pitch", type=float, default=None, help="Interior GND stitching via grid pitch in mil (default: auto 180 mil 6L+ / 260 mil 4L; 0 disables)")
     p_pr.add_argument("--fineness", type=int, default=3, help="EasyEDA Pro POUR fineness (default: 3, avoids micro-sliver copper islands)")

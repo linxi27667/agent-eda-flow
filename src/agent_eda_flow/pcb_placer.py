@@ -3854,6 +3854,26 @@ def auto_place_pcb(
             pos[d_b] = (x_cur, y_cur, a_cur, 2)
             bottom_placed_refs.add(d_b)
             carbon_locked.discard(d_b)
+            locked_refs.discard(d_b)
+
+    # Release any unanchored 2-pin carbon_locked passive whose host IC is explicitly anchored elsewhere in board_plan
+    # (prevents Carbon's West power corridor from freezing Buck FB/BST passives 3,000 mil away from East-anchored Bucks!)
+    if anchored and carbon_locked:
+        anchored_ic_set = set(anchored) & set(ic_set)
+        if anchored_ic_set:
+            for d_cl in list(carbon_locked):
+                if d_cl in anchored or d_cl not in comps or len(comps[d_cl].pads) != 2:
+                    continue
+                if not d_cl.upper().startswith(("C", "R", "D", "FB")):
+                    continue
+                touches_anchored_ic = any(
+                    any(m in anchored_ic_set for m in all_net_to_comps.get(p.net, ()))
+                    for p in comps[d_cl].pads
+                    if p.net and not GND_RAIL_RE.match(p.net) and not POWER_RAIL_RE.match(p.net)
+                )
+                if touches_anchored_ic:
+                    carbon_locked.discard(d_cl)
+                    locked_refs.discard(d_cl)
 
     def _pair_clearance(da: str, db: str) -> float:
         if (da in hv_refs) != (db in hv_refs):

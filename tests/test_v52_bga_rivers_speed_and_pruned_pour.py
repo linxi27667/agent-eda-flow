@@ -1074,3 +1074,82 @@ def test_pruned_outer_gnd_pour_shapely_and_pure_fallback_and_master_rules():
         assert audit_m["outer_gnd_pour_mode"] == "pruned"
         assert audit_m["outer_gnd_pour_layers"] == [1, 2]
         assert audit_m["outer_nopour_masks_count"] == len(pruned_regs)
+
+
+# ---------------------------------------------------------------------------
+# 9. v5.2.1 Regression Guards (TaishanPi-4M 12L Redraw Closures: P0-1, P0-3, P1-1)
+# ---------------------------------------------------------------------------
+
+
+def test_v521_bga_portal_accepts_obstacle_kwargs_and_grid_prefers_primary_soc() -> None:
+    """P0-1 & P0-3: plan_bga_bus_escape_portals accepts obstacle_tracks/vias, and fine-grid selects primary SoC BGA."""
+    from agent_eda_flow.pcb_macros import score_pcb_layout
+    from agent_eda_flow.pcb_writer import ViaSpec
+
+    # Build a 6L board with BOTH a large 0.65mm (25.59 mil) 10x10 signal-rich SoC BGA
+    # AND a smaller 0.50mm (19.68 mil) 6x6 eMMC BGA with mostly NC balls (only 6 signal balls).
+    soc_pads: list[PcbPad] = []
+    idx = 0
+    for r in range(10):
+        for c in range(10):
+            idx += 1
+            net = "GND" if (r + c) % 4 == 0 else f"LPDDR4_DQ{idx % 32}"
+            soc_pads.append(PcbPad(f"A{idx}", f"e_s{idx}", net, 1, 1000.0 + c * 25.59, 800.0 + r * 25.59, 14.0, 14.0, 0.0))
+    emmc_pads: list[PcbPad] = []
+    idx = 0
+    for r in range(6):
+        for c in range(6):
+            idx += 1
+            net = f"EMMC_D{idx}" if idx <= 6 else ""
+            emmc_pads.append(PcbPad(f"E{idx}", f"e_e{idx}", net, 1, 500.0 + c * 19.68, 800.0 + r * 19.68, 12.0, 12.0, 0.0))
+
+    u_soc = PcbComponent("c_soc", "U1", 1, 1115.0, 915.0, 0.0, pads=soc_pads, bbox=(985.0, 785.0, 1245.0, 1045.0))
+    u_emmc = PcbComponent("c_emmc", "U4", 1, 549.0, 849.0, 0.0, pads=emmc_pads, bbox=(488.0, 788.0, 610.0, 910.0))
+    # Also attach 80 PRUNED_NO_POUR masks -> score_pcb_layout MUST NOT flag L_EXCESS_KEEPOUTS!
+    pruned_masks = [
+        PcbRegion(
+            region_id=f"pm_{k}",
+            layer_id=1,
+            prohibit_types=["POUR"],
+            bbox=(100.0 + k * 5.0, 100.0, 110.0 + k * 5.0, 110.0),
+            polygon=[(100.0 + k * 5.0, 100.0), (110.0 + k * 5.0, 100.0), (110.0 + k * 5.0, 110.0), (100.0 + k * 5.0, 110.0)],
+            name=f"PRUNED_NO_POUR_L1_{k}",
+        )
+        for k in range(80)
+    ]
+    pcb = ParsedPcb(
+        title="DualBgaV521",
+        uuid="v521_bga",
+        board_bbox=(0.0, 0.0, 2000.0, 1600.0),
+        board_outline=[(0.0, 0.0), (2000.0, 0.0), (2000.0, 1600.0), (0.0, 1600.0)],
+        cutouts=[],
+        layers={1: {}, 2: {}, 15: {}, 16: {}, 17: {}, 18: {}},
+        nets=sorted({p.net for p in (*soc_pads, *emmc_pads) if p.net}),
+        components={"U1": u_soc, "U4": u_emmc},
+        tracks=[],
+        vias=[],
+        regions=pruned_masks,
+        pours=[],
+        poured_count=0,
+        silk_texts=[],
+    )
+
+    # P0-1: obstacle_tracks & obstacle_vias keyword arguments MUST be accepted without TypeError
+    res = plan_bga_bus_escape_portals(
+        pcb,
+        fanout_tracks=[],
+        fanout_vias=[],
+        obstacle_tracks=[TrackSpec("LOCKED_CLK", 1, 200.0, 200.0, 400.0, 200.0, 6.0)],
+        obstacle_vias=[ViaSpec("LOCKED_CLK", 200.0, 200.0, 14.0, 8.0)],
+    )
+    assert res["ok"] is True
+
+    # P0-3: Primary 0.65mm SoC (25.59 / 6 = 4.265 mil) MUST beat 6-signal 0.50mm eMMC (3.280 mil)!
+    fg, ref_xy = select_bga_aligned_fine_grid(pcb, is_ultra_fine=True)
+    assert abs(fg - 4.265) <= 0.01, f"Expected 0.65mm SoC fine-grid ~4.265 mil, got {fg}"
+    assert ref_xy is not None and ref_xy[0] >= 990.0
+
+    # P1-1: PRUNED_NO_POUR regions MUST NOT trigger L_EXCESS_KEEPOUTS in score_pcb_layout!
+    sc = score_pcb_layout(pcb)
+    assert not any(f.get("code") == "L_EXCESS_KEEPOUTS" for f in sc["findings"]), sc["findings"]
+
