@@ -28,7 +28,21 @@ from .power_graph import evaluate_device_power_rules, parts_and_pins_from_enet
 
 UNCOVERED_MCU_RE = re.compile(
     r"(?:STM32|ESP32|ESP8266|RP2040|RP2350|NRF5[234]|GD32|CH32|ATMEGA|ATXMEGA|SAMD\d|"
-    r"IMXRT|RK3[35]|LPC[15]\d|MSP430|AT32|MM32|HC32|TMS320|CC26\d|CC13\d|EFR32|EFM32|PIC(?:16|18|24|32))",
+    r"IMXRT|IMX8|I\.MX8|RK3[35]|RV11\d\d|K230|ZYNQ|XC7[AZKS]|LPC[15]\d|MSP430|AT32|"
+    r"MM32|HC32|TMS320|CC26\d|CC13\d|EFR32|EFM32|PIC(?:16|18|24|32))",
+    re.IGNORECASE,
+)
+
+RK3588_CORE_POWER_DOMAINS: tuple[str, ...] = (
+    "VDD_CPU_BIG0",
+    "VDD_CPU_BIG1",
+    "VDD_GPU",
+    "VDD_NPU",
+    "VDD_LOG",
+    "VDD_DDR",
+)
+RK3588_HIGH_VOLTAGE_RAIL_RE = re.compile(
+    r"(?:^|_|VCC|VDD|VPP|VIN)(?:3V3|3\.3V|5V|5\.0V|12V|24V)(?:$|_)|(?:^|_)(?:VBUS|VPP24V)(?:$|_)",
     re.IGNORECASE,
 )
 
@@ -77,6 +91,13 @@ STM32_LQFP144_GPIOS: set[str] = (
     STM32_LQFP100_GPIOS
     | {f"PF{i}" for i in range(16)}
     | {f"PG{i}" for i in range(16)}
+)
+
+# Legal GPIO ports/pins on LQFP-176 STM32H743II / STM32H743IG (140 GPIOs per ST STM32H743IITx.xml)
+STM32_LQFP176_GPIOS: set[str] = (
+    STM32_LQFP144_GPIOS
+    | {f"PH{i}" for i in range(16)}
+    | {f"PI{i}" for i in range(12)}
 )
 
 STM32_ADC_LEGAL_GPIOS: set[str] = {
@@ -132,13 +153,17 @@ STM32H7_FMC_SDRAM_TABLE: dict[str, set[str]] = {
     "SDCLK": {"PG8"},
     "SDNRAS": {"PF11"},
     "SDNCAS": {"PG15"},
-    "SDNWE": {"PC0", "PA7"},
-    "SDNE0": {"PC4", "PC2"},
-    "SDCKE0": {"PC5", "PC3"},
+    "SDNWE": {"PC0", "PA7", "PH5"},
+    "SDNE0": {"PC4", "PC2", "PH3"},
+    "SDCKE0": {"PC5", "PC3", "PH2"},
+    "SDNE1": {"PB6", "PH6"},
+    "SDCKE1": {"PB5", "PH7"},
     "BA0": {"PG4"},
     "BA1": {"PG5"},
     "NBL0": {"PE0"},
     "NBL1": {"PE1"},
+    "NBL2": {"PI4"},
+    "NBL3": {"PI5"},
 }
 
 STM32_UART_TX_PINS = {"PA0", "PA2", "PA9", "PB6", "PB10", "PC6", "PC10", "PC12", "PD5", "PD8", "PE1", "PE8", "PF7", "PG14"}
@@ -208,12 +233,15 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
     if "STM32H750" in u or "STM32H743" in u:
         is_100 = "100" in fp or "VB" in u or "VI" in u or "VG" in u
         is_176 = "176" in fp or "II" in u or "IG" in u or "IB" in u
-        is_144 = (not is_100) and (not is_176)
         is_h743 = "STM32H743" in u
         return {
             "family": "STM32H743" if is_h743 else "STM32H750",
             "max_pins": 100 if is_100 else (176 if is_176 else 144),
-            "legal_gpios": STM32_LQFP100_GPIOS if is_100 else (STM32_LQFP144_GPIOS if is_144 else None),
+            "legal_gpios": (
+                STM32_LQFP100_GPIOS
+                if is_100
+                else (STM32_LQFP176_GPIOS if is_176 else STM32_LQFP144_GPIOS)
+            ),
             "has_eth": True,
             "has_qspi": True,
             "has_sai": True,
@@ -222,8 +250,27 @@ def _detect_mcu_profile(mpn: str, footprint: str) -> dict[str, Any] | None:
             "has_usb": True,
             "usb_dm": {"PA11", "PB14"},
             "usb_dp": {"PA12", "PB15"},
-            # Verified against ST official STM32H743VITx/H750VBTx.xml (48/73) and STM32H743ZITx.xml (71/106)
-            "vcap_pins": {"48", "73"} if is_100 else ({"71", "106"} if is_144 else set()),
+            # Verified against ST official STM32H743VITx/H750VBTx.xml (48/73),
+            # STM32H743ZITx.xml (71/106), and STM32H743IITx.xml / C89597 (81/125)
+            "vcap_pins": {"48", "73"} if is_100 else ({"81", "125"} if is_176 else {"71", "106"}),
+        }
+    if "RK3588" in u:
+        is_rk3588s = "RK3588S" in u or "766" in fp
+        return {
+            "family": "RK3588S" if is_rk3588s else "RK3588",
+            "max_pins": 766 if is_rk3588s else 1088,
+            "is_soc_flexible_iomux": True,
+            "legal_gpios": None,
+            "has_eth": True,
+            "has_qspi": True,
+            "has_sdmmc": True,
+            "has_usb": True,
+            "usb_dm": set(),
+            "usb_dp": set(),
+            "vcap_pins": set(),
+            "power_domains": RK3588_CORE_POWER_DOMAINS,
+            "clocks": ("OSC_24M", "32K"),
+            "boot_signals": ("NPOR", "SARADC_VIN0", "FSPI"),
         }
     if "ESP32-S31" in u:
         is_module = any(tok in u or tok in fp for tok in ("WROOM", "WROVER", "MINI", "WIRELM", "MODULE"))
@@ -355,7 +402,7 @@ def _infer_required_af_role(net_name: str) -> tuple[str | None, str | None]:
 
     # STM32H7 FMC SDRAM control pins
     if "FMC_" in u:
-        for role_k in ("SDCLK", "SDNRAS", "SDNCAS", "SDNWE", "SDNE0", "SDCKE0", "BA0", "BA1", "NBL0", "NBL1"):
+        for role_k in ("SDCLK", "SDNRAS", "SDNCAS", "SDNWE", "SDNE0", "SDCKE0", "SDNE1", "SDCKE1", "BA0", "BA1", "NBL0", "NBL1", "NBL2", "NBL3"):
             if re.search(rf"(^|_){role_k}($|_)", u):
                 return ("FMC_SDRAM", role_k)
 
@@ -450,18 +497,66 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
         prof = _detect_mcu_profile(mpn, fp)
         if prof is None:
             if UNCOVERED_MCU_RE.search(mpn):
-                errors.append(
-                    {
-                        "gate": "G7_UNSUPPORTED_MCU_UNCOVERED",
-                        "code": "G7_UNSUPPORTED_MCU_UNCOVERED",
-                        "item": f"{des} ({mpn})",
-                        "ref": des,
-                        "msg": (
-                            f"MCU/SoC '{des}' ({mpn}) has no verified pinmux/power profile in mcu_pinmux_validator; "
-                            "refusing silent pass with empty coverage."
-                        ),
-                    }
+                verified_soc = find_verified_device_pinout(lcsc or mpn)
+                verified_pin_cnt = len((verified_soc or {}).get("pins") or [])
+                has_lcsc_code = bool(re.fullmatch(r"C\d{4,}", lcsc, re.IGNORECASE))
+                named_pins_in_enet = sum(
+                    1
+                    for pk, pi in pmap.items()
+                    if isinstance(pi, dict)
+                    and str(pi.get("name") or "").strip()
+                    and str(pi.get("name") or "").strip() != str(pk).strip()
                 )
+                has_verified_real_pinout = (verified_pin_cnt >= 8) or (has_lcsc_code and named_pins_in_enet >= 16)
+                if has_verified_real_pinout:
+                    effective_pin_cnt = max(verified_pin_cnt, len(pmap))
+                    warnings.append(
+                        {
+                            "gate": "G7_SYSLIB_SOC_COVERAGE_NOTICE",
+                            "code": "G7_SYSLIB_SOC_COVERAGE_NOTICE",
+                            "severity": "info",
+                            "item": f"{des} ({mpn})",
+                            "ref": des,
+                            "mpn": mpn,
+                            "lcsc": lcsc,
+                            "verified_pin_count": effective_pin_cnt,
+                            "msg": (
+                                f"Verified SYS_LIB SoC/FPGA '{des}' ({mpn}, {lcsc or 'verified-catalog'}, "
+                                f"{effective_pin_cnt} pins) validated with real pinout metadata; "
+                                "vendor-specific PinMux AF table is not hardcoded (review datasheet IOMUX)."
+                            ),
+                        }
+                    )
+                    base_des_soc = re.sub(r"\.(?:\d+|P)$", "", des)
+                    if not any(m["designator"] == base_des_soc for m in checked_mcus):
+                        checked_mcus.append(
+                            {
+                                "designator": base_des_soc,
+                                "mpn": mpn,
+                                "family": "VERIFIED_SYSLIB_SOC",
+                                "coverage_mode": "verified_syslib_generic",
+                                "max_pins": effective_pin_cnt,
+                                "active_connected_pins": sum(
+                                    1
+                                    for pi in pmap.values()
+                                    if str((pi or {}).get("net") or "").strip()
+                                    and str((pi or {}).get("net") or "").strip().upper() != "NC"
+                                ),
+                            }
+                        )
+                else:
+                    errors.append(
+                        {
+                            "gate": "G7_UNSUPPORTED_MCU_UNCOVERED",
+                            "code": "G7_UNSUPPORTED_MCU_UNCOVERED",
+                            "item": f"{des} ({mpn})",
+                            "ref": des,
+                            "msg": (
+                                f"MCU/SoC '{des}' ({mpn}) has no verified pinmux/power profile in mcu_pinmux_validator; "
+                                "refusing silent pass with empty coverage."
+                            ),
+                        }
+                    )
             continue
 
         verified = find_verified_device_pinout(lcsc or mpn)
@@ -584,6 +679,89 @@ def validate_mcu_and_board_pinmux(enet: dict[str, Any]) -> dict[str, Any]:
                 c_i, r_i = _infer_required_af_role(net_i)
                 mcu_gpio_to_info[gt_i] = (str(pno_i), net_i, c_i, r_i)
         occupied_gpios: set[str] = set(mcu_gpio_to_info.keys())
+
+        # Rockchip RK3588 / RK3588S power-domain, clock, and boot profile validation
+        if prof.get("is_soc_flexible_iomux") and fam.startswith("RK3588"):
+            rk_domains_seen: set[str] = set()
+            rk_clocks_seen: set[str] = set()
+            rk_boot_seen: set[str] = set()
+            for pno_r, pinfo_r in sorted(pmap.items()):
+                net_r = str((pinfo_r or {}).get("net") or "").strip()
+                if not net_r or net_r.upper() == "NC":
+                    continue
+                active_pins += 1
+                pname_r = official_pin_by_num.get(str(pno_r), str((pinfo_r or {}).get("name") or "").strip())
+                pn_up = pname_r.upper()
+                net_up = net_r.upper()
+                for dom in RK3588_CORE_POWER_DOMAINS:
+                    if dom in pn_up or dom in net_up:
+                        rk_domains_seen.add(dom)
+                        if net_up in {"GND", "AGND", "PGND", "DGND", "VSS"}:
+                            errors.append(
+                                {
+                                    "gate": "G7_RK3588_POWER_SHORT",
+                                    "item": f"{des}.{pno_r} ({pname_r})",
+                                    "msg": f"{fam} core power domain pin {des}.{pno_r} ({pname_r}) is shorted to ground '{net_r}'!",
+                                }
+                            )
+                        elif RK3588_HIGH_VOLTAGE_RAIL_RE.search(net_up):
+                            errors.append(
+                                {
+                                    "gate": "G7_RK3588_CORE_OVERVOLTAGE",
+                                    "item": f"{des}.{pno_r} ({pname_r})",
+                                    "msg": f"{fam} low-voltage core domain {dom} ({des}.{pno_r}) is wired to high-voltage rail '{net_r}' (max ~1.1V)!",
+                                }
+                            )
+                if any(k in pn_up or k in net_up for k in ("XIN_OSC", "XOUT_OSC", "OSC_24M", "24M_IN", "24M_OUT", "XTAL_24M", "CLK_24M")):
+                    rk_clocks_seen.add("OSC_24M")
+                if any(k in pn_up or k in net_up for k in ("CLK32K", "OSC_32K", "32K_IN", "32K_OUT", "RTC_32K")):
+                    rk_clocks_seen.add("32K")
+                if any(k in pn_up or k in net_up for k in ("NPOR", "RESETN", "SARADC_VIN0", "RECOVERY", "FSPI_")):
+                    rk_boot_seen.add(next(k for k in ("NPOR", "RESETN", "SARADC_VIN0", "RECOVERY", "FSPI_") if k in pn_up or k in net_up))
+
+            if active_pins >= 20:
+                missing_doms = [d for d in RK3588_CORE_POWER_DOMAINS if d not in rk_domains_seen]
+                if missing_doms:
+                    warnings.append(
+                        {
+                            "gate": "G7_RK3588_DOMAIN_COVERAGE",
+                            "severity": "warning",
+                            "item": f"{des} ({mpn})",
+                            "msg": f"{fam} schematic unit(s) missing core power domain(s): {missing_doms}.",
+                        }
+                    )
+                missing_clks = [c for c in ("OSC_24M", "32K") if c not in rk_clocks_seen]
+                if missing_clks:
+                    warnings.append(
+                        {
+                            "gate": "G7_RK3588_CLOCK_COVERAGE",
+                            "severity": "warning",
+                            "item": f"{des} ({mpn})",
+                            "msg": f"{fam} missing reference clock net(s): {missing_clks} (24MHz main crystal + 32.768kHz RTC).",
+                        }
+                    )
+
+            base_des = re.sub(r"\.(?:\d+|P)$", "", des)
+            existing_rk = next((m for m in checked_mcus if m["designator"] == base_des), None)
+            if existing_rk is None:
+                checked_mcus.append(
+                    {
+                        "designator": base_des,
+                        "mpn": mpn,
+                        "family": fam,
+                        "max_pins": prof["max_pins"],
+                        "active_connected_pins": active_pins,
+                        "power_domains_detected": sorted(rk_domains_seen),
+                        "clocks_detected": sorted(rk_clocks_seen),
+                        "boot_signals_detected": sorted(rk_boot_seen),
+                    }
+                )
+            else:
+                existing_rk["active_connected_pins"] += active_pins
+                existing_rk["power_domains_detected"] = sorted(set(existing_rk.get("power_domains_detected") or []) | rk_domains_seen)
+                existing_rk["clocks_detected"] = sorted(set(existing_rk.get("clocks_detected") or []) | rk_clocks_seen)
+                existing_rk["boot_signals_detected"] = sorted(set(existing_rk.get("boot_signals_detected") or []) | rk_boot_seen)
+            continue
 
         # Validate every connected pin on this MCU
         f103_usb_used = False

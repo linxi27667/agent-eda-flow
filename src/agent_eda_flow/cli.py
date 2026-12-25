@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -17,7 +18,9 @@ from .diff_engine import diff_projects
 from .eda_client_bridge import (
     client_project_ops,
     lcsc_get_pins,
+    lcsc_get_pins_batch,
     lcsc_search_parts,
+    lcsc_search_parts_batch,
     open_project_in_client,
     run_client_verification,
 )
@@ -150,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--auto-resize-board", action="store_true", help="Auto-size board outline from total component footprint area")
     p_plc.add_argument("--corner-radius-mil", type=float, default=0.0, help="Optional rounded board corner radius in mil (e.g. 157.5 = 4.0mm)")
     p_plc.add_argument("--compact", action="store_true", help="Enable tight high-density passive spacing and minimal board footprint")
+    p_plc.add_argument("--density", choices=["standard", "compact", "commercial"], default=None, help="Placement density mode (standard|compact|commercial)")
     p_plc.add_argument("--dual-side", action="store_true", help="Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)")
     p_plc.add_argument("--single-side", action="store_true", help="Explicitly reset non-bottom-anchored Bottom SMD components back to Top layer 1")
     p_plc.add_argument("--decongest", action="store_true", help="Run post-place fine-pitch moat decongestion pass")
@@ -478,15 +482,19 @@ def main(argv: list[str] | None = None) -> int:
     # --- v1.1.0 Agent-Native LCSC SYS_LIB Introspection, Structured Schematic Build/Patch & PinMux/Client Verification ---
     p_pts = sub.add_parser("parts", help="Search curated JLCPCB Basic-first & EasyEDA Pro SYS_LIB standard hardware components")
     p_pts.add_argument("--query", default="", help="Keyword, value, MPN, or LCSC C-code substring")
+    p_pts.add_argument("--batch", default=None, help="Comma-separated search queries or LCSC C-codes resolved in ONE bridge session")
     p_pts.add_argument("--lcsc", default=None, help="Exact LCSC C-code (e.g. C404010)")
     p_pts.add_argument("--category", default=None, help="Filter by category (resistor/capacitor/crystal/oscillator/diode/protection/power_ic/mcu)")
+    p_pts.add_argument("--package", default=None, help="Filter by package substring (e.g. 0402, QFN, DFN, SOT-23)")
     p_pts.add_argument("--basic-only", action="store_true", help="Only return JLCPCB Basic Library parts (zero feeder swap fee)")
+    p_pts.add_argument("--limit", type=int, default=10, help="Maximum results returned per query (default: 10)")
     p_pts.add_argument("--live", action="store_true", help="Also query live EasyEDA Pro Desktop Client SYS_LIB (V4.1.94+)")
     p_pts.add_argument("--resolve", default=None, help="Exact part catalog id or LCSC C-number to resolve")
     p_pts.add_argument("--json", action="store_true")
 
     p_lpins = sub.add_parser("lcsc-pins", help="Query authoritative physical datasheet / EasyEDA SYS_LIB pin numbers & names for an IC or LCSC part")
-    p_lpins.add_argument("identifier", help="LCSC C-code (e.g. C404010) or MPN (e.g. STM32H750VBT6)")
+    p_lpins.add_argument("identifier", nargs="?", default=None, help="LCSC C-code (e.g. C404010) or MPN (e.g. STM32H750VBT6)")
+    p_lpins.add_argument("--batch", default=None, help="Comma-separated LCSC C-codes or MPNs to hydrate in ONE bridge session")
     p_lpins.add_argument("--live", action="store_true", help="Force live query against EasyEDA Pro Desktop Client SYS_LIB")
     p_lpins.add_argument("--json", action="store_true")
 
@@ -647,20 +655,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pcb-place":
         op = Path(args.out) if args.out else None
         bp = load_board_plan(Path(args.board_plan)) if args.board_plan else None
-        pl_res = run_pcb_place_file(
-            Path(args.path),
-            out_path=op,
-            seed=args.seed,
-            auto_resize_board=args.auto_resize_board,
-            board_plan=bp,
-            auto_plan=bool(args.auto_plan),
-            corner_radius_mil=float(args.corner_radius_mil or 0.0),
-            compact=bool(args.compact),
-            dual_side=bool(args.dual_side),
-            single_side=bool(args.single_side),
-            decongest=bool(args.decongest),
-            allow_nudge_anchors=bool(args.allow_nudge_anchors),
-        )
+        plc_kwargs: dict[str, Any] = {
+            "out_path": op,
+            "seed": args.seed,
+            "auto_resize_board": args.auto_resize_board,
+            "board_plan": bp,
+            "auto_plan": bool(args.auto_plan),
+            "corner_radius_mil": float(args.corner_radius_mil or 0.0),
+            "compact": bool(args.compact),
+            "dual_side": bool(args.dual_side),
+            "single_side": bool(args.single_side),
+            "decongest": bool(args.decongest),
+            "allow_nudge_anchors": bool(args.allow_nudge_anchors),
+        }
+        if args.density:
+            sig_params = inspect.signature(run_pcb_place_file).parameters
+            if "density_mode" in sig_params:
+                plc_kwargs["density_mode"] = args.density
+            elif args.density in {"compact", "commercial"}:
+                plc_kwargs["compact"] = True
+        pl_res = run_pcb_place_file(Path(args.path), **plc_kwargs)
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0 if pl_res.get("ok") else 1
 
@@ -1246,19 +1260,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "parts":
         if args.resolve:
             pt_res: Any = resolve_part_by_lcsc_or_id(args.resolve)
+        elif args.batch:
+            batch_queries = [q.strip() for q in str(args.batch).split(",") if q.strip()]
+            pt_res = lcsc_search_parts_batch(
+                batch_queries,
+                live=args.live,
+                package_filter=args.package,
+                basic_only=args.basic_only,
+                category=args.category,
+                limit=args.limit,
+            )
         else:
             pt_res = lcsc_search_parts(
                 args.query,
                 lcsc=args.lcsc,
                 category=args.category,
+                package_filter=args.package,
                 basic_only=args.basic_only,
                 live=args.live,
+                limit=args.limit,
             )
         print(json.dumps(pt_res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "lcsc-pins":
-        lp_res = lcsc_get_pins(args.identifier, live=args.live)
+        if args.batch:
+            batch_codes = [c.strip() for c in str(args.batch).split(",") if c.strip()]
+            lp_res = lcsc_get_pins_batch(batch_codes, live=args.live)
+        elif args.identifier:
+            lp_res = lcsc_get_pins(args.identifier, live=args.live)
+        else:
+            p_lpins.error("Provide <identifier> or --batch <C1,C2,...>")
         print(json.dumps(lp_res, ensure_ascii=False, indent=2))
         return 0 if lp_res.get("ok") else 1
 

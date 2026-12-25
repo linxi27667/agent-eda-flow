@@ -123,6 +123,84 @@ def _segs_properly_cross(
     return (hx1 + eps < vx < hx2 - eps) and (vy1 + eps < hy < vy2 - eps)
 
 
+_GPIO_TOKEN_RE = re.compile(r"^(?:GPIO\d+_[A-D]\d+(?:_[ud])?|P[A-K]\d+|IO\d+)$", re.IGNORECASE)
+_JS_ARRAY_INDEX_RE = re.compile(r"^(?:0|[1-9]\d{0,9})$")
+
+
+def truncate_mux_pin_name(pin_name: str, *, max_len: int = 28) -> str:
+    """Truncate ultra-long SYS_LIB mux pin strings (e.g. 105-char RK3588 GPIO muxes) to <= `max_len` chars.
+
+    Keeps the primary signal function (and trailing GPIO/port alias if it fits cleanly) so multi-unit
+    symbol bodies never blow past A3/A4 sheet widths while physical ball/pin numbers remain verbatim.
+    """
+    s = str(pin_name or "").strip()
+    if len(s) <= max_len:
+        return s
+    tokens = [tok.strip() for tok in re.split(r"[/,|]+", s) if tok.strip()]
+    if not tokens:
+        return s[:max_len].rstrip("_/-") or s[:max_len]
+    primary = tokens[0]
+    gpio_tok = next((t for t in reversed(tokens[1:]) if _GPIO_TOKEN_RE.match(t)), "")
+    if gpio_tok:
+        cand = f"{primary}/{gpio_tok}"
+        if len(cand) <= max_len:
+            return cand
+        gpio_short = re.sub(r"_[ud]$", "", gpio_tok)
+        cand2 = f"{primary}/{gpio_short}"
+        if len(cand2) <= max_len:
+            return cand2
+        avail = max_len - len(gpio_short) - 1
+        if avail >= 8:
+            return f"{primary[:avail].rstrip('_/-')}/{gpio_short}"
+    if len(primary) <= max_len:
+        return primary
+    return primary[:max_len].rstrip("_/-") or primary[:max_len]
+
+
+def _is_js_array_index_key(key: str) -> bool:
+    return bool(_JS_ARRAY_INDEX_RE.match(key)) and int(key) < 4294967295
+
+
+def _js_object_key_order(keys: list[str]) -> list[str]:
+    """Return the exact ES2015 `Object.keys` enumeration order Node.js applies after `JSON.parse`."""
+    idx_keys = sorted((k for k in keys if _is_js_array_index_key(k)), key=int)
+    str_keys = [k for k in keys if not _is_js_array_index_key(k)]
+    return idx_keys + str_keys
+
+
+def _split_js_monotonic_pin_runs(pins: list[str]) -> list[list[str]]:
+    """Split `pins` into minimal runs whose JS `Object.entries` order equals the exact caller order."""
+    if not pins:
+        return []
+    runs: list[list[str]] = [[pins[0]]]
+    for p in pins[1:]:
+        trial = [*runs[-1], p]
+        if _js_object_key_order(trial) == trial:
+            runs[-1] = trial
+        else:
+            runs.append([p])
+    return runs
+
+
+def _estimate_title_text_width(title: str, *, compact: bool = False) -> float:
+    """Estimate rendered width in mil for a Bento block title string (ASCII + CJK aware)."""
+    t = str(title or "").strip()
+    if not t:
+        return 0.0
+    font_sz = 11.5 if compact else 13.0
+    total = 0.0
+    for ch in t:
+        if ord(ch) > 127:
+            total += font_sz * 1.0
+        elif ch in " ilI1.,:;!'|":
+            total += font_sz * 0.38
+        elif ch.isupper() or ch in "MW@#%&":
+            total += font_sz * 0.68
+        else:
+            total += font_sz * 0.58
+    return round(total, 1)
+
+
 def _pin_sort_key(pnum: str, pname: str) -> tuple[int, str, int, str]:
     up = (pname or "").upper()
     m_port = re.match(r"^P([A-K])(\d+)", up)
@@ -143,6 +221,7 @@ def auto_split_multi_unit_parts(
     min_pins_to_split: int = 48,
     unit_groups: dict[str, list[dict[str, Any]]] | None = None,
     split_extra_units_to_blocks: bool = False,
+    preserve_pin_order: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]]]:
     """Automatically split `>= 48`-pin non-client-lib ICs into clean datasheet Multi-Units (`.1`, `.2`, `.P`).
 
@@ -179,13 +258,13 @@ def auto_split_multi_unit_parts(
             if isinstance(spec_item, str):
                 toks = spec_item.split(":")
                 pnum = toks[0].strip()
-                pname = toks[1].strip() if len(toks) > 1 and toks[1].strip() else pnum
-                parsed_pins.append((pnum, pname))
+                raw_pname = toks[1].strip() if len(toks) > 1 and toks[1].strip() else pnum
+                parsed_pins.append((pnum, truncate_mux_pin_name(raw_pname)))
             elif isinstance(spec_item, dict):
                 pnum = str(spec_item.get("num") or "").strip()
-                pname = str(spec_item.get("name") or pnum).strip()
+                raw_pname = str(spec_item.get("name") or pnum).strip()
                 if pnum:
-                    parsed_pins.append((pnum, pname))
+                    parsed_pins.append((pnum, truncate_mux_pin_name(raw_pname)))
 
         if declared is not None:
             names = dict(parsed_pins)
@@ -205,10 +284,23 @@ def auto_split_multi_unit_parts(
                     raise ValueError(f"{base_id}: duplicate schematic unit id '{suffix}'")
                 seen_suffixes.add(suffix)
                 unit_destinations[f"{base_id}{suffix}"] = destination
-                unit = {"id": suffix, "name": str(row["name"]),
-                        "pins": {pin: raw_pins_map.get(pin, "NC") for pin in pins},
-                        "pinNames": {pin: names[pin] for pin in pins}}
-                if row.get("power"):
+                row_preserve = bool(row.get("preserve_pin_order", preserve_pin_order))
+                unit: dict[str, Any] = {
+                    "id": suffix,
+                    "name": str(row["name"]),
+                    "pins": {pin: raw_pins_map.get(pin, "NC") for pin in pins},
+                    "pinNames": {pin: truncate_mux_pin_name(names[pin]) for pin in pins},
+                }
+                if row_preserve:
+                    unit["preservePinOrder"] = True
+                    unit["pinOrder"] = list(pins)
+                    if _js_object_key_order(pins) != pins:
+                        runs = _split_js_monotonic_pin_runs(pins)
+                        unit["groups"] = [
+                            {"name": "", "pins": {pin: raw_pins_map.get(pin, "NC") for pin in run}}
+                            for run in runs
+                        ]
+                elif row.get("power"):
                     unit["name"] = "POWER_GND"
                     groups: dict[str, dict[str, str]] = {}
                     for pin, net in unit["pins"].items():
@@ -382,7 +474,7 @@ def _expand_flat_parts(design_parts: list[dict[str, Any]]) -> dict[str, dict[str
                 uid = f"{base}{u['id']}"
                 pmap = {str(k): str(v) for k, v in (u.get("pins") or {}).items()}
                 pnames = u.get("pinNames") or {}
-                max_plen = max((len(str(v)) for v in pnames.values()), default=4)
+                max_plen = max((len(truncate_mux_pin_name(str(v))) for v in pnames.values()), default=4)
                 out[uid] = {
                     "id": uid,
                     "base_id": base,
@@ -392,6 +484,7 @@ def _expand_flat_parts(design_parts: list[dict[str, Any]]) -> dict[str, dict[str
                     "max_pin_name_len": max_plen,
                     "is_two_pin": False,
                     "is_power_unit": str(u.get("name") or "").upper() == "POWER_GND",
+                    "preserve_pin_order": bool(u.get("preservePinOrder")),
                     "ref_prefix": re.match(r"^([A-Za-z]+)", base).group(1).upper() if re.match(r"^([A-Za-z]+)", base) else "U",
                     "value": str(dp.get("value") or dp.get("name") or ""),
                     "mpn": str(dp.get("name") or dp.get("ic") or ""),
@@ -406,9 +499,9 @@ def _expand_flat_parts(design_parts: list[dict[str, Any]]) -> dict[str, dict[str
             if isinstance(sym, dict) and isinstance(sym.get("pins"), list):
                 for sp in sym["pins"]:
                     if isinstance(sp, str) and ":" in sp:
-                        max_plen = max(max_plen, len(sp.split(":")[1].strip()))
+                        max_plen = max(max_plen, len(truncate_mux_pin_name(sp.split(":")[1].strip())))
                     elif isinstance(sp, dict):
-                        max_plen = max(max_plen, len(str(sp.get("name") or "")))
+                        max_plen = max(max_plen, len(truncate_mux_pin_name(str(sp.get("name") or ""))))
             is_2p_str = isinstance(sym, str) and sym.upper() in TWO_PIN_SYMBOLS and len(pmap) == 2
             is_2p_dict = (
                 isinstance(sym, dict)
@@ -598,7 +691,7 @@ def plan_landscape_bento_placements(
                 else:
                     role_of[pid] = "shunt_gnd"
                     shunt_gnd_by_net.setdefault(other, []).append(pid)
-            elif (p1_pwr != p2_pwr) and pref not in {"F", "L", "FB"}:
+            elif (p1_pwr != p2_pwr) and pref not in {"F", "L", "FB", "D"}:
                 other = p2 if p1_pwr else p1
                 # Power pin UP (+Y), signal pin DOWN (-Y)
                 rot_v = 270 if p1_pwr else 90
@@ -780,9 +873,52 @@ def plan_landscape_bento_placements(
             for p in rem_spine:
                 cols_map.setdefault(rank[p], []).append(p)
 
-            # Lay out columns left-to-right; attach inline pull-ups ABOVE and shunt-GNDs BELOW each spine part!
+            # Lay out columns left-to-right; attach inline pull-ups ABOVE and shunt-GNDs BELOW each spine part,
+            # tracking orientation-aware occupied boxes so mixed 0/90/180/270 passives never overlap (`C214/C215`)!
             cur_x = 120.0
             spine_lane: dict[str, tuple[float, float, int]] = {}
+            occupied_spine: list[tuple[float, float, float, float]] = []
+
+            def _box_for_slot(
+                sx: float,
+                sy: float,
+                part_id: str,
+                part_rot: int,
+                *,
+                pad_x: float = 8.0,
+                pad_y: float = 8.0,
+            ) -> tuple[float, float, float, float]:
+                sw, sh = _estimate_part_size(flat[part_id], part_rot, compact=compact_sections)
+                return (sx - sw / 2.0 - pad_x, sy - sh / 2.0 - pad_y, sx + sw / 2.0 + pad_x, sy + sh / 2.0 + pad_y)
+
+            def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+                return min(a[2], b[2]) > max(a[0], b[0]) + 0.5 and min(a[3], b[3]) > max(a[1], b[1]) + 0.5
+
+            def _claim_spine_slot(
+                base_x: float,
+                base_y: float,
+                part_id: str,
+                part_rot: int,
+                *,
+                step_x: float,
+                step_y: float,
+                y_dir: float,
+                occ_list: list[tuple[float, float, float, float]] = occupied_spine,
+            ) -> tuple[float, float]:
+                bx0 = _snap10(base_x)
+                by0 = _snap10(base_y)
+                for row_try in range(6):
+                    cy_try = _snap10(by0 + y_dir * row_try * step_y)
+                    for dx_mult in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5):
+                        cx_try = _snap10(bx0 + dx_mult * step_x)
+                        cand = _box_for_slot(cx_try, cy_try, part_id, part_rot)
+                        if not any(_boxes_overlap(cand, occ) for occ in occ_list):
+                            occ_list.append(cand)
+                            return (cx_try, cy_try)
+                cand_fb = _box_for_slot(bx0, by0, part_id, part_rot)
+                occ_list.append(cand_fb)
+                return (bx0, by0)
+
             sorted_r_keys = sorted(cols_map)
             for col_i, r_key in enumerate(sorted_r_keys):
                 col_parts = cols_map[r_key]
@@ -823,10 +959,10 @@ def plan_landscape_bento_placements(
                     local_shunts: list[str] = []
                     for sn in p_sig_nets:
                         for pu in pullup_by_net.get(sn, []):
-                            if pu not in assigned and pu not in spine_lane:
+                            if pu not in assigned and pu not in spine_lane and pu not in local_pullups:
                                 local_pullups.append(pu)
                         for sh in shunt_gnd_by_net.get(sn, []):
-                            if sh not in assigned and sh not in spine_lane:
+                            if sh not in assigned and sh not in spine_lane and sh not in local_shunts:
                                 local_shunts.append(sh)
 
                     # In compact Carbon mode keep the primary row-0 spine on a straight horizontal centerline (y=0)
@@ -838,20 +974,41 @@ def plan_landscape_bento_placements(
                             col_y -= 90.0
                         p_cy = col_y - ph / 2.0
                     spine_lane[p] = (col_cx, p_cy, rot_of[p])
+                    occupied_spine.append(_box_for_slot(col_cx, p_cy, p, rot_of[p], pad_x=6.0, pad_y=6.0))
 
                     pu_step = 95.0 if compact_sections else 110.0
                     pu_off_y = 65.0 if compact_sections else 85.0
-                    # Place attached pull-ups neatly ABOVE `p`
+                    # Place attached pull-ups neatly ABOVE `p` without overlapping adjacent columns or mixed orientations
                     for k_u, pu in enumerate(local_pullups[:6]):
                         ox = (k_u - (min(len(local_pullups), 6) - 1) / 2.0) * pu_step
-                        spine_lane[pu] = (col_cx + ox, p_cy + ph / 2.0 + pu_off_y, rot_of[pu])
+                        pu_w, pu_h = _estimate_part_size(flat[pu], rot_of[pu], compact=compact_sections)
+                        sx_u, sy_u = _claim_spine_slot(
+                            col_cx + ox,
+                            p_cy + ph / 2.0 + max(pu_off_y, pu_h / 2.0 + 30.0),
+                            pu,
+                            rot_of[pu],
+                            step_x=max(70.0, _snap10(pu_w + 25.0)),
+                            step_y=max(70.0, _snap10(pu_h + 25.0)),
+                            y_dir=1.0,
+                        )
+                        spine_lane[pu] = (sx_u, sy_u, rot_of[pu])
 
-                    # Place attached shunt-to-GND passives neatly BELOW `p`
+                    # Place attached shunt-to-GND passives neatly BELOW `p` without overlapping adjacent columns or mixed orientations
                     shunt_extra_h = 0.0
                     for k_s, sh in enumerate(local_shunts[:6]):
                         ox = (k_s - (min(len(local_shunts), 6) - 1) / 2.0) * pu_step
-                        spine_lane[sh] = (col_cx + ox, p_cy - ph / 2.0 - pu_off_y, rot_of[sh])
-                        shunt_extra_h = 105.0 if compact_sections else 120.0
+                        sh_w, sh_h = _estimate_part_size(flat[sh], rot_of[sh], compact=compact_sections)
+                        sx_s, sy_s = _claim_spine_slot(
+                            col_cx + ox,
+                            p_cy - ph / 2.0 - max(pu_off_y, sh_h / 2.0 + 30.0),
+                            sh,
+                            rot_of[sh],
+                            step_x=max(70.0, _snap10(sh_w + 25.0)),
+                            step_y=max(70.0, _snap10(sh_h + 25.0)),
+                            y_dir=-1.0,
+                        )
+                        spine_lane[sh] = (sx_s, sy_s, rot_of[sh])
+                        shunt_extra_h = max(shunt_extra_h, (p_cy - ph / 2.0) - (sy_s - sh_h / 2.0) + 25.0)
 
                     pad_y = 110.0 if flat[p]["pin_count"] >= 8 else 80.0
                     col_y = p_cy - ph / 2.0 - shunt_extra_h - (pad_y * 0.55 if compact_sections else pad_y)
@@ -995,6 +1152,52 @@ def plan_landscape_bento_placements(
             if width > paper_limit[0] - 280 or height > paper_limit[1] - 320:
                 placed_local = _compact_block_on_paper(placed_local, flat, paper_limit, compact=compact_sections)
 
+        # Orientation-aware de-overlap guard for auto-laid-out blocks (prevents mixed-orientation passive collisions)
+        is_fixed_layout = bool(
+            (isinstance(blk_custom_layout, dict) and blk_custom_layout)
+            or (block_placements and any(pid in block_placements for pid in pids))
+            or (buck_blocks is not None and b_idx in buck_blocks)
+            or (carbon_blocks is not None and b_idx in carbon_blocks)
+        )
+        if not is_fixed_layout and len(placed_local) >= 2:
+            settled_boxes: list[tuple[float, float, float, float]] = []
+            # Keep multi-pin anchors settled first so passives shift cleanly around them
+            ordered_ids = sorted(
+                placed_local.keys(),
+                key=lambda rid: (flat[rid]["is_two_pin"], -placed_local[rid][1], placed_local[rid][0], rid),
+            )
+            for rid in ordered_ids:
+                rx, ry, rrot = placed_local[rid]
+                rw, rh = _estimate_part_size(flat[rid], rrot, compact=compact_sections)
+                pad_m = 6.0 if compact_sections else 10.0
+
+                def _rbox(cx_v: float, cy_v: float, _w: float = rw, _h: float = rh, _p: float = pad_m) -> tuple[float, float, float, float]:
+                    return (cx_v - _w / 2.0 - _p, cy_v - _h / 2.0 - _p, cx_v + _w / 2.0 + _p, cy_v + _h / 2.0 + _p)
+
+                cur_box = _rbox(rx, ry)
+                if any(min(cur_box[2], ob[2]) > max(cur_box[0], ob[0]) + 0.5 and min(cur_box[3], ob[3]) > max(cur_box[1], ob[1]) + 0.5 for ob in settled_boxes):
+                    step_x_d = max(50.0, _snap10(rw + 20.0))
+                    step_y_d = max(50.0, _snap10(rh + 20.0))
+                    found_free = False
+                    for ring in range(1, 8):
+                        for dym in (0, -ring, ring):
+                            for dxm in (ring, -ring, 0, ring + 1, -(ring + 1)):
+                                if dxm == 0 and dym == 0:
+                                    continue
+                                nx = _snap10(rx + dxm * step_x_d)
+                                ny = _snap10(ry + dym * step_y_d)
+                                nb = _rbox(nx, ny)
+                                if not any(min(nb[2], ob[2]) > max(nb[0], ob[0]) + 0.5 and min(nb[3], ob[3]) > max(nb[1], ob[1]) + 0.5 for ob in settled_boxes):
+                                    placed_local[rid] = (nx, ny, rrot)
+                                    cur_box = nb
+                                    found_free = True
+                                    break
+                            if found_free:
+                                break
+                        if found_free:
+                            break
+                settled_boxes.append(cur_box)
+
         # Normalize local coordinates so block origin starts cleanly at `(0, 0)` -> `(bw, bh)`
         if placed_local:
             xs0, ys0, xs1, ys1 = [], [], [], []
@@ -1017,7 +1220,8 @@ def plan_landscape_bento_placements(
                 for k_id, (lx, ly, lrot) in placed_local.items()
             }
             local_layouts[b_idx] = norm_local
-            min_bw = 180.0 if compact_sections else 260.0
+            title_min_w = _snap10(_estimate_title_text_width(str(blk.get("title") or ""), compact=compact_sections) + 30.0)
+            min_bw = max(180.0 if compact_sections else 260.0, title_min_w)
             min_bh = 130.0 if compact_sections else 200.0
             block_boxes[b_idx] = (_snap10(max(min_bw, max_lx - min_lx)), _snap10(max(min_bh, max_ly - min_ly)))
 
@@ -1629,8 +1833,19 @@ def align_to_paper_margin(sch: dict, blocks: list[dict], bottom_margin: int) -> 
         terminal["at"] = [x + dx, y + dy]
 
 
-def group_schematic_conductors(wires: list[dict]) -> list[dict]:
-    """Represent each connected sheet-local wire island as one native wire."""
+def group_schematic_conductors(
+    wires: list[dict],
+    *,
+    labeled_nets: set[str] | None = None,
+    labeled_nets_by_sheet: dict[int, set[str]] | None = None,
+) -> list[dict]:
+    """Represent each connected sheet-local wire island as one native wire.
+
+    When `labeled_nets` or `labeled_nets_by_sheet` includes an island's `net`, sets `label=True`
+    (emitting a native EasyEDA `ATTR key="NET"` so intra-block named power/bus/diff/RF nets are
+    never collapsed to anonymous `$1Nxx` on PCB) and positions the open middle segment last so the
+    rendered `NET` anchor clears component pins (`L009=0`).
+    """
     by_net: dict[tuple[int, str], list[tuple[tuple[float, float], tuple[float, float]]]] = {}
     for wire in wires:
         points = [tuple(point) for point in wire["points"]]
@@ -1642,12 +1857,17 @@ def group_schematic_conductors(wires: list[dict]) -> list[dict]:
             edge_at.setdefault(a, []).append(i)
             edge_at.setdefault(b, []).append(i)
         used: set[int] = set()
+        sheet_lbl = labeled_nets_by_sheet.get(sheet, set()) if labeled_nets_by_sheet is not None else set()
+        want_label = bool(
+            (labeled_nets is not None and net in labeled_nets)
+            or (net in sheet_lbl)
+        )
         for first in range(len(rows)):
             if first in used:
                 continue
             pending = [first]
             used.add(first)
-            island = []
+            island: list[list[tuple[float, float]]] = []
             for edge in pending:
                 a, b = rows[edge]
                 island.append([a, b])
@@ -1656,7 +1876,26 @@ def group_schematic_conductors(wires: list[dict]) -> list[dict]:
                         if neighbor not in used:
                             used.add(neighbor)
                             pending.append(neighbor)
-            grouped.append({"sheet": sheet, "net": net, "label": False, "segments": island})
+            if want_label and island:
+                if len(island) == 1:
+                    a0, b0 = island[0]
+                    seg_l = math.hypot(b0[0] - a0[0], b0[1] - a0[1])
+                    if seg_l >= 10.0:
+                        m1 = (round(a0[0] + (b0[0] - a0[0]) * 0.3, 3), round(a0[1] + (b0[1] - a0[1]) * 0.3, 3))
+                        m2 = (round(a0[0] + (b0[0] - a0[0]) * 0.7, 3), round(a0[1] + (b0[1] - a0[1]) * 0.7, 3))
+                        if not _pt_eq(a0, m1) and not _pt_eq(m1, m2) and not _pt_eq(m2, b0):
+                            island = [[a0, m1], [m2, b0], [m1, m2]]
+                else:
+                    longest_idx = max(
+                        range(len(island)),
+                        key=lambda idx_e: math.hypot(
+                            island[idx_e][1][0] - island[idx_e][0][0],
+                            island[idx_e][1][1] - island[idx_e][0][1],
+                        ),
+                    )
+                    if longest_idx != len(island) - 1:
+                        island.append(island.pop(longest_idx))
+            grouped.append({"sheet": sheet, "net": net, "label": want_label, "segments": island})
     return grouped
 
 
@@ -2315,7 +2554,7 @@ def route_datasheet_schematic_wires(
             for cl in clusters:
                 if len(cl) < 2:
                     continue
-                bus_y = row_y + (15.0 if kind == "up" else -15.0)
+                bus_y = _snap10(row_y + (20.0 if kind == "up" else -20.0))
                 allow_refs = {p["ref"] for p in cl}
                 # Check all vertical drops + horizontal bus segments are collision-free
                 all_ok = True
@@ -2329,7 +2568,7 @@ def route_datasheet_schematic_wires(
                             all_ok = False
                             break
                 flag_x = cl[0]["x"]
-                flag_y = bus_y + (15.0 if kind == "up" else -15.0)
+                flag_y = _snap10(bus_y + (10.0 if kind == "up" else -10.0))
                 if all_ok and _seg_is_safe(s_no, net, flag_x, bus_y, flag_x, flag_y, allowed_refs=allow_refs) and _terminal_pos_is_safe(s_no, net, flag_x, flag_y, flag_kind=kind):
                     for p in cl:
                         _add_segment_with_t_splits(s_no, net, p["x"], p["y"], p["x"], bus_y, label=False)
@@ -2525,42 +2764,44 @@ def route_datasheet_schematic_wires(
             )
             is_dense_pin_side = len(side_pins) >= 6 or min_side_pitch <= 15.0
             bus_off_cands = (
-                (50.0, 60.0, 70.0, 85.0, 100.0)
+                (50.0, 60.0, 70.0, 90.0, 100.0)
                 if is_dense_pin_side
-                else (15.0, 25.0, 35.0, 45.0, 55.0)
+                else (20.0, 30.0, 40.0, 50.0, 60.0)
             )
-            up_rail_step = min(
-                120.0,
-                max(55.0, max((len(rn) for rn, rk, _ in rails_to_trunk if rk == "up"), default=6) * 6.5 + 18.0),
+            up_rail_step = _snap10(
+                min(
+                    120.0,
+                    max(60.0, max((len(rn) for rn, rk, _ in rails_to_trunk if rk == "up"), default=6) * 6.5 + 18.0),
+                )
             )
             for rnet, rkind, rpins in rails_to_trunk:
                 for bus_off in bus_off_cands:
                     if bus_off in used_offs:
                         continue
-                    bus_x = col_x + dx_p * bus_off
+                    bus_x = _snap10(col_x + dx_p * bus_off)
                     if rkind == "up":
                         trunk_y0 = rpins[0]["y"]
                         if has_vert_top and (top_edge_y - max_side_y) >= 35.0:
                             # Keep left/right power comb flags strictly below the top vertical-pin staircase!
-                            trunk_y1 = _snap5(min(top_edge_y - 25.0, max(rpins[-1]["y"] + 15.0, max_side_y + 15.0)))
-                            flag_x = bus_x + dx_p * (30.0 + up_idx * up_rail_step)
-                            flag_y = trunk_y1 + 5.0
+                            trunk_y1 = _snap10(min(top_edge_y - 30.0, max(rpins[-1]["y"] + 10.0, max_side_y + 10.0)))
+                            flag_x = _snap10(bus_x + dx_p * (30.0 + up_idx * up_rail_step))
+                            flag_y = _snap10(trunk_y1 + 10.0)
                         else:
-                            trunk_y1 = max(rpins[-1]["y"] + 25.0, max_side_y + 25.0 + up_idx * 25.0)
-                            flag_x = bus_x + dx_p * (up_idx * up_rail_step)
-                            flag_y = trunk_y1 + 10.0
+                            trunk_y1 = _snap10(max(rpins[-1]["y"] + 20.0, max_side_y + 20.0 + up_idx * 30.0))
+                            flag_x = _snap10(bus_x + dx_p * (up_idx * up_rail_step))
+                            flag_y = _snap10(trunk_y1 + 10.0)
                         extra_segs = [(bus_x, trunk_y1, flag_x, trunk_y1), (flag_x, trunk_y1, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y1, bus_x, flag_y)]
                     else:
                         trunk_y1 = rpins[-1]["y"]
                         if has_vert_bot and (min_side_y - bot_edge_y) >= 35.0:
                             # Keep left/right GND comb flags strictly above the bottom vertical-pin staircase!
-                            trunk_y0 = _snap5(max(bot_edge_y + 25.0, min(rpins[0]["y"] - 15.0, min_side_y - 15.0)))
-                            flag_x = bus_x + dx_p * (30.0 + dn_idx * 55.0)
-                            flag_y = trunk_y0 - 5.0
+                            trunk_y0 = _snap10(max(bot_edge_y + 30.0, min(rpins[0]["y"] - 10.0, min_side_y - 10.0)))
+                            flag_x = _snap10(bus_x + dx_p * (30.0 + dn_idx * 60.0))
+                            flag_y = _snap10(trunk_y0 - 10.0)
                         else:
-                            trunk_y0 = min(rpins[0]["y"] - 25.0, min_side_y - 25.0 - dn_idx * 25.0)
-                            flag_x = bus_x + dx_p * (dn_idx * 45.0)
-                            flag_y = trunk_y0 - 10.0
+                            trunk_y0 = _snap10(min(rpins[0]["y"] - 20.0, min_side_y - 20.0 - dn_idx * 30.0))
+                            flag_x = _snap10(bus_x + dx_p * (dn_idx * 50.0))
+                            flag_y = _snap10(trunk_y0 - 10.0)
                         extra_segs = [(bus_x, trunk_y0, flag_x, trunk_y0), (flag_x, trunk_y0, flag_x, flag_y)] if abs(flag_x - bus_x) > 0.1 else [(bus_x, trunk_y0, bus_x, flag_y)]
 
                     ok = all(
@@ -2741,8 +2982,10 @@ def route_datasheet_schematic_wires(
             fk = kind if strict_visual else ""
             # 1. Straight vertical rise/drop if pin already exits along flag direction
             if (dy_p > 0.5 and kind == "up") or (dy_p < -0.5 and kind == "down"):
-                for step in (10.0, 15.0, 20.0, 30.0, 45.0, 65.0, 90.0, 120.0, 160.0, 210.0, 270.0):
-                    fy = py + v_dir * step
+                for step in (10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 130.0, 160.0, 210.0, 270.0):
+                    fy = _snap10(py + v_dir * step)
+                    if abs(fy - py) < 0.1:
+                        continue
                     if _terminal_pos_is_safe(s_no, net, px, fy, flag_kind=fk) and _try_commit_poly(
                         s_no, net, [(px, py), (px, fy)], allow_r, protect_runways=False
                     ):
@@ -2752,12 +2995,12 @@ def route_datasheet_schematic_wires(
                         return True
             # 2. Horizontal stub -> vertical flag tip (or vertical stub -> horizontal -> flag tip)
             if abs(dy_p) > 0.5:
-                for step in (10.0, 15.0, 25.0, 35.0, 50.0, 75.0, 100.0, 140.0, 190.0, 250.0):
-                    my = py + dy_p * step
-                    for sdx in (20.0, -20.0, 35.0, -35.0, 55.0, -55.0, 80.0, -80.0, 110.0, -110.0, 145.0, -145.0, 195.0, -195.0, 260.0, -260.0, 340.0, -340.0):
-                        sx = px + sdx
+                for step in (10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 100.0, 140.0, 190.0, 250.0):
+                    my = _snap10(py + dy_p * step)
+                    for sdx in (20.0, -20.0, 40.0, -40.0, 60.0, -60.0, 80.0, -80.0, 110.0, -110.0, 150.0, -150.0, 200.0, -200.0, 260.0, -260.0, 340.0, -340.0):
+                        sx = _snap10(px + sdx)
                         for tip_dy in (10.0, 20.0, 30.0):
-                            fy = my + v_dir * tip_dy
+                            fy = _snap10(my + v_dir * tip_dy)
                             if _terminal_pos_is_safe(s_no, net, sx, fy, flag_kind=fk) and _try_commit_poly(
                                 s_no, net, [(px, py), (px, my), (sx, my), (sx, fy)], allow_r, protect_runways=False
                             ):
@@ -2766,12 +3009,12 @@ def route_datasheet_schematic_wires(
                                 pts_acc.append((sx + (20.0 if sdx > 0 else -20.0), fy + v_dir * 20.0))
                                 return True
             else:
-                for stub_l in (10.0, 15.0, 25.0, 40.0, 55.0, 75.0, 95.0, 120.0, 150.0, 185.0, 225.0, 270.0, 320.0, 380.0, 450.0):
-                    sx = px + h_pref * stub_l
-                    for dy_f in (5.0, 10.0, 20.0, 35.0, 55.0, 80.0, 110.0, 150.0, 195.0, 245.0, -15.0, -30.0, -50.0, -80.0, -115.0):
-                        my = py + v_dir * dy_f
-                        fy = my + v_dir * 10.0 if dy_f < 0 else my
-                        poly = [(px, py), (sx, py), (sx, my), (sx + h_pref * 15.0, my), (sx + h_pref * 15.0, fy)] if dy_f < 0 else [(px, py), (sx, py), (sx, fy)]
+                for stub_l in (10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0, 150.0, 190.0, 230.0, 270.0, 320.0, 380.0, 450.0):
+                    sx = _snap10(px + h_pref * stub_l)
+                    for dy_f in (10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 110.0, 150.0, 200.0, 250.0, -20.0, -30.0, -50.0, -80.0, -120.0):
+                        my = _snap10(py + v_dir * dy_f)
+                        fy = _snap10(my + v_dir * 10.0) if dy_f < 0 else my
+                        poly = [(px, py), (sx, py), (sx, my), (_snap10(sx + h_pref * 20.0), my), (_snap10(sx + h_pref * 20.0), fy)] if dy_f < 0 else [(px, py), (sx, py), (sx, fy)]
                         tx, ty = poly[-1]
                         if _terminal_pos_is_safe(s_no, net, tx, ty, flag_kind=fk) and _try_commit_poly(
                             s_no, net, poly, allow_r, protect_runways=False
@@ -2839,12 +3082,12 @@ def route_datasheet_schematic_wires(
                 col_x_target = right_col_x if side_dir > 0 else left_col_x
                 hw_flag = max(18.0, len(rnet) * 3.0)
                 idx_slot = pwr_out_idx[(side_dir, rkind)]
-                for bus_off in (15.0, 25.0, 35.0, 45.0, 55.0, 65.0):
+                for bus_off in (20.0, 30.0, 40.0, 50.0, 60.0, 70.0):
                     if bus_off in used_bus_offs:
                         continue
-                    bus_y = _snap5(edge_y + dy_sign * bus_off)
-                    flag_x = _snap5(col_x_target + side_dir * (max(30.0, hw_flag + 15.0) + idx_slot * 65.0))
-                    flag_y = _snap5(bus_y + (10.0 if rkind == "up" else -10.0))
+                    bus_y = _snap10(edge_y + dy_sign * bus_off)
+                    flag_x = _snap10(col_x_target + side_dir * (max(30.0, hw_flag + 20.0) + idx_slot * 70.0))
+                    flag_y = _snap10(bus_y + (10.0 if rkind == "up" else -10.0))
                     trunk_x0 = min(rpins_s[0]["x"], flag_x) if side_dir < 0 else rpins_s[0]["x"]
                     trunk_x1 = max(rpins_s[-1]["x"], flag_x) if side_dir > 0 else rpins_s[-1]["x"]
                     ok_v = all(
@@ -2902,10 +3145,10 @@ def route_datasheet_schematic_wires(
                         if (dy_sign > 0 and fkind == "down") or (dy_sign < 0 and fkind == "up"):
                             cur_off += 20.0
                         for step_try in range(24):
-                            ny = _snap5(py + dy_sign * (cur_off + step_try * 10.0))
-                            for x_ext in (0.0, 25.0, 55.0, 90.0):
-                                tx_f = _snap5(col_x + p_dx * (hw_f + 15.0 + x_ext))
-                                fy_f = _snap5(ny + (5.0 if fkind == "up" else -5.0))
+                            ny = _snap10(py + dy_sign * (cur_off + step_try * 10.0))
+                            for x_ext in (0.0, 30.0, 60.0, 90.0):
+                                tx_f = _snap10(col_x + p_dx * (hw_f + 20.0 + x_ext))
+                                fy_f = _snap10(ny + (10.0 if fkind == "up" else -10.0))
                                 if (
                                     _seg_is_safe(s_no, net, px, py, px, ny, allowed_refs=allow_r)
                                     and _seg_is_safe(s_no, net, px, ny, tx_f, ny, allowed_refs=allow_r)
@@ -3076,9 +3319,11 @@ def route_datasheet_schematic_wires(
                             else (15.0, 20.0, 35.0, 50.0, 65.0, 80.0, 95.0, 110.0, 125.0)
                         )
                         for stub_l in gnd_stubs:
-                            for dy_f in (-5.0, -10.0, -15.0):
-                                sx = px + side * stub_l
-                                fy = py + dy_f
+                            for dy_f in (-10.0, -20.0):
+                                sx = _snap10(px + side * stub_l)
+                                fy = _snap10(py + dy_f)
+                                if abs(sx - px) < 0.1 or abs(fy - py) < 0.1:
+                                    continue
                                 if (
                                     _seg_is_safe(s_no, net, px, py, sx, py, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
                                     and _seg_is_safe(s_no, net, sx, py, sx, fy, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
@@ -3196,9 +3441,11 @@ def route_datasheet_schematic_wires(
                         else:
                             pwr_stubs = (25.0, 40.0, 55.0, 70.0, 85.0, 100.0, 115.0, 130.0)
                         for stub_l in pwr_stubs:
-                            for dy_f in (5.0, 10.0, 15.0):
-                                sx = px + side * stub_l
-                                fy = py + dy_f
+                            for dy_f in (10.0, 20.0):
+                                sx = _snap10(px + side * stub_l)
+                                fy = _snap10(py + dy_f)
+                                if abs(sx - px) < 0.1 or abs(fy - py) < 0.1:
+                                    continue
                                 if (
                                     _seg_is_safe(s_no, net, px, py, sx, py, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
                                     and _seg_is_safe(s_no, net, sx, py, sx, fy, allowed_refs=allow_r, protect_pin_runways=True, forbid_crossings=True)
@@ -3439,6 +3686,80 @@ def route_datasheet_schematic_wires(
             if not found:
                 raise ValueError(f"Sheet {sheet}: no collision-free native connector for isolated {net} conductor")
 
+    # Post-pass: snap ALL off-10-grid power/GND flags (e.g. from half-grid symbol pins or compact topologies)
+    # onto exact 10-unit schematic grid points to eliminate EasyEDA `NETOBJECTONGRID` half-grid warnings!
+    def _is_on_grid10(x_v: float, y_v: float, eps: float = 0.05) -> bool:
+        return abs(x_v - _snap10(x_v)) <= eps and abs(y_v - _snap10(y_v)) <= eps
+
+    for fl in flags_out:
+        fx, fy = float(fl["at"][0]), float(fl["at"][1])
+        if _is_on_grid10(fx, fy):
+            fl["at"] = [_snap10(fx), _snap10(fy)]
+            continue
+        s_fl = int(fl["sheet"])
+        net_fl = str(fl["net"])
+        kind_fl = str(fl.get("kind") or "up")
+        v_dir_fl = 1.0 if kind_fl == "up" else -1.0
+        gx_cands: list[float] = []
+        if abs(fx - _snap10(fx)) <= 0.05:
+            gx_cands.append(_snap10(fx))
+        else:
+            gx_cands.extend([float(math.floor(fx / 10.0) * 10), float(math.ceil(fx / 10.0) * 10)])
+        gx_cands.extend([_snap10(fx) + 10.0, _snap10(fx) - 10.0, _snap10(fx) + 20.0, _snap10(fx) - 20.0])
+        gy_base = float(math.ceil(fy / 10.0) * 10) if kind_fl == "up" else float(math.floor(fy / 10.0) * 10)
+        gy_cands = [gy_base, gy_base + v_dir_fl * 10.0, gy_base + v_dir_fl * 20.0, gy_base - v_dir_fl * 10.0]
+
+        snapped_fl = False
+        for strict_vis in (True, False):
+            fk_chk = kind_fl if strict_vis else ""
+            for gy in gy_cands:
+                for gx in dict.fromkeys(gx_cands):
+                    if _pt_eq((fx, fy), (gx, gy)):
+                        continue
+                    polys: list[list[tuple[float, float]]] = []
+                    if abs(fx - gx) < 0.05 or abs(fy - gy) < 0.05:
+                        polys.append([(fx, fy), (gx, gy)])
+                    else:
+                        polys.append([(fx, fy), (fx, gy), (gx, gy)])
+                        polys.append([(fx, fy), (gx, fy), (gx, gy)])
+                    for poly in polys:
+                        if _terminal_pos_is_safe(s_fl, net_fl, gx, gy, flag_kind=fk_chk) and _try_commit_poly(
+                            s_fl, net_fl, poly, set(), protect_runways=False
+                        ):
+                            fl["at"] = [gx, gy]
+                            _record_terminal(s_fl, gx, gy, net_fl, flag_kind=kind_fl)
+                            for _b_k, pts_b in block_extents.items():
+                                if any(abs(pt[0] - fx) < 40.0 and abs(pt[1] - fy) < 40.0 for pt in pts_b):
+                                    pts_b.append((gx, gy + v_dir_fl * 24.0))
+                                    break
+                            snapped_fl = True
+                            break
+                    if snapped_fl:
+                        break
+                if snapped_fl:
+                    break
+            if snapped_fl:
+                break
+
+    # Also snap off-10-grid net ports cleanly along their horizontal direction when collision-free
+    for pt_o in ports_out:
+        px_o, py_o = float(pt_o["at"][0]), float(pt_o["at"][1])
+        if _is_on_grid10(px_o, py_o):
+            pt_o["at"] = [_snap10(px_o), _snap10(py_o)]
+            continue
+        s_po = int(pt_o["sheet"])
+        net_po = str(pt_o["net"])
+        dir_po = pt_o.get("direction") or [1, 0]
+        p_dx_o = 1 if float(dir_po[0]) >= 0 else -1
+        gx_p = float(math.ceil(px_o / 10.0) * 10) if p_dx_o > 0 else float(math.floor(px_o / 10.0) * 10)
+        gy_p = _snap10(py_o)
+        if abs(py_o - gy_p) <= 0.05 and abs(px_o - gx_p) > 0.05:
+            if _terminal_pos_is_safe(s_po, net_po, gx_p, gy_p, port_dx=p_dx_o) and _try_commit_poly(
+                s_po, net_po, [(px_o, py_o), (gx_p, gy_p)], set(), protect_runways=False
+            ):
+                pt_o["at"] = [gx_p, gy_p]
+                _record_terminal(s_po, gx_p, gy_p, net_po, port_dx=p_dx_o)
+
     # Build per-sheet component extent boxes (mirroring `design.js:partExtent` for clean label-free midpoint placement!)
     sheet_part_extents: dict[int, list[tuple[float, float, float, float]]] = {}
     for gp in geom_parts:
@@ -3521,12 +3842,16 @@ def route_datasheet_schematic_wires(
             continue
         xs = [pt[0] for pt in pts]
         ys = [pt[1] for pt in pts]
-        frames_out[str(b_idx + 1)] = [
-            float(math.floor((min(xs) - f_pad_x) / 10.0) * 10),
-            float(math.floor((min(ys) - f_pad_bot) / 10.0) * 10),
-            float(math.ceil((max(xs) + f_pad_x) / 10.0) * 10),
-            float(math.ceil((max(ys) + f_pad_top) / 10.0) * 10),
-        ]
+        fx1 = float(math.floor((min(xs) - f_pad_x) / 10.0) * 10)
+        fy1 = float(math.floor((min(ys) - f_pad_bot) / 10.0) * 10)
+        fx2 = float(math.ceil((max(xs) + f_pad_x) / 10.0) * 10)
+        fy2 = float(math.ceil((max(ys) + f_pad_top) / 10.0) * 10)
+        # Enforce minimum dashed-box width >= title_text_width + 30 so narrow decoupling frames never clip titles!
+        blk_title = str(norm_blocks[b_idx].get("title") or "") if b_idx < len(norm_blocks) else ""
+        min_title_w = float(math.ceil((_estimate_title_text_width(blk_title, compact=compact_frames) + 30.0) / 10.0) * 10)
+        if (fx2 - fx1) < min_title_w:
+            fx2 = fx1 + min_title_w
+        frames_out[str(b_idx + 1)] = [fx1, fy1, fx2, fy2]
 
     # Clamp any marginally overlapping adjacent frames cleanly at their midpoint (`>= 10 mil` gutter, L005=0!)
     fkeys = sorted(frames_out.keys(), key=int)

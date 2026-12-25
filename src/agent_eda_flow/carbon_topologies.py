@@ -23,7 +23,7 @@ from .sch_patterns import pattern_block_layout, pattern_block_wires, wire_usblc6
 
 GND_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VSSA|GND_.*)$", re.IGNORECASE)
 PWR_RE = re.compile(
-    r"^(?:VPP|VDD|VCC|VIN|VOUT|VBUS|AVDD|DVDD|PVDD|VDDA|RAIL_|24V_|5V_|3V3_|1V8_|1V2_|BUS_24V|PROTECTED_24V|WET_24V|COIL_5V|\+?(?:1V[0-9]|1\.[0-9]V|2V[58]|3V[038]|3\.3V|5V|5\.0V|12V|24V)(?:_|$))",
+    r"^(?:VPP|VDD|VCC|VIN|VOUT|VBUS|VBAT|AVDD|DVDD|PVDD|VDDA|RAIL_|24V_|5V_|3V3_|1V8_|1V2_|BUS_24V|PROTECTED_24V|WET_24V|COIL_5V|\+?(?:1V[0-9]|1\.[0-9]V|2V[58]|3V[038]|3\.3V|5V|5\.0V|12V|24V)(?:_|$))",
     re.IGNORECASE,
 )
 RETURN_RE = re.compile(r"(?:^|_)(?:GND|VSS|COM|RTN|RETURN)(?:_|$|\d)", re.IGNORECASE)
@@ -2412,7 +2412,15 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
     # Raise top power corridor cleanly above middle ESD corridor when both live in the same block!
     top_rail_y = 125.0 if esd_ref else 75.0
     top_shunt_y = top_rail_y - 35.0
-    px_top = -30.0
+    # Strictly monotonic left-to-right power chain: CN1 -> caps_raw (vbus_raw) -> [F1] -> [D1] -> tvs_out/caps_out (vbus_out).
+    # Placing caps_raw BEFORE F1/D1 ensures vbus_raw never slices across D1 when f_ref is None (no fuse, diode-only)!
+    if caps_raw:
+        raw_start_x = -40.0
+        for i, c_r in enumerate(caps_raw):
+            _put_2p(placed, rows, c_r, raw_start_x + i * 55.0, top_shunt_y, vbus_raw)
+        px_top = raw_start_x + len(caps_raw) * 55.0 + 30.0
+    else:
+        px_top = -30.0
     if f_ref:
         _put_2p(placed, rows, f_ref, px_top, top_rail_y, vbus_raw, horizontal=True)
         px_top += 80.0
@@ -2420,8 +2428,6 @@ def _detect_usbc_entry(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tupl
         vbus_mid = next(v for v in rows[d_ref].values() if v != vbus_out)
         _put_2p(placed, rows, d_ref, px_top, top_rail_y, vbus_mid, horizontal=True)
         px_top += 80.0
-    for i, c_r in enumerate(caps_raw):
-        _put_2p(placed, rows, c_r, 15.0 + i * 55.0, top_shunt_y, vbus_raw)
     shunt_x = px_top + 10.0
     for tvs in tvs_out:
         _put_2p(placed, rows, tvs, shunt_x, top_shunt_y, vbus_out)
