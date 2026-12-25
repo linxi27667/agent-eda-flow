@@ -2060,9 +2060,21 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
     if t["en_pin"] and _is_conn(en):
         ex, ey = tip(u_ref, t["en_pin"])
         e_side = 1.0 if ex >= points[u_ref][t["en_pin"]]["cx"] else -1.0
-        # When rising vertically past right-side GND/LX pins, clear the 45-unit pin zone first
+        # When rising vertically past right-side GND/LX pins, clear the 45-unit pin zone first —
+        # only when another right-side pin of U actually sits above ey and the horizontal exit
+        # does not slice across inductor L (which frequently shares y == ey to the right of U).
         u_max_x = max(v["x"] for v in points[u_ref].values())
-        en_right_clear_x = max(ex + 60.0, u_max_x + 60.0, l_vo_x + 25.0)
+        has_right_pin_above_en = any(
+            (v["x"] >= v["cx"]) and (v["y"] > ey + 0.5)
+            for v in points[u_ref].values()
+        )
+        en_hits_inductor = (l_sw_x > ex - 5.0) and (
+            min(l_sw_y, l_vo_y) - 15.0 <= ey <= max(l_sw_y, l_vo_y) + 15.0
+        )
+        if has_right_pin_above_en and not en_hits_inductor:
+            en_right_clear_x = max(ex + 60.0, u_max_x + 60.0)
+        else:
+            en_right_clear_x = ex + 10.0
         if en == vin:
             if e_side < 0:
                 wires.append((vin, [(ex, ey), (ex - 15.0, ey), (ex - 15.0, vin_y)]))
