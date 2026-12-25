@@ -16,7 +16,9 @@ import base64
 import csv
 import io
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -93,6 +95,88 @@ def load_syslib_geo_cache(geo_cache_path: Path | None = None) -> dict[str, Any]:
         return {}
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _is_valid_symbol_bbox(bbox: Any) -> bool:
+    if not isinstance(bbox, dict):
+        return False
+    for k in ("minX", "minY", "maxX", "maxY"):
+        if not _is_finite_number(bbox.get(k)):
+            return False
+    min_x, min_y = float(bbox["minX"]), float(bbox["minY"])
+    max_x, max_y = float(bbox["maxX"]), float(bbox["maxY"])
+    return max_x >= min_x and max_y >= min_y and (max_x > min_x or max_y > min_y)
+
+
+def has_valid_syslib_symbol_geometry(symbol: Any) -> bool:
+    """Return True iff `symbol` carries real numeric `bodyBBox`/`fullBBox` AND finite numeric pin `(x, y)` coords."""
+    if not isinstance(symbol, dict):
+        return False
+    if not (_is_valid_symbol_bbox(symbol.get("bodyBBox")) or _is_valid_symbol_bbox(symbol.get("fullBBox"))):
+        return False
+    pins = symbol.get("pins")
+    if not isinstance(pins, list):
+        return False
+    for p in pins:
+        if not isinstance(p, dict):
+            return False
+        if not (_is_finite_number(p.get("x")) and _is_finite_number(p.get("y"))):
+            return False
+    return True
+
+
+def _atomic_replace(src: Path, dst: Path, *, max_attempts: int = 6) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows `WinError 5/32` locks with jittered backoff."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            base = min(0.35, 0.05 * (2**attempt))
+            delay = min(0.35, max(0.05, base * random.uniform(0.7, 1.3)))
+            time.sleep(delay)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in {5, 32} and attempt + 1 < attempts:
+                base = min(0.35, 0.05 * (2**attempt))
+                delay = min(0.35, max(0.05, base * random.uniform(0.7, 1.3)))
+                time.sleep(delay)
+            else:
+                raise
+
+
+def _unique_temp_path(dst: Path) -> Path:
+    return dst.with_name(
+        f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}.{random.randint(100000, 999999)}"
+    )
+
+
+def _atomic_write_text(dst: Path, content: str, *, encoding: str = "utf-8", max_attempts: int = 6) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_temp_path(dst)
+    try:
+        tmp.write_text(content, encoding=encoding)
+        _atomic_replace(tmp, dst, max_attempts=max_attempts)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_bytes(dst: Path, content: bytes, *, max_attempts: int = 6) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_temp_path(dst)
+    try:
+        tmp.write_bytes(content)
+        _atomic_replace(tmp, dst, max_attempts=max_attempts)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
     """Build a `cli-lib.js`-compatible geo-cache record preserving multi-part & catalog metadata."""
     lcsc = str(device.get("lcsc") or device.get("supplierId") or "").strip().upper()
@@ -102,8 +186,10 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
     raw_sym = device.get("symbol") if isinstance(device.get("symbol"), dict) else {}
     raw_fp = device.get("footprint") if isinstance(device.get("footprint"), dict) else {}
 
+    raw_sym_pins = raw_sym.get("pins") if isinstance(raw_sym.get("pins"), list) else None
+    src_pins = raw_sym_pins if raw_sym_pins is not None else (device.get("pins") or [])
     sym_pins_geo: list[dict[str, Any]] = []
-    for p in device.get("pins") or raw_sym.get("pins") or []:
+    for p in src_pins:
         if not isinstance(p, dict):
             continue
         pnum = p.get("num") if p.get("num") is not None else p.get("pinNumber")
@@ -115,6 +201,13 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
             "side": str(p.get("side") or "left"),
             "direction": str(p.get("type") or p.get("direction") or p.get("electricType") or "Undefined"),
         }
+        if _is_finite_number(p.get("x")) and _is_finite_number(p.get("y")):
+            p_out["x"] = float(p["x"])
+            p_out["y"] = float(p["y"])
+        if _is_finite_number(p.get("length")):
+            p_out["length"] = float(p["length"])
+        if _is_finite_number(p.get("rotation")):
+            p_out["rotation"] = float(p["rotation"])
         if p.get("unit_index") is not None:
             p_out["unit_index"] = int(p["unit_index"])
         if p.get("sub_part_name"):
@@ -137,6 +230,12 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
                 pd_out["holeDiameter"] = pd[5]
             pads_geo.append(pd_out)
 
+    sym_payload: dict[str, Any] = {"bbox": raw_sym.get("bbox"), "pins": sym_pins_geo}
+    if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")):
+        sym_payload["bodyBBox"] = dict(raw_sym["bodyBBox"])
+    if _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
+        sym_payload["fullBBox"] = dict(raw_sym["fullBBox"])
+
     sub_parts = list(device.get("sub_parts") or device.get("subParts") or [])
     entry: dict[str, Any] = {
         "key": lcsc or mpn,
@@ -153,7 +252,7 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
         "description": str(device.get("description") or ""),
         "supplierFootprint": str(device.get("supplierFootprint") or fp_title or fp_name),
         "otherProperty": dict(device.get("otherProperty") or {}),
-        "symbol": {"bbox": raw_sym.get("bbox"), "pins": sym_pins_geo},
+        "symbol": sym_payload,
         "footprint": {
             "name": fp_name,
             "title": fp_title,
@@ -175,19 +274,23 @@ def save_syslib_geo_cache_entry(
     device: dict[str, Any],
     *,
     geo_cache_path: Path | None = None,
-) -> Path:
-    """Atomically write a device record into `agent-eda-syslib-geo-cache-v1.json`."""
-    p = get_syslib_geo_cache_path(geo_cache_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    cache = load_syslib_geo_cache(p)
+) -> Path | None:
+    """Atomically write a device record into `agent-eda-syslib-geo-cache-v1.json` iff symbol geometry is complete.
+
+    Refuses to write pinout-only records (missing numeric `bodyBBox`/`fullBBox` or missing/non-finite pin `x`/`y`)
+    so `cli-lib.js` / `build.js` never receives poisoned zero-coordinate symbols; pinout-only hydration belongs
+    strictly in `hydrated_pinouts.json`.
+    """
     entry = _build_syslib_geo_cache_entry(device)
+    if not has_valid_syslib_symbol_geometry(entry.get("symbol")):
+        return None
+    p = get_syslib_geo_cache_path(geo_cache_path)
+    cache = load_syslib_geo_cache(p)
     lcsc_up = str(entry.get("supplierId") or "").upper()
     name_str = str(entry.get("name") or "")
     ck = json.dumps([lcsc_up, name_str, ""], separators=(",", ":"), ensure_ascii=False)
     cache[ck] = entry
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
+    _atomic_write_text(p, json.dumps(cache, ensure_ascii=False), encoding="utf-8")
     return p
 
 
@@ -236,9 +339,7 @@ def save_hydrated_device_pinout(
         "deviceCount": len(devices),
         "devices": devices,
     }
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    _atomic_write_text(p, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if geo_cache_path is not None or cache_path is None:
         save_syslib_geo_cache_entry(device, geo_cache_path=geo_cache_path)
     return p
@@ -408,6 +509,13 @@ def _normalize_single_pin(
         "side": p.get("side") or "left",
         "type": p.get("direction") or p.get("electricType") or p.get("type") or "Undefined",
     }
+    if _is_finite_number(p.get("x")) and _is_finite_number(p.get("y")):
+        pin_out["x"] = float(p["x"])
+        pin_out["y"] = float(p["y"])
+    if _is_finite_number(p.get("length")):
+        pin_out["length"] = float(p["length"])
+    if _is_finite_number(p.get("rotation")):
+        pin_out["rotation"] = float(p["rotation"])
     raw_uidx = unit_index if unit_index is not None else (p.get("unit_index") if p.get("unit_index") is not None else p.get("unitIndex"))
     raw_sp = sub_part_name if sub_part_name else (p.get("sub_part_name") or p.get("subPartName"))
     if raw_uidx is not None:
@@ -654,6 +762,16 @@ def convert_resolved_syslib_to_verified_device(
         "outline": outline,
         "source": "easyeda_sys_lib_live_hydrated",
     }
+    raw_sym = raw_device.get("symbol") if isinstance(raw_device.get("symbol"), dict) else {}
+    if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")) or _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
+        sym_kept: dict[str, Any] = {"pins": pins_out}
+        if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")):
+            sym_kept["bodyBBox"] = dict(raw_sym["bodyBBox"])
+        if _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
+            sym_kept["fullBBox"] = dict(raw_sym["fullBBox"])
+        if raw_sym.get("bbox") is not None:
+            sym_kept["bbox"] = raw_sym["bbox"]
+        out_dev["symbol"] = sym_kept
     if sub_parts_summary:
         out_dev["sub_parts"] = sub_parts_summary
         out_dev["subParts"] = sub_parts_summary
@@ -843,6 +961,8 @@ if (unitUuids.length > 0) {{
       subPartName: entry.name || (g && (g.subPartName || g.name)) || ('Part' + (i + 1)),
       symbolUuid: entry.uuid,
       bbox: (g && g.bbox) || null,
+      bodyBBox: (g && g.bodyBBox) || null,
+      fullBBox: (g && g.fullBBox) || null,
       pins,
     }});
     if (!pins.length) warningsOut.push('Sub-part ' + (i + 1) + ' (' + entry.uuid + ') returned 0 pins.');
@@ -857,6 +977,8 @@ if (unitUuids.length > 0) {{
       subPartName: nm,
       symbolUuid: symUuid,
       bbox: (g && g.bbox) || null,
+      bodyBBox: (g && g.bodyBBox) || null,
+      fullBBox: (g && g.fullBBox) || null,
       pins,
     }});
     if (!pins.length) warningsOut.push('Sub-part ' + (i + 1) + ' (' + nm + ') returned 0 pins.');
@@ -886,6 +1008,8 @@ if (unitUuids.length > 0) {{
         subPartName: nm,
         symbolUuid: symUuid,
         bbox: (gi && gi.bbox) || null,
+        bodyBBox: (gi && gi.bodyBBox) || null,
+        fullBBox: (gi && gi.fullBBox) || null,
         pins: (gi && Array.isArray(gi.pins)) ? gi.pins : [],
       }});
     }}
@@ -895,6 +1019,8 @@ if (unitUuids.length > 0) {{
       subPartName: g0.subPartName || dFull.symbolName || symObj.name || 'Part1',
       symbolUuid: symUuid,
       bbox: g0.bbox || null,
+      bodyBBox: g0.bodyBBox || null,
+      fullBBox: g0.fullBBox || null,
       pins: Array.isArray(g0.pins) ? g0.pins : [],
     }});
   }}
@@ -935,7 +1061,12 @@ return {{
   footprintName: fpTitle || null,
   footprint_title: fpTitle || null,
   subParts: subPartsOut,
-  symbol: {{ pins: mergedPins, bbox: (subPartsOut[0] && subPartsOut[0].bbox) || null }},
+  symbol: {{
+    pins: mergedPins,
+    bbox: (subPartsOut[0] && subPartsOut[0].bbox) || null,
+    bodyBBox: (subPartsOut[0] && subPartsOut[0].bodyBBox) || null,
+    fullBBox: (subPartsOut[0] && subPartsOut[0].fullBBox) || null,
+  }},
   footprint: fp || null,
   warnings: warningsOut,
 }};
@@ -1482,10 +1613,7 @@ def _load_pins_cache() -> dict[str, Any]:
 def _save_pins_cache(cache: dict[str, Any]) -> None:
     p = _pins_cache_path()
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
+        _atomic_write_text(p, json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -1618,7 +1746,10 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                     vdev_p = convert_plugin_jlc_item_to_verified_device(top_p, allow_missing_pads=True)
                     if vdev_p is not None:
                         hyd_path = save_hydrated_device_pinout(vdev_p)
-                        out_p["caches_written"] = [str(hyd_path), str(get_syslib_geo_cache_path())]
+                        written_p = [str(hyd_path)]
+                        if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(vdev_p).get("symbol")):
+                            written_p.append(str(get_syslib_geo_cache_path()))
+                        out_p["caches_written"] = written_p
                     pcache[ident_up] = out_p
                     if out_p["lcsc"]:
                         pcache[out_p["lcsc"].upper()] = out_p
@@ -1652,7 +1783,7 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
                 "pinCount": len(cached.get("pins") or []),
                 "pins": cached.get("pins") or [],
             }
-        # Persist live-queried pinout into BOTH `hydrated_pinouts.json` and `agent-eda-syslib-geo-cache-v1.json`
+        # Persist live-queried pinout into `hydrated_pinouts.json` (and `agent-eda-syslib-geo-cache-v1.json` ONLY if full symbol geometry is present)
         raw_for_dev = dict(val)
         if not raw_for_dev.get("symbol"):
             raw_for_dev["symbol"] = {"pins": out_res["pins"]}
@@ -1663,7 +1794,10 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
         dev_hyd = convert_resolved_syslib_to_verified_device(raw_for_dev, allow_missing_pads=True)
         if dev_hyd is not None:
             hyd_p = save_hydrated_device_pinout(dev_hyd)
-            out_res["caches_written"] = [str(hyd_p), str(get_syslib_geo_cache_path())]
+            written_h = [str(hyd_p)]
+            if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(dev_hyd).get("symbol")):
+                written_h.append(str(get_syslib_geo_cache_path()))
+            out_res["caches_written"] = written_h
         pcache = _load_pins_cache()
         pcache[ident.upper()] = out_res
         if out_res.get("lcsc"):
@@ -1775,9 +1909,7 @@ def _normalize_exported_screenshots(sdir: Path) -> list[dict[str, Any]]:
                         if cand.startswith(b"\x89PNG"):
                             data = cand
             if data is not None:
-                tmp_out = fpath.with_name(f".{fpath.name}.tmp")
-                tmp_out.write_bytes(data)
-                tmp_out.replace(fpath)
+                _atomic_write_bytes(fpath, data)
                 unpacked = True
         except (OSError, zipfile.BadZipFile):
             pass
@@ -2913,10 +3045,7 @@ def export_project_to_epro2_bytes(
         if out_epro2_path is not None:
             raw_bytes = base64.b64decode(b64)
             out_p = out_epro2_path.resolve()
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out_p.with_suffix(out_p.suffix + f".tmp.{os.getpid()}")
-            tmp.write_bytes(raw_bytes)
-            os.replace(tmp, out_p)
+            _atomic_write_bytes(out_p, raw_bytes)
             saved_path = str(out_p)
         return {
             "ok": True,

@@ -24,6 +24,7 @@ from typing import Any
 
 from .eprj3_parser import (
     ParsedPcb,
+    PcbComponent,
     PcbPad,
     active_copper_layers,
     inset_board_polygon,
@@ -265,6 +266,68 @@ def _min_polyline_interior_angle(pts: list[tuple[float, float]]) -> float:
     return best
 
 
+def _is_strict_octilinear_seg(a: tuple[float, float], b: tuple[float, float], eps: float = 1e-3) -> bool:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    adx, ady = abs(dx), abs(dy)
+    if max(adx, ady) < 1e-4:
+        return True
+    return adx < eps or ady < eps or abs(adx - ady) < eps
+
+
+def _nearest_point_on_polyline(
+    poly: list[tuple[float, float]],
+    px: float,
+    py: float,
+) -> tuple[tuple[float, float], int, float]:
+    """Project `(px, py)` orthogonally onto the closest point along any segment interior of `poly`.
+
+    Returns `(projected_xy, segment_index, distance)`.
+    """
+    best_pt = poly[0]
+    best_seg = 0
+    best_d = math.inf
+    for si, (a, b) in enumerate(zip(poly, poly[1:], strict=False)):
+        lx, ly = b[0] - a[0], b[1] - a[1]
+        l2 = lx * lx + ly * ly
+        u = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - a[0]) * lx + (py - a[1]) * ly) / l2))
+        proj = (round(a[0] + u * lx, 3), round(a[1] + u * ly, 3))
+        d = math.hypot(px - proj[0], py - proj[1])
+        if d < best_d:
+            best_d = d
+            best_pt = proj
+            best_seg = si
+    return best_pt, best_seg, best_d
+
+
+def _insert_polyline_t_vertex(
+    poly: list[tuple[float, float]],
+    pt: tuple[float, float],
+    seg_hint: int | None = None,
+) -> list[tuple[float, float]]:
+    """Insert an exact T-junction vertex `pt` onto the segment of `poly` containing it."""
+    if len(poly) < 2:
+        return list(poly)
+    out = list(poly)
+    if seg_hint is not None and 0 <= seg_hint < len(out) - 1:
+        a, b = out[seg_hint], out[seg_hint + 1]
+        if _seg_to_point_dist(a[0], a[1], b[0], b[1], pt[0], pt[1]) <= 0.15:
+            if math.hypot(pt[0] - a[0], pt[1] - a[1]) > 0.05 and math.hypot(pt[0] - b[0], pt[1] - b[1]) > 0.05:
+                out.insert(seg_hint + 1, pt)
+            return out
+    best_si = -1
+    best_d = math.inf
+    for si, (a, b) in enumerate(zip(out, out[1:], strict=False)):
+        d = _seg_to_point_dist(a[0], a[1], b[0], b[1], pt[0], pt[1])
+        if d < best_d:
+            best_d = d
+            best_si = si
+    if best_si >= 0 and best_d <= 0.25:
+        a, b = out[best_si], out[best_si + 1]
+        if math.hypot(pt[0] - a[0], pt[1] - a[1]) > 0.05 and math.hypot(pt[0] - b[0], pt[1] - b[1]) > 0.05:
+            out.insert(best_si + 1, pt)
+    return out
+
+
 def _emit_continuous_tracks(
     net: str,
     layer_id: int,
@@ -322,9 +385,41 @@ class _RiverObstacleIndex:
         self.pad_buckets: dict[tuple[int, int], list[PcbPad]] = {}
         self.trk_buckets: dict[tuple[int, int, int], list[TrackSpec]] = {}
         self.via_buckets: dict[tuple[int, int], list[tuple[float, float, float, float, str]]] = {}
+        self.pad_to_comp: dict[int, PcbComponent] = {}
+        self.pad_elem_to_comp: dict[tuple[str, float, float], PcbComponent] = {}
+        self.pad_min_pitch_map: dict[int, float] = {}
+        self.xtal_nets: set[str] = set()
+        for cl in discover_crystal_clusters(pcb):
+            for kn in ("ic_net_a", "net_a", "ic_net_b", "net_b"):
+                if cl.get(kn):
+                    self.xtal_nets.add(str(cl[kn]))
+        for des_x, comp_x in pcb.components.items():
+            if re.match(r"^[YX]\d+", des_x.strip(), re.IGNORECASE):
+                for p_x in comp_x.pads:
+                    if p_x.net and not _is_power_or_gnd_net(p_x.net, set()):
+                        self.xtal_nets.add(p_x.net)
+        self.xtal_l1_rects: list[tuple[float, float, float, float]] = [
+            reg.bbox
+            for reg in pcb.regions
+            if reg.layer_id in {1, 12}
+            and (reg.name or "").strip().upper().startswith(("XTAL_", "CRYSTAL_"))
+        ]
 
         for comp in pcb.components.values():
-            for p in comp.pads:
+            cpads = comp.pads
+            for i_p, p in enumerate(cpads):
+                self.pad_to_comp[id(p)] = comp
+                self.pad_elem_to_comp[(p.elem_id, p.x, p.y)] = comp
+                best_pitch = 999.0
+                for j_p, q in enumerate(cpads):
+                    if i_p == j_p:
+                        continue
+                    if p.layer_id != 12 and q.layer_id != 12 and p.layer_id != q.layer_id:
+                        continue
+                    dp = math.hypot(p.x - q.x, p.y - q.y)
+                    if 1.0 < dp < best_pitch:
+                        best_pitch = dp
+                self.pad_min_pitch_map[id(p)] = best_pitch
                 m = 35.0
                 for ix in self._brange(p.x - p.width / 2.0 - m, p.x + p.width / 2.0 + m):
                     for iy in self._brange(p.y - p.height / 2.0 - m, p.y + p.height / 2.0 + m):
@@ -338,6 +433,54 @@ class _RiverObstacleIndex:
 
     def _brange(self, lo: float, hi: float) -> range:
         return range(int(math.floor(lo / self.BUCKET)), int(math.floor(hi / self.BUCKET)) + 1)
+
+    def pad_outward_normal_and_pitch(
+        self,
+        pad: PcbPad,
+        fallback_unit: tuple[float, float],
+    ) -> tuple[tuple[float, float], float, bool]:
+        """Compute cardinal outward edge normal `(ex, ey)`, min neighbor pitch, and elongation flag from parent component bbox."""
+        fx, fy = fallback_unit
+        card_fb = (
+            (1.0 if fx >= 0.0 else -1.0, 0.0)
+            if abs(fx) >= abs(fy)
+            else (0.0, 1.0 if fy >= 0.0 else -1.0)
+        )
+        is_elongated = min(pad.width, pad.height) > 0.0 and max(pad.width, pad.height) > min(pad.width, pad.height) * 1.15
+        pitch = self.pad_min_pitch_map.get(id(pad), 999.0)
+        comp = self.pad_to_comp.get(id(pad)) or self.pad_elem_to_comp.get((pad.elem_id, pad.x, pad.y))
+        if comp is None:
+            return card_fb, pitch, is_elongated
+
+        bx0, by0, bx1, by1 = comp.bbox
+        if (bx1 - bx0) <= 1.0 or (by1 - by0) <= 1.0:
+            if comp.pads:
+                bx0 = min(p.x - p.width / 2.0 for p in comp.pads)
+                by0 = min(p.y - p.height / 2.0 for p in comp.pads)
+                bx1 = max(p.x + p.width / 2.0 for p in comp.pads)
+                by1 = max(p.y + p.height / 2.0 for p in comp.pads)
+            else:
+                return card_fb, pitch, is_elongated
+
+        if pad.width > pad.height * 1.15:
+            ex = 1.0 if abs(bx1 - pad.x) <= abs(pad.x - bx0) else -1.0
+            return (ex, 0.0), pitch, True
+        if pad.height > pad.width * 1.15:
+            ey = 1.0 if abs(by1 - pad.y) <= abs(pad.y - by0) else -1.0
+            return (0.0, ey), pitch, True
+
+        # Square/round pad: pick nearest bbox edge unless deep inside a large BGA interior
+        d_edges = [
+            (abs(bx1 - pad.x), (1.0, 0.0)),
+            (abs(pad.x - bx0), (-1.0, 0.0)),
+            (abs(by1 - pad.y), (0.0, 1.0)),
+            (abs(pad.y - by0), (0.0, -1.0)),
+        ]
+        d_min, best_dir = min(d_edges, key=lambda item: item[0])
+        min_span = min(bx1 - bx0, by1 - by0)
+        if min_span > 1.0 and d_min > min_span * 0.25 and len(comp.pads) >= 16:
+            return card_fb, pitch, False
+        return best_dir, pitch, False
 
     def index_track(self, t: TrackSpec) -> None:
         m = t.width / 2.0 + 30.0
@@ -389,6 +532,10 @@ class _RiverObstacleIndex:
             ):
                 rb = reg.bbox
                 if _seg_to_rect_dist(x1, y1, x2, y2, rb[0], rb[1], rb[2], rb[3]) < hw + 5.0:
+                    return False
+        if layer_id == 1 and self.xtal_l1_rects and not (own_nets & self.xtal_nets):
+            for rb in self.xtal_l1_rects:
+                if _seg_to_rect_dist(x1, y1, x2, y2, rb[0], rb[1], rb[2], rb[3]) < hw + 4.0:
                     return False
 
         m = hw + max(clr, p_clr, v_clr) + 20.0
@@ -1017,6 +1164,9 @@ def _build_45deg_accordion_points(
     wave_pitch: float,
     chamfer: float,
     side_sign: float,
+    *,
+    max_preferred_amp: float | None = None,
+    compact: bool = False,
 ) -> tuple[list[tuple[float, float]], float]:
     """Generate compact, strictly 0°/45°/90° chamfered trapezoid trombone waves on one straight segment.
 
@@ -1028,21 +1178,31 @@ def _build_45deg_accordion_points(
 
     # Each bump has 45° entry (c), vertical leg (A-2c), 45° top-left (c), flat cap (flat),
     # 45° top-right (c), vertical leg (A-2c), 45° exit (c), plus inter-bump gap.
-    c = max(2.5, min(chamfer, wave_pitch * 0.18))
-    flat = max(3.0, wave_pitch * 0.25)
+    # Prefer fewer, wider 45° trapezoidal loops over tiny <10 mil micro-jogs while fitting bay span!
+    c = max(2.5 if compact else 3.2, min(chamfer, wave_pitch * 0.20))
+    flat = max(4.0 if compact else 6.5, wave_pitch * (0.25 if compact else 0.30))
     bump_span = 4.0 * c + flat
-    gap_span = max(wave_pitch - bump_span, c * 1.5)
+    gap_span = max(wave_pitch - bump_span, c * (1.5 if compact else 1.8))
     unit_pitch = bump_span + gap_span
     max_bumps = max(1, int((span_len - 4.0) // unit_pitch))
 
     # Exact closed-form per-bump length gain: gain = 2*A - 4*c*(2 - sqrt(2)) = 2*A - 2.34314575*c
     const_loss = 4.0 * c * (2.0 - SQRT2)
-    min_valid_amp = 2.0 * c + 1.0
+    min_valid_amp = 2.0 * c + (1.0 if compact else 1.8)
     min_gain_per_bump = max(1.0, 2.0 * min_valid_amp - const_loss)
 
-    # Pick bump count so amplitude stays compact & well-proportioned
-    n_bumps = min(max_bumps, max(1, int(math.floor(extra_len / min_gain_per_bump))))
-    amp = (extra_len / n_bumps + const_loss) / 2.0
+    if compact:
+        n_bumps = min(max_bumps, max(1, int(math.floor(extra_len / min_gain_per_bump))))
+        amp = (extra_len / n_bumps + const_loss) / 2.0
+    else:
+        amp_cap = max(min_valid_amp + 4.0, max_preferred_amp if max_preferred_amp is not None else 24.0)
+        target_amp = min(amp_cap, max(min_valid_amp + 6.0, 18.0))
+        target_gain_per_bump = max(min_gain_per_bump, 2.0 * target_amp - const_loss)
+        n_bumps = min(max_bumps, max(1, int(math.ceil(extra_len / max(target_gain_per_bump, 12.0)))))
+        amp = (extra_len / n_bumps + const_loss) / 2.0
+        while amp > amp_cap and n_bumps < max_bumps:
+            n_bumps += 1
+            amp = (extra_len / n_bumps + const_loss) / 2.0
     if amp < min_valid_amp:
         # Shrink chamfer gracefully for tiny length deltas so 45° geometry remains exact
         c = max(1.2, (extra_len / n_bumps) / (4.0 * (SQRT2 - 1.0)) * 0.55)
@@ -1150,151 +1310,163 @@ def apply_localized_trombone_bay(
 
     # Compute each lane's lateral coordinate along `N` on this segment
     lane_n_base = [lane_polys[k][best_seg_idx][0] * nx + lane_polys[k][best_seg_idx][1] * ny for k in range(n)]
-    wave_pitch = max(20.0, 2.0 * (width_mil + clearance_mil) + 7.0)
-    chamfer = max(3.0, min(6.5, width_mil * 1.1))
+    wave_pitch_wide = max(26.0, 2.4 * (width_mil + clearance_mil) + 9.0)
+    chamfer_wide = max(3.6, min(7.5, width_mil * 1.3))
+    wave_pitch_compact = max(20.0, 2.0 * (width_mil + clearance_mil) + 7.0)
+    chamfer_compact = max(3.0, min(6.5, width_mil * 1.1))
     own_set = set(nets)
     miter_step = (SQRT2 - 1.0) * pitch_mil
 
-    for side_sign in (1.0, -1.0):
-        # Order lanes from inner side (rank 0) to outer flared side (rank n-1) along `side_sign * N`
-        order = sorted(range(n), key=lambda k: lane_n_base[k] * side_sign)
-        rank_of = {k: r for r, k in enumerate(order)}
-        shifts = [0.0] * n
-        amps = [0.0] * n
-        bay_margin = 14.0
-        max_rank_lead = (n - 1) * miter_step
+    for wave_pitch, chamfer, use_compact in (
+        (wave_pitch_wide, chamfer_wide, False),
+        (wave_pitch_compact, chamfer_compact, True),
+    ):
+        for side_sign in (1.0, -1.0):
+            # Order lanes from inner side (rank 0) to outer flared side (rank n-1) along `side_sign * N`
+            order = sorted(range(n), key=lambda k: lane_n_base[k] * side_sign)
+            rank_of = {k: r for r, k in enumerate(order)}
+            shifts = [0.0] * n
+            amps = [0.0] * n
+            bay_margin = 14.0
+            max_rank_lead = (n - 1) * miter_step
+            amp_budget = max(
+                11.0,
+                min(26.0, (common_span - 2.0 * bay_margin - 2.0 * max_rank_lead - 2.2 * wave_pitch) / max(2.0, 2.1 * n)),
+            )
 
-        # 5 fixed-point iterations converge concentric 45° bay flares + exact accordion amplitudes
-        acc_span = 0.0
-        s_acc_lo = s_lo_common
-        s_acc_hi = s_hi_common
-        for _it in range(5):
-            max_sh_cur = max(shifts)
-            s_acc_lo = s_lo_common + bay_margin + max_sh_cur + max_rank_lead
-            s_acc_hi = s_hi_common - bay_margin - max_sh_cur - max_rank_lead
+            # 5 fixed-point iterations converge concentric 45° bay flares + exact accordion amplitudes
+            acc_span = 0.0
+            s_acc_lo = s_lo_common
+            s_acc_hi = s_hi_common
+            for _it in range(5):
+                max_sh_cur = max(shifts)
+                s_acc_lo = s_lo_common + bay_margin + max_sh_cur + max_rank_lead
+                s_acc_hi = s_hi_common - bay_margin - max_sh_cur - max_rank_lead
+                acc_span = s_acc_hi - s_acc_lo
+                if acc_span < wave_pitch + 6.0:
+                    break
+                est_lens = [raw_lens[k] + 2.0 * (SQRT2 - 1.0) * shifts[k] for k in range(n)]
+                target_l = max(est_lens)
+                cur_env = lane_n_base[order[0]] * side_sign - pitch_mil
+                for k in order:
+                    base_coord = lane_n_base[k] * side_sign
+                    req_shift = max(0.0, (cur_env + pitch_mil) - base_coord)
+                    shifts[k] = req_shift
+                    flared_len = raw_lens[k] + 2.0 * (SQRT2 - 1.0) * req_shift
+                    delta = max(0.0, target_l - flared_len)
+                    if delta > tol_mil * 0.4:
+                        _, amp_k = _build_45deg_accordion_points(
+                            (0.0, 0.0), 1.0, 0.0, 0.0, 1.0, acc_span, delta, wave_pitch, chamfer, 1.0,
+                            max_preferred_amp=amp_budget, compact=use_compact,
+                        )
+                    else:
+                        amp_k = 0.0
+                    amps[k] = amp_k
+                    cur_env = base_coord + req_shift + amp_k
+
+            # Finalize shared inner accordion window from converged `shifts`
+            max_sh = max(shifts)
+            s_acc_lo = s_lo_common + bay_margin + max_sh + max_rank_lead
+            s_acc_hi = s_hi_common - bay_margin - max_sh - max_rank_lead
             acc_span = s_acc_hi - s_acc_lo
             if acc_span < wave_pitch + 6.0:
-                break
-            est_lens = [raw_lens[k] + 2.0 * (SQRT2 - 1.0) * shifts[k] for k in range(n)]
-            target_l = max(est_lens)
-            cur_env = lane_n_base[order[0]] * side_sign - pitch_mil
-            for k in order:
-                base_coord = lane_n_base[k] * side_sign
-                req_shift = max(0.0, (cur_env + pitch_mil) - base_coord)
-                shifts[k] = req_shift
-                flared_len = raw_lens[k] + 2.0 * (SQRT2 - 1.0) * req_shift
-                delta = max(0.0, target_l - flared_len)
-                if delta > tol_mil * 0.4:
-                    _, amp_k = _build_45deg_accordion_points(
-                        (0.0, 0.0), 1.0, 0.0, 0.0, 1.0, acc_span, delta, wave_pitch, chamfer, 1.0
+                continue
+
+            cand_polys: list[list[tuple[float, float]]] = []
+            valid_side = True
+            est_lens_final = [raw_lens[j] + 2.0 * (SQRT2 - 1.0) * shifts[j] for j in range(n)]
+            target_final = max(est_lens_final)
+
+            for k in range(n):
+                p_orig = lane_polys[k]
+                pa = p_orig[best_seg_idx]
+                pb = p_orig[best_seg_idx + 1]
+                sh_k = shifts[k]
+                r_k = rank_of[k]
+                s_top_in = s_acc_lo - r_k * miter_step
+                s_top_out = s_acc_hi + r_k * miter_step
+                entry_s_k = s_top_in - sh_k
+                exit_s_k = s_top_out + sh_k
+                s_rel_in = entry_s_k - lane_s0[k]
+                s_rel_top_in = s_top_in - lane_s0[k]
+                s_rel_acc_lo = s_acc_lo - lane_s0[k]
+                s_rel_top_out = s_top_out - lane_s0[k]
+                s_rel_out = exit_s_k - lane_s0[k]
+                if s_rel_in < 2.0 or (seg_lens[k] - s_rel_out) < 2.0:
+                    valid_side = False
+                    break
+
+                def _seg_pt(
+                    s_val: float,
+                    n_val: float,
+                    _pa: tuple[float, float] = pa,
+                    _side: float = side_sign,
+                ) -> tuple[float, float]:
+                    return (
+                        round(_pa[0] + tx * s_val + nx * (n_val * _side), 3),
+                        round(_pa[1] + ty * s_val + ny * (n_val * _side), 3),
                     )
-                else:
-                    amp_k = 0.0
-                amps[k] = amp_k
-                cur_env = base_coord + req_shift + amp_k
 
-        # Finalize shared inner accordion window from converged `shifts`
-        max_sh = max(shifts)
-        s_acc_lo = s_lo_common + bay_margin + max_sh + max_rank_lead
-        s_acc_hi = s_hi_common - bay_margin - max_sh - max_rank_lead
-        acc_span = s_acc_hi - s_acc_lo
-        if acc_span < wave_pitch + 6.0:
-            continue
+                bay_pts: list[tuple[float, float]] = [pa]
+                if sh_k > 0.2:
+                    bay_pts.append(_seg_pt(s_rel_in, 0.0))
+                    bay_pts.append(_seg_pt(s_rel_top_in, sh_k))
+                bay_pts.append(_seg_pt(s_rel_acc_lo, sh_k))
 
-        cand_polys: list[list[tuple[float, float]]] = []
-        valid_side = True
-        est_lens_final = [raw_lens[j] + 2.0 * (SQRT2 - 1.0) * shifts[j] for j in range(n)]
-        target_final = max(est_lens_final)
-
-        for k in range(n):
-            p_orig = lane_polys[k]
-            pa = p_orig[best_seg_idx]
-            pb = p_orig[best_seg_idx + 1]
-            sh_k = shifts[k]
-            r_k = rank_of[k]
-            s_top_in = s_acc_lo - r_k * miter_step
-            s_top_out = s_acc_hi + r_k * miter_step
-            entry_s_k = s_top_in - sh_k
-            exit_s_k = s_top_out + sh_k
-            s_rel_in = entry_s_k - lane_s0[k]
-            s_rel_top_in = s_top_in - lane_s0[k]
-            s_rel_acc_lo = s_acc_lo - lane_s0[k]
-            s_rel_top_out = s_top_out - lane_s0[k]
-            s_rel_out = exit_s_k - lane_s0[k]
-            if s_rel_in < 2.0 or (seg_lens[k] - s_rel_out) < 2.0:
-                valid_side = False
-                break
-
-            def _seg_pt(
-                s_val: float,
-                n_val: float,
-                _pa: tuple[float, float] = pa,
-                _side: float = side_sign,
-            ) -> tuple[float, float]:
-                return (
-                    round(_pa[0] + tx * s_val + nx * (n_val * _side), 3),
-                    round(_pa[1] + ty * s_val + ny * (n_val * _side), 3),
+                p_acc_start = bay_pts[-1]
+                delta_k = max(0.0, target_final - (raw_lens[k] + 2.0 * (SQRT2 - 1.0) * sh_k))
+                acc_pts, _ = _build_45deg_accordion_points(
+                    p_acc_start, tx, ty, nx, ny, acc_span, delta_k, wave_pitch, chamfer, side_sign,
+                    max_preferred_amp=amp_budget, compact=use_compact,
                 )
+                bay_pts.extend(acc_pts[1:])
+                if sh_k > 0.2:
+                    bay_pts.append(_seg_pt(s_rel_top_out, sh_k))
+                    bay_pts.append(_seg_pt(s_rel_out, 0.0))
+                bay_pts.append(pb)
 
-            bay_pts: list[tuple[float, float]] = [pa]
-            if sh_k > 0.2:
-                bay_pts.append(_seg_pt(s_rel_in, 0.0))
-                bay_pts.append(_seg_pt(s_rel_top_in, sh_k))
-            bay_pts.append(_seg_pt(s_rel_acc_lo, sh_k))
+                new_poly = _merge_collinear_exact(p_orig[:best_seg_idx] + bay_pts + p_orig[best_seg_idx + 2 :])
+                if not all(
+                    obs.seg_clear(u[0], u[1], v[0], v[1], layer_id, width_mil, own_set, clr=clearance_mil)
+                    for u, v in zip(new_poly, new_poly[1:], strict=False)
+                ):
+                    valid_side = False
+                    break
+                cand_polys.append(new_poly)
 
-            p_acc_start = bay_pts[-1]
-            delta_k = max(0.0, target_final - (raw_lens[k] + 2.0 * (SQRT2 - 1.0) * sh_k))
-            acc_pts, _ = _build_45deg_accordion_points(
-                p_acc_start, tx, ty, nx, ny, acc_span, delta_k, wave_pitch, chamfer, side_sign
-            )
-            bay_pts.extend(acc_pts[1:])
-            if sh_k > 0.2:
-                bay_pts.append(_seg_pt(s_rel_top_out, sh_k))
-                bay_pts.append(_seg_pt(s_rel_out, 0.0))
-            bay_pts.append(pb)
+            if not valid_side or len(cand_polys) != n:
+                continue
 
-            new_poly = _merge_collinear_exact(p_orig[:best_seg_idx] + bay_pts + p_orig[best_seg_idx + 2 :])
-            if not all(
-                obs.seg_clear(u[0], u[1], v[0], v[1], layer_id, width_mil, own_set, clr=clearance_mil)
-                for u, v in zip(new_poly, new_poly[1:], strict=False)
-            ):
-                valid_side = False
-                break
-            cand_polys.append(new_poly)
-
-        if not valid_side or len(cand_polys) != n:
-            continue
-
-        # Verify pairwise zero-collision across all N tuned lanes!
-        min_req_cc = width_mil + clearance_mil - 0.15
-        pair_ok = True
-        for i_l in range(n):
-            segs_i = list(zip(cand_polys[i_l], cand_polys[i_l][1:], strict=False))
-            for j_l in range(i_l + 1, n):
-                segs_j = list(zip(cand_polys[j_l], cand_polys[j_l][1:], strict=False))
-                for a1, a2 in segs_i:
-                    for b1, b2 in segs_j:
-                        if _seg_to_seg_dist(a1[0], a1[1], a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]) < min_req_cc:
-                            pair_ok = False
+            # Verify pairwise zero-collision across all N tuned lanes!
+            min_req_cc = width_mil + clearance_mil - 0.15
+            pair_ok = True
+            for i_l in range(n):
+                segs_i = list(zip(cand_polys[i_l], cand_polys[i_l][1:], strict=False))
+                for j_l in range(i_l + 1, n):
+                    segs_j = list(zip(cand_polys[j_l], cand_polys[j_l][1:], strict=False))
+                    for a1, a2 in segs_i:
+                        for b1, b2 in segs_j:
+                            if _seg_to_seg_dist(a1[0], a1[1], a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]) < min_req_cc:
+                                pair_ok = False
+                                break
+                        if not pair_ok:
                             break
                     if not pair_ok:
                         break
                 if not pair_ok:
                     break
-            if not pair_ok:
-                break
 
-        if pair_ok:
-            after_lens = [_polyline_length(p) + fan_extra_lengths[k] for k, p in enumerate(cand_polys)]
-            skew_after = max(after_lens) - min(after_lens)
-            return cand_polys, {
-                "tuned": True,
-                "side": "+N" if side_sign > 0 else "-N",
-                "skew_before_mil": round(skew_before, 2),
-                "skew_after_mil": round(skew_after, 2),
-                "max_length_mil": round(max(after_lens), 2),
-                "min_length_mil": round(min(after_lens), 2),
-            }
+            if pair_ok:
+                after_lens = [_polyline_length(p) + fan_extra_lengths[k] for k, p in enumerate(cand_polys)]
+                skew_after = max(after_lens) - min(after_lens)
+                return cand_polys, {
+                    "tuned": True,
+                    "side": "+N" if side_sign > 0 else "-N",
+                    "skew_before_mil": round(skew_before, 2),
+                    "skew_after_mil": round(skew_after, 2),
+                    "max_length_mil": round(max(after_lens), 2),
+                    "min_length_mil": round(min(after_lens), 2),
+                }
 
     return lane_polys, {
         "tuned": False,
@@ -1341,22 +1513,48 @@ def _connect_river_end(
                 ):
                     return segs, []
 
+    # Compute per-pad outward edge normal from parent component bbox so elongated / fine-pitch
+    # LQFP/QFN pads ALWAYS escape straight outward before turning 45° or dropping a stagger via!
+    (ex, ey), pad_pitch, is_elongated = obs.pad_outward_normal_and_pitch(pad, flow_unit)
+    enx, eny = -ey, ex
+    need_straight_stub = is_elongated or (pad_pitch <= 25.0)
+    esc_len = max(pad.width, pad.height) / 2.0 + 6.0
+    esc_pt = (round(pad.x + ex * esc_len, 3), round(pad.y + ey * esc_len, 3))
+
+    def _pad_to_target_polys(target_pt: tuple[float, float], sf_order: tuple[bool, ...] = (False, True)) -> list[list[tuple[float, float]]]:
+        polys_out: list[list[tuple[float, float]]] = []
+        if need_straight_stub:
+            # Skip hairpin straight back over own pad axis
+            tdx, tdy = target_pt[0] - esc_pt[0], target_pt[1] - esc_pt[1]
+            if tdx * ex + tdy * ey < -1.0 and abs(tdx * enx + tdy * eny) < 1.0:
+                return []
+            for sf_i in sf_order:
+                br_e = _octilinear_bridge(esc_pt, target_pt, straight_first=sf_i)
+                polys_out.append(_merge_collinear_exact([(pad.x, pad.y), esc_pt, *br_e[1:]]))
+        else:
+            for sf_i in sf_order:
+                polys_out.append(_octilinear_bridge((pad.x, pad.y), target_pt, straight_first=sf_i))
+        return polys_out
+
     # Case 1: Pad already accessible on `river_lid` (or THT layer 12) -> 0 vias!
     if pad.layer_id in {river_lid, 12}:
-        for sf in (False, True):
-            pts = _octilinear_bridge((pad.x, pad.y), lane_pt, straight_first=sf)
+        for pts in _pad_to_target_polys(lane_pt, (False, True)):
             segs = _emit_continuous_tracks(net, river_lid, pts, width, locked)
             if segs and all(
                 obs.seg_clear(s.x1, s.y1, s.x2, s.y2, river_lid, width, {net}, clr=fab_clr, pad_clr=fab_clr, via_clr=clr)
                 for s in segs
             ):
                 return segs, []
-        # Try gentle 45° elbow shifted slightly along flow_unit
+        # Try gentle 45° elbow shifted along outward edge normal first, then flow_unit
         fx, fy = flow_unit
-        for step in (12.0, 22.0, -12.0):
-            mid = (round(pad.x + fx * step, 3), round(pad.y + fy * step, 3))
+        elbow_dirs = ((ex, ey, esc_len + 12.0), (ex, ey, esc_len + 24.0), (fx, fy, 12.0), (fx, fy, 22.0), (fx, fy, -12.0))
+        for ux_e, uy_e, step in elbow_dirs:
+            mid = (round(pad.x + ux_e * step, 3), round(pad.y + uy_e * step, 3))
+            if need_straight_stub and (mid[0] - pad.x) * ex + (mid[1] - pad.y) * ey < esc_len - 0.5:
+                continue
             for sf in (False, True):
-                pts = _merge_collinear_exact([(pad.x, pad.y), mid, *_octilinear_bridge(mid, lane_pt, straight_first=sf)[1:]])
+                prefix = [(pad.x, pad.y), esc_pt, mid] if need_straight_stub else [(pad.x, pad.y), mid]
+                pts = _merge_collinear_exact([*prefix, *_octilinear_bridge(mid, lane_pt, straight_first=sf)[1:]])
                 pts = _enforce_octilinear(pts, straight_first=sf)
                 segs = _emit_continuous_tracks(net, river_lid, pts, width, locked)
                 if segs and all(
@@ -1368,60 +1566,122 @@ def _connect_river_end(
 
     # Case 2: Outer SMD pad -> inner river layer `river_lid` via 1 pad-side staggered via + inner 45° waterfall!
     fx, fy = flow_unit
-    nx, ny = -fy, fx
     min_via_cc = max(via_od + clr + 1.0, via_drill + hole_gap + 1.0)
     pad_standoff = max(pad.width, pad.height) / 2.0 + via_od / 2.0 + clr + 6.0
 
-    # Place via directly in front of the IC pad (spacious pad pitch -> zero outer-layer crossings!),
-    # staggering into 2 rows only if pads are tighter than `min_via_cc`, then fan-in on empty inner `river_lid`!
-    stagger_row = lane_idx % 2
+    # Place via along the pad's own outward edge normal `(ex, ey)`, staggering into 2-3 chevron rows
+    # when pads are tighter than `min_via_cc`, then fan-in on empty inner `river_lid`!
+    n_stag_rows = 3 if pad_pitch < min_via_cc * 0.55 else 2
+    stagger_row = lane_idx % n_stag_rows
     stagger_step = max(16.0, min_via_cc + 2.0)
 
-    # Compute waterfall inner-layer 45° bend point so adjacent 45° diagonals stay strictly parallel!
+    # Compute strictly octilinear (`0° / 45° / 90° / 135°`) inner-layer waterfall candidates!
+    # Snaps flow_unit to exact cardinal/45° geometry so continuous angles like `166.1°` or `31.1°` NEVER occur.
     def _build_waterfall_candidates(vx: float, vy: float) -> list[list[tuple[float, float]]]:
         cands_wf: list[list[tuple[float, float]]] = []
-        # Distance from outer edge of the bundle drives waterfall stair ordering (outermost bends earliest!)
         dist_from_edge = min(lane_idx, max(0, n_lanes - 1 - lane_idx))
-        axial_span = (lane_pt[0] - vx) * fx + (lane_pt[1] - vy) * fy
-        lat_delta = (lane_pt[0] - vx) * nx + (lane_pt[1] - vy) * ny
-        abs_lat = abs(lat_delta)
-        if axial_span > abs_lat + 4.0 and abs_lat >= 0.5:
-            # Waterfall lead: outer lanes bend early, inner lanes step further forward by `dist_from_edge * lead_step`
-            lead_step = max(pitch * 1.15, width + clr + 4.0)
-            lead_wf = min(axial_span - abs_lat - 1.0, max(2.0, dist_from_edge * lead_step))
-            if lead_wf >= 0.5:
-                m1 = (round(vx + fx * lead_wf, 3), round(vy + fy * lead_wf, 3))
-                m2 = (
-                    round(m1[0] + fx * abs_lat + nx * lat_delta, 3),
-                    round(m1[1] + fy * abs_lat + ny * lat_delta, 3),
-                )
-                cands_wf.append(_merge_collinear_exact([(vx, vy), m1, m2, lane_pt]))
-        # Standard diag-first and straight-first 45° bridges
-        cands_wf.append(_octilinear_bridge((vx, vy), lane_pt, straight_first=False))
-        cands_wf.append(_octilinear_bridge((vx, vy), lane_pt, straight_first=True))
+        lead_step = max(pitch * 1.15, width + clr + 4.0)
+        dx_tot = round(lane_pt[0] - vx, 3)
+        dy_tot = round(lane_pt[1] - vy, 3)
+
+        # 0) Outward-edge-normal-first L-turn waterfall (for 90° multi-edge LQFP/QFN buses):
+        # Step straight outward along `(ex, ey)` past all sibling staggered vias BEFORE turning 45° into `lane_pt`!
+        adx, ady = abs(dx_tot), abs(dy_tot)
+        sx_d = 1.0 if dx_tot >= 0.0 else -1.0
+        sy_d = 1.0 if dy_tot >= 0.0 else -1.0
+        if abs(ex * fx + ey * fy) < 0.72:
+            if abs(ey) > 0.5 and dy_tot * ey > 4.0 and adx >= 0.5:
+                for bev_raw in (min(adx, ady, max(12.0, pitch * 1.2)), min(adx, ady, 24.0), min(adx, ady)):
+                    bev = round(bev_raw, 3)
+                    v_leg = round(ady - bev, 3)
+                    if v_leg >= 0.5:
+                        m1_l = (round(vx, 3), round(vy + ey * v_leg, 3))
+                        m2_l = (round(vx + sx_d * bev, 3), round(lane_pt[1], 3))
+                        cand_l = _merge_collinear_exact([(vx, vy), m1_l, m2_l, lane_pt])
+                        if all(_is_strict_octilinear_seg(a, b) for a, b in zip(cand_l, cand_l[1:], strict=False)):
+                            cands_wf.append(cand_l)
+            elif abs(ex) > 0.5 and dx_tot * ex > 4.0 and ady >= 0.5:
+                for bev_raw in (min(adx, ady, max(12.0, pitch * 1.2)), min(adx, ady, 24.0), min(adx, ady)):
+                    bev = round(bev_raw, 3)
+                    h_leg = round(adx - bev, 3)
+                    if h_leg >= 0.5:
+                        m1_l = (round(vx + ex * h_leg, 3), round(vy, 3))
+                        m2_l = (round(lane_pt[0], 3), round(vy + sy_d * bev, 3))
+                        cand_l = _merge_collinear_exact([(vx, vy), m1_l, m2_l, lane_pt])
+                        if all(_is_strict_octilinear_seg(a, b) for a, b in zip(cand_l, cand_l[1:], strict=False)):
+                            cands_wf.append(cand_l)
+
+        # 1) Exact cardinal-aligned waterfall (H -> 45° -> H or V -> 45° -> V)
+        if abs(fx) >= abs(fy):
+            cfx = 1.0 if (fx > 0.0 or (fx == 0.0 and dx_tot >= 0.0)) else -1.0
+            axial_c = dx_tot * cfx
+            abs_lat_c = abs(dy_tot)
+            if axial_c > abs_lat_c + 4.0 and abs_lat_c >= 0.5:
+                lead_wf = round(min(axial_c - abs_lat_c - 1.0, max(2.0, dist_from_edge * lead_step)), 3)
+                if lead_wf >= 0.5:
+                    m1 = (round(vx + cfx * lead_wf, 3), round(vy, 3))
+                    m2 = (round(m1[0] + cfx * abs_lat_c, 3), round(lane_pt[1], 3))
+                    cand_c = _merge_collinear_exact([(vx, vy), m1, m2, lane_pt])
+                    if all(_is_strict_octilinear_seg(a, b) for a, b in zip(cand_c, cand_c[1:], strict=False)):
+                        cands_wf.append(cand_c)
+        else:
+            cfy = 1.0 if (fy > 0.0 or (fy == 0.0 and dy_tot >= 0.0)) else -1.0
+            axial_c = dy_tot * cfy
+            abs_lat_c = abs(dx_tot)
+            if axial_c > abs_lat_c + 4.0 and abs_lat_c >= 0.5:
+                lead_wf = round(min(axial_c - abs_lat_c - 1.0, max(2.0, dist_from_edge * lead_step)), 3)
+                if lead_wf >= 0.5:
+                    m1 = (round(vx, 3), round(vy + cfy * lead_wf, 3))
+                    m2 = (round(lane_pt[0], 3), round(m1[1] + cfy * abs_lat_c, 3))
+                    cand_c = _merge_collinear_exact([(vx, vy), m1, m2, lane_pt])
+                    if all(_is_strict_octilinear_seg(a, b) for a, b in zip(cand_c, cand_c[1:], strict=False)):
+                        cands_wf.append(cand_c)
+
+        # 2) Exact 45°-diagonal-aligned waterfall (45° -> H/V -> 45°) for diagonal buses
+        diag_tot = min(adx, ady)
+        straight_rem = abs(adx - ady)
+        if diag_tot > 4.0 and straight_rem >= 0.5 and min(abs(fx), abs(fy)) >= 0.35:
+            d1 = round(min(diag_tot - 1.0, max(2.0, dist_from_edge * lead_step * 0.7071)), 3)
+            if d1 >= 0.5:
+                m1_d = (round(vx + sx_d * d1, 3), round(vy + sy_d * d1, 3))
+                if adx > ady:
+                    m2_d = (round(m1_d[0] + sx_d * straight_rem, 3), m1_d[1])
+                else:
+                    m2_d = (m1_d[0], round(m1_d[1] + sy_d * straight_rem, 3))
+                cand_d = _merge_collinear_exact([(vx, vy), m1_d, m2_d, lane_pt])
+                if all(_is_strict_octilinear_seg(a, b) for a, b in zip(cand_d, cand_d[1:], strict=False)):
+                    cands_wf.append(cand_d)
+
+        # 3) Standard diag-first and straight-first exact 45° bridges
+        for sf_b in (False, True):
+            br_b = _octilinear_bridge((vx, vy), lane_pt, straight_first=sf_b)
+            if all(_is_strict_octilinear_seg(a, b) for a, b in zip(br_b, br_b[1:], strict=False)):
+                cands_wf.append(br_b)
         return cands_wf
 
-    # Candidate via anchors: pad-side direct (row 0 / staggered row 1) first, then lane-side fallback
-    via_cands: list[tuple[float, float]] = [
-        (round(pad.x + fx * pad_standoff, 3), round(pad.y + fy * pad_standoff, 3)),
-        (round(pad.x + fx * (pad_standoff + stagger_row * stagger_step), 3), round(pad.y + fy * (pad_standoff + stagger_row * stagger_step), 3)),
-        (round(pad.x + fx * (pad_standoff + stagger_step), 3), round(pad.y + fy * (pad_standoff + stagger_step), 3)),
-        (round(lane_pt[0], 3), round(lane_pt[1], 3)),
-    ]
-    for df in (pad_standoff + 18.0, pad_standoff + 36.0, pad_standoff - 10.0):
-        if df < pad_standoff * 0.7:
+    # Candidate via anchors along pad outward edge normal `(ex, ey)` first (staggered when tight pitch), then lane_pt fallback
+    tight_stagger = pad_pitch < min_via_cc + 1.0
+    via_cands_raw: list[tuple[float, float]] = []
+    if tight_stagger:
+        via_cands_raw.append((round(pad.x + ex * (pad_standoff + stagger_row * stagger_step), 3), round(pad.y + ey * (pad_standoff + stagger_row * stagger_step), 3)))
+    via_cands_raw.append((round(pad.x + ex * pad_standoff, 3), round(pad.y + ey * pad_standoff, 3)))
+    for r_i in range(1, n_stag_rows + 1):
+        via_cands_raw.append((round(pad.x + ex * (pad_standoff + r_i * stagger_step), 3), round(pad.y + ey * (pad_standoff + r_i * stagger_step), 3)))
+    for df in (pad_standoff + 18.0, pad_standoff + 36.0, pad_standoff + 54.0, pad_standoff - 10.0):
+        if df < max(esc_len, pad_standoff * 0.7):
             continue
         for dn in (0.0, 10.0, -10.0, 20.0, -20.0):
-            via_cands.append((round(pad.x + fx * df + nx * dn, 3), round(pad.y + fy * df + ny * dn, 3)))
+            via_cands_raw.append((round(pad.x + ex * df + enx * dn, 3), round(pad.y + ey * df + eny * dn, 3)))
+    via_cands_raw.append((round(lane_pt[0], 3), round(lane_pt[1], 3)))
+    via_cands = list(dict.fromkeys(via_cands_raw))
 
     p_lid = pad.layer_id
     for vx, vy in via_cands:
         if not obs.via_clear(vx, vy, via_od, via_drill, {net}, clr=clr, hole_gap=hole_gap, layers=allowed_layers):
             continue
-        # Outer-layer stub: pad -> via (short & straight on crowded outer layer!)
+        # Outer-layer stub: pad -> via (straight outward escape stub FIRST for elongated/fine-pitch pads!)
         s1_ok: list[TrackSpec] | None = None
-        for sf1 in (True, False):
-            pts1 = _octilinear_bridge((pad.x, pad.y), (vx, vy), straight_first=sf1)
+        for pts1 in _pad_to_target_polys((vx, vy), (True, False)):
             segs1 = _emit_continuous_tracks(net, p_lid, pts1, width, locked)
             if segs1 and all(
                 obs.seg_clear(s.x1, s.y1, s.x2, s.y2, p_lid, width, {net}, clr=fab_clr, pad_clr=fab_clr, via_clr=clr)
@@ -1490,10 +1750,16 @@ def route_master_bus_rivers(
             if p.net:
                 pads_by_net[p.net].append(p)
 
-    # Map existing pre-routed vias (e.g. BGA fanout portals) by net
+    # Map existing pre-routed tracks & vias (e.g. BGA fanout portals) by net
+    base_tracks_by_net: dict[str, list[TrackSpec]] = collections.defaultdict(list)
+    for bt in base_tracks:
+        if bt.net:
+            base_tracks_by_net[bt.net].append(bt)
+    base_vias_by_net: dict[str, list[ViaSpec]] = collections.defaultdict(list)
     pre_vias_by_net: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
     for v in base_vias:
         if v.net:
+            base_vias_by_net[v.net].append(v)
             pre_vias_by_net[v.net].append((v.x, v.y))
 
     excluded = set(exclude_nets or ())
@@ -1585,244 +1851,390 @@ def route_master_bus_rivers(
         # 1D zero-crossover planar ordering (bundles diff pairs!)
         bus_items, inversions = order_bus_nets_planar(oriented)
         n_lanes = len(bus_items)
-        bundle_w = (n_lanes - 1) * pitch + w
-
         s_cx = sum(it[1].x for it in bus_items) / n_lanes
         s_cy = sum(it[1].y for it in bus_items) / n_lanes
         e_cx = sum(it[2].x for it in bus_items) / n_lanes
         e_cy = sum(it[2].y for it in bus_items) / n_lanes
         flow_d = max(1e-3, math.hypot(e_cx - s_cx, e_cy - s_cy))
         fux, fuy = (e_cx - s_cx) / flow_d, (e_cy - s_cy) / flow_d
-
-        # Pull centerline endpoints inward so pad-side vias + 45° inner-layer waterfall fan-in fit cleanly!
         lnx_f, lny_f = -fuy, fux
-        max_lat_delta = max(
-            max(
-                abs(((it[1].x - s_cx) * lnx_f + (it[1].y - s_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * pitch),
-                abs(((it[2].x - e_cx) * lnx_f + (it[2].y - e_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * pitch),
-            )
-            for k, it in enumerate(bus_items)
-        )
         needs_vias = any(it[1].layer_id not in {lid, 12} or it[2].layer_id not in {lid, 12} for it in bus_items)
-        waterfall_room = max_lat_delta + (0.5 * n_lanes * pitch * 0.65) + (55.0 if needs_vias else 28.0)
-        trim = min(max(65.0 if needs_vias else 40.0, waterfall_room), flow_d * 0.28)
-        spine_s = (round(s_cx + fux * trim, 3), round(s_cy + fuy * trim, 3))
-        spine_e = (round(e_cx - fux * trim, 3), round(e_cy - fuy * trim, 3))
-
-        # Plan 1 wide bundle centerline on dedicated layer `lid`
         own_river_nets = set(valid_nets)
-        if spec.waypoints_mil:
-            raw_wp = [spine_s, *[(round(x, 3), round(y, 3)) for x, y in spec.waypoints_mil], spine_e]
-            centerline: list[tuple[float, float]] | None = _bevel_90deg_centerline(
-                _enforce_octilinear(raw_wp), bundle_w, obs=obs, layer_id=lid, own_nets=own_river_nets, clr=eff_clr
-            )
-        else:
-            centerline = plan_river_centerline_astar(
-                obs,
-                spine_s,
-                spine_e,
-                lid,
-                bundle_w,
-                own_river_nets,
-                clr=eff_clr,
-                grid_mil=max(20.0, min(36.0, bundle_w * 0.22)),
-                deadline=total_deadline,
-            )
 
-        if not centerline or len(centerline) < 2:
-            river_reports.append(
-                {
-                    "river": spec.name,
-                    "layer_id": lid,
-                    "routed_nets": 0,
-                    "total_nets": len(valid_nets),
-                    "rolled_back": True,
-                    "reason": "no_clear_bundle_corridor",
-                }
-            )
-            continue
+        pitch_cands: list[float] = [pitch]
+        if pitch < 12.0:
+            pitch_cands.append(round(max(pitch + 2.5, 13.0), 2))
 
-        # Extrude N equidistant mitered 45° parallel ribbon lanes
-        lane_polys = extrude_mitered_45deg_ribbon(centerline, n_lanes, pitch)
-        if len(lane_polys) != n_lanes:
-            river_reports.append(
-                {"river": spec.name, "layer_id": lid, "routed_nets": 0, "total_nets": len(valid_nets), "rolled_back": True, "reason": "ribbon_extrude_failed"}
-            )
-            continue
-
-        # Work on a transactional obstacle copy so rollback is 100% atomic!
-        tx_obs = _RiverObstacleIndex(
-            pcb,
-            base_tracks + committed_tracks,
-            base_vias + committed_vias,
-            edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
-        )
-
-        # First pass: connect fan-in/fan-out at both ends to measure true per-net fan lengths
-        start_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
-        end_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
-        extra_conns: list[tuple[list[TrackSpec], list[ViaSpec]]] = []
-        fan_lengths: list[float] = []
-
-        # Reserve lane trunks temporarily on a fan-stage obstacle map so fan stubs never cross sibling trunks
-        fan_obs = _RiverObstacleIndex(
-            pcb,
-            base_tracks + committed_tracks,
-            base_vias + committed_vias,
-            edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
-        )
-        for k_l, (net_k, _pa, _pb, _ex) in enumerate(bus_items):
-            for t_tr in _emit_continuous_tracks(net_k, lid, lane_polys[k_l], w, spec.lock_tracks):
-                fan_obs.index_track(t_tr)
-
-        for k_l, (net_k, pa, pb, extras) in enumerate(bus_items):
-            lp = lane_polys[k_l]
-            portals_k = pre_vias_by_net.get(net_k)
-            c_s = _connect_river_end(
-                fan_obs, net_k, pa, lp[0], (fux, fuy), k_l, n_lanes, lid,
-                w, pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
-                existing_portals=portals_k,
-            )
-            if c_s is not None:
-                for t_s in c_s[0]:
-                    fan_obs.index_track(t_s)
-                for v_s in c_s[1]:
-                    fan_obs.index_via(v_s.x, v_s.y, v_s.via_d, v_s.hole_d, v_s.net)
-            c_e = _connect_river_end(
-                fan_obs, net_k, pb, lp[-1], (-fux, -fuy), k_l, n_lanes, lid,
-                w, pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
-                existing_portals=portals_k,
-            )
-            if c_e is not None:
-                for t_e in c_e[0]:
-                    fan_obs.index_track(t_e)
-                for v_e in c_e[1]:
-                    fan_obs.index_via(v_e.x, v_e.y, v_e.via_d, v_e.hole_d, v_e.net)
-            ex_t: list[TrackSpec] = []
-            ex_v: list[ViaSpec] = []
-            for ep in extras:
-                best_pt = min(lp, key=lambda pt: math.hypot(pt[0] - ep.x, pt[1] - ep.y))
-                c_ex = _connect_river_end(
-                    fan_obs, net_k, ep, best_pt, (fux, fuy), k_l, n_lanes, lid,
-                    w, pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
+        best_att: dict[str, Any] | None = None
+        for p_idx, cur_pitch in enumerate(pitch_cands):
+            if p_idx > 0 and monotonic() >= total_deadline:
+                break
+            bundle_w = (n_lanes - 1) * cur_pitch + w
+            max_lat_delta = max(
+                max(
+                    abs(((it[1].x - s_cx) * lnx_f + (it[1].y - s_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * cur_pitch),
+                    abs(((it[2].x - e_cx) * lnx_f + (it[2].y - e_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * cur_pitch),
                 )
-                if c_ex is not None:
-                    ex_t.extend(c_ex[0])
-                    ex_v.extend(c_ex[1])
-            start_conns.append(c_s)
-            end_conns.append(c_e)
-            extra_conns.append((ex_t, ex_v))
-            fl = 0.0
-            if c_s is not None:
-                fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_s[0])
-            if c_e is not None:
-                fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_e[0])
-            fan_lengths.append(fl)
-
-        # Optional Stage 5: Centralized Localized 45° Trombone Tuning Bay
-        tuning_report: dict[str, Any] = {"tuned": False}
-        if (
-            spec.length_match_tol_mil is not None
-            and spec.length_match_tol_mil > 0.0
-            and all(c is not None for c in start_conns)
-            and all(c is not None for c in end_conns)
-        ):
-            lane_polys, tuning_report = apply_localized_trombone_bay(
-                lane_polys,
-                fan_lengths,
-                obs,
-                lid,
-                [it[0] for it in bus_items],
-                w,
-                pitch,
-                eff_clr,
-                spec.length_match_tol_mil,
+                for k, it in enumerate(bus_items)
             )
+            waterfall_room = max_lat_delta + (0.5 * n_lanes * cur_pitch * 0.65) + (55.0 if needs_vias else 28.0)
+            trim = min(max(65.0 if needs_vias else 40.0, waterfall_room), flow_d * 0.28)
+            spine_sx, spine_sy = s_cx + fux * trim, s_cy + fuy * trim
+            spine_ex, spine_ey = e_cx - fux * trim, e_cy - fuy * trim
 
-        # Final atomic validation & commit of every lane
+            # For 90° L-turn multi-edge LQFP/QFN buses, clear the pad-side staggered via field along
+            # each endpoint's average outward edge normal so ribbon lanes never cut across sibling vias!
+            s_norms = [obs.pad_outward_normal_and_pitch(it[1], (fux, fuy))[0] for it in bus_items]
+            s_ex_avg = sum(v[0] for v in s_norms) / n_lanes
+            s_ey_avg = sum(v[1] for v in s_norms) / n_lanes
+            s_nl = math.hypot(s_ex_avg, s_ey_avg)
+            if s_nl > 0.75:
+                s_ex_u, s_ey_u = s_ex_avg / s_nl, s_ey_avg / s_nl
+                s_dot = s_ex_u * fux + s_ey_u * fuy
+                if -0.35 <= s_dot < 0.65:
+                    s_reach = max(max(it[1].width, it[1].height) * 0.5 for it in bus_items) + (vd * 2.0 + eff_clr + 38.0 if needs_vias else 24.0) + 0.55 * bundle_w
+                    cur_s_proj = (spine_sx - s_cx) * s_ex_u + (spine_sy - s_cy) * s_ey_u
+                    if cur_s_proj < s_reach:
+                        shift_s = s_reach - cur_s_proj
+                        if obs.point_in_board(spine_sx + s_ex_u * shift_s, spine_sy + s_ey_u * shift_s, bundle_w * 0.5):
+                            spine_sx += s_ex_u * shift_s
+                            spine_sy += s_ey_u * shift_s
+
+            e_norms = [obs.pad_outward_normal_and_pitch(it[2], (-fux, -fuy))[0] for it in bus_items]
+            e_ex_avg = sum(v[0] for v in e_norms) / n_lanes
+            e_ey_avg = sum(v[1] for v in e_norms) / n_lanes
+            e_nl = math.hypot(e_ex_avg, e_ey_avg)
+            if e_nl > 0.75:
+                e_ex_u, e_ey_u = e_ex_avg / e_nl, e_ey_avg / e_nl
+                e_dot = e_ex_u * (-fux) + e_ey_u * (-fuy)
+                if -0.35 <= e_dot < 0.65:
+                    e_reach = max(max(it[2].width, it[2].height) * 0.5 for it in bus_items) + (vd * 2.0 + eff_clr + 38.0 if needs_vias else 24.0) + 0.55 * bundle_w
+                    cur_e_proj = (spine_ex - e_cx) * e_ex_u + (spine_ey - e_cy) * e_ey_u
+                    if cur_e_proj < e_reach:
+                        shift_e = e_reach - cur_e_proj
+                        if obs.point_in_board(spine_ex + e_ex_u * shift_e, spine_ey + e_ey_u * shift_e, bundle_w * 0.5):
+                            spine_ex += e_ex_u * shift_e
+                            spine_ey += e_ey_u * shift_e
+
+            spine_s = (round(spine_sx, 3), round(spine_sy, 3))
+            spine_e = (round(spine_ex, 3), round(spine_ey, 3))
+
+            if spec.waypoints_mil:
+                wp_list = [(round(x, 3), round(y, 3)) for x, y in spec.waypoints_mil]
+                if len(wp_list) >= 2:
+                    d_fwd = math.hypot(wp_list[0][0] - s_cx, wp_list[0][1] - s_cy) + math.hypot(wp_list[-1][0] - e_cx, wp_list[-1][1] - e_cy)
+                    d_rev = math.hypot(wp_list[0][0] - e_cx, wp_list[0][1] - e_cy) + math.hypot(wp_list[-1][0] - s_cx, wp_list[-1][1] - s_cy)
+                    if d_rev < d_fwd:
+                        wp_list.reverse()
+                raw_wp = [spine_s, *wp_list, spine_e]
+                centerline: list[tuple[float, float]] | None = _bevel_90deg_centerline(
+                    _enforce_octilinear(raw_wp), bundle_w, obs=obs, layer_id=lid, own_nets=own_river_nets, clr=eff_clr
+                )
+            else:
+                centerline = plan_river_centerline_astar(
+                    obs,
+                    spine_s,
+                    spine_e,
+                    lid,
+                    bundle_w,
+                    own_river_nets,
+                    clr=eff_clr,
+                    grid_mil=max(20.0, min(36.0, bundle_w * 0.22)),
+                    deadline=total_deadline,
+                )
+
+            if not centerline or len(centerline) < 2:
+                att_res: dict[str, Any] = {
+                    "ok": False,
+                    "reason": "no_clear_bundle_corridor",
+                    "pitch": cur_pitch,
+                    "routed_indices": [],
+                    "routed": [],
+                    "tracks_by_k": {},
+                    "vias_by_k": {},
+                    "tuning": {"tuned": False},
+                }
+            else:
+                lane_polys = extrude_mitered_45deg_ribbon(centerline, n_lanes, cur_pitch)
+                if len(lane_polys) != n_lanes:
+                    att_res = {
+                        "ok": False,
+                        "reason": "ribbon_extrude_failed",
+                        "pitch": cur_pitch,
+                        "routed_indices": [],
+                        "routed": [],
+                        "tracks_by_k": {},
+                        "vias_by_k": {},
+                        "tuning": {"tuned": False},
+                    }
+                else:
+                    tx_obs = _RiverObstacleIndex(
+                        pcb,
+                        base_tracks + committed_tracks,
+                        base_vias + committed_vias,
+                        edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
+                    )
+
+                    start_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
+                    end_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
+                    extra_conns: list[tuple[list[TrackSpec], list[ViaSpec], list[tuple[tuple[float, float], int]]]] = []
+                    fan_lengths: list[float] = []
+
+                    fan_obs = _RiverObstacleIndex(
+                        pcb,
+                        base_tracks + committed_tracks,
+                        base_vias + committed_vias,
+                        edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
+                    )
+                    for k_l, (net_k, _pa, _pb, _ex) in enumerate(bus_items):
+                        for t_tr in _emit_continuous_tracks(net_k, lid, lane_polys[k_l], w, spec.lock_tracks):
+                            fan_obs.index_track(t_tr)
+
+                    for k_l, (net_k, pa, pb, extras) in enumerate(bus_items):
+                        lp = lane_polys[k_l]
+                        portals_k = pre_vias_by_net.get(net_k)
+                        portals_s: list[tuple[float, float]] | None = None
+                        portals_e: list[tuple[float, float]] | None = None
+                        if portals_k:
+                            portals_s = [
+                                pt for pt in portals_k
+                                if math.hypot(pt[0] - pa.x, pt[1] - pa.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
+                                and all(math.hypot(pt[0] - pa.x, pt[1] - pa.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
+                            ] or None
+                            portals_e = [
+                                pt for pt in portals_k
+                                if math.hypot(pt[0] - pb.x, pt[1] - pb.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
+                                and all(math.hypot(pt[0] - pb.x, pt[1] - pb.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
+                            ] or None
+
+                        c_s = _connect_river_end(
+                            fan_obs, net_k, pa, lp[0], (fux, fuy), k_l, n_lanes, lid,
+                            w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
+                            existing_portals=portals_s,
+                        )
+                        if c_s is not None:
+                            for t_s in c_s[0]:
+                                fan_obs.index_track(t_s)
+                            for v_s in c_s[1]:
+                                fan_obs.index_via(v_s.x, v_s.y, v_s.via_d, v_s.hole_d, v_s.net)
+                        c_e = _connect_river_end(
+                            fan_obs, net_k, pb, lp[-1], (-fux, -fuy), k_l, n_lanes, lid,
+                            w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
+                            existing_portals=portals_e,
+                        )
+                        if c_e is not None:
+                            for t_e in c_e[0]:
+                                fan_obs.index_track(t_e)
+                            for v_e in c_e[1]:
+                                fan_obs.index_via(v_e.x, v_e.y, v_e.via_d, v_e.hole_d, v_e.net)
+
+                        ex_t: list[TrackSpec] = []
+                        ex_v: list[ViaSpec] = []
+                        ex_t_verts: list[tuple[tuple[float, float], int]] = []
+                        for ep in extras:
+                            best_pt, best_si, _best_d = _nearest_point_on_polyline(lp, ep.x, ep.y)
+                            dx_ep, dy_ep = best_pt[0] - ep.x, best_pt[1] - ep.y
+                            d_ep = math.hypot(dx_ep, dy_ep)
+                            ep_flow = (dx_ep / d_ep, dy_ep / d_ep) if d_ep > 1e-3 else (fux, fuy)
+                            portals_ep = (
+                                [
+                                    pt for pt in portals_k
+                                    if math.hypot(pt[0] - ep.x, pt[1] - ep.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
+                                    and math.hypot(pt[0] - ep.x, pt[1] - ep.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
+                                ] or None
+                                if portals_k else None
+                            )
+                            c_ex = _connect_river_end(
+                                fan_obs, net_k, ep, best_pt, ep_flow, k_l, n_lanes, lid,
+                                w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
+                                existing_portals=portals_ep,
+                            )
+                            if c_ex is not None:
+                                ex_t.extend(c_ex[0])
+                                ex_v.extend(c_ex[1])
+                                ex_t_verts.append((best_pt, best_si))
+                                for t_x in c_ex[0]:
+                                    fan_obs.index_track(t_x)
+                                for v_x in c_ex[1]:
+                                    fan_obs.index_via(v_x.x, v_x.y, v_x.via_d, v_x.hole_d, v_x.net)
+
+                        start_conns.append(c_s)
+                        end_conns.append(c_e)
+                        extra_conns.append((ex_t, ex_v, ex_t_verts))
+                        fl = 0.0
+                        if c_s is not None:
+                            fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_s[0])
+                        if c_e is not None:
+                            fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_e[0])
+                        fan_lengths.append(fl)
+
+                    # Optional Stage 5: Centralized Localized 45° Trombone Tuning Bay
+                    tuning_rep_cur: dict[str, Any] = {"tuned": False}
+                    if (
+                        spec.length_match_tol_mil is not None
+                        and spec.length_match_tol_mil > 0.0
+                        and all(c is not None for c in start_conns)
+                        and all(c is not None for c in end_conns)
+                    ):
+                        lane_polys, tuning_rep_cur = apply_localized_trombone_bay(
+                            lane_polys,
+                            fan_lengths,
+                            obs,
+                            lid,
+                            [it[0] for it in bus_items],
+                            w,
+                            cur_pitch,
+                            eff_clr,
+                            spec.length_match_tol_mil,
+                        )
+
+                    # Final atomic validation & commit of every lane
+                    river_tracks_by_k: dict[int, list[TrackSpec]] = {}
+                    river_vias_by_k: dict[int, list[ViaSpec]] = {}
+                    routed_indices_cur: list[int] = []
+                    river_routed_k: list[str] = []
+
+                    for k_l, (net_k, _pa, _pb, extras) in enumerate(bus_items):
+                        c_s = start_conns[k_l]
+                        c_e = end_conns[k_l]
+                        if c_s is None or c_e is None:
+                            continue
+                        ex_t, ex_v, ex_t_verts = extra_conns[k_l]
+                        final_lp = list(lane_polys[k_l])
+                        for tv_pt, tv_si in ex_t_verts:
+                            final_lp = _insert_polyline_t_vertex(final_lp, tv_pt, seg_hint=tv_si)
+                        trunk_segs = _emit_continuous_tracks(net_k, lid, final_lp, w, spec.lock_tracks)
+                        cand_t = c_s[0] + trunk_segs + c_e[0] + ex_t
+                        cand_v = c_s[1] + c_e[1] + ex_v
+
+                        # Enforce master rule: <= 2 vias per 2-pad bus net (+1 per extra inline ESD tap; zero ping-pong!)
+                        if len(cand_v) > prof.max_vias_per_bus_net + len(extras):
+                            continue
+                        vias_ok = all(
+                            tx_obs.via_clear(vv.x, vv.y, vv.via_d, vv.hole_d, {net_k}, clr=eff_clr, hole_gap=min_hole_gap_mil, layers=allowed_l)
+                            for vv in cand_v
+                        )
+                        if not vias_ok:
+                            continue
+                        for i_v, va in enumerate(cand_v):
+                            for vb in cand_v[i_v + 1 :]:
+                                if math.hypot(va.x - vb.x, va.y - vb.y) < max(
+                                    (va.via_d + vb.via_d) / 2.0 + fab_clearance_mil,
+                                    (va.hole_d + vb.hole_d) / 2.0 + min_hole_gap_mil,
+                                ):
+                                    vias_ok = False
+                                    break
+                            if not vias_ok:
+                                break
+                        if not vias_ok:
+                            continue
+
+                        segs_ok = all(
+                            tx_obs.seg_clear(tt.x1, tt.y1, tt.x2, tt.y2, tt.layer_id, tt.width, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr)
+                            for tt in cand_t
+                        )
+                        if not segs_ok:
+                            continue
+                        verify_t = cand_t + base_tracks_by_net.get(net_k, [])
+                        verify_v = cand_v + base_vias_by_net.get(net_k, [])
+                        if not _verify_net_connected(pcb, net_k, verify_t, verify_v):
+                            continue
+
+                        for tt in cand_t:
+                            tx_obs.index_track(tt)
+                        for vv in cand_v:
+                            tx_obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
+                        river_tracks_by_k[k_l] = cand_t
+                        river_vias_by_k[k_l] = cand_v
+                        routed_indices_cur.append(k_l)
+                        river_routed_k.append(net_k)
+
+                    att_res = {
+                        "ok": len(river_routed_k) == len(valid_nets),
+                        "reason": None if len(river_routed_k) == len(valid_nets) else "lane_clearance_or_connect_failed",
+                        "pitch": cur_pitch,
+                        "routed_indices": routed_indices_cur,
+                        "routed": river_routed_k,
+                        "tracks_by_k": river_tracks_by_k,
+                        "vias_by_k": river_vias_by_k,
+                        "tuning": tuning_rep_cur,
+                    }
+
+            if best_att is None or len(att_res["routed"]) >= len(best_att["routed"]):
+                best_att = att_res
+            if att_res["ok"]:
+                break
+
+        assert best_att is not None
+
+        eff_pitch_used = best_att["pitch"]
+        tuning_report = best_att["tuning"]
+        routed_indices = list(best_att.get("routed_indices") or ())
+        tracks_by_k: dict[int, list[TrackSpec]] = best_att.get("tracks_by_k") or {}
+        vias_by_k: dict[int, list[ViaSpec]] = best_att.get("vias_by_k") or {}
+
+        all_ok = len(routed_indices) == len(valid_nets)
+        partial_commit_used = False
+        chosen_indices: list[int] = []
+
+        if all_ok:
+            chosen_indices = list(routed_indices)
+        elif allow_partial_commit and len(routed_indices) >= 2:
+            chosen_indices = list(routed_indices)
+            partial_commit_used = True
+        elif len(valid_nets) >= 4 and routed_indices:
+            # Strict-rollback partial commit fallback: keep longest contiguous clean ribbon when >= max(3, ceil(0.65 * N))
+            ok_set_idx = set(routed_indices)
+            best_run: list[int] = []
+            cur_run: list[int] = []
+            for k_chk in range(n_lanes):
+                if k_chk in ok_set_idx:
+                    cur_run.append(k_chk)
+                    if len(cur_run) > len(best_run):
+                        best_run = list(cur_run)
+                else:
+                    cur_run = []
+            min_partial = max(3, math.ceil(0.65 * len(valid_nets)))
+            if len(best_run) >= min_partial:
+                chosen_indices = best_run
+                partial_commit_used = True
+
+        commit_ok = bool(chosen_indices)
         river_tracks: list[TrackSpec] = []
         river_vias: list[ViaSpec] = []
         river_routed: list[str] = []
-
-        for k_l, (net_k, _pa, _pb, _extras) in enumerate(bus_items):
-            c_s = start_conns[k_l]
-            c_e = end_conns[k_l]
-            if c_s is None or c_e is None:
-                continue
-            trunk_segs = _emit_continuous_tracks(net_k, lid, lane_polys[k_l], w, spec.lock_tracks)
-            ex_t, ex_v = extra_conns[k_l]
-            cand_t = c_s[0] + trunk_segs + c_e[0] + ex_t
-            cand_v = c_s[1] + c_e[1] + ex_v
-
-            # Enforce master rule: <= 2 vias per bus net (zero mid-run ping-pong!)
-            if len(cand_v) > prof.max_vias_per_bus_net:
-                continue
-            # Validate every via & track against live transactional obstacle map
-            vias_ok = all(
-                tx_obs.via_clear(vv.x, vv.y, vv.via_d, vv.hole_d, {net_k}, clr=eff_clr, hole_gap=min_hole_gap_mil, layers=allowed_l)
-                for vv in cand_v
-            )
-            if not vias_ok:
-                continue
-            # Also check pair-wise spacing within cand_v
-            for i_v, va in enumerate(cand_v):
-                for vb in cand_v[i_v + 1 :]:
-                    if math.hypot(va.x - vb.x, va.y - vb.y) < max(
-                        (va.via_d + vb.via_d) / 2.0 + fab_clearance_mil,
-                        (va.hole_d + vb.hole_d) / 2.0 + min_hole_gap_mil,
-                    ):
-                        vias_ok = False
-                        break
-                if not vias_ok:
-                    break
-            if not vias_ok:
-                continue
-
-            segs_ok = all(
-                tx_obs.seg_clear(tt.x1, tt.y1, tt.x2, tt.y2, tt.layer_id, tt.width, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr)
-                for tt in cand_t
-            )
-            if not segs_ok:
-                continue
-            if not _verify_net_connected(pcb, net_k, cand_t, cand_v):
-                continue
-
-            for tt in cand_t:
-                tx_obs.index_track(tt)
-                river_tracks.append(tt)
-            for vv in cand_v:
-                tx_obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
-                river_vias.append(vv)
-            river_routed.append(net_k)
-
-        all_ok = len(river_routed) == len(valid_nets)
-        commit_ok = all_ok or (allow_partial_commit and len(river_routed) >= 2)
         if commit_ok:
-            for tt in river_tracks:
-                obs.index_track(tt)
-                committed_tracks.append(tt)
-            for vv in river_vias:
-                obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
-                committed_vias.append(vv)
+            for k_c in chosen_indices:
+                river_routed.append(bus_items[k_c][0])
+                for tt in tracks_by_k[k_c]:
+                    obs.index_track(tt)
+                    committed_tracks.append(tt)
+                    river_tracks.append(tt)
+                for vv in vias_by_k[k_c]:
+                    obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
+                    committed_vias.append(vv)
+                    river_vias.append(vv)
             routed_nets.update(river_routed)
             occupied_layer_counts[lid] += 1
 
-        river_reports.append(
-            {
-                "river": spec.name,
-                "layer_id": lid,
-                "width_mil": round(w, 2),
-                "pitch_mil": round(pitch, 2),
-                "routed_nets": len(river_routed) if commit_ok else 0,
-                "attempted_nets": len(river_routed),
-                "total_nets": len(valid_nets),
-                "vias_used": len(river_vias) if commit_ok else 0,
-                "planar_inversions": inversions,
-                "length_tuning": tuning_report,
-                "rolled_back": not commit_ok,
-                "nets": list(river_routed) if commit_ok else [],
-            }
-        )
+        report_entry: dict[str, Any] = {
+            "river": spec.name,
+            "layer_id": lid,
+            "width_mil": round(w, 2),
+            "pitch_mil": round(eff_pitch_used, 2),
+            "routed_nets": len(river_routed) if commit_ok else 0,
+            "attempted_nets": len(routed_indices),
+            "total_nets": len(valid_nets),
+            "vias_used": len(river_vias) if commit_ok else 0,
+            "planar_inversions": inversions,
+            "length_tuning": tuning_report,
+            "partial_commit": partial_commit_used,
+            "rolled_back": not commit_ok,
+            "nets": list(river_routed) if commit_ok else [],
+        }
+        if not commit_ok and best_att.get("reason"):
+            report_entry["reason"] = best_att["reason"]
+        river_reports.append(report_entry)
 
     return {
         "tracks": committed_tracks,

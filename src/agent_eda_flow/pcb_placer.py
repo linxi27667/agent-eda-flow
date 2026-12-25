@@ -60,6 +60,153 @@ POWER_RAIL_RE = re.compile(
 )
 GND_RAIL_RE = re.compile(r"^(GND|AGND|PGND|DGND|VSS)$", re.IGNORECASE)
 VCAP_OR_XTAL_RE = re.compile(r"(VCAP|OSC_IN|OSC_OUT|HSE|LSE|XTAL|XIN|XOUT)", re.IGNORECASE)
+_FIDUCIAL_REF_RE = re.compile(r"^(?:MARK|FID)(?:[\d_-].*)?$", re.IGNORECASE)
+_FIDUCIAL_META_RE = re.compile(r"(?:fiducial|mark[-_ ]?point|optical[-_ ]?mark)", re.IGNORECASE)
+_OSC_PWR_RE = re.compile(
+    r"^(?:\+?(?:1V\d|2V\d|3V3|5V)\w*|P\dV\d\w*|V(?:DD|CC|IO|PP|3P3|1P8)\w*|.*_(?:VDD|VCC|3V3|1V8|5V))$",
+    re.IGNORECASE,
+)
+_OSC_ACTIVE_CTRL_OR_OUT_RE = re.compile(
+    r"(?:^|_)(?:EN|OE|STBY|TRI|INH|ENABLE|STANDBY|OUT|CLK|REF_?CLK|MCLK|SCLK|SYSCLK|50M|25M|24M|27M|OSC_?OUT)(?:$|_|\d)",
+    re.IGNORECASE,
+)
+_OSC_ACTIVE_META_RE = re.compile(r"(?:^|[^A-Z])(?:OSC|XO|TCXO|VCXO|SG-8018|SIT\d{4}|CMOS[-_ ]?OSC|ACTIVE[-_ ]?OSC)(?:[^A-Z]|$)", re.IGNORECASE)
+_CMC_META_RE = re.compile(r"(?:ACT45B|\bCMC\d*\b|COMMON[-_ ]?MODE|DLW[0-9A-Z]*|ACM\d{3,4}|WCM\d{3,4}|CHOKE)", re.IGNORECASE)
+
+
+def _is_optical_fiducial(des: str, comp: PcbComponent) -> bool:
+    """Return True for optical fiducials (`MARK*`, `FID*`, `Mark-Point*`) — never M3 mounting holes."""
+    if _FIDUCIAL_REF_RE.match((des or "").strip()):
+        return True
+    meta = f"{comp.footprint_name} {comp.mpn} {comp.value}"
+    return bool(_FIDUCIAL_META_RE.search(meta))
+
+
+def _is_active_cmos_oscillator(
+    des: str,
+    comp: PcbComponent,
+    xtal_cluster: dict[str, Any] | None = None,
+) -> bool:
+    """Return True for 4-pin active CMOS oscillators (`VDD`/`VCC` + `EN`/`OE`/`STBY` + `OUT`/`CLK`), NOT passive XTALs."""
+    if xtal_cluster is not None and xtal_cluster.get("kind") == "active_xo":
+        return True
+    if len(comp.pads) < 4:
+        return False
+    nets = [str(p.net or "").strip() for p in comp.pads if p.net]
+    has_pwr = any(_OSC_PWR_RE.match(n) and not GND_RAIL_RE.match(n) for n in nets)
+    if not has_pwr:
+        return False
+    has_active_sig = any(
+        _OSC_ACTIVE_CTRL_OR_OUT_RE.search(n) and not GND_RAIL_RE.match(n) and not _OSC_PWR_RE.match(n)
+        for n in nets
+    )
+    meta = f"{des} {comp.mpn} {comp.value} {comp.footprint_name}"
+    if has_active_sig or _OSC_ACTIVE_META_RE.search(meta) or any(GND_RAIL_RE.match(n) for n in nets):
+        return True
+    return False
+
+
+def _is_common_mode_choke(des: str, comp: PcbComponent) -> bool:
+    """Return True for 4-pin common-mode chokes (`ACT45B`, `CMC`, `DLW*`) — excluded from `BUCK_SLVA477` keepouts."""
+    meta = f"{des} {comp.mpn} {comp.value} {comp.footprint_name}"
+    if _CMC_META_RE.search(meta):
+        return True
+    if len(comp.pads) == 4:
+        non_gnd_nets = {p.net for p in comp.pads if p.net and not GND_RAIL_RE.match(p.net)}
+        if len(non_gnd_nets) >= 3 or all(not GND_RAIL_RE.match(p.net or "") for p in comp.pads):
+            return True
+    return False
+
+
+def _region_geom_signature(
+    layer_id: int,
+    prohibit_types: list[str] | tuple[str, ...],
+    polygon: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    bbox: tuple[float, float, float, float] | None = None,
+) -> tuple[int, tuple[str, ...], tuple[float, ...]]:
+    proh_key = tuple(sorted(str(t).upper() for t in prohibit_types))
+    if polygon:
+        xs = [float(p[0]) for p in polygon]
+        ys = [float(p[1]) for p in polygon]
+        box_key = (
+            round(min(xs) * 2.0) / 2.0,
+            round(min(ys) * 2.0) / 2.0,
+            round(max(xs) * 2.0) / 2.0,
+            round(max(ys) * 2.0) / 2.0,
+            float(len(polygon)),
+        )
+    elif bbox is not None:
+        box_key = (
+            round(float(bbox[0]) * 2.0) / 2.0,
+            round(float(bbox[1]) * 2.0) / 2.0,
+            round(float(bbox[2]) * 2.0) / 2.0,
+            round(float(bbox[3]) * 2.0) / 2.0,
+            0.0,
+        )
+    else:
+        box_key = (0.0, 0.0, 0.0, 0.0, 0.0)
+    return (int(layer_id), proh_key, box_key)
+
+
+def _dedup_region_specs(regions: list[RegionSpec]) -> list[RegionSpec]:
+    """Deduplicate `RegionSpec`s by `(layer_id, name)` and geometric signature so repeated runs never double keepouts."""
+    out: list[RegionSpec] = []
+    seen_names: set[tuple[int, str]] = set()
+    seen_geoms: set[tuple[int, tuple[str, ...], tuple[float, ...]]] = set()
+    for reg in regions:
+        nm = (reg.name or "").strip()
+        nk = (int(reg.layer_id), nm) if nm else None
+        gk = _region_geom_signature(reg.layer_id, reg.prohibit_types, reg.polygon)
+        if (nk is not None and nk in seen_names) or gk in seen_geoms:
+            continue
+        if nk is not None:
+            seen_names.add(nk)
+        seen_geoms.add(gk)
+        out.append(reg)
+    return out
+
+
+def _existing_duplicate_region_ids(pcb: ParsedPcb, new_regions: list[RegionSpec]) -> list[str]:
+    """Return existing `pcb.regions` IDs superseded by `new_regions` (or exact pre-existing clones) to prevent doubling."""
+    new_names = {(int(r.layer_id), r.name.strip()) for r in new_regions if (r.name or "").strip()}
+    new_geoms = {_region_geom_signature(r.layer_id, r.prohibit_types, r.polygon) for r in new_regions}
+    rm_ids: list[str] = []
+    kept_names: set[tuple[int, str]] = set()
+    kept_geoms: set[tuple[int, tuple[str, ...], tuple[float, ...]]] = set()
+    for ex in pcb.regions:
+        nm = (ex.name or "").strip()
+        nk = (int(ex.layer_id), nm) if nm else None
+        gk = _region_geom_signature(ex.layer_id, ex.prohibit_types, ex.polygon, ex.bbox)
+        if (nk is not None and nk in new_names) or gk in new_geoms:
+            rm_ids.append(ex.region_id)
+            continue
+        if (nk is not None and nk in kept_names) or gk in kept_geoms:
+            rm_ids.append(ex.region_id)
+            continue
+        if nk is not None:
+            kept_names.add(nk)
+        kept_geoms.add(gk)
+    return rm_ids
+
+
+def normalize_layout_score_grade(layout_score: dict[str, Any]) -> dict[str, Any]:
+    """Guarantee a low layout score (`< 60`) or `hard_blocked=True` NEVER maps to `'GOOD'` or `'CARBON'`."""
+    out = dict(layout_score)
+    score = int(out.get("score", 0))
+    hard_blocked = bool(out.get("hard_blocked", False))
+    overlaps = int(out.get("overlaps", 0) or 0)
+    offboard = int(out.get("offboard", 0) or 0)
+    if hard_blocked:
+        out["grade"] = "BLOCKED" if score >= 55 else "POOR"
+    elif score >= 92 and overlaps == 0 and offboard == 0:
+        out["grade"] = "CARBON"
+    elif score >= 75:
+        out["grade"] = "GOOD"
+    elif score >= 55:
+        out["grade"] = "FAIR"
+    else:
+        out["grade"] = "POOR"
+    return out
 
 
 def _snap5(v: float) -> float:
@@ -976,7 +1123,7 @@ def discover_crystal_clusters(pcb: ParsedPcb) -> list[dict[str, Any]]:
                 continue
             if GND_RAIL_RE.match(p.net):
                 continue
-            if POWER_RAIL_RE.match(p.net):
+            if POWER_RAIL_RE.match(p.net) or _OSC_PWR_RE.match(p.net):
                 if p.net not in vdd_nets:
                     vdd_nets.append(p.net)
             elif p.net not in sig_nets:
@@ -1707,21 +1854,32 @@ def synthesize_an2867_crystal_tracks(
         if pa is None or pb is None:
             continue
 
-        # Pitch-adaptive crystal trace width (Astra §10.5): prevent 10 mil traces from violating clearance on 0.35 mm QFNs
+        # Pitch-adaptive 45-deg crystal trace width: on parallel 45-deg launches, perpendicular pitch shrinks by
+        # `1 / sqrt(2)`, so enforce `w_xtal = min(width_mil, pitch / sqrt(2) - max(clearance_mil, 4.5))`
+        # (clamped `>= min(width_mil, 6.0)`) — e.g. 0.50 mm LQFP uses ~7.92 mil instead of 10.0 mil!
         pin_pitch = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+        eff_pitch = pin_pitch
         min_peer_edge = 999.0
         for p_pt, p_net in ((pa, ic_net_a), (pb, ic_net_b)):
             for ox, oy, ow, oh, onet, _onum in ic_pads:
                 if onet == p_net:
                     continue
+                d_c = math.hypot(p_pt[0] - ox, p_pt[1] - oy)
+                if 1.0 < d_c < eff_pitch:
+                    eff_pitch = d_c
                 dx_e = max(0.0, abs(p_pt[0] - ox) - ow / 2.0)
                 dy_e = max(0.0, abs(p_pt[1] - oy) - oh / 2.0)
                 d_e = math.hypot(dx_e, dy_e)
                 if d_e > 0.5 and d_e < min_peer_edge:
                     min_peer_edge = d_e
-        max_w_pitch = (pin_pitch - min_clearance_mil - 1.5) if pin_pitch > 1.0 else width_mil
-        max_w_pad = (2.0 * (min_peer_edge - min_clearance_mil - 0.75)) if min_peer_edge < 900.0 else width_mil
-        cluster_w = round(max(4.5, min(width_mil, max_w_pitch, max_w_pad)) * 2.0) / 2.0
+        eff_clr = max(float(min_clearance_mil), 4.5)
+        min_w_floor = min(float(width_mil), 6.0)
+        if eff_pitch > 1.0:
+            w_xtal = max(min_w_floor, min(float(width_mil), eff_pitch / math.sqrt(2.0) - eff_clr))
+        else:
+            w_xtal = float(width_mil)
+        max_w_pad = (2.0 * (min_peer_edge - eff_clr - 0.75)) if min_peer_edge < 900.0 else float(width_mil)
+        cluster_w = round(max(min_w_floor, min(w_xtal, max_w_pad)), 2)
 
         mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
         if abs(pa[1] - pb[1]) >= abs(pa[0] - pb[0]):
@@ -1998,8 +2156,10 @@ def synthesize_emc_keepouts_and_slots(
 
         u_des = des.upper()
 
-        # (1) ST AN2867 §7.2 Full-Cluster `{X + C_L1 + C_L2}` Crystal / Oscillator Stack (layer-aware for dual-side & 6L!)
-        if u_des.startswith(("X", "Y")) and des in xtal_clusters:
+        # (1) ST AN2867 §7.2 Full-Cluster `{X + C_L1 + C_L2}` Passive Crystal Stack (layer-aware for dual-side & 6L!)
+        #     Exclude 4-pin active CMOS oscillators (`VDD`/`VCC` + `EN`/`OE`/`STBY` + `OUT`/`CLK`) from passive XTAL keepouts!
+        is_active_xo = u_des.startswith(("X", "Y")) and _is_active_cmos_oscillator(des, comp, xtal_clusters.get(des))
+        if u_des.startswith(("X", "Y")) and des in xtal_clusters and not is_active_xo:
             cl_members = [
                 m
                 for m in xtal_clusters[des]["members"]
@@ -2068,7 +2228,7 @@ def synthesize_emc_keepouts_and_slots(
                         name=f"XTAL_AN2867_L4_{des}" if opp_lid == 2 else f"XTAL_AN2867_OPP_L{opp_lid}_{des}",
                     )
                 )
-        elif u_des.startswith("X"):
+        elif u_des.startswith("X") and not is_active_xo:
             halo1, halo34 = 16.0, 24.0
             regions.append(
                 RegionSpec(
@@ -2100,7 +2260,13 @@ def synthesize_emc_keepouts_and_slots(
                 )
 
         # (2) TI SLVA477 Buck Shielded Power Inductor (layer-aware for dual-side & 6L dual-GND isolation!)
-        elif u_des.startswith("L") and not u_des.startswith("LED") and max(w, h) >= 120.0:
+        #     Exclude 4-pin common-mode chokes (`ACT45B`, `CMC`, `DLW*`) from Buck power-inductor keepouts!
+        elif (
+            u_des.startswith("L")
+            and not u_des.startswith("LED")
+            and max(w, h) >= 120.0
+            and not _is_common_mode_choke(des, comp)
+        ):
             regions.append(
                 RegionSpec(
                     layer_id=mount_lid,
@@ -2183,14 +2349,23 @@ def synthesize_emc_keepouts_and_slots(
                 p_types = ["TRACK", "COPPER", "PLANE"] if 15 <= clid <= 46 else ["COPPER", "PLANE"]
                 regions.append(RegionSpec(layer_id=clid, polygon=poly_hv, prohibit_types=p_types, name=f"KEEP_HV_ALL_{des}_L{clid}"))
 
-        # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` / `M3*` / `HOLE*` zero-pad holes):
+        # (5) Unplated M3 Corner Mounting Holes (`TP1..TP4` / `M3*` / `MH*` / `HOLE*`):
+        #     Exclude optical fiducials (`MARK*`, `FID*`, `Mark-Point*`) and zero-drill / `< 70 mil` drill SMD parts!
         #     `r >= 145 mil` top/bottom screw-head/copper keepout + inner-layer `>= 115 mil` anti-burr pullback
-        mount_ref = re.fullmatch(r"(M3|MH|HOLE|MARK)\d*", u_des)
+        is_fiducial = _is_optical_fiducial(des, comp)
+        max_drill_mil = max((max(pad.hole_d, pad.hole_w, pad.hole_h) for pad in comp.pads), default=0.0)
+        mount_ref = re.fullmatch(r"(M3|MH|HOLE)_?\d*", u_des)
         grounded_hole = bool(
-            mount_ref and comp.pads and any(pad.hole_d >= 95 for pad in comp.pads)
+            not is_fiducial
+            and mount_ref
+            and comp.pads
+            and max_drill_mil >= 70.0
+            and any(pad.hole_d >= 95 for pad in comp.pads)
             and all(not pad.net or pad.net.upper() in {"GND", "CHASSIS_GND", "PE"} for pad in comp.pads)
         )
-        if grounded_hole or not pads_world and (mount_ref or u_des in {"TP1", "TP2", "TP3", "TP4"}):
+        if not is_fiducial and not (comp.pads and max_drill_mil < 70.0) and (
+            grounded_hole or (not pads_world and (mount_ref or u_des in {"TP1", "TP2", "TP3", "TP4"}))
+        ):
             m3_outer_poly = _rect_poly(cx - 145.0, cy - 145.0, cx + 145.0, cy + 145.0)
             for olid in (l_id for l_id in (1, 2) if l_id in copper_layers):
                 regions.append(RegionSpec(layer_id=olid, polygon=m3_outer_poly, prohibit_types=["COPPER", "PLANE"], name=f"M3_BODY_KEEPOUT_L{olid}_{des}"))
@@ -2347,7 +2522,7 @@ def synthesize_emc_keepouts_and_slots(
                 name=f"HV_RELAY_BARRIER_{ref}_L{layer}",
             ))
 
-    return regions, slots
+    return _dedup_region_specs(regions), slots
 
 
 def synthesize_emc_keepouts(
@@ -3842,6 +4017,7 @@ def auto_place_pcb(
                         locked=True,
                     )
                 )
+    keepouts = _dedup_region_specs(keepouts)
     crystal_tracks = synthesize_an2867_crystal_tracks(pcb, pos)
 
     updates: dict[str, PlacementUpdate] = {}
@@ -4044,6 +4220,7 @@ def run_crystal_macro_file(
         clear_existing_tracks=bool(rebuilt_nets and route_tracks),
         tracks=(kept_tracks + new_xtal_tracks) if (rebuilt_nets and route_tracks) else [],
         clear_existing_regions=True,
+        remove_region_ids=_existing_duplicate_region_ids(pcb, regions),
         regions=regions,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
@@ -4285,6 +4462,7 @@ def run_pcb_place_file(
         clear_locked_tracks=moved_or_resized,
         clear_locked_vias=moved_or_resized,
         clear_existing_regions=True,
+        remove_region_ids=_existing_duplicate_region_ids(pcb, plan["regions"]),
         regions=plan["regions"],
         cutouts=plan["cutout_slots"],
         clear_existing_cutouts=bool(plan["cutout_slots"]),
@@ -4386,6 +4564,10 @@ def run_pcb_place_file(
         if enforced_anchors_used:
             plan["stats"]["an2867_enforced_anchors"] = sorted(enforced_anchors_used)
     layout_score = score_pcb_layout(actual)
+    if layout_failures or plan["violated_proximity"]:
+        layout_score = dict(layout_score)
+        layout_score["hard_blocked"] = True
+    layout_score = normalize_layout_score_grade(layout_score)
     out_res: dict[str, Any] = {
         "ok": not plan["violated_proximity"] and not layout_failures,
         "layout_failures": layout_failures,
@@ -4466,8 +4648,10 @@ def run_keepout_gen_file(
             )
             custom_added += 1
 
+    regions = _dedup_region_specs(regions)
     patch = PcbPatch(
         clear_existing_regions=True,
+        remove_region_ids=_existing_duplicate_region_ids(pcb, regions),
         clear_existing_cutouts=include_slots,
         regions=regions,
         cutouts=slots if include_slots else [],

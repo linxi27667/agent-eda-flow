@@ -271,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
-    p_paud.add_argument("--plan", default=None, help="Optional board-plan.json path to enable P18 diff-pair coupling audit")
+    p_paud.add_argument("--plan", "--board-plan", dest="plan", default=None, help="Optional board-plan.json path to enable P18 diff-pair coupling, bga_vippo & fabrication DRC rules")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--json", action="store_true")
 
@@ -361,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     p_so.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_so.add_argument("--rf-width", type=float, default=None, help="Optional target 50-ohm RF width in mil")
     p_so.add_argument("--svg", default=None, help="Optional 4-layer inspection sheet SVG output path")
+    p_so.add_argument("--json", action="store_true")
 
     p_gs = sub.add_parser("ground-stitch", help="Synthesize collision-free stackup-aware (14/8 mil 6L+, 24.2/12.1 mil 2-4L) GND perimeter + interior matrix + island-seeking stitching vias")
     p_gs.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -374,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gs.add_argument("--clearance", type=float, default=None, help="Clearance to other copper in mil (default: auto 8.5 6L+ / 14.0 2-4L)")
     p_gs.add_argument("--edge-inset", type=float, default=None, help="Perimeter fence inset from board outline in mil (default: auto 45 6L+ / 70 2-4L)")
     p_gs.add_argument("--no-stitch-islands", action="store_true", help="Disable Pass 5 rebuilt-island & open-pocket stitching")
+    p_gs.add_argument("--json", action="store_true")
 
     p_ps = sub.add_parser("pin-swap", help="PinMux-safe MCU four-edge zero-crossing pin-swap optimizer + ratsnest SVG + C11 header sync")
     p_ps.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -394,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--variant", default=None, help="Optional assembly variant name (.evar)")
     p_tp.add_argument("--self-test", action="store_true", help="Synthesize golden fab package in memory and run full 4-source verification")
     p_tp.add_argument("--export-golden-fab", default=None, help="Optional directory to export deterministic RS-274X Gerber ZIP + BOM + UTF-16LE CPL")
-    p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100% recall check)")
+    p_tp.add_argument("--benchmark-mutations", action="store_true", help="Run 24-mutant surgical fault-injection benchmark (100%% recall check)")
     p_tp.add_argument("--require-full-fab", action="store_true", help="Return exit code 2 (UNMEASURED) if Gerber/BOM/CPL inputs are missing")
     p_tp.add_argument("--lvs-only", action="store_true", help="Skip full-stack eprj3 ERC/LINT/DRC and PCB 10-gate checks; run 4-source LVS only")
     p_tp.add_argument("--strict-freshness", action="store_true", default=True, help="Fail sign-off if artifact generator version is older or spec_sha256 drifted (enabled by default)")
@@ -406,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tp.add_argument("--report-md", default=None, help="Write sign-off card plus full .md.json evidence (offline only)")
     p_tp.add_argument("--compact", action="store_true", help="Summarize after saving full --report-md evidence")
     p_tp.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional board-plan JSON path whose fabrication DRC rules apply")
+    p_tp.add_argument("--json", action="store_true")
 
     p_ln = sub.add_parser("lens", help="Render high-magnification PCB microscope contact sheet SVG (auto Bottom mirror, Pin-1, CPL arrow, 0.5mm grid)")
     p_ln.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
@@ -874,10 +877,33 @@ def main(argv: list[str] | None = None) -> int:
         target = Path(args.path)
         svg_path = Path(args.svg) if args.svg else None
         plan_path = Path(args.plan) if getattr(args, "plan", None) else None
-        pcb_rep = audit_pcb_file(target, pcb_title=args.pcb_title, svg_out=svg_path, board_plan_path=plan_path)
+        bp = load_board_plan(plan_path) if plan_path is not None else None
+        pcb_rep = audit_pcb_file(
+            target,
+            pcb_title=args.pcb_title,
+            svg_out=svg_path,
+            board_plan=bp,
+            board_plan_path=plan_path,
+        )
         if args.include_eprj3_drc and (target.is_dir() or target.suffix.lower() == ".eprj3"):
             edir = target if target.is_dir() else target.parent
-            eprj_gates = run_full_eprj3_gates(edir)
+            drc_options: list[str] | None = None
+            if bp is not None and bp.fabrication is not None:
+                min_track = getattr(bp.fabrication, "min_track_mil", None)
+                min_clr = getattr(bp.fabrication, "copper_clearance_mil", None)
+                if min_clr is None:
+                    min_clr = getattr(bp.fabrication, "min_clearance_mil", None)
+                edge_clr = getattr(bp.fabrication, "edge_clearance_mil", None)
+                drc_opts: list[str] = ["--routed", "--strict"]
+                if min_track is not None:
+                    drc_opts.extend(["--min-track", str(min_track)])
+                if min_clr is not None:
+                    drc_opts.extend(["--clearance", str(min_clr)])
+                if edge_clr is not None:
+                    drc_opts.extend(["--edge", str(edge_clr)])
+                if len(drc_opts) > 2:
+                    drc_options = drc_opts
+            eprj_gates = run_full_eprj3_gates(edir, drc_options=drc_options)
             pcb_rep["eprj3_gates"] = eprj_gates
             if not eprj_gates["passed"]:
                 pcb_rep["passed"] = False

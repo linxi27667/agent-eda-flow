@@ -1309,6 +1309,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     poured_islands: list[PouredIsland] = []
     if poured_raw and pours:
         pour_by_id = {pr.pour_id: pr for pr in pours}
+        pour_by_layer_net: dict[tuple[int, str], list[PcbPour]] = {}
+        for pr in pours:
+            pour_by_layer_net.setdefault((pr.layer_id, pr.net), []).append(pr)
         max_board_coord = max((abs(c) for c in b_bbox), default=0.0)
         for pr_rid, pr_body in poured_raw:
             parent_pid = ""
@@ -1320,11 +1323,19 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 parent_pid = str(pr_body.get("pourId") or pr_body.get("parentId") or "")
             parent_pour = pour_by_id.get(parent_pid)
             if parent_pour is None:
+                pr_lid = pr_body.get("layerId")
+                pr_net = str(pr_body.get("netName") or "")
+                if pr_lid is not None and pr_net:
+                    cands_ln = pour_by_layer_net.get((int(pr_lid), pr_net)) or []
+                    if len(cands_ln) == 1:
+                        parent_pour = cands_ln[0]
+            if parent_pour is None:
                 continue
             pf_entries = pr_body.get("pourFill")
             if not isinstance(pf_entries, list):
                 continue
             filled_rings: list[list[tuple[float, float]]] = []
+            all_raw_pts: list[tuple[float, float]] = []
             max_pf = 0.0
             for entry in pf_entries:
                 if not isinstance(entry, dict) or entry.get("fill") is not True:
@@ -1337,14 +1348,40 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     continue
                 for px_r, py_r in pts_r:
                     max_pf = max(max_pf, abs(px_r), abs(py_r))
+                all_raw_pts.extend(pts_r)
                 filled_rings.append(pts_r)
             if not filled_rings:
                 continue
+            # Compare against the matching parent POUR polygon's max coordinate (falling back to board max only
+            # when parent POUR has no geometry) so left-quadrant copper islands on large boards never fail the
+            # 10-mil canvas unit scale detection and shrink 10x into false P17 slivers!
+            max_parent_pour_coord = max(
+                (max(abs(px), abs(py)) for px, py in parent_pour.polygon),
+                default=max((abs(c) for c in parent_pour.bbox), default=0.0),
+            )
+            ref_coord = max_parent_pour_coord if max_parent_pour_coord > 10.0 else max_board_coord
             scale_pf = (
                 10.0
-                if (max_board_coord > 100.0 and 0.05 < (max_pf / max_board_coord) < 0.25)
+                if (ref_coord > 50.0 and 0.04 < (max_pf / ref_coord) < 0.25)
                 else 1.0
             )
+            if scale_pf == 1.0 and max_pf > 0.0 and parent_pour.bbox != (0.0, 0.0, 0.0, 0.0):
+                pbx1, pby1, pbx2, pby2 = parent_pour.bbox
+                rbx1, rby1, rbx2, rby2 = points_bbox(all_raw_pts)
+                fits_x10 = (
+                    rbx1 * 10.0 >= pbx1 - 25.0
+                    and rby1 * 10.0 >= pby1 - 25.0
+                    and rbx2 * 10.0 <= pbx2 + 25.0
+                    and rby2 * 10.0 <= pby2 + 25.0
+                )
+                outside_x1 = (
+                    (rbx2 < pbx1 - 1.0)
+                    or (rby2 < pby1 - 1.0)
+                    or (rbx1 > pbx2 + 1.0)
+                    or (rby1 > pby2 + 1.0)
+                )
+                if fits_x10 and outside_x1:
+                    scale_pf = 10.0
             for raw_ring in filled_rings:
                 scaled_ring = [(round(px_r * scale_pf, 3), round(py_r * scale_pf, 3)) for px_r, py_r in raw_ring]
                 ibx1, iby1, ibx2, iby2 = points_bbox(scaled_ring)

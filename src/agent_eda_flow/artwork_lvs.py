@@ -22,6 +22,51 @@ from .copper_geometry import (
 from .gerber_ir import MM
 
 MIL = 25400
+PAD_OFFSET_TOL_NM = 140000
+
+
+def _dark_region_coverage_in_mask(img, mask):
+    """Return `(net_region_poly, max_source_region_area)` for dark G36/G37 regions inside `mask` after ordered `%LPC*%` clears."""
+    hits = sorted(map(int, img.tree.query(mask)))
+    reg_idxs = [
+        i
+        for i in hits
+        if img.layer.operations[i].kind == "region" and img.layer.operations[i].dark
+    ]
+    if not reg_idxs:
+        return sg.Polygon(), 0.0
+    max_src_area = max(img.shapes[i].area for i in reg_idxs)
+    net_reg = sg.Polygon()
+    for i in hits:
+        op = img.layer.operations[i]
+        if op.dark:
+            if op.kind == "region":
+                piece = _safe_binary_overlay(
+                    sg.intersection, mask, img.shapes[i], grid_size=GRID_NM
+                )
+                if not piece.is_empty:
+                    net_reg = _safe_binary_overlay(sg.union, net_reg, piece, grid_size=GRID_NM)
+        elif not net_reg.is_empty:
+            net_reg = _safe_binary_overlay(
+                sg.difference, net_reg, img.shapes[i], grid_size=GRID_NM
+            )
+    return net_reg, max_src_area
+
+
+def _is_shifted_matching_pad_flash(nearby, img, width, height, max_reg_area, mask_area):
+    """Distinguish a genuinely shifted single standard pad flash inside a board pour from multi-via/POLY thermal pads."""
+    if len(nearby) != 1 or max_reg_area <= 4.0 * mask_area:
+        return False
+    ap = img.layer.operations[nearby[0][1]].aperture
+    if ap is None:
+        return False
+    direct = (0.85 * width <= ap.width <= 1.15 * width) and (
+        0.85 * height <= ap.height <= 1.15 * height
+    )
+    rotated = (0.85 * width <= ap.height <= 1.15 * width) and (
+        0.85 * height <= ap.width <= 1.15 * height
+    )
+    return direct or rotated
 
 
 @dataclass
@@ -47,6 +92,7 @@ def terminals(pcb, images):
             if min(width, height) <= 0:
                 raise GeometryGap("FAB_UNKNOWN_PAD_SHAPE", {"ref": ref})
             mask = box(x - width / 2, y - height / 2, x + width / 2, y + height / 2)
+            center_pt = Point(x, y)
             lands = {}
             offset = None
             for lid, img in images.items():
@@ -59,7 +105,40 @@ def terminals(pcb, images):
                         dist = math.dist(op.paths[0][0], (x, y))
                         if dist <= max(0.3 * MM, 0.6 * min(width, height)):
                             nearby.append((dist, int(i)))
-                if nearby:
+                if nearby and min(nearby)[0] <= PAD_OFFSET_TOL_NM:
+                    d = min(nearby)[0]
+                    offset = min(offset, d) if offset is not None else d
+                    land = _safe_union_all(
+                        [img.shapes[i] for distance, i in nearby if distance == d],
+                        grid_size=GRID_NM,
+                    )
+                    lands[lid] = _safe_binary_overlay(
+                        sg.intersection, mask, land, grid_size=GRID_NM
+                    )
+                    continue
+
+                # No in-tolerance D03 flash: accept dark G36/G37 region coverage for POLY SMD,
+                # polygon EPAD, and multi-via mounting pads (while still flagging shifted standard flashes).
+                net_reg, max_reg_area = _dark_region_coverage_in_mask(img, mask)
+                reg_covers_center = (not net_reg.is_empty) and (
+                    net_reg.distance(center_pt) <= 1000
+                )
+                reg_covers_envelope = (
+                    (not net_reg.is_empty)
+                    and (net_reg.area >= 0.15 * mask.area)
+                    and (
+                        math.dist((net_reg.centroid.x, net_reg.centroid.y), (x, y))
+                        <= max(PAD_OFFSET_TOL_NM, 0.30 * max(width, height))
+                    )
+                )
+                if (
+                    reg_covers_center or reg_covers_envelope
+                ) and not _is_shifted_matching_pad_flash(
+                    nearby, img, width, height, max_reg_area, mask.area
+                ):
+                    offset = 0.0
+                    lands[lid] = net_reg
+                elif nearby:
                     d = min(nearby)[0]
                     offset = min(offset, d) if offset is not None else d
                     land = _safe_union_all(
@@ -293,7 +372,7 @@ def compare(copper, pads, contacts, bridges=()):
                 )
             )
             continue
-        if pad.offset is not None and pad.offset > 140000:
+        if pad.offset is not None and pad.offset > PAD_OFFSET_TOL_NM:
             diagnostics.append(
                 _finding(
                     copper,
@@ -356,7 +435,7 @@ def compare(copper, pads, contacts, bridges=()):
 
 
 def check_planes(pcb, copper):
-    """For declared SOLID planes require the actual plated via landings to share a layer island."""
+    """For declared SOLID planes require plated via landings to share a layer island or 3D stitched copper component."""
     findings = []
     holes = sg.STRtree(next(iter(copper.images.values())).holes)
     for pour in pcb.pours:
@@ -366,14 +445,37 @@ def check_planes(pcb, copper):
         pts = [(round(v.x * MIL), round(v.y * MIL)) for v in pcb.vias if v.net == pour.net]
         img = copper.images[lid]
         candidates = []
+        hole_hits_per_via = []
         for x, y in pts:
             nodes = set()
+            via_hits = []
             for index in holes.query(Point(x, y), predicate="within"):
-                nodes.update(k for n, k in copper.hits[index] if n == lid)
+                hits_at_hole = copper.hits[index]
+                via_hits.extend(hits_at_hole)
+                nodes.update(k for n, k in hits_at_hole if n == lid)
             candidates.append(nodes)
+            hole_hits_per_via.append(via_hits)
         connected = (
             set.intersection(*candidates) if candidates else set(range(len(copper.parts[lid])))
         )
+        # Multi-layer split-ground continuity: when layer `lid` actually carries plane copper
+        # (regions or segments, not an empty/flash-only layer), accept split plane islands
+        # if plated vias stitch all islands and vias of `pour.net` into the same 3D copper component.
+        has_plane_copper = bool(img.layer.regions or img.layer.segments)
+        if not connected and has_plane_copper and pts:
+            comp_sets_3d = []
+            lid_comp_ids = set()
+            for via_hits in hole_hits_per_via:
+                c3d = set()
+                for n, k in via_hits:
+                    cid = copper.ids[n, k]
+                    c3d.add(cid)
+                    if n == lid:
+                        lid_comp_ids.add(cid)
+                comp_sets_3d.append(c3d)
+            common_3d = set.intersection(*comp_sets_3d) if comp_sets_3d else set()
+            if len(common_3d) == 1 and lid_comp_ids == common_3d:
+                connected = common_3d
         if not connected:
             name = img.layer.filename
             msg = f"{pour.name} has no common copper island on layer {lid} at the required via landings."

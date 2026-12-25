@@ -3524,7 +3524,7 @@ window.AGENT_EDA_CATALOG = {
       "category": "resistor",
       "value": "33Ω",
       "mpn": "0402WGF330JTCE",
-      "lcsc": "C25104",
+      "lcsc": "C25105",
       "footprint": "R0402",
       "notes": "33Ω 1% 0402 SPI/I2S/RMII/clock source damping resistor (JLCPCB Basic, live-verified)"
     },
@@ -3533,7 +3533,7 @@ window.AGENT_EDA_CATALOG = {
       "category": "resistor",
       "value": "49.9Ω",
       "mpn": "0402WGF499JTCE",
-      "lcsc": "C25118",
+      "lcsc": "C25120",
       "footprint": "R0402",
       "notes": "49.9Ω 1% 0402 precision termination / audio output resistor (JLCPCB Basic, live-verified)"
     },
@@ -3560,7 +3560,7 @@ window.AGENT_EDA_CATALOG = {
       "category": "resistor",
       "value": "330Ω",
       "mpn": "0402WGF3300TCE",
-      "lcsc": "C25103",
+      "lcsc": "C25104",
       "footprint": "R0402",
       "notes": "330Ω 1% 0402 WS2812B data series / LED resistor (JLCPCB Basic, live-verified)"
     },
@@ -3736,13 +3736,13 @@ window.AGENT_EDA_CATALOG = {
       "notes": "10uF 6.3V X5R 0402 3.3V/5V bulk / VCOM decoupling capacitor (JLCPCB Basic, live-verified)"
     },
     {
-      "id": "cap.22uf_0402_6v3",
+      "id": "cap.22uf_0603_6v3",
       "category": "capacitor",
       "value": "22uF",
-      "mpn": "CL05A226MQ5Q8J8",
+      "mpn": "CL10A226MQ8NRNC",
       "lcsc": "C59461",
-      "footprint": "C0402",
-      "notes": "22uF 6.3V X5R 0402 Buck output bulk capacitor (JLCPCB Basic, live-verified)"
+      "footprint": "C0603",
+      "notes": "22uF 6.3V X5R 0603 Buck output bulk capacitor (JLCPCB Basic, live-verified)"
     }
   ]
 };

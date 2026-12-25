@@ -65,12 +65,15 @@ def _make_390_ball_multipart_raw(*, fp_title: str = "BGA-390_L14.0-W14.0-P0.65-B
             row_ch = chr(ord("A") + ((idx - 1) // 20))
             col_no = ((idx - 1) % 20) + 1
             ball = f"{row_ch}{col_no}"
+            is_left = local_i % 2 == 0
             u_pins.append(
                 {
                     "pinNumber": ball,
                     "pinName": f"BALL_{idx}",
-                    "side": "left" if local_i % 2 == 0 else "right",
+                    "side": "left" if is_left else "right",
                     "direction": "IO",
+                    "x": -120.0 if is_left else 120.0,
+                    "y": float((local_i // 2) * 10 - 240),
                 }
             )
             pads.append(
@@ -113,7 +116,10 @@ def _make_390_ball_multipart_raw(*, fp_title: str = "BGA-390_L14.0-W14.0-P0.65-B
             "Designator": "U?",
         },
         "subParts": sub_parts,
-        "symbol": {"pins": sub_parts[0]["pins"]},
+        "symbol": {
+            "bodyBBox": {"minX": -100.0, "minY": -260.0, "maxX": 100.0, "maxY": 260.0},
+            "pins": sub_parts[0]["pins"],
+        },
         "footprint": {"name": fp_title, "title": fp_title, "pads": pads},
     }
 

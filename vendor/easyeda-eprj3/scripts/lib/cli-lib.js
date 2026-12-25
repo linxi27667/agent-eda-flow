@@ -30,6 +30,29 @@ const path = require('path');
 
 const CACHE_FILE = path.join(os.tmpdir(), 'agent-eda-syslib-geo-cache-v1.json');
 
+function isValidBBox(b) {
+  if (!b || typeof b !== 'object') return false;
+  for (const k of ['minX', 'minY', 'maxX', 'maxY']) {
+    if (typeof b[k] !== 'number' || !Number.isFinite(b[k])) return false;
+  }
+  return b.maxX >= b.minX && b.maxY >= b.minY && (b.maxX > b.minX || b.maxY > b.minY);
+}
+
+function isValidSymbolGeo(sym) {
+  if (!sym || typeof sym !== 'object') return false;
+  if (!isValidBBox(sym.bodyBBox) && !isValidBBox(sym.fullBBox)) return false;
+  if (!Array.isArray(sym.pins)) return false;
+  return sym.pins.every(
+    (p) => p && typeof p === 'object'
+      && typeof p.x === 'number' && Number.isFinite(p.x)
+      && typeof p.y === 'number' && Number.isFinite(p.y)
+  );
+}
+
+function isValidGeoCacheEntry(entry) {
+  return Boolean(entry && typeof entry === 'object' && !entry.error && isValidSymbolGeo(entry.symbol));
+}
+
 function readGeoCache() {
   try {
     return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
@@ -39,9 +62,13 @@ function readGeoCache() {
 }
 
 function writeGeoCache(cache) {
+  const tmp = `${CACHE_FILE}.tmp.${process.pid}.${Math.floor(Math.random() * 1e6)}`;
   try {
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache), 'utf8');
-  } catch (e) { /* best effort */ }
+    fs.writeFileSync(tmp, JSON.stringify(cache), 'utf8');
+    fs.renameSync(tmp, CACHE_FILE);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ }
+  }
 }
 
 const GEOMETRY_HELPER = `
@@ -90,7 +117,7 @@ function resolveDevices(requests, opts) {
   const missing = [];
   for (const r of requests || []) {
     const ck = JSON.stringify([String(r.lcsc || '').toUpperCase(), String(r.name || ''), String(r.subPartName || '')]);
-    if (cache[ck] && cache[ck].symbol && !cache[ck].error) {
+    if (isValidGeoCacheEntry(cache[ck])) {
       hitByKey.set(r.key, Object.assign({}, cache[ck], { key: r.key }));
     } else {
       missing.push(Object.assign({}, r, { _ck: ck }));
@@ -148,7 +175,7 @@ return out;
     for (const item of fresh || []) {
       hitByKey.set(item.key, item);
       const ck = ckByKey.get(item.key);
-      if (ck && item.symbol && !item.error) {
+      if (ck && isValidGeoCacheEntry(item)) {
         cache[ck] = item;
         dirty = true;
       }
@@ -908,5 +935,15 @@ for (const v of arr) {
 return { passed: counts.fatalError === 0 && counts.error === 0, counts, violations };
 `;
 
-module.exports = { resolveDevices, placeInstances, schDrc, stripEmptyShells, normalizeLibraryNameAttrs, resizeBoardOutline };
+module.exports = {
+  resolveDevices,
+  placeInstances,
+  schDrc,
+  stripEmptyShells,
+  normalizeLibraryNameAttrs,
+  resizeBoardOutline,
+  isValidBBox,
+  isValidSymbolGeo,
+  isValidGeoCacheEntry
+};
 

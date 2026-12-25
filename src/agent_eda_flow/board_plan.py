@@ -11,8 +11,57 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .eprj3_parser import ParsedPcb, PcbPad, is_valid_board_outline, point_in_polygon
+from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, is_valid_board_outline, point_in_polygon
 from .si_pi_engine import JLCPCB_STACKUPS
+
+_FIDUCIAL_REF_RE = re.compile(r"^(?:MARK|FID)(?:[\d_-].*)?$", re.IGNORECASE)
+_FIDUCIAL_META_RE = re.compile(r"(?:fiducial|mark[-_ ]?point|optical[-_ ]?mark)", re.IGNORECASE)
+
+
+def _is_optical_fiducial(comp: PcbComponent) -> bool:
+    """Return True for optical fiducials (`MARK*`, `FID*`, `Mark-Point*`) that legitimately have 0 copper pads."""
+    if _FIDUCIAL_REF_RE.match((comp.designator or "").strip()):
+        return True
+    meta = f"{comp.footprint_name} {comp.mpn} {comp.value}"
+    return bool(_FIDUCIAL_META_RE.search(meta))
+
+
+def _build_symbolic_layer_map() -> dict[str, int]:
+    """Map symbolic layer names (`top`/`bottom`/`inner1..inner10`/`15..24`) to EasyEDA Pro copper layer IDs."""
+    lmap: dict[str, int] = {
+        "top": 1,
+        "toplayer": 1,
+        "l1": 1,
+        "1": 1,
+        "bottom": 2,
+        "bottomlayer": 2,
+        "bot": 2,
+        "l2_bot": 2,
+        "2": 2,
+    }
+    for inner_idx in range(1, 11):
+        lid = 14 + inner_idx  # inner1 -> 15 ... inner10 -> 24 (supports up to 12-layer boards)
+        lmap[f"inner{inner_idx}"] = lid
+        lmap[f"innerlayer{inner_idx}"] = lid
+        lmap[str(lid)] = lid
+        if inner_idx >= 2:
+            lmap[f"l{inner_idx + 1}"] = lid
+    return lmap
+
+
+_SYMBOLIC_LAYER_MAP: dict[str, int] = _build_symbolic_layer_map()
+
+
+def _parse_symbolic_layer_id(raw: Any, label: str) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    key = str(raw).strip().lower()
+    if key in _SYMBOLIC_LAYER_MAP:
+        return _SYMBOLIC_LAYER_MAP[key]
+    try:
+        return int(key)
+    except ValueError as exc:
+        raise ValueError(f"{label}: unknown layer key {raw!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -200,7 +249,11 @@ class BoardPlan:
             raise ValueError(
                 "Board-plan layout requires a clean placement seed without unlocked copper or keepouts (set allow_existing_copper=true for ECO/pre-routed flows)"
             )
-        if not pcb.components or any(not c.pads for c in pcb.components.values()):
+        if (
+            not pcb.components
+            or all(not c.pads for c in pcb.components.values())
+            or any(not c.pads and not _is_optical_fiducial(c) for c in pcb.components.values())
+        ):
             raise ValueError(
                 "Board-plan layout requires placed or imported components with readable pad geometry"
             )
@@ -584,7 +637,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             f"pours[{idx_p}]",
             optional={"layer", "layer_id", "name", "order", "fineness", "keep_island", "polygon_mil", "polygon_mm", "rect_mil", "rect_mm"},
         )
-        lid_p = int(ip_d.get("layer_id", ip_d.get("layer", 1)))
+        lid_p = _parse_symbolic_layer_id(ip_d.get("layer_id", ip_d.get("layer", 1)), f"pours[{idx_p}].layer")
         if lid_p not in all_stackup_cu:
             raise ValueError(f"pours[{idx_p}]: layer {lid_p} not in stackup {stackup} copper layers {list(all_stackup_cu)}")
         net_p = _text(ip_d["net"], f"pours[{idx_p}].net")
@@ -616,8 +669,10 @@ def load_board_plan(path: Path) -> BoardPlan:
             lids_k = all_stackup_cu
         elif isinstance(raw_lk, int):
             lids_k = (raw_lk,)
+        elif isinstance(raw_lk, str):
+            lids_k = (_parse_symbolic_layer_id(raw_lk, f"keepouts[{idx_k}].layers"),)
         else:
-            lids_k = tuple(int(x) for x in _items(raw_lk, f"keepouts[{idx_k}].layers"))
+            lids_k = tuple(_parse_symbolic_layer_id(x, f"keepouts[{idx_k}].layers") for x in _items(raw_lk, f"keepouts[{idx_k}].layers"))
         proh_k = tuple(str(x).upper() for x in _items(ik_d.get("prohibit", ik_d.get("prohibit_types", ["POUR", "TRACK", "VIA"])), f"keepouts[{idx_k}].prohibit"))
         keepouts_plan.append(
             KeepoutPlan(
@@ -690,14 +745,6 @@ def load_board_plan(path: Path) -> BoardPlan:
     layer_directions: dict[int, str] | None = None
     raw_ld = data.get("layer_directions")
     if raw_ld is not None:
-        _ld_name_map = {
-            "top": 1, "toplayer": 1, "l1": 1, "1": 1,
-            "bottom": 2, "bottomlayer": 2, "bot": 2, "l2_bot": 2, "2": 2,
-            "inner1": 15, "innerlayer1": 15, "15": 15,
-            "inner2": 16, "innerlayer2": 16, "l3": 16, "16": 16,
-            "inner3": 17, "innerlayer3": 17, "l4": 17, "17": 17,
-            "inner4": 18, "innerlayer4": 18, "l5": 18, "18": 18,
-        }
         if isinstance(raw_ld, str):
             val_dir = raw_ld.strip().lower()
             if val_dir not in {"free", "horizontal", "vertical", "off"}:
@@ -706,13 +753,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         elif isinstance(raw_ld, dict):
             layer_directions = {}
             for k_ld, v_ld in raw_ld.items():
-                k_str = str(k_ld).strip().lower()
-                lid_ld = _ld_name_map.get(k_str)
-                if lid_ld is None:
-                    try:
-                        lid_ld = int(k_str)
-                    except ValueError as exc:
-                        raise ValueError(f"layer_directions: unknown layer key {k_ld!r}") from exc
+                lid_ld = _parse_symbolic_layer_id(k_ld, "layer_directions")
                 if lid_ld not in allowed_net_layers:
                     raise ValueError(f"layer_directions: layer {lid_ld} is not in stackup {stackup}")
                 d_val = str(v_ld).strip().lower()
@@ -826,7 +867,7 @@ def load_board_plan(path: Path) -> BoardPlan:
 
             br_lid = recommend_bus_layer(br_name, stackup_layers, net_names=br_nets, available_layers=all_stackup_cu)
         else:
-            br_lid = int(raw_br_lid)
+            br_lid = _parse_symbolic_layer_id(raw_br_lid, f"bus_rivers[{idx_br}].layer_id")
         if br_lid not in allowed_net_layers:
             raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): layer_id {br_lid} not in stackup {stackup}")
         br_w = _number(br_d["width_mil"], f"{br_name}.width_mil") if br_d.get("width_mil") is not None else max(fabrication.min_track_mil, 5.0)

@@ -1400,7 +1400,13 @@ def route_coupled_diff_pairs(
     def_hd = via_drill_mil if via_drill_mil is not None else (8.0 if is_6plus else 12.1)
     eff_min_trk = float(fab_min_track_mil) if fab_min_track_mil is not None else (3.5 if is_6plus else 5.0)
     obs = _ObstacleContext(pcb, list(existing_tracks or ()), list(existing_vias or ()), edge_inset_mil=max(16.0, fab_clearance_mil + 10.0))
-    total_deadline = monotonic() + max(1.0, float(total_timeout_s))
+    eff_total_timeout_s = max(1.0, float(total_timeout_s))
+    if len(pairs) > 8:
+        eff_total_timeout_s = max(eff_total_timeout_s, min(90.0, 3.5 * len(pairs)))
+    eff_pair_timeout_s = max(0.5, float(pair_timeout_s))
+    if len(pairs) > 16:
+        eff_pair_timeout_s = min(eff_pair_timeout_s, max(1.2, (eff_total_timeout_s / len(pairs)) * 2.2))
+    total_deadline = monotonic() + eff_total_timeout_s
 
     bga_by_des = {b.designator: b for b in detect_bga_arrays(pcb)}
     comp_min_pitch: dict[str, float] = {}
@@ -1639,7 +1645,7 @@ def route_coupled_diff_pairs(
         if monotonic() >= total_deadline:
             pair_reports.append({"pair": f"{spec.pos_net}/{spec.neg_net}", "routed": False, "reason": "total_timeout_budget_reached"})
             continue
-        pair_deadline = min(total_deadline, monotonic() + max(0.5, float(pair_timeout_s)))
+        pair_deadline = min(total_deadline, monotonic() + eff_pair_timeout_s)
         chain_nodes = _discover_diff_chain_nodes(pcb, spec.pos_net, spec.neg_net)
         if len(chain_nodes) < 2:
             pair_reports.append({"pair": f"{spec.pos_net}/{spec.neg_net}", "routed": False, "reason": "fewer than 2 matched endpoint pairs"})
@@ -1650,7 +1656,7 @@ def route_coupled_diff_pairs(
 
         w = float(spec.width_mil)
         gap = max(fab_clearance_mil, float(spec.gap_mil))
-        w_neck = max(eff_min_trk, min(w, 4.0 if is_6plus else 5.0))
+        w_neck = min(w, eff_min_trk) if is_6plus else max(eff_min_trk, min(w, 5.0))
         pitch = w + gap
         hp = pitch / 2.0
         vd = float(spec.via_od_mil) if spec.via_od_mil is not None else def_vd
@@ -3558,6 +3564,7 @@ def plan_hs_companion_return_vias(
     via_drill_mil: float | None = None,
     clearance_mil: float | None = None,
     min_hole_gap_mil: float | None = None,
+    planned_pours: list[Any] | tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """Drop stackup-matched `GND` companion return vias within `<= 55 mil` of every high-speed transition via."""
     cu_layers = active_copper_layers(pcb)
@@ -3577,8 +3584,71 @@ def plan_hs_companion_return_vias(
         ViaSpec(v.net, v.x, v.y, v.via_d, v.hole_d) for v in pcb.vias
     ]
     obs = _ObstacleContext(pcb, tracks, vias, edge_inset_mil=max(20.0, vd / 2.0 + 14.0))
-
     gnd_u = gnd_net.upper()
+
+    # Domain-safe pour check: never drop GND companion return vias inside AGND/*ISO* pours,
+    # outside primary GND pours when multi-domain pours exist, or inside the outside-edge
+    # danger band `(0, via_r + clr + 2.0)` of any non-GND inner pour polygon.
+    domain_pours: list[tuple[str, int, list[tuple[float, float]]]] = []
+    pour_src = planned_pours if planned_pours else pcb.pours
+    for pr in pour_src:
+        pr_net = getattr(pr, "net", "")
+        pr_lid = int(getattr(pr, "layer_id", 0) or 0)
+        pr_poly = getattr(pr, "polygon", None) or getattr(pr, "polygon_mil", None) or ()
+        if pr_net and len(pr_poly) >= 3:
+            domain_pours.append((str(pr_net), pr_lid, list(pr_poly)))
+
+    def _poly_edge_dist(px: float, py: float, poly: list[tuple[float, float]]) -> float:
+        n_p = len(poly)
+        best_d = math.inf
+        for i_p in range(n_p):
+            ax, ay = poly[i_p]
+            bx, by = poly[(i_p + 1) % n_p]
+            d_e = _seg_to_point_dist(ax, ay, bx, by, px, py)
+            if d_e < best_d:
+                best_d = d_e
+        return best_d
+
+    def _is_non_gnd_ground_iso(net_n: str) -> bool:
+        nu = net_n.strip().upper()
+        if not nu or nu == gnd_u:
+            return False
+        return bool(
+            "AGND" in nu
+            or "PGND" in nu
+            or "DGND" in nu
+            or "ISO" in nu
+            or nu.startswith("GND_")
+            or nu.endswith("_GND")
+            or nu in {"EARTH", "CHASSIS_GND", "VSS", "GNDA", "GNDD"}
+        )
+
+    gnd_polys = [poly for pn, lid_p, poly in domain_pours if pn.strip().upper() == gnd_u and (lid_p >= 15 or len(cu_layers) <= 2)]
+    non_gnd_gnd_polys = [poly for pn, _lid_p, poly in domain_pours if _is_non_gnd_ground_iso(pn)]
+    non_gnd_inner_polys = [poly for pn, lid_p, poly in domain_pours if lid_p >= 15 and pn.strip().upper() != gnd_u]
+    has_multidomain = bool(non_gnd_gnd_polys or non_gnd_inner_polys)
+    vr_comp = vd / 2.0
+
+    def _domain_safe_gnd(vx_c: float, vy_c: float) -> bool:
+        if not has_multidomain:
+            return True
+        for poly in non_gnd_gnd_polys:
+            if point_in_polygon(vx_c, vy_c, poly, eps=-1.0) or _poly_edge_dist(vx_c, vy_c, poly) < vr_comp + clr + 2.0:
+                return False
+        if gnd_polys:
+            in_primary = False
+            for poly in gnd_polys:
+                if point_in_polygon(vx_c, vy_c, poly, eps=-1.0) and _poly_edge_dist(vx_c, vy_c, poly) >= clr:
+                    in_primary = True
+                    break
+            if not in_primary:
+                return False
+        danger_band = vr_comp + clr + 2.0
+        for poly in non_gnd_inner_polys:
+            if not point_in_polygon(vx_c, vy_c, poly, eps=-1.0):
+                if _poly_edge_dist(vx_c, vy_c, poly) < danger_band:
+                    return False
+        return True
     gnd_pts: list[tuple[float, float]] = [
         (v.x, v.y) for v in vias if (v.net or "").upper() == gnd_u
     ] + [
@@ -3604,7 +3674,7 @@ def plan_hs_companion_return_vias(
             for ang in angles:
                 cx = round(v.x + r * math.cos(ang), 2)
                 cy = round(v.y + r * math.sin(ang), 2)
-                if obs.via_clear(cx, cy, vd, hd, {gnd_net}, clr=clr, hole_gap=hole_gap, layers=tuple(cu_layers)):
+                if _domain_safe_gnd(cx, cy) and obs.via_clear(cx, cy, vd, hd, {gnd_net}, clr=clr, hole_gap=hole_gap, layers=tuple(cu_layers)):
                     nv = ViaSpec(gnd_net, cx, cy, vd, hd, False)
                     obs.add_via(nv)
                     added_vias.append(nv)
@@ -4467,11 +4537,88 @@ def gloss_pcb_tracks(
                     glossed_out.append(t_new)
                     obs.index_track(t_new)
 
+    # Final pass: prune microscopic (< 1.0 mil) orphaned unlocked track fragments completely
+    # disconnected from all pads, vias, footprint vias, and other tracks of their net.
+    vias_by_net_all: dict[str, list[tuple[float, float, float]]] = collections.defaultdict(list)
+    for v_d in vias:
+        if v_d.net:
+            vias_by_net_all[v_d.net].append((v_d.x, v_d.y, v_d.via_d))
+    for fv_d in pcb.footprint_vias:
+        if fv_d.net:
+            vias_by_net_all[fv_d.net].append((fv_d.x, fv_d.y, max(fv_d.via_d, fv_d.hole_d)))
+
+    by_nl_idx: dict[tuple[str, int], list[int]] = collections.defaultdict(list)
+    for idx_t, tr_d in enumerate(glossed_out):
+        if tr_d.net:
+            by_nl_idx[(tr_d.net, tr_d.layer_id)].append(idx_t)
+
+    drop_dust_idxs: set[int] = set()
+    for (d_net, d_lid), idxs_nl in by_nl_idx.items():
+        short_unlock = [
+            ti for ti in idxs_nl
+            if (not (preserve_locked and glossed_out[ti].locked))
+            and math.hypot(glossed_out[ti].x2 - glossed_out[ti].x1, glossed_out[ti].y2 - glossed_out[ti].y1) < 1.0
+        ]
+        if not short_unlock:
+            continue
+        # Connected components among short unlocked fragments; a component is orphaned dust
+        # iff its total length < 1.0 mil and it touches 0 pads, 0 vias, and 0 other tracks.
+        d_pads = pad_rects_by_nl.get((d_net, d_lid), ())
+        d_vias = vias_by_net_all.get(d_net, ())
+        short_set = set(short_unlock)
+        other_trks = [glossed_out[ti] for ti in idxs_nl if ti not in short_set]
+
+        def _seg_touches_anchor(
+            tr_a: TrackSpec,
+            _d_pads: list[tuple[float, float, float, float]] | tuple[tuple[float, float, float, float], ...] = d_pads,
+            _d_vias: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...] = d_vias,
+            _other_trks: list[TrackSpec] = other_trks,
+        ) -> bool:
+            hw_a = tr_a.width / 2.0
+            for px, py, pw, ph in _d_pads:
+                if _seg_to_rect_dist(tr_a.x1, tr_a.y1, tr_a.x2, tr_a.y2, px - pw / 2.0, py - ph / 2.0, px + pw / 2.0, py + ph / 2.0) <= hw_a + 1.0:
+                    return True
+            for vx, vy, vd_a in _d_vias:
+                if _seg_to_point_dist(tr_a.x1, tr_a.y1, tr_a.x2, tr_a.y2, vx, vy) <= hw_a + vd_a / 2.0 + 1.0:
+                    return True
+            for ot in _other_trks:
+                if _seg_to_seg_dist(tr_a.x1, tr_a.y1, tr_a.x2, tr_a.y2, ot.x1, ot.y1, ot.x2, ot.y2) <= hw_a + ot.width / 2.0 + 0.5:
+                    return True
+            return False
+
+        visited_s: set[int] = set()
+        for s_idx in short_unlock:
+            if s_idx in visited_s:
+                continue
+            comp_s: list[int] = [s_idx]
+            visited_s.add(s_idx)
+            qi_s = 0
+            while qi_s < len(comp_s):
+                cur_s = glossed_out[comp_s[qi_s]]
+                qi_s += 1
+                for nxt_s in short_unlock:
+                    if nxt_s in visited_s:
+                        continue
+                    tr_n = glossed_out[nxt_s]
+                    if _seg_to_seg_dist(cur_s.x1, cur_s.y1, cur_s.x2, cur_s.y2, tr_n.x1, tr_n.y1, tr_n.x2, tr_n.y2) <= (cur_s.width + tr_n.width) / 2.0 + 0.5:
+                        visited_s.add(nxt_s)
+                        comp_s.append(nxt_s)
+            comp_len = sum(
+                math.hypot(glossed_out[ci].x2 - glossed_out[ci].x1, glossed_out[ci].y2 - glossed_out[ci].y1)
+                for ci in comp_s
+            )
+            if comp_len < 1.0 and not any(_seg_touches_anchor(glossed_out[ci]) for ci in comp_s):
+                drop_dust_idxs.update(comp_s)
+
+    if drop_dust_idxs:
+        glossed_out = [t for idx_t, t in enumerate(glossed_out) if idx_t not in drop_dust_idxs]
+
     return glossed_out, {
         "segments_before": segs_before,
         "segments_after": len(glossed_out),
         "segments_removed": max(0, segs_before - len(glossed_out)),
         "micro_jogs_straightened": jogs_fixed,
+        "dust_tracks_pruned": len(drop_dust_idxs),
         "length_saved_mm": round(len_saved_mil * MIL_TO_MM, 2),
     }
 

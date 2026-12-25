@@ -587,6 +587,7 @@ def audit_pcb_geometry(
     # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9` + `v4.4` 6L+ BGA VIPPO) ---
     from .bga_fanout import detect_bga_arrays, is_exempt_bga_vippo_pad
 
+    eff_bga_vippo = bga_vippo if bga_vippo is not None else getattr(board_plan, "bga_vippo", None)
     bga_arrays_p4 = detect_bga_arrays(pcb) if is_six_plus_layer else []
     n_cu_p4 = len(copper_layers) or (6 if is_six_plus_layer else 4)
 
@@ -620,7 +621,7 @@ def audit_pcb_geometry(
                 continue
             # Strict 6L+ 2D BGA VIPPO exemption: NEVER applies to 2-pin passives (0402/0603), QFP, or QFN!
             is_bga_vippo_ok = (not is_two_pin_passive) and is_exempt_bga_vippo_pad(
-                bga_arrays_p4, des, pad, n_cu_p4, bga_vippo=bga_vippo
+                bga_arrays_p4, des, pad, n_cu_p4, bga_vippo=eff_bga_vippo
             )
             rx1, ry1 = pad.x - pad.width / 2.0, pad.y - pad.height / 2.0
             rx2, ry2 = pad.x + pad.width / 2.0, pad.y + pad.height / 2.0
@@ -1019,9 +1020,10 @@ def audit_pcb_geometry(
     # --- Gate P13: Onboard Ceramic / PCB Antenna Copper Keepout Audit (`v3.11`) ---
     # Ceramic chip antennas (e.g. ANT3216LL00R2400A) and PCB trace antennas require an all-layer (L12) or
     # adjacent-plane copper PROHIBIT keepout region under/around the radiator; solid ground underneath detunes RF.
+    ant_cu_layers = {1, 2} | copper_layers
     ant_keepout_regions = [
         r for r in pcb.regions
-        if r.layer_id in {12, 15, 16, 17, 18, 1, 2}
+        if r.layer_id in ({12} | ant_cu_layers)
         and any(k in r.prohibit_types for k in ("COPPER", "PLANE", "POUR"))
     ]
     antennas_detected = 0
@@ -1042,7 +1044,7 @@ def audit_pcb_geometry(
             antennas_with_keepout += 1
         else:
             has_underlying_pour = any(
-                p.layer_id in {1, 2, 15, 16, 17, 18} and _bboxes_overlap(comp.bbox, p.bbox)
+                p.layer_id in ant_cu_layers and _bboxes_overlap(comp.bbox, p.bbox)
                 for p in (*pcb.pours, *getattr(pcb, "fills", ()))
             )
             if has_underlying_pour:
@@ -1063,12 +1065,19 @@ def audit_pcb_geometry(
     )
     decap_gnd_re = re.compile(r"^(?:GND|DGND|AGND|PGND|VSS)", re.IGNORECASE)
     ic_power_pads: dict[str, list[tuple[float, float]]] = {}
+    inductor_power_pads: dict[str, list[tuple[float, float]]] = {}
     for des, comp in pcb.components.items():
+        des_u = des.strip().upper()
         if re.match(r"^U\d+", des, re.IGNORECASE) and len(comp.pads) >= 4:
             for pad in comp.pads:
                 pnet = (pad.net or "").strip()
                 if pnet and decap_pwr_re.match(pnet) and not decap_gnd_re.match(pnet):
                     ic_power_pads.setdefault(pnet.upper(), []).append((pad.x, pad.y))
+        elif des_u.startswith("L") and not des_u.startswith(("LED", "LCD", "LOGO")):
+            for pad in comp.pads:
+                pnet = (pad.net or "").strip()
+                if pnet and decap_pwr_re.match(pnet) and not decap_gnd_re.match(pnet):
+                    inductor_power_pads.setdefault(pnet.upper(), []).append((pad.x, pad.y))
 
     gnd_via_pts: list[tuple[float, float]] = [
         (v.x, v.y) for v in pcb.vias if v.net and decap_gnd_re.match(v.net.strip())
@@ -1081,6 +1090,7 @@ def audit_pcb_geometry(
     decap_checked = 0
     decap_far_ic = 0
     decap_far_via = 0
+    decap_smps_exempt = 0
     for des, comp in pcb.components.items():
         if not re.match(r"^C\d+", des, re.IGNORECASE) or len(comp.pads) != 2:
             continue
@@ -1093,8 +1103,15 @@ def audit_pcb_geometry(
         else:
             continue
         decap_checked += 1
-        ic_pts = ic_power_pads.get(pwr_pad.net.strip().upper())
-        if ic_pts:
+        pwr_key = pwr_pad.net.strip().upper()
+        ind_pts = inductor_power_pads.get(pwr_key)
+        is_smps_output_cap = bool(
+            ind_pts and min(math.hypot(pwr_pad.x - lx, pwr_pad.y - ly) for lx, ly in ind_pts) <= 160.0
+        )
+        if is_smps_output_cap:
+            decap_smps_exempt += 1
+        ic_pts = ic_power_pads.get(pwr_key)
+        if ic_pts and not is_smps_output_cap:
             min_d = min(math.hypot(pwr_pad.x - ix, pwr_pad.y - iy) for ix, iy in ic_pts)
             if min_d > 320.0:
                 decap_far_ic += 1
@@ -1345,6 +1362,16 @@ def audit_pcb_geometry(
     p17_island_errors = 0
     if island_rep["filled_islands_total"] > 0:
         gnd_names_p17 = {"GND", "AGND", "PGND", "DGND", "VSS"}
+        inner_cu_p17 = (
+            {int(lid) for lid in pcb.layers if 15 <= int(lid) <= 46}
+            | {int(pr.layer_id) for pr in pcb.pours if 15 <= int(pr.layer_id) <= 46}
+            | {int(isl.layer_id) for isl in pcb.poured_islands if 15 <= int(isl.layer_id) <= 46}
+        )
+        inner_sig_track_layers_p17 = {
+            int(t.layer_id)
+            for t in pcb.tracks
+            if 15 <= int(t.layer_id) <= 46 and (t.net or "").strip().upper() not in gnd_names_p17
+        }
         for _lkey, lrec in sorted(island_rep["by_layer"].items()):
             lid_p17 = int(lrec["layer_id"])
             pname_p17 = str(lrec["pour_name"])
@@ -1385,7 +1412,15 @@ def audit_pcb_geometry(
             else:
                 if n_unst > 0 and n_dead == 0:
                     reasons_p17.append(f"{n_unst} unstitched 0-via inner island(s)")
-                if lid_p17 in {15, 18} and net_p17.upper() in gnd_names_p17 and n_isl > 2:
+                lname_p17 = str((pcb.layers.get(lid_p17) or {}).get("layerName") or "").strip().upper()
+                is_explicit_solid_p17 = "SOLID" in pname_p17.upper().split("_") or bool(
+                    re.search(r"(?:^|[^A-Z])GND|GROUND", lname_p17)
+                )
+                is_inner_sig_p17 = (not is_explicit_solid_p17) and (
+                    bool(re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL)", lname_p17))
+                    or lid_p17 in inner_sig_track_layers_p17
+                )
+                if lid_p17 in inner_cu_p17 and not is_inner_sig_p17 and net_p17.upper() in gnd_names_p17 and n_isl > 2:
                     reasons_p17.append(f"solid GND plane fragmented into {n_isl} islands (> 2)")
 
             if reasons_p17:
@@ -1529,12 +1564,13 @@ def audit_pcb_geometry(
 
     layout_score_out = dict(score_pcb_layout(pcb))
     if errors:
-        # Never report a misleading 100 / CARBON score when hard physical audit errors exist!
+        # Never report a misleading 100 / CARBON / GOOD score when hard physical audit errors exist!
+        from .pcb_placer import normalize_layout_score_grade
+
         penalty = min(65, 15 * len(errors))
         layout_score_out["score"] = max(0, min(int(layout_score_out.get("score", 100)) - penalty, 79))
         layout_score_out["hard_blocked"] = True
-        if layout_score_out.get("grade") == "CARBON":
-            layout_score_out["grade"] = "BLOCKED"
+        layout_score_out = normalize_layout_score_grade(layout_score_out)
 
     return {
         "passed": len(errors) == 0,
@@ -1579,6 +1615,7 @@ def audit_pcb_geometry(
                 "caps_checked": decap_checked,
                 "far_from_ic_count": decap_far_ic,
                 "far_gnd_via_count": decap_far_via,
+                "smps_output_caps_exempted": decap_smps_exempt,
             },
             "corner_audit": {
                 "acute_count": acute_count,
@@ -1740,17 +1777,19 @@ def audit_pcb_file(
     svg_out: Path | None = None,
     *,
     bga_vippo: bool | None = None,
+    board_plan: Any | None = None,
     board_plan_path: Path | None = None,
 ) -> dict[str, Any]:
     """High-level entry point: load `.eprj3` / `.epro2` / `.epcb2`, run PCB audit, and optionally emit annotated SVG."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    plan_obj = None
-    if board_plan_path is not None and Path(board_plan_path).exists():
+    plan_obj = board_plan
+    if plan_obj is None and board_plan_path is not None and Path(board_plan_path).exists():
         from .board_plan import load_board_plan
 
         plan_obj = load_board_plan(Path(board_plan_path))
-    report = audit_pcb_geometry(pcb, bga_vippo=bga_vippo, board_plan=plan_obj)
+    eff_bga_vippo = bga_vippo if bga_vippo is not None else getattr(plan_obj, "bga_vippo", None)
+    report = audit_pcb_geometry(pcb, bga_vippo=eff_bga_vippo, board_plan=plan_obj)
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_pcb_audit_svg(pcb, report), encoding="utf-8")
