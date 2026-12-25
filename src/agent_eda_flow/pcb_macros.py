@@ -22,7 +22,14 @@ import re
 from collections import deque
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, point_in_polygon
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    distance_point_to_polygon_edges,
+    point_in_polygon,
+    polygon_signed_area,
+)
 from .pcb_audit import is_hv_net_name
 
 _GLOBAL_POWER_RE = re.compile(
@@ -130,6 +137,182 @@ def _is_global_rail(net: str) -> bool:
     if _LOCAL_REG_SIG_RE.search(net):
         return False
     return bool(_GLOBAL_POWER_RE.match(net))
+
+
+_EDGE_OVERHANG_META_RE = re.compile(
+    r"(TYPE[-_ ]?C|USB[-_ ]?C|USB_C|MICRO[-_ ]?USB|HDMI|RJ45|HR9111|SMA[-_ ]?[KJM]?|SMA[-_ ]?RF|"
+    r"U\.?FL|IPEX|TF[-_ ]?0|KH[-_ ]?TF|MICROSD|SD[-_ ]?CARD|AUDIO|PJ[-_ ]?3|3\.5MM|PHONE[-_ ]?JACK|"
+    r"DC[-_ ]?00|DC[-_ ]?JACK|BARREL|SIDE[-_ ]?TACT|RIGHT[-_ ]?ANGLE|TS[-_ ]?1|KFC|SKRT|TACT|"
+    r"FPC|FFC|AFA07|PH2\.?0|XH2\.?54|JST|XT30|XT60|KF301|WJ2EDG|WJ15EDG|2EDG|SFP|QSFP|"
+    r"DISPLAYPORT|VGA|DB9|RS232|BNC|NANO[-_ ]?SIM|SIM[-_ ]?CARD|SIM[-_ ]?SLOT|CONN[-_ ]?TH|HDR[-_ ]?RA)",
+    re.IGNORECASE,
+)
+_NON_OVERHANG_REF_RE = re.compile(
+    r"^(U|R|C|L|D|Q|F|X|Y|LED|TVS|RV|RLY|TP|MARK|FID|FB|ZD|MH|M3|HOLE)\d+",
+    re.IGNORECASE,
+)
+
+
+def is_edge_overhang_allowed_component(des: str, comp: PcbComponent) -> bool:
+    """Return True for right-angle / edge-launch connectors & side switches allowed to overhang <= 180 mil off board edge."""
+    ud = (des or "").strip().upper()
+    if ud.startswith(("CN", "J", "USB", "HDMI", "RJ", "SMA", "TF", "CON", "TB", "ANT", "RF", "FPC", "JACK", "AUD", "SIM", "SW")):
+        # Exclude internal jumpers (`JP*`) only if clearly non-edge? Keep `J*` and `CN*` allowed, exclude `R*`/`C*`/`U*`/`D*`!
+        return True
+    if _NON_OVERHANG_REF_RE.match(ud):
+        return False
+    meta = f"{comp.mpn} {comp.value} {comp.footprint_name}".upper()
+    return bool(_EDGE_OVERHANG_META_RE.search(meta))
+
+
+def _seg_to_rect_dist(
+    ax: float, ay: float, bx: float, by: float, rx1: float, ry1: float, rx2: float, ry2: float
+) -> float:
+    """Exact minimum Euclidean distance between segment `(ax,ay)-(bx,by)` and axis-aligned rect `[rx1,ry1,rx2,ry2]`."""
+    def _pt_rect(px: float, py: float) -> float:
+        dx = max(0.0, rx1 - px, px - rx2)
+        dy = max(0.0, ry1 - py, py - ry2)
+        return math.hypot(dx, dy)
+
+    # Check if segment intersects rect via Liang-Barsky clipping
+    dx, dy = bx - ax, by - ay
+    t0, t1 = 0.0, 1.0
+    intersects = True
+    for p, q in ((-dx, ax - rx1), (dx, rx2 - ax), (-dy, ay - ry1), (dy, ry2 - ay)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                intersects = False
+                break
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    intersects = False
+                    break
+                t0 = max(t0, r)
+            else:
+                if r < t0:
+                    intersects = False
+                    break
+                t1 = min(t1, r)
+    if intersects and t0 <= t1:
+        return 0.0
+    best = min(_pt_rect(ax, ay), _pt_rect(bx, by))
+    l2 = dx * dx + dy * dy
+    for cx, cy in ((rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)):
+        if l2 > 1e-12:
+            t = max(0.0, min(1.0, ((cx - ax) * dx + (cy - ay) * dy) / l2))
+            d = math.hypot(cx - (ax + t * dx), cy - (ay + t * dy))
+        else:
+            d = math.hypot(cx - ax, cy - ay)
+        if d < best:
+            best = d
+    return best
+
+
+def check_component_board_containment(
+    des: str,
+    comp: PcbComponent,
+    b: tuple[float, float, float, float],
+    outline_poly: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+    *,
+    edge_overhang_allow: bool = True,
+    max_overhang_mil: float = 180.0,
+) -> tuple[bool, bool, float]:
+    """Check whether component `des` with world bbox `b` lies legally inside `outline_poly` (or validly overhangs edge).
+
+    Returns `(is_onboard, is_edge_overhanging, max_outside_mil)`.
+    """
+    bx1, by1, bx2, by2 = board_bbox
+    poly = outline_poly if len(outline_poly) >= 3 else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    mx, my = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
+    sample_pts = (
+        (b[0], b[1]),
+        (b[2], b[1]),
+        (b[2], b[3]),
+        (b[0], b[3]),
+        (mx, b[1]),
+        (mx, b[3]),
+        (b[0], my),
+        (b[2], my),
+        (mx, my),
+    )
+    max_out = 0.0
+    corners_in = 0
+    for idx_s, (px, py) in enumerate(sample_pts):
+        if point_in_polygon(px, py, poly, eps=1.5):
+            if idx_s < 4:
+                corners_in += 1
+            continue
+        d_out = distance_point_to_polygon_edges(px, py, poly)
+        if d_out > max_out:
+            max_out = d_out
+    if max_out <= 1.5:
+        return (True, False, 0.0)
+    if edge_overhang_allow and is_edge_overhang_allowed_component(des, comp):
+        if max_out <= max_overhang_mil + 0.5:
+            # Verify component is physically docked to the board (not floating completely detached outside!)
+            pads_on = sum(1 for p in comp.pads if point_in_polygon(p.x, p.y, poly, eps=25.0))
+            anchored_on_board = (
+                corners_in >= 1
+                or point_in_polygon(mx, my, poly, eps=35.0)
+                or (bool(comp.pads) and pads_on * 2 >= len(comp.pads))
+            )
+            if anchored_on_board:
+                return (True, True, round(max_out, 2))
+    return (False, False, round(max_out, 2))
+
+
+def _bbox_dist_to_outline_edges(
+    b: tuple[float, float, float, float],
+    outline_poly: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+) -> float:
+    bx1, by1, bx2, by2 = board_bbox
+    poly = outline_poly if len(outline_poly) >= 3 else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    n = len(poly)
+    best = float("inf")
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        d = _seg_to_rect_dist(ax, ay, bx, by, b[0], b[1], b[2], b[3])
+        if d < best:
+            best = d
+            if best <= 1e-6:
+                return 0.0
+    return best
+
+
+def _nearest_outline_edge_cardinal(
+    b: tuple[float, float, float, float],
+    outline_poly: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+) -> tuple[float, str]:
+    bx1, by1, bx2, by2 = board_bbox
+    poly = list(outline_poly) if len(outline_poly) >= 3 else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    if polygon_signed_area(poly) < 0.0:
+        poly.reverse()
+    n = len(poly)
+    best_d = float("inf")
+    best_edge = "WEST"
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        elen = math.hypot(dx, dy)
+        if elen < 1e-3:
+            continue
+        d = _seg_to_rect_dist(ax, ay, bx, by, b[0], b[1], b[2], b[3])
+        if d < best_d:
+            best_d = d
+            # Outward normal for CCW polygon edge (dx, dy) is (dy/L, -dx/L)
+            onx, ony = dy / elen, -dx / elen
+            if abs(onx) >= abs(ony):
+                best_edge = "EAST" if onx >= 0.0 else "WEST"
+            else:
+                best_edge = "NORTH" if ony >= 0.0 else "SOUTH"
+    return (best_d, best_edge)
 
 
 def _is_connector_comp(des: str, comp: PcbComponent) -> bool:
@@ -1255,22 +1438,28 @@ def estimate_compact_board_size_mil(
     *,
     compact: bool = False,
     dual_side: bool = False,
+    density_mode: str = "standard",
 ) -> tuple[float, float]:
-    """Estimate compact Carbon-grade landscape board dimensions (mil) from real footprint areas."""
+    """Estimate compact Carbon-grade or tight commercial board dimensions (mil) from real footprint areas."""
+    mode = str(density_mode or ("compact" if compact else "standard")).strip().lower()
+    if mode not in {"standard", "compact", "commercial"}:
+        mode = "compact" if compact else "standard"
+    is_commercial = mode == "commercial"
+    is_compact = compact or mode == "compact"
+
     total_area = 0.0
     passive_area = 0.0
     fine_pitch_escape_area = 0.0
     for c in pcb.components.values():
         b = _exact_bbox(c, c.x, c.y, c.angle)
-        w = max(40.0 if compact else 55.0, b[2] - b[0])
-        h = max(40.0 if compact else 55.0, b[3] - b[1])
-        pad_gap = 12.0 if compact else 25.0
+        w = max(30.0 if is_commercial else (40.0 if is_compact else 55.0), b[2] - b[0])
+        h = max(30.0 if is_commercial else (40.0 if is_compact else 55.0), b[3] - b[1])
+        pad_gap = 10.0 if is_commercial else (12.0 if is_compact else 25.0)
         a = (w + pad_gap) * (h + pad_gap)
         total_area += a
         if len(c.pads) == 2 and not any(p.layer_id == 12 or p.hole_d > 0.1 for p in c.pads):
             passive_area += a
         # Fine-pitch QFN/QFP/BGA (>= 32 pins) requires a dedicated escape moat + routing fanout apron
-        # so `--compact` never crushes dense SoC/driver boards below physical routability!
         if len(c.pads) >= 32:
             smd_p = [p for p in c.pads if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)]
             min_pitch = 999.0
@@ -1282,12 +1471,29 @@ def estimate_compact_board_size_mil(
                     if 1.0 < d_p < min_pitch:
                         min_pitch = d_p
             if min_pitch <= 22.0:  # <= ~0.55 mm fine-pitch QFP/QFN
-                moat_expand = 380.0 if (min_pitch <= 16.0 or len(c.pads) >= 80) else 220.0
+                if is_commercial:
+                    moat_expand = 140.0 if (min_pitch <= 16.0 or len(c.pads) >= 80) else 95.0
+                else:
+                    moat_expand = 380.0 if (min_pitch <= 16.0 or len(c.pads) >= 80) else 220.0
                 fine_pitch_escape_area += (w + 2.0 * moat_expand) * (h + 2.0 * moat_expand)
-    eff_area = total_area - (0.45 * passive_area if dual_side else 0.0)
+    eff_area = total_area - ((0.50 if is_commercial else 0.45) * passive_area if dual_side else 0.0)
     arch = discover_pcb_architecture(pcb)
     n = len(pcb.components)
-    if compact:
+    if is_commercial:
+        fill_mult = (1.25 if dual_side else 1.48) if n >= 60 else (1.38 if dual_side else 1.62)
+        escape_floor = fine_pitch_escape_area * (1.25 if dual_side else 1.45)
+        target_area = max(eff_area * fill_mult, escape_floor, 220_000.0)
+        bx1_c, by1_c, bx2_c, by2_c = pcb.board_bbox
+        cur_w_c, cur_h_c = bx2_c - bx1_c, by2_c - by1_c
+        if cur_w_c >= 400.0 and cur_h_c >= 400.0 and 0.5 <= (cur_w_c / cur_h_c) <= 2.0:
+            aspect = cur_w_c / cur_h_c
+        else:
+            aspect = 1.35
+        snap_step = 50.0
+        w = math.ceil(math.sqrt(target_area * aspect) / snap_step) * snap_step
+        h = math.ceil((w / aspect) / snap_step) * snap_step
+        return (max(500.0, w), max(500.0, h))
+    if is_compact:
         fill_mult = (1.40 if dual_side else 1.75) if n >= 80 else (1.55 if dual_side else 1.95)
         escape_floor = fine_pitch_escape_area * (1.85 if dual_side else 2.20) + (
             (1_600_000.0 if dual_side else 2_100_000.0) if fine_pitch_escape_area > 0.0 else 0.0
@@ -3027,29 +3233,48 @@ def solve_carbon_hierarchical_layout(
 # ---------------------------------------------------------------------------
 
 
-def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
-    """Compute an objective 0-100 Carbon-grade PCB Layout Quality Score with actionable findings."""
+def score_pcb_layout(
+    pcb: ParsedPcb,
+    *,
+    edge_overhang_allow: bool = True,
+    max_overhang_mil: float = 180.0,
+) -> dict[str, Any]:
+    """Compute an objective 0-100 commercial & Carbon-grade PCB Layout Quality Score with actionable findings.
+
+    Supports arbitrary non-rectangular polygon outlines (L/T/notched/filleted/circular via `point_in_polygon`),
+    allows valid flush / edge-launch connector overhangs (`<= 180 mil` / `4.5 mm`) without false `L_OFFBOARD`,
+    and evaluates decoupling & subsystem proximity to nearest same-net pins (not BGA center!).
+    """
     arch = discover_pcb_architecture(pcb)
     comps = pcb.components
     bx1, by1, bx2, by2 = pcb.board_bbox
     bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+    outline_poly = (
+        list(pcb.board_outline)
+        if len(pcb.board_outline) >= 3
+        else [(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)]
+    )
     findings: list[dict[str, Any]] = []
     penalties = 0
 
-    # 1. Zero footprint overlap & zero off-board overhang (hard gates, supporting dual-side & rounded outlines!)
+    # 1. Zero footprint overlap & polygon-aware off-board check (allowing valid <=180 mil flush edge connectors!)
     boxes = {d: _exact_bbox(c, c.x, c.y, c.angle) for d, c in comps.items()}
-    has_rounded_poly = len(pcb.board_outline) > 4
-    offboard = [
-        d for d, b in boxes.items()
-        if b[0] < bx1 - 1.0 or b[1] < by1 - 1.0 or b[2] > bx2 + 1.0 or b[3] > by2 + 1.0
-        or (
-            has_rounded_poly
-            and not all(
-                point_in_polygon(px, py, pcb.board_outline, eps=1.5)
-                for px, py in ((b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3]))
-            )
+    offboard: list[str] = []
+    flush_overhang_refs: list[str] = []
+    for d, b in boxes.items():
+        on_ok, is_flush, _out_d = check_component_board_containment(
+            d,
+            comps[d],
+            b,
+            outline_poly,
+            pcb.board_bbox,
+            edge_overhang_allow=edge_overhang_allow,
+            max_overhang_mil=max_overhang_mil,
         )
-    ]
+        if not on_ok:
+            offboard.append(d)
+        elif is_flush:
+            flush_overhang_refs.append(d)
     if offboard:
         penalties += min(30, 10 * len(offboard))
         findings.append({"code": "L_OFFBOARD", "severity": "error", "count": len(offboard), "items": offboard[:8]})
@@ -3101,7 +3326,7 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         penalties += min(35, 8 * overlaps)
         findings.append({"code": "L_OVERLAP", "severity": "error", "count": overlaps})
 
-    # 2. Edge connector docking (external terminals within 180 mil of perimeter)
+    # 2. Edge connector docking (external terminals within 180 mil of real polygon perimeter, including inner steps!)
     debug_set = set(arch["debug_headers"])
     ext_conns = [
         d for d, c in comps.items()
@@ -3110,7 +3335,7 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     undocked = []
     for cd in ext_conns:
         b = boxes[cd]
-        edge_dist = min(b[0] - bx1, bx2 - b[2], b[1] - by1, by2 - b[3])
+        edge_dist = 0.0 if cd in flush_overhang_refs else _bbox_dist_to_outline_edges(b, outline_poly, pcb.board_bbox)
         if edge_dist > 180.0:
             undocked.append({"ref": cd, "edge_dist_mil": round(edge_dist, 1)})
     if undocked:
@@ -3125,13 +3350,7 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
         if not _MODERN_ASYM_CONN_RE.search(mpn_u):
             continue
         b = boxes[cd]
-        dists_edge = [
-            (b[0] - bx1, "WEST"),
-            (bx2 - b[2], "EAST"),
-            (b[1] - by1, "SOUTH"),
-            (by2 - b[3], "NORTH"),
-        ]
-        min_d, near_edge = min(dists_edge, key=lambda x: x[0])
+        min_d, near_edge = _nearest_outline_edge_cardinal(b, outline_poly, pcb.board_bbox)
         if min_d > 220.0:
             continue
         expected_ang = _edge_connector_angle(c, near_edge)
@@ -3214,6 +3433,19 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     split_pairs = []
     for label, a, b, limit in pair_checks:
         dist = math.hypot(comps[a].x - comps[b].x, comps[a].y - comps[b].y)
+        # On large BGAs/SoCs (>= 400 mil), measure nearest shared-net pin distance so large package half-width
+        # never falsely penalizes tightly-docked Flash/XTAL/PHY/peripherals!
+        ba, bb = boxes[a], boxes[b]
+        if dist > limit and max(ba[2] - ba[0], ba[3] - ba[1], bb[2] - bb[0], bb[3] - bb[1]) >= 400.0:
+            shared_sig = (
+                {p.net for p in comps[a].pads if p.net and not _is_global_rail(p.net)}
+                & {p.net for p in comps[b].pads if p.net and not _is_global_rail(p.net)}
+            )
+            if shared_sig:
+                pa_s = [p for p in comps[a].pads if p.net in shared_sig]
+                pb_s = [p for p in comps[b].pads if p.net in shared_sig]
+                if pa_s and pb_s:
+                    dist = min(dist, min(math.hypot(pa.x - pb.x, pa.y - pb.y) for pa in pa_s for pb in pb_s))
         if dist > limit:
             split_pairs.append({"pair": label, "a": a, "b": b, "dist_mil": round(dist, 1), "limit_mil": limit})
     if split_pairs:
@@ -3384,6 +3616,42 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
     quad_balance_pct = round(max(0.0, 100.0 * (1.0 - (max(quad_counts) - min(quad_counts)) / (4.0 * avg_q))), 1)
     silk_metrics = audit_silkscreen_quality(pcb)
 
+    # 8b. Commercial High-Density & Nearest-Pin Decoupling Telemetry (measured to nearest same-net IC pin, NOT BGA center!)
+    poly_area_mil2 = abs(polygon_signed_area(outline_poly)) if len(outline_poly) >= 3 else (bw * bh)
+    board_area_cm2 = round(max(0.01, poly_area_mil2 * (0.00254 * 0.00254)), 2)
+    density_comps_per_cm2 = round(len(comps) / board_area_cm2, 2)
+    bottom_count = sum(1 for c in comps.values() if c.layer_id == 2)
+    bottom_pct = round(100.0 * bottom_count / max(1, len(comps)), 1)
+
+    ic_pwr_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+    for d_ic, c_ic in comps.items():
+        if len(c_ic.pads) < 4 or _is_connector_comp(d_ic, c_ic):
+            continue
+        for p_ic in c_ic.pads:
+            if p_ic.net and not re.match(r"^(GND|AGND|PGND|DGND|VSS)$", p_ic.net, re.IGNORECASE):
+                ic_pwr_pads_by_net.setdefault(p_ic.net, []).append((p_ic.x, p_ic.y))
+    decap_pin_dists: list[float] = []
+    for d_c, c_c in comps.items():
+        if not d_c.upper().startswith("C") or len(c_c.pads) != 2:
+            continue
+        has_gnd = any(re.match(r"^(GND|AGND|PGND|DGND|VSS)$", p.net or "", re.IGNORECASE) for p in c_c.pads)
+        if not has_gnd:
+            continue
+        pwr_pads_c = [p for p in c_c.pads if p.net and not re.match(r"^(GND|AGND|PGND|DGND|VSS)$", p.net, re.IGNORECASE)]
+        for pp_c in pwr_pads_c:
+            ic_pts = ic_pwr_pads_by_net.get(pp_c.net)
+            if ic_pts:
+                decap_pin_dists.append(min(math.hypot(pp_c.x - ix, pp_c.y - iy) for ix, iy in ic_pts))
+                break
+    decap_pin_dists.sort()
+    decap_med = round(decap_pin_dists[len(decap_pin_dists) // 2], 1) if decap_pin_dists else 0.0
+    decap_max = round(max(decap_pin_dists), 1) if decap_pin_dists else 0.0
+    decap_close_pct = (
+        round(100.0 * sum(1 for d_v in decap_pin_dists if d_v <= 300.0) / len(decap_pin_dists), 1)
+        if decap_pin_dists
+        else 100.0
+    )
+
     has_hard_error = any(f.get("severity") == "error" for f in findings)
     score = max(0, 100 - penalties)
     if has_hard_error:
@@ -3401,6 +3669,17 @@ def score_pcb_layout(pcb: ParsedPcb) -> dict[str, Any]:
             "quadrant_balance_pct": quad_balance_pct,
             "visible_silk_count": silk_metrics["checked_designators"],
             "silk_issues": silk_metrics["total_issues"],
+        },
+        "commercial_metrics": {
+            "board_area_cm2": board_area_cm2,
+            "density_comps_per_cm2": density_comps_per_cm2,
+            "bottom_pct": bottom_pct,
+            "edge_flush_overhang_connectors": len(flush_overhang_refs),
+            "edge_flush_overhang_refs": sorted(flush_overhang_refs),
+            "decap_checked": len(decap_pin_dists),
+            "decap_nearest_pin_median_mil": decap_med,
+            "decap_nearest_pin_max_mil": decap_max,
+            "decap_within_300mil_pct": decap_close_pct,
         },
         "overlaps": overlaps,
         "offboard": len(offboard),
