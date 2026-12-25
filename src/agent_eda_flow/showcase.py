@@ -146,7 +146,7 @@ def _render_interactive_pcb_svg(pcb: ParsedPcb, enet: dict[str, Any]) -> str:
 
     parts: list[str] = [
         f'<svg id="pcb-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw:.1f} {vh:.1f}" '
-        f'width="100%" height="100%" role="img" aria-label="Interactive 4-Layer PCB Vector">',
+        f'width="100%" height="100%" role="img" aria-label="Interactive {max(2, len(active_copper_layers(pcb)))}-Layer PCB Vector">',
         '<defs>',
         '<pattern id="cad-grid" width="200" height="200" patternUnits="userSpaceOnUse">',
         '<path d="M 200 0 L 0 0 0 200" fill="none" stroke="rgba(255,255,255,0.045)" stroke-width="2"/>',
@@ -180,10 +180,23 @@ def _render_interactive_pcb_svg(pcb: ParsedPcb, enet: dict[str, Any]) -> str:
         )
     parts.append('</g>')
 
-    # Pours per layer (supports 4-layer and 6-layer copper stacks cleanly)
-    cu_ids = set(active_copper_layers(pcb))
-    is_six_plus = len(cu_ids) >= 6 or 17 in cu_ids or 18 in cu_ids
-    if is_six_plus:
+    # Pours & tracks per layer (supports 2L/4L/6L/8L/10L/12L copper stacks cleanly)
+    cu_ids = sorted(active_copper_layers(pcb))
+    inner_ids = [lid for lid in cu_ids if 15 <= lid <= 46]
+    total_cu = max(len(cu_ids), 2 + len(inner_ids))
+    if total_cu >= 8:
+        inner_palette = [
+            "#1F8A5B", "#9A67EA", "#06B6D4", "#D99126",
+            "#EC4899", "#19806F", "#84CC16", "#F97316",
+            "#14B8A6", "#A855F7",
+        ]
+        layer_cfg = [
+            (lid, f"l{idx + 2}", inner_palette[idx % len(inner_palette)], 0.22)
+            for idx, lid in enumerate(inner_ids)
+        ]
+        layer_cfg.append((2, f"l{total_cu}", "#4A8FE7", 0.18))
+        layer_cfg.append((1, "l1", "#D9483B", 0.16))
+    elif total_cu >= 6 or 17 in inner_ids or 18 in inner_ids:
         layer_cfg = [
             (15, "l2", "#1F8A5B", 0.24),
             (16, "l3", "#9A67EA", 0.22),
@@ -310,7 +323,7 @@ def _detect_mcu_summary(enet: dict[str, Any]) -> str:
         pr = item.get("props") or {}
         mpn = str(pr.get("Manufacturer Part") or pr.get("Value") or "")
         up = mpn.upper()
-        if any(k in up for k in ("STM32", "ESP32", "GD32", "CH32", "MSPM0", "RP2040")):
+        if any(k in up for k in ("RK3588", "K230", "RK3566", "RV1106", "T113", "V853", "STM32MP", "STM32", "ESP32", "GD32", "CH32", "MSPM0", "RP2040", "NRF5")):
             return mpn
     return "MCU"
 
@@ -667,7 +680,7 @@ def generate_showcase_site(
     download_ledger: list[dict[str, Any]] = []
     if fab_dir and fab_dir.is_dir():
         for fname, role_zh, role_en in [
-            ("Gerber.zip", "4 层 RS-274X 光绘与钻孔包", "4-Layer RS-274X Gerber & Excellon Drill Bundle"),
+            ("Gerber.zip", f"{layer_count} 层 RS-274X 光绘与钻孔包", f"{layer_count}-Layer RS-274X Gerber & Excellon Drill Bundle"),
             ("BOM.csv", "立创 SMT 标准物料清单", "Standard SMT Bill of Materials"),
             ("CPL.csv", "贴片机坐标 Pick-and-Place 文件", "SMT Component Placement Coordinates"),
         ]:
@@ -1084,8 +1097,79 @@ def _build_html_document(
             '</div></div>'
         )
 
-    is_6l_doc = layer_count >= 6
-    if is_6l_doc:
+    if layer_count >= 8:
+        if layer_count >= 12:
+            stack_code, stack_title = "JLC12161H-3313", "12-Layer High-Density SoC/LPDDR5/PCIe3"
+            layer_meta = [
+                ("l1", "L1 Top", "#D9483B", "L1 Top Signal · 1 oz"),
+                ("l2", "L2 GND", "#1F8A5B", "L2 Solid Reference GND · 0.5 oz"),
+                ("l3", "L3 Sig", "#9A67EA", "L3 Inner Signal (H) · 0.5 oz"),
+                ("l4", "L4 Sig", "#06B6D4", "L4 Inner Signal (V) · 0.5 oz"),
+                ("l5", "L5 GND", "#19806F", "L5 Solid Reference GND · 0.5 oz"),
+                ("l6", "L6 PWR", "#D99126", "L6 Split Core/DDR Power · 0.5 oz"),
+                ("l7", "L7 PWR", "#F97316", "L7 Split IO/Aux Power · 0.5 oz"),
+                ("l8", "L8 GND", "#14B8A6", "L8 Solid Reference GND · 0.5 oz"),
+                ("l9", "L9 Sig", "#EC4899", "L9 Inner Signal (H) · 0.5 oz"),
+                ("l10", "L10 Sig", "#84CC16", "L10 Inner Signal (V) · 0.5 oz"),
+                ("l11", "L11 GND", "#0F766E", "L11 Solid Reference GND · 0.5 oz"),
+                ("l12", "L12 Bot", "#4A8FE7", "L12 Bottom Signal / Decap · 1 oz"),
+            ]
+        elif layer_count >= 10:
+            stack_code, stack_title = "JLC10161H-3313", "10-Layer High-Density SoC/DDR"
+            layer_meta = [
+                ("l1", "L1 Top", "#D9483B", "L1 Top Signal · 1 oz"),
+                ("l2", "L2 GND", "#1F8A5B", "L2 Solid Reference GND · 0.5 oz"),
+                ("l3", "L3 Sig", "#9A67EA", "L3 Inner Signal (H) · 0.5 oz"),
+                ("l4", "L4 Sig", "#06B6D4", "L4 Inner Signal (V) · 0.5 oz"),
+                ("l5", "L5 GND", "#19806F", "L5 Solid Reference GND · 0.5 oz"),
+                ("l6", "L6 PWR", "#D99126", "L6 Split Power Islands · 0.5 oz"),
+                ("l7", "L7 Sig", "#EC4899", "L7 Inner Signal (H) · 0.5 oz"),
+                ("l8", "L8 Sig", "#84CC16", "L8 Inner Signal (V) · 0.5 oz"),
+                ("l9", "L9 GND", "#0F766E", "L9 Solid Reference GND · 0.5 oz"),
+                ("l10", "L10 Bot", "#4A8FE7", "L10 Bottom Signal / Decap · 1 oz"),
+            ]
+        else:
+            stack_code, stack_title = "JLC08161H-3313", "8-Layer High-Speed BGA/SoC"
+            layer_meta = [
+                ("l1", "L1 Top", "#D9483B", "L1 Top Signal · 1 oz (No Outer Pour)"),
+                ("l2", "L2 GND", "#1F8A5B", "L2 Solid Reference GND · 0.5 oz"),
+                ("l3", "L3 Sig", "#9A67EA", "L3 Inner Signal (H) · 0.5 oz"),
+                ("l4", "L4 Sig", "#06B6D4", "L4 Inner Signal (V) · 0.5 oz"),
+                ("l5", "L5 PWR", "#D99126", "L5 Split Power Islands · 0.5 oz"),
+                ("l6", "L6 Sig", "#EC4899", "L6 Inner Signal (H) · 0.5 oz"),
+                ("l7", "L7 GND", "#19806F", "L7 Solid Reference GND · 0.5 oz"),
+                ("l8", "L8 Bot", "#4A8FE7", "L8 Bottom Signal / BGA Decap · 1 oz"),
+            ]
+        layer_pills_html = "\n            ".join(
+            f'<button type="button" class="layer-btn active" data-layer-toggle="{k}"><span class="swatch" style="background:{c}"></span>{lbl}</button>'
+            for k, lbl, c, _ in layer_meta
+        )
+        svg_h = 60 + len(layer_meta) * 26
+        bars = []
+        for i, (_k, _lbl, c, desc) in enumerate(layer_meta):
+            yy = 44 + i * 26
+            bars.append(f'<rect x="16" y="{yy}" width="520" height="20" fill="{c}" rx="2"/>')
+            bars.append(
+                f'<text x="28" y="{yy + 14}" font-family="ui-monospace,Consolas,monospace" '
+                f'font-size="11.5" font-weight="700" fill="#FFFFFF">{desc}</text>'
+            )
+        bars_str = "\n            ".join(bars)
+        stackup_svg_html = f"""<svg viewBox="0 0 920 {svg_h}" width="100%" style="max-width:920px;display:block;margin:0 auto;" role="img" aria-label="{stack_code} {layer_count}-Layer Stackup">
+            <rect x="0" y="0" width="920" height="{svg_h}" fill="#FFFFFF"/>
+            <text x="16" y="26" font-family="ui-monospace,Consolas,monospace" font-size="13" font-weight="700" fill="#141517">STACKUP: {stack_code} (1.60 mm {stack_title} · Er = 4.10)</text>
+            {bars_str}
+            <rect x="560" y="44" width="344" height="{max(196, svg_h - 60)}" fill="#F9F8F4" stroke="#DFDDD4" rx="4"/>
+            <text x="578" y="72" font-family="ui-monospace,Consolas,monospace" font-size="12.5" font-weight="700" fill="#141517">{layer_count}-LAYER HIGH-DENSITY FLOOR</text>
+            <line x1="578" y1="84" x2="886" y2="84" stroke="#DFDDD4"/>
+            <text x="578" y="114" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#0E6B47" font-weight="700">Min Trace/Space : 3.5 / 3.5 mil</text>
+            <text x="578" y="144" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">Free VIPPO Via  : 14.0 / 8.0 mil (0.35/0.20mm)</text>
+            <text x="578" y="174" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">BGA Escape      : 0.65 mm Dogbone / Resin VIPPO</text>
+            <text x="578" y="204" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#141517">Impedance       : 50R SE · 85/90/100R Diff</text>
+            <text x="578" y="234" font-family="ui-monospace,Consolas,monospace" font-size="12" fill="#3C4047">Outer Pour      : None (P17 = 0, Solid Inner GND)</text>
+          </svg>"""
+        stackup_hint_zh = f"{stack_code} {layer_count} 层高密 BGA 阻抗叠层与免费 VIPPO 工艺"
+        stackup_hint_en = f"{stack_code} {layer_count}-layer high-density BGA stackup & free VIPPO floor"
+    elif layer_count >= 6:
         layer_pills_html = (
             '<button type="button" class="layer-btn active" data-layer-toggle="l1"><span class="swatch" style="background:#D9483B"></span>L1 Top</button>\n'
             '            <button type="button" class="layer-btn active" data-layer-toggle="l2"><span class="swatch" style="background:#1F8A5B"></span>L2 GND</button>\n'
