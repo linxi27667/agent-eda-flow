@@ -1355,6 +1355,34 @@
     if (overFreeSize) findings.push({ sev: "WARN", dim: "打样", target: wMm + "×" + hMm + "mm", msg: "板框超出 100×100mm 免费打样范围" });
     if (extKinds.size) findings.push({ sev: "WARN", dim: "BOM", target: extKinds.size + " 种扩展库", msg: "阻容/二极管可考虑换立创基础库，预计可省约 ¥" + (extKinds.size * 20) });
 
+    // Offline pre-route congestion scan (100% standalone, zero Studio dependency)
+    try {
+      const congComps = [];
+      for (const c of comps || []) {
+        const pid = safeGet(c, "getState_PrimitiveId", "primitiveId", "");
+        let pads = [];
+        try {
+          if (pid && EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId === "function") {
+            const rawPins = (await EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(pid)) || [];
+            pads = rawPins.map((p) => ({ x: Number(safeGet(p, "getState_X", "x", 0)), y: Number(safeGet(p, "getState_Y", "y", 0)) }));
+          }
+        } catch (_ep) {}
+        congComps.push({
+          designator: safeGet(c, "getState_Designator", "designator", ""),
+          x: Number(safeGet(c, "getState_X", "x", 0)),
+          y: Number(safeGet(c, "getState_Y", "y", 0)),
+          w: Number(safeGet(c, "getState_Width", "width", 60)),
+          h: Number(safeGet(c, "getState_Height", "height", 60)),
+          layer: Number(safeGet(c, "getState_Layer", "layer", 1)),
+          pads,
+        });
+      }
+      const congRes = Core.auditPcbCongestionOffline(congComps);
+      for (const it of (congRes.intruders || []).slice(0, 6)) {
+        findings.push(it);
+      }
+    } catch (_ec) {}
+
     lastAuditState = {
       docName: guard.state.docName, layers,
       outlineMm: wMm && hMm ? (wMm + "×" + hMm + "mm") : "未知",
@@ -1587,6 +1615,12 @@
         return { ok: false, code: "EMPTY_NETLIST", message: "当前原理图网表为空，请确认页面中包含已放置的器件。" };
       }
       const analysis = Core.analyzeSchematicData(parsed);
+      const ptree = Core.analyzeSchematicPowerTree(parsed);
+      const ptWrap = el("schPowerTreeWrap");
+      if (ptWrap) {
+        ptWrap.innerHTML = Core.renderMiniPowerTreeSvg(ptree);
+        ptWrap.classList.remove("hidden");
+      }
       let primaryMcu = null;
       for (const comp of parsed) {
         if (!/^U\d+$/i.test(String(comp.designator || ""))) continue;
@@ -1606,6 +1640,7 @@
         ok: true,
         single_pin_nets: (analysis.singlePinNets || []).slice(0, 12).map((x) => typeof x === "string" ? x : (x.net || String(x))),
         typo_warnings: (analysis.suspectedTypos || []).slice(0, 12),
+        power_warnings: (ptree.warnings || []).slice(0, 10),
         pin_macro_count: pins ? (pins.signalCount || 0) : 0,
         mcu: primaryMcu ? primaryMcu.designator : null,
       };
@@ -3256,19 +3291,29 @@
       if (radar) radar.innerHTML = Core.renderHealthRadarSvg(null);
       return;
     }
-    const score = Math.max(0, Math.min(100, Number(st.health.score) || 0));
-    const colorHex = score >= 85 ? "#059669" : (score >= 65 ? "#D97706" : "#DC2626");
-    const cls = score >= 85 ? "pass" : (score >= 65 ? "warn" : "err");
-    if (ring) {
-      ring.setAttribute("stroke", colorHex);
-      ring.setAttribute("stroke-dashoffset", (RING_CIRC * (1 - score / 100)).toFixed(2));
+    if (!st.health) {
+      el("toolScore").textContent = "-";
+      el("toolScore").className = "kpi-val";
+      el("toolSavings").textContent = "-";
+      el("toolIssues").textContent = String((st.findings || []).length);
+      if (ring) { ring.setAttribute("stroke-dashoffset", RING_CIRC.toFixed(2)); ring.setAttribute("stroke", "#CBD5E1"); }
+      if (ringTxt) { ringTxt.textContent = "-"; ringTxt.style.color = "var(--aef-ink-3)"; }
+      if (radar) radar.innerHTML = Core.renderHealthRadarSvg(null);
+    } else {
+      const score = Math.max(0, Math.min(100, Number(st.health.score) || 0));
+      const colorHex = score >= 85 ? "#059669" : (score >= 65 ? "#D97706" : "#DC2626");
+      const cls = score >= 85 ? "pass" : (score >= 65 ? "warn" : "err");
+      if (ring) {
+        ring.setAttribute("stroke", colorHex);
+        ring.setAttribute("stroke-dashoffset", (RING_CIRC * (1 - score / 100)).toFixed(2));
+      }
+      if (ringTxt) { ringTxt.textContent = String(score); ringTxt.style.color = colorHex; }
+      el("toolScore").textContent = st.health.grade;
+      el("toolScore").className = "kpi-val " + cls;
+      el("toolSavings").textContent = "¥" + st.health.savings.totalRmb;
+      el("toolIssues").textContent = String(st.drcCount + st.paidVias.length + st.upsideDownSilks.length);
+      if (radar) radar.innerHTML = Core.renderHealthRadarSvg(st.health);
     }
-    if (ringTxt) { ringTxt.textContent = String(score); ringTxt.style.color = colorHex; }
-    el("toolScore").textContent = st.health.grade;
-    el("toolScore").className = "kpi-val " + cls;
-    el("toolSavings").textContent = "¥" + st.health.savings.totalRmb;
-    el("toolIssues").textContent = String(st.drcCount + st.paidVias.length + st.upsideDownSilks.length);
-    if (radar) radar.innerHTML = Core.renderHealthRadarSvg(st.health);
 
     const list = el("toolFindingsList");
     if (!st.findings.length) {
@@ -3311,7 +3356,7 @@
   });
 
   el("btnToolExportHtml").addEventListener("click", async () => {
-    if (!lastAuditState) { toast("请先点击「一键体检」"); return; }
+    if (!lastAuditState || !lastAuditState.health) { toast("请先点击「一键体检」"); return; }
     const html = Core.generateHealthReportHtml({
       docName: lastAuditState.docName, health: lastAuditState.health,
       boardSummary: { outline: lastAuditState.outlineMm, layers: lastAuditState.layers, components: lastAuditState.componentCount },
@@ -3370,6 +3415,40 @@
     }
     toast("已清除画布标红");
   });
+
+  if (el("btnToolImportReport") && el("inpToolImportReport")) {
+    el("btnToolImportReport").addEventListener("click", () => {
+      el("inpToolImportReport").value = "";
+      el("inpToolImportReport").click();
+    });
+    el("inpToolImportReport").addEventListener("change", async (ev) => {
+      const file = ev.target && ev.target.files && ev.target.files[0];
+      if (!file) return;
+      const n = el("toolAuditNotice");
+      try {
+        const text = await file.text();
+        const parsed = Core.parseExternalReportFindings(text);
+        if (!parsed.ok) throw new Error(parsed.error || "报告解析失败");
+        if (!lastAuditState) {
+          lastAuditState = {
+            docName: file.name, layers: "-", outlineMm: "-", componentCount: 0,
+            totalVias: 0, paidVias: [], upsideDownSilks: [], drcCount: 0, extBomKinds: 0,
+            overFreeSize: false, health: null, findings: [],
+          };
+        }
+        lastAuditState.findings = parsed.findings;
+        renderToolsAuditUi(lastAuditState);
+        n.classList.remove("hidden");
+        n.className = "notice " + (parsed.count ? "warn" : "ok");
+        n.textContent = "已离线导入 " + file.name + "：提取 " + parsed.count + " 条可定位条目，点击列表「定位」或「画布标红」。";
+        toast("已导入 " + parsed.count + " 条报告条目");
+      } catch (err) {
+        n.classList.remove("hidden");
+        n.className = "notice err";
+        n.textContent = "导入报告失败：" + ((err && err.message) || String(err));
+      }
+    });
+  }
 
   // Card 2: Impedance quick calc & rule injection
   const stackupSelect = el("stackupSelect");
@@ -3433,8 +3512,18 @@
     n.classList.remove("hidden"); n.className = "notice"; n.textContent = "正在扫描当前原理图网表...";
     const res = await scanSchematicAndBuildPins(true);
     if (!res.ok) { n.className = "notice warn"; n.textContent = res.message; return; }
-    n.className = "notice ok";
-    n.textContent = "扫描完成：单端网 " + res.single_pin_nets.length + " 个，拼写疑点 " + res.typo_warnings.length + " 处，生成宏 " + res.pin_macro_count + " 条。";
+    const pw = Array.isArray(res.power_warnings) ? res.power_warnings : [];
+    const hasPwErr = pw.some((w) => String(w.sev || "").toUpperCase() === "ERROR");
+    n.className = "notice " + (hasPwErr ? "err" : (pw.length ? "warn" : "ok"));
+    let msg = "扫描完成：单端网 " + res.single_pin_nets.length + " 个，拼写疑点 " + res.typo_warnings.length + " 处，生成宏 " + res.pin_macro_count + " 条";
+    if (pw.length) {
+      msg += "，电源树排雷预警 " + pw.length + " 项";
+      if (hasPwErr) {
+        const firstErr = pw.find((w) => String(w.sev || "").toUpperCase() === "ERROR");
+        if (firstErr && firstErr.msg) msg += "（" + firstErr.msg + "）";
+      }
+    }
+    n.textContent = msg + "。";
   });
   el("btnCopyPins").addEventListener("click", () => { if (lastPinsHeader) copyText(lastPinsHeader, "已复制 board_pins.h"); });
   el("btnExportPins").addEventListener("click", () => { if (lastPinsHeader) saveTextFile(lastPinsHeader, "board_pins.h", "text/x-c;charset=utf-8"); });

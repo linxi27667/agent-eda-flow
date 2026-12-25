@@ -11,7 +11,10 @@ Purpose-built for EasyEDA Pro (`.eprj3` folders and `.epro2` archives):
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import html
+import json
 import math
 import re
 from pathlib import Path
@@ -79,6 +82,7 @@ def render_pcb_diff_svg(
     moved_refs: set[str],
     added_refs: set[str],
     removed_refs: set[str],
+    scope_proof: dict[str, Any] | None = None,
 ) -> str:
     """Render a Red/Green hardware PR diff overlay SVG."""
     bx1 = min(old_pcb.board_bbox[0], new_pcb.board_bbox[0])
@@ -116,8 +120,18 @@ def render_pcb_diff_svg(
         f'+{len(added_refs)} / -{len(removed_refs)} / ~{len(moved_refs)} Parts | '
         f'+{len(added_tracks)} / -{len(removed_tracks)} Tracks | '
         f'+{len(added_vias)} / -{len(removed_vias)} Vias</text>',
-        f'<g transform="translate(0, {header_h})">',
     ]
+    if scope_proof is not None:
+        sp_ok = bool(scope_proof.get("passed"))
+        sp_col = "#10B981" if sp_ok else "#EF4444"
+        sp_txt = "ZERO-COLLATERAL PASS" if sp_ok else f"COLLATERAL ({scope_proof.get('collateral_component_count', 0)})"
+        svg.append(
+            f'<rect x="{canvas_w - 236}" y="18" width="212" height="36" rx="8" fill="{sp_col}" fill-opacity="0.18" stroke="{sp_col}" stroke-width="1.5"/>'
+        )
+        svg.append(
+            f'<text x="{canvas_w - 130}" y="41" text-anchor="middle" fill="{sp_col}" font-family="Consolas, monospace" font-size="12" font-weight="bold">{html.escape(sp_txt)}</text>'
+        )
+    svg.append(f'<g transform="translate(0, {header_h})">')
 
     if len(new_pcb.board_outline) >= 3:
         pts_str = " ".join(f"{tx(px):.1f},{ty(py):.1f}" for px, py in new_pcb.board_outline)
@@ -189,6 +203,12 @@ def render_pcb_diff_svg(
         f'Legend: [GREEN #10B981] Added Copper/Vias/Parts   [RED #EF4444] Removed Copper/Vias/Parts   '
         f'[AMBER #FACC15] Moved/Rotated Parts   [SLATE] Unchanged</text>'
     )
+    if scope_proof is not None:
+        cert = str(scope_proof.get("certificate_sha256") or "")[:16]
+        svg.append(
+            f'<text x="{canvas_w - 24}" y="{fy0 + 32}" text-anchor="end" fill="#94A3B8" font-family="Consolas, monospace" font-size="12">'
+            f'SHA256: {html.escape(cert)}</text>'
+        )
     svg.append("</svg>")
     return "\n".join(svg)
 
@@ -247,7 +267,35 @@ def render_eco_markdown(diff_report: dict[str, Any]) -> str:
                 "",
             ]
         )
+    zcp = diff_report.get("zero_collateral_proof")
+    if isinstance(zcp, dict):
+        status_txt = "PASS（零误伤）" if zcp.get("passed") else "FAIL（存在范围外变动）"
+        lines.extend(
+            [
+                "## 零误伤作用域证明 (Zero-Collateral ECO Proof)",
+                "",
+                f"- **声明改动作用域 (`declared_scope`)**: `{zcp.get('declared_scope')}`",
+                f"- **证明结果**: **`{status_txt}`**",
+                f"- **范围外意外改动器件 ({zcp.get('collateral_component_count', 0)})**: `{zcp.get('collateral_components') or []}`",
+                f"- **未受影响器件数**: `{zcp.get('unaffected_components_count', 0)}` | **未受影响走线数**: `{zcp.get('unaffected_tracks_count', 0)}`",
+                f"- **SHA-256 校验摘要**: `{zcp.get('certificate_sha256')}`",
+                "",
+            ]
+        )
     return "\n".join(lines)
+
+
+def _match_declared_scope(token: str, patterns: list[str]) -> bool:
+    tu = (token or "").strip().upper()
+    if not tu:
+        return False
+    for raw in patterns:
+        pu = (raw or "").strip().upper()
+        if not pu:
+            continue
+        if tu == pu or fnmatch.fnmatchcase(tu, pu):
+            return True
+    return False
 
 
 def diff_projects(
@@ -258,6 +306,7 @@ def diff_projects(
     board_plan_path: Path | None = None,
     eco_md_out: Path | None = None,
     module_contracts_path: Path | None = None,
+    declared_scope: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compare two `.eprj3` or `.epro2` snapshots with Red/Green SVG, high-risk ECO triage & anchor-lock proof."""
     old_enet = extract_enet_from_project(old_path)
@@ -441,22 +490,75 @@ def diff_projects(
             "rerouted_nets": changed_nets[:50],
             "moved_components": moved_components[:80],
         }
-        if svg_out is not None:
-            svg_out.parent.mkdir(parents=True, exist_ok=True)
-            svg_text = render_pcb_diff_svg(
-                old_pcb=old_pcb,
-                new_pcb=new_pcb,
-                removed_tracks=removed_tracks,
-                added_tracks=added_tracks,
-                unchanged_tracks=unchanged_tracks,
-                removed_vias=removed_vias,
-                added_vias=added_vias,
-                moved_refs=moved_refs,
-                added_refs=set(added_parts),
-                removed_refs=set(removed_parts),
+        _svg_ctx = {
+            "old_pcb": old_pcb,
+            "new_pcb": new_pcb,
+            "removed_tracks": removed_tracks,
+            "added_tracks": added_tracks,
+            "unchanged_tracks": unchanged_tracks,
+            "removed_vias": removed_vias,
+            "added_vias": added_vias,
+            "moved_refs": moved_refs,
+            "added_refs": set(added_parts),
+            "removed_refs": set(removed_parts),
+        }
+    else:
+        moved_refs = set()
+        _svg_ctx = None
+
+    scope_list = [str(s).strip() for s in (declared_scope or ()) if str(s).strip()]
+    zero_collateral_proof: dict[str, Any] | None = None
+    if scope_list:
+        changed_refs_all: set[str] = set(added_parts) | set(removed_parts) | set(moved_refs)
+        for ch in changed_props:
+            changed_refs_all.add(ch["designator"])
+        ref_has_in_scope_net: set[str] = set()
+        for pn in pin_net_changes:
+            d = pn["designator"]
+            changed_refs_all.add(d)
+            if _match_declared_scope(pn["old_net"], scope_list) or _match_declared_scope(pn["new_net"], scope_list):
+                ref_has_in_scope_net.add(d)
+        collateral = sorted(
+            r for r in changed_refs_all
+            if not _match_declared_scope(r, scope_list) and r not in ref_has_in_scope_net
+        )
+        all_known_refs = old_set | new_set
+        unaffected_comps = len(all_known_refs - changed_refs_all)
+        unaffected_trks = int((pcb_diff or {}).get("unchanged_tracks_count", 0))
+        proof_payload = {
+            "declared_scope": scope_list,
+            "added_components": added_parts,
+            "removed_components": removed_parts,
+            "changed_components": sorted(changed_refs_all),
+            "collateral_components": collateral,
+            "unaffected_components_count": unaffected_comps,
+            "unaffected_tracks_count": unaffected_trks,
+        }
+        cert_sha = hashlib.sha256(
+            json.dumps(proof_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        zero_collateral_proof = {
+            "declared_scope": scope_list,
+            "passed": len(collateral) == 0,
+            "collateral_component_count": len(collateral),
+            "collateral_components": collateral,
+            "unaffected_components_count": unaffected_comps,
+            "unaffected_tracks_count": unaffected_trks,
+            "certificate_sha256": cert_sha,
+        }
+        if collateral:
+            add_alert(
+                "COLLATERAL_CHANGE_OUTSIDE_SCOPE",
+                "high",
+                ",".join(collateral[:8]),
+                f"{len(collateral)} component(s) changed outside declared_scope {scope_list}: {collateral[:8]}",
             )
-            svg_out.write_text(svg_text, encoding="utf-8")
-            pcb_diff["diff_svg"] = str(svg_out.resolve())
+
+    if svg_out is not None and _svg_ctx is not None and pcb_diff is not None:
+        svg_out.parent.mkdir(parents=True, exist_ok=True)
+        svg_text = render_pcb_diff_svg(**_svg_ctx, scope_proof=zero_collateral_proof)
+        svg_out.write_text(svg_text, encoding="utf-8")
+        pcb_diff["diff_svg"] = str(svg_out.resolve())
 
     high_cnt = sum(1 for a in alerts if a["severity"] == "high")
     med_cnt = sum(1 for a in alerts if a["severity"] == "medium")
@@ -489,6 +591,8 @@ def diff_projects(
         },
         "pcb_diff": pcb_diff,
     }
+    if zero_collateral_proof is not None:
+        result["zero_collateral_proof"] = zero_collateral_proof
 
     if module_contracts_path is not None:
         from .module_contracts import analyze_contract_change_impact

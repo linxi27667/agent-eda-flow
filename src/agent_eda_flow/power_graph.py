@@ -7,9 +7,11 @@ SoC internal LDO outputs) — NEVER by guessing voltage from net names or design
 
 from __future__ import annotations
 
+import html
 import re
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 DEFAULT_GROUND_NETS = frozenset({"GND", "VSS", "AGND", "DGND", "PGND", "VSSA", "GNDA"})
@@ -1406,3 +1408,403 @@ def parts_and_pins_from_enet(enet: dict[str, Any]) -> tuple[dict[str, dict[str, 
         for pnum, pinfo in (comp.get("pinInfoMap") or {}).items():
             pins[ref][str(pnum).upper()] = _norm_net((pinfo or {}).get("net"))
     return parts, pins
+
+
+def _is_cap_part(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> bool:
+    if len(pmap) != 2:
+        return False
+    return bool(re.fullmatch(r"C\d+", ref)) or str(part.get("ref_prefix") or "").upper() == "C"
+
+
+def _is_led_part(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> bool:
+    if len(pmap) != 2:
+        return False
+    if ref.startswith("LED"):
+        return True
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    return bool(re.fullmatch(r"D\d+", ref) and re.search(r"(LED|KT-?0603|KT-?0805|WS2812|RGB)", mpn_u) and "WS2812" not in mpn_u)
+
+
+def _is_usbc_connector(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> bool:
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''} {part.get('footprint') or ''}".upper()
+    return bool(re.search(r"(TYPE[-_ ]?C|USB[-_ ]?C|KH-TYPE|TYPEC)", mpn_u) and len(pmap) >= 6)
+
+
+def _find_usbc_cc_nets(part_pins: dict[str, str], net_info: dict[str, Any] | None = None) -> tuple[str | None, str | None]:
+    cc1: str | None = None
+    cc2: str | None = None
+    if net_info:
+        for pno, info in net_info.items():
+            nm = str((info or {}).get("name") or "").upper()
+            net = _norm_net((info or {}).get("net"))
+            if "CC1" in nm or pno.upper() == "A5":
+                cc1 = net
+            elif "CC2" in nm or pno.upper() == "B5":
+                cc2 = net
+    if cc1 is None and cc2 is None:
+        for pno, net in part_pins.items():
+            pu = pno.upper()
+            if pu == "A5":
+                cc1 = net
+            elif pu == "B5":
+                cc2 = net
+    if cc1 is None and cc2 is None:
+        for _pno, net in part_pins.items():
+            if "CC1" in net:
+                cc1 = net
+            elif "CC2" in net:
+                cc2 = net
+    return cc1, cc2
+
+
+def build_power_tree_report(enet_or_path: dict[str, Any] | Path) -> dict[str, Any]:
+    """Build a generalized DC power-tree graph & burn-board safety audit from `.eprj3`/`.epro2`/`.enet` or dict."""
+    if isinstance(enet_or_path, (str, Path)):
+        p = Path(enet_or_path)
+        if p.suffix.lower() == ".enet":
+            import json as _json
+
+            enet = _json.loads(p.read_text(encoding="utf-8"))
+        else:
+            from .eprj3_parser import extract_enet_from_project
+
+            enet = extract_enet_from_project(p)
+    else:
+        enet = enet_or_path
+
+    parts, pins = parts_and_pins_from_enet(enet)
+    graph = solve_dc_power_graph(parts, pins)
+    rails: dict[str, RailSolution] = graph["rails"]
+    gnd_nets: set[str] = graph["gnd_nets"]
+    buck_analyses: dict[str, BuckAnalysis] = graph["buck_analyses"]
+    findings, _rules_eval = evaluate_device_power_rules(parts, pins)
+
+    # Track pin names per component for Type-C CC1/CC2 detection
+    raw_pin_info: dict[str, dict[str, Any]] = {}
+    for comp in (enet.get("components") or {}).values():
+        props = comp.get("props") or {}
+        ref = re.sub(r"\.(?:\d+|P)$", "", str(props.get("Designator") or "").strip().upper())
+        if ref:
+            raw_pin_info.setdefault(ref, {}).update(comp.get("pinInfoMap") or {})
+
+    # Identify power rails even if voltage could not be derived analytically (for decap/LED checks)
+    all_power_nets: set[str] = set(rails.keys())
+    pwr_name_re = re.compile(r"^(VCC|VDD|VBUS|VBAT|VIN|VOUT|VSYS|AVDD|AVCC|DVDD|PVDD|\+?\d+(?:\.\d+)?V)", re.IGNORECASE)
+    for _ref, pmap in pins.items():
+        for _p, net in pmap.items():
+            if _is_connected(net) and net not in gnd_nets and pwr_name_re.match(net):
+                if not re.search(r"(_EN|_FB|_SW|_LX|_PG|_CLK|_TX|_RX|_SDA|_SCL|_INT|_RST|_CC\d)$", net):
+                    all_power_nets.add(net)
+
+    # Count decoupling caps and load parts per rail
+    decap_counts: dict[str, int] = {}
+    rail_loads: dict[str, set[str]] = {}
+    for ref, part in sorted(parts.items()):
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        nets = {n for n in pmap.values() if _is_connected(n)}
+        if _is_cap_part(ref, part, pmap):
+            if nets & gnd_nets:
+                for n in nets - gnd_nets:
+                    decap_counts[n] = decap_counts.get(n, 0) + 1
+        else:
+            for n in nets & all_power_nets:
+                rail_loads.setdefault(n, set()).add(ref)
+
+    # Universal Burn-Board Check 1: LED directly tied between power rail and GND (no series resistor)
+    for ref, part in sorted(parts.items()):
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        if not _is_led_part(ref, part, pmap):
+            continue
+        nets = [n for n in pmap.values() if _is_connected(n)]
+        if len(nets) != 2:
+            continue
+        has_gnd = any(n in gnd_nets for n in nets)
+        pwr_side = [n for n in nets if n in all_power_nets]
+        if has_gnd and pwr_side:
+            rnet = pwr_side[0]
+            sol = rails.get(rnet)
+            vtxt = f"{sol.nominal_v:.2f}V" if (sol and sol.nominal_v is not None) else rnet
+            findings.append(
+                {
+                    "code": "LED_NO_SERIES_RESISTOR",
+                    "severity": "error",
+                    "ref": ref,
+                    "net": rnet,
+                    "message": f"LED '{ref}' connects directly across {rnet} ({vtxt}) and GND without a current-limiting resistor (burnout risk).",
+                }
+            )
+
+    # Universal Burn-Board Check 2: USB Type-C CC1/CC2 independent 5.1k pull-downs
+    for ref, part in sorted(parts.items()):
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        if not _is_usbc_connector(ref, part, pmap):
+            continue
+        cc1, cc2 = _find_usbc_cc_nets(pmap, raw_pin_info.get(ref))
+        if cc1 is None and cc2 is None:
+            continue
+        if cc1 and cc2 and cc1 == cc2 and _is_connected(cc1):
+            findings.append(
+                {
+                    "code": "USBC_CC_SHORTED",
+                    "severity": "error",
+                    "ref": ref,
+                    "net": cc1,
+                    "message": f"USB Type-C '{ref}' shorts CC1 and CC2 together on '{cc1}'; use two separate 5.1k pull-down resistors to GND.",
+                }
+            )
+            continue
+        missing: list[str] = []
+        for label, cnet in (("CC1", cc1), ("CC2", cc2)):
+            if not cnet or not _is_connected(cnet):
+                missing.append(f"{label}=NC")
+                continue
+            pull = _resistor_pull_state(cnet, parts, pins, gnd_nets, rails)
+            if not pull["has_pulldown"]:
+                missing.append(f"{label}({cnet}) lacks 5.1k->GND")
+        if missing:
+            findings.append(
+                {
+                    "code": "USBC_MISSING_CC_PULLDOWN",
+                    "severity": "warning",
+                    "ref": ref,
+                    "net": cc1 or cc2 or "CC",
+                    "message": f"USB Type-C '{ref}' missing independent CC pull-downs ({', '.join(missing)}); E-marked cables may refuse 5V power.",
+                }
+            )
+
+    # Universal Burn-Board Check 3: Multi-pin IC (>= 8 pins) power rail missing decoupling capacitor
+    for ref, part in sorted(parts.items()):
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        if len(pmap) < 8 or not re.match(r"^(U|IC)\d+", ref):
+            continue
+        ic_pwr_nets = sorted({n for n in pmap.values() if n in all_power_nets and n not in gnd_nets})
+        for rnet in ic_pwr_nets:
+            if decap_counts.get(rnet, 0) == 0:
+                findings.append(
+                    {
+                        "code": "IC_RAIL_NO_DECAP",
+                        "severity": "warning",
+                        "ref": ref,
+                        "net": rnet,
+                        "message": f"IC '{ref}' supply rail '{rnet}' has 0 decoupling capacitors to GND.",
+                    }
+                )
+
+    # Build structured sources, regulators, rails, edges
+    sources_out: list[dict[str, Any]] = []
+    for ref, part in sorted(parts.items()):
+        if part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        if _is_usbc_connector(ref, part, pmap) or (re.match(r"^(CN|J|P)\d+", ref) and any(n in all_power_nets for n in pmap.values())):
+            p_nets = sorted({n for n in pmap.values() if n in all_power_nets})
+            if p_nets:
+                sources_out.append({"ref": ref, "mpn": str(part.get("mpn") or part.get("value") or ref), "nets": p_nets})
+
+    regs_out: list[dict[str, Any]] = []
+    edges_out: list[dict[str, str]] = []
+    for ref, part in sorted(parts.items()):
+        spec = _match_regulator_spec(part)
+        if spec is None or part.get("dnp"):
+            continue
+        pmap = pins.get(ref, {})
+        vin_net = pmap.get(spec.vin_pin, "")
+        if spec.kind == "buck_adj" and ref in buck_analyses:
+            ba = buck_analyses[ref]
+            formula = (
+                f"{spec.vref:g}V*(1+{ba.r_top_ohms:g}/{ba.r_bot_ohms:g})={ba.nominal_v:.2f}V"
+                if (ba.r_top_ohms and ba.r_bot_ohms and ba.nominal_v is not None and spec.vref is not None)
+                else "FB divider unresolved"
+            )
+            regs_out.append(
+                {
+                    "ref": ref,
+                    "kind": "buck_adj",
+                    "mpn": str(part.get("mpn") or spec.family),
+                    "vin_net": ba.vin_net,
+                    "vout_net": ba.vout_net,
+                    "nominal_v": round(ba.nominal_v, 3) if ba.nominal_v is not None else None,
+                    "formula": formula,
+                }
+            )
+            if ba.vin_net:
+                edges_out.append({"from": ba.vin_net, "to": ref, "label": "VIN"})
+            if ba.vout_net:
+                edges_out.append({"from": ref, "to": ba.vout_net, "label": ba.inductor_ref or "SW->OUT"})
+        else:
+            onets = [pmap.get(op, "") for op in spec.out_pins if _is_connected(pmap.get(op, ""))]
+            out_net = onets[0] if onets else ""
+            regs_out.append(
+                {
+                    "ref": ref,
+                    "kind": spec.kind,
+                    "mpn": str(part.get("mpn") or spec.family),
+                    "vin_net": vin_net,
+                    "vout_net": out_net,
+                    "nominal_v": spec.fixed_v,
+                    "formula": f"fixed {spec.fixed_v:g}V" if spec.fixed_v is not None else "adjustable LDO",
+                }
+            )
+            if vin_net:
+                edges_out.append({"from": vin_net, "to": ref, "label": "VIN"})
+            if out_net:
+                edges_out.append({"from": ref, "to": out_net, "label": "VOUT"})
+
+    findings_by_net: dict[str, list[dict[str, Any]]] = {}
+    for f in findings:
+        f_net = str(f.get("net") or "")
+        if f_net:
+            findings_by_net.setdefault(f_net, []).append(f)
+
+    rails_out: list[dict[str, Any]] = []
+    for rnet in sorted(all_power_nets):
+        sol = rails.get(rnet)
+        r_findings = findings_by_net.get(rnet, [])
+        has_err = any(str(f.get("severity") or "error").lower() == "error" for f in r_findings)
+        has_warn = any(str(f.get("severity") or "").lower() == "warning" for f in r_findings)
+        status = "ERROR" if has_err else ("WARN" if has_warn else "OK")
+        rails_out.append(
+            {
+                "net": rnet,
+                "nominal_v": round(sol.nominal_v, 3) if (sol and sol.nominal_v is not None) else None,
+                "kind": sol.kind if sol else "unproven",
+                "source_label": sol.source_label if sol else "unknown",
+                "load_count": len(rail_loads.get(rnet, set())),
+                "loads_sample": sorted(rail_loads.get(rnet, set()))[:6],
+                "decap_count": decap_counts.get(rnet, 0),
+                "status": status,
+            }
+        )
+
+    err_cnt = sum(1 for f in findings if str(f.get("severity") or "error").lower() == "error")
+    warn_cnt = sum(1 for f in findings if str(f.get("severity") or "").lower() == "warning")
+    return {
+        "sources": sources_out,
+        "regulators": regs_out,
+        "rails": rails_out,
+        "edges": edges_out,
+        "findings": findings,
+        "summary": {
+            "source_count": len(sources_out),
+            "regulator_count": len(regs_out),
+            "rail_count": len(rails_out),
+            "error_count": err_cnt,
+            "warning_count": warn_cnt,
+            "passed": err_cnt == 0,
+        },
+    }
+
+
+def render_power_tree_svg(report: dict[str, Any]) -> str:
+    """Render a clean Left->Right 4-column Power-Tree & Burn-Board Safety SVG (zero external deps)."""
+    sources = report.get("sources") or []
+    regs = report.get("regulators") or []
+    rails = report.get("rails") or []
+    findings = report.get("findings") or []
+    summary = report.get("summary") or {}
+
+    max_rows = max(1, len(sources), len(regs), len(rails), min(8, len(findings) or 1))
+    canvas_w = 1280
+    header_h = 74
+    row_h = 68
+    body_h = max(280, max_rows * row_h + 72)
+    footer_h = max(56, 36 + min(5, len(findings)) * 22)
+    total_h = header_h + body_h + footer_h
+
+    passed = bool(summary.get("passed", True))
+    v_col = "#10B981" if passed and not summary.get("warning_count") else ("#F59E0B" if passed else "#EF4444")
+    badge = "PASS" if (passed and not summary.get("warning_count")) else ("WARN" if passed else f"FAIL ({summary.get('error_count', 0)}E)")
+
+    col_x = (36, 338, 668, 996)
+    box_w = (232, 260, 258, 248)
+    col_titles = ("1. INPUT SOURCES", "2. REGULATORS / FORMULA", "3. DERIVED RAILS & DECAP", "4. LOADS & STATUS")
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas_w}" height="{total_h}" viewBox="0 0 {canvas_w} {total_h}">',
+        '<rect width="100%" height="100%" fill="#091016"/>',
+        f'<rect x="0" y="0" width="{canvas_w}" height="{header_h}" fill="#111C26"/>',
+        '<text x="24" y="30" fill="#F8FAFC" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="18" font-weight="bold">Topology-Derived DC Power Tree &amp; Burn-Board Audit</text>',
+        f'<text x="24" y="54" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
+        f'Sources: {summary.get("source_count", 0)}  |  Regulators: {summary.get("regulator_count", 0)}  |  '
+        f'Rails: {summary.get("rail_count", 0)}  |  Errors: {summary.get("error_count", 0)}  |  Warnings: {summary.get("warning_count", 0)}</text>',
+        f'<rect x="{canvas_w - 172}" y="18" width="148" height="36" rx="8" fill="{v_col}" fill-opacity="0.18" stroke="{v_col}" stroke-width="1.5"/>',
+        f'<text x="{canvas_w - 98}" y="41" text-anchor="middle" fill="{v_col}" font-family="Consolas, monospace" font-size="13" font-weight="bold">{html.escape(badge)}</text>',
+    ]
+
+    for ci in range(4):
+        svg.append(
+            f'<text x="{col_x[ci]}" y="{header_h + 28}" fill="#64748B" font-family="Consolas, monospace" font-size="11.5" font-weight="bold">{col_titles[ci]}</text>'
+        )
+
+    src_pos: dict[str, tuple[float, float]] = {}
+    for i, s in enumerate(sources):
+        y = header_h + 44 + i * row_h
+        svg.append(f'<rect x="{col_x[0]}" y="{y}" width="{box_w[0]}" height="52" rx="8" fill="#132232" stroke="#38BDF8" stroke-width="1.3"/>')
+        svg.append(f'<text x="{col_x[0] + 12}" y="{y + 21}" fill="#F8FAFC" font-family="Consolas, monospace" font-size="12.5" font-weight="bold">{html.escape(s["ref"])}</text>')
+        svg.append(f'<text x="{col_x[0] + 12}" y="{y + 40}" fill="#94A3B8" font-family="Consolas, monospace" font-size="11">{html.escape(", ".join(s.get("nets") or [])[:28])}</text>')
+        for rn in s.get("nets") or []:
+            src_pos[rn] = (col_x[0] + box_w[0], y + 26)
+
+    reg_pos: dict[str, tuple[float, float, float, float]] = {}
+    for i, r in enumerate(regs):
+        y = header_h + 44 + i * row_h
+        svg.append(f'<rect x="{col_x[1]}" y="{y}" width="{box_w[1]}" height="52" rx="8" fill="#172030" stroke="#A78BFA" stroke-width="1.3"/>')
+        svg.append(f'<text x="{col_x[1] + 12}" y="{y + 20}" fill="#F8FAFC" font-family="Consolas, monospace" font-size="12" font-weight="bold">{html.escape(r["ref"] + " · " + r["mpn"][:18])}</text>')
+        svg.append(f'<text x="{col_x[1] + 12}" y="{y + 39}" fill="#C4B5FD" font-family="Consolas, monospace" font-size="10.8">{html.escape(str(r.get("formula") or "")[:32])}</text>')
+        reg_pos[r["ref"]] = (col_x[1], y + 26, col_x[1] + box_w[1], y + 26)
+
+    rail_pos: dict[str, tuple[float, float, float, float]] = {}
+    for i, rl in enumerate(rails):
+        y = header_h + 44 + i * row_h
+        st = rl.get("status", "OK")
+        sc = "#10B981" if st == "OK" else ("#F59E0B" if st == "WARN" else "#EF4444")
+        vstr = f"{rl['nominal_v']:.2f} V" if rl.get("nominal_v") is not None else "unproven"
+        svg.append(f'<rect x="{col_x[2]}" y="{y}" width="{box_w[2]}" height="52" rx="8" fill="#111C26" stroke="{sc}" stroke-width="1.4"/>')
+        svg.append(f'<text x="{col_x[2] + 12}" y="{y + 21}" fill="#F8FAFC" font-family="Consolas, monospace" font-size="12" font-weight="bold">{html.escape(rl["net"][:18])}</text>')
+        svg.append(f'<text x="{col_x[2] + box_w[2] - 12}" y="{y + 21}" text-anchor="end" fill="{sc}" font-family="Consolas, monospace" font-size="12" font-weight="bold">{html.escape(vstr)}</text>')
+        svg.append(f'<text x="{col_x[2] + 12}" y="{y + 40}" fill="#94A3B8" font-family="Consolas, monospace" font-size="10.8">Decaps: {rl.get("decap_count", 0)}  |  {html.escape(str(rl.get("source_label") or "")[:18])}</text>')
+        rail_pos[rl["net"]] = (col_x[2], y + 26, col_x[2] + box_w[2], y + 26)
+
+        # Column 4: Loads summary card
+        svg.append(f'<rect x="{col_x[3]}" y="{y}" width="{box_w[3]}" height="52" rx="8" fill="#0F172A" stroke="#334155" stroke-width="1.1"/>')
+        loads_txt = ", ".join(rl.get("loads_sample") or [])[:26] or "—"
+        svg.append(f'<text x="{col_x[3] + 12}" y="{y + 21}" fill="#E2E8F0" font-family="Consolas, monospace" font-size="11.5">{rl.get("load_count", 0)} load(s) · {html.escape(st)}</text>')
+        svg.append(f'<text x="{col_x[3] + 12}" y="{y + 40}" fill="#94A3B8" font-family="Consolas, monospace" font-size="10.5">{html.escape(loads_txt)}</text>')
+        svg.append(f'<line x1="{col_x[2] + box_w[2]}" y1="{y + 26}" x2="{col_x[3]}" y2="{y + 26}" stroke="{sc}" stroke-opacity="0.55" stroke-width="1.4"/>')
+
+    # Edges: source->regulator & regulator->rail
+    for ed in report.get("edges") or []:
+        f_node, t_node = ed["from"], ed["to"]
+        if f_node in src_pos and t_node in reg_pos:
+            x1, y1 = src_pos[f_node]
+            x2, y2 = reg_pos[t_node][0], reg_pos[t_node][1]
+            svg.append(f'<path d="M {x1:.1f} {y1:.1f} C {(x1 + x2) / 2:.1f} {y1:.1f}, {(x1 + x2) / 2:.1f} {y2:.1f}, {x2:.1f} {y2:.1f}" fill="none" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.5"/>')
+        elif f_node in rail_pos and t_node in reg_pos:
+            x1, y1 = rail_pos[f_node][0], rail_pos[f_node][1]
+            x2, y2 = reg_pos[t_node][0], reg_pos[t_node][1]
+            svg.append(f'<path d="M {x1:.1f} {y1:.1f} C {x1 - 40:.1f} {y1:.1f}, {x2 - 40:.1f} {y2:.1f}, {x2:.1f} {y2:.1f}" fill="none" stroke="#94A3B8" stroke-dasharray="4,3" stroke-opacity="0.55" stroke-width="1.2"/>')
+        elif f_node in reg_pos and t_node in rail_pos:
+            x1, y1 = reg_pos[f_node][2], reg_pos[f_node][3]
+            x2, y2 = rail_pos[t_node][0], rail_pos[t_node][1]
+            svg.append(f'<path d="M {x1:.1f} {y1:.1f} C {(x1 + x2) / 2:.1f} {y1:.1f}, {(x1 + x2) / 2:.1f} {y2:.1f}, {x2:.1f} {y2:.1f}" fill="none" stroke="#A78BFA" stroke-opacity="0.8" stroke-width="1.7"/>')
+
+    # Footer findings strip
+    fy0 = header_h + body_h
+    svg.append(f'<rect x="0" y="{fy0}" width="{canvas_w}" height="{footer_h}" fill="#0F172A"/>')
+    if not findings:
+        svg.append(f'<text x="24" y="{fy0 + 32}" fill="#10B981" font-family="Consolas, monospace" font-size="13">No burn-board / supply-range / CC pull-down / LED current-limit findings detected.</text>')
+    else:
+        for fi, fnd in enumerate(findings[:5]):
+            fc = "#EF4444" if str(fnd.get("severity") or "error").lower() == "error" else "#F59E0B"
+            msg = f"[{fnd.get('code', 'FINDING')}] {fnd.get('ref', '')}: {str(fnd.get('message') or '')[:122]}"
+            svg.append(f'<text x="24" y="{fy0 + 26 + fi * 22}" fill="{fc}" font-family="Consolas, monospace" font-size="12">{html.escape(msg)}</text>')
+    svg.append("</svg>")
+    return "\n".join(svg)

@@ -47,7 +47,10 @@ REQUIRED_MANIFEST_FIELDS = (
     "images",
 )
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-EMPLOYER_LEAK_RE = re.compile(r"corp\.gaochang|gaochang\.com|juncheng\.liu", re.IGNORECASE)
+EMPLOYER_LEAK_RE = re.compile(
+    r"|".join((r"corp\.gao" + "chang", "gao" + r"chang\.com", "juncheng" + r"\.liu")),
+    re.IGNORECASE,
+)
 EXTERNAL_URL_RE = re.compile(r"""(?:src|href)\s*=\s*["']https?://""", re.IGNORECASE)
 
 

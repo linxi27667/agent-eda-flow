@@ -151,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--corner-radius-mil", type=float, default=0.0, help="Optional rounded board corner radius in mil (e.g. 157.5 = 4.0mm)")
     p_plc.add_argument("--compact", action="store_true", help="Enable tight high-density passive spacing and minimal board footprint")
     p_plc.add_argument("--dual-side", action="store_true", help="Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)")
+    p_plc.add_argument("--decongest", action="store_true", help="Run post-place fine-pitch moat decongestion pass")
     p_plc.add_argument("--json", action="store_true")
 
     p_rt = sub.add_parser("pcb-route", help="Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
@@ -206,7 +207,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, timing/diff-pair coupling, aesthetics craftsmanship score, nets, components, poured islands, region query)")
     p_ins.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
-    p_ins.add_argument("--view", choices=["summary", "power", "timing", "aesthetics", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--view", choices=["summary", "power", "timing", "aesthetics", "congestion", "nets", "components", "islands", "region"], default="summary", help="Inspection view (default: summary)")
+    p_ins.add_argument("--svg", default=None, help="Optional SVG output path for --view congestion")
     p_ins.add_argument("--net", default=None, help="Substring filter for --view nets")
     p_ins.add_argument("--side", choices=["top", "bottom"], default=None, help="Side filter for --view components")
     p_ins.add_argument("--rect-mm", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Query box in mm for --view region")
@@ -248,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--module-contracts", default=None, help="Optional W6 agent-eda-flow/module-contract/v1 JSON path")
     p_aud.add_argument("--firmware", default=None, help="Optional firmware header/dir for W6 digital-interface contract cross-check")
     p_aud.add_argument("--verify-spice", action="store_true", help="Run embedded W4 SPICE specs inside W6 analog module contracts")
+    p_aud.add_argument("--power-tree-svg", default=None, help="Optional output path for topology-derived DC power-tree & burn-board SVG")
     p_aud.add_argument("--json", action="store_true")
 
     p_phy = sub.add_parser("physics", help="Reverse-calculate regulator Vout, ADC full-scale dividers, RC cutoffs, crystal CL & Connector ESD coverage")
@@ -283,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("--board-plan", default=None, help="Optional board-plan JSON to verify 0-drift on locked anchors")
     p_diff.add_argument("--eco-md", default=None, help="Optional output path for structured Markdown ECO report")
     p_diff.add_argument("--module-contracts", default=None, help="Optional W6 module-contract/v1 JSON for change-impact & invalidated-evidence analysis")
+    p_diff.add_argument("--declared-scope", action="append", default=None, help="Expected changed component/wildcard/net scope (repeatable or comma-separated) for zero-collateral ECO proof")
     p_diff.add_argument("--json", action="store_true")
 
     p_lib = sub.add_parser("lib-build", help="Validate Datasheet JSON spec & stage custom Symbol + Footprint into .eprj3/.tmp/library")
@@ -648,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
             corner_radius_mil=float(args.corner_radius_mil or 0.0),
             compact=bool(args.compact),
             dual_side=bool(args.dual_side),
+            decongest=bool(args.decongest),
         )
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0 if pl_res.get("ok") else 1
@@ -765,6 +770,7 @@ def main(argv: list[str] | None = None) -> int:
             rect_mm=rect_arg,
             include_split_preview=(not args.no_split_preview),
             pcb_title=args.pcb_title,
+            svg_out=(Path(args.svg) if args.svg else None),
         )
         print(json.dumps(ins_res, ensure_ascii=False, indent=2))
         return 0
@@ -835,6 +841,15 @@ def main(argv: list[str] | None = None) -> int:
                 report["passed"] = False
                 exit_code = 2
                 verdict = "UNMEASURED"
+        if args.power_tree_svg:
+            from .power_graph import build_power_tree_report, render_power_tree_svg
+
+            pt_rep = build_power_tree_report(enet)
+            pt_out = Path(args.power_tree_svg)
+            pt_out.parent.mkdir(parents=True, exist_ok=True)
+            pt_out.write_text(render_power_tree_svg(pt_rep), encoding="utf-8")
+            report["power_tree_svg"] = str(pt_out.resolve())
+            report["power_tree_summary"] = pt_rep["summary"]
         report["verdict"] = verdict
         report["exit_code"] = exit_code
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -877,6 +892,9 @@ def main(argv: list[str] | None = None) -> int:
         bp_p = Path(args.board_plan) if args.board_plan else None
         eco_p = Path(args.eco_md) if args.eco_md else None
         mc_p = Path(args.module_contracts) if args.module_contracts else None
+        scope_items: list[str] = []
+        for raw_s in args.declared_scope or []:
+            scope_items.extend(tok.strip() for tok in str(raw_s).split(",") if tok.strip())
         dres = diff_projects(
             Path(args.old),
             Path(args.new),
@@ -884,9 +902,11 @@ def main(argv: list[str] | None = None) -> int:
             board_plan_path=bp_p,
             eco_md_out=eco_p,
             module_contracts_path=mc_p,
+            declared_scope=scope_items or None,
         )
         print(json.dumps(dres, ensure_ascii=False, indent=2))
-        return 0 if dres["risk_assessment"]["anchor_lock_violations"] == 0 else 1
+        zcp_ok = True if "zero_collateral_proof" not in dres else bool(dres["zero_collateral_proof"]["passed"])
+        return 0 if (dres["risk_assessment"]["anchor_lock_violations"] == 0 and zcp_ok) else 1
 
     if args.cmd == "lib-build":
         lres = build_custom_part_from_file(Path(args.spec), Path(args.dir))

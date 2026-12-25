@@ -1908,8 +1908,10 @@
           <div class="btn-row">
             <button class="btn" id="btnToolFixSafe" type="button">修收费孔与丝印</button>
             <button class="btn" id="btnToolMarkCanvas" type="button">画布标红</button>
+            <button class="btn" id="btnToolImportReport" type="button" title="导入任意 agent-eda CLI/MCP 输出的 JSON 报告在画布定位与标红（无需启动 Studio）">导入报告定位</button>
             <button class="btn" id="btnToolExportHtml" type="button">导出离线报告</button>
             <button class="btn" id="btnToolClearMark" type="button">清除标红</button>
+            <input type="file" id="inpToolImportReport" accept=".json,application/json" class="hidden" />
           </div>
         </div>
 
@@ -1990,6 +1992,7 @@
             <button class="btn primary" id="btnToolScanSch" type="button">扫描原理图</button>
           </div>
           <div class="notice hidden" id="schNotice"></div>
+          <div class="svg-box hidden" id="schPowerTreeWrap" style="margin-top:8px;"></div>
           <pre class="pins-preview hidden" id="pinsPreview"></pre>
           <div class="btn-row">
             <button class="btn" id="btnCopyPins" type="button" disabled>复制头文件</button>

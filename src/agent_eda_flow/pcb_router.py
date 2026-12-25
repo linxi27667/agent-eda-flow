@@ -5069,6 +5069,9 @@ def run_pcb_route_file(
             post_pcb = parse_pcb_from_docs(load_project_docs(written_fr), pcb_title=pcb.title)
             unr_check = compute_unrouted_nets(post_pcb)
             plan_check = _routing_plan_report(post_pcb, board_plan)
+            from .pcb_inspector import analyze_pcb_congestion
+
+            pre_cong = analyze_pcb_congestion(pcb)
             return {
                 "ok": unr_check["unrouted_net_count"] == 0 and plan_check["passed"],
                 "written_path": str(written_fr),
@@ -5086,6 +5089,12 @@ def run_pcb_route_file(
                 "hs_companion_return_vias": hs_companion_stats,
                 "post_route_fanout_and_pours": fr_pour_stats,
                 "board_plan_check": plan_check if board_plan else None,
+                "pre_route_congestion": {
+                    "congestion_score": pre_cong["congestion_score"],
+                    "routable_verdict": pre_cong["routable_verdict"],
+                    "high_risk_count": pre_cong["high_risk_count"],
+                    "top_hotspots": pre_cong["hotspots"][:3],
+                },
                 "engine": "freerouting",
                 "unrouted_net_count": unr_check["unrouted_net_count"],
                 "unrouted_nets": unr_check["unrouted_nets"],
@@ -5244,9 +5253,18 @@ def run_pcb_route_file(
 
     used_engine = r_res["engine"]
     plan_check = _routing_plan_report(post_pcb, board_plan)
+    from .pcb_inspector import analyze_pcb_congestion
+
+    pre_cong_bi = analyze_pcb_congestion(pcb)
     out_payload: dict[str, Any] = {
         "ok": bool(r_res["ok"]) and unr_check["unrouted_net_count"] == 0 and plan_check["passed"],
         "board_plan_check": plan_check if board_plan else None,
+        "pre_route_congestion": {
+            "congestion_score": pre_cong_bi["congestion_score"],
+            "routable_verdict": pre_cong_bi["routable_verdict"],
+            "high_risk_count": pre_cong_bi["high_risk_count"],
+            "top_hotspots": pre_cong_bi["hotspots"][:3],
+        },
         "engine": used_engine,
         "stackup": r_res["stackup"],
         "written_path": str(written),

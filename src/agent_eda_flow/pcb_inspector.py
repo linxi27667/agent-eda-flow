@@ -12,6 +12,7 @@ Built to empower strong AI models rather than constrain them:
 from __future__ import annotations
 
 import collections
+import html
 import math
 import re
 from pathlib import Path
@@ -433,6 +434,313 @@ def plan_split_power_planes(
     }
 
 
+def _min_pad_pitch_mm(comp: Any) -> float | None:
+    """Compute minimum center-to-center pad pitch (mm) among distinct pads on a component."""
+    pads = getattr(comp, "pads", None) or ()
+    n = len(pads)
+    if n < 2:
+        return None
+    best = float("inf")
+    cap = min(n, 64)
+    for i in range(cap):
+        pi = pads[i]
+        for j in range(i + 1, cap):
+            pj = pads[j]
+            d = math.hypot(pi.x - pj.x, pi.y - pj.y)
+            if d > 1.0 and d < best:
+                best = d
+    return round(best * MIL_TO_MM, 3) if best < float("inf") else None
+
+
+def render_congestion_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
+    """Render dark-canvas PCB pre-route congestion X-ray heatmap SVG (moats, intruders & hotspot cells)."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    bw = max(bx2 - bx1, 400.0)
+    bh = max(by2 - by1, 300.0)
+    margin = max(bw, bh) * 0.08
+    vx1, vy1 = bx1 - margin, by1 - margin
+    vw, vh = bw + 2.0 * margin, bh + 2.0 * margin
+
+    canvas_w = 1280
+    header_h = 74
+    footer_h = 52
+    board_h = max(480, min(920, int(canvas_w * (vh / vw))))
+    scale = min((canvas_w - 80.0) / vw, (board_h - 60.0) / vh)
+    ox = (canvas_w - vw * scale) / 2.0
+    oy = (board_h - vh * scale) / 2.0
+    total_h = header_h + board_h + footer_h
+
+    def tx(x: float) -> float:
+        return ox + (x - vx1) * scale
+
+    def ty(y: float) -> float:
+        return oy + (vy1 + vh - y) * scale
+
+    score = report.get("congestion_score", 0)
+    verdict = report.get("routable_verdict", "READY")
+    v_col = "#10B981" if verdict == "READY" else ("#F59E0B" if verdict == "CONGESTED" else "#EF4444")
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas_w}" height="{total_h}" viewBox="0 0 {canvas_w} {total_h}">',
+        '<rect width="100%" height="100%" fill="#091016"/>',
+        f'<rect x="0" y="0" width="{canvas_w}" height="{header_h}" fill="#111C26"/>',
+        f'<text x="24" y="30" fill="#F8FAFC" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="18" font-weight="bold">'
+        f'Pre-Route Congestion X-Ray — {html.escape(pcb.title)}</text>',
+        f'<text x="24" y="54" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
+        f'Score: {score}/100  |  Fine-Pitch ICs: {len(report.get("fine_pitch_ics") or [])}  |  '
+        f'Moat Intruders: {len(report.get("moat_intruders") or [])}  |  '
+        f'Hotspots: {len(report.get("hotspots") or [])}</text>',
+        f'<rect x="{canvas_w - 172}" y="18" width="148" height="36" rx="8" fill="{v_col}" fill-opacity="0.18" stroke="{v_col}" stroke-width="1.5"/>',
+        f'<text x="{canvas_w - 98}" y="41" text-anchor="middle" fill="{v_col}" font-family="Consolas, monospace" font-size="13" font-weight="bold">{html.escape(verdict)}</text>',
+        f'<g transform="translate(0, {header_h})">',
+    ]
+
+    if len(pcb.board_outline) >= 3:
+        pts_str = " ".join(f"{tx(px):.1f},{ty(py):.1f}" for px, py in pcb.board_outline)
+        svg.append(f'<polygon points="{pts_str}" fill="#0D1917" stroke="#475569" stroke-width="2"/>')
+    else:
+        svg.append(
+            f'<rect x="{tx(bx1):.1f}" y="{ty(by2):.1f}" width="{bw * scale:.1f}" height="{bh * scale:.1f}" fill="#0D1917" stroke="#475569" stroke-width="2"/>'
+        )
+
+    # Heatmap cells
+    cell_mil = float(report.get("cell_mm", 2.5)) / MIL_TO_MM
+    for hs in report.get("hotspots") or []:
+        hx1 = hs["x_mm"] / MIL_TO_MM - cell_mil / 2.0
+        hy1 = hs["y_mm"] / MIL_TO_MM - cell_mil / 2.0
+        col = "#EF4444" if hs["severity"] == "HIGH" else "#F59E0B"
+        op = "0.34" if hs["severity"] == "HIGH" else "0.20"
+        svg.append(
+            f'<rect x="{tx(hx1):.1f}" y="{ty(hy1 + cell_mil):.1f}" width="{max(6.0, cell_mil * scale):.1f}" '
+            f'height="{max(6.0, cell_mil * scale):.1f}" fill="{col}" fill-opacity="{op}" stroke="{col}" stroke-opacity="0.55" stroke-width="0.8"/>'
+        )
+
+    # Fine-pitch escape moats
+    moat_mil = float(report.get("moat_mm", 1.8)) / MIL_TO_MM
+    for ic in report.get("fine_pitch_ics") or []:
+        comp = pcb.components.get(ic["ref"])
+        if comp is None:
+            continue
+        mx1, my1, mx2, my2 = comp.bbox[0] - moat_mil, comp.bbox[1] - moat_mil, comp.bbox[2] + moat_mil, comp.bbox[3] + moat_mil
+        svg.append(
+            f'<rect x="{tx(mx1):.1f}" y="{ty(my2):.1f}" width="{max(4.0, (mx2 - mx1) * scale):.1f}" '
+            f'height="{max(4.0, (my2 - my1) * scale):.1f}" fill="none" stroke="#38BDF8" stroke-width="1.3" stroke-dasharray="5,3"/>'
+        )
+
+    intruder_refs = {it["ref"] for it in (report.get("moat_intruders") or [])}
+    fine_refs = {ic["ref"] for ic in (report.get("fine_pitch_ics") or [])}
+    for des, comp in pcb.components.items():
+        cx1, cy1, cx2, cy2 = comp.bbox
+        if des in intruder_refs:
+            col, fop, sw = "#EF4444", "0.26", "1.8"
+        elif des in fine_refs:
+            col, fop, sw = "#38BDF8", "0.18", "1.6"
+        else:
+            col, fop, sw = "#64748B", "0.08", "0.9"
+        svg.append(
+            f'<rect x="{tx(cx1):.1f}" y="{ty(cy2):.1f}" width="{max(3.0, (cx2 - cx1) * scale):.1f}" '
+            f'height="{max(3.0, (cy2 - cy1) * scale):.1f}" fill="{col}" fill-opacity="{fop}" stroke="{col}" stroke-width="{sw}"/>'
+        )
+        if des in (intruder_refs | fine_refs):
+            svg.append(
+                f'<text x="{tx(comp.x):.1f}" y="{ty(comp.y) + 3:.1f}" text-anchor="middle" fill="#F8FAFC" '
+                f'font-family="Consolas, monospace" font-size="10" font-weight="bold">{html.escape(des)}</text>'
+            )
+
+    # Push vectors for intruders
+    for it in report.get("moat_intruders") or []:
+        comp = pcb.components.get(it["ref"])
+        if comp is None:
+            continue
+        dx_mil = float(it["push_vector_mm"][0]) / MIL_TO_MM
+        dy_mil = float(it["push_vector_mm"][1]) / MIL_TO_MM
+        svg.append(
+            f'<line x1="{tx(comp.x):.1f}" y1="{ty(comp.y):.1f}" x2="{tx(comp.x + dx_mil):.1f}" y2="{ty(comp.y + dy_mil):.1f}" '
+            f'stroke="#FDE047" stroke-width="2.0" stroke-linecap="round"/>'
+        )
+
+    svg.append("</g>")
+    fy0 = header_h + board_h
+    svg.append(f'<rect x="0" y="{fy0}" width="{canvas_w}" height="{footer_h}" fill="#0F172A"/>')
+    svg.append(
+        f'<text x="24" y="{fy0 + 31}" fill="#E2E8F0" font-family="Consolas, monospace" font-size="12.5">'
+        f'[CYAN DASH] Fine-Pitch Escape Moat ({report.get("moat_mm", 1.8)}mm)   '
+        f'[RED BOX] Moat Intruder   [YELLOW LINE] Decongestion Push Vector   '
+        f'[RED/AMBER GRID] Demand Hotspot</text>'
+    )
+    svg.append("</svg>")
+    return "\n".join(svg)
+
+
+def analyze_pcb_congestion(
+    pcb: ParsedPcb,
+    *,
+    moat_mm: float = 1.8,
+    cell_mm: float = 2.5,
+    svg_out: Path | None = None,
+) -> dict[str, Any]:
+    """Pre-route PCB congestion X-ray: fine-pitch escape moats, intruder push vectors & 2D hotspot grid."""
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    moat_mil = max(0.5, float(moat_mm)) / MIL_TO_MM
+    cell_mil = max(1.0, float(cell_mm)) / MIL_TO_MM
+
+    # 1. Identify fine-pitch / high-pin-count ICs and their net sets
+    fine_pitch_ics: list[dict[str, Any]] = []
+    ic_nets: dict[str, set[str]] = {}
+    for des, comp in sorted(pcb.components.items()):
+        if len(comp.pads) < 12:
+            continue
+        pitch = _min_pad_pitch_mm(comp)
+        if pitch is None or pitch > 0.65:
+            continue
+        nets = {p.net for p in comp.pads if p.net and not _GND_NET_RE.match(p.net)}
+        ic_nets[des] = nets
+        fine_pitch_ics.append(
+            {
+                "ref": des,
+                "pad_count": len(comp.pads),
+                "min_pitch_mm": pitch,
+                "ultra_fine": pitch <= 0.50,
+                "side": "bottom" if comp.layer_id == 2 else "top",
+                "x_mm": round(comp.x * MIL_TO_MM, 2),
+                "y_mm": round(comp.y * MIL_TO_MM, 2),
+            }
+        )
+
+    # 2. Detect moat intruders (non-decoupling neighbors choking fine-pitch IC escape corridors)
+    moat_intruders: list[dict[str, Any]] = []
+    for ic in fine_pitch_ics:
+        ic_ref = ic["ref"]
+        ic_comp = pcb.components[ic_ref]
+        ix1, iy1, ix2, iy2 = ic_comp.bbox
+        mx1, my1, mx2, my2 = ix1 - moat_mil, iy1 - moat_mil, ix2 + moat_mil, iy2 + moat_mil
+        for des, comp in sorted(pcb.components.items()):
+            if des == ic_ref or comp.layer_id != ic_comp.layer_id:
+                continue
+            cx1, cy1, cx2, cy2 = comp.bbox
+            if cx2 < mx1 or cx1 > mx2 or cy2 < my1 or cy1 > my2:
+                continue
+            # Allow true decoupling capacitors sharing a power rail or GND + one IC signal pin
+            comp_nets = {p.net for p in comp.pads if p.net}
+            is_decap = (
+                des.upper().startswith("C")
+                and len(comp.pads) == 2
+                and any(_GND_NET_RE.match(n) for n in comp_nets)
+                and any(_is_power_plane_candidate(n) for n in comp_nets)
+                and bool(comp_nets & ic_nets.get(ic_ref, set()))
+            )
+            if is_decap:
+                continue
+            # Compute edge-to-edge clearance (negative if overlapping)
+            gap_x = max(ix1 - cx2, cx1 - ix2, 0.0)
+            gap_y = max(iy1 - cy2, cy1 - iy2, 0.0)
+            clr_mil = math.hypot(gap_x, gap_y)
+            if clr_mil >= moat_mil:
+                continue
+            # Radial outward push vector so part leaves the escape moat with 0.35mm safety margin
+            vx = comp.x - ic_comp.x
+            vy = comp.y - ic_comp.y
+            vlen = math.hypot(vx, vy)
+            if vlen < 1.0:
+                vx, vy, vlen = 1.0, 0.0, 1.0
+            need_mil = (moat_mil - clr_mil) + (0.35 / MIL_TO_MM)
+            px_mm = round((vx / vlen) * need_mil * MIL_TO_MM, 2)
+            py_mm = round((vy / vlen) * need_mil * MIL_TO_MM, 2)
+            action = (
+                "rotate_or_shift_header"
+                if (des.upper().startswith(("CN", "J", "H", "P")) and len(comp.pads) >= 6)
+                else "shift_out_of_moat"
+            )
+            moat_intruders.append(
+                {
+                    "ref": des,
+                    "blocked_ic": ic_ref,
+                    "clearance_mm": round(clr_mil * MIL_TO_MM, 2),
+                    "push_vector_mm": [px_mm, py_mm],
+                    "suggested_action": action,
+                    "x_mm": round(comp.x * MIL_TO_MM, 2),
+                    "y_mm": round(comp.y * MIL_TO_MM, 2),
+                }
+            )
+
+    # 3. 2D grid pad-density + multi-pin net HPWL crossing demand heatmap
+    nx = max(1, min(60, int(math.ceil((bx2 - bx1) / cell_mil))))
+    ny = max(1, min(60, int(math.ceil((by2 - by1) / cell_mil))))
+    eff_cw = max(1.0, (bx2 - bx1) / nx)
+    eff_ch = max(1.0, (by2 - by1) / ny)
+    grid: list[list[float]] = [[0.0] * nx for _ in range(ny)]
+
+    net_pts: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            ci = min(nx - 1, max(0, int((p.x - bx1) / eff_cw)))
+            ri = min(ny - 1, max(0, int((p.y - by1) / eff_ch)))
+            grid[ri][ci] += 1.0
+            if p.net and not _GND_NET_RE.match(p.net):
+                net_pts[p.net].append((p.x, p.y))
+
+    for net, pts in net_pts.items():
+        if len(pts) < 2 or len(pts) > 40:
+            continue
+        xs = [q[0] for q in pts]
+        ys = [q[1] for q in pts]
+        c0 = min(nx - 1, max(0, int((min(xs) - bx1) / eff_cw)))
+        c1 = min(nx - 1, max(0, int((max(xs) - bx1) / eff_cw)))
+        r0 = min(ny - 1, max(0, int((min(ys) - by1) / eff_ch)))
+        r1 = min(ny - 1, max(0, int((max(ys) - by1) / eff_ch)))
+        span = max(1, (c1 - c0 + 1) * (r1 - r0 + 1))
+        if span > 120:
+            continue
+        w = (1.5 if _is_power_plane_candidate(net) else 1.0) * (len(pts) - 1) / math.sqrt(span)
+        for ri in range(r0, r1 + 1):
+            for ci in range(c0, c1 + 1):
+                grid[ri][ci] += w
+
+    hotspots: list[dict[str, Any]] = []
+    for ri in range(ny):
+        for ci in range(nx):
+            val = grid[ri][ci]
+            if val < 10.0:
+                continue
+            sev = "HIGH" if val >= 18.0 else "MEDIUM"
+            cx = bx1 + (ci + 0.5) * eff_cw
+            cy = by1 + (ri + 0.5) * eff_ch
+            hotspots.append(
+                {
+                    "x_mm": round(cx * MIL_TO_MM, 2),
+                    "y_mm": round(cy * MIL_TO_MM, 2),
+                    "demand": round(val, 1),
+                    "severity": sev,
+                }
+            )
+    hotspots.sort(key=lambda h: -h["demand"])
+    high_hotspots = sum(1 for h in hotspots if h["severity"] == "HIGH")
+    high_risk_count = len(moat_intruders) + high_hotspots
+    penalty = len(moat_intruders) * 9.0 + high_hotspots * 5.0 + max(0, len(hotspots) - high_hotspots) * 1.2
+    congestion_score = max(0, min(100, int(round(100.0 - penalty))))
+    verdict = "READY" if (not moat_intruders and high_hotspots <= 1) else ("SEVERE" if high_risk_count >= 5 else "CONGESTED")
+
+    report: dict[str, Any] = {
+        "view": "congestion",
+        "pcb_title": pcb.title,
+        "board_mm": [round((bx2 - bx1) * MIL_TO_MM, 2), round((by2 - by1) * MIL_TO_MM, 2)],
+        "moat_mm": round(float(moat_mm), 2),
+        "cell_mm": round(float(cell_mm), 2),
+        "congestion_score": congestion_score,
+        "routable_verdict": verdict,
+        "high_risk_count": high_risk_count,
+        "fine_pitch_ics": fine_pitch_ics,
+        "moat_intruders": moat_intruders,
+        "hotspots": hotspots[:40],
+        "svg_path": None,
+    }
+    if svg_out is not None:
+        svg_out.parent.mkdir(parents=True, exist_ok=True)
+        svg_out.write_text(render_congestion_svg(pcb, report), encoding="utf-8")
+        report["svg_path"] = str(svg_out.resolve())
+    return report
+
+
 def inspect_pcb_spatial(
     pcb: ParsedPcb,
     *,
@@ -441,6 +749,7 @@ def inspect_pcb_spatial(
     side_filter: str | None = None,
     rect_mm: tuple[float, float, float, float] | None = None,
     include_split_preview: bool = True,
+    svg_out: Path | None = None,
 ) -> dict[str, Any]:
     """Spatial X-ray inspector giving AI Agents complete geometric visibility into any PCB."""
     bx1, by1, bx2, by2 = pcb.board_bbox
@@ -588,6 +897,9 @@ def inspect_pcb_spatial(
 
         return audit_pcb_routing_aesthetics(pcb)
 
+    if v == "congestion":
+        return analyze_pcb_congestion(pcb, svg_out=svg_out)
+
     if v == "region":
         if rect_mm is None:
             raise ValueError("view='region' requires rect_mm=(x1, y1, x2, y2)")
@@ -674,6 +986,7 @@ def run_pcb_inspect_file(
     side_filter: str | None = None,
     rect_mm: tuple[float, float, float, float] | None = None,
     include_split_preview: bool = True,
+    svg_out: Path | None = None,
 ) -> dict[str, Any]:
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
@@ -684,6 +997,7 @@ def run_pcb_inspect_file(
         side_filter=side_filter,
         rect_mm=rect_mm,
         include_split_preview=include_split_preview,
+        svg_out=svg_out,
     )
     res["ok"] = True
     return res

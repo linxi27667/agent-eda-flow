@@ -320,46 +320,12 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 # "strict" enforces narrow stage allowlists & step-by-step confirmation rules.
 COPILOT_MODES: tuple[str, ...] = ("free", "strict")
 
-# Curated 37-tool cross-stage power set for strong models in free mode (never mutates mcp_server.TOOLS)
-FREE_MODE_POWER_TOOLS: tuple[str, ...] = (
-    "studio_jlc_batch_resolve",
-    "studio_ask_user",
-    "studio_emit_plan_gate",
-    "studio_ledger_update",
-    "studio_selection_update",
-    "studio_part_fact_query",
-    "studio_part_fact_save",
-    "studio_datasheet_slice",
-    "eda_get_roadmap",
-    "eda_detect_env",
-    "eda_init_workspace",
-    "eda_blocks_list",
-    "eda_block_show",
-    "eda_parts_search",
-    "eda_lcsc_pins",
-    "eda_calc_impedance",
-    "eda_pinmux_check",
-    "eda_audit_netlist",
-    "eda_solve_physics",
-    "eda_plan_init",
-    "eda_sch_build",
-    "eda_sch_patch",
-    "eda_sch_panel",
-    "eda_sch_audit",
-    "eda_pcb_place",
-    "eda_pcb_route",
-    "eda_pcb_pour_and_fanout",
-    "eda_ground_stitch",
-    "eda_keepout_gen",
-    "eda_pcb_silk_align",
-    "eda_audit_power_integrity",
-    "eda_pcb_audit",
-    "eda_render_lens",
-    "eda_client_verify",
-    "eda_client_project",
-    "eda_client_open",
-    "eda_tapeout_signoff",
-    "eda_export_handoff",
+# Unshackled full toolset for strong models in free mode (all 8 Studio internal + all 53 MCP tools;
+# never mutates mcp_server.TOOLS).
+FREE_MODE_POWER_TOOLS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        [t["name"] for t in STUDIO_INTERNAL_TOOLS] + [t["name"] for t in MCP_TOOLS]
+    )
 )
 
 _ARTIFACT_WATCH_EXTS = frozenset({".svg", ".png", ".jpg", ".jpeg", ".json", ".csv"})
@@ -460,11 +426,10 @@ def build_system_prompt(
             f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 硬件工程协驾（{AUTHOR_NAME} · @{AUTHOR_GITHUB}）。\n"
             f"工程：{project_name} | 阶段：{STAGE_LABELS.get(stage, stage)} | ledger rev={req_rev} | selection rev={sel_rev}\n"
             f"路径：project_dir={pdir} | run_dir={rdir} | {board_line}\n"
-            "原则（极速 2 轮直出原理图 · 薄编排 · 厚物理外挂，严禁嘉立创原生自动布局/布线与盲猜坐标）：\n"
-            "1. **极速选型**：第 1 轮只需调用 **1 次 `studio_jlc_batch_resolve(items=[{query,lcsc,need_pins:true}])`** 把所有 IC/连接器/稳压/ESD/晶振合并批量直查嘉立创系统库并缓存真实引脚焊盘（**严禁**反复多轮搜索阻容或替代料，**严禁**一轮一个串行调 `eda_parts_search`，跳过普通 `0603/0402` 阻容，`eda_sch_build` 自动绑定 JLCPCB 基础库；无环境异常时跳过 `eda_get_roadmap`/`eda_detect_env`）。\n"
-            "2. **极速编译**：第 2 轮立即调用 `eda_sch_build(spec={board_name,preset:\"carbon-a4\",passive_package:\"0603\",sheets:[...],parts:[{id,mpn,lcsc,value,sheet:1,block,pins:{\"1\":\"NET\"}}],blocks:[{title,sheet:1,parts:[...]}]},out_dir=\"<project_dir>/board_eprj3\",use_client_lib=false)` 编译出图（`studio_jlc_batch_resolve` 已缓存真实引脚焊盘，用 `use_client_lib=false` 可保持嘉立创全在线且秒级编译！），再 `eda_sch_panel` + `eda_sch_audit(strict_opc=true,strict_visual=true)` + `eda_pinmux_check`。`>35` 器件多页大板先编第 1 页（省略 NC 脚），后续页 `eda_sch_patch` 增量追加（支持 `sheet_names` 改名）。\n"
-            "3. 若用户要求继续做 PCB：`eda_plan_init` → `eda_pcb_place(auto_plan=true,auto_resize_board=true,corner_radius_mil=118)` → `eda_pcb_route(engine=\"hybrid\"|\"builtin\",plan_path=\"<project_dir>/board_eprj3/board_plan.json\",with_fanout_and_pour=true,timeout_s=150,max_passes=14)` → `eda_ground_stitch` → `eda_pcb_silk_align` → `eda_pcb_audit`+`eda_client_verify`。结论必须来自真实工具返回，未测项标 UNMEASURED。\n"
-            "4. 关键电气边界缺失或用户要求拍板时，用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
+            "原则（薄编排 · 厚物理外挂 · 模型完全自主规划）：\n"
+            "1. 你拥有全部 53 个确定性 MCP 工具与 Studio 内部工具的自由调用权，可按工程实际自主决定调用顺序、批量查料（`studio_jlc_batch_resolve` 可一次并发解析多颗立创真实引脚）、分模块/多页构建（`eda_sch_build`/`eda_sch_patch`）、拥堵 X 光与解堵（`eda_plan_init(inspect_view=\"congestion\")` / `eda_pcb_place(decongest=true)`）、电源树/SPICE/ECO 差异证明（`eda_audit_netlist`/`eda_export_spice`/`eda_diff_revisions(declared_scope=...)`）。\n"
+            "2. **仅守硬物理与事实底线**：严禁调用嘉立创原生自动布局/自动布线与盲猜引脚/坐标；器件引脚与料号以真实库返回为准；所有数值、DRC/LVS 状态必须源自真实工具结果，未实测项标 `UNMEASURED`。\n"
+            "3. 关键电气边界缺失或需人工拍板时，按需使用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
         )
     return (
         f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 的专属硬件工程 Agent（作者 {AUTHOR_NAME}，GitHub @{AUTHOR_GITHUB}）。\n"

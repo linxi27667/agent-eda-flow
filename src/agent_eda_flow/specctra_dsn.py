@@ -326,6 +326,8 @@ def export_pcb_to_dsn(
         boundary_inset_mil = fab.edge_clearance_mil
     elif is_6plus and default_clearance_mil > 6.0:
         default_clearance_mil = 4.5
+    elif is_4layer and not is_6plus and default_width < 5.0:
+        default_width = 5.0
     if min(bx2 - bx1, by2 - by1) <= 2 * boundary_inset_mil:
         raise ValueError("Board edge clearance leaves no routing area")
 

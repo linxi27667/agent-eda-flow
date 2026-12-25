@@ -419,9 +419,9 @@ def _safe_slug(name: str) -> str:
 def _classify_artifact_kind(fp: Path) -> str:
     low = str(fp).lower()
     if fp.suffix.lower() in {".png", ".svg", ".jpg", ".jpeg"}:
-        if any(k in low for k in ("sch", "sheet", "page")):
+        if any(k in low for k in ("power_tree", "sch", "sheet", "page")):
             return "schematic"
-        if any(k in low for k in ("pcb", "layer", "power", "timing", "aesthet", "lens", "xray")):
+        if any(k in low for k in ("pcb", "layer", "power", "timing", "aesthet", "lens", "xray", "congest", "diff", "eco")):
             return "pcb"
         return "image"
     if "bom" in low:

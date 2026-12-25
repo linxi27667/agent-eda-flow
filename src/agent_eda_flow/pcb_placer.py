@@ -3587,6 +3587,107 @@ def run_crystal_macro_file(
     }
 
 
+def decongest_pcb_placement(
+    pcb: ParsedPcb,
+    *,
+    locked_refs: set[str] | None = None,
+    moat_mm: float = 1.8,
+    max_iters: int = 8,
+    edge_guard_mil: float = 20.0,
+) -> dict[str, Any]:
+    """Iteratively push non-locked moat intruders outward from fine-pitch IC escape corridors.
+
+    Preserves locked anchors, clamps strictly inside board outline, and enforces zero overlap
+    against every other component on the same layer (updating component and pad coordinates in place).
+    """
+    from .pcb_inspector import MIL_TO_MM, analyze_pcb_congestion
+
+    locked = set(locked_refs or ())
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    before = analyze_pcb_congestion(pcb, moat_mm=moat_mm)
+    moved_map: dict[str, dict[str, Any]] = {}
+    all_refs = list(pcb.components.keys())
+
+    def _free_at(ref: str, nx: float, ny: float) -> bool:
+        c = pcb.components[ref]
+        dx, dy = nx - c.x, ny - c.y
+        nb = (c.bbox[0] + dx, c.bbox[1] + dy, c.bbox[2] + dx, c.bbox[3] + dy)
+        if nb[0] < bx1 + edge_guard_mil or nb[1] < by1 + edge_guard_mil or nb[2] > bx2 - edge_guard_mil or nb[3] > by2 - edge_guard_mil:
+            return False
+        if len(pcb.board_outline) >= 3:
+            for px, py in ((nb[0], nb[1]), (nb[2], nb[1]), (nb[2], nb[3]), (nb[0], nb[3])):
+                if not point_in_polygon(px, py, pcb.board_outline, eps=1.5):
+                    return False
+        for oref in all_refs:
+            if oref == ref:
+                continue
+            oc = pcb.components[oref]
+            if not _layers_collide(c, c.layer_id, oc, oc.layer_id):
+                continue
+            if _pair_collides(c, nx, ny, c.angle, c.layer_id, oc, oc.x, oc.y, oc.angle, oc.layer_id, margin=12.0, b1=nb, b2=oc.bbox):
+                return False
+        return True
+
+    def _apply_shift(ref: str, nx: float, ny: float) -> None:
+        c = pcb.components[ref]
+        dx, dy = nx - c.x, ny - c.y
+        if ref not in moved_map:
+            moved_map[ref] = {"ref": ref, "from_xy_mil": [round(c.x, 1), round(c.y, 1)], "to_xy_mil": [round(nx, 1), round(ny, 1)]}
+        else:
+            moved_map[ref]["to_xy_mil"] = [round(nx, 1), round(ny, 1)]
+        c.x = nx
+        c.y = ny
+        c.bbox = (c.bbox[0] + dx, c.bbox[1] + dy, c.bbox[2] + dx, c.bbox[3] + dy)
+        for p in c.pads:
+            p.x += dx
+            p.y += dy
+
+    for _it in range(max(1, int(max_iters))):
+        rep = analyze_pcb_congestion(pcb, moat_mm=moat_mm)
+        intruders = rep.get("moat_intruders") or []
+        if not intruders:
+            break
+        moved_this_iter = False
+        for it in intruders:
+            ref = it["ref"]
+            if ref in locked or ref not in pcb.components:
+                continue
+            c = pcb.components[ref]
+            pvx = float(it["push_vector_mm"][0]) / MIL_TO_MM
+            pvy = float(it["push_vector_mm"][1]) / MIL_TO_MM
+            plen = math.hypot(pvx, pvy)
+            if plen < 1.0:
+                continue
+            ux, uy = pvx / plen, pvy / plen
+            # Try requested push, then slightly smaller fractions and lateral detents
+            placed = False
+            for scale in (1.0, 0.85, 0.7, 1.15, 0.5):
+                for rx, ry in ((ux, uy), (ux * 0.866 - uy * 0.5, ux * 0.5 + uy * 0.866), (ux * 0.866 + uy * 0.5, -ux * 0.5 + uy * 0.866)):
+                    tx = _snap5(c.x + rx * plen * scale)
+                    ty = _snap5(c.y + ry * plen * scale)
+                    if math.hypot(tx - c.x, ty - c.y) < 5.0:
+                        continue
+                    if _free_at(ref, tx, ty):
+                        _apply_shift(ref, tx, ty)
+                        moved_this_iter = True
+                        placed = True
+                        break
+                if placed:
+                    break
+        if not moved_this_iter:
+            break
+
+    after = analyze_pcb_congestion(pcb, moat_mm=moat_mm)
+    return {
+        "before_score": before["congestion_score"],
+        "after_score": after["congestion_score"],
+        "before_intruders": len(before["moat_intruders"]),
+        "after_intruders": len(after["moat_intruders"]),
+        "moved_count": len(moved_map),
+        "moved_parts": list(moved_map.values()),
+    }
+
+
 def run_pcb_place_file(
     project_path: Path,
     *,
@@ -3599,6 +3700,7 @@ def run_pcb_place_file(
     corner_radius_mil: float = 0.0,
     compact: bool = False,
     dual_side: bool = False,
+    decongest: bool = False,
 ) -> dict[str, Any]:
     from .quality_gate import audit_project_electrical_rules, audit_project_quality
 
@@ -3682,6 +3784,22 @@ def run_pcb_place_file(
         board_outline_polygon=custom_outline_poly,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)
+    decongestion_report: dict[str, Any] | None = None
+    if decongest:
+        placed_pcb = parse_pcb_from_docs(load_project_docs(written), pcb_title=pcb.title)
+        locked_for_dec = {a.ref for a in board_plan.anchors} if board_plan is not None else set()
+        decongestion_report = decongest_pcb_placement(placed_pcb, locked_refs=locked_for_dec)
+        if decongestion_report["moved_count"] > 0:
+            dec_updates = {
+                mp["ref"]: PlacementUpdate(
+                    x=placed_pcb.components[mp["ref"]].x,
+                    y=placed_pcb.components[mp["ref"]].y,
+                    angle=placed_pcb.components[mp["ref"]].angle,
+                    layer_id=placed_pcb.components[mp["ref"]].layer_id,
+                )
+                for mp in decongestion_report["moved_parts"]
+            }
+            write_pcb_patch(written, PcbPatch(placements=dec_updates), out_path=written, target_pcb_uuid=pcb.uuid)
     from .provenance import record_build_provenance
 
     fab_extra: dict[str, Any] | None = None
@@ -3750,6 +3868,8 @@ def run_pcb_place_file(
     }
     if auto_plan_path:
         out_res["auto_board_plan_path"] = auto_plan_path
+    if decongestion_report is not None:
+        out_res["decongestion"] = decongestion_report
     return out_res
 
 

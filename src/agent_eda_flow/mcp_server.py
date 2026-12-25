@@ -170,6 +170,7 @@ TOOLS: list[dict[str, Any]] = [
                 "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm, 157.5 = 4.0mm)"},
                 "compact": {"type": "boolean", "description": "Enable high-density compact passive packing and minimal board footprint"},
                 "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2)"},
+                "decongest": {"type": "boolean", "description": "Run post-place fine-pitch moat decongestion pass"},
             },
             "required": ["project_path"],
         },
@@ -301,6 +302,7 @@ TOOLS: list[dict[str, Any]] = [
                 "module_contracts": {"type": "string", "description": "Optional path to agent-eda-flow/module-contract/v1 JSON"},
                 "firmware_path": {"type": "string", "description": "Optional firmware header/dir for digital-interface contract verification"},
                 "verify_spice": {"type": "boolean", "description": "Execute embedded W4 SPICE specs inside analog contracts"},
+                "power_tree_svg": {"type": "string", "description": "Optional output path for topology-derived DC power-tree & burn-board SVG"},
             },
             "required": ["enet_path"],
         },
@@ -366,6 +368,7 @@ TOOLS: list[dict[str, Any]] = [
                 "board_plan_path": {"type": "string"},
                 "eco_md_out": {"type": "string"},
                 "module_contracts": {"type": "string", "description": "Optional path to agent-eda-flow/module-contract/v1 JSON for change-impact analysis"},
+                "declared_scope": {"type": "array", "items": {"type": "string"}, "description": "Expected changed component/wildcard/net scope for zero-collateral ECO proof"},
             },
             "required": ["old_path", "new_path"],
         },
@@ -592,7 +595,8 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "stackup_code": {"type": "string"},
                 "out_plan_path": {"type": "string"},
-                "inspect_view": {"type": "string", "enum": ["summary", "power", "timing", "aesthetics", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
+                "inspect_view": {"type": "string", "enum": ["summary", "power", "timing", "aesthetics", "congestion", "nets", "components", "islands", "region"], "description": "When set, runs spatial X-ray PCB inspection instead of starter plan generation"},
+                "svg_out": {"type": "string", "description": "Optional SVG output path for inspect_view='congestion'"},
                 "inspect_net": {"type": "string", "description": "Net substring filter for inspect_view='nets'"},
                 "inspect_side": {"type": "string", "enum": ["top", "bottom"], "description": "Side filter for inspect_view='components'"},
                 "inspect_rect_mm": {"type": "array", "items": {"type": "number"}, "description": "[x1, y1, x2, y2] mm query box for inspect_view='region'"},
@@ -924,6 +928,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             corner_radius_mil=float(args.get("corner_radius_mil", 0.0)),
             compact=bool(args.get("compact", False)),
             dual_side=bool(args.get("dual_side", False)),
+            decongest=bool(args.get("decongest", False)),
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None
@@ -1046,6 +1051,15 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
                 out["passed"] = False
                 out["exit_code"] = 2
                 out["verdict"] = "UNMEASURED"
+        from .power_graph import build_power_tree_report, render_power_tree_svg
+
+        pt_rep = build_power_tree_report(enet)
+        out["power_tree_summary"] = pt_rep["summary"]
+        if args.get("power_tree_svg"):
+            pt_out = Path(args["power_tree_svg"])
+            pt_out.parent.mkdir(parents=True, exist_ok=True)
+            pt_out.write_text(render_power_tree_svg(pt_rep), encoding="utf-8")
+            out["power_tree_svg"] = str(pt_out.resolve())
         return out
     if name == "eda_solve_physics":
         return solve_schematic_physics(_load_any_netlist(args["project_path"]))
@@ -1066,6 +1080,8 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
         eco_p = Path(args["eco_md_out"]) if args.get("eco_md_out") else None
         mc_p = Path(args["module_contracts"]) if args.get("module_contracts") else None
+        raw_scope = args.get("declared_scope")
+        scope_arg = [str(x).strip() for x in raw_scope if str(x).strip()] if isinstance(raw_scope, list) else None
         return diff_projects(
             Path(args["old_path"]),
             Path(args["new_path"]),
@@ -1073,6 +1089,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             board_plan_path=bp_p,
             eco_md_out=eco_p,
             module_contracts_path=mc_p,
+            declared_scope=scope_arg or None,
         )
     if name == "eda_build_custom_part":
         return build_custom_part_in_eprj3(args["spec"], Path(args["eprj3_dir"]))
@@ -1235,6 +1252,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
                 net_filter=args.get("inspect_net"),
                 side_filter=args.get("inspect_side"),
                 rect_mm=rect_t,
+                svg_out=(Path(args["svg_out"]) if args.get("svg_out") else None),
             )
         arch = compile_board_architecture(
             Path(args["project_path"]),

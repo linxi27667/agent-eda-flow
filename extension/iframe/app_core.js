@@ -3414,6 +3414,277 @@
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Offline Companion v4.1 Upgrades (100% standalone — zero Studio/Python needed)
+  // -------------------------------------------------------------------------
+  function analyzeSchematicPowerTree(components) {
+    const list = Array.isArray(components) ? components : [];
+    const sources = [];
+    const regulators = [];
+    const railMap = new Map();
+    const warnings = [];
+    const netToRefs = new Map();
+
+    function ensureRail(netName) {
+      const key = String(netName || "").trim().toUpperCase();
+      if (!key) return null;
+      if (!railMap.has(key)) {
+        railMap.set(key, { net: key, decaps: 0, loads: 0, sources: [] });
+      }
+      return railMap.get(key);
+    }
+
+    for (const comp of list) {
+      const des = String(comp.designator || "").trim().toUpperCase();
+      const nameU = (String(comp.name || "") + " " + String(comp.value || "") + " " + String(comp.footprint || "")).toUpperCase();
+      const pins = Array.isArray(comp.pins) ? comp.pins : [];
+      const pNets = [];
+      for (const p of pins) {
+        const net = String(p.net || "").trim().toUpperCase();
+        if (!net || isAnonNet(net)) continue;
+        pNets.push(net);
+        if (!netToRefs.has(net)) netToRefs.set(net, new Set());
+        netToRefs.get(net).add(des);
+      }
+      const uniqueNets = Array.from(new Set(pNets));
+      const pwrNets = uniqueNets.filter((n) => isPowerNet(n));
+      const hasGnd = uniqueNets.some((n) => isGndNet(n));
+      const isCap = /^C\d+$/.test(des) && pins.length === 2;
+
+      if (isCap && hasGnd) {
+        for (const rn of pwrNets) {
+          ensureRail(rn).decaps += 1;
+        }
+        continue;
+      }
+
+      if (/TYPE[-_ ]?C|USB[-_ ]?C|KH-TYPE|TYPEC/.test(nameU) && pins.length >= 6) {
+        sources.push({ ref: des, label: String(comp.name || comp.value || "USB-C"), nets: pwrNets });
+        let cc1 = "";
+        let cc2 = "";
+        for (const p of pins) {
+          const pn = String(p.name || "").toUpperCase();
+          const pno = String(p.number || p.pin || "").toUpperCase();
+          const net = String(p.net || "").trim().toUpperCase();
+          if (pn.includes("CC1") || pno === "A5") cc1 = net;
+          if (pn.includes("CC2") || pno === "B5") cc2 = net;
+        }
+        if (cc1 && cc2 && cc1 === cc2 && !isAnonNet(cc1)) {
+          warnings.push({ sev: "ERROR", code: "USBC_CC_SHORTED", ref: des, msg: des + " 的 CC1/CC2 短接在同一网络 " + cc1 + "，应各接独立 5.1kΩ 下拉。" });
+        } else if ((!cc1 || isAnonNet(cc1)) || (!cc2 || isAnonNet(cc2))) {
+          warnings.push({ sev: "WARN", code: "USBC_CC_NC", ref: des, msg: des + " 存在悬空 CC 引脚，部分充电器/E-Mark 线可能拒绝 5V 供电。" });
+        }
+      } else if (/^(?:CN|J|P)\d+$/.test(des) && pwrNets.length) {
+        sources.push({ ref: des, label: String(comp.value || comp.name || des), nets: pwrNets });
+      }
+
+      if (/AMS1117|ME6211|ME6217|RT9080|AP2112|TLV743|XC6206|SY8089|SY8088|TPS54\d+|MP2315|MP1605|LM2596|XL1509|TLV62569/.test(nameU)) {
+        const regKind = /SY808|TPS54|MP2315|MP1605|LM2596|XL1509|TLV6256/.test(nameU) ? "Buck" : "LDO";
+        regulators.push({ ref: des, kind: regKind, mpn: String(comp.name || comp.value || regKind), nets: pwrNets });
+      }
+
+      if ((/^LED\d+$/.test(des) || (/^D\d+$/.test(des) && /LED/.test(nameU) && !/WS2812/.test(nameU))) && pins.length === 2) {
+        if (hasGnd && pwrNets.length) {
+          warnings.push({ sev: "ERROR", code: "LED_NO_RESISTOR", ref: des, msg: des + " 直接跨接在 " + pwrNets[0] + " 与 GND 间，缺限流电阻易烧灯。" });
+        }
+      }
+
+      if (!isCap) {
+        for (const rn of pwrNets) {
+          const r = ensureRail(rn);
+          r.loads += 1;
+        }
+      }
+    }
+
+    const rails = Array.from(railMap.values()).map((r) => {
+      const hasErr = warnings.some((w) => w.sev === "ERROR" && w.msg.includes(r.net));
+      const needsDecap = r.loads >= 2 && r.decaps === 0;
+      if (needsDecap) {
+        warnings.push({ sev: "WARN", code: "RAIL_NO_DECAP", ref: r.net, msg: "电源轨 " + r.net + " 挂接 " + r.loads + " 个器件但未检出退耦电容。" });
+      }
+      return {
+        net: r.net,
+        decaps: r.decaps,
+        loads: r.loads,
+        status: hasErr ? "ERROR" : (needsDecap ? "WARN" : "OK"),
+      };
+    });
+    rails.sort((a, b) => b.loads - a.loads || a.net.localeCompare(b.net));
+
+    return { sources, regulators, rails, warnings };
+  }
+
+  function renderMiniPowerTreeSvg(tree) {
+    const t = tree || { sources: [], regulators: [], rails: [], warnings: [] };
+    const srcs = (t.sources || []).slice(0, 4);
+    const regs = (t.regulators || []).slice(0, 4);
+    const rails = (t.rails || []).slice(0, 6);
+    const rows = Math.max(1, srcs.length, regs.length, rails.length);
+    const vw = 360;
+    const rowH = 34;
+    const vh = Math.max(92, 34 + rows * rowH);
+    const esc = (s) => escXml(String(s || ""));
+
+    const parts = [
+      '<svg viewBox="0 0 ' + vw + " " + vh + '" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="离线电源树速览">',
+      '<rect x="0.5" y="0.5" width="' + (vw - 1) + '" height="' + (vh - 1) + '" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>',
+      '<text x="10" y="16" font-size="8.5" font-weight="700" fill="#64748B" font-family="sans-serif">1. 入口</text>',
+      '<text x="122" y="16" font-size="8.5" font-weight="700" fill="#64748B" font-family="sans-serif">2. 稳压</text>',
+      '<text x="234" y="16" font-size="8.5" font-weight="700" fill="#64748B" font-family="sans-serif">3. 电源轨 / 退耦</text>',
+    ];
+
+    srcs.forEach((s, i) => {
+      const y = 24 + i * rowH;
+      parts.push('<rect x="8" y="' + y + '" width="98" height="26" rx="5" fill="#EFF6FF" stroke="#BFDBFE"/>');
+      parts.push('<text x="14" y="' + (y + 11) + '" font-size="8.5" font-weight="700" fill="#1D4ED8" font-family="monospace">' + esc(s.ref) + "</text>");
+      parts.push('<text x="14" y="' + (y + 21) + '" font-size="7.5" fill="#475569" font-family="monospace">' + esc((s.nets || []).join(",").slice(0, 14)) + "</text>");
+    });
+    if (!srcs.length) parts.push('<text x="10" y="42" font-size="8" fill="#94A3B8" font-family="sans-serif">未检出供电口</text>');
+
+    regs.forEach((r, i) => {
+      const y = 24 + i * rowH;
+      parts.push('<rect x="120" y="' + y + '" width="98" height="26" rx="5" fill="#F5F3FF" stroke="#DDD6FE"/>');
+      parts.push('<text x="126" y="' + (y + 11) + '" font-size="8.5" font-weight="700" fill="#6D28D9" font-family="monospace">' + esc(r.ref + " " + r.kind) + "</text>");
+      parts.push('<text x="126" y="' + (y + 21) + '" font-size="7.5" fill="#475569" font-family="monospace">' + esc(String(r.mpn || "").slice(0, 15)) + "</text>");
+    });
+    if (!regs.length) parts.push('<text x="122" y="42" font-size="8" fill="#94A3B8" font-family="sans-serif">未检出稳压IC</text>');
+
+    rails.forEach((rl, i) => {
+      const y = 24 + i * rowH;
+      const fill = rl.status === "ERROR" ? "#FEF2F2" : (rl.status === "WARN" ? "#FFFBEB" : "#ECFDF5");
+      const stroke = rl.status === "ERROR" ? "#FECACA" : (rl.status === "WARN" ? "#FDE68A" : "#A7F3D0");
+      const ink = rl.status === "ERROR" ? "#DC2626" : (rl.status === "WARN" ? "#D97706" : "#059669");
+      parts.push('<rect x="232" y="' + y + '" width="120" height="26" rx="5" fill="' + fill + '" stroke="' + stroke + '"/>');
+      parts.push('<text x="238" y="' + (y + 11) + '" font-size="8.5" font-weight="700" fill="' + ink + '" font-family="monospace">' + esc(rl.net.slice(0, 14)) + "</text>");
+      parts.push('<text x="238" y="' + (y + 21) + '" font-size="7.5" fill="#475569" font-family="monospace">' + "退耦:" + rl.decaps + " 负载:" + rl.loads + "</text>");
+    });
+    if (!rails.length) parts.push('<text x="234" y="42" font-size="8" fill="#94A3B8" font-family="sans-serif">未检出电源轨</text>');
+
+    parts.push("</svg>");
+    return parts.join("");
+  }
+
+  function auditPcbCongestionOffline(components, opts) {
+    const comps = Array.isArray(components) ? components : [];
+    const moatMil = ((opts && Number(opts.moatMm)) || 1.6) / 0.0254;
+    const fineIcs = [];
+    for (const c of comps) {
+      const pads = Array.isArray(c.pads) ? c.pads : [];
+      if (pads.length < 12) continue;
+      let minPitch = Infinity;
+      const cap = Math.min(pads.length, 48);
+      for (let i = 0; i < cap; i += 1) {
+        for (let j = i + 1; j < cap; j += 1) {
+          const d = Math.hypot(Number(pads[i].x || 0) - Number(pads[j].x || 0), Number(pads[i].y || 0) - Number(pads[j].y || 0));
+          if (d > 1.0 && d < minPitch) minPitch = d;
+        }
+      }
+      const pitchMm = minPitch * 0.0254;
+      if (Number.isFinite(pitchMm) && pitchMm <= 0.65) {
+        fineIcs.push({ c, pitchMm });
+      }
+    }
+
+    const intruders = [];
+    for (const fi of fineIcs) {
+      const ic = fi.c;
+      const ix = Number(ic.x || 0);
+      const iy = Number(ic.y || 0);
+      const ihw = Math.max(40, Number(ic.w || 160) / 2);
+      const ihh = Math.max(40, Number(ic.h || 160) / 2);
+      for (const nb of comps) {
+        if (nb === ic || String(nb.designator || "") === String(ic.designator || "")) continue;
+        const nLayer = Number(nb.layer || 1);
+        const iLayer = Number(ic.layer || 1);
+        if (nLayer !== iLayer) continue;
+        const nd = String(nb.designator || "").toUpperCase();
+        if (/^C\d+$/.test(nd)) continue; // skip decoupling caps near IC
+        const nx = Number(nb.x || 0);
+        const ny = Number(nb.y || 0);
+        const nhw = Math.max(15, Number(nb.w || 40) / 2);
+        const nhh = Math.max(15, Number(nb.h || 40) / 2);
+        const gx = Math.max((ix - ihw) - (nx + nhw), (nx - nhw) - (ix + ihw), 0);
+        const gy = Math.max((iy - ihh) - (ny + nhh), (ny - nhh) - (iy + nhh), 0);
+        const clr = Math.hypot(gx, gy);
+        if (clr < moatMil) {
+          intruders.push({
+            sev: "WARN",
+            dim: "拥堵",
+            target: nd + " 挡住 " + String(ic.designator || "IC"),
+            msg: "细间距器件(" + fi.pitchMm.toFixed(2) + "mm)逃逸区间距仅 " + (clr * 0.0254).toFixed(2) + "mm，建议适当外移以利布通",
+            x: nx,
+            y: ny,
+          });
+        }
+      }
+    }
+    return {
+      fineIcCount: fineIcs.length,
+      intruders: intruders.slice(0, 12),
+    };
+  }
+
+  function parseExternalReportFindings(rawJsonText) {
+    let data = rawJsonText;
+    if (typeof rawJsonText === "string") {
+      data = JSON.parse(rawJsonText);
+    }
+    if (!data || typeof data !== "object") {
+      return { ok: false, error: "无效的 JSON 报告内容", findings: [] };
+    }
+    const out = [];
+    const pushItem = (dim, sev, target, msg, xMil, yMil) => {
+      if (out.length >= 40) return;
+      const item = {
+        dim: String(dim || "报告"),
+        sev: String(sev || "WARN").toUpperCase().includes("ERR") || String(sev || "").toUpperCase() === "HIGH" ? "ERROR" : "WARN",
+        target: String(target || "定位项"),
+        msg: String(msg || "").slice(0, 120),
+      };
+      if (Number.isFinite(Number(xMil)) && Number.isFinite(Number(yMil))) {
+        item.x = Number(xMil);
+        item.y = Number(yMil);
+      }
+      out.push(item);
+    };
+
+    // 1. congestion X-ray report (`moat_intruders`, `hotspots`)
+    if (Array.isArray(data.moat_intruders)) {
+      for (const it of data.moat_intruders) {
+        const xm = it.x_mm !== undefined ? Number(it.x_mm) / 0.0254 : it.x;
+        const ym = it.y_mm !== undefined ? Number(it.y_mm) / 0.0254 : it.y;
+        pushItem("拥堵", "WARN", it.ref || "侵入器件", "阻挡 " + (it.blocked_ic || "IC") + " 逃逸区 (" + (it.clearance_mm || 0) + "mm)", xm, ym);
+      }
+    }
+    if (Array.isArray(data.hotspots)) {
+      for (const hs of data.hotspots.slice(0, 10)) {
+        const xm = hs.x_mm !== undefined ? Number(hs.x_mm) / 0.0254 : hs.x;
+        const ym = hs.y_mm !== undefined ? Number(hs.y_mm) / 0.0254 : hs.y;
+        pushItem("热区", hs.severity === "HIGH" ? "ERROR" : "WARN", "拥堵热点", "需求密度 " + (hs.demand || 0), xm, ym);
+      }
+    }
+    // 2. generic `findings` (pcb-audit / signoff / review)
+    const fList = Array.isArray(data.findings) ? data.findings : (data.top_findings && Array.isArray(data.top_findings.pcb) ? data.top_findings.pcb : []);
+    for (const f of fList) {
+      const xm = f.x !== undefined ? f.x : (f.x_mm !== undefined ? Number(f.x_mm) / 0.0254 : undefined);
+      const ym = f.y !== undefined ? f.y : (f.y_mm !== undefined ? Number(f.y_mm) / 0.0254 : undefined);
+      pushItem(f.gate || f.code || "审计", f.severity || "WARN", f.target || f.ref || "条目", f.message || f.msg || "", xm, ym);
+    }
+    // 3. diff `pcb_diff.moved_components`
+    if (data.pcb_diff && Array.isArray(data.pcb_diff.moved_components)) {
+      for (const mv of data.pcb_diff.moved_components.slice(0, 12)) {
+        const xy = Array.isArray(mv.new_xy) ? mv.new_xy : [];
+        pushItem("ECO", "WARN", mv.designator || "器件", "位移 " + (mv.shift_mil || 0) + " mil", xy[0], xy[1]);
+      }
+    }
+    // 4. zero_collateral_proof alert
+    if (data.zero_collateral_proof && !data.zero_collateral_proof.passed) {
+      pushItem("ECO锁", "ERROR", "作用域外改动", "误伤器件: " + (data.zero_collateral_proof.collateral_components || []).join(", "));
+    }
+    return { ok: true, count: out.length, findings: out };
+  }
+
   return {
     isGndNet,
     isPowerNet,
@@ -3467,5 +3738,9 @@
     createStickyScrollState,
     buildProgressiveSchFrames,
     renderLiveSchematicPreviewSvg,
+    analyzeSchematicPowerTree,
+    renderMiniPowerTreeSvg,
+    auditPcbCongestionOffline,
+    parseExternalReportFindings,
   };
 });
