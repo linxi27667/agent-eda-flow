@@ -1,8 +1,8 @@
 {
   "name": "agent-eda-flow-companion",
   "uuid": "a4e0da10f1074c89b6e23a70f1e83700",
-  "displayName": "AgentEDA-Flow AI 硬件副驾",
-  "description": "面向嘉立创EDA专业版的右侧悬浮 Cursor 式 AI 硬件副驾 v4.0.0（Author: Jeason Liu / @linxi27667）：支持插件内直连大模型（DeepSeek/通义/GLM/Kimi/OpenRouter）或通过本机 Studio 代理免 CORS 对话，直接驱动嘉立创原生 API 完成模块化布局、去耦贴脚、扇出、自动布线、实时 DRC 闭环与一键撤回；内置极简 4 合 1 常用工具（一键体检&修收费孔/丝印、22 套叠层阻抗写规则、缝合地孔/禁铺区/排针标脚、原理图防呆与 board_pins.h 导出）。",
+  "displayName": "AgentEDA-Flow 硬件工具箱与引擎桥",
+  "description": "面向嘉立创EDA专业版的零配置离线硬件工具箱与 AgentEDA-Flow 引擎桥 v4.0.0（Author: Jeason Liu / @linxi27667）：默认纯离线零权限即用——一键 DRC/DFM/省费体检、画布标红与收费微孔/倒置丝印安全修复、22 套嘉立创真实叠层阻抗速算写规则、避障缝合地孔/晶振禁铺区/排针语义标脚、原理图防呆与 C11 board_pins.h 导出（全操作可回退）；可选配对本机 AgentEDA Studio/MCP（127.0.0.1），开启立创官方库 1 秒直连反向 RPC 加速桥、双向 .epro2 同步与 53 工具引擎深度体检/4 层规则 PCB 流水线。",
   "version": "4.0.0",
   "publisher": "linxi27667",
   "engines": {
@@ -15,16 +15,15 @@
   },
   "categories": "Other",
   "keywords": [
-    "ai-copilot",
-    "auto-place",
-    "auto-route",
+    "offline-toolkit",
+    "dfm",
     "impedance",
     "stackup",
     "drc",
     "bom",
-    "dfm",
     "board-pins",
     "jlcpcb",
+    "studio-bridge",
     "agent-eda-flow"
   ],
   "images": {
@@ -42,14 +41,14 @@
         "title": "AgentEDA-Flow",
         "menuItems": [
           {
-            "id": "aef_home_copilot",
-            "title": "AI 副驾对话（布局 / 布线 / 体检）",
-            "registerFn": "openCopilot"
+            "id": "aef_home_tools",
+            "title": "离线体检与快捷工具（零配置即用）",
+            "registerFn": "openTools"
           },
           {
-            "id": "aef_home_tools",
-            "title": "常用一键工具（体检 / 阻抗 / 引脚表）",
-            "registerFn": "openTools"
+            "id": "aef_home_copilot",
+            "title": "引擎桥接与立创库加速（Studio / AI）",
+            "registerFn": "openCopilot"
           },
           {
             "id": "aef_home_about",
@@ -65,14 +64,14 @@
         "title": "AgentEDA-Flow",
         "menuItems": [
           {
-            "id": "aef_sch_copilot",
-            "title": "AI 副驾对话（布局 / 布线 / 体检）",
-            "registerFn": "openCopilot"
+            "id": "aef_sch_tools",
+            "title": "离线体检与快捷工具（零配置即用）",
+            "registerFn": "openTools"
           },
           {
-            "id": "aef_sch_tools",
-            "title": "常用一键工具（体检 / 阻抗 / 引脚表）",
-            "registerFn": "openTools"
+            "id": "aef_sch_copilot",
+            "title": "引擎桥接与立创库加速（Studio / AI）",
+            "registerFn": "openCopilot"
           },
           {
             "id": "aef_sch_about",
@@ -88,14 +87,14 @@
         "title": "AgentEDA-Flow",
         "menuItems": [
           {
-            "id": "aef_pcb_copilot",
-            "title": "AI 副驾对话（布局 / 布线 / 体检）",
-            "registerFn": "openCopilot"
+            "id": "aef_pcb_tools",
+            "title": "离线体检与快捷工具（零配置即用）",
+            "registerFn": "openTools"
           },
           {
-            "id": "aef_pcb_tools",
-            "title": "常用一键工具（体检 / 阻抗 / 引脚表）",
-            "registerFn": "openTools"
+            "id": "aef_pcb_copilot",
+            "title": "引擎桥接与立创库加速（Studio / AI）",
+            "registerFn": "openCopilot"
           },
           {
             "id": "aef_pcb_about",

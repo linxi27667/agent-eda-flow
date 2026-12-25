@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AgentEDA-Flow AI 硬件副驾</title>
+  <title>AgentEDA-Flow 硬件工具箱与引擎桥</title>
   <style>
     /* Cobalt Precision & ENIG Gold · Titanium Silver Elevated System */
     :root {
@@ -139,6 +139,15 @@
 
     @media (max-width: 445px) {
       .brand-name { display: none; }
+    }
+
+    @media (max-width: 390px) {
+      .hdr { padding: 0 6px; gap: 4px; }
+      .hdr-left { gap: 5px; }
+      .tabs { gap: 7px; }
+      .tab-btn { font-size: 11.5px; }
+      .model-pill { padding: 0 7px; gap: 4px; }
+      .model-label { display: none; }
     }
 
     .tabs {
@@ -355,6 +364,53 @@
     .undo-btn:disabled {
       opacity: 0.42;
       cursor: not-allowed;
+    }
+
+    .bridge-status-card {
+      background: var(--aef-surface);
+      border: 1px solid var(--aef-border);
+      border-radius: var(--aef-radius-lg);
+      box-shadow: var(--aef-shadow-card);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .bridge-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--aef-ink-2);
+    }
+
+    .bridge-status-label {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+
+    .bridge-status-meta {
+      font-family: var(--aef-font-mono);
+      font-size: 10.5px;
+      color: var(--aef-ink-3);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .bridge-status-meta.online {
+      color: var(--aef-pass);
+      font-weight: 700;
+    }
+
+    .bridge-status-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
     }
 
     /* Main Panels */
@@ -1569,8 +1625,8 @@
           <span class="brand-name">AgentEDA</span>
         </div>
         <nav class="tabs" role="tablist">
-          <button class="tab-btn active" type="button" data-tab="copilot">AI 副驾</button>
-          <button class="tab-btn" type="button" data-tab="tools">常用工具</button>
+          <button class="tab-btn active" type="button" data-tab="tools">离线工具</button>
+          <button class="tab-btn" type="button" data-tab="copilot">引擎桥接</button>
           <button class="tab-btn" type="button" data-tab="history">
             <span>历史回退</span>
             <span class="tab-count num" id="historyTabCount">0</span>
@@ -1627,8 +1683,8 @@
       </div>
     </div>
 
-    <!-- Panel 1: Copilot Workspace -->
-    <section class="panel active" id="panel-copilot">
+    <!-- Panel 1: Engine Bridge & Companion Portal -->
+    <section class="panel" id="panel-copilot">
       <!-- Sub-Navigation Back Bar (always shown when chat has messages) -->
       <div class="chat-navbar hidden" id="chatNavBar">
         <button class="back-pill" id="btnBackHome" type="button">
@@ -1654,22 +1710,34 @@
         <div class="chat-stream" id="chatStream">
         <div class="welcome-box" id="welcomeBox">
           <div class="welcome-hero">
-            <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 53 工具真引擎客户端</div>
-            <div class="hero-title">全流程交给 AgentEDA 引擎，一键导回嘉立创</div>
-            <div class="hero-sub">严格走 Carbon-A4 虚线原理图 → 规则布局 → 45°/Freerouting 布线 → 零压盘丝印 → 原生 DRC 闭环，彻底禁用盲猜手绘与原生自动布线。</div>
+            <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 本机引擎桥接 &amp; 立创库加速</div>
+            <div class="hero-title">立创库 1 秒直连桥 + 53 工具引擎传送门</div>
+            <div class="hero-sub">配对本机 AgentEDA Studio（127.0.0.1）即可开启立创官方库反向 RPC 加速与双向 .epro2 同步；复杂多页大板建议在 Studio 大屏或 IDE MCP 中完成，再用顶部「拉取工程」一键导回。</div>
+          </div>
+
+          <div class="bridge-status-card" id="bridgeStatusCard">
+            <div class="bridge-status-row">
+              <span class="bridge-status-label" id="bridgeEngineStatus">本机引擎：未配对（纯离线工具照常可用）</span>
+              <span class="bridge-status-meta" id="bridgeRpcStatus">立创库未配对</span>
+            </div>
+            <div class="bridge-status-actions">
+              <button class="mini-btn primary" id="btnBridgeOpenSettings" type="button">配对本机引擎</button>
+              <button class="mini-btn" id="btnBridgeCopyStudioCmd" type="button">复制启动命令</button>
+            </div>
           </div>
 
           <div class="action-list-card">
-            <div class="action-list-hd">核心工程流程</div>
-            <button class="intent-card" type="button" data-intent="engine_build_demo">
+            <div class="action-list-hd">引擎联动与快捷操作</div>
+            <button class="intent-card" type="button" data-intent="engine_deep_audit">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z"/>
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="m9 12 2 2 4-4"/>
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">AI 从零建板（AgentEDA 引擎）</span>
-                <span class="intent-sub" style="display:block;">Carbon-A4 虚线原理图 → 规则布局 → 45°/Freerouting 布线 → 0-DRC 导回</span>
+                <span class="intent-name" style="display:block;">当前板 15 门禁 + PI 深度体检</span>
+                <span class="intent-sub" style="display:block;">导出 .epro2 进引擎全检（P1–P15 / 压降 / PinMux），点位号标红画布</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1689,20 +1757,6 @@
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
-            <button class="intent-card" type="button" data-intent="engine_deep_audit">
-              <span class="icon-well" aria-hidden="true">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                  <path d="m9 12 2 2 4-4"/>
-                </svg>
-              </span>
-              <span class="intent-main">
-                <span class="intent-name" style="display:block;">当前板 15 门禁 + PI 深度体检</span>
-                <span class="intent-sub" style="display:block;">导出 .epro2 进引擎全检（P1–P15 / 压降 / PinMux），点位号标红画布</span>
-              </span>
-              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-            </button>
-
             <button class="intent-card" type="button" data-intent="engine_reroute">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -1718,6 +1772,19 @@
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
 
+            <button class="intent-card" type="button" data-intent="engine_build_demo">
+              <span class="icon-well" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z"/>
+                </svg>
+              </span>
+              <span class="intent-main">
+                <span class="intent-name" style="display:block;">轻量 2 层演示板联调（Carbon-A4 闭环）</span>
+                <span class="intent-sub" style="display:block;">经引擎跑通原理图 → 规则布局 → 布线 → 0-DRC 导回联调</span>
+              </span>
+              <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+
             <button class="intent-card" type="button" data-intent="audit_and_fix">
               <span class="icon-well" aria-hidden="true">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -1727,7 +1794,7 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">一键查错并修收费孔 / 倒置丝印</span>
+                <span class="intent-name" style="display:block;">离线快修：查错并修收费孔 / 倒置丝印</span>
                 <span class="intent-sub" style="display:block;">离线即时：DRC / &lt;0.30mm 收费微孔 / 倒置丝印安全修复（可撤回）</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -1743,7 +1810,7 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">原理图审计 &amp; 导出 C11 board_pins.h</span>
+                <span class="intent-name" style="display:block;">离线快查：原理图防呆 &amp; board_pins.h</span>
                 <span class="intent-sub" style="display:block;">扫描悬空网、PinMux/视觉碰撞并生成固件引脚头文件</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -1767,16 +1834,16 @@
           </div>
         </div>
         <div class="composer-card">
-          <textarea id="chatInput" placeholder="向 AgentEDA 引擎下达设计需求，例如：设计一块 Type-C 5V→3.3V 带 LED 与 4P 排针的 2 层演示板并导回嘉立创..."></textarea>
+          <textarea id="chatInput" placeholder="输入局部修改或轻量建板指令（复杂多页大板建议在 Studio 大屏运行后点「拉取工程」导回）..."></textarea>
           <div class="composer-bar">
             <div class="auto-toggles-row">
               <label class="auto-toggle" title="引擎生成/重布完成后自动导出 .epro2 并导入嘉立创打开">
                 <input type="checkbox" id="chkAutoImport" checked />
                 <span>编完自动导回</span>
               </label>
-              <label class="auto-toggle" title="原理图编译后在左侧嘉立创画布按模块分步实时绘制出来">
-                <input type="checkbox" id="chkLiveDraw" checked />
-                <span>实时绘制</span>
+              <label class="auto-toggle" title="导回原理图后自动在画布逐模块缩放巡游（只读无弹窗）">
+                <input type="checkbox" id="chkLiveDraw" />
+                <span>导回模块巡游</span>
               </label>
             </div>
             <div class="composer-btns">
@@ -1795,9 +1862,14 @@
       </div>
     </section>
 
-    <!-- Panel 2: Practical 4-in-1 Tools -->
-    <section class="panel" id="panel-tools">
+    <!-- Panel 2: Zero-Config Offline 4-in-1 Toolbox (Default Active View) -->
+    <section class="panel active" id="panel-tools">
       <div class="scroll-body">
+        <div class="welcome-hero">
+          <div class="hero-eyebrow">AgentEDA v4.0 · 纯离线零配置即用</div>
+          <div class="hero-title">随手体检、阻抗与工艺救火箱</div>
+          <div class="hero-sub">无需 Python、无需 API Key、零外网请求即可直接使用，每次画布修改均自动记入「历史回退」。</div>
+        </div>
         <!-- Card 1: Audit + Apple-Health Circular Score Ring -->
         <div class="card">
           <div class="card-hdr">
@@ -1835,6 +1907,7 @@
           <div class="findings-list" id="toolFindingsList"></div>
           <div class="btn-row">
             <button class="btn" id="btnToolFixSafe" type="button">修收费孔与丝印</button>
+            <button class="btn" id="btnToolMarkCanvas" type="button">画布标红</button>
             <button class="btn" id="btnToolExportHtml" type="button">导出离线报告</button>
             <button class="btn" id="btnToolClearMark" type="button">清除标红</button>
           </div>
@@ -1923,6 +1996,7 @@
             <button class="btn" id="btnExportPins" type="button" disabled>导出 board_pins.h</button>
           </div>
         </div>
+        <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
       </div>
     </section>
 
@@ -1952,6 +2026,7 @@
             <div style="font-size:11px;color:var(--aef-ink-4);">当你执行布局、去耦贴脚、扇出、布线或工艺修复后，每一步都会自动出现在这里支持回退。</div>
           </div>
         </div>
+        <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
       </div>
     </section>
   </div>
@@ -1970,8 +2045,8 @@
       </div>
 
       <div class="mode-switch">
-        <button class="mode-opt active" type="button" data-conn-mode="proxy">本机引擎（推荐 · 53 工具）</button>
-        <button class="mode-opt" type="button" data-conn-mode="direct">仅离线体检（直连 API）</button>
+        <button class="mode-opt active" type="button" data-conn-mode="proxy">本机引擎桥接（推荐 · 库加速 + 53 工具）</button>
+        <button class="mode-opt" type="button" data-conn-mode="direct">离线微修直连 API（可选）</button>
       </div>
 
       <div id="directFields" class="hidden" style="display:flex;flex-direction:column;gap:9px;">

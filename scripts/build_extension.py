@@ -47,6 +47,7 @@ REQUIRED_MANIFEST_FIELDS = (
     "images",
 )
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+EMPLOYER_LEAK_RE = re.compile(r"corp\.gaochang|gaochang\.com|juncheng\.liu", re.IGNORECASE)
 EXTERNAL_URL_RE = re.compile(r"""(?:src|href)\s*=\s*["']https?://""", re.IGNORECASE)
 
 
@@ -318,6 +319,8 @@ def validate_eext(eext_path: Path) -> dict[str, Any]:
                 txt = zf.read(member).decode("utf-8", errors="ignore")
                 if PHONE_RE.search(txt):
                     errors.append(f"Potential personal phone number detected in {member}")
+                if EMPLOYER_LEAK_RE.search(txt):
+                    errors.append(f"Employer domain/email leak detected in {member}")
 
     return {
         "ok": len(errors) == 0,

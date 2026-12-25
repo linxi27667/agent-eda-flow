@@ -210,9 +210,36 @@ def test_v4_plugin_helpers_and_pipeline_card() -> None:
     assert 'id="btnToggleDock"' in html
     assert 'id="btnScrollBottom"' in html
     assert 'id="chkLiveDraw"' in html
+    assert 'id="chkLiveDraw" checked' not in html
+    assert 'class="tab-btn active" type="button" data-tab="tools"' in html
+    assert 'class="panel active" id="panel-tools"' in html
+    assert 'id="btnToolMarkCanvas"' in html
+    assert 'id="bridgeEngineStatus"' in html
+    assert 'id="bridgeRpcStatus"' in html
+    assert 'id="btnBridgeOpenSettings"' in html
     assert 'id="jlcBridgePill"' in html
     assert "/api/plugin/rpc/poll" in ui_js
     assert "/api/plugin/rpc/reply" in ui_js
+
+    # Verify offline-first menu order, clean capability claims, and zero employer/email leaks
+    manifest = json.loads((EXT_DIR / "extension.json").read_text(encoding="utf-8"))
+    for scope in ("home", "sch", "pcb"):
+        items = manifest["headerMenus"][scope][0]["menuItems"]
+        assert items[0]["registerFn"] == "openTools", f"{scope} first menu item must be openTools"
+    readme_txt = (EXT_DIR / "README.md").read_text(encoding="utf-8")
+    changelog_txt = (EXT_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+    dist_js = (EXT_DIR / "dist" / "index.js").read_text(encoding="utf-8")
+    assert "13 项原生画布" not in readme_txt
+    assert "PANEL_WIDTH = 410" in dist_js
+    for label, txt in (
+        ("extension.json", json.dumps(manifest, ensure_ascii=False)),
+        ("README.md", readme_txt),
+        ("CHANGELOG.md", changelog_txt),
+        ("dist/index.js", dist_js),
+    ):
+        low = txt.lower()
+        assert "corp.gaochang" not in low, f"employer domain leaked in {label}"
+        assert "juncheng.liu" not in low, f"employer user leaked in {label}"
 
 
 def test_v4_sticky_scroll_progressive_esch2_and_live_svg() -> None:
@@ -246,9 +273,10 @@ def test_v4_sticky_scroll_progressive_esch2_and_live_svg() -> None:
         "assert.equal(prog.frames[0].compCount, 0);"
         "assert.ok(prog.frames[1].compCount >= 1);"
         "assert.equal(prog.frames[prog.frames.length - 1].source, raw, 'final frame must be verbatim originalSource');"
-        # 3. Offline live schematic blueprint SVG
-        "const svg = core.renderLiveSchematicPreviewSvg({sheets:[{name:'Power',bbox:[0,0,700,400],blocks:[[20,20,320,260]],parts:[{id:'U1',x:120,y:120}],wires:[[100,120,160,120]]}]}, 0);"
+        # 3. Offline live schematic blueprint SVG (with per-block clipPath for long titles)
+        "const svg = core.renderLiveSchematicPreviewSvg({sheets:[{name:'Power',bbox:[0,0,700,400],blocks:[{title:'USB Type-C 5V IN (SINK)',x1:20,y1:20,x2:200,y2:240}],parts:[{id:'U1',x:120,y:120}],wires:[[100,120,160,120]]}]}, 0);"
         "assert.ok(svg.includes('<svg') && svg.includes('U1') && svg.includes('</svg>'));"
+        "assert.ok(svg.includes('<clipPath') && svg.includes('clip-path=\"url(#aef-blk-0-0)\"'));"
         "const stripped = svg.replace(/http:\\/\\/www\\.w3\\.org\\/2000\\/svg/g, '');"
         "assert.ok(!/https?:\\/\\//i.test(stripped), 'SVG preview must be 100% offline');"
         "console.log('STICKY_LIVE_DRAW_OK');"

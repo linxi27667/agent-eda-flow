@@ -186,12 +186,50 @@
   // -------------------------------------------------------------------------
   let rpcLoopGen = 0;
   let rpcLoopRunning = false;
+  let rpcHandledCount = 0;
+  let jlcBridgeOnline = false;
+  let jlcBridgeText = "立创库待机";
+
+  function updateBridgeSummaryUi() {
+    const conn = isEngineConnected();
+    const engEl = el("bridgeEngineStatus");
+    const rpcEl = el("bridgeRpcStatus");
+    const openBtn = el("btnBridgeOpenSettings");
+    const pill = el("jlcBridgePill");
+    const effModel = String(copilotCfg.proxyModel || proxyActiveModel || "").trim();
+
+    if (engEl) {
+      engEl.textContent = conn
+        ? ("本机引擎：已配对 · " + (effModel ? formatShortModelLabel(effModel) : "Studio"))
+        : "本机引擎：未配对（纯离线工具照常可用）";
+    }
+    if (rpcEl) {
+      rpcEl.classList.toggle("online", Boolean(conn && jlcBridgeOnline));
+      if (!conn) {
+        rpcEl.textContent = "立创库未配对";
+      } else if (jlcBridgeOnline) {
+        rpcEl.textContent = rpcHandledCount > 0
+          ? ("立创库直连 · 已加速 " + rpcHandledCount + " 次")
+          : "立创库直连 · 待命中";
+      } else {
+        rpcEl.textContent = jlcBridgeText || "立创库待机";
+      }
+    }
+    if (openBtn) {
+      openBtn.textContent = conn ? "切换模型 / 设置" : "配对本机引擎";
+    }
+    if (pill) {
+      pill.classList.toggle("online", Boolean(jlcBridgeOnline));
+      pill.textContent = jlcBridgeOnline
+        ? (rpcHandledCount > 0 ? ("立创库直连 · " + rpcHandledCount + "次") : (jlcBridgeText || "立创库直连"))
+        : (jlcBridgeText || "立创库待机");
+    }
+  }
 
   function setJlcBridgeStatus(online, text) {
-    const pill = el("jlcBridgePill");
-    if (!pill) return;
-    pill.classList.toggle("online", Boolean(online));
-    pill.textContent = text || (online ? "立创库直连" : "立创库待机");
+    jlcBridgeOnline = Boolean(online);
+    jlcBridgeText = text || (online ? "立创库直连" : "立创库待机");
+    updateBridgeSummaryUi();
   }
 
   function rankJlcDevices(items, reqLcsc) {
@@ -377,6 +415,10 @@
             }
             try {
               await httpJsonRequest(baseUrl + "/api/plugin/rpc/reply", "POST", { rpc_id: req.rpc_id, result: replyObj }, { "X-AEF-Token": token });
+              if (replyObj && replyObj.ok) {
+                rpcHandledCount += 1;
+                updateBridgeSummaryUi();
+              }
             } catch (_e) {}
           }
         } catch (_e) {
@@ -521,36 +563,38 @@
   function updateModelBadge() {
     const dot = el("modelDot");
     const lbl = el("modelBtnLabel");
-    if (!dot || !lbl) return;
-    if (copilotCfg.mode === "proxy") {
-      const ok = Boolean(copilotCfg.studioUrl && copilotCfg.studioToken);
-      dot.classList.toggle("ready", ok);
-      if (!ok) {
-        lbl.textContent = "配对引擎";
+    if (dot && lbl) {
+      if (copilotCfg.mode === "proxy") {
+        const ok = Boolean(copilotCfg.studioUrl && copilotCfg.studioToken);
+        dot.classList.toggle("ready", ok);
+        if (!ok) {
+          lbl.textContent = "配对引擎";
+        } else {
+          const effModel = String(copilotCfg.proxyModel || proxyActiveModel || "").trim();
+          lbl.textContent = formatShortModelLabel(effModel);
+        }
       } else {
-        const effModel = String(copilotCfg.proxyModel || proxyActiveModel || "").trim();
-        lbl.textContent = formatShortModelLabel(effModel);
+        const ok = isLlmConfigured();
+        dot.classList.toggle("ready", ok);
+        if (!ok) {
+          lbl.textContent = "配置模型";
+        } else {
+          const preset = (Core.LLM_PRESETS || []).find((p) => p.id === copilotCfg.preset);
+          const shortName = preset && preset.id !== "custom"
+            ? preset.label.split(" ")[0].replace(/阿里云|智谱|Moonshot/g, "").trim() || copilotCfg.model
+            : (copilotCfg.model || "直连");
+          lbl.textContent = shortName.slice(0, 10);
+        }
       }
-      return;
     }
-    const ok = isLlmConfigured();
-    dot.classList.toggle("ready", ok);
-    if (!ok) {
-      lbl.textContent = "配置模型";
-      return;
-    }
-    const preset = (Core.LLM_PRESETS || []).find((p) => p.id === copilotCfg.preset);
-    const shortName = preset && preset.id !== "custom"
-      ? preset.label.split(" ")[0].replace(/阿里云|智谱|Moonshot/g, "").trim() || copilotCfg.model
-      : (copilotCfg.model || "直连");
-    lbl.textContent = shortName.slice(0, 10);
+    updateBridgeSummaryUi();
   }
 
   // -------------------------------------------------------------------------
-  // Header & 3-Tab Navigation (`copilot`, `tools`, `history`)
+  // Header & 3-Tab Navigation (`tools` default, `copilot`, `history`)
   // -------------------------------------------------------------------------
   if (el("verPill")) {
-    el("verPill").textContent = "AgentEDA v" + String(CATALOG.version || "4.0").split(".").slice(0, 2).join(".") + " · 53 工具真引擎客户端";
+    el("verPill").textContent = "AgentEDA v" + String(CATALOG.version || "4.0").split(".").slice(0, 2).join(".") + " · 本机引擎桥接 & 立创库加速";
   }
   if (el("impCardSub")) {
     el("impCardSub").textContent = (CATALOG.stackupCount || (CATALOG.stackups || []).length) + " 套嘉立创真实叠层单源同步";
@@ -560,7 +604,7 @@
   const panels = Array.from(document.querySelectorAll(".panel"));
 
   function switchTab(tabId) {
-    const target = (tabId === "tools" || tabId === "history") ? tabId : "copilot";
+    const target = (tabId === "copilot" || tabId === "history") ? tabId : "tools";
     tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
     panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + target));
     if (target === "history") renderHistoryPanel();
@@ -2880,6 +2924,7 @@
   }
 
   async function pullLatestStudioProjectToEasyEda() {
+    switchTab("copilot");
     if (isRunning) return;
     if (!isEngineConnected()) {
       toast("请先配对本机 AgentEDA 引擎");
@@ -3157,6 +3202,12 @@
   if (el("btnPullStudioProj")) {
     el("btnPullStudioProj").addEventListener("click", pullLatestStudioProjectToEasyEda);
   }
+  if (el("btnBridgeOpenSettings")) {
+    el("btnBridgeOpenSettings").addEventListener("click", openSettingsModal);
+  }
+  if (el("btnBridgeCopyStudioCmd")) {
+    el("btnBridgeCopyStudioCmd").addEventListener("click", () => copyText(ENGINE_START_CMD, "已复制 Studio 启动命令"));
+  }
   document.querySelectorAll(".intent-card").forEach((btn) => {
     btn.addEventListener("click", () => {
       const intentId = btn.dataset.intent;
@@ -3268,6 +3319,50 @@
     });
     await saveTextFile(html, (lastAuditState.docName || "board") + "_health_report.html", "text/html;charset=utf-8");
   });
+
+  if (el("btnToolMarkCanvas")) {
+    el("btnToolMarkCanvas").addEventListener("click", async () => {
+      const n = el("toolAuditNotice");
+      if (!lastAuditState) {
+        toast("请先点击「一键体检」");
+        return;
+      }
+      const markers = [];
+      const seen = new Set();
+      function pushMarker(x, y, radius) {
+        const nx = Number(x);
+        const ny = Number(y);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny) || markers.length >= 40) return;
+        const key = Math.round(nx) + ":" + Math.round(ny);
+        if (seen.has(key)) return;
+        seen.add(key);
+        markers.push({ type: "circle", x: nx, y: ny, radius: radius || 55 });
+      }
+      (lastAuditState.findings || []).forEach((f) => pushMarker(f.x, f.y, f.sev === "ERROR" ? 65 : 50));
+      (lastAuditState.paidVias || []).forEach((v) => pushMarker(v.x, v.y, 45));
+      (lastAuditState.upsideDownSilks || []).forEach((s) => pushMarker(s.x, s.y, 45));
+      if (!markers.length) {
+        n.classList.remove("hidden");
+        n.className = "notice ok";
+        n.textContent = "当前没有可标红的问题坐标。";
+        toast("当前没有可标红的问题坐标");
+        return;
+      }
+      try {
+        if (EDA && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.generateIndicatorMarkers === "function") {
+          await Promise.resolve(EDA.dmt_EditorControl.generateIndicatorMarkers(markers, { r: 220, g: 38, b: 38, alpha: 0.9 })).catch(() => undefined);
+          n.classList.remove("hidden");
+          n.className = "notice warn";
+          n.textContent = "已在画布标红 " + markers.length + " 处待检位置，点击「清除标红」可移除。";
+          toast("已在画布标红 " + markers.length + " 处问题");
+        } else {
+          toast("当前环境不支持画布标红接口");
+        }
+      } catch (err) {
+        toast("画布标红失败: " + ((err && err.message) || String(err)));
+      }
+    });
+  }
 
   el("btnToolClearMark").addEventListener("click", async () => {
     if (EDA && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.removeIndicatorMarkers === "function") {
@@ -3500,6 +3595,16 @@
     startPluginRpcLoop();
     closeSettingsModal();
     toast("模型连接设置已保存");
+  });
+
+  // Restore host right panel when extension closes so EasyEDA UI stays intact
+  window.addEventListener("beforeunload", () => {
+    try {
+      if (closedHostRightPanel && EDA && EDA.sys_PanelControl && typeof EDA.sys_PanelControl.openRightPanel === "function") {
+        EDA.sys_PanelControl.openRightPanel();
+        closedHostRightPanel = false;
+      }
+    } catch (_e) {}
   });
 
   // Boot

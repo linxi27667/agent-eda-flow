@@ -3365,22 +3365,31 @@
       ? allParts.filter((pt) => _insideActiveBlock(Number(pt.x) || 0, Number(pt.y) || 0))
       : allParts.slice(0, Math.ceil(allParts.length * frac));
 
+    const clipDefs = [];
     const blocksSvg = activeBlocks.map((bk, bi) => {
       const x1 = Number(tx(bk.x1));
       const x2 = Number(tx(bk.x2));
       const y1 = Number(ty(bk.y2));
       const y2 = Number(ty(bk.y1));
+      const bw = Math.max(4, x2 - x1);
+      const bh = Math.max(4, y2 - y1);
       const isFocused = hasReveal && frac < 0.999 && bi === activeBlocks.length - 1;
       const stroke = isFocused ? "#2563EB" : "#64748B";
       const fillOp = isFocused ? "0.62" : "0.28";
       const sw = isFocused ? "1.4" : "0.9";
       const title = bk.title.replace(/[<>&"']/g, "").slice(0, 22);
-      const rectEl = '<rect x="' + x1.toFixed(1) + '" y="' + y1.toFixed(1) + '" width="' + Math.max(4, x2 - x1).toFixed(1) + '" height="' + Math.max(4, y2 - y1).toFixed(1) + '" rx="3" fill="#EFF6FF" fill-opacity="' + fillOp + '" stroke="' + stroke + '" stroke-width="' + sw + '" stroke-dasharray="3 2"/>';
-      const txtEl = title && (x2 - x1) >= 34 && (y2 - y1) >= 18
-        ? '<text x="' + (x1 + 3).toFixed(1) + '" y="' + (y1 + 8.5).toFixed(1) + '" font-size="6.4" font-weight="600" fill="' + (isFocused ? "#1D4ED8" : "#475569") + '" font-family="sans-serif">' + title + "</text>"
+      const clipId = "aef-blk-" + idx + "-" + bi;
+      if (title && bw >= 34 && bh >= 18) {
+        clipDefs.push('<clipPath id="' + clipId + '"><rect x="' + (x1 + 1).toFixed(1) + '" y="' + (y1 + 1).toFixed(1) + '" width="' + Math.max(2, bw - 2).toFixed(1) + '" height="' + Math.max(2, bh - 2).toFixed(1) + '"/></clipPath>');
+      }
+      const rectEl = '<rect x="' + x1.toFixed(1) + '" y="' + y1.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="3" fill="#EFF6FF" fill-opacity="' + fillOp + '" stroke="' + stroke + '" stroke-width="' + sw + '" stroke-dasharray="3 2"/>';
+      const txtEl = title && bw >= 34 && bh >= 18
+        ? '<text x="' + (x1 + 3).toFixed(1) + '" y="' + (y1 + 8.5).toFixed(1) + '" font-size="6.4" font-weight="600" fill="' + (isFocused ? "#1D4ED8" : "#475569") + '" font-family="sans-serif" clip-path="url(#' + clipId + ')">' + title + "</text>"
         : "";
       return rectEl + txtEl;
     }).join("");
+
+    const defsSvg = clipDefs.length ? ("<defs>" + clipDefs.join("") + "</defs>") : "";
 
     const wiresSvg = visWires.map((sg) => {
       if (!Array.isArray(sg) || sg.length !== 4) return "";
@@ -3398,6 +3407,7 @@
 
     return (
       '<svg viewBox="0 0 ' + vw + " " + vh + '" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="原理图实时蓝图">' +
+      defsSvg +
       '<rect x="0.5" y="0.5" width="' + (vw - 1) + '" height="' + (vh - 1) + '" rx="6" fill="#FFFFFF" stroke="#E2E8F0"/>' +
       blocksSvg + wiresSvg + partsSvg +
       "</svg>"
