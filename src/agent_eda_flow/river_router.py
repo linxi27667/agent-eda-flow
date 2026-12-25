@@ -57,17 +57,20 @@ _BUS_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("FMC_A", re.compile(r"^(FMC\d*_A(?:DDR)?)\d+$", re.IGNORECASE)),
     ("FMC", re.compile(r"^(FMC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("SDRAM", re.compile(r"^(SDRAM\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
-    ("LPDDR", re.compile(r"^(LPDDR\d*(?:_CH\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("LPDDR", re.compile(r"^(LPDDR\d*X?(?:_CH\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("DDR", re.compile(r"^(DDR\d*(?:_CH\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("RGB", re.compile(r"^(RGB\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
-    ("LCD", re.compile(r"^(LCD\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("LCD", re.compile(r"^(LCD\d*|LTDC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("MIPI_CSI", re.compile(r"^(MIPI_CSI\d*|CSI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("MIPI_DSI", re.compile(r"^(MIPI_DSI\d*|DSI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("MIPI", re.compile(r"^(MIPI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("HDMI", re.compile(r"^(HDMI\d*|TMDS\d*|EDP\d*|DP\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("PCIE", re.compile(r"^(PCIE\d*(?:_X\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("RGMII", re.compile(r"^(RGMII\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("RMII", re.compile(r"^(RMII\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
-    ("ETH", re.compile(r"^(ETH\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("ETH", re.compile(r"^(ETH\d*|GMAC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("QSPI", re.compile(r"^(QSPI\d*|OSPI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
-    ("SDMMC", re.compile(r"^(SDMMC\d*|MMC\d*|SDIO\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("SDMMC", re.compile(r"^(SDMMC\d*|MMC\d*|EMMC\d*|SDIO\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("SPI", re.compile(r"^(SPI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("HDR_GPIO", re.compile(r"^(HDR_GPIO|GPIO_HDR|EXT_GPIO|EXP_GPIO|BUS_D|BUS_A)\d*$", re.IGNORECASE)),
     ("HDR_GPIO_U", re.compile(r"^(HDR_GPIO|GPIO\d*|BUS\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
@@ -1722,6 +1725,7 @@ def route_master_bus_rivers(
     auto_discover: bool = True,
     existing_tracks: list[TrackSpec] | None = None,
     existing_vias: list[ViaSpec] | None = None,
+    bga_portals: dict[str, Any] | None = None,
     exclude_nets: set[str] | None = None,
     net_allowed_layers: dict[str, set[int]] | None = None,
     net_min_widths: dict[str, float] | None = None,
@@ -1729,11 +1733,14 @@ def route_master_bus_rivers(
     min_hole_gap_mil: float = 10.0,
     total_timeout_s: float = 20.0,
     allow_partial_commit: bool = False,
+    allow_layer_fallback: bool = True,
 ) -> dict[str, Any]:
     """Route parallel bus rivers with dedicated single-layer ribbons, 45° miters & optional tuning bays.
 
     Atomic commit guarantee: every committed river is verified 0-short, 0-clearance-violation,
     0-crossover, <= 2 vias/net, and 100% electrically connected before touching the live obstacle map.
+    Supports BGA perimeter escape portals (`bga_portals` + auto-detected pre-track tips) and automatic
+    alternate signal-layer fallback when the initially assigned layer is blocked by an earlier river.
     """
     cu_layers = active_copper_layers(pcb)
     prof = get_master_profile(len(cu_layers))
@@ -1762,6 +1769,59 @@ def route_master_bus_rivers(
             base_vias_by_net[v.net].append(v)
             pre_vias_by_net[v.net].append((v.x, v.y))
 
+    # Index explicit BGA perimeter portals (`net -> (lid, x, y)` or `list[(lid, x, y)]`) + auto-detected
+    # open pre-routed track endpoints on each signal layer (perimeter escape tips outside BGA moats!)
+    layer_portals_by_net: dict[str, dict[int, list[tuple[float, float]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
+    if bga_portals:
+        for p_net, p_val in bga_portals.items():
+            if not p_net or p_val is None:
+                continue
+            entries_p = (
+                [p_val]
+                if (
+                    isinstance(p_val, tuple | list)
+                    and len(p_val) == 3
+                    and isinstance(p_val[0], int)
+                    and isinstance(p_val[1], int | float)
+                )
+                else list(p_val)
+            )
+            for item_p in entries_p:
+                if isinstance(item_p, tuple | list) and len(item_p) == 3:
+                    p_lid, p_x, p_y = int(item_p[0]), float(item_p[1]), float(item_p[2])
+                    layer_portals_by_net[p_net][p_lid].append((p_x, p_y))
+                elif hasattr(item_p, "layer_id") and hasattr(item_p, "portal_xy"):
+                    p_lid = int(item_p.layer_id)
+                    p_x, p_y = float(item_p.portal_xy[0]), float(item_p.portal_xy[1])
+                    layer_portals_by_net[p_net][p_lid].append((p_x, p_y))
+
+    # Also auto-discover open-tip escape endpoints on inner/outer layers from `base_tracks`
+    for bt_net, bt_list in base_tracks_by_net.items():
+        by_lid_bt: dict[int, list[TrackSpec]] = collections.defaultdict(list)
+        for tr_bt in bt_list:
+            by_lid_bt[tr_bt.layer_id].append(tr_bt)
+        v_pts_bt = pre_vias_by_net.get(bt_net, ())
+        p_pts_bt = [(p.x, p.y) for p in pads_by_net.get(bt_net, ())]
+        for lid_bt, trs_bt in by_lid_bt.items():
+            ep_deg: dict[tuple[int, int], tuple[int, tuple[float, float]]] = {}
+            for tr_bt in trs_bt:
+                for ex_b, ey_b in ((tr_bt.x1, tr_bt.y1), (tr_bt.x2, tr_bt.y2)):
+                    qk = (int(round(ex_b * 10.0)), int(round(ey_b * 10.0)))
+                    cnt_q, xy_q = ep_deg.get(qk, (0, (ex_b, ey_b)))
+                    ep_deg[qk] = (cnt_q + 1, xy_q)
+            for _qk, (deg_q, (tx_b, ty_b)) in ep_deg.items():
+                if deg_q != 1:
+                    continue
+                if any(math.hypot(tx_b - vx, ty_b - vy) <= 2.0 for vx, vy in v_pts_bt):
+                    continue
+                if any(math.hypot(tx_b - px, ty_b - py) <= 4.0 for px, py in p_pts_bt):
+                    continue
+                cur_lpts = layer_portals_by_net[bt_net][lid_bt]
+                if not any(math.hypot(tx_b - cx, ty_b - cy) <= 1.5 for cx, cy in cur_lpts):
+                    cur_lpts.append((tx_b, ty_b))
+
     excluded = set(exclude_nets or ())
     rivers_queue: list[MasterBusRiverSpec] = list(explicit_rivers or ())
     explicit_net_set = {n for r in rivers_queue for n in r.nets}
@@ -1774,6 +1834,19 @@ def route_master_bus_rivers(
     routed_nets: set[str] = set()
     river_reports: list[dict[str, Any]] = []
     occupied_layer_counts: dict[int, int] = collections.Counter()
+
+    def _longest_contiguous_run(indices: list[int], total_lanes: int) -> list[int]:
+        ok_set_i = set(indices)
+        best_r: list[int] = []
+        cur_r: list[int] = []
+        for k_i in range(total_lanes):
+            if k_i in ok_set_i:
+                cur_r.append(k_i)
+                if len(cur_r) > len(best_r):
+                    best_r = list(cur_r)
+            else:
+                cur_r = []
+        return best_r
 
     for spec in rivers_queue:
         if monotonic() >= total_deadline:
@@ -1811,16 +1884,39 @@ def route_master_bus_rivers(
                     continue
                 avail_for_river = [l_i for l_i in sig_layers if l_i in common_allowed] or sorted(common_allowed)
 
+        # Prefer BGA perimeter-portal layer when a bus already escaped onto a single inner layer!
+        portal_lid_votes: dict[int, int] = collections.Counter()
+        for vn in valid_nets:
+            for p_lid_v, p_pts_v in layer_portals_by_net.get(vn, {}).items():
+                if p_pts_v and p_lid_v in avail_for_river:
+                    portal_lid_votes[p_lid_v] += 1
+
         if spec.layer_id is not None and spec.layer_id in cu_layers and (not net_allowed_layers or spec.layer_id in avail_for_river):
-            lid = spec.layer_id
+            primary_lid = spec.layer_id
+        elif portal_lid_votes and portal_lid_votes.most_common(1)[0][1] >= max(2, len(valid_nets) // 2):
+            primary_lid = portal_lid_votes.most_common(1)[0][0]
         else:
-            lid = recommend_bus_layer(
+            primary_lid = recommend_bus_layer(
                 spec.name,
                 len(cu_layers),
                 net_names=valid_nets,
                 available_layers=avail_for_river,
                 occupied_counts=occupied_layer_counts,
             )
+
+        # Build ordered candidate signal-layer list for automatic alternate-layer fallback when blocked!
+        inner_ded_set = set(prof.dedicated_inner_bus_layers)
+        alt_lids = sorted(
+            (l_alt for l_alt in avail_for_river if l_alt != primary_lid),
+            key=lambda l_alt: (
+                0 if l_alt in inner_ded_set else 1,
+                occupied_layer_counts.get(l_alt, 0),
+                0 if l_alt == 2 else (1 if l_alt == 1 else 2),
+                avail_for_river.index(l_alt),
+            ),
+        )
+        candidate_lids = [primary_lid, *alt_lids] if allow_layer_fallback else [primary_lid]
+
         w = max(prof.min_trace_mil, float(spec.width_mil)) if spec.width_mil is not None else prof.nominal_trace_mil
         if net_min_widths:
             w = max(w, max((net_min_widths.get(n, 0.0) for n in valid_nets), default=0.0))
@@ -1828,7 +1924,6 @@ def route_master_bus_rivers(
         pitch = max(w + eff_clr + 0.5, float(spec.pitch_mil) if spec.pitch_mil is not None else round(w + eff_clr + 1.5, 2))
         vd = float(spec.via_od_mil) if spec.via_od_mil is not None else prof.via_od_mil
         hd = float(spec.via_drill_mil) if spec.via_drill_mil is not None else prof.via_drill_mil
-        allowed_l = tuple(dict.fromkeys([lid, *avail_for_river]))
 
         # Extract endpoint pad pairs and orient consistently along dominant bus flow
         raw_pairs: list[tuple[str, PcbPad, PcbPad, list[PcbPad]]] = []
@@ -1848,118 +1943,166 @@ def route_master_bus_rivers(
             d_flip = math.hypot(pb.x - ref_a.x, pb.y - ref_a.y) + math.hypot(pa.x - ref_b.x, pa.y - ref_b.y)
             oriented.append((net_k, pa, pb, extras) if d_keep <= d_flip else (net_k, pb, pa, extras))
 
-        # 1D zero-crossover planar ordering (bundles diff pairs!)
-        bus_items, inversions = order_bus_nets_planar(oriented)
-        n_lanes = len(bus_items)
-        s_cx = sum(it[1].x for it in bus_items) / n_lanes
-        s_cy = sum(it[1].y for it in bus_items) / n_lanes
-        e_cx = sum(it[2].x for it in bus_items) / n_lanes
-        e_cy = sum(it[2].y for it in bus_items) / n_lanes
-        flow_d = max(1e-3, math.hypot(e_cx - s_cx, e_cy - s_cy))
-        fux, fuy = (e_cx - s_cx) / flow_d, (e_cy - s_cy) / flow_d
-        lnx_f, lny_f = -fuy, fux
-        needs_vias = any(it[1].layer_id not in {lid, 12} or it[2].layer_id not in {lid, 12} for it in bus_items)
         own_river_nets = set(valid_nets)
-
         pitch_cands: list[float] = [pitch]
         if pitch < 12.0:
             pitch_cands.append(round(max(pitch + 2.5, 13.0), 2))
 
-        best_att: dict[str, Any] | None = None
-        for p_idx, cur_pitch in enumerate(pitch_cands):
-            if p_idx > 0 and monotonic() >= total_deadline:
+        best_layer_choice: tuple[int, dict[str, Any], list[tuple[str, PcbPad, PcbPad, list[PcbPad]]], int] | None = None
+
+        for lid_idx, lid in enumerate(candidate_lids):
+            if lid_idx > 0 and monotonic() >= total_deadline:
                 break
-            bundle_w = (n_lanes - 1) * cur_pitch + w
-            max_lat_delta = max(
-                max(
-                    abs(((it[1].x - s_cx) * lnx_f + (it[1].y - s_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * cur_pitch),
-                    abs(((it[2].x - e_cx) * lnx_f + (it[2].y - e_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * cur_pitch),
+            allowed_l = tuple(dict.fromkeys([lid, *avail_for_river]))
+
+            # Substitute any same-layer BGA perimeter portal coordinates for planar ordering & spine placement
+            # so ribbons start cleanly outside the BGA moat while connectivity still verifies back to real pads!
+            geom_oriented: list[tuple[str, PcbPad, PcbPad, list[PcbPad]]] = []
+            real_pads_by_net_k: dict[str, tuple[PcbPad, PcbPad, list[PcbPad]]] = {}
+            portal_s_map: dict[str, list[tuple[float, float]]] = {}
+            portal_e_map: dict[str, list[tuple[float, float]]] = {}
+            for net_k, pa, pb, extras in oriented:
+                real_pads_by_net_k[net_k] = (pa, pb, extras)
+                l_ports = list(layer_portals_by_net.get(net_k, {}).get(lid, ()))
+                v_ports = list(pre_vias_by_net.get(net_k, ()))
+                s_lp = [
+                    pt for pt in l_ports
+                    if math.hypot(pt[0] - pa.x, pt[1] - pa.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
+                    and all(math.hypot(pt[0] - pa.x, pt[1] - pa.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
+                ]
+                e_lp = [
+                    pt for pt in l_ports
+                    if math.hypot(pt[0] - pb.x, pt[1] - pb.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
+                    and all(math.hypot(pt[0] - pb.x, pt[1] - pb.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
+                ]
+                s_vp = [
+                    pt for pt in v_ports
+                    if math.hypot(pt[0] - pa.x, pt[1] - pa.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
+                    and all(math.hypot(pt[0] - pa.x, pt[1] - pa.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
+                ]
+                e_vp = [
+                    pt for pt in v_ports
+                    if math.hypot(pt[0] - pb.x, pt[1] - pb.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
+                    and all(math.hypot(pt[0] - pb.x, pt[1] - pb.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
+                ]
+                if s_lp or s_vp:
+                    portal_s_map[net_k] = [*s_lp, *s_vp]
+                if e_lp or e_vp:
+                    portal_e_map[net_k] = [*e_lp, *e_vp]
+                pa_geom = (
+                    PcbPad(pa.num, f"{pa.elem_id}_P", pa.net, lid, s_lp[0][0], s_lp[0][1], w, w, 0.0)
+                    if s_lp
+                    else pa
                 )
-                for k, it in enumerate(bus_items)
+                pb_geom = (
+                    PcbPad(pb.num, f"{pb.elem_id}_P", pb.net, lid, e_lp[0][0], e_lp[0][1], w, w, 0.0)
+                    if e_lp
+                    else pb
+                )
+                geom_oriented.append((net_k, pa_geom, pb_geom, extras))
+
+            # 1D zero-crossover planar ordering (bundles diff pairs!)
+            bus_items_geom, inversions_lid = order_bus_nets_planar(geom_oriented)
+            bus_items_lid = [
+                (net_k, real_pads_by_net_k[net_k][0], real_pads_by_net_k[net_k][1], real_pads_by_net_k[net_k][2])
+                for net_k, _pg_a, _pg_b, _ex in bus_items_geom
+            ]
+            n_lanes = len(bus_items_lid)
+            s_cx = sum(it[1].x for it in bus_items_geom) / n_lanes
+            s_cy = sum(it[1].y for it in bus_items_geom) / n_lanes
+            e_cx = sum(it[2].x for it in bus_items_geom) / n_lanes
+            e_cy = sum(it[2].y for it in bus_items_geom) / n_lanes
+            flow_d = max(1e-3, math.hypot(e_cx - s_cx, e_cy - s_cy))
+            fux, fuy = (e_cx - s_cx) / flow_d, (e_cy - s_cy) / flow_d
+            lnx_f, lny_f = -fuy, fux
+            needs_vias = any(
+                (it[1].layer_id not in {lid, 12} and it[0] not in portal_s_map)
+                or (it[2].layer_id not in {lid, 12} and it[0] not in portal_e_map)
+                for it in bus_items_geom
             )
-            waterfall_room = max_lat_delta + (0.5 * n_lanes * cur_pitch * 0.65) + (55.0 if needs_vias else 28.0)
-            trim = min(max(65.0 if needs_vias else 40.0, waterfall_room), flow_d * 0.28)
-            spine_sx, spine_sy = s_cx + fux * trim, s_cy + fuy * trim
-            spine_ex, spine_ey = e_cx - fux * trim, e_cy - fuy * trim
 
-            # For 90° L-turn multi-edge LQFP/QFN buses, clear the pad-side staggered via field along
-            # each endpoint's average outward edge normal so ribbon lanes never cut across sibling vias!
-            s_norms = [obs.pad_outward_normal_and_pitch(it[1], (fux, fuy))[0] for it in bus_items]
-            s_ex_avg = sum(v[0] for v in s_norms) / n_lanes
-            s_ey_avg = sum(v[1] for v in s_norms) / n_lanes
-            s_nl = math.hypot(s_ex_avg, s_ey_avg)
-            if s_nl > 0.75:
-                s_ex_u, s_ey_u = s_ex_avg / s_nl, s_ey_avg / s_nl
-                s_dot = s_ex_u * fux + s_ey_u * fuy
-                if -0.35 <= s_dot < 0.65:
-                    s_reach = max(max(it[1].width, it[1].height) * 0.5 for it in bus_items) + (vd * 2.0 + eff_clr + 38.0 if needs_vias else 24.0) + 0.55 * bundle_w
-                    cur_s_proj = (spine_sx - s_cx) * s_ex_u + (spine_sy - s_cy) * s_ey_u
-                    if cur_s_proj < s_reach:
-                        shift_s = s_reach - cur_s_proj
-                        if obs.point_in_board(spine_sx + s_ex_u * shift_s, spine_sy + s_ey_u * shift_s, bundle_w * 0.5):
-                            spine_sx += s_ex_u * shift_s
-                            spine_sy += s_ey_u * shift_s
-
-            e_norms = [obs.pad_outward_normal_and_pitch(it[2], (-fux, -fuy))[0] for it in bus_items]
-            e_ex_avg = sum(v[0] for v in e_norms) / n_lanes
-            e_ey_avg = sum(v[1] for v in e_norms) / n_lanes
-            e_nl = math.hypot(e_ex_avg, e_ey_avg)
-            if e_nl > 0.75:
-                e_ex_u, e_ey_u = e_ex_avg / e_nl, e_ey_avg / e_nl
-                e_dot = e_ex_u * (-fux) + e_ey_u * (-fuy)
-                if -0.35 <= e_dot < 0.65:
-                    e_reach = max(max(it[2].width, it[2].height) * 0.5 for it in bus_items) + (vd * 2.0 + eff_clr + 38.0 if needs_vias else 24.0) + 0.55 * bundle_w
-                    cur_e_proj = (spine_ex - e_cx) * e_ex_u + (spine_ey - e_cy) * e_ey_u
-                    if cur_e_proj < e_reach:
-                        shift_e = e_reach - cur_e_proj
-                        if obs.point_in_board(spine_ex + e_ex_u * shift_e, spine_ey + e_ey_u * shift_e, bundle_w * 0.5):
-                            spine_ex += e_ex_u * shift_e
-                            spine_ey += e_ey_u * shift_e
-
-            spine_s = (round(spine_sx, 3), round(spine_sy, 3))
-            spine_e = (round(spine_ex, 3), round(spine_ey, 3))
-
-            if spec.waypoints_mil:
-                wp_list = [(round(x, 3), round(y, 3)) for x, y in spec.waypoints_mil]
-                if len(wp_list) >= 2:
-                    d_fwd = math.hypot(wp_list[0][0] - s_cx, wp_list[0][1] - s_cy) + math.hypot(wp_list[-1][0] - e_cx, wp_list[-1][1] - e_cy)
-                    d_rev = math.hypot(wp_list[0][0] - e_cx, wp_list[0][1] - e_cy) + math.hypot(wp_list[-1][0] - s_cx, wp_list[-1][1] - s_cy)
-                    if d_rev < d_fwd:
-                        wp_list.reverse()
-                raw_wp = [spine_s, *wp_list, spine_e]
-                centerline: list[tuple[float, float]] | None = _bevel_90deg_centerline(
-                    _enforce_octilinear(raw_wp), bundle_w, obs=obs, layer_id=lid, own_nets=own_river_nets, clr=eff_clr
+            best_att_lid: dict[str, Any] | None = None
+            for p_idx, cur_pitch in enumerate(pitch_cands):
+                if p_idx > 0 and monotonic() >= total_deadline:
+                    break
+                bundle_w = (n_lanes - 1) * cur_pitch + w
+                max_lat_delta = max(
+                    max(
+                        abs(((it[1].x - s_cx) * lnx_f + (it[1].y - s_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * cur_pitch),
+                        abs(((it[2].x - e_cx) * lnx_f + (it[2].y - e_cy) * lny_f) - (k - 0.5 * (n_lanes - 1)) * cur_pitch),
+                    )
+                    for k, it in enumerate(bus_items_geom)
                 )
-            else:
-                centerline = plan_river_centerline_astar(
-                    obs,
-                    spine_s,
-                    spine_e,
-                    lid,
-                    bundle_w,
-                    own_river_nets,
-                    clr=eff_clr,
-                    grid_mil=max(20.0, min(36.0, bundle_w * 0.22)),
-                    deadline=total_deadline,
-                )
+                waterfall_room = max_lat_delta + (0.5 * n_lanes * cur_pitch * 0.65) + (55.0 if needs_vias else 28.0)
+                trim = min(max(65.0 if needs_vias else 40.0, waterfall_room), flow_d * 0.28)
+                spine_sx, spine_sy = s_cx + fux * trim, s_cy + fuy * trim
+                spine_ex, spine_ey = e_cx - fux * trim, e_cy - fuy * trim
 
-            if not centerline or len(centerline) < 2:
-                att_res: dict[str, Any] = {
-                    "ok": False,
-                    "reason": "no_clear_bundle_corridor",
-                    "pitch": cur_pitch,
-                    "routed_indices": [],
-                    "routed": [],
-                    "tracks_by_k": {},
-                    "vias_by_k": {},
-                    "tuning": {"tuned": False},
-                }
-            else:
-                lane_polys = extrude_mitered_45deg_ribbon(centerline, n_lanes, cur_pitch)
-                if len(lane_polys) != n_lanes:
-                    att_res = {
+                # For 90° L-turn multi-edge LQFP/QFN buses, clear the pad-side staggered via field along
+                # each endpoint's average outward edge normal so ribbon lanes never cut across sibling vias!
+                s_norms = [obs.pad_outward_normal_and_pitch(it[1], (fux, fuy))[0] for it in bus_items_geom]
+                s_ex_avg = sum(v[0] for v in s_norms) / n_lanes
+                s_ey_avg = sum(v[1] for v in s_norms) / n_lanes
+                s_nl = math.hypot(s_ex_avg, s_ey_avg)
+                if s_nl > 0.75:
+                    s_ex_u, s_ey_u = s_ex_avg / s_nl, s_ey_avg / s_nl
+                    s_dot = s_ex_u * fux + s_ey_u * fuy
+                    if -0.35 <= s_dot < 0.65:
+                        s_reach = max(max(it[1].width, it[1].height) * 0.5 for it in bus_items_geom) + (vd * 2.0 + eff_clr + 38.0 if needs_vias else 24.0) + 0.55 * bundle_w
+                        cur_s_proj = (spine_sx - s_cx) * s_ex_u + (spine_sy - s_cy) * s_ey_u
+                        if cur_s_proj < s_reach:
+                            shift_s = s_reach - cur_s_proj
+                            if obs.point_in_board(spine_sx + s_ex_u * shift_s, spine_sy + s_ey_u * shift_s, bundle_w * 0.5):
+                                spine_sx += s_ex_u * shift_s
+                                spine_sy += s_ey_u * shift_s
+
+                e_norms = [obs.pad_outward_normal_and_pitch(it[2], (-fux, -fuy))[0] for it in bus_items_geom]
+                e_ex_avg = sum(v[0] for v in e_norms) / n_lanes
+                e_ey_avg = sum(v[1] for v in e_norms) / n_lanes
+                e_nl = math.hypot(e_ex_avg, e_ey_avg)
+                if e_nl > 0.75:
+                    e_ex_u, e_ey_u = e_ex_avg / e_nl, e_ey_avg / e_nl
+                    e_dot = e_ex_u * (-fux) + e_ey_u * (-fuy)
+                    if -0.35 <= e_dot < 0.65:
+                        e_reach = max(max(it[2].width, it[2].height) * 0.5 for it in bus_items_geom) + (vd * 2.0 + eff_clr + 38.0 if needs_vias else 24.0) + 0.55 * bundle_w
+                        cur_e_proj = (spine_ex - e_cx) * e_ex_u + (spine_ey - e_cy) * e_ey_u
+                        if cur_e_proj < e_reach:
+                            shift_e = e_reach - cur_e_proj
+                            if obs.point_in_board(spine_ex + e_ex_u * shift_e, spine_ey + e_ey_u * shift_e, bundle_w * 0.5):
+                                spine_ex += e_ex_u * shift_e
+                                spine_ey += e_ey_u * shift_e
+
+                spine_s = (round(spine_sx, 3), round(spine_sy, 3))
+                spine_e = (round(spine_ex, 3), round(spine_ey, 3))
+
+                if spec.waypoints_mil:
+                    wp_list = [(round(x, 3), round(y, 3)) for x, y in spec.waypoints_mil]
+                    if len(wp_list) >= 2:
+                        d_fwd = math.hypot(wp_list[0][0] - s_cx, wp_list[0][1] - s_cy) + math.hypot(wp_list[-1][0] - e_cx, wp_list[-1][1] - e_cy)
+                        d_rev = math.hypot(wp_list[0][0] - e_cx, wp_list[0][1] - e_cy) + math.hypot(wp_list[-1][0] - s_cx, wp_list[-1][1] - s_cy)
+                        if d_rev < d_fwd:
+                            wp_list.reverse()
+                    raw_wp = [spine_s, *wp_list, spine_e]
+                    centerline: list[tuple[float, float]] | None = _bevel_90deg_centerline(
+                        _enforce_octilinear(raw_wp), bundle_w, obs=obs, layer_id=lid, own_nets=own_river_nets, clr=eff_clr
+                    )
+                else:
+                    centerline = plan_river_centerline_astar(
+                        obs,
+                        spine_s,
+                        spine_e,
+                        lid,
+                        bundle_w,
+                        own_river_nets,
+                        clr=eff_clr,
+                        grid_mil=max(20.0, min(36.0, bundle_w * 0.22)),
+                        deadline=total_deadline,
+                    )
+
+                if not centerline or len(centerline) < 2:
+                    att_res: dict[str, Any] = {
                         "ok": False,
-                        "reason": "ribbon_extrude_failed",
+                        "reason": "no_clear_bundle_corridor",
                         "pitch": cur_pitch,
                         "routed_indices": [],
                         "routed": [],
@@ -1968,204 +2111,225 @@ def route_master_bus_rivers(
                         "tuning": {"tuned": False},
                     }
                 else:
-                    tx_obs = _RiverObstacleIndex(
-                        pcb,
-                        base_tracks + committed_tracks,
-                        base_vias + committed_vias,
-                        edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
-                    )
-
-                    start_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
-                    end_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
-                    extra_conns: list[tuple[list[TrackSpec], list[ViaSpec], list[tuple[tuple[float, float], int]]]] = []
-                    fan_lengths: list[float] = []
-
-                    fan_obs = _RiverObstacleIndex(
-                        pcb,
-                        base_tracks + committed_tracks,
-                        base_vias + committed_vias,
-                        edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
-                    )
-                    for k_l, (net_k, _pa, _pb, _ex) in enumerate(bus_items):
-                        for t_tr in _emit_continuous_tracks(net_k, lid, lane_polys[k_l], w, spec.lock_tracks):
-                            fan_obs.index_track(t_tr)
-
-                    for k_l, (net_k, pa, pb, extras) in enumerate(bus_items):
-                        lp = lane_polys[k_l]
-                        portals_k = pre_vias_by_net.get(net_k)
-                        portals_s: list[tuple[float, float]] | None = None
-                        portals_e: list[tuple[float, float]] | None = None
-                        if portals_k:
-                            portals_s = [
-                                pt for pt in portals_k
-                                if math.hypot(pt[0] - pa.x, pt[1] - pa.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
-                                and all(math.hypot(pt[0] - pa.x, pt[1] - pa.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
-                            ] or None
-                            portals_e = [
-                                pt for pt in portals_k
-                                if math.hypot(pt[0] - pb.x, pt[1] - pb.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
-                                and all(math.hypot(pt[0] - pb.x, pt[1] - pb.y) <= math.hypot(pt[0] - ep.x, pt[1] - ep.y) for ep in extras)
-                            ] or None
-
-                        c_s = _connect_river_end(
-                            fan_obs, net_k, pa, lp[0], (fux, fuy), k_l, n_lanes, lid,
-                            w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
-                            existing_portals=portals_s,
+                    lane_polys = extrude_mitered_45deg_ribbon(centerline, n_lanes, cur_pitch)
+                    if len(lane_polys) != n_lanes:
+                        att_res = {
+                            "ok": False,
+                            "reason": "ribbon_extrude_failed",
+                            "pitch": cur_pitch,
+                            "routed_indices": [],
+                            "routed": [],
+                            "tracks_by_k": {},
+                            "vias_by_k": {},
+                            "tuning": {"tuned": False},
+                        }
+                    else:
+                        tx_obs = _RiverObstacleIndex(
+                            pcb,
+                            base_tracks + committed_tracks,
+                            base_vias + committed_vias,
+                            edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
                         )
-                        if c_s is not None:
-                            for t_s in c_s[0]:
-                                fan_obs.index_track(t_s)
-                            for v_s in c_s[1]:
-                                fan_obs.index_via(v_s.x, v_s.y, v_s.via_d, v_s.hole_d, v_s.net)
-                        c_e = _connect_river_end(
-                            fan_obs, net_k, pb, lp[-1], (-fux, -fuy), k_l, n_lanes, lid,
-                            w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
-                            existing_portals=portals_e,
-                        )
-                        if c_e is not None:
-                            for t_e in c_e[0]:
-                                fan_obs.index_track(t_e)
-                            for v_e in c_e[1]:
-                                fan_obs.index_via(v_e.x, v_e.y, v_e.via_d, v_e.hole_d, v_e.net)
 
-                        ex_t: list[TrackSpec] = []
-                        ex_v: list[ViaSpec] = []
-                        ex_t_verts: list[tuple[tuple[float, float], int]] = []
-                        for ep in extras:
-                            best_pt, best_si, _best_d = _nearest_point_on_polyline(lp, ep.x, ep.y)
-                            dx_ep, dy_ep = best_pt[0] - ep.x, best_pt[1] - ep.y
-                            d_ep = math.hypot(dx_ep, dy_ep)
-                            ep_flow = (dx_ep / d_ep, dy_ep / d_ep) if d_ep > 1e-3 else (fux, fuy)
-                            portals_ep = (
-                                [
-                                    pt for pt in portals_k
-                                    if math.hypot(pt[0] - ep.x, pt[1] - ep.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
-                                    and math.hypot(pt[0] - ep.x, pt[1] - ep.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
-                                ] or None
-                                if portals_k else None
-                            )
-                            c_ex = _connect_river_end(
-                                fan_obs, net_k, ep, best_pt, ep_flow, k_l, n_lanes, lid,
+                        start_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
+                        end_conns: list[tuple[list[TrackSpec], list[ViaSpec]] | None] = []
+                        extra_conns: list[tuple[list[TrackSpec], list[ViaSpec], list[tuple[tuple[float, float], int]]]] = []
+                        fan_lengths: list[float] = []
+
+                        fan_obs = _RiverObstacleIndex(
+                            pcb,
+                            base_tracks + committed_tracks,
+                            base_vias + committed_vias,
+                            edge_inset_mil=max(15.0, fab_clearance_mil + 10.0),
+                        )
+                        for k_l, (net_k, _pa, _pb, _ex) in enumerate(bus_items_lid):
+                            for t_tr in _emit_continuous_tracks(net_k, lid, lane_polys[k_l], w, spec.lock_tracks):
+                                fan_obs.index_track(t_tr)
+
+                        for k_l, (net_k, pa, pb, extras) in enumerate(bus_items_lid):
+                            lp = lane_polys[k_l]
+                            portals_s = portal_s_map.get(net_k)
+                            portals_e = portal_e_map.get(net_k)
+                            portals_k = pre_vias_by_net.get(net_k)
+
+                            c_s = _connect_river_end(
+                                fan_obs, net_k, pa, lp[0], (fux, fuy), k_l, n_lanes, lid,
                                 w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
-                                existing_portals=portals_ep,
+                                existing_portals=portals_s,
                             )
-                            if c_ex is not None:
-                                ex_t.extend(c_ex[0])
-                                ex_v.extend(c_ex[1])
-                                ex_t_verts.append((best_pt, best_si))
-                                for t_x in c_ex[0]:
-                                    fan_obs.index_track(t_x)
-                                for v_x in c_ex[1]:
-                                    fan_obs.index_via(v_x.x, v_x.y, v_x.via_d, v_x.hole_d, v_x.net)
+                            if c_s is not None:
+                                for t_s in c_s[0]:
+                                    fan_obs.index_track(t_s)
+                                for v_s in c_s[1]:
+                                    fan_obs.index_via(v_s.x, v_s.y, v_s.via_d, v_s.hole_d, v_s.net)
+                            c_e = _connect_river_end(
+                                fan_obs, net_k, pb, lp[-1], (-fux, -fuy), k_l, n_lanes, lid,
+                                w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
+                                existing_portals=portals_e,
+                            )
+                            if c_e is not None:
+                                for t_e in c_e[0]:
+                                    fan_obs.index_track(t_e)
+                                for v_e in c_e[1]:
+                                    fan_obs.index_via(v_e.x, v_e.y, v_e.via_d, v_e.hole_d, v_e.net)
 
-                        start_conns.append(c_s)
-                        end_conns.append(c_e)
-                        extra_conns.append((ex_t, ex_v, ex_t_verts))
-                        fl = 0.0
-                        if c_s is not None:
-                            fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_s[0])
-                        if c_e is not None:
-                            fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_e[0])
-                        fan_lengths.append(fl)
+                            ex_t: list[TrackSpec] = []
+                            ex_v: list[ViaSpec] = []
+                            ex_t_verts: list[tuple[tuple[float, float], int]] = []
+                            for ep in extras:
+                                best_pt, best_si, _best_d = _nearest_point_on_polyline(lp, ep.x, ep.y)
+                                dx_ep, dy_ep = best_pt[0] - ep.x, best_pt[1] - ep.y
+                                d_ep = math.hypot(dx_ep, dy_ep)
+                                ep_flow = (dx_ep / d_ep, dy_ep / d_ep) if d_ep > 1e-3 else (fux, fuy)
+                                portals_ep = (
+                                    [
+                                        pt for pt in portals_k
+                                        if math.hypot(pt[0] - ep.x, pt[1] - ep.y) < math.hypot(pt[0] - pa.x, pt[1] - pa.y)
+                                        and math.hypot(pt[0] - ep.x, pt[1] - ep.y) < math.hypot(pt[0] - pb.x, pt[1] - pb.y)
+                                    ] or None
+                                    if portals_k else None
+                                )
+                                c_ex = _connect_river_end(
+                                    fan_obs, net_k, ep, best_pt, ep_flow, k_l, n_lanes, lid,
+                                    w, cur_pitch, eff_clr, fab_clearance_mil, vd, hd, min_hole_gap_mil, spec.lock_tracks, allowed_l,
+                                    existing_portals=portals_ep,
+                                )
+                                if c_ex is not None:
+                                    ex_t.extend(c_ex[0])
+                                    ex_v.extend(c_ex[1])
+                                    ex_t_verts.append((best_pt, best_si))
+                                    for t_x in c_ex[0]:
+                                        fan_obs.index_track(t_x)
+                                    for v_x in c_ex[1]:
+                                        fan_obs.index_via(v_x.x, v_x.y, v_x.via_d, v_x.hole_d, v_x.net)
 
-                    # Optional Stage 5: Centralized Localized 45° Trombone Tuning Bay
-                    tuning_rep_cur: dict[str, Any] = {"tuned": False}
-                    if (
-                        spec.length_match_tol_mil is not None
-                        and spec.length_match_tol_mil > 0.0
-                        and all(c is not None for c in start_conns)
-                        and all(c is not None for c in end_conns)
-                    ):
-                        lane_polys, tuning_rep_cur = apply_localized_trombone_bay(
-                            lane_polys,
-                            fan_lengths,
-                            obs,
-                            lid,
-                            [it[0] for it in bus_items],
-                            w,
-                            cur_pitch,
-                            eff_clr,
-                            spec.length_match_tol_mil,
-                        )
+                            start_conns.append(c_s)
+                            end_conns.append(c_e)
+                            extra_conns.append((ex_t, ex_v, ex_t_verts))
+                            fl = 0.0
+                            if c_s is not None:
+                                fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_s[0])
+                            if c_e is not None:
+                                fl += sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in c_e[0])
+                            fan_lengths.append(fl)
 
-                    # Final atomic validation & commit of every lane
-                    river_tracks_by_k: dict[int, list[TrackSpec]] = {}
-                    river_vias_by_k: dict[int, list[ViaSpec]] = {}
-                    routed_indices_cur: list[int] = []
-                    river_routed_k: list[str] = []
+                        # Optional Stage 5: Centralized Localized 45° Trombone Tuning Bay
+                        tuning_rep_cur: dict[str, Any] = {"tuned": False}
+                        if (
+                            spec.length_match_tol_mil is not None
+                            and spec.length_match_tol_mil > 0.0
+                            and all(c is not None for c in start_conns)
+                            and all(c is not None for c in end_conns)
+                        ):
+                            lane_polys, tuning_rep_cur = apply_localized_trombone_bay(
+                                lane_polys,
+                                fan_lengths,
+                                obs,
+                                lid,
+                                [it[0] for it in bus_items_lid],
+                                w,
+                                cur_pitch,
+                                eff_clr,
+                                spec.length_match_tol_mil,
+                            )
 
-                    for k_l, (net_k, _pa, _pb, extras) in enumerate(bus_items):
-                        c_s = start_conns[k_l]
-                        c_e = end_conns[k_l]
-                        if c_s is None or c_e is None:
-                            continue
-                        ex_t, ex_v, ex_t_verts = extra_conns[k_l]
-                        final_lp = list(lane_polys[k_l])
-                        for tv_pt, tv_si in ex_t_verts:
-                            final_lp = _insert_polyline_t_vertex(final_lp, tv_pt, seg_hint=tv_si)
-                        trunk_segs = _emit_continuous_tracks(net_k, lid, final_lp, w, spec.lock_tracks)
-                        cand_t = c_s[0] + trunk_segs + c_e[0] + ex_t
-                        cand_v = c_s[1] + c_e[1] + ex_v
+                        # Final atomic validation & commit of every lane
+                        river_tracks_by_k: dict[int, list[TrackSpec]] = {}
+                        river_vias_by_k: dict[int, list[ViaSpec]] = {}
+                        routed_indices_cur: list[int] = []
+                        river_routed_k: list[str] = []
 
-                        # Enforce master rule: <= 2 vias per 2-pad bus net (+1 per extra inline ESD tap; zero ping-pong!)
-                        if len(cand_v) > prof.max_vias_per_bus_net + len(extras):
-                            continue
-                        vias_ok = all(
-                            tx_obs.via_clear(vv.x, vv.y, vv.via_d, vv.hole_d, {net_k}, clr=eff_clr, hole_gap=min_hole_gap_mil, layers=allowed_l)
-                            for vv in cand_v
-                        )
-                        if not vias_ok:
-                            continue
-                        for i_v, va in enumerate(cand_v):
-                            for vb in cand_v[i_v + 1 :]:
-                                if math.hypot(va.x - vb.x, va.y - vb.y) < max(
-                                    (va.via_d + vb.via_d) / 2.0 + fab_clearance_mil,
-                                    (va.hole_d + vb.hole_d) / 2.0 + min_hole_gap_mil,
-                                ):
-                                    vias_ok = False
+                        for k_l, (net_k, _pa, _pb, extras) in enumerate(bus_items_lid):
+                            c_s = start_conns[k_l]
+                            c_e = end_conns[k_l]
+                            if c_s is None or c_e is None:
+                                continue
+                            ex_t, ex_v, ex_t_verts = extra_conns[k_l]
+                            final_lp = list(lane_polys[k_l])
+                            for tv_pt, tv_si in ex_t_verts:
+                                final_lp = _insert_polyline_t_vertex(final_lp, tv_pt, seg_hint=tv_si)
+                            trunk_segs = _emit_continuous_tracks(net_k, lid, final_lp, w, spec.lock_tracks)
+                            cand_t = c_s[0] + trunk_segs + c_e[0] + ex_t
+                            cand_v = c_s[1] + c_e[1] + ex_v
+
+                            # Enforce master rule: <= 2 vias per 2-pad bus net (+1 per extra inline ESD tap; zero ping-pong!)
+                            if len(cand_v) > prof.max_vias_per_bus_net + len(extras):
+                                continue
+                            vias_ok = all(
+                                tx_obs.via_clear(vv.x, vv.y, vv.via_d, vv.hole_d, {net_k}, clr=eff_clr, hole_gap=min_hole_gap_mil, layers=allowed_l)
+                                for vv in cand_v
+                            )
+                            if not vias_ok:
+                                continue
+                            for i_v, va in enumerate(cand_v):
+                                for vb in cand_v[i_v + 1 :]:
+                                    if math.hypot(va.x - vb.x, va.y - vb.y) < max(
+                                        (va.via_d + vb.via_d) / 2.0 + fab_clearance_mil,
+                                        (va.hole_d + vb.hole_d) / 2.0 + min_hole_gap_mil,
+                                    ):
+                                        vias_ok = False
+                                        break
+                                if not vias_ok:
                                     break
                             if not vias_ok:
-                                break
-                        if not vias_ok:
-                            continue
+                                continue
 
-                        segs_ok = all(
-                            tx_obs.seg_clear(tt.x1, tt.y1, tt.x2, tt.y2, tt.layer_id, tt.width, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr)
-                            for tt in cand_t
-                        )
-                        if not segs_ok:
-                            continue
-                        verify_t = cand_t + base_tracks_by_net.get(net_k, [])
-                        verify_v = cand_v + base_vias_by_net.get(net_k, [])
-                        if not _verify_net_connected(pcb, net_k, verify_t, verify_v):
-                            continue
+                            segs_ok = all(
+                                tx_obs.seg_clear(tt.x1, tt.y1, tt.x2, tt.y2, tt.layer_id, tt.width, {net_k}, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr)
+                                for tt in cand_t
+                            )
+                            if not segs_ok:
+                                continue
+                            verify_t = cand_t + base_tracks_by_net.get(net_k, [])
+                            verify_v = cand_v + base_vias_by_net.get(net_k, [])
+                            if not _verify_net_connected(pcb, net_k, verify_t, verify_v):
+                                continue
 
-                        for tt in cand_t:
-                            tx_obs.index_track(tt)
-                        for vv in cand_v:
-                            tx_obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
-                        river_tracks_by_k[k_l] = cand_t
-                        river_vias_by_k[k_l] = cand_v
-                        routed_indices_cur.append(k_l)
-                        river_routed_k.append(net_k)
+                            for tt in cand_t:
+                                tx_obs.index_track(tt)
+                            for vv in cand_v:
+                                tx_obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
+                            river_tracks_by_k[k_l] = cand_t
+                            river_vias_by_k[k_l] = cand_v
+                            routed_indices_cur.append(k_l)
+                            river_routed_k.append(net_k)
 
-                    att_res = {
-                        "ok": len(river_routed_k) == len(valid_nets),
-                        "reason": None if len(river_routed_k) == len(valid_nets) else "lane_clearance_or_connect_failed",
-                        "pitch": cur_pitch,
-                        "routed_indices": routed_indices_cur,
-                        "routed": river_routed_k,
-                        "tracks_by_k": river_tracks_by_k,
-                        "vias_by_k": river_vias_by_k,
-                        "tuning": tuning_rep_cur,
-                    }
+                        att_res = {
+                            "ok": len(river_routed_k) == len(valid_nets),
+                            "reason": None if len(river_routed_k) == len(valid_nets) else "lane_clearance_or_connect_failed",
+                            "pitch": cur_pitch,
+                            "routed_indices": routed_indices_cur,
+                            "routed": river_routed_k,
+                            "tracks_by_k": river_tracks_by_k,
+                            "vias_by_k": river_vias_by_k,
+                            "tuning": tuning_rep_cur,
+                        }
 
-            if best_att is None or len(att_res["routed"]) >= len(best_att["routed"]):
-                best_att = att_res
-            if att_res["ok"]:
+                if best_att_lid is None or len(att_res["routed"]) >= len(best_att_lid["routed"]):
+                    best_att_lid = att_res
+                if att_res["ok"]:
+                    break
+
+            assert best_att_lid is not None
+            run_len_cur = len(_longest_contiguous_run(list(best_att_lid["routed_indices"]), n_lanes))
+            if best_layer_choice is None:
+                best_layer_choice = (lid, best_att_lid, bus_items_lid, inversions_lid)
+            else:
+                prev_att = best_layer_choice[1]
+                prev_run_len = len(_longest_contiguous_run(list(prev_att["routed_indices"]), n_lanes))
+                if (best_att_lid["ok"] and not prev_att["ok"]) or (
+                    len(best_att_lid["routed"]) > len(prev_att["routed"])
+                ) or (
+                    len(best_att_lid["routed"]) == len(prev_att["routed"]) and run_len_cur > prev_run_len
+                ):
+                    best_layer_choice = (lid, best_att_lid, bus_items_lid, inversions_lid)
+
+            if best_att_lid["ok"]:
                 break
 
-        assert best_att is not None
+        assert best_layer_choice is not None
+        lid, best_att, bus_items, inversions = best_layer_choice
+        n_lanes = len(bus_items)
 
         eff_pitch_used = best_att["pitch"]
         tuning_report = best_att["tuning"]
@@ -2183,18 +2347,9 @@ def route_master_bus_rivers(
             chosen_indices = list(routed_indices)
             partial_commit_used = True
         elif len(valid_nets) >= 4 and routed_indices:
-            # Strict-rollback partial commit fallback: keep longest contiguous clean ribbon when >= max(3, ceil(0.65 * N))
-            ok_set_idx = set(routed_indices)
-            best_run: list[int] = []
-            cur_run: list[int] = []
-            for k_chk in range(n_lanes):
-                if k_chk in ok_set_idx:
-                    cur_run.append(k_chk)
-                    if len(cur_run) > len(best_run):
-                        best_run = list(cur_run)
-                else:
-                    cur_run = []
-            min_partial = max(3, math.ceil(0.65 * len(valid_nets)))
+            # Strict-rollback partial commit fallback: keep longest contiguous clean ribbon when >= max(3, ceil(0.60 * N))
+            best_run = _longest_contiguous_run(routed_indices, n_lanes)
+            min_partial = max(3, math.ceil(0.60 * len(valid_nets)))
             if len(best_run) >= min_partial:
                 chosen_indices = best_run
                 partial_commit_used = True
@@ -2220,6 +2375,8 @@ def route_master_bus_rivers(
         report_entry: dict[str, Any] = {
             "river": spec.name,
             "layer_id": lid,
+            "initial_layer_id": primary_lid,
+            "layer_fallback_used": lid != primary_lid,
             "width_mil": round(w, 2),
             "pitch_mil": round(eff_pitch_used, 2),
             "routed_nets": len(river_routed) if commit_ok else 0,

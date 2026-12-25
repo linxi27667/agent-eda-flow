@@ -36,15 +36,34 @@ _NON_PLANE_SIG_SUFFIX_RE = re.compile(
 )
 
 _BUS_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("DDR", re.compile(r"(?:^|_)(?:LPDDR\d*|DDR\d*|SDRAM|FMC_D|FMC_A|FMC_)", re.IGNORECASE)),
+    ("DDR", re.compile(r"(?:^|_)(?:LPDDR\d*X?|DDR\d*|SDRAM|FMC_D|FMC_A|FMC_)", re.IGNORECASE)),
     ("MIPI", re.compile(r"(?:^|_)(?:MIPI|CSI\d*|DSI\d*|DPHY|CAM_D)", re.IGNORECASE)),
     ("ETH", re.compile(r"(?:^|_)(?:RGMII|RMII|ETH\d*|GMAC|PHY_)", re.IGNORECASE)),
     ("HDMI", re.compile(r"(?:^|_)(?:HDMI|DP\d*|EDP|TMDS|LVDS)", re.IGNORECASE)),
     ("USB3", re.compile(r"(?:^|_)(?:USB3|SSRX|SSTX|TYPEC\d*_SS|PCIE\d*)", re.IGNORECASE)),
-    ("SPI", re.compile(r"(?:^|_)(?:QSPI|OSPI|FSPI|SDMMC\d*|MMC\d*|SDIO|SPI\d*)", re.IGNORECASE)),
+    ("SPI", re.compile(r"(?:^|_)(?:QSPI|OSPI|FSPI|SDMMC\d*|MMC\d*|EMMC\d*|SDIO|SPI\d*)", re.IGNORECASE)),
     ("LCD", re.compile(r"(?:^|_)(?:LCD|RGB|LTDC|TFT)", re.IGNORECASE)),
     ("GPIO", re.compile(r"(?:^|_)(?:HDR_GPIO|GPIO\d*|EXP_|JTAG|UART\d*|I2C\d*)", re.IGNORECASE)),
 )
+
+OUTER_GND_POUR_MODES: frozenset[str] = frozenset(
+    {"both", "top-only", "bottom-only", "none", "auto", "pruned"}
+)
+
+
+def normalize_outer_gnd_pour_mode(mode: str | None, layer_count: int | str) -> str:
+    """Validate and resolve outer-layer GND pour mode (`both`, `top-only`, `bottom-only`, `none`, `pruned`, `auto`)."""
+    prof = get_master_profile(layer_count)
+    if mode is None:
+        return "none" if prof.layer_count >= 6 else "both"
+    norm = str(mode).strip().lower()
+    if norm not in OUTER_GND_POUR_MODES:
+        raise ValueError(
+            f"Unsupported outer_layer_gnd_pour mode {mode!r}; expected one of {sorted(OUTER_GND_POUR_MODES)}"
+        )
+    if norm == "auto":
+        return "none" if prof.layer_count >= 6 else "both"
+    return norm
 
 
 @dataclass(frozen=True)
@@ -80,6 +99,17 @@ class MasterLayerProfile:
     ref_plane_purity_target_pct: float
     via_standardization_target_pct: float
     stackup_notes: str
+    supported_outer_gnd_pour_modes: tuple[str, ...] = (
+        "both",
+        "top-only",
+        "bottom-only",
+        "none",
+        "pruned",
+    )
+
+    def supports_outer_gnd_pour_mode(self, mode: str) -> bool:
+        norm = str(mode or "").strip().lower()
+        return norm == "auto" or norm in self.supported_outer_gnd_pour_modes
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -202,7 +232,7 @@ MASTER_LAYER_PROFILES: dict[str, MasterLayerProfile] = {
         alt_via_od_mil=None,
         alt_via_drill_mil=None,
         vippo_supported=True,
-        outer_gnd_pour_policy="clean_shield_or_dense_none",
+        outer_gnd_pour_policy="pruned_zero_dead_island_or_none",
         gnd_stitch_fence=True,
         max_vias_per_bus_net=2,
         single_inner_target_pct=95.0,
@@ -246,7 +276,7 @@ MASTER_LAYER_PROFILES: dict[str, MasterLayerProfile] = {
         alt_via_od_mil=None,
         alt_via_drill_mil=None,
         vippo_supported=True,
-        outer_gnd_pour_policy="clean_shield_or_dense_none",
+        outer_gnd_pour_policy="pruned_zero_dead_island_or_none",
         gnd_stitch_fence=True,
         max_vias_per_bus_net=2,
         single_inner_target_pct=95.0,
@@ -290,7 +320,7 @@ MASTER_LAYER_PROFILES: dict[str, MasterLayerProfile] = {
         alt_via_od_mil=None,
         alt_via_drill_mil=None,
         vippo_supported=True,
-        outer_gnd_pour_policy="clean_shield_or_dense_none",
+        outer_gnd_pour_policy="pruned_zero_dead_island_or_none",
         gnd_stitch_fence=True,
         max_vias_per_bus_net=2,
         single_inner_target_pct=95.0,
@@ -334,7 +364,7 @@ MASTER_LAYER_PROFILES: dict[str, MasterLayerProfile] = {
         alt_via_od_mil=None,
         alt_via_drill_mil=None,
         vippo_supported=True,
-        outer_gnd_pour_policy="clean_shield_or_dense_none",
+        outer_gnd_pour_policy="pruned_zero_dead_island_or_none",
         gnd_stitch_fence=True,
         max_vias_per_bus_net=2,
         single_inner_target_pct=95.0,
@@ -778,10 +808,43 @@ def score_master_taishan_aesthetics(
             "(run rubber_band_gloss_tracks to straighten mid-run staircases)"
         )
 
+    # Outer-layer GND copper pour audit metadata (recognizes geometry-pruned L1/L2 pours cleanly)
+    outer_gnd_pour_layers = sorted(
+        {
+            int(pr.layer_id)
+            for pr in pcb.pours
+            if int(pr.layer_id) in {1, 2} and pr.net and _GND_NET_RE.match(pr.net.strip())
+        }
+    )
+    outer_nopour_masks_count = sum(
+        1
+        for reg in pcb.regions
+        if int(reg.layer_id) in {1, 2}
+        and any(pt.upper() in {"POUR", "COPPER", "PLANE"} for pt in reg.prohibit_types)
+        and (
+            (reg.name or "").strip().upper().startswith(("PRUNED_NO_POUR_", "CLEAN_ISLAND_"))
+            or any(pt.upper() == "POUR" for pt in reg.prohibit_types)
+        )
+    )
+    if outer_gnd_pour_layers and outer_nopour_masks_count > 0:
+        outer_gnd_pour_mode = "pruned"
+    elif outer_gnd_pour_layers == [1, 2]:
+        outer_gnd_pour_mode = "both"
+    elif outer_gnd_pour_layers == [1]:
+        outer_gnd_pour_mode = "top-only"
+    elif outer_gnd_pour_layers == [2]:
+        outer_gnd_pour_mode = "bottom-only"
+    else:
+        outer_gnd_pour_mode = "none"
+
     return {
         "tier": prof.tier,
         "layer_count": n_cu,
         "recommended_stackup": prof.default_stackup,
+        "outer_gnd_pour_mode": outer_gnd_pour_mode,
+        "outer_gnd_pour_policy": prof.outer_gnd_pour_policy,
+        "outer_gnd_pour_layers": outer_gnd_pour_layers,
+        "outer_nopour_masks_count": outer_nopour_masks_count,
         "score": total_score,
         "grade": grade,
         "signal_nets_count": n_sig,
@@ -799,6 +862,8 @@ def score_master_taishan_aesthetics(
             "long_signal_segments": long_sig_segs,
             "dominant_via_mil": [dom_via_size[0], dom_via_size[1]],
             "reference_gnd_layers_checked": sorted(ref_lids),
+            "outer_gnd_pour_mode": outer_gnd_pour_mode,
+            "outer_nopour_masks_count": outer_nopour_masks_count,
         },
         "via_distribution": {
             "zero_via_pct": round(100.0 * v0 / max(1, n_sig), 1),
