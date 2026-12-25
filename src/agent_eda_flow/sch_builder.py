@@ -1623,10 +1623,37 @@ def build_schematic_from_spec(
             for p in norm_parts
         ],
     }
-    for key in ("preset", "quality", "frame", "schematic_only", "schematic_units", "schematic_direct_links",
-                "schematic_pin_sides", "schematic_rotations", "schematic_positions"):
+    # Preserve `preset` (including nested `frame.preset` or prior on-disk `agent_sch_spec.json` preset)
+    # and authoring fields so `sch-build` never silently strips `"preset": "carbon-a4"` on rebuild!
+    prior_spec_preset: str | None = None
+    existing_spec_file = board_dir / SPEC_FILENAME
+    if existing_spec_file.is_file():
+        try:
+            _prev_spec = json.loads(existing_spec_file.read_text(encoding="utf-8"))
+            if isinstance(_prev_spec, dict) and _prev_spec.get("preset"):
+                prior_spec_preset = str(_prev_spec["preset"])
+        except (OSError, ValueError, TypeError):
+            prior_spec_preset = None
+    for key in (
+        "preset",
+        "passive_package",
+        "auto_decompose",
+        "quality",
+        "frame",
+        "schematic_only",
+        "schematic_units",
+        "schematic_direct_links",
+        "schematic_pin_sides",
+        "schematic_rotations",
+        "schematic_positions",
+    ):
         if key in spec:
             canonical_spec[key] = spec[key]
+    if "preset" not in canonical_spec:
+        if preset:
+            canonical_spec["preset"] = preset
+        elif prior_spec_preset:
+            canonical_spec["preset"] = prior_spec_preset
     (board_dir / SPEC_FILENAME).write_text(json.dumps(canonical_spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Record deterministic artifact provenance (tool version + timestamp + canonical spec SHA-256)

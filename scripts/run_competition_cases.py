@@ -150,10 +150,8 @@ def run_all_cases(out_dir: Path) -> dict[str, Any]:
         and report["case2_4layer_emc_audit"]["fixed_physics_errors"] == 0
         and report["case2_4layer_emc_audit"]["fixed_pcb_errors"] == 0
         and report["case2_4layer_emc_audit"]["fixed_eprj3_gates_passed"]
-        and report["case2_4layer_emc_audit"]["fixed_signoff_errors"] == 7
-        and report["case2_4layer_emc_audit"]["fixed_signoff_rules"] == (
-            ["S1_CLOCK_SIGNAL_VIA"] * 2 + ["S4_SILK_OVER_PAD"] * 5
-        )
+        and report["case2_4layer_emc_audit"]["fixed_signoff_errors"] == 5
+        and report["case2_4layer_emc_audit"]["fixed_signoff_rules"] == (["S4_SILK_OVER_PAD"] * 5)
         and report["case3_spice_diff_handoff"]["spice_ok"]
         and "R3" in report["case3_spice_diff_handoff"]["diff_added_components"]
         and report["case3_spice_diff_handoff"]["handoff_mcu"] == "STM32F407ZET6"

@@ -2473,8 +2473,19 @@ def route_datasheet_schematic_wires(
             )
             top_edge_y = max((p["y"] for p in pins_on_sheet if p["ref"] == ic_ref), default=max_side_y)
             bot_edge_y = min((p["y"] for p in pins_on_sheet if p["ref"] == ic_ref), default=min_side_y)
+            side_ys_sorted = sorted(p["y"] for p in side_pins)
+            min_side_pitch = min(
+                (side_ys_sorted[i + 1] - side_ys_sorted[i] for i in range(len(side_ys_sorted) - 1)),
+                default=999.0,
+            )
+            is_dense_pin_side = len(side_pins) >= 6 or min_side_pitch <= 15.0
+            bus_off_cands = (
+                (50.0, 60.0, 70.0, 85.0, 100.0)
+                if is_dense_pin_side
+                else (15.0, 25.0, 35.0, 45.0, 55.0)
+            )
             for rnet, rkind, rpins in rails_to_trunk:
-                for bus_off in (15.0, 25.0, 35.0, 45.0, 55.0):
+                for bus_off in bus_off_cands:
                     if bus_off in used_offs:
                         continue
                     bus_x = col_x + dx_p * bus_off
@@ -3006,7 +3017,16 @@ def route_datasheet_schematic_wires(
                             if placed:
                                 break
                     if not placed:
-                        for stub_l in (15.0, 20.0, 35.0, 50.0, 65.0, 80.0, 95.0, 110.0, 125.0):
+                        same_side_ys = sorted(q["y"] for q in same_side_pins)
+                        dense_gnd_side = len(same_side_pins) >= 6 or any(
+                            (same_side_ys[i + 1] - same_side_ys[i]) <= 15.0 for i in range(len(same_side_ys) - 1)
+                        )
+                        gnd_stubs = (
+                            (50.0, 65.0, 80.0, 95.0, 110.0, 130.0, 155.0, 180.0)
+                            if dense_gnd_side
+                            else (15.0, 20.0, 35.0, 50.0, 65.0, 80.0, 95.0, 110.0, 125.0)
+                        )
+                        for stub_l in gnd_stubs:
                             for dy_f in (-5.0, -10.0, -15.0):
                                 sx = px + side * stub_l
                                 fy = py + dy_f
@@ -3162,10 +3182,31 @@ def route_datasheet_schematic_wires(
                     p_dx = 1 if side > 0 else -1
                     opc_kind = _infer_opc_kind(net, p.get("name", ""))
                     min_stub = dense_ic_opc_min_stub.get((s_no, p["ref"], p_dx), 25.0)
+                    # Scale OPC stagger step dynamically by actual label character width (prevents 8+ char labels
+                    # like I2S_BCLK / I2S_LRCK from colliding at fixed 15-mil steps!)
+                    lbl_step = max(15.0, round(max(len(net) * 5.5, 20.0) / 5.0) * 5.0)
                     cand_slens = (
-                        (min_stub, min_stub + 15.0, min_stub + 30.0, min_stub + 45.0, min_stub + 65.0)
+                        (
+                            min_stub,
+                            min_stub + lbl_step,
+                            min_stub + 2.0 * lbl_step,
+                            min_stub + 3.0 * lbl_step,
+                            min_stub + 4.0 * lbl_step,
+                        )
                         if min_stub > 25.0
-                        else (25.0, 35.0, 45.0, 20.0, 55.0, 70.0, 15.0)
+                        else tuple(
+                            dict.fromkeys(
+                                (
+                                    25.0,
+                                    25.0 + lbl_step,
+                                    25.0 + 2.0 * lbl_step,
+                                    20.0,
+                                    25.0 + 3.0 * lbl_step,
+                                    25.0 + 4.0 * lbl_step,
+                                    15.0,
+                                )
+                            )
+                        )
                     )
                     for slen in cand_slens:
                         tx = px + side * slen

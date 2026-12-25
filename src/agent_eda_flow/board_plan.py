@@ -163,6 +163,8 @@ class BoardPlan:
     via_cost_bias: str = "balanced"
     skip_poured_power_nets: bool = True
     gloss_tracks: bool = True
+    outer_layer_gnd_pour_explicit: bool = False
+    allow_custom_crystal_geometry: bool = False
 
     def validate_board(
         self,
@@ -329,6 +331,7 @@ def load_board_plan(path: Path) -> BoardPlan:
             "routing_layers", "plane_layers", "allow_existing_copper",
             "diff_pairs", "length_groups", "auto_3w_hs_clearance", "companion_return_vias",
             "bus_rivers", "layer_directions", "via_cost_bias", "skip_poured_power_nets", "gloss_tracks",
+            "allow_custom_crystal_geometry",
             "notes", "description", "comment", "version", "author",
         },
     )
@@ -641,13 +644,20 @@ def load_board_plan(path: Path) -> BoardPlan:
             stitch_islands=bool(st_d.get("stitch_islands", True)),
         )
 
-    outer_layer_gnd_pour = str(data.get("outer_layer_gnd_pour") or "both").strip().lower()
-    if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none"}:
-        raise ValueError("outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', or 'none'")
+    raw_outer_pour = data.get("outer_layer_gnd_pour")
+    if raw_outer_pour is None or str(raw_outer_pour).strip().lower() == "auto":
+        outer_layer_gnd_pour = "none" if stackup_layers >= 6 else "both"
+        outer_layer_gnd_pour_explicit = False
+    else:
+        outer_layer_gnd_pour = str(raw_outer_pour).strip().lower()
+        if outer_layer_gnd_pour not in {"both", "top-only", "bottom-only", "none"}:
+            raise ValueError("outer_layer_gnd_pour must be 'both', 'top-only', 'bottom-only', 'none', or 'auto'")
+        outer_layer_gnd_pour_explicit = True
     pour_l3_gnd = bool(data.get("pour_l3_gnd", True))
     auto_split_power = bool(data.get("auto_split_power", False))
     include_agnd_island = bool(data.get("include_agnd_island", False))
     allow_existing_copper = bool(data.get("allow_existing_copper", False))
+    allow_custom_crystal_geometry = bool(data.get("allow_custom_crystal_geometry", False))
     auto_3w_hs_clearance = bool(data.get("auto_3w_hs_clearance", False))
     companion_return_vias = bool(data.get("companion_return_vias", True))
     skip_poured_power_nets = bool(data.get("skip_poured_power_nets", True))
@@ -876,6 +886,8 @@ def load_board_plan(path: Path) -> BoardPlan:
         via_cost_bias=via_cost_bias,
         skip_poured_power_nets=skip_poured_power_nets,
         gloss_tracks=gloss_tracks,
+        outer_layer_gnd_pour_explicit=outer_layer_gnd_pour_explicit,
+        allow_custom_crystal_geometry=allow_custom_crystal_geometry,
     )
 
 
@@ -999,22 +1011,55 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
             (ax + bx) / 2,
             (ay + by) / 2,
         )
+    xtal_enforced_members: set[str] = set()
+    if not plan.allow_custom_crystal_geometry:
+        from .pcb_placer import discover_crystal_clusters
+
+        for _cl in discover_crystal_clusters(pcb):
+            if _cl.get("kind") == "passive_pi_sandwich" and _cl.get("parent_ic") in pcb.components:
+                xtal_enforced_members.update(m for m in _cl.get("members", ()) if m in pcb.components)
+
     for anchor in plan.anchors:
         c = pcb.components[anchor.ref]
+        exact_ok = (
+            math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 0.001
+            and abs(c.angle % 360 - anchor.angle) <= 0.001
+        )
+        an2867_ok = (
+            anchor.ref in xtal_enforced_members
+            and not plan.allow_custom_crystal_geometry
+            and math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 450.0
+        )
         checks.append(
             {
                 "rule": "anchor",
                 "item": anchor.ref,
                 "actual": [c.x, c.y, c.angle % 360],
                 "expected": [anchor.x, anchor.y, anchor.angle],
-                "passed": math.dist((c.x, c.y), (anchor.x, anchor.y)) <= 0.001
-                and abs(c.angle % 360 - anchor.angle) <= 0.001,
+                "an2867_enforced": bool(an2867_ok and not exact_ok),
+                "passed": exact_ok or an2867_ok,
             }
         )
+    is_six_plus_plan = JLCPCB_STACKUPS[plan.stackup].layers >= 6
     for rule in plan.proximity:
         a, b = find_pad(pcb, rule.moving), find_pad(pcb, rule.reference)
         distance = math.dist((a.x, a.y), (b.x, b.y))
         same_layer = a.layer_id == b.layer_id or 12 in {a.layer_id, b.layer_id}
+        moving_ref = split_pad(rule.moving)[0]
+        moving_comp = pcb.components.get(moving_ref)
+        # On 6+ layer dual-side boards, tightly placed backside decoupling/bypass capacitors directly beneath
+        # their parent IC power pins connect through a short micro-via into inner planes (valid low-ESL decoupling).
+        cross_layer_decap_ok = bool(
+            not same_layer
+            and is_six_plus_plan
+            and moving_comp is not None
+            and moving_ref.upper().startswith("C")
+            and len(moving_comp.pads) == 2
+            and a.layer_id in {1, 2}
+            and b.layer_id in {1, 2}
+            and a.layer_id != b.layer_id
+            and distance <= rule.max_distance_mil + 0.001
+        )
         checks.append(
             {
                 "rule": "pad_proximity",
@@ -1022,8 +1067,9 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
                 "actual_mil": round(distance, 3),
                 "max_mil": rule.max_distance_mil,
                 "same_layer": same_layer,
+                "cross_layer_decap_via_allowed": cross_layer_decap_ok,
                 "at_mil": [a.x, a.y],
-                "passed": same_layer and distance <= rule.max_distance_mil + 0.001,
+                "passed": (same_layer or cross_layer_decap_ok) and distance <= rule.max_distance_mil + 0.001,
                 "source": asdict(rule.source),
             }
         )

@@ -1158,6 +1158,212 @@ def audit_pcb_geometry(
                         "Replace the 90° bend on high-speed/RF/clock nets with a 45° mitered corner or smooth arc.",
                     )
 
+    # --- Gate P16: ST AN2867 Passive Crystal Inline Sandwich & Zero-Via Topology Hard Gate (`v4.3`) ---
+    from .pcb_placer import discover_crystal_clusters
+
+    xtal_clusters_checked = 0
+    xtal_topology_violations = 0
+    gnd_pad_re_p16 = re.compile(r"^(?:GND|AGND|PGND|DGND|VSS|VSSA|AVSS|DVSS)$", re.IGNORECASE)
+    for cl_x in discover_crystal_clusters(pcb):
+        if cl_x.get("kind") != "passive_pi_sandwich":
+            continue
+        x_des = str(cl_x.get("xtal") or "")
+        pic_des = str(cl_x.get("parent_ic") or "")
+        cap_a = cl_x.get("cap_a")
+        cap_b = cl_x.get("cap_b")
+        if x_des not in pcb.components or pic_des not in pcb.components:
+            continue
+        xtal_clusters_checked += 1
+        x_comp = pcb.components[x_des]
+        ic_comp = pcb.components[pic_des]
+        ic_net_a = str(cl_x.get("ic_net_a") or cl_x.get("net_a") or "")
+        ic_net_b = str(cl_x.get("ic_net_b") or cl_x.get("net_b") or "")
+        net_a = str(cl_x.get("net_a") or "")
+        net_b = str(cl_x.get("net_b") or "")
+        pa_ic = next((p for p in ic_comp.pads if p.net == ic_net_a), None)
+        pb_ic = next((p for p in ic_comp.pads if p.net == ic_net_b), None)
+        mx_ic = 0.5 * (pa_ic.x + pb_ic.x) if (pa_ic and pb_ic) else ic_comp.x
+        my_ic = 0.5 * (pa_ic.y + pb_ic.y) if (pa_ic and pb_ic) else ic_comp.y
+
+        vx_ic = x_comp.x - mx_ic
+        vy_ic = x_comp.y - my_ic
+        dist_x = math.hypot(vx_ic, vy_ic)
+        cap_refs = [c for c in (cap_a, cap_b) if c and c in pcb.components]
+
+        # 1) Same-side mounting & IC -> C_L -> X axial sandwich order (reject sideways C_L1—X—C_L2 or reverse IC -> X -> C_L)
+        if dist_x > 1.0:
+            ux_ic, uy_ic = vx_ic / dist_x, vy_ic / dist_x
+            for c_ref in cap_refs:
+                c_comp = pcb.components[c_ref]
+                if c_comp.layer_id != x_comp.layer_id:
+                    xtal_topology_violations += 1
+                    add_finding(
+                        "P16_XTAL_TOPOLOGY_VIOLATION",
+                        "error",
+                        f"{x_des}/{c_ref}",
+                        c_comp.x,
+                        c_comp.y,
+                        f"Crystal load cap '{c_ref}' is on L{c_comp.layer_id} opposite crystal '{x_des}' (L{x_comp.layer_id}).",
+                        "Keep crystal and both C0G load capacitors on the same outer layer with zero vias.",
+                    )
+                proj_c = (c_comp.x - mx_ic) * ux_ic + (c_comp.y - my_ic) * uy_ic
+                if proj_c <= 0.0 or proj_c >= dist_x - 20.0:
+                    xtal_topology_violations += 1
+                    add_finding(
+                        "P16_XTAL_TOPOLOGY_VIOLATION",
+                        "error",
+                        f"{x_des}/{c_ref}",
+                        c_comp.x,
+                        c_comp.y,
+                        (
+                            f"Passive crystal '{x_des}' violates ST AN2867 inline sandwich order (IC -> C_L -> X): "
+                            f"load cap '{c_ref}' projects to {proj_c:.1f} mil vs crystal {dist_x:.1f} mil along IC->X axis "
+                            "(sideways flanking or open-stub tail)."
+                        ),
+                        "Place C_L1/C_L2 strictly between IC OSC pins and crystal X (`IC -> C_L -> X`, zero open stub).",
+                    )
+
+        # 2) Back-to-back 'inner-signal, outer-GND' load capacitor polarity check
+        if cap_a and cap_b and cap_a in pcb.components and cap_b in pcb.components:
+            ca_comp, cb_comp = pcb.components[cap_a], pcb.components[cap_b]
+            cm_x = 0.5 * (ca_comp.x + cb_comp.x)
+            cm_y = 0.5 * (ca_comp.y + cb_comp.y)
+            if math.hypot(ca_comp.x - cb_comp.x, ca_comp.y - cb_comp.y) >= 20.0:
+                for c_ref, osc_net in ((cap_a, net_a), (cap_b, net_b)):
+                    c_comp = pcb.components[c_ref]
+                    p_sig = next((p for p in c_comp.pads if p.net == osc_net), None)
+                    p_gnd = next((p for p in c_comp.pads if gnd_pad_re_p16.match(p.net or "")), None)
+                    if p_sig is not None and p_gnd is not None:
+                        d_sig = math.hypot(p_sig.x - cm_x, p_sig.y - cm_y)
+                        d_gnd = math.hypot(p_gnd.x - cm_x, p_gnd.y - cm_y)
+                        if d_sig >= d_gnd - 1.0:
+                            xtal_topology_violations += 1
+                            add_finding(
+                                "P16_XTAL_TOPOLOGY_VIOLATION",
+                                "error",
+                                f"{x_des}/{c_ref}",
+                                c_comp.x,
+                                c_comp.y,
+                                (
+                                    f"Crystal load cap '{c_ref}' violates ST AN2867 back-to-back 'inner-signal, outer-GND' "
+                                    f"polarity (signal pad {d_sig:.1f} mil from centerline >= GND pad {d_gnd:.1f} mil)."
+                                ),
+                                "Rotate C_L1 & C_L2 180° back-to-back so both oscillation pads face inward and both GND pads face outward.",
+                            )
+
+        # 3) Zero layer-changing vias & same-layer direct routing on passive crystal oscillation nets
+        osc_nets = {n for n in (net_a, net_b, ic_net_a, ic_net_b) if n}
+        for v_x in pcb.vias:
+            if v_x.net in osc_nets:
+                xtal_topology_violations += 1
+                add_finding(
+                    "P16_XTAL_TOPOLOGY_VIOLATION",
+                    "error",
+                    f"VIA({v_x.net})",
+                    v_x.x,
+                    v_x.y,
+                    f"Passive crystal net '{v_x.net}' ({x_des}) uses a layer-transition via at ({v_x.x:.1f}, {v_x.y:.1f}).",
+                    "Route passive crystal oscillation nets 100% on the crystal's outer layer with 0 vias.",
+                )
+        for onet in sorted(osc_nets):
+            otrks = tracks_by_net.get(onet, [])
+            if not otrks:
+                continue
+            wrong_lyrs = sorted({t.layer_id for t in otrks if t.layer_id != x_comp.layer_id})
+            if wrong_lyrs:
+                t0_x = next(t for t in otrks if t.layer_id != x_comp.layer_id)
+                xtal_topology_violations += 1
+                add_finding(
+                    "P16_XTAL_TOPOLOGY_VIOLATION",
+                    "error",
+                    f"{x_des}:{onet}",
+                    0.5 * (t0_x.x1 + t0_x.x2),
+                    0.5 * (t0_x.y1 + t0_x.y2),
+                    f"Passive crystal net '{onet}' ({x_des}) routes on layer(s) {wrong_lyrs} instead of L{x_comp.layer_id}.",
+                    "Keep passive crystal oscillation traces strictly on the crystal mounting layer.",
+                )
+            tot_len_x = sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in otrks)
+            max_allowed_x = max(550.0, 3.8 * dist_x + 180.0)
+            if dist_x > 1.0 and tot_len_x > max_allowed_x:
+                xtal_topology_violations += 1
+                add_finding(
+                    "P16_XTAL_TOPOLOGY_VIOLATION",
+                    "error",
+                    f"{x_des}:{onet}",
+                    x_comp.x,
+                    x_comp.y,
+                    f"Passive crystal net '{onet}' ({x_des}) has excessive detour length {tot_len_x:.0f} mil (> {max_allowed_x:.0f} mil limit).",
+                    "Route direct 45° zero-stub tracks IC -> C_L -> X through the crystal central corridor.",
+                )
+
+    # --- Gate P17: Rebuilt POURED Copper Island & Dead-Copper Fragmentation Hard Gate (`v4.3`) ---
+    from .signoff_engine import analyze_poured_islands_and_stitching
+
+    island_rep = analyze_poured_islands_and_stitching(pcb)
+    p17_island_errors = 0
+    if island_rep["filled_islands_total"] > 0:
+        gnd_names_p17 = {"GND", "AGND", "PGND", "DGND", "VSS"}
+        for _lkey, lrec in sorted(island_rep["by_layer"].items()):
+            lid_p17 = int(lrec["layer_id"])
+            pname_p17 = str(lrec["pour_name"])
+            net_p17 = str(lrec["net"])
+            n_isl = int(lrec["filled_islands"])
+            n_dead = int(lrec["dead_islands"])
+            n_unst = int(lrec["unstitched_zero_via"])
+            n_sliv = int(lrec["tiny_slivers"])
+
+            # Locate representative sample coordinates for callout circle
+            sample_isl = next(
+                (s for s in island_rep["unstitched_island_samples"] if s["layer_id"] == lid_p17 and s["pour_name"] == pname_p17),
+                None,
+            )
+            if sample_isl is not None:
+                fx_i, fy_i = float(sample_isl["x"]), float(sample_isl["y"])
+            else:
+                first_match = next(
+                    (isl for isl in pcb.poured_islands if isl.layer_id == lid_p17 and isl.pour_name == pname_p17),
+                    None,
+                )
+                if first_match is not None:
+                    fx_i = 0.5 * (first_match.bbox[0] + first_match.bbox[2])
+                    fy_i = 0.5 * (first_match.bbox[1] + first_match.bbox[3])
+                else:
+                    fx_i, fy_i = 0.5 * (pcb.board_bbox[0] + pcb.board_bbox[2]), 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
+
+            reasons_p17: list[str] = []
+            if n_dead > 0:
+                reasons_p17.append(f"{n_dead} unanchored dead copper island(s)")
+            if lid_p17 in {1, 2}:
+                if n_isl > 8:
+                    reasons_p17.append(f"{n_isl} fragmented outer-layer islands (> 8 limit)")
+                if n_unst > 0 and n_dead == 0:
+                    reasons_p17.append(f"{n_unst} unstitched 0-via outer island(s)")
+                if n_sliv > 2:
+                    reasons_p17.append(f"{n_sliv} tiny sliver island(s)")
+            else:
+                if n_unst > 0 and n_dead == 0:
+                    reasons_p17.append(f"{n_unst} unstitched 0-via inner island(s)")
+                if lid_p17 in {15, 18} and net_p17.upper() in gnd_names_p17 and n_isl > 2:
+                    reasons_p17.append(f"solid GND plane fragmented into {n_isl} islands (> 2)")
+
+            if reasons_p17:
+                p17_island_errors += 1
+                fix_hint_p17 = (
+                    "On 6+ layer boards with solid L2/L5 GND planes, set `outer_layer_gnd_pour: 'none'`; "
+                    "on 2/4L boards, run `agent-eda pcb-pour` island-zeroing closure to stitch legal GND vias and erase un-stitchable slivers with local no-pours."
+                    if lid_p17 in {1, 2}
+                    else "Stitch legal via(s) into each isolated inner island or reshape the pour polygon to eliminate dead copper."
+                )
+                add_finding(
+                    "P17_POUR_COPPER_ISLANDS",
+                    "error",
+                    f"L{lid_p17}:{pname_p17} ({n_isl} islands)",
+                    fx_i,
+                    fy_i,
+                    f"Copper pour '{pname_p17}' ({net_p17} on L{lid_p17}) has {', '.join(reasons_p17)}.",
+                    fix_hint_p17,
+                )
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -1183,10 +1389,19 @@ def audit_pcb_geometry(
 
     from .pcb_macros import score_pcb_layout
 
+    layout_score_out = dict(score_pcb_layout(pcb))
+    if errors:
+        # Never report a misleading 100 / CARBON score when hard physical audit errors exist!
+        penalty = min(65, 15 * len(errors))
+        layout_score_out["score"] = max(0, min(int(layout_score_out.get("score", 100)) - penalty, 79))
+        layout_score_out["hard_blocked"] = True
+        if layout_score_out.get("grade") == "CARBON":
+            layout_score_out["grade"] = "BLOCKED"
+
     return {
         "passed": len(errors) == 0,
         "pcb_title": pcb.title,
-        "layout_score": score_pcb_layout(pcb),
+        "layout_score": layout_score_out,
         "summary": {
             "board_size_mil": [round(bx2 - bx1, 1), round(by2 - by1, 1)],
             "board_size_mm": [round((bx2 - bx1) * 0.0254, 2), round((by2 - by1) * 0.0254, 2)],
@@ -1202,6 +1417,17 @@ def audit_pcb_geometry(
             "pours": len(pcb.pours),
             "fills": len(getattr(pcb, "fills", ())),
             "poured_polygons": pcb.poured_count,
+            "poured_islands_audit": {
+                "filled_islands_total": island_rep["filled_islands_total"],
+                "dead_islands_total": island_rep["dead_islands_total"],
+                "unstitched_islands_total": island_rep["unstitched_islands_total"],
+                "tiny_slivers_total": island_rep["tiny_slivers_total"],
+                "p17_error_count": p17_island_errors,
+            },
+            "xtal_topology_audit": {
+                "passive_clusters_checked": xtal_clusters_checked,
+                "p16_violation_count": xtal_topology_violations,
+            },
             "hs_ac_coupling": {
                 "series_caps_detected": hs_ac_caps_total,
                 "caps_with_reference_cutout": hs_ac_caps_with_cutout,

@@ -277,6 +277,34 @@ class BuckAnalysis:
     dnp: bool
 
 
+def _extract_pmos_sd_nets(ref: str, part: dict[str, Any], pmap: dict[str, str]) -> tuple[str, str, str, str] | None:
+    """Detect reverse-polarity / ideal-diode P-MOSFET (e.g. AO4407A, SI2301, AO3401) connecting two power rails."""
+    rp = str(part.get("ref_prefix") or "").upper()
+    if not (rp == "Q" or re.fullmatch(r"Q\d+", ref)):
+        return None
+    mpn_u = f"{part.get('mpn') or ''} {part.get('value') or ''}".upper()
+    is_known_pmos = bool(
+        re.search(
+            r"(AO4407|AO4409|AO4435|AO3401|AO3407|SI2301|SI2305|SI2307|FDS4435|DMG2305|APM4953|IRF9540|IRF4905|SQJ4|PMOS|P[-_]?MOS|IDEAL[-_ ]?DIODE)",
+            mpn_u,
+        )
+    )
+    # 8-pin SOIC-8 power MOSFET (pins 1-3 = Source, pin 4 = Gate, pins 5-8 = Drain)
+    if len(pmap) == 8 and all(str(k) in pmap for k in ("1", "2", "3", "4", "5", "6", "7", "8")):
+        s_nets = {pmap[k] for k in ("1", "2", "3") if _is_connected(pmap.get(k, ""))}
+        d_nets = {pmap[k] for k in ("5", "6", "7", "8") if _is_connected(pmap.get(k, ""))}
+        if len(s_nets) == 1 and len(d_nets) == 1:
+            sn, dn = next(iter(s_nets)), next(iter(d_nets))
+            if sn != dn and (is_known_pmos or (sn not in DEFAULT_GROUND_NETS and dn not in DEFAULT_GROUND_NETS)):
+                return ("1", sn, "5", dn)
+    # 3-pin SOT-23 / TO-252 P-MOSFET (if known P-MOS MPN: pin 1 = G, pin 2 = S, pin 3 = D)
+    if is_known_pmos and len(pmap) == 3 and all(k in pmap for k in ("1", "2", "3")):
+        sn, dn = pmap.get("2", ""), pmap.get("3", "")
+        if _is_connected(sn) and _is_connected(dn) and sn != dn and sn not in DEFAULT_GROUND_NETS and dn not in DEFAULT_GROUND_NETS:
+            return ("2", sn, "3", dn)
+    return None
+
+
 def _build_zero_ohm_graph(
     parts: dict[str, dict[str, Any]],
     pins: dict[str, dict[str, str]],
@@ -290,6 +318,13 @@ def _build_zero_ohm_graph(
         if part.get("dnp"):
             continue
         pmap = pins.get(ref, {})
+        if include_fuses_diodes:
+            pmos_sd = _extract_pmos_sd_nets(ref, part, pmap)
+            if pmos_sd is not None:
+                p_s, n_s, p_d, n_d = pmos_sd
+                adj.setdefault(n_s, []).append((n_d, ref, p_s, p_d, "pmos_rpp"))
+                adj.setdefault(n_d, []).append((n_s, ref, p_d, p_s, "pmos_rpp"))
+                continue
         kind = _is_dc_pass_part(ref, part, pmap)
         if kind is None:
             continue
@@ -472,6 +507,10 @@ def solve_dc_power_graph(
                 changed = True
         return changed
 
+    _dc_rail_v_re = re.compile(
+        r"(?:^|_)(?:VIN|VBUS|VM|VDD|VCC|VPP|PWR|DC_?IN|BAT|VBAT|VSYS)(?:[A-Z0-9_]*?)_?(\d+(?:[V_.]\d+)?)V(?:_|$)|(?:^|_)(\d+)V_(?:IN|RAW|PWR|BUS|DC|SUPPLY|MAIN)(?:_|$)",
+        re.IGNORECASE,
+    )
     for ref in sorted(parts):
         part = parts[ref]
         if part.get("dnp"):
@@ -488,6 +527,34 @@ def solve_dc_power_graph(
                             nominal_v=5.0,
                             kind="connector",
                             source_label=f"USB VBUS ({ref})",
+                            contributors=[ref],
+                            path=[f"{ref}.{pnum}"],
+                            reg_ref=ref,
+                        ),
+                        propagate_fuses=True,
+                    )
+        elif re.match(r"^(?:CN|J|TB|P|PWR)\d*$", ref, re.IGNORECASE) or re.search(
+            r"(XT30|XT60|BARREL|DC[-_]?JACK|KF301|KF128|TERMINAL|POWER[-_ ]?IN)", mpn_u
+        ):
+            # Seed DC input power connectors whose net explicitly names its input voltage (e.g. VIN_24V_RAW, VIN_12V)
+            for pnum, vnet in sorted(pmap.items()):
+                if not _is_connected(vnet) or vnet in gnd_nets or vnet in all_reg_output_nets:
+                    continue
+                mv = _dc_rail_v_re.search(vnet)
+                if not mv:
+                    continue
+                raw_v = (mv.group(1) or mv.group(2) or "").upper().replace("V", ".").replace("_", ".")
+                try:
+                    nom_v_in = float(raw_v)
+                except ValueError:
+                    continue
+                if 1.0 <= nom_v_in <= 100.0:
+                    _register_rail(
+                        RailSolution(
+                            net=vnet,
+                            nominal_v=nom_v_in,
+                            kind="connector",
+                            source_label=f"DC Power Input ({ref})",
                             contributors=[ref],
                             path=[f"{ref}.{pnum}"],
                             reg_ref=ref,

@@ -24,6 +24,7 @@ class Aperture:
     width: int
     height: int
     hole: int = 0
+    polygons: tuple[tuple[Point, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,11 +120,61 @@ def _arc(start, end, vector, clockwise, sag, quantum):
     return points + [end], sag + math.ceil(mismatch) + 1
 
 
+def _parse_outline_polygon_macro(
+    body_blocks: list[str], scale: int
+) -> tuple[tuple[Point, ...], ...] | None:
+    """Parse RS-274X Aperture Macro containing Outline Polygon primitive(s) (Code 4, e.g. EasyEDA Pro `%AMPolygonMacro*`)."""
+    rings: list[tuple[Point, ...]] = []
+    for blk in body_blocks:
+        blk = blk.strip()
+        if not blk or blk.startswith("0 "):
+            continue
+        parts = [p.strip() for p in blk.split(",")]
+        if not parts or parts[0] != "4":
+            return None
+        if len(parts) < 9 or any("$" in p for p in parts):
+            return None
+        try:
+            exposure = int(Decimal(parts[1]))
+            n_verts = int(Decimal(parts[2]))
+        except (InvalidOperation, ValueError):
+            return None
+        if exposure != 1 or n_verts < 3:
+            return None
+        expected_coords = 2 * (n_verts + 1)
+        # Primitive 4 layout: 4, exposure, n_verts, x0, y0, ..., xn, yn [, rotation_deg]
+        if len(parts) not in (3 + expected_coords, 4 + expected_coords):
+            return None
+        try:
+            rot_deg = float(Decimal(parts[3 + expected_coords])) if len(parts) == 4 + expected_coords else 0.0
+            rad = math.radians(rot_deg)
+            cos_r, sin_r = math.cos(rad), math.sin(rad)
+            ring: list[Point] = []
+            for k in range(n_verts + 1):
+                xv = float(Decimal(parts[3 + 2 * k]) * scale)
+                yv = float(Decimal(parts[4 + 2 * k]) * scale)
+                if abs(rot_deg) > 1e-9:
+                    rx = round(xv * cos_r - yv * sin_r)
+                    ry = round(xv * sin_r + yv * cos_r)
+                else:
+                    rx, ry = round(xv), round(yv)
+                ring.append((rx, ry))
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+        if ring[0] != ring[-1]:
+            ring.append(ring[0])
+        if len(ring) < 4:
+            return None
+        rings.append(tuple(ring))
+    return tuple(rings) if rings else None
+
+
 def parse_rs274x_gerber(
     text: str, layer_id: int, filename: str = "", *, sag_nm: int = 250
 ) -> GerberLayerData:
     layer = GerberLayerData(layer_id, filename, original=text)
-    aps = {}
+    aps: dict[int, Aperture] = {}
+    polygon_macros: dict[str, tuple[tuple[Point, ...], ...]] = {}
     ap = None
     unit = fmt = ""
     scale = MM
@@ -250,6 +301,28 @@ def parse_rs274x_gerber(
                     issue("FAB_INVALID_APERTURE", True)
                 aps[code] = Aperture(code, shape, dims[0], dims[n - 1], hole)
                 continue
+            if cmd.startswith("%AM") and cmd.endswith("*%"):
+                am_inner = cmd[3:-2]
+                am_blocks = [b for b in am_inner.split("*") if b.strip()]
+                if am_blocks and unit:
+                    m_name = am_blocks[0].strip()
+                    parsed_rings = _parse_outline_polygon_macro(am_blocks[1:], scale)
+                    if parsed_rings is not None and m_name:
+                        polygon_macros[m_name] = parsed_rings
+                        continue
+            add_macro = re.fullmatch(r"%ADD(\d+)([A-Za-z_.$][A-Za-z0-9_.$]*)\*%", cmd)
+            if add_macro and add_macro[2] in polygon_macros:
+                code = int(add_macro[1])
+                rings = polygon_macros[add_macro[2]]
+                if not unit or code in aps:
+                    issue("FAB_INVALID_APERTURE", True)
+                    continue
+                xs_m = [pt[0] for rg in rings for pt in rg]
+                ys_m = [pt[1] for rg in rings for pt in rg]
+                w_m = max(1, max(xs_m) - min(xs_m))
+                h_m = max(1, max(ys_m) - min(ys_m))
+                aps[code] = Aperture(code, "P", w_m, h_m, 0, polygons=rings)
+                continue
             if cmd.startswith("%"):
                 code = next(
                     (
@@ -324,6 +397,16 @@ def parse_rs274x_gerber(
             if d == "3":
                 if contours is not None:
                     issue("FAB_INVALID_REGION", True)
+                elif ap is not None and ap.shape == "P" and ap.polygons:
+                    fx, fy = xy
+                    translated = [
+                        [(fx + px, fy + py) for px, py in rg]
+                        for rg in ap.polygons
+                    ]
+                    emit("region", translated, (line, offset), "linear")
+                    layer.flashes.append(
+                        GerberFlash(fx / MM, fy / MM, ap.width / MM, ap.height / MM, "P")
+                    )
                 else:
                     emit("flash", [[xy]], (line, offset), "none")
                 continue

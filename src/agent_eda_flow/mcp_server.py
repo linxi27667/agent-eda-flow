@@ -169,8 +169,10 @@ TOOLS: list[dict[str, Any]] = [
                 "auto_resize_board": {"type": "boolean", "description": "Auto-size board outline from total component footprint area (recommended true on fresh boards)"},
                 "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm, 157.5 = 4.0mm)"},
                 "compact": {"type": "boolean", "description": "Enable high-density compact passive packing and minimal board footprint"},
-                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2)"},
+                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2; auto-exempts crystals, RF, and L1-only nets)"},
+                "single_side": {"type": "boolean", "description": "Explicitly reset non-bottom-anchored Bottom SMD components back to Top layer 1"},
                 "decongest": {"type": "boolean", "description": "Run post-place fine-pitch moat decongestion pass"},
+                "allow_nudge_anchors": {"type": "boolean", "description": "Allow decongest to gently nudge locked anchor parts out of fine-pitch escape moats"},
             },
             "required": ["project_path"],
         },
@@ -234,7 +236,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_path": {"type": "string"},
                 "out_path": {"type": "string"},
                 "plan_path": {"type": "string", "description": "Optional board-plan.json with custom pours/stitching/auto_split_power/outer_layer_gnd_pour"},
-                "outer_layer_gnd_pour": {"type": "string", "enum": ["both", "top-only", "bottom-only", "none"]},
+                "outer_layer_gnd_pour": {"type": "string", "enum": ["both", "top-only", "bottom-only", "none", "auto"]},
                 "pour_l3_gnd": {"type": "boolean", "description": "Pour GND shield on L3 (Inner2) for 6L+ boards (default true)"},
                 "interior_stitch_pitch_mil": {"type": "number", "description": "Interior GND stitching grid pitch in mil (default auto 180 6L+ / 260 4L; 0 disables)"},
                 "include_stitch": {"type": "boolean"},
@@ -928,7 +930,9 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             corner_radius_mil=float(args.get("corner_radius_mil", 0.0)),
             compact=bool(args.get("compact", False)),
             dual_side=bool(args.get("dual_side", False)),
+            single_side=bool(args.get("single_side", False)),
             decongest=bool(args.get("decongest", False)),
+            allow_nudge_anchors=bool(args.get("allow_nudge_anchors", False)),
         )
     if name == "eda_pcb_route":
         op = Path(args["out_path"]) if args.get("out_path") else None

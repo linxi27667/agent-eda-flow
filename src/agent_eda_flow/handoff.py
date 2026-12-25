@@ -227,19 +227,54 @@ def _sanitize_c_ident(name: str) -> str:
     return cleaned
 
 
-def _detect_hse_mhz(comps: dict[str, Any]) -> int:
+def _detect_hse_mhz(comps: dict[str, Any], mcu_comp: dict[str, Any] | None = None) -> int:
+    """Detect actual primary MCU crystal frequency in MHz from connected crystal nets & part value/MPN."""
+    mcu_nets: set[str] = set()
+    if mcu_comp is not None:
+        for v in (mcu_comp.get("pinInfoMap") or {}).values():
+            n = str(v.get("net") or "").strip().upper()
+            if n:
+                mcu_nets.add(n)
+
+    def _parse_xtal_mhz(pr: dict[str, Any]) -> int | None:
+        txt = f"{pr.get('Value', '')} {pr.get('Manufacturer Part', '')}".upper()
+        if "KHZ" in txt or "32.768" in txt:
+            return None
+        m = re.search(r"(\d+(?:\.\d+)?)\s*M(?:HZ)?\b", txt)
+        if m:
+            val_f = float(m.group(1))
+            if 1.0 <= val_f <= 200.0:
+                return int(round(val_f))
+        # Fallback for part numbers encoding MHz directly (e.g. X322540MOB4SI / 40MHz)
+        m2 = re.search(r"(\d+)\s*M", txt)
+        if m2:
+            val_i = int(m2.group(1))
+            if 1 <= val_i <= 200:
+                return val_i
+        return None
+
+    fallback_mhz: int | None = None
     for comp in comps.values():
         pr = comp.get("props") or {}
-        if not str(pr.get("Designator") or "").startswith("X"):
+        des = str(pr.get("Designator") or "").upper()
+        if not des.startswith(("X", "Y")):
             continue
         pins = comp.get("pinInfoMap") or {}
-        nets = " ".join(str(v.get("net") or "") for v in pins.values()).upper()
-        if any(k in nets for k in ("HSE", "MCU_OSC", "OSC_IN", "OSC_OUT", "RCC_OSC")):
-            txt = f"{pr.get('Value', '')} {pr.get('Manufacturer Part', '')}".upper()
-            m = re.search(r"(\d+)\s*M", txt)
-            if m:
-                return int(m.group(1))
-    return 8
+        pin_nets = {str(v.get("net") or "").strip().upper() for v in pins.values() if str(v.get("net") or "").strip()}
+        nets_joined = " ".join(sorted(pin_nets))
+        mhz = _parse_xtal_mhz(pr)
+        if mhz is None:
+            continue
+        # Tier 1: Crystal shares an oscillation net directly with the target MCU
+        if mcu_nets and (pin_nets & mcu_nets):
+            return mhz
+        # Tier 2: Crystal net matches standard HSE/XTAL/OSC keywords
+        if any(k in nets_joined for k in ("HSE", "MCU_OSC", "OSC_IN", "OSC_OUT", "RCC_OSC", "XTAL", "XIN", "XOUT", "CLKIN")):
+            if fallback_mhz is None:
+                fallback_mhz = mhz
+        elif fallback_mhz is None:
+            fallback_mhz = mhz
+    return fallback_mhz if fallback_mhz is not None else 8
 
 
 def _parse_pin_code(pname: str) -> tuple[str, str, str] | None:
@@ -265,7 +300,7 @@ def generate_handoff_bundle(
 
     actual_mcu_des, mcu_comp = mcu_found
     mcu_mpn = str((mcu_comp.get("props") or {}).get("Manufacturer Part") or "STM32F407ZET6").strip()
-    hse_mhz = _detect_hse_mhz(comps)
+    hse_mhz = _detect_hse_mhz(comps, mcu_comp=mcu_comp)
 
     mcu_profile = _resolve_mcu_hardware_profile(mcu_mpn)
     flash_kb = int(mcu_profile["flash_kb"])

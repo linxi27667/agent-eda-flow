@@ -35,7 +35,7 @@ from .eprj3_parser import (
 )
 from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, compute_unrouted_nets, is_hv_net_name
 from .pcb_placer import discover_crystal_clusters, synthesize_an2867_crystal_tracks
-from .pcb_writer import PcbPatch, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
+from .pcb_writer import PcbPatch, PourSpec, RegionSpec, TrackSpec, ViaSpec, write_pcb_patch
 from .si_pi_engine import build_stackup_design_profile
 from .specctra_dsn import (
     GND_PLANE_SET,
@@ -442,14 +442,19 @@ def _rescue_unrouted_fine_grid_once(
                 for lid in lids:
                     hard_blk.add((lid, ix, iy))
 
+    cu_lids_fg = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46)
+    has_l3_sig_fg = len(cu_lids_fg) >= 6 and 16 in cu_lids_fg
+    route_lids_fg: tuple[int, ...] = (1, 2, 16) if has_l3_sig_fg else (1, 2)
+    route_lids_set = set(route_lids_fg)
+
     for cx1, cy1, cx2, cy2 in pcb.cutouts:
-        _paint_rect_hard(cx1 - 14.0, cy1 - 14.0, cx2 + 14.0, cy2 + 14.0, (1, 2), True)
+        _paint_rect_hard(cx1 - 14.0, cy1 - 14.0, cx2 + 14.0, cy2 + 14.0, route_lids_fg, True)
     for hx1, hy1, hx2, hy2 in pcb.footprint_holes:
-        _paint_rect_hard(hx1 - 13.0, hy1 - 13.0, hx2 + 13.0, hy2 + 13.0, (1, 2), True)
+        _paint_rect_hard(hx1 - 13.0, hy1 - 13.0, hx2 + 13.0, hy2 + 13.0, route_lids_fg, True)
     for reg in pcb.regions:
         if any(pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types):
             rb = reg.bbox
-            lids_r = (1, 2) if reg.layer_id == 12 else ((reg.layer_id,) if reg.layer_id in {1, 2} else ())
+            lids_r = route_lids_fg if reg.layer_id == 12 else ((reg.layer_id,) if reg.layer_id in route_lids_set else ())
             if lids_r:
                 _paint_rect_hard(rb[0] - 8.0, rb[1] - 8.0, rb[2] + 8.0, rb[3] + 8.0, lids_r, True)
 
@@ -495,7 +500,7 @@ def _rescue_unrouted_fine_grid_once(
         r_trk = p_clr + half_rw_nom + (0.0 if is_ultra_fine_rescue else 0.5)
         ix0, iy0 = _to_fg(px1 - r_trk, py1 - r_trk)
         ix1, iy1 = _to_fg(px2 + r_trk, py2 + r_trk)
-        lids_p = (1, 2) if p.layer_id == 12 else ((2,) if p.layer_id == 2 else (1,))
+        lids_p = route_lids_fg if p.layer_id == 12 else ((2,) if p.layer_id == 2 else (1,))
         for ix in range(max(0, ix0), min(max_ix, ix1) + 1):
             for iy in range(max(0, iy0), min(max_iy, iy1) + 1):
                 wx, wy = _from_fg(ix, iy)
@@ -528,7 +533,7 @@ def _rescue_unrouted_fine_grid_once(
                         hard_via_blk.add((ix, iy))
 
     def _paint_track(t: TrackSpec) -> None:
-        if t.layer_id not in {1, 2}:
+        if t.layer_id not in route_lids_set:
             return
         r_trk = t.width / 2.0 + half_rw_nom + clr_trk_paint
         r_via = t.width / 2.0 + via_r + clr_via_paint
@@ -628,8 +633,8 @@ def _rescue_unrouted_fine_grid_once(
                 if 0 <= ix <= max_ix and 0 <= iy <= max_iy:
                     wx, wy = _from_fg(ix, iy)
                     if math.hypot(wx - v.x, wy - v.y) <= r_trk:
-                        occ_net.setdefault((1, ix, iy), set()).add(owner)
-                        occ_net.setdefault((2, ix, iy), set()).add(owner)
+                        for _rlid in route_lids_fg:
+                            occ_net.setdefault((_rlid, ix, iy), set()).add(owner)
         r_hole_blk = (v.hole_d + via_hole) / 2.0 + MIN_HOLE_GAP_MIL
         rc_h = int(math.ceil(r_hole_blk / fg))
         for ox in range(-rc_v, rc_v + 1):
@@ -662,18 +667,18 @@ def _rescue_unrouted_fine_grid_once(
     pad_buckets: dict[tuple[int, int], list[PcbPad]] = {}
     trk_buckets: dict[tuple[int, int, int], list[TrackSpec]] = {}
     via_buckets: dict[tuple[int, int], list[ViaSpec]] = {}
-    keepout_rects: dict[int, list[tuple[float, float, float, float]]] = {1: [], 2: []}
+    keepout_rects: dict[int, list[tuple[float, float, float, float]]] = {lid: [] for lid in route_lids_fg}
 
     for cx1, cy1, cx2, cy2 in pcb.cutouts:
-        keepout_rects[1].append((cx1 - 12.0, cy1 - 12.0, cx2 + 12.0, cy2 + 12.0))
-        keepout_rects[2].append((cx1 - 12.0, cy1 - 12.0, cx2 + 12.0, cy2 + 12.0))
+        for _rlid in route_lids_fg:
+            keepout_rects[_rlid].append((cx1 - 12.0, cy1 - 12.0, cx2 + 12.0, cy2 + 12.0))
     for hx1, hy1, hx2, hy2 in pcb.footprint_holes:
-        keepout_rects[1].append((hx1 - 12.5, hy1 - 12.5, hx2 + 12.5, hy2 + 12.5))
-        keepout_rects[2].append((hx1 - 12.5, hy1 - 12.5, hx2 + 12.5, hy2 + 12.5))
+        for _rlid in route_lids_fg:
+            keepout_rects[_rlid].append((hx1 - 12.5, hy1 - 12.5, hx2 + 12.5, hy2 + 12.5))
     for reg in pcb.regions:
         if any(pt.upper() in {"TRACK", "ALL"} for pt in reg.prohibit_types):
             rb = reg.bbox
-            for tl in ((1, 2) if reg.layer_id == 12 else ((reg.layer_id,) if reg.layer_id in {1, 2} else ())):
+            for tl in (route_lids_fg if reg.layer_id == 12 else ((reg.layer_id,) if reg.layer_id in route_lids_set else ())):
                 keepout_rects[tl].append((rb[0] - 5.0, rb[1] - 5.0, rb[2] + 5.0, rb[3] + 5.0))
 
     def _br_s(lo: float, hi: float) -> range:
@@ -771,11 +776,11 @@ def _rescue_unrouted_fine_grid_once(
             ))
         allowed_lids: set[int] | None = None
         if plan_layers and net in plan_layers:
-            cand_lids = {lay_idx + 1 for lay_idx in plan_layers[net]} & {1, 2}
+            cand_lids = {lay_idx + 1 for lay_idx in plan_layers[net]} & route_lids_set
             if cand_lids:
                 allowed_lids = cand_lids
-        s_lids = (1, 2) if pa.layer_id == 12 else ((2,) if pa.layer_id == 2 else (1,))
-        g_lids = (1, 2) if pb.layer_id == 12 else ((2,) if pb.layer_id == 2 else (1,))
+        s_lids = route_lids_fg if pa.layer_id == 12 else ((2,) if pa.layer_id == 2 else (1,))
+        g_lids = route_lids_fg if pb.layer_id == 12 else ((2,) if pb.layer_id == 2 else (1,))
         if allowed_lids is not None:
             s_lids = tuple(lid for lid in s_lids if lid in allowed_lids)
             g_lids = tuple(lid for lid in g_lids if lid in allowed_lids)
@@ -999,22 +1004,24 @@ def _rescue_unrouted_fine_grid_once(
                         if vxy not in _hv_blk:
                             vocc = _v_get(vxy)
                             if not vocc or (len(vocc) == 1 and net in vocc):
-                                olid = 2 if clid == 1 else 1
-                                if allowed_lids is not None and olid not in allowed_lids:
-                                    continue
-                                vnxt = (olid, cix, ciy)
-                                ok_v = vnxt in goal_nodes
-                                if not ok_v:
-                                    cf_v = _cf_cache.get(vnxt)
-                                    ok_v = cf_v if cf_v is not None else _cell_free(olid, cix, ciy)
-                                if ok_v:
-                                    ng_v = gc + 7.5
-                                    if ng_v < _g_get(vnxt, _inf):
-                                        g_r[vnxt] = ng_v
-                                        prev_r[vnxt] = cur
-                                        odx, ody = abs(cix - gx_avg), abs(ciy - gy_avg)
-                                        h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
-                                        _push(pq_r, (ng_v + h * 1.45, ng_v, vnxt))
+                                for olid in route_lids_fg:
+                                    if olid == clid:
+                                        continue
+                                    if allowed_lids is not None and olid not in allowed_lids:
+                                        continue
+                                    vnxt = (olid, cix, ciy)
+                                    ok_v = vnxt in goal_nodes
+                                    if not ok_v:
+                                        cf_v = _cf_cache.get(vnxt)
+                                        ok_v = cf_v if cf_v is not None else _cell_free(olid, cix, ciy)
+                                    if ok_v:
+                                        ng_v = gc + (8.0 if olid == 16 else 7.5)
+                                        if ng_v < _g_get(vnxt, _inf):
+                                            g_r[vnxt] = ng_v
+                                            prev_r[vnxt] = cur
+                                            odx, ody = abs(cix - gx_avg), abs(ciy - gy_avg)
+                                            h = (max(odx, ody) - min(odx, ody)) + min(odx, ody) * 1.4142
+                                            _push(pq_r, (ng_v + h * 1.45, ng_v, vnxt))
 
                     if found_nd is not None:
                         chain_nd: list[tuple[int, int, int]] = []
@@ -2540,11 +2547,22 @@ def synthesize_post_route_fanout_and_pours(
     # so multi-rail split power islands and optional AGND islands all receive vertical Dog-Bone & anchor vias!
     p_in = max(20.0, (fab_bp.edge_clearance_mil + 5.0) if fab_bp is not None else 30.0)
     full_poly = inset_board_polygon(pcb.board_outline, p_in, bbox=pcb.board_bbox)
-    eff_outer = (
-        str(outer_layer_gnd_pour).strip().lower()
-        if outer_layer_gnd_pour is not None
-        else (board_plan.outer_layer_gnd_pour if board_plan is not None else "both")
-    )
+    # v4.3: On 6+ layer boards with dual solid reference ground planes (L2_GND=15 & L5_GND=18),
+    # default outer_layer_gnd_pour to "none" (zero outer-layer copper islands, cleaner microstrip Z0,
+    # tight 3.94 mil return directly to L2/L5). Only pour outer layers on 2/4L or when explicitly requested.
+    has_dual_solid_gnd = is_6layer and (15 in copper_layers and 18 in copper_layers)
+    if outer_layer_gnd_pour is not None:
+        _raw_outer = str(outer_layer_gnd_pour).strip().lower()
+        eff_outer = ("none" if has_dual_solid_gnd else "both") if _raw_outer == "auto" else _raw_outer
+    elif board_plan is not None:
+        if getattr(board_plan, "outer_layer_gnd_pour_explicit", False):
+            eff_outer = str(board_plan.outer_layer_gnd_pour).strip().lower()
+        elif has_dual_solid_gnd:
+            eff_outer = "none"
+        else:
+            eff_outer = str(board_plan.outer_layer_gnd_pour or "both").strip().lower()
+    else:
+        eff_outer = "none" if has_dual_solid_gnd else "both"
     eff_l3_gnd = (
         bool(pour_l3_gnd)
         if pour_l3_gnd is not None
@@ -3265,12 +3283,110 @@ def synthesize_post_route_fanout_and_pours(
 
         pours = list(planned_pours)
 
+    # v4.3 Per-Island Zeroing Closure (Gaocheng Step 15 parity):
+    # Whenever outer-layer copper pours are active (2/4L or explicit outer pour) and rebuilt `POURED` islands
+    # exist on the board, scan every filled copper island: stitch legal GND vias into unanchored stitchable
+    # islands, and synthesize tight local `no-pours` (PROHIBIT COPPER/PLANE) regions to erase un-stitchable
+    # dead copper flakes & thin slivers cleanly on rebuild!
+    island_cleanup_regions: list[RegionSpec] = []
+    island_stitch_vias_added = 0
+    island_nopour_regions_added = 0
+    outer_poured_layers: set[int] = set()
+    if eff_outer in {"both", "top-only"}:
+        outer_poured_layers.add(1)
+    if eff_outer in {"both", "bottom-only"}:
+        outer_poured_layers.add(2)
+    if include_pours and getattr(pcb, "poured_islands", None):
+        clean_dam = 4.8 if is_6layer else 6.4
+        existing_cleanup_idx = 0
+        for isl in pcb.poured_islands:
+            lid_i = int(isl.layer_id)
+            net_i = (isl.net or "").strip().upper()
+            # Only clean islands on layers that still have a planned pour
+            if lid_i in {1, 2} and lid_i not in outer_poured_layers:
+                continue
+            ix1, iy1, ix2, iy2 = isl.bbox
+            w_i, h_i = isl.width_mil, isl.height_mil
+            # Count vias, pads, tracks anchoring this island
+            v_cnt = 0
+            for vx_c, vy_c, _vr_c, vn_c in via_records:
+                if (vn_c or "").strip().upper() != net_i:
+                    continue
+                if ix1 - 10.0 <= vx_c <= ix2 + 10.0 and iy1 - 10.0 <= vy_c <= iy2 + 10.0:
+                    if len(isl.polygon) < 3 or point_in_polygon(vx_c, vy_c, isl.polygon, eps=10.0):
+                        v_cnt += 1
+            if v_cnt > 0 and min(w_i, h_i) >= 20.0 and max(w_i, h_i) >= 80.0:
+                continue
+            p_cnt = sum(
+                1
+                for p_c in all_pads
+                if (p_c.net or "").strip().upper() == net_i
+                and p_c.layer_id in {lid_i, 12}
+                and ix1 - 10.0 <= p_c.x <= ix2 + 10.0
+                and iy1 - 10.0 <= p_c.y <= iy2 + 10.0
+            )
+            t_cnt = sum(
+                1
+                for t_c in tracks
+                if t_c.layer_id == lid_i
+                and (t_c.net or "").strip().upper() == net_i
+                and (
+                    (ix1 - 10.0 <= t_c.x1 <= ix2 + 10.0 and iy1 - 10.0 <= t_c.y1 <= iy2 + 10.0)
+                    or (ix1 - 10.0 <= t_c.x2 <= ix2 + 10.0 and iy1 - 10.0 <= t_c.y2 <= iy2 + 10.0)
+                )
+            )
+            is_sliver = min(w_i, h_i) < 20.0 or max(w_i, h_i) < 80.0
+            is_dead = v_cnt == 0 and p_cnt == 0 and t_cnt == 0
+            if not (is_dead or (v_cnt == 0 and lid_i in {1, 2}) or (is_sliver and v_cnt == 0)):
+                continue
+
+            stitched = False
+            if net_i == "GND" and not is_sliver and min(w_i, h_i) >= 22.0 and isl.area_sq_mil >= 350.0:
+                cx_i, cy_i = 0.5 * (ix1 + ix2), 0.5 * (iy1 + iy2)
+                probe_pts: list[tuple[float, float]] = [(cx_i, cy_i)]
+                for fx in (0.3, 0.5, 0.7):
+                    for fy in (0.3, 0.5, 0.7):
+                        probe_pts.append((ix1 + (ix2 - ix1) * fx, iy1 + (iy2 - iy1) * fy))
+                for px_i, py_i in probe_pts:
+                    if len(isl.polygon) >= 3 and not point_in_polygon(px_i, py_i, isl.polygon, eps=-2.0):
+                        continue
+                    rx_i, ry_i = round(px_i, 2), round(py_i, 2)
+                    if _via_legal(rx_i, ry_i, fan_vr, "GND", min_smd_dam=clean_dam):
+                        _record_fanout_via(ViaSpec(net="GND", x=rx_i, y=ry_i, via_d=fan_vd, hole_d=fan_hd), fan_vr)
+                        island_stitch_vias_added += 1
+                        stitch_vias_added += 1
+                        stitched = True
+                        break
+            if not stitched and p_cnt == 0 and v_cnt == 0 and t_cnt == 0:
+                # Erase un-stitchable dead island / thin sliver via tight local no-pour PROHIBIT region
+                existing_cleanup_idx += 1
+                pad_m = 1.5
+                reg_poly = [
+                    (round(ix1 - pad_m, 2), round(iy1 - pad_m, 2)),
+                    (round(ix2 + pad_m, 2), round(iy1 - pad_m, 2)),
+                    (round(ix2 + pad_m, 2), round(iy2 + pad_m, 2)),
+                    (round(ix1 - pad_m, 2), round(iy2 + pad_m, 2)),
+                ]
+                island_cleanup_regions.append(
+                    RegionSpec(
+                        layer_id=lid_i,
+                        polygon=reg_poly,
+                        prohibit_types=["COPPER", "PLANE"],
+                        name=f"CLEAN_ISLAND_L{lid_i}_{existing_cleanup_idx}",
+                        locked=True,
+                    )
+                )
+                island_nopour_regions_added += 1
+
     stats_out: dict[str, Any] = {
         "ep_thermal_vias_added": ep_vias_added,
         "dogbone_fanouts_added": dogbones_added,
         "split_island_vias_added": split_island_vias_added,
-        "perimeter_stitch_vias_added": stitch_vias_added - interior_stitch_added,
+        "perimeter_stitch_vias_added": stitch_vias_added - interior_stitch_added - island_stitch_vias_added,
         "interior_stitch_vias_added": interior_stitch_added,
+        "island_stitch_vias_added": island_stitch_vias_added,
+        "island_nopour_regions_added": island_nopour_regions_added,
+        "outer_layer_gnd_pour_effective": eff_outer,
         "pour_zones_created": len(pours),
         "plane_pads_total": plane_pads_total,
         "plane_pads_connected": plane_pads_connected,
@@ -3283,6 +3399,7 @@ def synthesize_post_route_fanout_and_pours(
         "fanout_tracks": fanout_tracks,
         "fanout_vias": fanout_vias,
         "pours": pours,
+        "cleanup_regions": island_cleanup_regions,
         "stats": stats_out,
     }
 
@@ -3567,17 +3684,44 @@ def run_pcb_route_file(
     plan_net_names_upper = {r.name.upper() for r in board_plan.nets} if board_plan else set()
     poured_gnd_route = select_poured_gnd_nets(all_pads_route, pcb.pours)
     primary_4l_pwr = _select_primary_4l_power_net(all_pads_route) if is_4layer else None
-    plane_nets_overridden = bool(
+    plane_net_overrides = sorted(
         plan_net_names_upper & (poured_gnd_route | ({primary_4l_pwr.upper()} if primary_4l_pwr else set()))
     )
+    plane_nets_overridden = bool(plane_net_overrides)
     use_4l_plane_fanout = is_4layer and with_fanout_and_pour and not plane_nets_overridden
+    plane_fanout_disabled_reason: str | None = None
+    if not use_4l_plane_fanout:
+        if not is_4layer:
+            plane_fanout_disabled_reason = "stackup_has_fewer_than_4_layers"
+        elif not with_fanout_and_pour:
+            plane_fanout_disabled_reason = "with_fanout_and_pour_disabled (--no-pour)"
+        elif plane_nets_overridden:
+            plane_fanout_disabled_reason = (
+                f"board_plan.nets explicitly overrides plane net(s): {', '.join(plane_net_overrides)}"
+            )
+
+    # v4.3 1-second Pre-Flight Pad-Escape Feasibility Gate (run BEFORE spending minutes in Freerouting!)
+    if board_plan is not None and (launch_conflicts := _centered_launch_conflicts(pcb, board_plan)):
+        return {
+            "ok": False,
+            "stage": "pad-escape-feasibility",
+            "engine": engine,
+            "plane_fanout_disabled_reason": plane_fanout_disabled_reason,
+            "launch_conflicts": launch_conflicts,
+            "error": (
+                "Pre-flight pad-escape feasibility failed before routing: explicit track minima cannot leave "
+                "these centered pads at the plan clearance. Review net min_width_mil / clearance or local fanout before retrying."
+            ),
+        }
 
     def _valid_pre_xtal(clr_val: float) -> tuple[list[TrackSpec], set[str]]:
-        raw_x = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0, min_clearance_mil=max(6.0, clr_val))
+        xtal_w_req = 6.0 if is_6plus_route else 10.0
+        xtal_clr_req_v = max(4.0, clr_val) if is_6plus_route else max(6.0, clr_val)
+        raw_x = synthesize_an2867_crystal_tracks(pcb, width_mil=xtal_w_req, min_clearance_mil=xtal_clr_req_v)
         plan_l = {r.name: set(r.layers) for r in board_plan.nets} if board_plan else {}
         plan_w = {r.name: r.min_width_mil for r in board_plan.nets} if board_plan else {}
         fab_x = board_plan.fabrication if board_plan else None
-        pad_clr_x = max(5.99, clr_val) if fab_x is not None else 3.8
+        pad_clr_x = max(4.0 if is_6plus_route else 5.99, clr_val) if fab_x is not None else 3.8
         by_xn: dict[str, list[TrackSpec]] = {}
         for sg in raw_x:
             by_xn.setdefault(sg.net, []).append(sg)
@@ -3990,7 +4134,13 @@ def run_pcb_route_file(
                 vh_r = max(12.1, fab_r.min_drill_mil) if fab_r else 12.1
                 vd_r = max(24.2, vh_r + 2 * fab_r.min_annular_ring_mil) if fab_r else 24.2
             pl_r = (
-                {r.name: ({lay - 1 for lay in r.layers if lay in {1, 2}} or {0, 1}) for r in board_plan.nets}
+                {
+                    r.name: (
+                        {lay - 1 for lay in r.layers if lay in ({1, 2, 16} if is_6plus_route else {1, 2})}
+                        or ({0, 1, 15} if is_6plus_route else {0, 1})
+                    )
+                    for r in board_plan.nets
+                }
                 if board_plan
                 else None
             )
@@ -4944,6 +5094,7 @@ def run_pcb_route_file(
                 )
 
             fr_pours: list[PourSpec] = []
+            fr_cleanup_regions: list[RegionSpec] = []
             fr_pour_stats: dict[str, Any] = {}
             if with_fanout_and_pour:
                 fp_post = synthesize_post_route_fanout_and_pours(
@@ -4958,6 +5109,7 @@ def run_pcb_route_file(
                 all_fr_tracks.extend(fp_post["fanout_tracks"])
                 all_fr_vias.extend(fp_post["fanout_vias"])
                 fr_pours = fp_post["pours"]
+                fr_cleanup_regions = list(fp_post.get("cleanup_regions") or ())
                 fr_pour_stats = {
                     **fp_post["stats"],
                     "ep_thermal_vias_added": pre_ep_stats.get("ep_thermal_vias_added", 0) + fp_post["stats"].get("ep_thermal_vias_added", 0),
@@ -5074,6 +5226,7 @@ def run_pcb_route_file(
                 tracks=all_fr_tracks,
                 vias=dedup_fr_vias,
                 pours=fr_pours,
+                regions=fr_cleanup_regions,
                 fab_rules=fab_rules_patch,
             )
             written_fr = write_pcb_patch(project_path, patch_fr, out_path=out_path, target_pcb_uuid=pcb.uuid)
@@ -5116,6 +5269,7 @@ def run_pcb_route_file(
                 "length_groups_tuned": length_groups_tuned_fr,
                 "hs_companion_return_vias": hs_companion_stats,
                 "post_route_fanout_and_pours": fr_pour_stats,
+                "plane_fanout_disabled_reason": plane_fanout_disabled_reason,
                 "board_plan_check": plan_check if board_plan else None,
                 "pre_route_congestion": {
                     "congestion_score": pre_cong["congestion_score"],
@@ -5129,19 +5283,15 @@ def run_pcb_route_file(
                 "zero_track_nets": unr_check["zero_track_nets"],
             }
 
-    if board_plan is not None and (launch_conflicts := _centered_launch_conflicts(pcb, board_plan)):
-        return {
-            "ok": False, "stage": "pad-escape-feasibility", "engine": "builtin",
-            "launch_conflicts": launch_conflicts,
-            "error": "Explicit track minima cannot leave these centered pads at the plan clearance. Review the placement and a separately qualified local fanout before retrying.",
-        }
-
     # v1.2.0 Industrial 4-Layer Order: Fan out plane power/GND pads FIRST on empty copper (100% connection,
     # LQFP inward-belly fanout keeps outer perimeter open), then route signals cleanly around those fanouts!
     pre_fanout_tracks: list[TrackSpec] = []
     pre_fanout_vias: list[ViaSpec] = []
     pre_fanout_stats: dict[str, Any] = {}
     use_4l_plane_fanout_builtin = is_4layer and with_fanout_and_pour and (board_plan is None or not board_plan.nets)
+    plane_fanout_disabled_reason_bi = plane_fanout_disabled_reason
+    if not use_4l_plane_fanout_builtin and plane_fanout_disabled_reason_bi is None and board_plan is not None and board_plan.nets:
+        plane_fanout_disabled_reason_bi = "builtin_router_disabled_plane_fanout_because_board_plan_nets_present"
     do_pre_plane_fanout = use_4l_plane_fanout_builtin
     if do_pre_plane_fanout:
         # Preserve only pad-valid pitch-adaptive AN2867 crystal tracks as obstacles during pre-route plane fanout
@@ -5173,6 +5323,7 @@ def run_pcb_route_file(
     all_tracks = pre_fanout_tracks + user_locked_tracks + [t for t in r_res["tracks"] if t.net not in user_locked_nets]
     all_vias = pre_fanout_vias + user_locked_vias + [v for v in r_res["vias"] if v.net not in user_locked_nets]
     pours: list[PourSpec] = []
+    bi_cleanup_regions: list[RegionSpec] = []
     pour_stats: dict[str, Any] = {}
 
     if with_fanout_and_pour and board_plan is not None and not use_4l_plane_fanout_builtin:
@@ -5190,6 +5341,7 @@ def run_pcb_route_file(
             all_tracks.extend(fp_bp["fanout_tracks"])
             all_vias.extend(fp_bp["fanout_vias"])
             pours = fp_bp["pours"]
+            bi_cleanup_regions = list(fp_bp.get("cleanup_regions") or ())
             pour_stats = {**fp_bp["stats"], "explicit_copper_routing": True}
         else:
             if any(p.net == "GND" for c in pcb.components.values() for p in c.pads):
@@ -5215,6 +5367,7 @@ def run_pcb_route_file(
         all_tracks.extend(fp_res["fanout_tracks"])
         all_vias.extend(fp_res["fanout_vias"])
         pours = fp_res["pours"]
+        bi_cleanup_regions = list(fp_res.get("cleanup_regions") or ())
         pour_stats = {
             **fp_res["stats"],
             "ep_thermal_vias_added": pre_fanout_stats.get("ep_thermal_vias_added", 0) + fp_res["stats"].get("ep_thermal_vias_added", 0),
@@ -5268,6 +5421,7 @@ def run_pcb_route_file(
         tracks=all_tracks,
         vias=all_vias,
         pours=pours,
+        regions=bi_cleanup_regions,
         fab_rules=fab_rules_bi,
     )
     from .provenance import check_artifact_freshness, record_build_provenance
@@ -5329,6 +5483,7 @@ def run_pcb_route_file(
         "companion_gnd_vias_added": r_res["companion_gnd_vias_added"],
         "diff_pairs_tuned": r_res["diff_pairs_tuned"],
         "post_route_fanout_and_pours": pour_stats,
+        "plane_fanout_disabled_reason": plane_fanout_disabled_reason_bi,
     }
     return out_payload
 
@@ -5418,6 +5573,7 @@ def run_pcb_pour_file(
         tracks=fp_res["fanout_tracks"],
         vias=fp_res["fanout_vias"],
         pours=fp_res["pours"],
+        regions=list(fp_res.get("cleanup_regions") or ()),
         fab_rules=fab_sync,
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=pcb.uuid)

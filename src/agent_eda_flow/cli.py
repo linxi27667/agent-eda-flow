@@ -151,7 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--corner-radius-mil", type=float, default=0.0, help="Optional rounded board corner radius in mil (e.g. 157.5 = 4.0mm)")
     p_plc.add_argument("--compact", action="store_true", help="Enable tight high-density passive spacing and minimal board footprint")
     p_plc.add_argument("--dual-side", action="store_true", help="Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)")
+    p_plc.add_argument("--single-side", action="store_true", help="Explicitly reset non-bottom-anchored Bottom SMD components back to Top layer 1")
     p_plc.add_argument("--decongest", action="store_true", help="Run post-place fine-pitch moat decongestion pass")
+    p_plc.add_argument("--allow-nudge-anchors", action="store_true", help="Allow --decongest to nudge locked anchor parts out of fine-pitch escape moats")
     p_plc.add_argument("--json", action="store_true")
 
     p_rt = sub.add_parser("pcb-route", help="Rule-driven multi-layer (2L/4L/6L/8L+) router via built-in 45-deg Steiner A*, headless Freerouting, or hybrid (NO EasyEDA native autorouter)")
@@ -197,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_pr.add_argument("--out", default=None, help="Optional output file path")
     p_pr.add_argument("--plan", default=None, help="Optional board-plan.json (honors custom pours, stitching, auto_split_power, outer_layer_gnd_pour, pour_l3_gnd)")
-    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none"], default=None, help="Outer-layer GND pour policy (default: both or from --plan)")
+    p_pr.add_argument("--outer-gnd-pour", choices=["both", "top-only", "bottom-only", "none", "auto"], default=None, help="Outer-layer GND pour policy (default: none on 6L+ with L2/L5 solid GND, both on 2/4L, or from --plan)")
     p_pr.add_argument("--no-l3-gnd-pour", action="store_true", help="Disable L3 (Inner2) GND shield pour on 6L+ boards")
     p_pr.add_argument("--interior-pitch", type=float, default=None, help="Interior GND stitching via grid pitch in mil (default: auto 180 mil 6L+ / 260 mil 4L; 0 disables)")
     p_pr.add_argument("--fineness", type=int, default=3, help="EasyEDA Pro POUR fineness (default: 3, avoids micro-sliver copper islands)")
@@ -653,7 +655,9 @@ def main(argv: list[str] | None = None) -> int:
             corner_radius_mil=float(args.corner_radius_mil or 0.0),
             compact=bool(args.compact),
             dual_side=bool(args.dual_side),
+            single_side=bool(args.single_side),
             decongest=bool(args.decongest),
+            allow_nudge_anchors=bool(args.allow_nudge_anchors),
         )
         print(json.dumps(pl_res, ensure_ascii=False, indent=2))
         return 0 if pl_res.get("ok") else 1

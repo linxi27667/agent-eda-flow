@@ -384,7 +384,7 @@ def _run_task_gemini(
 def _expected_case2_review(r: dict) -> bool:
     summary = r["executive_summary"]
     return (r["verdict"] == "FAIL" and not r["passed"] and summary["pcb_errors"] == 0
-            and summary["physics_errors"] == 0 and summary["signoff_errors"] == 7
+            and summary["physics_errors"] == 0 and summary["signoff_errors"] == 5
             and [c["rule_id"] for c in r["checks"] if c["verdict"] != "PASS"] == ["fourth_order_signoff"])
 
 

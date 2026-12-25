@@ -459,6 +459,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         "HV_RELAY_BARRIER_",
         "M3_BODY_KEEPOUT_",
         "M3_ANTIBURR_",
+        "CLEAN_ISLAND_",
     )
     rm_tracks = set(patch.remove_track_ids or ())
     rm_vias = set(patch.remove_via_ids or ())

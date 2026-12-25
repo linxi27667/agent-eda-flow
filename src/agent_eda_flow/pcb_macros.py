@@ -1259,6 +1259,7 @@ def estimate_compact_board_size_mil(
     """Estimate compact Carbon-grade landscape board dimensions (mil) from real footprint areas."""
     total_area = 0.0
     passive_area = 0.0
+    fine_pitch_escape_area = 0.0
     for c in pcb.components.values():
         b = _exact_bbox(c, c.x, c.y, c.angle)
         w = max(40.0 if compact else 55.0, b[2] - b[0])
@@ -1268,12 +1269,30 @@ def estimate_compact_board_size_mil(
         total_area += a
         if len(c.pads) == 2 and not any(p.layer_id == 12 or p.hole_d > 0.1 for p in c.pads):
             passive_area += a
+        # Fine-pitch QFN/QFP/BGA (>= 32 pins) requires a dedicated escape moat + routing fanout apron
+        # so `--compact` never crushes dense SoC/driver boards below physical routability!
+        if len(c.pads) >= 32:
+            smd_p = [p for p in c.pads if p.layer_id in {1, 2} and not (p.width >= 70.0 and p.height >= 70.0)]
+            min_pitch = 999.0
+            for i_p in range(min(len(smd_p), 48)):
+                pa = smd_p[i_p]
+                for j_p in range(i_p + 1, min(len(smd_p), 48)):
+                    pb = smd_p[j_p]
+                    d_p = math.hypot(pa.x - pb.x, pa.y - pb.y)
+                    if 1.0 < d_p < min_pitch:
+                        min_pitch = d_p
+            if min_pitch <= 22.0:  # <= ~0.55 mm fine-pitch QFP/QFN
+                moat_expand = 380.0 if (min_pitch <= 16.0 or len(c.pads) >= 80) else 220.0
+                fine_pitch_escape_area += (w + 2.0 * moat_expand) * (h + 2.0 * moat_expand)
     eff_area = total_area - (0.45 * passive_area if dual_side else 0.0)
     arch = discover_pcb_architecture(pcb)
     n = len(pcb.components)
     if compact:
         fill_mult = (1.40 if dual_side else 1.75) if n >= 80 else (1.55 if dual_side else 1.95)
-        target_area = max(eff_area * fill_mult, 400_000.0)
+        escape_floor = fine_pitch_escape_area * (1.85 if dual_side else 2.20) + (
+            (1_600_000.0 if dual_side else 2_100_000.0) if fine_pitch_escape_area > 0.0 else 0.0
+        )
+        target_area = max(eff_area * fill_mult, escape_floor, 400_000.0)
         bx1_c, by1_c, bx2_c, by2_c = pcb.board_bbox
         cur_w_c, cur_h_c = bx2_c - bx1_c, by2_c - by1_c
         if cur_w_c >= 400.0 and cur_h_c >= 400.0 and 0.5 <= (cur_w_c / cur_h_c) <= 2.0:
@@ -3788,6 +3807,7 @@ def synthesize_carbon_board_plan(
     return {
         "schema": "agent-eda-flow/board-plan/v1",
         "stackup": chosen_stackup,
+        "outer_layer_gnd_pour": ("none" if is_6l else "both"),
         "fabrication": fab,
         "anchors": anchors,
         "proximity": proximity,

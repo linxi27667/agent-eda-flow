@@ -238,13 +238,162 @@ def audit_split_plane_seam_crossings(
     return crossings
 
 
+def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone-chain 2D convex hull in CCW order."""
+    uniq = sorted({(round(p[0], 3), round(p[1], 3)) for p in pts})
+    if len(uniq) <= 2:
+        return uniq
+
+    def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in uniq:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _poly_area(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    acc = 0.0
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def _padded_hull_polygon(
+    pts: list[tuple[float, float]],
+    margin: float,
+    clip_bbox: tuple[float, float, float, float],
+) -> list[tuple[float, float]]:
+    """Expand a point cloud into an octilinear-padded convex hull clipped to board inset."""
+    cx1, cy1, cx2, cy2 = clip_bbox
+    d_diag = margin * 0.7071
+    expanded: list[tuple[float, float]] = []
+    for px, py in pts:
+        for ox, oy in (
+            (margin, 0.0), (-margin, 0.0), (0.0, margin), (0.0, -margin),
+            (d_diag, d_diag), (-d_diag, d_diag), (d_diag, -d_diag), (-d_diag, -d_diag),
+        ):
+            expanded.append(
+                (
+                    round(min(cx2, max(cx1, px + ox)), 2),
+                    round(min(cy2, max(cy1, py + oy)), 2),
+                )
+            )
+    return _convex_hull_2d(expanded)
+
+
+def _de_pinch_island_rect(
+    pcb: ParsedPcb,
+    net: str,
+    sx1: float,
+    sy1: float,
+    sx2: float,
+    sy2: float,
+    own_pts: list[tuple[float, float]],
+    clip_bbox: tuple[float, float, float, float],
+    chamfer: float = 25.0,
+    clearance_mil: float = 12.0,
+) -> tuple[list[tuple[float, float]], list[dict[str, Any]]]:
+    """Adjust chamfered-rect island edges so foreign vias/THT pads never sit in EasyEDA's `<12 mil` outside pinch band."""
+    cx1, cy1, cx2, cy2 = clip_bbox
+    foreign_objs: list[tuple[float, float, float, str]] = []
+    for v in (*pcb.vias, *pcb.footprint_vias):
+        if v.net != net:
+            foreign_objs.append((v.x, v.y, v.via_d / 2.0, v.net or ""))
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.layer_id == 12 and p.net != net:
+                foreign_objs.append((p.x, p.y, max(p.width, p.height) / 2.0, p.net or ""))
+
+    def _pinch_count(poly: list[tuple[float, float]]) -> int:
+        n_p = len(poly)
+        cnt = 0
+        for fx, fy, fr, _fn in foreign_objs:
+            if point_in_polygon(fx, fy, poly):
+                continue
+            md = min(_seg_pt_dist(fx, fy, poly[k][0], poly[k][1], poly[(k + 1) % n_p][0], poly[(k + 1) % n_p][1]) for k in range(n_p))
+            if md < fr + clearance_mil:
+                cnt += 1
+        return cnt
+
+    def _owns_all(poly: list[tuple[float, float]]) -> bool:
+        return all(point_in_polygon(ox, oy, poly, eps=4.0) for ox, oy in own_pts)
+
+    x1, y1, x2, y2 = sx1, sy1, sx2, sy2
+    adjustments: list[dict[str, Any]] = []
+    for _pass in range(4):
+        poly = _chamfered_rect(x1, y1, x2, y2, chamfer=chamfer)
+        n_p = len(poly)
+        pinched: list[tuple[float, float, float, float, str]] = []
+        for fx, fy, fr, fnet in foreign_objs:
+            if point_in_polygon(fx, fy, poly):
+                continue
+            md = min(_seg_pt_dist(fx, fy, poly[k][0], poly[k][1], poly[(k + 1) % n_p][0], poly[(k + 1) % n_p][1]) for k in range(n_p))
+            if md < fr + clearance_mil:
+                pinched.append((fx, fy, fr, md, fnet))
+        if not pinched:
+            break
+        cur_cnt = len(pinched)
+        # Try expanding or retracting the nearest edge to either cleanly enclose the foreign via (native anti-pad)
+        # or cleanly push the edge > 12 mil outside it, accepting whichever strictly reduces total pinch count!
+        best_box: tuple[float, float, float, float] | None = None
+        best_cnt = cur_cnt
+        best_note = ""
+        fx0, fy0, fr0, _md0, fnet0 = pinched[0]
+        enclose_pad = fr0 + 8.0
+        retract_pad = fr0 + clearance_mil + 2.5
+        edge_cands: list[tuple[str, float, float, float, float]] = []
+        if fy0 <= y1 + fr0 + clearance_mil:
+            edge_cands.append(("expand_south", x1, max(cy1, fy0 - enclose_pad), x2, y2))
+            edge_cands.append(("retract_south", x1, min(y2 - 60.0, fy0 + retract_pad), x2, y2))
+        if fy0 >= y2 - fr0 - clearance_mil:
+            edge_cands.append(("expand_north", x1, y1, x2, min(cy2, fy0 + enclose_pad)))
+            edge_cands.append(("retract_north", x1, y1, x2, max(y1 + 60.0, fy0 - retract_pad)))
+        if fx0 <= x1 + fr0 + clearance_mil:
+            edge_cands.append(("expand_west", max(cx1, fx0 - enclose_pad), y1, x2, y2))
+            edge_cands.append(("retract_west", min(x2 - 60.0, fx0 + retract_pad), y1, x2, y2))
+        if fx0 >= x2 - fr0 - clearance_mil:
+            edge_cands.append(("expand_east", x1, y1, min(cx2, fx0 + enclose_pad), y2))
+            edge_cands.append(("retract_east", x1, y1, max(x1 + 60.0, fx0 - retract_pad), y2))
+
+        for label, bx1c, by1c, bx2c, by2c in edge_cands:
+            if bx2c - bx1c < 50.0 or by2c - by1c < 50.0:
+                continue
+            cand_poly = _chamfered_rect(bx1c, by1c, bx2c, by2c, chamfer=chamfer)
+            if not _owns_all(cand_poly):
+                continue
+            cc = _pinch_count(cand_poly)
+            if cc < best_cnt:
+                best_cnt = cc
+                best_box = (bx1c, by1c, bx2c, by2c)
+                best_note = f"{label} for {fnet0}@({fx0:.1f},{fy0:.1f})"
+        if best_box is None:
+            break
+        x1, y1, x2, y2 = best_box
+        adjustments.append({"net": net, "action": best_note, "pinches_after": best_cnt})
+    return _chamfered_rect(x1, y1, x2, y2, chamfer=chamfer), adjustments
+
+
 def plan_split_power_planes(
     pcb: ParsedPcb,
     *,
     power_layer_id: int | None = None,
     min_pads: int = 6,
     island_margin_mil: float = 55.0,
-    max_secondary_area_ratio: float = 0.68,
+    max_secondary_area_ratio: float = 0.35,
     include_agnd_island: bool = False,
     agnd_layer_id: int | None = None,
     explicit_secondary_nets: list[str] | None = None,
@@ -253,10 +402,11 @@ def plan_split_power_planes(
 ) -> dict[str, Any]:
     """Synthesize multi-rail partitioned power-plane `PourSpec`s using EasyEDA Pro V4 `POUR.order` priority.
 
-    The dominant main power rail fills the background (`order = 6`, clean 4-corner rect clipped to board
-    outline), while localized secondary power domains (`VBUS_5V`, `AVCC_5V_AUD`, `VDDA_3V3_AUD`, `1V8`,
-    `24V`, etc.) receive chamfered high-priority (`order = 0..4`) copper islands sorted smallest-area-first
-    so EasyEDA Pro V4 natively subtracts higher-priority islands with exact DRC clearance and zero shorts.
+    The dominant main power rail fills the background (`order = N+2`, clean board-clipped contour),
+    while localized secondary power domains (`VBUS_5V`, `AVCC_5V_AUD`, `VDDA_3V3_AUD`, `1V8`, `24V`, etc.)
+    receive tight local convex-hull or chamfered high-priority (`order = 0..N-1`) copper islands sorted
+    smallest-area-first so secondary rails NEVER blindly blanket the primary power rail with an oversized
+    bounding box, and island boundaries auto-avoid `< 12 mil` foreign-via half-edge DRC pinch traps.
     """
     cu_layers = active_copper_layers(pcb)
     is_6plus = len(cu_layers) >= 6 or 17 in cu_layers
@@ -267,14 +417,16 @@ def plan_split_power_planes(
     board_area = max(1.0, (bx2 - bx1) * (by2 - by1))
     clip_x1, clip_y1 = bx1 + edge_inset_mil, by1 + edge_inset_mil
     clip_x2, clip_y2 = bx2 - edge_inset_mil, by2 - edge_inset_mil
+    clip_bbox = (clip_x1, clip_y1, clip_x2, clip_y2)
     full_poly = inset_board_polygon(pcb.board_outline, edge_inset_mil, bbox=pcb.board_bbox)
 
-    # Gather pads per power/ground rail
+    # Gather pads per power/ground rail + routed track lengths per rail
     rail_pads: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
     for comp in pcb.components.values():
         for pad in comp.pads:
             if pad.net:
                 rail_pads[pad.net].append((pad.x, pad.y))
+    tracks_per_net: dict[str, int] = collections.Counter(t.net for t in pcb.tracks if t.net)
 
     explicit_set = {n.strip().upper() for n in (explicit_secondary_nets or ()) if n.strip()}
     candidates: list[dict[str, Any]] = []
@@ -285,13 +437,20 @@ def plan_split_power_planes(
         ys = [p[1] for p in pts]
         rx1, ry1 = max(clip_x1, min(xs) - island_margin_mil), max(clip_y1, min(ys) - island_margin_mil)
         rx2, ry2 = min(clip_x2, max(xs) + island_margin_mil), min(clip_y2, max(ys) + island_margin_mil)
-        area_ratio = ((rx2 - rx1) * (ry2 - ry1)) / board_area
+        rect_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
+        hull_poly = _padded_hull_polygon(pts, island_margin_mil, clip_bbox) if len(pts) >= 3 else []
+        hull_area = _poly_area(hull_poly) if len(hull_poly) >= 3 else rect_area
+        use_hull = len(hull_poly) >= 3 and hull_area < 0.78 * rect_area
+        eff_area = hull_area if use_hull else rect_area
+        area_ratio = eff_area / board_area
         candidates.append(
             {
                 "net": net,
                 "pad_count": len(pts),
                 "bbox_mil": (round(rx1, 2), round(ry1, 2), round(rx2, 2), round(ry2, 2)),
-                "area_sq_mil": round((rx2 - rx1) * (ry2 - ry1), 1),
+                "rect_area_ratio": round(rect_area / board_area, 3),
+                "hull_poly": hull_poly if use_hull else None,
+                "area_sq_mil": round(eff_area, 1),
                 "area_ratio": round(area_ratio, 3),
                 "pts": pts,
             }
@@ -309,6 +468,7 @@ def plan_split_power_planes(
         }
 
     primary = candidates[0]
+    primary_pts = list(primary["pts"])
     secondaries: list[dict[str, Any]] = []
     skipped_rails: list[dict[str, Any]] = []
     for cand in candidates[1:]:
@@ -316,9 +476,47 @@ def plan_split_power_planes(
         if not is_explicit and cand["pad_count"] < min_pads:
             skipped_rails.append({"net": cand["net"], "pad_count": cand["pad_count"], "reason": f"pad_count < {min_pads} (better routed as wide trace)"})
             continue
+        # Prevent a sprawling secondary rail bbox from blindly blanketing the primary power plane!
         if not is_explicit and cand["area_ratio"] > max_secondary_area_ratio:
-            skipped_rails.append({"net": cand["net"], "pad_count": cand["pad_count"], "area_ratio": cand["area_ratio"], "reason": "spans > 68% of board (overlaps primary plane too broadly; declare explicit custom polygon if needed)"})
+            tr_cnt = tracks_per_net.get(cand["net"], 0)
+            skipped_rails.append(
+                {
+                    "net": cand["net"],
+                    "pad_count": cand["pad_count"],
+                    "area_ratio": cand["area_ratio"],
+                    "routed_tracks": tr_cnt,
+                    "reason": (
+                        f"spans {cand['area_ratio'] * 100:.1f}% > {max_secondary_area_ratio * 100:.0f}% of board "
+                        "(avoiding blind rectangle blanking over primary plane; route as wide trace or pass explicit custom polygon)"
+                    ),
+                }
+            )
             continue
+        # Also block ANY auto secondary polygon that blankets >= 1 primary rail pad (unless explicit):
+        # when the primary power rail is connected by local plane-fanout vias (skip_poured_power_nets=True),
+        # even a single primary pad covered by a higher-priority secondary island (order < primary.order)
+        # loses access to the primary power plane and triggers a native EasyEDA Connection Error!
+        if not is_explicit and primary_pts:
+            test_poly = (
+                cand["hull_poly"]
+                if cand["hull_poly"] is not None
+                else _chamfered_rect(*cand["bbox_mil"], chamfer=25.0)
+            )
+            blanketed = sum(1 for px, py in primary_pts if point_in_polygon(px, py, test_poly))
+            if blanketed >= 1:
+                skipped_rails.append(
+                    {
+                        "net": cand["net"],
+                        "pad_count": cand["pad_count"],
+                        "area_ratio": cand["area_ratio"],
+                        "primary_pads_blanketed": blanketed,
+                        "reason": (
+                            f"polygon would blanket {blanketed}/{len(primary_pts)} primary '{primary['net']}' pad(s) "
+                            "(skipped to prevent primary power plane Connection Errors)"
+                        ),
+                    }
+                )
+                continue
         secondaries.append(cand)
 
     # Sort secondary islands smallest-area-first so smaller clean islands get lower `order` (higher priority)
@@ -327,9 +525,18 @@ def plan_split_power_planes(
 
     pours: list[PourSpec] = []
     island_reports: list[dict[str, Any]] = []
+    boundary_adjustments: list[dict[str, Any]] = []
     for idx_s, sec in enumerate(secondaries):
         sx1, sy1, sx2, sy2 = sec["bbox_mil"]
-        poly_s = _chamfered_rect(sx1, sy1, sx2, sy2, chamfer=25.0)
+        if sec["hull_poly"] is not None:
+            poly_s = list(sec["hull_poly"])
+            shape_kind = "local_convex_hull"
+        else:
+            poly_s, adj_s = _de_pinch_island_rect(
+                pcb, sec["net"], sx1, sy1, sx2, sy2, sec["pts"], clip_bbox, chamfer=25.0, clearance_mil=12.0
+            )
+            boundary_adjustments.extend(adj_s)
+            shape_kind = "chamfered_rect_depinched" if adj_s else "chamfered_rect"
         pname = f"POUR_L{power_layer_id}_{sec['net']}"
         pours.append(
             PourSpec(
@@ -349,6 +556,7 @@ def plan_split_power_planes(
                 "net": sec["net"],
                 "layer_id": power_layer_id,
                 "role": "secondary_island",
+                "shape": shape_kind,
                 "order": idx_s,
                 "pad_count": sec["pad_count"],
                 "area_ratio": sec["area_ratio"],
@@ -394,7 +602,10 @@ def plan_split_power_planes(
         ay1 = max(clip_y1, min(p[1] for p in apts) - island_margin_mil)
         ax2 = min(clip_x2, max(p[0] for p in apts) + island_margin_mil)
         ay2 = min(clip_y2, max(p[1] for p in apts) + island_margin_mil)
-        apoly = _chamfered_rect(ax1, ay1, ax2, ay2, chamfer=30.0)
+        apoly, adj_ag = _de_pinch_island_rect(
+            pcb, "AGND", ax1, ay1, ax2, ay2, apts, clip_bbox, chamfer=30.0, clearance_mil=12.0
+        )
+        boundary_adjustments.extend(adj_ag)
         aname = f"POUR_L{ag_lid}_AGND"
         pours.append(
             PourSpec(
@@ -418,7 +629,7 @@ def plan_split_power_planes(
         }
 
     seam_crossings = audit_split_plane_seam_crossings(pcb, [pr for pr in pours if pr.layer_id == power_layer_id])
-    boundary_pinch_risks = audit_pour_boundary_via_clearance(pcb, pours)
+    boundary_pinch_risks = audit_pour_boundary_via_clearance(pcb, pours, clearance_mil=12.0)
     return {
         "power_layer_id": power_layer_id,
         "primary_net": primary["net"],
@@ -428,6 +639,7 @@ def plan_split_power_planes(
         "agnd_island": agnd_island_info,
         "seam_crossings": seam_crossings,
         "seam_crossing_count": len(seam_crossings),
+        "boundary_adjustments": boundary_adjustments,
         "boundary_pinch_risks": boundary_pinch_risks[:25],
         "boundary_pinch_risk_count": len(boundary_pinch_risks),
         "pours": pours,

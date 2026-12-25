@@ -336,7 +336,7 @@ def test_visual_microscope_lens_bottom_mirror_and_zero_cdn_workbench():
             compact=True,
         )
         assert not rev["passed"] and rev["verdict"] == "FAIL"
-        assert rev["executive_summary"]["signoff_errors"] == 7
+        assert rev["executive_summary"]["signoff_errors"] == 5
         assert rev["executive_summary"]["pcb_errors"] == 0
         assert [c["rule_id"] for c in rev["checks"] if c["verdict"] != "PASS"] == ["fourth_order_signoff"]
         assert "executive_summary" in rev
