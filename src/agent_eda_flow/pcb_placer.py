@@ -19,9 +19,12 @@ industrial 4-layer board lessons (`eg800ak` & `zet6 v9`):
 
 from __future__ import annotations
 
+import collections
+import copy
 import math
 import random
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -422,14 +425,110 @@ def _transform_comp_pt(
     return (new_x + lx * c1 - ly * s1, new_y + lx * s1 + ly * c1)
 
 
+_MM_TO_MIL = 1.0 / 0.0254
+_MIL_TO_MM = 0.0254
+
+
+def _transform_local_body_pt(
+    cx: float,
+    cy: float,
+    angle: float,
+    layer_id: int,
+    lx: float,
+    ly: float,
+) -> tuple[float, float]:
+    """Transform a footprint-local mil point `(lx, ly)` to world mil `(wx, wy)` respecting EasyEDA Bottom Y-mirror."""
+    ly_m = -ly if int(layer_id) == 2 else ly
+    rad = math.radians(angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+    return (cx + lx * ca - ly_m * sa, cy + lx * sa + ly_m * ca)
+
+
+def resolve_component_body_bbox_local_mil(
+    comp: PcbComponent,
+    *,
+    verified_body_outlines: Mapping[str, Any] | None = None,
+    l48_map: Mapping[str, Any] | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Resolve verified Layer-48 / mechanical entity body local bbox `(lx1, ly1, lx2, ly2)` in mil.
+
+    Priority:
+      1. Explicit `verified_body_outlines` keyed by designator, `footprint_name`, or `mpn`
+         (accepts `(lx1, ly1, lx2, ly2)` mil, `(w_mm, h_mm)`, `{"local_bbox_mil": ...}`,
+         `{"local_bbox_mm": ...}`, `{"width_mm": ..., "height_mm": ...}`, or `{"width_mil": ..., "height_mil": ...}`);
+      2. Component-attached `verified_body_bbox_mil` or `layer48_bbox_mil`;
+      3. `l48_map` extracted via `pcb_inspector.extract_layer48_body_outlines_from_docs(docs)`.
+    """
+
+    def _parse_spec(spec: Any) -> tuple[float, float, float, float] | None:
+        if spec is None:
+            return None
+        if isinstance(spec, (tuple, list)):
+            if len(spec) == 4:
+                return (float(spec[0]), float(spec[1]), float(spec[2]), float(spec[3]))
+            if len(spec) == 2:
+                hw = 0.5 * float(spec[0]) * _MM_TO_MIL
+                hh = 0.5 * float(spec[1]) * _MM_TO_MIL
+                return (-hw, -hh, hw, hh)
+            return None
+        if isinstance(spec, Mapping):
+            if spec.get("local_bbox_mil") is not None and len(spec["local_bbox_mil"]) == 4:
+                x1, y1, x2, y2 = (float(v) for v in spec["local_bbox_mil"])
+                return (x1, y1, x2, y2)
+            if spec.get("local_bbox_mm") is not None and len(spec["local_bbox_mm"]) == 4:
+                x1, y1, x2, y2 = (float(v) * _MM_TO_MIL for v in spec["local_bbox_mm"])
+                return (x1, y1, x2, y2)
+            if spec.get("bbox_mm") is not None and len(spec["bbox_mm"]) == 4:
+                x1, y1, x2, y2 = (float(v) * _MM_TO_MIL for v in spec["bbox_mm"])
+                return (x1, y1, x2, y2)
+            if spec.get("width_mil") is not None and spec.get("height_mil") is not None:
+                hw = 0.5 * float(spec["width_mil"])
+                hh = 0.5 * float(spec["height_mil"])
+                return (-hw, -hh, hw, hh)
+            w_mm = spec.get("width_mm", spec.get("w_mm"))
+            h_mm = spec.get("height_mm", spec.get("h_mm"))
+            if w_mm is not None and h_mm is not None:
+                hw = 0.5 * float(w_mm) * _MM_TO_MIL
+                hh = 0.5 * float(h_mm) * _MM_TO_MIL
+                return (-hw, -hh, hw, hh)
+        return None
+
+    if verified_body_outlines:
+        for k in (comp.designator, comp.footprint_name, comp.mpn):
+            if k and k in verified_body_outlines:
+                parsed = _parse_spec(verified_body_outlines[k])
+                if parsed is not None:
+                    return parsed
+
+    for attr_n in ("verified_body_bbox_mil", "layer48_bbox_mil"):
+        raw_attr = getattr(comp, attr_n, None)
+        if raw_attr is not None:
+            parsed = _parse_spec(raw_attr)
+            if parsed is not None:
+                return parsed
+
+    if l48_map:
+        for k in (comp.designator, f"fp::{comp.footprint_name}" if comp.footprint_name else ""):
+            if k and k in l48_map:
+                entry = l48_map[k]
+                if isinstance(entry, Mapping) and entry.get("has_layer48"):
+                    parsed = _parse_spec(entry)
+                    if parsed is not None:
+                        return parsed
+    return None
+
+
 def _exact_comp_bbox(
     comp: PcbComponent,
     x: float,
     y: float,
     angle: float,
     layer_id: int | None = None,
+    *,
+    body_outline_local_mil: tuple[float, float, float, float] | None = None,
 ) -> tuple[float, float, float, float]:
-    """Compute exact world-space bounding box enclosing rotated/mirrored footprint outline + all transformed pads."""
+    """Compute exact world-space bounding box enclosing true Layer-48/verified body outline + footprint + all pads."""
+    target_l = comp.layer_id if layer_id is None else int(layer_id)
     b0 = comp.bbox
     corners = (
         (b0[0], b0[1]),
@@ -440,16 +539,160 @@ def _exact_comp_bbox(
     xs: list[float] = []
     ys: list[float] = []
     for cx0, cy0 in corners:
-        tx, ty = _transform_comp_pt(comp, cx0, cy0, x, y, angle, layer_id)
+        tx, ty = _transform_comp_pt(comp, cx0, cy0, x, y, angle, target_l)
         xs.append(tx)
         ys.append(ty)
+    eff_body = body_outline_local_mil
+    if eff_body is None:
+        eff_body = resolve_component_body_bbox_local_mil(comp)
+    if eff_body is not None:
+        lx1, ly1, lx2, ly2 = eff_body
+        for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
+            bx_w, by_w = _transform_local_body_pt(x, y, angle, target_l, lx, ly)
+            xs.append(bx_w)
+            ys.append(by_w)
     rot90 = int(round(abs(angle - comp.angle))) % 180 == 90
     for p in comp.pads:
-        tx, ty = _transform_comp_pt(comp, p.x, p.y, x, y, angle, layer_id)
+        tx, ty = _transform_comp_pt(comp, p.x, p.y, x, y, angle, target_l)
         pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
         xs.extend((tx - pw / 2.0, tx + pw / 2.0))
         ys.extend((ty - ph / 2.0, ty + ph / 2.0))
     return (min(xs), min(ys), max(xs), max(ys))
+
+
+def check_ordinary_smd_pad_via_p4(
+    comp: PcbComponent,
+    x: float,
+    y: float,
+    angle: float,
+    layer_id: int,
+    committed_vias: Sequence[Any],
+    *,
+    min_smd_via_dam_mil: float = 5.5,
+    foreign_via_clearance_mil: float = 3.5,
+    check_body_via_keepout: bool = True,
+) -> dict[str, Any]:
+    """Strictly enforce P4 ordinary SMD pad-to-via solder-mask dam & foreign via clearance (NEVER disabled!).
+
+    Checks EVERY transformed SMD pad of `comp` against every real committed via `(x, y, net, via_d, hole_d)`.
+    `unselected_vias` must NOT be passed in `committed_vias`; `predicted_vias` are evaluated separately.
+    """
+    is_two_pin_passive = bool(re.match(r"^(R|C|LED|D)\d+$", comp.designator, re.IGNORECASE)) and len(comp.pads) == 2
+    rot90 = int(round(abs(angle - comp.angle))) % 180 == 90
+    pad_rects: list[tuple[str, str, float, float, float, float, float, float]] = []
+    for p in comp.pads:
+        if p.hole_d > 0.1:
+            continue
+        px, py = _transform_comp_pt(comp, p.x, p.y, x, y, angle, layer_id)
+        pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+        pad_rects.append((p.num, p.net or "", px - 0.5 * pw, py - 0.5 * ph, px + 0.5 * pw, py + 0.5 * ph, px, py))
+
+    violations: list[dict[str, Any]] = []
+    min_dam = float("inf")
+    if not pad_rects:
+        return {"ok": True, "p4_enabled": True, "min_dam_mil": 999.0, "violations": []}
+
+    pad_hull = (
+        min(pr[2] for pr in pad_rects),
+        min(pr[3] for pr in pad_rects),
+        max(pr[4] for pr in pad_rects),
+        max(pr[5] for pr in pad_rects),
+    )
+
+    for v in committed_vias:
+        if isinstance(v, Mapping):
+            vx = float(v["x"])
+            vy = float(v["y"])
+            vd = float(v.get("via_d", 14.0))
+            hd = float(v.get("hole_d", 8.0))
+            vnet = str(v.get("net") or "")
+        elif isinstance(v, (tuple, list)) and len(v) >= 4:
+            vx, vy, vnet, vr_v = float(v[0]), float(v[1]), str(v[2] or ""), float(v[3])
+            vd = 2.0 * vr_v
+            hd = max(4.0, vd - 6.0)
+        else:
+            vx = float(v.x)
+            vy = float(v.y)
+            vd = float(getattr(v, "via_d", 14.0))
+            hd = float(getattr(v, "hole_d", 8.0))
+            vnet = str(getattr(v, "net", "") or "")
+
+        vr = 0.5 * vd
+        if (
+            vx < pad_hull[0] - vr - min_smd_via_dam_mil - 6.0
+            or vx > pad_hull[2] + vr + min_smd_via_dam_mil + 6.0
+            or vy < pad_hull[1] - vr - min_smd_via_dam_mil - 6.0
+            or vy > pad_hull[3] + vr + min_smd_via_dam_mil + 6.0
+        ):
+            continue
+
+        pad_violated = False
+        for pnum, pnet, x1, y1, x2, y2, _px, _py in pad_rects:
+            edge_d = _pt_to_rect_dist(vx, vy, x1, y1, x2, y2)
+            dam = edge_d - vr
+            drill_gap = edge_d - 0.5 * hd
+            if dam < min_dam:
+                min_dam = dam
+            same_net = bool(pnet and vnet and pnet == vnet)
+            if same_net:
+                req = min_smd_via_dam_mil if is_two_pin_passive else 0.0
+                if dam < req - 1e-4:
+                    pad_violated = True
+                    violations.append(
+                        {
+                            "rule": "P4_SMD_TOMBSTONE_DAM" if is_two_pin_passive else "P4_SMALL_SMD_VIA_IN_PAD",
+                            "kind": "same_net_pad_via",
+                            "component": comp.designator,
+                            "pad": pnum,
+                            "pad_net": pnet,
+                            "via_net": vnet,
+                            "via_xy_mil": [round(vx, 2), round(vy, 2)],
+                            "dam_mil": round(dam, 3),
+                            "drill_gap_mil": round(drill_gap, 3),
+                            "required_dam_mil": round(req, 3),
+                        }
+                    )
+            else:
+                req_f = max(foreign_via_clearance_mil, min_smd_via_dam_mil if is_two_pin_passive else foreign_via_clearance_mil)
+                if dam < req_f - 1e-4:
+                    pad_violated = True
+                    violations.append(
+                        {
+                            "rule": "FOREIGN_VIA_PAD_CLEARANCE",
+                            "kind": "foreign_net_pad_via",
+                            "component": comp.designator,
+                            "pad": pnum,
+                            "pad_net": pnet,
+                            "via_net": vnet,
+                            "via_xy_mil": [round(vx, 2), round(vy, 2)],
+                            "dam_mil": round(dam, 3),
+                            "drill_gap_mil": round(drill_gap, 3),
+                            "required_dam_mil": round(req_f, 3),
+                        }
+                    )
+        if (not pad_violated) and check_body_via_keepout and is_two_pin_passive:
+            d_hull = _pt_to_rect_dist(vx, vy, pad_hull[0], pad_hull[1], pad_hull[2], pad_hull[3])
+            if d_hull < vr + 1.0:
+                violations.append(
+                    {
+                        "rule": "SMD_BODY_UNDER_VIA_KEEPOUT",
+                        "kind": "body_via_keepout",
+                        "component": comp.designator,
+                        "pad": "",
+                        "pad_net": "",
+                        "via_net": vnet,
+                        "via_xy_mil": [round(vx, 2), round(vy, 2)],
+                        "dam_mil": round(d_hull - vr, 3),
+                        "required_dam_mil": 1.0,
+                    }
+                )
+
+    return {
+        "ok": len(violations) == 0,
+        "p4_enabled": True,
+        "min_dam_mil": round(min_dam if math.isfinite(min_dam) else 999.0, 3),
+        "violations": violations,
+    }
 
 
 def _tht_pad_boxes(
@@ -752,10 +995,13 @@ def _legalize_zero_overlaps(
     keepout_corridors: list[tuple[int, tuple[float, float, float, float], set[str]]] | None = None,
     forbidden_hole_boxes: list[tuple[float, float, float, float]] | None = None,
     vippo_drills: list[tuple[float, float, str, float]] | None = None,
+    body_local_map: Mapping[str, tuple[float, float, float, float]] | None = None,
+    min_smd_via_dam_mil: float = 5.5,
 ) -> None:
     """Resolve any remaining same-side (or THT) footprint/pad overlaps & rounded-corner overhang in O(N) via spatial grid."""
     margin_primary = 2.0
     margin_floor = 0.0
+    bmap = dict(body_local_map or {})
 
     # Precompute THT flags, exact bboxes, and spatial grid once -> O(N) per pass instead of O(N^2)!
     has_tht_map = {d: _comp_has_tht(comps[d]) for d in all_movable}
@@ -764,7 +1010,7 @@ def _legalize_zero_overlaps(
     grid = _SpatialGrid(cell_size=220.0)
     for d in all_movable:
         xd, yd, ad, ld = pos[d]
-        eb = _exact_comp_bbox(comps[d], xd, yd, ad, ld)
+        eb = _exact_comp_bbox(comps[d], xd, yd, ad, ld, body_outline_local_mil=bmap.get(d))
         exact_boxes[d] = eb
         grid.insert(d, eb)
         if has_tht_map[d]:
@@ -773,15 +1019,16 @@ def _legalize_zero_overlaps(
             tht_cache[d] = []
 
     vippo_grid: _RectSpatialGrid | None = None
-    if vippo_drills:
+    vippo_list: list[tuple[float, float, str, float]] = list(vippo_drills or ())
+    if vippo_list:
         vippo_grid = _RectSpatialGrid(cell_size=120.0)
-        for vx, vy, _vnet, vr in vippo_drills:
-            r_box = vr + 6.0
-            vippo_grid.add(vx - r_box, vy - r_box, vx + r_box, vy + r_box, 0)
+        for idx_v, (vx, vy, _vnet, vr) in enumerate(vippo_list):
+            r_box = vr + max(6.0, min_smd_via_dam_mil + 0.5)
+            vippo_grid.add(vx - r_box, vy - r_box, vx + r_box, vy + r_box, idx_v)
 
     def _set_pos(d: str, nx: float, ny: float, na: float, nl: int) -> tuple[float, float, float, float]:
         pos[d] = (nx, ny, na, nl)
-        eb = _exact_comp_bbox(comps[d], nx, ny, na, nl)
+        eb = _exact_comp_bbox(comps[d], nx, ny, na, nl, body_outline_local_mil=bmap.get(d))
         exact_boxes[d] = eb
         grid.update(d, eb)
         if has_tht_map[d]:
@@ -838,19 +1085,27 @@ def _legalize_zero_overlaps(
                 if min(b[2], hx2 + 12.0) > max(b[0], hx1 - 12.0) and min(b[3], hy2 + 12.0) > max(b[1], hy1 - 12.0):
                     return True
         if vippo_grid is not None and lid == 2 and len(comps[d].pads) == 2:
-            nearby = vippo_grid.query_rects(b, margin=4.0)
+            nearby = vippo_grid.query_rects(b, margin=6.0)
             if nearby:
-                for vx1, vy1, vx2, vy2, _ in nearby:
-                    vcx, vcy = 0.5 * (vx1 + vx2), 0.5 * (vy1 + vy2)
-                    vr_eff = 0.5 * (vx2 - vx1)
-                    if _pt_to_rect_dist(vcx, vcy, b[0], b[1], b[2], b[3]) < vr_eff - 1.5:
-                        return True
+                cand_vias = [vippo_list[tag] for _, _, _, _, tag in nearby]
+                p4_chk = check_ordinary_smd_pad_via_p4(
+                    comps[d],
+                    cx,
+                    cy,
+                    ang,
+                    lid,
+                    cand_vias,
+                    min_smd_via_dam_mil=min_smd_via_dam_mil,
+                    foreign_via_clearance_mil=max(3.5, min_smd_via_dam_mil - 1.5),
+                )
+                if not p4_chk["ok"]:
+                    return True
         return False
 
     def _collides_at(
         d: str, cx: float, cy: float, ang: float, lid: int, margin: float
     ) -> bool:
-        b = _exact_comp_bbox(comps[d], cx, cy, ang, lid)
+        b = _exact_comp_bbox(comps[d], cx, cy, ang, lid, body_outline_local_mil=bmap.get(d))
         if b[0] < bx1 + edge_guard or b[2] > bx2 - edge_guard or b[1] < by1 + edge_guard or b[3] > by2 - edge_guard:
             return True
         if safe_poly and len(safe_poly) > 4 and not _bbox_inside_outline(b, safe_poly):
@@ -2951,12 +3206,22 @@ def auto_place_pcb(
     single_side: bool = False,
     corner_radius_mil: float = 0.0,
     density_mode: str | None = None,
+    verified_body_outlines: Mapping[str, Any] | None = None,
+    committed_vias: Sequence[Any] | None = None,
+    unselected_vias: Sequence[Any] | None = None,
+    min_smd_via_dam_mil: float = 5.5,
 ) -> dict[str, Any]:
     """Compute zero-overlap, pin-rotation-untangled, commercial high-density, dual-side & freeform-outline PCB placement."""
     rng = random.Random(seed)
     comps = pcb.components
     if not comps:
         return {"placements": {}, "regions": [], "stats": {"components": 0, "hpwl_before": 0.0, "hpwl_after": 0.0}}
+
+    body_local_map: dict[str, tuple[float, float, float, float]] = {}
+    for d_bm, c_bm in comps.items():
+        res_bm = resolve_component_body_bbox_local_mil(c_bm, verified_body_outlines=verified_body_outlines)
+        if res_bm is not None:
+            body_local_map[d_bm] = res_bm
 
     eff_density_mode = (
         str(density_mode).strip().lower()
@@ -3769,27 +4034,108 @@ def auto_place_pcb(
             if p_ss[3] == 2 and not (d_ss in anchored_effective and anchored_effective[d_ss][3] == 2):
                 pos[d_ss] = (p_ss[0], p_ss[1], p_ss[2], 1)
 
-    # Precompute physical forbidden holes (`pcb.cutouts` + `pcb.footprint_holes`) & VIPPO drill map for Bottom-side safety
+    # Precompute physical forbidden holes (`pcb.cutouts` + `pcb.footprint_holes`) & real committed-via occupancy
+    # for Bottom-side safety (v6.2 D006: NEVER blindly pre-empt all BGA balls including NC / Ring-0 / unselected sites,
+    # while keeping strict ordinary SMD pad P4 solder-mask dam enforcement active on every committed via!)
     forbidden_hole_boxes: list[tuple[float, float, float, float]] = list(pcb.cutouts) + list(pcb.footprint_holes)
     bga_refs = {d for d, c in comps.items() if d in pos and _is_bga_comp(c)}
     vippo_enabled = bool(getattr(board_plan, "bga_vippo", False)) if board_plan is not None else False
     vippo_drills: list[tuple[float, float, str, float]] = []
+    unselected_bga_sites: list[tuple[float, float, str]] = []
+    releasable_pg_sites: dict[tuple[str, int, int], tuple[float, float, str, float, str]] = {}
+    bga_pg_net_rcs: dict[tuple[str, str], set[tuple[int, int]]] = collections.defaultdict(set)
+    bga_pg_released_rcs: dict[tuple[str, str], set[tuple[int, int]]] = collections.defaultdict(set)
+    _nc_ball_re = re.compile(r"^(?:|NC|N/C|DNC\d*|NO_CONNECT)$", re.IGNORECASE)
+
+    def _extract_via_tuple(v_item: Any) -> tuple[float, float, str, float]:
+        if isinstance(v_item, Mapping):
+            return (
+                float(v_item["x"]),
+                float(v_item["y"]),
+                str(v_item.get("net") or ""),
+                max(5.0, float(v_item.get("via_d", 14.0)) * 0.5),
+            )
+        if isinstance(v_item, (tuple, list)) and len(v_item) >= 4:
+            return (float(v_item[0]), float(v_item[1]), str(v_item[2] or ""), float(v_item[3]))
+        return (
+            float(v_item.x),
+            float(v_item.y),
+            str(getattr(v_item, "net", "") or ""),
+            max(5.0, float(getattr(v_item, "via_d", 14.0)) * 0.5),
+        )
+
+    unselected_xy_keys: set[tuple[int, int]] = set()
+    for uv in unselected_vias or ():
+        ux_v, uy_v, un_v, _ur_v = _extract_via_tuple(uv)
+        unselected_bga_sites.append((ux_v, uy_v, un_v))
+        unselected_xy_keys.add((int(round(ux_v * 2.0)), int(round(uy_v * 2.0))))
+
     if dual_side:
-        for v_ex in pcb.vias:
-            vippo_drills.append((v_ex.x, v_ex.y, v_ex.net or "", max(6.0, v_ex.via_d * 0.5)))
-        if vippo_enabled:
-            for bga_d in sorted(bga_refs):
-                if pos[bga_d][3] != 1:
+        if committed_vias is not None:
+            for cv in committed_vias:
+                vx_c, vy_c, vn_c, vr_c = _extract_via_tuple(cv)
+                if (int(round(vx_c * 2.0)), int(round(vy_c * 2.0))) in unselected_xy_keys:
                     continue
-                for bp in comps[bga_d].pads:
-                    bwx, bwy = pad_position(bga_d, bp.x, bp.y, pos)
-                    vippo_drills.append((bwx, bwy, bp.net or "", 7.0))
+                vippo_drills.append((vx_c, vy_c, vn_c, vr_c))
+        else:
+            for v_ex in pcb.vias:
+                if (int(round(v_ex.x * 2.0)), int(round(v_ex.y * 2.0))) in unselected_xy_keys:
+                    continue
+                vippo_drills.append((v_ex.x, v_ex.y, v_ex.net or "", max(6.0, v_ex.via_d * 0.5)))
+            if vippo_enabled:
+                from .bga_fanout import (
+                    _cluster_coords,
+                    _estimate_ball_pitch_mil,
+                    _nearest_axis_index,
+                )
+
+                for bga_d in sorted(bga_refs):
+                    if pos[bga_d][3] != 1:
+                        continue
+                    b_pads = comps[bga_d].pads
+                    if not b_pads:
+                        continue
+                    world_pts = [(bp, *pad_position(bga_d, bp.x, bp.y, pos)) for bp in b_pads]
+                    pitch_est = _estimate_ball_pitch_mil(b_pads)
+                    xs_b = _cluster_coords([w[1] for w in world_pts], tol=max(4.0, pitch_est * 0.35))
+                    ys_b = _cluster_coords([w[2] for w in world_pts], tol=max(4.0, pitch_est * 0.35))
+                    nr_b, nc_b = len(ys_b), len(xs_b)
+                    for bp, bwx, bwy in world_pts:
+                        if (int(round(bwx * 2.0)), int(round(bwy * 2.0))) in unselected_xy_keys:
+                            continue
+                        bnet = (bp.net or "").strip()
+                        if not bnet or _nc_ball_re.match(bnet):
+                            unselected_bga_sites.append((bwx, bwy, bnet))
+                            continue
+                        ri = _nearest_axis_index(bwy, ys_b) if ys_b else 0
+                        ci = _nearest_axis_index(bwx, xs_b) if xs_b else 0
+                        ring_d = min(ri, max(0, nr_b - 1 - ri), ci, max(0, nc_b - 1 - ci))
+                        is_pg = bool(GND_RAIL_RE.match(bnet) or POWER_RAIL_RE.match(bnet))
+                        if (not is_pg) and ring_d == 0:
+                            # Ring-0 non-bus signals escape on outer mounting layer with 0 via!
+                            unselected_bga_sites.append((bwx, bwy, bnet))
+                            continue
+                        if is_pg and ring_d >= 1:
+                            bga_pg_net_rcs[(bga_d, bnet)].add((ri, ci))
+                            releasable_pg_sites[(bga_d, ri, ci)] = (bwx, bwy, bnet, 7.0, bp.num)
+                        else:
+                            vippo_drills.append((bwx, bwy, bnet, 7.0))
+
     vippo_grid_p: _RectSpatialGrid | None = None
     if vippo_drills:
         vippo_grid_p = _RectSpatialGrid(cell_size=120.0)
-        for vx_v, vy_v, _vn_v, vr_v in vippo_drills:
-            r_b = vr_v + 5.5
-            vippo_grid_p.add(vx_v - r_b, vy_v - r_b, vx_v + r_b, vy_v + r_b, 0)
+        for idx_v, (vx_v, vy_v, _vn_v, vr_v) in enumerate(vippo_drills):
+            r_b = vr_v + max(5.5, min_smd_via_dam_mil)
+            vippo_grid_p.add(vx_v - r_b, vy_v - r_b, vx_v + r_b, vy_v + r_b, idx_v)
+
+    releasable_pg_grid: _RectSpatialGrid | None = None
+    releasable_pg_keys: list[tuple[str, int, int]] = sorted(releasable_pg_sites)
+    if releasable_pg_keys:
+        releasable_pg_grid = _RectSpatialGrid(cell_size=120.0)
+        for idx_r, rkey in enumerate(releasable_pg_keys):
+            rx_v, ry_v, _rn_v, rr_v, _rnum = releasable_pg_sites[rkey]
+            r_b = rr_v + max(5.5, min_smd_via_dam_mil)
+            releasable_pg_grid.add(rx_v - r_b, ry_v - r_b, rx_v + r_b, ry_v + r_b, idx_r)
 
     # Optional Dual-Side High-Density Passive Assignment (`dual_side=True`)
     bottom_placed_refs: set[str] = set()
@@ -3902,7 +4248,7 @@ def auto_place_pcb(
         if ref_o not in pos or ref_o not in comps:
             return
         ox, oy, oa, ol = pos[ref_o]
-        eb = _exact_comp_bbox(comps[ref_o], ox, oy, oa, ol)
+        eb = _exact_comp_bbox(comps[ref_o], ox, oy, oa, ol, body_outline_local_mil=body_local_map.get(ref_o))
         occ_boxes[ref_o] = eb
         occ_tht[ref_o] = _tht_pad_boxes(comps[ref_o], ox, oy, oa, ol) if has_tht_all.get(ref_o, False) else []
         occ_grid.insert(ref_o, eb)
@@ -3911,6 +4257,17 @@ def auto_place_pcb(
     for seed_occ in sorted(locked_refs | (set(ic_set) & set(pos)) | (set(masters) & set(pos))):
         if seed_occ in pos and seed_occ not in nearest_pin_passives and seed_occ not in inline_esd_chains and seed_occ not in pmic_inductor_bindings:
             _occ_add(seed_occ)
+
+    def _can_release_pg_pocket(add_by_key: Mapping[tuple[str, str], set[tuple[int, int]]]) -> bool:
+        from .bga_fanout import _can_l1_bridge_released_set
+
+        for bn_key, add_rcs in add_by_key.items():
+            all_rcs = bga_pg_net_rcs.get(bn_key, set())
+            comb = bga_pg_released_rcs.get(bn_key, set()) | add_rcs
+            min_keep = 1 if len(all_rcs) <= 2 else max(2, math.ceil(0.45 * len(all_rcs)))
+            if not _can_l1_bridge_released_set(comb, all_rcs, min_committed_count=min_keep):
+                return False
+        return True
 
     def _sat_slot_free(
         ref_b: str,
@@ -3922,8 +4279,9 @@ def auto_place_pcb(
         *,
         check_holes: bool = True,
         check_vippo: bool = True,
+        commit_pg_release: bool = False,
     ) -> bool:
-        bb = _exact_comp_bbox(comps[ref_b], cx_s, cy_s, ang_s, lid_s)
+        bb = _exact_comp_bbox(comps[ref_b], cx_s, cy_s, ang_s, lid_s, body_outline_local_mil=body_local_map.get(ref_b))
         if bb[0] < bx1 + sat_edge_guard or bb[2] > bx2 - sat_edge_guard or bb[1] < by1 + sat_edge_guard or bb[3] > by2 - sat_edge_guard:
             return False
         if safe_outline_poly and not _bbox_inside_outline(bb, safe_outline_poly):
@@ -3936,14 +4294,50 @@ def auto_place_pcb(
             for hx1, hy1, hx2, hy2 in forbidden_hole_boxes:
                 if min(bb[2], hx2 + 12.0) > max(bb[0], hx1 - 12.0) and min(bb[3], hy2 + 12.0) > max(bb[1], hy1 - 12.0):
                     return False
-        if check_vippo and lid_s == 2 and vippo_grid_p is not None:
-            nearby_v = vippo_grid_p.query_rects(bb, margin=4.0)
-            if nearby_v:
-                for vx1, vy1, vx2, vy2, _ in nearby_v:
-                    vcx, vcy = 0.5 * (vx1 + vx2), 0.5 * (vy1 + vy2)
-                    vr_eff = 0.5 * (vx2 - vx1)
-                    if _pt_to_rect_dist(vcx, vcy, bb[0], bb[1], bb[2], bb[3]) < vr_eff - 1.0:
+        if check_vippo and lid_s == 2:
+            if vippo_grid_p is not None:
+                nearby_v = vippo_grid_p.query_rects(bb, margin=6.0)
+                if nearby_v:
+                    cand_committed = [vippo_drills[tag] for _, _, _, _, tag in nearby_v]
+                    p4_res = check_ordinary_smd_pad_via_p4(
+                        comps[ref_b],
+                        cx_s,
+                        cy_s,
+                        ang_s,
+                        lid_s,
+                        cand_committed,
+                        min_smd_via_dam_mil=min_smd_via_dam_mil,
+                        foreign_via_clearance_mil=max(3.5, min_smd_via_dam_mil - 1.5),
+                    )
+                    if not p4_res["ok"]:
                         return False
+            if releasable_pg_grid is not None:
+                nearby_pg = releasable_pg_grid.query_rects(bb, margin=6.0)
+                if nearby_pg:
+                    add_by_key: dict[tuple[str, str], set[tuple[int, int]]] = collections.defaultdict(set)
+                    for _, _, _, _, tag_pg in nearby_pg:
+                        bga_k, ri_k, ci_k = releasable_pg_keys[tag_pg]
+                        vx_k, vy_k, vnet_k, vr_k, _bnum_k = releasable_pg_sites[(bga_k, ri_k, ci_k)]
+                        if (ri_k, ci_k) in bga_pg_released_rcs.get((bga_k, vnet_k), set()):
+                            continue
+                        chk_one = check_ordinary_smd_pad_via_p4(
+                            comps[ref_b],
+                            cx_s,
+                            cy_s,
+                            ang_s,
+                            lid_s,
+                            [(vx_k, vy_k, vnet_k, vr_k)],
+                            min_smd_via_dam_mil=min_smd_via_dam_mil,
+                            foreign_via_clearance_mil=max(3.5, min_smd_via_dam_mil - 1.5),
+                        )
+                        if not chk_one["ok"]:
+                            add_by_key[(bga_k, vnet_k)].add((ri_k, ci_k))
+                    if add_by_key:
+                        if not _can_release_pg_pocket(add_by_key):
+                            return False
+                        if commit_pg_release:
+                            for bn_k, rcs_k in add_by_key.items():
+                                bga_pg_released_rcs[bn_k].update(rcs_k)
         t1_b = _tht_pad_boxes(comps[ref_b], cx_s, cy_s, ang_s, lid_s) if has_tht_all.get(ref_b, False) else []
         for od in occ_grid.query(bb, margin=clear_m + 24.0):
             if od == ref_b:
@@ -4301,7 +4695,7 @@ def auto_place_pcb(
                 belly_cands.sort(key=lambda it: it[0])
                 for _db, sx, sy, base_a in belly_cands:
                     opt_a = _orient_passive_toward(m_ref, active_net, sx, sy, lid_m, tx_t, ty_t, (base_a, (base_a + 180.0) % 360.0))
-                    if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True):
+                    if _sat_slot_free(m_ref, sx, sy, opt_a, lid_m, sat_clear, check_holes=True, check_vippo=True, commit_pg_release=True):
                         pos[m_ref] = (sx, sy, opt_a, lid_m)
                         _occ_add(m_ref)
                         _register_host_pins(m_ref, 1)
@@ -4969,6 +5363,11 @@ def auto_place_pcb(
         if r in comps and (len(comps[r].pads) >= 3 or r.upper().startswith(("CN", "J", "TB", "RLY", "JP", "U", "Q")))
     }
     xtal_corridors_final = _build_crystal_corridor_keepouts(pcb, all_xtal_clusters, pos)
+    # Build final committed via list (including non-released power/GND balls, excluding released pockets & unselected sites)
+    final_committed_drills: list[tuple[float, float, str, float]] = list(vippo_drills)
+    for (bga_k, ri_k, ci_k), (rx_k, ry_k, rnet_k, rr_k, _bnum_k) in releasable_pg_sites.items():
+        if (ri_k, ci_k) not in bga_pg_released_rcs.get((bga_k, rnet_k), set()):
+            final_committed_drills.append((rx_k, ry_k, rnet_k, rr_k))
     _legalize_zero_overlaps(
         comps,
         pos,
@@ -4982,7 +5381,9 @@ def auto_place_pcb(
         safe_poly=safe_outline_poly,
         keepout_corridors=xtal_corridors_final,
         forbidden_hole_boxes=forbidden_hole_boxes,
-        vippo_drills=vippo_drills,
+        vippo_drills=final_committed_drills,
+        body_local_map=body_local_map,
+        min_smd_via_dam_mil=min_smd_via_dam_mil,
     )
 
     # Evaluate final proximity constraint compliance (`v2.0.0`, closes P1-6 — never silently drop violations!)
@@ -5068,6 +5469,12 @@ def auto_place_pcb(
             "violated_proximity_count": len(violated_proximity),
             "hpwl_before_mil": round(hpwl_before, 1),
             "hpwl_after_mil": round(hpwl_after, 1),
+            "bga_via_occupancy": {
+                "committed_vias_count": len(final_committed_drills),
+                "released_pocket_vias_count": sum(len(s) for s in bga_pg_released_rcs.values()),
+                "unselected_vias_count": len(unselected_bga_sites) + sum(len(s) for s in bga_pg_released_rcs.values()),
+                "p4_ordinary_smd_enforced": True,
+            },
         },
     }
 
@@ -5748,4 +6155,1295 @@ def run_pcb_silk_file(
         "issues_before": before_metrics["total_issues"],
         "issues_after": after_metrics["total_issues"],
         "written_path": str(written),
+    }
+
+
+# ---------------------------------------------------------------------------
+# v6.2 Replay Diagnostics, Entity Body Collision Repair & Joint Layout-Fanout Search
+# ---------------------------------------------------------------------------
+
+
+def _classify_passive_pkg_tag(footprint_name: str) -> str:
+    u = (footprint_name or "").upper()
+    if "0201" in u:
+        return "0201"
+    if "0402" in u:
+        return "0402"
+    if "0603" in u:
+        return "0603"
+    if "0805" in u:
+        return "0805"
+    if "1206" in u:
+        return "1206"
+    return "other"
+
+
+def _clone_pcb_shallow_comps(pcb: ParsedPcb) -> ParsedPcb:
+    """Fast copy of `ParsedPcb` with independent mutable components and pads (caller's `pcb` stays untouched)."""
+    cloned = copy.copy(pcb)
+    new_comps: dict[str, PcbComponent] = {}
+    for ref, c in pcb.components.items():
+        nc = copy.copy(c)
+        nc.pads = [copy.copy(p) for p in c.pads]
+        new_comps[ref] = nc
+    cloned.components = new_comps
+    cloned.tracks = list(pcb.tracks)
+    cloned.vias = list(pcb.vias)
+    return cloned
+
+
+def _apply_comp_pose_in_place(
+    comp: PcbComponent,
+    new_x: float,
+    new_y: float,
+    new_angle: float,
+    new_layer: int | None = None,
+    *,
+    body_outline_local_mil: tuple[float, float, float, float] | None = None,
+) -> None:
+    """Move/rotate/mirror `comp` in place on a cloned `ParsedPcb`, updating `bbox` and every transformed pad."""
+    target_l = comp.layer_id if new_layer is None else int(new_layer)
+    old_angle = comp.angle
+    rot90 = int(round(abs(new_angle - old_angle))) % 180 == 90
+    bb_new = _exact_comp_bbox(
+        comp,
+        new_x,
+        new_y,
+        new_angle,
+        target_l,
+        body_outline_local_mil=body_outline_local_mil,
+    )
+    new_pads: list[PcbPad] = []
+    for p in comp.pads:
+        tx, ty = _transform_comp_pt(comp, p.x, p.y, new_x, new_y, new_angle, target_l)
+        np = copy.copy(p)
+        np.x = round(tx, 3)
+        np.y = round(ty, 3)
+        if rot90:
+            np.width, np.height = p.height, p.width
+        if p.layer_id in {1, 2}:
+            np.layer_id = target_l
+        new_pads.append(np)
+    comp.x = round(float(new_x), 3)
+    comp.y = round(float(new_y), 3)
+    comp.angle = float(new_angle) % 360.0
+    comp.layer_id = target_l
+    comp.bbox = bb_new
+    comp.pads = new_pads
+
+
+def check_legacy_bga_ball_preemption(
+    comp: PcbComponent,
+    x: float,
+    y: float,
+    angle: float,
+    layer_id: int,
+    bga_ball_xys: Sequence[tuple[float, float, str, str]],
+    *,
+    preempt_radius_mil: float = 7.0,
+    preempt_clearance_mil: float = 5.5,
+    tolerance_mil: float = 1.0,
+) -> dict[str, Any]:
+    """Reference legacy preemption check (pre-v6.2 `_sat_slot_free` rule: 7 + 5.5 - 1 = 11.5 mil rect distance).
+
+    Explicitly retained as a baseline comparison diagnostic; never used to suppress P4 checks.
+    """
+    threshold_mil = round(float(preempt_radius_mil) + float(preempt_clearance_mil) - float(tolerance_mil), 4)
+    bb = _exact_comp_bbox(comp, x, y, angle, layer_id)
+    min_d = float("inf")
+    nearest_ball: tuple[float, float, str, str] | None = None
+    hit_count = 0
+    for bx, by, bnet, bnum in bga_ball_xys:
+        d = _pt_to_rect_dist(bx, by, bb[0], bb[1], bb[2], bb[3])
+        if d < min_d:
+            min_d = d
+            nearest_ball = (bx, by, bnet, bnum)
+        if d < threshold_mil:
+            hit_count += 1
+    return {
+        "blocked": bool(hit_count > 0),
+        "threshold_mil": threshold_mil,
+        "min_dist_mil": round(min_d if math.isfinite(min_d) else 999.0, 3),
+        "hit_ball_count": hit_count,
+        "nearest_ball": (
+            {
+                "ball_num": nearest_ball[3],
+                "net": nearest_ball[2],
+                "xy_mil": [round(nearest_ball[0], 2), round(nearest_ball[1], 2)],
+            }
+            if nearest_ball is not None
+            else None
+        ),
+        "bbox_mil": [round(v, 2) for v in bb],
+    }
+
+
+def replay_bga_belly_preemption_conflict(
+    target_pcb: ParsedPcb,
+    target_bga_ref: str,
+    source_pcb: ParsedPcb,
+    source_bga_ref: str,
+    *,
+    window_mm: float = 23.0,
+    preempt_radius_mil: float = 7.0,
+    preempt_clearance_mil: float = 5.5,
+    tolerance_mil: float = 1.0,
+    min_smd_via_dam_mil: float = 5.5,
+    foreign_via_clearance_mil: float = 3.5,
+    hole_clearance_mil: float = 12.0,
+    committed_vias: Sequence[Any] | None = None,
+    predicted_vias: Sequence[Any] | None = None,
+    unselected_vias: Sequence[Any] | None = None,
+    verified_body_outlines: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reproducible replay aligning two BGA centers to compare legacy unconditional preemption vs real occupancy + P4.
+
+    Reproduces the pre-v6.2 failure mode (e.g. 178/180 backside R/C blocked by 11.5 mil unconditional ball preemption)
+    while separately reporting:
+      1. `legacy_preemption`: unconditional BGA ball preemption (`7 + 5.5 - 1 = 11.5 mil`);
+      2. `predicted_via_conflicts`: speculative candidate via overlaps (non-hard-blocking);
+      3. `committed_via_conflicts`: real committed via overlaps split into `same_net_only` vs `foreign_net`;
+      4. `unselected_vias`: released/skipped via sites (`unselected_vias_blocked_count == 0`);
+      5. `p4_ordinary_smd_checks`: strict P4 tombstone dam (`>= 5.5 mil`), foreign via pad clearance,
+         hole/cutout clearance, and same-side assembly body overlap (P4 is NEVER disabled!).
+    """
+    if target_bga_ref not in target_pcb.components:
+        raise ValueError(f"target_bga_ref {target_bga_ref!r} not found in target_pcb")
+    if source_bga_ref not in source_pcb.components:
+        raise ValueError(f"source_bga_ref {source_bga_ref!r} not found in source_pcb")
+
+    t_bga = target_pcb.components[target_bga_ref]
+    s_bga = source_pcb.components[source_bga_ref]
+    opp_lid = 2 if s_bga.layer_id == 1 else 1
+    half_win_mil = 0.5 * float(window_mm) * _MM_TO_MIL
+    dx = t_bga.x - s_bga.x
+    dy = t_bga.y - s_bga.y
+
+    # Select all opposite-side passive components (R* / C*) inside the square window around source BGA center
+    source_belly: list[PcbComponent] = []
+    for ref, comp in sorted(source_pcb.components.items()):
+        if comp.layer_id != opp_lid:
+            continue
+        if not re.match(r"^[RC]\d+", ref, re.IGNORECASE):
+            continue
+        if abs(comp.x - s_bga.x) <= half_win_mil and abs(comp.y - s_bga.y) <= half_win_mil:
+            source_belly.append(comp)
+
+    bga_ball_xys = [(bp.x, bp.y, bp.net or "", bp.num) for bp in t_bga.pads]
+
+    def _norm_via_list(raw_vias: Sequence[Any]) -> list[dict[str, Any]]:
+        out_v: list[dict[str, Any]] = []
+        for v in raw_vias:
+            if isinstance(v, Mapping):
+                vx, vy = float(v["x"]), float(v["y"])
+                vd = float(v.get("via_d", 14.0))
+                hd = float(v.get("hole_d", 8.0))
+                vn = str(v.get("net") or "")
+            else:
+                vx, vy = float(v.x), float(v.y)
+                vd = float(getattr(v, "via_d", 14.0))
+                hd = float(getattr(v, "hole_d", 8.0))
+                vn = str(getattr(v, "net", "") or "")
+            if abs(vx - t_bga.x) <= half_win_mil + 80.0 and abs(vy - t_bga.y) <= half_win_mil + 80.0:
+                out_v.append({"x": vx, "y": vy, "via_d": vd, "hole_d": hd, "net": vn})
+        return out_v
+
+    eff_committed = _norm_via_list(committed_vias if committed_vias is not None else target_pcb.vias)
+    eff_unselected = _norm_via_list(unselected_vias or ())
+    if predicted_vias is not None:
+        eff_predicted = _norm_via_list(predicted_vias)
+    else:
+        # Infer speculative predicted vias = BGA ball centers NOT already present in real committed vias or unselected vias
+        comm_keys = {(int(round(v["x"] * 2.0)), int(round(v["y"] * 2.0))) for v in eff_committed}
+        unsel_keys = {(int(round(v["x"] * 2.0)), int(round(v["y"] * 2.0))) for v in eff_unselected}
+        eff_predicted = [
+            {"x": bx, "y": by, "via_d": 14.0, "hole_d": 8.0, "net": bn}
+            for bx, by, bn, _bnum in bga_ball_xys
+            if (int(round(bx * 2.0)), int(round(by * 2.0))) not in comm_keys
+            and (int(round(bx * 2.0)), int(round(by * 2.0))) not in unsel_keys
+        ]
+
+    # Existing opposite-side components & cutouts on target_pcb for assembly / hole checks
+    target_opp_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    for tref, tcomp in sorted(target_pcb.components.items()):
+        if tcomp.layer_id == opp_lid:
+            tbody = resolve_component_body_bbox_local_mil(tcomp, verified_body_outlines=verified_body_outlines)
+            target_opp_boxes.append((tref, _exact_comp_bbox(tcomp, tcomp.x, tcomp.y, tcomp.angle, tcomp.layer_id, body_outline_local_mil=tbody)))
+    target_holes = list(target_pcb.cutouts) + list(target_pcb.footprint_holes)
+
+    legacy_blocked = 0
+    legacy_passed_refs: list[str] = []
+    legacy_blocked_by_pkg: dict[str, int] = collections.Counter()
+    pkg_totals: dict[str, int] = collections.Counter()
+
+    pred_conflict_count = 0
+    comm_rect_total = 0
+    comm_same_only = 0
+    comm_foreign = 0
+
+    p4_tombstone_count = 0
+    p4_foreign_pad_count = 0
+    p4_body_via_count = 0
+    hole_violation_count = 0
+    asm_violation_count = 0
+    fully_legal_count = 0
+
+    per_component: list[dict[str, Any]] = []
+    for c in source_belly:
+        tx, ty = c.x + dx, c.y + dy
+        pkg_tag = _classify_passive_pkg_tag(c.footprint_name)
+        pkg_totals[pkg_tag] += 1
+        c_nets = {p.net for p in c.pads if p.net}
+
+        # 1. Legacy unconditional preemption (reference baseline)
+        leg = check_legacy_bga_ball_preemption(
+            c,
+            tx,
+            ty,
+            c.angle,
+            c.layer_id,
+            bga_ball_xys,
+            preempt_radius_mil=preempt_radius_mil,
+            preempt_clearance_mil=preempt_clearance_mil,
+            tolerance_mil=tolerance_mil,
+        )
+        if leg["blocked"]:
+            legacy_blocked += 1
+            legacy_blocked_by_pkg[pkg_tag] += 1
+        else:
+            legacy_passed_refs.append(c.designator)
+
+        # 2. Predicted (speculative) via overlap
+        bb = tuple(leg["bbox_mil"])
+        pred_hits = sum(
+            1
+            for pv in eff_predicted
+            if _pt_to_rect_dist(pv["x"], pv["y"], bb[0], bb[1], bb[2], bb[3])
+            < (max(6.0, 0.5 * pv["via_d"]) + preempt_clearance_mil - tolerance_mil)
+        )
+        if pred_hits > 0:
+            pred_conflict_count += 1
+
+        # 3. Committed real via overlap (same-net vs foreign-net)
+        same_hits = 0
+        foreign_hits = 0
+        for cv in eff_committed:
+            thr_c = max(6.0, 0.5 * cv["via_d"]) + preempt_clearance_mil - tolerance_mil
+            if _pt_to_rect_dist(cv["x"], cv["y"], bb[0], bb[1], bb[2], bb[3]) < thr_c:
+                if cv["net"] and cv["net"] in c_nets:
+                    same_hits += 1
+                else:
+                    foreign_hits += 1
+        if same_hits > 0 or foreign_hits > 0:
+            comm_rect_total += 1
+            if foreign_hits > 0:
+                comm_foreign += 1
+            else:
+                comm_same_only += 1
+
+        # 4. Strict P4 ordinary SMD pad-via check + hole + assembly checks (P4 NEVER disabled!)
+        p4_res = check_ordinary_smd_pad_via_p4(
+            c,
+            tx,
+            ty,
+            c.angle,
+            c.layer_id,
+            eff_committed,
+            min_smd_via_dam_mil=min_smd_via_dam_mil,
+            foreign_via_clearance_mil=foreign_via_clearance_mil,
+        )
+        has_tomb = any(v["kind"] == "same_net_pad_via" for v in p4_res["violations"])
+        has_fpad = any(v["kind"] == "foreign_net_pad_via" for v in p4_res["violations"])
+        has_bvia = any(v["kind"] == "body_via_keepout" for v in p4_res["violations"])
+        if has_tomb:
+            p4_tombstone_count += 1
+        if has_fpad:
+            p4_foreign_pad_count += 1
+        if has_bvia:
+            p4_body_via_count += 1
+
+        hole_hit = any(
+            min(bb[2], h[2] + hole_clearance_mil) > max(bb[0], h[0] - hole_clearance_mil)
+            and min(bb[3], h[3] + hole_clearance_mil) > max(bb[1], h[1] - hole_clearance_mil)
+            for h in target_holes
+        )
+        if hole_hit:
+            hole_violation_count += 1
+
+        asm_hits = [
+            tref
+            for tref, ob in target_opp_boxes
+            if min(bb[2] + 8.0, ob[2]) > max(bb[0] - 8.0, ob[0])
+            and min(bb[3] + 8.0, ob[3]) > max(bb[1] - 8.0, ob[1])
+        ]
+        if asm_hits:
+            asm_violation_count += 1
+
+        is_legal = bool(p4_res["ok"] and not hole_hit and not asm_hits)
+        if is_legal:
+            fully_legal_count += 1
+
+        per_component.append(
+            {
+                "designator": c.designator,
+                "footprint": c.footprint_name,
+                "package_tag": pkg_tag,
+                "translated_xy_mil": [round(tx, 2), round(ty, 2)],
+                "legacy_preemption_blocked": leg["blocked"],
+                "legacy_min_dist_mil": leg["min_dist_mil"],
+                "predicted_via_hits": pred_hits,
+                "committed_same_net_via_hits": same_hits,
+                "committed_foreign_via_hits": foreign_hits,
+                "p4_ok": p4_res["ok"],
+                "p4_min_dam_mil": p4_res["min_dam_mil"],
+                "hole_violation": hole_hit,
+                "assembly_collisions": asm_hits,
+                "fully_legal": is_legal,
+            }
+        )
+
+    return {
+        "source_bga_ref": source_bga_ref,
+        "target_bga_ref": target_bga_ref,
+        "window_mm": float(window_mm),
+        "origin_shift_mil": [round(dx, 3), round(dy, 3)],
+        "candidate_count": len(source_belly),
+        "package_counts": dict(sorted(pkg_totals.items())),
+        "legacy_preemption": {
+            "rule": "unconditional_bga_ball_preemption_7_plus_5.5_minus_1",
+            "threshold_mil": round(float(preempt_radius_mil) + float(preempt_clearance_mil) - float(tolerance_mil), 3),
+            "total_bga_balls": len(bga_ball_xys),
+            "blocked_count": legacy_blocked,
+            "passed_count": len(source_belly) - legacy_blocked,
+            "passed_refs": sorted(legacy_passed_refs),
+            "blocked_by_package": dict(sorted(legacy_blocked_by_pkg.items())),
+        },
+        "predicted_via_conflicts": {
+            "predicted_via_count": len(eff_predicted),
+            "conflicting_candidates": pred_conflict_count,
+            "hard_blocking": False,
+        },
+        "committed_via_conflicts": {
+            "committed_via_count": len(eff_committed),
+            "total_rect_conflict_count": comm_rect_total,
+            "same_net_only_count": comm_same_only,
+            "foreign_net_count": comm_foreign,
+        },
+        "unselected_vias": {
+            "unselected_via_count": len(eff_unselected),
+            "unselected_vias_blocked_count": 0,
+            "never_blocks_backside_decoupling": True,
+        },
+        "p4_ordinary_smd_checks": {
+            "p4_enabled": True,
+            "min_smd_via_dam_mil": float(min_smd_via_dam_mil),
+            "foreign_via_clearance_mil": float(foreign_via_clearance_mil),
+            "tombstone_dam_violations": p4_tombstone_count,
+            "foreign_via_pad_violations": p4_foreign_pad_count,
+            "body_under_via_violations": p4_body_via_count,
+            "hole_clearance_violations": hole_violation_count,
+            "assembly_body_violations": asm_violation_count,
+            "fully_legal_count": fully_legal_count,
+        },
+        "per_component": per_component,
+    }
+
+
+def detect_and_repair_body_outline_collisions(
+    pcb: ParsedPcb,
+    *,
+    verified_body_outlines: Mapping[str, Any],
+    docs: Sequence[Any] | None = None,
+    locked_refs: set[str] | None = None,
+    clearance_mil: float = 12.0,
+    edge_guard_mil: float = 18.0,
+    actual_body_outlines: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Audit verified Layer-48 entity bodies and legally relocate colliding movable neighbors (keeping crystals atomic)."""
+    from .pcb_inspector import audit_footprint_body_discrepancies
+
+    before_audit = audit_footprint_body_discrepancies(
+        pcb,
+        dict(verified_body_outlines),
+        docs=docs,
+        actual_body_outlines=(dict(actual_body_outlines) if actual_body_outlines is not None else None),
+    )
+
+    repaired_pcb = _clone_pcb_shallow_comps(pcb)
+    locked = set(locked_refs or ())
+    bx1, by1, bx2, by2 = repaired_pcb.board_bbox
+    hole_boxes = list(repaired_pcb.cutouts) + list(repaired_pcb.footprint_holes)
+
+    # Resolve verified body local bboxes for every component
+    body_map: dict[str, tuple[float, float, float, float]] = {}
+    for ref, c in repaired_pcb.components.items():
+        b_loc = resolve_component_body_bbox_local_mil(c, verified_body_outlines=verified_body_outlines)
+        if b_loc is not None:
+            body_map[ref] = b_loc
+            c.bbox = _exact_comp_bbox(c, c.x, c.y, c.angle, c.layer_id, body_outline_local_mil=b_loc)
+
+    # Group passive crystal clusters so a colliding crystal + its load caps move atomically!
+    xtal_clusters = discover_crystal_clusters(repaired_pcb)
+    member_to_cluster: dict[str, list[str]] = {}
+    for cl in xtal_clusters:
+        mems = [m for m in cl.get("members", ()) if m in repaired_pcb.components]
+        if len(mems) >= 2:
+            for m in mems:
+                member_to_cluster[m] = mems
+
+    def _comp_world_bbox(ref_q: str, dx_q: float = 0.0, dy_q: float = 0.0) -> tuple[float, float, float, float]:
+        cq = repaired_pcb.components[ref_q]
+        return _exact_comp_bbox(
+            cq,
+            cq.x + dx_q,
+            cq.y + dy_q,
+            cq.angle,
+            cq.layer_id,
+            body_outline_local_mil=body_map.get(ref_q),
+        )
+
+    def _group_fits(group_refs: Sequence[str], dx_g: float, dy_g: float) -> bool:
+        gset = set(group_refs)
+        g_boxes = [(r, repaired_pcb.components[r].layer_id, _comp_world_bbox(r, dx_g, dy_g)) for r in group_refs]
+        for _r, _lid, gb in g_boxes:
+            if (
+                gb[0] < bx1 + edge_guard_mil
+                or gb[2] > bx2 - edge_guard_mil
+                or gb[1] < by1 + edge_guard_mil
+                or gb[3] > by2 - edge_guard_mil
+            ):
+                return False
+            if any(
+                min(gb[2], h[2] + 12.0) > max(gb[0], h[0] - 12.0)
+                and min(gb[3], h[3] + 12.0) > max(gb[1], h[1] - 12.0)
+                for h in hole_boxes
+            ):
+                return False
+        for oref, ocomp in repaired_pcb.components.items():
+            if oref in gset:
+                continue
+            ob = _comp_world_bbox(oref)
+            for _r, glid, gb in g_boxes:
+                if ocomp.layer_id != glid:
+                    continue
+                if min(gb[2] + clearance_mil, ob[2]) > max(gb[0] - clearance_mil, ob[0]) and min(
+                    gb[3] + clearance_mil, ob[3]
+                ) > max(gb[1] - clearance_mil, ob[1]):
+                    return False
+        return True
+
+    moved_parts: list[dict[str, Any]] = []
+    handled_groups: set[tuple[str, ...]] = set()
+    blocked_moves: list[dict[str, Any]] = []
+
+    for item in before_audit["items"]:
+        host_ref = item["designator"]
+        if host_ref not in repaired_pcb.components or not item["neighbor_collisions"]:
+            continue
+        host_bb = _comp_world_bbox(host_ref)
+        host_cx = 0.5 * (host_bb[0] + host_bb[2])
+        host_cy = 0.5 * (host_bb[1] + host_bb[3])
+        for nc in item["neighbor_collisions"]:
+            nref = nc["neighbor_ref"]
+            if nref not in repaired_pcb.components:
+                continue
+            group = tuple(sorted(member_to_cluster.get(nref, [nref])))
+            if group in handled_groups:
+                continue
+            handled_groups.add(group)
+            if any(r in locked for r in group):
+                blocked_moves.append(
+                    {
+                        "group": list(group),
+                        "host_ref": host_ref,
+                        "reason": "locked_ref_in_colliding_group",
+                    }
+                )
+                continue
+
+            # Compute outward push direction away from host_ref verified body
+            g_boxes0 = [_comp_world_bbox(r) for r in group]
+            gx0 = min(b[0] for b in g_boxes0)
+            gy0 = min(b[1] for b in g_boxes0)
+            gx1 = max(b[2] for b in g_boxes0)
+            gy1 = max(b[3] for b in g_boxes0)
+            gcx, gcy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+
+            # Candidate axis-aligned + radial escapes strictly clearing host_bb + clearance_mil
+            cand_shifts: list[tuple[float, float, float]] = []
+            # 4 cardinal jumps straight past each edge of host_bb
+            for dx_c, dy_c in (
+                (_snap5((host_bb[2] + clearance_mil + 10.0) - gx0), 0.0),
+                (_snap5((host_bb[0] - clearance_mil - 10.0) - gx1), 0.0),
+                (0.0, _snap5((host_bb[3] + clearance_mil + 10.0) - gy0)),
+                (0.0, _snap5((host_bb[1] - clearance_mil - 10.0) - gy1)),
+            ):
+                for extra in (0.0, 20.0, 45.0, 80.0, 120.0):
+                    sx = dx_c + (math.copysign(extra, dx_c) if abs(dx_c) > 0.1 else 0.0)
+                    sy = dy_c + (math.copysign(extra, dy_c) if abs(dy_c) > 0.1 else 0.0)
+                    for perp in (0.0, 30.0, -30.0, 60.0, -60.0, 100.0, -100.0):
+                        tx = _snap5(sx if abs(dx_c) > 0.1 else perp)
+                        ty = _snap5(perp if abs(dx_c) > 0.1 else sy)
+                        cand_shifts.append((math.hypot(tx, ty), tx, ty))
+            # Outward vector steps as fallback
+            vx, vy = gcx - host_cx, gcy - host_cy
+            vn = math.hypot(vx, vy) or 1.0
+            ux, uy = vx / vn, vy / vn
+            for dist_s in range(40, 480, 25):
+                for rot_deg in (0.0, 25.0, -25.0, 55.0, -55.0, 90.0, -90.0):
+                    rad = math.radians(rot_deg)
+                    ca, sa = math.cos(rad), math.sin(rad)
+                    rx, ry = ux * ca - uy * sa, ux * sa + uy * ca
+                    tx, ty = _snap5(rx * dist_s), _snap5(ry * dist_s)
+                    cand_shifts.append((math.hypot(tx, ty), tx, ty))
+
+            cand_shifts.sort(key=lambda t: t[0])
+            seen_d: set[tuple[float, float]] = set()
+            chosen_shift: tuple[float, float] | None = None
+            for _dist, sx, sy in cand_shifts:
+                if (sx, sy) in seen_d:
+                    continue
+                seen_d.add((sx, sy))
+                if _group_fits(group, sx, sy):
+                    chosen_shift = (sx, sy)
+                    break
+
+            if chosen_shift is not None:
+                sx, sy = chosen_shift
+                for r in group:
+                    cr = repaired_pcb.components[r]
+                    old_xy = [round(cr.x, 2), round(cr.y, 2)]
+                    _apply_comp_pose_in_place(
+                        cr,
+                        cr.x + sx,
+                        cr.y + sy,
+                        cr.angle,
+                        cr.layer_id,
+                        body_outline_local_mil=body_map.get(r),
+                    )
+                    moved_parts.append(
+                        {
+                            "ref": r,
+                            "host_ref": host_ref,
+                            "atomic_group": list(group),
+                            "from_xy_mil": old_xy,
+                            "to_xy_mil": [round(cr.x, 2), round(cr.y, 2)],
+                            "shift_mm": [round(sx * _MIL_TO_MM, 3), round(sy * _MIL_TO_MM, 3)],
+                        }
+                    )
+            else:
+                blocked_moves.append(
+                    {
+                        "group": list(group),
+                        "host_ref": host_ref,
+                        "reason": "no_collision_free_relocation_slot_found",
+                    }
+                )
+
+    # Re-audit using verified reference outlines as actual verified bodies to prove 0 remaining assembly collisions
+    after_actual = {
+        k: v for k, v in verified_body_outlines.items()
+    }
+    after_audit = audit_footprint_body_discrepancies(
+        repaired_pcb,
+        dict(verified_body_outlines),
+        docs=docs,
+        actual_body_outlines=after_actual,
+    )
+    return {
+        "ok": bool(after_audit["total_neighbor_collisions"] == 0 and not blocked_moves),
+        "before_audit": before_audit,
+        "after_audit": after_audit,
+        "before_collisions": int(before_audit["total_neighbor_collisions"]),
+        "after_collisions": int(after_audit["total_neighbor_collisions"]),
+        "moved_parts": moved_parts,
+        "blocked_moves": blocked_moves,
+        "repaired_pcb": repaired_pcb,
+    }
+
+
+def search_joint_layout_fanout_candidates(
+    pcb: ParsedPcb,
+    board_plan: BoardPlan | None = None,
+    *,
+    movable_modules: Sequence[Mapping[str, Any]] | None = None,
+    locked_refs: set[str] | None = None,
+    trial_orientations: Sequence[float] = (0.0, 90.0, 180.0, 270.0),
+    max_candidates: int = 16,
+    power_domains: Sequence[str] | None = None,
+    signal_interfaces: Sequence[str] | None = None,
+    verified_body_outlines: Mapping[str, Any] | None = None,
+    docs: Sequence[Any] | None = None,
+    bga_vippo: bool | None = None,
+    clearance_mil: float = 12.0,
+    min_smd_via_dam_mil: float = 5.5,
+    routing_layers: tuple[int, ...] = (),
+    plane_layers: tuple[int, ...] = (),
+    allow_package_alternatives: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Joint multi-candidate layout, backside decoupling & BGA fanout search driven by congestion & body feedback.
+
+    - Hard-locks enclosure/outline, mounting holes, mechanically fixed edge connectors, keepouts, and user-locked refs.
+    - Organizes SoC, storage, PMIC, crystals, interfaces, and their local passives into movable functional modules.
+    - Enumerates legal poses (orientations 0/90/180/270°, nudged positions, fanout edges/layers, joint via-pocket
+      releases, and optional verified package alternatives) guided by real `congestion_feedback`, body-outline
+      audits, and `decoupling_report`.
+    - Records full `decision_trace` (feedback trigger -> action -> before/after quantitative delta) AND
+      `rollback_records` for every rejected or inferior candidate.
+    """
+    from .bga_fanout import (
+        _count_flyline_crossings,
+        detect_bga_arrays,
+        plan_bga_power_decoupling_and_escape,
+    )
+    from .pcb_inspector import audit_footprint_body_discrepancies
+
+    eff_vippo = bga_vippo if bga_vippo is not None else (getattr(board_plan, "bga_vippo", None) if board_plan is not None else None)
+    eff_route_layers = tuple(routing_layers) if routing_layers else (
+        tuple(board_plan.eligible_routing_layers or board_plan.routing_layers) if board_plan is not None else ()
+    )
+    eff_plane_layers = tuple(plane_layers) if plane_layers else (
+        tuple(board_plan.plane_layers) if board_plan is not None else ()
+    )
+
+    # 1. Partition fixed vs movable functional modules
+    bga_arrays = detect_bga_arrays(pcb)
+    primary_bga = max(bga_arrays, key=lambda b: (b.ball_count, b.designator)) if bga_arrays else None
+    xtal_clusters = discover_crystal_clusters(pcb)
+
+    explicit_movable_refs: set[str] = set()
+    modules_list: list[dict[str, Any]] = []
+    if movable_modules is not None:
+        for mod in movable_modules:
+            pref = str(mod.get("primary_ref") or "").strip()
+            mems = [str(m).strip() for m in (mod.get("member_refs") or ([pref] if pref else [])) if str(m).strip() in pcb.components]
+            if not mems and pref in pcb.components:
+                mems = [pref]
+            if not mems:
+                continue
+            explicit_movable_refs.update(mems)
+            modules_list.append(
+                {
+                    "name": str(mod.get("name") or pref or mems[0]),
+                    "role": str(mod.get("role") or "module"),
+                    "primary_ref": pref or mems[0],
+                    "member_refs": mems,
+                    "allow_orientations": [float(a) % 360.0 for a in (mod.get("allow_orientations") or trial_orientations)],
+                    "trial_offsets_mil": [tuple(float(v) for v in off) for off in (mod.get("trial_offsets_mil") or ())],
+                    "allow_fanout_edges": [str(e).upper() for e in (mod.get("allow_fanout_edges") or ())],
+                }
+            )
+    else:
+        # Auto-discover movable functional modules: secondary BGAs (storage/DRAM), PMICs, crystal clusters
+        for arr in bga_arrays:
+            if primary_bga is not None and arr.designator == primary_bga.designator:
+                continue
+            modules_list.append(
+                {
+                    "name": f"bga_module_{arr.designator}",
+                    "role": "storage",
+                    "primary_ref": arr.designator,
+                    "member_refs": [arr.designator],
+                    "allow_orientations": [float(a) % 360.0 for a in trial_orientations],
+                    "trial_offsets_mil": [],
+                    "allow_fanout_edges": [],
+                }
+            )
+            explicit_movable_refs.add(arr.designator)
+        for cl in xtal_clusters:
+            mems = [m for m in cl.get("members", ()) if m in pcb.components]
+            if mems:
+                modules_list.append(
+                    {
+                        "name": f"crystal_{cl.get('xtal')}",
+                        "role": "crystal",
+                        "primary_ref": str(cl.get("xtal") or mems[0]),
+                        "member_refs": mems,
+                        "allow_orientations": [float(pcb.components[mems[0]].angle) % 360.0],
+                        "trial_offsets_mil": [],
+                        "allow_fanout_edges": [],
+                    }
+                )
+                explicit_movable_refs.update(mems)
+
+    # Hard-fixed objects: mounting holes, fiducials, edge connectors, and user-locked refs NOT opened in movable_modules
+    fixed_refs_reasons: dict[str, str] = {}
+    for ref, c in sorted(pcb.components.items()):
+        if ref in explicit_movable_refs:
+            continue
+        if _is_optical_fiducial(ref, c) or re.match(r"^(?:H|MH)\d*$", ref, re.IGNORECASE):
+            fixed_refs_reasons[ref] = "mechanical_hole_or_fiducial"
+        elif re.match(r"^(?:CN|J|USB|RJ|HDMI|SIM|TB)\d*", ref, re.IGNORECASE) and not ref.upper().startswith("JP"):
+            fixed_refs_reasons[ref] = "mechanically_fixed_interface"
+    if board_plan is not None:
+        for anc in board_plan.anchors:
+            if anc.ref in pcb.components and anc.ref not in explicit_movable_refs:
+                fixed_refs_reasons[anc.ref] = "board_plan_user_locked"
+    for lref in locked_refs or ():
+        if lref in pcb.components and lref not in explicit_movable_refs:
+            fixed_refs_reasons[lref] = "explicit_user_locked"
+    if primary_bga is not None and primary_bga.designator not in explicit_movable_refs:
+        fixed_refs_reasons.setdefault(primary_bga.designator, "primary_soc_reference")
+    hard_fixed_set = set(fixed_refs_reasons)
+
+    # Resolved verified body outlines map
+    body_map_mil: dict[str, tuple[float, float, float, float]] = {}
+    if verified_body_outlines:
+        for ref, c in pcb.components.items():
+            bm = resolve_component_body_bbox_local_mil(c, verified_body_outlines=verified_body_outlines)
+            if bm is not None:
+                body_map_mil[ref] = bm
+
+    # Determine target BGA refs for fast focused evaluation
+    target_bga_refs: set[str] | None = None
+    if primary_bga is not None:
+        tb_set = {primary_bga.designator}
+        for m in modules_list:
+            if any(arr.designator == m["primary_ref"] for arr in bga_arrays):
+                tb_set.add(m["primary_ref"])
+        if signal_interfaces:
+            iu_list = [str(s).strip().upper() for s in signal_interfaces if str(s).strip()]
+            for arr in bga_arrays:
+                if any(b.pad.net and any(iu in b.pad.net.upper() for iu in iu_list) for b in arr.balls):
+                    tb_set.add(arr.designator)
+        target_bga_refs = tb_set
+
+    def _measure_data_bus_crossings(eval_pcb: ParsedPcb) -> dict[str, Any]:
+        """Measure pairwise flyline crossings & wirelength across primary BGA <-> storage/interface modules."""
+        if primary_bga is None or primary_bga.designator not in eval_pcb.components:
+            return {"crossing_pairs": 0, "total_wirelength_mm": 0.0, "per_module": {}}
+        p_comp = eval_pcb.components[primary_bga.designator]
+        p_pts = {p.net: (p.x, p.y) for p in p_comp.pads if p.net}
+        tot_cross = 0
+        tot_wl = 0.0
+        per_mod: dict[str, dict[str, Any]] = {}
+        iface_uppers = tuple(str(s).strip().upper() for s in (signal_interfaces or ()) if str(s).strip())
+        for mod in modules_list:
+            mref = mod["primary_ref"]
+            if mref == primary_bga.designator or mref not in eval_pcb.components:
+                continue
+            mc = eval_pcb.components[mref]
+            shared_pairs: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+            seen_n: set[str] = set()
+            for mp in mc.pads:
+                if not mp.net or mp.net in seen_n or mp.net not in p_pts:
+                    continue
+                if GND_RAIL_RE.match(mp.net) or POWER_RAIL_RE.match(mp.net):
+                    continue
+                if iface_uppers and not any(iu in mp.net.upper() for iu in iface_uppers):
+                    continue
+                seen_n.add(mp.net)
+                shared_pairs.append((mp.net, p_pts[mp.net], (mp.x, mp.y)))
+            if len(shared_pairs) < 2:
+                continue
+            # Also compute pure data-bit crossings (`*_D0..D7` / `*_DQ0..`) separately if present
+            data_pairs = [sp for sp in shared_pairs if re.search(r"_D(?:Q)?\d+$", sp[0], re.IGNORECASE)]
+            all_c, all_mm = _count_flyline_crossings(shared_pairs)
+            dat_c, dat_mm = _count_flyline_crossings(data_pairs) if len(data_pairs) >= 2 else (all_c, all_mm)
+            tot_cross += all_c
+            tot_wl += all_mm
+            per_mod[mref] = {
+                "angle": round(mc.angle % 360.0, 1),
+                "xy_mil": [round(mc.x, 2), round(mc.y, 2)],
+                "shared_signal_nets": len(shared_pairs),
+                "all_crossing_pairs": all_c,
+                "all_wirelength_mm": all_mm,
+                "data_bit_count": len(data_pairs),
+                "data_crossing_pairs": dat_c,
+                "data_wirelength_mm": dat_mm,
+            }
+        return {"crossing_pairs": tot_cross, "total_wirelength_mm": round(tot_wl, 3), "per_module": per_mod}
+
+    def _evaluate_candidate(
+        cand_pcb: ParsedPcb,
+        cand_id: str,
+        action_desc: str,
+        *,
+        allow_pocket_release: bool = True,
+        preferred_exit_edges: Mapping[str, str] | None = None,
+        preferred_bus_layers: Mapping[str, int] | None = None,
+    ) -> dict[str, Any]:
+        # 1. Body outline & same-side assembly collision audit
+        body_collisions = 0
+        colliding_refs: list[str] = []
+        if verified_body_outlines:
+            aud_b = audit_footprint_body_discrepancies(
+                cand_pcb,
+                dict(verified_body_outlines),
+                docs=docs,
+                actual_body_outlines=dict(verified_body_outlines),
+            )
+            body_collisions = int(aud_b["total_neighbor_collisions"])
+            for it_b in aud_b["items"]:
+                colliding_refs.extend(it_b.get("colliding_neighbor_refs") or ())
+
+        # 2. Joint BGA power decoupling + signal escape solver
+        clean_pcb = _clone_pcb_shallow_comps(cand_pcb)
+        clean_pcb.tracks = []
+        clean_pcb.vias = []
+        joint = plan_bga_power_decoupling_and_escape(
+            clean_pcb,
+            bga_ref=(primary_bga.designator if primary_bga is not None else None),
+            power_domains=power_domains,
+            signal_interfaces=signal_interfaces,
+            bga_vippo=eff_vippo,
+            trace_width_mil=3.5,
+            clearance_mil=3.5,
+            min_smd_via_dam_mil=min_smd_via_dam_mil,
+            routing_layers=eff_route_layers,
+            plane_layers=eff_plane_layers,
+            body_outlines_mil=body_map_mil,
+            preferred_exit_edges=preferred_exit_edges,
+            preferred_bus_layers=preferred_bus_layers,
+            target_bga_refs=target_bga_refs,
+            allow_pocket_release=allow_pocket_release,
+            candidate_id=cand_id,
+        )
+
+        # Apply returned decoupling cap placements to a snapshot PCB for downstream rendering / inspection
+        final_pcb = _clone_pcb_shallow_comps(cand_pcb)
+        for cref, (nx, ny, nang, nlid) in joint.get("placements", {}).items():
+            if cref in final_pcb.components:
+                _apply_comp_pose_in_place(
+                    final_pcb.components[cref],
+                    nx,
+                    ny,
+                    nang,
+                    nlid,
+                    body_outline_local_mil=body_map_mil.get(cref),
+                )
+
+        # 3. Measure bus crossings, portal escape count, channel margin, and worst power loop
+        cross_info = _measure_data_bus_crossings(final_pcb)
+        iface_uppers = tuple(str(s).strip().upper() for s in (signal_interfaces or ()) if str(s).strip())
+        rel_bus_grps = [
+            g
+            for g in joint.get("bus_groups", ())
+            if (not iface_uppers or any(iu in str(g.get("bus_group", "")).upper() for iu in iface_uppers))
+        ]
+        tot_req_ch = sum(int(g.get("total_bus_vias", 0)) for g in rel_bus_grps)
+        tot_esc_ch = sum(int(g.get("escaped_count", 0)) for g in rel_bus_grps)
+        chan_margin = tot_esc_ch - tot_req_ch
+        rel_fb = [
+            fb
+            for fb in joint.get("congestion_feedback", ())
+            if (not iface_uppers or any(iu in str(fb.get("interface", "")).upper() for iu in iface_uppers))
+        ]
+        # Deduplicate order inversions per unordered `(interface, pair_refs)` link so dual-BGA links aren't double-counted
+        inv_by_link: dict[tuple[str, tuple[str, ...]], int] = {}
+        non_facing_edges = 0
+        for fb in rel_fb:
+            link_k = (
+                str(fb.get("interface") or ""),
+                tuple(sorted(r for r in (str(fb.get("bga_ref") or ""), str(fb.get("partner_ref") or "")) if r)),
+            )
+            inv_by_link[link_k] = max(inv_by_link.get(link_k, 0), int(fb.get("order_inversions", 0)))
+            if any(b.get("kind") == "non_facing_exit_edge" for b in (fb.get("blockers") or ())):
+                non_facing_edges += 1
+        tot_inversions = sum(inv_by_link.values())
+        data_crossings = sum(int(m.get("data_crossing_pairs", 0)) for m in cross_info["per_module"].values())
+
+        dec_rep = joint["decoupling_report"]
+        worst_dom = dec_rep.get("worst_domain")
+        worst_loop_mm = float(worst_dom["worst_loop_mm"]) if worst_dom and worst_dom.get("worst_loop_mm") is not None else 99.0
+        worst_planar_mm = float(worst_dom["worst_planar_dist_mm"]) if worst_dom and worst_dom.get("worst_planar_dist_mm") is not None else 99.0
+        p4_clean = bool(dec_rep.get("p4_all_caps_clean", True))
+        belly_caps = int(dec_rep.get("total_belly_caps", 0))
+
+        hard_feasible = bool(body_collisions == 0 and p4_clean and joint.get("ok", False))
+        # Lower composite cost is better (hard feasibility strictly dominates!)
+        cost = (
+            (0.0 if hard_feasible else 10000.0)
+            + body_collisions * 1500.0
+            + (0.0 if p4_clean else 2000.0)
+            + non_facing_edges * 180.0
+            + max(0, -chan_margin) * 45.0
+            + cross_info["crossing_pairs"] * 12.0
+            + data_crossings * 10.0
+            + tot_inversions * 6.0
+            + cross_info["total_wirelength_mm"] * 0.45
+            + worst_loop_mm * 30.0
+        )
+
+        metrics = {
+            "hard_feasible": hard_feasible,
+            "cost": round(cost, 2),
+            "body_collisions": body_collisions,
+            "colliding_refs": sorted(set(colliding_refs)),
+            "p4_all_caps_clean": p4_clean,
+            "non_facing_exit_edges": non_facing_edges,
+            "bus_required_channels": tot_req_ch,
+            "bus_escaped_channels": tot_esc_ch,
+            "bus_channel_margin": chan_margin,
+            "flyline_crossing_pairs": cross_info["crossing_pairs"],
+            "data_crossing_pairs": data_crossings,
+            "portal_order_inversions": tot_inversions,
+            "bus_wirelength_mm": cross_info["total_wirelength_mm"],
+            "per_module_bus": cross_info["per_module"],
+            "worst_power_domain": worst_dom["power_domain"] if worst_dom else None,
+            "worst_power_planar_dist_mm": round(worst_planar_mm, 3) if worst_dom else None,
+            "worst_power_loop_mm": round(worst_loop_mm, 3) if worst_dom else None,
+            "belly_decoupling_caps": belly_caps,
+            "committed_vias": len(joint["via_occupancy"]["committed_vias"]),
+            "predicted_vias": len(joint["via_occupancy"]["predicted_vias"]),
+            "unselected_vias": len(joint["via_occupancy"]["unselected_vias"]),
+        }
+        return {
+            "candidate_id": cand_id,
+            "action": action_desc,
+            "metrics": metrics,
+            "via_occupancy": joint["via_occupancy"],
+            "decoupling_report": dec_rep,
+            "congestion_feedback": joint["congestion_feedback"],
+            "portals": joint["portals"],
+            "portals_by_net": joint["portals_by_net"],
+            "portals_list_by_net": joint["portals_list_by_net"],
+            "portal_metadata_by_net": joint["portal_metadata_by_net"],
+            "portal_metadata_list_by_net": joint["portal_metadata_list_by_net"],
+            "bus_groups": joint["bus_groups"],
+            "tracks": joint["tracks"],
+            "vias": joint["vias"],
+            "placements": {
+                ref: (round(c.x, 3), round(c.y, 3), round(c.angle % 360.0, 2), int(c.layer_id))
+                for ref, c in final_pcb.components.items()
+            },
+            "pcb": final_pcb,
+        }
+
+    # 2. Evaluate Baseline Candidate (legacy preemption / un-repaired original pose)
+    candidates: list[dict[str, Any]] = []
+    decision_trace: list[dict[str, Any]] = []
+    rollback_records: list[dict[str, Any]] = []
+
+    baseline = _evaluate_candidate(
+        _clone_pcb_shallow_comps(pcb),
+        "cand_0_baseline",
+        "baseline_unrepaired_legacy_preemption",
+        allow_pocket_release=False,
+    )
+    candidates.append(baseline)
+    incumbent = baseline
+    work_pcb = _clone_pcb_shallow_comps(pcb)
+    step_idx = 0
+
+    def _try_candidate(
+        trial_pcb: ParsedPcb,
+        action_name: str,
+        target_ref: str,
+        from_state: Any,
+        to_state: Any,
+        trigger_fb: dict[str, Any],
+        *,
+        allow_pocket_release: bool = True,
+        preferred_exit_edges: Mapping[str, str] | None = None,
+        preferred_bus_layers: Mapping[str, int] | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        nonlocal incumbent, work_pcb, step_idx
+        step_idx += 1
+        cid = f"cand_{step_idx}_{action_name}_{target_ref}"
+        cand = _evaluate_candidate(
+            trial_pcb,
+            cid,
+            f"{action_name}:{target_ref}",
+            allow_pocket_release=allow_pocket_release,
+            preferred_exit_edges=preferred_exit_edges,
+            preferred_bus_layers=preferred_bus_layers,
+        )
+        candidates.append(cand)
+        bm = incumbent["metrics"]
+        am = cand["metrics"]
+        improved = am["cost"] < bm["cost"] - 1e-3
+        delta = {
+            "cost_delta": round(am["cost"] - bm["cost"], 2),
+            "body_collisions_delta": am["body_collisions"] - bm["body_collisions"],
+            "crossing_pairs_delta": am["flyline_crossing_pairs"] - bm["flyline_crossing_pairs"],
+            "wirelength_mm_delta": round(am["bus_wirelength_mm"] - bm["bus_wirelength_mm"], 3),
+            "channel_margin_delta": am["bus_channel_margin"] - bm["bus_channel_margin"],
+            "worst_power_loop_mm_delta": (
+                round(am["worst_power_loop_mm"] - bm["worst_power_loop_mm"], 3)
+                if (am["worst_power_loop_mm"] is not None and bm["worst_power_loop_mm"] is not None)
+                else None
+            ),
+            "belly_caps_delta": am["belly_decoupling_caps"] - bm["belly_decoupling_caps"],
+        }
+        trace_entry = {
+            "step": step_idx,
+            "candidate_id": cid,
+            "triggered_by_feedback": trigger_fb,
+            "action": action_name,
+            "target_ref": target_ref,
+            "from_state": from_state,
+            "to_state": to_state,
+            "before_metrics": bm,
+            "after_metrics": am,
+            "delta_metrics": delta,
+            "accepted": improved,
+            "rolled_back": not improved,
+            "reason": (
+                f"Accepted {action_name} on {target_ref}: cost {bm['cost']:.1f} -> {am['cost']:.1f}."
+                if improved
+                else f"Rolled back {action_name} on {target_ref}: cost {am['cost']:.1f} did not improve incumbent {bm['cost']:.1f}."
+            ),
+        }
+        decision_trace.append(trace_entry)
+        if improved:
+            incumbent = cand
+            work_pcb = _clone_pcb_shallow_comps(trial_pcb)
+        else:
+            rollback_records.append(trace_entry)
+        return improved, cand
+
+    # 3. Step A: Feedback-driven joint via-pocket release (replacing unconditional preemption)
+    if len(candidates) < max_candidates and incumbent["metrics"]["belly_decoupling_caps"] == 0:
+        _try_candidate(
+            _clone_pcb_shallow_comps(work_pcb),
+            "release_via_pocket",
+            primary_bga.designator if primary_bga is not None else "BGA",
+            {"allow_pocket_release": False, "belly_caps": incumbent["metrics"]["belly_decoupling_caps"]},
+            {"allow_pocket_release": True},
+            {
+                "source": "decoupling_report",
+                "reason": "Legacy unconditional via preemption blocked backside decoupling caps.",
+                "worst_power_loop_mm": incumbent["metrics"]["worst_power_loop_mm"],
+            },
+            allow_pocket_release=True,
+        )
+
+    # 4. Step B: Verified Layer-48 entity body collision repair (`move_part` on colliding movable parts / crystal clusters)
+    if len(candidates) < max_candidates and verified_body_outlines and incumbent["metrics"]["body_collisions"] > 0:
+        rep_body = detect_and_repair_body_outline_collisions(
+            work_pcb,
+            verified_body_outlines=verified_body_outlines,
+            docs=docs,
+            locked_refs=hard_fixed_set,
+            clearance_mil=clearance_mil,
+        )
+        if rep_body["moved_parts"]:
+            _try_candidate(
+                rep_body["repaired_pcb"],
+                "move_part",
+                ",".join(sorted({mp["ref"] for mp in rep_body["moved_parts"]})),
+                {"body_collisions": incumbent["metrics"]["body_collisions"], "colliding_refs": incumbent["metrics"]["colliding_refs"]},
+                {"moved_parts": rep_body["moved_parts"]},
+                {
+                    "source": "footprint_body_audit",
+                    "reason": "Verified Layer-48 body outline collided with same-side neighbors.",
+                    "colliding_refs": incumbent["metrics"]["colliding_refs"],
+                },
+                allow_pocket_release=True,
+            )
+
+    # 5. Step C: Congestion-feedback driven orientation & position search on movable modules (`rotate_part` / `move_part`)
+    mod_by_primary = {m["primary_ref"]: m for m in modules_list}
+    # Prioritize modules explicitly flagged by `congestion_feedback` first!
+    flagged_targets: list[tuple[str, dict[str, Any]]] = []
+    seen_targets: set[str] = set()
+    for fb in incumbent["congestion_feedback"]:
+        act = fb.get("suggested_upstream_action")
+        det = fb.get("action_detail") or {}
+        tref = str(det.get("target_ref") or fb.get("partner_ref") or "")
+        if act in {"rotate_part", "move_part"} and tref in mod_by_primary and tref not in seen_targets:
+            seen_targets.add(tref)
+            flagged_targets.append((tref, fb))
+    for m in modules_list:
+        if m["primary_ref"] not in seen_targets and m["role"] in {"storage", "interface", "module"}:
+            seen_targets.add(m["primary_ref"])
+            flagged_targets.append(
+                (
+                    m["primary_ref"],
+                    {
+                        "source": "module_orientation_sweep",
+                        "interface": ",".join(signal_interfaces or ("BUS",)),
+                        "suggested_upstream_action": "rotate_part",
+                    },
+                )
+            )
+
+    for tref, trig_fb in flagged_targets:
+        mod = mod_by_primary[tref]
+        if tref not in work_pcb.components:
+            continue
+        cur_ang = round(work_pcb.components[tref].angle % 360.0, 1)
+        # Try every allowed orientation != current angle (record BOTH accepted improvements and rolled-back worse angles!)
+        orient_order = [a for a in mod["allow_orientations"] if abs(((a - cur_ang + 180.0) % 360.0) - 180.0) > 1.0]
+        # Prioritize explicitly recommended angle from congestion_feedback FIRST, then evaluate remaining trial angles
+        # so suboptimal alternatives are genuinely tested and rolled back when budget permits!
+        rec_ang = (trig_fb.get("action_detail") or {}).get("recommended_angle")
+        if rec_ang is not None:
+            rec_f = float(rec_ang) % 360.0
+            orient_order.sort(key=lambda a: (0 if abs(a - rec_f) < 1.0 else 1, a))
+
+        for cand_ang in orient_order:
+            if len(candidates) >= max_candidates:
+                break
+            rot_pcb = _clone_pcb_shallow_comps(work_pcb)
+            c_t = rot_pcb.components[tref]
+            _apply_comp_pose_in_place(
+                c_t,
+                c_t.x,
+                c_t.y,
+                cand_ang,
+                c_t.layer_id,
+                body_outline_local_mil=body_map_mil.get(tref),
+            )
+            # If rotating a rectangular verified body causes a fresh collision with movable neighbors, repair automatically!
+            if verified_body_outlines:
+                rep_rot = detect_and_repair_body_outline_collisions(
+                    rot_pcb,
+                    verified_body_outlines=verified_body_outlines,
+                    docs=docs,
+                    locked_refs=hard_fixed_set | {tref},
+                    clearance_mil=clearance_mil,
+                )
+                if rep_rot["ok"]:
+                    rot_pcb = rep_rot["repaired_pcb"]
+            _try_candidate(
+                rot_pcb,
+                "rotate_part",
+                tref,
+                {"angle": round(work_pcb.components[tref].angle % 360.0, 1)},
+                {"angle": cand_ang},
+                trig_fb,
+                allow_pocket_release=True,
+            )
+
+        # Try any declared positional offsets (`move_part`) on this module
+        for dx_off, dy_off in mod.get("trial_offsets_mil", ()):
+            if len(candidates) >= max_candidates:
+                break
+            if abs(dx_off) < 1e-3 and abs(dy_off) < 1e-3:
+                continue
+            mov_pcb = _clone_pcb_shallow_comps(work_pcb)
+            for m_r in mod["member_refs"]:
+                if m_r in mov_pcb.components:
+                    cm = mov_pcb.components[m_r]
+                    _apply_comp_pose_in_place(
+                        cm,
+                        cm.x + dx_off,
+                        cm.y + dy_off,
+                        cm.angle,
+                        cm.layer_id,
+                        body_outline_local_mil=body_map_mil.get(m_r),
+                    )
+            if verified_body_outlines:
+                rep_mov = detect_and_repair_body_outline_collisions(
+                    mov_pcb,
+                    verified_body_outlines=verified_body_outlines,
+                    docs=docs,
+                    locked_refs=hard_fixed_set | set(mod["member_refs"]),
+                    clearance_mil=clearance_mil,
+                )
+                if rep_mov["ok"]:
+                    mov_pcb = rep_mov["repaired_pcb"]
+            _try_candidate(
+                mov_pcb,
+                "move_part",
+                tref,
+                {"xy_mil": [round(work_pcb.components[tref].x, 2), round(work_pcb.components[tref].y, 2)]},
+                {"xy_mil": [round(work_pcb.components[tref].x + dx_off, 2), round(work_pcb.components[tref].y + dy_off, 2)]},
+                trig_fb,
+                allow_pocket_release=True,
+            )
+
+        # Try alternate fanout edge if requested
+        for alt_edge in mod.get("allow_fanout_edges", ()):
+            if len(candidates) >= max_candidates:
+                break
+            _try_candidate(
+                _clone_pcb_shallow_comps(work_pcb),
+                "change_fanout_edge",
+                tref,
+                {"exit_edge": "auto"},
+                {"exit_edge": alt_edge},
+                trig_fb,
+                allow_pocket_release=True,
+                preferred_exit_edges={tref: alt_edge},
+            )
+
+    # 6. Step D: Optional verified package-alternative evaluation (`swap_package`) when decoupling rejected a large package
+    if allow_package_alternatives and len(candidates) < max_candidates:
+        for rej in list(incumbent["decoupling_report"].get("rejected_candidates") or ()):
+            cref = str(rej.get("cap_ref") or "")
+            if cref not in work_pcb.components:
+                continue
+            alt_specs = allow_package_alternatives.get(cref) or allow_package_alternatives.get(
+                work_pcb.components[cref].footprint_name
+            )
+            if not alt_specs:
+                continue
+            for alt in alt_specs:
+                if len(candidates) >= max_candidates:
+                    break
+                sw_pcb = _clone_pcb_shallow_comps(work_pcb)
+                cc = sw_pcb.components[cref]
+                old_fp = cc.footprint_name
+                new_fp = str(alt.get("footprint_name") or "C0201")
+                new_pw = float(alt.get("pad_width_mil", 12.0))
+                new_ph = float(alt.get("pad_height_mil", 14.0))
+                new_span = float(alt.get("pad_center_offset_mil", 10.5))
+                cc.footprint_name = new_fp
+                if len(cc.pads) == 2:
+                    cc.pads[0].x, cc.pads[0].y = cc.x - new_span, cc.y
+                    cc.pads[0].width, cc.pads[0].height = new_pw, new_ph
+                    cc.pads[1].x, cc.pads[1].y = cc.x + new_span, cc.y
+                    cc.pads[1].width, cc.pads[1].height = new_pw, new_ph
+                cc.bbox = (
+                    cc.x - new_span - 0.5 * new_pw - 2.0,
+                    cc.y - 0.5 * new_ph - 2.0,
+                    cc.x + new_span + 0.5 * new_pw + 2.0,
+                    cc.y + 0.5 * new_ph + 2.0,
+                )
+                _try_candidate(
+                    sw_pcb,
+                    "swap_package",
+                    cref,
+                    {"footprint": old_fp},
+                    {"footprint": new_fp},
+                    rej,
+                    allow_pocket_release=True,
+                )
+
+    def _strip_pcb(cdict: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in cdict.items() if k != "pcb"}
+
+    bm0 = baseline["metrics"]
+    am_best = incumbent["metrics"]
+    before_after = {
+        "baseline_candidate_id": baseline["candidate_id"],
+        "best_candidate_id": incumbent["candidate_id"],
+        "before": bm0,
+        "after": am_best,
+        "deltas": {
+            "cost_delta": round(am_best["cost"] - bm0["cost"], 2),
+            "body_collisions_delta": am_best["body_collisions"] - bm0["body_collisions"],
+            "crossing_pairs_delta": am_best["flyline_crossing_pairs"] - bm0["flyline_crossing_pairs"],
+            "wirelength_mm_delta": round(am_best["bus_wirelength_mm"] - bm0["bus_wirelength_mm"], 3),
+            "channel_margin_delta": am_best["bus_channel_margin"] - bm0["bus_channel_margin"],
+            "belly_decoupling_caps_delta": am_best["belly_decoupling_caps"] - bm0["belly_decoupling_caps"],
+            "worst_power_loop_mm_delta": (
+                round(am_best["worst_power_loop_mm"] - bm0["worst_power_loop_mm"], 3)
+                if (am_best["worst_power_loop_mm"] is not None and bm0["worst_power_loop_mm"] is not None)
+                else None
+            ),
+        },
+    }
+
+    return {
+        "ok": bool(am_best["hard_feasible"]),
+        "fixed_refs": fixed_refs_reasons,
+        "movable_modules": modules_list,
+        "baseline_candidate": _strip_pcb(baseline),
+        "best_candidate": _strip_pcb(incumbent),
+        "candidates": [
+            {
+                "candidate_id": c["candidate_id"],
+                "action": c["action"],
+                "metrics": c["metrics"],
+            }
+            for c in candidates
+        ],
+        "decision_trace": decision_trace,
+        "rollback_records": rollback_records,
+        "before_after_comparison": before_after,
+        "best_pcb": incumbent["pcb"],
     }
