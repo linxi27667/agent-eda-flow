@@ -24,6 +24,7 @@ import json
 import shutil
 import time
 from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,16 +32,20 @@ from typing import Any
 from .candidate_optimizer import (
     GEOMETRY_FINGERPRINT_VERSION,
     _required_nets_from_pcb,
+    compare_distinct_candidates,
     describe_pcb_geometry,
+    evaluate_distinct_candidate_metrics,
     guard_local_patch,
     load_verification_plan,
     measure_board_candidate,
 )
 from .eprj3_parser import ParsedPcb, load_project_docs, parse_pcb_from_docs
 from .evidence import digest, project_files
-from .pcb_writer import PcbPatch, TrackSpec, write_pcb_patch
+from .failure_diagnosis import plan_rework_actions
+from .pcb_writer import PcbPatch, PlacementUpdate, TrackSpec, ViaSpec, write_pcb_patch
 
 LEDGER_SCHEMA = "agent-eda-flow/issue-ledger/v1"
+REWORK_CYCLE_SCHEMA = "agent-eda-flow/rework-cycle/v1"
 REPAIR_VERIFIER_VERSION = f"{GEOMETRY_FINGERPRINT_VERSION}:r3-v1"
 
 # Issue lifecycle states
@@ -990,8 +995,493 @@ def run_local_repair_from_spec(
     return res
 
 
+# ---------------------------------------------------------------------------
+# v6.5 Closed-Loop Upstream Auto-Rework Cycle with Independent Re-Verification
+# ---------------------------------------------------------------------------
+
+
+def _normalize_eval_snapshot(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Ensure a custom verifier output or full disk evaluation conforms to the 3-tier ranking schema."""
+    hg_in = dict(raw.get("hard_gates") or {})
+    unrouted = int(hg_in.get("unrouted_signals", raw.get("unrouted_signals", raw.get("unrouted_count", 0))))
+    shorts = int(hg_in.get("shorts", raw.get("shorts", 0)))
+    half_diff = int(hg_in.get("half_diff_violations", raw.get("half_diff_violations", 0)))
+    p4_body = int(hg_in.get("p4_or_body_collisions", raw.get("p4_or_body_collisions", 0)))
+    lrole = int(hg_in.get("layer_role_violations", raw.get("layer_role_violations", 0)))
+    immut = int(hg_in.get("immutable_violations", raw.get("immutable_violations", 0)))
+    other = int(hg_in.get("other_hard_errors", raw.get("other_hard_errors", 0)))
+    unm = int(hg_in.get("unmeasured_count", raw.get("unmeasured_count", 0)))
+    passed = bool(
+        hg_in.get(
+            "passed",
+            immut == 0
+            and unrouted == 0
+            and shorts == 0
+            and half_diff == 0
+            and p4_body == 0
+            and lrole == 0
+            and other == 0
+            and unm == 0,
+        )
+    )
+    qm_in = dict(raw.get("quality_metrics") or {})
+    cm_in = dict(raw.get("cost_metrics") or {})
+    return {
+        "geometry_sha256": raw.get("geometry_sha256"),
+        "project_files_sha256": raw.get("project_files_sha256"),
+        "stackup_physics_infeasible": bool(raw.get("stackup_physics_infeasible", False)),
+        "hard_gates": {
+            "passed": passed,
+            "immutable_violations": immut,
+            "unrouted_signals": unrouted,
+            "unrouted_total": int(hg_in.get("unrouted_total", unrouted)),
+            "shorts": shorts,
+            "half_diff_violations": half_diff,
+            "p4_or_body_collisions": p4_body,
+            "layer_role_violations": lrole,
+            "other_hard_errors": other,
+            "unmeasured_count": unm,
+        },
+        "quality_metrics": {
+            "timing_failures": int(qm_in.get("timing_failures", raw.get("timing_failures", 0))),
+            "order_inversions_and_crossings": int(qm_in.get("order_inversions_and_crossings", raw.get("order_inversions_and_crossings", 0))),
+            "p2p_p95_detour_ratio": float(qm_in.get("p2p_p95_detour_ratio", raw.get("p2p_p95_detour_ratio", 1.0))),
+            "worst_decoupling_loop_mm": float(qm_in.get("worst_decoupling_loop_mm", raw.get("worst_decoupling_loop_mm", 0.0))),
+            "return_path_risk_count": int(qm_in.get("return_path_risk_count", raw.get("return_path_risk_count", 0))),
+            "critical_via_count": int(qm_in.get("critical_via_count", raw.get("critical_via_count", 0))),
+            "total_track_length_mil": float(qm_in.get("total_track_length_mil", raw.get("total_track_length_mil", 0.0))),
+            "silk_collisions": int(qm_in.get("silk_collisions", raw.get("silk_collisions", 0))),
+            "warnings_total": int(qm_in.get("warnings_total", raw.get("warnings_total", 0))),
+        },
+        "cost_metrics": {
+            "layer_count": int(cm_in.get("layer_count", raw.get("layer_count", 2))),
+            "stackup_code": cm_in.get("stackup_code", raw.get("stackup_code")),
+            "process_cost_tier": int(cm_in.get("process_cost_tier", raw.get("process_cost_tier", 1))),
+            "vippo_used": bool(cm_in.get("vippo_used", raw.get("vippo_used", False))),
+            "small_passive_tier": int(cm_in.get("small_passive_tier", raw.get("small_passive_tier", 0))),
+        },
+    }
+
+
+def _eval_verdict(ev: Mapping[str, Any]) -> str:
+    hg = ev["hard_gates"]
+    if hg["passed"]:
+        return "PASS"
+    if (
+        hg["unmeasured_count"] > 0
+        and hg["immutable_violations"] == 0
+        and hg["unrouted_signals"] == 0
+        and hg["shorts"] == 0
+        and hg["half_diff_violations"] == 0
+        and hg["p4_or_body_collisions"] == 0
+        and hg["layer_role_violations"] == 0
+        and hg["other_hard_errors"] == 0
+    ):
+        return "UNMEASURED"
+    return "FAIL"
+
+
+def execute_rework_cycle(
+    source_project: Path,
+    *,
+    work_dir: Path,
+    rework_plan: dict[str, Any] | None = None,
+    findings: Sequence[Mapping[str, Any]] | None = None,
+    congestion_feedback: Sequence[Mapping[str, Any]] | None = None,
+    decoupling_report: Mapping[str, Any] | None = None,
+    timing_reports: Sequence[Mapping[str, Any]] | None = None,
+    footprint_body_audit: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+    vplan: dict[str, Any] | None = None,
+    board_plan: Any | None = None,
+    stage_executors: Mapping[str, Callable[[Path, dict[str, Any], dict[str, Any]], dict[str, Any]]] | None = None,
+    local_patch_builder: Callable[[Path, dict[str, Any]], PcbPatch | None] | None = None,
+    verifier: Callable[[Path], Mapping[str, Any]] | None = None,
+    max_actions: int = 5,
+    max_wall_seconds: float = 60.0,
+    continue_after_pass: bool = False,
+    ledger: IssueLedger | None = None,
+    run_id: str = "v65_rework_cycle",
+) -> dict[str, Any]:
+    """Execute a closed-loop conflict-to-action rework cycle with independent re-verification & rollback.
+
+    Guarantees:
+      - Strictly out-of-tree inside `work_dir` (NEVER mutates `source_project`);
+      - Immediately halts with 0 writes when `rework_plan['halt_required']` is True;
+      - Dispatches each prioritized action to its upstream stage handler (`local_trace_fix`,
+        `group_ripup_reroute`, `re_place_or_rotate`, `swap_package`, `circuit_change`, `stackup_reselect`);
+      - Re-runs independent verification from disk after EVERY applied action;
+      - Rolls back IMMEDIATELY if hard gates or objective composite quality regress.
+    """
+    t0 = time.perf_counter()
+    src = Path(source_project).resolve()
+    wdir = Path(work_dir).resolve()
+    if wdir == src or wdir.is_relative_to(src) or src.is_relative_to(wdir):
+        raise ValueError("Rework work_dir must be strictly outside source_project.")
+    wdir.mkdir(parents=True, exist_ok=True)
+
+    ctx = dict(context or {})
+    orig_files_sha = digest(project_files(src))
+    baseline_pcb = parse_pcb_from_docs(load_project_docs(src))
+    norm_vplan = load_verification_plan(vplan) if vplan else None
+    immut = (norm_vplan or {}).get("immutable") or {}
+    locked_refs = set(immut.get("locked_refs") or ()) | set(ctx.get("locked_refs") or ())
+    locked_nets = set(immut.get("locked_nets") or ()) | set(ctx.get("locked_nets") or ())
+    frozen_req = _required_nets_from_pcb(baseline_pcb, immut.get("required_connected_nets") or None)
+
+    def _verify_board(board_dir: Path, build_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if callable(verifier):
+            return _normalize_eval_snapshot(verifier(board_dir))
+        return evaluate_distinct_candidate_metrics(
+            board_dir,
+            baseline_pcb=baseline_pcb,
+            frozen_required_nets=frozen_req,
+            vplan=norm_vplan,
+            build_meta=build_meta,
+            board_plan=board_plan,
+        )
+
+    plan = (
+        dict(rework_plan)
+        if rework_plan is not None
+        else plan_rework_actions(
+            findings,
+            congestion_feedback=congestion_feedback,
+            decoupling_report=decoupling_report,
+            timing_reports=timing_reports,
+            footprint_body_audit=footprint_body_audit,
+            context=ctx,
+        )
+    )
+
+    baseline_eval = _verify_board(src)
+    baseline_verdict = _eval_verdict(baseline_eval)
+
+    # Hard fail-closed gate: environment / stale / unknown / export-only blocker -> 0 writes!
+    if plan.get("halt_required"):
+        return {
+            "schema": REWORK_CYCLE_SCHEMA,
+            "status": "HALTED_NO_AUTO_WRITE",
+            "verdict": baseline_verdict,
+            "passed": baseline_verdict == "PASS",
+            "rework_plan": plan,
+            "baseline_metrics": baseline_eval,
+            "final_metrics": baseline_eval,
+            "best_path": str(src),
+            "orig_files_sha": orig_files_sha,
+            "final_files_sha": orig_files_sha,
+            "actions_attempted": 0,
+            "actions_accepted": 0,
+            "actions_rolled_back": 0,
+            "write_calls": 0,
+            "action_ledger": [],
+            "rollback_records": [],
+        }
+
+    current_best_dir = src
+    current_best_eval = baseline_eval
+    executors = dict(stage_executors or {})
+    action_ledger: list[dict[str, Any]] = []
+    rollback_records: list[dict[str, Any]] = []
+    write_calls = 0
+
+    for idx, action in enumerate((plan.get("actions") or ())[: max(0, int(max_actions))], start=1):
+        if (time.perf_counter() - t0) >= float(max_wall_seconds):
+            break
+        stage = str(action.get("stage") or "halt_no_auto_write")
+        if stage == "halt_no_auto_write":
+            action_ledger.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "applied": False,
+                    "accepted": False,
+                    "rolled_back": False,
+                    "reason": "HALT_NO_AUTO_WRITE",
+                }
+            )
+            break
+
+        if stage == "stackup_reselect" and not plan.get("stackup_upgrade_allowed", False):
+            action_ledger.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "applied": False,
+                    "accepted": False,
+                    "rolled_back": False,
+                    "reason": "STACKUP_UPGRADE_FORBIDDEN",
+                    "stackup_upgrade_forbidden_reason": plan.get("stackup_upgrade_forbidden_reason"),
+                }
+            )
+            continue
+
+        attempt_dir = wdir / f"rework_{idx}_{stage}"
+        if attempt_dir.exists():
+            shutil.rmtree(attempt_dir)
+        shutil.copytree(current_best_dir, attempt_dir)
+
+        applied = False
+        target_verify_dir = attempt_dir
+        exec_meta: dict[str, Any] = {}
+        exec_reason = ""
+
+        # 1. Execute via custom stage executor if provided, else built-in guarded handler
+        if stage in executors and callable(executors[stage]):
+            try:
+                ex_out = dict(executors[stage](attempt_dir, dict(action), ctx) or {})
+                applied = bool(ex_out.get("applied", True))
+                if ex_out.get("out_dir"):
+                    target_verify_dir = Path(ex_out["out_dir"])
+                exec_meta = dict(ex_out.get("build_meta") or {})
+                exec_reason = str(ex_out.get("reason") or ("EXECUTED" if applied else "EXECUTOR_NOOP"))
+                if applied:
+                    write_calls += int(ex_out.get("write_count", 1))
+            except Exception as exc:
+                applied = False
+                exec_reason = f"EXECUTOR_ERROR:{type(exc).__name__}:{exc}"
+        elif stage == "local_trace_fix":
+            patch_obj = action.get("parameters", {}).get("patch")
+            if patch_obj is None and callable(local_patch_builder):
+                patch_obj = local_patch_builder(attempt_dir, dict(action))
+            if isinstance(patch_obj, PcbPatch):
+                r3_res = apply_guarded_local_repair(
+                    current_best_dir,
+                    patch_obj,
+                    work_dir=wdir / f"r3_step_{idx}",
+                    baseline_pcb=baseline_pcb,
+                    vplan=norm_vplan,
+                    allowed_nets=action.get("target_nets") or None,
+                    strict_trace_only=True,
+                    ledger=ledger,
+                    run_id=f"{run_id}_s{idx}",
+                )
+                if r3_res.get("write_called"):
+                    write_calls += 1
+                if r3_res.get("accepted") and Path(str(r3_res.get("best_path") or "")).is_dir():
+                    applied = True
+                    target_verify_dir = Path(str(r3_res["best_path"]))
+                    exec_reason = str(r3_res.get("reason") or "LOCAL_TRACE_FIX_APPLIED")
+                else:
+                    applied = False
+                    exec_reason = str(r3_res.get("reason") or "LOCAL_TRACE_FIX_REJECTED")
+            else:
+                exec_reason = "DEFERRED_NO_LOCAL_PATCH_SUPPLIED"
+        elif stage == "re_place_or_rotate":
+            params = dict(action.get("parameters") or {})
+            tref = str(params.get("target_ref") or (action.get("target_refs") or [""])[0] or "").strip()
+            att_pcb = parse_pcb_from_docs(load_project_docs(attempt_dir))
+            if not tref or tref not in att_pcb.components:
+                exec_reason = "DEFERRED_TARGET_REF_MISSING"
+            elif tref in locked_refs:
+                exec_reason = "LOCKED_REF_FORBIDDEN"
+            else:
+                comp = att_pcb.components[tref]
+                rec_ang = params.get("recommended_angle")
+                txy = params.get("target_xy_mil")
+                dxy = params.get("delta_xy_mil")
+                if rec_ang is not None or txy is not None or dxy is not None:
+                    nx = float(txy[0]) if txy is not None else (comp.x + float(dxy[0]) if dxy is not None else comp.x)
+                    ny = float(txy[1]) if txy is not None else (comp.y + float(dxy[1]) if dxy is not None else comp.y)
+                    nang = float(rec_ang) if rec_ang is not None else comp.angle
+                    place_patch = PcbPatch(placements={tref: PlacementUpdate(x=nx, y=ny, angle=nang)})
+                    g_res = guard_local_patch(place_patch, locked_refs=locked_refs, locked_nets=locked_nets)
+                    if not g_res["allowed"]:
+                        exec_reason = "GUARD_REJECTED:" + ",".join(v["code"] for v in g_res["violations"])
+                    else:
+                        write_pcb_patch(attempt_dir, place_patch)
+                        write_calls += 1
+                        applied = True
+                        exec_reason = f"APPLIED_PLACEMENT_UPDATE:{tref}"
+                else:
+                    exec_reason = "DEFERRED_NO_CONCRETE_POSE_PARAMS"
+        elif stage == "group_ripup_reroute":
+            params = dict(action.get("parameters") or {})
+            target_river = params.get("target_river")
+            if target_river is not None:
+                from .river_router import ripup_and_reroute_bus_group
+
+                att_pcb = parse_pcb_from_docs(load_project_docs(attempt_dir))
+                existing_trks = [
+                    TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, locked=(t.net in locked_nets))
+                    for t in att_pcb.tracks
+                ]
+                existing_vs = [
+                    ViaSpec(v.net, v.x, v.y, v.via_d, v.hole_d, locked=(v.net in locked_nets))
+                    for v in att_pcb.vias
+                ]
+                rr_res = ripup_and_reroute_bus_group(
+                    att_pcb,
+                    target_river,
+                    existing_tracks=existing_trks,
+                    existing_vias=existing_vs,
+                    board_plan=board_plan,
+                    protected_nets=locked_nets,
+                )
+                if rr_res.get("ok"):
+                    new_tracks = [*rr_res["remaining_existing_tracks"], *rr_res["tracks"]]
+                    new_vias = [*rr_res["remaining_existing_vias"], *rr_res["vias"]]
+                    write_pcb_patch(
+                        attempt_dir,
+                        PcbPatch(
+                            tracks=new_tracks,
+                            vias=new_vias,
+                            clear_existing_tracks=True,
+                            clear_existing_vias=True,
+                        ),
+                    )
+                    write_calls += 1
+                    applied = True
+                    exec_reason = "GROUP_RIPUP_REROUTE_COMMITTED"
+                else:
+                    exec_reason = f"GROUP_RIPUP_REROUTE_BLOCKED:{rr_res.get('status')}"
+            else:
+                exec_reason = "DEFERRED_NO_TARGET_RIVER_OR_EXECUTOR"
+        else:
+            exec_reason = f"DEFERRED_UPSTREAM_EXECUTOR_REQUIRED:{stage}"
+
+        if not applied:
+            action_ledger.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "applied": False,
+                    "accepted": False,
+                    "rolled_back": False,
+                    "reason": exec_reason,
+                }
+            )
+            continue
+
+        # 2. Independent verification from disk after action
+        after_eval = _verify_board(target_verify_dir, build_meta=exec_meta)
+        cmp = compare_distinct_candidates(
+            current_best_eval,
+            after_eval,
+            forbid_unnecessary_layer_upgrade=not bool(plan.get("stackup_upgrade_allowed", False)),
+        )
+
+        # 3. Concurrent source drift check before promoting
+        if digest(project_files(src)) != orig_files_sha:
+            rollback_records.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "reason": "CONCURRENT_SOURCE_DRIFT",
+                    "before_hard_gates": current_best_eval["hard_gates"],
+                    "after_hard_gates": after_eval["hard_gates"],
+                }
+            )
+            action_ledger.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "applied": True,
+                    "accepted": False,
+                    "rolled_back": True,
+                    "reason": "CONCURRENT_SOURCE_DRIFT",
+                }
+            )
+            break
+
+        if cmp["better"]:
+            promoted = wdir / f"promoted_{idx}_{stage}"
+            if promoted.exists():
+                shutil.rmtree(promoted)
+            shutil.copytree(target_verify_dir, promoted)
+            current_best_dir = promoted
+            current_best_eval = after_eval
+            action_ledger.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "applied": True,
+                    "accepted": True,
+                    "rolled_back": False,
+                    "reason": cmp["reason"],
+                    "exec_reason": exec_reason,
+                    "hard_gates_after": after_eval["hard_gates"],
+                    "quality_after": after_eval["quality_metrics"],
+                }
+            )
+            if not continue_after_pass and after_eval["hard_gates"]["passed"]:
+                break
+        else:
+            rollback_records.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "reason": cmp["reason"],
+                    "before_hard_gates": current_best_eval["hard_gates"],
+                    "after_hard_gates": after_eval["hard_gates"],
+                    "before_quality": current_best_eval["quality_metrics"],
+                    "after_quality": after_eval["quality_metrics"],
+                }
+            )
+            if ledger is not None and action.get("rule_id"):
+                ledger.record_failure(
+                    run_id=f"{run_id}_s{idx}",
+                    input_sha=digest(project_files(current_best_dir)),
+                    issue_id=str(action["rule_id"]),
+                    action_params={"stage": stage, "parameters": action.get("parameters") or {}},
+                    reason=f"REWORK_ROLLED_BACK:{cmp['reason']}",
+                    evidence_ref=str(target_verify_dir),
+                )
+            action_ledger.append(
+                {
+                    "step": idx,
+                    "stage": stage,
+                    "rule_id": action.get("rule_id"),
+                    "applied": True,
+                    "accepted": False,
+                    "rolled_back": True,
+                    "reason": cmp["reason"],
+                    "exec_reason": exec_reason,
+                    "hard_gates_after": after_eval["hard_gates"],
+                }
+            )
+
+    final_verdict = _eval_verdict(current_best_eval)
+    accepted_cnt = sum(1 for a in action_ledger if a["accepted"])
+    if accepted_cnt > 0 and final_verdict == "PASS":
+        status = "RESOLVED"
+    elif accepted_cnt > 0:
+        status = "IMPROVED_PARTIAL"
+    elif rollback_records:
+        status = "ROLLED_BACK"
+    else:
+        status = "NO_ACTION_APPLIED"
+
+    return {
+        "schema": REWORK_CYCLE_SCHEMA,
+        "status": status,
+        "verdict": final_verdict,
+        "passed": final_verdict == "PASS",
+        "rework_plan": plan,
+        "baseline_metrics": baseline_eval,
+        "final_metrics": current_best_eval,
+        "best_path": str(current_best_dir),
+        "orig_files_sha": orig_files_sha,
+        "final_files_sha": digest(project_files(current_best_dir)),
+        "actions_attempted": len(action_ledger),
+        "actions_accepted": accepted_cnt,
+        "actions_rolled_back": len(rollback_records),
+        "write_calls": write_calls,
+        "action_ledger": action_ledger,
+        "rollback_records": rollback_records,
+    }
+
+
 __all__ = [
     "LEDGER_SCHEMA",
+    "REWORK_CYCLE_SCHEMA",
     "REPAIR_VERIFIER_VERSION",
     "STATE_OPEN",
     "STATE_PENDING_RETEST",
@@ -1003,4 +1493,5 @@ __all__ = [
     "apply_guarded_local_repair",
     "run_local_repair_loop",
     "run_local_repair_from_spec",
+    "execute_rework_cycle",
 ]

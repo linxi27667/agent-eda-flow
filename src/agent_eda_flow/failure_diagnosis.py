@@ -20,9 +20,12 @@ Core invariants:
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 DIAGNOSIS_SCHEMA = "agent-eda-flow/failure-diagnosis/v1"
+REWORK_PLAN_SCHEMA = "agent-eda-flow/rework-plan/v1"
 
 # Ordered 6-tier priority (lower number = must be resolved first because it invalidates downstream claims)
 TIER_PRIORITY = {
@@ -34,6 +37,35 @@ TIER_PRIORITY = {
     "pcb_export_or_parser": 6,
     "unknown": 7,
 }
+
+# v6.5 explicit upstream rework stages (strictly ordered from upstream blockers down to local polish)
+REWORK_STAGES: tuple[str, ...] = (
+    "halt_no_auto_write",
+    "circuit_change",
+    "stackup_reselect",
+    "swap_package",
+    "re_place_or_rotate",
+    "group_ripup_reroute",
+    "local_trace_fix",
+)
+
+REWORK_STAGE_PRIORITY: dict[str, int] = {
+    "halt_no_auto_write": 1,
+    "circuit_change": 2,
+    "stackup_reselect": 3,
+    "swap_package": 4,
+    "re_place_or_rotate": 5,
+    "group_ripup_reroute": 6,
+    "local_trace_fix": 7,
+}
+
+_PASSIVE_PACKAGE_DOWNSIZE_LADDER: dict[str, tuple[str, ...]] = {
+    "1206": ("0805", "0603", "0402"),
+    "0805": ("0603", "0402", "0201"),
+    "0603": ("0402", "0201"),
+    "0402": ("0201",),
+}
+_PKG_SIZE_RE = re.compile(r"(?:^|[^0-9])([RC]|CAP|RES)?(1206|0805|0603|0402|0201)(?:$|[^0-9])", re.IGNORECASE)
 
 
 def _classify_single_item(item: dict[str, Any], *, context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -554,4 +586,869 @@ def diagnose_failure_evidence(
     }
 
 
-__all__ = ["DIAGNOSIS_SCHEMA", "TIER_PRIORITY", "diagnose_failure_evidence"]
+# ---------------------------------------------------------------------------
+# v6.5 Conflict-to-Action Upstream Auto-Rework Routing (Read-Only Planner)
+# ---------------------------------------------------------------------------
+
+
+def _suggest_downsized_packages(package_name: str | None) -> list[str]:
+    """Return smaller standard SMD package candidates for a given passive package (e.g. C0805 -> C0402/C0201)."""
+    raw = str(package_name or "").strip()
+    if not raw:
+        return ["C0402", "C0201"]
+    m = _PKG_SIZE_RE.search(raw)
+    if not m:
+        return ["C0402", "C0201"]
+    prefix = (m.group(1) or "C").upper()
+    if prefix == "CAP":
+        prefix = "C"
+    elif prefix == "RES":
+        prefix = "R"
+    size = m.group(2)
+    smaller = _PASSIVE_PACKAGE_DOWNSIZE_LADDER.get(size, ())
+    return [f"{prefix}{sz}" for sz in smaller]
+
+
+def _resolve_current_layer_count(
+    evidence: Mapping[str, Any],
+    *,
+    current_layers: int | None = None,
+    stackup_code: str | None = None,
+) -> int | None:
+    if isinstance(current_layers, int) and not isinstance(current_layers, bool) and current_layers >= 2:
+        return current_layers
+    for key in ("current_layers", "layer_count", "layers"):
+        val = evidence.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 2:
+            return val
+    st_code = stackup_code or evidence.get("stackup_code") or evidence.get("stackup")
+    if isinstance(st_code, str) and st_code.strip():
+        try:
+            from .stackup_resolver import resolve_stackup
+
+            return resolve_stackup(stackup_code=st_code.strip()).layer_count
+        except ValueError:
+            pass
+    return None
+
+
+def assess_stackup_upgrade_necessity(
+    evidence: Mapping[str, Any] | None = None,
+    *,
+    current_layers: int | None = None,
+    stackup_code: str | None = None,
+) -> dict[str, Any]:
+    """Determine from physical density/impedance/reference-plane evidence whether a stackup upgrade is truly required.
+
+    Explicitly protects low-cost 2L/4L boards from unnecessary layer/process upgrades when standard
+    design rules suffice: returns `upgrade_required=False` and populates `stackup_upgrade_forbidden_reason`.
+    """
+    ev = dict(evidence or {})
+    cur_n = _resolve_current_layer_count(ev, current_layers=current_layers, stackup_code=stackup_code)
+    proofs: list[str] = []
+    rec_min_layers: int | None = None
+
+    def _bump_min(n: int) -> None:
+        nonlocal rec_min_layers
+        even_n = n if n % 2 == 0 else n + 1
+        rec_min_layers = even_n if rec_min_layers is None else max(rec_min_layers, even_n)
+
+    # 1. Explicit routing/escape layer deficit
+    req_route = ev.get("required_routing_layers")
+    if req_route is None:
+        req_route = ev.get("bga_escape_layers_required")
+    avail_route = ev.get("available_routing_layers")
+    if isinstance(req_route, int) and isinstance(avail_route, int) and req_route > avail_route:
+        proofs.append(f"escape_or_routing_layers_deficit:required={req_route}>available={avail_route}")
+        plane_cnt = int(ev.get("min_required_reference_planes") or ev.get("available_plane_layers") or (2 if req_route >= 3 else 0))
+        _bump_min(max((cur_n or 2) + 2, req_route + plane_cnt))
+
+    # 2. Fine-pitch high-pin-count BGA escape physics on 2L/4L
+    bga_pitch = ev.get("bga_pitch_mm")
+    bga_balls = ev.get("bga_ball_count")
+    bga_rows = ev.get("bga_signal_rows")
+    if isinstance(bga_pitch, (int, float)) and bga_pitch <= 0.65:
+        if (isinstance(bga_balls, int) and bga_balls >= 100) or (isinstance(bga_rows, int) and bga_rows >= 4):
+            if cur_n is None or cur_n <= 4:
+                proofs.append(
+                    f"fine_pitch_bga_escape_infeasible:pitch_mm={bga_pitch},balls={bga_balls},rows={bga_rows},layers={cur_n}"
+                )
+                _bump_min(6 if (bga_balls or 0) < 250 else 8)
+
+    # 3. Controlled-impedance / reference-plane physics impossibility
+    min_ref_planes = ev.get("min_required_reference_planes")
+    avail_planes = ev.get("available_plane_layers")
+    if isinstance(min_ref_planes, int) and isinstance(avail_planes, int) and min_ref_planes > avail_planes:
+        proofs.append(f"reference_plane_deficit:required={min_ref_planes}>available={avail_planes}")
+        _bump_min(max(4, (cur_n or 2) + 2, min_ref_planes + int(avail_route or 2)))
+
+    if ev.get("controlled_impedance_required") and (
+        ev.get("has_adjacent_reference_plane") is False or ev.get("no_reference_plane_possible") is True
+    ):
+        proofs.append("controlled_impedance_missing_reference_plane")
+        _bump_min(max(4, (cur_n or 2) + 2))
+
+    imp_err = ev.get("impedance_error_pct")
+    imp_tol = ev.get("max_impedance_tol_pct")
+    if (
+        isinstance(imp_err, (int, float))
+        and isinstance(imp_tol, (int, float))
+        and imp_err > imp_tol
+        and (ev.get("standard_width_infeasible") or ev.get("dielectric_infeasible"))
+    ):
+        proofs.append(f"impedance_dielectric_infeasible:error_pct={imp_err}>tol_pct={imp_tol}")
+        _bump_min(max(4, (cur_n or 2) + 2))
+
+    # 4. Verified total layer saturation after placement & corridor reroute exhaustion
+    if ev.get("density_infeasible") is True and ev.get("all_placement_and_reroute_exhausted") is True:
+        proofs.append("verified_routing_density_saturation_after_rework_exhaustion")
+        _bump_min(max(4, (cur_n or 2) + 2))
+
+    if ev.get("stackup_physics_infeasible") is True and (ev.get("physics_reason") or ev.get("required_min_layers")):
+        proofs.append(str(ev.get("physics_reason") or "stackup_physics_infeasible"))
+        _bump_min(int(ev.get("required_min_layers") or max(4, (cur_n or 2) + 2)))
+
+    if proofs:
+        return {
+            "upgrade_required": True,
+            "current_layers": cur_n,
+            "recommended_min_layers": rec_min_layers,
+            "physics_proof": proofs,
+            "stackup_upgrade_forbidden_reason": None,
+        }
+
+    if cur_n is not None and cur_n <= 4:
+        forbidden = (
+            f"Current low-cost {cur_n}L stackup is physically sufficient under standard rules "
+            "(no proven escape-layer, reference-plane, or impedance infeasibility); "
+            "preserve low-cost stackup and resolve via placement, corridor, or local rework."
+        )
+    else:
+        forbidden = (
+            "No physical density, reference-plane, or impedance infeasibility proven for current stackup; "
+            "stackup upgrade forbidden until lower-cost rework stages are exhausted."
+        )
+    return {
+        "upgrade_required": False,
+        "current_layers": cur_n,
+        "recommended_min_layers": None,
+        "physics_proof": [],
+        "stackup_upgrade_forbidden_reason": forbidden,
+    }
+
+
+def _collect_targets(item: Mapping[str, Any], ctx: Mapping[str, Any]) -> tuple[list[str], list[str], str | None]:
+    refs: list[str] = []
+    nets: list[str] = []
+    for rk in ("ref", "target_ref", "partner_ref", "bga_ref", "cap_ref", "ic_ref"):
+        val = item.get(rk)
+        if val and str(val).strip() not in refs:
+            refs.append(str(val).strip())
+    detail = item.get("action_detail")
+    if isinstance(detail, Mapping):
+        tref = detail.get("target_ref")
+        if tref and str(tref).strip() not in refs:
+            refs.append(str(tref).strip())
+    for rlist_k in ("refs", "colliding_neighbor_refs", "missing_refs"):
+        vals = item.get(rlist_k)
+        if isinstance(vals, (list, tuple)):
+            for v in vals:
+                if v and str(v).strip() not in refs:
+                    refs.append(str(v).strip())
+
+    for nk in ("net", "power_domain", "present_net", "focus_net"):
+        val = item.get(nk)
+        if val and str(val).strip() not in nets:
+            nets.append(str(val).strip())
+    for nlist_k in ("nets", "missing_nets", "missing_members", "present_members"):
+        vals = item.get(nlist_k)
+        if isinstance(vals, (list, tuple)):
+            for v in vals:
+                if v and str(v).strip() not in nets:
+                    nets.append(str(v).strip())
+    if not nets and ctx.get("focus_net"):
+        nets.append(str(ctx["focus_net"]))
+
+    group = (
+        item.get("bus_group")
+        or item.get("group_name")
+        or item.get("group")
+        or item.get("interface")
+        or (detail.get("bus_group") if isinstance(detail, Mapping) else None)
+    )
+    return refs, nets, (str(group).strip() if group else None)
+
+
+def classify_upstream_rework_action(
+    item: Mapping[str, Any],
+    *,
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Map one diagnostic finding / feedback item cleanly to an explicit v6.5 upstream rework stage.
+
+    Stages (ordered by upstream authority):
+      1. `halt_no_auto_write`: environment / stale artifact / missing tool / spec / model / unknown / export-only
+      2. `circuit_change`: schematic / interface / pinmux / half-diff / missing required bus member / termination / ESD
+      3. `stackup_reselect`: ONLY when density/impedance/reference-plane physics proves current stackup infeasible
+      4. `swap_package`: passive/IC package downsizing (e.g. C0805 -> C0402/C0201) when pocket/dam blocked
+      5. `re_place_or_rotate`: module/IC move, rotation, or fanout-edge change (order inversions, non-facing edges, body mismatch)
+      6. `group_ripup_reroute`: atomic bus group rip-up & channel/layer reassignment (`ripup_and_reroute_bus_group`)
+      7. `local_trace_fix`: minor clearance / detour / glossing / localized open fix on an already-feasible corridor
+    """
+    ctx = dict(context or {})
+    item_dict = dict(item)
+    merged_ev = {**ctx, **item_dict}
+    code = str(item_dict.get("code") or item_dict.get("rule_id") or item_dict.get("gate") or "").strip().upper()
+    reason = str(item_dict.get("reason") or "").strip().upper()
+    msg = str(item_dict.get("message") or "").strip()
+    combined = f"{code} {reason} {msg.upper()}"
+    sugg_action = str(
+        item_dict.get("suggested_upstream_action") or item_dict.get("suggested_action") or ""
+    ).strip().lower()
+    action_detail = dict(item_dict.get("action_detail") or {}) if isinstance(item_dict.get("action_detail"), Mapping) else {}
+    blockers = list(item_dict.get("blockers") or ()) if isinstance(item_dict.get("blockers"), (list, tuple)) else []
+    blocker_kinds = {str(b.get("kind") or "").strip().lower() for b in blockers if isinstance(b, Mapping)}
+
+    r4 = _classify_single_item(item_dict, context=ctx)
+    target_refs, target_nets, target_group = _collect_targets(item_dict, ctx)
+    stackup_eval = assess_stackup_upgrade_necessity(merged_ev)
+
+    def _build(
+        *,
+        stage: str,
+        handler: str,
+        rationale: str,
+        parameters: dict[str, Any] | None = None,
+        allow_auto_write: bool = False,
+        certainty: str | None = None,
+        stackup_forbidden_reason: str | None = None,
+        missing_evidence: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "stage": stage,
+            "stage_priority": REWORK_STAGE_PRIORITY[stage],
+            "rule_id": code or str(item_dict.get("interface") or reason or "UNKNOWN"),
+            "code": code or reason or "UNKNOWN",
+            "r4_attribution": r4["attribution"],
+            "r4_domain": r4["domain"],
+            "certainty": certainty or r4["certainty"],
+            "affected_objects": list(r4["affected_objects"]),
+            "target_refs": target_refs,
+            "target_nets": target_nets,
+            "target_group": target_group,
+            "action_handler": handler,
+            "parameters": dict(parameters or {}),
+            "rationale": rationale,
+            "allow_auto_write": bool(allow_auto_write),
+            "forbid_gerber_edit": True,
+            "allow_constraint_relaxation": False,
+            "stackup_upgrade_forbidden_reason": stackup_forbidden_reason,
+            "missing_evidence": list(missing_evidence if missing_evidence is not None else r4["missing_evidence"]),
+        }
+
+    # --- 1. HALT: Environment, Stale Artifact, Missing Tool, Spec/Load/Model, Export-only, Immutable ---
+    if (
+        r4["priority_rank"] <= 4
+        or r4["domain"] == "export_or_parser_audit"
+        or any(
+            tok in combined
+            for tok in (
+                "STALE_ARTIFACT",
+                "STALE_OUTPUT",
+                "STALE_MANIFEST",
+                "HASH_MISMATCH",
+                "SHA256_MISMATCH",
+                "MANIFEST_MISMATCH",
+                "IMMUTABLE_",
+                "PATCH_LOCKED_",
+                "WRITER_LOCK_CONFLICT",
+                "TOOL_MISSING",
+            )
+        )
+        or bool(merged_ev.get("export_only_mismatch"))
+        or bool(merged_ev.get("stale_artifact"))
+        or str(item_dict.get("origin") or "").strip().lower() in {"export", "gerber_only", "unknown"}
+    ):
+        return _build(
+            stage="halt_no_auto_write",
+            handler="halt",
+            rationale=r4["recommended_action"]
+            if r4["priority_rank"] <= 4 or r4["domain"] == "export_or_parser_audit"
+            else "Environment, stale-artifact, hash-mismatch, export-only, or locked-object fault detected; halt without auto-writing copper or relaxing constraints.",
+            parameters={"r4_domain": r4["domain"], "reason": reason or code},
+            allow_auto_write=False,
+            certainty="confirmed" if code else r4["certainty"],
+        )
+
+    # --- 2. CIRCUIT CHANGE: Half-diff pair, missing required member, pin-swap, termination, ESD, Tier-5 ---
+    if (
+        any(
+            tok in combined
+            for tok in (
+                "HALF_DIFF_PAIR",
+                "MISSING_REQUIRED_MEMBER",
+                "SERIES_NET_MERGED",
+                "PIN_SWAP_REQUIRED",
+                "MISSING_SERIES_TERMINATION",
+                "MISSING_ESD",
+                "TERMINATION_REQUIRED",
+                "TOPOLOGY_DEFECT",
+            )
+        )
+        or (code in {"TIMING_BUDGET_EXCEEDED", "SKEW_BUDGET_EXCEEDED"} and (item_dict.get("requires_series_termination") or item_dict.get("pin_swap_required")))
+        or r4["attribution"] == "circuit_or_interface"
+    ):
+        return _build(
+            stage="circuit_change",
+            handler="schematic_circuit_change",
+            rationale="Schematic/topology/interface defect (e.g. half-diff pair, missing bus member, pin-swap, series termination, ESD, or verified electrical failure) requires upstream circuit intervention.",
+            parameters={
+                "missing_members": list(item_dict.get("missing_members") or ()),
+                "present_members": list(item_dict.get("present_members") or ()),
+                "pin_swap_required": bool(item_dict.get("pin_swap_required")),
+                "requires_series_termination": bool(item_dict.get("requires_series_termination")),
+            },
+            allow_auto_write=False,
+            certainty="confirmed",
+        )
+
+    # --- 3. STACKUP RESELECT: ONLY when physical density/impedance/reference-plane infeasibility is proven ---
+    wants_stackup_check = (
+        sugg_action == "stackup_reselect"
+        or bool(item_dict.get("request_stackup_upgrade"))
+        or bool(item_dict.get("stackup_physics_infeasible"))
+        or any(
+            tok in combined
+            for tok in (
+                "STACKUP_INFEASIBLE",
+                "STACKUP_DENSITY_INFEASIBLE",
+                "IMPEDANCE_STACKUP_INFEASIBLE",
+                "NO_REFERENCE_PLANE",
+                "BGA_ESCAPE_LAYERS_EXCEEDED",
+                "ALL_LAYERS_SATURATED",
+            )
+        )
+        or (code == "LAYER_ROLE_CONFLICT" and item_dict.get("available_routing_layers") == 0)
+    )
+    if wants_stackup_check or stackup_eval["upgrade_required"]:
+        if stackup_eval["upgrade_required"]:
+            return _build(
+                stage="stackup_reselect",
+                handler="reselect_stackup",
+                rationale=(
+                    "Physical stackup infeasibility proven ("
+                    + "; ".join(stackup_eval["physics_proof"])
+                    + f"); upgrade stackup to >= {stackup_eval['recommended_min_layers']}L."
+                ),
+                parameters={
+                    "current_layers": stackup_eval["current_layers"],
+                    "recommended_min_layers": stackup_eval["recommended_min_layers"],
+                    "physics_proof": stackup_eval["physics_proof"],
+                },
+                allow_auto_write=False,
+                certainty="confirmed",
+                stackup_forbidden_reason=None,
+            )
+        # Stackup upgrade requested/considered, but current (e.g. 2L/4L) stackup IS sufficient!
+        # Downgrade cleanly to the lowest-cost feasible rework stage and record explicit forbidden reason.
+        fallback_stage = (
+            "group_ripup_reroute"
+            if (target_group or "LAYER" in combined or "BUS" in combined or "CHANNEL" in combined)
+            else "re_place_or_rotate"
+            if ("CONGEST" in combined or "DENSITY" in combined)
+            else "local_trace_fix"
+        )
+        fallback_handler = {
+            "group_ripup_reroute": "ripup_and_reroute_bus_group",
+            "re_place_or_rotate": "re_place_or_rotate_module",
+            "local_trace_fix": "apply_guarded_local_repair",
+        }[fallback_stage]
+        return _build(
+            stage=fallback_stage,
+            handler=fallback_handler,
+            rationale=(
+                f"Stackup upgrade rejected: {stackup_eval['stackup_upgrade_forbidden_reason']} "
+                f"Routing rework to '{fallback_stage}'."
+            ),
+            parameters={"current_layers": stackup_eval["current_layers"], "target_group": target_group},
+            allow_auto_write=False,
+            certainty="confirmed",
+            stackup_forbidden_reason=stackup_eval["stackup_upgrade_forbidden_reason"],
+        )
+
+    # --- 4. SWAP PACKAGE: Decoupling pocket / BGA belly blocked or oversized passive package ---
+    is_belly_p4 = (
+        any(tok in combined for tok in ("P4_SMD_TOMBSTONE_DAM", "P4_SMALL_SMD_VIA_IN_PAD"))
+        and (
+            str(item_dict.get("placement_zone") or "").lower() == "bga_belly"
+            or bool(item_dict.get("blocked_by_signal_vias"))
+            or bool(item_dict.get("blocked_by_balls"))
+            or bool(item_dict.get("package_too_large"))
+        )
+    )
+    if (
+        sugg_action == "swap_package"
+        or is_belly_p4
+        or any(
+            tok in combined
+            for tok in (
+                "DECOUPLING_POCKET_BLOCKED",
+                "CAP_PACKAGE_TOO_LARGE",
+                "PACKAGE_DOWNSIZE_REQUIRED",
+                "SWAP_PACKAGE",
+                "BLOCKED_BY_SIGNAL_BALLS",
+            )
+        )
+        or (
+            bool(item_dict.get("blocked_by_signal_vias") or item_dict.get("blocked_by_balls"))
+            and (item_dict.get("cap_ref") or item_dict.get("power_domain") or "DECOUP" in combined)
+        )
+    ):
+        cur_pkg = str(item_dict.get("footprint") or item_dict.get("package") or action_detail.get("current_package") or "").strip()
+        rec_pkgs = list(item_dict.get("recommended_packages") or _suggest_downsized_packages(cur_pkg))
+        return _build(
+            stage="swap_package",
+            handler="swap_package_candidate",
+            rationale=(
+                f"Decoupling/passive pocket blocked under current package '{cur_pkg or 'unknown'}'; "
+                f"downsize or substitute verified package ({' -> '.join(rec_pkgs) or 'smaller footprint'})."
+            ),
+            parameters={
+                "target_ref": target_refs[0] if target_refs else None,
+                "current_package": cur_pkg or None,
+                "recommended_packages": rec_pkgs,
+                "power_domain": item_dict.get("power_domain") or action_detail.get("power_domain"),
+                "reason": reason or str(action_detail.get("reason") or "pocket_blocked"),
+            },
+            allow_auto_write=False,
+            certainty="confirmed",
+            stackup_forbidden_reason=stackup_eval["stackup_upgrade_forbidden_reason"],
+        )
+
+    # --- 5. RE-PLACE OR ROTATE: Congestion inversions, non-facing edges, footprint body mismatch, movable P4 ---
+    order_inv = int(item_dict.get("order_inversions") or action_detail.get("order_inversions") or 0)
+    non_facing = int(item_dict.get("non_facing_exit_edges") or 0)
+    has_non_facing_blocker = "non_facing_exit_edge" in blocker_kinds or non_facing > 0
+    has_crossing_blocker = "endpoint_crossing" in blocker_kinds or order_inv >= 2
+    is_p4_movable = (
+        any(tok in combined for tok in ("P4_SMD_TOMBSTONE_DAM", "P4_SMALL_SMD_VIA_IN_PAD"))
+        and not bool(item_dict.get("via_only_repositionable"))
+    )
+    if (
+        sugg_action in {"rotate_part", "move_part", "change_fanout_edge", "re_place_or_rotate"}
+        or has_non_facing_blocker
+        or has_crossing_blocker
+        or is_p4_movable
+        or any(
+            tok in combined
+            for tok in (
+                "FOOTPRINT_BODY_MISMATCH",
+                "SHRUNK_BODY",
+                "OVERSIZED_BODY",
+                "ROTATED_90_BODY",
+                "BODY_COLLISION",
+                "FOOTPRINT_COLLISION",
+                "OVERLAP",
+                "OFFBOARD",
+                "CONN_BACKWARD",
+                "SPLIT_ISLAND",
+                "PROXIMITY",
+                "POWER_LOOP_EXCEEDED",
+                "DECOUPLING_LOOP_EXCEEDED",
+            )
+        )
+    ):
+        rec_angle = item_dict.get("recommended_angle", action_detail.get("recommended_angle"))
+        rec_edge = item_dict.get("recommended_exit_edge", action_detail.get("recommended_exit_edge"))
+        has_concrete_pose = (
+            rec_angle is not None
+            or item_dict.get("target_xy_mil") is not None
+            or item_dict.get("delta_xy_mil") is not None
+        )
+        can_auto_place = bool(
+            target_refs
+            and has_concrete_pose
+            and ctx.get("ref_lock_checked") is True
+            and ctx.get("ref_is_locked") is False
+        )
+        return _build(
+            stage="re_place_or_rotate",
+            handler="re_place_or_rotate_module",
+            rationale=(
+                "Placement/orientation or entity-body conflict detected "
+                f"(order_inversions={order_inv}, non_facing_edges={non_facing}, code={code or sugg_action}); "
+                "re-place, rotate module, or realign exit edge before rerouting."
+            ),
+            parameters={
+                "target_ref": target_refs[0] if target_refs else None,
+                "suggested_subaction": sugg_action or ("rotate_part" if rec_angle is not None else "move_part"),
+                "recommended_angle": rec_angle,
+                "recommended_exit_edge": rec_edge,
+                "target_xy_mil": item_dict.get("target_xy_mil"),
+                "delta_xy_mil": item_dict.get("delta_xy_mil"),
+                "order_inversions": order_inv,
+                "non_facing_exit_edges": non_facing or (1 if has_non_facing_blocker else 0),
+                "colliding_neighbor_refs": list(item_dict.get("colliding_neighbor_refs") or ()),
+            },
+            allow_auto_write=can_auto_place,
+            certainty="confirmed",
+            stackup_forbidden_reason=stackup_eval["stackup_upgrade_forbidden_reason"],
+        )
+
+    # --- 6. GROUP RIP-UP & REROUTE: Layer-role conflicts, fallback_to_trunk_required, timing/bus channel congestion ---
+    is_timing_group = (
+        bool(item_dict.get("fallback_to_trunk_required"))
+        or (
+            any(tok in combined for tok in ("TIMING_BUDGET_EXCEEDED", "SKEW_BUDGET_EXCEEDED", "INTRA_PAIR_SKEW_EXCEEDED"))
+            and not bool(item_dict.get("meander_tunable"))
+        )
+    )
+    has_channel_deficit = item_dict.get("channel_margin") is not None and int(item_dict["channel_margin"]) < 0
+    is_bus_unrouted_or_short = (
+        bool(target_group or item_dict.get("corridor_congested") or has_channel_deficit)
+        and any(tok in combined for tok in ("UNROUTED", "OPEN", "SHORT", "CHANNEL", "DEFICIT", "CONGEST", "BUS", "GROUP"))
+    )
+    if (
+        code in {"LAYER_ROLE_CONFLICT", "ILLEGAL_LAYER_ID", "BUS_CHANNEL_DEFICIT", "GROUP_ROUTING_BLOCKED", "CORRIDOR_CONGESTED"}
+        or sugg_action == "change_layer"
+        or is_timing_group
+        or is_bus_unrouted_or_short
+        or has_channel_deficit
+        or "channel_deficit" in blocker_kinds
+    ):
+        return _build(
+            stage="group_ripup_reroute",
+            handler="ripup_and_reroute_bus_group",
+            rationale=(
+                "Bus/group corridor, layer-role, or trunk-timing conflict requires atomic group rip-up "
+                "and channel/layer reassignment via ripup_and_reroute_bus_group."
+            ),
+            parameters={
+                "target_group": target_group,
+                "target_nets": target_nets,
+                "current_layer_id": item_dict.get("layer_id") or action_detail.get("current_layer_id"),
+                "preferred_layer_id": item_dict.get("recommended_layer_id"),
+                "fallback_to_trunk_required": bool(item_dict.get("fallback_to_trunk_required")),
+                "channel_margin": item_dict.get("channel_margin"),
+            },
+            allow_auto_write=bool(
+                item_dict.get("target_river") is not None
+                and ctx.get("net_lock_checked") is True
+                and ctx.get("net_is_locked") is False
+            ),
+            certainty="confirmed",
+            stackup_forbidden_reason=stackup_eval["stackup_upgrade_forbidden_reason"],
+        )
+
+    # --- 7. LOCAL TRACE FIX: Localized open/unrouted signal, source-confirmed clearance short, detour/gloss/DRC ---
+    is_source_short = (
+        code in {"SHORT_CIRCUIT", "COPPER_SHORT", "PATH_NET_SHORT"}
+        and not ctx.get("net_is_locked", False)
+        and not ctx.get("export_only_mismatch", False)
+    )
+    is_artwork_short_unconfirmed = "SHORT" in code and not is_source_short and not bool(item_dict.get("source_confirmed"))
+    if is_artwork_short_unconfirmed:
+        return _build(
+            stage="halt_no_auto_write",
+            handler="halt",
+            rationale="Unconfirmed or export-side short requires root-cause isolation before modifying layout; never edit Gerber.",
+            parameters={"r4_domain": r4["domain"]},
+            allow_auto_write=False,
+            certainty="confirmed",
+        )
+
+    if (
+        is_source_short
+        or any(
+            tok in combined
+            for tok in (
+                "UNROUTED_SIGNAL",
+                "P0_UNROUTED_NET",
+                "COPPER_OPEN",
+                "PATH_NET_OPEN",
+                "PATH_NET_UNROUTED",
+                "PATH_LIMIT_EXCEEDED",
+                "DETOUR_EXCESS",
+                "MEANDER_SELF_COUPLING",
+                "TIMING_BUDGET_EXCEEDED",
+                "MINOR_CLEARANCE",
+                "CLEARANCE_VIOLATION",
+                "P4_SMD_TOMBSTONE_DAM",
+                "EPRJ3_DRC_ERROR",
+                "DRC",
+                "SILK",
+                "STUB",
+                "STITCH",
+                "POUR",
+                "RETURN",
+                "REFERENCE_VOID",
+                "SPLIT_CROSSING",
+                "CROSSTALK",
+            )
+        )
+        or r4["domain"] in {"local_reroute", "dfm_and_signoff_polish"}
+    ):
+        return _build(
+            stage="local_trace_fix",
+            handler="apply_guarded_local_repair",
+            rationale=(
+                "Localized clearance, detour, glossing, or open-signal fault on a feasible corridor; "
+                "apply bounded local trace repair and re-verify independently."
+            ),
+            parameters={
+                "target_nets": target_nets,
+                "endpoints": list(item_dict.get("endpoints") or ()),
+                "patch": item_dict.get("patch"),
+                "is_short_clearance_fix": is_source_short,
+            },
+            allow_auto_write=bool(r4["allow_auto_write"]) or bool(
+                (code == "UNROUTED_SIGNAL" or is_source_short)
+                and target_nets
+                and ctx.get("source_board_confirmed_open", is_source_short) is True
+                and ctx.get("net_lock_checked") is True
+                and ctx.get("net_is_locked") is False
+            ),
+            certainty="confirmed",
+            stackup_forbidden_reason=stackup_eval["stackup_upgrade_forbidden_reason"],
+        )
+
+    # --- Fallback: Unknown fault -> strict fail-closed HALT ---
+    return _build(
+        stage="halt_no_auto_write",
+        handler="halt",
+        rationale=f"Unclassified or insufficient evidence for '{code or msg[:60] or 'unknown'}'; halt without modifying board.",
+        parameters={"r4_domain": r4["domain"]},
+        allow_auto_write=False,
+        certainty="unknown",
+        missing_evidence=["sufficient_root_cause_evidence"],
+    )
+
+
+def plan_rework_actions(
+    findings: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    report: Mapping[str, Any] | None = None,
+    congestion_feedback: Sequence[Mapping[str, Any]] | None = None,
+    decoupling_report: Mapping[str, Any] | None = None,
+    timing_reports: Sequence[Mapping[str, Any]] | None = None,
+    footprint_body_audit: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Synthesize a prioritized, read-only upstream rework plan from all diagnostic evidence sources."""
+    ctx = dict(context or {})
+    raw_items: list[dict[str, Any]] = [dict(f) for f in (findings or ())]
+
+    rep_dict = dict(report) if report is not None else None
+    r4_diag = diagnose_failure_evidence(
+        [dict(f) for f in (findings or ())],
+        report=rep_dict,
+        context=ctx,
+    )
+
+    if rep_dict is not None:
+        if rep_dict.get("stale_artifact_detected") or rep_dict.get("stale_output_detected"):
+            raw_items.append(
+                {
+                    "code": "STALE_ARTIFACT",
+                    "verdict": "FAIL",
+                    "message": "Artifact/board hash mismatch detected; halt without modifying board.",
+                }
+            )
+        for chk in rep_dict.get("checks") or ():
+            if not isinstance(chk, Mapping):
+                continue
+            v = str(chk.get("verdict") or chk.get("state") or "").upper()
+            if chk.get("required") is False and v in {"UNMEASURED", "NOT_APPLICABLE"}:
+                continue
+            if v == "FAIL" or (v == "UNMEASURED" and chk.get("required") is not False):
+                raw_items.append(dict(chk))
+        for fnd in rep_dict.get("findings") or ():
+            if isinstance(fnd, Mapping):
+                sev = str(fnd.get("severity") or "").lower()
+                v = str(fnd.get("verdict") or "").upper()
+                if sev in {"error", "blocker", "warning", "warn"} or v in {"FAIL", "UNMEASURED"}:
+                    raw_items.append(dict(fnd))
+        if congestion_feedback is None and isinstance(rep_dict.get("congestion_feedback"), Sequence):
+            congestion_feedback = rep_dict["congestion_feedback"]
+        if decoupling_report is None and isinstance(rep_dict.get("decoupling_report"), Mapping):
+            decoupling_report = rep_dict["decoupling_report"]
+        if timing_reports is None and isinstance(rep_dict.get("timing_reports"), Sequence):
+            timing_reports = rep_dict["timing_reports"]
+        if footprint_body_audit is None and isinstance(rep_dict.get("footprint_body_audit"), Mapping):
+            footprint_body_audit = rep_dict["footprint_body_audit"]
+
+    # Ingest D006 `congestion_feedback`
+    for fb in congestion_feedback or ():
+        if not isinstance(fb, Mapping):
+            continue
+        fb_copy = dict(fb)
+        fb_copy.setdefault("code", "CONGESTION_FEEDBACK")
+        raw_items.append(fb_copy)
+
+    # Ingest D006 `decoupling_report`
+    if isinstance(decoupling_report, Mapping):
+        for rej in decoupling_report.get("rejected_candidates") or ():
+            if not isinstance(rej, Mapping):
+                continue
+            rej_item = dict(rej)
+            rej_item.setdefault("code", "DECOUPLING_POCKET_BLOCKED")
+            if rej_item.get("cap_ref"):
+                rej_item.setdefault("ref", rej_item["cap_ref"])
+            raw_items.append(rej_item)
+        if decoupling_report.get("p4_all_caps_clean") is False:
+            raw_items.append(
+                {
+                    "code": "P4_SMD_TOMBSTONE_DAM",
+                    "ref": decoupling_report.get("bga_ref"),
+                    "placement_zone": "bga_belly",
+                    "blocked_by_signal_vias": True,
+                    "message": "Decoupling report flagged P4 SMD tombstone/via-dam violation in BGA belly.",
+                }
+            )
+
+    # Ingest v6.4 timing/meander reports (`fallback_to_trunk_required` / `TIMING_BUDGET_EXCEEDED`)
+    for trep in timing_reports or ():
+        if not isinstance(trep, Mapping):
+            continue
+        if trep.get("fallback_to_trunk_required") or str(trep.get("status") or "").upper() == "FAIL":
+            raw_items.append(
+                {
+                    "code": "TIMING_BUDGET_EXCEEDED",
+                    "group": trep.get("group"),
+                    "fallback_to_trunk_required": bool(trep.get("fallback_to_trunk_required")),
+                    "meander_tunable": bool(
+                        not trep.get("fallback_to_trunk_required")
+                        and trep.get("self_coupling_ok", True)
+                        and trep.get("neighbor_crosstalk_ok", True)
+                    ),
+                    "message": str(
+                        trep.get("fallback_reason")
+                        or f"Timing budget failed on group '{trep.get('group')}' (margin_ps={trep.get('worst_margin_ps')})."
+                    ),
+                }
+            )
+
+    # Ingest v6.2 footprint body outline audit (`FOOTPRINT_BODY_MISMATCH`)
+    if isinstance(footprint_body_audit, Mapping):
+        for bitem in footprint_body_audit.get("items") or ():
+            if not isinstance(bitem, Mapping):
+                continue
+            b_status = str(bitem.get("status") or "").upper()
+            n_col = list(bitem.get("colliding_neighbor_refs") or ())
+            if b_status == "DISCREPANCY" or n_col:
+                raw_items.append(
+                    {
+                        "code": "FOOTPRINT_BODY_MISMATCH",
+                        "ref": bitem.get("ref"),
+                        "discrepancy_type": bitem.get("discrepancy_type"),
+                        "colliding_neighbor_refs": n_col,
+                        "message": (
+                            f"Footprint body discrepancy '{bitem.get('discrepancy_type')}' on "
+                            f"'{bitem.get('ref')}' with neighbor collisions {n_col}."
+                        ),
+                    }
+                )
+
+    if ctx.get("stale_previous_output") or ctx.get("stale_artifact"):
+        raw_items.append(
+            {
+                "code": "STALE_ARTIFACT",
+                "verdict": "FAIL",
+                "message": "Stale output/artifact context flag set; halt without modifying board.",
+            }
+        )
+
+    stackup_summary = assess_stackup_upgrade_necessity(ctx)
+
+    if not raw_items:
+        if rep_dict is not None and str(rep_dict.get("verdict") or "").upper() in {"FAIL", "UNMEASURED"}:
+            halt_act = classify_upstream_rework_action(
+                {"code": "UNKNOWN", "message": "Failure reported without structured diagnostic evidence."},
+                context=ctx,
+            )
+            return {
+                "schema": REWORK_PLAN_SCHEMA,
+                "read_only": True,
+                "write_calls": 0,
+                "primary_stage": "halt_no_auto_write",
+                "halt_required": True,
+                "allow_any_auto_write": False,
+                "stackup_upgrade_allowed": False,
+                "stackup_upgrade_forbidden_reason": stackup_summary["stackup_upgrade_forbidden_reason"],
+                "stages_present": ["halt_no_auto_write"],
+                "actions": [halt_act],
+                "r4_diagnosis": r4_diag,
+            }
+        return {
+            "schema": REWORK_PLAN_SCHEMA,
+            "read_only": True,
+            "write_calls": 0,
+            "primary_stage": "none",
+            "halt_required": False,
+            "allow_any_auto_write": False,
+            "stackup_upgrade_allowed": False,
+            "stackup_upgrade_forbidden_reason": stackup_summary["stackup_upgrade_forbidden_reason"],
+            "stages_present": [],
+            "actions": [],
+            "r4_diagnosis": r4_diag,
+        }
+
+    actions: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for item in raw_items:
+        act = classify_upstream_rework_action(item, context=ctx)
+        dedup_k = (
+            act["stage"],
+            act["rule_id"],
+            tuple(act["target_refs"]),
+            tuple(act["target_nets"]),
+            act["target_group"],
+            act["rationale"],
+        )
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        actions.append(act)
+
+    actions.sort(key=lambda a: (a["stage_priority"], a["rule_id"]))
+
+    halt_required = any(a["stage"] == "halt_no_auto_write" for a in actions)
+    if halt_required:
+        for a in actions:
+            a["allow_auto_write"] = False
+
+    stackup_allowed = any(a["stage"] == "stackup_reselect" for a in actions) and not halt_required
+    forbidden_reason: str | None = None
+    if not stackup_allowed:
+        forbidden_reason = next(
+            (a["stackup_upgrade_forbidden_reason"] for a in actions if a.get("stackup_upgrade_forbidden_reason")),
+            stackup_summary["stackup_upgrade_forbidden_reason"],
+        )
+
+    stages_present = list(dict.fromkeys(a["stage"] for a in actions))
+    return {
+        "schema": REWORK_PLAN_SCHEMA,
+        "read_only": True,
+        "write_calls": 0,
+        "primary_stage": actions[0]["stage"],
+        "halt_required": halt_required,
+        "allow_any_auto_write": any(a["allow_auto_write"] for a in actions),
+        "stackup_upgrade_allowed": stackup_allowed,
+        "stackup_upgrade_forbidden_reason": forbidden_reason,
+        "stages_present": stages_present,
+        "actions": actions,
+        "r4_diagnosis": r4_diag,
+    }
+
+
+__all__ = [
+    "DIAGNOSIS_SCHEMA",
+    "REWORK_PLAN_SCHEMA",
+    "REWORK_STAGES",
+    "REWORK_STAGE_PRIORITY",
+    "TIER_PRIORITY",
+    "assess_stackup_upgrade_necessity",
+    "classify_upstream_rework_action",
+    "diagnose_failure_evidence",
+    "plan_rework_actions",
+]
