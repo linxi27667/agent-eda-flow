@@ -730,6 +730,51 @@ def _resolve_signal_layers(pcb: ParsedPcb, board_plan: BoardPlan | None = None) 
     return [lid for lid in (1, 2) if lid in cu_set] or [copper_layers[0]]
 
 
+def _validate_board_plan_bus_and_diff_constraints(
+    pcb: ParsedPcb,
+    board_plan: BoardPlan | None,
+) -> None:
+    """Strictly validate `board_plan.bus_rivers` and `board_plan.diff_pairs` against layer roles and P/N pairing."""
+    if board_plan is None:
+        return
+    from .interface_topology import find_diff_pair_map
+
+    sig_lids = set(_resolve_signal_layers(pcb, board_plan))
+    planes_set, _, _ = _derive_plane_layer_sets(pcb, board_plan)
+    if getattr(board_plan, "plane_layers", ()):
+        planes_set |= set(board_plan.plane_layers)
+    if getattr(board_plan, "resolved_stackup", None) is not None and getattr(board_plan, "has_explicit_layer_roles", False):
+        planes_set |= set(board_plan.resolved_stackup.plane_layer_ids)
+
+    for dp in getattr(board_plan, "diff_pairs", ()):
+        if not (dp.pos and dp.neg) or dp.pos == dp.neg:
+            raise ValueError(
+                f"board_plan.diff_pairs entry has incomplete/invalid P/N pair: pos={dp.pos!r}, neg={dp.neg!r}"
+            )
+        if getattr(dp, "layers", ()):
+            bad_dp_lids = [lid for lid in dp.layers if lid in planes_set or lid not in sig_lids]
+            if bad_dp_lids:
+                raise ValueError(
+                    f"board_plan.diff_pairs ({dp.pos}/{dp.neg}) layer conflict: offending layer(s) {bad_dp_lids} "
+                    f"(PLANE or outside eligible routing layers {sorted(sig_lids)})."
+                )
+
+    for br in getattr(board_plan, "bus_rivers", ()):
+        if br.layer_id is not None and (br.layer_id in planes_set or br.layer_id not in sig_lids):
+            raise ValueError(
+                f"board_plan.bus_rivers ({br.name!r}) layer conflict: layer {br.layer_id} is a PLANE or "
+                f"outside eligible routing layers {sorted(sig_lids)}."
+            )
+        _, half_diffs = find_diff_pair_map(br.nets)
+        if half_diffs:
+            missing_m = [h["expected_mate"] for h in half_diffs]
+            present_m = [h["present_net"] for h in half_diffs]
+            raise ValueError(
+                f"board_plan.bus_rivers ({br.name!r}) contains incomplete differential pair(s): "
+                f"present={present_m}, missing={missing_m}."
+            )
+
+
 def _resolve_layer_dir_map(signal_layers: Sequence[int], board_plan: BoardPlan | None = None) -> dict[int, str]:
     """Return per-layer routing preference (`'horizontal'`, `'vertical'`, or `'free'`) for every signal layer."""
     plan_dirs = board_plan.layer_directions if (board_plan is not None and board_plan.layer_directions) else {}
@@ -1001,6 +1046,7 @@ def _rescue_unrouted_fine_grid(
     layer_directions: dict[int, str] | None = None,
     via_cost_bias: str = "balanced",
     deadline: float = math.inf,
+    reserved_bus_corridors: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
     """Multi-round accumulated priority-bump pre-rasterized fine-grid N-layer A* rescue pass (zero shorts).
 
@@ -1038,6 +1084,7 @@ def _rescue_unrouted_fine_grid(
             layer_directions=layer_directions,
             via_cost_bias=via_cost_bias,
             deadline=deadline,
+            reserved_bus_corridors=reserved_bus_corridors,
         )
         round_dt = monotonic() - round_t0
         if best is None or len(su) < best[0]:
@@ -1097,6 +1144,7 @@ def _rescue_unrouted_fine_grid(
                 layer_directions=layer_directions,
                 via_cost_bias="balanced",
                 deadline=relax_dl,
+                reserved_bus_corridors=reserved_bus_corridors,
             )
             if len(su_rel) < len(best_su):
                 best_nt.extend(nt_rel)
@@ -1242,6 +1290,7 @@ def _rescue_unrouted_fine_grid_once(
     deadline: float = math.inf,
     fg_override: float | None = None,
     phase_ref_override: tuple[float, float] | None = None,
+    reserved_bus_corridors: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[TrackSpec], list[ViaSpec], list[dict[str, Any]]]:
     """Single-pass flat-array accelerated N-layer fine-grid A* rescue with BGA pitch alignment & portals (zero shorts)."""
     if not unrouted_edges:
@@ -1444,6 +1493,27 @@ def _rescue_unrouted_fine_grid_once(
                 _paint_rect_hard(rb[0] - 8.0, rb[1] - 8.0, rb[2] + 8.0, rb[3] + 8.0, lids_r, True)
 
     xtal_l1_rects_fg, xtal_nets_fg = _collect_crystal_keepout_guard(pcb)
+    reserved_rects_fg: dict[int, list[tuple[float, float, float, float, set[str]]]] = {}
+    if reserved_bus_corridors:
+        rc_pad_fg = max(4.0, clearance_mil + 2.5)
+        for rc in reserved_bus_corridors:
+            rc_lid = rc.get("layer_id")
+            rc_box = rc.get("bbox_mil")
+            if rc_lid is None or not rc_box or len(rc_box) != 4:
+                continue
+            rc_lid_i = int(rc_lid)
+            rc_nets = set(rc.get("nets") or ())
+            rbx1, rby1, rbx2, rby2 = float(rc_box[0]), float(rc_box[1]), float(rc_box[2]), float(rc_box[3])
+            reserved_rects_fg.setdefault(rc_lid_i, []).append((rbx1, rby1, rbx2, rby2, rc_nets))
+            if rc_lid_i in route_lids_set and not (fg_target_nets & rc_nets):
+                _paint_rect_hard(
+                    rbx1 - rc_pad_fg,
+                    rby1 - rc_pad_fg,
+                    rbx2 + rc_pad_fg,
+                    rby2 + rc_pad_fg,
+                    (rc_lid_i,),
+                    False,
+                )
     has_xtal_l1_fg = bool(xtal_l1_rects_fg and 1 in route_lids_set)
     l1_li_fg = lid_to_li_fg.get(1, -1)
     l2_li_fg = lid_to_li_fg.get(2, -1)
@@ -1839,6 +1909,16 @@ def _rescue_unrouted_fine_grid_once(
                 if sx2 + hw_x < xrb[0] or xrb[2] + hw_x < sx1 or sy2 + hw_x < xrb[1] or xrb[3] + hw_x < sy1:
                     continue
                 if _seg_to_rect_dist(ax, ay, bx, by, xrb[0], xrb[1], xrb[2], xrb[3]) < hw_x:
+                    return False
+        rc_list_fg = reserved_rects_fg.get(lid)
+        if rc_list_fg:
+            hw_rc = hw + clr
+            for rbx1, rby1, rbx2, rby2, rc_nets in rc_list_fg:
+                if net in rc_nets:
+                    continue
+                if sx2 + hw_rc < rbx1 or rbx2 + hw_rc < sx1 or sy2 + hw_rc < rby1 or rby2 + hw_rc < sy1:
+                    continue
+                if _seg_to_rect_dist(ax, ay, bx, by, rbx1, rby1, rbx2, rby2) < hw_rc:
                     return False
         v_clr_e = clr if clr >= clr_pad_via else clr_pad_via
         pad_req = hw + v_clr_e
@@ -5436,10 +5516,12 @@ def route_pcb_builtin(
     skip_nets: set[str] | None = None,
     plane_united_nets: set[str] | None = None,
     run_diff_tuning: bool = True,
+    reserved_bus_corridors: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """True N-Layer (`2L/4L/6L/8L+`) BGA-Portal + Fine-Pitch Escape + Negotiated-Congestion `45°` Steiner Router (`v4.5`)."""
     if rescue_seconds is not None and (not math.isfinite(rescue_seconds) or rescue_seconds < 0):
         raise ValueError("rescue_seconds must be a nonnegative finite time budget")
+    _validate_board_plan_bus_and_diff_constraints(pcb, board_plan)
     copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) or [1, 2]
     is_4layer = len(copper_layers) >= 4
     is_6plus = len(copper_layers) >= 6
@@ -5650,6 +5732,35 @@ def route_pcb_builtin(
             for xix in range(xix0, xix1 + 1):
                 for xiy in range(xiy0, xiy1 + 1):
                     xtal_l1_coarse_blk.add((xix, xiy))
+
+    # v6.3 Reserved High-Speed Bus Corridor Guard: prevent ordinary low-speed nets from invading
+    # corridors pre-reserved for unselected high-speed bus groups on their target signal layer.
+    reserved_corr_rects_bi: dict[int, list[tuple[float, float, float, float, set[str]]]] = {}
+    reserved_corr_coarse_bi: dict[tuple[int, int, int], list[set[str]]] = {}
+    if reserved_bus_corridors:
+        for rc_item in reserved_bus_corridors:
+            rc_lid = rc_item.get("layer_id")
+            rc_box = rc_item.get("bbox_mil")
+            if rc_lid is None or not rc_box or len(rc_box) != 4:
+                continue
+            rc_lid_i = int(rc_lid)
+            rc_nets = set(rc_item.get("nets") or ())
+            rb_t = (float(rc_box[0]), float(rc_box[1]), float(rc_box[2]), float(rc_box[3]), rc_nets)
+            reserved_corr_rects_bi.setdefault(rc_lid_i, []).append(rb_t)
+            if rc_lid_i in lid_to_idx:
+                r_li = lid_to_idx[rc_lid_i]
+                rc_pad_c = clearance + grid_mil * 0.75 + 4.0
+                rix0, riy0 = to_grid(rb_t[0] - rc_pad_c, rb_t[1] - rc_pad_c)
+                rix1, riy1 = to_grid(rb_t[2] + rc_pad_c, rb_t[3] + rc_pad_c)
+                for rix in range(rix0, rix1 + 1):
+                    for riy in range(riy0, riy1 + 1):
+                        reserved_corr_coarse_bi.setdefault((r_li, rix, riy), []).append(rc_nets)
+
+    def _cell_blocked_by_reserved(cell_3d: tuple[int, int, int], net_name: str) -> bool:
+        rc_sets = reserved_corr_coarse_bi.get(cell_3d)
+        if not rc_sets:
+            return False
+        return any(net_name not in allowed_set for allowed_set in rc_sets)
 
     primary_4l_pwr = _select_primary_4l_power_net(all_pads) if is_4layer else None
     eff_plane_nets_u: set[str] = set()
@@ -5927,6 +6038,9 @@ def route_pcb_builtin(
                     for xrb in xtal_l1_rects_bi:
                         if _seg_to_rect_dist(ax, ay, bx, by, xrb[0], xrb[1], xrb[2], xrb[3]) < hw_e + 4.0:
                             return False
+                for rbx1, rby1, rbx2, rby2, rc_nets in reserved_corr_rects_bi.get(lid_e, ()):
+                    if net_e not in rc_nets and _seg_to_rect_dist(ax, ay, bx, by, rbx1, rby1, rbx2, rby2) < hw_e + clearance:
+                        return False
                 for op in all_pads:
                     if op is self_pad or op.net == net_e or op.layer_id not in {lid_e, 12}:
                         continue
@@ -6229,6 +6343,8 @@ def route_pcb_builtin(
                     continue
                 if block_xtal_l1 and idx_to_lid[cl] == 1 and (nx_i, ny_i) in xtal_l1_coarse_blk and nxt not in goal_states:
                     continue
+                if reserved_corr_coarse_bi and _cell_blocked_by_reserved(nxt, net) and nxt not in goal_states:
+                    continue
                 owners = pad_owner.get(nxt)
                 if owners and (len(owners) > 1 or net not in owners) and nxt not in goal_states:
                     continue
@@ -6281,6 +6397,8 @@ def route_pcb_builtin(
                         continue
                     vnxt = (ol, cx, cy)
                     if block_xtal_l1 and idx_to_lid[ol] == 1 and (cx, cy) in xtal_l1_coarse_blk:
+                        continue
+                    if reserved_corr_coarse_bi and _cell_blocked_by_reserved(vnxt, net):
                         continue
                     owners_o = pad_owner.get(vnxt)
                     if vnxt not in hard_blocked and not (owners_o and (len(owners_o) > 1 or net not in owners_o)):
@@ -6495,6 +6613,9 @@ def route_pcb_builtin(
                 for xrb in xtal_l1_rects_bi:
                     if _seg_to_rect_dist(t.x1, t.y1, t.x2, t.y2, *xrb) < hw + 4.0:
                         return False
+            for rbx1, rby1, rbx2, rby2, rc_nets in reserved_corr_rects_bi.get(t.layer_id, ()):
+                if net not in rc_nets and _seg_to_rect_dist(t.x1, t.y1, t.x2, t.y2, rbx1, rby1, rbx2, rby2) < hw + clr_g:
+                    return False
             m = hw + max(clr_g, pad_clr_g) + 20.0
             seen_p: set[int] = set()
             seen_t: set[int] = set()
@@ -6708,6 +6829,7 @@ def route_pcb_builtin(
             layer_directions=layer_dir_map,
             via_cost_bias=via_bias,
             deadline=monotonic() + rescue_seconds if rescue_seconds is not None else math.inf,
+            reserved_bus_corridors=reserved_bus_corridors,
         )
         tracks_out.extend(r_tracks)
         vias_out.extend(r_vias)
@@ -9499,8 +9621,13 @@ def run_pcb_route_file(
             pre_hs_nets.update(clk_res["routed_nets"])
             pre_clk_report = list(clk_res["nets"])
 
-    # Wave 3.5 (v5.0): Topology-First Parallel Bus River Engine (explicit parallel rivers + auto-discovered buses)
-    from .river_router import MasterBusRiverSpec, route_master_bus_rivers
+    # Wave 3.5 (v6.3): Global Multilayer Corridor Planning + Atomic Bus River Engine
+    _validate_board_plan_bus_and_diff_constraints(pcb, board_plan)
+    from .river_router import (
+        MasterBusRiverSpec,
+        plan_multilayer_bus_corridors,
+        route_master_bus_rivers,
+    )
 
     explicit_parallel_specs = (
         [
@@ -9527,6 +9654,28 @@ def run_pcb_route_file(
         if board_plan is not None
         else []
     )
+    corridor_plan_bi: dict[str, Any] = (
+        plan_multilayer_bus_corridors(
+            pcb,
+            explicit_parallel_specs,
+            board_plan=board_plan,
+            portals_by_net=bga_portals_by_net_bi or None,
+            resolved_stackup=(board_plan.resolved_stackup if board_plan is not None else None),
+            existing_tracks=pre_xtal_tracks + pre_bga_tracks + user_locked_tracks + pre_hs_tracks,
+            existing_vias=pre_bga_vias + user_locked_vias + pre_hs_vias,
+            fab_clearance_mil=fab_clr,
+            strict_layer_roles=True,
+        )
+        if explicit_parallel_specs
+        else {
+            "ok": True,
+            "eligible_routing_layers": list(signal_layers),
+            "plane_layers": sorted(eff_bga_plane_layers),
+            "plans": [],
+            "conflicts": [],
+            "reserved_corridors": [],
+        }
+    )
     mr_res = route_master_bus_rivers(
         pcb,
         explicit_parallel_specs,
@@ -9535,6 +9684,11 @@ def run_pcb_route_file(
         existing_vias=pre_bga_vias + user_locked_vias + pre_hs_vias,
         bga_portals=bga_portals_by_net_bi or None,
         allow_layer_fallback=True,
+        allow_partial_commit=False,
+        allow_partial_candidate=True,
+        board_plan=board_plan,
+        resolved_stackup=(board_plan.resolved_stackup if board_plan is not None else None),
+        strict_validation=True,
         exclude_nets=user_locked_nets | pre_xtal_nets | pre_hs_nets | poured_plane_nets,
         net_allowed_layers=plan_layers_lids,
         net_min_widths=plan_net_widths or None,
@@ -9547,10 +9701,28 @@ def run_pcb_route_file(
     pre_hs_nets.update(mr_res["routed_nets"])
     pre_river_report.extend(mr_res["rivers"])
 
+    # Preserve pre-planned corridors for any explicit high-speed groups that did NOT commit yet
+    # so Wave 4 low-speed ordinary routing does not steal their reserved corridor!
+    committed_river_names_bi = {
+        str(rep.get("river"))
+        for rep in mr_res["rivers"]
+        if rep.get("committed_as_complete")
+    }
+    rejected_invalid_rivers_bi = {
+        str(rep.get("river"))
+        for rep in mr_res["rivers"]
+        if rep.get("status") in {"LAYER_ROLE_CONFLICT", "HALF_DIFF_PAIR_ERROR", "MISSING_MEMBERS", "VALIDATION_FAILED"}
+    }
+    reserved_hs_corridors_bi: list[dict[str, Any]] = [
+        rc
+        for rc in (corridor_plan_bi.get("reserved_corridors") or ())
+        if str(rc.get("group")) not in committed_river_names_bi
+    ]
+
     if board_plan is not None and board_plan.bus_rivers:
         from .hs_router import BusRiverSpec, route_bus_rivers
 
-        # Fallback for matrix_hv rivers or any explicit parallel river that rolled back
+        # Fallback ONLY for explicit `matrix_hv` rivers or valid parallel rivers (never bypass validation/layer errors!)
         rem_hs_rivers = [
             BusRiverSpec(
                 name=br.name,
@@ -9570,7 +9742,8 @@ def run_pcb_route_file(
                 via_drill_mil=br.via_drill_mil,
             )
             for br in board_plan.bus_rivers
-            if any(
+            if br.name not in rejected_invalid_rivers_bi
+            and any(
                 n not in user_locked_nets and n not in pre_xtal_nets and n not in pre_hs_nets
                 for n in br.nets
             )
@@ -9634,6 +9807,7 @@ def run_pcb_route_file(
         skip_nets=pre_hs_nets | pre_xtal_nets | user_locked_nets,
         plane_united_nets=(poured_plane_nets if use_4l_plane_fanout else None),
         run_diff_tuning=False,
+        reserved_bus_corridors=reserved_hs_corridors_bi or None,
     )
 
     locked_skip_set = user_locked_nets | pre_hs_nets | pre_xtal_nets
@@ -10495,6 +10669,14 @@ def run_pcb_route_file(
         "pre_routed_diff_pairs": pre_diff_report,
         "pre_routed_clocks": pre_clk_report,
         "pre_routed_bus_rivers": pre_river_report,
+        "multilayer_corridor_plan": {
+            "ok": corridor_plan_bi.get("ok", True),
+            "eligible_routing_layers": corridor_plan_bi.get("eligible_routing_layers", []),
+            "plane_layers": corridor_plan_bi.get("plane_layers", []),
+            "planned_groups": len(corridor_plan_bi.get("plans", ())),
+            "conflicts": corridor_plan_bi.get("conflicts", []),
+            "reserved_corridors_active": len(reserved_hs_corridors_bi),
+        },
         "bga_fanout": pre_bga_stats,
         "covered_inner_pour_nets": sorted(poured_plane_nets),
         "gloss": gloss_stats,
