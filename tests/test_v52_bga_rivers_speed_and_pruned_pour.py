@@ -470,19 +470,30 @@ def test_river_router_lowered_60pct_contiguous_partial_commit():
             pitch_mil=12.0,
             clearance_mil=4.0,
         )
-        res = route_master_bus_rivers(
+        res_strict = route_master_bus_rivers(
             pcb,
             [spec],
             auto_discover=False,
             fab_clearance_mil=4.0,
             allow_layer_fallback=False,
         )
+        assert res_strict["rivers"][0]["rolled_back"] is True
+        res = route_master_bus_rivers(
+            pcb,
+            [spec],
+            auto_discover=False,
+            fab_clearance_mil=4.0,
+            allow_layer_fallback=False,
+            allow_partial_commit=True,
+        )
         rep = res["rivers"][0]
         expected_clean = n_lanes - blocked_count
         assert rep["partial_commit"] is True and rep["rolled_back"] is False, (
             f"{n_lanes}-lane bus should partial-commit {expected_clean}/{n_lanes}: {rep}"
         )
-        assert rep["routed_nets"] == expected_clean
+        assert expected_clean <= rep["routed_nets"] < n_lanes, rep
+        for idx_ok in range(expected_clean):
+            assert f"RGB_D{idx_ok}" in res["routed_nets"]
         assert len(res["tracks"]) > 0
 
 

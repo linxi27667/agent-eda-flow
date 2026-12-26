@@ -377,7 +377,11 @@ def test_river_pitch_auto_fallback_and_contiguous_partial_commit() -> None:
     }
     pcb = _empty_pcb(n_layers=6, w=2000.0, h=1200.0, components=comps, regions=[blocker_reg])
     spec = MasterBusRiverSpec("PARTIAL_6B", tuple(f"PB_{k}" for k in range(n_bits)), layer_id=16, width_mil=4.5, pitch_mil=13.0)
-    res = route_master_bus_rivers(pcb, [spec], auto_discover=False, allow_partial_commit=False)
+    # v6.3 default strict atomic mode rolls back 5/6; explicit legacy opt-in allow_partial_commit=True commits 5/6 contiguously.
+    res_strict = route_master_bus_rivers(pcb, [spec], auto_discover=False, allow_partial_commit=False)
+    assert res_strict["rivers"][0]["rolled_back"] is True
+    assert res_strict["rivers"][0]["committed_as_complete"] is False
+    res = route_master_bus_rivers(pcb, [spec], auto_discover=False, allow_partial_commit=True)
     rep = res["rivers"][0]
     assert not rep["rolled_back"], f"Expected contiguous partial commit fallback (>= 4/6 lanes), got {rep}"
     assert rep["partial_commit"] is True

@@ -534,6 +534,7 @@ def test_river_waterfall_portal_entry_moat_trim_and_bga_partial_commit():
         bga_portals=pres["portals_list_by_net"],
         fab_clearance_mil=3.5,
         min_hole_gap_mil=8.0,
+        allow_partial_commit=True,
     )
     rgmii_r = next(r for r in rv["rivers"] if any(n.startswith("RGMII_D") for n in r["nets"]))
     assert rgmii_r["rolled_back"] is False
