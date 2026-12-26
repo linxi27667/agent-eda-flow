@@ -2090,8 +2090,19 @@ def _detect_sync_buck(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple
     if r_sense:
         _put_2p(placed, rows, r_sense[0], right_cursor + 15.0, l_y, vout_net, horizontal=True)
 
+    sym_cols: dict[str, dict[str, Any]] = {}
+    if u_rot == 180 and len(gnd_pins) == 1 and en_pin and fb_pin:
+        # At rot=180, local L rotates to world RIGHT (local bottom->world TOP) and local R to world LEFT:
+        # World LEFT (top->bot): VIN, FB; World RIGHT (top->bot): EN, LX/SW (above GND!), GND (straight down)!
+        sym_cols[u_ref] = {
+            "L": (en_pin, sw_pin, gnd_pins[0]),
+            "R": (vin_pin, fb_pin),
+            "pitch": 20,
+        }
+
     topo = {
         "kind": "sync_buck",
+        "symbol_pin_columns": sym_cols,
         "ref": u_ref,
         "l_ref": l_ref,
         "vin_pin": vin_pin,
@@ -2230,9 +2241,9 @@ def _wire_sync_buck(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tup
         en_below_gnd_right = (_eside > 0) and (_ey < _min_gp_y - 0.5)
     gnd_bus_y = min(all_ys) - (35.0 if en_below_gnd_right else 20.0)
     if en_below_gnd_right and (t.get("r_en") or t.get("r_en_pd")):
-        # Push the GND bus strictly below the IC's 45-unit pin zone so the EN return crossing
-        # sits outside G_SCH10_PIN_ZONE_WIRE_CROSSING bounds.
-        gnd_bus_y = min(gnd_bus_y, min(u_all_ys) - 70.0)
+        # Push the GND bus strictly below the IC's 45-unit pin zone (incl. bottom body/attr bbox)
+        # so the EN return crossing sits cleanly outside G_SCH10_PIN_ZONE_WIRE_CROSSING bounds.
+        gnd_bus_y = min(gnd_bus_y, min(u_all_ys) - 95.0)
     min_gx = min([x for x, _ in gnd_pts] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnds])
     max_gx = max([x for x, _ in gnd_pts] + [x - (20.0 if s else 0.0) for x, _, s in tp_gnds])
     for gx, gy in gnd_pts:

@@ -1528,6 +1528,11 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
 
         active_fp_elem_ids = {rp["elem_id"] for rp in fp_info["pads"] if rp.get("elem_id")}
         has_active_elem_pad_nets = any((cid, eid) in pad_nets_by_elem for eid in active_fp_elem_ids)
+        active_pad_nets_by_num: dict[str, str] = {}
+        for eid in active_fp_elem_ids:
+            hit_a = pad_nets_by_elem.get((cid, eid))
+            if hit_a is not None and hit_a[0]:
+                active_pad_nets_by_num[hit_a[0]] = hit_a[1]
 
         for rp in fp_info["pads"]:
             # EasyEDA Pro V4 (Y-up): Bottom-layer (`layerId == 2`) flips local Y -> -Y before CCW rotation by `angle`.
@@ -1543,6 +1548,10 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             elem_hit = pad_nets_by_elem.get((cid, rp["elem_id"]))
             if elem_hit is not None and (not rp["num"] or elem_hit[0] == rp["num"]):
                 pnet = elem_hit[1]
+            elif rp["num"] and rp["num"] in active_pad_nets_by_num:
+                # In-place renumbered footprint (same active elem_ids, updated padNum in PAD_NET):
+                # trust the active-footprint PAD_NET padNum while still rejecting historical replaced-footprint orphans.
+                pnet = active_pad_nets_by_num[rp["num"]]
             elif elem_hit is not None:
                 pnet = elem_hit[1]
             elif not has_active_elem_pad_nets and (cid, rp["num"]) in pad_nets:
@@ -1842,6 +1851,11 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                         active_elem_by_num.setdefault(pnum_r, []).append(eid_r)
                 active_eids = {eid for eids in active_elem_by_num.values() for eid in eids}
                 has_active_elem_hits = any((cid, eid) in pad_net_by_elem for eid in active_eids)
+                active_enet_by_num: dict[str, str] = {}
+                for eid in active_eids:
+                    hit_a = pad_net_by_elem.get((cid, eid))
+                    if hit_a is not None and hit_a[0] and hit_a[1]:
+                        active_enet_by_num[hit_a[0]] = hit_a[1]
 
                 pin_info_map: dict[str, dict[str, str]] = {}
                 pad_nums = {rp["num"] for rp in fp_info["pads"]} | set(sp_map.keys())
@@ -1853,9 +1867,17 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                     if has_active_elem_hits and pnum in active_elem_by_num:
                         for eid in active_elem_by_num[pnum]:
                             hit = pad_net_by_elem.get((cid, eid))
-                            if hit is not None and hit[1]:
+                            if hit is not None and hit[1] and (not hit[0] or hit[0] == pnum):
                                 pnet = hit[1]
                                 break
+                        if not pnet and pnum in active_enet_by_num:
+                            pnet = active_enet_by_num[pnum]
+                        if not pnet:
+                            for eid in active_elem_by_num[pnum]:
+                                hit = pad_net_by_elem.get((cid, eid))
+                                if hit is not None and hit[1]:
+                                    pnet = hit[1]
+                                    break
                     elif not has_active_elem_hits:
                         pnet = pad_net_map.get((cid, pnum), "")
                     pin_info_map[pnum] = {"name": pname, "net": pnet}
