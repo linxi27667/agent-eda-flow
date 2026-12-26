@@ -2943,6 +2943,8 @@ def route_datasheet_schematic_wires(
         template_safe = True
         own_rects_s = sheet_own_body_rects.get(s_no, {})
         pins_s = sheet_pins.get(s_no, [])
+        pin_zones_s = sheet_small_pin_zones.get(s_no, [])
+        all_tpl_segs: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
         for net, vertices in cwires:
             segs_chk: list[tuple[tuple[float, float], tuple[float, float]]] = []
             for a, b in zip(vertices, vertices[1:], strict=False):
@@ -2953,6 +2955,7 @@ def route_datasheet_schematic_wires(
                 elif not _pt_eq(a, b):
                     segs_chk.append((a, b))
             for a, b in segs_chk:
+                all_tpl_segs.append((net, a, b))
                 for p_chk in pins_s:
                     if p_chk["net"] == net and not p_chk["is_nc"]:
                         continue
@@ -2976,6 +2979,21 @@ def route_datasheet_schematic_wires(
                     break
             if not template_safe:
                 break
+
+        # Also guard against G_SCH10 pin-zone wire crossings inside Carbon template wiring!
+        if template_safe and pin_zones_s:
+            for idx_a, (net_a, a1, a2) in enumerate(all_tpl_segs):
+                for net_b, b1, b2 in all_tpl_segs[idx_a + 1 :]:
+                    if net_a == net_b:
+                        continue
+                    cp = _crossing_point_of(a1, a2, b1, b2)
+                    if cp is not None and any(
+                        pz[0] <= cp[0] <= pz[2] and pz[1] <= cp[1] <= pz[3] for pz in pin_zones_s
+                    ):
+                        template_safe = False
+                        break
+                if not template_safe:
+                    break
 
         if not template_safe:
             continue

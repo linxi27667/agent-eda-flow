@@ -3219,9 +3219,9 @@ for (let i = 0; i < pages.length; i += 1) {{
   usedNames.add(uniqStem.toLowerCase());
 
   const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
-  await waitMs({s_ms});
+  await waitMs(i === 0 ? Math.max(1200, {s_ms}) : {s_ms});
   try {{ await eda.dmt_EditorControl.zoomToAllPrimitives(tab); }} catch (e) {{ /* keep active zoom */ }}
-  await waitMs({z_ms});
+  await waitMs(i === 0 ? Math.max(600, {z_ms}) : {z_ms});
 
   let img = null;
   if (!multiPage) {{
@@ -3235,7 +3235,16 @@ for (let i = 0; i < pages.length; i += 1) {{
     }}
   }}
   if (!img) {{
-    img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+    for (let attempt = 0; attempt < 4; attempt += 1) {{
+      if (attempt > 0) {{
+        try {{ await eda.dmt_EditorControl.zoomToAllPrimitives(tab); }} catch (e) {{ /* retry zoom */ }}
+        await waitMs(500 + attempt * 250);
+      }}
+      img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+      if (img && (img.size || 0) >= 24000) {{
+        break;
+      }}
+    }}
   }}
   if (!img) {{
     throw new Error('schematic screenshot returned no image for page ' + rawName);

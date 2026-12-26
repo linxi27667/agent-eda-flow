@@ -1236,30 +1236,32 @@ def _detect_rs485(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[flo
     if covered != set(parts.keys()) or not cn:
         return None
 
-    placed: dict[str, tuple[float, float, int]] = {u_ref: (-140.0, 0.0, 0)}
+    placed: dict[str, tuple[float, float, int]] = {u_ref: (-170.0, 0.0, 0)}
     if r_de_pd:
-        _put_2p(placed, rows, r_de_pd[0], -190.0, -60.0, de_net)
+        _put_2p(placed, rows, r_de_pd[0], -220.0, -60.0, de_net)
     if r_a:
-        _put_2p(placed, rows, r_a, 0.0, 50.0, ic_a, horizontal=True)
+        _put_2p(placed, rows, r_a, 10.0, 50.0, ic_a, horizontal=True)
     if r_b:
-        _put_2p(placed, rows, r_b, 0.0, -50.0, ic_b, horizontal=True)
+        _put_2p(placed, rows, r_b, 10.0, -60.0, ic_b, horizontal=True)
     if r_pu:
-        _put_2p(placed, rows, r_pu[0], 50.0, 90.0, vcc)
+        _put_2p(placed, rows, r_pu[0], 60.0, 90.0, vcc)
     if r_pd:
-        _put_2p(placed, rows, r_pd[0], 50.0, -90.0, bus_b)
+        _put_2p(placed, rows, r_pd[0], 60.0, -100.0, bus_b)
     if r_term and jp_ref:
-        _put_2p(placed, rows, r_term, 90.0, 20.0, bus_a)
-        placed[jp_ref] = (150.0, -20.0, 0)
+        _put_2p(placed, rows, r_term, 100.0, 20.0, bus_a)
+        placed[jp_ref] = (160.0, -20.0, 0)
     elif r_term:
-        _put_2p(placed, rows, r_term, 90.0, 0.0, bus_a)
+        _put_2p(placed, rows, r_term, 100.0, 0.0, bus_a)
     for i, cv in enumerate(c_vcc):
-        _put_2p(placed, rows, cv, -100.0 - i * 40.0, -80.0, vcc)
+        _put_2p(placed, rows, cv, -130.0 - i * 40.0, -80.0, vcc)
     if tvs:
-        placed[tvs] = (250.0, 0.0, 0)
-    placed[cn] = (370.0, 0.0, 0)
+        placed[tvs] = (260.0, 0.0, 0)
+    placed[cn] = (380.0, 0.0, 0)
 
-    # Order TVS / CN / JP pins top-to-bottom cleanly matching BUS_A (+45), BUS_B (-45), GND (bottom)
-    sym_cols: dict[str, dict[str, Any]] = {}
+    # Order U4 (2=RE#/3=DE at bottom right above R_de_pd, 6=A above 7=B) & TVS / CN / JP pins cleanly for zero crossings
+    sym_cols: dict[str, dict[str, Any]] = {
+        u_ref: {"L": ("2", "3", "4", "1"), "R": ("5", "7", "6", "8"), "pitch": 20},
+    }
     if jp_ref:
         jp_p = {str(k): str(v).strip().upper() for k, v in parts[jp_ref]["pins"].items()}
         p_mid = next(k for k, v in jp_p.items() if v == term_mid)
@@ -1351,7 +1353,8 @@ def _wire_rs485(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[l
         ra_lx, ra_y = term(t["r_a"], ic_a)
         ra_rx, _ = term(t["r_a"], bus_a)
         bus_a_y = ra_y
-        wires.append((ic_a, [(ua_x, ua_y), (ra_lx - 20.0, ua_y), (ra_lx - 20.0, ra_y), (ra_lx, ra_y)]))
+        jog_a = round((ua_x + ra_lx) / 20.0) * 10.0 - 5.0 if ua_y < ub_y else ra_lx - 20.0
+        wires.append((ic_a, [(ua_x, ua_y), (jog_a, ua_y), (jog_a, ra_y), (ra_lx, ra_y)]))
         bus_a_start_x = ra_rx
     else:
         bus_a_start_x = ua_x + 25.0
@@ -1361,7 +1364,8 @@ def _wire_rs485(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[l
         rb_lx, rb_y = term(t["r_b"], ic_b)
         rb_rx, _ = term(t["r_b"], bus_b)
         bus_b_y = rb_y
-        wires.append((ic_b, [(ub_x, ub_y), (rb_lx - 10.0, ub_y), (rb_lx - 10.0, rb_y), (rb_lx, rb_y)]))
+        jog_b = round((ub_x + rb_lx) / 20.0) * 10.0 + 5.0 if ua_y < ub_y else rb_lx - 10.0
+        wires.append((ic_b, [(ub_x, ub_y), (jog_b, ub_y), (jog_b, rb_y), (rb_lx, rb_y)]))
         bus_b_start_x = rb_rx
     else:
         bus_b_start_x = ub_x + 35.0
@@ -1412,8 +1416,8 @@ def _wire_rs485(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[l
         tg_side = 1.0 if tg_x > points[t["tvs"]][tg_pin]["cx"] else -1.0
         wires.append((bus_a, [(ta_x, ta_y), (ta_x - 10.0, ta_y), (ta_x - 10.0, bus_a_y)]))
         wires.append((bus_b, [(tb_x, tb_y), (tb_x - 20.0, tb_y), (tb_x - 20.0, bus_b_y)]))
-        wires.append((gnd, [(tg_x, tg_y), (tg_x + tg_side * 10.0, tg_y), (tg_x + tg_side * 10.0, tg_y - 25.0)]))
-        flags.append((gnd, (tg_x + tg_side * 10.0, tg_y - 25.0), "down"))
+        wires.append((gnd, [(tg_x, tg_y), (tg_x + tg_side * 10.0, tg_y), (tg_x + tg_side * 10.0, tg_y - 10.0)]))
+        flags.append((gnd, (tg_x + tg_side * 10.0, tg_y - 10.0), "down"))
     if any(v["net"].upper() == gnd for v in points[t["cn"]].values()):
         cg_x, cg_y = term(t["cn"], gnd)
         wires.append((gnd, [(cg_x, cg_y), (cg_x - 10.0, cg_y), (cg_x - 10.0, cg_y - 20.0)]))
@@ -1741,6 +1745,207 @@ def _wire_can_isolated(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> 
         cg_x, cg_y = term(t["cn"], gnd_iso)
         wires.append((gnd_iso, [(cg_x, cg_y), (cg_x - 35.0, cg_y), (cg_x - 35.0, cg_y - 20.0)]))
         flags.append((gnd_iso, (cg_x - 35.0, cg_y - 20.0), "down"))
+    return wires, flags, ports
+
+
+# ---------------------------------------------------------------------------
+# 8b. Carbon Non-Isolated CAN / CAN-FD Renderer (`SN65HVD230` / `TJA1050` / `TCAN1044`)
+# ---------------------------------------------------------------------------
+def _detect_can_direct(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tuple[float, float, int]], dict[str, Any]] | None:
+    xcvrs = [ref for ref, p in parts.items() if p["ref_prefix"] == "U" and CAN_XCVR_MPN_RE.search(p.get("mpn") or "")]
+    isos = [ref for ref, p in parts.items() if p["ref_prefix"] == "U" and DIG_ISO_MPN_RE.search(p.get("mpn") or "")]
+    if len(xcvrs) != 1 or isos or len(parts) < 3 or len(parts) > 12:
+        return None
+    u_can = xcvrs[0]
+    cpins = {str(k): str(v).strip().upper() for k, v in parts[u_can]["pins"].items()}
+    if not {"1", "2", "3", "4", "6", "7"} <= set(cpins):
+        return None
+    txd_net, gnd_net, vcc_net, rxd_net = cpins["1"], cpins["2"], cpins["3"], cpins["4"]
+    canl, canh = cpins["6"], cpins["7"]
+    stb_net = cpins.get("8", "")
+    if not (_is_gnd(gnd_net) and _is_pwr(vcc_net) and _is_conn(canh) and _is_conn(canl)):
+        return None
+
+    rows = _two_pin_rows(parts)
+    r_stb = _between(rows, ("R",), stb_net, gnd_net) if _is_conn(stb_net) and not _is_gnd(stb_net) else []
+    c_vcc = _between(rows, ("C",), vcc_net, gnd_net)
+    r_term_direct = _between(rows, ("R",), canh, canl)
+    r_sh: str | None = None
+    r_sl: str | None = None
+    c_split: str | None = None
+    split_mid = ""
+    if not r_term_direct:
+        for r1 in rows:
+            if not r1.startswith("R") or canh not in rows[r1].values():
+                continue
+            mid = next(v for v in rows[r1].values() if v != canh)
+            r2_l = _between(rows, ("R",), mid, canl)
+            cs_l = _between(rows, ("C",), mid, gnd_net)
+            if r2_l:
+                r_sh, r_sl, split_mid = r1, r2_l[0], mid
+                c_split = cs_l[0] if cs_l else None
+                break
+
+    tvs = next((ref for ref, p in parts.items() if p["ref_prefix"] in {"D", "TVS"}
+                and {str(v).strip().upper() for v in p["pins"].values()} >= {canh, canl, gnd_net}), None)
+    cn = next((ref for ref, p in parts.items() if p["ref_prefix"] in {"CN", "J", "TB"}
+               and {str(v).strip().upper() for v in p["pins"].values()} >= {canh, canl}), None)
+    covered = {u_can, *r_stb, *c_vcc, *r_term_direct,
+               *([r_sh] if r_sh else []), *([r_sl] if r_sl else []), *([c_split] if c_split else []),
+               *([tvs] if tvs else []), *([cn] if cn else [])}
+    if covered != set(parts.keys()) or not cn:
+        return None
+
+    placed: dict[str, tuple[float, float, int]] = {u_can: (-150.0, 20.0, 0)}
+    if r_stb:
+        _put_2p(placed, rows, r_stb[0], -85.0, -75.0, stb_net)
+    for i, cv in enumerate(c_vcc):
+        _put_2p(placed, rows, cv, -210.0 - i * 40.0, -75.0, vcc_net)
+    if r_sh and r_sl:
+        _put_2p(placed, rows, r_sh, 45.0, 65.0, canh)
+        _put_2p(placed, rows, r_sl, 45.0, -15.0, split_mid)
+        if c_split:
+            _put_2p(placed, rows, c_split, 105.0, 5.0, split_mid)
+    elif r_term_direct:
+        _put_2p(placed, rows, r_term_direct[0], 45.0, 20.0, canh)
+    if tvs:
+        placed[tvs] = (205.0, 20.0, 0)
+    placed[cn] = (325.0, 20.0, 0)
+
+    sym_cols: dict[str, dict[str, Any]] = {}
+    can_right = tuple(k for k in ("9", "8", "6", "7", "5") if k in cpins)
+    can_left = tuple(k for k in ("2", "1", "4", "3") if k in cpins)
+    if len(can_left) + len(can_right) == len(cpins):
+        sym_cols[u_can] = {"L": can_left, "R": can_right, "pitch": 20}
+    for comp in (tvs, cn):
+        if not comp:
+            continue
+        cp = {str(k): str(v).strip().upper() for k, v in parts[comp]["pins"].items()}
+        p_h = next((k for k, v in cp.items() if v == canh), None)
+        p_l = next((k for k, v in cp.items() if v == canl), None)
+        p_g = next((k for k, v in cp.items() if _is_gnd(v)), None)
+        ordered_l = tuple(k for k in (p_g, p_l, p_h) if k is not None)
+        if len(ordered_l) == len(cp):
+            sym_cols[comp] = {"L": ordered_l, "R": (), "pitch": 20}
+
+    topo = {
+        "kind": "can_direct",
+        "u_can": u_can, "r_stb": r_stb, "c_vcc": c_vcc, "r_term_direct": r_term_direct,
+        "r_sh": r_sh, "r_sl": r_sl, "c_split": c_split, "split_mid": split_mid,
+        "tvs": tvs, "cn": cn,
+        "txd_net": txd_net, "rxd_net": rxd_net, "gnd_net": gnd_net, "vcc_net": vcc_net,
+        "canh": canh, "canl": canl, "stb_net": stb_net,
+        "symbol_pin_columns": sym_cols,
+    }
+    return placed, topo
+
+
+def _wire_can_direct(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
+    wires, flags, ports = [], [], []
+    u_can = t["u_can"]
+    gnd_net, vcc_net, canh, canl = t["gnd_net"], t["vcc_net"], t["canh"], t["canl"]
+
+    def tip(peer: str, pin: str) -> tuple[float, float]:
+        return points[peer][pin]["x"], points[peer][pin]["y"]
+
+    def term(peer: str, net: str) -> tuple[float, float]:
+        p = next(k for k, v in points[peer].items() if v["net"].upper() == net.upper())
+        return tip(peer, p)
+
+    # 1. Left-side MCU signals & power flags on U_can
+    left_xs = [info["x"] for info in points[u_can].values() if info["x"] < info["cx"]]
+    port_x = (min(left_xs) if left_xs else points[u_can]["1"]["x"]) - 35.0
+    for pin_k, info in points[u_can].items():
+        if pin_k in {"6", "7"}:
+            continue
+        net = info["net"]
+        if not _is_conn(net):
+            continue
+        px, py = info["x"], info["y"]
+        side = -1.0 if px < info["cx"] else 1.0
+        if pin_k in {"1", "4"}:
+            wires.append((net, [(px, py), (port_x, py)]))
+            ports.append((net, (port_x, py), "IN" if pin_k == "1" else "OUT", -1))
+        elif pin_k == "8" and t["r_stb"]:
+            stx, sty = term(t["r_stb"][0], t["stb_net"])
+            if side > 0 and py > points[u_can]["7"]["y"]:
+                top_y = py + 25.0
+                wires.append((net, [(px, py), (px + 15.0, py), (px + 15.0, top_y), (stx, top_y), (stx, sty)]))
+            else:
+                wires.append((net, [(px, py), (stx, py), (stx, sty)]))
+            gx, gy = term(t["r_stb"][0], gnd_net)
+            wires.append((gnd_net, [(gx, gy), (gx, gy - 15.0)]))
+            flags.append((gnd_net, (gx, gy - 15.0), "down"))
+        elif _is_pwr(net):
+            off_x = 15.0 if side < 0 else 20.0
+            wires.append((net, [(px, py), (px + side * off_x, py), (px + side * off_x, py + 15.0)]))
+            flags.append((net, (px + side * off_x, py + 15.0), "up"))
+        elif _is_gnd(net):
+            off_x = 15.0 if side < 0 else 20.0
+            wires.append((net, [(px, py), (px + side * off_x, py), (px + side * off_x, py - 15.0)]))
+            flags.append((net, (px + side * off_x, py - 15.0), "down"))
+
+    for cv in t["c_vcc"]:
+        vx, vy = term(cv, vcc_net)
+        wires.append((vcc_net, [(vx, vy), (vx, vy + 15.0)]))
+        flags.append((vcc_net, (vx, vy + 15.0), "up"))
+        gx, gy = term(cv, gnd_net)
+        wires.append((gnd_net, [(gx, gy), (gx, gy - 15.0)]))
+        flags.append((gnd_net, (gx, gy - 15.0), "down"))
+
+    # 2. Parallel CANH (top) and CANL (bottom) rails -> Split Term / 120R -> TVS -> CN
+    ch_x, ch_y = tip(u_can, "7")
+    cl_x, cl_y = tip(u_can, "6")
+    u_cy = points[u_can]["7"]["cy"]
+    bus_h_y = u_cy + 65.0
+    bus_l_y = u_cy - 80.0
+    if t["r_sh"] and t["r_sl"]:
+        bus_h_y = max(bus_h_y, term(t["r_sh"], canh)[1] + 15.0)
+        bus_l_y = min(bus_l_y, term(t["r_sl"], canl)[1] - 25.0)
+    cn_hx, cn_hy = term(t["cn"], canh)
+    cn_lx, cn_ly = term(t["cn"], canl)
+    stb_max_x = term(t["r_stb"][0], t["stb_net"])[0] if t["r_stb"] else cl_x
+    h_rise_x = max(ch_x + 35.0, stb_max_x + 25.0)
+    l_drop_x = max(cl_x + 45.0, stb_max_x + 35.0)
+    cn_drop_x = cn_hx - 15.0
+    wires.append((canh, [(ch_x, ch_y), (h_rise_x, ch_y), (h_rise_x, bus_h_y), (cn_drop_x, bus_h_y), (cn_drop_x, cn_hy), (cn_hx, cn_hy)]))
+    wires.append((canl, [(cl_x, cl_y), (l_drop_x, cl_y), (l_drop_x, bus_l_y), (cn_drop_x - 10.0, bus_l_y), (cn_drop_x - 10.0, cn_ly), (cn_lx, cn_ly)]))
+
+    if t["r_sh"] and t["r_sl"]:
+        sh_tx, sh_ty = term(t["r_sh"], canh)
+        sh_mx, sh_my = term(t["r_sh"], t["split_mid"])
+        sl_mx, sl_my = term(t["r_sl"], t["split_mid"])
+        sl_bx, sl_by = term(t["r_sl"], canl)
+        wires.append((canh, [(sh_tx, sh_ty), (sh_tx, bus_h_y)]))
+        wires.append((canl, [(sl_bx, sl_by), (sl_bx, bus_l_y)]))
+        wires.append((t["split_mid"], [(sh_mx, sh_my), (sl_mx, sl_my)]))
+        if t["c_split"]:
+            cs_tx, cs_ty = term(t["c_split"], t["split_mid"])
+            mid_y = round((sh_my + sl_my) / 10.0) * 5.0
+            wires.append((t["split_mid"], [(sh_mx, mid_y), (cs_tx, mid_y), (cs_tx, cs_ty)]))
+            gx, gy = term(t["c_split"], gnd_net)
+            wires.append((gnd_net, [(gx, gy), (gx, gy - 15.0)]))
+            flags.append((gnd_net, (gx, gy - 15.0), "down"))
+    elif t["r_term_direct"]:
+        rt_hx, rt_hy = term(t["r_term_direct"][0], canh)
+        rt_lx, rt_ly = term(t["r_term_direct"][0], canl)
+        wires.append((canh, [(rt_hx, rt_hy), (rt_hx, bus_h_y)]))
+        wires.append((canl, [(rt_lx, rt_ly), (rt_lx, bus_l_y)]))
+
+    if t["tvs"]:
+        th_x, th_y = term(t["tvs"], canh)
+        tl_x, tl_y = term(t["tvs"], canl)
+        tg_pin = next(k for k, v in points[t["tvs"]].items() if v["net"].upper() == gnd_net.upper())
+        tg_x, tg_y = points[t["tvs"]][tg_pin]["x"], points[t["tvs"]][tg_pin]["y"]
+        tg_side = 1.0 if tg_x > points[t["tvs"]][tg_pin]["cx"] else -1.0
+        wires.append((canh, [(th_x, th_y), (th_x - 10.0, th_y), (th_x - 10.0, bus_h_y)]))
+        wires.append((canl, [(tl_x, tl_y), (tl_x - 20.0, tl_y), (tl_x - 20.0, bus_l_y)]))
+        wires.append((gnd_net, [(tg_x, tg_y), (tg_x + tg_side * 15.0, tg_y), (tg_x + tg_side * 15.0, tg_y - 25.0)]))
+        flags.append((gnd_net, (tg_x + tg_side * 15.0, tg_y - 25.0), "down"))
+    if any(v["net"].upper() == gnd_net for v in points[t["cn"]].values()):
+        cg_x, cg_y = term(t["cn"], gnd_net)
+        wires.append((gnd_net, [(cg_x, cg_y), (cg_x - 35.0, cg_y), (cg_x - 35.0, cg_y - 20.0)]))
+        flags.append((gnd_net, (cg_x - 35.0, cg_y - 20.0), "down"))
     return wires, flags, ports
 
 
@@ -2869,7 +3074,7 @@ def carbon_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
     for detector in (
         _detect_sync_buck, _detect_ldo, _detect_usbc_entry, _detect_rf_pi_match,
         _detect_surge_entry, _detect_opto_di, _detect_highside_do,
-        _detect_relay_out, _detect_ina226, _detect_rs485, _detect_can_isolated,
+        _detect_relay_out, _detect_ina226, _detect_rs485, _detect_can_isolated, _detect_can_direct,
     ):
         hit = detector(parts)
         if hit is not None:
@@ -2970,5 +3175,7 @@ def carbon_block_wires(topo: dict[str, Any], points: dict[str, dict[str, Any]]) 
         return _wire_rs485(topo, points)
     if kind == "can_isolated":
         return _wire_can_isolated(topo, points)
+    if kind == "can_direct":
+        return _wire_can_direct(topo, points)
     return carbon_atomic_wires(topo, points)
     raise ValueError(f"Unknown carbon topology kind: {kind}")
