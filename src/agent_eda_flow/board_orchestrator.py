@@ -24,7 +24,7 @@ import json
 import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -35,24 +35,32 @@ from .candidate_optimizer import (
     VERIFICATION_PLAN_SCHEMA,
     _required_nets_from_pcb,
     describe_pcb_geometry,
+    explore_distinct_design_candidates,
     load_verification_plan,
     measure_board_candidate,
     optimize_board_candidates,
 )
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .evidence import digest, project_files, sha
-from .failure_diagnosis import diagnose_failure_evidence
+from .failure_diagnosis import diagnose_failure_evidence, plan_rework_actions
 from .handoff import verify_firmware_pin_contract
-from .local_repair import IssueLedger, _extract_copper_open_issues, apply_guarded_local_repair
+from .local_repair import (
+    IssueLedger,
+    _extract_copper_open_issues,
+    apply_guarded_local_repair,
+    execute_rework_cycle,
+)
 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 from .module_contracts import verify_module_contracts
 from .pcb_writer import PcbPatch
 from .provenance import compute_spec_sha256
+from .review_runner import run_independent_engineering_review
 from .spec_gate import validate_design_spec
 from .tapeout_signoff import run_tapeout_signoff_file
 from .workflow_compiler import discover_isomorphic_channels
 
 RUN_META_SCHEMA = "agent-eda-flow/orchestration-run/v1"
+V65_LOOP_SCHEMA = "agent-eda-flow/v65-rework-opt-loop/v1"
 CONFIRMATION_SCHEMA = "agent-eda-flow/plan-confirmation/v1"
 RELEASE_APPROVAL_SCHEMA = "agent-eda-flow/release-approval/v1"
 
@@ -1356,6 +1364,7 @@ def _run_orchestration_locked(
                 "export_only_mismatch": False,
             }
             diag = diagnose_failure_evidence(report=s4_data, context=diag_ctx)
+            rework_plan = plan_rework_actions(report=s4_data, context=diag_ctx)
             repair_result = None
             repair_attempted = False
             repair_accepted = False
@@ -1417,6 +1426,7 @@ def _run_orchestration_locked(
                 "step": "diagnose_and_local_repair",
                 "verdict": post_verdict,
                 "diagnosis": diag,
+                "rework_plan": rework_plan,
                 "repair_attempted": repair_attempted,
                 "repair_accepted": repair_accepted,
                 "repaired_dir": str(repaired_dir) if repair_accepted else None,
@@ -1576,15 +1586,152 @@ def inspect_orchestration_status(run_dir: Path) -> dict[str, Any]:
     }
 
 
+def run_v65_rework_and_optimization_loop(
+    project_dir: Path,
+    run_dir: Path,
+    *,
+    candidates: Sequence[Mapping[str, Any]] | None = None,
+    candidate_builder: Callable[[Path, Path, Mapping[str, Any]], dict[str, Any]] | None = None,
+    max_candidates: int = 6,
+    time_budget_s: float = 90.0,
+    reject_seed_only_duplicates: bool = True,
+    continue_after_first_pass: bool = True,
+    forbid_unnecessary_layer_upgrade: bool = True,
+    rework_stage_executors: Mapping[str, Callable[[Path, dict[str, Any], dict[str, Any]], dict[str, Any]]] | None = None,
+    local_patch_builder: Callable[[Path, dict[str, Any]], PcbPatch | None] | None = None,
+    rework_verifier: Callable[[Path], Mapping[str, Any]] | None = None,
+    max_rework_actions: int = 5,
+    board_plan_path: Path | None = None,
+    verification_plan: dict[str, Any] | Path | str | None = None,
+    stackup_code: str | None = None,
+    fab_dir: Path | None = None,
+    plane_plan: dict[str, Any] | None = None,
+    reference_body_outlines: dict[str, Any] | None = None,
+    actual_body_outlines: dict[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run integrated v6.5 fixed-budget distinct exploration -> independent review -> closed-loop rework.
+
+    Executes strictly out-of-tree in `run_dir` under single-writer lock protection, never mutates
+    `project_dir`, preserves low-cost 2L/4L stackups when standard rules suffice, and persists an
+    atomic JSON ledger report (`v65_loop_report.json`).
+    """
+    proj = Path(project_dir).resolve()
+    rdir = Path(run_dir).resolve()
+    _assert_out_of_tree(proj, rdir)
+
+    lock_path = _acquire_writer_lock(rdir)
+    if lock_path is None:
+        return {
+            "schema": V65_LOOP_SCHEMA,
+            "ok": False,
+            "status": "LOCK_CONFLICT",
+            "verdict": "UNMEASURED",
+            "run_dir": str(rdir),
+        }
+
+    try:
+        rdir.mkdir(parents=True, exist_ok=True)
+        winner_dir = rdir / "exploration_winner"
+        rework_dir = rdir / "rework_cycle"
+        ledger = IssueLedger(rdir / "ledger" / "issues.jsonl")
+
+        # Stage 1: Fixed-budget structurally distinct candidate exploration
+        exploration = explore_distinct_design_candidates(
+            proj,
+            out_path=winner_dir,
+            candidates=candidates,
+            candidate_builder=candidate_builder,
+            verification_plan=verification_plan,
+            board_plan_path=board_plan_path,
+            stackup_code=stackup_code,
+            max_candidates=max_candidates,
+            time_budget_s=time_budget_s,
+            reject_seed_only_duplicates=reject_seed_only_duplicates,
+            continue_after_first_pass=continue_after_first_pass,
+            forbid_unnecessary_layer_upgrade=forbid_unnecessary_layer_upgrade,
+        )
+
+        active_board = Path(exploration["out_path"]) if exploration.get("out_path") else proj
+        active_sha = digest(project_files(active_board))
+
+        # Stage 2: Independent honest engineering review on the winning board
+        pre_review = run_independent_engineering_review(
+            active_board,
+            fab_dir=fab_dir,
+            plane_plan=plane_plan,
+            reference_body_outlines=reference_body_outlines,
+            actual_body_outlines=actual_body_outlines,
+            expected_board_sha256=active_sha,
+            board_plan_path=board_plan_path,
+            context=context,
+        )
+
+        # Stage 3: Closed-loop conflict-to-action rework if review found actionable FAILs
+        rework_cycle: dict[str, Any] | None = None
+        final_board = active_board
+        final_review = pre_review
+        if pre_review["stage_verdicts"]["design_file_pass"] == "FAIL" and pre_review.get("rework_plan"):
+            rework_cycle = execute_rework_cycle(
+                active_board,
+                work_dir=rework_dir,
+                rework_plan=pre_review["rework_plan"],
+                context=context,
+                vplan=load_verification_plan(verification_plan) if verification_plan else None,
+                stage_executors=rework_stage_executors,
+                local_patch_builder=local_patch_builder,
+                verifier=rework_verifier,
+                max_actions=max_rework_actions,
+                ledger=ledger,
+                run_id="v65_orch_rework",
+            )
+            best_after = Path(rework_cycle["best_path"])
+            if best_after.is_dir():
+                final_board = best_after
+                final_sha = digest(project_files(final_board))
+                final_review = run_independent_engineering_review(
+                    final_board,
+                    fab_dir=fab_dir,
+                    plane_plan=plane_plan,
+                    reference_body_outlines=reference_body_outlines,
+                    actual_body_outlines=actual_body_outlines,
+                    expected_board_sha256=final_sha,
+                    board_plan_path=board_plan_path,
+                    context=context,
+                )
+
+        summary_payload = {
+            "schema": V65_LOOP_SCHEMA,
+            "ok": final_review["verdict"] == "PASS",
+            "status": "COMPLETED" if final_review["verdict"] == "PASS" else "NEEDS_ATTENTION",
+            "verdict": final_review["verdict"],
+            "stage_verdicts": final_review["stage_verdicts"],
+            "best_path": str(final_board),
+            "winner_candidate_id": exploration.get("winner_candidate_id"),
+            "candidate_ledger": exploration.get("candidate_ledger") or [],
+            "exploration": exploration,
+            "pre_review": pre_review,
+            "rework_cycle": rework_cycle,
+            "final_review": final_review,
+            "run_dir": str(rdir),
+        }
+        _atomic_write_json(rdir / "v65_loop_report.json", summary_payload)
+        return summary_payload
+    finally:
+        _release_writer_lock(lock_path)
+
+
 __all__ = [
     "CONFIRMATION_SCHEMA",
     "PIPELINE_STEPS",
     "RELEASE_APPROVAL_SCHEMA",
     "RUN_META_SCHEMA",
+    "V65_LOOP_SCHEMA",
     "build_plan_preview",
     "compute_input_fingerprints",
     "inspect_orchestration_status",
     "make_plan_confirmation",
     "make_release_approval",
     "run_board_orchestration",
+    "run_v65_rework_and_optimization_loop",
 ]

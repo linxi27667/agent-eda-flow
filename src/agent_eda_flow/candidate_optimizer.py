@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import tempfile
 import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2789,4 +2791,1063 @@ def run_ab_benchmark(
         "false_passes_total": sum(v["false_passes"] for v in summary_by_arm.values()),
         "summary_by_arm": summary_by_arm,
         "trials": trials,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v6.5 Fixed-Budget Structurally Distinct Multi-Candidate Exploration
+# ---------------------------------------------------------------------------
+
+DISTINCT_EXPLORATION_SCHEMA = "agent-eda-flow/distinct-candidate-exploration/v1"
+
+STRUCTURAL_AXES: tuple[str, ...] = (
+    "placement_or_rotation",
+    "fanout_edge",
+    "corridor_layer_plan",
+    "package_selection",
+    "stackup_family",
+    "decoupling_strategy",
+)
+
+DEFAULT_DISTINCT_CANDIDATES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "C0_baseline_arch",
+        "grid_scale": 1.0,
+        "with_ground_stitch": False,
+        "compact": False,
+        "dual_side": False,
+    },
+    {
+        "id": "C1_fine_corridor_grid",
+        "grid_scale": 0.8,
+        "with_ground_stitch": False,
+        "compact": False,
+        "dual_side": False,
+    },
+    {
+        "id": "C2_ground_stitch_reference",
+        "grid_scale": 1.0,
+        "with_ground_stitch": True,
+        "compact": False,
+        "dual_side": False,
+    },
+    {
+        "id": "C3_compact_placement",
+        "grid_scale": 0.8,
+        "with_ground_stitch": True,
+        "compact": True,
+        "dual_side": False,
+    },
+)
+
+_POWER_OR_GND_NET_RE = re.compile(
+    r"^(?:GND|AGND|DGND|PGND|VSS|VSSA|EARTH|GNDA|GNDD|"
+    r"VDD|VCC|AVDD|AVCC|DVDD|PVDD|VBAT|VBUS|VSYS|VIN|VOUT|PWR|"
+    r"3V3|5V|1V8|1V2|1V1|0V8|24V|12V)(?:$|_|\d)",
+    re.IGNORECASE,
+)
+
+_PROCESS_COST_TIER_BY_LAYERS: dict[int, int] = {
+    2: 1,
+    4: 2,
+    6: 4,
+    8: 6,
+    10: 8,
+    12: 10,
+}
+
+_NON_STRUCTURAL_KEYS = frozenset(
+    {
+        "id",
+        "candidate_id",
+        "name",
+        "label",
+        "description",
+        "notes",
+        "seed",
+        "seed_offset",
+        "random_seed",
+        "rng_seed",
+    }
+)
+
+
+def _canonicalize_nested(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {str(k): _canonicalize_nested(val[k]) for k in sorted(val, key=str)}
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_nested(v) for v in val]
+    if isinstance(val, set):
+        return sorted(_canonicalize_nested(v) for v in val)
+    if isinstance(val, float):
+        return round(val, 4)
+    return val
+
+
+def compute_candidate_structural_signature(candidate_spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute a deterministic architectural structural signature, ignoring seed/id-only metadata.
+
+    Two candidates that differ ONLY by `seed`, `seed_offset`, or `id` produce the EXACT same
+    `structural_signature`, enabling strict deduplication of seed-only clones.
+    """
+    spec = dict(candidate_spec)
+    extra_struct = dict(spec.get("structural_params") or {}) if isinstance(spec.get("structural_params"), Mapping) else {}
+
+    def _pick(*keys: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k in keys:
+            if k in spec and spec[k] is not None:
+                out[k] = _canonicalize_nested(spec[k])
+            elif k in extra_struct and extra_struct[k] is not None:
+                out[k] = _canonicalize_nested(extra_struct[k])
+        return out
+
+    axes_payload: dict[str, Any] = {
+        "placement_or_rotation": _pick(
+            "placements",
+            "rotations",
+            "rotation_deg",
+            "module_orientations",
+            "placement_mode",
+            "placement_strategy",
+            "compact",
+            "dual_side",
+        ),
+        "fanout_edge": _pick(
+            "fanout_edges",
+            "preferred_exit_edges",
+            "bga_fanout_mode",
+            "exit_edge",
+        ),
+        "corridor_layer_plan": _pick(
+            "routing_layers",
+            "plane_layers",
+            "preferred_bus_layers",
+            "corridor_plan",
+            "layer_plan",
+            "grid_scale",
+            "with_ground_stitch",
+        ),
+        "package_selection": _pick(
+            "package_overrides",
+            "package_family",
+            "passive_package",
+            "package_swaps",
+        ),
+        "stackup_family": _pick(
+            "stackup_code",
+            "stackup",
+            "layers",
+            "layer_count",
+            "bga_vippo",
+        ),
+        "decoupling_strategy": _pick(
+            "allow_pocket_release",
+            "decoupling_mode",
+            "decoupling_strategy",
+        ),
+    }
+
+    # Include any custom structural keys explicitly provided in `structural_params` not already captured
+    known_subkeys = {k for sub in axes_payload.values() for k in sub}
+    unmapped_struct = {
+        str(k): _canonicalize_nested(v)
+        for k, v in extra_struct.items()
+        if k not in known_subkeys and k not in _NON_STRUCTURAL_KEYS and v is not None
+    }
+    if unmapped_struct:
+        axes_payload["extra_structural"] = unmapped_struct
+
+    non_empty_axes = [ax for ax, val in axes_payload.items() if val]
+    return {
+        "structural_signature": digest(axes_payload),
+        "axes_payload": axes_payload,
+        "active_axes": non_empty_axes,
+    }
+
+
+def diff_structural_axes(
+    base_axes: Mapping[str, Any],
+    cand_axes: Mapping[str, Any],
+) -> list[str]:
+    """Return sorted architectural axes that structurally differ between two candidate signatures."""
+    all_keys = sorted(set(base_axes) | set(cand_axes))
+    return [k for k in all_keys if base_axes.get(k) != cand_axes.get(k)]
+
+
+def _detect_pour_masked_unrouted_signals(pcb: ParsedPcb) -> list[str]:
+    """Detect non-power/non-GND signal nets whose connectivity relies ONLY on a copper pour/plane.
+
+    Never allows a copper pour to hide unrouted true signal pins!
+    """
+    from dataclasses import replace as _dc_replace
+
+    if not pcb.pours and not getattr(pcb, "fills", ()):
+        return []
+    sig_nets: set[str] = set()
+    pad_counts: dict[str, int] = {}
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            n = (p.net or "").strip()
+            if _is_electrical_net(n) and not _POWER_OR_GND_NET_RE.match(n):
+                pad_counts[n] = pad_counts.get(n, 0) + 1
+    sig_nets = {n for n, cnt in pad_counts.items() if cnt >= 2}
+    if not sig_nets:
+        return []
+
+    # Re-evaluate physical copper connectivity with pours stripped for signal nets
+    no_pour_pcb = _dc_replace(pcb, pours=[], fills=[])
+    conn_no_pour = verify_candidate_copper_connectivity(no_pour_pcb, pcb, sig_nets)
+    return sorted({item["net"] for item in conn_no_pour["open_nets"] if item["net"] in sig_nets})
+
+
+def _detect_pcb_half_diff_violations(
+    pcb: ParsedPcb,
+    unrouted_signal_nets: set[str],
+) -> list[dict[str, Any]]:
+    """Detect both pad-level unpaired differential nets and routed half-diff pairs."""
+    from .interface_topology import find_diff_pair_map
+
+    pad_net_counts: dict[str, int] = {}
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            n = (p.net or "").strip()
+            if _is_electrical_net(n):
+                pad_net_counts[n] = pad_net_counts.get(n, 0) + 1
+    track_nets = {(t.net or "").strip() for t in pcb.tracks if (t.net or "").strip()}
+
+    pairs_map, pad_half = find_diff_pair_map(sorted(pad_net_counts))
+    violations: list[dict[str, Any]] = []
+    for hv in pad_half:
+        violations.append(
+            {
+                "code": "HALF_DIFF_PAIR",
+                "severity": "error",
+                "stem": hv["stem"],
+                "net": hv["present_net"],
+                "present_members": [hv["present_net"]],
+                "missing_members": [hv["expected_mate"]],
+                "message": (
+                    f"Differential pair '{hv['stem']}' has only '{hv['present_net']}' "
+                    f"(missing mate '{hv['expected_mate']}')."
+                ),
+            }
+        )
+
+    for stem, (p_net, n_net) in sorted(pairs_map.items()):
+        if not p_net or not n_net:
+            continue
+        if pad_net_counts.get(p_net, 0) < 2 or pad_net_counts.get(n_net, 0) < 2:
+            continue
+        p_routed = (p_net in track_nets) and (p_net not in unrouted_signal_nets)
+        n_routed = (n_net in track_nets) and (n_net not in unrouted_signal_nets)
+        if p_routed != n_routed:
+            routed_leg = p_net if p_routed else n_net
+            unrouted_leg = n_net if p_routed else p_net
+            violations.append(
+                {
+                    "code": "HALF_DIFF_PAIR",
+                    "severity": "error",
+                    "stem": stem,
+                    "net": unrouted_leg,
+                    "present_members": [routed_leg],
+                    "missing_members": [unrouted_leg],
+                    "routed_half_diff": True,
+                    "message": (
+                        f"Differential pair '{stem}' is half-routed: '{routed_leg}' is routed "
+                        f"while mate '{unrouted_leg}' is unrouted."
+                    ),
+                }
+            )
+    return violations
+
+
+def _detect_layer_role_violations(pcb: ParsedPcb, board_plan: Any | None) -> list[dict[str, Any]]:
+    """Detect signal tracks illegally routed on declared plane layers."""
+    if board_plan is None:
+        return []
+    plane_layers = {int(lid) for lid in (getattr(board_plan, "plane_layers", ()) or ())}
+    if not plane_layers:
+        return []
+    violations: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for t in pcb.tracks:
+        net = (t.net or "").strip()
+        if int(t.layer_id) in plane_layers and not _POWER_OR_GND_NET_RE.match(net):
+            key = (net, int(t.layer_id))
+            if key in seen:
+                continue
+            seen.add(key)
+            violations.append(
+                {
+                    "code": "LAYER_ROLE_CONFLICT",
+                    "severity": "error",
+                    "net": net,
+                    "layer_id": int(t.layer_id),
+                    "message": f"Signal net '{net}' has copper track routed on declared PLANE layer {t.layer_id}.",
+                }
+            )
+    return violations
+
+
+def evaluate_distinct_candidate_metrics(
+    project_dir: Path,
+    *,
+    baseline_pcb: ParsedPcb,
+    frozen_required_nets: set[str],
+    vplan: dict[str, Any] | None = None,
+    build_meta: Mapping[str, Any] | None = None,
+    candidate_spec: Mapping[str, Any] | None = None,
+    board_plan: Any | None = None,
+    allow_outline_resize: bool = False,
+) -> dict[str, Any]:
+    """Re-read candidate from disk and measure hard gates, objective quality (`board_views`), and cost."""
+    from .board_views import measure_routing_quality
+
+    meta = dict(build_meta or {})
+    spec = dict(candidate_spec or {})
+    pcb = parse_pcb_from_docs(load_project_docs(project_dir))
+    base_meas = measure_board_candidate(
+        project_dir,
+        baseline_pcb=baseline_pcb,
+        frozen_required_nets=frozen_required_nets,
+        vplan=vplan,
+        layout_res=meta.get("layout_res"),
+        allow_outline_resize=allow_outline_resize,
+    )
+    rq = measure_routing_quality(pcb)
+
+    # Anti-pour-masking check for true signal nets
+    air_sig_info = (rq.get("engineering_readability") or {}).get("unrouted_signals") or {}
+    unrouted_sig_by_air = int(air_sig_info.get("unrouted_signal_net_count", 0))
+    pour_masked_sigs = _detect_pour_masked_unrouted_signals(pcb)
+    open_sig_nets = {
+        n for n in base_meas.get("unrouted_required_nets", ()) if not _POWER_OR_GND_NET_RE.match(n)
+    } | set(pour_masked_sigs)
+    unrouted_signals = max(unrouted_sig_by_air, len(open_sig_nets), int(meta.get("unrouted_signals", 0)))
+
+    # Hard gates: shorts, half-diff, P4/body collisions, layer-role conflicts
+    shorts = len(base_meas.get("copper_short_groups") or ()) + int(meta.get("extra_shorts", 0))
+    half_diff_viols = _detect_pcb_half_diff_violations(pcb, open_sig_nets)
+    half_diff_cnt = max(len(half_diff_viols), int(meta.get("half_diff_violations", 0)))
+
+    pcb_audit_res = audit_pcb_file(project_dir)
+    p4_findings_disk = [
+        f
+        for f in (pcb_audit_res.get("findings") or [])
+        if str(f.get("gate") or "") in {"P4_SMD_TOMBSTONE_DAM", "P4_SMALL_SMD_VIA_IN_PAD"}
+    ]
+    p4_from_disk = len(p4_findings_disk)
+    p4_err_from_disk = sum(1 for f in p4_findings_disk if str(f.get("severity") or "").lower() == "error")
+    dec_rep = meta.get("decoupling_report") if isinstance(meta.get("decoupling_report"), Mapping) else None
+    p4_from_dec = 1 if (dec_rep is not None and dec_rep.get("p4_all_caps_clean") is False) else 0
+    p4_or_body = (
+        max(p4_from_disk, int(meta.get("p4_violations", 0)), p4_from_dec)
+        + int(meta.get("body_collisions", 0))
+    )
+
+    layer_role_viols = _detect_layer_role_violations(pcb, board_plan)
+    layer_role_cnt = max(len(layer_role_viols), int(meta.get("layer_role_violations", 0)))
+
+    immut_cnt = len(base_meas.get("immutable_violations") or ())
+    other_hard = max(
+        0,
+        int(base_meas.get("hard_errors", 0))
+        - immut_cnt
+        - len(base_meas.get("copper_short_groups") or ())
+        - int(base_meas.get("unrouted_count", 0))
+        - p4_err_from_disk,
+    )
+    unmeasured_cnt = (
+        len(base_meas.get("unmeasured_connectivity") or ())
+        + len(base_meas.get("unmeasured_limits") or ())
+        + len(base_meas.get("unmeasured_geometry") or ())
+        + (0 if base_meas.get("connectivity_verified", True) else 1)
+    )
+    hard_passed = bool(
+        immut_cnt == 0
+        and unrouted_signals == 0
+        and int(base_meas.get("unrouted_count", 0)) == 0
+        and shorts == 0
+        and half_diff_cnt == 0
+        and p4_or_body == 0
+        and layer_role_cnt == 0
+        and other_hard == 0
+        and unmeasured_cnt == 0
+    )
+
+    # Objective Routing / Timing / Decoupling quality
+    timing_reps = list(meta.get("timing_reports") or ())
+    timing_fails = sum(
+        1
+        for tr in timing_reps
+        if isinstance(tr, Mapping)
+        and (tr.get("fallback_to_trunk_required") or str(tr.get("status") or "").upper() == "FAIL")
+    )
+    timing_fails += int(meta.get("timing_failures", 0))
+
+    cong_fb = list(meta.get("congestion_feedback") or ())
+    inversions = sum(
+        int(fb.get("order_inversions", 0)) + int(fb.get("crossing_pairs", 0))
+        for fb in cong_fb
+        if isinstance(fb, Mapping)
+    )
+    inversions += int(meta.get("order_inversions", 0)) + int(meta.get("flyline_crossing_pairs", 0))
+    # Also include board_views bundling order inversions if measured
+    bundling = rq.get("bundling_order") or {}
+    for bgrp in bundling.get("bus_groups") or ():
+        if isinstance(bgrp, Mapping):
+            inversions += int(bgrp.get("order_inversions") or 0)
+
+    p2p = (rq.get("flow_smoothness") or {}).get("point_to_point") or {}
+    p95_detour = p2p.get("p95_detour_ratio")
+    if p95_detour is None:
+        p95_detour = meta.get("p2p_p95_detour_ratio", 1.0)
+    p95_detour_f = round(float(p95_detour), 4)
+
+    worst_loop_mm: float | None = None
+    if dec_rep is not None and isinstance(dec_rep.get("worst_domain"), Mapping):
+        wl = dec_rep["worst_domain"].get("worst_loop_mm")
+        if wl is not None:
+            worst_loop_mm = float(wl)
+    if worst_loop_mm is None and meta.get("worst_decoupling_loop_mm") is not None:
+        worst_loop_mm = float(meta["worst_decoupling_loop_mm"])
+    if worst_loop_mm is None:
+        pdoms = (rq.get("layout_decoupling") or {}).get("power_domains") or []
+        measured_d = [
+            float(d["worst_pin_to_cap_mm"])
+            for d in pdoms
+            if isinstance(d, Mapping) and d.get("worst_pin_to_cap_mm") is not None
+        ]
+        worst_loop_mm = max(measured_d) if measured_d else 0.0
+
+    silk_info = (rq.get("engineering_readability") or {}).get("silkscreen") or {}
+    silk_collisions = int(silk_info.get("silk_over_pad_count", 0)) + int(silk_info.get("silk_over_via_count", 0))
+
+    # Cost / manufacturability metrics (preserving low-cost 2L/4L!)
+    cu_layers = active_copper_layers(pcb)
+    eff_layers = int(spec.get("layers") or spec.get("layer_count") or len(cu_layers) or 2)
+    st_code = str(spec.get("stackup_code") or spec.get("stackup") or "") or None
+    if st_code:
+        try:
+            from .stackup_resolver import resolve_stackup
+
+            eff_layers = resolve_stackup(stackup_code=st_code).layer_count
+        except ValueError:
+            pass
+    proc_tier = _PROCESS_COST_TIER_BY_LAYERS.get(eff_layers, eff_layers)
+    vippo_used = bool(spec.get("bga_vippo") or meta.get("vippo_used", False))
+    pkg_text = json.dumps(spec.get("package_overrides") or spec.get("passive_package") or "").upper()
+    small_passive_tier = 1 if "0201" in pkg_text else int(meta.get("small_passive_tier", 0))
+
+    return {
+        "geometry_sha256": base_meas["geometry_sha256"],
+        "project_files_sha256": base_meas["project_files_sha256"],
+        "base_metrics": base_meas,
+        "stackup_physics_infeasible": bool(meta.get("stackup_physics_infeasible", False)),
+        "pour_masked_signals": pour_masked_sigs,
+        "half_diff_details": half_diff_viols,
+        "layer_role_details": layer_role_viols,
+        "hard_gates": {
+            "passed": hard_passed,
+            "immutable_violations": immut_cnt,
+            "unrouted_signals": unrouted_signals,
+            "unrouted_total": int(base_meas.get("unrouted_count", 0)),
+            "shorts": shorts,
+            "half_diff_violations": half_diff_cnt,
+            "p4_or_body_collisions": p4_or_body,
+            "layer_role_violations": layer_role_cnt,
+            "other_hard_errors": other_hard,
+            "unmeasured_count": unmeasured_cnt,
+        },
+        "quality_metrics": {
+            "timing_failures": timing_fails,
+            "order_inversions_and_crossings": inversions,
+            "p2p_p95_detour_ratio": p95_detour_f,
+            "worst_decoupling_loop_mm": round(float(worst_loop_mm), 3),
+            "return_path_risk_count": int(base_meas.get("return_path_risk_count", 0)),
+            "critical_via_count": int(base_meas.get("critical_via_count", 0)),
+            "total_track_length_mil": round(float(base_meas.get("total_track_length_mil", 0.0)), 3),
+            "silk_collisions": silk_collisions,
+            "warnings_total": int(base_meas.get("warnings_total", 0)),
+            "signal_routed_ratio": float(air_sig_info.get("signal_routed_ratio", 1.0)),
+        },
+        "cost_metrics": {
+            "layer_count": eff_layers,
+            "stackup_code": st_code,
+            "process_cost_tier": proc_tier,
+            "vippo_used": vippo_used,
+            "small_passive_tier": small_passive_tier,
+        },
+    }
+
+
+def rank_distinct_candidate_key(
+    eval_entry: Mapping[str, Any],
+    *,
+    length_epsilon_mil: float = 5.0,
+) -> tuple[Any, ...]:
+    """Strict 3-tier lexicographic key (smaller tuple is strictly better):
+      Tier 0: Hard engineering gates (0 unrouted signals, 0 shorts, 0 half-diff, 0 P4/body, 0 layer-role)
+      Tier 1: Objective routing/timing/decoupling quality (`board_views` + `decoupling_report`)
+      Tier 2: Cost / manufacturability (low-cost 2L/4L preferred over pricier stacks)
+    """
+    hg = eval_entry["hard_gates"]
+    qm = eval_entry["quality_metrics"]
+    cm = eval_entry["cost_metrics"]
+    len_bucket = round(float(qm["total_track_length_mil"]) / max(0.1, float(length_epsilon_mil)))
+    tier0_hard = (
+        0 if hg["passed"] else 1,
+        int(hg["immutable_violations"]),
+        int(hg["shorts"]),
+        int(hg["half_diff_violations"]),
+        int(hg["p4_or_body_collisions"]),
+        int(hg["layer_role_violations"]),
+        int(hg["unrouted_signals"]),
+        int(hg.get("unrouted_total", hg["unrouted_signals"])),
+        int(hg["other_hard_errors"]),
+        int(hg["unmeasured_count"]),
+    )
+    tier1_quality = (
+        int(qm["timing_failures"]),
+        int(qm["order_inversions_and_crossings"]),
+        round(float(qm["p2p_p95_detour_ratio"]), 3),
+        round(float(qm["worst_decoupling_loop_mm"]), 3),
+        int(qm["return_path_risk_count"]),
+        int(qm["critical_via_count"]),
+        len_bucket,
+        int(qm["silk_collisions"]),
+        int(qm["warnings_total"]),
+    )
+    tier2_cost = (
+        int(cm["layer_count"]),
+        int(cm["process_cost_tier"]),
+        1 if cm["vippo_used"] else 0,
+        int(cm["small_passive_tier"]),
+    )
+    return (tier0_hard, tier1_quality, tier2_cost)
+
+
+def compare_distinct_candidates(
+    incumbent: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    forbid_unnecessary_layer_upgrade: bool = True,
+    length_epsilon_mil: float = 5.0,
+) -> dict[str, Any]:
+    """Lexicographically compare a structurally distinct candidate against the current incumbent."""
+    cand_hg = candidate["hard_gates"]
+    inc_hg = incumbent["hard_gates"]
+    cand_cm = candidate["cost_metrics"]
+    inc_cm = incumbent["cost_metrics"]
+
+    if cand_hg["immutable_violations"] > 0:
+        return {
+            "better": False,
+            "decision": "ROLLBACK",
+            "reason": "IMMUTABLE_VIOLATION",
+            "rolled_back": True,
+        }
+
+    # Hard gate regression check -> immediate rollback
+    if inc_hg["passed"] and not cand_hg["passed"]:
+        return {
+            "better": False,
+            "decision": "ROLLBACK",
+            "reason": "REGRESSED_HARD_GATES",
+            "rolled_back": True,
+        }
+
+    # Never trade one hard defect for a new cross-net short or any regressed safety/integrity gate!
+    if int(cand_hg["shorts"]) > int(inc_hg["shorts"]):
+        return {
+            "better": False,
+            "decision": "ROLLBACK",
+            "reason": "INTRODUCED_SHORT_CIRCUIT",
+            "rolled_back": True,
+        }
+    for gate_k in (
+        "half_diff_violations",
+        "p4_or_body_collisions",
+        "layer_role_violations",
+        "unmeasured_count",
+    ):
+        if int(cand_hg.get(gate_k, 0)) > int(inc_hg.get(gate_k, 0)):
+            return {
+                "better": False,
+                "decision": "ROLLBACK",
+                "reason": f"REGRESSED_HARD_GATE:{gate_k}",
+                "rolled_back": True,
+            }
+
+    # Low-cost 2L/4L stackup protection: never force unnecessary layer upgrade when 2L/4L passes cleanly!
+    if (
+        forbid_unnecessary_layer_upgrade
+        and inc_hg["passed"]
+        and int(inc_cm["layer_count"]) <= 4
+        and int(cand_cm["layer_count"]) > int(inc_cm["layer_count"])
+        and not bool(candidate.get("stackup_physics_infeasible", False))
+    ):
+        return {
+            "better": False,
+            "decision": "REJECT",
+            "reason": "UNNECESSARY_STACKUP_UPGRADE_ON_LOW_COST_BOARD",
+            "rolled_back": True,
+        }
+
+    inc_k = rank_distinct_candidate_key(incumbent, length_epsilon_mil=length_epsilon_mil)
+    cand_k = rank_distinct_candidate_key(candidate, length_epsilon_mil=length_epsilon_mil)
+
+    if cand_k[0] < inc_k[0]:
+        return {
+            "better": True,
+            "decision": "ACCEPT",
+            "reason": "IMPROVED_HARD_GATES",
+            "rolled_back": False,
+        }
+    if cand_k[0] > inc_k[0]:
+        return {
+            "better": False,
+            "decision": "ROLLBACK",
+            "reason": "WORSE_HARD_GATES",
+            "rolled_back": True,
+        }
+    if cand_k[1] < inc_k[1]:
+        return {
+            "better": True,
+            "decision": "ACCEPT",
+            "reason": "IMPROVED_OBJECTIVE_QUALITY",
+            "rolled_back": False,
+        }
+    if cand_k[1] > inc_k[1]:
+        return {
+            "better": False,
+            "decision": "ROLLBACK",
+            "reason": "REGRESSED_OBJECTIVE_QUALITY",
+            "rolled_back": True,
+        }
+    if cand_k[2] < inc_k[2]:
+        return {
+            "better": True,
+            "decision": "ACCEPT",
+            "reason": "IMPROVED_COST_MANUFACTURABILITY",
+            "rolled_back": False,
+        }
+    return {
+        "better": False,
+        "decision": "KEEP_INCUMBENT",
+        "reason": "TIE_OR_HIGHER_COST",
+        "rolled_back": False,
+    }
+
+
+def explore_distinct_design_candidates(
+    project_path: Path,
+    *,
+    out_path: Path,
+    candidates: Sequence[Mapping[str, Any]] | None = None,
+    candidate_builder: Callable[[Path, Path, Mapping[str, Any]], dict[str, Any]] | None = None,
+    verification_plan: dict[str, Any] | Path | str | None = None,
+    board_plan_path: Path | None = None,
+    stackup_code: str | None = None,
+    max_candidates: int = 6,
+    time_budget_s: float = 90.0,
+    reject_seed_only_duplicates: bool = True,
+    continue_after_first_pass: bool = True,
+    forbid_unnecessary_layer_upgrade: bool = True,
+    engine: str = "builtin",
+    grid_mil: float = 15.0,
+    seed: int = 42,
+    auto_resize_board: bool = True,
+    replay_verify: bool = True,
+    simulate_drift_hook: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """Fixed-budget structurally distinct multi-candidate exploration with lexicographic selection & ledger.
+
+    Guarantees:
+      1. Rejects seed-only clones sharing identical structural signatures (`reject_seed_only_duplicates=True`);
+      2. Does NOT stop at the first feasible pass while remaining budget allows exploring distinct architectures
+         (`continue_after_first_pass=True`);
+      3. Strictly ranks hard gates -> objective routing/timing/decoupling quality -> cost/manufacturability,
+         never forcing unnecessary layer upgrades on low-cost 2L/4L boards;
+      4. Rolls back immediately on regression and records every tried/rejected/rolled-back candidate in `candidate_ledger`.
+    """
+    t_start = time.perf_counter()
+    src = Path(project_path).resolve()
+    if src.is_file() and src.suffix.lower() == ".eprj3":
+        src = src.parent
+    dst = Path(out_path).resolve()
+    if dst.is_relative_to(src) or src.is_relative_to(dst):
+        raise ValueError("Distinct candidate explorer output directory must be separate from source project.")
+
+    eff_max_cands = max(1, int(max_candidates))
+    eff_time_budget = max(0.1, float(time_budget_s))
+    vplan = load_verification_plan(verification_plan)
+    bp = load_board_plan(board_plan_path) if board_plan_path else None
+    eff_stackup = stackup_code or (bp.stackup if bp else "JLC04161H-7628")
+
+    baseline_files = project_files(src)
+    baseline_files_sha = digest(baseline_files)
+    baseline_pcb = parse_pcb_from_docs(load_project_docs(src))
+    explicit_req = ((vplan or {}).get("immutable") or {}).get("required_connected_nets") or None
+    frozen_required = _required_nets_from_pcb(baseline_pcb, explicit_req)
+    allow_resize = bool(
+        auto_resize_board
+        and board_plan_path is None
+        and not ((vplan or {}).get("immutable") or {}).get("preserve_outline", False)
+    )
+
+    cand_specs = [dict(c) for c in (candidates if candidates is not None else DEFAULT_DISTINCT_CANDIDATES)]
+    if not cand_specs:
+        raise ValueError("Provide at least one candidate specification.")
+
+    candidate_ledger: list[dict[str, Any]] = []
+    seen_struct_sigs: dict[str, str] = {}
+    base_axes_payload: dict[str, Any] | None = None
+    evaluated_count = 0
+    rejected_dup_count = 0
+    rollback_count = 0
+    first_pass_cid: str | None = None
+    continued_past_first_pass = False
+    stop_reason = "ALL_CANDIDATES_EVALUATED"
+
+    with tempfile.TemporaryDirectory(prefix="aef-v65-explore-") as tmp_root:
+        root = Path(tmp_root)
+        winner_dir: Path | None = None
+        winner_eval: dict[str, Any] | None = None
+        winner_cid: str | None = None
+        winner_struct_sig: str | None = None
+        winner_diff_axes: list[str] = []
+
+        for idx, cspec in enumerate(cand_specs):
+            cid = str(cspec.get("id") or cspec.get("candidate_id") or f"cand_{idx}")
+            struct_info = compute_candidate_structural_signature(cspec)
+            sig = struct_info["structural_signature"]
+
+            if base_axes_payload is None:
+                base_axes_payload = struct_info["axes_payload"]
+            diff_axes = diff_structural_axes(base_axes_payload, struct_info["axes_payload"])
+
+            # 1. Seed-only duplicate guard BEFORE consuming evaluation budget
+            if reject_seed_only_duplicates and sig in seen_struct_sigs:
+                rejected_dup_count += 1
+                candidate_ledger.append(
+                    {
+                        "candidate_id": cid,
+                        "index": idx,
+                        "evaluated": False,
+                        "status": "REJECTED_SEED_ONLY_DUPLICATE",
+                        "decision": "REJECT",
+                        "reason": "IDENTICAL_STRUCTURAL_SIGNATURE_SEED_ONLY_CLONE",
+                        "duplicate_of": seen_struct_sigs[sig],
+                        "structural_signature": sig,
+                        "structural_diff_axes": [],
+                        "hard_gates": None,
+                        "quality_metrics": None,
+                        "cost_metrics": None,
+                        "rolled_back": False,
+                        "elapsed_s": 0.0,
+                    }
+                )
+                continue
+
+            # 2. Fixed evaluation budget guards
+            if evaluated_count >= eff_max_cands:
+                stop_reason = "MAX_CANDIDATES_REACHED"
+                candidate_ledger.append(
+                    {
+                        "candidate_id": cid,
+                        "index": idx,
+                        "evaluated": False,
+                        "status": "SKIPPED_BUDGET_EXHAUSTED",
+                        "decision": "SKIP",
+                        "reason": "MAX_CANDIDATES_REACHED",
+                        "structural_signature": sig,
+                        "structural_diff_axes": diff_axes,
+                        "hard_gates": None,
+                        "quality_metrics": None,
+                        "cost_metrics": None,
+                        "rolled_back": False,
+                        "elapsed_s": 0.0,
+                    }
+                )
+                continue
+            if (time.perf_counter() - t_start) >= eff_time_budget and evaluated_count > 0:
+                stop_reason = "TIME_BUDGET_EXHAUSTED"
+                candidate_ledger.append(
+                    {
+                        "candidate_id": cid,
+                        "index": idx,
+                        "evaluated": False,
+                        "status": "SKIPPED_BUDGET_EXHAUSTED",
+                        "decision": "SKIP",
+                        "reason": "TIME_BUDGET_EXHAUSTED",
+                        "structural_signature": sig,
+                        "structural_diff_axes": diff_axes,
+                        "hard_gates": None,
+                        "quality_metrics": None,
+                        "cost_metrics": None,
+                        "rolled_back": False,
+                        "elapsed_s": 0.0,
+                    }
+                )
+                continue
+
+            seen_struct_sigs[sig] = cid
+            cand_dir = root / f"cand_{idx}_{re.sub(r'[^A-Za-z0-9_.-]+', '_', cid)}"
+            if first_pass_cid is not None:
+                continued_past_first_pass = True
+
+            t_c0 = time.perf_counter()
+            try:
+                if callable(candidate_builder):
+                    build_meta = dict(candidate_builder(src, cand_dir, cspec) or {})
+                else:
+                    cand_stack = str(cspec.get("stackup_code") or cspec.get("stackup") or eff_stackup)
+                    cand_grid = max(1.0, float(grid_mil) * float(cspec.get("grid_scale", 1.0)))
+                    cand_seed = int(cspec.get("seed", seed + int(cspec.get("seed_offset", idx))))
+                    lres = run_autonomous_layout(
+                        src,
+                        out_path=cand_dir,
+                        stackup_code=cand_stack,
+                        engine=engine,
+                        grid_mil=cand_grid,
+                        seed=cand_seed,
+                        auto_resize_board=allow_resize,
+                        board_plan_path=board_plan_path,
+                        with_ground_stitch=bool(cspec.get("with_ground_stitch", False)),
+                        compact=bool(cspec.get("compact", False)),
+                        dual_side=bool(cspec.get("dual_side", False)),
+                    )
+                    build_meta = {"layout_res": lres}
+
+                if not cand_dir.exists() or not any(cand_dir.rglob("*.epcb2")):
+                    raise RuntimeError(f"Candidate '{cid}' produced no readable PCB document in {cand_dir}.")
+
+                eval_res = evaluate_distinct_candidate_metrics(
+                    cand_dir,
+                    baseline_pcb=baseline_pcb,
+                    frozen_required_nets=frozen_required,
+                    vplan=vplan,
+                    build_meta=build_meta,
+                    candidate_spec=cspec,
+                    board_plan=bp,
+                    allow_outline_resize=allow_resize,
+                )
+            except Exception as exc:
+                dt = round(time.perf_counter() - t_c0, 4)
+                evaluated_count += 1
+                rollback_count += 1
+                candidate_ledger.append(
+                    {
+                        "candidate_id": cid,
+                        "index": idx,
+                        "evaluated": True,
+                        "status": "ERROR_ROLLED_BACK",
+                        "decision": "ROLLBACK",
+                        "reason": f"{type(exc).__name__}:{exc}",
+                        "structural_signature": sig,
+                        "structural_diff_axes": diff_axes,
+                        "hard_gates": None,
+                        "quality_metrics": None,
+                        "cost_metrics": None,
+                        "rolled_back": True,
+                        "elapsed_s": dt,
+                    }
+                )
+                continue
+
+            dt = round(time.perf_counter() - t_c0, 4)
+            evaluated_count += 1
+            if first_pass_cid is None and eval_res["hard_gates"]["passed"]:
+                first_pass_cid = cid
+
+            if winner_eval is None:
+                winner_dir = cand_dir
+                winner_eval = eval_res
+                winner_cid = cid
+                winner_struct_sig = sig
+                winner_diff_axes = diff_axes
+                candidate_ledger.append(
+                    {
+                        "candidate_id": cid,
+                        "index": idx,
+                        "evaluated": True,
+                        "status": "ACCEPTED_INITIAL_INCUMBENT",
+                        "decision": "ACCEPT",
+                        "reason": "INITIAL_CANDIDATE",
+                        "structural_signature": sig,
+                        "structural_diff_axes": diff_axes,
+                        "geometry_sha256": eval_res["geometry_sha256"],
+                        "hard_gates": eval_res["hard_gates"],
+                        "quality_metrics": eval_res["quality_metrics"],
+                        "cost_metrics": eval_res["cost_metrics"],
+                        "rolled_back": False,
+                        "elapsed_s": dt,
+                    }
+                )
+            else:
+                cmp = compare_distinct_candidates(
+                    winner_eval,
+                    eval_res,
+                    forbid_unnecessary_layer_upgrade=forbid_unnecessary_layer_upgrade,
+                )
+                if cmp["better"]:
+                    winner_dir = cand_dir
+                    winner_eval = eval_res
+                    winner_cid = cid
+                    winner_struct_sig = sig
+                    winner_diff_axes = diff_axes
+                    status_lbl = "ACCEPTED_NEW_WINNER"
+                else:
+                    if cmp["rolled_back"]:
+                        rollback_count += 1
+                    status_lbl = "ROLLED_BACK" if cmp["rolled_back"] else "REJECTED_INFERIOR"
+                candidate_ledger.append(
+                    {
+                        "candidate_id": cid,
+                        "index": idx,
+                        "evaluated": True,
+                        "status": status_lbl,
+                        "decision": cmp["decision"],
+                        "reason": cmp["reason"],
+                        "structural_signature": sig,
+                        "structural_diff_axes": diff_axes,
+                        "geometry_sha256": eval_res["geometry_sha256"],
+                        "hard_gates": eval_res["hard_gates"],
+                        "quality_metrics": eval_res["quality_metrics"],
+                        "cost_metrics": eval_res["cost_metrics"],
+                        "rolled_back": bool(cmp["rolled_back"]),
+                        "elapsed_s": dt,
+                    }
+                )
+
+            if not continue_after_first_pass and first_pass_cid is not None:
+                stop_reason = "FIRST_PASS_FOUND"
+                break
+
+        if winner_dir is None or winner_eval is None:
+            wall_s = round(time.perf_counter() - t_start, 4)
+            return {
+                "schema": DISTINCT_EXPLORATION_SCHEMA,
+                "verdict": "FAIL",
+                "passed": False,
+                "ok": False,
+                "status": "ALL_CANDIDATES_FAILED",
+                "out_path": None,
+                "winner_candidate_id": None,
+                "winner_structural_signature": None,
+                "winner_structural_diff_axes": [],
+                "winner_hard_gates": None,
+                "winner_quality_metrics": None,
+                "winner_cost_metrics": None,
+                "first_pass_candidate_id": None,
+                "continued_past_first_pass": False,
+                "stop_reason": stop_reason,
+                "budget": {
+                    "max_candidates": eff_max_cands,
+                    "evaluated_candidates": evaluated_count,
+                    "rejected_seed_only_duplicates": rejected_dup_count,
+                    "time_budget_s": eff_time_budget,
+                    "wall_seconds": wall_s,
+                },
+                "rollback_count": rollback_count,
+                "candidate_ledger": candidate_ledger,
+                "source_baseline_sha256": baseline_files_sha,
+            }
+
+        # Replay verification on winner copy
+        replay_ok = True
+        if replay_verify:
+            rep_dir = root / "winner_replay_verify"
+            _copy_dir_clean(winner_dir, rep_dir)
+            rep_eval = evaluate_distinct_candidate_metrics(
+                rep_dir,
+                baseline_pcb=baseline_pcb,
+                frozen_required_nets=frozen_required,
+                vplan=vplan,
+                build_meta=None,
+                candidate_spec=None,
+                board_plan=bp,
+                allow_outline_resize=allow_resize,
+            )
+            replay_ok = bool(
+                rep_eval["geometry_sha256"] == winner_eval["geometry_sha256"]
+                and rep_eval["hard_gates"]["shorts"] == winner_eval["hard_gates"]["shorts"]
+                and rep_eval["hard_gates"]["unrouted_signals"] <= winner_eval["hard_gates"]["unrouted_signals"]
+            )
+
+        if callable(simulate_drift_hook):
+            simulate_drift_hook(src)
+        current_src_sha = digest(project_files(src))
+        if current_src_sha != baseline_files_sha:
+            wall_s = round(time.perf_counter() - t_start, 4)
+            return {
+                "schema": DISTINCT_EXPLORATION_SCHEMA,
+                "verdict": "FAIL",
+                "passed": False,
+                "ok": False,
+                "status": "DRIFT_ABORTED",
+                "out_path": None,
+                "winner_candidate_id": winner_cid,
+                "winner_structural_signature": winner_struct_sig,
+                "winner_structural_diff_axes": winner_diff_axes,
+                "winner_hard_gates": winner_eval["hard_gates"],
+                "winner_quality_metrics": winner_eval["quality_metrics"],
+                "winner_cost_metrics": winner_eval["cost_metrics"],
+                "first_pass_candidate_id": first_pass_cid,
+                "continued_past_first_pass": continued_past_first_pass,
+                "stop_reason": "SOURCE_DRIFT_DETECTED",
+                "budget": {
+                    "max_candidates": eff_max_cands,
+                    "evaluated_candidates": evaluated_count,
+                    "rejected_seed_only_duplicates": rejected_dup_count,
+                    "time_budget_s": eff_time_budget,
+                    "wall_seconds": wall_s,
+                },
+                "rollback_count": rollback_count,
+                "candidate_ledger": candidate_ledger,
+                "source_baseline_sha256": baseline_files_sha,
+                "source_current_sha256": current_src_sha,
+            }
+
+        _copy_dir_clean(winner_dir, dst)
+        winner_files_sha = digest(project_files(dst))
+
+    wall_s = round(time.perf_counter() - t_start, 4)
+    hg = winner_eval["hard_gates"]
+    if not replay_ok or not hg["passed"]:
+        verdict = "UNMEASURED" if (hg["unmeasured_count"] > 0 and hg["shorts"] == 0 and hg["unrouted_signals"] == 0 and hg["half_diff_violations"] == 0 and hg["p4_or_body_collisions"] == 0 and hg["layer_role_violations"] == 0 and hg["other_hard_errors"] == 0 and replay_ok) else "FAIL"
+    else:
+        verdict = "PASS"
+
+    return {
+        "schema": DISTINCT_EXPLORATION_SCHEMA,
+        "verdict": verdict,
+        "passed": verdict == "PASS",
+        "ok": verdict == "PASS",
+        "status": "WINNER_SELECTED" if verdict == "PASS" else "BEST_NON_PASSING",
+        "out_path": str(dst),
+        "winner_candidate_id": winner_cid,
+        "winner_structural_signature": winner_struct_sig,
+        "winner_structural_diff_axes": winner_diff_axes,
+        "winner_hard_gates": winner_eval["hard_gates"],
+        "winner_quality_metrics": winner_eval["quality_metrics"],
+        "winner_cost_metrics": winner_eval["cost_metrics"],
+        "first_pass_candidate_id": first_pass_cid,
+        "continued_past_first_pass": continued_past_first_pass,
+        "replay_ok": replay_ok,
+        "stop_reason": stop_reason,
+        "budget": {
+            "max_candidates": eff_max_cands,
+            "evaluated_candidates": evaluated_count,
+            "rejected_seed_only_duplicates": rejected_dup_count,
+            "time_budget_s": eff_time_budget,
+            "wall_seconds": wall_s,
+        },
+        "rollback_count": rollback_count,
+        "candidate_ledger": candidate_ledger,
+        "source_baseline_sha256": baseline_files_sha,
+        "winner_files_sha256": winner_files_sha,
+        "winner_geometry_sha256": winner_eval["geometry_sha256"],
     }
