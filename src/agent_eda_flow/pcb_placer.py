@@ -7901,3 +7901,1090 @@ def optimize_corridor_partner_poses(
         "partners_rotated": len(rotated_refs),
         "series_or_branches_aligned": len(relocated_refs),
     }
+
+
+def legalize_inter_component_pad_clearances(
+    pcb: ParsedPcb,
+    *,
+    locked_refs: set[str] | None = None,
+    body_outlines_mil: Mapping[str, tuple[float, float, float, float]] | None = None,
+    committed_vias: Sequence[Any] | None = None,
+    extra_keepout_rects: Sequence[tuple[float, float, float, float]] | None = None,
+    min_pad_gap_mil: float = 6.0,
+    assembly_margin_mil: float = 8.0,
+    min_smd_via_dam_mil: float = 5.5,
+) -> dict[str, Any]:
+    """Eliminate ALL same-layer inter-component foreign-net copper pad collisions & courtyard overlaps (`v6.6`).
+
+    100% general (zero hardcoded board/refdes):
+      - Computes exact world copper pad boxes (`L1`, `L2`, and `L12` THT/shield tabs) unioned with
+        `body_outlines_mil` for every component.
+      - Never moves any `locked_refs` (fixed connectors, BGAs, coupled assemblies, belly decoupling caps).
+      - Relocates colliding movable components to the nearest collision-free, hole-free, BGA-belly-safe,
+        P4-compliant (`>= min_smd_via_dam_mil`) slot so downstream routers and native `pcb-drc` see 0 pad shorts!
+    """
+    locked = set(locked_refs or ())
+    body_map = dict(body_outlines_mil or {})
+    vias_check = list(committed_vias) if committed_vias is not None else list(pcb.vias)
+    bx0, by0, bx1, by1 = pcb.board_bbox
+    edge_guard = 32.0
+    holes = list(pcb.cutouts) + list(pcb.footprint_holes)
+
+    poses: dict[str, tuple[float, float, float, int]] = {
+        ref: (c.x, c.y, c.angle, c.layer_id) for ref, c in pcb.components.items()
+    }
+
+    # Precompute local pad offsets relative to each component's current pose so moving/flipping is O(|pads|)
+    def _world_pads_and_box(
+        ref: str, x: float, y: float, ang: float, lid: int
+    ) -> tuple[list[tuple[int, str, float, float, float, float]], tuple[float, float, float, float], bool]:
+        c = pcb.components[ref]
+        rot90 = int(round(abs(ang - c.angle))) % 180 == 90
+        pl_out: list[tuple[int, str, float, float, float, float]] = []
+        has_th = False
+        for p in c.pads:
+            px, py = _transform_comp_pt(c, p.x, p.y, x, y, ang, lid)
+            pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+            plid = 12 if (p.layer_id == 12 or p.hole_d > 0.1) else lid
+            if plid == 12:
+                has_th = True
+            pl_out.append((plid, p.net or "", px - 0.5 * pw, py - 0.5 * ph, px + 0.5 * pw, py + 0.5 * ph))
+        xs_b = [r[2] for r in pl_out] + [r[4] for r in pl_out]
+        ys_b = [r[3] for r in pl_out] + [r[5] for r in pl_out]
+        bm = body_map.get(ref) or body_map.get(c.footprint_name)
+        if bm is not None:
+            rad = math.radians(ang)
+            ca, sa = math.cos(rad), math.sin(rad)
+            for lx in (bm[0], bm[2]):
+                for ly_r in (bm[1], bm[3]):
+                    ly = -ly_r if lid == 2 else ly_r
+                    xs_b.append(x + lx * ca - ly * sa)
+                    ys_b.append(y + lx * sa + ly * ca)
+        if not xs_b:
+            return pl_out, (x - 10.0, y - 10.0, x + 10.0, y + 10.0), has_th
+        return pl_out, (min(xs_b), min(ys_b), max(xs_b), max(ys_b)), has_th
+
+    wpads: dict[str, list[tuple[int, str, float, float, float, float]]] = {}
+    wbbox: dict[str, tuple[float, float, float, float]] = {}
+    has_th_map: dict[str, bool] = {}
+    grid = _SpatialGrid(cell_size=200.0)
+    for ref in poses:
+        pl, bb, hth = _world_pads_and_box(ref, *poses[ref])
+        wpads[ref] = pl
+        wbbox[ref] = bb
+        has_th_map[ref] = hth
+        grid.insert(ref, bb)
+
+    # Protect opposite sides of large BGAs (`>= 64` pads) + any caller-supplied HS escape aprons
+    bga_opp_keepouts: dict[int, list[tuple[float, float, float, float]]] = {1: [], 2: []}
+    for bref, bcomp in pcb.components.items():
+        if len(bcomp.pads) >= 64:
+            blid = poses[bref][3]
+            bbb = wbbox[bref]
+            bga_opp_keepouts[3 - blid].append((bbb[0] - 20.0, bbb[1] - 20.0, bbb[2] + 20.0, bbb[3] + 20.0))
+    for ek in extra_keepout_rects or ():
+        bga_opp_keepouts[1].append(ek)
+        bga_opp_keepouts[2].append(ek)
+
+    # Index vias into 100-mil spatial buckets for fast O(1) P4 checking
+    via_bkt: dict[tuple[int, int], list[Any]] = {}
+    for v in vias_check:
+        vx = float(v["x"]) if isinstance(v, Mapping) else float(v.x)
+        vy = float(v["y"]) if isinstance(v, Mapping) else float(v.y)
+        via_bkt.setdefault((int(math.floor(vx / 100.0)), int(math.floor(vy / 100.0))), []).append(v)
+
+    def _pads_collide(
+        pl_a: list[tuple[int, str, float, float, float, float]],
+        pl_b: list[tuple[int, str, float, float, float, float]],
+        gap: float,
+    ) -> bool:
+        for la, na, ax0, ay0, ax1, ay1 in pl_a:
+            for lb, nb, bx0_p, by0_p, bx1_p, by1_p in pl_b:
+                if la != lb and 12 not in (la, lb):
+                    continue
+                if na and na == nb:
+                    continue
+                dx = max(0.0, bx0_p - ax1, ax0 - bx1_p)
+                dy = max(0.0, by0_p - ay1, ay0 - by1_p)
+                if dx * dx + dy * dy < gap * gap:
+                    return True
+        return False
+
+    def _count_all_collisions(gap: float) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        seen_p: set[tuple[str, str]] = set()
+        for ref_a, bb_a in wbbox.items():
+            la = poses[ref_a][3]
+            for ref_b in grid.query((bb_a[0] - gap - 4.0, bb_a[1] - gap - 4.0, bb_a[2] + gap + 4.0, bb_a[3] + gap + 4.0)):
+                if ref_b == ref_a:
+                    continue
+                pk = (ref_a, ref_b) if ref_a < ref_b else (ref_b, ref_a)
+                if pk in seen_p:
+                    continue
+                seen_p.add(pk)
+                if la != poses[ref_b][3] and not (has_th_map[ref_a] or has_th_map[ref_b]):
+                    continue
+                bb_b = wbbox[ref_b]
+                if bb_a[2] + gap < bb_b[0] or bb_b[2] + gap < bb_a[0] or bb_a[3] + gap < bb_b[1] or bb_b[3] + gap < bb_a[1]:
+                    continue
+                if _pads_collide(wpads[ref_a], wpads[ref_b], gap):
+                    pairs.append(pk)
+        return pairs
+
+    before_pairs = _count_all_collisions(min_pad_gap_mil)
+
+    def _slot_clear(
+        ref: str,
+        cx: float,
+        cy: float,
+        ang: float,
+        lid: int,
+        margin: float,
+        pad_gap: float,
+    ) -> tuple[bool, list[tuple[int, str, float, float, float, float]], tuple[float, float, float, float], bool]:
+        pl, bb, hth = _world_pads_and_box(ref, cx, cy, ang, lid)
+        if bb[0] < bx0 + edge_guard or bb[2] > bx1 - edge_guard or bb[1] < by0 + edge_guard or bb[3] > by1 - edge_guard:
+            return False, pl, bb, hth
+        for kb in bga_opp_keepouts.get(lid, ()):
+            if min(bb[2], kb[2]) > max(bb[0], kb[0]) and min(bb[3], kb[3]) > max(bb[1], kb[1]):
+                return False, pl, bb, hth
+        for hx0, hy0, hx1, hy1 in holes:
+            if bb[2] + 10.0 > hx0 and hx1 + 10.0 > bb[0] and bb[3] + 10.0 > hy0 and hy1 + 10.0 > bb[1]:
+                return False, pl, bb, hth
+        qbox = (bb[0] - max(margin, pad_gap) - 4.0, bb[1] - max(margin, pad_gap) - 4.0, bb[2] + max(margin, pad_gap) + 4.0, bb[3] + max(margin, pad_gap) + 4.0)
+        for oref in grid.query(qbox):
+            if oref == ref:
+                continue
+            olid = poses[oref][3]
+            obb = wbbox[oref]
+            same_side = (olid == lid)
+            if same_side:
+                if bb[2] + margin > obb[0] and obb[2] + margin > bb[0] and bb[3] + margin > obb[1] and obb[3] + margin > bb[1]:
+                    return False, pl, bb, hth
+            elif has_th_map[oref] or hth:
+                if _pads_collide(pl, wpads[oref], pad_gap):
+                    return False, pl, bb, hth
+        # Check P4 via clearance against local committed vias!
+        if via_bkt:
+            vx0_b = int(math.floor((bb[0] - 30.0) / 100.0))
+            vx1_b = int(math.floor((bb[2] + 30.0) / 100.0))
+            vy0_b = int(math.floor((bb[1] - 30.0) / 100.0))
+            vy1_b = int(math.floor((bb[3] + 30.0) / 100.0))
+            local_v: list[Any] = []
+            for vix in range(vx0_b, vx1_b + 1):
+                for viy in range(vy0_b, vy1_b + 1):
+                    local_v.extend(via_bkt.get((vix, viy), ()))
+            if local_v:
+                p4_r = check_ordinary_smd_pad_via_p4(
+                    pcb.components[ref], cx, cy, ang, lid, local_v, min_smd_via_dam_mil=min_smd_via_dam_mil
+                )
+                if not p4_r.get("ok", True):
+                    return False, pl, bb, hth
+        return True, pl, bb, hth
+
+    moved_map: dict[str, tuple[float, float, float, int]] = {}
+    # Iterate up to 6 cleanup sweeps until 0 inter-component pad collisions remain!
+    for _sweep in range(6):
+        cur_pairs = _count_all_collisions(min_pad_gap_mil)
+        if not cur_pairs:
+            break
+        # Pick the smaller / movable component from each colliding pair!
+        to_move: list[str] = []
+        seen_m: set[str] = set()
+        for ra, rb in cur_pairs:
+            la_lock = ra in locked
+            lb_lock = rb in locked
+            if la_lock and lb_lock:
+                continue
+            if la_lock:
+                pick = rb
+            elif lb_lock:
+                pick = ra
+            else:
+                # Move the smaller-pin-count / smaller-area component!
+                ca, cb = pcb.components[ra], pcb.components[rb]
+                area_a = (wbbox[ra][2] - wbbox[ra][0]) * (wbbox[ra][3] - wbbox[ra][1])
+                area_b = (wbbox[rb][2] - wbbox[rb][0]) * (wbbox[rb][3] - wbbox[rb][1])
+                pick = ra if (len(ca.pads), area_a) <= (len(cb.pads), area_b) else rb
+            if pick not in seen_m:
+                seen_m.add(pick)
+                to_move.append(pick)
+        if not to_move:
+            break
+
+        moved_any = False
+        for ref in to_move:
+            ox, oy, oang, olid = poses[ref]
+            c_obj = pcb.components[ref]
+            allow_flip = len(c_obj.pads) <= 10 and not has_th_map[ref]
+            lids_try = (olid, 3 - olid) if allow_flip else (olid,)
+            angs_try = (oang, (oang + 90.0) % 360.0) if len(c_obj.pads) <= 10 else (oang,)
+            found_slot: tuple[float, float, float, int, list[tuple[int, str, float, float, float, float]], tuple[float, float, float, float], bool] | None = None
+            for margin_try in (assembly_margin_mil, max(4.0, min_pad_gap_mil)):
+                for rad in (25.0, 50.0, 80.0, 120.0, 170.0, 230.0, 310.0, 420.0, 560.0, 740.0, 960.0, 1280.0):
+                    n_ang = 16 if rad <= 230.0 else 24
+                    for ki in range(n_ang):
+                        th = ki * (2.0 * math.pi / n_ang)
+                        cx = round(ox + rad * math.cos(th), 2)
+                        cy = round(oy + rad * math.sin(th), 2)
+                        for lid_t in lids_try:
+                            for ang_t in angs_try:
+                                ok_s, pl_s, bb_s, hth_s = _slot_clear(
+                                    ref, cx, cy, ang_t, lid_t, margin_try, min_pad_gap_mil
+                                )
+                                if ok_s:
+                                    found_slot = (cx, cy, ang_t, lid_t, pl_s, bb_s, hth_s)
+                                    break
+                            if found_slot is not None:
+                                break
+                        if found_slot is not None:
+                            break
+                    if found_slot is not None:
+                        break
+                if found_slot is not None:
+                    break
+            if found_slot is not None:
+                nx, ny, nang, nlid, npl, nbb, nhth = found_slot
+                poses[ref] = (nx, ny, nang, nlid)
+                wpads[ref] = npl
+                wbbox[ref] = nbb
+                has_th_map[ref] = nhth
+                grid.update(ref, nbb)
+                moved_map[ref] = (nx, ny, nang, nlid)
+                moved_any = True
+        if not moved_any:
+            break
+
+    after_pairs = _count_all_collisions(min_pad_gap_mil)
+    placements_out = {
+        ref: PlacementUpdate(x=v[0], y=v[1], angle=v[2], layer_id=v[3])
+        for ref, v in moved_map.items()
+    }
+    return {
+        "ok": len(after_pairs) == 0,
+        "before_collisions": len(before_pairs),
+        "after_collisions": len(after_pairs),
+        "remaining_pairs": after_pairs[:20],
+        "moved_count": len(moved_map),
+        "placements": placements_out,
+        "updated_placements": moved_map,
+    }
+
+
+def decongest_interface_series_passive_banks(
+    pcb: ParsedPcb,
+    interface_groups: Sequence[Any],
+    *,
+    locked_refs: set[str] | None = None,
+    body_outlines_mil: Mapping[str, tuple[float, float, float, float]] | None = None,
+    committed_vias: Sequence[Any] | None = None,
+    extra_keepout_rects: Sequence[tuple[float, float, float, float]] | None = None,
+    min_bank_pitch_mil: float = 42.0,
+    min_passive_gap_mil: float = 22.0,
+    min_smd_via_dam_mil: float = 5.5,
+) -> dict[str, Any]:
+    """Decongest & un-interleave crowded 2-pin SMD series-resistor / AC-capacitor banks per interface group (`v6.6`).
+
+    On dense multi-interface boards (e.g., dual RGMII + HDMI + USB3), naive placement can pile 20+ series
+    0201/0402 passives from 4 distinct interfaces into one interleaved cluster at 15-20 mil pitch, making it
+    physically impossible to drop 14 mil OD + 5.5 mil P4-dam breakout vias without earlier buses entombing
+    sibling groups' resistors on L2.
+
+    This general upstream co-design pass detects any interface group whose unlocked 2-pin series passives
+    are either (a) interleaved with another group's passives or (b) packed tighter than `34 mil` center-to-center,
+    and re-seats each such bank into a clean, non-interleaved parallel linear row biased toward its actual
+    partner IC at `min_bank_pitch_mil` (`>= 42 mil`) with full P4, hole, BGA-belly, and courtyard clearance!
+    """
+    locked = set(locked_refs or ())
+    body_map = dict(body_outlines_mil or {})
+    vias_check = list(committed_vias) if committed_vias is not None else list(pcb.vias)
+    bx0, by0, bx1, by1 = pcb.board_bbox
+    edge_guard = 35.0
+    holes = list(pcb.cutouts) + list(pcb.footprint_holes)
+
+    poses: dict[str, tuple[float, float, float, int]] = {
+        ref: (c.x, c.y, c.angle, c.layer_id if c.layer_id in (1, 2) else 1)
+        for ref, c in pcb.components.items()
+    }
+
+    def _box_for(ref: str, x: float, y: float, ang: float, lid: int) -> tuple[float, float, float, float]:
+        c = pcb.components[ref]
+        rot90 = int(round(abs(ang - c.angle))) % 180 == 90
+        xs_b: list[float] = []
+        ys_b: list[float] = []
+        for p in c.pads:
+            px, py = _transform_comp_pt(c, p.x, p.y, x, y, ang, lid)
+            pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+            xs_b.extend((px - 0.5 * pw, px + 0.5 * pw))
+            ys_b.extend((py - 0.5 * ph, py + 0.5 * ph))
+        bm = body_map.get(ref) or body_map.get(c.footprint_name)
+        if bm is not None:
+            rad = math.radians(ang)
+            ca, sa = math.cos(rad), math.sin(rad)
+            for lx in (bm[0], bm[2]):
+                for ly_r in (bm[1], bm[3]):
+                    ly = -ly_r if lid == 2 else ly_r
+                    xs_b.append(x + lx * ca - ly * sa)
+                    ys_b.append(y + lx * sa + ly * ca)
+        if not xs_b:
+            return (x - 10.0, y - 10.0, x + 10.0, y + 10.0)
+        return (min(xs_b), min(ys_b), max(xs_b), max(ys_b))
+
+    wbbox: dict[str, tuple[float, float, float, float]] = {ref: _box_for(ref, *poses[ref]) for ref in poses}
+    has_th: dict[str, bool] = {
+        ref: any(p.layer_id == 12 or p.hole_d > 0.1 for p in c.pads) for ref, c in pcb.components.items()
+    }
+    grid = _SpatialGrid(cell_size=200.0)
+    for ref, bb in wbbox.items():
+        grid.insert(ref, bb)
+
+    # Protect opposite side of ALL large BGAs & multi-pin QFNs/connectors (`>= 20` pads) + HS escape aprons!
+    bga_opp_keepouts: dict[int, list[tuple[float, float, float, float]]] = {1: [], 2: []}
+    for bref, bcomp in pcb.components.items():
+        if len(bcomp.pads) >= 20:
+            blid = poses[bref][3]
+            bbb = wbbox[bref]
+            pad_m_opp = 25.0 if len(bcomp.pads) >= 64 else 18.0
+            bga_opp_keepouts[3 - blid].append((bbb[0] - pad_m_opp, bbb[1] - pad_m_opp, bbb[2] + pad_m_opp, bbb[3] + pad_m_opp))
+    for ek in extra_keepout_rects or ():
+        bga_opp_keepouts[1].append(ek)
+        bga_opp_keepouts[2].append(ek)
+
+    via_bkt: dict[tuple[int, int], list[Any]] = {}
+    for v in vias_check:
+        vx = float(v["x"]) if isinstance(v, Mapping) else float(v.x)
+        vy = float(v["y"]) if isinstance(v, Mapping) else float(v.y)
+        via_bkt.setdefault((int(math.floor(vx / 100.0)), int(math.floor(vy / 100.0))), []).append(v)
+
+    def _slot_ok(
+        ref: str,
+        cx: float,
+        cy: float,
+        ang: float,
+        lid: int,
+        margin: float,
+        ignore_refs: set[str],
+    ) -> tuple[bool, tuple[float, float, float, float]]:
+        bb = _box_for(ref, cx, cy, ang, lid)
+        if bb[0] < bx0 + edge_guard or bb[2] > bx1 - edge_guard or bb[1] < by0 + edge_guard or bb[3] > by1 - edge_guard:
+            return False, bb
+        for kb in bga_opp_keepouts.get(lid, ()):
+            if min(bb[2], kb[2]) > max(bb[0], kb[0]) and min(bb[3], kb[3]) > max(bb[1], kb[1]):
+                return False, bb
+        for hx0, hy0, hx1, hy1 in holes:
+            if bb[2] + 12.0 > hx0 and hx1 + 12.0 > bb[0] and bb[3] + 12.0 > hy0 and hy1 + 12.0 > bb[1]:
+                return False, bb
+        qbox = (bb[0] - margin - 4.0, bb[1] - margin - 4.0, bb[2] + margin + 4.0, bb[3] + margin + 4.0)
+        for oref in grid.query(qbox):
+            if oref == ref or oref in ignore_refs:
+                continue
+            olid = poses[oref][3]
+            obb = wbbox[oref]
+            if olid == lid or has_th[oref]:
+                if bb[2] + margin > obb[0] and obb[2] + margin > bb[0] and bb[3] + margin > obb[1] and obb[3] + margin > bb[1]:
+                    return False, bb
+        if via_bkt:
+            vx0_b = int(math.floor((bb[0] - 30.0) / 100.0))
+            vx1_b = int(math.floor((bb[2] + 30.0) / 100.0))
+            vy0_b = int(math.floor((bb[1] - 30.0) / 100.0))
+            vy1_b = int(math.floor((bb[3] + 30.0) / 100.0))
+            local_v: list[Any] = []
+            for vix in range(vx0_b, vx1_b + 1):
+                for viy in range(vy0_b, vy1_b + 1):
+                    local_v.extend(via_bkt.get((vix, viy), ()))
+            if local_v:
+                p4_r = check_ordinary_smd_pad_via_p4(
+                    pcb.components[ref], cx, cy, ang, lid, local_v, min_smd_via_dam_mil=min_smd_via_dam_mil
+                )
+                if not p4_r.get("ok", True):
+                    return False, bb
+        return True, bb
+
+    # Identify unlocked 2-pin SMD series passives per interface group
+    group_series: list[tuple[Any, list[str], str | None, str | None]] = []
+    passive_to_group: dict[str, str] = {}
+    for g in interface_groups:
+        gnets = set(getattr(g, "copper_nets", ()) or ())
+        if len(gnets) < 4:
+            continue
+        series_refs: list[str] = []
+        ic_net_counts: dict[str, int] = {}
+        for ref, c in pcb.components.items():
+            cnets = {p.net for p in c.pads if p.net in gnets}
+            if not cnets:
+                continue
+            if len(c.pads) == 2 and not has_th[ref] and ref not in locked:
+                p0n, p1n = c.pads[0].net or "", c.pads[1].net or ""
+                if (
+                    p0n in gnets
+                    and p1n in gnets
+                    and p0n != p1n
+                    and not GND_RAIL_RE.match(p0n)
+                    and not GND_RAIL_RE.match(p1n)
+                ):
+                    series_refs.append(ref)
+                    passive_to_group[ref] = str(getattr(g, "name", ""))
+            elif len(c.pads) >= 8:
+                ic_net_counts[ref] = len(cnets)
+        if len(series_refs) >= 3:
+            ranked_ics = sorted(ic_net_counts.items(), key=lambda kv: (-len(pcb.components[kv[0]].pads), -kv[1]))
+            host_ic = ranked_ics[0][0] if ranked_ics else None
+            partner_ic = ranked_ics[1][0] if len(ranked_ics) >= 2 else None
+            group_series.append((g, sorted(series_refs), host_ic, partner_ic))
+
+    moved_map: dict[str, tuple[float, float, float, int]] = {}
+    banks_decongested: list[str] = []
+
+    for g, srefs, host_ic, partner_ic in group_series:
+        gname = str(getattr(g, "name", ""))
+        # Check if this group's series passives are crowded (< 34 mil center-to-center) or interleaved with another group!
+        crowded = False
+        for r_s in srefs:
+            rx, ry, _, rl = poses[r_s]
+            qbox = (rx - 45.0, ry - 45.0, rx + 45.0, ry + 45.0)
+            for oref in grid.query(qbox):
+                if oref == r_s or poses[oref][3] != rl:
+                    continue
+                if len(pcb.components[oref].pads) != 2:
+                    continue
+                ox, oy, _, _ = poses[oref]
+                d_cc = math.hypot(ox - rx, oy - ry)
+                if d_cc < 34.0 or (oref in passive_to_group and passive_to_group[oref] != gname and d_cc < 55.0):
+                    crowded = True
+                    break
+            if crowded:
+                break
+        if not crowded:
+            continue
+
+        # Target anchor: 55% toward partner IC from host BGA (or current centroid if single-IC)
+        if host_ic and partner_ic:
+            hx, hy = poses[host_ic][0], poses[host_ic][1]
+            px, py = poses[partner_ic][0], poses[partner_ic][1]
+            dx_hp, dy_hp = px - hx, py - hy
+            dist_hp = max(1.0, math.hypot(dx_hp, dy_hp))
+            ux, uy = dx_hp / dist_hp, dy_hp / dist_hp
+            # Ideal point just outside partner IC facing host BGA, blended with current bank centroid
+            cur_cx = sum(poses[r][0] for r in srefs) / len(srefs)
+            cur_cy = sum(poses[r][1] for r in srefs) / len(srefs)
+            pbb = wbbox[partner_ic]
+            partner_edge_r = 0.5 * (abs(ux) * (pbb[2] - pbb[0]) + abs(uy) * (pbb[3] - pbb[1])) + 140.0
+            ideal_x = 0.55 * (px - ux * partner_edge_r) + 0.45 * cur_cx
+            ideal_y = 0.55 * (py - uy * partner_edge_r) + 0.45 * cur_cy
+        else:
+            ideal_x = sum(poses[r][0] for r in srefs) / len(srefs)
+            ideal_y = sum(poses[r][1] for r in srefs) / len(srefs)
+            ux, uy = 1.0, 0.0
+
+        # Order passives cleanly along the perpendicular axis of their partner-side pins (0 crossings!)
+        perp_x, perp_y = -uy, ux
+        is_horiz_flow = abs(ux) >= abs(uy)
+        row_dx, row_dy = (0.0, 1.0) if is_horiz_flow else (1.0, 0.0)
+        flow_ang = 0.0 if is_horiz_flow else 90.0
+
+        def _sort_key_passive(r_k: str, _px: float = perp_x, _py: float = perp_y, _pic: str | None = partner_ic) -> float:
+            if _pic and _pic in pcb.components:
+                rnets = {p.net for p in pcb.components[r_k].pads if p.net}
+                ppads = [p for p in pcb.components[_pic].pads if p.net in rnets]
+                if ppads:
+                    return ppads[0].x * _px + ppads[0].y * _py
+            return poses[r_k][0] * _px + poses[r_k][1] * _py
+
+        ordered_refs = sorted(srefs, key=_sort_key_passive)
+        n_bank = len(ordered_refs)
+        pref_lid = 2 if sum(1 for r in ordered_refs if poses[r][3] == 2) >= n_bank / 2 else 1
+        sref_set = set(ordered_refs)
+
+        # Search for a clean contiguous linear bank center (radius 0..880 mil around ideal anchor)
+        bank_plan: dict[str, tuple[float, float, float, int, tuple[float, float, float, float]]] | None = None
+        for gap_try in (min_passive_gap_mil, max(12.0, min_passive_gap_mil - 8.0)):
+            for lid_try in (pref_lid, 3 - pref_lid):
+                for pitch_try in (min_bank_pitch_mil, max(34.0, min_bank_pitch_mil - 6.0)):
+                    for rad_b in (0.0, 45.0, 95.0, 150.0, 210.0, 280.0, 360.0, 460.0, 580.0, 720.0, 880.0):
+                        n_th = 1 if rad_b == 0.0 else 20
+                        for ti in range(n_th):
+                            th = ti * (2.0 * math.pi / n_th)
+                            bcx = round(ideal_x + rad_b * math.cos(th), 2)
+                            bcy = round(ideal_y + rad_b * math.sin(th), 2)
+                            cand_plan: dict[str, tuple[float, float, float, int, tuple[float, float, float, float]]] = {}
+                            all_fit = True
+                            for bi, r_b in enumerate(ordered_refs):
+                                off_i = (bi - 0.5 * (n_bank - 1)) * pitch_try
+                                rx_c = round(bcx + row_dx * off_i, 2)
+                                ry_c = round(bcy + row_dy * off_i, 2)
+                                # Align pin orientation so pad-to-partner distance is minimized (0 self-crossing!)
+                                c_b = pcb.components[r_b]
+                                ang_best = flow_ang
+                                if partner_ic and partner_ic in pcb.components and len(c_b.pads) == 2:
+                                    pic_xy = (poses[partner_ic][0], poses[partner_ic][1])
+                                    pic_nets = {p.net for p in pcb.components[partner_ic].pads if p.net}
+                                    p_idx_part = 0 if c_b.pads[0].net in pic_nets else (1 if c_b.pads[1].net in pic_nets else -1)
+                                    if p_idx_part >= 0:
+                                        p_part = c_b.pads[p_idx_part]
+                                        ang_alt = (flow_ang + 180.0) % 360.0
+                                        pt0 = _transform_comp_pt(c_b, p_part.x, p_part.y, rx_c, ry_c, flow_ang, lid_try)
+                                        pt1 = _transform_comp_pt(c_b, p_part.x, p_part.y, rx_c, ry_c, ang_alt, lid_try)
+                                        if math.hypot(pt1[0] - pic_xy[0], pt1[1] - pic_xy[1]) < math.hypot(pt0[0] - pic_xy[0], pt0[1] - pic_xy[1]):
+                                            ang_best = ang_alt
+                                ok_b, bb_b = _slot_ok(r_b, rx_c, ry_c, ang_best, lid_try, gap_try, sref_set)
+                                if not ok_b:
+                                    all_fit = False
+                                    break
+                                cand_plan[r_b] = (rx_c, ry_c, ang_best, lid_try, bb_b)
+                            if all_fit:
+                                bank_plan = cand_plan
+                                break
+                        if bank_plan is not None:
+                            break
+                    if bank_plan is not None:
+                        break
+                if bank_plan is not None:
+                    break
+            if bank_plan is not None:
+                break
+
+        if bank_plan is not None:
+            for r_b, (nx, ny, nang, nlid, nbb) in bank_plan.items():
+                poses[r_b] = (nx, ny, nang, nlid)
+                wbbox[r_b] = nbb
+                grid.update(r_b, nbb)
+                moved_map[r_b] = (nx, ny, nang, nlid)
+            banks_decongested.append(gname)
+
+    placements_out = {
+        ref: PlacementUpdate(x=v[0], y=v[1], angle=v[2], layer_id=v[3])
+        for ref, v in moved_map.items()
+    }
+    return {
+        "ok": True,
+        "banks_decongested": banks_decongested,
+        "moved_count": len(moved_map),
+        "placements": placements_out,
+        "updated_placements": moved_map,
+    }
+
+
+def clear_fine_pitch_hs_escape_halos(
+    pcb: ParsedPcb,
+    hs_nets: set[str],
+    *,
+    locked_refs: set[str] | None = None,
+    body_outlines_mil: Mapping[str, tuple[float, float, float, float]] | None = None,
+    committed_vias: Sequence[Any] | None = None,
+    apron_depth_mil: float = 95.0,
+    max_pitch_mil: float = 25.0,
+    min_smd_pads: int = 8,
+    min_smd_via_dam_mil: float = 5.5,
+) -> dict[str, Any]:
+    """Upstream placement co-design: clear movable blockers out of fine-pitch HS pin escape aprons (`v6.6`).
+
+    For every non-BGA fine-pitch perimeter IC/connector (`<= 22 mil` pitch, `>= 16` SMD pads — e.g. 0.40 mm
+    WQFN PHYs, 0.50 mm FPC/M.2/Type-C connectors), builds the `apron_depth_mil` outward breakout apron in front
+    of every pin row carrying `>= 4` high-speed nets. Any unlocked non-member small component (`<= 6` pads —
+    e.g. a misplaced power inductor, crystal, or stray passive sitting 5–25 mil across the HS pins!) is cleanly
+    relocated outside ALL escape aprons, biased toward its OWN connected pins on that IC (e.g. moving a crystal
+    next to its actual XTALIN/OUT pins and an inductor next to its actual SW pin!), strictly preserving 0 pad
+    collisions and P4 (`>= 5.5 mil`).
+    """
+    locked = set(locked_refs or ())
+    body_map = dict(body_outlines_mil or {})
+    vias_check = list(committed_vias) if committed_vias is not None else list(pcb.vias)
+    bx0, by0, bx1, by1 = pcb.board_bbox
+    edge_guard = 35.0
+    holes = list(pcb.cutouts) + list(pcb.footprint_holes)
+
+    poses: dict[str, tuple[float, float, float, int]] = {
+        ref: (c.x, c.y, c.angle, c.layer_id if c.layer_id in (1, 2) else 1)
+        for ref, c in pcb.components.items()
+    }
+
+    def _box_for(ref: str, x: float, y: float, ang: float, lid: int) -> tuple[float, float, float, float]:
+        c = pcb.components[ref]
+        rot90 = int(round(abs(ang - c.angle))) % 180 == 90
+        xs_b: list[float] = []
+        ys_b: list[float] = []
+        for p in c.pads:
+            px, py = _transform_comp_pt(c, p.x, p.y, x, y, ang, lid)
+            pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+            xs_b.extend((px - 0.5 * pw, px + 0.5 * pw))
+            ys_b.extend((py - 0.5 * ph, py + 0.5 * ph))
+        bm = body_map.get(ref) or body_map.get(c.footprint_name)
+        if bm is not None:
+            rad = math.radians(ang)
+            ca, sa = math.cos(rad), math.sin(rad)
+            for lx in (bm[0], bm[2]):
+                for ly_r in (bm[1], bm[3]):
+                    ly = -ly_r if lid == 2 else ly_r
+                    xs_b.append(x + lx * ca - ly * sa)
+                    ys_b.append(y + lx * sa + ly * ca)
+        if not xs_b:
+            return (x - 10.0, y - 10.0, x + 10.0, y + 10.0)
+        return (min(xs_b), min(ys_b), max(xs_b), max(ys_b))
+
+    wbbox: dict[str, tuple[float, float, float, float]] = {ref: _box_for(ref, *poses[ref]) for ref in poses}
+    has_th: dict[str, bool] = {
+        ref: any(p.layer_id == 12 or p.hole_d > 0.1 for p in c.pads) for ref, c in pcb.components.items()
+    }
+    grid = _SpatialGrid(cell_size=200.0)
+    for ref, bb in wbbox.items():
+        grid.insert(ref, bb)
+
+    # 1. Discover ALL fine-pitch non-BGA HS escape aprons `(ic_ref, apron_rect, row_hs_nets, is_compact_esd)`
+    apron_records: list[tuple[str, tuple[float, float, float, float], set[str], bool]] = []
+    for ref, comp in sorted(pcb.components.items()):
+        if len(comp.pads) >= 120:
+            continue
+        smd = [
+            p for p in comp.pads
+            if p.layer_id in (1, 2) and p.hole_d <= 0.1 and not (p.width >= 55.0 and p.height >= 55.0)
+        ]
+        if len(smd) < min_smd_pads:
+            continue
+        min_p = 999.0
+        for i_a, pa in enumerate(smd[:80]):
+            for pb in smd[i_a + 1 : 80]:
+                if pa.layer_id == pb.layer_id:
+                    d_ab = math.hypot(pa.x - pb.x, pa.y - pb.y)
+                    if 1.0 < d_ab < min_p:
+                        min_p = d_ab
+        if min_p > max_pitch_mil:
+            continue
+
+        comp_cx = 0.5 * (comp.bbox[0] + comp.bbox[2])
+        comp_cy = 0.5 * (comp.bbox[1] + comp.bbox[3])
+        v_rows: dict[tuple[int, int], list[PcbPad]] = {}
+        h_rows: dict[tuple[int, int], list[PcbPad]] = {}
+        for p in smd:
+            if p.width > p.height * 1.25:
+                v_rows.setdefault((p.layer_id, int(round(p.x / 6.0))), []).append(p)
+            elif p.height > p.width * 1.25:
+                h_rows.setdefault((p.layer_id, int(round(p.y / 6.0))), []).append(p)
+
+        is_compact_esd = len(smd) < 16
+        eff_apron_d = min(48.0, apron_depth_mil) if is_compact_esd else apron_depth_mil
+        min_hs_row = 3 if is_compact_esd else 4
+        for is_v, rmap in ((True, v_rows), (False, h_rows)):
+            for (_rlid, _k), rps in rmap.items():
+                hs_rps = [p for p in rps if p.net and p.net in hs_nets]
+                if len(hs_rps) < min_hs_row:
+                    continue
+                avg_c = sum(p.x if is_v else p.y for p in rps) / len(rps)
+                if is_v:
+                    nx = 1.0 if avg_c >= comp_cx else -1.0
+                    if ((bx1 - avg_c) if nx > 0 else (avg_c - bx0)) < 120.0:
+                        nx = -nx
+                    half_p = max(p.width for p in hs_rps) * 0.5
+                    y_lo = min(p.y for p in hs_rps) - (10.0 if is_compact_esd else 18.0)
+                    y_hi = max(p.y for p in hs_rps) + (10.0 if is_compact_esd else 18.0)
+                    if nx > 0:
+                        arect = (avg_c + half_p + 2.0, y_lo, avg_c + half_p + eff_apron_d, y_hi)
+                    else:
+                        arect = (avg_c - half_p - eff_apron_d, y_lo, avg_c - half_p - 2.0, y_hi)
+                else:
+                    ny = 1.0 if avg_c >= comp_cy else -1.0
+                    if ((by1 - avg_c) if ny > 0 else (avg_c - by0)) < 120.0:
+                        ny = -ny
+                    half_p = max(p.height for p in hs_rps) * 0.5
+                    x_lo = min(p.x for p in hs_rps) - (10.0 if is_compact_esd else 18.0)
+                    x_hi = max(p.x for p in hs_rps) + (10.0 if is_compact_esd else 18.0)
+                    if ny > 0:
+                        arect = (x_lo, avg_c + half_p + 2.0, x_hi, avg_c + half_p + eff_apron_d)
+                    else:
+                        arect = (x_lo, avg_c - half_p - eff_apron_d, x_hi, avg_c - half_p - 2.0)
+                apron_records.append((ref, arect, {p.net for p in hs_rps if p.net}, is_compact_esd))
+
+    all_aprons = [rec[1] for rec in apron_records if not rec[3]]
+    if not apron_records:
+        return {"ok": True, "escape_aprons": [], "moved_count": 0, "moved_refs": [], "placements": {}}
+
+    bga_opp_keepouts: dict[int, list[tuple[float, float, float, float]]] = {1: [], 2: []}
+    for bref, bcomp in pcb.components.items():
+        if len(bcomp.pads) >= 20:
+            blid = poses[bref][3]
+            bbb = wbbox[bref]
+            pad_m = 25.0 if len(bcomp.pads) >= 64 else 18.0
+            bga_opp_keepouts[3 - blid].append((bbb[0] - pad_m, bbb[1] - pad_m, bbb[2] + pad_m, bbb[3] + pad_m))
+
+    via_bkt: dict[tuple[int, int], list[Any]] = {}
+    for v in vias_check:
+        vx = float(v["x"]) if isinstance(v, Mapping) else float(v.x)
+        vy = float(v["y"]) if isinstance(v, Mapping) else float(v.y)
+        via_bkt.setdefault((int(math.floor(vx / 100.0)), int(math.floor(vy / 100.0))), []).append(v)
+
+    # 2. Identify every unlocked small blocker (or abutting same-layer 10-pad ESD) inside any HS escape apron
+    blockers_to_move: list[tuple[str, str]] = []
+    seen_blk: set[str] = set()
+    for ic_ref, arect, row_hs_nets, is_esd_apron in apron_records:
+        ic_lid = poses[ic_ref][3]
+        qbox = (arect[0] - 18.0, arect[1] - 18.0, arect[2] + 18.0, arect[3] + 18.0)
+        for oref in sorted(grid.query(qbox)):
+            if oref == ic_ref or oref in locked or oref in seen_blk:
+                continue
+            oc = pcb.components[oref]
+            if has_th[oref]:
+                continue
+            # For compact 10-pad DFN2510 flow-through ESDs (e.g. U85/U86, U77/U78), ONLY check same-layer
+            # blockers (and ALSO separate two abutting unlocked 10-pad ESDs or series passives pinned < 24 mil
+            # directly across the ESD pins!)
+            if is_esd_apron:
+                if poses[oref][3] != ic_lid:
+                    continue
+                if len(oc.pads) > 10:
+                    continue
+                if len(oc.pads) > 6 and oref < ic_ref:
+                    continue
+            else:
+                if len(oc.pads) > 6:
+                    continue
+                onets = {p.net for p in oc.pads if p.net}
+                if onets & row_hs_nets:
+                    continue
+            obb = wbbox[oref]
+            pad_halo = 6.0 if is_esd_apron else 12.0
+            if obb[2] + pad_halo > arect[0] and arect[2] + pad_halo > obb[0] and obb[3] + pad_halo > arect[1] and arect[3] + pad_halo > obb[1]:
+                seen_blk.add(oref)
+                blockers_to_move.append((oref, ic_ref))
+
+    def _slot_clear_halo(ref: str, cx: float, cy: float, ang: float, lid: int, margin: float) -> tuple[bool, tuple[float, float, float, float]]:
+        bb = _box_for(ref, cx, cy, ang, lid)
+        if bb[0] < bx0 + edge_guard or bb[2] > bx1 - edge_guard or bb[1] < by0 + edge_guard or bb[3] > by1 - edge_guard:
+            return False, bb
+        for ic_r, ar, _hn_r, is_esd_r in apron_records:
+            if ic_r == ref:
+                continue
+            if is_esd_r and poses[ic_r][3] != lid:
+                continue
+            halo_ar = 8.0 if is_esd_r else 14.0
+            if bb[2] + halo_ar > ar[0] and ar[2] + halo_ar > bb[0] and bb[3] + halo_ar > ar[1] and ar[3] + halo_ar > bb[1]:
+                return False, bb
+        for kb in bga_opp_keepouts.get(lid, ()):
+            if min(bb[2], kb[2]) > max(bb[0], kb[0]) and min(bb[3], kb[3]) > max(bb[1], kb[1]):
+                return False, bb
+        for hx0, hy0, hx1, hy1 in holes:
+            if bb[2] + 12.0 > hx0 and hx1 + 12.0 > bb[0] and bb[3] + 12.0 > hy0 and hy1 + 12.0 > bb[1]:
+                return False, bb
+        qbox = (bb[0] - margin - 4.0, bb[1] - margin - 4.0, bb[2] + margin + 4.0, bb[3] + margin + 4.0)
+        for oref in grid.query(qbox):
+            if oref == ref:
+                continue
+            if poses[oref][3] == lid or has_th[oref]:
+                obb = wbbox[oref]
+                if bb[2] + margin > obb[0] and obb[2] + margin > bb[0] and bb[3] + margin > obb[1] and obb[3] + margin > bb[1]:
+                    return False, bb
+        if via_bkt:
+            vx0_b, vx1_b = int(math.floor((bb[0] - 30.0) / 100.0)), int(math.floor((bb[2] + 30.0) / 100.0))
+            vy0_b, vy1_b = int(math.floor((bb[1] - 30.0) / 100.0)), int(math.floor((bb[3] + 30.0) / 100.0))
+            local_v: list[Any] = []
+            for vix in range(vx0_b, vx1_b + 1):
+                for viy in range(vy0_b, vy1_b + 1):
+                    local_v.extend(via_bkt.get((vix, viy), ()))
+            if local_v:
+                p4_r = check_ordinary_smd_pad_via_p4(
+                    pcb.components[ref], cx, cy, ang, lid, local_v, min_smd_via_dam_mil=min_smd_via_dam_mil
+                )
+                if not p4_r.get("ok", True):
+                    return False, bb
+        return True, bb
+
+    moved_map: dict[str, tuple[float, float, float, int]] = {}
+    gnd_s = {"GND", "AGND", "DGND", "PGND"}
+    for ref, ic_ref in blockers_to_move:
+        ox, oy, oang, olid = poses[ref]
+        oc = pcb.components[ref]
+        ic_c = pcb.components[ic_ref]
+        # Bias target anchor toward this component's OWN non-GND pins on `ic_ref` (if connected to it!)
+        sig_nets_b = {p.net for p in oc.pads if p.net and p.net.upper() not in gnd_s}
+        own_ic_pads = [p for p in ic_c.pads if p.net in sig_nets_b]
+        if own_ic_pads:
+            px_avg = sum(p.x for p in own_ic_pads) / len(own_ic_pads)
+            py_avg = sum(p.y for p in own_ic_pads) / len(own_ic_pads)
+            ic_cx, ic_cy = 0.5 * (ic_c.bbox[0] + ic_c.bbox[2]), 0.5 * (ic_c.bbox[1] + ic_c.bbox[3])
+            dx_o, dy_o = px_avg - ic_cx, py_avg - ic_cy
+            dn_o = max(1.0, math.hypot(dx_o, dy_o))
+            tx_a = px_avg + (dx_o / dn_o) * 75.0
+            ty_a = py_avg + (dy_o / dn_o) * 75.0
+        else:
+            tx_a, ty_a = ox, oy
+
+        # Keep passive crystals on same side as IC so P16 crystal traces stay 0-via on one copper layer!
+        is_xtal = ref.upper().startswith(("X", "Y"))
+        lids_try = (ic_c.layer_id,) if is_xtal else (olid, 3 - olid)
+        angs_try = (oang, (oang + 90.0) % 360.0)
+        found: tuple[float, float, float, int, tuple[float, float, float, float]] | None = None
+        for rad in (0.0, 40.0, 80.0, 125.0, 175.0, 230.0, 300.0, 390.0, 500.0):
+            n_th = 1 if rad == 0.0 else 20
+            for ti in range(n_th):
+                th = ti * (2.0 * math.pi / n_th)
+                cx = round(tx_a + rad * math.cos(th), 2)
+                cy = round(ty_a + rad * math.sin(th), 2)
+                for lid_t in lids_try:
+                    for ang_t in angs_try:
+                        ok_h, bb_h = _slot_clear_halo(ref, cx, cy, ang_t, lid_t, 12.0)
+                        if ok_h:
+                            found = (cx, cy, ang_t, lid_t, bb_h)
+                            break
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                break
+        if found is not None:
+            nx, ny, nang, nlid, nbb = found
+            poses[ref] = (nx, ny, nang, nlid)
+            wbbox[ref] = nbb
+            grid.update(ref, nbb)
+            moved_map[ref] = (nx, ny, nang, nlid)
+
+    placements_out = {
+        ref: PlacementUpdate(x=v[0], y=v[1], angle=v[2], layer_id=v[3])
+        for ref, v in moved_map.items()
+    }
+    return {
+        "ok": True,
+        "escape_aprons": all_aprons,
+        "moved_count": len(moved_map),
+        "moved_refs": sorted(moved_map.keys()),
+        "placements": placements_out,
+        "updated_placements": moved_map,
+    }
+
+
+def open_bga_signal_escape_via_collars(
+    pcb: ParsedPcb,
+    *,
+    bga_portals: Mapping[str, Any] | None = None,
+    locked_refs: set[str] | None = None,
+    body_outlines_mil: Mapping[str, tuple[float, float, float, float]] | None = None,
+    committed_vias: Sequence[Any] | None = None,
+    extra_keepout_rects: Sequence[tuple[float, float, float, float]] | None = None,
+    collar_depth_mil: float = 82.0,
+    min_smd_via_dam_mil: float = 5.5,
+    edge_guard_mil: float = 28.0,
+) -> dict[str, Any]:
+    """Open unobstructed multi-layer via-transition collars around large 2D BGA signal-escape edges (`v6.6`).
+
+    Outer-ring 2-pin bulk power/GND decoupling capacitors placed flush (`0..80 mil`) against a dense
+    BGA's signal-escape edge create a solid `P4` (`>= 5.5 mil` dam + body-under-via) keepout blanket
+    that prevents escaped signal buses from dropping layer-transition vias when crossing sibling buses.
+    This pass nudges ONLY unlocked exterior 2-pin pure power/GND passives outside each active BGA
+    signal-escape collar (NEVER moving interior belly decoupling capacitors inside the BGA footprint,
+    NEVER touching signal-carrying passives, and strictly preserving `P4 >= 5.5 mil` + courtyard clearance).
+    """
+    locked = set(locked_refs or ())
+    vias_check = list(committed_vias or ())
+    extra_ko = list(extra_keepout_rects or ())
+    bx0, by0, bx1, by1 = pcb.board_bbox
+    edge_guard = float(edge_guard_mil)
+
+    # 1. Discover genuine large 2D BGAs (`>= 100` pads, `>= 4` distinct X and Y) and active escape edges
+    bga_collars: list[tuple[str, str, tuple[float, float, float, float], tuple[float, float]]] = []
+    bga_interior_boxes: list[tuple[float, float, float, float]] = []
+    portal_pts: list[tuple[float, float]] = []
+    if bga_portals:
+        for pval in bga_portals.values():
+            if not pval:
+                continue
+            ents = [pval] if (isinstance(pval, tuple | list) and len(pval) == 3 and isinstance(pval[0], int)) else list(pval)
+            for it in ents:
+                if isinstance(it, tuple | list) and len(it) == 3:
+                    portal_pts.append((float(it[1]), float(it[2])))
+
+    for ref, comp in pcb.components.items():
+        if len(comp.pads) < 100:
+            continue
+        ux = {round(p.x / 10.0) for p in comp.pads if p.hole_d <= 0.1}
+        uy = {round(p.y / 10.0) for p in comp.pads if p.hole_d <= 0.1}
+        if len(ux) < 4 or len(uy) < 4:
+            continue
+        bb0, bb1, bb2, bb3 = comp.bbox
+        bga_interior_boxes.append((bb0 + 5.0, bb1 + 5.0, bb2 - 5.0, bb3 - 5.0))
+        edge_counts: dict[str, int] = {"N": 0, "S": 0, "W": 0, "E": 0}
+        if portal_pts:
+            for px, py in portal_pts:
+                if not (bb0 - 45.0 <= px <= bb2 + 45.0 and bb1 - 45.0 <= py <= bb3 + 45.0):
+                    continue
+                dw, de, ds, dn = abs(px - bb0), abs(px - bb2), abs(py - bb1), abs(py - bb3)
+                md = min(dw, de, ds, dn)
+                if md == dn:
+                    edge_counts["N"] += 1
+                elif md == ds:
+                    edge_counts["S"] += 1
+                elif md == dw:
+                    edge_counts["W"] += 1
+                else:
+                    edge_counts["E"] += 1
+            active_edges = [e for e, cnt in edge_counts.items() if cnt >= 4]
+        else:
+            active_edges = ["N", "S", "W", "E"]
+        cd = float(collar_depth_mil)
+        for e in active_edges:
+            if e == "N":
+                bga_collars.append((ref, "N", (bb0 - 10.0, bb3 - 6.0, bb2 + 10.0, bb3 + cd), (0.0, 1.0)))
+            elif e == "S":
+                bga_collars.append((ref, "S", (bb0 - 10.0, bb1 - cd, bb2 + 10.0, bb1 + 6.0), (0.0, -1.0)))
+            elif e == "W":
+                bga_collars.append((ref, "W", (bb0 - cd, bb1 - 10.0, bb0 + 6.0, bb3 + 10.0), (-1.0, 0.0)))
+            else:
+                bga_collars.append((ref, "E", (bb2 - 6.0, bb1 - 10.0, bb2 + cd, bb3 + 10.0), (1.0, 0.0)))
+
+    if not bga_collars:
+        return {"ok": True, "collars": [], "moved_count": 0, "moved_refs": [], "placements": {}, "updated_placements": {}}
+
+    def _is_pure_pwr_gnd_passive(comp: PcbComponent) -> bool:
+        if len(comp.pads) != 2 or any(p.hole_d > 0.1 for p in comp.pads):
+            return False
+        nets_c = [p.net.strip().upper() for p in comp.pads if p.net and p.net.strip()]
+        if not nets_c:
+            return False
+        return all(
+            n in ("GND", "AGND", "DGND", "PGND", "VSS", "GND_ISO")
+            or n.startswith(("VDD", "VCC", "VBUS", "VSYS", "V3V", "V5V", "V1V", "AVDD", "DVDD", "PVDD", "+3", "+5", "+1"))
+            for n in nets_c
+        )
+
+    def _in_bga_belly(cx: float, cy: float) -> bool:
+        return any(ib[0] <= cx <= ib[2] and ib[1] <= cy <= ib[3] for ib in bga_interior_boxes)
+
+    # 2. Build spatial grid of all current component boxes
+    body_map = dict(body_outlines_mil or {})
+    poses: dict[str, tuple[float, float, float, int]] = {
+        ref: (c.x, c.y, c.angle, c.layer_id if c.layer_id in (1, 2) else 1)
+        for ref, c in pcb.components.items()
+    }
+    has_th = {ref: any(p.hole_d > 0.1 or p.layer_id == 12 for p in c.pads) for ref, c in pcb.components.items()}
+
+    def _box_for(ref: str, cx: float, cy: float, ang: float, lid: int) -> tuple[float, float, float, float]:
+        c = pcb.components[ref]
+        rot90 = int(round(abs(ang - c.angle))) % 180 == 90
+        xs_b: list[float] = []
+        ys_b: list[float] = []
+        for p in c.pads:
+            px, py = _transform_comp_pt(c, p.x, p.y, cx, cy, ang, lid)
+            pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+            xs_b.extend((px - 0.5 * pw, px + 0.5 * pw))
+            ys_b.extend((py - 0.5 * ph, py + 0.5 * ph))
+        bm = body_map.get(ref) or body_map.get(c.footprint_name)
+        if bm is not None:
+            rad = math.radians(ang)
+            ca, sa = math.cos(rad), math.sin(rad)
+            for lx in (bm[0], bm[2]):
+                for ly_r in (bm[1], bm[3]):
+                    ly = -ly_r if lid == 2 else ly_r
+                    xs_b.append(cx + lx * ca - ly * sa)
+                    ys_b.append(cy + lx * sa + ly * ca)
+        if not xs_b:
+            return (cx - 10.0, cy - 10.0, cx + 10.0, cy + 10.0)
+        return (min(xs_b), min(ys_b), max(xs_b), max(ys_b))
+
+    wbbox = {ref: _box_for(ref, *poses[ref]) for ref in pcb.components}
+    grid = _SpatialGrid(cell_size=200.0)
+    for ref, bb in wbbox.items():
+        grid.insert(ref, bb)
+
+    holes: list[tuple[float, float, float, float]] = [*pcb.cutouts, *pcb.footprint_holes]
+    via_bkt: dict[tuple[int, int], list[Any]] = {}
+    for v in vias_check:
+        vx = float(v["x"]) if isinstance(v, Mapping) else float(v.x)
+        vy = float(v["y"]) if isinstance(v, Mapping) else float(v.y)
+        via_bkt.setdefault((int(math.floor(vx / 100.0)), int(math.floor(vy / 100.0))), []).append(v)
+
+    # 3. Collect unlocked exterior 2-pin pure power/GND caps overlapping any BGA signal-escape collar
+    to_move: list[tuple[str, tuple[float, float]]] = []
+    seen_mv: set[str] = set()
+    for _bref, _eid, crect, cnorm in bga_collars:
+        qbox = (crect[0] - 10.0, crect[1] - 10.0, crect[2] + 10.0, crect[3] + 10.0)
+        for oref in sorted(grid.query(qbox)):
+            if oref in locked or oref in seen_mv:
+                continue
+            oc = pcb.components[oref]
+            if not _is_pure_pwr_gnd_passive(oc):
+                continue
+            if _in_bga_belly(oc.x, oc.y):
+                continue
+            obb = wbbox[oref]
+            if obb[2] > crect[0] and crect[2] > obb[0] and obb[3] > crect[1] and crect[3] > obb[1]:
+                seen_mv.add(oref)
+                to_move.append((oref, cnorm))
+
+    def _slot_ok_collar(ref: str, cx: float, cy: float, ang: float, lid: int, margin: float = 10.0) -> tuple[bool, tuple[float, float, float, float]]:
+        bb = _box_for(ref, cx, cy, ang, lid)
+        if bb[0] < bx0 + edge_guard or bb[2] > bx1 - edge_guard or bb[1] < by0 + edge_guard or bb[3] > by1 - edge_guard:
+            return False, bb
+        if _in_bga_belly(cx, cy):
+            return False, bb
+        for _br, _e, cr, _cn in bga_collars:
+            if bb[2] + 6.0 > cr[0] and cr[2] + 6.0 > bb[0] and bb[3] + 6.0 > cr[1] and cr[3] + 6.0 > bb[1]:
+                return False, bb
+        for ek in extra_ko:
+            if bb[2] + 8.0 > ek[0] and ek[2] + 8.0 > bb[0] and bb[3] + 8.0 > ek[1] and ek[3] + 8.0 > bb[1]:
+                return False, bb
+        for hx0, hy0, hx1, hy1 in holes:
+            if bb[2] + 12.0 > hx0 and hx1 + 12.0 > bb[0] and bb[3] + 12.0 > hy0 and hy1 + 12.0 > bb[1]:
+                return False, bb
+        qbox = (bb[0] - margin - 4.0, bb[1] - margin - 4.0, bb[2] + margin + 4.0, bb[3] + margin + 4.0)
+        for oref in grid.query(qbox):
+            if oref == ref:
+                continue
+            if poses[oref][3] == lid or has_th[oref]:
+                obb = wbbox[oref]
+                if bb[2] + margin > obb[0] and obb[2] + margin > bb[0] and bb[3] + margin > obb[1] and obb[3] + margin > bb[1]:
+                    return False, bb
+        if via_bkt:
+            vx0_b, vx1_b = int(math.floor((bb[0] - 30.0) / 100.0)), int(math.floor((bb[2] + 30.0) / 100.0))
+            vy0_b, vy1_b = int(math.floor((bb[1] - 30.0) / 100.0)), int(math.floor((bb[3] + 30.0) / 100.0))
+            local_v: list[Any] = []
+            for vix in range(vx0_b, vx1_b + 1):
+                for viy in range(vy0_b, vy1_b + 1):
+                    local_v.extend(via_bkt.get((vix, viy), ()))
+            if local_v:
+                p4_r = check_ordinary_smd_pad_via_p4(
+                    pcb.components[ref], cx, cy, ang, lid, local_v, min_smd_via_dam_mil=min_smd_via_dam_mil
+                )
+                if not p4_r.get("ok", True):
+                    return False, bb
+        return True, bb
+
+    moved_map: dict[str, tuple[float, float, float, int]] = {}
+    for ref, (nx_c, ny_c) in to_move:
+        ox, oy, oang, olid = poses[ref]
+        tx_a = ox + nx_c * (collar_depth_mil + 30.0)
+        ty_a = oy + ny_c * (collar_depth_mil + 30.0)
+        found: tuple[float, float, float, int, tuple[float, float, float, float]] | None = None
+        for rad in (0.0, 28.0, 56.0, 90.0, 130.0, 175.0, 230.0, 300.0, 390.0, 500.0):
+            n_th = 1 if rad == 0.0 else 20
+            for ti in range(n_th):
+                th = ti * (2.0 * math.pi / n_th)
+                cx = round(tx_a + rad * math.cos(th), 2)
+                cy = round(ty_a + rad * math.sin(th), 2)
+                for lid_t in (olid, 3 - olid):
+                    for ang_t in (oang, (oang + 90.0) % 360.0):
+                        ok_s, bb_s = _slot_ok_collar(ref, cx, cy, ang_t, lid_t, margin=10.0)
+                        if ok_s:
+                            found = (cx, cy, ang_t, lid_t, bb_s)
+                            break
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                break
+        if found is not None:
+            nx, ny, nang, nlid, nbb = found
+            poses[ref] = (nx, ny, nang, nlid)
+            wbbox[ref] = nbb
+            grid.update(ref, nbb)
+            moved_map[ref] = (nx, ny, nang, nlid)
+
+    placements_out = {
+        ref: PlacementUpdate(x=v[0], y=v[1], angle=v[2], layer_id=v[3])
+        for ref, v in moved_map.items()
+    }
+    return {
+        "ok": True,
+        "collars": [(br, eid, cr) for br, eid, cr, _ in bga_collars],
+        "moved_count": len(moved_map),
+        "moved_refs": sorted(moved_map.keys()),
+        "placements": placements_out,
+        "updated_placements": moved_map,
+    }

@@ -2215,8 +2215,9 @@ def plan_bga_bus_escape_portals(
             else:
                 primary_edge = d_edges[0][1]
 
-            # On fine-pitch <=0.55 mm BGAs where internal alleys are narrower than a trace, also consider
-            # the closest perimeter edge if the destination-facing edge can't escape at least half the balls.
+            # Always try destination-facing `primary_edge` FIRST, then fall back to the closest perimeter
+            # edge(s) `d_edges[0..1]` if `primary_edge` must punch through a deep BGA interior (e.g. a
+            # corner or back-edge PCIe/HDMI/USB3/MIPI ball group on a 1,088-ball SoC!).
             explicit_edge = (
                 pref_edges.get(f"{bga.designator}:{bgrp}")
                 or pref_edges.get(bgrp)
@@ -2225,8 +2226,9 @@ def plan_bga_bus_escape_portals(
             edge_try_list = [explicit_edge] if explicit_edge else [primary_edge]
             if explicit_edge and primary_edge != explicit_edge:
                 edge_try_list.append(primary_edge)
-            if p_mil < 22.0 and d_edges[0][1] not in edge_try_list:
-                edge_try_list.append(d_edges[0][1])
+            for _d_e, _e_nm in d_edges[:2]:
+                if _e_nm not in edge_try_list and (_d_e <= 0.38 * max(bx1 - bx0, by1 - by0) or p_mil < 22.0):
+                    edge_try_list.append(_e_nm)
 
             best_edge_result: tuple[int, str, float, float, list[BgaBusPortal], list[TrackSpec], list[float]] | None = None
             min_portal_sep = esc_w + eff_clr + 0.5
@@ -2742,6 +2744,27 @@ def plan_bga_bus_escape_portals(
                     best_edge_result = (len(trial_portals), cand_edge, tx, ty, trial_portals, trial_tracks, new_lats_e)
                 if len(trial_portals) >= len(primary_batch):
                     break
+
+            # If `target_lid` was completely saturated along all candidate edges (`best == 0`), probe alternate
+            # inner signal layers (`inner_sig_layers`) before giving up!
+            if (best_edge_result is None or best_edge_result[0] == 0) and len(inner_sig_layers) >= 2:
+                alt_lids = sorted(
+                    [lid_a for lid_a in inner_sig_layers if lid_a != target_lid],
+                    key=lambda lid_a: (occupied_layer_counts[lid_a], inner_sig_layers.index(lid_a)),
+                )
+                for alt_lid in alt_lids:
+                    alt_best = None
+                    for cand_edge in edge_try_list:
+                        tx, ty, trial_portals, trial_tracks, new_lats_e = _escape_batch_on_layer(primary_batch, alt_lid, cand_edge)
+                        if alt_best is None or len(trial_portals) > alt_best[0]:
+                            alt_best = (len(trial_portals), cand_edge, tx, ty, trial_portals, trial_tracks, new_lats_e)
+                        if len(trial_portals) >= len(primary_batch):
+                            break
+                    if alt_best is not None and alt_best[0] > 0:
+                        target_lid = alt_lid
+                        locked_group_lid[bgrp] = alt_lid
+                        best_edge_result = alt_best
+                        break
 
             if best_edge_result is not None and best_edge_result[0] > 0:
                 _cnt_b, exit_edge, tx, ty, group_portals, commit_trks, new_lats = best_edge_result
@@ -4316,5 +4339,370 @@ def plan_bga_power_decoupling_and_escape(
             "total_belly_caps": decoupling_report["total_belly_caps"],
             "total_released_pocket_vias": len(released_rcs_global),
             "p4_all_caps_clean": p4_all_clean,
+        },
+    }
+
+
+def plan_fine_pitch_perimeter_fanout(
+    pcb: ParsedPcb,
+    *,
+    existing_tracks: Sequence[TrackSpec] = (),
+    existing_vias: Sequence[ViaSpec] = (),
+    target_nets: set[str] | None = None,
+    via_od_mil: float = 14.0,
+    via_drill_mil: float = 8.0,
+    trace_width_mil: float = 3.5,
+    clearance_mil: float = 3.58,
+    min_hole_gap_mil: float = 9.0,
+    min_smd_via_dam_mil: float = 5.5,
+    max_pitch_mil: float = 25.0,
+    min_smd_pads: int = 14,
+    stagger_step_mil: float = 24.0,
+) -> dict[str, Any]:
+    """Sawtooth-staggered outer-layer breakout fanout for fine-pitch perimeter SMD ICs & connectors (`v6.6`).
+
+    For non-BGA fine-pitch perimeter packages (`<= 22 mil` / `0.35–0.50 mm` pitch, `>= 16` SMD pads — e.g.
+    WQFN-48/68, M.2 connectors, FPC camera/DSI connectors, Type-C receptacles), adjacent pin pitch (`13.78–19.68 mil`)
+    is narrower than `via_od + clearance + trace_width` (`21.1 mil`), so naive non-staggered breakout vias seal
+    neighboring pins.
+
+    Because `pitch >= 13.78 mil > via_od/2 + trace_width/2 + clearance` (`12.33 mil`), a straight 3-tier sawtooth
+    stagger centered on each pin's own outward normal legally clears every adjacent pin's straight trace and via
+    simultaneously, giving all inner stripline layers clean, P4/DRC-verified breakout vias before bus routing!
+    """
+    from .pcb_placer import OrdinarySmdViaGuard
+
+    bga_refs = {arr.designator for arr in detect_bga_arrays(pcb)}
+    bx0, by0, bx1, by1 = pcb.board_bbox
+    vr = via_od_mil * 0.5
+    hr = via_drill_mil * 0.5
+    hw = trace_width_mil * 0.5
+    inset = max(22.0, vr + 12.0)
+
+    p4_guard = OrdinarySmdViaGuard(pcb)
+    holes = list(pcb.cutouts) + list(pcb.footprint_holes)
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+
+    # Spatial buckets (`64 mil`) for fast exact clearance verification
+    bkt_sz = 64.0
+    inv_bkt = 1.0 / bkt_sz
+
+    def _br(lo: float, hi: float) -> range:
+        return range(int(math.floor(lo * inv_bkt)), int(math.floor(hi * inv_bkt)) + 1)
+
+    pad_bkt: dict[tuple[int, int], list[PcbPad]] = {}
+    for p in all_pads:
+        m = max(p.width, p.height) * 0.5 + 24.0
+        for ix in _br(p.x - m, p.x + m):
+            for iy in _br(p.y - m, p.y + m):
+                pad_bkt.setdefault((ix, iy), []).append(p)
+
+    trk_bkt: dict[tuple[int, int, int], list[TrackSpec]] = {}
+    via_bkt: dict[tuple[int, int], list[ViaSpec]] = {}
+
+    def _add_trk(t: TrackSpec) -> None:
+        m = t.width * 0.5 + 20.0
+        for ix in _br(min(t.x1, t.x2) - m, max(t.x1, t.x2) + m):
+            for iy in _br(min(t.y1, t.y2) - m, max(t.y1, t.y2) + m):
+                trk_bkt.setdefault((t.layer_id, ix, iy), []).append(t)
+
+    def _add_via(v: ViaSpec) -> None:
+        m = max(v.via_d, v.hole_d) * 0.5 + 24.0
+        for ix in _br(v.x - m, v.x + m):
+            for iy in _br(v.y - m, v.y + m):
+                via_bkt.setdefault((ix, iy), []).append(v)
+
+    for t0 in existing_tracks:
+        _add_trk(t0)
+    for v0 in existing_vias:
+        _add_via(v0)
+    for fv in pcb.footprint_vias:
+        _add_via(ViaSpec(fv.net, fv.x, fv.y, max(fv.via_d, fv.hole_d), fv.hole_d, True))
+
+    all_signal_lids = sorted({lid for lid in pcb.layers if lid in (1, 2) or 15 <= lid <= 46})
+    prohibit_track_rects: list[tuple[int, float, float, float, float]] = []
+    for reg in pcb.regions:
+        if any(pt.upper() in {"TRACK", "ALL", "VIA"} for pt in reg.prohibit_types):
+            prohibit_track_rects.append((reg.layer_id, *reg.bbox))
+
+    def _pt_rect_d(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+        dx = max(0.0, x0 - px, px - x1)
+        dy = max(0.0, y0 - py, py - y1)
+        return math.hypot(dx, dy)
+
+    def _seg_pt_d(ax: float, ay: float, bx: float, by: float, px: float, py: float) -> float:
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-9:
+            return math.hypot(px - ax, py - ay)
+        u = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+        return math.hypot(px - (ax + u * dx), py - (ay + u * dy))
+
+    def _seg_rect_d(ax: float, ay: float, bx: float, by: float, rx0: float, ry0: float, rx1: float, ry1: float) -> float:
+        # Axis-aligned stub fast exact distance to axis-aligned rect
+        sx0, sx1 = (ax, bx) if ax <= bx else (bx, ax)
+        sy0, sy1 = (ay, by) if ay <= by else (by, ay)
+        if abs(ay - by) < 1e-4 or abs(ax - bx) < 1e-4:
+            dx = max(0.0, rx0 - sx1, sx0 - rx1)
+            dy = max(0.0, ry0 - sy1, sy0 - ry1)
+            return math.hypot(dx, dy)
+        return min(
+            _pt_rect_d(ax, ay, rx0, ry0, rx1, ry1),
+            _pt_rect_d(bx, by, rx0, ry0, rx1, ry1),
+            _seg_pt_d(ax, ay, bx, by, rx0, ry0),
+            _seg_pt_d(ax, ay, bx, by, rx1, ry0),
+            _seg_pt_d(ax, ay, bx, by, rx0, ry1),
+            _seg_pt_d(ax, ay, bx, by, rx1, ry1),
+        )
+
+    def _seg_seg_d(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> float:
+        # Check intersection first via orientation, else endpoint-to-segment min
+        def _ccw(p1x: float, p1y: float, p2x: float, p2y: float, p3x: float, p3y: float) -> float:
+            return (p2x - p1x) * (p3y - p1y) - (p2y - p1y) * (p3x - p1x)
+
+        o1 = _ccw(ax, ay, bx, by, cx, cy)
+        o2 = _ccw(ax, ay, bx, by, dx, dy)
+        o3 = _ccw(cx, cy, dx, dy, ax, ay)
+        o4 = _ccw(cx, cy, dx, dy, bx, by)
+        if (o1 * o2 < 0.0) and (o3 * o4 < 0.0):
+            return 0.0
+        return min(
+            _seg_pt_d(ax, ay, bx, by, cx, cy),
+            _seg_pt_d(ax, ay, bx, by, dx, dy),
+            _seg_pt_d(cx, cy, dx, dy, ax, ay),
+            _seg_pt_d(cx, cy, dx, dy, bx, by),
+        )
+
+    def _via_and_stub_legal(
+        net: str,
+        lid: int,
+        px: float,
+        py: float,
+        vx: float,
+        vy: float,
+    ) -> bool:
+        if vx < bx0 + inset or vx > bx1 - inset or vy < by0 + inset or vy > by1 - inset:
+            return False
+        for hx0, hy0, hx1, hy1 in holes:
+            if _pt_rect_d(vx, vy, hx0, hy0, hx1, hy1) < vr + 12.5:
+                return False
+            if _seg_rect_d(px, py, vx, vy, hx0, hy0, hx1, hy1) < hw + 12.5:
+                return False
+        for rlid, rx0, ry0, rx1, ry1 in prohibit_track_rects:
+            if _pt_rect_d(vx, vy, rx0, ry0, rx1, ry1) < vr + 6.0:
+                return False
+            if rlid in (lid, 12) and _seg_rect_d(px, py, vx, vy, rx0, ry0, rx1, ry1) < hw + 5.0:
+                return False
+        if not p4_guard.via_ok(vx, vy, via_od_mil, net, foreign_via_clearance_mil=clearance_mil):
+            return False
+        # Check via against all foreign pads, tracks on all layers, and vias
+        m_q = max(vr + clearance_mil, hr + 25.0 + min_hole_gap_mil) + 4.0
+        for ix in _br(vx - m_q, vx + m_q):
+            for iy in _br(vy - m_q, vy + m_q):
+                for op in pad_bkt.get((ix, iy), ()):
+                    if op.hole_d > 0.1 and math.hypot(vx - op.x, vy - op.y) < hr + op.hole_d * 0.5 + min_hole_gap_mil:
+                        return False
+                    if op.net != net and _pt_rect_d(
+                        vx, vy, op.x - op.width * 0.5, op.y - op.height * 0.5, op.x + op.width * 0.5, op.y + op.height * 0.5
+                    ) < vr + clearance_mil:
+                        return False
+                for ov in via_bkt.get((ix, iy), ()):
+                    dv = math.hypot(vx - ov.x, vy - ov.y)
+                    if dv < hr + ov.hole_d * 0.5 + min_hole_gap_mil:
+                        return False
+                    if ov.net != net and dv < vr + ov.via_d * 0.5 + clearance_mil:
+                        return False
+                for slid in all_signal_lids:
+                    for ot in trk_bkt.get((slid, ix, iy), ()):
+                        if ot.net != net and _seg_pt_d(ot.x1, ot.y1, ot.x2, ot.y2, vx, vy) < vr + ot.width * 0.5 + clearance_mil:
+                            return False
+        # Check stub segment on `lid` against all foreign pads, tracks on `lid`, and vias
+        m_s = hw + clearance_mil + 8.0
+        for ix in _br(min(px, vx) - m_s, max(px, vx) + m_s):
+            for iy in _br(min(py, vy) - m_s, max(py, vy) + m_s):
+                for op in pad_bkt.get((ix, iy), ()):
+                    if op.net == net or (op.layer_id != lid and op.layer_id != 12):
+                        continue
+                    if _seg_rect_d(
+                        px, py, vx, vy, op.x - op.width * 0.5, op.y - op.height * 0.5, op.x + op.width * 0.5, op.y + op.height * 0.5
+                    ) < hw + clearance_mil:
+                        return False
+                for ot in trk_bkt.get((lid, ix, iy), ()):
+                    if ot.net != net and _seg_seg_d(px, py, vx, vy, ot.x1, ot.y1, ot.x2, ot.y2) < hw + ot.width * 0.5 + clearance_mil:
+                        return False
+                for ov in via_bkt.get((ix, iy), ()):
+                    if ov.net != net and _seg_pt_d(px, py, vx, vy, ov.x, ov.y) < hw + ov.via_d * 0.5 + clearance_mil:
+                        return False
+        return True
+
+    out_tracks: list[TrackSpec] = []
+    out_vias: list[ViaSpec] = []
+    per_comp_stats: dict[str, dict[str, int]] = {}
+    gnd_names = {"GND", "AGND", "DGND", "PGND", "GNDA", "GND_ISO", "VSS"}
+
+    for ref, comp in sorted(pcb.components.items()):
+        if ref in bga_refs or len(comp.pads) >= 120:
+            continue
+        smd = [
+            p for p in comp.pads
+            if p.layer_id in (1, 2) and p.hole_d <= 0.1 and not (p.width >= 55.0 and p.height >= 55.0)
+        ]
+        if len(smd) < min_smd_pads:
+            continue
+        # Check minimum pin pitch
+        min_p = 999.0
+        for i_a, pa in enumerate(smd[:80]):
+            for pb in smd[i_a + 1 : 80]:
+                if pa.layer_id == pb.layer_id:
+                    d_ab = math.hypot(pa.x - pb.x, pa.y - pb.y)
+                    if 1.0 < d_ab < min_p:
+                        min_p = d_ab
+        if min_p > max_pitch_mil:
+            continue
+
+        # Cluster perimeter pins into collinear straight rows (vertical rows of horizontal pads, horizontal rows of vertical pads)
+        v_rows: dict[tuple[int, int], list[PcbPad]] = {}
+        h_rows: dict[tuple[int, int], list[PcbPad]] = {}
+        for p in smd:
+            if p.width > p.height * 1.25:
+                v_rows.setdefault((p.layer_id, int(round(p.x / 6.0))), []).append(p)
+            elif p.height > p.width * 1.25:
+                h_rows.setdefault((p.layer_id, int(round(p.y / 6.0))), []).append(p)
+
+        comp_cx = 0.5 * (comp.bbox[0] + comp.bbox[2])
+        comp_cy = 0.5 * (comp.bbox[1] + comp.bbox[3])
+        c_fanned = 0
+        c_attempted = 0
+
+        row_tasks: list[tuple[bool, int, list[PcbPad]]] = []
+        for (rlid, _kx), rps in sorted(v_rows.items()):
+            if len(rps) >= 4:
+                row_tasks.append((True, rlid, sorted(rps, key=lambda pp: pp.y)))
+        for (rlid, _ky), rps in sorted(h_rows.items()):
+            if len(rps) >= 4:
+                row_tasks.append((False, rlid, sorted(rps, key=lambda pp: pp.x)))
+
+        for is_vert_row, rlid, rps in row_tasks:
+            # Verify tight adjacent pitch in this row
+            adj_ds = [
+                abs((rps[i + 1].y - rps[i].y) if is_vert_row else (rps[i + 1].x - rps[i].x))
+                for i in range(len(rps) - 1)
+            ]
+            if not adj_ds or min(adj_ds) > max_pitch_mil + 0.5:
+                continue
+            avg_coord = sum(p.x if is_vert_row else p.y for p in rps) / len(rps)
+            if is_vert_row:
+                nx = 1.0 if avg_coord >= comp_cx else -1.0
+                # If pointing straight off board edge (< 120 mil room), flip inward!
+                room_out = (bx1 - avg_coord) if nx > 0 else (avg_coord - bx0)
+                if room_out < 120.0:
+                    nx = -nx
+                ny = 0.0
+            else:
+                ny = 1.0 if avg_coord >= comp_cy else -1.0
+                room_out = (by1 - avg_coord) if ny > 0 else (avg_coord - by0)
+                if room_out < 120.0:
+                    ny = -ny
+                nx = 0.0
+
+            # Avoid fanning straight into an existing dense inner-layer bus corridor (e.g. LPDDR5 CH1 next to CN2)
+            # when the opposite normal has >= 120 mil board room and far fewer inner-layer tracks!
+            def _count_inner_trks_in_apron(
+                dnx_a: float,
+                dny_a: float,
+                _is_v: bool = is_vert_row,
+                _rps: list[PcbPad] = rps,
+                _avg: float = avg_coord,
+            ) -> int:
+                half_p_a = max(p.width if _is_v else p.height for p in _rps) * 0.5
+                if _is_v:
+                    ax0 = _avg + half_p_a if dnx_a > 0 else _avg - half_p_a - 115.0
+                    ax1 = _avg + half_p_a + 115.0 if dnx_a > 0 else _avg - half_p_a
+                    ay0, ay1 = min(p.y for p in _rps), max(p.y for p in _rps)
+                else:
+                    ay0 = _avg + half_p_a if dny_a > 0 else _avg - half_p_a - 115.0
+                    ay1 = _avg + half_p_a + 115.0 if dny_a > 0 else _avg - half_p_a
+                    ax0, ax1 = min(p.x for p in _rps), max(p.x for p in _rps)
+                seen_tid: set[int] = set()
+                for slid in all_signal_lids:
+                    if slid < 15:
+                        continue
+                    for ix_a in _br(ax0, ax1):
+                        for iy_a in _br(ay0, ay1):
+                            for ot_a in trk_bkt.get((slid, ix_a, iy_a), ()):
+                                if max(ot_a.x1, ot_a.x2) >= ax0 and min(ot_a.x1, ot_a.x2) <= ax1 and max(ot_a.y1, ot_a.y2) >= ay0 and min(ot_a.y1, ot_a.y2) <= ay1:
+                                    seen_tid.add(id(ot_a))
+                return len(seen_tid)
+
+            opp_room = ((bx1 - avg_coord) if (-nx) > 0 else (avg_coord - bx0)) if is_vert_row else ((by1 - avg_coord) if (-ny) > 0 else (avg_coord - by0))
+            if opp_room >= 120.0:
+                c_prim = _count_inner_trks_in_apron(nx, ny)
+                c_opp = _count_inner_trks_in_apron(-nx, -ny)
+                if c_prim >= 8 and c_opp * 3 < c_prim:
+                    nx, ny = -nx, -ny
+
+            n_tiers = 3 if min(adj_ds) <= 17.5 else 2
+            for row_idx, p in enumerate(rps):
+                if not p.net or p.net.upper() in gnd_names:
+                    continue
+                if target_nets is not None and p.net not in target_nets:
+                    continue
+                # Skip if this net already has a breakout via within 75 mil of this pad
+                has_near_v = False
+                for ix in _br(p.x - 75.0, p.x + 75.0):
+                    for iy in _br(p.y - 75.0, p.y + 75.0):
+                        for ov in via_bkt.get((ix, iy), ()):
+                            if ov.net == p.net and math.hypot(ov.x - p.x, ov.y - p.y) <= 75.0:
+                                has_near_v = True
+                                break
+                        if has_near_v:
+                            break
+                    if has_near_v:
+                        break
+                if has_near_v:
+                    continue
+
+                c_attempted += 1
+                half_out = 0.5 * (p.width if is_vert_row else p.height)
+                tier_pref = row_idx % n_tiers
+                tier_order = [tier_pref] + [t for t in range(n_tiers) if t != tier_pref]
+                base_dists = [half_out + 18.0 + t * stagger_step_mil for t in tier_order]
+                extra_dists = [half_out + 18.0 + (n_tiers + k) * stagger_step_mil for k in range(5)]
+                placed_p = False
+                # Try primary outward normal first; if blocked by a sibling row of a 2-row connector
+                # (e.g. USB-C Row B behind Row A) or board fixture, also allow opposite normal!
+                for dnx, dny in ((nx, ny), (-nx, -ny)):
+                    for dist in (*base_dists, *extra_dists):
+                        vx = round(p.x + dnx * dist, 3)
+                        vy = round(p.y + dny * dist, 3)
+                        if _via_and_stub_legal(p.net, rlid, p.x, p.y, vx, vy):
+                            ts = TrackSpec(p.net, rlid, round(p.x, 3), round(p.y, 3), vx, vy, trace_width_mil, True)
+                            vs = ViaSpec(p.net, vx, vy, via_od_mil, via_drill_mil, True)
+                            out_tracks.append(ts)
+                            out_vias.append(vs)
+                            _add_trk(ts)
+                            _add_via(vs)
+                            c_fanned += 1
+                            placed_p = True
+                            break
+                    if placed_p:
+                        break
+                if not placed_p:
+                    continue
+
+        if c_attempted > 0:
+            per_comp_stats[ref] = {"fanned": c_fanned, "attempted": c_attempted}
+
+    return {
+        "ok": True,
+        "tracks": out_tracks,
+        "vias": out_vias,
+        "per_component": per_comp_stats,
+        "stats": {
+            "components_fanned": len(per_comp_stats),
+            "pins_fanned": len(out_vias),
+            "pins_attempted": sum(v["attempted"] for v in per_comp_stats.values()),
+            "tracks_added": len(out_tracks),
+            "vias_added": len(out_vias),
         },
     }
