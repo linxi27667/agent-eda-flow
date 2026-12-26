@@ -1898,7 +1898,9 @@ def _rescue_unrouted_fine_grid_once(
         plan_minimum = (plan_widths or {}).get(net, 0.0)
         pwr_req_w = max(base_w, plan_minimum)
         is_wide_pwr_rail = (not is_hv) and (not RF_NET_RE.search(net)) and pwr_req_w >= 12.0
-        neck_floor_pwr = fabrication.min_track_mil if fabrication is not None else 4.0
+        # Match eprj3 DRC `minTrack` defaults when no explicit Fabrication plan is supplied (6L+: 4 mil, 4L: 6 mil, 2L: 8 mil).
+        default_min_track_fg = 4.0 if is_6plus_fg else (6.0 if len(cu_lids_fg) >= 4 else 8.0)
+        neck_floor_pwr = fabrication.min_track_mil if fabrication is not None else default_min_track_fg
         pwr_trunk_floor = round(max(neck_floor_pwr, 0.75 * pwr_req_w), 2) if is_wide_pwr_rail else neck_floor_pwr
 
         if is_hv:
@@ -3455,7 +3457,12 @@ def pathfinder_negotiated_fine_grid_rescue(
         bpads = pads_by_net.get(bnet, [])
         if len(bpads) < 2:
             return []
-        bw = max(fabrication.min_track_mil if fabrication is not None else 4.0, (plan_widths or {}).get(bnet, 0.0))
+        cu_lids_pf = [lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46]
+        default_min_track_pf = 4.0 if len(cu_lids_pf) >= 6 else (6.0 if len(cu_lids_pf) >= 4 else 8.0)
+        bw = max(
+            fabrication.min_track_mil if fabrication is not None else default_min_track_pf,
+            (plan_widths or {}).get(bnet, 0.0),
+        )
         post_gs = _pad_groups_for_net(bnet, trks_net, vias_net)
         if len(post_gs) <= 1:
             return []

@@ -3902,6 +3902,43 @@ def route_datasheet_schematic_wires(
     def _is_on_grid10(x_v: float, y_v: float, eps: float = 0.05) -> bool:
         return abs(x_v - _snap10(x_v)) <= eps and abs(y_v - _snap10(y_v)) <= eps
 
+    def _prune_dangling_moved_anchor(s_no: int, net_nm: str, old_xy: tuple[float, float]) -> None:
+        """Trim dead degree-1 backtrack stubs left when snapping a flag/port back along its incoming wire."""
+        cur = old_xy
+        for _ in range(4):
+            if any(_pt_eq((p["x"], p["y"]), cur, eps=0.5) for p in sheet_pins.get(s_no, [])):
+                return
+            if any(
+                int(f["sheet"]) == s_no and _pt_eq((float(f["at"][0]), float(f["at"][1])), cur, eps=0.5)
+                for f in flags_out
+            ):
+                return
+            if any(
+                int(po["sheet"]) == s_no and _pt_eq((float(po["at"][0]), float(po["at"][1])), cur, eps=0.5)
+                for po in ports_out
+            ):
+                return
+            segs_s = segs_by_sheet.get(s_no, [])
+            inc = [
+                (idx_s, seg_s)
+                for idx_s, seg_s in enumerate(segs_s)
+                if seg_s["net"] == net_nm
+                and (
+                    _pt_eq((seg_s["x1"], seg_s["y1"]), cur, eps=0.5)
+                    or _pt_eq((seg_s["x2"], seg_s["y2"]), cur, eps=0.5)
+                )
+            ]
+            if len(inc) != 1:
+                return
+            idx_rm, seg_rm = inc[0]
+            other = (
+                (seg_rm["x2"], seg_rm["y2"])
+                if _pt_eq((seg_rm["x1"], seg_rm["y1"]), cur, eps=0.5)
+                else (seg_rm["x1"], seg_rm["y1"])
+            )
+            segs_s.pop(idx_rm)
+            cur = other
+
     for fl in flags_out:
         fx, fy = float(fl["at"][0]), float(fl["at"][1])
         if _is_on_grid10(fx, fy):
@@ -3940,7 +3977,12 @@ def route_datasheet_schematic_wires(
                             s_fl, net_fl, poly, set(), protect_runways=False, forbid_pin_zone_crossings=True
                         ):
                             fl["at"] = [gx, gy]
+                            _prune_dangling_moved_anchor(s_fl, net_fl, (fx, fy))
                             # Replace old flag anchor/box with the snapped grid10 location
+                            if s_fl in terminals_by_sheet:
+                                terminals_by_sheet[s_fl] = [
+                                    it for it in terminals_by_sheet[s_fl] if not (_pt_eq((it[0], it[1]), (fx, fy), eps=0.5) and it[2] == net_fl)
+                                ]
                             if s_fl in flag_positions_by_sheet:
                                 flag_positions_by_sheet[s_fl] = [
                                     it for it in flag_positions_by_sheet[s_fl] if not _pt_eq((it[0], it[1]), (fx, fy), eps=0.5)
@@ -3980,6 +4022,7 @@ def route_datasheet_schematic_wires(
                 s_po, net_po, [(px_o, py_o), (gx_p, gy_p)], set(), protect_runways=False
             ):
                 pt_o["at"] = [gx_p, gy_p]
+                _prune_dangling_moved_anchor(s_po, net_po, (px_o, py_o))
                 _record_terminal(s_po, gx_p, gy_p, net_po, port_dx=p_dx_o)
         elif not _is_on_grid5(px_o) or not _is_on_grid5(py_o):
             gx_5 = _outward_grid5(px_o, float(p_dx_o))
@@ -3989,6 +4032,7 @@ def route_datasheet_schematic_wires(
                 s_po, net_po, poly_5, set(), protect_runways=False
             ):
                 pt_o["at"] = [gx_5, gy_5]
+                _prune_dangling_moved_anchor(s_po, net_po, (px_o, py_o))
                 _record_terminal(s_po, gx_5, gy_5, net_po, port_dx=p_dx_o)
 
     # Build per-sheet component extent boxes (mirroring `design.js:partExtent` for clean label-free midpoint placement!)
