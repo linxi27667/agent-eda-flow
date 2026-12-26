@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -96,8 +97,23 @@ class RequirementsLedger:
         return cur
 
 
+def _to_plain_dict(obj: Any) -> dict[str, Any]:
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return dict(obj.to_dict())
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    raise TypeError(f"Expected mapping or object with to_dict(), got {type(obj).__name__}")
+
+
+def _rejected_key(item: Mapping[str, Any]) -> str:
+    mod = str(item.get("module") or item.get("role") or "")
+    mpn = str(item.get("mpn") or item.get("candidate_id") or "")
+    lcsc = str(item.get("lcsc") or "")
+    return f"{mod}::{mpn}::{lcsc}" if lcsc else f"{mod}::{mpn}"
+
+
 class SelectionSession:
-    """Tracks selected parts, pinout/connector checks, and rejected alternatives with reasons."""
+    """Tracks selected parts, candidate matrices, physical verifications, rejected alternatives & reselection impacts."""
 
     SCHEMA = "agent-eda-flow/selection-session/v1"
 
@@ -112,14 +128,38 @@ class SelectionSession:
                 "updated_at": _utc_now(),
                 "decisions": [],
                 "rejected_alternatives": [],
+                "selected_architecture_id": None,
+                "no_alternative_rationale": None,
+                "candidate_matrix": [],
+                "physical_verifications": {},
+                "reselection_impacts": [],
             }
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        data.setdefault("decisions", [])
+        data.setdefault("rejected_alternatives", [])
+        data.setdefault("selected_architecture_id", None)
+        data.setdefault("no_alternative_rationale", None)
+        data.setdefault("candidate_matrix", [])
+        data.setdefault("physical_verifications", {})
+        data.setdefault("reselection_impacts", [])
+        return data
+
+    def _commit(self, cur: dict[str, Any]) -> dict[str, Any]:
+        cur["rev"] = int(cur.get("rev") or 0) + 1
+        cur["updated_at"] = _utc_now()
+        _atomic_write_json(self.path, cur)
+        return cur
 
     def update(
         self,
         *,
         decisions: list[dict[str, Any]] | None = None,
         rejected_alternatives: list[dict[str, Any]] | None = None,
+        candidate_matrix: list[dict[str, Any]] | None = None,
+        physical_verifications: dict[str, dict[str, Any]] | None = None,
+        reselection_impacts: list[dict[str, Any]] | None = None,
+        selected_architecture_id: str | None = None,
+        no_alternative_rationale: str | None = None,
         merge: bool = True,
     ) -> dict[str, Any]:
         cur = self.load()
@@ -135,20 +175,184 @@ class SelectionSession:
                 cur["decisions"] = list(by_mod.values())
         if rejected_alternatives is not None:
             if not merge:
-                cur["rejected_alternatives"] = list(rejected_alternatives)
+                cur["rejected_alternatives"] = [dict(r) for r in rejected_alternatives]
             else:
-                by_mpn = {
-                    f"{str(r.get('module') or '')}::{str(r.get('mpn') or '')}": r
-                    for r in cur["rejected_alternatives"]
-                }
+                by_key = {_rejected_key(r): r for r in cur["rejected_alternatives"]}
                 for r in rejected_alternatives:
-                    key = f"{str(r.get('module') or '')}::{str(r.get('mpn') or '')}"
-                    by_mpn[key] = dict(r)
-                cur["rejected_alternatives"] = list(by_mpn.values())
-        cur["rev"] = int(cur.get("rev") or 0) + 1
-        cur["updated_at"] = _utc_now()
-        _atomic_write_json(self.path, cur)
-        return cur
+                    by_key[_rejected_key(r)] = dict(r)
+                cur["rejected_alternatives"] = list(by_key.values())
+        if candidate_matrix is not None:
+            if not merge:
+                cur["candidate_matrix"] = [dict(c) for c in candidate_matrix]
+            else:
+                by_cid = {
+                    str(c.get("candidate_id") or c.get("name") or i): c
+                    for i, c in enumerate(cur["candidate_matrix"])
+                }
+                for c in candidate_matrix:
+                    cid = str(c.get("candidate_id") or c.get("name") or "")
+                    if cid:
+                        by_cid[cid] = dict(c)
+                cur["candidate_matrix"] = list(by_cid.values())
+        if physical_verifications is not None:
+            if not merge:
+                cur["physical_verifications"] = {str(k): dict(v) for k, v in physical_verifications.items()}
+            else:
+                merged_pv = dict(cur.get("physical_verifications") or {})
+                for k, v in physical_verifications.items():
+                    merged_pv[str(k)] = dict(v)
+                cur["physical_verifications"] = merged_pv
+        if reselection_impacts is not None:
+            if not merge:
+                cur["reselection_impacts"] = [dict(x) for x in reselection_impacts]
+            else:
+                cur["reselection_impacts"] = [*cur["reselection_impacts"], *(dict(x) for x in reselection_impacts)]
+        if selected_architecture_id is not None:
+            cur["selected_architecture_id"] = selected_architecture_id
+        if no_alternative_rationale is not None:
+            cur["no_alternative_rationale"] = no_alternative_rationale
+        return self._commit(cur)
+
+    def record_selection_result(
+        self,
+        result: Any,
+        *,
+        scope: str = "board",
+        merge: bool = True,
+    ) -> dict[str, Any]:
+        """Persist a structured autonomous selection result (candidate matrix, verifications & rejections)."""
+        payload = _to_plain_dict(result)
+        cur = self.load()
+        recorded_at = _utc_now()
+
+        cands_raw = payload.get("candidates") or []
+        matrix_entries: list[dict[str, Any]] = []
+        pv_updates: dict[str, dict[str, Any]] = {}
+        for idx, cand in enumerate(cands_raw):
+            cd = _to_plain_dict(cand)
+            cid = str(cd.get("candidate_id") or f"{scope}_cand_{idx}")
+            cd["candidate_id"] = cid
+            cd["scope"] = scope
+            cd["recorded_at"] = recorded_at
+            matrix_entries.append(cd)
+            for role, pv in (cd.get("physical_verifications") or {}).items():
+                pvd = dict(pv)
+                pkey = f"{cid}::{role}::{pvd.get('mpn') or ''}"
+                pv_updates[pkey] = pvd
+
+        if not merge:
+            cur["candidate_matrix"] = matrix_entries
+        else:
+            by_cid = {str(c.get("candidate_id") or i): c for i, c in enumerate(cur["candidate_matrix"])}
+            for entry in matrix_entries:
+                by_cid[entry["candidate_id"]] = entry
+            cur["candidate_matrix"] = list(by_cid.values())
+
+        selected = payload.get("selected")
+        if selected is not None:
+            sel_d = _to_plain_dict(selected)
+            sel_id = str(sel_d.get("candidate_id") or "")
+            cur["selected_architecture_id"] = sel_id or None
+            # Sync chosen parts into legacy `decisions` list for backward compatibility
+            by_mod = {str(d.get("module") or d.get("mpn") or i): d for i, d in enumerate(cur["decisions"])}
+            for role, part_raw in (sel_d.get("parts_by_role") or {}).items():
+                pd = _to_plain_dict(part_raw)
+                by_mod[str(role)] = {
+                    "module": str(role),
+                    "mpn": str(pd.get("mpn") or ""),
+                    "lcsc": str(pd.get("lcsc") or ""),
+                    "package": str(pd.get("package") or ""),
+                    "jlcpcb_class": str(pd.get("jlcpcb_class") or ""),
+                    "architecture_id": sel_id,
+                    "scope": scope,
+                }
+            cur["decisions"] = list(by_mod.values())
+        else:
+            cur["selected_architecture_id"] = None
+
+        cur["no_alternative_rationale"] = payload.get("no_alternative_rationale")
+
+        rej_incoming = [_to_plain_dict(r) for r in (payload.get("rejected_alternatives") or [])]
+        if not merge:
+            cur["rejected_alternatives"] = rej_incoming
+        else:
+            by_key = {_rejected_key(r): r for r in cur["rejected_alternatives"]}
+            for r in rej_incoming:
+                r.setdefault("module", str(r.get("role") or scope))
+                by_key[_rejected_key(r)] = r
+            cur["rejected_alternatives"] = list(by_key.values())
+
+        merged_pv = dict(cur.get("physical_verifications") or {}) if merge else {}
+        merged_pv.update(pv_updates)
+        cur["physical_verifications"] = merged_pv
+        return self._commit(cur)
+
+    def record_physical_verification(
+        self,
+        part_key: str,
+        verification: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a single physical-contract verification verdict (pin/ball, polarity, body, courtyard)."""
+        cur = self.load()
+        entry = dict(verification)
+        entry.setdefault("verified_at", _utc_now())
+        cur["physical_verifications"][str(part_key)] = entry
+        return self._commit(cur)
+
+    def record_rejected_alternatives(
+        self,
+        alternatives: Sequence[Any],
+        *,
+        merge: bool = True,
+    ) -> dict[str, Any]:
+        """Persist structured rejected alternatives with explicit reason codes and numeric evidence."""
+        cur = self.load()
+        incoming = [_to_plain_dict(a) for a in alternatives]
+        if not merge:
+            cur["rejected_alternatives"] = incoming
+        else:
+            by_key = {_rejected_key(r): r for r in cur["rejected_alternatives"]}
+            for r in incoming:
+                r.setdefault("module", str(r.get("role") or ""))
+                by_key[_rejected_key(r)] = r
+            cur["rejected_alternatives"] = list(by_key.values())
+        return self._commit(cur)
+
+    def record_reselection_impact(
+        self,
+        impact: Mapping[str, Any],
+        *,
+        label: str = "",
+        before_ref: str = "",
+        after_ref: str = "",
+    ) -> dict[str, Any]:
+        """Persist a full-chain reselection impact analysis snapshot and its invalidated evidence."""
+        cur = self.load()
+        seq_no = len(cur["reselection_impacts"]) + 1
+        rec = {
+            "impact_id": f"reselection_{seq_no}",
+            "recorded_at": _utc_now(),
+            "label": str(label or f"reselection_{seq_no}"),
+            "before_ref": str(before_ref),
+            "after_ref": str(after_ref),
+            "summary": dict(impact.get("summary") or {}),
+            "impacted_domains": list(impact.get("impacted_domains") or []),
+            "invalidated_evidence": list(impact.get("invalidated_evidence") or []),
+            "required_rechecks": list(impact.get("required_rechecks") or []),
+            "changed_parts": list(impact.get("changed_parts") or []),
+            "domains": dict(impact.get("domains") or {}),
+        }
+        cur["reselection_impacts"].append(rec)
+        return self._commit(cur)
+
+    def get_candidate_matrix(self) -> list[dict[str, Any]]:
+        return list(self.load().get("candidate_matrix") or [])
+
+    def get_physical_verifications(self) -> dict[str, dict[str, Any]]:
+        return dict(self.load().get("physical_verifications") or {})
+
+    def get_reselection_impacts(self) -> list[dict[str, Any]]:
+        return list(self.load().get("reselection_impacts") or [])
 
 
 def _merge_unique(existing: list[Any], incoming: list[Any]) -> list[Any]:
