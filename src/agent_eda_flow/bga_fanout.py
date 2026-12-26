@@ -24,10 +24,11 @@ Non-BGA ordinary SMD pads (`0402`/`0603`/`QFP`/`QFN`) are never treated as VIPPO
 from __future__ import annotations
 
 import collections
+import copy
 import heapq
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -300,6 +301,204 @@ def _stratify_inner_signal_layers(inner_sig_layers: Sequence[int]) -> tuple[list
     return (lids[:2], lids[2:])
 
 
+_PORTAL_META_KEYS: frozenset[str] = frozenset(
+    {
+        "x",
+        "y",
+        "layer_id",
+        "exit_edge",
+        "order_index",
+        "bus_group",
+        "bga_ref",
+        "ball_num",
+        "is_diff_leg",
+        "diff_mate",
+    }
+)
+
+
+class BgaPortalEntry(tuple):
+    """D006 frozen BGA portal entry: 100% backward-compatible `(layer_id, x, y)` 3-tuple PLUS full metadata.
+
+    Supports:
+      - Legacy unpacking: `layer_id, x, y = entry` and `entry[0]`, `entry[1]`, `entry[2]`
+      - Structured attribute access: `entry.x`, `entry.y`, `entry.layer_id`, `entry.exit_edge`,
+        `entry.order_index`, `entry.bus_group`, `entry.bga_ref`, `entry.ball_num`,
+        `entry.is_diff_leg`, `entry.diff_mate`, `entry.portal_xy`
+      - Dict-style string access: `entry["exit_edge"]`, `entry.get("diff_mate")`, `entry.to_dict()`
+    """
+
+    def __new__(
+        cls,
+        layer_id: int,
+        x: float,
+        y: float,
+        *,
+        exit_edge: str = "",
+        order_index: int = 0,
+        bus_group: str = "",
+        bga_ref: str = "",
+        ball_num: str = "",
+        is_diff_leg: bool = False,
+        diff_mate: str | None = None,
+    ) -> BgaPortalEntry:
+        lid_i = int(layer_id)
+        xf = round(float(x), 3)
+        yf = round(float(y), 3)
+        self = super().__new__(cls, (lid_i, xf, yf))
+        self.layer_id = lid_i
+        self.x = xf
+        self.y = yf
+        self.exit_edge = str(exit_edge or "")
+        self.order_index = int(order_index)
+        self.bus_group = str(bus_group or "")
+        self.bga_ref = str(bga_ref or "")
+        self.ball_num = str(ball_num or "")
+        self.is_diff_leg = bool(is_diff_leg)
+        self.diff_mate = str(diff_mate) if diff_mate else None
+        return self
+
+    @property
+    def portal_xy(self) -> tuple[float, float]:
+        return (self.x, self.y)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "layer_id": self.layer_id,
+            "exit_edge": self.exit_edge,
+            "order_index": self.order_index,
+            "bus_group": self.bus_group,
+            "bga_ref": self.bga_ref,
+            "ball_num": self.ball_num,
+            "is_diff_leg": self.is_diff_leg,
+            "diff_mate": self.diff_mate,
+        }
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in _PORTAL_META_KEYS:
+            return getattr(self, key)
+        return default
+
+    def keys(self) -> tuple[str, ...]:
+        return (
+            "x",
+            "y",
+            "layer_id",
+            "exit_edge",
+            "order_index",
+            "bus_group",
+            "bga_ref",
+            "ball_num",
+            "is_diff_leg",
+            "diff_mate",
+        )
+
+    def __getitem__(self, item: Any) -> Any:
+        if isinstance(item, str):
+            if item in _PORTAL_META_KEYS:
+                return getattr(self, item)
+            raise KeyError(item)
+        return super().__getitem__(item)
+
+    def __contains__(self, item: object) -> bool:
+        if isinstance(item, str) and item in _PORTAL_META_KEYS:
+            return True
+        return super().__contains__(item)
+
+
+@dataclass(frozen=True)
+class ViaOccupancyRecord:
+    """Single via site classified into `committed`, `predicted`, or `unselected` occupancy (D006)."""
+
+    x: float
+    y: float
+    net: str
+    via_d: float
+    hole_d: float
+    status: str  # "committed" | "predicted" | "unselected"
+    bga_ref: str = ""
+    ball_num: str = ""
+    role: str = ""  # "sig" | "pwr" | "gnd" | "return_gnd" | "nc" | "outer_escape" | "shared_bridge" | "obstacle"
+    reason: str = ""
+    candidate_id: str = ""
+    layer_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": round(float(self.x), 3),
+            "y": round(float(self.y), 3),
+            "net": self.net,
+            "via_d": round(float(self.via_d), 3),
+            "hole_d": round(float(self.hole_d), 3),
+            "status": self.status,
+            "bga_ref": self.bga_ref,
+            "ball_num": self.ball_num,
+            "role": self.role,
+            "reason": self.reason,
+            "candidate_id": self.candidate_id,
+            "layer_id": self.layer_id,
+        }
+
+
+def infer_diff_pair_mates(
+    nets: Sequence[str],
+    explicit_mates: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build bidirectional differential-pair mate map from explicit declarations + verified present P/N pairs."""
+    mates: dict[str, str] = {}
+    if explicit_mates:
+        for k, v in explicit_mates.items():
+            ks, vs = str(k or "").strip(), str(v or "").strip()
+            if ks and vs and ks != vs:
+                mates[ks] = vs
+                mates[vs] = ks
+
+    net_set = {str(n or "").strip() for n in nets if str(n or "").strip()}
+    upper_to_orig: dict[str, str] = {}
+    for n in sorted(net_set):
+        upper_to_orig.setdefault(n.upper(), n)
+
+    def _pair_if_present(orig_a: str, cand_b_upper: str) -> None:
+        if orig_a in mates:
+            return
+        orig_b = upper_to_orig.get(cand_b_upper)
+        if orig_b and orig_b != orig_a and orig_b not in mates:
+            mates[orig_a] = orig_b
+            mates[orig_b] = orig_a
+
+    for orig in sorted(net_set):
+        if orig in mates:
+            continue
+        u = orig.upper()
+        if u.endswith("_P"):
+            _pair_if_present(orig, u[:-2] + "_N")
+        elif u.endswith("_N"):
+            _pair_if_present(orig, u[:-2] + "_P")
+        elif u.endswith("P") and len(u) >= 3 and (u[-2].isdigit() or u[-2] == "D"):
+            _pair_if_present(orig, u[:-1] + "N")
+        elif u.endswith("N") and len(u) >= 3 and (u[-2].isdigit() or u[-2] == "D"):
+            _pair_if_present(orig, u[:-1] + "P")
+        elif u.endswith("_DP"):
+            _pair_if_present(orig, u[:-3] + "_DM")
+        elif u.endswith("_DM"):
+            _pair_if_present(orig, u[:-3] + "_DP")
+        elif re.search(r"_(?:CK|CLK)(?:_[A-D])?$", u):
+            if re.search(r"_CK(_[A-D])?$", u):
+                _pair_if_present(orig, re.sub(r"_CK(_[A-D])?$", r"_CKB\1", u))
+        elif re.search(r"DQS\d+P(?:_[A-D])?$", u):
+            _pair_if_present(orig, re.sub(r"(DQS\d+)P(_[A-D])?$", r"\1N\2", u))
+        elif re.search(r"WCK\d+P(?:_[A-D])?$", u):
+            _pair_if_present(orig, re.sub(r"(WCK\d+)P(_[A-D])?$", r"\1N\2", u))
+        elif re.search(r"_[PN]_[A-D]$", u):
+            if "_P_" in u:
+                _pair_if_present(orig, re.sub(r"_P_([A-D])$", r"_N_\1", u))
+            elif "_N_" in u:
+                _pair_if_present(orig, re.sub(r"_N_([A-D])$", r"_P_\1", u))
+    return mates
+
+
 @dataclass(frozen=True)
 class BgaBusPortal:
     """Ordered BGA perimeter bus-escape portal feeding `river_router.route_master_bus_rivers()`."""
@@ -314,6 +513,31 @@ class BgaBusPortal:
     lane_order: int
     ring_depth: int
     tracks: tuple[TrackSpec, ...]
+    ball_num: str = ""
+    order_index: int = 0
+    is_diff_leg: bool = False
+    diff_mate: str | None = None
+
+    @property
+    def bga_ref(self) -> str:
+        return self.bga_designator
+
+    def to_portal_entry(self) -> BgaPortalEntry:
+        return BgaPortalEntry(
+            self.layer_id,
+            self.portal_xy[0],
+            self.portal_xy[1],
+            exit_edge=self.exit_edge,
+            order_index=self.order_index,
+            bus_group=self.bus_group,
+            bga_ref=self.bga_designator,
+            ball_num=self.ball_num,
+            is_diff_leg=self.is_diff_leg,
+            diff_mate=self.diff_mate,
+        )
+
+    def to_metadata_dict(self) -> dict[str, Any]:
+        return self.to_portal_entry().to_dict()
 
 
 def _collect_crystal_nets(pcb: ParsedPcb) -> set[str]:
@@ -762,16 +986,33 @@ def synthesize_bga_fanout(
     obstacle_tracks: list[TrackSpec] | None = None,
     obstacle_vias: list[ViaSpec] | None = None,
     min_hole_gap_mil: float | None = None,
+    release_via_balls: Mapping[str, set[str]] | None = None,
+    speculative_mode: bool = False,
+    candidate_id: str = "",
+    target_bga_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """Synthesize 4-quadrant Dogbone or 6L/8L+ VIPPO fanout for all 2D BGA arrays in `pcb`.
 
     Returns:
-      `{"ok", "arrays", "tracks", "vias", "layer_assignments", "vippo_pad_keys", "warnings", "stats"}`.
+      `{"ok", "arrays", "tracks", "vias", "layer_assignments", "vippo_pad_keys", "via_occupancy", "warnings", "stats"}`.
+      `via_occupancy` separates `committed_vias` (hard real occupancy), `predicted_vias`
+      (speculative candidate vias), and `unselected_vias` (released/skipped sites that never block
+      backside decoupling or neighboring layouts).
     """
     cu_layers = active_copper_layers(pcb)
     layer_count = len(cu_layers)
     is_6plus = layer_count >= 6
-    bga_arrays = detect_bga_arrays(pcb)
+    bga_arrays_all = detect_bga_arrays(pcb)
+    bga_arrays = (
+        [b for b in bga_arrays_all if b.designator in target_bga_refs]
+        if target_bga_refs is not None
+        else bga_arrays_all
+    )
+    empty_occ: dict[str, list[dict[str, Any]]] = {
+        "committed_vias": [],
+        "predicted_vias": [],
+        "unselected_vias": [],
+    }
     if not bga_arrays:
         return {
             "ok": True,
@@ -780,6 +1021,7 @@ def synthesize_bga_fanout(
             "vias": [],
             "layer_assignments": {},
             "vippo_pad_keys": set(),
+            "via_occupancy": empty_occ,
             "warnings": [],
             "stats": {
                 "bga_count": 0,
@@ -788,6 +1030,7 @@ def synthesize_bga_fanout(
                 "nc_skipped": 0,
                 "xtal_skipped": 0,
                 "gnd_shared_via_bridges": 0,
+                "released_shared_via_bridges": 0,
             },
         }
 
@@ -798,14 +1041,15 @@ def synthesize_bga_fanout(
     dp_mates_map = dict(diff_pair_mates or {})
     obs_tracks_in = list(obstacle_tracks or ())
     obs_vias_in = list(obstacle_vias or ())
+    release_map = {str(k): {str(bn) for bn in v} for k, v in (release_via_balls or {}).items()}
     eff_hole_gap = float(min_hole_gap_mil) if min_hole_gap_mil is not None else (8.0 if is_6plus else 10.0)
 
     inner_sig_layers, gnd_planes, pwr_planes = _resolve_layer_roles(
         pcb, routing_layers=routing_layers, plane_layers=plane_layers
     )
-    large_ddr_groups = _detect_large_ddr_groups(bga_arrays, extra_excluded, crystal_nets_upper)
+    large_ddr_groups = _detect_large_ddr_groups(bga_arrays_all, extra_excluded, crystal_nets_upper)
     global_bus_layer_map = _plan_global_bga_bus_layers(
-        bga_arrays,
+        bga_arrays_all,
         layer_count=layer_count,
         inner_sig_layers=inner_sig_layers,
         excluded=extra_excluded,
@@ -817,7 +1061,7 @@ def synthesize_bga_fanout(
     # Identify functional bus groups that have inner-ring balls (ring_depth >= 1) on at least one BGA so
     # Ring-0 bus balls in VIPPO mode drop matching VIPPO vias instead of stranding half the bus on L1!
     inner_ring_bus_groups: set[str] = set()
-    for _bga_scan in bga_arrays:
+    for _bga_scan in bga_arrays_all:
         for _bb_scan in _bga_scan.balls:
             _n_sc = _bb_scan.pad.net
             if (
@@ -836,6 +1080,22 @@ def synthesize_bga_fanout(
     all_vias: list[ViaSpec] = []
     layer_assignments: dict[str, int] = {}
     vippo_pad_keys: set[tuple[str, str]] = set()
+    committed_occ: list[dict[str, Any]] = [
+        ViaOccupancyRecord(
+            x=ov.x,
+            y=ov.y,
+            net=ov.net,
+            via_d=ov.via_d,
+            hole_d=ov.hole_d,
+            status="committed",
+            role="obstacle",
+            reason="existing_obstacle_via",
+            candidate_id=candidate_id,
+        ).to_dict()
+        for ov in obs_vias_in
+    ]
+    predicted_occ: list[dict[str, Any]] = []
+    unselected_occ: list[dict[str, Any]] = []
     warnings: list[str] = []
     array_reports: list[dict[str, Any]] = []
     total_nc = 0
@@ -844,6 +1104,7 @@ def synthesize_bga_fanout(
     total_sig_vias = 0
     total_outer_escapes = 0
     total_gnd_bridges = 0
+    total_released_bridges = 0
     all_ok = True
 
     for bga in bga_arrays:
@@ -879,7 +1140,9 @@ def synthesize_bga_fanout(
         bga_gp_vias = 0
         bga_sig_vias = 0
         bga_gnd_bridges = 0
+        bga_released_bridges = 0
         used_via_xy: list[tuple[float, float, float, float, str]] = []
+        bga_release_nums = release_map.get(bga.designator, set())
         outer_stub_len = max(bga.pitch_mil * 0.75, 16.0)
         upper_inner_sig, lower_inner_sig = _stratify_inner_signal_layers(inner_sig_layers)
         upper_rr_idx = 0
@@ -1031,18 +1294,88 @@ def synthesize_bga_fanout(
                     gnd_deferred_bridge.add((gr, gc))
 
         gnd_via_rc: set[tuple[int, int]] = set()
+        via_rc_by_net: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
+        balls_by_rc: dict[tuple[int, int], BgaBall] = {(b.row_idx, b.col_idx): b for b in bga.balls}
+        # Only non-signal (power / GND) balls may be deferred for L1 shared-via pocket release.
+        released_pg_rc: set[tuple[int, int]] = {
+            (b.row_idx, b.col_idx)
+            for b in bga.balls
+            if b.pad.num in bga_release_nums and _eff_role(b) in {"gnd", "pwr"}
+        }
 
-        # Deterministic sorting: primary balls first, deferred shared-via GND bridges last so their anchor via exists
+        # Deterministic sorting: primary balls first, deferred GND bridges second, released pocket balls last
         ordered_balls = sorted(
             bga.balls,
             key=lambda b: (
-                1 if (b.row_idx, b.col_idx) in gnd_deferred_bridge else 0,
+                2 if (b.row_idx, b.col_idx) in released_pg_rc else (1 if (b.row_idx, b.col_idx) in gnd_deferred_bridge else 0),
                 b.ring_depth,
                 b.quadrant,
                 b.row_idx,
                 b.col_idx,
             ),
         )
+        released_bridged_rc: set[tuple[int, int]] = set()
+        released_bfs_done = False
+
+        def _record_dropped_via(
+            vx_r: float,
+            vy_r: float,
+            od_r: float,
+            dr_r: float,
+            net_r: str,
+            ball_r: BgaBall,
+            role_r: str,
+            tlid_r: int,
+            *,
+            _bga_des: str = bga.designator,
+            _via_rc_map: dict[str, set[tuple[int, int]]] = via_rc_by_net,
+        ) -> None:
+            rec = ViaOccupancyRecord(
+                x=vx_r,
+                y=vy_r,
+                net=net_r,
+                via_d=od_r,
+                hole_d=dr_r,
+                status=("predicted" if speculative_mode else "committed"),
+                bga_ref=_bga_des,
+                ball_num=ball_r.pad.num,
+                role=role_r,
+                reason=("speculative_candidate_via" if speculative_mode else "committed_bga_fanout_via"),
+                candidate_id=candidate_id,
+                layer_id=tlid_r,
+            ).to_dict()
+            if speculative_mode:
+                predicted_occ.append(rec)
+            else:
+                committed_occ.append(rec)
+            _via_rc_map[net_r].add((ball_r.row_idx, ball_r.col_idx))
+
+        def _record_unselected_ball(
+            ball_u: BgaBall,
+            role_u: str,
+            reason_u: str,
+            tlid_u: int | None = None,
+            *,
+            _bga_des: str = bga.designator,
+            _od_u: float = eff_od,
+            _dr_u: float = eff_dr,
+        ) -> None:
+            unselected_occ.append(
+                ViaOccupancyRecord(
+                    x=ball_u.pad.x,
+                    y=ball_u.pad.y,
+                    net=ball_u.pad.net,
+                    via_d=_od_u,
+                    hole_d=_dr_u,
+                    status="unselected",
+                    bga_ref=_bga_des,
+                    ball_num=ball_u.pad.num,
+                    role=role_u,
+                    reason=reason_u,
+                    candidate_id=candidate_id,
+                    layer_id=tlid_u,
+                ).to_dict()
+            )
         avg_ball_d = sum(max(b.pad.width, b.pad.height) for b in bga.balls) / len(bga.balls)
         channel_gap = bga.pitch_mil - avg_ball_d
         ring1_outer_ok = channel_gap >= trace_width_mil + 2.0 * max(3.0, eff_clr - 0.3)
@@ -1114,6 +1447,7 @@ def synthesize_bga_fanout(
             eff_role = _eff_role(ball)
             if eff_role == "nc":
                 bga_nc += 1
+                _record_unselected_ball(ball, "nc", "nc_ball_no_via", bga.layer_id)
                 continue
             p = ball.pad
             net = p.net
@@ -1122,6 +1456,65 @@ def synthesize_bga_fanout(
             # v4.5 Hard Crystal Whitelist: NEVER drop dogbone/VIPPO vias or stubs on crystal oscillation balls!
             if _is_crystal_net(net, crystal_nets_upper) or net in extra_excluded:
                 bga_xtal += 1
+                _record_unselected_ball(ball, "xtal_excluded", "crystal_or_excluded_no_via", lid)
+                continue
+
+            # Once all primary + GND-deferred balls have been processed, execute multi-hop L1 BFS bridging
+            # for all requested `released_pg_rc` power/GND pocket balls so contiguous pockets share committed
+            # perimeter vias on L1 with ZERO floating balls and ZERO through-hole vias blocking bottom caps!
+            if released_pg_rc and not released_bfs_done and (ball.row_idx, ball.col_idx) in released_pg_rc:
+                released_bfs_done = True
+                rel_by_net: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
+                for rrc in released_pg_rc:
+                    rb_obj = balls_by_rc[rrc]
+                    if rb_obj.pad.net:
+                        rel_by_net[rb_obj.pad.net].add(rrc)
+                for rnet, pending_rcs in sorted(rel_by_net.items()):
+                    anchors = sorted(via_rc_by_net.get(rnet, set()))
+                    if not anchors:
+                        continue
+                    q_bfs: collections.deque[tuple[int, int]] = collections.deque(anchors)
+                    visited_net: set[tuple[int, int]] = set(anchors)
+                    b_w = max(trace_width_mil, min(8.0, net_widths_map.get(rnet, 0.0) or 6.0))
+                    t_lid_net = gnd_planes[0] if _classify_ball_net(rnet) == "gnd" else pwr_planes[0]
+                    while q_bfs:
+                        cur_rc = q_bfs.popleft()
+                        cur_b = balls_by_rc[cur_rc]
+                        for dr_b, dc_b in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            nxt_rc = (cur_rc[0] + dr_b, cur_rc[1] + dc_b)
+                            if nxt_rc not in pending_rcs or nxt_rc in visited_net:
+                                continue
+                            nxt_b = balls_by_rc[nxt_rc]
+                            if nxt_b.pad.net != rnet:
+                                continue
+                            if _seg_ok(nxt_b.pad.x, nxt_b.pad.y, cur_b.pad.x, cur_b.pad.y, lid, b_w, rnet):
+                                bga_tracks.append(
+                                    TrackSpec(
+                                        rnet,
+                                        lid,
+                                        round(nxt_b.pad.x, 3),
+                                        round(nxt_b.pad.y, 3),
+                                        round(cur_b.pad.x, 3),
+                                        round(cur_b.pad.y, 3),
+                                        b_w,
+                                        True,
+                                    )
+                                )
+                                layer_assignments.setdefault(rnet, t_lid_net)
+                                visited_net.add(nxt_rc)
+                                released_bridged_rc.add(nxt_rc)
+                                bga_released_bridges += 1
+                                if _eff_role(nxt_b) == "gnd":
+                                    bga_gnd_bridges += 1
+                                _record_unselected_ball(
+                                    nxt_b,
+                                    "shared_bridge",
+                                    "shared_via_l1_bridge_released_for_decoupling",
+                                    t_lid_net,
+                                )
+                                q_bfs.append(nxt_rc)
+
+            if (ball.row_idx, ball.col_idx) in released_bridged_rc:
                 continue
 
             plan_w_ball = net_widths_map.get(net, 0.0)
@@ -1157,6 +1550,7 @@ def synthesize_bga_fanout(
                         )
                         layer_assignments.setdefault(net, gnd_planes[0])
                         bga_gnd_bridges += 1
+                        _record_unselected_ball(ball, "shared_bridge", "gnd_shared_via_l1_bridge", gnd_planes[0])
                         bridged = True
                         break
                 if bridged:
@@ -1195,6 +1589,7 @@ def synthesize_bga_fanout(
                         bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), ex, ey, w_ball, True))
                         layer_assignments.setdefault(net, lid)
                         bga_outer += 1
+                        _record_unselected_ball(ball, "outer_escape", "outer_layer_escape_no_via", lid)
                         continue
                 else:
                     # Ring 1: 45-deg step into unique midpoint channel between adjacent Ring 0 balls, then straight out!
@@ -1214,6 +1609,7 @@ def synthesize_bga_fanout(
                             bga_tracks.append(TrackSpec(net, lid, mx, my, ex, ey, w_ball, True))
                             layer_assignments.setdefault(net, lid)
                             bga_outer += 1
+                            _record_unselected_ball(ball, "outer_escape", "outer_layer_ring1_escape_no_via", lid)
                             do_outer_escape = False
                             break
                     if not do_outer_escape:
@@ -1244,11 +1640,13 @@ def synthesize_bga_fanout(
                 vx, vy = round(p.x, 3), round(p.y, 3)
                 if not _via_ok(vx, vy, eff_od, eff_dr, net):
                     warnings.append(f"{bga.designator}.{p.num} ({net}): VIPPO via blocked by nearby obstacle.")
+                    _record_unselected_ball(ball, eff_role, "vippo_via_blocked_not_committed", target_lid)
                     continue
                 v = ViaSpec(net, vx, vy, eff_od, eff_dr, True)
                 bga_vias.append(v)
                 used_via_xy.append((vx, vy, eff_od, eff_dr, net))
                 vippo_pad_keys.add((bga.designator, p.num))
+                _record_dropped_via(vx, vy, eff_od, eff_dr, net, ball, eff_role, target_lid)
                 if eff_role == "gnd":
                     gnd_via_rc.add((ball.row_idx, ball.col_idx))
                 if eff_role in {"gnd", "pwr"}:
@@ -1284,6 +1682,7 @@ def synthesize_bga_fanout(
                     bga_tracks.append(TrackSpec(net, lid, round(p.x, 3), round(p.y, 3), vx, vy, w_stub, True))
                     bga_vias.append(ViaSpec(net, vx, vy, eff_od, eff_dr, True))
                     used_via_xy.append((vx, vy, eff_od, eff_dr, net))
+                    _record_dropped_via(vx, vy, eff_od, eff_dr, net, ball, eff_role, target_lid)
                     if eff_role == "gnd":
                         gnd_via_rc.add((ball.row_idx, ball.col_idx))
                     if eff_role in {"gnd", "pwr"}:
@@ -1299,6 +1698,7 @@ def synthesize_bga_fanout(
                 warnings.append(
                     f"{bga.designator}.{p.num} ({net}): could not fit {eff_od:.1f}/{eff_dr:.1f} mil dogbone via at {bga.pitch_mm:.2f} mm pitch."
                 )
+                _record_unselected_ball(ball, eff_role, "dogbone_via_blocked_not_committed", target_lid)
 
         # Self-audit zero shorts / zero overlaps inside this BGA footprint
         integrity_issues = _check_fanout_integrity(
@@ -1321,6 +1721,7 @@ def synthesize_bga_fanout(
         total_gnd_pwr_vias += bga_gp_vias
         total_sig_vias += bga_sig_vias
         total_gnd_bridges += bga_gnd_bridges
+        total_released_bridges += bga_released_bridges
         array_reports.append(
             {
                 "designator": bga.designator,
@@ -1340,11 +1741,17 @@ def synthesize_bga_fanout(
                 "nc_skipped": bga_nc,
                 "xtal_skipped": bga_xtal,
                 "gnd_shared_via_bridges": bga_gnd_bridges,
+                "released_shared_via_bridges": bga_released_bridges,
                 "inner_signal_layers": inner_sig_layers,
                 "integrity_issues": integrity_issues,
             }
         )
 
+    via_occupancy = {
+        "committed_vias": committed_occ,
+        "predicted_vias": predicted_occ,
+        "unselected_vias": unselected_occ,
+    }
     return {
         "ok": all_ok,
         "arrays": array_reports,
@@ -1352,6 +1759,7 @@ def synthesize_bga_fanout(
         "vias": all_vias,
         "layer_assignments": layer_assignments,
         "vippo_pad_keys": vippo_pad_keys,
+        "via_occupancy": via_occupancy,
         "warnings": warnings,
         "stats": {
             "bga_count": len(bga_arrays),
@@ -1363,6 +1771,10 @@ def synthesize_bga_fanout(
             "nc_skipped": total_nc,
             "xtal_skipped": total_xtal,
             "gnd_shared_via_bridges": total_gnd_bridges,
+            "released_shared_via_bridges": total_released_bridges,
+            "committed_vias_count": len(committed_occ),
+            "predicted_vias_count": len(predicted_occ),
+            "unselected_vias_count": len(unselected_occ),
         },
     }
 
@@ -1383,6 +1795,10 @@ def plan_bga_bus_escape_portals(
     exclude_nets: set[str] | None = None,
     min_bus_nets: int = 2,
     moat_offset_mil: float | None = None,
+    diff_pair_mates: Mapping[str, str] | None = None,
+    preferred_exit_edges: Mapping[str, str] | None = None,
+    preferred_bus_layers: Mapping[str, int] | None = None,
+    target_bga_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """Fan BGA functional bus nets out on a single inner layer through `0.5 * pitch` midpoint channels to ordered perimeter portals.
 
@@ -1392,18 +1808,34 @@ def plan_bga_bus_escape_portals(
     bus via escapes through an unclaimed `0.5 * pitch_mil` (`12.795 mil` on `0.65 mm` BGA) inter-via
     channel at `3.5-4.0 mil` width to an ordered perimeter portal just outside the BGA moat so
     `river_router.route_master_bus_rivers()` can launch zero-crossover parallel bus ribbons directly!
+
+    D006 Contract:
+      - `portals_by_net` and `portals_list_by_net` return `BgaPortalEntry` objects that unpack cleanly
+        as legacy `(layer_id, x, y)` 3-tuples while exposing structured metadata (`x`, `y`, `layer_id`,
+        `exit_edge`, `order_index`, `bus_group`, `bga_ref`, `ball_num`, `is_diff_leg`, `diff_mate`).
+      - `portal_metadata_by_net` and `portal_metadata_list_by_net` expose pure JSON dicts.
+      - `congestion_feedback` reports channel deficits, crossing/inversion counts, blockers, and
+        actionable upstream recommendations (`rotate_part` / `move_part` / `change_fanout_edge` / `change_layer`).
     """
     cu_layers = active_copper_layers(pcb)
     layer_count = len(cu_layers)
-    bga_arrays = detect_bga_arrays(pcb)
+    bga_arrays_all = detect_bga_arrays(pcb)
+    bga_arrays = (
+        [b for b in bga_arrays_all if b.designator in target_bga_refs]
+        if target_bga_refs is not None
+        else bga_arrays_all
+    )
     if not bga_arrays or layer_count < 6:
         return {
             "ok": True,
             "portals": [],
             "portals_by_net": {},
             "portals_list_by_net": {},
+            "portal_metadata_by_net": {},
+            "portal_metadata_list_by_net": {},
             "tracks": [],
             "bus_groups": [],
+            "congestion_feedback": [],
             "stats": {
                 "portals_created": 0,
                 "tracks_added": 0,
@@ -1421,14 +1853,18 @@ def plan_bga_bus_escape_portals(
     crystal_nets_upper = _collect_crystal_nets(pcb)
     excluded = {n.strip() for n in (exclude_nets or ()) if n}
     assigned_in = dict(layer_assignments or {})
+    pref_edges = {str(k): str(v).strip().upper() for k, v in (preferred_exit_edges or {}).items() if str(v).strip().upper() in {"E", "W", "N", "S"}}
+    pref_layers = {str(k): int(v) for k, v in (preferred_bus_layers or {}).items() if int(v) in inner_sig_set}
+    all_pcb_nets = sorted({n for n in pcb.nets if n} | {p.net for c in pcb.components.values() for p in c.pads if p.net})
+    dp_mates_resolved = infer_diff_pair_mates(all_pcb_nets, explicit_mates=diff_pair_mates)
     bx_bd0, by_bd0, bx_bd1, by_bd1 = pcb.board_bbox
     edge_guard = 18.0
 
     # Global cross-BGA bus-group layer plan (splits wide >= 20-net DDR channels into B0/B1/CA byte-lanes
     # and guarantees dual-BGA partners like U1 <-> U2/U3/U4 always emerge on the EXACT same inner signal layer!)
-    large_ddr_groups = _detect_large_ddr_groups(bga_arrays, excluded, crystal_nets_upper)
+    large_ddr_groups = _detect_large_ddr_groups(bga_arrays_all, excluded, crystal_nets_upper)
     global_group_layers = _plan_global_bga_bus_layers(
-        bga_arrays,
+        bga_arrays_all,
         layer_count=layer_count,
         inner_sig_layers=inner_sig_layers,
         excluded=excluded,
@@ -1437,8 +1873,10 @@ def plan_bga_bus_escape_portals(
         large_ddr_groups=large_ddr_groups,
         min_balls=min_bus_nets,
     )
-    # Lock canonical layer per bus group across ALL BGAs once resolved
+    # Lock canonical layer per bus group across ALL BGAs once resolved (honoring explicit preferred_bus_layers!)
     locked_group_lid: dict[str, int] = dict(global_group_layers)
+    for k_pl, lid_pl in pref_layers.items():
+        locked_group_lid[k_pl] = lid_pl
 
     # Index external component pads per net (for dominant exit-edge selection)
     ext_pads_by_net: dict[str, list[tuple[str, PcbPad]]] = collections.defaultdict(list)
@@ -1462,8 +1900,10 @@ def plan_bga_bus_escape_portals(
 
     emitted_tracks: list[TrackSpec] = []
     portals_out: list[BgaBusPortal] = []
-    portals_by_net: dict[str, tuple[int, float, float]] = {}
-    portals_list_by_net: dict[str, list[tuple[int, float, float]]] = {}
+    portals_by_net: dict[str, BgaPortalEntry] = {}
+    portals_list_by_net: dict[str, list[BgaPortalEntry]] = {}
+    portal_metadata_by_net: dict[str, dict[str, Any]] = {}
+    portal_metadata_list_by_net: dict[str, list[dict[str, Any]]] = {}
     bus_group_reports: list[dict[str, Any]] = []
     occupied_layer_counts: dict[int, int] = collections.Counter()
 
@@ -1692,8 +2132,15 @@ def plan_bga_bus_escape_portals(
 
             # On fine-pitch <=0.55 mm BGAs where internal alleys are narrower than a trace, also consider
             # the closest perimeter edge if the destination-facing edge can't escape at least half the balls.
-            edge_try_list = [primary_edge]
-            if p_mil < 22.0 and d_edges[0][1] != primary_edge:
+            explicit_edge = (
+                pref_edges.get(f"{bga.designator}:{bgrp}")
+                or pref_edges.get(bgrp)
+                or pref_edges.get(bga.designator)
+            )
+            edge_try_list = [explicit_edge] if explicit_edge else [primary_edge]
+            if explicit_edge and primary_edge != explicit_edge:
+                edge_try_list.append(primary_edge)
+            if p_mil < 22.0 and d_edges[0][1] not in edge_try_list:
                 edge_try_list.append(d_edges[0][1])
 
             best_edge_result: tuple[int, str, float, float, list[BgaBusPortal], list[TrackSpec], list[float]] | None = None
@@ -1943,6 +2390,7 @@ def plan_bga_bus_escape_portals(
                                     trial_tracks.append(sg)
                                 trial_used_lats.append(ch_lat)
                                 p_xy_final = raw_pts[-1]
+                                d_mate_p = dp_mates_resolved.get(net)
                                 placed_portal = BgaBusPortal(
                                     bga_designator=bga.designator,
                                     bus_group=bgrp,
@@ -1954,6 +2402,10 @@ def plan_bga_bus_escape_portals(
                                     lane_order=lane_i,
                                     ring_depth=ball.ring_depth,
                                     tracks=segs,
+                                    ball_num=ball.pad.num,
+                                    order_index=lane_i,
+                                    is_diff_leg=bool(d_mate_p),
+                                    diff_mate=d_mate_p,
                                 )
                                 trial_portals.append(placed_portal)
                                 break
@@ -1962,34 +2414,44 @@ def plan_bga_bus_escape_portals(
                     if placed_portal is None:
                         unescaped_for_astar.append((lane_i, ball, via, pref_lat))
 
-                # Path C: Half-Pitch BGA Channel-Grid A* Escape for any remaining obstructed balls!
-                # Routes strictly along the `(x_mids, y_mids)` inter-via channel graph (weaving cleanly
-                # through empty DRAM center spines or around sibling escape tracks) while staying inside
-                # a bounded lateral band around the bus group so unrelated diff-pair corners stay clear!
+                # Path C: Half-Pitch (+ Empty-Ball Full-Pitch on fine-pitch BGAs) Channel-Grid A* Escape!
+                # Routes strictly along the inter-via channel graph (weaving through empty DRAM center spines,
+                # depopulated NC ball sites on fine-pitch 0.50mm BGAs, or around sibling escape tracks) while
+                # staying inside a bus-width-proportional lateral band so unrelated diff-pair corners stay clear!
                 if unescaped_for_astar and len(x_mids) >= 2 and len(y_mids) >= 2:
-                    gx_vals = sorted(x_mids)
-                    gy_vals = sorted(y_mids)
+                    if p_mil < 23.0:
+                        gx_vals = sorted({round(v, 3) for v in (*x_mids, *xs_cols)})
+                        gy_vals = sorted({round(v, 3) for v in (*y_mids, *ys_rows)})
+                    else:
+                        gx_vals = sorted(x_mids)
+                        gy_vals = sorted(y_mids)
                     nx_g, ny_g = len(gx_vals), len(gy_vals)
                     goal_xi = (nx_g - 1) if cand_edge == "E" else (0 if cand_edge == "W" else -1)
                     goal_yi = (ny_g - 1) if cand_edge == "N" else (0 if cand_edge == "S" else -1)
                     goal_ax = gx_vals[goal_xi] if is_horiz_exit else gy_vals[goal_yi]
-                    band_margin = 5.5 * p_mil if bga.ball_count <= 260 else 3.5 * p_mil
+                    base_bm = 6.0 if bga.ball_count <= 260 else 4.5
+                    band_margin = max(base_bm, 0.60 * len(items)) * p_mil
                     band_lo = min(local_lats) - band_margin
                     band_hi = max(local_lats) + band_margin
+                    near_k = 5 if p_mil < 23.0 else 2
+                    seed_span = p_mil * (1.15 if p_mil < 23.0 else 0.9)
+                    max_exp = 1600 if p_mil < 23.0 else 900
 
                     for lane_i, ball, via, pref_lat in unescaped_for_astar:
                         net = ball.pad.net
                         v_pt = (round(via.x, 3), round(via.y, 3))
-                        # Identify the up-to-4 surrounding half-pitch channel intersections
-                        xi_near = sorted(range(nx_g), key=lambda i_x: abs(gx_vals[i_x] - via.x))[:2]
-                        yi_near = sorted(range(ny_g), key=lambda i_y: abs(gy_vals[i_y] - via.y))[:2]
+                        # Identify surrounding channel intersections (and orthogonal empty NC ball sites on fine-pitch BGAs)
+                        xi_near = sorted(range(nx_g), key=lambda i_x: abs(gx_vals[i_x] - via.x))[:near_k]
+                        yi_near = sorted(range(ny_g), key=lambda i_y: abs(gy_vals[i_y] - via.y))[:near_k]
                         pq_c: list[tuple[float, float, int, int, int]] = []
                         g_cost_c: dict[tuple[int, int, int], float] = {}
                         parent_c: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
                         for xi0 in xi_near:
                             for yi0 in yi_near:
                                 sx0, sy0 = gx_vals[xi0], gy_vals[yi0]
-                                if abs(sx0 - via.x) > p_mil * 0.9 or abs(sy0 - via.y) > p_mil * 0.9:
+                                if abs(sx0 - via.x) > seed_span or abs(sy0 - via.y) > seed_span:
+                                    continue
+                                if math.hypot(sx0 - v_pt[0], sy0 - v_pt[1]) < 0.25:
                                     continue
                                 if not _inner_seg_clear(v_pt[0], v_pt[1], sx0, sy0, target_lid, esc_w, net):
                                     continue
@@ -2007,7 +2469,7 @@ def plan_bga_bus_escape_portals(
                         expanded_c = 0
                         edge_clear_cache: dict[tuple[int, int, int, int], bool] = {}
 
-                        while pq_c and expanded_c < 900:
+                        while pq_c and expanded_c < max_exp:
                             _fc, gc, cx_i, cy_i, cdir = heapq.heappop(pq_c)
                             st_c = (cx_i, cy_i, cdir)
                             if gc > g_cost_c.get(st_c, math.inf) + 1e-6:
@@ -2108,6 +2570,7 @@ def plan_bga_bus_escape_portals(
                                     trial_existing_on_lid.append(sg)
                                     trial_tracks.append(sg)
                                 trial_used_lats.append(found_lat)
+                                d_mate_c = dp_mates_resolved.get(net)
                                 trial_portals.append(
                                     BgaBusPortal(
                                         bga_designator=bga.designator,
@@ -2120,6 +2583,10 @@ def plan_bga_bus_escape_portals(
                                         lane_order=lane_i,
                                         ring_depth=ball.ring_depth,
                                         tracks=segs_c,
+                                        ball_num=ball.pad.num,
+                                        order_index=lane_i,
+                                        is_diff_leg=bool(d_mate_c),
+                                        diff_mate=d_mate_c,
                                     )
                                 )
 
@@ -2135,12 +2602,33 @@ def plan_bga_bus_escape_portals(
                 existing_tracks_by_layer[target_lid].extend(commit_trks)
                 emitted_tracks.extend(commit_trks)
                 used_portal_lats_by_edge_lid[(exit_edge, target_lid)].extend(new_lats)
-                for bp_c in group_portals:
-                    portals_out.append(bp_c)
-                    p_tuple = (target_lid, bp_c.portal_xy[0], bp_c.portal_xy[1])
-                    portals_by_net.setdefault(bp_c.net, p_tuple)
-                    portals_list_by_net.setdefault(bp_c.net, []).append(p_tuple)
                 group_portals.sort(key=lambda bp: bp.portal_xy[0] * tx + bp.portal_xy[1] * ty)
+                ordered_group_portals: list[BgaBusPortal] = []
+                for ord_idx, bp_raw in enumerate(group_portals):
+                    bp_c = BgaBusPortal(
+                        bga_designator=bp_raw.bga_designator,
+                        bus_group=bp_raw.bus_group,
+                        net=bp_raw.net,
+                        layer_id=bp_raw.layer_id,
+                        portal_xy=bp_raw.portal_xy,
+                        via_xy=bp_raw.via_xy,
+                        exit_edge=bp_raw.exit_edge,
+                        lane_order=bp_raw.lane_order,
+                        ring_depth=bp_raw.ring_depth,
+                        tracks=bp_raw.tracks,
+                        ball_num=bp_raw.ball_num,
+                        order_index=ord_idx,
+                        is_diff_leg=bp_raw.is_diff_leg,
+                        diff_mate=bp_raw.diff_mate,
+                    )
+                    ordered_group_portals.append(bp_c)
+                    portals_out.append(bp_c)
+                    p_entry = bp_c.to_portal_entry()
+                    p_meta = p_entry.to_dict()
+                    portals_by_net.setdefault(bp_c.net, p_entry)
+                    portals_list_by_net.setdefault(bp_c.net, []).append(p_entry)
+                    portal_metadata_by_net.setdefault(bp_c.net, p_meta)
+                    portal_metadata_list_by_net.setdefault(bp_c.net, []).append(p_meta)
                 occupied_layer_counts[target_lid] += 1
                 bus_group_reports.append(
                     {
@@ -2148,11 +2636,14 @@ def plan_bga_bus_escape_portals(
                         "bus_group": bgrp,
                         "layer_id": target_lid,
                         "exit_edge": exit_edge,
-                        "escaped_count": len(group_portals),
+                        "escaped_count": len(ordered_group_portals),
                         "total_bus_vias": len(items),
+                        "channel_margin": len(ordered_group_portals) - len(items),
                         "trace_width_mil": esc_w,
-                        "nets": [bp.net for bp in group_portals],
-                        "portals": [list(bp.portal_xy) for bp in group_portals],
+                        "nets": [bp.net for bp in ordered_group_portals],
+                        "ball_nums": [bp.ball_num for bp in ordered_group_portals],
+                        "portals": [list(bp.portal_xy) for bp in ordered_group_portals],
+                        "portal_metadata": [bp.to_metadata_dict() for bp in ordered_group_portals],
                     }
                 )
 
@@ -2160,19 +2651,1320 @@ def plan_bga_bus_escape_portals(
     dual_bga_same_layer = sum(
         1 for plist in portals_list_by_net.values() if len(plist) >= 2 and len({p[0] for p in plist}) == 1
     )
+    congestion_feedback = _build_bus_congestion_feedback(
+        pcb,
+        bga_arrays=bga_arrays,
+        bus_group_reports=bus_group_reports,
+        portals_list_by_net=portals_list_by_net,
+        ext_pads_by_net=ext_pads_by_net,
+    )
 
     return {
         "ok": True,
         "portals": portals_out,
         "portals_by_net": portals_by_net,
         "portals_list_by_net": portals_list_by_net,
+        "portal_metadata_by_net": portal_metadata_by_net,
+        "portal_metadata_list_by_net": portal_metadata_list_by_net,
         "tracks": emitted_tracks,
         "bus_groups": bus_group_reports,
+        "congestion_feedback": congestion_feedback,
         "stats": {
             "portals_created": len(portals_out),
             "tracks_added": len(emitted_tracks),
             "bus_groups_count": len(bus_group_reports),
             "dual_bga_matched_nets": dual_bga_matched,
             "dual_bga_same_layer_nets": dual_bga_same_layer,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# D006 Joint Power Decoupling, Via Occupancy & Congestion Feedback Engine (v6.2)
+# ---------------------------------------------------------------------------
+
+_MM_PER_MIL = 0.0254
+
+
+def _segments_strictly_cross(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    d: tuple[float, float],
+) -> bool:
+    def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    return (o1 * o2 < -1e-9) and (o3 * o4 < -1e-9)
+
+
+def _count_flyline_crossings(
+    pairs: Sequence[tuple[str, tuple[float, float], tuple[float, float]]],
+) -> tuple[int, float]:
+    """Return `(strict_crossing_pairs, total_euclidean_length_mm)` across endpoint pairs."""
+    n = len(pairs)
+    crossings = 0
+    total_mil = 0.0
+    for i in range(n):
+        _, a1, a2 = pairs[i]
+        total_mil += math.hypot(a1[0] - a2[0], a1[1] - a2[1])
+        for j in range(i + 1, n):
+            _, b1, b2 = pairs[j]
+            if _segments_strictly_cross(a1, a2, b1, b2):
+                crossings += 1
+    return crossings, round(total_mil * _MM_PER_MIL, 3)
+
+
+def _count_order_inversions(seq_a: Sequence[str], seq_b: Sequence[str]) -> int:
+    """Return minimum pairwise order inversions between two endpoint net orderings (allowing full reversal)."""
+    common = [n for n in seq_a if n in set(seq_b)]
+    if len(common) < 2:
+        return 0
+    pos_b = {n: i for i, n in enumerate(seq_b)}
+    ranks = [pos_b[n] for n in common]
+    inv_fwd = sum(1 for i in range(len(ranks)) for j in range(i + 1, len(ranks)) if ranks[i] > ranks[j])
+    total_pairs = len(ranks) * (len(ranks) - 1) // 2
+    return min(inv_fwd, total_pairs - inv_fwd)
+
+
+def _transform_comp_pt_local(
+    comp: PcbComponent,
+    wx0: float,
+    wy0: float,
+    new_x: float,
+    new_y: float,
+    new_angle: float,
+    new_layer: int | None = None,
+) -> tuple[float, float]:
+    """Transform a point on `comp` to `(new_x, new_y, new_angle, new_layer)` respecting EasyEDA Bottom Y-mirror."""
+    target_l = comp.layer_id if new_layer is None else int(new_layer)
+    if target_l == comp.layer_id:
+        diff = (new_angle - comp.angle) % 360.0
+        dx0, dy0 = wx0 - comp.x, wy0 - comp.y
+        if abs(diff) < 1e-3:
+            return (new_x + dx0, new_y + dy0)
+        rad = math.radians(diff)
+        ca, sa = math.cos(rad), math.sin(rad)
+        return (new_x + dx0 * ca - dy0 * sa, new_y + dx0 * sa + dy0 * ca)
+    rad0 = math.radians(-comp.angle)
+    c0, s0 = math.cos(rad0), math.sin(rad0)
+    dx0, dy0 = wx0 - comp.x, wy0 - comp.y
+    lx = dx0 * c0 - dy0 * s0
+    ly = -(dx0 * s0 + dy0 * c0)
+    rad1 = math.radians(new_angle)
+    c1, s1 = math.cos(rad1), math.sin(rad1)
+    return (new_x + lx * c1 - ly * s1, new_y + lx * s1 + ly * c1)
+
+
+def _evaluate_partner_orientations(
+    src_pts_by_net: Mapping[str, tuple[float, float]],
+    partner_comp: PcbComponent,
+    *,
+    trial_orientations: Sequence[float] = (0.0, 90.0, 180.0, 270.0),
+) -> list[dict[str, Any]]:
+    """Evaluate flyline crossings and total length across candidate orientations of `partner_comp`."""
+    partner_pads_by_net: dict[str, PcbPad] = {}
+    for p in partner_comp.pads:
+        if p.net and p.net in src_pts_by_net and p.net not in partner_pads_by_net:
+            partner_pads_by_net[p.net] = p
+    shared_nets = sorted(partner_pads_by_net)
+    if len(shared_nets) < 2:
+        return []
+    out: list[dict[str, Any]] = []
+    for ang in trial_orientations:
+        pairs: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+        for net in shared_nets:
+            p = partner_pads_by_net[net]
+            tx, ty = _transform_comp_pt_local(
+                partner_comp, p.x, p.y, partner_comp.x, partner_comp.y, float(ang), partner_comp.layer_id
+            )
+            pairs.append((net, src_pts_by_net[net], (tx, ty)))
+        cross, tot_mm = _count_flyline_crossings(pairs)
+        out.append(
+            {
+                "angle": float(ang) % 360.0,
+                "crossing_pairs": cross,
+                "max_pairs": len(shared_nets) * (len(shared_nets) - 1) // 2,
+                "total_wirelength_mm": tot_mm,
+                "shared_nets": len(shared_nets),
+            }
+        )
+    return out
+
+
+def _build_bus_congestion_feedback(
+    pcb: ParsedPcb,
+    *,
+    bga_arrays: Sequence[BgaArrayInfo],
+    bus_group_reports: Sequence[Mapping[str, Any]],
+    portals_list_by_net: Mapping[str, Sequence[BgaPortalEntry]],
+    ext_pads_by_net: Mapping[str, Sequence[tuple[str, PcbPad]]],
+) -> list[dict[str, Any]]:
+    """Synthesize D006 actionable `congestion_feedback` from BGA bus escape capacity, crossings & partner orientation."""
+    bga_by_des = {b.designator: b for b in bga_arrays}
+    feedback: list[dict[str, Any]] = []
+    edge_load_counter: dict[tuple[str, str, int], int] = collections.Counter()
+    for rep in bus_group_reports:
+        edge_load_counter[(str(rep["bga"]), str(rep["exit_edge"]), int(rep["layer_id"]))] += int(
+            rep.get("total_bus_vias", 0)
+        )
+
+    for rep in bus_group_reports:
+        bga_des = str(rep["bga"])
+        bgrp = str(rep["bus_group"])
+        lid = int(rep["layer_id"])
+        exit_edge = str(rep["exit_edge"])
+        req_ch = int(rep.get("total_bus_vias", 0))
+        avail_ch = int(rep.get("escaped_count", 0))
+        nets_esc = list(rep.get("nets") or ())
+        bga = bga_by_des.get(bga_des)
+        if bga is None:
+            continue
+
+        # Gather ALL bus nets belonging to this BGA & group (including unescaped ones!)
+        all_grp_balls: dict[str, BgaBall] = {}
+        for ball in bga.balls:
+            if ball.net_role != "sig" or not ball.pad.net:
+                continue
+            bg_c = classify_bga_bus_group(ball.pad.net)
+            if bg_c is not None and (bgrp == bg_c or bgrp.startswith(f"{bg_c}_")):
+                all_grp_balls.setdefault(ball.pad.net, ball)
+        if not all_grp_balls:
+            for n_e in nets_esc:
+                hit_b = next((b for b in bga.balls if b.pad.net == n_e), None)
+                if hit_b is not None:
+                    all_grp_balls[n_e] = hit_b
+
+        # Find dominant partner component sharing these bus nets
+        partner_counts: dict[str, int] = collections.Counter()
+        for n_g in all_grp_balls:
+            for des_e, _p_e in ext_pads_by_net.get(n_g, ()):
+                if des_e != bga_des:
+                    partner_counts[des_e] += 1
+        partner_ref = partner_counts.most_common(1)[0][0] if partner_counts else ""
+        partner_comp = pcb.components.get(partner_ref) if partner_ref else None
+
+        # Region bbox spans the bus balls + exit moat on this BGA
+        bxs = [b.pad.x for b in all_grp_balls.values()] or [bga.center_x]
+        bys = [b.pad.y for b in all_grp_balls.values()] or [bga.center_y]
+        reg_bbox = [
+            round(min(bxs) - 2.0 * bga.pitch_mil, 2),
+            round(min(bys) - 2.0 * bga.pitch_mil, 2),
+            round(max(bxs) + 2.0 * bga.pitch_mil, 2),
+            round(max(bys) + 2.0 * bga.pitch_mil, 2),
+        ]
+
+        # Compute flyline crossings & portal order inversions against dominant partner
+        crossing_pairs = 0
+        total_wl_mm = 0.0
+        order_inversions = 0
+        orient_evals: list[dict[str, Any]] = []
+        if partner_comp is not None:
+            src_pts = {n_g: (b_g.pad.x, b_g.pad.y) for n_g, b_g in all_grp_balls.items()}
+            orient_evals = _evaluate_partner_orientations(src_pts, partner_comp)
+            cur_ang = float(partner_comp.angle) % 360.0
+            cur_eval = min(orient_evals, key=lambda e: abs(((e["angle"] - cur_ang + 180.0) % 360.0) - 180.0), default=None)
+            if cur_eval is not None:
+                crossing_pairs = int(cur_eval["crossing_pairs"])
+                total_wl_mm = float(cur_eval["total_wirelength_mm"])
+            # Order inversions between escaped portals on this BGA and partner portals/pads
+            if len(nets_esc) >= 2:
+                is_h = exit_edge in {"E", "W"}
+                partner_lats: list[tuple[float, str]] = []
+                for n_e in nets_esc:
+                    plist_n = portals_list_by_net.get(n_e, ())
+                    partner_p = next((pe for pe in plist_n if pe.bga_ref == partner_ref), None)
+                    if partner_p is not None:
+                        p_is_h = partner_p.exit_edge in {"E", "W"}
+                        partner_lats.append((partner_p.y if p_is_h else partner_p.x, n_e))
+                    else:
+                        pp = next((p for p in partner_comp.pads if p.net == n_e), None)
+                        if pp is not None:
+                            partner_lats.append((pp.y if is_h else pp.x, n_e))
+                partner_lats.sort(key=lambda t: t[0])
+                order_inversions = _count_order_inversions(nets_esc, [t[1] for t in partner_lats])
+
+        # Identify concrete blockers & suggested upstream action
+        blockers: list[dict[str, Any]] = []
+        unescaped_nets = sorted(set(all_grp_balls) - set(nets_esc))
+        if unescaped_nets:
+            blockers.append(
+                {
+                    "kind": "channel_deficit",
+                    "missing_nets": unescaped_nets,
+                    "deficit": max(0, req_ch - avail_ch),
+                    "bga_pitch_mm": bga.pitch_mm,
+                }
+            )
+        if partner_comp is not None and crossing_pairs >= 4:
+            blockers.append(
+                {
+                    "kind": "endpoint_crossing",
+                    "partner_ref": partner_ref,
+                    "partner_angle": round(float(partner_comp.angle) % 360.0, 1),
+                    "crossing_pairs": crossing_pairs,
+                    "order_inversions": order_inversions,
+                }
+            )
+
+        # Check if rotating the partner significantly improves crossings/wirelength
+        best_rot: dict[str, Any] | None = None
+        if partner_comp is not None and orient_evals:
+            best_rot = min(orient_evals, key=lambda e: (e["crossing_pairs"], e["total_wirelength_mm"]))
+        rot_improves = (
+            best_rot is not None
+            and partner_comp is not None
+            and abs(((best_rot["angle"] - (float(partner_comp.angle) % 360.0) + 180.0) % 360.0) - 180.0) >= 45.0
+            and (
+                best_rot["crossing_pairs"] <= crossing_pairs - 3
+                or (best_rot["crossing_pairs"] < crossing_pairs and best_rot["total_wirelength_mm"] < total_wl_mm * 0.92)
+            )
+        )
+
+        # Check if exit edge faces away from dominant partner
+        edge_faces_away = False
+        ideal_edge = exit_edge
+        if partner_comp is not None:
+            dx_p = partner_comp.x - bga.center_x
+            dy_p = partner_comp.y - bga.center_y
+            ideal_edge = ("E" if dx_p >= 0 else "W") if abs(dx_p) >= abs(dy_p) else ("N" if dy_p >= 0 else "S")
+            if ideal_edge != exit_edge:
+                edge_faces_away = True
+                blockers.append(
+                    {
+                        "kind": "non_facing_exit_edge",
+                        "current_exit_edge": exit_edge,
+                        "ideal_exit_edge": ideal_edge,
+                        "partner_ref": partner_ref,
+                    }
+                )
+
+        # Determine actionable upstream recommendation
+        suggested_action = "none"
+        action_detail: dict[str, Any] = {}
+        severity = "LOW"
+        if rot_improves and best_rot is not None and partner_comp is not None:
+            suggested_action = "rotate_part"
+            severity = "HIGH" if (crossing_pairs >= 8 or avail_ch < req_ch) else "MEDIUM"
+            action_detail = {
+                "target_ref": partner_ref,
+                "current_angle": round(float(partner_comp.angle) % 360.0, 1),
+                "recommended_angle": best_rot["angle"],
+                "current_crossings": crossing_pairs,
+                "recommended_crossings": best_rot["crossing_pairs"],
+                "current_wirelength_mm": total_wl_mm,
+                "recommended_wirelength_mm": best_rot["total_wirelength_mm"],
+            }
+        elif avail_ch < req_ch and edge_faces_away:
+            suggested_action = "change_fanout_edge"
+            severity = "HIGH"
+            action_detail = {
+                "target_ref": bga_des,
+                "bus_group": bgrp,
+                "current_exit_edge": exit_edge,
+                "recommended_exit_edge": ideal_edge,
+            }
+        elif avail_ch < req_ch and edge_load_counter[(bga_des, exit_edge, lid)] > req_ch:
+            suggested_action = "change_layer"
+            severity = "HIGH"
+            action_detail = {
+                "target_ref": bga_des,
+                "bus_group": bgrp,
+                "current_layer_id": lid,
+                "co_edge_load": edge_load_counter[(bga_des, exit_edge, lid)],
+            }
+        elif avail_ch < req_ch:
+            suggested_action = "move_part" if partner_ref else "change_fanout_edge"
+            severity = "MEDIUM"
+            action_detail = {
+                "target_ref": partner_ref or bga_des,
+                "bus_group": bgrp,
+                "deficit": req_ch - avail_ch,
+            }
+        elif order_inversions >= 4:
+            suggested_action = "rotate_part" if partner_ref else "change_fanout_edge"
+            severity = "MEDIUM"
+            action_detail = {
+                "target_ref": partner_ref or bga_des,
+                "order_inversions": order_inversions,
+            }
+
+        if blockers or suggested_action != "none":
+            feedback.append(
+                {
+                    "interface": bgrp,
+                    "bga_ref": bga_des,
+                    "partner_ref": partner_ref,
+                    "region_bbox_mil": reg_bbox,
+                    "layer_id": lid,
+                    "exit_edge": exit_edge,
+                    "required_channels": req_ch,
+                    "available_channels": avail_ch,
+                    "channel_margin": avail_ch - req_ch,
+                    "crossing_pairs": crossing_pairs,
+                    "order_inversions": order_inversions,
+                    "total_wirelength_mm": total_wl_mm,
+                    "blockers": blockers,
+                    "severity": severity,
+                    "suggested_upstream_action": suggested_action,
+                    "action_detail": action_detail,
+                }
+            )
+    return feedback
+
+
+def _cap_transformed_geometry(
+    comp: PcbComponent,
+    cx: float,
+    cy: float,
+    angle: float,
+    layer_id: int,
+    *,
+    body_local_mil: tuple[float, float, float, float] | None = None,
+) -> tuple[tuple[float, float, float, float], list[tuple[str, str, float, float, float, float, float, float]]]:
+    """Return `(world_bbox, pad_rects)` where each pad rect is `(num, net, x1, y1, x2, y2, px, py)`."""
+    rot90 = int(round(abs(angle - comp.angle))) % 180 == 90
+    xs: list[float] = []
+    ys: list[float] = []
+    b0 = comp.bbox
+    for bx_c, by_c in ((b0[0], b0[1]), (b0[2], b0[1]), (b0[2], b0[3]), (b0[0], b0[3])):
+        tx, ty = _transform_comp_pt_local(comp, bx_c, by_c, cx, cy, angle, layer_id)
+        xs.append(tx)
+        ys.append(ty)
+    if body_local_mil is not None:
+        lx1, ly1, lx2, ly2 = body_local_mil
+        rad = math.radians(angle)
+        ca, sa = math.cos(rad), math.sin(rad)
+        for lx, ly_raw in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
+            ly = -ly_raw if layer_id == 2 else ly_raw
+            xs.append(cx + lx * ca - ly * sa)
+            ys.append(cy + lx * sa + ly * ca)
+
+    pad_rects: list[tuple[str, str, float, float, float, float, float, float]] = []
+    for p in comp.pads:
+        px, py = _transform_comp_pt_local(comp, p.x, p.y, cx, cy, angle, layer_id)
+        pw, ph = (p.height, p.width) if rot90 else (p.width, p.height)
+        x1, y1, x2, y2 = px - 0.5 * pw, py - 0.5 * ph, px + 0.5 * pw, py + 0.5 * ph
+        xs.extend((x1, x2))
+        ys.extend((y1, y2))
+        pad_rects.append((p.num, p.net or "", x1, y1, x2, y2, px, py))
+    return ((min(xs), min(ys), max(xs), max(ys)), pad_rects)
+
+
+def _can_l1_bridge_released_set(
+    released_rcs: set[tuple[int, int]],
+    all_net_rcs: set[tuple[int, int]],
+    *,
+    min_committed_count: int = 1,
+) -> bool:
+    """Verify via 4-connected BFS that every ball in `released_rcs` reaches >= 1 remaining committed ball on L1."""
+    committed = all_net_rcs - released_rcs
+    if len(committed) < min_committed_count:
+        return False
+    if not released_rcs:
+        return True
+    q: collections.deque[tuple[int, int]] = collections.deque(committed)
+    visited: set[tuple[int, int]] = set(committed)
+    while q:
+        r, c = q.popleft()
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nr, nc = r + dr, c + dc
+            if (nr, nc) in released_rcs and (nr, nc) not in visited:
+                visited.add((nr, nc))
+                q.append((nr, nc))
+    return released_rcs.issubset(visited)
+
+
+def _cap_p4_min_dam_against_vias(
+    pad_rects: Sequence[tuple[str, str, float, float, float, float, float, float]],
+    vias: Sequence[Any],
+    *,
+    min_smd_via_dam_mil: float = 5.5,
+    foreign_via_clearance_mil: float = 4.0,
+) -> tuple[bool, float, dict[str, Any] | None]:
+    """Strictly verify ordinary SMD P4 solder-mask dam & foreign via clearance on EVERY pad."""
+    min_dam = float("inf")
+    worst_blocker: dict[str, Any] | None = None
+    for pnum, pnet, x1, y1, x2, y2, px, py in pad_rects:
+        for v in vias:
+            vx = float(v["x"]) if isinstance(v, Mapping) else float(v.x)
+            vy = float(v["y"]) if isinstance(v, Mapping) else float(v.y)
+            if abs(vx - px) > 90.0 or abs(vy - py) > 90.0:
+                continue
+            vd = float(v["via_d"]) if isinstance(v, Mapping) else float(v.via_d)
+            vnet = str(v["net"]) if isinstance(v, Mapping) else str(v.net or "")
+            edge_d = _pt_rect_dist(vx, vy, x1, y1, x2, y2)
+            dam = edge_d - 0.5 * vd
+            if dam < min_dam:
+                min_dam = dam
+            same_net = bool(pnet and vnet and pnet == vnet)
+            req = min_smd_via_dam_mil if same_net else max(foreign_via_clearance_mil, min_smd_via_dam_mil)
+            if dam < req - 1e-4:
+                worst_blocker = {
+                    "blocker_type": "pad_p4_tombstone" if same_net else "foreign_via_clearance",
+                    "pad_num": pnum,
+                    "pad_net": pnet,
+                    "via_net": vnet,
+                    "via_xy_mil": [round(vx, 2), round(vy, 2)],
+                    "dam_mil": round(dam, 3),
+                    "required_dam_mil": round(req, 3),
+                }
+                return (False, round(min_dam, 3), worst_blocker)
+    return (True, round(min_dam if math.isfinite(min_dam) else 999.0, 3), None)
+
+
+def plan_bga_power_decoupling_and_escape(
+    pcb: ParsedPcb,
+    *,
+    bga_ref: str | None = None,
+    power_domains: Sequence[str] | None = None,
+    signal_interfaces: Sequence[str] | None = None,
+    bga_vippo: bool | None = None,
+    trace_width_mil: float = 3.5,
+    clearance_mil: float = 3.5,
+    via_od_mil: float | None = None,
+    via_drill_mil: float | None = None,
+    min_smd_via_dam_mil: float = 5.5,
+    min_hole_gap_mil: float | None = None,
+    routing_layers: tuple[int, ...] = (),
+    plane_layers: tuple[int, ...] = (),
+    exclude_nets: set[str] | None = None,
+    diff_pair_mates: Mapping[str, str] | None = None,
+    body_outlines_mil: Mapping[str, tuple[float, float, float, float]] | None = None,
+    preferred_exit_edges: Mapping[str, str] | None = None,
+    preferred_bus_layers: Mapping[str, int] | None = None,
+    target_bga_refs: set[str] | None = None,
+    allow_pocket_release: bool = True,
+    max_caps_per_domain: int | None = None,
+    candidate_id: str = "joint_v62",
+) -> dict[str, Any]:
+    """Jointly solve BGA power-domain local decoupling, power/GND via selection, return paths, and signal escape.
+
+    Within ONE coherent candidate:
+      1. Separates `committed_vias` (hard real occupancy), `predicted_vias` (speculative), and
+         `unselected_vias` (NC balls, Ring-0 outer escapes, and L1-bridged shared power/GND pocket balls
+         that are legally released and NEVER block backside decoupling or neighboring layouts).
+      2. Protects ALL signal balls and signal escape channels (power decoupling pockets NEVER steal
+         signal vias or block high-speed bus alleys).
+      3. Strictly enforces ordinary SMD pad P4 (`dam >= min_smd_via_dam_mil`), hole/cutout clearances,
+         and true entity-body assembly rules on every backside decoupling capacitor.
+      4. Returns full D006 contract fields: `via_occupancy`, `decoupling_report`, `congestion_feedback`,
+         `portals_by_net`, `portals_list_by_net`, `portal_metadata_by_net`, `tracks`, `vias`, `placements`.
+    """
+    bga_arrays_all = detect_bga_arrays(pcb)
+    if not bga_arrays_all:
+        return {
+            "ok": True,
+            "bga_ref": "",
+            "via_occupancy": {"committed_vias": [], "predicted_vias": [], "unselected_vias": []},
+            "decoupling_report": {"domains": {}, "worst_domain": None, "rejected_candidates": [], "p4_all_caps_clean": True},
+            "congestion_feedback": [],
+            "portals": [],
+            "portals_by_net": {},
+            "portals_list_by_net": {},
+            "portal_metadata_by_net": {},
+            "portal_metadata_list_by_net": {},
+            "tracks": [],
+            "vias": [],
+            "layer_assignments": {},
+            "vippo_pad_keys": set(),
+            "placements": {},
+            "bus_groups": [],
+            "warnings": [],
+            "stats": {},
+        }
+
+    if bga_ref and any(b.designator == bga_ref for b in bga_arrays_all):
+        primary_bga = next(b for b in bga_arrays_all if b.designator == bga_ref)
+    else:
+        primary_bga = max(bga_arrays_all, key=lambda b: (b.ball_count, b.designator))
+
+    cu_layers = active_copper_layers(pcb)
+    layer_count = len(cu_layers)
+    is_6plus = layer_count >= 6
+    default_od = 14.0 if is_6plus else 24.2
+    default_dr = 8.0 if is_6plus else 12.1
+    eff_od = float(via_od_mil) if via_od_mil is not None else default_od
+    eff_dr = float(via_drill_mil) if via_drill_mil is not None else default_dr
+    mode = select_bga_fanout_mode(primary_bga, layer_count, bga_vippo=bga_vippo)
+    if mode == "vippo" and (primary_bga.pitch_mil - eff_od) < 3.5:
+        eff_od = round(max(10.0, primary_bga.pitch_mil - 4.0), 2)
+        eff_dr = round(min(eff_dr, max(4.0, eff_od - 4.0)), 2)
+
+    via_r = 0.5 * eff_od
+    opp_lid = 2 if primary_bga.layer_id == 1 else 1
+    body_map = dict(body_outlines_mil or {})
+    bx_bd0, by_bd0, bx_bd1, by_bd1 = pcb.board_bbox
+    edge_guard = 16.0
+    hole_boxes = list(pcb.cutouts) + list(pcb.footprint_holes)
+
+    # Identify partner BGAs sharing requested signal interfaces so dual-BGA portals stay synchronized
+    eff_bga_refs: set[str] | None = set(target_bga_refs) if target_bga_refs is not None else None
+    if eff_bga_refs is None and signal_interfaces:
+        iface_uppers = tuple(str(s).strip().upper() for s in signal_interfaces if str(s).strip())
+        matched_refs = {primary_bga.designator}
+        for arr in bga_arrays_all:
+            if arr.designator == primary_bga.designator:
+                continue
+            if any(
+                b.pad.net and any(iu in b.pad.net.upper() for iu in iface_uppers)
+                for b in arr.balls
+            ):
+                matched_refs.add(arr.designator)
+        eff_bga_refs = matched_refs
+
+    # Group primary BGA balls by net & grid coordinates
+    balls_by_rc: dict[tuple[int, int], BgaBall] = {(b.row_idx, b.col_idx): b for b in primary_bga.balls}
+    net_rcs: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
+    for b in primary_bga.balls:
+        if b.pad.net and b.net_role != "nc":
+            net_rcs[b.pad.net].add((b.row_idx, b.col_idx))
+
+    # Discover target power domains on primary BGA
+    if power_domains is not None:
+        domain_list = [str(d).strip() for d in power_domains if str(d).strip() and str(d).strip() in net_rcs]
+    else:
+        domain_list = sorted(
+            {
+                b.pad.net
+                for b in primary_bga.balls
+                if b.net_role == "pwr" and b.pad.net and len(net_rcs.get(b.pad.net, ())) >= 2
+            },
+            key=lambda n: (-len(net_rcs[n]), n),
+        )
+
+    # Discover 2-pin SMD decoupling capacitors for each domain
+    domain_caps: dict[str, list[PcbComponent]] = {}
+    all_target_cap_refs: set[str] = set()
+    for dom in domain_list:
+        caps_d: list[PcbComponent] = []
+        for ref, comp in sorted(pcb.components.items()):
+            if not ref.upper().startswith("C") or len(comp.pads) != 2:
+                continue
+            if any(p.hole_d > 0.1 or p.layer_id == 12 for p in comp.pads):
+                continue
+            pnets = [p.net or "" for p in comp.pads]
+            if dom in pnets and any(GND_NET_RE.match(pn) for pn in pnets):
+                caps_d.append(comp)
+                all_target_cap_refs.add(ref)
+        # Small HF caps (0201 -> 0402 -> 0603) claim tight belly pockets first!
+        caps_d.sort(
+            key=lambda c: (
+                round((c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]), 1),
+                c.designator,
+            )
+        )
+        if max_caps_per_domain is not None and max_caps_per_domain > 0:
+            caps_d = caps_d[:max_caps_per_domain]
+        domain_caps[dom] = caps_d
+
+    # Precompute baseline planar distances for every domain before joint pocket search
+    baseline_domain_dists: dict[str, list[float]] = {}
+    for dom in domain_list:
+        load_balls_d = [balls_by_rc[rc] for rc in sorted(net_rcs[dom])]
+        dists_b: list[float] = []
+        for cap in domain_caps.get(dom, ()):
+            pwr_pads = [p for p in cap.pads if p.net == dom]
+            if pwr_pads and load_balls_d:
+                d_mm = min(math.hypot(pp.x - lb.pad.x, pp.y - lb.pad.y) for pp in pwr_pads for lb in load_balls_d) * _MM_PER_MIL
+                dists_b.append(round(d_mm, 3))
+        baseline_domain_dists[dom] = dists_b
+
+    # Existing opposite-side fixed components (excluding target caps being jointly placed)
+    placed_opp_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    for ref_o, comp_o in sorted(pcb.components.items()):
+        if ref_o == primary_bga.designator or ref_o in all_target_cap_refs:
+            continue
+        if comp_o.layer_id == opp_lid:
+            bb_o, _ = _cap_transformed_geometry(
+                comp_o,
+                comp_o.x,
+                comp_o.y,
+                comp_o.angle,
+                comp_o.layer_id,
+                body_local_mil=body_map.get(ref_o) or body_map.get(comp_o.footprint_name),
+            )
+            placed_opp_boxes.append((ref_o, bb_o))
+
+    # External fixed committed vias (outside primary_bga's ball positions)
+    bga_ball_pts = [(b.pad.x, b.pad.y) for b in primary_bga.balls]
+    fixed_ext_vias = [
+        v
+        for v in (*pcb.vias, *pcb.footprint_vias)
+        if all(math.hypot(v.x - bx, v.y - by) > 2.5 for bx, by in bga_ball_pts)
+    ]
+
+    # Jointly select pockets & place backside decoupling capacitors
+    released_rcs_global: set[tuple[int, int]] = set()
+    released_rcs_by_net: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
+    updated_cap_placements: dict[str, tuple[float, float, float, int]] = {}
+    cap_assignment_meta: dict[str, dict[str, Any]] = {}
+    rejected_candidates: list[dict[str, Any]] = []
+    assembly_clear = 10.0
+
+    gnd_balls_all = [b for b in primary_bga.balls if b.net_role == "gnd"]
+    bga_balls_list = list(primary_bga.balls)
+    p_mil = primary_bga.pitch_mil
+    bx0_b, by0_b, bx1_b, by1_b = primary_bga.bbox
+
+    for dom in domain_list:
+        load_balls = [balls_by_rc[rc] for rc in sorted(net_rcs[dom])]
+        if not load_balls:
+            continue
+        dom_cx = sum(b.pad.x for b in load_balls) / len(load_balls)
+        dom_cy = sum(b.pad.y for b in load_balls) / len(load_balls)
+        # Candidate anchor balls: domain load balls + nearby GND return balls within 3.5*pitch of cluster
+        near_gnd_balls = [
+            gb
+            for gb in gnd_balls_all
+            if min(math.hypot(gb.pad.x - lb.pad.x, gb.pad.y - lb.pad.y) for lb in load_balls) <= 3.5 * p_mil
+        ]
+        anchor_balls = load_balls + near_gnd_balls
+
+        for cap in domain_caps.get(dom, ()):
+            c_ref = cap.designator
+            c_body_local = body_map.get(c_ref) or body_map.get(cap.footprint_name)
+            cap_w = cap.bbox[2] - cap.bbox[0]
+            cap_h = cap.bbox[3] - cap.bbox[1]
+
+            # Build lattice-aligned belly candidates centered over domain balls + nearby GND cluster
+            cand_centers: list[tuple[float, float, float]] = []
+            seen_xy: set[tuple[int, int]] = set()
+            for ab in anchor_balls:
+                for ox, oy in ((0.0, 0.0), (0.5 * p_mil, 0.0), (0.0, 0.5 * p_mil), (0.5 * p_mil, 0.5 * p_mil)):
+                    tx = round(ab.pad.x + ox, 2)
+                    ty = round(ab.pad.y + oy, 2)
+                    key_xy = (int(round(tx * 2.0)), int(round(ty * 2.0)))
+                    if key_xy in seen_xy:
+                        continue
+                    seen_xy.add(key_xy)
+                    d_dom = min(math.hypot(tx - lb.pad.x, ty - lb.pad.y) for lb in load_balls)
+                    if d_dom <= 4.0 * p_mil:
+                        cand_centers.append((d_dom, tx, ty))
+            cand_centers.sort(key=lambda t: t[0])
+
+            best_slot: tuple[float, float, float, float, tuple[float, float, float, float], set[tuple[int, int]], dict[str, Any]] | None = None
+            sample_rejections: list[dict[str, Any]] = []
+
+            for _d_dom, cx_c, cy_c in cand_centers:
+                # Early prune once we already have a tight belly solution much closer than remaining centers
+                if best_slot is not None and _d_dom > best_slot[0] + 2.5 * p_mil:
+                    break
+                for ang_c in (0.0, 90.0, 180.0, 270.0):
+                    bb_c, pad_rects = _cap_transformed_geometry(
+                        cap, cx_c, cy_c, ang_c, opp_lid, body_local_mil=c_body_local
+                    )
+                    # 1. Board boundary check
+                    if (
+                        bb_c[0] < bx_bd0 + edge_guard
+                        or bb_c[2] > bx_bd1 - edge_guard
+                        or bb_c[1] < by_bd0 + edge_guard
+                        or bb_c[3] > by_bd1 - edge_guard
+                    ):
+                        if len(sample_rejections) < 3:
+                            sample_rejections.append(
+                                {
+                                    "cap_ref": c_ref,
+                                    "power_domain": dom,
+                                    "xy_mil": [cx_c, cy_c],
+                                    "angle": ang_c,
+                                    "blocker_type": "board_edge",
+                                    "reason": "Component exceeds board edge guard.",
+                                }
+                            )
+                        continue
+                    # 2. Hole / cutout clearance check
+                    hole_hit = next(
+                        (
+                            h
+                            for h in hole_boxes
+                            if min(bb_c[2], h[2] + 12.0) > max(bb_c[0], h[0] - 12.0)
+                            and min(bb_c[3], h[3] + 12.0) > max(bb_c[1], h[1] - 12.0)
+                        ),
+                        None,
+                    )
+                    if hole_hit is not None:
+                        if len(sample_rejections) < 3:
+                            sample_rejections.append(
+                                {
+                                    "cap_ref": c_ref,
+                                    "power_domain": dom,
+                                    "xy_mil": [cx_c, cy_c],
+                                    "angle": ang_c,
+                                    "blocker_type": "hole_clearance",
+                                    "blocker_bbox_mil": list(hole_hit),
+                                    "reason": "Component encroaches cutout or mounting hole clearance.",
+                                }
+                            )
+                        continue
+                    # 3. Assembly / entity body overlap with other opposite-side components
+                    asm_hit = next(
+                        (
+                            ref_o
+                            for ref_o, ob in placed_opp_boxes
+                            if min(bb_c[2] + assembly_clear, ob[2]) > max(bb_c[0] - assembly_clear, ob[0])
+                            and min(bb_c[3] + assembly_clear, ob[3]) > max(bb_c[1] - assembly_clear, ob[1])
+                        ),
+                        None,
+                    )
+                    if asm_hit is not None:
+                        if len(sample_rejections) < 3:
+                            sample_rejections.append(
+                                {
+                                    "cap_ref": c_ref,
+                                    "power_domain": dom,
+                                    "xy_mil": [cx_c, cy_c],
+                                    "angle": ang_c,
+                                    "blocker_type": "assembly_body_collision",
+                                    "blocker_ref": asm_hit,
+                                    "reason": f"Opposite-side body collides with {asm_hit} (assembly clearance {assembly_clear} mil).",
+                                }
+                            )
+                        continue
+                    # 4. External fixed committed vias strict P4 check
+                    if fixed_ext_vias:
+                        ext_ok, _ext_dam, ext_blk = _cap_p4_min_dam_against_vias(
+                            pad_rects,
+                            fixed_ext_vias,
+                            min_smd_via_dam_mil=min_smd_via_dam_mil,
+                            foreign_via_clearance_mil=max(clearance_mil, 4.0),
+                        )
+                        if not ext_ok:
+                            if len(sample_rejections) < 3:
+                                sample_rejections.append(
+                                    {
+                                        "cap_ref": c_ref,
+                                        "power_domain": dom,
+                                        "xy_mil": [cx_c, cy_c],
+                                        "angle": ang_c,
+                                        **(ext_blk or {"blocker_type": "committed_via"}),
+                                        "reason": "Fixed committed via infringes ordinary SMD pad P4 solder-mask dam.",
+                                    }
+                                )
+                            continue
+
+                    # 5. Inspect BGA ball via grid under & around this capacitor (strict P4 + body keepout)
+                    pad_hull = (
+                        min(pr[2] for pr in pad_rects),
+                        min(pr[3] for pr in pad_rects),
+                        max(pr[4] for pr in pad_rects),
+                        max(pr[5] for pr in pad_rects),
+                    )
+                    conflicting_balls: list[BgaBall] = []
+                    for b in bga_balls_list:
+                        if (
+                            b.pad.x < pad_hull[0] - via_r - min_smd_via_dam_mil - 4.0
+                            or b.pad.x > pad_hull[2] + via_r + min_smd_via_dam_mil + 4.0
+                            or b.pad.y < pad_hull[1] - via_r - min_smd_via_dam_mil - 4.0
+                            or b.pad.y > pad_hull[3] + via_r + min_smd_via_dam_mil + 4.0
+                        ):
+                            continue
+                        if b.net_role == "nc":
+                            continue  # Unselected NC ball has NO via -> free pocket space!
+                        # Check pad P4 dam on BOTH pads + keepout inside pad hull (no via underneath SMD body!)
+                        hits_pad_or_body = False
+                        for _pnum, pnet, x1, y1, x2, y2, _px, _py in pad_rects:
+                            d_pad = _pt_rect_dist(b.pad.x, b.pad.y, x1, y1, x2, y2) - via_r
+                            req_d = min_smd_via_dam_mil if (pnet and b.pad.net == pnet) else max(clearance_mil, min_smd_via_dam_mil)
+                            if d_pad < req_d - 1e-4:
+                                hits_pad_or_body = True
+                                break
+                        if not hits_pad_or_body:
+                            # Also avoid leaving a through-hole via ring underneath the capacitor ceramic body
+                            if _pt_rect_dist(b.pad.x, b.pad.y, pad_hull[0], pad_hull[1], pad_hull[2], pad_hull[3]) < via_r + 1.0:
+                                hits_pad_or_body = True
+                        if hits_pad_or_body:
+                            conflicting_balls.append(b)
+
+                    # Classify every conflicting ball: NEVER release signal balls or violate L1 bridging / via quota!
+                    hard_blk: dict[str, Any] | None = None
+                    new_rel_by_net: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
+                    for cb in conflicting_balls:
+                        rc_cb = (cb.row_idx, cb.col_idx)
+                        if rc_cb in released_rcs_global:
+                            continue
+                        if cb.net_role == "sig":
+                            hard_blk = {
+                                "blocker_type": "signal_ball",
+                                "ball_num": cb.pad.num,
+                                "net": cb.pad.net,
+                                "xy_mil": [round(cb.pad.x, 2), round(cb.pad.y, 2)],
+                                "reason": f"Signal ball {primary_bga.designator}.{cb.pad.num} ({cb.pad.net}) via is protected for signal escape.",
+                            }
+                            break
+                        if not allow_pocket_release:
+                            hard_blk = {
+                                "blocker_type": "pad_p4_tombstone" if cb.pad.net in {pr[1] for pr in pad_rects} else "committed_via",
+                                "ball_num": cb.pad.num,
+                                "net": cb.pad.net,
+                                "xy_mil": [round(cb.pad.x, 2), round(cb.pad.y, 2)],
+                                "reason": f"Pocket release disabled; ball {primary_bga.designator}.{cb.pad.num} ({cb.pad.net}) via violates P4 dam.",
+                            }
+                            break
+                        new_rel_by_net[cb.pad.net].add(rc_cb)
+
+                    if hard_blk is not None:
+                        if len(sample_rejections) < 3:
+                            sample_rejections.append(
+                                {
+                                    "cap_ref": c_ref,
+                                    "power_domain": dom,
+                                    "xy_mil": [cx_c, cy_c],
+                                    "angle": ang_c,
+                                    **hard_blk,
+                                }
+                            )
+                        continue
+
+                    # Verify every affected power/GND net keeps L1 BFS bridge connectivity + via density quota!
+                    quota_ok = True
+                    for rnet, add_rcs in new_rel_by_net.items():
+                        all_rcs_n = net_rcs.get(rnet, set())
+                        tot_n = len(all_rcs_n)
+                        comb_rel = released_rcs_by_net.get(rnet, set()) | add_rcs
+                        min_keep = 1 if tot_n <= 2 else max(2, math.ceil(0.40 * tot_n))
+                        if not _can_l1_bridge_released_set(comb_rel, all_rcs_n, min_committed_count=min_keep):
+                            quota_ok = False
+                            if len(sample_rejections) < 3:
+                                sample_rejections.append(
+                                    {
+                                        "cap_ref": c_ref,
+                                        "power_domain": dom,
+                                        "xy_mil": [cx_c, cy_c],
+                                        "angle": ang_c,
+                                        "blocker_type": "power_via_quota_or_l1_bridge",
+                                        "net": rnet,
+                                        "reason": f"Releasing {len(add_rcs)} via(s) on {rnet} would disconnect L1 bridge or breach minimum committed via quota ({min_keep}/{tot_n}).",
+                                    }
+                                )
+                            break
+                    if not quota_ok:
+                        continue
+
+                    # Verify a committed domain power via AND a committed GND return via sit cleanly nearby!
+                    cand_rel_all = released_rcs_global | {rc for s in new_rel_by_net.values() for rc in s}
+                    pwr_pad = next((pr for pr in pad_rects if pr[1] == dom), pad_rects[0])
+                    gnd_pad = next((pr for pr in pad_rects if pr[1] != dom), pad_rects[-1])
+                    rem_dom_balls = [lb for lb in load_balls if (lb.row_idx, lb.col_idx) not in cand_rel_all]
+                    rem_gnd_balls = [gb for gb in near_gnd_balls if (gb.row_idx, gb.col_idx) not in cand_rel_all]
+                    if not rem_dom_balls or not rem_gnd_balls:
+                        continue
+                    best_pv = min(rem_dom_balls, key=lambda b: math.hypot(b.pad.x - pwr_pad[6], b.pad.y - pwr_pad[7]))
+                    best_gv = min(rem_gnd_balls, key=lambda b: math.hypot(b.pad.x - gnd_pad[6], b.pad.y - gnd_pad[7]))
+                    d_pv = math.hypot(best_pv.pad.x - pwr_pad[6], best_pv.pad.y - pwr_pad[7])
+                    d_gv = math.hypot(best_gv.pad.x - gnd_pad[6], best_gv.pad.y - gnd_pad[7])
+                    if d_pv > 4.2 * p_mil or d_gv > 4.2 * p_mil:
+                        continue
+
+                    new_rel_flat = {rc for s in new_rel_by_net.values() for rc in s}
+                    nearest_lb = min(load_balls, key=lambda b: math.hypot(b.pad.x - pwr_pad[6], b.pad.y - pwr_pad[7]))
+                    d_lb = math.hypot(nearest_lb.pad.x - pwr_pad[6], nearest_lb.pad.y - pwr_pad[7])
+                    score_slot = d_pv + d_gv + 0.5 * d_lb + 3.5 * len(new_rel_flat)
+                    if best_slot is None or score_slot < best_slot[0]:
+                        best_slot = (
+                            score_slot,
+                            cx_c,
+                            cy_c,
+                            ang_c,
+                            bb_c,
+                            new_rel_flat,
+                            {
+                                "placement_zone": "bga_belly",
+                                "served_ball_nums": sorted(
+                                    [
+                                        b.pad.num
+                                        for b in sorted(
+                                            load_balls,
+                                            key=lambda lb: math.hypot(lb.pad.x - pwr_pad[6], lb.pad.y - pwr_pad[7]),
+                                        )[:4]
+                                    ]
+                                ),
+                                "nearest_ball_num": nearest_lb.pad.num,
+                                "nearest_ball_planar_dist_mil": round(d_lb, 2),
+                                "nearest_ball_planar_dist_mm": round(d_lb * _MM_PER_MIL, 3),
+                                "pwr_via_ball_num": best_pv.pad.num,
+                                "pwr_via_xy_mil": [round(best_pv.pad.x, 2), round(best_pv.pad.y, 2)],
+                                "pwr_path_mil": round(d_pv, 2),
+                                "pwr_path_mm": round(d_pv * _MM_PER_MIL, 3),
+                                "gnd_return_via_ball_num": best_gv.pad.num,
+                                "gnd_return_via_xy_mil": [round(best_gv.pad.x, 2), round(best_gv.pad.y, 2)],
+                                "return_path_mil": round(d_gv, 2),
+                                "return_path_mm": round(d_gv * _MM_PER_MIL, 3),
+                                "estimated_loop_mm": round(
+                                    (d_pv + d_gv + math.hypot(pwr_pad[6] - gnd_pad[6], pwr_pad[7] - gnd_pad[7]))
+                                    * _MM_PER_MIL,
+                                    3,
+                                ),
+                                "released_ball_nums": sorted(balls_by_rc[rc].pad.num for rc in new_rel_flat),
+                            },
+                        )
+
+            if best_slot is not None:
+                _sc, cx_ok, cy_ok, ang_ok, bb_ok, rel_ok, meta_ok = best_slot
+                updated_cap_placements[c_ref] = (cx_ok, cy_ok, ang_ok, opp_lid)
+                placed_opp_boxes.append((c_ref, bb_ok))
+                for rc in rel_ok:
+                    released_rcs_global.add(rc)
+                    released_rcs_by_net[balls_by_rc[rc].pad.net].add(rc)
+                cap_assignment_meta[c_ref] = {
+                    "cap_ref": c_ref,
+                    "footprint": cap.footprint_name,
+                    "value": cap.value,
+                    "power_domain": dom,
+                    "layer_id": opp_lid,
+                    "xy_mil": [cx_ok, cy_ok],
+                    "angle": ang_ok,
+                    **meta_ok,
+                }
+            else:
+                # Belly could not legally accommodate this package (e.g., bulky C0603/C0805 or saturated pockets):
+                # record exact rejection blockers + place cleanly in legal BGA perimeter apron if space allows!
+                primary_rej = (
+                    sample_rejections[0]
+                    if sample_rejections
+                    else {
+                        "cap_ref": c_ref,
+                        "power_domain": dom,
+                        "blocker_type": "package_too_large_for_belly_pocket",
+                        "reason": f"{c_ref} ({cap.footprint_name}, {cap_w:.1f}x{cap_h:.1f} mil) cannot fit in belly without violating signal balls, P4 dam, or via quota.",
+                    }
+                )
+                primary_rej.setdefault(
+                    "suggested_action",
+                    "swap_package" if max(cap_w, cap_h) > 85.0 else "move_part",
+                )
+                rejected_candidates.append(primary_rej)
+
+                # Perimeter apron fallback outside BGA bbox on opp_lid
+                apron_placed = False
+                short_s = min(cap_w, cap_h)
+                long_s = max(cap_w, cap_h)
+                apron_step = max(35.0, round((short_s + assembly_clear) / 5.0) * 5.0)
+                apron_cands: list[tuple[float, float, float, float]] = []
+                for ring_a in range(3):
+                    off_a = 18.0 + 0.5 * long_s + ring_a * (long_s + assembly_clear + 6.0)
+                    for ka in range(-8, 9):
+                        for cx_a, cy_a, ang_a in (
+                            (round(dom_cx + ka * apron_step, 2), round(by1_b + off_a, 2), 90.0),
+                            (round(dom_cx + ka * apron_step, 2), round(by0_b - off_a, 2), 90.0),
+                            (round(bx1_b + off_a, 2), round(dom_cy + ka * apron_step, 2), 0.0),
+                            (round(bx0_b - off_a, 2), round(dom_cy + ka * apron_step, 2), 0.0),
+                        ):
+                            apron_cands.append((math.hypot(cx_a - dom_cx, cy_a - dom_cy), cx_a, cy_a, ang_a))
+                apron_cands.sort(key=lambda t: t[0])
+                for _da, cx_a, cy_a, ang_a in apron_cands:
+                    bb_a, pad_rects_a = _cap_transformed_geometry(
+                        cap, cx_a, cy_a, ang_a, opp_lid, body_local_mil=c_body_local
+                    )
+                    if (
+                        bb_a[0] < bx_bd0 + edge_guard
+                        or bb_a[2] > bx_bd1 - edge_guard
+                        or bb_a[1] < by_bd0 + edge_guard
+                        or bb_a[3] > by_bd1 - edge_guard
+                    ):
+                        continue
+                    if any(
+                        min(bb_a[2], h[2] + 12.0) > max(bb_a[0], h[0] - 12.0)
+                        and min(bb_a[3], h[3] + 12.0) > max(bb_a[1], h[1] - 12.0)
+                        for h in hole_boxes
+                    ):
+                        continue
+                    if any(
+                        min(bb_a[2] + assembly_clear, ob[2]) > max(bb_a[0] - assembly_clear, ob[0])
+                        and min(bb_a[3] + assembly_clear, ob[3]) > max(bb_a[1] - assembly_clear, ob[1])
+                        for _ro, ob in placed_opp_boxes
+                    ):
+                        continue
+                    if fixed_ext_vias:
+                        ok_a, _, _ = _cap_p4_min_dam_against_vias(
+                            pad_rects_a, fixed_ext_vias, min_smd_via_dam_mil=min_smd_via_dam_mil
+                        )
+                        if not ok_a:
+                            continue
+                    pwr_pad_a = next((pr for pr in pad_rects_a if pr[1] == dom), pad_rects_a[0])
+                    gnd_pad_a = next((pr for pr in pad_rects_a if pr[1] != dom), pad_rects_a[-1])
+                    rem_dom = [lb for lb in load_balls if (lb.row_idx, lb.col_idx) not in released_rcs_global] or load_balls
+                    rem_gnd = [gb for gb in gnd_balls_all if (gb.row_idx, gb.col_idx) not in released_rcs_global] or gnd_balls_all
+                    best_pv = min(rem_dom, key=lambda b: math.hypot(b.pad.x - pwr_pad_a[6], b.pad.y - pwr_pad_a[7]))
+                    best_gv = min(rem_gnd, key=lambda b: math.hypot(b.pad.x - gnd_pad_a[6], b.pad.y - gnd_pad_a[7]))
+                    d_pv = math.hypot(best_pv.pad.x - pwr_pad_a[6], best_pv.pad.y - pwr_pad_a[7])
+                    d_gv = math.hypot(best_gv.pad.x - gnd_pad_a[6], best_gv.pad.y - gnd_pad_a[7])
+                    updated_cap_placements[c_ref] = (cx_a, cy_a, ang_a, opp_lid)
+                    placed_opp_boxes.append((c_ref, bb_a))
+                    cap_assignment_meta[c_ref] = {
+                        "cap_ref": c_ref,
+                        "footprint": cap.footprint_name,
+                        "value": cap.value,
+                        "power_domain": dom,
+                        "layer_id": opp_lid,
+                        "xy_mil": [cx_a, cy_a],
+                        "angle": ang_a,
+                        "placement_zone": "bga_perimeter",
+                        "served_ball_nums": [best_pv.pad.num],
+                        "nearest_ball_num": best_pv.pad.num,
+                        "nearest_ball_planar_dist_mil": round(d_pv, 2),
+                        "nearest_ball_planar_dist_mm": round(d_pv * _MM_PER_MIL, 3),
+                        "pwr_via_ball_num": best_pv.pad.num,
+                        "pwr_via_xy_mil": [round(best_pv.pad.x, 2), round(best_pv.pad.y, 2)],
+                        "pwr_path_mil": round(d_pv, 2),
+                        "pwr_path_mm": round(d_pv * _MM_PER_MIL, 3),
+                        "gnd_return_via_ball_num": best_gv.pad.num,
+                        "gnd_return_via_xy_mil": [round(best_gv.pad.x, 2), round(best_gv.pad.y, 2)],
+                        "return_path_mil": round(d_gv, 2),
+                        "return_path_mm": round(d_gv * _MM_PER_MIL, 3),
+                        "estimated_loop_mm": round(
+                            (d_pv + d_gv + math.hypot(pwr_pad_a[6] - gnd_pad_a[6], pwr_pad_a[7] - gnd_pad_a[7]))
+                            * _MM_PER_MIL,
+                            3,
+                        ),
+                        "released_ball_nums": [],
+                    }
+                    apron_placed = True
+                    break
+                if not apron_placed:
+                    # Keep original placement for reporting
+                    cap_assignment_meta[c_ref] = {
+                        "cap_ref": c_ref,
+                        "footprint": cap.footprint_name,
+                        "value": cap.value,
+                        "power_domain": dom,
+                        "layer_id": cap.layer_id,
+                        "xy_mil": [round(cap.x, 2), round(cap.y, 2)],
+                        "angle": cap.angle,
+                        "placement_zone": "original",
+                        "served_ball_nums": [],
+                        "nearest_ball_planar_dist_mm": (
+                            baseline_domain_dists[dom][0] if baseline_domain_dists.get(dom) else 0.0
+                        ),
+                        "estimated_loop_mm": (
+                            baseline_domain_dists[dom][0] * 2.0 if baseline_domain_dists.get(dom) else 0.0
+                        ),
+                        "released_ball_nums": [],
+                    }
+
+    # Build shallow-cloned trial PCB with updated backside cap placements applied (never mutates caller's pcb!)
+    trial_pcb = copy.copy(pcb)
+    trial_comps = dict(pcb.components)
+    for c_ref, (nx, ny, nang, nlid) in updated_cap_placements.items():
+        orig_c = pcb.components[c_ref]
+        new_c = copy.copy(orig_c)
+        bb_new, prects = _cap_transformed_geometry(
+            orig_c,
+            nx,
+            ny,
+            nang,
+            nlid,
+            body_local_mil=body_map.get(c_ref) or body_map.get(orig_c.footprint_name),
+        )
+        new_pads: list[PcbPad] = []
+        for orig_p, (_pn, _pnet, x1, y1, x2, y2, px, py) in zip(orig_c.pads, prects, strict=False):
+            np = copy.copy(orig_p)
+            np.x = px
+            np.y = py
+            np.width = x2 - x1
+            np.height = y2 - y1
+            np.layer_id = nlid
+            new_pads.append(np)
+        new_c.x = nx
+        new_c.y = ny
+        new_c.angle = nang
+        new_c.layer_id = nlid
+        new_c.bbox = bb_new
+        new_c.pads = new_pads
+        trial_comps[c_ref] = new_c
+    trial_pcb.components = trial_comps
+
+    # Synthesize joint BGA fanout using exact `release_via_balls` so L1 bridges & via_occupancy are 100% consistent!
+    release_ball_nums = {primary_bga.designator: {balls_by_rc[rc].pad.num for rc in released_rcs_global}}
+    fan_res = synthesize_bga_fanout(
+        trial_pcb,
+        bga_vippo=bga_vippo,
+        trace_width_mil=trace_width_mil,
+        clearance_mil=clearance_mil,
+        via_od_mil=via_od_mil,
+        via_drill_mil=via_drill_mil,
+        routing_layers=routing_layers,
+        plane_layers=plane_layers,
+        exclude_nets=exclude_nets,
+        diff_pair_mates=dict(diff_pair_mates) if diff_pair_mates else None,
+        obstacle_vias=[
+            ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d) for v in fixed_ext_vias
+        ],
+        min_hole_gap_mil=min_hole_gap_mil,
+        release_via_balls=release_ball_nums,
+        candidate_id=candidate_id,
+        target_bga_refs=eff_bga_refs,
+    )
+
+    portal_res = plan_bga_bus_escape_portals(
+        trial_pcb,
+        fanout_tracks=fan_res["tracks"],
+        fanout_vias=fan_res["vias"],
+        obstacle_vias=[
+            ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d) for v in fixed_ext_vias
+        ],
+        layer_assignments=fan_res["layer_assignments"],
+        bga_vippo=bga_vippo,
+        trace_width_mil=trace_width_mil,
+        clearance_mil=clearance_mil,
+        routing_layers=routing_layers,
+        plane_layers=plane_layers,
+        exclude_nets=exclude_nets,
+        diff_pair_mates=diff_pair_mates,
+        preferred_exit_edges=preferred_exit_edges,
+        preferred_bus_layers=preferred_bus_layers,
+        target_bga_refs=eff_bga_refs,
+    )
+
+    # Independent geometric P4 verification on EVERY assigned decoupling cap against ACTUAL committed vias!
+    actual_committed_vias = fan_res["via_occupancy"]["committed_vias"]
+    p4_all_clean = True
+    for c_ref, meta in cap_assignment_meta.items():
+        c_obj = trial_pcb.components[c_ref]
+        pad_rects_chk = [
+            (p.num, p.net or "", p.x - 0.5 * p.width, p.y - 0.5 * p.height, p.x + 0.5 * p.width, p.y + 0.5 * p.height, p.x, p.y)
+            for p in c_obj.pads
+        ]
+        p4_ok, min_dam, blk = _cap_p4_min_dam_against_vias(
+            pad_rects_chk,
+            actual_committed_vias,
+            min_smd_via_dam_mil=min_smd_via_dam_mil,
+            foreign_via_clearance_mil=max(clearance_mil, 4.0),
+        )
+        meta["p4_min_dam_mil"] = min_dam
+        meta["p4_ok"] = p4_ok
+        if not p4_ok:
+            p4_all_clean = False
+            meta["p4_violation"] = blk
+
+    # Assemble structured per-domain `decoupling_report` (D006)
+    domains_report: dict[str, dict[str, Any]] = {}
+    worst_domain_entry: dict[str, Any] | None = None
+    for dom in domain_list:
+        load_balls = [balls_by_rc[rc] for rc in sorted(net_rcs[dom])]
+        assigned_d = [
+            cap_assignment_meta[c.designator]
+            for c in domain_caps.get(dom, ())
+            if c.designator in cap_assignment_meta
+        ]
+        belly_d = [a for a in assigned_d if a["placement_zone"] == "bga_belly"]
+        perim_d = [a for a in assigned_d if a["placement_zone"] == "bga_perimeter"]
+        after_dists = [float(a["nearest_ball_planar_dist_mm"]) for a in assigned_d]
+        after_loops = [float(a["estimated_loop_mm"]) for a in assigned_d]
+        b_dists = baseline_domain_dists.get(dom, [])
+        dom_min_d = round(min(after_dists), 3) if after_dists else None
+        dom_worst_d = round(max(after_dists), 3) if after_dists else None
+        dom_worst_loop = round(max(after_loops), 3) if after_loops else None
+        dom_min_loop = round(min(after_loops), 3) if after_loops else None
+        dom_committed_vias = sum(
+            1
+            for v in actual_committed_vias
+            if v.get("bga_ref") == primary_bga.designator and v.get("net") == dom
+        )
+        dom_released_vias = len(released_rcs_by_net.get(dom, ()))
+        dom_rej = [r for r in rejected_candidates if r.get("power_domain") == dom]
+        dom_rec = {
+            "power_domain": dom,
+            "load_ball_count": len(load_balls),
+            "load_balls": [
+                {
+                    "ball_num": lb.pad.num,
+                    "x": round(lb.pad.x, 2),
+                    "y": round(lb.pad.y, 2),
+                    "row": lb.row_idx,
+                    "col": lb.col_idx,
+                    "ring_depth": lb.ring_depth,
+                }
+                for lb in load_balls
+            ],
+            "committed_power_vias": dom_committed_vias,
+            "released_power_vias": dom_released_vias,
+            "assigned_caps": assigned_d,
+            "belly_cap_count": len(belly_d),
+            "perimeter_cap_count": len(perim_d),
+            "baseline_min_planar_dist_mm": min(b_dists) if b_dists else None,
+            "baseline_worst_planar_dist_mm": max(b_dists) if b_dists else None,
+            "after_min_planar_dist_mm": dom_min_d,
+            "after_worst_planar_dist_mm": dom_worst_d,
+            "after_min_loop_mm": dom_min_loop,
+            "after_worst_loop_mm": dom_worst_loop,
+            "rejected_candidates": dom_rej,
+        }
+        domains_report[dom] = dom_rec
+        if dom_worst_loop is not None:
+            if worst_domain_entry is None or dom_worst_loop > float(worst_domain_entry["worst_loop_mm"]):
+                worst_domain_entry = {
+                    "power_domain": dom,
+                    "min_planar_dist_mm": dom_min_d,
+                    "worst_planar_dist_mm": dom_worst_d,
+                    "min_loop_mm": dom_min_loop,
+                    "worst_loop_mm": dom_worst_loop,
+                }
+
+    # Combine bus congestion feedback + decoupling package-rejection feedback
+    congestion_feedback: list[dict[str, Any]] = list(portal_res.get("congestion_feedback") or ())
+    for rej in rejected_candidates:
+        if rej.get("suggested_action") == "swap_package":
+            congestion_feedback.append(
+                {
+                    "interface": str(rej.get("power_domain") or "PDN"),
+                    "bga_ref": primary_bga.designator,
+                    "partner_ref": str(rej.get("cap_ref") or ""),
+                    "region_bbox_mil": [round(v, 2) for v in primary_bga.bbox],
+                    "layer_id": opp_lid,
+                    "exit_edge": "",
+                    "required_channels": 1,
+                    "available_channels": 0,
+                    "channel_margin": -1,
+                    "blockers": [rej],
+                    "severity": "MEDIUM",
+                    "suggested_upstream_action": "swap_package",
+                    "action_detail": {
+                        "target_ref": str(rej.get("cap_ref") or ""),
+                        "power_domain": str(rej.get("power_domain") or ""),
+                        "reason": str(rej.get("reason") or ""),
+                    },
+                }
+            )
+
+    decoupling_report = {
+        "bga_ref": primary_bga.designator,
+        "domains": domains_report,
+        "worst_domain": worst_domain_entry,
+        "rejected_candidates": rejected_candidates,
+        "p4_all_caps_clean": p4_all_clean,
+        "total_belly_caps": sum(d["belly_cap_count"] for d in domains_report.values()),
+        "total_perimeter_caps": sum(d["perimeter_cap_count"] for d in domains_report.values()),
+        "total_released_pocket_vias": len(released_rcs_global),
+    }
+
+    return {
+        "ok": bool(fan_res["ok"] and portal_res["ok"] and p4_all_clean),
+        "bga_ref": primary_bga.designator,
+        "via_occupancy": fan_res["via_occupancy"],
+        "decoupling_report": decoupling_report,
+        "congestion_feedback": congestion_feedback,
+        "portals": portal_res["portals"],
+        "portals_by_net": portal_res["portals_by_net"],
+        "portals_list_by_net": portal_res["portals_list_by_net"],
+        "portal_metadata_by_net": portal_res["portal_metadata_by_net"],
+        "portal_metadata_list_by_net": portal_res["portal_metadata_list_by_net"],
+        "tracks": [*fan_res["tracks"], *portal_res["tracks"]],
+        "vias": fan_res["vias"],
+        "layer_assignments": fan_res["layer_assignments"],
+        "vippo_pad_keys": fan_res["vippo_pad_keys"],
+        "placements": updated_cap_placements,
+        "bus_groups": portal_res["bus_groups"],
+        "warnings": list(fan_res["warnings"]),
+        "stats": {
+            **fan_res["stats"],
+            "bus_portals": portal_res["stats"],
+            "total_belly_caps": decoupling_report["total_belly_caps"],
+            "total_released_pocket_vias": len(released_rcs_global),
+            "p4_all_caps_clean": p4_all_clean,
         },
     }
