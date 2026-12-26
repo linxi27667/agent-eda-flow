@@ -12,12 +12,15 @@ by directly reading and writing EasyEDA Pro V4 eventual-consistency records insi
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import re
 import shutil
 import uuid
 import zipfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -132,6 +135,371 @@ class PcbPatch:
     board_outline_vertices: list[tuple[float, float, float]] | None = None
     component_metadata_parents: dict[str, str] = field(default_factory=dict)
     fab_rules: dict[str, float] | None = None
+    net_attributes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    preserve_manual_net_attrs: bool = True
+
+
+_HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+
+NATIVE_NET_ATTR_FIELDS: tuple[str, ...] = (
+    "netType",
+    "specialColor",
+    "retLine",
+    "differentialName",
+    "isPositiveNet",
+    "equalLengthGroupName",
+)
+
+# High-contrast functional palette aligned with commercial high-speed boards (dark & neutral canvas legible)
+DEFAULT_INTERFACE_NET_PALETTE: dict[str, str] = {
+    "DDR_DATA": "#009900",
+    "DDR_STROBE": "#0000ff",
+    "DDR_CLK": "#0000ff",
+    "DDR_CA": "#009900",
+    "EMMC": "#ffff00",
+    "GMAC": "#ffff00",
+    "RGMII": "#ffff00",
+    "ETH": "#ffff00",
+    "SDMMC": "#ffff00",
+    "SDIO": "#ffff00",
+    "PCIE": "#00ff00",
+    "SATA": "#00ff00",
+    "MIPI": "#ff00ff",
+    "CSI": "#ff00ff",
+    "DSI": "#ff00ff",
+    "LVDS": "#ff00ff",
+    "USB": "#00d4ff",
+    "TYPEC": "#cccccc",
+    "HDMI": "#ff6600",
+    "DP": "#00d4ff",
+    "CLOCK": "#ffaa00",
+    "PWR": "#ff3333",
+    "POWER": "#ff3333",
+    "SPI": "#66ff00",
+    "I2C": "#66ccff",
+    "UART": "#99ccff",
+    "CAN": "#ff9900",
+}
+
+_DIFF_POS_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("_DP", "_DM"),
+    ("_P", "_N"),
+    ("+", "-"),
+    ("_T", "_C"),
+    ("P", "N"),
+)
+
+
+def _normalize_hex_color(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if not _HEX_COLOR_RE.match(s):
+        raise ValueError(f"Invalid hex specialColor {raw!r}; expected '#RRGGBB'")
+    return ("#" + s.lstrip("#")).lower()
+
+
+def _derive_diff_pair_name(pos_net: str, neg_net: str) -> str:
+    """Derive a clean, collision-free differential pair name from `(pos_net, neg_net)` (preserving channel suffixes)."""
+    p_len = 0
+    max_p = min(len(pos_net), len(neg_net))
+    while p_len < max_p and pos_net[p_len].upper() == neg_net[p_len].upper():
+        p_len += 1
+    s_len = 0
+    max_s = min(len(pos_net) - p_len, len(neg_net) - p_len)
+    while s_len < max_s and pos_net[len(pos_net) - 1 - s_len].upper() == neg_net[len(neg_net) - 1 - s_len].upper():
+        s_len += 1
+    pref = pos_net[:p_len].rstrip("_")
+    suff = pos_net[len(pos_net) - s_len :] if s_len > 0 else ""
+    if pref:
+        if suff:
+            return f"{pref}{suff}" if suff.startswith("_") else f"{pref}_{suff}"
+        return pref
+    pu = pos_net.upper()
+    for sp, _sn in _DIFF_POS_SUFFIXES:
+        if pu.endswith(sp) and len(pos_net) > len(sp):
+            return pos_net[: len(pos_net) - len(sp)].rstrip("_")
+    return pos_net
+
+
+def _normalize_native_net_attr_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize canonical EasyEDA Pro V4 `NET` attribute keys (accepting snake_case & camelCase aliases)."""
+    out: dict[str, Any] = {}
+    if "specialColor" in raw or "special_color" in raw or "color" in raw:
+        val = raw.get("specialColor", raw.get("special_color", raw.get("color")))
+        out["specialColor"] = _normalize_hex_color(val)
+    if "netType" in raw or "net_type" in raw:
+        val = raw.get("netType", raw.get("net_type"))
+        s = str(val).strip() if val is not None else ""
+        out["netType"] = s or None
+    if "differentialName" in raw or "differential_name" in raw or "diff_pair" in raw:
+        val = raw.get("differentialName", raw.get("differential_name", raw.get("diff_pair")))
+        s = str(val).strip() if val is not None else ""
+        out["differentialName"] = s or None
+    if "isPositiveNet" in raw or "is_positive_net" in raw or "is_positive" in raw:
+        val = raw.get("isPositiveNet", raw.get("is_positive_net", raw.get("is_positive")))
+        if val is not None:
+            out["isPositiveNet"] = bool(val)
+    if "equalLengthGroupName" in raw or "equal_length_group_name" in raw or "equal_length_group" in raw:
+        val = raw.get("equalLengthGroupName", raw.get("equal_length_group_name", raw.get("equal_length_group")))
+        s = str(val).strip() if val is not None else ""
+        out["equalLengthGroupName"] = s or None
+    if "retLine" in raw or "ret_line" in raw:
+        val = raw.get("retLine", raw.get("ret_line"))
+        if val is not None:
+            out["retLine"] = bool(val)
+    return out
+
+
+def _infer_palette_color(
+    *,
+    interface_name: str = "",
+    net_type: str = "",
+    role: str = "",
+    net_name: str = "",
+) -> str | None:
+    """Resolve a deterministic high-contrast functional color from interface/role/net semantics."""
+    comb = f"{interface_name} {net_type} {role}".upper()
+    nu = net_name.upper()
+    if any(tok in comb for tok in ("DDR", "LPDDR")):
+        if any(tok in nu or tok in role.upper() for tok in ("DQS", "WCK", "STROBE", "_CK", "CLK")):
+            return DEFAULT_INTERFACE_NET_PALETTE["DDR_STROBE"]
+        return DEFAULT_INTERFACE_NET_PALETTE["DDR_DATA"]
+    for key in (
+        "EMMC",
+        "GMAC",
+        "RGMII",
+        "ETH",
+        "SDMMC",
+        "SDIO",
+        "PCIE",
+        "SATA",
+        "MIPI",
+        "CSI",
+        "DSI",
+        "LVDS",
+        "TYPEC",
+        "USB",
+        "HDMI",
+        "DP",
+        "CLOCK",
+        "POWER",
+        "PWR",
+        "SPI",
+        "I2C",
+        "UART",
+        "CAN",
+    ):
+        if key in comb:
+            return DEFAULT_INTERFACE_NET_PALETTE[key]
+    if any(tok in nu for tok in ("DQS", "WCK")):
+        return DEFAULT_INTERFACE_NET_PALETTE["DDR_STROBE"]
+    if any(tok in nu for tok in ("DDR", "LPDDR")):
+        return DEFAULT_INTERFACE_NET_PALETTE["DDR_DATA"]
+    if any(tok in nu for tok in ("EMMC", "RGMII", "GMAC", "SDMMC", "SDIO")):
+        return DEFAULT_INTERFACE_NET_PALETTE["EMMC"]
+    if "PCIE" in nu:
+        return DEFAULT_INTERFACE_NET_PALETTE["PCIE"]
+    if any(tok in nu for tok in ("MIPI", "CSI", "DSI")):
+        return DEFAULT_INTERFACE_NET_PALETTE["MIPI"]
+    if "TYPEC" in nu:
+        return DEFAULT_INTERFACE_NET_PALETTE["TYPEC"]
+    if "USB" in nu:
+        return DEFAULT_INTERFACE_NET_PALETTE["USB"]
+    if "HDMI" in nu:
+        return DEFAULT_INTERFACE_NET_PALETTE["HDMI"]
+    return None
+
+
+def _merge_net_attr_body(
+    existing_body: Mapping[str, Any] | None,
+    incoming: Mapping[str, Any],
+    *,
+    preserve_manual: bool = True,
+) -> dict[str, Any]:
+    """Non-destructively merge normalized `NET` attributes while preserving manual user definitions."""
+    base: dict[str, Any] = {
+        "netType": None,
+        "specialColor": None,
+        "retLine": True,
+        "differentialName": None,
+        "isPositiveNet": False,
+        "equalLengthGroupName": None,
+    }
+    if existing_body:
+        for k, v in existing_body.items():
+            base[k] = v
+
+    norm = _normalize_native_net_attr_dict(incoming)
+    had_manual_diff = bool(str(base.get("differentialName") or "").strip())
+
+    for fld in ("specialColor", "netType", "differentialName", "equalLengthGroupName"):
+        if fld not in norm:
+            continue
+        cur_val = base.get(fld)
+        has_manual = cur_val is not None and str(cur_val).strip() != ""
+        if preserve_manual and has_manual:
+            continue
+        if norm[fld] is not None or not preserve_manual:
+            base[fld] = norm[fld]
+
+    if "isPositiveNet" in norm:
+        if not (preserve_manual and had_manual_diff):
+            base["isPositiveNet"] = bool(norm["isPositiveNet"])
+
+    if "retLine" in norm:
+        if preserve_manual and existing_body and existing_body.get("retLine") is False and norm["retLine"] is True:
+            base["retLine"] = False
+        else:
+            base["retLine"] = bool(norm["retLine"])
+
+    return base
+
+
+def build_native_net_attributes_from_manifest(
+    interface_manifest: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+    existing_net_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    preserve_manual: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Generate native EasyEDA Pro V4 `NET` attributes from a single unified interface manifest.
+
+    Accepts either:
+      - a list of per-signal or per-group manifest dicts (supporting `net`, `nets`, `aliases`,
+        `series_nets`, `diff_pairs`, `interface`, `net_type`, `role`, `color`/`specialColor`,
+        `differential_name`/`differentialName`, `is_positive`/`isPositiveNet`,
+        `equal_length_group`/`equalLengthGroupName`, `timing_group`, `ret_line`), OR
+      - a wrapper dict with `interfaces` / `entries` / `signals` / `groups`.
+
+    Always preserves existing manual user attributes when `preserve_manual=True`.
+    """
+    if isinstance(interface_manifest, Mapping):
+        entries: list[Mapping[str, Any]] = []
+        for k in ("interfaces", "entries", "signals", "groups"):
+            val = interface_manifest.get(k)
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                entries.extend(item for item in val if isinstance(item, Mapping))
+        if not entries and any(k in interface_manifest for k in ("net", "nets", "diff_pairs")):
+            entries = [interface_manifest]
+    else:
+        entries = [item for item in interface_manifest if isinstance(item, Mapping)]
+
+    existing_exact: dict[str, Mapping[str, Any]] = {}
+    existing_upper: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for k, v in (existing_net_attrs or {}).items():
+        if isinstance(v, Mapping):
+            ks = str(k)
+            existing_exact[ks] = v
+            existing_upper[ks.upper()] = (ks, v)
+
+    generated: dict[str, dict[str, Any]] = {}
+    canonical_name_by_upper: dict[str, str] = {u: orig for u, (orig, _v) in existing_upper.items()}
+
+    def _upsert(net_name: str, attrs: dict[str, Any]) -> None:
+        raw_n = str(net_name or "").strip()
+        if not raw_n:
+            return
+        canon = canonical_name_by_upper.setdefault(raw_n.upper(), raw_n)
+        prior = generated.get(canon)
+        if prior is None:
+            ex = existing_exact.get(canon) or (existing_upper.get(canon.upper()) or (None, None))[1]
+            generated[canon] = _merge_net_attr_body(ex, attrs, preserve_manual=preserve_manual)
+        else:
+            # Earlier manifest entries take precedence unless filling missing fields
+            generated[canon] = _merge_net_attr_body(prior, attrs, preserve_manual=True)
+
+    for item in entries:
+        iface = str(item.get("interface") or item.get("functional_group") or item.get("group") or "").strip()
+        net_type = str(item.get("net_type") or item.get("netType") or iface).strip() or None
+        role = str(item.get("role") or item.get("signal_role") or "").strip()
+        explicit_color = _normalize_hex_color(
+            item.get("specialColor", item.get("special_color", item.get("color")))
+        )
+        eq_grp = (
+            str(
+                item.get("equalLengthGroupName")
+                or item.get("equal_length_group_name")
+                or item.get("equal_length_group")
+                or item.get("timing_group")
+                or ""
+            ).strip()
+            or None
+        )
+        ret_line = item.get("retLine", item.get("ret_line"))
+
+        # 1. Explicit differential pairs in group entry: `diff_pairs: [(pos, neg), ...]` or dicts
+        raw_dps = item.get("diff_pairs") or ()
+        dp_handled: set[str] = set()
+        for dp_item in raw_dps:
+            if isinstance(dp_item, Mapping):
+                p_net = str(dp_item.get("pos") or dp_item.get("pos_net") or dp_item.get("p") or "").strip()
+                n_net = str(dp_item.get("neg") or dp_item.get("neg_net") or dp_item.get("n") or "").strip()
+                dp_name = str(dp_item.get("name") or dp_item.get("differentialName") or "").strip()
+                dp_color = _normalize_hex_color(dp_item.get("color", dp_item.get("specialColor"))) or explicit_color
+                dp_eq = str(dp_item.get("equal_length_group") or dp_item.get("equalLengthGroupName") or eq_grp or "").strip() or None
+            elif isinstance(dp_item, (list, tuple)) and len(dp_item) >= 2:
+                p_net, n_net = str(dp_item[0]).strip(), str(dp_item[1]).strip()
+                dp_name = str(dp_item[2]).strip() if len(dp_item) >= 3 and dp_item[2] else ""
+                dp_color = explicit_color
+                dp_eq = eq_grp
+            else:
+                continue
+            if not p_net or not n_net:
+                continue
+            if not dp_name:
+                dp_name = _derive_diff_pair_name(p_net, n_net)
+            for leg, is_pos in ((p_net, True), (n_net, False)):
+                col = dp_color or _infer_palette_color(
+                    interface_name=iface, net_type=net_type or "", role=role or "DIFF", net_name=leg
+                )
+                payload: dict[str, Any] = {
+                    "netType": net_type,
+                    "specialColor": col,
+                    "differentialName": dp_name,
+                    "isPositiveNet": is_pos,
+                    "equalLengthGroupName": dp_eq,
+                }
+                if ret_line is not None:
+                    payload["retLine"] = bool(ret_line)
+                _upsert(leg, payload)
+                dp_handled.add(leg.upper())
+
+        # 2. Single-net or net-list entries (+ aliases / series_nets)
+        net_list: list[str] = []
+        if item.get("net"):
+            net_list.append(str(item["net"]).strip())
+        for seq_k in ("nets", "aliases", "series_nets"):
+            seq_v = item.get(seq_k)
+            if isinstance(seq_v, Sequence) and not isinstance(seq_v, (str, bytes)):
+                net_list.extend(str(x).strip() for x in seq_v if str(x).strip())
+
+        explicit_diff_name = str(
+            item.get("differentialName") or item.get("differential_name") or item.get("diff_pair") or ""
+        ).strip() or None
+        explicit_is_pos = item.get("isPositiveNet", item.get("is_positive_net", item.get("is_positive")))
+
+        for net_n in net_list:
+            if not net_n or net_n.upper() in dp_handled:
+                continue
+            col = explicit_color or _infer_palette_color(
+                interface_name=iface, net_type=net_type or "", role=role, net_name=net_n
+            )
+            payload = {
+                "netType": net_type,
+                "specialColor": col,
+                "equalLengthGroupName": eq_grp,
+            }
+            if explicit_diff_name is not None:
+                payload["differentialName"] = explicit_diff_name
+            if explicit_is_pos is not None:
+                payload["isPositiveNet"] = bool(explicit_is_pos)
+            if ret_line is not None:
+                payload["retLine"] = bool(ret_line)
+            _upsert(net_n, payload)
+
+    return generated
 
 
 def _polygon_to_v4_path(pts: list[tuple[float, float]]) -> list[Any]:
@@ -269,10 +637,12 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             ordered_ids.append(key)
         rec_by_id[key] = (ticket, rtype, str(raw_id) if raw_id is not None else None, body)
 
-    # Map designator -> (comp_key, des_attr_key)
+    # Map designator -> (comp_key, des_attr_key) and existing NET records
     comp_to_des: dict[str, str] = {}
     des_to_attr_key: dict[str, str] = {}
     existing_nets: set[str] = set()
+    existing_net_keys: dict[str, str] = {}
+    existing_net_keys_upper: dict[str, str] = {}
 
     for key in ordered_ids:
         item = rec_by_id.get(key)
@@ -289,7 +659,11 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             try:
                 arr = json.loads(raw_id)
                 if isinstance(arr, list) and len(arr) >= 2:
-                    existing_nets.add(str(arr[1]))
+                    nname = str(arr[1])
+                    existing_nets.add(nname)
+                    if nname:
+                        existing_net_keys[nname] = key
+                        existing_net_keys_upper.setdefault(nname.upper(), key)
             except json.JSONDecodeError:
                 pass
 
@@ -554,11 +928,22 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             continue
         filtered_ids.append(key)
 
-    # Ensure NET declarations exist for any newly added tracks/vias/pours
+    # Ensure NET declarations exist for any newly added tracks/vias/pours or requested net_attributes
+    attr_nets_by_upper: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for net_k, attr_spec in (patch.net_attributes or {}).items():
+        ns = str(net_k or "").strip()
+        if ns and isinstance(attr_spec, Mapping):
+            attr_nets_by_upper[ns.upper()] = (ns, attr_spec)
+
     needed_nets = (
         {tr.net for tr in patch.tracks if tr.net}
         | {v.net for v in patch.vias if v.net}
         | {pr.net for pr in patch.pours if pr.net}
+        | {
+            ns
+            for nu, (ns, _spec) in attr_nets_by_upper.items()
+            if ns not in existing_net_keys and nu not in existing_net_keys_upper
+        }
     ) - existing_nets
 
     net_insert_idx = 0
@@ -568,21 +953,43 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
 
     for net_name in sorted(needed_nets):
         net_id = json.dumps(["NET", net_name], ensure_ascii=False, separators=(",", ":"))
-        rec_by_id[net_id] = (
-            0,
-            "NET",
-            net_id,
-            {
-                "netType": None,
-                "specialColor": None,
-                "retLine": True,
-                "differentialName": None,
-                "isPositiveNet": False,
-                "equalLengthGroupName": None,
-            },
-        )
+        init_body: dict[str, Any] = {
+            "netType": None,
+            "specialColor": None,
+            "retLine": True,
+            "differentialName": None,
+            "isPositiveNet": False,
+            "equalLengthGroupName": None,
+        }
+        if net_name.upper() in attr_nets_by_upper:
+            init_body = _merge_net_attr_body(
+                init_body,
+                attr_nets_by_upper[net_name.upper()][1],
+                preserve_manual=False,
+            )
+        rec_by_id[net_id] = (0, "NET", net_id, init_body)
+        existing_net_keys[net_name] = net_id
+        existing_net_keys_upper.setdefault(net_name.upper(), net_id)
         filtered_ids.insert(net_insert_idx, net_id)
         net_insert_idx += 1
+
+    # Non-destructively update existing NET records with `patch.net_attributes`
+    for net_k, attr_spec in (patch.net_attributes or {}).items():
+        ns = str(net_k or "").strip()
+        if not ns or not isinstance(attr_spec, Mapping):
+            continue
+        target_key = existing_net_keys.get(ns) or existing_net_keys_upper.get(ns.upper())
+        if not target_key or target_key not in rec_by_id:
+            continue
+        t_old, rt_old, rid_old, body_old = rec_by_id[target_key]
+        if rt_old != "NET":
+            continue
+        merged_body = _merge_net_attr_body(
+            body_old if isinstance(body_old, Mapping) else None,
+            attr_spec,
+            preserve_manual=bool(patch.preserve_manual_net_attrs),
+        )
+        rec_by_id[target_key] = (t_old, rt_old, rid_old, merged_body)
 
     # Append new REGION, TRACK (`LINE`), VIA, and POUR records
     for reg in patch.regions:
@@ -1238,6 +1645,8 @@ def apply_pcb_patch_dict(
         board_outline_polygon=outline_poly,
         board_outline_vertices=outline_verts,
         fab_rules=patch_dict.get("fab_rules"),
+        net_attributes=dict(patch_dict.get("net_attributes") or {}),
+        preserve_manual_net_attrs=bool(patch_dict.get("preserve_manual_net_attrs", True)),
     )
     written = write_pcb_patch(project_path, patch, out_path=out_path, target_pcb_uuid=target_pcb_uuid or pcb.uuid)
     return {
@@ -1254,5 +1663,241 @@ def apply_pcb_patch_dict(
             "removed_vias": len(patch.remove_via_ids),
             "removed_regions": len(patch.remove_region_ids),
             "removed_pours": len(patch.remove_pour_ids),
+            "net_attributes": len(patch.net_attributes),
         },
+    }
+
+
+def read_native_net_attributes(
+    project_or_docs: Path | str | Sequence[Any],
+    *,
+    target_pcb_uuid: str | None = None,
+    include_empty: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Read back every active native `NET` record (`specialColor`, `netType`, `differentialName`,
+    `isPositiveNet`, `equalLengthGroupName`, `retLine`) from an `.eprj3`/`.epcb2`/`.epro2` project or `RawDoc` list.
+    """
+    from .eprj3_parser import RawDoc, load_project_docs, parse_container_text
+
+    docs: list[RawDoc]
+    if isinstance(project_or_docs, (Path, str)):
+        p_str = str(project_or_docs)
+        if "||" in p_str and '"DOCHEAD"' in p_str:
+            docs_map: dict[tuple[str, str], RawDoc] = {}
+            parse_container_text(p_str, docs_map)
+            docs = [d for d in docs_map.values() if not d.deleted]
+        else:
+            docs = load_project_docs(Path(project_or_docs))
+    else:
+        docs = [d for d in project_or_docs if not getattr(d, "deleted", False)]
+
+    pcb_docs = [d for d in docs if getattr(d, "doc_type", "") == "PCB"]
+    if not pcb_docs:
+        raise ValueError("No PCB document found while reading native NET attributes")
+
+    chosen = None
+    if target_pcb_uuid:
+        chosen = next((d for d in pcb_docs if d.uuid == target_pcb_uuid), None)
+    if chosen is None:
+        chosen = max(pcb_docs, key=lambda d: len(d.records))
+
+    out: dict[str, dict[str, Any]] = {}
+    for rec_id, (_ticket, rtype, body) in chosen.records.items():
+        if rtype != "NET":
+            continue
+        net_name = ""
+        try:
+            arr = json.loads(rec_id)
+            if isinstance(arr, list) and len(arr) >= 2:
+                net_name = str(arr[1])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not net_name and not include_empty:
+            continue
+        b = body if isinstance(body, Mapping) else {}
+        out[net_name] = {
+            "netType": b.get("netType"),
+            "specialColor": b.get("specialColor"),
+            "retLine": bool(b.get("retLine", True)),
+            "differentialName": b.get("differentialName"),
+            "isPositiveNet": bool(b.get("isPositiveNet", False)),
+            "equalLengthGroupName": b.get("equalLengthGroupName"),
+        }
+    return out
+
+
+def _hash_non_net_pcb_records(docs: Sequence[Any], target_pcb_uuid: str | None = None) -> tuple[str, dict[str, int]]:
+    """Compute a deterministic SHA-256 over all non-`NET` records in the target PCB document."""
+    pcb_docs = [d for d in docs if getattr(d, "doc_type", "") == "PCB" and not getattr(d, "deleted", False)]
+    if not pcb_docs:
+        raise ValueError("No PCB document found")
+    chosen = next((d for d in pcb_docs if target_pcb_uuid and d.uuid == target_pcb_uuid), None)
+    if chosen is None:
+        chosen = max(pcb_docs, key=lambda d: len(d.records))
+
+    counts: dict[str, int] = {}
+    items: list[tuple[str, str, Any]] = []
+    for rec_id, (_t, rtype, body) in sorted(chosen.records.items(), key=lambda kv: kv[0]):
+        if rtype == "NET":
+            continue
+        counts[rtype] = counts.get(rtype, 0) + 1
+        items.append((rec_id, rtype, body))
+    payload = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest(), counts
+
+
+def apply_net_attributes_only(
+    project_path: Path,
+    net_attrs: Mapping[str, Mapping[str, Any]],
+    *,
+    out_path: Path | None = None,
+    preserve_manual: bool = True,
+    target_pcb_uuid: str | None = None,
+    verify_zero_geometry_change: bool = True,
+) -> dict[str, Any]:
+    """Pure non-destructive `NET` color/class/diff/equal-length writer with strict zero-copper-mutation proof.
+
+    Re-parses the written project from disk and verifies:
+      1. `describe_pcb_geometry(before_pcb)["sha256"] == describe_pcb_geometry(after_pcb)["sha256"]`
+         and identical canonical geometry payloads;
+      2. 100% identical non-`NET` V4 PCB record hash (tracks, vias, pads, pours, components, regions,
+         cutouts, rules, silkscreen untouched byte-for-object);
+      3. 100% identical electrical pad-to-net assignment set;
+      4. Per-net readback match for every requested attribute (respecting `preserve_manual`).
+    """
+    from .candidate_optimizer import describe_pcb_geometry
+    from .eprj3_parser import load_project_docs, parse_pcb_from_docs
+
+    src = Path(project_path).resolve()
+    before_docs = load_project_docs(src)
+    before_pcb = parse_pcb_from_docs(before_docs)
+    eff_uuid = target_pcb_uuid or before_pcb.uuid
+    before_geom = describe_pcb_geometry(before_pcb)
+    before_non_net_hash, before_rec_counts = _hash_non_net_pcb_records(before_docs, eff_uuid)
+    before_pad_nets = sorted(
+        (ref, str(p.num), (p.net or "").strip())
+        for ref, comp in before_pcb.components.items()
+        for p in comp.pads
+    )
+    before_attrs = read_native_net_attributes(before_docs, target_pcb_uuid=eff_uuid)
+    before_attrs_upper = {k.upper(): (k, v) for k, v in before_attrs.items()}
+
+    # Compute expected post-write attributes per requested net
+    expected_by_net: dict[str, dict[str, Any]] = {}
+    preserved_manual_nets: list[str] = []
+    for raw_net, req in net_attrs.items():
+        ns = str(raw_net or "").strip()
+        if not ns or not isinstance(req, Mapping):
+            continue
+        prev_entry = before_attrs_upper.get(ns.upper())
+        canon_name = prev_entry[0] if prev_entry else ns
+        prev_body = prev_entry[1] if prev_entry else None
+        exp_body = _merge_net_attr_body(prev_body, req, preserve_manual=preserve_manual)
+        expected_by_net[canon_name] = exp_body
+        if preserve_manual and prev_body:
+            norm_req = _normalize_native_net_attr_dict(req)
+            if any(
+                prev_body.get(f) not in (None, "")
+                and f in norm_req
+                and norm_req[f] not in (None, "", prev_body.get(f))
+                for f in ("specialColor", "netType", "differentialName", "equalLengthGroupName")
+            ):
+                preserved_manual_nets.append(canon_name)
+
+    patch = PcbPatch(
+        net_attributes={str(k): dict(v) for k, v in net_attrs.items() if isinstance(v, Mapping)},
+        preserve_manual_net_attrs=bool(preserve_manual),
+    )
+    written = write_pcb_patch(src, patch, out_path=out_path, target_pcb_uuid=eff_uuid)
+
+    # Re-open project from disk to verify persisted state
+    if out_path is not None and Path(out_path).resolve().is_dir():
+        reload_target = Path(out_path).resolve()
+    elif out_path is None and src.is_dir():
+        reload_target = src
+    else:
+        reload_target = written
+
+    after_docs = load_project_docs(reload_target)
+    after_pcb = parse_pcb_from_docs(after_docs)
+    after_geom = describe_pcb_geometry(after_pcb)
+    after_non_net_hash, after_rec_counts = _hash_non_net_pcb_records(after_docs, eff_uuid)
+    after_pad_nets = sorted(
+        (ref, str(p.num), (p.net or "").strip())
+        for ref, comp in after_pcb.components.items()
+        for p in comp.pads
+    )
+    after_attrs = read_native_net_attributes(after_docs, target_pcb_uuid=eff_uuid)
+    after_attrs_upper = {k.upper(): (k, v) for k, v in after_attrs.items()}
+
+    geom_unchanged = (
+        before_geom["sha256"] == after_geom["sha256"]
+        and before_geom["payload"] == after_geom["payload"]
+    )
+    non_net_unchanged = before_non_net_hash == after_non_net_hash
+    pad_nets_unchanged = before_pad_nets == after_pad_nets
+
+    if verify_zero_geometry_change and not (geom_unchanged and non_net_unchanged and pad_nets_unchanged):
+        raise RuntimeError(
+            "apply_net_attributes_only detected unintended geometry or electrical mutation: "
+            f"geom_unchanged={geom_unchanged}, non_net_unchanged={non_net_unchanged}, "
+            f"pad_nets_unchanged={pad_nets_unchanged}"
+        )
+
+    mismatches: list[dict[str, Any]] = []
+    per_net_verification: dict[str, dict[str, Any]] = {}
+    updated_count = 0
+    for canon_name, exp_body in expected_by_net.items():
+        got_pair = after_attrs_upper.get(canon_name.upper())
+        got_body = got_pair[1] if got_pair else None
+        prev_pair = before_attrs_upper.get(canon_name.upper())
+        prev_body = prev_pair[1] if prev_pair else None
+        if prev_body != got_body:
+            updated_count += 1
+        ok_net = got_body is not None and all(got_body.get(f) == exp_body.get(f) for f in NATIVE_NET_ATTR_FIELDS)
+        per_net_verification[canon_name] = {
+            "ok": ok_net,
+            "expected": {f: exp_body.get(f) for f in NATIVE_NET_ATTR_FIELDS},
+            "actual": {f: got_body.get(f) for f in NATIVE_NET_ATTR_FIELDS} if got_body else None,
+        }
+        if not ok_net:
+            mismatches.append({"net": canon_name, "expected": exp_body, "actual": got_body})
+
+    counts_before = {
+        "tracks": len(before_pcb.tracks),
+        "vias": len(before_pcb.vias),
+        "pours": len(before_pcb.pours),
+        "components": len(before_pcb.components),
+        "pads": len(before_pad_nets),
+        "regions": len(before_pcb.regions),
+        "non_net_records": sum(before_rec_counts.values()),
+    }
+    counts_after = {
+        "tracks": len(after_pcb.tracks),
+        "vias": len(after_pcb.vias),
+        "pours": len(after_pcb.pours),
+        "components": len(after_pcb.components),
+        "pads": len(after_pad_nets),
+        "regions": len(after_pcb.regions),
+        "non_net_records": sum(after_rec_counts.values()),
+    }
+
+    return {
+        "ok": geom_unchanged and non_net_unchanged and pad_nets_unchanged and not mismatches,
+        "written_path": str(written),
+        "reload_target": str(reload_target),
+        "geometry_fingerprint_before": before_geom["sha256"],
+        "geometry_fingerprint_after": after_geom["sha256"],
+        "geometry_unchanged": geom_unchanged,
+        "non_net_record_hash_before": before_non_net_hash,
+        "non_net_record_hash_after": after_non_net_hash,
+        "non_net_records_unchanged": non_net_unchanged,
+        "electrical_pad_nets_unchanged": pad_nets_unchanged,
+        "counts_before": counts_before,
+        "counts_after": counts_after,
+        "nets_requested": len(expected_by_net),
+        "nets_updated": updated_count,
+        "nets_preserved_manual": sorted(set(preserved_manual_nets)),
+        "per_net_verification": per_net_verification,
+        "mismatches": mismatches,
     }

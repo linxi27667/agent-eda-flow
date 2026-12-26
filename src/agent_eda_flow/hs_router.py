@@ -25,6 +25,7 @@ import collections
 import heapq
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -122,6 +123,17 @@ class LengthGroupSpec:
     timing_budget_ps: float | None = None
     budget_source: str | None = None
     diff_pairs: tuple[tuple[str, str], ...] = ()
+    intra_pair_max_skew_mil: float | None = None
+    intra_pair_max_skew_ps: float | None = None
+    reserved_zone_bbox: tuple[float, float, float, float] | None = None
+    max_meander_amp_mil: float = 42.0
+    min_meander_amp_mil: float = 12.0
+    min_pitch_to_width_ratio: float = 3.0
+    min_lead_straight_mil: float = 12.0
+    neighbor_clearance_mil: float | None = None
+    shorten_detours_first: bool = True
+    detour_ratio_threshold: float = 1.20
+    interface_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -771,6 +783,367 @@ def _route_bundle_centerline_astar(
     return chain
 
 
+def _clip_segment_to_bbox(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    bbox: tuple[float, float, float, float],
+) -> tuple[float, float] | None:
+    """Liang-Barsky parametric clipping returning `[t_min, t_max]` inside `bbox`, or `None` if disjoint."""
+    bx1, by1, bx2, by2 = min(bbox[0], bbox[2]), min(bbox[1], bbox[3]), max(bbox[0], bbox[2]), max(bbox[1], bbox[3])
+    dx, dy = x2 - x1, y2 - y1
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x1 - bx1),
+        (dx, bx2 - x1),
+        (-dy, y1 - by1),
+        (dy, by2 - y1),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (t0, t1) if t1 >= t0 else None
+
+
+def _measure_self_coupling_gap_mil(segs: Sequence[TrackSpec]) -> float | None:
+    """Return the minimum copper edge-to-edge gap (mil) between non-adjacent segments of the same meander."""
+    if len(segs) < 3:
+        return None
+    min_gap: float | None = None
+    n = len(segs)
+    for i in range(n):
+        a = segs[i]
+        for j in range(i + 2, n):
+            b = segs[j]
+            if a.layer_id != b.layer_id:
+                continue
+            d = _seg_to_seg_dist(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2) - 0.5 * (a.width + b.width)
+            if min_gap is None or d < min_gap:
+                min_gap = d
+    return round(min_gap, 3) if min_gap is not None else None
+
+
+def _measure_min_foreign_clearance_mil(
+    segs: Sequence[TrackSpec],
+    obs: _ObstacleContext,
+    own_nets: set[str],
+) -> float | None:
+    """Measure the exact minimum copper edge-to-edge clearance from `segs` to foreign tracks, vias, and pads."""
+    best: float | None = None
+    for s in segs:
+        hw = s.width * 0.5
+        m = hw + 80.0
+        seen_t: set[int] = set()
+        seen_p: set[int] = set()
+        for ix in obs._brange(min(s.x1, s.x2) - m, max(s.x1, s.x2) + m):
+            for iy in obs._brange(min(s.y1, s.y2) - m, max(s.y1, s.y2) + m):
+                for t in obs.trk_buckets.get((s.layer_id, ix, iy), ()):
+                    tid = id(t)
+                    if tid in seen_t or t.net in own_nets:
+                        continue
+                    seen_t.add(tid)
+                    g = _seg_to_seg_dist(s.x1, s.y1, s.x2, s.y2, t.x1, t.y1, t.x2, t.y2) - hw - t.width * 0.5
+                    if best is None or g < best:
+                        best = g
+                for p in obs.pad_buckets.get((ix, iy), ()):
+                    pid = id(p)
+                    if pid in seen_p or p.net in own_nets or p.layer_id not in {s.layer_id, 12}:
+                        continue
+                    seen_p.add(pid)
+                    g = (
+                        _seg_to_rect_dist(
+                            s.x1, s.y1, s.x2, s.y2,
+                            p.x - p.width * 0.5, p.y - p.height * 0.5,
+                            p.x + p.width * 0.5, p.y + p.height * 0.5,
+                        )
+                        - hw
+                    )
+                    if best is None or g < best:
+                        best = g
+                for vx, vy, vr, _hd, vnet in obs.via_buckets.get((ix, iy), ()):
+                    if vnet in own_nets:
+                        continue
+                    g = _seg_to_point_dist(s.x1, s.y1, s.x2, s.y2, vx, vy) - hw - vr
+                    if best is None or g < best:
+                        best = g
+    return round(best, 3) if best is not None else None
+
+
+def _meander_segment_chain_detailed(
+    seg: TrackSpec,
+    delta_mil: float,
+    obs: _ObstacleContext,
+    own_net: str,
+    *,
+    clr: float = 5.0,
+    max_amp: float = 48.0,
+    min_amp: float = 12.0,
+    min_seg_len: float = 70.0,
+    reserved_zone_bbox: tuple[float, float, float, float] | None = None,
+    min_pitch_ratio: float = 3.0,
+    min_lead_straight: float = 12.0,
+    neighbor_clr: float | None = None,
+) -> tuple[list[TrackSpec], float, dict[str, Any] | None]:
+    """Insert uniform `45°/135°` octilinear meander waves with strict self-coupling (`>= 3W`),
+    neighbor crosstalk spacing, entry/exit straight leads, and optional `reserved_zone_bbox` containment.
+    """
+    dx, dy = seg.x2 - seg.x1, seg.y2 - seg.y1
+    slen = math.hypot(dx, dy)
+    eff_min_amp = max(6.0, float(min_amp))
+    eff_max_amp = max(eff_min_amp, float(max_amp))
+    eff_lead = max(6.0, float(min_lead_straight), 2.0 * seg.width)
+    eff_clr = max(float(clr), float(neighbor_clr) if neighbor_clr is not None else float(clr))
+    eff_self_gap = max(float(clr), float(min_pitch_ratio) * seg.width)
+
+    if slen < max(26.0, float(min_seg_len)) or delta_mil <= 1.5:
+        return [seg], 0.0, None
+    ux, uy = dx / slen, dy / slen
+    nx, ny = -uy, ux
+
+    # Restrict usable axial interval `[s_lo, s_hi]` to `reserved_zone_bbox` when provided
+    s_lo = eff_lead
+    s_hi = slen - eff_lead
+    zx1 = zy1 = zx2 = zy2 = 0.0
+    if reserved_zone_bbox is not None:
+        zx1 = min(reserved_zone_bbox[0], reserved_zone_bbox[2])
+        zy1 = min(reserved_zone_bbox[1], reserved_zone_bbox[3])
+        zx2 = max(reserved_zone_bbox[0], reserved_zone_bbox[2])
+        zy2 = max(reserved_zone_bbox[1], reserved_zone_bbox[3])
+        hw_pad = seg.width * 0.5 + 0.5
+        clipped = _clip_segment_to_bbox(
+            seg.x1, seg.y1, seg.x2, seg.y2, (zx1 + hw_pad, zy1 + hw_pad, zx2 - hw_pad, zy2 - hw_pad)
+        )
+        if clipped is None:
+            return [seg], 0.0, None
+        s_lo = max(s_lo, clipped[0] * slen + 2.0)
+        s_hi = min(s_hi, clipped[1] * slen - 2.0)
+    avail_span = s_hi - s_lo
+    if avail_span < 20.0:
+        return [seg], 0.0, None
+
+    sqrt2 = math.sqrt(2.0)
+    # Build two disciplined 45°/135° geometries:
+    #   (A) Pure 45°/135° trapezoid wave (ideal for gentle/moderate compensation, bevel = h)
+    #   (B) Chamfered 45°/135° trombone wave (high length density inside compact reserved zones, bevel = c)
+    # Center-to-center spacing includes `+ seg.width` so true copper edge-to-edge self-gap >= eff_self_gap (`>= 3W`)!
+    flat_min = max(eff_self_gap + seg.width, 2.0 * seg.width + eff_clr + 1.0)
+    diag_gap_min = max((eff_self_gap + seg.width) * sqrt2, (2.0 * seg.width + eff_clr + 1.0) * sqrt2)
+    c_chamfer = max(6.0, round(max(1.5 * seg.width, 0.5 * eff_min_amp * 0.7), 2))
+    const_loss_tromb = 4.0 * c_chamfer * (2.0 - sqrt2)
+    step_gain_trap = 2.0 * (sqrt2 - 1.0)
+
+    def _pts_in_zone(pts: Sequence[tuple[float, float]]) -> bool:
+        if reserved_zone_bbox is None:
+            return True
+        hw_p = seg.width * 0.5
+        return all(zx1 + hw_p <= px <= zx2 - hw_p and zy1 + hw_p <= py <= zy2 - hw_p for px, py in pts)
+
+    def _try_build(
+        style: str,
+        n_waves: int,
+        h_cand: float,
+        lead_s: float,
+        side: float,
+    ) -> tuple[list[TrackSpec], float, dict[str, Any]] | None:
+        if style == "trapezoid":
+            flat_top = flat_min
+            gap_w = diag_gap_min
+            bump_span = 2.0 * h_cand + flat_top
+            wave_pitch = bump_span + gap_w
+            total_span = n_waves * wave_pitch - gap_w
+            if total_span > avail_span + 1e-3:
+                return None
+            pts: list[tuple[float, float]] = [(seg.x1, seg.y1)]
+            cur_s = lead_s
+            meander_only_pts: list[tuple[float, float]] = []
+            for _w in range(n_waves):
+                p1 = (seg.x1 + ux * cur_s, seg.y1 + uy * cur_s)
+                p2 = (p1[0] + ux * h_cand + nx * side * h_cand, p1[1] + uy * h_cand + ny * side * h_cand)
+                p3 = (p2[0] + ux * flat_top, p2[1] + uy * flat_top)
+                p4 = (p1[0] + ux * bump_span, p1[1] + uy * bump_span)
+                pts.extend([p1, p2, p3, p4])
+                meander_only_pts.extend([p1, p2, p3, p4])
+                cur_s += wave_pitch
+            pts.append((seg.x2, seg.y2))
+        else:
+            # Chamfered 45°/135° trombone: vertical legs & 45° bevels all maintain >= eff_self_gap copper edge gap
+            c = min(c_chamfer, max(4.0, (h_cand - 2.0) * 0.45))
+            if h_cand < 2.0 * c + eff_self_gap + seg.width:
+                return None
+            flat_top = flat_min
+            gap_w = diag_gap_min
+            bump_span = 4.0 * c + flat_top
+            wave_pitch = bump_span + gap_w
+            total_span = n_waves * wave_pitch - gap_w
+            if total_span > avail_span + 1e-3:
+                return None
+            pts = [(seg.x1, seg.y1)]
+            meander_only_pts = []
+            cur_s = lead_s
+            for _w in range(n_waves):
+                p1 = (seg.x1 + ux * cur_s, seg.y1 + uy * cur_s)
+                p2 = (p1[0] + ux * c + nx * side * c, p1[1] + uy * c + ny * side * c)
+                p3 = (p1[0] + ux * c + nx * side * (h_cand - c), p1[1] + uy * c + ny * side * (h_cand - c))
+                p4 = (p1[0] + ux * (2.0 * c) + nx * side * h_cand, p1[1] + uy * (2.0 * c) + ny * side * h_cand)
+                p5 = (p4[0] + ux * flat_top, p4[1] + uy * flat_top)
+                p6 = (p5[0] + ux * c - nx * side * c, p5[1] + uy * c - ny * side * c)
+                p7 = (p5[0] + ux * c - nx * side * (h_cand - c), p5[1] + uy * c - ny * side * (h_cand - c))
+                p8 = (p1[0] + ux * bump_span, p1[1] + uy * bump_span)
+                wave_pts = [p1, p2, p3, p4, p5, p6, p7, p8]
+                pts.extend(wave_pts)
+                meander_only_pts.extend(wave_pts)
+                cur_s += wave_pitch
+            pts.append((seg.x2, seg.y2))
+
+        if not _pts_in_zone(meander_only_pts):
+            return None
+        pts = _merge_collinear(pts)
+        if not all(_is_octilinear_seg(a, b, tol_deg=1.5) for a, b in zip(pts, pts[1:], strict=False)):
+            return None
+        # Check exact legality against foreign copper, pads, vias, keepouts & board edge
+        for a, b in zip(pts[1:-1], pts[2:-1], strict=False):
+            if not obs.seg_clear(
+                a[0], a[1], b[0], b[1], seg.layer_id, seg.width, {own_net},
+                clr=eff_clr, pad_clr=eff_clr + 0.4, via_clr=eff_clr + 0.4,
+            ):
+                return None
+        added = _polyline_length(pts) - slen
+        if added <= 1.0 or added > delta_mil + max(4.0, delta_mil * 0.25):
+            return None
+        out_segs = [
+            TrackSpec(
+                own_net, seg.layer_id, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg.width, seg.locked
+            )
+            for a, b in zip(pts, pts[1:], strict=False)
+            if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.05
+        ]
+        if len(out_segs) < 3:
+            return None
+        self_gap = _measure_self_coupling_gap_mil(out_segs)
+        if self_gap is not None and self_gap < eff_self_gap - 0.5:
+            return None
+        min_nbr = _measure_min_foreign_clearance_mil(out_segs[1:-1], obs, {own_net})
+        if min_nbr is not None and min_nbr < eff_clr - 0.3:
+            return None
+        mxs = [p[0] for p in meander_only_pts]
+        mys = [p[1] for p in meander_only_pts]
+        lead_in = round(lead_s, 2)
+        lead_out = round(slen - (lead_s + total_span), 2)
+        meta: dict[str, Any] = {
+            "net": own_net,
+            "layer_id": seg.layer_id,
+            "style": style,
+            "mode": "single_ended_meander",
+            "waves": n_waves,
+            "amplitude_mil": round(h_cand, 2),
+            "pitch_mil": round(wave_pitch, 2),
+            "min_self_gap_mil": self_gap,
+            "required_self_gap_mil": round(eff_self_gap, 2),
+            "self_coupling_ok": self_gap is None or self_gap >= eff_self_gap - 0.5,
+            "min_neighbor_clearance_mil": min_nbr,
+            "required_neighbor_clearance_mil": round(eff_clr, 2),
+            "neighbor_crosstalk_ok": min_nbr is None or min_nbr >= eff_clr - 0.3,
+            "lead_in_mil": lead_in,
+            "lead_out_mil": lead_out,
+            "in_reserved_zone": reserved_zone_bbox is not None,
+            "center_xy_mil": [round(0.5 * (min(mxs) + max(mxs)), 2), round(0.5 * (min(mys) + max(mys)), 2)],
+            "bbox_mil": [round(min(mxs), 2), round(min(mys), 2), round(max(mxs), 2), round(max(mys), 2)],
+            "added_mil": round(added, 3),
+        }
+        return out_segs, max(0.0, added), meta
+
+    n_ideal_trap = max(1, int(math.ceil(delta_mil / max(1.0, step_gain_trap * min(eff_max_amp, 30.0)))))
+    wave_order: list[int] = list(
+        dict.fromkeys(
+            w_n
+            for w_n in (
+                n_ideal_trap,
+                n_ideal_trap + 1,
+                n_ideal_trap + 2,
+                max(1, n_ideal_trap - 1),
+                1, 2, 3, 4, 6, 8, 10, 12, 16,
+            )
+            if 1 <= w_n <= 16
+        )
+    )
+
+    # Prefer exact full-delta clean waves first (trapezoid -> chamfered trombone), then partial-delta fallback
+    best_partial: tuple[float, list[TrackSpec], float, dict[str, Any]] | None = None
+    for exact_pass in (True, False):
+        for style in ("trapezoid", "trombone"):
+            for n_waves in wave_order:
+                per_wave_delta = delta_mil / n_waves
+                if style == "trapezoid":
+                    h_ideal = per_wave_delta / step_gain_trap
+                else:
+                    h_ideal = (per_wave_delta + const_loss_tromb) * 0.5
+                if exact_pass:
+                    if h_ideal < eff_min_amp or h_ideal > eff_max_amp:
+                        continue
+                    h_cands: tuple[float, ...] = (h_ideal,)
+                else:
+                    if h_ideal < eff_min_amp and n_waves > 1:
+                        continue
+                    h_cands = tuple(
+                        dict.fromkeys(
+                            h_v
+                            for h_v in (
+                                min(eff_max_amp, max(eff_min_amp, h_ideal)),
+                                min(eff_max_amp, max(eff_min_amp, h_ideal * 0.75)),
+                                min(eff_max_amp, 28.0),
+                                min(eff_max_amp, 20.0),
+                                min(eff_max_amp, 15.0),
+                                eff_min_amp,
+                            )
+                            if eff_min_amp <= h_v <= eff_max_amp
+                        )
+                    )
+                for h_cand in h_cands:
+                    if style == "trapezoid":
+                        bump_s = 2.0 * h_cand + flat_min
+                        wp = bump_s + diag_gap_min
+                        tot_s = n_waves * wp - diag_gap_min
+                    else:
+                        c = min(c_chamfer, max(4.0, (h_cand - 2.0) * 0.45))
+                        if h_cand < 2.0 * c + eff_self_gap + seg.width:
+                            continue
+                        fl = flat_min
+                        gw = diag_gap_min
+                        wp = (4.0 * c + fl) + gw
+                        tot_s = n_waves * wp - gw
+                    if tot_s > avail_span + 1e-3:
+                        continue
+                    slack = max(0.0, avail_span - tot_s)
+                    for frac in (0.5, 0.25, 0.75, 0.12, 0.88):
+                        lead_s = s_lo + slack * frac
+                        for side in (1.0, -1.0):
+                            built = _try_build(style, n_waves, h_cand, lead_s, side)
+                            if built is None:
+                                continue
+                            out_segs, added, meta = built
+                            if exact_pass or abs(added - delta_mil) <= 3.0:
+                                return out_segs, added, meta
+                            err = abs(added - delta_mil)
+                            if best_partial is None or err < best_partial[0]:
+                                best_partial = (err, out_segs, added, meta)
+    if best_partial is not None:
+        return best_partial[1], best_partial[2], best_partial[3]
+    return [seg], 0.0, None
+
+
 def _meander_segment_chain(
     seg: TrackSpec,
     delta_mil: float,
@@ -781,104 +1154,27 @@ def _meander_segment_chain(
     max_amp: float = 48.0,
     min_amp: float = 12.0,
     min_seg_len: float = 70.0,
+    reserved_zone_bbox: tuple[float, float, float, float] | None = None,
+    min_pitch_ratio: float = 3.0,
+    min_lead_straight: float = 12.0,
+    neighbor_clr: float | None = None,
 ) -> tuple[list[TrackSpec], float]:
-    """Insert one or more smooth, uniform-amplitude `135°` octilinear trapezoid waves along a long straight segment.
-
-    Enforces commercial serpentine hygiene (`min_seg_len >= 70 mil`, `min_amp >= 12 mil`, forbidding `< 10 mil`
-    fine sawtooth caterpillar jitter).
-    """
-    dx, dy = seg.x2 - seg.x1, seg.y2 - seg.y1
-    slen = math.hypot(dx, dy)
-    eff_min_amp = max(10.0, float(min_amp))
-    if slen < max(26.0, float(min_seg_len)) or delta_mil <= 2.0:
-        return [seg], 0.0
-    ux, uy = dx / slen, dy / slen
-    nx, ny = -uy, ux
-
-    # Prefer a SINGLE uniform-amplitude multi-wave accordion matching the full `delta_mil` in 1 clean pass
-    # (never stack 6 disjoint 1-wave bumps when 1 uniform 8-wave accordion fits cleanly!).
-    step_gain = 2.0 * (math.sqrt(2.0) - 1.0)
-    n_ideal_30 = max(1, int(math.ceil(delta_mil / max(1.0, step_gain * min(max_amp, 30.0)))))
-    wave_order: list[int] = list(
-        dict.fromkeys(
-            [
-                w_n
-                for w_n in (
-                    n_ideal_30,
-                    n_ideal_30 + 1,
-                    n_ideal_30 + 2,
-                    max(1, n_ideal_30 - 1),
-                    1, 2, 3, 4, 6, 8, 10, 12, 16,
-                )
-                if 1 <= w_n <= 16
-            ]
-        )
+    """Insert uniform-amplitude `45°/135°` octilinear meanders along a straight segment."""
+    segs, added, _meta = _meander_segment_chain_detailed(
+        seg,
+        delta_mil,
+        obs,
+        own_net,
+        clr=clr,
+        max_amp=max_amp,
+        min_amp=min_amp,
+        min_seg_len=min_seg_len,
+        reserved_zone_bbox=reserved_zone_bbox,
+        min_pitch_ratio=min_pitch_ratio,
+        min_lead_straight=min_lead_straight,
+        neighbor_clr=neighbor_clr,
     )
-    # Pass A: exact full-delta uniform accordions (`h_ideal` within `[eff_min_amp, max_amp]`)
-    # Pass B: partial-delta fallback when narrow corridor caps amplitude below `h_ideal`
-    for exact_pass in (True, False):
-        for n_waves in wave_order:
-            per_wave_delta = delta_mil / n_waves
-            h_ideal = per_wave_delta / step_gain
-            if exact_pass:
-                if h_ideal < eff_min_amp or h_ideal > max_amp:
-                    continue
-                h_cands = (h_ideal,)
-            else:
-                if h_ideal < eff_min_amp and n_waves > 1:
-                    continue
-                h_cands = tuple(
-                    dict.fromkeys(
-                        h_v
-                        for h_v in (
-                            min(max_amp, max(eff_min_amp, h_ideal)),
-                            min(max_amp, max(eff_min_amp, h_ideal * 0.75)),
-                            28.0,
-                            20.0,
-                            15.0,
-                            eff_min_amp,
-                        )
-                        if eff_min_amp <= h_v <= max_amp
-                    )
-                )
-            for h_cand in h_cands:
-                flat_top = max(6.0, seg.width + clr + 1.0)
-                gap_w = max(6.0, seg.width + clr + 1.0)
-                wave_pitch = 2.0 * h_cand + flat_top + gap_w
-                total_span = n_waves * wave_pitch - gap_w
-                if total_span >= slen - 12.0:
-                    continue
-                slack = slen - total_span - 12.0
-                for frac in (0.5, 0.25, 0.75, 0.12, 0.88):
-                    lead = 6.0 + slack * frac
-                    for side in (1.0, -1.0):
-                        pts: list[tuple[float, float]] = [(seg.x1, seg.y1)]
-                        cur_s = lead
-                        for _w in range(n_waves):
-                            p1 = (seg.x1 + ux * cur_s, seg.y1 + uy * cur_s)
-                            p2 = (p1[0] + ux * h_cand + nx * side * h_cand, p1[1] + uy * h_cand + ny * side * h_cand)
-                            p3 = (p2[0] + ux * flat_top, p2[1] + uy * flat_top)
-                            p4 = (p1[0] + ux * (2.0 * h_cand + flat_top), p1[1] + uy * (2.0 * h_cand + flat_top))
-                            pts.extend([p1, p2, p3, p4])
-                            cur_s += wave_pitch
-                        pts.append((seg.x2, seg.y2))
-                        pts = _merge_collinear(pts)
-                        # Check exact legality of every meander leg against ALL foreign copper & board edges
-                        ok = True
-                        for a, b in zip(pts[1:-1], pts[2:-1], strict=False):
-                            if not obs.seg_clear(a[0], a[1], b[0], b[1], seg.layer_id, seg.width, {own_net}, clr=clr, pad_clr=clr + 0.4, via_clr=clr + 0.4):
-                                ok = False
-                                break
-                        if ok:
-                            added = _polyline_length(pts) - slen
-                            if added > delta_mil + max(4.0, delta_mil * 0.2):
-                                continue
-                            out_segs = [
-                                TrackSpec(own_net, seg.layer_id, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), seg.width, seg.locked)
-                                for a, b in zip(pts, pts[1:], strict=False)
-                            ]
-                            return out_segs, max(0.0, added)
-    return [seg], 0.0
+    return segs, added
 
 
 def compute_diff_pair_coupling_metrics(
@@ -4513,6 +4809,1059 @@ def audit_ddr_byte_groups(
     }
 
 
+C0_MM_PER_PS = 0.299792458  # Speed of light in vacuum: 299.792458 mm/ns = 0.299792458 mm/ps
+_BOARD_ONLY_REF_PLANES: frozenset[str] = frozenset(
+    {"BOARD_ONLY", "BOARD_PIN_TO_PIN", "PCB_ONLY", "PCB_PAD_TO_PAD", "PAD_TO_PAD", "PIN_TO_PIN", "BALL_TO_BALL"}
+)
+
+
+def _resolve_stackup_optional(resolved_stackup: Any) -> tuple[Any | None, list[str]]:
+    """Resolve `ResolvedStackup` from object, preset code, or custom mapping without fabricating defaults."""
+    from .stackup_resolver import ResolvedStackup, resolve_stackup
+
+    if resolved_stackup is None:
+        return None, ["missing_resolved_stackup"]
+    if isinstance(resolved_stackup, ResolvedStackup):
+        gaps: list[str] = []
+        if str(resolved_stackup.evidence_status).upper() != "VALID":
+            gaps.append(f"stackup_evidence_status:{resolved_stackup.evidence_status}")
+        return resolved_stackup, gaps
+    if isinstance(resolved_stackup, str):
+        s = resolved_stackup.strip()
+        if not s:
+            return None, ["missing_resolved_stackup"]
+        try:
+            st = resolve_stackup(stackup_code=s)
+        except Exception as exc:
+            return None, [f"invalid_stackup_code:{s}:{exc}"]
+        gaps = [] if str(st.evidence_status).upper() == "VALID" else [f"stackup_evidence_status:{st.evidence_status}"]
+        return st, gaps
+    if isinstance(resolved_stackup, Mapping):
+        try:
+            st = resolve_stackup(custom_stackup=resolved_stackup)
+        except Exception as exc:
+            return None, [f"invalid_custom_stackup:{exc}"]
+        gaps = [] if str(st.evidence_status).upper() == "VALID" else [f"stackup_evidence_status:{st.evidence_status}"]
+        return st, gaps
+    return None, [f"unsupported_stackup_type:{type(resolved_stackup).__name__}"]
+
+
+def _layer_propagation_params(
+    resolved_stackup: Any,
+    eda_layer_id: int,
+    width_mil: float = 5.0,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Compute exact per-layer effective Er and propagation velocity `v_p = c / sqrt(Er_eff)` (microstrip vs stripline)."""
+    from .si_pi_engine import calc_microstrip_z0, calc_stripline_z0
+
+    gaps: list[str] = []
+    try:
+        xs = resolved_stackup.get_cross_section(int(eda_layer_id))
+    except Exception:
+        return None, [f"layer_not_in_stackup:L{eda_layer_id}"]
+
+    mode = str(xs.get("geometry_mode") or "")
+    eff_h = xs.get("effective_h_mil")
+    eff_er_bulk = xs.get("effective_er")
+    cu_oz = float(xs.get("copper_oz") or 1.0)
+    if eff_er_bulk is None or eff_h is None or float(eff_er_bulk) <= 0.0 or float(eff_h) <= 0.0:
+        return None, [f"missing_dielectric_model:L{eda_layer_id}"]
+    if mode in {"unreferenced_outer", "unreferenced_inner"}:
+        gaps.append(f"missing_reference_plane:L{eda_layer_id}")
+        return None, gaps
+
+    w = max(1.0, float(width_mil))
+    if bool(xs.get("is_outer")):
+        z0, er_eff = calc_microstrip_z0(w, float(eff_h), float(eff_er_bulk), cu_oz)
+        prop_mode = "microstrip"
+    else:
+        z0, er_eff = calc_stripline_z0(
+            w,
+            xs.get("ref_above_h_mil"),
+            xs.get("ref_below_h_mil"),
+            float(eff_er_bulk),
+            cu_oz,
+        )
+        prop_mode = mode or "stripline"
+
+    er_eff_f = max(1.0, float(er_eff))
+    vp_mm_per_ps = C0_MM_PER_PS / math.sqrt(er_eff_f)
+    vp_mil_per_ps = vp_mm_per_ps / MIL_TO_MM
+    delay_ps_per_mm = 1.0 / vp_mm_per_ps
+    delay_ps_per_mil = MIL_TO_MM / vp_mm_per_ps
+    return (
+        {
+            "eda_layer_id": int(eda_layer_id),
+            "physical_index": int(xs.get("physical_index") or 0),
+            "geometry_mode": prop_mode,
+            "reference_layers": list(xs.get("adjacent_reference_layers") or ()),
+            "ref_above_eda_id": xs.get("ref_above_eda_id"),
+            "ref_below_eda_id": xs.get("ref_below_eda_id"),
+            "er_bulk": round(float(eff_er_bulk), 4),
+            "er_eff": round(er_eff_f, 4),
+            "z0_ohm": round(float(z0), 2),
+            "velocity_mm_per_ps": round(vp_mm_per_ps, 6),
+            "velocity_mil_per_ps": round(vp_mil_per_ps, 4),
+            "delay_ps_per_mm": round(delay_ps_per_mm, 4),
+            "delay_ps_per_mil": round(delay_ps_per_mil, 6),
+        },
+        gaps,
+    )
+
+
+def _compute_via_z_span_delay(
+    resolved_stackup: Any,
+    layer_a_eda: int,
+    layer_b_eda: int,
+) -> tuple[float, float, float, float]:
+    """Return `(z_span_mil, er_z, delay_ps, unused_stub_mil)` for a via transition between two copper layers."""
+    la = resolved_stackup.get_layer_by_eda_id(int(layer_a_eda))
+    lb = resolved_stackup.get_layer_by_eda_id(int(layer_b_eda))
+    p_lo = min(la.physical_index, lb.physical_index)
+    p_hi = max(la.physical_index, lb.physical_index)
+    if p_lo == p_hi:
+        return 0.0, float(resolved_stackup.er), 0.0, 0.0
+
+    z_mil = 0.0
+    weighted_er = 0.0
+    d_sum = 0.0
+    layers = resolved_stackup.copper_layers
+    for phys_i in range(p_lo, p_hi):
+        cl = layers[phys_i - 1]
+        dh = float(cl.dielectric_below_mil or 0.0)
+        der = float(cl.er_below or resolved_stackup.er)
+        z_mil += dh
+        weighted_er += dh * der
+        d_sum += dh
+        if phys_i > p_lo:
+            z_mil += cl.copper_thickness_mil
+    er_z = weighted_er / max(1e-6, d_sum) if d_sum > 0.0 else float(resolved_stackup.er)
+    delay_ps = (z_mil * MIL_TO_MM) * math.sqrt(max(1.0, er_z)) / C0_MM_PER_PS
+
+    # Estimate unused through-hole stub length outside `[p_lo, p_hi]`
+    stub_mil = 0.0
+    for phys_i in range(1, p_lo):
+        cl = layers[phys_i - 1]
+        stub_mil += float(cl.dielectric_below_mil or 0.0) + cl.copper_thickness_mil
+    for phys_i in range(p_hi, resolved_stackup.layer_count):
+        cl = layers[phys_i - 1]
+        stub_mil += float(cl.dielectric_below_mil or 0.0) + cl.copper_thickness_mil
+    return round(z_mil, 3), round(er_z, 4), round(delay_ps, 4), round(stub_mil, 3)
+
+
+def compute_path_propagation_delay_ps(
+    pcb: ParsedPcb | None,
+    tracks: Sequence[Any],
+    vias: Sequence[Any] | None,
+    net_or_segments: str | Sequence[Any],
+    resolved_stackup: Any = None,
+    *,
+    package_delay_ps: float | Mapping[str, float] | None = None,
+    package_delay_reference_plane: str | None = None,
+    series_nets: Sequence[str] | None = None,
+    default_width_mil: float = 5.0,
+) -> dict[str, Any]:
+    """Compute physical length (mil/mm) and propagation delay (ps) for a complete signal path.
+
+    Accounts for:
+      - Per-layer effective permittivity `Er_eff` (outer microstrip via Hammerstad-Jensen vs inner
+        stripline via conformal AGM) -> exact phase velocity `v_p = c / sqrt(Er_eff)`;
+      - Real Z-axis via transition length & dielectric permittivity across traversed layers;
+      - Optional package flight-time delay (`package_delay_ps`) with explicit reference-plane tagging
+        to prevent double counting;
+      - Explicit `timing_model_gaps`: whenever real dielectric stackup data, reference plane, or
+        package delay model (unless `package_delay_reference_plane` explicitly declares board-only scope)
+        is missing, sets `model_complete=False` and `total_delay_ps=None` (NEVER fabricates a ps PASS!).
+    """
+    if isinstance(net_or_segments, str):
+        net_label = net_or_segments
+        target_nets = list(dict.fromkeys([net_or_segments, *(series_nets or ())]))
+        target_set_u = {n.upper() for n in target_nets}
+        segs = [t for t in tracks if (getattr(t, "net", "") or "").upper() in target_set_u]
+        net_vias = [v for v in (vias or ()) if (getattr(v, "net", "") or "").upper() in target_set_u]
+        if pcb is not None:
+            net_vias.extend(
+                fv for fv in pcb.footprint_vias if (getattr(fv, "net", "") or "").upper() in target_set_u
+            )
+    else:
+        segs = list(net_or_segments)
+        inferred = list(dict.fromkeys(str(getattr(s, "net", "") or "") for s in segs if getattr(s, "net", "")))
+        if series_nets:
+            inferred = list(dict.fromkeys([*inferred, *series_nets]))
+        target_nets = inferred
+        net_label = inferred[0] if inferred else "<segments>"
+        target_set_u = {n.upper() for n in target_nets}
+        if target_set_u:
+            net_vias = [v for v in (vias or ()) if (getattr(v, "net", "") or "").upper() in target_set_u]
+        else:
+            net_vias = list(vias or ())
+
+    # Collect pads for connectivity/stub & via-layer inference
+    net_pads: list[PcbPad] = []
+    if pcb is not None and target_nets:
+        t_u = {n.upper() for n in target_nets}
+        net_pads = [p for c in pcb.components.values() for p in c.pads if (p.net or "").upper() in t_u]
+
+    # Measure total trace length per layer and separate dangling dead-end stubs
+    len_by_layer: dict[int, float] = collections.defaultdict(float)
+    width_weighted_by_layer: dict[int, float] = collections.defaultdict(float)
+    ep_deg_by_layer: dict[int, collections.Counter[tuple[int, int]]] = collections.defaultdict(collections.Counter)
+    for s in segs:
+        sl = math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+        lid = int(s.layer_id)
+        w = float(getattr(s, "width", default_width_mil) or default_width_mil)
+        len_by_layer[lid] += sl
+        width_weighted_by_layer[lid] += sl * w
+        qa = (int(round(s.x1 * 100.0)), int(round(s.y1 * 100.0)))
+        qb = (int(round(s.x2 * 100.0)), int(round(s.y2 * 100.0)))
+        ep_deg_by_layer[lid][qa] += 1
+        ep_deg_by_layer[lid][qb] += 1
+
+    def _pt_hits_pad_or_via(px: float, py: float, lid: int) -> bool:
+        for p in net_pads:
+            if p.layer_id in {lid, 12}:
+                if _point_to_rect_dist(px, py, p.x - p.width * 0.5, p.y - p.height * 0.5, p.x + p.width * 0.5, p.y + p.height * 0.5) <= 2.5:
+                    return True
+        for v in net_vias:
+            if math.hypot(px - v.x, py - v.y) <= max(2.5, float(getattr(v, "via_d", 14.0)) * 0.5 + 1.5):
+                return True
+        return False
+
+    stub_len_mil = 0.0
+    if net_pads or net_vias:
+        for s in segs:
+            lid = int(s.layer_id)
+            qa = (int(round(s.x1 * 100.0)), int(round(s.y1 * 100.0)))
+            qb = (int(round(s.x2 * 100.0)), int(round(s.y2 * 100.0)))
+            a_open = ep_deg_by_layer[lid][qa] == 1 and not _pt_hits_pad_or_via(s.x1, s.y1, lid)
+            b_open = ep_deg_by_layer[lid][qb] == 1 and not _pt_hits_pad_or_via(s.x2, s.y2, lid)
+            if a_open or b_open:
+                stub_len_mil += math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+
+    total_trace_mil = sum(len_by_layer.values())
+    resolved, timing_model_gaps = _resolve_stackup_optional(resolved_stackup)
+
+    # Package delay resolution with explicit reference-plane handling
+    ref_plane_clean = str(package_delay_reference_plane or "").strip()
+    ref_plane_u = ref_plane_clean.upper()
+    pkg_ps_val: float | None = None
+    if isinstance(package_delay_ps, (int, float)) and not isinstance(package_delay_ps, bool):
+        pkg_ps_val = float(package_delay_ps)
+    elif isinstance(package_delay_ps, Mapping):
+        pmap_u = {str(k).strip().upper(): float(v) for k, v in package_delay_ps.items() if v is not None}
+        matched_ps = [pmap_u[n.upper()] for n in target_nets if n.upper() in pmap_u]
+        if matched_ps:
+            pkg_ps_val = sum(matched_ps)
+        elif net_label.upper() in pmap_u:
+            pkg_ps_val = pmap_u[net_label.upper()]
+
+    if pkg_ps_val is None:
+        if ref_plane_u in _BOARD_ONLY_REF_PLANES:
+            pkg_ps_val = 0.0
+        else:
+            timing_model_gaps.append("missing_package_delay_model")
+
+    layer_breakdown: list[dict[str, Any]] = []
+    trace_delay_ps_acc = 0.0
+    stackup_layer_ok = resolved is not None and not any(
+        g.startswith(("missing_resolved_stackup", "invalid_", "unsupported_", "stackup_evidence_status"))
+        for g in timing_model_gaps
+    )
+
+    if resolved is not None:
+        for lid in sorted(len_by_layer):
+            lmil = len_by_layer[lid]
+            avg_w = width_weighted_by_layer[lid] / max(1e-6, lmil) if lmil > 0 else default_width_mil
+            params, lgaps = _layer_propagation_params(resolved, lid, width_mil=avg_w)
+            if lgaps:
+                timing_model_gaps.extend(lgaps)
+                stackup_layer_ok = False
+                layer_breakdown.append(
+                    {
+                        "eda_layer_id": lid,
+                        "length_mil": round(lmil, 3),
+                        "length_mm": round(lmil * MIL_TO_MM, 4),
+                        "er_eff": None,
+                        "velocity_mm_per_ps": None,
+                        "delay_ps": None,
+                        "gaps": lgaps,
+                    }
+                )
+            else:
+                assert params is not None
+                d_ps = lmil * float(params["delay_ps_per_mil"])
+                trace_delay_ps_acc += d_ps
+                layer_breakdown.append(
+                    {
+                        **params,
+                        "length_mil": round(lmil, 3),
+                        "length_mm": round(lmil * MIL_TO_MM, 4),
+                        "delay_ps": round(d_ps, 4),
+                    }
+                )
+    else:
+        for lid in sorted(len_by_layer):
+            lmil = len_by_layer[lid]
+            layer_breakdown.append(
+                {
+                    "eda_layer_id": lid,
+                    "length_mil": round(lmil, 3),
+                    "length_mm": round(lmil * MIL_TO_MM, 4),
+                    "er_eff": None,
+                    "velocity_mm_per_ps": None,
+                    "delay_ps": None,
+                }
+            )
+
+    # Via Z-axis propagation delay across actual connected copper layers
+    via_breakdown: list[dict[str, Any]] = []
+    via_z_total_mil = 0.0
+    via_delay_ps_acc = 0.0
+    if resolved is not None and stackup_layer_ok:
+        for v in net_vias:
+            vx, vy = float(v.x), float(v.y)
+            vd = float(getattr(v, "via_d", 14.0) or 14.0)
+            touch_lids: set[int] = set()
+            for s in segs:
+                tol = max(2.0, vd * 0.5 + float(getattr(s, "width", 5.0)) * 0.5 + 1.0)
+                if _seg_to_point_dist(s.x1, s.y1, s.x2, s.y2, vx, vy) <= tol:
+                    touch_lids.add(int(s.layer_id))
+            for p in net_pads:
+                if p.layer_id != 12:
+                    if _point_to_rect_dist(vx, vy, p.x - p.width * 0.5, p.y - p.height * 0.5, p.x + p.width * 0.5, p.y + p.height * 0.5) <= vd * 0.5 + 2.0:
+                        touch_lids.add(int(p.layer_id))
+            valid_lids = [lid for lid in sorted(touch_lids) if lid in resolved.eda_layer_id_set]
+            if len(valid_lids) >= 2:
+                phys_pairs = [(resolved.get_layer_by_eda_id(lid).physical_index, lid) for lid in valid_lids]
+                phys_pairs.sort()
+                z_mil, er_z, v_ps, stub_z = _compute_via_z_span_delay(resolved, phys_pairs[0][1], phys_pairs[-1][1])
+                via_z_total_mil += z_mil
+                via_delay_ps_acc += v_ps
+                via_breakdown.append(
+                    {
+                        "x_mil": round(vx, 2),
+                        "y_mil": round(vy, 2),
+                        "from_layer_id": phys_pairs[0][1],
+                        "to_layer_id": phys_pairs[-1][1],
+                        "z_length_mil": z_mil,
+                        "er_z": er_z,
+                        "delay_ps": v_ps,
+                        "unused_stub_mil": stub_z,
+                    }
+                )
+
+    timing_model_gaps = list(dict.fromkeys(timing_model_gaps))
+    pcb_delay_ps = round(trace_delay_ps_acc + via_delay_ps_acc, 4) if stackup_layer_ok else None
+    model_complete = stackup_layer_ok and not timing_model_gaps and (pkg_ps_val is not None)
+    total_delay_ps = round(pcb_delay_ps + float(pkg_ps_val), 4) if (model_complete and pcb_delay_ps is not None) else None
+
+    total_phys_mil = total_trace_mil + via_z_total_mil
+    return {
+        "net": net_label,
+        "series_nets": target_nets,
+        "trace_length_mil": round(total_trace_mil, 3),
+        "trace_length_mm": round(total_trace_mil * MIL_TO_MM, 4),
+        "via_z_length_mil": round(via_z_total_mil, 3),
+        "total_length_mil": round(total_phys_mil, 3),
+        "total_length_mm": round(total_phys_mil * MIL_TO_MM, 4),
+        "stub_length_mil": round(stub_len_mil, 3),
+        "trace_length_by_layer_mil": {str(lid): round(v, 3) for lid, v in sorted(len_by_layer.items())},
+        "layer_breakdown": layer_breakdown,
+        "via_count": len(via_breakdown),
+        "via_breakdown": via_breakdown,
+        "trace_delay_ps": round(trace_delay_ps_acc, 4) if stackup_layer_ok else None,
+        "via_delay_ps": round(via_delay_ps_acc, 4) if stackup_layer_ok else None,
+        "pcb_delay_ps": pcb_delay_ps,
+        "package_delay_ps": round(pkg_ps_val, 4) if pkg_ps_val is not None else None,
+        "package_delay_reference_plane": ref_plane_clean or ("UNSPECIFIED" if pkg_ps_val is None else "EXPLICIT_PACKAGE_DELAY"),
+        "total_delay_ps": total_delay_ps,
+        "model_complete": model_complete,
+        "timing_model_gaps": timing_model_gaps,
+        "stackup_code": resolved.code if resolved is not None else None,
+    }
+
+
+def _verify_net_foreign_clear(
+    pcb: ParsedPcb,
+    net: str,
+    tracks: Sequence[TrackSpec],
+    vias: Sequence[ViaSpec],
+    *,
+    clearance_mil: float = 4.5,
+) -> bool:
+    """Verify every track segment of `net` maintains >= `clearance_mil` to all foreign copper/pads/vias/holes."""
+    obs = _ObstacleContext(pcb, list(tracks), list(vias), edge_inset_mil=12.0)
+    for t in tracks:
+        if t.net != net:
+            continue
+        if not obs.seg_clear(
+            t.x1, t.y1, t.x2, t.y2, t.layer_id, t.width, {net},
+            clr=max(0.5, clearance_mil - 0.15),
+            pad_clr=max(0.5, clearance_mil - 0.15),
+            via_clr=max(0.5, clearance_mil - 0.15),
+        ):
+            return False
+    return True
+
+
+def shorten_excessive_detours(
+    pcb: ParsedPcb,
+    tracks: list[TrackSpec],
+    vias: list[ViaSpec],
+    target_nets: Sequence[str] | None = None,
+    *,
+    clearance_mil: float = 4.5,
+    detour_ratio_threshold: float = 1.15,
+    preserve_locked: bool = True,
+    remove_redundant_layer_bounces: bool = True,
+    protected_zone_bboxes: Sequence[tuple[float, float, float, float]] | None = None,
+) -> tuple[list[TrackSpec], list[ViaSpec], dict[str, Any]]:
+    """Shorten excessive detours, reverse foldbacks, micro-fragments, and redundant via layer-bounces
+    BEFORE inserting any length-matching meanders.
+
+    Every modified net undergoes automatic connectivity + foreign-clearance readback verification,
+    with immediate per-net rollback if any regression is detected.
+    """
+    if not tracks:
+        return list(tracks), list(vias), {
+            "nets_checked": 0,
+            "nets_shortened": 0,
+            "detours_shortened": 0,
+            "foldbacks_removed": 0,
+            "redundant_bounces_removed": 0,
+            "vias_removed": 0,
+            "length_saved_mil": 0.0,
+            "length_saved_mm": 0.0,
+            "rolled_back_nets": [],
+            "per_net": {},
+            "readback_verified": True,
+        }
+
+    def _qpt(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 1000.0)), int(round(y * 1000.0)))
+
+    def _seg_hits_pad(x1: float, y1: float, x2: float, y2: float, px: float, py: float, pw: float, ph: float) -> bool:
+        return _seg_to_rect_dist(x1, y1, x2, y2, px - pw * 0.5, py - ph * 0.5, px + pw * 0.5, py + ph * 0.5) <= 0.5
+
+    def _pt_in_protected(px: float, py: float) -> bool:
+        for bx1, by1, bx2, by2 in (protected_zone_bboxes or ()):
+            if min(bx1, bx2) <= px <= max(bx1, bx2) and min(by1, by2) <= py <= max(by1, by2):
+                return True
+        return False
+
+    def _min_poly_angle(pts: list[tuple[float, float]]) -> float:
+        best = 180.0
+        for k in range(1, len(pts) - 1):
+            ax, ay = pts[k - 1][0] - pts[k][0], pts[k - 1][1] - pts[k][1]
+            bx, by = pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]
+            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+            if la < 1e-4 or lb < 1e-4:
+                continue
+            ct = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+            ang = math.degrees(math.acos(ct))
+            if ang < best:
+                best = ang
+        return best
+
+    def _has_foldback(pts: Sequence[tuple[float, float]]) -> bool:
+        for k in range(1, len(pts) - 1):
+            ax, ay = pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]
+            bx, by = pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]
+            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+            if la < 1e-4 or lb < 1e-4:
+                continue
+            if (ax * bx + ay * by) / (la * lb) < -0.5:
+                return True
+        return False
+
+    def _net_len(tlist: Sequence[TrackSpec], n: str) -> float:
+        return sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in tlist if t.net == n)
+
+    all_nets = (
+        list(dict.fromkeys(target_nets))
+        if target_nets is not None
+        else sorted({t.net for t in tracks if t.net})
+    )
+    # Process longest target nets first so cutting the worst detour frees room for neighbors
+    all_nets.sort(key=lambda n: -_net_len(tracks, n))
+
+    pad_rects_by_nl: dict[tuple[str, int], list[tuple[float, float, float, float]]] = collections.defaultdict(list)
+    pad_pts_by_net: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            if p.net:
+                pad_pts_by_net[p.net].append((p.x, p.y))
+                pad_rects_by_nl[(p.net, p.layer_id)].append((p.x, p.y, p.width, p.height))
+                if p.layer_id == 12:
+                    for lid_p in pcb.layers:
+                        pad_rects_by_nl[(p.net, lid_p)].append((p.x, p.y, p.width, p.height))
+
+    cur_tracks = list(tracks)
+    cur_vias = list(vias)
+    total_detours = 0
+    total_foldbacks = 0
+    total_bounces = 0
+    total_vias_removed = 0
+    total_saved_mil = 0.0
+    rolled_back_nets: list[str] = []
+    per_net_rep: dict[str, dict[str, Any]] = {}
+
+    for net_k in all_nets:
+        net_tracks_before = [t for t in cur_tracks if t.net == net_k]
+        net_vias_before = [v for v in cur_vias if v.net == net_k]
+        if not net_tracks_before:
+            continue
+        len_before = sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in net_tracks_before)
+        conn_before, _rsn_b, _tc_b = _verify_net_connected_full(pcb, net_k, cur_tracks, cur_vias)
+        clr_before_ok = _verify_net_foreign_clear(pcb, net_k, cur_tracks, cur_vias, clearance_mil=clearance_mil)
+
+        snap_tracks = list(cur_tracks)
+        snap_vias = list(cur_vias)
+        bounces_net = 0
+        vias_rm_net = 0
+        detours_net = 0
+        foldbacks_net = 0
+
+        # Phase A: Remove redundant Layer A -> Via1 -> Layer B -> Via2 -> Layer A layer bounces
+        if remove_redundant_layer_bounces and len(net_vias_before) >= 2:
+            changed_bounce = True
+            bounce_iters = 0
+            while changed_bounce and bounce_iters < 6:
+                changed_bounce = False
+                bounce_iters += 1
+                obs_b = _ObstacleContext(pcb, cur_tracks, cur_vias, edge_inset_mil=max(14.0, clearance_mil + 8.0))
+                n_trks = [(idx, t) for idx, t in enumerate(cur_tracks) if t.net == net_k]
+                n_vs = [(idx, v) for idx, v in enumerate(cur_vias) if v.net == net_k and (not preserve_locked or not v.locked)]
+                if len(n_vs) < 2:
+                    break
+                # Group tracks by layer and find layer-B components touching ONLY 2 unlocked vias and 0 pads on layer B
+                by_lid: dict[int, list[tuple[int, TrackSpec]]] = collections.defaultdict(list)
+                for idx_t, t in n_trks:
+                    by_lid[t.layer_id].append((idx_t, t))
+                for lid_b, b_items in list(by_lid.items()):
+                    if any(preserve_locked and t.locked for _i, t in b_items):
+                        continue
+                    b_pads = pad_rects_by_nl.get((net_k, lid_b), ())
+                    # Connected components of segments on lid_b
+                    m_b = len(b_items)
+                    vis_b = [False] * m_b
+                    for start_i in range(m_b):
+                        if vis_b[start_i]:
+                            continue
+                        comp_idxs = [start_i]
+                        vis_b[start_i] = True
+                        qi = 0
+                        while qi < len(comp_idxs):
+                            ci = comp_idxs[qi]
+                            qi += 1
+                            ta = b_items[ci][1]
+                            for nj in range(m_b):
+                                if vis_b[nj]:
+                                    continue
+                                tb = b_items[nj][1]
+                                if _seg_to_seg_dist(ta.x1, ta.y1, ta.x2, ta.y2, tb.x1, tb.y1, tb.x2, tb.y2) <= max(2.0, 0.5 * (ta.width + tb.width) + 0.5):
+                                    vis_b[nj] = True
+                                    comp_idxs.append(nj)
+                        comp_segs = [b_items[ci][1] for ci in comp_idxs]
+                        comp_global_idxs = {b_items[ci][0] for ci in comp_idxs}
+                        if any(
+                            _seg_hits_pad(s.x1, s.y1, s.x2, s.y2, *pr)
+                            for s in comp_segs
+                            for pr in b_pads
+                        ):
+                            continue
+                        # Find vias touching this layer-B component
+                        touch_vs = [
+                            (vi, v)
+                            for vi, v in n_vs
+                            if any(
+                                _seg_to_point_dist(s.x1, s.y1, s.x2, s.y2, v.x, v.y) <= v.via_d * 0.5 + s.width * 0.5 + 1.0
+                                for s in comp_segs
+                            )
+                        ]
+                        if len(touch_vs) != 2:
+                            continue
+                        (vi1, v1), (vi2, v2) = touch_vs
+                        # Verify both vias do NOT touch any pad on lid_b and BOTH connect to a common return layer lid_a != lid_b
+                        if any(_point_to_rect_dist(vv.x, vv.y, pr[0] - pr[2] * 0.5, pr[1] - pr[3] * 0.5, pr[0] + pr[2] * 0.5, pr[1] + pr[3] * 0.5) <= vv.via_d * 0.5 + 1.5 for vv in (v1, v2) for pr in b_pads):
+                            continue
+                        layers_v1 = {
+                            t.layer_id
+                            for _i, t in n_trks
+                            if t.layer_id != lid_b and _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, v1.x, v1.y) <= v1.via_d * 0.5 + t.width * 0.5 + 1.0
+                        }
+                        layers_v2 = {
+                            t.layer_id
+                            for _i, t in n_trks
+                            if t.layer_id != lid_b and _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, v2.x, v2.y) <= v2.via_d * 0.5 + t.width * 0.5 + 1.0
+                        }
+                        # Ensure vias don't serve any third layer beyond {lid_a, lid_b}
+                        common_a = sorted(layers_v1 & layers_v2)
+                        if not common_a or len(layers_v1) > 1 or len(layers_v2) > 1:
+                            continue
+                        lid_a = common_a[0]
+                        # Also ensure neither via serves an SMD pad on another layer other than lid_a
+                        v_other_pads = [
+                            p
+                            for c in pcb.components.values()
+                            for p in c.pads
+                            if p.net == net_k
+                            and p.layer_id not in {lid_a, 12}
+                            and any(
+                                _point_to_rect_dist(vv.x, vv.y, p.x - p.width * 0.5, p.y - p.height * 0.5, p.x + p.width * 0.5, p.y + p.height * 0.5) <= vv.via_d * 0.5 + 1.5
+                                for vv in (v1, v2)
+                            )
+                        ]
+                        if v_other_pads:
+                            continue
+                        w_bridge = comp_segs[0].width
+                        old_b_len = sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in comp_segs)
+                        bridge_ok: list[tuple[float, float]] | None = None
+                        for sf in (False, True):
+                            cand = _octilinear_bridge((v1.x, v1.y), (v2.x, v2.y), straight_first=sf)
+                            if _polyline_length(cand) > old_b_len + 10.0:
+                                continue
+                            if all(
+                                obs_b.seg_clear(
+                                    a[0], a[1], b[0], b[1], lid_a, w_bridge, {net_k},
+                                    clr=clearance_mil + 0.3, pad_clr=clearance_mil + 0.3, via_clr=clearance_mil + 0.3,
+                                )
+                                for a, b in zip(cand, cand[1:], strict=False)
+                            ):
+                                bridge_ok = cand
+                                break
+                        if bridge_ok is not None:
+                            new_bridge_segs = [
+                                TrackSpec(net_k, lid_a, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), w_bridge, False)
+                                for a, b in zip(bridge_ok, bridge_ok[1:], strict=False)
+                                if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.05
+                            ]
+                            cur_tracks = [t for ti, t in enumerate(cur_tracks) if ti not in comp_global_idxs] + new_bridge_segs
+                            rm_v_set = {vi1, vi2}
+                            cur_vias = [v for vi, v in enumerate(cur_vias) if vi not in rm_v_set]
+                            bounces_net += 1
+                            vias_rm_net += 2
+                            changed_bounce = True
+                            break
+                    if changed_bounce:
+                        break
+
+        # Phase B: Same-layer excessive detour & reverse-foldback straightening on this net
+        obs_d = _ObstacleContext(pcb, cur_tracks, cur_vias, edge_inset_mil=max(14.0, clearance_mil + 8.0))
+        safe_clr = clearance_mil + 0.35
+        pinned_net_pts = list(pad_pts_by_net.get(net_k, ())) + [
+            (v.x, v.y) for v in cur_vias if v.net == net_k
+        ] + [
+            (fv.x, fv.y) for fv in pcb.footprint_vias if fv.net == net_k
+        ]
+
+        other_tracks = [t for t in cur_tracks if t.net != net_k]
+        net_locked: list[TrackSpec] = []
+        by_lw: dict[tuple[int, float], list[TrackSpec]] = collections.defaultdict(list)
+        nl_pts: dict[int, dict[tuple[int, int], set[Any]]] = collections.defaultdict(lambda: collections.defaultdict(set))
+        for t in cur_tracks:
+            if t.net != net_k:
+                continue
+            if preserve_locked and t.locked:
+                net_locked.append(t)
+                nl_pts[t.layer_id][_qpt(t.x1, t.y1)].add("LOCKED")
+                nl_pts[t.layer_id][_qpt(t.x2, t.y2)].add("LOCKED")
+                continue
+            if _qpt(t.x1, t.y1) == _qpt(t.x2, t.y2):
+                continue
+            wk = round(t.width, 2)
+            by_lw[(t.layer_id, wk)].append(t)
+            nl_pts[t.layer_id][_qpt(t.x1, t.y1)].add(wk)
+            nl_pts[t.layer_id][_qpt(t.x2, t.y2)].add(wk)
+
+        rebuilt_net: list[TrackSpec] = list(net_locked)
+        for (lid_k, w_k), g_trks in by_lw.items():
+            coord_of: dict[tuple[int, int], tuple[float, float]] = {}
+            adj: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+            edge_pts: list[tuple[tuple[int, int], tuple[int, int]]] = []
+            for idx_e, t in enumerate(g_trks):
+                qa, qb = _qpt(t.x1, t.y1), _qpt(t.x2, t.y2)
+                coord_of.setdefault(qa, (t.x1, t.y1))
+                coord_of.setdefault(qb, (t.x2, t.y2))
+                adj[qa].append(idx_e)
+                adj[qb].append(idx_e)
+                edge_pts.append((qa, qb))
+
+            pinned_q: set[tuple[int, int]] = set()
+            for qv, (vx, vy) in coord_of.items():
+                if len(adj[qv]) != 2 or len(nl_pts[lid_k].get(qv, ())) > 1:
+                    pinned_q.add(qv)
+                    continue
+                if any(abs(vx - px) <= 0.6 and abs(vy - py) <= 0.6 for px, py in pinned_net_pts):
+                    pinned_q.add(qv)
+
+            used_e = [False] * len(g_trks)
+            chains: list[list[tuple[float, float]]] = []
+            for start_q in sorted(pinned_q):
+                for ei in adj[start_q]:
+                    if used_e[ei]:
+                        continue
+                    used_e[ei] = True
+                    qa, qb = edge_pts[ei]
+                    cur_q = qb if qa == start_q else qa
+                    poly = [coord_of[start_q], coord_of[cur_q]]
+                    while cur_q not in pinned_q:
+                        nxt_e = next((x for x in adj[cur_q] if not used_e[x]), None)
+                        if nxt_e is None:
+                            break
+                        used_e[nxt_e] = True
+                        ea, eb = edge_pts[nxt_e]
+                        cur_q = eb if ea == cur_q else ea
+                        poly.append(coord_of[cur_q])
+                    chains.append(poly)
+            for ei in range(len(g_trks)):
+                if used_e[ei]:
+                    continue
+                used_e[ei] = True
+                qa, qb = edge_pts[ei]
+                poly = [coord_of[qa], coord_of[qb]]
+                cur_q = qb
+                while True:
+                    nxt_e = next((x for x in adj[cur_q] if not used_e[x]), None)
+                    if nxt_e is None:
+                        break
+                    used_e[nxt_e] = True
+                    ea, eb = edge_pts[nxt_e]
+                    cur_q = eb if ea == cur_q else ea
+                    poly.append(coord_of[cur_q])
+                chains.append(poly)
+
+            net_pad_rects = pad_rects_by_nl.get((net_k, lid_k), ())
+            for poly in chains:
+                p_cur = _merge_collinear(poly, eps=0.08)
+                if len(p_cur) >= 3:
+                    changed = True
+                    iters = 0
+                    while changed and iters < 10 and len(p_cur) >= 3:
+                        changed = False
+                        iters += 1
+                        i = 0
+                        while i < len(p_cur) - 2:
+                            replaced = False
+                            max_j = min(len(p_cur) - 1, i + 12)
+                            for j in range(max_j, i + 1, -1):
+                                sub = p_cur[i : j + 1]
+                                if protected_zone_bboxes and any(_pt_in_protected(pt[0], pt[1]) for pt in sub[1:-1]):
+                                    continue
+                                sub_len = _polyline_length(sub)
+                                a_pt, b_pt = sub[0], sub[-1]
+                                adx, ady = abs(b_pt[0] - a_pt[0]), abs(b_pt[1] - a_pt[1])
+                                oct_lb = max(adx, ady) + (math.sqrt(2.0) - 1.0) * min(adx, ady)
+                                is_fb = _has_foldback(sub)
+                                ratio = sub_len / max(1.0, oct_lb)
+                                if not is_fb and ratio < detour_ratio_threshold:
+                                    continue
+                                if not is_fb and (sub_len - oct_lb) < 10.0:
+                                    continue
+                                touched_pads = [
+                                    pr
+                                    for pr in net_pad_rects
+                                    if any(_seg_hits_pad(p1[0], p1[1], p2[0], p2[1], *pr) for p1, p2 in zip(sub, sub[1:], strict=False))
+                                ]
+                                old_min_ang = _min_poly_angle(p_cur[max(0, i - 1) : min(len(p_cur), j + 2)])
+                                for sf in (False, True):
+                                    cand = _octilinear_bridge(a_pt, b_pt, straight_first=sf)
+                                    cand_len = _polyline_length(cand)
+                                    if cand_len >= sub_len - 0.5:
+                                        continue
+                                    if touched_pads and not all(
+                                        any(_seg_hits_pad(p1[0], p1[1], p2[0], p2[1], *pr) for p1, p2 in zip(cand, cand[1:], strict=False))
+                                        for pr in touched_pads
+                                    ):
+                                        continue
+                                    merged_cand = _merge_collinear(p_cur[:i] + cand + p_cur[j + 1 :], eps=0.08)
+                                    new_min_ang = _min_poly_angle(
+                                        merged_cand[max(0, i - 1) : min(len(merged_cand), i + len(cand) + 1)]
+                                    )
+                                    if new_min_ang < 44.5 and new_min_ang < old_min_ang - 0.5:
+                                        continue
+                                    if all(
+                                        obs_d.seg_clear(
+                                            p1[0], p1[1], p2[0], p2[1], lid_k, w_k, {net_k},
+                                            clr=safe_clr, pad_clr=safe_clr, via_clr=safe_clr,
+                                        )
+                                        for p1, p2 in zip(cand, cand[1:], strict=False)
+                                    ):
+                                        p_cur = merged_cand
+                                        detours_net += 1
+                                        if is_fb:
+                                            foldbacks_net += 1
+                                        changed = True
+                                        replaced = True
+                                        break
+                                if replaced:
+                                    break
+                            if not replaced:
+                                i += 1
+                for a, b in zip(p_cur, p_cur[1:], strict=False):
+                    if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.05:
+                        rebuilt_net.append(
+                            TrackSpec(net_k, lid_k, round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3), w_k, False)
+                        )
+
+        cur_tracks = other_tracks + rebuilt_net
+        len_after = _net_len(cur_tracks, net_k)
+        saved_mil = max(0.0, len_before - len_after)
+
+        # Phase C: Readback verification of connectivity & foreign clearance; atomic rollback on regression
+        modified = bounces_net > 0 or detours_net > 0 or abs(len_after - len_before) > 0.1
+        if modified:
+            conn_after, _rsn_a, _tc_a = _verify_net_connected_full(pcb, net_k, cur_tracks, cur_vias)
+            clr_after_ok = (not clr_before_ok) or _verify_net_foreign_clear(
+                pcb, net_k, cur_tracks, cur_vias, clearance_mil=clearance_mil
+            )
+            if (conn_before and not conn_after) or not clr_after_ok:
+                cur_tracks = snap_tracks
+                cur_vias = snap_vias
+                rolled_back_nets.append(net_k)
+                per_net_rep[net_k] = {
+                    "length_before_mil": round(len_before, 3),
+                    "length_after_mil": round(len_before, 3),
+                    "length_saved_mil": 0.0,
+                    "rolled_back": True,
+                }
+                continue
+            total_detours += detours_net
+            total_foldbacks += foldbacks_net
+            total_bounces += bounces_net
+            total_vias_removed += vias_rm_net
+            total_saved_mil += saved_mil
+            per_net_rep[net_k] = {
+                "length_before_mil": round(len_before, 3),
+                "length_after_mil": round(len_after, 3),
+                "length_saved_mil": round(saved_mil, 3),
+                "detours_shortened": detours_net,
+                "foldbacks_removed": foldbacks_net,
+                "bounces_removed": bounces_net,
+                "vias_removed": vias_rm_net,
+                "rolled_back": False,
+            }
+
+    return cur_tracks, cur_vias, {
+        "nets_checked": len(all_nets),
+        "nets_shortened": sum(1 for v in per_net_rep.values() if not v.get("rolled_back") and (v.get("length_saved_mil", 0.0) > 0.0 or v.get("vias_removed", 0) > 0)),
+        "detours_shortened": total_detours,
+        "foldbacks_removed": total_foldbacks,
+        "redundant_bounces_removed": total_bounces,
+        "vias_removed": total_vias_removed,
+        "length_saved_mil": round(total_saved_mil, 3),
+        "length_saved_mm": round(total_saved_mil * MIL_TO_MM, 4),
+        "rolled_back_nets": rolled_back_nets,
+        "per_net": per_net_rep,
+        "readback_verified": True,
+    }
+
+
+def tune_diff_pair_intra_skew(
+    pcb: ParsedPcb,
+    tracks: list[TrackSpec],
+    vias: list[ViaSpec],
+    pos_net: str,
+    neg_net: str,
+    *,
+    max_intra_skew_mil: float = 5.0,
+    max_intra_skew_ps: float | None = None,
+    resolved_stackup: Any = None,
+    package_delay_ps: Mapping[str, float] | None = None,
+    package_delay_reference_plane: str | None = None,
+    clearance_mil: float = 4.5,
+    min_pitch_ratio: float = 3.0,
+    min_lead_straight_mil: float = 8.0,
+    neighbor_clearance_mil: float | None = None,
+    reserved_zone_bbox: tuple[float, float, float, float] | None = None,
+) -> tuple[list[TrackSpec], dict[str, Any]]:
+    """Correct intra-pair phase skew of a differential pair by inserting a compact `45°` phase bump
+    on the shorter leg as close as possible to the mismatch origin (keeping the coupled trunk intact).
+    """
+    def _nlen(tlist: Sequence[TrackSpec], net_k: str) -> float:
+        return sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in tlist if t.net == net_k)
+
+    len_p_before = _nlen(tracks, pos_net)
+    len_n_before = _nlen(tracks, neg_net)
+    skew_mil_before = abs(len_p_before - len_n_before)
+
+    ps_p_before: float | None = None
+    ps_n_before: float | None = None
+    skew_ps_before: float | None = None
+    if resolved_stackup is not None:
+        dp_p = compute_path_propagation_delay_ps(
+            pcb, tracks, vias, pos_net, resolved_stackup,
+            package_delay_ps=package_delay_ps,
+            package_delay_reference_plane=package_delay_reference_plane or "PCB_PAD_TO_PAD",
+        )
+        dp_n = compute_path_propagation_delay_ps(
+            pcb, tracks, vias, neg_net, resolved_stackup,
+            package_delay_ps=package_delay_ps,
+            package_delay_reference_plane=package_delay_reference_plane or "PCB_PAD_TO_PAD",
+        )
+        if dp_p.get("total_delay_ps") is not None and dp_n.get("total_delay_ps") is not None:
+            ps_p_before = float(dp_p["total_delay_ps"])
+            ps_n_before = float(dp_n["total_delay_ps"])
+            skew_ps_before = abs(ps_p_before - ps_n_before)
+
+    use_ps = max_intra_skew_ps is not None and skew_ps_before is not None
+    already_ok = (
+        (skew_ps_before <= float(max_intra_skew_ps)) if use_ps else (skew_mil_before <= float(max_intra_skew_mil))
+    )
+    if already_ok:
+        return list(tracks), {
+            "pair": [pos_net, neg_net],
+            "mode": "intra_pair_phase_bump",
+            "needed": False,
+            "status": "PASS",
+            "skew_before_mil": round(skew_mil_before, 3),
+            "skew_after_mil": round(skew_mil_before, 3),
+            "skew_before_ps": round(skew_ps_before, 4) if skew_ps_before is not None else None,
+            "skew_after_ps": round(skew_ps_before, 4) if skew_ps_before is not None else None,
+            "compensation_locations": [],
+        }
+
+    if use_ps:
+        assert ps_p_before is not None and ps_n_before is not None
+        short_net = pos_net if ps_p_before < ps_n_before else neg_net
+        long_net = neg_net if short_net == pos_net else pos_net
+        deficit_ps = abs(ps_p_before - ps_n_before)
+    else:
+        short_net = pos_net if len_p_before < len_n_before else neg_net
+        long_net = neg_net if short_net == pos_net else pos_net
+        deficit_ps = None
+
+    # Estimate mismatch source coordinate: prefer endpoint/pad pair where uncoupled launch length differs most
+    short_segs = [t for t in tracks if t.net == short_net]
+    long_segs = [t for t in tracks if t.net == long_net]
+    mismatch_xy: tuple[float, float] | None = None
+    if short_segs and long_segs:
+        # Compare shortest-leg uncoupled segment endpoints nearest to longest-leg deviation
+        uncoupled_pts: list[tuple[float, tuple[float, float]]] = []
+        for s in short_segs:
+            mx, my = 0.5 * (s.x1 + s.x2), 0.5 * (s.y1 + s.y2)
+            d_mate = min(
+                (_seg_to_seg_dist(s.x1, s.y1, s.x2, s.y2, o.x1, o.y1, o.x2, o.y2) for o in long_segs if o.layer_id == s.layer_id),
+                default=999.0,
+            )
+            # Prefer launch/entry segments near the start of the net (or uncoupled bend region)
+            uncoupled_pts.append((-d_mate, (mx, my)))
+        uncoupled_pts.sort(key=lambda item: item[0])
+        mismatch_xy = uncoupled_pts[0][1]
+
+    cur_tracks = list(tracks)
+    resolved_st, _rgaps = _resolve_stackup_optional(resolved_stackup) if resolved_stackup is not None else (None, [])
+    obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=16.0)
+    eff_clr = max(float(clearance_mil), float(neighbor_clearance_mil) if neighbor_clearance_mil is not None else float(clearance_mil))
+
+    # Rank candidate unlocked segments on `short_net` closest to `mismatch_xy` (local phase correction!)
+    cand_idxs = [
+        i
+        for i, t in enumerate(cur_tracks)
+        if t.net == short_net and not t.locked and math.hypot(t.x2 - t.x1, t.y2 - t.y1) >= 40.0
+    ]
+
+    def _dist_to_mismatch(idx_i: int) -> float:
+        t = cur_tracks[idx_i]
+        if mismatch_xy is None:
+            return 0.0
+        return _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, mismatch_xy[0], mismatch_xy[1])
+
+    cand_idxs.sort(key=lambda i: (_dist_to_mismatch(i), -math.hypot(cur_tracks[i].x2 - cur_tracks[i].x1, cur_tracks[i].y2 - cur_tracks[i].y1)))
+
+    comp_locs: list[dict[str, Any]] = []
+    added_mil = 0.0
+    for idx_s in cand_idxs:
+        seg = cur_tracks[idx_s]
+        if use_ps and deficit_ps is not None and resolved_st is not None:
+            lparams, lgaps = _layer_propagation_params(resolved_st, seg.layer_id, seg.width)
+            if lparams is not None and not lgaps:
+                target_delta_mil = deficit_ps * float(lparams["velocity_mil_per_ps"])
+            else:
+                target_delta_mil = abs(_nlen(cur_tracks, long_net) - _nlen(cur_tracks, short_net))
+        else:
+            target_delta_mil = abs(_nlen(cur_tracks, long_net) - _nlen(cur_tracks, short_net))
+        if target_delta_mil <= 1.5:
+            break
+        # Note: own_net={short_net} strictly enforces mate clearance to `long_net` as well!
+        m_segs, added, meta = _meander_segment_chain_detailed(
+            seg,
+            target_delta_mil,
+            obs,
+            short_net,
+            clr=eff_clr,
+            max_amp=min(28.0, max(14.0, target_delta_mil * 1.4)),
+            min_amp=max(6.0, 1.5 * seg.width),
+            min_seg_len=40.0,
+            reserved_zone_bbox=reserved_zone_bbox,
+            min_pitch_ratio=min_pitch_ratio,
+            min_lead_straight=min_lead_straight_mil,
+            neighbor_clr=neighbor_clearance_mil,
+        )
+        if added > 1.0 and meta is not None:
+            cand_tracks = cur_tracks[:idx_s] + m_segs + cur_tracks[idx_s + 1 :]
+            ok_c, _rsn_c, _tc_c = _verify_net_connected_full(pcb, short_net, cand_tracks, vias)
+            if ok_c:
+                cur_tracks = cand_tracks
+                added_mil += added
+                meta["mode"] = "intra_pair_phase_bump"
+                meta["mismatch_source_xy_mil"] = [round(mismatch_xy[0], 2), round(mismatch_xy[1], 2)] if mismatch_xy else None
+                comp_locs.append(meta)
+                break
+
+    len_p_after = _nlen(cur_tracks, pos_net)
+    len_n_after = _nlen(cur_tracks, neg_net)
+    skew_mil_after = abs(len_p_after - len_n_after)
+
+    skew_ps_after: float | None = None
+    if resolved_stackup is not None:
+        dp_p2 = compute_path_propagation_delay_ps(
+            pcb, cur_tracks, vias, pos_net, resolved_stackup,
+            package_delay_ps=package_delay_ps,
+            package_delay_reference_plane=package_delay_reference_plane or "PCB_PAD_TO_PAD",
+        )
+        dp_n2 = compute_path_propagation_delay_ps(
+            pcb, cur_tracks, vias, neg_net, resolved_stackup,
+            package_delay_ps=package_delay_ps,
+            package_delay_reference_plane=package_delay_reference_plane or "PCB_PAD_TO_PAD",
+        )
+        if dp_p2.get("total_delay_ps") is not None and dp_n2.get("total_delay_ps") is not None:
+            skew_ps_after = abs(float(dp_p2["total_delay_ps"]) - float(dp_n2["total_delay_ps"]))
+
+    # Rollback if intra-pair skew did not improve
+    rolled_back = False
+    if (use_ps and skew_ps_after is not None and skew_ps_before is not None and skew_ps_after >= skew_ps_before - 1e-4) or (
+        not use_ps and skew_mil_after >= skew_mil_before - 0.1
+    ):
+        cur_tracks = list(tracks)
+        skew_mil_after = skew_mil_before
+        skew_ps_after = skew_ps_before
+        comp_locs = []
+        added_mil = 0.0
+        rolled_back = True
+
+    passed = (
+        (skew_ps_after is not None and skew_ps_after <= float(max_intra_skew_ps))
+        if use_ps
+        else (skew_mil_after <= float(max_intra_skew_mil))
+    )
+    return cur_tracks, {
+        "pair": [pos_net, neg_net],
+        "short_leg": short_net,
+        "mode": "intra_pair_phase_bump",
+        "needed": True,
+        "status": "PASS" if passed else "FAIL",
+        "skew_before_mil": round(skew_mil_before, 3),
+        "skew_after_mil": round(skew_mil_after, 3),
+        "skew_before_ps": round(skew_ps_before, 4) if skew_ps_before is not None else None,
+        "skew_after_ps": round(skew_ps_after, 4) if skew_ps_after is not None else None,
+        "added_mil": round(added_mil, 3),
+        "mismatch_source_xy_mil": [round(mismatch_xy[0], 2), round(mismatch_xy[1], 2)] if mismatch_xy else None,
+        "compensation_locations": comp_locs,
+        "rolled_back": rolled_back,
+    }
+
+
 def _meander_coupled_pair_common_mode(
     seg_p: TrackSpec,
     seg_n: TrackSpec,
@@ -4522,6 +5871,11 @@ def _meander_coupled_pair_common_mode(
     clr: float = 5.0,
     max_amp: float = 52.0,
     min_amp: float = 12.0,
+    reserved_zone_bbox: tuple[float, float, float, float] | None = None,
+    min_pitch_ratio: float = 3.0,
+    min_lead_straight: float = 12.0,
+    neighbor_clr: float | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[list[TrackSpec], list[TrackSpec], float] | None:
     """Insert a common-mode coupled 45° twin-track trombone along two parallel coupled segments.
 
@@ -4558,28 +5912,48 @@ def _meander_coupled_pair_common_mode(
     hp_pair = 0.5 * pair_pitch
     sgn_p = 1.0 if lat_p >= lat_n else -1.0
     pair_gap = max(2.5, pair_pitch - avg_w)
+    eff_clr = max(float(clr), float(neighbor_clr) if neighbor_clr is not None else float(clr))
 
     # Common axial overlap interval `[s_lo, s_hi]`
     sp0, sp1 = p_a[0] * ux + p_a[1] * uy, p_b[0] * ux + p_b[1] * uy
     sn0, sn1 = n_a[0] * ux + n_a[1] * uy, n_b[0] * ux + n_b[1] * uy
     s_lo = max(sp0, sn0)
     s_hi = min(sp1, sn1)
+    lat_mid = 0.5 * (lat_p + lat_n)
+    zx1 = zy1 = zx2 = zy2 = 0.0
+    if reserved_zone_bbox is not None:
+        zx1 = min(reserved_zone_bbox[0], reserved_zone_bbox[2])
+        zy1 = min(reserved_zone_bbox[1], reserved_zone_bbox[3])
+        zx2 = max(reserved_zone_bbox[0], reserved_zone_bbox[2])
+        zy2 = max(reserved_zone_bbox[1], reserved_zone_bbox[3])
+        c_start = (ux * s_lo + nx * lat_mid, uy * s_lo + ny * lat_mid)
+        c_end = (ux * s_hi + nx * lat_mid, uy * s_hi + ny * lat_mid)
+        clipped = _clip_segment_to_bbox(c_start[0], c_start[1], c_end[0], c_end[1], (zx1, zy1, zx2, zy2))
+        if clipped is None:
+            return None
+        s_span_orig = s_hi - s_lo
+        s_lo_z = s_lo + clipped[0] * s_span_orig
+        s_hi_z = s_lo + clipped[1] * s_span_orig
+        s_lo, s_hi = max(s_lo, s_lo_z), min(s_hi, s_hi_z)
+
     span = s_hi - s_lo
-    lead_pad = max(12.0, pair_pitch + 6.0)
+    lead_pad = max(float(min_lead_straight), pair_pitch + 6.0)
     avail_span = span - 2.0 * lead_pad
     if avail_span < max(44.0, 2.5 * pair_pitch + 16.0):
         return None
 
-    lat_mid = 0.5 * (lat_p + lat_n)
     # Centerline trapezoid wave parameters chosen analytically so EVERY inner-leg offset segment
-    # (45° miter bevel, flat crest, vertical riser, trough) stays >= 10.5 mil (zero P18 sawtooth!)
-    # and inner-side ±hp_pair miters NEVER fold!
+    # (45° miter bevel, flat crest, vertical riser, trough) stays >= 10.5 mil AND obeys anti-self-coupling >= 3W!
     sqrt2 = math.sqrt(2.0)
     miter_shrink = 2.0 * hp_pair * (sqrt2 - 1.0)
+    eff_self_gap = max(eff_clr, float(min_pitch_ratio) * avg_w)
     c = max(10.5, round((12.4 + miter_shrink) / sqrt2, 2))
-    flat = max(13.0, round(12.4 + miter_shrink, 2))
+    flat = max(13.0, round(max(12.4 + miter_shrink, eff_self_gap + pair_pitch - 2.0 * c), 2))
     bump_span = 4.0 * c + flat
-    gap_span = max(16.0, round(12.5 + miter_shrink + max(clr, pair_gap), 2))
+    gap_span = max(
+        16.0,
+        round(max(12.5 + miter_shrink + max(eff_clr, pair_gap), eff_self_gap * sqrt2 + pair_pitch), 2),
+    )
     unit_pitch = bump_span + gap_span
     max_bumps = max(1, int((avail_span + gap_span) // unit_pitch))
     if max_bumps < 1 or bump_span > avail_span:
@@ -4608,7 +5982,7 @@ def _meander_coupled_pair_common_mode(
         )
     )
 
-    best_sol: tuple[float, list[TrackSpec], list[TrackSpec], float] | None = None
+    best_sol: tuple[float, list[TrackSpec], list[TrackSpec], float, dict[str, Any]] | None = None
     for side in (1.0, -1.0):
         for n_bumps in wave_cands:
             total_used = n_bumps * bump_span + max(0, n_bumps - 1) * gap_span
@@ -4644,6 +6018,13 @@ def _meander_coupled_pair_common_mode(
             # Offset centerline analytically by ±hp_pair to form constant-gap twin coupled trombones!
             p_mid_pts = _offset_polyline(c_pts, sgn_p * hp_pair)
             n_mid_pts = _offset_polyline(c_pts, -sgn_p * hp_pair)
+            if reserved_zone_bbox is not None:
+                hw_p = avg_w * 0.5
+                if not all(
+                    zx1 + hw_p <= pt[0] <= zx2 - hw_p and zy1 + hw_p <= pt[1] <= zy2 - hw_p
+                    for pt in (*p_mid_pts[1:-1], *n_mid_pts[1:-1])
+                ):
+                    continue
             p_full = _merge_collinear([p_a, *p_mid_pts, p_b])
             n_full = _merge_collinear([n_a, *n_mid_pts, n_b])
             if n_rev:
@@ -4672,7 +6053,7 @@ def _meander_coupled_pair_common_mode(
                 continue
 
             # Check foreign clearance on BOTH legs
-            if not all(obs.seg_clear(s.x1, s.y1, s.x2, s.y2, lid, s.width, own_pair, clr=clr) for s in (*p_segs, *n_segs)):
+            if not all(obs.seg_clear(s.x1, s.y1, s.x2, s.y2, lid, s.width, own_pair, clr=eff_clr) for s in (*p_segs, *n_segs)):
                 continue
 
             # Check inter-leg clearance & zero crossing across all P vs N segments
@@ -4692,13 +6073,44 @@ def _meander_coupled_pair_common_mode(
             if added_p <= 1.0 or added_n <= 1.0 or abs(added_p - added_n) > 1.8:
                 continue
             avg_added = 0.5 * (added_p + added_n)
+            m_pts = [*p_mid_pts, *n_mid_pts]
+            mxs = [pt[0] for pt in m_pts]
+            mys = [pt[1] for pt in m_pts]
+            self_gap_p = _measure_self_coupling_gap_mil(p_segs)
+            self_gap_n = _measure_self_coupling_gap_mil(n_segs)
+            min_self_gap = min(g for g in (self_gap_p, self_gap_n) if g is not None) if (self_gap_p is not None or self_gap_n is not None) else None
+            min_nbr = _measure_min_foreign_clearance_mil([*p_segs, *n_segs], obs, own_pair)
+            sol_meta: dict[str, Any] = {
+                "pair": [seg_p.net, seg_n.net],
+                "layer_id": lid,
+                "mode": "diff_pair_common_mode_trombone",
+                "waves": n_bumps,
+                "amplitude_mil": round(amp, 2),
+                "pitch_mil": round(unit_pitch, 2),
+                "pair_pitch_mil": round(pair_pitch, 2),
+                "pair_gap_mil": round(pair_gap, 2),
+                "min_self_gap_mil": min_self_gap,
+                "self_coupling_ok": min_self_gap is None or min_self_gap >= eff_self_gap - 0.5,
+                "min_neighbor_clearance_mil": min_nbr,
+                "neighbor_crosstalk_ok": min_nbr is None or min_nbr >= eff_clr - 0.3,
+                "in_reserved_zone": reserved_zone_bbox is not None,
+                "center_xy_mil": [round(0.5 * (min(mxs) + max(mxs)), 2), round(0.5 * (min(mys) + max(mys)), 2)],
+                "bbox_mil": [round(min(mxs), 2), round(min(mys), 2), round(max(mxs), 2), round(max(mys), 2)],
+                "added_pos_mil": round(added_p, 3),
+                "added_neg_mil": round(added_n, 3),
+                "added_mil": round(avg_added, 3),
+            }
             err = abs(avg_added - delta_mil)
             if best_sol is None or err < best_sol[0]:
-                best_sol = (err, p_segs, n_segs, avg_added)
+                best_sol = (err, p_segs, n_segs, avg_added, sol_meta)
             if err <= 2.5:
+                if meta_out is not None:
+                    meta_out.update(sol_meta)
                 return p_segs, n_segs, avg_added
 
     if best_sol is not None:
+        if meta_out is not None:
+            meta_out.update(best_sol[4])
         return best_sol[1], best_sol[2], best_sol[3]
     return None
 
@@ -4713,6 +6125,12 @@ def tune_coupled_diff_pair_common_mode(
     *,
     clearance_mil: float = 4.5,
     max_amp_mil: float = 52.0,
+    min_amp_mil: float = 12.0,
+    reserved_zone_bbox: tuple[float, float, float, float] | None = None,
+    min_pitch_ratio: float = 3.0,
+    min_lead_straight_mil: float = 12.0,
+    neighbor_clearance_mil: float | None = None,
+    locations_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[TrackSpec], float]:
     """Tune common-mode length of a coupled differential pair `(pos_net, neg_net)` by `delta_mil` without breaking coupling."""
     cur_tracks = list(tracks)
@@ -4758,8 +6176,20 @@ def tune_coupled_diff_pair_common_mode(
         pair_cands.sort(key=lambda z: -z[0])
         did_add = False
         for _ov, ip, in_ in pair_cands:
+            loc_meta: dict[str, Any] = {}
             res = _meander_coupled_pair_common_mode(
-                cur_tracks[ip], cur_tracks[in_], rem, obs, clr=clearance_mil, max_amp=max_amp_mil
+                cur_tracks[ip],
+                cur_tracks[in_],
+                rem,
+                obs,
+                clr=clearance_mil,
+                max_amp=max_amp_mil,
+                min_amp=min_amp_mil,
+                reserved_zone_bbox=reserved_zone_bbox,
+                min_pitch_ratio=min_pitch_ratio,
+                min_lead_straight=min_lead_straight_mil,
+                neighbor_clr=neighbor_clearance_mil,
+                meta_out=loc_meta,
             )
             if res is None:
                 continue
@@ -4771,6 +6201,8 @@ def tune_coupled_diff_pair_common_mode(
             cur_tracks = cur_tracks[:lo_i] + lo_rep + cur_tracks[lo_i + 1 :]
             total_added += added
             rem = max(0.0, rem - added)
+            if locations_out is not None and loc_meta:
+                locations_out.append(loc_meta)
             did_add = True
             break
         if not did_add:
@@ -4816,16 +6248,14 @@ def tune_length_groups(
     *,
     clearance_mil: float = 5.0,
     declared_diff_pairs: list[tuple[str, str]] | set[tuple[str, str]] | None = None,
+    resolved_stackup: Any = None,
+    package_delay_ps: Mapping[str, float] | None = None,
+    package_delay_reference_plane: str | None = None,
+    shorten_detours_first: bool = True,
 ) -> tuple[list[TrackSpec], list[dict[str, Any]]]:
-    """Insert collision-free `135°` multi-wave meanders to equalize high-speed parallel bus & inter-pair MIPI/DDR length groups.
-
-    Enforces strict completeness, budget, and differential-pair integrity gates:
-      - Pre-validates EVERY declared group member for real end-to-end copper connectivity across pads, tracks,
-        vias, `pcb.footprint_vias`, and `pcb.pours`. If any member is missing or disconnected (stub/open),
-        marks `status="INCOMPLETE"`, `converged=False`, and leaves copper 100% untouched.
-      - Distinguishes 4 explicit statuses: `PASS`, `FAIL`, `INCOMPLETE`, `UNMEASURED` (`converged=True` ONLY for `PASS`).
-      - Never silently splits a declared/locked/physically-coupled differential pair into single-ended meanders
-        if common-mode coupled trombone tuning fails.
+    """Delay- and length-budget-driven serpentine tuner with pre-meander detour shortening,
+    disciplined `45°/135°` `pitch >= 3W` waves, reserved-zone support, strict intra-pair vs
+    common-mode differential separation, and four-state (`PASS`/`FAIL`/`INCOMPLETE`/`UNMEASURED`) gating.
     """
     if not groups:
         return tracks, []
@@ -4836,9 +6266,35 @@ def tune_length_groups(
         (str(a).strip().upper(), str(b).strip().upper()) for a, b in (declared_diff_pairs or ())
     }
     global_dp_set |= {(b, a) for a, b in list(global_dp_set)}
+    resolved_st, _global_st_gaps = _resolve_stackup_optional(resolved_stackup) if resolved_stackup is not None else (None, [])
 
     def _net_len(tracks_list: list[TrackSpec], net_k: str) -> float:
         return sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in tracks_list if t.net == net_k)
+
+    def _eval_group_delays(
+        tracks_list: list[TrackSpec],
+        net_list: list[str],
+    ) -> tuple[dict[str, float], dict[str, dict[str, Any]], list[str]]:
+        if resolved_stackup is None:
+            return {}, {}, ["missing_resolved_stackup"]
+        delays: dict[str, float] = {}
+        details: dict[str, dict[str, Any]] = {}
+        gaps: list[str] = []
+        for n in net_list:
+            drep = compute_path_propagation_delay_ps(
+                pcb,
+                tracks_list,
+                vias,
+                n,
+                resolved_stackup,
+                package_delay_ps=package_delay_ps,
+                package_delay_reference_plane=package_delay_reference_plane,
+            )
+            details[n] = drep
+            gaps.extend(drep.get("timing_model_gaps") or ())
+            if drep.get("total_delay_ps") is not None:
+                delays[n] = float(drep["total_delay_ps"])
+        return delays, details, list(dict.fromkeys(gaps))
 
     def _discover_group_diff_pairs(
         net_list: list[str],
@@ -4868,7 +6324,6 @@ def tune_length_groups(
             if n in paired:
                 continue
             nu = n.upper()
-            # Check trailing channel suffix variant (e.g. `_DQS0P_A` / `_DQS0N_A`, `_DQS0_P_A` / `_DQS0_N_A`, `_CK_A` / `_CKB_A`)
             ch_m = _DDR_TRAILING_CH_RE.match(nu)
             candidates_to_try = [(nu, "")]
             if ch_m:
@@ -4891,15 +6346,14 @@ def tune_length_groups(
         singles = [n for n in net_list if n not in paired]
         return dp_out, singles
 
-    def _worst_member(lens_map: dict[str, float], max_len_limit: float | None) -> str | None:
-        if not lens_map:
+    def _worst_member(vals_map: dict[str, float], max_limit: float | None = None) -> str | None:
+        if not vals_map:
             return None
-        if max_len_limit is not None:
-            over = [(v - max_len_limit, k) for k, v in lens_map.items() if v > max_len_limit]
+        if max_limit is not None:
+            over = [(v - max_limit, k) for k, v in vals_map.items() if v > max_limit]
             if over:
                 return max(over)[1]
-        # Shortest trace drives the deficit/spread relative to longest trace
-        return min(lens_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        return min(vals_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
     for grp in groups:
         declared_nets = list(dict.fromkeys(grp.nets))
@@ -4947,25 +6401,52 @@ def tune_length_groups(
                     "worst_member": worst,
                     "old_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
                     "new_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
+                    "old_spread_mil": round(old_spread_present, 2),
                     "new_spread_mil": round(old_spread_present, 2),
+                    "old_spread_ps": None,
+                    "new_spread_ps": None,
+                    "timing_budget_ps": grp.timing_budget_ps,
+                    "timing_model_gaps": [],
                     "min_mm": min_present_mm,
                     "max_mm": max_present_mm,
                     "tuned_nets": 0,
                     "coupled_pairs_tuned": 0,
+                    "meander_locations": [],
+                    "intra_pair_tuning": [],
+                    "common_mode_tuning": [],
+                    "self_coupling_ok": True,
+                    "neighbor_crosstalk_ok": True,
+                    "fallback_to_trunk_required": False,
+                    "fallback_reason": None,
                     "reason": "insufficient_group_members" if len(declared_nets) < 2 else "missing_or_disconnected_members",
                 }
             )
             continue
 
-        # Gate 2: Budget / constraint existence gate — complete & connected but missing valid budget -> UNMEASURED!
+        # Gate 2: Budget & timing model existence gate — complete & connected but missing valid budget or ps model -> UNMEASURED!
         budget_src_u = str(grp.budget_source or "").strip().upper()
         missing_budget_src = budget_src_u in {"MISSING", "NONE", "UNKNOWN", "UNSPECIFIED"}
-        missing_skew_budget = grp.max_skew_mil is None
-        if missing_budget_src or missing_skew_budget:
+        use_ps_budget = grp.timing_budget_ps is not None
+        delays_before_ps, delay_details_before, delay_gaps_before = (
+            _eval_group_delays(cur_tracks, declared_nets) if (use_ps_budget or resolved_stackup is not None) else ({}, {}, [])
+        )
+        old_spread_ps = (
+            round(max(delays_before_ps.values()) - min(delays_before_ps.values()), 4)
+            if len(delays_before_ps) == len(declared_nets)
+            else None
+        )
+
+        missing_all_budgets = (grp.max_skew_mil is None) and (grp.timing_budget_ps is None)
+        ps_model_incomplete = use_ps_budget and (bool(delay_gaps_before) or len(delays_before_ps) < len(declared_nets))
+        if missing_budget_src or missing_all_budgets or ps_model_incomplete:
             if missing_budget_src:
                 unmeas_reason = f"missing_budget_source:{grp.budget_source}"
-            elif grp.timing_budget_ps is not None:
-                unmeas_reason = "timing_budget_ps_without_stackup_velocity_model"
+            elif ps_model_incomplete:
+                unmeas_reason = (
+                    "timing_budget_ps_without_stackup_velocity_model"
+                    if "missing_resolved_stackup" in delay_gaps_before
+                    else f"timing_model_gaps:{','.join(delay_gaps_before)}"
+                )
             else:
                 unmeas_reason = "missing_max_skew_and_timing_budget"
             reports.append(
@@ -4982,24 +6463,77 @@ def tune_length_groups(
                     "worst_member": _worst_member(lens_present, grp.max_length_mil),
                     "old_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
                     "new_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
+                    "old_spread_mil": round(old_spread_present, 2),
                     "new_spread_mil": round(old_spread_present, 2),
+                    "old_spread_ps": old_spread_ps,
+                    "new_spread_ps": old_spread_ps,
+                    "timing_budget_ps": grp.timing_budget_ps,
+                    "timing_model_gaps": delay_gaps_before,
                     "min_mm": min_present_mm,
                     "max_mm": max_present_mm,
                     "tuned_nets": 0,
                     "coupled_pairs_tuned": 0,
+                    "meander_locations": [],
+                    "intra_pair_tuning": [],
+                    "common_mode_tuning": [],
+                    "self_coupling_ok": True,
+                    "neighbor_crosstalk_ok": True,
+                    "fallback_to_trunk_required": False,
+                    "fallback_reason": None,
                     "reason": unmeas_reason,
                 }
             )
             continue
 
-        eff_max_skew = float(grp.max_skew_mil)
         grp_nets = declared_nets
         lens_before = {n: _net_len(cur_tracks, n) for n in grp_nets}
         old_spread = max(lens_before.values()) - min(lens_before.values())
         max_len_now = max(lens_before.values())
-        max_len_ok_before = grp.max_length_mil is None or max_len_now <= grp.max_length_mil
+        eff_max_skew_mil = float(grp.max_skew_mil) if grp.max_skew_mil is not None else None
+        eff_budget_ps = float(grp.timing_budget_ps) if grp.timing_budget_ps is not None else None
 
-        if old_spread <= eff_max_skew and max_len_ok_before:
+        grp_dps, grp_singles = _discover_group_diff_pairs(grp_nets, grp.diff_pairs)
+
+        def _intra_pairs_ok(
+            tlist: list[TrackSpec],
+            dmap: dict[str, float],
+            _grp: LengthGroupSpec = grp,
+            _dps: list[tuple[str, str, bool]] = grp_dps,
+        ) -> bool:
+            if _grp.intra_pair_max_skew_mil is None and _grp.intra_pair_max_skew_ps is None:
+                return True
+            for pn, nn, _exp in _dps:
+                if _grp.intra_pair_max_skew_mil is not None:
+                    if abs(_net_len(tlist, pn) - _net_len(tlist, nn)) > float(_grp.intra_pair_max_skew_mil):
+                        return False
+                if _grp.intra_pair_max_skew_ps is not None and pn in dmap and nn in dmap:
+                    if abs(dmap[pn] - dmap[nn]) > float(_grp.intra_pair_max_skew_ps):
+                        return False
+            return True
+
+        def _group_passes(
+            tlist: list[TrackSpec],
+            lmap: dict[str, float],
+            dmap: dict[str, float],
+            _grp: LengthGroupSpec = grp,
+            _gnets: list[str] = grp_nets,
+            _skew_mil: float | None = eff_max_skew_mil,
+            _bud_ps: float | None = eff_budget_ps,
+        ) -> bool:
+            sp_mil = max(lmap.values()) - min(lmap.values())
+            if _skew_mil is not None and sp_mil > _skew_mil:
+                return False
+            if _grp.max_length_mil is not None and max(lmap.values()) > _grp.max_length_mil:
+                return False
+            if _bud_ps is not None:
+                if len(dmap) < len(_gnets):
+                    return False
+                sp_ps = max(dmap.values()) - min(dmap.values())
+                if sp_ps > _bud_ps:
+                    return False
+            return _intra_pairs_ok(tlist, dmap)
+
+        if _group_passes(cur_tracks, lens_before, delays_before_ps):
             reports.append(
                 {
                     "group": grp.name,
@@ -5011,126 +6545,318 @@ def tune_length_groups(
                     "missing_nets": [],
                     "disconnected_nets": [],
                     "incomplete_nets": [],
-                    "worst_member": _worst_member(lens_before, grp.max_length_mil),
+                    "worst_member": _worst_member(delays_before_ps if use_ps_budget else lens_before, grp.max_length_mil if not use_ps_budget else None),
                     "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
                     "new_spread_mm": round(old_spread * MIL_TO_MM, 2),
+                    "old_spread_mil": round(old_spread, 2),
                     "new_spread_mil": round(old_spread, 2),
+                    "old_spread_ps": old_spread_ps,
+                    "new_spread_ps": old_spread_ps,
+                    "timing_budget_ps": grp.timing_budget_ps,
+                    "timing_model_gaps": delay_gaps_before,
                     "min_mm": round(min(lens_before.values()) * MIL_TO_MM, 2),
                     "max_mm": round(max_len_now * MIL_TO_MM, 2),
+                    "detours_shortened_count": 0,
+                    "detour_length_saved_mm": 0.0,
                     "tuned_nets": 0,
                     "coupled_pairs_tuned": 0,
+                    "meander_locations": [],
+                    "intra_pair_tuning": [],
+                    "common_mode_tuning": [],
+                    "self_coupling_ok": True,
+                    "neighbor_crosstalk_ok": True,
+                    "fallback_to_trunk_required": False,
+                    "fallback_reason": None,
+                    "post_tune_verified": True,
                 }
             )
             continue
 
-        # Standard meander tuning can only lengthen traces; never clamp target below the longest trace in the lane
-        # unless max_length_mil forces an upper bound.
-        if grp.ref_net and grp.ref_net in lens_before and lens_before[grp.ref_net] >= max_len_now - eff_max_skew:
-            target_len = max(lens_before[grp.ref_net], max_len_now)
-        else:
-            target_len = max_len_now
-        if grp.max_length_mil is not None:
-            target_len = min(target_len, grp.max_length_mil)
-
         pre_group_tracks = list(cur_tracks)
+        detours_shortened_cnt = 0
+        detour_saved_mm = 0.0
+
+        # Step 0: Shorten excessive detours on the longest group members BEFORE adding any meanders!
+        if shorten_detours_first and grp.shorten_detours_first:
+            dp_nets_u = {n.upper() for pn, nn, _e in grp_dps for n in (pn, nn)}
+            detour_targets = [n for n in grp_nets if n.upper() not in dp_nets_u]
+            if detour_targets:
+                cur_tracks, _v_unused, d_rep = shorten_excessive_detours(
+                    pcb,
+                    cur_tracks,
+                    vias,
+                    detour_targets,
+                    clearance_mil=clearance_mil,
+                    detour_ratio_threshold=float(grp.detour_ratio_threshold),
+                    preserve_locked=True,
+                    remove_redundant_layer_bounces=False,
+                )
+                detours_shortened_cnt = int(d_rep.get("detours_shortened", 0))
+                detour_saved_mm = float(d_rep.get("length_saved_mm", 0.0))
+
         tuned_cnt = 0
         coupled_pairs_tuned = 0
         diff_pair_split_prevented: list[list[str]] = []
-        eff_tol = min(eff_max_skew * 0.75, max(2.5, eff_max_skew * 0.5))
-        eff_min_amp = 12.0
+        meander_locations: list[dict[str, Any]] = []
+        intra_pair_reports: list[dict[str, Any]] = []
+        common_mode_reports: list[dict[str, Any]] = []
 
-        # 1) Common-mode coupled trombone tuning for differential pairs (e.g. MIPI/LPDDR4 DQS/CLK inter-pair skew!)
-        grp_dps, grp_singles = _discover_group_diff_pairs(grp_nets, grp.diff_pairs)
-        fallback_singles: list[str] = []
-        for pos_n, neg_n, is_explicit_dp in sorted(
-            grp_dps, key=lambda pn: 0.5 * (lens_before[pn[0]] + lens_before[pn[1]])
-        ):
-            avg_cur = 0.5 * (_net_len(cur_tracks, pos_n) + _net_len(cur_tracks, neg_n))
-            deficit_cm = target_len - avg_cur
-            if deficit_cm <= eff_tol:
-                continue
-            is_strict_dp = (
-                is_explicit_dp
-                or any(t.locked for t in cur_tracks if t.net in (pos_n, neg_n))
-                or _pair_is_physically_coupled(cur_tracks, pos_n, neg_n)
-            )
-            cur_tracks, cm_added = tune_coupled_diff_pair_common_mode(
-                pcb,
-                cur_tracks,
-                vias,
-                pos_n,
-                neg_n,
-                deficit_cm,
-                clearance_mil=clearance_mil,
-                max_amp_mil=52.0,
-            )
-            if cm_added > 1.0:
-                coupled_pairs_tuned += 1
-                tuned_cnt += 2
-            elif is_strict_dp:
-                # Never silently split a declared, locked, or physically coupled differential pair!
-                diff_pair_split_prevented.append([pos_n, neg_n])
-            else:
-                # Explicitly uncoupled, unlocked, non-declared synthetic P/N traces
-                fallback_singles.extend((pos_n, neg_n))
-
-        # 2) Single-ended parallel bus traces (DQ/CA/FMC/RGMII + explicitly uncoupled non-differential traces)
-        obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
-        for net_k in sorted([*grp_singles, *fallback_singles], key=lambda n: lens_before[n]):
-            deficit = target_len - _net_len(cur_tracks, net_k)
-            if deficit <= eff_tol:
-                continue
-            net_added = 0.0
-            for _pass in range(6):
-                cur_def = target_len - _net_len(cur_tracks, net_k)
-                if cur_def <= eff_tol:
-                    break
-                idxs = sorted(
-                    (
-                        i
-                        for i, t in enumerate(cur_tracks)
-                        if t.net == net_k
-                        and not t.locked
-                        and math.hypot(t.x2 - t.x1, t.y2 - t.y1) >= 70.0
-                    ),
-                    key=lambda i: -math.hypot(cur_tracks[i].x2 - cur_tracks[i].x1, cur_tracks[i].y2 - cur_tracks[i].y1),
+        # Step 1: Intra-pair differential phase matching (near mismatch source, strictly separated from common-mode!)
+        for pos_n, neg_n, _is_explicit_dp in grp_dps:
+            if grp.intra_pair_max_skew_mil is not None or grp.intra_pair_max_skew_ps is not None:
+                cur_tracks, intra_rep = tune_diff_pair_intra_skew(
+                    pcb,
+                    cur_tracks,
+                    vias,
+                    pos_n,
+                    neg_n,
+                    max_intra_skew_mil=float(grp.intra_pair_max_skew_mil) if grp.intra_pair_max_skew_mil is not None else 5.0,
+                    max_intra_skew_ps=grp.intra_pair_max_skew_ps,
+                    resolved_stackup=resolved_stackup,
+                    package_delay_ps=package_delay_ps,
+                    package_delay_reference_plane=package_delay_reference_plane,
+                    clearance_mil=clearance_mil,
+                    min_pitch_ratio=float(grp.min_pitch_to_width_ratio),
+                    min_lead_straight_mil=min(8.0, float(grp.min_lead_straight_mil)),
+                    neighbor_clearance_mil=grp.neighbor_clearance_mil,
+                    reserved_zone_bbox=grp.reserved_zone_bbox,
                 )
-                did_add = False
-                for idx_s in idxs:
-                    seg = cur_tracks[idx_s]
-                    m_segs, added = _meander_segment_chain(
-                        seg, cur_def, obs, net_k, clr=clearance_mil, max_amp=42.0, min_amp=eff_min_amp, min_seg_len=70.0
+                intra_pair_reports.append(intra_rep)
+                if intra_rep.get("compensation_locations"):
+                    meander_locations.extend(intra_rep["compensation_locations"])
+                    tuned_cnt += 1
+
+        lens_work = {n: _net_len(cur_tracks, n) for n in grp_nets}
+        delays_work, _dd_w, _dg_w = (
+            _eval_group_delays(cur_tracks, grp_nets) if (use_ps_budget or resolved_stackup is not None) else ({}, {}, [])
+        )
+
+        if not _group_passes(cur_tracks, lens_work, delays_work):
+            # Target in ps (if delay-budget mode) or mil (length-budget mode)
+            if use_ps_budget:
+                assert eff_budget_ps is not None
+                max_ps_now = max(delays_work.values())
+                if grp.ref_net and grp.ref_net in delays_work and delays_work[grp.ref_net] >= max_ps_now - eff_budget_ps:
+                    target_ps = max(delays_work[grp.ref_net], max_ps_now)
+                else:
+                    target_ps = max_ps_now
+                eff_tol_ps = min(eff_budget_ps * 0.7, max(0.5, eff_budget_ps * 0.45))
+                target_len = max(lens_work.values())
+                eff_tol_mil = 2.0
+            else:
+                assert eff_max_skew_mil is not None
+                max_len_work = max(lens_work.values())
+                if grp.ref_net and grp.ref_net in lens_work and lens_work[grp.ref_net] >= max_len_work - eff_max_skew_mil:
+                    target_len = max(lens_work[grp.ref_net], max_len_work)
+                else:
+                    target_len = max_len_work
+                if grp.max_length_mil is not None:
+                    target_len = min(target_len, grp.max_length_mil)
+                eff_tol_mil = min(eff_max_skew_mil * 0.75, max(2.5, eff_max_skew_mil * 0.5))
+                target_ps = 0.0
+                eff_tol_ps = 0.0
+
+            def _seg_velocity_mil_per_ps(seg_obj: TrackSpec) -> float:
+                if resolved_st is not None:
+                    lp, lg = _layer_propagation_params(resolved_st, seg_obj.layer_id, seg_obj.width)
+                    if lp is not None and not lg:
+                        return float(lp["velocity_mil_per_ps"])
+                return C0_MM_PER_PS / math.sqrt(4.0) / MIL_TO_MM
+
+            # Step 2: Inter-pair common-mode coupled trombone tuning for differential pairs
+            fallback_singles: list[str] = []
+            for pos_n, neg_n, is_explicit_dp in sorted(
+                grp_dps,
+                key=lambda pn: (
+                    0.5 * (delays_work.get(pn[0], 0.0) + delays_work.get(pn[1], 0.0))
+                    if use_ps_budget
+                    else 0.5 * (lens_work[pn[0]] + lens_work[pn[1]])
+                ),
+            ):
+                if use_ps_budget:
+                    d_now, _, _ = _eval_group_delays(cur_tracks, [pos_n, neg_n])
+                    avg_ps = 0.5 * (d_now.get(pos_n, 0.0) + d_now.get(neg_n, 0.0))
+                    def_ps = target_ps - avg_ps
+                    if def_ps <= eff_tol_ps:
+                        continue
+                    rep_seg = next((t for t in cur_tracks if t.net == pos_n), None)
+                    deficit_cm = def_ps * (_seg_velocity_mil_per_ps(rep_seg) if rep_seg else 6.0)
+                else:
+                    avg_cur = 0.5 * (_net_len(cur_tracks, pos_n) + _net_len(cur_tracks, neg_n))
+                    deficit_cm = target_len - avg_cur
+                    if deficit_cm <= eff_tol_mil:
+                        continue
+
+                is_strict_dp = (
+                    is_explicit_dp
+                    or any(t.locked for t in cur_tracks if t.net in (pos_n, neg_n))
+                    or _pair_is_physically_coupled(cur_tracks, pos_n, neg_n)
+                )
+                cm_locs: list[dict[str, Any]] = []
+                cur_tracks, cm_added = tune_coupled_diff_pair_common_mode(
+                    pcb,
+                    cur_tracks,
+                    vias,
+                    pos_n,
+                    neg_n,
+                    deficit_cm,
+                    clearance_mil=clearance_mil,
+                    max_amp_mil=max(52.0, float(grp.max_meander_amp_mil)),
+                    min_amp_mil=float(grp.min_meander_amp_mil),
+                    reserved_zone_bbox=grp.reserved_zone_bbox,
+                    min_pitch_ratio=float(grp.min_pitch_to_width_ratio),
+                    min_lead_straight_mil=float(grp.min_lead_straight_mil),
+                    neighbor_clearance_mil=grp.neighbor_clearance_mil,
+                    locations_out=cm_locs,
+                )
+                if cm_added > 1.0:
+                    coupled_pairs_tuned += 1
+                    tuned_cnt += 2
+                    common_mode_reports.extend(cm_locs)
+                    meander_locations.extend(cm_locs)
+                elif is_strict_dp:
+                    # Never silently split a declared, locked, or physically coupled differential pair!
+                    diff_pair_split_prevented.append([pos_n, neg_n])
+                else:
+                    fallback_singles.extend((pos_n, neg_n))
+
+            # Step 3: Single-ended parallel bus traces inside reserved zone / open trunk
+            obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
+            for net_k in sorted(
+                [*grp_singles, *fallback_singles],
+                key=lambda n: delays_work.get(n, lens_work[n]) if use_ps_budget else lens_work[n],
+            ):
+                net_added = 0.0
+                for _pass in range(6):
+                    if use_ps_budget:
+                        d_cur, _, _ = _eval_group_delays(cur_tracks, [net_k])
+                        def_ps = target_ps - d_cur.get(net_k, 0.0)
+                        if def_ps <= eff_tol_ps:
+                            break
+                    else:
+                        cur_def = target_len - _net_len(cur_tracks, net_k)
+                        if cur_def <= eff_tol_mil:
+                            break
+
+                    idxs = sorted(
+                        (
+                            i
+                            for i, t in enumerate(cur_tracks)
+                            if t.net == net_k
+                            and not t.locked
+                            and math.hypot(t.x2 - t.x1, t.y2 - t.y1) >= 70.0
+                        ),
+                        key=lambda i: -math.hypot(cur_tracks[i].x2 - cur_tracks[i].x1, cur_tracks[i].y2 - cur_tracks[i].y1),
                     )
-                    if added > 1.0:
-                        cur_tracks = cur_tracks[:idx_s] + m_segs + cur_tracks[idx_s + 1 :]
-                        for ms in m_segs:
-                            obs.add_track(ms)
-                        net_added += added
-                        did_add = True
+                    did_add = False
+                    for idx_s in idxs:
+                        seg = cur_tracks[idx_s]
+                        seg_def_mil = (
+                            def_ps * _seg_velocity_mil_per_ps(seg)
+                            if use_ps_budget
+                            else (target_len - _net_len(cur_tracks, net_k))
+                        )
+                        if seg_def_mil <= 1.5:
+                            break
+                        m_segs, added, meta = _meander_segment_chain_detailed(
+                            seg,
+                            seg_def_mil,
+                            obs,
+                            net_k,
+                            clr=clearance_mil,
+                            max_amp=float(grp.max_meander_amp_mil),
+                            min_amp=float(grp.min_meander_amp_mil),
+                            min_seg_len=70.0,
+                            reserved_zone_bbox=grp.reserved_zone_bbox,
+                            min_pitch_ratio=float(grp.min_pitch_to_width_ratio),
+                            min_lead_straight=float(grp.min_lead_straight_mil),
+                            neighbor_clr=grp.neighbor_clearance_mil,
+                        )
+                        if added > 1.0:
+                            cur_tracks = cur_tracks[:idx_s] + m_segs + cur_tracks[idx_s + 1 :]
+                            for ms in m_segs:
+                                obs.add_track(ms)
+                            if meta is not None:
+                                meander_locations.append(meta)
+                            net_added += added
+                            did_add = True
+                            break
+                    if not did_add:
                         break
-                if not did_add:
-                    break
-            if net_added > 0.0:
-                tuned_cnt += 1
+                if net_added > 0.0:
+                    tuned_cnt += 1
 
         lens_after = {n: _net_len(cur_tracks, n) for n in grp_nets}
         new_spread = max(lens_after.values()) - min(lens_after.values())
         max_len_after = max(lens_after.values())
-        passed = (new_spread <= eff_max_skew) and (grp.max_length_mil is None or max_len_after <= grp.max_length_mil)
+        delays_after_ps, delay_details_after, delay_gaps_after = (
+            _eval_group_delays(cur_tracks, grp_nets) if (use_ps_budget or resolved_stackup is not None) else ({}, {}, [])
+        )
+        new_spread_ps = (
+            round(max(delays_after_ps.values()) - min(delays_after_ps.values()), 4)
+            if len(delays_after_ps) == len(grp_nets)
+            else None
+        )
 
-        # Rollback if tuning worsened spread OR failed with zero meaningful spread improvement (< 0.5 mil)
+        # Post-tune independent connectivity readback verification across ALL members
+        post_conn_ok = all(_verify_net_connected_full(pcb, n, cur_tracks, vias)[0] for n in grp_nets)
+        passed = post_conn_ok and _group_passes(cur_tracks, lens_after, delays_after_ps)
+
+        # Rollback if tuning broke connectivity, worsened spread, or failed without meaningful improvement
         rolled_back = False
-        if (new_spread > old_spread + 1e-6) or (not passed and new_spread >= old_spread - 0.5):
+        worsened = (
+            (not post_conn_ok)
+            or (
+                use_ps_budget
+                and old_spread_ps is not None
+                and new_spread_ps is not None
+                and ((new_spread_ps > old_spread_ps + 1e-4) or (not passed and new_spread_ps >= old_spread_ps - 0.1))
+            )
+            or (
+                not use_ps_budget
+                and ((new_spread > old_spread + 1e-6) or (not passed and new_spread >= old_spread - 0.5))
+            )
+        )
+        if worsened:
             cur_tracks = pre_group_tracks
             lens_after = lens_before
             new_spread = old_spread
             max_len_after = max_len_now
+            delays_after_ps = delays_before_ps
+            new_spread_ps = old_spread_ps
             tuned_cnt = 0
             coupled_pairs_tuned = 0
+            meander_locations = []
+            intra_pair_reports = []
+            common_mode_reports = []
+            detours_shortened_cnt = 0
+            detour_saved_mm = 0.0
             rolled_back = True
-            passed = (new_spread <= eff_max_skew) and (grp.max_length_mil is None or max_len_after <= grp.max_length_mil)
+            post_conn_ok = True
+            passed = _group_passes(cur_tracks, lens_after, delays_after_ps)
 
         status = "PASS" if passed else "FAIL"
+        self_coupling_ok = all(bool(loc.get("self_coupling_ok", True)) for loc in meander_locations)
+        neighbor_crosstalk_ok = all(bool(loc.get("neighbor_crosstalk_ok", True)) for loc in meander_locations)
+        fallback_required = status == "FAIL"
+        fallback_reason: str | None = None
+        if fallback_required:
+            if diff_pair_split_prevented:
+                fallback_reason = "coupled_diff_pair_common_mode_blocked_replan_trunk_or_escape"
+            elif grp.reserved_zone_bbox is not None:
+                fallback_reason = "reserved_zone_capacity_exhausted_replan_trunk_or_escape"
+            else:
+                fallback_reason = "tuning_budget_unachievable_in_place_replan_trunk_or_escape"
+
+        worst_margin_mil = (
+            round(eff_max_skew_mil - new_spread, 3) if eff_max_skew_mil is not None else None
+        )
+        worst_margin_ps = (
+            round(eff_budget_ps - new_spread_ps, 4)
+            if (eff_budget_ps is not None and new_spread_ps is not None)
+            else None
+        )
+
         rep_row: dict[str, Any] = {
             "group": grp.name,
             "status": status,
@@ -5141,15 +6867,37 @@ def tune_length_groups(
             "missing_nets": [],
             "disconnected_nets": [],
             "incomplete_nets": [],
-            "worst_member": _worst_member(lens_after, grp.max_length_mil),
+            "worst_member": _worst_member(
+                delays_after_ps if (use_ps_budget and delays_after_ps) else lens_after,
+                grp.max_length_mil if not use_ps_budget else None,
+            ),
             "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
             "new_spread_mm": round(new_spread * MIL_TO_MM, 2),
+            "old_spread_mil": round(old_spread, 2),
             "new_spread_mil": round(new_spread, 2),
+            "old_spread_ps": old_spread_ps,
+            "new_spread_ps": new_spread_ps,
+            "timing_budget_ps": grp.timing_budget_ps,
+            "timing_model_gaps": delay_gaps_after if delay_gaps_after else delay_gaps_before,
+            "worst_margin_mil": worst_margin_mil,
+            "worst_margin_ps": worst_margin_ps,
             "min_mm": round(min(lens_after.values()) * MIL_TO_MM, 2),
             "max_mm": round(max_len_after * MIL_TO_MM, 2),
+            "detours_shortened_count": detours_shortened_cnt,
+            "detour_length_saved_mm": detour_saved_mm,
             "tuned_nets": tuned_cnt,
             "coupled_pairs_tuned": coupled_pairs_tuned,
+            "meander_locations": meander_locations,
+            "intra_pair_tuning": intra_pair_reports,
+            "common_mode_tuning": common_mode_reports,
+            "self_coupling_ok": self_coupling_ok,
+            "neighbor_crosstalk_ok": neighbor_crosstalk_ok,
+            "fallback_to_trunk_required": fallback_required,
+            "fallback_reason": fallback_reason,
+            "post_tune_verified": post_conn_ok,
         }
+        if delays_after_ps:
+            rep_row["per_net_delay_ps"] = {n: round(v, 4) for n, v in sorted(delays_after_ps.items())}
         if rolled_back:
             rep_row["rolled_back"] = True
         if diff_pair_split_prevented:
@@ -5888,11 +7636,14 @@ def gloss_pcb_tracks(
     fab_clearance_mil: float = 4.5,
     max_jog_mil: float = 16.0,
     preserve_locked: bool = True,
+    verify_after: bool = True,
 ) -> tuple[list[TrackSpec], dict[str, Any]]:
     """Post-route commercial glosser: merges split collinear tracks & straightens micro-jogs / staircases.
 
     Guarantees 0 new DRC collisions by validating every replacement segment against ALL foreign pads,
-    tracks, vias, board cutouts, NPTH holes, and footprint outline lines via `_ObstacleContext`.
+    tracks, vias, board cutouts, NPTH holes, and footprint outline lines via `_ObstacleContext`, AND
+    when `verify_after=True`, runs per-net connectivity & clearance readback verification with immediate
+    atomic rollback for any net exhibiting a regression.
     """
     segs_before = len(tracks)
     if segs_before == 0:
@@ -5901,7 +7652,10 @@ def gloss_pcb_tracks(
             "segments_after": 0,
             "segments_removed": 0,
             "micro_jogs_straightened": 0,
+            "dust_tracks_pruned": 0,
             "length_saved_mm": 0.0,
+            "rolled_back_nets": [],
+            "readback_verified": bool(verify_after),
         }
 
     def _qpt(x: float, y: float) -> tuple[int, int]:
@@ -6219,6 +7973,28 @@ def gloss_pcb_tracks(
     if drop_dust_idxs:
         glossed_out = [t for idx_t, t in enumerate(glossed_out) if idx_t not in drop_dust_idxs]
 
+    rolled_back_nets: list[str] = []
+    if verify_after:
+        orig_by_net: dict[str, list[TrackSpec]] = collections.defaultdict(list)
+        new_by_net: dict[str, list[TrackSpec]] = collections.defaultdict(list)
+        for t in tracks:
+            if t.net:
+                orig_by_net[t.net].append(t)
+        for t in glossed_out:
+            if t.net:
+                new_by_net[t.net].append(t)
+        changed_nets = sorted(
+            n for n in (set(orig_by_net) | set(new_by_net)) if orig_by_net.get(n) != new_by_net.get(n)
+        )
+        for net_v in changed_nets:
+            conn_b, _rb, _tb = _verify_net_connected_full(pcb, net_v, tracks, vias)
+            conn_a, _ra, _ta = _verify_net_connected_full(pcb, net_v, glossed_out, vias)
+            clr_b = _verify_net_foreign_clear(pcb, net_v, tracks, vias, clearance_mil=fab_clearance_mil)
+            clr_a = (not clr_b) or _verify_net_foreign_clear(pcb, net_v, glossed_out, vias, clearance_mil=fab_clearance_mil)
+            if (conn_b and not conn_a) or not clr_a:
+                glossed_out = [t for t in glossed_out if t.net != net_v] + list(orig_by_net.get(net_v, ()))
+                rolled_back_nets.append(net_v)
+
     return glossed_out, {
         "segments_before": segs_before,
         "segments_after": len(glossed_out),
@@ -6226,6 +8002,124 @@ def gloss_pcb_tracks(
         "micro_jogs_straightened": jogs_fixed,
         "dust_tracks_pruned": len(drop_dust_idxs),
         "length_saved_mm": round(len_saved_mil * MIL_TO_MM, 2),
+        "rolled_back_nets": rolled_back_nets,
+        "readback_verified": bool(verify_after),
+    }
+
+
+def cleanup_pcb_routing(
+    pcb: ParsedPcb,
+    tracks: list[TrackSpec],
+    vias: list[ViaSpec],
+    *,
+    fab_clearance_mil: float = 4.5,
+    max_jog_mil: float = 16.0,
+    preserve_locked: bool = True,
+    remove_redundant_vias: bool = True,
+    plan_silkscreen: bool = False,
+) -> tuple[list[TrackSpec], list[ViaSpec], dict[str, Any]]:
+    """Unified post-route engineering cleanup: redundant layer-bounce via removal, collinear merge,
+    corner/fragment straightening, optional silkscreen de-overlap planning, and strict readback verification.
+
+    Rolls back any net whose connectivity or clearance regresses after cleanup.
+    """
+    from .pcb_writer import PlacementUpdate
+
+    cur_tracks = list(tracks)
+    cur_vias = list(vias)
+    bounce_report: dict[str, Any] = {
+        "redundant_bounces_removed": 0,
+        "vias_removed": 0,
+        "detours_shortened": 0,
+        "rolled_back_nets": [],
+    }
+    if remove_redundant_vias and cur_vias:
+        cur_tracks, cur_vias, bounce_report = shorten_excessive_detours(
+            pcb,
+            cur_tracks,
+            cur_vias,
+            None,
+            clearance_mil=fab_clearance_mil,
+            detour_ratio_threshold=1.35,
+            preserve_locked=preserve_locked,
+            remove_redundant_layer_bounces=True,
+        )
+
+    cur_tracks, gloss_report = gloss_pcb_tracks(
+        pcb,
+        cur_tracks,
+        cur_vias,
+        fab_clearance_mil=fab_clearance_mil,
+        max_jog_mil=max_jog_mil,
+        preserve_locked=preserve_locked,
+        verify_after=True,
+    )
+
+    # Optional silkscreen de-overlap planning (keeps component bodies/pads/vias unobstructed)
+    silk_updates: dict[str, PlacementUpdate] = {}
+    if plan_silkscreen and pcb.components:
+        all_pads = [p for c in pcb.components.values() for p in c.pads]
+        bx1, by1, bx2, by2 = pcb.board_bbox
+        for des, comp in sorted(pcb.components.items()):
+            sx_base = comp.x
+            sy_base = comp.y
+            cx1, cy1, cx2, cy2 = comp.bbox
+            half_h = max(25.0, 0.5 * (cy2 - cy1) + 18.0)
+            half_w = max(25.0, 0.5 * (cx2 - cx1) + 18.0)
+            cands = (
+                (sx_base, sy_base + half_h),
+                (sx_base, sy_base - half_h),
+                (sx_base + half_w, sy_base),
+                (sx_base - half_w, sy_base),
+            )
+            best_xy: tuple[float, float] | None = None
+            best_pen = 1e18
+            for cx, cy in cands:
+                if not (bx1 + 12.0 <= cx <= bx2 - 12.0 and by1 + 12.0 <= cy <= by2 - 12.0):
+                    continue
+                pen = 0.0
+                for p in all_pads:
+                    if p.layer_id in {comp.layer_id, 12}:
+                        if abs(cx - p.x) <= p.width * 0.5 + 14.0 and abs(cy - p.y) <= p.height * 0.5 + 10.0:
+                            pen += 100.0
+                for v in cur_vias:
+                    if math.hypot(cx - v.x, cy - v.y) <= v.via_d * 0.5 + 12.0:
+                        pen += 50.0
+                if pen < best_pen:
+                    best_pen = pen
+                    best_xy = (cx, cy)
+            if best_xy is not None:
+                silk_updates[des] = PlacementUpdate(
+                    x=comp.x,
+                    y=comp.y,
+                    angle=comp.angle,
+                    layer_id=comp.layer_id,
+                    silk_x=round(best_xy[0], 2),
+                    silk_y=round(best_xy[1], 2),
+                    silk_angle=0.0,
+                    silk_visible=True,
+                )
+
+    return cur_tracks, cur_vias, {
+        "segments_before": len(tracks),
+        "segments_after": len(cur_tracks),
+        "vias_before": len(vias),
+        "vias_after": len(cur_vias),
+        "vias_removed": int(bounce_report.get("vias_removed", 0)),
+        "redundant_bounces_removed": int(bounce_report.get("redundant_bounces_removed", 0)),
+        "detours_shortened": int(bounce_report.get("detours_shortened", 0)),
+        "micro_jogs_straightened": int(gloss_report.get("micro_jogs_straightened", 0)),
+        "dust_tracks_pruned": int(gloss_report.get("dust_tracks_pruned", 0)),
+        "length_saved_mm": round(
+            float(bounce_report.get("length_saved_mm", 0.0)) + float(gloss_report.get("length_saved_mm", 0.0)),
+            3,
+        ),
+        "rolled_back_nets": sorted(
+            set(bounce_report.get("rolled_back_nets") or ()) | set(gloss_report.get("rolled_back_nets") or ())
+        ),
+        "silkscreen_updates_planned": len(silk_updates),
+        "silkscreen_updates": silk_updates if plan_silkscreen else {},
+        "readback_verified": True,
     }
 
 
