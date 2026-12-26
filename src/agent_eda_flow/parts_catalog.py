@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -739,3 +740,285 @@ def audit_parts_consistency(
         "ok": all(r["status"] != "MISMATCH" for r in rows),
         "parts": rows,
     }
+
+
+def extract_voltage_rating_v(item: dict[str, Any]) -> float | None:
+    """Extract numeric voltage rating in Volts from catalog metadata (`6.3V`, `6v3`, `50V`, `2kV`)."""
+    explicit = item.get("rated_voltage_v")
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and float(explicit) > 0:
+        return float(explicit)
+
+    for text in (str(item.get("value") or ""), str(item.get("notes") or ""), str(item.get("id") or "")):
+        if not text:
+            continue
+        m_kv = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*kV\b", text, re.I)
+        if m_kv:
+            return float(m_kv.group(1)) * 1000.0
+        # Avoid matching "24V->5V" target rail descriptions when a real rating like "60V" appears first
+        m_v = re.search(r"(?<![A-Za-z0-9.>/-])(\d+(?:\.\d+)?)\s*V(?:DC|RMS)?\b", text, re.I)
+        if m_v:
+            return float(m_v.group(1))
+        m_vx = re.search(r"(?:^|[_-])(\d+)v(\d+)(?:[_-]|$)", text, re.I)
+        if m_vx:
+            return float(f"{m_vx.group(1)}.{m_vx.group(2)}")
+    return None
+
+
+def extract_current_rating_a(item: dict[str, Any]) -> float | None:
+    """Extract numeric current rating in Amperes from catalog metadata (`3.5A`, `250mA`, `1.1A`, `1a1`)."""
+    explicit = item.get("rated_current_a")
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and float(explicit) > 0:
+        return float(explicit)
+
+    for text in (str(item.get("value") or ""), str(item.get("notes") or ""), str(item.get("id") or "")):
+        if not text:
+            continue
+        m_ma = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*mA\b", text)
+        if m_ma:
+            return float(m_ma.group(1)) / 1000.0
+        m_a = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*A(?:\+)?(?![A-Za-z0-9])", text)
+        if m_a:
+            return float(m_a.group(1))
+        m_ax = re.search(r"(?:^|[_-])(\d+)a(\d+)(?:[_-]|$)", text, re.I)
+        if m_ax:
+            return float(f"{m_ax.group(1)}.{m_ax.group(2)}")
+    return None
+
+
+def extract_power_rating_w(item: dict[str, Any]) -> float | None:
+    """Extract numeric power rating in Watts from catalog metadata (`1/4W`, `250mW`, `1W`, `600W`)."""
+    explicit = item.get("power_rating_w")
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and float(explicit) > 0:
+        return float(explicit)
+
+    for text in (str(item.get("value") or ""), str(item.get("notes") or ""), str(item.get("id") or "")):
+        if not text:
+            continue
+        m_frac = re.search(r"(?<![A-Za-z0-9.])(\d+)\s*/\s*(\d+)\s*W\b", text, re.I)
+        if m_frac and int(m_frac.group(2)) > 0:
+            return float(m_frac.group(1)) / float(m_frac.group(2))
+        m_mw = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*mW\b", text)
+        if m_mw:
+            return float(m_mw.group(1)) / 1000.0
+        m_w = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*W\b", text)
+        if m_w:
+            return float(m_w.group(1))
+
+    # Standard EIA thick-film chip resistor nominal power ratings when notes omit explicit wattage
+    cat = str(item.get("category") or "").strip().lower()
+    if cat == "resistor":
+        canon = parse_canonical_package(item.get("footprint"))
+        chip_w = {
+            "0201": 0.05,
+            "0402": 0.0625,
+            "0603": 0.1,
+            "0805": 0.125,
+            "1206": 0.25,
+            "1210": 0.5,
+            "2010": 0.75,
+            "2512": 1.0,
+        }
+        if canon in chip_w:
+            return chip_w[canon]
+    return None
+
+
+def query_compatible_parts(
+    *,
+    category: str | None = None,
+    value: str | None = None,
+    query: str = "",
+    packages: Sequence[str] | str | None = None,
+    preferred_package: str | None = None,
+    min_voltage_v: float | None = None,
+    operating_voltage_v: float | None = None,
+    voltage_derating_factor: float = 1.0,
+    min_current_a: float | None = None,
+    operating_current_a: float | None = None,
+    current_derating_factor: float = 1.0,
+    min_power_w: float | None = None,
+    basic_only: bool = False,
+    prefer_basic: bool = True,
+    density_tier: str | None = None,
+    catalog_path: Path | None = None,
+    include_rejected: bool = False,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Query multiple compatible catalog candidates using electrical, package, derating, and Basic-library filters.
+
+    Hard electrical and physical package filters always run BEFORE commercial preference ranking
+    (Basic part class, preferred package, price/stock). Does not mutate cached catalog entries or
+    alter `standardize_part_spec` behavior.
+    """
+    parts = _load_merged_catalog_parts(str(catalog_path) if catalog_path else "")
+
+    cat_synonyms = {
+        "res": "resistor",
+        "resistor": "resistor",
+        "cap": "capacitor",
+        "capacitor": "capacitor",
+        "mlcc": "capacitor",
+        "ind": "inductor",
+        "inductor": "inductor",
+        "diode": "diode",
+        "schottky": "diode",
+        "led": "led",
+        "tvs": "protection",
+        "fuse": "protection",
+        "protection": "protection",
+        "power": "power_ic",
+        "regulator": "power_ic",
+        "power_ic": "power_ic",
+        "mcu": "mcu",
+        "bus": "bus_ic",
+        "bus_ic": "bus_ic",
+        "crystal": "crystal",
+        "xtal": "crystal",
+    }
+    cat_filter = cat_synonyms.get(category.strip().lower(), category.strip().lower()) if category else None
+
+    pkg_list: list[str] = []
+    if isinstance(packages, str):
+        if packages.strip():
+            pkg_list = [packages.strip()]
+    elif packages is not None:
+        pkg_list = [str(p).strip() for p in packages if str(p).strip()]
+
+    pref_canon = parse_canonical_package(preferred_package) if preferred_package else ""
+    tier_filter = density_tier.strip().lower() if density_tier else None
+
+    val_str = (value or "").strip()
+    val_tok = _norm_val_token(val_str, cat_filter or "") if (val_str and cat_filter in {"resistor", "capacitor", "inductor"}) else ""
+    q_tokens = [t for t in re.split(r"\s+", _normalize_search_text(query).strip()) if t]
+
+    req_voltage_v = max(
+        float(min_voltage_v) if min_voltage_v is not None else 0.0,
+        (float(operating_voltage_v) * max(1.0, float(voltage_derating_factor)))
+        if operating_voltage_v is not None
+        else 0.0,
+    )
+    req_current_a = max(
+        float(min_current_a) if min_current_a is not None else 0.0,
+        (float(operating_current_a) * max(1.0, float(current_derating_factor)))
+        if operating_current_a is not None
+        else 0.0,
+    )
+    req_power_w = float(min_power_w) if min_power_w is not None else 0.0
+
+    compatible: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for item in parts:
+        item_cat = str(item.get("category") or "").strip().lower()
+        if cat_filter and item_cat != cat_filter:
+            continue
+
+        if val_str:
+            if val_tok and item_cat in {"resistor", "capacitor", "inductor"}:
+                if _norm_val_token(str(item.get("value") or ""), item_cat) != val_tok:
+                    continue
+            else:
+                hay_val = _normalize_search_text(f"{item.get('value', '')} {item.get('mpn', '')} {item.get('id', '')}")
+                if _normalize_search_text(val_str) not in hay_val:
+                    continue
+
+        if q_tokens:
+            hay = _normalize_search_text(
+                " ".join(str(item.get(k, "")) for k in ("id", "category", "value", "mpn", "lcsc", "footprint", "notes"))
+            )
+            hay_compact = hay.replace("ohm", "")
+            if not all(
+                (tok in hay or ((tok[:-3] if tok.endswith("ohm") and len(tok) > 3 else tok) in hay_compact))
+                for tok in q_tokens
+            ):
+                continue
+
+        reasons: list[str] = []
+        canon_pkg = parse_canonical_package(item.get("footprint"))
+        rated_v = extract_voltage_rating_v(item)
+        rated_a = extract_current_rating_a(item)
+        rated_w = extract_power_rating_w(item)
+
+        if pkg_list and not any(packages_compatible(req_p, item.get("footprint")) for req_p in pkg_list):
+            reasons.append(f"PACKAGE_INCOMPATIBLE: footprint '{item.get('footprint')}' not in {pkg_list}")
+
+        if basic_only and not item.get("basic", False):
+            reasons.append("NOT_BASIC_PART: basic_only=True")
+
+        if tier_filter:
+            item_tier = str(item.get("density_tier") or ("compact" if canon_pkg in {"0201", "0402"} else "standard")).lower()
+            if item_tier != tier_filter:
+                reasons.append(f"DENSITY_TIER_MISMATCH: item_tier='{item_tier}' != '{tier_filter}'")
+
+        if req_voltage_v > 0.0:
+            if rated_v is None:
+                reasons.append(f"VOLTAGE_RATING_UNVERIFIED: required>={req_voltage_v:.2f}V")
+            elif rated_v + 1e-9 < req_voltage_v:
+                reasons.append(
+                    f"VOLTAGE_DERATING_INSUFFICIENT: rated={rated_v:g}V < required={req_voltage_v:.2f}V"
+                )
+
+        if req_current_a > 0.0:
+            if rated_a is None:
+                reasons.append(f"CURRENT_RATING_UNVERIFIED: required>={req_current_a:.3f}A")
+            elif rated_a + 1e-9 < req_current_a:
+                reasons.append(
+                    f"CURRENT_DERATING_INSUFFICIENT: rated={rated_a:g}A < required={req_current_a:.3f}A"
+                )
+
+        if req_power_w > 0.0:
+            if rated_w is None:
+                reasons.append(f"POWER_RATING_UNVERIFIED: required>={req_power_w:.4f}W")
+            elif rated_w + 1e-9 < req_power_w:
+                reasons.append(
+                    f"POWER_DERATING_INSUFFICIENT: rated={rated_w:g}W < required={req_power_w:.4f}W"
+                )
+
+        enriched = dict(item)
+        enriched["canonical_package"] = canon_pkg
+        enriched["rated_voltage_v"] = rated_v
+        enriched["rated_current_a"] = rated_a
+        enriched["power_rating_w"] = rated_w
+        enriched["jlcpcb_part_class"] = "Basic Part" if item.get("basic") else "Extended Part"
+        enriched["voltage_derating_ratio"] = (
+            round(rated_v / float(operating_voltage_v), 3)
+            if (rated_v is not None and operating_voltage_v is not None and float(operating_voltage_v) > 0)
+            else None
+        )
+        enriched["current_derating_ratio"] = (
+            round(rated_a / float(operating_current_a), 3)
+            if (rated_a is not None and operating_current_a is not None and float(operating_current_a) > 0)
+            else None
+        )
+
+        if reasons:
+            rejected.append({"entry": enriched, "reasons": reasons})
+        else:
+            compatible.append(enriched)
+
+    def _sort_key(c: dict[str, Any]) -> tuple[int, int, float, float, str, str]:
+        c_pkg = str(c.get("canonical_package") or "")
+        pref_rank = 0 if (pref_canon and c_pkg == pref_canon) else (1 if pref_canon else 0)
+        basic_rank = (0 if c.get("basic") else 1) if prefer_basic else 0
+        raw_price = c.get("unit_price") or c.get("price")
+        price_val = float(raw_price) if isinstance(raw_price, (int, float)) else 0.0
+        v_margin = -(float(c["voltage_derating_ratio"])) if isinstance(c.get("voltage_derating_ratio"), (int, float)) else 0.0
+        return (pref_rank, basic_rank, price_val, v_margin, c_pkg, str(c.get("lcsc") or c.get("id") or ""))
+
+    compatible.sort(key=_sort_key)
+
+    if include_rejected:
+        return {
+            "compatible": compatible,
+            "rejected": rejected,
+            "filters": {
+                "category": cat_filter,
+                "value": val_str or None,
+                "packages": pkg_list,
+                "required_voltage_v": round(req_voltage_v, 3) if req_voltage_v > 0 else None,
+                "required_current_a": round(req_current_a, 4) if req_current_a > 0 else None,
+                "required_power_w": round(req_power_w, 4) if req_power_w > 0 else None,
+                "basic_only": basic_only,
+                "density_tier": tier_filter,
+            },
+        }
+    return compatible
