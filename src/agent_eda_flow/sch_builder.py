@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -647,8 +648,13 @@ def _stamp_bom_metadata_into_eprj3(
                 comp_ref[str(b["parentId"])] = str(b["value"])
         for cid, duuid in comp_dev.items():
             rdes = comp_ref.get(cid)
-            if rdes and rdes in meta_by_refdes:
+            if not rdes:
+                continue
+            base_rdes = rdes.split(".", 1)[0]
+            if rdes in meta_by_refdes:
                 dev_to_ref[duuid] = rdes
+            elif base_rdes in meta_by_refdes:
+                dev_to_ref[duuid] = base_rdes
 
     for fpath in target_files:
         lines = fpath.read_text(encoding="utf-8").splitlines()
@@ -687,8 +693,10 @@ def _stamp_bom_metadata_into_eprj3(
                 continue
             if h.get("type") == "ATTR" and b.get("key") == "Add into BOM" and b.get("parentId"):
                 rdes = comp_ref_local.get(str(b["parentId"]))
-                if rdes and rdes in meta_by_refdes:
-                    m = meta_by_refdes[rdes]
+                base_rdes = rdes.split(".", 1)[0] if rdes else ""
+                m_key = rdes if (rdes and rdes in meta_by_refdes) else (base_rdes if base_rdes in meta_by_refdes else "")
+                if m_key:
+                    m = meta_by_refdes[m_key]
                     b["value"] = "no" if m["dnp"] else "yes"
                     hs_clean = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
                     bs_clean = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
@@ -702,8 +710,11 @@ def _stamp_bom_metadata_into_eprj3(
                 attrs = dict(b.get("attributes") or {})
                 if not dnp_only:
                     attrs["Manufacturer Part"] = m["mpn"]
-                    if m["lcsc"]:
+                    if m.get("lcsc"):
                         attrs["Supplier Part"] = m["lcsc"]
+                        attrs.setdefault("Supplier", str(m.get("supplier") or "LCSC"))
+                    if m.get("manufacturer"):
+                        attrs["Manufacturer"] = str(m["manufacturer"])
                     attrs["Value"] = m["value"]
                     existing_fp = str(attrs.get("Footprint") or "").strip()
                     fp_title = str(m.get("footprint_title") or "").strip()
@@ -736,6 +747,249 @@ def _stamp_bom_metadata_into_eprj3(
             out_lines.append(ln)
         with fpath.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(out_lines) + "\n")
+
+
+def _sync_multi_unit_attributes_in_eprj3(
+    board_dir: Path,
+    meta_by_refdes: dict[str, dict[str, Any]],
+    multi_unit_bases: set[str] | None = None,
+    *,
+    is_live_client_lib: bool = False,
+) -> int:
+    """Sync `Manufacturer Part`, `Supplier Part`, `Supplier`, `Manufacturer`, and `Value` identically
+    across ALL schematic sub-units (`U6.1`, `U6.2`, ...) and their embedded `DEVICE META` records.
+
+    Eliminates EasyEDA Pro V4.1.128 `ATTRMATCHCODE` warnings caused by divergent sub-unit attributes.
+    """
+    target_files = [
+        f for f in sorted(board_dir.rglob("*"))
+        if f.is_file() and f.suffix.lower() in {".epru", ".esch2", ".epcb2"}
+    ]
+    if not target_files:
+        return 0
+
+    declared_bases = {str(b).split(".", 1)[0] for b in (multi_unit_bases or set()) if str(b).strip()}
+
+    # Pass 1: Discover all multi-unit base designators, component IDs, device UUIDs, and existing attribute values.
+    base_instances: dict[str, int] = {}
+    dev_to_base: dict[str, str] = {}
+    discovered_attrs: dict[str, dict[str, str]] = {}
+
+    def _merge_attr(base_ref: str, key: str, val: Any) -> None:
+        s = str(val or "").strip()
+        if not s:
+            return
+        bucket = discovered_attrs.setdefault(base_ref, {})
+        if not bucket.get(key):
+            bucket[key] = s
+
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        cur_doc = ""
+        cur_uuid = ""
+        comp_base: dict[str, str] = {}
+        comp_dev: dict[str, str] = {}
+        comp_attrs_local: dict[str, dict[str, str]] = {}
+        dev_meta_local: dict[str, dict[str, Any]] = {}
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            rt = h.get("type")
+            if rt == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                continue
+            if cur_doc == "DEVICE" and rt == "META" and cur_uuid:
+                dev_meta_local[cur_uuid] = dict(b.get("attributes") or {})
+            elif cur_doc == "SCH_PAGE":
+                if rt == "COMPONENT" and h.get("id") and b.get("deviceUuid"):
+                    comp_dev[str(h["id"])] = str(b["deviceUuid"])
+                elif rt == "ATTR" and b.get("parentId"):
+                    pid = str(b["parentId"])
+                    ak = str(b.get("key") or "")
+                    av = str(b.get("value") or "").strip()
+                    if ak == "Designator" and av:
+                        base_r = av.split(".", 1)[0]
+                        comp_base[pid] = base_r
+                        base_instances[base_r] = base_instances.get(base_r, 0) + 1
+                    elif ak == "Device" and av:
+                        comp_dev[pid] = av
+                    elif ak in {"Manufacturer Part", "Supplier Part", "Supplier", "Manufacturer", "Value"} and av:
+                        comp_attrs_local.setdefault(pid, {})[ak] = av
+        for pid, base_r in comp_base.items():
+            du = comp_dev.get(pid)
+            if du:
+                dev_to_base[du] = base_r
+                dm = dev_meta_local.get(du) or {}
+                for k_sync in ("Manufacturer Part", "Supplier Part", "Supplier", "Manufacturer", "Value"):
+                    _merge_attr(base_r, k_sync, dm.get(k_sync))
+            for k_sync, v_sync in (comp_attrs_local.get(pid) or {}).items():
+                _merge_attr(base_r, k_sync, v_sync)
+
+    active_bases = {b for b, cnt in base_instances.items() if cnt >= 2} | declared_bases
+    if not active_bases:
+        return 0
+
+    canonical_by_base: dict[str, dict[str, str]] = {}
+    for base_r in sorted(active_bases):
+        m = meta_by_refdes.get(base_r) or {}
+        disc = discovered_attrs.get(base_r) or {}
+        mpn = str(m.get("mpn") or disc.get("Manufacturer Part") or "").strip()
+        lcsc = str(m.get("lcsc") or disc.get("Supplier Part") or "").strip()
+        supplier = str(m.get("supplier") or disc.get("Supplier") or ("LCSC" if lcsc else "")).strip()
+        manufacturer = str(m.get("manufacturer") or disc.get("Manufacturer") or "").strip()
+        value = str(m.get("value") or disc.get("Value") or "").strip()
+        synced: dict[str, str] = {}
+        if mpn:
+            synced["Manufacturer Part"] = mpn
+        if lcsc:
+            synced["Supplier Part"] = lcsc
+            if supplier:
+                synced["Supplier"] = supplier
+        if manufacturer:
+            synced["Manufacturer"] = manufacturer
+        if value and not is_live_client_lib:
+            synced["Value"] = value
+        if synced:
+            canonical_by_base[base_r] = synced
+
+    if not canonical_by_base:
+        return 0
+
+    # Pass 2: Rewrite DEVICE META and SCH_PAGE sub-unit ATTRs identically across all files.
+    updated_records = 0
+    for fpath in target_files:
+        lines = fpath.read_text(encoding="utf-8").splitlines()
+        cur_doc = ""
+        sch_comp_base: dict[str, str] = {}
+        sch_comp_existing_attrs: dict[str, set[str]] = {}
+        max_ticket = 0
+        for ln in lines:
+            if "||" not in ln:
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                continue
+            tk = h.get("ticket")
+            if isinstance(tk, int) and tk > max_ticket:
+                max_ticket = tk
+            if h.get("type") == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                continue
+            if cur_doc == "SCH_PAGE" and h.get("type") == "ATTR" and b.get("parentId"):
+                pid = str(b["parentId"])
+                ak = str(b.get("key") or "")
+                av = str(b.get("value") or "").strip()
+                if ak == "Designator" and av:
+                    base_r = av.split(".", 1)[0]
+                    if base_r in canonical_by_base:
+                        sch_comp_base[pid] = base_r
+                if ak:
+                    sch_comp_existing_attrs.setdefault(pid, set()).add(ak)
+
+        out_lines: list[str] = []
+        cur_doc = ""
+        cur_uuid = ""
+        dirty = False
+        inserted_for_comp: set[str] = set()
+        for ln in lines:
+            if "||" not in ln:
+                out_lines.append(ln)
+                continue
+            hs, bs = ln.split("||", 1)
+            bs = bs[:-1] if bs.endswith("|") else bs
+            try:
+                h = json.loads(hs)
+                b = json.loads(bs) if bs.strip() else {}
+            except json.JSONDecodeError:
+                out_lines.append(ln)
+                continue
+            rt = h.get("type")
+            if rt == "DOCHEAD":
+                cur_doc = str(b.get("docType") or "")
+                cur_uuid = str(b.get("uuid") or "")
+                out_lines.append(ln)
+                continue
+            if cur_doc == "DEVICE" and rt == "META" and cur_uuid in dev_to_base:
+                base_r = dev_to_base[cur_uuid]
+                sync_map = canonical_by_base.get(base_r)
+                if sync_map:
+                    attrs = dict(b.get("attributes") or {})
+                    changed_dm = False
+                    for sk, sv in sync_map.items():
+                        if attrs.get(sk) != sv:
+                            attrs[sk] = sv
+                            changed_dm = True
+                    if changed_dm:
+                        b["attributes"] = attrs
+                        hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                        bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                        out_lines.append(f"{hs_c}||{bs_c}|")
+                        dirty = True
+                        updated_records += 1
+                        continue
+            if cur_doc == "SCH_PAGE" and rt == "ATTR" and str(b.get("parentId") or "") in sch_comp_base:
+                pid = str(b["parentId"])
+                base_r = sch_comp_base[pid]
+                sync_map = canonical_by_base[base_r]
+                ak = str(b.get("key") or "")
+                if ak in sync_map and b.get("value") != sync_map[ak]:
+                    b["value"] = sync_map[ak]
+                    hs_c = json.dumps(h, ensure_ascii=False, separators=(",", ":"))
+                    bs_c = json.dumps(b, ensure_ascii=False, separators=(",", ":"))
+                    out_lines.append(f"{hs_c}||{bs_c}|")
+                    dirty = True
+                    updated_records += 1
+                    continue
+                out_lines.append(ln)
+                if ak == "Designator" and pid not in inserted_for_comp:
+                    inserted_for_comp.add(pid)
+                    existing_keys = sch_comp_existing_attrs.get(pid, set())
+                    for sk, sv in sync_map.items():
+                        if sk in existing_keys:
+                            continue
+                        max_ticket += 1
+                        new_h = {"type": "ATTR", "ticket": max_ticket, "id": secrets.token_hex(8)}
+                        new_b = {
+                            "x": None,
+                            "y": None,
+                            "rotation": None,
+                            "color": None,
+                            "fontFamily": None,
+                            "fontSize": None,
+                            "fontWeight": None,
+                            "italic": None,
+                            "underline": None,
+                            "align": None,
+                            "value": sv,
+                            "keyVisible": None,
+                            "valueVisible": None,
+                            "key": sk,
+                            "parentId": pid,
+                            "yAxisDirection": "up",
+                        }
+                        hs_c = json.dumps(new_h, ensure_ascii=False, separators=(",", ":"))
+                        bs_c = json.dumps(new_b, ensure_ascii=False, separators=(",", ":"))
+                        out_lines.append(f"{hs_c}||{bs_c}|")
+                        dirty = True
+                        updated_records += 1
+                continue
+            out_lines.append(ln)
+        if dirty:
+            with fpath.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(out_lines) + "\n")
+    return updated_records
 
 
 def _extract_existing_pcb_placements(project_dir: Path) -> tuple[dict[str, list[float]], tuple[float, float] | None]:
@@ -926,7 +1180,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
             "pin_defs": ep.get("pin_defs"),
             "pinout_source": ep.get("pinout_source"),
         }
-        for opt_pk in ("sub_parts", "native_sub_parts", "deviceUuid", "supplier", "preserve_pin_order"):
+        for opt_pk in ("sub_parts", "native_sub_parts", "deviceUuid", "supplier", "manufacturer", "preserve_pin_order"):
             if ep.get(opt_pk) is not None:
                 part_norm[opt_pk] = ep[opt_pk]
         norm_parts.append(part_norm)
@@ -1055,7 +1309,7 @@ def resolve_multi_unit_splits(
             return auto_split_multi_unit_parts(
                 design_parts,
                 working_blocks,
-                min_pins_to_split=48,
+                min_pins_to_split=33,
                 unit_groups=unit_groups or None,
                 split_extra_units_to_blocks=bool(carbon_mode and not unit_groups),
                 preserve_pin_order=preserve_pin_order,
@@ -1166,7 +1420,7 @@ def resolve_multi_unit_splits(
                             pin_defs_map[str(pk)] = str(pv)
 
         pin_count = len(pin_defs_map)
-        if not require_split and pin_count < 64:
+        if not require_split and (pin_count <= 32 or pref not in {"U", "IC"}):
             return None
 
         fp_override = raw_pt.get("footprint") if isinstance(raw_pt.get("footprint"), dict) else None
@@ -1189,6 +1443,8 @@ def resolve_multi_unit_splits(
             }
         elif schematic_only:
             fp_obj = {"name": f"FP_SCHONLY_{base_id}", "designator": pref, "pads": []}
+        elif not require_split:
+            return None
         else:
             raise ValueError(
                 f"{base_id} ({mpn} / {lcsc or 'no-LCSC'}): live single-unit multi-unit split requires "
@@ -1324,7 +1580,7 @@ def resolve_multi_unit_splits(
         working_parts, cur_blocks, extra_map = auto_split_multi_unit_parts(
             working_parts,
             cur_blocks,
-            min_pins_to_split=64,
+            min_pins_to_split=33,
             unit_groups=remaining_unit_groups or None,
             split_extra_units_to_blocks=bool(carbon_mode and not remaining_unit_groups),
             preserve_pin_order=preserve_pin_order,
@@ -1850,6 +2106,14 @@ def build_schematic_from_spec(
             d_entry["supplier"] = str(pt.get("supplier") or "LCSC")
         if pt.get("mpn"):
             d_entry["mpn"] = str(pt["mpn"])
+        ver_meta_lookup = _find_pinout_with_syslib_fallback(
+            pt["lcsc"] or pt["mpn"],
+            hydrated_cache_path=hydrated_cache_path,
+            syslib_cache_path=syslib_cache_path,
+        ) or {}
+        part_mfr = str(pt.get("manufacturer") or ver_meta_lookup.get("manufacturer") or "").strip()
+        if part_mfr:
+            d_entry["manufacturer"] = part_mfr
         if pt.get("supplier_footprint"):
             d_entry["supplierFootprint"] = str(pt["supplier_footprint"])
         if pt.get("jlcpcb_part_class"):
@@ -1874,11 +2138,13 @@ def build_schematic_from_spec(
             symbol["pins"] = rows
         design_parts.append(d_entry)
         fp_title = pt["footprint"] if isinstance(pt["footprint"], str) and pt["footprint"] else (
-            (_find_pinout_with_syslib_fallback(pt["lcsc"] or pt["mpn"], hydrated_cache_path=hydrated_cache_path, syslib_cache_path=syslib_cache_path) or {}).get("footprintName") or "SMD"
+            ver_meta_lookup.get("footprintName") or "SMD"
         )
         meta_by_refdes[pt["id"]] = {
             "mpn": pt["mpn"],
             "lcsc": pt["lcsc"],
+            "supplier": str(pt.get("supplier") or ("LCSC" if pt.get("lcsc") else "")),
+            "manufacturer": part_mfr,
             "value": pt["value"] or pt["mpn"],
             "footprint_title": fp_title,
             "dnp": bool(pt["dnp"]),
@@ -2489,6 +2755,13 @@ def build_schematic_from_spec(
             _align_live_split_syslib_devices(board_dir, live_split_meta)
         if any(m.get("dnp") for m in meta_by_refdes.values()):
             _stamp_bom_metadata_into_eprj3(board_dir, meta_by_refdes, dnp_only=True)
+    if multi_unit_map:
+        _sync_multi_unit_attributes_in_eprj3(
+            board_dir,
+            meta_by_refdes,
+            set(multi_unit_map.keys()),
+            is_live_client_lib=bool(use_client_lib),
+        )
     zone_style = str(draft_design["frame"].get("zoneStyle") or ("carbon" if draft_design["frame"].get("cleanSchematic") else "dashed"))
     eff_board_layers = int(draft_design.get("board", {}).get("layers") or 0) or None
     panel_res = synthesize_offsheet_layout_panels(

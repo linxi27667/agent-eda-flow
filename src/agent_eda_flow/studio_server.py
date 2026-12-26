@@ -458,15 +458,29 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Private-Network", "true")
 
+        def _drain_unread_body(self, max_bytes: int = 65536) -> None:
+            """Drain small unread request bodies before early 4xx replies so Windows TCP does not RST."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                return
+            if 0 < length <= max_bytes:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+
         def _check_auth(self, *, require_token: bool = True, is_plugin: bool = False) -> bool:
             if not is_plugin:
                 origin = self.headers.get("Origin") or ""
                 if origin and not _is_loopback_origin(origin):
+                    self._drain_unread_body()
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "ORIGIN_REJECTED"})
                     return False
             if require_token:
                 supplied = self.headers.get("X-AEF-Token") or ""
                 if not supplied or not secrets.compare_digest(supplied, backend.token):
+                    self._drain_unread_body()
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
                         {"ok": False, "error": "INVALID_OR_MISSING_TOKEN"},

@@ -116,6 +116,7 @@ class PcbPatch:
     clear_all_regions: bool = False
     clear_existing_cutouts: bool = False
     clear_existing_pours: bool = False
+    clear_cleanup_regions: bool = True
     remove_track_ids: list[str] = field(default_factory=list)
     remove_via_ids: list[str] = field(default_factory=list)
     remove_region_ids: list[str] = field(default_factory=list)
@@ -483,6 +484,11 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         "M3_BODY_KEEPOUT_",
         "M3_ANTIBURR_",
         "CLEAN_ISLAND_",
+        "PRUNED_NO_POUR_",
+    )
+    pour_cleanup_region_prefixes = (
+        "CLEAN_ISLAND_",
+        "PRUNED_NO_POUR_",
     )
     rm_tracks = set(patch.remove_track_ids or ())
     rm_vias = set(patch.remove_via_ids or ())
@@ -536,6 +542,14 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 rec_by_id.pop(key, None)
                 continue
         if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
+        if (
+            patch.clear_existing_pours
+            and patch.clear_cleanup_regions
+            and rtype == "REGION"
+            and rec_name.startswith(pour_cleanup_region_prefixes)
+        ):
             rec_by_id.pop(key, None)
             continue
         filtered_ids.append(key)
@@ -1209,6 +1223,7 @@ def apply_pcb_patch_dict(
         clear_all_regions=bool(patch_dict.get("clear_all_regions", False)),
         clear_existing_cutouts=bool(patch_dict.get("clear_cutouts", patch_dict.get("clear_existing_cutouts", False))),
         clear_existing_pours=bool(patch_dict.get("clear_pours", patch_dict.get("clear_existing_pours", False))),
+        clear_cleanup_regions=bool(patch_dict.get("clear_cleanup_regions", True)),
         remove_track_ids=list(patch_dict.get("remove_track_ids") or ()),
         remove_via_ids=list(patch_dict.get("remove_via_ids") or ()),
         remove_region_ids=list(patch_dict.get("remove_region_ids") or ()),

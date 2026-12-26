@@ -28,9 +28,68 @@
  */
 
 const fs = require('fs');
+const path = require('path');
 const E = require('./eprj3');
 const G = require('./geom');
 const P = require('./parts');
+
+const EDGE_CONN_REF_RE = /^(?:J|CN|SW|CON|P|USB|HDMI|RJ|TF|SIM|JACK)\d+[A-Za-z0-9_]*$/i;
+const NON_OVERHANG_REF_RE = /^(?:U|R|C|L|D|Q|F|X|Y|FB|LED|TVS|RV|RLY|TP|MH|MARK|FID|ZD)\d/i;
+const MECH_SHIELD_NET_RE = /^(?:|NC|DNC\d*|N\/C|GND\w*|AGND\w*|DGND\w*|PGND\w*|FGND\w*|SGND\w*|CGND\w*|CHASSIS\w*|SHIELD\w*|EARTH\w*|PE|VSS\w*|SHELL\w*|MOUNT\w*|MECH\w*|.*(?:_GND|_SHIELD|_CHASSIS|_FGND|_EARTH))$/i;
+const MECH_PAD_NUM_RE = /^(?:SH\d*|MH\d*|MP\d*|MT\d*|M\d+|S[1-9]\d*|G[1-9]\d*|SHELL\d*|CASE\d*|TAB\d*|GND\d*|NPTH\d*|H\d+)$/i;
+const MAX_EDGE_OVERHANG_MIL = 200;
+const MAX_D014_OVERHANG_MIL = 180;
+
+function isCopperLayerId(lid) {
+  if (lid === undefined || lid === null) return true;
+  const n = Number(lid);
+  return n === 1 || n === 2 || (n >= 15 && n <= 46);
+}
+
+/**
+ * Determine whether flush/overhanging edge-connector mechanical shield/GND pads
+ * are exempted from D003.
+ *   'enabled'  — explicit opts.edgeOverhangAllow / --allow-edge-overhang / board-plan.json / design.json
+ *   'disabled' — explicit opts.strictEdge / opts.edgeOverhangAllow=false / --strict-edge / config=false
+ *   'auto'     — auto-exempt mechanical shield/GND lugs on edge-straddling or flush connectors
+ */
+function resolveEdgeOverhangMode(file, opts) {
+  if (opts) {
+    if (opts.strictEdge === true || opts.edgeOverhangAllow === false) return 'disabled';
+    if (opts.edgeOverhangAllow === true) return 'enabled';
+  }
+  const argv = Array.isArray(process.argv) ? process.argv : [];
+  if (argv.includes('--strict-edge')) return 'disabled';
+  if (argv.includes('--allow-edge-overhang')) return 'enabled';
+  if (file && typeof file === 'string') {
+    const fileDir = path.dirname(path.resolve(file));
+    const projDir = path.resolve(fileDir, '..');
+    const parentDir = path.resolve(projDir, '..');
+    const candidates = [
+      path.join(fileDir, 'board-plan.json'),
+      path.join(projDir, 'board-plan.json'),
+      path.join(parentDir, 'board-plan.json'),
+      path.join(fileDir, 'design.json'),
+      path.join(projDir, 'design.json')
+    ];
+    for (const cand of candidates) {
+      try {
+        if (!fs.existsSync(cand)) continue;
+        const raw = JSON.parse(fs.readFileSync(cand, 'utf8'));
+        if (raw && typeof raw.edge_overhang_allow === 'boolean') {
+          return raw.edge_overhang_allow ? 'enabled' : 'disabled';
+        }
+        if (raw && raw.board && typeof raw.board.edge_overhang_allow === 'boolean') {
+          return raw.board.edge_overhang_allow ? 'enabled' : 'disabled';
+        }
+        if (raw && raw.pcb && typeof raw.pcb.edge_overhang_allow === 'boolean') {
+          return raw.pcb.edge_overhang_allow ? 'enabled' : 'disabled';
+        }
+      } catch { /* ignore unreadable config */ }
+    }
+  }
+  return 'auto';
+}
 
 const RULES = {
   D001: { level: 'error', weight: 12, text: 'copper-to-copper spacing' },
@@ -182,6 +241,11 @@ function pcbGeometry(file) {
       const lid = Number(r.body.layerId);
       if (lid === 1 || lid === 2 || (lid >= 15 && lid <= 46)) copperLayers.add(lid);
     } else if (r.type === 'LINE' && r.body) {
+      // Skip EasyEDA Pro append-only DELETE tombstones (`{"type":"LINE",...}|||`, empty body)
+      // and non-copper graphic lines so ghost NaN geometry never triggers false D003 errors.
+      if (!Number.isFinite(r.body.startX) || !Number.isFinite(r.body.startY)
+        || !Number.isFinite(r.body.endX) || !Number.isFinite(r.body.endY)) continue;
+      if (!isCopperLayerId(r.body.layerId)) continue;
       tracks.push({
         net: r.body.netName || '',
         layer: r.body.layerId,
@@ -192,10 +256,13 @@ function pcbGeometry(file) {
     } else if (r.type === 'VIA' && r.body) {
       // The PCB format spells vias centerX/centerY/viaDiameter/holeDiameter;
       // accept x/y/width/hole too (older/plan shapes).
+      const vx = r.body.centerX !== undefined ? r.body.centerX : r.body.x;
+      const vy = r.body.centerY !== undefined ? r.body.centerY : r.body.y;
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
       vias.push({
         net: r.body.netName || '',
-        x: r.body.centerX !== undefined ? r.body.centerX : r.body.x,
-        y: r.body.centerY !== undefined ? r.body.centerY : r.body.y,
+        x: vx,
+        y: vy,
         width: r.body.viaDiameter !== undefined ? r.body.viaDiameter : (r.body.width || 24),
         hole: r.body.holeDiameter !== undefined ? r.body.holeDiameter : (r.body.hole || 12)
       });
@@ -366,7 +433,7 @@ function runDrc(file, opts) {
   const copper = [];
   for (const t of geo.tracks) copper.push({ net: t.net, rect: segRect(t), kind: 'track', layer: t.layer, track: t });
   for (const p of geo.pads) {
-    copper.push({ net: p.net, rect: padRect(p), kind: 'pad', ref: p.ref, num: p.num, layer: p.layer });
+    copper.push({ net: p.net, rect: padRect(p), kind: 'pad', ref: p.ref, num: p.num, layer: p.layer, hole: p.hole });
   }
   for (const v of geo.vias) copper.push({ net: v.net, kind: 'via', layer: 12, via: v,
     rect: G.rect(v.x - v.width / 2, v.y - v.width / 2, v.x + v.width / 2, v.y + v.width / 2) });
@@ -429,6 +496,75 @@ function runDrc(file, opts) {
       outlineEdges.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
     }
   }
+  const edgeOverhangMode = resolveEdgeOverhangMode(file, opts);
+  const ptInBoard = (pt) => (outlineEdges.length
+    ? pointInPoly(pt, geo.outlinePts)
+    : (pt.x >= board.x1 - 1e-6 && pt.x <= board.x2 + 1e-6 && pt.y >= board.y1 - 1e-6 && pt.y <= board.y2 + 1e-6));
+  const ptDistToOutline = (pt) => {
+    if (outlineEdges.length) return Math.min(...outlineEdges.map((e) => G.pointSegDist(pt, e)));
+    return Math.min(Math.abs(pt.x - board.x1), Math.abs(board.x2 - pt.x), Math.abs(pt.y - board.y1), Math.abs(board.y2 - pt.y));
+  };
+  // Identify commercial flush / edge-straddling connectors (J*/CN*/SW*/CON*/P*) whose
+  // mechanical mounting / shield / GND shell lugs are legally permitted near/on the edge.
+  const edgeConnectorInfo = new Map();
+  if (edgeOverhangMode !== 'disabled') {
+    const padsByRef = new Map();
+    for (const p of geo.pads) {
+      if (!padsByRef.has(p.ref)) padsByRef.set(p.ref, []);
+      padsByRef.get(p.ref).push(p);
+    }
+    for (const fp of geo.footprints) {
+      if (!fp.ref || NON_OVERHANG_REF_RE.test(fp.ref) || !EDGE_CONN_REF_RE.test(fp.ref)) continue;
+      const corners = rectCorners(fp.rect);
+      const center = { x: (fp.rect.x1 + fp.rect.x2) / 2, y: (fp.rect.y1 + fp.rect.y2) / 2 };
+      const insideCount = corners.filter(ptInBoard).length;
+      const outsideCorners = corners.filter((pt) => !ptInBoard(pt));
+      const maxOverhang = outsideCorners.length ? Math.max(...outsideCorners.map(ptDistToOutline)) : 0;
+      const straddles = outsideCorners.length > 0 && (insideCount > 0 || ptInBoard(center));
+      const bodyGap = outsideCorners.length
+        ? 0
+        : (outlineEdges.length ? Math.min(...outlineEdges.map((e) => segRectDist(e, fp.rect))) : rectEdgeGap(fp.rect, board));
+      const isFlush = !outsideCorners.length && bodyGap < rules.edge - 0.001;
+      const refPads = padsByRef.get(fp.ref) || [];
+      const padsInside = refPads.filter((p) => ptInBoard({ x: p.x, y: p.y })).length;
+      const anchored = (insideCount >= 1 || ptInBoard(center) || (refPads.length > 0 && padsInside * 2 >= refPads.length))
+        && maxOverhang <= MAX_EDGE_OVERHANG_MIL + 0.5;
+      if (!anchored || (!straddles && !isFlush)) continue;
+      const electricalPads = refPads.filter((p) => p.net && !MECH_SHIELD_NET_RE.test(String(p.net).trim()));
+      const hasInnerSignalPad = electricalPads.length > 0;
+      const electricalPadsOnBoard = electricalPads.length > 0
+        ? electricalPads.every((p) => ptInBoard({ x: p.x, y: p.y }))
+        : (refPads.length === 0 || padsInside * 2 >= refPads.length);
+      const centerOrAnchoredOnBoard = ptInBoard(center)
+        || (insideCount >= 2 && refPads.length > 0 && padsInside * 2 >= refPads.length);
+      const d014ExemptEligible = straddles
+        && maxOverhang <= MAX_D014_OVERHANG_MIL + 0.5
+        && centerOrAnchoredOnBoard
+        && electricalPadsOnBoard;
+      edgeConnectorInfo.set(fp.ref, {
+        straddles,
+        isFlush,
+        hasInnerSignalPad,
+        maxOverhang,
+        d014ExemptEligible
+      });
+    }
+  }
+  const isExemptEdgeConnectorMechPad = (c) => {
+    if (edgeOverhangMode === 'disabled' || c.kind !== 'pad' || !c.ref) return false;
+    const info = edgeConnectorInfo.get(c.ref);
+    if (!info) return false;
+    const netStr = String(c.net || '').trim();
+    // Strictly never exempt signal or power-rail pads — only mechanical / shield / GND / NC / unnamed pads!
+    if (!MECH_SHIELD_NET_RE.test(netStr)) return false;
+    const isNamedMechLug = MECH_PAD_NUM_RE.test(String(c.num || '').trim());
+    const isThtLug = !!(c.hole && c.hole > 0.1) || c.layer === 12;
+    if (edgeOverhangMode === 'enabled' || info.straddles) {
+      return true;
+    }
+    // Auto mode on a flush-to-edge (non-straddling) connector: exempt clear mechanical/shell/mounting pads.
+    return isNamedMechLug || isThtLug || info.hasInnerSignalPad || !netStr;
+  };
   for (const c of copper) {
     let gap;
     let outside = false;
@@ -439,10 +575,27 @@ function runDrc(file, opts) {
       gap = rectEdgeGap(c.rect, board);
     }
     if (outside || gap < rules.edge - 0.001) {
+      const atPt = [Math.round((c.rect.x1 + c.rect.x2) / 2), Math.round((c.rect.y1 + c.rect.y2) / 2)];
+      if (isExemptEdgeConnectorMechPad(c)) {
+        findings.push({
+          code: 'D003',
+          level: 'info',
+          exempt: true,
+          reason: 'edge_connector_mechanical_pad',
+          ref: c.ref,
+          num: c.num,
+          net: c.net,
+          at: atPt,
+          msg: outside
+            ? `pad ${c.ref}.${c.num} (${c.net || 'NC'}) mechanical/shield lug on flush edge connector (exempt)`
+            : `pad ${c.ref}.${c.num} (${c.net || 'NC'}) is ${gap.toFixed(1)} mil from board edge (mechanical/shield lug on flush edge connector — exempt)`
+        });
+        continue;
+      }
       add('D003', outside
         ? `${c.kind}${c.ref ? ` ${c.ref}.${c.num}` : ''} crosses the board outline`
         : `${c.kind}${c.ref ? ` ${c.ref}.${c.num}` : ''} is ${gap.toFixed(1)} mil from the board edge — min ${rules.edge}`, {
-        net: c.net, at: [Math.round((c.rect.x1 + c.rect.x2) / 2), Math.round((c.rect.y1 + c.rect.y2) / 2)],
+        net: c.net, at: atPt,
         fix: `move that copper in pcb.tracks / pcb.place, or enlarge board.width/height in design.json, then rebuild`
       });
     }
@@ -476,12 +629,30 @@ function runDrc(file, opts) {
 
   // D014 — footprint body outside the board outline (a connector hanging off
   // the board edge passed every copper rule until now). Judged against the
-  // real outline polygon when readable.
+  // real outline polygon when readable. Synced with D003 edgeOverhangMode:
+  // commercial overhanging edge connectors (<= 180 mil / 4.6 mm with mounting
+  // center & electrical pins on-board) downgrade to exempt info (0 penalty),
+  // while non-connectors, wildly off-board parts, or --strict-edge remain Error.
   if (geo.outlinePts && geo.outlinePts.length >= 3) {
     for (const fp of fps) {
       if (rectCorners(fp.rect).every((p) => pointInPoly(p, geo.outlinePts))) continue;
+      const atPt = [Math.round((fp.rect.x1 + fp.rect.x2) / 2), Math.round((fp.rect.y1 + fp.rect.y2) / 2)];
+      const connInfo = edgeConnectorInfo.get(fp.ref);
+      if (edgeOverhangMode !== 'disabled' && connInfo && connInfo.d014ExemptEligible) {
+        findings.push({
+          code: 'D014',
+          level: 'info',
+          exempt: true,
+          reason: 'edge_connector_overhang',
+          ref: fp.ref,
+          overhangMil: G.round(connInfo.maxOverhang),
+          at: atPt,
+          msg: `footprint ${fp.ref} overhangs board outline by ${connInfo.maxOverhang.toFixed(1)} mil (commercial edge-mounted connector — exempt)`
+        });
+        continue;
+      }
       add('D014', `footprint ${fp.ref} extends past the board outline`, {
-        ref: fp.ref, at: [Math.round((fp.rect.x1 + fp.rect.x2) / 2), Math.round((fp.rect.y1 + fp.rect.y2) / 2)],
+        ref: fp.ref, at: atPt,
         fix: `move ${fp.ref} inside board.width/height with pcb.place, or enlarge the board in design.json`
       });
     }
@@ -713,7 +884,7 @@ function runDrc(file, opts) {
     }
   }
 
-  const score = Math.max(0, 100 - findings.reduce((n, f) => n + RULES[f.code].weight, 0));
+  const score = Math.max(0, 100 - findings.reduce((n, f) => n + (f.level === 'info' ? 0 : RULES[f.code].weight), 0));
   return {
     mode: placedOnly ? 'placed-only' : 'routed',
     skipped: placedOnly ? ['D004', 'D006'] : [],
@@ -730,5 +901,4 @@ function runDrc(file, opts) {
   };
 }
 
-module.exports = { RULES, DEFAULTS, runDrc, pcbGeometry, docSplit, stringRect };
-void fs;
+module.exports = { RULES, DEFAULTS, runDrc, pcbGeometry, docSplit, stringRect, resolveEdgeOverhangMode };
