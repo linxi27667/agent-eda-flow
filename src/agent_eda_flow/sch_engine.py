@@ -20,6 +20,7 @@ import json
 import math
 import re
 import shutil
+import struct
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -2402,3 +2403,670 @@ def annotate_schematic_project(
         "class_b_100nf_count": len(class_b_100nf),
         "obsidian_markdown_files": written_mds,
     }
+
+
+# ---------------------------------------------------------------------------
+# v6.1 High-Density Schematic Region Detection & Zoom-Crop Self-Inspection
+# ---------------------------------------------------------------------------
+
+_DENSE_POWER_USB_RE = re.compile(
+    r"(?:USB|TYPE[-_]?C|VBUS|24V|12V|VIN|TPS5|LM25|MP15|MP23|TLV1117|AMS1117|SY8|RK806|"
+    r"BUCK|BOOST|LDO|PMIC|SURGE|FUSE|电源|入口|降压|稳压|防护|供电)",
+    re.IGNORECASE,
+)
+_DENSE_ESD_RE = re.compile(
+    r"(?:USBLC6|ESD5|TPD\d|SRV05|PRTR|PESD|SMBJ|SMAJ|TVS|ESD|SP05|NUP|保护|静电)",
+    re.IGNORECASE,
+)
+_DENSE_HEADER_RE = re.compile(
+    r"(?:PZ254|HDR|HEADER|SWD|JTAG|UART|DEBUG|TEST|TP\d|排针|调试|测试点|接口座|座子)",
+    re.IGNORECASE,
+)
+_DENSE_DECOUP_TITLE_RE = re.compile(r"(?:退耦|去耦|滤波|电容|DECOUP|BYPASS)", re.IGNORECASE)
+
+
+def _import_pillow_image() -> Any | None:
+    """Return `PIL.Image` module if Pillow is installed, else `None` (cleanly patchable in tests)."""
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        return Image
+    except ImportError:
+        return None
+
+
+def _read_image_dimensions(path: Path) -> tuple[int, int] | None:
+    """Read `(width, height)` from a PNG header in pure Python, falling back to Pillow for other formats."""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(24)
+        if len(hdr) >= 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", hdr[16:24])
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except OSError:
+        return None
+    pil_image = _import_pillow_image()
+    if pil_image is not None:
+        try:
+            with pil_image.open(path) as im:
+                return int(im.width), int(im.height)
+        except Exception:
+            return None
+    return None
+
+
+def _norm_sheet_key(text: str) -> str:
+    return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", str(text or "")).lower()
+
+
+def _match_sheet_screenshot(
+    sh: ParsedSchSheet,
+    sheet_idx_1: int,
+    img_files: list[Path],
+    total_sheets: int,
+) -> Path | None:
+    if not img_files:
+        return None
+    title_l = sh.title.strip().lower()
+    title_norm = _norm_sheet_key(sh.title)
+    for p in img_files:
+        if p.stem.strip().lower() == title_l:
+            return p
+    for p in img_files:
+        sn = _norm_sheet_key(p.stem)
+        if title_norm and sn and (sn == title_norm or title_norm in sn or sn in title_norm):
+            return p
+    idx_pats = (f"{sheet_idx_1:02d}", f"sheet{sheet_idx_1}", f"page{sheet_idx_1}", f"p{sheet_idx_1:02d}")
+    for p in img_files:
+        sl = p.stem.strip().lower()
+        if any(sl.startswith(pat) or f"_{pat}" in sl for pat in idx_pats):
+            return p
+    if len(img_files) == total_sheets:
+        return img_files[sheet_idx_1 - 1]
+    return None
+
+
+def _bbox_union(boxes: list[tuple[float, float, float, float]]) -> tuple[float, float, float, float]:
+    return (
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def _cluster_components_spatial(
+    comps: list[SchComponentItem],
+    radius_mil: float,
+) -> list[list[SchComponentItem]]:
+    if not comps:
+        return []
+    visited = [False] * len(comps)
+    clusters: list[list[SchComponentItem]] = []
+    for i in range(len(comps)):
+        if visited[i]:
+            continue
+        queue = [i]
+        visited[i] = True
+        grp: list[SchComponentItem] = []
+        while queue:
+            cur = queue.pop(0)
+            ca = comps[cur]
+            grp.append(ca)
+            for j in range(len(comps)):
+                if visited[j]:
+                    continue
+                cb = comps[j]
+                dx = max(0.0, max(ca.bbox[0] - cb.bbox[2], cb.bbox[0] - ca.bbox[2]))
+                dy = max(0.0, max(ca.bbox[1] - cb.bbox[3], cb.bbox[1] - ca.bbox[3]))
+                if math.hypot(dx, dy) <= radius_mil:
+                    visited[j] = True
+                    queue.append(j)
+        clusters.append(grp)
+    return clusters
+
+
+def identify_schematic_dense_regions(
+    project_dir: Path | str,
+    *,
+    image_sizes: dict[str, tuple[int, int]] | None = None,
+    default_image_size: tuple[int, int] | None = None,
+    pad_mil: float = 45.0,
+    max_regions_per_sheet: int = 8,
+) -> dict[str, Any]:
+    """Identify high-density schematic visual inspection regions per sheet from parsed `.eprj3`/`.epro2` docs.
+
+    Detects 5 canonical defect-prone categories from the zero-defect schematic delivery standard:
+      1. `multi_pin_ic`: multi-pin active ICs / MCUs / PMICs / op-amps (`>= 6..8` pins) with surrounding ports & flags;
+      2. `power_or_usb_entry`: USB-C / 24V / Buck / LDO / surge protection entry stages;
+      3. `esd_bridge`: ESD / TVS arrays (USBLC6 / ESD5304 / SMBJ) and adjacent series coupling bridges;
+      4. `decoupling_comb`: multi-capacitor decoupling/filtering combs (`>= 3` clustered caps or decoupling Bento box);
+      5. `testpoint_header`: 2-pin/multi-pin testpoint & debug headers (SWD/JTAG/PZ254/CN/J/TP).
+
+    Returns both schematic coordinates (`mil`), normalized top-left image coordinates (`[0..1]`),
+    and exact `pixel_bbox` coordinates (`[left, top, right, bottom]`).
+    """
+    proj_path = Path(project_dir)
+    docs = load_project_docs(proj_path)
+    sheets = parse_schematics_from_docs(docs)
+    img_sizes_norm = {_norm_sheet_key(k): v for k, v in (image_sizes or {}).items()}
+
+    sheet_results: list[dict[str, Any]] = []
+    total_regions = 0
+
+    for sh_idx, sh in enumerate(sheets, 1):
+        sw = max(1.0, float(sh.width))
+        sh_h = max(1.0, float(sh.height))
+        parts = [c for c in sh.components if c.kind == "part" and c.x <= sw + 10.0]
+        terminals = [c for c in sh.components if c.kind in {"power", "opc", "netport"} and c.x <= sw + 10.0]
+        bento_boxes = [
+            r for r in sh.rects
+            if r.x2 <= sw + 25.0
+            and not (r.x1 <= 15.0 and r.x2 >= sw - 15.0 and r.y1 <= 15.0 and r.y2 >= sh_h - 15.0)
+            and (r.x2 - r.x1) >= 60.0
+            and (r.y2 - r.y1) >= 40.0
+        ]
+
+        # Associate each Bento box with its purple/header title text
+        bento_titles: dict[str, str] = {}
+        for fr in bento_boxes:
+            cands = [
+                t for t in sh.texts
+                if fr.x1 - 5.0 <= t.x <= fr.x2 and fr.y1 <= t.y <= fr.y2 + 8.0
+            ]
+            cands.sort(key=lambda t: (0 if t.color.upper() == "#AA00AA" else 1, -t.y, t.x))
+            bento_titles[fr.rect_id] = cands[0].text.strip() if cands else ""
+
+        def _enclosing_bento(
+            comp: SchComponentItem,
+            _boxes: list[SchRectItem] = bento_boxes,
+        ) -> SchRectItem | None:
+            hits = [
+                fr for fr in _boxes
+                if fr.x1 - 2.0 <= comp.x <= fr.x2 + 2.0 and fr.y1 - 2.0 <= comp.y <= fr.y2 + 2.0
+            ]
+            return min(hits, key=lambda rect: (rect.x2 - rect.x1) * (rect.y2 - rect.y1)) if hits else None
+
+        def _expand_with_halo(
+            seed_comps: list[SchComponentItem],
+            halo_mil: float = 55.0,
+            _terms: list[SchComponentItem] = terminals,
+            _attr_labels: list[SchLabelItem] = sh.attr_labels,
+        ) -> tuple[float, float, float, float]:
+            boxes = [c.bbox for c in seed_comps]
+            seed_u = _bbox_union(boxes)
+            for tm in _terms:
+                if (
+                    seed_u[0] - halo_mil <= tm.x <= seed_u[2] + halo_mil
+                    and seed_u[1] - halo_mil <= tm.y <= seed_u[3] + halo_mil
+                ):
+                    boxes.append(tm.bbox)
+            seed_ids = {c.comp_id for c in seed_comps}
+            for lb in _attr_labels:
+                if lb.owner_id in seed_ids:
+                    boxes.append(lb.bbox)
+            return _bbox_union(boxes)
+
+        raw_candidates: list[dict[str, Any]] = []
+
+        # 1. Multi-pin ICs (`>= 6` pins, prioritizing `>= 8` pins)
+        for pt in parts:
+            npins = len(pt.pins)
+            pref_u = re.match(r"^([A-Za-z]+)", pt.designator or "")
+            pref = pref_u.group(1).upper() if pref_u else ""
+            if npins >= 8 or (npins >= 6 and pref in {"U", "IC"}):
+                bb = _expand_with_halo([pt], halo_mil=65.0)
+                raw_candidates.append(
+                    {
+                        "category": "multi_pin_ic",
+                        "label": f"多脚IC {pt.designator} ({pt.value or pt.mpn}, {npins}p)",
+                        "components": [pt.designator],
+                        "bbox": bb,
+                        "priority": 100 + min(60, npins),
+                    }
+                )
+
+        # 2. ESD / TVS bridge devices + adjacent series coupling parts
+        esd_parts = [
+            pt for pt in parts
+            if _DENSE_ESD_RE.search(f"{pt.value} {pt.mpn}")
+            or (re.match(r"^(?:TVS|ESD)", pt.designator or "", re.IGNORECASE) is not None)
+        ]
+        for cl in _cluster_components_spatial(esd_parts, radius_mil=110.0):
+            cl_u = _bbox_union([c.bbox for c in cl])
+            nearby_series = [
+                pt for pt in parts
+                if pt not in cl
+                and pt.designator[:1].upper() in {"C", "R", "L"}
+                and (cl_u[0] - 95.0 <= pt.x <= cl_u[2] + 95.0)
+                and (cl_u[1] - 95.0 <= pt.y <= cl_u[3] + 95.0)
+            ]
+            grp = [*cl, *nearby_series]
+            bb = _expand_with_halo(grp, halo_mil=55.0)
+            desigs = sorted({c.designator for c in grp if c.designator})
+            raw_candidates.append(
+                {
+                    "category": "esd_bridge",
+                    "label": f"ESD/TVS保护桥接 ({', '.join(desigs[:4])})",
+                    "components": desigs,
+                    "bbox": bb,
+                    "priority": 95,
+                }
+            )
+
+        # 3. Power / USB-C / Surge entry stages (by Bento box title or part signatures)
+        power_boxes_seen: set[str] = set()
+        for fr in bento_boxes:
+            btitle = bento_titles.get(fr.rect_id, "")
+            fr_parts = [
+                pt for pt in parts
+                if fr.x1 - 2.0 <= pt.x <= fr.x2 + 2.0 and fr.y1 - 2.0 <= pt.y <= fr.y2 + 2.0
+            ]
+            if not fr_parts:
+                continue
+            is_pwr_box = bool(_DENSE_POWER_USB_RE.search(btitle)) or any(
+                _DENSE_POWER_USB_RE.search(f"{pt.value} {pt.mpn}")
+                for pt in fr_parts
+            )
+            if is_pwr_box and not _DENSE_DECOUP_TITLE_RE.search(btitle):
+                power_boxes_seen.add(fr.rect_id)
+                desigs = sorted({c.designator for c in fr_parts if c.designator})
+                raw_candidates.append(
+                    {
+                        "category": "power_or_usb_entry",
+                        "label": f"电源/USB入口 ({btitle or ', '.join(desigs[:3])})",
+                        "components": desigs,
+                        "bbox": (fr.x1, fr.y1, fr.x2, fr.y2),
+                        "priority": 90 + min(20, len(fr_parts)),
+                    }
+                )
+        # Also detect unboxed power/USB clusters
+        unboxed_pwr = [
+            pt for pt in parts
+            if _DENSE_POWER_USB_RE.search(f"{pt.value} {pt.mpn}")
+            and (_enclosing_bento(pt) is None or _enclosing_bento(pt).rect_id not in power_boxes_seen)  # type: ignore[union-attr]
+        ]
+        for cl in _cluster_components_spatial(unboxed_pwr, radius_mil=130.0):
+            bb = _expand_with_halo(cl, halo_mil=60.0)
+            desigs = sorted({c.designator for c in cl if c.designator})
+            raw_candidates.append(
+                {
+                    "category": "power_or_usb_entry",
+                    "label": f"电源/USB关键区 ({', '.join(desigs[:4])})",
+                    "components": desigs,
+                    "bbox": bb,
+                    "priority": 88,
+                }
+            )
+
+        # 4. Decoupling capacitor combs (`>= 3` clustered caps or decoupling Bento box)
+        decoup_box_parts: set[str] = set()
+        for fr in bento_boxes:
+            btitle = bento_titles.get(fr.rect_id, "")
+            if not _DENSE_DECOUP_TITLE_RE.search(btitle):
+                continue
+            fr_parts = [
+                pt for pt in parts
+                if fr.x1 - 2.0 <= pt.x <= fr.x2 + 2.0 and fr.y1 - 2.0 <= pt.y <= fr.y2 + 2.0
+            ]
+            caps_in = [pt for pt in fr_parts if re.match(r"^C\d+", pt.designator or "", re.IGNORECASE)]
+            if len(caps_in) >= 2:
+                decoup_box_parts.update(c.comp_id for c in caps_in)
+                desigs = sorted({c.designator for c in fr_parts if c.designator})
+                raw_candidates.append(
+                    {
+                        "category": "decoupling_comb",
+                        "label": f"退耦电容梳 ({btitle}, {len(caps_in)}C)",
+                        "components": desigs,
+                        "bbox": (fr.x1, fr.y1, fr.x2, fr.y2),
+                        "priority": 85 + min(15, len(caps_in)),
+                    }
+                )
+        rem_caps = [
+            pt for pt in parts
+            if pt.comp_id not in decoup_box_parts
+            and re.match(r"^C\d+", pt.designator or "", re.IGNORECASE)
+        ]
+        for cl in _cluster_components_spatial(rem_caps, radius_mil=135.0):
+            if len(cl) >= 3:
+                bb = _expand_with_halo(cl, halo_mil=50.0)
+                desigs = sorted({c.designator for c in cl if c.designator})
+                raw_candidates.append(
+                    {
+                        "category": "decoupling_comb",
+                        "label": f"多行退耦电容梳 ({', '.join(desigs[:5])})",
+                        "components": desigs,
+                        "bbox": bb,
+                        "priority": 82 + min(15, len(cl)),
+                    }
+                )
+
+        # 5. Testpoint / Debug / Pin Headers (`CN*`, `J*`, `TP*`, `PZ254`, `SWD`, `HDR`)
+        hdr_parts = [
+            pt for pt in parts
+            if re.match(r"^(?:CN|J|TP|HDR|CON|P)\d+", pt.designator or "", re.IGNORECASE)
+            or _DENSE_HEADER_RE.search(f"{pt.value} {pt.mpn}")
+        ]
+        for cl in _cluster_components_spatial(hdr_parts, radius_mil=110.0):
+            bb = _expand_with_halo(cl, halo_mil=55.0)
+            desigs = sorted({c.designator for c in cl if c.designator})
+            raw_candidates.append(
+                {
+                    "category": "testpoint_header",
+                    "label": f"排针/测试接口 ({', '.join(desigs[:4])})",
+                    "components": desigs,
+                    "bbox": bb,
+                    "priority": 80 + min(15, len(cl)),
+                }
+            )
+
+        # 6. Fallback dense cluster so every non-empty schematic sheet yields >= 1 inspectable region
+        if not raw_candidates and parts:
+            if bento_boxes:
+                ranked_boxes = sorted(
+                    bento_boxes,
+                    key=lambda fr: -sum(
+                        1 for pt in parts
+                        if fr.x1 - 2.0 <= pt.x <= fr.x2 + 2.0 and fr.y1 - 2.0 <= pt.y <= fr.y2 + 2.0
+                    ),
+                )
+                top_fr = ranked_boxes[0]
+                fr_parts = [
+                    pt for pt in parts
+                    if top_fr.x1 - 2.0 <= pt.x <= top_fr.x2 + 2.0 and top_fr.y1 - 2.0 <= pt.y <= top_fr.y2 + 2.0
+                ]
+                raw_candidates.append(
+                    {
+                        "category": "dense_circuit_cluster",
+                        "label": f"高密模块 ({bento_titles.get(top_fr.rect_id) or sh.title})",
+                        "components": sorted({c.designator for c in fr_parts if c.designator}),
+                        "bbox": (top_fr.x1, top_fr.y1, top_fr.x2, top_fr.y2),
+                        "priority": 60,
+                    }
+                )
+            else:
+                bb = _expand_with_halo(parts, halo_mil=50.0)
+                raw_candidates.append(
+                    {
+                        "category": "dense_circuit_cluster",
+                        "label": f"核心电路区 ({sh.title})",
+                        "components": sorted({c.designator for c in parts if c.designator}),
+                        "bbox": bb,
+                        "priority": 60,
+                    }
+                )
+
+        # Normalize, clamp, enforce minimum context span, and deduplicate overlapping boxes
+        min_w_mil = max(180.0, sw * 0.14)
+        min_h_mil = max(140.0, sh_h * 0.16)
+        raw_candidates.sort(key=lambda c: (-int(c["priority"]), c["bbox"][0], -c["bbox"][3]))
+
+        deduped: list[dict[str, Any]] = []
+        for cand in raw_candidates:
+            bx1, by1, bx2, by2 = cand["bbox"]
+            bx1 -= pad_mil
+            by1 -= pad_mil
+            bx2 += pad_mil
+            by2 += pad_mil
+            if (bx2 - bx1) < min_w_mil:
+                mid_x = 0.5 * (bx1 + bx2)
+                bx1, bx2 = mid_x - 0.5 * min_w_mil, mid_x + 0.5 * min_w_mil
+            if (by2 - by1) < min_h_mil:
+                mid_y = 0.5 * (by1 + by2)
+                by1, by2 = mid_y - 0.5 * min_h_mil, mid_y + 0.5 * min_h_mil
+            sx1 = max(0.0, min(sw, bx1))
+            sy1 = max(0.0, min(sh_h, by1))
+            sx2 = max(sx1 + 10.0, min(sw, bx2))
+            sy2 = max(sy1 + 10.0, min(sh_h, by2))
+            norm_box = (sx1, sy1, sx2, sy2)
+
+            merged = False
+            for existing in deduped:
+                iou = _bbox_iou(norm_box, existing["bbox"])
+                if iou >= 0.72 or (existing["category"] == cand["category"] and iou >= 0.45):
+                    existing["components"] = sorted(set(existing["components"]) | set(cand["components"]))
+                    merged = True
+                    break
+            if not merged:
+                deduped.append({**cand, "bbox": norm_box})
+            if len(deduped) >= max_regions_per_sheet:
+                break
+
+        # Resolve target pixel image size for this sheet
+        img_sz: tuple[int, int] | None = None
+        if image_sizes:
+            img_sz = image_sizes.get(sh.title) or img_sizes_norm.get(_norm_sheet_key(sh.title))
+        if img_sz is None and default_image_size is not None:
+            img_sz = (int(default_image_size[0]), int(default_image_size[1]))
+        pixel_src = "image" if img_sz is not None else "reference_2x"
+        eff_w, eff_h = img_sz if img_sz is not None else (int(round(sw * 2.0)), int(round(sh_h * 2.0)))
+
+        regions_out: list[dict[str, Any]] = []
+        for r_idx, item in enumerate(deduped, 1):
+            sx1, sy1, sx2, sy2 = item["bbox"]
+            # EasyEDA Y grows UP (`0..sh_h`), image pixel Y grows DOWN (`0..eff_h`)!
+            nx1 = round(max(0.0, min(1.0, sx1 / sw)), 6)
+            nx2 = round(max(0.0, min(1.0, sx2 / sw)), 6)
+            ny1 = round(max(0.0, min(1.0, 1.0 - (sy2 / sh_h))), 6)
+            ny2 = round(max(0.0, min(1.0, 1.0 - (sy1 / sh_h))), 6)
+            px1 = max(0, min(eff_w - 1, int(math.floor(nx1 * eff_w))))
+            py1 = max(0, min(eff_h - 1, int(math.floor(ny1 * eff_h))))
+            px2 = max(px1 + 1, min(eff_w, int(math.ceil(nx2 * eff_w))))
+            py2 = max(py1 + 1, min(eff_h, int(math.ceil(ny2 * eff_h))))
+            regions_out.append(
+                {
+                    "region_id": f"P{sh_idx:02d}_R{r_idx:02d}_{item['category']}",
+                    "category": item["category"],
+                    "label": item["label"],
+                    "priority": int(item["priority"]),
+                    "components": item["components"],
+                    "schematic_bbox_mil": [round(sx1, 1), round(sy1, 1), round(sx2, 1), round(sy2, 1)],
+                    "normalized_bbox": [nx1, ny1, nx2, ny2],
+                    "pixel_bbox": [px1, py1, px2, py2],
+                    "pixel_bbox_source": pixel_src,
+                }
+            )
+        total_regions += len(regions_out)
+        sheet_results.append(
+            {
+                "sheet": sh.title,
+                "page_no": sh.page_no,
+                "uuid": sh.uuid,
+                "size_name": sh.size_name,
+                "width_mil": round(sw, 1),
+                "height_mil": round(sh_h, 1),
+                "image_size": [eff_w, eff_h] if img_sz is not None else None,
+                "region_count": len(regions_out),
+                "regions": regions_out,
+            }
+        )
+
+    return {
+        "ok": True,
+        "project_dir": str(proj_path),
+        "sheet_count": len(sheet_results),
+        "total_regions": total_regions,
+        "sheets": sheet_results,
+    }
+
+
+def crop_schematic_dense_regions(
+    screenshot_dir: Path | str,
+    project_dir: Path | str,
+    out_dir: Path | str,
+    *,
+    scale: float = 2.0,
+    min_crop_px: int = 480,
+    max_crop_px: int = 2400,
+    pad_mil: float = 45.0,
+    max_regions_per_sheet: int = 8,
+) -> dict[str, Any]:
+    """Crop zoomed high-density sub-images from exported schematic PNGs and emit `dense_crops_manifest.json`.
+
+    Uses Pillow (`PIL.Image`) when installed. If Pillow is unavailable in the current Python runtime,
+    gracefully degrades without crashing: still computes exact normalized + pixel crop boxes (reading
+    PNG dimensions directly from IHDR headers), writes `dense_crops_manifest.json`, and explicitly
+    reports `pillow_available=False` and `missing_dependency="Pillow"`.
+    """
+    ss_dir = Path(screenshot_dir)
+    proj_path = Path(project_dir)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+    img_files = (
+        sorted(p for p in ss_dir.iterdir() if p.is_file() and p.suffix.lower() in img_exts)
+        if ss_dir.is_dir()
+        else []
+    )
+
+    docs = load_project_docs(proj_path)
+    sheets_parsed = parse_schematics_from_docs(docs)
+    matched_imgs: dict[str, Path] = {}
+    image_sizes: dict[str, tuple[int, int]] = {}
+    for s_idx, sh in enumerate(sheets_parsed, 1):
+        mp = _match_sheet_screenshot(sh, s_idx, img_files, len(sheets_parsed))
+        if mp is not None:
+            matched_imgs[sh.title] = mp
+            dims = _read_image_dimensions(mp)
+            if dims is not None:
+                image_sizes[sh.title] = dims
+
+    identified = identify_schematic_dense_regions(
+        proj_path,
+        image_sizes=image_sizes,
+        pad_mil=pad_mil,
+        max_regions_per_sheet=max_regions_per_sheet,
+    )
+
+    pil_image = _import_pillow_image()
+    pillow_available = pil_image is not None
+    warnings: list[str] = []
+    crops_rendered = 0
+
+    if not ss_dir.is_dir() or not img_files:
+        warnings.append(f"No schematic screenshot images found under '{ss_dir}'.")
+
+    if not pillow_available:
+        warnings.append(
+            "Pillow (PIL) is not installed; emitted dense_crops_manifest.json with exact "
+            "normalized/pixel crop boxes without raster PNG crops. Install with `pip install Pillow`."
+        )
+
+    for s_idx, sh_entry in enumerate(identified["sheets"], 1):
+        sh_title = str(sh_entry["sheet"])
+        safe_sheet = re.sub(r'[\\/:*?"<>|\s]+', "_", sh_title).strip("_") or f"sheet_{s_idx:02d}"
+        src_img_path = matched_imgs.get(sh_title)
+        sh_entry["source_screenshot"] = str(src_img_path) if src_img_path is not None else None
+        if src_img_path is None:
+            warnings.append(f"No matching screenshot image found for sheet '{sh_title}'.")
+
+        im_obj = None
+        if pillow_available and src_img_path is not None:
+            try:
+                im_obj = pil_image.open(src_img_path)
+                im_obj.load()
+            except Exception as exc:
+                warnings.append(f"Failed to open screenshot '{src_img_path}': {exc}")
+                im_obj = None
+
+        try:
+            for reg in sh_entry["regions"]:
+                crop_fname = f"{s_idx:02d}_{safe_sheet}_{reg['region_id']}.png"
+                crop_path = out_path / crop_fname
+                reg["planned_crop_file"] = str(crop_path)
+                reg["crop_file"] = None
+                reg["crop_size_px"] = None
+
+                if im_obj is not None:
+                    px1, py1, px2, py2 = reg["pixel_bbox"]
+                    px1 = max(0, min(im_obj.width - 1, int(px1)))
+                    py1 = max(0, min(im_obj.height - 1, int(py1)))
+                    px2 = max(px1 + 1, min(im_obj.width, int(px2)))
+                    py2 = max(py1 + 1, min(im_obj.height, int(py2)))
+                    cropped = im_obj.crop((px1, py1, px2, py2))
+                    cw, ch = cropped.size
+                    eff_scale = float(scale)
+                    if max(cw, ch) * eff_scale < min_crop_px and max(cw, ch) > 0:
+                        eff_scale = max(eff_scale, min_crop_px / float(max(cw, ch)))
+                    if max(cw, ch) * eff_scale > max_crop_px and max(cw, ch) > 0:
+                        eff_scale = min(eff_scale, max_crop_px / float(max(cw, ch)))
+                    if eff_scale > 1.01 or eff_scale < 0.99:
+                        new_w = max(1, int(round(cw * eff_scale)))
+                        new_h = max(1, int(round(ch * eff_scale)))
+                        resample = getattr(getattr(pil_image, "Resampling", pil_image), "LANCZOS", 1)
+                        cropped = cropped.resize((new_w, new_h), resample=resample)
+                    cropped.save(crop_path)
+                    reg["crop_file"] = str(crop_path)
+                    reg["crop_size_px"] = [int(cropped.width), int(cropped.height)]
+                    crops_rendered += 1
+        finally:
+            if im_obj is not None:
+                try:
+                    im_obj.close()
+                except Exception:
+                    pass
+
+    if not pillow_available:
+        status = "degraded_missing_pillow"
+    elif not img_files:
+        status = "degraded_missing_screenshots"
+    else:
+        status = "ok"
+
+    manifest_path = out_path / "dense_crops_manifest.json"
+    manifest: dict[str, Any] = {
+        "ok": bool(pillow_available and crops_rendered > 0),
+        "status": status,
+        "pillow_available": pillow_available,
+        "missing_dependency": None if pillow_available else "Pillow",
+        "install_hint": None if pillow_available else "pip install Pillow",
+        "project_dir": str(proj_path),
+        "screenshot_dir": str(ss_dir),
+        "out_dir": str(out_path),
+        "manifest_path": str(manifest_path),
+        "sheet_count": identified["sheet_count"],
+        "matched_screenshots": len(matched_imgs),
+        "total_regions": identified["total_regions"],
+        "crops_rendered": crops_rendered,
+        "warnings": warnings,
+        "sheets": identified["sheets"],
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def render_schematic_dense_crops(
+    screenshot_dir: Path | str,
+    project_dir: Path | str,
+    out_dir: Path | str,
+    *,
+    scale: float = 2.0,
+    min_crop_px: int = 480,
+    max_crop_px: int = 2400,
+    pad_mil: float = 45.0,
+    max_regions_per_sheet: int = 8,
+) -> dict[str, Any]:
+    """Alias for `crop_schematic_dense_regions` supporting automatic zoomed dense-region crop rendering."""
+    return crop_schematic_dense_regions(
+        screenshot_dir,
+        project_dir,
+        out_dir,
+        scale=scale,
+        min_crop_px=min_crop_px,
+        max_crop_px=max_crop_px,
+        pad_mil=pad_mil,
+        max_regions_per_sheet=max_regions_per_sheet,
+    )
