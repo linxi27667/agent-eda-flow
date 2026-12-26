@@ -17,10 +17,16 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .eprj3_parser import ParsedPcb
+from .stackup_resolver import (
+    BUILTIN_RESOLVED_STACKUPS,
+    ResolvedStackup,
+    resolve_stackup,
+)
 
 
 @dataclass(frozen=True)
@@ -35,208 +41,37 @@ class StackupPreset:
 
 
 JLCPCB_STACKUPS: dict[str, StackupPreset] = {
-    "JLC04161H-7628": StackupPreset(
-        code="JLC04161H-7628",
-        layers=4,
-        description="JLCPCB Default Free/Standard 4-Layer 1.6mm (7628 Prepreg 0.2104mm / 8.28 mil, Er=4.4)",
-        prepreg_h_mil=8.28,
-        er=4.4,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04161H-3313": StackupPreset(
-        code="JLC04161H-3313",
-        layers=4,
-        description="JLCPCB High-Speed Fine-Line 4-Layer 1.6mm (3313 Prepreg 0.0994mm / 3.91 mil, Er=4.1)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04161H-1080": StackupPreset(
-        code="JLC04161H-1080",
-        layers=4,
-        description="JLCPCB Ultra-Thin Prepreg 4-Layer 1.6mm (1080 Prepreg 0.0764mm / 3.01 mil, Er=3.91)",
-        prepreg_h_mil=3.01,
-        er=3.91,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04161H-2116": StackupPreset(
-        code="JLC04161H-2116",
-        layers=4,
-        description="JLCPCB Balanced 4-Layer 1.6mm (2116 Prepreg 0.1168mm / 4.60 mil, Er=4.16)",
-        prepreg_h_mil=4.60,
-        er=4.16,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04121H-7628": StackupPreset(
-        code="JLC04121H-7628",
-        layers=4,
-        description="JLCPCB 4-Layer 1.2mm Standard (7628 Prepreg 0.2104mm / 8.28 mil, Er=4.4)",
-        prepreg_h_mil=8.28,
-        er=4.4,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04121H-3313": StackupPreset(
-        code="JLC04121H-3313",
-        layers=4,
-        description="JLCPCB 4-Layer 1.2mm High-Speed (3313 Prepreg 0.0994mm / 3.91 mil, Er=4.1)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04101H-3313": StackupPreset(
-        code="JLC04101H-3313",
-        layers=4,
-        description="JLCPCB 4-Layer 1.0mm Compact High-Speed (3313 Prepreg 0.0994mm / 3.91 mil, Er=4.1)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04101H-1080": StackupPreset(
-        code="JLC04101H-1080",
-        layers=4,
-        description="JLCPCB 4-Layer 1.0mm Fine-Pitch (1080 Prepreg 0.0764mm / 3.01 mil, Er=3.91)",
-        prepreg_h_mil=3.01,
-        er=3.91,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04081H-3313": StackupPreset(
-        code="JLC04081H-3313",
-        layers=4,
-        description="JLCPCB 4-Layer 0.8mm Slim Module (3313 Prepreg 0.0994mm / 3.91 mil, Er=4.1)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC04162H-7628-2OZ": StackupPreset(
-        code="JLC04162H-7628-2OZ",
-        layers=4,
-        description="JLCPCB Heavy-Power 4-Layer 1.6mm 2oz Outer / 1oz Inner (7628 Prepreg 8.28 mil, Er=4.4)",
-        prepreg_h_mil=8.28,
-        er=4.4,
-        outer_cu_oz=2.0,
-        inner_cu_oz=1.0,
-    ),
-    "JLC-2L-1.6MM": StackupPreset(
-        code="JLC-2L-1.6MM",
-        layers=2,
-        description="JLCPCB Standard 2-Layer 1.6mm FR-4 (Core 59.0 mil, Er=4.5)",
-        prepreg_h_mil=59.0,
-        er=4.5,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.0,
-    ),
-    "JLC-2L-1.2MM": StackupPreset(
-        code="JLC-2L-1.2MM",
-        layers=2,
-        description="JLCPCB Standard 2-Layer 1.2mm FR-4 (Core 44.0 mil, Er=4.5)",
-        prepreg_h_mil=44.0,
-        er=4.5,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.0,
-    ),
-    "JLC-2L-1.0MM": StackupPreset(
-        code="JLC-2L-1.0MM",
-        layers=2,
-        description="JLCPCB Compact 2-Layer 1.0mm FR-4 (Core 36.5 mil, Er=4.5)",
-        prepreg_h_mil=36.5,
-        er=4.5,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.0,
-    ),
-    "JLC-2L-0.8MM": StackupPreset(
-        code="JLC-2L-0.8MM",
-        layers=2,
-        description="JLCPCB Thin 2-Layer 0.8mm FR-4 (Core 28.7 mil, Er=4.5)",
-        prepreg_h_mil=28.7,
-        er=4.5,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.0,
-    ),
-    "JLC06161H-3313": StackupPreset(
-        code="JLC06161H-3313",
-        layers=6,
-        description="JLCPCB High-Density 6-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC06161H-2116": StackupPreset(
-        code="JLC06161H-2116",
-        layers=6,
-        description="JLCPCB Standard 6-Layer 1.6mm (2116 Prepreg 4.55 mil, Er=4.16)",
-        prepreg_h_mil=4.55,
-        er=4.16,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC06161H-1080": StackupPreset(
-        code="JLC06161H-1080",
-        layers=6,
-        description="JLCPCB Fine-BGA/DDR 6-Layer 1.6mm (1080 Prepreg 3.01 mil, Er=3.91)",
-        prepreg_h_mil=3.01,
-        er=3.91,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC08161H-3313": StackupPreset(
-        code="JLC08161H-3313",
-        layers=8,
-        description="JLCPCB High-Speed SoC 8-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1, 1oz/0.5oz)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC08161H-2116": StackupPreset(
-        code="JLC08161H-2116",
-        layers=8,
-        description="JLCPCB Balanced 8-Layer 1.6mm (2116 Prepreg 4.55 mil, Er=4.16, 1oz/0.5oz)",
-        prepreg_h_mil=4.55,
-        er=4.16,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC10161H-3313": StackupPreset(
-        code="JLC10161H-3313",
-        layers=10,
-        description="JLCPCB High-Density SoC/DDR 10-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1, 1oz/0.5oz)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC12161H-3313": StackupPreset(
-        code="JLC12161H-3313",
-        layers=12,
-        description="JLCPCB Flagship SoC/LPDDR5/PCIe3 12-Layer 1.6mm (3313 Prepreg 3.91 mil, Er=4.1, 1oz/0.5oz)",
-        prepreg_h_mil=3.91,
-        er=4.1,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
-    "JLC12161H-1080": StackupPreset(
-        code="JLC12161H-1080",
-        layers=12,
-        description="JLCPCB Ultra-Fine-Line 12-Layer 1.6mm (1080 Prepreg 3.01 mil, Er=3.91, 1oz/0.5oz)",
-        prepreg_h_mil=3.01,
-        er=3.91,
-        outer_cu_oz=1.0,
-        inner_cu_oz=0.5,
-    ),
+    code: StackupPreset(
+        code=st.code,
+        layers=st.layer_count,
+        description=st.description,
+        prepreg_h_mil=st.prepreg_h_mil,
+        er=st.er,
+        outer_cu_oz=st.outer_cu_oz,
+        inner_cu_oz=st.inner_cu_oz,
+    )
+    for code, st in BUILTIN_RESOLVED_STACKUPS.items()
 }
 
 
-def get_stackup(code: str = "JLC04161H-7628") -> StackupPreset:
+def get_stackup(
+    code: str | ResolvedStackup = "JLC04161H-7628",
+    *,
+    custom_stackup: Mapping[str, Any] | ResolvedStackup | None = None,
+) -> StackupPreset:
+    if isinstance(code, ResolvedStackup):
+        return StackupPreset(
+            code=code.code,
+            layers=code.layer_count,
+            description=code.description,
+            prepreg_h_mil=code.prepreg_h_mil,
+            er=code.er,
+            outer_cu_oz=code.outer_cu_oz,
+            inner_cu_oz=code.inner_cu_oz,
+        )
+    if custom_stackup is not None:
+        resolved = resolve_stackup(stackup_code=code if code else None, custom_stackup=custom_stackup)
+        return get_stackup(resolved)
     key = code.strip().upper()
     if key in JLCPCB_STACKUPS:
         return JLCPCB_STACKUPS[key]
@@ -329,15 +164,172 @@ def calc_diff_microstrip_zdiff(w_mil: float, space_mil: float, h_mil: float, er:
     return (round(z_diff, 2), z0)
 
 
+def _calc_sym_stripline_z0(w_mil: float, b_mil: float, t_mil: float, er: float) -> float:
+    """Conformal AGM symmetric stripline impedance with finite copper thickness widening."""
+    w = max(1.0, w_mil)
+    b = max(t_mil + 1.0, b_mil)
+    we = w + (t_mil / math.pi) * (1.0 + math.log(max(1.5, 2.0 * b / max(0.2, t_mil))))
+    k = math.tanh(min(16.0, math.pi * we / (2.0 * max(1.0, b - t_mil))))
+    return (30.0 * math.pi / math.sqrt(max(1.0, er))) / _ellipk_ratio(k)
+
+
+def calc_stripline_z0(
+    w_mil: float,
+    h_above_mil: float | None,
+    h_below_mil: float | None,
+    er: float,
+    cu_oz: float = 0.5,
+) -> tuple[float, float]:
+    """Symmetric or offset inner-layer stripline `(Z0_ohm, er_eff)` via exact conformal AGM."""
+    t_mil = max(0.3, cu_oz * 1.378)
+    h1 = float(h_above_mil) if h_above_mil is not None and h_above_mil > 0 else None
+    h2 = float(h_below_mil) if h_below_mil is not None and h_below_mil > 0 else None
+    if h1 is not None and h2 is not None:
+        z1 = _calc_sym_stripline_z0(w_mil, 2.0 * h1 + t_mil, t_mil, er)
+        z2 = _calc_sym_stripline_z0(w_mil, 2.0 * h2 + t_mil, t_mil, er)
+        z0 = (2.0 * z1 * z2) / max(1e-6, z1 + z2)
+        return (round(z0, 2), round(er, 3))
+    h_single = h1 if h1 is not None else (h2 if h2 is not None else 5.0)
+    # Single-plane embedded microstrip approximation (embedded in bulk FR-4 dielectric)
+    z_ms, _ = calc_microstrip_z0(w_mil, h_single, er, cu_oz)
+    er_emb = max(1.0, er * 0.92)
+    z_emb = z_ms * math.sqrt((er + 1.0) / (2.0 * er_emb))
+    return (round(z_emb, 2), round(er_emb, 3))
+
+
+def calc_diff_stripline_zdiff(
+    w_mil: float,
+    space_mil: float,
+    h_above_mil: float | None,
+    h_below_mil: float | None,
+    er: float,
+    cu_oz: float = 0.5,
+) -> tuple[float, float]:
+    """Edge-coupled inner-layer differential stripline `(Z_diff_ohm, Z0_single_ohm)`."""
+    z0, _ = calc_stripline_z0(w_mil, h_above_mil, h_below_mil, er, cu_oz)
+    t_mil = max(0.3, cu_oz * 1.378)
+    h1 = float(h_above_mil) if h_above_mil is not None and h_above_mil > 0 else 5.0
+    h2 = float(h_below_mil) if h_below_mil is not None and h_below_mil > 0 else h1
+    b_eff = max(2.0, h1 + h2 + t_mil)
+    coupling = 0.347 * math.exp(-2.9 * max(2.0, space_mil) / b_eff)
+    coupling = min(0.45, max(0.0, coupling))
+    z_diff = 2.0 * z0 * (1.0 - coupling)
+    return (round(z_diff, 2), z0)
+
+
+def get_layer_cross_section(
+    stackup_or_code: str | ResolvedStackup = "JLC04161H-7628",
+    eda_layer_id: int = 1,
+    *,
+    custom_stackup: Mapping[str, Any] | ResolvedStackup | None = None,
+) -> dict[str, Any]:
+    """Query the physical electromagnetic cross-section of ANY copper layer (outer or inner) on any stackup."""
+    if isinstance(stackup_or_code, ResolvedStackup):
+        resolved = stackup_or_code
+    elif custom_stackup is not None:
+        resolved = resolve_stackup(
+            stackup_code=stackup_or_code if isinstance(stackup_or_code, str) and stackup_or_code else None,
+            custom_stackup=custom_stackup,
+        )
+    else:
+        st = get_stackup(stackup_or_code)
+        resolved = resolve_stackup(stackup_code=st.code)
+    return resolved.get_cross_section(eda_layer_id)
+
+
+def solve_width_for_layer_impedance(
+    stackup_or_code: str | ResolvedStackup = "JLC04161H-7628",
+    *,
+    eda_layer_id: int = 1,
+    mode: str = "auto",
+    target_ohm: float = 50.0,
+    gap_or_space_mil: float = 10.0,
+    custom_stackup: Mapping[str, Any] | ResolvedStackup | None = None,
+) -> dict[str, Any]:
+    """Solve trace width (`mil` & `mm`) for target impedance on ANY physical copper layer (outer microstrip/CPWG or inner stripline)."""
+    xs = get_layer_cross_section(stackup_or_code, eda_layer_id, custom_stackup=custom_stackup)
+    is_outer = bool(xs["is_outer"])
+    cu_oz = float(xs["copper_oz"])
+    eff_er = float(xs["effective_er"] or xs["er_below"] or xs["er_above"] or 4.2)
+
+    resolved_mode = mode.strip().lower()
+    if resolved_mode == "auto":
+        resolved_mode = "microstrip" if is_outer else "stripline"
+    elif resolved_mode == "diff" and not is_outer:
+        resolved_mode = "diff_stripline"
+
+    h_above = xs["ref_above_h_mil"] if xs["ref_above_h_mil"] is not None else xs["dielectric_above_mil"]
+    h_below = xs["ref_below_h_mil"] if xs["ref_below_h_mil"] is not None else xs["dielectric_below_mil"]
+    h_outer = float(xs["effective_h_mil"] or h_below or h_above or 4.0)
+
+    def _eval(w_val: float) -> tuple[float, float]:
+        if resolved_mode == "microstrip":
+            return calc_microstrip_z0(w_val, h_outer, eff_er, cu_oz)
+        if resolved_mode == "cpwg":
+            return calc_cpwg_z0(w_val, gap_or_space_mil, h_outer, eff_er, cu_oz)
+        if resolved_mode == "diff":
+            return calc_diff_microstrip_zdiff(w_val, gap_or_space_mil, h_outer, eff_er, cu_oz)
+        if resolved_mode == "stripline":
+            return calc_stripline_z0(w_val, h_above, h_below, eff_er, cu_oz)
+        if resolved_mode == "diff_stripline":
+            return calc_diff_stripline_zdiff(w_val, gap_or_space_mil, h_above, h_below, eff_er, cu_oz)
+        raise ValueError(
+            f"Unsupported impedance mode '{mode}' (expected auto, microstrip, cpwg, diff, stripline, or diff_stripline)"
+        )
+
+    lo, hi = 2.0, 120.0
+    for _ in range(42):
+        mid = 0.5 * (lo + hi)
+        z, _ = _eval(mid)
+        if z > target_ohm:
+            lo = mid
+        else:
+            hi = mid
+
+    w_best = round(0.5 * (lo + hi), 2)
+    z_final, secondary = _eval(w_best)
+    return {
+        "stackup": xs["stackup"],
+        "layers": xs["layers"],
+        "eda_layer_id": xs["eda_layer_id"],
+        "physical_index": xs["physical_index"],
+        "layer_name": xs["layer_name"],
+        "geometry_mode": xs["geometry_mode"],
+        "mode": resolved_mode,
+        "h_above_mil": h_above,
+        "h_below_mil": h_below,
+        "er": eff_er,
+        "copper_oz": cu_oz,
+        "reference_layers": list(xs["adjacent_reference_layers"]),
+        "target_ohm": target_ohm,
+        "solved_width_mil": w_best,
+        "solved_width_mm": round(w_best * 0.0254, 3),
+        "gap_or_space_mil": gap_or_space_mil,
+        "computed_ohm": z_final,
+        "secondary_metric": secondary,
+    }
+
+
 def solve_width_for_target_impedance(
-    stackup_code: str = "JLC04161H-7628",
+    stackup_code: str | ResolvedStackup = "JLC04161H-7628",
     *,
     mode: str = "cpwg",
     target_ohm: float = 50.0,
     gap_or_space_mil: float = 10.0,
+    eda_layer_id: int = 1,
+    custom_stackup: Mapping[str, Any] | ResolvedStackup | None = None,
 ) -> dict[str, Any]:
-    """Binary-search exact trace width (`mil` & `mm`) on a JLCPCB stackup for `microstrip`, `cpwg`, or `diff`."""
-    st = get_stackup(stackup_code)
+    """Binary-search exact trace width (`mil` & `mm`) on a built-in or custom stackup for `microstrip`, `cpwg`, `diff`, `stripline`, or `diff_stripline`."""
+    if eda_layer_id != 1 or mode in {"stripline", "diff_stripline"}:
+        return solve_width_for_layer_impedance(
+            stackup_code,
+            eda_layer_id=eda_layer_id,
+            mode=mode,
+            target_ohm=target_ohm,
+            gap_or_space_mil=gap_or_space_mil,
+            custom_stackup=custom_stackup,
+        )
+    st = get_stackup(stackup_code, custom_stackup=custom_stackup)
     lo, hi = 3.5, 120.0
     for _ in range(42):
         mid = 0.5 * (lo + hi)
@@ -379,16 +371,21 @@ def solve_width_for_target_impedance(
     }
 
 
-def build_stackup_design_profile(stackup_code: str = "JLC04161H-7628") -> dict[str, Any]:
+def build_stackup_design_profile(
+    stackup_code: str | ResolvedStackup = "JLC04161H-7628",
+    *,
+    custom_stackup: Mapping[str, Any] | ResolvedStackup | None = None,
+) -> dict[str, Any]:
     """Compute a complete ready-to-route impedance rule sheet (`50Ω RF`, `80Ω LPDDR5`, `85Ω PCIe`, `90Ω USB`, `100Ω ETH/HDMI/MIPI`, plus CPWG pour-gap sweep)."""
-    st = get_stackup(stackup_code)
-    rf_cpwg = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=12.0)
-    rf_cpwg_10 = solve_width_for_target_impedance(st.code, mode="cpwg", target_ohm=50.0, gap_or_space_mil=10.0)
-    rf_ms = solve_width_for_target_impedance(st.code, mode="microstrip", target_ohm=50.0, gap_or_space_mil=0.0)
-    pcie_85 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=85.0, gap_or_space_mil=6.0)
-    lpddr_80 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=80.0, gap_or_space_mil=6.0)
-    usb_90 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=90.0, gap_or_space_mil=7.0)
-    eth_100 = solve_width_for_target_impedance(st.code, mode="diff", target_ohm=100.0, gap_or_space_mil=8.0)
+    st = get_stackup(stackup_code, custom_stackup=custom_stackup)
+    target_ref: str | ResolvedStackup = stackup_code if isinstance(stackup_code, ResolvedStackup) else st.code
+    rf_cpwg = solve_width_for_target_impedance(target_ref, mode="cpwg", target_ohm=50.0, gap_or_space_mil=12.0, custom_stackup=custom_stackup)
+    rf_cpwg_10 = solve_width_for_target_impedance(target_ref, mode="cpwg", target_ohm=50.0, gap_or_space_mil=10.0, custom_stackup=custom_stackup)
+    rf_ms = solve_width_for_target_impedance(target_ref, mode="microstrip", target_ohm=50.0, gap_or_space_mil=0.0, custom_stackup=custom_stackup)
+    pcie_85 = solve_width_for_target_impedance(target_ref, mode="diff", target_ohm=85.0, gap_or_space_mil=6.0, custom_stackup=custom_stackup)
+    lpddr_80 = solve_width_for_target_impedance(target_ref, mode="diff", target_ohm=80.0, gap_or_space_mil=6.0, custom_stackup=custom_stackup)
+    usb_90 = solve_width_for_target_impedance(target_ref, mode="diff", target_ohm=90.0, gap_or_space_mil=7.0, custom_stackup=custom_stackup)
+    eth_100 = solve_width_for_target_impedance(target_ref, mode="diff", target_ohm=100.0, gap_or_space_mil=8.0, custom_stackup=custom_stackup)
 
     # CPWG pour-gap sensitivity sweep at the solved 10-mil-gap width (catches tight 6-mil L1 pour detuning RF to ~45Ω!)
     ref_w = float(rf_cpwg_10["solved_width_mil"])
