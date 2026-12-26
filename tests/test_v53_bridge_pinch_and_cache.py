@@ -38,7 +38,7 @@ from agent_eda_flow.pcb_inspector import (
     depinch_split_pour_polygons,
     detect_pour_boundary_pinch_risks,
 )
-from agent_eda_flow.pcb_writer import PcbPatch, PourSpec, write_pcb_patch
+from agent_eda_flow.pcb_writer import PcbPatch, PourSpec, RegionSpec, write_pcb_patch
 
 _TINY_PNG = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
@@ -496,6 +496,72 @@ def test_p1_7_cli_pcb_pour_depinch_pours_default_on_and_opt_out(
     assert "depinch_pours" not in payload2["stats"]
     pcb_disk2 = parse_pcb_from_docs(load_project_docs(epcb2))
     assert audit_pcb_geometry(pcb_disk2)["summary"]["pour_boundary_pinch_audit"]["count"] == 1
+
+
+def test_v531_cli_pcb_pour_depinch_preserves_pruned_and_clean_island_regions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """v5.3.1 BUG #1 regression: `--depinch-pours` must NEVER wipe PRUNED_NO_POUR_* / CLEAN_ISLAND_* masks."""
+    epcb2 = tmp_path / "PCB_pruned.epcb2"
+    lines = [
+        json.dumps({"type": "DOCHEAD", "ticket": 1}) + "||" + json.dumps({"docType": "PCB", "uuid": "pcb-pr1", "title": "PCB1"}) + "|",
+        json.dumps({"type": "LAYER", "id": "l1", "ticket": 2}) + "||" + json.dumps({"layerId": 1, "layerName": "TopLayer"}) + "|",
+        json.dumps({"type": "LAYER", "id": "l2", "ticket": 3}) + "||" + json.dumps({"layerId": 2, "layerName": "BottomLayer"}) + "|",
+        json.dumps({"type": "LAYER", "id": "l15", "ticket": 4}) + "||" + json.dumps({"layerId": 15, "layerName": "Inner1_GND"}) + "|",
+        json.dumps({"type": "LAYER", "id": "l16", "ticket": 5}) + "||" + json.dumps({"layerId": 16, "layerName": "Inner2_PWR"}) + "|",
+        json.dumps({"type": "POLY", "id": "bo1", "ticket": 6}) + "||" + json.dumps({"layerId": 11, "polyType": "BOARD_OUTLINE", "path": [0, 0, "L", 1200, 0, 1200, 1000, 0, 1000, 0, 0]}) + "|",
+        json.dumps({"type": "NET", "id": '["NET","GND"]', "ticket": 7}) + "||" + json.dumps({"name": "GND"}) + "|",
+        json.dumps({"type": "NET", "id": '["NET","VDD_3V3"]', "ticket": 8}) + "||" + json.dumps({"name": "VDD_3V3"}) + "|",
+        json.dumps({"type": "VIA", "id": "v_pinch", "ticket": 9}) + "||" + json.dumps({"netName": "GND", "centerX": 608.0, "centerY": 500.0, "holeDiameter": 8.0, "viaDiameter": 14.0}) + "|",
+        json.dumps({"type": "VIA", "id": "v_own", "ticket": 10}) + "||" + json.dumps({"netName": "VDD_3V3", "centerX": 400.0, "centerY": 500.0, "holeDiameter": 8.0, "viaDiameter": 14.0}) + "|",
+    ]
+    epcb2.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    emc_keepout = RegionSpec(1, [(50.0, 50.0), (150.0, 50.0), (150.0, 150.0), (50.0, 150.0)], ["POUR"], name="XTAL_AN2867_L1_0")
+    pruned_l1 = RegionSpec(1, [(200.0, 200.0), (300.0, 200.0), (300.0, 260.0), (200.0, 260.0)], ["POUR"], name="PRUNED_NO_POUR_L1_0")
+    pruned_l2 = RegionSpec(2, [(200.0, 300.0), (320.0, 300.0), (320.0, 360.0), (200.0, 360.0)], ["POUR"], name="PRUNED_NO_POUR_L2_0")
+    clean_l1 = RegionSpec(1, [(700.0, 200.0), (760.0, 200.0), (760.0, 240.0), (700.0, 240.0)], ["POUR"], name="CLEAN_ISLAND_L1_0")
+    split_spec = PourSpec("VDD_3V3", 16, [(250.0, 300.0), (600.0, 300.0), (600.0, 700.0), (250.0, 700.0)], "POUR_L3_VDD_3V3", order=0)
+    write_pcb_patch(epcb2, PcbPatch(regions=[emc_keepout]), target_pcb_uuid="pcb-pr1")
+
+    def _fake_pour_with_pruned(project_path: Path, **kwargs: Any) -> dict[str, Any]:
+        write_pcb_patch(
+            project_path,
+            PcbPatch(
+                clear_existing_pours=True,
+                pours=[split_spec],
+                regions=[pruned_l1, pruned_l2, clean_l1],
+            ),
+            target_pcb_uuid="pcb-pr1",
+        )
+        return {"ok": True, "written_path": str(project_path), "stats": {"pour_zones_created": 1, "pruned_no_pour_regions": 2}}
+
+    monkeypatch.setattr(cli, "run_pcb_pour_file", _fake_pour_with_pruned)
+
+    rc = cli.main(["pcb-pour", "--path", str(epcb2), "--outer-gnd-pour", "pruned", "--depinch-pours"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    dp_stats = payload["stats"]["depinch_pours"]
+    assert dp_stats["pours_modified"] == 1
+    assert dp_stats["pinches_before"] == 1
+    assert dp_stats["pinches_after"] == 0
+
+    pcb_after = parse_pcb_from_docs(load_project_docs(epcb2))
+    assert audit_pcb_geometry(pcb_after)["summary"]["pour_boundary_pinch_audit"]["count"] == 0
+    reg_names = sorted(r.name for r in pcb_after.regions)
+    assert reg_names == [
+        "CLEAN_ISLAND_L1_0",
+        "PRUNED_NO_POUR_L1_0",
+        "PRUNED_NO_POUR_L2_0",
+        "XTAL_AN2867_L1_0",
+    ]
+
+    # Default PcbPatch(clear_existing_pours=True) keeps clearing old cleanup regions for fresh pours
+    write_pcb_patch(epcb2, PcbPatch(clear_existing_pours=True, pours=[split_spec]), target_pcb_uuid="pcb-pr1")
+    pcb_fresh = parse_pcb_from_docs(load_project_docs(epcb2))
+    assert [r.name for r in pcb_fresh.regions] == ["XTAL_AN2867_L1_0"]
 
 
 # ---------------------------------------------------------------------------

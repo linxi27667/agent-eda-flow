@@ -38,6 +38,7 @@ const NON_OVERHANG_REF_RE = /^(?:U|R|C|L|D|Q|F|X|Y|FB|LED|TVS|RV|RLY|TP|MH|MARK|
 const MECH_SHIELD_NET_RE = /^(?:|NC|DNC\d*|N\/C|GND\w*|AGND\w*|DGND\w*|PGND\w*|FGND\w*|SGND\w*|CGND\w*|CHASSIS\w*|SHIELD\w*|EARTH\w*|PE|VSS\w*|SHELL\w*|MOUNT\w*|MECH\w*|.*(?:_GND|_SHIELD|_CHASSIS|_FGND|_EARTH))$/i;
 const MECH_PAD_NUM_RE = /^(?:SH\d*|MH\d*|MP\d*|MT\d*|M\d+|S[1-9]\d*|G[1-9]\d*|SHELL\d*|CASE\d*|TAB\d*|GND\d*|NPTH\d*|H\d+)$/i;
 const MAX_EDGE_OVERHANG_MIL = 200;
+const MAX_D014_OVERHANG_MIL = 180;
 
 function isCopperLayerId(lid) {
   if (lid === undefined || lid === null) return true;
@@ -529,8 +530,24 @@ function runDrc(file, opts) {
       const anchored = (insideCount >= 1 || ptInBoard(center) || (refPads.length > 0 && padsInside * 2 >= refPads.length))
         && maxOverhang <= MAX_EDGE_OVERHANG_MIL + 0.5;
       if (!anchored || (!straddles && !isFlush)) continue;
-      const hasInnerSignalPad = refPads.some((p) => p.net && !MECH_SHIELD_NET_RE.test(p.net));
-      edgeConnectorInfo.set(fp.ref, { straddles, isFlush, hasInnerSignalPad });
+      const electricalPads = refPads.filter((p) => p.net && !MECH_SHIELD_NET_RE.test(String(p.net).trim()));
+      const hasInnerSignalPad = electricalPads.length > 0;
+      const electricalPadsOnBoard = electricalPads.length > 0
+        ? electricalPads.every((p) => ptInBoard({ x: p.x, y: p.y }))
+        : (refPads.length === 0 || padsInside * 2 >= refPads.length);
+      const centerOrAnchoredOnBoard = ptInBoard(center)
+        || (insideCount >= 2 && refPads.length > 0 && padsInside * 2 >= refPads.length);
+      const d014ExemptEligible = straddles
+        && maxOverhang <= MAX_D014_OVERHANG_MIL + 0.5
+        && centerOrAnchoredOnBoard
+        && electricalPadsOnBoard;
+      edgeConnectorInfo.set(fp.ref, {
+        straddles,
+        isFlush,
+        hasInnerSignalPad,
+        maxOverhang,
+        d014ExemptEligible
+      });
     }
   }
   const isExemptEdgeConnectorMechPad = (c) => {
@@ -612,12 +629,30 @@ function runDrc(file, opts) {
 
   // D014 — footprint body outside the board outline (a connector hanging off
   // the board edge passed every copper rule until now). Judged against the
-  // real outline polygon when readable.
+  // real outline polygon when readable. Synced with D003 edgeOverhangMode:
+  // commercial overhanging edge connectors (<= 180 mil / 4.6 mm with mounting
+  // center & electrical pins on-board) downgrade to exempt info (0 penalty),
+  // while non-connectors, wildly off-board parts, or --strict-edge remain Error.
   if (geo.outlinePts && geo.outlinePts.length >= 3) {
     for (const fp of fps) {
       if (rectCorners(fp.rect).every((p) => pointInPoly(p, geo.outlinePts))) continue;
+      const atPt = [Math.round((fp.rect.x1 + fp.rect.x2) / 2), Math.round((fp.rect.y1 + fp.rect.y2) / 2)];
+      const connInfo = edgeConnectorInfo.get(fp.ref);
+      if (edgeOverhangMode !== 'disabled' && connInfo && connInfo.d014ExemptEligible) {
+        findings.push({
+          code: 'D014',
+          level: 'info',
+          exempt: true,
+          reason: 'edge_connector_overhang',
+          ref: fp.ref,
+          overhangMil: G.round(connInfo.maxOverhang),
+          at: atPt,
+          msg: `footprint ${fp.ref} overhangs board outline by ${connInfo.maxOverhang.toFixed(1)} mil (commercial edge-mounted connector — exempt)`
+        });
+        continue;
+      }
       add('D014', `footprint ${fp.ref} extends past the board outline`, {
-        ref: fp.ref, at: [Math.round((fp.rect.x1 + fp.rect.x2) / 2), Math.round((fp.rect.y1 + fp.rect.y2) / 2)],
+        ref: fp.ref, at: atPt,
         fix: `move ${fp.ref} inside board.width/height with pcb.place, or enlarge the board in design.json`
       });
     }

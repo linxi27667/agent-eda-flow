@@ -248,3 +248,41 @@ def test_declared_copper_stack_must_agree(board):
     report = measure(board)
     assert report["verdict"] == "UNMEASURED"
     assert finding(report, "FAB_UNEXPECTED_COPPER_LAYER")["layer"] == 17
+
+
+def test_v531_cumulative_vertex_limit_scales_for_12l_and_keeps_per_layer_guard(monkeypatch):
+    """v5.3.1 BUG #2 regression: multi-layer cumulative limit scales with copper layer count while keeping per-layer guard."""
+    assert copper_geometry._cumulative_vertex_limit(1) == 8_000_000
+    assert copper_geometry._cumulative_vertex_limit(4) == 8_000_000
+    assert copper_geometry._cumulative_vertex_limit(12) == 18_000_000
+    assert copper_geometry._cumulative_vertex_limit(16) == 24_000_000
+
+    # With MAX_VERTICES=100 -> per_layer_limit=400, 4L total=400, 12L total=900
+    monkeypatch.setattr(copper_geometry, "MAX_VERTICES", 100)
+    assert copper_geometry._cumulative_vertex_limit(4) == 400
+    assert copper_geometry._cumulative_vertex_limit(12) == 900
+
+    def _rect_layer(lid: int, n_rects: int) -> object:
+        # Each rectangular flash emits a 5-coordinate Polygon ring
+        flashes = "".join(f"X{10000 + i * 2000}Y10000D03*" for i in range(n_rects))
+        gbr = f"%FSLAX44Y44*%%MOMM*%%ADD10R,0.1X0.1*%D10*{flashes}M02*"
+        return parse_rs274x_gerber(gbr, lid, f"L{lid}.gbr")
+
+    lids_12 = [1, 2, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+
+    # 1) 12 layers x 11 rects x 5 coords = 660 verts (> 400 old fixed 4x cap, <= 900 scaled 12L cap) -> PASS
+    layers_ok = {lid: _rect_layer(lid, 11) for lid in lids_12}
+    images_ok = copper_geometry.prepare(layers_ok, [], 250)
+    assert len(images_ok) == 12
+
+    # 2) Single layer exceeds per-layer DoS guard (85 rects x 5 = 425 > 400) even though 12L total < 900 -> BLOCKED
+    layers_single_dos = {lid: _rect_layer(lid, 85 if lid == 1 else 1) for lid in lids_12}
+    with pytest.raises(copper_geometry.GeometryGap) as exc_single:
+        copper_geometry.prepare(layers_single_dos, [], 250)
+    assert exc_single.value.code == "FAB_GEOMETRY_LIMIT"
+
+    # 3) Cumulative 12L vertices exceed scaled 12L cap (12 x 16 rects x 5 = 960 > 900) -> BLOCKED
+    layers_cum_over = {lid: _rect_layer(lid, 16) for lid in lids_12}
+    with pytest.raises(copper_geometry.GeometryGap) as exc_cum:
+        copper_geometry.prepare(layers_cum_over, [], 250)
+    assert exc_cum.value.code == "FAB_GEOMETRY_LIMIT"

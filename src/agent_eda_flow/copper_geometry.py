@@ -550,6 +550,20 @@ class Image:
             ) from exc
 
 
+def _cumulative_vertex_limit(copper_layer_count: int) -> int:
+    """Scale the multi-layer cumulative vertex guard cleanly by copper layer count.
+
+    Keeps the `4 * MAX_VERTICES` baseline for 1L-4L boards and preserves
+    monkeypatched `MAX_VERTICES` fail-closed tests while scaling at
+    `0.75 * MAX_VERTICES` per layer (`1,500,000 * copper_layer_count` at the
+    default `MAX_VERTICES = 2,000,000`) so dense 10L/12L/16L full-pour boards
+    never hit a false geometry limit.
+    """
+    layers = max(1, int(copper_layer_count))
+    per_layer = max(1, (MAX_VERTICES * 3) // 4) if MAX_VERTICES > 0 else 0
+    return max(MAX_VERTICES * 4, per_layer * layers)
+
+
 def _prepare_single_layer(lid, layer, n_layers, sag, holes, errors, base_used):
     if layer.declared_layer:
         position, role, line = layer.declared_layer
@@ -569,12 +583,13 @@ def _prepare_single_layer(lid, layer, n_layers, sag, holes, errors, base_used):
 
     shapes = []
     layer_used = 0
-    limit = MAX_VERTICES * 4
+    per_layer_limit = MAX_VERTICES * 4
+    total_limit = _cumulative_vertex_limit(n_layers)
     for op_idx, op in enumerate(layer.operations):
         try:
             shape = _shape(op, sag)
             layer_used += int(sg.get_num_coordinates(shape))
-            if base_used + layer_used > limit:
+            if layer_used > per_layer_limit or base_used + layer_used > total_limit:
                 raise GeometryGap("FAB_GEOMETRY_LIMIT")
             if shape.is_empty or shape.area <= 0:
                 raise GeometryGap("FAB_GRID_UNRESOLVED")
@@ -617,6 +632,7 @@ def prepare(layers, drills, sag):
     errors = []
     used = 0
     n_layers = len(layers)
+    total_limit = _cumulative_vertex_limit(n_layers)
     for drill in drills:
         where = {"file": drill.source_file, "line": drill.line}
         if (
@@ -634,7 +650,7 @@ def prepare(layers, drills, sag):
         holes.append(buffer(path, drill.diam_mm * MM / 2, sag))
         errors.append(math.ceil(drill.quantum_nm / math.sqrt(2)) + sag + 2)
         used += int(sg.get_num_coordinates(holes[-1])) * max(1, n_layers)
-        if used > MAX_VERTICES * 4:
+        if used > total_limit:
             raise GeometryGap("FAB_GEOMETRY_LIMIT", where)
 
     sorted_layers = sorted(layers.items())
@@ -649,11 +665,11 @@ def prepare(layers, drills, sag):
                 ex.submit(_prepare_single_layer, lid, lyr, n_layers, sag, holes, errors, used)
                 for lid, lyr in sorted_layers
             ]
-            # Collect in deterministic sorted lid order and enforce exact cumulative MAX_VERTICES guard
+            # Collect in deterministic sorted lid order and enforce exact cumulative vertex guard
             for fut in futs:
                 lid, img, layer_used = fut.result()
                 used += layer_used
-                if used > MAX_VERTICES * 4:
+                if used > total_limit:
                     raise GeometryGap("FAB_GEOMETRY_LIMIT", {"file": img.layer.filename, "layer": lid})
                 images[lid] = img
     else:
@@ -662,7 +678,7 @@ def prepare(layers, drills, sag):
                 lid, lyr, n_layers, sag, holes, errors, used
             )
             used += layer_used
-            if used > MAX_VERTICES * 4:
+            if used > total_limit:
                 raise GeometryGap("FAB_GEOMETRY_LIMIT", {"file": img.layer.filename, "layer": lid_out})
             images[lid_out] = img
     return images

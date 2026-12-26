@@ -32,6 +32,8 @@ const SCHEMA = [
   { name: 'pour-net', desc: 'net expected to be poured (default GND)' },
   { name: 'design', desc: 'judge the copper against this design.json contract (pcb.rules/pour/net widths) — same as build.js does' },
   { name: 'min-score', desc: 'fail when the DRC score is below this (0-100)' },
+  { name: 'strict-edge', desc: 'disable commercial edge-connector overhang exemptions (strict D003/D014)', hasValue: false },
+  { name: 'allow-edge-overhang', desc: 'explicitly enable commercial edge-connector overhang exemptions (D003/D014)', hasValue: false },
   { name: 'rules', desc: 'print the rule table and exit', hasValue: false }
 ];
 
@@ -114,13 +116,17 @@ function main() {
   if (opts['placed-only']) placedOnly = true;
   else if (opts.routed) placedOnly = false;
 
-  const r = runDrc(file, { rules, pourNet, netWidths, placedOnly, noConnect });
+  const drcOpts = { rules, pourNet, netWidths, placedOnly, noConnect };
+  if (opts['strict-edge']) drcOpts.strictEdge = true;
+  else if (opts['allow-edge-overhang']) drcOpts.edgeOverhangAllow = true;
+  const r = runDrc(file, drcOpts);
   if (opts.json) {
     console.log(JSON.stringify(r, null, 2));
   } else {
     for (const f of r.findings) {
       const out = f.level === 'error' ? console.error : console.log;
-      out(`${f.level === 'error' ? 'error' : 'warn'} ${f.code}: ${f.msg}${f.fix ? `\n  fix: ${f.fix}` : ''}`);
+      const tag = f.level === 'error' ? 'error' : (f.level === 'info' ? 'info' : 'warn');
+      out(`${tag} ${f.code}: ${f.msg}${f.fix ? `\n  fix: ${f.fix}` : ''}`);
     }
     console.log(`drc ${r.counts.pads} pads, ${r.counts.tracks} tracks, ${r.counts.vias} vias, ${r.counts.pours} pours`
       + (r.mode === 'placed-only' ? ' · placed-only mode (D004/D006 skipped)' : ''));

@@ -813,7 +813,11 @@ def main(argv: list[str] | None = None) -> int:
                 if depinch_stats["pours_modified"] > 0:
                     write_pcb_patch(
                         written_p,
-                        PcbPatch(clear_existing_pours=True, pours=depinched_pours),
+                        PcbPatch(
+                            clear_existing_pours=True,
+                            clear_cleanup_regions=False,
+                            pours=depinched_pours,
+                        ),
                         target_pcb_uuid=pcb_after.uuid,
                     )
                 if isinstance(pr_res.get("stats"), dict):

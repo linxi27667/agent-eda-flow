@@ -248,6 +248,185 @@ def test_v53_drc_d003_exempts_edge_connector_mech_pads_and_keeps_real_violations
     assert not any("J1.S1" in m for m in msgs), f"Mechanical lug J1.S1 should be exempted: {msgs}"
 
 
+def test_v531_drc_d014_synced_with_d003_edge_overhang_exemption(tmp_path: Path) -> None:
+    """v5.3.1 BUG #3 regression: D014 exempts commercial overhanging edge connectors (<=180 mil, center/electrical pins on-board),
+    while strictly flagging non-connectors, wildly off-board footprints, off-board electrical pins, and --strict-edge.
+    """
+    proj_dir = tmp_path / "d014_proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "d014_proj.eprj3").write_text(
+        json.dumps(
+            {
+                "format": "folder",
+                "name": "d014_proj",
+                "profile": {"pcbs": {"pcb1": {"title": "PCB1", "uuid": "pcb1"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj_dir / "board-plan.json").write_text(json.dumps({"edge_overhang_allow": True}), encoding="utf-8")
+    pcb_ok = proj_dir / "pcb" / "PCB1.epcb2"
+
+    # 1000x1000 board with 6 overhanging commercial edge connectors (<= 180 mil, centers & electrical pins on-board)
+    _write_synthetic_epcb2(
+        pcb_ok,
+        components=[
+            {
+                "ref": "J11",  # USB-C north overhang 15 mil
+                "x": 500.0,
+                "y": 950.0,
+                "bbox": [-120, -100, 120, 65],  # y2 = 1015
+                "pads": [
+                    {"num": "A6", "x": -10, "y": -60, "w": 12, "h": 30, "net": "USB_DP", "layer": 1},
+                    {"num": "S1", "x": -100, "y": 40, "w": 30, "h": 30, "hole": 16, "net": "GND", "layer": 12},
+                ],
+            },
+            {
+                "ref": "J16",  # FAN east overhang 10 mil
+                "x": 920.0,
+                "y": 500.0,
+                "bbox": [-80, -80, 90, 80],  # x2 = 1010
+                "pads": [
+                    {"num": "1", "x": -50, "y": -20, "w": 20, "h": 20, "net": "VCC5V", "layer": 1},
+                    {"num": "2", "x": -50, "y": 20, "w": 20, "h": 20, "net": "FAN_PWM", "layer": 1},
+                    {"num": "3", "x": 65, "y": -50, "w": 24, "h": 24, "net": "GND", "layer": 1},
+                ],
+            },
+            {
+                "ref": "CN2",  # South overhang 120 mil (<= 180 mil)
+                "x": 500.0,
+                "y": 60.0,
+                "bbox": [-80, -180, 80, 100],  # y1 = -120, center y=20 (inside!)
+                "pads": [
+                    {"num": "1", "x": 0, "y": 50, "w": 20, "h": 20, "net": "SIG_A", "layer": 1},
+                ],
+            },
+            {
+                "ref": "SW1",  # Side tactile switch west overhang 30 mil
+                "x": 50.0,
+                "y": 500.0,
+                "bbox": [-80, -40, 60, 40],  # x1 = -30, center x=40 (inside!)
+                "pads": [
+                    {"num": "1", "x": 30, "y": -15, "w": 16, "h": 16, "net": "KEY_RST", "layer": 1},
+                    {"num": "2", "x": 30, "y": 15, "w": 16, "h": 16, "net": "GND", "layer": 1},
+                ],
+            },
+            {
+                "ref": "CON1",  # North overhang 40 mil
+                "x": 200.0,
+                "y": 940.0,
+                "bbox": [-50, -60, 50, 100],  # y2 = 1040, center y=960 (inside!)
+                "pads": [
+                    {"num": "1", "x": 0, "y": -20, "w": 18, "h": 18, "net": "SIG_B", "layer": 1},
+                ],
+            },
+            {
+                "ref": "P1",  # East overhang 25 mil
+                "x": 930.0,
+                "y": 250.0,
+                "bbox": [-60, -40, 95, 40],  # x2 = 1025, center x=947.5 (inside!)
+                "pads": [
+                    {"num": "1", "x": -30, "y": 0, "w": 18, "h": 18, "net": "SIG_C", "layer": 1},
+                ],
+            },
+        ],
+    )
+
+    # 1) Default mode: 0 D003 errors, 0 D014 errors, 6 D014 info exemptions, 100/100 score!
+    drc_ok = _run_node(
+        "const drc = require(process.argv[1]); console.log(JSON.stringify(drc.runDrc(process.argv[2], { placedOnly: true })));",
+        str(DRC_JS),
+        str(pcb_ok),
+    )
+    assert [f for f in drc_ok["findings"] if f["code"] == "D003" and f["level"] == "error"] == []
+    assert [f for f in drc_ok["findings"] if f["code"] == "D014" and f["level"] == "error"] == []
+    d014_infos = [f for f in drc_ok["findings"] if f["code"] == "D014" and f["level"] == "info"]
+    assert sorted(f["ref"] for f in d014_infos) == ["CN2", "CON1", "J11", "J16", "P1", "SW1"]
+    assert all(f.get("exempt") is True for f in d014_infos)
+    assert drc_ok["errors"] == 0 and drc_ok["score"] == 100
+
+    # 2) Strict mode (`--strict-edge` via CLI script AND `strictEdge: true` API): all 6 connectors re-flagged as D014 errors!
+    drc_strict = _run_node(
+        "const drc = require(process.argv[1]); console.log(JSON.stringify(drc.runDrc(process.argv[2], { placedOnly: true, strictEdge: true })));",
+        str(DRC_JS),
+        str(pcb_ok),
+    )
+    d014_strict_errs = [f for f in drc_strict["findings"] if f["code"] == "D014" and f["level"] == "error"]
+    assert sorted(f["ref"] for f in d014_strict_errs) == ["CN2", "CON1", "J11", "J16", "P1", "SW1"]
+    assert drc_strict["score"] < 100
+
+    drc_cli_script = REPO_ROOT / "vendor" / "easyeda-eprj3" / "scripts" / "drc.js"
+    proc_cli_ok = subprocess.run(
+        ["node", str(drc_cli_script), "--dir", str(proj_dir), "--placed-only", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cli_ok.returncode == 0, proc_cli_ok.stderr
+    cli_ok_json = json.loads(proc_cli_ok.stdout)
+    assert cli_ok_json["errors"] == 0 and cli_ok_json["score"] == 100
+
+    proc_cli_strict = subprocess.run(
+        ["node", str(drc_cli_script), "--dir", str(proj_dir), "--placed-only", "--strict-edge", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cli_strict.returncode == 1, proc_cli_strict.stderr
+    cli_strict_json = json.loads(proc_cli_strict.stdout)
+    assert sorted(f["ref"] for f in cli_strict_json["findings"] if f["code"] == "D014" and f["level"] == "error") == [
+        "CN2", "CON1", "J11", "J16", "P1", "SW1",
+    ]
+
+    # 3) Violations that MUST STILL strictly error D014 even with edgeOverhangAllow=true:
+    #    - Non-connectors U1/R1/C1/L1/D1/Q1 overhanging by even 5 mil;
+    #    - Wildly overhanging connector J99 (> 180 mil);
+    #    - Completely detached off-board connector J98;
+    #    - Reversed edge connector J97 whose electrical signal pin hangs off-board.
+    pcb_bad = proj_dir / "pcb" / "PCB_d014_bad.epcb2"
+    _write_synthetic_epcb2(
+        pcb_bad,
+        components=[
+            {"ref": "U1", "x": 150, "y": 985, "bbox": [-25, -25, 25, 20], "pads": [{"num": "1", "x": 0, "y": -15, "w": 12, "h": 12, "net": "GND"}]},
+            {"ref": "R1", "x": 250, "y": 985, "bbox": [-20, -15, 20, 20], "pads": [{"num": "1", "x": 0, "y": -10, "w": 12, "h": 12, "net": "GND"}]},
+            {"ref": "C1", "x": 350, "y": 985, "bbox": [-20, -15, 20, 20], "pads": [{"num": "1", "x": 0, "y": -10, "w": 12, "h": 12, "net": "GND"}]},
+            {"ref": "L1", "x": 450, "y": 985, "bbox": [-20, -15, 20, 20], "pads": [{"num": "1", "x": 0, "y": -10, "w": 12, "h": 12, "net": "GND"}]},
+            {"ref": "D1", "x": 550, "y": 985, "bbox": [-20, -15, 20, 20], "pads": [{"num": "1", "x": 0, "y": -10, "w": 12, "h": 12, "net": "GND"}]},
+            {"ref": "Q1", "x": 650, "y": 985, "bbox": [-20, -15, 20, 20], "pads": [{"num": "1", "x": 0, "y": -10, "w": 12, "h": 12, "net": "GND"}]},
+            {
+                "ref": "J99",  # Overhangs north by 220 mil > 180 mil limit!
+                "x": 800,
+                "y": 960,
+                "bbox": [-50, -240, 50, 260],  # y2 = 1220 (overhang = 220 mil)
+                "pads": [{"num": "1", "x": 0, "y": -40, "w": 18, "h": 18, "net": "SIG_X"}],
+            },
+            {
+                "ref": "J98",  # Completely detached outside board!
+                "x": 1200,
+                "y": 500,
+                "bbox": [-50, -50, 50, 50],
+                "pads": [{"num": "1", "x": 0, "y": 0, "w": 18, "h": 18, "net": "SIG_Y"}],
+            },
+            {
+                "ref": "J97",  # Overhang 30 mil, but electrical signal pad sits OUTSIDE board (y=1015)!
+                "x": 500,
+                "y": 950,
+                "bbox": [-50, -80, 50, 80],  # y2 = 1030
+                "pads": [{"num": "1", "x": 0, "y": 65, "w": 16, "h": 16, "net": "SIG_TX"}],
+            },
+        ],
+    )
+    drc_bad = _run_node(
+        "const drc = require(process.argv[1]); console.log(JSON.stringify(drc.runDrc(process.argv[2], { placedOnly: true, edgeOverhangAllow: true })));",
+        str(DRC_JS),
+        str(pcb_bad),
+    )
+    bad_d014_refs = sorted(f["ref"] for f in drc_bad["findings"] if f["code"] == "D014" and f["level"] == "error")
+    assert bad_d014_refs == ["C1", "D1", "J97", "J98", "J99", "L1", "Q1", "R1", "U1"], bad_d014_refs
+
+
 # ---------------------------------------------------------------------------
 # 3. P1-6 & P2-2: Dense 41-pin QFN auto-split + <=32-pin untouched + multi-unit ATTR sync
 # ---------------------------------------------------------------------------
