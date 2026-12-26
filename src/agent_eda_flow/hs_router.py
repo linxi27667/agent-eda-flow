@@ -116,9 +116,12 @@ class DiffPairSpec:
 class LengthGroupSpec:
     name: str
     nets: tuple[str, ...]
-    max_skew_mil: float = 150.0
+    max_skew_mil: float | None = 150.0
     max_length_mil: float | None = None
     ref_net: str | None = None
+    timing_budget_ps: float | None = None
+    budget_source: str | None = None
+    diff_pairs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3819,70 +3822,695 @@ def route_priority_short_nets(
     return {"tracks": new_tracks, "vias": new_vias, "routed_nets": routed_nets, "nets": reports}
 
 
+_DDR_DQ_RE = re.compile(
+    r"^(?P<pref>(?:LP)?DDR\d*X?(?:_CH\d+)?(?:_[ABCD])?)_DQ(?P<bit>\d+)(?:_(?P<ch>CH[0-9A-D]+|[ABCD]))?$",
+    re.IGNORECASE,
+)
+_DDR_DM_RE = re.compile(
+    r"^(?P<pref>(?:LP)?DDR\d*X?(?:_CH\d+)?(?:_[ABCD])?)_(?:DM[I]?|DBI)(?P<idx>\d*)(?:_(?P<ch>CH[0-9A-D]+|[ABCD]))?$",
+    re.IGNORECASE,
+)
+_DDR_CA_SIG_RE = re.compile(
+    r"^(?P<pref>(?:LP)?DDR\d*X?(?:_CH\d+)?(?:_[ABCD])?)_(?P<sig>CA\d+|A\d+|CKE\d*|CS\d*(?:_?N)?)(?:_(?P<ch>CH[0-9A-D]+|[ABCD]))?$",
+    re.IGNORECASE,
+)
+_DDR_DQS_WCK_CORE_RE = re.compile(
+    r"^(?P<pref>(?:LP)?DDR\d*X?(?:_CH\d+)?(?:_[ABCD])?)_(?P<kind>R?DQS|WCK)(?P<idx>\d*)(?:_(?P<pol1>[PNTCB])|(?P<pol2>[PNTCB]))?$",
+    re.IGNORECASE,
+)
+_DDR_CLK_CORE_RE = re.compile(
+    r"^(?P<pref>(?:LP)?DDR\d*X?(?:_CH\d+)?(?:_[ABCD])?)_(?P<clk>CL?K\d*)(?:_(?P<pol1>[PNTCB])|(?P<pol2>[PNTCB]))?$",
+    re.IGNORECASE,
+)
+_DDR_TRAILING_CH_RE = re.compile(r"^(?P<stem>.+)_(?P<ch>CH[0-9A-D]+|[ABCD])$", re.IGNORECASE)
+
+
+def _ddr_chan_key(pref: str, ch: str) -> str:
+    p = pref.upper().rstrip("_")
+    c = (ch or "").upper().strip("_")
+    if not c:
+        return p
+    if p.endswith(f"_{c}"):
+        return p
+    return f"{p}_{c}"
+
+
+def _parse_ddr_net_catalog(net_names: list[str] | set[str]) -> list[dict[str, Any]]:
+    """Classify DDR/LPDDR4/LPDDR4X/LPDDR5 net names with full support for `_A/_B/_C/_D` and `_CH*` channel suffixes."""
+    cleaned = sorted({(raw or "").strip() for raw in net_names if (raw or "").strip()})
+
+    # Pass 1: discover unambiguous channel suffixes per prefix from DQ/DM/CA nets
+    known_channels_by_pref: dict[str, set[str]] = collections.defaultdict(set)
+    for s in cleaned:
+        for pat in (_DDR_DQ_RE, _DDR_DM_RE, _DDR_CA_SIG_RE):
+            m = pat.match(s)
+            if m:
+                pref = m.group("pref").upper().rstrip("_")
+                ch = (m.group("ch") or "").upper()
+                if ch:
+                    known_channels_by_pref[pref].add(ch)
+                break
+
+    def _split_known_channel(s: str) -> tuple[str, str]:
+        m_tail = _DDR_TRAILING_CH_RE.match(s)
+        if not m_tail:
+            return s, ""
+        stem, ch_u = m_tail.group("stem"), m_tail.group("ch").upper()
+        # Unambiguous channel token like `_CHA`, `_CH0`, `_A`, `_D` or matching observed channel for this prefix
+        if ch_u.startswith("CH") or ch_u in {"A", "D"}:
+            return stem, ch_u
+        for pref_k, ch_set in known_channels_by_pref.items():
+            if stem.upper().startswith(pref_k + "_") and ch_u in ch_set:
+                return stem, ch_u
+        return s, ""
+
+    parsed: list[dict[str, Any]] = []
+    for s in cleaned:
+        m_dq = _DDR_DQ_RE.match(s)
+        if m_dq:
+            bit = int(m_dq.group("bit"))
+            ck = _ddr_chan_key(m_dq.group("pref"), m_dq.group("ch") or "")
+            parsed.append(
+                {
+                    "net": s,
+                    "chan_key": ck,
+                    "role": "DQ",
+                    "byte_idx": bit // 8,
+                    "bit": bit,
+                    "pair_kind": "",
+                    "pair_idx": None,
+                    "polarity": "",
+                }
+            )
+            continue
+        m_dm = _DDR_DM_RE.match(s)
+        if m_dm:
+            b_idx = int(m_dm.group("idx")) if m_dm.group("idx") else 0
+            ck = _ddr_chan_key(m_dm.group("pref"), m_dm.group("ch") or "")
+            parsed.append(
+                {
+                    "net": s,
+                    "chan_key": ck,
+                    "role": "DM",
+                    "byte_idx": b_idx,
+                    "bit": None,
+                    "pair_kind": "",
+                    "pair_idx": b_idx,
+                    "polarity": "",
+                }
+            )
+            continue
+
+        stem, ch_suf = _split_known_channel(s)
+        m_dqs = _DDR_DQS_WCK_CORE_RE.match(stem)
+        if m_dqs and (m_dqs.group("pol1") or m_dqs.group("pol2") or ch_suf):
+            pol_raw = (m_dqs.group("pol1") or m_dqs.group("pol2") or "").upper()
+            # If no channel was split off, check if pol_raw was actually empty
+            b_idx = int(m_dqs.group("idx")) if m_dqs.group("idx") else 0
+            kind_u = m_dqs.group("kind").upper()
+            pol = "+" if pol_raw in {"P", "T", ""} else "-"
+            ck = _ddr_chan_key(m_dqs.group("pref"), ch_suf)
+            parsed.append(
+                {
+                    "net": s,
+                    "chan_key": ck,
+                    "role": "WCK" if kind_u == "WCK" else "DQS",
+                    "byte_idx": b_idx,
+                    "bit": None,
+                    "pair_kind": kind_u,
+                    "pair_idx": b_idx,
+                    "polarity": pol,
+                }
+            )
+            continue
+
+        m_clk = _DDR_CLK_CORE_RE.match(stem)
+        if m_clk:
+            pol_raw = (m_clk.group("pol1") or m_clk.group("pol2") or "").upper()
+            pol = "-" if pol_raw in {"N", "C", "B"} else "+"
+            ck = _ddr_chan_key(m_clk.group("pref"), ch_suf)
+            parsed.append(
+                {
+                    "net": s,
+                    "chan_key": ck,
+                    "role": "CLK",
+                    "byte_idx": None,
+                    "bit": None,
+                    "pair_kind": m_clk.group("clk").upper(),
+                    "pair_idx": 0,
+                    "polarity": pol,
+                }
+            )
+            continue
+
+        m_ca = _DDR_CA_SIG_RE.match(s)
+        if m_ca:
+            ck = _ddr_chan_key(m_ca.group("pref"), m_ca.group("ch") or "")
+            parsed.append(
+                {
+                    "net": s,
+                    "chan_key": ck,
+                    "role": "CA",
+                    "byte_idx": None,
+                    "bit": None,
+                    "pair_kind": "",
+                    "pair_idx": None,
+                    "polarity": "",
+                }
+            )
+            continue
+    return parsed
+
+
 def build_lpddr4_length_groups(
     net_names: list[str] | set[str],
     *,
     byte_skew_mil: float = 25.0,
     ca_skew_mil: float = 25.0,
+    include_diff_pairs: bool = False,
 ) -> list[LengthGroupSpec]:
-    """Auto-partition 16-bit (or 32-bit) LPDDR4 nets into Byte-lane and CLK+CA length-matching groups."""
-    byte_buckets: dict[tuple[str, int], list[str]] = collections.defaultdict(list)
-    ca_buckets: dict[str, list[str]] = collections.defaultdict(list)
-    dq_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DQ(\d+)$", re.IGNORECASE)
-    dqs_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DQS(\d*)(?:_[PNTC]|[PNTC])$", re.IGNORECASE)
-    dm_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)DM[I]?(\d*)$", re.IGNORECASE)
-    ca_re = re.compile(r"^((?:LP)?DDR\d*_(?:CH\d+_)?)((?:CL?K\d*(?:_[PNTC]|[PNTC])?)|(?:CA\d+))$", re.IGNORECASE)
+    """Auto-partition 16/32/64-bit LPDDR4/LPDDR4X/LPDDR5 nets into Byte-lane and CLK+CA length-matching groups.
 
-    for raw in sorted(set(net_names)):
-        s = (raw or "").strip()
-        if not s:
-            continue
-        m_dq = dq_re.match(s)
-        if m_dq:
-            pref = m_dq.group(1).upper().rstrip("_")
-            byte_buckets[(pref, int(m_dq.group(2)) // 8)].append(s)
-            continue
-        m_dqs = dqs_re.match(s)
-        if m_dqs:
-            pref = m_dqs.group(1).upper().rstrip("_")
-            b_idx = int(m_dqs.group(2)) if m_dqs.group(2) else 0
-            byte_buckets[(pref, b_idx)].append(s)
-            continue
-        m_dm = dm_re.match(s)
-        if m_dm:
-            pref = m_dm.group(1).upper().rstrip("_")
-            b_idx = int(m_dm.group(2)) if m_dm.group(2) else 0
-            byte_buckets[(pref, b_idx)].append(s)
-            continue
-        m_ca = ca_re.match(s)
-        if m_ca:
-            pref = m_ca.group(1).upper().rstrip("_")
-            ca_buckets[pref].append(s)
+    Supports both classic prefixes (`LPDDR4_DQ0`, `LPDDR4_DQS0_P`, `LPDDR4_CH0_DQ0`) and channel-suffixed
+    names (`LPDDR4_CH0_DQ8_B`, `DDR_DQ0_A`, `DDR_DQS0_P_A`, `LPDDR4_CH0_DQS0P_A`, `DDR_WCK0_P_A`, `LPDDR4_CH0_CK_A`/`CKB_A`).
+    """
+    classified = _parse_ddr_net_catalog(net_names)
+    byte_buckets: dict[tuple[str, int], list[dict[str, Any]]] = collections.defaultdict(list)
+    ca_buckets: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+    for entry in classified:
+        if entry["role"] in {"DQ", "DM", "DQS", "WCK"}:
+            byte_buckets[(entry["chan_key"], int(entry["byte_idx"]))].append(entry)
+        elif entry["role"] in {"CLK", "CA"}:
+            ca_buckets[entry["chan_key"]].append(entry)
 
     groups: list[LengthGroupSpec] = []
-    for (pref, b_idx), bnets in sorted(byte_buckets.items()):
+    for (chan_key, b_idx), entries in sorted(byte_buckets.items()):
+        bnets = [e["net"] for e in entries]
         if len(bnets) >= 2:
-            dqs_ref = next((n for n in bnets if "DQS" in n.upper() and (n.upper().endswith(("_P", "_T", "P", "T")))), None)
+            dqs_ref = next(
+                (e["net"] for e in entries if e["role"] in {"DQS", "WCK"} and e["polarity"] == "+"),
+                None,
+            )
+            dp_list: tuple[tuple[str, str], ...] = ()
+            if include_diff_pairs:
+                pair_map: dict[tuple[str, int], dict[str, str]] = collections.defaultdict(dict)
+                for e in entries:
+                    if e["role"] in {"DQS", "WCK"} and e["polarity"] in {"+", "-"}:
+                        pair_map[(e["pair_kind"], int(e["pair_idx"] or 0))][e["polarity"]] = e["net"]
+                dp_list = tuple(
+                    (legs["+"], legs["-"])
+                    for _k, legs in sorted(pair_map.items())
+                    if "+" in legs and "-" in legs
+                )
             groups.append(
                 LengthGroupSpec(
-                    name=f"{pref}_BYTE{b_idx}",
+                    name=f"{chan_key}_BYTE{b_idx}",
                     nets=tuple(bnets),
                     max_skew_mil=byte_skew_mil,
                     ref_net=dqs_ref,
+                    diff_pairs=dp_list,
                 )
             )
-    for pref, cnets in sorted(ca_buckets.items()):
+    for chan_key, entries in sorted(ca_buckets.items()):
+        cnets = [e["net"] for e in entries]
         if len(cnets) >= 2:
-            clk_ref = next((n for n in cnets if ("CLK" in n.upper() or "CK" in n.upper()) and (n.upper().endswith(("_P", "_T", "P", "T")))), None)
+            clk_ref = next(
+                (e["net"] for e in entries if e["role"] == "CLK" and e["polarity"] == "+"),
+                None,
+            )
+            dp_list_ca: tuple[tuple[str, str], ...] = ()
+            if include_diff_pairs:
+                clk_legs: dict[str, dict[str, str]] = collections.defaultdict(dict)
+                for e in entries:
+                    if e["role"] == "CLK" and e["polarity"] in {"+", "-"}:
+                        clk_legs[e["pair_kind"]][e["polarity"]] = e["net"]
+                dp_list_ca = tuple(
+                    (legs["+"], legs["-"])
+                    for _k, legs in sorted(clk_legs.items())
+                    if "+" in legs and "-" in legs
+                )
             groups.append(
                 LengthGroupSpec(
-                    name=f"{pref}_CA_CLK",
+                    name=f"{chan_key}_CA_CLK",
                     nets=tuple(cnets),
                     max_skew_mil=ca_skew_mil,
                     ref_net=clk_ref,
+                    diff_pairs=dp_list_ca,
                 )
             )
     return groups
+
+
+def _verify_net_connected_full(
+    pcb: ParsedPcb,
+    net: str,
+    tracks: list[Any],
+    vias: list[Any],
+) -> tuple[bool, str, int]:
+    """Verify full end-to-end copper connectivity across pads, tracks, vias, footprint_vias, and pours.
+
+    Returns `(connected, status_reason, track_count)`:
+      - When `pcb.components` defines >=2 pads on `net`: verifies ALL pads are in one copper connected component
+        across `tracks`, `vias`, `pcb.footprint_vias`, `pcb.pours`, and `pcb.fills`.
+      - When `pcb.components` defines 1 pad on `net`: flags incomplete (`single_pad_net` or `missing_tracks`).
+      - When `pcb.components` has 0 pads on `net` (synthetic track-only fixtures): requires >=1 track AND a single
+        connected copper component across all tracks+vias on `net`.
+    """
+    pads = [p for c in pcb.components.values() for p in c.pads if p.net == net]
+    nt = [t for t in tracks if t.net == net]
+    nv = [v for v in vias if v.net == net] + [fv for fv in pcb.footprint_vias if fv.net == net]
+    npours = [pr for pr in (*pcb.pours, *pcb.fills) if pr.net == net and len(pr.polygon) >= 3]
+
+    if len(pads) < 2:
+        if not nt:
+            return False, "missing_tracks", 0
+        if len(nt) == 1:
+            return True, "synthetic_connected", 1
+        # Verify synthetic track segments + vias form a single connected component
+        n_nodes = len(nt) + len(nv)
+        par = list(range(n_nodes))
+
+        def _fs(a: int) -> int:
+            while par[a] != a:
+                par[a] = par[par[a]]
+                a = par[a]
+            return a
+
+        def _us(a: int, b: int) -> None:
+            ra, rb = _fs(a), _fs(b)
+            if ra != rb:
+                par[ra] = rb
+
+        v_off_s = len(nt)
+        for i, ta in enumerate(nt):
+            ax1, ax2 = (ta.x1, ta.x2) if ta.x1 <= ta.x2 else (ta.x2, ta.x1)
+            ay1, ay2 = (ta.y1, ta.y2) if ta.y1 <= ta.y2 else (ta.y2, ta.y1)
+            for j in range(i + 1, len(nt)):
+                tb = nt[j]
+                if tb.layer_id != ta.layer_id:
+                    continue
+                tol = max(2.0, 0.5 * (ta.width + tb.width) + 0.5)
+                bx1, bx2 = (tb.x1, tb.x2) if tb.x1 <= tb.x2 else (tb.x2, tb.x1)
+                by1, by2 = (tb.y1, tb.y2) if tb.y1 <= tb.y2 else (tb.y2, tb.y1)
+                if ax2 + tol < bx1 or bx2 + tol < ax1 or ay2 + tol < by1 or by2 + tol < ay1:
+                    continue
+                if _seg_to_seg_dist(ta.x1, ta.y1, ta.x2, ta.y2, tb.x1, tb.y1, tb.x2, tb.y2) <= tol:
+                    _us(i, j)
+            for vi, vv in enumerate(nv):
+                tol_v = max(2.0, vv.via_d * 0.5 + ta.width * 0.5 + 0.5)
+                if _seg_to_point_dist(ta.x1, ta.y1, ta.x2, ta.y2, vv.x, vv.y) <= tol_v:
+                    _us(i, v_off_s + vi)
+        r0 = _fs(0)
+        if all(_fs(i) == r0 for i in range(1, len(nt))):
+            return True, "synthetic_connected", len(nt)
+        return False, "disconnected_segments", len(nt)
+
+    if not nt and not npours and not nv:
+        return False, "missing_tracks", 0
+
+    n_pads = len(pads)
+    t_off = n_pads
+    v_off = t_off + len(nt)
+    p_off = v_off + len(nv)
+    n_nodes = p_off + len(npours)
+    par = list(range(n_nodes))
+
+    def _f(a: int) -> int:
+        while par[a] != a:
+            par[a] = par[par[a]]
+            a = par[a]
+        return a
+
+    def _u(a: int, b: int) -> None:
+        ra, rb = _f(a), _f(b)
+        if ra != rb:
+            par[ra] = rb
+
+    # 1. Track-to-track on same copper layer (covers both endpoints and T-junctions)
+    t_bboxes = [
+        (
+            min(t.x1, t.x2),
+            min(t.y1, t.y2),
+            max(t.x1, t.x2),
+            max(t.y1, t.y2),
+        )
+        for t in nt
+    ]
+    for i, ta in enumerate(nt):
+        ax1, ay1, ax2, ay2 = t_bboxes[i]
+        for j in range(i + 1, len(nt)):
+            tb = nt[j]
+            if tb.layer_id != ta.layer_id:
+                continue
+            tol = max(2.0, 0.5 * (ta.width + tb.width) + 0.5)
+            bx1, by1, bx2, by2 = t_bboxes[j]
+            if ax2 + tol < bx1 or bx2 + tol < ax1 or ay2 + tol < by1 or by2 + tol < ay1:
+                continue
+            if _seg_to_seg_dist(ta.x1, ta.y1, ta.x2, ta.y2, tb.x1, tb.y1, tb.x2, tb.y2) <= tol:
+                _u(t_off + i, t_off + j)
+
+        # 2. Track-to-via
+        for vi, vv in enumerate(nv):
+            tol_v = max(2.0, vv.via_d * 0.5 + ta.width * 0.5 + 0.5)
+            if vv.x < ax1 - tol_v or vv.x > ax2 + tol_v or vv.y < ay1 - tol_v or vv.y > ay2 + tol_v:
+                continue
+            if _seg_to_point_dist(ta.x1, ta.y1, ta.x2, ta.y2, vv.x, vv.y) <= tol_v:
+                _u(t_off + i, v_off + vi)
+
+        # 3. Track-to-pad
+        for pi, pp in enumerate(pads):
+            if pp.layer_id not in {ta.layer_id, 12}:
+                continue
+            tol_p = max(1.5, ta.width * 0.5 + 1.0)
+            px1, py1 = pp.x - pp.width * 0.5, pp.y - pp.height * 0.5
+            px2, py2 = pp.x + pp.width * 0.5, pp.y + pp.height * 0.5
+            if ax2 + tol_p < px1 or px2 + tol_p < ax1 or ay2 + tol_p < py1 or py2 + tol_p < ay1:
+                continue
+            if _seg_to_rect_dist(ta.x1, ta.y1, ta.x2, ta.y2, px1, py1, px2, py2) <= tol_p:
+                _u(pi, t_off + i)
+
+    # 4. Via-to-pad and via-to-via
+    for pi, pp in enumerate(pads):
+        px1, py1 = pp.x - pp.width * 0.5, pp.y - pp.height * 0.5
+        px2, py2 = pp.x + pp.width * 0.5, pp.y + pp.height * 0.5
+        for vi, vv in enumerate(nv):
+            if _point_to_rect_dist(vv.x, vv.y, px1, py1, px2, py2) <= vv.via_d * 0.5 + 1.5:
+                _u(pi, v_off + vi)
+    for vi in range(len(nv)):
+        va = nv[vi]
+        for vj in range(vi + 1, len(nv)):
+            vb = nv[vj]
+            if math.hypot(va.x - vb.x, va.y - vb.y) <= 0.5 * (va.via_d + vb.via_d) + 1.0:
+                _u(v_off + vi, v_off + vj)
+
+    # 5. Pad-to-pad direct overlap on compatible layers
+    for i in range(n_pads):
+        pa = pads[i]
+        ax1, ay1, ax2, ay2 = pa.x - pa.width * 0.5, pa.y - pa.height * 0.5, pa.x + pa.width * 0.5, pa.y + pa.height * 0.5
+        for j in range(i + 1, n_pads):
+            pb = pads[j]
+            if pa.layer_id != pb.layer_id and 12 not in {pa.layer_id, pb.layer_id}:
+                continue
+            bx1, by1, bx2, by2 = pb.x - pb.width * 0.5, pb.y - pb.height * 0.5, pb.x + pb.width * 0.5, pb.y + pb.height * 0.5
+            if ax1 <= bx2 + 1.0 and bx1 <= ax2 + 1.0 and ay1 <= by2 + 1.0 and by1 <= ay2 + 1.0:
+                _u(i, j)
+
+    # 6. Copper pours / fills on matching layer
+    for qi, pr in enumerate(npours):
+        pr_lid = int(pr.layer_id)
+        pr_x1, pr_y1, pr_x2, pr_y2 = pr.bbox
+        for pi, pp in enumerate(pads):
+            if pp.layer_id not in {pr_lid, 12}:
+                continue
+            margin = max(pp.width, pp.height) * 0.5 + 2.0
+            if pr_x1 - margin <= pp.x <= pr_x2 + margin and pr_y1 - margin <= pp.y <= pr_y2 + margin:
+                if point_in_polygon(pp.x, pp.y, pr.polygon, eps=margin):
+                    _u(pi, p_off + qi)
+        for vi, vv in enumerate(nv):
+            margin_v = vv.via_d * 0.5 + 2.0
+            if pr_x1 - margin_v <= vv.x <= pr_x2 + margin_v and pr_y1 - margin_v <= vv.y <= pr_y2 + margin_v:
+                if point_in_polygon(vv.x, vv.y, pr.polygon, eps=margin_v):
+                    _u(v_off + vi, p_off + qi)
+        for ti, ta in enumerate(nt):
+            if ta.layer_id != pr_lid:
+                continue
+            if point_in_polygon(ta.x1, ta.y1, pr.polygon, eps=ta.width * 0.5 + 1.0) or point_in_polygon(
+                ta.x2, ta.y2, pr.polygon, eps=ta.width * 0.5 + 1.0
+            ):
+                _u(t_off + ti, p_off + qi)
+
+    r0 = _f(0)
+    if all(_f(i) == r0 for i in range(1, n_pads)):
+        return True, "connected", len(nt)
+    if not nt:
+        return False, "missing_tracks", 0
+    return False, "disconnected_pads", len(nt)
+
+
+def audit_ddr_byte_groups(
+    pcb_or_nets: ParsedPcb | list[str] | set[str],
+    expected_groups: dict[str, list[str] | tuple[str, ...]] | list[LengthGroupSpec] | list[dict[str, Any]] | None = None,
+    *,
+    tracks: list[Any] | None = None,
+    vias: list[Any] | None = None,
+    connected_nets: set[str] | None = None,
+) -> dict[str, Any]:
+    """Audit LPDDR4/LPDDR4X/LPDDR5 byte-lane DQ/DM/DQS pair completeness and three-column reconciliation.
+
+    Explicitly intercepts half-DQS (or half-WCK) states such as retaining only `DQS1N` while `DQS1P` is
+    missing from either the recognized netlist or end-to-end connected copper, and outputs:
+      - `planned_members`
+      - `recognized_members`
+      - `connected_members`
+      - exact diffs (`planned_minus_recognized`, `recognized_minus_planned`, `recognized_minus_connected`, `planned_minus_connected`).
+    """
+    is_pcb = isinstance(pcb_or_nets, ParsedPcb)
+    if is_pcb:
+        pcb = pcb_or_nets
+        all_nets: set[str] = set(pcb.nets)
+        for c in pcb.components.values():
+            for p in c.pads:
+                if p.net:
+                    all_nets.add(p.net)
+        use_tracks = list(tracks) if tracks is not None else list(pcb.tracks)
+        use_vias = list(vias) if vias is not None else list(pcb.vias)
+    else:
+        pcb = None
+        all_nets = {(n or "").strip() for n in pcb_or_nets if (n or "").strip()}
+        use_tracks = []
+        use_vias = []
+
+    classified = _parse_ddr_net_catalog(all_nets)
+    byte_entries: dict[tuple[str, int], list[dict[str, Any]]] = collections.defaultdict(list)
+    for e in classified:
+        if e["role"] in {"DQ", "DM", "DQS", "WCK"}:
+            byte_entries[(e["chan_key"], int(e["byte_idx"]))].append(e)
+
+    # Normalize explicit expected_groups if supplied
+    expected_map: dict[str, list[str]] = {}
+    if expected_groups is not None:
+        if isinstance(expected_groups, dict):
+            for gk, gnets in expected_groups.items():
+                expected_map[str(gk)] = list(dict.fromkeys(str(n).strip() for n in gnets if str(n).strip()))
+        else:
+            for item in expected_groups:
+                if isinstance(item, LengthGroupSpec):
+                    expected_map[item.name] = list(dict.fromkeys(item.nets))
+                elif isinstance(item, dict) and item.get("name"):
+                    expected_map[str(item["name"])] = list(
+                        dict.fromkeys(str(n).strip() for n in (item.get("nets") or []) if str(n).strip())
+                    )
+
+    conn_cache: dict[str, bool] = {}
+
+    def _is_connected(net_name: str) -> bool:
+        if net_name in conn_cache:
+            return conn_cache[net_name]
+        if connected_nets is not None:
+            ok_c = net_name in connected_nets
+        elif pcb is not None:
+            ok_c, _rsn, _tc = _verify_net_connected_full(pcb, net_name, use_tracks, use_vias)
+        else:
+            ok_c = False
+        conn_cache[net_name] = ok_c
+        return ok_c
+
+    connectivity_checked = (pcb is not None) or (connected_nets is not None)
+
+    group_reports: list[dict[str, Any]] = []
+    all_half_dqs: list[dict[str, Any]] = []
+    all_planned: list[str] = []
+    all_recognized: list[str] = []
+    all_connected: list[str] = []
+
+    # Collect all group keys (discovered byte lanes + any unmatched expected_groups keys)
+    discovered_by_name = {f"{ck}_BYTE{b_idx}": (ck, b_idx, entries) for (ck, b_idx), entries in sorted(byte_entries.items())}
+    matched_expected_keys: set[str] = set()
+
+    for gname, (chan_key, b_idx, entries) in discovered_by_name.items():
+        rec_nets = sorted({e["net"] for e in entries})
+        # Find matching expected group (exact name match or channel-level super-group like `LPDDR4_CH0_A`)
+        planned_nets: list[str]
+        if gname in expected_map:
+            planned_nets = list(expected_map[gname])
+            matched_expected_keys.add(gname)
+        elif chan_key in expected_map:
+            # Slice channel-level planned nets relevant to this byte or unmatched channel nets
+            matched_expected_keys.add(chan_key)
+            chan_planned_parsed = _parse_ddr_net_catalog(expected_map[chan_key])
+            planned_nets = sorted(
+                {
+                    e["net"]
+                    for e in chan_planned_parsed
+                    if e["role"] in {"DQ", "DM", "DQS", "WCK"} and int(e["byte_idx"]) == b_idx
+                }
+            )
+            if not planned_nets:
+                planned_nets = list(rec_nets)
+        else:
+            planned_nets = list(rec_nets)
+
+        conn_nets = sorted(n for n in rec_nets if _is_connected(n)) if connectivity_checked else []
+
+        # Inspect DQ bits, DM/DBI presence, and DQS/WCK differential pair completeness
+        dq_bits = sorted({int(e["bit"]) for e in entries if e["role"] == "DQ"})
+        expected_dq_bits = list(range(b_idx * 8, b_idx * 8 + 8))
+        missing_dq_bits = [b for b in expected_dq_bits if b not in dq_bits]
+        dm_nets = sorted({e["net"] for e in entries if e["role"] == "DM"})
+
+        pair_legs: dict[tuple[str, int], dict[str, str]] = collections.defaultdict(dict)
+        for e in entries:
+            if e["role"] in {"DQS", "WCK"} and e["polarity"] in {"+", "-"}:
+                pair_legs[(e["pair_kind"], int(e["pair_idx"] or 0))][e["polarity"]] = e["net"]
+
+        half_dqs_violations: list[dict[str, Any]] = []
+        dqs_both_disconnected = False
+        if not pair_legs:
+            half_dqs_violations.append(
+                {
+                    "group": gname,
+                    "pair": f"DQS{b_idx}",
+                    "scope": "recognized",
+                    "present_leg": None,
+                    "missing_leg": f"DQS{b_idx}_P/N",
+                    "reason": "missing_dqs_pair",
+                }
+            )
+        else:
+            for (pkind, pidx), legs in sorted(pair_legs.items()):
+                p_net = legs.get("+")
+                n_net = legs.get("-")
+                if not (p_net and n_net):
+                    present = p_net or n_net
+                    missing_pol = "N" if p_net else "P"
+                    half_dqs_violations.append(
+                        {
+                            "group": gname,
+                            "pair": f"{pkind}{pidx}",
+                            "scope": "recognized",
+                            "present_leg": present,
+                            "missing_leg": f"{pkind}{pidx}_{missing_pol}",
+                            "reason": "half_dqs_recognized",
+                        }
+                    )
+                elif connectivity_checked:
+                    p_ok = p_net in conn_nets
+                    n_ok = n_net in conn_nets
+                    if p_ok != n_ok:
+                        half_dqs_violations.append(
+                            {
+                                "group": gname,
+                                "pair": f"{pkind}{pidx}",
+                                "scope": "connected",
+                                "present_leg": p_net if p_ok else n_net,
+                                "missing_leg": n_net if p_ok else p_net,
+                                "reason": "half_dqs_connected",
+                            }
+                        )
+                    elif not p_ok and not n_ok:
+                        dqs_both_disconnected = True
+
+        all_half_dqs.extend(half_dqs_violations)
+
+        planned_set = set(planned_nets)
+        rec_set = set(rec_nets)
+        conn_set = set(conn_nets)
+        diffs = {
+            "planned_minus_recognized": sorted(planned_set - rec_set),
+            "recognized_minus_planned": sorted(rec_set - planned_set),
+            "recognized_minus_connected": sorted(rec_set - conn_set) if connectivity_checked else [],
+            "planned_minus_connected": sorted(planned_set - conn_set) if connectivity_checked else [],
+        }
+
+        dqs_pair_complete = (len(half_dqs_violations) == 0) and (not dqs_both_disconnected)
+        is_complete = (
+            dqs_pair_complete
+            and not missing_dq_bits
+            and not diffs["planned_minus_recognized"]
+            and (not connectivity_checked or (not diffs["recognized_minus_connected"] and not diffs["planned_minus_connected"]))
+        )
+        status = "PASS" if is_complete else "INCOMPLETE"
+
+        group_reports.append(
+            {
+                "group": gname,
+                "channel": chan_key,
+                "byte_index": b_idx,
+                "status": status,
+                "ok": status == "PASS",
+                "dqs_pair_complete": dqs_pair_complete,
+                "dm_present": bool(dm_nets),
+                "dm_nets": dm_nets,
+                "dq_count": len(dq_bits),
+                "missing_dq_bits": missing_dq_bits,
+                "half_dqs_violations": half_dqs_violations,
+                "planned_members": sorted(planned_set),
+                "recognized_members": rec_nets,
+                "connected_members": conn_nets,
+                "diffs": diffs,
+            }
+        )
+        all_planned.extend(planned_set)
+        all_recognized.extend(rec_nets)
+        all_connected.extend(conn_nets)
+
+    # Include any expected_groups entries that matched zero discovered DDR byte groups
+    for gk, gnets in sorted(expected_map.items()):
+        if gk in matched_expected_keys:
+            continue
+        p_set = set(gnets)
+        r_set = p_set & all_nets
+        c_set = {n for n in r_set if _is_connected(n)} if connectivity_checked else set()
+        group_reports.append(
+            {
+                "group": gk,
+                "channel": gk,
+                "byte_index": None,
+                "status": "INCOMPLETE",
+                "ok": False,
+                "dqs_pair_complete": False,
+                "dm_present": False,
+                "dm_nets": [],
+                "dq_count": 0,
+                "missing_dq_bits": [],
+                "half_dqs_violations": [],
+                "planned_members": sorted(p_set),
+                "recognized_members": sorted(r_set),
+                "connected_members": sorted(c_set),
+                "diffs": {
+                    "planned_minus_recognized": sorted(p_set - r_set),
+                    "recognized_minus_planned": [],
+                    "recognized_minus_connected": sorted(r_set - c_set) if connectivity_checked else [],
+                    "planned_minus_connected": sorted(p_set - c_set) if connectivity_checked else [],
+                },
+            }
+        )
+        all_planned.extend(p_set)
+        all_recognized.extend(r_set)
+        all_connected.extend(c_set)
+
+    tot_p = sorted(set(all_planned))
+    tot_r = sorted(set(all_recognized))
+    tot_c = sorted(set(all_connected))
+    return {
+        "ok": bool(group_reports) and all(g["ok"] for g in group_reports),
+        "connectivity_checked": connectivity_checked,
+        "byte_group_count": len(group_reports),
+        "passing_groups": sum(1 for g in group_reports if g["ok"]),
+        "incomplete_groups": sum(1 for g in group_reports if not g["ok"]),
+        "half_dqs_violations": all_half_dqs,
+        "planned_members": tot_p,
+        "recognized_members": tot_r,
+        "connected_members": tot_c,
+        "diffs": {
+            "planned_minus_recognized": sorted(set(tot_p) - set(tot_r)),
+            "recognized_minus_planned": sorted(set(tot_r) - set(tot_p)),
+            "recognized_minus_connected": sorted(set(tot_r) - set(tot_c)) if connectivity_checked else [],
+            "planned_minus_connected": sorted(set(tot_p) - set(tot_c)) if connectivity_checked else [],
+        },
+        "groups": group_reports,
+    }
 
 
 def _meander_coupled_pair_common_mode(
@@ -4150,6 +4778,36 @@ def tune_coupled_diff_pair_common_mode(
     return cur_tracks, total_added
 
 
+def _pair_is_physically_coupled(tracks_list: list[TrackSpec], pos_n: str, neg_n: str) -> bool:
+    """Return True if `pos_n` and `neg_n` have any parallel edge-coupled segment pair (pitch <= 32 mil)."""
+    p_segs = [t for t in tracks_list if t.net == pos_n]
+    n_segs = [t for t in tracks_list if t.net == neg_n]
+    for sp in p_segs:
+        lp = math.hypot(sp.x2 - sp.x1, sp.y2 - sp.y1)
+        if lp < 25.0:
+            continue
+        ux, uy = (sp.x2 - sp.x1) / lp, (sp.y2 - sp.y1) / lp
+        nx, ny = -uy, ux
+        lat_p = sp.x1 * nx + sp.y1 * ny
+        sp0, sp1 = sp.x1 * ux + sp.y1 * uy, sp.x2 * ux + sp.y2 * uy
+        for sn in n_segs:
+            if sn.layer_id != sp.layer_id:
+                continue
+            ln = math.hypot(sn.x2 - sn.x1, sn.y2 - sn.y1)
+            if ln < 25.0:
+                continue
+            if abs(ux * (sn.x2 - sn.x1) / ln + uy * (sn.y2 - sn.y1) / ln) < 0.99:
+                continue
+            pp = abs(lat_p - (sn.x1 * nx + sn.y1 * ny))
+            if not (0.5 * (sp.width + sn.width) + 1.5 <= pp <= 32.0):
+                continue
+            sn0_r, sn1_r = sn.x1 * ux + sn.y1 * uy, sn.x2 * ux + sn.y2 * uy
+            ov = min(sp1, max(sn0_r, sn1_r)) - max(sp0, min(sn0_r, sn1_r))
+            if ov >= 25.0:
+                return True
+    return False
+
+
 def tune_length_groups(
     pcb: ParsedPcb,
     tracks: list[TrackSpec],
@@ -4157,58 +4815,208 @@ def tune_length_groups(
     groups: list[LengthGroupSpec],
     *,
     clearance_mil: float = 5.0,
+    declared_diff_pairs: list[tuple[str, str]] | set[tuple[str, str]] | None = None,
 ) -> tuple[list[TrackSpec], list[dict[str, Any]]]:
     """Insert collision-free `135°` multi-wave meanders to equalize high-speed parallel bus & inter-pair MIPI/DDR length groups.
 
-    Automatically detects coupled differential pairs (`P/N`, `DP/DN`, etc.) inside a length group and
-    tunes them with **common-mode coupled twin-track trombones** so inter-pair skew converges without
-    reducing differential coupling or introducing intra-pair skew!
+    Enforces strict completeness, budget, and differential-pair integrity gates:
+      - Pre-validates EVERY declared group member for real end-to-end copper connectivity across pads, tracks,
+        vias, `pcb.footprint_vias`, and `pcb.pours`. If any member is missing or disconnected (stub/open),
+        marks `status="INCOMPLETE"`, `converged=False`, and leaves copper 100% untouched.
+      - Distinguishes 4 explicit statuses: `PASS`, `FAIL`, `INCOMPLETE`, `UNMEASURED` (`converged=True` ONLY for `PASS`).
+      - Never silently splits a declared/locked/physically-coupled differential pair into single-ended meanders
+        if common-mode coupled trombone tuning fails.
     """
     if not groups:
         return tracks, []
 
     cur_tracks = list(tracks)
     reports: list[dict[str, Any]] = []
+    global_dp_set: set[tuple[str, str]] = {
+        (str(a).strip().upper(), str(b).strip().upper()) for a, b in (declared_diff_pairs or ())
+    }
+    global_dp_set |= {(b, a) for a, b in list(global_dp_set)}
 
     def _net_len(tracks_list: list[TrackSpec], net_k: str) -> float:
         return sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in tracks_list if t.net == net_k)
 
-    def _discover_group_diff_pairs(net_list: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    def _discover_group_diff_pairs(
+        net_list: list[str],
+        explicit_pairs: tuple[tuple[str, str], ...],
+    ) -> tuple[list[tuple[str, str, bool]], list[str]]:
         net_set_u = {n.upper(): n for n in net_list}
         paired: set[str] = set()
-        dp_out: list[tuple[str, str]] = []
+        dp_out: list[tuple[str, str, bool]] = []
+
+        # 1. Explicit group or caller-declared diff pairs first
+        for a, b in explicit_pairs:
+            na = net_set_u.get(a.upper())
+            nb = net_set_u.get(b.upper())
+            if na and nb and na != nb and na not in paired and nb not in paired:
+                dp_out.append((na, nb, True))
+                paired.add(na)
+                paired.add(nb)
+
+        # 2. Pattern-matched pairs (classic suffixes + channel-suffixed DDR DQS/WCK/CK pairs)
+        ext_suffix_pairs: list[tuple[str, str]] = [
+            *DIFF_SUFFIX_PAIRS,
+            ("_T", "_C"),
+            ("T", "C"),
+            ("CK", "CKB"),
+        ]
         for n in net_list:
             if n in paired:
                 continue
             nu = n.upper()
-            for s_pos, s_neg in DIFF_SUFFIX_PAIRS:
-                if nu.endswith(s_pos):
-                    mate_u = nu[: len(nu) - len(s_pos)] + s_neg
-                    mate = net_set_u.get(mate_u)
-                    if mate and mate != n and mate not in paired:
-                        dp_out.append((n, mate))
-                        paired.add(n)
-                        paired.add(mate)
-                        break
+            # Check trailing channel suffix variant (e.g. `_DQS0P_A` / `_DQS0N_A`, `_DQS0_P_A` / `_DQS0_N_A`, `_CK_A` / `_CKB_A`)
+            ch_m = _DDR_TRAILING_CH_RE.match(nu)
+            candidates_to_try = [(nu, "")]
+            if ch_m:
+                candidates_to_try.append((ch_m.group("stem"), f"_{ch_m.group('ch')}"))
+            found = False
+            for stem_u, tail_u in candidates_to_try:
+                for s_pos, s_neg in ext_suffix_pairs:
+                    if stem_u.endswith(s_pos):
+                        mate_u = stem_u[: len(stem_u) - len(s_pos)] + s_neg + tail_u
+                        mate = net_set_u.get(mate_u)
+                        if mate and mate != n and mate not in paired:
+                            is_explicit = (nu, mate_u) in global_dp_set
+                            dp_out.append((n, mate, is_explicit))
+                            paired.add(n)
+                            paired.add(mate)
+                            found = True
+                            break
+                if found:
+                    break
         singles = [n for n in net_list if n not in paired]
         return dp_out, singles
 
+    def _worst_member(lens_map: dict[str, float], max_len_limit: float | None) -> str | None:
+        if not lens_map:
+            return None
+        if max_len_limit is not None:
+            over = [(v - max_len_limit, k) for k, v in lens_map.items() if v > max_len_limit]
+            if over:
+                return max(over)[1]
+        # Shortest trace drives the deficit/spread relative to longest trace
+        return min(lens_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
     for grp in groups:
-        grp_nets = [n for n in grp.nets if any(t.net == n for t in cur_tracks)]
-        if len(grp_nets) < 2:
+        declared_nets = list(dict.fromkeys(grp.nets))
+        if not declared_nets:
             continue
 
-        lens_before = {n: _net_len(cur_tracks, n) for n in grp_nets}
-        old_spread = max(lens_before.values()) - min(lens_before.values())
-        if old_spread <= grp.max_skew_mil:
+        present_nets: list[str] = []
+        connected_nets: list[str] = []
+        missing_nets: list[str] = []
+        disconnected_nets: list[str] = []
+        conn_reasons: dict[str, str] = {}
+
+        for n in declared_nets:
+            ok_conn, rsn, tc = _verify_net_connected_full(pcb, n, cur_tracks, vias)
+            conn_reasons[n] = rsn
+            if tc > 0:
+                present_nets.append(n)
+            if ok_conn:
+                connected_nets.append(n)
+            elif rsn == "missing_tracks":
+                missing_nets.append(n)
+            else:
+                disconnected_nets.append(n)
+
+        incomplete_nets = [n for n in declared_nets if n in set(missing_nets) or n in set(disconnected_nets)]
+        lens_present = {n: _net_len(cur_tracks, n) for n in present_nets}
+        old_spread_present = (max(lens_present.values()) - min(lens_present.values())) if len(lens_present) >= 2 else 0.0
+        min_present_mm = round(min(lens_present.values()) * MIL_TO_MM, 2) if lens_present else 0.0
+        max_present_mm = round(max(lens_present.values()) * MIL_TO_MM, 2) if lens_present else 0.0
+
+        # Gate 1: Completeness gate — missing or disconnected members MUST mark INCOMPLETE & leave copper untouched!
+        if len(declared_nets) < 2 or incomplete_nets:
+            worst = missing_nets[0] if missing_nets else (disconnected_nets[0] if disconnected_nets else declared_nets[0])
             reports.append(
                 {
                     "group": grp.name,
+                    "status": "INCOMPLETE",
+                    "converged": False,
+                    "planned_count": len(declared_nets),
+                    "net_count": len(present_nets),
+                    "connected_count": len(connected_nets),
+                    "missing_nets": missing_nets,
+                    "disconnected_nets": disconnected_nets,
+                    "incomplete_nets": incomplete_nets,
+                    "worst_member": worst,
+                    "old_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
+                    "new_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
+                    "new_spread_mil": round(old_spread_present, 2),
+                    "min_mm": min_present_mm,
+                    "max_mm": max_present_mm,
+                    "tuned_nets": 0,
+                    "coupled_pairs_tuned": 0,
+                    "reason": "insufficient_group_members" if len(declared_nets) < 2 else "missing_or_disconnected_members",
+                }
+            )
+            continue
+
+        # Gate 2: Budget / constraint existence gate — complete & connected but missing valid budget -> UNMEASURED!
+        budget_src_u = str(grp.budget_source or "").strip().upper()
+        missing_budget_src = budget_src_u in {"MISSING", "NONE", "UNKNOWN", "UNSPECIFIED"}
+        missing_skew_budget = grp.max_skew_mil is None
+        if missing_budget_src or missing_skew_budget:
+            if missing_budget_src:
+                unmeas_reason = f"missing_budget_source:{grp.budget_source}"
+            elif grp.timing_budget_ps is not None:
+                unmeas_reason = "timing_budget_ps_without_stackup_velocity_model"
+            else:
+                unmeas_reason = "missing_max_skew_and_timing_budget"
+            reports.append(
+                {
+                    "group": grp.name,
+                    "status": "UNMEASURED",
+                    "converged": False,
+                    "planned_count": len(declared_nets),
+                    "net_count": len(declared_nets),
+                    "connected_count": len(connected_nets),
+                    "missing_nets": [],
+                    "disconnected_nets": [],
+                    "incomplete_nets": [],
+                    "worst_member": _worst_member(lens_present, grp.max_length_mil),
+                    "old_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
+                    "new_spread_mm": round(old_spread_present * MIL_TO_MM, 2),
+                    "new_spread_mil": round(old_spread_present, 2),
+                    "min_mm": min_present_mm,
+                    "max_mm": max_present_mm,
+                    "tuned_nets": 0,
+                    "coupled_pairs_tuned": 0,
+                    "reason": unmeas_reason,
+                }
+            )
+            continue
+
+        eff_max_skew = float(grp.max_skew_mil)
+        grp_nets = declared_nets
+        lens_before = {n: _net_len(cur_tracks, n) for n in grp_nets}
+        old_spread = max(lens_before.values()) - min(lens_before.values())
+        max_len_now = max(lens_before.values())
+        max_len_ok_before = grp.max_length_mil is None or max_len_now <= grp.max_length_mil
+
+        if old_spread <= eff_max_skew and max_len_ok_before:
+            reports.append(
+                {
+                    "group": grp.name,
+                    "status": "PASS",
+                    "converged": True,
+                    "planned_count": len(declared_nets),
                     "net_count": len(grp_nets),
+                    "connected_count": len(connected_nets),
+                    "missing_nets": [],
+                    "disconnected_nets": [],
+                    "incomplete_nets": [],
+                    "worst_member": _worst_member(lens_before, grp.max_length_mil),
                     "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
                     "new_spread_mm": round(old_spread * MIL_TO_MM, 2),
                     "new_spread_mil": round(old_spread, 2),
-                    "converged": True,
+                    "min_mm": round(min(lens_before.values()) * MIL_TO_MM, 2),
+                    "max_mm": round(max_len_now * MIL_TO_MM, 2),
                     "tuned_nets": 0,
                     "coupled_pairs_tuned": 0,
                 }
@@ -4217,27 +5025,35 @@ def tune_length_groups(
 
         # Standard meander tuning can only lengthen traces; never clamp target below the longest trace in the lane
         # unless max_length_mil forces an upper bound.
-        max_len_now = max(lens_before.values())
-        if grp.ref_net and grp.ref_net in lens_before and lens_before[grp.ref_net] >= max_len_now - grp.max_skew_mil:
+        if grp.ref_net and grp.ref_net in lens_before and lens_before[grp.ref_net] >= max_len_now - eff_max_skew:
             target_len = max(lens_before[grp.ref_net], max_len_now)
         else:
             target_len = max_len_now
         if grp.max_length_mil is not None:
             target_len = min(target_len, grp.max_length_mil)
 
+        pre_group_tracks = list(cur_tracks)
         tuned_cnt = 0
         coupled_pairs_tuned = 0
-        eff_tol = min(grp.max_skew_mil * 0.75, max(2.5, grp.max_skew_mil * 0.5))
+        diff_pair_split_prevented: list[list[str]] = []
+        eff_tol = min(eff_max_skew * 0.75, max(2.5, eff_max_skew * 0.5))
         eff_min_amp = 12.0
 
         # 1) Common-mode coupled trombone tuning for differential pairs (e.g. MIPI/LPDDR4 DQS/CLK inter-pair skew!)
-        grp_dps, grp_singles = _discover_group_diff_pairs(grp_nets)
+        grp_dps, grp_singles = _discover_group_diff_pairs(grp_nets, grp.diff_pairs)
         fallback_singles: list[str] = []
-        for pos_n, neg_n in sorted(grp_dps, key=lambda pn: 0.5 * (lens_before[pn[0]] + lens_before[pn[1]])):
+        for pos_n, neg_n, is_explicit_dp in sorted(
+            grp_dps, key=lambda pn: 0.5 * (lens_before[pn[0]] + lens_before[pn[1]])
+        ):
             avg_cur = 0.5 * (_net_len(cur_tracks, pos_n) + _net_len(cur_tracks, neg_n))
             deficit_cm = target_len - avg_cur
             if deficit_cm <= eff_tol:
                 continue
+            is_strict_dp = (
+                is_explicit_dp
+                or any(t.locked for t in cur_tracks if t.net in (pos_n, neg_n))
+                or _pair_is_physically_coupled(cur_tracks, pos_n, neg_n)
+            )
             cur_tracks, cm_added = tune_coupled_diff_pair_common_mode(
                 pcb,
                 cur_tracks,
@@ -4251,13 +5067,14 @@ def tune_length_groups(
             if cm_added > 1.0:
                 coupled_pairs_tuned += 1
                 tuned_cnt += 2
+            elif is_strict_dp:
+                # Never silently split a declared, locked, or physically coupled differential pair!
+                diff_pair_split_prevented.append([pos_n, neg_n])
             else:
-                # If these P/N nets are unlocked and uncoupled (e.g. standalone single-ended traces),
-                # fall back to standard single-ended serpentine tuning so group skew still converges.
-                if not any(t.locked for t in cur_tracks if t.net in (pos_n, neg_n)):
-                    fallback_singles.extend((pos_n, neg_n))
+                # Explicitly uncoupled, unlocked, non-declared synthetic P/N traces
+                fallback_singles.extend((pos_n, neg_n))
 
-        # 2) Single-ended parallel bus traces (DQ/CA/FMC/RGMII + uncoupled fallback P/N traces)
+        # 2) Single-ended parallel bus traces (DQ/CA/FMC/RGMII + explicitly uncoupled non-differential traces)
         obs = _ObstacleContext(pcb, cur_tracks, vias, edge_inset_mil=18.0)
         for net_k in sorted([*grp_singles, *fallback_singles], key=lambda n: lens_before[n]):
             deficit = target_len - _net_len(cur_tracks, net_k)
@@ -4298,20 +5115,46 @@ def tune_length_groups(
 
         lens_after = {n: _net_len(cur_tracks, n) for n in grp_nets}
         new_spread = max(lens_after.values()) - min(lens_after.values())
-        reports.append(
-            {
-                "group": grp.name,
-                "net_count": len(grp_nets),
-                "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
-                "new_spread_mm": round(new_spread * MIL_TO_MM, 2),
-                "new_spread_mil": round(new_spread, 2),
-                "converged": new_spread <= grp.max_skew_mil,
-                "min_mm": round(min(lens_after.values()) * MIL_TO_MM, 2),
-                "max_mm": round(max(lens_after.values()) * MIL_TO_MM, 2),
-                "tuned_nets": tuned_cnt,
-                "coupled_pairs_tuned": coupled_pairs_tuned,
-            }
-        )
+        max_len_after = max(lens_after.values())
+        passed = (new_spread <= eff_max_skew) and (grp.max_length_mil is None or max_len_after <= grp.max_length_mil)
+
+        # Rollback if tuning worsened spread OR failed with zero meaningful spread improvement (< 0.5 mil)
+        rolled_back = False
+        if (new_spread > old_spread + 1e-6) or (not passed and new_spread >= old_spread - 0.5):
+            cur_tracks = pre_group_tracks
+            lens_after = lens_before
+            new_spread = old_spread
+            max_len_after = max_len_now
+            tuned_cnt = 0
+            coupled_pairs_tuned = 0
+            rolled_back = True
+            passed = (new_spread <= eff_max_skew) and (grp.max_length_mil is None or max_len_after <= grp.max_length_mil)
+
+        status = "PASS" if passed else "FAIL"
+        rep_row: dict[str, Any] = {
+            "group": grp.name,
+            "status": status,
+            "converged": status == "PASS",
+            "planned_count": len(declared_nets),
+            "net_count": len(grp_nets),
+            "connected_count": len(connected_nets),
+            "missing_nets": [],
+            "disconnected_nets": [],
+            "incomplete_nets": [],
+            "worst_member": _worst_member(lens_after, grp.max_length_mil),
+            "old_spread_mm": round(old_spread * MIL_TO_MM, 2),
+            "new_spread_mm": round(new_spread * MIL_TO_MM, 2),
+            "new_spread_mil": round(new_spread, 2),
+            "min_mm": round(min(lens_after.values()) * MIL_TO_MM, 2),
+            "max_mm": round(max_len_after * MIL_TO_MM, 2),
+            "tuned_nets": tuned_cnt,
+            "coupled_pairs_tuned": coupled_pairs_tuned,
+        }
+        if rolled_back:
+            rep_row["rolled_back"] = True
+        if diff_pair_split_prevented:
+            rep_row["diff_pair_split_prevented"] = diff_pair_split_prevented
+        reports.append(rep_row)
 
     return cur_tracks, reports
 

@@ -115,6 +115,254 @@ _PREFIX_CATEGORY_MAP: dict[str, str] = {
 
 _HIGH_VOLT_NET_RE = re.compile(r"(?:24V|28V|36V|48V|VBUS_24|VIN_24|RAW_24|VALVE|DO\d+_OUT)", re.I)
 
+# Imperial <-> Metric (IEC) 2-terminal SMD chip code mappings
+_IMPERIAL_CHIP_CODES: tuple[str, ...] = (
+    "01005",
+    "0201",
+    "0402",
+    "0603",
+    "0805",
+    "1206",
+    "1210",
+    "1812",
+    "2010",
+    "2512",
+    "2920",
+)
+_METRIC_TO_IMPERIAL: dict[str, str] = {
+    "0402": "01005",
+    "0603": "0201",
+    "1005": "0402",
+    "1608": "0603",
+    "2012": "0805",
+    "3216": "1206",
+    "3225": "1210",
+    "4532": "1812",
+    "5025": "2010",
+    "6332": "2512",
+    "7451": "2920",
+}
+_IMPERIAL_TO_METRIC: dict[str, str] = {v: k for k, v in _METRIC_TO_IMPERIAL.items()}
+_METRIC_ONLY_CODES: frozenset[str] = frozenset(_METRIC_TO_IMPERIAL.keys()) - frozenset(_IMPERIAL_CHIP_CODES)
+
+_DISCRETE_PACKAGE_SYNONYMS: dict[str, str] = {
+    "DO-214AC": "SMA",
+    "DO214AC": "SMA",
+    "DO-214AA": "SMB",
+    "DO214AA": "SMB",
+    "DO-214AB": "SMC",
+    "DO214AB": "SMC",
+    "SOT-23": "SOT-23-3",
+    "SOT23": "SOT-23-3",
+    "SOT23-3": "SOT-23-3",
+    "SOT23-5": "SOT-23-5",
+    "SOT23-6": "SOT-23-6",
+    "TSOT23-5": "TSOT-23-5",
+    "TSOT23-6": "TSOT-23-6",
+    "SOD123": "SOD-123",
+    "SOD123F": "SOD-123F",
+    "SOD123FL": "SOD-123F",
+    "SOD-123FL": "SOD-123F",
+    "SOD323": "SOD-323",
+    "SOD523": "SOD-523",
+    "SOD723": "SOD-723",
+    "SOD882": "DFN1006",
+    "SOD-882": "DFN1006",
+    "DFN-1006": "DFN1006",
+    "DFN_1006": "DFN1006",
+    "DFN1006-2": "DFN1006",
+    "DFN1006-2L": "DFN1006",
+    "DFN-1006-2": "DFN1006",
+}
+
+_TWO_PIN_PACKAGES: frozenset[str] = frozenset(
+    {
+        *_IMPERIAL_CHIP_CODES,
+        "SMA",
+        "SMB",
+        "SMC",
+        "SOD-123",
+        "SOD-123F",
+        "SOD-323",
+        "SOD-523",
+        "SOD-723",
+        "DFN1006",
+    }
+)
+
+_DISCRETE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Z0-9])(DO-?214A[CAB])(?![A-Z0-9])", re.I), "alias"),
+    (re.compile(r"(?<![A-Z0-9])(TSOT-?23-\d+)(?![A-Z0-9])", re.I), "sot"),
+    (re.compile(r"(?<![A-Z0-9])(SOT-?23(?:-\d+)?)(?![A-Z0-9])", re.I), "sot"),
+    (re.compile(r"(?<![A-Z0-9])(SOT-?(?:223|89|323|363|523)(?:-\d+)?)(?![A-Z0-9])", re.I), "sot"),
+    (re.compile(r"(?<![A-Z0-9])(SC-?70(?:-\d+)?)(?![A-Z0-9])", re.I), "sot"),
+    (re.compile(r"(?<![A-Z0-9])(SOD-?(?:123FL?|323|523|723|882))(?![A-Z0-9])", re.I), "sod"),
+    (re.compile(r"(?<![A-Z0-9])(DFN[-_]?1006(?:[-_]?2L?)?)(?![A-Z0-9])", re.I), "dfn"),
+    (re.compile(r"(?<![A-Z0-9])(DFN[-_]?\d{3,4}(?:-\d+)?)(?![A-Z0-9])", re.I), "dfn"),
+    (re.compile(r"(?<![A-Z0-9])(SM[ABC])(?=(?:[_-]|$|\s))", re.I), "smx"),
+    (
+        re.compile(
+            r"(?<![A-Z0-9])((?:FC|VF|TF|F|T|W|L)?(?:BGA|QFN|QFP|SOIC|SOP|SSOP|TSSOP|MSOP|WSON|VSON)[-_]?\d+)(?![A-Z0-9])",
+            re.I,
+        ),
+        "ic",
+    ),
+)
+
+_CHIP_TOKEN_RE = re.compile(
+    r"(?:^|[^A-Z0-9]|(?:RES|CAP|IND|LED|FUSE)[-_]?(?:SMD)?[-_]?|(?:[RCLFM]|LED))(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512|2920|1005|1608|2012|3216|3225|4532|5025|6332|7451)(?=$|[^0-9])",
+    re.I,
+)
+
+
+def _extract_raw_footprint_str(raw: Any) -> str:
+    if isinstance(raw, dict):
+        for k in ("name", "footprint", "package", "auto"):
+            v = raw.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+    return str(raw or "").strip()
+
+
+def _infer_expected_pin_count_from_package(canon: str, raw: str = "") -> int | None:
+    c = (canon or "").strip().upper()
+    if not c:
+        return None
+    if c in _TWO_PIN_PACKAGES:
+        return 2
+    m_sot = re.match(r"^T?SOT-23-(\d+)$", c)
+    if m_sot:
+        return int(m_sot.group(1))
+    m_ic = re.match(r"^(?:FC|VF|TF|F|T|W|L)?(?:BGA|QFN|QFP|SOIC|SOP|SSOP|TSSOP|MSOP|WSON|VSON|DFN\d+)-(\d+)$", c)
+    if m_ic:
+        return int(m_ic.group(1))
+    m_p = re.search(r"(?:^|[-_])(\d+)P(?:[-_]|$)", (raw or "").upper())
+    if m_p:
+        return int(m_p.group(1))
+    return None
+
+
+def parse_package_info(raw: Any) -> dict[str, Any]:
+    """Parse imperial, metric, and vendor-aliased footprint strings into a canonical package descriptor.
+
+    Examples:
+      - `R0201`, `C0201`, `RES-SMD_0201`, `0603(metric 0201)`, `0201 (0603 Metric)`, `metric 0603` -> `0201`
+      - `R0402`, `1005`, `1005 metric`, `CAP-SMD_0402` -> `0402`
+      - `R0603`, `1608`, `C1608` -> `0603`
+      - `SMA_L4.3-W2.6-LS5.0-RD`, `DO-214AC` -> `SMA`
+      - `DFN-1006-2`, `SOD-882`, `DFN1006` -> `DFN1006`
+    """
+    raw_s = _extract_raw_footprint_str(raw)
+    if not raw_s:
+        return {
+            "raw": "",
+            "canonical": "",
+            "family": "",
+            "imperial_code": "",
+            "metric_code": "",
+            "expected_pins": None,
+            "known": False,
+        }
+    up = raw_s.upper()
+
+    # 1. Check explicit IC / diode / transistor / DFN packages before generic 4-digit chip scan
+    #    so e.g. `DFN1006` or `DFN2510-10` is never misparsed as a chip size code.
+    for pat, fam in _DISCRETE_PATTERNS:
+        m = pat.search(up)
+        if not m:
+            continue
+        tok = m.group(1).upper().replace("_", "-")
+        if fam == "ic":
+            tok = re.sub(r"^([A-Z]+)(\d+)$", r"\1-\2", tok)
+        elif fam == "sot":
+            tok = re.sub(r"^(T?SOT)(\d+)", r"\1-\2", tok)
+        elif fam == "sod":
+            tok = re.sub(r"^SOD(\d+)", r"SOD-\1", tok)
+        canon = _DISCRETE_PACKAGE_SYNONYMS.get(tok, tok)
+        if canon.startswith("DFN-"):
+            canon = "DFN" + canon[4:]
+        return {
+            "raw": raw_s,
+            "canonical": canon,
+            "family": "chip" if canon in _IMPERIAL_CHIP_CODES else fam,
+            "imperial_code": canon if canon in _IMPERIAL_CHIP_CODES else "",
+            "metric_code": _IMPERIAL_TO_METRIC.get(canon, ""),
+            "expected_pins": _infer_expected_pin_count_from_package(canon, raw_s),
+            "known": True,
+        }
+
+    # 2. Extract 4/5-digit chip size tokens (handles imperial, metric, and dual annotations like `0603(metric 0201)`)
+    codes = [m.group(1) for m in _CHIP_TOKEN_RE.finditer(up)]
+    has_metric_hint = bool(re.search(r"\bMETRIC\b|_METRIC\b|\bM(?:0402|0603|1005|1608|2012|3216|3225|5025|6332)\b|(?:0402|0603|1005|1608|2012|3216)M\b", up))
+    if codes:
+        resolved_imp = ""
+        # 2a. Dual-code annotation (e.g. `0603(metric 0201)`, `0201 (0603 Metric)`, `1608 / 0603`)
+        if len(codes) >= 2:
+            for a in codes:
+                for b in codes:
+                    if a == b:
+                        continue
+                    if _METRIC_TO_IMPERIAL.get(a) == b:
+                        resolved_imp = b
+                        break
+                    if _METRIC_TO_IMPERIAL.get(b) == a:
+                        resolved_imp = a
+                        break
+                if resolved_imp:
+                    break
+        # 2b. Single code (or multiple identical codes)
+        if not resolved_imp:
+            code0 = codes[0]
+            if code0 in _METRIC_ONLY_CODES:
+                resolved_imp = _METRIC_TO_IMPERIAL[code0]
+            elif has_metric_hint and code0 in _METRIC_TO_IMPERIAL:
+                resolved_imp = _METRIC_TO_IMPERIAL[code0]
+            elif code0 in _IMPERIAL_CHIP_CODES:
+                resolved_imp = code0
+        if resolved_imp:
+            return {
+                "raw": raw_s,
+                "canonical": resolved_imp,
+                "family": "chip",
+                "imperial_code": resolved_imp,
+                "metric_code": _IMPERIAL_TO_METRIC.get(resolved_imp, ""),
+                "expected_pins": 2,
+                "known": True,
+            }
+
+    return {
+        "raw": raw_s,
+        "canonical": "",
+        "family": "",
+        "imperial_code": "",
+        "metric_code": "",
+        "expected_pins": _infer_expected_pin_count_from_package("", raw_s),
+        "known": False,
+    }
+
+
+def parse_canonical_package(raw: Any) -> str:
+    """Return the canonical uppercase package identifier (e.g. `0201`, `0402`, `SMA`, `DFN1006`), or `""`."""
+    return str(parse_package_info(raw).get("canonical") or "")
+
+
+def packages_compatible(requested: Any, candidate: Any) -> bool:
+    """Return True iff `candidate` package is physically compatible with `requested` package."""
+    req_raw = _extract_raw_footprint_str(requested)
+    if not req_raw or req_raw.upper() in {"AUTO", "SMD", "PASSIVE"}:
+        return True
+    cand_raw = _extract_raw_footprint_str(candidate)
+    if not cand_raw:
+        return False
+    req_canon = parse_canonical_package(req_raw)
+    cand_canon = parse_canonical_package(cand_raw)
+    if req_canon and cand_canon:
+        return req_canon == cand_canon
+    if req_canon and not cand_canon:
+        return False
+    return req_raw.upper() == cand_raw.upper()
+
 
 def _norm_val_token(raw: str, category: str) -> str:
     """Normalize passive value strings (`10k`, `10KΩ`, `100nF 50V`, `0.1uF`) into a canonical lookup key."""
@@ -153,10 +401,23 @@ def _norm_val_token(raw: str, category: str) -> str:
     return s
 
 
+def _extract_voltage_rating_from_text(text: str) -> int | None:
+    s = str(text or "")
+    m_kv = re.search(r"(\d+(?:\.\d+)?)\s*kV\b", s, re.I)
+    if m_kv:
+        return int(round(float(m_kv.group(1)) * 1000.0))
+    m_v = re.search(r"(\d{1,4})\s*V\b", s, re.I)
+    if m_v:
+        return int(m_v.group(1))
+    return None
+
+
 def _voltage_rating(item: dict[str, Any]) -> int:
-    text = f"{item.get('value', '')} {item.get('notes', '')} {item.get('id', '')}"
-    m = re.search(r"(\d{2,4})\s*V\b", text, re.I)
-    return int(m.group(1)) if m else 25
+    val_v = _extract_voltage_rating_from_text(str(item.get("value") or ""))
+    if val_v is not None:
+        return val_v
+    notes_v = _extract_voltage_rating_from_text(f"{item.get('notes', '')} {item.get('id', '')}")
+    return notes_v if notes_v is not None else 25
 
 
 @lru_cache(maxsize=2)
@@ -179,13 +440,23 @@ def _standard_parts_index(catalog_path_str: str = "") -> tuple[dict[str, dict[st
     return by_lcsc, by_mpn, by_val
 
 
-def standardize_part_spec(pt: dict[str, Any], *, catalog_path: Path | None = None) -> tuple[dict[str, Any], bool]:
+def standardize_part_spec(
+    pt: dict[str, Any],
+    *,
+    catalog_path: Path | None = None,
+    preferred_package: str | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Standardize a normalized part dict against the JLCPCB Basic-First catalog (`standard_parts.json`).
 
     - Existing `lcsc` / `mpn`: enriches `supplier_footprint`, `jlcpcb_part_class` (`Basic Part` / `Extended Part`),
       and fills missing `mpn` / `footprint` / `value`.
-    - Missing `lcsc` on 2-pin passives (`R`/`C`/`L`/`D`/`LED`/`F`): auto-binds the verified JLCPCB Basic-First
-      LCSC `C`-code, MPN, and standard footprint, respecting 24V rail voltage derating (`>=50V` caps on 24V rails!).
+    - Missing `lcsc` on 2-pin passives (`R`/`C`/`L`/`D`/`LED`/`F`):
+      1. Applies electrical spec filtering first (24V+ rail capacitor derating `>=50V` and explicit voltage ratings);
+      2. When an explicit footprint/package is requested (e.g. `R0201`, `C0201`, `R0402`, `0603(metric 0201)`),
+         applies a **hard physical package filter** before ranking by Basic/price/stock. If no compatible
+         package exists in the catalog, leaves `auto_bound=False`, never fills a fake `lcsc` or mismatched
+         `R0603`, and records `part_match_status="UNMATCHED_PACKAGE"` and `missing_package_reason`.
+      3. When no explicit footprint is requested, preserves Basic-First + optional `preferred_package` (or `0603` default).
     - Preserves `dnp` (`Add into BOM = no`, `Convert to PCB = yes`) without mutating real `Value`/`MPN` into `"NC"`.
 
     Returns `(updated_part, was_auto_bound)`.
@@ -197,6 +468,7 @@ def standardize_part_spec(pt: dict[str, Any], *, catalog_path: Path | None = Non
     pins = pt.get("pins") or {}
     val = str(pt.get("value") or "").strip()
     auto_bound = False
+    unmatched_pkg_reason: str | None = None
 
     matched: dict[str, Any] | None = None
     if lcsc and lcsc in by_lcsc:
@@ -206,23 +478,74 @@ def standardize_part_spec(pt: dict[str, Any], *, catalog_path: Path | None = Non
     elif not lcsc and pref in _PREFIX_CATEGORY_MAP and len(pins) == 2:
         cat = _PREFIX_CATEGORY_MAP[pref]
         tok = _norm_val_token(val or mpn, cat)
-        cands = by_val.get(tok) or []
-        if cands:
-            is_hv_rail = any(_HIGH_VOLT_NET_RE.search(str(n)) for n in pins.values())
-            req_fp = str(pt.get("footprint") or "").upper()
-            req_pkg_m = re.search(r"(0402|0603|0805|1206|SMA|SMB|SMC|SOD-323|SOT-23)", req_fp)
-            req_pkg = req_pkg_m.group(1) if req_pkg_m else ""
+        cands = list(by_val.get(tok) or [])
+        req_fp_raw = _extract_raw_footprint_str(pt.get("footprint"))
+        has_explicit_fp = bool(req_fp_raw) and req_fp_raw.upper() not in {"AUTO", "SMD", "PASSIVE"}
+        req_pkg = parse_canonical_package(req_fp_raw) if has_explicit_fp else ""
+        pref_pkg = parse_canonical_package(preferred_package) if (preferred_package and not has_explicit_fp) else ""
 
-            def _rank(c: dict[str, Any]) -> tuple[int, int, int, int]:
-                vr = _voltage_rating(c)
-                hv_ok = 0 if (not is_hv_rail or vr >= 50) else 1
-                c_fp = str(c.get("footprint") or "").upper()
-                pkg_exact = 0 if (req_pkg and req_pkg in c_fp) else (1 if req_pkg else 0)
-                basic_ok = 0 if c.get("basic") else 1
-                pkg_pref = 0 if c_fp.endswith("0603") else 1
-                return (hv_ok, pkg_exact, basic_ok, pkg_pref)
-            matched = min(cands, key=_rank)
+        is_hv_rail = any(_HIGH_VOLT_NET_RE.search(str(n)) for n in pins.values())
+        req_val_v = _extract_voltage_rating_from_text(val) if cat == "capacitor" else None
+        min_req_v = 0
+        if cat == "capacitor":
+            if is_hv_rail:
+                min_req_v = max(min_req_v, 50)
+            if req_val_v is not None:
+                min_req_v = max(min_req_v, req_val_v)
+
+        elec_cands = (
+            [c for c in cands if _voltage_rating(c) >= min_req_v]
+            if (cat == "capacitor" and min_req_v > 0)
+            else list(cands)
+        )
+
+        def _commercial_rank(c: dict[str, Any], target_pref: str) -> tuple[int, int, float, int, int]:
+            vr = _voltage_rating(c)
+            hv_ok = 0 if (not is_hv_rail or cat != "capacitor" or vr >= 50) else 1
+            c_canon = parse_canonical_package(c.get("footprint"))
+            pref_hit = 0 if (target_pref and c_canon == target_pref) else (1 if target_pref else 0)
+            basic_ok = 0 if c.get("basic") else 1
+            raw_price = c.get("unit_price") or c.get("price")
+            price_val = float(raw_price) if isinstance(raw_price, (int, float)) else 0.0
+            raw_stock = c.get("stock")
+            stock_neg = -int(raw_stock) if isinstance(raw_stock, (int, float)) else 0
+            default_0603 = 0 if c_canon == "0603" else 1
+            return (hv_ok, pref_hit, basic_ok + price_val * 1e-6, stock_neg, default_0603)
+
+        if has_explicit_fp:
+            pkg_cands = [c for c in elec_cands if packages_compatible(req_fp_raw, c.get("footprint"))]
+            if pkg_cands:
+                matched = min(pkg_cands, key=lambda c: _commercial_rank(c, req_pkg))
+                auto_bound = True
+                pt["part_match_status"] = "MATCHED"
+                pt.pop("missing_package_reason", None)
+            else:
+                avail_pkgs = sorted(
+                    {
+                        parse_canonical_package(c.get("footprint")) or str(c.get("footprint") or "")
+                        for c in cands
+                        if c.get("footprint")
+                    }
+                )
+                req_label = req_pkg or req_fp_raw
+                if cat == "capacitor" and min_req_v > 0 and any(packages_compatible(req_fp_raw, c.get("footprint")) for c in cands):
+                    unmatched_pkg_reason = (
+                        f"Catalog {cat} value '{val or mpn}' in package '{req_label}' fails voltage derating "
+                        f"(required >={min_req_v}V; requested footprint='{req_fp_raw}')."
+                    )
+                else:
+                    unmatched_pkg_reason = (
+                        f"No catalog {cat} matching value '{val or mpn}' with compatible package '{req_label}' "
+                        f"(requested footprint='{req_fp_raw}'; available packages={avail_pkgs})."
+                    )
+                pt["part_match_status"] = "UNMATCHED_PACKAGE"
+                pt["missing_package_reason"] = unmatched_pkg_reason
+        elif cands:
+            pool = elec_cands if elec_cands else cands
+            matched = min(pool, key=lambda c: _commercial_rank(c, pref_pkg))
             auto_bound = True
+            pt["part_match_status"] = "MATCHED"
+            pt.pop("missing_package_reason", None)
 
     if matched is not None:
         if not lcsc and matched.get("lcsc"):
@@ -236,7 +559,8 @@ def standardize_part_spec(pt: dict[str, Any], *, catalog_path: Path | None = Non
             pt["value"] = str(matched["value"])
         pt["jlcpcb_part_class"] = "Basic Part" if matched.get("basic") else "Extended Part"
         pt["supplier_footprint"] = str(matched.get("footprint") or (pt.get("footprint") if isinstance(pt.get("footprint"), str) else ""))
-    else:
+        pt.setdefault("part_match_status", "MATCHED")
+    elif unmatched_pkg_reason is None:
         fp_s = pt.get("footprint")
         if isinstance(fp_s, str) and fp_s:
             pt.setdefault("supplier_footprint", fp_s)
@@ -248,3 +572,170 @@ def standardize_part_spec(pt: dict[str, Any], *, catalog_path: Path | None = Non
     if pt.get("lcsc"):
         pt["supplier"] = "LCSC"
     return pt, auto_bound
+
+
+def audit_part_consistency(
+    pt: dict[str, Any],
+    *,
+    catalog_path: Path | None = None,
+    expected_pad_count: int | None = None,
+) -> dict[str, Any]:
+    """Structured MPN / LCSC / canonical-package / pad-count consistency check.
+
+    - Returns `status="MISMATCH"` on conflicting LCSC-vs-MPN, incompatible requested-vs-supplier/catalog
+      package, or incompatible pin/pad count.
+    - Returns `status="PENDING_VERIFICATION"` whenever any required fact (MPN, LCSC, footprint, catalog entry,
+      or pad count) is missing and cannot be confirmed offline.
+    - Returns `status="VERIFIED"` only when all checked facts are present and mutually consistent.
+    """
+    by_lcsc, by_mpn, _ = _standard_parts_index(str(catalog_path) if catalog_path else "")
+    part_id = str(pt.get("id") or pt.get("designator") or "").strip()
+    lcsc = str(pt.get("lcsc") or "").strip().upper()
+    mpn = str(pt.get("mpn") or "").strip()
+    req_fp_raw = _extract_raw_footprint_str(pt.get("footprint"))
+    sup_fp_raw = _extract_raw_footprint_str(pt.get("supplier_footprint"))
+    req_pkg_info = parse_package_info(req_fp_raw)
+    sup_pkg_info = parse_package_info(sup_fp_raw)
+
+    mismatches: list[dict[str, Any]] = []
+    pending_checks: list[dict[str, Any]] = []
+
+    if not lcsc:
+        pending_checks.append({"field": "lcsc", "reason": "missing_lcsc_code"})
+    if not mpn:
+        pending_checks.append({"field": "mpn", "reason": "missing_mpn"})
+    if not req_fp_raw:
+        pending_checks.append({"field": "footprint", "reason": "missing_footprint"})
+
+    cat_by_lcsc = by_lcsc.get(lcsc) if lcsc else None
+    cat_by_mpn = by_mpn.get(mpn.upper()) if mpn else None
+    cat_entry = cat_by_lcsc or cat_by_mpn
+
+    if lcsc and cat_by_lcsc is None:
+        pending_checks.append({"field": "lcsc", "reason": "lcsc_not_in_local_catalog", "value": lcsc})
+    if cat_by_lcsc is not None and mpn:
+        cat_mpn = str(cat_by_lcsc.get("mpn") or "").strip()
+        if cat_mpn and cat_mpn.upper() != mpn.upper():
+            mismatches.append(
+                {
+                    "code": "LCSC_MPN_MISMATCH",
+                    "lcsc": lcsc,
+                    "requested_mpn": mpn,
+                    "catalog_mpn": cat_mpn,
+                }
+            )
+    if cat_by_mpn is not None and lcsc:
+        cat_lcsc = str(cat_by_mpn.get("lcsc") or "").strip().upper()
+        if cat_lcsc and cat_lcsc != lcsc and cat_by_lcsc is None:
+            mismatches.append(
+                {
+                    "code": "MPN_LCSC_MISMATCH",
+                    "mpn": mpn,
+                    "requested_lcsc": lcsc,
+                    "catalog_lcsc": cat_lcsc,
+                }
+            )
+
+    if req_fp_raw and sup_fp_raw and not packages_compatible(req_fp_raw, sup_fp_raw):
+        mismatches.append(
+            {
+                "code": "SUPPLIER_PACKAGE_MISMATCH",
+                "requested_footprint": req_fp_raw,
+                "requested_canonical": req_pkg_info["canonical"],
+                "supplier_footprint": sup_fp_raw,
+                "supplier_canonical": sup_pkg_info["canonical"],
+            }
+        )
+    if cat_entry is not None:
+        cat_fp_raw = _extract_raw_footprint_str(cat_entry.get("footprint"))
+        if req_fp_raw and cat_fp_raw and not packages_compatible(req_fp_raw, cat_fp_raw):
+            mismatches.append(
+                {
+                    "code": "CATALOG_PACKAGE_MISMATCH",
+                    "requested_footprint": req_fp_raw,
+                    "requested_canonical": req_pkg_info["canonical"],
+                    "catalog_footprint": cat_fp_raw,
+                    "catalog_canonical": parse_canonical_package(cat_fp_raw),
+                }
+            )
+
+    pins = pt.get("pins")
+    actual_pad_count: int | None = None
+    if expected_pad_count is not None:
+        actual_pad_count = int(expected_pad_count)
+    elif isinstance(pt.get("pad_count"), int):
+        actual_pad_count = int(pt["pad_count"])
+    elif isinstance(pins, dict) and pins:
+        actual_pad_count = len(pins)
+    elif isinstance(pins, (list, tuple)) and pins:
+        actual_pad_count = len(pins)
+
+    pkg_expected_pins = req_pkg_info.get("expected_pins") or (
+        parse_package_info(cat_entry.get("footprint")).get("expected_pins") if cat_entry else None
+    )
+    if actual_pad_count is None:
+        pending_checks.append({"field": "pad_count", "reason": "missing_pad_or_pin_count"})
+    elif pkg_expected_pins is None:
+        pending_checks.append({"field": "pad_count", "reason": "unverified_package_pin_count", "actual_pad_count": actual_pad_count})
+    else:
+        # Allow +1 exposed thermal pad (EP) on QFN/DFN/SOIC/MSOP/WSON/VSON packages
+        allows_ep = bool(re.match(r"^(?:T|W|VF)?(?:QFN|DFN|SOIC|SOP|MSOP|TSSOP|WSON|VSON)", req_pkg_info["canonical"]))
+        valid_counts = {pkg_expected_pins, pkg_expected_pins + 1} if allows_ep else {pkg_expected_pins}
+        if actual_pad_count not in valid_counts:
+            mismatches.append(
+                {
+                    "code": "PAD_COUNT_MISMATCH",
+                    "actual_pad_count": actual_pad_count,
+                    "expected_pad_count": pkg_expected_pins,
+                    "canonical_package": req_pkg_info["canonical"],
+                }
+            )
+
+    if pt.get("part_match_status") == "UNMATCHED_PACKAGE":
+        pending_checks.append(
+            {
+                "field": "package_availability",
+                "reason": str(pt.get("missing_package_reason") or "unmatched_package"),
+            }
+        )
+
+    if mismatches:
+        status = "MISMATCH"
+    elif pending_checks:
+        status = "PENDING_VERIFICATION"
+    else:
+        status = "VERIFIED"
+
+    return {
+        "id": part_id,
+        "status": status,
+        "ok": status == "VERIFIED",
+        "mpn": mpn,
+        "lcsc": lcsc,
+        "footprint": req_fp_raw,
+        "canonical_package": req_pkg_info["canonical"],
+        "supplier_footprint": sup_fp_raw,
+        "supplier_canonical_package": sup_pkg_info["canonical"],
+        "actual_pad_count": actual_pad_count,
+        "expected_pad_count": pkg_expected_pins,
+        "catalog_matched": cat_entry is not None,
+        "mismatches": mismatches,
+        "pending_checks": pending_checks,
+    }
+
+
+def audit_parts_consistency(
+    parts: list[dict[str, Any]],
+    *,
+    catalog_path: Path | None = None,
+) -> dict[str, Any]:
+    """Batch consistency audit across a BOM/part list."""
+    rows = [audit_part_consistency(pt, catalog_path=catalog_path) for pt in parts]
+    return {
+        "total": len(rows),
+        "verified": sum(1 for r in rows if r["status"] == "VERIFIED"),
+        "pending_verification": sum(1 for r in rows if r["status"] == "PENDING_VERIFICATION"),
+        "mismatches": sum(1 for r in rows if r["status"] == "MISMATCH"),
+        "ok": all(r["status"] != "MISMATCH" for r in rows),
+        "parts": rows,
+    }

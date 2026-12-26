@@ -45,7 +45,7 @@ from .eda_client_bridge import (
 )
 from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
-from .parts_catalog import standardize_part_spec
+from .parts_catalog import packages_compatible, parse_canonical_package, standardize_part_spec
 from .physics_solver import solve_schematic_physics
 from .sch_engine import (
     audit_schematic_canvas,
@@ -62,6 +62,7 @@ from .sch_topology_layout import (
     route_datasheet_schematic_wires,
     truncate_mux_pin_name,
 )
+from .si_pi_engine import JLCPCB_STACKUPS, StackupPreset
 
 SPEC_FILENAME = "agent_sch_spec.json"
 
@@ -143,54 +144,114 @@ def _is_power_up_net(net: str) -> bool:
     )
 
 
+_DEFAULT_STACKUP_BY_LAYERS: dict[int, str] = {
+    2: "JLC-2L-1.6MM",
+    4: "JLC04161H-7628",
+    6: "JLC06161H-3313",
+    8: "JLC08161H-3313",
+    10: "JLC10161H-3313",
+    12: "JLC12161H-3313",
+}
+_SUPPORTED_PCB_LAYERS: frozenset[int] = frozenset(
+    {p.layers for p in JLCPCB_STACKUPS.values()} | set(_DEFAULT_STACKUP_BY_LAYERS.keys())
+)
+_STACKUPS_BY_UPPER: dict[str, StackupPreset] = {k.upper(): v for k, v in JLCPCB_STACKUPS.items()}
+
+
+def _lookup_stackup_preset(stackup: str | None) -> StackupPreset | None:
+    s = str(stackup or "").strip()
+    if not s:
+        return None
+    return JLCPCB_STACKUPS.get(s) or _STACKUPS_BY_UPPER.get(s.upper())
+
+
 def _infer_layers_from_stackup(stackup: str | None) -> int | None:
     s = str(stackup or "").strip().upper()
     if not s:
         return None
+    preset = _lookup_stackup_preset(s)
+    if preset is not None:
+        return int(preset.layers)
     m_jlc = re.search(r"JLC(\d{2})\d{3}", s)
     if m_jlc:
         val = int(m_jlc.group(1))
-        if val in {2, 4, 6, 8, 10, 12}:
+        if val > 0:
             return val
     m_l = re.search(r"(?:^|[-_])(\d{1,2})L(?:[-_]|$)", s)
     if m_l:
         val = int(m_l.group(1))
-        if val in {2, 4, 6, 8, 10, 12}:
+        if val > 0:
             return val
     return None
 
 
 def _default_stackup_for_layers(layers: int) -> str:
-    if layers >= 8:
-        return "JLC08161H-3313"
-    if layers >= 6:
-        return "JLC06161H-3313"
-    if layers <= 2:
-        return "JLC-2L-1.6MM"
-    return "JLC04161H-7628"
+    if layers not in _DEFAULT_STACKUP_BY_LAYERS:
+        raise ValueError(
+            f"Unsupported PCB layer count: {layers}. Supported layer counts: {sorted(_SUPPORTED_PCB_LAYERS)}"
+        )
+    return _DEFAULT_STACKUP_BY_LAYERS[layers]
 
 
 def _resolve_board_layers_and_stackup(spec: dict[str, Any]) -> tuple[int, str]:
-    """Resolve `(layers, stackup)` accepting BOTH nested `board.layers`/`board.stackup` AND top-level `pcb_layers`/`stackup`."""
+    """Resolve `(layers, stackup)` strictly without silent cross-tier aliasing or conflict suppression.
+
+    Accepts both nested `board.layers`/`board.stackup` and top-level `pcb_layers`/`layers`/`stackup`.
+    Raises `ValueError` on unsupported layer counts (e.g. 1, 14, 16, 32) or conflicting `layers` vs `stackup`.
+    """
     board_cfg = spec.get("board") if isinstance(spec.get("board"), dict) else {}
-    raw_stackup = board_cfg.get("stackup") or spec.get("stackup")
-    raw_layers = board_cfg.get("layers")
-    if raw_layers is None:
-        raw_layers = spec.get("pcb_layers")
-    if raw_layers is None:
-        raw_layers = spec.get("layers")
-    layers: int | None = None
-    if raw_layers is not None:
+
+    raw_stackups = [
+        str(v).strip()
+        for v in (board_cfg.get("stackup"), spec.get("stackup"))
+        if v is not None and str(v).strip()
+    ]
+    if len({s.upper() for s in raw_stackups}) > 1:
+        raise ValueError(f"Conflicting stackup declarations: {raw_stackups}")
+    raw_stackup = raw_stackups[0] if raw_stackups else None
+
+    raw_layer_vals = [
+        v
+        for v in (board_cfg.get("layers"), spec.get("pcb_layers"), spec.get("layers"))
+        if v is not None
+    ]
+    parsed_layers: list[int] = []
+    for lv in raw_layer_vals:
+        if isinstance(lv, bool):
+            raise ValueError(f"Invalid boolean PCB layer count: {lv!r}")
         try:
-            layers = int(raw_layers)
-        except (TypeError, ValueError):
-            layers = None
+            parsed_layers.append(int(lv))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid PCB layer count: {lv!r}") from exc
+    if len(set(parsed_layers)) > 1:
+        raise ValueError(f"Conflicting layer count declarations: {parsed_layers}")
+    layers: int | None = parsed_layers[0] if parsed_layers else None
+
+    if layers is not None and layers not in _SUPPORTED_PCB_LAYERS:
+        raise ValueError(
+            f"Unsupported PCB layer count: {layers}. Supported layer counts: {sorted(_SUPPORTED_PCB_LAYERS)}"
+        )
+
+    if raw_stackup:
+        preset = _lookup_stackup_preset(raw_stackup)
+        stackup_layers = int(preset.layers) if preset is not None else _infer_layers_from_stackup(raw_stackup)
+        if stackup_layers is not None and stackup_layers not in _SUPPORTED_PCB_LAYERS:
+            raise ValueError(
+                f"Stackup '{raw_stackup}' specifies unsupported layer count {stackup_layers}. "
+                f"Supported layer counts: {sorted(_SUPPORTED_PCB_LAYERS)}"
+            )
+        if layers is not None and stackup_layers is not None and layers != stackup_layers:
+            raise ValueError(
+                f"Conflicting board layers ({layers}) and stackup '{raw_stackup}' ({stackup_layers}L)"
+            )
+        if layers is None:
+            layers = stackup_layers if stackup_layers is not None else 4
+        stackup = preset.code if preset is not None else raw_stackup
+        return layers, stackup
+
     if layers is None:
-        layers = _infer_layers_from_stackup(raw_stackup)
-    if layers is None or layers < 2:
         layers = 4
-    stackup = str(raw_stackup).strip() if raw_stackup else _default_stackup_for_layers(layers)
-    return layers, stackup
+    return layers, _default_stackup_for_layers(layers)
 
 
 def _extract_declared_net_names(raw: Any) -> set[str]:
@@ -1032,6 +1093,43 @@ def _sanitize_user_net_name(raw: Any) -> str:
     return s or "NC"
 
 
+def _parse_circuit_revision_ref_parts(raw_rev: Any) -> bool | None:
+    if raw_rev is None:
+        return None
+    rev = str(raw_rev).strip().lower()
+    if not rev:
+        return None
+    if rev in {"reference-v2", "reference", "ref-v2", "v2"}:
+        return True
+    if rev in {"legacy-v1", "legacy", "v1"}:
+        return False
+    raise ValueError(
+        f"Unsupported circuit_revision '{raw_rev}'. Expected 'reference-v2' or 'legacy-v1'."
+    )
+
+
+def _resolve_include_reference_parts(spec: dict[str, Any], bi: dict[str, Any] | None = None) -> bool:
+    """Resolve optional reference-part inclusion purely from explicit circuit revision / assembly options.
+
+    Paper/frame presets (`carbon-a4`, `carbon-a3`) and empty `quality={}` dicts never mutate BOM or netlist.
+    """
+    if isinstance(bi, dict):
+        if bi.get("include_reference_parts") is not None:
+            return bool(bi["include_reference_parts"])
+        bi_rev = _parse_circuit_revision_ref_parts(bi.get("circuit_revision"))
+        if bi_rev is not None:
+            return bi_rev
+    if spec.get("include_reference_parts") is not None:
+        return bool(spec["include_reference_parts"])
+    spec_rev = _parse_circuit_revision_ref_parts(spec.get("circuit_revision"))
+    if spec_rev is not None:
+        return spec_rev
+    quality_cfg = spec.get("quality")
+    if isinstance(quality_cfg, dict) and str(quality_cfg.get("profile") or "").strip().lower() == "datasheet-v1":
+        return True
+    return False
+
+
 def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Expand `block_instances` + explicit `parts` into normalized `(sheet_names, blocks, parts)` while preserving 100% real pin numbers."""
     raw_sheets = [
@@ -1039,8 +1137,6 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         for idx, s in enumerate(spec.get("sheets") or [])
     ]
     ref_counters: dict[str, int] = {}
-    preset_low = str(spec.get("preset") or (spec.get("frame") or {}).get("preset") or "").strip().lower()
-    include_ref_parts = ("quality" in spec) or (preset_low == "carbon-a3")
 
     explicit_parts = copy.deepcopy(spec.get("parts") or [])
     for ep in explicit_parts:
@@ -1077,7 +1173,8 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         pin_overrides = bi.get("pin_overrides") or {}
         unused_ports_nc = bool(bi.get("unused_ports_nc", False))
         sheet_no = int(bi.get("sheet", 1))
-        # Older schematic specs and their ECOs retain their original BOM; carbon-a3 and datasheet-v1 include reference output caps.
+        # Circuit revision / explicit assembly flags control optional reference parts; paper preset & empty quality never do.
+        include_ref_parts = _resolve_include_reference_parts(spec, bi)
         inst = instantiate_block(bid, instance_idx=inst_idx, port_bindings=bindings, include_reference_parts=include_ref_parts)
         rkey_cur = (
             sheet_no,
@@ -2066,9 +2163,20 @@ def build_schematic_from_spec(
         or ("0402" if resolved_layers >= 6 else "0603")
     ).strip().upper()
     for pt in norm_parts:
-        if not pt.get("footprint") and pt.get("ref_prefix") in {"R", "C"} and len(pt.get("pins") or {}) == 2 and default_passive_pkg in {"0402", "0603", "0805"}:
-            pt["footprint"] = default_passive_pkg
-        pt, was_auto_std = standardize_part_spec(pt)
+        had_explicit_fp = bool(pt.get("footprint"))
+        pref_pkg_opt = (
+            default_passive_pkg
+            if (
+                not had_explicit_fp
+                and pt.get("ref_prefix") in {"R", "C"}
+                and len(pt.get("pins") or {}) == 2
+                and default_passive_pkg in {"0402", "0603", "0805"}
+            )
+            else None
+        )
+        pt, was_auto_std = standardize_part_spec(pt, preferred_package=pref_pkg_opt)
+        if not pt.get("footprint") and pref_pkg_opt:
+            pt["footprint"] = pref_pkg_opt
         # Live passive auto-resolver: if a 2-pin passive omitted `lcsc` and wasn't in `standard_parts.json`
         # (e.g. E96 `45.3kΩ 0603`, `4.02kΩ 0603`, `220Ω 0603`, `1pF 0402`), look up a real non-C99 SMD part
         # via cached live `SYS_LIB` search instead of letting `build.js` crash or grab a random TH axial part!
@@ -2079,9 +2187,9 @@ def build_schematic_from_spec(
             and len(pt.get("pins") or {}) == 2
         ):
             val_q = str(pt.get("value") or pt.get("mpn") or "").strip().replace("Ω", "").replace("ω", "")
-            fp_s = str(pt.get("footprint") or "").strip().upper()
-            pkg_m = re.search(r"(0402|0603|0805|1206|1210|SMA|SMB|SMC|SOD-123|SOD-323)", fp_s)
-            pkg_tok = pkg_m.group(1) if pkg_m else (default_passive_pkg if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
+            fp_s = str(pt.get("footprint") or "").strip()
+            canon_pkg = parse_canonical_package(fp_s) if had_explicit_fp else ""
+            pkg_tok = canon_pkg or (default_passive_pkg if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
             if val_q:
                 q_live = f"{val_q} {pkg_tok}".strip()
                 lres = lcsc_search_parts(q_live, live=True, limit=12)
@@ -2090,7 +2198,9 @@ def build_schematic_from_spec(
                     c_fp = str(cand.get("footprint") or "").upper()
                     if not c_lcsc or re.match(r"^C99\d{6,}$", c_lcsc):
                         continue
-                    if pkg_tok and pkg_tok not in c_fp and ("-TH" in c_fp or "AXIAL" in c_fp):
+                    if had_explicit_fp and not packages_compatible(fp_s, c_fp):
+                        continue
+                    if not had_explicit_fp and pkg_tok and pkg_tok not in c_fp and ("-TH" in c_fp or "AXIAL" in c_fp):
                         continue
                     pt["lcsc"] = c_lcsc
                     if cand.get("mpn"):
@@ -2098,6 +2208,8 @@ def build_schematic_from_spec(
                     if cand.get("footprint"):
                         pt["supplier_footprint"] = str(cand["footprint"])
                     pt["supplier"] = "LCSC"
+                    pt["part_match_status"] = "MATCHED"
+                    pt.pop("missing_package_reason", None)
                     was_auto_std = True
                     break
         if was_auto_std:
