@@ -1233,17 +1233,56 @@ def audit_pcb_geometry(
     # --- Gate P2: Multi-Layer Inner Reference Plane Integrity ---
     # 4-layer (L1/L2_GND/L3_PWR/L4): 0 signal tracks on inner planes 15 & 16.
     # 6+ layer (e.g. 6L/8L/10L/12L): allow intentional inner signal routing on dedicated signal layers
-    # (S03/S04/S08/S10 etc.) while protecting primary L2_GND (15) and every dedicated GND reference plane.
+    # (S03/S04/S08/S10 etc.) while protecting explicit stackup/plan plane layers (falling back to L2_GND/pours when no plan).
     if is_four_plus_layer:
         gnd_net_names = {"GND", "AGND", "PGND", "DGND", "VSS", "VSSA", "AVSS", "DVSS"}
-        if is_six_plus_layer:
+        explicit_plan_planes: set[int] | None = None
+        explicit_plan_signals: set[int] = set()
+        top_shield_plane_layers: set[int] = {15}
+        if board_plan is not None:
+            rs_obj = getattr(board_plan, "resolved_stackup", None)
+            if rs_obj is None and hasattr(board_plan, "resolve_stackup"):
+                try:
+                    rs_obj = board_plan.resolve_stackup()
+                except Exception:
+                    rs_obj = None
+            has_explicit_roles = bool(getattr(board_plan, "has_explicit_layer_roles", False))
+            bp_planes = tuple(int(x) for x in (getattr(board_plan, "plane_layers", ()) or ()))
+            bp_sigs = tuple(
+                int(x)
+                for x in (
+                    getattr(board_plan, "eligible_routing_layers", ())
+                    or getattr(board_plan, "routing_layers", ())
+                    or ()
+                )
+            )
+            rs_planes = tuple(int(x) for x in (getattr(rs_obj, "plane_layer_ids", ()) or ())) if rs_obj is not None else ()
+            rs_sigs = tuple(int(x) for x in (getattr(rs_obj, "signal_layer_ids", ()) or ())) if rs_obj is not None else ()
+            if has_explicit_roles or bp_planes or rs_planes:
+                chosen_planes = bp_planes if (has_explicit_roles and bp_planes) else (rs_planes or bp_planes)
+                chosen_sigs = bp_sigs if (has_explicit_roles and bp_sigs) else (rs_sigs or bp_sigs)
+                explicit_plan_planes = {lid for lid in chosen_planes if 15 <= lid <= 46}
+                explicit_plan_signals = {lid for lid in chosen_sigs if 15 <= lid <= 46}
+                explicit_plan_planes -= explicit_plan_signals
+                if explicit_plan_planes:
+                    # Top-adjacent inner reference plane for Faraday crystal/inductor shield check
+                    top_shield_plane_layers = {min(explicit_plan_planes)}
+                else:
+                    top_shield_plane_layers = set()
+
+        if explicit_plan_planes is not None:
+            protected_plane_layers = set(explicit_plan_planes)
+        elif is_six_plus_layer:
             bx1_p, by1_p, bx2_p, by2_p = pcb.board_bbox
             board_area = max(1.0, (bx2_p - bx1_p) * (by2_p - by1_p))
             pours_per_inner: dict[int, list[Any]] = {}
             for pr in pcb.pours:
                 if 15 <= pr.layer_id <= 46:
                     pours_per_inner.setdefault(pr.layer_id, []).append(pr)
-            protected_plane_layers: set[int] = {15}
+            l15_name = str((pcb.layers.get(15) or {}).get("layerName") or "").strip().upper()
+            protected_plane_layers = (
+                set() if re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL)", l15_name) else {15}
+            )
             inner_cu_layers = sorted(lid for lid in copper_layers if 15 <= lid <= 46)
             l18_is_gnd_plane = False
             if 18 in inner_cu_layers:
@@ -1281,8 +1320,11 @@ def audit_pcb_geometry(
                 )
                 if gnd_pours and max_gnd_ratio >= 0.50 and len(non_gnd_pours) <= 2:
                     protected_plane_layers.add(lid)
+            if protected_plane_layers:
+                top_shield_plane_layers = {min(protected_plane_layers)}
         else:
             protected_plane_layers = {15, 16}
+            top_shield_plane_layers = {15}
         inner_tracks = [
             t
             for t in pcb.tracks
@@ -1308,7 +1350,7 @@ def audit_pcb_geometry(
                 hv_boxes.append((comp.bbox[0] - 80, comp.bbox[1] - 80, comp.bbox[2] + 80, comp.bbox[3] + 80))
 
         for reg in pcb.regions:
-            if reg.layer_id == 15 and any(k in reg.prohibit_types for k in ("COPPER", "PLANE", "POUR")):
+            if reg.layer_id in top_shield_plane_layers and any(k in reg.prohibit_types for k in ("COPPER", "PLANE", "POUR")):
                 if any(_bboxes_overlap(reg.bbox, hb) for hb in hv_boxes):
                     continue
                 for des, comp in pcb.components.items():
@@ -1319,8 +1361,8 @@ def audit_pcb_geometry(
                             des,
                             comp.x,
                             comp.y,
-                            f"L2_GND (layer 15) keepout cuts reference ground directly under '{des}' (violates ST AN2867 §7.2 / TI SLVA477).",
-                            "Keep L1 no-pour if desired, but restore 100% solid L2_GND under crystals and shielded inductors for Faraday shielding.",
+                            f"Reference ground plane (layer {reg.layer_id}) keepout cuts reference ground directly under '{des}' (violates ST AN2867 §7.2 / TI SLVA477).",
+                            "Keep L1 no-pour if desired, but restore 100% solid reference ground plane under crystals and shielded inductors for Faraday shielding.",
                         )
                         break
 
