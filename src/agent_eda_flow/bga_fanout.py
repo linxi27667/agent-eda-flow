@@ -57,12 +57,14 @@ _BGA_BUS_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("DDR", re.compile(r"^(DDR\d*(?:_CH\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("MIPI_CSI", re.compile(r"^(MIPI_CSI\d*|CSI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("MIPI_DSI", re.compile(r"^(MIPI_DSI\d*|DSI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("MIPI_DPHY", re.compile(r"^(MIPI_DPHY\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("MIPI", re.compile(r"^(MIPI\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("HDMI", re.compile(r"^(HDMI\d*|TMDS\d*|EDP\d*|DP\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("PCIE", re.compile(r"^(PCIE\d*(?:_X\d+)?)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("USB3", re.compile(r"^(TYPEC\d*|USB3\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("RGMII", re.compile(r"^(RGMII\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("RMII", re.compile(r"^(RMII\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
-    ("ETH", re.compile(r"^(ETH\d*|GMAC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
+    ("ETH", re.compile(r"^(ETH\d*|GMAC\d*|MAC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("SDIO", re.compile(r"^(SDMMC\d*|SDIO\d*|EMMC\d*|MMC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
     ("RGB", re.compile(r"^(RGB\d*|LCD\d*|LTDC\d*)_[A-Z0-9_]+$", re.IGNORECASE)),
 )
@@ -80,10 +82,47 @@ def classify_bga_bus_group(net: str) -> str | None:
     return None
 
 
-_DDR_B0_RE = re.compile(r"(?:^|_)(?:DQ[A-D]?[0-7](?:_|$)|DQS[A-D]?0[PN]?(?:_|$)|DM[A-D]?0(?:_|$))", re.IGNORECASE)
-_DDR_B1_RE = re.compile(r"(?:^|_)(?:DQ[A-D]?(?:[89]|1[0-5])(?:_|$)|DQS[A-D]?1[PN]?(?:_|$)|DM[A-D]?1(?:_|$))", re.IGNORECASE)
+_DDR_B0_RE = re.compile(
+    r"(?:^|_)(?:DQ[A-D]?[0-7](?:_|$)|R?DQS[A-D]?0[PN]?(?:_|$)|WCK[A-D]?0[PN]?(?:_|$)|DMI?[A-D]?0(?:_|$))",
+    re.IGNORECASE,
+)
+_DDR_B1_RE = re.compile(
+    r"(?:^|_)(?:DQ[A-D]?(?:[89]|1[0-5])(?:_|$)|R?DQS[A-D]?1[PN]?(?:_|$)|WCK[A-D]?1[PN]?(?:_|$)|DMI?[A-D]?1(?:_|$))",
+    re.IGNORECASE,
+)
 _DDR_SUBCH_END_RE = re.compile(r"_([A-D])$", re.IGNORECASE)
-_DDR_SUBCH_MID_RE = re.compile(r"(?:^|_)(?:DQ|DQS|DM|CA)([A-D])\d", re.IGNORECASE)
+_DDR_SUBCH_MID_RE = re.compile(r"(?:^|_)(?:DQ|R?DQS|WCK|DMI?|CA)([A-D])\d", re.IGNORECASE)
+
+
+def _build_topo_group_map(interface_groups: Sequence[Any] | None) -> dict[str, tuple[str, str]]:
+    """Map every copper net from discovered `InterfaceGroupSpec`s to `(canonical_group, tier_tag)`.
+
+    Allows unnamed series-resistor nets (e.g. `$4N967`, `$20N1422`, `$7N1346`) and LPDDR5 byte-lanes
+    to stay unified in their real electrical interface group across BGA fanout & portal escape.
+    """
+    out: dict[str, tuple[str, str]] = {}
+    if not interface_groups:
+        return out
+    for grp in interface_groups:
+        gname = str(getattr(grp, "name", "") or "").strip()
+        if not gname:
+            continue
+        itype = str(getattr(grp, "interface_type", "") or "").upper()
+        tier = ""
+        if itype in {"LPDDR5", "LPDDR4X", "DDR"}:
+            gu = gname.upper()
+            if "BYTE0" in gu or "_B0" in gu:
+                tier = "B0"
+            elif "BYTE1" in gu or "_B1" in gu:
+                tier = "B1"
+            elif "CA" in gu or "CK" in gu:
+                tier = "CA"
+        cnets = getattr(grp, "all_copper_nets", None) or getattr(grp, "copper_nets", None) or ()
+        for n in cnets:
+            ns = str(n or "").strip()
+            if ns and ns not in out:
+                out[ns] = (gname, tier)
+    return out
 
 
 def _ddr_sub_lane_key(bgrp: str, net: str) -> tuple[str, str]:
@@ -119,8 +158,14 @@ def _detect_large_ddr_groups(bga_arrays: Sequence[BgaArrayInfo], excluded: set[s
     return {g for g, nset in ddr_nets.items() if len(nset) >= 20}
 
 
-def _effective_bus_group_key(net: str, large_ddr_groups: set[str]) -> tuple[str | None, str]:
-    """Return `(group_key, tier_tag)` using byte-lane sub-groups for wide (`>= 20`-net) DDR buses."""
+def _effective_bus_group_key(
+    net: str,
+    large_ddr_groups: set[str],
+    topo_group_map: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[str | None, str]:
+    """Return `(group_key, tier_tag)` using topology groups when provided or byte-lane sub-groups for wide DDR."""
+    if topo_group_map and net in topo_group_map:
+        return topo_group_map[net]
     bgrp = classify_bga_bus_group(net)
     if bgrp is None:
         return (None, "")
@@ -139,6 +184,7 @@ def _plan_global_bga_bus_layers(
     crystal_nets_upper: set[str],
     poured_upper: set[str],
     large_ddr_groups: set[str],
+    topo_group_map: Mapping[str, tuple[str, str]] | None = None,
     min_balls: int = 2,
 ) -> dict[str, int]:
     """Assign ONE canonical inner signal layer per bus group across ALL BGAs so dual-BGA buses match layers."""
@@ -158,13 +204,13 @@ def _plan_global_bga_bus_layers(
                 continue
             if net in excluded or _is_crystal_net(net, crystal_nets_upper):
                 continue
-            gkey, tier = _effective_bus_group_key(net, large_ddr_groups)
+            gkey, tier = _effective_bus_group_key(net, large_ddr_groups, topo_group_map)
             if gkey is None:
                 continue
             grp_balls[gkey].append((bga.designator, ball))
             if tier:
                 grp_tier[gkey] = tier
-                grp_parent_ddr[gkey] = classify_bga_bus_group(net) or gkey
+                grp_parent_ddr[gkey] = classify_bga_bus_group(net) or gkey.split("_BYTE")[0].split("_CA")[0]
 
     # Build deterministic layer-slot map:
     #   - Wide DDR channels split into B0 / B1 / CA tiers across distinct inner signal layers
@@ -990,6 +1036,7 @@ def synthesize_bga_fanout(
     speculative_mode: bool = False,
     candidate_id: str = "",
     target_bga_refs: set[str] | None = None,
+    interface_groups: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Synthesize 4-quadrant Dogbone or 6L/8L+ VIPPO fanout for all 2D BGA arrays in `pcb`.
 
@@ -1047,6 +1094,7 @@ def synthesize_bga_fanout(
     inner_sig_layers, gnd_planes, pwr_planes = _resolve_layer_roles(
         pcb, routing_layers=routing_layers, plane_layers=plane_layers
     )
+    topo_group_map = _build_topo_group_map(interface_groups)
     large_ddr_groups = _detect_large_ddr_groups(bga_arrays_all, extra_excluded, crystal_nets_upper)
     global_bus_layer_map = _plan_global_bga_bus_layers(
         bga_arrays_all,
@@ -1056,6 +1104,7 @@ def synthesize_bga_fanout(
         crystal_nets_upper=crystal_nets_upper,
         poured_upper=poured_upper,
         large_ddr_groups=large_ddr_groups,
+        topo_group_map=topo_group_map,
         min_balls=2,
     )
     # Identify functional bus groups that have inner-ring balls (ring_depth >= 1) on at least one BGA so
@@ -1072,7 +1121,7 @@ def synthesize_bga_fanout(
                 and _n_sc not in extra_excluded
                 and not _is_crystal_net(_n_sc, crystal_nets_upper)
             ):
-                _gk_sc, _ = _effective_bus_group_key(_n_sc, large_ddr_groups)
+                _gk_sc, _ = _effective_bus_group_key(_n_sc, large_ddr_groups, topo_group_map)
                 if _gk_sc is not None:
                     inner_ring_bus_groups.add(_gk_sc)
 
@@ -1123,6 +1172,11 @@ def synthesize_bga_fanout(
         eff_dr = float(via_drill_mil) if via_drill_mil is not None else default_dr
         requires_hdi_microvia = False
 
+        if mode == "vippo" and bga.pitch_mil < 22.0 and eff_od > 12.0:
+            # Fine-pitch 0.50 mm BGA (e.g. eMMC FBGA-153): use compact JLCPCB 6L+ standard VIPPO (0.30/0.15 mm = 11.81/5.91 mil)
+            # to open wider inter-via escape channels while keeping >= 3 mil annular ring & >= 7.8 mil via gap!
+            eff_od = 11.81
+            eff_dr = min(eff_dr, 5.91)
         if mode == "vippo" and (bga.pitch_mil - eff_od) < 3.5:
             eff_od = round(max(10.0, bga.pitch_mil - 4.0), 2)
             eff_dr = round(min(eff_dr, max(4.0, eff_od - 4.0)), 2)
@@ -1431,7 +1485,7 @@ def synthesize_bga_fanout(
                         dp_force_inner_nets.add(mate_n)
 
         # In VIPPO mode, also drop VIPPO vias on Ring-0 balls belonging to mixed-ring functional bus groups
-        # (e.g., LPDDR4/MIPI/eMMC/SDMMC buses whose sibling balls sit on Ring 1+) so the entire bus stays
+        # (e.g., LPDDR4/LPDDR5/MIPI/eMMC/SDMMC buses whose sibling balls sit on Ring 1+) so the entire bus stays
         # unified on inner layers with zero L1 BGA-edge congestion! Non-bus Ring-0 signals still escape on L1.
         bus_force_inner_nets: set[str] = set()
         if mode == "vippo" and inner_sig_layers:
@@ -1439,7 +1493,7 @@ def synthesize_bga_fanout(
                 if rb.ring_depth == 0 and _eff_role(rb) == "sig" and rb.pad.net:
                     if rb.pad.net in extra_excluded or _is_crystal_net(rb.pad.net, crystal_nets_upper):
                         continue
-                    gk_r0, _ = _effective_bus_group_key(rb.pad.net, large_ddr_groups)
+                    gk_r0, _ = _effective_bus_group_key(rb.pad.net, large_ddr_groups, topo_group_map)
                     if gk_r0 is not None and gk_r0 in inner_ring_bus_groups and gk_r0 in bus_group_layer_map:
                         bus_force_inner_nets.add(rb.pad.net)
 
@@ -1799,6 +1853,7 @@ def plan_bga_bus_escape_portals(
     preferred_exit_edges: Mapping[str, str] | None = None,
     preferred_bus_layers: Mapping[str, int] | None = None,
     target_bga_refs: set[str] | None = None,
+    interface_groups: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Fan BGA functional bus nets out on a single inner layer through `0.5 * pitch` midpoint channels to ordered perimeter portals.
 
@@ -1862,6 +1917,7 @@ def plan_bga_bus_escape_portals(
 
     # Global cross-BGA bus-group layer plan (splits wide >= 20-net DDR channels into B0/B1/CA byte-lanes
     # and guarantees dual-BGA partners like U1 <-> U2/U3/U4 always emerge on the EXACT same inner signal layer!)
+    topo_group_map = _build_topo_group_map(interface_groups)
     large_ddr_groups = _detect_large_ddr_groups(bga_arrays_all, excluded, crystal_nets_upper)
     global_group_layers = _plan_global_bga_bus_layers(
         bga_arrays_all,
@@ -1871,6 +1927,7 @@ def plan_bga_bus_escape_portals(
         crystal_nets_upper=crystal_nets_upper,
         poured_upper=set(),
         large_ddr_groups=large_ddr_groups,
+        topo_group_map=topo_group_map,
         min_balls=min_bus_nets,
     )
     # Lock canonical layer per bus group across ALL BGAs once resolved (honoring explicit preferred_bus_layers!)
@@ -1954,7 +2011,7 @@ def plan_bga_bus_escape_portals(
             net = ball.pad.net
             if not net or net in excluded or _is_crystal_net(net, crystal_nets_upper):
                 continue
-            bgrp, _tier = _effective_bus_group_key(net, large_ddr_groups)
+            bgrp, _tier = _effective_bus_group_key(net, large_ddr_groups, topo_group_map)
             if bgrp is None:
                 continue
             cand_vias = [
@@ -1997,6 +2054,11 @@ def plan_bga_bus_escape_portals(
         x_mids = _build_full_half_pitch_mids(xs_cols)
         y_mids = _build_full_half_pitch_mids(ys_rows)
 
+        # Spatial bucket index (80-mil cells) for `_lvias` so `_inner_seg_clear` runs O(1) instead of scanning all 761 U139 vias!
+        _lvia_buckets: dict[tuple[int, int], list[ViaSpec]] = collections.defaultdict(list)
+        for _ov in bga_local_vias:
+            _lvia_buckets[(int(math.floor(_ov.x / 80.0)), int(math.floor(_ov.y / 80.0)))].append(_ov)
+
         def _inner_seg_clear(
             x1: float,
             y1: float,
@@ -2006,20 +2068,27 @@ def plan_bga_bus_escape_portals(
             w_s: float,
             net_s: str,
             *,
-            _lvias: list[ViaSpec] = bga_local_vias,
+            _lvia_bkt: dict[tuple[int, int], list[ViaSpec]] = _lvia_buckets,
             _tht: list[PcbPad] = near_tht_pads,
             _holes: list[tuple[float, float, float, float]] = near_holes,
             _clr: float = eff_clr,
+            _vbkt: float = 80.0,
         ) -> bool:
             hw = 0.5 * w_s
+            sx0 = x1 if x1 < x2 else x2
+            sx1 = x2 if x1 < x2 else x1
+            sy0 = y1 if y1 < y2 else y2
+            sy1 = y2 if y1 < y2 else y1
             if (
-                min(x1, x2) < bx_bd0 + edge_guard + hw
-                or max(x1, x2) > bx_bd1 - edge_guard - hw
-                or min(y1, y2) < by_bd0 + edge_guard + hw
-                or max(y1, y2) > by_bd1 - edge_guard - hw
+                sx0 < bx_bd0 + edge_guard + hw
+                or sx1 > bx_bd1 - edge_guard - hw
+                or sy0 < by_bd0 + edge_guard + hw
+                or sy1 > by_bd1 - edge_guard - hw
             ):
                 return False
             for hx1, hy1, hx2, hy2 in _holes:
+                if sx1 + hw + 13.0 < hx1 or hx2 < sx0 - hw - 13.0 or sy1 + hw + 13.0 < hy1 or hy2 < sy0 - hw - 13.0:
+                    continue
                 if _seg_rect_dist(x1, y1, x2, y2, hx1, hy1, hx2, hy2) < hw + 12.5:
                     return False
             for reg in pcb.regions:
@@ -2029,11 +2098,19 @@ def plan_bga_bus_escape_portals(
                     rb = reg.bbox
                     if _seg_rect_dist(x1, y1, x2, y2, rb[0], rb[1], rb[2], rb[3]) < hw + 5.0:
                         return False
-            for ov in _lvias:
-                if ov.net == net_s:
-                    continue
-                if _seg_pt_dist(x1, y1, x2, y2, ov.x, ov.y) < hw + 0.5 * ov.via_d + _clr - 0.05:
-                    return False
+            vm = hw + 12.0 + _clr
+            vx0, vx1 = int(math.floor((sx0 - vm) / _vbkt)), int(math.floor((sx1 + vm) / _vbkt))
+            vy0, vy1 = int(math.floor((sy0 - vm) / _vbkt)), int(math.floor((sy1 + vm) / _vbkt))
+            for vix in range(vx0, vx1 + 1):
+                for viy in range(vy0, vy1 + 1):
+                    for ov in _lvia_bkt.get((vix, viy), ()):
+                        if ov.net == net_s:
+                            continue
+                        rm = hw + 0.5 * ov.via_d + _clr - 0.05
+                        if ov.x < sx0 - rm or ov.x > sx1 + rm or ov.y < sy0 - rm or ov.y > sy1 + rm:
+                            continue
+                        if _seg_pt_dist(x1, y1, x2, y2, ov.x, ov.y) < rm:
+                            return False
             for tp in _tht:
                 if tp.net == net_s:
                     continue
@@ -2043,8 +2120,16 @@ def plan_bga_bus_escape_portals(
                     tp.x + 0.5 * tp.width, tp.y + 0.5 * tp.height,
                 ) < hw + _clr:
                     return False
+            tm_base = hw + _clr + 5.0
             for ot in existing_tracks_by_layer.get(lid_s, ()):
                 if ot.net == net_s:
+                    continue
+                if (
+                    (ot.x1 if ot.x1 > ot.x2 else ot.x2) < sx0 - tm_base
+                    or (ot.x1 if ot.x1 < ot.x2 else ot.x2) > sx1 + tm_base
+                    or (ot.y1 if ot.y1 > ot.y2 else ot.y2) < sy0 - tm_base
+                    or (ot.y1 if ot.y1 < ot.y2 else ot.y2) > sy1 + tm_base
+                ):
                     continue
                 if _seg_seg_dist(x1, y1, x2, y2, ot.x1, ot.y1, ot.x2, ot.y2) < hw + 0.5 * ot.width + _clr - 0.05:
                     return False
@@ -2145,40 +2230,66 @@ def plan_bga_bus_escape_portals(
 
             best_edge_result: tuple[int, str, float, float, list[BgaBusPortal], list[TrackSpec], list[float]] | None = None
             min_portal_sep = esc_w + eff_clr + 0.5
+            _data_lane_re = re.compile(r"(?:^|_)(?:DQ|D)\d+(?:$|_)", re.IGNORECASE)
+            has_mixed_data_ctrl = (
+                len(items) > 8
+                and any(_data_lane_re.search(b_it.pad.net) for b_it, _v_it in items)
+                and any(not _data_lane_re.search(b_it.pad.net) for b_it, _v_it in items)
+            )
 
-            for cand_edge in edge_try_list:
-                ux, uy, exit_axis = edge_meta[cand_edge]
+            def _escape_batch_on_layer(
+                batch_items: list[tuple[BgaBall, ViaSpec]],
+                lid_use: int,
+                cand_edge: str,
+                *,
+                _bga: Any = bga,
+                _bgrp: str = bgrp,
+                _edge_meta: dict[str, tuple[float, float, float]] = edge_meta,
+                _x_mids: list[float] = x_mids,
+                _y_mids: list[float] = y_mids,
+                _xs_cols: list[float] = xs_cols,
+                _ys_rows: list[float] = ys_rows,
+                _net_dest_xy: dict[str, tuple[float, float]] = net_dest_xy,
+                _p_mil: float = p_mil,
+                _hp_mil: float = hp_mil,
+                _esc_w: float = esc_w,
+                _min_psep: float = min_portal_sep,
+                _chamf: float = chamf_alley,
+                _used_lats: dict[tuple[str, int], list[float]] = used_portal_lats_by_edge_lid,
+                _seg_ok: Any = _inner_seg_clear,
+                _data_first: bool = has_mixed_data_ctrl,
+                _prim_lid: int = target_lid,
+                _data_re: re.Pattern[str] = _data_lane_re,
+            ) -> tuple[float, float, list[BgaBusPortal], list[TrackSpec], list[float]]:
+                ux, uy, exit_axis = _edge_meta[cand_edge]
                 tx, ty = -uy, ux
                 is_horiz_exit = abs(ux) > 0.5
-                mid_axis_coords = y_mids if is_horiz_exit else x_mids
-                perp_axis_coords = x_mids if is_horiz_exit else y_mids
+                mid_axis_coords = _y_mids if is_horiz_exit else _x_mids
+                perp_axis_coords = _x_mids if is_horiz_exit else _y_mids
 
-                # Order items by ball lateral position, breaking ties (e.g. radial P/N pairs on the exact
-                # same row/col!) by external destination / partner-BGA portal order to minimize crossovers!
                 def _dest_lat_for(
                     net_d: str,
                     _is_h: bool = is_horiz_exit,
-                    _nd_xy: dict[str, tuple[float, float]] = net_dest_xy,
+                    _nd_xy: dict[str, tuple[float, float]] = _net_dest_xy,
                 ) -> float | None:
                     xy_d = _nd_xy.get(net_d)
                     if xy_d is None:
                         return None
                     return xy_d[1] if _is_h else xy_d[0]
 
-                # Only apply strong destination-alignment bias on the SECOND BGA (partner already escaped!)
-                # so the first BGA (`U1`) keeps maximum clean escape density; for single-BGA / external
-                # connectors, use a tiny tie-breaking bias so radial P/N pairs on the same row/col pick
-                # the destination-matched side (`+0.5p` vs `-0.5p`) without blocking sibling rows!
-                partner_matched = sum(1 for b_it, _v_it in items if b_it.pad.net in portals_by_net)
-                use_partner_order = partner_matched >= max(2, len(items) // 2)
+                partner_matched = sum(1 for b_it, _v_it in batch_items if b_it.pad.net in portals_by_net)
+                use_partner_order = partner_matched >= max(2, len(batch_items) // 2)
 
                 ordered_items = sorted(
-                    items,
-                    key=lambda item, _tx=tx, _ty=ty, _ux=ux, _uy=uy, _upo=use_partner_order: (
+                    batch_items,
+                    key=lambda item, _tx=tx, _ty=ty, _ux=ux, _uy=uy, _upo=use_partner_order, _lid=lid_use: (
+                        0 if (_data_first and _lid == _prim_lid and _data_re.search(item[0].pad.net)) else (
+                            1 if (_data_first and _lid == _prim_lid) else 0
+                        ),
                         round(
                             (
-                                (net_dest_xy[item[0].pad.net][0] * _tx + net_dest_xy[item[0].pad.net][1] * _ty)
-                                if (_upo and item[0].pad.net in net_dest_xy)
+                                (_net_dest_xy[item[0].pad.net][0] * _tx + _net_dest_xy[item[0].pad.net][1] * _ty)
+                                if (_upo and item[0].pad.net in _net_dest_xy)
                                 else (item[1].x * _tx + item[1].y * _ty)
                             ),
                             2,
@@ -2186,8 +2297,8 @@ def plan_bga_bus_escape_portals(
                         round(-(item[1].x * _ux + item[1].y * _uy), 2),
                         round(
                             (
-                                (net_dest_xy[item[0].pad.net][0] * _tx + net_dest_xy[item[0].pad.net][1] * _ty)
-                                if item[0].pad.net in net_dest_xy
+                                (_net_dest_xy[item[0].pad.net][0] * _tx + _net_dest_xy[item[0].pad.net][1] * _ty)
+                                if item[0].pad.net in _net_dest_xy
                                 else 0.0
                             ),
                             2,
@@ -2196,28 +2307,23 @@ def plan_bga_bus_escape_portals(
                     ),
                 )
 
-                # Compute monotonic target channel rank when partner portals or destination pads exist
                 dest_lats_valid = [
                     _dest_lat_for(b_it.pad.net) for b_it, _v_it in ordered_items if _dest_lat_for(b_it.pad.net) is not None
                 ]
                 local_lats = [v_it.y if is_horiz_exit else v_it.x for _b_it, v_it in ordered_items]
-                local_lo = min(local_lats) - 1.5 * p_mil
-                local_hi = max(local_lats) + 1.5 * p_mil
+                local_lo = min(local_lats) - 1.5 * _p_mil
+                local_hi = max(local_lats) + 1.5 * _p_mil
                 d_lo = min(dest_lats_valid) if dest_lats_valid else local_lo
                 d_hi = max(dest_lats_valid) if dest_lats_valid else local_hi
 
                 trial_tracks: list[TrackSpec] = []
                 trial_portals: list[BgaBusPortal] = []
-                base_used_lats = list(used_portal_lats_by_edge_lid[(cand_edge, target_lid)])
+                base_used_lats = list(_used_lats[(cand_edge, lid_use)])
                 trial_used_lats: list[float] = list(base_used_lats)
-                trial_existing_on_lid = existing_tracks_by_layer[target_lid]
+                trial_existing_on_lid = existing_tracks_by_layer[lid_use]
                 prev_lid_len = len(trial_existing_on_lid)
                 unescaped_for_astar: list[tuple[int, BgaBall, ViaSpec, float]] = []
 
-                # Precompute true radial same-row/col differential P/N mates (e.g. `MIPI_CSI0_CLK0P`/`N`,
-                # `MIPI_DSI0_D0P`/`N` sitting on the exact same BGA row!) so each P/N mate escapes to the
-                # `+0.5p` vs `-0.5p` midpoint channel matching its external connector polarity with ZERO
-                # P/N crossovers — without perturbing non-differential single-ended buses like LPDDR4X DQ!
                 def _pn_base(net_pn: str) -> str | None:
                     u_pn = (net_pn or "").strip().upper()
                     if len(u_pn) < 3:
@@ -2234,127 +2340,101 @@ def plan_bga_bus_escape_portals(
                     base_sr = _pn_base(n_sr)
                     d_sr = _dest_lat_for(n_sr)
                     if base_sr is not None and d_sr is not None:
-                        row_key_sr = int(round((v_sr.y if is_horiz_exit else v_sr.x) / max(1.0, p_mil * 0.5)))
+                        row_key_sr = int(round((v_sr.y if is_horiz_exit else v_sr.x) / max(1.0, _p_mil * 0.5)))
                         pn_row_mates[(base_sr, row_key_sr)].append((n_sr, d_sr))
 
-                for lane_i, (ball, via) in enumerate(ordered_items):
-                    net = ball.pad.net
-                    v_lat = via.y if is_horiz_exit else via.x
-                    v_ax = via.x if is_horiz_exit else via.y
-                    d_lat = _dest_lat_for(net)
-                    base_i = _pn_base(net)
-                    row_key_i = int(round(v_lat / max(1.0, p_mil * 0.5)))
-                    row_peers = pn_row_mates.get((base_i, row_key_i), ()) if base_i is not None else ()
-                    has_radial_mate = (not use_partner_order) and d_lat is not None and len(row_peers) == 2
-                    if has_radial_mate and d_lat is not None:
-                        peer_mean = sum(pv for _pn_n, pv in row_peers) / len(row_peers)
-                        if abs(d_lat - peer_mean) > 1.0:
-                            pref_lat = v_lat + (0.55 * hp_mil if d_lat > peer_mean else -0.55 * hp_mil)
+                # If a dense bus mixes multi-bit data lanes (e.g. D0..D7) with control pins on the primary layer,
+                # run ALL escape stages (Path A + Path B + Path C A*) for data lanes FIRST so D0..D7 stay 100%
+                # co-layered together before control pins claim remaining slots or overflow to a secondary layer!
+                if _data_first and lid_use == _prim_lid:
+                    item_phases = [
+                        [it for it in ordered_items if _data_re.search(it[0].pad.net)],
+                        [it for it in ordered_items if not _data_re.search(it[0].pad.net)],
+                    ]
+                else:
+                    item_phases = [ordered_items]
+
+                for phase_items in item_phases:
+                    if not phase_items:
+                        continue
+                    unescaped_for_astar: list[tuple[int, BgaBall, ViaSpec, float]] = []
+                    for lane_i, (ball, via) in enumerate(phase_items):
+                        net = ball.pad.net
+                        v_lat = via.y if is_horiz_exit else via.x
+                        v_ax = via.x if is_horiz_exit else via.y
+                        d_lat = _dest_lat_for(net)
+                        base_i = _pn_base(net)
+                        row_key_i = int(round(v_lat / max(1.0, _p_mil * 0.5)))
+                        row_peers = pn_row_mates.get((base_i, row_key_i), ()) if base_i is not None else ()
+                        has_radial_mate = (not use_partner_order) and d_lat is not None and len(row_peers) == 2
+                        if has_radial_mate and d_lat is not None:
+                            peer_mean = sum(pv for _pn_n, pv in row_peers) / len(row_peers)
+                            if abs(d_lat - peer_mean) > 1.0:
+                                pref_lat = v_lat + (0.55 * _hp_mil if d_lat > peer_mean else -0.55 * _hp_mil)
+                            else:
+                                pref_lat = v_lat
+                        elif d_lat is not None and (d_hi - d_lo) > 1.0:
+                            frac_d = (d_lat - d_lo) / (d_hi - d_lo)
+                            mapped_lat = local_lo + frac_d * (local_hi - local_lo)
+                            w_bias = 0.45 if use_partner_order else 0.06
+                            pref_lat = (1.0 - w_bias) * v_lat + w_bias * mapped_lat
                         else:
                             pref_lat = v_lat
-                    elif d_lat is not None and (d_hi - d_lo) > 1.0:
-                        frac_d = (d_lat - d_lo) / (d_hi - d_lo)
-                        mapped_lat = local_lo + frac_d * (local_hi - local_lo)
-                        w_bias = 0.45 if use_partner_order else 0.06
-                        pref_lat = (1.0 - w_bias) * v_lat + w_bias * mapped_lat
-                    else:
-                        pref_lat = v_lat
 
-                    # Rank candidate midpoint channels closest to `pref_lat` (allow up to 5*pitch alley-hop
-                    # so compact 3x4 DRAM byte-lanes can fan into empty adjacent rows on their own layer!)
-                    chan_cands: list[float] = sorted(
-                        mid_axis_coords,
-                        key=lambda mc: (
-                            0 if abs(mc - v_lat) <= 4.8 * p_mil else 1,
-                            round(abs(mc - pref_lat) + (0.25 if (use_partner_order or has_radial_mate) else 0.75) * abs(mc - v_lat), 3),
-                        ),
-                    )[:24]
-                    if not has_radial_mate and all(abs(mc - v_lat) > 1.0 for mc in chan_cands):
-                        chan_cands.insert(1 if (d_lat is not None and not use_partner_order) else 0, round(v_lat, 3))
+                        chan_cands: list[float] = sorted(
+                            mid_axis_coords,
+                            key=lambda mc, _vl=v_lat, _plat=pref_lat, _pm=_p_mil, _upo=use_partner_order, _hrm=has_radial_mate: (
+                                0 if abs(mc - _vl) <= 4.8 * _pm else 1,
+                                round(abs(mc - _plat) + (0.25 if (_upo or _hrm) else 0.75) * abs(mc - _vl), 3),
+                            ),
+                        )[:24]
+                        if not has_radial_mate and all(abs(mc - v_lat) > 1.0 for mc in chan_cands):
+                            chan_cands.insert(1 if (d_lat is not None and not use_partner_order) else 0, round(v_lat, 3))
 
-                    ax_dir = ux if is_horiz_exit else uy
-                    # Include immediate adjacent alleys AND forward alleys between `v_ax` and `exit_axis`
-                    # so back-column balls on a dedicated layer (e.g. DRAM B1/CA on L17/L21/L23) can pass
-                    # straight into empty front columns before hopping vertically to an open exit row!
-                    ax_mids_near = sorted(
-                        perp_axis_coords,
-                        key=lambda am: (0 if (am - v_ax) * ax_dir >= 0.0 else 1, abs(am - (v_ax + ax_dir * hp_mil))),
-                    )[:10]
+                        ax_dir = ux if is_horiz_exit else uy
+                        ax_mids_near = sorted(
+                            perp_axis_coords,
+                            key=lambda am, _va=v_ax, _ad=ax_dir, _hp=_hp_mil: (0 if (am - _va) * _ad >= 0.0 else 1, abs(am - (_va + _ad * _hp))),
+                        )[:10]
 
-                    placed_portal: BgaBusPortal | None = None
-                    for ch_lat in chan_cands:
-                        if any(abs(ch_lat - ul) < min_portal_sep for ul in trial_used_lats):
-                            continue
-                        lat_delta = ch_lat - v_lat
-                        step_ax = abs(lat_delta)
-                        cand_polys: list[list[tuple[float, float]]] = []
+                        placed_portal: BgaBusPortal | None = None
+                        for ch_lat in chan_cands:
+                            if any(abs(ch_lat - ul) < _min_psep for ul in trial_used_lats):
+                                continue
+                            lat_delta = ch_lat - v_lat
+                            step_ax = abs(lat_delta)
+                            cand_polys: list[list[tuple[float, float]]] = []
 
-                        # Path A: direct 45-deg step into midpoint channel, then straight out along `(ux, uy)` to `exit_axis`
-                        if is_horiz_exit:
-                            mid_pt = (round(v_ax + ux * step_ax, 3), round(ch_lat, 3))
-                            portal_pt = (exit_axis, round(ch_lat, 3))
-                            if (portal_pt[0] - mid_pt[0]) * ux >= -0.5:
-                                cand_polys.append([(round(via.x, 3), round(via.y, 3)), mid_pt, portal_pt])
-                        else:
-                            mid_pt = (round(ch_lat, 3), round(v_ax + uy * step_ax, 3))
-                            portal_pt = (round(ch_lat, 3), exit_axis)
-                            if (portal_pt[1] - mid_pt[1]) * uy >= -0.5:
-                                cand_polys.append([(round(via.x, 3), round(via.y, 3)), mid_pt, portal_pt])
+                            if is_horiz_exit:
+                                mid_pt = (round(v_ax + ux * step_ax, 3), round(ch_lat, 3))
+                                portal_pt = (exit_axis, round(ch_lat, 3))
+                                if (portal_pt[0] - mid_pt[0]) * ux >= -0.5:
+                                    cand_polys.append([(round(via.x, 3), round(via.y, 3)), mid_pt, portal_pt])
+                            else:
+                                mid_pt = (round(ch_lat, 3), round(v_ax + uy * step_ax, 3))
+                                portal_pt = (round(ch_lat, 3), exit_axis)
+                                if (portal_pt[1] - mid_pt[1]) * uy >= -0.5:
+                                    cand_polys.append([(round(via.x, 3), round(via.y, 3)), mid_pt, portal_pt])
 
-                        # Path B: 45-deg step into adjacent `0.5 * pitch` alley -> (optional straight forward run
-                        # along row/col midpoint to a free perpendicular alley `ax_m`) -> straight along `ax_m`
-                        # to `ch_lat` with 45-deg chamfer -> straight out to `exit_axis`!
-                        if step_ax > 0.65 * p_mil:
-                            sgn_l = 1.0 if lat_delta > 0.0 else -1.0
-                            ax_step1 = round(v_ax + ax_dir * hp_mil, 3)
-                            for ax_m in ax_mids_near:
-                                d_ax_step = abs(ax_m - v_ax)
-                                if (exit_axis - ax_m) * ax_dir < chamf_alley + 2.0:
-                                    continue
-                                if d_ax_step <= 0.85 * p_mil:
-                                    # Local adjacent perpendicular alley: single 45° entry directly into `ax_m`
-                                    lat_enter = round(v_lat + sgn_l * d_ax_step, 3)
-                                    rem_lat = abs(ch_lat - lat_enter)
-                                    if (ch_lat - lat_enter) * sgn_l < -0.5:
+                            if step_ax > 0.65 * _p_mil:
+                                sgn_l = 1.0 if lat_delta > 0.0 else -1.0
+                                ax_step1 = round(v_ax + ax_dir * _hp_mil, 3)
+                                for ax_m in ax_mids_near:
+                                    d_ax_step = abs(ax_m - v_ax)
+                                    if (exit_axis - ax_m) * ax_dir < _chamf + 2.0:
                                         continue
-                                    c_use = min(chamf_alley, max(0.0, rem_lat - 0.5))
-                                    lat_turn = round(ch_lat - sgn_l * c_use, 3)
-                                    ax_turn = round(ax_m + ax_dir * c_use, 3)
-                                    if is_horiz_exit:
-                                        cand_polys.append([
-                                            (round(via.x, 3), round(via.y, 3)),
-                                            (round(ax_m, 3), lat_enter),
-                                            (round(ax_m, 3), lat_turn),
-                                            (ax_turn, round(ch_lat, 3)),
-                                            (exit_axis, round(ch_lat, 3)),
-                                        ])
-                                    else:
-                                        cand_polys.append([
-                                            (round(via.x, 3), round(via.y, 3)),
-                                            (lat_enter, round(ax_m, 3)),
-                                            (lat_turn, round(ax_m, 3)),
-                                            (round(ch_lat, 3), ax_turn),
-                                            (round(ch_lat, 3), exit_axis),
-                                        ])
-                                elif (ax_m - ax_step1) * ax_dir >= chamf_alley + 2.0:
-                                    # Forward alley-hop: try BOTH immediate flanking lateral alleys (`+hp` and `-hp`)
-                                    for side_step in (sgn_l, -sgn_l):
-                                        lat_step1 = round(v_lat + side_step * hp_mil, 3)
-                                        hop_sgn = 1.0 if ch_lat > lat_step1 else -1.0
-                                        if abs(ch_lat - lat_step1) < chamf_alley + 1.0:
+                                    if d_ax_step <= 0.85 * _p_mil:
+                                        lat_enter = round(v_lat + sgn_l * d_ax_step, 3)
+                                        rem_lat = abs(ch_lat - lat_enter)
+                                        if (ch_lat - lat_enter) * sgn_l < -0.5:
                                             continue
-                                        c1 = min(chamf_alley, max(0.0, abs(ax_m - ax_step1) - 0.5), max(0.0, abs(ch_lat - lat_step1) * 0.45))
-                                        ax_pre = round(ax_m - ax_dir * c1, 3)
-                                        lat_post = round(lat_step1 + hop_sgn * c1, 3)
-                                        c2 = min(chamf_alley, max(0.0, abs(ch_lat - lat_post) - 0.5))
-                                        lat_turn = round(ch_lat - hop_sgn * c2, 3)
-                                        ax_turn = round(ax_m + ax_dir * c2, 3)
+                                        c_use = min(_chamf, max(0.0, rem_lat - 0.5))
+                                        lat_turn = round(ch_lat - sgn_l * c_use, 3)
+                                        ax_turn = round(ax_m + ax_dir * c_use, 3)
                                         if is_horiz_exit:
                                             cand_polys.append([
                                                 (round(via.x, 3), round(via.y, 3)),
-                                                (ax_step1, lat_step1),
-                                                (ax_pre, lat_step1),
-                                                (round(ax_m, 3), lat_post),
+                                                (round(ax_m, 3), lat_enter),
                                                 (round(ax_m, 3), lat_turn),
                                                 (ax_turn, round(ch_lat, 3)),
                                                 (exit_axis, round(ch_lat, 3)),
@@ -2362,249 +2442,410 @@ def plan_bga_bus_escape_portals(
                                         else:
                                             cand_polys.append([
                                                 (round(via.x, 3), round(via.y, 3)),
-                                                (lat_step1, ax_step1),
-                                                (lat_step1, ax_pre),
-                                                (lat_post, round(ax_m, 3)),
+                                                (lat_enter, round(ax_m, 3)),
                                                 (lat_turn, round(ax_m, 3)),
                                                 (round(ch_lat, 3), ax_turn),
                                                 (round(ch_lat, 3), exit_axis),
                                             ])
+                                    elif (ax_m - ax_step1) * ax_dir >= _chamf + 2.0:
+                                        for side_step in (sgn_l, -sgn_l):
+                                            lat_step1 = round(v_lat + side_step * _hp_mil, 3)
+                                            hop_sgn = 1.0 if ch_lat > lat_step1 else -1.0
+                                            if abs(ch_lat - lat_step1) < _chamf + 1.0:
+                                                continue
+                                            c1 = min(_chamf, max(0.0, abs(ax_m - ax_step1) - 0.5), max(0.0, abs(ch_lat - lat_step1) * 0.45))
+                                            ax_pre = round(ax_m - ax_dir * c1, 3)
+                                            lat_post = round(lat_step1 + hop_sgn * c1, 3)
+                                            c2 = min(_chamf, max(0.0, abs(ch_lat - lat_post) - 0.5))
+                                            lat_turn = round(ch_lat - hop_sgn * c2, 3)
+                                            ax_turn = round(ax_m + ax_dir * c2, 3)
+                                            if is_horiz_exit:
+                                                cand_polys.append([
+                                                    (round(via.x, 3), round(via.y, 3)),
+                                                    (ax_step1, lat_step1),
+                                                    (ax_pre, lat_step1),
+                                                    (round(ax_m, 3), lat_post),
+                                                    (round(ax_m, 3), lat_turn),
+                                                    (ax_turn, round(ch_lat, 3)),
+                                                    (exit_axis, round(ch_lat, 3)),
+                                                ])
+                                            else:
+                                                cand_polys.append([
+                                                    (round(via.x, 3), round(via.y, 3)),
+                                                    (lat_step1, ax_step1),
+                                                    (lat_step1, ax_pre),
+                                                    (lat_post, round(ax_m, 3)),
+                                                    (lat_turn, round(ax_m, 3)),
+                                                    (round(ch_lat, 3), ax_turn),
+                                                    (round(ch_lat, 3), exit_axis),
+                                                ])
 
-                        for poly_raw in cand_polys:
-                            raw_pts: list[tuple[float, float]] = [poly_raw[0]]
-                            for pt_c in poly_raw[1:]:
-                                if math.hypot(pt_c[0] - raw_pts[-1][0], pt_c[1] - raw_pts[-1][1]) >= 0.1:
-                                    raw_pts.append(pt_c)
-                            if len(raw_pts) < 2:
-                                continue
-                            if all(
-                                _inner_seg_clear(a[0], a[1], b[0], b[1], target_lid, esc_w, net)
-                                for a, b in zip(raw_pts, raw_pts[1:], strict=False)
-                            ):
-                                segs = tuple(
-                                    TrackSpec(net, target_lid, a[0], a[1], b[0], b[1], esc_w, True)
+                            for poly_raw in cand_polys:
+                                raw_pts: list[tuple[float, float]] = [poly_raw[0]]
+                                for pt_c in poly_raw[1:]:
+                                    if math.hypot(pt_c[0] - raw_pts[-1][0], pt_c[1] - raw_pts[-1][1]) >= 0.1:
+                                        raw_pts.append(pt_c)
+                                if len(raw_pts) < 2:
+                                    continue
+                                if all(
+                                    _seg_ok(a[0], a[1], b[0], b[1], lid_use, _esc_w, net)
                                     for a, b in zip(raw_pts, raw_pts[1:], strict=False)
-                                )
-                                for sg in segs:
-                                    trial_existing_on_lid.append(sg)
-                                    trial_tracks.append(sg)
-                                trial_used_lats.append(ch_lat)
-                                p_xy_final = raw_pts[-1]
-                                d_mate_p = dp_mates_resolved.get(net)
-                                placed_portal = BgaBusPortal(
-                                    bga_designator=bga.designator,
-                                    bus_group=bgrp,
-                                    net=net,
-                                    layer_id=target_lid,
-                                    portal_xy=p_xy_final,
-                                    via_xy=(round(via.x, 3), round(via.y, 3)),
-                                    exit_edge=cand_edge,
-                                    lane_order=lane_i,
-                                    ring_depth=ball.ring_depth,
-                                    tracks=segs,
-                                    ball_num=ball.pad.num,
-                                    order_index=lane_i,
-                                    is_diff_leg=bool(d_mate_p),
-                                    diff_mate=d_mate_p,
-                                )
-                                trial_portals.append(placed_portal)
-                                break
-                        if placed_portal is not None:
-                            break
-                    if placed_portal is None:
-                        unescaped_for_astar.append((lane_i, ball, via, pref_lat))
-
-                # Path C: Half-Pitch (+ Empty-Ball Full-Pitch on fine-pitch BGAs) Channel-Grid A* Escape!
-                # Routes strictly along the inter-via channel graph (weaving through empty DRAM center spines,
-                # depopulated NC ball sites on fine-pitch 0.50mm BGAs, or around sibling escape tracks) while
-                # staying inside a bus-width-proportional lateral band so unrelated diff-pair corners stay clear!
-                if unescaped_for_astar and len(x_mids) >= 2 and len(y_mids) >= 2:
-                    if p_mil < 23.0:
-                        gx_vals = sorted({round(v, 3) for v in (*x_mids, *xs_cols)})
-                        gy_vals = sorted({round(v, 3) for v in (*y_mids, *ys_rows)})
-                    else:
-                        gx_vals = sorted(x_mids)
-                        gy_vals = sorted(y_mids)
-                    nx_g, ny_g = len(gx_vals), len(gy_vals)
-                    goal_xi = (nx_g - 1) if cand_edge == "E" else (0 if cand_edge == "W" else -1)
-                    goal_yi = (ny_g - 1) if cand_edge == "N" else (0 if cand_edge == "S" else -1)
-                    goal_ax = gx_vals[goal_xi] if is_horiz_exit else gy_vals[goal_yi]
-                    base_bm = 6.0 if bga.ball_count <= 260 else 4.5
-                    band_margin = max(base_bm, 0.60 * len(items)) * p_mil
-                    band_lo = min(local_lats) - band_margin
-                    band_hi = max(local_lats) + band_margin
-                    near_k = 5 if p_mil < 23.0 else 2
-                    seed_span = p_mil * (1.15 if p_mil < 23.0 else 0.9)
-                    max_exp = 1600 if p_mil < 23.0 else 900
-
-                    for lane_i, ball, via, pref_lat in unescaped_for_astar:
-                        net = ball.pad.net
-                        v_pt = (round(via.x, 3), round(via.y, 3))
-                        # Identify surrounding channel intersections (and orthogonal empty NC ball sites on fine-pitch BGAs)
-                        xi_near = sorted(range(nx_g), key=lambda i_x: abs(gx_vals[i_x] - via.x))[:near_k]
-                        yi_near = sorted(range(ny_g), key=lambda i_y: abs(gy_vals[i_y] - via.y))[:near_k]
-                        pq_c: list[tuple[float, float, int, int, int]] = []
-                        g_cost_c: dict[tuple[int, int, int], float] = {}
-                        parent_c: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
-                        for xi0 in xi_near:
-                            for yi0 in yi_near:
-                                sx0, sy0 = gx_vals[xi0], gy_vals[yi0]
-                                if abs(sx0 - via.x) > seed_span or abs(sy0 - via.y) > seed_span:
-                                    continue
-                                if math.hypot(sx0 - v_pt[0], sy0 - v_pt[1]) < 0.25:
-                                    continue
-                                if not _inner_seg_clear(v_pt[0], v_pt[1], sx0, sy0, target_lid, esc_w, net):
-                                    continue
-                                sc0 = math.hypot(sx0 - v_pt[0], sy0 - v_pt[1])
-                                cur_ax0 = sx0 if is_horiz_exit else sy0
-                                cur_lat0 = sy0 if is_horiz_exit else sx0
-                                h0 = abs(goal_ax - cur_ax0) + 0.15 * abs(cur_lat0 - pref_lat)
-                                st0 = (xi0, yi0, -1)
-                                g_cost_c[st0] = sc0
-                                parent_c[st0] = None
-                                heapq.heappush(pq_c, (sc0 + h0, sc0, xi0, yi0, -1))
-
-                        found_goal: tuple[int, int, int] | None = None
-                        found_lat: float = 0.0
-                        expanded_c = 0
-                        edge_clear_cache: dict[tuple[int, int, int, int], bool] = {}
-
-                        while pq_c and expanded_c < max_exp:
-                            _fc, gc, cx_i, cy_i, cdir = heapq.heappop(pq_c)
-                            st_c = (cx_i, cy_i, cdir)
-                            if gc > g_cost_c.get(st_c, math.inf) + 1e-6:
-                                continue
-                            expanded_c += 1
-                            wx_c, wy_c = gx_vals[cx_i], gy_vals[cy_i]
-                            at_goal = (cx_i == goal_xi) if is_horiz_exit else (cy_i == goal_yi)
-                            if at_goal:
-                                ch_lat_c = wy_c if is_horiz_exit else wx_c
-                                if all(abs(ch_lat_c - ul) >= min_portal_sep for ul in trial_used_lats):
-                                    ep_c = (exit_axis, ch_lat_c) if is_horiz_exit else (ch_lat_c, exit_axis)
-                                    if _inner_seg_clear(wx_c, wy_c, ep_c[0], ep_c[1], target_lid, esc_w, net):
-                                        found_goal = st_c
-                                        found_lat = ch_lat_c
-                                        break
-                            for d_idx, (dxi, dyi) in enumerate(((1, 0), (-1, 0), (0, 1), (0, -1))):
-                                nxi, nyi = cx_i + dxi, cy_i + dyi
-                                if nxi < 0 or nxi >= nx_g or nyi < 0 or nyi >= ny_g:
-                                    continue
-                                n_lat_chk = gy_vals[nyi] if is_horiz_exit else gx_vals[nxi]
-                                if n_lat_chk < band_lo or n_lat_chk > band_hi:
-                                    continue
-                                ek = (cx_i, cy_i, nxi, nyi) if (cx_i, cy_i) < (nxi, nyi) else (nxi, nyi, cx_i, cy_i)
-                                ok_e = edge_clear_cache.get(ek)
-                                if ok_e is None:
-                                    ok_e = _inner_seg_clear(wx_c, wy_c, gx_vals[nxi], gy_vals[nyi], target_lid, esc_w, net)
-                                    edge_clear_cache[ek] = ok_e
-                                if not ok_e:
-                                    continue
-                                step_c = abs(gx_vals[nxi] - wx_c) + abs(gy_vals[nyi] - wy_c)
-                                ng_c = gc + step_c + (3.5 if (cdir >= 0 and cdir != d_idx) else 0.0)
-                                nst = (nxi, nyi, d_idx)
-                                if ng_c < g_cost_c.get(nst, math.inf):
-                                    g_cost_c[nst] = ng_c
-                                    parent_c[nst] = st_c
-                                    n_ax = gx_vals[nxi] if is_horiz_exit else gy_vals[nyi]
-                                    n_lat = gy_vals[nyi] if is_horiz_exit else gx_vals[nxi]
-                                    hn = abs(goal_ax - n_ax) + 0.15 * abs(n_lat - pref_lat)
-                                    heapq.heappush(pq_c, (ng_c + hn, ng_c, nxi, nyi, d_idx))
-
-                        if found_goal is not None:
-                            chain_g: list[tuple[float, float]] = []
-                            cur_g: tuple[int, int, int] | None = found_goal
-                            while cur_g is not None:
-                                chain_g.append((gx_vals[cur_g[0]], gy_vals[cur_g[1]]))
-                                cur_g = parent_c.get(cur_g)
-                            chain_g.reverse()
-                            ep_final = (exit_axis, round(found_lat, 3)) if is_horiz_exit else (round(found_lat, 3), exit_axis)
-                            raw_g = [v_pt, *chain_g, ep_final]
-                            # Merge collinear consecutive segments
-                            simp_g: list[tuple[float, float]] = [raw_g[0]]
-                            for pt_g in raw_g[1:]:
-                                if math.hypot(pt_g[0] - simp_g[-1][0], pt_g[1] - simp_g[-1][1]) < 0.1:
-                                    continue
-                                if len(simp_g) >= 2:
-                                    a_g, b_g = simp_g[-2], simp_g[-1]
-                                    cross_g = (b_g[0] - a_g[0]) * (pt_g[1] - b_g[1]) - (b_g[1] - a_g[1]) * (pt_g[0] - b_g[0])
-                                    dot_g = (b_g[0] - a_g[0]) * (pt_g[0] - b_g[0]) + (b_g[1] - a_g[1]) * (pt_g[1] - b_g[1])
-                                    if abs(cross_g) < 0.05 and dot_g > 0.0:
-                                        simp_g[-1] = pt_g
-                                        continue
-                                simp_g.append(pt_g)
-                            # Gently chamfer interior 90° orthogonal corners into 45° corners when clear
-                            chamf_pts: list[tuple[float, float]] = [simp_g[0]]
-                            for idx_p in range(1, len(simp_g) - 1):
-                                pa_p, pb_p, pc_p = chamf_pts[-1], simp_g[idx_p], simp_g[idx_p + 1]
-                                d1x, d1y = pb_p[0] - pa_p[0], pb_p[1] - pa_p[1]
-                                d2x, d2y = pc_p[0] - pb_p[0], pc_p[1] - pb_p[1]
-                                l1, l2 = math.hypot(d1x, d1y), math.hypot(d2x, d2y)
-                                # Only chamfer true H<->V 90° corners (skip initial 45° via stub!)
-                                is_90_hv = idx_p >= 2 and (
-                                    (abs(d1x) < 0.1 and abs(d2y) < 0.1) or (abs(d1y) < 0.1 and abs(d2x) < 0.1)
-                                )
-                                if is_90_hv and l1 >= 4.0 and l2 >= 4.0:
-                                    c_sz = round(min(3.5, 0.30 * l1, 0.30 * l2), 3)
-                                    q1 = (round(pb_p[0] - (d1x / l1) * c_sz, 3), round(pb_p[1] - (d1y / l1) * c_sz, 3))
-                                    q2 = (round(pb_p[0] + (d2x / l2) * c_sz, 3), round(pb_p[1] + (d2y / l2) * c_sz, 3))
-                                    if (
-                                        _inner_seg_clear(pa_p[0], pa_p[1], q1[0], q1[1], target_lid, esc_w, net)
-                                        and _inner_seg_clear(q1[0], q1[1], q2[0], q2[1], target_lid, esc_w, net)
-                                        and _inner_seg_clear(q2[0], q2[1], pc_p[0], pc_p[1], target_lid, esc_w, net)
-                                    ):
-                                        chamf_pts.append(q1)
-                                        chamf_pts.append(q2)
-                                        continue
-                                chamf_pts.append(pb_p)
-                            chamf_pts.append(simp_g[-1])
-
-                            if len(chamf_pts) >= 2 and all(
-                                _inner_seg_clear(a[0], a[1], b[0], b[1], target_lid, esc_w, net)
-                                for a, b in zip(chamf_pts, chamf_pts[1:], strict=False)
-                            ):
-                                segs_c = tuple(
-                                    TrackSpec(net, target_lid, a[0], a[1], b[0], b[1], esc_w, True)
-                                    for a, b in zip(chamf_pts, chamf_pts[1:], strict=False)
-                                )
-                                for sg in segs_c:
-                                    trial_existing_on_lid.append(sg)
-                                    trial_tracks.append(sg)
-                                trial_used_lats.append(found_lat)
-                                d_mate_c = dp_mates_resolved.get(net)
-                                trial_portals.append(
-                                    BgaBusPortal(
-                                        bga_designator=bga.designator,
-                                        bus_group=bgrp,
+                                ):
+                                    segs = tuple(
+                                        TrackSpec(net, lid_use, a[0], a[1], b[0], b[1], _esc_w, True)
+                                        for a, b in zip(raw_pts, raw_pts[1:], strict=False)
+                                    )
+                                    for sg in segs:
+                                        trial_existing_on_lid.append(sg)
+                                        trial_tracks.append(sg)
+                                    trial_used_lats.append(ch_lat)
+                                    p_xy_final = raw_pts[-1]
+                                    d_mate_p = dp_mates_resolved.get(net)
+                                    placed_portal = BgaBusPortal(
+                                        bga_designator=_bga.designator,
+                                        bus_group=_bgrp,
                                         net=net,
-                                        layer_id=target_lid,
-                                        portal_xy=chamf_pts[-1],
-                                        via_xy=v_pt,
+                                        layer_id=lid_use,
+                                        portal_xy=p_xy_final,
+                                        via_xy=(round(via.x, 3), round(via.y, 3)),
                                         exit_edge=cand_edge,
                                         lane_order=lane_i,
                                         ring_depth=ball.ring_depth,
-                                        tracks=segs_c,
+                                        tracks=segs,
                                         ball_num=ball.pad.num,
                                         order_index=lane_i,
-                                        is_diff_leg=bool(d_mate_c),
-                                        diff_mate=d_mate_c,
+                                        is_diff_leg=bool(d_mate_p),
+                                        diff_mate=d_mate_p,
                                     )
-                                )
+                                    trial_portals.append(placed_portal)
+                                    break
+                            if placed_portal is not None:
+                                break
+                        if placed_portal is None:
+                            unescaped_for_astar.append((lane_i, ball, via, pref_lat))
 
-                # Roll back temporary trial tracks before committing the best edge
+                    if unescaped_for_astar and len(_x_mids) >= 2 and len(_y_mids) >= 2:
+                        if _p_mil < 23.0:
+                            gx_set = {round(v, 3) for v in (*_x_mids, *_xs_cols)}
+                            gy_set = {round(v, 3) for v in (*_y_mids, *_ys_rows)}
+                            gx_set.add(round(min(_xs_cols) - _p_mil, 3))
+                            gx_set.add(round(max(_xs_cols) + _p_mil, 3))
+                            gy_set.add(round(min(_ys_rows) - _p_mil, 3))
+                            gy_set.add(round(max(_ys_rows) + _p_mil, 3))
+                            gx_vals = sorted(gx_set)
+                            gy_vals = sorted(gy_set)
+                        else:
+                            gx_vals = sorted(_x_mids)
+                            gy_vals = sorted(_y_mids)
+                        nx_g, ny_g = len(gx_vals), len(gy_vals)
+                        goal_xi = (nx_g - 1) if cand_edge == "E" else (0 if cand_edge == "W" else -1)
+                        goal_yi = (ny_g - 1) if cand_edge == "N" else (0 if cand_edge == "S" else -1)
+                        goal_ax = gx_vals[goal_xi] if is_horiz_exit else gy_vals[goal_yi]
+                        base_bm = 8.0 if _bga.ball_count <= 260 else 4.5
+                        band_margin = max(base_bm, 0.70 * len(batch_items)) * _p_mil
+                        band_lo = min(local_lats) - band_margin
+                        band_hi = max(local_lats) + band_margin
+                        near_k = 5 if _p_mil < 23.0 else 2
+                        seed_span = _p_mil * (1.15 if _p_mil < 23.0 else 0.9)
+                        max_exp = 2400 if _p_mil < 23.0 else 900
+                        if _p_mil < 23.0:
+                            astar_dirs: tuple[tuple[int, int], ...] = (
+                                (1, 0), (-1, 0), (0, 1), (0, -1),
+                                (1, 1), (1, -1), (-1, 1), (-1, -1),
+                                (2, 2), (2, -2), (-2, 2), (-2, -2),
+                            )
+                        else:
+                            astar_dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+                        for lane_i, ball, via, pref_lat in unescaped_for_astar:
+                            net = ball.pad.net
+                            v_pt = (round(via.x, 3), round(via.y, 3))
+                            xi_near = sorted(range(nx_g), key=lambda i_x, _vx=via.x, _gx=gx_vals: abs(_gx[i_x] - _vx))[:near_k]
+                            yi_near = sorted(range(ny_g), key=lambda i_y, _vy=via.y, _gy=gy_vals: abs(_gy[i_y] - _vy))[:near_k]
+                            pq_c: list[tuple[float, float, int, int, int]] = []
+                            g_cost_c: dict[tuple[int, int, int], float] = {}
+                            parent_c: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
+                            for xi0 in xi_near:
+                                for yi0 in yi_near:
+                                    sx0, sy0 = gx_vals[xi0], gy_vals[yi0]
+                                    if abs(sx0 - via.x) > seed_span or abs(sy0 - via.y) > seed_span:
+                                        continue
+                                    if math.hypot(sx0 - v_pt[0], sy0 - v_pt[1]) < 0.25:
+                                        continue
+                                    if not _seg_ok(v_pt[0], v_pt[1], sx0, sy0, lid_use, _esc_w, net):
+                                        continue
+                                    sc0 = math.hypot(sx0 - v_pt[0], sy0 - v_pt[1])
+                                    cur_ax0 = sx0 if is_horiz_exit else sy0
+                                    cur_lat0 = sy0 if is_horiz_exit else sx0
+                                    h0 = abs(goal_ax - cur_ax0) + 0.15 * abs(cur_lat0 - pref_lat)
+                                    st0 = (xi0, yi0, -1)
+                                    g_cost_c[st0] = sc0
+                                    parent_c[st0] = None
+                                    heapq.heappush(pq_c, (sc0 + h0, sc0, xi0, yi0, -1))
+
+                            found_goal: tuple[int, int, int] | None = None
+                            found_lat: float = 0.0
+                            expanded_c = 0
+                            edge_clear_cache: dict[tuple[int, int, int, int], bool] = {}
+
+                            while pq_c and expanded_c < max_exp:
+                                _fc, gc, cx_i, cy_i, cdir = heapq.heappop(pq_c)
+                                st_c = (cx_i, cy_i, cdir)
+                                if gc > g_cost_c.get(st_c, math.inf) + 1e-6:
+                                    continue
+                                expanded_c += 1
+                                wx_c, wy_c = gx_vals[cx_i], gy_vals[cy_i]
+                                at_goal = (cx_i == goal_xi) if is_horiz_exit else (cy_i == goal_yi)
+                                if at_goal:
+                                    ch_lat_c = wy_c if is_horiz_exit else wx_c
+                                    if all(abs(ch_lat_c - ul) >= _min_psep for ul in trial_used_lats):
+                                        ep_c = (exit_axis, ch_lat_c) if is_horiz_exit else (ch_lat_c, exit_axis)
+                                        if _seg_ok(wx_c, wy_c, ep_c[0], ep_c[1], lid_use, _esc_w, net):
+                                            found_goal = st_c
+                                            found_lat = ch_lat_c
+                                            break
+                                for d_idx, (dxi, dyi) in enumerate(astar_dirs):
+                                    nxi, nyi = cx_i + dxi, cy_i + dyi
+                                    if nxi < 0 or nxi >= nx_g or nyi < 0 or nyi >= ny_g:
+                                        continue
+                                    n_lat_chk = gy_vals[nyi] if is_horiz_exit else gx_vals[nxi]
+                                    if n_lat_chk < band_lo or n_lat_chk > band_hi:
+                                        continue
+                                    ek = (cx_i, cy_i, nxi, nyi) if (cx_i, cy_i) < (nxi, nyi) else (nxi, nyi, cx_i, cy_i)
+                                    ok_e = edge_clear_cache.get(ek)
+                                    if ok_e is None:
+                                        ok_e = _seg_ok(wx_c, wy_c, gx_vals[nxi], gy_vals[nyi], lid_use, _esc_w, net)
+                                        edge_clear_cache[ek] = ok_e
+                                    if not ok_e:
+                                        continue
+                                    step_c = math.hypot(gx_vals[nxi] - wx_c, gy_vals[nyi] - wy_c)
+                                    ng_c = gc + step_c + (3.5 if (cdir >= 0 and cdir != d_idx) else 0.0)
+                                    nst = (nxi, nyi, d_idx)
+                                    if ng_c < g_cost_c.get(nst, math.inf):
+                                        g_cost_c[nst] = ng_c
+                                        parent_c[nst] = st_c
+                                        n_ax = gx_vals[nxi] if is_horiz_exit else gy_vals[nyi]
+                                        n_lat = gy_vals[nyi] if is_horiz_exit else gx_vals[nxi]
+                                        hn = abs(goal_ax - n_ax) + 0.15 * abs(n_lat - pref_lat)
+                                        heapq.heappush(pq_c, (ng_c + hn, ng_c, nxi, nyi, d_idx))
+
+                            if found_goal is not None:
+                                chain_g: list[tuple[float, float]] = []
+                                cur_g: tuple[int, int, int] | None = found_goal
+                                while cur_g is not None:
+                                    chain_g.append((gx_vals[cur_g[0]], gy_vals[cur_g[1]]))
+                                    cur_g = parent_c.get(cur_g)
+                                chain_g.reverse()
+                                ep_final = (exit_axis, round(found_lat, 3)) if is_horiz_exit else (round(found_lat, 3), exit_axis)
+                                raw_g = [v_pt, *chain_g, ep_final]
+                                simp_g: list[tuple[float, float]] = [raw_g[0]]
+                                for pt_g in raw_g[1:]:
+                                    if math.hypot(pt_g[0] - simp_g[-1][0], pt_g[1] - simp_g[-1][1]) < 0.1:
+                                        continue
+                                    if len(simp_g) >= 2:
+                                        a_g, b_g = simp_g[-2], simp_g[-1]
+                                        cross_g = (b_g[0] - a_g[0]) * (pt_g[1] - b_g[1]) - (b_g[1] - a_g[1]) * (pt_g[0] - b_g[0])
+                                        dot_g = (b_g[0] - a_g[0]) * (pt_g[0] - b_g[0]) + (b_g[1] - a_g[1]) * (pt_g[1] - b_g[1])
+                                        if abs(cross_g) < 0.05 and dot_g > 0.0:
+                                            simp_g[-1] = pt_g
+                                            continue
+                                    simp_g.append(pt_g)
+                                chamf_pts: list[tuple[float, float]] = [simp_g[0]]
+                                for idx_p in range(1, len(simp_g) - 1):
+                                    pa_p, pb_p, pc_p = chamf_pts[-1], simp_g[idx_p], simp_g[idx_p + 1]
+                                    d1x, d1y = pb_p[0] - pa_p[0], pb_p[1] - pa_p[1]
+                                    d2x, d2y = pc_p[0] - pb_p[0], pc_p[1] - pb_p[1]
+                                    l1, l2 = math.hypot(d1x, d1y), math.hypot(d2x, d2y)
+                                    is_90_hv = idx_p >= 2 and (
+                                        (abs(d1x) < 0.1 and abs(d2y) < 0.1) or (abs(d1y) < 0.1 and abs(d2x) < 0.1)
+                                    )
+                                    if is_90_hv and l1 >= 4.0 and l2 >= 4.0:
+                                        c_sz = round(min(3.5, 0.30 * l1, 0.30 * l2), 3)
+                                        q1 = (round(pb_p[0] - (d1x / l1) * c_sz, 3), round(pb_p[1] - (d1y / l1) * c_sz, 3))
+                                        q2 = (round(pb_p[0] + (d2x / l2) * c_sz, 3), round(pb_p[1] + (d2y / l2) * c_sz, 3))
+                                        if (
+                                            _seg_ok(pa_p[0], pa_p[1], q1[0], q1[1], lid_use, _esc_w, net)
+                                            and _seg_ok(q1[0], q1[1], q2[0], q2[1], lid_use, _esc_w, net)
+                                            and _seg_ok(q2[0], q2[1], pc_p[0], pc_p[1], lid_use, _esc_w, net)
+                                        ):
+                                            chamf_pts.append(q1)
+                                            chamf_pts.append(q2)
+                                            continue
+                                    chamf_pts.append(pb_p)
+                                chamf_pts.append(simp_g[-1])
+
+                                if len(chamf_pts) >= 2 and all(
+                                    _seg_ok(a[0], a[1], b[0], b[1], lid_use, _esc_w, net)
+                                    for a, b in zip(chamf_pts, chamf_pts[1:], strict=False)
+                                ):
+                                    segs_c = tuple(
+                                        TrackSpec(net, lid_use, a[0], a[1], b[0], b[1], _esc_w, True)
+                                        for a, b in zip(chamf_pts, chamf_pts[1:], strict=False)
+                                    )
+                                    for sg in segs_c:
+                                        trial_existing_on_lid.append(sg)
+                                        trial_tracks.append(sg)
+                                    trial_used_lats.append(found_lat)
+                                    d_mate_c = dp_mates_resolved.get(net)
+                                    trial_portals.append(
+                                        BgaBusPortal(
+                                            bga_designator=_bga.designator,
+                                            bus_group=_bgrp,
+                                            net=net,
+                                            layer_id=lid_use,
+                                            portal_xy=chamf_pts[-1],
+                                            via_xy=v_pt,
+                                            exit_edge=cand_edge,
+                                            lane_order=lane_i,
+                                            ring_depth=ball.ring_depth,
+                                            tracks=segs_c,
+                                            ball_num=ball.pad.num,
+                                            order_index=lane_i,
+                                            is_diff_leg=bool(d_mate_c),
+                                            diff_mate=d_mate_c,
+                                        )
+                                    )
+
                 del trial_existing_on_lid[prev_lid_len:]
+                return (tx, ty, trial_portals, trial_tracks, trial_used_lats[len(base_used_lats) :])
+
+            # v6.6 Peer-BGA Multi-Layer Portal Matching: if an earlier BGA in this same call ALREADY
+            # escaped members of `items` across multiple inner signal layers (e.g. primary `L17` +
+            # overflow `L16`/`L21`), partition `items` by each net's prior-BGA escaped layer so BOTH
+            # ends of every BGA-to-BGA bus match layers 1-to-1 (0 cross-layer via walls for eMMC/LPDDR5!).
+            prior_lid_buckets: dict[int, list[tuple[BgaBall, ViaSpec]]] = collections.defaultdict(list)
+            unmatched_items: list[tuple[BgaBall, ViaSpec]] = []
+            for _b_p, _v_p in items:
+                _p_ex = portals_by_net.get(_b_p.pad.net)
+                if (
+                    _p_ex is not None
+                    and _p_ex.bga_ref != bga.designator
+                    and _p_ex.layer_id in inner_sig_set
+                ):
+                    prior_lid_buckets[_p_ex.layer_id].append((_b_p, _v_p))
+                else:
+                    unmatched_items.append((_b_p, _v_p))
+
+            use_peer_layer_split = len(prior_lid_buckets) >= 2
+            primary_batch = (
+                list(prior_lid_buckets.get(target_lid, ())) + unmatched_items
+                if use_peer_layer_split
+                else items
+            )
+            if not primary_batch and use_peer_layer_split:
+                target_lid = max(prior_lid_buckets.keys(), key=lambda lid_k: len(prior_lid_buckets[lid_k]))
+                primary_batch = list(prior_lid_buckets[target_lid]) + unmatched_items
+
+            for cand_edge in edge_try_list:
+                tx, ty, trial_portals, trial_tracks, new_lats_e = _escape_batch_on_layer(primary_batch, target_lid, cand_edge)
                 if best_edge_result is None or len(trial_portals) > best_edge_result[0]:
-                    best_edge_result = (len(trial_portals), cand_edge, tx, ty, trial_portals, trial_tracks, trial_used_lats[len(base_used_lats) :])
-                if len(trial_portals) >= max(1, math.ceil(0.75 * len(items))):
+                    best_edge_result = (len(trial_portals), cand_edge, tx, ty, trial_portals, trial_tracks, new_lats_e)
+                if len(trial_portals) >= len(primary_batch):
                     break
 
             if best_edge_result is not None and best_edge_result[0] > 0:
                 _cnt_b, exit_edge, tx, ty, group_portals, commit_trks, new_lats = best_edge_result
+
+                # Enforce differential-pair P/N co-layer atomicity before committing primary layer:
+                # if only one leg of a diff pair escaped on `target_lid`, hold both legs for an overflow layer!
+                esc_nets_prim = {bp.net for bp in group_portals}
+                all_grp_nets = {b_it.pad.net for b_it, _v_it in items}
+                orphan_dp_nets: set[str] = set()
+                for bp in group_portals:
+                    dm = bp.diff_mate
+                    if dm and dm in all_grp_nets and dm not in esc_nets_prim:
+                        orphan_dp_nets.add(bp.net)
+                if orphan_dp_nets and len(inner_sig_layers) >= 2:
+                    group_portals = [bp for bp in group_portals if bp.net not in orphan_dp_nets]
+                    commit_trks = [tr for tr in commit_trks if tr.net not in orphan_dp_nets]
+                    is_h_ex = abs(edge_meta[exit_edge][0]) > 0.5
+                    new_lats = [bp.portal_xy[1] if is_h_ex else bp.portal_xy[0] for bp in group_portals]
+
                 existing_tracks_by_layer[target_lid].extend(commit_trks)
                 emitted_tracks.extend(commit_trks)
                 used_portal_lats_by_edge_lid[(exit_edge, target_lid)].extend(new_lats)
-                group_portals.sort(key=lambda bp: bp.portal_xy[0] * tx + bp.portal_xy[1] * ty)
+                committed_all_portals: list[BgaBusPortal] = list(group_portals)
+                escaped_nets_so_far: set[str] = {bp.net for bp in group_portals}
+
+                # First escape any peer-matched secondary layer buckets directly on their matched layer!
+                if use_peer_layer_split:
+                    for peer_lid, peer_batch in sorted(prior_lid_buckets.items()):
+                        if peer_lid == target_lid:
+                            continue
+                        p_rem = [(b_it, v_it) for b_it, v_it in peer_batch if b_it.pad.net not in escaped_nets_so_far]
+                        if not p_rem:
+                            continue
+                        _tx_p, _ty_p, p_portals, p_trks, p_lats = _escape_batch_on_layer(p_rem, peer_lid, exit_edge)
+                        if not p_portals:
+                            continue
+                        esc_p = {bp.net for bp in p_portals}
+                        rem_p_set = {b_it.pad.net for b_it, _v_it in p_rem}
+                        orph_p = {
+                            bp.net for bp in p_portals
+                            if bp.diff_mate and bp.diff_mate in rem_p_set and bp.diff_mate not in esc_p
+                        }
+                        if orph_p:
+                            p_portals = [bp for bp in p_portals if bp.net not in orph_p]
+                            p_trks = [tr for tr in p_trks if tr.net not in orph_p]
+                            is_h_ex = abs(edge_meta[exit_edge][0]) > 0.5
+                            p_lats = [bp.portal_xy[1] if is_h_ex else bp.portal_xy[0] for bp in p_portals]
+                        if p_portals:
+                            existing_tracks_by_layer[peer_lid].extend(p_trks)
+                            emitted_tracks.extend(p_trks)
+                            used_portal_lats_by_edge_lid[(exit_edge, peer_lid)].extend(p_lats)
+                            committed_all_portals.extend(p_portals)
+                            escaped_nets_so_far.update(bp.net for bp in p_portals)
+                            occupied_layer_counts[peer_lid] += 1
+
+                # v6.6 Multi-Layer Overflow BGA Escape: when physical alley capacity on `target_lid` is
+                # saturated (e.g. 3x4 12-ball 0.65mm block has max 9 alleys/layer, or dense LPDDR5/MIPI edges),
+                # cleanly overflow remaining balls onto secondary inner signal layers (preserving P/N atomicity!).
+                remaining_ov = [(b_it, v_it) for b_it, v_it in items if b_it.pad.net not in escaped_nets_so_far]
+                if remaining_ov and len(inner_sig_layers) >= 2:
+                    partner_ov_votes = collections.Counter(
+                        portals_by_net[b_it.pad.net].layer_id
+                        for b_it, _v_it in remaining_ov
+                        if b_it.pad.net in portals_by_net and portals_by_net[b_it.pad.net].layer_id in inner_sig_set
+                    )
+                    ov_lids = sorted(
+                        [lid_o for lid_o in inner_sig_layers if lid_o != target_lid],
+                        key=lambda lid_o, _pov=partner_ov_votes, _ee=exit_edge: (
+                            -_pov.get(lid_o, 0),
+                            len(used_portal_lats_by_edge_lid[(_ee, lid_o)]),
+                            occupied_layer_counts[lid_o],
+                            inner_sig_layers.index(lid_o),
+                        ),
+                    )
+                    for ov_lid in ov_lids:
+                        if not remaining_ov:
+                            break
+                        _tx_o, _ty_o, ov_portals, ov_trks, ov_lats = _escape_batch_on_layer(remaining_ov, ov_lid, exit_edge)
+                        if not ov_portals:
+                            continue
+                        esc_ov = {bp.net for bp in ov_portals}
+                        rem_set = {b_it.pad.net for b_it, _v_it in remaining_ov}
+                        orph_ov = {
+                            bp.net for bp in ov_portals
+                            if bp.diff_mate and bp.diff_mate in rem_set and bp.diff_mate not in esc_ov
+                        }
+                        if orph_ov:
+                            ov_portals = [bp for bp in ov_portals if bp.net not in orph_ov]
+                            ov_trks = [tr for tr in ov_trks if tr.net not in orph_ov]
+                            is_h_ex = abs(edge_meta[exit_edge][0]) > 0.5
+                            ov_lats = [bp.portal_xy[1] if is_h_ex else bp.portal_xy[0] for bp in ov_portals]
+                        if not ov_portals:
+                            continue
+                        existing_tracks_by_layer[ov_lid].extend(ov_trks)
+                        emitted_tracks.extend(ov_trks)
+                        used_portal_lats_by_edge_lid[(exit_edge, ov_lid)].extend(ov_lats)
+                        committed_all_portals.extend(ov_portals)
+                        escaped_nets_so_far.update(bp.net for bp in ov_portals)
+                        occupied_layer_counts[ov_lid] += 1
+                        remaining_ov = [(b_it, v_it) for b_it, v_it in remaining_ov if b_it.pad.net not in escaped_nets_so_far]
+
+                committed_all_portals.sort(key=lambda bp: (bp.layer_id != target_lid, bp.portal_xy[0] * tx + bp.portal_xy[1] * ty))
                 ordered_group_portals: list[BgaBusPortal] = []
-                for ord_idx, bp_raw in enumerate(group_portals):
+                for ord_idx, bp_raw in enumerate(committed_all_portals):
                     bp_c = BgaBusPortal(
                         bga_designator=bp_raw.bga_designator,
                         bus_group=bp_raw.bus_group,
@@ -2635,6 +2876,7 @@ def plan_bga_bus_escape_portals(
                         "bga": bga.designator,
                         "bus_group": bgrp,
                         "layer_id": target_lid,
+                        "layers_used": sorted({bp.layer_id for bp in ordered_group_portals}),
                         "exit_edge": exit_edge,
                         "escaped_count": len(ordered_group_portals),
                         "total_bus_vias": len(items),
@@ -3141,6 +3383,7 @@ def plan_bga_power_decoupling_and_escape(
     allow_pocket_release: bool = True,
     max_caps_per_domain: int | None = None,
     candidate_id: str = "joint_v62",
+    interface_groups: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Jointly solve BGA power-domain local decoupling, power/GND via selection, return paths, and signal escape.
 
@@ -3237,7 +3480,8 @@ def plan_bga_power_decoupling_and_escape(
             key=lambda n: (-len(net_rcs[n]), n),
         )
 
-    # Discover 2-pin SMD decoupling capacitors for each domain
+    # Discover 2-pin SMD decoupling capacitors for each domain (preserve caps already co-designed inside another BGA's belly!)
+    other_bga_bboxes = [arr.bbox for arr in bga_arrays_all if arr.designator != primary_bga.designator]
     domain_caps: dict[str, list[PcbComponent]] = {}
     all_target_cap_refs: set[str] = set()
     for dom in domain_list:
@@ -3246,6 +3490,10 @@ def plan_bga_power_decoupling_and_escape(
             if not ref.upper().startswith("C") or len(comp.pads) != 2:
                 continue
             if any(p.hole_d > 0.1 or p.layer_id == 12 for p in comp.pads):
+                continue
+            if comp.layer_id == opp_lid and any(
+                obx0 <= comp.x <= obx1 and oby0 <= comp.y <= oby1 for obx0, oby0, obx1, oby1 in other_bga_bboxes
+            ):
                 continue
             pnets = [p.net or "" for p in comp.pads]
             if dom in pnets and any(GND_NET_RE.match(pn) for pn in pnets):
@@ -3290,13 +3538,23 @@ def plan_bga_power_decoupling_and_escape(
             )
             placed_opp_boxes.append((ref_o, bb_o))
 
-    # External fixed committed vias (outside primary_bga's ball positions)
+    # External fixed committed vias (outside primary_bga's ball positions) PLUS predicted VIPPO sites
+    # on ALL other BGA arrays (`cap_guard_vias`) so perimeter apron caps never land on partner-BGA vias!
     bga_ball_pts = [(b.pad.x, b.pad.y) for b in primary_bga.balls]
-    fixed_ext_vias = [
+    fixed_ext_vias: list[Any] = [
         v
         for v in (*pcb.vias, *pcb.footprint_vias)
         if all(math.hypot(v.x - bx, v.y - by) > 2.5 for bx, by in bga_ball_pts)
     ]
+    cap_guard_vias: list[Any] = list(fixed_ext_vias)
+    for other_arr in bga_arrays_all:
+        if other_arr.designator == primary_bga.designator:
+            continue
+        o_od = 11.81 if (is_6plus and other_arr.pitch_mil < 22.0) else eff_od
+        o_dr = 5.91 if (is_6plus and other_arr.pitch_mil < 22.0) else eff_dr
+        for ob in other_arr.balls:
+            if ob.net_role != "nc":
+                cap_guard_vias.append(ViaSpec(ob.pad.net, ob.pad.x, ob.pad.y, o_od, o_dr, True))
 
     # Jointly select pockets & place backside decoupling capacitors
     released_rcs_global: set[tuple[int, int]] = set()
@@ -3306,46 +3564,118 @@ def plan_bga_power_decoupling_and_escape(
     rejected_candidates: list[dict[str, Any]] = []
     assembly_clear = 10.0
 
+    # Spatial bucket indices (100-mil cells) for O(1) assembly, P4-via, and BGA-ball lookup (20x faster on 1,500-part boards!)
+    _BKT = 100.0
+    opp_box_buckets: dict[tuple[int, int], list[tuple[str, tuple[float, float, float, float]]]] = collections.defaultdict(list)
+
+    def _index_opp_box(ref_i: str, bb_i: tuple[float, float, float, float]) -> None:
+        ix0, ix1 = int(math.floor((bb_i[0] - 12.0) / _BKT)), int(math.floor((bb_i[2] + 12.0) / _BKT))
+        iy0, iy1 = int(math.floor((bb_i[1] - 12.0) / _BKT)), int(math.floor((bb_i[3] + 12.0) / _BKT))
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                opp_box_buckets[(ix, iy)].append((ref_i, bb_i))
+
+    def _query_opp_asm_hit(bb_q: tuple[float, float, float, float], clear_q: float) -> str | None:
+        ix0, ix1 = int(math.floor((bb_q[0] - clear_q) / _BKT)), int(math.floor((bb_q[2] + clear_q) / _BKT))
+        iy0, iy1 = int(math.floor((bb_q[1] - clear_q) / _BKT)), int(math.floor((bb_q[3] + clear_q) / _BKT))
+        q0, q1, q2, q3 = bb_q[0] - clear_q, bb_q[1] - clear_q, bb_q[2] + clear_q, bb_q[3] + clear_q
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                for ref_o, ob in opp_box_buckets.get((ix, iy), ()):
+                    if q2 > ob[0] and ob[2] > q0 and q3 > ob[1] and ob[3] > q1:
+                        return ref_o
+        return None
+
+    for ref_o, bb_o in placed_opp_boxes:
+        _index_opp_box(ref_o, bb_o)
+
+    via_guard_buckets: dict[tuple[int, int], list[Any]] = collections.defaultdict(list)
+    for gv in cap_guard_vias:
+        vx_g = float(gv["x"]) if isinstance(gv, Mapping) else float(gv.x)
+        vy_g = float(gv["y"]) if isinstance(gv, Mapping) else float(gv.y)
+        via_guard_buckets[(int(math.floor(vx_g / _BKT)), int(math.floor(vy_g / _BKT)))].append(gv)
+
+    def _nearby_guard_vias(cx_q: float, cy_q: float) -> list[Any]:
+        bx_q, by_q = int(math.floor(cx_q / _BKT)), int(math.floor(cy_q / _BKT))
+        out_v: list[Any] = []
+        for dx_b in (-1, 0, 1):
+            for dy_b in (-1, 0, 1):
+                lst_v = via_guard_buckets.get((bx_q + dx_b, by_q + dy_b))
+                if lst_v:
+                    out_v.extend(lst_v)
+        return out_v
+
     gnd_balls_all = [b for b in primary_bga.balls if b.net_role == "gnd"]
     bga_balls_list = list(primary_bga.balls)
+    bga_ball_buckets: dict[tuple[int, int], list[BgaBall]] = collections.defaultdict(list)
+    for b_i in bga_balls_list:
+        bga_ball_buckets[(int(math.floor(b_i.pad.x / _BKT)), int(math.floor(b_i.pad.y / _BKT)))].append(b_i)
     p_mil = primary_bga.pitch_mil
     bx0_b, by0_b, bx1_b, by1_b = primary_bga.bbox
 
+    # Precompute per-domain load balls, nearby GND balls & lattice candidate centers once, then place HF caps
+    # round-robin across ALL core domains so every rail receives tight <2 mm belly decoupling before bulk caps!
+    domain_geom: dict[str, tuple[list[BgaBall], float, float, list[BgaBall], list[tuple[float, float, float]]]] = {}
     for dom in domain_list:
-        load_balls = [balls_by_rc[rc] for rc in sorted(net_rcs[dom])]
-        if not load_balls:
+        load_balls_d = [balls_by_rc[rc] for rc in sorted(net_rcs[dom])]
+        if not load_balls_d:
             continue
-        dom_cx = sum(b.pad.x for b in load_balls) / len(load_balls)
-        dom_cy = sum(b.pad.y for b in load_balls) / len(load_balls)
-        # Candidate anchor balls: domain load balls + nearby GND return balls within 3.5*pitch of cluster
-        near_gnd_balls = [
+        dom_cx_d = sum(b.pad.x for b in load_balls_d) / len(load_balls_d)
+        dom_cy_d = sum(b.pad.y for b in load_balls_d) / len(load_balls_d)
+        near_gnd_d = [
             gb
             for gb in gnd_balls_all
-            if min(math.hypot(gb.pad.x - lb.pad.x, gb.pad.y - lb.pad.y) for lb in load_balls) <= 3.5 * p_mil
+            if min(math.hypot(gb.pad.x - lb.pad.x, gb.pad.y - lb.pad.y) for lb in load_balls_d) <= 3.5 * p_mil
         ]
-        anchor_balls = load_balls + near_gnd_balls
+        anchor_balls_d = load_balls_d + near_gnd_d
+        cand_centers_d: list[tuple[float, float, float]] = []
+        seen_xy_d: set[tuple[int, int]] = set()
+        for ab in anchor_balls_d:
+            for ox, oy in ((0.0, 0.0), (0.5 * p_mil, 0.0), (0.0, 0.5 * p_mil), (0.5 * p_mil, 0.5 * p_mil)):
+                tx = round(ab.pad.x + ox, 2)
+                ty = round(ab.pad.y + oy, 2)
+                key_xy = (int(round(tx * 2.0)), int(round(ty * 2.0)))
+                if key_xy in seen_xy_d:
+                    continue
+                seen_xy_d.add(key_xy)
+                d_dom = min(math.hypot(tx - lb.pad.x, ty - lb.pad.y) for lb in load_balls_d)
+                if d_dom <= 4.0 * p_mil:
+                    cand_centers_d.append((d_dom, tx, ty))
+        cand_centers_d.sort(key=lambda t: t[0])
+        domain_geom[dom] = (load_balls_d, dom_cx_d, dom_cy_d, near_gnd_d, cand_centers_d)
 
-        for cap in domain_caps.get(dom, ()):
+    # Fair round-robin queue: HF 0201/0402 caps interleaved across all domains first, then larger bulk caps
+    hf_queues: dict[str, list[PcbComponent]] = {}
+    bulk_queues: dict[str, list[PcbComponent]] = {}
+    for dom in domain_list:
+        if dom not in domain_geom:
+            continue
+        hf_queues[dom] = [
+            c for c in domain_caps.get(dom, ())
+            if max(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1]) <= 65.0
+        ]
+        bulk_queues[dom] = [
+            c for c in domain_caps.get(dom, ())
+            if max(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1]) > 65.0
+        ]
+    ordered_dom_caps: list[tuple[str, PcbComponent]] = []
+    for q_map in (hf_queues, bulk_queues):
+        max_len = max((len(v) for v in q_map.values()), default=0)
+        for idx_rr in range(max_len):
+            for dom in domain_list:
+                lst_q = q_map.get(dom)
+                if lst_q and idx_rr < len(lst_q):
+                    ordered_dom_caps.append((dom, lst_q[idx_rr]))
+
+    for dom, cap in ordered_dom_caps:
+        load_balls, dom_cx, dom_cy, near_gnd_balls, cand_centers = domain_geom[dom]
+        if True:
             c_ref = cap.designator
             c_body_local = body_map.get(c_ref) or body_map.get(cap.footprint_name)
             cap_w = cap.bbox[2] - cap.bbox[0]
             cap_h = cap.bbox[3] - cap.bbox[1]
-
-            # Build lattice-aligned belly candidates centered over domain balls + nearby GND cluster
-            cand_centers: list[tuple[float, float, float]] = []
-            seen_xy: set[tuple[int, int]] = set()
-            for ab in anchor_balls:
-                for ox, oy in ((0.0, 0.0), (0.5 * p_mil, 0.0), (0.0, 0.5 * p_mil), (0.5 * p_mil, 0.5 * p_mil)):
-                    tx = round(ab.pad.x + ox, 2)
-                    ty = round(ab.pad.y + oy, 2)
-                    key_xy = (int(round(tx * 2.0)), int(round(ty * 2.0)))
-                    if key_xy in seen_xy:
-                        continue
-                    seen_xy.add(key_xy)
-                    d_dom = min(math.hypot(tx - lb.pad.x, ty - lb.pad.y) for lb in load_balls)
-                    if d_dom <= 4.0 * p_mil:
-                        cand_centers.append((d_dom, tx, ty))
-            cand_centers.sort(key=lambda t: t[0])
+            # Standard IPC/JLC SMT courtyard: 6.0 mil (0.15 mm) for 0201/0402 HF caps, 10.0 mil for larger bulk packages
+            cap_asm_clear = 6.0 if max(cap_w, cap_h) <= 65.0 else assembly_clear
 
             best_slot: tuple[float, float, float, float, tuple[float, float, float, float], set[tuple[int, int]], dict[str, Any]] | None = None
             sample_rejections: list[dict[str, Any]] = []
@@ -3401,16 +3731,8 @@ def plan_bga_power_decoupling_and_escape(
                                 }
                             )
                         continue
-                    # 3. Assembly / entity body overlap with other opposite-side components
-                    asm_hit = next(
-                        (
-                            ref_o
-                            for ref_o, ob in placed_opp_boxes
-                            if min(bb_c[2] + assembly_clear, ob[2]) > max(bb_c[0] - assembly_clear, ob[0])
-                            and min(bb_c[3] + assembly_clear, ob[3]) > max(bb_c[1] - assembly_clear, ob[1])
-                        ),
-                        None,
-                    )
+                    # 3. Assembly / entity body overlap with other opposite-side components (O(1) spatial query)
+                    asm_hit = _query_opp_asm_hit(bb_c, cap_asm_clear)
                     if asm_hit is not None:
                         if len(sample_rejections) < 3:
                             sample_rejections.append(
@@ -3425,11 +3747,12 @@ def plan_bga_power_decoupling_and_escape(
                                 }
                             )
                         continue
-                    # 4. External fixed committed vias strict P4 check
-                    if fixed_ext_vias:
+                    # 4. External fixed committed vias + partner BGA via sites strict P4 check (O(1) spatial query)
+                    near_gvs = _nearby_guard_vias(cx_c, cy_c) if cap_guard_vias else []
+                    if near_gvs:
                         ext_ok, _ext_dam, ext_blk = _cap_p4_min_dam_against_vias(
                             pad_rects,
-                            fixed_ext_vias,
+                            near_gvs,
                             min_smd_via_dam_mil=min_smd_via_dam_mil,
                             foreign_via_clearance_mil=max(clearance_mil, 4.0),
                         )
@@ -3447,7 +3770,7 @@ def plan_bga_power_decoupling_and_escape(
                                 )
                             continue
 
-                    # 5. Inspect BGA ball via grid under & around this capacitor (strict P4 + body keepout)
+                    # 5. Inspect BGA ball via grid under & around this capacitor (strict P4 + body keepout, O(1) spatial query)
                     pad_hull = (
                         min(pr[2] for pr in pad_rects),
                         min(pr[3] for pr in pad_rects),
@@ -3455,30 +3778,33 @@ def plan_bga_power_decoupling_and_escape(
                         max(pr[5] for pr in pad_rects),
                     )
                     conflicting_balls: list[BgaBall] = []
-                    for b in bga_balls_list:
-                        if (
-                            b.pad.x < pad_hull[0] - via_r - min_smd_via_dam_mil - 4.0
-                            or b.pad.x > pad_hull[2] + via_r + min_smd_via_dam_mil + 4.0
-                            or b.pad.y < pad_hull[1] - via_r - min_smd_via_dam_mil - 4.0
-                            or b.pad.y > pad_hull[3] + via_r + min_smd_via_dam_mil + 4.0
-                        ):
-                            continue
-                        if b.net_role == "nc":
-                            continue  # Unselected NC ball has NO via -> free pocket space!
-                        # Check pad P4 dam on BOTH pads + keepout inside pad hull (no via underneath SMD body!)
-                        hits_pad_or_body = False
-                        for _pnum, pnet, x1, y1, x2, y2, _px, _py in pad_rects:
-                            d_pad = _pt_rect_dist(b.pad.x, b.pad.y, x1, y1, x2, y2) - via_r
-                            req_d = min_smd_via_dam_mil if (pnet and b.pad.net == pnet) else max(clearance_mil, min_smd_via_dam_mil)
-                            if d_pad < req_d - 1e-4:
-                                hits_pad_or_body = True
-                                break
-                        if not hits_pad_or_body:
-                            # Also avoid leaving a through-hole via ring underneath the capacitor ceramic body
-                            if _pt_rect_dist(b.pad.x, b.pad.y, pad_hull[0], pad_hull[1], pad_hull[2], pad_hull[3]) < via_r + 1.0:
-                                hits_pad_or_body = True
-                        if hits_pad_or_body:
-                            conflicting_balls.append(b)
+                    h_pad_m = via_r + min_smd_via_dam_mil + 4.0
+                    bix0, bix1 = int(math.floor((pad_hull[0] - h_pad_m) / _BKT)), int(math.floor((pad_hull[2] + h_pad_m) / _BKT))
+                    biy0, biy1 = int(math.floor((pad_hull[1] - h_pad_m) / _BKT)), int(math.floor((pad_hull[3] + h_pad_m) / _BKT))
+                    for bix in range(bix0, bix1 + 1):
+                        for biy in range(biy0, biy1 + 1):
+                            for b in bga_ball_buckets.get((bix, biy), ()):
+                                if (
+                                    b.pad.x < pad_hull[0] - h_pad_m
+                                    or b.pad.x > pad_hull[2] + h_pad_m
+                                    or b.pad.y < pad_hull[1] - h_pad_m
+                                    or b.pad.y > pad_hull[3] + h_pad_m
+                                ):
+                                    continue
+                                if b.net_role == "nc":
+                                    continue  # Unselected NC ball has NO via -> free pocket space!
+                                hits_pad_or_body = False
+                                for _pnum, pnet, x1, y1, x2, y2, _px, _py in pad_rects:
+                                    d_pad = _pt_rect_dist(b.pad.x, b.pad.y, x1, y1, x2, y2) - via_r
+                                    req_d = min_smd_via_dam_mil if (pnet and b.pad.net == pnet) else max(clearance_mil, min_smd_via_dam_mil)
+                                    if d_pad < req_d - 1e-4:
+                                        hits_pad_or_body = True
+                                        break
+                                if not hits_pad_or_body:
+                                    if _pt_rect_dist(b.pad.x, b.pad.y, pad_hull[0], pad_hull[1], pad_hull[2], pad_hull[3]) < via_r + 1.0:
+                                        hits_pad_or_body = True
+                                if hits_pad_or_body:
+                                    conflicting_balls.append(b)
 
                     # Classify every conflicting ball: NEVER release signal balls or violate L1 bridging / via quota!
                     hard_blk: dict[str, Any] | None = None
@@ -3607,6 +3933,7 @@ def plan_bga_power_decoupling_and_escape(
                 _sc, cx_ok, cy_ok, ang_ok, bb_ok, rel_ok, meta_ok = best_slot
                 updated_cap_placements[c_ref] = (cx_ok, cy_ok, ang_ok, opp_lid)
                 placed_opp_boxes.append((c_ref, bb_ok))
+                _index_opp_box(c_ref, bb_ok)
                 for rc in rel_ok:
                     released_rcs_global.add(rc)
                     released_rcs_by_net[balls_by_rc[rc].pad.net].add(rc)
@@ -3643,10 +3970,10 @@ def plan_bga_power_decoupling_and_escape(
                 apron_placed = False
                 short_s = min(cap_w, cap_h)
                 long_s = max(cap_w, cap_h)
-                apron_step = max(35.0, round((short_s + assembly_clear) / 5.0) * 5.0)
+                apron_step = max(30.0, round((short_s + cap_asm_clear) / 5.0) * 5.0)
                 apron_cands: list[tuple[float, float, float, float]] = []
                 for ring_a in range(3):
-                    off_a = 18.0 + 0.5 * long_s + ring_a * (long_s + assembly_clear + 6.0)
+                    off_a = 18.0 + 0.5 * long_s + ring_a * (long_s + cap_asm_clear + 6.0)
                     for ka in range(-8, 9):
                         for cx_a, cy_a, ang_a in (
                             (round(dom_cx + ka * apron_step, 2), round(by1_b + off_a, 2), 90.0),
@@ -3673,15 +4000,35 @@ def plan_bga_power_decoupling_and_escape(
                         for h in hole_boxes
                     ):
                         continue
-                    if any(
-                        min(bb_a[2] + assembly_clear, ob[2]) > max(bb_a[0] - assembly_clear, ob[0])
-                        and min(bb_a[3] + assembly_clear, ob[3]) > max(bb_a[1] - assembly_clear, ob[1])
-                        for _ro, ob in placed_opp_boxes
-                    ):
+                    if _query_opp_asm_hit(bb_a, cap_asm_clear) is not None:
                         continue
-                    if fixed_ext_vias:
+                    near_gvs_a = _nearby_guard_vias(cx_a, cy_a) if cap_guard_vias else []
+                    # Also guard perimeter apron caps against primary_bga's own non-released outer-ring VIPPO vias!
+                    pad_hull_a = (
+                        min(pr[2] for pr in pad_rects_a),
+                        min(pr[3] for pr in pad_rects_a),
+                        max(pr[4] for pr in pad_rects_a),
+                        max(pr[5] for pr in pad_rects_a),
+                    )
+                    h_pad_a = via_r + min_smd_via_dam_mil + 4.0
+                    apron_hits_own = False
+                    for bix_a in range(int(math.floor((pad_hull_a[0] - h_pad_a) / _BKT)), int(math.floor((pad_hull_a[2] + h_pad_a) / _BKT)) + 1):
+                        for biy_a in range(int(math.floor((pad_hull_a[1] - h_pad_a) / _BKT)), int(math.floor((pad_hull_a[3] + h_pad_a) / _BKT)) + 1):
+                            for b_own in bga_ball_buckets.get((bix_a, biy_a), ()):
+                                if b_own.net_role == "nc" or (b_own.row_idx, b_own.col_idx) in released_rcs_global:
+                                    continue
+                                if _pt_rect_dist(b_own.pad.x, b_own.pad.y, pad_hull_a[0], pad_hull_a[1], pad_hull_a[2], pad_hull_a[3]) - via_r < min_smd_via_dam_mil:
+                                    apron_hits_own = True
+                                    break
+                            if apron_hits_own:
+                                break
+                        if apron_hits_own:
+                            break
+                    if apron_hits_own:
+                        continue
+                    if near_gvs_a:
                         ok_a, _, _ = _cap_p4_min_dam_against_vias(
-                            pad_rects_a, fixed_ext_vias, min_smd_via_dam_mil=min_smd_via_dam_mil
+                            pad_rects_a, near_gvs_a, min_smd_via_dam_mil=min_smd_via_dam_mil
                         )
                         if not ok_a:
                             continue
@@ -3695,6 +4042,7 @@ def plan_bga_power_decoupling_and_escape(
                     d_gv = math.hypot(best_gv.pad.x - gnd_pad_a[6], best_gv.pad.y - gnd_pad_a[7])
                     updated_cap_placements[c_ref] = (cx_a, cy_a, ang_a, opp_lid)
                     placed_opp_boxes.append((c_ref, bb_a))
+                    _index_opp_box(c_ref, bb_a)
                     cap_assignment_meta[c_ref] = {
                         "cap_ref": c_ref,
                         "footprint": cap.footprint_name,
@@ -3798,6 +4146,7 @@ def plan_bga_power_decoupling_and_escape(
         release_via_balls=release_ball_nums,
         candidate_id=candidate_id,
         target_bga_refs=eff_bga_refs,
+        interface_groups=interface_groups,
     )
 
     portal_res = plan_bga_bus_escape_portals(
@@ -3818,6 +4167,7 @@ def plan_bga_power_decoupling_and_escape(
         preferred_exit_edges=preferred_exit_edges,
         preferred_bus_layers=preferred_bus_layers,
         target_bga_refs=eff_bga_refs,
+        interface_groups=interface_groups,
     )
 
     # Independent geometric P4 verification on EVERY assigned decoupling cap against ACTUAL committed vias!

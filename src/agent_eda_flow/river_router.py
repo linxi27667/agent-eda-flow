@@ -44,7 +44,7 @@ from .master_rules import (
     get_master_profile,
     recommend_bus_layer,
 )
-from .pcb_placer import discover_crystal_clusters
+from .pcb_placer import OrdinarySmdViaGuard, discover_crystal_clusters
 from .pcb_writer import TrackSpec, ViaSpec
 from .stackup_resolver import ResolvedStackup, resolve_eligible_layers, resolve_stackup
 
@@ -419,6 +419,7 @@ class _RiverObstacleIndex:
             if reg.layer_id in {1, 12}
             and (reg.name or "").strip().upper().startswith(("XTAL_", "CRYSTAL_"))
         ]
+        self.p4_guard = OrdinarySmdViaGuard(pcb)
 
         for comp in pcb.components.values():
             cpads = comp.pads
@@ -462,6 +463,7 @@ class _RiverObstacleIndex:
         cp.pad_min_pitch_map = self.pad_min_pitch_map
         cp.xtal_nets = self.xtal_nets
         cp.xtal_l1_rects = self.xtal_l1_rects
+        cp.p4_guard = self.p4_guard
         cp.trk_buckets = {k: list(v) for k, v in self.trk_buckets.items()}
         cp.active_trk_layers = set(self.active_trk_layers)
         cp.via_buckets = {k: list(v) for k, v in self.via_buckets.items()}
@@ -637,6 +639,9 @@ class _RiverObstacleIndex:
     ) -> bool:
         vr = via_od / 2.0
         if not self.point_in_board(vx, vy, vr + 2.0):
+            return False
+        primary_net = next(iter(own_nets), "") if own_nets else ""
+        if not self.p4_guard.via_ok(vx, vy, via_od, primary_net, foreign_via_clearance_mil=clr):
             return False
         for hx1, hy1, hx2, hy2 in self.holes:
             if _point_to_rect_dist(vx, vy, hx1, hy1, hx2, hy2) < vr + 13.0:
@@ -2397,20 +2402,23 @@ def _try_multilayer_planar_bga_group_completion(
                     if ep_t_v is None and len(poly_k) >= 2:
                         proj_pt, _si, _pd = _nearest_point_on_polyline(poly_k, ep_x.x, ep_x.y)
                         ep_t_v = _connect_river_end(
+                            tx_obs,
                             net_k,
                             ep_x,
                             proj_pt,
                             (0.0, 1.0),
+                            k,
+                            n_lanes,
                             lid_b,
                             width_mil,
+                            round(width_mil + clearance_mil + 1.0, 2),
+                            clearance_mil,
+                            clearance_mil,
                             14.0,
                             8.0,
-                            tx_obs,
-                            {net_k},
-                            clearance_mil,
                             8.0,
-                            tuple(avail_layers),
                             lock_tracks,
+                            tuple(avail_layers),
                             existing_portals=pre_vias_by_net.get(net_k, ()),
                         )
                     if ep_t_v is None:
@@ -2450,6 +2458,716 @@ def _try_multilayer_planar_bga_group_completion(
         "pitch": round(width_mil + clearance_mil + 1.0, 2),
         "routed_indices": sorted(routed_indices),
         "routed": [bus_items[k][0] for k in sorted(routed_indices)],
+        "tracks_by_k": tracks_by_k,
+        "vias_by_k": vias_by_k,
+        "tuning": {"tuned": False},
+        "multilayer_planar_decomposition": True,
+    }
+
+
+def _try_multilayer_bus_with_branches_completion(
+    pcb: ParsedPcb,
+    bus_items: Sequence[tuple[str, PcbPad, PcbPad, list[PcbPad]]],
+    avail_layers: Sequence[int],
+    *,
+    obs: _RiverObstacleIndex,
+    base_tracks: Sequence[TrackSpec],
+    base_vias: Sequence[ViaSpec],
+    base_tracks_by_net: Mapping[str, list[TrackSpec]],
+    base_vias_by_net: Mapping[str, list[ViaSpec]],
+    pre_vias_by_net: Mapping[str, list[tuple[float, float]]],
+    layer_portals_by_net: Mapping[str, Mapping[int, list[tuple[float, float]]]],
+    width_mil: float,
+    clearance_mil: float,
+    via_od_mil: float,
+    via_drill_mil: float,
+    hole_gap_mil: float,
+    lock_tracks: bool,
+    board_plan: Any | None,
+    resolved_stackup: ResolvedStackup | None,
+    deadline: float,
+) -> dict[str, Any] | None:
+    """General atomic multi-layer bus + series-resistor + branch completion solver (`v6.6`).
+
+    Handles mixed high-speed interface groups where some lanes are direct BGA-to-BGA parallel trunks
+    (e.g. eMMC D0-D7, LPDDR5 byte/CA lanes), some lanes start on Ring-0 outer SMD pads (needing a
+    clean P4-safe fanout via onto the inner bus layer), and some lanes traverse series resistors or
+    pull-up/shunt branches (e.g. eMMC CLK/STRB/RST via R46/R123/R47, RGMII via R38..R60).
+    """
+    from .pcb_router import _rescue_unrouted_fine_grid
+
+    n_lanes = len(bus_items)
+    if n_lanes < 2 or not avail_layers or monotonic() >= deadline:
+        return None
+
+    tx_obs = obs.clone()
+    cur_tracks = list(base_tracks)
+    cur_vias = list(base_vias)
+    tracks_by_k: dict[int, list[TrackSpec]] = {k: [] for k in range(n_lanes)}
+    vias_by_k: dict[int, list[ViaSpec]] = {k: [] for k in range(n_lanes)}
+    routed_ks: set[int] = set()
+    layers_used_set: set[int] = set()
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+    avail_tuple = tuple(avail_layers)
+    inner_avail = [lid for lid in avail_layers if lid >= 15]
+    primary_inner = inner_avail[0] if inner_avail else avail_layers[0]
+
+    def _find_comp_for_pad(pad: PcbPad) -> PcbComponent | None:
+        return tx_obs.pad_to_comp.get(id(pad)) or tx_obs.pad_elem_to_comp.get((pad.elem_id, pad.x, pad.y))
+
+    def _ensure_pad_anchor_on_layer(
+        net_k: str,
+        pad: PcbPad,
+        other_pad: PcbPad,
+        target_lid: int,
+        stagger_idx: int,
+    ) -> tuple[tuple[float, float], list[TrackSpec], list[ViaSpec]] | None:
+        lports = layer_portals_by_net.get(net_k, {}).get(target_lid, ())
+        if lports:
+            near_p = [
+                pt for pt in lports
+                if math.hypot(pt[0] - pad.x, pt[1] - pad.y) < math.hypot(pt[0] - other_pad.x, pt[1] - other_pad.y)
+            ]
+            if near_p:
+                best_pt = min(near_p, key=lambda pt: math.hypot(pt[0] - pad.x, pt[1] - pad.y))
+                return best_pt, [], []
+        vpts = pre_vias_by_net.get(net_k, ())
+        if vpts:
+            near_v = [
+                pt for pt in vpts
+                if math.hypot(pt[0] - pad.x, pt[1] - pad.y) <= 85.0
+                and math.hypot(pt[0] - pad.x, pt[1] - pad.y) < math.hypot(pt[0] - other_pad.x, pt[1] - other_pad.y)
+            ]
+            if near_v:
+                best_v = min(near_v, key=lambda pt: math.hypot(pt[0] - pad.x, pt[1] - pad.y))
+                return best_v, [], []
+        if pad.layer_id in {target_lid, 12}:
+            return (pad.x, pad.y), [], []
+        dx_o, dy_o = other_pad.x - pad.x, other_pad.y - pad.y
+        dl_o = max(1e-3, math.hypot(dx_o, dy_o))
+        ux_o, uy_o = dx_o / dl_o, dy_o / dl_o
+        comp_p = _find_comp_for_pad(pad)
+        if comp_p is not None and len(comp_p.pads) >= 20:
+            ex_c, ey_c = tx_obs.pad_outward_normal_and_pitch(pad, (ux_o, uy_o))[0]
+            if abs(ex_c) + abs(ey_c) < 0.5:
+                ex_c, ey_c = ux_o, uy_o
+        else:
+            ex_c, ey_c = ux_o, uy_o
+        enx_c, eny_c = -ey_c, ex_c
+        base_d = max(pad.width, pad.height) * 0.5 + via_od_mil * 0.5 + clearance_mil + 5.0
+        stag_step = max(via_od_mil + clearance_mil + 2.0, via_drill_mil + hole_gap_mil + 1.5)
+        row_s = stagger_idx % 2
+        d_cands = [base_d + row_s * stag_step, base_d + (1 - row_s) * stag_step, base_d + 2 * stag_step, base_d + 3 * stag_step]
+        for df in d_cands:
+            for dn in (0.0, 12.0, -12.0, 24.0, -24.0):
+                vx = round(pad.x + ex_c * df + enx_c * dn, 2)
+                vy = round(pad.y + ey_c * df + eny_c * dn, 2)
+                if not tx_obs.via_clear(vx, vy, via_od_mil, via_drill_mil, {net_k}, clr=clearance_mil, hole_gap=hole_gap_mil, layers=avail_tuple):
+                    continue
+                for sf in (True, False):
+                    br = _octilinear_bridge((pad.x, pad.y), (vx, vy), straight_first=sf)
+                    tr = _emit_continuous_tracks(net_k, pad.layer_id, br, width_mil, lock_tracks)
+                    if tr and all(
+                        tx_obs.seg_clear(s.x1, s.y1, s.x2, s.y2, s.layer_id, s.width, {net_k}, clr=clearance_mil, pad_clr=clearance_mil, via_clr=clearance_mil)
+                        for s in tr
+                    ):
+                        return (vx, vy), tr, [ViaSpec(net_k, vx, vy, via_od_mil, via_drill_mil, lock_tracks)]
+        return None
+
+    # Step 1: Identify dominant component pair (core parallel trunk lanes, e.g. eMMC D0-D7+CMD or LPDDR5 byte-lane).
+    # Inspect ALL pads `[pa, pb, *extras]` per net so 3+-pad bus signals with pull-ups or shunt caps (like EMMC_CMD
+    # or EMMC_D0) STILL recognize their `(host_BGA, partner_BGA)` core trunk pair even if the pull-up sits farther away!
+    pair_buckets: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+    comp_pads_per_k: list[dict[str, PcbPad]] = []
+    for k_i, (_net_k, pa, pb, ex_k) in enumerate(bus_items):
+        cmap_k: dict[str, PcbPad] = {}
+        for pp_k in (pa, pb, *ex_k):
+            ck = _find_comp_for_pad(pp_k)
+            if ck is not None and ck.designator not in cmap_k:
+                cmap_k[ck.designator] = pp_k
+        comp_pads_per_k.append(cmap_k)
+        cdes_list = sorted(cmap_k.keys())
+        for i_c in range(len(cdes_list)):
+            for j_c in range(i_c + 1, len(cdes_list)):
+                pair_buckets[(cdes_list[i_c], cdes_list[j_c])].append(k_i)
+
+    core_ks: list[int] = []
+    if pair_buckets:
+        best_pk, best_ks = max(pair_buckets.items(), key=lambda kv: (len(kv[1]), kv[0]))
+        if len(best_ks) >= 4:
+            # Promote `(pad_on_refA, pad_on_refB)` to primary `(pa, pb)` for every lane touching `best_pk`!
+            bus_items = list(bus_items)
+            for k_i in best_ks:
+                nk, pa, pb, ex_k = bus_items[k_i]
+                all_p_k = [pa, pb, *ex_k]
+                p_a_new = comp_pads_per_k[k_i].get(best_pk[0])
+                p_b_new = comp_pads_per_k[k_i].get(best_pk[1])
+                if p_a_new is not None and p_b_new is not None and p_a_new is not p_b_new:
+                    rem_ex = [pp for pp in all_p_k if pp is not p_a_new and pp is not p_b_new]
+                    bus_items[k_i] = (nk, p_a_new, p_b_new, rem_ex)
+            core_set = set(best_ks)
+            by_st: dict[str, list[int]] = collections.defaultdict(list)
+            for k_i, it in enumerate(bus_items):
+                st_i = _diff_pair_stem(it[0])
+                if st_i is not None:
+                    by_st[st_i[0]].append(k_i)
+            for ks_st in by_st.values():
+                if any(k in core_set for k in ks_st):
+                    core_set.update(ks_st)
+            core_ks = sorted(core_set)
+
+    # Step 2: Try clean single-layer / multi-layer planar bundled midspan routing for `core_ks`
+    if core_ks and monotonic() < deadline:
+        pts_c = [p for k in core_ks for p in ((bus_items[k][1].x, bus_items[k][1].y), (bus_items[k][2].x, bus_items[k][2].y))]
+        bx_lo = max(pcb.board_bbox[0] + 12.0, min(p[0] for p in pts_c) - 100.0)
+        by_lo = max(pcb.board_bbox[1] + 12.0, min(p[1] for p in pts_c) - 100.0)
+        bx_hi = min(pcb.board_bbox[2] - 12.0, max(p[0] for p in pts_c) + 100.0)
+        by_hi = min(pcb.board_bbox[3] - 12.0, max(p[1] for p in pts_c) + 100.0)
+
+        pv_cnt: dict[int, int] = collections.Counter()
+        for k in core_ks:
+            nk = bus_items[k][0]
+            for pl_i, pts_i in layer_portals_by_net.get(nk, {}).items():
+                if pts_i and pl_i in set(avail_layers):
+                    pv_cnt[pl_i] += 1
+
+        cand_lids_c = sorted(
+            avail_layers,
+            key=lambda lid_c: (
+                0 if lid_c >= 15 else 1,
+                -pv_cnt.get(lid_c, 0),
+                tx_obs.count_tracks_in_box(lid_c, bx_lo, by_lo, bx_hi, by_hi),
+                avail_layers.index(lid_c),
+            ),
+        )
+
+        by_stem_c: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+        units_c: list[list[int]] = []
+        for k in core_ks:
+            st_k = _diff_pair_stem(bus_items[k][0])
+            if st_k is not None:
+                by_stem_c[st_k[0]].append((st_k[1], k))
+            else:
+                units_c.append([k])
+        for slist in by_stem_c.values():
+            if len(slist) == 2 and {slist[0][0], slist[1][0]} == {0, 1}:
+                units_c.append([x[1] for x in sorted(slist, key=lambda z: z[0])])
+            else:
+                for _p, k in slist:
+                    units_c.append([k])
+
+        sx_a = sum(bus_items[k][1].x for k in core_ks) / len(core_ks)
+        sy_a = sum(bus_items[k][1].y for k in core_ks) / len(core_ks)
+        ex_a = sum(bus_items[k][2].x for k in core_ks) / len(core_ks)
+        ey_a = sum(bus_items[k][2].y for k in core_ks) / len(core_ks)
+        sp_d = max(1.0, math.hypot(ex_a - sx_a, ey_a - sy_a))
+        fx_c, fy_c = (ex_a - sx_a) / sp_d, (ey_a - sy_a) / sp_d
+        lnx_c, lny_c = -fy_c, fx_c
+
+        def _u_sp(u: list[int]) -> float:
+            return sum((bus_items[k][1].x - sx_a) * lnx_c + (bus_items[k][1].y - sy_a) * lny_c for k in u) / len(u)
+
+        rem_u = sorted(units_c, key=_u_sp)
+        # Track intermediate launch-bar anchors created when untangling boundary inversions / layer-overflow
+        # so Step 3 connects each BGA exit portal cleanly to its exact zero-inversion parallel trunk launch!
+        launch_anchors_by_k: dict[int, tuple[PcbPad, PcbPad]] = {}
+
+        # Attempt clean ZERO-INVERSION parallel ribbons per matched inner signal layer (`cand_lids_c`):
+        # supports BOTH single-layer bundles (all N lanes on one inner layer) AND peer-matched multi-layer
+        # BGA escapes (e.g. eMMC L17 6-lane + L21 3-lane, or LPDDR5 byte split across L16/L17/L21/L23)
+        # so every co-layer subset runs as a crisp zero-crossing parallel trunk with minimal vias!
+        if cand_lids_c:
+            def _count_inv_pts(
+                ks_ord: list[int],
+                pa_map: dict[int, tuple[float, float]],
+                pb_map: dict[int, tuple[float, float]],
+            ) -> int:
+                s_proj = [(pa_map[k][0] * lnx_c + pa_map[k][1] * lny_c, pb_map[k][0] * lnx_c + pb_map[k][1] * lny_c) for k in ks_ord]
+                s_proj.sort(key=lambda t: t[0])
+                inv = 0
+                for i1 in range(len(s_proj)):
+                    for i2 in range(i1 + 1, len(s_proj)):
+                        if s_proj[i1][1] > s_proj[i2][1]:
+                            inv += 1
+                return inv
+
+            for single_try_lid in cand_lids_c:
+                if monotonic() >= deadline:
+                    break
+                rem_core = [k for k in core_ks if k not in routed_ks]
+                if len(rem_core) < 2:
+                    break
+                # Identify each unrouted lane's portal on `single_try_lid` nearest to `pa` vs `pb`
+                end_a_ports: dict[int, tuple[float, float]] = {}
+                end_b_ports: dict[int, tuple[float, float]] = {}
+                for k in rem_core:
+                    nk, pa, pb, _ex = bus_items[k]
+                    pts_l = layer_portals_by_net.get(nk, {}).get(single_try_lid, ())
+                    for pt_p in pts_l:
+                        da_p = math.hypot(pt_p[0] - pa.x, pt_p[1] - pa.y)
+                        db_p = math.hypot(pt_p[0] - pb.x, pt_p[1] - pb.y)
+                        if da_p < db_p:
+                            if k not in end_a_ports or da_p < math.hypot(end_a_ports[k][0] - pa.x, end_a_ports[k][1] - pa.y):
+                                end_a_ports[k] = pt_p
+                        else:
+                            if k not in end_b_ports or db_p < math.hypot(end_b_ports[k][0] - pb.x, end_b_ports[k][1] - pb.y):
+                                end_b_ports[k] = pt_p
+
+                both_ks = [k for k in rem_core if k in end_a_ports and k in end_b_ports]
+                only_a_ks = [k for k in rem_core if k in end_a_ports]
+                only_b_ks = [k for k in rem_core if k in end_b_ports]
+                # Prefer lanes matched on BOTH ends first (zero transition vias!); fall back to one-end full bundle
+                if len(both_ks) >= 2:
+                    bundle_target_ks = both_ks[:14]
+                elif max(len(only_a_ks), len(only_b_ks)) >= 4:
+                    bundle_target_ks = (only_b_ks if len(only_b_ks) >= len(only_a_ks) else only_a_ks)[:14]
+                else:
+                    continue
+
+                both_full = all(k in end_a_ports and k in end_b_ports for k in bundle_target_ks)
+                a_full = all(k in end_a_ports for k in bundle_target_ks)
+                b_full = all(k in end_b_ports for k in bundle_target_ks)
+
+                direct_ok = False
+                if both_full and _count_inv_pts(bundle_target_ks, end_a_ports, end_b_ports) == 0:
+                    bpairs_s = [(bus_items[k][0], end_a_ports[k], end_b_ports[k]) for k in bundle_target_ks]
+                    own_s = {bus_items[k][0] for k in bundle_target_ks}
+                    obs_t_s = [t for t in cur_tracks if not (t.layer_id == single_try_lid and t.net in own_s)]
+                    ms_s = route_fixed_boundary_bus_midspan(
+                        pcb,
+                        bpairs_s,
+                        single_try_lid,
+                        width_mil=width_mil,
+                        clearance_mil=clearance_mil,
+                        obstacle_tracks=obs_t_s,
+                        obstacle_vias=cur_vias,
+                        grid_mil=2.5 if sp_d <= 950.0 else 3.5,
+                        window_bbox_mil=(bx_lo, by_lo, bx_hi, by_hi),
+                        axial_pad_mil=48.0,
+                        max_iterations=35,
+                        timeout_s=min(10.0, max(3.0, deadline - monotonic())),
+                        lock_tracks=lock_tracks,
+                        board_plan=board_plan,
+                        resolved_stackup=resolved_stackup,
+                        strict_layer_roles=True,
+                    )
+                    if ms_s.get("ok"):
+                        by_net_s: dict[str, list[TrackSpec]] = collections.defaultdict(list)
+                        for tr in ms_s["tracks"]:
+                            by_net_s[tr.net].append(tr)
+                        if all(by_net_s.get(bus_items[k][0]) for k in bundle_target_ks):
+                            for k in bundle_target_ks:
+                                nk = bus_items[k][0]
+                                tracks_by_k[k] = list(by_net_s[nk])
+                                for tt in tracks_by_k[k]:
+                                    tx_obs.index_track(tt)
+                                    cur_tracks.append(tt)
+                                routed_ks.add(k)
+                            layers_used_set.add(single_try_lid)
+                            rem_u = [u for u in rem_u if any(k not in routed_ks for k in u)]
+                            direct_ok = True
+
+                if not direct_ok and (a_full or b_full) and sp_d >= 260.0 and len(bundle_target_ks) >= 3:
+                    # Pick anchored end (the one with all portals on `single_try_lid`; prefer the tighter-pitch BGA!)
+                    anchor_is_b = b_full and (not a_full or True)
+                    anc_ports = end_b_ports if anchor_is_b else end_a_ports
+                    ordered_bk = sorted(
+                        bundle_target_ks,
+                        key=lambda k: anc_ports[k][0] * lnx_c + anc_ports[k][1] * lny_c,
+                    )
+                    other_pts = []
+                    for k in ordered_bk:
+                        nk, pa, pb, _ex = bus_items[k]
+                        raw_p = pa if anchor_is_b else pb
+                        best_op = (raw_p.x, raw_p.y)
+                        for _pl_o, pts_o in layer_portals_by_net.get(nk, {}).items():
+                            for pt_o in pts_o:
+                                if math.hypot(pt_o[0] - raw_p.x, pt_o[1] - raw_p.y) < math.hypot(pt_o[0] - anc_ports[k][0], pt_o[1] - anc_ports[k][1]):
+                                    best_op = pt_o
+                        other_pts.append(best_op)
+                    ox_m = sum(p[0] for p in other_pts) / len(other_pts)
+                    oy_m = sum(p[1] for p in other_pts) / len(other_pts)
+                    ax_m = sum(anc_ports[k][0] for k in ordered_bk) / len(ordered_bk)
+                    ay_m = sum(anc_ports[k][1] for k in ordered_bk) / len(ordered_bk)
+                    cor_d = math.hypot(ax_m - ox_m, ay_m - oy_m)
+                    if cor_d >= 220.0:
+                        ux_c, uy_c = (ax_m - ox_m) / cor_d, (ay_m - oy_m) / cor_d
+                        nx_c, ny_c = -uy_c, ux_c
+                        if (anc_ports[ordered_bk[-1]][0] - anc_ports[ordered_bk[0]][0]) * nx_c + (anc_ports[ordered_bk[-1]][1] - anc_ports[ordered_bk[0]][1]) * ny_c < 0.0:
+                            nx_c, ny_c = -nx_c, -ny_c
+                        launch_pitch = max(width_mil + clearance_mil + 6.5, via_od_mil * 0.5 + width_mil * 0.5 + clearance_mil + 3.0, 15.5)
+                        launch_off = min(175.0, max(125.0, cor_d * 0.30))
+                        stagger_ax = min(26.0, max(20.0, via_od_mil + 10.0))
+                        lcx = ox_m + ux_c * launch_off
+                        lcy = oy_m + uy_c * launch_off
+                        n_bk = len(ordered_bk)
+                        launch_pts: dict[int, tuple[float, float]] = {}
+                        for i_bk, k in enumerate(ordered_bk):
+                            lat_o = (i_bk - 0.5 * (n_bk - 1)) * launch_pitch
+                            ax_stag = -(i_bk % 2) * stagger_ax
+                            launch_pts[k] = (
+                                round(lcx + nx_c * lat_o + ux_c * ax_stag, 2),
+                                round(lcy + ny_c * lat_o + uy_c * ax_stag, 2),
+                            )
+                        bpairs_l = [(bus_items[k][0], launch_pts[k], anc_ports[k]) for k in ordered_bk]
+                        own_l = {bus_items[k][0] for k in ordered_bk}
+                        obs_t_l = [t for t in cur_tracks if not (t.layer_id == single_try_lid and t.net in own_l)]
+                        ms_l = route_fixed_boundary_bus_midspan(
+                            pcb,
+                            bpairs_l,
+                            single_try_lid,
+                            width_mil=width_mil,
+                            clearance_mil=clearance_mil,
+                            obstacle_tracks=obs_t_l,
+                            obstacle_vias=cur_vias,
+                            grid_mil=2.5 if cor_d <= 950.0 else 3.5,
+                            window_bbox_mil=(bx_lo, by_lo, bx_hi, by_hi),
+                            axial_pad_mil=48.0,
+                            max_iterations=35,
+                            timeout_s=min(12.0, max(3.5, deadline - monotonic())),
+                            lock_tracks=lock_tracks,
+                            board_plan=board_plan,
+                            resolved_stackup=resolved_stackup,
+                            strict_layer_roles=True,
+                        )
+                        if ms_l.get("ok"):
+                            by_net_l: dict[str, list[TrackSpec]] = collections.defaultdict(list)
+                            for tr in ms_l["tracks"]:
+                                by_net_l[tr.net].append(tr)
+                            if all(by_net_l.get(bus_items[k][0]) for k in ordered_bk):
+                                for k in ordered_bk:
+                                    nk, pa, pb, _ex = bus_items[k]
+                                    tracks_by_k[k] = list(by_net_l[nk])
+                                    for tt in tracks_by_k[k]:
+                                        tx_obs.index_track(tt)
+                                        cur_tracks.append(tt)
+                                    lp_x, lp_y = launch_pts[k]
+                                    launch_pad_k = PcbPad(
+                                        num=f"LBAR_{k}",
+                                        elem_id=f"lbar_{nk}_{k}",
+                                        net=nk,
+                                        layer_id=single_try_lid,
+                                        x=lp_x,
+                                        y=lp_y,
+                                        width=max(width_mil, 4.0),
+                                        height=max(width_mil, 4.0),
+                                        hole_d=0.0,
+                                    )
+                                    unanchored_raw = pa if anchor_is_b else pb
+                                    launch_anchors_by_k[k] = (unanchored_raw, launch_pad_k)
+                                    routed_ks.add(k)
+                                layers_used_set.add(single_try_lid)
+                                rem_u = [u for u in rem_u if any(k not in routed_ks for k in u)]
+
+        # If single-layer bundle didn't complete `core_ks`, run LIS planar stratification across `cand_lids_c`
+        if rem_u:
+            layer_plan: list[tuple[int, list[int]]] = []
+            for lid_c in cand_lids_c:
+                if not rem_u or monotonic() >= deadline:
+                    break
+                m_u = len(rem_u)
+                dp_l = [1] * m_u
+                dp_p = [-1] * m_u
+                s_min = [min((bus_items[k][1].x - sx_a) * lnx_c + (bus_items[k][1].y - sy_a) * lny_c for k in u) for u in rem_u]
+                s_max = [max((bus_items[k][1].x - sx_a) * lnx_c + (bus_items[k][1].y - sy_a) * lny_c for k in u) for u in rem_u]
+                e_min = [min((bus_items[k][2].x - ex_a) * lnx_c + (bus_items[k][2].y - ey_a) * lny_c for k in u) for u in rem_u]
+                e_max = [max((bus_items[k][2].x - ex_a) * lnx_c + (bus_items[k][2].y - ey_a) * lny_c for k in u) for u in rem_u]
+                for i_u in range(m_u):
+                    for j_u in range(i_u):
+                        if s_max[j_u] <= s_min[i_u] + 0.5 and e_max[j_u] <= e_min[i_u] + 0.5 and dp_l[j_u] + 1 > dp_l[i_u]:
+                            dp_l[i_u] = dp_l[j_u] + 1
+                            dp_p[i_u] = j_u
+                best_end = max(range(m_u), key=lambda idx_u: dp_l[idx_u])
+                lis_set: set[int] = set()
+                cu = best_end
+                while cu != -1:
+                    lis_set.add(cu)
+                    cu = dp_p[cu]
+                chosen_ks = [k for ui in sorted(lis_set) for k in rem_u[ui]]
+                layer_plan.append((lid_c, chosen_ks))
+                rem_u = [u for ui, u in enumerate(rem_u) if ui not in lis_set]
+
+            for lid_b, ks_b in layer_plan:
+                if monotonic() >= deadline:
+                    break
+                snap_b = tx_obs.clone()
+                stag_t_b: dict[int, list[TrackSpec]] = {}
+                stag_v_b: dict[int, list[ViaSpec]] = {}
+                bpairs_b: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+                anc_ok_b = True
+                for idx_b, k in enumerate(ks_b):
+                    nk, pa, pb, _ex = bus_items[k]
+                    anc_a = _ensure_pad_anchor_on_layer(nk, pa, pb, lid_b, idx_b)
+                    anc_b = _ensure_pad_anchor_on_layer(nk, pb, pa, lid_b, idx_b)
+                    if anc_a is None or anc_b is None:
+                        anc_ok_b = False
+                        break
+                    bpairs_b.append((nk, anc_a[0], anc_b[0]))
+                    stag_t_b[k] = anc_a[1] + anc_b[1]
+                    stag_v_b[k] = anc_a[2] + anc_b[2]
+                    for tt in stag_t_b[k]:
+                        tx_obs.index_track(tt)
+                    for vv in stag_v_b[k]:
+                        tx_obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
+                if not anc_ok_b or not bpairs_b:
+                    tx_obs = snap_b
+                    continue
+                own_b = {bus_items[k][0] for k in ks_b}
+                add_tb = [t for lst in stag_t_b.values() for t in lst]
+                add_vb = [v for lst in stag_v_b.values() for v in lst]
+                obs_tb = [t for t in (cur_tracks + add_tb) if not (t.layer_id == lid_b and t.net in own_b)]
+                ms_b = route_fixed_boundary_bus_midspan(
+                    pcb,
+                    bpairs_b,
+                    lid_b,
+                    width_mil=width_mil,
+                    clearance_mil=clearance_mil,
+                    obstacle_tracks=obs_tb,
+                    obstacle_vias=cur_vias + add_vb,
+                    grid_mil=2.5 if sp_d <= 950.0 else 3.5,
+                    window_bbox_mil=(bx_lo, by_lo, bx_hi, by_hi),
+                    axial_pad_mil=48.0,
+                    max_iterations=30,
+                    timeout_s=min(8.0, max(2.5, deadline - monotonic())),
+                    lock_tracks=lock_tracks,
+                    board_plan=board_plan,
+                    resolved_stackup=resolved_stackup,
+                    strict_layer_roles=True,
+                )
+                if ms_b.get("ok"):
+                    by_net_b: dict[str, list[TrackSpec]] = collections.defaultdict(list)
+                    for tr in ms_b["tracks"]:
+                        by_net_b[tr.net].append(tr)
+                    if all(by_net_b.get(bus_items[k][0]) for k in ks_b):
+                        for k in ks_b:
+                            nk = bus_items[k][0]
+                            tracks_by_k[k] = stag_t_b[k] + list(by_net_b[nk])
+                            vias_by_k[k] = stag_v_b[k]
+                            for tt in tracks_by_k[k]:
+                                tx_obs.index_track(tt)
+                                cur_tracks.append(tt)
+                            for vv in vias_by_k[k]:
+                                tx_obs.index_via(vv.x, vv.y, vv.via_d, vv.hole_d, vv.net)
+                                cur_vias.append(vv)
+                            routed_ks.add(k)
+                        layers_used_set.add(lid_b)
+                    else:
+                        tx_obs = snap_b
+                else:
+                    tx_obs = snap_b
+
+    # Step 3: Route remaining unrouted group lanes (series-resistor legs, strobes, non-core nets) + 3rd/4th branches
+    # Anchor any buried BGA ball directly at its escaped BGA portal tip `(px, py, plid)` so fine-grid A* starts
+    # cleanly outside dense 0.50mm/0.65mm BGA ball fields!
+    def _portal_anchor_pad(net_p: str, pad_p: PcbPad, all_peers: Sequence[PcbPad]) -> PcbPad:
+        comp_p = _find_comp_for_pad(pad_p)
+        if comp_p is None or len(comp_p.pads) < 48:
+            return pad_p
+        lp_map = layer_portals_by_net.get(net_p)
+        if not lp_map:
+            return pad_p
+        best_cand: tuple[float, int, float, float] | None = None
+        for plid_c, pts_c in lp_map.items():
+            if plid_c not in set(avail_tuple):
+                continue
+            for px_c, py_c in pts_c:
+                d_self = math.hypot(px_c - pad_p.x, py_c - pad_p.y)
+                # Ensure portal belongs to THIS BGA (closer to pad_p's BGA center than to any remote partner BGA)
+                if d_self <= max(comp_p.bbox[2] - comp_p.bbox[0], comp_p.bbox[3] - comp_p.bbox[1]) + 80.0:
+                    d_other = min(
+                        (math.hypot(px_c - op.x, py_c - op.y) for op in all_peers if op is not pad_p),
+                        default=9999.0,
+                    )
+                    if d_self <= d_other + 20.0 and (best_cand is None or d_self < best_cand[0]):
+                        best_cand = (d_self, plid_c, px_c, py_c)
+        if best_cand is None:
+            return pad_p
+        _ds, plid_ok, px_ok, py_ok = best_cand
+        return PcbPad(
+            num=f"{pad_p.num}_P",
+            elem_id=f"portal_{pad_p.elem_id}_{plid_ok}",
+            net=net_p,
+            layer_id=plid_ok,
+            x=px_ok,
+            y=py_ok,
+            width=max(width_mil, 4.0),
+            height=max(width_mil, 4.0),
+            hole_d=0.0,
+        )
+
+    rescue_edges_lbar: list[tuple[str, PcbPad, PcbPad, float]] = []
+    rescue_edges_other: list[tuple[str, PcbPad, PcbPad, float]] = []
+    net_to_k: dict[str, int] = {bus_items[k][0]: k for k in range(n_lanes)}
+    for k in range(n_lanes):
+        nk, pa, pb, extras_k = bus_items[k]
+        all_raw_k = [pa, pb, *extras_k]
+        if k in launch_anchors_by_k:
+            unanc_raw, lbar_pad = launch_anchors_by_k[k]
+            unanc_port = _portal_anchor_pad(nk, unanc_raw, all_raw_k)
+            rescue_edges_lbar.append((nk, unanc_port, lbar_pad, width_mil))
+            if extras_k:
+                anchors_k = [lbar_pad, _portal_anchor_pad(nk, pb if unanc_raw is pa else pa, all_raw_k)]
+                for ep_x in extras_k:
+                    ep_anc = _portal_anchor_pad(nk, ep_x, all_raw_k)
+                    near_a = min(anchors_k, key=lambda ap: math.hypot(ap.x - ep_anc.x, ap.y - ep_anc.y))
+                    rescue_edges_other.append((nk, near_a, ep_anc, width_mil))
+                    anchors_k.append(ep_anc)
+        elif k not in routed_ks:
+            all_n_pads = [_portal_anchor_pad(nk, p_i, all_raw_k) for p_i in all_raw_k]
+            used_p = [all_n_pads[0]]
+            rem_p = list(all_n_pads[1:])
+            while rem_p:
+                best_d, best_u, best_idx = 1e18, used_p[0], 0
+                for ri, rp in enumerate(rem_p):
+                    for up in used_p:
+                        d_p = math.hypot(rp.x - up.x, rp.y - up.y)
+                        if d_p < best_d:
+                            best_d, best_u, best_idx = d_p, up, ri
+                nxt_p = rem_p.pop(best_idx)
+                rescue_edges_other.append((nk, best_u, nxt_p, width_mil))
+                used_p.append(nxt_p)
+        elif extras_k:
+            anchors_k = [_portal_anchor_pad(nk, pa, all_raw_k), _portal_anchor_pad(nk, pb, all_raw_k)]
+            for ep_x in extras_k:
+                ep_anc = _portal_anchor_pad(nk, ep_x, all_raw_k)
+                near_a = min(anchors_k, key=lambda ap: math.hypot(ap.x - ep_anc.x, ap.y - ep_anc.y))
+                rescue_edges_other.append((nk, near_a, ep_anc, width_mil))
+                anchors_k.append(ep_anc)
+
+    # Route short launch-bar untangle hops FIRST (cross-layer hops first so transition vias land cleanly
+    # in the staggered chevron before side-control / series-resistor traces claim the corridor!)
+    rescue_edges_lbar.sort(
+        key=lambda e: (0 if e[1].layer_id != e[2].layer_id else 1, math.hypot(e[1].x - e[2].x, e[1].y - e[2].y))
+    )
+    rescue_edges = rescue_edges_lbar + rescue_edges_other
+
+    if rescue_edges and monotonic() < deadline:
+        fab_spec = getattr(board_plan, "fabrication", None) if board_plan is not None else None
+        # Include synthetic portal-tip & launch-bar anchor pads so earlier lanes NEVER pinch off
+        # the immediate exit mouth of an unrouted sibling portal on the same layer!
+        seen_pad_ids = {id(p) for p in all_pads}
+        rescue_pads = list(all_pads)
+        for _en, _epa, _epb, _ew in rescue_edges:
+            for _ep in (_epa, _epb):
+                if id(_ep) not in seen_pad_ids:
+                    seen_pad_ids.add(id(_ep))
+                    rescue_pads.append(_ep)
+
+        inner_only_lids = tuple(lid for lid in avail_tuple if lid >= 15)
+        lbar_all_inner = bool(
+            rescue_edges_lbar
+            and len(inner_only_lids) >= 2
+            and all(e[1].layer_id in inner_only_lids and e[2].layer_id in inner_only_lids for e in rescue_edges_lbar)
+        )
+        fg_t: list[TrackSpec] = []
+        fg_v: list[ViaSpec] = []
+        fg_unr: list[dict[str, Any]] = []
+        if lbar_all_inner:
+            # Keep BGA-exit-to-launch-bar untangle hops strictly on shielded inner stripline layers first!
+            fg_t1, fg_v1, fg_unr1 = _rescue_unrouted_fine_grid(
+                pcb,
+                rescue_edges_lbar,
+                cur_tracks,
+                cur_vias,
+                rescue_pads,
+                via_od_mil,
+                via_drill_mil,
+                has_fine_pitch=True,
+                clearance_mil=clearance_mil,
+                signal_layers=inner_only_lids,
+                fabrication=fab_spec,
+                via_cost_bias="low",
+                deadline=deadline,
+            )
+            if not fg_unr1 and rescue_edges_other:
+                fg_t2, fg_v2, fg_unr2 = _rescue_unrouted_fine_grid(
+                    pcb,
+                    rescue_edges_other,
+                    cur_tracks + fg_t1,
+                    cur_vias + fg_v1,
+                    rescue_pads,
+                    via_od_mil,
+                    via_drill_mil,
+                    has_fine_pitch=True,
+                    clearance_mil=clearance_mil,
+                    signal_layers=avail_tuple,
+                    fabrication=fab_spec,
+                    via_cost_bias="low",
+                    deadline=deadline,
+                )
+                fg_t, fg_v, fg_unr = fg_t1 + fg_t2, fg_v1 + fg_v2, fg_unr2
+            elif not fg_unr1:
+                fg_t, fg_v, fg_unr = fg_t1, fg_v1, []
+            else:
+                # Fallback to unified all-layer rescue if inner layers were saturated
+                fg_t, fg_v, fg_unr = _rescue_unrouted_fine_grid(
+                    pcb,
+                    rescue_edges,
+                    cur_tracks,
+                    cur_vias,
+                    rescue_pads,
+                    via_od_mil,
+                    via_drill_mil,
+                    has_fine_pitch=True,
+                    clearance_mil=clearance_mil,
+                    signal_layers=avail_tuple,
+                    fabrication=fab_spec,
+                    via_cost_bias="low",
+                    deadline=deadline,
+                )
+        else:
+            fg_t, fg_v, fg_unr = _rescue_unrouted_fine_grid(
+                pcb,
+                rescue_edges,
+                cur_tracks,
+                cur_vias,
+                rescue_pads,
+                via_od_mil,
+                via_drill_mil,
+                has_fine_pitch=True,
+                clearance_mil=clearance_mil,
+                signal_layers=avail_tuple,
+                fabrication=fab_spec,
+                via_cost_bias="low",
+                deadline=deadline,
+            )
+        if fg_unr:
+            return None
+        for tt in fg_t:
+            t_locked = TrackSpec(tt.net, tt.layer_id, tt.x1, tt.y1, tt.x2, tt.y2, tt.width, lock_tracks)
+            k_owner = net_to_k.get(tt.net)
+            if k_owner is not None:
+                tracks_by_k[k_owner].append(t_locked)
+                layers_used_set.add(tt.layer_id)
+            cur_tracks.append(t_locked)
+        for vv in fg_v:
+            v_locked = ViaSpec(vv.net, vv.x, vv.y, vv.via_d, vv.hole_d, lock_tracks)
+            k_owner = net_to_k.get(vv.net)
+            if k_owner is not None:
+                vias_by_k[k_owner].append(v_locked)
+            cur_vias.append(v_locked)
+        for k in range(n_lanes):
+            routed_ks.add(k)
+
+    # Step 4: Strict atomic end-to-end verification across EVERY net in `bus_items` (0 opens, 0 shorts!)
+    if len(routed_ks) != n_lanes:
+        return None
+    for k in range(n_lanes):
+        nk = bus_items[k][0]
+        verify_t = tracks_by_k[k] + [t for t in base_tracks_by_net.get(nk, ()) if t.net == nk]
+        verify_v = vias_by_k[k] + list(base_vias_by_net.get(nk, ()))
+        if not _verify_net_connected(pcb, nk, verify_t, verify_v):
+            return None
+
+    used_lids_sorted = sorted(layers_used_set) or [primary_inner]
+    return {
+        "ok": True,
+        "layer_id": used_lids_sorted[0],
+        "layers_used": used_lids_sorted,
+        "pitch": round(width_mil + clearance_mil + 1.0, 2),
+        "has_bga_portals": bool(layer_portals_by_net),
+        "routed_indices": list(range(n_lanes)),
+        "routed": [bus_items[k][0] for k in range(n_lanes)],
         "tracks_by_k": tracks_by_k,
         "vias_by_k": vias_by_k,
         "tuning": {"tuned": False},
@@ -2501,8 +3219,16 @@ def route_master_bus_rivers(
     )
     total_deadline = monotonic() + max(1.0, float(total_timeout_s))
 
-    base_tracks = list(existing_tracks or ())
-    base_vias = list(existing_vias or ())
+    base_tracks = (
+        list(existing_tracks)
+        if existing_tracks is not None
+        else [TrackSpec(t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width, True) for t in pcb.tracks]
+    )
+    base_vias = (
+        list(existing_vias)
+        if existing_vias is not None
+        else [ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d, True) for v in pcb.vias]
+    )
     obs = _RiverObstacleIndex(pcb, base_tracks, base_vias, edge_inset_mil=max(15.0, fab_clearance_mil + 10.0))
 
     pads_by_net: dict[str, list[PcbPad]] = collections.defaultdict(list)
@@ -3885,6 +4611,46 @@ def route_master_bus_rivers(
                     bus_items, raw_routed_indices
                 )
 
+        # v6.6 Generalized Multi-Layer Bus + Series-Resistor + Branch Atomic Completion:
+        # handles mixed BGA-to-BGA, Ring-0 outer-SMD fanout, series-resistor chains, and shunt branches!
+        if (
+            (len(routed_indices) < len(valid_nets) or dropped_half_pairs)
+            and allow_layer_fallback
+            and not spec.waypoints_mil
+            and monotonic() < total_deadline
+        ):
+            br_att = _try_multilayer_bus_with_branches_completion(
+                pcb,
+                bus_items,
+                avail_for_river,
+                obs=obs,
+                base_tracks=base_tracks + committed_tracks,
+                base_vias=base_vias + committed_vias,
+                base_tracks_by_net=base_tracks_by_net,
+                base_vias_by_net=base_vias_by_net,
+                pre_vias_by_net=pre_vias_by_net,
+                layer_portals_by_net=layer_portals_by_net,
+                width_mil=w,
+                clearance_mil=fab_clearance_mil,
+                via_od_mil=vd,
+                via_drill_mil=hd,
+                hole_gap_mil=min_hole_gap_mil,
+                lock_tracks=spec.lock_tracks,
+                board_plan=board_plan,
+                resolved_stackup=stackup_eff,
+                deadline=min(total_deadline, monotonic() + max(12.0, river_deadline - monotonic())),
+            )
+            if br_att is not None and br_att.get("ok"):
+                lid = int(br_att["layer_id"])
+                multilayer_layers_used = list(br_att["layers_used"])
+                eff_pitch_used = float(br_att["pitch"])
+                raw_routed_indices = list(br_att["routed_indices"])
+                tracks_by_k = br_att["tracks_by_k"]
+                vias_by_k = br_att["vias_by_k"]
+                routed_indices, dropped_half_pairs = _enforce_diff_pair_atomicity_indices(
+                    bus_items, raw_routed_indices
+                )
+
         all_ok = (len(routed_indices) == len(valid_nets)) and not dropped_half_pairs
         partial_commit_used = False
         chosen_indices: list[int] = []
@@ -4748,17 +5514,24 @@ def plan_multilayer_bus_corridors(
         best_ev = min(layer_evals, key=_layer_rank)
         chosen_lid = int(best_ev["layer_id"])
 
-        # Compute corridor & length-tuning reservation bboxes
-        all_xs = [it[1].x for it in ordered_items] + [it[2].x for it in ordered_items]
-        all_ys = [it[1].y for it in ordered_items] + [it[2].y for it in ordered_items]
-        pad_box = max(20.0, required_width * 0.5 + tuning_margin * 0.5)
-        corridor_bbox = (
-            round(min(all_xs) - 10.0, 2),
-            round(min(all_ys) - pad_box * 0.5, 2),
-            round(max(all_xs) + 10.0, 2),
-            round(max(all_ys) + pad_box * 0.5, 2),
-        )
+        # Compute compact centerline-aligned corridor & length-tuning reservation bboxes
+        # (avoids inflating giant axis-aligned rectangles over scattered pull-ups that falsely starve sibling buses!)
         mid_x, mid_y = 0.5 * (start_cx + end_cx), 0.5 * (start_cy + end_cy)
+        half_strip = max(22.0, required_width * 0.55 + 10.0)
+        if abs(end_cx - start_cx) >= abs(end_cy - start_cy):
+            corridor_bbox = (
+                round(min(start_cx, end_cx) - 10.0, 2),
+                round(mid_y - half_strip, 2),
+                round(max(start_cx, end_cx) + 10.0, 2),
+                round(mid_y + half_strip, 2),
+            )
+        else:
+            corridor_bbox = (
+                round(mid_x - half_strip, 2),
+                round(min(start_cy, end_cy) - 10.0, 2),
+                round(mid_x + half_strip, 2),
+                round(max(start_cy, end_cy) + 10.0, 2),
+            )
         tune_half = max(25.0, required_width * 0.6 + tuning_margin)
         tuning_bbox = (
             round(mid_x - tune_half, 2),
@@ -4767,33 +5540,64 @@ def plan_multilayer_bus_corridors(
             round(mid_y + tune_half, 2),
         )
 
-        if best_ev["capacity_ok"]:
-            layer_load[chosen_lid] += 1
-            reserved_boxes.append((chosen_lid, corridor_bbox, g_name))
-            reserved_corridors.append(
-                {
-                    "group": g_name,
-                    "interface": iface_type,
-                    "layer_id": chosen_lid,
-                    "bbox_mil": corridor_bbox,
-                    "tuning_zone_bbox_mil": tuning_bbox,
-                    "nets": set(active_nets),
-                }
+        # v6.6 Multi-Layer Split Corridor Capacity: on 6L+ boards with >= 2 inner signal layers,
+        # if no single layer holds all `n_channels` (e.g. peer-split LPDDR5 byte lane across L17+L21),
+        # check whether 2+ eligible signal layers (each contributing >= 3 unobstructed channels) genuinely
+        # sum to >= `n_channels`! Truly pinched corridors (all layers blocked) still fail strictly.
+        multi_split_evs: list[dict[str, Any]] = []
+        if not best_ev["capacity_ok"] and len(eligible_sig_layers) >= 2 and n_channels >= 6:
+            viable_evs = sorted(
+                [ev for ev in layer_evals if int(ev.get("available_channels") or 0) >= 3],
+                key=lambda ev: (
+                    0 if ev["layer_id"] >= 15 else 1,
+                    -int(ev.get("portal_votes") or 0),
+                    -int(ev.get("available_channels") or 0),
+                    int(ev.get("existing_group_load") or 0),
+                ),
             )
+            acc_ch = 0
+            for ev_m in viable_evs:
+                multi_split_evs.append(ev_m)
+                acc_ch += int(ev_m["available_channels"])
+                if acc_ch >= n_channels:
+                    break
+            if acc_ch < n_channels:
+                multi_split_evs = []
+
+        if best_ev["capacity_ok"] or multi_split_evs:
+            assigned_evs = [best_ev] if best_ev["capacity_ok"] else multi_split_evs
+            assigned_lids = [int(ev_a["layer_id"]) for ev_a in assigned_evs]
+            total_avail_ch = sum(int(ev_a["available_channels"]) for ev_a in assigned_evs)
+            total_avail_w = round(sum(float(ev_a["available_width_mil"]) for ev_a in assigned_evs), 2)
+            for alid in assigned_lids:
+                layer_load[alid] += 1
+                reserved_boxes.append((alid, corridor_bbox, g_name))
+                reserved_corridors.append(
+                    {
+                        "group": g_name,
+                        "interface": iface_type,
+                        "layer_id": alid,
+                        "bbox_mil": corridor_bbox,
+                        "tuning_zone_bbox_mil": tuning_bbox,
+                        "nets": set(active_nets),
+                    }
+                )
             plans.append(
                 {
                     "group": g_name,
                     "interface": iface_type,
                     "status": "PLANNED",
                     "ok": True,
-                    "selected_layer_id": chosen_lid,
+                    "selected_layer_id": assigned_lids[0],
+                    "selected_layer_ids": assigned_lids,
+                    "multilayer_split": len(assigned_lids) > 1,
                     "ordered_nets": ordered_nets,
                     "exit_inversions": exit_inversions,
                     "required_channels": n_channels,
-                    "available_channels": best_ev["available_channels"],
+                    "available_channels": total_avail_ch,
                     "required_width_mil": required_width,
-                    "available_width_mil": best_ev["available_width_mil"],
-                    "capacity_margin_mil": best_ev["capacity_margin_mil"],
+                    "available_width_mil": total_avail_w,
+                    "capacity_margin_mil": round(total_avail_w - required_width, 2),
                     "reference_layers": best_ev["reference_layers"],
                     "reference_plane_continuous": best_ev["reference_plane_continuous"],
                     "return_via_required": best_ev["return_via_required"],

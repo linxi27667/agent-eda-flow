@@ -37,7 +37,11 @@ from .eprj3_parser import (
 )
 from .master_rules import _is_power_or_gnd_net, get_master_profile
 from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, compute_unrouted_nets, is_hv_net_name
-from .pcb_placer import discover_crystal_clusters, synthesize_an2867_crystal_tracks
+from .pcb_placer import (
+    OrdinarySmdViaGuard,
+    discover_crystal_clusters,
+    synthesize_an2867_crystal_tracks,
+)
 from .pcb_writer import PcbPatch, PourSpec, RegionSpec, TrackSpec, ViaSpec, write_pcb_patch
 from .si_pi_engine import build_stackup_design_profile
 from .specctra_dsn import (
@@ -1110,6 +1114,35 @@ def _rescue_unrouted_fine_grid(
     assert best is not None
     best_nt, best_nv, best_su = list(best[1]), list(best[2]), list(best[3])
 
+    # Adaptive Finer-Grid Retry (`fg_override = 2.5 mil`): when a compact batch (`<= 48` edges)
+    # still leaves `1..8` stuck edges on the default ~4 mil grid (e.g. tight 12.8 mil BGA portal
+    # exits), re-run the bumped order at 2.5 mil resolution to thread narrow portal mouths cleanly!
+    if 1 <= len(best_su) <= 8 and len(unrouted_edges) <= 48 and monotonic() < deadline:
+        fg2_dl = min(deadline, monotonic() + min(12.0, max(3.0, 2.0 * len(best_su))))
+        nt_fg2, nv_fg2, su_fg2 = _rescue_unrouted_fine_grid_once(
+            pcb,
+            order,
+            tracks_out,
+            vias_out,
+            all_pads,
+            via_diameter,
+            via_hole,
+            has_fine_pitch=has_fine_pitch,
+            clearance_mil=clearance_mil,
+            fabrication=fabrication,
+            plan_layers=plan_layers,
+            plan_layers_lids=plan_layers_lids,
+            plan_widths=plan_widths,
+            signal_layers=signal_layers,
+            layer_directions=layer_directions,
+            via_cost_bias=via_cost_bias,
+            fg_override=2.5,
+            deadline=fg2_dl,
+            reserved_bus_corridors=reserved_bus_corridors,
+        )
+        if len(su_fg2) < len(best_su):
+            best_nt, best_nv, best_su = list(nt_fg2), list(nv_fg2), list(su_fg2)
+
     # Adaptive Final-Pass Via-Penalty Relaxation for stuck nets under `via_cost_bias == 'high'`
     # (wall-clock capped <= 25 s instead of hard <= 32 net ceiling so 10L/12L boards always get relief!)
     if via_cost_bias == "high" and len(best_su) >= 1 and monotonic() < deadline:
@@ -1303,7 +1336,7 @@ def _rescue_unrouted_fine_grid_once(
     for _p_fg in all_pads:
         if _p_fg.net and _p_fg.net in fg_target_nets:
             fg_pads_by_net.setdefault(_p_fg.net, []).append(_p_fg)
-    if unrouted_edges and len(unrouted_edges) <= 16:
+    if unrouted_edges and len(unrouted_edges) <= 48:
         win_pts_x: list[float] = []
         win_pts_y: list[float] = []
         for _n_w, _pa_w, _pb_w, _ in unrouted_edges:
@@ -1334,9 +1367,18 @@ def _rescue_unrouted_fine_grid_once(
     lid_to_li_fg: dict[int, int] = {lid: i for i, lid in enumerate(route_lids_fg)}
     dir_map_fg = dict(layer_directions) if layer_directions else _resolve_layer_dir_map(route_lids_fg)
     via_step_cost = 5.5 if via_cost_bias == "low" else (24.0 if via_cost_bias == "high" else 7.5)
-    inner_hop_base = 65.0 if via_cost_bias == "high" else (6.0 if via_cost_bias == "low" else 8.5)
+    # Triangle-inequality safe inner-to-inner bias: a direct through-via `L_in1 -> L_in2` MUST cost strictly
+    # less than two stacked transitions `L_in1 -> L1 -> L_in2` (`2 * via_step_cost`), preventing A* from
+    # bouncing through a dummy outer layer at the same `(x, y)`!
+    inner_hop_base = 30.0 if via_cost_bias == "high" else (1.5 if via_cost_bias == "low" else 3.0)
 
-    is_ultra_fine_rescue = bool(has_fine_pitch and fabrication is not None and fabrication.min_track_mil <= 5.5)
+    is_ultra_fine_rescue = bool(
+        has_fine_pitch
+        and (
+            (fabrication is not None and fabrication.min_track_mil <= 5.5)
+            or (is_6plus_fg and clearance_mil <= 5.0)
+        )
+    )
     if fg_override is not None and fg_override >= 1.5:
         fg = round(float(fg_override), 3)
         bga_phase_ref = phase_ref_override
@@ -1598,15 +1640,28 @@ def _rescue_unrouted_fine_grid_once(
         clr_final = clr_base
         clr_pad_via = max(3.58, clr_base + 0.02) if is_6plus_fg else max(6.25, clr_base)
     else:
-        MIN_HOLE_GAP_MIL = 12.2
-        nom_rw = 6.5 if has_fine_pitch else 10.0
-        clr_pad_cap = 6.2 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
-        clr_trk_paint = 6.25 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
-        clr_via_paint_trk = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
-        clr_via_paint = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
-        clr_stub = 6.12 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
-        clr_final = 6.12 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
-        clr_pad_via = max(6.25, clr_final)
+        if is_6plus_fg and has_fine_pitch and clearance_mil <= 5.0:
+            MIN_HOLE_GAP_MIL = 9.0
+            eff_w_min = min((e[3] for e in unrouted_edges), default=3.5)
+            nom_rw = max(3.5, min(5.0, eff_w_min))
+            clr_base = max(3.56, clearance_mil + 0.06)
+            clr_pad_cap = max(3.4, clr_base - 0.30)
+            clr_trk_paint = max(1.9, clearance_mil - 0.45 * fg)
+            clr_via_paint_trk = max(1.6, clearance_mil - 0.52 * fg)
+            clr_via_paint = max(3.56, clr_base - 0.10)
+            clr_stub = clr_base
+            clr_final = clr_base
+            clr_pad_via = max(3.58, clr_base + 0.02)
+        else:
+            MIN_HOLE_GAP_MIL = 12.2
+            nom_rw = 6.5 if has_fine_pitch else 10.0
+            clr_pad_cap = 6.2 if has_fine_pitch else max(10.5, clearance_mil + 0.5)
+            clr_trk_paint = 6.25 if has_fine_pitch else max(10.8, clearance_mil + 0.8)
+            clr_via_paint_trk = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
+            clr_via_paint = 6.25 if has_fine_pitch else max(11.0, clearance_mil + 1.0)
+            clr_stub = 6.12 if has_fine_pitch else max(10.2, clearance_mil + 0.2)
+            clr_final = 6.12 if has_fine_pitch else max(10.1, clearance_mil + 0.1)
+            clr_pad_via = max(6.25, clr_final)
     half_rw_nom = nom_rw / 2.0
     via_r = via_diameter / 2.0
 
@@ -1793,6 +1848,18 @@ def _rescue_unrouted_fine_grid_once(
     fp_via_specs = [
         ViaSpec(v.net, v.x, v.y, max(v.via_d, v.hole_d), v.hole_d) for v in pcb.footprint_vias
     ]
+    p4_guard_fg = OrdinarySmdViaGuard(pcb)
+    # Pre-paint P4 (2-pin passive 5.5 mil dam + body hull) & P16 (crystal body) via keepouts into `via_arr`
+    # so A* NEVER wastes retries dropping a via inside a passive component body!
+    for kx0, ky0, kx1, ky1 in p4_guard_fg.iter_hard_via_keepout_rects(via_diameter):
+        if kx1 < rx_lo or kx0 > rx_hi or ky1 < ry_lo or ky0 > ry_hi:
+            continue
+        vx0_k, vy0_k = _to_fg(kx0, ky0)
+        vx1_k, vy1_k = _to_fg(kx1, ky1)
+        for viy_k in range(max(0, vy0_k), min(max_iy, vy1_k) + 1):
+            row_off_k = viy_k * nx_fg
+            for vix_k in range(max(0, vx0_k), min(max_ix, vx1_k) + 1):
+                via_arr[row_off_k + vix_k] = -2
     for p0 in all_pads:
         _paint_pad(p0)
     for t0 in tracks_out:
@@ -1886,7 +1953,7 @@ def _rescue_unrouted_fine_grid_once(
     _lim_x_hi = bx2 - inset + via_diameter * 0.5
     _lim_y_lo = by1 + inset - via_diameter * 0.5
     _lim_y_hi = by2 - inset + via_diameter * 0.5
-    _is_6plus_fab_fg = is_6plus_fg and fabrication is not None
+    _is_6plus_fab_fg = is_6plus_fg and (fabrication is not None or (has_fine_pitch and clearance_mil <= 5.0))
 
     def _stub_clears_all(ax: float, ay: float, bx: float, by: float, lid: int, w: float, net: str, clr: float = 6.2) -> bool:
         hw = w * 0.5
@@ -2030,6 +2097,8 @@ def _rescue_unrouted_fine_grid_once(
                 rw_candidates = tuple(dict.fromkeys((base_w, pwr_trunk_floor)))
             elif fabrication is not None and fabrication.min_track_mil < 6.0:
                 rw_candidates = (fabrication.min_track_mil, 6.0)
+            elif is_6plus_fg and clearance_mil <= 5.0 and base_w < 6.0:
+                rw_candidates = (max(3.5, base_w), 6.0)
             else:
                 rw_candidates = (max(min(base_w, 8.0), 7.5), 6.0)
         else:
@@ -2664,6 +2733,8 @@ def _rescue_unrouted_fine_grid_once(
                                         continue
                                     if _seg_width_legal(anc_x, anc_y, vx_l, vy_l, p_lid_orig, rw, clr_final) is None:
                                         continue
+                                    if not p4_guard_fg.via_ok(vx_l, vy_l, via_diameter, net, foreign_via_clearance_mil=clr_pad_via):
+                                        continue
                                     v_ok_l = True
                                     for bix_l in _br_s(vx_l - m_vl, vx_l + m_vl):
                                         for biy_l in _br_s(vy_l - m_vl, vy_l + m_vl):
@@ -3094,10 +3165,26 @@ def _rescue_unrouted_fine_grid_once(
                 runs_r: list[tuple[int, list[tuple[float, float]]]] = []
                 cand_vias: list[ViaSpec] = []
                 cand_tracks: list[TrackSpec] = []
-                for lid_r, x_r, y_r in solved_path:
+                # Collapse any zero-length intermediate layer hops at the same `(x, y)` (a through-via spans
+                # all layers at once, so `[(L21,x,y),(L1,x,y),(L17,x,y)]` is a single via `L21 -> L17`!).
+                compact_path: list[tuple[int, float, float]] = []
+                for pt_p in solved_path:
+                    if (
+                        len(compact_path) >= 2
+                        and abs(pt_p[1] - compact_path[-1][1]) < 1e-3
+                        and abs(pt_p[2] - compact_path[-1][2]) < 1e-3
+                        and abs(compact_path[-1][1] - compact_path[-2][1]) < 1e-3
+                        and abs(compact_path[-1][2] - compact_path[-2][2]) < 1e-3
+                    ):
+                        compact_path[-1] = pt_p
+                    else:
+                        compact_path.append(pt_p)
+                for lid_r, x_r, y_r in compact_path:
                     if not runs_r or runs_r[-1][0] != lid_r:
                         if runs_r:
-                            cand_vias.append(ViaSpec(net=net, x=round(x_r, 3), y=round(y_r, 3), via_d=via_diameter, hole_d=via_hole))
+                            vx_r, vy_r = round(x_r, 3), round(y_r, 3)
+                            if not cand_vias or math.hypot(vx_r - cand_vias[-1].x, vy_r - cand_vias[-1].y) > 0.05:
+                                cand_vias.append(ViaSpec(net=net, x=vx_r, y=vy_r, via_d=via_diameter, hole_d=via_hole))
                         runs_r.append((lid_r, [(x_r, y_r)]))
                     else:
                         runs_r[-1][1].append((x_r, y_r))
@@ -3107,6 +3194,42 @@ def _rescue_unrouted_fine_grid_once(
                 failed_vias_xy: list[tuple[float, float]] = []
                 for lid_r, r_pts in runs_r:
                     merged_r = list(_merge_collinear_points(r_pts))
+                    # Acute hair-pin corner cleanup: if a short off-grid snap vertex creates a < 90-deg
+                    # reverse bend (`dot(v1, v2) < -0.05`), replace `(p_pr, p_cu, p_nx)` with a clean
+                    # octilinear 135-deg chamfer (eliminates `D012` acute-angle DRC warnings globally!).
+                    if len(merged_r) >= 3:
+                        cleaned_ac: list[tuple[float, float]] = [merged_r[0]]
+                        i_ac = 1
+                        while i_ac < len(merged_r) - 1:
+                            p_pr = cleaned_ac[-1]
+                            p_cu = merged_r[i_ac]
+                            p_nx = merged_r[i_ac + 1]
+                            v1x, v1y = p_cu[0] - p_pr[0], p_cu[1] - p_pr[1]
+                            v2x, v2y = p_nx[0] - p_cu[0], p_nx[1] - p_cu[1]
+                            l1_ac, l2_ac = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                            is_acute_bend = (
+                                l1_ac > 1e-4
+                                and l2_ac > 1e-4
+                                and ((v1x * v2x + v1y * v2y) / (l1_ac * l2_ac)) < -0.05
+                                and min(l1_ac, l2_ac) <= 12.0
+                            )
+                            replaced_ac = False
+                            if is_acute_bend:
+                                for br_ac_raw in _octilinear_bridge_variants(p_pr, p_nx):
+                                    br_ac = _merge_collinear_points(br_ac_raw)
+                                    if len(br_ac) >= 2 and all(
+                                        _seg_width_legal(a[0], a[1], b[0], b[1], lid_r, chosen_rw, clr_final) is not None
+                                        for a, b in zip(br_ac, br_ac[1:], strict=False)
+                                    ):
+                                        # Reject if replacement still bends acutely with p_pr or next segment
+                                        cleaned_ac.extend(br_ac[1:-1])
+                                        replaced_ac = True
+                                        break
+                            if not replaced_ac:
+                                cleaned_ac.append(p_cu)
+                            i_ac += 1
+                        cleaned_ac.append(merged_r[-1])
+                        merged_r = list(_merge_collinear_points(cleaned_ac))
                     # Sub-grid corridor centering for H/V/45-deg segments & elbows (snaps 4-mil A* paths straight onto BGA channel centerlines!)
                     for _center_pass in range(2):
                         if len(merged_r) >= 4:
@@ -3203,6 +3326,10 @@ def _rescue_unrouted_fine_grid_once(
                     for v_idx, nv in enumerate(cand_vias):
                         vr = nv.via_d / 2.0
                         hr = nv.hole_d / 2.0
+                        if not p4_guard_fg.via_ok(nv.x, nv.y, nv.via_d, net, foreign_via_clearance_mil=clr_pad_via):
+                            all_clear = False
+                            failed_vias_xy.append((nv.x, nv.y))
+                            break
                         for hx1, hy1, hx2, hy2 in (*pcb.cutouts, *pcb.footprint_holes):
                             if _point_to_rect_dist(nv.x, nv.y, hx1, hy1, hx2, hy2) < vr + 12.5:
                                 all_clear = False
@@ -4730,9 +4857,13 @@ def flatten_multihop_signal_nets(
                         return False
         return True
 
+    p4_guard_fl = OrdinarySmdViaGuard(pcb)
+
     def _via_clear(vx: float, vy: float, net: str) -> bool:
         vr = vd * 0.5
         if not _in_board(vx, vy, vr + 2.0):
+            return False
+        if not p4_guard_fl.via_ok(vx, vy, vd, net, foreign_via_clearance_mil=clr_req):
             return False
         for hx1, hy1, hx2, hy2 in holes_all:
             if _point_to_rect_dist(vx, vy, hx1, hy1, hx2, hy2) < vr + 13.0:
@@ -5675,7 +5806,7 @@ def route_pcb_builtin(
                                 pad_owner.setdefault((li, mix, miy), set()).add(owner_key)
             if fabrication is not None or id(p) in two_pin_smd_ids or id(p) in small_smd_ids:
                 dam_extra = 5.8 if id(p) in two_pin_smd_ids else 4.2
-                v_clr = (clearance + via_diameter / 2.0 + 0.5) if fabrication is not None else (via_diameter / 2.0 + dam_extra)
+                v_clr = via_diameter / 2.0 + max(dam_extra, (clearance + 0.5) if fabrication is not None else dam_extra)
                 vix0, viy0 = to_grid(px1 - v_clr, py1 - v_clr)
                 vix1, viy1 = to_grid(px2 + v_clr, py2 + v_clr)
                 for vix in range(vix0, vix1 + 1):
@@ -5797,6 +5928,11 @@ def route_pcb_builtin(
         if board_plan and re.fullmatch(r"(?:NC|DNC\d*|N/C)", net, re.IGNORECASE):
             continue
         if is_4layer and skip_plane_nets_on_4layer and net.upper() in eff_plane_nets_u:
+            # On 6L+ multi-plane boards (or whenever caller explicitly passes `plane_united_nets` before pours
+            # are committed), defer ALL plane-united nets cleanly to `synthesize_post_route_fanout_and_pours`
+            # dog-bone vias rather than flooding signal layers with thousands of GND/VDD traces!
+            if plane_united_nets is not None and (is_6plus or not pcb.pours):
+                continue
             unconn_plane_pads = [p for p in plist if id(p) not in plane_connected_pad_ids]
             if not unconn_plane_pads:
                 continue
@@ -6591,6 +6727,8 @@ def route_pcb_builtin(
     ]:
         _g_idx_v(v0)
 
+    p4_guard_bi = OrdinarySmdViaGuard(pcb)
+
     def _global_batch_clear(cand_t: list[TrackSpec], cand_v: list[ViaSpec], net: str) -> bool:
         if fabrication is not None:
             clr_g = max(3.65 if is_6plus else 4.65, fabrication.copper_clearance_mil + 0.15)
@@ -6655,6 +6793,8 @@ def route_pcb_builtin(
         for v_idx, v in enumerate(cand_v):
             vr = v.via_d / 2.0
             hr = v.hole_d / 2.0
+            if not p4_guard_bi.via_ok(v.x, v.y, v.via_d, net, foreign_via_clearance_mil=pad_clr_g):
+                return False
             for hx1, hy1, hx2, hy2 in (*pcb.cutouts, *pcb.footprint_holes):
                 if _point_to_rect_dist(v.x, v.y, hx1, hy1, hx2, hy2) < vr + 12.5:
                     return False
@@ -7967,6 +8107,8 @@ def synthesize_post_route_fanout_and_pours(
         for p_ic in c_ic.pads
     }
 
+    p4_guard_fp = OrdinarySmdViaGuard(pcb)
+
     def _via_legal(
         vx: float,
         vy: float,
@@ -7977,6 +8119,16 @@ def synthesize_post_route_fanout_and_pours(
         allow_pad_id: int | None = None,
     ) -> bool:
         if vx < bx1 + edge_guard_via or vx > bx2 - edge_guard_via or vy < by1 + edge_guard_via or vy > by2 - edge_guard_via:
+            return False
+        if not p4_guard_fp.via_ok(
+            vx,
+            vy,
+            2.0 * via_r,
+            net,
+            min_smd_via_dam_mil=max(5.5, min_smd_dam) if allow_pad_id is None else 5.5,
+            foreign_via_clearance_mil=eff_via_track_clr,
+            allow_pad_id=allow_pad_id,
+        ):
             return False
         if via_safe_poly is not None and not point_in_polygon(vx, vy, via_safe_poly, eps=0.25):
             return False
@@ -8015,24 +8167,31 @@ def synthesize_post_route_fanout_and_pours(
                     hole_req = ((fan_hd + ohd) * 0.5 + eff_hole_gap) if ohd > 0.0 else 0.0
                     if math.hypot(vx - ox, vy - oy) < max(via_r + orad + eff_via_track_clr, eff_via_via_gap, hole_req):
                         return False
-        # Check ALL outer & THT pad layers `{1, 2, 12}` so top/bottom thermal/fanout vias never pierce opposite-side SMD pads!
-        for p in pad_buckets.get((cbx, cby), ()):
-            if allow_pad_id is not None and id(p) == allow_pad_id:
-                continue
-            if p.layer_id not in {1, 2, 12}:
-                continue
-            if p.hole_d > 0 and math.hypot(vx - p.x, vy - p.y) < (fan_hd + p.hole_d) / 2.0 + eff_hole_gap:
-                return False
-            dx = max(0.0, abs(vx - p.x) - p.width / 2.0)
-            dy = max(0.0, abs(vy - p.y) - p.height / 2.0)
-            edge_dist = math.hypot(dx, dy) - via_r
-            if p.net == net:
-                req = min_smd_dam
-            else:
-                wide_w_p = plan_net_widths_fp.get(p.net, 0.0) if (p.net and id(p) in multi_pin_ic_pad_ids) else 0.0
-                req = max(eff_via_track_clr, wide_w_p * 0.65 + eff_via_track_clr) if wide_w_p >= 12.0 else eff_via_track_clr
-            if edge_dist < req:
-                return False
+        # Check ALL outer & THT pad layers `{1, 2, 12}` across 3x3 bucket neighborhood so boundary pads are never missed!
+        seen_pad_vl: set[int] = set()
+        for dbx in (-1, 0, 1):
+            for dby in (-1, 0, 1):
+                for p in pad_buckets.get((cbx + dbx, cby + dby), ()):
+                    pid_vl = id(p)
+                    if pid_vl in seen_pad_vl:
+                        continue
+                    seen_pad_vl.add(pid_vl)
+                    if allow_pad_id is not None and pid_vl == allow_pad_id:
+                        continue
+                    if p.layer_id not in {1, 2, 12}:
+                        continue
+                    if p.hole_d > 0 and math.hypot(vx - p.x, vy - p.y) < (fan_hd + p.hole_d) / 2.0 + eff_hole_gap:
+                        return False
+                    dx = max(0.0, abs(vx - p.x) - p.width / 2.0)
+                    dy = max(0.0, abs(vy - p.y) - p.height / 2.0)
+                    edge_dist = math.hypot(dx, dy) - via_r
+                    if p.net == net:
+                        req = min_smd_dam
+                    else:
+                        wide_w_p = plan_net_widths_fp.get(p.net, 0.0) if (p.net and pid_vl in multi_pin_ic_pad_ids) else 0.0
+                        req = max(eff_via_track_clr, wide_w_p * 0.65 + eff_via_track_clr) if wide_w_p >= 12.0 else eff_via_track_clr
+                    if edge_dist < req:
+                        return False
         for t in track_all_buckets.get((cbx, cby), ()):
             if t.net == net:
                 continue
@@ -8109,25 +8268,52 @@ def synthesize_post_route_fanout_and_pours(
     small_smd_ids = _collect_non_epad_small_smd_pad_ids(pcb)
 
     if only_pad_ids is None:
+        # Dynamic M x N thermal/current via arrays on QFN/DFN/Power-IC exposed thermal pads (EP >= 55x70 mil)
+        # while strictly checking OrdinarySmdViaGuard against ALL opposite-side and neighboring ordinary SMDs!
+        ep_pitch = 38.0 if is_6layer else 44.0
         for des, comp in sorted(pcb.components.items()):
-            if not des.upper().startswith("U"):
+            if not des.upper().startswith("U") or len(comp.pads) < 8:
                 continue
             for p in comp.pads:
-                if p.net.upper() in {"GND", "PGND", "AGND"} and p.layer_id in {1, 2} and p.width >= 75.0 and p.height >= 75.0:
-                    has_ep = any(math.hypot(vx - p.x, vy - p.y) <= max(p.width, p.height) * 0.6 for vx, vy, _, _ in via_records)
-                    if not has_ep:
-                        ep_dam = 4.5 if is_6layer else 6.4
-                        for ox in (-20.0, 20.0):
-                            for oy in (-20.0, 20.0):
-                                if abs(ox) > p.width * 0.5 - fan_vr - 2.0 or abs(oy) > p.height * 0.5 - fan_vr - 2.0:
-                                    continue
-                                vx, vy = round(p.x + ox, 2), round(p.y + oy, 2)
-                                if any(math.hypot(vx - hx, vy - hy) < (fan_hd + hd) / 2.0 + eff_hole_gap for hx, hy, hd in hole_records):
-                                    continue
-                                if not _via_legal(vx, vy, fan_vr, p.net, min_smd_dam=ep_dam, allow_pad_id=id(p)):
-                                    continue
-                                _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=fan_vd, hole_d=fan_hd, locked=True), fan_vr)
-                                ep_vias_added += 1
+                pnet_u = (p.net or "").strip().upper()
+                if p.layer_id not in {1, 2} or p.hole_d > 0.1:
+                    continue
+                is_gnd_ep = pnet_u in {"GND", "PGND", "AGND"}
+                is_pwr_ep = bool(only_plane_nets and p.net in only_plane_nets)
+                if not (is_gnd_ep or is_pwr_ep):
+                    continue
+                if min(p.width, p.height) < 55.0 or max(p.width, p.height) < 70.0:
+                    continue
+                # Verify this is a true QFN/DFN/MLP thermal exposed pad surrounded by smaller perimeter pins
+                # (NOT a 2-pin TVS diode like DO-214AC or a 4-pad M2 mounting standoff!).
+                smaller_perim = sum(
+                    1 for op in comp.pads
+                    if op is not p and (op.width * op.height) < 0.45 * (p.width * p.height)
+                )
+                if smaller_perim < 6:
+                    continue
+                has_ep = any(
+                    abs(vx - p.x) <= p.width * 0.5 and abs(vy - p.y) <= p.height * 0.5
+                    for vx, vy, _, _ in via_records
+                )
+                if has_ep:
+                    continue
+                usable_w = max(0.0, p.width - 2.0 * (fan_vr + 3.0))
+                usable_h = max(0.0, p.height - 2.0 * (fan_vr + 3.0))
+                nx_ep = min(4, max(1, int(math.floor(usable_w / ep_pitch)) + 1))
+                ny_ep = min(4, max(1, int(math.floor(usable_h / ep_pitch)) + 1))
+                xs_ep = [0.0] if nx_ep == 1 else [round(-0.5 * usable_w + k * (usable_w / (nx_ep - 1)), 2) for k in range(nx_ep)]
+                ys_ep = [0.0] if ny_ep == 1 else [round(-0.5 * usable_h + k * (usable_h / (ny_ep - 1)), 2) for k in range(ny_ep)]
+                ep_dam = 5.5 if is_6layer else 6.4
+                for ox in xs_ep:
+                    for oy in ys_ep:
+                        vx, vy = round(p.x + ox, 2), round(p.y + oy, 2)
+                        if any(math.hypot(vx - hx, vy - hy) < (fan_hd + hd) / 2.0 + eff_hole_gap for hx, hy, hd in hole_records):
+                            continue
+                        if not _via_legal(vx, vy, fan_vr, p.net, min_smd_dam=ep_dam, allow_pad_id=id(p)):
+                            continue
+                        _record_fanout_via(ViaSpec(net=p.net, x=vx, y=vy, via_d=fan_vd, hole_d=fan_hd, locked=True), fan_vr)
+                        ep_vias_added += 1
 
     dense_bga_moats: list[tuple[str, float, float, float, float, float, float]] = []
     for _bd, _bc in pcb.components.items():

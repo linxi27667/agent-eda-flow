@@ -443,6 +443,9 @@ class _ObstacleContext:
         self.trk_buckets: dict[tuple[int, int, int], list[TrackSpec]] = {}
         self.active_trk_layers: set[int] = set()
         self.via_buckets: dict[tuple[int, int], list[tuple[float, float, float, float, str]]] = {}
+        from .pcb_placer import OrdinarySmdViaGuard
+
+        self.p4_guard = OrdinarySmdViaGuard(pcb)
         self._build_index()
 
     def _brange(self, lo: float, hi: float) -> range:
@@ -573,6 +576,9 @@ class _ObstacleContext:
         vr = via_od / 2.0
         p_own = own_nets if pad_own_nets is None else pad_own_nets
         if not self.point_in_board(vx, vy, vr + 2.0):
+            return False
+        primary_net = next(iter(p_own), "") if p_own else ""
+        if not self.p4_guard.via_ok(vx, vy, via_od, primary_net, foreign_via_clearance_mil=clr):
             return False
         for hx1, hy1, hx2, hy2 in self.holes:
             if _point_to_rect_dist(vx, vy, hx1, hy1, hx2, hy2) < vr + 13.0:

@@ -481,49 +481,73 @@ def extract_unrouted_airwires(pcb: ParsedPcb) -> dict[str, Any]:
         else:
             partial_stub_nets.append(net_name)
 
-        # Prim MST across disconnected pad islands to emit exact minimal airwire connections
+        # Standard O(k^2) Prim MST across disconnected pad islands to emit exact minimal airwire connections
         isl_list = list(islands_map.values())
         k_isl = len(isl_list)
-        in_tree = [False] * k_isl
-        in_tree[0] = True
-        for _step in range(k_isl - 1):
-            best_d = 1e18
-            best_pair: tuple[int, tuple[str, PcbPad], tuple[str, PcbPad]] | None = None
-            for i in range(k_isl):
-                if not in_tree[i]:
-                    continue
-                for j in range(k_isl):
-                    if in_tree[j]:
-                        continue
-                    for ra, pa in isl_list[i]:
-                        for rb, pb in isl_list[j]:
-                            d = math.hypot(pa.x - pb.x, pa.y - pb.y)
-                            if d < best_d:
-                                best_d = d
-                                best_pair = (j, (ra, pa), (rb, pb))
-            if best_pair is None:
-                break
-            nxt_j, (ra, pa), (rb, pb) = best_pair
-            in_tree[nxt_j] = True
-            airwires.append(
-                {
-                    "net": net_name,
-                    "is_power_or_gnd": is_pwr_gnd,
-                    "zero_track_net": is_zero,
-                    "from_ref": ra,
-                    "from_pad": str(pa.num),
-                    "from_label": f"{ra}.{pa.num}",
-                    "from_xy_mil": [round(pa.x, 2), round(pa.y, 2)],
-                    "from_xy_mm": [round(pa.x * MIL_TO_MM, 3), round(pa.y * MIL_TO_MM, 3)],
-                    "to_ref": rb,
-                    "to_pad": str(pb.num),
-                    "to_label": f"{rb}.{pb.num}",
-                    "to_xy_mil": [round(pb.x, 2), round(pb.y, 2)],
-                    "to_xy_mm": [round(pb.x * MIL_TO_MM, 3), round(pb.y * MIL_TO_MM, 3)],
-                    "distance_mil": round(best_d, 2),
-                    "distance_mm": round(best_d * MIL_TO_MM, 3),
-                }
-            )
+        if k_isl >= 2:
+            def _closest_pair(
+                ia: int,
+                ib: int,
+                _isl: list[list[tuple[str, PcbPad]]] = isl_list,
+            ) -> tuple[float, tuple[str, PcbPad], tuple[str, PcbPad]]:
+                la, lb = _isl[ia], _isl[ib]
+                bd = 1e18
+                ba, bb = la[0], lb[0]
+                for ra, pa in la:
+                    ax, ay = pa.x, pa.y
+                    for rb, pb in lb:
+                        d = math.hypot(ax - pb.x, ay - pb.y)
+                        if d < bd:
+                            bd = d
+                            ba, bb = (ra, pa), (rb, pb)
+                return bd, ba, bb
+
+            in_tree = [False] * k_isl
+            in_tree[0] = True
+            best_edge: list[tuple[float, tuple[str, PcbPad], tuple[str, PcbPad]] | None] = [None] * k_isl
+            for j in range(1, k_isl):
+                best_edge[j] = _closest_pair(0, j)
+
+            for _step in range(k_isl - 1):
+                nxt_j = -1
+                best_d = 1e18
+                for j in range(1, k_isl):
+                    if not in_tree[j]:
+                        be = best_edge[j]
+                        if be is not None and be[0] < best_d:
+                            best_d = be[0]
+                            nxt_j = j
+                if nxt_j < 0:
+                    break
+                be_win = best_edge[nxt_j]
+                assert be_win is not None
+                _, (ra, pa), (rb, pb) = be_win
+                in_tree[nxt_j] = True
+                airwires.append(
+                    {
+                        "net": net_name,
+                        "is_power_or_gnd": is_pwr_gnd,
+                        "zero_track_net": is_zero,
+                        "from_ref": ra,
+                        "from_pad": str(pa.num),
+                        "from_label": f"{ra}.{pa.num}",
+                        "from_xy_mil": [round(pa.x, 2), round(pa.y, 2)],
+                        "from_xy_mm": [round(pa.x * MIL_TO_MM, 3), round(pa.y * MIL_TO_MM, 3)],
+                        "to_ref": rb,
+                        "to_pad": str(pb.num),
+                        "to_label": f"{rb}.{pb.num}",
+                        "to_xy_mil": [round(pb.x, 2), round(pb.y, 2)],
+                        "to_xy_mm": [round(pb.x * MIL_TO_MM, 3), round(pb.y * MIL_TO_MM, 3)],
+                        "distance_mil": round(best_d, 2),
+                        "distance_mm": round(best_d * MIL_TO_MM, 3),
+                    }
+                )
+                for j in range(1, k_isl):
+                    if not in_tree[j]:
+                        cand = _closest_pair(nxt_j, j)
+                        cur_be = best_edge[j]
+                        if cur_be is None or cand[0] < cur_be[0]:
+                            best_edge[j] = cand
 
     # Count 2D projected cross-layer crossings separately from airwires/shorts using spatial hashing
     projected_crossings = 0

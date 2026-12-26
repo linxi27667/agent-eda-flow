@@ -2002,7 +2002,7 @@ def _build_rgmii_groups(
 _HS_DIFF_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PCIE", re.compile(r"^(PCIE\d*(?:_[A-Z0-9]+)?)(?=_(?:TX|RX|CLK|LANE))", re.IGNORECASE)),
     ("HDMI", re.compile(r"^(HDMI\d*|TMDS\d*)(?=_(?:TX|RX|D\d|CLK|EARC|SBD))", re.IGNORECASE)),
-    ("MIPI", re.compile(r"^((?:MIPI_)?(?:CSI|DSI|DPHY|DCPHY|CPHY)\d*)(?=_)", re.IGNORECASE)),
+    ("MIPI", re.compile(r"^((?:MIPI_)?(?:CSI|DSI|DPHY|DCPHY|CPHY)\d*(?:_(?:TX|RX))?)(?=_)", re.IGNORECASE)),
     ("USB3", re.compile(r"^(USB3\d*(?:_[0-9]+)?|USB3H\d*|TYPEC\d*)(?=_(?:SSTX|SSRX|TX|RX|OTG_D|DP|DM))", re.IGNORECASE)),
 )
 
