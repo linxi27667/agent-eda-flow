@@ -194,6 +194,8 @@ class SchComponentItem:
     rotation: float
     bbox: tuple[float, float, float, float]
     pins: list[tuple[str, str, float, float]] = field(default_factory=list)
+    body_bbox: tuple[float, float, float, float] | None = None
+    flag_kind: str = ""  # "up" | "down" for kind == "power"
 
 
 @dataclass
@@ -260,12 +262,65 @@ def _classify_special_symbol(sym_doc: RawDoc | None, dev_meta: dict[str, str], g
     return "power"
 
 
+def _extract_symbol_body_rects_and_flag_kinds(
+    sym_docs: dict[str, RawDoc],
+) -> tuple[
+    dict[tuple[str, str], tuple[float, float, float, float]],
+    dict[str, tuple[float, float, float, float]],
+    dict[str, str],
+]:
+    """Extract local RECT body bboxes `(x1, y1, x2, y2)`, special-symbol PART.BBOXes, and power flag direction."""
+    body_rects: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+    special_bboxes: dict[str, tuple[float, float, float, float]] = {}
+    flag_kinds: dict[str, str] = {}
+    for suuid, sdoc in sym_docs.items():
+        part_rects: dict[str, list[tuple[float, float, float, float]]] = {}
+        part_bboxes: dict[str, tuple[float, float, float, float]] = {}
+        pin_rots: list[float] = []
+        for _rid, (_t, rtype, body) in sdoc.records.items():
+            if rtype == "RECT":
+                pid = str(body.get("partId") or "")
+                x1, y1 = float(body.get("dotX1") or 0.0), float(body.get("dotY1") or 0.0)
+                x2, y2 = float(body.get("dotX2") or 0.0), float(body.get("dotY2") or 0.0)
+                part_rects.setdefault(pid, []).append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+            elif rtype == "PART":
+                pid = str(_rid or "")
+                bb = body.get("BBOX")
+                if isinstance(bb, list) and len(bb) == 4:
+                    bx1, by1, bx2, by2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                    part_bboxes[pid] = (min(bx1, bx2), min(by1, by2), max(bx1, bx2), max(by1, by2))
+            elif rtype == "PIN":
+                if body.get("rotation") is not None:
+                    pin_rots.append(float(body.get("rotation") or 0.0) % 360.0)
+        for pid, rlist in part_rects.items():
+            bx = (
+                min(r[0] for r in rlist),
+                min(r[1] for r in rlist),
+                max(r[2] for r in rlist),
+                max(r[3] for r in rlist),
+            )
+            body_rects[(suuid, pid)] = bx
+            if (suuid, "") not in body_rects:
+                body_rects[(suuid, "")] = bx
+        meta = sdoc.records.get("META")
+        dtype = int(meta[2].get("docType") or 0) if meta else 0
+        if dtype in {18, 19, 25} and part_bboxes:
+            special_bboxes[suuid] = next(iter(part_bboxes.values()))
+        if dtype == 18:
+            if any(abs(pr - 270.0) < 1.0 for pr in pin_rots) or any(bb[1] < -5.0 for bb in part_bboxes.values()):
+                flag_kinds[suuid] = "down"
+            else:
+                flag_kinds[suuid] = "up"
+    return body_rects, special_bboxes, flag_kinds
+
+
 def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
     """Reconstruct all `SCH_PAGE` sheets from loaded `.eprj3` or `.epro2` V4 documents."""
     dev_lookup = _build_device_lookup(docs)
     sym_pins = _build_symbol_pins(docs)
     fp_lookup = _build_footprint_lookup(docs)
     sym_docs = {d.uuid: d for d in docs if d.doc_type == "SYMBOL"}
+    sym_body_rects, sym_special_bboxes, sym_flag_kinds = _extract_symbol_body_rects_and_flag_kinds(sym_docs)
 
     sheets: list[ParsedSchSheet] = []
     for sdoc in (d for d in docs if d.doc_type == "SCH_PAGE"):
@@ -386,6 +441,24 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
 
             if not des and gnn:
                 skind = _classify_special_symbol(sym_docs.get(sym_uuid), dm, gnn)
+                fkind = sym_flag_kinds.get(sym_uuid, "")
+                if skind == "power" and not fkind:
+                    fu = gnn.upper()
+                    fkind = "down" if (fu in {"GND", "VSS", "AGND", "DGND", "PGND", "PE", "EARTH"} or fu.endswith(("_GND", "_VSS"))) else "up"
+                spec_local = sym_special_bboxes.get(sym_uuid)
+                spec_world_bb: tuple[float, float, float, float] | None = None
+                if spec_local is not None:
+                    rad_s = math.radians(rot)
+                    ca_s, sa_s = math.cos(rad_s), math.sin(rad_s)
+                    scorners = [
+                        (spec_local[0], spec_local[1]),
+                        (spec_local[2], spec_local[1]),
+                        (spec_local[2], spec_local[3]),
+                        (spec_local[0], spec_local[3]),
+                    ]
+                    sxs = [cx + sx * ca_s - sy * sa_s for sx, sy in scorners]
+                    sys_ = [cy + sx * sa_s + sy * ca_s for sx, sy in scorners]
+                    spec_world_bb = (round(min(sxs), 2), round(min(sys_), 2), round(max(sxs), 2), round(max(sys_), 2))
                 comp_items.append(
                     SchComponentItem(
                         comp_id=cid,
@@ -399,10 +472,13 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                         y=cy,
                         rotation=rot,
                         bbox=(cx - 15.0, cy - 12.0, cx + 15.0, cy + 12.0),
+                        body_bbox=spec_world_bb,
+                        flag_kind=fkind,
                     )
                 )
             else:
-                sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), str(cbody.get("partId") or ""))
+                part_id_s = str(cbody.get("partId") or "")
+                sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), part_id_s)
                 rad = math.radians(rot)
                 cos_a, sin_a = math.cos(rad), math.sin(rad)
                 pts_x = [cx - 15.0, cx + 15.0]
@@ -414,6 +490,21 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                     pin_list.append((pnum, pinfo["name"], round(wx, 2), round(wy, 2)))
                     pts_x.append(wx)
                     pts_y.append(wy)
+
+                local_rect = sym_body_rects.get((sym_uuid, part_id_s)) or sym_body_rects.get((sym_uuid, ""))
+                world_body_bbox: tuple[float, float, float, float] | None = None
+                if local_rect is not None:
+                    rcorners = [
+                        (local_rect[0], local_rect[1]),
+                        (local_rect[2], local_rect[1]),
+                        (local_rect[2], local_rect[3]),
+                        (local_rect[0], local_rect[3]),
+                    ]
+                    rxs = [cx + rx * cos_a - ry * sin_a for rx, ry in rcorners]
+                    rys = [cy + rx * sin_a + ry * cos_a for rx, ry in rcorners]
+                    world_body_bbox = (round(min(rxs), 2), round(min(rys), 2), round(max(rxs), 2), round(max(rys), 2))
+                    pts_x.extend([world_body_bbox[0], world_body_bbox[2]])
+                    pts_y.extend([world_body_bbox[1], world_body_bbox[3]])
 
                 val_s = kv.get("Value") or kv.get("Name") or dm.get("Value") or dm.get("_title", "")
                 mpn_s = kv.get("Manufacturer Part") or dm.get("Manufacturer Part") or dm.get("_title", "")
@@ -435,6 +526,7 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                         rotation=rot,
                         bbox=(min(pts_x), min(pts_y), max(pts_x), max(pts_y)),
                         pins=pin_list,
+                        body_bbox=world_body_bbox,
                     )
                 )
 
@@ -493,6 +585,266 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
             )
         )
     return sheets
+
+
+def _seg_intersects_seg(
+    ax1: float, ay1: float, ax2: float, ay2: float,
+    bx1: float, by1: float, bx2: float, by2: float,
+) -> bool:
+    """Return True if segment A properly crosses orthogonal segment B."""
+    def _ccw(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (rx - px) * (qy - py) - (ry - py) * (qx - px)
+
+    d1 = _ccw(ax1, ay1, ax2, ay2, bx1, by1)
+    d2 = _ccw(ax1, ay1, ax2, ay2, bx2, by2)
+    d3 = _ccw(bx1, by1, bx2, by2, ax1, ay1)
+    d4 = _ccw(bx1, by1, bx2, by2, ax2, ay2)
+    return (d1 * d2 < -1e-4) and (d3 * d4 < -1e-4)
+
+
+def polish_schematic_titles_and_symbol_headers(project: Path) -> int:
+    """Fix visual polish defects inside generated `.esch2` files with ZERO electrical mutations.
+
+    1. Inside `SYMBOL` docs: prevents internal bank captions (`POWER`, `GND`, `ANALOG_PWR`, `VCAP`)
+       from colliding with the symbol's top red `RECT` outline (`dotY2`);
+    2. On `SCH_PAGE` docs: places multi-pin IC (`>=4` pins) `Designator` and `Name`/`Value` labels
+       cleanly OUTSIDE the red symbol `RECT` (`>= 6 mil` margin);
+    3. On `SCH_PAGE` docs: places purple `#AA00AA` Bento block titles strictly BELOW the top dashed
+       border (`y2 - 20..22`, `x1 + 16`) so titles never touch or overlap the dashed border at any zoom!
+    """
+    docs = load_project_docs(project)
+    pages = {page.uuid: page for page in parse_schematics_from_docs(docs)}
+    adjusted = 0
+
+    for path in sorted((project / "sch").rglob("*.esch2")):
+        if ".tmp" in path.parts:
+            continue
+        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
+        out_lines: list[str] = []
+
+        # Split container into DOCHEAD-delimited doc blocks
+        doc_blocks: list[tuple[str, str, list[str]]] = []
+        cur_type, cur_uuid, cur_rows = "", "", []
+        for ln in raw_lines:
+            if "||" in ln:
+                h_s, rest = ln.split("||", 1)
+                try:
+                    head = json.loads(h_s)
+                except json.JSONDecodeError:
+                    head = {}
+                if head.get("type") == "DOCHEAD":
+                    if cur_rows:
+                        doc_blocks.append((cur_type, cur_uuid, cur_rows))
+                    b_s = rest[:-1] if rest.endswith("|") else rest
+                    try:
+                        b_d = json.loads(b_s) if b_s.strip() else {}
+                    except json.JSONDecodeError:
+                        b_d = {}
+                    cur_type = str(b_d.get("docType") or "")
+                    cur_uuid = str(b_d.get("uuid") or "")
+                    cur_rows = [ln]
+                    continue
+            cur_rows.append(ln)
+        if cur_rows:
+            doc_blocks.append((cur_type, cur_uuid, cur_rows))
+
+        modified_file = False
+
+        for dtype, duuid, drows in doc_blocks:
+            if dtype == "SYMBOL":
+                # Collect per-part RECT bounds and highest pin Y
+                part_rect_idx: dict[str, tuple[int, dict[str, Any]]] = {}
+                part_max_pin_y: dict[str, float] = {}
+                part_bbox_idx: dict[str, tuple[int, dict[str, Any]]] = {}
+                parsed_rows: list[tuple[dict[str, Any] | None, dict[str, Any] | None, str]] = []
+                for idx_r, ln in enumerate(drows):
+                    if "||" not in ln:
+                        parsed_rows.append((None, None, ln))
+                        continue
+                    h_s, rest = ln.split("||", 1)
+                    b_s = rest[:-1] if rest.endswith("|") else rest
+                    try:
+                        hh = json.loads(h_s)
+                        bb = json.loads(b_s) if b_s.strip() else {}
+                    except json.JSONDecodeError:
+                        parsed_rows.append((None, None, ln))
+                        continue
+                    parsed_rows.append((hh, bb, ln))
+                    rt = str(hh.get("type") or "")
+                    if rt == "RECT":
+                        pid = str(bb.get("partId") or "")
+                        part_rect_idx[pid] = (idx_r, bb)
+                    elif rt == "PART":
+                        pid = str(hh.get("id") or "")
+                        part_bbox_idx[pid] = (idx_r, bb)
+                    elif rt == "PIN":
+                        pid = str(bb.get("partId") or "")
+                        py = float(bb.get("y") or 0.0)
+                        if pid not in part_max_pin_y or py > part_max_pin_y[pid]:
+                            part_max_pin_y[pid] = py
+
+                # Fix internal symbol bank TEXTs (`POWER`, `GND`, etc.) overlapping top red RECT line
+                for idx_r, (hh, bb, _ln) in enumerate(parsed_rows):
+                    if not hh or not bb or hh.get("type") != "TEXT":
+                        continue
+                    pid = str(bb.get("partId") or "")
+                    if pid not in part_rect_idx:
+                        continue
+                    r_idx, r_body = part_rect_idx[pid]
+                    ry1 = min(float(r_body.get("dotY1") or 0.0), float(r_body.get("dotY2") or 0.0))
+                    ry2 = max(float(r_body.get("dotY1") or 0.0), float(r_body.get("dotY2") or 0.0))
+                    ty = float(bb.get("y") or 0.0)
+                    tsz = float(bb.get("fontSize") or 9.0)
+                    tal = str(bb.get("align") or "LEFT_BOTTOM").upper()
+                    top_edge = (ty + tsz) if tal.endswith("BOTTOM") else (ty if tal.endswith("TOP") else ty + tsz * 0.5)
+                    if top_edge > ry2 - 2.5 and ty >= ry1:
+                        # Place caption cleanly inside the top of the symbol RECT with >=4 mil margin below dotY2
+                        max_py = part_max_pin_y.get(pid, ry1)
+                        min_top_y = max_py + 6.0 + tsz
+                        need_ry2 = ry2
+                        if ry2 - 4.0 < min_top_y:
+                            need_ry2 = float(math.ceil((min_top_y + 4.0) / 5.0) * 5.0)
+                        if need_ry2 > ry2:
+                            if float(r_body.get("dotY2") or 0.0) >= float(r_body.get("dotY1") or 0.0):
+                                r_body["dotY2"] = need_ry2
+                            else:
+                                r_body["dotY1"] = need_ry2
+                            rh = parsed_rows[r_idx][0]
+                            assert rh is not None
+                            parsed_rows[r_idx] = (
+                                rh,
+                                r_body,
+                                _fmt_rec("RECT", int(rh.get("ticket") or 0), rh.get("id"), r_body),
+                            )
+                            if pid in part_bbox_idx:
+                                pb_idx, pb_body = part_bbox_idx[pid]
+                                pbh = parsed_rows[pb_idx][0]
+                                if isinstance(pb_body.get("BBOX"), list) and len(pb_body["BBOX"]) == 4 and pbh is not None:
+                                    pb_body["BBOX"][3] = max(float(pb_body["BBOX"][3]), need_ry2)
+                                    parsed_rows[pb_idx] = (
+                                        pbh,
+                                        pb_body,
+                                        _fmt_rec("PART", int(pbh.get("ticket") or 0), pbh.get("id"), pb_body),
+                                    )
+                            ry2 = need_ry2
+                        bb["align"] = "LEFT_TOP"
+                        bb["y"] = round(ry2 - 4.0, 2)
+                        parsed_rows[idx_r] = (
+                            hh,
+                            bb,
+                            _fmt_rec("TEXT", int(hh.get("ticket") or 0), hh.get("id"), bb),
+                        )
+                        adjusted += 1
+                        modified_file = True
+                out_lines.extend(row[2] for row in parsed_rows)
+                continue
+
+            if dtype == "SCH_PAGE" and duuid in pages:
+                sh = pages[duuid]
+                bento_frames = [
+                    r for r in sh.rects
+                    if r.x2 <= sh.width + 25.0
+                    and not (r.x1 <= 15.0 and r.x2 >= sh.width - 15.0 and r.y1 <= 15.0 and r.y2 >= sh.height - 15.0)
+                ]
+                parts_by_id = {c.comp_id: c for c in sh.components if c.kind == "part"}
+                # Precompute highest inner content Y per Bento frame (excluding purple titles) so title never hits content
+                frame_max_content_y: dict[str, float] = {}
+                for fr in bento_frames:
+                    hi_y = fr.y1 + 20.0
+                    for c in sh.components:
+                        if fr.x1 <= c.x <= fr.x2 and fr.y1 <= c.y <= fr.y2:
+                            hi_y = max(hi_y, c.bbox[3])
+                    for lb in sh.attr_labels:
+                        cx_l = 0.5 * (lb.bbox[0] + lb.bbox[2])
+                        cy_l = 0.5 * (lb.bbox[1] + lb.bbox[3])
+                        if fr.x1 <= cx_l <= fr.x2 and fr.y1 <= cy_l <= fr.y2:
+                            hi_y = max(hi_y, lb.bbox[3])
+                    for _lg, wx1, wy1, wx2, wy2 in sh.wires:
+                        if fr.x1 <= min(wx1, wx2) and max(wx1, wx2) <= fr.x2 and fr.y1 <= min(wy1, wy2) and max(wy1, wy2) <= fr.y2:
+                            hi_y = max(hi_y, wy1, wy2)
+                    frame_max_content_y[fr.rect_id] = hi_y
+
+                new_drows: list[str] = []
+                for ln in drows:
+                    if "||" not in ln:
+                        new_drows.append(ln)
+                        continue
+                    h_s, rest = ln.split("||", 1)
+                    b_s = rest[:-1] if rest.endswith("|") else rest
+                    try:
+                        hh = json.loads(h_s)
+                        bb = json.loads(b_s) if b_s.strip() else {}
+                    except json.JSONDecodeError:
+                        new_drows.append(ln)
+                        continue
+                    rt = str(hh.get("type") or "")
+
+                    # 1. Move Bento purple block title `#AA00AA` strictly BELOW top dashed line (`y2 - 20..22`)
+                    if rt == "TEXT" and str(bb.get("color") or "").upper() == "#AA00AA":
+                        tx = float(bb.get("x") or 0.0)
+                        ty = float(bb.get("y") or 0.0)
+                        tsz = float(bb.get("fontSize") or 15.0)
+                        owner_fr = next(
+                            (
+                                fr for fr in bento_frames
+                                if fr.x1 - 5.0 <= tx <= fr.x2 and fr.y1 <= ty <= fr.y2 + 5.0
+                            ),
+                            None,
+                        )
+                        if owner_fr is not None:
+                            title_h = max(tsz * 1.05, 11.0)
+                            hi_content = frame_max_content_y.get(owner_fr.rect_id, owner_fr.y1 + 20.0)
+                            # Preferred: 20..22 mil below top dashed line (so top never clips border at any zoom)
+                            pref_y = owner_fr.y2 - 22.0
+                            min_safe_y = hi_content + title_h + 6.0
+                            max_safe_y = owner_fr.y2 - 14.0
+                            target_y = max(min_safe_y, pref_y) if min_safe_y <= max_safe_y else max_safe_y
+                            target_x = round(owner_fr.x1 + 16.0, 2)
+                            if abs(ty - target_y) > 0.5 or abs(tx - target_x) > 0.5 or str(bb.get("align") or "") != "LEFT_TOP":
+                                bb["x"] = target_x
+                                bb["y"] = round(target_y, 2)
+                                bb["align"] = "LEFT_TOP"
+                                new_drows.append(_fmt_rec("TEXT", int(hh.get("ticket") or 0), hh.get("id"), bb))
+                                adjusted += 1
+                                modified_file = True
+                                continue
+
+                    # 2. Keep multi-pin IC (`>= 4` pins) Designator / Name / Value cleanly OUTSIDE symbol red RECT
+                    if rt == "ATTR" and bb.get("valueVisible") is True and bb.get("x") is not None and bb.get("y") is not None:
+                        pid = str(bb.get("parentId") or "")
+                        akey = str(bb.get("key") or "")
+                        owner_pt = parts_by_id.get(pid)
+                        if owner_pt is not None and len(owner_pt.pins) >= 4 and owner_pt.body_bbox is not None and akey in {"Designator", "Name", "Value"}:
+                            rx1, ry1, rx2, ry2 = owner_pt.body_bbox
+                            ax, ay = float(bb.get("x") or 0.0), float(bb.get("y") or 0.0)
+                            asz = float(bb.get("fontSize") or 8.5)
+                            aal = str(bb.get("align") or "LEFT_BOTTOM")
+                            abb = est_text_bbox(ax, ay, str(bb.get("value") or owner_pt.designator), asz, float(bb.get("rotation") or 0.0), aal)
+                            if abb is not None:
+                                # Check if label intrudes into or sits within 4 mil of the red symbol rectangle
+                                padded_body = (rx1 - 2.0, ry1 - 4.0, rx2 + 2.0, ry2 + 4.0)
+                                if rect_overlap(abb, padded_body, eps=0.1) or (akey == "Designator" and ay < ry2 + 4.0):
+                                    if akey == "Designator":
+                                        bb["x"] = round(rx1, 2)
+                                        bb["y"] = round(ry2 + 6.0, 2)
+                                        bb["align"] = "LEFT_BOTTOM"
+                                    else:
+                                        bb["x"] = round(rx1, 2)
+                                        bb["y"] = round(ry1 - max(14.0, asz + 6.0), 2)
+                                        bb["align"] = "LEFT_BOTTOM"
+                                    new_drows.append(_fmt_rec("ATTR", int(hh.get("ticket") or 0), hh.get("id"), bb))
+                                    adjusted += 1
+                                    modified_file = True
+                                    continue
+                    new_drows.append(ln)
+                out_lines.extend(new_drows)
+                continue
+
+            out_lines.extend(drows)
+
+        if modified_file:
+            path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return adjusted
 
 
 def settle_generated_terminal_labels(project: Path) -> int:
@@ -595,21 +947,22 @@ def settle_generated_terminal_labels(project: Path) -> int:
                 continue
             fbox = _owner_frame(owner.x, owner.y)
             cur_score = _score_box(label.bbox, label.owner_id, label.record_id, is_term, fbox, 0.0)
-            if cur_score[0] == 0:
+            if cur_score[0] == 0 and cur_score[1] == 0:
                 continue
 
             best_score = cur_score
             best_choice: tuple[float, float, str | None, tuple[float, float, float, float]] | None = None
 
             if is_term:
+                # Keep power/GND/OPC labels strictly tethered to their own symbol (<=15 mil) so
+                # a flag NEVER loses its label across a foreign wire (blank-flag bug)!
                 candidates: list[tuple[float, float, str | None]] = [
                     (label.x + dx, label.y + dy, None)
                     for dx, dy in (
-                        (0, 10), (0, -10), (0, 20), (0, -20),
-                        (10, 0), (-10, 0), (15, 10), (-15, 10), (15, -10), (-15, -10),
-                        (0, 30), (0, -30), (25, 0), (-25, 0),
-                        (35, 10), (-35, 10), (35, -10), (-35, -10),
-                        (0, 40), (0, -40), (20, 20), (-20, 20), (20, -20), (-20, -20),
+                        (0, 6), (0, -6), (6, 0), (-6, 0),
+                        (0, 10), (0, -10), (10, 0), (-10, 0),
+                        (12, 6), (-12, 6), (12, -6), (-12, -6),
+                        (14, 0), (-14, 0), (10, 10), (-10, 10), (10, -10), (-10, -10),
                     )
                 ]
             else:
@@ -636,12 +989,31 @@ def settle_generated_terminal_labels(project: Path) -> int:
                     (px1 + 8.0, py0 - 4.0, "LEFT_TOP"),
                     (px0 - 8.0, py0 - 4.0, "RIGHT_TOP"),
                 ]
+                if fbox is not None and cur_score[1] > 0:
+                    # Also try inward-flipped horizontal & shifted vertical placements inside the Bento frame
+                    candidates.extend([
+                        (px0 - 5.0, label.y, "RIGHT_BOTTOM"),
+                        (px1 + 5.0, label.y, "LEFT_BOTTOM"),
+                        (px0 - 5.0, label.y, "RIGHT_TOP"),
+                        (px1 + 5.0, label.y, "LEFT_TOP"),
+                        (fbox[2] - 6.0, label.y, "RIGHT_BOTTOM"),
+                        (fbox[0] + 6.0, label.y, "LEFT_BOTTOM"),
+                    ])
 
             for cx_c, cy_c, cal_c in candidates:
                 use_align = cal_c if cal_c is not None else label.align
                 cand_box = est_text_bbox(cx_c, cy_c, label.text, label.font_size, label.rotation, use_align)
                 if cand_box is None:
                     continue
+                if is_term:
+                    # Never jump a power/GND/OPC label across an intervening wire away from its own symbol!
+                    l_cx = 0.5 * (cand_box[0] + cand_box[2])
+                    l_cy = 0.5 * (cand_box[1] + cand_box[3])
+                    if any(
+                        _seg_intersects_seg(owner.x, owner.y, l_cx, l_cy, wx1, wy1, wx2, wy2)
+                        for _, wx1, wy1, wx2, wy2 in sheet.wires
+                    ):
+                        continue
                 dist = math.hypot(cx_c - label.x, cy_c - label.y)
                 sc = _score_box(cand_box, label.owner_id, label.record_id, is_term, fbox, round(dist, 2))
                 if sc < best_score:
@@ -650,7 +1022,7 @@ def settle_generated_terminal_labels(project: Path) -> int:
                     if sc[0] == 0 and sc[1] == 0 and dist <= 20.0:
                         break
 
-            if best_choice is not None and best_score[0] < cur_score[0]:
+            if best_choice is not None and (best_score[0], best_score[1]) < (cur_score[0], cur_score[1]):
                 nx, ny, nal, nbox = best_choice
                 placements[label.record_id] = (nx, ny, nal)
                 label.x, label.y = nx, ny
@@ -856,7 +1228,7 @@ def audit_schematic_canvas(
                         )
         for fl in pwr_flags:
             fu = fl.value.upper()
-            is_gnd_fl = any(k in fu for k in ("GND", "VSS", "EARTH", "PE"))
+            is_gnd_fl = fl.flag_kind == "down" if fl.flag_kind else any(k in fu for k in ("GND", "VSS", "EARTH", "PE"))
             fbox = (fl.x - 10.0, fl.y - 18.0, fl.x + 10.0, fl.y) if is_gnd_fl else (fl.x - 8.0, fl.y, fl.x + 8.0, fl.y + 14.0)
             for pt in parts:
                 pb = (pt.bbox[0] + 2.0, pt.bbox[1] + 2.0, pt.bbox[2] - 2.0, pt.bbox[3] - 2.0)
@@ -923,6 +1295,148 @@ def audit_schematic_canvas(
                                 }
                             )
 
+        # G_SCH11: Wire slicing through PORT chevron, POWER/GND symbol, or non-endpoint COMPONENT body
+        wire_through_symbol_hits = 0
+        opc_chevrons: list[tuple[SchComponentItem, tuple[float, float, float, float]]] = []
+        for oc in (*opcs, *netports):
+            if oc.body_bbox is not None:
+                # Exact rotated PART.BBOX of the OPC chevron + its pin stem (1.0..15.5 mil from anchor),
+                # leaving only the pin tip at (oc.x, oc.y) open so the owning wire connects cleanly.
+                ox0, oy0, ox1, oy1 = oc.body_bbox
+                if ox1 <= oc.x + 0.5:
+                    cbox = (min(ox0, oc.x - 15.0), min(oy0, oc.y - 4.5), oc.x - 1.0, max(oy1, oc.y + 4.5))
+                elif ox0 >= oc.x - 0.5:
+                    cbox = (oc.x + 1.0, min(oy0, oc.y - 4.5), max(ox1, oc.x + 15.0), max(oy1, oc.y + 4.5))
+                else:
+                    cbox = (ox0, oy0, ox1, oy1)
+            else:
+                rot_o = int(round(oc.rotation)) % 360
+                if rot_o == 180:
+                    cbox = (oc.x - 15.0, oc.y - 4.5, oc.x - 1.0, oc.y + 4.5)
+                else:
+                    cbox = (oc.x + 1.0, oc.y - 4.5, oc.x + 15.0, oc.y + 4.5)
+            opc_chevrons.append((oc, cbox))
+
+        part_cores: list[tuple[SchComponentItem, tuple[float, float, float, float]]] = []
+        for pt in parts:
+            if pt.body_bbox is not None:
+                bx0, by0, bx1, by1 = pt.body_bbox
+                if bx1 - bx0 > 6.0 and by1 - by0 > 6.0:
+                    part_cores.append((pt, (bx0 + 2.0, by0 + 2.0, bx1 - 2.0, by1 - 2.0)))
+            elif len(pt.pins) == 2:
+                (_, _, p1x, p1y), (_, _, p2x, p2y) = pt.pins[0], pt.pins[1]
+                mcx, mcy = 0.5 * (p1x + p2x), 0.5 * (p1y + p2y)
+                if abs(p1y - p2y) > abs(p1x - p2x) + 1.0:
+                    ylo, yhi = min(p1y, p2y) + 4.0, max(p1y, p2y) - 4.0
+                    if yhi > ylo + 2.0:
+                        part_cores.append((pt, (mcx - 6.0, ylo, mcx + 6.0, yhi)))
+                elif abs(p1x - p2x) > 1.0:
+                    xlo, xhi = min(p1x, p2x) + 4.0, max(p1x, p2x) - 4.0
+                    if xhi > xlo + 2.0:
+                        part_cores.append((pt, (xlo, mcy - 6.0, xhi, mcy + 6.0)))
+
+        for _wid, wx1, wy1, wx2, wy2 in sh.wires:
+            for oc, cbox in opc_chevrons:
+                if seg_crosses_rect(wx1, wy1, wx2, wy2, cbox, margin=0.2):
+                    wire_through_symbol_hits += 1
+                    if wire_through_symbol_hits <= 8:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH11_WIRE_THROUGH_SYMBOL",
+                                "sheet": sh.title,
+                                "msg": f"Wire ({wx1:.0f},{wy1:.0f})->({wx2:.0f},{wy2:.0f}) slices PORT chevron '{oc.value}'@({oc.x:.0f},{oc.y:.0f}) on '{sh.title}'",
+                            }
+                        )
+            for fl in pwr_flags:
+                if fl.body_bbox is not None:
+                    fx0, fy0, fx1, fy1 = fl.body_bbox
+                    if fy1 <= fl.y + 0.5:
+                        fcore = (fx0, fy0, fx1, min(fy1, fl.y - 1.5))
+                    else:
+                        fcore = (fx0, max(fy0, fl.y + 1.5), fx1, fy1)
+                else:
+                    fu = fl.value.upper()
+                    is_gnd_fl = fl.flag_kind == "down" if fl.flag_kind else (fu in {"GND", "VSS", "AGND", "DGND", "PGND", "PE", "EARTH"} or fu.endswith(("_GND", "_VSS")))
+                    fcore = (fl.x - 9.0, fl.y - 18.0, fl.x + 9.0, fl.y - 1.5) if is_gnd_fl else (fl.x - 5.0, fl.y + 1.5, fl.x + 5.0, fl.y + 10.5)
+                if seg_crosses_rect(wx1, wy1, wx2, wy2, fcore, margin=0.2):
+                    wire_through_symbol_hits += 1
+                    if wire_through_symbol_hits <= 8:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH11_WIRE_THROUGH_SYMBOL",
+                                "sheet": sh.title,
+                                "msg": f"Wire ({wx1:.0f},{wy1:.0f})->({wx2:.0f},{wy2:.0f}) slices flag symbol '{fl.value}'@({fl.x:.0f},{fl.y:.0f}) on '{sh.title}'",
+                            }
+                        )
+            for pt, core in part_cores:
+                if seg_crosses_rect(wx1, wy1, wx2, wy2, core, margin=0.2):
+                    wire_through_symbol_hits += 1
+                    if wire_through_symbol_hits <= 8:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH11_WIRE_THROUGH_SYMBOL",
+                                "sheet": sh.title,
+                                "msg": f"Wire ({wx1:.0f},{wy1:.0f})->({wx2:.0f},{wy2:.0f}) cuts through component '{pt.designator}' body on '{sh.title}'",
+                            }
+                        )
+
+        # G_SCH12: Dashed/Bento partition box border clipping (GND/power labels, block titles, or component labels)
+        box_border_clips = 0
+        comp_by_id_sh = {c.comp_id: c for c in sh.components}
+        for fr in in_sheet_bento:
+            fbox = (fr.x1, fr.y1, fr.x2, fr.y2)
+            # 1) Block title (`#AA00AA`) must sit strictly BELOW top dashed border (>= 10 mil) and inside left/right
+            for t in sh.texts:
+                if t.color.upper() != "#AA00AA":
+                    continue
+                if fr.x1 - 10.0 <= t.x <= fr.x2 + 10.0 and fr.y1 <= t.y <= fr.y2 + 10.0:
+                    if t.bbox[3] > fr.y2 - 10.0 or t.bbox[0] < fr.x1 + 6.0 or t.bbox[2] > fr.x2 - 2.0:
+                        box_border_clips += 1
+                        if box_border_clips <= 8:
+                            visual_target.append(
+                                {
+                                    "gate": "G_SCH12_BOX_BORDER_CLIP",
+                                    "sheet": sh.title,
+                                    "msg": f"Block title '{t.text}' bbox={t.bbox} clips Bento border ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'",
+                                }
+                            )
+            # 2) Power/GND flag labels belonging to this box must sit strictly inside border (never cut by dashed line!)
+            for lb in sh.attr_labels:
+                owner = comp_by_id_sh.get(lb.owner_id)
+                if owner is None or owner.kind != "power":
+                    continue
+                if not (fr.x1 - 2.0 <= owner.x <= fr.x2 + 2.0 and fr.y1 - 2.0 <= owner.y <= fr.y2 + 2.0):
+                    continue
+                if lb.bbox[0] < fr.x1 + 1.0 or lb.bbox[1] < fr.y1 + 1.0 or lb.bbox[2] > fr.x2 - 1.0 or lb.bbox[3] > fr.y2 - 1.0:
+                    box_border_clips += 1
+                    if box_border_clips <= 8:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH12_BOX_BORDER_CLIP",
+                                "sheet": sh.title,
+                                "msg": f"Flag label '{lb.text}' bbox={lb.bbox} clips Bento border ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'",
+                            }
+                        )
+            # 3) Component visible labels belonging to parts inside this box must not straddle box border
+            for lb in sh.attr_labels:
+                owner = comp_by_id_sh.get(lb.owner_id)
+                if owner is None or owner.kind != "part":
+                    continue
+                if not (fr.x1 + 2.0 <= owner.x <= fr.x2 - 2.0 and fr.y1 + 2.0 <= owner.y <= fr.y2 - 2.0):
+                    continue
+                if rect_overlap(lb.bbox, fbox, eps=0.5) and (
+                    lb.bbox[0] < fr.x1 - 0.5 or lb.bbox[1] < fr.y1 - 0.5 or lb.bbox[2] > fr.x2 + 0.5 or lb.bbox[3] > fr.y2 + 0.5
+                ):
+                    box_border_clips += 1
+                    if box_border_clips <= 8:
+                        visual_target.append(
+                            {
+                                "gate": "G_SCH12_BOX_BORDER_CLIP",
+                                "sheet": sh.title,
+                                "msg": f"Component label {lb.owner_desc}='{lb.text[:24]}' bbox={lb.bbox} clips Bento border ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) on '{sh.title}'",
+                            }
+                        )
+
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
             target_list = errors if require_offsheet_panel else warnings
@@ -956,7 +1470,10 @@ def audit_schematic_canvas(
                 "attr_wire_hits": attr_wire_hits,
                 "flag_collisions": flag_collisions,
                 "wire_crossings": wire_crossings,
+                "wire_crossings_count": wire_crossings,
                 "pin_zone_wire_crossings": pin_zone_wire_crossings,
+                "wire_through_symbol_hits": wire_through_symbol_hits,
+                "box_border_clips": box_border_clips,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -968,6 +1485,8 @@ def audit_schematic_canvas(
     total_flag_collisions = sum(r["flag_collisions"] for r in sheet_reports)
     total_wire_crossings = sum(r["wire_crossings"] for r in sheet_reports)
     total_pin_zone_wire_crossings = sum(r["pin_zone_wire_crossings"] for r in sheet_reports)
+    total_wire_through_symbol_hits = sum(r["wire_through_symbol_hits"] for r in sheet_reports)
+    total_box_border_clips = sum(r["box_border_clips"] for r in sheet_reports)
     delivery_blockers: list[str] = []
     if errors:
         delivery_blockers.append(f"canvas_errors={len(errors)}")
@@ -979,6 +1498,10 @@ def audit_schematic_canvas(
         delivery_blockers.append(f"flag_collisions={total_flag_collisions}")
     if total_pin_zone_wire_crossings > 0:
         delivery_blockers.append(f"pin_zone_wire_crossings={total_pin_zone_wire_crossings}")
+    if total_wire_through_symbol_hits > 0:
+        delivery_blockers.append(f"wire_through_symbol_hits={total_wire_through_symbol_hits}")
+    if total_box_border_clips > 0:
+        delivery_blockers.append(f"box_border_clips={total_box_border_clips}")
     delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
@@ -995,7 +1518,10 @@ def audit_schematic_canvas(
             "total_attr_wire_hits": sum(r["attr_wire_hits"] for r in sheet_reports),
             "total_flag_collisions": total_flag_collisions,
             "total_wire_crossings": total_wire_crossings,
+            "wire_crossings_count": total_wire_crossings,
             "total_pin_zone_wire_crossings": total_pin_zone_wire_crossings,
+            "total_wire_through_symbol_hits": total_wire_through_symbol_hits,
+            "total_box_border_clips": total_box_border_clips,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },

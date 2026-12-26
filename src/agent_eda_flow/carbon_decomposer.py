@@ -21,7 +21,7 @@ from .buck_schematic import is_tps54360
 
 GND_RE = re.compile(r"^(?:GND|AGND|DGND|PGND|VSS|VSSA|AVSS|DVSS|TVSS|GND_.*|.*_GND)$", re.I)
 PWR_RE = re.compile(
-    r"^(?:VDD|VCC|VPP|VBUS|VBAT|VIN_|VREF|3V3|5V|12V|24V|1V8|3V8|24V_EXT|\+?\d+(?:\.\d+)?V\d*).*$",
+    r"^(?:VDD|VCC|AVDD|DVDD|PVDD|VDDA|AVCC|DVCC|PVCC|VCCA|VPP|VBUS|VBAT|VIN_|VREF|3V3|5V|12V|24V|1V8|3V8|24V_EXT|\+?\d+(?:\.\d+)?V\d*).*$",
     re.I,
 )
 IC_LOCAL_RAIL_RE = re.compile(r"(?:VCAP|VDDCR|VMID|AVDD|DVDD|TVDD|SVDD|VDDA|VREF)", re.I)
@@ -106,7 +106,7 @@ def _already_whole_block_carbon(blk_parts: list[dict[str, Any]]) -> bool:
         r"(?:TLV1117|AMS1117|AP2114|ME6217|ME6211|ME6206|RT9080|RT9013|XC6206|TLV700|TLV743|TLV755|MIC29302|"
         r"SY8089|TLV62569|MP1605|RY9121|MT3410|TPS5622|TPS5632|ETA3409|"
         r"EL357|PC817|6N137|IRFR5305|ULN2003|TBD62003|"
-        r"INA226|INA219|THVD14\d\d|MAX3?485|TCAN10\d\d|TJA10\d\d|TYPE-C|USB-C|USBLC6|"
+        r"INA226|INA219|THVD14\d\d|MAX3?485|TCAN10\d\d|TJA10\d\d|TYPE-C|USB-C|"
         r"U\.FL|IPEX|LM358|OPA1678|OPA2134|NE5532|TL072|TPA6132|CD74HC4051|EC11|"
         r"MB85RC|FM24CL|AT24C|W25Q)",
         mpns,
@@ -386,6 +386,10 @@ def _decompose_mixed_peripherals(
             title = "RGB状态灯与驱动"
         elif any(_ref_prefix(r) == "SW" for r in comp) or "KEY" in all_nets:
             title = "用户按键"
+        elif re.search(r"ESD5304|USBLC6|SRV05|TPD4E|PESD", mpns, re.I):
+            d_ref = next((r for r in comp if _ref_prefix(r) == "D"), comp[0])
+            has_cap = any(_ref_prefix(r) == "C" for r in comp)
+            title = f"{d_ref}高速耦合与ESD" if has_cap else f"{d_ref}ESD保护"
         elif any(_ref_prefix(r) in {"CN", "J", "TB"} for r in comp):
             cn = next(r for r in comp if _ref_prefix(r) in {"CN", "J", "TB"})
             title = f"{cn}接口"
@@ -1000,7 +1004,7 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
     rows = _two_pin_rows(parts)
     if len(rows) != len(parts):
         return None
-    if not all(parts[r]["ref_prefix"] in {"R", "C", "D", "LED"} for r in parts):
+    if not all(parts[r]["ref_prefix"] in {"R", "C", "D", "LED", "FB"} for r in parts):
         return None
 
     used: set[str] = set()
@@ -1008,6 +1012,7 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
     led_pairs: list[tuple[str, str, str, str, str]] = []  # (r_ref, led_ref, src, mid, gnd)
     straps: list[tuple[str, str, str, bool]] = []  # (ref, rail, sig, is_up)
     series_list: list[tuple[str, str, str]] = []  # (ref, net_a, net_b)
+    bridge_list: list[tuple[str, str, str, str]] = []  # (ref, left_net, right_net, "dual_gnd"|"dual_pwr")
 
     # 1. Detect RC Reset / RC pull-up + cap to GND pairs
     for r in sorted(rows):
@@ -1052,12 +1057,20 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
                 led_pairs.append((led, r_match, pwr, mid, sink))
                 used.update({r_match, led})
 
-    # 3. Remaining vertical straps (pull-up / pull-down) & horizontal series resistors
+    # 3. Remaining dual-ground/dual-power bridges, vertical straps (pull-up/pull-down) & horizontal series resistors
     for r in sorted(rows):
         if r in used:
             continue
         a, b = rows[r]["1"], rows[r]["2"]
-        if _is_pwr(a) and not _is_gnd(b):
+        if _is_gnd(a) and _is_gnd(b):
+            # Dual-ground EMI Y-cap / 0R isolation bridge (e.g. ETH2_CHS_GND <-> GND): keep horizontal with
+            # chassis/isolated ground on LEFT and main GND on RIGHT so outward stubs never stab the body!
+            left_n, right_n = (b, a) if a.upper() == "GND" else (a, b)
+            bridge_list.append((r, left_n, right_n, "dual_gnd"))
+        elif _is_pwr(a) and _is_pwr(b):
+            # Dual-power bridge (e.g. VCC12V_DCIN <-> VCC12V_RAW or VDD3V3 <-> VDDA_3V3): keep horizontal!
+            bridge_list.append((r, a, b, "dual_pwr"))
+        elif _is_pwr(a) and not _is_gnd(b):
             straps.append((r, a, b, True))
         elif _is_pwr(b) and not _is_gnd(a):
             straps.append((r, b, a, True))
@@ -1100,6 +1113,12 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
     if series_list:
         cur_x += 130.0
 
+    # Place horizontal dual-ground / dual-power bridges stacked cleanly with generous label clearance
+    for idx_br, (ref, left_n, _right_n, _bkind) in enumerate(bridge_list):
+        _put_2p(placed, rows, ref, cur_x + 70.0, 45.0 - idx_br * 85.0, left_n, horizontal=True)
+    if bridge_list:
+        cur_x += 200.0
+
     # Place horizontal LED indicators stacked vertically
     for idx_l, (r_ref, led_ref, src, mid, _gnd) in enumerate(led_pairs):
         ly = 35.0 - idx_l * 55.0
@@ -1112,6 +1131,7 @@ def _detect_passive_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tu
         "led_pairs": led_pairs,
         "straps": straps,
         "series_list": series_list,
+        "bridge_list": bridge_list,
     }
     return placed, topo
 
@@ -1129,37 +1149,107 @@ def _wire_passive_bank(t: dict[str, Any], points: dict[str, dict[str, Any]]) -> 
         ct_x, ct_y = term(c_ref, sig)
         cb_x, cb_y = term(c_ref, gnd)
         mid_y = round((rb_y + ct_y) / 10.0) * 5.0
-        wires.append((pwr, [(rt_x, rt_y), (rt_x, rt_y + 15.0)]))
-        flags.append((pwr, (rt_x, rt_y + 15.0), "up"))
+        r_out = 1.0 if rt_y >= rb_y else -1.0
+        c_out = -1.0 if cb_y <= ct_y else 1.0
+        if r_out > 0:
+            wires.append((pwr, [(rt_x, rt_y), (rt_x, rt_y + 25.0)]))
+            flags.append((pwr, (rt_x, rt_y + 25.0), "up"))
+        else:
+            wires.append((pwr, [(rt_x, rt_y), (rt_x, rt_y - 25.0), (rt_x + 35.0, rt_y - 25.0), (rt_x + 35.0, rt_y - 10.0)]))
+            flags.append((pwr, (rt_x + 35.0, rt_y - 10.0), "up"))
         wires.append((sig, [(rb_x, rb_y), (ct_x, ct_y)]))
         wires.append((sig, [(rb_x, mid_y), (rb_x - 25.0, mid_y)]))
         ports.append((sig, (rb_x - 25.0, mid_y), "BI", -1))
-        wires.append((gnd, [(cb_x, cb_y), (cb_x, cb_y - 15.0)]))
-        flags.append((gnd, (cb_x, cb_y - 15.0), "down"))
+        if c_out < 0:
+            wires.append((gnd, [(cb_x, cb_y), (cb_x, cb_y - 25.0)]))
+            flags.append((gnd, (cb_x, cb_y - 25.0), "down"))
+        else:
+            wires.append((gnd, [(cb_x, cb_y), (cb_x, cb_y + 25.0), (cb_x - 35.0, cb_y + 25.0), (cb_x - 35.0, cb_y + 10.0)]))
+            flags.append((gnd, (cb_x - 35.0, cb_y + 10.0), "down"))
 
     for ref, rail, sig, is_up in t["straps"]:
         rx, ry = term(ref, rail)
         sx, sy = term(ref, sig)
-        if is_up:
-            wires.append((rail, [(rx, ry), (rx, ry + 15.0)]))
-            flags.append((rail, (rx, ry + 15.0), "up"))
-            wires.append((sig, [(sx, sy), (sx, sy - 10.0), (sx - 20.0, sy - 10.0)]))
-            ports.append((sig, (sx - 20.0, sy - 10.0), "BI", -1))
+        # Always extend strictly outward along each pin's true world axis by >=25 mil (zero body stabs!).
+        if abs(ry - sy) >= abs(rx - sx):
+            r_dir = 1.0 if ry >= sy else -1.0
+            s_dir = -r_dir
+            if is_up:
+                if r_dir > 0:
+                    wires.append((rail, [(rx, ry), (rx, ry + 25.0)]))
+                    flags.append((rail, (rx, ry + 25.0), "up"))
+                else:
+                    wires.append((rail, [(rx, ry), (rx, ry - 25.0), (rx + 35.0, ry - 25.0), (rx + 35.0, ry - 10.0)]))
+                    flags.append((rail, (rx + 35.0, ry - 10.0), "up"))
+            else:
+                if r_dir < 0:
+                    wires.append((rail, [(rx, ry), (rx, ry - 25.0)]))
+                    flags.append((rail, (rx, ry - 25.0), "down"))
+                else:
+                    wires.append((rail, [(rx, ry), (rx, ry + 25.0), (rx - 35.0, ry + 25.0), (rx - 35.0, ry + 10.0)]))
+                    flags.append((rail, (rx - 35.0, ry + 10.0), "down"))
+            sig_ext_y = sy + s_dir * 25.0
+            wires.append((sig, [(sx, sy), (sx, sig_ext_y), (sx - 25.0, sig_ext_y)]))
+            ports.append((sig, (sx - 25.0, sig_ext_y), "BI", -1))
         else:
-            wires.append((rail, [(rx, ry), (rx, ry - 15.0)]))
-            flags.append((rail, (rx, ry - 15.0), "down"))
-            wires.append((sig, [(sx, sy), (sx, sy + 10.0), (sx - 20.0, sy + 10.0)]))
-            ports.append((sig, (sx - 20.0, sy + 10.0), "BI", -1))
+            r_dir_x = -1.0 if rx <= sx else 1.0
+            s_dir_x = -r_dir_x
+            r_out_x = rx + r_dir_x * 30.0
+            f_y = ry + (20.0 if is_up else -20.0)
+            wires.append((rail, [(rx, ry), (r_out_x, ry), (r_out_x, f_y)]))
+            flags.append((rail, (r_out_x, f_y), "up" if is_up else "down"))
+            s_out_x = sx + s_dir_x * 30.0
+            wires.append((sig, [(sx, sy), (s_out_x, sy)]))
+            ports.append((sig, (s_out_x, sy), "BI", 1 if s_dir_x > 0 else -1))
 
     for ref, na, nb in t["series_list"]:
         lx, ly = term(ref, na)
         rx, ry = term(ref, nb)
-        if lx > rx:
-            lx, ly, rx, ry, na, nb = rx, ry, lx, ly, nb, na
-        wires.append((na, [(lx - 20.0, ly), (lx, ly)]))
-        ports.append((na, (lx - 20.0, ly), "IN", -1))
-        wires.append((nb, [(rx, ry), (rx + 20.0, ry)]))
-        ports.append((nb, (rx + 20.0, ry), "OUT", 1))
+        if abs(rx - lx) >= abs(ry - ly):
+            if lx > rx:
+                lx, ly, rx, ry, na, nb = rx, ry, lx, ly, nb, na
+            wires.append((na, [(lx - 25.0, ly), (lx, ly)]))
+            ports.append((na, (lx - 25.0, ly), "IN", -1))
+            wires.append((nb, [(rx, ry), (rx + 25.0, ry)]))
+            ports.append((nb, (rx + 25.0, ry), "OUT", 1))
+        else:
+            # Unexpectedly vertical series passive: extend outward UP and DOWN >= 25 mil first!
+            if ly < ry:
+                lx, ly, rx, ry, na, nb = rx, ry, lx, ly, nb, na
+            wires.append((na, [(lx, ly), (lx, ly + 25.0), (lx - 25.0, ly + 25.0)]))
+            ports.append((na, (lx - 25.0, ly + 25.0), "IN", -1))
+            wires.append((nb, [(rx, ry), (rx, ry - 25.0), (rx + 25.0, ry - 25.0)]))
+            ports.append((nb, (rx + 25.0, ry - 25.0), "OUT", 1))
+
+    for ref, left_n, right_n, bkind in t.get("bridge_list") or []:
+        lx, ly = term(ref, left_n)
+        rx, ry = term(ref, right_n)
+        fkind = "down" if bkind == "dual_gnd" else "up"
+        v_step = -20.0 if fkind == "down" else 20.0
+        if abs(rx - lx) >= abs(ry - ly):
+            if lx > rx:
+                lx, ly, rx, ry, left_n, right_n = rx, ry, lx, ly, right_n, left_n
+            # Outward stub >= 35 mil left/right along pin axis, then crisp drop/rise to GND/PWR flags!
+            l_out = lx - 35.0
+            r_out = rx + 35.0
+            wires.append((left_n, [(lx, ly), (l_out, ly), (l_out, ly + v_step)]))
+            flags.append((left_n, (l_out, ly + v_step), fkind))
+            wires.append((right_n, [(rx, ry), (r_out, ry), (r_out, ry + v_step)]))
+            flags.append((right_n, (r_out, ry + v_step), fkind))
+        else:
+            # Vertical dual-GND/dual-PWR fallback: strictly outward UP >= 30 mil and DOWN >= 30 mil (never stab body!)
+            if ly < ry:
+                lx, ly, rx, ry, left_n, right_n = rx, ry, lx, ly, right_n, left_n
+            if fkind == "down":
+                wires.append((left_n, [(lx, ly), (lx, ly + 30.0), (lx - 40.0, ly + 30.0), (lx - 40.0, ly + 15.0)]))
+                flags.append((left_n, (lx - 40.0, ly + 15.0), "down"))
+                wires.append((right_n, [(rx, ry), (rx, ry - 30.0)]))
+                flags.append((right_n, (rx, ry - 30.0), "down"))
+            else:
+                wires.append((left_n, [(lx, ly), (lx, ly + 30.0)]))
+                flags.append((left_n, (lx, ly + 30.0), "up"))
+                wires.append((right_n, [(rx, ry), (rx, ry - 30.0), (rx + 40.0, ry - 30.0), (rx + 40.0, ry - 15.0)]))
+                flags.append((right_n, (rx + 40.0, ry - 15.0), "up"))
 
     for first_ref, second_ref, src, mid, sink in t["led_pairs"]:
         rl_x, rl_y = term(first_ref, src)

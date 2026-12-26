@@ -49,6 +49,7 @@ from .parts_catalog import standardize_part_spec
 from .physics_solver import solve_schematic_physics
 from .sch_engine import (
     audit_schematic_canvas,
+    polish_schematic_titles_and_symbol_headers,
     settle_generated_terminal_labels,
     synthesize_offsheet_layout_panels,
 )
@@ -133,6 +134,10 @@ def _is_power_up_net(net: str) -> bool:
             "DVDD",
             "PVDD",
             "VDDA",
+            "AVCC",
+            "DVCC",
+            "PVCC",
+            "VCCA",
         ))
         or _POWER_VOLT_RE.match(u)
     )
@@ -251,8 +256,13 @@ def _collect_preserved_intra_block_nets(
 
 
 def _is_gnd_down_net(net: str) -> bool:
-    u = (net or "").upper()
-    return u in GND_RAILS_DOWN or u.startswith(("GND_ISO", "GNDA", "GNDP"))
+    u = (net or "").strip().upper()
+    return bool(
+        u in GND_RAILS_DOWN
+        or u in {"VSS", "VSSA", "AVSS", "DVSS", "TVSS", "CHS_GND"}
+        or u.startswith(("GND_ISO", "GND_", "GNDA", "GNDP"))
+        or u.endswith(("_GND", "_VSS"))
+    )
 
 
 def _two_pin_passive_footprint(fp_hint: str, p1: str, p2: str, ref_prefix: str) -> str | dict[str, Any]:
@@ -2418,7 +2428,10 @@ def build_schematic_from_spec(
             ax, ay = float(p_a["sheetAt"][0]) - cx, float(p_a["sheetAt"][1]) - cy
             bx, by = float(p_b["sheetAt"][0]) - cx, float(p_b["sheetAt"][1]) - cy
             na, nb = str(p_a.get("net") or "").strip(), str(p_b.get("net") or "").strip()
-            want_vert = cur_rot in (90, 270)
+            both_gnd = _is_gnd_down_net(na) and _is_gnd_down_net(nb)
+            both_pwr = _is_power_up_net(na) and _is_power_up_net(nb)
+            # Dual-ground (EMI Y-cap e.g. ETH2_CHS_GND<->GND) and dual-power bridges MUST stay horizontal!
+            want_vert = False if (both_gnd or both_pwr) else (cur_rot in (90, 270))
             is_vert_now = abs(ay - by) > abs(ax - bx) + 1.0
             is_horiz_now = abs(ax - bx) > abs(ay - by) + 1.0
             # Recover native rot=0 pin offsets by inverse-rotating current world offsets by -cur_rot
@@ -2434,7 +2447,9 @@ def build_schematic_from_spec(
             need_fix = (want_vert and not is_vert_now) or ((not want_vert) and not is_horiz_now)
             if want_vert and is_vert_now:
                 # Also verify GND is DOWN (-Y) and POWER is UP (+Y)
-                if (_is_gnd_down_net(na) and ay > by + 1.0) or (_is_gnd_down_net(nb) and by > ay + 1.0):
+                if (_is_gnd_down_net(na) and not _is_gnd_down_net(nb) and ay > by + 1.0) or (
+                    _is_gnd_down_net(nb) and not _is_gnd_down_net(na) and by > ay + 1.0
+                ):
                     need_fix = True
                 elif (_is_power_up_net(na) and not _is_power_up_net(nb) and ay < by - 1.0) or (
                     _is_power_up_net(nb) and not _is_power_up_net(na) and by < ay - 1.0
@@ -2633,7 +2648,7 @@ def build_schematic_from_spec(
             resolved_gutter = (
                 int(raw_gutter)
                 if isinstance(raw_gutter, (int, float))
-                else (0 if (tight_grid and zone_stroke_upper == "SOLID") else 10)
+                else (0 if (tight_grid and zone_stroke_upper == "SOLID") else (30 if tight_grid else 50))
             )
             built_sheet_names = pack_printed_sheets(
                 draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
@@ -2769,6 +2784,7 @@ def build_schematic_from_spec(
         upgrade_bento_dashed=(zone_style == "dashed"),
         layer_count=eff_board_layers,
     )
+    polish_schematic_titles_and_symbol_headers(board_dir)
     labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] else 0
 
     # Persist normalized flat Agent spec inside project directory so `eda_sch_patch` can execute surgical incremental ECOs

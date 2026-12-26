@@ -21,9 +21,9 @@ from typing import Any
 from .carbon_decomposer import carbon_atomic_layout, carbon_atomic_wires
 from .sch_patterns import pattern_block_layout, pattern_block_wires, wire_usblc6_bridge
 
-GND_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VSSA|GND_.*)$", re.IGNORECASE)
+GND_RE = re.compile(r"^(?:GND|VSS|AGND|DGND|PGND|VSSA|AVSS|DVSS|TVSS|GND_.*|.*_GND)$", re.IGNORECASE)
 PWR_RE = re.compile(
-    r"^(?:VPP|VDD|VCC|VIN|VOUT|VBUS|VBAT|AVDD|DVDD|PVDD|VDDA|RAIL_|24V_|5V_|3V3_|1V8_|1V2_|BUS_24V|PROTECTED_24V|WET_24V|COIL_5V|\+?(?:1V[0-9]|1\.[0-9]V|2V[58]|3V[038]|3\.3V|5V|5\.0V|12V|24V)(?:_|$))",
+    r"^(?:VPP|VDD|VCC|VIN|VOUT|VBUS|VBAT|AVDD|DVDD|PVDD|VDDA|AVCC|DVCC|PVCC|VCCA|RAIL_|24V_|5V_|3V3_|1V8_|1V2_|BUS_24V|PROTECTED_24V|WET_24V|COIL_5V|\+?(?:1V[0-9]|1\.[0-9]V|2V[58]|3V[038]|3\.3V|5V|5\.0V|12V|24V)(?:_|$))",
     re.IGNORECASE,
 )
 RETURN_RE = re.compile(r"(?:^|_)(?:GND|VSS|COM|RTN|RETURN)(?:_|$|\d)", re.IGNORECASE)
@@ -2880,9 +2880,71 @@ def carbon_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict[str, tup
     return carbon_atomic_layout(parts)
 
 
+def _dual_esd_has_diagonal_cross(topo: dict[str, Any], points: dict[str, dict[str, Any]]) -> bool:
+    """Return True if any ESD in `dual_esd` has opposite-side same-net pins at mismatched Y (would short in over-top bridge)."""
+    for esd in topo.get("esds") or []:
+        epins = list((points.get(esd) or {}).values())
+        if not epins:
+            continue
+        ecx = float(epins[0]["cx"])
+        by_net: dict[str, list[dict[str, Any]]] = {}
+        for pv in epins:
+            pnet = str(pv.get("net") or "").strip()
+            if _is_conn(pnet) and not _is_gnd(pnet) and not _is_pwr(pnet):
+                by_net.setdefault(pnet.upper(), []).append(pv)
+        for plist in by_net.values():
+            lefts = [p for p in plist if float(p["x"]) < ecx]
+            rights = [p for p in plist if float(p["x"]) >= ecx]
+            if lefts and rights and abs(float(lefts[0]["y"]) - float(rights[-1]["y"])) > 1.0:
+                return True
+    return False
+
+
+def _wire_dual_esd_no_cross(topo: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
+    """Zero-crossing, zero-short horizontal fanout for diagonally-pinned ESD arrays (e.g. SOT-23-6 USBLC6)."""
+    wires: list[Any] = []
+    flags: list[Any] = []
+    ports: list[Any] = []
+    for esd in topo.get("esds") or []:
+        epins = list((points.get(esd) or {}).values())
+        if not epins:
+            continue
+        ecx = float(epins[0]["cx"])
+        left_sigs = [p for p in epins if float(p["x"]) < ecx and _is_conn(str(p.get("net") or "")) and not _is_gnd(str(p.get("net") or "")) and not _is_pwr(str(p.get("net") or ""))]
+        right_sigs = [p for p in epins if float(p["x"]) >= ecx and _is_conn(str(p.get("net") or "")) and not _is_gnd(str(p.get("net") or "")) and not _is_pwr(str(p.get("net") or ""))]
+        max_l_lbl = max((len(str(p["net"]).strip()) for p in left_sigs), default=8)
+        max_r_lbl = max((len(str(p["net"]).strip()) for p in right_sigs), default=8)
+        for p in epins:
+            pnet = str(p.get("net") or "").strip()
+            if not _is_conn(pnet):
+                continue
+            px, py = float(p["x"]), float(p["y"])
+            side = -1.0 if px < ecx else 1.0
+            p_dx = -1 if side < 0 else 1
+            if _is_gnd(pnet):
+                reach = round((25.0 + 26.0 + max_l_lbl * 6.8 + 20.0) / 10.0) * 10.0 if side < 0 else round((25.0 + 26.0 + max_r_lbl * 6.8 + 20.0) / 10.0) * 10.0
+                ox = round((px + side * reach) / 10.0) * 10.0
+                oy = round((py - 20.0) / 10.0) * 10.0
+                wires.append((pnet, [(px, py), (ox, py), (ox, oy)]))
+                flags.append((pnet, (ox, oy), "down"))
+            elif _is_pwr(pnet):
+                reach = round((25.0 + 26.0 + max_r_lbl * 6.8 + 20.0) / 10.0) * 10.0 if side > 0 else round((25.0 + 26.0 + max_l_lbl * 6.8 + 20.0) / 10.0) * 10.0
+                ox = round((px + side * reach) / 10.0) * 10.0
+                oy = round((py + 20.0) / 10.0) * 10.0
+                wires.append((pnet, [(px, py), (ox, py), (ox, oy)]))
+                flags.append((pnet, (ox, oy), "up"))
+            else:
+                tx = round((px + side * 25.0) / 5.0) * 5.0
+                wires.append((pnet, [(px, py), (tx, py)]))
+                ports.append((pnet, (tx, py), "BI", p_dx))
+    return wires, flags, ports
+
+
 def carbon_block_wires(topo: dict[str, Any], points: dict[str, dict[str, Any]]) -> tuple[list, list, list]:
     """Emit collision-free direct wires, flags, and Off-Page Connectors for a Carbon subcircuit."""
     kind = topo["kind"]
+    if kind == "dual_esd" and _dual_esd_has_diagonal_cross(topo, points):
+        return _wire_dual_esd_no_cross(topo, points)
     pat_res = pattern_block_wires(topo, points)
     if pat_res is not None:
         return pat_res
