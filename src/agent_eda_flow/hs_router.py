@@ -413,6 +413,7 @@ class _ObstacleContext:
         edge_inset_mil: float = 18.0,
     ) -> None:
         self.pcb = pcb
+        self.all_cu_layers: tuple[int, ...] = tuple(active_copper_layers(pcb)) or (1, 2)
         self.all_pads: list[PcbPad] = [p for c in pcb.components.values() for p in c.pads]
         self.tracks: list[TrackSpec] = list(tracks)
         self.vias: list[ViaSpec] = list(vias)
@@ -425,6 +426,7 @@ class _ObstacleContext:
         self.BUCKET = 150.0
         self.pad_buckets: dict[tuple[int, int], list[PcbPad]] = {}
         self.trk_buckets: dict[tuple[int, int, int], list[TrackSpec]] = {}
+        self.active_trk_layers: set[int] = set()
         self.via_buckets: dict[tuple[int, int], list[tuple[float, float, float, float, str]]] = {}
         self._build_index()
 
@@ -445,6 +447,7 @@ class _ObstacleContext:
             self.index_via(fv.x, fv.y, max(fv.via_d, fv.hole_d), fv.hole_d, fv.net)
 
     def index_track(self, t: TrackSpec) -> None:
+        self.active_trk_layers.add(t.layer_id)
         m = t.width / 2.0 + 30.0
         for ix in self._brange(min(t.x1, t.x2) - m, max(t.x1, t.x2) + m):
             for iy in self._brange(min(t.y1, t.y2) - m, max(t.y1, t.y2) + m):
@@ -586,12 +589,20 @@ class _ObstacleContext:
                     req = 5.0 if p.net in p_own else clr
                     if d_edge < req:
                         return False
-                for lid in layers:
-                    for t in self.trk_buckets.get((lid, cix + dix, ciy + diy), ()):
-                        if t.net in own_nets:
-                            continue
-                        if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) < vr + t.width / 2.0 + clr:
-                            return False
+                if vr + clr > 28.0:
+                    for lid in self.active_trk_layers:
+                        for t in self.trk_buckets.get((lid, cix + dix, ciy + diy), ()):
+                            if t.net in own_nets:
+                                continue
+                            if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) < vr + t.width / 2.0 + clr:
+                                return False
+        if vr + clr <= 28.0:
+            for lid in self.active_trk_layers:
+                for t in self.trk_buckets.get((lid, cix, ciy), ()):
+                    if t.net in own_nets:
+                        continue
+                    if _seg_to_point_dist(t.x1, t.y1, t.x2, t.y2, vx, vy) < vr + t.width / 2.0 + clr:
+                        return False
         return True
 
 
@@ -1413,31 +1424,61 @@ def plan_bga_diff_pair_perimeter_portal(
     trunk_env = 2.0 * float(trunk_w) + float(trunk_gap)
     needs_neck = trunk_env > inter_via_gap - 0.1
 
-    # If the pair starts on raw inner BGA balls without vias yet, require layer 12 via portals OR drop VIPPO vias
+    # Reuse any existing same-net VIPPO/dogbone via already present in `obs.vias` at/adjacent to
+    # `p_pos` / `p_neg` inside the BGA (skipping L1 `seg_clear` collisions against adjacent balls!),
+    # and independently synthesize a VIPPO via ONLY for a leg that still lacks one.
+    def _reuse_existing_bga_via(pad_i: PcbPad, net_i: str) -> PcbPad:
+        if pad_i.layer_id == 12:
+            return pad_i
+        best_v: tuple[float, ViaSpec] | None = None
+        for ev in obs.vias:
+            if ev.net != net_i:
+                continue
+            dv = math.hypot(ev.x - pad_i.x, ev.y - pad_i.y)
+            if dv <= p_mil * 0.85 and (best_v is None or dv < best_v[0]):
+                best_v = (dv, ev)
+        if best_v is not None:
+            vv = best_v[1]
+            return PcbPad(
+                num=f"{pad_i.num}_V",
+                elem_id=f"{pad_i.elem_id}_V",
+                net=net_i,
+                layer_id=12,
+                x=vv.x,
+                y=vv.y,
+                width=vv.via_d,
+                height=vv.via_d,
+                hole_d=vv.hole_d,
+            )
+        return pad_i
+
+    p_pos = _reuse_existing_bga_via(p_pos, pos_net)
+    p_neg = _reuse_existing_bga_via(p_neg, neg_net)
+
     extra_vias: list[ViaSpec] = []
     if p_pos.layer_id != 12 or p_neg.layer_id != 12:
-        if not needs_neck:
-            return None
-        # Only synthesize VIPPO via portals when both balls lie strictly inside BGA bbox and via_clear passes
-        if not (
-            bx0 - 2.0 <= p_pos.x <= bx1 + 2.0
-            and by0 - 2.0 <= p_pos.y <= by1 + 2.0
-            and bx0 - 2.0 <= p_neg.x <= bx1 + 2.0
-            and by0 - 2.0 <= p_neg.y <= by1 + 2.0
-        ):
+        has_one_via = (p_pos.layer_id == 12) or (p_neg.layer_id == 12)
+        if not needs_neck and not has_one_via:
             return None
         own_v = {pos_net, neg_net}
-        if not (
-            obs.via_clear(p_pos.x, p_pos.y, via_od, via_drill, own_v, clr=max(2.0, fab_clr - 0.5), layers=inner_lids)
-            and obs.via_clear(p_neg.x, p_neg.y, via_od, via_drill, own_v, clr=max(2.0, fab_clr - 0.5), layers=inner_lids)
-        ):
-            return None
         if math.hypot(p_pos.x - p_neg.x, p_pos.y - p_neg.y) < via_od + 2.0:
             return None
-        extra_vias = [
-            ViaSpec(pos_net, round(p_pos.x, 3), round(p_pos.y, 3), via_od, via_drill, True),
-            ViaSpec(neg_net, round(p_neg.x, 3), round(p_neg.y, 3), via_od, via_drill, True),
-        ]
+        for leg_pad, leg_net in ((p_pos, pos_net), (p_neg, neg_net)):
+            if leg_pad.layer_id == 12:
+                continue
+            if not (bx0 - 2.0 <= leg_pad.x <= bx1 + 2.0 and by0 - 2.0 <= leg_pad.y <= by1 + 2.0):
+                return None
+            if not obs.via_clear(
+                leg_pad.x,
+                leg_pad.y,
+                via_od,
+                via_drill,
+                own_v,
+                clr=max(2.0, fab_clr - 0.5),
+                layers=inner_lids,
+            ):
+                return None
+            extra_vias.append(ViaSpec(leg_net, round(leg_pad.x, 3), round(leg_pad.y, 3), via_od, via_drill, True))
 
     # Exact safe neck-down width inside the `11.59 mil` inter-via alley
     max_alley_w = max(3.5, round(inter_via_gap - 2.0 * fab_clr - 0.15, 2))
@@ -1498,12 +1539,15 @@ def plan_bga_diff_pair_perimeter_portal(
     else:
         edge_dirs = sorted(raw_edges, key=lambda it: it[0])
 
+    chamf_alley = round(min(4.5, hp_mil * 0.35), 3) if p_mil >= 23.0 else round(min(2.0, hp_mil * 0.2), 3)
     best_esc: tuple[float, dict[str, Any]] | None = None
     for lid_idx, lid_b in enumerate(inner_lids):
         for _edist, (ux, uy), target_axis, edge_label in edge_dirs[:3]:
             tx, ty = -uy, ux
             is_h = abs(ux) > 0.5
             mid_coords = y_mids if is_h else x_mids
+            perp_coords = x_mids if is_h else y_mids
+            ax_dir = ux if is_h else uy
 
             want_p_gt_n: bool | None = None
             if dest_p_xy is not None and dest_n_xy is not None:
@@ -1518,8 +1562,8 @@ def plan_bga_diff_pair_perimeter_portal(
 
             # Build adjacent midpoint-channel pairs `(ch_p, ch_n)` (separated by ~1 * pitch_mil so P & N
             # run shoulder-to-shoulder through neighboring 11.59 mil alleys with matched escape lengths!)
-            p_mids_near = sorted(mid_coords, key=lambda m: abs(m - p_lat))[:5] if mid_coords else [round(p_lat + hp_mil, 3), round(p_lat - hp_mil, 3)]
-            n_mids_near = sorted(mid_coords, key=lambda m: abs(m - n_lat))[:5] if mid_coords else [round(n_lat + hp_mil, 3), round(n_lat - hp_mil, 3)]
+            p_mids_near = sorted(mid_coords, key=lambda m: abs(m - p_lat))[:7] if mid_coords else [round(p_lat + hp_mil, 3), round(p_lat - hp_mil, 3)]
+            n_mids_near = sorted(mid_coords, key=lambda m: abs(m - n_lat))[:7] if mid_coords else [round(n_lat + hp_mil, 3), round(n_lat - hp_mil, 3)]
             if all(abs(m - p_lat) > 1.0 for m in p_mids_near):
                 p_mids_near.append(round(p_lat, 3))
             if all(abs(m - n_lat) > 1.0 for m in n_mids_near):
@@ -1542,37 +1586,79 @@ def plan_bga_diff_pair_perimeter_portal(
                     chan_pairs.append((adj_pen + pol_pen + shift_pen, ch_p, ch_n))
             chan_pairs.sort(key=lambda z: z[0])
 
-            for _cp_sc, ch_p, ch_n in chan_pairs[:16]:
+            for _cp_sc, ch_p, ch_n in chan_pairs[:20]:
                 legs_pts: list[tuple[list[tuple[float, float]], tuple[float, float]]] = []
                 valid_legs = True
                 for v_pad, v_ax, v_lat, ch_c in (
                     (p_pos, p_ax, p_lat, ch_p),
                     (p_neg, n_ax, n_lat, ch_n),
                 ):
-                    st_d = abs(ch_c - v_lat)
+                    lat_delta = ch_c - v_lat
+                    st_d = abs(lat_delta)
+                    cand_leg_polys: list[tuple[list[tuple[float, float]], tuple[float, float]]] = []
+
+                    # Path A: direct 45° step into adjacent midpoint channel + straight out
                     if is_h:
                         p_mid = (round(v_ax + ux * st_d, 3), round(ch_c, 3))
                         p_end = (target_axis, round(ch_c, 3))
-                        if (p_end[0] - p_mid[0]) * ux < -0.5:
-                            valid_legs = False
-                            break
+                        if (p_end[0] - p_mid[0]) * ux >= -0.5:
+                            cand_leg_polys.append((_merge_collinear([(round(v_pad.x, 3), round(v_pad.y, 3)), p_mid, p_end]), p_end))
                     else:
                         p_mid = (round(ch_c, 3), round(v_ax + uy * st_d, 3))
                         p_end = (round(ch_c, 3), target_axis)
-                        if (p_end[1] - p_mid[1]) * uy < -0.5:
-                            valid_legs = False
+                        if (p_end[1] - p_mid[1]) * uy >= -0.5:
+                            cand_leg_polys.append((_merge_collinear([(round(v_pad.x, 3), round(v_pad.y, 3)), p_mid, p_end]), p_end))
+
+                    # Path B: 45°-chamfered alley-hop for `> 0.65 * pitch` lateral shift inside dense VIPPO arrays
+                    if st_d > 0.65 * p_mil and perp_coords:
+                        sgn_l = 1.0 if lat_delta > 0.0 else -1.0
+                        ax_mids_n = sorted(
+                            perp_coords,
+                            key=lambda am: (0 if (am - v_ax) * ax_dir >= 0.0 else 1, abs(am - (v_ax + ax_dir * hp_mil))),
+                        )[:4]
+                        for ax_m in ax_mids_n:
+                            d_ax_s = abs(ax_m - v_ax)
+                            if d_ax_s > 0.85 * p_mil or (target_axis - ax_m) * ax_dir < chamf_alley + 2.0:
+                                continue
+                            lat_ent = round(v_lat + sgn_l * d_ax_s, 3)
+                            if (ch_c - lat_ent) * sgn_l < -0.5:
+                                continue
+                            c_u = min(chamf_alley, max(0.0, abs(ch_c - lat_ent) - 0.5))
+                            lat_t = round(ch_c - sgn_l * c_u, 3)
+                            ax_t = round(ax_m + ax_dir * c_u, 3)
+                            if is_h:
+                                poly_b = _merge_collinear([
+                                    (round(v_pad.x, 3), round(v_pad.y, 3)),
+                                    (round(ax_m, 3), lat_ent),
+                                    (round(ax_m, 3), lat_t),
+                                    (ax_t, round(ch_c, 3)),
+                                    (target_axis, round(ch_c, 3)),
+                                ])
+                                cand_leg_polys.append((poly_b, (target_axis, round(ch_c, 3))))
+                            else:
+                                poly_b = _merge_collinear([
+                                    (round(v_pad.x, 3), round(v_pad.y, 3)),
+                                    (lat_ent, round(ax_m, 3)),
+                                    (lat_t, round(ax_m, 3)),
+                                    (round(ch_c, 3), ax_t),
+                                    (round(ch_c, 3), target_axis),
+                                ])
+                                cand_leg_polys.append((poly_b, (round(ch_c, 3), target_axis)))
+
+                    found_leg_p: tuple[list[tuple[float, float]], tuple[float, float]] | None = None
+                    for pts_l, end_l in cand_leg_polys:
+                        if len(pts_l) < 2:
+                            continue
+                        if all(
+                            obs.seg_clear(a[0], a[1], b[0], b[1], lid_b, w_esc, own_p, clr=fab_clr, pad_clr=fab_clr, via_clr=fab_clr)
+                            for a, b in zip(pts_l, pts_l[1:], strict=False)
+                        ):
+                            found_leg_p = (pts_l, end_l)
                             break
-                    pts_l = _merge_collinear([(round(v_pad.x, 3), round(v_pad.y, 3)), p_mid, p_end])
-                    if len(pts_l) < 2:
+                    if found_leg_p is None:
                         valid_legs = False
                         break
-                    if not all(
-                        obs.seg_clear(a[0], a[1], b[0], b[1], lid_b, w_esc, own_p, clr=fab_clr, pad_clr=fab_clr, via_clr=fab_clr)
-                        for a, b in zip(pts_l, pts_l[1:], strict=False)
-                    ):
-                        valid_legs = False
-                        break
-                    legs_pts.append((pts_l, p_end))
+                    legs_pts.append(found_leg_p)
                 if not valid_legs or len(legs_pts) != 2:
                     continue
 
@@ -2013,11 +2099,12 @@ def route_coupled_diff_pairs(
                 p_out_p = _resolve_bga_portal_pad(nd.pos_out, spec.pos_net, allowed_l_set)
                 p_out_n = _resolve_bga_portal_pad(nd.neg_out, spec.neg_net, allowed_l_set)
 
-                # Deep Ring-1/2+ BGA VIPPO/dogbone pair relay (`S2 P0-4`): when coupled trunk `2*w + gap > inter_via_gap`
-                # inside a dense 0.65 mm BGA array, deterministically escape both traces through adjacent `11.59 mil`
-                # midpoint channels to the BGA perimeter, then launch full-width coupled centerline A* from the perimeter!
+                # Deep Ring-1/2+ BGA VIPPO/dogbone pair relay (`S2 P0-4`): when either leg has an inner VIPPO via
+                # (including mixed Ring-0/Ring-1 pairs!) or coupled trunk `2*w + gap > inter_via_gap` inside a dense
+                # 0.65 mm BGA array, deterministically escape both traces through adjacent `11.59 mil` midpoint
+                # channels to the BGA perimeter, then launch full-width coupled centerline A* from the perimeter!
                 if nd.label in bga_by_des and (
-                    (p_out_p.layer_id == 12 and p_out_n.layer_id == 12)
+                    (p_out_p.layer_id == 12 or p_out_n.layer_id == 12)
                     or (
                         is_6plus
                         and inner_allowed_l
@@ -2031,11 +2118,15 @@ def route_coupled_diff_pairs(
                     adj_nd = chain_nodes[ni + 1] if ni + 1 < len(chain_nodes) else (chain_nodes[ni - 1] if ni > 0 else None)
                     dest_p_xy = (adj_nd.pos_in.x, adj_nd.pos_in.y) if adj_nd is not None else None
                     dest_n_xy = (adj_nd.neg_in.x, adj_nd.neg_in.y) if adj_nd is not None else None
+                    # If one leg got an outer `_E` stub outside BGA bbox while its mate has a VIPPO via,
+                    # feed the raw BGA ball (`nd.pos_out` / `nd.neg_out`) so it upgrades cleanly to VIPPO!
+                    esc_in_p = p_out_p if p_out_p.layer_id == 12 else nd.pos_out
+                    esc_in_n = p_out_n if p_out_n.layer_id == 12 else nd.neg_out
                     perim_portal = plan_bga_diff_pair_perimeter_portal(
                         bga_by_des[nd.label],
                         obs,
-                        p_out_p,
-                        p_out_n,
+                        esc_in_p,
+                        esc_in_n,
                         spec.pos_net,
                         spec.neg_net,
                         esc_lids,
@@ -2467,10 +2558,14 @@ def route_coupled_diff_pairs(
                 w_end_stub = w_neck if fine_b else w
 
                 # Honor Agent's declared inner layers (L3=16, L4=17, L6=19, etc.) as clean stripline highways!
-                # For long multi-hop or BGA->ESD runs, try rotated inner stripline layer cleanly alongside same-layer L1!
+                # Scale A* grid with hop length so long cross-board 12L diff pairs (> 1000 mil) solve in < 0.5s
+                # instead of burning the 5s per-pair budget on a 10 mil fine grid!
                 hop_dist = math.hypot(mid_b[0] - mid_a[0], mid_b[1] - mid_a[1])
                 layer_attempts: list[tuple[tuple[int, ...], float, int | None, float, float]] = []
-                grid_base = 10.0 if is_6plus else 18.0
+                if is_6plus:
+                    grid_base = 10.0 if hop_dist <= 550.0 else (16.0 if hop_dist <= 1250.0 else 20.0)
+                else:
+                    grid_base = 18.0
                 pref_inner_first = bool(
                     (spec.layers and spec.layers[0] >= 15 and spec.layers[0] in allowed_l)
                     or (is_6plus and inner_allowed_l and hop_dist >= 320.0 and (hop_idx in shunt_out_dir or (hop_idx + 1) in shunt_out_dir))
@@ -2493,14 +2588,23 @@ def route_coupled_diff_pairs(
                     layer_attempts.append((allowed_l, 85.0, None, vd_pair_env, max(8.0, grid_base - 2.0)))
                 # Polarity-inversion inner-layer swap bridge: when `sa_lid == sb_lid` and `(pa_pos-pa_neg)` has
                 # opposite handedness to `(pb_pos-pb_neg)` across the hop vector, no straight planar route can avoid
-                # crossing; add a low-via-penalty `prefer_layer=l_in` attempt so A* dips to an inner layer to swap cleanly!
+                # crossing; add a low-via-penalty `prefer_layer=l_in` attempt (strictly `l_in != sa_lid`!) so A*
+                # dips to an alternate inner layer to swap cleanly! If either endpoint is layer-12 (THT/`_GV`),
+                # land directly on `l_in` with only ONE via pair!
+                goal_lid_override_map: dict[int, int] = {}
                 if sa_lid == sb_lid and inner_allowed_l:
                     hvx, hvy = mid_b[0] - mid_a[0], mid_b[1] - mid_a[1]
                     ca_hand = hvx * (pa_pos.y - pa_neg.y) - hvy * (pa_pos.x - pa_neg.x)
                     cb_hand = hvx * (pb_pos.y - pb_neg.y) - hvy * (pb_pos.x - pb_neg.x)
                     if ca_hand * cb_hand < -1e-2:
-                        for l_in in inner_allowed_l[:2]:
+                        alt_swap_lids = [l_in for l_in in inner_allowed_l if l_in != sa_lid]
+                        if not alt_swap_lids:
+                            alt_swap_lids = [l_in for l_in in allowed_l if l_in != sa_lid]
+                        for l_in in alt_swap_lids[:2]:
+                            idx_att = len(layer_attempts)
                             layer_attempts.append((tuple(dict.fromkeys([sa_lid, l_in])), 3.0, l_in, vd, max(8.0, grid_base - 2.0)))
+                            if pb_pos.layer_id == 12 and pb_neg.layer_id == 12:
+                                goal_lid_override_map[idx_att] = l_in
 
                 hop_accepted: tuple[list[TrackSpec], list[ViaSpec]] | None = None
                 # Fast direct same-layer octilinear centerline attempt for close hops (e.g. ESD <-> FPC connector <= 260 mil!)
@@ -2519,23 +2623,29 @@ def route_coupled_diff_pairs(
                         if len(d_pts) >= 2:
                             direct_chains.append(((sa_lid,), [(sa_lid, pt[0], pt[1]) for pt in d_pts]))
 
-                attempts_iter: list[tuple[tuple[int, ...], float, int | None, float, float, list[tuple[int, float, float]] | None]] = [
-                    (l_d, 0.0, None, vd, grid_base, ch_d) for l_d, ch_d in direct_chains
-                ] + [(l_try, v_pen, pref_l, vd_try, gm_try, None) for l_try, v_pen, pref_l, vd_try, gm_try in layer_attempts]
+                attempts_iter: list[tuple[tuple[int, ...], float, int | None, float, float, list[tuple[int, float, float]] | None, int]] = [
+                    (l_d, 0.0, None, vd, grid_base, ch_d, sb_lid) for l_d, ch_d in direct_chains
+                ] + [
+                    (l_try, v_pen, pref_l, vd_try, gm_try, None, goal_lid_override_map.get(la_i, sb_lid))
+                    for la_i, (l_try, v_pen, pref_l, vd_try, gm_try) in enumerate(layer_attempts)
+                ]
 
-                for l_try, v_pen, pref_l, vd_try, gm_try, prebuilt_chain in attempts_iter:
-                    if monotonic() >= pair_deadline:
+                for att_i, (l_try, v_pen, pref_l, vd_try, gm_try, prebuilt_chain, eff_sb_lid) in enumerate(attempts_iter):
+                    now_att = monotonic()
+                    if now_att >= pair_deadline:
                         last_fail_reason = "pair_timeout_budget_reached"
                         break
                     if prebuilt_chain is not None:
                         chain = prebuilt_chain
                     else:
+                        rem_atts = max(1, len(attempts_iter) - att_i)
+                        att_slice = max(0.75, (pair_deadline - now_att) / rem_atts * 1.35)
                         chain = _route_bundle_centerline_astar(
                             obs,
                             s_xy,
                             t_xy,
                             sa_lid,
-                            sb_lid,
+                            eff_sb_lid,
                             allowed_layers=l_try,
                             bundle_width=2.0 * w + gap + (2.0 if is_6plus else 3.0),
                             own_nets=own_pair,
@@ -2546,7 +2656,7 @@ def route_coupled_diff_pairs(
                             via_penalty=v_pen,
                             max_expansions=6000,
                             prefer_layer=pref_l,
-                            deadline=pair_deadline,
+                            deadline=min(pair_deadline, now_att + att_slice),
                             avoid_own_pads=True,
                             init_dir=(s_ux, s_uy) if (abs(s_ux) > 0.5 or abs(s_uy) > 0.5) else None,
                         )
@@ -2614,7 +2724,7 @@ def route_coupled_diff_pairs(
                                     # Short run ending at an early via transition: keep strictly forward without overshooting via!
                                     layer_runs[0] = (sa_lid, _merge_collinear([s_neck, *_octilinear_bridge(s_neck, r0_pts[0], straight_first=True)[1:], *r0_pts[1:]]))
                                 break
-                    if prebuilt_chain is None and layer_runs and layer_runs[-1][0] == sb_lid and (abs(t_ux) > 0.5 or abs(t_uy) > 0.5):
+                    if prebuilt_chain is None and layer_runs and layer_runs[-1][0] == eff_sb_lid and (abs(t_ux) > 0.5 or abs(t_uy) > 0.5):
                         min_stem_safe = max(12.0, hp + 5.0)
                         stem_cands_t = (max(16.0, hp * 2.1), min_stem_safe) if pb_pos.num.endswith(("_G", "_GV")) else (max(14.0, min_stem_safe), min_stem_safe)
                         chk_w_t = (2.0 * w_end_stub + fab_clearance_mil) if fine_b else (2.0 * w + gap)
@@ -2622,7 +2732,7 @@ def route_coupled_diff_pairs(
                         for stem_len_t in stem_cands_t:
                             t_run1 = (round(t_neck[0] + t_ux * stem_len_t, 2), round(t_neck[1] + t_uy * stem_len_t, 2))
                             rl_pts = list(layer_runs[-1][1])
-                            if not obs.seg_clear(t_neck[0], t_neck[1], t_run1[0], t_run1[1], sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()):
+                            if not obs.seg_clear(t_neck[0], t_neck[1], t_run1[0], t_run1[1], eff_sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()):
                                 continue
                             while len(rl_pts) > 1 and ((rl_pts[-1][0] - t_run1[0]) * t_ux + (rl_pts[-1][1] - t_run1[1]) * t_uy) < 2.0:
                                 rl_pts.pop()
@@ -2631,18 +2741,18 @@ def route_coupled_diff_pairs(
                             if b_L1 > 1.0 and (b_dx1 * t_ux + b_dy1 * t_uy) / b_L1 < -0.1:
                                 continue
                             br_t0 = _octilinear_bridge(rl_pts[-1], t_run1, straight_first=True)
-                            if not all(obs.seg_clear(a[0], a[1], b[0], b[1], sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()) for a, b in zip(br_t0, br_t0[1:], strict=False)):
+                            if not all(obs.seg_clear(a[0], a[1], b[0], b[1], eff_sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()) for a, b in zip(br_t0, br_t0[1:], strict=False)):
                                 br_t0 = _octilinear_bridge(rl_pts[-1], t_run1, straight_first=False)
-                                if not all(obs.seg_clear(a[0], a[1], b[0], b[1], sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()) for a, b in zip(br_t0, br_t0[1:], strict=False)):
+                                if not all(obs.seg_clear(a[0], a[1], b[0], b[1], eff_sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()) for a, b in zip(br_t0, br_t0[1:], strict=False)):
                                     continue
-                            layer_runs[-1] = (sb_lid, _merge_collinear([*rl_pts[:-1], *br_t0, t_neck]))
+                            layer_runs[-1] = (eff_sb_lid, _merge_collinear([*rl_pts[:-1], *br_t0, t_neck]))
                             stem_ok_t = True
                             break
                         if not stem_ok_t:
                             rl_pts = list(layer_runs[-1][1])
                             for stem_len_t in (max(14.0, min_stem_safe), min_stem_safe):
                                 t_run1 = (round(t_neck[0] + t_ux * stem_len_t, 2), round(t_neck[1] + t_uy * stem_len_t, 2))
-                                if not obs.seg_clear(t_neck[0], t_neck[1], t_run1[0], t_run1[1], sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()):
+                                if not obs.seg_clear(t_neck[0], t_neck[1], t_run1[0], t_run1[1], eff_sb_lid, chk_w_t, own_pair, clr=fab_clearance_mil, pad_own_nets=set()):
                                     continue
                                 k_join = len(rl_pts) - 1
                                 for ki in range(len(rl_pts) - 1, -1, -1):
@@ -2651,7 +2761,7 @@ def route_coupled_diff_pairs(
                                         k_join = ki
                                         break
                                 br_turn = _octilinear_bridge(rl_pts[k_join], t_run1, straight_first=True)
-                                layer_runs[-1] = (sb_lid, _merge_collinear([*rl_pts[:k_join], *br_turn, t_neck]))
+                                layer_runs[-1] = (eff_sb_lid, _merge_collinear([*rl_pts[:k_join], *br_turn, t_neck]))
                                 break
 
                     run_twins: list[tuple[int, list[tuple[float, float]], list[tuple[float, float]]]] = []
@@ -2660,7 +2770,7 @@ def route_coupled_diff_pairs(
                         if len(r_clean) < 2:
                             continue
                         run_twins.append((lid_r, _offset_polyline(r_clean, +hp), _offset_polyline(r_clean, -hp)))
-                    if not run_twins or run_twins[0][0] != sa_lid or run_twins[-1][0] != sb_lid:
+                    if not run_twins or run_twins[0][0] != sa_lid or run_twins[-1][0] != eff_sb_lid:
                         continue
 
                     # Test natural polarity first, then swapped polarity if natural creates an end-stub cross
@@ -2841,8 +2951,10 @@ def route_coupled_diff_pairs(
                                 d_via_direct = math.hypot(prev_pos_end[0] - pts_pos[0][0], prev_pos_end[1] - pts_pos[0][1]) + math.hypot(prev_neg_end[0] - pts_neg[0][0], prev_neg_end[1] - pts_neg[0][1])
                                 d_via_cross = math.hypot(prev_pos_end[0] - pts_neg[0][0], prev_pos_end[1] - pts_neg[0][1]) + math.hypot(prev_neg_end[0] - pts_pos[0][0], prev_neg_end[1] - pts_pos[0][1])
                                 swap_here = d_via_cross < d_via_direct - 1.0
-                                prev_pos_segs = [t for t in hop_tracks if t.layer_id == prev_lid and t.net == spec.pos_net]
-                                prev_neg_segs = [t for t in hop_tracks if t.layer_id == prev_lid and t.net == spec.neg_net]
+                                prev_pos_segs = [t for t in (*pair_tracks_cand, *hop_tracks) if t.layer_id == prev_lid and t.net == spec.pos_net]
+                                prev_neg_segs = [t for t in (*pair_tracks_cand, *hop_tracks) if t.layer_id == prev_lid and t.net == spec.neg_net]
+                                all_cand_pos_segs = [t for t in pair_tracks_cand if t.net == spec.pos_net]
+                                all_cand_neg_segs = [t for t in pair_tracks_cand if t.net == spec.neg_net]
                                 chosen_via_pack: tuple[
                                     tuple[float, float], tuple[float, float],
                                     list[tuple[float, float]], list[tuple[float, float]],
@@ -2896,23 +3008,40 @@ def route_coupled_diff_pairs(
                                         tn_last = hop_tracks[prev_last_n]
                                         lp_last = math.hypot(tp_last.x2 - tp_last.x1, tp_last.y2 - tp_last.y1)
                                         ln_last = math.hypot(tn_last.x2 - tn_last.x1, tn_last.y2 - tn_last.y1)
-                                        if lp_last >= swap_step + 24.0 and ln_last >= swap_step + 24.0:
+                                        if lp_last >= swap_step + 14.0 and ln_last >= swap_step + 14.0:
                                             up_x, up_y = (tp_last.x2 - tp_last.x1) / lp_last, (tp_last.y2 - tp_last.y1) / lp_last
                                             un_x, un_y = (tn_last.x2 - tn_last.x1) / ln_last, (tn_last.y2 - tn_last.y1) / ln_last
-                                            if (up_x * tx_v + up_y * ty_v) > 0.95 and (un_x * tx_v + un_y * ty_v) > 0.95:
+                                            if (up_x * un_x + up_y * un_y) > 0.95:
                                                 prev_straight_len = min(lp_last, ln_last)
+                                                if (up_x * tx_v + up_y * ty_v) <= 0.95:
+                                                    # Also allow backing swap vias along incoming diagonal/turned straight approach!
+                                                    unx_a, uny_a = -up_y, up_x
+                                                    if (prev_pos_end[0] - prev_neg_end[0]) * unx_a + (prev_pos_end[1] - prev_neg_end[1]) * uny_a < 0.0:
+                                                        unx_a, uny_a = -unx_a, -uny_a
+                                                    axis_modes.append((up_x, up_y, unx_a, uny_a, False))
                                     chosen_trim_prev = 0.0
+                                    min_next_poly_len = min(_polyline_length(pts_pos), _polyline_length(pts_neg))
                                     for ax_tx, ax_ty, ax_nx, ax_ny, can_trim_next in axis_modes:
-                                        s_lat = max(hp + 3.5, 11.5)
+                                        s_lat = max(hp + 3.5, vd * 0.5 + w * 0.5 + fab_clearance_mil + 2.5, 11.5)
                                         for lat_sw in (0.0, 18.0, -18.0, 36.0, -36.0):
                                             for side_s in (-1.0, 1.0):
-                                                da_list_base = [10.0, 18.0, 4.0, 28.0, 42.0] if can_trim_next else [8.0, 16.0, 26.0]
-                                                if ax_tx == tx_v and ax_ty == ty_v and prev_straight_len >= swap_step + 24.0:
-                                                    da_list_base.extend([-swap_step - 8.0, -swap_step - 20.0, -swap_step - 36.0])
+                                                # Prefer backing swap vias cleanly along the incoming straight highway
+                                                # FIRST so short final L1 landing runs never force backward fold-overs!
+                                                da_list_base: list[float] = []
+                                                if ax_tx == tx_v and ax_ty == ty_v and prev_straight_len >= swap_step + 14.0:
+                                                    for back_extra in (8.0, 20.0, 36.0, 56.0, 80.0):
+                                                        if swap_step + back_extra + 6.0 <= prev_straight_len - 8.0:
+                                                            da_list_base.append(-swap_step - back_extra)
+                                                    if 0.5 * swap_step + 6.0 <= min_next_poly_len - 2.0:
+                                                        da_list_base.append(round(-0.5 * swap_step, 2))
+                                                da_list_base.extend([10.0, 18.0, 4.0, 28.0, 42.0] if can_trim_next else [8.0, 16.0, 26.0])
                                                 for d_a in da_list_base:
                                                     d_b = d_a + swap_step
                                                     trim_prev_cand = max(0.0, -d_a + 6.0) if d_a < 0.0 else 0.0
-                                                    if trim_prev_cand > prev_straight_len - 10.0:
+                                                    if trim_prev_cand > prev_straight_len - 8.0:
+                                                        continue
+                                                    trim_d = (d_b + 6.0) if (can_trim_next and d_b > 0.0) else 0.0
+                                                    if trim_d > 0.0 and trim_d >= min_next_poly_len - 2.0:
                                                         continue
                                                     v_early = (round(mx_v + ax_tx * d_a + ax_nx * (side_s * s_lat + lat_sw), 2), round(my_v + ax_ty * d_a + ax_ny * (side_s * s_lat + lat_sw), 2))
                                                     v_late = (round(mx_v + ax_tx * d_b + ax_nx * (side_s * s_lat + lat_sw), 2), round(my_v + ax_ty * d_b + ax_ny * (side_s * s_lat + lat_sw), 2))
@@ -2927,7 +3056,6 @@ def route_coupled_diff_pairs(
                                                         for pv in (*pair_vias_cand, *hop_vias)
                                                     ):
                                                         continue
-                                                    trim_d = (d_b + 6.0) if (can_trim_next and d_b > 0.0) else 0.0
                                                     pts_p_use = _trim_poly_prefix(pts_pos, trim_d)
                                                     pts_n_use = _trim_poly_prefix(pts_neg, trim_d)
                                                     start_p_sw = (round(prev_pos_end[0] - tx_v * trim_prev_cand, 3), round(prev_pos_end[1] - ty_v * trim_prev_cand, 3)) if trim_prev_cand > 0 else prev_pos_end
@@ -2950,7 +3078,7 @@ def route_coupled_diff_pairs(
                                                             if not obs.seg_clear(a1[0], a1[1], b1[0], b1[1], lid_s, w, own_pair, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr):
                                                                 sw_ok = False
                                                                 break
-                                                            if _seg_to_point_dist(a1[0], a1[1], b1[0], b1[1], cn[0], cn[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil - 0.1:
+                                                            if _seg_to_point_dist(a1[0], a1[1], b1[0], b1[1], cn[0], cn[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1:
                                                                 sw_ok = False
                                                                 break
                                                             for a2, b2 in zip(segs_n, segs_n[1:], strict=False):
@@ -2965,7 +3093,7 @@ def route_coupled_diff_pairs(
                                                             if not obs.seg_clear(a2[0], a2[1], b2[0], b2[1], lid_s, w, own_pair, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr):
                                                                 sw_ok = False
                                                                 break
-                                                            if _seg_to_point_dist(a2[0], a2[1], b2[0], b2[1], cp[0], cp[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil - 0.1:
+                                                            if _seg_to_point_dist(a2[0], a2[1], b2[0], b2[1], cp[0], cp[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1:
                                                                 sw_ok = False
                                                                 break
                                                         if not sw_ok:
@@ -2979,10 +3107,20 @@ def route_coupled_diff_pairs(
                                                             (TrackSpec(s.net, s.layer_id, s.x1, s.y1, start_p_sw[0], start_p_sw[1], s.width, s.locked) if (trim_prev_cand > 0 and s is hop_tracks[prev_last_p]) else s)
                                                             for s in prev_pos_segs
                                                         ]
-                                                        for a1, b1 in zip(bp1, bp1[1:], strict=False):
-                                                            if any(_seg_to_seg_dist(a1[0], a1[1], b1[0], b1[1], pns.x1, pns.y1, pns.x2, pns.y2) < (w + pns.width) / 2.0 + fab_clearance_mil - 0.05 for pns in eff_pns):
-                                                                sw_ok = False
-                                                                break
+                                                        # Check existing incoming/outgoing & prior-hop opposite-leg tracks vs swap vias `cp`/`cn`!
+                                                        if any(_seg_to_point_dist(pns.x1, pns.y1, pns.x2, pns.y2, cp[0], cp[1]) < vd / 2.0 + pns.width / 2.0 + fab_clearance_mil + 0.1 for pns in (*eff_pns, *all_cand_neg_segs)):
+                                                            sw_ok = False
+                                                        if sw_ok and any(_seg_to_point_dist(pps.x1, pps.y1, pps.x2, pps.y2, cn[0], cn[1]) < vd / 2.0 + pps.width / 2.0 + fab_clearance_mil + 0.1 for pps in (*eff_pps, *all_cand_pos_segs)):
+                                                            sw_ok = False
+                                                        if sw_ok and any(_seg_to_point_dist(a_n[0], a_n[1], b_n[0], b_n[1], cp[0], cp[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1 for a_n, b_n in list(zip(pts_n_use, pts_n_use[1:], strict=False))[:3]):
+                                                            sw_ok = False
+                                                        if sw_ok and any(_seg_to_point_dist(a_p[0], a_p[1], b_p[0], b_p[1], cn[0], cn[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1 for a_p, b_p in list(zip(pts_p_use, pts_p_use[1:], strict=False))[:3]):
+                                                            sw_ok = False
+                                                        if sw_ok:
+                                                            for a1, b1 in zip(bp1, bp1[1:], strict=False):
+                                                                if any(_seg_to_seg_dist(a1[0], a1[1], b1[0], b1[1], pns.x1, pns.y1, pns.x2, pns.y2) < (w + pns.width) / 2.0 + fab_clearance_mil - 0.05 for pns in eff_pns):
+                                                                    sw_ok = False
+                                                                    break
                                                         if sw_ok:
                                                             for a2, b2 in zip(bn1, bn1[1:], strict=False):
                                                                 if any(_seg_to_seg_dist(a2[0], a2[1], b2[0], b2[1], pps.x1, pps.y1, pps.x2, pps.y2) < (w + pps.width) / 2.0 + fab_clearance_mil - 0.05 for pps in eff_pps):
@@ -3019,9 +3157,12 @@ def route_coupled_diff_pairs(
                                             if bl_m > 0.2:
                                                 ns_axes.append((bx_m / bl_m, by_m / bl_m))
                                             ns_axes.append((onx, ony))
-                                    next_pos_segs = list(zip(pts_pos, pts_pos[1:], strict=False))
-                                    next_neg_segs = list(zip(pts_neg, pts_neg[1:], strict=False))
-                                    tan_offsets = (8.0, 16.0, 0.0, -12.0, 26.0, -24.0, 38.0, -38.0, 52.0, -52.0, 68.0, -68.0, 86.0, -86.0)
+                                    out_aligned_ns = False
+                                    if len(pts_pos) >= 2:
+                                        odx_ns, ody_ns = pts_pos[1][0] - pts_pos[0][0], pts_pos[1][1] - pts_pos[0][1]
+                                        odl_ns = max(1e-3, math.hypot(odx_ns, ody_ns))
+                                        out_aligned_ns = ((odx_ns / odl_ns) * tx_v + (ody_ns / odl_ns) * ty_v) > 0.65
+                                    tan_offsets = (8.0, 16.0, 0.0, -12.0, 26.0, -24.0, 38.0, -38.0, 52.0, -52.0, 68.0, -68.0, 86.0, -86.0, -110.0, -140.0)
                                     lat_offsets = (0.0, 14.0, -14.0, 28.0, -28.0, 42.0, -42.0, 58.0, -58.0, 76.0, -76.0)
                                     prev_last_p2 = next((i for i in range(len(hop_tracks) - 1, -1, -1) if hop_tracks[i].layer_id == prev_lid and hop_tracks[i].net == spec.pos_net), -1)
                                     prev_last_n2 = next((i for i in range(len(hop_tracks) - 1, -1, -1) if hop_tracks[i].layer_id == prev_lid and hop_tracks[i].net == spec.neg_net), -1)
@@ -3037,6 +3178,8 @@ def route_coupled_diff_pairs(
                                     for ax_x, ax_y in ns_axes:
                                         for d_lat in lat_offsets:
                                             for d_tan in tan_offsets:
+                                                if d_tan <= -90.0 and prev_str_len2 < abs(d_tan) + 18.0:
+                                                    continue
                                                 cm_x = mx_v + tx_v * d_tan + nx_v * d_lat
                                                 cm_y = my_v + ty_v * d_tan + ny_v * d_lat
                                                 cp = (round(cm_x + ax_x * half_s, 2), round(cm_y + ax_y * half_s, 2))
@@ -3054,25 +3197,30 @@ def route_coupled_diff_pairs(
                                                 t_back = (min(-d_tan + 6.0, prev_str_len2 - 10.0) if (d_tan <= -12.0 and prev_str_len2 >= 26.0) else 0.0)
                                                 sp_in = (round(prev_pos_end[0] - tx_v * t_back, 3), round(prev_pos_end[1] - ty_v * t_back, 3)) if t_back > 0 else prev_pos_end
                                                 sn_in = (round(prev_neg_end[0] - tx_v * t_back, 3), round(prev_neg_end[1] - ty_v * t_back, 3)) if t_back > 0 else prev_neg_end
+                                                t_fwd = (d_tan + 6.0) if (out_aligned_ns and d_tan >= 12.0) else 0.0
+                                                pts_p_ns = _trim_poly_prefix(pts_pos, t_fwd) if t_fwd > 0 else pts_pos
+                                                pts_n_ns = _trim_poly_prefix(pts_neg, t_fwd) if t_fwd > 0 else pts_neg
+                                                next_p_segs_ns = list(zip(pts_p_ns, pts_p_ns[1:], strict=False))
+                                                next_n_segs_ns = list(zip(pts_n_ns, pts_n_ns[1:], strict=False))
                                                 eff_pns2 = [(TrackSpec(s.net, s.layer_id, s.x1, s.y1, sn_in[0], sn_in[1], s.width, s.locked) if (t_back > 0 and s is hop_tracks[prev_last_n2]) else s) for s in prev_neg_segs]
                                                 eff_pps2 = [(TrackSpec(s.net, s.layer_id, s.x1, s.y1, sp_in[0], sp_in[1], s.width, s.locked) if (t_back > 0 and s is hop_tracks[prev_last_p2]) else s) for s in prev_pos_segs]
                                                 v_trk_ok = True
-                                                for pt_s in eff_pns2:
-                                                    if _seg_to_point_dist(pt_s.x1, pt_s.y1, pt_s.x2, pt_s.y2, cp[0], cp[1]) < vd / 2.0 + pt_s.width / 2.0 + fab_clearance_mil:
+                                                for pt_s in (*eff_pns2, *all_cand_neg_segs):
+                                                    if _seg_to_point_dist(pt_s.x1, pt_s.y1, pt_s.x2, pt_s.y2, cp[0], cp[1]) < vd / 2.0 + pt_s.width / 2.0 + fab_clearance_mil + 0.1:
                                                         v_trk_ok = False
                                                         break
                                                 if v_trk_ok:
-                                                    for pt_s in eff_pps2:
-                                                        if _seg_to_point_dist(pt_s.x1, pt_s.y1, pt_s.x2, pt_s.y2, cn[0], cn[1]) < vd / 2.0 + pt_s.width / 2.0 + fab_clearance_mil:
+                                                    for pt_s in (*eff_pps2, *all_cand_pos_segs):
+                                                        if _seg_to_point_dist(pt_s.x1, pt_s.y1, pt_s.x2, pt_s.y2, cn[0], cn[1]) < vd / 2.0 + pt_s.width / 2.0 + fab_clearance_mil + 0.1:
                                                             v_trk_ok = False
                                                             break
                                                 if v_trk_ok:
-                                                    for nns_a, nns_b in next_neg_segs[:3]:
+                                                    for nns_a, nns_b in next_n_segs_ns[:3]:
                                                         if _seg_to_point_dist(nns_a[0], nns_a[1], nns_b[0], nns_b[1], cp[0], cp[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1:
                                                             v_trk_ok = False
                                                             break
                                                 if v_trk_ok:
-                                                    for nps_a, nps_b in next_pos_segs[:3]:
+                                                    for nps_a, nps_b in next_p_segs_ns[:3]:
                                                         if _seg_to_point_dist(nps_a[0], nps_a[1], nps_b[0], nps_b[1], cn[0], cn[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1:
                                                             v_trk_ok = False
                                                             break
@@ -3127,8 +3275,8 @@ def route_coupled_diff_pairs(
                                                 best_out: tuple[list[tuple[float, float]], list[tuple[float, float]]] | None = None
                                                 for sf_p2 in (False, True):
                                                     for sf_n2 in (False, True):
-                                                        bp2 = _enforce_octilinear_poly(_octilinear_bridge(cp, pts_pos[0], straight_first=sf_p2))
-                                                        bn2 = _enforce_octilinear_poly(_octilinear_bridge(cn, pts_neg[0], straight_first=sf_n2))
+                                                        bp2 = _enforce_octilinear_poly(_octilinear_bridge(cp, pts_p_ns[0], straight_first=sf_p2))
+                                                        bn2 = _enforce_octilinear_poly(_octilinear_bridge(cn, pts_n_ns[0], straight_first=sf_n2))
                                                         ok2 = True
                                                         for a1, b1 in zip(bp2, bp2[1:], strict=False):
                                                             if not obs.seg_clear(a1[0], a1[1], b1[0], b1[1], lid_r, w, own_pair, clr=fab_clearance_mil, pad_clr=fab_clearance_mil, via_clr=eff_clr):
@@ -3143,7 +3291,7 @@ def route_coupled_diff_pairs(
                                                                     break
                                                             if not ok2:
                                                                 break
-                                                            for nns_a, nns_b in next_neg_segs[:2]:
+                                                            for nns_a, nns_b in next_n_segs_ns[:2]:
                                                                 if _seg_to_seg_dist(a1[0], a1[1], b1[0], b1[1], nns_a[0], nns_a[1], nns_b[0], nns_b[1]) < w + fab_clearance_mil - 0.05:
                                                                     ok2 = False
                                                                     break
@@ -3157,7 +3305,7 @@ def route_coupled_diff_pairs(
                                                                 if _seg_to_point_dist(a2[0], a2[1], b2[0], b2[1], cp[0], cp[1]) < vd / 2.0 + w / 2.0 + fab_clearance_mil + 0.1:
                                                                     ok2 = False
                                                                     break
-                                                                for nps_a, nps_b in next_pos_segs[:2]:
+                                                                for nps_a, nps_b in next_p_segs_ns[:2]:
                                                                     if _seg_to_seg_dist(a2[0], a2[1], b2[0], b2[1], nps_a[0], nps_a[1], nps_b[0], nps_b[1]) < w + fab_clearance_mil - 0.05:
                                                                         ok2 = False
                                                                         break
@@ -3169,7 +3317,7 @@ def route_coupled_diff_pairs(
                                                     if best_out is not None:
                                                         break
                                                 if best_out is not None:
-                                                    chosen_via_pack = (cp, cn, best_in[0], best_in[1], best_out[0], best_out[1], pts_pos, pts_neg)
+                                                    chosen_via_pack = (cp, cn, best_in[0], best_in[1], best_out[0], best_out[1], pts_p_ns, pts_n_ns)
                                                     ns_trim_prev = t_back
                                                     break
                                             if chosen_via_pack is not None:
