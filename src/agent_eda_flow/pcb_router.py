@@ -6856,6 +6856,12 @@ def route_pcb_builtin(
 
     conn_total = len(connections) + pre_routed_conn_count
     conn_routed = len(connections) - len(unrouted) + pre_routed_conn_count
+    unrouted_nets_list = sorted(
+        {str(u.get("net") or "") for u in unrouted if isinstance(u, dict) and u.get("net")}
+    )
+    unrouted_nets_set = set(unrouted_nets_list)
+    all_conn_nets = {str(item[1]) for item in connections if item[1]}
+    routed_nets_list = sorted(all_conn_nets - unrouted_nets_set)
     return {
         "ok": len(unrouted) == 0,
         "engine": "builtin_nlayer_45deg_bga_pathfinder_rescue",
@@ -6864,6 +6870,12 @@ def route_pcb_builtin(
         "grid_mil": grid_mil,
         "connections_total": conn_total,
         "connections_routed": conn_routed,
+        "routed_count": conn_routed,
+        "unrouted_count": len(unrouted),
+        "routed_nets": routed_nets_list,
+        "routed_nets_count": len(routed_nets_list),
+        "unrouted_nets": unrouted_nets_list,
+        "unrouted_nets_count": len(unrouted_nets_list),
         "routing_completion_pct": round(100.0 * conn_routed / max(1, conn_total), 2),
         "fine_pitch_escapes_used": len(emitted_pad_escapes),
         "fine_pitch_escape_candidates": len(pad_escapes),

@@ -3977,10 +3977,17 @@ def route_master_bus_rivers(
                 report_entry["reason"] = "atomic_group_incomplete_rollback"
         river_reports.append(report_entry)
 
+    groups_complete = sum(1 for r in river_reports if r.get("committed_as_complete"))
+    groups_failed = [str(r.get("group") or "") for r in river_reports if not r.get("committed_as_complete")]
     return {
+        "ok": len(validation_errors) == 0 and len(groups_failed) == 0,
         "tracks": committed_tracks,
         "vias": committed_vias,
         "routed_nets": routed_nets,
+        "routed_count": len(routed_nets),
+        "groups_total": len(river_reports),
+        "groups_complete": groups_complete,
+        "groups_failed": groups_failed,
         "rivers": river_reports,
         "validation_errors": validation_errors,
     }
@@ -4842,11 +4849,19 @@ def plan_multilayer_bus_corridors(
                 }
             )
 
+    groups_passed = sum(1 for p in plans if p.get("ok"))
+    insufficient_groups = [
+        str(p.get("group") or "") for p in plans if p.get("status") == "CAPACITY_INSUFFICIENT"
+    ]
     return {
         "ok": len(conflicts) == 0,
         "eligible_routing_layers": list(eligible_sig_layers),
         "plane_layers": sorted(plane_layers_eff),
         "stackup_code": stackup_eff.code if stackup_eff is not None else None,
+        "groups_total": len(plans),
+        "groups_passed": groups_passed,
+        "groups_failed": len(plans) - groups_passed,
+        "insufficient_capacity_groups": insufficient_groups,
         "plans": plans,
         "conflicts": conflicts,
         "reserved_corridors": reserved_corridors,

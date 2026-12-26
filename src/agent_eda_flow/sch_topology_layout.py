@@ -1484,6 +1484,9 @@ def pack_printed_sheets(
     and per-sheet adaptive A4->A3 sizing when `paper_mode == "A4-A3"` (uses compact A4 whenever
     all blocks of a topic fit cleanly on 1 A4 page, upgrading to A3 only when needed).
     """
+    # Reset any stale `skipFrame` markers from a prior packing pass so repeated calls are idempotent.
+    for _blk_reset in blocks:
+        _blk_reset.pop("skipFrame", None)
     group_names: dict[int, str] = {}
     ordered_topics: set[str] = set()
     for group in (groups or []):
@@ -2441,6 +2444,20 @@ def route_datasheet_schematic_wires(
                     cx_p, cy_p = cp
                     if any(pz[0] <= cx_p <= pz[2] and pz[1] <= cy_p <= pz[3] for pz in pin_zones):
                         return False
+        if pin_zones:
+            # Also reject crossing the 48-mil straight exit runway of ANY unwired foreign pin inside a
+            # <=20-pin part's pin zone so early power flags / OPCs cannot drop vertical trunks at 20..45 mil
+            # that later horizontal signal stubs are forced to cross (`G_SCH10_PIN_ZONE_WIRE_CROSSING`).
+            for p_unw in sheet_pins.get(s_no, []):
+                if p_unw["is_nc"] or p_unw["net"] == net or (s_no, p_unw["ref"], p_unw["pin"]) in wired_pins:
+                    continue
+                rx2 = p_unw["x"] + p_unw["dir"][0] * 48.0
+                ry2 = p_unw["y"] + p_unw["dir"][1] * 48.0
+                cp_u = _crossing_point_of((x1, y1), (x2, y2), (p_unw["x"], p_unw["y"]), (rx2, ry2))
+                if cp_u is not None:
+                    cx_u, cy_u = cp_u
+                    if any(pz[0] <= cx_u <= pz[2] and pz[1] <= cy_u <= pz[3] for pz in pin_zones):
+                        return False
         # 4b. NEVER slice through any already-placed power/GND flag symbol body (mirrors `sch_engine.py` G_SCH9/G_SCH11)!
         for fx1, fy1, fx2, fy2, _fnet, fl_x, fl_y in flag_bboxes_by_sheet.get(s_no, []):
             if math.hypot(x1 - fl_x, y1 - fl_y) <= 1.5 or math.hypot(x2 - fl_x, y2 - fl_y) <= 1.5:
@@ -2511,6 +2528,15 @@ def route_datasheet_schematic_wires(
                     and min(fbox[3], brect[3] + 1.0) - max(fbox[1], brect[1] - 1.0) > 0.5
                 ):
                     return False
+            # 2b) Mirror `sch_engine.py` G_SCH9 full-part bbox check (inset 1.5 mil; catches rotated 2-pin symbols)
+            for _ref, full_b in sheet_full_part_bboxes.get(s_no, []):
+                pb = (full_b[0] + 1.5, full_b[1] + 1.5, full_b[2] - 1.5, full_b[3] - 1.5)
+                if pb[0] < pb[2] and pb[1] < pb[3]:
+                    if (
+                        min(fbox[2], pb[2]) - max(fbox[0], pb[0]) > 0.5
+                        and min(fbox[3], pb[3]) - max(fbox[1], pb[1]) > 0.5
+                    ):
+                        return False
             # 3) Physical VCC/GND symbol must NEVER sit over any non-incident wire!
             for ex in segs_by_sheet.get(s_no, []):
                 if math.hypot(ex["x1"] - tx, ex["y1"] - ty) <= 1.5 or math.hypot(ex["x2"] - tx, ex["y2"] - ty) <= 1.5:
@@ -2812,11 +2838,19 @@ def route_datasheet_schematic_wires(
         candidates.append([*pre_a, (eax, eay), (eax, mid_y), (ebx, mid_y), (ebx, eby), *suf_b])
 
         # 4. Clean detour channels spaced at >= 20 mil pitch outside bodies & pin zones
+        eax_out = _snap5(gax + pa["dir"][0] * 55.0)
+        eay_out = _snap5(gay + pa["dir"][1] * 55.0)
+        ebx_out = _snap5(gbx + pb["dir"][0] * 55.0)
+        eby_out = _snap5(gby + pb["dir"][1] * 55.0)
+        candidates.append([*pre_a, (eax_out, eay_out), (ebx_out, eay_out), (ebx_out, eby_out), *suf_b])
+        candidates.append([*pre_a, (eax_out, eay_out), (eax_out, eby_out), (ebx_out, eby_out), *suf_b])
         for off in (40.0, -40.0, 60.0, -60.0, 80.0, -80.0, 100.0, -100.0, 120.0, -120.0, 150.0, -150.0, 180.0, -180.0):
             oy = _snap5(eay + off)
             ox = _snap5(eax + off)
             candidates.append([*pre_a, (eax, eay), (eax, oy), (ebx, oy), (ebx, eby), *suf_b])
             candidates.append([*pre_a, (eax, eay), (ox, eay), (ox, eby), (ebx, eby), *suf_b])
+            candidates.append([*pre_a, (eax_out, eay_out), (eax_out, oy), (ebx_out, oy), (ebx_out, eby_out), *suf_b])
+            candidates.append([*pre_a, (eax_out, eay_out), (ox, eay_out), (ox, eby_out), (ebx_out, eby_out), *suf_b])
 
         def _pick_best_candidate(
             cands: list[list[tuple[float, float]]],
@@ -2977,6 +3011,51 @@ def route_datasheet_schematic_wires(
             if not template_safe:
                 break
 
+        if template_safe and cflags:
+            # Also validate template flags against each other, existing flags, and component bodies (G_SCH9).
+            all_c_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            for _net_w, vertices in cwires:
+                for a, b in zip(vertices, vertices[1:], strict=False):
+                    if abs(a[0] - b[0]) >= 0.05 and abs(a[1] - b[1]) >= 0.05:
+                        mid = (b[0], a[1])
+                        all_c_segs.append((a, mid))
+                        all_c_segs.append((mid, b))
+                    elif not _pt_eq(a, b):
+                        all_c_segs.append((a, b))
+            for idx_fa, (_fna, (fax, fay), fka) in enumerate(cflags):
+                if not template_safe:
+                    break
+                for _fnb, (fbx, fby), _fkb in cflags[idx_fa + 1 :]:
+                    if math.hypot(fax - fbx, fay - fby) < 16.0:
+                        template_safe = False
+                        break
+                if not template_safe:
+                    break
+                for ex_fx, ex_fy, _ex_fn in flag_positions_by_sheet.get(s_no, []):
+                    if math.hypot(fax - ex_fx, fay - ex_fy) < 16.0:
+                        template_safe = False
+                        break
+                if not template_safe:
+                    break
+                fbox_c = _physical_flag_box(fax, fay, fka)
+                for _ref_fb, full_b in sheet_full_part_bboxes.get(s_no, []):
+                    pb = (full_b[0] + 1.5, full_b[1] + 1.5, full_b[2] - 1.5, full_b[3] - 1.5)
+                    if pb[0] < pb[2] and pb[1] < pb[3]:
+                        if (
+                            min(fbox_c[2], pb[2]) - max(fbox_c[0], pb[0]) > 0.5
+                            and min(fbox_c[3], pb[3]) - max(fbox_c[1], pb[1]) > 0.5
+                        ):
+                            template_safe = False
+                            break
+                if not template_safe:
+                    break
+                for sa_p, sb_p in all_c_segs:
+                    if math.hypot(sa_p[0] - fax, sa_p[1] - fay) <= 1.5 or math.hypot(sb_p[0] - fax, sb_p[1] - fay) <= 1.5:
+                        continue
+                    if _seg_intersects_rect(sa_p[0], sa_p[1], sb_p[0], sb_p[1], fbox_c, margin=0.5):
+                        template_safe = False
+                        break
+
         if not template_safe:
             continue
 
@@ -3125,7 +3204,7 @@ def route_datasheet_schematic_wires(
             })
             multi_pos_col = (kind == "up" and len(col_pos_rails) >= 2)
             pos_col_step = (
-                _snap10(min(120.0, max(55.0, max(len(rn) for rn in col_pos_rails) * 6.5 + 18.0)))
+                _snap10(min(95.0, max(60.0, max(len(rn) for rn in col_pos_rails) * 5.2 + 16.0)))
                 if multi_pos_col
                 else 15.0
             )
@@ -3134,17 +3213,55 @@ def route_datasheet_schematic_wires(
                 key=lambda rn: -max(p["y"] for p in vert_rail_cols[(b_idx, rn, col_x, dx_p, "up")]),
             ) if multi_pos_col else []
             pos_slot = pos_rail_order.index(net) if multi_pos_col else 0
-            col_bus_cands = (
-                tuple(25.0 + (pos_slot + extra_i) * pos_col_step for extra_i in range(4))
-                if multi_pos_col
-                else (25.0, 40.0, 55.0, 70.0)
-            )
+            # Keep vertical comb trunk tightly close to the IC pin edge (`+25..55 mil`) so multi-rail
+            # high-pin-count power units (e.g. 315-ball LPDDR5) NEVER emit 40+ ultra-long horizontal
+            # comb wires; stagger only a SINGLE top horizontal tap wire to each rail's power flag!
+            col_bus_cands = (25.0, 35.0, 45.0, 55.0) if multi_pos_col else (25.0, 40.0, 55.0, 70.0)
             for cl in vclusters:
                 if len(cl) < 2:
                     continue
                 # Never park an inline comb T-flag/GND-flag right in front of signal/opposite-rail pins
-                # sitting ahead on the same `(col_x, dx_p)` edge! (Same-kind rails on a dedicated power column
-                # already use `pos_col_step` monotonic spacing and stay in Phase A2.)
+                # sitting ahead on the same `(col_x, dx_p)` edge, OR on a dense >=4-rail power bank edge
+                # (where Phase C routes all rails as parallel zero-crossing horizontal ports; tying 2+ pins
+                # locally with a horizontal port keeps the corridor 100% clear!).
+                col_all_pos_rails = {
+                    fp["net"]
+                    for fp in pins_on_sheet
+                    if not fp["is_nc"]
+                    and abs(fp["x"] - col_x) < 2.0
+                    and (fp["dir"][0] * dx_p > 0.5)
+                    and not is_gnd_down_fn(fp["net"])
+                    and (powers_dict.get(fp["net"]) == "up" or is_power_up_fn(fp["net"]))
+                }
+                if kind == "up" and len(col_all_pos_rails) >= 4:
+                    allow_refs_mr = {p["ref"] for p in cl}
+                    tie_x_mr = _snap5(col_x + dx_p * 20.0)
+                    anchor_y_mr = cl[-1]["y"]
+                    p_dx_mr = 1 if dx_p > 0 else -1
+                    for port_ext_mr in (25.0, 35.0, 45.0, 60.0, 85.0):
+                        tx_mr = _snap5(tie_x_mr + dx_p * port_ext_mr)
+                        ok_mr = (
+                            all(
+                                _seg_is_safe(s_no, net, p["x"], p["y"], tie_x_mr, p["y"], allowed_refs=allow_refs_mr, protect_pin_runways=False, forbid_crossings=True)
+                                for p in cl
+                            )
+                            and _seg_is_safe(s_no, net, tie_x_mr, cl[0]["y"], tie_x_mr, cl[-1]["y"], allowed_refs=allow_refs_mr, protect_pin_runways=False, forbid_crossings=True)
+                            and _seg_is_safe(s_no, net, tie_x_mr, anchor_y_mr, tx_mr, anchor_y_mr, allowed_refs=allow_refs_mr, protect_pin_runways=False, forbid_crossings=True)
+                            and _terminal_pos_is_safe(s_no, net, tx_mr, anchor_y_mr, port_dx=p_dx_mr)
+                        )
+                        if not ok_mr:
+                            continue
+                        for p in cl:
+                            _add_segment_with_t_splits(s_no, net, p["x"], p["y"], tie_x_mr, p["y"], label=False)
+                            wired_pins.add((s_no, p["ref"], p["pin"]))
+                        _add_segment_with_t_splits(s_no, net, tie_x_mr, cl[0]["y"], tie_x_mr, cl[-1]["y"], label=False)
+                        _add_segment_with_t_splits(s_no, net, tie_x_mr, anchor_y_mr, tx_mr, anchor_y_mr, label=False)
+                        ports_out.append({"net": net, "sheet": s_no, "at": [tx_mr, anchor_y_mr], "kind": "BI", "direction": [p_dx_mr, 0]})
+                        _record_terminal(s_no, tx_mr, anchor_y_mr, net, port_dx=p_dx_mr)
+                        block_extents.setdefault(b_idx, []).append((tx_mr + p_dx_mr * _port_reach(net, 105.0), anchor_y_mr))
+                        shared_comb_buses += 1
+                        break
+                    continue
                 has_blocker_ahead = any(
                     not fp["is_nc"]
                     and fp["net"] != net
@@ -3159,6 +3276,7 @@ def route_datasheet_schematic_wires(
                 if has_blocker_ahead:
                     continue
                 allow_refs = {p["ref"] for p in cl}
+                placed_vcomb = False
                 for bus_off in col_bus_cands:
                     bus_x = _snap5(col_x + dx_p * bus_off)
                     all_ok = True
@@ -3185,20 +3303,47 @@ def route_datasheet_schematic_wires(
                         continue
                     end_y = cl[-1]["y"] if kind == "up" else cl[0]["y"]
                     flag_y = _snap5(end_y + (10.0 if kind == "up" else -10.0))
-                    if (
-                        _seg_is_safe(s_no, net, bus_x, end_y, bus_x, flag_y, allowed_refs=allow_refs, protect_pin_runways=True)
-                        and _terminal_pos_is_safe(s_no, net, bus_x, flag_y, protect_runways=True, flag_kind=kind)
-                    ):
-                        for p in cl:
-                            _add_segment_with_t_splits(s_no, net, p["x"], p["y"], bus_x, p["y"], label=False)
-                            wired_pins.add((s_no, p["ref"], p["pin"]))
-                        for i_c in range(len(cl) - 1):
-                            _add_segment_with_t_splits(s_no, net, bus_x, cl[i_c]["y"], bus_x, cl[i_c + 1]["y"], label=False)
-                        _add_segment_with_t_splits(s_no, net, bus_x, end_y, bus_x, flag_y, label=False)
-                        flags_out.append({"net": net, "sheet": s_no, "at": [bus_x, flag_y], "kind": kind})
-                        _record_terminal(s_no, bus_x, flag_y, net, flag_kind=kind)
-                        block_extents.setdefault(b_idx, []).append((bus_x + dx_p * 25.0, flag_y + (25.0 if kind == "up" else -25.0)))
-                        shared_comb_buses += 1
+                    tap_offsets = (
+                        tuple((pos_slot + extra_i) * pos_col_step for extra_i in range(4))
+                        if multi_pos_col
+                        else (0.0, 25.0, 45.0)
+                    )
+                    for tap_off in tap_offsets:
+                        flag_x = _snap5(bus_x + dx_p * tap_off)
+                        tap_ok = True
+                        if abs(flag_x - bus_x) > 0.1:
+                            tap_ok = _seg_is_safe(
+                                s_no,
+                                net,
+                                bus_x,
+                                end_y,
+                                flag_x,
+                                end_y,
+                                allowed_refs=allow_refs,
+                                protect_pin_runways=True,
+                                forbid_pin_zone_crossings=True,
+                            )
+                        if (
+                            tap_ok
+                            and _seg_is_safe(s_no, net, flag_x, end_y, flag_x, flag_y, allowed_refs=allow_refs, protect_pin_runways=True)
+                            and _terminal_pos_is_safe(s_no, net, flag_x, flag_y, protect_runways=True, flag_kind=kind)
+                        ):
+                            for p in cl:
+                                _add_segment_with_t_splits(s_no, net, p["x"], p["y"], bus_x, p["y"], label=False)
+                                wired_pins.add((s_no, p["ref"], p["pin"]))
+                            for i_c in range(len(cl) - 1):
+                                _add_segment_with_t_splits(s_no, net, bus_x, cl[i_c]["y"], bus_x, cl[i_c + 1]["y"], label=False)
+                            if abs(flag_x - bus_x) > 0.1:
+                                _add_segment_with_t_splits(s_no, net, bus_x, end_y, flag_x, end_y, label=False)
+                            _add_segment_with_t_splits(s_no, net, flag_x, end_y, flag_x, flag_y, label=False)
+                            flags_out.append({"net": net, "sheet": s_no, "at": [flag_x, flag_y], "kind": kind})
+                            _record_terminal(s_no, flag_x, flag_y, net, flag_kind=kind)
+                            flag_hw = max(25.0, len(net) * 3.4)
+                            block_extents.setdefault(b_idx, []).append((flag_x + dx_p * flag_hw, flag_y + (25.0 if kind == "up" else -25.0)))
+                            shared_comb_buses += 1
+                            placed_vcomb = True
+                            break
+                    if placed_vcomb:
                         break
 
         # Phase A2b: Dense Multi-Pin IC Clean Outer Vertical Power/GND Rail Trunks
@@ -3868,7 +4013,7 @@ def route_datasheet_schematic_wires(
             allow_refs_v: set[str],
             pts_acc_v: list[tuple[float, float]],
             *,
-            stub_cands: tuple[float, ...] = (50.0, 45.0, 55.0, 60.0, 40.0, 75.0, 95.0, 120.0),
+            stub_cands: tuple[float, ...] = (50.0, 45.0, 55.0, 60.0, 40.0, 75.0, 95.0, 120.0, 150.0, 185.0),
             _s_no: int = s_no,
         ) -> bool:
             p_dx_v = 1 if side_v > 0 else -1
@@ -4332,11 +4477,12 @@ def route_datasheet_schematic_wires(
                     # Ordered clean-first fallback: protect pin runways & zero crossings with >=20-mil elbows FIRST
                     # so a blocked signal pin NEVER drops a 5-mil vertical wall across unwired sibling pins!
                     fb_passes = (
-                        ("full", True, True, True, (25.0, 35.0, 50.0, 70.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 20.0)),
-                        ("full", True, False, True, (25.0, 35.0, 50.0, 70.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 20.0)),
-                        ("full", False, False, True, (25.0, 35.0, 50.0, 70.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 20.0, 15.0)),
-                        ("body_only", False, False, False, (20.0, 35.0, 55.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 15.0, 10.0)),
-                        ("none", False, False, False, (20.0, 35.0, 55.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 15.0, 10.0)),
+                        ("full", True, True, True, (50.0, 60.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 25.0, 35.0, 20.0)),
+                        ("full", True, False, True, (50.0, 60.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 25.0, 35.0, 20.0)),
+                        ("full", False, False, True, (50.0, 60.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 25.0, 35.0, 20.0, 15.0)),
+                        ("body_only", False, False, True, (50.0, 60.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 25.0, 35.0)),
+                        ("body_only", False, False, False, (55.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 20.0, 35.0, 15.0, 10.0)),
+                        ("none", False, False, False, (55.0, 75.0, 95.0, 125.0, 160.0, 200.0, 250.0, 310.0, 20.0, 35.0, 15.0, 10.0)),
                     )
                     for vis_mode, pr_rw, fc_fb, fpz_fb, dist_list in fb_passes:
                         for distance in dist_list:

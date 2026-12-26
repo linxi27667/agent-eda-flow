@@ -315,12 +315,17 @@ return { library: sys, count: items.length, items: items.map(pick) };
 
 function cmdNetlist(args) {
   withProject(args, (info, session) => {
-    CLI.invoke(info.bin, session, OPEN_ALL_PAGES, { timeout: 120000 });
     const code = `
 ${READY_HELPER}
 const pages = await pagesOf();
 if (!pages.length) throw new Error('project has no schematic page');
-await eda.dmt_EditorControl.openDocument(pages[pages.length - 1].uuid);
+const pagesToOpen = pages.length <= 10 ? pages : [pages[0]];
+for (const p of pagesToOpen) {
+  if (p && p.uuid) {
+    await eda.dmt_EditorControl.openDocument(p.uuid);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
 await new Promise((r) => setTimeout(r, 800));
 let f = null;
 for (let i = 0; i < 6 && !f; i += 1) {

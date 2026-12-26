@@ -91,19 +91,22 @@ async function waitReady() {
 async function pagesOf() {
   await waitReady();
   let p = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Schematic.getAllSchematicPagesInfo(); }
+  for (let i = 0; i < 80 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Schematic.getAllSchematicPagesInfo(); }
+  if (!Array.isArray(p) || !p.length) throw new Error('schematic pages unavailable (project not loaded?)');
   return p;
 }
 async function schsOf() {
   await waitReady();
   let s = await eda.dmt_Schematic.getAllSchematicsInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(s) || !s.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); s = await eda.dmt_Schematic.getAllSchematicsInfo(); }
+  for (let i = 0; i < 80 && (!Array.isArray(s) || !s.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); s = await eda.dmt_Schematic.getAllSchematicsInfo(); }
+  if (!Array.isArray(s) || !s.length) throw new Error('schematic list unavailable (project not loaded?)');
   return s;
 }
 async function pcbsOf() {
   await waitReady();
   let p = await eda.dmt_Pcb.getAllPcbsInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Pcb.getAllPcbsInfo(); }
+  for (let i = 0; i < 80 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Pcb.getAllPcbsInfo(); }
+  if (!Array.isArray(p) || !p.length) throw new Error('PCB list unavailable (project not loaded?)');
   return p;
 }
 `;
@@ -886,8 +889,14 @@ function schDrc(projectDir, opts) {
 const SCH_DRC = `
 ${READY_HELPER}
 const pages = await pagesOf();
+const validPages = (Array.isArray(pages) ? pages : []).filter((p) => p && typeof p.uuid === 'string' && p.uuid.length > 0);
+if (!validPages.length) return { error: 'schematic pages unavailable (no valid page uuid)' };
 let firstTab;
-for (const p of pages) {
+// EasyEDA Pro V4.1+ sch_Drc.check(true, false, true) runs project-wide across all schematic sheets
+// once any schematic tab is active. For large multi-page schematics (>10 pages), opening every single
+// page sequentially can take >4 minutes and trigger timeout/empty-page races; open page 0 directly.
+const pagesToOpen = validPages.length <= 10 ? validPages : [validPages[0]];
+for (const p of pagesToOpen) {
   const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
   if (!firstTab && tab) firstTab = tab;
   await new Promise((r) => setTimeout(r, 300));
@@ -896,7 +905,7 @@ let raw;
 for (let attempt = 0; attempt < 4; attempt += 1) {
   const activate = typeof eda.dmt_EditorControl.activateDocument === 'function';
   if (!firstTab || !activate || !await eda.dmt_EditorControl.activateDocument(firstTab)) {
-    firstTab = await eda.dmt_EditorControl.openDocument(pages[0].uuid);
+    firstTab = await eda.dmt_EditorControl.openDocument(validPages[0].uuid);
     if (firstTab && activate) await eda.dmt_EditorControl.activateDocument(firstTab);
   }
   await new Promise((r) => setTimeout(r, 900 + attempt * 500));

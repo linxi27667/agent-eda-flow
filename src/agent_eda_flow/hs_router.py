@@ -3978,10 +3978,17 @@ def route_coupled_diff_pairs(
             for n in (s.pos_net, s.neg_net)
         }
 
+    routed_pair_count = sum(1 for r in pair_reports if r.get("routed"))
+    unrouted_pair_names = [str(r.get("pair") or "") for r in pair_reports if not r.get("routed")]
     return {
+        "ok": len(unrouted_pair_names) == 0,
         "tracks": new_tracks,
         "vias": new_vias,
         "routed_nets": routed_nets,
+        "routed_count": len(routed_nets),
+        "routed_pairs": routed_pair_count,
+        "total_pairs": len(pair_reports),
+        "unrouted_pairs": unrouted_pair_names,
         "pairs": pair_reports,
     }
 

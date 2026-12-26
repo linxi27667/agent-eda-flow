@@ -895,7 +895,7 @@ def _detect_decoupling_bank(parts: dict[str, dict[str, Any]]) -> tuple[dict[str,
             need_slots = len(chunk) + (1 if use_bead else 0)
             if caps_on_row > 0 and caps_on_row + need_slots > max_row_caps:
                 cur_x = 0.0
-                cur_y -= 110.0
+                cur_y -= 150.0
                 caps_on_row = 0
             if use_bead:
                 bref, bin_n = use_bead

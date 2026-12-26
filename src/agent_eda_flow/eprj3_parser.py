@@ -1132,6 +1132,29 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     poured_count = 0
     silk_texts: list[PcbSilkText] = []
 
+    declared_nets: set[str] = set()
+    declared_net_cases: dict[str, set[str]] = {}
+    for rid, (_t, rtype, _body) in selected.records.items():
+        if rtype == "NET":
+            try:
+                parsed_id = json.loads(rid)
+                if isinstance(parsed_id, list) and len(parsed_id) >= 2 and parsed_id[1]:
+                    dnet = str(parsed_id[1]).strip()
+                    if dnet:
+                        declared_nets.add(dnet)
+                        declared_net_cases.setdefault(dnet.upper(), set()).add(dnet)
+            except json.JSONDecodeError:
+                pass
+    unique_declared_by_upper: dict[str, str] = {
+        u: next(iter(vs)) for u, vs in declared_net_cases.items() if len(vs) == 1
+    }
+
+    def _canon_net(raw_net: Any) -> str:
+        s = str(raw_net or "")
+        if not s or s in declared_nets:
+            return s
+        return unique_declared_by_upper.get(s.upper(), s)
+
     for rid, (_t, rtype, body) in selected.records.items():
         if rtype == "META":
             title = str(body.get("title") or selected.uuid)
@@ -1208,7 +1231,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 pts = parse_path_points(raw_path)
                 if pts:
                     ring_cnt, utoks = inspect_path_geometry(raw_path)
-                    net = str(body.get("netName") or "")
+                    net = _canon_net(body.get("netName") or "")
                     if net:
                         nets.add(net)
                     fills.append(
@@ -1251,7 +1274,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                         )
                     )
         elif rtype == "PAD_NET":
-            pnet = str(body.get("padNet") or "")
+            pnet = _canon_net(body.get("padNet") or "")
             if pnet:
                 nets.add(pnet)
             try:
@@ -1263,7 +1286,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             except json.JSONDecodeError:
                 pass
         elif rtype == "LINE":
-            net = str(body.get("netName") or "")
+            net = _canon_net(body.get("netName") or "")
             if net:
                 nets.add(net)
             tracks.append(
@@ -1282,7 +1305,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         elif rtype == "ARC":
             lid = int(body.get("layerId") or 0)
             if is_copper_layer_id(lid):
-                net = str(body.get("netName") or "")
+                net = _canon_net(body.get("netName") or "")
                 if net:
                     nets.add(net)
                 sx, sy = float(body.get("startX") or 0.0), float(body.get("startY") or 0.0)
@@ -1339,7 +1362,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     )
                 )
         elif rtype == "VIA":
-            net = str(body.get("netName") or "")
+            net = _canon_net(body.get("netName") or "")
             if net:
                 nets.add(net)
             raw_vtype = str(body.get("viaType") or "NORMAL").strip().upper() or "NORMAL"
@@ -1441,7 +1464,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             raw_path = body.get("path")
             pts = parse_path_points(raw_path)
             ring_cnt, utoks = inspect_path_geometry(raw_path)
-            net = str(body.get("netName") or "")
+            net = _canon_net(body.get("netName") or "")
             if net:
                 nets.add(net)
             pt_obj = body.get("pourType") if isinstance(body.get("pourType"), dict) else {}
@@ -1511,9 +1534,13 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
         des = ca.get("Designator", "").strip() or cid
-        fp_uuid = ca.get("Footprint", "")
-        dev_uuid = ca.get("Device", "")
+        fp_uuid = ca.get("Footprint", "").strip()
+        dev_uuid = ca.get("Device", "").strip()
         dev_meta = dev_lookup.get(dev_uuid, {})
+        if not fp_uuid or fp_uuid not in fp_lookup:
+            inherited_fp = str(dev_meta.get("Footprint") or "").strip()
+            if inherited_fp and inherited_fp in fp_lookup:
+                fp_uuid = inherited_fp
         fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": [], "vias": [], "outline_pts": []})
 
         cx = float(cbody.get("x") or 0.0)
@@ -1969,8 +1996,12 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                 continue
             sym_uuid = ca.get("Symbol", "")
             dev_uuid = ca.get("Device", "")
-            fp_uuid = ca.get("Footprint", "")
+            fp_uuid = ca.get("Footprint", "").strip()
             dm = dev_lookup.get(dev_uuid, {})
+            if not fp_uuid or fp_uuid not in fp_lookup:
+                inherited_fp_s = str(dm.get("Footprint") or "").strip()
+                if inherited_fp_s and inherited_fp_s in fp_lookup:
+                    fp_uuid = inherited_fp_s
             fp_title = fp_lookup.get(fp_uuid, {}).get("title", "") or dm.get("Footprint", "")
             sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), str(cbody.get("partId") or ""))
 
