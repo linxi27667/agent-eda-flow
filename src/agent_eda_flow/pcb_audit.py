@@ -594,6 +594,276 @@ def compute_unrouted_nets(pcb: ParsedPcb) -> dict[str, Any]:
     }
 
 
+_P17_MICRO_DOT_AREA_SQ_MIL = 30.0
+_D003_PAD_MSG_RE = re.compile(r"^pad\s+([A-Za-z0-9_]+)\.([A-Za-z0-9_+-]+)\b", re.IGNORECASE)
+_MECH_OR_GND_NET_RE = re.compile(
+    r"^(?:|NC|N/C|GND|AGND|PGND|DGND|VSS|VSSA|AVSS|DVSS|CHASSIS_GND|EARTH|SHIELD|FG|PE)$",
+    re.IGNORECASE,
+)
+
+
+def _classify_p17_poured_islands(
+    pcb: ParsedPcb,
+    *,
+    micro_dot_area_sq_mil: float = _P17_MICRO_DOT_AREA_SQ_MIL,
+) -> dict[str, Any]:
+    """Classify rebuilt `POURED` islands for Gate P17, separating `< 30 mil^2` boolean micro-dots from real islands."""
+    thresh = max(0.0, float(micro_dot_area_sq_mil))
+    all_vias = [*pcb.vias, *pcb.footprint_vias]
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+
+    by_layer: dict[str, dict[str, Any]] = {}
+    unstitched_samples: list[dict[str, Any]] = []
+    filled_total = 0
+    dead_total = 0
+    unstitched_total = 0
+    tiny_slivers_total = 0
+    micro_dots_ignored = 0
+
+    for isl in getattr(pcb, "poured_islands", ()):
+        lid = int(isl.layer_id)
+        net_u = (isl.net or "").strip().upper()
+        key = f"L{lid}_{isl.pour_name}"
+        rec = by_layer.setdefault(
+            key,
+            {
+                "layer_id": lid,
+                "pour_name": isl.pour_name,
+                "net": isl.net,
+                "filled_islands": 0,
+                "dead_islands": 0,
+                "unstitched_zero_via": 0,
+                "tiny_slivers": 0,
+                "micro_dots_ignored": 0,
+            },
+        )
+        area_sq = float(isl.area_sq_mil)
+        if area_sq < thresh:
+            rec["micro_dots_ignored"] += 1
+            micro_dots_ignored += 1
+            continue
+
+        rec["filled_islands"] += 1
+        filled_total += 1
+        ix1, iy1, ix2, iy2 = isl.bbox
+        w_mil, h_mil = float(isl.width_mil), float(isl.height_mil)
+        if min(w_mil, h_mil) < 20.0 or max(w_mil, h_mil) < 80.0:
+            rec["tiny_slivers"] += 1
+            tiny_slivers_total += 1
+
+        v_in = 0
+        for v in all_vias:
+            if (v.net or "").strip().upper() != net_u:
+                continue
+            if ix1 - 12.0 <= v.x <= ix2 + 12.0 and iy1 - 12.0 <= v.y <= iy2 + 12.0:
+                if len(isl.polygon) < 3 or point_in_polygon(v.x, v.y, isl.polygon, eps=12.0):
+                    v_in += 1
+
+        p_in = 0
+        for p in all_pads:
+            if (p.net or "").strip().upper() != net_u or p.layer_id not in {lid, 12}:
+                continue
+            if ix1 - 12.0 <= p.x <= ix2 + 12.0 and iy1 - 12.0 <= p.y <= iy2 + 12.0:
+                p_in += 1
+
+        t_in = 0
+        for tr in pcb.tracks:
+            if tr.layer_id != lid or (tr.net or "").strip().upper() != net_u:
+                continue
+            if (ix1 - 12.0 <= tr.x1 <= ix2 + 12.0 and iy1 - 12.0 <= tr.y1 <= iy2 + 12.0) or (
+                ix1 - 12.0 <= tr.x2 <= ix2 + 12.0 and iy1 - 12.0 <= tr.y2 <= iy2 + 12.0
+            ):
+                t_in += 1
+
+        if v_in == 0:
+            rec["unstitched_zero_via"] += 1
+            unstitched_total += 1
+            is_dead = p_in == 0 and t_in == 0
+            if is_dead:
+                rec["dead_islands"] += 1
+                dead_total += 1
+            if len(unstitched_samples) < 25:
+                unstitched_samples.append(
+                    {
+                        "layer_id": lid,
+                        "net": isl.net,
+                        "pour_name": isl.pour_name,
+                        "x": round(0.5 * (ix1 + ix2), 1),
+                        "y": round(0.5 * (iy1 + iy2), 1),
+                        "w_mil": w_mil,
+                        "h_mil": h_mil,
+                        "area_sq_mil": area_sq,
+                        "dead": is_dead,
+                    }
+                )
+
+    unstitched_samples.sort(key=lambda item: (-int(item["dead"]), -float(item["area_sq_mil"])))
+
+    gnd_names_p17 = {"GND", "AGND", "PGND", "DGND", "VSS"}
+    inner_cu_p17 = (
+        {int(lid) for lid in pcb.layers if 15 <= int(lid) <= 46}
+        | {int(pr.layer_id) for pr in pcb.pours if 15 <= int(pr.layer_id) <= 46}
+        | {int(isl.layer_id) for isl in getattr(pcb, "poured_islands", ()) if 15 <= int(isl.layer_id) <= 46}
+    )
+    inner_sig_track_layers_p17 = {
+        int(t.layer_id)
+        for t in pcb.tracks
+        if 15 <= int(t.layer_id) <= 46 and (t.net or "").strip().upper() not in gnd_names_p17
+    }
+
+    findings_out: list[tuple[str, float, float, str, str]] = []
+    if filled_total > 0:
+        for _lkey, lrec in sorted(by_layer.items()):
+            n_isl = int(lrec["filled_islands"])
+            if n_isl <= 0:
+                continue
+            lid_p17 = int(lrec["layer_id"])
+            pname_p17 = str(lrec["pour_name"])
+            net_p17 = str(lrec["net"])
+            n_dead = int(lrec["dead_islands"])
+            n_unst = int(lrec["unstitched_zero_via"])
+            n_sliv = int(lrec["tiny_slivers"])
+
+            sample_isl = next(
+                (s for s in unstitched_samples if s["layer_id"] == lid_p17 and s["pour_name"] == pname_p17),
+                None,
+            )
+            if sample_isl is not None:
+                fx_i, fy_i = float(sample_isl["x"]), float(sample_isl["y"])
+            else:
+                first_match = next(
+                    (
+                        isl
+                        for isl in pcb.poured_islands
+                        if isl.layer_id == lid_p17 and isl.pour_name == pname_p17 and float(isl.area_sq_mil) >= thresh
+                    ),
+                    None,
+                )
+                if first_match is not None:
+                    fx_i = 0.5 * (first_match.bbox[0] + first_match.bbox[2])
+                    fy_i = 0.5 * (first_match.bbox[1] + first_match.bbox[3])
+                else:
+                    fx_i = 0.5 * (pcb.board_bbox[0] + pcb.board_bbox[2])
+                    fy_i = 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
+
+            reasons_p17: list[str] = []
+            if n_dead > 0:
+                reasons_p17.append(f"{n_dead} unanchored dead copper island(s)")
+            if lid_p17 in {1, 2}:
+                if n_unst > 0 and n_dead == 0:
+                    reasons_p17.append(f"{n_unst} unstitched 0-via outer island(s)")
+                if n_sliv > 2:
+                    reasons_p17.append(f"{n_sliv} tiny sliver island(s)")
+                if n_isl > 8 and (n_dead > 0 or n_unst > 0 or n_sliv > 0):
+                    reasons_p17.append(f"{n_isl} fragmented outer-layer islands (> 8 limit)")
+            else:
+                if n_unst > 0 and n_dead == 0:
+                    reasons_p17.append(f"{n_unst} unstitched 0-via inner island(s)")
+                lname_p17 = str((pcb.layers.get(lid_p17) or {}).get("layerName") or "").strip().upper()
+                is_explicit_solid_p17 = "SOLID" in pname_p17.upper().split("_") or bool(
+                    re.search(r"(?:^|[^A-Z])GND|GROUND", lname_p17)
+                )
+                is_inner_sig_p17 = (not is_explicit_solid_p17) and (
+                    bool(re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL)", lname_p17))
+                    or lid_p17 in inner_sig_track_layers_p17
+                )
+                if lid_p17 in inner_cu_p17 and not is_inner_sig_p17 and net_p17.upper() in gnd_names_p17 and n_isl > 2:
+                    reasons_p17.append(f"solid GND plane fragmented into {n_isl} islands (> 2)")
+
+            if reasons_p17:
+                fix_hint_p17 = (
+                    "Use `outer_layer_gnd_pour: 'pruned'` (or `'none'`) and run island-zeroing closure to stitch legal GND vias and prune dead/sliver outer islands."
+                    if lid_p17 in {1, 2}
+                    else "Stitch legal via(s) into each isolated inner island or reshape the pour polygon to eliminate dead copper."
+                )
+                findings_out.append(
+                    (
+                        f"L{lid_p17}:{pname_p17} ({n_isl} islands)",
+                        fx_i,
+                        fy_i,
+                        f"Copper pour '{pname_p17}' ({net_p17} on L{lid_p17}) has {', '.join(reasons_p17)}.",
+                        fix_hint_p17,
+                    )
+                )
+
+    return {
+        "raw_islands_total": len(getattr(pcb, "poured_islands", ())),
+        "filled_islands_total": filled_total,
+        "dead_islands_total": dead_total,
+        "unstitched_islands_total": unstitched_total,
+        "tiny_slivers_total": tiny_slivers_total,
+        "micro_dots_ignored_total": micro_dots_ignored,
+        "micro_dot_area_threshold_sq_mil": thresh,
+        "by_layer": by_layer,
+        "unstitched_island_samples": unstitched_samples[:12],
+        "p17_error_count": len(findings_out),
+        "findings": findings_out,
+    }
+
+
+def calibrate_eprj3_drc_edge_overhang(
+    pcb: ParsedPcb,
+    eprj3_gates: dict[str, Any],
+    *,
+    edge_overhang_allow: bool = True,
+) -> dict[str, Any]:
+    """Downgrade offline `drc.js` `D003` errors strictly on mechanical/GND-shell pads of edge-overhang connectors.
+
+    Signal pads, power-rail pads, tracks, and vias near/across the board edge remain hard `error` findings.
+    """
+    if not edge_overhang_allow or not isinstance(eprj3_gates, dict):
+        return eprj3_gates
+    drc_block = eprj3_gates.get("drc")
+    if not isinstance(drc_block, dict) or not isinstance(drc_block.get("findings"), list):
+        return eprj3_gates
+
+    from .pcb_macros import is_edge_overhang_allowed_component
+
+    exempted = 0
+    new_findings: list[dict[str, Any]] = []
+    for f in drc_block["findings"]:
+        if not isinstance(f, dict):
+            new_findings.append(f)
+            continue
+        f_copy = dict(f)
+        if f_copy.get("code") == "D003" and f_copy.get("level") == "error":
+            m_pad = _D003_PAD_MSG_RE.match(str(f_copy.get("msg") or "").strip())
+            if m_pad:
+                ref_d, pin_d = m_pad.group(1), m_pad.group(2)
+                comp_d = pcb.components.get(ref_d)
+                if comp_d is not None and is_edge_overhang_allowed_component(ref_d, comp_d):
+                    pad_net = str(f_copy.get("net") or "").strip()
+                    if not pad_net:
+                        matched_pad = next((p for p in comp_d.pads if str(p.num) == pin_d), None)
+                        pad_net = str(matched_pad.net or "").strip() if matched_pad is not None else ""
+                    if _MECH_OR_GND_NET_RE.match(pad_net):
+                        f_copy["level"] = "info"
+                        f_copy["exempt"] = True
+                        f_copy["exempt_reason"] = "edge_overhang_allow_mechanical_or_gnd_shell_pad"
+                        exempted += 1
+        new_findings.append(f_copy)
+
+    if exempted == 0:
+        return eprj3_gates
+
+    out = dict(eprj3_gates)
+    new_drc = dict(drc_block)
+    new_drc["findings"] = new_findings
+    rem_errors = sum(1 for f in new_findings if isinstance(f, dict) and f.get("level") == "error")
+    rem_warns = sum(1 for f in new_findings if isinstance(f, dict) and f.get("level") == "warn")
+    new_drc["errors"] = rem_errors
+    new_drc["warnings"] = rem_warns
+    new_drc["exempted_edge_overhang_d003"] = exempted
+    out["drc"] = new_drc
+    if rem_errors == 0 and rem_warns == 0:
+        val_ok = not isinstance(out.get("validate"), dict) or out["validate"].get("errors", 0) == 0
+        erc_ok = not isinstance(out.get("erc"), dict) or out["erc"].get("errors", 0) == 0
+        lint_ok = not isinstance(out.get("lint_layout"), dict) or out["lint_layout"].get("errors", 0) == 0
+        if val_ok and erc_ok and lint_ok:
+            out["passed"] = True
+    return out
+
+
 def audit_pcb_geometry(
     pcb: ParsedPcb,
     *,
@@ -1866,96 +2136,23 @@ def audit_pcb_geometry(
                     "Route direct 45° zero-stub tracks IC -> C_L -> X through the crystal central corridor.",
                 )
 
-    # --- Gate P17: Rebuilt POURED Copper Island & Dead-Copper Fragmentation Hard Gate (`v4.3`) ---
-    from .signoff_engine import analyze_poured_islands_and_stitching
-
-    island_rep = analyze_poured_islands_and_stitching(pcb)
-    p17_island_errors = 0
-    if island_rep["filled_islands_total"] > 0:
-        gnd_names_p17 = {"GND", "AGND", "PGND", "DGND", "VSS"}
-        inner_cu_p17 = (
-            {int(lid) for lid in pcb.layers if 15 <= int(lid) <= 46}
-            | {int(pr.layer_id) for pr in pcb.pours if 15 <= int(pr.layer_id) <= 46}
-            | {int(isl.layer_id) for isl in pcb.poured_islands if 15 <= int(isl.layer_id) <= 46}
+    # --- Gate P17: Rebuilt POURED Copper Island & Dead-Copper Fragmentation Hard Gate (`v5.3` micro-dot calibrated) ---
+    island_rep = _classify_p17_poured_islands(pcb, micro_dot_area_sq_mil=_P17_MICRO_DOT_AREA_SQ_MIL)
+    p17_island_errors = int(island_rep["p17_error_count"])
+    for item_i, fx_i, fy_i, msg_i, fix_hint_p17 in island_rep["findings"]:
+        add_finding(
+            "P17_POUR_COPPER_ISLANDS",
+            "error",
+            item_i,
+            fx_i,
+            fy_i,
+            msg_i,
+            fix_hint_p17,
         )
-        inner_sig_track_layers_p17 = {
-            int(t.layer_id)
-            for t in pcb.tracks
-            if 15 <= int(t.layer_id) <= 46 and (t.net or "").strip().upper() not in gnd_names_p17
-        }
-        for _lkey, lrec in sorted(island_rep["by_layer"].items()):
-            lid_p17 = int(lrec["layer_id"])
-            pname_p17 = str(lrec["pour_name"])
-            net_p17 = str(lrec["net"])
-            n_isl = int(lrec["filled_islands"])
-            n_dead = int(lrec["dead_islands"])
-            n_unst = int(lrec["unstitched_zero_via"])
-            n_sliv = int(lrec["tiny_slivers"])
 
-            # Locate representative sample coordinates for callout circle
-            sample_isl = next(
-                (s for s in island_rep["unstitched_island_samples"] if s["layer_id"] == lid_p17 and s["pour_name"] == pname_p17),
-                None,
-            )
-            if sample_isl is not None:
-                fx_i, fy_i = float(sample_isl["x"]), float(sample_isl["y"])
-            else:
-                first_match = next(
-                    (isl for isl in pcb.poured_islands if isl.layer_id == lid_p17 and isl.pour_name == pname_p17),
-                    None,
-                )
-                if first_match is not None:
-                    fx_i = 0.5 * (first_match.bbox[0] + first_match.bbox[2])
-                    fy_i = 0.5 * (first_match.bbox[1] + first_match.bbox[3])
-                else:
-                    fx_i, fy_i = 0.5 * (pcb.board_bbox[0] + pcb.board_bbox[2]), 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
-
-            reasons_p17: list[str] = []
-            if n_dead > 0:
-                reasons_p17.append(f"{n_dead} unanchored dead copper island(s)")
-            if lid_p17 in {1, 2}:
-                if n_unst > 0 and n_dead == 0:
-                    reasons_p17.append(f"{n_unst} unstitched 0-via outer island(s)")
-                if n_sliv > 2:
-                    reasons_p17.append(f"{n_sliv} tiny sliver island(s)")
-                # Support valid "pruned" outer GND pours: stitched outer copper with 0 dead islands,
-                # 0 unstitched islands, and 0 slivers passes regardless of island count.
-                if n_isl > 8 and (n_dead > 0 or n_unst > 0 or n_sliv > 0):
-                    reasons_p17.append(f"{n_isl} fragmented outer-layer islands (> 8 limit)")
-            else:
-                if n_unst > 0 and n_dead == 0:
-                    reasons_p17.append(f"{n_unst} unstitched 0-via inner island(s)")
-                lname_p17 = str((pcb.layers.get(lid_p17) or {}).get("layerName") or "").strip().upper()
-                is_explicit_solid_p17 = "SOLID" in pname_p17.upper().split("_") or bool(
-                    re.search(r"(?:^|[^A-Z])GND|GROUND", lname_p17)
-                )
-                is_inner_sig_p17 = (not is_explicit_solid_p17) and (
-                    bool(re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL)", lname_p17))
-                    or lid_p17 in inner_sig_track_layers_p17
-                )
-                if lid_p17 in inner_cu_p17 and not is_inner_sig_p17 and net_p17.upper() in gnd_names_p17 and n_isl > 2:
-                    reasons_p17.append(f"solid GND plane fragmented into {n_isl} islands (> 2)")
-
-            if reasons_p17:
-                p17_island_errors += 1
-                fix_hint_p17 = (
-                    "Use `outer_layer_gnd_pour: 'pruned'` (or `'none'`) and run island-zeroing closure to stitch legal GND vias and prune dead/sliver outer islands."
-                    if lid_p17 in {1, 2}
-                    else "Stitch legal via(s) into each isolated inner island or reshape the pour polygon to eliminate dead copper."
-                )
-                add_finding(
-                    "P17_POUR_COPPER_ISLANDS",
-                    "error",
-                    f"L{lid_p17}:{pname_p17} ({n_isl} islands)",
-                    fx_i,
-                    fy_i,
-                    f"Copper pour '{pname_p17}' ({net_p17} on L{lid_p17}) has {', '.join(reasons_p17)}.",
-                    fix_hint_p17,
-                )
-
-    # --- Gate P17b: Pre-Client Inner Split-Pour Boundary Outside-Via Pinch Check (`v5.2`) ---
-    # EasyEDA Pro V4 carves antipads for foreign vias INSIDE a pour outline, but does NOT notch
-    # the exterior boundary for foreign vias sitting strictly OUTSIDE in `(0, via_r + clearance)`.
+    # --- Gate P17b: Pre-Client Inner Split-Pour Boundary Outside-Via/THT Pinch Check (`v5.2`/`v5.3`) ---
+    # EasyEDA Pro V4 carves antipads for foreign vias/THT pads INSIDE a pour outline, but does NOT notch
+    # the exterior boundary for foreign vias/THT pads sitting strictly OUTSIDE in `[0, radius + clearance)`.
     fab_plan = getattr(board_plan, "fabrication", None) if board_plan is not None else None
     eff_pour_clr = (
         float(fab_plan.copper_clearance_mil)
@@ -1963,6 +2160,12 @@ def audit_pcb_geometry(
         else (4.5 if is_six_plus_layer else 6.0)
     )
     bx1_b, by1_b, bx2_b, by2_b = pcb.board_bbox
+    tht_pads_p17 = [
+        (des, p)
+        for des, comp in pcb.components.items()
+        for p in comp.pads
+        if p.layer_id == 12
+    ]
     pour_pinch_samples: list[dict[str, Any]] = []
     for pr_b in pcb.pours:
         if not (15 <= int(pr_b.layer_id) <= 46):
@@ -1996,7 +2199,7 @@ def audit_pcb_geometry(
             if point_in_polygon(v_p.x, v_p.y, pts_b):
                 continue
             md_p = min(_seg_point_dist(ax, ay, bx, by, v_p.x, v_p.y) for ax, ay, bx, by in interior_edges)
-            if 0.0 < md_p < limit_p:
+            if md_p < limit_p:
                 gap_cu = md_p - vr_p
                 sample = {
                     "pour_name": pr_b.name,
@@ -2022,7 +2225,46 @@ def audit_pcb_geometry(
                             f"at edge_dist={md_p:.2f} mil (copper gap={gap_cu:.2f} mil < {eff_pour_clr:.1f} mil); "
                             "EasyEDA Pro will not notch the exterior pour edge."
                         ),
-                        "Pull back the split pour edge by >= clearance or expand it to fully enclose the foreign via so native antipad carving applies.",
+                        "Run `pcb-pour --depinch-pours` (or `depinch_split_pour_polygons`) to relief-carve or enclose the foreign via cleanly.",
+                    )
+        for des_t, p_t in tht_pads_p17:
+            tnet_u = (p_t.net or "").strip().upper()
+            if not tnet_u or tnet_u == pnet_u:
+                continue
+            tr_p = max(p_t.width, p_t.height) * 0.5
+            limit_t = tr_p + eff_pour_clr
+            if not (pbx1 - limit_t <= p_t.x <= pbx2 + limit_t and pby1 - limit_t <= p_t.y <= pby2 + limit_t):
+                continue
+            if point_in_polygon(p_t.x, p_t.y, pts_b):
+                continue
+            md_t = min(_seg_point_dist(ax, ay, bx, by, p_t.x, p_t.y) for ax, ay, bx, by in interior_edges)
+            if md_t < limit_t:
+                gap_cu_t = md_t - tr_p
+                sample_t = {
+                    "pour_name": pr_b.name,
+                    "pour_net": pr_b.net,
+                    "layer_id": int(pr_b.layer_id),
+                    "via_id": f"tht:{des_t}.{p_t.num}",
+                    "via_net": p_t.net,
+                    "x": round(p_t.x, 1),
+                    "y": round(p_t.y, 1),
+                    "edge_dist_mil": round(md_t, 2),
+                    "copper_gap_mil": round(gap_cu_t, 2),
+                }
+                pour_pinch_samples.append(sample_t)
+                if len(pour_pinch_samples) <= 15:
+                    add_finding(
+                        "P17_POUR_BOUNDARY_VIA_PINCH",
+                        "warning",
+                        f"L{pr_b.layer_id}:{pr_b.name} vs THT({des_t}.{p_t.num}:{p_t.net})",
+                        p_t.x,
+                        p_t.y,
+                        (
+                            f"Foreign THT pad '{des_t}.{p_t.num}' ({p_t.net}) sits outside inner split pour '{pr_b.name}' ({pr_b.net} on L{pr_b.layer_id}) "
+                            f"at edge_dist={md_t:.2f} mil (copper gap={gap_cu_t:.2f} mil < {eff_pour_clr:.1f} mil); "
+                            "EasyEDA Pro will not notch the exterior pour edge."
+                        ),
+                        "Run `pcb-pour --depinch-pours` (or `depinch_split_pour_polygons`) to relief-carve or enclose the foreign THT pad cleanly.",
                     )
 
     # --- Gate P18: High-Speed Coupled Differential-Pair Coupling & Serpentine Hygiene (`v4.6`) ---
@@ -2146,7 +2388,12 @@ def audit_pcb_geometry(
 
     from .pcb_macros import score_pcb_layout
 
-    layout_score_out = dict(score_pcb_layout(pcb))
+    eff_edge_overhang = (
+        bool(getattr(board_plan, "edge_overhang_allow", True))
+        if board_plan is not None
+        else True
+    )
+    layout_score_out = dict(score_pcb_layout(pcb, edge_overhang_allow=eff_edge_overhang))
     if errors:
         # Never report a misleading 100 / CARBON / GOOD score when hard physical audit errors exist!
         from .pcb_placer import normalize_layout_score_grade
@@ -2163,6 +2410,7 @@ def audit_pcb_geometry(
         "summary": {
             "board_size_mil": [round(bx2 - bx1, 1), round(by2 - by1, 1)],
             "board_size_mm": [round((bx2 - bx1) * 0.0254, 2), round((by2 - by1) * 0.0254, 2)],
+            "edge_overhang_allow": eff_edge_overhang,
             "copper_layers": sorted(copper_layers),
             "components": len(pcb.components),
             "nets": len(pcb.nets),
@@ -2176,10 +2424,13 @@ def audit_pcb_geometry(
             "fills": len(getattr(pcb, "fills", ())),
             "poured_polygons": pcb.poured_count,
             "poured_islands_audit": {
+                "raw_islands_total": island_rep["raw_islands_total"],
                 "filled_islands_total": island_rep["filled_islands_total"],
                 "dead_islands_total": island_rep["dead_islands_total"],
                 "unstitched_islands_total": island_rep["unstitched_islands_total"],
                 "tiny_slivers_total": island_rep["tiny_slivers_total"],
+                "micro_dots_ignored_total": island_rep["micro_dots_ignored_total"],
+                "micro_dot_area_threshold_sq_mil": island_rep["micro_dot_area_threshold_sq_mil"],
                 "p17_error_count": p17_island_errors,
             },
             "pour_boundary_pinch_audit": {

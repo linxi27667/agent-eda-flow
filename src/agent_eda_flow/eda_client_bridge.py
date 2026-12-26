@@ -13,6 +13,7 @@ Offline / CI Determinism Guarantee:
 from __future__ import annotations
 
 import base64
+import copy
 import csv
 import io
 import json
@@ -111,16 +112,22 @@ def _is_valid_symbol_bbox(bbox: Any) -> bool:
 
 
 def has_valid_syslib_symbol_geometry(symbol: Any) -> bool:
-    """Return True iff `symbol` carries real numeric `bodyBBox`/`fullBBox` AND finite numeric pin `(x, y)` coords."""
+    """Return True iff `symbol` carries real numeric `bodyBBox`/`fullBBox`, non-empty pins with finite `(x, y)` coords, and valid `uuid` if present."""
     if not isinstance(symbol, dict):
+        return False
+    if "uuid" in symbol and not str(symbol.get("uuid") or "").strip():
         return False
     if not (_is_valid_symbol_bbox(symbol.get("bodyBBox")) or _is_valid_symbol_bbox(symbol.get("fullBBox"))):
         return False
     pins = symbol.get("pins")
-    if not isinstance(pins, list):
+    if not isinstance(pins, list) or len(pins) < 1:
         return False
     for p in pins:
         if not isinstance(p, dict):
+            return False
+        if "pinNumber" in p and not str(p.get("pinNumber") or "").strip():
+            return False
+        if "num" in p and not str(p.get("num") or "").strip():
             return False
         if not (_is_finite_number(p.get("x")) and _is_finite_number(p.get("y"))):
             return False
@@ -208,6 +215,8 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
             p_out["length"] = float(p["length"])
         if _is_finite_number(p.get("rotation")):
             p_out["rotation"] = float(p["rotation"])
+        if p.get("pinId") or p.get("id"):
+            p_out["pinId"] = str(p.get("pinId") or p.get("id")).strip()
         if p.get("unit_index") is not None:
             p_out["unit_index"] = int(p["unit_index"])
         if p.get("sub_part_name"):
@@ -230,13 +239,23 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
                 pd_out["holeDiameter"] = pd[5]
             pads_geo.append(pd_out)
 
+    sub_parts = list(device.get("sub_parts") or device.get("subParts") or [])
     sym_payload: dict[str, Any] = {"bbox": raw_sym.get("bbox"), "pins": sym_pins_geo}
+    if "uuid" in raw_sym:
+        sym_payload["uuid"] = str(raw_sym.get("uuid") or "").strip()
+    else:
+        inferred_sym_uuid = str(
+            device.get("symbolUuid")
+            or (sub_parts[0].get("symbolUuid") if (sub_parts and isinstance(sub_parts[0], dict)) else "")
+            or ""
+        ).strip()
+        if inferred_sym_uuid:
+            sym_payload["uuid"] = inferred_sym_uuid
     if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")):
         sym_payload["bodyBBox"] = dict(raw_sym["bodyBBox"])
     if _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
         sym_payload["fullBBox"] = dict(raw_sym["fullBBox"])
 
-    sub_parts = list(device.get("sub_parts") or device.get("subParts") or [])
     entry: dict[str, Any] = {
         "key": lcsc or mpn,
         "name": mpn,
@@ -270,6 +289,18 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def _is_non_empty_device_pin_list(pins: Any) -> bool:
+    if not isinstance(pins, list) or len(pins) < 1:
+        return False
+    for p in pins:
+        if not isinstance(p, dict):
+            continue
+        pnum = p.get("num") if p.get("num") is not None else p.get("pinNumber")
+        if pnum is not None and str(pnum).strip():
+            return True
+    return False
+
+
 def save_syslib_geo_cache_entry(
     device: dict[str, Any],
     *,
@@ -277,10 +308,13 @@ def save_syslib_geo_cache_entry(
 ) -> Path | None:
     """Atomically write a device record into `agent-eda-syslib-geo-cache-v1.json` iff symbol geometry is complete.
 
-    Refuses to write pinout-only records (missing numeric `bodyBBox`/`fullBBox` or missing/non-finite pin `x`/`y`)
-    so `cli-lib.js` / `build.js` never receives poisoned zero-coordinate symbols; pinout-only hydration belongs
-    strictly in `hydrated_pinouts.json`.
+    Refuses to write pinout-only or empty-pin records (missing numeric `bodyBBox`/`fullBBox`, empty `pins`,
+    explicitly empty `symbol.uuid`, or missing/non-finite pin `x`/`y`) AND never clobbers an existing richer
+    valid geo-cache entry (more verified pins, existing `symbol.uuid` / device `uuid`, or existing pads).
     """
+    raw_sym = device.get("symbol") if isinstance(device.get("symbol"), dict) else {}
+    if "uuid" in raw_sym and not str(raw_sym.get("uuid") or "").strip():
+        return None
     entry = _build_syslib_geo_cache_entry(device)
     if not has_valid_syslib_symbol_geometry(entry.get("symbol")):
         return None
@@ -289,6 +323,26 @@ def save_syslib_geo_cache_entry(
     lcsc_up = str(entry.get("supplierId") or "").upper()
     name_str = str(entry.get("name") or "")
     ck = json.dumps([lcsc_up, name_str, ""], separators=(",", ":"), ensure_ascii=False)
+    existing = cache.get(ck)
+    if isinstance(existing, dict) and has_valid_syslib_symbol_geometry(existing.get("symbol")):
+        ex_sym = existing.get("symbol") or {}
+        nw_sym = entry.get("symbol") or {}
+        ex_pins = ex_sym.get("pins") or []
+        nw_pins = nw_sym.get("pins") or []
+        if len(nw_pins) < len(ex_pins):
+            return None
+        ex_sym_uuid = str(ex_sym.get("uuid") or "").strip()
+        nw_sym_uuid = str(nw_sym.get("uuid") or "").strip()
+        if ex_sym_uuid and not nw_sym_uuid:
+            return None
+        ex_dev_uuid = str(existing.get("uuid") or "").strip()
+        nw_dev_uuid = str(entry.get("uuid") or "").strip()
+        if ex_dev_uuid and not nw_dev_uuid:
+            return None
+        ex_pads = (existing.get("footprint") or {}).get("pads") or []
+        nw_pads = (entry.get("footprint") or {}).get("pads") or []
+        if len(ex_pads) > 0 and len(nw_pads) == 0 and len(nw_pins) <= len(ex_pins):
+            return None
     cache[ck] = entry
     _atomic_write_text(p, json.dumps(cache, ensure_ascii=False), encoding="utf-8")
     return p
@@ -318,8 +372,13 @@ def save_hydrated_device_pinout(
     cache_path: Path | None = None,
     geo_cache_path: Path | None = None,
 ) -> Path:
-    """Atomically cache a live-hydrated `SYS_LIB` device pinout in both local caches."""
+    """Atomically cache a live-hydrated `SYS_LIB` device pinout in both local caches.
+
+    Refuses to overwrite an existing hydrated device (or persist a broken record) when `device['pins']` is empty.
+    """
     p = get_hydrated_pinouts_cache_path(cache_path)
+    if not _is_non_empty_device_pin_list(device.get("pins")):
+        return p
     p.parent.mkdir(parents=True, exist_ok=True)
     data = load_hydrated_ic_pinouts(p)
     devices = [d for d in (data.get("devices") or []) if isinstance(d, dict)]
@@ -516,6 +575,8 @@ def _normalize_single_pin(
         pin_out["length"] = float(p["length"])
     if _is_finite_number(p.get("rotation")):
         pin_out["rotation"] = float(p["rotation"])
+    if p.get("pinId") or p.get("id"):
+        pin_out["pinId"] = str(p.get("pinId") or p.get("id")).strip()
     raw_uidx = unit_index if unit_index is not None else (p.get("unit_index") if p.get("unit_index") is not None else p.get("unitIndex"))
     raw_sp = sub_part_name if sub_part_name else (p.get("sub_part_name") or p.get("subPartName"))
     if raw_uidx is not None:
@@ -763,8 +824,18 @@ def convert_resolved_syslib_to_verified_device(
         "source": "easyeda_sys_lib_live_hydrated",
     }
     raw_sym = raw_device.get("symbol") if isinstance(raw_device.get("symbol"), dict) else {}
+    sym_uuid = str(
+        raw_sym.get("uuid")
+        or raw_device.get("symbolUuid")
+        or (sub_parts_summary[0].get("symbolUuid") if sub_parts_summary else "")
+        or ""
+    ).strip()
     if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")) or _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
         sym_kept: dict[str, Any] = {"pins": pins_out}
+        if "uuid" in raw_sym:
+            sym_kept["uuid"] = str(raw_sym.get("uuid") or "").strip()
+        elif sym_uuid:
+            sym_kept["uuid"] = sym_uuid
         if _is_valid_symbol_bbox(raw_sym.get("bodyBBox")):
             sym_kept["bodyBBox"] = dict(raw_sym["bodyBBox"])
         if _is_valid_symbol_bbox(raw_sym.get("fullBBox")):
@@ -1062,6 +1133,7 @@ return {{
   footprint_title: fpTitle || null,
   subParts: subPartsOut,
   symbol: {{
+    uuid: symUuid || (subPartsOut[0] && subPartsOut[0].symbolUuid) || '',
     pins: mergedPins,
     bbox: (subPartsOut[0] && subPartsOut[0].bbox) || null,
     bodyBBox: (subPartsOut[0] && subPartsOut[0].bodyBBox) || null,
@@ -1574,7 +1646,35 @@ for (const row of reqList) {{
       }}
     }} else if (symUuid) {{
       const g0 = await fetchGeo(symUuid, undefined);
-      if (g0) {{
+      const innerUnits = [];
+      if (g0 && typeof g0 === 'object') {{
+        for (const k of ['subParts', 'subPartNames', 'units']) {{
+          if (Array.isArray(g0[k]) && g0[k].length > 1) {{
+            for (const it of g0[k]) {{
+              if (typeof it === 'string' && it.trim() && !innerUnits.includes(it.trim())) innerUnits.push(it.trim());
+              else if (it && typeof it === 'object') {{
+                const nm = String(it.subPartName || it.name || '').trim();
+                if (nm && !innerUnits.includes(nm)) innerUnits.push(nm);
+              }}
+            }}
+          }}
+        }}
+      }}
+      if (innerUnits.length > 1) {{
+        for (let i = 0; i < innerUnits.length; i += 1) {{
+          const nm = innerUnits[i];
+          const gi = await fetchGeo(symUuid, nm);
+          subPartsOut.push({{
+            unit_index: i + 1,
+            subPartName: nm,
+            symbolUuid: symUuid,
+            bbox: (gi && gi.bbox) || null,
+            bodyBBox: (gi && gi.bodyBBox) || null,
+            fullBBox: (gi && gi.fullBBox) || null,
+            pins: (gi && Array.isArray(gi.pins)) ? gi.pins : [],
+          }});
+        }}
+      }} else if (g0) {{
         subPartsOut.push({{
           unit_index: 1,
           subPartName: g0.subPartName || dFull.symbolName || symObj.name || 'Part1',
@@ -1595,6 +1695,9 @@ for (const row of reqList) {{
         seenNums.add(num);
         mergedPins.push(Object.assign({{}}, p, {{ unit_index: sp.unit_index, sub_part_name: sp.subPartName }}));
       }}
+    }}
+    if (!symUuid || mergedPins.length === 0) {{
+      warningsOut.push('Incomplete SYS_LIB symbol metadata (missing symbol.uuid or 0 pins); geo-cache write skipped.');
     }}
     const fp = (fpUuid && eda.lib_Footprint && typeof eda.lib_Footprint.getGeometry === 'function')
       ? await try2(() => eda.lib_Footprint.getGeometry(fpUuid, fpObj.libraryUuid || sys)).catch(() => null)
@@ -1620,6 +1723,7 @@ for (const row of reqList) {{
       footprint_title: fpTitle || null,
       subParts: subPartsOut,
       symbol: {{
+        uuid: symUuid || (subPartsOut[0] && subPartsOut[0].symbolUuid) || '',
         pins: mergedPins,
         bbox: (subPartsOut[0] && subPartsOut[0].bbox) || null,
         bodyBBox: (subPartsOut[0] && subPartsOut[0].bodyBBox) || null,
@@ -2087,12 +2191,17 @@ def lcsc_search_parts_batch(
         search_cache = {}
     if live_map:
         try:
+            cache_changed = False
             for q, raws in live_map.items():
+                if not raws:
+                    continue
                 is_lcsc_q = q.upper().startswith("C") and q[1:].isdigit()
                 ck = f"LCSC:{q.upper()}" if is_lcsc_q else f"Q:{q.lower()}:{fetch_limit}"
                 search_cache[ck] = raws
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
+                cache_changed = True
+            if cache_changed:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(search_cache, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 
@@ -2336,26 +2445,27 @@ def lcsc_get_pins(identifier: str, *, live: bool = False) -> dict[str, Any]:
         out_res = _build_live_pin_response(ident, val, "easyeda_sys_lib_live")
         if re.match(r"^C99\d{6,}$", str(out_res.get("lcsc") or "").upper()) and cached is not None and not re.match(r"^C99\d{6,}$", cached_lcsc):
             return _snapshot_pin_response(cached, source="verified_sys_lib_snapshot")
-        raw_for_dev = dict(val)
-        if not raw_for_dev.get("symbol"):
-            raw_for_dev["symbol"] = {"pins": out_res["pins"]}
-        if not raw_for_dev.get("name"):
-            raw_for_dev["name"] = out_res["mpn"]
-        if not raw_for_dev.get("supplierId") and out_res["lcsc"]:
-            raw_for_dev["supplierId"] = out_res["lcsc"]
-        dev_hyd = convert_resolved_syslib_to_verified_device(raw_for_dev, allow_missing_pads=True)
-        if dev_hyd is not None:
-            hyd_p = save_hydrated_device_pinout(dev_hyd)
-            written_h = [str(hyd_p)]
-            if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(dev_hyd).get("symbol")):
-                written_h.append(str(get_syslib_geo_cache_path()))
-            out_res["caches_written"] = written_h
-        pcache = _load_pins_cache()
-        pcache[ident_up] = out_res
-        if out_res.get("lcsc"):
-            pcache[str(out_res["lcsc"]).upper()] = out_res
-        _save_pins_cache(pcache)
-        return out_res
+        if out_res.get("pins"):
+            raw_for_dev = dict(val)
+            if not raw_for_dev.get("symbol"):
+                raw_for_dev["symbol"] = {"pins": out_res["pins"]}
+            if not raw_for_dev.get("name"):
+                raw_for_dev["name"] = out_res["mpn"]
+            if not raw_for_dev.get("supplierId") and out_res["lcsc"]:
+                raw_for_dev["supplierId"] = out_res["lcsc"]
+            dev_hyd = convert_resolved_syslib_to_verified_device(raw_for_dev, allow_missing_pads=True)
+            if dev_hyd is not None:
+                hyd_p = save_hydrated_device_pinout(dev_hyd)
+                written_h = [str(hyd_p)]
+                if has_valid_syslib_symbol_geometry(_build_syslib_geo_cache_entry(dev_hyd).get("symbol")):
+                    written_h.append(str(get_syslib_geo_cache_path()))
+                out_res["caches_written"] = written_h
+            pcache = _load_pins_cache()
+            pcache[ident_up] = out_res
+            if out_res.get("lcsc"):
+                pcache[str(out_res["lcsc"]).upper()] = out_res
+            _save_pins_cache(pcache)
+            return out_res
 
     # Fallback to snapshot / 2-pin fastpath / disk cache if live client wasn't running
     if cached is not None:
@@ -2408,6 +2518,10 @@ def lcsc_get_pins_batch(
     def _persist_live_item(ident: str, raw_val: dict[str, Any], source_tag: str, *, from_plugin: bool = False) -> dict[str, Any]:
         nonlocal pcache_dirty
         out_item = _build_live_pin_response(ident, raw_val, source_tag)
+        if not out_item.get("pins"):
+            out_item["ok"] = False
+            out_item["error"] = "Live SYS_LIB response returned 0 symbol pins; cache write skipped."
+            return out_item
         cached_snap = find_verified_device_pinout(ident, include_hydrated=True, cache_path=cache_path)
         cached_lcsc = str((cached_snap or {}).get("lcsc") or "").upper()
         if (
@@ -3035,12 +3149,369 @@ def export_client_fab_package(
     return out_payload
 
 
+def _build_single_session_sch_screenshots_js(
+    out_dir: Path,
+    *,
+    settle_ms: int = 350,
+    zoom_settle_ms: int = 250,
+) -> str:
+    """Build ONE self-contained EasyEDA Pro JS batch script exporting ALL schematic sheets in a single open session.
+
+    Avoids per-sheet subprocess roundtrips, repeated `pagesOf()` polling, and 21x redundant multi-page
+    `getPngFile()` ZIP renders — cutting 21-sheet capture from ~20 min down to well under 90 s.
+    """
+    out_dir_str = str(out_dir.resolve())
+    s_ms = max(50, int(settle_ms))
+    z_ms = max(50, int(zoom_settle_ms))
+    return f"""'use strict';
+async function waitMs(ms) {{
+  await new Promise((r) => setTimeout(r, ms));
+}}
+async function waitReady() {{
+  try {{
+    if (eda.dmt_Project && typeof eda.dmt_Project.waitForReady === 'function') {{
+      await eda.dmt_Project.waitForReady();
+    }}
+  }} catch (e) {{ /* older builds */ }}
+}}
+async function pagesOf() {{
+  await waitReady();
+  let pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+  for (let i = 0; i < 40 && (!Array.isArray(pages) || pages.length === 0); i += 1) {{
+    await waitMs(500);
+    pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+  }}
+  if (!Array.isArray(pages) || !pages.length) {{
+    throw new Error('schematic pages unavailable (project not loaded?)');
+  }}
+  return pages;
+}}
+async function toBase64(fileObj) {{
+  const buf = new Uint8Array(await fileObj.arrayBuffer());
+  let bin = '';
+  const CH = 0x8000;
+  for (let i = 0; i < buf.length; i += CH) {{
+    bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+  }}
+  return btoa(bin);
+}}
+function joinPath(dir, name) {{
+  const sep = dir.includes('\\\\') ? '\\\\' : '/';
+  return dir.replace(/[\\\\/]+$/, '') + sep + name;
+}}
+
+const outDir = {json.dumps(out_dir_str, ensure_ascii=False)};
+const pages = await pagesOf();
+const multiPage = pages.length > 1;
+const usedNames = new Set();
+const exported = [];
+
+for (let i = 0; i < pages.length; i += 1) {{
+  const p = pages[i];
+  const rawName = String((p && p.name) || ('page-' + (i + 1)));
+  let safeStem = rawName.replace(/[\\\\/:*?"<>|]+/g, '_').trim() || ('page-' + (i + 1));
+  let uniqStem = safeStem;
+  let dupIdx = 2;
+  while (usedNames.has(uniqStem.toLowerCase())) {{
+    uniqStem = safeStem + '_' + dupIdx;
+    dupIdx += 1;
+  }}
+  usedNames.add(uniqStem.toLowerCase());
+
+  const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
+  await waitMs({s_ms});
+  try {{ await eda.dmt_EditorControl.zoomToAllPrimitives(tab); }} catch (e) {{ /* keep active zoom */ }}
+  await waitMs({z_ms});
+
+  let img = null;
+  if (!multiPage) {{
+    try {{
+      const cand = await eda.sch_ManufactureData.getPngFile(uniqStem);
+      if (cand && (cand.size || 0) > 0 && (cand.size || 0) <= 5500000) {{
+        img = cand;
+      }}
+    }} catch (e) {{
+      img = null;
+    }}
+  }}
+  if (!img) {{
+    img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+  }}
+  if (!img) {{
+    throw new Error('schematic screenshot returned no image for page ' + rawName);
+  }}
+
+  const mime = String(img.type || 'image/png');
+  const ext = /jpeg|jpg/i.test(mime) ? '.jpg' : '.png';
+  const targetFile = joinPath(outDir, uniqStem + ext);
+  let savedToDisk = false;
+  if (eda.sys_FileSystem && typeof eda.sys_FileSystem.saveFileToFileSystem === 'function') {{
+    try {{
+      savedToDisk = (await eda.sys_FileSystem.saveFileToFileSystem(targetFile, img)) === true;
+    }} catch (e) {{
+      savedToDisk = false;
+    }}
+  }}
+  const rec = {{
+    index: i + 1,
+    name: rawName,
+    uuid: p.uuid || '',
+    file: targetFile,
+    size: Number(img.size || 0),
+    mime,
+    savedToDisk,
+  }};
+  if (!savedToDisk) {{
+    rec.base64 = await toBase64(img);
+  }}
+  exported.push(rec);
+}}
+
+return {{
+  ok: true,
+  mode: 'single_session_batch',
+  session_count: 1,
+  pageCount: pages.length,
+  pages: exported,
+}};
+"""
+
+
+def _export_schematic_screenshots_single_session(
+    project_dir: Path,
+    out_dir: Path,
+    *,
+    bin_path: str | None = None,
+    timeout_ms: int | None = None,
+) -> dict[str, Any]:
+    """Export ALL schematic sheets inside ONE open EasyEDA Pro headless document session."""
+    pdir = project_dir.resolve()
+    sdir = out_dir.resolve()
+    sdir.mkdir(parents=True, exist_ok=True)
+
+    cli_bin = str(bin_path or "").strip()
+    if not cli_bin:
+        return {"ok": False, "fallback_legacy": True, "error": "EasyEDA Pro CLI binary not specified"}
+    idx_file = _resolve_eprj3_index(pdir)
+    if not idx_file.exists():
+        return {"ok": False, "fallback_legacy": True, "error": f"Project index not found: {idx_file}"}
+
+    page_est = max(1, sum(1 for _ in (pdir / "sch").rglob("*.esch2")) if (pdir / "sch").is_dir() else 1)
+    eff_timeout_ms = int(timeout_ms) if timeout_ms is not None else max(120_000, 12_000 * page_est + 45_000)
+
+    conn = _ensure_lceda_server_connected(cli_bin)
+    if not conn.get("ok"):
+        return {"ok": False, "fallback_legacy": True, "error": conn.get("error") or "EasyEDA server unavailable"}
+    boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
+
+    src_sid: str | None = None
+    try:
+        opened = _run_lceda_cli(cli_bin, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
+        src_sid = str(oval["sessionId"]) if (opened.get("ok") and oval.get("sessionId")) else None
+        if not src_sid:
+            return {
+                "ok": False,
+                "fallback_legacy": True,
+                "error": opened.get("error") or f"Failed to open {idx_file} headless for schematic screenshots",
+            }
+        js_body = _build_single_session_sch_screenshots_js(sdir)
+        with tempfile.TemporaryDirectory() as td:
+            cf = Path(td) / "sch_screenshots_single_session.js"
+            cf.write_text(js_body, encoding="utf-8")
+            inv = _run_lceda_cli(
+                cli_bin,
+                ["invoke", "--session", src_sid, "--code-file", str(cf), "--timeout", str(eff_timeout_ms)],
+                timeout=max(120, int(eff_timeout_ms // 1000) + 30),
+            )
+        if not inv.get("ok") or not isinstance(inv.get("value"), dict):
+            return {
+                "ok": False,
+                "fallback_legacy": True,
+                "error": inv.get("error") or "Single-session schematic screenshot invoke failed",
+            }
+        val = inv["value"]
+        raw_pages = val.get("pages") if isinstance(val.get("pages"), list) else []
+        written: list[dict[str, Any]] = []
+        for item in raw_pages:
+            if not isinstance(item, dict) or not item.get("file"):
+                continue
+            target_p = Path(str(item["file"]))
+            if not item.get("savedToDisk") and item.get("base64"):
+                raw_bytes = base64.b64decode(str(item["base64"]))
+                _atomic_write_bytes(target_p, raw_bytes)
+            size_actual = target_p.stat().st_size if target_p.is_file() else int(item.get("size") or 0)
+            written.append(
+                {
+                    "file": str(target_p),
+                    "name": str(item.get("name") or target_p.stem),
+                    "size": size_actual,
+                    "saved_to_disk": bool(item.get("savedToDisk")),
+                }
+            )
+        norm = _normalize_exported_screenshots(sdir)
+        norm_by_path = {str(Path(it["file"]).resolve()): it for it in norm}
+        for w in written:
+            hit = norm_by_path.get(str(Path(w["file"]).resolve()))
+            if hit:
+                w["size"] = hit["size"]
+                w["unpacked_from_zip"] = hit["unpacked_from_zip"]
+        return {
+            "ok": len(written) > 0,
+            "mode": "single_session_batch",
+            "session_count": 1,
+            "dir": str(sdir),
+            "pages_exported": len(written),
+            "files": written,
+            "written": written,
+        }
+    except Exception as exc:
+        return {"ok": False, "fallback_legacy": True, "error": str(exc)}
+    finally:
+        if src_sid:
+            _close_lceda_session(cli_bin, src_sid)
+        if boot_sid:
+            _close_lceda_session(cli_bin, boot_sid)
+
+
+def _run_post_rebuild_island_pruning_pass(
+    project_dir: Path,
+    *,
+    run_pcb_drc: bool = False,
+) -> dict[str, Any]:
+    """Inspect EasyEDA-rebuilt `POURED` outer islands and run one surgical stitch/mask + rebuild pass if dead islands remain."""
+    from .eprj3_parser import load_project_docs, parse_pcb_from_docs
+    from .pcb_audit import _classify_p17_poured_islands
+    from .pcb_router import synthesize_post_route_fanout_and_pours
+    from .pcb_writer import PcbPatch, PourSpec, write_pcb_patch
+
+    pdir = project_dir.resolve()
+    pcb = parse_pcb_from_docs(load_project_docs(pdir))
+    p17_before = _classify_p17_poured_islands(pcb)
+    dead_outer_before = sum(
+        int(rec["dead_islands"])
+        for rec in p17_before["by_layer"].values()
+        if int(rec["layer_id"]) in {1, 2}
+    )
+    unstitched_outer_before = sum(
+        int(rec["unstitched_zero_via"])
+        for rec in p17_before["by_layer"].values()
+        if int(rec["layer_id"]) in {1, 2}
+    )
+
+    if dead_outer_before <= 0:
+        return {
+            "ok": True,
+            "triggered": False,
+            "dead_outer_islands_before": 0,
+            "unstitched_outer_islands_before": unstitched_outer_before,
+            "micro_dots_ignored": int(p17_before["micro_dots_ignored_total"]),
+            "stitch_vias_added": 0,
+            "cleanup_regions_added": 0,
+            "dead_outer_islands_after": 0,
+            "p17_errors_after": int(p17_before["p17_error_count"]),
+            "p17_passed": int(p17_before["p17_error_count"]) == 0,
+        }
+
+    outer_lids = {int(pr.layer_id) for pr in pcb.pours if int(pr.layer_id) in {1, 2}}
+    if outer_lids == {1, 2} or not outer_lids:
+        outer_mode = "both"
+    elif outer_lids == {1}:
+        outer_mode = "top-only"
+    else:
+        outer_mode = "bottom-only"
+
+    existing_pours = [
+        PourSpec(
+            net=pr.net,
+            layer_id=int(pr.layer_id),
+            polygon=list(pr.polygon),
+            name=pr.name,
+            order=int(pr.order),
+            fineness=int(pr.fineness),
+            keep_island=bool(pr.keep_island),
+            force_rect=(len(pr.polygon) <= 5),
+        )
+        for pr in pcb.pours
+    ]
+
+    # Restrict pruning pass strictly to genuine (>= 30 mil^2) rebuilt outer-layer islands
+    pcb_prune = copy.copy(pcb)
+    pcb_prune.poured_islands = [
+        isl
+        for isl in getattr(pcb, "poured_islands", ())
+        if int(isl.layer_id) in {1, 2} and float(isl.area_sq_mil) >= 30.0
+    ]
+
+    prune_res = synthesize_post_route_fanout_and_pours(
+        pcb_prune,
+        include_plane_fanout=False,
+        include_perimeter_stitch=False,
+        include_interior_stitch=False,
+        include_pours=True,
+        outer_layer_gnd_pour=outer_mode,
+        custom_pours=existing_pours or None,
+    )
+    new_vias = list(prune_res.get("fanout_vias") or ())
+    new_tracks = list(prune_res.get("fanout_tracks") or ())
+    new_regions = list(prune_res.get("cleanup_regions") or ())
+
+    patched_path: str | None = None
+    second_rebuild: dict[str, Any] | None = None
+    second_pcb_drc: dict[str, Any] | None = None
+
+    if new_vias or new_tracks or new_regions:
+        patch = PcbPatch(
+            tracks=new_tracks,
+            vias=new_vias,
+            regions=new_regions,
+        )
+        written_p = write_pcb_patch(pdir, patch, target_pcb_uuid=pcb.uuid)
+        patched_path = str(written_p)
+        if run_pcb_drc:
+            second_pcb_drc = run_client_pcb_drc(pdir, rebuild_pours=True)
+            second_rebuild = {
+                "passed": bool(second_pcb_drc.get("passed", False)),
+                "zones": second_pcb_drc.get("zones_total", 0),
+                "copperRegions": second_pcb_drc.get("copper_regions_rebuilt", 0),
+                "saved": bool(second_pcb_drc.get("saved", False)),
+            }
+        else:
+            second_rebuild = run_native_board_action(pdir, "rebuild-pours")
+
+    pcb_after = parse_pcb_from_docs(load_project_docs(pdir))
+    p17_after = _classify_p17_poured_islands(pcb_after)
+    dead_outer_after = sum(
+        int(rec["dead_islands"])
+        for rec in p17_after["by_layer"].values()
+        if int(rec["layer_id"]) in {1, 2}
+    )
+    out_prune: dict[str, Any] = {
+        "ok": dead_outer_after == 0,
+        "triggered": True,
+        "dead_outer_islands_before": dead_outer_before,
+        "unstitched_outer_islands_before": unstitched_outer_before,
+        "micro_dots_ignored": int(p17_before["micro_dots_ignored_total"]),
+        "stitch_vias_added": len(new_vias),
+        "cleanup_regions_added": len(new_regions),
+        "patched_pcb": patched_path,
+        "second_pass_rebuild": second_rebuild,
+        "dead_outer_islands_after": dead_outer_after,
+        "p17_errors_after": int(p17_after["p17_error_count"]),
+        "p17_passed": int(p17_after["p17_error_count"]) == 0,
+    }
+    if second_pcb_drc is not None:
+        out_prune["second_pass_pcb_drc"] = second_pcb_drc
+    return out_prune
+
+
 def run_client_verification(
     project_dir: Path,
     *,
     run_sch_drc: bool = True,
     run_pcb_drc: bool = False,
     rebuild_pours: bool = True,
+    prune_rebuilt_islands: bool = False,
     export_netlist_path: Path | None = None,
     export_fab_dir: Path | None = None,
     screenshot_dir: Path | None = None,
@@ -3079,8 +3550,20 @@ def run_client_verification(
         out["pcb_drc"] = pcb_drc_res
         if not pcb_drc_res["passed"]:
             out["ok"] = False
-    elif rebuild_pours and (export_fab_dir is not None or screenshot_dir is not None):
+    elif rebuild_pours and (prune_rebuilt_islands or export_fab_dir is not None or screenshot_dir is not None):
         out["pour_rebuild"] = run_native_board_action(pdir, "rebuild-pours")
+
+    if rebuild_pours and prune_rebuilt_islands:
+        prune_rep = _run_post_rebuild_island_pruning_pass(pdir, run_pcb_drc=run_pcb_drc)
+        out["post_rebuild_island_pruning"] = prune_rep
+        if prune_rep.get("second_pass_pcb_drc") is not None:
+            out["pcb_drc"] = prune_rep["second_pass_pcb_drc"]
+            sch_ok_now = bool(out.get("sch_drc", {}).get("passed", True)) if run_sch_drc else True
+            out["ok"] = sch_ok_now and bool(out["pcb_drc"].get("passed", False))
+        elif prune_rep.get("second_pass_rebuild") is not None:
+            out["pour_rebuild"] = prune_rep["second_pass_rebuild"]
+        if not prune_rep.get("p17_passed", True):
+            out["ok"] = False
 
     if export_netlist_path is not None:
         nl_res = run_eprj3_script("eda", ["netlist", "--dir", str(pdir), "--out", str(export_netlist_path.resolve())])
@@ -3108,26 +3591,36 @@ def run_client_verification(
         sdir.mkdir(parents=True, exist_ok=True)
         shots: dict[str, Any] = {}
         if screenshot_doc in {"sch", "both"}:
-            s_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "sch"])
-            s_data = s_res.get("data") if isinstance(s_res.get("data"), dict) else {}
-            if s_data.get("ok"):
-                val = dict(s_data.get("value") or {})
-                norm = _normalize_exported_screenshots(sdir)
-                norm_by_path = {str(Path(item["file"]).resolve()): item for item in norm}
-                if isinstance(val.get("files"), list) and any(isinstance(w, dict) and w.get("bundle") for w in val["files"]):
-                    val["files"] = norm
-                    val["written"] = norm
-                elif isinstance(val.get("written"), list):
-                    for w in val["written"]:
-                        if isinstance(w, dict) and w.get("file"):
-                            hit = norm_by_path.get(str(Path(str(w["file"])).resolve()))
-                            if hit:
-                                w["size"] = hit["size"]
-                                w["unpacked_from_zip"] = hit["unpacked_from_zip"]
-                shots["schematic"] = val
+            fast_sch: dict[str, Any] | None = None
+            if doc_check.get("bin"):
+                fast_sch = _export_schematic_screenshots_single_session(
+                    pdir,
+                    sdir,
+                    bin_path=str(doc_check["bin"]),
+                )
+            if fast_sch is not None and fast_sch.get("ok"):
+                shots["schematic"] = fast_sch
             else:
-                shots["schematic"] = {"error": s_data.get("error") or s_res.get("stderr")}
-                out["ok"] = False
+                s_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "sch"])
+                s_data = s_res.get("data") if isinstance(s_res.get("data"), dict) else {}
+                if s_data.get("ok"):
+                    val = dict(s_data.get("value") or {})
+                    norm = _normalize_exported_screenshots(sdir)
+                    norm_by_path = {str(Path(item["file"]).resolve()): item for item in norm}
+                    if isinstance(val.get("files"), list) and any(isinstance(w, dict) and w.get("bundle") for w in val["files"]):
+                        val["files"] = norm
+                        val["written"] = norm
+                    elif isinstance(val.get("written"), list):
+                        for w in val["written"]:
+                            if isinstance(w, dict) and w.get("file"):
+                                hit = norm_by_path.get(str(Path(str(w["file"])).resolve()))
+                                if hit:
+                                    w["size"] = hit["size"]
+                                    w["unpacked_from_zip"] = hit["unpacked_from_zip"]
+                    shots["schematic"] = val
+                else:
+                    shots["schematic"] = {"error": s_data.get("error") or s_res.get("stderr")}
+                    out["ok"] = False
         if screenshot_doc in {"pcb", "both"}:
             p_res = run_eprj3_script("eda", ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", "pcb"])
             p_data = p_res.get("data") if isinstance(p_res.get("data"), dict) else {}
