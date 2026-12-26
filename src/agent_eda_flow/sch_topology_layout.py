@@ -822,7 +822,7 @@ def plan_landscape_bento_placements(
                 crystal_groups_total += 1
                 cy_x = 65.0 if compact_sections else 90.0
                 lane: dict[str, tuple[float, float, int]] = {
-                    pid: (160.0, cy_x, 0),
+                    pid: (160.0, cy_x, rot_of[pid]),
                     load_caps[0]: (90.0, -20.0, rot_of[load_caps[0]]),
                     load_caps[1]: (230.0, -20.0, rot_of[load_caps[1]]),
                 }
@@ -1250,10 +1250,10 @@ def plan_landscape_bento_placements(
             if not all(pid in block_placements for pid in pids):
                 raise ValueError(f"Manual placement must cover all symbols in {blk['title']}")
             placed_local = {pid: tuple(block_placements[pid]) for pid in pids}
-        elif buck_blocks is not None and (buck := buck_block_layout({pid: flat[pid] for pid in pids})):
+        elif buck_blocks is not None and not any(pid in forced for pid in pids) and (buck := buck_block_layout({pid: flat[pid] for pid in pids})):
             placed_local, _ = buck
             buck_blocks[b_idx] = buck
-        elif carbon_blocks is not None and (carbon := carbon_block_layout({pid: flat[pid] for pid in pids})):
+        elif carbon_blocks is not None and not any(pid in forced for pid in pids) and (carbon := carbon_block_layout({pid: flat[pid] for pid in pids})):
             placed_local, _ = carbon
             carbon_blocks[b_idx] = carbon
         elif paper_limit and len(placed_local) > 2:
@@ -1476,6 +1476,7 @@ def pack_printed_sheets(
     frame_gutter: int | None = None,
     preserve_block_order: bool = False,
     sheet_papers: dict[str, tuple[int, int]] | None = None,
+    paper_decisions_out: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Compose finished functional blocks onto A4/A3 sheets without scaling content or changing wires.
 
@@ -1664,30 +1665,87 @@ def pack_printed_sheets(
         chosen_dim = override_dim if override_dim is not None else paper
         chosen_pages: list[list[tuple[int, int, int, int, int]]] | None = None
         topic_gutter = gutter
+        paper_escalation_reason: str | None = None
+        gutter_steps = list(
+            dict.fromkeys(
+                [gutter, max(40, gutter - 10), max(30, gutter - 20), max(20, gutter - 30), 10]
+                if gutter > 10
+                else [gutter]
+            )
+        )
         if override_dim is None and paper_mode == "A4-A3":
             a4_dim = (1170, 825)
-            for cand_g in dict.fromkeys([gutter, max(20, gutter - 10), 10] if gutter > 10 else [gutter]):
+            a4_best_pages: list[list[tuple[int, int, int, int, int]]] | None = None
+            for cand_g in gutter_steps:
                 a4_cand = _best_pack_for_dim(indices, ordered=ordered, dim=a4_dim, allow_fail=True, eff_gutter=cand_g)
-                if a4_cand is not None and len(a4_cand) == 1:
-                    chosen_dim = a4_dim
-                    chosen_pages = a4_cand
-                    topic_gutter = cand_g
-                    break
+                if a4_cand is not None:
+                    if a4_best_pages is None or len(a4_cand) < len(a4_best_pages):
+                        a4_best_pages = a4_cand
+                    if len(a4_cand) == 1:
+                        chosen_dim = a4_dim
+                        chosen_pages = a4_cand
+                        topic_gutter = cand_g
+                        break
+            if chosen_pages is None:
+                # Diagnose exact physical cause for A4 -> A3 escalation
+                _a4_top, a4_right, a4_usable_h, _a4_title = _paper_geom(a4_dim, 10)
+                a4_usable_w = a4_right - margin
+                oversized = [
+                    (blocks[idx_b]["title"], bounds[idx_b][2], bounds[idx_b][3])
+                    for idx_b in indices
+                    if bounds[idx_b][2] > a4_usable_w or bounds[idx_b][3] > a4_usable_h
+                ]
+                total_blk_area = sum(bounds[idx_b][2] * bounds[idx_b][3] for idx_b in indices)
+                if oversized:
+                    culprit_title, cw_o, ch_o = max(oversized, key=lambda it: it[1] * it[2])
+                    paper_escalation_reason = (
+                        f"oversized_block_for_a4: block '{culprit_title}' ({cw_o}x{ch_o} mil) "
+                        f"exceeds A4 usable canvas ({a4_usable_w}x{a4_usable_h} mil)"
+                    )
+                else:
+                    a4_pgs = len(a4_best_pages) if a4_best_pages is not None else 2
+                    paper_escalation_reason = (
+                        f"multi_block_overflow_a4: {len(indices)} blocks "
+                        f"(total_area={total_blk_area} mil^2) require {a4_pgs} A4 pages -> escalated to A3 (1680x1170)"
+                    )
         if chosen_pages is None:
-            # Prefer full breathable gutter (e.g. 50 mil); step down smoothly only if an oversized block fails to fit!
-            for cand_g in dict.fromkeys([gutter, max(30, gutter - 10), max(20, gutter - 20), 10] if gutter > 10 else [gutter]):
+            # Prefer full breathable gutter (e.g. 50 mil) whenever it achieves minimum page count;
+            # step down gutter smoothly ONLY if a tighter gutter strictly reduces page count or prevents block overflow!
+            best_cand: tuple[int, int, list[list[tuple[int, int, int, int, int]]]] | None = None
+            for cand_g in gutter_steps:
                 cand_p = _best_pack_for_dim(indices, ordered=ordered, dim=chosen_dim, allow_fail=(cand_g > 10), eff_gutter=cand_g)
-                if cand_p is not None:
-                    chosen_pages = cand_p
-                    topic_gutter = cand_g
+                if cand_p is None:
+                    continue
+                if best_cand is None or len(cand_p) < best_cand[0]:
+                    best_cand = (len(cand_p), cand_g, cand_p)
+                if len(cand_p) == 1:
                     break
-            assert chosen_pages is not None
+            assert best_cand is not None
+            _min_pgs, topic_gutter, chosen_pages = best_cand
 
+        dim_to_name = {
+            (1170, 825): "A4",
+            (1680, 1170): "A3",
+            (2360, 1656): "A2",
+            (3350, 2360): "A1",
+        }
+        chosen_paper_name = dim_to_name.get(chosen_dim, f"{chosen_dim[0]}x{chosen_dim[1]}")
         top, p_right, usable_h, title_table = _paper_geom(chosen_dim, topic_gutter)
         eff_g = topic_gutter
 
         for page_no, placements in enumerate(chosen_pages):
-            output_names.append(title if page_no == 0 else f"{title} {page_no + 1}")
+            page_name = title if page_no == 0 else f"{title} {page_no + 1}"
+            output_names.append(page_name)
+            if paper_decisions_out is not None:
+                paper_decisions_out[page_name] = {
+                    "paper": chosen_paper_name,
+                    "requested_mode": paper_mode,
+                    "dim": [int(chosen_dim[0]), int(chosen_dim[1])],
+                    "gutter": int(topic_gutter),
+                    "block_count": len(placements),
+                    "escalated_from_a4": bool(paper_escalation_reason is not None),
+                    "paper_escalation_reason": paper_escalation_reason,
+                }
             # Industrial-grade Full-Canvas Bento Grid Tiling (v3.13–v3.14):
             # 1) Expand each horizontal shelf proportionally to fill usable sheet width (margin..p_right,
             #    stopping left of title_table on the bottom band);
@@ -2121,11 +2179,21 @@ def route_datasheet_schematic_wires(
         sheet_body_rects.setdefault(s_no, []).append((ref, body_rect))
 
         pts_acc = block_extents.setdefault(b_idx, [])
-        b_pad_lo = 15.0 if tight_frames else 45.0
-        b_pad_hi = 25.0 if tight_frames else 48.0
-        pts_acc.extend([(body_rect[0] - b_pad_lo, body_rect[1] - b_pad_lo), (body_rect[2] + b_pad_hi, body_rect[3] + b_pad_hi)])
-
         pins_list = gp.get("pins") or []
+        is_multi_part = len(pins_list) >= 4
+        if tight_frames:
+            bx_lo, bx_hi = 12.0, (16.0 if is_multi_part else 24.0)
+            by_lo, by_hi = (18.0 if is_multi_part else 14.0), (20.0 if is_multi_part else 18.0)
+        elif compact_frames:
+            # Accurate visible label envelope around symbol body without double-counting frame margins:
+            # multi-pin ICs carry Designator (+18..20 above) & Value (-16..18 below); 2-pin passives carry side text.
+            bx_lo = 14.0 if is_multi_part else 16.0
+            bx_hi = 16.0 if is_multi_part else 32.0
+            by_lo = 20.0 if is_multi_part else 16.0
+            by_hi = 22.0 if is_multi_part else 20.0
+        else:
+            bx_lo, bx_hi, by_lo, by_hi = 42.0, 45.0, 42.0, 45.0
+        pts_acc.extend([(body_rect[0] - bx_lo, body_rect[1] - by_lo), (body_rect[2] + bx_hi, body_rect[3] + by_hi)])
         min_px = min(pin_xs) if pin_xs else cx
         max_px = max(pin_xs) if pin_xs else cx
         for idx_p, pin in enumerate(pins_list):
@@ -2862,11 +2930,57 @@ def route_datasheet_schematic_wires(
     for b_idx, (placement, ctopo) in (carbon_blocks or {}).items():
         s_no = int(norm_blocks[b_idx]["sheet"])
         points = {ref: {} for ref in placement}
+        cand_wired: list[tuple[int, str, str]] = []
         for p in sheet_pins[s_no]:
             if p["ref"] in points:
                 points[p["ref"]][p["pin"]] = p
-                wired_pins.add((s_no, p["ref"], p["pin"]))
+                cand_wired.append((s_no, p["ref"], p["pin"]))
         cwires, cflags, cports = carbon_block_wires(ctopo, points)
+
+        # General safety guard: verify template wires never touch a foreign-net pin or cut across a symbol body
+        # (e.g., when a custom or live SYS_LIB symbol places pins on different sides than the template assumed).
+        # If any segment collides, reject the template wiring cleanly so Phases A-D route this block collision-free!
+        template_safe = True
+        own_rects_s = sheet_own_body_rects.get(s_no, {})
+        pins_s = sheet_pins.get(s_no, [])
+        for net, vertices in cwires:
+            segs_chk: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            for a, b in zip(vertices, vertices[1:], strict=False):
+                if abs(a[0] - b[0]) >= 0.05 and abs(a[1] - b[1]) >= 0.05:
+                    mid = (b[0], a[1])
+                    segs_chk.append((a, mid))
+                    segs_chk.append((mid, b))
+                elif not _pt_eq(a, b):
+                    segs_chk.append((a, b))
+            for a, b in segs_chk:
+                for p_chk in pins_s:
+                    if p_chk["net"] == net and not p_chk["is_nc"]:
+                        continue
+                    if _point_to_seg_dist(p_chk["x"], p_chk["y"], a[0], a[1], b[0], b[1]) < 4.0:
+                        template_safe = False
+                        break
+                if not template_safe:
+                    break
+                for _bref, ob in own_rects_s.items():
+                    if ob[2] - ob[0] <= 6.0 or ob[3] - ob[1] <= 6.0:
+                        continue
+                    if abs(a[0] - b[0]) < 0.05 and (ob[0] + 1.5 < a[0] < ob[2] - 1.5):
+                        if min(a[1], b[1]) < ob[3] - 1.5 and max(a[1], b[1]) > ob[1] + 1.5:
+                            template_safe = False
+                            break
+                    elif abs(a[1] - b[1]) < 0.05 and (ob[1] + 1.5 < a[1] < ob[3] - 1.5):
+                        if min(a[0], b[0]) < ob[2] - 1.5 and max(a[0], b[0]) > ob[0] + 1.5:
+                            template_safe = False
+                            break
+                if not template_safe:
+                    break
+            if not template_safe:
+                break
+
+        if not template_safe:
+            continue
+
+        wired_pins.update(cand_wired)
         for net, vertices in cwires:
             for a, b in zip(vertices, vertices[1:], strict=False):
                 if abs(a[0] - b[0]) >= 0.05 and abs(a[1] - b[1]) >= 0.05:
@@ -4638,9 +4752,11 @@ def route_datasheet_schematic_wires(
             continue
         hw_fl = max(18.0, len(net_fl) * 3.3) + 6.0
         if str(fl.get("kind") or "up") == "down":
-            block_extents.setdefault(b_own, []).extend([(fx - hw_fl, fy - 42.0), (fx + hw_fl, fy + 4.0)])
+            down_ext = 36.0 if (tight_frames or compact_frames) else 42.0
+            block_extents.setdefault(b_own, []).extend([(fx - hw_fl, fy - down_ext), (fx + hw_fl, fy + 4.0)])
         else:
-            block_extents.setdefault(b_own, []).extend([(fx - hw_fl, fy - 4.0), (fx + hw_fl, fy + 38.0)])
+            up_ext = 30.0 if (tight_frames or compact_frames) else 38.0
+            block_extents.setdefault(b_own, []).extend([(fx - hw_fl, fy - 4.0), (fx + hw_fl, fy + up_ext)])
 
     for po in ports_out:
         s_po = int(po["sheet"])
@@ -4651,7 +4767,7 @@ def route_datasheet_schematic_wires(
         b_own = _owner_block_for_pt(s_po, px_o, py_o)
         if b_own is None:
             continue
-        reach_o = max(44.0, 22.0 + len(net_po) * 6.2 + 14.0)
+        reach_o = max(44.0, 22.0 + len(net_po) * (5.8 if (tight_frames or compact_frames) else 6.2) + (8.0 if (tight_frames or compact_frames) else 14.0))
         block_extents.setdefault(b_own, []).extend([
             (px_o + p_dx_o * reach_o, py_o - 10.0),
             (px_o + p_dx_o * reach_o, py_o + 10.0),
@@ -4659,9 +4775,9 @@ def route_datasheet_schematic_wires(
 
     # Compute crisp non-overlapping Bento frames wrapping each block (with full title + bottom label breathing room!)
     frames_out: dict[str, list[float]] = {}
-    f_pad_x = 14.0 if tight_frames else (18.0 if compact_frames else 25.0)
-    f_pad_bot = 10.0 if tight_frames else (16.0 if compact_frames else 22.0)
-    f_pad_top = 42.0 if tight_frames else (50.0 if compact_frames else 58.0)
+    f_pad_x = 12.0 if tight_frames else (14.0 if compact_frames else 25.0)
+    f_pad_bot = 8.0 if tight_frames else (10.0 if compact_frames else 22.0)
+    f_pad_top = 34.0 if tight_frames else (38.0 if compact_frames else 58.0)
     for b_idx, pts in block_extents.items():
         if not pts:
             continue
