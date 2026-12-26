@@ -15,6 +15,7 @@ import collections
 import html
 import math
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,7 @@ def audit_pour_boundary_via_clearance(
         pts = list(pr.polygon)
         n_pts = len(pts)
         for v in (*pcb.vias, *pcb.footprint_vias):
-            if v.net == pr.net:
+            if (v.net or "").strip().upper() == (pr.net or "").strip().upper():
                 continue
             if point_in_polygon(v.x, v.y, pts):
                 continue
@@ -145,7 +146,7 @@ def audit_pour_boundary_via_clearance(
                 )
         for des, comp in pcb.components.items():
             for p in comp.pads:
-                if p.layer_id != 12 or p.net == pr.net:
+                if p.layer_id != 12 or (p.net or "").strip().upper() == (pr.net or "").strip().upper():
                     continue
                 if point_in_polygon(p.x, p.y, pts):
                     continue
@@ -164,6 +165,601 @@ def audit_pour_boundary_via_clearance(
                         }
                     )
     return risks
+
+
+detect_pour_boundary_pinch_risks = audit_pour_boundary_via_clearance
+
+
+def _is_full_board_pour(pr: PourSpec, pcb: ParsedPcb, *, edge_tol_mil: float = 35.0) -> bool:
+    """Return True iff `pr` is a full-board background pour (no interior split-plane boundary edges)."""
+    pts = list(pr.polygon)
+    if len(pts) < 3:
+        return True
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    bw = max(1.0, bx2 - bx1)
+    bh = max(1.0, by2 - by1)
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    if pr.force_rect and (max(xs) - min(xs)) >= 0.90 * bw and (max(ys) - min(ys)) >= 0.90 * bh:
+        return True
+    n = len(pts)
+    for i in range(n):
+        ax, ay = pts[i]
+        bx, by = pts[(i + 1) % n]
+        on_outer = (
+            (abs(ax - bx1) <= edge_tol_mil and abs(bx - bx1) <= edge_tol_mil)
+            or (abs(ax - bx2) <= edge_tol_mil and abs(bx - bx2) <= edge_tol_mil)
+            or (abs(ay - by1) <= edge_tol_mil and abs(by - by1) <= edge_tol_mil)
+            or (abs(ay - by2) <= edge_tol_mil and abs(by - by2) <= edge_tol_mil)
+        )
+        if not on_outer:
+            return False
+    return True
+
+
+def _poly_has_self_intersection(pts: list[tuple[float, float]]) -> bool:
+    n = len(pts)
+    if n < 4:
+        return False
+    for i in range(n):
+        ax, ay = pts[i]
+        bx, by = pts[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            cx, cy = pts[j]
+            dx, dy = pts[(j + 1) % n]
+            if _seg_intersects_seg(ax, ay, bx, by, cx, cy, dx, dy) is not None:
+                return True
+    return False
+
+
+def _clean_polygon_vertices(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    raw = list(pts[:-1]) if (len(pts) >= 2 and pts[0] == pts[-1]) else list(pts)
+    dedup: list[tuple[float, float]] = []
+    for px, py in raw:
+        rp = (round(float(px), 2), round(float(py), 2))
+        if not dedup or math.hypot(rp[0] - dedup[-1][0], rp[1] - dedup[-1][1]) >= 0.25:
+            dedup.append(rp)
+    if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) < 0.25:
+        dedup.pop()
+    return dedup
+
+
+def _count_pinches_pure(
+    poly: list[tuple[float, float]],
+    foreign_objs: list[tuple[float, float, float]],
+    min_clearance_mil: float,
+    *,
+    board_bbox: tuple[float, float, float, float] | None = None,
+) -> list[tuple[float, float, float, float]]:
+    if len(poly) < 3:
+        return []
+    n = len(poly)
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    px1, py1, px2, py2 = min(xs), min(ys), max(xs), max(ys)
+    edges: list[tuple[float, float, float, float]] = []
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        if board_bbox is not None:
+            bx1, by1, bx2, by2 = board_bbox
+            if (
+                (abs(ax - bx1) <= 35.0 and abs(bx - bx1) <= 35.0)
+                or (abs(ax - bx2) <= 35.0 and abs(bx - bx2) <= 35.0)
+                or (abs(ay - by1) <= 35.0 and abs(by - by1) <= 35.0)
+                or (abs(ay - by2) <= 35.0 and abs(by - by2) <= 35.0)
+            ):
+                continue
+        edges.append((ax, ay, bx, by))
+    if not edges:
+        return []
+    hits: list[tuple[float, float, float, float]] = []
+    for fx, fy, fr in foreign_objs:
+        lim = fr + min_clearance_mil
+        if not (px1 - lim <= fx <= px2 + lim and py1 - lim <= fy <= py2 + lim):
+            continue
+        if point_in_polygon(fx, fy, poly):
+            continue
+        md = min(_seg_pt_dist(fx, fy, ax, ay, bx, by) for ax, ay, bx, by in edges)
+        if md < lim:
+            hits.append((fx, fy, fr, md))
+    return hits
+
+
+def _depinch_polygon_pure(
+    poly_in: list[tuple[float, float]],
+    foreign_objs: list[tuple[float, float, float]],
+    same_pts: list[tuple[float, float]],
+    other_same_pts: list[tuple[float, float]],
+    board_bbox: tuple[float, float, float, float],
+    *,
+    min_clearance_mil: float = 12.0,
+    relief_margin_mil: float = 15.0,
+) -> tuple[list[tuple[float, float]], int, int]:
+    """Pure-Python fallback de-pincher for rectangular & arbitrary inner split-pour polygons."""
+    cur = _clean_polygon_vertices(poly_in)
+    if len(cur) < 3:
+        return cur, 0, 0
+    bx1, by1, bx2, by2 = board_bbox
+    clip_x1, clip_y1, clip_x2, clip_y2 = bx1 + 15.0, by1 + 15.0, bx2 - 15.0, by2 - 15.0
+    notches = 0
+    encloses = 0
+
+    def _owns_same(cand: list[tuple[float, float]]) -> bool:
+        return all(point_in_polygon(sx, sy, cand, eps=1.0) for sx, sy in same_pts)
+
+    def _avoids_other(cand: list[tuple[float, float]]) -> bool:
+        return not any(point_in_polygon(ox, oy, cand, eps=-0.5) for ox, oy in other_same_pts)
+
+    def _in_board(cand: list[tuple[float, float]]) -> bool:
+        return all(clip_x1 <= px <= clip_x2 and clip_y1 <= py <= clip_y2 for px, py in cand)
+
+    # Pass A: If axis-aligned 4-vertex rectangle, try clean whole-edge retraction / enclosure first
+    if len(cur) == 4:
+        xs = sorted({p[0] for p in cur})
+        ys = sorted({p[1] for p in cur})
+        if len(xs) == 2 and len(ys) == 2:
+            rx1, rx2 = xs[0], xs[1]
+            ry1, ry2 = ys[0], ys[1]
+            for _ in range(6):
+                rect_poly = [(rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)]
+                pinched = _count_pinches_pure(rect_poly, foreign_objs, min_clearance_mil, board_bbox=board_bbox)
+                if not pinched:
+                    return rect_poly, notches, encloses
+                fx0, fy0, fr0, _md0 = pinched[0]
+                cur_cnt = len(pinched)
+                retract_pad = fr0 + relief_margin_mil + 1.0
+                enclose_pad = max(4.0, fr0 + 4.0)
+                cands: list[tuple[str, float, float, float, float]] = []
+                if fy0 <= ry1 + fr0 + min_clearance_mil:
+                    cands.append(("retract", rx1, min(ry2 - 20.0, fy0 + retract_pad), rx2, ry2))
+                    cands.append(("enclose", rx1, max(clip_y1, fy0 - enclose_pad), rx2, ry2))
+                if fy0 >= ry2 - fr0 - min_clearance_mil:
+                    cands.append(("retract", rx1, ry1, rx2, max(ry1 + 20.0, fy0 - retract_pad)))
+                    cands.append(("enclose", rx1, ry1, rx2, min(clip_y2, fy0 + enclose_pad)))
+                if fx0 <= rx1 + fr0 + min_clearance_mil:
+                    cands.append(("retract", min(rx2 - 20.0, fx0 + retract_pad), ry1, rx2, ry2))
+                    cands.append(("enclose", max(clip_x1, fx0 - enclose_pad), ry1, rx2, ry2))
+                if fx0 >= rx2 - fr0 - min_clearance_mil:
+                    cands.append(("retract", rx1, ry1, max(rx1 + 20.0, fx0 - retract_pad), ry2))
+                    cands.append(("enclose", rx1, ry1, min(clip_x2, fx0 + enclose_pad), ry2))
+                best_choice = None
+                best_cnt = cur_cnt
+                for kind, cx1, cy1, cx2, cy2 in cands:
+                    if cx2 - cx1 < 18.0 or cy2 - cy1 < 18.0:
+                        continue
+                    cp = [(round(cx1, 2), round(cy1, 2)), (round(cx2, 2), round(cy1, 2)), (round(cx2, 2), round(cy2, 2)), (round(cx1, 2), round(cy2, 2))]
+                    if not _owns_same(cp) or (kind == "enclose" and not _avoids_other(cp)):
+                        continue
+                    cc = len(_count_pinches_pure(cp, foreign_objs, min_clearance_mil, board_bbox=board_bbox))
+                    if cc < best_cnt:
+                        best_cnt = cc
+                        best_choice = (kind, cx1, cy1, cx2, cy2)
+                if best_choice is None:
+                    break
+                kind, rx1, ry1, rx2, ry2 = best_choice
+                if kind == "retract":
+                    notches += 1
+                else:
+                    encloses += 1
+            cur = [(round(rx1, 2), round(ry1, 2)), (round(rx2, 2), round(ry1, 2)), (round(rx2, 2), round(ry2, 2)), (round(rx1, 2), round(ry2, 2))]
+
+    # Pass B: General per-via local trapezoidal notch (inward priority, local outward tab fallback)
+    for _pass in range(12):
+        pinched = _count_pinches_pure(cur, foreign_objs, min_clearance_mil, board_bbox=board_bbox)
+        if not pinched:
+            break
+        improved = False
+        cur_cnt = len(pinched)
+        for fx, fy, fr, md in pinched[:24]:
+            n = len(cur)
+            best_edge = min(
+                range(n),
+                key=lambda i: _seg_pt_dist(fx, fy, cur[i][0], cur[i][1], cur[(i + 1) % n][0], cur[(i + 1) % n][1]),
+            )
+            ax, ay = cur[best_edge]
+            bx, by = cur[(best_edge + 1) % n]
+            ex, ey = bx - ax, by - ay
+            elen = math.hypot(ex, ey)
+            if elen < 4.0:
+                continue
+            tx, ty = ex / elen, ey / elen
+            proj = max(0.0, min(elen, (fx - ax) * tx + (fy - ay) * ty))
+            qx, qy = ax + proj * tx, ay + proj * ty
+            # Unit normal pointing from polygon edge toward the outside foreign via
+            nx, ny = fx - qx, fy - qy
+            nlen = math.hypot(nx, ny)
+            if nlen < 1e-6:
+                nx, ny = -ty, tx
+                if point_in_polygon(qx + nx * 2.0, qy + ny * 2.0, cur):
+                    nx, ny = -nx, -ny
+            else:
+                nx, ny = nx / nlen, ny / nlen
+            in_x, in_y = -nx, -ny
+
+            half_span = fr + relief_margin_mil + 2.0
+            in_depth = max(2.0, (fr + relief_margin_mil + 1.5) - md)
+            out_depth = md + 4.5
+            s1 = max(1.0, proj - half_span)
+            s2 = min(elen - 1.0, proj + half_span)
+            if s2 - s1 < 3.0:
+                continue
+            p_s1 = (round(ax + s1 * tx, 2), round(ay + s1 * ty, 2))
+            p_s2 = (round(ax + s2 * tx, 2), round(ay + s2 * ty, 2))
+
+            tried = [
+                ("notch", in_depth, in_x, in_y),
+                ("notch", max(1.5, (fr + min_clearance_mil + 1.2) - md), in_x, in_y),
+                ("enclose", out_depth, nx, ny),
+            ]
+            for kind, depth, dx_n, dy_n in tried:
+                cham = min(4.0, (s2 - s1) * 0.25)
+                p_in1 = (round(ax + (s1 + cham) * tx + depth * dx_n, 2), round(ay + (s1 + cham) * ty + depth * dy_n, 2))
+                p_in2 = (round(ax + (s2 - cham) * tx + depth * dx_n, 2), round(ay + (s2 - cham) * ty + depth * dy_n, 2))
+                cand = _clean_polygon_vertices(cur[: best_edge + 1] + [p_s1, p_in1, p_in2, p_s2] + cur[best_edge + 1 :])
+                if len(cand) < 3 or _poly_has_self_intersection(cand):
+                    continue
+                if not _in_board(cand) or not _owns_same(cand):
+                    continue
+                if kind == "enclose" and not _avoids_other(cand):
+                    continue
+                cc = len(_count_pinches_pure(cand, foreign_objs, min_clearance_mil, board_bbox=board_bbox))
+                if cc < cur_cnt:
+                    cur = cand
+                    cur_cnt = cc
+                    if kind == "notch":
+                        notches += 1
+                    else:
+                        encloses += 1
+                    improved = True
+                    break
+            if improved:
+                break
+        if not improved:
+            break
+    return cur, notches, encloses
+
+
+def depinch_split_pour_polygons(
+    pcb: ParsedPcb,
+    pours: Sequence[PourSpec],
+    *,
+    min_clearance_mil: float = 12.0,
+    relief_margin_mil: float = 15.0,
+    _force_pure_fallback: bool = False,
+) -> tuple[list[PourSpec], dict[str, Any]]:
+    """Auto-relief custom inner split-pour polygons (`layer_id >= 15`) around nearby outside foreign vias/THT pads.
+
+    In EasyEDA Pro V4, copper pours only carve anti-pads around foreign vias/THT pads whose centers lie
+    INSIDE the pour boundary. Any foreign via sitting strictly OUTSIDE within `via_r + min_clearance_mil`
+    causes boundary pinch slivers or clearance errors.
+
+    Uses Shapely when available (with a clean pure-Python fallback when absent):
+      - Prioritizes smooth inward relief notches (`buffer(via_r + relief_margin_mil)` subtracted from pour);
+      - Falls back to tight local capsule enclosure ONLY when inward carving would uncover a protected
+        same-net pad/via or sever a bridge connecting same-net pads (protecting adjacent split pours);
+      - Simplifies topology cleanly while preserving 100% same-net coverage and polygon validity.
+    """
+    pours_list = list(pours)
+    eff_min_clr = max(0.5, float(min_clearance_mil))
+    eff_relief = max(eff_min_clr, float(relief_margin_mil))
+
+    use_shapely = False
+    if not _force_pure_fallback:
+        try:
+            from shapely.geometry import LineString, MultiPoint, Point, Polygon
+            from shapely.ops import nearest_points, unary_union
+            from shapely.prepared import prep
+
+            use_shapely = True
+        except ImportError:
+            use_shapely = False
+
+    all_vias = [*pcb.vias, *pcb.footprint_vias]
+    all_tht = [p for c in pcb.components.values() for p in c.pads if p.layer_id == 12]
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+
+    # Identify eligible custom inner split pours (`layer_id >= 15`, non-full-board polygons)
+    eligible_indices: list[int] = [
+        idx
+        for idx, pr in enumerate(pours_list)
+        if int(pr.layer_id) >= 15 and len(pr.polygon) >= 3 and not _is_full_board_pour(pr, pcb)
+    ]
+
+    if not eligible_indices:
+        return pours_list, {
+            "engine": "shapely" if use_shapely else "pure_python",
+            "min_clearance_mil": eff_min_clr,
+            "relief_margin_mil": eff_relief,
+            "pours_checked": 0,
+            "pours_modified": 0,
+            "pinches_before": 0,
+            "pinches_after": 0,
+            "notches_applied": 0,
+            "encloses_applied": 0,
+            "same_net_points_total": 0,
+            "same_net_points_preserved": 0,
+            "per_pour": [],
+        }
+
+    # Pre-collect protected same-net pads & vias for every eligible split pour
+    same_pts_by_idx: dict[int, list[tuple[float, float]]] = {}
+    if use_shapely:
+        board_safe_poly = inset_board_polygon(pcb.board_outline, 15.0, bbox=pcb.board_bbox)
+        board_safe = Polygon(board_safe_poly).buffer(0)
+        if board_safe.geom_type == "MultiPolygon":
+            board_safe = max(board_safe.geoms, key=lambda g: g.area)
+        for idx in eligible_indices:
+            pr = pours_list[idx]
+            net_u = (pr.net or "").strip().upper()
+            g0 = Polygon(pr.polygon).buffer(0)
+            if g0.geom_type == "MultiPolygon":
+                g0 = max(g0.geoms, key=lambda g: g.area)
+            pg0 = prep(g0.buffer(1.0)) if not g0.is_empty else None
+            pts: list[tuple[float, float]] = []
+            if pg0 is not None and net_u:
+                for p in all_pads:
+                    if (p.net or "").strip().upper() == net_u and pg0.covers(Point(p.x, p.y)):
+                        pts.append((p.x, p.y))
+                for v in all_vias:
+                    if (v.net or "").strip().upper() == net_u and pg0.covers(Point(v.x, v.y)):
+                        pts.append((v.x, v.y))
+            same_pts_by_idx[idx] = pts
+    else:
+        for idx in eligible_indices:
+            pr = pours_list[idx]
+            net_u = (pr.net or "").strip().upper()
+            pts = []
+            if net_u:
+                for p in all_pads:
+                    if (p.net or "").strip().upper() == net_u and point_in_polygon(p.x, p.y, pr.polygon, eps=1.0):
+                        pts.append((p.x, p.y))
+                for v in all_vias:
+                    if (v.net or "").strip().upper() == net_u and point_in_polygon(v.x, v.y, pr.polygon, eps=1.0):
+                        pts.append((v.x, v.y))
+            same_pts_by_idx[idx] = pts
+
+    updated_pours = list(pours_list)
+    total_before = 0
+    total_after = 0
+    total_notches = 0
+    total_encloses = 0
+    total_same = 0
+    total_preserved = 0
+    pours_modified = 0
+    per_pour_stats: list[dict[str, Any]] = []
+
+    quad_segs = 4
+    inscribe_k = 1.0 / math.cos(math.pi / (4.0 * quad_segs))
+
+    for idx in eligible_indices:
+        pr = pours_list[idx]
+        net_u = (pr.net or "").strip().upper()
+        same_pts = same_pts_by_idx[idx]
+        other_same = [
+            pt
+            for oidx in eligible_indices
+            if oidx != idx and int(pours_list[oidx].layer_id) == int(pr.layer_id)
+            for pt in same_pts_by_idx[oidx]
+        ]
+        foreign_objs: list[tuple[float, float, float]] = [
+            (v.x, v.y, v.via_d * 0.5)
+            for v in all_vias
+            if (v.net or "").strip().upper() != net_u
+        ] + [
+            (p.x, p.y, max(p.width, p.height) * 0.5)
+            for p in all_tht
+            if (p.net or "").strip().upper() != net_u
+        ]
+
+        if use_shapely:
+            cur = Polygon(pr.polygon).buffer(0)
+            if cur.geom_type == "MultiPolygon":
+                cur = max(cur.geoms, key=lambda g: g.area)
+            if cur.is_empty or cur.geom_type != "Polygon":
+                continue
+            same_mp = MultiPoint(same_pts) if same_pts else None
+            other_mp = MultiPoint(other_same) if other_same else None
+
+            def _valid_single(g: Any, _same_mp: Any = same_mp) -> Any:
+                if g is None or g.is_empty:
+                    return None
+                if g.geom_type == "MultiPolygon":
+                    g = max(g.geoms, key=lambda x: x.area)
+                if g.geom_type != "Polygon" or g.is_empty:
+                    return None
+                if g.interiors:
+                    g = Polygon(g.exterior.coords).buffer(0)
+                    if g.geom_type == "MultiPolygon":
+                        g = max(g.geoms, key=lambda x: x.area)
+                    if g.geom_type != "Polygon" or g.is_empty:
+                        return None
+                if _same_mp is not None and not g.buffer(0.5).covers(_same_mp):
+                    return None
+                return g
+
+            def _find_pinches_shapely(g: Any, clr: float, _foreign: list[tuple[float, float, float]] = foreign_objs) -> list[tuple[float, float, float, float]]:
+                gbx1, gby1, gbx2, gby2 = g.bounds
+                pg = prep(g)
+                ext = g.exterior
+                hits: list[tuple[float, float, float, float]] = []
+                for fx, fy, fr in _foreign:
+                    lim = fr + clr
+                    if not (gbx1 - lim <= fx <= gbx2 + lim and gby1 - lim <= fy <= gby2 + lim):
+                        continue
+                    pt = Point(fx, fy)
+                    if pg.contains(pt):
+                        continue
+                    d = ext.distance(pt)
+                    if d < lim:
+                        hits.append((fx, fy, fr, d))
+                return hits
+
+            p_before = len(_find_pinches_shapely(cur, eff_min_clr))
+            notched = 0
+            enclosed = 0
+            enclosed_guard_pts: list[tuple[float, float]] = []
+
+            if p_before > 0:
+                for _it in range(12):
+                    pinched = _find_pinches_shapely(cur, eff_min_clr)
+                    if not pinched:
+                        break
+                    protected_pts = same_pts + enclosed_guard_pts
+                    carve_items: list[tuple[float, float, float, float, float]] = []
+                    enclose_items: list[tuple[float, float, float, float]] = []
+                    for fx, fy, fr, d in pinched:
+                        d_prot = min((math.hypot(fx - sx, fy - sy) for sx, sy in protected_pts), default=9999.0)
+                        target_r = (fr + eff_relief + 0.5) * inscribe_k
+                        min_r = (fr + eff_min_clr + 0.5) * inscribe_k
+                        if d_prot >= target_r + 1.5:
+                            carve_items.append((fx, fy, fr, d, target_r))
+                        elif d_prot >= min_r + 1.0:
+                            carve_items.append((fx, fy, fr, d, d_prot - 1.0))
+                        else:
+                            enclose_items.append((fx, fy, fr, d))
+
+                    changed = False
+                    if carve_items:
+                        shapes = [Point(fx, fy).buffer(r, quad_segs=quad_segs) for fx, fy, _fr, _d, r in carve_items]
+                        cand = _valid_single(cur.difference(unary_union(shapes)).buffer(0))
+                        if cand is not None:
+                            cur = cand
+                            notched += len(carve_items)
+                            changed = True
+                        else:
+                            for fx, fy, fr, d, r in carve_items:
+                                c2 = _valid_single(cur.difference(Point(fx, fy).buffer(r, quad_segs=quad_segs)).buffer(0))
+                                if c2 is not None:
+                                    cur = c2
+                                    notched += 1
+                                    changed = True
+                                else:
+                                    r_small = (fr + eff_min_clr + 0.5) * inscribe_k
+                                    c3 = (
+                                        _valid_single(cur.difference(Point(fx, fy).buffer(r_small, quad_segs=quad_segs)).buffer(0))
+                                        if r_small < r - 0.5
+                                        else None
+                                    )
+                                    if c3 is not None:
+                                        cur = c3
+                                        notched += 1
+                                        changed = True
+                                    else:
+                                        enclose_items.append((fx, fy, fr, d))
+
+                    if enclose_items:
+                        enc_shapes = []
+                        for fx, fy, _fr, _d in enclose_items:
+                            pt = Point(fx, fy)
+                            p_edge, _ = nearest_points(cur, pt)
+                            seg = LineString([(p_edge.x, p_edge.y), (fx, fy)]) if p_edge.distance(pt) > 0.05 else pt
+                            sh = seg.buffer(3.5, quad_segs=quad_segs).intersection(board_safe)
+                            if other_mp is not None and sh.intersects(other_mp):
+                                sh = seg.buffer(2.0, quad_segs=quad_segs).intersection(board_safe)
+                                if sh.intersects(other_mp):
+                                    continue
+                            enc_shapes.append(sh)
+                            enclosed_guard_pts.append((fx, fy))
+                        if enc_shapes:
+                            cand_e = _valid_single(cur.union(unary_union(enc_shapes)).intersection(board_safe).buffer(0))
+                            if cand_e is not None:
+                                cur = cand_e
+                                enclosed += len(enc_shapes)
+                                changed = True
+
+                    if not changed:
+                        break
+
+                # Pinch-safe topology-preserving simplification
+                base_p = len(_find_pinches_shapely(cur, eff_min_clr))
+                for tol in (1.0, 0.5, 0.25):
+                    s_cand = _valid_single(cur.simplify(tol, preserve_topology=True))
+                    if s_cand is not None and len(_find_pinches_shapely(s_cand, eff_min_clr)) <= base_p:
+                        cur = s_cand
+                        break
+
+            new_poly = _clean_polygon_vertices(list(cur.exterior.coords)[:-1])
+            if len(new_poly) >= 3 and not Polygon(new_poly).is_valid:
+                repaired = Polygon(new_poly).buffer(0)
+                if repaired.geom_type == "MultiPolygon":
+                    repaired = max(repaired.geoms, key=lambda g: g.area)
+                if repaired.geom_type == "Polygon" and not repaired.is_empty:
+                    new_poly = _clean_polygon_vertices(list(repaired.exterior.coords)[:-1])
+            p_after = len(_find_pinches_shapely(Polygon(new_poly).buffer(0), eff_min_clr)) if len(new_poly) >= 3 else p_before
+        else:
+            p_before = len(_count_pinches_pure(list(pr.polygon), foreign_objs, eff_min_clr, board_bbox=pcb.board_bbox))
+            if p_before > 0:
+                new_poly, notched, enclosed = _depinch_polygon_pure(
+                    list(pr.polygon),
+                    foreign_objs,
+                    same_pts,
+                    other_same,
+                    pcb.board_bbox,
+                    min_clearance_mil=eff_min_clr,
+                    relief_margin_mil=eff_relief,
+                )
+            else:
+                new_poly, notched, enclosed = list(pr.polygon), 0, 0
+            p_after = len(_count_pinches_pure(new_poly, foreign_objs, eff_min_clr, board_bbox=pcb.board_bbox))
+
+        preserved = sum(1 for sx, sy in same_pts if point_in_polygon(sx, sy, new_poly, eps=1.0))
+        modified = (notched > 0 or enclosed > 0) and len(new_poly) >= 3 and preserved == len(same_pts)
+        if modified:
+            updated_pours[idx] = PourSpec(
+                net=pr.net,
+                layer_id=pr.layer_id,
+                polygon=new_poly,
+                name=pr.name,
+                order=pr.order,
+                fineness=pr.fineness,
+                keep_island=pr.keep_island,
+                force_rect=False,
+            )
+            pours_modified += 1
+        else:
+            p_after = p_before
+            preserved = len(same_pts)
+
+        total_before += p_before
+        total_after += p_after
+        total_notches += notched
+        total_encloses += enclosed
+        total_same += len(same_pts)
+        total_preserved += preserved
+        per_pour_stats.append(
+            {
+                "name": pr.name,
+                "net": pr.net,
+                "layer_id": int(pr.layer_id),
+                "vertices_before": len(pr.polygon),
+                "vertices_after": len(updated_pours[idx].polygon),
+                "pinches_before": p_before,
+                "pinches_after": p_after,
+                "notches": notched,
+                "encloses": enclosed,
+                "same_net_points": len(same_pts),
+                "same_net_preserved": preserved,
+                "modified": modified,
+            }
+        )
+
+    return updated_pours, {
+        "engine": "shapely" if use_shapely else "pure_python",
+        "min_clearance_mil": eff_min_clr,
+        "relief_margin_mil": eff_relief,
+        "pours_checked": len(eligible_indices),
+        "pours_modified": pours_modified,
+        "pinches_before": total_before,
+        "pinches_after": total_after,
+        "notches_applied": total_notches,
+        "encloses_applied": total_encloses,
+        "same_net_points_total": total_same,
+        "same_net_points_preserved": total_preserved,
+        "per_pour": per_pour_stats,
+    }
 
 
 def audit_split_plane_seam_crossings(
@@ -720,6 +1316,26 @@ def plan_split_power_planes(
             "bbox_mm": [round(v * MIL_TO_MM, 2) for v in (ax1, ay1, ax2, ay2)],
             "polygon_mm": [[round(px * MIL_TO_MM, 2), round(py * MIL_TO_MM, 2)] for px, py in apoly],
         }
+
+    pours, depinch_rep = depinch_split_pour_polygons(
+        pcb,
+        pours,
+        min_clearance_mil=12.0,
+        relief_margin_mil=15.0,
+    )
+    if depinch_rep["pours_modified"] > 0:
+        poly_by_name = {pr.name: pr.polygon for pr in pours}
+        for irep in island_reports:
+            if irep.get("role") == "secondary_island" and irep["name"] in poly_by_name:
+                irep["polygon_mm"] = [
+                    [round(px * MIL_TO_MM, 2), round(py * MIL_TO_MM, 2)]
+                    for px, py in poly_by_name[irep["name"]]
+                ]
+        if agnd_island_info is not None and agnd_island_info["name"] in poly_by_name:
+            agnd_island_info["polygon_mm"] = [
+                [round(px * MIL_TO_MM, 2), round(py * MIL_TO_MM, 2)]
+                for px, py in poly_by_name[agnd_island_info["name"]]
+            ]
 
     seam_crossings = audit_split_plane_seam_crossings(pcb, [pr for pr in pours if pr.layer_id == power_layer_id])
     boundary_pinch_risks = audit_pour_boundary_via_clearance(pcb, pours, clearance_mil=12.0)

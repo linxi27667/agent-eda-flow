@@ -483,6 +483,11 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         "M3_BODY_KEEPOUT_",
         "M3_ANTIBURR_",
         "CLEAN_ISLAND_",
+        "PRUNED_NO_POUR_",
+    )
+    pour_cleanup_region_prefixes = (
+        "CLEAN_ISLAND_",
+        "PRUNED_NO_POUR_",
     )
     rm_tracks = set(patch.remove_track_ids or ())
     rm_vias = set(patch.remove_via_ids or ())
@@ -536,6 +541,9 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 rec_by_id.pop(key, None)
                 continue
         if patch.clear_existing_pours and rtype in {"POUR", "POURED"} and not is_locked:
+            rec_by_id.pop(key, None)
+            continue
+        if patch.clear_existing_pours and rtype == "REGION" and rec_name.startswith(pour_cleanup_region_prefixes):
             rec_by_id.pop(key, None)
             continue
         filtered_ids.append(key)

@@ -268,9 +268,9 @@ function closeSession(bin, sessionId) {
   run(bin, ['session', 'close', '--session', String(sessionId), '--destroy', 'true'], { timeout: 30000 });
 }
 
-/** Scratch dir for invoke sources (inside the skill's tmp/, per project rules). */
+/** Scratch dir for invoke sources and client cwd (in OS temp dir so the repo stays clean). */
 function scratchDir() {
-  const dir = path.join(__dirname, '..', '..', 'tmp', 'eda');
+  const dir = path.join(os.tmpdir(), 'agent-eda-bridge');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -281,12 +281,19 @@ function scratchDir() {
  */
 function invoke(bin, sessionId, code, opts) {
   const o = opts || {};
-  const file = path.join(scratchDir(), `run-${process.pid}-${Date.now()}.js`);
+  const file = path.join(
+    scratchDir(),
+    `run-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.js`
+  );
   fs.writeFileSync(file, `'use strict';\n${code}\n`);
-  const args = ['invoke', '--session', String(sessionId), '--code-file', file, '--timeout', String(o.timeout || 120000)];
-  if (o.args !== undefined) args.push('--args', JSON.stringify(o.args));
-  const res = run(bin, args, { timeout: (o.timeout || 120000) + 30000 });
-  try { fs.unlinkSync(file); } catch (e) { /* best effort */ }
+  let res;
+  try {
+    const args = ['invoke', '--session', String(sessionId), '--code-file', file, '--timeout', String(o.timeout || 120000)];
+    if (o.args !== undefined) args.push('--args', JSON.stringify(o.args));
+    res = run(bin, args, { timeout: (o.timeout || 120000) + 30000 });
+  } finally {
+    try { fs.unlinkSync(file); } catch (e) { /* best effort */ }
+  }
   if (!res.ok) {
     const e = new Error(`invoke failed: ${JSON.stringify(res.error).slice(0, 800)}`);
     e.code = 'INVOKE_FAILED';
@@ -312,6 +319,7 @@ module.exports = {
   requireCli,
   openProject,
   closeSession,
+  scratchDir,
   invoke,
   writeBase64
 };

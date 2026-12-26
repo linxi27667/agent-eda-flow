@@ -208,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--split-power", action="store_true", help="Partition inner power plane (L4 on 6L+, L3 on 4L) into multi-rail chamfered copper islands using native POUR.order priority")
     p_pr.add_argument("--agnd-island", action="store_true", help="Carve an isolated AGND copper island on inner ground plane (requires --split-power or AGND net)")
     p_pr.add_argument("--no-stitch", action="store_true", help="Skip perimeter and interior GND stitching vias during pour")
+    p_pr.add_argument("--depinch-pours", action=argparse.BooleanOptionalAction, default=True, help="Automatically de-pinch custom inner split-pour polygon boundaries around nearby outside foreign vias/THT pads (default: on; pass --no-depinch-pours to disable)")
     p_pr.add_argument("--json", action="store_true")
 
     p_ins = sub.add_parser("pcb-inspect", help="Spatial X-ray PCB inspector for AI Agents (power rail clusters + split-plane preview, timing/diff-pair coupling, aesthetics craftsmanship score, nets, components, poured islands, region query)")
@@ -528,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cver.add_argument("--plane-plan", type=Path, help="Bind reference-plane intent before export")
     p_cver.add_argument("--pcb-drc", action="store_true", help="Run native EasyEDA Pro client PCB DRC")
     p_cver.add_argument("--no-rebuild-pours", action="store_true", help="Skip rebuilding copper pours before client pcb-drc / fab export / screenshots")
+    p_cver.add_argument("--prune-rebuilt-islands", action="store_true", help="After rebuilding pours in EasyEDA Pro, detect remaining real P17 dead outer islands, stitch/mask them surgically, and run one fast rebuild pass")
     p_cver.add_argument("--export-fab", default=None, help="Optional output directory for native client-exported Gerber/BOM/CPL manufacturing bundle")
     p_cver.add_argument("--netlist-out", default=None, help="Optional output path for client-extracted netlist JSON")
     p_cver.add_argument("--screenshot-dir", default=None, help="Optional output directory for client-rendered PNG screenshots")
@@ -773,6 +775,51 @@ def main(argv: list[str] | None = None) -> int:
             split_power_plane=(True if args.split_power else None),
             include_agnd_island=(True if args.agnd_island else None),
         )
+        if args.depinch_pours and pr_res.get("written_path"):
+            written_p = Path(str(pr_res["written_path"]))
+            if written_p.exists():
+                from .pcb_inspector import _is_full_board_pour, depinch_split_pour_polygons
+                from .pcb_writer import PcbPatch, PourSpec, write_pcb_patch
+
+                pcb_after = parse_pcb_from_docs(load_project_docs(written_p))
+                pour_specs = [
+                    PourSpec(
+                        net=pr.net,
+                        layer_id=int(pr.layer_id),
+                        polygon=list(pr.polygon),
+                        name=pr.name,
+                        order=int(pr.order),
+                        fineness=int(pr.fineness),
+                        keep_island=bool(pr.keep_island),
+                        force_rect=_is_full_board_pour(
+                            PourSpec(
+                                net=pr.net,
+                                layer_id=int(pr.layer_id),
+                                polygon=list(pr.polygon),
+                                name=pr.name,
+                                force_rect=(len(pr.polygon) <= 5),
+                            ),
+                            pcb_after,
+                        ),
+                    )
+                    for pr in pcb_after.pours
+                ]
+                depinched_pours, depinch_stats = depinch_split_pour_polygons(
+                    pcb_after,
+                    pour_specs,
+                    min_clearance_mil=12.0,
+                    relief_margin_mil=15.0,
+                )
+                if depinch_stats["pours_modified"] > 0:
+                    write_pcb_patch(
+                        written_p,
+                        PcbPatch(clear_existing_pours=True, pours=depinched_pours),
+                        target_pcb_uuid=pcb_after.uuid,
+                    )
+                if isinstance(pr_res.get("stats"), dict):
+                    pr_res["stats"]["depinch_pours"] = depinch_stats
+                else:
+                    pr_res["depinch_pours"] = depinch_stats
         print(json.dumps(pr_res, ensure_ascii=False, indent=2))
         return 0
 
@@ -918,6 +965,18 @@ def main(argv: list[str] | None = None) -> int:
                 if len(drc_opts) > 2:
                     drc_options = drc_opts
             eprj_gates = run_full_eprj3_gates(edir, drc_options=drc_options)
+            if bp is not None and getattr(bp, "edge_overhang_allow", False) and target.exists():
+                from .pcb_audit import calibrate_eprj3_drc_edge_overhang
+
+                try:
+                    pcb_for_cal = parse_pcb_from_docs(load_project_docs(target), pcb_title=args.pcb_title)
+                    eprj_gates = calibrate_eprj3_drc_edge_overhang(
+                        pcb_for_cal,
+                        eprj_gates,
+                        edge_overhang_allow=True,
+                    )
+                except Exception:
+                    pass
             pcb_rep["eprj3_gates"] = eprj_gates
             if not eprj_gates["passed"]:
                 pcb_rep["passed"] = False
@@ -1341,6 +1400,7 @@ def main(argv: list[str] | None = None) -> int:
             run_sch_drc=(not args.no_sch_drc),
             run_pcb_drc=args.pcb_drc,
             rebuild_pours=(not args.no_rebuild_pours),
+            prune_rebuilt_islands=bool(args.prune_rebuilt_islands),
             export_netlist_path=Path(args.netlist_out) if args.netlist_out else None,
             export_fab_dir=Path(args.export_fab) if args.export_fab else None,
             screenshot_dir=Path(args.screenshot_dir) if args.screenshot_dir else None,
