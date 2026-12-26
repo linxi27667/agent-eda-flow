@@ -16,7 +16,9 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .design_rules import SUPPORTED_LAYER_COUNTS, get_layer_capability
 from .eprj3_parser import ParsedPcb, active_copper_layers
+from .stackup_resolver import ResolvedStackup, resolve_stackup
 
 _GND_NET_RE = re.compile(
     r"^(GND|AGND|PGND|DGND|VSS|GNDA|GNDD|GND_.*|.*_GND|EARTH|CHASSIS_GND)$",
@@ -383,39 +385,49 @@ MASTER_LAYER_PROFILES: dict[str, MasterLayerProfile] = {
 }
 
 
-def get_master_profile(layer_count: int | str) -> MasterLayerProfile:
-    """Resolve the master-grade layer profile for `2L/4L/6L/8L/10L/12L` or a JLCPCB stackup code."""
-    if isinstance(layer_count, str):
+def get_master_profile(layer_count: int | str | ResolvedStackup) -> MasterLayerProfile:
+    """Resolve the master-grade layer profile strictly for supported `{2, 4, 6, 8, 10, 12}` layers or stackup codes.
+
+    Raises `ValueError` for unsupported layer counts (`1, 3, 5, 14, 16, 32`, etc.) or unknown
+    stackup codes instead of silently aliasing/downgrading.
+    """
+    if isinstance(layer_count, bool):
+        raise ValueError(f"Unsupported layer_count {layer_count!r}; booleans are not valid layer counts")
+
+    if isinstance(layer_count, ResolvedStackup):
+        n = layer_count.layer_count
+    elif isinstance(layer_count, str):
         raw = layer_count.strip().upper()
+        if not raw:
+            raise ValueError(
+                f"Unsupported empty master tier/stackup; supported layer counts are {list(SUPPORTED_LAYER_COUNTS)}"
+            )
         if raw in MASTER_LAYER_PROFILES:
             return MASTER_LAYER_PROFILES[raw]
         m_tier = re.match(r"^(\d+)L$", raw)
         if m_tier:
             n = int(m_tier.group(1))
+        elif raw.isdigit():
+            n = int(raw)
         else:
-            m_stk = re.search(r"JLC0?(2|4|6|8|10|12)", raw)
-            if m_stk:
-                n = int(m_stk.group(1))
-            elif "2L" in raw:
-                n = 2
-            else:
-                raise ValueError(
-                    f"Unsupported master tier/stackup {layer_count!r}; expected 2L/4L/6L/8L/10L/12L"
-                )
+            resolved = resolve_stackup(stackup_code=raw)
+            n = resolved.layer_count
+    elif isinstance(layer_count, int):
+        n = layer_count
     else:
-        n = int(layer_count)
+        raise ValueError(
+            f"Unsupported master tier/stackup {layer_count!r}; expected int, '<N>L', stackup code, or ResolvedStackup"
+        )
 
-    if n <= 2:
-        return MASTER_LAYER_PROFILES["2L"]
-    if n <= 4:
-        return MASTER_LAYER_PROFILES["4L"]
-    if n <= 6:
-        return MASTER_LAYER_PROFILES["6L"]
-    if n <= 8:
-        return MASTER_LAYER_PROFILES["8L"]
-    if n <= 10:
-        return MASTER_LAYER_PROFILES["10L"]
-    return MASTER_LAYER_PROFILES["12L"]
+    tier_key = f"{n}L"
+    if tier_key not in MASTER_LAYER_PROFILES:
+        cap = get_layer_capability(n)
+        gap_text = "; ".join(cap.gaps) if cap.gaps else cap.summary
+        raise ValueError(
+            f"Unsupported layer count {n} ({cap.key} is {cap.status.value}); "
+            f"supported master profiles are {list(SUPPORTED_LAYER_COUNTS)}. Gap: {gap_text}"
+        )
+    return MASTER_LAYER_PROFILES[tier_key]
 
 
 def classify_bus_role(bus_name: str, net_names: Sequence[str] = ()) -> str:
@@ -429,23 +441,81 @@ def classify_bus_role(bus_name: str, net_names: Sequence[str] = ()) -> str:
 
 def recommend_bus_layer(
     bus_name: str,
-    layer_count: int | str,
+    layer_count: int | str | ResolvedStackup,
     *,
     net_names: Sequence[str] = (),
     available_layers: Sequence[int] | None = None,
     occupied_counts: dict[int, int] | None = None,
+    stackup: ResolvedStackup | None = None,
 ) -> int:
-    """Pick the single dedicated signal layer for a parallel bus according to `MASTER_LAYER_PROFILES`."""
-    prof = get_master_profile(layer_count)
+    """Pick the single dedicated signal layer for a parallel bus strictly within `available_layers`.
+
+    Raises `ValueError` if `available_layers` is empty, contains illegal copper layer IDs, or
+    leaves no eligible layer rather than falling back to a forbidden/plane layer.
+    """
+    resolved_st = stackup if stackup is not None else (
+        layer_count if isinstance(layer_count, ResolvedStackup) else None
+    )
+    prof = get_master_profile(resolved_st if resolved_st is not None else layer_count)
     role = classify_bus_role(bus_name, net_names)
-    avail = set(available_layers) if available_layers else set(prof.signal_layers)
-    pref = [lid for lid in prof.bus_layer_assignments.get(role, prof.signal_layers) if lid in avail]
+    valid_cu = set(resolved_st.eda_layer_ids) if resolved_st is not None else set(prof.all_copper_layers)
+    default_sig = resolved_st.signal_layer_ids if resolved_st is not None else prof.signal_layers
+
+    if available_layers is None:
+        avail_ordered = list(default_sig)
+        if not avail_ordered:
+            raise ValueError(
+                f"recommend_bus_layer({bus_name!r}): stackup {prof.tier} has no routable signal layers"
+            )
+    else:
+        raw_avail = list(available_layers)
+        if not raw_avail:
+            raise ValueError(
+                f"recommend_bus_layer({bus_name!r}): available_layers is empty for {prof.tier}; "
+                "cannot fall back to disabled or plane layers"
+            )
+        invalid = [
+            lid for lid in raw_avail if isinstance(lid, bool) or not isinstance(lid, int) or lid not in valid_cu
+        ]
+        if invalid:
+            raise ValueError(
+                f"recommend_bus_layer({bus_name!r}): available_layers contains invalid copper layer ID(s) "
+                f"{invalid} for {prof.tier} (valid copper layers: {sorted(valid_cu)})"
+            )
+        avail_ordered = list(dict.fromkeys(raw_avail))
+
+    avail = set(avail_ordered)
+    role_pref = [lid for lid in prof.bus_layer_assignments.get(role, default_sig) if lid in avail]
+
+    # When inner layer roles were swapped away from default dedicated inner layers, promote the
+    # eligible inner signal layer(s) ahead of outer fallback layers for non-GPIO buses.
+    swapped_inner_avail = [
+        lid
+        for lid in avail_ordered
+        if 15 <= lid <= 46 and lid not in prof.dedicated_inner_bus_layers
+    ]
+    has_default_inner_in_pref = any(lid in prof.dedicated_inner_bus_layers for lid in role_pref)
+
+    pref: list[int] = []
+    if swapped_inner_avail and not has_default_inner_in_pref and role != "GPIO":
+        pref.extend(swapped_inner_avail)
+    for lid in role_pref:
+        if lid not in pref:
+            pref.append(lid)
+    for lid in default_sig:
+        if lid in avail and lid not in pref:
+            pref.append(lid)
+    for lid in avail_ordered:
+        if lid not in pref:
+            pref.append(lid)
+
     if not pref:
-        pref = [lid for lid in prof.signal_layers if lid in avail] or sorted(avail)
+        raise ValueError(
+            f"recommend_bus_layer({bus_name!r}): no eligible routing layer in intersection for {prof.tier}"
+        )
     if not occupied_counts:
         return pref[0]
-    # Strongly prefer dedicated inner bus layers while balancing load across distinct rivers
-    inner_set = set(prof.dedicated_inner_bus_layers)
+    inner_set = {lid for lid in avail if 15 <= lid <= 46}
     return min(
         pref,
         key=lambda lid: (
