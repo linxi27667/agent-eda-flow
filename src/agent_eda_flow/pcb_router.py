@@ -374,7 +374,19 @@ def _derive_plane_layer_sets(
         if planned_pours
         else (board_plan.pours if (board_plan is not None and board_plan.pours) else pcb.pours)
     )
-    routing_override = set(board_plan.routing_layers) if (board_plan is not None and board_plan.routing_layers) else set()
+    has_role_swap = bool(
+        board_plan is not None
+        and getattr(board_plan, "has_explicit_layer_roles", False)
+    )
+    routing_override = (
+        set(board_plan.eligible_routing_layers)
+        if (
+            board_plan is not None
+            and (board_plan.routing_layers or has_role_swap)
+            and board_plan.eligible_routing_layers
+        )
+        else (set(board_plan.routing_layers) if (board_plan is not None and board_plan.routing_layers) else set())
+    )
 
     for pr in pour_src:
         lid = int(getattr(pr, "layer_id", 0) or 0)
@@ -388,8 +400,17 @@ def _derive_plane_layer_sets(
         else:
             pwr_lids.add(lid)
 
-    if board_plan is not None and board_plan.plane_layers:
-        for lid in board_plan.plane_layers:
+    explicit_plan_planes_lids: list[int] = []
+    if board_plan is not None:
+        if board_plan.plane_layers:
+            explicit_plan_planes_lids.extend(board_plan.plane_layers)
+        if has_role_swap and board_plan.resolved_stackup is not None:
+            for lid in board_plan.resolved_stackup.plane_layer_ids:
+                if lid not in explicit_plan_planes_lids:
+                    explicit_plan_planes_lids.append(lid)
+
+    if explicit_plan_planes_lids:
+        for lid in explicit_plan_planes_lids:
             if lid not in inner_set:
                 continue
             if lid in gnd_lids or lid in pwr_lids:
@@ -408,7 +429,7 @@ def _derive_plane_layer_sets(
 
     has_explicit_plan_planes = bool(
         planned_pours
-        or (board_plan is not None and (board_plan.pours or board_plan.plane_layers))
+        or (board_plan is not None and (board_plan.pours or board_plan.plane_layers or has_role_swap))
     )
     if not gnd_lids and not pwr_lids:
         # Infer from PCB layer names if explicitly labeled, else use production-calibrated MasterLayerProfile
@@ -671,9 +692,21 @@ def _p11_safe_hole_gap(fabrication: Any, *, is_6plus: bool) -> float:
 
 
 def _resolve_signal_layers(pcb: ParsedPcb, board_plan: BoardPlan | None = None) -> list[int]:
-    """Dynamically resolve ordered routing signal layer IDs (`1`, `16..46`, `2`) for 2L/4L/6L/8L/10L/12L boards."""
+    """Dynamically resolve ordered routing signal layer IDs (`1`, `16..46`, `2`) honoring unified `BoardPlan` roles."""
     copper_layers = sorted(lid for lid in pcb.layers if lid in {1, 2} or 15 <= lid <= 46) or [1, 2]
     cu_set = set(copper_layers)
+    has_role_swap = bool(
+        board_plan is not None
+        and getattr(board_plan, "has_explicit_layer_roles", False)
+    )
+    if (
+        board_plan is not None
+        and board_plan.eligible_routing_layers
+        and (board_plan.routing_layers or board_plan.plane_layers or has_role_swap)
+    ):
+        sig = [lid for lid in board_plan.eligible_routing_layers if lid in cu_set]
+        if sig:
+            return sig
     if board_plan is not None and board_plan.routing_layers:
         sig = [lid for lid in board_plan.routing_layers if lid in cu_set]
         if sig:
@@ -9233,6 +9266,29 @@ def run_pcb_route_file(
                 bga_plane_nets_bi.add(pr_bi.net)
 
     p11_hole_gap_bi = _p11_safe_hole_gap(fab_r, is_6plus=is_6plus_route)
+    has_role_swap_bi = bool(
+        board_plan is not None
+        and getattr(board_plan, "has_explicit_layer_roles", False)
+    )
+    eff_bga_routing_layers: tuple[int, ...] = (
+        board_plan.eligible_routing_layers
+        if (board_plan is not None and board_plan.eligible_routing_layers and (board_plan.routing_layers or board_plan.plane_layers or has_role_swap_bi))
+        else (board_plan.routing_layers if board_plan is not None else ())
+    )
+    eff_bga_plane_layers: tuple[int, ...] = (
+        tuple(
+            sorted(
+                set(board_plan.plane_layers)
+                | (
+                    set(board_plan.resolved_stackup.plane_layer_ids)
+                    if (board_plan.resolved_stackup is not None and has_role_swap_bi)
+                    else set()
+                )
+            )
+        )
+        if board_plan is not None
+        else ()
+    )
     bga_res_bi = synthesize_bga_fanout(
         pcb,
         bga_vippo=(board_plan.bga_vippo if board_plan is not None else None),
@@ -9241,8 +9297,8 @@ def run_pcb_route_file(
             fab_r.min_track_mil if fab_r else (4.0 if is_6plus_route else 5.0),
         ),
         clearance_mil=max(3.5, fab_clr),
-        routing_layers=(board_plan.routing_layers if board_plan is not None else ()),
-        plane_layers=(board_plan.plane_layers if board_plan is not None else ()),
+        routing_layers=eff_bga_routing_layers,
+        plane_layers=eff_bga_plane_layers,
         exclude_nets=user_locked_nets | pre_xtal_nets,
         net_min_widths=plan_net_widths or None,
         poured_plane_nets=bga_plane_nets_bi or None,
@@ -9272,8 +9328,8 @@ def run_pcb_route_file(
                 fab_r.min_track_mil if fab_r else (3.5 if is_6plus_route else 4.0),
             ),
             clearance_mil=max(3.5, fab_clr),
-            routing_layers=(board_plan.routing_layers if board_plan is not None else ()),
-            plane_layers=(board_plan.plane_layers if board_plan is not None else ()),
+            routing_layers=eff_bga_routing_layers,
+            plane_layers=eff_bga_plane_layers,
             exclude_nets=user_locked_nets | pre_xtal_nets | set(dp_mates_bi) | bga_plane_nets_bi,
             obstacle_tracks=pre_xtal_tracks + user_locked_tracks,
             obstacle_vias=user_locked_vias,
@@ -10175,6 +10231,7 @@ def run_pcb_route_file(
                 all_vias,
                 lg_specs,
                 clearance_mil=max(4.0 if is_6plus_route else 6.5, fab_clr + 0.3),
+                declared_diff_pairs=[(dp.pos, dp.neg) for dp in board_plan.diff_pairs],
             )
 
     pours: list[PourSpec] = []

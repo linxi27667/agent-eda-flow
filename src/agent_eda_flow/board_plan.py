@@ -336,6 +336,7 @@ class BoardPlan:
     edge_overhang_allow: bool = True
     eligible_routing_layers: tuple[int, ...] = ()
     resolved_stackup: ResolvedStackup | None = None
+    has_explicit_layer_roles: bool = False
 
     @property
     def stackup_layer_count(self) -> int:
@@ -1430,6 +1431,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         edge_overhang_allow=edge_overhang_allow,
         eligible_routing_layers=eligible_routing_layers,
         resolved_stackup=effective_stackup,
+        has_explicit_layer_roles=has_explicit_role_config,
     )
 
 

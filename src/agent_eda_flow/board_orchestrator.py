@@ -400,6 +400,21 @@ def build_plan_preview(
     }
     plan_hash = digest(canonical_plan)
 
+    from .design_rules import LAYER_CAPABILITY_MATRIX
+    from .stackup_resolver import resolve_stackup
+
+    resolved_stackup_info: dict[str, Any] | None = None
+    stackup_resolution_error: str | None = None
+    try:
+        st_obj = resolve_stackup(
+            layers=plan_config.get("layers"),
+            stackup_code=canonical_plan["stackup"],
+            custom_stackup=plan_config.get("custom_stackup"),
+        )
+        resolved_stackup_info = st_obj.to_dict()
+    except ValueError as exc:
+        stackup_resolution_error = str(exc)
+
     return {
         "plan_hash": plan_hash,
         "plan_version": canonical_plan["plan_version"],
@@ -408,6 +423,9 @@ def build_plan_preview(
         "optional_modules": optional_modules,
         "partial_assembly_preview": channel_preview,
         "canonical_plan": canonical_plan,
+        "resolved_stackup": resolved_stackup_info,
+        "stackup_resolution_error": stackup_resolution_error,
+        "layer_capability_matrix_tiers": sorted(LAYER_CAPABILITY_MATRIX.keys()),
     }
 
 

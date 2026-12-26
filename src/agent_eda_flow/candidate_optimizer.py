@@ -287,6 +287,8 @@ def guard_local_patch(
     baseline_pcb: ParsedPcb | None = None,
     expected_pcb_uuid: str | None = None,
     reference_plane_map: dict[int, int] | None = None,
+    allowed_routing_layers: set[int] | list[int] | tuple[int, ...] | None = None,
+    forbidden_plane_layers: set[int] | list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Enforce W5/R3 conflict protection on local candidate patches before any disk write."""
     violations: list[dict[str, Any]] = []
@@ -366,6 +368,34 @@ def guard_local_patch(
                         "code": "PATCH_DISALLOWED_NET",
                         "net": tr.net,
                         "message": f"Local patch track net '{tr.net}' is not in allowed repair nets {sorted(allowed_set)}.",
+                    }
+                )
+
+    if allowed_routing_layers is not None:
+        allow_l_set = {int(lid) for lid in allowed_routing_layers}
+        for tr in patch.tracks:
+            if int(tr.layer_id) not in allow_l_set:
+                violations.append(
+                    {
+                        "code": "PATCH_DISALLOWED_LAYER",
+                        "net": tr.net,
+                        "layer_id": int(tr.layer_id),
+                        "allowed_layers": sorted(allow_l_set),
+                        "message": f"Local patch track on '{tr.net}' targets disallowed layer {tr.layer_id}; allowed={sorted(allow_l_set)}.",
+                    }
+                )
+
+    if forbidden_plane_layers is not None:
+        forbid_l_set = {int(lid) for lid in forbidden_plane_layers}
+        for tr in patch.tracks:
+            if int(tr.layer_id) in forbid_l_set:
+                violations.append(
+                    {
+                        "code": "PATCH_PLANE_LAYER_CONFLICT",
+                        "net": tr.net,
+                        "layer_id": int(tr.layer_id),
+                        "plane_layers": sorted(forbid_l_set),
+                        "message": f"Local patch track on '{tr.net}' targets declared plane layer {tr.layer_id}.",
                     }
                 )
 

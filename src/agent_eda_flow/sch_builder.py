@@ -194,11 +194,14 @@ def _default_stackup_for_layers(layers: int) -> str:
 
 
 def _resolve_board_layers_and_stackup(spec: dict[str, Any]) -> tuple[int, str]:
-    """Resolve `(layers, stackup)` strictly without silent cross-tier aliasing or conflict suppression.
+    """Resolve `(layers, stackup)` via unified `stackup_resolver` without silent tier aliasing or conflict suppression.
 
-    Accepts both nested `board.layers`/`board.stackup` and top-level `pcb_layers`/`layers`/`stackup`.
-    Raises `ValueError` on unsupported layer counts (e.g. 1, 14, 16, 32) or conflicting `layers` vs `stackup`.
+    Accepts nested `board.layers`/`board.stackup`/`board.custom_stackup` and top-level
+    `pcb_layers`/`layers`/`stackup`/`custom_stackup`. Raises `ValueError` on unsupported
+    layer counts (e.g. 1, 14, 16, 32) or conflicting `(layers, stackup)` declarations.
     """
+    from .stackup_resolver import resolve_board_layers_and_stackup
+
     board_cfg = spec.get("board") if isinstance(spec.get("board"), dict) else {}
 
     raw_stackups = [
@@ -227,31 +230,25 @@ def _resolve_board_layers_and_stackup(spec: dict[str, Any]) -> tuple[int, str]:
         raise ValueError(f"Conflicting layer count declarations: {parsed_layers}")
     layers: int | None = parsed_layers[0] if parsed_layers else None
 
-    if layers is not None and layers not in _SUPPORTED_PCB_LAYERS:
-        raise ValueError(
-            f"Unsupported PCB layer count: {layers}. Supported layer counts: {sorted(_SUPPORTED_PCB_LAYERS)}"
-        )
-
-    if raw_stackup:
-        preset = _lookup_stackup_preset(raw_stackup)
-        stackup_layers = int(preset.layers) if preset is not None else _infer_layers_from_stackup(raw_stackup)
-        if stackup_layers is not None and stackup_layers not in _SUPPORTED_PCB_LAYERS:
-            raise ValueError(
-                f"Stackup '{raw_stackup}' specifies unsupported layer count {stackup_layers}. "
-                f"Supported layer counts: {sorted(_SUPPORTED_PCB_LAYERS)}"
-            )
-        if layers is not None and stackup_layers is not None and layers != stackup_layers:
-            raise ValueError(
-                f"Conflicting board layers ({layers}) and stackup '{raw_stackup}' ({stackup_layers}L)"
-            )
-        if layers is None:
-            layers = stackup_layers if stackup_layers is not None else 4
-        stackup = preset.code if preset is not None else raw_stackup
-        return layers, stackup
-
-    if layers is None:
-        layers = 4
-    return layers, _default_stackup_for_layers(layers)
+    # Primary unified resolution path via stackup_resolver (handles registered presets, custom_stackup,
+    # explicit conflict rejection, and honest UNSUPPORTED rejection for 1/14/16/32L).
+    try:
+        return resolve_board_layers_and_stackup(spec, default_layers=4)
+    except ValueError:
+        # Backward-compatible allowance ONLY for an unregistered vendor code whose encoded layer count
+        # explicitly matches a supported registered tier (e.g. `{"board": {"layers": 6, "stackup": "JLC06161H-7628"}}`),
+        # while still strictly rejecting unsupported layer counts or layer/stackup conflicts.
+        if raw_stackup and _lookup_stackup_preset(raw_stackup) is None and not (
+            board_cfg.get("custom_stackup") or spec.get("custom_stackup")
+        ):
+            inferred = _infer_layers_from_stackup(raw_stackup)
+            if (
+                inferred is not None
+                and inferred in _SUPPORTED_PCB_LAYERS
+                and (layers is None or layers == inferred)
+            ):
+                return inferred, raw_stackup
+        raise
 
 
 def _extract_declared_net_names(raw: Any) -> set[str]:

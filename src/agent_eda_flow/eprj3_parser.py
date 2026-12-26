@@ -1526,6 +1526,9 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         transformed_pads: list[PcbPad] = []
         extent_pts: list[tuple[float, float]] = []
 
+        active_fp_elem_ids = {rp["elem_id"] for rp in fp_info["pads"] if rp.get("elem_id")}
+        has_active_elem_pad_nets = any((cid, eid) in pad_nets_by_elem for eid in active_fp_elem_ids)
+
         for rp in fp_info["pads"]:
             # EasyEDA Pro V4 (Y-up): Bottom-layer (`layerId == 2`) flips local Y -> -Y before CCW rotation by `angle`.
             lx = rp["cx"]
@@ -1540,10 +1543,12 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             elem_hit = pad_nets_by_elem.get((cid, rp["elem_id"]))
             if elem_hit is not None and (not rp["num"] or elem_hit[0] == rp["num"]):
                 pnet = elem_hit[1]
-            elif (cid, rp["num"]) in pad_nets:
-                pnet = pad_nets[(cid, rp["num"])]
             elif elem_hit is not None:
                 pnet = elem_hit[1]
+            elif not has_active_elem_pad_nets and (cid, rp["num"]) in pad_nets:
+                # Only fall back to legacy `(cid, pad_num)` when the component has no active `elem_id`-keyed
+                # PAD_NET records; avoids pulling orphan PAD_NET entries from historical replaced footprints!
+                pnet = pad_nets[(cid, rp["num"])]
             else:
                 pnet = ""
             total_rot = (cangle + rp["pad_angle"]) % 180.0
@@ -1791,6 +1796,7 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
             comp_raw: dict[str, dict[str, Any]] = {}
             comp_attrs: dict[str, dict[str, str]] = {}
             pad_net_map: dict[tuple[str, str], str] = {}
+            pad_net_by_elem: dict[tuple[str, str], tuple[str, str]] = {}
             for rid, (_t, rtype, body) in best_pcb.records.items():
                 if rtype == "COMPONENT":
                     comp_raw[rid] = body
@@ -1803,7 +1809,11 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                     try:
                         arr = json.loads(rid)
                         if isinstance(arr, list) and len(arr) >= 3:
-                            pad_net_map[(str(arr[1]), str(arr[2]))] = str(body.get("padNet") or "")
+                            cid_s, pnum_s = str(arr[1]), str(arr[2])
+                            pnet_s = str(body.get("padNet") or "")
+                            pad_net_map[(cid_s, pnum_s)] = pnet_s
+                            if len(arr) >= 4 and arr[3]:
+                                pad_net_by_elem[(cid_s, str(arr[3]))] = (pnum_s, pnet_s)
                     except json.JSONDecodeError:
                         pass
 
@@ -1819,8 +1829,19 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                 dm = dev_lookup.get(dev_uuid, {})
                 if not sym_uuid:
                     sym_uuid = dm.get("Symbol", "")
+                if not fp_uuid:
+                    fp_uuid = dm.get("Footprint", "")
                 sp_map = sym_pins.get(sym_uuid, {})
                 fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": []})
+
+                active_elem_by_num: dict[str, list[str]] = {}
+                for rp in fp_info["pads"]:
+                    pnum_r = str(rp.get("num") or "")
+                    eid_r = str(rp.get("elem_id") or "")
+                    if pnum_r and eid_r:
+                        active_elem_by_num.setdefault(pnum_r, []).append(eid_r)
+                active_eids = {eid for eids in active_elem_by_num.values() for eid in eids}
+                has_active_elem_hits = any((cid, eid) in pad_net_by_elem for eid in active_eids)
 
                 pin_info_map: dict[str, dict[str, str]] = {}
                 pad_nums = {rp["num"] for rp in fp_info["pads"]} | set(sp_map.keys())
@@ -1828,7 +1849,15 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                     if not pnum:
                         continue
                     pname = sp_map.get(pnum, {}).get("name", pnum)
-                    pnet = pad_net_map.get((cid, pnum), "")
+                    pnet = ""
+                    if has_active_elem_hits and pnum in active_elem_by_num:
+                        for eid in active_elem_by_num[pnum]:
+                            hit = pad_net_by_elem.get((cid, eid))
+                            if hit is not None and hit[1]:
+                                pnet = hit[1]
+                                break
+                    elif not has_active_elem_hits:
+                        pnet = pad_net_map.get((cid, pnum), "")
                     pin_info_map[pnum] = {"name": pname, "net": pnet}
 
                 bom_raw = (ca.get("Add into BOM") or dm.get("Add into BOM") or "yes").strip().lower()
