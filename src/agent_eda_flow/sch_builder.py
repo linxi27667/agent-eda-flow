@@ -1861,21 +1861,23 @@ def _build_design_part_entry(
             entry_ic["role"] = "shunt"
         return entry_ic
 
-    # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds)
+    # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds).
+    # Always map standard 2-pin discretes (R/C/L/D/LED/F) to real vector presets rather than
+    # bare rectangles (even when offline pinout cache has a verified entry for the MPN).
     verified = _find_pinout_with_syslib_fallback(
         lcsc or mpn,
         hydrated_cache_path=hydrated_cache_path,
         syslib_cache_path=syslib_cache_path,
     )
-    if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
+    if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"}:
         pkeys = sorted(raw_pins.keys(), key=lambda x: (int(x) if x.isdigit() else 999, x))
         fp_spec = (
             pt["footprint"]
             if isinstance(pt["footprint"], dict)
             else _two_pin_passive_footprint(str(pt["footprint"]), pkeys[0], pkeys[1], pref)
         )
-        if pref in {"R", "C", "L", "D", "LED"} and pkeys == ["1", "2"]:
-            sym_map = {"R": "RES", "C": "CAP", "L": "IND", "D": "DIODE", "LED": "LED"}
+        if pkeys == ["1", "2"]:
+            sym_map = {"R": "RES", "C": "CAP", "L": "IND", "D": "DIODE", "LED": "LED", "F": "FUSE"}
             entry: dict[str, Any] = {
                 "id": refdes,
                 "symbol": sym_map[pref],
@@ -1884,23 +1886,29 @@ def _build_design_part_entry(
                 "value": val_clean,
                 "pins": raw_pins,
             }
+            if val_clean and pref in {"R", "C", "L"}:
+                entry["displayValue"] = True
+            if lcsc:
+                entry["lcsc"] = lcsc
+                entry["supplier"] = str(pt.get("supplier") or "LCSC")
             if pref == "D" and (any(_is_gnd_down_net(v) for v in raw_pins.values()) or "TVS" in pt.get("role", "").upper()):
                 entry["role"] = "shunt"
             return entry
-        return {
-            "id": refdes,
-            "symbol": {
-                "name": f"SYM_{refdes}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:16]}",
-                "designator": pref,
-                "pitch": 20,
-                "pins": [f"{pk}:{pk}" for pk in pkeys],
-            },
-            "footprint": fp_spec,
-            "name": mpn,
-            "value": val_clean,
-            "pinoutSource": "Standard 2-terminal passive (IPC-7351B)",
-            "pins": raw_pins,
-        }
+        if verified is None:
+            return {
+                "id": refdes,
+                "symbol": {
+                    "name": f"SYM_{refdes}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:16]}",
+                    "designator": pref,
+                    "pitch": 20,
+                    "pins": [f"{pk}:{pk}" for pk in pkeys],
+                },
+                "footprint": fp_spec,
+                "name": mpn,
+                "value": val_clean,
+                "pinoutSource": "Standard 2-terminal passive (IPC-7351B)",
+                "pins": raw_pins,
+            }
 
     # Case B.5: Live LCSC `SYS_LIB` Auto-Hydration for out-of-catalog multi-pin ICs/connectors/relays
     if (

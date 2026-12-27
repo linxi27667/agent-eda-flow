@@ -1242,4 +1242,104 @@ def test_sch_audit_blocks_intra_sheet_opc_soup_gnd_opc_and_generic_values(tmp_pa
     assert rep_clean["summary"]["total_intra_sheet_opc_soup_hits"] == 0
     assert rep_clean["summary"]["total_power_rail_opc_abuse_hits"] == 0
     assert rep_clean["summary"]["total_generic_placeholder_values"] == 0
+    assert rep_clean["summary"]["total_blank_or_unstandardized_symbols"] == 0
     assert rep_clean["sheets"][0]["direct_part_links"] >= 2
+
+
+@NODE
+def test_sch_audit_g_sch17_blocks_blank_rects_and_bare_rect_discretes(tmp_path: Path) -> None:
+    """G_SCH17 blocks (A) blank unlabeled bare-RECT boxes and (B) 2-pin discretes faked by bare RECT."""
+    from agent_eda_flow.sch_engine import audit_schematic_canvas
+
+    # 1) Build a schematic with a 2-pin discrete F1 faked as an inline bare-RECT box (even with visible pin labels!)
+    #    and a 4-pin U2 whose SYMBOL pin labels we then forcibly hide to simulate legacy blank-box regression.
+    bad_design = {
+        "name": "G17BlankTrap",
+        "sheetNames": ["01_空框反例"],
+        "frame": {"paper": "A4", "tightGrid": True, "cleanSchematic": True, "zoneStroke": "SHORT_DASH", "titleBlock": False},
+        "blocks": [{"title": "BAD_BOXES", "sheet": 1, "parts": ["F1", "U2"]}],
+        "parts": [
+            {
+                "id": "F1",
+                "symbol": {"name": "PPTC_FAKE", "designator": "F", "pins": ["1:IN", "2:OUT"]},
+                "footprint": "R0603",
+                "mpn": "BSMD2920",
+                "value": "3A",
+                "displayValue": True,
+                "pins": {"1": "VIN", "2": "VMID"},
+            },
+            {
+                "id": "U2",
+                "symbol": {
+                    "name": "LDO_FAKE",
+                    "designator": "U",
+                    "pins": ["1:GND", "2:OUT", "3:IN", "4:TAB"],
+                },
+                "footprint": {
+                    "name": "FP_U2",
+                    "designator": "U",
+                    "pads": [[1, -20, -10, 12, 12], [2, 20, -10, 12, 12], [3, -20, 10, 12, 12], [4, 20, 10, 12, 12]],
+                    "outline": [-30, -25, 30, 25],
+                },
+                "mpn": "TLV1117",
+                "value": "TLV1117",
+                "pins": {"1": "GND", "2": "V33", "3": "VMID", "4": "V33"},
+            },
+        ],
+        "sch": {
+            "frames": {"1": [80, 180, 900, 620]},
+            "place": {"F1": [260, 420, 0], "U2": [520, 420, 0]},
+            "wires": [
+                {"net": "VIN", "sheet": 1, "points": [[160, 420], [215, 420]], "label": False},
+                {"net": "VMID", "sheet": 1, "points": [[305, 420], [420, 420], [420, 430], [475, 430]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[475, 410], [440, 410], [440, 360]], "label": False},
+                {"net": "V33", "sheet": 1, "points": [[565, 410], [600, 410], [600, 430], [565, 430]], "label": False},
+                {"net": "V33", "sheet": 1, "points": [[600, 430], [600, 470]], "label": False},
+            ],
+            "flags": [
+                {"net": "VIN", "sheet": 1, "at": [160, 420], "kind": "up"},
+                {"net": "GND", "sheet": 1, "at": [440, 360], "kind": "down"},
+                {"net": "V33", "sheet": 1, "at": [600, 470], "kind": "up"},
+            ],
+            "ports": [],
+        },
+        "board": {"width": 600, "height": 400, "layers": 2},
+        "pcb": {"mode": "placed-only", "place": {"F1": [150, 150, 0], "U2": [350, 150, 0]}},
+    }
+    bad_file = save(tmp_path / "g17_bad.json", bad_design)
+    # Probe real pin coordinates first so wires attach cleanly
+    geo = draw_schematic(bad_file)
+    f1_p = {p["num"]: p["sheetAt"] for p in geo["parts"] if p["ref"] == "F1" for p in p["pins"]}
+    u2_p = {p["num"]: p["sheetAt"] for p in geo["parts"] if p["ref"] == "U2" for p in p["pins"]}
+    bad_design["sch"]["wires"] = [
+        {"net": "VIN", "sheet": 1, "points": [[f1_p["1"][0] - 40, f1_p["1"][1]], f1_p["1"]], "label": False},
+        {"net": "VMID", "sheet": 1, "points": [f1_p["2"], [u2_p["3"][0] - 40, f1_p["2"][1]], [u2_p["3"][0] - 40, u2_p["3"][1]], u2_p["3"]], "label": False},
+        {"net": "GND", "sheet": 1, "points": [u2_p["1"], [u2_p["1"][0] - 20, u2_p["1"][1]], [u2_p["1"][0] - 20, u2_p["1"][1] - 40]], "label": False},
+        {"net": "V33", "sheet": 1, "points": [u2_p["2"], [u2_p["2"][0] + 20, u2_p["2"][1]], [u2_p["4"][0] + 20, u2_p["4"][1]], u2_p["4"]], "label": False},
+        {"net": "V33", "sheet": 1, "points": [[u2_p["4"][0] + 20, u2_p["4"][1]], [u2_p["4"][0] + 20, u2_p["4"][1] + 40]], "label": False},
+    ]
+    bad_design["sch"]["flags"] = [
+        {"net": "VIN", "sheet": 1, "at": [f1_p["1"][0] - 40, f1_p["1"][1]], "kind": "up"},
+        {"net": "GND", "sheet": 1, "at": [u2_p["1"][0] - 20, u2_p["1"][1] - 40], "kind": "down"},
+        {"net": "V33", "sheet": 1, "at": [u2_p["4"][0] + 20, u2_p["4"][1] + 40], "kind": "up"},
+    ]
+    bad_dir = tmp_path / "g17_out"
+    res_b = run_eprj3_script("build", ["--design", str(save(bad_file, bad_design)), "--dir", str(bad_dir), "--schematic-only", "--allow-lint"])
+    assert res_b["ok"] is True, res_b
+
+    # Before hiding U2 labels: F1 alone is caught by Rule B (2-pin discrete faked by bare RECT), while U2 passes!
+    aud1 = audit_schematic_canvas(bad_dir, strict_opc=True, strict_visual=True)
+    g17_1 = [e for e in aud1["errors"] if e["gate"] == "G_SCH17_BLANK_OR_UNSTANDARDIZED_SYMBOL"]
+    assert aud1["passed"] is False and aud1["delivery_ready"] is False
+    assert [e["designator"] for e in g17_1] == ["F1"]
+    assert "discrete_2pin_faked_with_bare_rect" in g17_1[0]["reason"]
+
+    # Now hide all Pin Name / Pin Number on U2's SYMBOL doc to simulate legacy blank-box bug -> Rule A catches U2 too!
+    esch = next((bad_dir / "sch").rglob("*.esch2"))
+    txt = esch.read_text(encoding="utf-8")
+    esch.write_text(txt.replace('"valueVisible":true', '"valueVisible":false'), encoding="utf-8")
+    aud2 = audit_schematic_canvas(bad_dir, strict_opc=True, strict_visual=True)
+    g17_2 = [e for e in aud2["errors"] if e["gate"] == "G_SCH17_BLANK_OR_UNSTANDARDIZED_SYMBOL"]
+    assert sorted(e["designator"] for e in g17_2) == ["F1", "U2"]
+    assert aud2["summary"]["total_blank_or_unstandardized_symbols"] == 2
+    assert any("blank_or_unstandardized_symbols=2" in b for b in aud2["delivery_blockers"])

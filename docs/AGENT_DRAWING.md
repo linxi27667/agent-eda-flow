@@ -32,7 +32,7 @@ python -m agent_eda_flow.cli sch-audit --path "$work/s1" --strict-opc --strict-v
 
 | 操作 | 显式输入 |
 | --- | --- |
-| 选件 | `parts[].id/symbol/footprint/mpn/lcsc/value/pins`。核准客户端后可用 `ic` 加 `lcsc` 与 `--live` 取 SYS_LIB 真件。缺库时说明缺口，禁造引脚。 |
+| 选件 | `parts[].id/symbol/footprint/mpn/lcsc/value/pins`。**能联真机时，所有芯片、LDO、隔离电源、光耦、连接器、二极管、保险丝、按键开关优先用 `ic` + `lcsc` + `--live` 拉取立创官方 `SYS_LIB` 标准化符号与真封装**；离线无客户端时，2 脚分立器件须用内置标准图形预设（`RES`/`CAP`/`IND`/`DIODE`/`LED`/`FUSE`/`SWITCH`/`TEST_POINT`），自定义多脚块也绝不允许隐藏引脚号/引脚名的无字空白红框（受 `G_SCH17` 与 `sch-compose` 严格模式硬拦）。缺库时说明缺口，禁造引脚与假 `C99*` 编号。 |
 | 位置与转角 | `sch.place[位号] = [x,y,逆时针角度]`，90° 整倍数。左下原点，Y 向上，1 图纸单位为 10 mil。先用 `--geometry` 看本地 `at` 和绝对 `sheetAt`。 |
 | 分页与框 | `sheets` 为页数，`sheetNames` 为中文页名，`blocks[].sheet` 从 1 起。按块序号填 `sch.frames` 的左下和右上边界。标题默认下移 14，可设 `frame.zoneTitleInset`。 |
 | 导线 | `sch.wires[]` 填 `net`、正交 `points`，多页写明 `sheet`。每个接点、脚尖和 T 结都要显式分段。整 10 格点对齐（禁 `<=2.5` 单位微短断头线），同页关联器件必须用实导线直连，**禁止用同页 OPC 断线贴纸（`G_SCH14`）或裸 `RES`/`CAP`/`IND` 占位值（`G_SCH16`）冒充完整原理图**。 |
@@ -57,7 +57,7 @@ python -m agent_eda_flow.cli sch-compose --spec board_compose.json --emit-design
   "power_rails": ["24V_PROT"],
   "gnd_rails": ["GND"],
   "parts": [
-    {"id": "F1", "symbol": "RES", "footprint": "R0603", "value": "3A", "pins": {"1": "24V_RAW", "2": "24V_PROT"}},
+    {"id": "F1", "symbol": "FUSE", "footprint": "R0603", "value": "3A", "pins": {"1": "24V_RAW", "2": "24V_PROT"}},
     {"id": "C1", "symbol": "CAP", "footprint": "C0603", "value": "10uF/50V", "pins": {"1": "24V_PROT", "2": "GND"}}
   ],
   "blocks": [{

@@ -395,16 +395,13 @@ function buildSymbolDoc(spec) {
     }));
     const nameAlign = p.nameAlign || (p.rotation === 180 ? 'RIGHT_BOTTOM' : 'LEFT_BOTTOM');
     const numAlign = p.numAlign || (p.rotation === 180 ? 'LEFT_BOTTOM' : 'RIGHT_BOTTOM');
-    // a pin laid out with explicit label positions (layoutSymbolPins) shows its
-    // name inside the body and its number outside — the official style; legacy
-    // auto pins keep the hidden labels they always had
-    const shown = p.nameX !== undefined && p.nameX !== null;
-    for (const [key, value, align, px, py] of [
-      ['Pin Name', p.name || p.num, nameAlign, p.nameX, p.nameY],
-      ['Pin Number', p.num, numAlign, p.numX, p.numY],
-      ['Pin Type', p.type || 'Undefined', 'LEFT_BOTTOM', null, null]
+    const showName = p.nameX !== undefined && p.nameX !== null;
+    const showNum = p.numX !== undefined && p.numX !== null;
+    for (const [key, value, align, px, py, visible] of [
+      ['Pin Name', p.name || p.num, nameAlign, p.nameX, p.nameY, showName],
+      ['Pin Number', p.num, numAlign, p.numX, p.numY, showNum],
+      ['Pin Type', p.type || 'Undefined', 'LEFT_BOTTOM', null, null, false]
     ]) {
-      const visible = shown && key !== 'Pin Type';
       b.add('ATTR', {
         partId: PART_ID, groupId: '', locked: false, yAxisDirection: 'up',
         zIndex: zIndex(), parentId: pinId,

@@ -322,6 +322,8 @@ class SchComponentItem:
     pins: list[tuple[str, str, float, float]] = field(default_factory=list)
     body_bbox: tuple[float, float, float, float] | None = None
     flag_kind: str = ""  # "up" | "down" for kind == "power"
+    symbol_uuid: str = ""
+    part_id: str = ""
 
 
 @dataclass
@@ -680,6 +682,8 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                         bbox=(min(pts_x), min(pts_y), max(pts_x), max(pts_y)),
                         pins=pin_list,
                         body_bbox=world_body_bbox,
+                        symbol_uuid=sym_uuid,
+                        part_id=part_id_s,
                     )
                 )
 
@@ -1204,6 +1208,88 @@ _SCH_GENERIC_PASSIVE_VALS = frozenset(
     {"RES", "CAP", "IND", "DIODE", "RESISTOR", "CAPACITOR", "INDUCTOR"}
 )
 _SCH_PASSIVE_REF_RE = re.compile(r"^(?:R|C|L|D)\d+", re.I)
+_SCH_DISCRETE_2PIN_REF_RE = re.compile(r"^(?:TVS|ESD|LED|KEY|SW|FB|F|D|R|C|L)\d+", re.I)
+_SCH_RESISTOR_REF_RE = re.compile(r"^R\d+", re.I)
+_SCH_NON_BOM_MECH_TOKENS = (
+    "散热",
+    "heatsink",
+    "heat sink",
+    "fiducial",
+    "mounting",
+    "hole",
+    "mech",
+    "logo",
+    "shield",
+)
+
+
+def _inspect_symbol_blank_or_unstandardized(
+    pt: SchComponentItem,
+    sym_doc: RawDoc | None,
+) -> str | None:
+    """Return failure reason if component symbol is a blank unlabeled box or bare-RECT discrete fake (G_SCH17)."""
+    if sym_doc is None:
+        return None
+    target_pid = str(pt.part_id or "")
+    rect_dims: list[tuple[float, float]] = []
+    other_gfx = 0
+    pin_ids: set[str] = set()
+    meta_title = ""
+    for rid, (_t, rtype, body) in sym_doc.records.items():
+        if not isinstance(body, dict):
+            continue
+        if rtype == "META":
+            meta_title = str(body.get("title") or "")
+            continue
+        rec_pid = str(body.get("partId") or "")
+        if target_pid and rec_pid and rec_pid != target_pid:
+            continue
+        if rtype == "RECT":
+            w = abs(float(body.get("dotX2") or 0.0) - float(body.get("dotX1") or 0.0))
+            h = abs(float(body.get("dotY2") or 0.0) - float(body.get("dotY1") or 0.0))
+            rect_dims.append((round(w, 2), round(h, 2)))
+        elif rtype in {"POLY", "LINE", "ARC", "CIRCLE", "ELLIPSE", "BEZIER"}:
+            other_gfx += 1
+        elif rtype == "PIN":
+            pin_ids.add(rid)
+
+    pin_count = len(pin_ids)
+    only_bare_rect = len(rect_dims) >= 1 and other_gfx == 0
+    if not only_bare_rect or pin_count < 2:
+        return None
+
+    vis_pin_labels = 0
+    for _rid, (_t, rtype, body) in sym_doc.records.items():
+        if rtype != "ATTR" or not isinstance(body, dict):
+            continue
+        if str(body.get("parentId") or "") not in pin_ids:
+            continue
+        if body.get("key") in {"Pin Name", "Pin Number"} and body.get("valueVisible") is True:
+            vis_pin_labels += 1
+
+    # Standard IEC 2-pin resistor (`R*` with narrow 20x8 or 20x10 rectangle body) is legitimately a bare RECT.
+    is_iec_resistor = False
+    if _SCH_RESISTOR_REF_RE.match(pt.designator or "") and pin_count == 2 and len(rect_dims) == 1:
+        short_s = min(rect_dims[0])
+        long_s = max(rect_dims[0])
+        if short_s <= 10.5 and 14.0 <= long_s <= 24.0 and (long_s / max(short_s, 0.1)) >= 1.8:
+            is_iec_resistor = True
+    if is_iec_resistor:
+        return None
+
+    # Non-BOM mechanical parts (e.g. heatsinks, mounting holes, fiducials) are exempt.
+    desc_blob = f"{pt.value} {pt.mpn} {meta_title}".lower()
+    if (not pt.add_into_bom) and pin_count <= 2 and any(tok in desc_blob for tok in _SCH_NON_BOM_MECH_TOKENS):
+        return None
+
+    reasons: list[str] = []
+    if vis_pin_labels == 0:
+        reasons.append(f"blank_rect_all_{pin_count}_pin_labels_hidden")
+    if pin_count == 2 and _SCH_DISCRETE_2PIN_REF_RE.match(pt.designator or ""):
+        reasons.append("discrete_2pin_faked_with_bare_rect")
+    if not reasons:
+        return None
+    return "+".join(reasons)
 
 
 def _count_direct_part_wire_links(sh: ParsedSchSheet) -> tuple[int, int]:
@@ -1255,10 +1341,12 @@ def audit_schematic_canvas(
 
     When `strict_visual=True` (enforced by default on cloud publish), ANY text overlap,
     wire-through-text hit, power/GND flag collision (`G_SCH9_FLAG_COLLISION`), intra-sheet
-    OPC net-label soup (`G_SCH14`), GND/power OPC abuse (`G_SCH15`), or generic placeholder
-    passive values (`G_SCH16`) escalates to a hard error so an imperfect schematic cannot be delivered.
+    OPC net-label soup (`G_SCH14`), GND/power OPC abuse (`G_SCH15`), generic placeholder
+    passive values (`G_SCH16`), or blank/unstandardized bare-RECT symbols (`G_SCH17`)
+    escalates to a hard error so an imperfect schematic cannot be delivered.
     """
     docs = load_project_docs(project_path)
+    sym_docs = {d.uuid: d for d in docs if d.doc_type == "SYMBOL"}
     sheets = parse_schematics_from_docs(docs)
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -1836,6 +1924,28 @@ def audit_schematic_canvas(
                 }
             )
 
+        # G_SCH17: Blank unlabeled box or bare-RECT discrete symbol anti-regression gate
+        blank_or_unstandardized_symbols = 0
+        for pt in parts:
+            g17_reason = _inspect_symbol_blank_or_unstandardized(pt, sym_docs.get(pt.symbol_uuid))
+            if g17_reason is not None:
+                blank_or_unstandardized_symbols += 1
+                if blank_or_unstandardized_symbols <= 30:
+                    visual_target.append(
+                        {
+                            "gate": "G_SCH17_BLANK_OR_UNSTANDARDIZED_SYMBOL",
+                            "sheet": sh.title,
+                            "designator": pt.designator,
+                            "reason": g17_reason,
+                            "msg": (
+                                f"Part '{pt.designator}' ({pt.value or pt.mpn or 'unnamed'}) on '{sh.title}' "
+                                f"uses a blank/unstandardized bare-RECT symbol ({g17_reason}); "
+                                f"use real SYS_LIB (`ic`+`lcsc`+`--live`), standard discrete preset "
+                                f"(FUSE/DIODE/LED/SWITCH/RES/CAP/IND), or visible pin-name/number block."
+                            ),
+                        }
+                    )
+
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
             target_list = errors if require_offsheet_panel else warnings
@@ -1879,6 +1989,7 @@ def audit_schematic_canvas(
                 "intra_sheet_opc_soup_hits": intra_sheet_opc_soup_hits,
                 "power_rail_opc_abuse_hits": power_rail_opc_abuse_hits,
                 "generic_placeholder_values": generic_placeholder_values,
+                "blank_or_unstandardized_symbols": blank_or_unstandardized_symbols,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -1896,6 +2007,7 @@ def audit_schematic_canvas(
     total_intra_sheet_opc_soup_hits = sum(r["intra_sheet_opc_soup_hits"] for r in sheet_reports)
     total_power_rail_opc_abuse_hits = sum(r["power_rail_opc_abuse_hits"] for r in sheet_reports)
     total_generic_placeholder_values = sum(r["generic_placeholder_values"] for r in sheet_reports)
+    total_blank_or_unstandardized_symbols = sum(r["blank_or_unstandardized_symbols"] for r in sheet_reports)
     delivery_blockers: list[str] = []
     if errors:
         delivery_blockers.append(f"canvas_errors={len(errors)}")
@@ -1919,6 +2031,8 @@ def audit_schematic_canvas(
         delivery_blockers.append(f"power_rail_opc_abuse_hits={total_power_rail_opc_abuse_hits}")
     if strict_visual and total_generic_placeholder_values >= 3:
         delivery_blockers.append(f"generic_placeholder_values={total_generic_placeholder_values}")
+    if total_blank_or_unstandardized_symbols > 0:
+        delivery_blockers.append(f"blank_or_unstandardized_symbols={total_blank_or_unstandardized_symbols}")
     delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
@@ -1943,6 +2057,7 @@ def audit_schematic_canvas(
             "total_intra_sheet_opc_soup_hits": total_intra_sheet_opc_soup_hits,
             "total_power_rail_opc_abuse_hits": total_power_rail_opc_abuse_hits,
             "total_generic_placeholder_values": total_generic_placeholder_values,
+            "total_blank_or_unstandardized_symbols": total_blank_or_unstandardized_symbols,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },
