@@ -23,6 +23,7 @@ import shutil
 import struct
 import uuid
 import zipfile
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1191,6 +1192,58 @@ def settle_generated_terminal_labels(project: Path) -> int:
     return moved
 
 
+_SCH_GND_NET_RE = re.compile(
+    r"^(?:[A-Z0-9_]*GND[A-Z0-9_]*|VSS[A-Z0-9_]*|DGND|AGND|PGND|CGND|SGND)$",
+    re.I,
+)
+_SCH_PWR_RAIL_RE = re.compile(
+    r"^(?:VDD|VCC|VBUS|VBAT|VSYS|VIN|VOUT|PWR|AVDD|DVDD|PVDD|IOVDD|3V3|5V0?|1V8|1V2|2V8|12V|24V|[+-]?\d+V\d*)(?:[_\-].*)?$",
+    re.I,
+)
+_SCH_GENERIC_PASSIVE_VALS = frozenset(
+    {"RES", "CAP", "IND", "DIODE", "RESISTOR", "CAPACITOR", "INDUCTOR"}
+)
+_SCH_PASSIVE_REF_RE = re.compile(r"^(?:R|C|L|D)\d+", re.I)
+
+
+def _count_direct_part_wire_links(sh: ParsedSchSheet) -> tuple[int, int]:
+    """Count distinct connected wire components touching >=2 distinct parts, plus micro-stub wires (<=2.5 units)."""
+    adj: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
+    stub_wires = 0
+    for w in sh.wires:
+        x1, y1, x2, y2 = float(w[1]), float(w[2]), float(w[3]), float(w[4])
+        if abs(x1 - x2) + abs(y1 - y2) <= 2.5:
+            stub_wires += 1
+        a = (round(x1), round(y1))
+        b = (round(x2), round(y2))
+        adj[a].add(b)
+        adj[b].add(a)
+    pt_parts: dict[tuple[int, int], set[str]] = defaultdict(set)
+    for c in sh.components:
+        if c.kind == "part":
+            for _pn, _nm, px, py in c.pins:
+                pt_parts[(round(px), round(py))].add(c.comp_id)
+    visited: set[tuple[int, int]] = set()
+    direct_part_links = 0
+    for node in list(adj.keys()):
+        if node in visited:
+            continue
+        stack = [node]
+        comp_parts: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp_parts |= pt_parts.get(cur, set())
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    stack.append(nxt)
+        if len(comp_parts) >= 2:
+            direct_part_links += 1
+    return direct_part_links, stub_wires
+
+
 def audit_schematic_canvas(
     project_path: Path,
     *,
@@ -1198,17 +1251,26 @@ def audit_schematic_canvas(
     require_offsheet_panel: bool = False,
     strict_visual: bool = False,
 ) -> dict[str, Any]:
-    """Run 9-gate visual & structural schematic canvas audit on `.eprj3` or `.epro2`.
+    """Run visual & structural schematic canvas audit on `.eprj3` or `.epro2`.
 
     When `strict_visual=True` (enforced by default on cloud publish), ANY text overlap,
-    wire-through-text hit, or power/GND flag collision (`G_SCH9_FLAG_COLLISION`) escalates
-    to a hard error so an imperfect schematic cannot be delivered.
+    wire-through-text hit, power/GND flag collision (`G_SCH9_FLAG_COLLISION`), intra-sheet
+    OPC net-label soup (`G_SCH14`), GND/power OPC abuse (`G_SCH15`), or generic placeholder
+    passive values (`G_SCH16`) escalates to a hard error so an imperfect schematic cannot be delivered.
     """
     docs = load_project_docs(project_path)
     sheets = parse_schematics_from_docs(docs)
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     sheet_reports: list[dict[str, Any]] = []
+
+    opc_net_sheets: dict[str, set[str]] = defaultdict(set)
+    for _sh in sheets:
+        for _c in _sh.components:
+            if _c.kind == "opc":
+                _nm = (_c.value or _c.designator or "").strip()
+                if _nm:
+                    opc_net_sheets[_nm].add(_sh.title)
 
     for sh in sheets:
         netports = [c for c in sh.components if c.kind == "netport"]
@@ -1639,6 +1701,136 @@ def audit_schematic_canvas(
                             }
                         )
 
+        # G_SCH14: Intra-sheet OPC "net-label soup" & micro-stub wire anti-cheat check
+        direct_part_links, stub_wires = _count_direct_part_wire_links(sh)
+        opc_names_list = [((c.value or c.designator or "").strip()) for c in opcs if (c.value or c.designator or "").strip()]
+        # Assign each OPC to its smallest enclosing Bento frame so legal cross-box OPC handoffs
+        # between distinct Bento modules on a multi-block sheet are never falsely flagged.
+        same_box_opc_counts: dict[tuple[int, str], int] = Counter()
+        for _oc in opcs:
+            _nm = (_oc.value or _oc.designator or "").strip()
+            if not _nm:
+                continue
+            _box_idx = -1
+            _best_area = float("inf")
+            for _bi, _fr in enumerate(in_sheet_bento):
+                if _fr.x1 - 5.0 <= _oc.x <= _fr.x2 + 5.0 and _fr.y1 - 5.0 <= _oc.y <= _fr.y2 + 5.0:
+                    _area = max(0.0, (_fr.x2 - _fr.x1) * (_fr.y2 - _fr.y1))
+                    if _area < _best_area:
+                        _best_area = _area
+                        _box_idx = _bi
+            same_box_opc_counts[(_box_idx, _nm)] += 1
+        intra_box_dup_nets = sorted(
+            {
+                nm
+                for (_bi, nm), cnt in same_box_opc_counts.items()
+                if cnt >= 2 and len(opc_net_sheets.get(nm, set())) == 1
+            }
+        )
+        intra_sheet_opc_soup_hits = 0
+        soup_target = errors if (strict_opc or strict_visual) else warnings
+        if (
+            len(parts) >= 4
+            and len(opcs) >= 4
+            and direct_part_links == 0
+            and (len(in_sheet_bento) <= 1 or len(parts) >= 10 or stub_wires > 0)
+        ):
+            intra_sheet_opc_soup_hits += 1
+            soup_target.append(
+                {
+                    "gate": "G_SCH14_INTRA_SHEET_OPC_SOUP",
+                    "sheet": sh.title,
+                    "msg": (
+                        f"Sheet '{sh.title}' has {len(parts)} parts and {len(opcs)} OPCs but 0 direct "
+                        f"part-to-part wire connections (net-label soup); wire same-sheet circuitry with orthogonal wires."
+                    ),
+                }
+            )
+        if len(intra_box_dup_nets) >= 3 and (
+            len(in_sheet_bento) <= 1 or len(intra_box_dup_nets) >= 8 or stub_wires > 0
+        ):
+            intra_sheet_opc_soup_hits += len(intra_box_dup_nets)
+            soup_target.append(
+                {
+                    "gate": "G_SCH14_INTRA_SHEET_OPC_SOUP",
+                    "sheet": sh.title,
+                    "msg": (
+                        f"Sheet '{sh.title}' uses repeated OPC ports inside the same Bento frame on "
+                        f"{len(intra_box_dup_nets)} single-sheet-only net(s) ({intra_box_dup_nets[:6]}); "
+                        f"wire components inside a module directly instead of net-label soup."
+                    ),
+                }
+            )
+        if stub_wires >= 4 and len(sh.wires) > 0 and (stub_wires / len(sh.wires)) >= 0.5:
+            intra_sheet_opc_soup_hits += 1
+            soup_target.append(
+                {
+                    "gate": "G_SCH14_INTRA_SHEET_OPC_SOUP",
+                    "sheet": sh.title,
+                    "msg": (
+                        f"Sheet '{sh.title}' has {stub_wires}/{len(sh.wires)} micro-stub wires (<=2.5 sheet units), "
+                        f"causing NETOBJECTONGRID warnings and disconnected net-label soup; use grid-aligned >=10-unit orthogonal wires."
+                    ),
+                }
+            )
+
+        # G_SCH15: Ground / power-rail OPC abuse (must use native GND/POWER flag symbols, never OPC chevrons for GND)
+        gnd_opc_names = [nm for nm in opc_names_list if _SCH_GND_NET_RE.match(nm)]
+        pwr_opc_names = [nm for nm in opc_names_list if _SCH_PWR_RAIL_RE.match(nm)]
+        power_rail_opc_abuse_hits = 0
+        if gnd_opc_names:
+            power_rail_opc_abuse_hits += len(gnd_opc_names)
+            soup_target.append(
+                {
+                    "gate": "G_SCH15_POWER_RAIL_OPC_ABUSE",
+                    "sheet": sh.title,
+                    "msg": (
+                        f"Sheet '{sh.title}' uses {len(gnd_opc_names)} OPC port(s) for ground net(s) "
+                        f"({sorted(set(gnd_opc_names))[:4]}); ground nets must use native GND flag symbols (`sch.flags`)."
+                    ),
+                }
+            )
+        if len(parts) >= 4 and len(pwr_flags) == 0 and len(pwr_opc_names) >= 3:
+            power_rail_opc_abuse_hits += len(pwr_opc_names)
+            soup_target.append(
+                {
+                    "gate": "G_SCH15_POWER_RAIL_OPC_ABUSE",
+                    "sheet": sh.title,
+                    "msg": (
+                        f"Sheet '{sh.title}' has 0 native power/GND flags while placing {len(pwr_opc_names)} "
+                        f"power-rail OPC(s) ({sorted(set(pwr_opc_names))[:5]}); use `sch.flags` for power rails."
+                    ),
+                }
+            )
+
+        # G_SCH16: Generic placeholder values ('RES'/'CAP'/'IND'/'DIODE') on passive components
+        labels_by_owner: dict[str, list[str]] = defaultdict(list)
+        for lb in sh.attr_labels:
+            if not lb.owner_desc.endswith(".Designator"):
+                txt = lb.text.strip()
+                if txt:
+                    labels_by_owner[lb.owner_id].append(txt)
+        generic_placeholder_refs: list[str] = []
+        for pt in parts:
+            if not _SCH_PASSIVE_REF_RE.match(pt.designator or ""):
+                continue
+            vis_vals = labels_by_owner.get(pt.comp_id, [])
+            if vis_vals and all(v.upper() in _SCH_GENERIC_PASSIVE_VALS for v in vis_vals):
+                generic_placeholder_refs.append(pt.designator)
+        generic_placeholder_values = len(generic_placeholder_refs)
+        if generic_placeholder_values >= 3:
+            val_target = errors if strict_visual else warnings
+            val_target.append(
+                {
+                    "gate": "G_SCH16_GENERIC_PLACEHOLDER_VALUES",
+                    "sheet": sh.title,
+                    "msg": (
+                        f"Sheet '{sh.title}' has {generic_placeholder_values} passive(s) showing only generic "
+                        f"class placeholders ({generic_placeholder_refs[:8]}); label real values (e.g. 10k, 100nF, 4.7uH)."
+                    ),
+                }
+            )
+
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
             target_list = errors if require_offsheet_panel else warnings
@@ -1677,6 +1869,11 @@ def audit_schematic_canvas(
                 "wire_through_symbol_hits": wire_through_symbol_hits,
                 "box_border_clips": box_border_clips,
                 "title_block_overlaps": title_block_overlaps,
+                "direct_part_links": direct_part_links,
+                "stub_wires": stub_wires,
+                "intra_sheet_opc_soup_hits": intra_sheet_opc_soup_hits,
+                "power_rail_opc_abuse_hits": power_rail_opc_abuse_hits,
+                "generic_placeholder_values": generic_placeholder_values,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -1691,6 +1888,9 @@ def audit_schematic_canvas(
     total_wire_through_symbol_hits = sum(r["wire_through_symbol_hits"] for r in sheet_reports)
     total_box_border_clips = sum(r["box_border_clips"] for r in sheet_reports)
     total_title_block_overlaps = sum(r["title_block_overlaps"] for r in sheet_reports)
+    total_intra_sheet_opc_soup_hits = sum(r["intra_sheet_opc_soup_hits"] for r in sheet_reports)
+    total_power_rail_opc_abuse_hits = sum(r["power_rail_opc_abuse_hits"] for r in sheet_reports)
+    total_generic_placeholder_values = sum(r["generic_placeholder_values"] for r in sheet_reports)
     delivery_blockers: list[str] = []
     if errors:
         delivery_blockers.append(f"canvas_errors={len(errors)}")
@@ -1708,6 +1908,12 @@ def audit_schematic_canvas(
         delivery_blockers.append(f"box_border_clips={total_box_border_clips}")
     if total_title_block_overlaps > 0:
         delivery_blockers.append(f"title_block_overlaps={total_title_block_overlaps}")
+    if total_intra_sheet_opc_soup_hits > 0:
+        delivery_blockers.append(f"intra_sheet_opc_soup_hits={total_intra_sheet_opc_soup_hits}")
+    if total_power_rail_opc_abuse_hits > 0:
+        delivery_blockers.append(f"power_rail_opc_abuse_hits={total_power_rail_opc_abuse_hits}")
+    if strict_visual and total_generic_placeholder_values >= 3:
+        delivery_blockers.append(f"generic_placeholder_values={total_generic_placeholder_values}")
     delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
@@ -1729,6 +1935,9 @@ def audit_schematic_canvas(
             "total_wire_through_symbol_hits": total_wire_through_symbol_hits,
             "total_box_border_clips": total_box_border_clips,
             "total_title_block_overlaps": total_title_block_overlaps,
+            "total_intra_sheet_opc_soup_hits": total_intra_sheet_opc_soup_hits,
+            "total_power_rail_opc_abuse_hits": total_power_rail_opc_abuse_hits,
+            "total_generic_placeholder_values": total_generic_placeholder_values,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },

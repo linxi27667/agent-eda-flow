@@ -35,8 +35,8 @@ python -m agent_eda_flow.cli sch-audit --path "$work/s1" --strict-opc --strict-v
 | 选件 | `parts[].id/symbol/footprint/mpn/lcsc/value/pins`。核准客户端后可用 `ic` 加 `lcsc` 与 `--live` 取 SYS_LIB 真件。缺库时说明缺口，禁造引脚。 |
 | 位置与转角 | `sch.place[位号] = [x,y,逆时针角度]`，90° 整倍数。左下原点，Y 向上，1 图纸单位为 10 mil。先用 `--geometry` 看本地 `at` 和绝对 `sheetAt`。 |
 | 分页与框 | `sheets` 为页数，`sheetNames` 为中文页名，`blocks[].sheet` 从 1 起。按块序号填 `sch.frames` 的左下和右上边界。标题默认下移 14，可设 `frame.zoneTitleInset`。 |
-| 导线 | `sch.wires[]` 填 `net`、正交 `points`，多页写明 `sheet`。每个接点、脚尖和 T 结都要显式分段。默认隐藏线名，禁止用同名断线冒充实连。 |
-| 端口与旗标 | `sch.ports[]` 填 `net, sheet, at, kind, direction`。左侧端口本体朝外用 `[-1,0]`，右侧用 `[1,0]`；`kind` 另选 IN/OUT/BI。电源地用 `sch.flags[]` 的 up/down。热点落在线端。 |
+| 导线 | `sch.wires[]` 填 `net`、正交 `points`，多页写明 `sheet`。每个接点、脚尖和 T 结都要显式分段。整 10 格点对齐（禁 `<=2.5` 单位微短断头线），同页关联器件必须用实导线直连，**禁止用同页 OPC 断线贴纸（`G_SCH14`）或裸 `RES`/`CAP`/`IND` 占位值（`G_SCH16`）冒充完整原理图**。 |
+| 端口与旗标 | `sch.ports[]` 填 `net, sheet, at, kind, direction`，**仅用于真正的跨页信号**；左侧端口本体朝外用 `[-1,0]`，右侧用 `[1,0]`；`kind` 另选 IN/OUT/BI。所有地网（`GND`/`GND_ISO` 等）与电源轨必须用原生 `sch.flags[]` 的 up/down 旗标符号，**禁止用 OPC 冒充接地/供电符号（`G_SCH15`）**。热点落在线端。 |
 
 同一电路返工，修改自己的设计源 `rev.json` 后执行 `python -m agent_eda_flow.cli draw-sch --design rev.json --base "$work/s1" --out "$work/s2"`。此命令重建独立原理图，不原地修改任意原生工程，不带回既有 PCB 或手写旁注。`--base` 从磁盘重开对照可解析的逐脚网名与 BOM 属性，连同整网改名也拒绝。缺源文件时先用 `signal` 审图，保留原工程。不要把旧 `sch-build` 的规格文件直接当作显式绘图输入。
 

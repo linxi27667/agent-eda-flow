@@ -1121,3 +1121,125 @@ def test_c4_p1_client_verify_blank_png_retry_and_sch_drc_rule_counts(tmp_path: P
     assert bd_stuck["remaining_blank_pages"] == ["P1"]
     assert "blank_warning" in res_stuck["screenshots"]["schematic"]
     assert stuck_calls["n"] == 3  # 1 initial + 2 retries
+
+
+def test_sch_audit_blocks_intra_sheet_opc_soup_gnd_opc_and_generic_values(tmp_path: Path) -> None:
+    """G_SCH14/G_SCH15/G_SCH16 reject net-label OPC soup, GND OPCs, micro-stub wires & generic RES/CAP labels."""
+    from agent_eda_flow.eprj3_bridge import run_eprj3_script
+    from agent_eda_flow.sch_engine import audit_schematic_canvas
+
+    # 1) Bad schematic: 4 passives in one frame with 1-unit micro-stub wires, GND as OPC, generic RES/CAP values, 0 direct links
+    soup_design = {
+        "name": "OpcSoupTrap",
+        "sheetNames": ["01_断线汤反例"],
+        "frame": {"paper": "A4", "tightGrid": True, "cleanSchematic": True, "zoneStroke": "SHORT_DASH", "titleBlock": False},
+        "blocks": [{"title": "ALL", "sheet": 1, "parts": ["R1", "R2", "C1", "C2"]}],
+        "parts": [
+            {"id": "R1", "symbol": "RES", "footprint": "R0603", "mpn": "RES", "value": "RES", "displayValue": True, "pins": {"1": "N1", "2": "GND"}},
+            {"id": "R2", "symbol": "RES", "footprint": "R0603", "mpn": "RES", "value": "RES", "displayValue": True, "pins": {"1": "N1", "2": "N2"}},
+            {"id": "C1", "symbol": "CAP", "footprint": "C0603", "mpn": "CAP", "value": "CAP", "displayValue": True, "pins": {"1": "N2", "2": "GND"}},
+            {"id": "C2", "symbol": "CAP", "footprint": "C0603", "mpn": "CAP", "value": "CAP", "displayValue": True, "pins": {"1": "N2", "2": "GND"}},
+        ],
+        "sch": {
+            "frames": {"1": [60, 120, 1080, 760]},
+            "place": {
+                "R1": [220, 560, 0],
+                "R2": [480, 560, 0],
+                "C1": [740, 560, 0],
+                "C2": [220, 340, 0],
+            },
+            "wires": [
+                {"net": "N1", "sheet": 1, "points": [[200, 560], [199, 560]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[240, 560], [241, 560]], "label": False},
+                {"net": "N1", "sheet": 1, "points": [[460, 560], [459, 560]], "label": False},
+                {"net": "N2", "sheet": 1, "points": [[500, 560], [501, 560]], "label": False},
+                {"net": "N2", "sheet": 1, "points": [[720, 560], [719, 560]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[760, 560], [761, 560]], "label": False},
+                {"net": "N2", "sheet": 1, "points": [[200, 340], [199, 340]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[240, 340], [241, 340]], "label": False},
+            ],
+            "ports": [
+                {"net": "N1", "sheet": 1, "at": [199, 560], "kind": "BI", "direction": [-1, 0]},
+                {"net": "GND", "sheet": 1, "at": [241, 560], "kind": "BI", "direction": [1, 0]},
+                {"net": "N1", "sheet": 1, "at": [459, 560], "kind": "BI", "direction": [-1, 0]},
+                {"net": "N2", "sheet": 1, "at": [501, 560], "kind": "BI", "direction": [1, 0]},
+                {"net": "N2", "sheet": 1, "at": [719, 560], "kind": "BI", "direction": [-1, 0]},
+                {"net": "GND", "sheet": 1, "at": [761, 560], "kind": "BI", "direction": [1, 0]},
+                {"net": "N2", "sheet": 1, "at": [199, 340], "kind": "BI", "direction": [-1, 0]},
+                {"net": "GND", "sheet": 1, "at": [241, 340], "kind": "BI", "direction": [1, 0]},
+            ],
+            "flags": [],
+        },
+        "board": {"width": 600, "height": 400, "layers": 2},
+        "pcb": {"mode": "placed-only", "place": {"R1": [100, 100, 0], "R2": [260, 100, 0], "C1": [420, 100, 0], "C2": [100, 260, 0]}},
+    }
+    soup_file = tmp_path / "soup.json"
+    soup_file.write_text(json.dumps(soup_design, ensure_ascii=False), encoding="utf-8")
+    soup_dir = tmp_path / "soup_out"
+    res_build = run_eprj3_script("build", ["--design", str(soup_file), "--dir", str(soup_dir), "--allow-lint", "--allow-erc"])
+    assert res_build["ok"] is True, res_build
+    rep_soup = audit_schematic_canvas(soup_dir, strict_opc=True, strict_visual=True)
+    gates = {e["gate"] for e in rep_soup["errors"]}
+    assert rep_soup["passed"] is False
+    assert rep_soup["delivery_ready"] is False
+    assert "G_SCH14_INTRA_SHEET_OPC_SOUP" in gates
+    assert "G_SCH15_POWER_RAIL_OPC_ABUSE" in gates
+    assert "G_SCH16_GENERIC_PLACEHOLDER_VALUES" in gates
+    assert rep_soup["summary"]["total_intra_sheet_opc_soup_hits"] >= 2
+    assert rep_soup["summary"]["total_power_rail_opc_abuse_hits"] >= 3
+    assert rep_soup["summary"]["total_generic_placeholder_values"] == 4
+
+    # 2) Clean schematic: direct orthogonal wires, native GND flag symbols, real values -> 0 G_SCH14/15/16 errors
+    clean_design = {
+        "name": "CleanWired",
+        "sheetNames": ["01_实线规范正例"],
+        "frame": {"paper": "A4", "tightGrid": True, "cleanSchematic": True, "zoneStroke": "SHORT_DASH", "titleBlock": False},
+        "blocks": [{"title": "DIVIDER", "sheet": 1, "parts": ["R1", "R2", "C1", "C2"]}],
+        "parts": [
+            {"id": "R1", "symbol": "RES", "footprint": "R0603", "mpn": "RC0603FR-0710KL", "value": "10k", "displayValue": True, "pins": {"1": "VIN", "2": "MID"}},
+            {"id": "R2", "symbol": "RES", "footprint": "R0603", "mpn": "RC0603FR-0710KL", "value": "10k", "displayValue": True, "pins": {"1": "MID", "2": "GND"}},
+            {"id": "C1", "symbol": "CAP", "footprint": "C0603", "mpn": "CL10B104KB8NNNC", "value": "100nF", "displayValue": True, "pins": {"1": "MID", "2": "GND"}},
+            {"id": "C2", "symbol": "CAP", "footprint": "C0603", "mpn": "CL10A106KP8NNNC", "value": "10uF", "displayValue": True, "pins": {"1": "VIN", "2": "GND"}},
+        ],
+        "sch": {
+            "frames": {"1": [80, 200, 900, 720]},
+            "place": {
+                "R1": [320, 520, 0],
+                "R2": [520, 520, 0],
+                "C1": [520, 380, 0],
+                "C2": [320, 380, 0],
+            },
+            "wires": [
+                {"net": "VIN", "sheet": 1, "points": [[240, 520], [300, 520]], "label": False},
+                {"net": "VIN", "sheet": 1, "points": [[240, 520], [240, 380], [300, 380]], "label": False},
+                {"net": "MID", "sheet": 1, "points": [[340, 520], [420, 520], [500, 520]], "label": False},
+                {"net": "MID", "sheet": 1, "points": [[420, 520], [420, 380], [500, 380]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[540, 520], [600, 520], [600, 480]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[540, 380], [600, 380], [600, 340]], "label": False},
+                {"net": "GND", "sheet": 1, "points": [[340, 380], [380, 380], [380, 340]], "label": False},
+            ],
+            "ports": [],
+            "flags": [
+                {"net": "VIN", "sheet": 1, "at": [240, 520], "kind": "up"},
+                {"net": "GND", "sheet": 1, "at": [600, 480], "kind": "down"},
+                {"net": "GND", "sheet": 1, "at": [600, 340], "kind": "down"},
+                {"net": "GND", "sheet": 1, "at": [380, 340], "kind": "down"},
+            ],
+        },
+        "board": {"width": 600, "height": 400, "layers": 2},
+        "pcb": {"mode": "placed-only", "place": {"R1": [100, 100, 0], "R2": [260, 100, 0], "C1": [420, 100, 0], "C2": [100, 260, 0]}},
+    }
+    clean_file = tmp_path / "clean.json"
+    clean_file.write_text(json.dumps(clean_design, ensure_ascii=False), encoding="utf-8")
+    clean_dir = tmp_path / "clean_out"
+    res_clean = run_eprj3_script("build", ["--design", str(clean_file), "--dir", str(clean_dir), "--allow-lint", "--allow-erc"])
+    assert res_clean["ok"] is True, res_clean
+    rep_clean = audit_schematic_canvas(clean_dir, strict_opc=True, strict_visual=True)
+    clean_gates = {e["gate"] for e in rep_clean["errors"]}
+    assert "G_SCH14_INTRA_SHEET_OPC_SOUP" not in clean_gates
+    assert "G_SCH15_POWER_RAIL_OPC_ABUSE" not in clean_gates
+    assert "G_SCH16_GENERIC_PLACEHOLDER_VALUES" not in clean_gates
+    assert rep_clean["summary"]["total_intra_sheet_opc_soup_hits"] == 0
+    assert rep_clean["summary"]["total_power_rail_opc_abuse_hits"] == 0
+    assert rep_clean["summary"]["total_generic_placeholder_values"] == 0
+    assert rep_clean["sheets"][0]["direct_part_links"] >= 2
