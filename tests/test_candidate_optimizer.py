@@ -153,6 +153,7 @@ def test_optimize_board_candidates_replay_cli_mcp_and_drift_abort(tmp_path, caps
     rc = cli_main(
         [
             "auto-layout",
+            "--legacy-auto",
             "--path",
             str(src_copy),
             "--out",
@@ -177,6 +178,7 @@ def test_optimize_board_candidates_replay_cli_mcp_and_drift_abort(tmp_path, caps
     mcp_res = dispatch_tool(
         "eda_auto_layout",
         {
+            "allow_legacy_auto": True,
             "project_path": str(src_copy),
             "out_path": str(out_mcp),
             "stackup_code": "JLC04161H-7628",

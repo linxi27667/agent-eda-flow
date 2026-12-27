@@ -255,7 +255,7 @@ def test_v52_batched_parts_search_and_cli_flags(
         return {"ok": True}
 
     monkeypatch.setattr(cli, "run_pcb_place_file", _explicit_place_with_dm)
-    assert cli.main(["pcb-place", "--path", str(tmp_path), "--density", "commercial"]) == 0
+    assert cli.main(["pcb-place", "--legacy-auto", "--path", str(tmp_path), "--density", "commercial"]) == 0
     capsys.readouterr()
     assert captured_with_dm["density_mode"] == "commercial"
 
@@ -280,7 +280,7 @@ def test_v52_batched_parts_search_and_cli_flags(
         return {"ok": True}
 
     monkeypatch.setattr(cli, "run_pcb_place_file", _legacy_place_no_dm)
-    assert cli.main(["pcb-place", "--path", str(tmp_path), "--density", "compact"]) == 0
+    assert cli.main(["pcb-place", "--legacy-auto", "--path", str(tmp_path), "--density", "compact"]) == 0
     capsys.readouterr()
     assert captured_legacy["compact"] is True
 

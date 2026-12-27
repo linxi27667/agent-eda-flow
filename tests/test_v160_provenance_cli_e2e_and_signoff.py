@@ -122,6 +122,7 @@ def test_v160_real_cli_subprocess_disk_spec_to_full_stack_signoff_and_card(tmp_p
     # 3. auto-layout --with-ground-stitch via CLI subprocess
     p_al = _run_cli(
         "auto-layout",
+        "--legacy-auto",
         "--path",
         str(board_dir),
         "--grid",
@@ -181,7 +182,7 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     board_dir = tmp_path / "stale_board"
 
     assert _run_cli("sch-build", "--spec", str(spec_path), "--out-dir", str(board_dir)).returncode == 0
-    assert _run_cli("auto-layout", "--path", str(board_dir), "--grid", "12.0", "--seed", "6").returncode == 0
+    assert _run_cli("auto-layout", "--legacy-auto", "--path", str(board_dir), "--grid", "12.0", "--seed", "6").returncode == 0
 
     # 1. Downgrade generator version to v1.1.0 + mutate on-disk spec to simulate stale artifact + spec drift
     manifest_p = board_dir / MANIFEST_FILENAME
@@ -195,7 +196,7 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     on_disk_spec_p.write_text(json.dumps(on_disk_spec, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Downstream pcb-route MUST emit stale + spec_drift warnings on stderr AND preserve generator.version = "1.1.0"
-    p_rt = _run_cli("pcb-route", "--path", str(board_dir), "--grid", "12.0")
+    p_rt = _run_cli("pcb-route", "--legacy-auto", "--path", str(board_dir), "--grid", "12.0")
     assert p_rt.returncode == 0, p_rt.stderr
     rt = json.loads(p_rt.stdout)
     assert rt["provenance"]["stale"] is True

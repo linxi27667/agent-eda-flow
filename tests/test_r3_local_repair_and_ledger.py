@@ -553,11 +553,11 @@ def test_r3_b2_b3_three_island_partial_repair_disappeared_object_and_expected_uu
         ),
         encoding="utf-8",
     )
-    rc_cli = cli_main(["auto-layout", "--path", str(broken), "--out", str(tmp_path / "cli_r3"), "--local-repair-patch", str(spec_p)])
+    rc_cli = cli_main(["auto-layout", "--legacy-auto", "--path", str(broken), "--out", str(tmp_path / "cli_r3"), "--local-repair-patch", str(spec_p)])
     assert rc_cli == 0
     mcp_r3 = dispatch_tool(
         "eda_auto_layout",
-        {"project_path": str(broken), "out_path": str(tmp_path / "mcp_r3"), "local_repair_patch": str(spec_p)},
+        {"allow_legacy_auto": True, "project_path": str(broken), "out_path": str(tmp_path / "mcp_r3"), "local_repair_patch": str(spec_p)},
     )
     assert mcp_r3["verdict"] == "PASS" and mcp_r3["accepted"] is True and mcp_r3["exit_code"] == 0
 

@@ -83,6 +83,7 @@ def test_board_plan_mcp_returns_failed_constraints_and_protects_output(tmp_path:
         "params": {
             "name": "eda_auto_layout",
             "arguments": {
+                "allow_legacy_auto": True,
                 "project_path": str(source),
                 "out_path": str(destination),
                 "board_plan_path": str(plan_file),

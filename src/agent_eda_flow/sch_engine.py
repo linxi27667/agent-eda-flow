@@ -40,6 +40,130 @@ from .physics_solver import solve_schematic_physics
 
 TOKEN_WRAP_RE = re.compile(r"[A-Za-z0-9_./+\-~=<>()%Ωμ±×]+|.")
 OFFSHEET_TAG = "[PCB布局与走线红线"
+_ATTR_FORMULA_RE = re.compile(r"=\{([^}]+)\}")
+_PASSIVE_DES_RE = re.compile(r"^(?:R|C|L|FB)\d+", re.IGNORECASE)
+
+
+def _expand_attr_formula(text: str, kv: dict[str, str], dm: dict[str, str]) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1).strip()
+        val = kv.get(key)
+        if val is None or not str(val).strip():
+            val = dm.get(key, "")
+        return str(val or "").strip()
+
+    return _ATTR_FORMULA_RE.sub(_sub, text).strip()
+
+
+def _resolve_attr_display_text(
+    akey: str,
+    abody: dict[str, Any],
+    kv: dict[str, str],
+    dm: dict[str, str],
+    des: str,
+) -> str:
+    """Resolve the actual rendered label string for a schematic ATTR (handling visibility, formulas & passive short values)."""
+    if abody.get("valueVisible") is not True or abody.get("visible") is False:
+        return ""
+    aval = "" if abody.get("value") is None else str(abody.get("value")).strip()
+    dev_name_tpl = str(dm.get("Name") or "").strip()
+    mpn_candidates = {
+        str(x).strip()
+        for x in (kv.get("Manufacturer Part"), dm.get("Manufacturer Part"), dm.get("_title"))
+        if x and str(x).strip()
+    }
+    short_val = str(kv.get("Value") or dm.get("Value") or "").strip()
+    if not aval:
+        inherited = str(dm.get(akey) or "").strip()
+        if inherited:
+            aval = inherited
+        elif akey == "Name":
+            aval = short_val or str(dm.get("_title") or "").strip()
+    elif akey == "Name" and not aval.startswith("={"):
+        if dev_name_tpl.startswith("={"):
+            expanded_tpl = _expand_attr_formula(dev_name_tpl, kv, dm)
+            if expanded_tpl and (
+                aval in mpn_candidates
+                or (len(expanded_tpl) < len(aval) and _PASSIVE_DES_RE.match(des or ""))
+            ):
+                aval = expanded_tpl
+        elif (
+            short_val
+            and short_val != aval
+            and len(short_val) < len(aval)
+            and aval in mpn_candidates
+            and _PASSIVE_DES_RE.match(des or "")
+        ):
+            aval = short_val
+    if "={" in aval:
+        expanded = _expand_attr_formula(aval, kv, dm)
+        aval = expanded or (short_val if akey == "Name" else "")
+    return aval
+
+
+def _compute_title_block_bbox(
+    width: float,
+    height: float,
+    kv: dict[str, str],
+    dm: dict[str, str],
+    sym_doc: RawDoc | None,
+) -> tuple[float, float, float, float] | None:
+    """Return the exact title-block keepout bbox `(x1, y1, x2, y2)` when Title Block is enabled on the sheet frame."""
+    raw_tb = kv.get("Title Block")
+    if raw_tb is None or not str(raw_tb).strip():
+        raw_tb = dm.get("Title Block")
+    tb_flag = str(raw_tb).strip() if raw_tb is not None and str(raw_tb).strip() != "" else None
+
+    has_table = False
+    table_w = 700.0
+    table_h = 180.0
+    table_top: float | None = None
+    if sym_doc is not None:
+        for _rid, (_t, rtype, body) in sym_doc.records.items():
+            if rtype == "TABLE" and isinstance(body, dict):
+                has_table = True
+                col_sizes = body.get("colSizes")
+                if isinstance(col_sizes, list) and col_sizes:
+                    cw = sum(float(v or 0.0) for v in col_sizes)
+                    if cw > 10.0:
+                        table_w = round(cw, 2)
+                row_sizes = body.get("rowSizes")
+                if isinstance(row_sizes, list) and row_sizes:
+                    rh = sum(float(v or 0.0) for v in row_sizes)
+                    if rh > 10.0:
+                        table_h = round(rh, 2)
+                try:
+                    sy = float(body.get("startY") or 0.0)
+                    if sy > table_h:
+                        table_top = sy
+                except (TypeError, ValueError):
+                    pass
+                break
+
+    if tb_flag == "0":
+        return None
+    if not (tb_flag == "1" or (tb_flag is None and has_table)):
+        return None
+
+    blade_w = 10.0
+    for cand in (kv.get("Blade Width"), dm.get("Blade Width")):
+        if cand is not None and str(cand).strip():
+            try:
+                bv = float(cand)
+                if bv >= 0.0:
+                    blade_w = bv
+                    break
+            except ValueError:
+                pass
+    pos = str(kv.get("Title Block Position") or dm.get("Title Block Position") or "3").strip()
+    top_edge = min(height, table_top if table_top is not None else (blade_w + table_h + 3.0))
+    if pos == "4":
+        return (0.0, 0.0, round(min(width, blade_w + table_w), 2), round(top_edge, 2))
+    if pos == "2":
+        return (round(max(0.0, width - blade_w - table_w), 2), round(max(0.0, height - top_edge), 2), round(width, 2), round(height, 2))
+    if pos == "1":
+        return (0.0, round(max(0.0, height - top_edge), 2), round(min(width, blade_w + table_w), 2), round(height, 2))
+    return (round(max(0.0, width - blade_w - table_w), 2), 0.0, round(width, 2), round(top_edge, 2))
 
 
 def _rand_id() -> str:
@@ -242,6 +366,7 @@ class ParsedSchSheet:
     rects: list[SchRectItem]
     texts: list[SchLabelItem]
     attr_labels: list[SchLabelItem]
+    title_block_bbox: tuple[float, float, float, float] | None = None
 
 
 def _classify_special_symbol(sym_doc: RawDoc | None, dev_meta: dict[str, str], gnn: str) -> str:
@@ -401,6 +526,7 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
 
         comp_items: list[SchComponentItem] = []
         attr_labels: list[SchLabelItem] = []
+        title_block_bbox: tuple[float, float, float, float] | None = None
 
         for cid, cbody in comps_raw.items():
             raw_attrs = cbody.get("attrs") or {}
@@ -420,13 +546,35 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
             )
             if is_drawing_frame:
                 frame_comp_id = cid
-                try:
-                    width = float(kv.get("Width") or width)
-                    height = float(kv.get("Height") or height)
-                except ValueError:
-                    pass
-                size_name = kv.get("Size") or kv.get("Page Size") or size_name
+                frame_dev_uuid = kv.get("Device", "")
+                frame_dm = dev_lookup.get(frame_dev_uuid, {})
+                frame_sym_uuid = kv.get("Symbol") or frame_dm.get("Symbol", "")
+                for cand_w in (kv.get("Width"), frame_dm.get("Width")):
+                    if cand_w:
+                        try:
+                            width = float(cand_w)
+                            break
+                        except ValueError:
+                            pass
+                for cand_h in (kv.get("Height"), frame_dm.get("Height")):
+                    if cand_h:
+                        try:
+                            height = float(cand_h)
+                            break
+                        except ValueError:
+                            pass
+                size_name = kv.get("Size") or kv.get("Page Size") or frame_dm.get("Size") or size_name
                 page_no = kv.get("@Page No") or page_no
+                frame_sym_doc = sym_docs.get(frame_sym_uuid)
+                if frame_sym_doc is None:
+                    frame_sym_doc = next(
+                        (
+                            sd for sd in sym_docs.values()
+                            if sd.records.get("META") and int(sd.records["META"][2].get("docType") or 0) == 20
+                        ),
+                        None,
+                    )
+                title_block_bbox = _compute_title_block_bbox(width, height, kv, frame_dm, frame_sym_doc)
                 continue
 
             cx = float(cbody.get("x") or 0.0)
@@ -535,16 +683,8 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                 )
 
             for _aid, abody in cattrs:
-                if abody.get("valueVisible") is not True:
-                    continue
                 akey = str(abody.get("key") or "")
-                aval = "" if abody.get("value") is None else str(abody.get("value"))
-                if not aval and akey == "Name":
-                    aval = dm.get("_title", "")
-                if aval == "={Value}":
-                    aval = kv.get("Value") or dm.get("Value") or ""
-                elif aval == "={Manufacturer Part}":
-                    aval = kv.get("Manufacturer Part") or dm.get("Manufacturer Part") or ""
+                aval = _resolve_attr_display_text(akey, abody, kv, dm, des)
                 if not aval or abody.get("x") is None or abody.get("y") is None:
                     continue
                 ax = float(abody.get("x") or 0.0)
@@ -586,6 +726,7 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                 rects=rects,
                 texts=texts,
                 attr_labels=attr_labels,
+                title_block_bbox=title_block_bbox,
             )
         )
     return sheets
@@ -1441,6 +1582,63 @@ def audit_schematic_canvas(
                             }
                         )
 
+        # G_SCH13: Drawing frame title-block keepout collision check (hard error on standard A4/A3 & strict_visual; always blocks delivery_ready)
+        title_block_overlaps = 0
+        if sh.title_block_bbox is not None:
+            tb = sh.title_block_bbox
+            is_std_a4_a3 = (1100.0 <= sh.width <= 1700.0) and (750.0 <= sh.height <= 1200.0)
+            tb_target = errors if (is_std_a4_a3 or strict_visual) else warnings
+            for pt in parts:
+                pin_inside = any(
+                    (tb[0] + 1.0 < px < tb[2] - 1.0 and tb[1] + 1.0 < py < tb[3] - 1.0)
+                    for _pnum, _pname, px, py in pt.pins
+                )
+                ov = rect_overlap(pt.bbox, tb, eps=1.0)
+                if ov or pin_inside:
+                    title_block_overlaps += 1
+                    if title_block_overlaps <= 8:
+                        tb_target.append(
+                            {
+                                "gate": "G_SCH13_TITLE_BLOCK_OVERLAP",
+                                "sheet": sh.title,
+                                "msg": f"Component '{pt.designator}' overlaps title block keepout {tb} on '{sh.title}'",
+                            }
+                        )
+            for term in (*pwr_flags, *opcs, *netports):
+                tbb = term.body_bbox or term.bbox
+                if rect_overlap(tbb, tb, eps=1.0):
+                    title_block_overlaps += 1
+                    if title_block_overlaps <= 8:
+                        tb_target.append(
+                            {
+                                "gate": "G_SCH13_TITLE_BLOCK_OVERLAP",
+                                "sheet": sh.title,
+                                "msg": f"Terminal '{term.value}'@({term.x:.0f},{term.y:.0f}) overlaps title block keepout {tb} on '{sh.title}'",
+                            }
+                        )
+            for fr in in_sheet_bento:
+                if rect_overlap((fr.x1, fr.y1, fr.x2, fr.y2), tb, eps=1.0):
+                    title_block_overlaps += 1
+                    if title_block_overlaps <= 8:
+                        tb_target.append(
+                            {
+                                "gate": "G_SCH13_TITLE_BLOCK_OVERLAP",
+                                "sheet": sh.title,
+                                "msg": f"Bento frame ({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f}) overlaps title block keepout {tb} on '{sh.title}'",
+                            }
+                        )
+            for t in sh.texts:
+                if rect_overlap(t.bbox, tb, eps=1.0):
+                    title_block_overlaps += 1
+                    if title_block_overlaps <= 8:
+                        tb_target.append(
+                            {
+                                "gate": "G_SCH13_TITLE_BLOCK_OVERLAP",
+                                "sheet": sh.title,
+                                "msg": f"Text '{t.text[:28]}' bbox={t.bbox} overlaps title block keepout {tb} on '{sh.title}'",
+                            }
+                        )
+
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
             target_list = errors if require_offsheet_panel else warnings
@@ -1478,6 +1676,7 @@ def audit_schematic_canvas(
                 "pin_zone_wire_crossings": pin_zone_wire_crossings,
                 "wire_through_symbol_hits": wire_through_symbol_hits,
                 "box_border_clips": box_border_clips,
+                "title_block_overlaps": title_block_overlaps,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -1491,6 +1690,7 @@ def audit_schematic_canvas(
     total_pin_zone_wire_crossings = sum(r["pin_zone_wire_crossings"] for r in sheet_reports)
     total_wire_through_symbol_hits = sum(r["wire_through_symbol_hits"] for r in sheet_reports)
     total_box_border_clips = sum(r["box_border_clips"] for r in sheet_reports)
+    total_title_block_overlaps = sum(r["title_block_overlaps"] for r in sheet_reports)
     delivery_blockers: list[str] = []
     if errors:
         delivery_blockers.append(f"canvas_errors={len(errors)}")
@@ -1506,6 +1706,8 @@ def audit_schematic_canvas(
         delivery_blockers.append(f"wire_through_symbol_hits={total_wire_through_symbol_hits}")
     if total_box_border_clips > 0:
         delivery_blockers.append(f"box_border_clips={total_box_border_clips}")
+    if total_title_block_overlaps > 0:
+        delivery_blockers.append(f"title_block_overlaps={total_title_block_overlaps}")
     delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
@@ -1526,6 +1728,7 @@ def audit_schematic_canvas(
             "total_pin_zone_wire_crossings": total_pin_zone_wire_crossings,
             "total_wire_through_symbol_hits": total_wire_through_symbol_hits,
             "total_box_border_clips": total_box_border_clips,
+            "total_title_block_overlaps": total_title_block_overlaps,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },

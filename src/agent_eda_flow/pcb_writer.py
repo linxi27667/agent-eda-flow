@@ -55,6 +55,8 @@ class PlacementUpdate:
     silk_mirror: bool | None = None
     silk_visible: bool | None = None
     silk_font_size: float | None = None
+    update_silk: bool = False
+    silk_angle_override: float | None = None
 
 
 @dataclass
@@ -831,24 +833,46 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             rec_by_id[ckey] = (t0, rt0, rid0, nb)
 
         akey = des_to_attr_key.get(des)
-        if not patch.authored_only and akey and akey in rec_by_id:
-            t1, rt1, rid1, abody = rec_by_id[akey]
-            nab = dict(abody)
-            nab["x"] = round(pupd.silk_x if pupd.silk_x is not None else pupd.x, 3)
-            nab["y"] = round(pupd.silk_y if pupd.silk_y is not None else pupd.y + 35.0, 3)
-            nab["angle"] = round(pupd.silk_angle % 360.0, 2)
-            nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
-            nab["mirror"] = bool(pupd.silk_mirror) if pupd.silk_mirror is not None else (int(pupd.layer_id) == 2)
-            nab["origin"] = "CENTER_MIDDLE"
-            if pupd.silk_visible is not None:
-                nab["valueVisible"] = bool(pupd.silk_visible)
-                if "showValue" in nab:
-                    nab["showValue"] = bool(pupd.silk_visible)
-            if pupd.silk_font_size is not None and pupd.silk_font_size > 0.0:
-                fs = round(float(pupd.silk_font_size), 1)
-                nab["fontSize"] = fs
-                nab["strokeWidth"] = round(max(4.0, min(8.0, fs * 0.14)), 1)
-            rec_by_id[akey] = (t1, rt1, rid1, nab)
+        if akey and akey in rec_by_id:
+            if not patch.authored_only:
+                t1, rt1, rid1, abody = rec_by_id[akey]
+                nab = dict(abody)
+                nab["x"] = round(pupd.silk_x if pupd.silk_x is not None else pupd.x, 3)
+                nab["y"] = round(pupd.silk_y if pupd.silk_y is not None else pupd.y + 35.0, 3)
+                nab["angle"] = round(pupd.silk_angle % 360.0, 2)
+                nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
+                nab["mirror"] = bool(pupd.silk_mirror) if pupd.silk_mirror is not None else (int(pupd.layer_id) == 2)
+                nab["origin"] = "CENTER_MIDDLE"
+                if pupd.silk_visible is not None:
+                    nab["valueVisible"] = bool(pupd.silk_visible)
+                    if "showValue" in nab:
+                        nab["showValue"] = bool(pupd.silk_visible)
+                if pupd.silk_font_size is not None and pupd.silk_font_size > 0.0:
+                    fs = round(float(pupd.silk_font_size), 1)
+                    nab["fontSize"] = fs
+                    nab["strokeWidth"] = round(max(4.0, min(8.0, fs * 0.14)), 1)
+                rec_by_id[akey] = (t1, rt1, rid1, nab)
+            elif pupd.update_silk:
+                t1, rt1, rid1, abody = rec_by_id[akey]
+                nab = dict(abody)
+                if pupd.silk_x is not None:
+                    nab["x"] = round(pupd.silk_x, 3)
+                if pupd.silk_y is not None:
+                    nab["y"] = round(pupd.silk_y, 3)
+                if pupd.silk_angle_override is not None:
+                    nab["angle"] = round(pupd.silk_angle_override % 360.0, 2)
+                nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
+                if pupd.silk_mirror is not None:
+                    nab["mirror"] = bool(pupd.silk_mirror)
+                if pupd.silk_visible is not None:
+                    nab["valueVisible"] = bool(pupd.silk_visible)
+                    if "showValue" in nab:
+                        nab["showValue"] = bool(pupd.silk_visible)
+                if pupd.silk_font_size is not None and pupd.silk_font_size > 0.0:
+                    fs = round(float(pupd.silk_font_size), 1)
+                    nab["fontSize"] = fs
+                    nab["strokeWidth"] = round(max(4.0, min(8.0, fs * 0.14)), 1)
+                rec_by_id[akey] = (t1, rt1, rid1, nab)
 
     # Clear existing unlocked copper/regions/pours (plus idempotent auto-generated EMC keepouts/slots) when requested
     auto_region_prefixes = (
@@ -885,10 +909,10 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         if rtype == "VIA" and (key in rm_vias or (_rid in rm_vias)):
             rec_by_id.pop(key, None)
             continue
-        if rtype == "REGION" and (key in rm_regions or (_rid in rm_regions) or rec_name in rm_regions):
+        if rtype == "REGION" and (key in rm_regions or (_rid in rm_regions) or (not patch.authored_only and rec_name in rm_regions)):
             rec_by_id.pop(key, None)
             continue
-        if rtype == "POUR" and (key in rm_pours or (_rid in rm_pours) or rec_name in rm_pours):
+        if rtype == "POUR" and (key in rm_pours or (_rid in rm_pours) or (not patch.authored_only and rec_name in rm_pours)):
             rec_by_id.pop(key, None)
             continue
         if rtype == "POURED" and rm_pours:
@@ -1237,7 +1261,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             "min_annular_ring_mil": 3.0,
             "min_hole_gap_mil": 8.0,
         }
-    if has_inner_pours or fr_sync:
+    if (has_inner_pours and not patch.authored_only) or fr_sync:
         clr_lim = max(3.5, round(float(fr_sync["copper_clearance_mil"]) - 0.2, 3)) if "copper_clearance_mil" in fr_sync else None
         trk_lim = max(3.5, round(float(fr_sync["min_track_mil"]) - 0.2, 3)) if "min_track_mil" in fr_sync else None
         drill_lim = float(fr_sync["min_drill_mil"]) if "min_drill_mil" in fr_sync else None

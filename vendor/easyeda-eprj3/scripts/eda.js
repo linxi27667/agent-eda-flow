@@ -558,10 +558,16 @@ function cmdSchDrc(args) {
   });
   if (r && r.error) throw new Error(r.error);
   const violations = (r && r.violations) || [];
+  const rule_counts = {};
+  for (const v of violations) {
+    const code = String((v && (v.rule || v.code)) || 'UNKNOWN');
+    rule_counts[code] = (rule_counts[code] || 0) + 1;
+  }
   print({
     passed: !!(r && r.passed),
     counts: (r && r.counts) || null,
     total: violations.length,
+    rule_counts,
     violations: violations.slice(0, 200)
   });
   if (!r || !r.passed) process.exitCode = 1;

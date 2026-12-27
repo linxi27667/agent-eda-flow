@@ -209,6 +209,7 @@ def test_w5_audit_ghost_net_path_fails_cli_and_mcp(tmp_path, capsys):
     rc = cli_main(
         [
             "auto-layout",
+            "--legacy-auto",
             "--path",
             str(src),
             "--out",
@@ -227,6 +228,7 @@ def test_w5_audit_ghost_net_path_fails_cli_and_mcp(tmp_path, capsys):
     mcp_out = dispatch_tool(
         "eda_auto_layout",
         {
+            "allow_legacy_auto": True,
             "project_path": str(src),
             "out_path": str(out_mcp),
             "stackup_code": "JLC04161H-7628",

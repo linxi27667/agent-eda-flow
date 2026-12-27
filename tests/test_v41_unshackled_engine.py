@@ -50,9 +50,12 @@ def test_v41_unshackled_free_mode_and_artifact_kinds() -> None:
         "eda_route_plan",
         "eda_export_ibom",
         "eda_verify_firmware_contract",
-        "eda_auto_layout",
+        "eda_signal",
+        "eda_draw_sch",
+        "eda_draw_pcb",
     ):
         assert previously_hidden in free_names, f"{previously_hidden} must be exposed in free mode"
+    assert "eda_auto_layout" not in free_names, "frozen eda_auto_layout must stay hidden from default free mode"
 
     p_free = build_system_prompt("requirements", "Demo", 1, 1, copilot_mode="free")
     p_strict = build_system_prompt("requirements", "Demo", 1, 1, copilot_mode="strict")

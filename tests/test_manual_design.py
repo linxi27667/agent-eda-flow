@@ -587,3 +587,537 @@ def test_c4_painpoints_publish_retry_inline_fp_hash_extend_base_and_json_flag(
     assert rc_sig == 0
     sig_out = json.loads(capsys.readouterr().out)
     assert sig_out["nets"][0]["net"] == "RETURN"
+
+
+@NODE
+def test_draw_pcb_explicit_pours_regions_cutouts_outline_and_silk_roundtrip(tmp_path: Path, seed: Path) -> None:
+    """Task 1: full round-trip + zero collateral drift for pours, regions, cutouts, outline & explicit silk."""
+    before_seed = snapshot(seed)
+
+    def _designator_attrs(board_dir: Path) -> dict[str, dict]:
+        docs = load_project_docs(board_dir)
+        board = next(d for d in docs if d.doc_type == "PCB")
+        comp_by_id = {
+            cid: body
+            for cid, (_, kind, body) in board.records.items()
+            if kind == "COMPONENT"
+        }
+        out = {}
+        for _rid, (_, kind, body) in board.records.items():
+            if kind == "ATTR" and body.get("key") == "Designator" and body.get("parentId") in comp_by_id:
+                out[str(body["value"])] = dict(body)
+        return out
+
+    seed_silks = _designator_attrs(seed)
+    seed_pcb = parse_pcb_from_docs(load_project_docs(seed))
+
+    # 1. Placement move WITHOUT silk leaves ALL silkscreens 100% untouched
+    p_move_only = tmp_path / "p_move_only"
+    r_move = draw_pcb(seed, {"placements": {"R2": {"pos_mil": [360, 190], "angle": 90}}}, p_move_only)
+    assert r_move["updated_silkscreens"] == []
+    assert r_move["outline_updated"] is False
+    assert _designator_attrs(p_move_only) == seed_silks
+
+    # 2. Add pours, regions, arc-vertex cutout, rounded outline, and explicit silk ONLY on R2
+    p_full = tmp_path / "p_full"
+    actions_full = {
+        "placements": {
+            "R2": {
+                "pos_mil": [360, 190],
+                "angle": 90,
+                "silk": {
+                    "x": 360.5,
+                    "y": 245.25,
+                    "angle": 90,
+                    "mirror": False,
+                    "visible": True,
+                    "font_size": 36,
+                },
+            }
+        },
+        "pours": [
+            {
+                "net": "RETURN",
+                "layer_id": 2,
+                "name": "POUR_L2_RETURN",
+                "polygon": [[20, 20], [480, 20], [480, 330], [20, 330]],
+                "order": 1,
+                "fineness": 4,
+                "keep_island": False,
+                "force_rect": False,
+            }
+        ],
+        "regions": [
+            {
+                "layer_id": 1,
+                "name": "KEEP_RF_TOP",
+                "prohibit_types": ["TRACK", "COPPER"],
+                "polygon": [[400, 240], [470, 240], [470, 310], [400, 310]],
+                "locked": True,
+            }
+        ],
+        "cutouts": [
+            {
+                "name": "HV_AIR_SLOT",
+                "vertices": [[220, 40, 8], [270, 40, 8], [270, 90, 8], [220, 90, 8]],
+                "locked": True,
+            }
+        ],
+        "outline": {"size_mil": [540, 380], "corner_radius_mil": 25},
+    }
+    res_full = draw_pcb(seed, actions_full, p_full)
+    assert len(res_full["added_pours"]) == 1
+    assert res_full["added_pours"][0]["name"] == "POUR_L2_RETURN"
+    assert res_full["added_pours"][0]["order"] == 1
+    assert res_full["added_pours"][0]["fineness"] == 4
+    assert res_full["removed_pours"] == []
+    assert len(res_full["added_regions"]) == 1
+    assert res_full["added_regions"][0]["prohibit_types"] == ["TRACK", "COPPER"]
+    assert res_full["removed_regions"] == []
+    assert len(res_full["added_cutouts"]) == 1
+    assert res_full["added_cutouts"][0]["name"] == "HV_AIR_SLOT"
+    assert res_full["outline_updated"] is True
+    assert res_full["board_bbox_mil"] == [0.0, 0.0, 540.0, 380.0]
+    assert len(res_full["updated_silkscreens"]) == 1
+    assert res_full["updated_silkscreens"][0]["ref"] == "R2"
+    assert res_full["updated_silkscreens"][0]["x_mil"] == 360.5
+    assert res_full["updated_silkscreens"][0]["y_mil"] == 245.25
+    assert res_full["updated_silkscreens"][0]["font_size"] == 36.0
+
+    # Verify R1's silkscreen had ZERO collateral drift while R2's silkscreen updated precisely
+    full_silks = _designator_attrs(p_full)
+    assert full_silks["R1"] == seed_silks["R1"]
+    assert full_silks["R2"]["x"] == 360.5
+    assert full_silks["R2"]["y"] == 245.25
+    assert full_silks["R2"]["angle"] == 90.0
+    assert full_silks["R2"]["fontSize"] == 36.0
+
+    # Reopen and verify parsed board geometry matches
+    pcb_full = parse_pcb_from_docs(load_project_docs(p_full))
+    assert len(pcb_full.pours) == 1 and pcb_full.pours[0].net == "RETURN"
+    assert len(pcb_full.regions) == 1 and pcb_full.regions[0].name == "KEEP_RF_TOP"
+    assert len(pcb_full.cutouts) == 1
+    assert pcb_full.board_bbox == (0.0, 0.0, 540.0, 380.0)
+    assert len(pcb_full.components) == len(seed_pcb.components)
+
+    # 3. Default clear_existing_cutouts=False preserves prior cutouts when adding a second cutout (in mm units!)
+    p_mm = tmp_path / "p_mm"
+    res_mm = draw_pcb(
+        p_full,
+        {
+            "units": "mm",
+            "cutouts": [{"name": "SLOT_MM", "polygon": [[1, 1], [3, 1], [3, 2], [1, 2]]}],
+            "outline": {"polygon": [[0, 0], [15, 0], [15, 10], [0, 10]]},
+            "placements": {"R1": {"silk": {"x": 4.0, "y": 5.0, "visible": False}}},
+        },
+        p_mm,
+    )
+    assert res_mm["cleared_existing_cutouts"] is False
+    assert len(parse_pcb_from_docs(load_project_docs(p_mm)).cutouts) == 2
+    assert res_mm["outline_updated"] is True
+    assert abs(res_mm["board_bbox_mil"][2] - round(15 / 0.0254, 3)) < 0.05
+    mm_silks = _designator_attrs(p_mm)
+    assert mm_silks["R2"] == full_silks["R2"]
+    assert abs(mm_silks["R1"]["x"] - round(4.0 / 0.0254, 3)) < 0.01
+    assert mm_silks["R1"]["valueVisible"] is False
+
+    # 4. Explicit remove_pour_ids, remove_region_ids & clear_existing_cutouts=True
+    p_rm = tmp_path / "p_rm"
+    res_rm = draw_pcb(
+        p_mm,
+        {
+            "remove_pour_ids": [res_full["added_pours"][0]["id"]],
+            "remove_region_ids": [res_full["added_regions"][0]["id"]],
+            "clear_existing_cutouts": True,
+        },
+        p_rm,
+    )
+    assert res_rm["removed_pours"] == [res_full["added_pours"][0]["id"]]
+    assert res_rm["removed_regions"] == [res_full["added_regions"][0]["id"]]
+    assert res_rm["cleared_existing_cutouts"] is True
+    assert len(res_rm["cleared_cutout_ids"]) == 2
+    pcb_rm = parse_pcb_from_docs(load_project_docs(p_rm))
+    assert not pcb_rm.pours and not pcb_rm.regions and not pcb_rm.cutouts
+    assert before_seed == snapshot(seed)
+
+
+@NODE
+@pytest.mark.parametrize(
+    "action,match",
+    [
+        ({"units": "inch", "colors": {"LINK": "#112233"}}, "Invalid units"),
+        (
+            {"pours": [{"net": "MISSING", "layer_id": 2, "name": "P1", "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "Unknown pad net",
+        ),
+        (
+            {"pours": [{"net": "RETURN", "layer_id": 15, "name": "P1", "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "active copper layers",
+        ),
+        (
+            {"pours": [{"net": "RETURN", "layer_id": 2, "name": "P1", "polygon": [[0, 0], [10, 0], [20, 0]]}]},
+            "degenerate",
+        ),
+        (
+            {"pours": [{"net": "RETURN", "layer_id": 2, "name": "  ", "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "non-empty string",
+        ),
+        (
+            {"pours": [{"net": "RETURN", "layer_id": 2, "name": "P1", "fineness": 0, "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "fineness",
+        ),
+        ({"remove_pour_ids": ["nonexistent_pour"]}, "Unknown remove_pour_ids"),
+        (
+            {"regions": [{"layer_id": 99, "prohibit_types": ["TRACK"], "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "Invalid region layer_id",
+        ),
+        (
+            {"regions": [{"layer_id": 1, "prohibit_types": ["BOGUS"], "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "Unknown prohibit_type",
+        ),
+        (
+            {"regions": [{"layer_id": 1, "prohibit_types": [], "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "non-empty list",
+        ),
+        (
+            {"regions": [{"layer_id": 1, "prohibit_types": ["TRACK", "TRACK"], "polygon": [[0, 0], [50, 0], [50, 50]]}]},
+            "Duplicate prohibit_type",
+        ),
+        ({"remove_region_ids": ["nonexistent_region"]}, "Unknown remove_region_ids"),
+        ({"cutouts": [{"name": "EMPTY"}]}, "exactly one of 'polygon' or 'vertices'"),
+        (
+            {
+                "cutouts": [
+                    {
+                        "polygon": [[0, 0], [50, 0], [50, 50]],
+                        "vertices": [[0, 0, 5], [50, 0, 5], [50, 50, 5]],
+                    }
+                ]
+            },
+            "exactly one of 'polygon' or 'vertices'",
+        ),
+        (
+            {"cutouts": [{"vertices": [[0, 0, -5], [50, 0, 0], [50, 50, 0]]}]},
+            "must be >= 0",
+        ),
+        ({"clear_existing_cutouts": "yes"}, "Expected boolean"),
+        ({"outline": {}}, "must specify either"),
+        (
+            {"outline": {"size_mil": [500, 300], "size": [500, 300]}},
+            "cannot specify both",
+        ),
+        (
+            {"outline": {"size_mil": [200, 100], "corner_radius_mil": 60}},
+            "must be < half",
+        ),
+        (
+            {"placements": {"R2": {"silk": {"x": 100}}}},
+            "Expected fields",
+        ),
+        (
+            {"placements": {"R2": {"silk": {"x": 100, "y": 100, "font_size": -5}}}},
+            "font_size must be > 0",
+        ),
+    ],
+)
+def test_draw_pcb_new_primitives_fail_fast(seed: Path, tmp_path: Path, action: dict, match: str) -> None:
+    dest = tmp_path / "bad_new_prim"
+    before = snapshot(seed)
+    with pytest.raises(ValueError, match=match):
+        draw_pcb(seed, action, dest)
+    assert not dest.exists() and before == snapshot(seed)
+
+
+@NODE
+def test_c4_p1_title_block_keepout_lint_and_sch_audit(tmp_path: Path) -> None:
+    """Task 3.1: A4 (460..1170, 0..193) and A3 (970..1680, 0..193) title-block keepout in lint.js & sch-audit."""
+    from agent_eda_flow.sch_engine import audit_schematic_canvas
+
+    # 1. A4 sheet with titleBlock=True: block & component intruding into bottom-right title block [460,0,1170,193]
+    bad_a4 = json.loads(DESIGN.read_text(encoding="utf-8"))
+    bad_a4["frame"]["titleBlock"] = True
+    bad_a4["sch"]["frames"]["1"] = [20, 20, 560, 470]
+    bad_a4["sch"]["place"]["R1"] = [200, 300, 0]
+    bad_a4["sch"]["place"]["R2"] = [500, 100, 0]
+    bad_a4["sch"]["wires"] = [
+        {"net": "LINK", "points": [[220, 300], [440, 300], [440, 100], [480, 100]], "label": False},
+        {"net": "RETURN", "points": [[180, 300], [140, 300], [140, 60], [540, 60], [540, 100], [520, 100]], "label": False},
+    ]
+    bad_a4_dir = tmp_path / "bad_a4"
+    res_build = run_eprj3_script("build", ["--design", str(save(tmp_path / "bad_a4.json", bad_a4)), "--dir", str(bad_a4_dir), "--schematic-only", "--allow-lint"])
+    assert res_build["ok"], res_build
+    lint_res = run_eprj3_script("lint-layout", ["--dir", str(bad_a4_dir), "--json"])
+    assert any(f.get("code") == "L011" and f.get("level") == "error" for f in lint_res["data"]["findings"])
+    audit_res = audit_schematic_canvas(bad_a4_dir, strict_opc=True, strict_visual=False)
+    assert audit_res["passed"] is False
+    assert audit_res["delivery_ready"] is False
+    assert audit_res["summary"]["total_title_block_overlaps"] >= 2
+    assert any(e["gate"] == "G_SCH13_TITLE_BLOCK_OVERLAP" for e in audit_res["errors"])
+
+    # 2. Clean A4 sheet with titleBlock=True (all content above y=210, never flags frame's own attrs/table)
+    good_a4 = json.loads(DESIGN.read_text(encoding="utf-8"))
+    good_a4["frame"]["titleBlock"] = True
+    good_a4["sch"]["frames"]["1"] = [190, 210, 710, 410]
+    good_a4_dir = tmp_path / "good_a4"
+    rep_good = draw_schematic(save(tmp_path / "good_a4.json", good_a4), good_a4_dir)
+    assert rep_good["canvas"]["passed"] is True
+    assert rep_good["canvas"]["delivery_ready"] is True
+    assert rep_good["canvas"]["summary"]["total_title_block_overlaps"] == 0
+
+    # 3. A3 sheet (1680x1170) with titleBlock=True: x=500..700, y=50..180 is CLEAN (left of A3 title block x1=970)
+    good_a3 = json.loads(DESIGN.read_text(encoding="utf-8"))
+    good_a3["frame"].update({"paper": "A3", "titleBlock": True})
+    good_a3["sch"]["frames"]["1"] = [420, 40, 920, 350]
+    good_a3["sch"]["place"]["R1"] = [500, 120, 0]
+    good_a3["sch"]["place"]["R2"] = [700, 120, 0]
+    good_a3["sch"]["wires"] = [
+        {"net": "LINK", "points": [[520, 120], [680, 120]], "label": False},
+        {"net": "RETURN", "points": [[480, 120], [450, 120], [450, 60], [750, 60], [750, 120], [720, 120]], "label": False},
+    ]
+    good_a3_dir = tmp_path / "good_a3"
+    rep_a3 = draw_schematic(save(tmp_path / "good_a3.json", good_a3), good_a3_dir)
+    assert rep_a3["canvas"]["delivery_ready"] is True
+    assert rep_a3["canvas"]["summary"]["total_title_block_overlaps"] == 0
+
+    # 4. A3 sheet intruding into [970, 0, 1680, 193] fails both L011 and G_SCH13_TITLE_BLOCK_OVERLAP
+    bad_a3 = json.loads(json.dumps(good_a3))
+    bad_a3["sch"]["frames"]["1"] = [900, 40, 1400, 350]
+    bad_a3["sch"]["place"]["R1"] = [1020, 120, 0]
+    bad_a3["sch"]["place"]["R2"] = [1220, 120, 0]
+    bad_a3["sch"]["wires"] = [
+        {"net": "LINK", "points": [[1040, 120], [1200, 120]], "label": False},
+        {"net": "RETURN", "points": [[1000, 120], [960, 120], [960, 60], [1260, 60], [1260, 120], [1240, 120]], "label": False},
+    ]
+    bad_a3_dir = tmp_path / "bad_a3"
+    r_ba3 = run_eprj3_script("build", ["--design", str(save(tmp_path / "bad_a3.json", bad_a3)), "--dir", str(bad_a3_dir), "--schematic-only", "--allow-lint"])
+    assert r_ba3["ok"], r_ba3
+    lint_a3 = run_eprj3_script("lint-layout", ["--dir", str(bad_a3_dir), "--json"])
+    assert any(f.get("code") == "L011" for f in lint_a3["data"]["findings"])
+    aud_a3 = audit_schematic_canvas(bad_a3_dir, strict_opc=True, strict_visual=True)
+    assert aud_a3["delivery_ready"] is False
+    assert aud_a3["summary"]["total_title_block_overlaps"] >= 1
+
+
+def test_c4_p1_sch_audit_visible_short_value_width_no_false_positive_or_negative(tmp_path: Path) -> None:
+    """Task 3.2: G_SCH2/G_SCH12 measures true visible short Value (47uF) instead of 19-char MPN Name."""
+    from agent_eda_flow.eprj3_parser import RawDoc
+    from agent_eda_flow.sch_engine import (
+        _resolve_attr_display_text,
+        audit_schematic_canvas,
+        parse_schematics_from_docs,
+    )
+
+    # Direct unit verification of _resolve_attr_display_text across all visibility/formula modes
+    dm_formula = {"_title": "GRM21BR61A476ME15L", "Manufacturer Part": "GRM21BR61A476ME15L", "Name": "={Value}", "Value": "47uF"}
+    assert _resolve_attr_display_text("Name", {"value": None, "valueVisible": True}, {}, dm_formula, "C1") == "47uF"
+    assert _resolve_attr_display_text("Name", {"value": "GRM21BR61A476ME15L", "valueVisible": True}, {}, dm_formula, "C1") == "47uF"
+    assert _resolve_attr_display_text("Name", {"value": "GRM21BR61A476ME15L", "valueVisible": False}, {}, dm_formula, "C1") == ""
+    assert _resolve_attr_display_text("Name", {"value": "GRM21BR61A476ME15L", "valueVisible": True, "visible": False}, {}, dm_formula, "C1") == ""
+    # Non-passive IC displaying its real MPN must NOT be truncated
+    dm_ic = {"_title": "STM32F407VET6", "Manufacturer Part": "STM32F407VET6", "Name": "={Manufacturer Part}", "Value": ""}
+    assert _resolve_attr_display_text("Name", {"value": "STM32F407VET6", "valueVisible": True}, {}, dm_ic, "U1") == "STM32F407VET6"
+
+    # Full audit_schematic_canvas check on synthetic .esch2 docs:
+    # C1 at x=100 has long MPN Name="GRM21BR61A476ME15L" with formula Value="47uF"; C2 sits 45 units right at x=145.
+    # 19-char MPN (~85 units wide) would falsely collide with C2 AND clip Bento right border x=190;
+    # true 4-char "47uF" (~19 units wide) sits cleanly with zero G_SCH2 / G_SCH12!
+    def _make_doc(c2_x: float) -> list[RawDoc]:
+        dev_doc = RawDoc(
+            doc_type="DEVICE",
+            uuid="dev_cap",
+            client="test",
+            records={
+                "META": (1, "META", {
+                    "title": "GRM21BR61A476ME15L",
+                    "attributes": {
+                        "Manufacturer Part": "GRM21BR61A476ME15L",
+                        "Name": "={Value}",
+                        "Value": "47uF",
+                    },
+                })
+            },
+        )
+        sch_doc = RawDoc(
+            doc_type="SCH_PAGE",
+            uuid="sch_1",
+            client="test",
+            records={
+                "META": (1, "META", {"title": "P1"}),
+                "rect_bento": (2, "RECT", {"dotX1": 50, "dotY1": 250, "dotX2": 195, "dotY2": 400, "strokeColor": "#000000", "strokeStyle": "SHORT_DASH", "strokeWidth": 1}),
+                "c1": (3, "COMPONENT", {"x": 100, "y": 320, "rotation": 0}),
+                "c1_dev": (4, "ATTR", {"parentId": "c1", "key": "Device", "value": "dev_cap", "valueVisible": False}),
+                "c1_des": (5, "ATTR", {"parentId": "c1", "key": "Designator", "value": "C1", "x": 100, "y": 345, "fontSize": 8.5, "align": "LEFT_BOTTOM", "valueVisible": True}),
+                "c1_nm": (6, "ATTR", {"parentId": "c1", "key": "Name", "value": "GRM21BR61A476ME15L", "x": 100, "y": 300, "fontSize": 8.5, "align": "LEFT_BOTTOM", "valueVisible": True}),
+                "c2": (7, "COMPONENT", {"x": c2_x, "y": 320, "rotation": 0}),
+                "c2_dev": (8, "ATTR", {"parentId": "c2", "key": "Device", "value": "dev_cap", "valueVisible": False}),
+                "c2_des": (9, "ATTR", {"parentId": "c2", "key": "Designator", "value": "C2", "x": c2_x, "y": 345, "fontSize": 8.5, "align": "LEFT_BOTTOM", "valueVisible": True}),
+                "c2_nm": (10, "ATTR", {"parentId": "c2", "key": "Name", "value": None, "x": c2_x, "y": 300, "fontSize": 8.5, "align": "LEFT_BOTTOM", "valueVisible": True}),
+            },
+        )
+        return [dev_doc, sch_doc]
+
+    sheets_clean = parse_schematics_from_docs(_make_doc(145.0))
+    lbls = {lb.owner_desc: lb.text for lb in sheets_clean[0].attr_labels}
+    assert lbls["C1.Name"] == "47uF"
+    assert lbls["C2.Name"] == "47uF"
+
+    import agent_eda_flow.sch_engine as se
+
+    orig_load = se.load_project_docs
+    try:
+        se.load_project_docs = lambda _p: _make_doc(145.0)
+        rep_clean = audit_schematic_canvas(tmp_path, strict_opc=True, strict_visual=True)
+        assert rep_clean["summary"]["total_text_collisions"] == 0
+        assert rep_clean["summary"]["total_box_border_clips"] == 0
+
+        # Real collision: move C2 to x=110 so "47uF" genuinely overlaps "47uF" -> MUST still be caught!
+        se.load_project_docs = lambda _p: _make_doc(110.0)
+        rep_hit = audit_schematic_canvas(tmp_path, strict_opc=True, strict_visual=True)
+        assert rep_hit["summary"]["total_text_collisions"] >= 1
+        assert rep_hit["delivery_ready"] is False
+    finally:
+        se.load_project_docs = orig_load
+
+
+def test_c4_p1_client_verify_blank_png_retry_and_sch_drc_rule_counts(tmp_path: Path, monkeypatch) -> None:
+    """Task 3.3: pure-Python PNG blank detector + auto-retry (<=2) + full sch_drc.rule_counts."""
+    import struct
+    import zlib
+
+    from agent_eda_flow import eda_client_bridge as ecb
+
+    def _make_png(w: int, h: int, *, draw_lines: bool) -> bytes:
+        rows = bytearray()
+        for y in range(h):
+            rows.append(0)  # filter None
+            for x in range(w):
+                if draw_lines and (x in (10, 20, 30, 40) or y in (10, 20, 30, 40)):
+                    rows.extend((0, 160, 0))
+                else:
+                    rows.extend((255, 255, 255))
+
+        def _chunk(ctype: bytes, payload: bytes) -> bytes:
+            crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+            return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(rows)))
+            + _chunk(b"IEND", b"")
+        )
+
+    blank_png = _make_png(160, 120, draw_lines=False)
+    valid_png = _make_png(160, 120, draw_lines=True)
+
+    st_blank = ecb.inspect_screenshot_blank_status(blank_png)
+    assert st_blank["is_blank"] is True
+    assert st_blank["reason"] == "near_uniform_background"
+    assert st_blank["dominant_ratio"] >= 0.992
+
+    st_valid = ecb.inspect_screenshot_blank_status(valid_png)
+    assert st_valid["is_blank"] is False
+    assert st_valid["non_background_ratio"] > 0.05
+
+    st_corrupt = ecb.inspect_screenshot_blank_status(b"not a png")
+    assert st_corrupt["is_blank"] is True
+    assert st_corrupt["reason"] == "invalid_or_empty_png"
+
+    # Mock client_verify end-to-end:
+    # 1) sch_drc returns truncated 200 violations + full 299 rule_counts -> preserved verbatim
+    # 2) legacy screenshot emits blank PNG on attempt 1, valid PNG on retry 1 -> recovered automatically!
+    proj_dir = tmp_path / "mock_proj"
+    (proj_dir / "sch").mkdir(parents=True)
+    (proj_dir / "sch" / "P1.esch2").write_text("", encoding="utf-8")
+    shot_dir = tmp_path / "shots"
+
+    monkeypatch.setattr(ecb, "client_doctor", lambda: {"ok": True, "bin": ""})
+    monkeypatch.setattr(ecb.time, "sleep", lambda _s: None)
+    shot_calls = {"n": 0}
+
+    def _fake_eprj3(script: str, args: list[str]):
+        assert script == "eda"
+        if args[0] == "sch-drc":
+            return {
+                "ok": True,
+                "data": {
+                    "ok": True,
+                    "value": {
+                        "passed": True,
+                        "counts": {"fatalError": 0, "error": 0, "warn": 299},
+                        "total": 299,
+                        "rule_counts": {"SHOWDANDLING": 295, "ATTRMATCHCODE": 4},
+                        "violations": [{"type": "warn", "rule": "SHOWDANDLING"}] * 200,
+                    },
+                },
+            }
+        if args[0] == "screenshot":
+            shot_calls["n"] += 1
+            out_p = shot_dir / "P1.png"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(blank_png if shot_calls["n"] == 1 else valid_png)
+            return {
+                "ok": True,
+                "data": {"ok": True, "value": {"written": [{"file": str(out_p), "name": "P1", "size": out_p.stat().st_size}]}},
+            }
+        raise AssertionError(f"Unexpected eprj3 script call: {script} {args}")
+
+    monkeypatch.setattr(ecb, "run_eprj3_script", _fake_eprj3)
+    res = ecb.run_client_verification(
+        proj_dir,
+        run_sch_drc=True,
+        run_pcb_drc=False,
+        rebuild_pours=False,
+        screenshot_dir=shot_dir,
+        screenshot_doc="sch",
+    )
+    assert res["ok"] is True
+    assert res["sch_drc"]["rule_counts"] == {"SHOWDANDLING": 295, "ATTRMATCHCODE": 4}
+    assert sum(res["sch_drc"]["rule_counts"].values()) == 299
+    assert res["sch_drc"]["rule_counts"].get("NETOBJECTONGRID", 0) == 0
+    assert res["sch_drc"]["rule_counts"].get("SHOWFLOATING", 0) == 0
+
+    bd = res["screenshots"]["schematic"]["blank_detection"]
+    assert bd["blank_detected_initial"] == ["P1"]
+    assert bd["retries_attempted"] == 1
+    assert bd["recovered_pages"] == ["P1"]
+    assert bd["remaining_blank_pages"] == []
+    assert "blank_warning" not in res["screenshots"]["schematic"]
+    assert shot_calls["n"] == 2
+
+    # Also test fallback rule_counts tally when eda.js omits rule_counts
+    assert ecb._summarize_sch_drc_rule_counts(
+        {"violations": [{"rule": "R1"}, {"rule": "R1"}, {"code": "R2"}]}
+    ) == {"R1": 2, "R2": 1}
+
+    # Also test max_retries=2 cap when blank persists across all retries
+    shot_dir_stuck = tmp_path / "shots_stuck"
+    stuck_calls = {"n": 0}
+
+    def _fake_stuck(script: str, args: list[str]):
+        if args[0] == "screenshot":
+            stuck_calls["n"] += 1
+            out_p = shot_dir_stuck / "P1.png"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(blank_png)
+            return {
+                "ok": True,
+                "data": {"ok": True, "value": {"written": [{"file": str(out_p), "name": "P1", "size": out_p.stat().st_size}]}},
+            }
+        return _fake_eprj3(script, args)
+
+    monkeypatch.setattr(ecb, "run_eprj3_script", _fake_stuck)
+    res_stuck = ecb.run_client_verification(
+        proj_dir,
+        run_sch_drc=False,
+        run_pcb_drc=False,
+        rebuild_pours=False,
+        screenshot_dir=shot_dir_stuck,
+        screenshot_doc="sch",
+    )
+    bd_stuck = res_stuck["screenshots"]["schematic"]["blank_detection"]
+    assert bd_stuck["retries_attempted"] == 2
+    assert bd_stuck["remaining_blank_pages"] == ["P1"]
+    assert "blank_warning" in res_stuck["screenshots"]["schematic"]
+    assert stuck_calls["n"] == 3  # 1 initial + 2 retries
