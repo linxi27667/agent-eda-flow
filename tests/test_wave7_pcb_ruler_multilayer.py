@@ -772,4 +772,3 @@ def test_signoff_s5_allows_outer_layer_smd_anchored_power_pour_and_flags_inner_f
     p17_items = [f["item"] for f in aud_p17["findings"] if f["gate"] == "P17_POUR_COPPER_ISLANDS"]
     assert not any("POUR_L1_SW_5V" in item for item in p17_items)
     assert any("POUR_L1_GND_UNSTITCHED" in item for item in p17_items)
-

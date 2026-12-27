@@ -563,12 +563,16 @@ function cmdSchDrc(args) {
     const code = String((v && (v.rule || v.code)) || 'UNKNOWN');
     rule_counts[code] = (rule_counts[code] || 0) + 1;
   }
+  const prioritized = [
+    ...violations.filter((v) => String((v && (v.rule || v.code)) || '') !== 'SHOWDANDLING'),
+    ...violations.filter((v) => String((v && (v.rule || v.code)) || '') === 'SHOWDANDLING')
+  ];
   print({
     passed: !!(r && r.passed),
     counts: (r && r.counts) || null,
     total: violations.length,
     rule_counts,
-    violations: violations.slice(0, 200)
+    violations: prioritized.slice(0, 200)
   });
   if (!r || !r.passed) process.exitCode = 1;
 }

@@ -94,8 +94,11 @@ def _library_footprints(docs):
 
 
 def _bom_for_comparison(props, by_id, by_title):
+    fp_uuid = str(props.get("Footprint") or "").strip()
     name = props.get("FootprintName")
-    if name in by_id:
+    if fp_uuid and fp_uuid in by_id:
+        title, digest = by_id[fp_uuid]
+    elif name in by_id:
         title, digest = by_id[name]
     elif name in by_title:
         if len(by_title[name]) != 1:
