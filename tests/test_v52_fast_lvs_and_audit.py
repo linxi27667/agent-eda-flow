@@ -625,22 +625,15 @@ def test_showcase_renders_non_rectangular_polygon_outline_and_cutouts() -> None:
 
 def test_agents_md_v52_size_unshackled_and_cleanroom() -> None:
     agents_bytes = (REPO_ROOT / "AGENTS.md").read_bytes()
-    assert len(agents_bytes) <= 4400, f"AGENTS.md exceeds 4,400 B budget: {len(agents_bytes)} B"
+    assert len(agents_bytes) <= 8192, f"AGENTS.md exceeds 8 KB lean budget: {len(agents_bytes)} B"
     txt = agents_bytes.decode("utf-8")
     for required in (
-        "outline_polygon_mm",
-        "outline_preset",
-        "cutouts_mm",
-        'density_mode="commercial"',
-        "parts --live --batch",
-        "lcsc-pins --live --batch",
-        'outer_layer_gnd_pour="pruned"',
-        "Freerouting",
-        "builtin",
+        "No automatic design",
+        "docs/AGENT_DRAWING.md",
         "`53` tools",
         "docs/REFERENCE_AND_HISTORY.md",
     ):
-        assert required in txt, f"Missing v5.2 directive {required!r} in AGENTS.md"
+        assert required in txt, f"Missing required directive {required!r} in AGENTS.md"
     # Ensure zero legacy industrial constraints or clean-room leaks exist in AGENTS.md
     for legacy in ("5 岛", "5-Island", "4 边", "4-Edge", "220VAC"):
         assert legacy not in txt

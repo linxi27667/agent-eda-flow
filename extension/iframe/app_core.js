@@ -2303,7 +2303,7 @@
       type: "function",
       function: {
         name: "sync_epro2_to_engine",
-        description: "将当前打开的嘉立创工程导出为 .epro2 上传至本机 AgentEDA-Flow 引擎进行深度审计或规则布局布线。",
+        description: "将当前打开的嘉立创工程导出为 .epro2 副本上传至本机 AgentEDA-Flow 引擎，用于深度审计或配合 signal / draw-sch / draw-pcb 自主绘改。",
         parameters: { type: "object", properties: {} },
       },
     },
@@ -2311,7 +2311,7 @@
       type: "function",
       function: {
         name: "import_epro2_from_engine",
-        description: "从本机 AgentEDA-Flow 引擎导回已编译/已布线的 .epro2 工程并在嘉立创 EDA 中打开。",
+        description: "从本机 AgentEDA-Flow 引擎导回新生成的 .epro2 工程副本并在嘉立创 EDA 中打开复核（不覆盖源工程）。",
         parameters: {
           type: "object",
           properties: {
@@ -2341,19 +2341,22 @@
     eda_pinmux_check: "校验 MCU PinMux 合法性",
     eda_audit_netlist: "审计原理图网表电气规则",
     eda_solve_physics: "校核功率/热/浪涌降额",
-    eda_plan_init: "PCB 架构与分区规划",
-    eda_sch_build: "Carbon-A4 原理图编译",
+    eda_signal_trace: "信号跨网与支路追查 (signal)",
+    eda_draw_sch: "显式几何原理图绘改 (draw-sch)",
+    eda_draw_pcb: "显式几何 PCB 补丁落笔 (draw-pcb)",
+    eda_plan_init: "PCB 架构与分区规划（历史参考）",
+    eda_sch_build: "Carbon-A4 原理图编译（历史模板·推荐 draw-sch）",
     eda_sch_patch: "原理图增量 ECO 补丁",
     eda_sch_panel: "生成右侧红字布局建议面板",
     eda_sch_audit: "原理图 9 门禁视觉审计",
-    eda_pcb_place: "规则驱动模块化布局",
-    eda_pcb_route: "纯自研多层 45° 规则布线",
+    eda_pcb_place: "规则驱动模块化布局（历史冻结·改用 draw-pcb）",
+    eda_pcb_route: "纯自研多层 45° 规则布线（历史冻结·改用 draw-pcb）",
     eda_pcb_pour_and_fanout: "执行扇出与规范铺铜",
     eda_ground_stitch: "无冲突缝合地孔",
     eda_keepout_gen: "生成晶振/电感禁铺与铣槽",
     eda_pcb_silk_align: "零压盘丝印对齐",
     eda_audit_power_integrity: "IPC-2152 电源完整性审计",
-    eda_pcb_audit: "PCB 15 门禁工业审计",
+    eda_pcb_audit: "PCB 15+ 门禁工业审计",
     eda_render_lens: "渲染 PCB 局部透视 SVG",
     eda_client_verify: "嘉立创原生 DRC 闭环验证",
     eda_client_project: "同步工程到工作区",
@@ -2535,6 +2538,9 @@
     return { x: bx, y: by, r: radius };
   }
 
+  // DEPRECATED / FROZEN UNEXPORTED LEGACY HELPERS (Charter Rule #1 & #2):
+  // Do NOT export or invoke `planSchOrthogonalWire`, `planDecouplingPlacement`,
+  // `planModularFloorplan`, or `planManhattan45Route`. Scheduled for P1 removal.
   function planSchOrthogonalWire(p1, p2, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const x1 = Math.round(Number(p1 && p1.x));

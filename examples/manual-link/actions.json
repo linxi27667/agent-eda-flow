@@ -1,0 +1,6 @@
+{
+  "placements": {"R2": {"angle": 90, "pos_mil": [370,180]}},
+  "colors": {"LINK": "#42a5ff"},
+  "tracks": [{"net": "LINK", "layer_id": 1, "width_mil": 8, "points_mil": [[179.66,150],[210,150],[235,175]]}],
+  "vias": [{"net": "LINK", "pos_mil": [235,175], "od_mil": 26, "drill_mil": 12}]
+}

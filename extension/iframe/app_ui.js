@@ -25,16 +25,16 @@
   };
 
   const LOCAL_SYSTEM_PROMPT = [
-    "你是 AgentEDA-Flow 离线微修助手（Author: Jeason Liu / @linxi27667）。",
-    "当前未连接本机 53 工具 Python 引擎，仅允许执行局域离线检查与安全微修复（DRC/收费孔/倒置丝印/缝合地孔/排针标脚/原理图引脚导出）。",
-    "若用户要求新建原理图、完整布局或全板布线，请提示其开启本机 AgentEDA-Flow 引擎配对，严禁瞎猜坐标或调用原生自动布线。",
+    "你是 AgentEDA-Flow 离线微修与透视助手（Author: Jeason Liu / @linxi27667），严格遵循 docs/PLUGIN_AND_BASE_CHARTER.md。",
+    "插件定位为「精准可控的手 + 实时真实的眼」：当前未连接本机 Studio 时，仅允许执行局域离线检查、选中件透视与可撤回安全微修（DRC/微孔/丝印/禁铺区/排针标脚/原理图引脚导出）。",
+    "若用户要求新建/重绘原理图或执行 PCB 摆位与走线，请引导改用 Agent 自主绘改命令（signal / draw-sch / draw-pcb），严禁瞎猜坐标、严禁调用任何自动布局或自动布线器。",
   ].join("\n");
 
   const INTENT_PROMPTS = {
-    engine_build_demo: "请严格按 agent-eda-flow 6 阶段流程，从零设计并编译一块名为 AgentEDA_Carbon_Demo 的 2 层演示板（Type-C 5V 输入、AMS1117-3.3 稳压、输入 10uF、输出 10uF + 100nF、1k 限流电阻、LED 电源指示灯、4P 排针 +3V3/5V/GND/LED_A）：1) 先查真实立创料号与物理脚序；2) 用 eda_sch_build（preset='carbon-a4'，带黑色虚线模块框）编译原理图并补右侧红字布局建议面板（eda_sch_panel），跑 eda_sch_audit(strict_opc=true, strict_visual=true)；3) 跑 eda_plan_init + eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)；4) 跑 eda_pcb_route(engine='builtin', with_fanout_and_pour=true)；5) 跑 eda_ground_stitch + eda_pcb_silk_align；6) 跑 eda_pcb_audit 与 eda_client_verify(run_sch_drc=true, run_pcb_drc=true, rebuild_pours=true) 并汇报实测结果。严禁调用嘉立创原生自动布局或自动布线。",
-    engine_pcb_pipeline: "对当前原理图/工程运行确定性 4 层规则 PCB 流水线（eda_plan_init → eda_pcb_place → eda_pcb_route → eda_ground_stitch → eda_pcb_silk_align → eda_pcb_audit）并自动导回 PCB。",
-    engine_deep_audit: "导出当前板卡 .epro2 至本机 AgentEDA-Flow 引擎，执行 P1–P15 PCB 工业审计、IPC-2152 电源完整性、原理图 10 门禁、芯片电源图规则与 PinMux 深度体检。",
-    engine_reroute: "请对当前已上传的 active_board_path 板卡执行规则驱动重排与重布（禁止重跑 eda_sch_build、禁止调用嘉立创原生自动布线）：先跑 eda_plan_init + eda_pcb_audit 诊断现状，再用 eda_pcb_place(auto_plan=true) + eda_pcb_route(engine='builtin', with_fanout_and_pour=true) + eda_ground_stitch + eda_pcb_silk_align，最后跑 eda_pcb_audit 与 eda_client_verify 汇报结果并输出至 project_dir 内新路径。",
+    engine_build_demo: "请严格遵循 docs/AGENT_DRAWING.md 与 docs/PLUGIN_AND_BASE_CHARTER.md 的 Agent 自主绘改规范（严禁调用 eda_pcb_place(auto_plan=true)、eda_pcb_route 或任何自动布局/自动布线器）：1) 先查真实立创料号与物理脚序（parts --resolve / lcsc-pins）；2) 自己决定紧凑中文 carbon-a4 分区、器件朝向与全部正交连线折点，先跑 draw-sch --geometry 核实脚尖，再 draw-sch --out 写入新副本；3) 用 signal --views 追查供电/信号并跑 sch-audit --strict-opc --strict-visual 与原生审图；4) 经用户确认后，再由你显式给出 mil 坐标/线宽/过孔，通过 draw-pcb 在新副本落笔并重开核对 DRC。",
+    engine_pcb_pipeline: "查看 Agent 自主 PCB 绘改规范（signal + draw-pcb 显式落笔与副本重开验净；旧版一键 4 层自动流水线已按开发宪章冻结）。",
+    engine_deep_audit: "导出当前板卡 .epro2 副本至本机 AgentEDA-Flow 引擎，只读执行 P1–P18 PCB 工业审计、IPC-2152 电源完整性、原理图 10 门禁、芯片电源图规则与 PinMux 深度体检（不改动原板）。",
+    engine_reroute: "请对当前已上传的 active_board_path 板卡执行只读信号与未通端点排查（严禁调用 eda_pcb_place 自动选位、严禁调用 eda_pcb_route 或任何自动布线器）：先用 signal 思路梳理相关网络的串联件与分支，并运行 eda_pcb_audit 定位未通端点、间距与回流问题；向我汇总逐网冲突及建议的显式 draw-pcb 修改补丁，确认后再在新副本落笔。",
     audit_and_fix: "请对当前 PCB 做完整 DRC 与 DFM/省费体检，检查收费微孔(<0.30mm)、倒置丝印和板框尺寸；如果有安全可修项，直接修复并汇报前后对比。",
     sch_pins: "请扫描当前原理图网表，检查单端悬空网和网名拼写相似错误，并生成 C11 board_pins.h 引脚定义。",
   };
@@ -602,9 +602,11 @@
 
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
   const panels = Array.from(document.querySelectorAll(".panel"));
+  let activeTab = "tools";
 
   function switchTab(tabId) {
     const target = (tabId === "copilot" || tabId === "history") ? tabId : "tools";
+    activeTab = target;
     tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
     panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + target));
     if (target === "history") renderHistoryPanel();
@@ -1055,7 +1057,7 @@
         '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 15"></polyline></svg>' +
         "<div>暂无画布修改记录</div>" +
-        '<div style="font-size:11px;color:var(--aef-ink-4);">当你执行布局、去耦贴脚、扇出、布线或工艺修复后，每一步都会自动出现在这里支持回退。</div>' +
+        '<div style="font-size:11px;color:var(--aef-ink-4);">当你执行微孔修复、丝印扶正、禁铺区或排针标脚等画布操作后，每一步都会自动出现在这里支持回退。</div>' +
         "</div>";
       return;
     }
@@ -2809,7 +2811,7 @@
           hasError = true;
           finalMd = "### 引擎执行报错\n" + String(d.message || d.code || "未知错误");
           if (/502|503|504|429/.test(finalMd)) {
-            finalMd += "\n\n> 上游模型网关临时故障，请稍后重试，或点击右上角切换模型配置。你也可以直接使用「一键跑 4 层规则 PCB」「深度体检」等零 LLM 依赖能力。";
+            finalMd += "\n\n> 上游模型网关临时故障，请稍后重试，或点击右上角切换模型配置。你也可以先使用「当前板深度体检」、离线工具箱，或在本地终端通过 `signal` / `draw-sch` / `draw-pcb` 继续自主绘改。";
           }
           ui.setMarkdown(finalMd, "err");
         } else if (ev.type === "brake_triggered") {
@@ -2935,7 +2937,7 @@
           "### 已从 Studio 拉取并打开：**" + esc(imp.friendly_name) + "**\n" +
           "- 已绑定工程 ID：`" + esc(engineProjectId) + "`\n" +
           "- 打开文档：**" + esc(imp.opened_doc || "未自动打开") + "**\n\n" +
-          "下一步可直接点 **「当前板 15 门禁 + PI 深度体检」** 或 **「从当前原理图一键跑 4 层规则 PCB」**。"
+          "下一步可直接点 **「当前板深度体检」**，或通过本地 CLI（`signal` / `draw-sch` / `draw-pcb`）在新副本上显式绘改后再拉回原生核对。"
         );
         ui.setActions({
           showBackHome: true,
@@ -3028,7 +3030,7 @@
           "### 已从 Studio 拉取并打开：**" + esc(imp.friendly_name) + "**\n" +
           "- 已绑定工程 ID：`" + esc(engineProjectId) + "`\n" +
           "- 打开文档：**" + esc(imp.opened_doc || "未自动打开") + "**\n\n" +
-          "下一步可直接点 **「当前板 15 门禁 + PI 深度体检」** 或 **「从当前原理图一键跑 4 层规则 PCB」**。"
+          "下一步可直接点 **「当前板深度体检」**，或通过本地 CLI（`signal` / `draw-sch` / `draw-pcb`）在新副本上显式绘改后再拉回原生核对。"
         );
         ui.setActions({
           showBackHome: true,
@@ -3187,12 +3189,41 @@
         return;
       }
 
+      if (fallbackIntentId === "engine_pcb_pipeline") {
+        const manualCmd = [
+          "python -m agent_eda_flow.cli signal --path <BOARD_DIR> --net <EXACT_NET> --views <VIEW_DIR>",
+          "python -m agent_eda_flow.cli draw-pcb --path <BOARD_DIR> --patch actions.json --out <NEXT_COPY>",
+          "python -m agent_eda_flow.cli eprj3 netcheck --dir <NEXT_COPY> --json",
+        ].join("\n");
+        ui.setMarkdown(
+          "### 自主 PCB 绘改指引（遵守开发宪章，已停用一键自动布线）\n" +
+          "依据 `docs/PLUGIN_AND_BASE_CHARTER.md` 与 `docs/AGENT_DRAWING.md`，**设计决策权由 Agent 独占**，不再默认运行旧版自动选位/自动布线流水线：\n" +
+          "- **先查事实**：用 `signal` 追查供电、串联器件、分支与未通端点，核对实际板网名、层号与焊盘坐标（mil）；\n" +
+          "- **显式落笔**：由 Agent 指定 `placements` / `tracks` / `vias` / `colors`，用 `draw-pcb` 写入独立新副本（源工程只读，撤回即回到父副本）；\n" +
+          "- **重开验净**：重开比对逐焊盘网表、`offline_drc`、`eprj3 netcheck` 与嘉立创原生 V4.1.128 DRC。\n\n" +
+          "```powershell\n" + manualCmd + "\n```\n\n" +
+          "> 伴生插件专注做「精准可控的手 + 实时真实的眼」（选中件透视、立创真库加速、深度体检与 `.epro2` 副本同步）。",
+          null
+        );
+        const guideBtns = [
+          { label: "复制 draw-pcb 命令模板", primary: true, onClick: () => copyText(manualCmd, "已复制自主 PCB 绘改命令模板") },
+        ];
+        if (isEngineConnected()) {
+          guideBtns.push({
+            label: "深度体检当前板",
+            onClick: () => runUserPrompt(INTENT_PROMPTS.engine_deep_audit, "engine_deep_audit"),
+          });
+        }
+        ui.setActions({ showBackHome: true, customButtons: guideBtns });
+        return;
+      }
+
       if (!isEngineConnected()) {
         ui.setMarkdown(
-          "### 需要连接本机 AgentEDA-Flow 53 工具引擎\n" +
-          "为保证严格遵循 **Carbon-A4 虚线原理图 → 规则布局 → 纯自研多层 45° 规则布线 → 零压盘丝印 → 原生 DRC** 规范，全流程设计已全部交由本机 Python 引擎执行（彻底禁用盲猜手绘、原生自动布线与外部自动布线器）。\n\n" +
+          "### 需要连接本机 AgentEDA-Flow 引擎桥接\n" +
+          "依据 `docs/PLUGIN_AND_BASE_CHARTER.md`，本插件定位为 **「精准可控的手 + 实时真实的眼」**。配对本机 Studio（127.0.0.1）可启用立创官方库反向 RPC 加速、**SCH 10 门禁 + PCB P1–P18 深度体检**与双向 `.epro2` 副本同步；自主画板统一走 `signal` / `draw-sch` / `draw-pcb`（严禁自动布局、自动布线与盲猜手绘）。\n\n" +
           "启动命令：\n```bash\n" + ENGINE_START_CMD + "\n```\n\n" +
-          "> 提示：启动后将终端打印的 `Pairing Token` 填入右上角「配对引擎」。离线模式下仍可使用「一键查错并修收费孔/倒置丝印」「原理图审计 & board_pins.h」及「常用工具」。",
+          "> 提示：启动后将终端打印的 `Pairing Token` 填入右上角「配对引擎」。离线模式下仍可使用「离线快修」「离线快查」及「离线工具」全套能力。",
           "warn"
         );
         ui.setActions({
@@ -3205,10 +3236,6 @@
 
       if (fallbackIntentId === "engine_deep_audit") {
         await runEngineDeepAudit(ui);
-        return;
-      }
-      if (fallbackIntentId === "engine_pcb_pipeline") {
-        await runEnginePcbPipeline(ui);
         return;
       }
 
@@ -3845,7 +3872,7 @@
           await EDA.dmt_SelectControl.doCrossProbeSelect([lastSelInfo.designator]);
           toast("已发起跨探针定位：" + lastSelInfo.designator);
         } else {
-          await focusRefsOnCanvas([lastSelInfo.designator]);
+          await locateDesignatorsOnCanvas([lastSelInfo.designator]);
           toast("已尝试定位：" + lastSelInfo.designator);
         }
       } catch (_e) {

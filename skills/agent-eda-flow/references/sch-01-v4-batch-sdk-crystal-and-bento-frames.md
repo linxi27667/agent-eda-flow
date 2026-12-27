@@ -8,10 +8,10 @@
 
 ## 一、双通道执行模式与浏览器保活预检
 
-1. **模式 A（推荐 · 100% 离线 `.eprj3` 纯文本直写）**：
-   - 使用 `uv run agent-eda blocks export-eprj3`、`uv run agent-eda lib-build`、`uv run agent-eda eprj3 build` 直接生成 V4 `.eprj3` 工程目录，`<0.5s` 完成且零 WebSocket 超时。
-2. **模式 B（在线/桌面画布实时操控 `easyeda` 连接器）**：
-   - 嘉立创 EDA Web / 桌面版通过扩展连接器与本机后台 `easyeda daemon`（默认端口 `60832`）维持长连接。当窗口最小化或切到后台标签页时，`easyeda health` 可能出现 `windows: []` 或导出图片超时。
+1. **模式 A（推荐 · 100% 离线 `.eprj3` 自主显式绘改）**：
+   - 统一按 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 使用 `python -m agent_eda_flow.cli draw-sch --design <design.json> --geometry` 实测脚尖，再经 `draw-sch --design <design.json> --out <NEW_DIR>` 显式生成独立 `.eprj3` 原理图副本并重开复核，零 WebSocket 超时（历史 `blocks export-eprj3` / `eprj3 build` 仅保留兼容）。
+2. **模式 B（受授权旧版在线/桌面画布实时操控 `easyeda` 连接器）**：
+   - 仅当用户明确授权操作实时在线画布时使用；嘉立创 EDA Web / 桌面版通过扩展连接器与本机后台 `easyeda daemon`（默认端口 `60832`，离线 `.eprj3` 流程无此端口依赖）维持长连接。当窗口最小化或切到后台标签页时，`easyeda health` 可能出现 `windows: []` 或导出图片超时。
    - **启动预检**：
      ```bash
      # 1. 在独立工作目录初始化任务（切勿在文档库/代码仓根目录直接跑缓存产物）

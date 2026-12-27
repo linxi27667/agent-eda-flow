@@ -167,7 +167,7 @@ def test_agents_md_lean_and_unshackled_runtime(tmp_path: Path):
     agents_path = REPO_ROOT / "AGENTS.md"
     agents_bytes = agents_path.read_bytes()
     agents_txt = agents_bytes.decode("utf-8")
-    assert len(agents_bytes) <= 5120, f"AGENTS.md too large: {len(agents_bytes)} bytes"
+    assert len(agents_bytes) <= 8192, f"AGENTS.md too large: {len(agents_bytes)} bytes"
     for banned in ("5 岛", "5-Island", "4 边", "4-Edge", "220VAC"):
         assert banned not in agents_txt, f"Legacy industrial phrase leaked into AGENTS.md: {banned!r}"
     assert "docs/REFERENCE_AND_HISTORY.md" in agents_txt

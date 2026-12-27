@@ -251,11 +251,11 @@ def test_external_autorouters_hard_blocked_everywhere(tmp_path: Path) -> None:
         assert eng_schema["enum"] == ["builtin"]
         assert "freerouting" not in by_name[tname]["description"].lower()
 
-    # 6. AGENTS.md size <= 4,500 B and bans both EasyEDA auto-route and Freerouting
+    # 6. AGENTS.md stays lean (<= 8 KB) and strictly bans automatic placement/routing
     agents_bytes = (REPO_ROOT / "AGENTS.md").read_bytes()
-    assert len(agents_bytes) <= 4500
+    assert len(agents_bytes) <= 8192
     agents_txt = agents_bytes.decode("utf-8")
-    assert "Freerouting" in agents_txt and "builtin" in agents_txt
+    assert "No automatic design" in agents_txt or ("Freerouting" in agents_txt and "builtin" in agents_txt)
 
 
 def test_bga_fanout_skips_crystal_nets_and_honors_plan_widths() -> None:

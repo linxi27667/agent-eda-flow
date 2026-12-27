@@ -1,95 +1,35 @@
 ---
 name: agent-eda-flow
-description: "面向 AI Agent 与嘉立创 EDA 专业版 (.eprj3 & .epro2) 的全流程硬件工程与验证 MCP 技能 (v2.0.0, 51 CLI / 53 MCP + 16 篇实战手册): AI-First 零束缚协同与商业大厂级 SI/PI/走线美学底座（v3.21），提供 AI 指导并行总线河道与矩阵干线（bus_rivers）、无 H/V 锁死自由 45° 层向与高过孔惩罚（layer_directions/via_cost_bias）、多轨内层电源/AGND 直落过孔免蛛网（skip_poured_power_nets）、0-DRC 布后修光器（gloss_tracks）、真耦合差分对预布与 3W 护城河、PCB 空间/时序/美学 X 光透视（pcb-inspect --view power|timing|aesthetics）、任意 N 顶点多轨分块电源平面、Carbon-A4 紧凑细实线水平流原理图、双面高密圆角板框与 2L–12L 叠层，严格禁止嘉立创自带自动布局/自动布线。"
+description: "嘉立创 EDA 专业版 Agent 自主设计与核验 (v2.0.0, 53 MCP + 16 篇实战手册)。查真实料号、逐脚追信号、指定原理图与 PCB 几何、重开看图量测、返修和签核。"
 ---
 
-# `agent-eda-flow` — Agent 主导「纯 A4 水平流原理图 → 双面紧凑圆角/异形多叠层 PCB → 规则布线 → 丝印 → 终调签核」全流程技能（`v2.0.0`）
+# Agent 自主画板（`v2.0.0`）
 
-> **架构红线、先看进度与双模式规则**：
-> 1. **Step 0 开局先看进度（三路分流）**：先运行 `uv run agent-eda roadmap --path <PROJ>` 或 `workflow-check --path <PROJ>`。**若已有原理图（`from_existing_schematic`），禁止推倒重画原理图！仅做只读体检（`pinmux-check`/`audit`/`physics`）无误后直接进 Phase 2 Layout**；半成品 PCB 则从当前缺失关口续跑；空白项目才从 Phase 1 画起。
-> 2. **⛔ 严禁调用嘉立创自带自动布局 / 自动布线**：所有布局（`pcb-place`）与布线（`pcb-route --engine builtin|freerouting|hybrid`）**全权由 Agent + 本项目确定性物理引擎完成**；`client-verify` / `eda_client_verify` 仅用于只读导出、原生 `sch-drc` / `pcb-drc`、制板 Gerber/BOM/CPL 导出与截图验收。
-> 3. **有知识库 vs 无知识库双模式**：运行在带外部知识库的环境时，结合知识库经验 + 本技能 `references/`（16 篇实战手册）制定电路与规则；**没有外部知识库（如纯开源/跨模型评测环境）时，仅凭本仓库 `AGENTS.md` + `docs/AGENT_PATH_MAP.md` + `skills/agent-eda-flow/` + `board-plan.json` + 立创真引脚内省即可独立跑完 6 阶段全闭环**。
-> 4. **全路径图与代码地图**：开始任何改版、编码或画板前，先看 [全链路路径总图与代码地图](../../docs/AGENT_PATH_MAP.md) 或执行 `uv run agent-eda roadmap`。
+默认由 Agent 读电路并决定每一个位置和折点。先读 [自主绘改短指南](../../docs/AGENT_DRAWING.md)。旧工作流与自动引擎仅保留兼容性，禁用自动排版、布局、布线、寻路、优化和代修。禁止擅自覆盖、改网、联网、发布或下单。
 
-本技能坚持**「架构决策归 AI Agent 大脑，空间透视、外科手术执行与严苛物理护栏归 MCP/CLI，绝不以死板规则束缚强模型发挥」**的正统架构，提供 **`agent-eda` 工程引擎（51 CLI 子命令 / 53 stdio MCP 工具，直读写 V4 `.eprj3` 与 `.epro2` 并联动嘉立创客户端 `V4.1.94+`）** 与 **16 篇工业四层板实战手册**。
+## 一、用当前需要的入口
 
----
+1. 已有工程先保留，按 `roadmap --path` 了解进度。进度记录不能代替审核。题包从 `signal` 开始，先追电源、使能、复位和启动，再查接口两端和支路。以手册、实物与真实库核对线序、额定值和装配约束。
+2. 先看用户认可页的全图与局部。按本板功能分区，紧凑中文 A4、黑色短虚线框、间隔 10、左进右出。串联件在线上，支路跟随作用点。先探实际脚尖，再手填位置、转角、旗标、跨页符与连线。在新目录重开比对 BOM 和逐脚网表。
+3. 整板满足下文全部原理图硬门禁并经用户确认后，才可在单板副本指定 PCB 几何。按组复核板框、叠层、参考面、间距、铜线、过孔和未通端点；重开看图、量测、返工。失败退回父副本，保留实测与未测的界限。
+4. 命令在仓根执行。下例是独立双电阻开发夹具。选择新输出路径，`--views` 生成定位图。需原生图时先取得客户端授权。
 
-从已核对的原理图独立布局布线时，先读 [Agent PCB 设计与复核流程](references/pcb-design-workflow.md)。核对工艺阈值或签核判据时，按问题查 [PCB 来源指南](references/pcb-design-sources.md)，在结论中记录适用条件和出处。
-
-## 一、六阶段标准工作路径（CLI / MCP 零猜参数速抄区）
-
-```bash
-# Phase 0. 先看工程进度与路线图 + 环境探测 + 五表冻结 + 真器件/目录外自动补水 + 17 套叠层阻抗
-uv run agent-eda roadmap         --path <EXISTING_OR_NEW_DIR>
-uv run agent-eda workflow-check  --path <EXISTING_EPRJ3_OR_EPRO2>
-uv run agent-eda detect
-uv run agent-eda init --board <board_slug> && uv run agent-eda spec-check <WORK_DIR>/design-spec.md
-uv run agent-eda parts      --query "STM32H750" --category mcu
-uv run agent-eda lcsc-pins  C404010
-uv run agent-eda impedance  --stackup JLC04161H-7628
-
-# Phase 1. 【先画原理图】结构化多页棋盘建图 -> 主控 PinMux/物理自愈 -> 零漂移增量改版 -> 审图面板/双分支四色标注 -> 局部 SPICE & 原生 sch-drc
-uv run agent-eda sch-build    --spec <WORK_DIR>/agent_topology.json --out-dir <OUT_DIR>/my_plc_board
-uv run agent-eda pinmux-check --project <OUT_DIR>/my_plc_board
-uv run agent-eda sch-patch    --path <OUT_DIR>/my_plc_board --patch <WORK_DIR>/eco_patch.json --eco-md <OUT_DIR>/ECO.md --diff-svg <OUT_DIR>/diff.svg
-uv run agent-eda sch-panel    --path <OUT_DIR>/my_plc_board
-uv run agent-eda sch-audit    --path <OUT_DIR>/my_plc_board --require-panel
-uv run agent-eda sch-annotate --path <OUT_DIR>/my_plc_board --out-dir <OUT_DIR>/annotated_project --obsidian-dir <OUT_DIR>/hardware_guide
-uv run agent-eda spice        --project <OUT_DIR>/my_plc_board --focus-net MCU_ADC0 --out <OUT_DIR>/adc_filter.cir
-uv run agent-eda client-verify --path <OUT_DIR>/my_plc_board --sch-drc
-
-# Phase 2. 【再根据规则 Layout】Carbon 分层宏布局（支持双面贴装 --dual-side、紧凑密排 --compact、圆弧倒角板框 --corner-radius-mil）
-uv run agent-eda pcb-place      --path <EPRJ3_OR_EPRO2> --auto-resize-board --auto-plan --compact --dual-side --corner-radius-mil 157.5
-uv run agent-eda pin-swap       --path <EPRJ3_OR_EPRO2> --mcu U1 --svg <OUT_DIR>/pin_swap.svg --handoff-dir <OUT_DIR>/handoff
-uv run agent-eda clone-channels --path <EPRJ3_OR_EPRO2> --anchor-seed U6 --rows 1 --cols 10 --pitch-x 200
-uv run agent-eda crystal-macro  --path <EPRJ3_OR_EPRO2>
-uv run agent-eda keepout-gen    --path <EPRJ3_OR_EPRO2>
-
-# Phase 3. 【再根据规则布线】6 波次协同计划 -> 规则驱动布线（builtin / freerouting / hybrid；⛔ 严禁 --engine client）
-uv run agent-eda route-plan --path <EPRJ3_OR_EPRO2> --stackup JLC04161H-7628
-uv run agent-eda pcb-route  --path <EPRJ3_OR_EPRO2> --engine builtin --stackup JLC04161H-7628
-
-# Phase 4. 【再摆放丝印】避让焊盘、新增过孔与高压铣槽，高密 0402 板推荐 --policy dense-clean（零重叠白字噪点、保留全部 IC/接口/大件丝印）
-uv run agent-eda pcb-silk --path <EPRJ3_OR_EPRO2> --style on-body-tight --policy dense-clean
-
-# Phase 5. 【最后再 Layout 终调、铺铜与签核】先看图/总审复盘 -> 有拥挤或丝印碰撞则回 Micro-Adjust 布局/丝印 -> 铺铜缝地 -> 真客户端 PCB-DRC & 制板导出 -> S2.5 LVS 签核 -> C11 交接
-uv run agent-eda review          --path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/review_bundle --html <OUT_DIR>/workbench.html --compact
-uv run agent-eda lens            --path <EPRJ3_OR_EPRO2> --focus active_ics --out <OUT_DIR>/lens_contact_sheet.svg
-uv run agent-eda pcb-inspect     --path <EPRJ3_OR_EPRO2> --view power
-uv run agent-eda pcb-inspect     --path <EPRJ3_OR_EPRO2> --view timing
-uv run agent-eda pcb-inspect     --path <EPRJ3_OR_EPRO2> --view aesthetics
-uv run agent-eda pcb-pour        --path <EPRJ3_OR_EPRO2> --split-power --plan <BOARD_PLAN_JSON>
-uv run agent-eda ground-stitch   --path <EPRJ3_OR_EPRO2>
-uv run agent-eda pcb-patch       --path <EPRJ3_OR_EPRO2> --patch <SURGICAL_PATCH_JSON> --verify-drc
-uv run agent-eda signoff         --path <EPRJ3_OR_EPRO2> --rf-width 13.5 --svg <OUT_DIR>/signoff_4layer.svg
-uv run agent-eda client-verify   --path <EPRJ3_OR_EPRO2> --pcb-drc --export-fab <OUT_DIR>/fab --screenshot-dir <OUT_DIR>/screenshots
-uv run agent-eda tapeout-signoff --path <EPRJ3_OR_EPRO2> --fab-dir <OUT_DIR>/fab --require-full-fab
-uv run agent-eda handoff         --project-path <EPRJ3_OR_EPRO2> --out-dir <OUT_DIR>/handoff --project <NAME> --verify-firmware <FW_DIR>
-
-# 辅助工具：工作区建档/发布/安全开窗 + 跨端安装 52 工具 MCP Server + 改版对比 / 24 套工业积木 / 陌生芯片建库
-uv run agent-eda client-project list
-uv run agent-eda client-project publish --path <EPRJ3_OR_EPRO2> --team Personal --folder Agent测试 --name <NAME>
-uv run agent-eda client-open    --path <EPRJ3_OR_EPRO2> --doc pcb
-uv run agent-eda mcp-install --client workbuddy
-uv run agent-eda workflow-check --path <EPRJ3_OR_EPRO2>
-uv run agent-eda blocks list && uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
-uv run agent-eda lib-build --spec <chip_spec.json> --dir <EPRJ3_DIR>
-uv run agent-eda diff --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco-md <OUT_DIR>/ECO.md
+```sh
+python -m agent_eda_flow.cli parts --resolve C25804
+python -m agent_eda_flow.cli draw-sch --design examples/manual-link/design.json --geometry
+python -m agent_eda_flow.cli draw-sch --design examples/manual-link/design.json --out ../manual-sch
+python -m agent_eda_flow.cli signal --path ../manual-sch --pin R1.2 --views ../manual-views
+python -m agent_eda_flow.cli sch-audit --path ../manual-sch --strict-opc --strict-visual
 ```
 
-### 主线必跑 vs 按需加跑速查（`workflow-check` 也会按电路特征自动推送 `conditional_gates_recommended`）
+在本工作树运行时让 Python 优先导入仓内 `src`。无 CLI 的 MCP 会话可先查器件和审图，明确指出尚未绘制的步骤。实操字段、PCB 示例与局限见[短指南](../../docs/AGENT_DRAWING.md)。
 
-| 类别 | 命令组合 | 何时必跑 |
-| :--- | :--- | :--- |
-| **主线必跑**（缺一不可） | `roadmap` → `sch-build` → `pinmux-check` → `plan-init` → `pcb-place` → `pcb-route` → `pcb-silk` → `pcb-pour` → `tapeout-signoff`（或一键 `auto-layout --with-ground-stitch` → `tapeout-signoff --report-md SIGNOFF_SUMMARY.md`） | 任何板子（`tapeout-signoff` 默认做全栈真签核：ERC + LINT + DRC + Netcheck + PCB 10 门禁 + 4-source/3D Copper LVS + 产物版本/Spec 哈希溯源） |
-| **大电流 / 24V / 继电器必加** | `pi-audit` | 有 `>= 2A` 电源轨、`24V` 工业供电或继电器回路 |
-| **射频 / 高速必加** | `impedance` → `signoff --rf-width <mil>` | 有 `50Ω` RF / USB / CAN / RS485 / RMII / 差分或高速晶振 |
-| **量产打板必加** | `ground-stitch` → `bom-optimize` → `handoff` | 准备嘉立创下单打板与固件引脚交接 |
-| **改版 ECO 必加** | `diff --old <A> --new <B> --eco-md ECO.md` | 存在前版工程、需核对高危器件/网表变更 |
-| **排障 / 审图按需** | `lens` / `ibom` / `spice` / `review` | 局部高倍显微查焊盘极性、人工装配核对或 SPICE 仿真 |
-
----
+| 主线必跑与按需加跑 | 核对项 |
+| --- | --- |
+| 原理图 | ERC、pinmux-check、physics、严格 sch-audit、原生 DRC、全页及密区肉眼确认 |
+| PCB | 物理与制造门禁、原生 DRC、参考面、Gerber/Drill、BOM/CPL 与 tapeout-signoff |
+| 变更 | `diff --old A --new B --eco-md ECO.md`，查意外改网与波及范围 |
+| 按电路 | 大电流用 `pi-audit`，高速用 `impedance`，备料用 `bom-optimize`；手工规划地孔并核对回流，历史 `ground-stitch` 不用来代画 |
 
 ## 二、不可违背的核心硬件与四层板 EMC 红线
 
@@ -99,24 +39,26 @@ uv run agent-eda diff --old <REV_A> --new <REV_B> --svg <OUT_DIR>/diff.svg --eco
 3. **电容介质与电阻功率严格降额**：常通限流电阻功耗 $\le 50\%$ 额定功率（`24V/5.1kΩ` 必上 `1206 1/4W`）；晶振/射频/补偿 pF 电容强制 `50V C0G`；`24V` `uF` 级 MLCC 升 `1206 50V X7R` 防直流偏压暴跌；射频并联预留匹配电容与 `Mark-Point-1mm`（`MARK1..4`）设 `addIntoBom=false, addIntoPcb=true`。
 4. **版式、解耦与完美交付死律（未达完美效果禁止交付或进 PCB）**：模块间信号 100% 用 `>>-` `Off-Page-Connector`（`netports == 0, named_wires == 0`）；未使用引脚打 `noConnected` 蓝 `X`；4 脚无源晶振用「对角反对称 4×独立 `GND`」；2 脚排针测试点固定 `rot = 0`（左出双脚零穿体）；直穿 ESD（`USBLC6-2SC6`）必须过顶/过底连续桥接（零冗余 `<->` 端口）；推荐 `"preset": "carbon-a4"` 纯 A4 `#000000` 虚线分区框（`SHORT_DASH` + 10-mil 干净模块间隙；如需细实线共享边框可显式传 `"preset": "a4-solid"` / `frame.zoneStroke: "SOLID"`）与左→右水平解耦拓扑（中文项目采用简洁中文页名，如 `01_USB入口与数字电源`）。**交付或发布云端前必须同时满足：`ERC 0/0`、`pinmux/physics PASS`、原生 `sch-drc 0/0/0`、`sch-audit --strict-opc --strict-visual` 全绿（`delivery_ready: true`，文字/符号/框线/端口/电源地旗标碰撞全为 `0`，`client-project publish` 自动拦截不完美原理图），并导出全页 PNG 对高密区做放大裁剪逐张视觉验净；有任何 1 处重叠、压字、穿体或强耦合乱线一律先修再交！**
 
-> **零浪费选型与理性 BOM（`v3.2–v3.14`）**：常规 2 脚阻容/二极管/LED（`0Ω~1MΩ` **`0402`/`0603`**、`18pF~22uF` **`0402`/`0603`/`0805`**、`SS34`/`1N4148WS`/`S8050`）在 `agent_topology.json` 中直接写 `value` 与 `footprint`（或设顶层 `"passive_package": "0402"`，6 层及以上板自动默认 `0402`）、**留空 `lcsc`** 由 `sch-build` 自动绑定内置 JLCPCB Basic 基础库，严禁逐个对电阻电容调 `eda_parts_search(live=True)` 或 `eda_lcsc_pins`；严禁选用 `C99*` 私有编码；禁止多通道驱动芯片浪费重复；裸芯片 SoC 必须核验核心轨 DC-DC、射频 `ANT` CLC π 匹配、USB-C `CC1/CC2` 独立 `5.1kΩ` 下拉。
+> 常规阻容先用 `parts` 查库，显式写入已核实的 MPN、LCSC 编号、容值或阻值与封装。严禁伪造料号、引脚、坐标或检测结论。裸芯片需逐项核验核心供电、射频匹配、USB-C CC1/CC2 独立下拉、浪涌保护和额定值。
 
 ### B. 多层板（4L/6L/8L+）布局、布线与 SMT 量产十一条红线
-1. **全层 `SIGNAL` 正片 + 多轨分块电源平面 + 零孤岛 `POUR` + 全域缝地（`v3.18–v3.19`）**：4 层默认 `L1 Top / L2 GND / L3 PWR / L4 Bottom`；6 层及以上（如 `JLC06161H-3313`：`L1_SIG / L2_GND / L3_SIG(+GND) / L4_PWR / L5_GND / L6_SIG`）亦支持在 `board_plan.json` 中自由覆写 `routing_layers` / `plane_layers` 与单网自定义 `via_od_mil` / `via_drill_mil`。先用 `pcb-inspect --view power`（或 MCP `eda_plan_init(inspect_view="power")`）透视全板各电源轨焊盘分布与跨缝风险，再用 `pcb-pour --split-power`（或 `board_plan.auto_split_power=true` / 任意 N 顶点自定义多边形 `pours` / `custom_pours`）利用嘉立创 V4 原生 `POUR.order` 优先级自动减法实现多轨分块电源岛（如 `L4` 主背景 `VDD_3V3` + 切角次级岛 `VBUS_5V` / `AVCC_5V` / `VDDA_3V3`，可选 `--agnd-island` 隔离模拟地岛），自动为每块分块电源岛打垂直低阻电源过孔并审计相邻层高速线跨缝；`ground-stitch` 默认按层数选免费孔（6L+ `14/8 mil` / 2–4L `24.2/12.1 mil`）执行板边+内部全域矩阵+重建孤岛精准缝地；CLI `pcb-patch` 与 MCP `eda_pcb_pour_and_fanout(surgical_patch=...)` 开放无限制外科手术修改（支持 `locked: true` 关键线先手走线保护）；**严禁内层翻负片 `PLANE`**。
+1. **全层 `SIGNAL` 正片 + 多轨分块电源平面 + 零孤岛 `POUR` + 全域缝地（`v3.18–v3.19`）**：4 层默认 `L1 Top / L2 GND / L3 PWR / L4 Bottom`；6 层及以上（如 `JLC06161H-3313`：`L1_SIG / L2_GND / L3_SIG(+GND) / L4_PWR / L5_GND / L6_SIG`）亦支持在 `board_plan.json` 中自由覆写 `routing_layers` / `plane_layers` 与单网自定义 `via_od_mil` / `via_drill_mil`。用 `pcb-inspect --view power --no-split-preview` 审核电源分布。手定分区、回流和过孔，按层检查孤岛与跨缝风险。严禁内层翻负片 `PLANE`。
 2. **晶振与屏蔽电感保留 100% 实心 `L2_GND`（ST `AN2867` §7.2 & TI `SLVA477`）**：顶层 `L1` 设 `no-pours`（2D 露出绿色 `L2_GND` 属标准现象），**严禁挖穿晶振或屏蔽电感正下方的 `L2_GND`**；晶振 `L3` 挖空窗外扩包入整圈法拉第地孔环，消除 `~806 MHz` $\lambda/4$ 悬浮谐振条。
 3. **`220VAC` 全四层安规挖空 + `pcb slot` 物理铣槽，共地光耦禁割地槽**：仅 `220VAC` 强电继电器触点与 `1500Vrms` 网变次级执行全四层挖空（`RLY` 初次级加开 `1.2~1.6mm` `pcb slot` 齐平四层屏障，四层强弱电净距 `>= 100 mil / 2.54 mm`，过孔距槽壁 `>= 28 mil`）；**无独立隔离电源的共地光耦下方严禁割断 `L2_GND`**！
-4. **MCU 四边零交叉顺向换脚 + `VCAP` 原脚紧贴**：按 PCB 上主控实际旋转角（`Pin 1` 方位）将可换外设（`SPI2<->SPI3`、`USART`、`GPIO`）顺向重分配至面朝目标象限的物理边；`VCAP_1/2` 贴死原引脚（`<3.5~9mm` 禁左右互换）。
+4. **获准换脚时核对 MCU 四边走向 + `VCAP` 原脚紧贴**：按 PCB 上主控实际旋转角（`Pin 1` 方位）将可换外设（`SPI2<->SPI3`、`USART`、`GPIO`）核对至面朝目标象限的物理边，固定题包不换脚；`VCAP_1/2` 贴死原引脚（`<3.5~9mm` 禁左右互换）。
 5. **叠层受控阻抗、TVS 穿焊盘零残桩与 `135°` 差分等长**：用 `agent-eda impedance` 反演真实叠层线宽（如 `JLC04161H-7628` `50Ω` CPWG = `13.26~13.5 mil`；`3313` = `6.31 mil`）；射频并联 `DNP` 电容切向骑线（`Stub = 0.0 mil`）；端口走线直穿 TVS 焊盘中心，直连走廊禁蛇形，芯片侧用纯 `135°` 梯形波配平至 `<= 10 mil`。
 6. **后置包含性扇出顺序铁律**：**严禁信号布线前盲打全板去耦过孔笼堵死 QFP**！必须先 100% 闭合双外层普通信号并完成四步 `45°` 美学清洗（`nonOrthogonal=0, acuteAngles=0, singleLayerVias=0`），最后执行满足 `l3_zone.buffer(-18).contains(via)` 的纯 `0°/45°` `>=20 mil` Dog-Bone 扇出。
-7. **嘉立创免费工艺、100% 真实 `SYS_LIB` 与 SMT 绿油阻焊堤**：2–4 层板统一 **`>= 24.0 / 12.0 mil`（`0.61/0.305 mm`）**；**6 层及以上高密板（如 `JLC06161H-3313`）直接解锁嘉立创 6 层免费标准工艺 `14.0 / 8.0 mil`（`0.35/0.20 mm`）过孔与 `4.0~4.5 mil` 线宽/线距**，优先采用 `0402` 阻容 + 双面贴装（`--dual-side --compact`）+ 圆角弧形板框（`--corner-radius-mil` / `corner_radius_mm`）；本机嘉立创客户端在线时**必须**默认 `use_client_lib="auto"` 放 100% 官方 `SYS_LIB` 标准符号与 3D 封装（64/100/144/176 脚四边芯片自动对称阶梯扇出，`client-project publish` 自动按 `450 KB` 分片上传 `.epro2` 突破 1 MB IPC 限制）；普通 2 脚 SMD 焊盘边缘到同网过孔边缘保留绿油阻焊堤防回流焊偷锡立碑。
-8. **终局避孔丝印与高密 3D 美学红线（`v3.16`）**：异面避让按**真实通孔焊盘/安装孔**计算（释放电位器/编码器脚间背面洁净区）；在 `board-plan.json` 中用声明式 `passive_banks` / `arrays` 或引擎结构化排阵实现**横平竖直、等距同向**的阻容矩阵；全部过孔定稿后运行 `pcb-silk --style on-body-tight --policy dense-clean`（高密 `0402` 板自动隐藏放不下的微小阻容位号、保留所有 IC/接口/开关/旋钮/TP/`>=0805` 清晰零碰撞丝印，实现 `silk_issues == 0`），通过 `agent-eda review` + 正反面高清渲染图肉眼核验后交付。
+7. **嘉立创免费工艺、100% 真实 `SYS_LIB` 与 SMT 绿油阻焊堤**：2–4 层板统一 **`>= 24.0 / 12.0 mil`（`0.61/0.305 mm`）**；**6 层及以上高密板（如 `JLC06161H-3313`）直接解锁嘉立创 6 层免费标准工艺 `14.0 / 8.0 mil`（`0.35/0.20 mm`）过孔与 `4.0~4.5 mil` 线宽/线距**，优先采用 `0402` 阻容 + 双面贴装（`--dual-side --compact`）+ 圆角弧形板框（`--corner-radius-mil` / `corner_radius_mm`）；本机嘉立创客户端在线时核准使用客户端后，通过 `ic` 与 `--live` 放 100% 官方 `SYS_LIB` 标准符号与 3D 封装（64/100/144/176 脚四边芯片自动对称阶梯扇出，`client-project publish` 自动按 `450 KB` 分片上传 `.epro2` 突破 1 MB IPC 限制）；普通 2 脚 SMD 焊盘边缘到同网过孔边缘保留绿油阻焊堤防回流焊偷锡立碑。
+8. **终局避孔丝印与高密 3D 美学红线（`v3.16`）**：异面避让按**真实通孔焊盘/安装孔**计算（释放电位器/编码器脚间背面洁净区）；按实际电路分组，手定阻容矩阵的位置与间隔。过孔定稿后核对丝印避让，保留 IC、接口、开关、旋钮、TP 和关键阻容标识。正反面放大检查，零碰撞。
 9. **调试/烧录口（SWD + UART）左中边缘就近分区**：调试与串口接口优先成组排在 **PCB 左中边带（贴近 MCU 调试脚，远离左下大电流 Buck 热环与右侧强电/射频区）**。
-10. **M3 机械安装孔 `r >= 145 mil` 禁铜/螺母圈**：无铜固定孔（`TP1..TP4` / `M3*`）在 `keepout-gen` 与布局中强制于顶底层预留 `±145 mil`（`r >= 145 mil`）防压碎区，内层同步留 `±115 mil` 去毛刺退距。
+10. **M3 机械安装孔 `r >= 145 mil` 禁铜/螺母圈**：无铜固定孔（`TP1..TP4` / `M3*`）在布局中强制于顶底层预留 `±145 mil`（`r >= 145 mil`）防压碎区，内层同步留 `±115 mil` 去毛刺退距。
 11. **双轮磁盘重载幂等与 8 项美学门禁签核（`doc reload` 防误操作）**：`tapeout-signoff` 验证双轮盘面重读拓扑与 DRC 一致（`double_reload_idempotent: true`）；牢记客户端 `doc reload` 内部等价 `save -> close -> reopen`，大改动前必先独立备份。
 
 ---
 
 ## 三、16 篇实战工程参考手册按需加载路由表（`references/`）
+
+按事实与核查项选读。历史命令与阶段安排不替代上面的自主绘改约束。
 
 ### 流程总览与设计资料来源（`pcb-design-*` · `2` 篇）
 

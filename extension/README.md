@@ -5,6 +5,8 @@ Repository: <https://github.com/linxi27667/agent-eda-flow> (MIT)
 
 面向嘉立创 EDA 专业版的**零配置离线硬件工具箱**与可选 **AgentEDA-Flow 本机引擎桥**（默认右侧 `410px` 无遮罩停靠，不挡主操作区）。
 
+> **开发与架构宪章**：本伴生插件严格遵循仓库根目录 [`docs/PLUGIN_AND_BASE_CHARTER.md`](../docs/PLUGIN_AND_BASE_CHARTER.md) 与 [`docs/AGENT_DRAWING.md`](../docs/AGENT_DRAWING.md)。插件定位为 Agent 的 **「精准可控的手 + 实时真实的眼」**——只提供读板事实、实时高亮/透视、立创真库加速、受控微修、`.epro2` 副本同步与事务撤回；**设计决策权归 Agent，严禁自动布局、自动布线与隐式重排**。
+
 ## 1. 纯离线零权限工具箱（默认首页，装完即用）
 
 无需安装 Python、无需 API Key、零外网请求即可直接使用，每次画布修改自动记录到「历史回退」支持逐级撤回；在普通浏览器中单独打开 `iframe/index.html` 还会自动出现 **「试玩示例板」** 按钮供免安装体验：
@@ -21,8 +23,8 @@ Repository: <https://github.com/linxi27667/agent-eda-flow> (MIT)
 仅在用户手动填写本机回环地址 `http://127.0.0.1:<port>` 与配对令牌 `X-AEF-Token` 后启用（拒绝一切非回环地址，未配对时零后台网络流量）：
 
 - **立创官方库 1 秒直连反向 RPC 加速桥**：复用已登录全在线客户端的 `eda.lib_Device` / `getGeometry`，加速本机 AgentEDA Studio / MCP 查料与脚序获取（全程保持全在线模式）。
-- **双向 `.epro2` 同步传送门**：一键拉取 Studio 工程并在嘉立创打开，或上传当前板卡进入 53 工具引擎执行 **P1–P15 + IPC-2152 深度体检**、确定性 4 层规则 PCB 流水线及轻量 2 层演示板联调。
-- **禁用原生自动布线与盲猜手绘**：所有整板建图与布线统一交由确定性 Python 引擎执行；复杂多页大板建议在 Studio 大屏或 IDE MCP 中完成，再用顶部「拉取工程」一键导回查看。
+- **双向 `.epro2` 副本同步与深度体检**：一键拉取 Studio / 自主绘改副本工程并在嘉立创以新工程打开复核（不覆盖源工程），或导出当前板卡进入本机引擎执行 **SCH 10 门禁 + PCB P1–P18 + IPC-2152 深度体检**。
+- **Agent 自主绘改边界（禁用自动布局与自动布线）**：新板与改板统一由 Agent 通过 `signal` 查跨网/支路、`draw-sch` 显式绘制紧凑中文 `carbon-a4` 原理图、`draw-pcb` 在新副本显式落笔并重开核对；严禁调用嘉立创原生自动布局/自动布线、外部自动布线器或历史旧版黑盒求解流水线（详见 [`docs/PLUGIN_AND_BASE_CHARTER.md`](../docs/PLUGIN_AND_BASE_CHARTER.md)）。
 
 ## 3. 安装与权限说明
 

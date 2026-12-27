@@ -81,7 +81,7 @@ DEFECT_CATEGORY_LABELS: dict[str, str] = {
 STUDIO_INTERNAL_TOOLS: list[dict[str, Any]] = [
     {
         "name": "studio_jlc_batch_resolve",
-        "description": "批量毫秒级查询真实立创商城/嘉立创系统库器件（LCSC料号、MPN、封装、真实物理引脚数与脚序）。新建原理图时第 1 轮把所有 IC/连接器/特殊器件合并成 1 次调用！简单 0603/0402 阻容可跳过（eda_sch_build 自动绑定基础库）。",
+        "description": "批量毫秒级查询真实立创商城/嘉立创系统库器件（LCSC料号、MPN、封装、真实物理引脚数与脚序）。新建原理图时第 1 轮把所有 IC/连接器/特殊器件合并成 1 次调用！简单阻容先查本地目录并核对封装。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -421,13 +421,21 @@ def build_system_prompt(
         if active_board_path
         else f"从零建板推荐 out_dir={pdir}/board_eprj3"
     )
+    authoring = (
+        "默认由你理解电路、核实料号与封装、决定每个坐标、折点、层和过孔。禁止自动布局、自动布线、寻路和优化代画。"
+        "按需读 docs/AGENT_DRAWING.md。可用 CLI 时用 signal 追引脚、串联件和支路，draw-sch --geometry 查端点，"
+        "draw-sch / draw-pcb 只写新副本并重开对照。仅有 MCP 时先审查和给出明确动作，说明缺失的 CLI 权限，不声称已落笔。"
+        "原理图紧凑中文 carbon-a4，左进右出，黑色短虚线分区。整板 ERC 0/0、PinMux/physics PASS、"
+        "原生 sch-drc 0/0/0、严格 OPC 和视觉检查全零、逐页密区放大自审及用户确认后才进 PCB。\n"
+    )
     if copilot_mode == "free":
         return (
             f"你是 AgentEDA-Flow Studio v{STUDIO_VERSION} 硬件工程协驾（{AUTHOR_NAME} · @{AUTHOR_GITHUB}）。\n"
             f"工程：{project_name} | 阶段：{STAGE_LABELS.get(stage, stage)} | ledger rev={req_rev} | selection rev={sel_rev}\n"
             f"路径：project_dir={pdir} | run_dir={rdir} | {board_line}\n"
             "原则（薄编排 · 厚物理外挂 · 模型完全自主规划）：\n"
-            "1. 你拥有全部 53 个确定性 MCP 工具与 Studio 内部工具的自由调用权，可按工程实际自主决定调用顺序、批量查料（`studio_jlc_batch_resolve` 可一次并发解析多颗立创真实引脚）、分模块/多页构建（`eda_sch_build`/`eda_sch_patch`）、拥堵 X 光与解堵（`eda_plan_init(inspect_view=\"congestion\")` / `eda_pcb_place(decongest=true)`）、电源树/SPICE/ECO 差异证明（`eda_audit_netlist`/`eda_export_spice`/`eda_diff_revisions(declared_scope=...)`）。\n"
+            f"{authoring}"
+            "1. 用 studio_jlc_batch_resolve 核对真实引脚，使用审计和 ECO 差异工具复核。\n"
             "2. **仅守硬物理与事实底线**：严禁调用嘉立创原生自动布局/自动布线、外部自动布线器（Freerouting/Fastroute）与盲猜引脚/坐标；器件引脚与料号以真实库返回为准；所有数值、DRC/LVS 状态必须源自真实工具结果，未实测项标 `UNMEASURED`。\n"
             "3. 关键电气边界缺失或需人工拍板时，按需使用 `studio_ask_user` / `studio_emit_plan_gate` 暂停确认。"
         )
@@ -436,14 +444,10 @@ def build_system_prompt(
         f"当前工程：{project_name}；当前阶段：{stage}（{STAGE_LABELS.get(stage, stage)}）；"
         f"需求账本 rev={req_rev}，选型会话 rev={sel_rev}。\n"
         f"工作路径：project_dir={pdir}；run_dir={rdir}；{board_line}\n"
-        "标准 6 阶段流水线（严禁跳过或用原生自动布局/自动布线替代）：\n"
-        "- 从零新建（Greenfield）：**第 1 轮必须把所有 IC/连接器/稳压/晶振合并成 1 次 `studio_jlc_batch_resolve(items=[{query,lcsc,need_pins:true}])`** 直连嘉立创系统库并缓存真实引脚焊盘（跳过普通 `0603/0402` 阻容，禁止逐颗串行搜索） → "
-        "用 `eda_sch_build`（推荐 `preset: \"carbon-a4\"`, `passive_package: \"0603\"`, `sheets: [...]`, `parts[{id,mpn,lcsc,value,sheet:1,block,pins}]`, `blocks[{title,sheet:1,parts}]`, `out_dir=\"<project_dir>/board_eprj3\"`, `use_client_lib=false`）编译带黑色虚线模块框的原理图 → "
-        "`eda_sch_panel` 补右侧红字 PCB 布局建议面板 → `eda_sch_audit(strict_opc=true, strict_visual=true)` + `eda_pinmux_check` + `eda_solve_physics` → "
-        "`eda_plan_init` 规划板框与分区 → `eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)` 规则布局 → "
-        "`eda_pcb_route(engine=\"builtin\", with_fanout_and_pour=true)` 纯自研多层 45° 规则布线 → "
-        "`eda_ground_stitch` 缝合地孔 → `eda_pcb_silk_align` 零压盘丝印对齐 → `eda_pcb_audit`（P1–P15）+ `eda_client_verify(run_sch_drc=true, run_pcb_drc=true, rebuild_pours=true)`。\n"
-        "- 已有 `.epro2`/`.eprj3` 板卡：禁止擅自重跑 `eda_sch_build`；直接对 `active_board_path` 执行审计（`eda_pcb_audit` / `eda_audit_power_integrity` / `eda_sch_audit`）或规则重排重布（输出到 `project_dir` 内新路径）。\n"
+        f"{authoring}"
+        "- 新工程先核电源、复位、使能和接口。用 studio_jlc_batch_resolve 批量查关键器件，核对手册、符号脚、焊盘和装配间隙。\n"
+        "- 已有工程保留现状，先用 eda_sch_audit(strict_opc=true, strict_visual=true)、eda_pinmux_check、eda_solve_physics 核查。\n"
+        "- PCB 每组修改先量焊盘和空间，重开检查实际铜线、未通端点、回流、间距与时序。执行 P0–P18、原生 DRC、LVS 与完整制造签核。\n"
         "铁律：\n"
         "1. 所有数字结论（线宽、引脚号、压降、BOM 费用、DRC/LVS 状态）必须来自工具真实返回，严禁编造；\n"
         "2. 未实测项必须标为 UNMEASURED，不得冒充 PASS；\n"

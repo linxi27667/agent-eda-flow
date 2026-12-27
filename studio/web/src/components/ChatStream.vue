@@ -45,7 +45,7 @@ function toolDot(v: string, pending?: boolean): string {
       <div class="stream-inner">
         <div v-if="store.session.messages.length === 0 && !store.session.streamingText" class="chat-empty">
           <div class="ce-title">工程已就绪</div>
-          <div class="ce-desc">直接描述你的目标需求、修改指令或补充电气边界条件，右侧视口会随阶段实时更新。</div>
+          <div class="ce-desc">先沿真实引脚与网表查清电路（signal），再由 Agent 显式决定原理图与 PCB 几何（draw-sch / draw-pcb）并在新副本重开验净（严禁自动布局/自动布线）。</div>
         </div>
 
         <template v-for="m in store.session.messages" :key="m.id">

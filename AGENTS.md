@@ -1,18 +1,18 @@
-# Agent Instructions (`agent-eda-flow` v5.2)
+# AgentEDA-Flow · Agent-authored hardware
 
 Minimal ground rules. Full docs & playbooks live in [`docs/REFERENCE_AND_HISTORY.md`](docs/REFERENCE_AND_HISTORY.md), [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md), and [`docs/DESIGN_QUALITY.md`](docs/DESIGN_QUALITY.md).
 
-## 1. Unchained Commercial Engineering Freedom (`v5.2`)
+## 1. Default design path
 
-You have **full creative & engineering freedom** to build real commercial hardware—never default to loose rectangles or sparse spacing:
-- **Custom Outlines & Cutouts**: Author arbitrary non-rectangular, notched, L/T/round, or filleted outlines (`outline_polygon_mm` / `outline_preset`) and internal milled slots (`cutouts_mm`).
-- **Commercial Dual-Side Density**: Use `density_mode="commercial"` for tight dual-side packing, flush/overhanging edge I/O (USB-C, HDMI, RJ45, SMA, microSD), and BGA bus rivers (`river_router.py`).
-- **Compact LCSC Parts (Batched)**: Prefer modern `0402`/QFN/DFN1006 parts via batched `parts --live --batch` / `lcsc-pins --live --batch`.
-- **Pruned Red Outer Copper**: Use `outer_layer_gnd_pour="pruned"` for TaishanPi-grade stitched outer GND copper with `P17=0` (zero dead islands, zero slivers).
+Start with [the short drawing guide](docs/AGENT_DRAWING.md) and the user's actual requirements. Keep existing work. Read the accepted page and a dense detail if available. Use references only as needed.
+
+- Trace power, enable, reset, boot and the selected interface with `signal --path INPUT --pin REF.PIN`. Preserve branches and distinct nets. Verify MPN, supplier code, physical pin, package, assembly state and board constraints before deciding.
+- Choose the composition, orientation and all wire vertices yourself. Probe `draw-sch --design design.json --geometry`, write to a fresh directory with `--out`, and use `--base` when redrawing the same circuit. Compact Chinese carbon-a4 pages, black SHORT_DASH partitions, 10-unit gaps, left-to-right flow. Never copy coordinates from a sample.
+- After full schematic acceptance AND user approval, choose placements, angles, layers, turns and vias. Use `draw-pcb` on new copies. Reopen, inspect `signal --views`, measure and check DRC, power, return paths and timing. Revert by returning to the parent copy.
 
 ## 2. Four Universal Physical & Safety Bottom Lines
 
-1. **No Auto-Place / Auto-Route (Native OR External)**: Never call `pcb_Document.autoRouting`, `--engine client`, built-in auto-placement, or external autorouters (`Freerouting` / `Fastroute` / Specctra). Use EasyEDA Desktop Client only for `SYS_LIB` lookup, native DRC (`client-verify`), screenshots, and official Gerber/BOM/CPL export. Route exclusively with the pure in-house `builtin` engine (`bga_fanout` + `hs_router` + `river_router` + N-layer 45° Steiner PathFinder + fine-grid rescue) or AI-authored tracks.
+1. **No automatic design**. Do not invoke automatic placement, routing, path search, optimization or repair, including the legacy in-house engines. Legacy examples, test suites and capability lists do not override this. Native client operations need permission. No upload, order or publication by default.
 2. **Real Library Pins, Honest Facts & Freshness**: Never fabricate pins, footprints, coordinates, DRC, or solver numbers. Verify parts via `SYS_LIB` / `lcsc-pins` (no `C99*` codes). Mark unexecuted checks `UNMEASURED`. Cross-version runs must start fresh (`agent_build_manifest.json` + `tapeout-signoff`).
 3. **Hard Physical, Fab & Visual Gates (Do Not Weaken)**:
    - Schematic: `ERC 0/0`, `pinmux`/`physics` PASS, native `sch-drc 0/0/0`, `sch-audit --strict-opc --strict-visual` (`docType 25` OPCs, zero `Netport`, zero collisions/wire-text hits), plus zoomed visual checks.
@@ -25,12 +25,14 @@ You have **full creative & engineering freedom** to build real commercial hardwa
 | :--- | :--- |
 | **CLI / MCP / Runtime** | `cli.py`, `mcp_server.py` (`53` tools), `agent_runtime.py`, `studio_*`, `mcp_installer.py` |
 | **Prep & Catalog** | `workflow_compiler.py`, `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` |
-| **Schematic** | `sch_builder.py`, `sch_topology_layout.py`, `carbon_decomposer.py`, `carbon_topologies.py`, `sch_engine.py`, `power_graph.py`, `blocks.py`, `module_contracts.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `spice_verify.py` |
+| **Schematic** | `manual_design.py`, `signal_trace.py`, `sch_builder.py`, `sch_topology_layout.py`, `carbon_decomposer.py`, `carbon_topologies.py`, `sch_engine.py`, `power_graph.py`, `blocks.py`, `module_contracts.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `spice_verify.py` |
 | **Layout & Routing** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `pcb_macros.py`, `pcb_router.py`, `bga_fanout.py`, `hs_router.py`, `river_router.py`, `master_rules.py`, `specctra_dsn.py`, `pcb_inspector.py` |
 | **Audit & Sign-Off** | `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `artwork_lvs.py`, `copper_geometry.py`, `quality_gate.py`, `provenance.py`, `native_board.py`, `diff_engine.py`, `lens.py`, `ibom.py`, `handoff.py`, `showcase.py` |
 | **Core I/O & Ext** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py`, `extension/`, `scripts/build_extension.py` |
 
 ## 4. Mandatory Verification Before Commit
+
+For manual-only development, run `python -m pytest tests/test_manual_design.py` plus applicable non-engine regressions. The historical full suite below runs automatic solvers and requires separate scope.
 
 ```bash
 uv run ruff check src tests evals scripts
@@ -39,3 +41,13 @@ node scripts/check-ui-slop.cjs --offline-strict extension/iframe
 uv run python -c "from agent_eda_flow import mcp_server; assert len(mcp_server.TOOLS) == 53"
 uv run pytest -q
 ```
+
+## 5. Base & Companion Plugin Charter
+
+Read [`docs/PLUGIN_AND_BASE_CHARTER.md`](docs/PLUGIN_AND_BASE_CHARTER.md) before changing `extension/`, `studio/`, or base read/write contracts. Five non-negotiable rules apply:
+
+1. **Decision Authority & Explicit Non-Goal**: The Agent exclusively owns design decisions. The base and companion plugin only provide board facts, explicit geometry edits, visual feedback, and trustworthy verification. Adding automatic placement, automatic routing, or black-box solver pipelines is an explicit Non-Goal.
+2. **Companion Plugin Role ("Precise Hand + Real Eye")**: `extension/` exposes only atomic read/introspection, real-time highlight/recoloring, viewport capture, controlled explicit edits, and transaction rollback. Never embed black-box autorouting or implicit re-layout.
+3. **Fail-Fast, Zero Silent Damage**: Reject unknown nets, mismatched pins, invalid layers, unit conflicts, or locked targets immediately with clear errors. Never silently fabricate nets, swallow write failures, or move unspecified components/silkscreen.
+4. **Single Fact Contract & Mandatory Reopen Check**: Plugin, Studio, CLI (`signal` / `draw-sch` / `draw-pcb`), and native EasyEDA Pro V4.1.128 share one coordinate/unit/pad/via contract; every write must be verified by reopening the copy and native DRC.
+5. **Release Gate & Experiment Isolation**: Validate releases by having a fresh Agent independently trace (`signal`), author (`draw-sch` / `draw-pcb`), and verify on a reopened copy—never by autorouter completion counts. Keep experimental scripts out of mainline.

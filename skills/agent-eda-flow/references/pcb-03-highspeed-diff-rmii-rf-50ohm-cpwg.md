@@ -37,7 +37,7 @@
 | **`MCU_ETH_RXD0`, `RXD1`, `CRS_DV`** | **`LAN8720A` 输出脚** | 三颗 `33Ω` **必须紧贴 `LAN8720A` RX 引脚（`≤ 150 mil / 3.8mm`）**，**绝不能放去 MCU 侧**！ |
 | **`MCU_ETH_TX_EN`, `TXD0`, `TXD1`** | **`STM32F407` 输出脚** | 若原理图配有源端阻尼电阻，**紧贴 `STM32` TX 引脚（`≤ 150 mil`）**。 |
 
-### 2. ESD / TVS 防护器件 ——「门卫穿焊盘、零分叉（Zero-Stub）」铁律（已集成入 `agent-eda pcb-place` 共线布局器）
+### 2. ESD / TVS 防护器件 ——「门卫穿焊盘、零分叉（Zero-Stub）」铁律（自主画板由 Agent 显式共线摆位与走线，不再调用历史 `pcb-place`）
 
 **错误画法（T 型分支 / 长辫子）**：主信号/电源线直接从外部端子拉进芯片，中间垂直往下牵一条 `5~10mm` 小细线去挂 `TVS/ESD`。当 `0.8ns` ESD 陡脉冲（`~8kV`）或 `50A` 浪涌涌来时，这 `5~10mm` 分支导线的寄生电感（`5~10nH`）会产生高达：
 $$V_{\text{ind}} = L \cdot \frac{di}{dt} \approx 10\text{nH} \times \frac{10\text{A}}{1\text{ns}} = 100\text{V}$$

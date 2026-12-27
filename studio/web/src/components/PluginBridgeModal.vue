@@ -40,13 +40,13 @@ async function copyText(val: string, msg: string) {
           <div class="sc-info">
             <div class="sc-title">{{ lastSeen ? "已收到伴生插件上报" : "尚未与嘉立创插件配对（可选）" }}</div>
             <div class="sc-sub mono tabular">
-              {{ lastSeen ? `最近通信 ${lastSeen} · 待拉取动作 ${pendingCount}` : "5 项常用快捷动作与工艺工具无需配对即可独立使用；配置本机代理后可免 CORS 直驱华龙/中转站/Ollama" }}
+              {{ lastSeen ? `最近通信 ${lastSeen} · 待拉取动作 ${pendingCount}` : "伴生插件定位为「精准可控的手 + 实时真实的眼」：纯离线体检/选中件透视/阻抗/回退开箱即用；配对后启用立创真库反向 RPC 与 .epro2 副本同步（严禁自动布线）" }}
             </div>
           </div>
         </div>
 
         <div class="pair-box">
-          <div class="pb-label">配对参数（填入插件右上角「配置模型 → 本机代理」）</div>
+          <div class="pb-label">配对参数（填入插件右上角「配对引擎 → 本机引擎桥接」）</div>
           <div class="pb-row">
             <span class="pb-key">本机地址</span>
             <code class="pb-val mono">{{ currentUrl }}</code>
@@ -66,7 +66,7 @@ async function copyText(val: string, msg: string) {
         </div>
 
         <div class="quick-box">
-          <div class="pb-label">向已配对的嘉立创画布发送原地引导动作</div>
+          <div class="pb-label">向已配对的嘉立创画布发送受控辅助动作（遵循宪章：仅做高亮/微修，不做自动布线）</div>
           <div class="quick-grid">
             <button
               v-for="act in PLUGIN_ACTIONS.slice(1)"

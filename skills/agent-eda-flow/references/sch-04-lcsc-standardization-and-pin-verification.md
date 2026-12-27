@@ -1,6 +1,8 @@
 # 嘉立创 LCSC 器件标准化与封装引脚核验手册（国标量产定版）
 
 > 返回总入口：[AgentEDA-Flow Skill 总纲](../SKILL.md) ｜ 上一篇：[sch-03 制板级电路审查清单](sch-03-industrial-emc-dfm-review-checklist.md) ｜ 下一篇：[sch-05 右侧图框外布局建议面板](sch-05-offsheet-pcb-layout-callout-panel.md)
+>
+> **2026-12-27 自主画板边界**：自主选料查库统一按 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 使用 `parts --resolve` / `parts --query` / `lcsc-pins` 与原厂手册核对；**固定题包严禁擅自换料、改封装或虚构缺失料号**（缺库须如实标明缺口）。
 
 要让画出来的原理图能够直接执行「从原理图更新 PCB」并在嘉立创 SMT 一键下单贴片（同时用 `uv run agent-eda bom-optimize` 省掉每颗 `¥20` 的扩展库换料费），每一个上 BOM 的真实器件都必须具备：**合法且在售的立创商城编号（`Supplier Part = Cxxxx`）+ 真实匹配的 PCB 封装（`Footprint`）+ 正确的 `addIntoBom / addIntoPcb` 标志 + 符号引脚号与 PCB 焊盘号 100% 物理对齐**。
 

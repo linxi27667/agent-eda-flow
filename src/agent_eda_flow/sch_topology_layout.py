@@ -2444,19 +2444,25 @@ def route_datasheet_schematic_wires(
                     cx_p, cy_p = cp
                     if any(pz[0] <= cx_p <= pz[2] and pz[1] <= cy_p <= pz[3] for pz in pin_zones):
                         return False
-        if pin_zones:
-            # Also reject crossing the 48-mil straight exit runway of ANY unwired foreign pin inside a
-            # <=20-pin part's pin zone so early power flags / OPCs cannot drop vertical trunks at 20..45 mil
-            # that later horizontal signal stubs are forced to cross (`G_SCH10_PIN_ZONE_WIRE_CROSSING`).
+        small_pzs = sheet_small_pin_zones.get(s_no, [])
+        if pin_zones or (protect_pin_runways and small_pzs):
+            # Also reject crossing the straight exit runway of ANY unwired foreign pin of a <=20-pin part
+            # so early wires / power flags / OPCs cannot drop vertical trunks at 20..55 mil that trap
+            # later horizontal stubs or force crossings (`G_SCH10_PIN_ZONE_WIRE_CROSSING`).
+            runway_len = 60.0 if protect_pin_runways else 48.0
             for p_unw in sheet_pins.get(s_no, []):
                 if p_unw["is_nc"] or p_unw["net"] == net or (s_no, p_unw["ref"], p_unw["pin"]) in wired_pins:
                     continue
-                rx2 = p_unw["x"] + p_unw["dir"][0] * 48.0
-                ry2 = p_unw["y"] + p_unw["dir"][1] * 48.0
+                rx2 = p_unw["x"] + p_unw["dir"][0] * runway_len
+                ry2 = p_unw["y"] + p_unw["dir"][1] * runway_len
                 cp_u = _crossing_point_of((x1, y1), (x2, y2), (p_unw["x"], p_unw["y"]), (rx2, ry2))
                 if cp_u is not None:
                     cx_u, cy_u = cp_u
-                    if any(pz[0] <= cx_u <= pz[2] and pz[1] <= cy_u <= pz[3] for pz in pin_zones):
+                    if protect_pin_runways and any(
+                        pz[0] <= p_unw["x"] <= pz[2] and pz[1] <= p_unw["y"] <= pz[3] for pz in small_pzs
+                    ):
+                        return False
+                    if pin_zones and any(pz[0] <= cx_u <= pz[2] and pz[1] <= cy_u <= pz[3] for pz in pin_zones):
                         return False
         # 4b. NEVER slice through any already-placed power/GND flag symbol body (mirrors `sch_engine.py` G_SCH9/G_SCH11)!
         for fx1, fy1, fx2, fy2, _fnet, fl_x, fl_y in flag_bboxes_by_sheet.get(s_no, []):
@@ -3698,7 +3704,13 @@ def route_datasheet_schematic_wires(
         def _with_pin_prefix(tail: list[tuple[float, float]]) -> list[tuple[float, float]]:
             return [*pre_pts, *tail]
 
-        for strict_visual, forbid_pz in ((True, True), (True, False), (False, True), (False, False)):
+        for strict_visual, forbid_cross, forbid_pz in (
+            (True, True, True),
+            (True, False, True),
+            (True, False, False),
+            (False, False, True),
+            (False, False, False),
+        ):
             fk = kind if strict_visual else ""
             # 1. Straight vertical rise/drop if pin already exits along flag direction
             if (dy_p > 0.5 and kind == "up") or (dy_p < -0.5 and kind == "down"):
@@ -3707,7 +3719,7 @@ def route_datasheet_schematic_wires(
                     if abs(fy - gpy) < 0.1:
                         continue
                     if _terminal_pos_is_safe(s_no, net, gpx, fy, flag_kind=fk, physical_flag_kind=kind) and _try_commit_poly(
-                        s_no, net, _with_pin_prefix([(gpx, fy)]), allow_r, protect_runways=False, forbid_pin_zone_crossings=forbid_pz
+                        s_no, net, _with_pin_prefix([(gpx, fy)]), allow_r, protect_runways=False, forbid_crossings=forbid_cross, forbid_pin_zone_crossings=forbid_pz
                     ):
                         flags_out.append({"net": net, "sheet": s_no, "at": [gpx, fy], "kind": kind})
                         _record_terminal(s_no, gpx, fy, net, flag_kind=kind)
@@ -3723,7 +3735,7 @@ def route_datasheet_schematic_wires(
                         for tip_dy in (10.0, 20.0, 30.0):
                             fy = _snap10(my + v_dir * tip_dy)
                             if _terminal_pos_is_safe(s_no, net, sx, fy, flag_kind=fk, physical_flag_kind=kind) and _try_commit_poly(
-                                s_no, net, _with_pin_prefix([(gpx, my), (sx, my), (sx, fy)]), allow_r, protect_runways=False, forbid_pin_zone_crossings=forbid_pz
+                                s_no, net, _with_pin_prefix([(gpx, my), (sx, my), (sx, fy)]), allow_r, protect_runways=False, forbid_crossings=forbid_cross, forbid_pin_zone_crossings=forbid_pz
                             ):
                                 flags_out.append({"net": net, "sheet": s_no, "at": [sx, fy], "kind": kind})
                                 _record_terminal(s_no, sx, fy, net, flag_kind=kind)
@@ -3752,7 +3764,7 @@ def route_datasheet_schematic_wires(
                             poly = _with_pin_prefix(tail)
                             tx, ty = poly[-1]
                             if _terminal_pos_is_safe(s_no, net, tx, ty, flag_kind=fk, physical_flag_kind=kind) and _try_commit_poly(
-                                s_no, net, poly, allow_r, protect_runways=False, forbid_pin_zone_crossings=forbid_pz
+                                s_no, net, poly, allow_r, protect_runways=False, forbid_crossings=forbid_cross, forbid_pin_zone_crossings=forbid_pz
                             ):
                                 flags_out.append({"net": net, "sheet": s_no, "at": [tx, ty], "kind": kind})
                                 _record_terminal(s_no, tx, ty, net, flag_kind=kind)

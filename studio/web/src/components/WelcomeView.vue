@@ -11,16 +11,16 @@ const submitting = ref(false);
 
 const starters = [
   {
-    title: "四层 ESP32-S31 核心板",
-    prompt: "设计一块紧凑的四层 ESP32-S31 裸芯核心板：USB-C 供电与调试、16MB PSRAM、板边 2.4GHz 50Ω 天线与 π 匹配、完整去耦与 Boot/RST 按键。请先澄清供电与尺寸边界并提交方案计划门。",
+    title: "追查已有板卡信号 (signal)",
+    prompt: "请读取当前工程或输入目录，先用 signal 按真实引脚/精确网名追查供电、使能、复位与目标接口的串联件和支路（保留原网名、不自动重排或自动布线），交代已核实事实与未知项。",
   },
   {
-    title: "六层 STM32H7 音频板",
-    prompt: "设计一块六层 STM32H743 音频采样开发板：JLC06161H-3313 叠层、32MiB FMC SDRAM、QSPI Flash、PCM3168A 编解码、USB 90Ω 差分与四轨分块电源平面。请先核对关键引脚与供电边界。",
+    title: "自主绘制中文 A4 原理图 (draw-sch)",
+    prompt: "请按自主绘改规范设计或重构一个完整功能页：先核实真实立创料号与物理脚序，再由你决定紧凑中文 carbon-a4 黑色短虚线分区、器件朝向与全部正交连线，用 draw-sch --geometry 探测脚尖后写入独立新副本，完成 sch-audit --strict-opc --strict-visual 与逐区复核。",
   },
   {
-    title: "四层 24V 工业控制板",
-    prompt: "设计一块四层 24V 工业控制板：9-36V 防反接与浪涌保护、Buck 降压 5V/3.3V、STM32 主控、隔离 RS485 与 CAN 总线、优先立创基础库物料以降低贴片费。",
+    title: "显式几何 PCB 局部绘改 (draw-pcb)",
+    prompt: "请先核实已批准的原理图版本、板框、活动铜层、焊盘 mil 坐标与回流路径，再由你显式给出 placements / tracks / vias / colors 补丁，通过 draw-pcb 写入独立新副本并重开核对未通端点、间距、offline_drc 与原生 DRC（严禁调用任何自动布局或自动布线器）。",
   },
 ];
 
@@ -71,7 +71,7 @@ async function onSubmit() {
           v-model="promptText"
           class="hc-textarea"
           rows="3"
-          placeholder="描述你的目标板卡（主控、供电、接口、层数或尺寸约束），回车即可自动建档开始..."
+          placeholder="描述目标板卡或打开本地已有工程，用 signal 追网、draw-sch / draw-pcb 显式自主绘改（禁用自动布局与自动布线）..."
           @keydown.ctrl.enter.prevent="onSubmit"
           @keydown.meta.enter.prevent="onSubmit"
         />

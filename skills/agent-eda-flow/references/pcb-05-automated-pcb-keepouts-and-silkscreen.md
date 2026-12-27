@@ -2,13 +2,15 @@
 
 > 返回总入口：[AgentEDA-Flow Skill 总纲](../SKILL.md) ｜ 上一篇：[pcb-04 工业防护、220VAC 铣槽与共地光耦](pcb-04-industrial-surge-220vac-creepage-and-opto.md) ｜ 下一篇：[pcb-06 四层板 EMC 混合布线与零 DRC 签核](pcb-06-4layer-emc-routing-pours-and-zero-drc.md)
 
-本文档沉淀自 450+ 器件高密度四层工业控制板重布局、晶振/电感/强电禁布区搭建与零压盘零压孔丝印收敛的真机实战配方。（对应的纯离线 `.eprj3` / `.epro2` 自动布局器与 8 槽丝印求解器已内置于 `uv run agent-eda pcb-place` 与 `uv run agent-eda pcb-silk`）。
+本文档沉淀自 450+ 器件高密度四层工业控制板重布局、晶振/电感/强电禁布区搭建与零压盘零压孔丝印收敛的真机实战配方。
+
+> **2026-12-27 自主画板边界**：自主 PCB 绘改一律以 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 的 `draw-pcb` 显式落位与人工/规则复核丝印为主，**禁止调用历史自动布局器 `pcb-place` 代摆**；本篇的 7 大真机避坑、四层 `Region` 配方、丝印三定理、规则 #7/#8（`S4_SILK_MISATTRIBUTED`）与 6 分区视觉验收铁律继续有效。
 
 ---
 
 ## 一、七大真机踩坑与防呆死律（动手前必看）
 
-1. **优先走 `agent-eda` 离线 `.eprj3 / .epro2` 引擎；在线操作只锚定单一权威 `--window`**：
+1. **优先走 `agent-eda` 自主显式绘改入口（`draw-pcb`）；仅授权操作在线多标签画布时锚定单一权威 `--window`**：
    - 离线直写 `.eprj3` 或 `.epro2`（`<0.5s`）天然免疫浏览器后台节流与 WebSocket 超时；
    - 若通过 `easyeda` 连接器操控在线多标签画布：当同时开着原理图页、PCB 页甚至旧备份副本时，每次写操作必须明确传递 `--window <权威WIN> --doc <DOC>`，不要省略 `--window`；导入变更后立刻对比最新 `pcb dump` 中的位号、封装与网表真值，严禁凭旧记忆硬编码位号。
 2. **`easyeda pcb import-changes` 绝不传 `--sync-attrs`**：

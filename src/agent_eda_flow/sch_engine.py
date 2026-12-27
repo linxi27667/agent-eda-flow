@@ -486,8 +486,9 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                 pts_y = [cy - 15.0, cy + 15.0]
                 pin_list: list[tuple[str, str, float, float]] = []
                 for pnum, pinfo in sorted(sp_map.items()):
-                    wx = cx + pinfo["x"] * cos_a - pinfo["y"] * sin_a
-                    wy = cy + pinfo["x"] * sin_a + pinfo["y"] * cos_a
+                    px = -pinfo["x"] if cbody.get("isMirror") else pinfo["x"]
+                    wx = cx + px * cos_a - pinfo["y"] * sin_a
+                    wy = cy + px * sin_a + pinfo["y"] * cos_a
                     pin_list.append((pnum, pinfo["name"], round(wx, 2), round(wy, 2)))
                     pts_x.append(wx)
                     pts_y.append(wy)
@@ -501,6 +502,8 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                         (local_rect[2], local_rect[3]),
                         (local_rect[0], local_rect[3]),
                     ]
+                    if cbody.get("isMirror"):
+                        rcorners = [(-rx, ry) for rx, ry in rcorners]
                     rxs = [cx + rx * cos_a - ry * sin_a for rx, ry in rcorners]
                     rys = [cy + rx * sin_a + ry * cos_a for rx, ry in rcorners]
                     world_body_bbox = (round(min(rxs), 2), round(min(rys), 2), round(max(rxs), 2), round(max(rys), 2))

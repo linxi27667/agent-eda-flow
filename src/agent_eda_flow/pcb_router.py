@@ -11192,7 +11192,16 @@ def synthesize_post_route_fanout_and_pours(
         # while strictly checking OrdinarySmdViaGuard against ALL opposite-side and neighboring ordinary SMDs!
         ep_pitch = 38.0 if is_6layer else 44.0
         for des, comp in sorted(pcb.components.items()):
-            if not des.upper().startswith("U") or len(comp.pads) < 8:
+            if not des.upper().startswith("U"):
+                continue
+            is_standalone_ep_comp = len(comp.pads) == 1 and (
+                "EP" in (comp.footprint_name or "").upper()
+                or any(
+                    (op.num or "").strip().upper() in {"EP", "EPAD", "GND_EP", "THERMAL"}
+                    for op in comp.pads
+                )
+            )
+            if len(comp.pads) < 8 and not is_standalone_ep_comp:
                 continue
             for p in comp.pads:
                 pnet_u = (p.net or "").strip().upper()
@@ -11210,7 +11219,7 @@ def synthesize_post_route_fanout_and_pours(
                     1 for op in comp.pads
                     if op is not p and (op.width * op.height) < 0.45 * (p.width * p.height)
                 )
-                if smaller_perim < 6:
+                if smaller_perim < 6 and not is_standalone_ep_comp:
                     continue
                 has_ep = any(
                     abs(vx - p.x) <= p.width * 0.5 and abs(vy - p.y) <= p.height * 0.5

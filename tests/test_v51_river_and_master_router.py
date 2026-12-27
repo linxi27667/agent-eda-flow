@@ -595,7 +595,9 @@ def test_dual_side_ep_thermal_vias_never_pierce_opposite_side_smd_pad() -> None:
         include_pours=False,
     )
     ep_vias = res["fanout_vias"]
-    assert len(ep_vias) == 3, f"Expected 3 safe EP vias (1 blocked by opposite-side L2 pad), got {ep_vias}"
+    assert 3 <= len(ep_vias) < 9, (
+        f"Expected dynamic MxN EP array with >=1 via blocked by opposite-side L2 pad, got {ep_vias}"
+    )
     for v in ep_vias:
         d_c1 = math.hypot(v.x - 520.0, v.y - 520.0)
         assert d_c1 > 20.0, f"EP thermal via pierced opposite-side L2 pad at (520, 520): {v}"

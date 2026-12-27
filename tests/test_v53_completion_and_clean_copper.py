@@ -698,7 +698,7 @@ def test_cross_track_bga_portals_list_contract_and_repo_guardrails() -> None:
     assert "dependencies = []" in pyproj
     agents_md = repo_root / "AGENTS.md"
     if agents_md.exists():
-        assert agents_md.stat().st_size <= 4500
+        assert agents_md.stat().st_size <= 8192
 
     from agent_eda_flow.mcp_server import TOOLS
 

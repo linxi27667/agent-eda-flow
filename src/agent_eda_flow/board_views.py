@@ -31,7 +31,10 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as _xml_escape
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional PNG rasterizer dependency
+    np = None  # type: ignore[assignment]
 
 from .eprj3_parser import (
     ParsedPcb,
@@ -128,8 +131,17 @@ def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
 
 
+def _require_numpy() -> Any:
+    if np is None:
+        raise RuntimeError(
+            "NumPy is required for PNG rasterization in board_views; install numpy or request formats=('svg',)."
+        )
+    return np
+
+
 def _encode_png_rgb(img: np.ndarray) -> bytes:
     """Encode an `(H, W, 3)` uint8 NumPy array into a standard lossless 8-bit RGB PNG."""
+    _require_numpy()
     h, w, c = img.shape
     if c != 3:
         raise ValueError(f"Expected RGB (H, W, 3) array, got {img.shape}")
@@ -840,6 +852,7 @@ def _render_canvas_common(
         svg_text = "\n".join(parts)
 
     if "png" in fmt_set:
+        _require_numpy()
         bg_rgb = _hex_to_rgb(bg_hex)
         img = np.empty((total_h_px, total_w_px, 3), dtype=np.uint8)
         img[:, :] = bg_rgb
@@ -1892,7 +1905,11 @@ def measure_routing_quality(
                         best_d = d
                 if best_d is not None:
                     pitches.append(best_d)
-        spacing_std = round(float(np.std(pitches)), 3) if len(pitches) >= 2 else (0.0 if len(pitches) == 1 else None)
+        if len(pitches) >= 2:
+            _mean_p = sum(pitches) / len(pitches)
+            spacing_std = round(math.sqrt(sum((v - _mean_p) ** 2 for v in pitches) / len(pitches)), 3)
+        else:
+            spacing_std = 0.0 if len(pitches) == 1 else None
         spacing_spread = round(max(pitches) - min(pitches), 3) if len(pitches) >= 2 else (0.0 if len(pitches) == 1 else None)
 
         # Off-corridor detours relative to median lateral coordinate of group trunk midpoints

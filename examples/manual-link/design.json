@@ -1,0 +1,22 @@
+{
+  "name": "manual-link",
+  "sheetNames": ["01_电阻回路"],
+  "frame": {"paper": "A4", "tightGrid": true, "cleanSchematic": true, "zoneStroke": "SHORT_DASH", "zoneTitleInset": 14},
+  "blocks": [{"title": "信号与返回", "sheet": 1, "parts": ["R1", "R2"]}],
+  "parts": [
+    {"id": "R1", "symbol": "RES", "footprint": "R0603", "mpn": "0603WAF1002T5E", "lcsc": "C25804",
+     "pins": {"1": "RETURN", "2": "LINK"}, "value": "10k", "displayValue": true},
+    {"id": "R2", "symbol": "RES", "footprint": "R0603", "mpn": "0603WAF1002T5E", "lcsc": "C25804",
+     "pins": {"1": "LINK", "2": "RETURN"}, "value": "10k", "displayValue": true}
+  ],
+  "sch": {
+    "place": {"R1": [300,300,0], "R2": [600,300,0]},
+    "wires": [
+      {"net": "LINK", "points": [[320,300],[580,300]], "label": false},
+      {"net": "RETURN", "points": [[280,300],[240,300],[240,220],[660,220],[660,300],[620,300]], "label": false}
+    ],
+    "frames": {"1": [190,180,710,410]}
+  },
+  "board": {"width": 500, "height": 350, "layers": 2},
+  "pcb": {"mode": "placed-only", "place": {"R1": [150,150,0], "R2": [350,150,0]}}
+}

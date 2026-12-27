@@ -139,12 +139,30 @@ try { await eda.lib_Device.searchByProperties({ supplierId: 'C7950' }, sys, unde
 const reqs = __CLI__.args.reqs;
 const out = [];
 for (const r of reqs) {
+  const wantLcsc = String(r.lcsc || '').trim().toUpperCase();
+  const lcscOf = (x) => String((x && x.otherProperty && x.otherProperty['Supplier Part']) || (x && x.supplierId) || '').trim().toUpperCase();
   let items = [];
-  if (r.lcsc) items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: r.lcsc }, sys, undefined, undefined, 5, 1));
-  if ((!items || !items.length) && r.name) items = await try2(() => eda.lib_Device.search(r.name, sys, undefined, undefined, 10, 1));
+  if (wantLcsc) {
+    items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: wantLcsc }, sys, undefined, undefined, 10, 1));
+    if (!items || !items.length) {
+      items = await try2(() => eda.lib_Device.search(wantLcsc, sys, undefined, undefined, 10, 1));
+    }
+    const exactLcsc = (items || []).filter((x) => lcscOf(x) === wantLcsc);
+    if (exactLcsc.length) {
+      items = exactLcsc;
+    } else {
+      const noConflict = (items || []).filter((x) => !lcscOf(x));
+      items = noConflict;
+    }
+  } else if (r.name) {
+    items = await try2(() => eda.lib_Device.search(r.name, sys, undefined, undefined, 10, 1));
+  }
   const exact = (items || []).find((x) => String(x.name || '').toLowerCase() === String(r.name || '').toLowerCase());
   const d = exact || (items && items[0]) || null;
-  if (!d) { out.push({ key: r.key, error: 'not found', name: r.name || r.lcsc }); continue; }
+  if (!d || (wantLcsc && lcscOf(d) && lcscOf(d) !== wantLcsc)) {
+    out.push({ key: r.key, error: wantLcsc ? ('lcsc not found or mismatched: ' + wantLcsc) : 'not found', name: r.name || r.lcsc });
+    continue;
+  }
   const symUuid = (d.symbol && d.symbol.uuid) || d.symbolUuid;
   const fpUuid = (d.footprint && d.footprint.uuid) || d.footprintUuid;
   const sym = symUuid ? await try2(() => eda.lib_Symbol.getGeometry(symUuid, sys, r.subPartName)) : null;

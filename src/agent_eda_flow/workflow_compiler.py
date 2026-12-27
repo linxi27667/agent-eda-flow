@@ -1095,8 +1095,8 @@ def evaluate_workflow_gates(
                 "phase": "Phase 1 · Schematic First (先画原理图)",
                 "stage": "S1_SCHEMATIC_NETLIST_AND_LAYOUT_PANELS",
                 "passed": False,
-                "detail": "No schematic project yet; query LCSC pins (`lcsc-pins`) and author structured spec for `sch-build`",
-                "next_cmd": f"uv run agent-eda sch-build --spec <WORK_DIR>/agent_sch_spec.json --out-dir \"{project_path}\"",
+                "detail": "No schematic project yet; verify real pins, then author a design.json with explicit geometry",
+                "next_cmd": "uv run agent-eda draw-sch --design <DESIGN_JSON> --geometry",
             },
         ]
         return {
@@ -1116,6 +1116,18 @@ def evaluate_workflow_gates(
 
     docs = load_project_docs(project_path)
     sch_sheets = parse_schematics_from_docs(docs)
+    if sch_sheets and not any(d.doc_type == "PCB" for d in docs):
+        return {
+            "project_path": str(project_path), "project_exists": True,
+            "scope": "progress", "eligible_for_release": False,
+            "entry_mode": "from_existing_schematic", "start_at_phase": 1,
+            "skip_phases": [], "current_phase": phase_order[1],
+            "current_blocking_stage": "S1_SCHEMATIC_NETLIST_AND_LAYOUT_PANELS",
+            "recommended_phase_order": phase_order, "stages": [],
+            "forbid_easyeda_native_autoplace_and_autoroute": True,
+            "recommended_next_command": f'uv run agent-eda sch-audit --path "{project_path}" --strict-opc --strict-visual',
+            "note": "Schematic only. Verify electrical and native visual gates and obtain user approval before PCB.",
+        }
     has_sch_panels = bool(sch_sheets) and all(
         any(r.x1 >= sh.width + 15.0 for r in sh.rects) for sh in sch_sheets
     )
@@ -1204,29 +1216,22 @@ def evaluate_workflow_gates(
             "detail": (
                 f"{len(sch_sheets)} sch sheet(s) (off-sheet #D60000 panel={has_sch_panels}), {total_comps} PCB parts synced{pinmux_summary_msg}"
             ),
-            "next_cmd": (
-                f"uv run agent-eda pinmux-check --project \"{project_path}\""
-                if pinmux_err_count > 0
-                else (
-                    f"uv run agent-eda sch-panel --path \"{project_path}\""
-                    if (sch_sheets and not has_sch_panels)
-                    else f"uv run agent-eda pinmux-check --project \"{project_path}\""
-                )
-            ),
+            "next_cmd": (f'uv run agent-eda pinmux-check --project "{project_path}"' if pinmux_err_count
+                         else f'uv run agent-eda sch-audit --path "{project_path}" --strict-opc --strict-visual'),
         },
         {
             "phase": "Phase 2 · Rule-Driven Layout (再根据规则 Layout)",
             "stage": "S2_PINSWAP_AND_SYMMETRY_UNTANGLE",
             "passed": len(sym_swaps) == 0,
             "detail": "0 crossed symmetric RF/relay ports" if not sym_swaps else f"{len(sym_swaps)} symmetric port crossings can be untangled",
-            "next_cmd": f"uv run agent-eda pin-swap --path \"{project_path}\"",
+            "next_cmd": f'uv run agent-eda pcb-inspect --path "{project_path}"',
         },
         {
             "phase": "Phase 2 · Rule-Driven Layout (再根据规则 Layout)",
             "stage": "S3_MACRO_2D_FLOORPLAN",
             "passed": has_outline,
             "detail": f"Board outline {round(bx2 - bx1, 1)}x{round(by2 - by1, 1)} mil",
-            "next_cmd": f"uv run agent-eda plan-init --path \"{project_path}\"",
+            "next_cmd": f'uv run agent-eda pcb-inspect --path "{project_path}"',
         },
         {
             "phase": "Phase 2 · Rule-Driven Layout (再根据规则 Layout)",
@@ -1237,11 +1242,7 @@ def evaluate_workflow_gates(
                 if not bad_xtals
                 else f"{on_board}/{total_comps} placed; backwards/non-inline crystals={bad_xtals}"
             ),
-            "next_cmd": (
-                f"uv run agent-eda crystal-macro --path \"{project_path}\""
-                if (on_board == total_comps and bad_xtals)
-                else f"uv run agent-eda pcb-place --path \"{project_path}\""
-            ),
+            "next_cmd": f'uv run agent-eda pcb-inspect --path "{project_path}" --view components',
         },
         {
             "phase": "Phase 2 · Rule-Driven Layout (再根据规则 Layout)",
@@ -1249,21 +1250,21 @@ def evaluate_workflow_gates(
             "passed": s5_passed,
             "detail": s5_detail,
             "region_findings": region_findings,
-            "next_cmd": f"uv run agent-eda keepout-gen --path \"{project_path}\"",
+            "next_cmd": f'uv run agent-eda pcb-audit --path "{project_path}"',
         },
         {
             "phase": "Phase 3 · Rule-Driven Routing (再根据规则布线)",
             "stage": "S6_STAGED_6WAVE_COROUTING",
             "passed": has_routing and pcb_rep["summary"].get("unrouted_nets", 0) == 0,
             "detail": f"tracks={len(pcb.tracks)}, vias={len(pcb.vias)}, pours={len(pcb.pours)}, unrouted_nets={pcb_rep['summary'].get('unrouted_nets', 0)}",
-            "next_cmd": f"uv run agent-eda pcb-route --path \"{project_path}\" --engine builtin",
+            "next_cmd": f'uv run agent-eda pcb-inspect --path "{project_path}" --view nets',
         },
         {
             "phase": "Phase 4 · Silkscreen Placement (再摆放丝印)",
             "stage": "S7_ONBODY_TIGHT_SILKSCREEN",
             "passed": len(pcb.silk_texts) > 0 and pcb_rep["summary"].get("silk_over_pad", 0) == 0,
             "detail": f"silk_texts={len(pcb.silk_texts)}, silk_over_pad={pcb_rep['summary'].get('silk_over_pad', 0)}",
-            "next_cmd": f"uv run agent-eda pcb-silk --path \"{project_path}\" --style on-body-tight",
+            "next_cmd": f'uv run agent-eda pcb-audit --path "{project_path}"',
         },
         {
             "phase": "Phase 5 · Final Layout Polish, Pour & Sign-Off (最后再 Layout 终调与签核)",
@@ -1272,13 +1273,9 @@ def evaluate_workflow_gates(
             "detail": (
                 f"pours={len(pcb.pours)}, Ready for 4-source Gerber/Drill/BOM/CPL physical signoff"
                 if (has_pours and pcb_rep["passed"])
-                else "Run final layout polish (`review`), 4-layer `pcb-pour`, `ground-stitch`, and `tapeout-signoff`"
+                else "Inspect return paths, copper, stitching and native fabrication evidence before sign-off"
             ),
-            "next_cmd": (
-                f"uv run agent-eda pcb-pour --path \"{project_path}\""
-                if not has_pours
-                else f"uv run agent-eda tapeout-signoff --path \"{project_path}\" --gerber \"{fab_dir or '<GERBER_BOM_CPL_DIR>'}\""
-            ),
+            "next_cmd": f'uv run agent-eda pcb-audit --path "{project_path}"',
         },
     ]
 
@@ -1411,8 +1408,8 @@ def evaluate_workflow_gates(
         conditional_gates.append(
             {
                 "gate": "ground-stitch",
-                "trigger": f"4-layer board has {len(pcb.pours)} pours but only {len(gnd_vias)} GND vias (< {min_recommended_stitch} recommended)",
-                "recommended_cmd": f'uv run agent-eda ground-stitch --path "{project_path}"',
+                "trigger": f"Board has {len(pcb.pours)} pours but only {len(gnd_vias)} GND vias (< {min_recommended_stitch} recommended)",
+                "recommended_cmd": f'uv run agent-eda pcb-inspect --path "{project_path}" --view power --no-split-preview',
             }
         )
 
@@ -1425,16 +1422,16 @@ def evaluate_workflow_gates(
             {
                 "gate": "impedance+signoff",
                 "trigger": "Detected RF / USB / CAN / RS485 / RMII / crystal high-speed nets",
-                "recommended_cmd": f'uv run agent-eda impedance --stackup JLC04161H-7628 && uv run agent-eda signoff --path "{project_path}"',
+                "recommended_cmd": f'uv run agent-eda impedance --stackup <VERIFIED_STACKUP> && uv run agent-eda signoff --path "{project_path}"',
             }
         )
 
     if total_comps >= 10:
         conditional_gates.append(
             {
-                "gate": "bom-optimize+handoff",
-                "trigger": f"Production board ({total_comps} parts) ready for BOM/LCSC audit & firmware pin header export",
-                "recommended_cmd": f'uv run agent-eda bom-optimize --path "{project_path}" && uv run agent-eda handoff --path "{project_path}" --out ./handoff',
+                "gate": "bom-review",
+                "trigger": f"Review {total_comps} components against the BOM, datasheets and assembly variants",
+                "recommended_cmd": f'uv run agent-eda quality-check --path "{project_path}"',
             }
         )
 
@@ -1477,21 +1474,18 @@ def build_agent_roadmap(
             "description": "Read external Knowledge Base / Skills (if mounted) PLUS embedded skills/agent-eda-flow/SKILL.md & references/, check existing board progress FIRST (`workflow-check`), then execute only remaining phases following verified hardware redlines.",
             "primary_docs": [
                 "AGENTS.md",
-                "docs/AGENT_PATH_MAP.md",
+                "docs/AGENT_DRAWING.md",
                 "skills/agent-eda-flow/SKILL.md",
-                "skills/agent-eda-flow/references/sch-00..07",
-                "skills/agent-eda-flow/references/pcb-01..06",
             ],
         }
         if kb_detected
         else {
             "mode": "project_rules_only",
-            "description": "No external knowledge base available: rely 100% on repo specifications (AGENTS.md, docs/AGENT_PATH_MAP.md, skills/agent-eda-flow/references/pcb-design-workflow.md, design-spec.md, board-plan.json), check existing board progress FIRST (`workflow-check`), and use real LCSC pinouts + deterministic gates.",
+            "description": "Use the manual design guide and verified part data. Check existing progress before editing.",
             "primary_docs": [
                 "AGENTS.md",
-                "docs/AGENT_PATH_MAP.md",
-                "README.md",
-                "skills/agent-eda-flow/references/pcb-design-workflow.md",
+                "docs/AGENT_DRAWING.md",
+                "skills/agent-eda-flow/SKILL.md",
             ],
         }
     )
@@ -1501,10 +1495,13 @@ def build_agent_roadmap(
         try:
             progress_assessment = evaluate_workflow_gates(Path(project_path))
         except (ValueError, FileNotFoundError):
+            # A failed read of an existing project must never invite a fresh rebuild.
+            if Path(project_path).is_file() or any(Path(project_path).glob("*.eprj3")):
+                raise
             progress_assessment = {
                 "entry_mode": "greenfield_from_zero",
                 "start_at_phase": 0,
-                "recommended_next_command": "eda_sch_build(spec=..., out_dir='<project_dir>/board_eprj3', use_client_lib='auto')",
+                "recommended_next_command": "uv run agent-eda draw-sch --design <DESIGN_JSON> --geometry",
                 "note": "empty_workspace",
             }
     entry_branches = {
@@ -1513,17 +1510,17 @@ def build_agent_roadmap(
             {
                 "entry_mode": "greenfield_from_zero",
                 "when": "No `.eprj3`/`.epro2` project exists yet, or schematic/netlist is empty.",
-                "action": "Start at Phase 0 (spec freeze + `lcsc-pins`) -> Phase 1 (`sch-build` + `pinmux-check` + `sch-patch`) -> Phase 2..5.",
+                "action": "Check constraints and real pin maps. Choose page composition, positions and wires. Use draw-sch --geometry before writing.",
             },
             {
                 "entry_mode": "from_existing_schematic",
-                "when": "Project already has schematic sheets & synced PCB parts (`S1` passed), unplaced/unrouted.",
-                "action": "DO NOT re-run `sch-build`. Read & audit existing schematic (`pinmux-check`, `audit`, `physics`, `sch-audit`) and jump directly to Phase 2 (`plan-init` -> `pin-swap` -> `pcb-place`) -> Phase 3..5.",
+                "when": "Existing schematic, with or without an unplaced PCB.",
+                "action": "Keep the existing drawing. Trace pins and audit electrical, native and visual gates. Require user confirmation before PCB.",
             },
             {
                 "entry_mode": "resume_partial_pcb",
                 "when": "Board already has layout, keepouts, tracks, or silkscreen partially completed.",
-                "action": "Jump directly to `progress_assessment.recommended_next_command` (`current_blocking_stage` among S2..S8).",
+                "action": "Retain the source. Read the local signal and copper, edit explicit geometry on a new copy, reopen and compare.",
             },
         ],
     }
@@ -1541,7 +1538,7 @@ def build_agent_roadmap(
                 "uv run agent-eda spec-check <WORK_DIR>/design-spec.md",
                 "uv run agent-eda parts --query \"<MCU_OR_IC>\" [--live]",
                 "uv run agent-eda lcsc-pins <LCSC_CODE> [--live]",
-                "uv run agent-eda impedance --stackup JLC04161H-7628",
+                "uv run agent-eda impedance --stackup <VERIFIED_STACKUP>",
             ],
             "mcp_tools": ["eda_get_roadmap", "eda_workflow_check", "eda_init_workspace", "eda_spec_check", "eda_parts_search", "eda_lcsc_pins", "eda_calc_impedance"],
             "source_modules": ["workflow_compiler.py", "spec_gate.py", "parts_catalog.py", "eda_client_bridge.py", "si_pi_engine.py"],
@@ -1549,51 +1546,46 @@ def build_agent_roadmap(
         {
             "phase": 1,
             "id": "PHASE_1_SCHEMATIC_FIRST",
-            "title": "先画原理图并自愈（Schematic First & PinMux Self-Heal · 已有原理图则仅做只读体检）",
-            "goal": "Greenfield: author topology JSON -> `sch-build` -> `pinmux-check`/`audit`/`physics` -> `sch-patch` self-heal -> native `sch-drc`. Existing schematic: skip `sch-build`, run `pinmux-check`/`audit`/`physics`/`sch-audit`, fix via `sch-patch` only if errors found.",
+            "title": "Agent 按实际电路手绘原理图，已有工程先审查",
+            "goal": "Trace both ends and branches. Check BOM, every pin, ERC 0/0, pinmux and physics, strict canvas, native sch-drc 0/0/0 and every dense crop. User approval before PCB.",
             "cli_sequence": [
-                "uv run agent-eda sch-build --spec <WORK_DIR>/agent_sch_spec.json --out-dir <OUT_DIR>",
+                "uv run agent-eda signal --path <INPUT> --net <NET>",
+                "uv run agent-eda draw-sch --design <DESIGN_JSON> --geometry",
+                "uv run agent-eda draw-sch --design <DESIGN_JSON> --out <NEW_DIR>",
                 "uv run agent-eda pinmux-check --project <OUT_DIR>",
                 "uv run agent-eda audit --project <OUT_DIR> --spec <WORK_DIR>/design-spec.md",
                 "uv run agent-eda physics --project <OUT_DIR>",
-                "uv run agent-eda sch-patch --path <OUT_DIR> --patch <WORK_DIR>/eco_patch.json",
-                "uv run agent-eda sch-panel --path <OUT_DIR>",
-                "uv run agent-eda sch-audit --path <OUT_DIR> --require-panel",
-                "uv run agent-eda client-verify --path <OUT_DIR>",
+                "uv run agent-eda sch-audit --path <OUT_DIR> --strict-opc --strict-visual",
+                "uv run agent-eda client-verify --path <OUT_DIR> --doc sch --no-rebuild-pours --screenshot-dir <SHOTS>",
             ],
-            "mcp_tools": ["eda_sch_build", "eda_pinmux_check", "eda_audit_netlist", "eda_solve_physics", "eda_sch_patch", "eda_sch_panel", "eda_sch_audit", "eda_client_verify"],
-            "source_modules": ["sch_builder.py", "sch_engine.py", "blocks.py", "mcu_pinmux_validator.py", "audit.py", "physics_solver.py", "live_sch_sdk.py"],
+            "mcp_tools": ["eda_pinmux_check", "eda_audit_netlist", "eda_solve_physics", "eda_sch_audit", "eda_client_verify"],
+            "source_modules": ["manual_design.py", "signal_trace.py", "sch_builder.py", "sch_engine.py", "blocks.py", "mcu_pinmux_validator.py", "audit.py", "physics_solver.py", "live_sch_sdk.py"],
         },
         {
             "phase": 2,
             "id": "PHASE_2_RULE_LAYOUT",
-            "title": "再根据规则 Layout（Rule-Driven Modular Placement, Dual-Side & Custom Outlines）",
-            "goal": "Agent plans 2D zones & writes board-plan.json (anchors with top/bottom side, L1<->L2 proximity, critical nets, corner_radius_mm rounded corners or arbitrary board_outline_mm polygon), untangles MCU 4-edge pin swaps, executes rule-driven macro placement (`pcb-place --plan ... --compact --dual-side --corner-radius-mil ...`, NO EasyEDA native auto-place!), AN2867 crystal sandwich, isomorphic channel cloning, and multi-layer keepouts/220VAC slots (preserving solid L2_GND).",
+            "title": "Agent 指定位置与转角",
+            "goal": "After approval, check outline, stackup, clearances, return paths, actual pads and mechanical constraints. Supply exact placements in mil.",
             "cli_sequence": [
-                "uv run agent-eda plan-init --path <OUT_DIR> --stackup JLC04161H-7628 --out-plan <WORK_DIR>/board-plan.json",
-                "uv run agent-eda pin-swap --path <OUT_DIR> --apply-copy <OUT_DIR>",
-                "uv run agent-eda pcb-place --path <OUT_DIR> --plan <WORK_DIR>/board-plan.json --compact --dual-side --corner-radius-mil 157.5",
-                "uv run agent-eda crystal-macro --path <OUT_DIR>",
-                "uv run agent-eda clone-channels --path <OUT_DIR> [--anchor-seed ...]",
-                "uv run agent-eda keepout-gen --path <OUT_DIR>",
+                "uv run agent-eda pcb-inspect --path <SRC> --view components --no-split-preview",
+                "uv run agent-eda draw-pcb --path <SRC> --patch <MOVES_JSON> --out <PLACED_COPY>",
             ],
-            "mcp_tools": ["eda_plan_init", "eda_pin_swap", "eda_pcb_place", "eda_crystal_macro", "eda_clone_channels", "eda_keepout_gen"],
-            "source_modules": ["board_plan.py", "pin_swap.py", "pcb_placer.py", "workflow_compiler.py"],
+            "source_modules": ["manual_design.py", "pcb_writer.py"],
+            "mcp_tools": ["eda_pcb_audit"],
         },
         {
             "phase": 3,
             "id": "PHASE_3_RULE_ROUTING",
-            "title": "再根据规则布线（Rule-Driven Multi-Layer 2L–12L Routing & Length Tuning）",
-            "goal": "Decompose 6 co-routing waves per stackup impedance rules (4L outer-copper or 6L+ inner signal layers such as L3/L4/L6 with 14/8 mil JLCPCB free vias while protecting solid GND/PWR planes); support declarative `bus_rivers`, free `layer_directions`, `via_cost_bias`, `power_direct_drop_vias`, coupled diff pairs, stripline clocks, and post-route strict-45° glossing via the pure in-house N-layer `builtin` engine (EasyEDA native and external autorouters STRICTLY FORBIDDEN). Inspect via `pcb-inspect --view aesthetics|timing|islands|layer`.",
+            "title": "Agent 指定路径、层、线宽、过孔与分色",
+            "goal": "Inspect and measure actual copper. Reopen each copy to check opens, reference planes, timing, clearance and unintended changes.",
             "cli_sequence": [
-                "uv run agent-eda route-plan --path <OUT_DIR> --stackup JLC06161H-3313",
-                "uv run agent-eda pcb-route --path <OUT_DIR> --engine builtin --plan <WORK_DIR>/board-plan.json --stackup JLC06161H-3313",
-                "uv run agent-eda pcb-pour --path <OUT_DIR> --plan <WORK_DIR>/board-plan.json --split-power",
+                "uv run agent-eda draw-pcb --path <PLACED_COPY> --patch <STROKES_JSON> --out <OUT_DIR>",
+                "uv run agent-eda signal --path <OUT_DIR> --pin <REF.PIN> --views <NEW_VIEW_DIR>",
                 "uv run agent-eda pcb-inspect --path <OUT_DIR> --view aesthetics",
                 "uv run agent-eda pcb-inspect --path <OUT_DIR> --view timing",
             ],
-            "mcp_tools": ["eda_route_plan", "eda_pcb_route", "eda_pcb_inspect", "eda_pcb_patch", "eda_dsn_export", "eda_ses_import"],
-            "source_modules": ["pcb_router.py", "hs_router.py", "specctra_dsn.py", "pcb_inspector.py", "si_pi_engine.py"],
+            "mcp_tools": ["eda_pcb_audit", "eda_diff_revisions"],
+            "source_modules": ["signal_trace.py", "pcb_inspector.py", "board_views.py"],
         },
         {
             "phase": 4,
@@ -1601,27 +1593,26 @@ def build_agent_roadmap(
             "title": "再摆放丝印（Collision-Free Silkscreen Placement）",
             "goal": "Place designators AFTER routing & vias are locked so silkscreen cleanly avoids pads, routed vias, milled slots, and bodies (enforcing Rule #7 own-span attribution & Rule #8 yellow-arc kiss >=5 mil from copper pads).",
             "cli_sequence": [
-                "uv run agent-eda pcb-silk --path <OUT_DIR> --style on-body-tight",
+                "uv run agent-eda pcb-audit --path <OUT_DIR>",
             ],
-            "mcp_tools": ["eda_pcb_silk_align"],
+            "mcp_tools": ["eda_pcb_audit"],
             "source_modules": ["pcb_placer.py", "signoff_engine.py"],
         },
         {
             "phase": 5,
             "id": "PHASE_5_FINAL_LAYOUT_POUR_AND_SIGNOFF",
             "title": "最后再 Layout 终调、铺铜与量产签核（Final Layout Polish, Pour & Tapeout Sign-Off）",
-            "goal": "Visually inspect and run 6-gate / PI / 10-gate audits; if silkscreen or return-path issues appear, Agent micro-adjusts layout & re-runs silkscreen, synthesizes 4-layer pours & 24.2/12.1 mil GND stitch vias, runs native EasyEDA PCB-DRC & Gerber/BOM/CPL export, verifies 4-source S2.5+Gerber tapeout signoff, and exports C11 firmware handoff.",
+            "goal": "Visually inspect and run 6-gate / PI / 10-gate audits; if silkscreen or return-path issues appear, Agent micro-adjusts layout & re-runs silkscreen, checks copper and ground stitching against the verified stackup and fab limits, runs native EasyEDA PCB-DRC & Gerber/BOM/CPL export, verifies 4-source S2.5+Gerber tapeout signoff, and exports C11 firmware handoff.",
             "cli_sequence": [
-                "uv run agent-eda review --path <OUT_DIR> --out-dir <WORK_DIR>/review --html <WORK_DIR>/workbench.html --compact",
+                "uv run agent-eda diff --old <SRC> --new <OUT_DIR> --eco-md <WORK_DIR>/ECO.md",
                 "uv run agent-eda lens --path <OUT_DIR> --out <WORK_DIR>/lens.svg",
-                "uv run agent-eda pcb-pour --path <OUT_DIR>",
-                "uv run agent-eda ground-stitch --path <OUT_DIR>",
-                "uv run agent-eda signoff --path <OUT_DIR> --svg <WORK_DIR>/signoff_4layer.svg",
+                "uv run agent-eda pcb-audit --path <OUT_DIR> --include-eprj3-drc",
+                "uv run agent-eda signoff --path <OUT_DIR> --json",
                 "uv run agent-eda client-verify --path <OUT_DIR> --pcb-drc --export-fab <WORK_DIR>/fab --screenshot-dir <WORK_DIR>/shots",
                 "uv run agent-eda tapeout-signoff --path <OUT_DIR> --gerber <WORK_DIR>/fab/Gerber.zip --bom <WORK_DIR>/fab/BOM.csv --cpl <WORK_DIR>/fab/CPL.csv --require-full-fab",
                 "uv run agent-eda handoff --project-path <OUT_DIR> --out-dir <WORK_DIR>/handoff --project <board_slug>",
             ],
-            "mcp_tools": ["eda_review_snapshot", "eda_render_lens", "eda_pcb_pour_and_fanout", "eda_ground_stitch", "eda_signoff_production", "eda_client_verify", "eda_tapeout_signoff", "eda_export_handoff"],
+            "mcp_tools": ["eda_review_snapshot", "eda_render_lens", "eda_pcb_audit", "eda_signoff_production", "eda_client_verify", "eda_tapeout_signoff", "eda_export_handoff"],
             "source_modules": ["review_runner.py", "lens.py", "pcb_router.py", "signoff_engine.py", "pcb_audit.py", "tapeout_signoff.py", "ibom.py", "handoff.py", "diff_engine.py"],
         },
     ]
@@ -1670,6 +1661,14 @@ def build_agent_roadmap(
 
     out: dict[str, Any] = {
         "schema": "agent-eda-flow/roadmap/v1",
+        "default_workflow": "agent_authored",
+        "guide": "docs/AGENT_DRAWING.md",
+        "policy": "No automatic placement, routing, path search or optimization. Progress is diagnostic, not approval. CLI examples use fresh outputs. Native actions need authorization.",
+        "legacy_reference_only": {
+            "note": "For reading earlier board plans only. Keep generated power geometry out of manual edits.",
+            "split_plane_writer": "uv run agent-eda pcb-pour --path <OUT_DIR> --plan <WORK_DIR>/board-plan.json --split-power",
+            "inspection": "For older eda_pcb_inspect references use pcb-inspect --view power --no-split-preview",
+        },
         "runtime": runtime_identity(),
         "design_quality_profile": {
             "name": QUALITY_PROFILE,
@@ -1680,10 +1679,10 @@ def build_agent_roadmap(
         },
         "schematic_review": {
             "schematic_only": True,
-            "frame": {"paper": "A4-A3"},
+            "frame": {"paper": "A4", "zoneStroke": "SHORT_DASH"},
             "contract": "docs/DESIGN_QUALITY.md",
-            "physical_units": "Use schematic_units to assign each large device's physical pins to functional blocks and pages.",
-            "required_wires": "Use schematic_direct_links for local pin pairs that need actual physical wiring.",
+            "physical_units": "Use verified symbol units and physical pin maps.",
+            "required_wires": "Use explicit sch.wires with endpoints on measured pin tips.",
             "native_verify": "uv run agent-eda client-verify --path <CANDIDATE> --doc sch --no-rebuild-pours --netlist-out <NATIVE_NETLIST>",
         },
         "forbid_easyeda_native_autoplace": True,

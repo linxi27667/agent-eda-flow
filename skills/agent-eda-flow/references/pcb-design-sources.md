@@ -1,6 +1,6 @@
 # PCB 布局布线与签核来源指南
 
-核查日期 2026-12-08。用于 AgentEDA-Flow 的板级约束配置、`auto-layout` 策略和 `signoff` 评审。按眼前的设计问题查对应条目。具体如何把资料写进可执行约束，以及如何独立完成布局布线，见 [Agent PCB 设计与复核流程](pcb-design-workflow.md)。
+核查日期 2026-12-08（2026-12-27 自主画板对齐）。用于 AgentEDA-Flow 的自主板级约束配置、显式绘改决策与 `signoff` 评审（历史 `auto-layout` 策略仅作兼容参考，禁止代画）。自主绘改入口见 [自主绘改指南](../../../docs/AGENT_DRAWING.md)，历史工艺对照见 [Agent PCB 设计与复核流程](pcb-design-workflow.md)。
 
 ## Agent 怎样使用
 

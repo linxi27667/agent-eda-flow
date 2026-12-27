@@ -1796,8 +1796,8 @@
         <div class="welcome-box" id="welcomeBox">
           <div class="welcome-hero">
             <div class="hero-eyebrow" id="verPill">AgentEDA v4.0 · 本机引擎桥接 &amp; 立创库加速</div>
-            <div class="hero-title">立创库 1 秒直连桥 + 53 工具引擎传送门</div>
-            <div class="hero-sub">配对本机 AgentEDA Studio（127.0.0.1）即可开启立创官方库反向 RPC 加速与双向 .epro2 同步；复杂多页大板建议在 Studio 大屏或 IDE MCP 中完成，再用顶部「拉取工程」一键导回。</div>
+            <div class="hero-title">立创库 1 秒直连桥 + 自主绘改核验传送门</div>
+            <div class="hero-sub">插件定位为 Agent 的「精准可控的手 + 实时真实的眼」：配对本机 Studio（127.0.0.1）可开启立创官方库反向 RPC 加速、深度体检与 .epro2 副本同步；板级设计与几何落笔统一由 Agent 经 signal / draw-sch / draw-pcb 显式决策，严禁自动布局/自动布线。</div>
           </div>
 
           <div class="bridge-status-card" id="bridgeStatusCard">
@@ -1821,8 +1821,8 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">当前板 15 门禁 + PI 深度体检</span>
-                <span class="intent-sub" style="display:block;">导出 .epro2 进引擎全检（P1–P15 / 压降 / PinMux），点位号标红画布</span>
+                <span class="intent-name" style="display:block;">当前板深度体检（SCH 10 门禁 + PCB P1–P18 + PI）</span>
+                <span class="intent-sub" style="display:block;">导出 .epro2 副本进引擎只读全检（P1–P18 / 压降 / PinMux / 电源图），点位号标红画布</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1836,8 +1836,8 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">从当前原理图一键跑 4 层规则 PCB</span>
-                <span class="intent-sub" style="display:block;">零 LLM 依赖（纯自研多层 45° 规则布线）：规划 → 布局 → 布线 → 地孔 → 丝印 → 导回 PCB</span>
+                <span class="intent-name" style="display:block;">自主 PCB 绘改指引（signal + draw-pcb 显式落笔）</span>
+                <span class="intent-sub" style="display:block;">按宪章改用 signal 查网 + draw-pcb 在新副本显式落笔并重开验净（旧自动流水线已冻结）</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1851,8 +1851,8 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">规则驱动重排与纯自研多层 45° 重布</span>
-                <span class="intent-sub" style="display:block;">用 board-plan + 规则路由重布当前板并导回新版本（禁用原生自动布线）</span>
+                <span class="intent-name" style="display:block;">信号链路与未通端点排查（signal 绘改前置）</span>
+                <span class="intent-sub" style="display:block;">只读核查网表、串联支路与未通端点，输出显式 draw-pcb 方案（禁用自动重排/重布）</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1864,8 +1864,8 @@
                 </svg>
               </span>
               <span class="intent-main">
-                <span class="intent-name" style="display:block;">轻量 2 层演示板联调（Carbon-A4 闭环）</span>
-                <span class="intent-sub" style="display:block;">经引擎跑通原理图 → 规则布局 → 布线 → 0-DRC 导回联调</span>
+                <span class="intent-name" style="display:block;">自主原理图/PCB 显式绘改规范（draw-sch / draw-pcb）</span>
+                <span class="intent-sub" style="display:block;">按真实引脚 → draw-sch 探针与紧凑中文 A4 副本 → sch-audit 验净 → draw-pcb 显式落笔</span>
               </span>
               <svg class="intent-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </button>
@@ -1919,10 +1919,10 @@
           </div>
         </div>
         <div class="composer-card">
-          <textarea id="chatInput" placeholder="输入局部修改或轻量建板指令（复杂多页大板建议在 Studio 大屏运行后点「拉取工程」导回）..."></textarea>
+          <textarea id="chatInput" placeholder="输入查板事实、信号追查或显式修改需求（遵循 signal / draw-sch / draw-pcb，禁用自动布局/自动布线）..."></textarea>
           <div class="composer-bar">
             <div class="auto-toggles-row">
-              <label class="auto-toggle" title="引擎生成/重布完成后自动导出 .epro2 并导入嘉立创打开">
+              <label class="auto-toggle" title="引擎生成新副本后自动导出 .epro2 并以新工程导入嘉立创打开（不覆盖源工程）">
                 <input type="checkbox" id="chkAutoImport" checked />
                 <span>编完自动导回</span>
               </label>
@@ -2151,7 +2151,7 @@
         <div class="card">
           <div>
             <div class="card-title">画布操作回退中心</div>
-            <div class="card-sub">每次布局、贴脚、布线与修复都会自动记录快照，支持逐级回退或一键还原至操作前状态。</div>
+            <div class="card-sub">每次画布显式微修与工艺操作都会自动记录快照，支持逐级回退或一键还原至操作前状态。</div>
           </div>
           <div class="btn-row">
             <button class="btn primary" id="btnHistUndoLast" type="button" disabled>撤回最近一步</button>
@@ -2168,7 +2168,7 @@
               <polyline points="12 7 12 12 15 15"></polyline>
             </svg>
             <div>暂无画布修改记录</div>
-            <div style="font-size:11px;color:var(--aef-ink-4);">当你执行布局、去耦贴脚、扇出、布线或工艺修复后，每一步都会自动出现在这里支持回退。</div>
+            <div style="font-size:11px;color:var(--aef-ink-4);">当你执行微孔修复、丝印扶正、禁铺区或排针标脚等画布操作后，每一步都会自动出现在这里支持回退。</div>
           </div>
         </div>
         <div class="author-line">Jeason Liu · @linxi27667 · MIT</div>
@@ -2211,7 +2211,7 @@
           <label for="cfgModel">模型名 (Model)</label>
           <input id="cfgModel" type="text" placeholder="deepseek-chat" />
         </div>
-        <div class="notice">直连模式仅提供离线审计与微修复，无法调用 Carbon-A4 原理图编译器与规则布线引擎；推荐使用「本机引擎」。</div>
+        <div class="notice">直连模式仅提供离线审计与局域微修复；如需立创官方库反向 RPC 加速、深度体检与 .epro2 副本同步，请使用「本机引擎桥接」。</div>
       </div>
 
       <div id="proxyFields" style="display:flex;flex-direction:column;gap:9px;">
@@ -2251,7 +2251,7 @@
             <input id="cfgProxyModel" type="text" placeholder="留空则跟随 Studio" />
           </div>
         </div>
-        <div class="notice">连接本机 Python 引擎驱动 53 个确定性工具（Carbon-A4 原理图、规则布局、纯自研多层 45° 规则布线、P1–P15 审计与原生 DRC），支持双向 `.epro2` 同步。</div>
+        <div class="notice">连接本机 Studio（127.0.0.1）启用立创官方库反向 RPC 加速、P1–P18 深度体检、原生 DRC 闭环与双向 .epro2 副本同步；自主绘改统一走 signal / draw-sch / draw-pcb（遵循宪章，禁用自动布局/自动布线）。</div>
       </div>
 
       <details class="setup-wizard" id="setupWizardDetails">

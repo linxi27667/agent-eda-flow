@@ -137,6 +137,7 @@ class PcbPatch:
     fab_rules: dict[str, float] | None = None
     net_attributes: dict[str, dict[str, Any]] = field(default_factory=dict)
     preserve_manual_net_attrs: bool = True
+    authored_only: bool = False  # Manual edits leave silkscreen, layer activation and fab rules alone.
 
 
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
@@ -821,14 +822,16 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         if ckey and ckey in rec_by_id:
             t0, rt0, rid0, cbody = rec_by_id[ckey]
             nb = dict(cbody)
-            nb["x"] = round(pupd.x, 3)
-            nb["y"] = round(pupd.y, 3)
-            nb["angle"] = round(pupd.angle % 360.0, 2)
+            # Authored edits already quantized the requested fields. Preserve
+            # the full source precision for a rotation-only or move-only edit.
+            nb["x"] = pupd.x if patch.authored_only else round(pupd.x, 3)
+            nb["y"] = pupd.y if patch.authored_only else round(pupd.y, 3)
+            nb["angle"] = pupd.angle if patch.authored_only else round(pupd.angle % 360.0, 2)
             nb["layerId"] = int(pupd.layer_id)
             rec_by_id[ckey] = (t0, rt0, rid0, nb)
 
         akey = des_to_attr_key.get(des)
-        if akey and akey in rec_by_id:
+        if not patch.authored_only and akey and akey in rec_by_id:
             t1, rt1, rid1, abody = rec_by_id[akey]
             nab = dict(abody)
             nab["x"] = round(pupd.silk_x if pupd.silk_x is not None else pupd.x, 3)
@@ -989,6 +992,8 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             attr_spec,
             preserve_manual=bool(patch.preserve_manual_net_attrs),
         )
+        if patch.authored_only:
+            merged_body = {**(body_old or {}), "specialColor": merged_body["specialColor"]}
         rec_by_id[target_key] = (t_old, rt_old, rid_old, merged_body)
 
     # Append new REGION, TRACK (`LINE`), VIA, and POUR records
@@ -1209,7 +1214,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         for x in (*patch.tracks, *patch.pours)
         if 15 <= int(x.layer_id) <= 46
     }
-    if used_inner_lids:
+    if used_inner_lids and not patch.authored_only:
         for k_lay in filtered_ids:
             _rt_l, rtype_l, _rid_l, body_l = rec_by_id[k_lay]
             if rtype_l == "LAYER" and isinstance(body_l, dict):
@@ -1224,7 +1229,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
     has_inner_pours = any(15 <= int(pr.layer_id) <= 46 for pr in patch.pours)
     has_6plus_copper = len(used_inner_lids) >= 3 or any(lid >= 17 for lid in used_inner_lids)
     fr_sync = dict(patch.fab_rules or {})
-    if has_6plus_copper and not fr_sync:
+    if has_6plus_copper and not fr_sync and not patch.authored_only:
         fr_sync = {
             "copper_clearance_mil": 4.5,
             "min_track_mil": 4.5,

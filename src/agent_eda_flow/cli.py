@@ -107,9 +107,34 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="agent-eda",
-        description="AI-native EasyEDA Pro (.eprj3-first) full-stack EDA platform: schematic, SA placement, pure in-house N-layer BGA/HS 45-deg Steiner A* routing, pour/fanout, physics/ESD, JLCPCB BOM, iBOM, 17-gate PCB auditor, PR diff & MCU handoff",
+        description="Agent-authored EasyEDA Pro design: signal, draw-sch and draw-pcb. See docs/AGENT_DRAWING.md for verification and sign-off.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sig = sub.add_parser("signal", help="Read a local signal across series parts and branches, from circuit data or a project")
+    sig.add_argument("--path", type=Path, required=True, help="Electrical topology JSON, bundle directory or single-board EasyEDA project")
+    start = sig.add_mutually_exclusive_group(required=True)
+    start.add_argument("--net", help="Exact net name")
+    start.add_argument("--pin", help="Physical REF.PIN")
+    sig.add_argument("--hops", type=int, default=3, help="Maximum passive crossings (0..8)")
+    sig.add_argument("--limit", type=int, default=32, help="Max terminals listed per net (1..512, default 32)")
+    sig.add_argument("--views", type=Path, help="Fresh external directory for schematic geometry SVG and/or PCB detail PNG")
+    sig.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
+    sch = sub.add_parser("draw-sch", help="Probe pins or write only authored schematic geometry (sheet units, +Y up)")
+    sch.add_argument("--design", type=Path, required=True, help="Explicit design.json (parts, sch.place, sch.wires)")
+    mode = sch.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--geometry", action="store_true", help="Return local and placed pin tips without building")
+    mode.add_argument("--out", type=Path, help="New candidate directory")
+    sch_base = sch.add_mutually_exclusive_group()
+    sch_base.add_argument("--base", type=Path, help="Reject any change to an earlier schematic's BOM and pin nets")
+    sch_base.add_argument("--extend-base", type=Path, help="Require all earlier BOM/pin nets to stay unchanged while allowing new sheets/parts")
+    sch.add_argument("--live", action="store_true", help="Permit real SYS_LIB client access for ic parts")
+    sch.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
+    board = sub.add_parser("draw-pcb", help="Apply exact mil placements, angles, lines, vias and colors to a new copy")
+    board.add_argument("--path", type=Path, required=True, help="Single-board .eprj3 project directory")
+    board.add_argument("--patch", type=Path, required=True, help="Manual actions JSON (see docs/AGENT_DRAWING.md)")
+    board.add_argument("--out", type=Path, required=True, help="New directory outside the input")
+    board.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
 
     p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11 & work root")
     p_det.add_argument("--json", action="store_true")
@@ -616,6 +641,29 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--no-browser", action="store_true", help="Do not launch browser automatically")
 
     args = parser.parse_args(argv)
+
+    if args.cmd in {"signal", "draw-sch", "draw-pcb"}:
+        from .manual_design import draw_pcb, draw_schematic
+        from .signal_trace import trace_signal
+
+        try:
+            if args.cmd == "signal":
+                data = trace_signal(
+                    args.path, net=args.net, pin=args.pin, hops=args.hops, limit=args.limit, views=args.views
+                )
+            elif args.cmd == "draw-sch":
+                data = draw_schematic(
+                    args.design, args.out, base=args.base, extend_base=args.extend_base, live=args.live
+                )
+            else:
+                data = draw_pcb(args.path, json.loads(args.patch.read_text(encoding="utf-8-sig")), args.out)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+            print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        if "canvas" in data and (not data["canvas"]["delivery_ready"] or any(data["erc"].values())):
+            return 1
+        return 0
 
     if args.cmd == "detect":
         env = detect_host_env()

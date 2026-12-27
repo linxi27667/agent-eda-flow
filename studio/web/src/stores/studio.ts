@@ -198,7 +198,7 @@ export const useStudioStore = defineStore("studio", {
       try {
         const res = await studioApi.setMode(this.activeProjectId, mode);
         this.session = { ...this.session, copilotMode: res.copilot_mode || mode };
-        this.showToast(mode === "free" ? "已切换：自由协驾（薄编排解放强模型）" : "已切换：严审把关（分阶段确认门）");
+        this.showToast(mode === "free" ? "已切换：自由协驾（Agent 自主绘改 · 禁用自动布线）" : "已切换：严审把关（分阶段确认门）");
       } catch (err: any) {
         this.errorBanner = String(err?.message || err);
       }

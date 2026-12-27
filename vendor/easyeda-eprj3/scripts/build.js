@@ -820,7 +820,7 @@ function main() {
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     em.addLines([E.schTextLine({
-      x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? 8 : 20),
+      x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? (design.frame?.zoneTitleInset ?? 8) : 20),
       value: b.title, fontSize: carbonZones ? (bw < 280 ? 11 : ((solidZone || tightZone) ? 13 : 15)) : 14,
       ...(carbonZones ? { color: '#AA00AA', fontWeight: true, align: 'LEFT_TOP' } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()

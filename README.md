@@ -1,5 +1,7 @@
 # AgentEDA-Flow（`agent-eda-flow`）
 
+**画板从 [Agent 自主绘改](docs/AGENT_DRAWING.md) 开始。** 先追实际引脚，再由 Agent 指定位置、折点和过孔。以下历版案例和功能列表作为兼容资料，不用自动布局、寻路、布线和优化代画。
+
 > **先看检查范围。** `review` 汇总设计检查和四阶签核。`auto-layout` 只说明布局布线，`workflow-check` 只说明进度。`tapeout-signoff --require-full-fab` 缺证据返回 `2`，发现硬错误返回 `1`。离线通过和 SPICE 文件生成都不提供投板授权。外部光绘检查需安装 `geometry`。见 [W2 实铜验证和局部对照图](docs/W02_ARTWORK_LVS.md) 与 [W0、W1 基线](docs/W01_VERIFICATION.md)。 [W3 原生制造包与放行复核](docs/W03_NATIVE_VERIFICATION.md)、[W4 有指标 SPICE 仿真](docs/W04_SPICE_VERIFICATION.md)、[W5 多候选优化对照](docs/W05_CANDIDATE_OPTIMIZER.md) 与 [W6 可复用模块契约](docs/W06_MODULE_CONTRACTS.md) 分别记录原生包、仿真、候选优化与模块契约验收。
 
 > 参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（CLI / SDK / MCP）** ｜ 协议：**MIT 开源**  
@@ -24,28 +26,13 @@
 
 ---
 
-## 零、全链路路径总图与代码结构地图（Agent 编码与画板第一入口）
+## 零、绘改入口与代码地图
 
-> 完整模块分层、常见改码对照表与双模式细节见 [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md)。
-
-```mermaid
-flowchart TD
-    A[AI Agent 接手任务<br/>调 agent-eda roadmap --path PROJ / workflow-check] --> B{有无知识库?}
-    B -- 有知识库 --> KB[读知识库 + skills/agent-eda-flow/SKILL.md<br/>与 16 篇实战手册]
-    B -- 无知识库 --> NO_KB[全权按本项目 AGENTS.md + docs/AGENT_PATH_MAP.md<br/>+ design-spec.md / board-plan.json]
-    KB --> C{先查项目进度?}
-    NO_KB --> C
-    C -- 从零开始 --> P0[Phase 0 · 查脚与叠层<br/>init / spec-check / lcsc-pins / impedance] --> P1[Phase 1 · 先画原理图与自愈<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-drc]
-    C -- 已有原理图 --> R1[读现有原理图并只读体检<br/>pinmux-check / audit / physics -> 直接画板!]
-    C -- 已有半成品PCB --> RS[按 recommended_next_command 直入当前阶段]
-    P1 --> P2
-    R1 --> P2
-    RS --> P2
-    P2[Phase 2 · 再根据规则 Layout<br/>plan-init -> pin-swap -> board-plan -> pcb-place --plan -> crystal-macro/clone -> keepout-gen<br/>⛔ 严禁嘉立创自带自动布局]
-    P2 --> P3[Phase 3 · 再根据规则布线<br/>route-plan -> pcb-route --engine builtin / freerouting / hybrid<br/>前置内电扇出 + 逃逸 + PathFinder + 7.5mil救援 + 135°等长<br/>⛔ 严禁嘉立创自带自动布线]
-    P3 --> P4[Phase 4 · 再摆放丝印<br/>pcb-silk --style on-body-tight<br/>避焊盘/过孔/铣槽/本体 · Rule#7禁骑邻头 · Rule#8 >=5mil]
-    P4 --> P5[Phase 5 · 最后再 Layout 终调、铺铜与签核<br/>review/lens/signoff 复查 -> 局部微调Layout与重排丝印 -> pcb-pour/ground-stitch -> 原生pcb-drc -> tapeout-signoff -> C11 handoff]
-```
+| 目标 | 入口 | 源码 |
+| --- | --- | --- |
+| 追引脚、跨网串联与支路 | `signal --path INPUT --pin REF.PIN` | `signal_trace.py` |
+| 探原理图脚尖，手工落笔 | `draw-sch --design design.json --geometry` 或 `--out NEW` | `manual_design.py` |
+| 手工移动、转角、线段、通孔与分色 | `draw-pcb --path SRC --patch actions.json --out NEW` | `manual_design.py`、`pcb_writer.py` |
 
 ### 源码 6 阶段模块路由（给修改/扩展本仓代码的 Agent 看）
 
