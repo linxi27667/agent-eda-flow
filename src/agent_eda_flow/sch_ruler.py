@@ -1931,71 +1931,99 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 fallback_bar_x: int | None = None
                 fallback_flag: tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]] | None = None
 
-                for cand_dx in (20, 30, 40, 50, 60, 70):
-                    cx_bar = _snap(x_pin + sx * cand_dx, grid)
-                    if not _bar_segments_ok(cx_bar):
-                        continue
-                    # Prepend bar + pin-stub segments into full_pts so `_flag_slot_clear` validates the entire escape path!
-                    bar_prefix: list[tuple[int | float, int | float]] = []
-                    if len(cpns) >= 2:
-                        bar_prefix = [(cx_bar, y_lo), (cx_bar, y_hi)]
-                    flag_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
-                    if pref_dir == "up" or (fkind == "up" and not has_above):
-                        for step in (20, 30, 40, 50, 60):
-                            fy = _ceil_grid(max(y_hi + step, ic_body[3] + 20 if not has_above else y_hi + step), grid)
-                            flag_cands.append(((cx_bar, fy), [(cx_bar, y_hi), (cx_bar, fy)]))
-                    if pref_dir == "down" or (fkind == "down" and not has_below):
-                        for step in (20, 30, 40, 50, 60):
-                            fy = _floor_grid(min(y_lo - step, ic_body[1] - 20 if not has_below else y_lo - step), grid)
-                            flag_cands.append(((cx_bar, fy), [(cx_bar, y_lo), (cx_bar, fy)]))
-                    if fkind == "down" and not has_above and has_below:
-                        for top_clr in (40, 50, 60, 70):
-                            fy = _ceil_grid(max(y_hi + top_clr, ic_body[3] + 30), grid)
-                            fx = _snap(cx_bar + sx * 20, grid)
-                            flag_cands.append(((fx, fy), [(cx_bar, y_hi), (cx_bar, fy), (fx, fy)]))
-                    if fkind == "up" and not has_below and has_above:
-                        for bot_clr in (40, 50, 60, 70):
-                            fy = _floor_grid(min(y_lo - bot_clr, ic_body[1] - 30), grid)
-                            fx = _snap(cx_bar + sx * 20, grid)
-                            flag_cands.append(((fx, fy), [(cx_bar, y_lo), (cx_bar, fy), (fx, fy)]))
-                    for y_esc in (
-                        _floor_grid(min(dvb[1], ic_body[1]) - 30, grid),
-                        _floor_grid(min(dvb[1], ic_body[1]) - 50, grid),
-                        _floor_grid(min(dvb[1], ic_body[1]) - 70, grid),
-                    ):
-                        for jx in (0, 20, 30, 40, -20):
-                            fx = _snap(cx_bar + sx * jx, grid)
-                            pts = [(cx_bar, y_lo), (cx_bar, y_esc)] if jx == 0 else [(cx_bar, y_lo), (cx_bar, y_esc), (fx, y_esc)]
-                            flag_cands.append(((fx, y_esc), pts))
-                    for y_esc in (
-                        _ceil_grid(max(dvb[3], ic_body[3]) + 30, grid),
-                        _ceil_grid(max(dvb[3], ic_body[3]) + 50, grid),
-                        _ceil_grid(max(dvb[3], ic_body[3]) + 70, grid),
-                    ):
-                        for jx in (0, 20, 30, 40, -20):
-                            fx = _snap(cx_bar + sx * jx, grid)
-                            pts = [(cx_bar, y_hi), (cx_bar, y_esc)] if jx == 0 else [(cx_bar, y_hi), (cx_bar, y_esc), (fx, y_esc)]
-                            flag_cands.append(((fx, y_esc), pts))
-                    exit_y = y_hi if fkind == "up" else y_lo
-                    dy_f = 20 if fkind == "up" else -20
-                    for ext in (20, 30, 40, 60, 80, 100, 120):
-                        fx = _snap(cx_bar + sx * ext, grid)
-                        flag_cands.append(((fx, exit_y + dy_f), [(cx_bar, exit_y), (fx, exit_y), (fx, exit_y + dy_f)]))
-                        flag_cands.append(((fx, exit_y), [(cx_bar, exit_y), (fx, exit_y)]))
+                # Try preferred-direction flag placements across all cand_dx before falling back
+                # to opposite-direction or horizontal-extension placements (so explicit `rail_dirs`
+                # isn't preempted by an opposite-direction fallback at smaller cand_dx).
+                pass_modes = ("preferred", "fallback") if pref_dir in ("up", "down") else ("all",)
+                for pass_mode in pass_modes:
+                    for cand_dx in (20, 30, 40, 50, 60, 70, 80):
+                        cx_bar = _snap(x_pin + sx * cand_dx, grid)
+                        if not _bar_segments_ok(cx_bar):
+                            continue
+                        # Prepend bar + pin-stub segments into full_pts so `_flag_slot_clear` validates the entire escape path!
+                        bar_prefix: list[tuple[int | float, int | float]] = []
+                        if len(cpns) >= 2:
+                            bar_prefix = [(cx_bar, y_lo), (cx_bar, y_hi)]
+                        pref_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
+                        other_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
+                        if fkind == "down" and (pref_dir == "up" or (not has_above and has_below)):
+                            target_list = pref_cands if pref_dir == "up" else other_cands
+                            for top_clr in (40, 50, 60, 70):
+                                fy = _ceil_grid(max(y_hi + top_clr, ic_body[3] + 30), grid)
+                                fx = _snap(cx_bar + sx * 20, grid)
+                                target_list.append(((fx, fy), [(cx_bar, y_hi), (cx_bar, fy), (fx, fy)]))
+                        if fkind == "up" and (pref_dir == "down" or (not has_below and has_above)):
+                            target_list = pref_cands if pref_dir == "down" else other_cands
+                            for bot_clr in (40, 50, 60, 70):
+                                fy = _floor_grid(min(y_lo - bot_clr, ic_body[1] - 30), grid)
+                                fx = _snap(cx_bar + sx * 20, grid)
+                                target_list.append(((fx, fy), [(cx_bar, y_lo), (cx_bar, fy), (fx, fy)]))
+                        if (pref_dir == "up" and fkind == "up") or (fkind == "up" and not has_above and pref_dir != "down"):
+                            target_list = pref_cands if pref_dir == "up" else other_cands
+                            for step in (20, 30, 40, 50, 60):
+                                fy = _ceil_grid(max(y_hi + step, ic_body[3] + 20 if not has_above else y_hi + step), grid)
+                                target_list.append(((cx_bar, fy), [(cx_bar, y_hi), (cx_bar, fy)]))
+                        if (pref_dir == "down" and fkind == "down") or (fkind == "down" and not has_below and pref_dir != "up"):
+                            target_list = pref_cands if pref_dir == "down" else other_cands
+                            for step in (20, 30, 40, 50, 60):
+                                fy = _floor_grid(min(y_lo - step, ic_body[1] - 20 if not has_below else y_lo - step), grid)
+                                target_list.append(((cx_bar, fy), [(cx_bar, y_lo), (cx_bar, fy)]))
+                        _up_esc_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
+                        for y_esc in (
+                            _ceil_grid(max(dvb[3], ic_body[3]) + 30, grid),
+                            _ceil_grid(max(dvb[3], ic_body[3]) + 50, grid),
+                            _ceil_grid(max(dvb[3], ic_body[3]) + 70, grid),
+                        ):
+                            for jx in (20, 30, 40, 0, -20) if fkind == "down" else (0, 20, 30, 40, -20):
+                                fx = _snap(cx_bar + sx * jx, grid)
+                                pts = [(cx_bar, y_hi), (cx_bar, y_esc)] if jx == 0 else [(cx_bar, y_hi), (cx_bar, y_esc), (fx, y_esc)]
+                                _up_esc_cands.append(((fx, y_esc), pts))
+                        _dn_esc_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
+                        for y_esc in (
+                            _floor_grid(min(dvb[1], ic_body[1]) - 30, grid),
+                            _floor_grid(min(dvb[1], ic_body[1]) - 50, grid),
+                            _floor_grid(min(dvb[1], ic_body[1]) - 70, grid),
+                        ):
+                            for jx in (20, 30, 40, 0, -20) if fkind == "up" else (0, 20, 30, 40, -20):
+                                fx = _snap(cx_bar + sx * jx, grid)
+                                pts = [(cx_bar, y_lo), (cx_bar, y_esc)] if jx == 0 else [(cx_bar, y_lo), (cx_bar, y_esc), (fx, y_esc)]
+                                _dn_esc_cands.append(((fx, y_esc), pts))
+                        if pref_dir == "up":
+                            pref_cands.extend(_up_esc_cands)
+                            other_cands.extend(_dn_esc_cands)
+                        elif pref_dir == "down":
+                            pref_cands.extend(_dn_esc_cands)
+                            other_cands.extend(_up_esc_cands)
+                        else:
+                            other_cands.extend(_dn_esc_cands)
+                            other_cands.extend(_up_esc_cands)
+                        exit_y = y_hi if fkind == "up" else y_lo
+                        dy_f = 20 if fkind == "up" else -20
+                        for ext in (20, 30, 40, 60, 80, 100, 120):
+                            fx = _snap(cx_bar + sx * ext, grid)
+                            other_cands.append(((fx, exit_y + dy_f), [(cx_bar, exit_y), (fx, exit_y), (fx, exit_y + dy_f)]))
+                            other_cands.append(((fx, exit_y), [(cx_bar, exit_y), (fx, exit_y)]))
 
-                    for cand in flag_cands:
-                        (fx, fy), fpts = cand
-                        check_pts = [*bar_prefix, *fpts] if bar_prefix else fpts
-                        if _flag_slot_clear(draft, ctx.geoms, rnet, fx, fy, fkind, check_pts):
-                            chosen_bar_x = cx_bar
-                            chosen_flag = cand
+                        flag_cands = (
+                            pref_cands
+                            if pass_mode == "preferred"
+                            else (other_cands if pass_mode == "fallback" else [*pref_cands, *other_cands])
+                        )
+                        for cand in flag_cands:
+                            (fx, fy), fpts = cand
+                            check_pts = [*bar_prefix, *fpts] if bar_prefix else fpts
+                            if _flag_slot_clear(draft, ctx.geoms, rnet, fx, fy, fkind, check_pts):
+                                chosen_bar_x = cx_bar
+                                chosen_flag = cand
+                                break
+                            if fallback_flag is None:
+                                hb, lb, pz, fpts_obs, fwires = _collect_block_obstacles(draft, ctx.geoms, rnet)
+                                ok_fb, _c_fb = _eval_path_cost(check_pts, hb, lb, pz, fpts_obs, fwires)
+                                if ok_fb:
+                                    fallback_bar_x = cx_bar
+                                    fallback_flag = cand
+                        if chosen_bar_x is not None:
                             break
-                        if fallback_flag is None:
-                            hb, lb, pz, fpts_obs, fwires = _collect_block_obstacles(draft, ctx.geoms, rnet)
-                            ok_fb, _c_fb = _eval_path_cost(check_pts, hb, lb, pz, fpts_obs, fwires)
-                            if ok_fb:
-                                fallback_bar_x = cx_bar
-                                fallback_flag = cand
                     if chosen_bar_x is not None:
                         break
 
@@ -2988,6 +3016,8 @@ def compose_schematic_design(
         design["sheetNames"] = sheet_names
     if spec.get("board"):
         design["board"] = copy.deepcopy(spec["board"])
+    if spec.get("pcb"):
+        design["pcb"] = copy.deepcopy(spec["pcb"])
 
     stats = {
         "sheets": sheets,

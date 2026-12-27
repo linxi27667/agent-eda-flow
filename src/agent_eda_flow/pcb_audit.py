@@ -117,17 +117,73 @@ def detect_isolated_domains(pcb: ParsedPcb) -> dict[str, set[str]]:
         if dom is not None:
             domains.setdefault(dom, set()).add(net)
 
-    # Secondary propagation 1: component-level propagation for pure isolated-domain components
-    # (e.g. isolated CAN/RS-485 transceivers like TCAN1044/TJA1051, field-side TVS, termination resistors,
-    # and connectors that have isolated-domain power/GND pins and ZERO primary power/GND/MCU pins).
-    # Galvanic barrier parts (ISO7721/ISO1042/B0505S/EL357N) touch BOTH primary and isolated power/GND
-    # and are strictly excluded from propagating across the barrier.
+    # Secondary propagation 1: merge isolated sub-domains that share a pure non-barrier
+    # isolated component (e.g., an isolated RS-485/CAN transceiver powered by `5V_ISO`/`GND_ISO`
+    # while driving `RS485_*_ISO`/`CAN_*_ISO` — all share the same galvanic island, whereas truly
+    # separate islands with independent `GND_ISO_CAN` vs `GND_ISO_485` have no shared non-barrier IC).
+    # Then propagate unlabeled field-side bus nets on single-domain pure-isolated components.
     if domains:
         iso_net_map: dict[str, str] = {n.upper(): dom for dom, ns in domains.items() for n in ns}
         _primary_seed_re = re.compile(
-            r"^(?:GND|DGND|PGND|VSS|DVSS|AGND|GNDA|VSSA|AVSS|V(?:CC|DD|BUS|BAT|IN|PP|OUT)\w*|MCU_\w*|\+\d+V\w*)$",
+            r"^(?:GND|DGND|PGND|VSS|DVSS|AGND|GNDA|VSSA|AVSS|V(?:CC|DD|BUS|BAT|IN|PP|OUT)\w*|MCU_\w*|"
+            r"\+?\d+V\d*(?:_(?:SYS|MAIN|PRI|IN|OUT|BUCK|LDO|REG|MCU|DIG|ANA))?)$",
             re.IGNORECASE,
         )
+        _barrier_part_re = re.compile(
+            r"(?:ISO77|ISO1042|ISO67|ADUM|SI86|CA-?IS|NSI8|EL357|PC817|TLP\d|B0505|B1205|SN6501|OPTO|XFMR)",
+            re.IGNORECASE,
+        )
+
+        # Union-Find merge for isolated tags sharing a non-barrier, zero-primary-seed component
+        dom_parent: dict[str, str] = {d: d for d in domains}
+
+        def _uf_find(d: str) -> str:
+            while dom_parent[d] != d:
+                dom_parent[d] = dom_parent[dom_parent[d]]
+                d = dom_parent[d]
+            return d
+
+        def _uf_union(a: str, b: str) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra == rb:
+                return
+            if ra == "ISO":
+                dom_parent[rb] = ra
+            elif rb == "ISO":
+                dom_parent[ra] = rb
+            elif ra < rb:
+                dom_parent[rb] = ra
+            else:
+                dom_parent[ra] = rb
+
+        for comp in pcb.components.values():
+            comp_nets = [p.net for p in comp.pads if p.net]
+            if not comp_nets:
+                continue
+            touched_iso = sorted({iso_net_map[n.upper()] for n in comp_nets if n.upper() in iso_net_map})
+            if len(touched_iso) < 2:
+                continue
+            has_primary_seed = any(
+                n.upper() not in iso_net_map and bool(_primary_seed_re.match(n.strip()))
+                for n in comp_nets
+            )
+            if has_primary_seed:
+                continue
+            part_hint = " ".join(
+                str(getattr(comp, k, "") or "") for k in ("mpn", "value", "footprint_name", "designator")
+            )
+            if _barrier_part_re.search(part_hint):
+                continue
+            base_d = touched_iso[0]
+            for other_d in touched_iso[1:]:
+                _uf_union(base_d, other_d)
+
+        merged_domains: dict[str, set[str]] = {}
+        for dom, ns in domains.items():
+            merged_domains.setdefault(_uf_find(dom), set()).update(ns)
+        domains = merged_domains
+        iso_net_map = {n.upper(): dom for dom, ns in domains.items() for n in ns}
+
         changed_dom = True
         while changed_dom:
             changed_dom = False
@@ -156,10 +212,11 @@ def detect_isolated_domains(pcb: ParsedPcb) -> dict[str, set[str]]:
     # on isolated terminal blocks/TVS/chokes) whose pads ALL sit strictly inside a single
     # isolated domain's pour polygon(s) physically belongs to that isolated domain, not PRIMARY.
     if domains:
+        iso_net_lookup: dict[str, str] = {n.upper(): dom for dom, ns in domains.items() for n in ns}
         iso_pours_by_dom: dict[str, list[list[tuple[float, float]]]] = {}
         for pr in (*pcb.pours, *getattr(pcb, "fills", ())):
-            dom = classify_isolated_domain(pr.net)
-            if dom is not None:
+            dom = iso_net_lookup.get((pr.net or "").strip().upper()) or classify_isolated_domain(pr.net)
+            if dom is not None and dom in domains:
                 ppoly = _pour_polygon_or_rect(pr)
                 if ppoly:
                     iso_pours_by_dom.setdefault(dom, []).append(ppoly)
@@ -1089,7 +1146,13 @@ def audit_pcb_geometry(
         def _dom_for_net(net_s: str) -> str:
             return iso_net_to_domain.get((net_s or "").strip().upper(), "PRIMARY")
 
+        # Identify galvanic bridge components (touching >= 2 domains, e.g. B0505S / ISO7721 / EL357N)
+        # so tracks launching out of a bridge pad away from the barrier are clipped at the pad circle
+        # rather than falsely measured from the pad center against a sibling pad on the same package.
+        bridge_pads_by_layer_net: dict[tuple[int, str], list[tuple[float, float, float]]] = {}
         for comp in pcb.components.values():
+            comp_doms = {_dom_for_net(pad.net) for pad in comp.pads if pad.net}
+            is_bridge = len(comp_doms) >= 2
             for pad in comp.pads:
                 if not pad.net:
                     continue
@@ -1099,6 +1162,34 @@ def audit_pcb_geometry(
                 lbl = f"{comp.designator}.{pad.num}({pad.net})"
                 for lid_p in (all_cu_iso if pad.layer_id == 12 else {pad.layer_id}):
                     dom_prims.setdefault((int(lid_p), dom), []).append(("pt", lbl, bb, (pad.x, pad.y, rad), comp.designator))
+                    if is_bridge:
+                        bridge_pads_by_layer_net.setdefault((int(lid_p), pad.net), []).append((pad.x, pad.y, rad))
+
+        def _clip_seg_at_bridge_pad(
+            x1: float, y1: float, x2: float, y2: float, px: float, py: float, r: float
+        ) -> tuple[float, float, float, float] | None:
+            d1 = math.hypot(x1 - px, y1 - py)
+            d2 = math.hypot(x2 - px, y2 - py)
+            if d1 <= r and d2 <= r:
+                return None
+            if d1 >= r and d2 >= r:
+                return (x1, y1, x2, y2)
+            dx, dy = x2 - x1, y2 - y1
+            a_q = dx * dx + dy * dy
+            if a_q <= 1e-9:
+                return None
+            fx, fy = x1 - px, y1 - py
+            b_q = 2.0 * (fx * dx + fy * dy)
+            c_q = fx * fx + fy * fy - r * r
+            disc = max(0.0, b_q * b_q - 4.0 * a_q * c_q)
+            sd = math.sqrt(disc)
+            if d1 < r:
+                t = (-b_q + sd) / (2.0 * a_q)
+                t = max(0.0, min(1.0, t))
+                return (x1 + t * dx, y1 + t * dy, x2, y2)
+            t = (-b_q - sd) / (2.0 * a_q)
+            t = max(0.0, min(1.0, t))
+            return (x1, y1, x1 + t * dx, y1 + t * dy)
 
         for v_i in (*pcb.vias, *pcb.footprint_vias):
             if not v_i.net:
@@ -1115,9 +1206,19 @@ def audit_pcb_geometry(
                 continue
             dom = _dom_for_net(tr.net)
             hw = tr.width * 0.5
-            bb = (min(tr.x1, tr.x2) - hw, min(tr.y1, tr.y2) - hw, max(tr.x1, tr.x2) + hw, max(tr.y1, tr.y2) + hw)
+            sx1, sy1, sx2, sy2 = tr.x1, tr.y1, tr.x2, tr.y2
+            clipped_away = False
+            for bpx, bpy, bpr in bridge_pads_by_layer_net.get((int(tr.layer_id), tr.net), ()):
+                clipped = _clip_seg_at_bridge_pad(sx1, sy1, sx2, sy2, bpx, bpy, bpr)
+                if clipped is None:
+                    clipped_away = True
+                    break
+                sx1, sy1, sx2, sy2 = clipped
+            if clipped_away:
+                continue
+            bb = (min(sx1, sx2) - hw, min(sy1, sy2) - hw, max(sx1, sx2) + hw, max(sy1, sy2) + hw)
             lbl = f"Track({tr.net},L{tr.layer_id})"
-            dom_prims.setdefault((int(tr.layer_id), dom), []).append(("seg", lbl, bb, (tr.x1, tr.y1, tr.x2, tr.y2, hw), None))
+            dom_prims.setdefault((int(tr.layer_id), dom), []).append(("seg", lbl, bb, (sx1, sy1, sx2, sy2, hw), None))
 
         for pr in all_pours_and_fills:
             if not pr.net:
@@ -1431,7 +1532,10 @@ def audit_pcb_geometry(
             fp_u = (comp.footprint_name or "").upper()
             is_qfn_dfn_center_epad = (
                 des.upper().startswith("U")
-                and pad.net.upper() in {"GND", "AGND", "PGND", "DGND", "VSS"}
+                and (
+                    pad.net.upper() in {"GND", "AGND", "PGND", "DGND", "VSS", "VSSA", "AVSS", "DVSS"}
+                    or bool(re.match(r"^(?:GND(?:I\d*|[_-]?ISO\w*)?|ISO\w*[_-]?GND)$", pad.net.strip(), re.IGNORECASE))
+                )
                 and min(pad.width, pad.height) >= 30.0
                 and max(pad.width, pad.height) >= 55.0
                 and math.hypot(pad.x - comp.x, pad.y - comp.y) <= 15.0
@@ -1888,7 +1992,7 @@ def audit_pcb_geometry(
     )
     decap_gnd_re = re.compile(r"^(?:GND|DGND|AGND|PGND|VSS)", re.IGNORECASE)
     ic_power_pads: dict[str, list[tuple[float, float]]] = {}
-    inductor_power_pads: dict[str, list[tuple[float, float]]] = {}
+    inductor_power_pads: dict[str, list[tuple[float, float, float, float]]] = {}
     for des, comp in pcb.components.items():
         des_u = des.strip().upper()
         if re.match(r"^U\d+", des, re.IGNORECASE) and len(comp.pads) >= 4:
@@ -1900,7 +2004,9 @@ def audit_pcb_geometry(
             for pad in comp.pads:
                 pnet = (pad.net or "").strip()
                 if pnet and decap_pwr_re.match(pnet) and not decap_gnd_re.match(pnet):
-                    inductor_power_pads.setdefault(pnet.upper(), []).append((pad.x, pad.y))
+                    inductor_power_pads.setdefault(pnet.upper(), []).append(
+                        (pad.x - pad.width * 0.5, pad.y - pad.height * 0.5, pad.x + pad.width * 0.5, pad.y + pad.height * 0.5)
+                    )
 
     gnd_via_pts: list[tuple[float, float]] = [
         (v.x, v.y) for v in pcb.vias if v.net and decap_gnd_re.match(v.net.strip())
@@ -1927,9 +2033,15 @@ def audit_pcb_geometry(
             continue
         decap_checked += 1
         pwr_key = pwr_pad.net.strip().upper()
-        ind_pts = inductor_power_pads.get(pwr_key)
+        ind_boxes = inductor_power_pads.get(pwr_key)
+        pwr_box = (
+            pwr_pad.x - pwr_pad.width * 0.5,
+            pwr_pad.y - pwr_pad.height * 0.5,
+            pwr_pad.x + pwr_pad.width * 0.5,
+            pwr_pad.y + pwr_pad.height * 0.5,
+        )
         is_smps_output_cap = bool(
-            ind_pts and min(math.hypot(pwr_pad.x - lx, pwr_pad.y - ly) for lx, ly in ind_pts) <= 160.0
+            ind_boxes and min(_bbox_gap(pwr_box, lbox) for lbox in ind_boxes) <= 220.0
         )
         if is_smps_output_cap:
             decap_smps_exempt += 1
@@ -1978,7 +2090,7 @@ def audit_pcb_geometry(
 
     # --- Gate P15: Acute Acid-Trap (< 85 deg) & High-Speed 90 deg Corner Audit (`v4.0`) ---
     hs_corner_re = re.compile(
-        r"(?:USB|ETH|MIPI|CLK|OSC|XTAL|RF|ANT|SDMMC|QSPI|DDR|HDMI|PCIE|_P$|_N$|DP$|DM$)",
+        r"(?:USB_(?!VBUS\b|5V\b|5V_|CC\d?\b|ID\b|PWR|EN\b|FLT\b)|USB\d+_D|ETH|MIPI|CLK|OSC|XTAL|RF|ANT|SDMMC|QSPI|DDR|HDMI|PCIE|_P$|_N$|DP$|DM$)",
         re.IGNORECASE,
     )
     anchor_pts: set[tuple[int, int]] = set()

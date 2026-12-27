@@ -57,6 +57,7 @@ class PlacementUpdate:
     silk_font_size: float | None = None
     update_silk: bool = False
     silk_angle_override: float | None = None
+    silk_origin: str | None = None
 
 
 @dataclass
@@ -862,6 +863,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 if pupd.silk_angle_override is not None:
                     nab["angle"] = round(pupd.silk_angle_override % 360.0, 2)
                 nab["layerId"] = 4 if int(pupd.layer_id) == 2 else 3
+                nab["origin"] = pupd.silk_origin or "CENTER_MIDDLE"
                 if pupd.silk_mirror is not None:
                     nab["mirror"] = bool(pupd.silk_mirror)
                 if pupd.silk_visible is not None:

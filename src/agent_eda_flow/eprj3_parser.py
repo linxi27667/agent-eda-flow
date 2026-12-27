@@ -146,6 +146,7 @@ class PcbSilkText:
     font_size: float
     angle: float
     mirror: bool
+    origin: str = "CENTER_MIDDLE"
 
 
 @dataclass
@@ -1271,6 +1272,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                             font_size=float(body.get("fontSize") or 40.0),
                             angle=float(body.get("angle") or 0.0),
                             mirror=bool(body.get("mirror", False)),
+                            origin=str(body.get("origin") or "CENTER_MIDDLE"),
                         )
                     )
         elif rtype == "PAD_NET":
@@ -1498,6 +1500,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     font_size=float(body.get("fontSize") or 40.0),
                     angle=float(body.get("angle") or 0.0),
                     mirror=bool(body.get("mirror", False)),
+                    origin=str(body.get("origin") or "CENTER_MIDDLE"),
                 )
             )
 

@@ -512,7 +512,7 @@ def _authored_patch(pcb, doc, data):
             raise ValueError("Placement layer_id must be 1 or 2")
         if "silk" in spec:
             silk = spec["silk"]
-            _fields(silk, ("x", "y"), ("angle", "mirror", "visible", "font_size"))
+            _fields(silk, ("x", "y"), ("angle", "mirror", "visible", "font_size", "origin"))
             akey = des_attr_by_comp.get(comp.comp_id)
             if not akey or akey not in doc.records:
                 raise ValueError(f"No Designator silkscreen ATTR record for {ref}")
@@ -528,6 +528,24 @@ def _authored_patch(pcb, doc, data):
                 s_fs = _scaled(silk["font_size"], scale)
                 if s_fs <= 0:
                     raise ValueError(f"placements.{ref}.silk.font_size must be > 0, got {silk['font_size']!r}")
+            s_org = None
+            if "origin" in silk:
+                s_org = str(silk["origin"]).strip().upper()
+                valid_origins = {
+                    "CENTER_MIDDLE",
+                    "LEFT_BOTTOM",
+                    "LEFT_MIDDLE",
+                    "LEFT_TOP",
+                    "CENTER_BOTTOM",
+                    "CENTER_TOP",
+                    "RIGHT_BOTTOM",
+                    "RIGHT_MIDDLE",
+                    "RIGHT_TOP",
+                }
+                if s_org not in valid_origins:
+                    raise ValueError(
+                        f"placements.{ref}.silk.origin must be one of {sorted(valid_origins)}, got {silk['origin']!r}"
+                    )
             patch.placements[ref] = PlacementUpdate(
                 x,
                 y,
@@ -540,6 +558,7 @@ def _authored_patch(pcb, doc, data):
                 silk_font_size=s_fs,
                 update_silk=True,
                 silk_angle_override=s_ang,
+                silk_origin=s_org,
             )
         else:
             patch.placements[ref] = PlacementUpdate(x, y, angle, layer)
@@ -844,6 +863,7 @@ def _verify_board(original, pcb, patch, stage):
             if move.silk_angle_override is not None:
                 nab["angle"] = round(move.silk_angle_override % 360.0, 2)
             nab["layerId"] = 4 if int(move.layer_id) == 2 else 3
+            nab["origin"] = move.silk_origin or "CENTER_MIDDLE"
             if move.silk_mirror is not None:
                 nab["mirror"] = bool(move.silk_mirror)
             if move.silk_visible is not None:
@@ -863,6 +883,7 @@ def _verify_board(original, pcb, patch, stage):
                     "y_mil": nab["y"],
                     "angle": nab.get("angle"),
                     "layer_id": nab["layerId"],
+                    "origin": nab.get("origin"),
                     "mirror": nab.get("mirror"),
                     "visible": nab.get("valueVisible"),
                     "font_size": nab.get("fontSize"),

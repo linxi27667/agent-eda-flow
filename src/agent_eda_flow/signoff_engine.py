@@ -40,15 +40,17 @@ from .eprj3_parser import (
     parse_pcb_from_docs,
     point_in_polygon,
 )
-from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets
+from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets, detect_isolated_domains
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
 
 HIGH_SPEED_NET_RE = re.compile(
-    r"(CLK|SCK|ETH_|RMII_|USB_|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|SDMMC\d*_|QSPI|QUADSPI|FLASH_C|FMC_|SDRAM_|SAI\d*_|I2S\d*_|CAN_|RS485_|485_|SPI\d*_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
+    r"(CLK|SCK|ETH_|RMII_|USB_(?!VBUS\b|5V\b|5V_|CC\d?\b|ID\b|PWR|EN\b|FLT\b)|USB\d+_D|TYPEC\d+_D[PNM]|CSI_|MIPI_|SDIO_|SDMMC\d*_|QSPI|QUADSPI|FLASH_C|FMC_|SDRAM_|SAI\d*_|I2S\d*_|CAN_|RS485_|485_|SPI\d*_|SWD|ANT_|_ANT$|RF_|HSE|OSC|XTAL)",
     re.IGNORECASE,
 )
 POWER_OR_GND_RE = re.compile(
-    r"^(GND|AGND|PGND|DGND|VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|3V3|5V|12V|24V|1V8)$",
+    r"^(?:GND(?:I\d*|[_-].*)?|AGND|PGND|DGND|VSS\w*|AVSS\w*|DVSS\w*|"
+    r"VCC.*|VDD.*|VPP.*|VBAT.*|VBUS.*|VIN.*|V_?ISO.*|USB_VBUS\w*|USB_5V\w*|"
+    r"PWR\d*.*|\+?(?:1V2|1V5|1V8|2V5|3V3|3P3|5V0?|12V|24V|48V)(?:[_-].*)?)$",
     re.IGNORECASE,
 )
 
@@ -211,6 +213,31 @@ def audit_silkscreen_quality(
             )
     vias = [(v.x, v.y, v.via_d / 2.0 + via_clearance_mil) for v in pcb.vias]
 
+    def _silk_bbox_for_origin(
+        sx: float, sy: float, tw: float, th: float, angle_deg: float, origin: str
+    ) -> tuple[float, float, float, float]:
+        org = (origin or "CENTER_MIDDLE").strip().upper()
+        if org.startswith("LEFT"):
+            lx1, lx2 = 0.0, tw
+        elif org.startswith("RIGHT"):
+            lx1, lx2 = -tw, 0.0
+        else:
+            lx1, lx2 = -0.5 * tw, 0.5 * tw
+        if org.endswith("BOTTOM"):
+            ly1, ly2 = 0.0, th
+        elif org.endswith("TOP"):
+            ly1, ly2 = -th, 0.0
+        else:
+            ly1, ly2 = -0.5 * th, 0.5 * th
+        rad = math.radians(float(angle_deg) % 360.0)
+        ca, sa = math.cos(rad), math.sin(rad)
+        xs: list[float] = []
+        ys: list[float] = []
+        for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
+            xs.append(sx + lx * ca - ly * sa)
+            ys.append(sy + lx * sa + ly * ca)
+        return (min(xs), min(ys), max(xs), max(ys))
+
     # Map designator text labels (layer 3 = TopSilk, layer 4 = BotSilk)
     des_silks = [s for s in pcb.silk_texts if s.text.strip() in comp_map and s.layer_id in {3, 4}]
     boxes: list[tuple[str, tuple[float, float, float, float], int, float, bool]] = []
@@ -219,10 +246,9 @@ def audit_silkscreen_quality(
         fsize = max(25.0, float(s.font_size or 40.0))
         tw = max(24.0, len(des) * fsize * 0.55)
         th = max(20.0, fsize * 0.85)
-        ang = round(float(s.angle)) % 360
-        if ang in (90, 270):
-            tw, th = th, tw
-        tb = (s.x - tw / 2.0, s.y - th / 2.0, s.x + tw / 2.0, s.y + th / 2.0)
+        tb = _silk_bbox_for_origin(
+            s.x, s.y, tw, th, float(s.angle), str(getattr(s, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE")
+        )
         boxes.append((des, tb, s.layer_id, float(s.angle), bool(s.mirror)))
 
     over_pad: list[dict[str, Any]] = []
@@ -871,23 +897,32 @@ def run_production_signoff(
                 "Run `agent-eda ground-stitch` to stitch GND/power pours with >= 24.2/12.1 mil interlayer vias.",
             )
 
-    # Check high-speed vias missing nearby GND return via
-    gnd_vias = [v for v in pcb.vias if v.net.upper() in {"GND", "PGND", "AGND"}]
+    # Check high-speed vias missing nearby same-domain GND return via
+    # (never demand a primary GND via inside a galvanically isolated domain!).
+    iso_dom_nets = {n.upper() for ns in detect_isolated_domains(pcb).values() for n in ns}
+    gnd_vias = [v for v in pcb.vias if v.net.upper() in {"GND", "PGND", "AGND", "DGND", "VSS"}]
+    iso_gnd_vias = [
+        v for v in pcb.vias
+        if v.net and re.match(r"^(?:GND(?:I\d*|[_-]?ISO\w*)|ISO\w*[_-]?GND)$", v.net.strip(), re.IGNORECASE)
+    ]
     hs_unpaired = 0
     for v in pcb.vias:
-        if v.net and HIGH_SPEED_NET_RE.search(v.net) and v.net.upper() not in {"GND", "PGND", "AGND"}:
-            min_d = min((math.hypot(v.x - gv.x, v.y - gv.y) for gv in gnd_vias), default=9999.0)
+        if v.net and HIGH_SPEED_NET_RE.search(v.net) and not POWER_OR_GND_RE.match(v.net):
+            is_iso_via = v.net.upper() in iso_dom_nets
+            return_pool = (iso_gnd_vias if (is_iso_via and iso_gnd_vias) else gnd_vias)
+            min_d = min((math.hypot(v.x - gv.x, v.y - gv.y) for gv in return_pool), default=9999.0)
             if min_d > 160.0:
                 hs_unpaired += 1
                 if hs_unpaired <= 3:
+                    ret_lbl = "isolated GND_ISO" if (is_iso_via and iso_gnd_vias) else "GND"
                     add(
                         "S5_HS_VIA_NO_RETURN_STITCH",
                         "warning",
                         f"VIA({v.net})",
                         v.x,
                         v.y,
-                        f"High-speed via on '{v.net}' has nearest GND return via {min_d:.0f} mil away (> 160 mil).",
-                        "Run `agent-eda ground-stitch` to place a companion 24.2/12.1 mil GND return via within 90 mil.",
+                        f"High-speed via on '{v.net}' has nearest {ret_lbl} return via {min_d:.0f} mil away (> 160 mil).",
+                        f"Place a companion 24.2/12.1 mil {ret_lbl} return via within 90 mil.",
                         code="RETURN_MISSING",
                     )
 
