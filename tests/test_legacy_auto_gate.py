@@ -96,7 +96,7 @@ def test_cli_help_highlights_recommended_and_removed_stubs(capsys) -> None:
 
 
 def test_mcp_tools_expose_only_active_base_tools() -> None:
-    assert len(mcp_server.TOOLS) == 46
+    assert len(mcp_server.TOOLS) == 47
     assert not hasattr(mcp_server, "LEGACY_FROZEN_TOOLS")
     names = [t["name"] for t in mcp_server.TOOLS]
     assert names[:4] == ["eda_signal", "eda_draw_sch", "eda_sch_compose", "eda_draw_pcb"]
@@ -148,7 +148,7 @@ def test_mcp_stdio_tools_list_and_legacy_error_roundtrip(monkeypatch) -> None:
     assert len(lines) == 2
 
     tool_names = [t["name"] for t in lines[0]["result"]["tools"]]
-    assert len(tool_names) == 46
+    assert len(tool_names) == 47
     assert tool_names[:4] == ["eda_signal", "eda_draw_sch", "eda_sch_compose", "eda_draw_pcb"]
     for removed in ("eda_pcb_place", "eda_pcb_route", "eda_auto_layout", "eda_dsn_export", "eda_pin_swap"):
         assert removed not in tool_names

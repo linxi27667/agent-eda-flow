@@ -717,11 +717,21 @@ def _classify_p17_poured_islands(
                     v_in += 1
 
         p_in = 0
+        tht_in = 0
         for p in all_pads:
             if (p.net or "").strip().upper() != net_u or p.layer_id not in {lid, 12}:
                 continue
-            if ix1 - 12.0 <= p.x <= ix2 + 12.0 and iy1 - 12.0 <= p.y <= iy2 + 12.0:
+            hw_p = 0.5 * float(getattr(p, "width", 0.0) or 0.0)
+            hh_p = 0.5 * float(getattr(p, "height", 0.0) or 0.0)
+            if (
+                p.x + hw_p >= ix1 - 12.0
+                and p.x - hw_p <= ix2 + 12.0
+                and p.y + hh_p >= iy1 - 12.0
+                and p.y - hh_p <= iy2 + 12.0
+            ):
                 p_in += 1
+                if p.layer_id == 12:
+                    tht_in += 1
 
         t_in = 0
         for tr in pcb.tracks:
@@ -732,7 +742,12 @@ def _classify_p17_poured_islands(
             ):
                 t_in += 1
 
-        if v_in == 0:
+        # Outer-layer non-GND local high-current SMD/THT power bridge pours (e.g. Buck SW node,
+        # fused 24V entry) anchored directly to >= 2 same-net pads on that outer layer are intentionally
+        # local copper bridges (adding a dangling via on a Buck SW node would degrade EMI).
+        is_gnd_island = net_u in {"GND", "AGND", "PGND", "DGND", "VSS", "VSSA", "AVSS", "DVSS", "GND_ISO", "GNDA", "GNDD"}
+        is_outer_local_power_bridge = lid in {1, 2} and (not is_gnd_island) and p_in >= 2
+        if v_in == 0 and tht_in == 0 and not is_outer_local_power_bridge:
             rec["unstitched_zero_via"] += 1
             unstitched_total += 1
             is_dead = p_in == 0 and t_in == 0
@@ -921,6 +936,370 @@ def calibrate_eprj3_drc_edge_overhang(
     return out
 
 
+def _normalize_layer_role(raw_role: Any) -> str | None:
+    s = str(raw_role or "").strip().upper()
+    if not s:
+        return None
+    if s in {"GND", "GND_PLANE", "GROUND", "GROUND_PLANE"}:
+        return "GND_PLANE"
+    if s in {"PWR", "POWER", "PWR_PLANE", "POWER_PLANE"}:
+        return "PWR_PLANE"
+    if s == "PLANE":
+        return "PLANE"
+    if s in {"SIG", "SIGNAL"}:
+        return "SIGNAL"
+    if s == "MIXED":
+        return "MIXED"
+    return None
+
+
+def resolve_pcb_layer_roles(
+    pcb: ParsedPcb,
+    *,
+    stackup_roles: dict[int | str, str] | None = None,
+    board_plan: Any | None = None,
+) -> dict[int, str]:
+    """Resolve physical copper layer roles (`SIGNAL`, `GND_PLANE`, `PWR_PLANE`, `PLANE`, `MIXED`) for 2..12L boards.
+
+    Precedence:
+      1. Explicit `stackup_roles` argument passed by caller;
+      2. Persisted `LAYER.layerRole` metadata stored in `.epcb2` (written by `draw-pcb` `stackup.layer_roles`);
+      3. `board_plan` (`resolved_stackup` / `plane_layers` / `routing_layers`);
+      4. `LAYER.layerName` naming patterns (`GND*`, `PWR*`, `S03/S04/S08/S10/SIG*`).
+    """
+    raw_layers = pcb.layers if isinstance(pcb.layers, dict) else {}
+    copper_layers = sorted(
+        int(lid)
+        for lid in (raw_layers.keys() if raw_layers else (pcb.layers or ()))
+        if isinstance(lid, int) and (lid in {1, 2} or 15 <= lid <= 46)
+    )
+    roles: dict[int, str] = {}
+
+    # 4. Layer names from .epcb2
+    for lid in copper_layers:
+        if lid in {1, 2}:
+            roles[lid] = "SIGNAL"
+            continue
+        lmeta = raw_layers.get(lid)
+        lname = str(lmeta.get("layerName") if isinstance(lmeta, dict) else (lmeta or "")).strip().upper()
+        if re.search(r"(?:^|[^A-Z])(?:GND|GROUND)", lname):
+            roles[lid] = "GND_PLANE"
+        elif re.search(r"(?:^|[^A-Z])(?:PWR|POWER|VCC|VDD)", lname):
+            roles[lid] = "PWR_PLANE"
+        elif re.search(r"(?:^|[^A-Z])(?:S\d+|SIG|SIGNAL)", lname):
+            roles[lid] = "SIGNAL"
+
+    # 3. board_plan overrides (if present)
+    if board_plan is not None:
+        rs_obj = getattr(board_plan, "resolved_stackup", None)
+        if rs_obj is None and hasattr(board_plan, "resolve_stackup"):
+            try:
+                rs_obj = board_plan.resolve_stackup()
+            except Exception:
+                rs_obj = None
+        has_explicit_bp = bool(getattr(board_plan, "has_explicit_layer_roles", False))
+        bp_planes = tuple(int(x) for x in (getattr(board_plan, "plane_layers", ()) or ()))
+        bp_sigs = tuple(
+            int(x)
+            for x in (
+                getattr(board_plan, "eligible_routing_layers", ())
+                or getattr(board_plan, "routing_layers", ())
+                or ()
+            )
+        )
+        rs_planes = tuple(int(x) for x in (getattr(rs_obj, "plane_layer_ids", ()) or ())) if rs_obj is not None else ()
+        rs_sigs = tuple(int(x) for x in (getattr(rs_obj, "signal_layer_ids", ()) or ())) if rs_obj is not None else ()
+        if has_explicit_bp or bp_planes or rs_planes:
+            chosen_planes = bp_planes if (has_explicit_bp and bp_planes) else (rs_planes or bp_planes)
+            chosen_sigs = bp_sigs if (has_explicit_bp and bp_sigs) else (rs_sigs or bp_sigs)
+            for lid in chosen_planes:
+                if 15 <= lid <= 46:
+                    roles[lid] = roles.get(lid) if roles.get(lid) in {"GND_PLANE", "PWR_PLANE"} else "PLANE"
+            for lid in chosen_sigs:
+                if 15 <= lid <= 46:
+                    roles[lid] = "SIGNAL"
+
+    # 2. Persisted .epcb2 LAYER.layerRole (explicitly written by `draw-pcb` stackup)
+    for lid in copper_layers:
+        lmeta = raw_layers.get(lid)
+        persisted = _normalize_layer_role(lmeta.get("layerRole") if isinstance(lmeta, dict) else None)
+        if persisted is not None:
+            roles[lid] = persisted
+
+    # 1. Explicit caller stackup_roles (highest priority)
+    if stackup_roles:
+        for raw_k, raw_v in stackup_roles.items():
+            try:
+                lid = int(raw_k)
+            except (TypeError, ValueError):
+                continue
+            norm = _normalize_layer_role(raw_v)
+            if norm is not None:
+                roles[lid] = norm
+
+    return roles
+
+
+def compute_diff_pair_body_coupling(
+    tracks_pos: list[PcbTrack],
+    tracks_neg: list[PcbTrack],
+    pads_pos: list[PcbPad],
+    pads_neg: list[PcbPad],
+    *,
+    width_mil: float = 6.5,
+    gap_mil: float = 8.0,
+    fanout_exempt_mil: float = 45.0,
+) -> dict[str, Any]:
+    """Compute differential-pair body coupling ratio and max separation, exempting short pad fanout stubs."""
+    nominal_pitch = max(8.0, float(width_mil) + float(gap_mil))
+    max_coupled_center = nominal_pitch * 1.65 + 6.0
+    pad_pts = [(p.x, p.y) for p in (*pads_pos, *pads_neg)]
+
+    def _side_stats(src_tracks: list[PcbTrack], mate_tracks: list[PcbTrack]) -> tuple[float, float, list[float]]:
+        mate_by_layer: dict[int, list[tuple[PcbTrack, float, float]]] = {}
+        for mt in mate_tracks:
+            ml = math.hypot(mt.x2 - mt.x1, mt.y2 - mt.y1)
+            if ml >= 0.2:
+                mate_by_layer.setdefault(mt.layer_id, []).append((mt, (mt.x2 - mt.x1) / ml, (mt.y2 - mt.y1) / ml))
+        coupled_l = 0.0
+        total_l = 0.0
+        seps: list[float] = []
+        for st in src_tracks:
+            sl = math.hypot(st.x2 - st.x1, st.y2 - st.y1)
+            if sl < 0.2:
+                continue
+            sux, suy = (st.x2 - st.x1) / sl, (st.y2 - st.y1) / sl
+            mates = mate_by_layer.get(st.layer_id, ())
+            n_samp = max(1, int(math.ceil(sl / 8.0)))
+            seg_step = sl / n_samp
+            for k in range(n_samp):
+                f = (k + 0.5) / n_samp
+                px = st.x1 + (st.x2 - st.x1) * f
+                py = st.y1 + (st.y2 - st.y1) * f
+                # Exempt short pad-fanout stub neighborhood so wide connector fanouts don't cause false positives
+                if fanout_exempt_mil > 0.0 and pad_pts and any(
+                    math.hypot(px - ax, py - ay) <= fanout_exempt_mil for ax, ay in pad_pts
+                ):
+                    continue
+                total_l += seg_step
+                best_d = math.inf
+                best_any_d = math.inf
+                for mt, mux, muy in mates:
+                    d = _seg_point_dist(mt.x1, mt.y1, mt.x2, mt.y2, px, py)
+                    if d < best_any_d:
+                        best_any_d = d
+                    if abs(sux * mux + suy * muy) >= 0.85 and d < best_d:
+                        best_d = d
+                if math.isfinite(best_any_d):
+                    seps.append(best_any_d)
+                elif mate_tracks:
+                    # Mate routed on another layer at this location -> measure 2D horizontal separation
+                    seps.append(
+                        min(_seg_point_dist(mt.x1, mt.y1, mt.x2, mt.y2, px, py) for mt in mate_tracks)
+                    )
+                if best_d <= max_coupled_center:
+                    coupled_l += seg_step
+        return coupled_l, total_l, seps
+
+    ca, ta, sa = _side_stats(tracks_pos, tracks_neg)
+    cb, tb, sb = _side_stats(tracks_neg, tracks_pos)
+    all_seps = sorted([*sa, *sb])
+    tot_body = ta + tb
+    body_pct = round(100.0 * (ca + cb) / max(1e-3, tot_body), 1) if tot_body > 0.5 else 100.0
+    max_sep = round(all_seps[-1], 2) if all_seps else 0.0
+    med_sep = round(all_seps[len(all_seps) // 2], 2) if all_seps else 0.0
+    return {
+        "body_coupled_ratio_pct": body_pct,
+        "body_length_mil": round(0.5 * tot_body, 1),
+        "max_separation_mil": max_sep,
+        "median_separation_mil": med_sep,
+        "nominal_pitch_mil": round(nominal_pitch, 2),
+    }
+
+
+def audit_timing_groups(
+    pcb: ParsedPcb,
+    timing_groups: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> dict[str, Any]:
+    """Audit optional high-speed intra-group and inter-group trace length matching constraints."""
+    if not timing_groups:
+        return {"groups_checked": 0, "error_count": 0, "groups": [], "findings": []}
+
+    len_by_net: dict[str, float] = {}
+    mid_by_net: dict[str, tuple[float, float]] = {}
+    for t in pcb.tracks:
+        if not t.net:
+            continue
+        len_by_net[t.net] = len_by_net.get(t.net, 0.0) + math.hypot(t.x2 - t.x1, t.y2 - t.y1)
+        mid_by_net.setdefault(t.net, (0.5 * (t.x1 + t.x2), 0.5 * (t.y1 + t.y2)))
+
+    bx1, by1, bx2, by2 = pcb.board_bbox
+    default_xy = (0.5 * (bx1 + bx2), 0.5 * (by1 + by2))
+    groups_out: list[dict[str, Any]] = []
+    findings_out: list[tuple[str, str, str, float, float, str, str]] = []
+
+    for idx_g, grp in enumerate(timing_groups):
+        if not isinstance(grp, dict):
+            continue
+        gname = str(grp.get("name") or f"TIMING_GROUP_{idx_g + 1}").strip()
+        gnets = [str(n).strip() for n in (grp.get("nets") or ()) if str(n).strip()]
+        subgroups = grp.get("subgroups") or []
+        max_skew = float(grp["max_skew_mil"]) if grp.get("max_skew_mil") is not None else None
+        max_inter = float(grp["max_inter_group_skew_mil"]) if grp.get("max_inter_group_skew_mil") is not None else None
+        ref_net = str(grp.get("reference_net") or "").strip() or None
+        max_ref_delta = float(grp["max_ref_delta_mil"]) if grp.get("max_ref_delta_mil") is not None else max_skew
+        min_len_lim = float(grp["min_length_mil"]) if grp.get("min_length_mil") is not None else None
+        max_len_lim = float(grp["max_length_mil"]) if grp.get("max_length_mil") is not None else None
+        max_intra_pair = float(grp["max_intra_pair_skew_mil"]) if grp.get("max_intra_pair_skew_mil") is not None else 5.0
+
+        # Collect per-net lengths
+        net_lens: dict[str, float] = {n: round(len_by_net.get(n, 0.0), 2) for n in gnets}
+        routed_lens = [v for v in net_lens.values() if v > 0.0]
+        spread_mil = round(max(routed_lens) - min(routed_lens), 2) if len(routed_lens) >= 2 else 0.0
+        g_errors: list[str] = []
+        fx, fy = next((mid_by_net[n] for n in gnets if n in mid_by_net), default_xy)
+
+        if max_skew is not None and len(routed_lens) >= 2 and spread_mil > max_skew + 0.05:
+            msg = f"Timing group '{gname}' intra-group length spread is {spread_mil:.1f} mil (> {max_skew:.1f} mil limit)."
+            g_errors.append(msg)
+            findings_out.append(
+                (
+                    "P19_TIMING_GROUP_SKEW",
+                    "error",
+                    f"{gname} (spread={spread_mil:.1f}mil)",
+                    fx,
+                    fy,
+                    msg,
+                    "Add 135-degree meanders on shorter nets in the timing group to meet max_skew_mil.",
+                )
+            )
+
+        if ref_net and ref_net in len_by_net and max_ref_delta is not None:
+            ref_l = len_by_net[ref_net]
+            for n, nl in net_lens.items():
+                if n == ref_net or nl <= 0.0:
+                    continue
+                delta_r = abs(nl - ref_l)
+                if delta_r > max_ref_delta + 0.05:
+                    msg = (
+                        f"Timing group '{gname}': net '{n}' ({nl:.1f} mil) deviates from reference '{ref_net}' "
+                        f"({ref_l:.1f} mil) by {delta_r:.1f} mil (> {max_ref_delta:.1f} mil)."
+                    )
+                    g_errors.append(msg)
+                    mx, my = mid_by_net.get(n, (fx, fy))
+                    findings_out.append(
+                        (
+                            "P19_TIMING_GROUP_SKEW",
+                            "error",
+                            f"{gname}:{n} vs {ref_net}",
+                            mx,
+                            my,
+                            msg,
+                            f"Length-match '{n}' to reference '{ref_net}' within ±{max_ref_delta:.1f} mil.",
+                        )
+                    )
+
+        for n, nl in net_lens.items():
+            if nl <= 0.0:
+                continue
+            if min_len_lim is not None and nl < min_len_lim - 0.05:
+                msg = f"Timing group '{gname}': net '{n}' length {nl:.1f} mil < min_length_mil {min_len_lim:.1f} mil."
+                g_errors.append(msg)
+                mx, my = mid_by_net.get(n, (fx, fy))
+                findings_out.append(
+                    ("P19_TIMING_GROUP_SKEW", "error", f"{gname}:{n}", mx, my, msg, "Extend trace via 135-degree meander.")
+                )
+            if max_len_lim is not None and nl > max_len_lim + 0.05:
+                msg = f"Timing group '{gname}': net '{n}' length {nl:.1f} mil > max_length_mil {max_len_lim:.1f} mil."
+                g_errors.append(msg)
+                mx, my = mid_by_net.get(n, (fx, fy))
+                findings_out.append(
+                    ("P19_TIMING_GROUP_SKEW", "error", f"{gname}:{n}", mx, my, msg, "Shorten trace path to stay within max_length_mil.")
+                )
+
+        # Intra-pair checks inside timing group
+        for dp in grp.get("diff_pairs") or ():
+            if isinstance(dp, (list, tuple)) and len(dp) >= 2:
+                pn, nn = str(dp[0]).strip(), str(dp[1]).strip()
+            elif isinstance(dp, dict):
+                pn = str(dp.get("p_net") or dp.get("pos") or "").strip()
+                nn = str(dp.get("n_net") or dp.get("neg") or "").strip()
+            else:
+                continue
+            if pn in len_by_net and nn in len_by_net:
+                ps = abs(len_by_net[pn] - len_by_net[nn])
+                if ps > max_intra_pair + 0.05:
+                    msg = f"Timing group '{gname}' diff pair {pn}/{nn} intra-pair skew {ps:.1f} mil (> {max_intra_pair:.1f} mil)."
+                    g_errors.append(msg)
+                    mx, my = mid_by_net.get(pn, (fx, fy))
+                    findings_out.append(
+                        (
+                            "P19_TIMING_GROUP_SKEW",
+                            "error",
+                            f"{gname}:{pn}/{nn}",
+                            mx,
+                            my,
+                            msg,
+                            "Use `pcb-ruler diff_pair` phase compensation to match P/N within max_intra_pair_skew_mil.",
+                        )
+                    )
+
+        # Inter-group matching across subgroups (e.g. LPDDR5 byte lanes / PCIe lanes / HDMI channels)
+        subgroup_avgs: dict[str, float] = {}
+        inter_spread_mil: float | None = None
+        if isinstance(subgroups, list) and len(subgroups) >= 2:
+            for sidx, sg in enumerate(subgroups):
+                if not isinstance(sg, dict):
+                    continue
+                sg_name = str(sg.get("name") or f"sub_{sidx + 1}").strip()
+                sg_nets = [str(n).strip() for n in (sg.get("nets") or ()) if str(n).strip()]
+                sg_lens = [len_by_net[n] for n in sg_nets if n in len_by_net and len_by_net[n] > 0.0]
+                if sg_lens:
+                    subgroup_avgs[sg_name] = round(sum(sg_lens) / len(sg_lens), 2)
+                    if fx == default_xy[0] and fy == default_xy[1]:
+                        fx, fy = next((mid_by_net[n] for n in sg_nets if n in mid_by_net), default_xy)
+            if len(subgroup_avgs) >= 2:
+                inter_spread_mil = round(max(subgroup_avgs.values()) - min(subgroup_avgs.values()), 2)
+                lim_inter = max_inter if max_inter is not None else max_skew
+                if lim_inter is not None and inter_spread_mil > lim_inter + 0.05:
+                    msg = (
+                        f"Timing group '{gname}' inter-group spread across {list(subgroup_avgs)} is "
+                        f"{inter_spread_mil:.1f} mil (> {lim_inter:.1f} mil limit)."
+                    )
+                    g_errors.append(msg)
+                    findings_out.append(
+                        (
+                            "P19_TIMING_GROUP_SKEW",
+                            "error",
+                            f"{gname} (inter={inter_spread_mil:.1f}mil)",
+                            fx,
+                            fy,
+                            msg,
+                            "Match shorter lane/byte subgroup via `pcb-ruler diff_pair --target_length_mil` or 135-deg serpentine.",
+                        )
+                    )
+
+        groups_out.append(
+            {
+                "name": gname,
+                "net_lengths_mil": net_lens,
+                "spread_mil": spread_mil,
+                "max_skew_mil": max_skew,
+                "subgroup_avg_mil": subgroup_avgs,
+                "inter_group_spread_mil": inter_spread_mil,
+                "passed": len(g_errors) == 0,
+                "errors": g_errors,
+            }
+        )
+
+    return {
+        "groups_checked": len(groups_out),
+        "error_count": len(findings_out),
+        "groups": groups_out,
+        "findings": findings_out,
+    }
+
+
 def audit_pcb_geometry(
     pcb: ParsedPcb,
     *,
@@ -932,6 +1311,10 @@ def audit_pcb_geometry(
     min_smd_via_dam_mil: float = 5.5,
     bga_vippo: bool | None = None,
     board_plan: Any | None = None,
+    stackup_roles: dict[int | str, str] | None = None,
+    diff_pairs: list[Any] | None = None,
+    timing_groups: list[dict[str, Any]] | None = None,
+    auto_detect_diff_pairs: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic industrial/EMC/JLCPCB-SMT & high-speed SoC checks on a `ParsedPcb`."""
     findings: list[dict[str, Any]] = []
@@ -1334,13 +1717,43 @@ def audit_pcb_geometry(
     # --- Gate P2: Multi-Layer Inner Reference Plane Integrity ---
     # 4-layer (L1/L2_GND/L3_PWR/L4): 0 signal tracks on inner planes 15 & 16.
     # 6+ layer (e.g. 6L/8L/10L/12L): allow intentional inner signal routing on dedicated signal layers
-    # (S03/S04/S08/S10 etc.) while protecting explicit stackup/plan plane layers (falling back to L2_GND/pours when no plan).
+    # (S03/S04/S08/S10 etc.) while protecting explicit stackup/plan/persisted plane layers (e.g. GND02/GND07/GND09/GND11).
+    resolved_layer_roles = resolve_pcb_layer_roles(pcb, stackup_roles=stackup_roles, board_plan=board_plan)
     if is_four_plus_layer:
         gnd_net_names = {"GND", "AGND", "PGND", "DGND", "VSS", "VSSA", "AVSS", "DVSS"}
         explicit_plan_planes: set[int] | None = None
         explicit_plan_signals: set[int] = set()
         top_shield_plane_layers: set[int] = {15}
-        if board_plan is not None:
+        raw_layers_map = pcb.layers if isinstance(pcb.layers, dict) else {}
+        has_explicit_stackup_roles = bool(stackup_roles) or any(
+            15 <= lid <= 46
+            and isinstance(raw_layers_map.get(lid), dict)
+            and _normalize_layer_role(raw_layers_map[lid].get("layerRole")) is not None
+            for lid in copper_layers
+        )
+        if has_explicit_stackup_roles:
+            explicit_plan_planes = {
+                lid
+                for lid, role in resolved_layer_roles.items()
+                if 15 <= lid <= 46 and role in {"PLANE", "GND_PLANE", "PWR_PLANE"}
+            }
+            explicit_plan_signals = {
+                lid
+                for lid, role in resolved_layer_roles.items()
+                if 15 <= lid <= 46 and role in {"SIGNAL", "MIXED"}
+            }
+            explicit_plan_planes -= explicit_plan_signals
+            gnd_explicit = {
+                lid
+                for lid, role in resolved_layer_roles.items()
+                if 15 <= lid <= 46 and role == "GND_PLANE"
+            }
+            top_shield_plane_layers = (
+                {min(gnd_explicit)}
+                if gnd_explicit
+                else ({min(explicit_plan_planes)} if explicit_plan_planes else set())
+            )
+        elif board_plan is not None:
             rs_obj = getattr(board_plan, "resolved_stackup", None)
             if rs_obj is None and hasattr(board_plan, "resolve_stackup"):
                 try:
@@ -2421,18 +2834,49 @@ def audit_pcb_geometry(
                         "Run `pcb-pour --depinch-pours` (or `depinch_split_pour_polygons`) to relief-carve or enclose the foreign THT pad cleanly.",
                     )
 
-    # --- Gate P18: High-Speed Coupled Differential-Pair Coupling & Serpentine Hygiene (`v4.6`) ---
+    # --- Gate P18: High-Speed Coupled Differential-Pair Coupling & Serpentine Hygiene (`v4.6` + Wave 7 body-coupling) ---
     p18_pairs: list[dict[str, Any]] = []
     p18_errors = 0
     p18_warnings = 0
-    declared_dps = list(getattr(board_plan, "diff_pairs", ()) or ()) if board_plan is not None else []
+    declared_dps: list[Any] = list(getattr(board_plan, "diff_pairs", ()) or ()) if board_plan is not None else []
+    if diff_pairs:
+        declared_dps.extend(diff_pairs)
+    if auto_detect_diff_pairs and not declared_dps:
+        seen_auto_dp: set[tuple[str, str]] = set()
+        for net_a in sorted(tracks_by_net):
+            if non_hs_diff_re.search(net_a):
+                continue
+            for sp_a, sn_a in DIFF_SUFFIX_PAIRS:
+                if net_a.upper().endswith(sp_a):
+                    pref_a = net_a[: len(net_a) - len(sp_a)]
+                    mate_a = next((m for m in tracks_by_net if m.upper() == (pref_a + sn_a).upper() and m != net_a), None)
+                    if mate_a:
+                        pk_a = (min(net_a, mate_a), max(net_a, mate_a))
+                        if pk_a not in seen_auto_dp:
+                            seen_auto_dp.add(pk_a)
+                            avg_w_a = sum(t.width for t in tracks_by_net[net_a]) / max(1, len(tracks_by_net[net_a]))
+                            declared_dps.append({"pos": net_a, "neg": mate_a, "width_mil": avg_w_a, "gap_mil": max(6.0, avg_w_a), "max_skew_mil": 25.0})
+                    break
     if declared_dps and len(pcb.tracks) > 0:
         from .pcb_metrics import compute_diff_pair_coupling_metrics
 
         all_pcb_pads = [p for c in pcb.components.values() for p in c.pads]
         for dp_p in declared_dps:
-            pos_n = getattr(dp_p, "pos", None) or getattr(dp_p, "pos_net", "")
-            neg_n = getattr(dp_p, "neg", None) or getattr(dp_p, "neg_net", "")
+            if isinstance(dp_p, dict):
+                pos_n = str(dp_p.get("pos") or dp_p.get("pos_net") or dp_p.get("p_net") or "").strip()
+                neg_n = str(dp_p.get("neg") or dp_p.get("neg_net") or dp_p.get("n_net") or "").strip()
+                w_p18 = float(dp_p.get("width_mil", 6.5) or 6.5)
+                g_p18 = float(dp_p.get("gap_mil", 8.0) or 8.0)
+                ms_p18 = float(dp_p.get("max_skew_mil", 25.0) or 25.0)
+            elif isinstance(dp_p, (list, tuple)) and len(dp_p) >= 2:
+                pos_n, neg_n = str(dp_p[0]).strip(), str(dp_p[1]).strip()
+                w_p18, g_p18, ms_p18 = 6.5, 8.0, 25.0
+            else:
+                pos_n = getattr(dp_p, "pos", None) or getattr(dp_p, "pos_net", "")
+                neg_n = getattr(dp_p, "neg", None) or getattr(dp_p, "neg_net", "")
+                w_p18 = float(getattr(dp_p, "width_mil", 6.5) or 6.5)
+                g_p18 = float(getattr(dp_p, "gap_mil", 8.0) or 8.0)
+                ms_p18 = float(getattr(dp_p, "max_skew_mil", 25.0) or 25.0)
             if not pos_n or not neg_n:
                 continue
             tp_p18 = [t for t in pcb.tracks if t.net == pos_n]
@@ -2443,14 +2887,17 @@ def audit_pcb_geometry(
             vn_p18 = [v for v in pcb.vias if v.net == neg_n]
             pp_p18 = [p for p in all_pcb_pads if p.net == pos_n]
             pn_p18 = [p for p in all_pcb_pads if p.net == neg_n]
-            w_p18 = float(getattr(dp_p, "width_mil", 6.5) or 6.5)
-            g_p18 = float(getattr(dp_p, "gap_mil", 8.0) or 8.0)
-            ms_p18 = float(getattr(dp_p, "max_skew_mil", 25.0) or 25.0)
             m18 = compute_diff_pair_coupling_metrics(
                 tp_p18, tn_p18, vp_p18, vn_p18, pp_p18, pn_p18,
                 width_mil=w_p18, gap_mil=g_p18, max_skew_mil=ms_p18,
             )
+            body18 = compute_diff_pair_body_coupling(
+                tp_p18, tn_p18, pp_p18, pn_p18, width_mil=w_p18, gap_mil=g_p18
+            )
             cpct = float(m18["coupling_pct"])
+            body_cpct = float(body18["body_coupled_ratio_pct"])
+            eff_cpct = max(cpct, body_cpct) if body18["body_length_mil"] >= 60.0 else cpct
+            max_sep18 = float(body18["max_separation_mil"])
             skew_m = float(m18["skew_mil"])
             saw_m = int(m18["sawtooth_micro_segs"])
             # Representative callout location (midpoint of first track or first pad)
@@ -2459,12 +2906,15 @@ def audit_pcb_geometry(
             fy_18 = 0.5 * (ref_trks[0].y1 + ref_trks[0].y2) if ref_trks else 0.5 * (pcb.board_bbox[1] + pcb.board_bbox[3])
 
             p18_status = "pass"
-            if cpct < 35.0 or saw_m >= 28:
+            if eff_cpct < 35.0 or saw_m >= 28:
                 p18_status = "error"
                 p18_errors += 1
                 reasons_18 = []
-                if cpct < 35.0:
-                    reasons_18.append(f"parallel coupling {cpct:.1f}% < 35.0% (degraded to uncoupled single-ended routing)")
+                if eff_cpct < 35.0:
+                    reasons_18.append(
+                        f"parallel coupling {cpct:.1f}% (body={body_cpct:.1f}%, max_sep={max_sep18:.1f} mil) < 35.0% "
+                        "(degraded to uncoupled single-ended routing)"
+                    )
                 if saw_m >= 28:
                     reasons_18.append(f"{saw_m} sawtooth micro-segments (>= 28 caterpillar meander threshold)")
                 add_finding(
@@ -2474,14 +2924,14 @@ def audit_pcb_geometry(
                     fx_18,
                     fy_18,
                     f"Declared diff pair {pos_n}/{neg_n} failed high-speed coupling gate: {'; '.join(reasons_18)} (skew={skew_m:.1f} mil).",
-                    "Route with coupled diff-pair engine (`route_coupled_diff_pairs`) using BGA/ESD neck-down + single-pass smooth length tuning (>=12 mil trapezoid waves).",
+                    "Route with `pcb-ruler diff_pair` using tight parallel centerline offset + 135-deg phase compensation.",
                 )
-            elif cpct < 60.0 or skew_m > max(ms_p18 * 1.5, 45.0) or saw_m >= 16:
+            elif eff_cpct < 60.0 or skew_m > max(ms_p18 * 1.5, 45.0) or saw_m >= 16:
                 p18_status = "warning"
                 p18_warnings += 1
                 reasons_18 = []
-                if cpct < 60.0:
-                    reasons_18.append(f"parallel coupling {cpct:.1f}% < 60.0% target")
+                if eff_cpct < 60.0:
+                    reasons_18.append(f"parallel coupling {cpct:.1f}% (body={body_cpct:.1f}%, max_sep={max_sep18:.1f} mil) < 60.0% target")
                 if skew_m > max(ms_p18 * 1.5, 45.0):
                     reasons_18.append(f"intra-pair skew {skew_m:.1f} mil > {max(ms_p18 * 1.5, 45.0):.1f} mil")
                 if saw_m >= 16:
@@ -2493,12 +2943,16 @@ def audit_pcb_geometry(
                     fx_18,
                     fy_18,
                     f"Declared diff pair {pos_n}/{neg_n} coupling/hygiene warning: {'; '.join(reasons_18)}.",
-                    "Inspect pair launch/landing stubs and gloss before single-pass skew tuning.",
+                    "Inspect pair launch/landing stubs and tighten parallel coupling via `pcb-ruler diff_pair`.",
                 )
             p18_pairs.append(
                 {
                     "pair": f"{pos_n}/{neg_n}",
                     "coupling_pct": cpct,
+                    "coupled_ratio_pct": cpct,
+                    "body_coupled_ratio_pct": body_cpct,
+                    "max_separation_mil": max_sep18,
+                    "median_separation_mil": float(body18["median_separation_mil"]),
                     "skew_mil": skew_m,
                     "max_skew_mil": round(ms_p18, 1),
                     "sawtooth_micro_segs": saw_m,
@@ -2516,6 +2970,16 @@ def audit_pcb_geometry(
         "p18_warning_count": p18_warnings,
         "pairs": p18_pairs,
     }
+
+    # --- Gate P19: Optional High-Speed Intra-Group & Inter-Group Length-Matching Audit (Wave 7) ---
+    eff_timing_groups = list(timing_groups or ())
+    if not eff_timing_groups and board_plan is not None:
+        bp_tg = getattr(board_plan, "timing_groups", None)
+        if isinstance(bp_tg, (list, tuple)):
+            eff_timing_groups = list(bp_tg)
+    timing_group_rep = audit_timing_groups(pcb, eff_timing_groups)
+    for g_gate, g_sev, g_item, gx, gy, g_msg, g_fix in timing_group_rep["findings"]:
+        add_finding(g_gate, g_sev, g_item, gx, gy, g_msg, g_fix)
 
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
@@ -2611,6 +3075,12 @@ def audit_pcb_geometry(
                 "p16_violation_count": xtal_topology_violations,
             },
             "diff_pair_coupling_summary": p18_summary,
+            "timing_group_summary": {
+                "groups_checked": timing_group_rep["groups_checked"],
+                "error_count": timing_group_rep["error_count"],
+                "groups": timing_group_rep["groups"],
+            },
+            "resolved_layer_roles": {str(k): v for k, v in sorted(resolved_layer_roles.items())},
             "hs_ac_coupling": {
                 "series_caps_detected": hs_ac_caps_total,
                 "caps_with_reference_cutout": hs_ac_caps_with_cutout,
@@ -2787,6 +3257,10 @@ def audit_pcb_file(
     bga_vippo: bool | None = None,
     board_plan: Any | None = None,
     board_plan_path: Path | None = None,
+    stackup_roles: dict[int | str, str] | None = None,
+    diff_pairs: list[Any] | None = None,
+    timing_groups: list[dict[str, Any]] | None = None,
+    auto_detect_diff_pairs: bool = False,
 ) -> dict[str, Any]:
     """High-level entry point: load `.eprj3` / `.epro2` / `.epcb2`, run PCB audit, and optionally emit annotated SVG."""
     docs = load_project_docs(project_path)
@@ -2797,7 +3271,15 @@ def audit_pcb_file(
 
         plan_obj = load_board_plan(Path(board_plan_path))
     eff_bga_vippo = bga_vippo if bga_vippo is not None else getattr(plan_obj, "bga_vippo", None)
-    report = audit_pcb_geometry(pcb, bga_vippo=eff_bga_vippo, board_plan=plan_obj)
+    report = audit_pcb_geometry(
+        pcb,
+        bga_vippo=eff_bga_vippo,
+        board_plan=plan_obj,
+        stackup_roles=stackup_roles,
+        diff_pairs=diff_pairs,
+        timing_groups=timing_groups,
+        auto_detect_diff_pairs=auto_detect_diff_pairs,
+    )
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_pcb_audit_svg(pcb, report), encoding="utf-8")

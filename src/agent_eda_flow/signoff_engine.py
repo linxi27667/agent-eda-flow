@@ -40,7 +40,15 @@ from .eprj3_parser import (
     parse_pcb_from_docs,
     point_in_polygon,
 )
-from .pcb_audit import DIFF_SUFFIX_PAIRS, RF_NET_RE, detect_hv_nets, detect_isolated_domains
+from .pcb_audit import (
+    DIFF_SUFFIX_PAIRS,
+    RF_NET_RE,
+    audit_timing_groups,
+    compute_diff_pair_body_coupling,
+    detect_hv_nets,
+    detect_isolated_domains,
+    resolve_pcb_layer_roles,
+)
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
 
 HIGH_SPEED_NET_RE = re.compile(
@@ -102,12 +110,21 @@ def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> 
     return inside
 
 
-def _adjacent_reference_layer(pcb: ParsedPcb, track_layer_id: int) -> int | None:
+def _adjacent_reference_layer(
+    pcb: ParsedPcb,
+    track_layer_id: int,
+    layer_roles: dict[int, str] | None = None,
+) -> int | None:
     inner_cu = sorted(
         {lid for lid in pcb.layers if 15 <= lid <= 46}
         | {pr.layer_id for pr in pcb.pours if 15 <= pr.layer_id <= 46}
     )
     if inner_cu:
+        roles = layer_roles or {}
+        plane_set = {
+            lid for lid, r in roles.items() if r in {"PLANE", "GND_PLANE", "PWR_PLANE"}
+        }
+        poured_lids = {pr.layer_id for pr in pcb.pours}
         if track_layer_id == 1:
             return inner_cu[0]
         if track_layer_id == 2:
@@ -115,7 +132,13 @@ def _adjacent_reference_layer(pcb: ParsedPcb, track_layer_id: int) -> int | None
         if track_layer_id in inner_cu:
             idx = inner_cu.index(track_layer_id)
             adj = [inner_cu[j] for j in (idx - 1, idx + 1) if 0 <= j < len(inner_cu)]
-            poured_lids = {pr.layer_id for pr in pcb.pours}
+            # Prefer immediately adjacent explicit GND/PWR plane (with pour first) over adjacent signal layers
+            for a in adj:
+                if a in plane_set and a in poured_lids:
+                    return a
+            for a in adj:
+                if a in plane_set:
+                    return a
             for a in adj:
                 if a in poured_lids:
                     return a
@@ -528,8 +551,12 @@ def run_production_signoff(
     hv_clearance_mil: float = 100.0,
     max_decap_loop_mil: float = 650.0,
     mipi_max_intra_skew_mil: float = 10.0,
+    stackup_roles: dict[int | str, str] | None = None,
+    diff_pairs: list[Any] | None = None,
+    timing_groups: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute the 6-gate fourth-order hardware sign-off suite on a `ParsedPcb`."""
+    """Execute the fourth-order hardware sign-off suite (including 6–12L stackup roles, diff-pair coupling & timing groups)."""
+    resolved_layer_roles = resolve_pcb_layer_roles(pcb, stackup_roles=stackup_roles)
     findings: list[dict[str, Any]] = []
 
     def add(
@@ -885,7 +912,18 @@ def run_production_signoff(
             for p in c.pads
             if p.net == pr.net and p.layer_id == 12 and _point_in_bbox(p.x, p.y, pr.bbox, pad=10.0)
         ]
-        if not anchors and not tht_anchors:
+        # Outer-layer local high-current SMD pours (e.g. Buck SW node, fused 24V entry) anchored
+        # directly to >= 2 same-net SMD pads on the same copper layer are electrically driven, not floating.
+        smd_anchors = (
+            [
+                p for c in pcb.components.values()
+                for p in c.pads
+                if p.net == pr.net and p.layer_id == pr.layer_id and _point_in_bbox(p.x, p.y, pr.bbox, pad=10.0)
+            ]
+            if pr.layer_id in {1, 2}
+            else []
+        )
+        if not anchors and not tht_anchors and len(smd_anchors) < 2:
             unanchored_pours += 1
             add(
                 "S5_FLOATING_POUR_ZERO_VIA",
@@ -973,7 +1011,7 @@ def run_production_signoff(
         tlen = _seg_len(t)
         if tlen < 24.0:
             continue
-        ref_lid = _adjacent_reference_layer(pcb, t.layer_id)
+        ref_lid = _adjacent_reference_layer(pcb, t.layer_id, layer_roles=resolved_layer_roles)
         if ref_lid is None or not pours_by_layer.get(ref_lid):
             continue
 
@@ -1211,6 +1249,146 @@ def run_production_signoff(
             code="LOW_GND_STITCH",
         )
 
+    # --- Gate S7: Differential Pair Tight-Coupling & High-Speed Timing-Group Audit (Wave 7) ---
+    from .pcb_metrics import compute_diff_pair_coupling_metrics
+
+    tracks_by_net_s7: dict[str, list[PcbTrack]] = {}
+    for tr_s7 in pcb.tracks:
+        if tr_s7.net:
+            tracks_by_net_s7.setdefault(tr_s7.net, []).append(tr_s7)
+    all_pads_s7 = [p for c in pcb.components.values() for p in c.pads]
+    non_hs_dp_re_s7 = re.compile(
+        r"(?:^|_)(?:XTAL|OSC|XIN|XOUT|CLK32K|MIC\d*|SPK\d*|LOUT|ROUT|AOUT)(?:$|_|[PN\d])",
+        re.IGNORECASE,
+    )
+    dp_specs_s7: list[tuple[str, str, float, float, float, bool]] = []
+    seen_s7_pairs: set[tuple[str, str]] = set()
+    if diff_pairs:
+        for dp_item in diff_pairs:
+            if isinstance(dp_item, dict):
+                pn_s = str(dp_item.get("p_net") or dp_item.get("pos") or dp_item.get("pos_net") or "").strip()
+                nn_s = str(dp_item.get("n_net") or dp_item.get("neg") or dp_item.get("neg_net") or "").strip()
+                w_s = float(dp_item.get("width_mil", 6.5) or 6.5)
+                g_s = float(dp_item.get("gap_mil", 8.0) or 8.0)
+                ms_s = float(dp_item.get("max_skew_mil", 25.0) or 25.0)
+            elif isinstance(dp_item, (list, tuple)) and len(dp_item) >= 2:
+                pn_s, nn_s = str(dp_item[0]).strip(), str(dp_item[1]).strip()
+                w_s, g_s, ms_s = 6.5, 8.0, 25.0
+            else:
+                continue
+            if pn_s and nn_s and pn_s != nn_s:
+                pk_s = (min(pn_s, nn_s), max(pn_s, nn_s))
+                if pk_s not in seen_s7_pairs:
+                    seen_s7_pairs.add(pk_s)
+                    dp_specs_s7.append((pn_s, nn_s, w_s, g_s, ms_s, True))
+    else:
+        for net_a in sorted(tracks_by_net_s7):
+            if non_hs_dp_re_s7.search(net_a):
+                continue
+            for sp_a, sn_a in DIFF_SUFFIX_PAIRS:
+                if net_a.upper().endswith(sp_a):
+                    pref_a = net_a[: len(net_a) - len(sp_a)]
+                    mate_a = next(
+                        (m for m in tracks_by_net_s7 if m.upper() == (pref_a + sn_a).upper() and m != net_a),
+                        None,
+                    )
+                    if mate_a:
+                        pk_a = (min(net_a, mate_a), max(net_a, mate_a))
+                        if pk_a not in seen_s7_pairs:
+                            seen_s7_pairs.add(pk_a)
+                            avg_w_a = sum(t.width for t in tracks_by_net_s7[net_a]) / max(1, len(tracks_by_net_s7[net_a]))
+                            dp_specs_s7.append((net_a, mate_a, avg_w_a, max(6.0, avg_w_a), 25.0, False))
+                    break
+
+    s7_diff_pairs: list[dict[str, Any]] = []
+    s7_diff_issues = 0
+    for pn_s, nn_s, w_s, g_s, ms_s, is_explicit in dp_specs_s7:
+        tp_s = tracks_by_net_s7.get(pn_s, [])
+        tn_s = tracks_by_net_s7.get(nn_s, [])
+        if not tp_s or not tn_s:
+            continue
+        vp_s = [v for v in pcb.vias if v.net == pn_s]
+        vn_s = [v for v in pcb.vias if v.net == nn_s]
+        pp_s = [p for p in all_pads_s7 if p.net == pn_s]
+        pn_pads = [p for p in all_pads_s7 if p.net == nn_s]
+        m_s7 = compute_diff_pair_coupling_metrics(
+            tp_s, tn_s, vp_s, vn_s, pp_s, pn_pads, width_mil=w_s, gap_mil=g_s, max_skew_mil=ms_s
+        )
+        b_s7 = compute_diff_pair_body_coupling(
+            tp_s, tn_s, pp_s, pn_pads, width_mil=w_s, gap_mil=g_s
+        )
+        cpct_s = float(m_s7["coupling_pct"])
+        body_cpct_s = float(b_s7["body_coupled_ratio_pct"])
+        eff_cpct_s = max(cpct_s, body_cpct_s) if b_s7["body_length_mil"] >= 60.0 else cpct_s
+        skew_s = float(m_s7["skew_mil"])
+        min_len_s = min(float(m_s7["len_pos_mil"]), float(m_s7["len_neg_mil"]))
+        fx_s = 0.5 * (tp_s[0].x1 + tp_s[0].x2)
+        fy_s = 0.5 * (tp_s[0].y1 + tp_s[0].y2)
+
+        status_s = "pass"
+        if is_explicit and eff_cpct_s < 35.0:
+            status_s = "error"
+            s7_diff_issues += 1
+            add(
+                "S7_DIFF_PAIR_UNCOUPLED",
+                "error",
+                f"{pn_s}/{nn_s} ({cpct_s:.1f}%)",
+                fx_s,
+                fy_s,
+                (
+                    f"Differential pair '{pn_s}/{nn_s}' coupling is {cpct_s:.1f}% (body={body_cpct_s:.1f}%, "
+                    f"max_sep={b_s7['max_separation_mil']:.1f} mil, skew={skew_s:.1f} mil) < 35.0%."
+                ),
+                "Reroute with `agent-eda pcb-ruler diff_pair` for tight constant-gap parallel coupling and 135-deg phase matching.",
+                code="DIFF_UNCOUPLED",
+            )
+        elif (is_explicit and eff_cpct_s < 60.0) or (not is_explicit and min_len_s >= 180.0 and eff_cpct_s < 50.0):
+            status_s = "warning"
+            s7_diff_issues += 1
+            add(
+                "S7_DIFF_PAIR_UNCOUPLED",
+                "warning",
+                f"{pn_s}/{nn_s} ({cpct_s:.1f}%)",
+                fx_s,
+                fy_s,
+                (
+                    f"Differential pair '{pn_s}/{nn_s}' has loose parallel coupling {cpct_s:.1f}% "
+                    f"(body={body_cpct_s:.1f}%, max_sep={b_s7['max_separation_mil']:.1f} mil, skew={skew_s:.1f} mil)."
+                ),
+                "Tighten differential pair parallel spacing using `agent-eda pcb-ruler diff_pair`.",
+                code="DIFF_UNCOUPLED",
+            )
+        if is_explicit and skew_s > ms_s + 0.05:
+            status_s = "error" if status_s != "error" else status_s
+            s7_diff_issues += 1
+            add(
+                "S7_DIFF_PAIR_SKEW",
+                "error",
+                f"{pn_s}/{nn_s} (skew={skew_s:.1f}mil)",
+                fx_s,
+                fy_s,
+                f"Differential pair '{pn_s}/{nn_s}' length skew {skew_s:.1f} mil exceeds limit {ms_s:.1f} mil.",
+                "Apply 135-deg phase compensation via `agent-eda pcb-ruler diff_pair`.",
+                code="DIFF_SKEW",
+            )
+        s7_diff_pairs.append(
+            {
+                "pair": f"{pn_s}/{nn_s}",
+                "len_pos_mil": float(m_s7["len_pos_mil"]),
+                "len_neg_mil": float(m_s7["len_neg_mil"]),
+                "skew_mil": skew_s,
+                "coupled_ratio_pct": cpct_s,
+                "body_coupled_ratio_pct": body_cpct_s,
+                "max_separation_mil": float(b_s7["max_separation_mil"]),
+                "median_separation_mil": float(b_s7["median_separation_mil"]),
+                "status": status_s,
+            }
+        )
+
+    timing_group_rep_s7 = audit_timing_groups(pcb, timing_groups)
+    for _g_gate, g_sev, g_item, gx, gy, g_msg, g_fix in timing_group_rep_s7["findings"]:
+        add("S7_TIMING_GROUP_SKEW", g_sev, g_item, gx, gy, g_msg, g_fix, code="TIMING_GROUP_SKEW")
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -1245,6 +1423,17 @@ def run_production_signoff(
             "poured_islands_total": island_rep["filled_islands_total"],
             "dead_copper_islands": island_rep["dead_islands_total"],
             "unstitched_copper_islands": island_rep["unstitched_islands_total"],
+            "diff_pairs_checked": len(s7_diff_pairs),
+            "diff_pair_coupling_issues": s7_diff_issues,
+            "timing_groups_checked": timing_group_rep_s7["groups_checked"],
+            "timing_group_errors": timing_group_rep_s7["error_count"],
+        },
+        "resolved_layer_roles": {str(k): v for k, v in sorted(resolved_layer_roles.items())},
+        "diff_pair_coupling_metrics": s7_diff_pairs,
+        "timing_group_metrics": {
+            "groups_checked": timing_group_rep_s7["groups_checked"],
+            "error_count": timing_group_rep_s7["error_count"],
+            "groups": timing_group_rep_s7["groups"],
         },
         "copper_island_metrics": island_rep,
         "via_wall_metrics": via_wall_rep,
@@ -1959,11 +2148,20 @@ def run_signoff_file(
     pcb_title: str | None = None,
     svg_out: Path | None = None,
     rf_target_width_mil: float | None = None,
+    stackup_roles: dict[int | str, str] | None = None,
+    diff_pairs: list[Any] | None = None,
+    timing_groups: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Load `.eprj3` / `.epro2` / `.epcb2`, run 5-gate fourth-order sign-off, and optionally emit 4-layer SVG."""
+    """Load `.eprj3` / `.epro2` / `.epcb2`, run fourth-order sign-off, and optionally emit multi-layer SVG."""
     docs = load_project_docs(project_path)
     pcb = parse_pcb_from_docs(docs, pcb_title=pcb_title)
-    report = run_production_signoff(pcb, rf_target_width_mil=rf_target_width_mil)
+    report = run_production_signoff(
+        pcb,
+        rf_target_width_mil=rf_target_width_mil,
+        stackup_roles=stackup_roles,
+        diff_pairs=diff_pairs,
+        timing_groups=timing_groups,
+    )
     if svg_out is not None:
         svg_out.parent.mkdir(parents=True, exist_ok=True)
         svg_out.write_text(render_signoff_layers_svg(pcb, report), encoding="utf-8")

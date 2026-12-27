@@ -93,11 +93,27 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
 - PCB 使用源工程绝对 mil，1 mil = 0.0254 mm。顶层可选 `units`（默认 `"mil"`，也可设为 `"mm"`）；不带 `_mil` 后缀的新增几何坐标与尺寸（`pours[].polygon`、`regions[].polygon`、`cutouts[].polygon/vertices`、`outline.size/polygon/corner_radius`、`placements.<REF>.silk.x/y/font_size`）按 `units` 换算为 mil，显式带 `_mil` 后缀字段始终按 mil 解析。位置为封装原点，角度逆时针。板面 1/2 对应顶/底，内层用工程的活动铜层 ID。坐标保留 0.001 mil、角度 0.01°。翻面后核对镜像、脚 1 和丝印。
 - `placements` 支持 `pos_mil, angle, layer_id, silk`，省略字段保持原值。移动默认不带走铜线与丝印（**零连带破坏**）；仅当某器件显式传入 `silk: {x, y, angle?, mirror?, visible?, font_size?}` 时，精确更新该器件的 Designator 丝印记录，绝不挪动任何未指定器件的丝印。逐段核对旧线，需要时用 `remove_track_ids`、`remove_via_ids` 精确移除未锁定对象。`tracks` 按相邻点拆段，`vias` 只写普通通孔。颜色用 `colors` 指定已有网络与 `#RRGGBB`，只改该网颜色属性。
 - 全部显式物理基元均走同一套 Fail-Fast 预检 + 写后重开回读契约：
+  - **`stackup`**：显式激活 2/4/6/8/10/12 层铜层并同步层名与角色：`{"copper_layers": [1, 15, ..., 2], "layer_names"?: {"15": "GND02", ...}, "layer_roles"?: {"15": "GND_PLANE", "16": "SIGNAL", ...}}`。同批次的 `tracks`/`pours`/`vias` 立即识别新激活铜层，6L+ 自动适用 `14/8 mil` 过孔工艺底线；若尝试关闭仍含未删铜线/铜皮的内层则直接拒写。
+  - **`fab_rules`**：显式同步至原生 `.epcb2` `RULE` 记录（`SAFE` / `TRACK` / `RADIUS` / `OTHER` / `DIFFER_ENTAIL`），支持 `copper_clearance_mil`、`min_track_mil`、`min_drill_mil`、`min_annular_ring_mil`、`min_hole_gap_mil` 与可选 `diff_rules`（`min_width_mil` / `default_width_mil` / `min_gap_mil` / `default_gap_mil` / `max_skew_mil`），写后重开回读断言 `fab_rules_readback`。
   - **`pours` / `remove_pour_ids`**：显式铺铜多边形。每条必选 `net`（须在源板焊盘网表中存在）、`layer_id`（须在活动铜层 ID 内）、`polygon`（≥3 有限点且面积 > 0）、`name`（非空字符串）；可选 `order`（默认 0）、`fineness`（≥1，默认 3）、`keep_island`（默认 `false`）、`force_rect`（默认 `false`）。`remove_pour_ids` 校验源板 `POUR` 记录存在、无重复且未锁定。
   - **`regions` / `remove_region_ids`**：显式禁布区 Keepout。每条必选 `layer_id`（须为源板有效层 ID）、`polygon`（≥3 有限点且面积 > 0）、`prohibit_types`（非空枚举列表：`COMPONENT`/`VIA`/`TRACK`/`FILL`/`COPPER`/`PLANE`/`POUR`/`ALL`，禁重复）；可选 `name`、`locked`（默认 `true`）。`remove_region_ids` 逐 ID 校验源板 `REGION` 存在且无重复。
   - **`cutouts` / `clear_existing_cutouts`**：显式板槽/挖空 Slot（层 12 实心挖空）。每条二选一传入 `polygon`（≥3 有限点且面积 > 0）或带圆角 `vertices`（`[x, y]` 或 `[x, y, radius>=0]`），可选 `name`、`locked`（默认 `true`）。`clear_existing_cutouts` 默认 `false`，绝不默认清源板槽。
   - **`outline`**：可选显式板框修改，不传则 100% 保持源板框不动。二选一传入 `{"polygon": [[x,y], ...], "corner_radius"?: r}` 或 `{"size_mil": [w,h], "corner_radius_mil"?: r}`（亦支持按 `units` 换算的 `size` / `corner_radius`，圆角须 `< 0.5*min(w,h)`）。
-- 重开比较目标记录、线孔/铺铜/禁布区/挖空/板框/指定丝印几何与焊盘网络，返回 `added_pours`、`removed_pours`、`added_regions`、`removed_regions`、`added_cutouts`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
+- 重开比较目标记录、叠层与规则、线孔/铺铜/禁布区/挖空/板框/指定丝印几何与焊盘网络，返回 `stackup_updated`、`layer_names`、`layer_roles`、`fab_rules_updated`、`fab_rules_readback`、`added_pours`、`removed_pours`、`added_regions`、`removed_regions`、`added_cutouts`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
+
+### 零黑盒 PCB 确定性几何尺子（`pcb-ruler` / `eda_pcb_ruler`）
+
+在保留 100% 自主设计决策权的前提下，可使用 `agent-eda pcb-ruler`（MCP 工具 `eda_pcb_ruler`）完成三类纯数学几何运算并输出可直接拼入 `draw-pcb` 的标准 `tracks` / `vias` JSON 片段与精确量化指标（无自动布局、无自动布线、无寻路求解器、不暗箱移位）：
+
+- **`diff_pair`**：按 Agent 显式给定的中心脊线 `centerline`、`layer_id`、`width_mil`、`gap_mil`、起止点或焊盘（`p_start/n_start` 或 `p_start_pad/n_start_pad`）生成 45° 对称短扇出与全程恒定间距平行双轨（90° 自动 45° 斜切），自动计算 `skew_mil` 并在较短线外侧插入 135°/45° 局部调相波（支持 `target_length_mil` 耦合蛇形等长与 `return_vias` 伴随回流地孔），返回 `p_len_mil`、`n_len_mil`、`skew_mil`、`coupled_ratio_pct`、`min_pn_gap_mil` 与碰撞预检。
+- **`bga_fanout`**：按 `ref`（或显式 `pads`）、`quadrant_mode`（`4quad` / `explicit` / `vippo`）、`via_od_mil`/`via_drill_mil`（如 6–12L `14/8 mil`）与 `dogbone_width_mil` 计算确定性 dogbone `tracks`、`vias`、`escape_points` 与只读 `collisions` 预检。
+- **`corridor`**：只读查询指定 `layer_id` 走廊 `bbox_mil` 沿 `axis`（`x`/`y`）方向的投影障碍清单 `obstacles`、安全通行中心坐标 `free_channels_mil`、`capacity_tracks` 与 `min_margin_mil`。
+
+```powershell
+python -m agent_eda_flow.cli pcb-ruler diff_pair --path "$work/p1" --spec diff_usb.json --out "$work/usb_dp.json"
+python -m agent_eda_flow.cli pcb-ruler bga_fanout --path "$work/p1" --ref U1 --quadrant-mode 4quad --via-od 14 --via-drill 8
+python -m agent_eda_flow.cli pcb-ruler corridor --path "$work/p1" --layer 16 --bbox 200 400 900 700 --axis x --width 4.5 --clearance 4.5
+```
 
 ```json
 {

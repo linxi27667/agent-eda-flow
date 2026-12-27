@@ -166,11 +166,36 @@ def main(argv: list[str] | None = None) -> int:
     scmp_base.add_argument("--extend-base", type=Path, help="Require all earlier BOM/pin nets to stay unchanged while allowing new sheets/parts (requires --out)")
     scmp.add_argument("--live", action="store_true", help="Permit real SYS_LIB client access for ic parts")
     scmp.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
-    board = sub.add_parser("draw-pcb", help="[RECOMMENDED] Apply exact placements, silk, tracks, vias, pours, regions, cutouts, outline and colors to a new copy")
+    board = sub.add_parser("draw-pcb", help="[RECOMMENDED] Apply exact stackup, fab_rules, placements, silk, tracks, vias, pours, regions, cutouts, outline and colors to a new copy")
     board.add_argument("--path", type=Path, required=True, help="Single-board .eprj3 project directory")
     board.add_argument("--patch", type=Path, required=True, help="Manual actions JSON (see docs/AGENT_DRAWING.md)")
     board.add_argument("--out", type=Path, required=True, help="New directory outside the input")
     board.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
+    pruler = sub.add_parser(
+        "pcb-ruler",
+        help="[RECOMMENDED] Pure deterministic PCB geometry rulers (diff_pair / bga_fanout / corridor) outputting draw-pcb JSON fragments & metrics (zero auto-solvers)",
+    )
+    pruler.add_argument(
+        "mode",
+        nargs="?",
+        choices=["diff_pair", "diff-pair", "bga_fanout", "bga-fanout", "corridor"],
+        default=None,
+        help="Ruler mode: diff_pair, bga_fanout, or corridor (may also be given inside --spec)",
+    )
+    pruler.add_argument("--spec", type=Path, default=None, help="Path to JSON spec for the selected ruler mode")
+    pruler.add_argument("--path", type=Path, default=None, help="Optional source .eprj3/.epcb2/.epro2 for pad lookup, BGA ref, collision pre-check, or corridor query")
+    pruler.add_argument("--out", type=Path, default=None, help="Optional path to write the output JSON result")
+    pruler.add_argument("--ref", default=None, help="BGA component designator for bga_fanout")
+    pruler.add_argument("--layer", type=int, default=None, help="Copper layer_id (1, 2, or 15..46)")
+    pruler.add_argument("--bbox", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Corridor bbox_mil [x1 y1 x2 y2]")
+    pruler.add_argument("--axis", choices=["x", "y"], default=None, help="Corridor travel axis ('x' horizontal or 'y' vertical)")
+    pruler.add_argument("--width", type=float, default=None, help="Track width_mil / track_width_mil")
+    pruler.add_argument("--clearance", type=float, default=None, help="Clearance in mil")
+    pruler.add_argument("--quadrant-mode", default=None, help="BGA fanout quadrant_mode ('4quad', 'explicit', 'vippo')")
+    pruler.add_argument("--angle", type=float, default=None, help="Explicit angle_deg for bga_fanout")
+    pruler.add_argument("--via-od", type=float, default=None, help="Via outer diameter in mil")
+    pruler.add_argument("--via-drill", type=float, default=None, help="Via drill diameter in mil")
+    pruler.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
 
     p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11 & work root")
     p_det.add_argument("--json", action="store_true")
@@ -255,11 +280,15 @@ def main(argv: list[str] | None = None) -> int:
     p_bom.add_argument("--sets", type=int, default=5, help="Number of board sets for shopping-cart quantity multiplier")
     p_bom.add_argument("--json", action="store_true")
 
-    p_paud = sub.add_parser("pcb-audit", help="[RECOMMENDED] 10-gate 4-layer EMC/safety/SMT PCB deep audit + Red-Circle SVG")
+    p_paud = sub.add_parser("pcb-audit", help="[RECOMMENDED] 10-gate 4..12-layer EMC/safety/SMT/diff-pair/timing PCB deep audit + Red-Circle SVG")
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
     p_paud.add_argument("--plan", "--board-plan", dest="plan", default=None, help="Optional board-plan.json path to enable P18 diff-pair coupling, bga_vippo & fabrication DRC rules")
+    p_paud.add_argument("--stackup-roles", default=None, help="Optional JSON file mapping copper layer_id -> role (SIGNAL/GND_PLANE/PWR_PLANE/PLANE/MIXED)")
+    p_paud.add_argument("--diff-pairs", default=None, help="Optional JSON file listing differential pairs for P18 coupling audit")
+    p_paud.add_argument("--timing-groups", default=None, help="Optional JSON file listing high-speed timing_groups for P19 intra/inter-group skew audit")
+    p_paud.add_argument("--check-diff-coupling", action="store_true", help="Auto-detect and audit differential-pair coupling even without --plan/--diff-pairs")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
     p_paud.add_argument("--json", action="store_true")
 
@@ -344,11 +373,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ho.add_argument("--mcu-des", default=None)
     p_ho.add_argument("--json", action="store_true")
 
-    p_so = sub.add_parser("signoff", help="Fourth-order 6-gate RF stub / 3W crosstalk / solder-mask dam / silk / 0-via pour / return-split sign-off")
+    p_so = sub.add_parser("signoff", help="Fourth-order 7-gate RF stub / 3W crosstalk / solder-mask dam / silk / 0-via pour / return-split / diff-coupling & timing-group sign-off")
     p_so.add_argument("--path", required=True, help="Path to .eprj3 folder, .epro2 archive, or .epcb2 file")
     p_so.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_so.add_argument("--rf-width", type=float, default=None, help="Optional target 50-ohm RF width in mil")
-    p_so.add_argument("--svg", default=None, help="Optional 4-layer inspection sheet SVG output path")
+    p_so.add_argument("--stackup-roles", default=None, help="Optional JSON file mapping copper layer_id -> role")
+    p_so.add_argument("--diff-pairs", default=None, help="Optional JSON file listing differential pairs")
+    p_so.add_argument("--timing-groups", default=None, help="Optional JSON file listing high-speed timing_groups")
+    p_so.add_argument("--svg", default=None, help="Optional multi-layer inspection sheet SVG output path")
     p_so.add_argument("--json", action="store_true")
 
     p_gs = sub.add_parser("ground-stitch", help="Synthesize collision-free stackup-aware (14/8 mil 6L+, 24.2/12.1 mil 2-4L) GND perimeter + interior matrix + island-seeking stitching vias")
@@ -582,8 +614,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.cmd in {"signal", "draw-sch", "sch-compose", "draw-pcb"}:
+    if args.cmd in {"signal", "draw-sch", "sch-compose", "draw-pcb", "pcb-ruler"}:
         from .manual_design import draw_pcb, draw_schematic
+        from .pcb_ruler import run_pcb_ruler
         from .sch_ruler import compose_schematic
         from .signal_trace import trace_signal
 
@@ -605,6 +638,40 @@ def main(argv: list[str] | None = None) -> int:
                     extend_base=args.extend_base,
                     live=args.live,
                 )
+            elif args.cmd == "pcb-ruler":
+                spec_obj: dict[str, Any] = (
+                    json.loads(args.spec.read_text(encoding="utf-8-sig")) if args.spec else {}
+                )
+                if not isinstance(spec_obj, dict):
+                    raise ValueError("--spec JSON must be an object")
+                if args.ref is not None:
+                    spec_obj["ref"] = args.ref
+                if args.layer is not None:
+                    spec_obj["layer_id"] = args.layer
+                if args.bbox is not None:
+                    spec_obj["bbox_mil"] = list(args.bbox)
+                if args.axis is not None:
+                    spec_obj["axis"] = args.axis
+                if args.width is not None:
+                    if (args.mode or spec_obj.get("mode")) == "corridor":
+                        spec_obj["track_width_mil"] = args.width
+                    else:
+                        spec_obj["width_mil"] = args.width
+                if args.clearance is not None:
+                    spec_obj["clearance_mil"] = args.clearance
+                if args.quadrant_mode is not None:
+                    spec_obj["quadrant_mode"] = args.quadrant_mode
+                if args.angle is not None:
+                    spec_obj["angle_deg"] = args.angle
+                if args.via_od is not None:
+                    spec_obj["via_od_mil"] = args.via_od
+                if args.via_drill is not None:
+                    spec_obj["via_drill_mil"] = args.via_drill
+                eff_mode = args.mode or str(spec_obj.get("mode") or "")
+                data = run_pcb_ruler(eff_mode, spec_obj, project_path=args.path)
+                if args.out is not None:
+                    args.out.parent.mkdir(parents=True, exist_ok=True)
+                    args.out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             else:
                 data = draw_pcb(args.path, json.loads(args.patch.read_text(encoding="utf-8-sig")), args.out)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
@@ -749,12 +816,19 @@ def main(argv: list[str] | None = None) -> int:
         svg_path = Path(args.svg) if args.svg else None
         plan_path = Path(args.plan) if getattr(args, "plan", None) else None
         bp = load_board_plan(plan_path) if plan_path is not None else None
+        sr_obj = json.loads(Path(args.stackup_roles).read_text(encoding="utf-8-sig")) if args.stackup_roles else None
+        dp_obj = json.loads(Path(args.diff_pairs).read_text(encoding="utf-8-sig")) if args.diff_pairs else None
+        tg_obj = json.loads(Path(args.timing_groups).read_text(encoding="utf-8-sig")) if args.timing_groups else None
         pcb_rep = audit_pcb_file(
             target,
             pcb_title=args.pcb_title,
             svg_out=svg_path,
             board_plan=bp,
             board_plan_path=plan_path,
+            stackup_roles=sr_obj,
+            diff_pairs=dp_obj,
+            timing_groups=tg_obj,
+            auto_detect_diff_pairs=bool(args.check_diff_coupling),
         )
         if args.include_eprj3_drc and (target.is_dir() or target.suffix.lower() == ".eprj3"):
             edir = target if target.is_dir() else target.parent
@@ -933,11 +1007,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "signoff":
         svg_p = Path(args.svg) if args.svg else None
+        sr_so = json.loads(Path(args.stackup_roles).read_text(encoding="utf-8-sig")) if args.stackup_roles else None
+        dp_so = json.loads(Path(args.diff_pairs).read_text(encoding="utf-8-sig")) if args.diff_pairs else None
+        tg_so = json.loads(Path(args.timing_groups).read_text(encoding="utf-8-sig")) if args.timing_groups else None
         so_res = run_signoff_file(
             Path(args.path),
             pcb_title=args.pcb_title,
             svg_out=svg_p,
             rf_target_width_mil=args.rf_width,
+            stackup_roles=sr_so,
+            diff_pairs=dp_so,
+            timing_groups=tg_so,
         )
         print(json.dumps(so_res, ensure_ascii=False, indent=2))
         return 0 if so_res["passed"] else 1

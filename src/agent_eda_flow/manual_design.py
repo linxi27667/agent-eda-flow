@@ -35,6 +35,8 @@ from .pcb_writer import (
     _polygon_to_v4_path,
     _pour_polygon_to_v4_path,
     _sanitize_pour_polygon,
+    apply_authored_fab_rules_to_record,
+    build_default_inner_layer_body,
     write_pcb_patch,
 )
 from .quality_gate import audit_project_electrical_rules, audit_project_quality
@@ -323,6 +325,10 @@ _MM_TO_MIL = 1.0 / 0.0254
 _VALID_REGION_PROHIBIT_TYPES = frozenset(
     {"COMPONENT", "VIA", "TRACK", "FILL", "COPPER", "PLANE", "POUR", "ALL"}
 )
+_VALID_STACKUP_LAYER_ROLES = frozenset(
+    {"SIGNAL", "PLANE", "GND_PLANE", "PWR_PLANE", "POWER_PLANE", "MIXED"}
+)
+_VALID_STACKUP_LAYER_COUNTS = frozenset({2, 4, 6, 8, 10, 12})
 
 
 def _fields(item, required, optional=()):
@@ -464,6 +470,8 @@ def _authored_patch(pcb, doc, data):
         (),
         (
             "units",
+            "stackup",
+            "fab_rules",
             "placements",
             "tracks",
             "vias",
@@ -485,7 +493,150 @@ def _authored_patch(pcb, doc, data):
     scale = _MM_TO_MIL if units_raw == "mm" else 1.0
 
     patch = PcbPatch(authored_only=True, preserve_manual_net_attrs=False)
-    layers = active_copper_layers(pcb)
+
+    # Explicit 2/4/6/8/10/12-layer copper stackup activation (evaluated BEFORE tracks/vias/pours pre-checks)
+    if "stackup" in data:
+        st_raw = data["stackup"]
+        _fields(st_raw, ("copper_layers",), ("layer_names", "layer_roles"))
+        raw_cu = st_raw["copper_layers"]
+        if not isinstance(raw_cu, list) or not raw_cu:
+            raise ValueError("stackup.copper_layers must be a non-empty list of copper layer IDs")
+        cu_list: list[int] = []
+        for idx_l, lid_raw in enumerate(raw_cu):
+            lid = _int(lid_raw, f"stackup.copper_layers[{idx_l}]")
+            if lid not in {1, 2} and not (15 <= lid <= 46):
+                raise ValueError(
+                    f"stackup.copper_layers[{idx_l}]={lid} is not a valid copper layer ID (1, 2, or 15..46)"
+                )
+            if lid in cu_list:
+                raise ValueError(f"Duplicate copper layer ID {lid} in stackup.copper_layers")
+            cu_list.append(lid)
+        if 1 not in cu_list or 2 not in cu_list:
+            raise ValueError("stackup.copper_layers must include outer copper layers 1 (Top) and 2 (Bottom)")
+        if len(cu_list) not in _VALID_STACKUP_LAYER_COUNTS:
+            raise ValueError(
+                f"stackup.copper_layers count {len(cu_list)} unsupported; expected one of {sorted(_VALID_STACKUP_LAYER_COUNTS)}"
+            )
+        cu_set = set(cu_list)
+        # Fail-fast if deactivating an inner layer that still carries tracks or pours not removed in this batch
+        rm_t_pre = set(data.get("remove_track_ids") or ())
+        rm_p_pre = set(data.get("remove_pour_ids") or ())
+        for tr in pcb.tracks:
+            if 15 <= tr.layer_id <= 46 and tr.layer_id not in cu_set and tr.track_id not in rm_t_pre:
+                raise ValueError(
+                    f"Cannot deactivate inner layer {tr.layer_id}: existing track {tr.track_id} ({tr.net}) still lives on it"
+                )
+        for pr in pcb.pours:
+            if 15 <= pr.layer_id <= 46 and pr.layer_id not in cu_set and pr.pour_id not in rm_p_pre:
+                raise ValueError(
+                    f"Cannot deactivate inner layer {pr.layer_id}: existing pour {pr.pour_id} ({pr.name}) still lives on it"
+                )
+        patch.stackup_copper_layers = list(cu_list)
+
+        if "layer_names" in st_raw:
+            ln_raw = st_raw["layer_names"]
+            if not isinstance(ln_raw, dict):
+                raise ValueError("stackup.layer_names must be an object mapping layer_id -> name")
+            for k_lid, v_name in ln_raw.items():
+                try:
+                    lid_i = int(k_lid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid layer ID key {k_lid!r} in stackup.layer_names") from exc
+                if lid_i not in cu_set:
+                    raise ValueError(
+                        f"stackup.layer_names references layer {lid_i} not in stackup.copper_layers"
+                    )
+                patch.stackup_layer_names[lid_i] = _non_empty_str(
+                    v_name, f"stackup.layer_names[{k_lid!r}]"
+                )
+
+        if "layer_roles" in st_raw:
+            lr_raw = st_raw["layer_roles"]
+            if not isinstance(lr_raw, dict):
+                raise ValueError("stackup.layer_roles must be an object mapping layer_id -> role")
+            for k_lid, v_role in lr_raw.items():
+                try:
+                    lid_i = int(k_lid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid layer ID key {k_lid!r} in stackup.layer_roles") from exc
+                if lid_i not in cu_set:
+                    raise ValueError(
+                        f"stackup.layer_roles references layer {lid_i} not in stackup.copper_layers"
+                    )
+                role_norm = _non_empty_str(v_role, f"stackup.layer_roles[{k_lid!r}]").upper()
+                if role_norm not in _VALID_STACKUP_LAYER_ROLES:
+                    raise ValueError(
+                        f"Invalid role {v_role!r} for layer {lid_i}; allowed: {sorted(_VALID_STACKUP_LAYER_ROLES)}"
+                    )
+                patch.stackup_layer_roles[lid_i] = role_norm
+
+    # Explicit native fab_rules synchronization (EasyEDA Pro RULE records)
+    if "fab_rules" in data:
+        fr_raw = data["fab_rules"]
+        _fields(
+            fr_raw,
+            (),
+            (
+                "copper_clearance_mil",
+                "min_track_mil",
+                "min_drill_mil",
+                "min_annular_ring_mil",
+                "min_hole_gap_mil",
+                "diff_rules",
+            ),
+        )
+        if not fr_raw:
+            raise ValueError("fab_rules must specify at least one rule field")
+        fr_clean: dict[str, object] = {}
+        for rk, floor_val in (
+            ("copper_clearance_mil", 1.5),
+            ("min_track_mil", 1.5),
+            ("min_drill_mil", 3.0),
+            ("min_annular_ring_mil", 1.5),
+            ("min_hole_gap_mil", 3.0),
+        ):
+            if rk in fr_raw:
+                rv = _number(fr_raw[rk])
+                if rv < floor_val:
+                    raise ValueError(f"fab_rules.{rk}={rv} must be >= {floor_val} mil")
+                fr_clean[rk] = rv
+        if "diff_rules" in fr_raw:
+            dr_raw = fr_raw["diff_rules"]
+            _fields(
+                dr_raw,
+                (),
+                (
+                    "min_width_mil",
+                    "default_width_mil",
+                    "max_width_mil",
+                    "min_gap_mil",
+                    "default_gap_mil",
+                    "max_skew_mil",
+                ),
+            )
+            if not dr_raw:
+                raise ValueError("fab_rules.diff_rules must specify at least one rule field")
+            dr_clean: dict[str, float] = {}
+            for dk in (
+                "min_width_mil",
+                "default_width_mil",
+                "max_width_mil",
+                "min_gap_mil",
+                "default_gap_mil",
+                "max_skew_mil",
+            ):
+                if dk in dr_raw:
+                    dv = _number(dr_raw[dk])
+                    if dk == "max_skew_mil":
+                        if dv < 0.0:
+                            raise ValueError(f"fab_rules.diff_rules.{dk} must be >= 0, got {dv!r}")
+                    elif dv <= 0.0:
+                        raise ValueError(f"fab_rules.diff_rules.{dk} must be > 0, got {dv!r}")
+                    dr_clean[dk] = dv
+            fr_clean["diff_rules"] = dr_clean
+        patch.fab_rules = fr_clean
+
+    layers = sorted(patch.stackup_copper_layers) if patch.stackup_copper_layers is not None else active_copper_layers(pcb)
     valid_region_layers = set(pcb.layers.keys()) | set(layers)
     nets = {p.net for c in pcb.components.values() for p in c.pads if p.net}
 
@@ -795,6 +946,8 @@ def _authored_patch(pcb, doc, data):
     has_outline_update = patch.board_outline_polygon is not None or patch.board_size_mil is not None
     if not any(
         (
+            patch.stackup_copper_layers is not None,
+            patch.fab_rules,
             patch.placements,
             patch.tracks,
             patch.vias,
@@ -951,6 +1104,41 @@ def _verify_board(original, pcb, patch, stage):
     if missing:
         raise ValueError(f"No native NET record for {sorted(missing)}")
 
+    # Expected LAYER updates & newly synthesized inner LAYER records from explicit `stackup`
+    expected_new_layer_recs: dict[str, dict] = {}
+    if patch.stackup_copper_layers is not None:
+        target_cu = {int(lid) for lid in patch.stackup_copper_layers}
+        seen_cu_lids: set[int] = set()
+        for rid, (kind, body) in list(expected.items()):
+            if kind == "LAYER" and isinstance(body, dict):
+                lid_l = int(body.get("layerId") or 0)
+                if lid_l in {1, 2} or 15 <= lid_l <= 46:
+                    seen_cu_lids.add(lid_l)
+                    nb_l = dict(body)
+                    active = lid_l in target_cu
+                    nb_l["use"] = active
+                    nb_l["show"] = active
+                    if lid_l in patch.stackup_layer_names:
+                        nb_l["layerName"] = str(patch.stackup_layer_names[lid_l])
+                    if lid_l in patch.stackup_layer_roles:
+                        nb_l["layerRole"] = str(patch.stackup_layer_roles[lid_l])
+                    expected[rid] = (kind, nb_l)
+        for lid_m in sorted(lid for lid in target_cu if lid not in seen_cu_lids and 15 <= lid <= 46):
+            rec_key = json.dumps(["LAYER", lid_m], separators=(",", ":"))
+            expected_new_layer_recs[rec_key] = build_default_inner_layer_body(
+                lid_m,
+                layer_name=patch.stackup_layer_names.get(lid_m),
+                layer_role=patch.stackup_layer_roles.get(lid_m),
+            )
+
+    # Expected RULE updates from explicit `fab_rules`
+    if patch.fab_rules:
+        for rid, (kind, body) in list(expected.items()):
+            if kind == "RULE" and isinstance(body, dict):
+                nb_r = apply_authored_fab_rules_to_record(rid, body, patch.fab_rules)
+                if nb_r != body:
+                    expected[rid] = (kind, nb_r)
+
     actual = {k: (kind, body) for k, (_, kind, body) in updated.records.items()}
     added = actual.keys() - original.records.keys()
     _compare(expected, {k: v for k, v in actual.items() if k not in added}, "PCB record")
@@ -977,6 +1165,7 @@ def _verify_board(original, pcb, patch, stage):
         for rid in sorted(added)
         if actual[rid][0] == "POLY" and (actual[rid][1] or {}).get("polyType") == "BOARD_OUTLINE"
     ]
+    added_layer_recs = {rid: actual[rid][1] for rid in sorted(added) if actual[rid][0] == "LAYER"}
 
     def lines(items):
         return Counter((t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width) for t in items)
@@ -1056,6 +1245,8 @@ def _verify_board(original, pcb, patch, stage):
         + len(added_region_recs)
         + len(added_cutout_recs)
         + len(added_outline_recs)
+        + len(added_layer_recs)
+        or added_layer_recs != expected_new_layer_recs
         or len(added_outline_recs) != expected_outline_added
         or (
             expected_new_outline_path is not None
@@ -1073,6 +1264,58 @@ def _verify_board(original, pcb, patch, stage):
         raise ValueError(
             "PCB geometry readback mismatch; check for duplicated lines, overlapping vias, or malformed pours/regions/cutouts"
         )
+
+    # Extract clean native RULE readback when fab_rules was applied
+    fab_rules_readback: dict[str, object] | None = None
+    if patch.fab_rules:
+        fab_rules_readback = {}
+        r_safe = actual.get('["RULE","SAFE","copperThickness1oz"]')
+        if r_safe and isinstance(r_safe[1], dict):
+            ss = (r_safe[1].get("ruleContext") or {}).get("safeSpacing") or []
+            if ss and isinstance(ss[0], dict) and isinstance(ss[0].get("content"), list) and len(ss[0]["content"]) > 1:
+                fab_rules_readback["copper_clearance_mil"] = ss[0]["content"][1][0]
+        r_trk = actual.get('["RULE","TRACK","copperThickness1oz"]')
+        if r_trk and isinstance(r_trk[1], dict):
+            tc = ((r_trk[1].get("ruleContext") or {}).get("track") or {}).get("content") or []
+            if tc and isinstance(tc[0], dict) and "stroMin" in tc[0]:
+                fab_rules_readback["min_track_mil"] = tc[0]["stroMin"]
+        r_via = actual.get('["RULE","RADIUS","viaSize"]')
+        if r_via and isinstance(r_via[1], dict):
+            rc = r_via[1].get("ruleContext") or {}
+            if isinstance(rc.get("minInner"), (int, float)):
+                fab_rules_readback["min_drill_mil"] = round(float(rc["minInner"]) * 2.0, 4)
+            if isinstance(rc.get("minRadius"), (int, float)) and isinstance(rc.get("minInner"), (int, float)):
+                fab_rules_readback["min_annular_ring_mil"] = round(float(rc["minRadius"]) - float(rc["minInner"]), 4)
+        r_oth = actual.get('["RULE","OTHER","otherClearance"]')
+        if r_oth and isinstance(r_oth[1], dict):
+            rc = r_oth[1].get("ruleContext") or {}
+            if isinstance(rc.get("holeClearance"), (int, float)):
+                fab_rules_readback["min_hole_gap_mil"] = rc["holeClearance"]
+        r_diff = actual.get('["RULE","DIFFER_ENTAIL","differentialPair"]')
+        if r_diff and isinstance(r_diff[1], dict) and "diff_rules" in patch.fab_rules:
+            rc = r_diff[1].get("ruleContext") or {}
+            sw_c = ((rc.get("stroWidth") or {}).get("content") or [{}])[0]
+            sp_c = ((rc.get("spacing") or {}).get("content") or [{}])[0]
+            fab_rules_readback["diff_rules"] = {
+                "min_width_mil": sw_c.get("stroMin"),
+                "default_width_mil": sw_c.get("stroDef"),
+                "max_width_mil": sw_c.get("stroMax"),
+                "min_gap_mil": sp_c.get("spacMin"),
+                "default_gap_mil": sp_c.get("spacDef"),
+                "max_skew_mil": rc.get("differPairLenTolerMax"),
+            }
+
+    active_cu_after = sorted(active_copper_layers(after))
+    layer_names_after = {
+        str(lid): str((after.layers.get(lid) or {}).get("layerName") or "")
+        for lid in active_cu_after
+        if lid in after.layers
+    }
+    layer_roles_after = {
+        str(lid): str((after.layers.get(lid) or {}).get("layerRole") or "")
+        for lid in active_cu_after
+        if lid in after.layers and (after.layers.get(lid) or {}).get("layerRole")
+    }
 
     return {
         "added_track_ids": [t.track_id for t in tracks],
@@ -1147,13 +1390,24 @@ def _verify_board(original, pcb, patch, stage):
         "colors": list(patch.net_attributes),
         "unchanged_pad_count": pad_map(after).total(),
         "pcb_uuid": after.uuid,
-        "active_copper_layers": sorted(active_copper_layers(after)),
+        "active_copper_layers": active_cu_after,
+        "stackup_updated": patch.stackup_copper_layers is not None,
+        "layer_names": layer_names_after,
+        "layer_roles": layer_roles_after,
+        "fab_rules_updated": bool(patch.fab_rules),
+        "fab_rules_readback": fab_rules_readback,
         "units": {"coords": "mil", "angle": "ccw_deg"},
     }
 
 
-def _offline_drc(path):
-    result = run_eprj3_script("drc", ["--dir", str(path), "--json", "--routed"])
+def _offline_drc(path, fab_rules: dict | None = None):
+    drc_args = ["--dir", str(path), "--json", "--routed"]
+    if isinstance(fab_rules, dict):
+        if "min_track_mil" in fab_rules:
+            drc_args.extend(["--min-track", str(fab_rules["min_track_mil"])])
+        if "copper_clearance_mil" in fab_rules:
+            drc_args.extend(["--clearance", str(fab_rules["copper_clearance_mil"])])
+    result = run_eprj3_script("drc", drc_args)
     if not isinstance(result["data"], dict) or "findings" not in result["data"]:
         raise ValueError(f"Offline DRC unavailable: {result['stderr'] or result['stdout']}")
     return result["data"]
@@ -1181,7 +1435,7 @@ def draw_pcb(path: Path, actions: dict, out: Path) -> dict:
         stage = Path(tmp) / "candidate"
         write_pcb_patch(src, patch, out_path=stage, target_pcb_uuid=doc.uuid)
         result = _verify_board(doc, pcb, patch, stage)
-        drc = _offline_drc(stage)
+        drc = _offline_drc(stage, fab_rules=patch.fab_rules)
 
         # Partial drawings can have opens. Reject new cross-net contact reports
         # even if the declared PAD_NET records are unchanged.

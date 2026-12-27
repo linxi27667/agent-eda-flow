@@ -62,7 +62,7 @@ def _make_session(tmp_path: Path, transport=None, **kwargs) -> StudioProjectSess
 
 
 def test_mcp_tool_count_preserved_and_stage_scoping() -> None:
-    assert len(MCP_TOOLS) == 46
+    assert len(MCP_TOOLS) == 47
     assert len(STAGES) == 7
     assert len(DEFECT_CATEGORIES) == 7
     for st in STAGES:

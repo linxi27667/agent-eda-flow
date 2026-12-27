@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` (46 active Agent-authored base, verification, Studio & Companion Plugin tools)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` (47 active Agent-authored base, verification, Studio & Companion Plugin tools)."""
 
 from __future__ import annotations
 
@@ -139,16 +139,34 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_draw_pcb",
-        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Apply explicit PCB placements, silkscreen coordinates, tracks, vias, pours, keepout regions, cutouts, board outline, and net colors to a fresh project copy with Fail-Fast pre-validation and reopen readback proof.",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Apply explicit PCB stackup (2..12L), fab_rules, placements, silkscreen coordinates, tracks, vias, pours, keepout regions, cutouts, board outline, and net colors to a fresh project copy with Fail-Fast pre-validation and reopen readback proof.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string", "description": "Source single-PCB .eprj3 project directory"},
                 "out_dir": {"type": "string", "description": "Fresh output directory outside project_path"},
-                "actions": {"type": "object", "description": "Manual PCB actions dict (units, placements, tracks, vias, colors, pours, regions, cutouts, outline, remove_*_ids)"},
+                "actions": {"type": "object", "description": "Manual PCB actions dict (units, stackup, fab_rules, placements, tracks, vias, colors, pours, regions, cutouts, outline, remove_*_ids)"},
                 "patch_path": {"type": "string", "description": "Alternative path to manual PCB actions JSON file"},
             },
             "required": ["project_path", "out_dir"],
+        },
+    },
+    {
+        "name": "eda_pcb_ruler",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Pure deterministic mathematical PCB geometry rulers (zero black-box solvers). Supports three modes: 'diff_pair' (tightly coupled parallel diff pair + 135-deg phase/length meanders + companion return vias), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone + escape coords + collision pre-check), and 'corridor' (read-only routing channel obstacle projection & capacity query). Outputs standard draw-pcb JSON fragments and exact metrics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["diff_pair", "bga_fanout", "corridor"],
+                    "description": "Deterministic ruler mode: diff_pair, bga_fanout, or corridor",
+                },
+                "spec": {"type": "object", "description": "Inline JSON spec for the chosen ruler mode"},
+                "spec_path": {"type": "string", "description": "Alternative path to JSON spec file"},
+                "project_path": {"type": "string", "description": "Optional source .eprj3/.epcb2/.epro2 path for pad lookup, BGA ref, collision pre-check, or corridor query"},
+            },
+            "required": ["mode"],
         },
     },
     {
@@ -278,7 +296,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_audit",
-        "description": "10-gate 4-layer EMC, 220VAC creepage, JLCPCB free-via, return-via & SMT tombstone audit + Red-Circle SVG.",
+        "description": "10-gate 4..12-layer EMC, 220VAC creepage, JLCPCB free-via, return-via, SMT tombstone, diff-pair coupling & timing-group audit + Red-Circle SVG.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -286,6 +304,10 @@ TOOLS: list[dict[str, Any]] = [
                 "pcb_title": {"type": "string", "description": "Optional PCB document title (e.g. 'PCB1'); omit to auto-select the active PCB document"},
                 "svg_out": {"type": "string"},
                 "board_plan_path": {"type": "string", "description": "Optional board-plan.json path to audit declared diff-pair coupling (P18)"},
+                "stackup_roles": {"type": "object", "description": "Optional map of copper layer_id -> role (SIGNAL/GND_PLANE/PWR_PLANE/PLANE/MIXED)"},
+                "diff_pairs": {"type": "array", "items": {"type": "object"}, "description": "Optional explicit differential pairs list for P18 coupling audit"},
+                "timing_groups": {"type": "array", "items": {"type": "object"}, "description": "Optional high-speed intra/inter-group length-matching rules (P19)"},
+                "auto_detect_diff_pairs": {"type": "boolean", "description": "Auto-detect differential pairs for coupling audit even without board_plan/diff_pairs"},
             },
             "required": ["project_path"],
         },
@@ -426,13 +448,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_signoff_audit",
-        "description": "Run fourth-order 5-gate RF stub / 3W crosstalk / paid microvia & solder-mask dam / 6-point silkscreen / 0-via floating pour sign-off and optionally render a 4-layer inspection SVG.",
+        "description": "Run fourth-order 7-gate RF stub / 3W crosstalk / paid microvia & solder-mask dam / 6-point silkscreen / 0-via floating pour / diff-pair coupling & timing-group sign-off and optionally render a multi-layer inspection SVG.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "pcb_title": {"type": "string"},
                 "rf_target_width_mil": {"type": "number"},
+                "stackup_roles": {"type": "object", "description": "Optional map of copper layer_id -> role (SIGNAL/GND_PLANE/PWR_PLANE/PLANE/MIXED)"},
+                "diff_pairs": {"type": "array", "items": {"type": "object"}, "description": "Optional explicit differential pairs list for S7 coupling & skew audit"},
+                "timing_groups": {"type": "array", "items": {"type": "object"}, "description": "Optional high-speed intra/inter-group length-matching rules"},
                 "svg_out": {"type": "string"},
             },
             "required": ["project_path"],
@@ -864,6 +889,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         if not isinstance(actions_obj, dict):
             raise ValueError("eda_draw_pcb requires 'actions' (object) or 'patch_path' (JSON file)")
         return draw_pcb(Path(str(args["project_path"])), actions_obj, Path(str(out_arg)))
+    if name == "eda_pcb_ruler":
+        from .pcb_ruler import run_pcb_ruler
+
+        spec_obj = args.get("spec")
+        if spec_obj is None and args.get("spec_path"):
+            spec_obj = json.loads(Path(str(args["spec_path"])).read_text(encoding="utf-8-sig"))
+        if not isinstance(spec_obj, dict):
+            raise ValueError("eda_pcb_ruler requires 'spec' (object) or 'spec_path' (JSON file)")
+        proj_p = Path(str(args["project_path"])) if args.get("project_path") else None
+        return run_pcb_ruler(str(args["mode"]), spec_obj, project_path=proj_p)
     if name == "eda_get_roadmap":
         return build_agent_roadmap(
             has_knowledge_base=args.get("has_knowledge_base") if "has_knowledge_base" in args else None,
@@ -934,7 +969,16 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "eda_pcb_audit":
         svg_p = Path(args["svg_out"]) if args.get("svg_out") else None
         bp_p = Path(args["board_plan_path"]) if args.get("board_plan_path") else None
-        return audit_pcb_file(Path(args["project_path"]), pcb_title=args.get("pcb_title"), svg_out=svg_p, board_plan_path=bp_p)
+        return audit_pcb_file(
+            Path(args["project_path"]),
+            pcb_title=args.get("pcb_title"),
+            svg_out=svg_p,
+            board_plan_path=bp_p,
+            stackup_roles=args.get("stackup_roles") if isinstance(args.get("stackup_roles"), dict) else None,
+            diff_pairs=list(args["diff_pairs"]) if isinstance(args.get("diff_pairs"), list) else None,
+            timing_groups=list(args["timing_groups"]) if isinstance(args.get("timing_groups"), list) else None,
+            auto_detect_diff_pairs=bool(args.get("auto_detect_diff_pairs", False)),
+        )
     if name == "eda_export_ibom":
         return export_ibom_html(Path(args["project_path"]), Path(args["out_html"]), pcb_title=args.get("pcb_title"))
     if name == "eda_diff_revisions":
@@ -1026,6 +1070,9 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             pcb_title=args.get("pcb_title"),
             svg_out=svg_p,
             rf_target_width_mil=rf_w,
+            stackup_roles=args.get("stackup_roles") if isinstance(args.get("stackup_roles"), dict) else None,
+            diff_pairs=list(args["diff_pairs"]) if isinstance(args.get("diff_pairs"), list) else None,
+            timing_groups=list(args["timing_groups"]) if isinstance(args.get("timing_groups"), list) else None,
         )
     if name == "eda_ground_stitch":
         op = Path(args["out_path"]) if args.get("out_path") else None

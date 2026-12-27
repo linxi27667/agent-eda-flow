@@ -80,7 +80,7 @@ def test_studio_server_full_lifecycle(tmp_path: Path) -> None:
         assert meta["studio_version"] == "4.0.0"
         assert meta["github"] == "linxi27667"
         assert "Jeason Liu" in meta["author"]
-        assert meta["mcp_tools_count"] == 46
+        assert meta["mcp_tools_count"] == 47
 
         # 3. Missing token / foreign origin rejected with 403
         code, _ = _req(base, "GET", "/api/projects")
@@ -482,7 +482,7 @@ def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
     try:
         # 1. Ping exposes engine_ready + mcp_tools_count
         code, ping = _req(base, "GET", "/api/plugin/ping", token="tok-eng-42")
-        assert code == 200 and ping["engine_ready"] is True and ping["mcp_tools_count"] == 46
+        assert code == 200 and ping["engine_ready"] is True and ping["mcp_tools_count"] == 47
 
         # 2. Upload rejects non-ZIP bytes and accepts real ZIP magic
         code, _ = _req(base, "POST", "/api/plugin/epro2/upload", token="tok-eng-42", body={"base64": base64.b64encode(b"not-a-zip").decode()})
@@ -667,7 +667,7 @@ def test_plugin_reverse_rpc_batch_resolve_and_sheet_names(tmp_path: Path) -> Non
     from agent_eda_flow import eda_client_bridge, mcp_server, sch_builder
     from agent_eda_flow.studio_server import StudioBackend, create_studio_server
 
-    assert len(mcp_server.TOOLS) == 46
+    assert len(mcp_server.TOOLS) == 47
 
     # 1. Reverse-RPC round-trip over live ThreadingHTTPServer (<100ms)
     bk = StudioBackend(

@@ -37,7 +37,7 @@ def test_studio_meta_branding() -> None:
     assert "Jeason Liu" in meta["author"]
     assert meta["github"] == AUTHOR_GITHUB == "linxi27667"
     assert meta["repo_url"] == "https://github.com/linxi27667/agent-eda-flow"
-    assert meta["mcp_tools_count"] == 46
+    assert meta["mcp_tools_count"] == 47
     assert meta["zero_runtime_deps"] is True
     footer = format_report_footer()
     assert "linxi27667" in footer and "#嘉立创EDA AI生态热身赛" in footer
