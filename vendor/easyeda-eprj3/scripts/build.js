@@ -163,12 +163,18 @@ function makeLibrary(project, design) {
           const num = String(pin.pinNumber !== undefined ? pin.pinNumber : pin.num);
           const x = Number(pin.x) || 0;
           const y = Number(pin.y) || 0;
+          // lib_Symbol.getGeometry() reports outward pin rotation (180=left,
+          // 0=right, 90=top, 270=bottom), opposite to .esch2 PIN records
+          // (0=left, 180=right, 270=top, 90=bottom). Normalize to the .esch2
+          // inward convention so outwardDir matches offline symbols identically.
+          const rawRot = Number(pin.rotation) || 0;
+          const normRot = (((rawRot + 180) % 360) + 360) % 360;
           return {
             num,
             name: pin.pinName || pin.name || num,
             x, y,
             length: Number(pin.length) || 10,
-            rotation: Number(pin.rotation) || 0,
+            rotation: normRot,
             type: pin.direction || null,
             tip: { x, y }
           };
@@ -290,15 +296,24 @@ function makeLibrary(project, design) {
   return { symbolOf, footprintOf, symbolCache, footprintCache };
 }
 
-// Orientation of a two-pin symbol from its actual pin tips: stacked along Y
-// means the part is vertical and its designator/name rows belong BESIDE the
-// body (the bbox aspect alone misreads small bodies like a rotated CAP).
+// Orientation of a two-pin symbol from its actual pin tips & pin directions:
+// stacked along Y AND pins exiting vertically (e.g. vertical R/C/L/D/LED) means
+// the left/right sides are open for beside-body Designator/Name labels.
+// A 2-pin header/terminal whose pins exit horizontally (CN1/CN7/TP1) has wires on
+// its side and MUST place Designator above / Name below instead.
 function twoPinIsVertical(sym, rotation) {
   const pins = (sym && sym.pins) || [];
   if (pins.length !== 2) return undefined;
-  const a = G.rotate(pins[0].x, pins[0].y, rotation || 0);
-  const b = G.rotate(pins[1].x, pins[1].y, rotation || 0);
-  return Math.abs(a.y - b.y) > Math.abs(a.x - b.x);
+  const rot = rotation || 0;
+  const a = G.rotate(pins[0].x, pins[0].y, rot);
+  const b = G.rotate(pins[1].x, pins[1].y, rot);
+  if (Math.abs(a.y - b.y) <= Math.abs(a.x - b.x)) return false;
+  // Verify pins actually exit vertically (inward rotation 90 or 270 -> |sin| > |cos|)
+  const anyHorizExit = pins.some((p) => {
+    const r = ((Number(p.rotation) || 0) + rot) * Math.PI / 180;
+    return Math.abs(Math.cos(r)) > Math.abs(Math.sin(r)) + 0.1;
+  });
+  return !anyHorizExit;
 }
 
 function deviceBomAttributes(part) {
@@ -820,7 +835,7 @@ function main() {
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
     })]);
     em.addLines([E.schTextLine({
-      x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? 8 : 20),
+      x: b.rect.x1 + 10, y: b.rect.y2 - (carbonZones ? (design.frame?.zoneTitleInset ?? 8) : 20),
       value: b.title, fontSize: carbonZones ? (bw < 280 ? 11 : ((solidZone || tightZone) ? 13 : 15)) : 14,
       ...(carbonZones ? { color: '#AA00AA', fontWeight: true, align: 'LEFT_TOP' } : {}),
       zIndex: em.nextZ(), ticketBase: em.nextTicket()
@@ -1035,6 +1050,23 @@ function main() {
       }
       const rows = E.attrRows(body, ((sym && sym.pins) || []).length <= 2, pl.x, pl.y,
         twoPinIsVertical(sym, pl.rotation));
+      // Multi-pin ICs with bottom-pointing pins and no top-pointing pins (e.g. TLV1117,
+      // ESP32-S3-WROOM-1) place both Designator and Name cleanly ABOVE the body so
+      // Name never sits across bottom pin wires.
+      if (body && ((sym && sym.pins) || []).length > 2) {
+        const pRot = pl.rotation || 0;
+        let hasBotPin = false, hasTopPin = false;
+        for (const pin of sym.pins) {
+          const rad = ((Number(pin.rotation) || 0) + pRot) * Math.PI / 180;
+          const oy = -Math.sin(rad);
+          if (oy < -0.5) hasBotPin = true;
+          if (oy > 0.5) hasTopPin = true;
+        }
+        if (hasBotPin && !hasTopPin) {
+          rows.Designator = { x: body.x1, y: body.y2 + 18 };
+          rows.Name = { x: body.x1, y: body.y2 + 6 };
+        }
+      }
       for (const key of ['Designator', 'Name']) {
         const k = `${pageName}|${ref}|${key}`;
         if (seenAttr.has(k)) continue;

@@ -101,7 +101,12 @@ def _arc(start, end, vector, clockwise, sag, quantum):
     cx, cy = start[0] + vector[0], start[1] + vector[1]
     r = math.hypot(*vector)
     mismatch = abs(math.dist(end, (cx, cy)) - r)
-    if r == 0 or mismatch > 2 * quantum:
+    # Independent RS-274X integer quantization of start, end, and (I, J) can shift
+    # |dist(end, center) - r| by up to 2*sqrt(2)*quantum (~2.83*quantum, e.g. ~21 nm at 4.5 mm format).
+    # Allow up to 3*quantum (capped at 5% of radius for tiny degenerate arcs) while still
+    # propagating exact `mismatch` into `arc_error_nm` so uncertainty bounds stay sound.
+    max_quant_err = max(2 * quantum, min(3 * quantum, 0.05 * r))
+    if r == 0 or mismatch > max_quant_err:
         raise ValueError("invalid radius")
     a = math.atan2(start[1] - cy, start[0] - cx)
     b = math.atan2(end[1] - cy, end[0] - cx)

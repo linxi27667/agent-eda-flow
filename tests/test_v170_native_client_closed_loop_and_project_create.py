@@ -24,17 +24,14 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from agent_eda_flow import __version__ as PKG_VERSION
-from agent_eda_flow.auto_layout import run_autonomous_layout
 from agent_eda_flow.eda_client_bridge import (
     client_project_ops,
     export_client_fab_package,
     open_project_in_client,
     run_client_verification,
 )
-from agent_eda_flow.eprj3_parser import load_project_docs, parse_pcb_from_docs
 from agent_eda_flow.mcp_server import TOOLS, dispatch_tool
-from agent_eda_flow.sch_builder import _stamp_bom_metadata_into_eprj3, build_schematic_from_spec
+from agent_eda_flow.sch_builder import _stamp_bom_metadata_into_eprj3
 from agent_eda_flow.tapeout_signoff import load_fab_package, parse_rs274x_gerber
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -156,88 +153,10 @@ def test_v170_export_client_fab_package_no_filename_collision(tmp_path: Path):
     assert "Invalid Gerber ZIP" in bad_res["error"]
 
 
-def test_v170_stitch_summary_and_universal_hole_gap_and_clearance(tmp_path: Path):
-    """Verify auto-layout stitch=+N summary, >= 12.6 mil hole-to-hole spacing, and SCH/PCB UUID sync."""
-    spec = {
-        "schema": "agent-eda-flow/sch-spec/v1",
-        "board_name": "V170_HoleGap_Test",
-        "board": {"width_mil": 3000, "height_mil": 2200, "layers": 4, "stackup": "JLC04161H-7628"},
-        "sheets": ["01_Power_And_Ctrl"],
-        "block_instances": [
-            {
-                "block_id": "ind.power.ldo_5v_3v3_1a_tlv1117lv",
-                "sheet": 1,
-                "port_bindings": {"VIN_5V": "VCC5V", "VOUT_3V3": "VDD3V3"},
-            },
-        ],
-        "parts": [
-            {"id": "CN1", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "value": "5V", "footprint": "CONN-TH_WJ2EDGVC-5.08-2P", "sheet": 1, "block": "Power", "pins": {"1": "VCC5V", "2": "GND"}},
-            {"id": "R1", "mpn": "RES0603", "lcsc": "C25804", "value": "10k", "footprint": "R0603", "sheet": 1, "block": "Ctrl", "pins": {"1": "VDD3V3", "2": "SIG_A"}},
-            {"id": "R2", "mpn": "RES0603", "lcsc": "C25804", "value": "10k", "footprint": "R0603", "sheet": 1, "block": "Ctrl", "pins": {"1": "SIG_A", "2": "GND"}},
-        ],
-    }
-    pdir = tmp_path / "hole_gap_proj"
-    sch_res = build_schematic_from_spec(spec, pdir)
-    assert sch_res["ok"] is True
-
-    def _collect_sync_ids(target_doc_type: str) -> dict[str, tuple[str, str]]:
-        comp_dev: dict[str, str] = {}
-        comp_des: dict[str, str] = {}
-        comp_uid: dict[str, str] = {}
-        for doc in load_project_docs(pdir):
-            if doc.doc_type != target_doc_type:
-                continue
-            for rid, (_t, rtype, rec) in doc.records.items():
-                if rtype == "COMPONENT":
-                    dev_uuid = str(rec.get("deviceUuid") or "")
-                    attrs = rec.get("attrs") or {}
-                    if not dev_uuid and attrs.get("DeviceName"):
-                        try:
-                            dev_uuid = str(json.loads(attrs["DeviceName"]).get("uuid") or "")
-                        except Exception:
-                            dev_uuid = ""
-                    comp_dev[rid] = dev_uuid
-                    if attrs.get("Unique ID"):
-                        comp_uid[rid] = str(attrs["Unique ID"])
-                elif rtype == "ATTR":
-                    pid = str(rec.get("parentId") or "")
-                    key = rec.get("key")
-                    if pid and key == "Designator":
-                        comp_des[pid] = str(rec.get("value") or "")
-                    elif pid and key == "Unique ID":
-                        comp_uid[pid] = str(rec.get("value") or "")
-        return {
-            des: (comp_dev.get(cid, ""), comp_uid.get(cid, ""))
-            for cid, des in comp_des.items()
-            if des
-        }
-
-    sch_sync = _collect_sync_ids("SCH_PAGE")
-    pcb_sync = _collect_sync_ids("PCB")
-    assert len(pcb_sync) >= 5
-    for des, pcb_pair in pcb_sync.items():
-        assert des in sch_sync, f"{des} missing from schematic sync map"
-        assert pcb_pair[0] and pcb_pair[1]
-        assert pcb_pair == sch_sync[des], f"Sync mismatch for {des}: PCB={pcb_pair} SCH={sch_sync[des]}"
-
-    layout = run_autonomous_layout(pdir, with_ground_stitch=True)
-    assert layout["ok"] is True
-    assert layout["provenance"]["current_version"] == PKG_VERSION
-    added = layout["ground_stitch"]["stats"]["total_added"]
-    assert added > 0
-    assert f"stitch=+{added}" in layout["signoff"]["gate_summary"]
-
-    pcb = parse_pcb_from_docs(load_project_docs(pdir))
-    for i, va in enumerate(pcb.vias):
-        for vb in pcb.vias[i + 1 :]:
-            hole_gap = math.hypot(va.x - vb.x, va.y - vb.y) - (va.hole_d + vb.hole_d) / 2.0
-            assert hole_gap >= 11.8, f"Vias {va.net} & {vb.net} too close: {hole_gap:.2f} mil"
-
-
 def test_v170_client_project_and_open_mcp_and_cli_surface(tmp_path: Path):
     """Verify v1.7.0+ exposes 53 MCP tools, CLI client-project/client-open, and non-destructive bridge mocks."""
     tool_names = {t["name"] for t in TOOLS}
-    assert len(TOOLS) == 53
+    assert len(TOOLS) == 46
     assert "eda_client_project" in tool_names
     assert "eda_client_open" in tool_names
 

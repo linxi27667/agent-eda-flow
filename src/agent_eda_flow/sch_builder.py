@@ -21,6 +21,7 @@ Agent-driven MCP/CLI primitives (`eda_sch_build` / `eda_sch_patch`):
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import re
 import secrets
 import shutil
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,10 +47,11 @@ from .eda_client_bridge import (
 )
 from .eprj3_bridge import run_eprj3_script
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
-from .parts_catalog import standardize_part_spec
+from .parts_catalog import packages_compatible, parse_canonical_package, standardize_part_spec
 from .physics_solver import solve_schematic_physics
 from .sch_engine import (
     audit_schematic_canvas,
+    polish_schematic_titles_and_symbol_headers,
     settle_generated_terminal_labels,
     synthesize_offsheet_layout_panels,
 )
@@ -61,6 +64,7 @@ from .sch_topology_layout import (
     route_datasheet_schematic_wires,
     truncate_mux_pin_name,
 )
+from .si_pi_engine import JLCPCB_STACKUPS, StackupPreset
 
 SPEC_FILENAME = "agent_sch_spec.json"
 
@@ -133,59 +137,120 @@ def _is_power_up_net(net: str) -> bool:
             "DVDD",
             "PVDD",
             "VDDA",
+            "AVCC",
+            "DVCC",
+            "PVCC",
+            "VCCA",
         ))
         or _POWER_VOLT_RE.match(u)
     )
+
+
+_DEFAULT_STACKUP_BY_LAYERS: dict[int, str] = {
+    2: "JLC-2L-1.6MM",
+    4: "JLC04161H-7628",
+    6: "JLC06161H-3313",
+    8: "JLC08161H-3313",
+    10: "JLC10161H-3313",
+    12: "JLC12161H-3313",
+}
+_SUPPORTED_PCB_LAYERS: frozenset[int] = frozenset(
+    {p.layers for p in JLCPCB_STACKUPS.values()} | set(_DEFAULT_STACKUP_BY_LAYERS.keys())
+)
+_STACKUPS_BY_UPPER: dict[str, StackupPreset] = {k.upper(): v for k, v in JLCPCB_STACKUPS.items()}
+
+
+def _lookup_stackup_preset(stackup: str | None) -> StackupPreset | None:
+    s = str(stackup or "").strip()
+    if not s:
+        return None
+    return JLCPCB_STACKUPS.get(s) or _STACKUPS_BY_UPPER.get(s.upper())
 
 
 def _infer_layers_from_stackup(stackup: str | None) -> int | None:
     s = str(stackup or "").strip().upper()
     if not s:
         return None
+    preset = _lookup_stackup_preset(s)
+    if preset is not None:
+        return int(preset.layers)
     m_jlc = re.search(r"JLC(\d{2})\d{3}", s)
     if m_jlc:
         val = int(m_jlc.group(1))
-        if val in {2, 4, 6, 8, 10, 12}:
+        if val > 0:
             return val
     m_l = re.search(r"(?:^|[-_])(\d{1,2})L(?:[-_]|$)", s)
     if m_l:
         val = int(m_l.group(1))
-        if val in {2, 4, 6, 8, 10, 12}:
+        if val > 0:
             return val
     return None
 
 
 def _default_stackup_for_layers(layers: int) -> str:
-    if layers >= 8:
-        return "JLC08161H-3313"
-    if layers >= 6:
-        return "JLC06161H-3313"
-    if layers <= 2:
-        return "JLC-2L-1.6MM"
-    return "JLC04161H-7628"
+    if layers not in _DEFAULT_STACKUP_BY_LAYERS:
+        raise ValueError(
+            f"Unsupported PCB layer count: {layers}. Supported layer counts: {sorted(_SUPPORTED_PCB_LAYERS)}"
+        )
+    return _DEFAULT_STACKUP_BY_LAYERS[layers]
 
 
 def _resolve_board_layers_and_stackup(spec: dict[str, Any]) -> tuple[int, str]:
-    """Resolve `(layers, stackup)` accepting BOTH nested `board.layers`/`board.stackup` AND top-level `pcb_layers`/`stackup`."""
+    """Resolve `(layers, stackup)` via unified `stackup_resolver` without silent tier aliasing or conflict suppression.
+
+    Accepts nested `board.layers`/`board.stackup`/`board.custom_stackup` and top-level
+    `pcb_layers`/`layers`/`stackup`/`custom_stackup`. Raises `ValueError` on unsupported
+    layer counts (e.g. 1, 14, 16, 32) or conflicting `(layers, stackup)` declarations.
+    """
+    from .stackup_resolver import resolve_board_layers_and_stackup
+
     board_cfg = spec.get("board") if isinstance(spec.get("board"), dict) else {}
-    raw_stackup = board_cfg.get("stackup") or spec.get("stackup")
-    raw_layers = board_cfg.get("layers")
-    if raw_layers is None:
-        raw_layers = spec.get("pcb_layers")
-    if raw_layers is None:
-        raw_layers = spec.get("layers")
-    layers: int | None = None
-    if raw_layers is not None:
+
+    raw_stackups = [
+        str(v).strip()
+        for v in (board_cfg.get("stackup"), spec.get("stackup"))
+        if v is not None and str(v).strip()
+    ]
+    if len({s.upper() for s in raw_stackups}) > 1:
+        raise ValueError(f"Conflicting stackup declarations: {raw_stackups}")
+    raw_stackup = raw_stackups[0] if raw_stackups else None
+
+    raw_layer_vals = [
+        v
+        for v in (board_cfg.get("layers"), spec.get("pcb_layers"), spec.get("layers"))
+        if v is not None
+    ]
+    parsed_layers: list[int] = []
+    for lv in raw_layer_vals:
+        if isinstance(lv, bool):
+            raise ValueError(f"Invalid boolean PCB layer count: {lv!r}")
         try:
-            layers = int(raw_layers)
-        except (TypeError, ValueError):
-            layers = None
-    if layers is None:
-        layers = _infer_layers_from_stackup(raw_stackup)
-    if layers is None or layers < 2:
-        layers = 4
-    stackup = str(raw_stackup).strip() if raw_stackup else _default_stackup_for_layers(layers)
-    return layers, stackup
+            parsed_layers.append(int(lv))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid PCB layer count: {lv!r}") from exc
+    if len(set(parsed_layers)) > 1:
+        raise ValueError(f"Conflicting layer count declarations: {parsed_layers}")
+    layers: int | None = parsed_layers[0] if parsed_layers else None
+
+    # Primary unified resolution path via stackup_resolver (handles registered presets, custom_stackup,
+    # explicit conflict rejection, and honest UNSUPPORTED rejection for 1/14/16/32L).
+    try:
+        return resolve_board_layers_and_stackup(spec, default_layers=4)
+    except ValueError:
+        # Backward-compatible allowance ONLY for an unregistered vendor code whose encoded layer count
+        # explicitly matches a supported registered tier (e.g. `{"board": {"layers": 6, "stackup": "JLC06161H-7628"}}`),
+        # while still strictly rejecting unsupported layer counts or layer/stackup conflicts.
+        if raw_stackup and _lookup_stackup_preset(raw_stackup) is None and not (
+            board_cfg.get("custom_stackup") or spec.get("custom_stackup")
+        ):
+            inferred = _infer_layers_from_stackup(raw_stackup)
+            if (
+                inferred is not None
+                and inferred in _SUPPORTED_PCB_LAYERS
+                and (layers is None or layers == inferred)
+            ):
+                return inferred, raw_stackup
+        raise
 
 
 def _extract_declared_net_names(raw: Any) -> set[str]:
@@ -251,8 +316,13 @@ def _collect_preserved_intra_block_nets(
 
 
 def _is_gnd_down_net(net: str) -> bool:
-    u = (net or "").upper()
-    return u in GND_RAILS_DOWN or u.startswith(("GND_ISO", "GNDA", "GNDP"))
+    u = (net or "").strip().upper()
+    return bool(
+        u in GND_RAILS_DOWN
+        or u in {"VSS", "VSSA", "AVSS", "DVSS", "TVSS", "CHS_GND"}
+        or u.startswith(("GND_ISO", "GND_", "GNDA", "GNDP"))
+        or u.endswith(("_GND", "_VSS"))
+    )
 
 
 def _two_pin_passive_footprint(fp_hint: str, p1: str, p2: str, ref_prefix: str) -> str | dict[str, Any]:
@@ -1022,6 +1092,43 @@ def _sanitize_user_net_name(raw: Any) -> str:
     return s or "NC"
 
 
+def _parse_circuit_revision_ref_parts(raw_rev: Any) -> bool | None:
+    if raw_rev is None:
+        return None
+    rev = str(raw_rev).strip().lower()
+    if not rev:
+        return None
+    if rev in {"reference-v2", "reference", "ref-v2", "v2"}:
+        return True
+    if rev in {"legacy-v1", "legacy", "v1"}:
+        return False
+    raise ValueError(
+        f"Unsupported circuit_revision '{raw_rev}'. Expected 'reference-v2' or 'legacy-v1'."
+    )
+
+
+def _resolve_include_reference_parts(spec: dict[str, Any], bi: dict[str, Any] | None = None) -> bool:
+    """Resolve optional reference-part inclusion purely from explicit circuit revision / assembly options.
+
+    Paper/frame presets (`carbon-a4`, `carbon-a3`) and empty `quality={}` dicts never mutate BOM or netlist.
+    """
+    if isinstance(bi, dict):
+        if bi.get("include_reference_parts") is not None:
+            return bool(bi["include_reference_parts"])
+        bi_rev = _parse_circuit_revision_ref_parts(bi.get("circuit_revision"))
+        if bi_rev is not None:
+            return bi_rev
+    if spec.get("include_reference_parts") is not None:
+        return bool(spec["include_reference_parts"])
+    spec_rev = _parse_circuit_revision_ref_parts(spec.get("circuit_revision"))
+    if spec_rev is not None:
+        return spec_rev
+    quality_cfg = spec.get("quality")
+    if isinstance(quality_cfg, dict) and str(quality_cfg.get("profile") or "").strip().lower() == "datasheet-v1":
+        return True
+    return False
+
+
 def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Expand `block_instances` + explicit `parts` into normalized `(sheet_names, blocks, parts)` while preserving 100% real pin numbers."""
     raw_sheets = [
@@ -1029,8 +1136,6 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         for idx, s in enumerate(spec.get("sheets") or [])
     ]
     ref_counters: dict[str, int] = {}
-    preset_low = str(spec.get("preset") or (spec.get("frame") or {}).get("preset") or "").strip().lower()
-    include_ref_parts = ("quality" in spec) or (preset_low == "carbon-a3")
 
     explicit_parts = copy.deepcopy(spec.get("parts") or [])
     for ep in explicit_parts:
@@ -1067,7 +1172,8 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
         pin_overrides = bi.get("pin_overrides") or {}
         unused_ports_nc = bool(bi.get("unused_ports_nc", False))
         sheet_no = int(bi.get("sheet", 1))
-        # Older schematic specs and their ECOs retain their original BOM; carbon-a3 and datasheet-v1 include reference output caps.
+        # Circuit revision / explicit assembly flags control optional reference parts; paper preset & empty quality never do.
+        include_ref_parts = _resolve_include_reference_parts(spec, bi)
         inst = instantiate_block(bid, instance_idx=inst_idx, port_bindings=bindings, include_reference_parts=include_ref_parts)
         rkey_cur = (
             sheet_no,
@@ -1224,7 +1330,7 @@ def _normalize_spec_to_flat_parts_and_blocks(spec: dict[str, Any]) -> tuple[list
 
     max_sheet = max([int(b["sheet"]) for b in norm_blocks] + [len(raw_sheets), 1])
     sheet_names = [
-        raw_sheets[i] if i < len(raw_sheets) else f"0{i + 1}_原理图第{i + 1}页"
+        raw_sheets[i] if i < len(raw_sheets) else f"{i + 1:02d}_原理图第{i + 1}页"
         for i in range(max_sheet)
     ]
     return sheet_names, norm_blocks, norm_parts
@@ -1755,21 +1861,23 @@ def _build_design_part_entry(
             entry_ic["role"] = "shunt"
         return entry_ic
 
-    # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds)
+    # Case A: Offline 2-pin passive / diode / fuse / LED (for headless CI / no-client builds).
+    # Always map standard 2-pin discretes (R/C/L/D/LED/F) to real vector presets rather than
+    # bare rectangles (even when offline pinout cache has a verified entry for the MPN).
     verified = _find_pinout_with_syslib_fallback(
         lcsc or mpn,
         hydrated_cache_path=hydrated_cache_path,
         syslib_cache_path=syslib_cache_path,
     )
-    if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"} and verified is None:
+    if len(raw_pins) == 2 and pref in {"R", "C", "L", "D", "LED", "F"}:
         pkeys = sorted(raw_pins.keys(), key=lambda x: (int(x) if x.isdigit() else 999, x))
         fp_spec = (
             pt["footprint"]
             if isinstance(pt["footprint"], dict)
             else _two_pin_passive_footprint(str(pt["footprint"]), pkeys[0], pkeys[1], pref)
         )
-        if pref in {"R", "C", "L", "D", "LED"} and pkeys == ["1", "2"]:
-            sym_map = {"R": "RES", "C": "CAP", "L": "IND", "D": "DIODE", "LED": "LED"}
+        if pkeys == ["1", "2"]:
+            sym_map = {"R": "RES", "C": "CAP", "L": "IND", "D": "DIODE", "LED": "LED", "F": "FUSE"}
             entry: dict[str, Any] = {
                 "id": refdes,
                 "symbol": sym_map[pref],
@@ -1778,23 +1886,29 @@ def _build_design_part_entry(
                 "value": val_clean,
                 "pins": raw_pins,
             }
+            if val_clean and pref in {"R", "C", "L"}:
+                entry["displayValue"] = True
+            if lcsc:
+                entry["lcsc"] = lcsc
+                entry["supplier"] = str(pt.get("supplier") or "LCSC")
             if pref == "D" and (any(_is_gnd_down_net(v) for v in raw_pins.values()) or "TVS" in pt.get("role", "").upper()):
                 entry["role"] = "shunt"
             return entry
-        return {
-            "id": refdes,
-            "symbol": {
-                "name": f"SYM_{refdes}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:16]}",
-                "designator": pref,
-                "pitch": 20,
-                "pins": [f"{pk}:{pk}" for pk in pkeys],
-            },
-            "footprint": fp_spec,
-            "name": mpn,
-            "value": val_clean,
-            "pinoutSource": "Standard 2-terminal passive (IPC-7351B)",
-            "pins": raw_pins,
-        }
+        if verified is None:
+            return {
+                "id": refdes,
+                "symbol": {
+                    "name": f"SYM_{refdes}_{re.sub(r'[^A-Za-z0-9]+', '_', mpn)[:16]}",
+                    "designator": pref,
+                    "pitch": 20,
+                    "pins": [f"{pk}:{pk}" for pk in pkeys],
+                },
+                "footprint": fp_spec,
+                "name": mpn,
+                "value": val_clean,
+                "pinoutSource": "Standard 2-terminal passive (IPC-7351B)",
+                "pins": raw_pins,
+            }
 
     # Case B.5: Live LCSC `SYS_LIB` Auto-Hydration for out-of-catalog multi-pin ICs/connectors/relays
     if (
@@ -2056,9 +2170,20 @@ def build_schematic_from_spec(
         or ("0402" if resolved_layers >= 6 else "0603")
     ).strip().upper()
     for pt in norm_parts:
-        if not pt.get("footprint") and pt.get("ref_prefix") in {"R", "C"} and len(pt.get("pins") or {}) == 2 and default_passive_pkg in {"0402", "0603", "0805"}:
-            pt["footprint"] = default_passive_pkg
-        pt, was_auto_std = standardize_part_spec(pt)
+        had_explicit_fp = bool(pt.get("footprint"))
+        pref_pkg_opt = (
+            default_passive_pkg
+            if (
+                not had_explicit_fp
+                and pt.get("ref_prefix") in {"R", "C"}
+                and len(pt.get("pins") or {}) == 2
+                and default_passive_pkg in {"0402", "0603", "0805"}
+            )
+            else None
+        )
+        pt, was_auto_std = standardize_part_spec(pt, preferred_package=pref_pkg_opt)
+        if not pt.get("footprint") and pref_pkg_opt:
+            pt["footprint"] = pref_pkg_opt
         # Live passive auto-resolver: if a 2-pin passive omitted `lcsc` and wasn't in `standard_parts.json`
         # (e.g. E96 `45.3kΩ 0603`, `4.02kΩ 0603`, `220Ω 0603`, `1pF 0402`), look up a real non-C99 SMD part
         # via cached live `SYS_LIB` search instead of letting `build.js` crash or grab a random TH axial part!
@@ -2069,9 +2194,9 @@ def build_schematic_from_spec(
             and len(pt.get("pins") or {}) == 2
         ):
             val_q = str(pt.get("value") or pt.get("mpn") or "").strip().replace("Ω", "").replace("ω", "")
-            fp_s = str(pt.get("footprint") or "").strip().upper()
-            pkg_m = re.search(r"(0402|0603|0805|1206|1210|SMA|SMB|SMC|SOD-123|SOD-323)", fp_s)
-            pkg_tok = pkg_m.group(1) if pkg_m else (default_passive_pkg if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
+            fp_s = str(pt.get("footprint") or "").strip()
+            canon_pkg = parse_canonical_package(fp_s) if had_explicit_fp else ""
+            pkg_tok = canon_pkg or (default_passive_pkg if pt.get("ref_prefix") in {"R", "C", "LED"} else "")
             if val_q:
                 q_live = f"{val_q} {pkg_tok}".strip()
                 lres = lcsc_search_parts(q_live, live=True, limit=12)
@@ -2080,7 +2205,9 @@ def build_schematic_from_spec(
                     c_fp = str(cand.get("footprint") or "").upper()
                     if not c_lcsc or re.match(r"^C99\d{6,}$", c_lcsc):
                         continue
-                    if pkg_tok and pkg_tok not in c_fp and ("-TH" in c_fp or "AXIAL" in c_fp):
+                    if had_explicit_fp and not packages_compatible(fp_s, c_fp):
+                        continue
+                    if not had_explicit_fp and pkg_tok and pkg_tok not in c_fp and ("-TH" in c_fp or "AXIAL" in c_fp):
                         continue
                     pt["lcsc"] = c_lcsc
                     if cand.get("mpn"):
@@ -2088,6 +2215,8 @@ def build_schematic_from_spec(
                     if cand.get("footprint"):
                         pt["supplier_footprint"] = str(cand["footprint"])
                     pt["supplier"] = "LCSC"
+                    pt["part_match_status"] = "MATCHED"
+                    pt.pop("missing_package_reason", None)
                     was_auto_std = True
                     break
         if was_auto_std:
@@ -2279,6 +2408,16 @@ def build_schematic_from_spec(
     )
 
     unit_to_base = {uid: base for base, uids in multi_unit_map.items() for uid in uids}
+    # Expand base-designator rotations onto split multi-unit references cleanly (e.g. "U1" -> "U1.1", "U1.2", ...)
+    resolved_rotations: dict[str, int] = {}
+    if isinstance(rotations, dict):
+        for r_key, r_val in rotations.items():
+            rk_s = str(r_key)
+            if rk_s in multi_unit_map:
+                for uid in multi_unit_map[rk_s]:
+                    resolved_rotations.setdefault(uid, r_val)
+            else:
+                resolved_rotations[rk_s] = r_val
     block_placements = spec.get("schematic_positions") or {}
     if (not isinstance(block_placements, dict)
         or block_placements.keys() - {part["id"] for part in design_parts_sch}
@@ -2301,7 +2440,7 @@ def build_schematic_from_spec(
         buck_blocks=buck_blocks,
         carbon_blocks=carbon_blocks,
         paper_limit=paper_limits.get(paper) if paper else None,
-        forced_rotations=rotations,
+        forced_rotations=resolved_rotations,
         block_placements=block_placements,
         compact_sections=pack_a3,
     )
@@ -2418,7 +2557,10 @@ def build_schematic_from_spec(
             ax, ay = float(p_a["sheetAt"][0]) - cx, float(p_a["sheetAt"][1]) - cy
             bx, by = float(p_b["sheetAt"][0]) - cx, float(p_b["sheetAt"][1]) - cy
             na, nb = str(p_a.get("net") or "").strip(), str(p_b.get("net") or "").strip()
-            want_vert = cur_rot in (90, 270)
+            both_gnd = _is_gnd_down_net(na) and _is_gnd_down_net(nb)
+            both_pwr = _is_power_up_net(na) and _is_power_up_net(nb)
+            # Dual-ground (EMI Y-cap e.g. ETH2_CHS_GND<->GND) and dual-power bridges MUST stay horizontal!
+            want_vert = False if (both_gnd or both_pwr) else (cur_rot in (90, 270))
             is_vert_now = abs(ay - by) > abs(ax - bx) + 1.0
             is_horiz_now = abs(ax - bx) > abs(ay - by) + 1.0
             # Recover native rot=0 pin offsets by inverse-rotating current world offsets by -cur_rot
@@ -2434,7 +2576,9 @@ def build_schematic_from_spec(
             need_fix = (want_vert and not is_vert_now) or ((not want_vert) and not is_horiz_now)
             if want_vert and is_vert_now:
                 # Also verify GND is DOWN (-Y) and POWER is UP (+Y)
-                if (_is_gnd_down_net(na) and ay > by + 1.0) or (_is_gnd_down_net(nb) and by > ay + 1.0):
+                if (_is_gnd_down_net(na) and not _is_gnd_down_net(nb) and ay > by + 1.0) or (
+                    _is_gnd_down_net(nb) and not _is_gnd_down_net(na) and by > ay + 1.0
+                ):
                     need_fix = True
                 elif (_is_power_up_net(na) and not _is_power_up_net(nb) and ay < by - 1.0) or (
                     _is_power_up_net(nb) and not _is_power_up_net(na) and by < ay - 1.0
@@ -2610,6 +2754,7 @@ def build_schematic_from_spec(
         "ports": ports,
         "frames": frames,
     }
+    paper_decisions: dict[str, dict[str, Any]] = {}
     if paper:
         if pack_a3:
             tight_grid = bool(
@@ -2633,7 +2778,7 @@ def build_schematic_from_spec(
             resolved_gutter = (
                 int(raw_gutter)
                 if isinstance(raw_gutter, (int, float))
-                else (0 if (tight_grid and zone_stroke_upper == "SOLID") else 10)
+                else (0 if (tight_grid and zone_stroke_upper == "SOLID") else (30 if tight_grid else 50))
             )
             built_sheet_names = pack_printed_sheets(
                 draft_design["sch"], sch_blocks, print_sources, sheet_names, sheet_groups, paper_limits[paper],
@@ -2642,6 +2787,7 @@ def build_schematic_from_spec(
                 frame_gutter=resolved_gutter,
                 preserve_block_order=preserve_order,
                 sheet_papers=resolved_sheet_papers or None,
+                paper_decisions_out=paper_decisions,
             )
             draft_design["sheets"] = len(built_sheet_names)
             draft_design["sheetNames"] = built_sheet_names
@@ -2769,6 +2915,7 @@ def build_schematic_from_spec(
         upgrade_bento_dashed=(zone_style == "dashed"),
         layer_count=eff_board_layers,
     )
+    polish_schematic_titles_and_symbol_headers(board_dir)
     labels_settled = settle_generated_terminal_labels(board_dir) if draft_design["frame"]["cleanSchematic"] else 0
 
     # Persist normalized flat Agent spec inside project directory so `eda_sch_patch` can execute surgical incremental ECOs
@@ -2969,10 +3116,17 @@ def build_schematic_from_spec(
         "offsheet_panels": panel_res["sheets_updated"],
         "terminal_labels_settled": labels_settled,
         "schematic_direct_links": {"checked": len(expected_direct), "failed": direct_errors},
+        "paper_decisions": paper_decisions,
+        "paper_escalation_reasons": {
+            sname: dec["paper_escalation_reason"]
+            for sname, dec in paper_decisions.items()
+            if dec.get("paper_escalation_reason")
+        },
         "topology_metrics": {
             **layout_meta,
             **wire_meta,
             "multi_unit_ics": multi_unit_map,
+            "paper_decisions": paper_decisions,
         },
         "eprj3_validate_ok": eprj3_val["ok"],
         "eprj3_erc_ok": bool(eprj3_erc["ok"]),
@@ -3445,3 +3599,1014 @@ def extract_live_schematic_preview(board_dir: Path, *, max_sheets: int = 6) -> d
             }
         )
     return {"sheets": sheets_out}
+
+
+# ---------------------------------------------------------------------------
+# v6.1 Circuit Topology vs Schematic Render Layout Decoupling & Invariance
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CircuitTopology:
+    """Canonical electrical & BOM truth completely decoupled from schematic render layout.
+
+    Excludes paper size, sheet pagination, block ordering, symbol coordinates, rotations,
+    wire geometry, and visual presets so pure layout changes produce an identical topology
+    and identical `topology_hash`.
+    """
+
+    board_name: str
+    parts_bom: dict[str, dict[str, Any]]
+    pin_net_equivalence_classes: list[list[tuple[str, str]]]
+    assembly_variants: dict[str, Any]
+    topology_hash: str
+    source_kind: str = "spec"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "board_name": self.board_name,
+            "source_kind": self.source_kind,
+            "topology_hash": self.topology_hash,
+            "part_count": len(self.parts_bom),
+            "net_class_count": len(self.pin_net_equivalence_classes),
+            "parts_bom": self.parts_bom,
+            "pin_net_equivalence_classes": [
+                [[ref, pin] for ref, pin in cls]
+                for cls in self.pin_net_equivalence_classes
+            ],
+            "assembly_variants": self.assembly_variants,
+        }
+
+
+@dataclass
+class SchematicRenderLayout:
+    """Pure schematic presentation & pagination parameters decoupled from `CircuitTopology`."""
+
+    preset: str | None = None
+    paper: str | None = None
+    sheets: list[str] = field(default_factory=list)
+    sheet_plan: dict[str, Any] | list[dict[str, Any]] | None = None
+    local_block_order: dict[str, list[str]] | list[str] | None = None
+    symbol_rotations: dict[str, int] = field(default_factory=dict)
+    pin_sides: dict[str, dict[str, str]] = field(default_factory=dict)
+    frame_options: dict[str, Any] = field(default_factory=dict)
+    auto_decompose: bool | None = None
+    schematic_units: dict[str, Any] | None = None
+
+    @classmethod
+    def from_spec(cls, spec: dict[str, Any]) -> SchematicRenderLayout:
+        frame = dict(spec.get("frame") or {}) if isinstance(spec.get("frame"), dict) else {}
+        raw_sheets = [
+            str(s.get("name") or s.get("title") or f"{idx + 1:02d}_原理图第{idx + 1}页")
+            if isinstance(s, dict)
+            else str(s)
+            for idx, s in enumerate(spec.get("sheets") or [])
+        ]
+        rots = {
+            str(k): int(v) % 360
+            for k, v in (spec.get("schematic_rotations") or {}).items()
+            if isinstance(v, (int, float))
+        }
+        pin_sides_raw = spec.get("schematic_pin_sides") or {}
+        pin_sides_clean = (
+            {str(k): {str(pk): str(pv) for pk, pv in v.items()} for k, v in pin_sides_raw.items() if isinstance(v, dict)}
+            if isinstance(pin_sides_raw, dict)
+            else {}
+        )
+        return cls(
+            preset=str(spec.get("preset") or frame.get("preset") or "").strip() or None,
+            paper=str(frame.get("paper") or "").strip() or None,
+            sheets=raw_sheets,
+            sheet_plan=copy.deepcopy(spec.get("sheet_plan")),
+            local_block_order=copy.deepcopy(spec.get("local_block_order")),
+            symbol_rotations=rots,
+            pin_sides=pin_sides_clean,
+            frame_options=frame,
+            auto_decompose=spec.get("auto_decompose") if "auto_decompose" in spec else None,
+            schematic_units=copy.deepcopy(spec.get("schematic_units")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset,
+            "paper": self.paper,
+            "sheets": list(self.sheets),
+            "sheet_plan": copy.deepcopy(self.sheet_plan),
+            "local_block_order": copy.deepcopy(self.local_block_order),
+            "symbol_rotations": dict(self.symbol_rotations),
+            "pin_sides": copy.deepcopy(self.pin_sides),
+            "frame_options": copy.deepcopy(self.frame_options),
+            "auto_decompose": self.auto_decompose,
+            "schematic_units": copy.deepcopy(self.schematic_units),
+        }
+
+
+_UNIT_SUFFIX_RE = re.compile(r"\.(?:\d+|P)$", re.IGNORECASE)
+_SYNTHETIC_FP_PREFIX_RE = re.compile(r"^FP_[A-Za-z]+\d+_", re.IGNORECASE)
+
+
+def _base_physical_designator(ref: str) -> str:
+    return _UNIT_SUFFIX_RE.sub("", str(ref or "").strip())
+
+
+def _pin_natural_sort_key(pin_no: str) -> tuple[int, int, str]:
+    s = str(pin_no or "").strip()
+    if s.isdigit():
+        return (0, int(s), s)
+    m = re.match(r"^([A-Za-z]+)(\d+)$", s)
+    if m:
+        return (1, int(m.group(2)), m.group(1).upper())
+    return (2, 0, s.upper())
+
+
+def _canonical_footprint_label(raw_fp: Any, supplier_fp: str = "") -> str:
+    """Normalize footprint identifiers across specs and `.eprj3` DEVICE docs without aliasing distinct packages."""
+    candidates: list[str] = []
+    for src in (supplier_fp, raw_fp):
+        if isinstance(src, dict):
+            nm = str(src.get("name") or "").strip()
+            if nm:
+                candidates.append(nm)
+        elif isinstance(src, str):
+            s = src.strip()
+            if not s:
+                continue
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict) and parsed.get("name"):
+                        s = str(parsed["name"]).strip()
+                except ValueError:
+                    pass
+            if s:
+                candidates.append(s)
+
+    # Prefer genuine package names over synthetic `FP_<ref>_<mpn>` or generic `SMD` placeholders
+    filtered = [
+        c for c in candidates
+        if c.upper() != "SMD" and not _SYNTHETIC_FP_PREFIX_RE.match(c)
+    ]
+    ordered = filtered or candidates
+    for cand in ordered:
+        canon = parse_canonical_package(cand)
+        if canon:
+            return canon
+    if ordered:
+        return ordered[0].strip().upper()
+    return ""
+
+
+def _compute_pin_equivalence_classes(
+    pin_entries: list[tuple[str, str, str, tuple[Any, ...] | None]],
+) -> list[list[tuple[str, str]]]:
+    """Compute canonical connected physical `(designator, pin)` equivalence classes via Union-Find.
+
+    Unions pins sharing the same non-empty non-NC logical net OR the same physical `wire_island`,
+    making the resulting partition 100% invariant to auto-net renaming, sheet splitting, and direct-wire
+    vs off-page-connector representation.
+    """
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _find(x: tuple[str, str]) -> tuple[str, str]:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: tuple[str, str], b: tuple[str, str]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    net_anchor: dict[str, tuple[str, str]] = {}
+    island_anchor: dict[tuple[Any, ...], tuple[str, str]] = {}
+
+    for ref_raw, pin_raw, net_raw, island in pin_entries:
+        ref = _base_physical_designator(ref_raw)
+        pin = str(pin_raw or "").strip()
+        if not ref or not pin:
+            continue
+        ep = (ref, pin)
+        parent.setdefault(ep, ep)
+
+        net_clean = str(net_raw or "").strip()
+        if net_clean and net_clean.upper() not in {"NC", "UNCONNECTED", "NO_CONNECT"}:
+            prev = net_anchor.get(net_clean)
+            if prev is None:
+                net_anchor[net_clean] = ep
+            else:
+                _union(prev, ep)
+
+        if island is not None:
+            prev_i = island_anchor.get(island)
+            if prev_i is None:
+                island_anchor[island] = ep
+            else:
+                _union(prev_i, ep)
+
+    groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for ep in parent:
+        groups.setdefault(_find(ep), []).append(ep)
+
+    classes: list[list[tuple[str, str]]] = []
+    for members in groups.values():
+        if len(members) >= 2:
+            members.sort(key=lambda it: (it[0], _pin_natural_sort_key(it[1])))
+            classes.append(members)
+    classes.sort(key=lambda cls: (cls[0][0], _pin_natural_sort_key(cls[0][1]), len(cls)))
+    return classes
+
+
+def _compute_topology_hash(
+    parts_bom: dict[str, dict[str, Any]],
+    pin_classes: list[list[tuple[str, str]]],
+    assembly_variants: dict[str, Any],
+) -> str:
+    payload = {
+        "parts_bom": parts_bom,
+        "pin_net_equivalence_classes": [[[r, p] for r, p in cls] for cls in pin_classes],
+        "assembly_variants": assembly_variants,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _normalize_assembly_variants(
+    parts_bom: dict[str, dict[str, Any]],
+    raw_variants: Any = None,
+) -> dict[str, Any]:
+    populated = sorted(ref for ref, row in parts_bom.items() if not row.get("dnp"))
+    dnp = sorted(ref for ref, row in parts_bom.items() if row.get("dnp"))
+    out: dict[str, Any] = {
+        "default": {"populated": populated, "dnp": dnp},
+    }
+    if isinstance(raw_variants, dict):
+        for vname, vcfg in sorted(raw_variants.items()):
+            vn = str(vname).strip()
+            if not vn or vn == "default":
+                continue
+            if isinstance(vcfg, dict):
+                v_dnp = sorted({str(x).strip() for x in (vcfg.get("dnp") or []) if str(x).strip()})
+                v_pop = sorted(
+                    {str(x).strip() for x in (vcfg.get("populated") or []) if str(x).strip()}
+                    or (set(parts_bom.keys()) - set(v_dnp))
+                )
+                out[vn] = {"populated": v_pop, "dnp": v_dnp}
+    return out
+
+
+def extract_canonical_circuit_topology(
+    spec_or_project_dir: dict[str, Any] | str | Path,
+) -> CircuitTopology:
+    """Extract canonical `(parts_bom, pin_net_equivalence_classes, assembly_variants)` from a spec or `.eprj3` project.
+
+    Completely ignores page numbers, paper size (A4/A3), symbol coordinates/rotations, wire geometry,
+    block ordering, and render presets. When given an `.eprj3` project directory, reads the real generated
+    schematic/DEVICE/netlist documents directly rather than trusting cached spec JSON.
+    """
+    if isinstance(spec_or_project_dir, (str, Path)):
+        path_obj = Path(spec_or_project_dir)
+        if path_obj.is_file() and path_obj.suffix.lower() == ".json":
+            spec_loaded = json.loads(path_obj.read_text(encoding="utf-8"))
+            if not isinstance(spec_loaded, dict):
+                raise ValueError(f"Expected JSON object in spec file: {path_obj}")
+            return extract_canonical_circuit_topology(spec_loaded)
+        if not path_obj.is_dir():
+            raise FileNotFoundError(f"Project directory or spec file not found: {path_obj}")
+
+        docs = load_project_docs(path_obj)
+        from .tapeout_signoff import _extract_pure_schematic_enet
+
+        enet = _extract_pure_schematic_enet(docs)
+        if not (enet and enet.get("components")):
+            enet = extract_enet_from_project(path_obj)
+
+        # Build DEVICE attribute lookup directly from `.eprj3` DEVICE + SCH_PAGE docs so real footprints/BOM
+        # attributes are read back faithfully without synthetic `FP_<ref>_...` pollution.
+        dev_attrs_by_uuid: dict[str, dict[str, str]] = {}
+        for d in docs:
+            if d.doc_type == "DEVICE":
+                meta_rec = d.records.get("META")
+                if meta_rec and isinstance(meta_rec[2], dict):
+                    attrs = meta_rec[2].get("attributes") or {}
+                    if isinstance(attrs, dict):
+                        dev_attrs_by_uuid[d.uuid] = {str(k): str(v) for k, v in attrs.items()}
+
+        dev_attrs_by_des: dict[str, dict[str, str]] = {}
+        for d in docs:
+            if d.doc_type != "SCH_PAGE":
+                continue
+            comp_dev: dict[str, str] = {}
+            comp_des: dict[str, str] = {}
+            for rid, (_ln, rt, body) in d.records.items():
+                if rt == "COMPONENT":
+                    du = body.get("deviceUuid") or body.get("device")
+                    if du:
+                        comp_dev[str(rid)] = str(du)
+                elif rt == "ATTR" and body.get("key") == "Device" and body.get("parentId") and body.get("value"):
+                    comp_dev[str(body["parentId"])] = str(body["value"])
+                elif rt == "ATTR" and body.get("key") == "Designator" and body.get("parentId"):
+                    val = str(body.get("value") or "").strip()
+                    if val:
+                        comp_des[str(body["parentId"])] = val
+            for cid, des_raw in comp_des.items():
+                base_des = _base_physical_designator(des_raw)
+                duuid = comp_dev.get(cid, "")
+                if base_des and duuid in dev_attrs_by_uuid and base_des not in dev_attrs_by_des:
+                    dev_attrs_by_des[base_des] = dev_attrs_by_uuid[duuid]
+
+        parts_bom: dict[str, dict[str, Any]] = {}
+        pin_entries: list[tuple[str, str, str, tuple[Any, ...] | None]] = []
+
+        for _cid, comp in sorted((enet.get("components") or {}).items()):
+            props = comp.get("props") or {}
+            raw_des = str(props.get("Designator") or "").strip()
+            base_des = _base_physical_designator(raw_des)
+            if not base_des:
+                continue
+            dattrs = dev_attrs_by_des.get(base_des) or {}
+            pref_m = re.match(r"^([A-Za-z]+)", base_des)
+            ref_prefix = pref_m.group(1).upper() if pref_m else ""
+            mpn = str(props.get("Manufacturer Part") or dattrs.get("Manufacturer Part") or props.get("Value") or "").strip()
+            lcsc = str(props.get("Supplier Part") or dattrs.get("Supplier Part") or "").strip().upper()
+            val = str(props.get("Value") or dattrs.get("Value") or mpn).strip()
+            fp = _canonical_footprint_label(
+                dattrs.get("FootprintName") or props.get("FootprintName") or "",
+                supplier_fp=str(dattrs.get("Supplier Footprint") or ""),
+            )
+            add_bom_raw = str(props.get("Add into BOM") or dattrs.get("Add into BOM") or "yes").strip().lower()
+            dnp = add_bom_raw not in {"yes", "true", "1", ""}
+
+            if base_des not in parts_bom:
+                parts_bom[base_des] = {
+                    "designator": base_des,
+                    "ref_prefix": ref_prefix,
+                    "mpn": mpn,
+                    "lcsc": lcsc,
+                    "value": val,
+                    "footprint": fp,
+                    "dnp": dnp,
+                }
+
+            for pno, pinfo in (comp.get("pinInfoMap") or {}).items():
+                if not isinstance(pinfo, dict):
+                    continue
+                net_s = str(pinfo.get("net") or "").strip()
+                w_isl = pinfo.get("wire_island")
+                isl_key = tuple(w_isl) if isinstance(w_isl, (tuple, list)) and len(w_isl) >= 2 else None
+                pin_entries.append((base_des, str(pno), net_s, isl_key))
+
+        parts_bom = dict(sorted(parts_bom.items()))
+        pin_classes = _compute_pin_equivalence_classes(pin_entries)
+
+        # Read optional named assembly variants (non-default) only if explicitly declared on disk
+        raw_variants = None
+        board_name = path_obj.name
+        spec_file = path_obj / SPEC_FILENAME
+        if spec_file.is_file():
+            try:
+                disk_spec = json.loads(spec_file.read_text(encoding="utf-8"))
+                if isinstance(disk_spec, dict):
+                    board_name = str(disk_spec.get("board_name") or board_name)
+                    raw_variants = disk_spec.get("assembly_variants")
+            except (OSError, ValueError):
+                pass
+
+        assembly_variants = _normalize_assembly_variants(parts_bom, raw_variants)
+        topo_hash = _compute_topology_hash(parts_bom, pin_classes, assembly_variants)
+        return CircuitTopology(
+            board_name=board_name,
+            parts_bom=parts_bom,
+            pin_net_equivalence_classes=pin_classes,
+            assembly_variants=assembly_variants,
+            topology_hash=topo_hash,
+            source_kind="eprj3",
+        )
+
+    if not isinstance(spec_or_project_dir, dict):
+        raise TypeError(f"Expected spec dict or project path, got {type(spec_or_project_dir).__name__}")
+
+    spec = copy.deepcopy(spec_or_project_dir)
+    _sheet_names, _norm_blocks, norm_parts = _normalize_spec_to_flat_parts_and_blocks(spec)
+
+    if bool(spec.get("prune_single_pin_nets", False)):
+        net_counts: dict[str, int] = {}
+        for pt in norm_parts:
+            for net in (pt.get("pins") or {}).values():
+                if net and str(net).upper() != "NC":
+                    net_counts[str(net)] = net_counts.get(str(net), 0) + 1
+        for pt in norm_parts:
+            for pno, net in list((pt.get("pins") or {}).items()):
+                ns = str(net or "")
+                if ns and ns.upper() != "NC" and net_counts.get(ns, 0) < 2 and not _is_power_up_net(ns) and not _is_gnd_down_net(ns):
+                    pt["pins"][pno] = "NC"
+
+    resolved_layers, _resolved_stackup = _resolve_board_layers_and_stackup(spec)
+    default_passive_pkg = str(
+        spec.get("passive_package")
+        or ("0402" if resolved_layers >= 6 else "0603")
+    ).strip().upper()
+
+    parts_bom = {}
+    pin_entries = []
+    for pt in norm_parts:
+        had_explicit_fp = bool(pt.get("footprint"))
+        pref_pkg_opt = (
+            default_passive_pkg
+            if (
+                not had_explicit_fp
+                and pt.get("ref_prefix") in {"R", "C"}
+                and len(pt.get("pins") or {}) == 2
+                and default_passive_pkg in {"0402", "0603", "0805"}
+            )
+            else None
+        )
+        pt_std, _ = standardize_part_spec(pt, preferred_package=pref_pkg_opt)
+        if not pt_std.get("footprint") and pref_pkg_opt:
+            pt_std["footprint"] = pref_pkg_opt
+
+        base_des = _base_physical_designator(str(pt_std.get("id") or ""))
+        if not base_des:
+            continue
+        ver_meta = find_verified_device_pinout(
+            str(pt_std.get("lcsc") or pt_std.get("mpn") or ""),
+            include_hydrated=False,
+        ) or {}
+        mpn = str(pt_std.get("mpn") or pt_std.get("value") or base_des).strip()
+        lcsc = str(pt_std.get("lcsc") or "").strip().upper()
+        val = str(pt_std.get("value") or mpn).strip()
+        fp = _canonical_footprint_label(
+            pt_std.get("footprint") or ver_meta.get("footprintName") or "",
+            supplier_fp=str(pt_std.get("supplier_footprint") or ver_meta.get("supplierFootprint") or ""),
+        )
+        dnp = bool(pt_std.get("dnp", False))
+        parts_bom[base_des] = {
+            "designator": base_des,
+            "ref_prefix": str(pt_std.get("ref_prefix") or "").upper(),
+            "mpn": mpn,
+            "lcsc": lcsc,
+            "value": val,
+            "footprint": fp,
+            "dnp": dnp,
+        }
+        for pno, net in (pt_std.get("pins") or {}).items():
+            pin_entries.append((base_des, str(pno), str(net or "").strip(), None))
+
+    parts_bom = dict(sorted(parts_bom.items()))
+    pin_classes = _compute_pin_equivalence_classes(pin_entries)
+    assembly_variants = _normalize_assembly_variants(parts_bom, spec.get("assembly_variants"))
+    topo_hash = _compute_topology_hash(parts_bom, pin_classes, assembly_variants)
+    return CircuitTopology(
+        board_name=str(spec.get("board_name") or "SchematicSpec"),
+        parts_bom=parts_bom,
+        pin_net_equivalence_classes=pin_classes,
+        assembly_variants=assembly_variants,
+        topology_hash=topo_hash,
+        source_kind="spec",
+    )
+
+
+def verify_schematic_layout_invariance(
+    project_a: dict[str, Any] | str | Path,
+    project_b: dict[str, Any] | str | Path,
+) -> dict[str, Any]:
+    """Verify 100% BOM and physical per-pin netlist equivalence across schematic layout changes.
+
+    Compares:
+      1. Every BOM item per designator (`mpn`, `lcsc`, `value`, `footprint`, `dnp`);
+      2. Physical `(designator, pin)` electrical connectivity equivalence classes (ignoring auto-net
+         names, coordinates, sheet numbers, paper size, and wire geometry);
+      3. Assembly variants (`populated` / `dnp` sets).
+    """
+    topo_a = extract_canonical_circuit_topology(project_a)
+    topo_b = extract_canonical_circuit_topology(project_b)
+
+    bom_a, bom_b = topo_a.parts_bom, topo_b.parts_bom
+    refs_a, refs_b = set(bom_a.keys()), set(bom_b.keys())
+    missing_parts = sorted(refs_a - refs_b)
+    extra_parts = sorted(refs_b - refs_a)
+
+    bom_fields = ("mpn", "lcsc", "value", "footprint", "dnp")
+    modified_parts: list[dict[str, Any]] = []
+    for ref in sorted(refs_a & refs_b):
+        field_diffs: dict[str, dict[str, Any]] = {}
+        for fld in bom_fields:
+            va, vb = bom_a[ref].get(fld), bom_b[ref].get(fld)
+            if va != vb:
+                field_diffs[fld] = {"a": va, "b": vb}
+        if field_diffs:
+            modified_parts.append({"designator": ref, "diffs": field_diffs})
+
+    bom_identical = not (missing_parts or extra_parts or modified_parts)
+
+    # Compare physical (designator, pin) connectivity equivalence classes
+    set_a = {tuple(cls) for cls in topo_a.pin_net_equivalence_classes}
+    set_b = {tuple(cls) for cls in topo_b.pin_net_equivalence_classes}
+    missing_classes = [
+        [[r, p] for r, p in cls]
+        for cls in sorted(set_a - set_b)
+    ]
+    extra_classes = [
+        [[r, p] for r, p in cls]
+        for cls in sorted(set_b - set_a)
+    ]
+
+    pin_map_a: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
+        ep: cls for cls in set_a for ep in cls
+    }
+    pin_map_b: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
+        ep: cls for cls in set_b for ep in cls
+    }
+    changed_pins: list[dict[str, Any]] = []
+    for ep in sorted(set(pin_map_a.keys()) | set(pin_map_b.keys())):
+        ca = pin_map_a.get(ep)
+        cb = pin_map_b.get(ep)
+        if ca != cb:
+            changed_pins.append(
+                {
+                    "pin": f"{ep[0]}.{ep[1]}",
+                    "class_a": [[r, p] for r, p in ca] if ca else [],
+                    "class_b": [[r, p] for r, p in cb] if cb else [],
+                }
+            )
+    pin_net_identical = (set_a == set_b)
+
+    variant_diffs: list[dict[str, Any]] = []
+    all_vkeys = sorted(set(topo_a.assembly_variants.keys()) | set(topo_b.assembly_variants.keys()))
+    for vk in all_vkeys:
+        va = topo_a.assembly_variants.get(vk)
+        vb = topo_b.assembly_variants.get(vk)
+        if va != vb:
+            variant_diffs.append({"variant": vk, "a": va, "b": vb})
+    assembly_variants_identical = len(variant_diffs) == 0
+
+    errors: list[str] = []
+    if missing_parts:
+        errors.append(f"BOM missing {len(missing_parts)} part(s): {missing_parts[:10]}")
+    if extra_parts:
+        errors.append(f"BOM has {len(extra_parts)} unexpected extra part(s): {extra_parts[:10]}")
+    for mp in modified_parts[:10]:
+        errors.append(f"BOM mismatch on {mp['designator']}: {mp['diffs']}")
+    if missing_classes or extra_classes:
+        errors.append(
+            f"Pin-net connectivity drift: {len(missing_classes)} class(es) lost, "
+            f"{len(extra_classes)} class(es) added, {len(changed_pins)} physical pin(s) affected"
+        )
+    if variant_diffs:
+        errors.append(f"Assembly variant mismatch on {[d['variant'] for d in variant_diffs]}")
+
+    passed = bool(bom_identical and pin_net_identical and assembly_variants_identical)
+    return {
+        "passed": passed,
+        "ok": passed,
+        "bom_identical": bom_identical,
+        "pin_net_identical": pin_net_identical,
+        "assembly_variants_identical": assembly_variants_identical,
+        "topology_hash_a": topo_a.topology_hash,
+        "topology_hash_b": topo_b.topology_hash,
+        "part_count_a": len(bom_a),
+        "part_count_b": len(bom_b),
+        "net_class_count_a": len(set_a),
+        "net_class_count_b": len(set_b),
+        "bom_diffs": {
+            "missing_parts": missing_parts,
+            "extra_parts": extra_parts,
+            "modified_parts": modified_parts,
+        },
+        "pin_net_diffs": {
+            "missing_classes": missing_classes,
+            "extra_classes": extra_classes,
+            "changed_pins": changed_pins,
+        },
+        "assembly_variant_diffs": variant_diffs,
+        "errors": errors,
+    }
+
+
+def relayout_schematic_spec(
+    spec: dict[str, Any] | str | Path,
+    *,
+    paper: str | None = None,
+    sheet_plan: dict[str, Any] | list[dict[str, Any]] | None = None,
+    local_block_order: dict[int | str, list[str]] | list[str] | None = None,
+    symbol_rotations: dict[str, int] | None = None,
+    preset: str | None = None,
+    sheets: list[str] | None = None,
+    out_dir: Path | str | None = None,
+    reference_project_dir: Path | str | None = None,
+    verify_invariance: bool = True,
+    use_client_lib: bool = False,
+    auto_hydrate: bool = False,
+) -> dict[str, Any]:
+    """Re-layout a schematic spec (paper, pagination, block order, local symbol rotations) with 0 topology drift.
+
+    Freezes canonical expanded parts, designators, BOM attributes, and pin connections first so changing
+    A4 <-> A3, merging/splitting sheets, reordering blocks, or rotating symbols NEVER alters electrical
+    connectivity or BOM. When `out_dir` is given, triggers local schematic rebuild and verifies real
+    `.eprj3` readback invariance via `verify_schematic_layout_invariance`.
+    """
+    if isinstance(spec, (str, Path)):
+        src_path = Path(spec)
+        if src_path.is_dir():
+            orig_spec = _reconstruct_spec_from_eprj3(src_path)
+            if reference_project_dir is None:
+                reference_project_dir = src_path
+        else:
+            orig_spec = json.loads(src_path.read_text(encoding="utf-8"))
+    elif isinstance(spec, dict):
+        orig_spec = copy.deepcopy(spec)
+    else:
+        raise TypeError(f"Expected spec dict or project path, got {type(spec).__name__}")
+
+    # Step 1: Freeze canonical circuit topology (expanded flat parts + blocks with immutable designators & pins)
+    flat_sheets, flat_blocks, flat_parts = _normalize_spec_to_flat_parts_and_blocks(orig_spec)
+    new_spec: dict[str, Any] = {
+        "schema": str(orig_spec.get("schema") or "agent-eda-flow/sch-spec/v1"),
+        "board_name": str(orig_spec.get("board_name") or "RelayoutBoard"),
+        "sheets": list(flat_sheets),
+        "blocks": copy.deepcopy(flat_blocks),
+        "parts": copy.deepcopy(flat_parts),
+    }
+    for carry_key in (
+        "board",
+        "preset",
+        "frame",
+        "circuit_revision",
+        "include_reference_parts",
+        "passive_package",
+        "prune_single_pin_nets",
+        "schematic_only",
+        "use_client_lib",
+        "auto_decompose",
+        "auto_multi_unit",
+        "quality",
+        "schematic_units",
+        "schematic_direct_links",
+        "schematic_pin_sides",
+        "schematic_rotations",
+        "pcb_layers",
+        "stackup",
+        "preserve_pin_order",
+        "preserve_block_order",
+        "sheet_papers",
+        "power_nets",
+        "diff_pairs",
+        "rf_nets",
+        "custom_widths",
+        "assembly_variants",
+    ):
+        if carry_key in orig_spec:
+            new_spec[carry_key] = copy.deepcopy(orig_spec[carry_key])
+
+    frame_cfg = dict(new_spec.get("frame") or {}) if isinstance(new_spec.get("frame"), dict) else {}
+
+    # Step 2: Apply paper / preset switch (A4 <-> A3 <-> A4-A3) cleanly without stale frame overrides
+    known_presets = {
+        "carbon-a4",
+        "carbon-a3",
+        "a4-compact",
+        "a4-dashed",
+        "a4-solid",
+        "a4",
+        "compact",
+        "carbon",
+        "carbon-auto",
+        "carbon-a4-a3",
+    }
+    valid_papers = {"A4", "A3", "A2", "A1", "A4-A3"}
+
+    def _apply_preset_tag(tag: str) -> None:
+        tl = tag.strip().lower()
+        new_spec["preset"] = tl
+        frame_cfg["cleanSchematic"] = True
+        frame_cfg["zoneStyle"] = "carbon"
+        frame_cfg["autoPack"] = True
+        if tl == "carbon-a3":
+            frame_cfg["paper"] = "A3"
+            frame_cfg["tightGrid"] = False
+            frame_cfg["zoneStroke"] = "SHORT_DASH"
+        elif tl == "a4-solid":
+            frame_cfg["paper"] = "A4-A3"
+            frame_cfg["tightGrid"] = True
+            frame_cfg["zoneStroke"] = "SOLID"
+        elif tl in {"carbon-a4", "a4-compact", "a4-dashed", "a4", "compact"}:
+            frame_cfg["paper"] = "A4-A3"
+            frame_cfg["tightGrid"] = True
+            frame_cfg["zoneStroke"] = "SHORT_DASH"
+        else:
+            frame_cfg["paper"] = "A4-A3"
+            frame_cfg["tightGrid"] = False
+            frame_cfg["zoneStroke"] = "SHORT_DASH"
+
+    if preset is not None:
+        _apply_preset_tag(preset)
+
+    if paper is not None:
+        p_raw = str(paper).strip()
+        if p_raw.lower() in known_presets:
+            _apply_preset_tag(p_raw)
+        elif p_raw.upper() in valid_papers:
+            pu = p_raw.upper()
+            frame_cfg["paper"] = pu
+            frame_cfg["autoPack"] = True
+            frame_cfg.setdefault("cleanSchematic", True)
+            frame_cfg.setdefault("zoneStyle", "carbon")
+            if pu == "A3":
+                new_spec["preset"] = "carbon-a3"
+                frame_cfg["tightGrid"] = False
+            elif pu in {"A4", "A4-A3"}:
+                new_spec["preset"] = "carbon-a4"
+                frame_cfg["tightGrid"] = True
+        else:
+            raise ValueError(
+                f"Unsupported paper/preset '{paper}'. Expected one of {sorted(valid_papers | known_presets)}"
+            )
+
+    # Step 3: Apply sheet_plan (merge sheets, split sheets, reassign blocks/parts, rename sheets)
+    cur_sheets: list[str] = list(new_spec["sheets"])
+    cur_blocks: list[dict[str, Any]] = list(new_spec["blocks"])
+    parts_by_id: dict[str, dict[str, Any]] = {str(p["id"]): p for p in new_spec["parts"]}
+
+    def _resolve_sheet_index(target: int | str) -> int:
+        if isinstance(target, int) and target >= 1:
+            while len(cur_sheets) < target:
+                cur_sheets.append(f"{len(cur_sheets) + 1:02d}_原理图第{len(cur_sheets) + 1}页")
+            return target
+        ts = str(target).strip()
+        if ts.isdigit() and int(ts) >= 1:
+            return _resolve_sheet_index(int(ts))
+        if ts in cur_sheets:
+            return cur_sheets.index(ts) + 1
+        cur_sheets.append(ts)
+        return len(cur_sheets)
+
+    if sheets is not None:
+        cur_sheets = [str(s).strip() or f"{i:02d}_原理图第{i}页" for i, s in enumerate(sheets, 1)]
+
+    if sheet_plan is not None:
+        if isinstance(sheet_plan, list):
+            # Format: [{"title": "01_总页", "blocks": [...], "parts": [...], "source_sheets": [1, 2]}]
+            planned_titles: list[str] = []
+            assigned_blocks: set[int] = set()
+            assigned_part_sheet: dict[str, int] = {}
+            for s_idx, entry in enumerate(sheet_plan, 1):
+                if not isinstance(entry, dict):
+                    raise ValueError("sheet_plan list entries must be objects")
+                stitle = str(entry.get("title") or entry.get("name") or f"{s_idx:02d}_原理图第{s_idx}页").strip()
+                planned_titles.append(stitle)
+                want_blocks = {str(x).strip() for x in (entry.get("blocks") or [])}
+                want_parts = {str(x).strip() for x in (entry.get("parts") or [])}
+                want_src_sheets = {int(x) for x in (entry.get("source_sheets") or entry.get("sheets") or [])}
+                for b_i, blk in enumerate(cur_blocks):
+                    b_title = str(blk.get("title") or "").strip()
+                    b_parts = {str(pid) for pid in (blk.get("parts") or [])}
+                    if (
+                        b_title in want_blocks
+                        or (want_parts and bool(b_parts & want_parts))
+                        or (int(blk.get("sheet", 1)) in want_src_sheets)
+                    ):
+                        blk["sheet"] = s_idx
+                        assigned_blocks.add(b_i)
+                        for pid in blk.get("parts") or []:
+                            assigned_part_sheet[str(pid)] = s_idx
+                for pid in want_parts:
+                    assigned_part_sheet[pid] = s_idx
+            # Preserve any unassigned blocks on a valid sheet so zero parts are ever dropped
+            for b_i, blk in enumerate(cur_blocks):
+                if b_i not in assigned_blocks:
+                    old_s = int(blk.get("sheet", 1))
+                    clamped_s = min(max(1, old_s), max(1, len(planned_titles)))
+                    blk["sheet"] = clamped_s
+                    for pid in blk.get("parts") or []:
+                        assigned_part_sheet.setdefault(str(pid), clamped_s)
+            cur_sheets = planned_titles or cur_sheets
+            for pid, p_obj in parts_by_id.items():
+                if pid in assigned_part_sheet:
+                    p_obj["sheet"] = assigned_part_sheet[pid]
+        elif isinstance(sheet_plan, dict):
+            structured_keys = {
+                "sheets",
+                "block_sheets",
+                "part_sheets",
+                "merge_sheets",
+                "merge_all",
+                "sheet_groups",
+                "sheet_papers",
+                "title",
+            }
+            if set(sheet_plan.keys()) & structured_keys:
+                if isinstance(sheet_plan.get("sheets"), list) and sheet_plan["sheets"]:
+                    cur_sheets = [
+                        str(s).strip() or f"{i:02d}_原理图第{i}页"
+                        for i, s in enumerate(sheet_plan["sheets"], 1)
+                    ]
+                if sheet_plan.get("merge_all"):
+                    merged_title = str(sheet_plan.get("title") or (cur_sheets[0] if cur_sheets else "01_完整原理图")).strip()
+                    cur_sheets = [merged_title]
+                    for blk in cur_blocks:
+                        blk["sheet"] = 1
+                    for p_obj in parts_by_id.values():
+                        p_obj["sheet"] = 1
+                if isinstance(sheet_plan.get("merge_sheets"), list):
+                    # Merge groups of 1-based source sheet indices onto new contiguous 1-based sheets
+                    src_to_dst: dict[int, int] = {}
+                    new_titles: list[str] = []
+                    used_src: set[int] = set()
+                    for grp in sheet_plan["merge_sheets"]:
+                        g_list = [int(x) for x in grp] if isinstance(grp, (list, tuple)) else [int(grp)]
+                        if not g_list:
+                            continue
+                        dst_no = len(new_titles) + 1
+                        first_s = g_list[0]
+                        title_g = cur_sheets[first_s - 1] if 1 <= first_s <= len(cur_sheets) else f"{dst_no:02d}_合并页{dst_no}"
+                        new_titles.append(title_g)
+                        for s_old in g_list:
+                            src_to_dst[s_old] = dst_no
+                            used_src.add(s_old)
+                    for s_old in range(1, len(cur_sheets) + 1):
+                        if s_old not in used_src:
+                            dst_no = len(new_titles) + 1
+                            new_titles.append(cur_sheets[s_old - 1])
+                            src_to_dst[s_old] = dst_no
+                    for blk in cur_blocks:
+                        blk["sheet"] = src_to_dst.get(int(blk.get("sheet", 1)), 1)
+                    for p_obj in parts_by_id.values():
+                        p_obj["sheet"] = src_to_dst.get(int(p_obj.get("sheet", 1)), 1)
+                    if not (isinstance(sheet_plan.get("sheets"), list) and sheet_plan["sheets"]):
+                        cur_sheets = new_titles
+                if isinstance(sheet_plan.get("block_sheets"), dict):
+                    for b_key, target_s in sheet_plan["block_sheets"].items():
+                        dst_s = _resolve_sheet_index(target_s)
+                        for blk in cur_blocks:
+                            if str(blk.get("title") or "").strip() == str(b_key).strip():
+                                blk["sheet"] = dst_s
+                                for pid in blk.get("parts") or []:
+                                    if str(pid) in parts_by_id:
+                                        parts_by_id[str(pid)]["sheet"] = dst_s
+                if isinstance(sheet_plan.get("part_sheets"), dict):
+                    part_moves: dict[str, int] = {
+                        str(pk).strip(): _resolve_sheet_index(tv)
+                        for pk, tv in sheet_plan["part_sheets"].items()
+                    }
+                    for pid, dst_s in part_moves.items():
+                        if pid in parts_by_id:
+                            parts_by_id[pid]["sheet"] = dst_s
+                    # Keep blocks consistent if all parts of a block moved to the same sheet
+                    for blk in cur_blocks:
+                        b_pids = [str(x) for x in (blk.get("parts") or [])]
+                        moved_sheets = {part_moves[p] for p in b_pids if p in part_moves}
+                        if len(moved_sheets) == 1 and all(p in part_moves for p in b_pids):
+                            blk["sheet"] = next(iter(moved_sheets))
+                if isinstance(sheet_plan.get("sheet_groups"), list):
+                    frame_cfg["sheetGroups"] = copy.deepcopy(sheet_plan["sheet_groups"])
+                if isinstance(sheet_plan.get("sheet_papers"), dict):
+                    frame_cfg["sheetPapers"] = copy.deepcopy(sheet_plan["sheet_papers"])
+            else:
+                # Flat mapping `{block_title_or_part_id: target_sheet}`
+                for key_m, target_s in sheet_plan.items():
+                    dst_s = _resolve_sheet_index(target_s)
+                    matched_blk = False
+                    for blk in cur_blocks:
+                        if str(blk.get("title") or "").strip() == str(key_m).strip():
+                            blk["sheet"] = dst_s
+                            matched_blk = True
+                            for pid in blk.get("parts") or []:
+                                if str(pid) in parts_by_id:
+                                    parts_by_id[str(pid)]["sheet"] = dst_s
+                    if not matched_blk and str(key_m).strip() in parts_by_id:
+                        parts_by_id[str(key_m).strip()]["sheet"] = dst_s
+        else:
+            raise ValueError("sheet_plan must be a dict or list of sheet objects")
+
+    # Sync any `schematic_units` sheet references with updated part sheets
+    if isinstance(new_spec.get("schematic_units"), dict):
+        for u_ref, u_rows in new_spec["schematic_units"].items():
+            if str(u_ref) in parts_by_id and isinstance(u_rows, list):
+                new_u_sheet = int(parts_by_id[str(u_ref)].get("sheet", 1))
+                for u_row in u_rows:
+                    if isinstance(u_row, dict) and "sheet" in u_row:
+                        u_row["sheet"] = new_u_sheet
+
+    # Ensure `cur_sheets` covers every referenced block/part sheet index
+    max_s_idx = max([int(b.get("sheet", 1)) for b in cur_blocks] + [1])
+    while len(cur_sheets) < max_s_idx:
+        cur_sheets.append(f"{len(cur_sheets) + 1:02d}_原理图第{len(cur_sheets) + 1}页")
+    # Compact sheet list down to active max sheet only when sheet_plan explicitly shrank sheet count
+    if sheet_plan is not None and len(cur_sheets) > max_s_idx:
+        cur_sheets = cur_sheets[:max_s_idx]
+    new_spec["sheets"] = cur_sheets
+
+    # Step 4: Apply local_block_order (global list or per-sheet dict) and enable preserveBlockOrder
+    if local_block_order is not None:
+        if isinstance(local_block_order, list):
+            rank_map = {str(t).strip(): idx for idx, t in enumerate(local_block_order)}
+            cur_blocks = [
+                blk
+                for _i, blk in sorted(
+                    enumerate(cur_blocks),
+                    key=lambda it: (
+                        int(it[1].get("sheet", 1)),
+                        rank_map.get(str(it[1].get("title") or "").strip(), len(rank_map) + it[0]),
+                        it[0],
+                    ),
+                )
+            ]
+        elif isinstance(local_block_order, dict):
+            per_sheet_ranks: dict[int, dict[str, int]] = {}
+            for sk, order_list in local_block_order.items():
+                if isinstance(sk, int):
+                    s_no_k = sk
+                elif str(sk).strip().isdigit():
+                    s_no_k = int(str(sk).strip())
+                elif str(sk).strip() in cur_sheets:
+                    s_no_k = cur_sheets.index(str(sk).strip()) + 1
+                else:
+                    continue
+                per_sheet_ranks[s_no_k] = {str(t).strip(): idx for idx, t in enumerate(order_list or [])}
+            cur_blocks = [
+                blk
+                for _i, blk in sorted(
+                    enumerate(cur_blocks),
+                    key=lambda it: (
+                        int(it[1].get("sheet", 1)),
+                        per_sheet_ranks.get(int(it[1].get("sheet", 1)), {}).get(
+                            str(it[1].get("title") or "").strip(),
+                            10000 + it[0],
+                        ),
+                        it[0],
+                    ),
+                )
+            ]
+        else:
+            raise ValueError("local_block_order must be a list of block titles or dict mapping sheet -> list of titles")
+        frame_cfg["preserveBlockOrder"] = True
+        new_spec["preserve_block_order"] = True
+
+    new_spec["blocks"] = cur_blocks
+
+    # Step 5: Apply local symbol_rotations cleanly without altering connectivity
+    if symbol_rotations is not None:
+        if not isinstance(symbol_rotations, dict):
+            raise ValueError("symbol_rotations must be a dict mapping designator -> rotation (0/90/180/270)")
+        merged_rots = dict(new_spec.get("schematic_rotations") or {})
+        valid_part_ids = set(parts_by_id.keys())
+        for ref_r, deg_raw in symbol_rotations.items():
+            ref_s = str(ref_r).strip()
+            base_s = _base_physical_designator(ref_s)
+            if base_s not in valid_part_ids:
+                raise KeyError(f"symbol_rotations target '{ref_s}' not found in circuit parts")
+            deg = int(deg_raw) % 360
+            if deg not in (0, 90, 180, 270):
+                raise ValueError(f"symbol_rotations['{ref_s}'] must be 0, 90, 180, or 270; got {deg_raw}")
+            merged_rots[ref_s] = deg
+        new_spec["schematic_rotations"] = merged_rots
+        # Clear manual block-level fixed layout on any block containing a rotated part so router re-routes cleanly
+        rot_bases = {_base_physical_designator(k) for k in symbol_rotations}
+        for blk in new_spec["blocks"]:
+            if any(_base_physical_designator(pid) in rot_bases for pid in (blk.get("parts") or [])):
+                blk.pop("layout", None)
+                blk.pop("local_layout", None)
+
+    if frame_cfg:
+        new_spec["frame"] = frame_cfg
+
+    # Step 6: Verify spec-level topology invariance before touching disk
+    spec_invariance = verify_schematic_layout_invariance(orig_spec, new_spec)
+    if verify_invariance and not spec_invariance["passed"]:
+        raise RuntimeError(f"Relayout violated circuit topology invariance: {spec_invariance['errors']}")
+
+    render_layout = SchematicRenderLayout.from_spec(new_spec)
+    build_res: dict[str, Any] | None = None
+    final_invariance = spec_invariance
+
+    if out_dir is not None:
+        out_path = Path(out_dir)
+        build_res = build_schematic_from_spec(
+            new_spec,
+            out_path,
+            use_client_lib=use_client_lib,
+            auto_hydrate=auto_hydrate,
+        )
+        baseline_ref = reference_project_dir if reference_project_dir is not None else orig_spec
+        final_invariance = verify_schematic_layout_invariance(baseline_ref, out_path)
+        if verify_invariance and not final_invariance["passed"]:
+            return {
+                "ok": False,
+                "spec": new_spec,
+                "render_layout": render_layout.to_dict(),
+                "build_result": build_res,
+                "invariance": final_invariance,
+                "spec_invariance": spec_invariance,
+            }
+
+    return {
+        "ok": bool(final_invariance["passed"] and (build_res is None or build_res.get("ok"))),
+        "spec": new_spec,
+        "render_layout": render_layout.to_dict(),
+        "build_result": build_res,
+        "invariance": final_invariance,
+        "spec_invariance": spec_invariance,
+    }

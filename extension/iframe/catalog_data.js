@@ -2,7 +2,7 @@
 window.AGENT_EDA_CATALOG = {
   "version": "4.0.0",
   "stackupCount": 22,
-  "basicPartCount": 85,
+  "basicPartCount": 87,
   "stackups": [
     {
       "stackup": "JLC04161H-7628",
@@ -3286,6 +3286,15 @@ window.AGENT_EDA_CATALOG = {
       "notes": "4.7uF 25V X5R 0805 low-ESR MLCC for PN532 TVDD & STM32H7 VCAP (safe internal-LDO phase margin, JLCPCB Basic)"
     },
     {
+      "id": "cap.10uf_0603_10v",
+      "category": "capacitor",
+      "value": "10uF/10V",
+      "mpn": "CL10A106KP8NNNC",
+      "lcsc": "C19702",
+      "footprint": "C0603",
+      "notes": "10uF 10V X5R 0603 compact bulk MLCC for 1.2V/3.3V/5V rails (JLCPCB Basic)"
+    },
+    {
       "id": "cap.10uf_0805_25v",
       "category": "capacitor",
       "value": "10uF/25V",
@@ -3473,6 +3482,15 @@ window.AGENT_EDA_CATALOG = {
       "lcsc": "C25765",
       "footprint": "R0402",
       "notes": "20kΩ 1% 0402 audio amplifier input gain / divider resistor (JLCPCB Basic, live-verified)"
+    },
+    {
+      "id": "res.22k_0603",
+      "category": "resistor",
+      "value": "22kΩ",
+      "mpn": "0603WAF2202T5E",
+      "lcsc": "C31850",
+      "footprint": "R0603",
+      "notes": "22kΩ 1% 0603 Buck feedback divider resistor (JLCPCB Basic)"
     },
     {
       "id": "res.22k_0402",

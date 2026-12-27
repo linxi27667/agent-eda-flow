@@ -376,6 +376,13 @@ function autoPinLayout(pins, pitch) {
       p.rotation = rot;
       p.length = PIN_LEN;
       p.y = Math.round((i - (list.length - 1) / 2) * pitch * 100) / 100;
+      // Show pin number outside the body stub even on compact auto-laid 2-pin
+      // connectors/headers so no multi-pin inline symbol is an unlabeled blank box.
+      if (pins.length >= 2) {
+        p.numX = rot === 0 ? x + PIN_LEN / 2 : x - PIN_LEN / 2;
+        p.numY = p.y - 1;
+        p.numAlign = rot === 0 ? 'RIGHT_BOTTOM' : 'LEFT_BOTTOM';
+      }
     });
   }
   return pins;
@@ -630,23 +637,22 @@ function buildInlineSymbolEntry(spec, ctx) {
     const laid = layoutSymbolPins(gs, pitch, halfW);
     pins = laid.pins;
     box = { dotX1: laid.body.x1, dotY1: laid.body.y1, dotX2: laid.body.x2, dotY2: laid.body.y2 };
-  } else if ((spec.pins || []).length > 4) {
-    // Flat IC / connector spec: lay it out the way the official library draws
-    // ICs — 100-mil pin pitch, 200-mil pin stubs, a body wide enough for the
-    // longest pin name, names inside and numbers outside, both VISIBLE. The
-    // old auto layout used a 300-mil pitch on a 200-mil-wide sliver with
-    // hidden labels, which is what made USB1/U1 unreadable.
+  } else if ((spec.pins || []).length >= 3 || ((spec.pins || []).length === 2 && !(Number(spec.pitch) > 0 && Number(spec.pitch) < 100))) {
+    // Flat IC / connector / 2..4-pin custom inline symbol: lay it out the way
+    // the official library draws blocks — wide enough for the longest pin name,
+    // pin names visible INSIDE the body and pin numbers visible OUTSIDE near
+    // each stub. Compact <=4-pin blocks use 10-unit stubs (`PIN_LEN`) so 3–4 pin
+    // crystals/LDOs/optocouplers stay well-proportioned without bloating layouts.
+    const nPins = (spec.pins || []).length;
     const pitch = Math.max(100, Number(spec.pitch) || 0);
-    const halfW = spec.halfW || FLAT_BODY_HALF_W;
-    const laid = layoutSymbolPins([{ name: '', pins: parseAutoPinSpec(spec.pins) }], pitch, halfW);
+    const halfW = spec.halfW || (nPins <= 4 ? 150 : FLAT_BODY_HALF_W);
+    const pinLen = nPins <= 4 ? PIN_LEN : MULTI_PIN_LEN;
+    const laid = layoutSymbolPins([{ name: '', pins: parseAutoPinSpec(spec.pins) }], pitch, halfW, pinLen);
     pins = laid.pins;
     box = { dotX1: laid.body.x1, dotY1: laid.body.y1, dotX2: laid.body.x2, dotY2: laid.body.y2 };
   } else {
-    const nPins = (spec.pins || []).length;
-    const pitch = spec.pitch || (nPins >= 3 ? 30 : 10);
-    // parse once, lay out once — the doc's pin records and the body box must
-    // come from the same layout pass (side hints make column assignment
-    // non-trivial, so two independent passes could desync)
+    const pitch = spec.pitch || 10;
+    // 1-pin or compact-pitch 2-pin fallback (with visible Pin Number when >= 2 pins)
     pins = parseAutoPinSpec(spec.pins || []);
     box = symbolBodyBox(autoPinLayout(pins, pitch), pitch);
   }

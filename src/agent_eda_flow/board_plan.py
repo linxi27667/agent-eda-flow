@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .design_rules import ResolvedDesignConfig, RuleCategory, builtin_core_rules
 from .eprj3_parser import (
     ParsedPcb,
     PcbComponent,
@@ -23,6 +24,12 @@ from .eprj3_parser import (
     stadium_slot_vertices,
 )
 from .si_pi_engine import JLCPCB_STACKUPS
+from .stackup_resolver import (
+    ResolvedStackup,
+    resolve_eligible_layers,
+    resolve_stackup,
+    swap_layer_roles,
+)
 
 MM_TO_MIL = 1.0 / 0.0254
 
@@ -327,6 +334,77 @@ class BoardPlan:
     cutouts: tuple[CutoutPlan, ...] = ()
     density_mode: str = "standard"
     edge_overhang_allow: bool = True
+    eligible_routing_layers: tuple[int, ...] = ()
+    resolved_stackup: ResolvedStackup | None = None
+    has_explicit_layer_roles: bool = False
+
+    @property
+    def stackup_layer_count(self) -> int:
+        if self.resolved_stackup is not None:
+            return self.resolved_stackup.layer_count
+        if self.stackup in JLCPCB_STACKUPS:
+            return JLCPCB_STACKUPS[self.stackup].layers
+        return resolve_stackup(stackup_code=self.stackup).layer_count
+
+    def to_resolved_design_config(self, config_id: str = "board_plan") -> ResolvedDesignConfig:
+        """Summarize resolved board-plan defaults and provenance via `ResolvedDesignConfig`."""
+        st = self.resolved_stackup or resolve_stackup(stackup_code=self.stackup)
+        cfg = ResolvedDesignConfig(
+            config_id=config_id,
+            active_rules=builtin_core_rules(),
+            invalidation_tokens={"stackup_evidence_status": st.evidence_status},
+        )
+        cfg.set_value(
+            "stackup",
+            st.code,
+            source="board_plan.custom_stackup" if st.is_custom else "board_plan.stackup",
+            category=RuleCategory.USER_LOCKED,
+            rule_id="CORE_STACKUP_NO_SILENT_ALIAS",
+            is_default=False,
+            raw_input=self.stackup,
+        )
+        cfg.set_value(
+            "layers",
+            st.layer_count,
+            source=st.source,
+            category=RuleCategory.ENGINEERING_FACT,
+            rule_id="CORE_STACKUP_NO_SILENT_ALIAS",
+            is_default=False,
+            raw_input=st.layer_count,
+        )
+        cfg.set_value(
+            "routing_layers",
+            list(self.routing_layers) if self.routing_layers else list(st.signal_layer_ids),
+            source="board_plan.routing_layers" if self.routing_layers else "stackup_resolver.default_signal_layers",
+            category=RuleCategory.USER_LOCKED if self.routing_layers else RuleCategory.OPTIMIZATION_PREFERENCE,
+            is_default=not bool(self.routing_layers),
+            raw_input=list(self.routing_layers) if self.routing_layers else None,
+        )
+        cfg.set_value(
+            "plane_layers",
+            list(self.plane_layers) if self.plane_layers else list(st.plane_layer_ids),
+            source="board_plan.plane_layers" if self.plane_layers else "stackup_resolver.default_plane_layers",
+            category=RuleCategory.USER_LOCKED if self.plane_layers else RuleCategory.OPTIMIZATION_PREFERENCE,
+            is_default=not bool(self.plane_layers),
+            raw_input=list(self.plane_layers) if self.plane_layers else None,
+        )
+        elig = list(self.eligible_routing_layers) if self.eligible_routing_layers else list(st.signal_layer_ids)
+        cfg.set_value(
+            "eligible_routing_layers",
+            elig,
+            source="stackup_resolver.resolve_eligible_layers",
+            category=RuleCategory.SCOPED_ENGINEERING_RULE,
+            rule_id="CORE_PLANE_LAYER_NO_SIGNAL_ROUTE",
+            is_default=False,
+        )
+        cfg.set_value(
+            "outer_layer_gnd_pour",
+            self.outer_layer_gnd_pour,
+            source="board_plan.outer_layer_gnd_pour" if self.outer_layer_gnd_pour_explicit else "board_plan.default",
+            category=RuleCategory.USER_LOCKED if self.outer_layer_gnd_pour_explicit else RuleCategory.OPTIMIZATION_PREFERENCE,
+            is_default=not self.outer_layer_gnd_pour_explicit,
+        )
+        return cfg
 
     def validate_board(
         self,
@@ -336,8 +414,11 @@ class BoardPlan:
         allow_cutouts: bool = True,
     ) -> None:
         copper = set(pcb.layers) & {1, 2, *range(15, 47)}
-        stackup_layers = JLCPCB_STACKUPS[self.stackup].layers
-        expected = {1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
+        if self.resolved_stackup is not None:
+            expected = set(self.resolved_stackup.eda_layer_ids)
+        else:
+            stackup_layers = self.stackup_layer_count
+            expected = {1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))
         if copper != expected:
             raise ValueError(
                 f"Stackup {self.stackup} expects copper layers {sorted(expected)}; found {sorted(copper)}"
@@ -489,11 +570,14 @@ def _parse_side_layer(item: dict[str, Any], name: str) -> int:
 
 
 def load_board_plan(path: Path) -> BoardPlan:
+    raw_doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    req_fields = {"schema", "fabrication"} if isinstance(raw_doc, dict) and raw_doc.get("custom_stackup") is not None else {"schema", "stackup", "fabrication"}
     data = _fields(
-        json.loads(path.read_text(encoding="utf-8-sig")),
-        {"schema", "stackup", "fabrication"},
+        raw_doc,
+        req_fields,
         "board plan",
         optional={
+            "stackup", "layers", "custom_stackup", "layer_roles",
             "anchors", "proximity", "nets", "channel_arrays",
             "passive_banks", "arrays", "silk_policy",
             "corner_radius_mil", "corner_radius_mm",
@@ -513,12 +597,137 @@ def load_board_plan(path: Path) -> BoardPlan:
     )
     if data["schema"] != "agent-eda-flow/board-plan/v1":
         raise ValueError("Unsupported board plan schema; expected agent-eda-flow/board-plan/v1")
-    stackup = _text(data["stackup"], "stackup")
-    if stackup not in JLCPCB_STACKUPS or JLCPCB_STACKUPS[stackup].layers < 2:
-        raise ValueError(f"Unsupported stackup: {stackup}")
-    stackup_layers = JLCPCB_STACKUPS[stackup].layers
-    all_stackup_cu = tuple(sorted({1, 2} if stackup_layers == 2 else ({1, 2} | set(range(15, 15 + stackup_layers - 2)))))
+
+    raw_custom_stackup = data.get("custom_stackup")
+    raw_stackup_code = _text(data["stackup"], "stackup") if data.get("stackup") is not None else None
+    resolved_stackup = resolve_stackup(
+        layers=data.get("layers"),
+        stackup_code=raw_stackup_code,
+        custom_stackup=raw_custom_stackup,
+    )
+    stackup = resolved_stackup.code
+    stackup_layers = resolved_stackup.layer_count
+    all_stackup_cu = resolved_stackup.eda_layer_ids
     allowed_net_layers = set(all_stackup_cu)
+
+    # Parse layer_roles, routing_layers, plane_layers, and layer_directions BEFORE nets / diff_pairs / bus_rivers!
+    effective_stackup = resolved_stackup
+    raw_layer_roles = data.get("layer_roles")
+    if raw_layer_roles is not None:
+        effective_stackup = swap_layer_roles(effective_stackup, raw_layer_roles)
+
+    routing_layers: tuple[int, ...] = ()
+    if data.get("routing_layers") is not None:
+        rl_raw = _items(data["routing_layers"], "routing_layers")
+        if (
+            not rl_raw
+            or any(type(lid) is not int or lid not in allowed_net_layers for lid in rl_raw)
+            or len(set(rl_raw)) != len(rl_raw)
+        ):
+            raise ValueError(
+                f"routing_layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}"
+            )
+        routing_layers = tuple(rl_raw)
+
+    plane_layers: tuple[int, ...] = ()
+    if data.get("plane_layers") is not None:
+        pl_raw = _items(data["plane_layers"], "plane_layers")
+        if (
+            any(type(lid) is not int or lid not in allowed_net_layers for lid in pl_raw)
+            or len(set(pl_raw)) != len(pl_raw)
+        ):
+            raise ValueError(
+                f"plane_layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}"
+            )
+        plane_layers = tuple(pl_raw)
+
+    if routing_layers and plane_layers and (set(routing_layers) & set(plane_layers)):
+        raise ValueError(
+            f"routing_layers and plane_layers cannot overlap: {sorted(set(routing_layers) & set(plane_layers))}"
+        )
+
+    layer_directions: dict[int, str] | None = None
+    raw_ld = data.get("layer_directions")
+    explicit_dir_dict = False
+    if raw_ld is not None:
+        if isinstance(raw_ld, str):
+            val_dir = raw_ld.strip().lower()
+            if val_dir not in {"free", "horizontal", "vertical", "off"}:
+                raise ValueError("layer_directions string must be 'free', 'horizontal', 'vertical', or 'off'")
+            layer_directions = {lid: val_dir for lid in all_stackup_cu}
+        elif isinstance(raw_ld, dict):
+            explicit_dir_dict = True
+            layer_directions = {}
+            for k_ld, v_ld in raw_ld.items():
+                lid_ld = _parse_symbolic_layer_id(k_ld, "layer_directions")
+                if lid_ld not in allowed_net_layers:
+                    raise ValueError(f"layer_directions: layer {lid_ld} is not in stackup {stackup}")
+                d_val = str(v_ld).strip().lower()
+                if d_val not in {"free", "horizontal", "vertical", "off"}:
+                    raise ValueError(
+                        f"layer_directions[{k_ld}]: must be 'free', 'horizontal', 'vertical', or 'off'"
+                    )
+                layer_directions[lid_ld] = d_val
+        else:
+            raise ValueError(
+                "layer_directions must be a string ('free') or an object mapping layer_id -> direction"
+            )
+
+    # Synchronize effective stackup roles with explicit routing_layers / plane_layers / layer_directions
+    role_sync: dict[int, str] = {}
+    if routing_layers or plane_layers:
+        for lid in plane_layers:
+            role_sync[lid] = "PLANE"
+        for lid in routing_layers:
+            if effective_stackup.get_layer_by_eda_id(lid).role == "PLANE":
+                role_sync[lid] = "SIGNAL"
+    elif explicit_dir_dict and raw_layer_roles is None and raw_custom_stackup is None and layer_directions is not None:
+        for lid, d_val in layer_directions.items():
+            if d_val == "off":
+                role_sync[lid] = "PLANE"
+            elif effective_stackup.get_layer_by_eda_id(lid).role == "PLANE":
+                role_sync[lid] = "SIGNAL"
+    if role_sync:
+        effective_stackup = swap_layer_roles(effective_stackup, role_sync)
+
+    has_explicit_role_config = bool(
+        routing_layers
+        or plane_layers
+        or raw_layer_roles is not None
+        or raw_custom_stackup is not None
+        or explicit_dir_dict
+    )
+    if routing_layers or plane_layers:
+        eff_rl_arg: tuple[int, ...] | None = routing_layers or None
+        eff_pl_arg: tuple[int, ...] | None = plane_layers or None
+    elif explicit_dir_dict and raw_layer_roles is None and raw_custom_stackup is None and layer_directions is not None:
+        off_lids = tuple(lid for lid, d_val in layer_directions.items() if d_val == "off")
+        eff_rl_arg = None
+        eff_pl_arg = off_lids or None
+    else:
+        eff_rl_arg = None
+        eff_pl_arg = None
+
+    eligible_routing_layers = resolve_eligible_layers(
+        effective_stackup,
+        routing_layers=eff_rl_arg,
+        plane_layers=eff_pl_arg,
+        source_field="board_plan",
+    )
+    auto_eligible_layers = eligible_routing_layers
+    auto_eligible_set = set(auto_eligible_layers)
+    # When a board plan declares explicit layer roles/routing/planes/custom_stackup/directions,
+    # explicit net/diff_pair/bus_river layers MUST stay strictly within `eligible_routing_layers`.
+    # For minimal legacy built-in plans that omit all role declarations, any valid stackup copper
+    # layer remains allowed explicitly while illegal IDs (e.g. 999) are still rejected fail-fast.
+    explicit_allowed_routing: tuple[int, ...] = (
+        eligible_routing_layers if has_explicit_role_config else all_stackup_cu
+    )
+    explicit_plane_guard: tuple[int, ...] | None = (
+        (eff_pl_arg if eff_pl_arg is not None else effective_stackup.plane_layer_ids)
+        if has_explicit_role_config
+        else None
+    )
     corner_radius_mil = 0.0
     if "corner_radius_mil" in data and data["corner_radius_mil"] is not None:
         corner_radius_mil = _number(data["corner_radius_mil"], "corner_radius_mil", positive=False)
@@ -790,7 +999,7 @@ def load_board_plan(path: Path) -> BoardPlan:
         )
 
     nets = []
-    for value in _items(data.get("nets", []), "nets"):
+    for idx_n, value in enumerate(_items(data.get("nets", []), "nets")):
         item = _fields(
             value,
             {"name", "min_width_mil"},
@@ -804,15 +1013,27 @@ def load_board_plan(path: Path) -> BoardPlan:
         prio_raw = item.get("priority", False)
         if type(prio_raw) is not bool:
             raise ValueError("net.priority must be a boolean")
-        layers = _items(item.get("layers", [1, 2]), "net.layers")
-        if (
-            not layers
-            or any(type(layer) is not int or layer not in allowed_net_layers for layer in layers)
-            or len(set(layers)) != len(layers)
-        ):
-            raise ValueError(
-                f"net.layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}"
+        n_name = _text(item["name"], "net.name")
+        if "layers" in item and item["layers"] is not None:
+            raw_net_layers = _items(item["layers"], f"nets[{idx_n}].layers")
+            if not raw_net_layers or any(type(layer) is not int for layer in raw_net_layers):
+                raise ValueError(
+                    f"nets[{idx_n}].layers ({n_name!r}): must be a non-empty list of integer copper layer IDs"
+                )
+            if len(set(raw_net_layers)) != len(raw_net_layers):
+                raise ValueError(
+                    f"nets[{idx_n}].layers ({n_name!r}): duplicate layer IDs in {raw_net_layers}"
+                )
+            layers_tuple = resolve_eligible_layers(
+                effective_stackup,
+                routing_layers=explicit_allowed_routing,
+                plane_layers=explicit_plane_guard,
+                explicit_layers=raw_net_layers,
+                source_field=f"nets[{idx_n}].layers ({n_name})",
             )
+        else:
+            default_nl = tuple(lid for lid in (1, 2) if lid in auto_eligible_set)
+            layers_tuple = default_nl if default_nl else tuple(auto_eligible_layers)
         clr_n = _number(item["clearance_mil"], "net.clearance_mil") if item.get("clearance_mil") is not None else None
         vod_n = _number(item["via_od_mil"], "net.via_od_mil") if item.get("via_od_mil") is not None else None
         vdr_n = _number(item["via_drill_mil"], "net.via_drill_mil") if item.get("via_drill_mil") is not None else None
@@ -823,14 +1044,13 @@ def load_board_plan(path: Path) -> BoardPlan:
             ml_n = _number(item["max_length_mil"], "net.max_length_mil")
         elif item.get("max_length_mm") is not None:
             ml_n = round(_number(item["max_length_mm"], "net.max_length_mm") / 0.0254, 2)
-        n_name = _text(item["name"], "net.name")
         n_src = item.get("source") if item.get("source") is not None else item.get("basis", item.get("note"))
         nets.append(
             NetRule(
                 n_name,
                 _number(item["min_width_mil"], "net.min_width_mil"),
                 prio_raw,
-                tuple(layers),
+                layers_tuple,
                 _source(n_src, default_basis=f"Net rule for {n_name}"),
                 clearance_mil=clr_n,
                 via_od_mil=vod_n,
@@ -973,6 +1193,10 @@ def load_board_plan(path: Path) -> BoardPlan:
         if mt_s == "AUTO":
             master_tier = f"{stackup_layers}L"
         elif mt_s in {"2L", "4L", "6L", "8L", "10L", "12L"}:
+            if mt_s != f"{stackup_layers}L":
+                raise ValueError(
+                    f"master_tier {mt_s!r} conflicts with stackup {stackup!r} ({stackup_layers}L)"
+                )
             master_tier = mt_s
         else:
             raise ValueError("master_tier must be one of '2L', '4L', '6L', '8L', '10L', '12L', or 'auto'")
@@ -983,27 +1207,6 @@ def load_board_plan(path: Path) -> BoardPlan:
     via_cost_bias = str(data.get("via_cost_bias") or "balanced").strip().lower()
     if via_cost_bias not in {"low", "balanced", "high"}:
         raise ValueError("via_cost_bias must be 'low', 'balanced', or 'high'")
-
-    layer_directions: dict[int, str] | None = None
-    raw_ld = data.get("layer_directions")
-    if raw_ld is not None:
-        if isinstance(raw_ld, str):
-            val_dir = raw_ld.strip().lower()
-            if val_dir not in {"free", "horizontal", "vertical", "off"}:
-                raise ValueError("layer_directions string must be 'free', 'horizontal', 'vertical', or 'off'")
-            layer_directions = {lid: val_dir for lid in all_stackup_cu}
-        elif isinstance(raw_ld, dict):
-            layer_directions = {}
-            for k_ld, v_ld in raw_ld.items():
-                lid_ld = _parse_symbolic_layer_id(k_ld, "layer_directions")
-                if lid_ld not in allowed_net_layers:
-                    raise ValueError(f"layer_directions: layer {lid_ld} is not in stackup {stackup}")
-                d_val = str(v_ld).strip().lower()
-                if d_val not in {"free", "horizontal", "vertical", "off"}:
-                    raise ValueError(f"layer_directions[{k_ld}]: must be 'free', 'horizontal', 'vertical', or 'off'")
-                layer_directions[lid_ld] = d_val
-        else:
-            raise ValueError("layer_directions must be a string ('free') or an object mapping layer_id -> direction")
 
     diff_pairs_plan: list[DiffPairPlan] = []
     seen_dp_keys: set[tuple[str, str]] = set()
@@ -1023,10 +1226,32 @@ def load_board_plan(path: Path) -> BoardPlan:
             raise ValueError(f"diff_pairs[{idx_dp}]: pos and neg cannot be the same net")
         dp_w = _number(dp_d["width_mil"], f"diff_pairs[{idx_dp}].width_mil")
         dp_g = _number(dp_d["gap_mil"], f"diff_pairs[{idx_dp}].gap_mil")
-        dp_l_raw = _items(dp_d.get("layers", [1, 16, 2] if stackup_layers >= 6 else [1, 2]), f"diff_pairs[{idx_dp}].layers")
-        dp_l = tuple(int(lid) for lid in dp_l_raw if int(lid) in allowed_net_layers)
-        if not dp_l:
-            dp_l = (1, 16, 2) if 16 in allowed_net_layers else (1, 2)
+        if dp_d.get("layers") is not None:
+            dp_l_raw = _items(dp_d["layers"], f"diff_pairs[{idx_dp}].layers")
+            if not dp_l_raw or any(type(lid) is not int for lid in dp_l_raw):
+                raise ValueError(
+                    f"diff_pairs[{idx_dp}].layers: must be a non-empty list of integer copper layer IDs"
+                )
+            if len(set(dp_l_raw)) != len(dp_l_raw):
+                raise ValueError(
+                    f"diff_pairs[{idx_dp}].layers: duplicate layer IDs in {dp_l_raw}"
+                )
+            dp_l = resolve_eligible_layers(
+                effective_stackup,
+                routing_layers=explicit_allowed_routing,
+                plane_layers=explicit_plane_guard,
+                explicit_layers=dp_l_raw,
+                source_field=f"diff_pairs[{idx_dp}].layers",
+            )
+        else:
+            inner_eligible = [lid for lid in auto_eligible_layers if 15 <= lid <= 46]
+            if stackup_layers >= 6 and inner_eligible:
+                pref_inner = 16 if 16 in auto_eligible_set else inner_eligible[0]
+                cand_dp = [lid for lid in (1, pref_inner, 2) if lid in auto_eligible_set]
+                dp_l = tuple(cand_dp) if cand_dp else tuple(auto_eligible_layers)
+            else:
+                cand_dp = [lid for lid in (1, 2) if lid in auto_eligible_set]
+                dp_l = tuple(cand_dp) if cand_dp else tuple(auto_eligible_layers)
         if dp_d.get("max_skew_mil") is not None:
             dp_skew = _number(dp_d["max_skew_mil"], f"diff_pairs[{idx_dp}].max_skew_mil")
         elif dp_d.get("max_skew_mm") is not None:
@@ -1107,11 +1332,21 @@ def load_board_plan(path: Path) -> BoardPlan:
         if raw_br_lid is None or (isinstance(raw_br_lid, str) and raw_br_lid.strip().lower() == "auto"):
             from .master_rules import recommend_bus_layer
 
-            br_lid = recommend_bus_layer(br_name, stackup_layers, net_names=br_nets, available_layers=all_stackup_cu)
+            br_lid = recommend_bus_layer(
+                br_name,
+                effective_stackup,
+                net_names=br_nets,
+                available_layers=auto_eligible_layers,
+            )
         else:
-            br_lid = _parse_symbolic_layer_id(raw_br_lid, f"bus_rivers[{idx_br}].layer_id")
-        if br_lid not in allowed_net_layers:
-            raise ValueError(f"bus_rivers[{idx_br}] ({br_name}): layer_id {br_lid} not in stackup {stackup}")
+            parsed_br_lid = _parse_symbolic_layer_id(raw_br_lid, f"bus_rivers[{idx_br}].layer_id")
+            br_lid = resolve_eligible_layers(
+                effective_stackup,
+                routing_layers=explicit_allowed_routing,
+                plane_layers=explicit_plane_guard,
+                explicit_layers=[parsed_br_lid],
+                source_field=f"bus_rivers[{idx_br}].layer_id ({br_name})",
+            )[0]
         br_w = _number(br_d["width_mil"], f"{br_name}.width_mil") if br_d.get("width_mil") is not None else max(fabrication.min_track_mil, 5.0)
         br_pitch = _number(br_d["pitch_mil"], f"{br_name}.pitch_mil") if br_d.get("pitch_mil") is not None else round(br_w + fabrication.copper_clearance_mil + 1.5, 2)
         br_clr = _number(br_d["clearance_mil"], f"{br_name}.clearance_mil") if br_d.get("clearance_mil") is not None else max(fabrication.copper_clearance_mil + 0.3, 5.0)
@@ -1143,23 +1378,6 @@ def load_board_plan(path: Path) -> BoardPlan:
                 br_clr, br_mode, br_lock, br_vod, br_vdr, br_lmt,
             )
         )
-
-    routing_layers: tuple[int, ...] = ()
-    if data.get("routing_layers") is not None:
-        rl_raw = _items(data["routing_layers"], "routing_layers")
-        if not rl_raw or any(type(lid) is not int or lid not in allowed_net_layers for lid in rl_raw) or len(set(rl_raw)) != len(rl_raw):
-            raise ValueError(f"routing_layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}")
-        routing_layers = tuple(rl_raw)
-
-    plane_layers: tuple[int, ...] = ()
-    if data.get("plane_layers") is not None:
-        pl_raw = _items(data["plane_layers"], "plane_layers")
-        if any(type(lid) is not int or lid not in allowed_net_layers for lid in pl_raw) or len(set(pl_raw)) != len(pl_raw):
-            raise ValueError(f"plane_layers must select distinct copper layers from {sorted(allowed_net_layers)} for {stackup}")
-        plane_layers = tuple(pl_raw)
-
-    if routing_layers and plane_layers and (set(routing_layers) & set(plane_layers)):
-        raise ValueError(f"routing_layers and plane_layers cannot overlap: {sorted(set(routing_layers) & set(plane_layers))}")
 
     for keys, name in [
         ([a.ref for a in anchors], "anchors"),
@@ -1211,6 +1429,9 @@ def load_board_plan(path: Path) -> BoardPlan:
         cutouts=tuple(cutouts_plan),
         density_mode=density_mode,
         edge_overhang_allow=edge_overhang_allow,
+        eligible_routing_layers=eligible_routing_layers,
+        resolved_stackup=effective_stackup,
+        has_explicit_layer_roles=has_explicit_role_config,
     )
 
 
@@ -1409,7 +1630,7 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
         )
     xtal_enforced_members: set[str] = set()
     if not plan.allow_custom_crystal_geometry:
-        from .pcb_placer import discover_crystal_clusters
+        from .pcb_metrics import discover_crystal_clusters
 
         for _cl in discover_crystal_clusters(pcb):
             if _cl.get("kind") == "passive_pi_sandwich" and _cl.get("parent_ic") in pcb.components:
@@ -1436,7 +1657,7 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
                 "passed": exact_ok or an2867_ok,
             }
         )
-    is_six_plus_plan = JLCPCB_STACKUPS[plan.stackup].layers >= 6
+    is_six_plus_plan = plan.stackup_layer_count >= 6
     for rule in plan.proximity:
         a, b = find_pad(pcb, rule.moving), find_pad(pcb, rule.reference)
         distance = math.dist((a.x, a.y), (b.x, b.y))

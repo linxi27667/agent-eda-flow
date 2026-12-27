@@ -2,6 +2,8 @@
 
 > 返回总入口：[AgentEDA-Flow Skill 总纲](../SKILL.md) ｜ 仓库首页：[README.md](../../../README.md)
 >
+> **2026-12-27 自主画板边界**：上半场 Datasheet 五站取数、三张物理总账本与六层标准外围壳为必备硬件思考框架；若项目已有完整工程笔记或固定题包（如 `requirements.json` / `electrical_topology.json`），直接沿用原资料核清约束，不要求机械重填五表；下半场显式绘改统一按 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 使用 `signal` / `draw-sch --geometry` / `draw-sch --out`，禁用历史黑盒自动排版命令代画。
+>
 > **一句话定位**：把资深硬件工程师脑子里的「怎么读陌生芯片手册 → 怎么推导标准外围电路与工业防护参数 → 怎么在嘉立创 EDA 专业版里一步不乱画完多页零缺陷原理图」拆解成 **10 个零跳跃确定性阶段 + 5 张必填冻结表**。无论是硬件初学者，还是没有硬件直觉的 AI Agent，只要配合 `agent-eda` CLI/MCP 逐格填表、逐关打勾、禁止跳步，都能稳定产出 450+ 器件级（7 页、240+ 网络、双轮 `0-DRC`）规整耐造的量产级原理图。
 
 ---
@@ -179,7 +181,7 @@
 
 ## 下半场：EDA 手脚篇 —— 在嘉立创 EDA 一步不乱画完完整原理图的 5 步流水线
 
-> 当且仅当 `design-spec.md` 的 5 张设计表通过 `uv run agent-eda spec-check` 校验后，才进入下半场。既可纯离线构建 `.eprj3`（`agent-eda blocks export-eprj3` + `agent-eda eprj3 build`），也可通过连接器驱动在线/桌面画布（详见 [`sch-01`](sch-01-v4-batch-sdk-crystal-and-bento-frames.md)～[`sch-06`](sch-06-easyeda-schematic-and-sync-pitfalls.md)）。
+> 空白新板待 `design-spec.md` 关键账本冻结（已有完整工程笔记或固定题包时直接沿用原资料）后进入下半场。自主离线绘改优先按 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 用 `parts` / `signal` / `draw-sch --geometry` / `draw-sch --out` 显式落笔并重开复核；仅在受授权操作旧版在线画布时参考下方连接器动作（详见 [`sch-01`](sch-01-v4-batch-sdk-crystal-and-bento-frames.md)～[`sch-06`](sch-06-easyeda-schematic-and-sync-pitfalls.md)）。
 
 ### Stage 6：工作目录初始化、工程备份与系统库真值锁死
 

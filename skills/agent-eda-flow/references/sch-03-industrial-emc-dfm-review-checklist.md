@@ -1,6 +1,8 @@
 # 真实制板级硬件电路审查清单（国标 EMC 量产与 DFM 签核版）
 
 > 返回总入口：[AgentEDA-Flow Skill 总纲](../SKILL.md) ｜ 上一篇：[sch-02 版式规范与零重叠几何](sch-02-bento-layout-style-and-zero-overlap.md) ｜ 下一篇：[sch-04 LCSC 器件标准化](sch-04-lcsc-standardization-and-pin-verification.md)
+>
+> **2026-12-27 自主画板边界**：本篇 EMC 抗扰度、耐压级差、热降额与芯片死穴核查清单保持强制有效；文中具体型号（如 `TPS54360` / `ME6217` / `LAN8720A` / `PN532`）属于典型工业板实证案例，**固定题包任务须保留原电路与原 BOM，不得擅自替换器件或改网**。
 
 嘉立创原生 `DRC = 0` 只代表「每根线有两个以上端点、没有悬空引脚、没有重名位号」，**完全无法发现烧芯片、PPTC 低压拉弧起火、续流管在浪涌下先于 TVS 击穿、双极型 LDO 缺钽电容 ESR 振荡、运放共模超限、芯片片内 LDO 电源域误接等制板报废级硬伤**！
 

@@ -2303,7 +2303,7 @@
       type: "function",
       function: {
         name: "sync_epro2_to_engine",
-        description: "将当前打开的嘉立创工程导出为 .epro2 上传至本机 AgentEDA-Flow 引擎进行深度审计或规则布局布线。",
+        description: "将当前打开的嘉立创工程导出为 .epro2 副本上传至本机 AgentEDA-Flow 引擎，用于深度审计或配合 signal / draw-sch / draw-pcb 自主绘改。",
         parameters: { type: "object", properties: {} },
       },
     },
@@ -2311,7 +2311,7 @@
       type: "function",
       function: {
         name: "import_epro2_from_engine",
-        description: "从本机 AgentEDA-Flow 引擎导回已编译/已布线的 .epro2 工程并在嘉立创 EDA 中打开。",
+        description: "从本机 AgentEDA-Flow 引擎导回新生成的 .epro2 工程副本并在嘉立创 EDA 中打开复核（不覆盖源工程）。",
         parameters: {
           type: "object",
           properties: {
@@ -2341,19 +2341,22 @@
     eda_pinmux_check: "校验 MCU PinMux 合法性",
     eda_audit_netlist: "审计原理图网表电气规则",
     eda_solve_physics: "校核功率/热/浪涌降额",
-    eda_plan_init: "PCB 架构与分区规划",
-    eda_sch_build: "Carbon-A4 原理图编译",
+    eda_signal_trace: "信号跨网与支路追查 (signal)",
+    eda_draw_sch: "显式几何原理图绘改 (draw-sch)",
+    eda_draw_pcb: "显式几何 PCB 补丁落笔 (draw-pcb)",
+    eda_plan_init: "PCB 架构与分区规划（历史参考）",
+    eda_sch_build: "Carbon-A4 原理图编译（历史模板·推荐 draw-sch）",
     eda_sch_patch: "原理图增量 ECO 补丁",
     eda_sch_panel: "生成右侧红字布局建议面板",
     eda_sch_audit: "原理图 9 门禁视觉审计",
-    eda_pcb_place: "规则驱动模块化布局",
-    eda_pcb_route: "纯自研多层 45° 规则布线",
+    eda_pcb_place: "规则驱动模块化布局（历史冻结·改用 draw-pcb）",
+    eda_pcb_route: "纯自研多层 45° 规则布线（历史冻结·改用 draw-pcb）",
     eda_pcb_pour_and_fanout: "执行扇出与规范铺铜",
     eda_ground_stitch: "无冲突缝合地孔",
     eda_keepout_gen: "生成晶振/电感禁铺与铣槽",
     eda_pcb_silk_align: "零压盘丝印对齐",
     eda_audit_power_integrity: "IPC-2152 电源完整性审计",
-    eda_pcb_audit: "PCB 15 门禁工业审计",
+    eda_pcb_audit: "PCB 15+ 门禁工业审计",
     eda_render_lens: "渲染 PCB 局部透视 SVG",
     eda_client_verify: "嘉立创原生 DRC 闭环验证",
     eda_client_project: "同步工程到工作区",
@@ -2429,559 +2432,917 @@
     };
   }
 
-  function _clampToRect(val, minV, maxV) {
-    if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV <= minV) return val;
-    return Math.max(minV, Math.min(maxV, val));
+  // -------------------------------------------------------------------------
+  // 13. Charter-Compliant Single-Fact-Contract Validation & Realtime RPC Core
+  // -------------------------------------------------------------------------
+  const ALLOWED_PLUGIN_RPC_METHODS = Object.freeze([
+    "jlc_search",
+    "jlc_batch_resolve",
+    "canvas_inspect_board",
+    "canvas_query_signal",
+    "canvas_highlight_nets",
+    "canvas_capture_viewport",
+    "canvas_apply_explicit_patch",
+  ]);
+
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  const PIN_REF_RE = /^([A-Za-z][A-Za-z0-9_-]*)\.([A-Za-z0-9_+-]+)$/;
+
+  function roundMil(val) {
+    return Math.round(Number(val) * 1000) / 1000;
   }
 
-  function _isOverlap(x, y, occupied, minDist) {
-    for (let i = 0; i < occupied.length; i += 1) {
-      if (Math.hypot(x - occupied[i].x, y - occupied[i].y) < minDist) return true;
-    }
-    return false;
+  function roundDeg(val) {
+    let a = Math.round(Number(val) * 100) / 100;
+    a = ((a % 360) + 360) % 360;
+    return Math.round(a * 100) / 100;
   }
 
-  function _findFreeNear(tx, ty, occupied, minDist, bounds, maxStep) {
-    const steps = Number(maxStep) || 14;
-    const bx = _clampToRect(tx, bounds.minX, bounds.maxX);
-    const by = _clampToRect(ty, bounds.minY, bounds.maxY);
-    if (!_isOverlap(bx, by, occupied, minDist)) return { x: bx, y: by };
-    const ringStep = Math.max(60, minDist * 0.85);
-    for (let r = 1; r <= steps; r += 1) {
-      const dist = r * ringStep;
-      const dirs = [
-        [0, dist], [dist, 0], [0, -dist], [-dist, 0],
-        [dist, dist], [dist, -dist], [-dist, -dist], [-dist, dist],
-      ];
-      for (let d = 0; d < dirs.length; d += 1) {
-        const cx = _clampToRect(tx + dirs[d][0], bounds.minX, bounds.maxX);
-        const cy = _clampToRect(ty + dirs[d][1], bounds.minY, bounds.maxY);
-        if (!_isOverlap(cx, cy, occupied, minDist)) return { x: cx, y: cy };
-      }
-    }
-    return { x: bx, y: by };
+  function _isPlainObj(v) {
+    return Boolean(v) && typeof v === "object" && !Array.isArray(v);
   }
 
-  function _compMetaStr(c) {
-    return [c.designator, c.name, c.value, c.footprint].filter(Boolean).join(" ").toUpperCase();
+  function _isFiniteNumber(v) {
+    return typeof v === "number" && Number.isFinite(v);
   }
 
-  function _isXtalNet(net) {
-    const n = String(net || "").toUpperCase();
-    return /(XTAL|OSC|HSE|LSE|XIN|XOUT|CLK_IN|CLK_OUT)/.test(n);
+  function getViaRuleLimits(layerCount) {
+    const lc = Number.isInteger(layerCount) && layerCount > 0 ? layerCount : 4;
+    if (lc >= 6) {
+      return {
+        layerCount: lc,
+        minOdMil: 14,
+        minDrillMil: 8,
+        policy: "6L+ BGA VIPPO (>=14/8 mil)",
+      };
+    }
+    return {
+      layerCount: lc,
+      minOdMil: 24,
+      minDrillMil: 12,
+      policy: "<=4L standard through-via (>=24/12 mil)",
+    };
   }
 
-  function _estimateCompRadiusMil(comp, pinsByDes) {
-    const des = String((comp && comp.designator) || "").toUpperCase();
-    const meta = _compMetaStr(comp || {});
-    const pins = pinsByDes ? (pinsByDes[des] || pinsByDes[comp.designator] || []) : [];
-    if (pins.length >= 2) {
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (const p of pins) {
-        const px = Number(p.x);
-        const py = Number(p.y);
-        if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-      }
-      if (Number.isFinite(minX)) {
-        const halfDiag = 0.5 * Math.hypot(maxX - minX, maxY - minY);
-        if (halfDiag >= 20) return Math.min(480, Math.max(48, halfDiag + 28));
-      }
-    }
-    if (/(BGA|LQFP144|LQFP100|ESP32|WROOM|MODULE)/.test(meta)) return 260;
-    if (/(LQFP64|LQFP48|QFP|TYPE-?C|USB-?C|RJ45|HDMI)/.test(meta)) return 190;
-    if (/(SOT-?223|TO-?252|DPAK|SOIC-?16|SOP-?16|HDR|PINHDR|2\.54)/.test(meta)) return 145;
-    if (/(SOIC-?8|SOP-?8|SOT-?23|TSSOP|MSOP|HC-?49|XTAL|3225|5032)/.test(meta)) return 95;
-    if (/(1206|1210|SMA|SMB)/.test(meta)) return 72;
-    if (/(0805|0603|LED)/.test(meta)) return 52;
-    if (/(0402|0201)/.test(meta)) return 38;
-    if (/^U\d+/.test(des)) return 150;
-    if (/^(J|CN|TB|JP|P)\d+/.test(des)) return 160;
-    if (/^(Y|X)\d+/.test(des)) return 95;
-    return 50;
-  }
-
-  function _isOverlapRadius(x, y, radius, occupied, gap) {
-    const pad = Number.isFinite(gap) ? gap : 35;
-    for (let i = 0; i < occupied.length; i += 1) {
-      const o = occupied[i];
-      const oR = Number.isFinite(o.r) ? o.r : 45;
-      if (Math.hypot(x - o.x, y - o.y) < (radius + oR + pad)) return true;
-    }
-    return false;
-  }
-
-  function _findFreeNearRadius(tx, ty, radius, occupied, bounds, gap, maxStep) {
-    const steps = Number(maxStep) || 18;
-    const bx = _clampToRect(tx, bounds.minX, bounds.maxX);
-    const by = _clampToRect(ty, bounds.minY, bounds.maxY);
-    if (!_isOverlapRadius(bx, by, radius, occupied, gap)) return { x: bx, y: by, r: radius };
-    const ringStep = Math.max(50, Math.min(110, radius + 20));
-    for (let r = 1; r <= steps; r += 1) {
-      const dist = r * ringStep;
-      const dirs = [
-        [0, dist], [dist, 0], [0, -dist], [-dist, 0],
-        [dist, dist], [dist, -dist], [-dist, -dist], [-dist, dist],
-      ];
-      for (let d = 0; d < dirs.length; d += 1) {
-        const cx = _clampToRect(tx + dirs[d][0], bounds.minX, bounds.maxX);
-        const cy = _clampToRect(ty + dirs[d][1], bounds.minY, bounds.maxY);
-        if (!_isOverlapRadius(cx, cy, radius, occupied, gap)) return { x: cx, y: cy, r: radius };
-      }
-    }
-    return { x: bx, y: by, r: radius };
-  }
-
-  function planSchOrthogonalWire(p1, p2, opts) {
-    const o = opts && typeof opts === "object" ? opts : {};
-    const x1 = Math.round(Number(p1 && p1.x));
-    const y1 = Math.round(Number(p1 && p1.y));
-    const x2 = Math.round(Number(p2 && p2.x));
-    const y2 = Math.round(Number(p2 && p2.y));
-    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
-    if (x1 === x2 && y1 === y2) return [x1, y1];
-    if (x1 === x2 || y1 === y2) return [x1, y1, x2, y2];
-
-    const stub = Math.max(0, Math.round(Number(o.stubLen != null ? o.stubLen : 20)));
-    function outwardVec(rot) {
-      if (!Number.isFinite(rot)) return null;
-      const r = ((rot % 360) + 360) % 360;
-      if (Math.abs(r - 0) < 15) return [1, 0];
-      if (Math.abs(r - 90) < 15) return [0, 1];
-      if (Math.abs(r - 180) < 15) return [-1, 0];
-      if (Math.abs(r - 270) < 15) return [0, -1];
-      return null;
-    }
-
-    const v1 = stub > 0 ? outwardVec(Number(p1.rotation)) : null;
-    const v2 = stub > 0 ? outwardVec(Number(p2.rotation)) : null;
-    const s1x = v1 ? x1 + v1[0] * stub : x1;
-    const s1y = v1 ? y1 + v1[1] * stub : y1;
-    const s2x = v2 ? x2 + v2[0] * stub : x2;
-    const s2y = v2 ? y2 + v2[1] * stub : y2;
-
-    const raw = [];
-    function pushPt(px, py) {
-      if (raw.length >= 2 && raw[raw.length - 2] === px && raw[raw.length - 1] === py) return;
-      raw.push(px, py);
-    }
-
-    pushPt(x1, y1);
-    if (v1) pushPt(s1x, s1y);
-    if (s1x === s2x || s1y === s2y) {
-      pushPt(s2x, s2y);
-    } else if (o.preferHorizontalFirst !== false) {
-      const midX = Math.round((s1x + s2x) / 20) * 10;
-      if (Math.abs(s1x - s2x) >= 40) {
-        pushPt(midX, s1y);
-        pushPt(midX, s2y);
-      } else {
-        pushPt(s2x, s1y);
-      }
-      pushPt(s2x, s2y);
-    } else {
-      pushPt(s1x, s2y);
-      pushPt(s2x, s2y);
-    }
-    pushPt(x2, y2);
-
-    // Collapse collinear intermediate vertices so wires stay minimal & crisp
-    const pts = [];
-    for (let i = 0; i < raw.length; i += 2) {
-      pts.push([raw[i], raw[i + 1]]);
-    }
-    const clean = [];
-    for (let i = 0; i < pts.length; i += 1) {
-      if (clean.length >= 2) {
-        const a = clean[clean.length - 2];
-        const b = clean[clean.length - 1];
-        const c = pts[i];
-        if ((a[0] === b[0] && b[0] === c[0]) || (a[1] === b[1] && b[1] === c[1])) {
-          clean[clean.length - 1] = c;
-          continue;
+  function normalizeCopperLayers(rawLayers, layerCount) {
+    const out = [];
+    const seen = new Set();
+    if (Array.isArray(rawLayers)) {
+      for (const item of rawLayers) {
+        let lid = NaN;
+        let name = "";
+        let role = "";
+        if (typeof item === "number") {
+          lid = item;
+        } else if (item && typeof item === "object") {
+          lid = Number(
+            item.layer_id != null
+              ? item.layer_id
+              : (item.id != null ? item.id : item.layerId)
+          );
+          name = String(item.name || item.layerName || "").trim();
+          role = String(item.role || item.type || "").trim().toLowerCase();
         }
+        if (!Number.isInteger(lid)) continue;
+        if (!(lid === 1 || lid === 2 || (lid >= 15 && lid <= 46))) continue;
+        if (seen.has(lid)) continue;
+        seen.add(lid);
+        if (!name) {
+          name = lid === 1 ? "TopLayer" : (lid === 2 ? "BottomLayer" : ("Inner" + (lid - 14)));
+        }
+        if (!role) {
+          role = lid === 1 ? "top" : (lid === 2 ? "bottom" : "inner");
+        }
+        out.push({ layer_id: lid, name, role });
       }
-      clean.push(pts[i]);
     }
-    const flat = [];
-    clean.forEach(([px, py]) => flat.push(px, py));
-    return flat;
+    if (!out.length) {
+      const lc = Math.max(2, Number.isInteger(layerCount) ? layerCount : 2);
+      out.push({ layer_id: 1, name: "TopLayer", role: "top" });
+      for (let i = 0; i < Math.max(0, lc - 2); i += 1) {
+        out.push({ layer_id: 15 + i, name: "Inner" + (i + 1), role: "inner" });
+      }
+      out.push({ layer_id: 2, name: "BottomLayer", role: "bottom" });
+    }
+    const orderKey = (lid) => (lid === 1 ? 0 : (lid === 2 ? 999 : lid));
+    out.sort((a, b) => orderKey(a.layer_id) - orderKey(b.layer_id));
+    return out;
   }
 
-  function buildRoundedRectOutlinePoly(cx, cy, wMil, hMil, rMil) {
-    const hw = Math.max(50, Number(wMil) * 0.5);
-    const hh = Math.max(50, Number(hMil) * 0.5);
-    const r = Math.max(0, Math.min(Number(rMil) || 0, Math.min(hw, hh) * 0.45));
-    const round1 = (v) => Math.round(v * 10) / 10;
-    const xL = round1(cx - hw);
-    const xR = round1(cx + hw);
-    const yB = round1(cy - hh);
-    const yT = round1(cy + hh);
-    if (r < 2) {
-      return [xL, yB, "L", xR, yB, xR, yT, xL, yT, xL, yB];
-    }
-    const rc = round1(r);
-    return [
-      round1(xL + rc), yB,
-      "L",
-      round1(xR - rc), yB,
-      "ARC", 90, xR, round1(yB + rc),
-      "L",
-      xR, round1(yT - rc),
-      "ARC", 90, round1(xR - rc), yT,
-      "L",
-      round1(xL + rc), yT,
-      "ARC", 90, xL, round1(yT - rc),
-      "L",
-      xL, round1(yB + rc),
-      "ARC", 90, round1(xL + rc), yB,
-    ];
+  function hexToRgba(hex) {
+    const s = String(hex || "").trim();
+    if (!HEX_COLOR_RE.test(s)) return null;
+    return {
+      r: parseInt(s.slice(1, 3), 16),
+      g: parseInt(s.slice(3, 5), 16),
+      b: parseInt(s.slice(5, 7), 16),
+      alpha: 1,
+    };
   }
 
-  function planDecouplingPlacement(opts) {
-    const src = opts && typeof opts === "object" ? opts : {};
-    const components = Array.isArray(src.components) ? src.components : [];
-    const pinsByDes = src.pinsByDesignator && typeof src.pinsByDesignator === "object" ? src.pinsByDesignator : {};
-    const bbox = src.bbox && Number.isFinite(src.bbox.minX) && Number.isFinite(src.bbox.maxX)
-      ? src.bbox
-      : { minX: -2000, maxX: 2000, minY: -2000, maxY: 2000 };
-    const padMargin = 60;
-    const bounds = {
-      minX: bbox.minX + padMargin,
-      maxX: bbox.maxX - padMargin,
-      minY: bbox.minY + padMargin,
-      maxY: bbox.maxY - padMargin,
+  function _normalizeBoardLookupMap(entries, idFieldCandidates) {
+    const map = new Map();
+    if (!entries) return map;
+    if (Array.isArray(entries)) {
+      for (const item of entries) {
+        if (!item || typeof item !== "object") continue;
+        let key = "";
+        for (const f of idFieldCandidates) {
+          if (item[f] != null && String(item[f]).trim()) {
+            key = String(item[f]).trim();
+            break;
+          }
+        }
+        if (key) map.set(key, item);
+      }
+      return map;
+    }
+    if (_isPlainObj(entries)) {
+      for (const [k, v] of Object.entries(entries)) {
+        if (String(k).trim()) map.set(String(k).trim(), _isPlainObj(v) ? v : {});
+      }
+    }
+    return map;
+  }
+
+  function _findCloseNetHint(targetNet, allNets) {
+    const low = String(targetNet || "").toLowerCase();
+    const hits = [];
+    for (const n of allNets) {
+      if (n.toLowerCase() === low || levenshtein(n.toLowerCase(), low) <= 2) {
+        hits.push(n);
+        if (hits.length >= 4) break;
+      }
+    }
+    return hits.length ? ("; did you mean [" + hits.join(", ") + "]") : "";
+  }
+
+  function preflightValidateCanvasEdit(boardMeta, editSpec) {
+    const errors = [];
+    const pushErr = (code, path, message, target) => {
+      const e = { code, path, message };
+      if (target !== undefined) e.target = target;
+      errors.push(e);
     };
 
-    const ics = components.filter((c) => {
-      const des = String(c.designator || "").toUpperCase();
-      const pins = pinsByDes[des] || pinsByDes[c.designator] || [];
-      return /^U\d+/.test(des) || pins.length >= 6;
-    });
+    const meta = _isPlainObj(boardMeta) ? boardMeta : {};
+    if (meta.docType && String(meta.docType).toLowerCase() !== "pcb") {
+      pushErr("ERR_INVALID_GEOMETRY", "$", "Active document must be PCB (got " + String(meta.docType) + ")");
+    }
 
-    const occupied = ics.map((c) => ({
-      x: Number(c.x) || 0,
-      y: Number(c.y) || 0,
-      r: _estimateCompRadiusMil(c, pinsByDes),
-    }));
-    const icByNet = new Map();
-    for (const ic of ics) {
-      const des = String(ic.designator || "").toUpperCase();
-      const pins = pinsByDes[des] || pinsByDes[ic.designator] || [];
-      for (const pin of pins) {
-        const net = String(pin.net || "").trim().toUpperCase();
-        if (!net || isGndNet(net)) continue;
-        if (!icByNet.has(net)) icByNet.set(net, []);
-        icByNet.get(net).push({ ic, pin });
+    const copperLayers = normalizeCopperLayers(meta.activeCopperLayers, meta.layerCount);
+    const activeLayerIds = new Set(copperLayers.map((l) => l.layer_id));
+    const effectiveLayerCount = Number.isInteger(meta.layerCount) && meta.layerCount > 0
+      ? meta.layerCount
+      : activeLayerIds.size;
+    const viaLimits = getViaRuleLimits(effectiveLayerCount);
+
+    const netSet = new Set();
+    if (meta.nets instanceof Set) {
+      meta.nets.forEach((n) => { if (String(n || "").trim()) netSet.add(String(n)); });
+    } else if (Array.isArray(meta.nets)) {
+      for (const n of meta.nets) {
+        if (String(n || "").trim()) netSet.add(String(n));
+      }
+    }
+    const sortedNets = Array.from(netSet).sort();
+
+    const compMap = _normalizeBoardLookupMap(meta.components, ["designator", "ref", "id"]);
+    const trackMap = _normalizeBoardLookupMap(meta.tracks, ["id", "primitiveId", "track_id"]);
+    const viaMap = _normalizeBoardLookupMap(meta.vias, ["id", "primitiveId", "via_id"]);
+
+    if (!_isPlainObj(editSpec)) {
+      pushErr("ERR_INVALID_GEOMETRY", "$", "editSpec must be a plain JSON object");
+      return { ok: false, errors, limits: viaLimits };
+    }
+
+    const ALLOWED_TOP_KEYS = new Set([
+      "placements",
+      "tracks",
+      "vias",
+      "colors",
+      "remove_track_ids",
+      "remove_via_ids",
+      "dry_run",
+    ]);
+    for (const k of Object.keys(editSpec)) {
+      if (!ALLOWED_TOP_KEYS.has(k)) {
+        pushErr("ERR_UNKNOWN_FIELD", k, "Unknown top-level field: " + k, k);
       }
     }
 
-    const netUseCounter = new Map();
-    const moves = [];
-    const skipped = [];
-    const offsetMil = 95;
+    if (editSpec.dry_run !== undefined && typeof editSpec.dry_run !== "boolean") {
+      pushErr("ERR_INVALID_GEOMETRY", "dry_run", "dry_run must be a boolean");
+    }
 
-    for (const comp of components) {
-      const des = String(comp.designator || "").toUpperCase();
-      const isCap = /^C\d+/.test(des);
-      const isXtal = /^(Y|X)\d+/.test(des);
-      if (!isCap && !isXtal) continue;
-      const pins = pinsByDes[des] || pinsByDes[comp.designator] || [];
-      if (pins.length < 2) {
-        skipped.push({ designator: comp.designator, reason: "引脚数据不足" });
+    let actionCount = 0;
+
+    // 1. placements
+    if (editSpec.placements !== undefined) {
+      if (!_isPlainObj(editSpec.placements)) {
+        pushErr("ERR_INVALID_GEOMETRY", "placements", "placements must be a map of designator -> update object");
+      } else {
+        const ALLOWED_PLACE_KEYS = new Set(["pos_mil", "angle", "layer_id"]);
+        for (const [ref, spec] of Object.entries(editSpec.placements)) {
+          actionCount += 1;
+          const basePath = "placements." + ref;
+          if (!_isPlainObj(spec) || Object.keys(spec).length === 0) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Placement spec for " + ref + " must be a non-empty object", ref);
+            continue;
+          }
+          for (const pk of Object.keys(spec)) {
+            if (!ALLOWED_PLACE_KEYS.has(pk)) {
+              pushErr("ERR_UNKNOWN_FIELD", basePath + "." + pk, "Unknown placement field: " + pk, ref);
+            }
+          }
+          const existingComp = compMap.get(ref);
+          if (!existingComp) {
+            pushErr("ERR_UNKNOWN_OBJECT", basePath, "Unknown component designator: " + ref, ref);
+          } else if (existingComp.locked === true) {
+            pushErr("ERR_LOCKED_OBJECT", basePath, "Component is locked and cannot be moved: " + ref, ref);
+          }
+          if (spec.pos_mil !== undefined) {
+            if (
+              !Array.isArray(spec.pos_mil)
+              || spec.pos_mil.length !== 2
+              || !_isFiniteNumber(spec.pos_mil[0])
+              || !_isFiniteNumber(spec.pos_mil[1])
+            ) {
+              pushErr("ERR_INVALID_GEOMETRY", basePath + ".pos_mil", "pos_mil must be [x, y] finite numbers in mil", ref);
+            }
+          }
+          if (spec.angle !== undefined && !_isFiniteNumber(spec.angle)) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath + ".angle", "angle must be a finite number in degrees", ref);
+          }
+          if (spec.layer_id !== undefined) {
+            if (!Number.isInteger(spec.layer_id) || (spec.layer_id !== 1 && spec.layer_id !== 2)) {
+              pushErr("ERR_INVALID_LAYER", basePath + ".layer_id", "Placement layer_id must be 1 (Top) or 2 (Bottom), got " + String(spec.layer_id), ref);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. tracks
+    if (editSpec.tracks !== undefined) {
+      if (!Array.isArray(editSpec.tracks)) {
+        pushErr("ERR_INVALID_GEOMETRY", "tracks", "tracks must be an array");
+      } else {
+        const ALLOWED_TRACK_KEYS = new Set(["net", "layer_id", "width_mil", "points_mil"]);
+        for (let i = 0; i < editSpec.tracks.length; i += 1) {
+          actionCount += 1;
+          const t = editSpec.tracks[i];
+          const basePath = "tracks[" + i + "]";
+          if (!_isPlainObj(t)) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Track entry must be an object");
+            continue;
+          }
+          for (const tk of Object.keys(t)) {
+            if (!ALLOWED_TRACK_KEYS.has(tk)) {
+              pushErr("ERR_UNKNOWN_FIELD", basePath + "." + tk, "Unknown track field: " + tk, tk);
+            }
+          }
+          for (const reqK of ["net", "layer_id", "width_mil", "points_mil"]) {
+            if (t[reqK] === undefined) {
+              pushErr("ERR_INVALID_GEOMETRY", basePath + "." + reqK, "Missing required track field: " + reqK);
+            }
+          }
+          if (t.net !== undefined) {
+            if (typeof t.net !== "string" || !t.net.trim()) {
+              pushErr("ERR_UNKNOWN_NET", basePath + ".net", "Track net must be a non-empty exact net string");
+            } else if (!netSet.has(t.net)) {
+              pushErr("ERR_UNKNOWN_NET", basePath + ".net", "Unknown net '" + t.net + "'" + _findCloseNetHint(t.net, sortedNets), t.net);
+            }
+          }
+          if (t.layer_id !== undefined) {
+            if (!Number.isInteger(t.layer_id) || !activeLayerIds.has(t.layer_id)) {
+              pushErr(
+                "ERR_INVALID_LAYER",
+                basePath + ".layer_id",
+                "Invalid track layer_id " + String(t.layer_id) + "; active copper layers: [" + Array.from(activeLayerIds).join(", ") + "]",
+                String(t.layer_id)
+              );
+            }
+          }
+          if (t.width_mil !== undefined) {
+            if (!_isFiniteNumber(t.width_mil) || t.width_mil <= 0) {
+              pushErr("ERR_INVALID_GEOMETRY", basePath + ".width_mil", "width_mil must be a positive finite number");
+            }
+          }
+          if (t.points_mil !== undefined) {
+            if (!Array.isArray(t.points_mil) || t.points_mil.length < 2) {
+              pushErr("ERR_INVALID_GEOMETRY", basePath + ".points_mil", "points_mil must contain at least 2 [x, y] points");
+            } else {
+              let prevPt = null;
+              for (let pi = 0; pi < t.points_mil.length; pi += 1) {
+                const pt = t.points_mil[pi];
+                if (!Array.isArray(pt) || pt.length !== 2 || !_isFiniteNumber(pt[0]) || !_isFiniteNumber(pt[1])) {
+                  pushErr("ERR_INVALID_GEOMETRY", basePath + ".points_mil[" + pi + "]", "Point must be [x, y] finite numbers in mil");
+                  prevPt = null;
+                  continue;
+                }
+                const cur = [roundMil(pt[0]), roundMil(pt[1])];
+                if (prevPt && cur[0] === prevPt[0] && cur[1] === prevPt[1]) {
+                  pushErr("ERR_INVALID_GEOMETRY", basePath + ".points_mil[" + pi + "]", "Zero-length track segment at [" + cur[0] + ", " + cur[1] + "]");
+                }
+                prevPt = cur;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. vias
+    if (editSpec.vias !== undefined) {
+      if (!Array.isArray(editSpec.vias)) {
+        pushErr("ERR_INVALID_GEOMETRY", "vias", "vias must be an array");
+      } else {
+        const ALLOWED_VIA_KEYS = new Set(["net", "pos_mil", "od_mil", "drill_mil"]);
+        for (let i = 0; i < editSpec.vias.length; i += 1) {
+          actionCount += 1;
+          const v = editSpec.vias[i];
+          const basePath = "vias[" + i + "]";
+          if (!_isPlainObj(v)) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Via entry must be an object");
+            continue;
+          }
+          for (const vk of Object.keys(v)) {
+            if (!ALLOWED_VIA_KEYS.has(vk)) {
+              pushErr("ERR_UNKNOWN_FIELD", basePath + "." + vk, "Unknown via field: " + vk, vk);
+            }
+          }
+          for (const reqK of ["net", "pos_mil", "od_mil", "drill_mil"]) {
+            if (v[reqK] === undefined) {
+              pushErr("ERR_INVALID_GEOMETRY", basePath + "." + reqK, "Missing required via field: " + reqK);
+            }
+          }
+          if (v.net !== undefined) {
+            if (typeof v.net !== "string" || !v.net.trim()) {
+              pushErr("ERR_UNKNOWN_NET", basePath + ".net", "Via net must be a non-empty exact net string");
+            } else if (!netSet.has(v.net)) {
+              pushErr("ERR_UNKNOWN_NET", basePath + ".net", "Unknown net '" + v.net + "'" + _findCloseNetHint(v.net, sortedNets), v.net);
+            }
+          }
+          if (v.pos_mil !== undefined) {
+            if (!Array.isArray(v.pos_mil) || v.pos_mil.length !== 2 || !_isFiniteNumber(v.pos_mil[0]) || !_isFiniteNumber(v.pos_mil[1])) {
+              pushErr("ERR_INVALID_GEOMETRY", basePath + ".pos_mil", "Via pos_mil must be [x, y] finite numbers in mil");
+            }
+          }
+          const odOk = v.od_mil !== undefined && _isFiniteNumber(v.od_mil) && v.od_mil > 0;
+          const drillOk = v.drill_mil !== undefined && _isFiniteNumber(v.drill_mil) && v.drill_mil > 0;
+          if (v.od_mil !== undefined && !odOk) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath + ".od_mil", "od_mil must be a positive finite number");
+          }
+          if (v.drill_mil !== undefined && !drillOk) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath + ".drill_mil", "drill_mil must be a positive finite number");
+          }
+          if (odOk && drillOk) {
+            const od = roundMil(v.od_mil);
+            const drill = roundMil(v.drill_mil);
+            if (!(od > drill) || od < viaLimits.minOdMil || drill < viaLimits.minDrillMil) {
+              pushErr(
+                "ERR_VIA_UNDERSIZED",
+                basePath,
+                effectiveLayerCount + "L board requires via od_mil >= " + viaLimits.minOdMil + ", drill_mil >= " + viaLimits.minDrillMil + ", and od_mil > drill_mil (got " + od + "/" + drill + " mil)",
+                v.net
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 4. colors
+    if (editSpec.colors !== undefined) {
+      if (!_isPlainObj(editSpec.colors)) {
+        pushErr("ERR_INVALID_GEOMETRY", "colors", "colors must be a map of netName -> '#RRGGBB'");
+      } else {
+        for (const [netName, hex] of Object.entries(editSpec.colors)) {
+          actionCount += 1;
+          const basePath = "colors." + netName;
+          if (!netSet.has(netName)) {
+            pushErr("ERR_UNKNOWN_NET", basePath, "Unknown net '" + netName + "'" + _findCloseNetHint(netName, sortedNets), netName);
+          }
+          if (typeof hex !== "string" || !HEX_COLOR_RE.test(hex)) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Color must match #RRGGBB, got " + String(hex), netName);
+          }
+        }
+      }
+    }
+
+    // 5. remove_track_ids
+    if (editSpec.remove_track_ids !== undefined) {
+      if (!Array.isArray(editSpec.remove_track_ids)) {
+        pushErr("ERR_INVALID_GEOMETRY", "remove_track_ids", "remove_track_ids must be an array of track primitive IDs");
+      } else {
+        const seen = new Set();
+        for (let i = 0; i < editSpec.remove_track_ids.length; i += 1) {
+          actionCount += 1;
+          const rid = editSpec.remove_track_ids[i];
+          const basePath = "remove_track_ids[" + i + "]";
+          if (typeof rid !== "string" || !rid.trim()) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Track ID must be a non-empty string");
+            continue;
+          }
+          if (seen.has(rid)) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Duplicate remove_track_ids entry: " + rid, rid);
+            continue;
+          }
+          seen.add(rid);
+          const tr = trackMap.get(rid);
+          if (!tr) {
+            pushErr("ERR_UNKNOWN_OBJECT", basePath, "Unknown track ID: " + rid, rid);
+          } else {
+            const trLayer = tr.layer_id != null ? tr.layer_id : tr.layer;
+            if (trLayer != null && Number.isInteger(trLayer) && !activeLayerIds.has(trLayer)) {
+              pushErr("ERR_INVALID_LAYER", basePath, "Track " + rid + " is on inactive layer " + trLayer, rid);
+            }
+            if (tr.locked === true) {
+              pushErr("ERR_LOCKED_OBJECT", basePath, "Track is locked and cannot be deleted: " + rid, rid);
+            }
+          }
+        }
+      }
+    }
+
+    // 6. remove_via_ids
+    if (editSpec.remove_via_ids !== undefined) {
+      if (!Array.isArray(editSpec.remove_via_ids)) {
+        pushErr("ERR_INVALID_GEOMETRY", "remove_via_ids", "remove_via_ids must be an array of via primitive IDs");
+      } else {
+        const seen = new Set();
+        for (let i = 0; i < editSpec.remove_via_ids.length; i += 1) {
+          actionCount += 1;
+          const rid = editSpec.remove_via_ids[i];
+          const basePath = "remove_via_ids[" + i + "]";
+          if (typeof rid !== "string" || !rid.trim()) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Via ID must be a non-empty string");
+            continue;
+          }
+          if (seen.has(rid)) {
+            pushErr("ERR_INVALID_GEOMETRY", basePath, "Duplicate remove_via_ids entry: " + rid, rid);
+            continue;
+          }
+          seen.add(rid);
+          const via = viaMap.get(rid);
+          if (!via) {
+            pushErr("ERR_UNKNOWN_OBJECT", basePath, "Unknown via ID: " + rid, rid);
+          } else if (via.locked === true) {
+            pushErr("ERR_LOCKED_OBJECT", basePath, "Via is locked and cannot be deleted: " + rid, rid);
+          }
+        }
+      }
+    }
+
+    if (actionCount === 0 && errors.length === 0) {
+      pushErr("ERR_INVALID_GEOMETRY", "$", "No edit actions specified in editSpec");
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors,
+      limits: viaLimits,
+    };
+  }
+
+  function validateSignalQueryParams(params) {
+    const p = _isPlainObj(params) ? params : {};
+    const errors = [];
+    const ALLOWED = new Set(["nets", "pins"]);
+    for (const k of Object.keys(p)) {
+      if (!ALLOWED.has(k)) {
+        errors.push({ code: "ERR_UNKNOWN_FIELD", path: k, message: "Unknown query field: " + k, target: k });
+      }
+    }
+    const nets = [];
+    const pins = [];
+    if (p.nets !== undefined) {
+      if (!Array.isArray(p.nets)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "nets", message: "nets must be an array of net names" });
+      } else {
+        for (let i = 0; i < p.nets.length; i += 1) {
+          const s = typeof p.nets[i] === "string" ? p.nets[i].trim() : "";
+          if (!s) errors.push({ code: "ERR_INVALID_GEOMETRY", path: "nets[" + i + "]", message: "Net name must be a non-empty string" });
+          else if (!nets.includes(s)) nets.push(s);
+        }
+      }
+    }
+    if (p.pins !== undefined) {
+      if (!Array.isArray(p.pins)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "pins", message: "pins must be an array of REF.PIN strings" });
+      } else {
+        for (let i = 0; i < p.pins.length; i += 1) {
+          const s = typeof p.pins[i] === "string" ? p.pins[i].trim() : "";
+          if (!PIN_REF_RE.test(s)) {
+            errors.push({ code: "ERR_INVALID_GEOMETRY", path: "pins[" + i + "]", message: "Pin must match REF.PIN (e.g. U1.5), got " + String(p.pins[i]) });
+          } else if (!pins.includes(s)) {
+            pins.push(s);
+          }
+        }
+      }
+    }
+    if (!nets.length && !pins.length && !errors.length) {
+      errors.push({ code: "ERR_INVALID_GEOMETRY", path: "$", message: "Provide at least one net in nets[] or REF.PIN in pins[]" });
+    }
+    return { ok: errors.length === 0, errors, nets, pins };
+  }
+
+  function buildSignalQueryResult(boardData, params) {
+    const val = validateSignalQueryParams(params);
+    if (!val.ok) {
+      return { ok: false, error: "INVALID_SIGNAL_QUERY", errors: val.errors };
+    }
+    const data = _isPlainObj(boardData) ? boardData : {};
+    const allComps = Array.isArray(data.components) ? data.components : [];
+    const allPads = Array.isArray(data.pads) ? data.pads : [];
+    const allTracks = Array.isArray(data.tracks) ? data.tracks : [];
+    const allVias = Array.isArray(data.vias) ? data.vias : [];
+    const allRatlines = Array.isArray(data.ratlines) ? data.ratlines : [];
+
+    const boardNetSet = new Set();
+    if (Array.isArray(data.nets)) data.nets.forEach((n) => { if (n) boardNetSet.add(String(n)); });
+    allPads.forEach((p) => { if (p && p.net) boardNetSet.add(String(p.net)); });
+    allTracks.forEach((t) => { if (t && t.net) boardNetSet.add(String(t.net)); });
+    allVias.forEach((v) => { if (v && v.net) boardNetSet.add(String(v.net)); });
+
+    const targetNets = new Set();
+    const unknownNets = [];
+    const unknownPins = [];
+    const matchedPinKeys = new Set();
+
+    for (const net of val.nets) {
+      if (boardNetSet.has(net)) targetNets.add(net);
+      else unknownNets.push(net);
+    }
+
+    for (const pinSpec of val.pins) {
+      const m = pinSpec.match(PIN_REF_RE);
+      if (!m) {
+        unknownPins.push(pinSpec);
         continue;
       }
-      const pinNets = pins.map((p) => String(p.net || "").trim().toUpperCase()).filter(Boolean);
-      const hasGnd = pinNets.some((n) => isGndNet(n));
-
-      let targetMatch = null;
-      let kindLabel = "";
-      if (isCap && hasGnd && pins.length <= 3) {
-        const pwrNet = pinNets.find((n) => !isGndNet(n) && isPowerNet(n));
-        if (pwrNet && icByNet.has(pwrNet)) {
-          const candidates = icByNet.get(pwrNet);
-          const idx = netUseCounter.get(pwrNet) || 0;
-          netUseCounter.set(pwrNet, idx + 1);
-          targetMatch = candidates[idx % candidates.length];
-          kindLabel = "去耦电容贴近 " + targetMatch.ic.designator + " 电源脚(" + pwrNet + ")";
-        }
-      } else if (isXtal) {
-        const xNet = pinNets.find((n) => !isGndNet(n) && (_isXtalNet(n) || icByNet.has(n)));
-        if (xNet && icByNet.has(xNet)) {
-          targetMatch = icByNet.get(xNet)[0];
-          kindLabel = "晶振贴近 " + targetMatch.ic.designator + " 时钟脚(" + xNet + ")";
-        }
-      }
-
-      if (!targetMatch) continue;
-      const icX = Number(targetMatch.ic.x) || 0;
-      const icY = Number(targetMatch.ic.y) || 0;
-      const px = Number.isFinite(Number(targetMatch.pin.x)) ? Number(targetMatch.pin.x) : icX;
-      const py = Number.isFinite(Number(targetMatch.pin.y)) ? Number(targetMatch.pin.y) : icY;
-      const vx = px - icX;
-      const vy = py - icY;
-      let ox = 0;
-      let oy = 0;
-      let rot = 0;
-      if (Math.abs(vx) >= Math.abs(vy)) {
-        ox = vx >= 0 ? offsetMil : -offsetMil;
-        rot = 0;
+      const refU = m[1].toUpperCase();
+      const numStr = m[2];
+      const hits = allPads.filter((pd) => {
+        const pdRef = String(pd.designator || "").trim().toUpperCase();
+        const pdNum = String(pd.pad_num != null ? pd.pad_num : (pd.padNumber != null ? pd.padNumber : pd.number || "")).trim();
+        return pdRef === refU && pdNum === numStr;
+      });
+      if (!hits.length) {
+        unknownPins.push(pinSpec);
       } else {
-        oy = vy >= 0 ? offsetMil : -offsetMil;
-        rot = 90;
+        for (const h of hits) {
+          matchedPinKeys.add(refU + "." + numStr);
+          if (h.net) targetNets.add(String(h.net));
+        }
       }
-      const compR = _estimateCompRadiusMil(comp, pinsByDes);
-      const placed = _findFreeNearRadius(px + ox, py + oy, compR, occupied, bounds, isXtal ? 50 : 45, 16);
-      occupied.push(placed);
-      moves.push({
-        designator: comp.designator,
-        x: Math.round(placed.x * 10) / 10,
-        y: Math.round(placed.y * 10) / 10,
-        rotation: rot,
-        reason: kindLabel,
+    }
+
+    const compRefsNeeded = new Set();
+    const pads = [];
+    for (const pd of allPads) {
+      const ref = String(pd.designator || "").trim();
+      const num = String(pd.pad_num != null ? pd.pad_num : (pd.padNumber != null ? pd.padNumber : pd.number || "")).trim();
+      const net = String(pd.net || "");
+      if (targetNets.has(net) || matchedPinKeys.has(ref.toUpperCase() + "." + num)) {
+        if (ref) compRefsNeeded.add(ref.toUpperCase());
+        pads.push({
+          pin: ref ? (ref + "." + num) : num,
+          designator: ref,
+          pad_num: num,
+          primitive_id: String(pd.primitive_id || pd.primitiveId || pd.id || ""),
+          net,
+          layer_id: Number(pd.layer_id != null ? pd.layer_id : (pd.layer != null ? pd.layer : 1)),
+          x_mil: roundMil(pd.x_mil != null ? pd.x_mil : pd.x),
+          y_mil: roundMil(pd.y_mil != null ? pd.y_mil : pd.y),
+        });
+      }
+    }
+
+    const components = [];
+    for (const c of allComps) {
+      const ref = String(c.designator || "").trim();
+      if (!ref || !compRefsNeeded.has(ref.toUpperCase())) continue;
+      components.push({
+        designator: ref,
+        primitive_id: String(c.primitive_id || c.primitiveId || c.id || ""),
+        pos_mil: [roundMil(c.x_mil != null ? c.x_mil : c.x), roundMil(c.y_mil != null ? c.y_mil : c.y)],
+        angle: roundDeg(c.angle != null ? c.angle : (c.rotation != null ? c.rotation : 0)),
+        layer_id: Number(c.layer_id != null ? c.layer_id : (c.layer != null ? c.layer : 1)),
+        locked: Boolean(c.locked),
+        footprint: String(c.footprint || ""),
+        value: String(c.value || c.name || ""),
       });
     }
 
-    return { moves, skipped };
-  }
-
-  function planModularFloorplan(opts) {
-    const src = opts && typeof opts === "object" ? opts : {};
-    const components = Array.isArray(src.components) ? src.components : [];
-    const pinsByDes = src.pinsByDesignator && typeof src.pinsByDesignator === "object" ? src.pinsByDesignator : {};
-    const marginMil = Math.max(40, Number(src.marginMil) || 120);
-    const bbox = src.bbox && Number.isFinite(src.bbox.minX) && Number.isFinite(src.bbox.maxX)
-      ? src.bbox
-      : { minX: 0, maxX: 3000, minY: 0, maxY: 2000 };
-
-    const usable = {
-      minX: bbox.minX + marginMil,
-      maxX: bbox.maxX - marginMil,
-      minY: bbox.minY + marginMil,
-      maxY: bbox.maxY - marginMil,
-    };
-    const w = Math.max(400, usable.maxX - usable.minX);
-    const h = Math.max(400, usable.maxY - usable.minY);
-    const cx = (usable.minX + usable.maxX) * 0.5;
-    const cy = (usable.minY + usable.maxY) * 0.5;
-
-    const connectors = [];
-    const primaryIcs = [];
-    const powerParts = [];
-    const restParts = [];
-
-    for (const c of components) {
-      const des = String(c.designator || "").toUpperCase();
-      const meta = _compMetaStr(c);
-      const pins = pinsByDes[des] || pinsByDes[c.designator] || [];
-      const isConn =
-        /^(J|CN|USB|CON|TB|JP|P)\d+/.test(des) ||
-        /(USB|TYPE-?C|RJ45|HDMI|HEADER|SMA|DC-?JACK|TERMINAL|PINHDR|FPC)/.test(meta);
-      const isPowerIc =
-        /^U\d+/.test(des) &&
-        /(LDO|BUCK|BOOST|AMS1117|MP1584|TPS\d|LM2596|SY8089|RT9013|XC6206|ME6211|DCDC)/.test(meta);
-      const isPowerDiscrete = /^(L|FB|D|TVS|F)\d+/.test(des) && !/LED/.test(meta);
-
-      if (isConn) {
-        connectors.push({ c, meta, pinCount: pins.length });
-      } else if (isPowerIc || isPowerDiscrete) {
-        powerParts.push({ c, meta, pinCount: pins.length });
-      } else if (/^U\d+/.test(des)) {
-        primaryIcs.push({ c, meta, pinCount: pins.length });
-      } else {
-        restParts.push({ c, meta, pinCount: pins.length });
-      }
+    const tracks = [];
+    for (const tr of allTracks) {
+      const net = String(tr.net || "");
+      if (!targetNets.has(net)) continue;
+      tracks.push({
+        primitive_id: String(tr.primitive_id || tr.primitiveId || tr.id || ""),
+        net,
+        layer_id: Number(tr.layer_id != null ? tr.layer_id : (tr.layer != null ? tr.layer : 1)),
+        width_mil: roundMil(tr.width_mil != null ? tr.width_mil : (tr.lineWidth != null ? tr.lineWidth : tr.width)),
+        points_mil: Array.isArray(tr.points_mil)
+          ? tr.points_mil.map((pt) => [roundMil(pt[0]), roundMil(pt[1])])
+          : [
+              [roundMil(tr.x1 != null ? tr.x1 : tr.startX), roundMil(tr.y1 != null ? tr.y1 : tr.startY)],
+              [roundMil(tr.x2 != null ? tr.x2 : tr.endX), roundMil(tr.y2 != null ? tr.y2 : tr.endY)],
+            ],
+        locked: Boolean(tr.locked),
+      });
     }
 
-    primaryIcs.sort((a, b) => b.pinCount - a.pinCount);
-    const moves = [];
-    const placedPos = new Map();
-    const occupied = [];
-
-    function recordMove(comp, x, y, rot, zone, reason) {
-      const fx = Math.round(_clampToRect(x, usable.minX, usable.maxX) * 10) / 10;
-      const fy = Math.round(_clampToRect(y, usable.minY, usable.maxY) * 10) / 10;
-      moves.push({ designator: comp.designator, x: fx, y: fy, rotation: rot, zone, reason });
-      placedPos.set(String(comp.designator || "").toUpperCase(), { x: fx, y: fy });
-      occupied.push({ x: fx, y: fy, r: _estimateCompRadiusMil(comp, pinsByDes) });
+    const vias = [];
+    for (const v of allVias) {
+      const net = String(v.net || "");
+      if (!targetNets.has(net)) continue;
+      vias.push({
+        primitive_id: String(v.primitive_id || v.primitiveId || v.id || ""),
+        net,
+        pos_mil: [roundMil(v.x_mil != null ? v.x_mil : v.x), roundMil(v.y_mil != null ? v.y_mil : v.y)],
+        od_mil: roundMil(v.od_mil != null ? v.od_mil : (v.diameter != null ? v.diameter : v.via_d)),
+        drill_mil: roundMil(v.drill_mil != null ? v.drill_mil : (v.holeDiameter != null ? v.holeDiameter : v.hole_d)),
+        locked: Boolean(v.locked),
+      });
     }
 
-    // 1. Connectors snapped cleanly to board edges
-    const leftConns = [];
-    const rightConns = [];
-    connectors.forEach((item) => {
-      if (/(USB|TYPE-?C|DC-?JACK|PWR|POWER|BAT)/.test(item.meta)) leftConns.push(item);
-      else rightConns.push(item);
-    });
-    leftConns.forEach((item, idx) => {
-      const step = h / (leftConns.length + 1);
-      recordMove(item.c, usable.minX + 60, usable.minY + step * (idx + 1), 90, "connector", "接口/电源口贴左边沿");
-    });
-    rightConns.forEach((item, idx) => {
-      const step = h / (rightConns.length + 1);
-      recordMove(item.c, usable.maxX - 60, usable.minY + step * (idx + 1), 270, "connector", "排针/接口贴右边沿");
-    });
-
-    // 2. Primary ICs centered in core zone
-    const icCols = Math.max(1, Math.ceil(Math.sqrt(primaryIcs.length)));
-    const icRows = Math.max(1, Math.ceil(primaryIcs.length / icCols));
-    primaryIcs.forEach((item, idx) => {
-      const col = idx % icCols;
-      const row = Math.floor(idx / icCols);
-      const sx = icCols === 1 ? cx : (cx - w * 0.16 + (col / Math.max(1, icCols - 1)) * w * 0.32);
-      const sy = icRows === 1 ? cy : (cy - h * 0.16 + (row / Math.max(1, icRows - 1)) * h * 0.32);
-      recordMove(item.c, sx, sy, 0, "core", "主控/核心芯片居中摆放");
-    });
-
-    // 3. Power stage grouped in top-left/left power zone near power connector
-    const pwrBaseX = usable.minX + Math.min(340, w * 0.24);
-    const pwrBaseY = usable.maxY - Math.min(260, h * 0.22);
-    powerParts.forEach((item, idx) => {
-      const col = idx % 3;
-      const row = Math.floor(idx / 3);
-      const rP = _estimateCompRadiusMil(item.c, pinsByDes);
-      const free = _findFreeNearRadius(pwrBaseX + col * 170, pwrBaseY - row * 150, rP, occupied, usable, 35, 16);
-      recordMove(item.c, free.x, free.y, 0, "power", "电源链路分区聚拢");
-    });
-
-    // 4. Decoupling caps & crystals snapped near their parent IC using virtual positions
-    const virtualComps = components.map((c) => {
-      const des = String(c.designator || "").toUpperCase();
-      const pos = placedPos.get(des);
-      return pos ? Object.assign({}, c, { x: pos.x, y: pos.y }) : c;
-    });
-    const virtualPins = {};
-    for (const [des, pins] of Object.entries(pinsByDes)) {
-      const up = String(des).toUpperCase();
-      const origC = components.find((x) => String(x.designator || "").toUpperCase() === up);
-      const nextPos = placedPos.get(up);
-      if (origC && nextPos) {
-        const dx = nextPos.x - (Number(origC.x) || 0);
-        const dy = nextPos.y - (Number(origC.y) || 0);
-        virtualPins[des] = pins.map((p) => Object.assign({}, p, { x: (Number(p.x) || 0) + dx, y: (Number(p.y) || 0) + dy }));
-      } else {
-        virtualPins[des] = pins;
-      }
+    const ratlines = [];
+    for (const rl of allRatlines) {
+      const net = String(rl.net || "");
+      if (!targetNets.has(net)) continue;
+      ratlines.push({
+        net,
+        from_mil: [roundMil(rl.x1 != null ? rl.x1 : (rl.from_mil && rl.from_mil[0])), roundMil(rl.y1 != null ? rl.y1 : (rl.from_mil && rl.from_mil[1]))],
+        to_mil: [roundMil(rl.x2 != null ? rl.x2 : (rl.to_mil && rl.to_mil[0])), roundMil(rl.y2 != null ? rl.y2 : (rl.to_mil && rl.to_mil[1]))],
+        from_pin: String(rl.from_pin || ""),
+        to_pin: String(rl.to_pin || ""),
+      });
     }
-    const decoupleRes = planDecouplingPlacement({ components: virtualComps, pinsByDesignator: virtualPins, bbox });
-    for (const m of decoupleRes.moves) {
-      const orig = components.find((x) => String(x.designator || "").toUpperCase() === String(m.designator).toUpperCase());
-      if (!orig) continue;
-      recordMove(orig, m.x, m.y, m.rotation, "decouple", m.reason);
-    }
-
-    // 5. Remaining passives near connected centroid on collision-free spiral grid
-    const netCentroid = new Map();
-    const netSum = new Map();
-    for (const [des, pos] of placedPos.entries()) {
-      const pins = pinsByDes[des] || [];
-      for (const p of pins) {
-        const net = String(p.net || "").trim().toUpperCase();
-        if (!net || isGndNet(net)) continue;
-        const cur = netSum.get(net) || { sx: 0, sy: 0, n: 0 };
-        cur.sx += pos.x;
-        cur.sy += pos.y;
-        cur.n += 1;
-        netSum.set(net, cur);
-      }
-    }
-    for (const [net, s] of netSum.entries()) {
-      netCentroid.set(net, { x: s.sx / s.n, y: s.sy / s.n });
-    }
-
-    restParts.forEach((item) => {
-      const des = String(item.c.designator || "").toUpperCase();
-      if (placedPos.has(des)) return;
-      const pins = pinsByDes[des] || pinsByDes[item.c.designator] || [];
-      let tx = cx;
-      let ty = cy - Math.min(200, h * 0.22);
-      let cnt = 0;
-      let sx = 0;
-      let sy = 0;
-      for (const p of pins) {
-        const net = String(p.net || "").trim().toUpperCase();
-        if (net && netCentroid.has(net)) {
-          const nc = netCentroid.get(net);
-          sx += nc.x;
-          sy += nc.y;
-          cnt += 1;
-        }
-      }
-      if (cnt > 0) {
-        tx = sx / cnt;
-        ty = sy / cnt;
-      }
-      const rP = _estimateCompRadiusMil(item.c, pinsByDes);
-      const free = _findFreeNearRadius(tx, ty, rP, occupied, usable, 32, 20);
-      recordMove(item.c, free.x, free.y, 0, "passive", cnt > 0 ? "就近归属相连网络" : "外围网格整理");
-    });
 
     return {
-      moves,
-      zoneSummary: {
-        connectors: connectors.length,
-        coreIcs: primaryIcs.length,
-        power: powerParts.length,
-        decoupled: decoupleRes.moves.length,
-        passives: moves.filter((m) => m.zone === "passive").length,
-      },
+      ok: true,
+      doc_name: String(data.doc_name || data.docName || ""),
+      requested: { nets: val.nets, pins: val.pins },
+      resolved_nets: Array.from(targetNets).sort(),
+      unknown_nets: unknownNets,
+      unknown_pins: unknownPins,
+      pads,
+      components,
+      tracks,
+      vias,
+      ratlines,
+      units: { coords: "mil", angle: "ccw_deg" },
     };
   }
 
-  function planManhattan45Route(startPt, endPt, opts) {
-    const o = opts && typeof opts === "object" ? opts : {};
-    const x1 = Number(startPt && startPt.x);
-    const y1 = Number(startPt && startPt.y);
-    const x2 = Number(endPt && endPt.x);
-    const y2 = Number(endPt && endPt.y);
-    if (![x1, y1, x2, y2].every(Number.isFinite)) return [];
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const adx = Math.abs(dx);
-    const ady = Math.abs(dy);
-    if (adx < 0.5 && ady < 0.5) return [];
-
-    // Already straight horizontal, vertical, or exact 45-degree
-    if (adx < 0.5 || ady < 0.5 || Math.abs(adx - ady) < 1.0) {
-      return [{ x1, y1, x2, y2 }];
-    }
-
-    const preferDiagFirst = o.preferDiagFirst !== false;
-    const diagLen = Math.min(adx, ady);
-    const sx = dx >= 0 ? 1 : -1;
-    const sy = dy >= 0 ? 1 : -1;
-
-    // For short jogs (>15 mil both axes), emit clean 45-deg diagonal + orthogonal straight segment
-    if (diagLen > 15) {
-      if (preferDiagFirst) {
-        const mx = Math.round((x1 + sx * diagLen) * 10) / 10;
-        const my = Math.round((y1 + sy * diagLen) * 10) / 10;
-        return [
-          { x1, y1, x2: mx, y2: my },
-          { x1: mx, y1: my, x2, y2 },
-        ];
+  function normalizeHighlightNetsSpec(spec, boardNets) {
+    const s = _isPlainObj(spec) ? spec : {};
+    const errors = [];
+    const ALLOWED = new Set(["colors", "focus_refs", "bbox_mil", "clear"]);
+    for (const k of Object.keys(s)) {
+      if (!ALLOWED.has(k)) {
+        errors.push({ code: "ERR_UNKNOWN_FIELD", path: k, message: "Unknown highlight field: " + k, target: k });
       }
-      const mx = Math.round((x2 - sx * diagLen) * 10) / 10;
-      const my = Math.round((y2 - sy * diagLen) * 10) / 10;
-      return [
-        { x1, y1, x2: mx, y2: my },
-        { x1: mx, y1: my, x2, y2 },
-      ];
+    }
+    const clear = s.clear === true;
+    if (s.clear !== undefined && typeof s.clear !== "boolean") {
+      errors.push({ code: "ERR_INVALID_GEOMETRY", path: "clear", message: "clear must be a boolean" });
     }
 
-    // Very tiny offset (<15 mil): single bevelled midpoint avoids 90-degree sharp corner
-    const chamfer = Math.max(2, Math.min(diagLen, 10));
-    const mx = Math.round((x1 + sx * chamfer) * 10) / 10;
-    const my = Math.round((y1 + sy * chamfer) * 10) / 10;
-    const ex = Math.round((x2 - (adx > ady ? 0 : sx * 0)) * 10) / 10;
-    const ey = Math.round((y2 - (ady > adx ? 0 : sy * 0)) * 10) / 10;
-    return [
-      { x1, y1, x2: mx, y2: my },
-      { x1: mx, y1: my, x2: ex, y2: ey },
-    ];
+    const netSet = boardNets instanceof Set
+      ? boardNets
+      : (Array.isArray(boardNets) ? new Set(boardNets.map(String)) : null);
+    const sortedNets = netSet ? Array.from(netSet).sort() : [];
+
+    const colorGroups = [];
+    if (s.colors !== undefined) {
+      if (!_isPlainObj(s.colors)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "colors", message: "colors must be Record<'#RRGGBB', string[]>" });
+      } else {
+        for (const [hex, nets] of Object.entries(s.colors)) {
+          if (!HEX_COLOR_RE.test(hex)) {
+            errors.push({ code: "ERR_INVALID_GEOMETRY", path: "colors." + hex, message: "Color key must match #RRGGBB, got " + hex, target: hex });
+            continue;
+          }
+          if (!Array.isArray(nets) || !nets.length) {
+            errors.push({ code: "ERR_INVALID_GEOMETRY", path: "colors." + hex, message: "Color group must map to a non-empty array of net names", target: hex });
+            continue;
+          }
+          const cleanNets = [];
+          for (let i = 0; i < nets.length; i += 1) {
+            const nm = typeof nets[i] === "string" ? nets[i].trim() : "";
+            if (!nm) {
+              errors.push({ code: "ERR_INVALID_GEOMETRY", path: "colors." + hex + "[" + i + "]", message: "Net name must be a non-empty string" });
+              continue;
+            }
+            if (netSet && !netSet.has(nm)) {
+              errors.push({ code: "ERR_UNKNOWN_NET", path: "colors." + hex + "[" + i + "]", message: "Unknown net '" + nm + "'" + _findCloseNetHint(nm, sortedNets), target: nm });
+              continue;
+            }
+            if (!cleanNets.includes(nm)) cleanNets.push(nm);
+          }
+          if (cleanNets.length) {
+            colorGroups.push({ hex: hex.toLowerCase(), rgba: hexToRgba(hex), nets: cleanNets });
+          }
+        }
+      }
+    }
+
+    const focusRefs = [];
+    if (s.focus_refs !== undefined) {
+      if (!Array.isArray(s.focus_refs)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "focus_refs", message: "focus_refs must be an array of designators" });
+      } else {
+        for (const r of s.focus_refs) {
+          const clean = String(r || "").trim();
+          if (clean && !focusRefs.includes(clean)) focusRefs.push(clean);
+        }
+      }
+    }
+
+    let bboxMil = null;
+    if (s.bbox_mil !== undefined) {
+      if (!Array.isArray(s.bbox_mil) || s.bbox_mil.length !== 4 || !s.bbox_mil.every(_isFiniteNumber)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "bbox_mil", message: "bbox_mil must be [x1, y1, x2, y2] finite numbers in mil" });
+      } else {
+        const [x1, y1, x2, y2] = s.bbox_mil.map(roundMil);
+        if (!(x2 > x1 && y2 > y1)) {
+          errors.push({ code: "ERR_INVALID_GEOMETRY", path: "bbox_mil", message: "bbox_mil requires x2 > x1 and y2 > y1" });
+        } else {
+          bboxMil = [x1, y1, x2, y2];
+        }
+      }
+    }
+
+    if (!clear && !colorGroups.length && !focusRefs.length && !bboxMil && !errors.length) {
+      errors.push({ code: "ERR_INVALID_GEOMETRY", path: "$", message: "Specify clear=true, colors, focus_refs, or bbox_mil" });
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors,
+      clear,
+      colorGroups,
+      focusRefs,
+      bboxMil,
+    };
+  }
+
+  function validateCaptureViewportParams(params) {
+    const p = _isPlainObj(params) ? params : {};
+    const errors = [];
+    const ALLOWED = new Set(["bbox_mil", "focus_refs", "visible_layers", "restore_view"]);
+    for (const k of Object.keys(p)) {
+      if (!ALLOWED.has(k)) {
+        errors.push({ code: "ERR_UNKNOWN_FIELD", path: k, message: "Unknown capture field: " + k, target: k });
+      }
+    }
+    let bboxMil = null;
+    if (p.bbox_mil !== undefined) {
+      if (!Array.isArray(p.bbox_mil) || p.bbox_mil.length !== 4 || !p.bbox_mil.every(_isFiniteNumber)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "bbox_mil", message: "bbox_mil must be [x1, y1, x2, y2] finite numbers" });
+      } else {
+        const [x1, y1, x2, y2] = p.bbox_mil.map(roundMil);
+        if (!(x2 > x1 && y2 > y1)) {
+          errors.push({ code: "ERR_INVALID_GEOMETRY", path: "bbox_mil", message: "bbox_mil requires x2 > x1 and y2 > y1" });
+        } else {
+          bboxMil = [x1, y1, x2, y2];
+        }
+      }
+    }
+    const focusRefs = [];
+    if (p.focus_refs !== undefined) {
+      if (!Array.isArray(p.focus_refs)) {
+        errors.push({ code: "ERR_INVALID_GEOMETRY", path: "focus_refs", message: "focus_refs must be an array of designators" });
+      } else {
+        for (const r of p.focus_refs) {
+          const clean = String(r || "").trim();
+          if (clean && !focusRefs.includes(clean)) focusRefs.push(clean);
+        }
+      }
+    }
+    let visibleLayers = null;
+    if (p.visible_layers !== undefined) {
+      if (!Array.isArray(p.visible_layers) || !p.visible_layers.every((x) => Number.isInteger(x) && x > 0)) {
+        errors.push({ code: "ERR_INVALID_LAYER", path: "visible_layers", message: "visible_layers must be an array of positive integer layer IDs" });
+      } else {
+        visibleLayers = Array.from(new Set(p.visible_layers));
+      }
+    }
+    if (p.restore_view !== undefined && typeof p.restore_view !== "boolean") {
+      errors.push({ code: "ERR_INVALID_GEOMETRY", path: "restore_view", message: "restore_view must be a boolean" });
+    }
+    return {
+      ok: errors.length === 0,
+      errors,
+      bboxMil,
+      focusRefs,
+      visibleLayers,
+      restoreView: p.restore_view !== false,
+    };
+  }
+
+  function computePatchReadbackDiff(beforeSnap, afterSnap, appliedPlan) {
+    const before = _isPlainObj(beforeSnap) ? beforeSnap : {};
+    const after = _isPlainObj(afterSnap) ? afterSnap : {};
+    const plan = _isPlainObj(appliedPlan) ? appliedPlan : {};
+    const mismatches = [];
+
+    const afterComps = _normalizeBoardLookupMap(after.components, ["designator", "ref", "id"]);
+    const afterTracks = _normalizeBoardLookupMap(after.tracks, ["id", "primitiveId", "primitive_id"]);
+    const afterVias = _normalizeBoardLookupMap(after.vias, ["id", "primitiveId", "primitive_id"]);
+    const beforeComps = _normalizeBoardLookupMap(before.components, ["designator", "ref", "id"]);
+
+    const placements = {};
+    for (const [ref, exp] of Object.entries(plan.placements || {})) {
+      const actual = afterComps.get(ref);
+      const prev = beforeComps.get(ref);
+      if (!actual) {
+        mismatches.push({ kind: "placement_missing", target: ref, message: "Component missing after write: " + ref });
+        continue;
+      }
+      const ax = roundMil(actual.x_mil != null ? actual.x_mil : actual.x);
+      const ay = roundMil(actual.y_mil != null ? actual.y_mil : actual.y);
+      const aang = roundDeg(actual.angle != null ? actual.angle : actual.rotation);
+      const alayer = Number(actual.layer_id != null ? actual.layer_id : actual.layer);
+      const okX = Math.abs(ax - roundMil(exp.x_mil)) <= 0.05;
+      const okY = Math.abs(ay - roundMil(exp.y_mil)) <= 0.05;
+      const angDiff = Math.abs(((aang - roundDeg(exp.angle) + 540) % 360) - 180);
+      const okAng = angDiff <= 0.1;
+      const okLayer = alayer === Number(exp.layer_id);
+      if (!okX || !okY || !okAng || !okLayer) {
+        mismatches.push({
+          kind: "placement_mismatch",
+          target: ref,
+          expected: exp,
+          actual: { x_mil: ax, y_mil: ay, angle: aang, layer_id: alayer },
+        });
+      }
+      placements[ref] = {
+        before: prev ? {
+          x_mil: roundMil(prev.x_mil != null ? prev.x_mil : prev.x),
+          y_mil: roundMil(prev.y_mil != null ? prev.y_mil : prev.y),
+          angle: roundDeg(prev.angle != null ? prev.angle : prev.rotation),
+          layer_id: Number(prev.layer_id != null ? prev.layer_id : prev.layer),
+        } : null,
+        after: { x_mil: ax, y_mil: ay, angle: aang, layer_id: alayer },
+        verified: okX && okY && okAng && okLayer,
+      };
+    }
+
+    const addedTrackIds = Array.isArray(plan.added_track_ids) ? plan.added_track_ids : [];
+    for (const tid of addedTrackIds) {
+      if (!afterTracks.has(tid)) {
+        mismatches.push({ kind: "track_missing", target: tid, message: "Created track missing on readback: " + tid });
+      }
+    }
+    const addedViaIds = Array.isArray(plan.added_via_ids) ? plan.added_via_ids : [];
+    for (const vid of addedViaIds) {
+      if (!afterVias.has(vid)) {
+        mismatches.push({ kind: "via_missing", target: vid, message: "Created via missing on readback: " + vid });
+      }
+    }
+    const removedTrackIds = Array.isArray(plan.removed_track_ids) ? plan.removed_track_ids : [];
+    for (const tid of removedTrackIds) {
+      if (afterTracks.has(tid)) {
+        mismatches.push({ kind: "track_still_present", target: tid, message: "Deleted track still present on readback: " + tid });
+      }
+    }
+    const removedViaIds = Array.isArray(plan.removed_via_ids) ? plan.removed_via_ids : [];
+    for (const vid of removedViaIds) {
+      if (afterVias.has(vid)) {
+        mismatches.push({ kind: "via_still_present", target: vid, message: "Deleted via still present on readback: " + vid });
+      }
+    }
+
+    return {
+      matched: mismatches.length === 0,
+      mismatches,
+      placements,
+      added_track_ids: addedTrackIds,
+      added_via_ids: addedViaIds,
+      removed_track_ids: removedTrackIds,
+      removed_via_ids: removedViaIds,
+      colors: plan.colors || {},
+    };
+  }
+
+  function mapStudioActionToRpc(action, params) {
+    const act = String(action || "").trim();
+    const p = _isPlainObj(params) ? params : {};
+    if (act === "highlight_locate") {
+      const refs = Array.isArray(p.refs) ? p.refs.map((r) => String(r || "").trim()).filter(Boolean) : [];
+      const rpcParams = {};
+      if (refs.length) rpcParams.focus_refs = refs;
+      if (_isPlainObj(p.colors)) rpcParams.colors = p.colors;
+      if (Array.isArray(p.bbox_mil)) rpcParams.bbox_mil = p.bbox_mil;
+      if (p.clear === true) rpcParams.clear = true;
+      return { ok: true, method: "canvas_highlight_nets", params: rpcParams };
+    }
+    return { ok: false, error: "Action '" + act + "' is an offline toolbox action without direct canvas RPC mapping" };
   }
 
   function isFromScratchDesignPrompt(text) {
@@ -4073,12 +4434,11 @@
       },
     ];
     const health = computeBoardHealthScore({
-      drcCount: 1,
+      dfmErrors: 1,
       paidViaCount: 2,
-      upsideDownSilkCount: 3,
-      extBomCount: 2,
-      overFreeSize: false,
-      layers: 4,
+      silkUpsideDown: 3,
+      bomSavableKinds: 2,
+      over100mm: false,
     });
     return {
       docName: "IndCtrl_4L_Sample",
@@ -4095,8 +4455,8 @@
       findings: [
         { sev: "ERROR", dim: "DRC", target: "U2.71", msg: "示例：USB_DP 差分间距不足 5 mil", x: 1680, y: 920 },
         { sev: "WARN", dim: "拥堵", target: "CN1 挡住 U2", msg: "示例：细间距器件(0.50mm)逃逸区间距仅 0.72mm", x: 1480, y: 920 },
-        { sev: "WARN", dim: "成本", target: "2 个收费孔", msg: "示例：孔径 < 11.8mil (0.30mm)，扩至 12/20mil 可省微孔费 ¥50", x: 1080, y: 820 },
-        { sev: "WARN", dim: "丝印", target: "3 处倒置", msg: "示例：丝印旋转角倒置，建议一键扶正", x: 1450, y: 920 },
+        { sev: "WARN", dim: "成本", target: "2 个收费孔", msg: "示例：4L 板孔径 < 12mil / 外径 < 24mil，扩至 24/12mil 可省微孔费 ¥50", x: 1080, y: 820 },
+        { sev: "WARN", dim: "丝印", target: "3 处倒置", msg: "示例：丝印旋转角倒置，建议一键扶正（含防压盘锚点补偿）", x: 1450, y: 920 },
         { sev: "WARN", dim: "BOM", target: "2 种扩展库", msg: "示例：阻容可换立创基础库预计省 ¥40" },
       ],
       schematicComponents: components,
@@ -4165,5 +4525,18 @@
     calcDividerAndLed,
     buildMcpClientSnippet,
     getOfflineSampleBoardBundle,
+    ALLOWED_PLUGIN_RPC_METHODS,
+    roundMil,
+    roundDeg,
+    getViaRuleLimits,
+    normalizeCopperLayers,
+    hexToRgba,
+    preflightValidateCanvasEdit,
+    validateSignalQueryParams,
+    buildSignalQueryResult,
+    normalizeHighlightNetsSpec,
+    validateCaptureViewportParams,
+    computePatchReadbackDiff,
+    mapStudioActionToRpc,
   };
 });

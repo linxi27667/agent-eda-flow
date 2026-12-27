@@ -62,7 +62,7 @@
 
 - **踩坑现象**：从原理图向 PCB 更新网表运行 `easyeda pcb import-changes` 时若附加 `--sync-attrs`，会把 PCB 上手工精排好的丝印可见性、线宽或注释样式冲乱；且当 PCB 标签处于后台隐藏（`pageVisibility: "hidden"`）时，`pcb import-changes` 在 400+ 器件大板上容易超时。
 - **正解**：
-  1. 批量脚本统一走离线 `.eprj3/.epro2` 直写（`agent-eda pcb-place` / `pcb-route`）或 `easyeda apply <file.json> --window <WIN> --doc <DOC>`；
+  1. 批量脚本统一走自主显式绘改入口（按 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 使用 `draw-sch` / `draw-pcb`，**禁用历史自动布局/布线引擎 `pcb-place` / `pcb-route`**）；受授权在线操作使用 `easyeda apply <file.json> --window <WIN> --doc <DOC>`；
   2. 在线导入网表先将 PCB 标签切到前台可见（或在界面按 `Alt+I` / `设计 -> 从原理图更新 PCB`），命令行调用 `easyeda pcb import-changes --doc <PCB_DOC> --window <WIN>` **绝不传 `--sync-attrs`**。
 
 ## 坑 11：PCB 含无焊盘器件（M3 机械孔 `TP1..TP4`）严禁调 `pcb silk-align` + 丝印左下标定理

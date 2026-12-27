@@ -85,7 +85,7 @@ def buck_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict, dict] | N
     put(topology["en_bottom"][0], -140.0, -140.0, ic["3"])
     put(topology["rt_res"][0], -80.0, -140.0, ic["4"])
     put(topology["bootstrap"][0], 120.0, 70.0, ic["1"], horizontal=True)
-    put(topology["diodes"][0], 190.0, -40.0, ic["8"])
+    put(topology["diodes"][0], 220.0, -40.0, ic["8"])
     put(topology["inductor"], 270.0, 20.0, ic["8"], horizontal=True)
     for i, peer in enumerate(topology["output_caps"]):
         put(peer, 340.0 + i * 60.0, -40.0, topology["out"])
@@ -93,11 +93,11 @@ def buck_block_layout(parts: dict[str, dict[str, Any]]) -> tuple[dict, dict] | N
     put(topology["fb_top"][0], divider_x, -50.0, topology["out"])
     put(topology["fb_bottom"][0], divider_x, -140.0, ic["5"])
     comp_r, comp_c = topology["comp_rc"][0]
-    put(comp_r, 140.0, -110.0, ic["6"])
+    put(comp_r, 125.0, -110.0, ic["6"])
     comp_mid = next(net for net in rows[comp_r].values() if net != ic["6"].upper())
-    put(comp_c, 140.0, -175.0, comp_mid)
+    put(comp_c, 125.0, -175.0, comp_mid)
     if topology["comp_shunt"]:
-        put(topology["comp_shunt"][0], 210.0, -115.0, ic["6"])
+        put(topology["comp_shunt"][0], 175.0, -115.0, ic["6"])
     return (placed, topology) if set(placed) == set(parts) else None
 
 
@@ -214,7 +214,7 @@ def buck_block_wires(t: dict, points: dict) -> tuple[list, list, list]:
     comp_r, comp_c = t["comp_rc"][0]
     comp_x, comp_y = terminal(comp_r, comp)
     comp_pin = tip(ref, "6")
-    comp_drop_x = origin_x + 110
+    comp_drop_x = origin_x + 105
     comp_bus_y = origin_y - 75
     branch(comp, comp_pin, (comp_drop_x, comp_pin[1]), (comp_drop_x, comp_bus_y), (comp_x, comp_bus_y), (comp_x, comp_y))
     if t["comp_shunt"]:

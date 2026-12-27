@@ -146,6 +146,7 @@ class PcbSilkText:
     font_size: float
     angle: float
     mirror: bool
+    origin: str = "CENTER_MIDDLE"
 
 
 @dataclass
@@ -1132,6 +1133,29 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     poured_count = 0
     silk_texts: list[PcbSilkText] = []
 
+    declared_nets: set[str] = set()
+    declared_net_cases: dict[str, set[str]] = {}
+    for rid, (_t, rtype, _body) in selected.records.items():
+        if rtype == "NET":
+            try:
+                parsed_id = json.loads(rid)
+                if isinstance(parsed_id, list) and len(parsed_id) >= 2 and parsed_id[1]:
+                    dnet = str(parsed_id[1]).strip()
+                    if dnet:
+                        declared_nets.add(dnet)
+                        declared_net_cases.setdefault(dnet.upper(), set()).add(dnet)
+            except json.JSONDecodeError:
+                pass
+    unique_declared_by_upper: dict[str, str] = {
+        u: next(iter(vs)) for u, vs in declared_net_cases.items() if len(vs) == 1
+    }
+
+    def _canon_net(raw_net: Any) -> str:
+        s = str(raw_net or "")
+        if not s or s in declared_nets:
+            return s
+        return unique_declared_by_upper.get(s.upper(), s)
+
     for rid, (_t, rtype, body) in selected.records.items():
         if rtype == "META":
             title = str(body.get("title") or selected.uuid)
@@ -1208,7 +1232,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                 pts = parse_path_points(raw_path)
                 if pts:
                     ring_cnt, utoks = inspect_path_geometry(raw_path)
-                    net = str(body.get("netName") or "")
+                    net = _canon_net(body.get("netName") or "")
                     if net:
                         nets.add(net)
                     fills.append(
@@ -1248,10 +1272,11 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                             font_size=float(body.get("fontSize") or 40.0),
                             angle=float(body.get("angle") or 0.0),
                             mirror=bool(body.get("mirror", False)),
+                            origin=str(body.get("origin") or "CENTER_MIDDLE"),
                         )
                     )
         elif rtype == "PAD_NET":
-            pnet = str(body.get("padNet") or "")
+            pnet = _canon_net(body.get("padNet") or "")
             if pnet:
                 nets.add(pnet)
             try:
@@ -1263,7 +1288,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             except json.JSONDecodeError:
                 pass
         elif rtype == "LINE":
-            net = str(body.get("netName") or "")
+            net = _canon_net(body.get("netName") or "")
             if net:
                 nets.add(net)
             tracks.append(
@@ -1282,7 +1307,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         elif rtype == "ARC":
             lid = int(body.get("layerId") or 0)
             if is_copper_layer_id(lid):
-                net = str(body.get("netName") or "")
+                net = _canon_net(body.get("netName") or "")
                 if net:
                     nets.add(net)
                 sx, sy = float(body.get("startX") or 0.0), float(body.get("startY") or 0.0)
@@ -1339,7 +1364,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     )
                 )
         elif rtype == "VIA":
-            net = str(body.get("netName") or "")
+            net = _canon_net(body.get("netName") or "")
             if net:
                 nets.add(net)
             raw_vtype = str(body.get("viaType") or "NORMAL").strip().upper() or "NORMAL"
@@ -1441,7 +1466,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             raw_path = body.get("path")
             pts = parse_path_points(raw_path)
             ring_cnt, utoks = inspect_path_geometry(raw_path)
-            net = str(body.get("netName") or "")
+            net = _canon_net(body.get("netName") or "")
             if net:
                 nets.add(net)
             pt_obj = body.get("pourType") if isinstance(body.get("pourType"), dict) else {}
@@ -1475,6 +1500,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     font_size=float(body.get("fontSize") or 40.0),
                     angle=float(body.get("angle") or 0.0),
                     mirror=bool(body.get("mirror", False)),
+                    origin=str(body.get("origin") or "CENTER_MIDDLE"),
                 )
             )
 
@@ -1511,9 +1537,13 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
         des = ca.get("Designator", "").strip() or cid
-        fp_uuid = ca.get("Footprint", "")
-        dev_uuid = ca.get("Device", "")
+        fp_uuid = ca.get("Footprint", "").strip()
+        dev_uuid = ca.get("Device", "").strip()
         dev_meta = dev_lookup.get(dev_uuid, {})
+        if not fp_uuid or fp_uuid not in fp_lookup:
+            inherited_fp = str(dev_meta.get("Footprint") or "").strip()
+            if inherited_fp and inherited_fp in fp_lookup:
+                fp_uuid = inherited_fp
         fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": [], "vias": [], "outline_pts": []})
 
         cx = float(cbody.get("x") or 0.0)
@@ -1525,6 +1555,14 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
 
         transformed_pads: list[PcbPad] = []
         extent_pts: list[tuple[float, float]] = []
+
+        active_fp_elem_ids = {rp["elem_id"] for rp in fp_info["pads"] if rp.get("elem_id")}
+        has_active_elem_pad_nets = any((cid, eid) in pad_nets_by_elem for eid in active_fp_elem_ids)
+        active_pad_nets_by_num: dict[str, str] = {}
+        for eid in active_fp_elem_ids:
+            hit_a = pad_nets_by_elem.get((cid, eid))
+            if hit_a is not None and hit_a[0]:
+                active_pad_nets_by_num[hit_a[0]] = hit_a[1]
 
         for rp in fp_info["pads"]:
             # EasyEDA Pro V4 (Y-up): Bottom-layer (`layerId == 2`) flips local Y -> -Y before CCW rotation by `angle`.
@@ -1540,10 +1578,16 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             elem_hit = pad_nets_by_elem.get((cid, rp["elem_id"]))
             if elem_hit is not None and (not rp["num"] or elem_hit[0] == rp["num"]):
                 pnet = elem_hit[1]
-            elif (cid, rp["num"]) in pad_nets:
-                pnet = pad_nets[(cid, rp["num"])]
+            elif rp["num"] and rp["num"] in active_pad_nets_by_num:
+                # In-place renumbered footprint (same active elem_ids, updated padNum in PAD_NET):
+                # trust the active-footprint PAD_NET padNum while still rejecting historical replaced-footprint orphans.
+                pnet = active_pad_nets_by_num[rp["num"]]
             elif elem_hit is not None:
                 pnet = elem_hit[1]
+            elif not has_active_elem_pad_nets and (cid, rp["num"]) in pad_nets:
+                # Only fall back to legacy `(cid, pad_num)` when the component has no active `elem_id`-keyed
+                # PAD_NET records; avoids pulling orphan PAD_NET entries from historical replaced footprints!
+                pnet = pad_nets[(cid, rp["num"])]
             else:
                 pnet = ""
             total_rot = (cangle + rp["pad_angle"]) % 180.0
@@ -1791,6 +1835,7 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
             comp_raw: dict[str, dict[str, Any]] = {}
             comp_attrs: dict[str, dict[str, str]] = {}
             pad_net_map: dict[tuple[str, str], str] = {}
+            pad_net_by_elem: dict[tuple[str, str], tuple[str, str]] = {}
             for rid, (_t, rtype, body) in best_pcb.records.items():
                 if rtype == "COMPONENT":
                     comp_raw[rid] = body
@@ -1803,7 +1848,11 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                     try:
                         arr = json.loads(rid)
                         if isinstance(arr, list) and len(arr) >= 3:
-                            pad_net_map[(str(arr[1]), str(arr[2]))] = str(body.get("padNet") or "")
+                            cid_s, pnum_s = str(arr[1]), str(arr[2])
+                            pnet_s = str(body.get("padNet") or "")
+                            pad_net_map[(cid_s, pnum_s)] = pnet_s
+                            if len(arr) >= 4 and arr[3]:
+                                pad_net_by_elem[(cid_s, str(arr[3]))] = (pnum_s, pnet_s)
                     except json.JSONDecodeError:
                         pass
 
@@ -1819,8 +1868,24 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                 dm = dev_lookup.get(dev_uuid, {})
                 if not sym_uuid:
                     sym_uuid = dm.get("Symbol", "")
+                if not fp_uuid:
+                    fp_uuid = dm.get("Footprint", "")
                 sp_map = sym_pins.get(sym_uuid, {})
                 fp_info = fp_lookup.get(fp_uuid, {"title": "", "pads": []})
+
+                active_elem_by_num: dict[str, list[str]] = {}
+                for rp in fp_info["pads"]:
+                    pnum_r = str(rp.get("num") or "")
+                    eid_r = str(rp.get("elem_id") or "")
+                    if pnum_r and eid_r:
+                        active_elem_by_num.setdefault(pnum_r, []).append(eid_r)
+                active_eids = {eid for eids in active_elem_by_num.values() for eid in eids}
+                has_active_elem_hits = any((cid, eid) in pad_net_by_elem for eid in active_eids)
+                active_enet_by_num: dict[str, str] = {}
+                for eid in active_eids:
+                    hit_a = pad_net_by_elem.get((cid, eid))
+                    if hit_a is not None and hit_a[0] and hit_a[1]:
+                        active_enet_by_num[hit_a[0]] = hit_a[1]
 
                 pin_info_map: dict[str, dict[str, str]] = {}
                 pad_nums = {rp["num"] for rp in fp_info["pads"]} | set(sp_map.keys())
@@ -1828,7 +1893,23 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                     if not pnum:
                         continue
                     pname = sp_map.get(pnum, {}).get("name", pnum)
-                    pnet = pad_net_map.get((cid, pnum), "")
+                    pnet = ""
+                    if has_active_elem_hits and pnum in active_elem_by_num:
+                        for eid in active_elem_by_num[pnum]:
+                            hit = pad_net_by_elem.get((cid, eid))
+                            if hit is not None and hit[1] and (not hit[0] or hit[0] == pnum):
+                                pnet = hit[1]
+                                break
+                        if not pnet and pnum in active_enet_by_num:
+                            pnet = active_enet_by_num[pnum]
+                        if not pnet:
+                            for eid in active_elem_by_num[pnum]:
+                                hit = pad_net_by_elem.get((cid, eid))
+                                if hit is not None and hit[1]:
+                                    pnet = hit[1]
+                                    break
+                    elif not has_active_elem_hits:
+                        pnet = pad_net_map.get((cid, pnum), "")
                     pin_info_map[pnum] = {"name": pname, "net": pnet}
 
                 bom_raw = (ca.get("Add into BOM") or dm.get("Add into BOM") or "yes").strip().lower()
@@ -1918,8 +1999,12 @@ def extract_enet_from_project(project_path: Path) -> dict[str, Any]:
                 continue
             sym_uuid = ca.get("Symbol", "")
             dev_uuid = ca.get("Device", "")
-            fp_uuid = ca.get("Footprint", "")
+            fp_uuid = ca.get("Footprint", "").strip()
             dm = dev_lookup.get(dev_uuid, {})
+            if not fp_uuid or fp_uuid not in fp_lookup:
+                inherited_fp_s = str(dm.get("Footprint") or "").strip()
+                if inherited_fp_s and inherited_fp_s in fp_lookup:
+                    fp_uuid = inherited_fp_s
             fp_title = fp_lookup.get(fp_uuid, {}).get("title", "") or dm.get("Footprint", "")
             sp_map = _filter_symbol_pins_for_part(sym_pins.get(sym_uuid, {}), str(cbody.get("partId") or ""))
 

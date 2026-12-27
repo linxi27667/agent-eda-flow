@@ -32,14 +32,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .auto_layout import run_autonomous_layout
 from .blocks import instantiate_block
 from .eprj3_parser import extract_enet_from_project, load_project_docs, parse_pcb_from_docs
 from .evidence import digest
 from .failure_diagnosis import diagnose_failure_evidence
 from .module_contracts import CONTRACT_SCHEMA, verify_module_contracts
-from .pcb_placer import run_pcb_silk_file
-from .pcb_writer import PcbPatch, PlacementUpdate, PourSpec, TrackSpec, write_pcb_patch
+from .pcb_writer import PcbPatch, PlacementUpdate, PourSpec, TrackSpec, ViaSpec, write_pcb_patch
 from .provenance import compute_spec_sha256
 from .sch_builder import build_schematic_from_spec
 from .signoff_engine import run_signoff_file
@@ -472,6 +470,332 @@ def _inject_f08_ref_plane_split(
     }
 
 
+def _emit_mitered_l1_polyline(
+    net: str,
+    pts: list[tuple[float, float]],
+    width: float,
+    *,
+    chamfer: float = 8.0,
+) -> list[TrackSpec]:
+    """Emit orthogonal/45-deg mitered L1 track segments (eliminating 90-degree corners on high-speed nets)."""
+    clean: list[tuple[float, float]] = []
+    for p in pts:
+        if not clean or math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 0.5:
+            clean.append((round(p[0], 3), round(p[1], 3)))
+    if len(clean) < 2:
+        return []
+    mitered: list[tuple[float, float]] = [clean[0]]
+    for i in range(1, len(clean) - 1):
+        p0, p1, p2 = clean[i - 1], clean[i], clean[i + 1]
+        v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+        v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        dot = (v1x * v2x + v1y * v2y) / (l1 * l2) if l1 > 1e-6 and l2 > 1e-6 else 1.0
+        if abs(dot) < 0.15 and l1 >= chamfer * 2.2 and l2 >= chamfer * 2.2:
+            c = min(chamfer, l1 * 0.35, l2 * 0.35)
+            mitered.append((round(p1[0] - v1x / l1 * c, 3), round(p1[1] - v1y / l1 * c, 3)))
+            mitered.append((round(p1[0] + v2x / l2 * c, 3), round(p1[1] + v2y / l2 * c, 3)))
+        else:
+            mitered.append(p1)
+    mitered.append(clean[-1])
+    return [
+        TrackSpec(net=net, layer_id=1, x1=a[0], y1=a[1], x2=b[0], y2=b[1], width=width)
+        for a, b in zip(mitered, mitered[1:], strict=False)
+        if math.hypot(b[0] - a[0], b[1] - a[1]) > 0.2
+    ]
+
+
+def _author_aquila_4l_fixture(pcb_seed: Path, pcb_out: Path) -> None:
+    """Deterministically author a clean 4-layer baseline fixture for R6 blind-suite verification (zero auto-solvers)."""
+    if pcb_out.exists():
+        shutil.rmtree(pcb_out)
+    shutil.copytree(pcb_seed, pcb_out)
+
+    seed_pcb = parse_pcb_from_docs(load_project_docs(pcb_out))
+    sorted_refs = sorted(seed_pcb.components.keys())
+
+    # 1. Deterministic single-row placement with generous non-overlapping per-component fanout corridors
+    comp_row_y = 2650.0
+    x_cursor = 260.0
+    placements: dict[str, PlacementUpdate] = {}
+    slot_bounds: dict[str, tuple[float, float]] = {}
+    for ref in sorted_refs:
+        comp = seed_pcb.components[ref]
+        if comp.pads:
+            xs = [p.x - comp.x for p in comp.pads]
+            ys = [p.y - comp.y for p in comp.pads]
+            pad_half_w = max(max(abs(v) for v in xs) + 55.0, 85.0)
+            pad_half_h = max(max(abs(v) for v in ys) + 55.0, 85.0)
+        else:
+            pad_half_w, pad_half_h = 85.0, 85.0
+        n_active = sum(1 for p in comp.pads if p.net and p.net.upper() not in {"NC", "DNC"})
+        half_slot = pad_half_w + max(2, n_active) * 56.0 + 90.0
+        cx = round(x_cursor + half_slot, 2)
+        cy = comp_row_y
+        placements[ref] = PlacementUpdate(
+            x=cx,
+            y=cy,
+            angle=0.0,
+            layer_id=1,
+            silk_x=cx,
+            silk_y=round(cy + pad_half_h + 190.0, 2),
+            silk_angle=0.0,
+        )
+        slot_bounds[ref] = (x_cursor, x_cursor + 2.0 * half_slot)
+        x_cursor += 2.0 * half_slot + 90.0
+
+    board_w = round(max(3800.0, x_cursor + 240.0), 2)
+    board_h = 3350.0
+    write_pcb_patch(
+        pcb_out,
+        PcbPatch(
+            placements=placements,
+            board_outline_polygon=[(0.0, 0.0), (board_w, 0.0), (board_w, board_h), (0.0, board_h)],
+            clear_existing_tracks=True,
+            clear_existing_vias=True,
+            clear_existing_pours=True,
+        ),
+    )
+
+    # 2. Re-read exact world pad coordinates after placement
+    pcb = parse_pcb_from_docs(load_project_docs(pcb_out))
+    non_gnd_nets = sorted(
+        {
+            p.net
+            for c in pcb.components.values()
+            for p in c.pads
+            if p.net and p.net.upper() not in {"GND", "NC", "DNC"}
+        }
+    )
+    # Assign each non-GND net an exclusive L4 horizontal bus track with 64 mil pitch (>4W + companion via clearance)
+    bus_y_by_net: dict[str, float] = {
+        net: round(180.0 + idx * 64.0, 2) for idx, net in enumerate(non_gnd_nets)
+    }
+
+    tracks: list[TrackSpec] = []
+    vias: list[ViaSpec] = []
+    bus_via_xs_by_net: dict[str, list[float]] = {net: [] for net in non_gnd_nets}
+    gnd_via_coords: list[tuple[float, float]] = []
+
+    def _net_width(net: str) -> float:
+        up = net.upper()
+        if up in {"VDD24V", "VCC5V", "BK0_SW"}:
+            return 16.0
+        return 6.0
+
+    for ref in sorted_refs:
+        comp = pcb.components[ref]
+        active_pads = [p for p in comp.pads if p.net and p.net.upper() not in {"NC", "DNC"}]
+        if not active_pads:
+            continue
+        p_xs = [p.x for p in comp.pads]
+        p_ys = [p.y for p in comp.pads]
+        min_px, max_px = min(p_xs), max(p_xs)
+        min_py, max_py = min(p_ys), max(p_ys)
+        pad_max_hw = max((max(p.width, p.height) * 0.5 for p in comp.pads), default=25.0)
+        c_x0, c_x1 = min_px - pad_max_hw - 28.0, max_px + pad_max_hw + 28.0
+        c_y0, c_y1 = min_py - pad_max_hw - 28.0, max_py + pad_max_hw + 28.0
+        span_x = max_px - min_px
+        span_y = max_py - min_py
+
+        # Partition active pads strictly by outward normal side so tracks NEVER cross sibling pads
+        left_p: list[Any] = []
+        right_p: list[Any] = []
+        top_p: list[Any] = []
+        bot_p: list[Any] = []
+        ep_gnd_pads: list[Any] = []
+        for p in active_pads:
+            # Central exposed thermal pad (e.g. TPS54360 pin 9 GND EP): direct through-via to L2_GND
+            if (
+                p.net.upper() == "GND"
+                and len(comp.pads) >= 5
+                and span_x > 40.0
+                and span_y > 40.0
+                and (min_px + 20.0 < p.x < max_px - 20.0)
+                and (min_py + 20.0 < p.y < max_py - 20.0)
+            ):
+                ep_gnd_pads.append(p)
+                continue
+            if span_y <= 25.0:
+                # Single horizontal row (2-pin passives / 2-pin headers): exit south directly
+                bot_p.append(p)
+            elif span_x <= 25.0:
+                # Single vertical column: exit left
+                left_p.append(p)
+            else:
+                d_left = p.x - min_px
+                d_right = max_px - p.x
+                d_bot = p.y - min_py
+                d_top = max_py - p.y
+                # Prefer top/bottom for 2-row packages (SOIC/SOP where distinct Y rows <= 2 and X cols >= 2)
+                distinct_ys = len({round(q.y, 0) for q in comp.pads if not (min_px + 20 < q.x < max_px - 20 and min_py + 20 < q.y < max_py - 20)})
+                distinct_xs = len({round(q.x, 0) for q in comp.pads if not (min_px + 20 < q.x < max_px - 20 and min_py + 20 < q.y < max_py - 20)})
+                if distinct_ys == 2 and distinct_xs >= 2:
+                    if d_top <= d_bot:
+                        top_p.append(p)
+                    else:
+                        bot_p.append(p)
+                elif distinct_xs == 2 and distinct_ys >= 2:
+                    if d_left <= d_right:
+                        left_p.append(p)
+                    else:
+                        right_p.append(p)
+                else:
+                    # 4-sided package (e.g. LQFP-48): choose nearest perimeter edge
+                    m_edge = min(d_left, d_right, d_bot, d_top)
+                    if m_edge == d_top:
+                        top_p.append(p)
+                    elif m_edge == d_bot:
+                        bot_p.append(p)
+                    elif m_edge == d_left:
+                        left_p.append(p)
+                    else:
+                        right_p.append(p)
+
+        for ep in ep_gnd_pads:
+            vias.append(ViaSpec(net="GND", x=round(ep.x, 2), y=round(ep.y, 2), via_d=24.2, hole_d=12.1))
+            gnd_via_coords.append((round(ep.x, 2), round(ep.y, 2)))
+
+        # Sort each side for guaranteed non-crossing nested breakout
+        left_p.sort(key=lambda p: p.y)
+        right_p.sort(key=lambda p: p.y)
+        top_p.sort(key=lambda p: p.x)
+        bot_p.sort(key=lambda p: p.x)
+
+        left_lane_idx = 0
+        right_lane_idx = 0
+
+        def _alloc_left_lane(_cx0: float = c_x0) -> float:
+            nonlocal left_lane_idx
+            xl = round(_cx0 - 46.0 - left_lane_idx * 48.0, 2)
+            left_lane_idx += 1
+            return xl
+
+        def _alloc_right_lane(_cx1: float = c_x1) -> float:
+            nonlocal right_lane_idx
+            xr = round(_cx1 + 46.0 + right_lane_idx * 48.0, 2)
+            right_lane_idx += 1
+            return xr
+
+        def _route_pad_to_lane(
+            pad: Any,
+            waypoints: list[tuple[float, float]],
+            lane_x: float,
+            _cy0: float = c_y0,
+        ) -> None:
+            net = str(pad.net)
+            if net.upper() == "GND":
+                if pad.layer_id == 12 or pad.hole_d > 0.0:
+                    return  # THT pad already stitches through L2_GND
+                # Drop south along exclusive lane_x to a spacious open GND via shelf well below fine-pitch pins
+                gy = round(min(waypoints[-1][1] - 48.0, _cy0 - 260.0), 2)
+                full_gnd = [*waypoints, (lane_x, gy)]
+                tracks.extend(_emit_mitered_l1_polyline("GND", full_gnd, 6.0))
+                vias.append(ViaSpec(net="GND", x=lane_x, y=gy, via_d=24.2, hole_d=12.1))
+                gnd_via_coords.append((lane_x, gy))
+                return
+            yb = bus_y_by_net[net]
+            full_pts = [*waypoints, (lane_x, yb)]
+            w = _net_width(net)
+            tracks.extend(_emit_mitered_l1_polyline(net, full_pts, w))
+            vias.append(ViaSpec(net=net, x=lane_x, y=yb, via_d=24.2, hole_d=12.1))
+            bus_via_xs_by_net[net].append(lane_x)
+
+        # Strictly planar nested order: bottom -> left/right -> top so outer lanes never cross inner horizontals!
+        if len(bot_p) <= 2 and all(abs(a.x - b.x) >= 54.0 for a, b in zip(bot_p, bot_p[1:], strict=False)):
+            for p in bot_p:
+                if p.net.upper() == "GND":
+                    if p.layer_id == 12 or p.hole_d > 0.0:
+                        continue
+                    _route_pad_to_lane(p, [(p.x, p.y)], p.x)
+                else:
+                    _route_pad_to_lane(p, [(p.x, p.y)], p.x)
+        else:
+            # Innermost pins take deepest y & innermost lane; outermost pins wrap over them at shallower y & outer lane!
+            bot_left = [p for p in bot_p if p.x <= comp.x]   # ascending x: reversed -> inner-to-outer
+            bot_right = [p for p in bot_p if p.x > comp.x]   # ascending x -> inner-to-outer
+            n_bl = len(bot_left)
+            for k, p in enumerate(reversed(bot_left)):
+                yb_f = round(c_y0 - 42.0 - (n_bl - 1 - k) * 34.0, 2)
+                xl = _alloc_left_lane()
+                _route_pad_to_lane(p, [(p.x, p.y), (p.x, yb_f), (xl, yb_f)], xl)
+            n_br = len(bot_right)
+            for k, p in enumerate(bot_right):
+                yb_f = round(c_y0 - 42.0 - (n_br - 1 - k) * 34.0, 2)
+                xr = _alloc_right_lane()
+                _route_pad_to_lane(p, [(p.x, p.y), (p.x, yb_f), (xr, yb_f)], xr)
+
+        for p in left_p:
+            xl = _alloc_left_lane()
+            _route_pad_to_lane(p, [(p.x, p.y), (xl, p.y)], xl)
+
+        for p in right_p:
+            xr = _alloc_right_lane()
+            _route_pad_to_lane(p, [(p.x, p.y), (xr, p.y)], xr)
+
+        # Top pads: leftmost = lowest y & innermost remaining lane; rightmost = lowest y & innermost remaining lane
+        top_left = [p for p in top_p if p.x <= comp.x]
+        top_right = [p for p in top_p if p.x > comp.x]
+        for k, p in enumerate(top_left):
+            yt = round(c_y1 + 42.0 + k * 34.0, 2)
+            xl = _alloc_left_lane()
+            _route_pad_to_lane(p, [(p.x, p.y), (p.x, yt), (xl, yt)], xl)
+        for k, p in enumerate(reversed(top_right)):
+            yt = round(c_y1 + 42.0 + k * 34.0, 2)
+            xr = _alloc_right_lane()
+            _route_pad_to_lane(p, [(p.x, p.y), (p.x, yt), (xr, yt)], xr)
+
+    # 3. Connect each non-GND net's vias horizontally on L4 (layer 2) along its dedicated y_bus
+    for net in non_gnd_nets:
+        xs = sorted(set(bus_via_xs_by_net[net]))
+        if len(xs) >= 2:
+            yb = bus_y_by_net[net]
+            w = _net_width(net)
+            tracks.append(TrackSpec(net=net, layer_id=2, x1=xs[0], y1=yb, x2=xs[-1], y2=yb, width=w))
+
+    # 4. Add companion GND return vias near SPI1_CLK layer transitions (32 mil offset in 64 mil channel)
+    for vx in bus_via_xs_by_net.get("SPI1_CLK", ()):
+        gy = round(bus_y_by_net["SPI1_CLK"] - 32.0, 2)
+        if all(math.hypot(vx - ox, gy - oy) >= 30.0 for ox, oy in [(v.x, v.y) for v in vias]):
+            vias.append(ViaSpec(net="GND", x=vx, y=gy, via_d=24.2, hole_d=12.1))
+            gnd_via_coords.append((vx, gy))
+
+    # Perimeter GND stitching vias along bottom/top edges (ensuring L2_GND is solidly stitched)
+    for sx in range(200, int(board_w) - 180, 900):
+        for sy in (90.0, board_h - 90.0):
+            if all(math.hypot(sx - v.x, sy - v.y) >= 50.0 for v in vias):
+                vias.append(ViaSpec(net="GND", x=float(sx), y=sy, via_d=24.2, hole_d=12.1))
+
+    # Solid L2_GND (15) full-board reference plane + L3 VDD3V3 (16) plane
+    pours = [
+        PourSpec(
+            net="GND",
+            layer_id=15,
+            polygon=[(45.0, 45.0), (board_w - 45.0, 45.0), (board_w - 45.0, board_h - 45.0), (45.0, board_h - 45.0)],
+            name="L2_GND_SOLID",
+            order=0,
+            fineness=3,
+        ),
+        PourSpec(
+            net="VDD3V3",
+            layer_id=16,
+            polygon=[(45.0, 45.0), (board_w - 45.0, 45.0), (board_w - 45.0, board_h - 45.0), (45.0, board_h - 45.0)],
+            name="L3_VDD3V3_PLANE",
+            order=0,
+            fineness=3,
+        ),
+    ]
+    write_pcb_patch(
+        pcb_out,
+        PcbPatch(
+            tracks=tracks,
+            vias=vias,
+            pours=pours,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Single-Source Real 4-Layer `Aquila_MultiDomain_DAQ_4L` Builder
 # ---------------------------------------------------------------------------
@@ -609,16 +933,7 @@ def build_aquila_multidomain_baseline(work_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"Failed to build unified Aquila 4L schematic: {b_res.get('netlist_and_pinmux_audit')}")
 
     pcb_routed = work_dir / "aquila_4l_routed"
-    if pcb_routed.exists():
-        shutil.rmtree(pcb_routed)
-    run_autonomous_layout(
-        pcb_seed,
-        out_path=pcb_routed,
-        stackup_code="JLC04161H-7628",
-        seed=42,
-        auto_resize_board=False,
-    )
-    run_pcb_silk_file(pcb_routed)
+    _author_aquila_4l_fixture(pcb_seed, pcb_routed)
     _clear_silk_overlaps(pcb_routed)
     so_base = run_tapeout_signoff_file(pcb_routed, strict_freshness=True)
     if so_base.get("verdict") != "PASS":

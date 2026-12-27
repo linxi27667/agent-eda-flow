@@ -63,7 +63,7 @@ def _make_session(tmp_path: Path, transport=None, tool_executor=None, copilot_mo
 
 
 def test_dual_mode_prompt_tools_and_compact_feedback(tmp_path: Path) -> None:
-    assert len(MCP_TOOLS) == 53
+    assert len(MCP_TOOLS) == 46
     p_free = build_system_prompt("requirements", "Demo", 1, 2, copilot_mode="free")
     p_strict = build_system_prompt("requirements", "Demo", 1, 2, copilot_mode="strict")
     assert "薄编排" in p_free
@@ -75,17 +75,18 @@ def test_dual_mode_prompt_tools_and_compact_feedback(tmp_path: Path) -> None:
     assert len(free_tools) >= 35
     free_names = {t["name"] for t in free_tools}
     for must_have in (
+        "eda_signal",
+        "eda_draw_sch",
+        "eda_draw_pcb",
         "eda_sch_build",
         "eda_sch_audit",
-        "eda_pcb_place",
-        "eda_pcb_route",
         "eda_ground_stitch",
-        "eda_pcb_silk_align",
         "eda_client_verify",
         "eda_client_project",
         "eda_blocks_list",
     ):
         assert must_have in free_names, f"missing {must_have} in FREE_MODE_POWER_TOOLS"
+    assert "eda_pcb_place" not in free_names and "eda_pcb_route" not in free_names
     assert len(strict_tools) <= 12
 
     # Verbose audit payload must be condensed to summary + prioritized top_findings

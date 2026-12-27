@@ -91,19 +91,22 @@ async function waitReady() {
 async function pagesOf() {
   await waitReady();
   let p = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Schematic.getAllSchematicPagesInfo(); }
+  for (let i = 0; i < 80 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Schematic.getAllSchematicPagesInfo(); }
+  if (!Array.isArray(p) || !p.length) throw new Error('schematic pages unavailable (project not loaded?)');
   return p;
 }
 async function schsOf() {
   await waitReady();
   let s = await eda.dmt_Schematic.getAllSchematicsInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(s) || !s.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); s = await eda.dmt_Schematic.getAllSchematicsInfo(); }
+  for (let i = 0; i < 80 && (!Array.isArray(s) || !s.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); s = await eda.dmt_Schematic.getAllSchematicsInfo(); }
+  if (!Array.isArray(s) || !s.length) throw new Error('schematic list unavailable (project not loaded?)');
   return s;
 }
 async function pcbsOf() {
   await waitReady();
   let p = await eda.dmt_Pcb.getAllPcbsInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Pcb.getAllPcbsInfo(); }
+  for (let i = 0; i < 80 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Pcb.getAllPcbsInfo(); }
+  if (!Array.isArray(p) || !p.length) throw new Error('PCB list unavailable (project not loaded?)');
   return p;
 }
 `;
@@ -136,12 +139,30 @@ try { await eda.lib_Device.searchByProperties({ supplierId: 'C7950' }, sys, unde
 const reqs = __CLI__.args.reqs;
 const out = [];
 for (const r of reqs) {
+  const wantLcsc = String(r.lcsc || '').trim().toUpperCase();
+  const lcscOf = (x) => String((x && x.otherProperty && x.otherProperty['Supplier Part']) || (x && x.supplierId) || '').trim().toUpperCase();
   let items = [];
-  if (r.lcsc) items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: r.lcsc }, sys, undefined, undefined, 5, 1));
-  if ((!items || !items.length) && r.name) items = await try2(() => eda.lib_Device.search(r.name, sys, undefined, undefined, 10, 1));
+  if (wantLcsc) {
+    items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: wantLcsc }, sys, undefined, undefined, 10, 1));
+    if (!items || !items.length) {
+      items = await try2(() => eda.lib_Device.search(wantLcsc, sys, undefined, undefined, 10, 1));
+    }
+    const exactLcsc = (items || []).filter((x) => lcscOf(x) === wantLcsc);
+    if (exactLcsc.length) {
+      items = exactLcsc;
+    } else {
+      const noConflict = (items || []).filter((x) => !lcscOf(x));
+      items = noConflict;
+    }
+  } else if (r.name) {
+    items = await try2(() => eda.lib_Device.search(r.name, sys, undefined, undefined, 10, 1));
+  }
   const exact = (items || []).find((x) => String(x.name || '').toLowerCase() === String(r.name || '').toLowerCase());
   const d = exact || (items && items[0]) || null;
-  if (!d) { out.push({ key: r.key, error: 'not found', name: r.name || r.lcsc }); continue; }
+  if (!d || (wantLcsc && lcscOf(d) && lcscOf(d) !== wantLcsc)) {
+    out.push({ key: r.key, error: wantLcsc ? ('lcsc not found or mismatched: ' + wantLcsc) : 'not found', name: r.name || r.lcsc });
+    continue;
+  }
   const symUuid = (d.symbol && d.symbol.uuid) || d.symbolUuid;
   const fpUuid = (d.footprint && d.footprint.uuid) || d.footprintUuid;
   const sym = symUuid ? await try2(() => eda.lib_Symbol.getGeometry(symUuid, sys, r.subPartName)) : null;
@@ -886,8 +907,14 @@ function schDrc(projectDir, opts) {
 const SCH_DRC = `
 ${READY_HELPER}
 const pages = await pagesOf();
+const validPages = (Array.isArray(pages) ? pages : []).filter((p) => p && typeof p.uuid === 'string' && p.uuid.length > 0);
+if (!validPages.length) return { error: 'schematic pages unavailable (no valid page uuid)' };
 let firstTab;
-for (const p of pages) {
+// EasyEDA Pro V4.1+ sch_Drc.check(true, false, true) runs project-wide across all schematic sheets
+// once any schematic tab is active. For large multi-page schematics (>10 pages), opening every single
+// page sequentially can take >4 minutes and trigger timeout/empty-page races; open page 0 directly.
+const pagesToOpen = validPages.length <= 10 ? validPages : [validPages[0]];
+for (const p of pagesToOpen) {
   const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
   if (!firstTab && tab) firstTab = tab;
   await new Promise((r) => setTimeout(r, 300));
@@ -896,7 +923,7 @@ let raw;
 for (let attempt = 0; attempt < 4; attempt += 1) {
   const activate = typeof eda.dmt_EditorControl.activateDocument === 'function';
   if (!firstTab || !activate || !await eda.dmt_EditorControl.activateDocument(firstTab)) {
-    firstTab = await eda.dmt_EditorControl.openDocument(pages[0].uuid);
+    firstTab = await eda.dmt_EditorControl.openDocument(validPages[0].uuid);
     if (firstTab && activate) await eda.dmt_EditorControl.activateDocument(firstTab);
   }
   await new Promise((r) => setTimeout(r, 900 + attempt * 500));

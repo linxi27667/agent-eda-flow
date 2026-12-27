@@ -1,19 +1,21 @@
 # AgentEDA-Flow（`agent-eda-flow`）
 
+**画板从 [Agent 自主绘改](docs/AGENT_DRAWING.md) 开始。** 先追实际引脚，再由 Agent 指定位置、折点和过孔。以下历版案例和功能列表作为兼容资料，不用自动布局、寻路、布线和优化代画。
+
 > **先看检查范围。** `review` 汇总设计检查和四阶签核。`auto-layout` 只说明布局布线，`workflow-check` 只说明进度。`tapeout-signoff --require-full-fab` 缺证据返回 `2`，发现硬错误返回 `1`。离线通过和 SPICE 文件生成都不提供投板授权。外部光绘检查需安装 `geometry`。见 [W2 实铜验证和局部对照图](docs/W02_ARTWORK_LVS.md) 与 [W0、W1 基线](docs/W01_VERIFICATION.md)。 [W3 原生制造包与放行复核](docs/W03_NATIVE_VERIFICATION.md)、[W4 有指标 SPICE 仿真](docs/W04_SPICE_VERIFICATION.md)、[W5 多候选优化对照](docs/W05_CANDIDATE_OPTIMIZER.md) 与 [W6 可复用模块契约](docs/W06_MODULE_CONTRACTS.md) 分别记录原生包、仿真、候选优化与模块契约验收。
 
-> 参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（CLI / SDK / MCP）** ｜ 协议：**MIT 开源**  
+> 参赛话题：**`#嘉立创EDA AI生态热身赛`** ｜ 赛道：**工具生态赛道（CLI / SDK / MCP）** ｜ 协议：**MIT 开源**
 > **在线交互展台**：[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)（`agent-eda showcase` 生成）｜ 英文文档见 [README_EN.md](README_EN.md) ｜ 立项目标逐项验收见 [ACCEPTANCE.md](ACCEPTANCE.md) ｜ 多模型兼容实测台账见 [evals/RESULTS.md](evals/RESULTS.md)
 
 [![CI](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/linxi27667/agent-eda-flow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![EasyEDA eprj3](https://img.shields.io/badge/EasyEDA_Pro-.eprj3_v2.2.11-0066FF.svg)](vendor/easyeda-eprj3)
-[![MCP Server](https://img.shields.io/badge/MCP-53_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
+[![MCP Server](https://img.shields.io/badge/MCP-45_Tools-0F766E.svg)](src/agent_eda_flow/mcp_server.py)
 
 > **所有 AI Agent 进仓先读**：[`AGENTS.md`](AGENTS.md) ｜ **设计契约**：[`DESIGN.md`](DESIGN.md) ｜ **全链路路径图与源码编码地图**：[`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md) ｜ **或直接调用 `uv run agent-eda roadmap` / MCP `eda_get_roadmap`**
 
-**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的全流程硬件工程、物理验证 MCP 平台与专业版伴生扩展（`v3.9.1 + W0–W6` 物理签核升级 · 协议基线 `v2.0.0` · 50 CLI / 53 MCP + `v3.9.0` `.eext` 伴生扩展）：**
+**面向 AI Agent 与嘉立创 EDA 专业版（`.eprj3` / `.epro2`）的新一代 Agent 自主画板底座、物理验证 MCP 平台与专业版伴生扩展（协议基线 `v2.0.0` · `45` 现役 MCP 工具 + `.eext` 伴生扩展；历史 12 个废弃自动布局/布线/寻优求解器已物理移除）：**
 - **统一三态裁决与真实实铜签核（W0–W3）**：全入口统一 `PASS / FAIL / UNMEASURED`（退出码 `0 / 1 / 2`）与输入哈希证据链，离线通过绝不授予投板放行权限；可选 `geometry`（Shapely）后端按序矢量重建 RS-274X 铜区/极性清除/补画与 Excellon 镀/非镀孔连通，实现独立实铜 LVS、原生 4L/6L 制造包批次防篡改校验与参考面回流缺口审计；
 - **受控 SPICE 数值验收、多候选优化与模块契约（W4–W6）**：隔离批处理 `ngspice` 仿真（防旧输出复用、严格数值/单位核对、负载对照与最坏情况/蒙特卡洛容差扫描）；基于独立验证计划与词典序不可变约束的隔离多候选布局布线优化（`auto-layout --optimize-candidates`）；以及电源、数字接口、模拟通道与精确二部图同构重复通道四类可复用模块契约（联动 `audit` / `diff` / `ECO.md`）；
 - **自适应 A4/A3 零重叠原理图与双裸片/工业宏布局引擎（`v3.0–v3.9.1`）**：默认启用实时 `SYS_LIB` 真符号/真封装 + `112/112` 实核器件库，支持 `preset="carbon"` / `paper="A4-A3"` 自动选纸与全局 `ATTR` 零碰撞自愈；PCB 侧内置工业 PLC 8 区与双裸片 SoC 6 区宏布局、`STM32H743ZIT6` 6 层全链路与 `PinMux` 冲突自愈；在线展台（[linxi27667.github.io/agent-eda-flow](https://linxi27667.github.io/agent-eda-flow/)）主台展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 `4` 层量产工业板）；
@@ -24,40 +26,23 @@
 
 ---
 
-## 零、全链路路径总图与代码结构地图（Agent 编码与画板第一入口）
+## 零、绘改入口与代码地图
 
-> 完整模块分层、常见改码对照表与双模式细节见 [`docs/AGENT_PATH_MAP.md`](docs/AGENT_PATH_MAP.md)。
-
-```mermaid
-flowchart TD
-    A[AI Agent 接手任务<br/>调 agent-eda roadmap --path PROJ / workflow-check] --> B{有无知识库?}
-    B -- 有知识库 --> KB[读知识库 + skills/agent-eda-flow/SKILL.md<br/>与 16 篇实战手册]
-    B -- 无知识库 --> NO_KB[全权按本项目 AGENTS.md + docs/AGENT_PATH_MAP.md<br/>+ design-spec.md / board-plan.json]
-    KB --> C{先查项目进度?}
-    NO_KB --> C
-    C -- 从零开始 --> P0[Phase 0 · 查脚与叠层<br/>init / spec-check / lcsc-pins / impedance] --> P1[Phase 1 · 先画原理图与自愈<br/>sch-build -> pinmux-check/audit/physics -> sch-patch -> sch-drc]
-    C -- 已有原理图 --> R1[读现有原理图并只读体检<br/>pinmux-check / audit / physics -> 直接画板!]
-    C -- 已有半成品PCB --> RS[按 recommended_next_command 直入当前阶段]
-    P1 --> P2
-    R1 --> P2
-    RS --> P2
-    P2[Phase 2 · 再根据规则 Layout<br/>plan-init -> pin-swap -> board-plan -> pcb-place --plan -> crystal-macro/clone -> keepout-gen<br/>⛔ 严禁嘉立创自带自动布局]
-    P2 --> P3[Phase 3 · 再根据规则布线<br/>route-plan -> pcb-route --engine builtin / freerouting / hybrid<br/>前置内电扇出 + 逃逸 + PathFinder + 7.5mil救援 + 135°等长<br/>⛔ 严禁嘉立创自带自动布线]
-    P3 --> P4[Phase 4 · 再摆放丝印<br/>pcb-silk --style on-body-tight<br/>避焊盘/过孔/铣槽/本体 · Rule#7禁骑邻头 · Rule#8 >=5mil]
-    P4 --> P5[Phase 5 · 最后再 Layout 终调、铺铜与签核<br/>review/lens/signoff 复查 -> 局部微调Layout与重排丝印 -> pcb-pour/ground-stitch -> 原生pcb-drc -> tapeout-signoff -> C11 handoff]
-```
+| 目标 | 入口 | 源码 |
+| --- | --- | --- |
+| 追引脚、跨网串联与支路 | `signal --path INPUT --pin REF.PIN` | `signal_trace.py` |
+| 探原理图脚尖，手工落笔 | `draw-sch --design design.json --geometry` 或 `--out NEW` | `manual_design.py` |
+| 手工移动、转角、线段、通孔与分色 | `draw-pcb --path SRC --patch actions.json --out NEW` | `manual_design.py`、`pcb_writer.py` |
 
 ### 源码 6 阶段模块路由（给修改/扩展本仓代码的 Agent 看）
 
 | 所属阶段 | 源码路径（`src/agent_eda_flow/`） | 负责什么 |
 | :--- | :--- | :--- |
-| **总入口与路线图** | `cli.py`（50 命令）、`mcp_server.py`（53 工具含 `eda_get_roadmap`、`eda_client_project`、`eda_client_open`、`eda_generate_showcase`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装、工作区建档发布、静态展台生成与阶段导航 |
+| **总入口与路线图** | `cli.py`、`mcp_server.py`（45 现役工具，含首推 `eda_signal` / `eda_draw_sch` / `eda_draw_pcb` 及 `eda_get_roadmap`、`eda_client_project`、`eda_client_open`、`eda_generate_showcase`）、`mcp_installer.py` | CLI/MCP 分发、多宿主安装、工作区建档发布、静态展台生成与阶段导航 |
 | **Phase 0 · 查脚与叠层** | `env_paths.py`、`spec_gate.py`、`parts_catalog.py`、`eda_client_bridge.py`、`si_pi_engine.py` | 五表冻结、真引脚/自动补水（**禁用 client 自动布线**）、17 套叠层阻抗 |
 | **Phase 1 · 先画原理图** | `sch_builder.py`、`carbon_decomposer.py`、`carbon_topologies.py`、`sch_topology_layout.py`、`sch_engine.py`、`power_graph.py`、`blocks.py`、`mcu_pinmux_validator.py`、`audit.py`、`physics_solver.py`、`spice_gen.py`、`spice_verify.py`、`module_contracts.py`、`live_sch_sdk.py`、`lib_builder.py` | 自适应 A4/A3 零重叠 Carbon 原理图、零漂移 ECO、24 积木（112 颗 `SYS_LIB` 实核）、封装感知 PinMux 自愈、$g_{m,\text{crit}}$/LDO 物理检查、受控 `ngspice` 数值仿真与容差扫描（W4）、四类可复用模块契约与图同构检查（W6） |
-| **Phase 2 · 规则 Layout** | `board_plan.py`、`pin_swap.py`、`workflow_compiler.py`、`pcb_placer.py`、`pcb_macros.py`、`candidate_optimizer.py` | 工业 PLC 8 区 & 双裸片多核 SoC 6 区自动宏布局、非对称封装零出板钳位、`proximity`/`VCAP` 强制紧贴、晶振夹心、同构克隆、四层禁布与铣槽、隔离多候选优化与漂移回退（W5） |
-| **Phase 3 · 规则布线** | `pcb_router.py`、`specctra_dsn.py` | 前置腹底扇出、PAVA 逃逸、早停 PathFinder、`7.5 mil` 救援、`135°` 差分等长、`Freerouting` |
-| **Phase 4 · 摆放丝印** | `pcb_placer.py`（`solve_pcb_silkscreen`）、`signoff_engine.py`（`audit_silkscreen_quality`） | 避过孔/避本体/防骑邻头丝印编排与 `Gate S4.7` 审计 |
-| **Phase 5 · 终调/铺铜/签核** | `verdict.py`、`evidence.py`、`gerber_ir.py`、`drill_ir.py`、`copper_geometry.py`、`artwork_lvs.py`、`native_batch.py`、`plane_verification.py`、`auto_layout.py`、`review_runner.py`、`quality_gate.py`、`pcb_audit.py`、`signoff_engine.py`、`tapeout_signoff.py`、`native_board.py`、`lens.py`、`ibom.py`、`diff_engine.py`、`handoff.py` | 统一三态裁决与证据链（W1）、RS-274X/Excellon 实铜矢量 LVS（W2）、原生 4L/6L 制造包与参考面核查（W3）、四层 `POUR` 缝合地孔、原生 `pcb-drc`、模块变更影响 ECO 与 C11 固件交接 |
+| **Phase 2–4 · Agent 自主 PCB 落笔与度量化检查** | `manual_design.py`、`signal_trace.py`、`board_plan.py`、`pcb_macros.py`、`pcb_metrics.py`、`board_views.py`、`pcb_inspector.py`、`workflow_compiler.py` | Agent 显式坐标/走线/过孔/铺铜/禁布/板槽/板框/丝印落笔（`draw-pcb`）、写后重开回读、纯只读几何/时延/差分/EMC 指标与同构克隆（历史自动布局/布线/扇出/寻优模块已物理移除） |
+| **Phase 5 · 审计与签核** | `verdict.py`、`evidence.py`、`gerber_ir.py`、`drill_ir.py`、`copper_geometry.py`、`artwork_lvs.py`、`native_batch.py`、`plane_verification.py`、`review_runner.py`、`quality_gate.py`、`pcb_audit.py`、`signoff_engine.py`、`tapeout_signoff.py`、`native_board.py`、`lens.py`、`ibom.py`、`diff_engine.py`、`handoff.py` | 统一三态裁决与证据链（W1）、RS-274X/Excellon 实铜矢量 LVS（W2）、原生 4L/6L 制造包与参考面核查（W3）、缝合地孔、原生 `pcb-drc`、模块变更影响 ECO 与 C11 固件交接 |
 | **专业版伴生扩展（`.eext`）** | [`extension/`](extension/README.md)、[`scripts/build_extension.py`](scripts/build_extension.py) | 零外部权限、零 CDN 嘉立创专业版伴生扩展（17 叠层阻抗/IPC-2152 速算、基础库省费定位、PCB 轻量 DFM、签核报告点击定位），与 Python 单源同步 |
 | **底层 V4 数据读写** | `eprj3_parser.py`、`pcb_writer.py`、`eprj3_bridge.py`、`bom_optimizer.py` | 无依赖解析与事务写回 `.eprj3` / `.epro2` |
 
@@ -76,7 +61,7 @@ cd agent-eda-flow
 uv sync --extra dev
 # 或：pip install -e ".[dev]"
 
-# 3. 体检环境、查看 Agent 6 阶段路径图、查真引脚并确认 50 CLI / 53 MCP 就绪
+# 3. 体检环境、查看 Agent 路径图、查真引脚并确认 45 现役 MCP 工具就绪
 uv run agent-eda roadmap
 uv run agent-eda detect
 uv run agent-eda parts --query "STM32H750"
@@ -188,7 +173,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 
 ---
 
-## 三、核心架构与 50 CLI / 53 MCP 能力总览（按 6 阶段顺序）
+## 三、核心架构与 45 现役 MCP 能力总览
 
 | 核心引擎 / 命令 | 所属阶段与解决的硬件工程痛点 |
 | :--- | :--- |
@@ -199,7 +184,7 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **`workflow-check` / `plan-init`** (`v0.9.0`–`v1.0.0`) | 11 阶全栈（原理图→PCB→光绘签核）弱模型防呆状态机门禁（拦截跳步与反向晶振残桩，直出下一条确定性 CLI）+ 图着色同构多通道自动识别、人工黄金种子识别、对称巴伦/干接点交叉检测与二维 ASCII 宏观分区表 |
 | **`clone-channels` / `crystal-macro`** (`v0.9.0` 新增) | 第 0 路黄金种子微布局与**手布工整铜皮/过孔**一键克隆至 `1×N / N×1 / 2×3` 阵列（自动跨网映射）+ ST `AN2867` 晶振对向内信号外地直穿夹心宏（`IC -> C_L1/C_L2 -> X`）与 `10 mil` `45°` `L1` 零残桩走线 |
 | **`keepout-gen` / `route-plan`** (`v0.9.0` 新增) | 四层 `AN2867`（整簇包络）/`SLVA477`（内缩腹底）/`RJ45`/`220VAC` 禁布区 + 分段带加强筋/L 型 `1.60 mm` 物理铣槽（严保实心 `L2_GND`）+ 6 波次人机协同锁定布线流水线 |
-| **`auto-layout`** (`eda_auto_layout`, W5) | 一键闭环编译器：叠层 SI 反演 → 引脚旋转 SA 布局 + 共线 TVS → Steiner/Freerouting 布线 + 135° 差分等长 → 铺铜 → 丝印 → 10 门禁 + 官方 DRC；支持 `--optimize-candidates` 与 `--verification-plan` 隔离多候选词典序选优、不可变约束守卫、重放校验与源工程漂移中止 |
+| **`signal` / `draw-sch` / `draw-pcb`** (`eda_signal` / `eda_draw_sch` / `eda_draw_pcb`) | **新一代 Agent 自主画板主链路**：`signal` 跨串联/支路读板追网与定位视图；`draw-sch` / `draw-pcb` 严格执行 Agent 显式坐标、走线、过孔、铺铜、禁布区、挖空、板框与丝印落笔并重开回读；历史 `pcb-place` / `pcb-route` / `auto-layout` 自动求解器已按宪章物理移除（调用即退出码 `2` 拒跑） |
 | **`tapeout-signoff`** (`eda_tapeout_signoff`, W1–W3) | 默认 `S2.5` 设计级近似连通检查；提供外部制造包时通过 `geometry` 按序重建 RS-274X 区域/清除/补画与 Excellon 孔壁连通做实铜 LVS，缺后端或未支持图元显式返 `UNMEASURED`。支持 `--native-batch`、`--plane-plan` 与 `--release-check`（批次防篡改、参考面回流缺口与外部受控审批隔离），统一 `PASS=0/FAIL=1/UNMEASURED=2` |
 | **`lens` / `review --html`** (`eda_render_lens`, `v0.8.0`–`v0.9.0`) | 局部视觉显微接触表 SVG（支持 `--focus-group crystals` 晶振整簇+紫色禁布区+青色铣槽切片、底层自动镜像 `BOT (MIRRORED)`、`1.0 mm` 比例尺、`+3 mil` 阻焊环）+ 零 CDN 单页签核工作台 HTML |
 | **`signoff` / `ground-stitch`** (`v0.6.0`–`v0.8.0`) | 六重量产物理签核（50Ω RF 零残桩、3W 平行串扰、嘉立创免费过孔与绿油桥、6 项丝印审计、`0-via` 浮空铺铜、**高速线跨参考面分割槽回流断裂与 IC 去耦回路 `Gate S6`**）+ 一键 `24.2/12.1 mil` 缝合地孔 + L1～L4 四联逐层 SVG |
@@ -209,13 +194,13 @@ uv run agent-eda tapeout-signoff --path examples/case1-555-typec-breath-led/boar
 | **`pcb-pour` / `ground-stitch` / `review` / `signoff`** | **`Phase 5` 最后再 Layout 终调、铺铜与签核**：结合 `review` / `lens` 体检微调布局与重排丝印，生成四层 `POUR` 与 `24.2/12.1 mil` 缝合地孔，通过六重物理签核与原生 `pcb-drc` |
 | **`review` / `audit` / `physics` / `bom-optimize`** | 单次解析 `<1s` 全栈体检：网表防呆、跨 `0Ω/电感/磁珠/保险丝` 四阶轨压传播与电容耐压/Type-C `CC 5.1kΩ` 反向物理验算、**`audit --module-contracts` 四类可复用模块契约（含精确图同构重复通道，W6）**、嘉立创基础库省 `¥20/种` 优化与一键购物车 CSV（`--cart-csv`） |
 | **`pcb-audit` / `ibom` / `diff` / `spice` / `handoff`** | 10 门禁编号红圈 SVG、零 CDN 交互式 `ibom.html`、带高危风险分级与模块契约变更影响的 `ECO.md` 改版 Diff（`diff --module-contracts`）、**`spice --verify-spec` 受控 `ngspice` 数值断言/负载对照/角点与蒙特卡洛容差扫描（W4）**、**C/`.ioc` 双向固件引脚契约与 `BOARD_PINS_SPEC_SHA256` 防漂移反向校验**（`--verify-firmware`）、I2C 上拉/地址译码与机械包络辅助 `export_mechanical_envelope` |
-| **`mcp` / `mcp-install`**（53 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy、Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
+| **`mcp` / `mcp-install`**（45 工具 JSON-RPC stdio） | 一键原子挂载 WorkBuddy、Antigravity、Claude Code、Codex、Cursor 及嘉立创专用 Agent，实现多模型厂商同任务卡协同 |
 
 ---
 
 ## 四、MCP 一键接入与多模型同任务卡实测
 
-### 1. 一键安全配置（推荐）或手动启动 53 工具 stdio MCP Server
+### 1. 一键安全配置（推荐）或手动启动 45 工具 stdio MCP Server
 
 ```bash
 # 一键原子合并配置（保留原有 MCP 服务；支持 workbuddy / cursor / claude / codex / antigravity / all）
@@ -242,7 +227,7 @@ uv run agent-eda mcp-install --client cursor --dry-run
 - 在线交互展台（[`agent-eda showcase`](https://linxi27667.github.io/agent-eda-flow/)）：当前聚焦展示由 `Google Gemini (Carbon)` 主导设计的 `IndCtrl-F407-4G`（`454` 器件 4L 量产工业控制板）实机检验台与光绘/BOM/CPL 制板包。
 
 ```bash
-# 离线验证 53 工具 stdio MCP 契约与标准任务卡（免 API Key）
+# 离线验证 45 工具 stdio MCP 契约与标准任务卡（免 API Key）
 uv run python evals/multi_model_bench.py --mode deterministic-mcp --save
 
 # 运行任意 OpenAI 兼容 / Anthropic / Gemini 模型厂商实测（Key 仅从环境变量读取）

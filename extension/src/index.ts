@@ -157,8 +157,8 @@ export async function about(): Promise<void> {
     "Author: Jeason Liu · GitHub: @linxi27667",
     "GitHub: https://github.com/linxi27667/agent-eda-flow",
     "",
-    "• 纯离线零权限硬件工具箱（默认即用，无需 Python/API Key）：一键体检标红与修收费微孔/倒置丝印、22 套叠层阻抗写规则、避障地孔/禁铺区/排针标脚、原理图防呆与 board_pins.h 导出，支持全操作回退。",
-    "• 可选本机引擎桥接（仅回环 127.0.0.1 + X-AEF-Token）：立创官方库 1 秒直连反向 RPC 加速桥、双向 .epro2 同步、53 工具引擎 P1–P15 深度体检与 4 层规则 PCB 流水线（禁用原生自动布线与盲猜手绘）。",
+    "• 纯离线零权限硬件工具箱（默认即用，无需 Python/API Key）：画布选中件透视、一键体检标红与微孔/丝印安全修复、22 套叠层阻抗写规则、避障地孔/禁铺区/排针标脚、原理图防呆与 board_pins.h 导出，支持全操作回退。",
+    "• 可选本机引擎桥接（仅回环 127.0.0.1 + X-AEF-Token）：立创官方库 1 秒直连反向 RPC 加速桥、双向 .epro2 副本同步与 P1–P18 深度体检；配合 signal / draw-sch / draw-pcb 自主绘改（严禁自动布局、自动布线与盲猜手绘）。",
   ].join("\n");
   if (typeof eda !== "undefined" && eda.sys_Dialog?.showInformationMessage) {
     eda.sys_Dialog.showInformationMessage(msg, "关于 AgentEDA-Flow 硬件工具箱与引擎桥");

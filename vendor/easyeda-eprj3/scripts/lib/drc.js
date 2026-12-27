@@ -462,7 +462,7 @@ function runDrc(file, opts) {
         // inline `{auto:...}` / hand-written footprints made that reachable.
         if (a.net && b.net && a.net !== b.net && G.rectsOverlap(a.rect, b.rect)) {
           add('D001', `pads ${a.ref}.${a.num} (${a.net}) and ${a.ref}.${b.num} (${b.net}) overlap — the land pattern shorts the two nets`, {
-            a: a.net, b: b.net, at: [Math.round((a.rect.x1 + a.rect.x2) / 2), Math.round((a.rect.y1 + a.rect.y2) / 2)],
+            a: a.net, b: b.net, gapMil: 0, at: [Math.round((a.rect.x1 + a.rect.x2) / 2), Math.round((a.rect.y1 + a.rect.y2) / 2)],
             fix: `fix the land pattern of ${a.ref} in parts[].footprint — its own pads must not touch across nets`
           });
         }
@@ -478,7 +478,7 @@ function runDrc(file, opts) {
         const lb = b.kind === 'pad' ? `pad ${b.ref}.${b.num}` : b.kind;
         const mid = { x: (a.rect.x1 + a.rect.x2) / 2, y: (a.rect.y1 + a.rect.y2) / 2 };
         add('D001', `${la} (${a.net}) is ${gap.toFixed(1)} mil from ${lb} (${b.net}) at [${mid.x.toFixed(0)},${mid.y.toFixed(0)}] — min ${rules.clearance}`, {
-          a: a.net, b: b.net, at: [Math.round(mid.x), Math.round(mid.y)],
+          a: a.net, b: b.net, gapMil: gap, at: [Math.round(mid.x), Math.round(mid.y)],
           fix: `space is tight: move the parts with pcb.place, reroute the segment in pcb.tracks, enlarge board.width/height in design.json, or lower pcb.rules.clearance for fine-pitch parts`
         });
       }

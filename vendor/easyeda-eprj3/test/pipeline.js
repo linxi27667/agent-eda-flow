@@ -64,7 +64,7 @@ try {
   // a one-mil miss must fail BEFORE writing, name the pin tip and the nearest
   // wire endpoint, and point at sch.wires (not at parts[].pins)
   const offPin = run('wire-off-pin', (d) => { d.sch.wires[0].points[0] = [321, 300]; }, [], 1);
-  assert.match(offPin.stderr, /pin R1\.2 \(net "LINK"\).*321,300.*1\.0 mil/);
+  assert.match(offPin.stderr, /pin R1\.2 \(net "LINK"\).*321,300.*1\.0 sheet units/);
   assert.match(offPin.stderr, /sch\.wires/);
   assert.doesNotMatch(offPin.stderr, /parts\[\]\.pins/);
   assert(!fs.existsSync(offPin.dir));

@@ -12,7 +12,6 @@ from shapely.geometry import GeometryCollection, LineString, Point, Polygon, box
 
 from agent_eda_flow import copper_geometry
 from agent_eda_flow.artwork_lvs import inspect as lvs_inspect
-from agent_eda_flow.board_plan import Anchor, BoardPlan, Fabrication, Proximity, Source
 from agent_eda_flow.eprj3_parser import (
     ParsedPcb,
     PcbComponent,
@@ -22,11 +21,6 @@ from agent_eda_flow.eprj3_parser import (
 )
 from agent_eda_flow.gerber_ir import parse_rs274x_gerber
 from agent_eda_flow.pcb_inspector import inspect_pcb_spatial
-from agent_eda_flow.pcb_placer import (
-    auto_place_pcb,
-    discover_crystal_clusters,
-    solve_an2867_crystal_sandwich,
-)
 from agent_eda_flow.pcb_writer import (
     PcbPatch,
     TrackSpec,
@@ -399,49 +393,6 @@ def _make_bga_dual_xtal_pcb() -> ParsedPcb:
         poured_count=0,
         silk_texts=[],
     )
-
-
-def test_pp14_bga_crystal_centroid_quadrant_and_custom_geometry_corridor() -> None:
-    pcb = _make_bga_dual_xtal_pcb()
-    clusters = {cl["xtal"]: cl for cl in discover_crystal_clusters(pcb)}
-    ic_pose = (1500.0, 1000.0, 0.0, 1)
-
-    p24 = solve_an2867_crystal_sandwich(pcb, clusters["X1"], ic_pose, (60.0, 60.0, 2940.0, 2140.0))
-    p32 = solve_an2867_crystal_sandwich(pcb, clusters["X2"], ic_pose, (60.0, 60.0, 2940.0, 2140.0))
-    # X1 (A15/B15 radial WEST pair) must sit WEST of U1 (x < 1280)
-    assert p24["X1"][0] < 1250.0
-    assert abs(p24["X1"][1] - 1080.0) < 40.0
-    # X2 (D15/D16 vertical NORTH pair) must sit NORTH of U1 (y > 1250)
-    assert p32["X2"][1] > 1250.0
-    assert abs(p32["X2"][0] - 1405.0) < 40.0
-
-    # Even with allow_custom_crystal_geometry=True and X1/C44/C45 anchored, unanchored R3 must be
-    # kept OUTSIDE the corridor between C44/C45 and U1.A15/B15!
-    src = Source("https://example.com", "sec", "basis")
-    fab = Fabrication(3.5, 3.5, 15.0, 8.0, 10.0, 3.0, src)
-    plan = BoardPlan(
-        stackup="JLC08161H-3313",
-        fabrication=fab,
-        anchors=(
-            Anchor("U1", 1500.0, 1000.0, 0),
-            Anchor("X1", 1000.0, 1080.0, 0),
-            Anchor("C44", 1160.0, 1030.0, 0),
-            Anchor("C45", 1160.0, 1130.0, 0),
-            Anchor("X2", 1405.0, 1480.0, 0),
-            Anchor("C46", 1345.0, 1340.0, 0),
-            Anchor("C47", 1465.0, 1340.0, 0),
-        ),
-        proximity=(Proximity("C44.1", "X1.1", 260.0, src),),
-        nets=(),
-        allow_custom_crystal_geometry=True,
-    )
-    placed = auto_place_pcb(pcb, board_plan=plan, iterations=60)
-    r3 = placed["placements"]["R3"]
-    # Corridor spans x in [1125, 1321], y in [1015, 1145] (padded)
-    inside_corridor = (1125.0 < r3.x + 35.0 and r3.x - 35.0 < 1321.0) and (
-        1015.0 < r3.y + 15.0 and r3.y - 15.0 < 1145.0
-    )
-    assert not inside_corridor, f"R3 intruded into X1 crystal corridor at ({r3.x}, {r3.y})"
 
 
 # ---------------------------------------------------------------------------

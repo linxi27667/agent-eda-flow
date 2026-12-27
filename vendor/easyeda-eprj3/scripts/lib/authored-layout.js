@@ -6,7 +6,7 @@ const D = require('./design');
 const P = require('./parts');
 const isNC = (net) => D.NC_NET.test(net || '');
 const own = (obj, key) => Object.hasOwn(obj, key);
-const fail = (message) => { throw new D.DesignError(`${message} — supply or correct the AI layout (docs/ai-layout.md)`); };
+const fail = (message) => { throw new D.DesignError(`${message} — supply or correct the AI layout (docs/AGENT_DRAWING.md)`); };
 // Sheet coordinates are authored as literals and pin tips are rounded to 0.001,
 // so "the same point" means within that grid — stricter than the client's
 // exact equality would only produce messages nobody can satisfy.
@@ -201,7 +201,7 @@ function schematic(design, lib) {
     const why = mid
       ? `the tip lands on the middle of net "${mid.net}"'s wire — split that segment at ${p.x},${p.y} in sch.wires`
       : near
-        ? `no wire ends there; the nearest endpoint ${near.x},${near.y} is ${near.d.toFixed(1)} mil away — add [${p.x},${p.y}] to the points of net "${p.net}" in sch.wires`
+        ? `no wire ends there; the nearest endpoint ${near.x},${near.y} is ${near.d.toFixed(1)} sheet units away — add [${p.x},${p.y}] to the points of net "${p.net}" in sch.wires`
         : `no wire on sheet ${p.sheet} — add a segment ending at [${p.x},${p.y}] to net "${p.net}" in sch.wires`;
     problems.push(`pin ${p.ref}.${p.num} (net "${p.net}") at ${p.x},${p.y}: ${why}`);
   }
@@ -211,7 +211,7 @@ function schematic(design, lib) {
     const near = nearestEndpoint(segs, t.x, t.y);
     const kind = t.kind === 'up' || t.kind === 'down' ? 'power flag' : 'net port';
     problems.push(`${kind} "${t.net}" at ${t.x},${t.y} (sheet ${t.sheet}) is not on a wire endpoint`
-      + (near ? `; the nearest endpoint ${near.x},${near.y} is ${near.d.toFixed(1)} mil away` : '; add a wire ending there'));
+      + (near ? `; the nearest endpoint ${near.x},${near.y} is ${near.d.toFixed(1)} sheet units away` : '; add a wire ending there'));
   }
   const pinSheets = new Map();
   for (const p of pins) {

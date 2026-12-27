@@ -228,7 +228,7 @@ def test_engineering_score_reopens_faulty_output(tmp_path, monkeypatch):
     text = " ".join(task["answer_checks"])
     monkeypatch.setattr(bench, "REPO_ROOT", tmp_path)
     assert bench._score_task(task, called, text)["engineering"]["exit_code"] == 2
-    shutil.copytree(CASE2 / "faulty_board", tmp_path / "out/eval_t1_routed")
+    shutil.copytree(CASE2 / "faulty_board", tmp_path / "out/eval_t1_authored")
     shutil.copytree(
         "examples/case1-555-typec-breath-led/board_eprj3",
         tmp_path / "examples/case1-555-typec-breath-led/board_eprj3",

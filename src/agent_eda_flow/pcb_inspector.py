@@ -21,11 +21,16 @@ from typing import Any
 
 from .eprj3_parser import (
     ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    RawDoc,
     active_copper_layers,
     inset_board_polygon,
     load_project_docs,
+    parse_path_points,
     parse_pcb_from_docs,
     point_in_polygon,
+    points_bbox,
 )
 from .pcb_writer import PourSpec
 from .signoff_engine import HIGH_SPEED_NET_RE, analyze_poured_islands_and_stitching
@@ -1814,13 +1819,13 @@ def inspect_pcb_spatial(
         }
 
     if v == "timing":
-        from .hs_router import audit_pcb_timing_and_diff_pairs
+        from .pcb_metrics import audit_pcb_timing_and_diff_pairs
 
         return audit_pcb_timing_and_diff_pairs(pcb)
 
     if v == "aesthetics":
-        from .hs_router import audit_pcb_routing_aesthetics
         from .master_rules import score_master_taishan_aesthetics
+        from .pcb_metrics import audit_pcb_routing_aesthetics
 
         aes = _refine_aesthetics_for_bga_and_meanders(pcb, audit_pcb_routing_aesthetics(pcb))
         aes["master_taishan_score"] = score_master_taishan_aesthetics(pcb)
@@ -2111,6 +2116,886 @@ def _refine_aesthetics_for_bga_and_meanders(pcb: ParsedPcb, raw: dict[str, Any])
     }
     out["benchmark_reference"] = bench
     return out
+
+
+def extract_layer48_body_outlines_from_docs(
+    docs: Sequence[RawDoc],
+    pcb_title: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Extract true EasyEDA Pro Layer 48 (Component Shape / body outline) bboxes per placed designator.
+
+    Strictly reads ONLY `layerId == 48` primitives from each component's bound `FOOTPRINT` document.
+    Never substitutes copper pad bounding boxes or silkscreen (`layerId == 3`) as entity body outlines!
+    """
+    fp_l48_by_uuid: dict[str, dict[str, Any]] = {}
+    fp_l48_by_title: dict[str, dict[str, Any]] = {}
+
+    for d in docs:
+        if d.doc_type != "FOOTPRINT":
+            continue
+        meta_rec = d.records.get("META")
+        title = str(meta_rec[2].get("title") or "") if meta_rec else ""
+        origin_x = 0.0
+        origin_y = 0.0
+        l48_pts: list[tuple[float, float]] = []
+        l48_prim_count = 0
+
+        for _rid, (_seq, rtype, body) in d.records.items():
+            if rtype == "CANVAS":
+                origin_x = float(body.get("originX") or 0.0)
+                origin_y = float(body.get("originY") or 0.0)
+                continue
+            lid = int(body.get("layerId") or 0) if body.get("layerId") is not None else 0
+            if lid != 48:
+                continue
+            pts_here: list[tuple[float, float]] = []
+            if "path" in body and body.get("path") is not None:
+                pts_here.extend(parse_path_points(body.get("path")))
+            elif rtype == "LINE" and all(k in body for k in ("startX", "startY", "endX", "endY")):
+                pts_here.extend(
+                    [
+                        (float(body["startX"]), float(body["startY"])),
+                        (float(body["endX"]), float(body["endY"])),
+                    ]
+                )
+            elif rtype == "RECT" and all(k in body for k in ("x", "y", "width", "height")):
+                rx, ry = float(body["x"]), float(body["y"])
+                rw, rh = float(body["width"]), float(body["height"])
+                pts_here.extend([(rx, ry), (rx + rw, ry + rh)])
+            elif rtype == "CIRCLE" and "centerX" in body and "centerY" in body:
+                ccx, ccy = float(body["centerX"]), float(body["centerY"])
+                rr = float(body.get("radius") or (float(body.get("diameter") or 0.0) * 0.5))
+                if rr > 0.0:
+                    pts_here.extend([(ccx - rr, ccy - rr), (ccx + rr, ccy + rr)])
+            if pts_here:
+                l48_prim_count += 1
+                l48_pts.extend(pts_here)
+
+        if origin_x != 0.0 or origin_y != 0.0:
+            l48_pts = [(px - origin_x, py - origin_y) for px, py in l48_pts]
+
+        if l48_pts:
+            bb_mil = points_bbox(l48_pts)
+            entry = {
+                "footprint_uuid": d.uuid,
+                "footprint_name": title,
+                "has_layer48": True,
+                "layer48_primitives": l48_prim_count,
+                "local_bbox_mil": bb_mil,
+                "local_bbox_mm": tuple(round(v * MIL_TO_MM, 4) for v in bb_mil),
+                "width_mm": round((bb_mil[2] - bb_mil[0]) * MIL_TO_MM, 3),
+                "height_mm": round((bb_mil[3] - bb_mil[1]) * MIL_TO_MM, 3),
+                "source": "layer_48",
+            }
+        else:
+            entry = {
+                "footprint_uuid": d.uuid,
+                "footprint_name": title,
+                "has_layer48": False,
+                "layer48_primitives": 0,
+                "local_bbox_mil": None,
+                "local_bbox_mm": None,
+                "width_mm": None,
+                "height_mm": None,
+                "source": "MISSING_LAYER_48",
+            }
+        fp_l48_by_uuid[d.uuid] = entry
+        if title and title not in fp_l48_by_title:
+            fp_l48_by_title[title] = entry
+
+    pcb_docs = [d for d in docs if d.doc_type == "PCB"]
+    selected: RawDoc | None = None
+    if pcb_title:
+        for d in pcb_docs:
+            meta = d.records.get("META")
+            if meta and str(meta[2].get("title") or "") == pcb_title:
+                selected = d
+                break
+    if selected is None and pcb_docs:
+        selected = pcb_docs[0]
+
+    out: dict[str, dict[str, Any]] = {}
+    if selected is not None:
+        comp_ids: set[str] = set()
+        comp_attrs: dict[str, dict[str, str]] = collections.defaultdict(dict)
+        for rid, (_seq, rtype, body) in selected.records.items():
+            if rtype == "COMPONENT":
+                comp_ids.add(rid)
+            elif rtype == "ATTR":
+                pid = str(body.get("parentId") or "")
+                k = str(body.get("key") or "")
+                if pid and k:
+                    comp_attrs[pid][k] = str(body.get("value") or "")
+        for cid in comp_ids:
+            ca = comp_attrs.get(cid, {})
+            des = ca.get("Designator", "").strip() or cid
+            fp_uuid = ca.get("Footprint", "").strip()
+            info = fp_l48_by_uuid.get(fp_uuid)
+            if info is not None:
+                out[des] = dict(info)
+    # Also retain footprint-title fallback keys prefixed by `fp::`
+    for fp_title, info in fp_l48_by_title.items():
+        out.setdefault(f"fp::{fp_title}", dict(info))
+    return out
+
+
+def _normalize_outline_spec_mm(spec: Any, default_source: str = "reference") -> dict[str, Any] | None:
+    if spec is None:
+        return None
+    if isinstance(spec, (tuple, list)):
+        if len(spec) == 2:
+            w, h = float(spec[0]), float(spec[1])
+            return {
+                "width_mm": round(w, 3),
+                "height_mm": round(h, 3),
+                "local_bbox_mm": (-w * 0.5, -h * 0.5, w * 0.5, h * 0.5),
+                "source": default_source,
+                "expected_pad_count": None,
+            }
+        if len(spec) == 4:
+            x1, y1, x2, y2 = (float(v) for v in spec)
+            return {
+                "width_mm": round(x2 - x1, 3),
+                "height_mm": round(y2 - y1, 3),
+                "local_bbox_mm": (x1, y1, x2, y2),
+                "source": default_source,
+                "expected_pad_count": None,
+            }
+        return None
+    if isinstance(spec, dict):
+        src = str(spec.get("source") or default_source)
+        exp_pads = spec.get("pad_count") if spec.get("pad_count") is not None else spec.get("expected_pad_count")
+        if spec.get("local_bbox_mm") is not None and len(spec["local_bbox_mm"]) == 4:
+            x1, y1, x2, y2 = (float(v) for v in spec["local_bbox_mm"])
+            return {
+                "width_mm": round(x2 - x1, 3),
+                "height_mm": round(y2 - y1, 3),
+                "local_bbox_mm": (x1, y1, x2, y2),
+                "source": src,
+                "expected_pad_count": int(exp_pads) if exp_pads is not None else None,
+            }
+        if spec.get("bbox_mm") is not None and len(spec["bbox_mm"]) == 4:
+            x1, y1, x2, y2 = (float(v) for v in spec["bbox_mm"])
+            return {
+                "width_mm": round(x2 - x1, 3),
+                "height_mm": round(y2 - y1, 3),
+                "local_bbox_mm": (x1, y1, x2, y2),
+                "source": src,
+                "expected_pad_count": int(exp_pads) if exp_pads is not None else None,
+            }
+        w_val = spec.get("width_mm", spec.get("w_mm", spec.get("x_mm")))
+        h_val = spec.get("height_mm", spec.get("h_mm", spec.get("y_mm")))
+        if w_val is not None and h_val is not None:
+            w, h = float(w_val), float(h_val)
+            return {
+                "width_mm": round(w, 3),
+                "height_mm": round(h, 3),
+                "local_bbox_mm": (-w * 0.5, -h * 0.5, w * 0.5, h * 0.5),
+                "source": src,
+                "expected_pad_count": int(exp_pads) if exp_pads is not None else None,
+            }
+    return None
+
+
+def _world_to_comp_local_mm(comp: PcbComponent, wx_mil: float, wy_mil: float) -> tuple[float, float]:
+    """Transform a board-space mil coordinate into `comp`'s local mm coordinate frame (undoing angle & Bottom mirror)."""
+    dx_mm = (wx_mil - comp.x) * MIL_TO_MM
+    dy_mm = (wy_mil - comp.y) * MIL_TO_MM
+    rad = math.radians(-comp.angle)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    lx = dx_mm * cos_a - dy_mm * sin_a
+    ly = dx_mm * sin_a + dy_mm * cos_a
+    if comp.layer_id == 2:
+        ly = -ly
+    return lx, ly
+
+
+def audit_footprint_body_discrepancies(
+    pcb: ParsedPcb,
+    reference_outlines: dict[str, Any],
+    *,
+    docs: Sequence[RawDoc] | None = None,
+    project_dir: Path | str | None = None,
+    actual_body_outlines: dict[str, Any] | None = None,
+    tolerance_mm: float = 0.25,
+    clearance_mm: float = 0.0,
+) -> dict[str, Any]:
+    """Audit placed components' true Layer 48 entity body outlines against mechanical reference specifications.
+
+    - Strictly compares true Layer 48 body outlines (`docs` / `project_dir` / `actual_body_outlines`) against
+      `reference_outlines` (keyed by designator, footprint name, or MPN).
+    - NEVER substitutes pad bounding boxes when Layer 48 body geometry is missing — reports `status="UNVERIFIED"`
+      and `body_source="MISSING_LAYER_48"` instead.
+    - Projects the reference mechanical outline at each component's real board placement `(x, y, angle, layer_id)`
+      to detect same-side neighbor assembly interferences (component centers & pad intrusions with relative mm offsets).
+    """
+    loaded_docs = list(docs) if docs is not None else (load_project_docs(Path(project_dir)) if project_dir is not None else [])
+    l48_map = extract_layer48_body_outlines_from_docs(loaded_docs) if loaded_docs else {}
+    explicit_actual = dict(actual_body_outlines or {})
+
+    items: list[dict[str, Any]] = []
+    discrepancy_count = 0
+    shrunk_count = 0
+    unverified_count = 0
+    collision_comp_count = 0
+    total_neighbor_collisions = 0
+
+    for ref, comp in sorted(pcb.components.items()):
+        # Look up reference mechanical outline by designator, footprint_name, or MPN
+        ref_raw = None
+        matched_key = ""
+        for cand_k in (ref, comp.footprint_name, comp.mpn):
+            if cand_k and cand_k in reference_outlines:
+                ref_raw = reference_outlines[cand_k]
+                matched_key = cand_k
+                break
+        if ref_raw is None:
+            continue
+
+        ref_norm = _normalize_outline_spec_mm(ref_raw, default_source=f"reference_outlines[{matched_key}]")
+        if ref_norm is None:
+            continue
+
+        ref_w = ref_norm["width_mm"]
+        ref_h = ref_norm["height_mm"]
+        rx1, ry1, rx2, ry2 = ref_norm["local_bbox_mm"]
+
+        # Resolve TRUE Layer 48 actual body outline (NEVER falling back to pad bbox!)
+        act_norm: dict[str, Any] | None = None
+        body_source = "MISSING_LAYER_48"
+
+        for act_k in (ref, comp.footprint_name):
+            if act_k and act_k in explicit_actual:
+                act_val = explicit_actual[act_k]
+                if act_val is None:
+                    act_norm = None
+                    body_source = "MISSING_LAYER_48"
+                else:
+                    act_norm = _normalize_outline_spec_mm(act_val, default_source="layer_48")
+                    body_source = act_norm["source"] if act_norm else "MISSING_LAYER_48"
+                break
+        else:
+            l48_hit = l48_map.get(ref) or (l48_map.get(f"fp::{comp.footprint_name}") if comp.footprint_name else None)
+            if l48_hit is not None and l48_hit.get("has_layer48"):
+                act_norm = _normalize_outline_spec_mm(l48_hit, default_source="layer_48")
+                body_source = "layer_48"
+            elif (comp_l48 := getattr(comp, "layer48_bbox", None)) is not None:
+                act_norm = _normalize_outline_spec_mm(comp_l48, default_source="layer_48")
+                body_source = "layer_48"
+
+        # Diagnostic pad bbox only (explicitly never used as entity body!)
+        pad_bbox_diag_mm: list[float] | None = None
+        if comp.pads:
+            pad_pts = [
+                pt
+                for p in comp.pads
+                for pt in (
+                    (p.x - p.width * 0.5, p.y - p.height * 0.5),
+                    (p.x + p.width * 0.5, p.y + p.height * 0.5),
+                )
+            ]
+            pbb = points_bbox(pad_pts)
+            pad_bbox_diag_mm = [round((pbb[2] - pbb[0]) * MIL_TO_MM, 3), round((pbb[3] - pbb[1]) * MIL_TO_MM, 3)]
+
+        if act_norm is None:
+            actual_w: float | None = None
+            actual_h: float | None = None
+            dw_mm: float | None = None
+            dh_mm: float | None = None
+            area_ratio: float | None = None
+            discrepancy_type = "MISSING_LAYER_48"
+            status = "UNVERIFIED"
+            unverified_count += 1
+        else:
+            actual_w = act_norm["width_mm"]
+            actual_h = act_norm["height_mm"]
+            dw_mm = round(actual_w - ref_w, 3)
+            dh_mm = round(actual_h - ref_h, 3)
+            area_ratio = round((actual_w * actual_h) / max(1e-9, ref_w * ref_h), 4)
+            if abs(dw_mm) <= tolerance_mm and abs(dh_mm) <= tolerance_mm:
+                discrepancy_type = "MATCH"
+                status = "PASS"
+            elif abs(actual_w - ref_h) <= tolerance_mm and abs(actual_h - ref_w) <= tolerance_mm:
+                discrepancy_type = "ROTATED_90_BODY"
+                status = "DISCREPANCY"
+                discrepancy_count += 1
+            elif actual_w < ref_w - tolerance_mm or actual_h < ref_h - tolerance_mm:
+                discrepancy_type = "SHRUNK_BODY"
+                status = "DISCREPANCY"
+                discrepancy_count += 1
+                shrunk_count += 1
+            else:
+                discrepancy_type = "OVERSIZED_BODY"
+                status = "DISCREPANCY"
+                discrepancy_count += 1
+
+        # Project true reference body at component's real placement to detect same-side neighbor collisions
+        ex1, ey1 = rx1 - clearance_mm, ry1 - clearance_mm
+        ex2, ey2 = rx2 + clearance_mm, ry2 + clearance_mm
+
+        def _pt_in_ref(
+            lx: float,
+            ly: float,
+            _x1: float = ex1,
+            _y1: float = ey1,
+            _x2: float = ex2,
+            _y2: float = ey2,
+        ) -> bool:
+            return _x1 <= lx <= _x2 and _y1 <= ly <= _y2
+
+        neighbor_collisions: list[dict[str, Any]] = []
+        for other_ref, other in sorted(pcb.components.items()):
+            if other_ref == ref or other.layer_id != comp.layer_id:
+                continue
+            ocx, ocy = _world_to_comp_local_mm(comp, other.x, other.y)
+            center_inside = _pt_in_ref(ocx, ocy)
+
+            colliding_pads: list[dict[str, Any]] = []
+            for p in other.pads:
+                if p.layer_id not in {comp.layer_id, 12}:
+                    continue
+                plx, ply = _world_to_comp_local_mm(comp, p.x, p.y)
+                pad_center_in = _pt_in_ref(plx, ply)
+                pad_corner_in = False
+                if not pad_center_in:
+                    hw, hh = p.width * 0.5, p.height * 0.5
+                    for cx_p, cy_p in (
+                        (p.x - hw, p.y - hh),
+                        (p.x + hw, p.y - hh),
+                        (p.x + hw, p.y + hh),
+                        (p.x - hw, p.y + hh),
+                    ):
+                        clx, cly = _world_to_comp_local_mm(comp, cx_p, cy_p)
+                        if _pt_in_ref(clx, cly):
+                            pad_corner_in = True
+                            break
+                if pad_center_in or pad_corner_in:
+                    colliding_pads.append(
+                        {
+                            "pad": p.num,
+                            "rel_mm": [round(plx, 3), round(ply, 3)],
+                            "center_inside": pad_center_in,
+                        }
+                    )
+
+            if center_inside or colliding_pads:
+                kinds: list[str] = []
+                if center_inside:
+                    kinds.append("component_center_inside_ref_body")
+                if any(cp["center_inside"] for cp in colliding_pads):
+                    kinds.append("pad_center_inside_ref_body")
+                elif colliding_pads:
+                    kinds.append("pad_copper_overlaps_ref_body")
+                neighbor_collisions.append(
+                    {
+                        "neighbor_ref": other_ref,
+                        "neighbor_footprint": other.footprint_name,
+                        "layer_id": other.layer_id,
+                        "center_rel_mm": [round(ocx, 3), round(ocy, 3)],
+                        "center_inside_ref_body": center_inside,
+                        "colliding_pads": colliding_pads,
+                        "collision_kinds": kinds,
+                    }
+                )
+
+        if neighbor_collisions:
+            collision_comp_count += 1
+            total_neighbor_collisions += len(neighbor_collisions)
+            if status == "PASS":
+                status = "ASSEMBLY_COLLISION"
+
+        pad_count_mismatch = (
+            ref_norm["expected_pad_count"] is not None and len(comp.pads) != ref_norm["expected_pad_count"]
+        )
+        items.append(
+            {
+                "designator": ref,
+                "footprint_name": comp.footprint_name,
+                "mpn": comp.mpn,
+                "layer_id": comp.layer_id,
+                "angle": comp.angle,
+                "status": status,
+                "discrepancy_type": discrepancy_type,
+                "body_source": body_source,
+                "reference_source": ref_norm["source"],
+                "actual_width_mm": actual_w,
+                "actual_height_mm": actual_h,
+                "reference_width_mm": ref_w,
+                "reference_height_mm": ref_h,
+                "delta_width_mm": dw_mm,
+                "delta_height_mm": dh_mm,
+                "area_ratio": area_ratio,
+                "pad_count": len(comp.pads),
+                "expected_pad_count": ref_norm["expected_pad_count"],
+                "pad_count_mismatch": pad_count_mismatch,
+                "pad_bbox_mm_not_used_as_body": pad_bbox_diag_mm,
+                "neighbor_collisions": neighbor_collisions,
+                "colliding_neighbor_refs": [nc["neighbor_ref"] for nc in neighbor_collisions],
+            }
+        )
+
+    return {
+        "ok": (
+            discrepancy_count == 0
+            and unverified_count == 0
+            and total_neighbor_collisions == 0
+            and all(not it["pad_count_mismatch"] for it in items)
+        ),
+        "audited_count": len(items),
+        "discrepancy_count": discrepancy_count,
+        "shrunk_count": shrunk_count,
+        "unverified_count": unverified_count,
+        "collision_component_count": collision_comp_count,
+        "total_neighbor_collisions": total_neighbor_collisions,
+        "items": items,
+    }
+
+
+def _is_power_or_gnd_signal_net(net: str) -> bool:
+    u = (net or "").strip().upper()
+    if not u or u in {"NC", "N/C", "DNC"}:
+        return True
+    if _GND_NET_RE.match(u) or u.endswith("_GND") or u.startswith("GND_") or u in {"PGND", "AGND", "DGND", "VSS"}:
+        return True
+    return _is_power_plane_candidate(u)
+
+
+def _is_series_pass_through_component(comp: PcbComponent, *, allow_series_caps: bool = False) -> bool:
+    """Return True if `comp` is a 2-pin series passive (resistor, bead, inductor, 0Ω jumper, optional AC cap)."""
+    net_pads = [p for p in comp.pads if (p.net or "").strip() and (p.net or "").strip().upper() != "NC"]
+    distinct_nets = {p.net.strip() for p in net_pads}
+    if len(comp.pads) != 2 or len(distinct_nets) != 2:
+        return False
+    m_pref = re.match(r"^([A-Za-z]+)", (comp.designator or "").strip())
+    pref = m_pref.group(1).upper() if m_pref else ""
+    if pref in {"R", "RN", "FB", "L", "JP", "F"}:
+        return True
+    if allow_series_caps and pref == "C":
+        return True
+    val_u = f"{comp.value} {comp.mpn}".upper()
+    if pref in {"J", "SJ"} and ("0R" in val_u or "0Ω" in val_u or "JUMPER" in val_u):
+        return True
+    return False
+
+
+def _seg_to_rect_dist_insp(
+    x1: float, y1: float, x2: float, y2: float,
+    rx1: float, ry1: float, rx2: float, ry2: float,
+) -> float:
+    if (rx1 <= x1 <= rx2 and ry1 <= y1 <= ry2) or (rx1 <= x2 <= rx2 and ry1 <= y2 <= ry2):
+        return 0.0
+    edges = (
+        (rx1, ry1, rx2, ry1),
+        (rx2, ry1, rx2, ry2),
+        (rx2, ry2, rx1, ry2),
+        (rx1, ry2, rx1, ry1),
+    )
+    best = math.inf
+    for ex1, ey1, ex2, ey2 in edges:
+        if _seg_intersects_seg(x1, y1, x2, y2, ex1, ey1, ex2, ey2):
+            return 0.0
+        best = min(
+            best,
+            _seg_pt_dist(ex1, ey1, x1, y1, x2, y2),
+            _seg_pt_dist(ex2, ey2, x1, y1, x2, y2),
+            _seg_pt_dist(x1, y1, ex1, ey1, ex2, ey2),
+            _seg_pt_dist(x2, y2, ex1, ey1, ex2, ey2),
+        )
+    return best
+
+
+def _pt_to_rect_dist_insp(px: float, py: float, rx1: float, ry1: float, rx2: float, ry2: float) -> float:
+    dx = max(rx1 - px, 0.0, px - rx2)
+    dy = max(ry1 - py, 0.0, py - ry2)
+    return math.hypot(dx, dy)
+
+
+def _net_pad_connectivity_components(
+    pcb: ParsedPcb,
+    net: str,
+    tracks: Sequence[Any],
+    vias: Sequence[Any],
+) -> tuple[dict[tuple[str, str], int], float, int]:
+    """Compute union-find connected component IDs for every `(ref, pad.num)` endpoint on physical copper `net`.
+
+    Returns `(endpoint_component_map, total_net_copper_length_mil, track_count)`.
+    """
+    ep_list: list[tuple[str, PcbPad]] = [
+        (ref, p) for ref, c in pcb.components.items() for p in c.pads if p.net == net
+    ]
+    nt = [t for t in tracks if t.net == net]
+    nv = [v for v in vias if v.net == net] + [fv for fv in pcb.footprint_vias if fv.net == net]
+    npours = [pr for pr in (*pcb.pours, *pcb.fills) if pr.net == net and len(pr.polygon) >= 3]
+    tot_len_mil = sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in nt)
+
+    n_ep = len(ep_list)
+    if n_ep == 0:
+        return {}, tot_len_mil, len(nt)
+
+    t_off = n_ep
+    v_off = t_off + len(nt)
+    p_off = v_off + len(nv)
+    par = list(range(p_off + len(npours)))
+
+    def _f(a: int) -> int:
+        while par[a] != a:
+            par[a] = par[par[a]]
+            a = par[a]
+        return a
+
+    def _u(a: int, b: int) -> None:
+        ra, rb = _f(a), _f(b)
+        if ra != rb:
+            par[ra] = rb
+
+    t_bboxes = [(min(t.x1, t.x2), min(t.y1, t.y2), max(t.x1, t.x2), max(t.y1, t.y2)) for t in nt]
+    for i, ta in enumerate(nt):
+        ax1, ay1, ax2, ay2 = t_bboxes[i]
+        for j in range(i + 1, len(nt)):
+            tb = nt[j]
+            if tb.layer_id != ta.layer_id:
+                continue
+            tol = max(2.0, 0.5 * (ta.width + tb.width) + 0.5)
+            bx1, by1, bx2, by2 = t_bboxes[j]
+            if ax2 + tol < bx1 or bx2 + tol < ax1 or ay2 + tol < by1 or by2 + tol < ay1:
+                continue
+            if _seg_intersects_seg(ta.x1, ta.y1, ta.x2, ta.y2, tb.x1, tb.y1, tb.x2, tb.y2) or min(
+                _seg_pt_dist(ta.x1, ta.y1, tb.x1, tb.y1, tb.x2, tb.y2),
+                _seg_pt_dist(ta.x2, ta.y2, tb.x1, tb.y1, tb.x2, tb.y2),
+                _seg_pt_dist(tb.x1, tb.y1, ta.x1, ta.y1, ta.x2, ta.y2),
+                _seg_pt_dist(tb.x2, tb.y2, ta.x1, ta.y1, ta.x2, ta.y2),
+            ) <= tol:
+                _u(t_off + i, t_off + j)
+
+        for vi, vv in enumerate(nv):
+            tol_v = max(2.0, vv.via_d * 0.5 + ta.width * 0.5 + 0.5)
+            if vv.x < ax1 - tol_v or vv.x > ax2 + tol_v or vv.y < ay1 - tol_v or vv.y > ay2 + tol_v:
+                continue
+            if _seg_pt_dist(vv.x, vv.y, ta.x1, ta.y1, ta.x2, ta.y2) <= tol_v:
+                _u(t_off + i, v_off + vi)
+
+        for pi, (_ref_p, pp) in enumerate(ep_list):
+            if pp.layer_id not in {ta.layer_id, 12}:
+                continue
+            tol_p = max(1.5, ta.width * 0.5 + 1.0)
+            px1, py1 = pp.x - pp.width * 0.5, pp.y - pp.height * 0.5
+            px2, py2 = pp.x + pp.width * 0.5, pp.y + pp.height * 0.5
+            if ax2 + tol_p < px1 or px2 + tol_p < ax1 or ay2 + tol_p < py1 or py2 + tol_p < ay1:
+                continue
+            if _seg_to_rect_dist_insp(ta.x1, ta.y1, ta.x2, ta.y2, px1, py1, px2, py2) <= tol_p:
+                _u(pi, t_off + i)
+
+    for pi, (_ref_p, pp) in enumerate(ep_list):
+        px1, py1 = pp.x - pp.width * 0.5, pp.y - pp.height * 0.5
+        px2, py2 = pp.x + pp.width * 0.5, pp.y + pp.height * 0.5
+        for vi, vv in enumerate(nv):
+            if _pt_to_rect_dist_insp(vv.x, vv.y, px1, py1, px2, py2) <= vv.via_d * 0.5 + 1.5:
+                _u(pi, v_off + vi)
+
+    for qi, pr in enumerate(npours):
+        pr_lid = int(pr.layer_id)
+        for pi, (_ref_p, pp) in enumerate(ep_list):
+            if pp.layer_id in {pr_lid, 12} and point_in_polygon(pp.x, pp.y, pr.polygon, eps=max(pp.width, pp.height) * 0.5 + 2.0):
+                _u(pi, p_off + qi)
+        for vi, vv in enumerate(nv):
+            if point_in_polygon(vv.x, vv.y, pr.polygon, eps=vv.via_d * 0.5 + 2.0):
+                _u(v_off + vi, p_off + qi)
+        for ti, ta in enumerate(nt):
+            if ta.layer_id == pr_lid and (
+                point_in_polygon(ta.x1, ta.y1, pr.polygon, eps=ta.width * 0.5 + 1.0)
+                or point_in_polygon(ta.x2, ta.y2, pr.polygon, eps=ta.width * 0.5 + 1.0)
+            ):
+                _u(t_off + ti, p_off + qi)
+
+    comp_map = {(ref_p, pp.num): _f(pi) for pi, (ref_p, pp) in enumerate(ep_list)}
+    return comp_map, tot_len_mil, len(nt)
+
+
+def reconstruct_series_signal_paths(
+    pcb: ParsedPcb,
+    root_ref: str,
+    target_ref: str | None = None,
+    *,
+    root_nets: Sequence[str] | set[str] | None = None,
+    expected_signals: Sequence[str] | None = None,
+    tracks: Sequence[Any] | None = None,
+    vias: Sequence[Any] | None = None,
+    max_hops: int = 3,
+    allow_series_caps: bool = False,
+) -> dict[str, Any]:
+    """Reconstruct logical signal paths from physical pad endpoints across 2-pin series passives (resistors/beads/0Ω).
+
+    - Keeps every physical copper net strictly separate (never merges two sides of a series resistor such as
+      `EMMC_CLKOUT` and `$17N20` into one copper net!).
+    - Independently verifies copper connectivity and length on each physical net segment AND discovers side
+      branches hanging off intermediate nets (such as `R29 -> $13N43 -> SW3.1` on `EMMC_CLKOUT`).
+    - Outputs three-column reconciliation (`planned_members`, `recognized_members`, `connected_members`) and exact diffs.
+    """
+    if root_ref not in pcb.components:
+        raise KeyError(f"Root component '{root_ref}' not found in PCB")
+    if target_ref is not None and target_ref not in pcb.components:
+        raise KeyError(f"Target component '{target_ref}' not found in PCB")
+
+    use_tracks = list(tracks) if tracks is not None else list(pcb.tracks)
+    use_vias = list(vias) if vias is not None else list(pcb.vias)
+
+    # Build net -> [(ref, pad)] index
+    net_endpoints: dict[str, list[tuple[str, PcbPad]]] = collections.defaultdict(list)
+    series_comps: dict[str, tuple[PcbPad, PcbPad]] = {}
+    for ref, comp in pcb.components.items():
+        for p in comp.pads:
+            pn = (p.net or "").strip()
+            if pn and pn.upper() != "NC":
+                net_endpoints[pn].append((ref, p))
+        if _is_series_pass_through_component(comp, allow_series_caps=allow_series_caps):
+            series_comps[ref] = (comp.pads[0], comp.pads[1])
+
+    conn_cache: dict[str, tuple[dict[tuple[str, str], int], float, int]] = {}
+
+    def _segment_info(net_name: str, ep_a: tuple[str, str], ep_b: tuple[str, str]) -> dict[str, Any]:
+        if net_name not in conn_cache:
+            conn_cache[net_name] = _net_pad_connectivity_components(pcb, net_name, use_tracks, use_vias)
+        cmap, len_mil, t_cnt = conn_cache[net_name]
+        ca = cmap.get(ep_a)
+        cb = cmap.get(ep_b)
+        connected = (ca is not None) and (cb is not None) and (ca == cb)
+        return {
+            "net": net_name,
+            "from_endpoint": f"{ep_a[0]}.{ep_a[1]}",
+            "to_endpoint": f"{ep_b[0]}.{ep_b[1]}",
+            "connected": connected,
+            "track_count": t_cnt,
+            "length_mil": round(len_mil, 2),
+            "length_mm": round(len_mil * MIL_TO_MM, 3),
+        }
+
+    root_comp = pcb.components[root_ref]
+    root_net_filter = {str(n).strip() for n in root_nets} if root_nets is not None else None
+
+    # Gather candidate starting pads on root_ref
+    start_pads: list[PcbPad] = []
+    for p in root_comp.pads:
+        pn = (p.net or "").strip()
+        if not pn or pn.upper() == "NC":
+            continue
+        if root_net_filter is not None:
+            if pn not in root_net_filter:
+                continue
+        elif _is_power_or_gnd_signal_net(pn):
+            continue
+        start_pads.append(p)
+
+    # DFS traversal from each start pad across 2-pin series elements without repeating nets or components
+    raw_paths: list[dict[str, Any]] = []
+    seen_path_keys: set[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = set()
+
+    def _explore(
+        start_pad: PcbPad,
+        cur_ep: tuple[str, str],
+        cur_net: str,
+        visited_nets: tuple[str, ...],
+        visited_series: tuple[dict[str, Any], ...],
+        segments: tuple[dict[str, Any], ...],
+        hops_left: int,
+    ) -> None:
+        for peer_ref, peer_pad in net_endpoints.get(cur_net, []):
+            if (peer_ref, peer_pad.num) == cur_ep:
+                continue
+            if peer_ref == root_ref:
+                continue
+            seg = _segment_info(cur_net, cur_ep, (peer_ref, peer_pad.num))
+            next_segments = (*segments, seg)
+
+            if peer_ref in series_comps and peer_ref != target_ref and hops_left > 0:
+                pa, pb = series_comps[peer_ref]
+                other_pad = pb if pa.num == peer_pad.num else pa
+                other_net = (other_pad.net or "").strip()
+                if other_net and other_net not in visited_nets:
+                    s_comp = pcb.components[peer_ref]
+                    s_rec = {
+                        "ref": peer_ref,
+                        "in_pad": peer_pad.num,
+                        "out_pad": other_pad.num,
+                        "in_net": cur_net,
+                        "out_net": other_net,
+                        "value": s_comp.value,
+                        "mpn": s_comp.mpn,
+                        "footprint": s_comp.footprint_name,
+                    }
+                    if _is_power_or_gnd_signal_net(other_net):
+                        # Pull-up / pull-down / termination branch to power or GND
+                        pkey = (start_pad.num, f"{peer_ref}.{other_pad.num}", (*visited_nets, other_net), tuple(s["ref"] for s in (*visited_series, s_rec)))
+                        if pkey not in seen_path_keys:
+                            seen_path_keys.add(pkey)
+                            raw_paths.append(
+                                {
+                                    "root_endpoint": f"{root_ref}.{start_pad.num}",
+                                    "target_endpoint": f"{peer_ref}.{other_pad.num}",
+                                    "target_ref": peer_ref,
+                                    "root_net": start_pad.net.strip(),
+                                    "terminal_net": other_net,
+                                    "nets": list((*visited_nets, other_net)),
+                                    "series_components": list((*visited_series, s_rec)),
+                                    "segments": list(next_segments),
+                                    "is_power_termination": True,
+                                }
+                            )
+                    else:
+                        _explore(
+                            start_pad,
+                            (peer_ref, other_pad.num),
+                            other_net,
+                            (*visited_nets, other_net),
+                            (*visited_series, s_rec),
+                            next_segments,
+                            hops_left - 1,
+                        )
+                continue
+
+            # Reached a non-series endpoint (or explicit target_ref or hop limit)
+            pkey = (start_pad.num, f"{peer_ref}.{peer_pad.num}", visited_nets, tuple(s["ref"] for s in visited_series))
+            if pkey not in seen_path_keys:
+                seen_path_keys.add(pkey)
+                raw_paths.append(
+                    {
+                        "root_endpoint": f"{root_ref}.{start_pad.num}",
+                        "target_endpoint": f"{peer_ref}.{peer_pad.num}",
+                        "target_ref": peer_ref,
+                        "root_net": start_pad.net.strip(),
+                        "terminal_net": cur_net,
+                        "nets": list(visited_nets),
+                        "series_components": list(visited_series),
+                        "segments": list(next_segments),
+                        "is_power_termination": False,
+                    }
+                )
+
+    for sp in start_pads:
+        _explore(sp, (root_ref, sp.num), sp.net.strip(), (sp.net.strip(),), (), (), max_hops)
+
+    # Separate primary paths vs side branches
+    primary_raw: list[dict[str, Any]] = []
+    branch_pool: list[dict[str, Any]] = []
+    for rp in raw_paths:
+        if target_ref is not None:
+            if rp["target_ref"] == target_ref and not rp["is_power_termination"]:
+                primary_raw.append(rp)
+            else:
+                branch_pool.append(rp)
+        else:
+            if rp["is_power_termination"]:
+                branch_pool.append(rp)
+            else:
+                primary_raw.append(rp)
+
+    def _format_notation(rp: dict[str, Any]) -> str:
+        parts = [rp["root_endpoint"]]
+        for idx_s, seg in enumerate(rp["segments"]):
+            parts.append(f"--[{seg['net']}]-->")
+            if idx_s < len(rp["series_components"]):
+                sc = rp["series_components"][idx_s]
+                parts.append(f"{sc['ref']}({sc['in_pad']}->{sc['out_pad']})")
+            else:
+                parts.append(rp["target_endpoint"])
+        if rp.get("is_power_termination"):
+            parts.append(f"==[{rp['terminal_net']}]")
+        return " ".join(parts)
+
+    # Attach branches sharing a physical net / root endpoint to each primary path
+    final_paths: list[dict[str, Any]] = []
+    attached_branch_ids: set[int] = set()
+    for rp in sorted(primary_raw, key=lambda x: (x["root_net"], x["target_endpoint"])):
+        rp_net_set = set(rp["nets"])
+        rp_series_refs = {s["ref"] for s in rp["series_components"]}
+        my_branches: list[dict[str, Any]] = []
+        for bi, br in enumerate(branch_pool):
+            if br["root_endpoint"] != rp["root_endpoint"]:
+                continue
+            shared_nets = [n for n in br["nets"] if n in rp_net_set]
+            if not shared_nets:
+                continue
+            # Exclude branches identical to the main path's series chain
+            br_series_refs = [s["ref"] for s in br["series_components"]]
+            if br["target_endpoint"] == rp["target_endpoint"] and br["nets"] == rp["nets"]:
+                continue
+            attached_branch_ids.add(bi)
+            via_comp = next((r for r in br_series_refs if r not in rp_series_refs), br["target_ref"])
+            br_kind = "power_termination_branch" if br["is_power_termination"] else "series_branch"
+            my_branches.append(
+                {
+                    "branch_from_net": shared_nets[-1],
+                    "via_component": via_comp,
+                    "branch_kind": br_kind,
+                    "nets": list(br["nets"]),
+                    "series_components": list(br["series_components"]),
+                    "segments": list(br["segments"]),
+                    "terminal_ref": br["target_ref"],
+                    "terminal_endpoint": br["target_endpoint"],
+                    "terminal_net": br["terminal_net"],
+                    "all_segments_connected": all(s["connected"] for s in br["segments"]),
+                    "total_copper_length_mm": round(sum(s["length_mm"] for s in br["segments"]), 3),
+                    "path_notation": _format_notation(br),
+                }
+            )
+        all_conn = bool(rp["segments"]) and all(s["connected"] for s in rp["segments"])
+        final_paths.append(
+            {
+                "signal": rp["root_net"],
+                "root_endpoint": rp["root_endpoint"],
+                "target_endpoint": rp["target_endpoint"],
+                "target_ref": rp["target_ref"],
+                "root_net": rp["root_net"],
+                "terminal_net": rp["terminal_net"],
+                "is_series_bridged": bool(rp["series_components"]),
+                "nets": list(rp["nets"]),
+                "series_components": list(rp["series_components"]),
+                "segments": list(rp["segments"]),
+                "branches": my_branches,
+                "all_segments_connected": all_conn,
+                "total_copper_length_mm": round(sum(s["length_mm"] for s in rp["segments"]), 3),
+                "path_notation": _format_notation(rp),
+            }
+        )
+
+    recognized_members = sorted({p["signal"] for p in final_paths})
+    connected_members = sorted({p["signal"] for p in final_paths if p["all_segments_connected"]})
+    if expected_signals is not None:
+        planned_members = sorted({str(s).strip() for s in expected_signals if str(s).strip()})
+        planned_source = "explicit"
+    else:
+        planned_members = list(recognized_members)
+        planned_source = "derived_from_endpoints"
+
+    p_set = set(planned_members)
+    r_set = set(recognized_members)
+    c_set = set(connected_members)
+    diffs = {
+        "planned_minus_recognized": sorted(p_set - r_set),
+        "recognized_minus_planned": sorted(r_set - p_set),
+        "recognized_minus_connected": sorted(r_set - c_set),
+        "planned_minus_connected": sorted(p_set - c_set),
+    }
+
+    return {
+        "ok": not diffs["planned_minus_recognized"] and not diffs["recognized_minus_connected"] and not diffs["planned_minus_connected"],
+        "root_ref": root_ref,
+        "target_ref": target_ref,
+        "planned_source": planned_source,
+        "path_count": len(final_paths),
+        "series_bridged_count": sum(1 for p in final_paths if p["is_series_bridged"]),
+        "planned_members": planned_members,
+        "recognized_members": recognized_members,
+        "connected_members": connected_members,
+        "diffs": diffs,
+        "reconciliation": {
+            "planned_members": planned_members,
+            "recognized_members": recognized_members,
+            "connected_members": connected_members,
+            **diffs,
+        },
+        "paths": final_paths,
+        "all_branches": [b for p in final_paths for b in p["branches"]],
+    }
 
 
 def run_pcb_inspect_file(

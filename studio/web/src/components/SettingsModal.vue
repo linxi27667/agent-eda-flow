@@ -241,7 +241,7 @@ async function saveWh() {
             <Icon name="logo" :size="44" />
             <div>
               <h3 class="ah-title">{{ STUDIO_ATTRIBUTION.name }} v{{ STUDIO_ATTRIBUTION.version }}</h3>
-              <p class="ah-sub">本地确定性硬件设计引擎与专属 AI 协驾工作台</p>
+              <p class="ah-sub">Agent 自主画板工作台 · 读板事实（signal）、显式绘改（draw-sch / draw-pcb）与可信验真底座</p>
             </div>
           </div>
 

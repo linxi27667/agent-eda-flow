@@ -24,8 +24,9 @@ def test_competition_3_eprj3_cases_end_to_end():
         assert proc.returncode == 0, f"run_competition_cases failed:\n{proc.stdout}\n{proc.stderr}"
         rep = json.loads(proc.stdout)
         assert rep["all_cases_verified"] is True
-        assert rep["case1_555_auto_layout"]["official_drc_score"] == 100
-        assert rep["case1_555_auto_layout"]["routed"] == "18/18"
+        assert rep["case1_555_agent_authored"]["passed"] is True
+        assert rep["case1_555_agent_authored"]["signal_start_net"] == "PWM_OUT"
+        assert rep["case1_555_agent_authored"]["added_pours"] == 1
         assert rep["case2_4layer_emc_audit"]["faulty_passed"] is False
         assert rep["case2_4layer_emc_audit"]["faulty_bom_potential_savings_cny"] == 80.0
         assert rep["case2_4layer_emc_audit"]["fixed_passed"] is False
@@ -39,7 +40,7 @@ def test_competition_3_eprj3_cases_end_to_end():
         assert rep["case4_4layer_signoff"]["before_floating_pours"] == 1
         assert rep["case4_4layer_signoff"]["before_silk_issues"] >= 3
         assert rep["case4_4layer_signoff"]["stitch_vias_added"] >= 10
-        assert rep["case4_4layer_signoff"]["silk_issues_after_solver"] == 0
+        assert rep["case4_4layer_signoff"]["silk_issues_after_remediation"] == 0
         assert rep["case4_4layer_signoff"]["after_passed"] is True
         assert rep["case4_4layer_signoff"]["after_errors"] == 0
         assert rep["case4_4layer_signoff"]["after_warnings"] == 0
@@ -55,6 +56,8 @@ def test_competition_3_eprj3_cases_end_to_end():
 
 def test_deterministic_mcp_6task_eval_contract():
     """Verify the 6-task MCP compatibility benchmark runs cleanly over real JSON-RPC stdio."""
+    from agent_eda_flow.mcp_server import TOOLS
+
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "evals" / "multi_model_bench.py"), "--mode", "deterministic-mcp"],
         cwd=REPO_ROOT,
@@ -65,7 +68,7 @@ def test_deterministic_mcp_6task_eval_contract():
     assert proc.returncode == 0, f"multi_model_bench failed:\n{proc.stdout}\n{proc.stderr}"
     rep = json.loads(proc.stdout)
     assert rep["passed"] is True
-    assert rep["tools_exposed"] == 53
+    assert rep["tools_exposed"] == len(TOOLS)
     assert len(rep["tasks"]) == 6
     assert all(t["passed"] for t in rep["tasks"])
 

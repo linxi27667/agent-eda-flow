@@ -26,10 +26,14 @@ EXTENSION_MIN_VERSION = "4.0.0"
 
 def get_studio_metadata(
     *,
-    mcp_tools_count: int = 53,
+    mcp_tools_count: int | None = None,
     easyeda_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return canonical public metadata for Studio API, UI headers, and report footers."""
+    if mcp_tools_count is None:
+        from .mcp_server import TOOLS as _MCP_TOOLS
+
+        mcp_tools_count = len(_MCP_TOOLS)
     return {
         "name": "AgentEDA-Flow Studio",
         "studio_version": STUDIO_VERSION,

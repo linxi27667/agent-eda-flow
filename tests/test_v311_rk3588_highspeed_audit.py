@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import math
 
-from agent_eda_flow.candidate_optimizer import describe_pcb_geometry
 from agent_eda_flow.eprj3_parser import (
     ParsedPcb,
     PcbComponent,
@@ -30,6 +29,7 @@ from agent_eda_flow.eprj3_parser import (
     parse_pcb_from_docs,
 )
 from agent_eda_flow.pcb_audit import audit_pcb_geometry, compute_unrouted_nets, is_hv_net_name
+from agent_eda_flow.pcb_metrics import describe_pcb_geometry
 from agent_eda_flow.physics_solver import solve_schematic_physics
 from agent_eda_flow.si_pi_engine import (
     JLCPCB_STACKUPS,

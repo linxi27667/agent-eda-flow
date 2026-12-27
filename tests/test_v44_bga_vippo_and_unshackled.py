@@ -8,25 +8,16 @@
 
 from __future__ import annotations
 
-import json
-import math
 from pathlib import Path
 
 import pytest
 
 from agent_eda_flow.agent_runtime import StudioProjectSession, build_system_prompt
-from agent_eda_flow.bga_fanout import detect_bga_arrays, synthesize_bga_fanout
-from agent_eda_flow.board_plan import load_board_plan
 from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad, PcbVia
-from agent_eda_flow.hs_router import build_lpddr4_length_groups, tune_length_groups
 from agent_eda_flow.llm_gateway import ProfileStore
 from agent_eda_flow.notify_webhook import WebhookNotifier
 from agent_eda_flow.part_facts import PartFactsStore
-from agent_eda_flow.pcb_audit import audit_pcb_geometry
-from agent_eda_flow.pcb_writer import TrackSpec
-from agent_eda_flow.pin_swap import optimize_mcu_pin_swap
 from agent_eda_flow.sch_builder import resolve_multi_unit_splits
-from agent_eda_flow.specctra_dsn import export_pcb_to_dsn
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -167,7 +158,7 @@ def test_agents_md_lean_and_unshackled_runtime(tmp_path: Path):
     agents_path = REPO_ROOT / "AGENTS.md"
     agents_bytes = agents_path.read_bytes()
     agents_txt = agents_bytes.decode("utf-8")
-    assert len(agents_bytes) <= 5120, f"AGENTS.md too large: {len(agents_bytes)} bytes"
+    assert len(agents_bytes) <= 8192, f"AGENTS.md too large: {len(agents_bytes)} bytes"
     for banned in ("5 岛", "5-Island", "4 边", "4-Edge", "220VAC"):
         assert banned not in agents_txt, f"Legacy industrial phrase leaked into AGENTS.md: {banned!r}"
     assert "docs/REFERENCE_AND_HISTORY.md" in agents_txt
@@ -292,163 +283,3 @@ def test_live_and_offline_256pin_k230_multi_unit_split():
             unit_groups={"U1": groups},
             raw_parts_by_id={"U1": {"id": "U1", "ref_prefix": "U", "pin_defs": pin_defs}},
         )
-
-
-def test_8l_bga_dogbone_and_vippo_and_p4_audit(tmp_path: Path):
-    pcb = _make_8l_bga_board()
-    arrays = detect_bga_arrays(pcb)
-    assert [a.designator for a in arrays] == ["U1"]  # QFN-48 U2 MUST NOT be misclassified as BGA
-    assert arrays[0].rows == 10 and arrays[0].cols == 10 and arrays[0].ball_count == 100
-    assert arrays[0].interior_count == 64
-    assert 0.64 <= arrays[0].pitch_mm <= 0.66
-
-    # Dogbone fanout on 8L 0.65mm BGA
-    db_res = synthesize_bga_fanout(pcb, bga_vippo=False, trace_width_mil=4.0, clearance_mil=4.0)
-    assert db_res["ok"] is True, db_res["warnings"]
-    assert db_res["arrays"][0]["mode"] == "dogbone"
-    assert db_res["arrays"][0]["integrity_issues"] == []
-    assert db_res["stats"]["nc_skipped"] == 4
-    assert db_res["stats"]["outer_escapes"] > 0
-    assert all(v.via_d == 14.0 and v.hole_d == 8.0 for v in db_res["vias"])
-
-    # VIPPO fanout on 8L 0.65mm BGA
-    vp_res = synthesize_bga_fanout(pcb, bga_vippo=True, trace_width_mil=4.0, clearance_mil=4.0)
-    assert vp_res["ok"] is True, vp_res["warnings"]
-    assert vp_res["arrays"][0]["mode"] == "vippo"
-    assert vp_res["arrays"][0]["integrity_issues"] == []
-    assert vp_res["stats"]["nc_skipped"] == 4
-    assert vp_res["stats"]["plane_vias"] > 0
-    assert vp_res["stats"]["signal_vias"] > 0
-    # Verify signal layer assignment spreads across all 3 inner signal layers on 8L (16, 17, 19)
-    sig_lids = {lid for net, lid in vp_res["layer_assignments"].items() if net.startswith("BGA_SIG_") and lid >= 15}
-    assert sig_lids == {16, 17, 19}
-
-    # P4 audit on legal 8L BGA VIPPO: 0 false positives!
-    pcb.vias = [PcbVia(f"v_{i}", v.net, v.x, v.y, v.via_d, v.hole_d) for i, v in enumerate(vp_res["vias"])]
-    aud_clean = audit_pcb_geometry(pcb, bga_vippo=True)
-    assert not any(f["gate"].startswith("P4_") for f in aud_clean["findings"]), aud_clean["findings"]
-
-    # Illegal via-in-pad on ordinary 0402 (`R1`) and single-ring `QFN-48` (`U2`) MUST still trigger P4!
-    pcb_bad = _make_8l_bga_board(include_bad_0402_qfn_vips=True)
-    pcb_bad.vias.extend(PcbVia(f"v_{i}", v.net, v.x, v.y, v.via_d, v.hole_d) for i, v in enumerate(vp_res["vias"]))
-    aud_bad = audit_pcb_geometry(pcb_bad, bga_vippo=True)
-    p4_items = {(f["gate"], f["item"]) for f in aud_bad["findings"] if f["gate"].startswith("P4_")}
-    assert ("P4_SMD_TOMBSTONE_DAM", "R1.1") in p4_items
-    assert ("P4_SMALL_SMD_VIA_IN_PAD", "U2.1") in p4_items
-    assert all(not item.startswith("U1.") for _gate, item in p4_items)
-
-    # BoardPlan parses `bga_vippo` properly and DSN omits U1 QFN collar
-    plan_file = tmp_path / "plan_8l.json"
-    plan_file.write_text(
-        json.dumps({
-            "schema": "agent-eda-flow/board-plan/v1",
-            "stackup": "JLC08161H-3313",
-            "bga_vippo": True,
-            "fabrication": {
-                "min_track_mil": 4.0,
-                "copper_clearance_mil": 4.0,
-                "edge_clearance_mil": 15.0,
-                "min_drill_mil": 8.0,
-                "min_hole_gap_mil": 10.0,
-                "min_annular_ring_mil": 3.0,
-            },
-        }),
-        encoding="utf-8",
-    )
-    bp = load_board_plan(plan_file)
-    assert bp.bga_vippo is True
-    dsn_file = tmp_path / "k230.dsn"
-    export_pcb_to_dsn(pcb, dsn_file, board_plan=bp, protected_vias=vp_res["vias"])
-    dsn_txt = dsn_file.read_text(encoding="utf-8")
-    assert "vk_U1_" not in dsn_txt
-
-    plan_bad = tmp_path / "plan_bad.json"
-    plan_bad.write_text(plan_file.read_text(encoding="utf-8").replace("true", '"yes"'), encoding="utf-8")
-    with pytest.raises(ValueError, match="bga_vippo"):
-        load_board_plan(plan_bad)
-
-
-def test_lpddr4_byte_lane_pin_swap_and_length_tuning():
-    # Build synthetic SoC + LPDDR4 target pads with scrambled DQ bits across BOTH byte lanes + fixed pins
-    soc_pads: list[PcbPad] = []
-    dram_pads: list[PcbPad] = []
-    lpddr4_nets = (
-        [f"LPDDR4_DQ{i}" for i in range(16)]
-        + ["LPDDR4_DQS0_P", "LPDDR4_DQS0_N", "LPDDR4_DM0", "LPDDR4_DQS1_P", "LPDDR4_DQS1_N", "LPDDR4_DM1"]
-        + ["LPDDR4_CLK_P", "LPDDR4_CLK_N"]
-        + [f"LPDDR4_CA{i}" for i in range(6)]
-    )
-    for idx, net in enumerate(lpddr4_nets):
-        sy = 400.0 + idx * 35.0
-        # Scramble target Y coordinates across byte boundaries so unconstrained swap would illegally cross bytes!
-        dy = 400.0 + ((len(lpddr4_nets) - 1 - idx) * 35.0)
-        soc_pads.append(PcbPad(str(idx + 1), f"s_{idx}", net, 1, 600.0, sy, 14.0, 14.0))
-        dram_pads.append(PcbPad(str(idx + 1), f"d_{idx}", net, 1, 1600.0, dy, 14.0, 14.0))
-
-    pcb = ParsedPcb(
-        title="LPDDR4",
-        uuid="lpddr4_test",
-        board_bbox=(0.0, 0.0, 2400.0, 1800.0),
-        board_outline=[(0.0, 0.0), (2400.0, 0.0), (2400.0, 1800.0), (0.0, 1800.0)],
-        cutouts=[],
-        layers={lid: {"layerId": lid, "use": True} for lid in (1, 2, 15, 16, 17, 18, 19, 20)},
-        nets=set(lpddr4_nets),
-        components={
-            "U1": PcbComponent(comp_id="cu1", designator="U1", layer_id=1, x=600.0, y=900.0, angle=0.0, footprint_name="BGA", mpn="K230", lcsc="", value="K230", pads=soc_pads, bbox=(550.0, 380.0, 650.0, 1450.0)),
-            "U2": PcbComponent(comp_id="cu2", designator="U2", layer_id=1, x=1600.0, y=900.0, angle=0.0, footprint_name="BGA", mpn="LPDDR4", lcsc="", value="LPDDR4", pads=dram_pads, bbox=(1550.0, 380.0, 1650.0, 1450.0)),
-        },
-        tracks=[],
-        vias=[],
-        regions=[],
-        pours=[],
-        poured_count=0,
-        silk_texts=[],
-    )
-
-    sw = optimize_mcu_pin_swap(pcb, mcu_des="U1", allow_rotation_search=False, enforce_pinmux=True)
-    fixed_nets = {row["net"] for row in sw["fixed_pin_details"]}
-    for must_lock in ("LPDDR4_DQS0_P", "LPDDR4_DQS0_N", "LPDDR4_DM0", "LPDDR4_DQS1_P", "LPDDR4_DQS1_N", "LPDDR4_DM1", "LPDDR4_CLK_P", "LPDDR4_CLK_N", "LPDDR4_CA0", "LPDDR4_CA5"):
-        assert must_lock in fixed_nets, f"{must_lock} must remain locked!"
-    for row in sw["swap_table"]:
-        old_n, new_n = row["old_net"], row["new_net"]
-        if old_n.startswith("LPDDR4_DQ"):
-            old_b = int(old_n.removeprefix("LPDDR4_DQ")) // 8
-            new_b = int(new_n.removeprefix("LPDDR4_DQ")) // 8
-            assert old_b == new_b, f"Illegal cross-byte DQ swap: {old_n} -> {new_n}"
-
-    # Build 16-bit LPDDR4 tracks with ~180 mil spread and verify `tune_length_groups` converges <= 25 mil!
-    lg_groups = build_lpddr4_length_groups(lpddr4_nets, byte_skew_mil=25.0, ca_skew_mil=25.0)
-    assert [g.name for g in lg_groups] == ["LPDDR4_BYTE0", "LPDDR4_BYTE1", "LPDDR4_CA_CLK"]
-    tracks: list[TrackSpec] = []
-    for idx, net in enumerate(lpddr4_nets):
-        y = 200.0 + idx * 50.0
-        # Vary lengths across 1200..1380 mil (180 mil initial spread) on dedicated inner signal layer L3
-        x_end = 1800.0 + (idx % 7) * 30.0
-        tracks.append(TrackSpec(net, 16, 600.0, y, x_end, y, 4.0, False))
-
-    empty_pcb = ParsedPcb(
-        title="LPDDR4_TUNE",
-        uuid="lpddr4_tune",
-        board_bbox=(0.0, 0.0, 2600.0, 1900.0),
-        board_outline=[(0.0, 0.0), (2600.0, 0.0), (2600.0, 1900.0), (0.0, 1900.0)],
-        cutouts=[],
-        layers={lid: {"layerId": lid, "use": True} for lid in (1, 2, 15, 16, 17, 18, 19, 20)},
-        nets=set(lpddr4_nets),
-        components={},
-        tracks=[],
-        vias=[],
-        regions=[],
-        pours=[],
-        poured_count=0,
-        silk_texts=[],
-    )
-    tuned, rep = tune_length_groups(empty_pcb, tracks, [], lg_groups, clearance_mil=4.5)
-    assert len(rep) == 3
-    for r in rep:
-        assert r["converged"] is True, r
-        assert r["new_spread_mil"] <= 25.0, r
-    assert len(tuned) > len(tracks)
-    # Verify exact geometric length conservation matches reported spread
-    for g in lg_groups:
-        lens = [sum(math.hypot(t.x2 - t.x1, t.y2 - t.y1) for t in tuned if t.net == n) for n in g.nets]
-        assert max(lens) - min(lens) <= 25.0

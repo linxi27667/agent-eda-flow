@@ -25,16 +25,16 @@
   };
 
   const LOCAL_SYSTEM_PROMPT = [
-    "你是 AgentEDA-Flow 离线微修助手（Author: Jeason Liu / @linxi27667）。",
-    "当前未连接本机 53 工具 Python 引擎，仅允许执行局域离线检查与安全微修复（DRC/收费孔/倒置丝印/缝合地孔/排针标脚/原理图引脚导出）。",
-    "若用户要求新建原理图、完整布局或全板布线，请提示其开启本机 AgentEDA-Flow 引擎配对，严禁瞎猜坐标或调用原生自动布线。",
+    "你是 AgentEDA-Flow 离线微修与透视助手（Author: Jeason Liu / @linxi27667），严格遵循 docs/PLUGIN_AND_BASE_CHARTER.md。",
+    "插件定位为「精准可控的手 + 实时真实的眼」：当前未连接本机 Studio 时，仅允许执行局域离线检查、选中件透视与可撤回安全微修（DRC/微孔/丝印/禁铺区/排针标脚/原理图引脚导出）。",
+    "若用户要求新建/重绘原理图或执行 PCB 摆位与走线，请引导改用 Agent 自主绘改命令（signal / draw-sch / draw-pcb），严禁瞎猜坐标、严禁调用任何自动布局或自动布线器。",
   ].join("\n");
 
   const INTENT_PROMPTS = {
-    engine_build_demo: "请严格按 agent-eda-flow 6 阶段流程，从零设计并编译一块名为 AgentEDA_Carbon_Demo 的 2 层演示板（Type-C 5V 输入、AMS1117-3.3 稳压、输入 10uF、输出 10uF + 100nF、1k 限流电阻、LED 电源指示灯、4P 排针 +3V3/5V/GND/LED_A）：1) 先查真实立创料号与物理脚序；2) 用 eda_sch_build（preset='carbon-a4'，带黑色虚线模块框）编译原理图并补右侧红字布局建议面板（eda_sch_panel），跑 eda_sch_audit(strict_opc=true, strict_visual=true)；3) 跑 eda_plan_init + eda_pcb_place(auto_plan=true, auto_resize_board=true, corner_radius_mil=118)；4) 跑 eda_pcb_route(engine='builtin', with_fanout_and_pour=true)；5) 跑 eda_ground_stitch + eda_pcb_silk_align；6) 跑 eda_pcb_audit 与 eda_client_verify(run_sch_drc=true, run_pcb_drc=true, rebuild_pours=true) 并汇报实测结果。严禁调用嘉立创原生自动布局或自动布线。",
-    engine_pcb_pipeline: "对当前原理图/工程运行确定性 4 层规则 PCB 流水线（eda_plan_init → eda_pcb_place → eda_pcb_route → eda_ground_stitch → eda_pcb_silk_align → eda_pcb_audit）并自动导回 PCB。",
-    engine_deep_audit: "导出当前板卡 .epro2 至本机 AgentEDA-Flow 引擎，执行 P1–P15 PCB 工业审计、IPC-2152 电源完整性、原理图 10 门禁、芯片电源图规则与 PinMux 深度体检。",
-    engine_reroute: "请对当前已上传的 active_board_path 板卡执行规则驱动重排与重布（禁止重跑 eda_sch_build、禁止调用嘉立创原生自动布线）：先跑 eda_plan_init + eda_pcb_audit 诊断现状，再用 eda_pcb_place(auto_plan=true) + eda_pcb_route(engine='builtin', with_fanout_and_pour=true) + eda_ground_stitch + eda_pcb_silk_align，最后跑 eda_pcb_audit 与 eda_client_verify 汇报结果并输出至 project_dir 内新路径。",
+    engine_build_demo: "请严格遵循 docs/AGENT_DRAWING.md 与 docs/PLUGIN_AND_BASE_CHARTER.md 的 Agent 自主绘改规范（严禁调用 eda_pcb_place(auto_plan=true)、eda_pcb_route 或任何自动布局/自动布线器）：1) 先查真实立创料号与物理脚序（parts --resolve / lcsc-pins）；2) 自己决定紧凑中文 carbon-a4 分区、器件朝向与全部正交连线折点，先跑 draw-sch --geometry 核实脚尖，再 draw-sch --out 写入新副本；3) 用 signal --views 追查供电/信号并跑 sch-audit --strict-opc --strict-visual 与原生审图；4) 经用户确认后，再由你显式给出 mil 坐标/线宽/过孔，通过 draw-pcb 在新副本落笔并重开核对 DRC。",
+    engine_pcb_pipeline: "查看 Agent 自主 PCB 绘改规范（signal + draw-pcb 显式落笔与副本重开验净；旧版一键 4 层自动流水线已按开发宪章冻结）。",
+    engine_deep_audit: "导出当前板卡 .epro2 副本至本机 AgentEDA-Flow 引擎，只读执行 P1–P18 PCB 工业审计、IPC-2152 电源完整性、原理图 10 门禁、芯片电源图规则与 PinMux 深度体检（不改动原板）。",
+    engine_reroute: "请对当前已上传的 active_board_path 板卡执行只读信号与未通端点排查（严禁调用 eda_pcb_place 自动选位、严禁调用 eda_pcb_route 或任何自动布线器）：先用 signal 思路梳理相关网络的串联件与分支，并运行 eda_pcb_audit 定位未通端点、间距与回流问题；向我汇总逐网冲突及建议的显式 draw-pcb 修改补丁，确认后再在新副本落笔。",
     audit_and_fix: "请对当前 PCB 做完整 DRC 与 DFM/省费体检，检查收费微孔(<0.30mm)、倒置丝印和板框尺寸；如果有安全可修项，直接修复并汇报前后对比。",
     sch_pins: "请扫描当前原理图网表，检查单端悬空网和网名拼写相似错误，并生成 C11 board_pins.h 引脚定义。",
   };
@@ -182,13 +182,14 @@
   }
 
   // -------------------------------------------------------------------------
-  // Live JLC Library Reverse-RPC Worker (`lib_Device` + `getGeometry` ~200ms)
+  // Live Reverse-RPC Worker (JLC Library + 5 Realtime Canvas Eye/Hand Primitives)
   // -------------------------------------------------------------------------
   let rpcLoopGen = 0;
   let rpcLoopRunning = false;
   let rpcHandledCount = 0;
   let jlcBridgeOnline = false;
   let jlcBridgeText = "立创库待机";
+  const rpcHighlightedNetColors = new Map();
 
   function updateBridgeSummaryUi() {
     const conn = isEngineConnected();
@@ -206,13 +207,13 @@
     if (rpcEl) {
       rpcEl.classList.toggle("online", Boolean(conn && jlcBridgeOnline));
       if (!conn) {
-        rpcEl.textContent = "立创库未配对";
+        rpcEl.textContent = "反向 RPC 未配对";
       } else if (jlcBridgeOnline) {
         rpcEl.textContent = rpcHandledCount > 0
-          ? ("立创库直连 · 已加速 " + rpcHandledCount + " 次")
-          : "立创库直连 · 待命中";
+          ? ("反向 RPC 就绪 · 已响应 " + rpcHandledCount + " 次")
+          : "反向 RPC 就绪 · 待命中";
       } else {
-        rpcEl.textContent = jlcBridgeText || "立创库待机";
+        rpcEl.textContent = jlcBridgeText || "反向 RPC 待机";
       }
     }
     if (openBtn) {
@@ -221,15 +222,869 @@
     if (pill) {
       pill.classList.toggle("online", Boolean(jlcBridgeOnline));
       pill.textContent = jlcBridgeOnline
-        ? (rpcHandledCount > 0 ? ("立创库直连 · " + rpcHandledCount + "次") : (jlcBridgeText || "立创库直连"))
+        ? (rpcHandledCount > 0 ? ("立创库/RPC · " + rpcHandledCount + "次") : (jlcBridgeText || "立创库/RPC就绪"))
         : (jlcBridgeText || "立创库待机");
     }
   }
 
   function setJlcBridgeStatus(online, text) {
     jlcBridgeOnline = Boolean(online);
-    jlcBridgeText = text || (online ? "立创库直连" : "立创库待机");
+    jlcBridgeText = text || (online ? "立创库/RPC就绪" : "立创库待机");
     updateBridgeSummaryUi();
+  }
+
+  function isPrimitiveLocked(obj) {
+    if (!obj) return false;
+    return Boolean(
+      safeGet(obj, "getState_Locked", "locked", false)
+      || safeGet(obj, "getState_Lock", "lock", false)
+      || safeGet(obj, "getState_IsLocked", "isLocked", false)
+    );
+  }
+
+  async function readActiveCopperLayers() {
+    let rawLayers = [];
+    let layerCount = 2;
+    if (EDA && EDA.pcb_Layer) {
+      if (typeof EDA.pcb_Layer.getTheNumberOfCopperLayers === "function") {
+        try {
+          const n = Number(await Promise.resolve(EDA.pcb_Layer.getTheNumberOfCopperLayers()));
+          if (Number.isInteger(n) && n >= 2) layerCount = n;
+        } catch (_e) {}
+      }
+      if (typeof EDA.pcb_Layer.getAllLayers === "function") {
+        try {
+          const ls = await Promise.resolve(EDA.pcb_Layer.getAllLayers());
+          if (Array.isArray(ls)) rawLayers = ls;
+        } catch (_e) {}
+      }
+    }
+    const activeCopperLayers = Core.normalizeCopperLayers(rawLayers, layerCount);
+    const effectiveCount = Math.max(layerCount, activeCopperLayers.length);
+    return { layerCount: effectiveCount, activeCopperLayers, rawLayers };
+  }
+
+  async function readAllBoardNets() {
+    const netSet = new Set();
+    if (EDA && EDA.pcb_Net) {
+      const fn = typeof EDA.pcb_Net.getAllNetsName === "function"
+        ? EDA.pcb_Net.getAllNetsName
+        : (typeof EDA.pcb_Net.getAllNetName === "function" ? EDA.pcb_Net.getAllNetName : null);
+      if (fn) {
+        try {
+          const arr = (await Promise.resolve(fn.call(EDA.pcb_Net))) || [];
+          for (const n of arr) {
+            const s = String(n || "").trim();
+            if (s) netSet.add(s);
+          }
+        } catch (_e) {}
+      }
+    }
+    return Array.from(netSet);
+  }
+
+  async function readSelectionSummary(docKind) {
+    if (!EDA) return [];
+    const ctrl = docKind === "pcb" ? EDA.pcb_SelectControl : (docKind === "sch" ? EDA.sch_SelectControl : null);
+    if (!ctrl) return [];
+    let prims = [];
+    try {
+      if (typeof ctrl.getAllSelectedPrimitives === "function") {
+        prims = (await Promise.resolve(ctrl.getAllSelectedPrimitives())) || [];
+      } else if (typeof ctrl.getSelectedPrimitives === "function") {
+        prims = (await Promise.resolve(ctrl.getSelectedPrimitives())) || [];
+      }
+    } catch (_e) {
+      prims = [];
+    }
+    return (Array.isArray(prims) ? prims : []).slice(0, 32).map((p) => ({
+      primitive_id: String(safeGet(p, "getState_PrimitiveId", "primitiveId", "") || ""),
+      designator: String(safeGet(p, "getState_Designator", "designator", "") || ""),
+      net: String(safeGet(p, "getState_Net", "net", "") || ""),
+      layer_id: Number(safeGet(p, "getState_Layer", "layer", 0)) || null,
+      locked: isPrimitiveLocked(p),
+    }));
+  }
+
+  async function readLivePcbSnapshot(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const st = await detectActiveDocState();
+    const { layerCount, activeCopperLayers } = await readActiveCopperLayers();
+    const { bbox, comps } = await readPcbOutlineAndComps();
+    const compList = [];
+    const compByDes = {};
+    for (const c of comps || []) {
+      const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim();
+      const pid = String(safeGet(c, "getState_PrimitiveId", "primitiveId", "") || "");
+      const rec = {
+        designator: des,
+        primitive_id: pid,
+        x_mil: Core.roundMil(safeGet(c, "getState_X", "x", 0)),
+        y_mil: Core.roundMil(safeGet(c, "getState_Y", "y", 0)),
+        angle: Core.roundDeg(safeGet(c, "getState_Rotation", "rotation", 0)),
+        layer_id: Number(safeGet(c, "getState_Layer", "layer", 1)),
+        locked: isPrimitiveLocked(c),
+        footprint: String(safeGet(c, "getState_FootprintName", "footprintName", "") || ""),
+        value: String(safeGet(c, "getState_Name", "name", "") || ""),
+      };
+      compList.push(rec);
+      if (des) compByDes[des] = rec;
+    }
+
+    const padList = [];
+    let padsReadDirect = false;
+    if (EDA && EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
+      try {
+        const rawPads = (await Promise.resolve(EDA.pcb_PrimitivePad.getAll())) || [];
+        if (Array.isArray(rawPads) && rawPads.length) {
+          padsReadDirect = true;
+          for (const pd of rawPads) {
+            padList.push({
+              designator: String(safeGet(pd, "getState_Designator", "designator", safeGet(pd, "getState_ComponentDesignator", "componentDesignator", "")) || "").trim(),
+              pad_num: String(safeGet(pd, "getState_PadNumber", "padNumber", safeGet(pd, "getState_Number", "number", "")) || "").trim(),
+              primitive_id: String(safeGet(pd, "getState_PrimitiveId", "primitiveId", "") || ""),
+              net: String(safeGet(pd, "getState_Net", "net", "") || ""),
+              layer_id: Number(safeGet(pd, "getState_Layer", "layer", 1)),
+              x_mil: Core.roundMil(safeGet(pd, "getState_X", "x", 0)),
+              y_mil: Core.roundMil(safeGet(pd, "getState_Y", "y", 0)),
+            });
+          }
+        }
+      } catch (_e) {}
+    }
+    if (!padsReadDirect && EDA && EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId === "function") {
+      for (let i = 0; i < compList.length; i += 20) {
+        const chunk = compList.slice(i, i + 20);
+        await Promise.all(chunk.map(async (c) => {
+          if (!c.primitive_id) return;
+          try {
+            const rawPins = (await Promise.resolve(EDA.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitive_id))) || [];
+            for (const p of rawPins) {
+              padList.push({
+                designator: c.designator,
+                pad_num: String(safeGet(p, "getState_PadNumber", "padNumber", safeGet(p, "getState_Number", "number", "")) || "").trim(),
+                primitive_id: String(safeGet(p, "getState_PrimitiveId", "primitiveId", "") || ""),
+                net: String(safeGet(p, "getState_Net", "net", "") || ""),
+                layer_id: Number(safeGet(p, "getState_Layer", "layer", c.layer_id)),
+                x_mil: Core.roundMil(safeGet(p, "getState_X", "x", 0)),
+                y_mil: Core.roundMil(safeGet(p, "getState_Y", "y", 0)),
+              });
+            }
+          } catch (_e) {}
+        }));
+      }
+    }
+
+    const trackList = [];
+    const trackById = {};
+    if (EDA && EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+      try {
+        const rawLines = (await Promise.resolve(EDA.pcb_PrimitiveLine.getAll())) || [];
+        for (const ln of rawLines) {
+          const pid = String(safeGet(ln, "getState_PrimitiveId", "primitiveId", "") || "");
+          const rec = {
+            id: pid,
+            primitive_id: pid,
+            net: String(safeGet(ln, "getState_Net", "net", "") || ""),
+            layer_id: Number(safeGet(ln, "getState_Layer", "layer", 1)),
+            width_mil: Core.roundMil(safeGet(ln, "getState_LineWidth", "lineWidth", 0)),
+            x1: Core.roundMil(safeGet(ln, "getState_StartX", "startX", 0)),
+            y1: Core.roundMil(safeGet(ln, "getState_StartY", "startY", 0)),
+            x2: Core.roundMil(safeGet(ln, "getState_EndX", "endX", 0)),
+            y2: Core.roundMil(safeGet(ln, "getState_EndY", "endY", 0)),
+            locked: isPrimitiveLocked(ln),
+          };
+          trackList.push(rec);
+          if (pid) trackById[pid] = rec;
+        }
+      } catch (_e) {}
+    }
+
+    const viaList = [];
+    const viaById = {};
+    if (EDA && EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.getAll === "function") {
+      try {
+        const rawVias = (await Promise.resolve(EDA.pcb_PrimitiveVia.getAll())) || [];
+        for (const v of rawVias) {
+          const pid = String(safeGet(v, "getState_PrimitiveId", "primitiveId", "") || "");
+          const rec = {
+            id: pid,
+            primitive_id: pid,
+            net: String(safeGet(v, "getState_Net", "net", "") || ""),
+            x_mil: Core.roundMil(safeGet(v, "getState_X", "x", 0)),
+            y_mil: Core.roundMil(safeGet(v, "getState_Y", "y", 0)),
+            od_mil: Core.roundMil(safeGet(v, "getState_Diameter", "diameter", 0)),
+            drill_mil: Core.roundMil(safeGet(v, "getState_HoleDiameter", "holeDiameter", 0)),
+            locked: isPrimitiveLocked(v),
+          };
+          viaList.push(rec);
+          if (pid) viaById[pid] = rec;
+        }
+      } catch (_e) {}
+    }
+
+    const ratlines = [];
+    let ratlineTotal = st.ratCount || 0;
+    if (o.includeRatlines && EDA && EDA.pcb_Document && typeof EDA.pcb_Document.getRatlines === "function") {
+      try {
+        const rl = await Promise.resolve(EDA.pcb_Document.getRatlines({ pageSize: 500 }));
+        if (rl && Number.isFinite(Number(rl.total))) ratlineTotal = Number(rl.total);
+        const rows = (rl && Array.isArray(rl.data)) ? rl.data : (Array.isArray(rl) ? rl : []);
+        for (const item of rows) {
+          const s = item && (item.start || item.from || {});
+          const e = item && (item.end || item.to || {});
+          ratlines.push({
+            net: String((item && (item.net || item.netName)) || ""),
+            x1: Core.roundMil(item.startX != null ? item.startX : (s.x != null ? s.x : 0)),
+            y1: Core.roundMil(item.startY != null ? item.startY : (s.y != null ? s.y : 0)),
+            x2: Core.roundMil(item.endX != null ? item.endX : (e.x != null ? e.x : 0)),
+            y2: Core.roundMil(item.endY != null ? item.endY : (e.y != null ? e.y : 0)),
+            from_pin: String((item && (item.fromPin || item.startPin)) || ""),
+            to_pin: String((item && (item.toPin || item.endPin)) || ""),
+          });
+        }
+      } catch (_e) {}
+    }
+
+    const netSet = new Set(await readAllBoardNets());
+    padList.forEach((p) => { if (p.net) netSet.add(p.net); });
+    trackList.forEach((t) => { if (t.net) netSet.add(t.net); });
+    viaList.forEach((v) => { if (v.net) netSet.add(v.net); });
+    const nets = Array.from(netSet).sort();
+    const bboxMil = bbox
+      ? [Core.roundMil(bbox.minX), Core.roundMil(bbox.minY), Core.roundMil(bbox.maxX), Core.roundMil(bbox.maxY)]
+      : null;
+
+    return {
+      doc_type: st.kind,
+      doc_name: st.docName,
+      layerCount,
+      activeCopperLayers,
+      bboxMil,
+      nets,
+      components: compList,
+      pads: padList,
+      tracks: trackList,
+      vias: viaList,
+      ratlines,
+      ratlineTotal,
+      boardMeta: {
+        docType: st.kind,
+        layerCount,
+        activeCopperLayers,
+        nets,
+        components: compByDes,
+        tracks: trackById,
+        vias: viaById,
+      },
+    };
+  }
+
+  async function applyNetColorBestEffort(netName, hexColor) {
+    const methods = [];
+    if (!EDA || !EDA.pcb_Net) return { ok: false, methods };
+    if (!hexColor) {
+      if (typeof EDA.pcb_Net.clearNetColor === "function") {
+        await Promise.resolve(EDA.pcb_Net.clearNetColor(netName));
+        methods.push("pcb_Net.clearNetColor");
+        return { ok: true, methods };
+      }
+      if (typeof EDA.pcb_Net.resetNetColor === "function") {
+        await Promise.resolve(EDA.pcb_Net.resetNetColor(netName));
+        methods.push("pcb_Net.resetNetColor");
+        return { ok: true, methods };
+      }
+      if (typeof EDA.pcb_Net.setNetColor === "function") {
+        await Promise.resolve(EDA.pcb_Net.setNetColor(netName, null));
+        methods.push("pcb_Net.setNetColor(null)");
+        return { ok: true, methods };
+      }
+      return { ok: false, methods };
+    }
+    const rgba = Core.hexToRgba(hexColor);
+    if (typeof EDA.pcb_Net.setNetColor === "function") {
+      try {
+        await Promise.resolve(EDA.pcb_Net.setNetColor(netName, hexColor));
+        methods.push("pcb_Net.setNetColor");
+        return { ok: true, methods };
+      } catch (_errHex) {
+        if (rgba) {
+          await Promise.resolve(EDA.pcb_Net.setNetColor(netName, rgba));
+          methods.push("pcb_Net.setNetColor(rgba)");
+          return { ok: true, methods };
+        }
+      }
+    }
+    return { ok: false, methods };
+  }
+
+  async function readNetColorBestEffort(netName) {
+    if (!EDA || !EDA.pcb_Net) return null;
+    if (typeof EDA.pcb_Net.getNetColor === "function") {
+      try {
+        return await Promise.resolve(EDA.pcb_Net.getNetColor(netName));
+      } catch (_e) {}
+    }
+    return null;
+  }
+
+  async function rpcCanvasInspectBoard(_params) {
+    const st = await detectActiveDocState();
+    const selected = await readSelectionSummary(st.kind);
+    if (st.kind !== "pcb") {
+      return {
+        ok: true,
+        doc_type: st.kind,
+        doc_name: st.docName,
+        layer_count: 0,
+        active_copper_layers: [],
+        bbox_mil: null,
+        counts: {
+          components: st.compCount || 0,
+          pads: 0,
+          tracks: 0,
+          vias: 0,
+          ratlines: 0,
+        },
+        selected,
+        units: { coords: "mil", angle: "ccw_deg" },
+      };
+    }
+    const snap = await readLivePcbSnapshot({ includeRatlines: false });
+    return {
+      ok: true,
+      doc_type: "pcb",
+      doc_name: snap.doc_name,
+      layer_count: snap.layerCount,
+      active_copper_layers: snap.activeCopperLayers,
+      bbox_mil: snap.bboxMil,
+      counts: {
+        components: snap.components.length,
+        pads: snap.pads.length,
+        tracks: snap.tracks.length,
+        vias: snap.vias.length,
+        ratlines: snap.ratlineTotal,
+        nets: snap.nets.length,
+      },
+      selected,
+      units: { coords: "mil", angle: "ccw_deg" },
+    };
+  }
+
+  async function rpcCanvasQuerySignal(params) {
+    const check = Core.validateSignalQueryParams(params);
+    if (!check.ok) {
+      return { ok: false, error: "INVALID_SIGNAL_QUERY", errors: check.errors };
+    }
+    const guard = await requireActivePcb(true);
+    if (!guard.ok) return { ok: false, error: guard.code, message: guard.error };
+    const snap = await readLivePcbSnapshot({ includeRatlines: true });
+    return Core.buildSignalQueryResult(snap, params);
+  }
+
+  async function rpcCanvasHighlightNets(params) {
+    const guard = await requireActivePcb(true);
+    if (!guard.ok) return { ok: false, error: guard.code, message: guard.error };
+    const boardNets = await readAllBoardNets();
+    const spec = Core.normalizeHighlightNetsSpec(params, boardNets.length ? boardNets : null);
+    if (!spec.ok) {
+      return { ok: false, error: "INVALID_HIGHLIGHT_SPEC", errors: spec.errors };
+    }
+
+    const appliedMethods = [];
+    if (spec.clear) {
+      const restoredNets = [];
+      if (EDA.pcb_Net && typeof EDA.pcb_Net.unhighlightAllNets === "function") {
+        await Promise.resolve(EDA.pcb_Net.unhighlightAllNets());
+        appliedMethods.push("pcb_Net.unhighlightAllNets");
+      }
+      for (const [netName, prevColor] of rpcHighlightedNetColors.entries()) {
+        try {
+          const r = await applyNetColorBestEffort(netName, prevColor || null);
+          if (r.ok) restoredNets.push(netName);
+        } catch (_e) {}
+      }
+      rpcHighlightedNetColors.clear();
+      if (EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.removeIndicatorMarkers === "function") {
+        await Promise.resolve(EDA.dmt_EditorControl.removeIndicatorMarkers());
+        appliedMethods.push("dmt_EditorControl.removeIndicatorMarkers");
+      }
+      if (EDA.pcb_SelectControl && typeof EDA.pcb_SelectControl.clearSelected === "function") {
+        await Promise.resolve(EDA.pcb_SelectControl.clearSelected());
+        appliedMethods.push("pcb_SelectControl.clearSelected");
+      }
+      return {
+        ok: true,
+        cleared: true,
+        restored_nets: restoredNets,
+        applied_methods: appliedMethods,
+      };
+    }
+
+    const highlightedNets = [];
+    const colorsApplied = {};
+    if (spec.colorGroups.length) {
+      if (EDA.pcb_Net && typeof EDA.pcb_Net.unhighlightAllNets === "function") {
+        await Promise.resolve(EDA.pcb_Net.unhighlightAllNets());
+      }
+      let snapForMarkers = null;
+      const canDrawMarkers = Boolean(EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.generateIndicatorMarkers === "function");
+      if (canDrawMarkers) {
+        snapForMarkers = await readLivePcbSnapshot({ includeRatlines: false });
+      }
+      for (const grp of spec.colorGroups) {
+        colorsApplied[grp.hex] = grp.nets.slice();
+        const markers = [];
+        for (const netName of grp.nets) {
+          highlightedNets.push(netName);
+          if (!rpcHighlightedNetColors.has(netName)) {
+            const prev = await readNetColorBestEffort(netName);
+            rpcHighlightedNetColors.set(netName, prev);
+          }
+          const colorRes = await applyNetColorBestEffort(netName, grp.hex);
+          for (const m of colorRes.methods) {
+            if (!appliedMethods.includes(m)) appliedMethods.push(m);
+          }
+          if (EDA.pcb_Net && typeof EDA.pcb_Net.highlightNet === "function") {
+            await Promise.resolve(EDA.pcb_Net.highlightNet(netName));
+            if (!appliedMethods.includes("pcb_Net.highlightNet")) appliedMethods.push("pcb_Net.highlightNet");
+          }
+          if (snapForMarkers) {
+            for (const pd of snapForMarkers.pads) {
+              if (pd.net === netName && markers.length < 48) {
+                markers.push({ type: "circle", x: pd.x_mil, y: pd.y_mil, radius: 32 });
+              }
+            }
+          }
+        }
+        if (canDrawMarkers && markers.length && grp.rgba) {
+          await Promise.resolve(
+            EDA.dmt_EditorControl.generateIndicatorMarkers(markers, { r: grp.rgba.r, g: grp.rgba.g, b: grp.rgba.b, alpha: 0.9 })
+          );
+          if (!appliedMethods.includes("dmt_EditorControl.generateIndicatorMarkers")) {
+            appliedMethods.push("dmt_EditorControl.generateIndicatorMarkers");
+          }
+        }
+      }
+    }
+
+    const focusedRefs = [];
+    const missingRefs = [];
+    if (spec.focusRefs.length) {
+      const comps = (EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAll === "function")
+        ? ((await Promise.resolve(EDA.pcb_PrimitiveComponent.getAll())) || [])
+        : [];
+      const foundByUpper = new Map();
+      for (const c of comps) {
+        const des = String(safeGet(c, "getState_Designator", "designator", "") || "").trim();
+        if (des) foundByUpper.set(des.toUpperCase(), c);
+      }
+      const ids = [];
+      for (const ref of spec.focusRefs) {
+        const c = foundByUpper.get(ref.toUpperCase());
+        if (c) {
+          const pid = safeGet(c, "getState_PrimitiveId", "primitiveId", "");
+          if (pid) ids.push(pid);
+          focusedRefs.push(ref);
+        } else {
+          missingRefs.push(ref);
+        }
+      }
+      if (ids.length && EDA.pcb_SelectControl && typeof EDA.pcb_SelectControl.doSelectPrimitives === "function") {
+        if (typeof EDA.pcb_SelectControl.clearSelected === "function") {
+          await Promise.resolve(EDA.pcb_SelectControl.clearSelected());
+        }
+        await Promise.resolve(EDA.pcb_SelectControl.doSelectPrimitives(ids));
+        appliedMethods.push("pcb_SelectControl.doSelectPrimitives");
+        if (!spec.bboxMil && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToSelectedPrimitives === "function") {
+          await Promise.resolve(EDA.dmt_EditorControl.zoomToSelectedPrimitives());
+          appliedMethods.push("dmt_EditorControl.zoomToSelectedPrimitives");
+        }
+      }
+    }
+
+    if (spec.bboxMil && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToRegion === "function") {
+      const [x1, y1, x2, y2] = spec.bboxMil;
+      await Promise.resolve(EDA.dmt_EditorControl.zoomToRegion(x1, x2, y2, y1));
+      appliedMethods.push("dmt_EditorControl.zoomToRegion");
+    }
+
+    return {
+      ok: true,
+      cleared: false,
+      highlighted_nets: Array.from(new Set(highlightedNets)),
+      colors_applied: colorsApplied,
+      focused_refs: focusedRefs,
+      missing_refs: missingRefs,
+      bbox_mil: spec.bboxMil,
+      applied_methods: appliedMethods,
+    };
+  }
+
+  async function _normalizeCapturedImageResult(rawImg) {
+    if (!rawImg) return null;
+    if (typeof rawImg === "string") {
+      const s = rawImg.trim();
+      if (s.startsWith("data:image/")) {
+        const comma = s.indexOf(",");
+        const header = s.slice(5, comma);
+        const mime = header.split(";")[0] || "image/png";
+        const b64 = comma > 0 ? s.slice(comma + 1) : "";
+        if (b64.length > 32) return { mime_type: mime, base64: b64, data_url: s };
+      }
+      return null;
+    }
+    if (typeof Blob !== "undefined" && rawImg instanceof Blob && rawImg.size > 32) {
+      const bytes = new Uint8Array(await rawImg.arrayBuffer());
+      const mime = rawImg.type || "image/png";
+      const b64 = bytesToBase64Chunked(bytes);
+      return { mime_type: mime, base64: b64, data_url: "data:" + mime + ";base64," + b64 };
+    }
+    if (rawImg instanceof ArrayBuffer && rawImg.byteLength > 32) {
+      const bytes = new Uint8Array(rawImg);
+      const b64 = bytesToBase64Chunked(bytes);
+      return { mime_type: "image/png", base64: b64, data_url: "data:image/png;base64," + b64 };
+    }
+    if (rawImg && typeof rawImg === "object" && typeof rawImg.dataUrl === "string") {
+      return _normalizeCapturedImageResult(rawImg.dataUrl);
+    }
+    return null;
+  }
+
+  async function rpcCanvasCaptureViewport(params) {
+    const spec = Core.validateCaptureViewportParams(params);
+    if (!spec.ok) {
+      return { ok: false, error: "INVALID_CAPTURE_PARAMS", errors: spec.errors };
+    }
+    const st = await detectActiveDocState();
+    if (!st.hasHost || (st.kind !== "pcb" && st.kind !== "sch")) {
+      return { ok: false, error: "NO_ACTIVE_DOCUMENT", reason: "No active PCB or schematic document open in EasyEDA Pro." };
+    }
+
+    const savedLayerVis = [];
+    let activeLayersBefore = [];
+    let currentBbox = spec.bboxMil;
+    if (st.kind === "pcb") {
+      const layerInfo = await readActiveCopperLayers();
+      activeLayersBefore = layerInfo.activeCopperLayers.map((l) => l.layer_id);
+      for (const rawL of layerInfo.rawLayers || []) {
+        const lid = Number(rawL && (rawL.id != null ? rawL.id : rawL.layerId));
+        if (Number.isInteger(lid) && rawL && rawL.visible !== undefined) {
+          savedLayerVis.push({ id: lid, visible: Boolean(rawL.visible) });
+        }
+      }
+      if (!currentBbox) {
+        const { bbox } = await readPcbOutlineAndComps();
+        if (bbox) {
+          currentBbox = [Core.roundMil(bbox.minX), Core.roundMil(bbox.minY), Core.roundMil(bbox.maxX), Core.roundMil(bbox.maxY)];
+        }
+      }
+    }
+
+    let savedViewport = null;
+    if (EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.getCurrentViewport === "function") {
+      try { savedViewport = await Promise.resolve(EDA.dmt_EditorControl.getCurrentViewport()); } catch (_e) {}
+    }
+
+    let captured = null;
+    let captureMethod = "";
+    let viewRestored = false;
+    try {
+      if (st.kind === "pcb" && spec.visibleLayers && EDA.pcb_Layer && typeof EDA.pcb_Layer.setLayerVisible === "function") {
+        const visSet = new Set(spec.visibleLayers);
+        for (const lv of savedLayerVis) {
+          await Promise.resolve(EDA.pcb_Layer.setLayerVisible(lv.id, visSet.has(lv.id)));
+        }
+      }
+      if (spec.focusRefs.length) {
+        await locateDesignatorsOnCanvas(spec.focusRefs);
+      }
+      if (spec.bboxMil && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToRegion === "function") {
+        const [x1, y1, x2, y2] = spec.bboxMil;
+        await Promise.resolve(EDA.dmt_EditorControl.zoomToRegion(x1, x2, y2, y1));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+
+      const probes = [
+        ["dmt_EditorControl.getCurrentDocumentScreenshot", () => EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.getCurrentDocumentScreenshot === "function" ? EDA.dmt_EditorControl.getCurrentDocumentScreenshot() : null],
+        ["dmt_EditorControl.captureViewport", () => EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.captureViewport === "function" ? EDA.dmt_EditorControl.captureViewport() : null],
+        ["dmt_EditorControl.exportImage", () => EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.exportImage === "function" ? EDA.dmt_EditorControl.exportImage("png") : null],
+        ["pcb_Document.exportImage", () => EDA.pcb_Document && typeof EDA.pcb_Document.exportImage === "function" ? EDA.pcb_Document.exportImage("png") : null],
+        ["pcb_Document.getViewportImage", () => EDA.pcb_Document && typeof EDA.pcb_Document.getViewportImage === "function" ? EDA.pcb_Document.getViewportImage() : null],
+        ["sys_FileManager.getImageFile", () => EDA.sys_FileManager && typeof EDA.sys_FileManager.getImageFile === "function" ? EDA.sys_FileManager.getImageFile("viewport", "png") : null],
+      ];
+      for (const [label, fn] of probes) {
+        try {
+          const res = await Promise.resolve(fn());
+          const norm = await _normalizeCapturedImageResult(res);
+          if (norm) {
+            captured = norm;
+            captureMethod = label;
+            break;
+          }
+        } catch (_e) {}
+      }
+    } finally {
+      if (spec.restoreView) {
+        try {
+          if (st.kind === "pcb" && savedLayerVis.length && EDA.pcb_Layer && typeof EDA.pcb_Layer.setLayerVisible === "function") {
+            for (const lv of savedLayerVis) {
+              await Promise.resolve(EDA.pcb_Layer.setLayerVisible(lv.id, lv.visible));
+            }
+          }
+          if (savedViewport && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToRegion === "function") {
+            const x1 = Number(savedViewport.minX != null ? savedViewport.minX : savedViewport.left);
+            const x2 = Number(savedViewport.maxX != null ? savedViewport.maxX : savedViewport.right);
+            const y2 = Number(savedViewport.maxY != null ? savedViewport.maxY : savedViewport.top);
+            const y1 = Number(savedViewport.minY != null ? savedViewport.minY : savedViewport.bottom);
+            if ([x1, x2, y1, y2].every(Number.isFinite) && x2 > x1 && y2 > y1) {
+              await Promise.resolve(EDA.dmt_EditorControl.zoomToRegion(x1, x2, y2, y1));
+            }
+          } else if (spec.bboxMil && EDA.dmt_EditorControl && typeof EDA.dmt_EditorControl.zoomToAllPrimitives === "function") {
+            await Promise.resolve(EDA.dmt_EditorControl.zoomToAllPrimitives());
+          }
+          viewRestored = true;
+        } catch (_e) {
+          viewRestored = false;
+        }
+      }
+    }
+
+    const effLayers = spec.visibleLayers || activeLayersBefore;
+    if (!captured) {
+      return {
+        ok: false,
+        unsupported: true,
+        reason: "Current EasyEDA Pro host version does not expose a canvas image capture/export API.",
+        fallback_hint: "Use `agent-eda client-verify` / native desktop viewport screenshot for real rendered captures, or `signal --views` for locator-only overlays.",
+        doc_type: st.kind,
+        doc_name: st.docName,
+        bbox_mil: currentBbox,
+        visible_layers: effLayers,
+        view_restored: viewRestored,
+      };
+    }
+
+    return {
+      ok: true,
+      doc_type: st.kind,
+      doc_name: st.docName,
+      mime_type: captured.mime_type,
+      base64: captured.base64,
+      data_url: captured.data_url,
+      capture_method: captureMethod,
+      bbox_mil: currentBbox,
+      visible_layers: effLayers,
+      view_restored: viewRestored,
+    };
+  }
+
+  async function rpcCanvasApplyExplicitPatch(params) {
+    const guard = await requireActivePcb(true);
+    if (!guard.ok) return { ok: false, error: guard.code, message: guard.error };
+
+    const beforeSnap = await readLivePcbSnapshot({ includeRatlines: false });
+    const preflight = Core.preflightValidateCanvasEdit(beforeSnap.boardMeta, params);
+    if (!preflight.ok) {
+      return {
+        ok: false,
+        error: "PREFLIGHT_FAILED",
+        errors: preflight.errors,
+        limits: preflight.limits,
+      };
+    }
+
+    const p = params && typeof params === "object" ? params : {};
+    if (p.dry_run === true) {
+      return {
+        ok: true,
+        dry_run: true,
+        preflight,
+        planned_counts: {
+          placements: p.placements ? Object.keys(p.placements).length : 0,
+          tracks: Array.isArray(p.tracks) ? p.tracks.length : 0,
+          vias: Array.isArray(p.vias) ? p.vias.length : 0,
+          colors: p.colors ? Object.keys(p.colors).length : 0,
+          remove_track_ids: Array.isArray(p.remove_track_ids) ? p.remove_track_ids.length : 0,
+          remove_via_ids: Array.isArray(p.remove_via_ids) ? p.remove_via_ids.length : 0,
+        },
+        units: { coords: "mil", angle: "ccw_deg" },
+      };
+    }
+
+    const entry = await beginTxn("显式补丁落笔 (RPC)");
+    const appliedPlan = {
+      placements: {},
+      added_track_ids: [],
+      added_via_ids: [],
+      removed_track_ids: [],
+      removed_via_ids: [],
+      colors: {},
+    };
+
+    try {
+      // 1. Delete requested tracks (record snapshots first for full rollback)
+      if (Array.isArray(p.remove_track_ids) && p.remove_track_ids.length) {
+        if (!EDA.pcb_PrimitiveLine || typeof EDA.pcb_PrimitiveLine.delete !== "function") {
+          throw new Error("Host API pcb_PrimitiveLine.delete is unavailable");
+        }
+        for (const tid of p.remove_track_ids) {
+          const prevTr = beforeSnap.boardMeta.tracks[tid];
+          if (prevTr) {
+            entry.removedTracks.push({
+              id: tid,
+              net: prevTr.net,
+              layer_id: prevTr.layer_id,
+              x1: prevTr.x1,
+              y1: prevTr.y1,
+              x2: prevTr.x2,
+              y2: prevTr.y2,
+              width_mil: prevTr.width_mil,
+            });
+          }
+        }
+        await Promise.resolve(EDA.pcb_PrimitiveLine.delete(p.remove_track_ids));
+        appliedPlan.removed_track_ids = p.remove_track_ids.slice();
+      }
+
+      // 2. Delete requested vias (record snapshots first for full rollback)
+      if (Array.isArray(p.remove_via_ids) && p.remove_via_ids.length) {
+        if (!EDA.pcb_PrimitiveVia || typeof EDA.pcb_PrimitiveVia.delete !== "function") {
+          throw new Error("Host API pcb_PrimitiveVia.delete is unavailable");
+        }
+        for (const vid of p.remove_via_ids) {
+          const prevVia = beforeSnap.boardMeta.vias[vid];
+          if (prevVia) {
+            entry.removedVias.push({
+              id: vid,
+              net: prevVia.net,
+              x_mil: prevVia.x_mil,
+              y_mil: prevVia.y_mil,
+              drill_mil: prevVia.drill_mil,
+              od_mil: prevVia.od_mil,
+            });
+          }
+        }
+        await Promise.resolve(EDA.pcb_PrimitiveVia.delete(p.remove_via_ids));
+        appliedPlan.removed_via_ids = p.remove_via_ids.slice();
+      }
+
+      // 3. Apply explicit placements
+      if (p.placements && typeof p.placements === "object") {
+        if (!EDA.pcb_PrimitiveComponent || typeof EDA.pcb_PrimitiveComponent.modify !== "function") {
+          throw new Error("Host API pcb_PrimitiveComponent.modify is unavailable");
+        }
+        for (const [ref, spec] of Object.entries(p.placements)) {
+          const cur = beforeSnap.boardMeta.components[ref];
+          const nextX = spec.pos_mil !== undefined ? Core.roundMil(spec.pos_mil[0]) : cur.x_mil;
+          const nextY = spec.pos_mil !== undefined ? Core.roundMil(spec.pos_mil[1]) : cur.y_mil;
+          const nextAngle = spec.angle !== undefined ? Core.roundDeg(spec.angle) : cur.angle;
+          const nextLayer = spec.layer_id !== undefined ? Number(spec.layer_id) : cur.layer_id;
+          entry.compMoves.push({
+            pid: cur.primitive_id,
+            designator: ref,
+            x: cur.x_mil,
+            y: cur.y_mil,
+            rotation: cur.angle,
+            layer: cur.layer_id,
+          });
+          entry.modifiedRefs.push(ref);
+          const modRes = await Promise.resolve(
+            EDA.pcb_PrimitiveComponent.modify(cur.primitive_id, {
+              x: nextX,
+              y: nextY,
+              rotation: nextAngle,
+              layer: nextLayer,
+            })
+          );
+          if (modRes === false) {
+            throw new Error("Failed to modify component placement for " + ref);
+          }
+          appliedPlan.placements[ref] = { x_mil: nextX, y_mil: nextY, angle: nextAngle, layer_id: nextLayer };
+        }
+      }
+
+      // 4. Create explicit copper track segments
+      if (Array.isArray(p.tracks) && p.tracks.length) {
+        if (!EDA.pcb_PrimitiveLine || typeof EDA.pcb_PrimitiveLine.create !== "function") {
+          throw new Error("Host API pcb_PrimitiveLine.create is unavailable");
+        }
+        for (const tr of p.tracks) {
+          const widthMil = Core.roundMil(tr.width_mil);
+          for (let i = 0; i < tr.points_mil.length - 1; i += 1) {
+            const x1 = Core.roundMil(tr.points_mil[i][0]);
+            const y1 = Core.roundMil(tr.points_mil[i][1]);
+            const x2 = Core.roundMil(tr.points_mil[i + 1][0]);
+            const y2 = Core.roundMil(tr.points_mil[i + 1][1]);
+            const created = await Promise.resolve(
+              EDA.pcb_PrimitiveLine.create(tr.net, tr.layer_id, x1, y1, x2, y2, widthMil)
+            );
+            const cid = String(safeGet(created, "getState_PrimitiveId", "primitiveId", "") || "");
+            if (!created || !cid) {
+              throw new Error("Host pcb_PrimitiveLine.create failed for net " + tr.net);
+            }
+            entry.createdLineIds.push(cid);
+            appliedPlan.added_track_ids.push(cid);
+          }
+        }
+      }
+
+      // 5. Create explicit vias
+      if (Array.isArray(p.vias) && p.vias.length) {
+        if (!EDA.pcb_PrimitiveVia || typeof EDA.pcb_PrimitiveVia.create !== "function") {
+          throw new Error("Host API pcb_PrimitiveVia.create is unavailable");
+        }
+        for (const v of p.vias) {
+          const vx = Core.roundMil(v.pos_mil[0]);
+          const vy = Core.roundMil(v.pos_mil[1]);
+          const drillMil = Core.roundMil(v.drill_mil);
+          const odMil = Core.roundMil(v.od_mil);
+          const created = await Promise.resolve(
+            EDA.pcb_PrimitiveVia.create(v.net, vx, vy, drillMil, odMil)
+          );
+          const vid = String(safeGet(created, "getState_PrimitiveId", "primitiveId", "") || "");
+          if (!created || !vid) {
+            throw new Error("Host pcb_PrimitiveVia.create failed for net " + v.net);
+          }
+          entry.createdViaIds.push(vid);
+          appliedPlan.added_via_ids.push(vid);
+        }
+      }
+
+      // 6. Apply net colors
+      if (p.colors && typeof p.colors === "object") {
+        for (const [netName, hexColor] of Object.entries(p.colors)) {
+          const prevColor = await readNetColorBestEffort(netName);
+          entry.netColorEdits.push({ net: netName, prevColor });
+          const colorRes = await applyNetColorBestEffort(netName, hexColor.toLowerCase());
+          if (!colorRes.ok) {
+            throw new Error("Host API does not support setting net color for " + netName);
+          }
+          appliedPlan.colors[netName] = hexColor.toLowerCase();
+        }
+      }
+
+      await commitTxn(entry);
+    } catch (writeErr) {
+      const rb = await revertUndoEntry(entry);
+      return {
+        ok: false,
+        error: "WRITE_FAILED_ROLLED_BACK",
+        message: String((writeErr && writeErr.message) || writeErr),
+        rolled_back: Boolean(rb && rb.ok),
+        rollback_detail: rb,
+      };
+    }
+
+    const afterSnap = await readLivePcbSnapshot({ includeRatlines: false });
+    const readbackDiff = Core.computePatchReadbackDiff(beforeSnap, afterSnap, appliedPlan);
+    return {
+      ok: true,
+      txn_id: entry.txnId,
+      applied: appliedPlan,
+      readback_diff: readbackDiff,
+      units: { coords: "mil", angle: "ccw_deg" },
+    };
   }
 
   function rankJlcDevices(items, reqLcsc) {
@@ -270,7 +1125,16 @@
   async function handlePluginRpcRequest(req) {
     const method = String((req && req.method) || "");
     const params = (req && req.params) || {};
-    if (!EDA || !EDA.lib_Device || !EDA.lib_LibrariesList) {
+    if (!EDA) {
+      return { ok: false, error: "EasyEDA host API unavailable" };
+    }
+    if (method === "canvas_inspect_board") return await rpcCanvasInspectBoard(params);
+    if (method === "canvas_query_signal") return await rpcCanvasQuerySignal(params);
+    if (method === "canvas_highlight_nets") return await rpcCanvasHighlightNets(params);
+    if (method === "canvas_capture_viewport") return await rpcCanvasCaptureViewport(params);
+    if (method === "canvas_apply_explicit_patch") return await rpcCanvasApplyExplicitPatch(params);
+
+    if (!EDA.lib_Device || !EDA.lib_LibrariesList) {
       return { ok: false, error: "EasyEDA lib_Device API unavailable" };
     }
     const sysLib = await Promise.resolve(EDA.lib_LibrariesList.getSystemLibraryUuid()).catch(() => "0819f05c4eef4c71ace90d822a990e87");
@@ -384,12 +1248,12 @@
   function startPluginRpcLoop() {
     rpcLoopGen += 1;
     const myGen = rpcLoopGen;
-    if (!isEngineConnected() || !EDA || !EDA.lib_Device) {
+    if (!isEngineConnected() || !EDA) {
       setJlcBridgeStatus(false, "立创库待机");
       return;
     }
     rpcLoopRunning = true;
-    setJlcBridgeStatus(true, "立创库直连");
+    setJlcBridgeStatus(true, "立创库/RPC就绪");
     (async () => {
       let backoffMs = 500;
       while (myGen === rpcLoopGen && isEngineConnected()) {
@@ -398,13 +1262,13 @@
           const res = await httpJsonRequest(baseUrl + "/api/plugin/rpc/poll?wait_ms=10000", "GET", null, { "X-AEF-Token": token });
           if (myGen !== rpcLoopGen) break;
           if (!res.ok) {
-            setJlcBridgeStatus(false, "立创库重连中");
+            setJlcBridgeStatus(false, "反向 RPC 重连中");
             await new Promise((r) => setTimeout(r, backoffMs));
             backoffMs = Math.min(5000, backoffMs * 2);
             continue;
           }
           backoffMs = 500;
-          setJlcBridgeStatus(true, "立创库直连");
+          setJlcBridgeStatus(true, "立创库/RPC就绪");
           const reqs = (res.json && Array.isArray(res.json.requests)) ? res.json.requests : [];
           for (const req of reqs) {
             let replyObj;
@@ -423,7 +1287,7 @@
           }
         } catch (_e) {
           if (myGen !== rpcLoopGen) break;
-          setJlcBridgeStatus(false, "立创库离线");
+          setJlcBridgeStatus(false, "反向 RPC 离线");
           await new Promise((r) => setTimeout(r, backoffMs));
           backoffMs = Math.min(5000, backoffMs * 2);
         }
@@ -602,9 +1466,11 @@
 
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
   const panels = Array.from(document.querySelectorAll(".panel"));
+  let activeTab = "tools";
 
   function switchTab(tabId) {
     const target = (tabId === "copilot" || tabId === "history") ? tabId : "tools";
+    activeTab = target;
     tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
     panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + target));
     if (target === "history") renderHistoryPanel();
@@ -848,11 +1714,14 @@
   // Complete Checkpoint Rollback & Native Undo Engine
   // -------------------------------------------------------------------------
   const undoStack = [];
+  const txnById = new Map();
   let cpSeq = 1;
 
   function createUndoEntry(label) {
+    const seq = cpSeq++;
     return {
-      id: cpSeq++,
+      id: seq,
+      txnId: "txn_" + seq + "_" + Date.now().toString(36),
       timeStr: nowTimeStr(),
       label: label || "画布修改",
       groupId: null,
@@ -860,6 +1729,9 @@
       compMoves: [],
       viaEdits: [],
       silkEdits: [],
+      removedTracks: [],
+      removedVias: [],
+      netColorEdits: [],
       createdLineIds: [],
       createdViaIds: [],
       createdRegionIds: [],
@@ -877,9 +1749,12 @@
         if (this.createdPourIds.length) parts.push("覆铜区 " + this.createdPourIds.length + " 个");
         if (this.compMoves.length) parts.push("移动 " + this.compMoves.length + " 件");
         if (this.createdLineIds.length) parts.push("画线 " + this.createdLineIds.length + " 段");
+        if (this.removedTracks.length) parts.push("删线 " + this.removedTracks.length + " 段");
         if (this.createdViaIds.length) parts.push("新增过孔 " + this.createdViaIds.length + " 个");
+        if (this.removedVias.length) parts.push("删孔 " + this.removedVias.length + " 个");
         if (this.viaEdits.length) parts.push("调整微孔 " + this.viaEdits.length + " 个");
         if (this.silkEdits.length) parts.push("扶正丝印 " + this.silkEdits.length + " 处");
+        if (this.netColorEdits.length) parts.push("网络分色 " + this.netColorEdits.length + " 项");
         if (this.createdRegionIds.length) parts.push("禁铺区 " + this.createdRegionIds.length + " 个");
         if (this.createdStringIds.length) parts.push("标脚丝印 " + this.createdStringIds.length + " 个");
         if (this.usesNativeUndo) parts.push("原生引擎动作");
@@ -893,6 +1768,9 @@
           this.compMoves.length ||
           this.viaEdits.length ||
           this.silkEdits.length ||
+          this.removedTracks.length ||
+          this.removedVias.length ||
+          this.netColorEdits.length ||
           this.createdLineIds.length ||
           this.createdViaIds.length ||
           this.createdRegionIds.length ||
@@ -942,7 +1820,11 @@
     }
     if (entry && entry.hasChanges()) {
       undoStack.push(entry);
-      if (undoStack.length > 30) undoStack.shift();
+      if (entry.txnId) txnById.set(entry.txnId, entry);
+      if (undoStack.length > 30) {
+        const evicted = undoStack.shift();
+        if (evicted && evicted.txnId) txnById.delete(evicted.txnId);
+      }
       renderHistoryPanel();
     }
     updateRollbackButtons();
@@ -951,6 +1833,7 @@
   async function revertUndoEntry(entry) {
     if (!entry || !EDA) return { ok: false, message: "无可撤回记录或未接入画布" };
     let restored = 0;
+    const errors = [];
     try {
       if (entry.createdLineIds.length && EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.delete === "function") {
         await EDA.pcb_PrimitiveLine.delete(entry.createdLineIds);
@@ -985,8 +1868,28 @@
         await EDA.sch_PrimitiveComponent.delete(entry.createdSchCompIds);
         restored += entry.createdSchCompIds.length;
       }
+      if (entry.removedTracks.length && EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.create === "function") {
+        for (const rt of entry.removedTracks.slice().reverse()) {
+          try {
+            await EDA.pcb_PrimitiveLine.create(rt.net, rt.layer_id, rt.x1, rt.y1, rt.x2, rt.y2, rt.width_mil);
+            restored += 1;
+          } catch (err) {
+            errors.push({ target: rt.id, message: String((err && err.message) || err) });
+          }
+        }
+      }
+      if (entry.removedVias.length && EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.create === "function") {
+        for (const rv of entry.removedVias.slice().reverse()) {
+          try {
+            await EDA.pcb_PrimitiveVia.create(rv.net, rv.x_mil, rv.y_mil, rv.drill_mil, rv.od_mil);
+            restored += 1;
+          } catch (err) {
+            errors.push({ target: rv.id, message: String((err && err.message) || err) });
+          }
+        }
+      }
       if (EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.modify === "function") {
-        for (const m of entry.compMoves) {
+        for (const m of entry.compMoves.slice().reverse()) {
           await EDA.pcb_PrimitiveComponent.modify(m.pid, {
             x: m.x, y: m.y, rotation: m.rotation, layer: m.layer,
           });
@@ -994,15 +1897,25 @@
         }
       }
       if (EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.modify === "function") {
-        for (const v of entry.viaEdits) {
+        for (const v of entry.viaEdits.slice().reverse()) {
           await EDA.pcb_PrimitiveVia.modify(v.pid, { holeDiameter: v.holeDiameter, diameter: v.diameter });
           restored += 1;
         }
       }
       if (EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.modify === "function") {
-        for (const s of entry.silkEdits) {
+        for (const s of entry.silkEdits.slice().reverse()) {
           await EDA.pcb_PrimitiveString.modify(s.pid, { x: s.x, y: s.y, rotation: s.rotation, mirror: s.mirror });
           restored += 1;
+        }
+      }
+      if (entry.netColorEdits.length) {
+        for (const nc of entry.netColorEdits.slice().reverse()) {
+          try {
+            await applyNetColorBestEffort(nc.net, nc.prevColor || null);
+            restored += 1;
+          } catch (err) {
+            errors.push({ target: nc.net, message: String((err && err.message) || err) });
+          }
         }
       }
       if (entry.usesNativeUndo && EDA.pcb_Document && typeof EDA.pcb_Document.undoLastCommandGroup === "function") {
@@ -1011,11 +1924,12 @@
       }
       const idx = undoStack.indexOf(entry);
       if (idx >= 0) undoStack.splice(idx, 1);
+      if (entry.txnId) txnById.delete(entry.txnId);
       renderHistoryPanel();
       await refreshBoardCtxBar();
-      return { ok: true, restored };
+      return { ok: errors.length === 0, restored, errors };
     } catch (err) {
-      return { ok: false, message: (err && err.message) || String(err) };
+      return { ok: false, message: (err && err.message) || String(err), restored, errors };
     }
   }
 
@@ -1055,7 +1969,7 @@
         '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 15"></polyline></svg>' +
         "<div>暂无画布修改记录</div>" +
-        '<div style="font-size:11px;color:var(--aef-ink-4);">当你执行布局、去耦贴脚、扇出、布线或工艺修复后，每一步都会自动出现在这里支持回退。</div>' +
+        '<div style="font-size:11px;color:var(--aef-ink-4);">当你执行微孔修复、丝印扶正、禁铺区或排针标脚等画布操作后，每一步都会自动出现在这里支持回退。</div>' +
         "</div>";
       return;
     }
@@ -1265,6 +2179,7 @@
     let layers = 2;
 
     try { layers = Number(await EDA.pcb_Layer.getTheNumberOfCopperLayers()) || 2; } catch (_e) {}
+    const viaLimits = Core.getViaRuleLimits(layers);
     try {
       if (EDA.pcb_Drc && typeof EDA.pcb_Drc.check === "function") {
         const res = await EDA.pcb_Drc.check(false, false, true);
@@ -1276,14 +2191,18 @@
         const vias = (await EDA.pcb_PrimitiveVia.getAll()) || [];
         totalVias = vias.length;
         for (const v of vias) {
-          const hd = Number(safeGet(v, "getState_HoleDiameter", "holeDiameter", 12));
-          if (Number.isFinite(hd) && hd > 0 && hd < 11.7) {
+          const hd = Number(safeGet(v, "getState_HoleDiameter", "holeDiameter", viaLimits.minDrillMil));
+          const dia = Number(safeGet(v, "getState_Diameter", "diameter", viaLimits.minOdMil));
+          const undersized = Number.isFinite(hd) && hd > 0 && (
+            hd < (viaLimits.minDrillMil - 0.1) || (Number.isFinite(dia) && dia > 0 && dia < (viaLimits.minOdMil - 0.1))
+          );
+          if (undersized) {
             paidVias.push({
               pid: safeGet(v, "getState_PrimitiveId", "primitiveId", ""),
               x: Number(safeGet(v, "getState_X", "x", 0)),
               y: Number(safeGet(v, "getState_Y", "y", 0)),
               holeMil: Math.round(hd * 10) / 10,
-              diaMil: Math.round(Number(safeGet(v, "getState_Diameter", "diameter", 20)) * 10) / 10,
+              diaMil: Math.round(dia * 10) / 10,
             });
           }
         }
@@ -1324,9 +2243,9 @@
     const health = Core.computeBoardHealthScore({
       dfmErrors: drcErrors.length,
       paidViaCount: paidVias.length,
-      upsideDownSilkCount: upsideDownSilks.length,
+      silkUpsideDown: upsideDownSilks.length,
       bomSavableKinds: extKinds.size,
-      overFreeSize,
+      over100mm: overFreeSize,
     });
 
     const findings = [];
@@ -1340,8 +2259,10 @@
     }
     if (paidVias.length) {
       findings.push({
-        sev: "WARN", dim: "成本", target: paidVias.length + " 个收费孔",
-        msg: "检测到孔径 < 11.8mil (0.30mm) 微孔，扩至 12/20mil 可省微孔费 ¥50",
+        sev: "WARN", dim: "成本", target: paidVias.length + " 个过小过孔",
+        msg: layers >= 6
+          ? ("检测到低于 6L+ BGA VIPPO 下限 (14/8mil) 的过孔，建议扩至 >= 14/8mil")
+          : ("检测到低于 " + layers + "L 工艺底线 (24/12mil) 的微孔，扩至 24/12mil 可免微孔费并满足量产规范"),
         x: paidVias[0].x, y: paidVias[0].y,
       });
     }
@@ -1399,66 +2320,175 @@
     };
   }
 
-  async function applySafeFixActionList(actions, stackupCode, undoEntry) {
+  async function applySafeFixActionList(actions, stackupCode, undoEntry, opts) {
     const guard = await requireActivePcb(true);
-    if (!guard.ok) return { ok: false, message: guard.error, error: guard.error };
+    if (!guard.ok) return { ok: false, message: guard.error, error: guard.error, results: [], errors: [{ code: guard.code, message: guard.error }] };
     const acts = Array.isArray(actions) ? actions : [];
     const results = [];
+    const allErrors = [];
+    const layerInfo = await readActiveCopperLayers();
+    const viaLimits = Core.getViaRuleLimits(layerInfo.layerCount);
 
     for (const act of acts) {
       if (act === "fix_microvias") {
         let fixed = 0;
+        let preservedVippo = 0;
+        let skippedLocked = 0;
+        const actErrors = [];
         if (EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.getAll === "function" && typeof EDA.pcb_PrimitiveVia.modify === "function") {
           const vias = (await EDA.pcb_PrimitiveVia.getAll()) || [];
           for (const v of vias) {
-            const hd = Number(safeGet(v, "getState_HoleDiameter", "holeDiameter", 12));
-            const dia = Number(safeGet(v, "getState_Diameter", "diameter", 20));
-            const pid = safeGet(v, "getState_PrimitiveId", "primitiveId", "");
-            if (pid && Number.isFinite(hd) && hd > 0 && hd < 11.7) {
-              await EDA.pcb_PrimitiveVia.modify(pid, { holeDiameter: 12, diameter: Math.max(dia || 0, 20) });
+            const hd = Number(safeGet(v, "getState_HoleDiameter", "holeDiameter", viaLimits.minDrillMil));
+            const dia = Number(safeGet(v, "getState_Diameter", "diameter", viaLimits.minOdMil));
+            const pid = String(safeGet(v, "getState_PrimitiveId", "primitiveId", "") || "");
+            if (!pid || !Number.isFinite(hd) || hd <= 0) continue;
+            if (layerInfo.layerCount >= 6 && dia >= 14 && hd >= 8 && (dia < 24 || hd < 12)) {
+              preservedVippo += 1;
+              continue;
+            }
+            const needsFix = hd < (viaLimits.minDrillMil - 0.1) || (Number.isFinite(dia) && dia > 0 && dia < (viaLimits.minOdMil - 0.1));
+            if (!needsFix) continue;
+            if (isPrimitiveLocked(v)) {
+              skippedLocked += 1;
+              actErrors.push({ code: "ERR_LOCKED_OBJECT", target: pid, message: "过孔已锁定，已跳过修改: " + pid });
+              continue;
+            }
+            const nextHole = Math.max(hd, viaLimits.minDrillMil);
+            const nextDia = Math.max(Number.isFinite(dia) ? dia : 0, viaLimits.minOdMil, nextHole + 6);
+            try {
+              const okMod = await EDA.pcb_PrimitiveVia.modify(pid, { holeDiameter: nextHole, diameter: nextDia });
+              if (okMod === false) {
+                actErrors.push({ code: "ERR_WRITE_FAILED", target: pid, message: "修改过孔返回 false: " + pid });
+                continue;
+              }
               if (undoEntry) undoEntry.viaEdits.push({ pid, holeDiameter: hd, diameter: dia });
               fixed += 1;
+            } catch (err) {
+              actErrors.push({ code: "ERR_WRITE_FAILED", target: pid, message: String((err && err.message) || err) });
             }
           }
+        } else {
+          actErrors.push({ code: "ERR_API_UNAVAILABLE", message: "宿主未暴露 pcb_PrimitiveVia.modify" });
         }
-        results.push({ action: act, ok: true, detail: "已放大收费微孔 " + fixed + " 个至 12/20mil" });
+        allErrors.push(...actErrors);
+        const targetSpec = viaLimits.minOdMil + "/" + viaLimits.minDrillMil + "mil";
+        const extra = [
+          preservedVippo ? ("保留 6L+ 合法 VIPPO " + preservedVippo + " 个") : "",
+          skippedLocked ? ("跳过锁定 " + skippedLocked + " 个") : "",
+          actErrors.length ? ("失败 " + actErrors.length + " 项") : "",
+        ].filter(Boolean).join("，");
+        results.push({
+          action: act,
+          ok: actErrors.length === 0,
+          fixed,
+          preservedVippo,
+          skippedLocked,
+          errors: actErrors,
+          detail: layerInfo.layerCount + "L 规则(" + targetSpec + ")：已放大过小过孔 " + fixed + " 个" + (extra ? ("（" + extra + "）") : ""),
+        });
       } else if (act === "fix_silkscreen") {
         let fixed = 0;
+        let skippedLocked = 0;
+        const actErrors = [];
         if (EDA.pcb_PrimitiveString && typeof EDA.pcb_PrimitiveString.getAll === "function" && typeof EDA.pcb_PrimitiveString.modify === "function") {
           const strs = (await EDA.pcb_PrimitiveString.getAll()) || [];
           for (const s of strs) {
             const ly = Number(safeGet(s, "getState_Layer", "layer", 0));
             if (ly !== 3 && ly !== 4) continue;
             const rot = Number(safeGet(s, "getState_Rotation", "rotation", 0));
-            if (!Core.isUpsideDownAngle(rot)) continue;
-            const pid = safeGet(s, "getState_PrimitiveId", "primitiveId", "");
-            if (pid) {
-              await EDA.pcb_PrimitiveString.modify(pid, { rotation: Core.suggestUprightAngle(rot) });
+            const mirror = Boolean(safeGet(s, "getState_Mirror", "mirror", false));
+            const needsUpright = Core.isUpsideDownAngle(rot);
+            const needsMirrorFix = ly === 4 && mirror === true;
+            if (!needsUpright && !needsMirrorFix) continue;
+            const pid = String(safeGet(s, "getState_PrimitiveId", "primitiveId", "") || "");
+            if (!pid) continue;
+            if (isPrimitiveLocked(s)) {
+              skippedLocked += 1;
+              actErrors.push({ code: "ERR_LOCKED_OBJECT", target: pid, message: "丝印已锁定，已跳过修改: " + pid });
+              continue;
+            }
+            const origX = Number(safeGet(s, "getState_X", "x", 0));
+            const origY = Number(safeGet(s, "getState_Y", "y", 0));
+            const fontSize = Number(safeGet(s, "getState_FontSize", "fontSize", 26));
+            const patch = Core.computeUprightSilkTransform({
+              source: "string",
+              layer: ly,
+              x: origX,
+              y: origY,
+              rotation: rot,
+              fontSize,
+              mirror,
+            });
+            try {
+              const okMod = await EDA.pcb_PrimitiveString.modify(pid, patch);
+              if (okMod === false) {
+                actErrors.push({ code: "ERR_WRITE_FAILED", target: pid, message: "修改丝印返回 false: " + pid });
+                continue;
+              }
               if (undoEntry) {
                 undoEntry.silkEdits.push({
-                  pid, x: Number(safeGet(s, "getState_X", "x", 0)),
-                  y: Number(safeGet(s, "getState_Y", "y", 0)),
-                  rotation: rot, mirror: Boolean(safeGet(s, "getState_Mirror", "mirror", false)),
+                  pid,
+                  x: origX,
+                  y: origY,
+                  rotation: rot,
+                  mirror,
                 });
               }
               fixed += 1;
+            } catch (err) {
+              actErrors.push({ code: "ERR_WRITE_FAILED", target: pid, message: String((err && err.message) || err) });
             }
           }
+        } else {
+          actErrors.push({ code: "ERR_API_UNAVAILABLE", message: "宿主未暴露 pcb_PrimitiveString.modify" });
         }
-        results.push({ action: act, ok: true, detail: "已扶正倒置丝印 " + fixed + " 处" });
+        allErrors.push(...actErrors);
+        const extra = [
+          skippedLocked ? ("跳过锁定 " + skippedLocked + " 处") : "",
+          actErrors.length ? ("失败 " + actErrors.length + " 项") : "",
+        ].filter(Boolean).join("，");
+        results.push({
+          action: act,
+          ok: actErrors.length === 0,
+          fixed,
+          skippedLocked,
+          errors: actErrors,
+          detail: "已扶正倒置/反印丝印 " + fixed + " 处（含锚点防压盘补偿）" + (extra ? ("（" + extra + "）") : ""),
+        });
       } else if (act === "add_stitch_vias") {
         let created = 0;
+        const actErrors = [];
+        const boardNets = await readAllBoardNets();
+        const targetGndNet = String((opts && opts.net) || "GND").trim();
+        if (!boardNets.includes(targetGndNet)) {
+          const errObj = {
+            code: "ERR_UNKNOWN_NET",
+            target: targetGndNet,
+            message: "当前板不存在目标地网 '" + targetGndNet + "'，已按 Fail-Fast 拒写（请先确认板内真实地网名）。",
+          };
+          actErrors.push(errObj);
+          allErrors.push(errObj);
+          results.push({ action: act, ok: false, error: "ERR_UNKNOWN_NET", errors: actErrors, detail: errObj.message });
+          continue;
+        }
         const { bbox } = await readPcbOutlineAndComps();
-        if (bbox && EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.create === "function") {
+        if (!bbox) {
+          const errObj = { code: "ERR_INVALID_GEOMETRY", message: "无法解析当前 PCB 板框范围，已取消生成缝合地孔。" };
+          actErrors.push(errObj);
+          allErrors.push(errObj);
+          results.push({ action: act, ok: false, errors: actErrors, detail: errObj.message });
+          continue;
+        }
+        if (EDA.pcb_PrimitiveVia && typeof EDA.pcb_PrimitiveVia.create === "function") {
           const existing = (await EDA.pcb_PrimitiveVia.getAll()) || [];
           const exPts = existing.map((v) => ({
             x: Number(safeGet(v, "getState_X", "x", 0)),
             y: Number(safeGet(v, "getState_Y", "y", 0)),
-            r: Math.max(12, Number(safeGet(v, "getState_Diameter", "diameter", 20)) * 0.5),
+            r: Math.max(12, Number(safeGet(v, "getState_Diameter", "diameter", viaLimits.minOdMil)) * 0.5),
           }));
           const padObs = [];
-          try {
-            if (EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
+          if (EDA.pcb_PrimitivePad && typeof EDA.pcb_PrimitivePad.getAll === "function") {
+            try {
               const allPads = (await EDA.pcb_PrimitivePad.getAll()) || [];
               for (const pd of allPads) {
                 const px = Number(safeGet(pd, "getState_X", "x", NaN));
@@ -1474,11 +2504,13 @@
                 const hh = Math.max(16, (swap ? pw : ph) * 0.5);
                 padObs.push({ x: px, y: py, hw, hh, r: Math.hypot(hw, hh) });
               }
+            } catch (err) {
+              actErrors.push({ code: "ERR_READ_PADS", message: "读取焊盘避障失败: " + String((err && err.message) || err) });
             }
-          } catch (_e) {}
+          }
           const lineObs = [];
-          try {
-            if (EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+          if (EDA.pcb_PrimitiveLine && typeof EDA.pcb_PrimitiveLine.getAll === "function") {
+            try {
               const allLines = (await EDA.pcb_PrimitiveLine.getAll()) || [];
               for (const ln of allLines.slice(0, 600)) {
                 const x1 = Number(safeGet(ln, "getState_StartX", "startX", NaN));
@@ -1490,8 +2522,10 @@
                   lineObs.push({ x1, y1, x2, y2, hw: Math.max(4, lw * 0.5) });
                 }
               }
+            } catch (err) {
+              actErrors.push({ code: "ERR_READ_LINES", message: "读取走线避障失败: " + String((err && err.message) || err) });
             }
-          } catch (_e) {}
+          }
           if (!padObs.length && EDA.pcb_PrimitiveComponent && typeof EDA.pcb_PrimitiveComponent.getAll === "function") {
             const { comps } = await readPcbOutlineAndComps();
             const pm = await readPinsMapForComps(comps, 120);
@@ -1501,22 +2535,49 @@
               }
             }
           }
+          const pitchMil = Math.max(80, Number(opts && opts.pitchMil) || 200);
+          const edgeInsetMil = Math.max(30, Number(opts && opts.edgeInsetMil) || 65);
           const plan = Core.planGndStitchVias(
-            bbox, { pads: padObs, vias: exPts, lines: lineObs },
-            { pitchMil: 200, edgeInsetMil: 65, viaHoleMil: 12.1, viaDiamMil: 20.5, clearanceMil: 30, maxVias: 80 }
+            bbox,
+            { pads: padObs, vias: exPts, lines: lineObs },
+            {
+              pitchMil,
+              edgeInsetMil,
+              viaHoleMil: viaLimits.minDrillMil,
+              viaDiamMil: viaLimits.minOdMil,
+              clearanceMil: 30,
+              maxVias: 80,
+            }
           );
           for (const pt of (plan.vias || [])) {
             try {
-              const nv = await EDA.pcb_PrimitiveVia.create("GND", pt.x, pt.y, 12, 20);
-              const npid = safeGet(nv, "getState_PrimitiveId", "primitiveId", "");
-              if (npid && undoEntry) undoEntry.createdViaIds.push(npid);
+              const nv = await EDA.pcb_PrimitiveVia.create(targetGndNet, pt.x, pt.y, viaLimits.minDrillMil, viaLimits.minOdMil);
+              const npid = String(safeGet(nv, "getState_PrimitiveId", "primitiveId", "") || "");
+              if (!nv || !npid) {
+                actErrors.push({ code: "ERR_WRITE_FAILED", target: pt.x + "," + pt.y, message: "创建缝合地孔未返回图元 ID" });
+                continue;
+              }
+              if (undoEntry) undoEntry.createdViaIds.push(npid);
               created += 1;
-            } catch (_e) {}
+            } catch (err) {
+              actErrors.push({ code: "ERR_WRITE_FAILED", target: pt.x + "," + pt.y, message: String((err && err.message) || err) });
+            }
           }
+        } else {
+          actErrors.push({ code: "ERR_API_UNAVAILABLE", message: "宿主未暴露 pcb_PrimitiveVia.create" });
         }
-        results.push({ action: act, ok: true, detail: "已在板框四周生成避障 GND 缝合地孔 " + created + " 个 (12/20mil)" });
+        allErrors.push(...actErrors);
+        results.push({
+          action: act,
+          ok: actErrors.length === 0,
+          created,
+          net: targetGndNet,
+          errors: actErrors,
+          detail: "已在板框四周生成避障 " + targetGndNet + " 缝合地孔 " + created + " 个 (" + viaLimits.minOdMil + "/" + viaLimits.minDrillMil + "mil)" + (actErrors.length ? ("，失败 " + actErrors.length + " 处") : ""),
+        });
       } else if (act === "add_keepout") {
         let created = 0;
+        const actErrors = [];
         const { comps } = await readPcbOutlineAndComps();
         if (EDA.pcb_PrimitiveRegion && typeof EDA.pcb_PrimitiveRegion.create === "function" && EDA.pcb_MathPolygon && typeof EDA.pcb_MathPolygon.createPolygon === "function") {
           for (const c of comps) {
@@ -1529,15 +2590,31 @@
             try {
               const poly = EDA.pcb_MathPolygon.createPolygon([cx - half, cy - half, "L", cx + half, cy - half, cx + half, cy + half, cx - half, cy + half]);
               const reg = await EDA.pcb_PrimitiveRegion.create(1, poly, [3], "AEF_KP_" + des);
-              const rpid = safeGet(reg, "getState_PrimitiveId", "primitiveId", "");
-              if (rpid && undoEntry) undoEntry.createdRegionIds.push(rpid);
+              const rpid = String(safeGet(reg, "getState_PrimitiveId", "primitiveId", "") || "");
+              if (!reg || !rpid) {
+                actErrors.push({ code: "ERR_WRITE_FAILED", target: des, message: "创建禁铺区未返回图元 ID: " + des });
+                continue;
+              }
+              if (undoEntry) undoEntry.createdRegionIds.push(rpid);
               created += 1;
-            } catch (_e) {}
+            } catch (err) {
+              actErrors.push({ code: "ERR_WRITE_FAILED", target: des, message: String((err && err.message) || err) });
+            }
           }
+        } else {
+          actErrors.push({ code: "ERR_API_UNAVAILABLE", message: "宿主未暴露 pcb_PrimitiveRegion.create / pcb_MathPolygon.createPolygon" });
         }
-        results.push({ action: act, ok: true, detail: "已为晶振/电感添加顶层禁铺区 " + created + " 个" });
+        allErrors.push(...actErrors);
+        results.push({
+          action: act,
+          ok: actErrors.length === 0,
+          created,
+          errors: actErrors,
+          detail: "已为晶振/电感添加顶层禁铺区 " + created + " 个" + (actErrors.length ? ("，失败 " + actErrors.length + " 处") : ""),
+        });
       } else if (act === "label_header_pins") {
         let created = 0;
+        const actErrors = [];
         const { comps } = await readPcbOutlineAndComps();
         const hdrs = comps.filter((c) => /^(J|CN|JP|P|TB)\d+/i.test(String(safeGet(c, "getState_Designator", "designator", "") || "")));
         const pinsMap = await readPinsMapForComps(hdrs, 40);
@@ -1551,19 +2628,44 @@
           for (const lb of plan.labels || []) {
             try {
               const ns = await EDA.pcb_PrimitiveString.create(lb.layer, lb.x, lb.y, lb.text, "default", lb.fontSize, lb.lineWidth, 0, lb.rotation, false, 0, false, false);
-              const spid = safeGet(ns, "getState_PrimitiveId", "primitiveId", "");
-              if (spid && undoEntry) undoEntry.createdStringIds.push(spid);
+              const spid = String(safeGet(ns, "getState_PrimitiveId", "primitiveId", "") || "");
+              if (!ns || !spid) {
+                actErrors.push({ code: "ERR_WRITE_FAILED", target: lb.header + "." + lb.pinNumber, message: "创建丝印标脚未返回图元 ID" });
+                continue;
+              }
+              if (undoEntry) undoEntry.createdStringIds.push(spid);
               created += 1;
-            } catch (_e) {}
+            } catch (err) {
+              actErrors.push({ code: "ERR_WRITE_FAILED", target: lb.header + "." + lb.pinNumber, message: String((err && err.message) || err) });
+            }
           }
+        } else {
+          actErrors.push({ code: "ERR_API_UNAVAILABLE", message: "宿主未暴露 pcb_PrimitiveString.create" });
         }
-        results.push({ action: act, ok: true, detail: "已添加排针语义丝印 " + created + " 个" });
+        allErrors.push(...actErrors);
+        results.push({
+          action: act,
+          ok: actErrors.length === 0,
+          created,
+          errors: actErrors,
+          detail: "已添加排针语义丝印 " + created + " 个" + (actErrors.length ? ("，失败 " + actErrors.length + " 处") : ""),
+        });
       } else if (act === "inject_impedance_rules") {
         const res = await injectImpedanceRulesForStackup(stackupCode || el("stackupSelect").value);
+        if (!res.ok) allErrors.push({ code: "ERR_RULES_INJECT", message: res.message });
         results.push({ action: act, ok: res.ok, detail: res.message });
       }
     }
-    return { ok: true, results };
+    const okAll = allErrors.length === 0 && results.every((r) => r.ok);
+    const summaryMsg = results.map((r) => r.detail).filter(Boolean).join("；")
+      || (allErrors[0] && allErrors[0].message)
+      || "";
+    return {
+      ok: okAll,
+      message: okAll ? undefined : summaryMsg,
+      results,
+      errors: allErrors,
+    };
   }
 
   async function injectImpedanceRulesForStackup(stackupCode) {
@@ -2809,7 +3911,7 @@
           hasError = true;
           finalMd = "### 引擎执行报错\n" + String(d.message || d.code || "未知错误");
           if (/502|503|504|429/.test(finalMd)) {
-            finalMd += "\n\n> 上游模型网关临时故障，请稍后重试，或点击右上角切换模型配置。你也可以直接使用「一键跑 4 层规则 PCB」「深度体检」等零 LLM 依赖能力。";
+            finalMd += "\n\n> 上游模型网关临时故障，请稍后重试，或点击右上角切换模型配置。你也可以先使用「当前板深度体检」、离线工具箱，或在本地终端通过 `signal` / `draw-sch` / `draw-pcb` 继续自主绘改。";
           }
           ui.setMarkdown(finalMd, "err");
         } else if (ev.type === "brake_triggered") {
@@ -2935,7 +4037,7 @@
           "### 已从 Studio 拉取并打开：**" + esc(imp.friendly_name) + "**\n" +
           "- 已绑定工程 ID：`" + esc(engineProjectId) + "`\n" +
           "- 打开文档：**" + esc(imp.opened_doc || "未自动打开") + "**\n\n" +
-          "下一步可直接点 **「当前板 15 门禁 + PI 深度体检」** 或 **「从当前原理图一键跑 4 层规则 PCB」**。"
+          "下一步可直接点 **「当前板深度体检」**，或通过本地 CLI（`signal` / `draw-sch` / `draw-pcb`）在新副本上显式绘改后再拉回原生核对。"
         );
         ui.setActions({
           showBackHome: true,
@@ -3028,7 +4130,7 @@
           "### 已从 Studio 拉取并打开：**" + esc(imp.friendly_name) + "**\n" +
           "- 已绑定工程 ID：`" + esc(engineProjectId) + "`\n" +
           "- 打开文档：**" + esc(imp.opened_doc || "未自动打开") + "**\n\n" +
-          "下一步可直接点 **「当前板 15 门禁 + PI 深度体检」** 或 **「从当前原理图一键跑 4 层规则 PCB」**。"
+          "下一步可直接点 **「当前板深度体检」**，或通过本地 CLI（`signal` / `draw-sch` / `draw-pcb`）在新副本上显式绘改后再拉回原生核对。"
         );
         ui.setActions({
           showBackHome: true,
@@ -3187,12 +4289,41 @@
         return;
       }
 
+      if (fallbackIntentId === "engine_pcb_pipeline") {
+        const manualCmd = [
+          "python -m agent_eda_flow.cli signal --path <BOARD_DIR> --net <EXACT_NET> --views <VIEW_DIR>",
+          "python -m agent_eda_flow.cli draw-pcb --path <BOARD_DIR> --patch actions.json --out <NEXT_COPY>",
+          "python -m agent_eda_flow.cli eprj3 netcheck --dir <NEXT_COPY> --json",
+        ].join("\n");
+        ui.setMarkdown(
+          "### 自主 PCB 绘改指引（遵守开发宪章，已停用一键自动布线）\n" +
+          "依据 `docs/PLUGIN_AND_BASE_CHARTER.md` 与 `docs/AGENT_DRAWING.md`，**设计决策权由 Agent 独占**，不再默认运行旧版自动选位/自动布线流水线：\n" +
+          "- **先查事实**：用 `signal` 追查供电、串联器件、分支与未通端点，核对实际板网名、层号与焊盘坐标（mil）；\n" +
+          "- **显式落笔**：由 Agent 指定 `placements` / `tracks` / `vias` / `colors`，用 `draw-pcb` 写入独立新副本（源工程只读，撤回即回到父副本）；\n" +
+          "- **重开验净**：重开比对逐焊盘网表、`offline_drc`、`eprj3 netcheck` 与嘉立创原生 V4.1.128 DRC。\n\n" +
+          "```powershell\n" + manualCmd + "\n```\n\n" +
+          "> 伴生插件专注做「精准可控的手 + 实时真实的眼」（选中件透视、立创真库加速、深度体检与 `.epro2` 副本同步）。",
+          null
+        );
+        const guideBtns = [
+          { label: "复制 draw-pcb 命令模板", primary: true, onClick: () => copyText(manualCmd, "已复制自主 PCB 绘改命令模板") },
+        ];
+        if (isEngineConnected()) {
+          guideBtns.push({
+            label: "深度体检当前板",
+            onClick: () => runUserPrompt(INTENT_PROMPTS.engine_deep_audit, "engine_deep_audit"),
+          });
+        }
+        ui.setActions({ showBackHome: true, customButtons: guideBtns });
+        return;
+      }
+
       if (!isEngineConnected()) {
         ui.setMarkdown(
-          "### 需要连接本机 AgentEDA-Flow 53 工具引擎\n" +
-          "为保证严格遵循 **Carbon-A4 虚线原理图 → 规则布局 → 纯自研多层 45° 规则布线 → 零压盘丝印 → 原生 DRC** 规范，全流程设计已全部交由本机 Python 引擎执行（彻底禁用盲猜手绘、原生自动布线与外部自动布线器）。\n\n" +
+          "### 需要连接本机 AgentEDA-Flow 引擎桥接\n" +
+          "依据 `docs/PLUGIN_AND_BASE_CHARTER.md`，本插件定位为 **「精准可控的手 + 实时真实的眼」**。配对本机 Studio（127.0.0.1）可启用立创官方库反向 RPC 加速、**SCH 10 门禁 + PCB P1–P18 深度体检**与双向 `.epro2` 副本同步；自主画板统一走 `signal` / `draw-sch` / `draw-pcb`（严禁自动布局、自动布线与盲猜手绘）。\n\n" +
           "启动命令：\n```bash\n" + ENGINE_START_CMD + "\n```\n\n" +
-          "> 提示：启动后将终端打印的 `Pairing Token` 填入右上角「配对引擎」。离线模式下仍可使用「一键查错并修收费孔/倒置丝印」「原理图审计 & board_pins.h」及「常用工具」。",
+          "> 提示：启动后将终端打印的 `Pairing Token` 填入右上角「配对引擎」。离线模式下仍可使用「离线快修」「离线快查」及「离线工具」全套能力。",
           "warn"
         );
         ui.setActions({
@@ -3205,10 +4336,6 @@
 
       if (fallbackIntentId === "engine_deep_audit") {
         await runEngineDeepAudit(ui);
-        return;
-      }
-      if (fallbackIntentId === "engine_pcb_pipeline") {
-        await runEnginePcbPipeline(ui);
         return;
       }
 
@@ -3845,7 +4972,7 @@
           await EDA.dmt_SelectControl.doCrossProbeSelect([lastSelInfo.designator]);
           toast("已发起跨探针定位：" + lastSelInfo.designator);
         } else {
-          await focusRefsOnCanvas([lastSelInfo.designator]);
+          await locateDesignatorsOnCanvas([lastSelInfo.designator]);
           toast("已尝试定位：" + lastSelInfo.designator);
         }
       } catch (_e) {
@@ -4034,6 +5161,24 @@
       }
     } catch (_e) {}
   });
+
+  async function revertTxnById(txnId) {
+    const entry = txnById.get(String(txnId || ""));
+    if (!entry) return { ok: false, error: "UNKNOWN_TXN_ID", message: "未找到对应事务: " + String(txnId || "") };
+    return await revertUndoEntry(entry);
+  }
+
+  if (typeof window !== "undefined") {
+    window.__AEF_PLUGIN_RUNTIME__ = {
+      handlePluginRpcRequest,
+      applySafeFixActionList,
+      beginTxn,
+      commitTxn,
+      revertUndoEntry,
+      revertTxnById,
+      getUndoStack: () => undoStack.slice(),
+    };
+  }
 
   // Boot
   loadDockPreference();

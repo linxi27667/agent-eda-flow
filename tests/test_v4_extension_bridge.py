@@ -175,6 +175,17 @@ def test_v4_extension_forbids_native_autoroute_and_blind_sch_draw() -> None:
         for tok in banned_tokens:
             assert tok not in text, f"Forbidden token {tok!r} found in extension/iframe/{fname}"
 
+    # Dead heuristic auto-layout/autoroute solvers removed per Charter Rule #1 & #2
+    core_text = (EXT_DIR / "iframe" / "app_core.js").read_text(encoding="utf-8")
+    for dead_fn in (
+        "planSchOrthogonalWire",
+        "buildRoundedRectOutlinePoly",
+        "planDecouplingPlacement",
+        "planModularFloorplan",
+        "planManhattan45Route",
+    ):
+        assert dead_fn not in core_text, f"Legacy heuristic solver {dead_fn!r} must stay removed from app_core.js"
+
 
 def test_v4_plugin_helpers_and_pipeline_card() -> None:
     # Ensure zero JS syntax errors across all iframe source files
@@ -326,10 +337,15 @@ def test_v42_selection_inspector_micro_calcs_setup_and_sample_mode() -> None:
         "  const sn = core.buildMcpClientSnippet(id, '/repo/agent-eda-flow');"
         "  assert.ok(sn.code.length > 20 && sn.title.length > 0);"
         "}"
-        # 4. Offline sample board bundle
+        # 4. Offline sample board bundle (health score fields must align with computeBoardHealthScore)
         "const sample = core.getOfflineSampleBoardBundle();"
         "assert.equal(sample.docName, 'IndCtrl_4L_Sample');"
         "assert.ok(sample.health && sample.findings.length >= 4 && sample.schematicComponents.length >= 5);"
+        "assert.equal(sample.health.score, 84);"
+        "assert.equal(sample.health.grade, 'B');"
+        "assert.equal(sample.health.savings.bomRmb, 40);"
+        "assert.equal(sample.health.savings.microviaRmb, 50);"
+        "assert.equal(sample.health.savings.totalRmb, 90);"
         "const ptree = core.analyzeSchematicPowerTree(sample.schematicComponents);"
         "assert.ok(ptree.warnings.some(w => w.code === 'LED_NO_RESISTOR'));"
         "console.log('EXT_V42_HELPERS_OK');"

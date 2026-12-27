@@ -231,59 +231,6 @@ def test_v52_batched_parts_search_and_cli_flags(
     out_pins = json.loads(capsys.readouterr().out)
     assert out_pins["ok"] is True and out_pins["resolved_count"] == 2
 
-    # CLI `pcb-place --density` forwards safely both WITH and WITHOUT `density_mode` in signature
-    captured_with_dm: dict[str, Any] = {}
-
-    def _explicit_place_with_dm(
-        path: Path,
-        *,
-        out_path: Path | None = None,
-        seed: int = 42,
-        auto_resize_board: bool = False,
-        board_plan: Any = None,
-        auto_plan: bool = False,
-        corner_radius_mil: float = 0.0,
-        compact: bool = False,
-        dual_side: bool = False,
-        single_side: bool = False,
-        decongest: bool = False,
-        allow_nudge_anchors: bool = False,
-        density_mode: str = "standard",
-    ) -> dict[str, Any]:
-        captured_with_dm["density_mode"] = density_mode
-        captured_with_dm["compact"] = compact
-        return {"ok": True}
-
-    monkeypatch.setattr(cli, "run_pcb_place_file", _explicit_place_with_dm)
-    assert cli.main(["pcb-place", "--path", str(tmp_path), "--density", "commercial"]) == 0
-    capsys.readouterr()
-    assert captured_with_dm["density_mode"] == "commercial"
-
-    captured_legacy: dict[str, Any] = {}
-
-    def _legacy_place_no_dm(
-        path: Path,
-        *,
-        out_path: Path | None = None,
-        seed: int = 42,
-        auto_resize_board: bool = False,
-        board_plan: Any = None,
-        auto_plan: bool = False,
-        corner_radius_mil: float = 0.0,
-        compact: bool = False,
-        dual_side: bool = False,
-        single_side: bool = False,
-        decongest: bool = False,
-        allow_nudge_anchors: bool = False,
-    ) -> dict[str, Any]:
-        captured_legacy["compact"] = compact
-        return {"ok": True}
-
-    monkeypatch.setattr(cli, "run_pcb_place_file", _legacy_place_no_dm)
-    assert cli.main(["pcb-place", "--path", str(tmp_path), "--density", "compact"]) == 0
-    capsys.readouterr()
-    assert captured_legacy["compact"] is True
-
 
 # ---------------------------------------------------------------------------
 # 3. Unshackled Flagship SoC PinMux Validator & Modern Physics Solver

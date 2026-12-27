@@ -5,7 +5,12 @@ import {
   hydrateFromSnapshot,
 } from "@agent-eda/shared";
 import { defineStore } from "pinia";
-import { getSessionToken, studioApi } from "../api/client";
+import {
+  type PluginRpcMethod,
+  type SignalTraceParams,
+  getSessionToken,
+  studioApi,
+} from "../api/client";
 
 let sseCtrl: SseReconnectController | null = null;
 
@@ -198,7 +203,7 @@ export const useStudioStore = defineStore("studio", {
       try {
         const res = await studioApi.setMode(this.activeProjectId, mode);
         this.session = { ...this.session, copilotMode: res.copilot_mode || mode };
-        this.showToast(mode === "free" ? "已切换：自由协驾（薄编排解放强模型）" : "已切换：严审把关（分阶段确认门）");
+        this.showToast(mode === "free" ? "已切换：自由协驾（Agent 自主绘改 · 禁用自动布线）" : "已切换：严审把关（分阶段确认门）");
       } catch (err: any) {
         this.errorBanner = String(err?.message || err);
       }
@@ -253,10 +258,28 @@ export const useStudioStore = defineStore("studio", {
       this.showToast(`已收录器件事实：${fact.mpn || fact.lcsc}`);
     },
 
-    async dispatchPluginAction(action: string, params: Record<string, any> = {}) {
-      await studioApi.queuePluginAction(action, params, this.activeProjectId);
-      this.showToast(`已发送画布动作：${action}`);
+    async callPluginRpc(method: PluginRpcMethod, params: Record<string, any> = {}, timeoutS = 15) {
+      const resp = await studioApi.callPluginRpc(method, params, timeoutS);
       await this.refreshPluginStatus();
+      return resp;
+    },
+
+    async traceSignal(params: SignalTraceParams) {
+      if (!this.activeProjectId) {
+        throw new Error("请先打开或选择一个工程后再执行信号追查");
+      }
+      return studioApi.traceSignal(this.activeProjectId, params);
+    },
+
+    async dispatchPluginAction(action: string, params: Record<string, any> = {}) {
+      const res = await studioApi.queuePluginAction(action, params, this.activeProjectId);
+      if (res.routed_via_rpc) {
+        this.showToast(`已通过反向 RPC 执行：${res.rpc_method || action}`);
+      } else {
+        this.showToast(`已提交画布动作：${action}`);
+      }
+      await this.refreshPluginStatus();
+      return res;
     },
 
     openFactsLibrary() {

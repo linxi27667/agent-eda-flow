@@ -62,7 +62,7 @@ def _make_session(tmp_path: Path, transport=None, **kwargs) -> StudioProjectSess
 
 
 def test_mcp_tool_count_preserved_and_stage_scoping() -> None:
-    assert len(MCP_TOOLS) == 53
+    assert len(MCP_TOOLS) == 46
     assert len(STAGES) == 7
     assert len(DEFECT_CATEGORIES) == 7
     for st in STAGES:
@@ -270,4 +270,3 @@ def test_pinout_compaction_verified_live_pins_and_empty_roadmap(tmp_path: Path) 
     assert rm["entry_mode"] == "greenfield_from_zero"
     assert rm["start_at_phase"] == 0
     assert "recommended_next_command" in rm and rm["recommended_next_command"]
-

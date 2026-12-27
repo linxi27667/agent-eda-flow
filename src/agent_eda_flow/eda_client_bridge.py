@@ -13,7 +13,6 @@ Offline / CI Determinism Guarantee:
 from __future__ import annotations
 
 import base64
-import copy
 import csv
 import io
 import json
@@ -22,12 +21,15 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 import zipfile
+import zlib
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -3149,20 +3151,196 @@ def export_client_fab_package(
     return out_payload
 
 
+def _decode_png_rgb_samples(data: bytes) -> tuple[int, int, list[tuple[int, int, int]]] | None:
+    """Pure-Python stdlib PNG pixel sampler (supports color types 0/2/3/4/6, 8-bit non-interlaced)."""
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    palette: list[tuple[int, int, int]] = []
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        if pos + 12 + length > len(data):
+            break
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(chunk) >= 13:
+            w, h, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk[:13])
+            if bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 3, 4, 6):
+                return None
+        elif ctype == b"PLTE":
+            palette = [(chunk[i], chunk[i + 1], chunk[i + 2]) for i in range(0, len(chunk) - 2, 3)]
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if w <= 0 or h <= 0 or not idat:
+        return None
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    stride = w * bpp
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return None
+    if len(raw) < h * (stride + 1):
+        return None
+    prev = bytearray(stride)
+    step_y = max(1, h // 120)
+    step_x = max(1, w // 160)
+    samples: list[tuple[int, int, int]] = []
+    idx = 0
+    for y in range(h):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx : idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        elif ftype != 0:
+            return None
+        prev = row
+        if y % step_y == 0:
+            for x in range(0, w, step_x):
+                off = x * bpp
+                if color_type in (2, 6):
+                    samples.append((row[off], row[off + 1], row[off + 2]))
+                elif color_type == 3:
+                    pidx = row[off]
+                    samples.append(palette[pidx] if pidx < len(palette) else (pidx, pidx, pidx))
+                else:
+                    v = row[off]
+                    samples.append((v, v, v))
+    return (w, h, samples)
+
+
+def inspect_screenshot_blank_status(
+    png_path_or_bytes: Path | bytes,
+    *,
+    uniform_ratio_threshold: float = 0.992,
+    min_bytes_fallback: int = 4096,
+) -> dict[str, Any]:
+    """Detect empty, corrupt, or near-uniform/all-white screenshot PNGs caused by headless render races."""
+    if isinstance(png_path_or_bytes, Path):
+        if not png_path_or_bytes.is_file():
+            return {
+                "is_blank": True,
+                "reason": "file_missing",
+                "size_bytes": 0,
+                "width": None,
+                "height": None,
+                "dominant_ratio": None,
+                "non_background_ratio": None,
+            }
+        data = png_path_or_bytes.read_bytes()
+    else:
+        data = bytes(png_path_or_bytes)
+
+    size_bytes = len(data)
+    if size_bytes < 64 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return {
+            "is_blank": True,
+            "reason": "invalid_or_empty_png",
+            "size_bytes": size_bytes,
+            "width": None,
+            "height": None,
+            "dominant_ratio": None,
+            "non_background_ratio": None,
+        }
+
+    decoded = _decode_png_rgb_samples(data)
+    if decoded is None:
+        is_small = size_bytes < min_bytes_fallback
+        return {
+            "is_blank": is_small,
+            "reason": "undersized_png" if is_small else None,
+            "size_bytes": size_bytes,
+            "width": None,
+            "height": None,
+            "dominant_ratio": None,
+            "non_background_ratio": None,
+        }
+
+    w, h, samples = decoded
+    if not samples:
+        return {
+            "is_blank": True,
+            "reason": "empty_pixel_grid",
+            "size_bytes": size_bytes,
+            "width": w,
+            "height": h,
+            "dominant_ratio": 1.0,
+            "non_background_ratio": 0.0,
+        }
+    buckets = Counter((r // 16, g // 16, b // 16) for r, g, b in samples)
+    dom_bucket, _ = buckets.most_common(1)[0]
+    bg = (dom_bucket[0] * 16 + 8, dom_bucket[1] * 16 + 8, dom_bucket[2] * 16 + 8)
+    near_bg = sum(
+        1
+        for r, g, b in samples
+        if max(abs(r - bg[0]), abs(g - bg[1]), abs(b - bg[2])) <= 18
+    )
+    dom_ratio = near_bg / len(samples)
+    non_bg_ratio = max(0.0, 1.0 - dom_ratio)
+    is_blank = dom_ratio >= uniform_ratio_threshold
+    return {
+        "is_blank": is_blank,
+        "reason": "near_uniform_background" if is_blank else None,
+        "size_bytes": size_bytes,
+        "width": w,
+        "height": h,
+        "dominant_ratio": round(dom_ratio, 5),
+        "non_background_ratio": round(non_bg_ratio, 5),
+    }
+
+
+def _summarize_sch_drc_rule_counts(drc_val: dict[str, Any]) -> dict[str, int]:
+    """Return full `{RULE_CODE: count}` tally even when `violations` is truncated at 200 items."""
+    raw_rc = drc_val.get("rule_counts")
+    if isinstance(raw_rc, dict):
+        return {str(k): int(v) for k, v in raw_rc.items()}
+    counts: dict[str, int] = {}
+    for item in drc_val.get("violations") or ():
+        if isinstance(item, dict):
+            code = str(item.get("rule") or item.get("code") or "UNKNOWN")
+        else:
+            code = "UNKNOWN"
+        counts[code] = counts.get(code, 0) + 1
+    return counts
+
+
 def _build_single_session_sch_screenshots_js(
     out_dir: Path,
     *,
     settle_ms: int = 350,
     zoom_settle_ms: int = 250,
+    page_indices: list[int] | None = None,
 ) -> str:
-    """Build ONE self-contained EasyEDA Pro JS batch script exporting ALL schematic sheets in a single open session.
+    """Build ONE self-contained EasyEDA Pro JS batch script exporting ALL (or selected) schematic sheets in a single open session.
 
-    Avoids per-sheet subprocess roundtrips, repeated `pagesOf()` polling, and 21x redundant multi-page
-    `getPngFile()` ZIP renders — cutting 21-sheet capture from ~20 min down to well under 90 s.
+    Includes in-canvas blank-image detection and up to 2 automatic retries per blank/undersized page.
     """
     out_dir_str = str(out_dir.resolve())
     s_ms = max(50, int(settle_ms))
     z_ms = max(50, int(zoom_settle_ms))
+    target_indices_js = json.dumps(page_indices) if page_indices is not None else "null"
     return f"""'use strict';
 async function waitMs(ms) {{
   await new Promise((r) => setTimeout(r, ms));
@@ -3195,6 +3373,42 @@ async function toBase64(fileObj) {{
   }}
   return btoa(bin);
 }}
+async function isLikelyBlankBlob(fileObj) {{
+  if (!fileObj || (fileObj.size || 0) < 4096) return true;
+  try {{
+    if (typeof createImageBitmap !== 'function') return (fileObj.size || 0) < 24000;
+    const bmp = await createImageBitmap(fileObj);
+    const sw = Math.min(160, Math.max(16, bmp.width || 0));
+    const sh = Math.min(120, Math.max(16, bmp.height || 0));
+    let canvas = null;
+    if (typeof OffscreenCanvas === 'function') {{
+      canvas = new OffscreenCanvas(sw, sh);
+    }} else if (typeof document !== 'undefined' && document.createElement) {{
+      canvas = document.createElement('canvas');
+      canvas.width = sw;
+      canvas.height = sh;
+    }}
+    if (!canvas) {{
+      if (typeof bmp.close === 'function') bmp.close();
+      return (fileObj.size || 0) < 24000;
+    }}
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bmp, 0, 0, sw, sh);
+    if (typeof bmp.close === 'function') bmp.close();
+    const px = ctx.getImageData(0, 0, sw, sh).data;
+    const bgR = px[0], bgG = px[1], bgB = px[2];
+    let nearBg = 0;
+    const total = sw * sh;
+    for (let k = 0; k < px.length; k += 4) {{
+      if (Math.abs(px[k] - bgR) <= 18 && Math.abs(px[k + 1] - bgG) <= 18 && Math.abs(px[k + 2] - bgB) <= 18) {{
+        nearBg += 1;
+      }}
+    }}
+    return total > 0 && (nearBg / total) >= 0.992;
+  }} catch (e) {{
+    return (fileObj.size || 0) < 24000;
+  }}
+}}
 function joinPath(dir, name) {{
   const sep = dir.includes('\\\\') ? '\\\\' : '/';
   return dir.replace(/[\\\\/]+$/, '') + sep + name;
@@ -3203,6 +3417,8 @@ function joinPath(dir, name) {{
 const outDir = {json.dumps(out_dir_str, ensure_ascii=False)};
 const pages = await pagesOf();
 const multiPage = pages.length > 1;
+const targetIndices = {target_indices_js};
+const targetSet = Array.isArray(targetIndices) ? new Set(targetIndices) : null;
 const usedNames = new Set();
 const exported = [];
 
@@ -3217,17 +3433,20 @@ for (let i = 0; i < pages.length; i += 1) {{
     dupIdx += 1;
   }}
   usedNames.add(uniqStem.toLowerCase());
+  if (targetSet && !targetSet.has(i)) continue;
 
   const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
-  await waitMs({s_ms});
+  await waitMs(i === 0 ? Math.max(1200, {s_ms}) : {s_ms});
   try {{ await eda.dmt_EditorControl.zoomToAllPrimitives(tab); }} catch (e) {{ /* keep active zoom */ }}
-  await waitMs({z_ms});
+  await waitMs(i === 0 ? Math.max(600, {z_ms}) : {z_ms});
 
   let img = null;
+  let jsRetries = 0;
+  let blankHit = false;
   if (!multiPage) {{
     try {{
       const cand = await eda.sch_ManufactureData.getPngFile(uniqStem);
-      if (cand && (cand.size || 0) > 0 && (cand.size || 0) <= 5500000) {{
+      if (cand && (cand.size || 0) > 0 && (cand.size || 0) <= 5500000 && !(await isLikelyBlankBlob(cand))) {{
         img = cand;
       }}
     }} catch (e) {{
@@ -3235,7 +3454,21 @@ for (let i = 0; i < pages.length; i += 1) {{
     }}
   }}
   if (!img) {{
-    img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+    for (let attempt = 0; attempt <= 2; attempt += 1) {{
+      if (attempt > 0) {{
+        jsRetries = attempt;
+        try {{ await eda.dmt_EditorControl.openDocument(p.uuid); }} catch (e) {{ /* retry open */ }}
+        await waitMs(450 + attempt * 350);
+        try {{ await eda.dmt_EditorControl.zoomToAllPrimitives(tab); }} catch (e) {{ /* retry zoom */ }}
+        await waitMs(550 + attempt * 350);
+      }}
+      img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
+      const blankNow = await isLikelyBlankBlob(img);
+      if (blankNow) blankHit = true;
+      if (img && !blankNow) {{
+        break;
+      }}
+    }}
   }}
   if (!img) {{
     throw new Error('schematic screenshot returned no image for page ' + rawName);
@@ -3260,6 +3493,8 @@ for (let i = 0; i < pages.length; i += 1) {{
     size: Number(img.size || 0),
     mime,
     savedToDisk,
+    js_retries: jsRetries,
+    blank_detected_in_js: blankHit,
   }};
   if (!savedToDisk) {{
     rec.base64 = await toBase64(img);
@@ -3283,8 +3518,10 @@ def _export_schematic_screenshots_single_session(
     *,
     bin_path: str | None = None,
     timeout_ms: int | None = None,
+    page_indices: list[int] | None = None,
+    max_blank_retries: int = 2,
 ) -> dict[str, Any]:
-    """Export ALL schematic sheets inside ONE open EasyEDA Pro headless document session."""
+    """Export ALL (or selected) schematic sheets inside ONE open EasyEDA Pro headless document session."""
     pdir = project_dir.resolve()
     sdir = out_dir.resolve()
     sdir.mkdir(parents=True, exist_ok=True)
@@ -3315,40 +3552,58 @@ def _export_schematic_screenshots_single_session(
                 "fallback_legacy": True,
                 "error": opened.get("error") or f"Failed to open {idx_file} headless for schematic screenshots",
             }
-        js_body = _build_single_session_sch_screenshots_js(sdir)
-        with tempfile.TemporaryDirectory() as td:
-            cf = Path(td) / "sch_screenshots_single_session.js"
-            cf.write_text(js_body, encoding="utf-8")
-            inv = _run_lceda_cli(
-                cli_bin,
-                ["invoke", "--session", src_sid, "--code-file", str(cf), "--timeout", str(eff_timeout_ms)],
-                timeout=max(120, int(eff_timeout_ms // 1000) + 30),
+
+        def _invoke_pages(indices: list[int] | None, *, settle_ms: int = 350, zoom_settle_ms: int = 250) -> list[dict[str, Any]] | None:
+            js_body = _build_single_session_sch_screenshots_js(
+                sdir,
+                settle_ms=settle_ms,
+                zoom_settle_ms=zoom_settle_ms,
+                page_indices=indices,
             )
-        if not inv.get("ok") or not isinstance(inv.get("value"), dict):
+            with tempfile.TemporaryDirectory() as td:
+                cf = Path(td) / "sch_screenshots_single_session.js"
+                cf.write_text(js_body, encoding="utf-8")
+                inv = _run_lceda_cli(
+                    cli_bin,
+                    ["invoke", "--session", src_sid, "--code-file", str(cf), "--timeout", str(eff_timeout_ms)],
+                    timeout=max(120, int(eff_timeout_ms // 1000) + 30),
+                )
+            if not inv.get("ok") or not isinstance(inv.get("value"), dict):
+                return None
+            raw_p = inv["value"].get("pages")
+            return raw_p if isinstance(raw_p, list) else []
+
+        raw_pages = _invoke_pages(page_indices)
+        if raw_pages is None:
             return {
                 "ok": False,
                 "fallback_legacy": True,
-                "error": inv.get("error") or "Single-session schematic screenshot invoke failed",
+                "error": "Single-session schematic screenshot invoke failed",
             }
-        val = inv["value"]
-        raw_pages = val.get("pages") if isinstance(val.get("pages"), list) else []
-        written: list[dict[str, Any]] = []
-        for item in raw_pages:
-            if not isinstance(item, dict) or not item.get("file"):
-                continue
-            target_p = Path(str(item["file"]))
-            if not item.get("savedToDisk") and item.get("base64"):
-                raw_bytes = base64.b64decode(str(item["base64"]))
-                _atomic_write_bytes(target_p, raw_bytes)
-            size_actual = target_p.stat().st_size if target_p.is_file() else int(item.get("size") or 0)
-            written.append(
-                {
-                    "file": str(target_p),
-                    "name": str(item.get("name") or target_p.stem),
-                    "size": size_actual,
-                    "saved_to_disk": bool(item.get("savedToDisk")),
-                }
-            )
+
+        def _materialize_pages(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            out_w: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict) or not item.get("file"):
+                    continue
+                target_p = Path(str(item["file"]))
+                if not item.get("savedToDisk") and item.get("base64"):
+                    raw_bytes = base64.b64decode(str(item["base64"]))
+                    _atomic_write_bytes(target_p, raw_bytes)
+                size_actual = target_p.stat().st_size if target_p.is_file() else int(item.get("size") or 0)
+                out_w.append(
+                    {
+                        "index": int(item.get("index") or (len(out_w) + 1)),
+                        "file": str(target_p),
+                        "name": str(item.get("name") or target_p.stem),
+                        "size": size_actual,
+                        "saved_to_disk": bool(item.get("savedToDisk")),
+                        "js_retries": int(item.get("js_retries") or 0),
+                    }
+                )
+            return out_w
+
+        written = _materialize_pages(raw_pages)
         norm = _normalize_exported_screenshots(sdir)
         norm_by_path = {str(Path(it["file"]).resolve()): it for it in norm}
         for w in written:
@@ -3356,7 +3611,56 @@ def _export_schematic_screenshots_single_session(
             if hit:
                 w["size"] = hit["size"]
                 w["unpacked_from_zip"] = hit["unpacked_from_zip"]
-        return {
+
+        # Python-side PNG blank/white-image inspection & automatic recapture retry (up to max_blank_retries=2)
+        blank_initial: list[str] = []
+        recovered_pages: list[str] = []
+        retries_attempted = 0
+        per_page_blank: dict[str, dict[str, Any]] = {}
+        blank_indices: list[int] = []
+        for w in written:
+            st = inspect_screenshot_blank_status(Path(w["file"]))
+            w["blank_check"] = st
+            per_page_blank[w["name"]] = st
+            if st["is_blank"]:
+                blank_initial.append(w["name"])
+                blank_indices.append(max(0, int(w.get("index", 1)) - 1))
+
+        for retry_no in range(1, max(0, int(max_blank_retries)) + 1):
+            if not blank_indices:
+                break
+            time.sleep(0.8 * retry_no)
+            retries_attempted += len(blank_indices)
+            retry_raw = _invoke_pages(
+                blank_indices,
+                settle_ms=700 + retry_no * 400,
+                zoom_settle_ms=500 + retry_no * 300,
+            )
+            if not retry_raw:
+                continue
+            retry_mat = _materialize_pages(retry_raw)
+            _normalize_exported_screenshots(sdir)
+            by_idx = {int(it["index"]): it for it in retry_mat}
+            next_blank: list[int] = []
+            for w in written:
+                idx_0 = max(0, int(w.get("index", 1)) - 1)
+                if idx_0 not in blank_indices:
+                    continue
+                upd = by_idx.get(int(w["index"]))
+                if upd:
+                    w["size"] = Path(w["file"]).stat().st_size if Path(w["file"]).is_file() else upd["size"]
+                    w["retries"] = int(w.get("retries", 0)) + 1
+                st = inspect_screenshot_blank_status(Path(w["file"]))
+                w["blank_check"] = st
+                per_page_blank[w["name"]] = st
+                if st["is_blank"]:
+                    next_blank.append(idx_0)
+                elif w["name"] not in recovered_pages:
+                    recovered_pages.append(w["name"])
+            blank_indices = next_blank
+
+        remaining_blank = [w["name"] for w in written if (w.get("blank_check") or {}).get("is_blank")]
+        res_out: dict[str, Any] = {
             "ok": len(written) > 0,
             "mode": "single_session_batch",
             "session_count": 1,
@@ -3364,7 +3668,20 @@ def _export_schematic_screenshots_single_session(
             "pages_exported": len(written),
             "files": written,
             "written": written,
+            "blank_detection": {
+                "checked_count": len(written),
+                "blank_detected_initial": blank_initial,
+                "retries_attempted": retries_attempted,
+                "recovered_pages": recovered_pages,
+                "remaining_blank_pages": remaining_blank,
+            },
         }
+        if remaining_blank:
+            res_out["blank_warning"] = (
+                f"{len(remaining_blank)} schematic screenshot(s) remained near-blank after "
+                f"{max_blank_retries} retry attempt(s): {remaining_blank}"
+            )
+        return res_out
     except Exception as exc:
         return {"ok": False, "fallback_legacy": True, "error": str(exc)}
     finally:
@@ -3374,135 +3691,111 @@ def _export_schematic_screenshots_single_session(
             _close_lceda_session(cli_bin, boot_sid)
 
 
+def _check_and_retry_legacy_screenshots(
+    pdir: Path,
+    sdir: Path,
+    entries: list[dict[str, Any]],
+    *,
+    doc_kind: str,
+    max_blank_retries: int = 2,
+) -> dict[str, Any]:
+    """Verify legacy `eda.js screenshot` PNGs and automatically retry blank pages up to `max_blank_retries` times."""
+    blank_initial: list[str] = []
+    recovered: list[str] = []
+    retries_attempted = 0
+    blank_positions: list[int] = []
+
+    for pos, item in enumerate(entries):
+        fp = Path(str(item["file"]))
+        st = inspect_screenshot_blank_status(fp)
+        item["blank_check"] = st
+        if st["is_blank"]:
+            label = str(item.get("name") or fp.stem)
+            blank_initial.append(label)
+            blank_positions.append(pos)
+
+    for retry_no in range(1, max(0, int(max_blank_retries)) + 1):
+        if not blank_positions:
+            break
+        time.sleep(0.8 * retry_no)
+        next_blank: list[int] = []
+        for pos in blank_positions:
+            item = entries[pos]
+            fp = Path(str(item["file"]))
+            label = str(item.get("name") or fp.stem)
+            retries_attempted += 1
+            item["retries"] = int(item.get("retries", 0)) + 1
+            cli_args = ["screenshot", "--dir", str(pdir), "--out", str(sdir), "--doc", doc_kind]
+            if doc_kind == "sch":
+                cli_args.extend(["--page", str(int(item.get("index") or (pos + 1)))])
+            run_eprj3_script("eda", cli_args)
+            _normalize_exported_screenshots(sdir)
+            if fp.is_file():
+                item["size"] = fp.stat().st_size
+            st = inspect_screenshot_blank_status(fp)
+            item["blank_check"] = st
+            if st["is_blank"]:
+                next_blank.append(pos)
+            elif label not in recovered:
+                recovered.append(label)
+        blank_positions = next_blank
+
+    remaining = [
+        str(item.get("name") or Path(str(item["file"])).stem)
+        for item in entries
+        if (item.get("blank_check") or {}).get("is_blank")
+    ]
+    return {
+        "checked_count": len(entries),
+        "blank_detected_initial": blank_initial,
+        "retries_attempted": retries_attempted,
+        "recovered_pages": recovered,
+        "remaining_blank_pages": remaining,
+    }
+
+
 def _run_post_rebuild_island_pruning_pass(
     project_dir: Path,
     *,
     run_pcb_drc: bool = False,
 ) -> dict[str, Any]:
-    """Inspect EasyEDA-rebuilt `POURED` outer islands and run one surgical stitch/mask + rebuild pass if dead islands remain."""
+    """Read-only P17 check on EasyEDA-rebuilt outer copper islands (legacy auto-pruning solver removed)."""
     from .eprj3_parser import load_project_docs, parse_pcb_from_docs
     from .pcb_audit import _classify_p17_poured_islands
-    from .pcb_router import synthesize_post_route_fanout_and_pours
-    from .pcb_writer import PcbPatch, PourSpec, write_pcb_patch
 
+    del run_pcb_drc  # Auto-mutation pass removed per docs/PLUGIN_AND_BASE_CHARTER.md
     pdir = project_dir.resolve()
     pcb = parse_pcb_from_docs(load_project_docs(pdir))
-    p17_before = _classify_p17_poured_islands(pcb)
-    dead_outer_before = sum(
+    p17 = _classify_p17_poured_islands(pcb)
+    dead_outer = sum(
         int(rec["dead_islands"])
-        for rec in p17_before["by_layer"].values()
+        for rec in p17["by_layer"].values()
         if int(rec["layer_id"]) in {1, 2}
     )
-    unstitched_outer_before = sum(
+    unstitched_outer = sum(
         int(rec["unstitched_zero_via"])
-        for rec in p17_before["by_layer"].values()
+        for rec in p17["by_layer"].values()
         if int(rec["layer_id"]) in {1, 2}
     )
-
-    if dead_outer_before <= 0:
-        return {
-            "ok": True,
-            "triggered": False,
-            "dead_outer_islands_before": 0,
-            "unstitched_outer_islands_before": unstitched_outer_before,
-            "micro_dots_ignored": int(p17_before["micro_dots_ignored_total"]),
-            "stitch_vias_added": 0,
-            "cleanup_regions_added": 0,
-            "dead_outer_islands_after": 0,
-            "p17_errors_after": int(p17_before["p17_error_count"]),
-            "p17_passed": int(p17_before["p17_error_count"]) == 0,
-        }
-
-    outer_lids = {int(pr.layer_id) for pr in pcb.pours if int(pr.layer_id) in {1, 2}}
-    if outer_lids == {1, 2} or not outer_lids:
-        outer_mode = "both"
-    elif outer_lids == {1}:
-        outer_mode = "top-only"
-    else:
-        outer_mode = "bottom-only"
-
-    existing_pours = [
-        PourSpec(
-            net=pr.net,
-            layer_id=int(pr.layer_id),
-            polygon=list(pr.polygon),
-            name=pr.name,
-            order=int(pr.order),
-            fineness=int(pr.fineness),
-            keep_island=bool(pr.keep_island),
-            force_rect=(len(pr.polygon) <= 5),
+    return {
+        "ok": dead_outer == 0,
+        "triggered": False,
+        "auto_pruning_removed": True,
+        "dead_outer_islands_before": dead_outer,
+        "unstitched_outer_islands_before": unstitched_outer,
+        "micro_dots_ignored": int(p17["micro_dots_ignored_total"]),
+        "stitch_vias_added": 0,
+        "cleanup_regions_added": 0,
+        "dead_outer_islands_after": dead_outer,
+        "p17_errors_after": int(p17["p17_error_count"]),
+        "p17_passed": int(p17["p17_error_count"]) == 0,
+        "note": (
+            "Read-only P17 inspection only; legacy auto-pour pruning was physically removed. "
+            "Use `draw-pcb` with explicit vias or regions to resolve dead outer islands."
         )
-        for pr in pcb.pours
-    ]
-
-    # Restrict pruning pass strictly to genuine (>= 30 mil^2) rebuilt outer-layer islands
-    pcb_prune = copy.copy(pcb)
-    pcb_prune.poured_islands = [
-        isl
-        for isl in getattr(pcb, "poured_islands", ())
-        if int(isl.layer_id) in {1, 2} and float(isl.area_sq_mil) >= 30.0
-    ]
-
-    prune_res = synthesize_post_route_fanout_and_pours(
-        pcb_prune,
-        include_plane_fanout=False,
-        include_perimeter_stitch=False,
-        include_interior_stitch=False,
-        include_pours=True,
-        outer_layer_gnd_pour=outer_mode,
-        custom_pours=existing_pours or None,
-    )
-    new_vias = list(prune_res.get("fanout_vias") or ())
-    new_tracks = list(prune_res.get("fanout_tracks") or ())
-    new_regions = list(prune_res.get("cleanup_regions") or ())
-
-    patched_path: str | None = None
-    second_rebuild: dict[str, Any] | None = None
-    second_pcb_drc: dict[str, Any] | None = None
-
-    if new_vias or new_tracks or new_regions:
-        patch = PcbPatch(
-            tracks=new_tracks,
-            vias=new_vias,
-            regions=new_regions,
-        )
-        written_p = write_pcb_patch(pdir, patch, target_pcb_uuid=pcb.uuid)
-        patched_path = str(written_p)
-        if run_pcb_drc:
-            second_pcb_drc = run_client_pcb_drc(pdir, rebuild_pours=True)
-            second_rebuild = {
-                "passed": bool(second_pcb_drc.get("passed", False)),
-                "zones": second_pcb_drc.get("zones_total", 0),
-                "copperRegions": second_pcb_drc.get("copper_regions_rebuilt", 0),
-                "saved": bool(second_pcb_drc.get("saved", False)),
-            }
-        else:
-            second_rebuild = run_native_board_action(pdir, "rebuild-pours")
-
-    pcb_after = parse_pcb_from_docs(load_project_docs(pdir))
-    p17_after = _classify_p17_poured_islands(pcb_after)
-    dead_outer_after = sum(
-        int(rec["dead_islands"])
-        for rec in p17_after["by_layer"].values()
-        if int(rec["layer_id"]) in {1, 2}
-    )
-    out_prune: dict[str, Any] = {
-        "ok": dead_outer_after == 0,
-        "triggered": True,
-        "dead_outer_islands_before": dead_outer_before,
-        "unstitched_outer_islands_before": unstitched_outer_before,
-        "micro_dots_ignored": int(p17_before["micro_dots_ignored_total"]),
-        "stitch_vias_added": len(new_vias),
-        "cleanup_regions_added": len(new_regions),
-        "patched_pcb": patched_path,
-        "second_pass_rebuild": second_rebuild,
-        "dead_outer_islands_after": dead_outer_after,
-        "p17_errors_after": int(p17_after["p17_error_count"]),
-        "p17_passed": int(p17_after["p17_error_count"]) == 0,
+        if dead_outer > 0
+        else "No dead outer-layer poured islands detected.",
     }
-    if second_pcb_drc is not None:
-        out_prune["second_pass_pcb_drc"] = second_pcb_drc
-    return out_prune
 
 
 def run_client_verification(
@@ -3541,7 +3834,9 @@ def run_client_verification(
         drc_data = drc_res.get("data") if isinstance(drc_res.get("data"), dict) else {}
         drc_val = drc_data.get("value") if isinstance(drc_data.get("value"), dict) else {}
         sch_passed = bool(drc_data.get("ok") and drc_val.get("passed", False))
-        out["sch_drc"] = drc_val or {"passed": sch_passed, "raw": drc_res.get("stdout")}
+        sch_drc_out = dict(drc_val) if drc_val else {"passed": sch_passed, "raw": drc_res.get("stdout")}
+        sch_drc_out["rule_counts"] = _summarize_sch_drc_rule_counts(sch_drc_out)
+        out["sch_drc"] = sch_drc_out
         if not sch_passed:
             out["ok"] = False
 
@@ -3617,6 +3912,19 @@ def run_client_verification(
                                 if hit:
                                     w["size"] = hit["size"]
                                     w["unpacked_from_zip"] = hit["unpacked_from_zip"]
+                    check_entries = [
+                        w
+                        for w in (val.get("written") or val.get("files") or norm)
+                        if isinstance(w, dict) and w.get("file")
+                    ]
+                    if check_entries:
+                        bd = _check_and_retry_legacy_screenshots(pdir, sdir, check_entries, doc_kind="sch")
+                        val["blank_detection"] = bd
+                        if bd["remaining_blank_pages"]:
+                            val["blank_warning"] = (
+                                f"{len(bd['remaining_blank_pages'])} schematic screenshot(s) remained near-blank "
+                                f"after retries: {bd['remaining_blank_pages']}"
+                            )
                     shots["schematic"] = val
                 else:
                     shots["schematic"] = {"error": s_data.get("error") or s_res.get("stderr")}
@@ -3635,6 +3943,19 @@ def run_client_verification(
                             if hit:
                                 w["size"] = hit["size"]
                                 w["unpacked_from_zip"] = hit["unpacked_from_zip"]
+                check_entries = [
+                    w
+                    for w in (val.get("written") or val.get("files") or [])
+                    if isinstance(w, dict) and w.get("file")
+                ]
+                if check_entries:
+                    bd = _check_and_retry_legacy_screenshots(pdir, sdir, check_entries, doc_kind="pcb")
+                    val["blank_detection"] = bd
+                    if bd["remaining_blank_pages"]:
+                        val["blank_warning"] = (
+                            f"{len(bd['remaining_blank_pages'])} PCB screenshot(s) remained near-blank "
+                            f"after retries: {bd['remaining_blank_pages']}"
+                        )
                 shots["pcb"] = val
             else:
                 shots["pcb"] = {"error": p_data.get("error") or p_res.get("stderr")}

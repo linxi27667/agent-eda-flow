@@ -1,6 +1,8 @@
 # 四层板 EMC 关键网先行、混合自动布线与零 DRC 铺铜闭环手册（含 33 大量产深坑实证）
 
 > 返回总入口：[AgentEDA-Flow Skill 总纲](../SKILL.md) ｜ 上一篇：[pcb-05 自动化布局、Region 与离线丝印求解](pcb-05-automated-pcb-keepouts-and-silkscreen.md) ｜ 仓库首页：[README.md](../../../README.md)
+>
+> **2026-12-27 自主画板与底座边界声明**：本篇沉淀的 **33 条 EasyEDA Pro / SMT 量产深坑、八项走线美学与 SI/EMC 硬门禁、ST `AN2867` / TI `SLVA477` 实心参考地、`220VAC` 物理铣槽与 `doc reload` 自动存盘警示** 全部保持强制有效。同时明确两项边界：① 常规四层板（`L1-GND-PWR-L4`、`L2/L3` 零信号线、`L1` 水平 + `L4` 垂直、`>=24/12 mil`）属于**四层工业板参考经验**，不得锁死 2L/6L/8L+ 板的实际叠层、层角色与 6L+ 免费 `14/8 mil` 工艺；② 下文 §0.2 与阶段 3 中的 `auto-layout` / `pcb-place` / `pcb-route` / `Freerouting` 命令**已降格为历史兼容记录，自主画板流程严禁调用黑盒自动布局/自动布线代画**，请一律按 [自主绘改指南](../../../docs/AGENT_DRAWING.md) 使用 `signal` / `pcb-inspect` / `draw-pcb` 由 Agent 显式指定折点、层与过孔并重开核对。
 
 **核心结论：400+ 器件工业四层板必须全程维持四铜层 `SIGNAL` 正片 + 正片 `POUR (PreserveSilos: false)`（绝不翻负片 `PLANE`，`L2/L3` 严禁走任何信号线），并严格执行硬件原厂规范与嘉立创 SMT/PCBA 量产签核门禁：① 晶振与屏蔽电感顶层 `L1` 设 `no-pours`（露出绿色 `L2_GND` 属 100% 正常标准现象），按 ST `AN2867` §7.2 与 TI `SLVA477` 必须保留 `L2_GND (15)` 100% 实心连续地作法拉第静电屏蔽与 `50MHz RMII/SPI` 回流平面，仅 `220VAC` 强电与网变次级执行全四层挖空 + `1.6mm` 物理空气铣槽 `pcb slot`（过孔距槽壁 `>= 28 mil`，四层强弱电铜距 `>= 100 mil / 2.54 mm`）；② 原理图同源放置系统库 `Mark-Point-1mm`（`MARK1..4`，`no-connect` + `AddIntoBom=false`）并同步 DNP `AddIntoBom` 后导入 PCB（`fiducialMissing=0, Netlist Error=0`）；③ 普通 SMD 焊盘边缘到同网过孔铜环边缘保留 `>= 7.5~8.0 mil` 绿油阻焊堤防回流焊偷锡立碑，全板过孔 `>= 24.0 / 12.0 mil`（`0` 颗 `<0.3mm` 收费微孔），`STM32 VCAP_1/2` 稳压电容贴死原引脚（`<3.5~9mm`），`7628` 叠层 `50Ω` CPWG 锁定 `13.26~13.5 mil` 线宽且并联 `DNP` 焊盘切向骑线零残桩（`Stub=0 mil`）；④ 同层同网电源多边形用 `unary_union` 合并为单块简单 `POUR`，相邻 `L3` 电源岛缝隙锁在 `20~22 mil`（`< 2×12 mil` 防兜底地铜钻缝成 `0-via` 悬浮天线），子电源按层内 `0..K-1` 连续优先级排在 `GND (K)` 之上，封闭口袋补打 `GND` 缝合孔，最终通过 `agent-eda review` + 双轮重载 `0-DRC` + 高倍真彩切片肉眼签核！**
 
@@ -19,25 +21,19 @@
 | **过孔规格与 `L3` 包含性** | 信号孔 **`>= 24.0 / 12.0 mil`**（如 `24.2 / 12.1 mil`）；电源孔 **`28.0 / 14.0 mil`**；电源孔必过 **`zone.buffer(-18).contains(via)`**；**`singleLayerVias == 0`** 且 **`duplicateSegments == 0`** | **严禁用 `< 24/12 mil`（`< 0.6/0.3 mm`）收费微孔**；严禁盲打落在 `L3` 对应电源多边形外的孤孔；清零换层残留单端悬空过孔天线 |
 | **安全间距与浇筑清隙** | 线-线 `>= 6.0 mil`；普通 SMD 焊盘边到同网过孔边 **`>= 7.5~8.0 mil`（绿油阻焊堤）**；板边铜退缩 **`>= 25 mil`**；`pcb slot` 铣槽过孔退距 **`>= 28 mil`**；**`pour-clearance = 12 mil`** | 新板未重载时 `10 mil` 易缩水 ~3% 为 `0.249mm < 0.254mm`，铺铜清隙统一设 `12 mil` |
 
-### 0.2 `agent-eda-flow` 离线一键编译与分步命令速抄（零 WebSocket 超时）
+### 0.2 自主画板显式入口 vs 历史自动命令边界
+
+> **自主画板主路径（见 [自主绘改指南](../../../docs/AGENT_DRAWING.md)）**：先用 `signal` 与 `pcb-inspect` 读图查网，再以 `draw-pcb --path <BOARD> --patch <ACTIONS_JSON> --out <NEW_DIR>` 显式落笔，配合 `eprj3 netcheck`、`impedance`、`pi-audit`、`review`、`client-verify`、`tapeout-signoff` 做复核与签核。
+>
+> **⛔ 历史兼容命令（自主画板流程禁用代画，仅留作旧样例追溯）**：旧版 `auto-layout`、`pcb-place`、`pcb-route --engine builtin|freerouting` 属于历史离线自动流程，不再作为 Agent 画板默认动作。
 
 ```bash
-# 方式 A：中小规模 2/4 层板一键闭环自动成板并斩获官方 easyeda-eprj3 DRC 100/100 满分
-uv run agent-eda auto-layout \
-  --path <PATH_TO_EPRJ3_OR_EPRO2> \
-  --out <OUT_DIR>/routed_board \
-  --stackup JLC04161H-7628 \
-  --engine builtin \
-  --svg <OUT_DIR>/audit.svg \
-  --ibom <OUT_DIR>/ibom.html
-
-# 方式 B：复杂四层工业板分步执行（叠层阻抗 -> SA旋转布局 -> 双引擎布线/Freerouting -> PI压降与10门禁红圈总审）
-uv run agent-eda impedance --stackup JLC04161H-7628
-uv run agent-eda pcb-place --path <PATH> --out <OUT_PLACED> --auto-resize-board
-uv run agent-eda pcb-route --path <OUT_PLACED> --out <OUT_ROUTED> --stackup JLC04161H-7628 --engine freerouting
-uv run agent-eda pcb-silk  --path <OUT_ROUTED>
-uv run agent-eda pi-audit  --path <OUT_ROUTED> --width 24 --current 2.0
-uv run agent-eda review    --path <OUT_ROUTED> --out-dir <OUT_DIR>/review_bundle
+# 现行自主画板只读核查与显式绘改入口（非黑盒自动布线）
+python -m agent_eda_flow.cli impedance   --stackup JLC04161H-7628
+python -m agent_eda_flow.cli pcb-inspect --path <PATH> --view components --no-split-preview
+python -m agent_eda_flow.cli draw-pcb    --path <PATH> --patch <ACTIONS_JSON> --out <OUT_DIR>/p1
+python -m agent_eda_flow.cli pi-audit    --path <OUT_DIR>/p1 --width 24 --current 2.0
+python -m agent_eda_flow.cli review      --path <OUT_DIR>/p1 --out-dir <OUT_DIR>/review_bundle
 ```
 
 ### 0.3 高频翻车症状一步处置速查表
@@ -92,9 +88,9 @@ uv run agent-eda review    --path <OUT_ROUTED> --out-dir <OUT_DIR>/review_bundle
 4. **`USB / ETH / RS485 / CAN` 高速差分对**：直连走廊禁蛇形、TVS 穿焊盘零残桩，仅在芯片侧用**纯 `135°` 四折梯形波**配平至 `skew <= 10.0 mil`；换层必成对打孔并配 `<= 80~105 mil` 伴随回流地孔。
 5. **`220VAC` 继电器触点双面宽铜带**：`L1 Top + L4 Bottom` 双面同时敷设完全镜像重合的 `55~60 mil` 宽铜带直连 THT 焊盘，严格锁死在四层高压隔离带内部。
 
-### 阶段 3：双外层正交分流（`L1 水平 + L4 垂直`）自动布线 + 四步几何美学清洗
+### 阶段 3：显式逐组布线（4L 参考双外层正交分流）+ 四步几何美学清洗
 
-导出 `.dsn`（仅开放 `TopLayer / BottomLayer`，关闭内层走线权限）运行 Headless `Freerouting 2.5.0` 或内置 Prim-Steiner `45°` A* 路由器，闭合全部普通信号后执行**四步几何美学清洗**：
+> **自主画板执行方式**：由 Agent 按网络组自行决定走线层、主干、间距、折点与过孔，通过 `draw-pcb`（可脚本批量生成显式坐标）完成全部普通信号闭合；**禁用 Headless `Freerouting` 或黑盒自动寻路代画**（常规 4L 可参考 `L1 水平 + L4 垂直`、`L2/L3` 零信号线经验，6L/8L+ 按实际叠层规划）。闭合后执行以下**四步几何美学清洗**（无论手画或脚本生成显式折点均须满足）：
 
 ```python
 def polish_tracks_and_vias(board, candidate_lines, candidate_vias):

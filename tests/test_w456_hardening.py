@@ -4,21 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
 from pathlib import Path
 
 from agent_eda_flow.blocks import instantiate_block
-from agent_eda_flow.candidate_optimizer import (
-    VERIFICATION_PLAN_SCHEMA,
-    measure_board_candidate,
-    optimize_board_candidates,
-)
 from agent_eda_flow.cli import main as cli_main
 from agent_eda_flow.diff_engine import diff_projects
 from agent_eda_flow.eprj3_parser import (
     extract_enet_from_project,
-    load_project_docs,
-    parse_pcb_from_docs,
 )
 from agent_eda_flow.mcp_server import dispatch_tool
 from agent_eda_flow.module_contracts import (
@@ -26,7 +18,6 @@ from agent_eda_flow.module_contracts import (
     analyze_contract_change_impact,
     verify_module_contracts,
 )
-from agent_eda_flow.pcb_writer import PcbPatch, TrackSpec, write_pcb_patch
 from agent_eda_flow.spice_gen import generate_spice_deck
 from agent_eda_flow.spice_verify import (
     SPEC_SCHEMA,
@@ -159,88 +150,6 @@ def test_w4_hardening_boundless_target_unmeasured_corners_spaces_and_fb_dnp(tmp_
         },
     )
     assert dead_rows[0]["verdict"] == "FAIL"
-
-
-def test_w5_hardening_locked_nets_unmeasured_limits_and_missing_loop_ref(tmp_path):
-    src = tmp_path / "case1_src"
-    shutil.copytree(CASE1, src)
-
-    # First produce a routed board so we can test immutable locked_nets directly
-    routed = tmp_path / "case1_routed"
-    base_res = optimize_board_candidates(
-        src,
-        out_path=routed,
-        stackup_code="JLC04161H-7628",
-        strategies=[{"id": "A_only", "grid_scale": 1.0, "seed_offset": 0, "with_ground_stitch": False}],
-        max_rounds=0,
-    )
-    assert base_res["verdict"] == "PASS"
-    base_pcb = parse_pcb_from_docs(load_project_docs(routed))
-    sample_net = next(t.net for t in base_pcb.tracks if t.net and t.net.upper() != "GND")
-
-    # W5-1: Verification plan with max_length_mil but NO limit_source -> MUST return UNMEASURED / 2, never PASS!
-    plan_no_src = {
-        "schema": VERIFICATION_PLAN_SCHEMA,
-        "source": "hardening-test",
-        "immutable": {"preserve_outline": False},
-        "paths": [{"id": "P1", "net": sample_net, "max_length_mil": 50000.0}],
-    }
-    res_unm = optimize_board_candidates(
-        src,
-        out_path=tmp_path / "case1_unm",
-        stackup_code="JLC04161H-7628",
-        verification_plan=plan_no_src,
-        strategies=[{"id": "A_only", "grid_scale": 1.0, "seed_offset": 0, "with_ground_stitch": False}],
-        max_rounds=0,
-    )
-    assert res_unm["verdict"] == "UNMEASURED" and res_unm["exit_code"] == 2
-
-    # W5-2: Mutating a track on a locked_net MUST trigger IMMUTABLE_LOCKED_NET_CHANGED!
-    mutated = tmp_path / "case1_mut_net"
-    shutil.copytree(routed, mutated)
-    write_pcb_patch(
-        mutated,
-        PcbPatch(tracks=[TrackSpec(net=sample_net, layer_id=1, x1=100.0, y1=100.0, x2=250.0, y2=100.0, width=10.0)]),
-    )
-    plan_locked = {
-        "schema": VERIFICATION_PLAN_SCHEMA,
-        "source": "hardening-test",
-        "immutable": {"locked_nets": [sample_net], "preserve_outline": True},
-    }
-    m_lock = measure_board_candidate(
-        mutated,
-        baseline_pcb=base_pcb,
-        frozen_required_nets={sample_net},
-        vplan=plan_locked,
-    )
-    assert any(v["code"] == "IMMUTABLE_LOCKED_NET_CHANGED" for v in m_lock["immutable_violations"])
-    assert m_lock["verdict"] == "FAIL"
-
-    # W5-3: Missing cap_ref / ic_ref in power_loops MUST FAIL (never silently skip!)
-    plan_bad_loop = {
-        "schema": VERIFICATION_PLAN_SCHEMA,
-        "source": "hardening-test",
-        "power_loops": [{"id": "MISSING_CAP", "cap_ref": "C999_NOPE", "ic_ref": "U1", "max_distance_mil": 200.0, "limit_source": "datasheet"}],
-    }
-    m_loop = measure_board_candidate(
-        routed,
-        baseline_pcb=base_pcb,
-        frozen_required_nets={sample_net},
-        vplan=plan_bad_loop,
-    )
-    assert m_loop["loop_violations"] >= 1
-    assert "POWER_LOOP_REF_MISSING" in m_loop["hard_error_codes"]
-    assert m_loop["verdict"] == "FAIL"
-
-    # W5-6: Failed eprj3 netcheck or board_plan inside layout_res MUST count as hard errors (never PASS!)
-    m_nc = measure_board_candidate(
-        routed,
-        baseline_pcb=base_pcb,
-        frozen_required_nets={sample_net},
-        layout_res={"signoff": {"netcheck_ok": False, "erc_errors": 1, "board_plan": {"passed": False}}},
-    )
-    assert m_nc["verdict"] == "FAIL"
-    assert {"EPRJ3_NETCHECK_FAILED", "EPRJ3_ERC_ERROR", "BOARD_PLAN_FAILED"}.issubset(set(m_nc["hard_error_codes"]))
 
 
 def test_w6_hardening_power_en_gnd_multi_reg_and_sw_cap():

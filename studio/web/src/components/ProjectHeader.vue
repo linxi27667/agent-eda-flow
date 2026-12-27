@@ -62,7 +62,7 @@ function dotClass(stageId: string): string {
           type="button"
           class="mode-btn"
           :class="{ active: (store.session.copilotMode || 'free') === 'free' }"
-          title="自由协驾：极简提示词 + 24 个跨阶段物理外挂，解放强模型自主规划"
+          title="自由协驾：由 Agent 自主读板、决策与显式绘改（signal / draw-sch / draw-pcb），严禁自动布局/自动布线"
           @click="store.setCopilotMode('free')"
         >
           自由协驾
@@ -71,7 +71,7 @@ function dotClass(stageId: string): string {
           type="button"
           class="mode-btn"
           :class="{ active: store.session.copilotMode === 'strict' }"
-          title="严审把关：窄阶段工具白名单 + 分步计划门确认"
+          title="严审把关：窄阶段白名单 + 分步计划门与原理图验收确认"
           @click="store.setCopilotMode('strict')"
         >
           严审把关

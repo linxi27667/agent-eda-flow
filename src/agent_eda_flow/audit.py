@@ -7,7 +7,9 @@ from typing import Any
 
 from .mcu_pinmux_validator import validate_mcu_and_board_pinmux
 
-VALID_PREFIX_RE = re.compile(r"^(U|R|C|L|D|Q|F|FB|CN|J|JP|H|MH|ANT|SW|LED|RLY|X|Y|TP|MARK)\d+$")
+VALID_PREFIX_RE = re.compile(
+    r"^(U|R|C|L|D|Q|F|FB|CN|J|JP|H|MH|M|P|CON|FPC|RJ|USB|HDMI|CARD|SD|TF|AUDIO|MIC|SPK|DC|KEY|BTN|BAT|BT|ANT|SW|LED|RLY|X|Y|TP|MARK|FID|TVS|ESD|ED|CR|VR|RV|RT|RN|RP|NT|SH|HS|FAN|CAN|ETH|SIM|BZ|LS|MK|ZD|DZ|B|E|K|S|T|W|Z)\d+$"
+)
 LCSC_RE = re.compile(r"^C\d{3,12}$")
 NONSTANDARD_C99_RE = re.compile(r"^C99000\d+$", re.IGNORECASE)
 
@@ -48,8 +50,13 @@ KNOWN_DIFF_PAIRS = [
 RF_NET_PREFIXES = ("ANT_", "NFC_TX", "RF_")
 
 
-def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None = None) -> dict[str, Any]:
+def audit_enet_data(
+    enet: dict[str, Any],
+    allow_single_pin_nets: set[str] | None = None,
+    allow_missing_lcsc_refs: set[str] | None = None,
+) -> dict[str, Any]:
     allow_sp = allow_single_pin_nets or set()
+    allow_no_lcsc = {str(r).strip().upper() for r in (allow_missing_lcsc_refs or ())}
     comps = enet.get("components") or {}
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -84,13 +91,22 @@ def audit_enet_data(enet: dict[str, Any], allow_single_pin_nets: set[str] | None
         if add_bom:
             bom_count += 1
             if not LCSC_RE.match(lcsc):
-                errors.append(
-                    {
-                        "gate": "G3_MISSING_LCSC",
-                        "item": des,
-                        "msg": f"BOM part '{des}' ({mpn}) missing valid LCSC C-code: '{lcsc}'",
-                    }
-                )
+                if lcsc.upper() == "UNSPECIFIED_IN_CLEAN_INPUT" or des.upper() in allow_no_lcsc:
+                    warnings.append(
+                        {
+                            "gate": "G3_UNSPECIFIED_LCSC_GAP",
+                            "item": des,
+                            "msg": f"BOM part '{des}' ({mpn}) has explicitly unspecified/gap LCSC C-code: '{lcsc}'",
+                        }
+                    )
+                else:
+                    errors.append(
+                        {
+                            "gate": "G3_MISSING_LCSC",
+                            "item": des,
+                            "msg": f"BOM part '{des}' ({mpn}) missing valid LCSC C-code: '{lcsc}'",
+                        }
+                    )
             elif NONSTANDARD_C99_RE.match(lcsc):
                 warnings.append(
                     {

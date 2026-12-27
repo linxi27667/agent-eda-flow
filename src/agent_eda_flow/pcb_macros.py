@@ -3474,7 +3474,7 @@ def score_pcb_layout(
         findings.append({"code": "L_MISSING_HV_SLOTS", "severity": "warning", "relays": len(arch["relay_channels"])})
 
     # 6. Keepout presence + duplicate keepouts check (A8 anti-gaming hard gate)
-    from .pcb_placer import discover_crystal_clusters, synthesize_emc_keepouts_and_slots
+    from .pcb_metrics import discover_crystal_clusters, synthesize_emc_keepouts_and_slots
 
     expected_regs, _expected_slots = synthesize_emc_keepouts_and_slots(pcb)
     if expected_regs and len(pcb.regions) < len(expected_regs):
@@ -3938,9 +3938,8 @@ def synthesize_carbon_board_plan(
     # A5-01: Auto-populate auditable, launch-feasible `nets` rules (RF, crystals, high-current outer trunks,
     # differential pairs & SDIO buses) instead of leaving `nets: []` empty.
     from .pcb_audit import RF_NET_RE
-    from .pcb_placer import discover_crystal_clusters
+    from .pcb_metrics import GND_PLANE_SET, discover_crystal_clusters, select_primary_4l_power_net
     from .si_pi_engine import build_stackup_design_profile
-    from .specctra_dsn import GND_PLANE_SET, select_primary_4l_power_net
 
     all_pads_plan = [p for c in comps.values() for p in c.pads]
     primary_4l_pwr = select_primary_4l_power_net(all_pads_plan) if is_4l else None

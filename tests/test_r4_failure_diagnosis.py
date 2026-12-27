@@ -21,7 +21,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_eda_flow.candidate_optimizer import classify_remediation
 from agent_eda_flow.eprj3_parser import extract_enet_from_project
 from agent_eda_flow.failure_diagnosis import diagnose_failure_evidence
 from agent_eda_flow.module_contracts import CONTRACT_SCHEMA, verify_module_contracts
@@ -30,57 +29,6 @@ from agent_eda_flow.spice_verify import SPEC_SCHEMA, find_ngspice, run_spice_ver
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CASE3_REV_A = REPO_ROOT / "examples" / "case3-industrial-io-spice-handoff" / "rev_a"
 HAS_NGSPICE = find_ngspice() is not None
-
-
-def test_r4_six_tier_pure_function_matrix_and_zero_misleading_board_edits():
-    # Former c5a42dd regression: all 3 used to hit `circuit_reselect`!
-    r_old_bug = classify_remediation(
-        [
-            {"code": "SPICE_NGSPICE_MISSING", "message": "ngspice not found in PATH"},
-            {"code": "SPICE_INVALID_SPEC", "message": "rel_tol cannot be negative"},
-            {"code": "SPICE_ASSERT_FC_3DB", "message": "measured 175.1 Hz outside target 50 Hz"},
-        ]
-    )
-    assert [x["attribution"] for x in r_old_bug] == [
-        "environment_or_runtime",
-        "spec_or_target",
-        "circuit_or_interface",
-    ]
-    assert [x["domain"] for x in r_old_bug] == [
-        "environment_audit",
-        "spec_fix",
-        "circuit_reselect",
-    ]
-    assert all(x["allow_auto_write"] is False for x in r_old_bug)
-
-    # Full 6-tier + unknown matrix
-    matrix = [
-        ({"code": "WALL_BUDGET_EXHAUSTED", "message": "trial timed out"}, "environment_or_runtime", False),
-        ({"code": "NATIVE_BATCH_MISMATCH", "message": "mixed batch"}, "environment_or_runtime", False),
-        ({"code": "SPICE_INVALID_UNIT", "message": "invalid unit xyz"}, "spec_or_target", False),
-        ({"code": "PATH_NET_MISSING", "message": "net not found"}, "spec_or_target", False),
-        ({"code": "SPICE_MISSING_LOAD", "message": "10k load omitted"}, "stimulus_load_or_measurement", False),
-        ({"code": "SPICE_SWEEP_INCOMPLETE", "message": "missing low-freq decade"}, "stimulus_load_or_measurement", False),
-        ({"code": "SPICE_MODEL_PIN_ORDER", "message": "subckt pin order mismatch"}, "model_or_solver", False),
-        ({"code": "SPICE_NON_CONVERGENCE", "message": "dc op failed to converge"}, "model_or_solver", False),
-        ({"code": "SPICE_ASSERT_FC_3DB", "message": "verified 175Hz > 50Hz"}, "circuit_or_interface", False),
-        ({"code": "MOD_PWR_EN_TIED_TO_GND", "message": "active-high EN tied to GND"}, "circuit_or_interface", False),
-        ({"code": "G7_PINMUX_SIGNAL_CONFLICT", "message": "PE2 conflict"}, "circuit_or_interface", False),
-        ({"code": "FAB_MISSING_COPPER_LAYER", "message": "G4 missing in export"}, "pcb_export_or_parser", False),
-        ({"code": "ARTWORK_SHORT", "message": "cross-net copper bridge"}, "pcb_export_or_parser", False),
-        ({"code": "COPPER_OPEN", "net": "LED_A", "message": "localized open without context"}, "pcb_export_or_parser", False),
-        ({"code": "MYSTERY_EVENT_99", "message": "cannot locate root cause"}, "unknown", False),
-    ]
-    for finding, expected_attr, expected_auto_write in matrix:
-        diag = diagnose_failure_evidence([finding])
-        assert diag["read_only"] is True and diag["write_calls"] == 0
-        assert diag["primary_attribution"] == expected_attr
-        assert diag["allow_any_auto_write"] is expected_auto_write
-        row = diag["diagnoses"][0]
-        assert row["certainty"] in {"confirmed", "inferred", "unknown"}
-        assert "confidence" not in row  # never fabricates numeric confidence probabilities!
-        if expected_attr == "unknown":
-            assert row["certainty"] == "unknown"
 
 
 def test_r4_four_composite_failure_combinations_preserve_verdict_and_priority():

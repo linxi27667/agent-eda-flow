@@ -684,6 +684,21 @@ function main() {
       'validate still OK after cleanup', rVal2.stdout.trim());
     assert(fs.existsSync(path.join(E.LIBRARY_DIR, 'symbol', 'RES.json')),
       'cleanup leaves preset templates untouched');
+    assert(fs.existsSync(path.join(E.LIBRARY_DIR, 'symbol', 'FUSE.json'))
+      && fs.existsSync(path.join(E.LIBRARY_DIR, 'symbol', 'SWITCH.json')),
+      'standard discrete presets FUSE and SWITCH are shipped');
+    {
+      const P = require(SCRIPTS + '/lib/parts');
+      const ctx = { ownerUuid: E.uuid32(), client: '0000000000000000', ms: Date.now() };
+      for (const pins of [['1:IN', '2:OUT'], ['1:A', '2:B', '3:C'], ['1:GND', '2:OUT', '3:IN', '4:TAB']]) {
+        const entry = P.buildInlineSymbolEntry({ name: `S_${pins.length}`, designator: 'U?', pins }, ctx);
+        const recs = entry.symbolDoc.map(E.parseRecord).filter(Boolean);
+        const visNames = recs.filter((r) => r.type === 'ATTR' && r.body.key === 'Pin Name' && r.body.valueVisible === true);
+        const visNums = recs.filter((r) => r.type === 'ATTR' && r.body.key === 'Pin Number' && r.body.valueVisible === true);
+        assert(visNames.length === pins.length && visNums.length === pins.length,
+          `inline ${pins.length}-pin symbol shows all Pin Name & Pin Number labels`);
+      }
+    }
 
     // ---- record round-trip ----
     const rt = E.parseRecord(E.formatRecord({ type: 'TEXT', ticket: 1, id: 'x' }, { value: 'A||B' }));
