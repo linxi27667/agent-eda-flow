@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP Server for `agent-eda-flow` (45 active Agent-authored base, verification, Studio & Companion Plugin tools)."""
+"""Zero-dependency stdio MCP Server for `agent-eda-flow` (46 active Agent-authored base, verification, Studio & Companion Plugin tools)."""
 
 from __future__ import annotations
 
@@ -117,6 +117,22 @@ TOOLS: list[dict[str, Any]] = [
                 "geometry": {"type": "boolean", "description": "When true, return local and world placed pin tips without building"},
                 "base_path": {"type": "string", "description": "Optional earlier schematic to enforce exact BOM & pin-net invariance"},
                 "extend_base_path": {"type": "string", "description": "Optional earlier schematic whose BOM & pin nets must stay unchanged while allowing new sheets/parts"},
+                "live": {"type": "boolean", "description": "Explicit permission to access live SYS_LIB client for ic parts"},
+            },
+        },
+    },
+    {
+        "name": "eda_sch_compose",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: 0-token deterministic schematic subcircuit layout ruler. Compiles an explicit sch-compose/v1 spec (parts, Bento blocks, series_chain/cap_comb/divider/ic_fanout/cell_row/place/connect primitives) via two-pass real --geometry pin queries into grid-10 draw-sch JSON, with optional fresh build + strict canvas audit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_path": {"type": "string", "description": "Path to agent-eda-flow/sch-compose/v1 JSON file (alternative to inline spec object)"},
+                "spec": {"type": "object", "description": "Inline agent-eda-flow/sch-compose/v1 JSON object"},
+                "emit_design_path": {"type": "string", "description": "Optional path to write the transparent compiled draw-sch design.json"},
+                "out_dir": {"type": "string", "description": "Optional fresh output directory to build and strictly audit the schematic"},
+                "base_path": {"type": "string", "description": "Optional earlier schematic to enforce exact BOM & pin-net invariance (requires out_dir)"},
+                "extend_base_path": {"type": "string", "description": "Optional earlier schematic whose BOM & pin nets must stay unchanged (requires out_dir)"},
                 "live": {"type": "boolean", "description": "Explicit permission to access live SYS_LIB client for ic parts"},
             },
         },
@@ -814,6 +830,28 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
                     live=live,
                 )
         raise ValueError("eda_draw_sch requires 'design_path' or inline 'design' object")
+    if name == "eda_sch_compose":
+        from .sch_ruler import compose_schematic
+
+        spec_arg: dict[str, Any] | Path
+        if args.get("spec_path"):
+            spec_arg = Path(str(args["spec_path"]))
+        elif isinstance(args.get("spec"), dict):
+            spec_arg = args["spec"]
+        else:
+            raise ValueError("eda_sch_compose requires 'spec_path' or inline 'spec' object")
+        emit_arg = args.get("emit_design_path") or args.get("emit_design")
+        out_arg = args.get("out_dir") or args.get("out")
+        base_p = Path(str(args["base_path"])) if args.get("base_path") else None
+        ext_p = Path(str(args["extend_base_path"])) if args.get("extend_base_path") else None
+        return compose_schematic(
+            spec_arg,
+            emit_design=Path(str(emit_arg)) if emit_arg else None,
+            out=Path(str(out_arg)) if out_arg else None,
+            base=base_p,
+            extend_base=ext_p,
+            live=bool(args.get("live", False)),
+        )
     if name == "eda_draw_pcb":
         from .manual_design import draw_pcb
 

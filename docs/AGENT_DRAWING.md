@@ -38,6 +38,38 @@ python -m agent_eda_flow.cli sch-audit --path "$work/s1" --strict-opc --strict-v
 | 导线 | `sch.wires[]` 填 `net`、正交 `points`，多页写明 `sheet`。每个接点、脚尖和 T 结都要显式分段。整 10 格点对齐（禁 `<=2.5` 单位微短断头线），同页关联器件必须用实导线直连，**禁止用同页 OPC 断线贴纸（`G_SCH14`）或裸 `RES`/`CAP`/`IND` 占位值（`G_SCH16`）冒充完整原理图**。 |
 | 端口与旗标 | `sch.ports[]` 填 `net, sheet, at, kind, direction`，**仅用于真正的跨页信号**；左侧端口本体朝外用 `[-1,0]`，右侧用 `[1,0]`；`kind` 另选 IN/OUT/BI。所有地网（`GND`/`GND_ISO` 等）与电源轨必须用原生 `sch.flags[]` 的 up/down 旗标符号，**禁止用 OPC 冒充接地/供电符号（`G_SCH15`）**。热点落在线端。 |
 
+### 0-Token 原理图确定性排布尺子（`sch-compose` / `eda_sch_compose`）
+
+当多页工业板包含大量串联链、退耦梳、分压网络与多脚 IC 外围时，不必手工反复试算上百组坐标。可使用 `agent-eda sch-compose`（MCP 工具 `eda_sch_compose`）作为与 `draw-sch` 协作的**确定性坐标排布尺子**——它**绝非黑盒自动设计器**，不选料、不造脚、不改网名，只严格按 Agent 在 `agent-eda-flow/sch-compose/v1` JSON 中显式声明的器件清单、分页 Bento 子框与子电路图元，通过两遍真实 `draw-sch --geometry` 引脚尖查询，一次输出整 10 格点对齐、T 结拆段、避让 A4/A3 标题栏、原生 `POWER`/`GND` 旗标与真实可见参数值的标准 `draw-sch` JSON（`--emit-design` 可随时审查或手改微调，传 `--out` 同步建图并跑 `sch-audit --strict-opc --strict-visual`）：
+
+- 支持的子电路图元：`series_chain`（水平串联链+竖直旁路）、`cap_comb` / `shunt_array`（退耦电容梳）、`divider`（竖直分压/按键上拉/LED 串接+可选并联滤波电容）、`ic_fanout`（多脚 IC 真实几何外引+局部 `bridge`/`series`/`shunt`/`pull` 附挂件+同侧电源合并）、`cell_row` / `cell_grid`（多通道规则克隆行/网格）、`place` + `connect` / `wires` / `flags` / `ports`（显式摆位与避障正交格点连线）。
+
+```powershell
+python -m agent_eda_flow.cli sch-compose --spec board_compose.json --emit-design board_design.json --out "$work/s1" --json
+```
+
+```json
+{
+  "schema": "agent-eda-flow/sch-compose/v1",
+  "name": "power-entry",
+  "sheets": 1,
+  "sheetNames": ["01_24V输入保护"],
+  "power_rails": ["24V_PROT"],
+  "gnd_rails": ["GND"],
+  "parts": [
+    {"id": "F1", "symbol": "RES", "footprint": "R0603", "value": "3A", "pins": {"1": "24V_RAW", "2": "24V_PROT"}},
+    {"id": "C1", "symbol": "CAP", "footprint": "C0603", "value": "10uF/50V", "pins": {"1": "24V_PROT", "2": "GND"}}
+  ],
+  "blocks": [{
+    "sheet": 1, "title": "24V输入防反与滤波",
+    "items": [{
+      "type": "series_chain", "refs": ["F1"],
+      "shunts": [{"net": "24V_PROT", "ref": "C1", "to": "GND", "dir": "down"}]
+    }]
+  }]
+}
+```
+
 同一电路返工，修改自己的设计源 `rev.json` 后执行 `python -m agent_eda_flow.cli draw-sch --design rev.json --base "$work/s1" --out "$work/s2"`。此命令重建独立原理图，不原地修改任意原生工程，不带回既有 PCB 或手写旁注。`--base` 从磁盘重开对照可解析的逐脚网名与 BOM 属性，连同整网改名也拒绝。缺源文件时先用 `signal` 审图，保留原工程。不要把旧 `sch-build` 的规格文件直接当作显式绘图输入。
 
 明确不连接的脚要先查器件定义和项目要求，再写成 `NC`。空串不能代替正式的不连接标记。构建因 ERC 失败时，命令会列出前 12 条错误，按器件和脚号修复后再建副本。原生库可在重导入时分配新封装编号，`--base` 比较能解析出的封装标题、记录内容和原有 BOM 属性。遇到同名异形或无法定位的封装，回到原生库核对，禁止靠改名放行。

@@ -1747,7 +1747,12 @@ def audit_schematic_canvas(
                 }
             )
         if len(intra_box_dup_nets) >= 3 and (
-            len(in_sheet_bento) <= 1 or len(intra_box_dup_nets) >= 8 or stub_wires > 0
+            (
+                len(in_sheet_bento) <= 1
+                and (direct_part_links <= len(intra_box_dup_nets) or len(intra_box_dup_nets) >= 6)
+            )
+            or len(intra_box_dup_nets) >= 8
+            or stub_wires > 0
         ):
             intra_sheet_opc_soup_hits += len(intra_box_dup_nets)
             soup_target.append(

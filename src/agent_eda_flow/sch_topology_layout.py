@@ -3450,34 +3450,71 @@ def route_datasheet_schematic_wires(
                     for fp in side_pins
                 )
                 if has_sig_in_escape:
-                    tie_x = _snap5(col_x + dx_p * 20.0)
+                    tie_x = _snap10(col_x + dx_p * 20.0)
                     anchor_y = rpins[0]["y"]
                     p_dx_t = 1 if dx_p > 0 else -1
                     placed_horiz_tie = False
-                    for port_ext in (25.0, 35.0, 45.0, 60.0, 80.0):
-                        tx_t = _snap5(tie_x + dx_p * port_ext)
-                        ok_t = (
-                            all(
-                                _seg_is_safe(s_no, rnet, p["x"], p["y"], tie_x, p["y"], allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
-                                for p in rpins
+                    if rkind == "down" or is_gnd_down_fn(rnet):
+                        # G_SCH15: GND trunks MUST terminate in a native GND flag symbol, never an OPC chevron!
+                        for port_ext in (40.0, 60.0, 80.0, 100.0, 120.0, 140.0, 20.0):
+                            tx_t = _snap10(tie_x + dx_p * port_ext)
+                            for dy_f in (-10.0, -20.0, 0.0):
+                                fy_t = _snap10(anchor_y + dy_f)
+                                ok_t = (
+                                    all(
+                                        _seg_is_safe(s_no, rnet, p["x"], p["y"], tie_x, p["y"], allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                        for p in rpins
+                                    )
+                                    and _seg_is_safe(s_no, rnet, tie_x, rpins[0]["y"], tie_x, rpins[-1]["y"], allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                    and _seg_is_safe(s_no, rnet, tie_x, anchor_y, tx_t, anchor_y, allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                    and (
+                                        abs(fy_t - anchor_y) < 1e-4
+                                        or _seg_is_safe(s_no, rnet, tx_t, anchor_y, tx_t, fy_t, allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                    )
+                                    and _terminal_pos_is_safe(s_no, rnet, tx_t, fy_t, protect_runways=False, flag_kind="down")
+                                )
+                                if not ok_t:
+                                    continue
+                                for p in rpins:
+                                    _add_segment_with_t_splits(s_no, rnet, p["x"], p["y"], tie_x, p["y"], label=False)
+                                    wired_pins.add((s_no, p["ref"], p["pin"]))
+                                _add_segment_with_t_splits(s_no, rnet, tie_x, rpins[0]["y"], tie_x, rpins[-1]["y"], label=False)
+                                _add_segment_with_t_splits(s_no, rnet, tie_x, anchor_y, tx_t, anchor_y, label=False)
+                                if abs(fy_t - anchor_y) >= 1e-4:
+                                    _add_segment_with_t_splits(s_no, rnet, tx_t, anchor_y, tx_t, fy_t, label=False)
+                                flags_out.append({"net": rnet, "sheet": s_no, "at": [tx_t, fy_t], "kind": "down"})
+                                _record_terminal(s_no, tx_t, fy_t, rnet, flag_kind="down")
+                                block_extents.setdefault(b_idx, []).append((tx_t + p_dx_t * 24.0, fy_t - 42.0))
+                                shared_comb_buses += 1
+                                placed_horiz_tie = True
+                                break
+                            if placed_horiz_tie:
+                                break
+                    else:
+                        for port_ext in (25.0, 35.0, 45.0, 60.0, 80.0):
+                            tx_t = _snap5(tie_x + dx_p * port_ext)
+                            ok_t = (
+                                all(
+                                    _seg_is_safe(s_no, rnet, p["x"], p["y"], tie_x, p["y"], allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                    for p in rpins
+                                )
+                                and _seg_is_safe(s_no, rnet, tie_x, rpins[0]["y"], tie_x, rpins[-1]["y"], allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                and _seg_is_safe(s_no, rnet, tie_x, anchor_y, tx_t, anchor_y, allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
+                                and _terminal_pos_is_safe(s_no, rnet, tx_t, anchor_y, port_dx=p_dx_t)
                             )
-                            and _seg_is_safe(s_no, rnet, tie_x, rpins[0]["y"], tie_x, rpins[-1]["y"], allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
-                            and _seg_is_safe(s_no, rnet, tie_x, anchor_y, tx_t, anchor_y, allowed_refs=allow_refs, protect_pin_runways=False, forbid_crossings=True)
-                            and _terminal_pos_is_safe(s_no, rnet, tx_t, anchor_y, port_dx=p_dx_t)
-                        )
-                        if not ok_t:
-                            continue
-                        for p in rpins:
-                            _add_segment_with_t_splits(s_no, rnet, p["x"], p["y"], tie_x, p["y"], label=False)
-                            wired_pins.add((s_no, p["ref"], p["pin"]))
-                        _add_segment_with_t_splits(s_no, rnet, tie_x, rpins[0]["y"], tie_x, rpins[-1]["y"], label=False)
-                        _add_segment_with_t_splits(s_no, rnet, tie_x, anchor_y, tx_t, anchor_y, label=False)
-                        ports_out.append({"net": rnet, "sheet": s_no, "at": [tx_t, anchor_y], "kind": "BI", "direction": [p_dx_t, 0]})
-                        _record_terminal(s_no, tx_t, anchor_y, rnet, port_dx=p_dx_t)
-                        block_extents.setdefault(b_idx, []).append((tx_t + p_dx_t * _port_reach(rnet, 105.0), anchor_y))
-                        shared_comb_buses += 1
-                        placed_horiz_tie = True
-                        break
+                            if not ok_t:
+                                continue
+                            for p in rpins:
+                                _add_segment_with_t_splits(s_no, rnet, p["x"], p["y"], tie_x, p["y"], label=False)
+                                wired_pins.add((s_no, p["ref"], p["pin"]))
+                            _add_segment_with_t_splits(s_no, rnet, tie_x, rpins[0]["y"], tie_x, rpins[-1]["y"], label=False)
+                            _add_segment_with_t_splits(s_no, rnet, tie_x, anchor_y, tx_t, anchor_y, label=False)
+                            ports_out.append({"net": rnet, "sheet": s_no, "at": [tx_t, anchor_y], "kind": "BI", "direction": [p_dx_t, 0]})
+                            _record_terminal(s_no, tx_t, anchor_y, rnet, port_dx=p_dx_t)
+                            block_extents.setdefault(b_idx, []).append((tx_t + p_dx_t * _port_reach(rnet, 105.0), anchor_y))
+                            shared_comb_buses += 1
+                            placed_horiz_tie = True
+                            break
                     if placed_horiz_tie:
                         continue
                     # Even if horizontal tie didn't fit cleanly right here, do NOT slice across signals — let Phase C place cleanly!
@@ -4111,28 +4148,25 @@ def route_datasheet_schematic_wires(
                         q["y"] > py + 0.5 and not is_gnd_down_fn(q["net"])
                         for q in same_side_pins
                     )
-                    # Rule A: Heavily interleaved connector/IC edge (>=3 interleaved rail islands, e.g. MIPI/HDMI/M.2) ->
-                    # keep sandwiched GND pins strictly horizontal into clean aligned PORTs (ZERO crossings!).
-                    if (p["ref"], side_sgn) in interleaved_port_edges and (has_non_gnd_below or has_non_gnd_above):
-                        placed = _place_horiz_rail_port(p, side, pre_p, gpx, gpy, allow_r, pts_acc)
-                    # Rule B: Sandwiched ESD/IC GND pin (e.g. ESD5304D Pin 3, USBLC6 Pin 2) ->
+                    # Rule B (G_SCH15-compliant): Sandwiched or interleaved GND pin ->
                     # extend STRAIGHT HORIZONTALLY along y = gpy past neighbor OPC labels into an open pocket,
-                    # then drop 15–20 mil straight down to a local GND symbol right beside the ESD/IC (0 crossings!).
-                    if not placed and has_non_gnd_below:
+                    # then drop straight down to a native GND flag symbol (ZERO crossings, ZERO GND OPCs!).
+                    if not placed and (has_non_gnd_below or (p["ref"], side_sgn) in interleaved_port_edges):
                         neighbor_reaches = [
                             abs((bx2 if side > 0 else bx1) - gpx)
                             for bx1, by1, bx2, by2, _tn in terminal_bboxes_by_sheet.get(s_no, [])
                             if by1 <= gpy + 40.0 and by2 >= gpy - 40.0 and ((side > 0 and bx2 > gpx) or (side < 0 and bx1 < gpx))
                         ]
                         clear_base = _snap10(max(neighbor_reaches, default=40.0) + 20.0)
-                        for extra_x in (0.0, 10.0, 20.0, 35.0, 50.0, 70.0):
+                        for extra_x in (0.0, 10.0, 20.0, 35.0, 50.0, 70.0, 90.0, 110.0, 130.0):
                             sx = _snap10(gpx + side * (clear_base + extra_x))
-                            for dy_f in (-15.0, -20.0, -25.0):
+                            for dy_f in (-15.0, -20.0, -25.0, -30.0, 0.0):
                                 fy = _snap10(gpy + dy_f)
+                                poly = [*pre_p, (sx, gpy)] if abs(fy - gpy) < 1e-4 else [*pre_p, (sx, gpy), (sx, fy)]
                                 if _terminal_pos_is_safe(s_no, net, sx, fy, protect_runways=False, flag_kind="down") and _try_commit_poly(
                                     s_no,
                                     net,
-                                    [*pre_p, (sx, gpy), (sx, fy)],
+                                    poly,
                                     allow_r,
                                     protect_runways=False,
                                     forbid_crossings=True,
@@ -4146,12 +4180,11 @@ def route_datasheet_schematic_wires(
                             if placed:
                                 break
                     if not placed and has_non_gnd_below and has_non_gnd_above:
-                        # Sandwiched GND pin between signals (e.g. ESD5304D Pin 3 between RX1_P and TX1_N):
-                        # if local GND drop couldn't clear without crossing, place a ZERO-CROSSING aligned
-                        # horizontal GND port rather than dropping a wire straight across sibling signal lines!
-                        for slen_g in (25.0, 20.0, 15.0, 35.0, 45.0, 55.0):
-                            tx_g = _snap5(gpx + side * slen_g)
-                            if _terminal_pos_is_safe(s_no, net, tx_g, gpy, port_dx=side_sgn) and _try_commit_poly(
+                        # Last-resort sandwiched GND pin: extend straight horizontally into a clear native GND flag
+                        # (never emit a GND OPC chevron — violates G_SCH15!).
+                        for slen_g in (25.0, 35.0, 45.0, 60.0, 80.0, 100.0):
+                            tx_g = _snap10(gpx + side * slen_g)
+                            if _terminal_pos_is_safe(s_no, net, tx_g, gpy, protect_runways=False, flag_kind="down") and _try_commit_poly(
                                 s_no,
                                 net,
                                 [*pre_p, (tx_g, gpy)],
@@ -4160,9 +4193,9 @@ def route_datasheet_schematic_wires(
                                 forbid_crossings=True,
                                 forbid_pin_zone_crossings=True,
                             ):
-                                ports_out.append({"net": net, "sheet": s_no, "at": [tx_g, gpy], "kind": "BI", "direction": [side_sgn, 0]})
-                                _record_terminal(s_no, tx_g, gpy, net, port_dx=side_sgn)
-                                pts_acc.append((tx_g + side_sgn * _port_reach(net, 90.0), gpy))
+                                flags_out.append({"net": net, "sheet": s_no, "at": [tx_g, gpy], "kind": "down"})
+                                _record_terminal(s_no, tx_g, gpy, net, flag_kind="down")
+                                pts_acc.append((tx_g + side * 24.0, gpy - 42.0))
                                 placed = True
                                 break
                     if not placed and has_non_gnd_below and not has_non_gnd_above:

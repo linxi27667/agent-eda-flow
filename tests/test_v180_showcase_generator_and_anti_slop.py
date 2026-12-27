@@ -21,9 +21,9 @@ BANNED_CLEANROOM_PATTERNS = _MOD.BANNED_CLEANROOM_PATTERNS
 
 
 def test_v180_mcp_tool_count_and_showcase_dispatch(tmp_path: Path):
-    """Ensure 45 active MCP tools are exposed and `eda_generate_showcase` renders an offline-ready site."""
+    """Ensure 46 active MCP tools are exposed and `eda_generate_showcase` renders an offline-ready site."""
     names = {t["name"] for t in TOOLS}
-    assert len(TOOLS) == 45
+    assert len(TOOLS) == 46
     assert "eda_generate_showcase" in names
 
     out_site = tmp_path / "site"

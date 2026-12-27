@@ -394,7 +394,7 @@ def test_gerber_ir_supports_easyeda_polygon_macro() -> None:
 
 
 def test_roadmap_split_power_attribution_and_mcp_tool_count() -> None:
-    assert len(mcp_server.TOOLS) == 45
+    assert len(mcp_server.TOOLS) == 46
     rm = build_agent_roadmap()
     rm_txt = json.dumps(rm, ensure_ascii=False)
     assert "pcb-route --path <OUT_DIR> --engine hybrid --plan <WORK_DIR>/board-plan.json --stackup JLC06161H-3313 --split-power" not in rm_txt

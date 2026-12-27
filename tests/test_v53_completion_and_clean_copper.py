@@ -106,7 +106,7 @@ def test_cross_track_bga_portals_list_contract_and_repo_guardrails() -> None:
 
     from agent_eda_flow.mcp_server import TOOLS
 
-    assert len(TOOLS) == 45
+    assert len(TOOLS) == 46
 
 
 # ---------------------------------------------------------------------------

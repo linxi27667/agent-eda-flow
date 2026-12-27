@@ -154,6 +154,18 @@ def main(argv: list[str] | None = None) -> int:
     sch_base.add_argument("--extend-base", type=Path, help="Require all earlier BOM/pin nets to stay unchanged while allowing new sheets/parts")
     sch.add_argument("--live", action="store_true", help="Permit real SYS_LIB client access for ic parts")
     sch.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
+    scmp = sub.add_parser(
+        "sch-compose",
+        help="[RECOMMENDED] Deterministic 0-token schematic subcircuit layout ruler (compiles sch-compose/v1 JSON to grid-10 draw-sch JSON and optional audited project)",
+    )
+    scmp.add_argument("--spec", type=Path, required=True, help="Path to agent-eda-flow/sch-compose/v1 JSON spec")
+    scmp.add_argument("--emit-design", type=Path, default=None, help="Optional path to write transparent standard draw-sch design.json")
+    scmp.add_argument("--out", type=Path, default=None, help="Optional fresh output directory to build and strictly audit the schematic")
+    scmp_base = scmp.add_mutually_exclusive_group()
+    scmp_base.add_argument("--base", type=Path, help="Reject any change to an earlier schematic's BOM and pin nets (requires --out)")
+    scmp_base.add_argument("--extend-base", type=Path, help="Require all earlier BOM/pin nets to stay unchanged while allowing new sheets/parts (requires --out)")
+    scmp.add_argument("--live", action="store_true", help="Permit real SYS_LIB client access for ic parts")
+    scmp.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
     board = sub.add_parser("draw-pcb", help="[RECOMMENDED] Apply exact placements, silk, tracks, vias, pours, regions, cutouts, outline and colors to a new copy")
     board.add_argument("--path", type=Path, required=True, help="Single-board .eprj3 project directory")
     board.add_argument("--patch", type=Path, required=True, help="Manual actions JSON (see docs/AGENT_DRAWING.md)")
@@ -570,8 +582,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.cmd in {"signal", "draw-sch", "draw-pcb"}:
+    if args.cmd in {"signal", "draw-sch", "sch-compose", "draw-pcb"}:
         from .manual_design import draw_pcb, draw_schematic
+        from .sch_ruler import compose_schematic
         from .signal_trace import trace_signal
 
         try:
@@ -582,6 +595,15 @@ def main(argv: list[str] | None = None) -> int:
             elif args.cmd == "draw-sch":
                 data = draw_schematic(
                     args.design, args.out, base=args.base, extend_base=args.extend_base, live=args.live
+                )
+            elif args.cmd == "sch-compose":
+                data = compose_schematic(
+                    args.spec,
+                    emit_design=args.emit_design,
+                    out=args.out,
+                    base=args.base,
+                    extend_base=args.extend_base,
+                    live=args.live,
                 )
             else:
                 data = draw_pcb(args.path, json.loads(args.patch.read_text(encoding="utf-8-sig")), args.out)
