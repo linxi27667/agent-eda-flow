@@ -58,7 +58,23 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
 
 [动作示例](../examples/manual-link/actions.json)有意只画两段线和一个通孔，保留两条 D004 未通报告。实际落笔按网络逐组画，必要时脚本批量生成明示坐标。
 
-- PCB 使用源工程绝对 mil，1 mil = 0.0254 mm。位置为封装原点，角度逆时针。板面 1/2 对应顶/底，内层用工程的活动铜层 ID。坐标保留 0.001 mil、角度 0.01°。翻面后核对镜像、脚 1 和丝印。
-- `placements` 支持 `pos_mil, angle, layer_id`，省略字段保持原值。移动不带走铜线与丝印。逐段核对旧线，需要时用 `remove_track_ids`、`remove_via_ids` 精确移除未锁定对象。`tracks` 按相邻点拆段，`vias` 只写普通通孔。颜色用 `colors` 指定已有网络与 `#RRGGBB`，只改该网颜色属性。
-- 重开比较目标记录、线孔几何和焊盘网络，拒绝网名拼错、未授权字段、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
+- PCB 使用源工程绝对 mil，1 mil = 0.0254 mm。顶层可选 `units`（默认 `"mil"`，也可设为 `"mm"`）；不带 `_mil` 后缀的新增几何坐标与尺寸（`pours[].polygon`、`regions[].polygon`、`cutouts[].polygon/vertices`、`outline.size/polygon/corner_radius`、`placements.<REF>.silk.x/y/font_size`）按 `units` 换算为 mil，显式带 `_mil` 后缀字段始终按 mil 解析。位置为封装原点，角度逆时针。板面 1/2 对应顶/底，内层用工程的活动铜层 ID。坐标保留 0.001 mil、角度 0.01°。翻面后核对镜像、脚 1 和丝印。
+- `placements` 支持 `pos_mil, angle, layer_id, silk`，省略字段保持原值。移动默认不带走铜线与丝印（**零连带破坏**）；仅当某器件显式传入 `silk: {x, y, angle?, mirror?, visible?, font_size?}` 时，精确更新该器件的 Designator 丝印记录，绝不挪动任何未指定器件的丝印。逐段核对旧线，需要时用 `remove_track_ids`、`remove_via_ids` 精确移除未锁定对象。`tracks` 按相邻点拆段，`vias` 只写普通通孔。颜色用 `colors` 指定已有网络与 `#RRGGBB`，只改该网颜色属性。
+- 全部显式物理基元均走同一套 Fail-Fast 预检 + 写后重开回读契约：
+  - **`pours` / `remove_pour_ids`**：显式铺铜多边形。每条必选 `net`（须在源板焊盘网表中存在）、`layer_id`（须在活动铜层 ID 内）、`polygon`（≥3 有限点且面积 > 0）、`name`（非空字符串）；可选 `order`（默认 0）、`fineness`（≥1，默认 3）、`keep_island`（默认 `false`）、`force_rect`（默认 `false`）。`remove_pour_ids` 校验源板 `POUR` 记录存在、无重复且未锁定。
+  - **`regions` / `remove_region_ids`**：显式禁布区 Keepout。每条必选 `layer_id`（须为源板有效层 ID）、`polygon`（≥3 有限点且面积 > 0）、`prohibit_types`（非空枚举列表：`COMPONENT`/`VIA`/`TRACK`/`FILL`/`COPPER`/`PLANE`/`POUR`/`ALL`，禁重复）；可选 `name`、`locked`（默认 `true`）。`remove_region_ids` 逐 ID 校验源板 `REGION` 存在且无重复。
+  - **`cutouts` / `clear_existing_cutouts`**：显式板槽/挖空 Slot（层 12 实心挖空）。每条二选一传入 `polygon`（≥3 有限点且面积 > 0）或带圆角 `vertices`（`[x, y]` 或 `[x, y, radius>=0]`），可选 `name`、`locked`（默认 `true`）。`clear_existing_cutouts` 默认 `false`，绝不默认清源板槽。
+  - **`outline`**：可选显式板框修改，不传则 100% 保持源板框不动。二选一传入 `{"polygon": [[x,y], ...], "corner_radius"?: r}` 或 `{"size_mil": [w,h], "corner_radius_mil"?: r}`（亦支持按 `units` 换算的 `size` / `corner_radius`，圆角须 `< 0.5*min(w,h)`）。
+- 重开比较目标记录、线孔/铺铜/禁布区/挖空/板框/指定丝印几何与焊盘网络，返回 `added_pours`、`removed_pours`、`added_regions`、`removed_regions`、`added_cutouts`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
+
+```json
+{
+  "units": "mil",
+  "placements": { "R2": { "pos_mil": [370, 180], "angle": 90, "silk": { "x": 370, "y": 235, "angle": 0, "visible": true, "font_size": 36 } } },
+  "pours": [{ "net": "RETURN", "layer_id": 2, "name": "POUR_L2_RET", "polygon": [[20, 20], [480, 20], [480, 330], [20, 330]], "order": 0, "fineness": 3 }],
+  "regions": [{ "layer_id": 1, "name": "KEEP_ANT", "prohibit_types": ["TRACK", "COPPER"], "polygon": [[400, 250], [470, 250], [470, 320], [400, 320]], "locked": true }],
+  "cutouts": [{ "name": "HV_SLOT", "vertices": [[220, 60, 10], [260, 60, 10], [260, 110, 10], [220, 110, 10]] }],
+  "outline": { "size_mil": [520, 360], "corner_radius_mil": 20 }
+}
+```
 - 每次写入后读 `offline_drc`。它用简化几何和默认工艺，不能证明真实铜连接、底层镜像、铺铜或回流安全。CLI 成功只表示动作完成。原理图严格检查或 ERC 警告返回 1 并保留待修副本，非法输入或构建、重开失败返回 2。检查未通、间距、参考平面、换层和时序后重开再测，最终保留 P0–P18、原生 DRC、实际 Gerber/钻孔、BOM/CPL 与完整签核，见[质量约定](DESIGN_QUALITY.md)。

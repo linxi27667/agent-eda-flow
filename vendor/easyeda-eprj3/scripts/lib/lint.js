@@ -31,7 +31,8 @@ const RULES = {
   L007: { level: 'warn', weight: 3, text: 'part outside the drawing frame' },
   L008: { level: 'warn', weight: 1, text: 'coordinate off the 10 mil grid' },
   L009: { level: 'warn', weight: 2, text: 'net label sits on a part' },
-  L010: { level: 'warn', weight: 2, text: 'wire endpoint dangles (touches nothing)' }
+  L010: { level: 'warn', weight: 2, text: 'wire endpoint dangles (touches nothing)' },
+  L011: { level: 'error', weight: 10, text: 'element overlaps drawing frame title block' }
 };
 
 // Drawing frame extent in the SAME units as the sheet records (10 mil — the
@@ -83,7 +84,14 @@ function collectSheet(file) {
       const b = r.body;
       rects.push({ rect: G.rect(b.dotX1, b.dotY1, b.dotX2, b.dotY2) });
     } else if (r.type === 'TEXT') {
-      texts.push({ x: r.body.x, y: r.body.y, value: r.body.value, size: r.body.fontSize || 10 });
+      texts.push({
+        x: r.body.x,
+        y: r.body.y,
+        value: r.body.value,
+        size: r.body.fontSize || 10,
+        align: r.body.align || 'LEFT_BOTTOM',
+        rotation: r.body.rotation || 0
+      });
     } else if (r.type === 'LINE' && r.body && wireIds.has(r.body.lineGroup)) {
       segs.push({ x1: r.body.startX, y1: r.body.startY, x2: r.body.endX, y2: r.body.endY, wire: r.body.lineGroup });
     }
@@ -98,9 +106,16 @@ function collectSheet(file) {
   return { parts, rects, texts, labels, segs };
 }
 
-/** Frame extent of one sheet, read from its embedded frame device doc. */
-function frameOf(file) {
-  const { docs } = N.readSheet(file);
+/** Frame extent and optional title-block keepout rect of one sheet. */
+function frameInfoOf(file) {
+  const { docs, main } = N.readSheet(file);
+  let width = FRAME_A4.x2;
+  let height = FRAME_A4.y2;
+  let bladeWidth = 10;
+  let titleBlockFlag = null;
+  let titleBlockPos = '3';
+  let frameSymUuid = null;
+
   for (const d of docs) {
     if (d.docType !== 'DEVICE') continue;
     const meta = d.records.find((r) => r.type === 'META');
@@ -108,14 +123,125 @@ function frameOf(file) {
     const a = meta.body.attributes || {};
     const w = Number(a.Width), h = Number(a.Height);
     if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
-      return { x1: 0, y1: 0, x2: w, y2: h };
+      width = w;
+      height = h;
+    }
+    const bw = Number(a['Blade Width']);
+    if (Number.isFinite(bw) && bw >= 0) bladeWidth = bw;
+    if (a['Title Block'] !== undefined && a['Title Block'] !== null && String(a['Title Block']).trim() !== '') {
+      titleBlockFlag = String(a['Title Block']).trim();
+    }
+    if (a['Title Block Position'] !== undefined && a['Title Block Position'] !== null && String(a['Title Block Position']).trim() !== '') {
+      titleBlockPos = String(a['Title Block Position']).trim();
+    }
+    if (a.Symbol) frameSymUuid = String(a.Symbol);
+    break;
+  }
+
+  const attrs = main.records.filter((r) => r.type === 'ATTR' && r.body);
+  for (const r of main.records) {
+    if (r.type !== 'COMPONENT' || !r.body) continue;
+    const mine = attrs.filter((a) => a.body.parentId === r.id);
+    const kv = new Map();
+    for (const a of mine) {
+      if (a.body.key && a.body.value !== undefined && a.body.value !== null && String(a.body.value).trim() !== '') {
+        kv.set(String(a.body.key), String(a.body.value).trim());
+      }
+    }
+    const devNameJson = String((r.body.attrs && r.body.attrs.DeviceName) || '');
+    const isFrame = devNameJson.includes('Drawing-Symbol')
+      || String(kv.get('DeviceName') || '').includes('Drawing-Symbol')
+      || (!kv.has('Designator') && !kv.has('Global Net Name') && (kv.has('Width') || kv.has('Title Block')));
+    if (!isFrame) continue;
+    const w = Number(kv.get('Width')), h = Number(kv.get('Height'));
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      width = w;
+      height = h;
+    }
+    const bw = Number(kv.get('Blade Width'));
+    if (Number.isFinite(bw) && bw >= 0) bladeWidth = bw;
+    if (kv.has('Title Block')) titleBlockFlag = kv.get('Title Block');
+    if (kv.has('Title Block Position')) titleBlockPos = kv.get('Title Block Position');
+    if (kv.has('Symbol')) frameSymUuid = kv.get('Symbol');
+    break;
+  }
+
+  let tableW = 700;
+  let tableH = 180;
+  let tableTop = null;
+  let hasTable = false;
+  for (const d of docs) {
+    if (d.docType !== 'SYMBOL') continue;
+    const meta = d.records.find((r) => r.type === 'META');
+    const isFrameSym = (frameSymUuid && d.uuid === frameSymUuid)
+      || (meta && meta.body && Number(meta.body.docType) === 20);
+    if (!isFrameSym) continue;
+    const tbl = d.records.find((r) => r.type === 'TABLE' && r.body);
+    if (tbl && tbl.body) {
+      hasTable = true;
+      if (Array.isArray(tbl.body.colSizes) && tbl.body.colSizes.length) {
+        const cw = tbl.body.colSizes.reduce((acc, v) => acc + (Number(v) || 0), 0);
+        if (cw > 10) tableW = Math.round(cw * 100) / 100;
+      }
+      if (Array.isArray(tbl.body.rowSizes) && tbl.body.rowSizes.length) {
+        const rh = tbl.body.rowSizes.reduce((acc, v) => acc + (Number(v) || 0), 0);
+        if (rh > 10) tableH = Math.round(rh * 100) / 100;
+      }
+      const sy = Number(tbl.body.startY);
+      if (Number.isFinite(sy) && sy > tableH) tableTop = sy;
+    }
+    break;
+  }
+
+  const frame = { x1: 0, y1: 0, x2: width, y2: height };
+  const tbEnabled = titleBlockFlag === '1' || (titleBlockFlag === null && hasTable);
+  let titleBlock = null;
+  if (tbEnabled) {
+    const topEdge = Math.min(height, tableTop !== null ? tableTop : (bladeWidth + tableH + 3));
+    if (titleBlockPos === '4') {
+      titleBlock = { x1: 0, y1: 0, x2: Math.min(width, bladeWidth + tableW), y2: topEdge };
+    } else if (titleBlockPos === '2') {
+      titleBlock = { x1: Math.max(0, width - bladeWidth - tableW), y1: Math.max(0, height - topEdge), x2: width, y2: height };
+    } else if (titleBlockPos === '1') {
+      titleBlock = { x1: 0, y1: Math.max(0, height - topEdge), x2: Math.min(width, bladeWidth + tableW), y2: height };
+    } else {
+      titleBlock = { x1: Math.max(0, width - bladeWidth - tableW), y1: 0, x2: width, y2: topEdge };
     }
   }
-  return FRAME_A4;
+  const isStdA4A3 = (width <= 1700 && height <= 1200) && (width >= 1100 && height >= 750);
+  return { frame, titleBlock, isStdA4A3 };
+}
+
+function frameOf(file) {
+  return frameInfoOf(file).frame;
+}
+
+function rectsOverlapWithEps(a, b, eps = 1) {
+  return (Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) > eps
+    && (Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1)) > eps;
+}
+
+function approxTextRect(t) {
+  const s = String(t.value || '');
+  const sz = Math.max(Number(t.size) || 10, 6);
+  let w = 0;
+  for (const ch of s) w += ch.charCodeAt(0) > 127 ? sz * 0.93 : sz * 0.53;
+  let h = Math.max(sz * 1.04, 7.2);
+  if (Math.abs(Math.round(Number(t.rotation) || 0)) % 180 === 90) {
+    const tmp = w; w = h; h = tmp;
+  }
+  const al = String(t.align || 'LEFT_BOTTOM').toUpperCase();
+  let x1 = t.x, x2 = t.x + w;
+  if (al.startsWith('RIGHT')) { x1 = t.x - w; x2 = t.x; }
+  else if (al.startsWith('CENTER')) { x1 = t.x - w / 2; x2 = t.x + w / 2; }
+  let y1 = t.y, y2 = t.y + h;
+  if (al.endsWith('TOP')) { y1 = t.y - h; y2 = t.y; }
+  else if (al.endsWith('MIDDLE') || al === 'CENTER') { y1 = t.y - h / 2; y2 = t.y + h / 2; }
+  return { x1, y1, x2, y2 };
 }
 
 function lintSheet(file, sheetLabel) {
-  const FRAME = frameOf(file);
+  const { frame: FRAME, titleBlock, isStdA4A3 } = frameInfoOf(file);
   const findings = [];
   const add = (code, msg, extra) => {
     const rule = RULES[code];
@@ -243,6 +369,38 @@ function lintSheet(file, sheetLabel) {
     }
   }
 
+  // L011 — standard A4 (1170x825) / A3 (1680x1170) drawing frame title block keepout overlap
+  if (titleBlock && isStdA4A3) {
+    const tbDesc = `[${titleBlock.x1},${titleBlock.y1},${titleBlock.x2},${titleBlock.y2}]`;
+    for (const p of real) {
+      let pinInside = false;
+      if (p.sym && Array.isArray(p.sym.pins)) {
+        for (const pin of p.sym.pins) {
+          const tip = G.pinTip(pin, p.x, p.y, p.rotation);
+          if (tip.x > titleBlock.x1 + 1 && tip.x < titleBlock.x2 - 1 && tip.y > titleBlock.y1 + 1 && tip.y < titleBlock.y2 - 1) {
+            pinInside = true;
+            break;
+          }
+        }
+      }
+      if (rectsOverlapWithEps(p.extent, titleBlock, 1) || pinInside) {
+        add('L011', `${p.ref} overlaps drawing frame title block ${tbDesc}`, { ref: p.ref, titleBlock });
+      }
+    }
+    for (const b of blocks) {
+      const isOuterBorder = b.rect.x1 <= 15 && b.rect.x2 >= FRAME.x2 - 15 && b.rect.y1 <= 15 && b.rect.y2 >= FRAME.y2 - 15;
+      if (!isOuterBorder && rectsOverlapWithEps(b.rect, titleBlock, 1)) {
+        add('L011', `block frame ${JSON.stringify(b.rect)} overlaps drawing frame title block ${tbDesc}`, { rect: b.rect, titleBlock });
+      }
+    }
+    for (const t of texts) {
+      if (!String(t.value || '').trim()) continue;
+      if (rectsOverlapWithEps(approxTextRect(t), titleBlock, 1)) {
+        add('L011', `text "${t.value}" overlaps drawing frame title block ${tbDesc}`, { text: t.value, titleBlock });
+      }
+    }
+  }
+
   const score = Math.max(0, 100 - findings.reduce((n, f) => n + RULES[f.code].weight, 0));
   return { sheet: sheetLabel, file, findings, score, counts: { parts: real.length, wires: segs.length } };
 }
@@ -267,5 +425,5 @@ function lintProject(dir) {
   };
 }
 
-module.exports = { RULES, lintSheet, lintProject, collectSheet, FRAME, GRID };
+module.exports = { RULES, lintSheet, lintProject, collectSheet, frameInfoOf, FRAME, GRID };
 void path;

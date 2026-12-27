@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +75,73 @@ from .workflow_compiler import (
     evaluate_workflow_gates,
 )
 
+LEGACY_FROZEN_TOOL_NAMES: frozenset[str] = frozenset(
+    {"eda_pcb_place", "eda_pcb_route", "eda_auto_layout"}
+)
+
+
+def _legacy_auto_allowed(args: dict[str, Any] | None = None) -> bool:
+    if isinstance(args, dict) and bool(args.get("allow_legacy_auto")):
+        return True
+    return os.environ.get("AGENT_EDA_ALLOW_LEGACY_AUTO", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _legacy_auto_error(name: str) -> str:
+    return (
+        f"LEGACY_AUTO_FROZEN: '{name}' is frozen per docs/PLUGIN_AND_BASE_CHARTER.md "
+        "(Iron Rule 1: automatic placement/routing solvers are frozen non-goals). "
+        "Use the agent-authored tools instead: eda_signal -> eda_draw_sch / eda_draw_pcb. "
+        "For historical compatibility runs only, pass allow_legacy_auto=True or set AGENT_EDA_ALLOW_LEGACY_AUTO=1."
+    )
+
+
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "eda_signal",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Read a local signal across series passives and branches from electrical_topology.json, a bundle directory, or a single-board EasyEDA project (.eprj3/.epro2), with optional schematic SVG / PCB detail PNG views.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Electrical topology JSON, bundle directory, or single-board EasyEDA project"},
+                "net": {"type": "string", "description": "Exact net name (mutually exclusive with pin)"},
+                "pin": {"type": "string", "description": "Physical REF.PIN endpoint (mutually exclusive with net)"},
+                "hops": {"type": "integer", "description": "Maximum passive crossings (0..8, default 3)"},
+                "limit": {"type": "integer", "description": "Max terminals listed per net (1..512, default 32)"},
+                "views": {"type": "string", "description": "Optional fresh external directory for schematic SVG / PCB detail PNG"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "eda_draw_sch",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Probe exact symbol pin tips (geometry=true) or emit a fresh schematic copy from explicit design.json coordinates (+Y up, 1 sheet unit = 10 mil) with Fail-Fast readback and strict canvas audit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "design_path": {"type": "string", "description": "Path to explicit design.json (alternative to inline design object)"},
+                "design": {"type": "object", "description": "Inline explicit design JSON object (parts, sch.place, sch.wires)"},
+                "out_dir": {"type": "string", "description": "Fresh output directory (omit when geometry=true)"},
+                "geometry": {"type": "boolean", "description": "When true, return local and world placed pin tips without building"},
+                "base_path": {"type": "string", "description": "Optional earlier schematic to enforce exact BOM & pin-net invariance"},
+                "extend_base_path": {"type": "string", "description": "Optional earlier schematic whose BOM & pin nets must stay unchanged while allowing new sheets/parts"},
+                "live": {"type": "boolean", "description": "Explicit permission to access live SYS_LIB client for ic parts"},
+            },
+        },
+    },
+    {
+        "name": "eda_draw_pcb",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Apply explicit PCB placements, silkscreen coordinates, tracks, vias, pours, keepout regions, cutouts, board outline, and net colors to a fresh project copy with Fail-Fast pre-validation and reopen readback proof.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "Source single-PCB .eprj3 project directory"},
+                "out_dir": {"type": "string", "description": "Fresh output directory outside project_path"},
+                "actions": {"type": "object", "description": "Manual PCB actions dict (units, placements, tracks, vias, colors, pours, regions, cutouts, outline, remove_*_ids)"},
+                "patch_path": {"type": "string", "description": "Alternative path to manual PCB actions JSON file"},
+            },
+            "required": ["project_path", "out_dir"],
+        },
+    },
     {
         "name": "eda_get_roadmap",
         "description": "FIRST CALL FOR ANY AGENT: Checks existing project progress (`project_path`, optional) to decide 3-way entry (greenfield vs from-existing-schematic vs resume-partial-PCB), returns the canonical 6-phase path, rule-source mode, compact JSON contracts (`sch_spec`, `eco_patch`, `board_plan`), and enforces the strict ban on EasyEDA native auto-layout/auto-routing.",
@@ -153,78 +221,6 @@ TOOLS: list[dict[str, Any]] = [
                 "port_bindings": {"type": "object"},
             },
             "required": ["block_id"],
-        },
-    },
-    {
-        "name": "eda_pcb_place",
-        "description": "Rule-driven PCB placement via optional board-plan.json + Carbon hierarchical layout + AN2867/SLVA477 keepouts (NO EasyEDA native auto-place). On fresh schematic-generated boards without a custom board_plan_path, pass auto_plan=true and auto_resize_board=true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_path": {"type": "string"},
-                "out_path": {"type": "string"},
-                "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
-                "auto_plan": {"type": "boolean", "description": "Auto-synthesize a Carbon-grade datasheet-v1 board-plan.auto.json when no board_plan_path is provided (recommended true on fresh boards)"},
-                "seed": {"type": "integer"},
-                "auto_resize_board": {"type": "boolean", "description": "Auto-size board outline from total component footprint area (recommended true on fresh boards)"},
-                "corner_radius_mil": {"type": "number", "description": "Optional rounded corner fillet radius in mil (e.g. 118 = 3.0mm, 157.5 = 4.0mm)"},
-                "compact": {"type": "boolean", "description": "Enable high-density compact passive packing and minimal board footprint"},
-                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT placement (place eligible bypass/decoupling passives on Bottom layer 2; auto-exempts crystals, RF, and L1-only nets)"},
-                "single_side": {"type": "boolean", "description": "Explicitly reset non-bottom-anchored Bottom SMD components back to Top layer 1"},
-                "decongest": {"type": "boolean", "description": "Run post-place fine-pitch moat decongestion pass"},
-                "allow_nudge_anchors": {"type": "boolean", "description": "Allow decongest to gently nudge locked anchor parts out of fine-pitch escape moats"},
-            },
-            "required": ["project_path"],
-        },
-    },
-    {
-        "name": "eda_pcb_route",
-        "description": "Rule-driven pure in-house multi-layer (2L/4L/6L/8L+) router via BGA fanout, high-speed coupled diff-pair/bus router, N-layer 45-deg Steiner A* (+ 135-deg length tuning), and multi-layer fine-grid rescue (protects solid GND/PWR planes while routing inner signal layers on 6L+; EasyEDA native and external autorouters are FORBIDDEN).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_path": {"type": "string"},
-                "out_path": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin"]},
-                "stackup_code": {"type": "string"},
-                "board_plan_path": {"type": "string", "description": "Optional path to an agent-eda-flow/board-plan/v1 JSON file"},
-                "grid_mil": {"type": "number"},
-                "with_fanout_and_pour": {"type": "boolean"},
-                "rescue_seconds": {"type": "number", "description": "Optional fine-grid rescue time budget"},
-                "max_passes": {"type": "integer", "description": "Optional explicit routing pass budget (honored without artificial caps)"},
-                "timeout_s": {"type": "integer", "description": "Optional explicit router timeout in seconds"},
-            },
-            "required": ["project_path"],
-        },
-    },
-    {
-        "name": "eda_auto_layout",
-        "description": "Rule-driven end-to-end PCB pipeline using the pure in-house N-layer builtin engine (EasyEDA native and external autorouters are FORBIDDEN). Supply board_plan_path with a clean .eprj3 seed and a new out_path for a source-backed layout and routed DRC report.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_path": {"type": "string"},
-                "out_path": {"type": "string"},
-                "stackup_code": {"type": "string"},
-                "engine": {"type": "string", "enum": ["builtin"]},
-                "grid_mil": {"type": "number"},
-                "seed": {"type": "integer"},
-                "auto_resize_board": {"type": "boolean"},
-                "compact": {"type": "boolean", "description": "Enable tight high-density passive packing and minimal board footprint"},
-                "dual_side": {"type": "boolean", "description": "Enable dual-side SMT assembly (place eligible bypass passives on Bottom layer 2)"},
-                "corner_radius_mil": {"type": "number", "description": "Optional rounded board corner fillet radius in mil (e.g. 118=3mm, 157.5=4mm, 196.85=5mm)"},
-                "board_plan_path": {"type": "string", "description": "Path to an agent-eda-flow/board-plan/v1 JSON file (supports side=top/bottom, corner_radius_mm, board_outline_mm polygon)"},
-                "native_verify": {"type": "boolean", "description": "Run the installed EasyEDA client headless on a copy and export Gerber after native DRC"},
-                "svg_out": {"type": "string"},
-                "ibom_out": {"type": "string"},
-                "with_ground_stitch": {"type": "boolean", "description": "Run collision-free GND via stitching before final DRC"},
-                "optimize_candidates": {"type": "boolean", "description": "Enable W5 isolated multi-candidate lexicographic optimization with replay & drift guard"},
-                "local_repair_patch": {"type": "string", "description": "Optional path to R3 guarded local trace repair JSON spec (requires separate out_path)"},
-                "verification_plan": {"type": "string", "description": "Optional path to agent-eda-flow/verification-plan/v1 JSON"},
-                "max_rounds": {"type": "integer"},
-                "max_wall_seconds": {"type": "number"},
-            },
-            "required": ["project_path"],
         },
     },
     {
@@ -889,6 +885,93 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+LEGACY_FROZEN_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "eda_pcb_place",
+        "description": "[LEGACY-FROZEN] Historical PCB auto-placer frozen per docs/PLUGIN_AND_BASE_CHARTER.md. Hidden from default MCP tools; blocked unless allow_legacy_auto=true or AGENT_EDA_ALLOW_LEGACY_AUTO=1. Use eda_signal + eda_draw_pcb instead.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "board_plan_path": {"type": "string"},
+                "auto_plan": {"type": "boolean"},
+                "seed": {"type": "integer"},
+                "auto_resize_board": {"type": "boolean"},
+                "corner_radius_mil": {"type": "number"},
+                "compact": {"type": "boolean"},
+                "dual_side": {"type": "boolean"},
+                "single_side": {"type": "boolean"},
+                "decongest": {"type": "boolean"},
+                "allow_nudge_anchors": {"type": "boolean"},
+                "allow_legacy_auto": {"type": "boolean", "description": "Explicit opt-in required to invoke this [LEGACY-FROZEN] tool"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_pcb_route",
+        "description": "[LEGACY-FROZEN] Historical multi-layer auto-router frozen per docs/PLUGIN_AND_BASE_CHARTER.md. Hidden from default MCP tools; blocked unless allow_legacy_auto=true or AGENT_EDA_ALLOW_LEGACY_AUTO=1. Use eda_signal + eda_draw_pcb instead.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "engine": {"type": "string", "enum": ["builtin"]},
+                "stackup_code": {"type": "string"},
+                "board_plan_path": {"type": "string"},
+                "grid_mil": {"type": "number"},
+                "with_fanout_and_pour": {"type": "boolean"},
+                "rescue_seconds": {"type": "number"},
+                "max_passes": {"type": "integer"},
+                "timeout_s": {"type": "integer"},
+                "allow_legacy_auto": {"type": "boolean", "description": "Explicit opt-in required to invoke this [LEGACY-FROZEN] tool"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "eda_auto_layout",
+        "description": "[LEGACY-FROZEN] Historical end-to-end auto-layout pipeline frozen per docs/PLUGIN_AND_BASE_CHARTER.md. Hidden from default MCP tools; blocked unless allow_legacy_auto=true or AGENT_EDA_ALLOW_LEGACY_AUTO=1. Use eda_signal + eda_draw_sch / eda_draw_pcb instead.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "out_path": {"type": "string"},
+                "stackup_code": {"type": "string"},
+                "engine": {"type": "string", "enum": ["builtin"]},
+                "grid_mil": {"type": "number"},
+                "seed": {"type": "integer"},
+                "auto_resize_board": {"type": "boolean"},
+                "compact": {"type": "boolean"},
+                "dual_side": {"type": "boolean"},
+                "corner_radius_mil": {"type": "number"},
+                "board_plan_path": {"type": "string"},
+                "native_verify": {"type": "boolean"},
+                "svg_out": {"type": "string"},
+                "ibom_out": {"type": "string"},
+                "with_ground_stitch": {"type": "boolean"},
+                "optimize_candidates": {"type": "boolean"},
+                "local_repair_patch": {"type": "string"},
+                "verification_plan": {"type": "string"},
+                "max_rounds": {"type": "integer"},
+                "max_wall_seconds": {"type": "number"},
+                "allow_legacy_auto": {"type": "boolean", "description": "Explicit opt-in required to invoke this [LEGACY-FROZEN] tool"},
+            },
+            "required": ["project_path"],
+        },
+    },
+]
+
+ALL_TOOLS: list[dict[str, Any]] = [*TOOLS, *LEGACY_FROZEN_TOOLS]
+
+
+def list_exposed_tools(*, include_legacy: bool | None = None) -> list[dict[str, Any]]:
+    """Return MCP tools exposed to clients (hiding [LEGACY-FROZEN] auto-solvers by default)."""
+    if include_legacy is None:
+        include_legacy = _legacy_auto_allowed()
+    return list(ALL_TOOLS) if include_legacy else list(TOOLS)
+
 
 def _load_any_netlist(path_str: str) -> dict[str, Any]:
     p = Path(path_str)
@@ -898,6 +981,62 @@ def _load_any_netlist(path_str: str) -> dict[str, Any]:
 
 
 def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
+    if name in LEGACY_FROZEN_TOOL_NAMES and not _legacy_auto_allowed(args):
+        raise ValueError(_legacy_auto_error(name))
+    if name == "eda_signal":
+        from .signal_trace import trace_signal
+
+        return trace_signal(
+            Path(str(args["path"])),
+            net=str(args["net"]) if args.get("net") else None,
+            pin=str(args["pin"]) if args.get("pin") else None,
+            hops=int(args.get("hops", 3)),
+            limit=int(args.get("limit", 32)),
+            views=Path(str(args["views"])) if args.get("views") else None,
+        )
+    if name == "eda_draw_sch":
+        from .manual_design import draw_schematic
+
+        out_arg = args.get("out_dir") or args.get("out")
+        out_p = None if bool(args.get("geometry", False)) else (Path(str(out_arg)) if out_arg else None)
+        base_p = Path(str(args["base_path"])) if args.get("base_path") else None
+        ext_p = Path(str(args["extend_base_path"])) if args.get("extend_base_path") else None
+        live = bool(args.get("live", False))
+        if args.get("design_path"):
+            return draw_schematic(
+                Path(str(args["design_path"])),
+                out_p,
+                base=base_p,
+                extend_base=ext_p,
+                live=live,
+            )
+        if isinstance(args.get("design"), dict):
+            with tempfile.TemporaryDirectory() as td:
+                design_f = Path(td) / "design.json"
+                design_f.write_text(
+                    json.dumps(args["design"], ensure_ascii=False, allow_nan=False),
+                    encoding="utf-8",
+                )
+                return draw_schematic(
+                    design_f,
+                    out_p,
+                    base=base_p,
+                    extend_base=ext_p,
+                    live=live,
+                )
+        raise ValueError("eda_draw_sch requires 'design_path' or inline 'design' object")
+    if name == "eda_draw_pcb":
+        from .manual_design import draw_pcb
+
+        out_arg = args.get("out_dir") or args.get("out_path") or args.get("out")
+        if not out_arg:
+            raise ValueError("eda_draw_pcb requires 'out_dir' (or 'out_path')")
+        actions_obj = args.get("actions")
+        if actions_obj is None and args.get("patch_path"):
+            actions_obj = json.loads(Path(str(args["patch_path"])).read_text(encoding="utf-8-sig"))
+        if not isinstance(actions_obj, dict):
+            raise ValueError("eda_draw_pcb requires 'actions' (object) or 'patch_path' (JSON file)")
+        return draw_pcb(Path(str(args["project_path"])), actions_obj, Path(str(out_arg)))
     if name == "eda_get_roadmap":
         return build_agent_roadmap(
             has_knowledge_base=args.get("has_knowledge_base") if "has_knowledge_base" in args else None,
@@ -1471,7 +1610,7 @@ def run_mcp_stdio() -> int:
                     "serverInfo": {"name": "agent-eda-flow", "version": __version__},
                 }
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": list_exposed_tools()}
             elif method == "tools/call":
                 params = req.get("params") or {}
                 out = dispatch_tool(params.get("name", ""), params.get("arguments") or {})

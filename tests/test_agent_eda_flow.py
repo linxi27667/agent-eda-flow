@@ -531,8 +531,8 @@ def test_pcb_auto_place_route_pour_silk_and_100_score_drc():
     with tempfile.TemporaryDirectory() as tmp:
         bdir = Path(tmp) / "blink_auto"
         assert cli_main(["eprj3", "build", "--", "--design", str(blink_fixture), "--dir", str(bdir)]) == 0
-        assert cli_main(["pcb-place", "--path", str(bdir), "--auto-resize-board"]) == 0
-        assert cli_main(["pcb-route", "--path", str(bdir), "--grid", "10"]) == 0
+        assert cli_main(["pcb-place", "--legacy-auto", "--path", str(bdir), "--auto-resize-board"]) == 0
+        assert cli_main(["pcb-route", "--legacy-auto", "--path", str(bdir), "--grid", "10"]) == 0
         assert cli_main(["pcb-silk", "--path", str(bdir)]) == 0
 
         # Verify ALL 4 official easyeda-eprj3 gates pass with 100/100 DRC score!
@@ -768,7 +768,7 @@ def test_v050_si_pi_placer_steiner_trombone_spice_and_auto_layout():
         svg_p = Path(tmp) / "oneclick.svg"
         ibom_p = Path(tmp) / "oneclick_ibom.html"
         assert cli_main(["eprj3", "build", "--", "--design", str(blink_fixture), "--dir", str(bdir)]) == 0
-        assert cli_main(["auto-layout", "--path", str(bdir), "--stackup", "JLC04161H-7628", "--svg", str(svg_p), "--ibom", str(ibom_p)]) == 0
+        assert cli_main(["auto-layout", "--legacy-auto", "--path", str(bdir), "--stackup", "JLC04161H-7628", "--svg", str(svg_p), "--ibom", str(ibom_p)]) == 0
         assert svg_p.is_file() and ibom_p.is_file()
         assert cli_main(["impedance", "--stackup", "JLC04161H-7628"]) == 0
         assert cli_main(["pi-audit", "--path", str(bdir), "--width", "20"]) == 0

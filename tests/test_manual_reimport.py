@@ -50,3 +50,38 @@ def test_failed_erc_reports_the_exact_pin_without_returning_a_candidate(tmp_path
     with pytest.raises(ValueError, match=r"E001.*U7\.2"):
         md.draw_schematic(source, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_authored_inner_pour_does_not_mutate_native_rule_records() -> None:
+    """PcbPatch(authored_only=True) with inner-layer pour must keep RULE records 100% untouched."""
+    from agent_eda_flow.pcb_writer import PcbPatch, PourSpec, apply_patch_to_container_text
+
+    rule_safe = '{"safeSpacing":[{"content":[[8.0,8.0],[8.0,8.0]]}]}'
+    rule_cu = '{"sglPad":{"content":[{"layerId":1,"connType":"DIRECT"}]},"mulPad":{"content":[{"layerId":1,"connType":"DIRECT"}]}}'
+    epcb_text = "\n".join(
+        [
+            '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb1"}|',
+            '{"type":"LAYER","ticket":1,"id":"[\\"LAYER\\",1]"}||{"layerId":1,"use":true,"show":true}|',
+            '{"type":"LAYER","ticket":2,"id":"[\\"LAYER\\",2]"}||{"layerId":2,"use":true,"show":true}|',
+            '{"type":"LAYER","ticket":3,"id":"[\\"LAYER\\",15]"}||{"layerId":15,"use":true,"show":true}|',
+            '{"type":"NET","ticket":4,"id":"[\\"NET\\",\\"\\"]"}|||',
+            '{"type":"NET","ticket":5,"id":"[\\"NET\\",\\"GND\\"]"}||{"specialColor":null}|',
+            f'{{"type":"RULE","ticket":6,"id":"[\\"RULE\\",\\"SAFE\\",\\"copperThickness1oz\\"]"}}||{{"ruleContext":{rule_safe}}}|',
+            f'{{"type":"RULE","ticket":7,"id":"[\\"RULE\\",\\"COPPER\\",\\"copperRegion\\"]"}}||{{"ruleContext":{rule_cu}}}|',
+        ]
+    )
+    patch = PcbPatch(
+        authored_only=True,
+        pours=[
+            PourSpec(
+                net="GND",
+                layer_id=15,
+                polygon=[(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)],
+                name="POUR_L15_GND",
+            )
+        ],
+    )
+    out = apply_patch_to_container_text(epcb_text, patch, target_pcb_uuid="pcb1")
+    assert '"POUR_L15_GND"' in out
+    assert rule_safe in out
+    assert rule_cu in out

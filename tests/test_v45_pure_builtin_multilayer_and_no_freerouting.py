@@ -243,12 +243,16 @@ def test_external_autorouters_hard_blocked_everywhere(tmp_path: Path) -> None:
             cli_main(["auto-layout", "--path", str(dst), "--engine", bad_engine])
         assert se2.value.code == 2
 
-    # 5. MCP tool count invariant (53) & schemas restrict engine to ["builtin"] with zero Freerouting copy
+    # 5. MCP tool count invariant (53), frozen auto-solvers hidden from default TOOLS, & frozen schemas restrict engine to ["builtin"]
     assert len(mcp_server.TOOLS) == 53
-    by_name = {t["name"]: t for t in mcp_server.TOOLS}
+    default_names = {t["name"] for t in mcp_server.TOOLS}
+    assert {"eda_signal", "eda_draw_sch", "eda_draw_pcb"} <= default_names
+    assert not ({"eda_pcb_place", "eda_pcb_route", "eda_auto_layout"} & default_names)
+    by_name = {t["name"]: t for t in mcp_server.LEGACY_FROZEN_TOOLS}
     for tname in ("eda_pcb_route", "eda_auto_layout"):
         eng_schema = by_name[tname]["inputSchema"]["properties"]["engine"]
         assert eng_schema["enum"] == ["builtin"]
+        assert "[LEGACY-FROZEN]" in by_name[tname]["description"]
         assert "freerouting" not in by_name[tname]["description"].lower()
 
     # 6. AGENTS.md stays lean (<= 8 KB) and strictly bans automatic placement/routing

@@ -41,6 +41,7 @@ def test_v130_cli_pcb_place_accepts_plan_without_mutating_source_and_workflow_tr
         cli_main(
             [
                 "pcb-place",
+                "--legacy-auto",
                 "--path",
                 str(CASE1_BOARD),
                 "--out",
@@ -56,6 +57,7 @@ def test_v130_cli_pcb_place_accepts_plan_without_mutating_source_and_workflow_tr
     rt = dispatch_tool(
         "eda_pcb_route",
         {
+            "allow_legacy_auto": True,
             "project_path": str(work_dir),
             "engine": "builtin",
             "stackup_code": "JLC04161H-7628",

@@ -982,6 +982,7 @@ def test_r1_cli_and_mcp_parity_for_locked_pour_violation_and_clean_pass(tmp_path
     rc_ok = cli_main(
         [
             "auto-layout",
+            "--legacy-auto",
             "--path",
             str(board_ok),
             "--out",
@@ -1001,6 +1002,7 @@ def test_r1_cli_and_mcp_parity_for_locked_pour_violation_and_clean_pass(tmp_path
     mcp_ok = dispatch_tool(
         "eda_auto_layout",
         {
+            "allow_legacy_auto": True,
             "project_path": str(board_ok),
             "out_path": str(tmp_path / "mcp_out_ok"),
             "stackup_code": "JLC04161H-7628",
@@ -1019,6 +1021,7 @@ def test_r1_cli_and_mcp_parity_for_locked_pour_violation_and_clean_pass(tmp_path
     rc_fail = cli_main(
         [
             "auto-layout",
+            "--legacy-auto",
             "--path",
             str(board_ok),
             "--out",
@@ -1038,6 +1041,7 @@ def test_r1_cli_and_mcp_parity_for_locked_pour_violation_and_clean_pass(tmp_path
     mcp_fail = dispatch_tool(
         "eda_auto_layout",
         {
+            "allow_legacy_auto": True,
             "project_path": str(board_ok),
             "out_path": str(tmp_path / "mcp_out_fail"),
             "stackup_code": "JLC04161H-7628",

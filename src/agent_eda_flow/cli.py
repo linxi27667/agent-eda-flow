@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,38 @@ from .workflow_compiler import (
     evaluate_workflow_gates,
 )
 
+LEGACY_FROZEN_CLI_COMMANDS = frozenset({"pcb-place", "pcb-route", "auto-layout"})
+
+
+def _legacy_auto_allowed(explicit_flag: bool) -> bool:
+    if explicit_flag:
+        return True
+    return os.environ.get("AGENT_EDA_ALLOW_LEGACY_AUTO", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _legacy_auto_block_payload(command: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error_code": "LEGACY_AUTO_FROZEN",
+        "command": command,
+        "error": (
+            f"Command '{command}' is [LEGACY-FROZEN] per docs/PLUGIN_AND_BASE_CHARTER.md "
+            "(Iron Rule 1: automatic placement/routing solvers are frozen non-goals). "
+            "Use the agent-authored path instead: `agent-eda signal` + `agent-eda draw-sch` / `agent-eda draw-pcb`. "
+            "For historical compatibility runs only, explicitly pass `--legacy-auto` or set AGENT_EDA_ALLOW_LEGACY_AUTO=1."
+        ),
+        "recommended_commands": [
+            "signal",
+            "draw-sch",
+            "draw-pcb",
+            "sch-audit",
+            "pcb-audit",
+            "client-verify",
+            "lcsc-pins",
+        ],
+        "charter": "docs/PLUGIN_AND_BASE_CHARTER.md",
+    }
+
 
 def _load_netlist_any(enet_path: str | None, project_path: str | None) -> dict[str, Any]:
     if project_path:
@@ -107,11 +140,21 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="agent-eda",
-        description="Agent-authored EasyEDA Pro design: signal, draw-sch and draw-pcb. See docs/AGENT_DRAWING.md for verification and sign-off.",
+        description=(
+            "Agent-authored EasyEDA Pro base CLI. "
+            "Recommended core path: signal, draw-sch, draw-pcb, sch-audit, pcb-audit, client-verify, lcsc-pins. "
+            "See docs/AGENT_DRAWING.md and docs/PLUGIN_AND_BASE_CHARTER.md."
+        ),
+        epilog=(
+            "Recommended agent-authored commands: signal, draw-sch, draw-pcb, sch-audit, pcb-audit, client-verify, lcsc-pins.\n"
+            "[LEGACY-FROZEN] historical auto-solvers (pcb-place, pcb-route, auto-layout) are blocked by default per "
+            "docs/PLUGIN_AND_BASE_CHARTER.md unless --legacy-auto or AGENT_EDA_ALLOW_LEGACY_AUTO=1 is explicitly provided."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sig = sub.add_parser("signal", help="Read a local signal across series parts and branches, from circuit data or a project")
+    sig = sub.add_parser("signal", help="[RECOMMENDED] Read a local signal across series parts and branches, from circuit data or a project")
     sig.add_argument("--path", type=Path, required=True, help="Electrical topology JSON, bundle directory or single-board EasyEDA project")
     start = sig.add_mutually_exclusive_group(required=True)
     start.add_argument("--net", help="Exact net name")
@@ -120,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     sig.add_argument("--limit", type=int, default=32, help="Max terminals listed per net (1..512, default 32)")
     sig.add_argument("--views", type=Path, help="Fresh external directory for schematic geometry SVG and/or PCB detail PNG")
     sig.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
-    sch = sub.add_parser("draw-sch", help="Probe pins or write only authored schematic geometry (sheet units, +Y up)")
+    sch = sub.add_parser("draw-sch", help="[RECOMMENDED] Probe pins or write only authored schematic geometry (sheet units, +Y up)")
     sch.add_argument("--design", type=Path, required=True, help="Explicit design.json (parts, sch.place, sch.wires)")
     mode = sch.add_mutually_exclusive_group(required=True)
     mode.add_argument("--geometry", action="store_true", help="Return local and placed pin tips without building")
@@ -130,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     sch_base.add_argument("--extend-base", type=Path, help="Require all earlier BOM/pin nets to stay unchanged while allowing new sheets/parts")
     sch.add_argument("--live", action="store_true", help="Permit real SYS_LIB client access for ic parts")
     sch.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
-    board = sub.add_parser("draw-pcb", help="Apply exact mil placements, angles, lines, vias and colors to a new copy")
+    board = sub.add_parser("draw-pcb", help="[RECOMMENDED] Apply exact placements, silk, tracks, vias, pours, regions, cutouts, outline and colors to a new copy")
     board.add_argument("--path", type=Path, required=True, help="Single-board .eprj3 project directory")
     board.add_argument("--patch", type=Path, required=True, help="Manual actions JSON (see docs/AGENT_DRAWING.md)")
     board.add_argument("--out", type=Path, required=True, help="New directory outside the input")
@@ -169,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bex.add_argument("--json", action="store_true")
 
     # --- PCB Placement, Routing, Pour/Fanout, Silkscreen & Specctra DSN/SES ---
-    p_plc = sub.add_parser("pcb-place", help="Satellite-bound Simulated-Annealing PCB auto-placer + AN2867/220VAC keepout synthesizer (NO EasyEDA native auto-place)")
+    p_plc = sub.add_parser("pcb-place", help="[LEGACY-FROZEN] Historical SA PCB auto-placer (blocked by default; use signal + draw-pcb, or pass --legacy-auto)")
+    p_plc.add_argument("--legacy-auto", action="store_true", help="Explicitly allow this [LEGACY-FROZEN] auto-solver for historical compatibility only")
     p_plc.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_plc.add_argument("--out", default=None, help="Optional output file path (defaults to updating target in place)")
     p_plc.add_argument("--plan", "--board-plan", dest="board_plan", default=None, help="Optional agent-eda-flow/board-plan/v1 JSON path")
@@ -185,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
     p_plc.add_argument("--allow-nudge-anchors", action="store_true", help="Allow --decongest to nudge locked anchor parts out of fine-pitch escape moats")
     p_plc.add_argument("--json", action="store_true")
 
-    p_rt = sub.add_parser("pcb-route", help="Rule-driven pure in-house multi-layer (2L/4L/6L/8L+) router via BGA/HS + 45-deg Steiner A* + fine-grid rescue (NO EasyEDA native or external autorouter)")
+    p_rt = sub.add_parser("pcb-route", help="[LEGACY-FROZEN] Historical multi-layer auto-router (blocked by default; use signal + draw-pcb, or pass --legacy-auto)")
+    p_rt.add_argument("--legacy-auto", action="store_true", help="Explicitly allow this [LEGACY-FROZEN] auto-solver for historical compatibility only")
     p_rt.add_argument("--rescue-seconds", type=float, default=None, help="Optional fine-grid rescue budget; preserve and report the partial result on exhaustion")
     p_rt.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_rt.add_argument("--out", default=None, help="Optional output file path")
@@ -199,7 +244,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rt.add_argument("--timeout", type=int, default=None, help="Optional explicit router timeout in seconds")
     p_rt.add_argument("--json", action="store_true")
 
-    p_auto = sub.add_parser("auto-layout", help="Rule-driven end-to-end PCB pipeline (SI Profile -> SA Place -> Pure In-House Rule Route -> Silk -> Final Pour/DRC; NO native/external auto-place/auto-route)")
+    p_auto = sub.add_parser("auto-layout", help="[LEGACY-FROZEN] Historical end-to-end auto-layout pipeline (blocked by default; use signal + draw-sch/draw-pcb, or pass --legacy-auto)")
+    p_auto.add_argument("--legacy-auto", action="store_true", help="Explicitly allow this [LEGACY-FROZEN] auto-solver for historical compatibility only")
     p_auto.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_auto.add_argument("--out", default=None, help="Optional output path (leave empty to compile .eprj3 in place)")
     p_auto.add_argument("--stackup", choices=sorted(JLCPCB_STACKUPS), help="JLCPCB stackup code (defaults to the board plan or JLC04161H-7628)")
@@ -297,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bom.add_argument("--sets", type=int, default=5, help="Number of board sets for shopping-cart quantity multiplier")
     p_bom.add_argument("--json", action="store_true")
 
-    p_paud = sub.add_parser("pcb-audit", help="10-gate 4-layer EMC/safety/SMT PCB deep audit + Red-Circle SVG")
+    p_paud = sub.add_parser("pcb-audit", help="[RECOMMENDED] 10-gate 4-layer EMC/safety/SMT PCB deep audit + Red-Circle SVG")
     p_paud.add_argument("--path", required=True, help="Path to .eprj3 folder, .epcb2 file, or .epro2 archive")
     p_paud.add_argument("--pcb-title", default=None, help="Optional PCB document title")
     p_paud.add_argument("--svg", default=None, help="Output path for numbered Red-Circle annotated SVG map")
@@ -518,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pts.add_argument("--resolve", default=None, help="Exact part catalog id or LCSC C-number to resolve")
     p_pts.add_argument("--json", action="store_true")
 
-    p_lpins = sub.add_parser("lcsc-pins", help="Query authoritative physical datasheet / EasyEDA SYS_LIB pin numbers & names for an IC or LCSC part")
+    p_lpins = sub.add_parser("lcsc-pins", help="[RECOMMENDED] Query authoritative physical datasheet / EasyEDA SYS_LIB pin numbers & names for an IC or LCSC part")
     p_lpins.add_argument("identifier", nargs="?", default=None, help="LCSC C-code (e.g. C404010) or MPN (e.g. STM32H750VBT6)")
     p_lpins.add_argument("--batch", default=None, help="Comma-separated LCSC C-codes or MPNs to hydrate in ONE bridge session")
     p_lpins.add_argument("--live", action="store_true", help="Force live query against EasyEDA Pro Desktop Client SYS_LIB")
@@ -546,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pmux.add_argument("--enet", default=None, help="Optional path to extracted netlist JSON")
     p_pmux.add_argument("--json", action="store_true")
 
-    p_cver = sub.add_parser("client-verify", help="Run real EasyEDA Pro Desktop Client (V4.1.94+) sch-drc, pcb-drc, fab export, netlist & high-res schematic/PCB PNG screenshots")
+    p_cver = sub.add_parser("client-verify", help="[RECOMMENDED] Run real EasyEDA Pro Desktop Client (V4.1.94+) sch-drc, pcb-drc, fab export, netlist & high-res schematic/PCB PNG screenshots")
     p_cver.add_argument("--path", required=True, help="Path to .eprj3 project folder")
     p_cver.add_argument("--no-sch-drc", action="store_true", help="Skip client schematic DRC")
     p_cver.add_argument("--capture-batch", type=Path, help="Fresh external directory for a copied board and native evidence")
@@ -583,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     p_copn.add_argument("--doc", choices=["pcb", "sch", "none"], default="pcb", help="Initial document tab to focus inside the opened window")
     p_copn.add_argument("--json", action="store_true")
 
-    p_saud = sub.add_parser("sch-audit", help="9-gate schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, LEFT_TOP align, Bento overflow, symbol/port/flag collisions, off-sheet #D60000 panel)")
+    p_saud = sub.add_parser("sch-audit", help="[RECOMMENDED] Schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, Bento overflow, title-block keepout, symbol/port/flag collisions, off-sheet #D60000 panel)")
     p_saud.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
     p_saud.add_argument("--strict-opc", action="store_true", help="Fail if pentagon NetPorts are used instead of >>- Off-Page-Connectors")
     p_saud.add_argument("--require-panel", action="store_true", help="Fail if right-side off-sheet #D60000 PCB layout callout panel is missing")
@@ -641,6 +687,15 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--no-browser", action="store_true", help="Do not launch browser automatically")
 
     args = parser.parse_args(argv)
+
+    if args.cmd in LEGACY_FROZEN_CLI_COMMANDS and not _legacy_auto_allowed(
+        bool(getattr(args, "legacy_auto", False))
+    ):
+        print(
+            json.dumps(_legacy_auto_block_payload(args.cmd), ensure_ascii=False, indent=2),
+            file=sys.stderr,
+        )
+        return 2
 
     if args.cmd in {"signal", "draw-sch", "draw-pcb"}:
         from .manual_design import draw_pcb, draw_schematic

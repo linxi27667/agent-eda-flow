@@ -304,6 +304,7 @@ def test_w5_lying_router_report_and_optimizer_cli_mcp_reject_broken_candidate(tm
     rc = cli_main(
         [
             "auto-layout",
+            "--legacy-auto",
             "--path",
             str(seed_dir),
             "--out",
@@ -324,6 +325,7 @@ def test_w5_lying_router_report_and_optimizer_cli_mcp_reject_broken_candidate(tm
     mcp_out = dispatch_tool(
         "eda_auto_layout",
         {
+            "allow_legacy_auto": True,
             "project_path": str(seed_dir),
             "out_path": str(out_mcp),
             "stackup_code": "JLC-2L-1.6MM",
@@ -354,6 +356,7 @@ def test_w5_lying_router_report_and_optimizer_cli_mcp_reject_broken_candidate(tm
     rc_bad = cli_main(
         [
             "auto-layout",
+            "--legacy-auto",
             "--path",
             str(seed_dir),
             "--out",
@@ -371,6 +374,7 @@ def test_w5_lying_router_report_and_optimizer_cli_mcp_reject_broken_candidate(tm
     mcp_bad = dispatch_tool(
         "eda_auto_layout",
         {
+            "allow_legacy_auto": True,
             "project_path": str(seed_dir),
             "out_path": str(tmp_path / "bad_mcp"),
             "stackup_code": "JLC-2L-1.6MM",
