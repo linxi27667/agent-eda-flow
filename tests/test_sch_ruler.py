@@ -121,7 +121,7 @@ def test_series_chain_shunts_cap_comb_divider_grid10_and_strict_audit(tmp_path: 
         "power_rails": ["24V_IN", "24V_PROT", "3V3_SYS"],
         "gnd_rails": ["GND"],
         "parts": [
-            _r_part("F1", "3A", "24V_IN", "24V_FUSED"),
+            _r_part("F1", "3A", "24V_IN", "24V_FUSED", sym="FUSE"),
             _d_part("D1", "SMBJ33CA", "24V_FUSED", "GND"),
             _d_part("D2", "SS510", "24V_FUSED", "24V_PROT"),
             _c_part("C1", "10uF/50V", "24V_PROT", "GND"),
@@ -221,6 +221,7 @@ def test_series_chain_shunts_cap_comb_divider_grid10_and_strict_audit(tmp_path: 
         "total_intra_sheet_opc_soup_hits",
         "total_power_rail_opc_abuse_hits",
         "total_generic_placeholder_values",
+        "total_blank_or_unstandardized_symbols",
     ):
         assert s[key] == 0, f"{key} != 0: {aud['errors']}"
 
@@ -493,6 +494,116 @@ def test_fail_fast_guards() -> None:
     with pytest.raises(ValueError, match="G_SCH13"):
         compose_schematic_design(tb_bad_spec)
 
+    # 6. 2-pin discrete part faked with custom inline blank box rejected Fail-Fast (G_SCH17)
+    blank_fuse_spec = {
+        "schema": SCHEMA,
+        "name": "BlankFuseFailFast",
+        "parts": [
+            {
+                "id": "F1",
+                "symbol": {"name": "PPTC", "designator": "F", "pins": ["1:1", "2:2"]},
+                "footprint": "R0603",
+                "value": "3A",
+                "pins": {"1": "24V_IN", "2": "24V_PROT"},
+            }
+        ],
+        "blocks": [
+            {
+                "sheet": 1,
+                "title": "Entry",
+                "items": [{"type": "series_chain", "refs": ["F1"]}],
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match=r"G_SCH17.*F1"):
+        compose_schematic_design(blank_fuse_spec)
+
+
+@NODE
+def test_inline_small_ic_labels_visible_fuse_switch_presets_and_offgrid_escape(tmp_path: Path) -> None:
+    """Wave 6: <=4-pin inline IC shows visible pin names/numbers; FUSE/SWITCH pass G_SCH17; off-grid escape is grid-10."""
+    from agent_eda_flow.sch_ruler import _escape_to_grid, align_origin_for_pins
+
+    # 1. Off-grid mixed-parity SYS_LIB pin helper unit checks (e.g. TPS54360DDAR y=15/5/-5/-15 vs -20..20)
+    esc = _escape_to_grid((350, 215), (-1, 0), grid=10)
+    assert esc[-1][0] % 10 == 0 and esc[-1][1] % 10 == 0
+    for a, b in zip(esc, esc[1:], strict=False):
+        assert abs(a[0] - b[0]) + abs(a[1] - b[1]) >= 4.5
+
+    pg_mixed = PartGeom(
+        ref="U1",
+        part={"id": "U1", "ic": "TPS54360DDAR"},
+        bbox=(-30.0, -30.0, 30.0, 30.0),
+        pins={
+            "1": PinGeom("1", "BOOT", "BOOT", -50, 15, 0, 20, -1, 0),
+            "2": PinGeom("2", "VIN", "VIN", -50, 5, 0, 20, -1, 0),
+            "5": PinGeom("5", "FB", "FB", 50, -20, 180, 20, 1, 0),
+            "6": PinGeom("6", "COMP", "COMP", 50, -10, 180, 20, 1, 0),
+            "7": PinGeom("7", "GND", "GND", 50, 0, 180, 20, 1, 0),
+        },
+        pin_order=["1", "2", "5", "6", "7"],
+    )
+    assert align_origin_for_pins(pg_mixed, 200, 200, 0, grid=10) == (200, 200)
+
+    # 2. Full compose with 4-pin inline LDO + FUSE + SWITCH presets -> 0 G_SCH17 errors and visible pin labels!
+    spec = {
+        "schema": SCHEMA,
+        "name": "Wave6SmallIcAndPresets",
+        "sheets": 1,
+        "sheetNames": ["01_小脚IC与标准分立预设"],
+        "power_rails": ["24V_IN", "24V_FUSED", "3V3_SYS"],
+        "gnd_rails": ["GND"],
+        "parts": [
+            _r_part("F1", "3A", "24V_IN", "24V_FUSED", sym="FUSE"),
+            _ic_part(
+                "U2",
+                "TLV1117LV33",
+                [
+                    {"num": "1", "name": "GND", "side": "L"},
+                    {"num": "3", "name": "IN", "side": "L"},
+                    {"num": "2", "name": "OUT", "side": "R"},
+                    {"num": "4", "name": "TAB", "side": "R"},
+                ],
+                {"1": "GND", "3": "24V_FUSED", "2": "3V3_SYS", "4": "3V3_SYS"},
+            ),
+            _r_part("R1", "10k", "3V3_SYS", "RESET_N"),
+            _r_part("SW1", "RESET", "RESET_N", "GND", sym="SWITCH"),
+        ],
+        "blocks": [
+            {
+                "sheet": 1,
+                "title": "01_保险丝与LDO与复位键",
+                "layout": "horizontal",
+                "items": [
+                    {"type": "series_chain", "refs": ["F1"]},
+                    {"type": "ic_fanout", "ref": "U2"},
+                    {"type": "divider", "top_ref": "R1", "bot_ref": "SW1", "tap_side": "none"},
+                ],
+            }
+        ],
+    }
+    out_dir = tmp_path / "wave6_small_ic"
+    res = compose_schematic(spec, out=out_dir)
+    assert res["ok"] is True
+    assert res["canvas"]["delivery_ready"] is True
+    assert res["canvas"]["summary"]["total_blank_or_unstandardized_symbols"] == 0
+
+    # Verify U2 (4-pin inline symbol) has ALL 4 Pin Name + 4 Pin Number ATTRs visible!
+    docs = load_project_docs(out_dir)
+    u2_sym = next(
+        d for d in docs
+        if d.doc_type == "SYMBOL" and d.records.get("META", (0, "", {}))[2].get("title") == "TLV1117LV33"
+    )
+    vis_names = [
+        b for _rid, (_t, rt, b) in u2_sym.records.items()
+        if rt == "ATTR" and b.get("key") == "Pin Name" and b.get("valueVisible") is True
+    ]
+    vis_nums = [
+        b for _rid, (_t, rt, b) in u2_sym.records.items()
+        if rt == "ATTR" and b.get("key") == "Pin Number" and b.get("valueVisible") is True
+    ]
+    assert len(vis_names) == 4 and len(vis_nums) == 4
+
 
 @NODE
 def test_cli_sch_compose_and_mcp_eda_sch_compose_e2e(tmp_path: Path, capsys) -> None:
@@ -562,3 +673,71 @@ def test_cli_sch_compose_and_mcp_eda_sch_compose_e2e(tmp_path: Path, capsys) -> 
     assert mcp_res["base_compared"] is True
     assert mcp_res["canvas"]["delivery_ready"] is True
     assert mcp_design.is_file()
+
+
+def test_two_pin_header_not_vertical_and_bottom_pin_ic_labels_above() -> None:
+    """2-pin horizontally-exiting headers place labels above/below (not over pin wires),
+    and bottom-pin ICs (like TLV1117 / ESP32-S3) lift Designator+Name above the body."""
+    from agent_eda_flow.sch_ruler import PartGeom, PinGeom
+
+    # 2-pin header (pins stacked vertically at y=+5/-5, both pointing RIGHT -> horizontal exit)
+    hdr = PartGeom(
+        ref="CN1",
+        part={"id": "CN1", "ic": "WJ2EDGVC-5.08-02P-14-00A", "value": "24V_IN"},
+        bbox=(-10.0, -10.0, 10.0, 10.0),
+        pins={
+            "1": PinGeom("1", "1", "PWR24", 20.0, 5.0, 180.0, 10.0, 1, 0),
+            "2": PinGeom("2", "2", "GND", 20.0, -5.0, 180.0, 10.0, 1, 0),
+        },
+        pin_order=["1", "2"],
+    )
+    assert hdr.two_pin_vertical(0) is False
+    hdr_bbs = hdr.label_bboxes(100, 100, 0)
+    # Designator above y=110, Name below y=90 (never beside x>110 over the pin wires)
+    assert hdr_bbs[0][1] > 110.0
+    assert hdr_bbs[1][3] < 95.0
+
+    # Vertical 2-pin resistor (pins exiting UP and DOWN -> true vertical passive)
+    res = PartGeom(
+        ref="R1",
+        part={"id": "R1", "ic": "0603WAF1002T5E", "value": "10k"},
+        bbox=(-5.0, -10.0, 5.0, 10.0),
+        pins={
+            "1": PinGeom("1", "1", "A", 0.0, 20.0, 270.0, 10.0, 0, 1),
+            "2": PinGeom("2", "2", "B", 0.0, -20.0, 90.0, 10.0, 0, -1),
+        },
+        pin_order=["1", "2"],
+    )
+    assert res.two_pin_vertical(0) is True
+    res_bbs = res.label_bboxes(100, 100, 0)
+    assert res_bbs[0][0] > 105.0
+
+    # Bottom-pin IC (like TLV1117): both Designator and Name lift cleanly ABOVE body
+    ldo = PartGeom(
+        ref="U2",
+        part={"id": "U2", "ic": "TLV1117LV33DCYR", "value": "TLV1117LV33DCYR"},
+        bbox=(-30.0, -30.0, 30.0, 20.0),
+        pins={
+            "1": PinGeom("1", "GND", "GND", 0.0, -30.0, 90.0, 10.0, 0, -1),
+            "2": PinGeom("2", "OUT", "3V3", 50.0, 10.0, 180.0, 10.0, 1, 0),
+            "3": PinGeom("3", "IN", "5V", -50.0, 10.0, 0.0, 10.0, -1, 0),
+        },
+        pin_order=["1", "2", "3"],
+    )
+    ldo_bbs = ldo.label_bboxes(200, 200, 0)
+    assert ldo_bbs[0][1] > 220.0
+    assert ldo_bbs[1][1] > 220.0
+
+    # Non-R/C/L SYS_LIB LED predicts full MPN label width (prevents Bento border clipping)
+    led = PartGeom(
+        ref="LED3",
+        part={"id": "LED3", "ic": "19-217/GHC-YR1S2/3T", "value": "NET"},
+        bbox=(-5.0, -10.0, 5.0, 10.0),
+        pins={
+            "2": PinGeom("2", "A", "A", 0.0, 20.0, 270.0, 10.0, 0, 1),
+            "1": PinGeom("1", "K", "K", 0.0, -20.0, 90.0, 10.0, 0, -1),
+        },
+        pin_order=["2", "1"],
+    )
+    led_bbs = led.label_bboxes(100, 100, 0)
+    assert (led_bbs[1][2] - led_bbs[1][0]) > 45.0

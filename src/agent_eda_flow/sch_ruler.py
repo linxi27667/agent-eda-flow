@@ -50,6 +50,7 @@ TITLE_BLOCK_KEEPOUTS: dict[str, tuple[int, int, int, int]] = {
 
 _NC_RE = re.compile(r"^(?:D?NC\d*|N/C)$", re.I)
 _PASSIVE_DISCRETE_RE = re.compile(r"^(?:R|C|L|FB|D|LED|F)\d+", re.I)
+_DISCRETE_2PIN_RE = re.compile(r"^(?:TVS|ESD|LED|KEY|SW|FB|F|D|R|C|L)\d+", re.I)
 _GENERIC_PLACEHOLDERS = frozenset(
     {"", "RES", "CAP", "IND", "DIODE", "RESISTOR", "CAPACITOR", "INDUCTOR"}
 )
@@ -87,6 +88,41 @@ def _ceil_grid(v: float, grid: int = 10) -> int:
 
 def _floor_grid(v: float, grid: int = 10) -> int:
     return int(math.floor(float(v) / grid + 1e-9) * grid)
+
+
+def _is_on_grid(v: float, grid: int = 10) -> bool:
+    return abs(float(v) - _snap(v, grid)) < 1e-4
+
+
+def _escape_to_grid(
+    pt: tuple[int | float, int | float],
+    out_dir: tuple[int, int] | None,
+    grid: int = 10,
+) -> list[tuple[int | float, int | float]]:
+    """Minimal orthogonal escape from an off-grid pin tip to an exact `grid` vertex (no micro-stubs)."""
+    x, y = _clean_num(pt[0]), _clean_num(pt[1])
+    if _is_on_grid(x, grid) and _is_on_grid(y, grid):
+        return [(int(round(x)), int(round(y)))]
+    dx, dy = out_dir if (out_dir and (out_dir[0] != 0 or out_dir[1] != 0)) else (1, 0)
+    if dx != 0:
+        gx = _ceil_grid(x + 5.0, grid) if dx > 0 else _floor_grid(x - 5.0, grid)
+        if abs(gx - x) < 5.0:
+            gx += dx * grid
+        if _is_on_grid(y, grid):
+            return [(x, y), (gx, int(round(y)))]
+        gy_up = _ceil_grid(y, grid)
+        gy_dn = _floor_grid(y, grid)
+        gy = gy_up if abs(gy_up - y) >= 4.5 else (gy_dn if abs(gy_dn - y) >= 4.5 else _ceil_grid(y + 5.0, grid))
+        return [(x, y), (gx, y), (gx, gy)]
+    gy = _ceil_grid(y + 5.0, grid) if dy > 0 else _floor_grid(y - 5.0, grid)
+    if abs(gy - y) < 5.0:
+        gy += dy * grid
+    if _is_on_grid(x, grid):
+        return [(x, y), (int(round(x)), gy)]
+    gx_r = _ceil_grid(x, grid)
+    gx_l = _floor_grid(x, grid)
+    gx = gx_r if abs(gx_r - x) >= 4.5 else (gx_l if abs(gx_l - x) >= 4.5 else _ceil_grid(x + 5.0, grid))
+    return [(x, y), (x, gy), (gx, gy)]
 
 
 def rot_xy(x: float, y: float, rot: int) -> tuple[float, float]:
@@ -157,12 +193,24 @@ class PartGeom:
         p0, p1 = self.pins[self.pin_order[0]], self.pins[self.pin_order[1]]
         a = rot_xy(p0.lx, p0.ly, rot)
         b = rot_xy(p1.lx, p1.ly, rot)
-        return abs(a[1] - b[1]) > abs(a[0] - b[0])
+        if abs(a[1] - b[1]) <= abs(a[0] - b[0]):
+            return False
+        # 2-pin headers/terminals have horizontal pin exits even when stacked vertically;
+        # only true top/bottom-exit vertical passives keep side space clear for beside labels.
+        for pn in self.pin_order:
+            ox, oy = self.pin_outward(pn, rot)
+            if abs(ox) > abs(oy):
+                return False
+        return True
 
     def label_bboxes(self, cx: float, cy: float, rot: int = 0) -> list[tuple[float, float, float, float]]:
         """Predict EasyEDA `attrRows` bounding boxes for Designator and Name/Value."""
         bx1, by1, bx2, by2 = self.body_world(cx, cy, rot)
         two_pin = len(self.pins) <= 2
+        if not two_pin and self.pin_order:
+            pin_ys = [float(self.pin_world(pn, cx, cy, rot)[1]) for pn in self.pin_order]
+            by2 = max(by2, max(pin_ys) + 10.0)
+            by1 = min(by1, min(pin_ys) - 10.0)
         vert = self.two_pin_vertical(rot)
         tall = ((by2 - by1) > (bx2 - bx1) + 10.0) if vert is None else bool(vert)
         if tall and two_pin:
@@ -170,12 +218,30 @@ class PartGeom:
             des_xy = (bx2 + 8.0, my + 10.0)
             name_xy = (bx2 + 8.0, my - 10.0)
         else:
-            des_xy = (bx1, by2 + 8.0)
-            name_xy = (bx1, by1 - 12.0)
+            has_bot = (not two_pin) and any(self.pin_outward(pn, rot)[1] < 0 for pn in self.pin_order)
+            has_top = (not two_pin) and any(self.pin_outward(pn, rot)[1] > 0 for pn in self.pin_order)
+            if has_bot and not has_top:
+                des_xy = (bx1, by2 + 18.0)
+                name_xy = (bx1, by2 + 6.0)
+            else:
+                des_xy = (bx1, by2 + 8.0)
+                name_xy = (bx1, by1 - 12.0)
 
-        sym = self.part.get("symbol")
-        sym_name = sym if isinstance(sym, str) else (sym.get("name", self.ref) if isinstance(sym, dict) else self.ref)
-        disp_text = str(self.part.get("value") or sym_name) if self.part.get("displayValue") else str(sym_name)
+        if self.part.get("ic"):
+            val_s = str(self.part.get("value") or "").strip()
+            ic_s = str(self.part.get("ic") or "").strip()
+            # In EasyEDA SYS_LIB, R/C/L passives display their short electrical value (e.g. 10kΩ, 100nF, 8.2uH),
+            # whereas ICs, LEDs, diodes, fuses, connectors, and switches display their SYS_LIB device Name (`ic`).
+            if re.match(r"^(?:R|C|L)\d+", self.ref, re.I) and val_s:
+                disp_text = val_s
+            else:
+                disp_text = ic_s if len(ic_s) >= len(val_s) else val_s
+                if not disp_text:
+                    disp_text = self.ref
+        else:
+            sym = self.part.get("symbol")
+            sym_name = sym if isinstance(sym, str) else (sym.get("name", self.ref) if isinstance(sym, dict) else self.ref)
+            disp_text = str(self.part.get("value") or sym_name) if self.part.get("displayValue") else str(sym_name)
         out: list[tuple[float, float, float, float]] = []
         for pos, txt in ((des_xy, self.ref), (name_xy, disp_text)):
             bb = est_text_bbox(pos[0], pos[1], txt, 8.5, 0.0, "LEFT_BOTTOM")
@@ -211,29 +277,35 @@ def align_origin_for_pins(
     rot: int,
     grid: int = 10,
 ) -> tuple[int, int]:
-    """Shift component origin by uniform pin-tip grid residue so pin tips land on exact `grid` multiples."""
+    """Shift component origin by majority pin-tip grid residue so pin tips land on exact `grid` multiples."""
     if not pg.pins:
         return (_snap(cx, grid), _snap(cy, grid))
-    x_mods: set[float] = set()
-    y_mods: set[float] = set()
+    x_counts: dict[float, int] = defaultdict(int)
+    y_counts: dict[float, int] = defaultdict(int)
     for p in pg.pins.values():
+        if _is_nc(p.net) and len(pg.pins) > 2:
+            continue
         rx, ry = rot_xy(p.lx, p.ly, rot)
-        x_mods.add(round(rx % grid, 3))
-        y_mods.add(round(ry % grid, 3))
+        x_counts[round(rx % grid, 3)] += 1
+        y_counts[round(ry % grid, 3)] += 1
+    if not x_counts:
+        for p in pg.pins.values():
+            rx, ry = rot_xy(p.lx, p.ly, rot)
+            x_counts[round(rx % grid, 3)] += 1
+            y_counts[round(ry % grid, 3)] += 1
     ox = _snap(cx, grid)
     oy = _snap(cy, grid)
-    if len(x_mods) == 1:
-        xm = next(iter(x_mods))
-        if abs(xm) > 1e-4:
-            shift = (grid - xm) % grid
-            if abs(shift - round(shift)) < 1e-4:
-                ox += int(round(shift))
-    if len(y_mods) == 1:
-        ym = next(iter(y_mods))
-        if abs(ym) > 1e-4:
-            shift = (grid - ym) % grid
-            if abs(shift - round(shift)) < 1e-4:
-                oy += int(round(shift))
+    # Pick exact-integer majority residue (preferring 0 on tie to keep origins clean)
+    xm = max(x_counts.items(), key=lambda kv: (kv[1], kv[0] == 0.0))[0]
+    if abs(xm) > 1e-4:
+        shift = (grid - xm) % grid
+        if abs(shift - round(shift)) < 1e-4:
+            ox += int(round(shift))
+    ym = max(y_counts.items(), key=lambda kv: (kv[1], kv[0] == 0.0))[0]
+    if abs(ym) > 1e-4:
+        shift = (grid - ym) % grid
+        if abs(shift - round(shift)) < 1e-4:
+            oy += int(round(shift))
     return (ox, oy)
 
 
@@ -585,6 +657,19 @@ def _collect_block_obstacles(
     foreign_wires = [
         (x1, y1, x2, y2) for wnet, x1, y1, x2, y2 in _wire_segments(draft) if wnet != net
     ]
+    # Also include unwired foreign pins' 35-unit exit rays as high-cost crossing guards so earlier
+    # nets don't run vertical jumpers right across an adjacent unwired pin inside its pin zone.
+    for ref, (cx, cy, rot) in draft.places.items():
+        pg = geoms[ref]
+        if len(pg.pins) <= 2:
+            continue
+        for pnum, p in pg.pins.items():
+            if _is_nc(p.net) or p.net == net or (ref, pnum) in draft.wired_pins:
+                continue
+            wx, wy = pg.pin_world(pnum, cx, cy, rot)
+            ox, oy = pg.pin_outward(pnum, rot)
+            if ox != 0 or oy != 0:
+                foreign_wires.append((float(wx + ox * 5), float(wy + oy * 5), float(wx + ox * 50), float(wy + oy * 50)))
     return hard_bodies, label_boxes, pin_zones, foreign_pts, foreign_wires
 
 
@@ -675,12 +760,18 @@ def route_orthogonal_connect(
             _snap(s2[0], grid),
             mx,
             _floor_grid(min(x1, x2), grid) - 20,
+            _floor_grid(min(x1, x2), grid) - 30,
             _floor_grid(min(x1, x2), grid) - 40,
+            _floor_grid(min(x1, x2), grid) - 50,
             _floor_grid(min(x1, x2), grid) - 60,
+            _floor_grid(min(x1, x2), grid) - 70,
             _floor_grid(vb_all[0], grid) - 20,
             _ceil_grid(max(x1, x2), grid) + 20,
+            _ceil_grid(max(x1, x2), grid) + 30,
             _ceil_grid(max(x1, x2), grid) + 40,
+            _ceil_grid(max(x1, x2), grid) + 50,
             _ceil_grid(max(x1, x2), grid) + 60,
+            _ceil_grid(max(x1, x2), grid) + 70,
             _ceil_grid(vb_all[2], grid) + 20,
         }
     )
@@ -744,15 +835,20 @@ def route_orthogonal_connect(
         return best_pts
 
     # Step 2: Bounded deterministic grid-10 A* fallback for complex multi-obstacle detours
+    # Supports off-grid SYS_LIB pin tips via minimal orthogonal grid-10 escape stubs.
     vb = vb_all
     gx_min = _floor_grid(min(vb[0], x1, x2) - 180, grid)
     gx_max = _ceil_grid(max(vb[2], x1, x2) + 180, grid)
     gy_min = _floor_grid(min(vb[1], y1, y2) - 180, grid)
     gy_max = _ceil_grid(max(vb[3], y1, y2) + 180, grid)
 
-    start_g = (_snap(x1, grid), _snap(y1, grid))
-    goal_g = (_snap(x2, grid), _snap(y2, grid))
-    if abs(start_g[0] - x1) < 1e-4 and abs(start_g[1] - y1) < 1e-4 and abs(goal_g[0] - x2) < 1e-4 and abs(goal_g[1] - y2) < 1e-4:
+    esc1 = _escape_to_grid((x1, y1), dir1, grid)
+    esc2 = _escape_to_grid((x2, y2), dir2, grid)
+    start_g = (int(round(esc1[-1][0])), int(round(esc1[-1][1])))
+    goal_g = (int(round(esc2[-1][0])), int(round(esc2[-1][1])))
+    esc1_ok = len(esc1) == 1 or _eval_path_cost(esc1, hard_bodies, label_boxes, pin_zones, foreign_pts, foreign_wires)[0]
+    esc2_ok = len(esc2) == 1 or _eval_path_cost(esc2, hard_bodies, label_boxes, pin_zones, foreign_pts, foreign_wires)[0]
+    if esc1_ok and esc2_ok:
         pq: list[tuple[float, float, int, int, int, int]] = []
         heapq.heappush(pq, (abs(goal_g[0] - start_g[0]) + abs(goal_g[1] - start_g[1]), 0.0, start_g[0], start_g[1], 0, 0))
         dist_map: dict[tuple[int, int, int, int], float] = {(start_g[0], start_g[1], 0, 0): 0.0}
@@ -771,7 +867,7 @@ def route_orthogonal_connect(
             for ndx, ndy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 if pdx == -ndx and pdy == -ndy and (pdx != 0 or pdy != 0):
                     continue
-                if (cx, cy) == start_g and dir1 is not None and (ndx * dir1[0] + ndy * dir1[1] < 0):
+                if len(esc1) == 1 and (cx, cy) == start_g and dir1 is not None and (ndx * dir1[0] + ndy * dir1[1] < 0):
                     continue
                 # Try 1-grid step; if blocked by landing ON a perpendicular foreign wire, allow a 2..4-grid
                 # straight jump so orthogonal wire crossings remain routable in grid-10 A*.
@@ -779,7 +875,7 @@ def route_orthogonal_connect(
                     nx, ny = cx + ndx * grid * step_k, cy + ndy * grid * step_k
                     if not (gx_min <= nx <= gx_max and gy_min <= ny <= gy_max):
                         break
-                    if (nx, ny) == goal_g and dir2 is not None and ((-ndx) * dir2[0] + (-ndy) * dir2[1] < 0):
+                    if len(esc2) == 1 and (nx, ny) == goal_g and dir2 is not None and ((-ndx) * dir2[0] + (-ndy) * dir2[1] < 0):
                         break
                     ok_step, sc = _eval_path_cost(
                         [(cx, cy), (nx, ny)], hard_bodies, label_boxes, pin_zones, foreign_pts, foreign_wires
@@ -803,7 +899,7 @@ def route_orthogonal_connect(
                 rev.append((cur[0], cur[1]))
                 cur = prev_map[cur]
             rev.reverse()
-            return _dedup_pts(rev)
+            return _dedup_pts([*esc1[:-1], *rev, *reversed(esc2[:-1])])
 
     if best_pts is not None:
         return best_pts
@@ -995,32 +1091,54 @@ def _attach_terminal(
     if want_flag:
         kind = ctx.rail_flag_kind(net)
         dy_flag = -20 if kind == "down" else 20
-        # Build ordered candidate flag positions & paths
+        # Build ordered candidate flag positions & paths (every flag lands on exact grid-10)
         cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
         if sy != 0 and ((sy > 0 and kind == "up") or (sy < 0 and kind == "down")):
             for step in (20, 30, 40, 50, 60):
-                fx, fy = _snap(tx, grid), _snap(ty + sy * step, grid)
-                cands.append(((fx, fy), [(tx, ty), (fx, fy)]))
+                fx = _snap(tx, grid)
+                fy = _snap(ty + sy * step, grid)
+                if _is_on_grid(tx, grid):
+                    cands.append(((fx, fy), [(tx, ty), (fx, fy)]))
+                else:
+                    ym = _snap(ty + sy * max(10, step - 10), grid)
+                    cands.append(((fx, fy), [(tx, ty), (tx, ym), (fx, ym), (fx, fy)]))
         if sx != 0:
             for dx_s in (20, 30, 40, 50, 60, 80, 100):
                 mx = _snap(tx + sx * dx_s, grid)
+                if abs(mx - tx) < 5.0:
+                    continue
                 for dy_s in (dy_flag, dy_flag * 2, dy_flag * 3, 0):
                     fy = _snap(ty + dy_s, grid)
-                    pts = [(tx, ty), (mx, ty)] if dy_s == 0 else [(tx, ty), (mx, ty), (mx, fy)]
+                    if dy_s == 0:
+                        if not _is_on_grid(ty, grid):
+                            continue
+                        pts = [(tx, ty), (mx, ty)]
+                    else:
+                        if abs(fy - ty) < 4.5:
+                            continue
+                        pts = [(tx, ty), (mx, ty), (mx, fy)]
                     cands.append(((mx, fy), pts))
             # Also try stepping opposite vertical direction (e.g., top-edge GND going up above IC)
             opp = -dy_flag
             for dx_s in (20, 30, 40, 60):
                 mx = _snap(tx + sx * dx_s, grid)
+                if abs(mx - tx) < 5.0:
+                    continue
                 for mult in (2, 3, 4, 5):
                     fy = _snap(ty + opp * mult, grid)
                     fx = _snap(mx + sx * 20, grid)
                     cands.append(((fx, fy), [(tx, ty), (mx, ty), (mx, fy), (fx, fy)]))
         else:
+            step_y0 = sy * 20 if sy != 0 else dy_flag
             for dx_s in (20, -20, 30, -30, 40, -40, 60, -60):
                 mx = _snap(tx + dx_s, grid)
-                fy = _snap(ty + dy_flag, grid)
-                cands.append(((mx, fy), [(tx, ty), (mx, ty), (mx, fy)]))
+                my = _snap(ty + step_y0, grid)
+                fy = _snap(my + dy_flag, grid) if (sy != 0 and ((sy > 0) != (kind == "up"))) else my
+                if sy != 0:
+                    pts = [(tx, ty), (tx, my), (mx, my)] if fy == my else [(tx, ty), (tx, my), (mx, my), (mx, fy)]
+                else:
+                    pts = [(tx, ty), (mx, ty), (mx, fy)]
+                cands.append(((mx, fy), pts))
 
         for (fx, fy), pts in cands:
             if _flag_slot_clear(draft, ctx.geoms, net, fx, fy, kind, pts):
@@ -1033,46 +1151,89 @@ def _attach_terminal(
         draft.add_flag(net, fx, fy, kind)
         return
 
-    # OPC port (strictly horizontal left [-1,0] or right [1,0] unless vertical pin)
+    # OPC port (strictly horizontal left [-1,0] or right [1,0], always landing on exact grid-10)
     pdir = (sx, 0) if sx != 0 else (1, 0)
     base_len = max(20, _snap(stub_len, grid))
-    py0 = _snap(ty, grid) if abs(ty - _snap(ty, grid)) < 1e-4 else ty
-    # Try straight horizontal stubs first, then clean monotonic vertical jogs (up/down),
-    # then step-back-and-around jogs (when tip belongs to an IC whose pins face opposite pdir!)
-    port_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
-    for slen in (base_len, base_len + 10, base_len + 20, base_len + 30, base_len + 50, base_len + 70):
-        px = _snap(tx + pdir[0] * slen, grid)
-        port_cands.append(((px, py0), [(tx, ty), (px, py0)]))
-    for dy_jog in (20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 80, -80):
-        for jog_x in (20, 30, 40):
-            mx = _snap(tx + pdir[0] * jog_x, grid)
-            py = _snap(py0 + dy_jog, grid)
-            px = _snap(mx + pdir[0] * 20, grid)
-            port_cands.append(((px, py), [(tx, ty), (mx, ty), (mx, py), (px, py)]))
-    # Step-back-and-over/under jogs when straight forward is blocked by an IC body right ahead
-    for back_x in (20, 30, 40):
-        bx = _snap(tx - pdir[0] * back_x, grid)
-        for dy_jog in (40, -40, 60, -60, 80, -80, 100, -100, 120, -120):
-            py = _snap(py0 + dy_jog, grid)
-            for fwd_x in (60, 90, 120, 150):
-                px = _snap(tx + pdir[0] * fwd_x, grid)
-                port_cands.append(((px, py), [(tx, ty), (bx, ty), (bx, py), (px, py)]))
-    for (px, py), pts in port_cands:
-        if _port_slot_clear(draft, ctx.geoms, net, px, py, pdir, pts):
+    on_grid_y = _is_on_grid(ty, grid)
+    py0 = int(round(ty)) if on_grid_y else _snap(ty, grid)
+    port_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]], tuple[int, int]]] = []
+    if sy != 0 and sx == 0:
+        # Vertical pin (top/bottom IC edge): step straight outward vertically FIRST to clear adjacent pins!
+        for dy_v in (20, 30, 40, 50, 60, 80, 100, 120):
+            vy = _snap(ty + sy * dy_v, grid)
+            for cand_dir in ((1, 0), (-1, 0)):
+                for slen in (base_len, base_len + 20, base_len + 40, base_len + 70):
+                    px = _snap(tx + cand_dir[0] * slen, grid)
+                    port_cands.append(((px, vy), [(tx, ty), (tx, vy), (px, vy)], cand_dir))
+    else:
+        if on_grid_y:
+            for slen in (base_len, base_len + 10, base_len + 20, base_len + 30, base_len + 50, base_len + 70):
+                px = _snap(tx + pdir[0] * slen, grid)
+                port_cands.append(((px, py0), [(tx, ty), (px, py0)], pdir))
+        else:
+            # Off-grid Y (e.g. mixed-parity SYS_LIB IC pin): minimal orthogonal escape to exact grid-10!
+            gy_cands = sorted(
+                {_ceil_grid(ty, grid), _floor_grid(ty, grid), _ceil_grid(ty + 10, grid), _floor_grid(ty - 10, grid)},
+                key=lambda gy: abs(gy - ty),
+            )
+            for gy in gy_cands:
+                if abs(gy - ty) < 4.5:
+                    continue
+                for jog_x in (20, 30, 40):
+                    mx = _snap(tx + pdir[0] * jog_x, grid)
+                    if abs(mx - tx) < 5.0:
+                        continue
+                    px = _snap(mx + pdir[0] * 20, grid)
+                    port_cands.append(((px, gy), [(tx, ty), (mx, ty), (mx, gy), (px, gy)], pdir))
+        for dy_jog in (20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 80, -80):
+            for jog_x in (20, 30, 40):
+                mx = _snap(tx + pdir[0] * jog_x, grid)
+                if abs(mx - tx) < 5.0:
+                    continue
+                py = _snap(py0 + dy_jog, grid)
+                if abs(py - ty) < 4.5:
+                    continue
+                px = _snap(mx + pdir[0] * 20, grid)
+                port_cands.append(((px, py), [(tx, ty), (mx, ty), (mx, py), (px, py)], pdir))
+        # Step-back-and-over/under jogs when straight forward is blocked by an IC body right ahead
+        for back_x in (20, 30, 40, 50, 60):
+            bx = _snap(tx - pdir[0] * back_x, grid)
+            for dy_jog in (40, -40, 60, -60, 80, -80, 100, -100, 120, -120):
+                py = _snap(py0 + dy_jog, grid)
+                for fwd_x in (60, 90, 120, 150):
+                    px = _snap(tx + pdir[0] * fwd_x, grid)
+                    port_cands.append(((px, py), [(tx, ty), (bx, ty), (bx, py), (px, py)], pdir))
+    for (px, py), pts, cdir in port_cands:
+        if _port_slot_clear(draft, ctx.geoms, net, px, py, cdir, pts):
             draft.add_wire(net, pts)
-            draft.add_port(net, px, py, port_kind, pdir)
+            draft.add_port(net, px, py, port_kind, cdir)
             return
-    # Electrically legal fallback (never short a foreign net!)
+    # Electrically legal fallback: pick minimum-cost candidate (avoiding pin-zone crossings & chevron hits!)
     hb, lb, pz, fpts_obs, fwires = _collect_block_obstacles(draft, ctx.geoms, net)
-    for (px, py), pts in port_cands:
-        ok_fb, _ = _eval_path_cost(pts, hb, lb, pz, fpts_obs, fwires)
-        if ok_fb:
-            draft.add_wire(net, pts)
-            draft.add_port(net, px, py, port_kind, pdir)
-            return
-    px = _snap(tx + pdir[0] * base_len, grid)
-    draft.add_wire(net, [(tx, ty), (px, ty)])
-    draft.add_port(net, px, ty, port_kind, pdir)
+    best_clean: tuple[float, tuple[int | float, int | float], list[tuple[int | float, int | float]], tuple[int, int]] | None = None
+    best_any: tuple[float, tuple[int | float, int | float], list[tuple[int | float, int | float]], tuple[int, int]] | None = None
+    for (px, py), pts, cdir in port_cands:
+        ok_fb, cost_fb = _eval_path_cost(pts, hb, lb, pz, fpts_obs, fwires)
+        if not ok_fb:
+            continue
+        if best_any is None or cost_fb < best_any[0]:
+            best_any = (cost_fb, (px, py), pts, cdir)
+        pchev = _port_chevron_bbox(px, py, cdir)
+        if any(seg_crosses_rect(fx1, fy1, fx2, fy2, pchev, margin=0.2) for fx1, fy1, fx2, fy2 in fwires):
+            continue
+        if any(rect_overlap(pchev, h_body, eps=0.2) for h_body in hb):
+            continue
+        if best_clean is None or cost_fb < best_clean[0]:
+            best_clean = (cost_fb, (px, py), pts, cdir)
+    chosen_fb = best_clean or best_any
+    if chosen_fb is not None:
+        _, (px, py), pts, cdir = chosen_fb
+        draft.add_wire(net, pts)
+        draft.add_port(net, px, py, port_kind, cdir)
+        return
+    (px, py), pts, cdir = port_cands[0]
+    draft.add_wire(net, pts)
+    draft.add_port(net, px, py, port_kind, cdir)
 
 
 # ---------------------------------------------------------------------------
@@ -1258,10 +1419,11 @@ def _compile_series_chain(item: dict[str, Any], ctx: ComposeContext) -> BlockDra
         n_left, n_right = nets[idx], nets[idx + 1]
         pg = ctx.geoms[ref]
         rot, lp, rp = orient_2pin(pg, "H", n_left, n_right)
-        # Ensure part body + left pin clears cur_x
-        lrx, _ = rot_xy(pg.pins[lp].lx, pg.pins[lp].ly, rot)
+        # Ensure part body + left pin clears cur_x (respecting arbitrary SYS_LIB local Y offset!)
+        lrx, lry = rot_xy(pg.pins[lp].lx, pg.pins[lp].ly, rot)
         cx_raw = _ceil_grid(cur_x - lrx, grid)
-        cx, cy = align_origin_for_pins(pg, cx_raw, y_bus, rot, grid)
+        cy_raw = _snap(y_bus - lry, grid)
+        cx, cy = align_origin_for_pins(pg, cx_raw, cy_raw, rot, grid)
         l_tip = pg.pin_world(lp, cx, cy, rot)
         r_tip = pg.pin_world(rp, cx, cy, rot)
         draft.add_part(ref, cx, cy, rot)
@@ -1628,9 +1790,31 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
             br_tip = bpg.pin_world(brp, bcx, bcy, brot)
             draft.add_part(bref, bcx, bcy, brot)
             draft.wired_pins.update({(bref, blp), (bref, brp), (ref, pa), (ref, pb)})
-            # Clean outward stub then drop/rise to bridge Y
-            lx_turn = _snap(l_tip[0] + l_dir[0] * 20, grid) if l_dir[0] != 0 else l_tip[0]
-            rx_turn = _snap(r_tip[0] + r_dir[0] * 20, grid) if r_dir[0] != 0 else r_tip[0]
+            # Clean outward stub then drop/rise to bridge Y; leave an inner 20-unit lane if another
+            # non-NC pin sits on the same side between this bridge pin and `bcy` (e.g. TPS54360 GND pin 9 above SW pin 8)
+            def _bridge_turn_x(
+                tip_pt: tuple[int | float, int | float],
+                s_dir: tuple[int, int],
+                p_id_self: str,
+                bridge_y: int | float = bcy,
+            ) -> int | float:
+                if s_dir[0] == 0:
+                    return tip_pt[0]
+                ylo_b, yhi_b = min(tip_pt[1], bridge_y), max(tip_pt[1], bridge_y)
+                has_intervening = any(
+                    opn != p_id_self
+                    and not _is_nc(pg.pins[opn].net)
+                    and pin_dirs[opn] == s_dir
+                    and ylo_b + 0.5 < pin_tips[opn][1] < yhi_b - 0.5
+                    for opn in pg.pin_order
+                )
+                step_x = 40 if has_intervening else 20
+                return _snap(tip_pt[0] + s_dir[0] * step_x, grid)
+
+            l_pid = pa if ta[0] <= tb[0] else pb
+            r_pid = pb if ta[0] <= tb[0] else pa
+            lx_turn = _bridge_turn_x(l_tip, l_dir, l_pid)
+            rx_turn = _bridge_turn_x(r_tip, r_dir, r_pid)
             draft.add_wire(l_net, [l_tip, (lx_turn, l_tip[1]), (lx_turn, bcy), bl_tip])
             draft.add_wire(r_net, [r_tip, (rx_turn, r_tip[1]), (rx_turn, bcy), br_tip])
             # Mark pin as handled ONLY if no other attachment uses it and it's internal-only
@@ -1802,10 +1986,17 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 draft.wired_pins.update({(sref, tp), (sref, bp), (ref, pn)})
                 draft.add_wire(pnet, [tip, (t_tip[0], tip[1]), t_tip])
                 fy = _floor_grid(b_tip[1] - 20, grid)
-                draft.add_wire(to_net, [b_tip, (b_tip[0], fy)])
                 if ctx.is_rail(to_net):
-                    draft.add_flag(to_net, b_tip[0], fy, ctx.rail_flag_kind(to_net))
+                    fkind_sh = ctx.rail_flag_kind(to_net)
+                    if fkind_sh == "up":
+                        fx = _snap(b_tip[0] + sx * 20, grid)
+                        draft.add_wire(to_net, [b_tip, (b_tip[0], fy), (fx, fy)])
+                        draft.add_flag(to_net, fx, fy, fkind_sh)
+                    else:
+                        draft.add_wire(to_net, [b_tip, (b_tip[0], fy)])
+                        draft.add_flag(to_net, b_tip[0], fy, fkind_sh)
                 else:
+                    draft.add_wire(to_net, [b_tip, (b_tip[0], fy)])
                     _attach_terminal(draft, ctx, to_net, (b_tip[0], fy), (sx, 0), mode="auto")
             else:
                 srot, tp, bp = orient_2pin(spg, "V", to_net, pnet)
@@ -1817,10 +2008,18 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 draft.wired_pins.update({(sref, tp), (sref, bp), (ref, pn)})
                 draft.add_wire(pnet, [tip, (b_tip[0], tip[1]), b_tip])
                 fy = _ceil_grid(t_tip[1] + 20, grid)
-                draft.add_wire(to_net, [t_tip, (t_tip[0], fy)])
                 if ctx.is_rail(to_net):
-                    draft.add_flag(to_net, t_tip[0], fy, ctx.rail_flag_kind(to_net))
+                    fkind_sh = ctx.rail_flag_kind(to_net)
+                    if fkind_sh == "down":
+                        # Step LEFT (-20) away from the vertical 2-pin part's right-side Designator/Value text
+                        fx = _snap(t_tip[0] - 20, grid)
+                        draft.add_wire(to_net, [t_tip, (t_tip[0], fy), (fx, fy)])
+                        draft.add_flag(to_net, fx, fy, fkind_sh)
+                    else:
+                        draft.add_wire(to_net, [t_tip, (t_tip[0], fy)])
+                        draft.add_flag(to_net, t_tip[0], fy, fkind_sh)
                 else:
+                    draft.add_wire(to_net, [t_tip, (t_tip[0], fy)])
                     _attach_terminal(draft, ctx, to_net, (t_tip[0], fy), (sx, 0), mode="auto")
 
             if att_kind == "pull" and bool(att.get("continue_out", True)):
@@ -1948,16 +2147,18 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                         other_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
                         if fkind == "down" and (pref_dir == "up" or (not has_above and has_below)):
                             target_list = pref_cands if pref_dir == "up" else other_cands
-                            for top_clr in (40, 50, 60, 70):
-                                fy = _ceil_grid(max(y_hi + top_clr, ic_body[3] + 30), grid)
-                                fx = _snap(cx_bar + sx * 20, grid)
-                                target_list.append(((fx, fy), [(cx_bar, y_hi), (cx_bar, fy), (fx, fy)]))
+                            for top_clr in (40, 50, 60, 70, 20, 30):
+                                fy = _ceil_grid(max(y_hi + top_clr, ic_body[3] + (30 if top_clr >= 40 else 20)), grid)
+                                for side_sign in (1, -1):
+                                    fx = _snap(cx_bar + sx * side_sign * 20, grid)
+                                    target_list.append(((fx, fy), [(cx_bar, y_hi), (cx_bar, fy), (fx, fy)]))
                         if fkind == "up" and (pref_dir == "down" or (not has_below and has_above)):
                             target_list = pref_cands if pref_dir == "down" else other_cands
-                            for bot_clr in (40, 50, 60, 70):
-                                fy = _floor_grid(min(y_lo - bot_clr, ic_body[1] - 30), grid)
-                                fx = _snap(cx_bar + sx * 20, grid)
-                                target_list.append(((fx, fy), [(cx_bar, y_lo), (cx_bar, fy), (fx, fy)]))
+                            for bot_clr in (40, 50, 60, 70, 20, 30):
+                                fy = _floor_grid(min(y_lo - bot_clr, ic_body[1] - (30 if bot_clr >= 40 else 20)), grid)
+                                for side_sign in (1, -1):
+                                    fx = _snap(cx_bar + sx * side_sign * 20, grid)
+                                    target_list.append(((fx, fy), [(cx_bar, y_lo), (cx_bar, fy), (fx, fy)]))
                         if (pref_dir == "up" and fkind == "up") or (fkind == "up" and not has_above and pref_dir != "down"):
                             target_list = pref_cands if pref_dir == "up" else other_cands
                             for step in (20, 30, 40, 50, 60):
@@ -2044,19 +2245,140 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                     draft.add_wire(rnet, fpts)
                     draft.add_flag(rnet, fx, fy, fkind)
 
+        # Merge contiguous same-rail pins on TOP/BOTTOM sides (sy != 0, e.g. TF-01A shield GND, SRV05-4)
+        if merge_rails and sy != 0 and sx == 0:
+            side_all_tb = sorted(
+                [p for p in pg.pin_order if pin_dirs[p] == sdir and not _is_nc(pg.pins[p].net)],
+                key=lambda p: pin_tips[p][0],
+            )
+            tb_clusters: list[tuple[str, list[str]]] = []
+            cur_net_tb: str | None = None
+            cur_list_tb: list[str] = []
+            for p in side_all_tb:
+                pnet = pg.pins[p].net
+                if p not in handled_pins and ctx.is_rail(pnet):
+                    if pnet == cur_net_tb:
+                        cur_list_tb.append(p)
+                    else:
+                        if cur_list_tb and cur_net_tb is not None:
+                            tb_clusters.append((cur_net_tb, cur_list_tb))
+                        cur_net_tb = pnet
+                        cur_list_tb = [p]
+                else:
+                    if cur_list_tb and cur_net_tb is not None:
+                        tb_clusters.append((cur_net_tb, cur_list_tb))
+                    cur_net_tb = None
+                    cur_list_tb = []
+            if cur_list_tb and cur_net_tb is not None:
+                tb_clusters.append((cur_net_tb, cur_list_tb))
+
+            for rnet, cpns in tb_clusters:
+                if len(cpns) < 2:
+                    continue
+                fkind = ctx.rail_flag_kind(rnet)
+                y_pin = pin_tips[cpns[0]][1]
+                xs_c = [pin_tips[p][0] for p in cpns]
+                x_lo, x_hi = min(xs_c), max(xs_c)
+                y_bar = _snap(y_pin + sy * 20, grid)
+                for p in cpns:
+                    pt = pin_tips[p]
+                    draft.add_wire(rnet, [pt, (pt[0], y_bar)])
+                    draft.wired_pins.add((ref, p))
+                    used_in_rail.add(p)
+                for xa, xb in zip(sorted(xs_c), sorted(xs_c)[1:], strict=False):
+                    draft.add_wire(rnet, [(xa, y_bar), (xb, y_bar)])
+                fx_mid = _snap(0.5 * (x_lo + x_hi), grid)
+                if (sy > 0 and fkind == "up") or (sy < 0 and fkind == "down"):
+                    fy_end = _snap(y_bar + sy * 20, grid)
+                    draft.add_wire(rnet, [(fx_mid, y_bar), (fx_mid, fy_end)])
+                    draft.add_flag(rnet, fx_mid, fy_end, fkind)
+                else:
+                    # Opposite flag direction (e.g. top-edge GND shield on TF-01A): step out sideways cleanly
+                    _attach_terminal(draft, ctx, rnet, (x_hi, y_bar), (1, 0), mode="flag", stub_len=20)
+
         # Remaining pins on this side (signal pins & unmerged rails)
-        for pn in pns_ordered:
-            if pn in used_in_rail:
-                continue
-            pnet = pg.pins[pn].net
-            tip = pin_tips[pn]
-            if ctx.is_rail(pnet):
-                _attach_terminal(draft, ctx, pnet, tip, sdir, mode="flag", stub_len=stub_len)
-                draft.wired_pins.add((ref, pn))
-            elif pnet in port_nets or ctx.needs_port(pnet):
+        if sy != 0 and sx == 0:
+            # Handle any remaining single-pin rails on this top/bottom edge first
+            tb_port_pins: list[str] = []
+            for pn in pns_ordered:
+                if pn in used_in_rail:
+                    continue
+                pnet = pg.pins[pn].net
+                tip = pin_tips[pn]
+                if ctx.is_rail(pnet):
+                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="flag", stub_len=stub_len)
+                    draft.wired_pins.add((ref, pn))
+                elif pnet in port_nets or ctx.needs_port(pnet):
+                    tb_port_pins.append(pn)
+
+            # Split-middle outer-to-inner staircase fanout for >= 2 top/bottom signal pins:
+            # left half fans left (outermost bends earliest), right half fans right -> zero crossings!
+            if len(tb_port_pins) >= 2:
+                mid = len(tb_port_pins) // 2
+                left_grp = tb_port_pins[:mid]
+                right_grp = list(reversed(tb_port_pins[mid:]))
+                groups_dir: list[tuple[list[str], int]] = [(left_grp, -1), (right_grp, 1)]
+                for grp, hdir in groups_dir:
+                    if not grp:
+                        continue
+                    base_x = (
+                        _floor_grid(min(ic_body[0], pin_tips[grp[0]][0]) - max(20, _snap(stub_len, grid)), grid)
+                        if hdir < 0
+                        else _ceil_grid(max(ic_body[2], pin_tips[grp[0]][0]) + max(20, _snap(stub_len, grid)), grid)
+                    )
+                    prev_vy: int | None = None
+                    for rank, pn in enumerate(grp):
+                        pnet = pg.pins[pn].net
+                        tx, ty = pin_tips[pn]
+                        pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
+                        min_step = 20 + rank * 20
+                        placed_stair = False
+                        for extra_step in range(0, 140, 10):
+                            vy = _snap(ty + sy * (min_step + extra_step), grid)
+                            if prev_vy is not None and sy * (vy - prev_vy) < 18:
+                                continue
+                            for x_shift in (0, 20, 40, 60, 80):
+                                px = _snap(base_x + hdir * x_shift, grid)
+                                if hdir * (px - tx) < 15:
+                                    px = _snap(tx + hdir * (20 + x_shift), grid)
+                                pts_st = [(tx, ty), (tx, vy), (px, vy)]
+                                if _port_slot_clear(draft, ctx.geoms, pnet, px, vy, (hdir, 0), pts_st):
+                                    draft.add_wire(pnet, pts_st)
+                                    draft.add_port(pnet, px, vy, pkind, (hdir, 0))
+                                    draft.wired_pins.add((ref, pn))
+                                    prev_vy = vy
+                                    placed_stair = True
+                                    break
+                            if placed_stair:
+                                break
+                        if not placed_stair:
+                            vy = _snap(ty + sy * min_step, grid)
+                            if prev_vy is not None and sy * (vy - prev_vy) < 20:
+                                vy = _snap(prev_vy + sy * 20, grid)
+                            px = base_x if hdir * (base_x - tx) >= 20 else _snap(tx + hdir * 30, grid)
+                            draft.add_wire(pnet, [(tx, ty), (tx, vy), (px, vy)])
+                            draft.add_port(pnet, px, vy, pkind, (hdir, 0))
+                            draft.wired_pins.add((ref, pn))
+                            prev_vy = vy
+            elif len(tb_port_pins) == 1:
+                pn = tb_port_pins[0]
+                pnet = pg.pins[pn].net
                 pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
-                _attach_terminal(draft, ctx, pnet, tip, sdir, mode="port", port_kind=pkind, stub_len=stub_len)
+                _attach_terminal(draft, ctx, pnet, pin_tips[pn], sdir, mode="port", port_kind=pkind, stub_len=stub_len)
                 draft.wired_pins.add((ref, pn))
+        else:
+            for pn in pns_ordered:
+                if pn in used_in_rail:
+                    continue
+                pnet = pg.pins[pn].net
+                tip = pin_tips[pn]
+                if ctx.is_rail(pnet):
+                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="flag", stub_len=stub_len)
+                    draft.wired_pins.add((ref, pn))
+                elif pnet in port_nets or ctx.needs_port(pnet):
+                    pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
+                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="port", port_kind=pkind, stub_len=stub_len)
+                    draft.wired_pins.add((ref, pn))
 
     return draft
 
@@ -2253,6 +2575,7 @@ def _apply_block_connects_and_extras(
             connected_pts: list[tuple[tuple[int | float, int | float], tuple[int, int]]] = [
                 (ordered[0][3], ordered[0][4])
             ]
+            conn_pts: list[tuple[int | float, int | float]] = [ordered[0][3]]
             for info in ordered[1:]:
                 nearest = min(
                     connected_pts,
@@ -2262,13 +2585,14 @@ def _apply_block_connects_and_extras(
                 draft.add_wire(net, pts)
                 draft.wired_pins.add((info[0], info[1]))
                 connected_pts.append((info[3], info[4]))
+                conn_pts.extend(pts)
             term_mode = str(conn.get("terminal", "none"))
             if term_mode != "none":
                 t_side = str(conn.get("terminal_side", "right")).lower()
                 t_dir = (1, 0) if t_side == "right" else (-1, 0)
                 t_pt = ordered[-1][3] if t_side == "right" else ordered[0][3]
-                # Start from the outermost vertex of this net in `t_dir` so port chevron never lands on our wire
-                net_pts = [pt for wnet, wpts in draft.wires if wnet == net for pt in wpts]
+                # Start from the outermost vertex of THIS connect island in `t_dir` (never another island's wire)
+                net_pts = conn_pts
                 if t_side == "right" and net_pts:
                     same_y = [p for p in net_pts if abs(p[1] - t_pt[1]) < 1e-4]
                     far_y = max(same_y, key=lambda p: p[0]) if same_y else t_pt
@@ -2585,6 +2909,7 @@ def _normalize_parts(raw_parts: list[dict[str, Any]], strict: bool) -> list[dict
     parts: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     bad_placeholders: list[str] = []
+    blank_discrete_boxes: list[str] = []
     for idx, p in enumerate(raw_parts):
         if not isinstance(p, dict):
             raise ValueError(f"parts[{idx}] must be an object")
@@ -2595,13 +2920,32 @@ def _normalize_parts(raw_parts: list[dict[str, Any]], strict: bool) -> list[dict
         if ref in seen_ids:
             raise ValueError(f"Duplicate part id: {ref!r}")
         seen_ids.add(ref)
+        is_syslib = bool(pc.get("ic") or pc.get("libraryRef"))
+        if _DISCRETE_2PIN_RE.match(ref) and not is_syslib:
+            sym = pc.get("symbol")
+            if isinstance(sym, dict) and not sym.get("raw"):
+                n_sym_pins = len(sym.get("pins") or []) or len(pc.get("pins") or {})
+                if n_sym_pins == 2:
+                    blank_discrete_boxes.append(f"{ref}({sym.get('name') or 'inline'})")
         if _PASSIVE_DISCRETE_RE.match(ref):
             val = str(pc.get("value") or "").strip()
-            if val.upper() in _GENERIC_PLACEHOLDERS:
-                bad_placeholders.append(f"{ref}={val!r}")
+            if is_syslib:
+                if val and val.upper() in _GENERIC_PLACEHOLDERS:
+                    bad_placeholders.append(f"{ref}={val!r}")
+                elif val:
+                    pc["displayValue"] = True
             else:
-                pc["displayValue"] = True
+                if val.upper() in _GENERIC_PLACEHOLDERS:
+                    bad_placeholders.append(f"{ref}={val!r}")
+                else:
+                    pc["displayValue"] = True
         parts.append(pc)
+    if strict and blank_discrete_boxes:
+        raise ValueError(
+            f"Unstandardized inline blank box on 2-pin discrete part(s) (G_SCH17): "
+            f"{', '.join(blank_discrete_boxes)}. Use real SYS_LIB (`ic`+`lcsc`+`--live`) "
+            f"or standard discrete presets (FUSE/DIODE/LED/SWITCH/RES/CAP/IND)."
+        )
     if strict and bad_placeholders:
         raise ValueError(
             f"Generic placeholder or empty value on passive/discrete part(s) (G_SCH16): "
