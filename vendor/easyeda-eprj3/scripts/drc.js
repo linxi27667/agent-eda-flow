@@ -101,6 +101,41 @@ function main() {
         }
       } catch {}
     }
+    // Honor native EasyEDA Pro V4 RULE records written into the .epcb2 (e.g., 6-12L fab_rules)
+    // when neither --design nor board-plan.json overrides them.
+    try {
+      for (const line of E.readLines(file)) {
+        const rec = E.parseRecord(line);
+        if (!rec || rec.type !== 'RULE' || !rec.body || !rec.body.ruleContext) continue;
+        const rkey = rec.id || '';
+        const rctx = rec.body.ruleContext;
+        if (rules.minTrack === undefined && rkey.includes('"TRACK"') && rctx.track && Array.isArray(rctx.track.content)) {
+          const mins = rctx.track.content
+            .map((it) => (it && typeof it.stroMin === 'number' && it.stroMin > 0 ? it.stroMin : null))
+            .filter((v) => v !== null);
+          if (mins.length) rules.minTrack = Math.min(...mins);
+        } else if (rules.clearance === undefined && rkey.includes('"SAFE"') && Array.isArray(rctx.safeSpacing)) {
+          const vals = [];
+          for (const ss of rctx.safeSpacing) {
+            if (!ss || !Array.isArray(ss.content)) continue;
+            for (const row of ss.content) {
+              if (!Array.isArray(row)) continue;
+              for (const v of row) {
+                if (typeof v === 'number' && v > 0 && v <= 10.5) vals.push(v);
+              }
+            }
+          }
+          if (vals.length) rules.clearance = Math.min(...vals);
+        } else if (rkey.includes('"RADIUS"')) {
+          if (rules.minDrill === undefined && typeof rctx.minInner === 'number' && rctx.minInner > 0) {
+            rules.minDrill = Number((rctx.minInner * 2).toFixed(4));
+          }
+          if (rules.minRing === undefined && typeof rctx.minRadius === 'number' && typeof rctx.minInner === 'number' && rctx.minRadius > rctx.minInner) {
+            rules.minRing = Number((rctx.minRadius - rctx.minInner).toFixed(4));
+          }
+        }
+      }
+    } catch {}
     const specPath = path.join(path.resolve(opts.dir), 'agent_sch_spec.json');
     if (fs.existsSync(specPath)) {
       try {
