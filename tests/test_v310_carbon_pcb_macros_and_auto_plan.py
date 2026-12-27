@@ -5,22 +5,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent_eda_flow.board_plan import load_board_plan
 from agent_eda_flow.eprj3_parser import (
     ParsedPcb,
     PcbComponent,
     PcbPad,
-    load_project_docs,
     parse_container_text,
-    parse_pcb_from_docs,
 )
 from agent_eda_flow.pcb_macros import (
     classify_relay_pads,
     collect_true_hv_nets_and_refs,
-    score_pcb_layout,
-    synthesize_carbon_board_plan,
 )
-from agent_eda_flow.pcb_placer import run_keepout_gen_file, run_pcb_place_file
 from agent_eda_flow.pcb_writer import (
     CutoutSlotSpec,
     PcbPatch,
@@ -113,70 +107,6 @@ def test_v310_pcb_writer_deduplicates_locked_auto_keepouts_and_slots() -> None:
     slots = [body for _, kind, body in recs.values() if kind == "FILL" and body.get("layerId") == 12]
     assert sorted(r["name"] for r in regions) == ["USER_CUSTOM_ZONE", "XTAL_AN2867_L1_X1"]
     assert len(slots) == 1 and slots[0]["name"] == "HV_SLOT_MAIN"
-
-
-def test_v310_carbon_hierarchical_layout_auto_plan_and_idempotent_keepouts(tmp_path: Path) -> None:
-    """Multi-module industrial board reaches CARBON layout_score >= 92 with HV slots, 0 overlap & valid --auto-plan."""
-    board_dir = tmp_path / "ind_v31_carbon"
-    spec = {
-        "schema": "agent-eda-flow/sch-spec/v1",
-        "board_name": "IndCtrl_V31_Test",
-        "preset": "carbon-a3",
-        "board": {"width_mil": 6200, "height_mil": 4600, "layers": 4, "stackup": "JLC04161H-7628"},
-        "sheets": ["01_Power", "02_MCU", "03_DI_DO_RLY"],
-        "block_instances": [
-            {"block_id": "ind.power.24v_surge_entry", "sheet": 1, "port_bindings": {"PROTECTED_24V": "VDD24V"}},
-            {"block_id": "ind.power.buck_24v_5v_tps54360", "sheet": 1, "port_bindings": {"VIN_24V": "VDD24V", "VOUT_5V": "VCC5V"}},
-            {"block_id": "ind.power.ldo_5v_3v3_1a_tlv1117lv", "sheet": 1, "port_bindings": {"VIN_5V": "VCC5V", "VOUT_3V3": "VDD3V3"}},
-            {
-                "block_id": "mcu.stm32h750vbt6_core_qspi",
-                "sheet": 2,
-                "unused_ports_nc": True,
-                "pin_overrides": {
-                    "STM32H750VBT6": {
-                        "81": "MCU_DI0",
-                        "82": "MCU_DI1",
-                        "83": "MCU_DI2",
-                        "84": "MCU_DI3",
-                        "86": "MCU_RELAY0_EN",
-                        "87": "MCU_RELAY1_EN",
-                    }
-                },
-            },
-            {"block_id": "ind.io.di_24v_opto_el357n", "instance": 0, "sheet": 3, "port_bindings": {"MCU_DI": "MCU_DI0"}},
-            {"block_id": "ind.io.di_24v_opto_el357n", "instance": 1, "sheet": 3, "port_bindings": {"MCU_DI": "MCU_DI1"}},
-            {"block_id": "ind.io.di_24v_opto_el357n", "instance": 2, "sheet": 3, "port_bindings": {"MCU_DI": "MCU_DI2"}},
-            {"block_id": "ind.io.di_24v_opto_el357n", "instance": 3, "sheet": 3, "port_bindings": {"MCU_DI": "MCU_DI3"}},
-            {"block_id": "ind.io.relay_220vac_uln2003", "instance": 0, "sheet": 3},
-            {"block_id": "ind.io.relay_220vac_uln2003", "instance": 1, "sheet": 3},
-        ],
-    }
-    sb = build_schematic_from_spec(spec, board_dir, use_client_lib=False)
-    assert sb["ok"] is True
-
-    # Auto-plan + compact resize succeeds with 0 overlap, 0 offboard, HV milled slots & CARBON layout score!
-    pl = run_pcb_place_file(board_dir, seed=1, auto_resize_board=True, auto_plan=True)
-    assert pl["ok"] is True, pl
-    assert pl["layout_failures"] == []
-    assert pl["violated_proximity"] == []
-    assert Path(pl["auto_board_plan_path"]).is_file()
-    bp = load_board_plan(Path(pl["auto_board_plan_path"]))
-    assert len(bp.anchors) >= 3 and len(bp.proximity) >= 1
-
-    sc = pl["layout_score"]
-    assert sc["grade"] == "CARBON" and sc["score"] >= 92, sc
-    assert sc["overlaps"] == 0 and sc["offboard"] == 0
-    assert sc["hv_slots"] >= 1
-
-    # Re-running keepout-gen must be 100% idempotent (zero region duplication!)
-    pcb_after_place = parse_pcb_from_docs(load_project_docs(board_dir))
-    reg_before = len(pcb_after_place.regions)
-    ko = run_keepout_gen_file(board_dir)
-    assert ko["ok"] is True
-    pcb_after_ko = parse_pcb_from_docs(load_project_docs(board_dir))
-    assert len(pcb_after_ko.regions) == reg_before
-    assert score_pcb_layout(pcb_after_ko)["score"] >= 92
-    assert len(synthesize_carbon_board_plan(pcb_after_ko)["anchors"]) >= 3
 
 
 def test_v310_quality_gate_pcb_pin_net_accepts_strict_client_autonet_bijection(tmp_path: Path) -> None:

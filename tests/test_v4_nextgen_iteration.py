@@ -63,7 +63,7 @@ def _make_session(tmp_path: Path, transport=None, tool_executor=None, copilot_mo
 
 
 def test_dual_mode_prompt_tools_and_compact_feedback(tmp_path: Path) -> None:
-    assert len(MCP_TOOLS) == 53
+    assert len(MCP_TOOLS) == 45
     p_free = build_system_prompt("requirements", "Demo", 1, 2, copilot_mode="free")
     p_strict = build_system_prompt("requirements", "Demo", 1, 2, copilot_mode="strict")
     assert "薄编排" in p_free
@@ -81,7 +81,6 @@ def test_dual_mode_prompt_tools_and_compact_feedback(tmp_path: Path) -> None:
         "eda_sch_build",
         "eda_sch_audit",
         "eda_ground_stitch",
-        "eda_pcb_silk_align",
         "eda_client_verify",
         "eda_client_project",
         "eda_blocks_list",

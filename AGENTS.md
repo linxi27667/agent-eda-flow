@@ -23,10 +23,10 @@ Start with [the short drawing guide](docs/AGENT_DRAWING.md) and the user's actua
 
 | Layer | Key Modules |
 | :--- | :--- |
-| **CLI / MCP / Runtime** | `cli.py`, `mcp_server.py` (`53` tools), `agent_runtime.py`, `studio_*`, `mcp_installer.py` |
+| **CLI / MCP / Runtime** | `cli.py`, `mcp_server.py` (`45` tools), `agent_runtime.py`, `studio_*`, `mcp_installer.py` |
 | **Prep & Catalog** | `workflow_compiler.py`, `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` |
 | **Schematic** | `manual_design.py`, `signal_trace.py`, `sch_builder.py`, `sch_topology_layout.py`, `carbon_decomposer.py`, `carbon_topologies.py`, `sch_engine.py`, `power_graph.py`, `blocks.py`, `module_contracts.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `spice_verify.py` |
-| **Layout & Routing** | `board_plan.py`, `pin_swap.py`, `pcb_placer.py`, `pcb_macros.py`, `pcb_router.py`, `bga_fanout.py`, `hs_router.py`, `river_router.py`, `master_rules.py`, `specctra_dsn.py`, `pcb_inspector.py` |
+| **PCB Authoring & Metrics** | `manual_design.py`, `signal_trace.py`, `board_plan.py`, `pcb_macros.py`, `pcb_metrics.py`, `board_views.py`, `master_rules.py`, `pcb_inspector.py` |
 | **Audit & Sign-Off** | `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `artwork_lvs.py`, `copper_geometry.py`, `quality_gate.py`, `provenance.py`, `native_board.py`, `diff_engine.py`, `lens.py`, `ibom.py`, `handoff.py`, `showcase.py` |
 | **Core I/O & Ext** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py`, `extension/`, `scripts/build_extension.py` |
 
@@ -38,7 +38,7 @@ For manual-only development, run `python -m pytest tests/test_manual_design.py` 
 uv run ruff check src tests evals scripts
 uv run python scripts/build_extension.py
 node scripts/check-ui-slop.cjs --offline-strict extension/iframe
-uv run python -c "from agent_eda_flow import mcp_server; assert len(mcp_server.TOOLS) == 53"
+uv run python -c "from agent_eda_flow import mcp_server; assert len(mcp_server.TOOLS) == 45"
 uv run pytest -q
 ```
 

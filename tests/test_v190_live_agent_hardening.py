@@ -12,22 +12,7 @@ from typing import Any
 
 import pytest
 
-from agent_eda_flow import __version__ as PKG_VERSION
-from agent_eda_flow.board_plan import load_board_plan
-from agent_eda_flow.eprj3_parser import load_project_docs, parse_pcb_from_docs
-from agent_eda_flow.mcp_server import dispatch_tool
 from agent_eda_flow.mcu_pinmux_validator import validate_mcu_and_board_pinmux
-from agent_eda_flow.pcb_placer import (
-    _exact_comp_bbox,
-    auto_place_pcb,
-    run_pcb_place_file,
-    run_pcb_silk_file,
-)
-from agent_eda_flow.pcb_router import (
-    run_pcb_pour_file,
-    run_pcb_route_file,
-    synthesize_post_route_fanout_and_pours,
-)
 from agent_eda_flow.sch_builder import (
     SPEC_FILENAME,
     _normalize_rename_nets,
@@ -36,8 +21,7 @@ from agent_eda_flow.sch_builder import (
     build_schematic_from_spec,
     patch_schematic_project,
 )
-from agent_eda_flow.tapeout_signoff import run_tapeout_signoff_file
-from agent_eda_flow.workflow_compiler import compile_board_architecture, evaluate_workflow_gates
+from agent_eda_flow.workflow_compiler import evaluate_workflow_gates
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CASE1_DIR = REPO_ROOT / "examples" / "case1-555-typec-breath-led" / "board_eprj3"
@@ -150,69 +134,6 @@ def test_normalize_rewire_pins_and_multisheet_reconstruction(tmp_path: Path) -> 
     assert sheet_map == {"R1": 1, "R2": 2}
 
 
-def test_t6_6phase_board_plan_closure(tmp_path: Path) -> None:
-    plan_p = tmp_path / "board-plan.json"
-    out_p = tmp_path / "t6_closed"
-    dispatch_tool("eda_plan_init", {"project_path": str(CASE1_DIR), "out_plan_path": str(plan_p)})
-    bp = load_board_plan(plan_p)
-
-    run_pcb_place_file(CASE1_DIR, out_path=out_p, board_plan=bp)
-    rt = run_pcb_route_file(out_p, engine="builtin", board_plan=bp)
-    assert rt["routing_completion_pct"] == 100.0
-    assert rt["ok"] is True
-
-    run_pcb_silk_file(out_p, style="on-body-tight")
-    run_pcb_pour_file(out_p)
-    so = run_tapeout_signoff_file(out_p)
-    assert so["verdict"] == "PASS"
-    assert so["passed"] is True
-    assert so["provenance"]["artifact_version"] == PKG_VERSION or so["provenance"]["fresh"] is True
-
-
-def test_anchor_filter_and_zero_overlap_placer(tmp_path: Path) -> None:
-    arch1 = compile_board_architecture(CASE1_DIR)
-    assert [a["ref"] for a in arch1["starter_board_plan"]["anchors"]] == ["J1"]
-
-    # Build a synthetic multi-connector board whose initial grid sits deep inside interior (>350 mil from edges)
-    proj_dir = tmp_path / "AnchorGrid"
-    spec = {
-        "board_name": "AnchorGrid",
-        "board": {"width_mil": 3000, "height_mil": 2200, "layers": 4, "stackup": "JLC04161H-7628"},
-        "sheets": ["01_IO"],
-        "block_instances": [
-            {"block_id": "ind.io.di_24v_opto_el357n", "sheet": 1, "instance": 1},
-            {"block_id": "ind.io.do_24v_highside_pmos", "sheet": 1, "instance": 1},
-        ],
-        "parts": [
-            {"id": "CN2", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "sheet": 1, "pins": {"1": "VDD24V", "2": "FIELD_IN_1"}},
-            {"id": "CN3", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "sheet": 1, "pins": {"1": "LOAD_OUT_1", "2": "GND"}},
-            {"id": "CN4", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "sheet": 1, "pins": {"1": "VDD24V", "2": "GND"}},
-            {"id": "CN5", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "sheet": 1, "pins": {"1": "VDD3V3", "2": "MCU_DI_1"}},
-        ],
-    }
-    build_schematic_from_spec(spec, proj_dir, auto_hydrate=False)
-    arch = compile_board_architecture(proj_dir)
-    assert arch["starter_board_plan"]["anchors"] == []
-
-    pcb = parse_pcb_from_docs(load_project_docs(proj_dir), pcb_title="WrongTitleFallback")
-    assert pcb.title == "PCB1"
-
-    bp_p = tmp_path / "bp.json"
-    bp_p.write_text(json.dumps(arch["starter_board_plan"]), encoding="utf-8")
-    res = auto_place_pcb(pcb, seed=42, board_plan=load_board_plan(bp_p))
-    pls = res["placements"]
-    refs = sorted(pls)
-    for i in range(len(refs)):
-        b1 = _exact_comp_bbox(pcb.components[refs[i]], pls[refs[i]].x, pls[refs[i]].y, pls[refs[i]].angle)
-        for j in range(i + 1, len(refs)):
-            if pls[refs[i]].layer_id != pls[refs[j]].layer_id:
-                continue
-            b2 = _exact_comp_bbox(pcb.components[refs[j]], pls[refs[j]].x, pls[refs[j]].y, pls[refs[j]].angle)
-            ox = min(b1[2], b2[2]) - max(b1[0], b2[0])
-            oy = min(b1[3], b2[3]) - max(b1[1], b2[1])
-            assert not (ox > 0.0 and oy > 0.0), f"Overlap between {refs[i]} and {refs[j]}"
-
-
 def test_workflow_check_flags_pinmux_error_in_s1(tmp_path: Path) -> None:
     proj_dir = tmp_path / "BadPinMuxBoard"
     spec = {
@@ -272,152 +193,6 @@ def test_openai_sse_stream_reassembly(monkeypatch: pytest.MonkeyPatch) -> None:
     assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"project_path": "demo"}
     assert msg["tool_calls"][1]["function"]["name"] == "eda_calc_impedance"
     assert json.loads(msg["tool_calls"][1]["function"]["arguments"]) == {"target_ohm": 50}
-
-
-def test_hybrid_engine_uses_autorouter_info_dataclass(tmp_path: Path) -> None:
-    work = tmp_path / "case1_copy"
-    shutil.copytree(CASE1_DIR, work)
-    for forbidden_engine in ("hybrid", "freerouting", "client"):
-        with pytest.raises(ValueError, match="EXTERNAL_AUTOROUTER_FORBIDDEN"):
-            run_pcb_route_file(work, engine=forbidden_engine, grid_mil=15.0)
-    res = run_pcb_route_file(work, engine="builtin", grid_mil=15.0)
-    assert res["ok"] is True
-    assert res["routing_completion_pct"] == 100.0
-
-
-def test_4layer_starter_plan_enables_plane_fanout_and_pours(tmp_path: Path) -> None:
-    proj_dir = tmp_path / "FourL_Starter"
-    spec = {
-        "board_name": "FourL_Starter",
-        "board": {"width_mil": 2600, "height_mil": 1800, "layers": 4, "stackup": "JLC04161H-7628"},
-        "sheets": ["01_Power_IO"],
-        "block_instances": [
-            {"block_id": "ind.power.buck_24v_5v_tps54360", "sheet": 1, "instance": 1},
-            {"block_id": "ind.power.ldo_5v_3v3_cmos", "sheet": 1, "instance": 1},
-        ],
-        "parts": [
-            {"id": "CN1", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "sheet": 1, "pins": {"1": "VDD24V", "2": "GND"}},
-            {"id": "CN2", "mpn": "WJ2EDGVC-5.08-02P-14-00A", "lcsc": "C8445", "sheet": 1, "pins": {"1": "VDD3V3", "2": "GND"}},
-        ],
-    }
-    build_schematic_from_spec(spec, proj_dir, auto_hydrate=False)
-    arch = compile_board_architecture(proj_dir)
-    bp_p = tmp_path / "bp.json"
-    bp_p.write_text(json.dumps(arch["starter_board_plan"]), encoding="utf-8")
-    bp = load_board_plan(bp_p)
-
-    out_dir = tmp_path / "routed_4l"
-    run_pcb_place_file(proj_dir, out_path=out_dir, board_plan=bp, auto_resize_board=True)
-    rt = run_pcb_route_file(out_dir, engine="builtin", board_plan=bp, stackup_code="JLC04161H-7628")
-    assert rt["ok"] is True
-    assert rt["routing_completion_pct"] == 100.0
-    assert (rt.get("post_route_fanout_and_pours") or {}).get("pour_zones_created", 0) >= 2
-
-
-def test_footprint_embedded_vias_parsed_and_deduplicated_in_ep_fanout(tmp_path: Path) -> None:
-    lines_with_vias = [
-        '{"type":"DOCHEAD","ticket":1,"id":"DOCHEAD"}||{"docType":"FOOTPRINT","uuid":"fp_with_ep_vias","client":"1"}|',
-        '{"type":"META","ticket":2,"id":"META"}||{"title":"SOIC-8_EP_VIAS"}|',
-        '{"type":"PAD","ticket":3,"id":"e29"}||{"num":"9","layerId":1,"centerX":0,"centerY":0,"defaultPad":{"width":78.7,"height":78.7},"padAngle":0}|',
-        '{"type":"VIA","ticket":4,"id":"e36"}||{"centerX":19.69,"centerY":19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"VIA","ticket":5,"id":"e37"}||{"centerX":-19.69,"centerY":19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"VIA","ticket":6,"id":"e38"}||{"centerX":19.69,"centerY":-19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"VIA","ticket":7,"id":"e39"}||{"centerX":-19.69,"centerY":-19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"DOCHEAD","ticket":10,"id":"DOCHEAD"}||{"docType":"FOOTPRINT","uuid":"fp_no_ep_vias","client":"1"}|',
-        '{"type":"META","ticket":11,"id":"META"}||{"title":"SOIC-8_EP_BARE"}|',
-        '{"type":"PAD","ticket":12,"id":"e29"}||{"num":"9","layerId":1,"centerX":0,"centerY":0,"defaultPad":{"width":78.7,"height":78.7},"padAngle":0}|',
-        '{"type":"DOCHEAD","ticket":20,"id":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb1","client":"1"}|',
-        '{"type":"META","ticket":21,"id":"META"}||{"title":"PCB1"}|',
-        '{"type":"LAYER","ticket":22,"id":"L1"}||{"layerId":1,"use":true}|',
-        '{"type":"LAYER","ticket":23,"id":"L2"}||{"layerId":2,"use":true}|',
-        '{"type":"POLY","ticket":24,"id":"OUT"}||{"layerId":11,"polyType":"BOARD_OUTLINE","path":["R",0,1200,1600,1200]}|',
-        '{"type":"COMPONENT","ticket":30,"id":"c_u1"}||{"layerId":1,"x":500,"y":600,"angle":180}|',
-        '{"type":"ATTR","ticket":31,"id":"a1"}||{"parentId":"c_u1","key":"Designator","value":"U1"}|',
-        '{"type":"ATTR","ticket":32,"id":"a2"}||{"parentId":"c_u1","key":"Footprint","value":"fp_with_ep_vias"}|',
-        '{"type":"PAD_NET","ticket":33,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"9\\",\\"e29\\"]"}||{"padNet":"GND"}|',
-        '{"type":"PAD_NET","ticket":34,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"e36\\",\\"e36\\"]"}||{"padNet":"GND"}|',
-        '{"type":"COMPONENT","ticket":40,"id":"c_u2"}||{"layerId":1,"x":1100,"y":600,"angle":0}|',
-        '{"type":"ATTR","ticket":41,"id":"a3"}||{"parentId":"c_u2","key":"Designator","value":"U2"}|',
-        '{"type":"ATTR","ticket":42,"id":"a4"}||{"parentId":"c_u2","key":"Footprint","value":"fp_no_ep_vias"}|',
-        '{"type":"PAD_NET","ticket":43,"id":"[\\"PAD_NET\\",\\"c_u2\\",\\"9\\",\\"e29\\"]"}||{"padNet":"GND"}|',
-    ]
-    u1_path = tmp_path / "with_vias.epcb2"
-    u1_path.write_text("\n".join(lines_with_vias[:19]), encoding="utf-8")
-    pcb_u1 = parse_pcb_from_docs(load_project_docs(u1_path))
-    assert len(pcb_u1.footprint_vias) == 4
-    assert len(pcb_u1.vias) == 0
-    coords_u1 = sorted((round(v.x, 2), round(v.y, 2)) for v in pcb_u1.footprint_vias)
-    assert coords_u1 == [(480.31, 580.32), (480.31, 619.68), (519.69, 580.32), (519.69, 619.68)]
-    fan_u1 = synthesize_post_route_fanout_and_pours(pcb_u1)
-    assert fan_u1["stats"]["ep_thermal_vias_added"] == 0
-
-    u2_path = tmp_path / "without_vias.epcb2"
-    u2_lines = lines_with_vias[7:15] + lines_with_vias[19:]
-    u2_path.write_text("\n".join(u2_lines), encoding="utf-8")
-    pcb_u2 = parse_pcb_from_docs(load_project_docs(u2_path))
-    assert len(pcb_u2.footprint_vias) == 0
-    fan_u2 = synthesize_post_route_fanout_and_pours(pcb_u2)
-    assert fan_u2["stats"]["ep_thermal_vias_added"] == 4
-
-
-def test_router_avoids_footprint_embedded_vias_on_bottom_layer(tmp_path: Path) -> None:
-    import math
-
-    from agent_eda_flow.pcb_router import route_pcb_builtin
-
-    def _seg_pt(ax: float, ay: float, bx: float, by: float, px: float, py: float) -> float:
-        vx, vy = bx - ax, by - ay
-        wx, wy = px - ax, py - ay
-        den = vx * vx + vy * vy
-        t = 0.0 if den <= 1e-12 else max(0.0, min(1.0, (wx * vx + wy * vy) / den))
-        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
-
-    # U1 is centered directly between two bottom-layer (layerId=2) VDD24V pads so the straight line crosses U1's EP footprint vias
-    lines = [
-        '{"type":"DOCHEAD","ticket":1,"id":"DOCHEAD"}||{"docType":"FOOTPRINT","uuid":"fp_ep","client":"1"}|',
-        '{"type":"META","ticket":2,"id":"META"}||{"title":"SOIC-8_EP"}|',
-        '{"type":"PAD","ticket":3,"id":"e29"}||{"num":"9","layerId":1,"centerX":0,"centerY":0,"defaultPad":{"width":78.7,"height":78.7},"padAngle":0}|',
-        '{"type":"VIA","ticket":4,"id":"e36"}||{"centerX":19.69,"centerY":19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"VIA","ticket":5,"id":"e37"}||{"centerX":-19.69,"centerY":19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"VIA","ticket":6,"id":"e38"}||{"centerX":19.69,"centerY":-19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"VIA","ticket":7,"id":"e39"}||{"centerX":-19.69,"centerY":-19.68,"holeDiameter":12,"viaDiameter":24}|',
-        '{"type":"DOCHEAD","ticket":10,"id":"DOCHEAD"}||{"docType":"FOOTPRINT","uuid":"fp_pad","client":"1"}|',
-        '{"type":"META","ticket":11,"id":"META"}||{"title":"SMD_BOT"}|',
-        '{"type":"PAD","ticket":12,"id":"p1"}||{"num":"1","layerId":2,"centerX":0,"centerY":0,"defaultPad":{"width":40,"height":40},"padAngle":0}|',
-        '{"type":"DOCHEAD","ticket":20,"id":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb1","client":"1"}|',
-        '{"type":"META","ticket":21,"id":"META"}||{"title":"PCB1"}|',
-        '{"type":"LAYER","ticket":22,"id":"L1"}||{"layerId":1,"use":true}|',
-        '{"type":"LAYER","ticket":23,"id":"L2"}||{"layerId":2,"use":true}|',
-        '{"type":"POLY","ticket":24,"id":"OUT"}||{"layerId":11,"polyType":"BOARD_OUTLINE","path":["R",0,1200,1600,1200]}|',
-        '{"type":"COMPONENT","ticket":30,"id":"c_u1"}||{"layerId":1,"x":800,"y":600,"angle":0}|',
-        '{"type":"ATTR","ticket":31,"id":"a1"}||{"parentId":"c_u1","key":"Designator","value":"U1"}|',
-        '{"type":"ATTR","ticket":32,"id":"a2"}||{"parentId":"c_u1","key":"Footprint","value":"fp_ep"}|',
-        '{"type":"PAD_NET","ticket":33,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"9\\",\\"e29\\"]"}||{"padNet":"GND"}|',
-        '{"type":"PAD_NET","ticket":34,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"e36\\",\\"e36\\"]"}||{"padNet":"GND"}|',
-        '{"type":"PAD_NET","ticket":35,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"e37\\",\\"e37\\"]"}||{"padNet":"GND"}|',
-        '{"type":"PAD_NET","ticket":36,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"e38\\",\\"e38\\"]"}||{"padNet":"GND"}|',
-        '{"type":"PAD_NET","ticket":37,"id":"[\\"PAD_NET\\",\\"c_u1\\",\\"e39\\",\\"e39\\"]"}||{"padNet":"GND"}|',
-        '{"type":"COMPONENT","ticket":40,"id":"c_p1"}||{"layerId":1,"x":400,"y":600,"angle":0}|',
-        '{"type":"ATTR","ticket":41,"id":"a3"}||{"parentId":"c_p1","key":"Designator","value":"TP1"}|',
-        '{"type":"ATTR","ticket":42,"id":"a4"}||{"parentId":"c_p1","key":"Footprint","value":"fp_pad"}|',
-        '{"type":"PAD_NET","ticket":43,"id":"[\\"PAD_NET\\",\\"c_p1\\",\\"1\\",\\"p1\\"]"}||{"padNet":"VDD24V"}|',
-        '{"type":"COMPONENT","ticket":50,"id":"c_p2"}||{"layerId":1,"x":1200,"y":600,"angle":0}|',
-        '{"type":"ATTR","ticket":51,"id":"a5"}||{"parentId":"c_p2","key":"Designator","value":"TP2"}|',
-        '{"type":"ATTR","ticket":52,"id":"a6"}||{"parentId":"c_p2","key":"Footprint","value":"fp_pad"}|',
-        '{"type":"PAD_NET","ticket":53,"id":"[\\"PAD_NET\\",\\"c_p2\\",\\"1\\",\\"p1\\"]"}||{"padNet":"VDD24V"}|',
-    ]
-    epcb_path = tmp_path / "route_fp_via.epcb2"
-    epcb_path.write_text("\n".join(lines), encoding="utf-8")
-    pcb = parse_pcb_from_docs(load_project_docs(epcb_path))
-    assert len(pcb.footprint_vias) == 4
-    res = route_pcb_builtin(pcb, grid_mil=15.0)
-    assert res["unrouted"] == []
-    vdd_tracks = [t for t in res["tracks"] if t.net == "VDD24V"]
-    assert len(vdd_tracks) >= 1
-    for trk in vdd_tracks:
-        for fv in pcb.footprint_vias:
-            d = _seg_pt(trk.x1, trk.y1, trk.x2, trk.y2, fv.x, fv.y)
-            assert d >= trk.width / 2.0 + fv.via_d / 2.0 + 6.0, f"Track grazed footprint via {fv.via_id}: d={d}"
 
 
 def test_normalize_exported_screenshots_unpacks_zip_wrapped_png(tmp_path: Path) -> None:
@@ -507,5 +282,3 @@ def test_showcase_multi_board_gallery_and_cleanroom_sanitization(tmp_path: Path)
     assert "DS_V41_MiniPLC_v190_ZeroDRC" in html_txt
     manifest = json.loads((out_site / "showcase_manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["gallery"]) == 1
-
-

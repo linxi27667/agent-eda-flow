@@ -13,7 +13,6 @@ Offline / CI Determinism Guarantee:
 from __future__ import annotations
 
 import base64
-import copy
 import csv
 import io
 import json
@@ -3760,130 +3759,43 @@ def _run_post_rebuild_island_pruning_pass(
     *,
     run_pcb_drc: bool = False,
 ) -> dict[str, Any]:
-    """Inspect EasyEDA-rebuilt `POURED` outer islands and run one surgical stitch/mask + rebuild pass if dead islands remain."""
+    """Read-only P17 check on EasyEDA-rebuilt outer copper islands (legacy auto-pruning solver removed)."""
     from .eprj3_parser import load_project_docs, parse_pcb_from_docs
     from .pcb_audit import _classify_p17_poured_islands
-    from .pcb_router import synthesize_post_route_fanout_and_pours
-    from .pcb_writer import PcbPatch, PourSpec, write_pcb_patch
 
+    del run_pcb_drc  # Auto-mutation pass removed per docs/PLUGIN_AND_BASE_CHARTER.md
     pdir = project_dir.resolve()
     pcb = parse_pcb_from_docs(load_project_docs(pdir))
-    p17_before = _classify_p17_poured_islands(pcb)
-    dead_outer_before = sum(
+    p17 = _classify_p17_poured_islands(pcb)
+    dead_outer = sum(
         int(rec["dead_islands"])
-        for rec in p17_before["by_layer"].values()
+        for rec in p17["by_layer"].values()
         if int(rec["layer_id"]) in {1, 2}
     )
-    unstitched_outer_before = sum(
+    unstitched_outer = sum(
         int(rec["unstitched_zero_via"])
-        for rec in p17_before["by_layer"].values()
+        for rec in p17["by_layer"].values()
         if int(rec["layer_id"]) in {1, 2}
     )
-
-    if dead_outer_before <= 0:
-        return {
-            "ok": True,
-            "triggered": False,
-            "dead_outer_islands_before": 0,
-            "unstitched_outer_islands_before": unstitched_outer_before,
-            "micro_dots_ignored": int(p17_before["micro_dots_ignored_total"]),
-            "stitch_vias_added": 0,
-            "cleanup_regions_added": 0,
-            "dead_outer_islands_after": 0,
-            "p17_errors_after": int(p17_before["p17_error_count"]),
-            "p17_passed": int(p17_before["p17_error_count"]) == 0,
-        }
-
-    outer_lids = {int(pr.layer_id) for pr in pcb.pours if int(pr.layer_id) in {1, 2}}
-    if outer_lids == {1, 2} or not outer_lids:
-        outer_mode = "both"
-    elif outer_lids == {1}:
-        outer_mode = "top-only"
-    else:
-        outer_mode = "bottom-only"
-
-    existing_pours = [
-        PourSpec(
-            net=pr.net,
-            layer_id=int(pr.layer_id),
-            polygon=list(pr.polygon),
-            name=pr.name,
-            order=int(pr.order),
-            fineness=int(pr.fineness),
-            keep_island=bool(pr.keep_island),
-            force_rect=(len(pr.polygon) <= 5),
+    return {
+        "ok": dead_outer == 0,
+        "triggered": False,
+        "auto_pruning_removed": True,
+        "dead_outer_islands_before": dead_outer,
+        "unstitched_outer_islands_before": unstitched_outer,
+        "micro_dots_ignored": int(p17["micro_dots_ignored_total"]),
+        "stitch_vias_added": 0,
+        "cleanup_regions_added": 0,
+        "dead_outer_islands_after": dead_outer,
+        "p17_errors_after": int(p17["p17_error_count"]),
+        "p17_passed": int(p17["p17_error_count"]) == 0,
+        "note": (
+            "Read-only P17 inspection only; legacy auto-pour pruning was physically removed. "
+            "Use `draw-pcb` with explicit vias or regions to resolve dead outer islands."
         )
-        for pr in pcb.pours
-    ]
-
-    # Restrict pruning pass strictly to genuine (>= 30 mil^2) rebuilt outer-layer islands
-    pcb_prune = copy.copy(pcb)
-    pcb_prune.poured_islands = [
-        isl
-        for isl in getattr(pcb, "poured_islands", ())
-        if int(isl.layer_id) in {1, 2} and float(isl.area_sq_mil) >= 30.0
-    ]
-
-    prune_res = synthesize_post_route_fanout_and_pours(
-        pcb_prune,
-        include_plane_fanout=False,
-        include_perimeter_stitch=False,
-        include_interior_stitch=False,
-        include_pours=True,
-        outer_layer_gnd_pour=outer_mode,
-        custom_pours=existing_pours or None,
-    )
-    new_vias = list(prune_res.get("fanout_vias") or ())
-    new_tracks = list(prune_res.get("fanout_tracks") or ())
-    new_regions = list(prune_res.get("cleanup_regions") or ())
-
-    patched_path: str | None = None
-    second_rebuild: dict[str, Any] | None = None
-    second_pcb_drc: dict[str, Any] | None = None
-
-    if new_vias or new_tracks or new_regions:
-        patch = PcbPatch(
-            tracks=new_tracks,
-            vias=new_vias,
-            regions=new_regions,
-        )
-        written_p = write_pcb_patch(pdir, patch, target_pcb_uuid=pcb.uuid)
-        patched_path = str(written_p)
-        if run_pcb_drc:
-            second_pcb_drc = run_client_pcb_drc(pdir, rebuild_pours=True)
-            second_rebuild = {
-                "passed": bool(second_pcb_drc.get("passed", False)),
-                "zones": second_pcb_drc.get("zones_total", 0),
-                "copperRegions": second_pcb_drc.get("copper_regions_rebuilt", 0),
-                "saved": bool(second_pcb_drc.get("saved", False)),
-            }
-        else:
-            second_rebuild = run_native_board_action(pdir, "rebuild-pours")
-
-    pcb_after = parse_pcb_from_docs(load_project_docs(pdir))
-    p17_after = _classify_p17_poured_islands(pcb_after)
-    dead_outer_after = sum(
-        int(rec["dead_islands"])
-        for rec in p17_after["by_layer"].values()
-        if int(rec["layer_id"]) in {1, 2}
-    )
-    out_prune: dict[str, Any] = {
-        "ok": dead_outer_after == 0,
-        "triggered": True,
-        "dead_outer_islands_before": dead_outer_before,
-        "unstitched_outer_islands_before": unstitched_outer_before,
-        "micro_dots_ignored": int(p17_before["micro_dots_ignored_total"]),
-        "stitch_vias_added": len(new_vias),
-        "cleanup_regions_added": len(new_regions),
-        "patched_pcb": patched_path,
-        "second_pass_rebuild": second_rebuild,
-        "dead_outer_islands_after": dead_outer_after,
-        "p17_errors_after": int(p17_after["p17_error_count"]),
-        "p17_passed": int(p17_after["p17_error_count"]) == 0,
+        if dead_outer > 0
+        else "No dead outer-layer poured islands detected.",
     }
-    if second_pcb_drc is not None:
-        out_prune["second_pass_pcb_drc"] = second_pcb_drc
-    return out_prune
 
 
 def run_client_verification(

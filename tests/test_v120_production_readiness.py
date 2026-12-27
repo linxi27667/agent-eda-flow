@@ -22,13 +22,10 @@ from agent_eda_flow.eda_client_bridge import (
     find_verified_device_pinout,
     save_hydrated_device_pinout,
 )
-from agent_eda_flow.eprj3_parser import load_project_docs, parse_pcb_from_docs
 from agent_eda_flow.mcp_installer import install_mcp_config
 from agent_eda_flow.mcp_server import dispatch_tool
-from agent_eda_flow.pcb_placer import run_pcb_place_file
-from agent_eda_flow.pcb_router import run_pcb_route_file
 from agent_eda_flow.sch_builder import build_schematic_from_spec
-from agent_eda_flow.tapeout_signoff import export_golden_fab_bundle, run_tapeout_signoff_file
+from agent_eda_flow.tapeout_signoff import run_tapeout_signoff_file
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CASE1_BOARD = REPO_ROOT / "examples" / "case1-555-typec-breath-led" / "board_eprj3"
@@ -160,91 +157,3 @@ def test_v120_cross_agent_mcp_installer_json_and_toml(tmp_path: Path):
     # 4. MCP tool dispatcher round-trip (`eda_mcp_install` dry-run)
     mcp_res = dispatch_tool("eda_mcp_install", {"client": "cursor", "config_path": str(tmp_path / "cursor_mcp.json"), "dry_run": True})
     assert mcp_res["ok"] is True and mcp_res["dry_run"] is True
-
-
-def test_v120_subcircuit_macros_and_full_4source_fab_signoff_on_industrial_board(tmp_path: Path):
-    """End-to-end verification: industrial board with Buck + Dual 220VAC Relays + H750 achieves 100% route + 4-source PASS."""
-    pdir = tmp_path / "ind_plc"
-    spec = {
-        "schema": "agent-eda-flow/sch-spec/v1",
-        "board_name": "Industrial_V120_Macro_Check",
-        "board": {"width_mil": 4200, "height_mil": 3000, "layers": 4, "stackup": "JLC04161H-7628"},
-        "sheets": ["01_Power", "02_MCU", "03_Relays"],
-        "block_instances": [
-            {"block_id": "ind.power.24v_surge_entry", "sheet": 1, "port_bindings": {"PROTECTED_24V": "VDD24V"}},
-            {"block_id": "ind.power.buck_24v_5v_tps54360", "sheet": 1, "port_bindings": {"VIN_24V": "VDD24V", "VOUT_5V": "VCC5V"}},
-            {"block_id": "ind.power.ldo_5v_3v3_1a_tlv1117lv", "sheet": 1, "port_bindings": {"VIN_5V": "VCC5V", "VOUT_3V3": "VDD3V3"}},
-            {
-                "block_id": "mcu.stm32h750vbt6_core_qspi",
-                "sheet": 2,
-                "unused_ports_nc": True,
-                "pin_overrides": {"STM32H750VBT6": {"86": "MCU_RELAY0_EN", "87": "MCU_RELAY1_EN"}},
-            },
-            {"block_id": "ind.io.relay_220vac_uln2003", "instance": 0, "sheet": 3},
-            {"block_id": "ind.io.relay_220vac_uln2003", "instance": 1, "sheet": 3},
-        ],
-    }
-    sb = build_schematic_from_spec(spec, pdir)
-    assert sb["ok"] is True
-
-    pl = run_pcb_place_file(pdir, seed=42)
-    assert pl["stats"]["subcircuit_macros_bound"] >= 3
-    assert pl["stats"]["passives_row_aligned"] >= 5
-
-    # Verify relays are oriented horizontally (0 or 180 deg) rather than twisted vertically
-    pcb = parse_pcb_from_docs(load_project_docs(pdir))
-    relays = [c for d, c in pcb.components.items() if d.upper().startswith("RLY")]
-    assert len(relays) == 2
-    for rly in relays:
-        assert int(round(rly.angle)) % 180 == 0
-
-    rt = run_pcb_route_file(pdir, grid_mil=15.0)
-    assert rt["routing_completion_pct"] == 100.0
-    assert rt["unrouted"] == []
-    assert rt["post_route_fanout_and_pours"]["plane_pads_unconnected"] == 0
-
-    fab = export_golden_fab_bundle(pdir, tmp_path / "fab")
-    ts = run_tapeout_signoff_file(
-        pdir,
-        gerber_path=Path(fab["gerber_zip"]),
-        bom_path=Path(fab["bom_csv"]),
-        cpl_path=Path(fab["cpl_csv"]),
-        require_full_fab=True,
-    )
-    # Old export has no connected plane copper. The design-level synthetic control is distinct.
-    assert ts["verdict"] == "FAIL"
-    assert {"FAB_REQUIRED_PLANE_EMPTY", "ARTWORK_OPEN"} <= {f["code"] for f in ts["findings"]}
-    ts = run_tapeout_signoff_file(pdir, self_test_golden=True, require_full_fab=True)
-    assert ts["source_kind"] == "fixture" and not ts["eligible_for_release"]
-    assert ts["passed"] is True, ts["findings"]
-    assert ts["verdict"] == "PASS"
-    assert ts["completeness"] == "full"
-    assert ts["findings"] == []
-
-
-def test_v120_agent_roadmap_order_kb_fallback_and_client_autorouter_forbidden():
-    """Verify canonical 6-phase order, KB vs project-only fallback, and hard ban on EasyEDA native autoplace/autoroute."""
-    from agent_eda_flow.eda_client_bridge import run_client_autoroute
-
-    rm_kb = dispatch_tool("eda_get_roadmap", {"has_knowledge_base": True})
-    assert rm_kb["forbid_easyeda_native_autoplace"] is True
-    assert rm_kb["forbid_easyeda_native_autoroute"] is True
-    assert rm_kb["rule_source"]["mode"] == "knowledge_base_plus_project_rules"
-    assert [p["id"] for p in rm_kb["phases"]] == [
-        "PHASE_0_RULES_AND_LCSC_PREP",
-        "PHASE_1_SCHEMATIC_FIRST",
-        "PHASE_2_RULE_LAYOUT",
-        "PHASE_3_RULE_ROUTING",
-        "PHASE_4_SILKSCREEN",
-        "PHASE_5_FINAL_LAYOUT_POUR_AND_SIGNOFF",
-    ]
-    assert "Phase 0 (Env/Rules/Catalog)" in rm_kb["codebase_architecture"]
-
-    rm_proj = dispatch_tool("eda_get_roadmap", {"has_knowledge_base": False})
-    assert rm_proj["rule_source"]["mode"] == "project_rules_only"
-    assert "AGENTS.md" in rm_proj["rule_source"]["primary_docs"]
-
-    with pytest.raises(ValueError, match="disabled by architecture policy"):
-        run_pcb_route_file(CASE1_BOARD, engine="client")
-    with pytest.raises(RuntimeError, match="disabled"):
-        run_client_autoroute(CASE1_BOARD)

@@ -1794,8 +1794,8 @@ def apply_net_attributes_only(
       3. 100% identical electrical pad-to-net assignment set;
       4. Per-net readback match for every requested attribute (respecting `preserve_manual`).
     """
-    from .candidate_optimizer import describe_pcb_geometry
     from .eprj3_parser import load_project_docs, parse_pcb_from_docs
+    from .pcb_metrics import describe_pcb_geometry
 
     src = Path(project_path).resolve()
     before_docs = load_project_docs(src)

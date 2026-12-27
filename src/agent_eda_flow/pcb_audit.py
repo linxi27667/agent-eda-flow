@@ -1408,7 +1408,7 @@ def audit_pcb_geometry(
         )
 
     # --- Gate P4: Reflow Solder-Thieving / Tombstoning & Rotated Small-SMD Via-in-Pad (`v3.9` + `v4.4` 6L+ BGA VIPPO) ---
-    from .bga_fanout import detect_bga_arrays, is_exempt_bga_vippo_pad
+    from .pcb_metrics import detect_bga_arrays, is_exempt_bga_vippo_pad
 
     eff_bga_vippo = bga_vippo if bga_vippo is not None else getattr(board_plan, "bga_vippo", None)
     bga_arrays_p4 = detect_bga_arrays(pcb) if is_six_plus_layer else []
@@ -2041,7 +2041,7 @@ def audit_pcb_geometry(
                     )
 
     # --- Gate P16: ST AN2867 Passive Crystal Inline Sandwich & Zero-Via Topology Hard Gate (`v4.3`) ---
-    from .pcb_placer import discover_crystal_clusters
+    from .pcb_metrics import discover_crystal_clusters
 
     xtal_clusters_checked = 0
     xtal_topology_violations = 0
@@ -2315,7 +2315,7 @@ def audit_pcb_geometry(
     p18_warnings = 0
     declared_dps = list(getattr(board_plan, "diff_pairs", ()) or ()) if board_plan is not None else []
     if declared_dps and len(pcb.tracks) > 0:
-        from .hs_router import compute_diff_pair_coupling_metrics
+        from .pcb_metrics import compute_diff_pair_coupling_metrics
 
         all_pcb_pads = [p for c in pcb.components.values() for p in c.pads]
         for dp_p in declared_dps:
@@ -2438,7 +2438,7 @@ def audit_pcb_geometry(
     layout_score_out = dict(score_pcb_layout(pcb, edge_overhang_allow=eff_edge_overhang))
     if errors:
         # Never report a misleading 100 / CARBON / GOOD score when hard physical audit errors exist!
-        from .pcb_placer import normalize_layout_score_grade
+        from .pcb_metrics import normalize_layout_score_grade
 
         penalty = min(65, 15 * len(errors))
         layout_score_out["score"] = max(0, min(int(layout_score_out.get("score", 100)) - penalty, 79))

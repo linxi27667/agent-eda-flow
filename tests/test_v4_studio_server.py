@@ -80,7 +80,7 @@ def test_studio_server_full_lifecycle(tmp_path: Path) -> None:
         assert meta["studio_version"] == "4.0.0"
         assert meta["github"] == "linxi27667"
         assert "Jeason Liu" in meta["author"]
-        assert meta["mcp_tools_count"] == 53
+        assert meta["mcp_tools_count"] == 45
 
         # 3. Missing token / foreign origin rejected with 403
         code, _ = _req(base, "GET", "/api/projects")
@@ -482,7 +482,7 @@ def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
     try:
         # 1. Ping exposes engine_ready + mcp_tools_count
         code, ping = _req(base, "GET", "/api/plugin/ping", token="tok-eng-42")
-        assert code == 200 and ping["engine_ready"] is True and ping["mcp_tools_count"] == 53
+        assert code == 200 and ping["engine_ready"] is True and ping["mcp_tools_count"] == 45
 
         # 2. Upload rejects non-ZIP bytes and accepts real ZIP magic
         code, _ = _req(base, "POST", "/api/plugin/epro2/upload", token="tok-eng-42", body={"base64": base64.b64encode(b"not-a-zip").decode()})
@@ -563,20 +563,20 @@ def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
         assert code == 200 and projs["ok"] is True
         assert any(p["project_id"] == pid and p["has_exportable_board"] is True for p in projs["projects"])
 
-        # 12. run_pcb_pipeline enforces auth (403), charter freeze gate (410 default), and legacy opt-in (404 missing)
+        # 12. run_pcb_pipeline enforces auth (403) and permanently returns 410 GONE (legacy auto-pipeline removed)
         code, _ = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", body={"project_id": pid})
         assert code == 403
         code, frozen = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", token="tok-eng-42", body={"project_id": pid})
-        assert code == 410 and frozen["error"] == "LEGACY_AUTO_PIPELINE_FROZEN"
+        assert code == 410 and frozen["error"] == "LEGACY_AUTO_PIPELINE_FROZEN" and frozen.get("removed") is True
         assert "PLUGIN_AND_BASE_CHARTER.md" in frozen.get("charter", "")
-        code, _ = _req(
+        code, frozen2 = _req(
             base,
             "POST",
             "/api/plugin/engine/run_pcb_pipeline",
             token="tok-eng-42",
             body={"project_id": "missing", "allow_legacy_auto": True},
         )
-        assert code == 404
+        assert code == 410 and frozen2["error"] == "LEGACY_AUTO_PIPELINE_FROZEN"
 
         # 13. profiles/select switches active profile & validates role
         code, _ = _req(base, "POST", "/api/plugin/profiles/select", token="tok-eng-42", body={"profile_id": "p1", "role": "bad"})
@@ -667,7 +667,7 @@ def test_plugin_reverse_rpc_batch_resolve_and_sheet_names(tmp_path: Path) -> Non
     from agent_eda_flow import eda_client_bridge, mcp_server, sch_builder
     from agent_eda_flow.studio_server import StudioBackend, create_studio_server
 
-    assert len(mcp_server.TOOLS) == 53
+    assert len(mcp_server.TOOLS) == 45
 
     # 1. Reverse-RPC round-trip over live ThreadingHTTPServer (<100ms)
     bk = StudioBackend(

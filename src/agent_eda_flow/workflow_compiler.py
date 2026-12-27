@@ -30,6 +30,7 @@ Hardware-Engineer-grade boards:
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ from .eprj3_parser import (
     points_bbox,
 )
 from .pcb_audit import audit_pcb_file, is_hv_net_name
-from .pcb_placer import discover_crystal_clusters
+from .pcb_metrics import discover_crystal_clusters
 from .pcb_writer import PcbPatch, PlacementUpdate, TrackSpec, ViaSpec, write_pcb_patch
 from .sch_engine import parse_schematics_from_docs
 from .si_pi_engine import JLCPCB_STACKUPS, build_stackup_design_profile
@@ -1165,7 +1166,7 @@ def evaluate_workflow_gates(
 
     total_comps = len(pcb.components)
     on_board = sum(1 for c in pcb.components.values() if bx1 <= c.x <= bx2 and by1 <= c.y <= by2)
-    from .pcb_placer import synthesize_emc_keepouts_and_slots
+    from .pcb_metrics import synthesize_emc_keepouts_and_slots
 
     expected_regs, expected_slots = synthesize_emc_keepouts_and_slots(pcb)
     keepouts_not_required = (len(expected_regs) == 0 and len(expected_slots) == 0)
@@ -1596,13 +1597,13 @@ def build_agent_roadmap(
                 "uv run agent-eda pcb-audit --path <OUT_DIR>",
             ],
             "mcp_tools": ["eda_pcb_audit"],
-            "source_modules": ["pcb_placer.py", "signoff_engine.py"],
+            "source_modules": ["manual_design.py", "pcb_writer.py", "signoff_engine.py"],
         },
         {
             "phase": 5,
             "id": "PHASE_5_FINAL_LAYOUT_POUR_AND_SIGNOFF",
             "title": "最后再 Layout 终调、铺铜与量产签核（Final Layout Polish, Pour & Tapeout Sign-Off）",
-            "goal": "Visually inspect and run 6-gate / PI / 10-gate audits; if silkscreen or return-path issues appear, Agent micro-adjusts layout & re-runs silkscreen, checks copper and ground stitching against the verified stackup and fab limits, runs native EasyEDA PCB-DRC & Gerber/BOM/CPL export, verifies 4-source S2.5+Gerber tapeout signoff, and exports C11 firmware handoff.",
+            "goal": "Visually inspect and run 6-gate / PI / 10-gate audits; if silkscreen or return-path issues appear, Agent micro-adjusts layout & silkscreen explicitly with `draw-pcb`, checks copper and ground stitching against the verified stackup and fab limits, runs native EasyEDA PCB-DRC & Gerber/BOM/CPL export, verifies 4-source S2.5+Gerber tapeout signoff, and exports C11 firmware handoff.",
             "cli_sequence": [
                 "uv run agent-eda diff --old <SRC> --new <OUT_DIR> --eco-md <WORK_DIR>/ECO.md",
                 "uv run agent-eda lens --path <OUT_DIR> --out <WORK_DIR>/lens.svg",
@@ -1612,8 +1613,8 @@ def build_agent_roadmap(
                 "uv run agent-eda tapeout-signoff --path <OUT_DIR> --gerber <WORK_DIR>/fab/Gerber.zip --bom <WORK_DIR>/fab/BOM.csv --cpl <WORK_DIR>/fab/CPL.csv --require-full-fab",
                 "uv run agent-eda handoff --project-path <OUT_DIR> --out-dir <WORK_DIR>/handoff --project <board_slug>",
             ],
-            "mcp_tools": ["eda_review_snapshot", "eda_render_lens", "eda_pcb_audit", "eda_signoff_production", "eda_client_verify", "eda_tapeout_signoff", "eda_export_handoff"],
-            "source_modules": ["review_runner.py", "lens.py", "pcb_router.py", "signoff_engine.py", "pcb_audit.py", "tapeout_signoff.py", "ibom.py", "handoff.py", "diff_engine.py"],
+            "mcp_tools": ["eda_review_snapshot", "eda_render_lens", "eda_pcb_audit", "eda_signoff_audit", "eda_client_verify", "eda_tapeout_signoff", "eda_export_handoff"],
+            "source_modules": ["review_runner.py", "lens.py", "pcb_metrics.py", "signoff_engine.py", "pcb_audit.py", "tapeout_signoff.py", "ibom.py", "handoff.py", "diff_engine.py"],
         },
     ]
 
@@ -1665,9 +1666,8 @@ def build_agent_roadmap(
         "guide": "docs/AGENT_DRAWING.md",
         "policy": "No automatic placement, routing, path search or optimization. Progress is diagnostic, not approval. CLI examples use fresh outputs. Native actions need authorization.",
         "legacy_reference_only": {
-            "note": "For reading earlier board plans only. Keep generated power geometry out of manual edits.",
-            "split_plane_writer": "uv run agent-eda pcb-pour --path <OUT_DIR> --plan <WORK_DIR>/board-plan.json --split-power",
-            "inspection": "For older eda_pcb_inspect references use pcb-inspect --view power --no-split-preview",
+            "note": "Legacy auto-solvers have been physically removed per docs/PLUGIN_AND_BASE_CHARTER.md. Use `signal` + `draw-sch` / `draw-pcb` for all authoring.",
+            "inspection": "Use `pcb-inspect --view power --no-split-preview` or `signal --views` for read-only inspection.",
         },
         "runtime": runtime_identity(),
         "design_quality_profile": {
@@ -1693,12 +1693,12 @@ def build_agent_roadmap(
         "phases": phases,
         "codebase_architecture": {
             "Phase 0 (Env/Rules/Catalog)": ["env_paths.py", "spec_gate.py", "parts_catalog.py", "si_pi_engine.py", "eda_client_bridge.py"],
-            "Phase 1 (Schematic Synthesis & Audit)": ["sch_builder.py", "sch_engine.py", "sch_kit.py", "blocks.py", "module_contracts.py", "mcu_pinmux_validator.py", "audit.py", "physics_solver.py", "spice_gen.py", "spice_verify.py", "live_sch_sdk.py", "lib_builder.py"],
-            "Phase 2 (Rule-Driven Layout & Macros)": ["board_plan.py", "pin_swap.py", "pcb_placer.py", "workflow_compiler.py"],
-            "Phase 3 (Rule-Driven Routing)": ["pcb_router.py", "specctra_dsn.py"],
-            "Phase 4 (Silkscreen Placement)": ["pcb_placer.py (solve_pcb_silkscreen)", "signoff_engine.py (audit_silkscreen_quality)"],
-            "Phase 5 (Final Polish, Pour, DRC, LVS & Handoff)": ["auto_layout.py", "candidate_optimizer.py", "review_runner.py", "pcb_audit.py", "signoff_engine.py", "tapeout_signoff.py", "native_board.py", "lens.py", "ibom.py", "diff_engine.py", "handoff.py"],
-            "Platform & Agent Plumbing": ["cli.py", "mcp_server.py", "mcp_installer.py", "eprj3_parser.py", "pcb_writer.py", "eprj3_bridge.py", "bom_optimizer.py"],
+            "Phase 1 (Schematic Synthesis & Audit)": ["manual_design.py", "signal_trace.py", "sch_builder.py", "sch_engine.py", "sch_kit.py", "blocks.py", "module_contracts.py", "mcu_pinmux_validator.py", "audit.py", "physics_solver.py", "spice_gen.py", "spice_verify.py", "live_sch_sdk.py", "lib_builder.py"],
+            "Phase 2 (Agent-Authored PCB & Planning)": ["manual_design.py", "signal_trace.py", "board_plan.py", "pcb_macros.py", "pcb_metrics.py", "pcb_inspector.py", "workflow_compiler.py"],
+            "Phase 3 (Explicit Copper & Verification)": ["manual_design.py", "pcb_writer.py", "board_views.py", "pcb_metrics.py", "master_rules.py"],
+            "Phase 4 (Silkscreen & Sign-Off Audit)": ["manual_design.py", "signoff_engine.py", "pcb_audit.py"],
+            "Phase 5 (Final Audit, DRC, LVS & Handoff)": ["review_runner.py", "pcb_audit.py", "signoff_engine.py", "tapeout_signoff.py", "artwork_lvs.py", "native_board.py", "lens.py", "ibom.py", "diff_engine.py", "handoff.py"],
+            "Platform & Agent Plumbing": ["cli.py", "mcp_server.py", "mcp_installer.py", "agent_runtime.py", "studio_server.py", "eprj3_parser.py", "pcb_writer.py", "eprj3_bridge.py", "bom_optimizer.py"],
         },
     }
     if progress_assessment is not None:
@@ -1707,3 +1707,60 @@ def build_agent_roadmap(
         out["start_at_phase"] = progress_assessment["start_at_phase"]
         out["recommended_next_command"] = progress_assessment.get("recommended_next_command", "")
     return out
+
+
+def inspect_orchestration_status(run_dir: Path) -> dict[str, Any]:
+    """Read-only status view for optional historical `run_state.json` run directories."""
+    rdir = Path(run_dir).resolve()
+    state_path = rdir / "run_state.json"
+    schema = "agent-eda-flow/run-meta/v1"
+    if not state_path.is_file():
+        return {
+            "schema": schema,
+            "exists": False,
+            "status": "NOT_INITIALIZED",
+            "scope": None,
+            "verdict": "UNMEASURED",
+            "eligible_for_release": False,
+            "next_step": "signal_and_draw",
+            "resume_point": "signal_and_draw",
+            "blockers": [{"code": "FILE_MISSING", "message": f"Cannot read {state_path}"}],
+            "completed_steps": [],
+            "run_dir": str(rdir),
+        }
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(state, dict):
+            raise ValueError("run_state.json must contain a JSON object")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "schema": schema,
+            "exists": False,
+            "status": "CORRUPT_STATE",
+            "scope": None,
+            "verdict": "UNMEASURED",
+            "eligible_for_release": False,
+            "next_step": "signal_and_draw",
+            "resume_point": "signal_and_draw",
+            "blockers": [{"code": "STATE_UNREADABLE", "message": f"Cannot read {state_path}: {exc}"}],
+            "completed_steps": [],
+            "run_dir": str(rdir),
+        }
+    return {
+        "schema": state.get("schema", schema),
+        "exists": True,
+        "status": state.get("status"),
+        "scope": state.get("scope"),
+        "plan_version": state.get("plan_version"),
+        "plan_hash": state.get("plan_hash"),
+        "verdict": state.get("verdict"),
+        "eligible_for_release": bool(state.get("eligible_for_release", False)),
+        "next_step": state.get("next_step"),
+        "resume_point": state.get("resume_point"),
+        "blockers": list(state.get("blockers") or []),
+        "completed_steps": list(state.get("completed_steps") or []),
+        "invalidated_steps": list(state.get("invalidated_steps") or []),
+        "budget_used": dict(state.get("budget_used") or {}),
+        "ledger_summary": dict(state.get("ledger_summary") or {}),
+        "run_dir": str(rdir),
+    }

@@ -43,13 +43,13 @@ from .eprj3_parser import (
     active_copper_layers,
     point_in_polygon,
 )
-from .hs_router import (
+from .pcb_audit import DIFF_SUFFIX_PAIRS
+from .pcb_metrics import (
     _is_octilinear_seg,
     _seg_to_point_dist,
     _seg_to_seg_dist,
     compute_path_propagation_delay_ps,
 )
-from .pcb_audit import DIFF_SUFFIX_PAIRS
 from .pcb_writer import (
     build_native_net_attributes_from_manifest,
     read_native_net_attributes,

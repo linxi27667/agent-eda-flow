@@ -3,31 +3,19 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
-from time import monotonic
-
-import pytest
 
 from agent_eda_flow.blocks import instantiate_block
-from agent_eda_flow.board_plan import BoardPlan, Fabrication, Source, load_board_plan
 from agent_eda_flow.eprj3_parser import (
-    ParsedPcb,
-    PcbComponent,
-    PcbPad,
     load_project_docs,
-    parse_pcb_from_docs,
 )
-from agent_eda_flow.pcb_placer import run_pcb_place_file
-from agent_eda_flow.pcb_router import _rescue_unrouted_fine_grid, route_pcb_builtin
 from agent_eda_flow.quality_gate import (
     audit_design_quality,
     audit_project_quality,
-    capture_footprint,
     compare_native_schematic_netlist,
 )
 from agent_eda_flow.sch_builder import build_schematic_from_spec
 from agent_eda_flow.sch_engine import audit_schematic_canvas, parse_schematics_from_docs
-from agent_eda_flow.specctra_dsn import export_pcb_to_dsn, parse_ses_routes
-from agent_eda_flow.tapeout_signoff import _extract_pure_schematic_enet, run_tapeout_signoff_file
+from agent_eda_flow.tapeout_signoff import _extract_pure_schematic_enet
 
 
 def _part(ref, mpn, nets):
@@ -181,35 +169,6 @@ def test_tps54360_reference_module_rebuild_and_fault_injection(tmp_path):
     assert not any(f["code"] == "SCH_PIN_MISMATCH" and f["ref"] in {"U1.1", "C3.1"} for f in findings)
 
 
-def test_design_quality_round_trip_and_native_footprint_capture(tmp_path):
-    spec, quality = _fixture(tmp_path)
-    donor = tmp_path / "donor"
-    assert build_schematic_from_spec(spec, donor, auto_hydrate=False)["ok"]
-    fp = capture_footprint(donor, "R1")
-    assert any(kind == "POLY" and body["layerId"] == 3 for _, kind, body in fp["artwork"])
-    spec["parts"][0]["footprint"] = fp
-    spec["quality"] = quality
-    release = tmp_path / "release"
-    result = build_schematic_from_spec(spec, release, auto_hydrate=False)
-    assert result["ok"], result["design_quality"]
-    report = audit_project_quality(release, require=True)
-    assert report["ok"] and report["physical_pins_checked"] == 6
-    assert report["direct_links_checked"] == 1
-    assert capture_footprint(release, "R1")["artwork"] == fp["artwork"]
-
-    # A stale PCB may still have perfectly clean PAD_NETs after a schematic-only edit.
-    sheet = next(release.glob("sch/*/*.esch2"))
-    sheet.write_text(sheet.read_text(encoding="utf-8").replace("SIG_A", "SIG_TAMPERED"), encoding="utf-8")
-    codes = {f["code"] for f in audit_project_quality(release, require=True)["findings"]}
-    assert "SCH_PIN_MISMATCH" in codes
-    assert run_pcb_place_file(release)["stage"] == "design-quality"
-    assert run_tapeout_signoff_file(release)["exit_code"] == 1
-    original = sheet.read_bytes()
-    with pytest.raises(ValueError, match="empty output"):
-        build_schematic_from_spec(spec, release, auto_hydrate=False)
-    assert sheet.read_bytes() == original
-
-
 def test_strict_schematic_spills_whole_blocks_to_numbered_a4_pages(tmp_path):
     spec, quality = _fixture(tmp_path)
     template = spec["parts"][0]
@@ -267,83 +226,6 @@ def test_schematic_only_build_checks_native_pin_groups_and_channel_coverage(tmp_
     native["parts"][0]["pins"]["2"] = "$OPEN_ISLAND"
     checked = compare_native_schematic_netlist(spec, native)
     assert not checked["passed"] and ("R1.2", "R2.1") in checked["missing_groups"]
-
-
-def test_real_library_shape_and_six_mil_ses_round_trip(tmp_path):
-    spec, _ = _fixture(tmp_path)
-    project = tmp_path / "dsn_source"
-    assert build_schematic_from_spec(spec, project, auto_hydrate=False)["ok"]
-    source = {"url": "https://example.org/spec", "section": "Fixture", "basis": "Reproducible geometry"}
-    plan_path = tmp_path / "board-plan.json"
-    plan_path.write_text(json.dumps({
-        "schema": "agent-eda-flow/board-plan/v1",
-        "stackup": "JLC-2L-1.6MM",
-        "fabrication": {"min_track_mil": 6, "copper_clearance_mil": 6.5, "edge_clearance_mil": 16,
-                        "min_drill_mil": 12, "min_hole_gap_mil": 10, "min_annular_ring_mil": 6, "source": source},
-        "nets": [{"name": "SIG_A", "min_width_mil": 6, "priority": True, "layers": [1], "source": source}],
-        "channel_arrays": [
-            {"name": "inputs", "origin": [301, 603], "pitch": [250, 0],
-             "template": [{"dx": 0, "dy": 0, "angle": 90}], "channels": [["R1"], ["R2"]]},
-        ],
-    }), encoding="utf-8")
-    plan = load_board_plan(plan_path)
-    assert [(a.ref, a.x, a.y, a.angle) for a in plan.anchors] == [
-        ("R1", 301.0, 603.0, 90.0), ("R2", 551.0, 603.0, 90.0),
-    ]
-    placement = run_pcb_place_file(project, board_plan=plan)
-    assert placement["ok"] and placement["stats"]["declared_channel_arrays"] == {"inputs": 2}
-    dsn = tmp_path / "board.dsn"
-    export_pcb_to_dsn(parse_pcb_from_docs(load_project_docs(project)), dsn, board_plan=plan)
-    text = dsn.read_text(encoding="utf-8")
-    assert "planned_0" in text and "(use_layer TopLayer)" in text
-    assert "(width 6)" in text and "(clearance 6.5)" in text
-    ses = tmp_path / "board.ses"
-    ses.write_text("(session run (routes (resolution mil 10) (network_out (net SIG_A (wire (path TopLayer 60 0 0 200 0))))))", encoding="utf-8")
-    assert parse_ses_routes(ses)["tracks"][0].width == 6.0
-
-def test_fabrication_plan_enables_escape_on_half_mm_pitch():
-    nets = {f"N{i}" for i in range(6)}
-    pins = []
-    endpoints = {}
-    for i in range(6):
-        y, net = 535 + i * 19.7, f"N{i}"
-        pins.extend([
-            PcbPad(str(i + 1), f"L{i}", net, 1, 510, y, 30, 9, 0),
-            PcbPad(str(i + 7), f"R{i}", "", 1, 710, y, 30, 9, 0),
-        ])
-        sy = 300 + i * 105
-        endpoints[f"TP{i}"] = PcbComponent(
-            f"eTP{i}", f"TP{i}", 1, 215, sy, 0,
-            pads=[PcbPad("1", f"T{i}", net, 1, 215, sy, 24, 24, 0)],
-            bbox=(203, sy - 12, 227, sy + 12),
-        )
-    ic = PcbComponent("eU1", "U1", 1, 610, 600, 0, pads=pins, bbox=(495, 530, 725, 645))
-    pcb = ParsedPcb(
-        title="fine-test", uuid="a", board_bbox=(0, 0, 1300, 1100),
-        board_outline=[(0, 0), (1300, 0), (1300, 1100), (0, 1100)], cutouts=[],
-        layers={1: {}, 2: {}, 15: {}, 16: {}}, nets=nets, components={"U1": ic, **endpoints},
-        tracks=[], vias=[], regions=[], pours=[], poured_count=0, silk_texts=[],
-    )
-    plan = BoardPlan("JLC04161H-7628", Fabrication(
-        6, 6, 16, 12, 10, 6, Source("https://example.org", "p1", "Test fixture"),
-    ), (), (), ())
-    result = route_pcb_builtin(pcb, board_plan=plan, max_passes=1)
-    assert result["fine_pitch_escape_candidates"] == 6
-    assert result["fine_pitch_escapes_used"] > 0
-    assert result["connections_routed"] == result["connections_total"] == 6
-
-    a, b = pins[0], endpoints["TP0"].pads[0]
-    all_pads = pins + [pad for part in endpoints.values() for pad in part.pads]
-    _, _, failed = _rescue_unrouted_fine_grid(
-        pcb, [("N0", a, b, 9.0)], [], [], all_pads, 24.2, 12.1,
-        fabrication=plan.fabrication, plan_widths={"N0": 9}, deadline=monotonic() - 1,
-    )
-    assert failed[0]["reason"] == "fine_grid_budget_exhausted"
-    tracks, _, _ = _rescue_unrouted_fine_grid(
-        pcb, [("N0", a, b, 9.0)], [], [], all_pads, 24.2, 12.1,
-        fabrication=plan.fabrication, plan_widths={"N0": 9}, deadline=monotonic() + 5,
-    )
-    assert tracks and min(t.width for t in tracks) >= 9
 
 
 def test_carbon_a3_preset_one_shot_multi_zone_and_channels(tmp_path):
@@ -458,5 +340,3 @@ def test_standardize_part_spec_auto_binds_jlcpcb_basic_and_hv_derating():
     assert auto_c is True
     assert c_hv["lcsc"] == "C13585"
     assert c_hv["footprint"] == "C1206"
-
-

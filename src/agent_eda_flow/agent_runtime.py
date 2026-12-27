@@ -3,8 +3,8 @@
 Author: Jeason Liu · GitHub: @linxi27667
 Repository: https://github.com/linxi27667/agent-eda-flow (MIT)
 
-Orchestrates existing `agent-eda-flow` deterministic MCP tools (without altering `len(TOOLS) == 53`)
-plus 7 Studio-only internal tools for structured clarification, plan-gate approval, ledgers,
+Orchestrates active `agent-eda-flow` deterministic MCP tools (agent-authored base + verification)
+plus 8 Studio-only internal tools for structured clarification, plan-gate approval, ledgers,
 reusable part facts, and local datasheet slicing.
 """
 
@@ -246,6 +246,8 @@ STAGE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "eda_calc_impedance",
     ),
     "schematic": (
+        "eda_signal",
+        "eda_draw_sch",
         "eda_sch_build",
         "eda_sch_patch",
         "eda_sch_audit",
@@ -254,23 +256,20 @@ STAGE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "eda_audit_netlist",
         "eda_solve_physics",
         "eda_bom_optimize",
-        "eda_export_spice",
         "studio_part_fact_save",
         "studio_selection_update",
     ),
     "pcb": (
+        "eda_signal",
+        "eda_draw_pcb",
         "eda_plan_init",
-        "eda_pcb_place",
-        "eda_pcb_route",
-        "eda_pcb_pour_and_fanout",
-        "eda_pcb_silk_align",
+        "eda_clone_channels",
         "eda_ground_stitch",
-        "eda_keepout_gen",
-        "eda_crystal_macro",
-        "eda_route_plan",
-        "eda_pin_swap",
         "eda_audit_power_integrity",
         "eda_pcb_audit",
+        "eda_signoff_audit",
+        "eda_calc_impedance",
+        "eda_render_lens",
     ),
     "check": (
         "eda_client_verify",
@@ -320,7 +319,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 # "strict" enforces narrow stage allowlists & step-by-step confirmation rules.
 COPILOT_MODES: tuple[str, ...] = ("free", "strict")
 
-# Unshackled full toolset for strong models in free mode (all 8 Studio internal + all 53 MCP tools;
+# Unshackled full toolset for strong models in free mode (all Studio internal + all active MCP tools;
 # never mutates mcp_server.TOOLS).
 FREE_MODE_POWER_TOOLS: tuple[str, ...] = tuple(
     dict.fromkeys(
@@ -790,16 +789,13 @@ class StudioProjectSession:
         if not tool_res.get("ok"):
             return
         board_tools = {
+            "eda_draw_sch",
+            "eda_draw_pcb",
             "eda_sch_build",
             "eda_sch_patch",
             "eda_sch_panel",
-            "eda_pcb_place",
-            "eda_pcb_route",
-            "eda_pcb_pour_and_fanout",
             "eda_ground_stitch",
-            "eda_keepout_gen",
-            "eda_pcb_silk_align",
-            "eda_auto_layout",
+            "eda_clone_channels",
         }
         if tool_name in board_tools:
             candidates: list[str] = []
@@ -825,7 +821,7 @@ class StudioProjectSession:
                     if in_scope and self._is_exportable_board_path(cp):
                         if self.state.get("active_board_path") != str(cp):
                             self.set_active_board_path(cp)
-                        if tool_name in {"eda_sch_build", "eda_sch_patch", "eda_sch_panel"}:
+                        if tool_name in {"eda_draw_sch", "eda_sch_build", "eda_sch_patch", "eda_sch_panel"}:
                             try:
                                 from .sch_builder import extract_live_schematic_preview
 
@@ -846,18 +842,15 @@ class StudioProjectSession:
                     continue
 
         stage_map = {
+            "eda_draw_sch": "schematic",
             "eda_sch_build": "schematic",
             "eda_sch_patch": "schematic",
             "eda_sch_panel": "schematic",
             "eda_sch_audit": "schematic",
+            "eda_draw_pcb": "pcb",
             "eda_plan_init": "pcb",
-            "eda_pcb_place": "pcb",
-            "eda_pcb_route": "pcb",
-            "eda_pcb_pour_and_fanout": "pcb",
+            "eda_clone_channels": "pcb",
             "eda_ground_stitch": "pcb",
-            "eda_keepout_gen": "pcb",
-            "eda_pcb_silk_align": "pcb",
-            "eda_auto_layout": "pcb",
             "eda_pcb_audit": "check",
             "eda_client_verify": "check",
             "eda_tapeout_signoff": "check",

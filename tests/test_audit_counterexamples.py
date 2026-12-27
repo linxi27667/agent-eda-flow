@@ -4,16 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
 from pathlib import Path
 
 import pytest
 
-from agent_eda_flow.candidate_optimizer import (
-    VERIFICATION_PLAN_SCHEMA,
-    load_verification_plan,
-    optimize_board_candidates,
-)
 from agent_eda_flow.cli import main as cli_main
 from agent_eda_flow.eprj3_parser import extract_enet_from_project
 from agent_eda_flow.mcp_server import dispatch_tool
@@ -190,114 +184,6 @@ def test_w6_audit_missing_endpoint_and_unmeasured_source(tmp_path, capsys):
     mcp_out = dispatch_tool("eda_audit_netlist", {"enet_path": str(ep), "module_contracts": str(cp)})
     assert rc == 2 and mcp_out["exit_code"] == 2
     assert cli_out["verdict"] == mcp_out["verdict"] == "UNMEASURED"
-
-
-def test_w5_audit_ghost_net_path_fails_cli_and_mcp(tmp_path, capsys):
-    # Counterexample 2: Ghost net `NET_DOES_NOT_EXIST` with max_length_mil=1.0 MUST FAIL on BOTH CLI & MCP!
-    src = tmp_path / "case1"
-    shutil.copytree(CASE1, src)
-    ghost_plan = {
-        "schema": VERIFICATION_PLAN_SCHEMA,
-        "source": "independent-test",
-        "immutable": {"preserve_outline": False},
-        "paths": [{"id": "required_p", "net": "NET_DOES_NOT_EXIST", "max_length_mil": 1.0, "limit_source": "QA fixture"}],
-    }
-    gp = tmp_path / "ghost_net.json"
-    gp.write_text(json.dumps(ghost_plan), encoding="utf-8")
-
-    out_cli = tmp_path / "ghost_cli"
-    rc = cli_main(
-        [
-            "auto-layout",
-            "--legacy-auto",
-            "--path",
-            str(src),
-            "--out",
-            str(out_cli),
-            "--stackup",
-            "JLC04161H-7628",
-            "--optimize-candidates",
-            "--verification-plan",
-            str(gp),
-            "--max-rounds",
-            "0",
-        ]
-    )
-    cli_out = json.loads(capsys.readouterr().out)
-    out_mcp = tmp_path / "ghost_mcp"
-    mcp_out = dispatch_tool(
-        "eda_auto_layout",
-        {
-            "allow_legacy_auto": True,
-            "project_path": str(src),
-            "out_path": str(out_mcp),
-            "stackup_code": "JLC04161H-7628",
-            "optimize_candidates": True,
-            "verification_plan": str(gp),
-            "max_rounds": 0,
-        },
-    )
-    assert rc == 1 and mcp_out["exit_code"] == 1
-    assert cli_out["verdict"] == mcp_out["verdict"] == "FAIL"
-    assert cli_out["status"] != "DELIVERED" and mcp_out["status"] != "DELIVERED"
-    assert "PATH_NET_MISSING" in cli_out["selected"]["hard_error_codes"]
-    assert "PATH_NET_MISSING" in mcp_out["selected"]["hard_error_codes"]
-
-    # Normal control: real net PWR_LED_A with realistic limit passes; with 1.0 mil limit fails with PATH_LIMIT_EXCEEDED
-    ok_plan = copy.deepcopy(ghost_plan)
-    ok_plan["paths"][0]["net"] = "PWR_LED_A"
-    ok_plan["paths"][0]["max_length_mil"] = 500.0
-    res_ok = optimize_board_candidates(
-        src,
-        out_path=tmp_path / "real_ok",
-        stackup_code="JLC04161H-7628",
-        verification_plan=ok_plan,
-        max_rounds=0,
-    )
-    assert res_ok["verdict"] == "PASS" and res_ok["exit_code"] == 0 and res_ok["selected"]["passed"] is True
-
-    tight_plan = copy.deepcopy(ok_plan)
-    tight_plan["paths"][0]["max_length_mil"] = 1.0
-    res_tight = optimize_board_candidates(
-        src,
-        out_path=tmp_path / "real_tight",
-        stackup_code="JLC04161H-7628",
-        verification_plan=tight_plan,
-        max_rounds=0,
-    )
-    assert res_tight["verdict"] == "FAIL" and "PATH_LIMIT_EXCEEDED" in res_tight["selected"]["hard_error_codes"]
-
-
-def test_w5_audit_unmeasured_limit_selected_passed_consistent(tmp_path):
-    src = tmp_path / "case1"
-    shutil.copytree(CASE1, src)
-    no_src_plan = {
-        "schema": VERIFICATION_PLAN_SCHEMA,
-        "source": "independent-test",
-        "immutable": {"preserve_outline": False},
-        "paths": [{"id": "required_p", "net": "PWR_LED_A", "max_length_mil": 500.0}],
-    }
-    res = optimize_board_candidates(
-        src,
-        out_path=tmp_path / "no_src_out",
-        stackup_code="JLC04161H-7628",
-        verification_plan=no_src_plan,
-        max_rounds=0,
-    )
-    assert res["verdict"] == "UNMEASURED" and res["exit_code"] == 2 and res["passed"] is False
-    assert res["baseline"]["verdict"] == "UNMEASURED" and res["baseline"]["passed"] is False
-    assert res["selected"]["verdict"] == "UNMEASURED" and res["selected"]["passed"] is False
-
-
-def test_w5_audit_nonfinite_or_negative_plan_limits_rejected():
-    for bad_val in ("NaN", "inf", float("nan"), -1.0, True):
-        bad_plan = {
-            "schema": VERIFICATION_PLAN_SCHEMA,
-            "source": "bad-limit-test",
-            "paths": [{"id": "p1", "net": "PWR_LED_A", "max_length_mil": bad_val, "limit_source": "QA"}],
-        }
-        with pytest.raises(ValueError):
-            load_verification_plan(bad_plan)
 
 
 def _w4_base_spec(assertion: dict, *, limit_source: str | None = "Analytical ideal RC divider") -> dict:
@@ -513,6 +399,3 @@ def test_w6_audit_nonfinite_contract_numbers_rejected():
     }
     res_a = verify_module_contracts(enet, bad_ana)
     assert res_a["verdict"] == "FAIL" and any(f["code"] == "MOD_PREBUILD_INVALID_NUMBER" for f in res_a["findings"])
-
-
-

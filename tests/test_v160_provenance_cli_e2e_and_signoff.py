@@ -80,11 +80,13 @@ def _sample_industrial_spec() -> dict:
     }
 
 
-def test_v160_real_cli_subprocess_disk_spec_to_full_stack_signoff_and_card(tmp_path: Path):
-    """Real CLI subprocess path from disk spec JSON -> sch-build -> workflow-check -> auto-layout -> tapeout-signoff."""
+def test_v160_real_cli_subprocess_disk_spec_to_workflow_draw_and_card(tmp_path: Path):
+    """Real CLI subprocess path from disk spec JSON -> sch-build -> workflow-check -> draw-pcb -> tapeout-signoff card."""
     spec_path = tmp_path / "sch_spec.json"
     spec_path.write_text(json.dumps(_sample_industrial_spec(), ensure_ascii=False, indent=2), encoding="utf-8")
     board_dir = tmp_path / "v160_board"
+    authored_dir = tmp_path / "v160_board_authored"
+    patch_file = tmp_path / "patch.json"
     card_md = tmp_path / "SIGNOFF_SUMMARY.md"
 
     # 1. sch-build via CLI subprocess
@@ -119,60 +121,29 @@ def test_v160_real_cli_subprocess_disk_spec_to_full_stack_signoff_and_card(tmp_p
     assert "pi-audit" in gate_names
     assert "impedance+signoff" in gate_names
 
-    # 3. auto-layout --with-ground-stitch via CLI subprocess
-    p_al = _run_cli(
-        "auto-layout",
-        "--legacy-auto",
-        "--path",
-        str(board_dir),
-        "--grid",
-        "12.0",
-        "--seed",
-        "6",
-        "--with-ground-stitch",
+    # 3. draw-pcb via CLI subprocess (explicit agent-authored copy, never mutates source)
+    patch_file.write_text(
+        json.dumps({"colors": {"GND": "#1c7ed6", "VDD3V3": "#d9480f"}}, ensure_ascii=False),
+        encoding="utf-8",
     )
-    assert p_al.returncode == 0, p_al.stderr + "\n" + p_al.stdout
-    al = json.loads(p_al.stdout)
-    assert al["ok"] is True
-    assert al["provenance"]["fresh"] is True
-    assert al["stale_warnings"] == []
-    assert al["ground_stitch"]["ok"] is True
-    so = al["signoff"]
-    assert so["all_gates_passed"] is True
-    assert so["pcb_side_gates_passed"] is True
-    assert so["pcb_10gate_passed"] is True
-    assert so["erc_errors"] == 0
-    assert so["lint_score"] == 100
-    assert so["drc_errors"] == 0
-    assert so["drc_score"] >= 98
-    assert so["netcheck_ok"] is True
-    assert "all=PASS" in so["gate_summary"]
+    p_dp = _run_cli("draw-pcb", "--path", str(board_dir), "--patch", str(patch_file), "--out", str(authored_dir))
+    assert p_dp.returncode == 0, p_dp.stderr + "\n" + p_dp.stdout
+    dp = json.loads(p_dp.stdout)
+    assert set(dp["colors"]) == {"GND", "VDD3V3"}
 
-    # 4. tapeout-signoff via CLI subprocess (full-stack default + Markdown card)
-    p_ts = _run_cli("tapeout-signoff", "--path", str(board_dir), "--report-md", str(card_md))
-    assert p_ts.returncode == 0, p_ts.stderr + "\n" + p_ts.stdout
+    # 4. tapeout-signoff via CLI subprocess writes Markdown card with provenance & honest FAIL on unrouted board
+    p_ts = _run_cli("tapeout-signoff", "--path", str(authored_dir), "--report-md", str(card_md))
+    assert p_ts.returncode == 1, p_ts.stderr + "\n" + p_ts.stdout
     ts = json.loads(p_ts.stdout)
-    assert ts["passed"] is True
-    assert ts["verdict"] == "PASS"
-    assert ts["findings"] == []
-    s = ts["summary"]
-    assert s["full_stack_gates_checked"] is True
-    assert s["all_gates_passed"] is True
-    assert s["erc_errors"] == 0
-    assert s["lint_score"] == 100
-    assert s["drc_errors"] == 0
-    assert s["drc_score"] >= 98
-    assert s["netcheck_ok"] is True
-    assert s["pcb_10gate_passed"] is True
-    assert s["double_reload_idempotent"] is True
-    assert s["artifact_fresh"] is True
-    assert "PASS |" in s["gate_summary"]
-
+    assert ts["verdict"] == "FAIL"
+    assert ts["summary"]["full_stack_gates_checked"] is True
+    assert ts["summary"]["erc_errors"] == 0
+    assert ts["summary"]["lint_score"] == 100
+    assert ts["summary"]["artifact_fresh"] is True
     assert card_md.is_file()
     card_txt = card_md.read_text(encoding="utf-8")
     assert "Spec SHA-256" in card_txt
     assert "Double-Reload Disk Parity" in card_txt
-    assert "`PASS`" in card_txt
 
 
 def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: Path):
@@ -182,7 +153,6 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     board_dir = tmp_path / "stale_board"
 
     assert _run_cli("sch-build", "--spec", str(spec_path), "--out-dir", str(board_dir)).returncode == 0
-    assert _run_cli("auto-layout", "--legacy-auto", "--path", str(board_dir), "--grid", "12.0", "--seed", "6").returncode == 0
 
     # 1. Downgrade generator version to v1.1.0 + mutate on-disk spec to simulate stale artifact + spec drift
     manifest_p = board_dir / MANIFEST_FILENAME
@@ -195,15 +165,14 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     on_disk_spec["board_name"] = "Drifted_After_Build"
     on_disk_spec_p.write_text(json.dumps(on_disk_spec, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Downstream pcb-route MUST emit stale + spec_drift warnings on stderr AND preserve generator.version = "1.1.0"
-    p_rt = _run_cli("pcb-route", "--legacy-auto", "--path", str(board_dir), "--grid", "12.0")
-    assert p_rt.returncode == 0, p_rt.stderr
-    rt = json.loads(p_rt.stdout)
-    assert rt["provenance"]["stale"] is True
-    assert rt["provenance"]["spec_drift"] is True
-    assert any("v1.1.0" in w for w in rt["stale_warnings"])
-    assert any("spec_sha256" in w for w in rt["stale_warnings"])
-    assert "v1.1.0" in p_rt.stderr
+    # Downstream workflow-check MUST report stale + spec_drift while preserving generator.version = "1.1.0"
+    p_wf = _run_cli("workflow-check", "--path", str(board_dir))
+    assert p_wf.returncode == 0, p_wf.stderr
+    wf = json.loads(p_wf.stdout)
+    assert wf["provenance"]["stale"] is True
+    assert wf["provenance"]["spec_drift"] is True
+    assert any("v1.1.0" in w for w in wf["stale_warnings"])
+    assert any("spec_sha256" in w for w in wf["stale_warnings"])
     assert json.loads(manifest_p.read_text(encoding="utf-8"))["generator"]["version"] == "1.1.0"
 
     # Default tapeout-signoff (strict_freshness=True by default!) MUST FAIL on stale v1.1.0 + spec drift
@@ -227,28 +196,21 @@ def test_v160_stale_artifact_spec_drift_and_erc_false_green_rejected(tmp_path: P
     assert ts_legacy["provenance"]["reason"] == "legacy_agent_build_without_manifest"
     assert any(f["code"] == "STALE_ARTIFACT" for f in ts_legacy["findings"])
 
-    # 2. Simulate a stale v1.1 project whose spec lacks NC declarations for unused MCU pins
-    #    (keeps PCB LVS 100% clean while triggering real schematic E001 ERC errors!)
+    # 2. Simulate a stale v1.1 project whose spec lacks NC declarations for unused MCU pins -> triggers real E001 ERC errors!
     for pt in on_disk_spec.get("parts") or []:
         pins = pt.get("pins") or {}
         for pno in [k for k, v in pins.items() if str(v).upper() == "NC"]:
             del pins[pno]
     on_disk_spec_p.write_text(json.dumps(on_disk_spec, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Even with --allow-stale, default full-stack tapeout-signoff MUST FAIL on ERC > 0 despite LVS == 0!
+    # Even with --allow-stale, default full-stack tapeout-signoff MUST FAIL on ERC > 0!
     p_broken = _run_cli("tapeout-signoff", "--path", str(board_dir), "--allow-stale")
     assert p_broken.returncode == 1, p_broken.stdout
     ts_broken = json.loads(p_broken.stdout)
     assert ts_broken["verdict"] == "FAIL"
-    assert ts_broken["summary"]["lvs_error_count"] == 0
     assert ts_broken["summary"]["erc_errors"] > 0
     assert ts_broken["summary"]["sch_gate_failures"] > 0
     assert any(f["code"] == "EPRJ3_ERC_ERROR" for f in ts_broken["findings"])
-
-    # Explicit --lvs-only --allow-stale remains available for pure legacy LVS checks
-    p_lvs_only = _run_cli("tapeout-signoff", "--path", str(board_dir), "--lvs-only", "--allow-stale")
-    assert p_lvs_only.returncode == 0
-    assert json.loads(p_lvs_only.stdout)["verdict"] == "PASS"
 
 
 def test_v160_skill_mandatory_vs_optional_table_and_cross_version_hygiene():

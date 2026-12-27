@@ -13,9 +13,6 @@ from agent_eda_flow import (
     copper_geometry,
     eprj3_parser,
     gerber_ir,
-    hs_router,
-    pcb_router,
-    river_router,
     sch_topology_layout,
 )
 from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad
@@ -158,51 +155,6 @@ def _make_mini_board() -> ParsedPcb:
         poured_count=0,
         silk_texts=[],
     )
-
-
-def test_unified_routing_and_planning_return_contracts() -> None:
-    pcb = _make_mini_board()
-
-    # 1) route_coupled_diff_pairs contract
-    dp_res = hs_router.route_coupled_diff_pairs(
-        pcb,
-        [hs_router.DiffPairSpec(pos_net="DP_P", neg_net="DP_N", width_mil=5.0, gap_mil=5.0, layers=(1, 2))],
-        fab_clearance_mil=5.0,
-        fab_min_track_mil=5.0,
-    )
-    for k in ("ok", "tracks", "vias", "routed_nets", "routed_count", "routed_pairs", "total_pairs", "unrouted_pairs", "pairs"):
-        assert k in dp_res, f"Missing contract key {k} in route_coupled_diff_pairs"
-    assert dp_res["total_pairs"] == 1
-    assert dp_res["routed_pairs"] == 1
-    assert dp_res["routed_count"] == 2
-    assert dp_res["ok"] is True
-
-    # 2) route_pcb_builtin contract
-    rt_res = pcb_router.route_pcb_builtin(pcb, grid_mil=15.0, max_passes=2, rescue_seconds=3.0, run_diff_tuning=False)
-    for k in (
-        "ok", "connections_total", "connections_routed", "routed_count", "unrouted_count",
-        "routed_nets", "routed_nets_count", "unrouted_nets", "unrouted_nets_count",
-        "unrouted", "tracks", "vias",
-    ):
-        assert k in rt_res, f"Missing contract key {k} in route_pcb_builtin"
-    assert rt_res["routed_count"] == rt_res["connections_routed"]
-    assert rt_res["unrouted_count"] == len(rt_res["unrouted"])
-    assert rt_res["routed_nets_count"] == len(rt_res["routed_nets"])
-    assert rt_res["unrouted_nets_count"] == len(rt_res["unrouted_nets"])
-
-    # 3) plan_multilayer_bus_corridors & route_master_bus_rivers contract
-    plan_res = river_router.plan_multilayer_bus_corridors(
-        pcb,
-        [river_router.MasterBusRiverSpec(name="MINI_BUS", nets=("DP_P", "DP_N", "SIG_0"), layer_id=1)],
-    )
-    for k in ("ok", "groups_total", "groups_passed", "groups_failed", "insufficient_capacity_groups", "plans", "conflicts", "reserved_corridors"):
-        assert k in plan_res, f"Missing contract key {k} in plan_multilayer_bus_corridors"
-    assert plan_res["groups_total"] == plan_res["groups_passed"] + plan_res["groups_failed"]
-
-    riv_res = river_router.route_master_bus_rivers(pcb, explicit_rivers=[], auto_discover=False)
-    for k in ("ok", "tracks", "vias", "routed_nets", "routed_count", "groups_total", "groups_complete", "groups_failed", "rivers", "validation_errors"):
-        assert k in riv_res, f"Missing contract key {k} in route_master_bus_rivers"
-    assert riv_res["routed_count"] == len(riv_res["routed_nets"])
 
 
 # ---------------------------------------------------------------------------

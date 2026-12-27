@@ -1,7 +1,8 @@
-"""Regression tests for the [LEGACY-FROZEN] auto-solver hard gate (CLI + MCP) and first-class agent-authored MCP tools."""
+"""Regression tests for Wave 3 physical removal of legacy auto-solvers, permanent refusal stubs, pcb_metrics, and first-class agent-authored MCP tools."""
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import shutil
@@ -9,66 +10,80 @@ from pathlib import Path
 
 import pytest
 
-from agent_eda_flow import cli, mcp_server
+from agent_eda_flow import cli, mcp_server, pcb_metrics
 from agent_eda_flow.eprj3_bridge import run_eprj3_script
+from agent_eda_flow.eprj3_parser import load_project_docs, parse_pcb_from_docs
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples/manual-link"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = REPO_ROOT / "examples/manual-link"
 DESIGN = EXAMPLE / "design.json"
+CASE2_FIXED = REPO_ROOT / "examples/case2-4layer-mcu-emc-audit/fixed_board"
 NODE = pytest.mark.skipif(not shutil.which("node"), reason="Node required for V4 writer")
+
+REMOVED_LEGACY_SOLVER_MODULES = (
+    "pcb_router",
+    "pcb_placer",
+    "hs_router",
+    "river_router",
+    "bga_fanout",
+    "candidate_optimizer",
+    "board_orchestrator",
+    "local_repair",
+    "specctra_dsn",
+    "equal_budget_bench",
+    "pin_swap",
+    "auto_layout",
+)
+
+
+def test_12_legacy_auto_solver_files_physically_removed_and_zero_residual_imports() -> None:
+    """Hard guard: none of the 12 legacy auto-solver files exist and src/evals/scripts have zero imports of them."""
+    pkg_dir = REPO_ROOT / "src" / "agent_eda_flow"
+    for mod in REMOVED_LEGACY_SOLVER_MODULES:
+        assert not (pkg_dir / f"{mod}.py").exists(), f"Legacy auto-solver file must stay deleted: {mod}.py"
+
+    removed_set = set(REMOVED_LEGACY_SOLVER_MODULES)
+    residual_hits: list[str] = []
+    for folder in ("src", "evals", "scripts", "tests"):
+        base = REPO_ROOT / folder
+        if not base.exists():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    tail = (node.module or "").split(".")[-1]
+                    if tail in removed_set:
+                        residual_hits.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno} -> {node.module}")
+                    elif (node.module or "").endswith("agent_eda_flow") or node.module is None:
+                        for alias in node.names:
+                            if alias.name in removed_set:
+                                residual_hits.append(
+                                    f"{py_file.relative_to(REPO_ROOT)}:{node.lineno} -> from {node.module} import {alias.name}"
+                                )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if any(part in removed_set for part in alias.name.split(".")):
+                            residual_hits.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno} -> {alias.name}")
+    assert residual_hits == [], f"Residual imports of deleted legacy auto-solvers found: {residual_hits}"
 
 
 @pytest.mark.parametrize("cmd", ["pcb-place", "pcb-route", "auto-layout"])
-def test_cli_legacy_auto_commands_blocked_by_default(cmd: str, tmp_path: Path, monkeypatch, capsys) -> None:
-    monkeypatch.delenv("AGENT_EDA_ALLOW_LEGACY_AUTO", raising=False)
-    called = []
-    monkeypatch.setattr(cli, "run_pcb_place_file", lambda *a, **kw: called.append("place") or {"ok": True})
-    monkeypatch.setattr(cli, "run_pcb_route_file", lambda *a, **kw: called.append("route") or {"ok": True})
-    monkeypatch.setattr(cli, "run_autonomous_layout", lambda *a, **kw: called.append("auto") or {"ok": True})
-
-    rc = cli.main([cmd, "--path", str(tmp_path / "does_not_even_need_to_exist")])
+def test_cli_legacy_auto_commands_permanently_removed_exit_2(cmd: str, tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("AGENT_EDA_ALLOW_LEGACY_AUTO", "1")
+    rc = cli.main([cmd, "--legacy-auto", "--path", str(tmp_path / "any")])
     captured = capsys.readouterr()
     assert rc == 2
-    assert called == [], f"{cmd} must fail-fast before invoking legacy solver"
     payload = json.loads(captured.err)
     assert payload["ok"] is False
-    assert payload["error_code"] == "LEGACY_AUTO_FROZEN"
+    assert payload["error_code"] == "LEGACY_AUTO_REMOVED"
     assert payload["command"] == cmd
     assert "PLUGIN_AND_BASE_CHARTER.md" in payload["error"]
     assert "draw-pcb" in payload["error"]
-    assert "--legacy-auto" in payload["error"]
-    assert "AGENT_EDA_ALLOW_LEGACY_AUTO=1" in payload["error"]
+    assert "signal" in payload["recommended_commands"]
 
 
-@pytest.mark.parametrize(
-    ("cmd", "patch_attr"),
-    [
-        ("pcb-place", "run_pcb_place_file"),
-        ("pcb-route", "run_pcb_route_file"),
-        ("auto-layout", "run_autonomous_layout"),
-    ],
-)
-def test_cli_legacy_auto_allowed_via_flag_or_env(
-    cmd: str, patch_attr: str, tmp_path: Path, monkeypatch, capsys
-) -> None:
-    monkeypatch.delenv("AGENT_EDA_ALLOW_LEGACY_AUTO", raising=False)
-    calls: list[str] = []
-    monkeypatch.setattr(cli, patch_attr, lambda *a, **kw: calls.append(cmd) or {"ok": True, "stub": cmd})
-
-    # 1. Explicit --legacy-auto flag allows execution
-    rc_flag = cli.main([cmd, "--legacy-auto", "--path", str(tmp_path)])
-    assert rc_flag == 0
-    assert json.loads(capsys.readouterr().out)["stub"] == cmd
-    assert len(calls) == 1
-
-    # 2. Explicit AGENT_EDA_ALLOW_LEGACY_AUTO=1 env var allows execution
-    monkeypatch.setenv("AGENT_EDA_ALLOW_LEGACY_AUTO", "1")
-    rc_env = cli.main([cmd, "--path", str(tmp_path)])
-    assert rc_env == 0
-    assert json.loads(capsys.readouterr().out)["stub"] == cmd
-    assert len(calls) == 2
-
-
-def test_cli_help_highlights_recommended_and_legacy_frozen(capsys) -> None:
+def test_cli_help_highlights_recommended_and_removed_stubs(capsys) -> None:
     with pytest.raises(SystemExit) as se:
         cli.main(["--help"])
     assert se.value.code == 0
@@ -76,62 +91,44 @@ def test_cli_help_highlights_recommended_and_legacy_frozen(capsys) -> None:
     for rec in ("signal", "draw-sch", "draw-pcb", "sch-audit", "pcb-audit", "client-verify", "lcsc-pins"):
         assert rec in help_text
     assert "[RECOMMENDED]" in help_text
-    assert "[LEGACY-FROZEN]" in help_text
+    assert "[REMOVED]" in help_text
     assert "PLUGIN_AND_BASE_CHARTER.md" in help_text
 
 
-def test_mcp_tools_expose_agent_authored_and_hide_legacy_frozen(monkeypatch) -> None:
-    monkeypatch.delenv("AGENT_EDA_ALLOW_LEGACY_AUTO", raising=False)
-    assert len(mcp_server.TOOLS) == 53
+def test_mcp_tools_expose_only_active_base_tools() -> None:
+    assert len(mcp_server.TOOLS) == 45
+    assert not hasattr(mcp_server, "LEGACY_FROZEN_TOOLS")
     names = [t["name"] for t in mcp_server.TOOLS]
     assert names[:3] == ["eda_signal", "eda_draw_sch", "eda_draw_pcb"]
+    assert len(names) == len(set(names))
 
-    frozen_names = {t["name"] for t in mcp_server.LEGACY_FROZEN_TOOLS}
-    assert frozen_names == {"eda_pcb_place", "eda_pcb_route", "eda_auto_layout"}
-    assert not (frozen_names & set(names))
-
-    default_exposed = {t["name"] for t in mcp_server.list_exposed_tools()}
-    assert {"eda_signal", "eda_draw_sch", "eda_draw_pcb"} <= default_exposed
-    assert not (frozen_names & default_exposed)
-
-    monkeypatch.setenv("AGENT_EDA_ALLOW_LEGACY_AUTO", "1")
-    env_exposed = {t["name"] for t in mcp_server.list_exposed_tools()}
-    assert frozen_names <= env_exposed
+    exposed = {t["name"] for t in mcp_server.list_exposed_tools()}
+    assert exposed == set(names)
+    assert not (mcp_server.LEGACY_REMOVED_TOOL_NAMES & exposed)
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "patch_attr"),
+    "tool_name",
     [
-        ("eda_pcb_place", "run_pcb_place_file"),
-        ("eda_pcb_route", "run_pcb_route_file"),
-        ("eda_auto_layout", "run_autonomous_layout"),
+        "eda_pcb_place",
+        "eda_pcb_route",
+        "eda_auto_layout",
+        "eda_pcb_pour_and_fanout",
+        "eda_pcb_silk_align",
+        "eda_dsn_export",
+        "eda_ses_import",
+        "eda_pin_swap",
+        "eda_crystal_macro",
+        "eda_keepout_gen",
+        "eda_route_plan",
     ],
 )
-def test_mcp_dispatch_blocks_legacy_frozen_by_default_and_allows_opt_in(
-    tool_name: str, patch_attr: str, tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.delenv("AGENT_EDA_ALLOW_LEGACY_AUTO", raising=False)
-    calls: list[str] = []
-    monkeypatch.setattr(mcp_server, patch_attr, lambda *a, **kw: calls.append(tool_name) or {"ok": True, "stub": tool_name})
-
-    with pytest.raises(ValueError, match=r"LEGACY_AUTO_FROZEN.*PLUGIN_AND_BASE_CHARTER\.md"):
-        mcp_server.dispatch_tool(tool_name, {"project_path": str(tmp_path)})
-    assert calls == []
-
-    # Opt-in via allow_legacy_auto=True
-    res1 = mcp_server.dispatch_tool(tool_name, {"project_path": str(tmp_path), "allow_legacy_auto": True})
-    assert res1["stub"] == tool_name
-    assert len(calls) == 1
-
-    # Opt-in via AGENT_EDA_ALLOW_LEGACY_AUTO=1
-    monkeypatch.setenv("AGENT_EDA_ALLOW_LEGACY_AUTO", "1")
-    res2 = mcp_server.dispatch_tool(tool_name, {"project_path": str(tmp_path)})
-    assert res2["stub"] == tool_name
-    assert len(calls) == 2
+def test_mcp_dispatch_permanently_rejects_removed_legacy_tools(tool_name: str, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"LEGACY_AUTO_REMOVED.*PLUGIN_AND_BASE_CHARTER\.md"):
+        mcp_server.dispatch_tool(tool_name, {"project_path": str(tmp_path), "allow_legacy_auto": True})
 
 
 def test_mcp_stdio_tools_list_and_legacy_error_roundtrip(monkeypatch) -> None:
-    monkeypatch.delenv("AGENT_EDA_ALLOW_LEGACY_AUTO", raising=False)
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         {
@@ -151,14 +148,51 @@ def test_mcp_stdio_tools_list_and_legacy_error_roundtrip(monkeypatch) -> None:
     assert len(lines) == 2
 
     tool_names = [t["name"] for t in lines[0]["result"]["tools"]]
+    assert len(tool_names) == 45
     assert tool_names[:3] == ["eda_signal", "eda_draw_sch", "eda_draw_pcb"]
-    assert "eda_pcb_place" not in tool_names
-    assert "eda_pcb_route" not in tool_names
-    assert "eda_auto_layout" not in tool_names
+    for removed in ("eda_pcb_place", "eda_pcb_route", "eda_auto_layout", "eda_dsn_export", "eda_pin_swap"):
+        assert removed not in tool_names
 
     err_msg = lines[1]["error"]["message"]
-    assert "LEGACY_AUTO_FROZEN" in err_msg
+    assert "LEGACY_AUTO_REMOVED" in err_msg
     assert "eda_draw_pcb" in err_msg
+
+
+def test_pcb_metrics_pure_readonly_functions_on_real_board() -> None:
+    """Verify extracted pure read-only geometry/metrics/audit functions in pcb_metrics.py."""
+    pcb = parse_pcb_from_docs(load_project_docs(CASE2_FIXED))
+
+    # Geometry primitives & octilinear check
+    assert pcb_metrics._is_octilinear_seg((0.0, 0.0), (100.0, 100.0)) is True
+    assert pcb_metrics._is_octilinear_seg((0.0, 0.0), (100.0, 37.0)) is False
+    assert pcb_metrics._seg_to_point_dist(0.0, 0.0, 100.0, 0.0, 50.0, 10.0) == pytest.approx(10.0)
+    assert pcb_metrics._seg_to_seg_dist(0.0, 0.0, 100.0, 0.0, 0.0, 20.0, 100.0, 20.0) == pytest.approx(20.0)
+
+    # Geometry fingerprint & required nets
+    geom = pcb_metrics.describe_pcb_geometry(pcb)
+    assert isinstance(geom.get("sha256"), str) and len(geom["sha256"]) == 64
+    req_nets = pcb_metrics._required_nets_from_pcb(pcb)
+    assert "GND" in req_nets
+
+    # Crystal cluster discovery, EMC keepouts, grade normalization & 4L power selection
+    clusters = pcb_metrics.discover_crystal_clusters(pcb)
+    assert isinstance(clusters, list)
+    regs, slots = pcb_metrics.synthesize_emc_keepouts_and_slots(pcb)
+    assert isinstance(regs, list) and isinstance(slots, list)
+    norm = pcb_metrics.normalize_layout_score_grade({"score": 72, "grade": "CARBON", "hard_blocked": True})
+    assert norm["grade"] != "CARBON"
+    all_pads = [p for c in pcb.components.values() for p in c.pads]
+    assert "GND" in pcb_metrics.GND_PLANE_SET
+    pwr4 = pcb_metrics.select_primary_4l_power_net(all_pads)
+    assert pwr4 is None or isinstance(pwr4, str)
+
+    # BGA detection, timing/aesthetics audits, copper connectivity
+    assert isinstance(pcb_metrics.detect_bga_arrays(pcb), list)
+    timing = pcb_metrics.audit_pcb_timing_and_diff_pairs(pcb)
+    aesthetics = pcb_metrics.audit_pcb_routing_aesthetics(pcb)
+    assert isinstance(timing, dict) and isinstance(aesthetics, dict)
+    conn = pcb_metrics.verify_candidate_copper_connectivity(pcb, pcb, req_nets)
+    assert isinstance(conn, dict)
 
 
 @NODE

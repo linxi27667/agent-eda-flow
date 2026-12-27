@@ -30,54 +30,40 @@ def test_v130_roadmap_progress_first_three_way_entry_and_json_contracts(tmp_path
     assert 1 in rm_sch["progress_assessment"]["skip_phases"]
 
 
-def test_v130_cli_pcb_place_accepts_plan_without_mutating_source_and_workflow_tracks_phases(tmp_path: Path):
-    """Verify `pcb-place --plan` works on a fresh copy, `pcb-route --no-pour` advances S6 -> S7 Silkscreen, and pour completes S8."""
+def test_v130_cli_plan_init_and_agent_authored_draw_pcb_preserve_source(tmp_path: Path):
+    """Verify `plan-init` + `draw-pcb` work on a fresh copy without mutating source and `workflow-check` tracks stages."""
     plan_file = tmp_path / "board-plan.json"
     assert cli_main(["plan-init", "--path", str(CASE1_BOARD), "--out-plan", str(plan_file)]) == 0
     assert plan_file.is_file()
 
     work_dir = tmp_path / "case1_work"
-    assert (
-        cli_main(
-            [
-                "pcb-place",
-                "--legacy-auto",
-                "--path",
-                str(CASE1_BOARD),
-                "--out",
-                str(work_dir),
-                "--plan",
-                str(plan_file),
-            ]
-        )
-        == 0
-    )
-    assert work_dir.is_dir()
-
-    rt = dispatch_tool(
-        "eda_pcb_route",
+    res = dispatch_tool(
+        "eda_draw_pcb",
         {
-            "allow_legacy_auto": True,
-            "project_path": str(work_dir),
-            "engine": "builtin",
-            "stackup_code": "JLC04161H-7628",
-            "with_fanout_and_pour": False,
+            "project_path": str(CASE1_BOARD),
+            "out_dir": str(work_dir),
+            "actions": {
+                "colors": {"PWM_OUT": "#2f9e44"},
+                "pours": [
+                    {
+                        "net": "GND",
+                        "layer_id": 2,
+                        "name": "POUR_L2_GND_V130",
+                        "polygon": [[40, 40], [1860, 40], [1860, 1260], [40, 1260]],
+                    }
+                ],
+            },
         },
     )
-    assert rt["routing_completion_pct"] == 100.0
-    wf_after_route = dispatch_tool("eda_workflow_check", {"project_path": str(work_dir)})
-    assert any(st["stage"] == "S6_STAGED_6WAVE_COROUTING" and st["passed"] for st in wf_after_route["stages"])
-    assert wf_after_route["current_blocking_stage"] in {"S7_ONBODY_TIGHT_SILKSCREEN", "S8_4SOURCE_TAPEOUT_SIGNOFF"}
-
-    assert cli_main(["pcb-silk", "--path", str(work_dir), "--style", "on-body-tight"]) == 0
-    assert cli_main(["pcb-pour", "--path", str(work_dir)]) == 0
-    lvs = dispatch_tool("eda_tapeout_signoff", {"project_path": str(work_dir)})
-    assert lvs["passed"] is True
-    assert lvs["verdict"] == "PASS"
+    assert work_dir.is_dir()
+    assert len(res["added_pours"]) == 1
+    assert res["colors"] == ["PWM_OUT"]
+    wf = dispatch_tool("eda_workflow_check", {"project_path": str(work_dir)})
+    assert isinstance(wf.get("stages"), list) and len(wf["stages"]) >= 4
 
 
 def test_v130_multi_model_bench_schemas_valid_for_gemini_openai_anthropic(tmp_path: Path):
-    """Ensure all 53 MCP tool schemas serialize cleanly across Gemini, OpenAI, and Anthropic."""
+    """Ensure all 45 active MCP tool schemas serialize cleanly across Gemini, OpenAI, and Anthropic."""
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "evals" / "multi_model_bench.py"), "--mode", "validate-schemas"],
         cwd=REPO_ROOT,
@@ -87,6 +73,6 @@ def test_v130_multi_model_bench_schemas_valid_for_gemini_openai_anthropic(tmp_pa
     )
     rep = json.loads(proc.stdout)
     assert rep["ok"] is True
-    assert rep["tools_count"] == 53
+    assert rep["tools_count"] == 45
     assert rep["gemini_empty_parameter_violations"] == []
     shutil.rmtree(tmp_path, ignore_errors=True)

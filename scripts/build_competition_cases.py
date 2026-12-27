@@ -24,7 +24,6 @@ from typing import Any
 
 from agent_eda_flow.eprj3_bridge import run_eprj3_script
 from agent_eda_flow.eprj3_parser import load_project_docs, parse_pcb_from_docs
-from agent_eda_flow.pcb_router import route_pcb_builtin
 from agent_eda_flow.pcb_writer import (
     PcbPatch,
     PlacementUpdate,
@@ -656,23 +655,37 @@ def build_case2_4layer_mcu_emc_audit() -> None:
             "CN2": {"Supplier Part": "C496550", "Manufacturer Part": "SMA-KWE", "Value": "SMA-50R"},
         },
     )
-    fixed_pcb = parse_pcb_from_docs(load_project_docs(fixed_dir))
-    fixed_route = route_pcb_builtin(
-        fixed_pcb,
-        grid_mil=15.0,
-        max_passes=5,
-        skip_plane_nets_on_4layer=False,
-        stackup_code="JLC04161H-7628",
-    )
-    if not fixed_route["ok"]:
-        raise RuntimeError(f"Case 2 fixed_board routing incomplete: {fixed_route['unrouted']}")
+    copper_file = case_dir / "fixed_copper.json"
+    copper_data = json.loads(copper_file.read_text(encoding="utf-8"))
+    fixed_tracks = [
+        TrackSpec(
+            net=str(t["net"]),
+            layer_id=int(t["layer_id"]),
+            x1=float(t["x1"]),
+            y1=float(t["y1"]),
+            x2=float(t["x2"]),
+            y2=float(t["y2"]),
+            width=float(t["width"]),
+        )
+        for t in copper_data["tracks"]
+    ]
+    fixed_vias = [
+        ViaSpec(
+            net=str(v["net"]),
+            x=float(v["x"]),
+            y=float(v["y"]),
+            via_d=float(v["via_d"]),
+            hole_d=float(v["hole_d"]),
+        )
+        for v in copper_data["vias"]
+    ]
     write_pcb_patch(
         fixed_dir,
         PcbPatch(
             clear_existing_tracks=True,
             clear_existing_vias=True,
-            tracks=fixed_route["tracks"],
-            vias=fixed_route["vias"],
+            tracks=fixed_tracks,
+            vias=fixed_vias,
             regions=[
                 # Fixed E: L1-only AN2867 keepout covering full {C2, C3, X1} cluster; L2_GND stays 100% solid Faraday shield!
                 RegionSpec(

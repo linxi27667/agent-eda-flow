@@ -21,14 +21,6 @@ from .audit import audit_enet_data
 from .board_plan import load_board_plan
 from .board_views import extract_unrouted_airwires, measure_routing_quality
 from .bom_optimizer import optimize_bom_from_enet
-from .candidate_optimizer import (
-    _detect_layer_role_violations,
-    _detect_pcb_half_diff_violations,
-    _detect_pour_masked_unrouted_signals,
-    _required_nets_from_pcb,
-    describe_pcb_geometry,
-    verify_candidate_copper_connectivity,
-)
 from .eprj3_bridge import run_full_eprj3_gates
 from .eprj3_parser import (
     active_copper_layers,
@@ -43,6 +35,14 @@ from .ibom import render_ibom_html
 from .lens import render_contact_sheet_svg, render_signoff_workbench_html
 from .pcb_audit import audit_pcb_geometry, render_pcb_audit_svg
 from .pcb_inspector import audit_footprint_body_discrepancies
+from .pcb_metrics import (
+    _detect_layer_role_violations,
+    _detect_pcb_half_diff_violations,
+    _detect_pour_masked_unrouted_signals,
+    _required_nets_from_pcb,
+    describe_pcb_geometry,
+    verify_candidate_copper_connectivity,
+)
 from .physics_solver import solve_schematic_physics
 from .power_graph import build_power_tree_report, render_power_tree_svg
 from .si_pi_engine import audit_pcb_power_integrity

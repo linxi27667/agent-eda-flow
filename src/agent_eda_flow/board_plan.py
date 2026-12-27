@@ -1630,7 +1630,7 @@ def verify_board_plan(pcb: ParsedPcb, plan: BoardPlan) -> dict[str, Any]:
         )
     xtal_enforced_members: set[str] = set()
     if not plan.allow_custom_crystal_geometry:
-        from .pcb_placer import discover_crystal_clusters
+        from .pcb_metrics import discover_crystal_clusters
 
         for _cl in discover_crystal_clusters(pcb):
             if _cl.get("kind") == "passive_pi_sandwich" and _cl.get("parent_ic") in pcb.components:

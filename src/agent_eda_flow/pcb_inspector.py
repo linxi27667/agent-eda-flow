@@ -1819,13 +1819,13 @@ def inspect_pcb_spatial(
         }
 
     if v == "timing":
-        from .hs_router import audit_pcb_timing_and_diff_pairs
+        from .pcb_metrics import audit_pcb_timing_and_diff_pairs
 
         return audit_pcb_timing_and_diff_pairs(pcb)
 
     if v == "aesthetics":
-        from .hs_router import audit_pcb_routing_aesthetics
         from .master_rules import score_master_taishan_aesthetics
+        from .pcb_metrics import audit_pcb_routing_aesthetics
 
         aes = _refine_aesthetics_for_bga_and_meanders(pcb, audit_pcb_routing_aesthetics(pcb))
         aes["master_taishan_score"] = score_master_taishan_aesthetics(pcb)

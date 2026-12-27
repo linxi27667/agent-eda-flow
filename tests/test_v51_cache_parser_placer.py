@@ -7,7 +7,6 @@ and LCSC standard_parts.json catalog parity.
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -27,14 +26,11 @@ from agent_eda_flow.eprj3_parser import (
     ParsedPcb,
     PcbComponent,
     PcbPad,
-    load_project_docs,
     parse_container_text,
     parse_pcb_from_docs,
 )
-from agent_eda_flow.pcb_placer import (
+from agent_eda_flow.pcb_metrics import (
     normalize_layout_score_grade,
-    run_keepout_gen_file,
-    synthesize_an2867_crystal_tracks,
     synthesize_emc_keepouts_and_slots,
 )
 
@@ -623,130 +619,6 @@ def test_d1_keepouts_exclude_fiducials_active_xo_and_common_mode_chokes() -> Non
     for cmc_ref in ("L2", "L3", "L4"):
         assert not any(nm.endswith(f"_{cmc_ref}") for nm in names), f"Unexpected BUCK keepout for CMC {cmc_ref}: {names}"
     assert "BUCK_SLVA477_BODY_L1_L1" in names
-
-
-def test_d1_keepout_gen_deduplicates_repeated_runs_and_preserves_user_regions(tmp_path: Path) -> None:
-    def _rec(rtype: str, rid: str, body: dict) -> str:
-        return json.dumps({"type": rtype, "id": rid, "ticket": 1}) + "||" + json.dumps(body) + "|"
-
-    proj = tmp_path / "ko_dedup_proj"
-    (proj / "pcb").mkdir(parents=True)
-    fp_uuid = "fp_ind_001"
-    pcb_lines = [
-        _rec("DOCHEAD", "", {"docType": "FOOTPRINT", "uuid": fp_uuid, "client": "test"}),
-        _rec("PAD", "p1", {"num": "1", "layerId": 1, "centerX": -110.0, "centerY": 0.0, "defaultPad": {"padType": "RECT", "width": 60.0, "height": 120.0}}),
-        _rec("PAD", "p2", {"num": "2", "layerId": 1, "centerX": 110.0, "centerY": 0.0, "defaultPad": {"padType": "RECT", "width": 60.0, "height": 120.0}}),
-        _rec("DOCHEAD", "", {"docType": "PCB", "uuid": "pcb_ko_dedup", "client": "test"}),
-        _rec("META", "meta1", {"title": "PCB1"}),
-        _rec("LAYER", "lay1", {"layers": {"1": {"name": "Top"}, "2": {"name": "Bottom"}, "15": {"name": "Inner1"}, "16": {"name": "Inner2"}}}),
-        _rec("POLY", "out1", {"layerId": 11, "path": [0, 0, "L", 2400, 0, 2400, 1800, 0, 1800, 0, 0]}),
-        _rec("COMPONENT", "c_l1", {"x": 1200.0, "y": 900.0, "angle": 0.0, "layerId": 1}),
-        _rec("ATTR", "a1", {"parentId": "c_l1", "key": "Designator", "value": "L1"}),
-        _rec("ATTR", "a2", {"parentId": "c_l1", "key": "Footprint", "value": fp_uuid}),
-        _rec("ATTR", "a3", {"parentId": "c_l1", "key": "Manufacturer Part", "value": "FXL0630-8R2-M"}),
-        _rec("REGION", "r_manual", {
-            "layerId": 1,
-            "name": "USER_MANUAL_KEEPOUT",
-            "locked": True,
-            "prohibitType": ["COPPER"],
-            "path": [[10, 10, "L", 90, 10, 90, 90, 10, 90, 10, 10]],
-        }),
-    ]
-    (proj / "pcb" / "PCB1.epcb2").write_text("\n".join(pcb_lines) + "\n", encoding="utf-8")
-
-    plan_path = tmp_path / "plan.json"
-    plan_path.write_text(
-        json.dumps({
-            "schema": "agent-eda-flow/board-plan/v1",
-            "stackup": "JLC04161H-7628",
-            "fabrication": {
-                "min_track_mil": 6.0, "copper_clearance_mil": 6.0, "edge_clearance_mil": 12.0,
-                "min_drill_mil": 12.0, "min_hole_gap_mil": 12.0, "min_annular_ring_mil": 5.0,
-            },
-            "keepouts": [
-                {"name": "RF_ANTENNA_ZONE", "layers": [1, 2, 15, 16], "rect_mil": [1800, 1300, 2300, 1700]},
-            ],
-        }),
-        encoding="utf-8",
-    )
-    custom = [
-        {"name": "MECH_BRACKET", "layers": [1, 2], "rect_mil": [100, 1400, 400, 1700]},
-        # Duplicate entry inside the same invocation must also collapse to 1
-        {"name": "MECH_BRACKET", "layers": [1, 2], "rect_mil": [100, 1400, 400, 1700]},
-    ]
-
-    r1 = run_keepout_gen_file(proj, out_path=proj, plan_path=plan_path, custom_keepouts=custom)
-    pcb1 = parse_pcb_from_docs(load_project_docs(proj))
-    r2 = run_keepout_gen_file(proj, out_path=proj, plan_path=plan_path, custom_keepouts=custom)
-    pcb2 = parse_pcb_from_docs(load_project_docs(proj))
-    r3 = run_keepout_gen_file(proj, out_path=proj, plan_path=plan_path, custom_keepouts=custom)
-    pcb3 = parse_pcb_from_docs(load_project_docs(proj))
-
-    assert r1["ok"] and r2["ok"] and r3["ok"]
-    assert len(pcb1.regions) == len(pcb2.regions) == len(pcb3.regions)
-    names_final = [r.name for r in pcb3.regions]
-    assert "USER_MANUAL_KEEPOUT" in names_final
-    assert names_final.count("RF_ANTENNA_ZONE_L1") == 1
-    assert names_final.count("MECH_BRACKET_L1") == 1
-
-
-def test_d2_crystal_preroute_width_050mm_lqfp_prevents_45deg_drc() -> None:
-    # 0.50 mm = 19.685 mil pitch LQFP MCU pads (width 11.8 mil, length 40 mil)
-    pitch_050 = 0.50 / 0.0254
-    u1_pads = [
-        ("11", -200.0, -pitch_050, "VDD_3V3", 40.0, 11.8, 0.0),
-        ("12", -200.0, 0.0, "HSE_IN", 40.0, 11.8, 0.0),
-        ("13", -200.0, pitch_050, "HSE_OUT", 40.0, 11.8, 0.0),
-        ("14", -200.0, 2.0 * pitch_050, "NRST", 40.0, 11.8, 0.0),
-    ]
-    comps = {
-        "U1": _mk_comp("U1", "STM32F407VET6", 1500.0, 1000.0, u1_pads),
-        "C1": _mk_comp("C1", "18pF", 1180.0, 980.0, [("1", 18, 0, "HSE_IN", 22, 22, 0), ("2", -18, 0, "GND", 22, 22, 0)]),
-        "C2": _mk_comp("C2", "18pF", 1180.0, 1040.0, [("1", 18, 0, "HSE_OUT", 22, 22, 0), ("2", -18, 0, "GND", 22, 22, 0)]),
-        "X1": _mk_comp(
-            "X1",
-            "8MHz",
-            1040.0,
-            1010.0,
-            [
-                ("1", 40, -30, "HSE_IN", 32, 28, 0),
-                ("2", -40, -30, "GND", 32, 28, 0),
-                ("3", 40, 30, "HSE_OUT", 32, 28, 0),
-                ("4", -40, 30, "GND", 32, 28, 0),
-            ],
-        ),
-    }
-    pcb = ParsedPcb(
-        title="PCB1",
-        uuid="u_xtal",
-        board_bbox=(0.0, 0.0, 3000.0, 2000.0),
-        board_outline=[(0.0, 0.0), (3000.0, 0.0), (3000.0, 2000.0), (0.0, 2000.0)],
-        cutouts=[],
-        layers={1: {"name": "Top"}, 2: {"name": "Bottom"}, 15: {"name": "Inner1"}, 16: {"name": "Inner2"}},
-        nets={"HSE_IN", "HSE_OUT", "GND", "VDD_3V3", "NRST"},
-        components=comps,
-        tracks=[],
-        vias=[],
-        regions=[],
-        pours=[],
-        poured_count=0,
-        silk_texts=[],
-    )
-
-    tracks_6 = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0, min_clearance_mil=6.0)
-    assert tracks_6
-    widths_6 = {t.width for t in tracks_6}
-    assert all(6.0 <= w <= 8.0 for w in widths_6), widths_6
-    # Parallel 45-deg edge-to-edge clearance MUST stay >= 5.9 mil (>> 4.0 mil EasyEDA Pro DRC floor!)
-    for w in widths_6:
-        assert (pitch_050 / math.sqrt(2.0) - w) >= 5.9
-
-    # Even when caller passes 4.0 mil clearance, floor max(clearance_mil, 4.5) still keeps 45-deg gap >= 4.5 mil!
-    tracks_4 = synthesize_an2867_crystal_tracks(pcb, width_mil=10.0, min_clearance_mil=4.0)
-    assert tracks_4
-    for t in tracks_4:
-        assert 6.0 <= t.width < 9.5
-        assert (pitch_050 / math.sqrt(2.0) - t.width) >= 4.49
 
 
 def test_d3_normalize_layout_score_grade_never_good_on_low_or_blocked() -> None:

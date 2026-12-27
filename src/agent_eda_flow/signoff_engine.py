@@ -620,7 +620,7 @@ def run_production_signoff(
                         )
 
     # A7-04: Passive crystal oscillation nets MUST have zero signal vias
-    from .pcb_placer import discover_crystal_clusters
+    from .pcb_metrics import discover_crystal_clusters
 
     xtal_sig_nets: set[str] = set()
     for cl_x in discover_crystal_clusters(pcb):

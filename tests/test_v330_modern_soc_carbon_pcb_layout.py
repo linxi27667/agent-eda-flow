@@ -367,7 +367,7 @@ def test_v330_modern_soc_carbon_layout_zero_overlap_and_anchored_rerun() -> None
     assert sol["mode"] == "modern_soc_carbon"
     _apply_placements(pcb, sol["placements"])
     from agent_eda_flow.eprj3_parser import PcbRegion, points_bbox
-    from agent_eda_flow.pcb_placer import synthesize_emc_keepouts_and_slots
+    from agent_eda_flow.pcb_metrics import synthesize_emc_keepouts_and_slots
 
     exp_regs, _ = synthesize_emc_keepouts_and_slots(pcb)
     pcb.regions = [

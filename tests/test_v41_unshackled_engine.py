@@ -14,61 +14,12 @@ import json
 import subprocess
 from pathlib import Path
 
-from agent_eda_flow.agent_runtime import (
-    FREE_MODE_POWER_TOOLS,
-    STUDIO_INTERNAL_TOOLS,
-    build_system_prompt,
-    get_tools_for_stage,
-)
 from agent_eda_flow.diff_engine import diff_projects, render_eco_markdown
 from agent_eda_flow.eprj3_parser import ParsedPcb, PcbComponent, PcbPad
-from agent_eda_flow.mcp_server import TOOLS as MCP_TOOLS
 from agent_eda_flow.mcp_server import dispatch_tool
-from agent_eda_flow.pcb_inspector import analyze_pcb_congestion, render_congestion_svg
-from agent_eda_flow.pcb_placer import decongest_pcb_placement
 from agent_eda_flow.power_graph import build_power_tree_report, render_power_tree_svg
-from agent_eda_flow.studio_server import _classify_artifact_kind
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_v41_unshackled_free_mode_and_artifact_kinds() -> None:
-    assert len(MCP_TOOLS) == 53
-    free_tools = get_tools_for_stage("requirements", copilot_mode="free")
-    free_names = {t["name"] for t in free_tools}
-    assert len(free_tools) == len(FREE_MODE_POWER_TOOLS)
-    assert len(free_names) == len(MCP_TOOLS) + len(STUDIO_INTERNAL_TOOLS)
-
-    for previously_hidden in (
-        "eda_diff_revisions",
-        "eda_export_spice",
-        "eda_bom_optimize",
-        "eda_signoff_audit",
-        "eda_crystal_macro",
-        "eda_clone_channels",
-        "eda_pin_swap",
-        "eda_route_plan",
-        "eda_export_ibom",
-        "eda_verify_firmware_contract",
-        "eda_signal",
-        "eda_draw_sch",
-        "eda_draw_pcb",
-    ):
-        assert previously_hidden in free_names, f"{previously_hidden} must be exposed in free mode"
-    assert "eda_auto_layout" not in free_names, "frozen eda_auto_layout must stay hidden from default free mode"
-
-    p_free = build_system_prompt("requirements", "Demo", 1, 1, copilot_mode="free")
-    p_strict = build_system_prompt("requirements", "Demo", 1, 1, copilot_mode="strict")
-    assert "薄编排" in p_free
-    assert "第 1 轮" not in p_free
-    assert "第 2 轮" not in p_free
-    assert "use_client_lib=false" not in p_free
-    assert len(p_free) < len(p_strict)
-
-    assert _classify_artifact_kind(Path("power_tree.svg")) == "schematic"
-    assert _classify_artifact_kind(Path("board_congestion.svg")) == "pcb"
-    assert _classify_artifact_kind(Path("rev_diff.svg")) == "pcb"
-    assert _classify_artifact_kind(Path("eco_overlay.svg")) == "pcb"
 
 
 def _make_congested_pcb() -> ParsedPcb:
@@ -131,32 +82,6 @@ def _make_congested_pcb() -> ParsedPcb:
         poured_count=0,
         silk_texts=[],
     )
-
-
-def test_v41_congestion_xray_and_decongestion(tmp_path: Path) -> None:
-    pcb = _make_congested_pcb()
-    svg_path = tmp_path / "congestion.svg"
-    before = analyze_pcb_congestion(pcb, moat_mm=1.8, svg_out=svg_path)
-    assert before["fine_pitch_ics"][0]["ref"] == "U1"
-    intr_refs = [x["ref"] for x in before["moat_intruders"]]
-    assert "CN1" in intr_refs
-    assert "C1" not in intr_refs
-    assert svg_path.is_file()
-    svg_text = render_congestion_svg(pcb, before)
-    assert "Pre-Route Congestion X-Ray" in svg_text and "CN1" in svg_text
-
-    res = decongest_pcb_placement(pcb, locked_refs={"U1"}, moat_mm=1.8)
-    assert res["moved_count"] >= 1
-    assert res["after_intruders"] == 0
-    assert res["after_score"] >= res["before_score"]
-    # Verify U1 never moved
-    assert pcb.components["U1"].x == 1000.0 and pcb.components["U1"].y == 1000.0
-
-    # MCP inspect_view="congestion" check
-    case1 = REPO_ROOT / "examples" / "case1-555-typec-breath-led" / "board_eprj3"
-    mcp_svg = tmp_path / "case1_cong.svg"
-    mcp_res = dispatch_tool("eda_plan_init", {"project_path": str(case1), "inspect_view": "congestion", "svg_out": str(mcp_svg)})
-    assert mcp_res["ok"] is True and mcp_res["view"] == "congestion" and mcp_svg.is_file()
 
 
 def test_v41_power_tree_svg_and_burn_board_checks(tmp_path: Path) -> None:

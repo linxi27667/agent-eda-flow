@@ -228,7 +228,7 @@ class SignalPathSpec:
 
 @dataclass(frozen=True)
 class InterfaceGroupSpec:
-    """Structured interface routing/timing topology contract consumed by `river_router` and `pcb_router`."""
+    """Structured interface routing/timing topology contract for board inspection and signoff."""
 
     name: str
     interface_type: str  # "EMMC" | "LPDDR4X" | "LPDDR5" | "RGMII" | "PCIE" | "HDMI" | "MIPI" | "USB3"

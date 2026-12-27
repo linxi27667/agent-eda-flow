@@ -22,7 +22,6 @@ from agent_eda_flow.handoff import verify_firmware_pin_contract
 from agent_eda_flow.lens import render_contact_sheet_svg, run_lens_file
 from agent_eda_flow.mcp_server import dispatch_tool
 from agent_eda_flow.physics_solver import solve_schematic_physics
-from agent_eda_flow.pin_swap import STM32_ADC_PINS, optimize_mcu_pin_swap, run_pin_swap_file
 from agent_eda_flow.review_runner import run_one_shot_review
 from agent_eda_flow.si_pi_engine import JLCPCB_STACKUPS, build_stackup_design_profile
 from agent_eda_flow.signoff_engine import run_production_signoff
@@ -45,126 +44,6 @@ def test_16_jlcpcb_stackups_physical_coverage():
         prof = build_stackup_design_profile(code)
         w50 = prof["rf_50ohm_cpwg_12mil_gap"]["solved_width_mil"]
         assert 3.0 <= w50 <= 90.0
-
-
-def test_pinmux_safe_pin_swap_respects_adc_af_strapping_and_exti_mutex():
-    # STM32 MCU with mixed pin domains:
-    # - PA0 (ADC capable, Pin 1, West), PB0 (ADC capable, Pin 2, East) -> crossed ADC pair!
-    # - PD2 (Digital GPIO only, Pin 3), PE2 (Digital GPIO only, Pin 4) -> note PD2 & PE2 share EXTI2!
-    # - PD4 (Digital GPIO only, Pin 5)
-    # - PA9 (USART1_TX dedicated single-pin AF here, Pin 6)
-    # - PC13 (STM32 RTC restricted low-drive pin, Pin 7)
-    mcu_pads = [
-        PcbPad("1", "p1", "SENSOR_ADC0", 1, 900.0, 900.0, 20.0, 20.0),  # West, target is East
-        PcbPad("2", "p2", "BAT_ADC1", 1, 1200.0, 900.0, 20.0, 20.0),  # East, target is West
-        PcbPad("3", "p3", "ENC_IRQ_A", 1, 900.0, 820.0, 20.0, 20.0),
-        PcbPad("4", "p4", "ENC_IRQ_B", 1, 900.0, 760.0, 20.0, 20.0),
-        PcbPad("5", "p5", "RELAY_CTRL", 1, 1200.0, 760.0, 20.0, 20.0),
-        PcbPad("6", "p6", "MCU_USART1_TX", 1, 900.0, 700.0, 20.0, 20.0),
-        PcbPad("7", "p7", "TAMPER_STATUS", 1, 1200.0, 700.0, 20.0, 20.0),
-    ]
-    u1 = PcbComponent(
-        comp_id="c_u1",
-        designator="U1",
-        layer_id=1,
-        x=1050.0,
-        y=800.0,
-        angle=0.0,
-        mpn="STM32F407VET6",
-        pads=mcu_pads,
-        bbox=(880.0, 680.0, 1220.0, 920.0),
-    )
-    comps: dict[str, PcbComponent] = {"U1": u1}
-    targets = [
-        ("J1", "SENSOR_ADC0", 1700.0, 900.0),
-        ("J2", "BAT_ADC1", 300.0, 900.0),
-        ("J3", "ENC_IRQ_A", 1700.0, 760.0),
-        ("J4", "ENC_IRQ_B", 300.0, 820.0),
-        ("J5", "RELAY_CTRL", 300.0, 760.0),
-        ("J6", "MCU_USART1_TX", 1700.0, 700.0),
-        ("J7", "TAMPER_STATUS", 300.0, 700.0),
-    ]
-    for des, net, tx, ty in targets:
-        comps[des] = PcbComponent(
-            comp_id=f"c_{des}",
-            designator=des,
-            layer_id=1,
-            x=tx,
-            y=ty,
-            angle=0.0,
-            pads=[PcbPad("1", f"p_{des}", net, 1, tx, ty, 30.0, 30.0)],
-            bbox=(tx - 20.0, ty - 20.0, tx + 20.0, ty + 20.0),
-        )
-    pcb = ParsedPcb(
-        title="PinMux_Safety_Test",
-        uuid="pm01",
-        board_bbox=(0.0, 0.0, 2000.0, 1400.0),
-        board_outline=[(0.0, 0.0), (2000.0, 0.0), (2000.0, 1400.0), (0.0, 1400.0)],
-        cutouts=[],
-        layers={1: {"name": "Top"}, 2: {"name": "Bottom"}},
-        nets={p.net for c in comps.values() for p in c.pads},
-        components=comps,
-        tracks=[],
-        vias=[],
-        regions=[],
-        pours=[],
-        poured_count=0,
-        silk_texts=[],
-    )
-    enet = {
-        "components": {
-            "c_u1": {
-                "props": {"Designator": "U1", "Manufacturer Part": "STM32F407VET6"},
-                "pinInfoMap": {
-                    "1": {"name": "PA0", "net": "SENSOR_ADC0"},
-                    "2": {"name": "PB0", "net": "BAT_ADC1"},
-                    "3": {"name": "PD2", "net": "ENC_IRQ_A"},
-                    "4": {"name": "PE2", "net": "ENC_IRQ_B"},
-                    "5": {"name": "PD4", "net": "RELAY_CTRL"},
-                    "6": {"name": "PA9", "net": "MCU_USART1_TX"},
-                    "7": {"name": "PC13", "net": "TAMPER_STATUS"},
-                },
-            }
-        }
-    }
-    pin_num_to_code = {k: v["name"] for k, v in enet["components"]["c_u1"]["pinInfoMap"].items()}
-    res = optimize_mcu_pin_swap(
-        pcb,
-        mcu_des="U1",
-        allow_rotation_search=False,
-        pin_names=pin_num_to_code,
-        mcu_mpn="STM32F407VET6",
-    )
-    assert res["ok"] is True
-
-    final_by_pin = {p.num: p.net for p in u1.pads}
-    for sw in res["swap_table"]:
-        final_by_pin[sw["pin"]] = sw["new_net"]
-
-    # 1. Dedicated single-pin USART1_TX (PA9, pin 6) and restricted PC13 (pin 7) MUST stay locked!
-    assert final_by_pin["6"] == "MCU_USART1_TX"
-    assert final_by_pin["7"] == "TAMPER_STATUS"
-
-    # 2. Both analog signals MUST stay strictly within STM32_ADC_PINS (PA0/PB0, never PD2/PE2/PD4) and untangle!
-    for anet in ("SENSOR_ADC0", "BAT_ADC1"):
-        apin = next(k for k, v in final_by_pin.items() if v == anet)
-        assert pin_num_to_code[apin] in STM32_ADC_PINS
-    assert final_by_pin["2"] == "SENSOR_ADC0" and final_by_pin["1"] == "BAT_ADC1"
-
-    # 3. Two IRQ signals (ENC_IRQ_A, ENC_IRQ_B) MUST NOT both occupy EXTI2 (PD2=pin 3 and PE2=pin 4)!
-    irq_pins = [pin_num_to_code[k] for k, v in final_by_pin.items() if v in {"ENC_IRQ_A", "ENC_IRQ_B"}]
-    irq_exti_lines = [int(code[2:]) for code in irq_pins]
-    assert len(set(irq_exti_lines)) == 2, f"EXTI line collision not resolved: {irq_pins}"
-
-    # 4. Also test `--apply-copy` & `handoff_dir` sync on real `.eprj3`
-    with tempfile.TemporaryDirectory() as tmp:
-        copy_dir = Path(tmp) / "swapped_eprj3"
-        ho_dir = Path(tmp) / "handoff_out"
-        file_res = run_pin_swap_file(CASE3_REV_B, handoff_dir=ho_dir, apply_copy_dir=copy_dir)
-        assert file_res["ok"] is True
-        assert copy_dir.is_dir()
-        assert file_res["applied_copy"]["netlist_conserved"] is True
-        assert (ho_dir / "board_pins.h").is_file()
 
 
 def test_gate_s6_detects_return_path_split_crossing_and_long_decap_loop():

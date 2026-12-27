@@ -15,12 +15,8 @@ import pytest
 from agent_eda_flow import mcu_pinmux_validator as pm
 from agent_eda_flow import workflow_compiler as wf
 from agent_eda_flow.eprj3_parser import PcbRegion, RawDoc, parse_container_text
-from agent_eda_flow.pcb_placer import run_pcb_place_file
-from agent_eda_flow.pcb_router import run_pcb_route_file
 from agent_eda_flow.pcb_writer import PcbPatch, RegionSpec, apply_patch_to_container_text
 from agent_eda_flow.power_graph import evaluate_device_power_rules, parse_resistance_ohms
-from agent_eda_flow.quality_gate import audit_project_electrical_rules
-from agent_eda_flow.sch_builder import build_schematic_from_spec
 from agent_eda_flow.sch_engine import parse_schematics_from_docs
 
 
@@ -161,60 +157,6 @@ def test_v340_uncovered_mcu_fails_instead_of_silent_empty_pass() -> None:
     res = pm.validate_mcu_and_board_pinmux(enet)
     assert res["passed"] is False
     assert any(e.get("gate") == "G7_UNSUPPORTED_MCU_UNCOVERED" for e in res["errors"])
-
-
-def test_v340_write_entries_refuse_and_preserve_files_on_electrical_failure(tmp_path: Path) -> None:
-    """P0 electrical failure blocks workflow-check, pcb-place, and pcb-route BEFORE touching disk."""
-    out_dir = tmp_path / "p4_bad_psram"
-    spec = {
-        "schema": "agent-eda-flow/sch-spec/v1",
-        "board_name": "P4_BadPsram_Test",
-        "board": {"width_mil": 2400, "height_mil": 1600, "layers": 4, "stackup": "JLC04161H-7628"},
-        "parts": [
-            {
-                "id": "U5",
-                "mpn": "SY8089AAAC",
-                "value": "SY8089AAAC",
-                "pins": {"1": "VBUS_5V", "2": "GND", "3": "SW_3V3", "4": "VBUS_5V", "5": "FB_3V3"},
-            },
-            {"id": "L1", "mpn": "SWPA4020S2R2NT", "value": "2.2uH", "pins": {"1": "SW_3V3", "2": "SAFE_1V8"}},
-            {"id": "R4", "mpn": "0603WAF1003T5E", "value": "100kΩ", "pins": {"1": "SAFE_1V8", "2": "FB_3V3"}},
-            {"id": "R5", "mpn": "0603WAF2202T5E", "value": "22kΩ", "pins": {"1": "FB_3V3", "2": "GND"}},
-            {
-                "id": "U1",
-                "mpn": "ESP32-P4NRW32",
-                "value": "ESP32-P4NRW32",
-                "pins": {"9": "SAFE_1V8", "59": "SAFE_1V8", "67": "SAFE_1V8", "105": "GND"},
-            },
-        ],
-    }
-    build_schematic_from_spec(spec, out_dir, use_client_lib=False, auto_hydrate=False)
-    eprj = next(out_dir.glob("*.eprj3"))
-
-    elec = audit_project_electrical_rules(eprj)
-    assert elec["ok"] is False
-    assert {("U1.59", "PSRAM_ABS_MAX"), ("U1.67", "PSRAM_ABS_MAX")} <= {(f["ref"], f["code"]) for f in elec["findings"]}
-
-    before_hashes = _tree_sha256(out_dir)
-
-    wf_file = wf.evaluate_workflow_gates(eprj)
-    wf_dir = wf.evaluate_workflow_gates(out_dir)
-    for res in (wf_file, wf_dir):
-        assert res["start_at_phase"] == 1
-        assert 1 not in res["skip_phases"]
-        assert res["design_quality"]["ok"] is False
-        assert res["current_blocking_stage"].startswith("S1_")
-        assert "pcb-route" not in res["recommended_next_command"]
-
-    place_res = run_pcb_place_file(eprj, auto_plan=True, auto_resize_board=True)
-    assert place_res["ok"] is False
-    assert place_res["stage"] in {"design-quality", "electrical-rules"}
-
-    route_res = run_pcb_route_file(eprj, engine="builtin")
-    assert route_res["ok"] is False
-    assert route_res["stage"] in {"design-quality", "electrical-rules"}
-
-    assert _tree_sha256(out_dir) == before_hashes, "Rejected write entry must not mutate or create any file"
 
 
 def test_v340_sch_engine_does_not_misclassify_smd_with_width_height_as_frame() -> None:
