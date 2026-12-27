@@ -50,6 +50,7 @@ class PcbPad:
     plated: bool = True
     pad_local_w: float = 0.0
     pad_local_h: float = 0.0
+    pad_shape: str = "RECT"
 
 
 @dataclass
@@ -954,6 +955,7 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
                         "pad_offset_x": float(body.get("padOffsetX") or 0.0),
                         "pad_offset_y": float(body.get("padOffsetY") or 0.0),
                         "plated": is_plated,
+                        "pad_shape": str(dp.get("padType") or "RECT").upper(),
                     }
                 )
                 # Unplated (NPTH) mechanical mounting holes / slots in footprints also populate `fp_holes`
@@ -1612,6 +1614,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     plated=bool(rp.get("plated", True)),
                     pad_local_w=float(rp["w"]),
                     pad_local_h=float(rp["h"]),
+                    pad_shape=str(rp.get("pad_shape") or "RECT").upper(),
                 )
             )
             extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])

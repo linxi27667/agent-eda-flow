@@ -93,7 +93,12 @@ function resolveIcPart(p) {
   if (p.symbol) fail(`part "${p.id}": give "ic" OR "symbol", not both`);
   if (p.footprint) fail(`part "${p.id}": give "ic" OR "footprint", not both (the system library ships one)`);
   return Object.assign({}, p, {
-    libraryRef: { name: String(p.ic), lcsc: p.lcsc === undefined ? null : String(p.lcsc), subPartName: p.subPartName || undefined }
+    libraryRef: {
+      name: String(p.ic),
+      lcsc: p.lcsc === undefined ? null : String(p.lcsc),
+      deviceUuid: p.deviceUuid ? String(p.deviceUuid) : undefined,
+      subPartName: p.subPartName || undefined
+    }
   });
 }
 

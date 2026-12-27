@@ -207,7 +207,8 @@ function pcbGeometry(file) {
         w: rpw,
         h: rph,
         hole: holeVal,
-        layer: padLayer
+        layer: padLayer,
+        shape: String(d.padType || 'RECT').toUpperCase()
       });
     }
     if (!bodyRect && pads.length) {
@@ -433,10 +434,11 @@ function runDrc(file, opts) {
   const copper = [];
   for (const t of geo.tracks) copper.push({ net: t.net, rect: segRect(t), kind: 'track', layer: t.layer, track: t });
   for (const p of geo.pads) {
-    copper.push({ net: p.net, rect: padRect(p), kind: 'pad', ref: p.ref, num: p.num, layer: p.layer, hole: p.hole });
+    copper.push({ net: p.net, rect: padRect(p), kind: 'pad', ref: p.ref, num: p.num, layer: p.layer, hole: p.hole, pad: p });
   }
   for (const v of geo.vias) copper.push({ net: v.net, kind: 'via', layer: 12, via: v,
     rect: G.rect(v.x - v.width / 2, v.y - v.width / 2, v.x + v.width / 2, v.y + v.width / 2) });
+  const isRoundPad = (item) => Boolean(item && item.pad && item.pad.shape === 'ELLIPSE' && Math.abs(item.pad.w - item.pad.h) <= 0.1);
   const pointToBox = (p, box) => rectGap(G.rect(p.x, p.y, p.x, p.y), box);
   const lineGap = (a, b) => G.segsIntersect(a, b, true) ? 0 : Math.min(
     G.pointSegDist({ x: a.x1, y: a.y1 }, b), G.pointSegDist({ x: a.x2, y: a.y2 }, b),
@@ -444,12 +446,16 @@ function runDrc(file, opts) {
   const trackGap = (track, other) => {
     if (other.track) return lineGap(track, other.track) - (track.width + other.track.width) / 2;
     if (other.via) return G.pointSegDist(other.via, track) - (track.width + other.via.width) / 2;
+    if (isRoundPad(other)) return G.pointSegDist({ x: other.pad.x, y: other.pad.y }, track) - (track.width + other.pad.w) / 2;
     const { x1, y1, x2, y2 } = other.rect;
     if (G.segIntersectsRect(track, other.rect)) return -track.width / 2;
     const corners = [{ x: x1, y: y1 }, { x: x1, y: y2 }, { x: x2, y: y1 }, { x: x2, y: y2 }];
     return Math.min(pointToBox({ x: track.x1, y: track.y1 }, other.rect),
       pointToBox({ x: track.x2, y: track.y2 }, other.rect), ...corners.map((p) => G.pointSegDist(p, track))) - track.width / 2;
   };
+  const viaToPadGap = (via, padItem) => (isRoundPad(padItem)
+    ? Math.hypot(via.x - padItem.pad.x, via.y - padItem.pad.y) - (via.width + padItem.pad.w) / 2
+    : pointToBox(via, padItem.rect) - via.width / 2);
   const onSameLayer = (a, b) => a.layer === b.layer || a.layer === 12 || b.layer === 12;
   for (let i = 0; i < copper.length; i += 1) {
     for (let j = i + 1; j < copper.length; j += 1) {
@@ -471,8 +477,11 @@ function runDrc(file, opts) {
       if (rectGap(a.rect, b.rect) >= rules.clearance - 0.001) continue;
       const gap = Math.max(0, a.track ? trackGap(a.track, b) : b.track ? trackGap(b.track, a)
         : a.via && b.via ? Math.hypot(a.via.x - b.via.x, a.via.y - b.via.y) - (a.via.width + b.via.width) / 2
-        : a.via ? pointToBox(a.via, b.rect) - a.via.width / 2
-        : b.via ? pointToBox(b.via, a.rect) - b.via.width / 2 : rectGap(a.rect, b.rect));
+        : a.via ? viaToPadGap(a.via, b)
+        : b.via ? viaToPadGap(b.via, a)
+        : (isRoundPad(a) && isRoundPad(b)
+          ? Math.hypot(a.pad.x - b.pad.x, a.pad.y - b.pad.y) - (a.pad.w + b.pad.w) / 2
+          : rectGap(a.rect, b.rect)));
       if (gap < rules.clearance - 0.001) {
         const la = a.kind === 'pad' ? `pad ${a.ref}.${a.num}` : a.kind;
         const lb = b.kind === 'pad' ? `pad ${b.ref}.${b.num}` : b.kind;

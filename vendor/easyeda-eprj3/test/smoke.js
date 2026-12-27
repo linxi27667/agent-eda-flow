@@ -777,6 +777,66 @@ function main() {
       const ids = merged ? merged.parts.map((p) => p.id) : [];
       assert(new Set(ids).size === ids.length, 'apply keeps part ids unique', ids.join(','));
     }
+
+    // ---- Wave 7.1: cli-lib exact deviceUuid & LCSC identity propagation + mismatch guards ----
+    {
+      const CLI_LIB = require(path.join(SCRIPTS, 'lib', 'cli-lib'));
+      const D = require(path.join(SCRIPTS, 'lib', 'design'));
+      const norm = D.normalize({
+        name: 'mpn-uuid-check',
+        parts: [
+          { id: 'Q31', ic: '2SK3018', lcsc: 'C194460', deviceUuid: 'ff8d88baef56442c8ae35641ac727d1f', pins: { 1: 'G', 2: 'GND', 3: 'D' } },
+          { id: 'D5', ic: '1N5819WS', lcsc: 'C191023', pins: { 1: 'D', 2: 'VCC' } }
+        ],
+        powers: { VCC: 'up', GND: 'down' }
+      });
+      assert(norm.parts[0].libraryRef.deviceUuid === 'ff8d88baef56442c8ae35641ac727d1f'
+        && norm.parts[0].libraryRef.lcsc === 'C194460',
+        'design.normalize preserves deviceUuid and lcsc on libraryRef');
+      const entryQ31 = CLI_LIB.buildLibrarySchEntry({
+        part: {
+          id: 'Q31',
+          libraryRef: { name: '2SK3018', lcsc: 'C194460' },
+          libraryEntry: {
+            name: '2SK3018',
+            uuid: 'ff8d88baef56442c8ae35641ac727d1f',
+            libraryUuid: '0819f05c4eef4c71ace90d822a990e87',
+            supplierId: 'C194460',
+            footprintName: 'SOT-323-3_L2.0-W1.3-P1.30-LS2.1-BR'
+          }
+        },
+        x: 460, y: 400, rotation: 90
+      }, 'P1', 'Schematic1');
+      assert(entryQ31.deviceUuid === 'ff8d88baef56442c8ae35641ac727d1f'
+        && entryQ31.lcsc === 'C194460'
+        && entryQ31.footprintName === 'SOT-323-3_L2.0-W1.3-P1.30-LS2.1-BR'
+        && entryQ31.designator === 'Q31' && entryQ31.rotation === 90,
+        'buildLibrarySchEntry propagates exact deviceUuid, lcsc and footprintName');
+      const okId = CLI_LIB.checkPlacedDeviceIdentity({
+        wantLcsc: 'C194460',
+        gotProperties: { 'Supplier Part': 'c194460' }
+      });
+      assert(okId.ok === true && okId.gotLcsc === 'C194460',
+        'checkPlacedDeviceIdentity accepts exact matching LCSC (case-insensitive)');
+      const hijacked = CLI_LIB.checkPlacedDeviceIdentity({
+        wantLcsc: 'C194460',
+        gotProperties: { 'Supplier Part': 'C727148', 'Supplier Footprint': 'SOT-23' }
+      });
+      assert(hijacked.ok === false && /C194460/.test(hijacked.reason) && /C727148/.test(hijacked.reason),
+        'checkPlacedDeviceIdentity blocks silent same-MPN hijack (C194460 -> C727148)');
+      const cachedRow = {
+        name: '2SK3018',
+        uuid: '3e3153360bfe4a02975131d84fbd098b',
+        supplierId: 'C727148',
+        symbol: { bodyBBox: { minX: -20, minY: -20, maxX: 20, maxY: 20 }, pins: [{ pinNumber: '1', x: -30, y: 0 }] }
+      };
+      assert(CLI_LIB.isValidGeoCacheEntry(cachedRow, { lcsc: 'C194460' }) === false,
+        'isValidGeoCacheEntry rejects cached entry whose supplierId mismatches requested lcsc');
+      assert(CLI_LIB.isValidGeoCacheEntry(cachedRow, { deviceUuid: 'ff8d88baef56442c8ae35641ac727d1f' }) === false,
+        'isValidGeoCacheEntry rejects cached entry whose uuid mismatches requested deviceUuid');
+      assert(CLI_LIB.isValidGeoCacheEntry(cachedRow, { lcsc: 'C727148' }) === true,
+        'isValidGeoCacheEntry accepts cached entry matching requested lcsc');
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

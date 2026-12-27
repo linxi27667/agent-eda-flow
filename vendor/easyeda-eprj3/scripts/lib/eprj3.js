@@ -730,7 +730,9 @@ function buildFootprintDoc(spec) {
       hole,
       defaultPad: hole
         ? { padType: 'ELLIPSE', width, height }
-        : { padType: 'RECT', width, height, radius: 0 },
+        : (p.shape && ['ELLIPSE', 'OVAL'].includes(String(p.shape).toUpperCase())
+          ? { padType: String(p.shape).toUpperCase(), width, height }
+          : { padType: 'RECT', width, height, radius: 0 }),
       specialPad: [],
       padOffsetX: p.offsetX || 0, padOffsetY: p.offsetY || 0,
       relativeAngle: 90, plated: true, padType: 'NORMAL',

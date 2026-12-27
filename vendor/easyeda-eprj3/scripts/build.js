@@ -155,7 +155,7 @@ function makeLibrary(project, design) {
     // layout; the client places the official symbol itself (no doc download)
     if (part.libraryEntry) {
       const e = part.libraryEntry;
-      const key = `lib:${e.name}:${e.subPartName || ''}`;
+      const key = `lib:${e.uuid || e.name}:${e.subPartName || ''}`;
       if (!symbolCache.has(key)) {
         const sym = e.symbol || {};
         const b = sym.bodyBBox || sym.fullBBox || null;
@@ -250,7 +250,7 @@ function makeLibrary(project, design) {
     // the client creates the footprint instance itself during the post-pass
     if (part.libraryEntry) {
       const e = part.libraryEntry;
-      const key = `lib:${e.name}`;
+      const key = `lib:${e.uuid || e.name}`;
       if (!footprintCache.has(key)) {
         const fp = e.footprint || {};
         const pads = (fp.pads || []).map((p) => ({
@@ -618,11 +618,17 @@ function main() {
   if (libRefs.length) {
     const CLI_LIB = require('./lib/cli-lib');
     const uniq = new Map();
-    const libraryKey = (r) => JSON.stringify([r.name, r.lcsc, r.subPartName]);
+    const libraryKey = (r) => JSON.stringify([r.name, r.lcsc, r.deviceUuid || null, r.subPartName]);
     for (const p of libRefs) uniq.set(libraryKey(p.libraryRef), p.libraryRef);
     let resolved;
     try {
-      resolved = CLI_LIB.resolveDevices([...uniq].map(([key, r]) => ({ key, name: r.name, lcsc: r.lcsc || undefined, subPartName: r.subPartName })));
+      resolved = CLI_LIB.resolveDevices([...uniq].map(([key, r]) => ({
+        key,
+        name: r.name,
+        lcsc: r.lcsc || undefined,
+        deviceUuid: r.deviceUuid || undefined,
+        subPartName: r.subPartName
+      })));
     } catch (e) {
       die(`resolving system-library device(s) needs the LCEDA/EasyEDA Pro CLI (V4.1.94+): ${e.message}`);
     }
@@ -850,20 +856,11 @@ function main() {
     }
   }
 
+  const CLI_LIB_HELPERS = require('./lib/cli-lib');
   const librarySch = [];
   for (const pl of placements) {
     if (pl.part.libraryEntry) {
-      librarySch.push({
-        schematicName: design.schematic,
-        pageName: sheetTitleBySheet.get(pl.sheet || 1),
-        deviceName: pl.part.libraryEntry.name,
-        subPartName: pl.part.libraryEntry.subPartName,
-        libraryUuid: pl.part.libraryEntry.libraryUuid,
-        designator: pl.part.multiUnitBase || pl.part.id,
-        x: pl.x,
-        y: pl.y,
-        rotation: pl.rotation || 0
-      });
+      librarySch.push(CLI_LIB_HELPERS.buildLibrarySchEntry(pl, sheetTitleBySheet.get(pl.sheet || 1), design.schematic));
       continue;
     }
     placeSchematicComponent(emitters.get(pl.sheet || 1), project, pl, lib, design);
@@ -991,7 +988,7 @@ function main() {
           device: pl.part.ic || pl.part.name || null,
           value: pl.part.value || null,
           footprint: (fp && fp.name) || null,
-          lcsc: (pl.part.libraryRef && pl.part.libraryRef.lcsc) || null
+          lcsc: pl.part.libraryEntry.supplierId || (pl.part.libraryRef && pl.part.libraryRef.lcsc) || null
         });
         continue;
       }

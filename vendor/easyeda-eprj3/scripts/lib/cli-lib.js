@@ -49,8 +49,65 @@ function isValidSymbolGeo(sym) {
   );
 }
 
-function isValidGeoCacheEntry(entry) {
-  return Boolean(entry && typeof entry === 'object' && !entry.error && isValidSymbolGeo(entry.symbol));
+function normalizeLcscId(raw) {
+  return String(raw || '').trim().toUpperCase();
+}
+
+function isValidDeviceUuid(raw) {
+  return typeof raw === 'string' && /^[0-9a-f]{32}$/i.test(raw.trim());
+}
+
+/** Build one `PLACE_SYMBOLS` plan entry from a placed library part, carrying
+ *  exact `deviceUuid` and `lcsc` so client placement never falls back to a
+ *  colliding generic MPN name. */
+function buildLibrarySchEntry(pl, pageName, schematicName) {
+  const entry = (pl && pl.part && pl.part.libraryEntry) || {};
+  const ref = (pl && pl.part && pl.part.libraryRef) || {};
+  const deviceUuid = entry.uuid || ref.deviceUuid || null;
+  const lcsc = normalizeLcscId(entry.supplierId || ref.lcsc || (pl && pl.part && pl.part.lcsc)) || null;
+  return {
+    schematicName,
+    pageName,
+    deviceName: entry.name || ref.name || null,
+    deviceUuid: deviceUuid ? String(deviceUuid).trim() : null,
+    lcsc,
+    footprintName: entry.footprintName || null,
+    subPartName: entry.subPartName,
+    libraryUuid: entry.libraryUuid,
+    designator: (pl && pl.part && (pl.part.multiUnitBase || pl.part.id)) || null,
+    x: pl ? pl.x : 0,
+    y: pl ? pl.y : 0,
+    rotation: (pl && pl.rotation) || 0
+  };
+}
+
+/** Verify that a placed schematic component's properties match the requested
+ *  LCSC Supplier Part (and optional expected footprint). */
+function checkPlacedDeviceIdentity({ wantLcsc, gotProperties }) {
+  const want = normalizeLcscId(wantLcsc);
+  const props = (gotProperties && typeof gotProperties === 'object') ? gotProperties : {};
+  const got = normalizeLcscId(props['Supplier Part'] || props.supplierId || props['LCSC Part'] || '');
+  if (!want) return { ok: true, wantLcsc: null, gotLcsc: got || null, reason: null };
+  if (got === want) return { ok: true, wantLcsc: want, gotLcsc: got, reason: null };
+  return {
+    ok: false,
+    wantLcsc: want,
+    gotLcsc: got || null,
+    reason: `LCSC mismatch: expected ${want}, got ${got || 'NONE'}`
+  };
+}
+
+function isValidGeoCacheEntry(entry, req) {
+  if (!entry || typeof entry !== 'object' || entry.error || !isValidSymbolGeo(entry.symbol)) return false;
+  if (req && typeof req === 'object') {
+    const wantLcsc = normalizeLcscId(req.lcsc);
+    const cachedLcsc = normalizeLcscId(entry.supplierId || (entry.otherProperty && entry.otherProperty['Supplier Part']));
+    if (wantLcsc && cachedLcsc && cachedLcsc !== wantLcsc) return false;
+    const wantUuid = isValidDeviceUuid(req.deviceUuid) ? req.deviceUuid.trim().toLowerCase() : '';
+    const cachedUuid = isValidDeviceUuid(entry.uuid) ? entry.uuid.trim().toLowerCase() : '';
+    if (wantUuid && cachedUuid && cachedUuid !== wantUuid) return false;
+  }
+  return true;
 }
 
 function readGeoCache() {
@@ -119,8 +176,8 @@ function resolveDevices(requests, opts) {
   const hitByKey = new Map();
   const missing = [];
   for (const r of requests || []) {
-    const ck = JSON.stringify([String(r.lcsc || '').toUpperCase(), String(r.name || ''), String(r.subPartName || '')]);
-    if (isValidGeoCacheEntry(cache[ck])) {
+    const ck = JSON.stringify([normalizeLcscId(r.lcsc), String(r.name || ''), String(r.subPartName || '')]);
+    if (isValidGeoCacheEntry(cache[ck], r)) {
       hitByKey.set(r.key, Object.assign({}, cache[ck], { key: r.key }));
     } else {
       missing.push(Object.assign({}, r, { _ck: ck }));
@@ -140,9 +197,33 @@ const reqs = __CLI__.args.reqs;
 const out = [];
 for (const r of reqs) {
   const wantLcsc = String(r.lcsc || '').trim().toUpperCase();
-  const lcscOf = (x) => String((x && x.otherProperty && x.otherProperty['Supplier Part']) || (x && x.supplierId) || '').trim().toUpperCase();
+  const wantUuid = (typeof r.deviceUuid === 'string' && /^[0-9a-f]{32}$/i.test(r.deviceUuid.trim())) ? r.deviceUuid.trim() : '';
+  const lcscOf = (x) => String(
+    (x && x.otherProperty && x.otherProperty['Supplier Part'])
+    || (x && x.property && x.property.otherProperty && x.property.otherProperty['Supplier Part'])
+    || (x && x.supplierId)
+    || ''
+  ).trim().toUpperCase();
   let items = [];
-  if (wantLcsc) {
+  if (wantUuid && eda.lib_Device && typeof eda.lib_Device.get === 'function') {
+    try {
+      const byId = await try2(() => eda.lib_Device.get(wantUuid, sys));
+      if (byId && byId.uuid) {
+        const props = (byId.property && byId.property.otherProperty) || byId.otherProperty || {};
+        const byIdLcsc = lcscOf(byId);
+        if (!wantLcsc || !byIdLcsc || byIdLcsc === wantLcsc) {
+          items = [Object.assign({}, byId, {
+            otherProperty: props,
+            symbolUuid: (byId.association && byId.association.symbolUuid) || byId.symbolUuid || (byId.symbol && byId.symbol.uuid),
+            footprintUuid: (byId.association && byId.association.footprintUuid) || byId.footprintUuid || (byId.footprint && byId.footprint.uuid),
+            footprintName: (byId.association && byId.association.footprintName) || byId.footprintName || (byId.footprint && byId.footprint.name) || props['Supplier Footprint'] || null,
+            symbolName: (byId.association && byId.association.symbolName) || byId.symbolName || (byId.symbol && byId.symbol.name) || byId.name || null
+          })];
+        }
+      }
+    } catch (e) { /* fall back to supplierId/name search */ }
+  }
+  if (!items.length && wantLcsc) {
     items = await try2(() => eda.lib_Device.searchByProperties({ supplierId: wantLcsc }, sys, undefined, undefined, 10, 1));
     if (!items || !items.length) {
       items = await try2(() => eda.lib_Device.search(wantLcsc, sys, undefined, undefined, 10, 1));
@@ -154,10 +235,11 @@ for (const r of reqs) {
       const noConflict = (items || []).filter((x) => !lcscOf(x));
       items = noConflict;
     }
-  } else if (r.name) {
+  } else if (!items.length && r.name) {
     items = await try2(() => eda.lib_Device.search(r.name, sys, undefined, undefined, 10, 1));
   }
-  const exact = (items || []).find((x) => String(x.name || '').toLowerCase() === String(r.name || '').toLowerCase());
+  const exactUuid = wantUuid ? (items || []).find((x) => String(x.uuid || '').toLowerCase() === wantUuid.toLowerCase()) : null;
+  const exact = exactUuid || (items || []).find((x) => String(x.name || '').toLowerCase() === String(r.name || '').toLowerCase());
   const d = exact || (items && items[0]) || null;
   if (!d || (wantLcsc && lcscOf(d) && lcscOf(d) !== wantLcsc)) {
     out.push({ key: r.key, error: wantLcsc ? ('lcsc not found or mismatched: ' + wantLcsc) : 'not found', name: r.name || r.lcsc });
@@ -618,25 +700,228 @@ const pages = await pagesOf();
 const schs = await schsOf();
 const projectId = schs[0].parentProjectUuid;
 const sys = await eda.lib_LibrariesList.getSystemLibraryUuid();
+const normLcsc = (v) => String(v || '').trim().toUpperCase();
+const isUuid32 = (v) => typeof v === 'string' && /^[0-9a-f]{32}$/i.test(v.trim());
+const lcscFromDevice = (d) => normLcsc(
+  (d && d.otherProperty && d.otherProperty['Supplier Part'])
+  || (d && d.property && d.property.otherProperty && d.property.otherProperty['Supplier Part'])
+  || (d && d.supplierId)
+  || ''
+);
+const lcscFromProps = (props) => normLcsc(
+  (props && (props['Supplier Part'] || props.supplierId || props['LCSC Part'])) || ''
+);
+
+// Warm library lookup when any item carries an explicit deviceUuid or LCSC ID.
+const hasExactIdentity = (plan.sch || []).some((s) => isUuid32(s.deviceUuid) || normLcsc(s.lcsc));
+if (hasExactIdentity) {
+  await eda.lib_LibrariesList.getAllLibrariesList().catch(() => {});
+  try { await eda.lib_Device.searchByProperties({ supplierId: 'C7950' }, sys, undefined, undefined, 1, 1); } catch (e) { /* warm-up */ }
+}
+
+// Resolve canonical EasyEDA Pro device name + verified UUID/LCSC per unique
+// (libraryUuid, deviceUuid, lcsc) so sch_SourcePrimitiveComponent.add never
+// fuzzy-matches a colliding generic MPN (e.g. 2SK3018 C194460 -> C727148).
+const metaCache = new Map();
+async function resolveExactDeviceMeta(libUuid, rawUuid, rawLcsc) {
+  const wantUuid = isUuid32(rawUuid) ? rawUuid.trim() : '';
+  const wantLcsc = normLcsc(rawLcsc);
+  const ck = libUuid + '|' + wantUuid + '|' + wantLcsc;
+  if (metaCache.has(ck)) return metaCache.get(ck);
+  let meta = { uuid: wantUuid || null, canonicalName: null, expectedLcsc: wantLcsc || null };
+  if (wantUuid && eda.lib_Device && typeof eda.lib_Device.get === 'function') {
+    try {
+      const dev = await eda.lib_Device.get(wantUuid, libUuid);
+      if (dev && dev.uuid) {
+        const dLcsc = lcscFromDevice(dev);
+        meta = {
+          uuid: dev.uuid,
+          canonicalName: dev.name || null,
+          expectedLcsc: wantLcsc || dLcsc || null
+        };
+      }
+    } catch (e) { /* fallback to LCSC search */ }
+  }
+  if ((!meta.canonicalName || !meta.uuid) && wantLcsc && eda.lib_Device) {
+    try {
+      let items = await eda.lib_Device.searchByProperties({ supplierId: wantLcsc }, libUuid, undefined, undefined, 10, 1);
+      if (!items || !items.length) {
+        items = await eda.lib_Device.search(wantLcsc, libUuid, undefined, undefined, 10, 1);
+      }
+      const hit = (items || []).find((x) => lcscFromDevice(x) === wantLcsc) || null;
+      if (hit) {
+        meta = {
+          uuid: meta.uuid || hit.uuid || null,
+          canonicalName: meta.canonicalName || hit.name || null,
+          expectedLcsc: wantLcsc
+        };
+      }
+    } catch (e) { /* keep partial meta */ }
+  }
+  metaCache.set(ck, meta);
+  return meta;
+}
+
+const uuidFallbacks = [];
 for (const s of plan.sch || []) {
   const page = pages.find((p) => p.name === s.pageName) || pages.find((p) => (p.parentSchematicUuid || '') === s.schematicUuid) || pages[0];
   const sch = schs.find((x) => x.name === s.schematicName) || schs[0];
+  const libUuid = s.libraryUuid || sys;
+  const wantLcsc = normLcsc(s.lcsc);
+  const meta = (isUuid32(s.deviceUuid) || wantLcsc)
+    ? await resolveExactDeviceMeta(libUuid, s.deviceUuid, wantLcsc)
+    : { uuid: null, canonicalName: null, expectedLcsc: null };
+  const targetUuid = (isUuid32(s.deviceUuid) ? s.deviceUuid.trim() : null) || meta.uuid || null;
+  const expectedLcsc = wantLcsc || meta.expectedLcsc || '';
+  const placeName = meta.canonicalName || s.deviceName;
+
+  if (s.forceUuidCreate === true && targetUuid) {
+    uuidFallbacks.push({
+      outIdx: out.symbols.length,
+      s, page, sch, libUuid, targetUuid, expectedLcsc,
+      reason: 'forceUuidCreate'
+    });
+    out.symbols.push(null);
+    continue;
+  }
+
   try {
     const r = await eda.sch_SourcePrimitiveComponent.add({
       projectId,
       schematicName: sch.name,
       pageName: page.name,
-      libraryUuid: s.libraryUuid || sys,
-      name: s.deviceName,
+      libraryUuid: libUuid,
+      name: placeName,
       subPartName: s.subPartName,
       x: s.x, y: s.y,
       designator: s.designator,
       rotation: s.rotation || 0
     });
-    out.symbols.push({ ref: s.designator, ok: !!(r && r.ok !== false), id: r && ((r.value && r.value.primitiveId) || r.primitiveId) });
-    if (!r || r.ok === false) out.symbols[out.symbols.length - 1].error = r && r.error;
+    const okAdd = !!(r && r.ok !== false);
+    const pid = r && ((r.value && r.value.primitiveId) || r.primitiveId);
+    if (!okAdd) {
+      const errMsg = (r && r.error && (r.error.message || JSON.stringify(r.error))) || 'sch_SourcePrimitiveComponent.add failed';
+      if (targetUuid) {
+        uuidFallbacks.push({ outIdx: out.symbols.length, s, page, sch, libUuid, targetUuid, expectedLcsc, reason: 'source_add_failed: ' + errMsg });
+        out.symbols.push(null);
+      } else {
+        out.symbols.push({ ref: s.designator, ok: false, error: errMsg });
+      }
+      continue;
+    }
+
+    // Post-placement Supplier Part verification: catch any silent MPN hijack immediately!
+    let gotLcsc = '';
+    let gotFp = null;
+    if (expectedLcsc && pid) {
+      const got = await eda.sch_SourcePrimitiveComponent.get({
+        projectId, schematicName: sch.name, pageName: page.name, primitiveId: pid
+      }).catch(() => null);
+      const gotProps = got && got.ok !== false && got.value && got.value.properties ? got.value.properties : null;
+      gotLcsc = lcscFromProps(gotProps);
+      gotFp = (gotProps && (gotProps['Supplier Footprint'] || gotProps['3D Model Title'])) || null;
+      if (gotLcsc !== expectedLcsc) {
+        await eda.sch_SourcePrimitiveComponent.remove({
+          projectId, schematicName: sch.name, pageName: page.name, primitiveId: pid
+        }).catch(() => {});
+        const reason = 'LCSC mismatch after source add: expected ' + expectedLcsc + ', got ' + (gotLcsc || 'NONE');
+        if (targetUuid) {
+          uuidFallbacks.push({ outIdx: out.symbols.length, s, page, sch, libUuid, targetUuid, expectedLcsc, reason });
+          out.symbols.push(null);
+        } else {
+          out.symbols.push({ ref: s.designator, ok: false, error: reason });
+        }
+        continue;
+      }
+    }
+
+    out.symbols.push({
+      ref: s.designator,
+      ok: true,
+      id: pid,
+      lcsc: gotLcsc || expectedLcsc || null,
+      deviceUuid: targetUuid,
+      canonicalName: placeName,
+      footprint: gotFp,
+      method: 'source_add'
+    });
   } catch (e) {
-    out.symbols.push({ ref: s.designator, ok: false, error: String(e && e.message || e) });
+    const errMsg = String(e && e.message || e);
+    if (targetUuid) {
+      uuidFallbacks.push({ outIdx: out.symbols.length, s, page, sch, libUuid, targetUuid, expectedLcsc, reason: 'source_add_throw: ' + errMsg });
+      out.symbols.push(null);
+    } else {
+      out.symbols.push({ ref: s.designator, ok: false, error: errMsg });
+    }
+  }
+}
+
+// Exact-UUID recovery path via eda.sch_PrimitiveComponent.create({ libraryUuid, uuid })
+// Immune to any name collisions in EasyEDA Pro's library search index.
+if (uuidFallbacks.length) {
+  const byPage = new Map();
+  for (const item of uuidFallbacks) {
+    const k = item.page.uuid;
+    if (!byPage.has(k)) byPage.set(k, []);
+    byPage.get(k).push(item);
+  }
+  for (const [pageUuid, items] of byPage) {
+    await eda.dmt_EditorControl.openDocument(pageUuid);
+    await new Promise((r) => setTimeout(r, 900));
+    for (const item of items) {
+      const s = item.s;
+      try {
+        const c = await eda.sch_PrimitiveComponent.create(
+          { libraryUuid: item.libUuid, uuid: item.targetUuid },
+          s.x, s.y,
+          s.subPartName || undefined,
+          s.rotation || 0,
+          false, true, true
+        );
+        if (!c) {
+          out.symbols[item.outIdx] = { ref: s.designator, ok: false, error: item.reason + '; uuid create returned null' };
+          continue;
+        }
+        if (c.setState_Designator) {
+          c.setState_Designator(s.designator);
+          await c.done();
+        }
+        const cid = c.getState_PrimitiveId ? c.getState_PrimitiveId() : null;
+        const other = c.getState_OtherProperty ? c.getState_OtherProperty() : null;
+        const gotLcsc = normLcsc((c.getState_SupplierId ? c.getState_SupplierId() : '') || (other && other['Supplier Part']) || '');
+        const fpObj = c.getState_Footprint ? c.getState_Footprint() : null;
+        const gotFp = (fpObj && fpObj.name) || (other && other['Supplier Footprint']) || null;
+        if (item.expectedLcsc && gotLcsc !== item.expectedLcsc) {
+          if (cid && eda.sch_PrimitiveComponent && eda.sch_PrimitiveComponent.delete) {
+            await eda.sch_PrimitiveComponent.delete([cid]).catch(() => {});
+          }
+          out.symbols[item.outIdx] = {
+            ref: s.designator,
+            ok: false,
+            error: 'LCSC mismatch even after exact-UUID create: expected ' + item.expectedLcsc + ', got ' + (gotLcsc || 'NONE')
+          };
+          continue;
+        }
+        out.symbols[item.outIdx] = {
+          ref: s.designator,
+          ok: true,
+          id: cid,
+          lcsc: gotLcsc || item.expectedLcsc || null,
+          deviceUuid: item.targetUuid,
+          footprint: gotFp,
+          method: 'uuid_create_fallback',
+          fallbackReason: item.reason
+        };
+      } catch (e) {
+        out.symbols[item.outIdx] = {
+          ref: s.designator,
+          ok: false,
+          error: item.reason + '; uuid create error: ' + String(e && e.message || e)
+        };
+      }
+    }
+    await eda.sch_Document.save().catch(() => {});
+    await new Promise((r) => setTimeout(r, 500));
   }
 }
 return out;
@@ -971,6 +1256,10 @@ module.exports = {
   resizeBoardOutline,
   isValidBBox,
   isValidSymbolGeo,
-  isValidGeoCacheEntry
+  isValidGeoCacheEntry,
+  normalizeLcscId,
+  isValidDeviceUuid,
+  buildLibrarySchEntry,
+  checkPlacedDeviceIdentity
 };
 

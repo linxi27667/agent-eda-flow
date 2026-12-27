@@ -547,7 +547,9 @@ def _insert_coupled_centerline_serpentine(
     c_cl = max(pair_pitch + 2.0, min(amp_mil * 0.32, pair_pitch * 1.5))
     flat_cl = max(2.0 * pair_pitch + 6.0, pitch_mil - 4.0 * c_cl, 16.0)
     wave_gap = max(2.0 * pair_pitch + 6.0, 20.0)
-    eff_amp = max(amp_mil, 2.0 * c_cl + 12.0)
+    # Give trombone regime >= 8 mil continuous vertical-leg headroom above min_vertical_leg (12 mil)
+    # so consecutive wave-count intervals overlap continuously with zero dead-band gaps.
+    eff_amp = max(amp_mil, 2.0 * c_cl + 20.0)
 
     end_margin = max(2.0 * pair_pitch, half_pitch * 3.0 + 10.0)
     usable = seg_len - 2.0 * end_margin
@@ -562,35 +564,43 @@ def _insert_coupled_centerline_serpentine(
     if max_dl_one <= 1e-3:
         return cl_pts, 0.0, 0
 
-    one_span_max = 4.0 * c_cl + flat_cl
-    max_waves = max(1, int((usable + wave_gap) // (one_span_max + wave_gap)))
-    n_waves = max(1, int(math.ceil(extra_mil / max_dl_one)))
-    # Prefer even wave count (+N / -N balanced) when it fits cleanly so P/N path lengths cancel naturally!
-    if n_waves % 2 == 1 and n_waves + 1 <= max_waves and (n_waves + 1) * (one_span_max + wave_gap) - wave_gap <= usable:
-        # Check if height stays healthy (>= c_cl) with n_waves + 1
-        h_even, _, _ = _solve_single_wave_height(extra_mil / (n_waves + 1), eff_amp, c_cl)
-        if h_even >= max(10.0, pair_pitch * 0.85):
-            n_waves += 1
-    if n_waves > max_waves:
-        n_waves = max_waves
+    dl_trap_max = 2.0 * eff_amp * (_SQRT2 - 1.0)
+    min_n = max(1, int(math.ceil(extra_mil / max_dl_one)))
+    # Upper candidate wave count covers both trombone regime and pure-trapezoid regime
+    # so `extra_mil / n_waves` never gets stranded in the `(dl_trap_max, dl_trom_min)` dead band.
+    max_n_trap = int(math.ceil(extra_mil / max(dl_trap_max, 1.0))) + 2 if dl_trap_max > 1.0 else min_n + 2
+    min_possible_span = 2.0 * 10.0 + flat_cl
+    hard_cap_waves = max(1, int((usable + wave_gap) // (min_possible_span + wave_gap)))
+    cand_hi = min(hard_cap_waves, max(min_n + 2, max_n_trap))
 
-    h_wave, dl_one, wave_kind = _solve_single_wave_height(extra_mil / n_waves, eff_amp, c_cl)
-    _, one_span = _build_135deg_wave_points(
-        a, tx, ty, nx, ny, 0.0, h_wave, flat_cl, c_cl, 1.0, wave_kind=wave_kind
-    )
-    while n_waves > 1 and (n_waves * one_span + (n_waves - 1) * wave_gap) > usable:
-        n_waves -= 1
-        h_wave, dl_one, wave_kind = _solve_single_wave_height(extra_mil / n_waves, eff_amp, c_cl)
-        _, one_span = _build_135deg_wave_points(
-            a, tx, ty, nx, ny, 0.0, h_wave, flat_cl, c_cl, 1.0, wave_kind=wave_kind
+    best_choice: tuple[tuple[float, int, int], int, float, float, str, float] | None = None
+    for n_c in range(1, cand_hi + 1):
+        h_c, dl_c, kind_c = _solve_single_wave_height(extra_mil / n_c, eff_amp, c_cl)
+        if h_c < 2.0:
+            continue
+        _, span_c = _build_135deg_wave_points(
+            a, tx, ty, nx, ny, 0.0, h_c, flat_cl, c_cl, 1.0, wave_kind=kind_c
         )
+        tot_span = n_c * span_c + (n_c - 1) * wave_gap
+        if tot_span > usable + 1e-3:
+            continue
+        err = abs(dl_c * n_c - extra_mil)
+        # Prefer exact target match (within 0.5 mil quantization), then even parity (+N/-N balanced),
+        # then healthy wave height (>= pair_pitch * 0.85), then fewer waves.
+        err_bucket = 0.0 if err <= 0.5 else round(err, 3)
+        parity_pen = 0 if (n_c % 2 == 0 and h_c >= max(10.0, pair_pitch * 0.85)) else 1
+        rank = (err_bucket, parity_pen, n_c)
+        if best_choice is None or rank < best_choice[0]:
+            best_choice = (rank, n_c, h_c, dl_c, kind_c, span_c)
 
-    total_span = n_waves * one_span + (n_waves - 1) * wave_gap
-    if total_span > usable + 1e-3:
+    if best_choice is None:
         warnings.append(
-            f"Target-length coupled serpentine span ({total_span:.1f} mil) exceeds usable segment ({usable:.1f} mil)."
+            f"Target-length coupled serpentine cannot fit usable segment ({usable:.1f} mil)."
         )
         return cl_pts, 0.0, 0
+
+    _, n_waves, h_wave, dl_one, wave_kind, one_span = best_choice
+    total_span = n_waves * one_span + (n_waves - 1) * wave_gap
 
     s_cursor = 0.5 * (seg_len - total_span)
     inserted: list[tuple[float, float]] = []
@@ -698,19 +708,33 @@ def _build_return_vias(
         if at == "start":
             anchor = cl_pts[0]
             tx, ty, _ = _unit_vec(cl_pts[0], cl_pts[1])
+            nx, ny = -ty, tx
         elif at == "end":
             anchor = cl_pts[-1]
             tx, ty, _ = _unit_vec(cl_pts[-2], cl_pts[-1])
+            nx, ny = -ty, tx
         elif isinstance(at, int) and 0 <= at < len(cl_pts):
             anchor = cl_pts[at]
-            if at < len(cl_pts) - 1:
+            if 0 < at < len(cl_pts) - 1:
+                t0x, t0y, _ = _unit_vec(cl_pts[at - 1], cl_pts[at])
+                t1x, t1y, _ = _unit_vec(cl_pts[at], cl_pts[at + 1])
+                n0x, n0y = -t0y, t0x
+                n1x, n1y = -t1y, t1x
+                denom = 1.0 + (n0x * n1x + n0y * n1y)
+                if denom >= 0.25:
+                    # Exact miter normal: guarantees perpendicular distance >= off to BOTH incoming and outgoing legs!
+                    nx, ny = (n0x + n1x) / denom, (n0y + n1y) / denom
+                else:
+                    nx, ny = n1x, n1y
+            elif at < len(cl_pts) - 1:
                 tx, ty, _ = _unit_vec(cl_pts[at], cl_pts[at + 1])
+                nx, ny = -ty, tx
             else:
                 tx, ty, _ = _unit_vec(cl_pts[at - 1], cl_pts[at])
+                nx, ny = -ty, tx
         else:
             raise ValueError(f"return_vias[{idx_rv}].at must be 'start', 'end', vertex index, or pos_mil; got {at!r}")
 
-        nx, ny = -ty, tx
         min_safe_off = half_pitch + 0.5 * width_mil + 0.5 * od + 8.0
         if "offset_mil" in it and it["offset_mil"] is not None:
             off = _pos_float(it["offset_mil"], f"return_vias[{idx_rv}].offset_mil")
@@ -739,6 +763,67 @@ def _build_return_vias(
                 seen.add(key)
                 vias_out.append({"net": net, "pos_mil": [vx, vy], "od_mil": round(od, 3), "drill_mil": round(drill, 3)})
     return vias_out
+
+
+def _point_to_pad_edge_dist(
+    px: float,
+    py: float,
+    pad_x: float,
+    pad_y: float,
+    pad_w: float,
+    pad_h: float,
+    pad_shape: str = "RECT",
+) -> float:
+    """Exact edge distance from point `(px, py)` to a RECT, circular ELLIPSE, or OVAL pad."""
+    shape = (pad_shape or "RECT").strip().upper()
+    if shape == "ELLIPSE" and abs(pad_w - pad_h) <= 0.1:
+        return max(0.0, math.hypot(px - pad_x, py - pad_y) - 0.5 * pad_w)
+    if shape == "OVAL":
+        if pad_w >= pad_h:
+            r = 0.5 * pad_h
+            half_seg = max(0.0, 0.5 * (pad_w - pad_h))
+            return max(0.0, _seg_to_point_dist(pad_x - half_seg, pad_y, pad_x + half_seg, pad_y, px, py) - r)
+        r = 0.5 * pad_w
+        half_seg = max(0.0, 0.5 * (pad_h - pad_w))
+        return max(0.0, _seg_to_point_dist(pad_x, pad_y - half_seg, pad_x, pad_y + half_seg, px, py) - r)
+    return _point_to_rect_dist(
+        px, py, pad_x - 0.5 * pad_w, pad_y - 0.5 * pad_h, pad_x + 0.5 * pad_w, pad_y + 0.5 * pad_h
+    )
+
+
+def _seg_to_pad_edge_dist(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    pad_x: float,
+    pad_y: float,
+    pad_w: float,
+    pad_h: float,
+    pad_shape: str = "RECT",
+) -> float:
+    """Exact edge distance from line segment `(ax, ay)-(bx, by)` to a RECT, circular ELLIPSE, or OVAL pad."""
+    shape = (pad_shape or "RECT").strip().upper()
+    if shape == "ELLIPSE" and abs(pad_w - pad_h) <= 0.1:
+        return _seg_to_point_dist(ax, ay, bx, by, pad_x, pad_y) - 0.5 * pad_w
+    if shape == "OVAL":
+        if pad_w >= pad_h:
+            r = 0.5 * pad_h
+            half_seg = max(0.0, 0.5 * (pad_w - pad_h))
+            return _seg_seg_dist(ax, ay, bx, by, pad_x - half_seg, pad_y, pad_x + half_seg, pad_y) - r
+        r = 0.5 * pad_w
+        half_seg = max(0.0, 0.5 * (pad_h - pad_w))
+        return _seg_seg_dist(ax, ay, bx, by, pad_x, pad_y - half_seg, pad_x, pad_y + half_seg) - r
+    rx1, ry1 = pad_x - 0.5 * pad_w, pad_y - 0.5 * pad_h
+    rx2, ry2 = pad_x + 0.5 * pad_w, pad_y + 0.5 * pad_h
+    if (rx1 <= ax <= rx2 and ry1 <= ay <= ry2) or (rx1 <= bx <= rx2 and ry1 <= by <= ry2):
+        return 0.0
+    return min(
+        _seg_seg_dist(ax, ay, bx, by, rx1, ry1, rx2, ry1),
+        _seg_seg_dist(ax, ay, bx, by, rx2, ry1, rx2, ry2),
+        _seg_seg_dist(ax, ay, bx, by, rx2, ry2, rx1, ry2),
+        _seg_seg_dist(ax, ay, bx, by, rx1, ry2, rx1, ry1),
+    )
 
 
 def _check_geometry_collisions(
@@ -778,17 +863,10 @@ def _check_geometry_collisions(
                 rx2, ry2 = p.x + 0.5 * p.width, p.y + 0.5 * p.height
                 if tx2 < rx1 or tx1 > rx2 or ty2 < ry1 or ty1 > ry2:
                     continue
-                # Exact segment-to-rect gap
-                if (rx1 <= ax <= rx2 and ry1 <= ay <= ry2) or (rx1 <= bx <= rx2 and ry1 <= by <= ry2):
-                    gap = -hw
-                else:
-                    d = min(
-                        _seg_seg_dist(ax, ay, bx, by, rx1, ry1, rx2, ry1),
-                        _seg_seg_dist(ax, ay, bx, by, rx2, ry1, rx2, ry2),
-                        _seg_seg_dist(ax, ay, bx, by, rx2, ry2, rx1, ry2),
-                        _seg_seg_dist(ax, ay, bx, by, rx1, ry2, rx1, ry1),
-                    )
-                    gap = d - hw
+                d_pad = _seg_to_pad_edge_dist(
+                    ax, ay, bx, by, p.x, p.y, p.width, p.height, getattr(p, "pad_shape", "RECT")
+                )
+                gap = d_pad - hw
                 if gap < clearance_mil - 0.05:
                     collisions.append(
                         {
@@ -895,7 +973,9 @@ def _check_geometry_collisions(
             pnet_u = (p.net or "").strip().upper()
             if pnet_u == vnet_u or pnet_u in ign_u:
                 continue
-            gap = _point_to_rect_dist(vx, vy, p.x - 0.5 * p.width, p.y - 0.5 * p.height, p.x + 0.5 * p.width, p.y + 0.5 * p.height) - vr
+            gap = _point_to_pad_edge_dist(
+                vx, vy, p.x, p.y, p.width, p.height, getattr(p, "pad_shape", "RECT")
+            ) - vr
             if gap < clearance_mil - 0.05:
                 collisions.append(
                     {
@@ -977,6 +1057,31 @@ def _check_geometry_collisions(
                         "at_mil": [round(vx, 2), round(vy, 2)],
                     }
                 )
+
+        # Pairwise collision: generated via vs generated tracks of a different net (e.g. GND return via vs P/N rail)
+        for idx_t, gt in enumerate(tracks):
+            tnet = str(gt["net"])
+            if tnet.upper() == vnet_u:
+                continue
+            thw = 0.5 * float(gt["width_mil"])
+            gpts = gt["points_mil"]
+            for a, b in zip(gpts, gpts[1:], strict=False):
+                gap_gt = _seg_to_point_dist(float(a[0]), float(a[1]), float(b[0]), float(b[1]), vx, vy) - vr - thw
+                if gap_gt < clearance_mil - 0.05:
+                    collisions.append(
+                        {
+                            "kind": "generated_via_track",
+                            "via_index": idx_v,
+                            "track_index": idx_t,
+                            "net": vnet,
+                            "layer_id": int(gt["layer_id"]),
+                            "obstacle": f"GENERATED_TRACK({tnet},L{int(gt['layer_id'])})",
+                            "gap_mil": round(gap_gt, 3),
+                            "required_mil": round(clearance_mil, 3),
+                            "at_mil": [round(vx, 2), round(vy, 2)],
+                        }
+                    )
+                    break
 
         # Pairwise collision among generated vias themselves
         for jdx_v in range(idx_v + 1, len(vias)):
@@ -1285,11 +1390,17 @@ def compute_diff_pair(
         short_tags = p_tags if short_is_p else n_tags
         outward_sign = p_sign if short_is_p else -p_sign
 
-        # Choose longest straight coupled trunk segment (preferring `meander_segment_idx` when matched)
+        # Choose longest straight coupled trunk segment (preferring `meander_segment_idx` if it has room)
         n_segs = len(short_pts) - 1
+        min_phase_seg_len = 2.0 * max(12.0, width_mil + gap_mil) + 20.0
         cand_segs: list[int] = []
         if meander_seg_idx is not None and len(short_tags) == n_segs:
-            cand_segs = [i for i in range(n_segs) if short_tags[i] == meander_seg_idx]
+            pref = [
+                i
+                for i in range(n_segs)
+                if short_tags[i] == meander_seg_idx and _dist(short_pts[i], short_pts[i + 1]) >= min_phase_seg_len
+            ]
+            cand_segs = pref
         if not cand_segs and len(short_tags) == n_segs:
             cand_segs = [i for i in range(n_segs) if short_tags[i] >= 0]
         if not cand_segs:
@@ -1333,7 +1444,7 @@ def compute_diff_pair(
             "points_mil": [[p[0], p[1]] for p in n_pts],
         },
     ]
-    vias_out = _build_return_vias(spec.get("return_vias"), cl_exp, width_mil, gap_mil, loaded_pcb, warnings)
+    vias_out = _build_return_vias(spec.get("return_vias"), centerline, width_mil, gap_mil, loaded_pcb, warnings)
 
     # Quantitative metrics
     p_len = round(_polyline_length(p_pts), 3)
@@ -1393,11 +1504,14 @@ def compute_diff_pair(
     )
 
     collisions: list[dict[str, Any]] = []
-    if loaded_pcb is not None:
-        clr_chk = _finite_float(
-            spec.get("clearance_mil", 4.0 if len(active_copper_layers(loaded_pcb)) >= 6 else 5.5),
+    clr_chk = _finite_float(
+        spec.get(
             "clearance_mil",
-        )
+            4.0 if (loaded_pcb is not None and len(active_copper_layers(loaded_pcb)) >= 6) else 5.5,
+        ),
+        "clearance_mil",
+    )
+    if loaded_pcb is not None:
         collisions = _check_geometry_collisions(
             loaded_pcb,
             tracks_out,
@@ -1405,6 +1519,36 @@ def compute_diff_pair(
             clearance_mil=clr_chk,
             ignore_nets={p_net, n_net},
         )
+    else:
+        # Standalone self-check: generated return vias vs generated diff-pair tracks & pairwise return vias
+        for idx_v, gv in enumerate(vias_out):
+            vnet = str(gv["net"])
+            vnet_u = vnet.upper()
+            vx, vy = float(gv["pos_mil"][0]), float(gv["pos_mil"][1])
+            vr = 0.5 * float(gv["od_mil"])
+            for idx_t, gt in enumerate(tracks_out):
+                tnet = str(gt["net"])
+                if tnet.upper() == vnet_u:
+                    continue
+                thw = 0.5 * float(gt["width_mil"])
+                gpts = gt["points_mil"]
+                for a, b in zip(gpts, gpts[1:], strict=False):
+                    gap_gt = _seg_to_point_dist(float(a[0]), float(a[1]), float(b[0]), float(b[1]), vx, vy) - vr - thw
+                    if gap_gt < clr_chk - 0.05:
+                        collisions.append(
+                            {
+                                "kind": "generated_via_track",
+                                "via_index": idx_v,
+                                "track_index": idx_t,
+                                "net": vnet,
+                                "layer_id": int(gt["layer_id"]),
+                                "obstacle": f"GENERATED_TRACK({tnet},L{int(gt['layer_id'])})",
+                                "gap_mil": round(gap_gt, 3),
+                                "required_mil": round(clr_chk, 3),
+                                "at_mil": [round(vx, 2), round(vy, 2)],
+                            }
+                        )
+                        break
 
     return {
         "mode": "diff_pair",
@@ -1452,6 +1596,39 @@ def _estimate_median_pitch(pads: Sequence[tuple[float, float]]) -> float:
     return dists[m] if len(dists) % 2 == 1 else 0.5 * (dists[m - 1] + dists[m])
 
 
+def _estimate_axis_pitches(pads: Sequence[tuple[float, float]], fallback: float) -> tuple[float, float]:
+    """Estimate distinct X-axis and Y-axis ball grid pitches for square & rectangular BGAs (e.g. LPDDR5 0.80×0.50 mm)."""
+    x_steps: list[float] = []
+    y_steps: list[float] = []
+    for i, (ax, ay) in enumerate(pads):
+        bx_best = math.inf
+        by_best = math.inf
+        for j, (bx, by) in enumerate(pads):
+            if i == j:
+                continue
+            dx = abs(bx - ax)
+            dy = abs(by - ay)
+            if dy <= 1.0 and dx > 2.0 and dx < bx_best:
+                bx_best = dx
+            if dx <= 1.0 and dy > 2.0 and dy < by_best:
+                by_best = dy
+        if math.isfinite(bx_best):
+            x_steps.append(bx_best)
+        if math.isfinite(by_best):
+            y_steps.append(by_best)
+
+    def _med(vals: list[float], fb: float) -> float:
+        if not vals:
+            return fb
+        vals.sort()
+        m = len(vals) // 2
+        return vals[m] if len(vals) % 2 == 1 else 0.5 * (vals[m - 1] + vals[m])
+
+    px = _med(x_steps, fallback)
+    py = _med(y_steps, fallback)
+    return (px, py)
+
+
 def compute_bga_fanout(
     spec: Mapping[str, Any],
     *,
@@ -1485,6 +1662,7 @@ def compute_bga_fanout(
                     "w": float(item.get("width_mil", item.get("width", 12.0))),
                     "h": float(item.get("height_mil", item.get("height", 12.0))),
                     "layer_id": int(item.get("layer_id", 1)),
+                    "shape": str(item.get("pad_shape", item.get("shape", "RECT"))).upper(),
                 }
             )
         comp_layer = pad_entries[0]["layer_id"]
@@ -1509,6 +1687,7 @@ def compute_bga_fanout(
                     "w": float(p.width),
                     "h": float(p.height),
                     "layer_id": int(p.layer_id),
+                    "shape": str(getattr(p, "pad_shape", "RECT")).upper(),
                 }
             )
         if not pad_entries:
@@ -1549,6 +1728,7 @@ def compute_bga_fanout(
     pitch_mil = _estimate_median_pitch([(p["x"], p["y"]) for p in pad_entries])
     if pitch_mil <= 1e-3:
         pitch_mil = 31.5  # fallback 0.8 mm if single-pad call
+    pitch_x_mil, pitch_y_mil = _estimate_axis_pitches([(p["x"], p["y"]) for p in pad_entries], pitch_mil)
 
     raw_offset = spec.get("offset_mil")
     explicit_offset = _finite_float(raw_offset, "offset_mil") if raw_offset is not None else None
@@ -1598,22 +1778,32 @@ def compute_bga_fanout(
             vx, vy = px, py
         else:
             if qmode == "4quad":
-                ang = {"NE": 45.0, "NW": 135.0, "SW": 225.0, "SE": 315.0}[quadrant]
+                sx = 1.0 if q_ew == "E" else -1.0
+                sy = 1.0 if q_ns == "N" else -1.0
+                if explicit_offset is not None:
+                    ang = {"NE": 45.0, "NW": 135.0, "SW": 225.0, "SE": 315.0}[quadrant]
+                    rad = math.radians(ang)
+                    vx = round(px + explicit_offset * math.cos(rad), 3)
+                    vy = round(py + explicit_offset * math.sin(rad), 3)
+                else:
+                    # Exact 4-ball cell centroid (supports both square 0.65×0.65mm & rectangular LPDDR5 0.80×0.50mm BGAs!)
+                    dx_off = 0.5 * pitch_x_mil * sx
+                    dy_off = 0.5 * pitch_y_mil * sy
+                    ang = math.degrees(math.atan2(dy_off, dx_off)) % 360.0
+                    vx = round(px + dx_off, 3)
+                    vy = round(py + dy_off, 3)
             else:
                 assert explicit_angle is not None
                 ang = explicit_angle
-
-            rad = math.radians(ang)
-            if explicit_offset is not None:
-                dist_r = explicit_offset
-            elif qmode == "4quad" or (round(ang) % 90 == 45):
-                # Exact 4-ball grid diagonal centroid: dx = ±pitch/2, dy = ±pitch/2 -> radial = pitch / sqrt(2)
-                dist_r = pitch_mil / _SQRT2
-            else:
-                dist_r = 0.5 * pitch_mil
-
-            vx = round(px + dist_r * math.cos(rad), 3)
-            vy = round(py + dist_r * math.sin(rad), 3)
+                rad = math.radians(ang)
+                if explicit_offset is not None:
+                    dist_r = explicit_offset
+                elif round(ang) % 90 == 45:
+                    dist_r = pitch_mil / _SQRT2
+                else:
+                    dist_r = 0.5 * pitch_mil
+                vx = round(px + dist_r * math.cos(rad), 3)
+                vy = round(py + dist_r * math.sin(rad), 3)
 
         vias_out.append(
             {
@@ -1662,8 +1852,8 @@ def compute_bga_fanout(
             for pe in pad_entries:
                 if pe["net"].upper() == vnet_u:
                     continue
-                gap = _point_to_rect_dist(
-                    vx, vy, pe["x"] - 0.5 * pe["w"], pe["y"] - 0.5 * pe["h"], pe["x"] + 0.5 * pe["w"], pe["y"] + 0.5 * pe["h"]
+                gap = _point_to_pad_edge_dist(
+                    vx, vy, pe["x"], pe["y"], pe["w"], pe["h"], pe.get("shape", "RECT")
                 ) - vr
                 if gap < clearance_mil - 0.05:
                     collisions.append(
@@ -1712,6 +1902,8 @@ def compute_bga_fanout(
             "ref": ref or None,
             "pitch_mil": round(pitch_mil, 3),
             "pitch_mm": round(pitch_mil * 0.0254, 3),
+            "pitch_x_mil": round(pitch_x_mil, 3),
+            "pitch_y_mil": round(pitch_y_mil, 3),
             "axis_offset_mil": round(0.5 * pitch_mil, 3),
             "center_mil": [round(cx, 3), round(cy, 3)],
             "total_pads": len(pad_entries),

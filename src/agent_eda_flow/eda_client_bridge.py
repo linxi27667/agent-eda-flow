@@ -190,6 +190,7 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
     """Build a `cli-lib.js`-compatible geo-cache record preserving multi-part & catalog metadata."""
     lcsc = str(device.get("lcsc") or device.get("supplierId") or "").strip().upper()
     mpn = str(device.get("mpn") or device.get("name") or lcsc or "IC").strip()
+    dev_name = str(device.get("deviceName") or device.get("name") or mpn).strip()
     fp_name = str(device.get("footprintName") or "").strip()
     fp_title = str(device.get("footprint_title") or fp_name).strip()
     raw_sym = device.get("symbol") if isinstance(device.get("symbol"), dict) else {}
@@ -259,8 +260,9 @@ def _build_syslib_geo_cache_entry(device: dict[str, Any]) -> dict[str, Any]:
         sym_payload["fullBBox"] = dict(raw_sym["fullBBox"])
 
     entry: dict[str, Any] = {
-        "key": lcsc or mpn,
-        "name": mpn,
+        "key": lcsc or dev_name,
+        "name": dev_name,
+        "deviceName": dev_name,
         "mpn": mpn,
         "uuid": str(device.get("uuid") or ""),
         "libraryUuid": str(device.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87"),
@@ -324,28 +326,33 @@ def save_syslib_geo_cache_entry(
     cache = load_syslib_geo_cache(p)
     lcsc_up = str(entry.get("supplierId") or "").upper()
     name_str = str(entry.get("name") or "")
-    ck = json.dumps([lcsc_up, name_str, ""], separators=(",", ":"), ensure_ascii=False)
-    existing = cache.get(ck)
-    if isinstance(existing, dict) and has_valid_syslib_symbol_geometry(existing.get("symbol")):
-        ex_sym = existing.get("symbol") or {}
-        nw_sym = entry.get("symbol") or {}
-        ex_pins = ex_sym.get("pins") or []
-        nw_pins = nw_sym.get("pins") or []
-        if len(nw_pins) < len(ex_pins):
-            return None
-        ex_sym_uuid = str(ex_sym.get("uuid") or "").strip()
-        nw_sym_uuid = str(nw_sym.get("uuid") or "").strip()
-        if ex_sym_uuid and not nw_sym_uuid:
-            return None
-        ex_dev_uuid = str(existing.get("uuid") or "").strip()
-        nw_dev_uuid = str(entry.get("uuid") or "").strip()
-        if ex_dev_uuid and not nw_dev_uuid:
-            return None
-        ex_pads = (existing.get("footprint") or {}).get("pads") or []
-        nw_pads = (entry.get("footprint") or {}).get("pads") or []
-        if len(ex_pads) > 0 and len(nw_pads) == 0 and len(nw_pins) <= len(ex_pins):
-            return None
-    cache[ck] = entry
+    mpn_str = str(entry.get("mpn") or "")
+    keys_to_write = [json.dumps([lcsc_up, name_str, ""], separators=(",", ":"), ensure_ascii=False)]
+    if mpn_str and mpn_str != name_str:
+        keys_to_write.append(json.dumps([lcsc_up, mpn_str, ""], separators=(",", ":"), ensure_ascii=False))
+    for ck in keys_to_write:
+        existing = cache.get(ck)
+        if isinstance(existing, dict) and has_valid_syslib_symbol_geometry(existing.get("symbol")):
+            ex_sym = existing.get("symbol") or {}
+            nw_sym = entry.get("symbol") or {}
+            ex_pins = ex_sym.get("pins") or []
+            nw_pins = nw_sym.get("pins") or []
+            if len(nw_pins) < len(ex_pins):
+                return None
+            ex_sym_uuid = str(ex_sym.get("uuid") or "").strip()
+            nw_sym_uuid = str(nw_sym.get("uuid") or "").strip()
+            if ex_sym_uuid and not nw_sym_uuid:
+                return None
+            ex_dev_uuid = str(existing.get("uuid") or "").strip()
+            nw_dev_uuid = str(entry.get("uuid") or "").strip()
+            if ex_dev_uuid and not nw_dev_uuid:
+                return None
+            ex_pads = (existing.get("footprint") or {}).get("pads") or []
+            nw_pads = (entry.get("footprint") or {}).get("pads") or []
+            if len(ex_pads) > 0 and len(nw_pads) == 0 and len(nw_pins) <= len(ex_pins):
+                return None
+    for ck in keys_to_write:
+        cache[ck] = entry
     _atomic_write_text(p, json.dumps(cache, ensure_ascii=False), encoding="utf-8")
     return p
 
@@ -799,6 +806,7 @@ def convert_resolved_syslib_to_verified_device(
 
     meta = _extract_catalog_metadata(raw_device, fp)
     mpn = meta["mpn"] or str(raw_device.get("name") or raw_device.get("supplierId") or "IC").strip()
+    dev_name = str(raw_device.get("name") or mpn).strip()
     lcsc = meta["lcsc"]
     all_warnings = list(mp_warnings)
     for wm in meta["warnings"]:
@@ -807,7 +815,8 @@ def convert_resolved_syslib_to_verified_device(
 
     out_dev: dict[str, Any] = {
         "mpn": mpn,
-        "aliases": [mpn],
+        "deviceName": dev_name,
+        "aliases": [mpn] if dev_name == mpn else [mpn, dev_name],
         "lcsc": lcsc,
         "uuid": str(raw_device.get("uuid") or ""),
         "libraryUuid": str(raw_device.get("libraryUuid") or "0819f05c4eef4c71ace90d822a990e87"),
