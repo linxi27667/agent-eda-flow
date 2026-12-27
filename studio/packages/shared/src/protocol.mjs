@@ -64,3 +64,13 @@ export const PLUGIN_ACTIONS = Object.freeze([
   { id: "fix_silkscreen", label: "扶正丝印" },
   { id: "label_header_pins", label: "排针语义丝印标脚" },
 ]);
+
+export const PLUGIN_RPC_METHODS = Object.freeze([
+  { id: "jlc_search", label: "立创库检索" },
+  { id: "jlc_batch_resolve", label: "立创库批量核脚" },
+  { id: "canvas_inspect_board", label: "实时查板状态" },
+  { id: "canvas_query_signal", label: "画布信号追查" },
+  { id: "canvas_highlight_nets", label: "多网分色高亮" },
+  { id: "canvas_capture_viewport", label: "视口实时抓图" },
+  { id: "canvas_apply_explicit_patch", label: "受控显式补丁" },
+]);

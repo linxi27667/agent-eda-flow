@@ -15,6 +15,7 @@ export const STAGE_LABELS: Record<string, string>;
 export const DEFECT_CATEGORIES: readonly string[];
 export const DEFECT_CATEGORY_LABELS: Record<string, string>;
 export const PLUGIN_ACTIONS: ReadonlyArray<{ id: string; label: string }>;
+export const PLUGIN_RPC_METHODS: ReadonlyArray<{ id: string; label: string }>;
 
 export function normalizeVerdict(v: unknown): "PASS" | "FAIL" | "UNMEASURED";
 export function combineVerdicts(...verdicts: Array<unknown>): "PASS" | "FAIL" | "UNMEASURED";

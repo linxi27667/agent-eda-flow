@@ -563,10 +563,19 @@ def test_studio_plugin_engine_bridge_roundtrip(tmp_path: Path) -> None:
         assert code == 200 and projs["ok"] is True
         assert any(p["project_id"] == pid and p["has_exportable_board"] is True for p in projs["projects"])
 
-        # 12. run_pcb_pipeline rejects unauth (403) and unknown project (404)
+        # 12. run_pcb_pipeline enforces auth (403), charter freeze gate (410 default), and legacy opt-in (404 missing)
         code, _ = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", body={"project_id": pid})
         assert code == 403
-        code, _ = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", token="tok-eng-42", body={"project_id": "missing"})
+        code, frozen = _req(base, "POST", "/api/plugin/engine/run_pcb_pipeline", token="tok-eng-42", body={"project_id": pid})
+        assert code == 410 and frozen["error"] == "LEGACY_AUTO_PIPELINE_FROZEN"
+        assert "PLUGIN_AND_BASE_CHARTER.md" in frozen.get("charter", "")
+        code, _ = _req(
+            base,
+            "POST",
+            "/api/plugin/engine/run_pcb_pipeline",
+            token="tok-eng-42",
+            body={"project_id": "missing", "allow_legacy_auto": True},
+        )
         assert code == 404
 
         # 13. profiles/select switches active profile & validates role

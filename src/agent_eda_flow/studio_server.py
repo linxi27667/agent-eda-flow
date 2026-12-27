@@ -63,6 +63,39 @@ ALLOWED_PLUGIN_ACTIONS = frozenset(
         "label_header_pins",
     }
 )
+ALLOWED_PLUGIN_RPC_METHODS = frozenset(
+    {
+        "jlc_search",
+        "jlc_batch_resolve",
+        "canvas_inspect_board",
+        "canvas_query_signal",
+        "canvas_highlight_nets",
+        "canvas_capture_viewport",
+        "canvas_apply_explicit_patch",
+    }
+)
+
+
+def _map_plugin_action_to_rpc(action: str, params: dict[str, Any] | None) -> tuple[str, dict[str, Any]] | None:
+    """Map legacy Studio quick actions onto unified reverse-RPC primitives where supported."""
+    act = str(action or "").strip()
+    p = params if isinstance(params, dict) else {}
+    if act == "highlight_locate":
+        rpc_params: dict[str, Any] = {}
+        raw_refs = p.get("refs") or p.get("focus_refs")
+        if isinstance(raw_refs, list):
+            refs = [str(r).strip() for r in raw_refs if str(r or "").strip()]
+            if refs:
+                rpc_params["focus_refs"] = refs
+        if isinstance(p.get("colors"), dict) and p["colors"]:
+            rpc_params["colors"] = p["colors"]
+        if isinstance(p.get("bbox_mil"), list) and len(p["bbox_mil"]) == 4:
+            rpc_params["bbox_mil"] = p["bbox_mil"]
+        if p.get("clear") is True:
+            rpc_params["clear"] = True
+        if rpc_params:
+            return ("canvas_highlight_nets", rpc_params)
+    return None
 ARTIFACT_EXTS = frozenset({".png", ".svg", ".jpg", ".jpeg", ".json", ".md", ".html", ".cir", ".h", ".csv", ".txt"})
 _PLUGIN_REF_RE = re.compile(r"\b(?:U|R|C|L|D|Q|J|CN|JP|TB|SW|LED|X|Y|F|FB|RLY|TVS|TP)\d+\b")
 _PLUGIN_ACTION_KEYWORDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -563,6 +596,7 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 meta["plugin_status"] = {
                     "last_seen": backend.plugin_last_seen,
                     "has_context": backend.plugin_context is not None,
+                    "rpc_online": backend.is_plugin_rpc_online(),
                 }
                 self._send_json(HTTPStatus.OK, meta, cors_plugin=True)
                 return
@@ -775,6 +809,8 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         "last_seen": backend.plugin_last_seen,
                         "context": backend.plugin_context,
                         "pairing_token": backend.token,
+                        "rpc_online": backend.is_plugin_rpc_online(),
+                        "allowed_rpc_methods": sorted(ALLOWED_PLUGIN_RPC_METHODS),
                         "pending_actions": len([a for a in backend.plugin_actions if a["status"] == "pending"]),
                     },
                 )
@@ -859,7 +895,11 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            is_plugin = path.startswith("/api/plugin/") and not path.endswith("/actions")
+            is_plugin = (
+                path.startswith("/api/plugin/")
+                and not path.endswith("/actions")
+                and path != "/api/plugin/rpc/call"
+            )
             if not self._check_auth(require_token=True, is_plugin=is_plugin):
                 return
             try:
@@ -882,6 +922,79 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.CREATED, saved)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plugin/rpc/call":
+                method = str(body.get("method") or "").strip()
+                if method not in ALLOWED_PLUGIN_RPC_METHODS:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "error": "UNSUPPORTED_RPC_METHOD",
+                            "method": method,
+                            "allowed_methods": sorted(ALLOWED_PLUGIN_RPC_METHODS),
+                        },
+                    )
+                    return
+                raw_params = body.get("params")
+                if raw_params is None:
+                    params_obj: dict[str, Any] = {}
+                elif isinstance(raw_params, dict):
+                    params_obj = raw_params
+                else:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_RPC_PARAMS"},
+                    )
+                    return
+                raw_timeout = body.get("timeout_s", 15.0)
+                try:
+                    timeout_s = float(raw_timeout)
+                    if not (timeout_s == timeout_s) or timeout_s <= 0:
+                        raise ValueError("non-positive timeout")
+                except (TypeError, ValueError):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "INVALID_TIMEOUT"},
+                    )
+                    return
+                timeout_s = max(0.5, min(timeout_s, 60.0))
+                if not backend.is_plugin_rpc_online():
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {
+                            "ok": False,
+                            "error": "PLUGIN_RPC_OFFLINE",
+                            "method": method,
+                            "message": (
+                                "EasyEDA Pro companion plugin reverse-RPC channel is offline. "
+                                "Pair the plugin in EasyEDA Pro so it polls /api/plugin/rpc/poll."
+                            ),
+                        },
+                    )
+                    return
+                rpc_res = backend.call_plugin_rpc(method, params_obj, timeout_s=timeout_s)
+                if rpc_res is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {
+                            "ok": False,
+                            "error": "PLUGIN_RPC_TIMEOUT",
+                            "method": method,
+                            "timeout_s": timeout_s,
+                            "message": f"Companion plugin did not reply to {method!r} within {timeout_s:.1f}s.",
+                        },
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": bool(rpc_res.get("ok", True)),
+                        "method": method,
+                        "result": rpc_res,
+                    },
+                )
                 return
 
             if path == "/api/plugin/rpc/reply":
@@ -1185,6 +1298,28 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/plugin/engine/run_pcb_pipeline":
+                if body.get("allow_legacy_auto") is not True:
+                    self._send_json(
+                        HTTPStatus.GONE,
+                        {
+                            "ok": False,
+                            "error": "LEGACY_AUTO_PIPELINE_FROZEN",
+                            "charter": "docs/PLUGIN_AND_BASE_CHARTER.md",
+                            "message": (
+                                "POST /api/plugin/engine/run_pcb_pipeline 已按 docs/PLUGIN_AND_BASE_CHARTER.md 冻结："
+                                "禁止默认触发一键自动布局/自动布线流水线，请改用 `signal` 查网 + `draw-pcb` 显式几何补丁落笔"
+                                "（或通过 `POST /api/plugin/rpc/call` 调用统一反向 RPC）。"
+                                "仅历史兼容测试可显式传入 \"allow_legacy_auto\": true。"
+                            ),
+                            "recommended_path": [
+                                "signal",
+                                "draw-pcb",
+                                "POST /api/plugin/rpc/call",
+                            ],
+                        },
+                        cors_plugin=True,
+                    )
+                    return
                 from .mcp_server import dispatch_tool as _mcp_dispatch
 
                 req_pid = str(body.get("project_id") or "").strip()
@@ -1815,12 +1950,45 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/plugin/actions":
                 try:
+                    act_name = str(body.get("action") or "")
+                    act_params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                    act_pid = str(body.get("project_id") or "") or None
                     item = backend.queue_plugin_action(
-                        action=str(body.get("action") or ""),
-                        params=body.get("params") if isinstance(body.get("params"), dict) else {},
-                        project_id=str(body.get("project_id") or "") or None,
+                        action=act_name,
+                        params=act_params,
+                        project_id=act_pid,
                     )
-                    self._send_json(HTTPStatus.CREATED, {"ok": True, "action": item})
+                    mapped = _map_plugin_action_to_rpc(act_name, act_params)
+                    rpc_online = backend.is_plugin_rpc_online()
+                    if mapped is not None and rpc_online:
+                        rpc_method, rpc_params = mapped
+                        rpc_res = backend.call_plugin_rpc(rpc_method, rpc_params, timeout_s=10.0)
+                        rec_payload = rpc_res if isinstance(rpc_res, dict) else {"ok": False, "error": "PLUGIN_RPC_TIMEOUT"}
+                        updated = backend.record_plugin_result(item["id"], rec_payload) or item
+                        self._send_json(
+                            HTTPStatus.CREATED,
+                            {
+                                "ok": True,
+                                "action": updated,
+                                "routed_via_rpc": True,
+                                "rpc_method": rpc_method,
+                                "rpc_result": rec_payload,
+                            },
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {
+                            "ok": True,
+                            "action": item,
+                            "routed_via_rpc": False,
+                            "rpc_mapping": {
+                                "mapped_rpc_method": mapped[0] if mapped else None,
+                                "rpc_online": rpc_online,
+                                "preferred_endpoint": "/api/plugin/rpc/call",
+                            },
+                        },
+                    )
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
@@ -1897,6 +2065,53 @@ def _make_handler(backend: StudioBackend) -> type[BaseHTTPRequestHandler]:
                         self._send_json(HTTPStatus.OK, {"ok": True, "plan_gate": gate})
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                if sub == "signal" and len(parts) == 4:
+                    from .signal_trace import trace_signal
+
+                    req_board = str(body.get("board_path") or "").strip()
+                    target: Path | None = None
+                    if req_board:
+                        cand = Path(req_board).resolve()
+                        if not (_is_within(cand, sess.project_dir) or _is_within(cand, sess.run_dir)):
+                            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "BOARD_PATH_OUT_OF_SCOPE"})
+                            return
+                        target = cand
+                    elif sess.state.get("active_board_path"):
+                        cand = Path(str(sess.state["active_board_path"])).resolve()
+                        if cand.exists():
+                            target = cand
+                    if target is None:
+                        eprj_hits = sorted(
+                            sess.project_dir.rglob("*.eprj3"),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        topo_hits = sorted(
+                            sess.project_dir.rglob("electrical_topology.json"),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        if eprj_hits:
+                            target = eprj_hits[0].parent
+                        elif topo_hits:
+                            target = topo_hits[0]
+                    if target is None or not target.exists():
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": False, "error": "NO_ACTIVE_BOARD", "message": "当前工程暂无可追查的 .eprj3 或拓扑文件"},
+                        )
+                        return
+                    net_arg = str(body.get("net") or "").strip() or None
+                    pin_arg = str(body.get("pin") or "").strip() or None
+                    try:
+                        hops_arg = int(body.get("hops", 3))
+                        limit_arg = int(body.get("limit", 32))
+                        tr = trace_signal(target, net=net_arg, pin=pin_arg, hops=hops_arg, limit=limit_arg)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "board_path": str(target), "signal": tr})
                     return
                 if sub == "open-in-easyeda" and len(parts) == 4:
                     try:
