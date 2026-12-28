@@ -173,21 +173,38 @@ def main(argv: list[str] | None = None) -> int:
     board.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
     pruler = sub.add_parser(
         "pcb-ruler",
-        help="[RECOMMENDED] Pure deterministic PCB geometry rulers (diff_pair / bga_fanout / corridor) outputting draw-pcb JSON fragments & metrics (zero auto-solvers)",
+        help="[RECOMMENDED] Master CAD deterministic PCB drafting rulers (diff_pair / bga_fanout / corridor / bus_river / diff_bundle / power_fanout / via_fence / gloss / bundle_inspect) outputting draw-pcb JSON fragments & exact obstacle checks (zero auto-solvers)",
     )
     pruler.add_argument(
         "mode",
         nargs="?",
-        choices=["diff_pair", "diff-pair", "bga_fanout", "bga-fanout", "corridor"],
+        choices=[
+            "diff_pair",
+            "diff-pair",
+            "bga_fanout",
+            "bga-fanout",
+            "corridor",
+            "bus_river",
+            "bus-river",
+            "diff_bundle",
+            "diff-bundle",
+            "power_fanout",
+            "power-fanout",
+            "via_fence",
+            "via-fence",
+            "gloss",
+            "bundle_inspect",
+            "bundle-inspect",
+        ],
         default=None,
-        help="Ruler mode: diff_pair, bga_fanout, or corridor (may also be given inside --spec)",
+        help="Ruler mode: diff_pair, bga_fanout, corridor, bus_river, diff_bundle, power_fanout, via_fence, gloss, or bundle_inspect (may also be given inside --spec)",
     )
     pruler.add_argument("--spec", type=Path, default=None, help="Path to JSON spec for the selected ruler mode")
-    pruler.add_argument("--path", type=Path, default=None, help="Optional source .eprj3/.epcb2/.epro2 for pad lookup, BGA ref, collision pre-check, or corridor query")
+    pruler.add_argument("--path", type=Path, default=None, help="Optional source .eprj3/.epcb2/.epro2 for pad lookup, BGA ref, collision pre-check, or corridor/bundle_inspect/gloss query")
     pruler.add_argument("--out", type=Path, default=None, help="Optional path to write the output JSON result")
     pruler.add_argument("--ref", default=None, help="BGA component designator for bga_fanout")
     pruler.add_argument("--layer", type=int, default=None, help="Copper layer_id (1, 2, or 15..46)")
-    pruler.add_argument("--bbox", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Corridor bbox_mil [x1 y1 x2 y2]")
+    pruler.add_argument("--bbox", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), default=None, help="Corridor / bundle_inspect bbox_mil [x1 y1 x2 y2]")
     pruler.add_argument("--axis", choices=["x", "y"], default=None, help="Corridor travel axis ('x' horizontal or 'y' vertical)")
     pruler.add_argument("--width", type=float, default=None, help="Track width_mil / track_width_mil")
     pruler.add_argument("--clearance", type=float, default=None, help="Clearance in mil")
@@ -195,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
     pruler.add_argument("--angle", type=float, default=None, help="Explicit angle_deg for bga_fanout")
     pruler.add_argument("--via-od", type=float, default=None, help="Via outer diameter in mil")
     pruler.add_argument("--via-drill", type=float, default=None, help="Via drill diameter in mil")
+    pruler.add_argument("--render-png", type=Path, default=None, help="Optional output PNG path for bundle_inspect 200-mil coordinate grid view")
+    pruler.add_argument("--nets", default=None, help="Optional comma-separated net names for bundle_inspect / gloss / bus_river")
     pruler.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
 
     p_det = sub.add_parser("detect", help="Detect EasyEDA Desktop CLI (lceda-pro/easyeda-pro), vendored eprj3 v2.2.11 & work root")
@@ -290,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     p_paud.add_argument("--timing-groups", default=None, help="Optional JSON file listing high-speed timing_groups for P19 intra/inter-group skew audit")
     p_paud.add_argument("--check-diff-coupling", action="store_true", help="Auto-detect and audit differential-pair coupling even without --plan/--diff-pairs")
     p_paud.add_argument("--include-eprj3-drc", action="store_true", help="Also run vendored easyeda-eprj3 4-gate checks if folder is .eprj3")
+    p_paud.add_argument("--text", action="store_true", help="Print concise human-readable text report (including prominent P20 craftsmanship metrics) instead of JSON")
     p_paud.add_argument("--json", action="store_true")
 
     p_ibom = sub.add_parser("ibom", help="Export zero-dependency standalone Interactive HTML BOM & oscilloscope probe map")
@@ -667,6 +687,10 @@ def main(argv: list[str] | None = None) -> int:
                     spec_obj["via_od_mil"] = args.via_od
                 if args.via_drill is not None:
                     spec_obj["via_drill_mil"] = args.via_drill
+                if args.render_png is not None:
+                    spec_obj["render_png"] = str(args.render_png)
+                if args.nets is not None:
+                    spec_obj["nets"] = [tok.strip() for tok in str(args.nets).split(",") if tok.strip()]
                 eff_mode = args.mode or str(spec_obj.get("mode") or "")
                 data = run_pcb_ruler(eff_mode, spec_obj, project_path=args.path)
                 if args.out is not None:
@@ -864,7 +888,12 @@ def main(argv: list[str] | None = None) -> int:
             pcb_rep["eprj3_gates"] = eprj_gates
             if not eprj_gates["passed"]:
                 pcb_rep["passed"] = False
-        print(json.dumps(pcb_rep, ensure_ascii=False, indent=2))
+        if getattr(args, "text", False) and not getattr(args, "json", False):
+            from .pcb_audit import format_pcb_audit_text
+
+            print(format_pcb_audit_text(pcb_rep))
+        else:
+            print(json.dumps(pcb_rep, ensure_ascii=False, indent=2))
         return 0 if pcb_rep["passed"] else 1
 
     if args.cmd == "ibom":

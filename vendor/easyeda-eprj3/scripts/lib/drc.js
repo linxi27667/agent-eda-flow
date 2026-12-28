@@ -37,8 +37,13 @@ const EDGE_CONN_REF_RE = /^(?:J|CN|SW|CON|P|USB|HDMI|RJ|TF|SIM|JACK)\d+[A-Za-z0-
 const NON_OVERHANG_REF_RE = /^(?:U|R|C|L|D|Q|F|X|Y|FB|LED|TVS|RV|RLY|TP|MH|MARK|FID|ZD)\d/i;
 const MECH_SHIELD_NET_RE = /^(?:|NC|DNC\d*|N\/C|GND\w*|AGND\w*|DGND\w*|PGND\w*|FGND\w*|SGND\w*|CGND\w*|CHASSIS\w*|SHIELD\w*|EARTH\w*|PE|VSS\w*|SHELL\w*|MOUNT\w*|MECH\w*|.*(?:_GND|_SHIELD|_CHASSIS|_FGND|_EARTH))$/i;
 const MECH_PAD_NUM_RE = /^(?:SH\d*|MH\d*|MP\d*|MT\d*|M\d+|S[1-9]\d*|G[1-9]\d*|SHELL\d*|CASE\d*|TAB\d*|GND\d*|NPTH\d*|H\d+)$/i;
+const OVERHEAD_MECH_TITLE_RE = /(?:heatsink|heat[-_ ]?sink|散热|shield[-_ ]?can|shield[-_ ]?frame|屏蔽罩|bracket|mounting[-_ ]?frame|standoff|spacer)/i;
 const MAX_EDGE_OVERHANG_MIL = 200;
 const MAX_D014_OVERHANG_MIL = 180;
+
+function netKey(n) {
+  return String(n || '').trim().toUpperCase();
+}
 
 function isCopperLayerId(lid) {
   if (lid === undefined || lid === null) return true;
@@ -105,13 +110,14 @@ const RULES = {
   D011: { level: 'warn', weight: 2, text: 'silkscreen text overlaps a pad' },
   D012: { level: 'warn', weight: 2, text: 'track bends at an acute angle' },
   D013: { level: 'error', weight: 6, text: 'footprint body extents overlap' },
-  D014: { level: 'error', weight: 6, text: 'footprint body outside the board outline' }
+  D014: { level: 'error', weight: 6, text: 'footprint body outside the board outline' },
+  D015: { level: 'error', weight: 8, text: 'copper or foreign pad too close to slot / cutout hole (< 11.8 mil)' }
 };
 
 // minDrill 12 mil = 0.30 mm (JLC basic process); minRing 4 mil ≈ 0.10 mm,
 // deliberately below the ~0.15 mm most fabs ask for so the rule warns only on
-// clear violations; minAngle 45 keeps a 45° corner/chamfer legal.
-const DEFAULTS = { clearance: 10, minTrack: 8, edge: 12, viaMin: 16, viaMax: 60, minDrill: 12, minRing: 4, minAngle: 45 };
+// clear violations; minAngle 45 keeps a 45° corner/chamfer legal; slotClearance 11.8 mil = 0.30 mm native V4 rule.
+const DEFAULTS = { clearance: 10, minTrack: 8, edge: 12, viaMin: 16, viaMax: 60, minDrill: 12, minRing: 4, minAngle: 45, slotClearance: 11.8 };
 
 function docSplit(lines) {
   const docs = [];
@@ -157,6 +163,58 @@ function pcbGeometry(file) {
 
   const pads = [];
   const footprints = [];   // body extents per placed footprint (courtyard proxy)
+  const slotHoles = [];    // board cutouts & footprint mechanical slots/holes (11.8 mil EasyEDA Pro rule)
+
+  const detectCircleHole = (pts, rect) => {
+    if (!Array.isArray(pts) || pts.length < 12 || !rect) return null;
+    const w = rect.x2 - rect.x1;
+    const h = rect.y2 - rect.y1;
+    if (w <= 0.1 || h <= 0.1 || Math.abs(w - h) > 1.0) return null;
+    const cx = (rect.x1 + rect.x2) / 2;
+    const cy = (rect.y1 + rect.y2) / 2;
+    const radii = pts.map((p) => Math.hypot(p.x - cx, p.y - cy));
+    const rMean = radii.reduce((a, b) => a + b, 0) / radii.length;
+    if (rMean <= 0.1) return null;
+    if (radii.every((r) => Math.abs(r - rMean) <= 0.6)) return { cx, cy, r: rMean };
+    return null;
+  };
+  const extractSubpaths = (rawPath) => {
+    if (!Array.isArray(rawPath) || !rawPath.length) return [];
+    const subs = Array.isArray(rawPath[0]) ? rawPath : [rawPath];
+    const out = [];
+    for (const sub of subs) {
+      if (!Array.isArray(sub) || !sub.length) continue;
+      if (sub[0] === 'CIRCLE' && sub.length >= 4) {
+        const cx = Number(sub[1]); const cy = Number(sub[2]); const r = Math.abs(Number(sub[3]));
+        if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(r) && r > 0.1) {
+          const ring = [];
+          for (let k = 0; k < 16; k += 1) {
+            const ang = (2 * Math.PI * k) / 16;
+            ring.push({ x: cx + r * Math.cos(ang), y: cy + r * Math.sin(ang) });
+          }
+          out.push(ring);
+        }
+        continue;
+      }
+      const pts = P.pathToPoints(sub);
+      if (pts.length >= 3) out.push(pts);
+    }
+    return out;
+  };
+  const pushSlotHole = (pts, kind, owner, label) => {
+    if (!pts || pts.length < 3) return;
+    const rect = G.bboxOfPoints(pts);
+    if (!rect || (rect.x2 - rect.x1) < 0.5 || (rect.y2 - rect.y1) < 0.5) return;
+    slotHoles.push({
+      id: label || `${kind}#${slotHoles.length}`,
+      kind,
+      owner: owner || '',
+      rect,
+      pts,
+      circle: detectCircleHole(pts, rect)
+    });
+  };
+
   for (const r of recs) {
     if (r.type !== 'COMPONENT') continue;
     const b = r.body || {};
@@ -164,61 +222,137 @@ function pcbGeometry(file) {
     const fpAttr = recs.find((a) => a.type === 'ATTR' && a.body && a.body.key === 'Footprint' && a.body.parentId === r.id);
     const fpDoc = fpAttr ? fpDocs.get(fpAttr.body.value) : null;
     if (!fpDoc) continue;
+    const metaRec = fpDoc.records.find((pr) => pr.type === 'META' && pr.body);
+    const fpTitle = String((metaRec && metaRec.body && metaRec.body.title) || '');
     // Footprint body extent: the FOOTPRINT doc's PART BBOX rotated into board
     // coordinates. Pads-only fallback when the doc has no PART record.
     let bodyRect = null;
     const isBot = (b.layerId === 2);
+    const xformPt = (lx, ly) => {
+      const p = G.rotate(lx, isBot ? -ly : ly, b.angle || 0);
+      return { x: G.round(b.x + p.x), y: G.round(b.y + p.y) };
+    };
     const partRec = fpDoc.records.find((pr) => pr.type === 'PART' && pr.body && Array.isArray(pr.body.BBOX));
     if (partRec) {
       const [x1, y1, x2, y2] = partRec.body.BBOX;
-      const corners = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
-        .map(([cx, cy]) => G.rotate(cx, isBot ? -cy : cy, b.angle || 0))
-        .map((p) => ({ x: G.round(b.x + p.x), y: G.round(b.y + p.y) }));
+      const corners = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].map(([cx, cy]) => xformPt(cx, cy));
       bodyRect = G.bboxOfPoints(corners);
     }
     let hasTht = false;
     const thtPadRects = [];
+    const compPadRects = [];
+    const compPadsLocal = [];
+    const bodyPolyRects = [];
     for (const pr of fpDoc.records) {
-      if (pr.type !== 'PAD') continue;
-      const pb = pr.body;
-      const d = pb.defaultPad || {};
-      const off = G.rotate(pb.centerX, isBot ? -pb.centerY : pb.centerY, b.angle || 0);
-      const net = netByPad.get(`${r.id}|${pb.num}|${pr.id}`) || netByPad.get(`${r.id}|${pb.num}|${pb.elemId}`) || '';
-      const rot = ((b.angle || 0) + (pb.padAngle || 0)) * Math.PI / 180;
-      const cos = Math.abs(Math.cos(rot)); const sin = Math.abs(Math.sin(rot));
-      const pw = d.width || 20; const ph = d.height || 20;
-      const padLayer = (pb.layerId === 1 && isBot ? 2 : (pb.layerId === 2 && isBot ? 1 : pb.layerId)) || 1;
-      const holeVal = typeof pb.hole === 'number' ? pb.hole : pb.hole?.width || null;
-      const px = G.round(b.x + off.x);
-      const py = G.round(b.y + off.y);
-      const rpw = G.round(pw * cos + ph * sin);
-      const rph = G.round(pw * sin + ph * cos);
-      if (padLayer === 12 || (holeVal && holeVal > 0.1)) {
-        hasTht = true;
-        const padMargin = 16; // ~0.4mm THT solder-fillet keepout on opposite assembly side
-        thtPadRects.push(G.rect(px - rpw / 2 - padMargin, py - rph / 2 - padMargin, px + rpw / 2 + padMargin, py + rph / 2 + padMargin));
+      if (pr.type === 'PAD') {
+        const pb = pr.body;
+        const d = pb.defaultPad || {};
+        const off = G.rotate(pb.centerX, isBot ? -pb.centerY : pb.centerY, b.angle || 0);
+        const net = netByPad.get(`${r.id}|${pb.num}|${pr.id}`) || netByPad.get(`${r.id}|${pb.num}|${pb.elemId}`) || '';
+        const rot = ((b.angle || 0) + (pb.padAngle || 0)) * Math.PI / 180;
+        const cos = Math.abs(Math.cos(rot)); const sin = Math.abs(Math.sin(rot));
+        const pw = d.width || 20; const ph = d.height || 20;
+        const padLayer = (pb.layerId === 1 && isBot ? 2 : (pb.layerId === 2 && isBot ? 1 : pb.layerId)) || 1;
+        const holeVal = typeof pb.hole === 'number' ? pb.hole : pb.hole?.width || null;
+        const px = G.round(b.x + off.x);
+        const py = G.round(b.y + off.y);
+        const rpw = G.round(pw * cos + ph * sin);
+        const rph = G.round(pw * sin + ph * cos);
+        const isPlated = pb.plated !== false;
+        if (!isPlated && holeVal && holeVal > 0.5) {
+          const hw = (typeof pb.hole === 'object' && pb.hole ? (pb.hole.width || holeVal) : holeVal);
+          const hh = (typeof pb.hole === 'object' && pb.hole ? (pb.hole.height || holeVal) : holeVal);
+          const hRing = [];
+          for (let k = 0; k < 16; k += 1) {
+            const ang = (2 * Math.PI * k) / 16;
+            hRing.push(xformPt(pb.centerX + (hw / 2) * Math.cos(ang), pb.centerY + (hh / 2) * Math.sin(ang)));
+          }
+          pushSlotHole(hRing, 'footprint_hole', ref, `hole(${ref}.NPTH${pb.num})`);
+        }
+        if (padLayer === 12 || (holeVal && holeVal > 0.1)) {
+          hasTht = true;
+          const padMargin = 16; // ~0.4mm THT solder-fillet keepout on opposite assembly side
+          thtPadRects.push(G.rect(px - rpw / 2 - padMargin, py - rph / 2 - padMargin, px + rpw / 2 + padMargin, py + rph / 2 + padMargin));
+        }
+        const padObj = {
+          ref,
+          num: String(pb.num),
+          net,
+          x: px,
+          y: py,
+          w: rpw,
+          h: rph,
+          hole: holeVal,
+          layer: padLayer,
+          shape: String(d.padType || 'RECT').toUpperCase()
+        };
+        pads.push(padObj);
+        compPadsLocal.push(padObj);
+        compPadRects.push(padRect(padObj));
+      } else if (pr.type === 'HOLE' && pr.body) {
+        const hb = pr.body;
+        const hx = Number(hb.centerX || hb.x || 0);
+        const hy = Number(hb.centerY || hb.y || 0);
+        const hw = Number(hb.width || hb.diameter || (hb.radius ? hb.radius * 2 : 0) || 0);
+        const hh = Number(hb.height || hw);
+        if (hw > 0.5 && hh > 0.5) {
+          const ring = [];
+          for (let k = 0; k < 16; k += 1) {
+            const ang = (2 * Math.PI * k) / 16;
+            ring.push(xformPt(hx + (hw / 2) * Math.cos(ang), hy + (hh / 2) * Math.sin(ang)));
+          }
+          pushSlotHole(ring, 'footprint_hole', ref, `hole(${ref})`);
+        }
+      } else if (pr.type === 'SLOTREGION' || pr.type === 'SLOT' || pr.type === 'SLOT_REGION') {
+        for (const sub of extractSubpaths(pr.body && pr.body.path)) {
+          pushSlotHole(sub.map((pt) => xformPt(pt.x, pt.y)), 'footprint_hole', ref, `slot(${ref})`);
+        }
+      } else if ((pr.type === 'FILL' || pr.type === 'REGION' || pr.type === 'POLY') && pr.body) {
+        const plid = Number(pr.body.layerId || 0);
+        const ptype = String(pr.body.polyType || '').toUpperCase();
+        const rtype = String(pr.body.regionType || '').toUpperCase();
+        const isHoleRec = (pr.type === 'FILL' && (plid === 12 || plid === 47))
+          || (pr.type === 'REGION' && (plid === 12 || plid === 47 || ['SLOT', 'SLOTREGION', 'SLOT_REGION', 'BOARD_CUTOUT', 'CUTOUT'].includes(rtype)))
+          || (pr.type === 'POLY' && (plid === 12 || plid === 47 || ['BOARD_CUTOUT', 'SLOT', 'SLOTREGION', 'SLOT_REGION'].includes(ptype)));
+        if (isHoleRec) {
+          for (const sub of extractSubpaths(pr.body.path)) {
+            pushSlotHole(sub.map((pt) => xformPt(pt.x, pt.y)), 'footprint_hole', ref, `slot(${ref})`);
+          }
+        } else if (pr.type === 'POLY' && (plid === 48 || plid === 3 || plid === 4)) {
+          const pts = P.pathToPoints(Array.isArray(pr.body.path) && Array.isArray(pr.body.path[0]) ? pr.body.path[0] : pr.body.path);
+          if (pts.length >= 3) {
+            const wpts = pts.map((pt) => xformPt(pt.x, pt.y));
+            const bb = G.bboxOfPoints(wpts);
+            if (bb) bodyPolyRects.push(bb);
+          }
+        }
       }
-      pads.push({
-        ref,
-        num: String(pb.num),
-        net,
-        x: px,
-        y: py,
-        w: rpw,
-        h: rph,
-        hole: holeVal,
-        layer: padLayer,
-        shape: String(d.padType || 'RECT').toUpperCase()
-      });
     }
-    if (!bodyRect && pads.length) {
-      const mine = pads.filter((p) => p.ref === ref);
-      if (mine.length) bodyRect = G.bboxOfPoints(mine.flatMap((p) => {
-        const r2 = padRect(p);
-        return [[r2.x1, r2.y1], [r2.x2, r2.y1], [r2.x2, r2.y2], [r2.x1, r2.y2]].map(([x, y]) => ({ x, y }));
-      }));
+    if (!bodyRect && compPadRects.length) {
+      bodyRect = G.bboxOfPoints(compPadRects.flatMap((r2) => [
+        { x: r2.x1, y: r2.y1 }, { x: r2.x2, y: r2.y1 }, { x: r2.x2, y: r2.y2 }, { x: r2.x1, y: r2.y2 }
+      ]));
     }
-    if (bodyRect) footprints.push({ ref, rect: bodyRect, layer: b.layerId || 1, hasTht, thtPadRects });
+    if (bodyRect) {
+      const aabbW = Math.max(0, bodyRect.x2 - bodyRect.x1);
+      const aabbH = Math.max(0, bodyRect.y2 - bodyRect.y1);
+      const aabbArea = aabbW * aabbH;
+      const padAreaSum = compPadRects.reduce((acc, pr) => acc + Math.max(0, pr.x2 - pr.x1) * Math.max(0, pr.y2 - pr.y1), 0);
+      const hasElectricalSigPad = compPadsLocal.some((p) => p.net && !MECH_SHIELD_NET_RE.test(String(p.net).trim()));
+      const isOverheadMech = OVERHEAD_MECH_TITLE_RE.test(fpTitle)
+        || (!hasElectricalSigPad && compPadsLocal.length <= 4 && aabbArea > 160000 && aabbArea > padAreaSum * 5);
+      let solidRects;
+      if (isOverheadMech && compPadRects.length > 0) {
+        // Heatsinks / overhead shields / mounting brackets only occupy PCB copper/placement space at their mounting pads/lugs
+        solidRects = compPadRects;
+      } else if (!partRec && compPadRects.length >= 2 && (aabbW >= 300 || aabbH >= 300) && aabbArea > padAreaSum * 4) {
+        // Non-solid / sparse multi-ear structural footprint: use explicit body polys + mounting pads instead of giant empty diagonal AABB
+        solidRects = bodyPolyRects.length ? [...bodyPolyRects, ...compPadRects] : compPadRects;
+      } else {
+        solidRects = [bodyRect];
+      }
+      footprints.push({ ref, rect: bodyRect, solidRects, layer: b.layerId || 1, hasTht, thtPadRects, fpTitle, isOverheadMech });
+    }
   }
 
   const tracks = [];
@@ -275,6 +409,24 @@ function pcbGeometry(file) {
       // solid copper of a filled region: same connectivity role as a pour
       const pts = regionPoly(r.body.path);
       if (pts) regions.push({ net: r.body.netName, layer: r.body.layerId || 1, pts });
+    } else if (r.type === 'FILL' && r.body && (Number(r.body.layerId) === 12 || Number(r.body.layerId) === 47)) {
+      for (const sub of extractSubpaths(r.body.path)) {
+        pushSlotHole(sub, 'cutout', '', r.body.name || `cutout_${r.id}`);
+      }
+    } else if ((r.type === 'SLOTREGION' || r.type === 'SLOT' || r.type === 'SLOT_REGION') && r.body) {
+      for (const sub of extractSubpaths(r.body.path)) {
+        pushSlotHole(sub, 'cutout', '', r.body.name || `slot_${r.id}`);
+      }
+    } else if (r.type === 'REGION' && r.body && (Number(r.body.layerId) === 12 || Number(r.body.layerId) === 47
+      || ['SLOT', 'SLOTREGION', 'SLOT_REGION', 'BOARD_CUTOUT', 'CUTOUT'].includes(String(r.body.regionType || '').toUpperCase()))) {
+      for (const sub of extractSubpaths(r.body.path)) {
+        pushSlotHole(sub, 'cutout', '', r.body.name || `cutout_${r.id}`);
+      }
+    } else if (r.type === 'POLY' && r.body && (['BOARD_CUTOUT', 'SLOT', 'SLOTREGION', 'SLOT_REGION'].includes(String(r.body.polyType || '').toUpperCase())
+      || Number(r.body.layerId) === 47)) {
+      for (const sub of extractSubpaths(r.body.path)) {
+        pushSlotHole(sub, 'cutout', '', r.body.name || `cutout_${r.id}`);
+      }
     } else if (r.type === 'STRING' && r.body) {
       strings.push({
         text: String(r.body.text === undefined ? '' : r.body.text),
@@ -294,7 +446,7 @@ function pcbGeometry(file) {
       if (pts.length >= 3) outlinePts = pts;
     }
   }
-  return { pads, footprints, tracks, vias, pours, regions, strings, outline, outlinePts, is4Layer: copperLayers.size >= 4, is6PlusLayer: copperLayers.size >= 6 };
+  return { pads, footprints, tracks, vias, pours, regions, strings, slotHoles, outline, outlinePts, is4Layer: copperLayers.size >= 4, is6PlusLayer: copperLayers.size >= 6 };
 }
 
 function segRect(t) {
@@ -438,7 +590,9 @@ function runDrc(file, opts) {
   }
   for (const v of geo.vias) copper.push({ net: v.net, kind: 'via', layer: 12, via: v,
     rect: G.rect(v.x - v.width / 2, v.y - v.width / 2, v.x + v.width / 2, v.y + v.width / 2) });
-  const isRoundPad = (item) => Boolean(item && item.pad && item.pad.shape === 'ELLIPSE' && Math.abs(item.pad.w - item.pad.h) <= 0.1);
+  const isRoundPad = (item) => Boolean(
+    item && item.pad && (item.pad.shape === 'ELLIPSE' || item.pad.shape === 'CIRCLE') && Math.abs(item.pad.w - item.pad.h) <= 0.1
+  );
   const pointToBox = (p, box) => rectGap(G.rect(p.x, p.y, p.x, p.y), box);
   const lineGap = (a, b) => G.segsIntersect(a, b, true) ? 0 : Math.min(
     G.pointSegDist({ x: a.x1, y: a.y1 }, b), G.pointSegDist({ x: a.x2, y: a.y2 }, b),
@@ -460,13 +614,14 @@ function runDrc(file, opts) {
   for (let i = 0; i < copper.length; i += 1) {
     for (let j = i + 1; j < copper.length; j += 1) {
       const a = copper[i]; const b = copper[j];
-      if ((!a.net && !b.net) || (a.net && a.net === b.net)) continue;
+      const aNetK = netKey(a.net); const bNetK = netKey(b.net);
+      if ((!aNetK && !bNetK) || (aNetK && aNetK === bNetK)) continue;
       if (!onSameLayer(a, b)) continue;
       if (a.kind === 'pad' && b.kind === 'pad' && a.ref && a.ref === b.ref) {
         // The land pattern's INTERNAL spacing is the footprint's business, but
         // two pads of one footprint OVERLAPPING on different nets is a short —
         // inline `{auto:...}` / hand-written footprints made that reachable.
-        if (a.net && b.net && a.net !== b.net && G.rectsOverlap(a.rect, b.rect)) {
+        if (aNetK && bNetK && aNetK !== bNetK && G.rectsOverlap(a.rect, b.rect)) {
           add('D001', `pads ${a.ref}.${a.num} (${a.net}) and ${a.ref}.${b.num} (${b.net}) overlap — the land pattern shorts the two nets`, {
             a: a.net, b: b.net, gapMil: 0, at: [Math.round((a.rect.x1 + a.rect.x2) / 2), Math.round((a.rect.y1 + a.rect.y2) / 2)],
             fix: `fix the land pattern of ${a.ref} in parts[].footprint — its own pads must not touch across nets`
@@ -612,25 +767,38 @@ function runDrc(file, opts) {
 
   // D013 — footprint body extents overlapping. Copper spacing cannot catch
   // two bodies stacked on each other (pads far apart, bodies colliding) —
-  // the first thing a layout review checks. AABB of the rotated PART BBOX.
+  // the first thing a layout review checks. Uses per-footprint `solidRects`
+  // so irregular heatsinks / hollow mounting frames are judged by their real
+  // mounting pads/bodies rather than an inflated diagonal AABB.
   const fps = geo.footprints.slice().sort((a, b) => a.ref.localeCompare(b.ref));
   for (let i = 0; i < fps.length; i += 1) {
     for (let j = i + 1; j < fps.length; j += 1) {
       if (fps[i].ref === fps[j].ref) continue;
+      const rectsI = fps[i].solidRects || [fps[i].rect];
+      const rectsJ = fps[j].solidRects || [fps[j].rect];
+      let hitPair = null;
       // Dual-side opposite-layer check: SMD-vs-SMD never collides; SMD-vs-THT collides ONLY where the
       // opposite-side footprint intersects an actual THT pad/drill fillet (freeing pin-free underside zones!).
       if (fps[i].layer !== fps[j].layer) {
         if (!fps[i].hasTht && !fps[j].hasTht) continue;
-        const hitI = fps[i].thtPadRects && fps[i].thtPadRects.some((tr) => G.rectsOverlap(tr, fps[j].rect));
-        const hitJ = fps[j].thtPadRects && fps[j].thtPadRects.some((tr) => G.rectsOverlap(tr, fps[i].rect));
+        const hitI = fps[i].thtPadRects && fps[i].thtPadRects.find((tr) => rectsJ.some((rj) => G.rectsOverlap(tr, rj)));
+        const hitJ = fps[j].thtPadRects && fps[j].thtPadRects.find((tr) => rectsI.some((ri) => G.rectsOverlap(tr, ri)));
         if (!hitI && !hitJ) continue;
-      } else if (!G.rectsOverlap(fps[i].rect, fps[j].rect)) {
-        continue;
+        hitPair = hitI ? [hitI, fps[j].rect] : [fps[i].rect, hitJ];
+      } else {
+        if (!G.rectsOverlap(fps[i].rect, fps[j].rect)) continue;
+        for (const ri of rectsI) {
+          for (const rj of rectsJ) {
+            if (G.rectsOverlap(ri, rj)) { hitPair = [ri, rj]; break; }
+          }
+          if (hitPair) break;
+        }
+        if (!hitPair) continue;
       }
       add('D013', `footprints ${fps[i].ref} and ${fps[j].ref} overlap`, {
         refs: [fps[i].ref, fps[j].ref],
-        at: [Math.round((Math.max(fps[i].rect.x1, fps[j].rect.x1) + Math.min(fps[i].rect.x2, fps[j].rect.x2)) / 2),
-          Math.round((Math.max(fps[i].rect.y1, fps[j].rect.y1) + Math.min(fps[i].rect.y2, fps[j].rect.y2)) / 2)],
+        at: [Math.round((Math.max(hitPair[0].x1, hitPair[1].x1) + Math.min(hitPair[0].x2, hitPair[1].x2)) / 2),
+          Math.round((Math.max(hitPair[0].y1, hitPair[1].y1) + Math.min(hitPair[0].y2, hitPair[1].y2)) / 2)],
         fix: `move one of them in pcb.place — parts[].footprint outlines must not intersect`
       });
     }
@@ -667,34 +835,36 @@ function runDrc(file, opts) {
     }
   }
 
-  // D004 — net connectivity through copper. A pour counts as a connection
-  // ONLY where its geometry actually covers same-net pads on a compatible
-  // layer: a border-only POUR, a bottom-layer plane over top-side pads, or a
-  // region that never overlaps the pads used to silence D004 entirely.
+  // D004 — net connectivity through copper (case-insensitive net matching aligned with EasyEDA Pro V4).
   const NC_RE = /^(NC|DNC\d*|N\/C)$/i;
-  const pourCovered = new Map();       // net -> Set("ref|num") pads inside a pour
-  const pourCoveredVias = new Map();   // net -> Set(viaIndex) through-vias inside a pour
+  const pourCovered = new Map();       // netKey -> Set("ref|num") pads inside a pour
+  const pourCoveredVias = new Map();   // netKey -> Set(viaIndex) through-vias inside a pour
   for (const rg of geo.regions) {
+    const rgKey = netKey(rg.net);
+    if (!rgKey) continue;
     for (const p of geo.pads) {
-      if (!p.net || p.net !== rg.net) continue;
+      const pKey = netKey(p.net);
+      if (!pKey || pKey !== rgKey) continue;
       if (!(p.layer === rg.layer || p.layer === 12 || rg.layer === 12)) continue;
       if (!pointInPoly({ x: p.x, y: p.y }, rg.pts)) continue;
-      if (!pourCovered.has(p.net)) pourCovered.set(p.net, new Set());
-      pourCovered.get(p.net).add(`${p.ref}|${p.num}`);
+      if (!pourCovered.has(pKey)) pourCovered.set(pKey, new Set());
+      pourCovered.get(pKey).add(`${p.ref}|${p.num}`);
     }
     for (let vi = 0; vi < geo.vias.length; vi += 1) {
       const v = geo.vias[vi];
-      if (!v.net || v.net !== rg.net) continue;
+      const vKey = netKey(v.net);
+      if (!vKey || vKey !== rgKey) continue;
       if (!pointInPoly({ x: v.x, y: v.y }, rg.pts)) continue;
-      if (!pourCoveredVias.has(v.net)) pourCoveredVias.set(v.net, new Set());
-      pourCoveredVias.get(v.net).add(vi);
+      if (!pourCoveredVias.has(vKey)) pourCoveredVias.set(vKey, new Set());
+      pourCoveredVias.get(vKey).add(vi);
     }
   }
   if (!placedOnly) {
-    const byNet = new Map();
+    const byNet = new Map(); // netKey -> { display, pads, tracks, vias }
     const group = (net) => {
-      if (!byNet.has(net)) byNet.set(net, { pads: [], tracks: [], vias: [] });
-      return byNet.get(net);
+      const k = netKey(net);
+      if (!byNet.has(k)) byNet.set(k, { display: net, pads: [], tracks: [], vias: [] });
+      return byNet.get(k);
     };
     const coveredViaIndicesByNet = new Map();
     for (const p of geo.pads) if (p.net && !NC_RE.test(p.net)) group(p.net).pads.push(p);
@@ -705,13 +875,14 @@ function runDrc(file, opts) {
       const g = group(v.net);
       const localIdx = g.vias.length;
       g.vias.push(v);
-      const cSet = pourCoveredVias.get(v.net);
+      const vk = netKey(v.net);
+      const cSet = pourCoveredVias.get(vk);
       if (cSet && cSet.has(vi)) {
-        if (!coveredViaIndicesByNet.has(v.net)) coveredViaIndicesByNet.set(v.net, []);
-        coveredViaIndicesByNet.get(v.net).push(localIdx);
+        if (!coveredViaIndicesByNet.has(vk)) coveredViaIndicesByNet.set(vk, []);
+        coveredViaIndicesByNet.get(vk).push(localIdx);
       }
     }
-    for (const [net, { pads, tracks, vias }] of byNet) {
+    for (const [nKey, { display: net, pads, tracks, vias }] of byNet) {
       if (pads.length < 2) continue;
       const items = [...pads, ...tracks, ...vias];
       const parent = items.map((_, i) => i);
@@ -720,8 +891,8 @@ function runDrc(file, opts) {
         return i;
       };
       // covered pads and fanned-out through-vias inside same-net pours pre-union onto that plane
-      const covered = pourCovered.get(net);
-      const coveredVias = coveredViaIndicesByNet.get(net) || [];
+      const covered = pourCovered.get(nKey);
+      const coveredVias = coveredViaIndicesByNet.get(nKey) || [];
       let planeRoot = -1;
       if (covered) {
         for (let i = 0; i < pads.length; i += 1) {
@@ -766,8 +937,9 @@ function runDrc(file, opts) {
   // D006 — ground pour. Only judged on boards that HAVE copper (imported or
   // client-saved); a placed-only board from this skill never promises a plane.
   // A board without the plane net at all (no GND pads) is not asked for one.
-  const hasPlaneNet = geo.pads.some((p) => p.net === pourNet);
-  if (geo.pours.length && hasPlaneNet && !geo.pours.some((p) => p.net === pourNet)) {
+  const pourNetKey = netKey(pourNet);
+  const hasPlaneNet = geo.pads.some((p) => netKey(p.net) === pourNetKey);
+  if (geo.pours.length && hasPlaneNet && !geo.pours.some((p) => netKey(p.net) === pourNetKey)) {
     add('D006', `a pour exists but none on net "${pourNet}"`, {
       fix: `the board has pours but none on "${pourNet}" — fix the pour's net in the client, or judge with --pour-net <net>`
     });
@@ -868,7 +1040,7 @@ function runDrc(file, opts) {
       { vx: t.x1 - t.x2, vy: t.y1 - t.y2, x: t.x2, y: t.y2 }
     ];
     for (const e of ends) {
-      const k = `${t.net}|${t.layer}|${G.round(e.x)},${G.round(e.y)}`;
+      const k = `${netKey(t.net)}|${t.layer}|${G.round(e.x)},${G.round(e.y)}`;
       if (!joints.has(k)) joints.set(k, []);
       joints.get(k).push(Object.assign({ ti }, e));
     }
@@ -889,6 +1061,95 @@ function runDrc(file, opts) {
           net,
           fix: `reroute that corner as a 45° chamfer or an arc (two segments meeting at ≥ ${rules.minAngle}°) — giving the run more room with pcb.place and re-running build.js --force usually clears it`
         });
+      }
+    }
+  }
+
+  // D015 — native 11.8 mil (0.30 mm) clearance from tracks, vias, and foreign component pads
+  // to milled board cutouts & footprint Slot Regions / mechanical holes.
+  const slotClr = Number.isFinite(rules.slotClearance) ? rules.slotClearance : 11.8;
+  if (geo.slotHoles && geo.slotHoles.length && slotClr > 0) {
+    const ptHoleDist = (pt, hole) => {
+      if (hole.circle) return Math.max(0, Math.hypot(pt.x - hole.circle.cx, pt.y - hole.circle.cy) - hole.circle.r);
+      if (pointInPoly(pt, hole.pts)) return 0;
+      let best = Infinity;
+      for (let i = 0; i < hole.pts.length; i += 1) {
+        const a = hole.pts[i]; const b = hole.pts[(i + 1) % hole.pts.length];
+        const d = G.pointSegDist(pt, { x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+        if (d < best) best = d;
+      }
+      return best;
+    };
+    const segHoleDist = (seg, hole) => {
+      if (hole.circle) return Math.max(0, G.pointSegDist({ x: hole.circle.cx, y: hole.circle.cy }, seg) - hole.circle.r);
+      if (pointInPoly({ x: seg.x1, y: seg.y1 }, hole.pts) || pointInPoly({ x: seg.x2, y: seg.y2 }, hole.pts)) return 0;
+      let best = Infinity;
+      for (let i = 0; i < hole.pts.length; i += 1) {
+        const a = hole.pts[i]; const b = hole.pts[(i + 1) % hole.pts.length];
+        const d = lineGap(seg, { x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+        if (d < best) best = d;
+      }
+      return best;
+    };
+    for (const t of geo.tracks) {
+      const hw = (t.width || 10) / 2;
+      const tr = segRect(t);
+      for (const hole of geo.slotHoles) {
+        if (rectGap(tr, hole.rect) >= slotClr) continue;
+        const gap = segHoleDist(t, hole) - hw;
+        if (gap < slotClr - 0.05) {
+          add('D015', `track on net "${t.net}" (L${t.layer}) is ${gap.toFixed(1)} mil from ${hole.id} — min ${slotClr}`, {
+            net: t.net, hole: hole.id, gapMil: G.round(gap),
+            at: [Math.round((t.x1 + t.x2) / 2), Math.round((t.y1 + t.y2) / 2)],
+            fix: `route "${t.net}" clear of ${hole.id} by >= ${slotClr} mil`
+          });
+        }
+      }
+    }
+    for (const v of geo.vias) {
+      const vr = (v.width || 24) / 2;
+      const vrect = G.rect(v.x - vr, v.y - vr, v.x + vr, v.y + vr);
+      for (const hole of geo.slotHoles) {
+        if (rectGap(vrect, hole.rect) >= slotClr) continue;
+        const gap = ptHoleDist(v, hole) - vr;
+        if (gap < slotClr - 0.05) {
+          add('D015', `via (${v.net}) at [${v.x.toFixed(0)},${v.y.toFixed(0)}] is ${gap.toFixed(1)} mil from ${hole.id} — min ${slotClr}`, {
+            net: v.net, hole: hole.id, gapMil: G.round(gap),
+            at: [Math.round(v.x), Math.round(v.y)],
+            fix: `move via clear of ${hole.id} by >= ${slotClr} mil`
+          });
+        }
+      }
+    }
+    for (const p of geo.pads) {
+      const pr = padRect(p);
+      const isRound = (p.shape === 'ELLIPSE' || p.shape === 'CIRCLE') && Math.abs(p.w - p.h) <= 0.1;
+      for (const hole of geo.slotHoles) {
+        if (hole.owner && hole.owner === p.ref) continue;
+        if (rectGap(pr, hole.rect) >= slotClr) continue;
+        let gap;
+        if (isRound) {
+          gap = ptHoleDist({ x: p.x, y: p.y }, hole) - p.w / 2;
+        } else if (hole.circle) {
+          gap = pointToBox({ x: hole.circle.cx, y: hole.circle.cy }, pr) - hole.circle.r;
+        } else if (rectCorners(pr).some((c) => pointInPoly(c, hole.pts)) || hole.pts.some((hp) => G.rectContains(pr, hp))) {
+          gap = 0;
+        } else {
+          const edges = [
+            { x1: pr.x1, y1: pr.y1, x2: pr.x2, y2: pr.y1 },
+            { x1: pr.x2, y1: pr.y1, x2: pr.x2, y2: pr.y2 },
+            { x1: pr.x2, y1: pr.y2, x2: pr.x1, y2: pr.y2 },
+            { x1: pr.x1, y1: pr.y2, x2: pr.x1, y2: pr.y1 }
+          ];
+          gap = Math.min(...edges.map((e) => segHoleDist(e, hole)));
+        }
+        if (gap < slotClr - 0.05) {
+          add('D015', `foreign pad ${p.ref}.${p.num} (${p.net || 'NC'}) is ${gap.toFixed(1)} mil from ${hole.id} — min ${slotClr}`, {
+            ref: p.ref, net: p.net, hole: hole.id, gapMil: G.round(gap),
+            at: [Math.round(p.x), Math.round(p.y)],
+            fix: `move ${p.ref} clear of ${hole.id} by >= ${slotClr} mil`
+          });
+        }
       }
     }
   }

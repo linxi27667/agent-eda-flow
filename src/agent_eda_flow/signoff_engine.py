@@ -698,35 +698,60 @@ def run_production_signoff(
                 code="CLOCK_VIA",
             )
 
-    # A9-08: No copper track may cross a milled board cutout
-    copper_cutout_count = 0
-    if pcb.cutouts:
-        for tr_c in pcb.tracks:
-            tlen_c = _seg_len(tr_c)
-            steps_c = max(2, int(math.ceil(tlen_c / 4.0)))
-            hit_cut = False
-            for k_c in range(steps_c + 1):
-                u_c = k_c / steps_c
-                sx_c = tr_c.x1 + u_c * (tr_c.x2 - tr_c.x1)
-                sy_c = tr_c.y1 + u_c * (tr_c.y2 - tr_c.y1)
-                for cx1, cy1, cx2, cy2 in pcb.cutouts:
-                    if (cx1 - tr_c.width / 2.0) <= sx_c <= (cx2 + tr_c.width / 2.0) and (cy1 - tr_c.width / 2.0) <= sy_c <= (cy2 + tr_c.width / 2.0):
-                        copper_cutout_count += 1
-                        hit_cut = True
-                        if copper_cutout_count <= 5:
-                            add(
-                                "S1_COPPER_OVER_CUTOUT",
-                                "error",
-                                f"{tr_c.net} (L{tr_c.layer_id})",
-                                sx_c,
-                                sy_c,
-                                f"Track on '{tr_c.net}' (L{tr_c.layer_id}) crosses milled board cutout at ({sx_c:.1f}, {sy_c:.1f}) mil.",
-                                f"Reroute '{tr_c.net}' cleanly around the physical milled cutout with >= 15 mil clearance.",
-                                code="COPPER_CUTOUT",
-                            )
-                        break
-                if hit_cut:
-                    break
+    # A9-08 / Wave 7.2: Native 11.8 mil (0.3 mm) board cutout & footprint slot/hole guardrail
+    # (catches tracks, vias, and foreign component pads violating EasyEDA Pro V4.1.128 Slot Region rules)
+    from .pcb_metrics import NATIVE_SLOT_CLEARANCE_MIL, audit_slot_clearances
+
+    slot_hits_s1 = audit_slot_clearances(pcb, min_clearance_mil=NATIVE_SLOT_CLEARANCE_MIL)
+    copper_cutout_count = len(slot_hits_s1)
+    slot_clearance_count = 0
+    for idx_sh, sh in enumerate(slot_hits_s1):
+        is_crossing = bool(sh.get("crossing"))
+        sh_kind = str(sh.get("kind") or "")
+        if sh_kind == "pad_slot":
+            slot_clearance_count += 1
+            if idx_sh < 12:
+                add(
+                    "S1_PAD_SLOT_CLEARANCE",
+                    "error",
+                    str(sh["item"]),
+                    float(sh["x"]),
+                    float(sh["y"]),
+                    (
+                        f"Foreign component pad '{sh['item']}' is {sh['gap_mil']:.2f} mil from {sh['hole_id']} "
+                        f"(< {sh['required_mil']:.1f} mil EasyEDA Pro native slot/hole rule)."
+                    ),
+                    f"Move component away from {sh['hole_id']} so all foreign pads clear >= {sh['required_mil']:.1f} mil.",
+                    code="PAD_SLOT_CLEARANCE",
+                )
+        elif is_crossing and sh["hole_kind"] == "cutout":
+            if idx_sh < 12:
+                add(
+                    "S1_COPPER_OVER_CUTOUT",
+                    "error",
+                    str(sh["item"]),
+                    float(sh["x"]),
+                    float(sh["y"]),
+                    f"{sh_kind} '{sh['item']}' crosses milled board cutout {sh['hole_id']} at ({sh['x']:.1f}, {sh['y']:.1f}) mil.",
+                    f"Reroute '{sh['item']}' cleanly around {sh['hole_id']} with >= {sh['required_mil']:.1f} mil clearance.",
+                    code="COPPER_CUTOUT",
+                )
+        else:
+            slot_clearance_count += 1
+            if idx_sh < 12:
+                add(
+                    "S1_SLOT_CLEARANCE",
+                    "error",
+                    str(sh["item"]),
+                    float(sh["x"]),
+                    float(sh["y"]),
+                    (
+                        f"{sh_kind} '{sh['item']}' is {sh['gap_mil']:.2f} mil from {sh['hole_id']} "
+                        f"(< {sh['required_mil']:.1f} mil EasyEDA Pro native slot/hole rule)."
+                    ),
+                    f"Shift '{sh['item']}' clear of {sh['hole_id']} by >= {sh['required_mil']:.1f} mil.",
+                    code="SLOT_CLEARANCE",
+                )
 
     # --- Gate S2: 3W Parallel Long-Run Crosstalk Audit ---
     sig_tracks = [
@@ -1404,6 +1429,7 @@ def run_production_signoff(
             "rf_signal_vias": rf_via_count,
             "clock_signal_vias": clock_via_count,
             "copper_cutout_violations": copper_cutout_count,
+            "slot_clearance_violations": slot_clearance_count,
             "crosstalk_3w_pairs": crosstalk_count,
             "paid_microvias": len(sub_free_vias),
             "soldermask_dam_violations": dam_violations,

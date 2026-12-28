@@ -57,7 +57,9 @@ function compare(all, baseOf, noConnect = new Set()) {
       if (!pad.net) { if (!noConnect.has(key)) netless.push(key); continue; }
       pcbByPin.set(key, pad.net);
     }
-    // per-pad agreement (with strict 1-to-1 isomorphism for client auto-named local nets `$1N...`)
+    // per-pad agreement (case-insensitive net comparison aligned with EasyEDA Pro V4,
+    // plus strict 1-to-1 isomorphism for client auto-named local nets `$1N...`)
+    const normNet = (n) => String(n || '').trim().toUpperCase();
     const isClientAutoNet = (n) => /^\$\d+N\d+$/.test(String(n || ''));
     const schToPcbAuto = new Map();
     const pcbAutoToSch = new Map();
@@ -76,7 +78,7 @@ function compare(all, baseOf, noConnect = new Set()) {
         continue;
       }
       const pcbNet = pcbByPin.get(key);
-      if (pcbNet !== net) {
+      if (normNet(pcbNet) !== normNet(net)) {
         if (isClientAutoNet(pcbNet) && !schNamedNets.has(net)) {
           const prevPcb = schToPcbAuto.get(net);
           const prevSch = pcbAutoToSch.get(pcbNet);
@@ -100,7 +102,8 @@ function compare(all, baseOf, noConnect = new Set()) {
         // Skip anonymous EasyEDA Pro SYS_LIB thermal via / EP sub-pads (`e36..e39`) when the
         // part's schematic symbol already owns that net (or its mapped client auto-net).
         const mappedSch = pcbAutoToSch.get(net);
-        if (/^e\d+$/.test(padNum) && (schNetsByRef.get(ref)?.has(net) || (mappedSch && schNetsByRef.get(ref)?.has(mappedSch)))) continue;
+        const refNetsUpper = new Set([...(schNetsByRef.get(ref) || [])].map(normNet));
+        if (/^e\d+$/.test(padNum) && (refNetsUpper.has(normNet(net)) || (mappedSch && refNetsUpper.has(normNet(mappedSch))))) continue;
         issues.push({ code: 'EXTRA_PAD', pin: key, net, pcb: pcbDoc.pcb,
           msg: `PCB pad ${key} is on net "${net}" but the schematic has no such pin`,
           fix: `add pin ${padNum} to parts[].pins of ${ref}, or use a symbol whose pins match the footprint` });

@@ -14,7 +14,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .eprj3_parser import ParsedPcb, PcbComponent, PcbPad, active_copper_layers, is_copper_layer_id
+from .eprj3_parser import (
+    ParsedPcb,
+    PcbComponent,
+    PcbPad,
+    active_copper_layers,
+    is_copper_layer_id,
+    point_in_polygon,
+)
 from .evidence import digest
 from .pcb_writer import CutoutSlotSpec, RegionSpec
 
@@ -2976,6 +2983,317 @@ def select_primary_4l_power_net(all_pads: list[PcbPad]) -> str | None:
     return max(eligible.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
 
+# ===========================================================================
+# Section 11: Unified Round Pad & Native 11.8 mil Slot/Cutout Geometry Helpers
+# ===========================================================================
+
+NATIVE_SLOT_CLEARANCE_MIL: float = 11.8
+
+
+@dataclass(frozen=True)
+class SlotHoleGeom:
+    hole_id: str
+    kind: str  # "cutout" | "footprint_hole"
+    owner: str
+    bbox: tuple[float, float, float, float]
+    polygon: tuple[tuple[float, float], ...]
+    circle: tuple[float, float, float] | None = None
+
+
+def _detect_circle_polygon(
+    pts: Sequence[tuple[float, float]],
+    bbox: tuple[float, float, float, float],
+) -> tuple[float, float, float] | None:
+    """Return `(cx, cy, r)` when `pts` is a sampled circle (`>= 12` pts within 0.5 mil of constant radius)."""
+    if len(pts) < 12:
+        return None
+    x1, y1, x2, y2 = bbox
+    w, h = x2 - x1, y2 - y1
+    if w <= 0.1 or h <= 0.1 or abs(w - h) > 1.0:
+        return None
+    cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+    radii = [math.hypot(px - cx, py - cy) for px, py in pts]
+    r_mean = sum(radii) / len(radii)
+    if r_mean <= 0.1:
+        return None
+    if max(abs(r - r_mean) for r in radii) <= 0.5:
+        return (cx, cy, r_mean)
+    return None
+
+
+def point_to_pad_edge_dist(
+    px: float,
+    py: float,
+    pad_x: float,
+    pad_y: float,
+    pad_w: float,
+    pad_h: float,
+    pad_shape: str = "RECT",
+) -> float:
+    """Exact edge distance from point `(px, py)` to a round CIRCLE/ELLIPSE pad or conservative RECT pad.
+
+    Equal-aspect `CIRCLE` and `ELLIPSE` pads use exact circular geometry (preventing false BGA dogbone
+    collisions); `OVAL`, `SLOT`, `RECT`, and non-circular `ELLIPSE` stay conservative rectangles.
+    """
+    shape = (pad_shape or "RECT").strip().upper()
+    if shape in {"CIRCLE", "ELLIPSE"} and abs(pad_w - pad_h) <= 0.1:
+        return max(0.0, math.hypot(px - pad_x, py - pad_y) - 0.5 * pad_w)
+    return _point_to_rect_dist(
+        px, py, pad_x - 0.5 * pad_w, pad_y - 0.5 * pad_h, pad_x + 0.5 * pad_w, pad_y + 0.5 * pad_h
+    )
+
+
+def seg_to_pad_edge_dist(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    pad_x: float,
+    pad_y: float,
+    pad_w: float,
+    pad_h: float,
+    pad_shape: str = "RECT",
+) -> float:
+    """Exact edge distance from segment `(ax, ay)-(bx, by)` to a round CIRCLE/ELLIPSE pad or conservative RECT."""
+    shape = (pad_shape or "RECT").strip().upper()
+    if shape in {"CIRCLE", "ELLIPSE"} and abs(pad_w - pad_h) <= 0.1:
+        return max(0.0, _seg_to_point_dist(ax, ay, bx, by, pad_x, pad_y) - 0.5 * pad_w)
+    rx1, ry1 = pad_x - 0.5 * pad_w, pad_y - 0.5 * pad_h
+    rx2, ry2 = pad_x + 0.5 * pad_w, pad_y + 0.5 * pad_h
+    if (rx1 <= ax <= rx2 and ry1 <= ay <= ry2) or (rx1 <= bx <= rx2 and ry1 <= by <= ry2):
+        return 0.0
+    return min(
+        _seg_seg_dist(ax, ay, bx, by, rx1, ry1, rx2, ry1),
+        _seg_seg_dist(ax, ay, bx, by, rx2, ry1, rx2, ry2),
+        _seg_seg_dist(ax, ay, bx, by, rx2, ry2, rx1, ry2),
+        _seg_seg_dist(ax, ay, bx, by, rx1, ry2, rx1, ry1),
+    )
+
+
+def collect_pcb_slot_holes(pcb: ParsedPcb) -> list[SlotHoleGeom]:
+    """Collect unified board cutouts + footprint slots/holes with exact polygons, circles, and owners."""
+    out: list[SlotHoleGeom] = []
+    cut_polys = list(getattr(pcb, "cutout_polygons", ()) or ())
+    for idx, bbox in enumerate(pcb.cutouts):
+        poly = tuple((float(p[0]), float(p[1])) for p in cut_polys[idx]) if idx < len(cut_polys) else ()
+        circ = _detect_circle_polygon(poly, bbox) if poly else None
+        out.append(
+            SlotHoleGeom(
+                hole_id=f"cutout#{idx}",
+                kind="cutout",
+                owner="",
+                bbox=bbox,
+                polygon=poly,
+                circle=circ,
+            )
+        )
+    fp_polys = list(getattr(pcb, "footprint_hole_polygons", ()) or ())
+    fp_owners = list(getattr(pcb, "footprint_hole_owners", ()) or ())
+    for idx, bbox in enumerate(pcb.footprint_holes):
+        poly = tuple((float(p[0]), float(p[1])) for p in fp_polys[idx]) if idx < len(fp_polys) else ()
+        owner = str(fp_owners[idx]) if idx < len(fp_owners) else ""
+        circ = _detect_circle_polygon(poly, bbox) if poly else None
+        out.append(
+            SlotHoleGeom(
+                hole_id=f"hole#{idx}" + (f"({owner})" if owner else ""),
+                kind="footprint_hole",
+                owner=owner,
+                bbox=bbox,
+                polygon=poly,
+                circle=circ,
+            )
+        )
+    return out
+
+
+def point_to_hole_edge_dist(px: float, py: float, hole: SlotHoleGeom) -> float:
+    """Exact edge distance from point `(px, py)` to a board cutout or footprint slot/hole."""
+    if hole.circle is not None:
+        cx, cy, r = hole.circle
+        return max(0.0, math.hypot(px - cx, py - cy) - r)
+    if len(hole.polygon) >= 3:
+        poly_l = list(hole.polygon)
+        if point_in_polygon(px, py, poly_l, eps=0.0):
+            return 0.0
+        n = len(poly_l)
+        return min(
+            _seg_to_point_dist(poly_l[i][0], poly_l[i][1], poly_l[(i + 1) % n][0], poly_l[(i + 1) % n][1], px, py)
+            for i in range(n)
+        )
+    x1, y1, x2, y2 = hole.bbox
+    return _point_to_rect_dist(px, py, x1, y1, x2, y2)
+
+
+def seg_to_hole_edge_dist(ax: float, ay: float, bx: float, by: float, hole: SlotHoleGeom) -> float:
+    """Exact edge distance from line segment `(ax, ay)-(bx, by)` to a board cutout or footprint slot/hole."""
+    if hole.circle is not None:
+        cx, cy, r = hole.circle
+        return max(0.0, _seg_to_point_dist(ax, ay, bx, by, cx, cy) - r)
+    if len(hole.polygon) >= 3:
+        poly_l = list(hole.polygon)
+        if point_in_polygon(ax, ay, poly_l, eps=0.0) or point_in_polygon(bx, by, poly_l, eps=0.0):
+            return 0.0
+        n = len(poly_l)
+        return min(
+            _seg_seg_dist(ax, ay, bx, by, poly_l[i][0], poly_l[i][1], poly_l[(i + 1) % n][0], poly_l[(i + 1) % n][1])
+            for i in range(n)
+        )
+    x1, y1, x2, y2 = hole.bbox
+    if (x1 <= ax <= x2 and y1 <= ay <= y2) or (x1 <= bx <= x2 and y1 <= by <= y2):
+        return 0.0
+    return min(
+        _seg_seg_dist(ax, ay, bx, by, x1, y1, x2, y1),
+        _seg_seg_dist(ax, ay, bx, by, x2, y1, x2, y2),
+        _seg_seg_dist(ax, ay, bx, by, x2, y2, x1, y2),
+        _seg_seg_dist(ax, ay, bx, by, x1, y2, x1, y1),
+    )
+
+
+def pad_to_hole_edge_dist(pad: PcbPad, hole: SlotHoleGeom) -> float:
+    """Exact edge distance from a `PcbPad` to a board cutout or footprint slot/hole."""
+    shape = (getattr(pad, "pad_shape", "RECT") or "RECT").strip().upper()
+    if shape in {"CIRCLE", "ELLIPSE"} and abs(pad.width - pad.height) <= 0.1:
+        return max(0.0, point_to_hole_edge_dist(pad.x, pad.y, hole) - 0.5 * pad.width)
+    rx1, ry1 = pad.x - 0.5 * pad.width, pad.y - 0.5 * pad.height
+    rx2, ry2 = pad.x + 0.5 * pad.width, pad.y + 0.5 * pad.height
+    if hole.circle is not None:
+        cx, cy, r = hole.circle
+        return max(0.0, _point_to_rect_dist(cx, cy, rx1, ry1, rx2, ry2) - r)
+    hx1, hy1, hx2, hy2 = hole.bbox
+    if len(hole.polygon) >= 3:
+        poly_l = list(hole.polygon)
+        if (
+            point_in_polygon(pad.x, pad.y, poly_l, eps=0.0)
+            or any(point_in_polygon(px, py, poly_l, eps=0.0) for px, py in ((rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)))
+            or any(rx1 <= vx <= rx2 and ry1 <= vy <= ry2 for vx, vy in poly_l)
+        ):
+            return 0.0
+        pad_edges = (
+            (rx1, ry1, rx2, ry1),
+            (rx2, ry1, rx2, ry2),
+            (rx2, ry2, rx1, ry2),
+            (rx1, ry2, rx1, ry1),
+        )
+        return min(seg_to_hole_edge_dist(ax, ay, bx, by, hole) for ax, ay, bx, by in pad_edges)
+    dx = max(0.0, max(rx1 - hx2, hx1 - rx2))
+    dy = max(0.0, max(ry1 - hy2, hy1 - ry2))
+    return math.hypot(dx, dy)
+
+
+def audit_slot_clearances(
+    pcb: ParsedPcb,
+    *,
+    min_clearance_mil: float = NATIVE_SLOT_CLEARANCE_MIL,
+    pad_min_clearance_mil: float | None = None,
+) -> list[dict[str, Any]]:
+    """Audit tracks, vias, and foreign component pads against board cutouts & footprint holes (`>= 11.8 mil`).
+
+    Exempts a component's own pads against its own footprint's internal mechanical slots (matching
+    EasyEDA Pro V4's 'Clearance Error in the same footprint' separation) while catching any foreign
+    component pad (e.g. an IC/passive colliding with a connector mounting slot) and every track/via.
+    """
+    holes = collect_pcb_slot_holes(pcb)
+    if not holes:
+        return []
+    req = float(min_clearance_mil)
+    pad_req = float(pad_min_clearance_mil) if pad_min_clearance_mil is not None else req
+    tol = 0.05
+    hits: list[dict[str, Any]] = []
+
+    # 1. Tracks vs holes
+    for tr in pcb.tracks:
+        hw = 0.5 * float(tr.width)
+        tx1, ty1 = min(tr.x1, tr.x2) - hw - req, min(tr.y1, tr.y2) - hw - req
+        tx2, ty2 = max(tr.x1, tr.x2) + hw + req, max(tr.y1, tr.y2) + hw + req
+        for hole in holes:
+            hx1, hy1, hx2, hy2 = hole.bbox
+            if tx2 < hx1 or tx1 > hx2 or ty2 < hy1 or ty1 > hy2:
+                continue
+            gap = seg_to_hole_edge_dist(tr.x1, tr.y1, tr.x2, tr.y2, hole) - hw
+            if gap < req - tol:
+                hits.append(
+                    {
+                        "kind": "track_slot",
+                        "item": f"{tr.net or 'UNNET'} (L{tr.layer_id})",
+                        "net": tr.net,
+                        "layer_id": int(tr.layer_id),
+                        "hole_id": hole.hole_id,
+                        "hole_kind": hole.kind,
+                        "gap_mil": round(gap, 3),
+                        "required_mil": round(req, 3),
+                        "crossing": gap <= 0.05,
+                        "x": round(0.5 * (tr.x1 + tr.x2), 2),
+                        "y": round(0.5 * (tr.y1 + tr.y2), 2),
+                    }
+                )
+
+    # 2. Vias vs holes
+    for v in pcb.vias:
+        vr = 0.5 * float(v.via_d)
+        lim = vr + req
+        for hole in holes:
+            hx1, hy1, hx2, hy2 = hole.bbox
+            if v.x + lim < hx1 or v.x - lim > hx2 or v.y + lim < hy1 or v.y - lim > hy2:
+                continue
+            gap = point_to_hole_edge_dist(v.x, v.y, hole) - vr
+            if gap < req - tol:
+                hits.append(
+                    {
+                        "kind": "via_slot",
+                        "item": f"VIA({v.net or 'UNNET'})",
+                        "net": v.net,
+                        "layer_id": 12,
+                        "hole_id": hole.hole_id,
+                        "hole_kind": hole.kind,
+                        "gap_mil": round(gap, 3),
+                        "required_mil": round(req, 3),
+                        "crossing": gap <= 0.05,
+                        "x": round(v.x, 2),
+                        "y": round(v.y, 2),
+                    }
+                )
+
+    # 3. Foreign component pads vs holes (catches e.g. U148 SOT23-5 pad landing on connector hole#16!)
+    for des, comp in pcb.components.items():
+        cx1, cy1, cx2, cy2 = comp.bbox
+        for hole in holes:
+            if hole.owner and hole.owner == des:
+                continue
+            hx1, hy1, hx2, hy2 = hole.bbox
+            if cx2 + pad_req < hx1 or cx1 - pad_req > hx2 or cy2 + pad_req < hy1 or cy1 - pad_req > hy2:
+                continue
+            # Legacy synthetic ParsedPcb without footprint_hole_owners: skip if comp bbox strictly encloses hole
+            if hole.kind == "footprint_hole" and not hole.owner:
+                if cx1 <= hx1 and cy1 <= hy1 and cx2 >= hx2 and cy2 >= hy2:
+                    continue
+            for p in comp.pads:
+                prx1, pry1 = p.x - 0.5 * p.width - pad_req, p.y - 0.5 * p.height - pad_req
+                prx2, pry2 = p.x + 0.5 * p.width + pad_req, p.y + 0.5 * p.height + pad_req
+                if prx2 < hx1 or prx1 > hx2 or pry2 < hy1 or pry1 > hy2:
+                    continue
+                gap = pad_to_hole_edge_dist(p, hole)
+                if gap < pad_req - tol:
+                    hits.append(
+                        {
+                            "kind": "pad_slot",
+                            "item": f"{des}.{p.num}({p.net or 'NC'})",
+                            "ref": des,
+                            "pin": str(p.num),
+                            "net": p.net,
+                            "layer_id": int(p.layer_id),
+                            "hole_id": hole.hole_id,
+                            "hole_kind": hole.kind,
+                            "gap_mil": round(gap, 3),
+                            "required_mil": round(pad_req, 3),
+                            "crossing": gap <= 0.05,
+                            "x": round(p.x, 2),
+                            "y": round(p.y, 2),
+                        }
+                    )
+
+    return hits
+
+
 __all__ = [
     "BgaArrayInfo",
     "BgaBall",
@@ -2988,10 +3306,12 @@ __all__ = [
     "GND_PLANE_SET",
     "GND_RAIL_RE",
     "MIL_TO_MM",
+    "NATIVE_SLOT_CLEARANCE_MIL",
     "NC_NET_RE",
     "PLANE_NET_SET",
     "POWER_RAIL_RE",
     "PWR_NET_RE",
+    "SlotHoleGeom",
     "_detect_layer_role_violations",
     "_detect_pcb_half_diff_violations",
     "_detect_pour_masked_unrouted_signals",
@@ -3001,6 +3321,8 @@ __all__ = [
     "_seg_to_seg_dist",
     "audit_pcb_routing_aesthetics",
     "audit_pcb_timing_and_diff_pairs",
+    "audit_slot_clearances",
+    "collect_pcb_slot_holes",
     "compute_diff_pair_coupling_metrics",
     "compute_path_propagation_delay_ps",
     "describe_pcb_geometry",
@@ -3008,6 +3330,11 @@ __all__ = [
     "discover_crystal_clusters",
     "is_exempt_bga_vippo_pad",
     "normalize_layout_score_grade",
+    "pad_to_hole_edge_dist",
+    "point_to_hole_edge_dist",
+    "point_to_pad_edge_dist",
+    "seg_to_hole_edge_dist",
+    "seg_to_pad_edge_dist",
     "select_primary_4l_power_net",
     "synthesize_emc_keepouts_and_slots",
     "verify_candidate_copper_connectivity",

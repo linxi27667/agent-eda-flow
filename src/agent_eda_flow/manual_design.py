@@ -37,6 +37,8 @@ from .pcb_writer import (
     _sanitize_pour_polygon,
     apply_authored_fab_rules_to_record,
     build_default_inner_layer_body,
+    build_named_diff_rule_body,
+    named_diff_rule_key,
     write_pcb_patch,
 )
 from .quality_gate import audit_project_electrical_rules, audit_project_quality
@@ -476,6 +478,7 @@ def _authored_patch(pcb, doc, data):
             "stackup",
             "fab_rules",
             "placements",
+            "follow_silk_for_moved",
             "tracks",
             "vias",
             "colors",
@@ -605,38 +608,82 @@ def _authored_patch(pcb, doc, data):
                 fr_clean[rk] = rv
         if "diff_rules" in fr_raw:
             dr_raw = fr_raw["diff_rules"]
-            _fields(
-                dr_raw,
-                (),
-                (
-                    "min_width_mil",
-                    "default_width_mil",
-                    "max_width_mil",
-                    "min_gap_mil",
-                    "default_gap_mil",
-                    "max_skew_mil",
-                ),
-            )
-            if not dr_raw:
-                raise ValueError("fab_rules.diff_rules must specify at least one rule field")
-            dr_clean: dict[str, float] = {}
-            for dk in (
+            _diff_fields = (
                 "min_width_mil",
                 "default_width_mil",
                 "max_width_mil",
                 "min_gap_mil",
                 "default_gap_mil",
                 "max_skew_mil",
-            ):
-                if dk in dr_raw:
-                    dv = _number(dr_raw[dk])
-                    if dk == "max_skew_mil":
-                        if dv < 0.0:
-                            raise ValueError(f"fab_rules.diff_rules.{dk} must be >= 0, got {dv!r}")
-                    elif dv <= 0.0:
-                        raise ValueError(f"fab_rules.diff_rules.{dk} must be > 0, got {dv!r}")
-                    dr_clean[dk] = dv
-            fr_clean["diff_rules"] = dr_clean
+                "impedance_ohm",
+                "nets",
+                "pairs",
+            )
+
+            def _clean_one_diff_rule(item_raw: dict, *, require_name: bool, label: str) -> dict[str, object]:
+                req = ("name",) if require_name else ()
+                opt = _diff_fields if require_name else ("name", *_diff_fields)
+                _fields(item_raw, req, opt)
+                if not item_raw:
+                    raise ValueError(f"{label} must specify at least one rule field")
+                out_d: dict[str, object] = {}
+                if "name" in item_raw:
+                    out_d["name"] = _non_empty_str(item_raw["name"], f"{label}.name")
+                for dk in (
+                    "min_width_mil",
+                    "default_width_mil",
+                    "max_width_mil",
+                    "min_gap_mil",
+                    "default_gap_mil",
+                    "max_skew_mil",
+                    "impedance_ohm",
+                ):
+                    if dk in item_raw:
+                        dv = _number(item_raw[dk])
+                        if dk == "max_skew_mil":
+                            if dv < 0.0:
+                                raise ValueError(f"{label}.{dk} must be >= 0, got {dv!r}")
+                        elif dv <= 0.0:
+                            raise ValueError(f"{label}.{dk} must be > 0, got {dv!r}")
+                        out_d[dk] = dv
+                if "nets" in item_raw:
+                    nlist = item_raw["nets"]
+                    if not isinstance(nlist, list) or not all(isinstance(n, str) and n.strip() for n in nlist):
+                        raise ValueError(f"{label}.nets must be a list of non-empty strings")
+                    out_d["nets"] = [n.strip() for n in nlist]
+                if "pairs" in item_raw:
+                    plist = item_raw["pairs"]
+                    if not isinstance(plist, list) or not all(
+                        isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(x, str) and x.strip() for x in p)
+                        for p in plist
+                    ):
+                        raise ValueError(f"{label}.pairs must be a list of [p_net, n_net] pairs")
+                    out_d["pairs"] = [[p[0].strip(), p[1].strip()] for p in plist]
+                if len(out_d) == (1 if "name" in out_d else 0):
+                    raise ValueError(f"{label} must specify at least one numeric/target diff rule field")
+                return out_d
+
+            if isinstance(dr_raw, dict):
+                fr_clean["diff_rules"] = _clean_one_diff_rule(
+                    dr_raw, require_name=False, label="fab_rules.diff_rules"
+                )
+            elif isinstance(dr_raw, list):
+                if not dr_raw:
+                    raise ValueError("fab_rules.diff_rules list must be non-empty")
+                seen_dr_names: set[str] = set()
+                dr_list_clean: list[dict[str, object]] = []
+                for idx_dr, item_dr in enumerate(dr_raw):
+                    cleaned = _clean_one_diff_rule(
+                        item_dr, require_name=True, label=f"fab_rules.diff_rules[{idx_dr}]"
+                    )
+                    rname_l = str(cleaned["name"])
+                    if rname_l in seen_dr_names:
+                        raise ValueError(f"Duplicate diff_rules name {rname_l!r}")
+                    seen_dr_names.add(rname_l)
+                    dr_list_clean.append(cleaned)
+                fr_clean["diff_rules"] = dr_list_clean
+            else:
+                raise ValueError("fab_rules.diff_rules must be an object or a list of named diff-rule objects")
         patch.fab_rules = fr_clean
 
     layers = sorted(patch.stackup_copper_layers) if patch.stackup_copper_layers is not None else active_copper_layers(pcb)
@@ -649,11 +696,17 @@ def _authored_patch(pcb, doc, data):
         if kind == "ATTR" and isinstance(body, dict) and body.get("key") == "Designator"
     }
 
+    follow_silk_global = (
+        _bool(data["follow_silk_for_moved"], "follow_silk_for_moved")
+        if "follow_silk_for_moved" in data
+        else False
+    )
+
     placements_raw = data.get("placements", {})
     if not isinstance(placements_raw, dict):
         raise ValueError("placements must be an object mapping designator -> placement spec")
     for ref, spec in placements_raw.items():
-        _fields(spec, (), ("pos_mil", "angle", "layer_id", "silk"))
+        _fields(spec, (), ("pos_mil", "angle", "layer_id", "silk", "follow_silk"))
         comp = pcb.components.get(ref)
         if not comp or not spec:
             raise ValueError(f"Unknown or empty placement {ref}")
@@ -664,6 +717,13 @@ def _authored_patch(pcb, doc, data):
         layer = spec.get("layer_id", comp.layer_id)
         if type(layer) is not int or layer not in (1, 2):
             raise ValueError("Placement layer_id must be 1 or 2")
+        follow_silk_item = (
+            _bool(spec["follow_silk"], f"placements.{ref}.follow_silk")
+            if "follow_silk" in spec
+            else follow_silk_global
+        )
+        if "silk" in spec and spec.get("follow_silk") is True:
+            raise ValueError(f"placements.{ref}: specify either explicit 'silk' or 'follow_silk': true, not both")
         if "silk" in spec:
             silk = spec["silk"]
             _fields(silk, ("x", "y"), ("angle", "mirror", "visible", "font_size", "origin"))
@@ -714,6 +774,33 @@ def _authored_patch(pcb, doc, data):
                 silk_angle_override=s_ang,
                 silk_origin=s_org,
             )
+        elif follow_silk_item and (x != comp.x or y != comp.y or int(layer) != int(comp.layer_id)):
+            akey = des_attr_by_comp.get(comp.comp_id)
+            if akey and akey in doc.records:
+                abody = doc.records[akey][2]
+                if abody.get("locked"):
+                    raise ValueError(f"Locked silkscreen for {ref} (follow_silk enabled)")
+                dx_m = float(x) - float(comp.x)
+                dy_m = float(y) - float(comp.y)
+                old_sx = float(abody.get("x") if abody.get("x") is not None else comp.x)
+                old_sy = float(abody.get("y") if abody.get("y") is not None else comp.y)
+                new_sx = round(old_sx + dx_m, 3)
+                new_sy = round(old_sy + dy_m, 3)
+                new_mir = (int(layer) == 2) if int(layer) != int(comp.layer_id) else None
+                old_org = str(abody.get("origin") or "CENTER_MIDDLE")
+                patch.placements[ref] = PlacementUpdate(
+                    x,
+                    y,
+                    angle,
+                    layer,
+                    silk_x=new_sx,
+                    silk_y=new_sy,
+                    silk_mirror=new_mir,
+                    update_silk=True,
+                    silk_origin=old_org,
+                )
+            else:
+                patch.placements[ref] = PlacementUpdate(x, y, angle, layer)
         else:
             patch.placements[ref] = PlacementUpdate(x, y, angle, layer)
 
@@ -1134,13 +1221,24 @@ def _verify_board(original, pcb, patch, stage):
                 layer_role=patch.stackup_layer_roles.get(lid_m),
             )
 
-    # Expected RULE updates from explicit `fab_rules`
+    # Expected RULE updates & newly synthesized named DIFFER_ENTAIL rules from explicit `fab_rules`
+    expected_new_rule_recs: dict[str, dict] = {}
     if patch.fab_rules:
+        default_diff_tpl: dict | None = None
         for rid, (kind, body) in list(expected.items()):
             if kind == "RULE" and isinstance(body, dict):
+                if rid == '["RULE","DIFFER_ENTAIL","differentialPair"]':
+                    default_diff_tpl = body
                 nb_r = apply_authored_fab_rules_to_record(rid, body, patch.fab_rules)
                 if nb_r != body:
                     expected[rid] = (kind, nb_r)
+        if isinstance(patch.fab_rules.get("diff_rules"), (list, tuple)):
+            for dr in patch.fab_rules["diff_rules"]:
+                if not isinstance(dr, dict) or not dr.get("name"):
+                    continue
+                rkey = named_diff_rule_key(str(dr["name"]))
+                if rkey not in expected:
+                    expected_new_rule_recs[rkey] = build_named_diff_rule_body(dr, default_diff_tpl)
 
     actual = {k: (kind, body) for k, (_, kind, body) in updated.records.items()}
     added = actual.keys() - original.records.keys()
@@ -1169,6 +1267,7 @@ def _verify_board(original, pcb, patch, stage):
         if actual[rid][0] == "POLY" and (actual[rid][1] or {}).get("polyType") == "BOARD_OUTLINE"
     ]
     added_layer_recs = {rid: actual[rid][1] for rid in sorted(added) if actual[rid][0] == "LAYER"}
+    added_rule_recs = {rid: actual[rid][1] for rid in sorted(added) if actual[rid][0] == "RULE"}
 
     def lines(items):
         return Counter((t.net, t.layer_id, t.x1, t.y1, t.x2, t.y2, t.width) for t in items)
@@ -1249,7 +1348,9 @@ def _verify_board(original, pcb, patch, stage):
         + len(added_cutout_recs)
         + len(added_outline_recs)
         + len(added_layer_recs)
+        + len(added_rule_recs)
         or added_layer_recs != expected_new_layer_recs
+        or added_rule_recs != expected_new_rule_recs
         or len(added_outline_recs) != expected_outline_added
         or (
             expected_new_outline_path is not None
@@ -1294,19 +1395,44 @@ def _verify_board(original, pcb, patch, stage):
             rc = r_oth[1].get("ruleContext") or {}
             if isinstance(rc.get("holeClearance"), (int, float)):
                 fab_rules_readback["min_hole_gap_mil"] = rc["holeClearance"]
-        r_diff = actual.get('["RULE","DIFFER_ENTAIL","differentialPair"]')
-        if r_diff and isinstance(r_diff[1], dict) and "diff_rules" in patch.fab_rules:
-            rc = r_diff[1].get("ruleContext") or {}
-            sw_c = ((rc.get("stroWidth") or {}).get("content") or [{}])[0]
-            sp_c = ((rc.get("spacing") or {}).get("content") or [{}])[0]
-            fab_rules_readback["diff_rules"] = {
-                "min_width_mil": sw_c.get("stroMin"),
-                "default_width_mil": sw_c.get("stroDef"),
-                "max_width_mil": sw_c.get("stroMax"),
-                "min_gap_mil": sp_c.get("spacMin"),
-                "default_gap_mil": sp_c.get("spacDef"),
-                "max_skew_mil": rc.get("differPairLenTolerMax"),
-            }
+        if "diff_rules" in patch.fab_rules:
+            def _extract_diff_rb(rule_body: dict, name: str | None = None) -> dict[str, object]:
+                rc = rule_body.get("ruleContext") or {}
+                sw_c = ((rc.get("stroWidth") or {}).get("content") or [{}])[0]
+                sp_c = ((rc.get("spacing") or {}).get("content") or [{}])[0]
+                rec_d: dict[str, object] = {}
+                if name is not None:
+                    rec_d["name"] = name
+                rec_d.update(
+                    {
+                        "min_width_mil": sw_c.get("stroMin"),
+                        "default_width_mil": sw_c.get("stroDef"),
+                        "max_width_mil": sw_c.get("stroMax"),
+                        "min_gap_mil": sp_c.get("spacMin"),
+                        "default_gap_mil": sp_c.get("spacDef"),
+                        "max_skew_mil": rc.get("differPairLenTolerMax"),
+                    }
+                )
+                if "impedanceOhm" in rc:
+                    rec_d["impedance_ohm"] = rc.get("impedanceOhm")
+                if "targetNets" in rc:
+                    rec_d["nets"] = rc.get("targetNets")
+                if "targetPairs" in rc:
+                    rec_d["pairs"] = rc.get("targetPairs")
+                return rec_d
+
+            if isinstance(patch.fab_rules["diff_rules"], dict):
+                r_diff = actual.get('["RULE","DIFFER_ENTAIL","differentialPair"]')
+                if r_diff and isinstance(r_diff[1], dict):
+                    fab_rules_readback["diff_rules"] = _extract_diff_rb(r_diff[1])
+            elif isinstance(patch.fab_rules["diff_rules"], list):
+                rb_list: list[dict[str, object]] = []
+                for dr in patch.fab_rules["diff_rules"]:
+                    rname = str(dr["name"])
+                    r_item = actual.get(named_diff_rule_key(rname))
+                    if r_item and isinstance(r_item[1], dict):
+                        rb_list.append(_extract_diff_rb(r_item[1], name=rname))
+                fab_rules_readback["diff_rules"] = rb_list
 
     active_cu_after = sorted(active_copper_layers(after))
     layer_names_after = {

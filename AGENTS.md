@@ -8,25 +8,25 @@ Start with [the short drawing guide](docs/AGENT_DRAWING.md) and the user's actua
 
 - Trace power, enable, reset, boot and the selected interface with `signal --path INPUT --pin REF.PIN`. Preserve branches and distinct nets. Verify MPN, supplier code, physical pin, package, assembly state and board constraints before deciding.
 - Choose the composition, orientation and all wire vertices yourself. Probe `draw-sch --design design.json --geometry`, write to a fresh directory with `--out`, and use `--base` when redrawing the same circuit. Compact Chinese carbon-a4 pages, black SHORT_DASH partitions, 10-unit gaps, left-to-right flow. Never copy coordinates from a sample.
-- After full schematic acceptance AND user approval, choose placements, angles, layers, turns and vias. Use `draw-pcb` on new copies. Reopen, inspect `signal --views`, measure and check DRC, power, return paths and timing. Revert by returning to the parent copy.
+- After full schematic acceptance AND user approval, choose placements, angles, layers, turns and vias. Use `draw-pcb` on new copies (with explicit `follow_silk: true` only when you want moved parts' silkscreens translated alongside them). **NEVER hand-roll `heapq`/A* grid pathfinders in board-level scripts**: draft multi-line buses, multi-pair differential highways, decoupling fanouts, shielding via fences, and trace smoothing strictly via `pcb-ruler` (`bundle_inspect` → `diff_bundle` / `bus_river` / `power_fanout` / `via_fence` → `gloss` → `pcb-audit` P20 craftsmanship check + HD visual inspection). Reopen, inspect `signal --views`, measure and check DRC, power, return paths and timing. Revert by returning to the parent copy.
 
 ## 2. Four Universal Physical & Safety Bottom Lines
 
-1. **No automatic design**. Do not invoke automatic placement, routing, path search, optimization or repair, including the legacy in-house engines. Legacy examples, test suites and capability lists do not override this. Native client operations need permission. No upload, order or publication by default.
+1. **No automatic design**. Do not invoke automatic placement, routing, path search, optimization or repair, including the legacy in-house engines, and **never write ad-hoc `heapq`/A* grid routers in board scripts**. Legacy examples, test suites and capability lists do not override this. Native client operations need permission. No upload, order or publication by default.
 2. **Real Library Pins, Honest Facts & Freshness**: Never fabricate pins, footprints, coordinates, DRC, or solver numbers. Verify parts via `SYS_LIB` / `lcsc-pins` (no `C99*` codes). Mark unexecuted checks `UNMEASURED`. Cross-version runs must start fresh (`agent_build_manifest.json` + `tapeout-signoff`).
 3. **Hard Physical, Fab & Visual Gates (Do Not Weaken)**:
    - Schematic: `ERC 0/0`, `pinmux`/`physics` PASS, native `sch-drc 0/0/0`, `sch-audit --strict-opc --strict-visual` (`docType 25` OPCs, zero `Netport`, zero collisions/wire-text hits), plus zoomed visual checks.
-   - PCB: `P0_UNROUTED_NET == 0` and `P1–P18` enforced (`P1` isolation & `P1_DOMAIN_VIA_LEAK`, `P3` via/footprint-via min OD, `P4` solder-mask dam & non-BGA SMD via-in-pad; `6L+` legal 2D BGA VIPPO only; `P16` ST AN2867 crystal sandwich; `P17` pruned islands & split-pour boundary pinch).
+   - PCB: `P0_UNROUTED_NET == 0` and `P1–P20` enforced (`P1` isolation & `P1_DOMAIN_VIA_LEAK`, `P3` via/footprint-via min OD, `P4` solder-mask dam & non-BGA SMD via-in-pad; `6L+` legal 2D BGA VIPPO only; `P16` ST AN2867 crystal sandwich; `P17` pruned islands & split-pour boundary pinch; `P18` diff-pair coupling; `P19` timing groups; `P20` routing craftsmanship — `off_45_segments`, `staircase_clusters`, `excessive_detour_nets`, and native `11.8 mil` Slot Region / `footprint_holes` clearance).
 4. **Clean-Room & Repo Hygiene**: Never commit `.epro2`, `.easyeda/`, secrets, employer strings, or private paths. Never run `git add -A`, touch unrelated files, or kill `lceda-pro.exe`.
 
 ## 3. Module Map (`src/agent_eda_flow/`)
 
 | Layer | Key Modules |
 | :--- | :--- |
-| **CLI / MCP / Runtime** | `cli.py`, `mcp_server.py` (`45` tools), `agent_runtime.py`, `studio_*`, `mcp_installer.py` |
+| **CLI / MCP / Runtime** | `cli.py`, `mcp_server.py` (`47` tools), `agent_runtime.py`, `studio_*`, `mcp_installer.py` |
 | **Prep & Catalog** | `workflow_compiler.py`, `env_paths.py`, `spec_gate.py`, `parts_catalog.py`, `eda_client_bridge.py`, `si_pi_engine.py` |
 | **Schematic** | `manual_design.py`, `signal_trace.py`, `sch_builder.py`, `sch_topology_layout.py`, `carbon_decomposer.py`, `carbon_topologies.py`, `sch_engine.py`, `power_graph.py`, `blocks.py`, `module_contracts.py`, `mcu_pinmux_validator.py`, `audit.py`, `physics_solver.py`, `spice_gen.py`, `spice_verify.py` |
-| **PCB Authoring & Metrics** | `manual_design.py`, `signal_trace.py`, `board_plan.py`, `pcb_macros.py`, `pcb_metrics.py`, `board_views.py`, `master_rules.py`, `pcb_inspector.py` |
+| **PCB Authoring & Metrics** | `manual_design.py`, `signal_trace.py`, `pcb_ruler.py`, `pcb_ruler_render.py`, `board_plan.py`, `pcb_macros.py`, `pcb_metrics.py`, `board_views.py`, `master_rules.py`, `pcb_inspector.py` |
 | **Audit & Sign-Off** | `pcb_audit.py`, `signoff_engine.py`, `tapeout_signoff.py`, `artwork_lvs.py`, `copper_geometry.py`, `quality_gate.py`, `provenance.py`, `native_board.py`, `diff_engine.py`, `lens.py`, `ibom.py`, `handoff.py`, `showcase.py` |
 | **Core I/O & Ext** | `eprj3_parser.py`, `pcb_writer.py`, `eprj3_bridge.py`, `bom_optimizer.py`, `extension/`, `scripts/build_extension.py` |
 
@@ -38,7 +38,7 @@ For manual-only development, run `python -m pytest tests/test_manual_design.py` 
 uv run ruff check src tests evals scripts
 uv run python scripts/build_extension.py
 node scripts/check-ui-slop.cjs --offline-strict extension/iframe
-uv run python -c "from agent_eda_flow import mcp_server; assert len(mcp_server.TOOLS) == 45"
+uv run python -c "from agent_eda_flow import mcp_server; assert len(mcp_server.TOOLS) == 47"
 uv run pytest -q
 ```
 

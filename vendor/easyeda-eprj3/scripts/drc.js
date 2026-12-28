@@ -104,7 +104,19 @@ function main() {
     // Honor native EasyEDA Pro V4 RULE records written into the .epcb2 (e.g., 6-12L fab_rules)
     // when neither --design nor board-plan.json overrides them.
     try {
-      for (const line of E.readLines(file)) {
+      const epcbLines = E.readLines(file);
+      const activeCopperLayers = new Set();
+      for (const line of epcbLines) {
+        const rec = E.parseRecord(line);
+        if (!rec || rec.type !== 'LAYER' || !rec.body) continue;
+        const lid = Number(rec.body.id ?? rec.body.layerId);
+        const st = rec.body.status;
+        if ((lid === 1 || lid === 2 || (lid >= 15 && lid <= 52)) && st !== 2 && st !== '2') {
+          activeCopperLayers.add(lid);
+        }
+      }
+      const is6Plus = activeCopperLayers.size >= 6;
+      for (const line of epcbLines) {
         const rec = E.parseRecord(line);
         if (!rec || rec.type !== 'RULE' || !rec.body || !rec.body.ruleContext) continue;
         const rkey = rec.id || '';
@@ -113,7 +125,10 @@ function main() {
           const mins = rctx.track.content
             .map((it) => (it && typeof it.stroMin === 'number' && it.stroMin > 0 ? it.stroMin : null))
             .filter((v) => v !== null);
-          if (mins.length) rules.minTrack = Math.min(...mins);
+          if (mins.length) {
+            const mt = Math.min(...mins);
+            if (!is6Plus || mt <= 4.5) rules.minTrack = mt;
+          }
         } else if (rules.clearance === undefined && rkey.includes('"SAFE"') && Array.isArray(rctx.safeSpacing)) {
           const vals = [];
           for (const ss of rctx.safeSpacing) {
@@ -125,13 +140,19 @@ function main() {
               }
             }
           }
-          if (vals.length) rules.clearance = Math.min(...vals);
+          if (vals.length) {
+            const mc = Math.min(...vals);
+            if (!is6Plus || mc <= 4.5) rules.clearance = mc;
+          }
         } else if (rkey.includes('"RADIUS"')) {
           if (rules.minDrill === undefined && typeof rctx.minInner === 'number' && rctx.minInner > 0) {
-            rules.minDrill = Number((rctx.minInner * 2).toFixed(4));
+            const md = Number((rctx.minInner * 2).toFixed(4));
+            // Do not let an untouched 2L factory template (11.811 mil) override 6+L 7.8 mil JLCPCB defaults.
+            if (!is6Plus || md < 11.5) rules.minDrill = md;
           }
           if (rules.minRing === undefined && typeof rctx.minRadius === 'number' && typeof rctx.minInner === 'number' && rctx.minRadius > rctx.minInner) {
-            rules.minRing = Number((rctx.minRadius - rctx.minInner).toFixed(4));
+            const mr = Number((rctx.minRadius - rctx.minInner).toFixed(4));
+            if (!is6Plus || mr < 3.8) rules.minRing = mr;
           }
         }
       }

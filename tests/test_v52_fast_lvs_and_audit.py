@@ -630,7 +630,7 @@ def test_agents_md_v52_size_unshackled_and_cleanroom() -> None:
     for required in (
         "No automatic design",
         "docs/AGENT_DRAWING.md",
-        "`45` tools",
+        "`47` tools",
         "docs/REFERENCE_AND_HISTORY.md",
     ):
         assert required in txt, f"Missing required directive {required!r} in AGENTS.md"

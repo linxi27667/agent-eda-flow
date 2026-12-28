@@ -602,6 +602,86 @@ def build_default_inner_layer_body(
     return body
 
 
+def _apply_diff_rule_fields(body: dict[str, Any], dr: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply differential-pair width/gap/skew/impedance fields onto a copied EasyEDA Pro DIFFER_ENTAIL RULE body."""
+    import copy
+
+    out = copy.deepcopy(body)
+    rctx = out.get("ruleContext")
+    if not isinstance(rctx, dict):
+        rctx = {
+            "unit": "mm",
+            "stroWidth": {"isOpen": True, "content": [{"layerId": 1, "stroMin": 4.0, "stroMax": 12.0, "stroDef": 4.5}]},
+            "spacing": {"isOpen": True, "content": [{"layerId": 1, "spacMin": 4.0, "spacDef": 4.5}]},
+            "differPairLenTolerMax": 10.0,
+            "toleranceUnit": "mm",
+        }
+        out["ruleContext"] = rctx
+    sw_obj = rctx.get("stroWidth")
+    if isinstance(sw_obj, dict) and isinstance(sw_obj.get("content"), list):
+        for item in sw_obj["content"]:
+            if not isinstance(item, dict):
+                continue
+            if "min_width_mil" in dr:
+                item["stroMin"] = round(float(dr["min_width_mil"]), 4)
+            if "default_width_mil" in dr:
+                item["stroDef"] = round(float(dr["default_width_mil"]), 4)
+            if "max_width_mil" in dr:
+                item["stroMax"] = round(float(dr["max_width_mil"]), 4)
+    sp_obj = rctx.get("spacing")
+    if isinstance(sp_obj, dict) and isinstance(sp_obj.get("content"), list):
+        for item in sp_obj["content"]:
+            if not isinstance(item, dict):
+                continue
+            if "min_gap_mil" in dr:
+                item["spacMin"] = round(float(dr["min_gap_mil"]), 4)
+            if "default_gap_mil" in dr:
+                item["spacDef"] = round(float(dr["default_gap_mil"]), 4)
+    if "max_skew_mil" in dr:
+        rctx["differPairLenTolerMax"] = round(float(dr["max_skew_mil"]), 4)
+    if "impedance_ohm" in dr and dr["impedance_ohm"] is not None:
+        rctx["impedanceOhm"] = round(float(dr["impedance_ohm"]), 2)
+    if "nets" in dr and isinstance(dr["nets"], (list, tuple)):
+        rctx["targetNets"] = [str(n) for n in dr["nets"]]
+    if "pairs" in dr and isinstance(dr["pairs"], (list, tuple)):
+        rctx["targetPairs"] = [[str(p[0]), str(p[1])] for p in dr["pairs"] if isinstance(p, (list, tuple)) and len(p) == 2]
+    return out
+
+
+def build_named_diff_rule_body(
+    dr: Mapping[str, Any],
+    template_body: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a canonical EasyEDA Pro V4 named `DIFFER_ENTAIL` RULE record body."""
+    import copy
+
+    base: dict[str, Any] = (
+        copy.deepcopy(dict(template_body))
+        if isinstance(template_body, Mapping)
+        else {
+            "ruleState": "NORMAL",
+            "ruleContext": {
+                "unit": "mm",
+                "stroWidth": {"isOpen": True, "content": [{"layerId": 1, "stroMin": 4.0, "stroMax": 12.0, "stroDef": 4.5}]},
+                "spacing": {"isOpen": True, "content": [{"layerId": 1, "spacMin": 4.0, "spacDef": 4.5}]},
+                "differPairLenTolerMax": 10.0,
+                "toleranceUnit": "mm",
+            },
+        }
+    )
+    is_default = bool(dr.get("is_default", False)) or str(dr.get("name") or "").strip() == "differentialPair"
+    base["ruleState"] = "DEFAULT" if is_default else "NORMAL"
+    return _apply_diff_rule_fields(base, dr)
+
+
+def named_diff_rule_key(name: str) -> str:
+    """Return the canonical EasyEDA Pro V4 `RULE` key for a named differential pair rule."""
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError("Named differential pair rule requires a non-empty 'name'")
+    return json.dumps(["RULE", "DIFFER_ENTAIL", clean], ensure_ascii=False, separators=(",", ":"))
+
+
 def apply_authored_fab_rules_to_record(
     rule_key: str,
     body: dict[str, Any],
@@ -663,29 +743,15 @@ def apply_authored_fab_rules_to_record(
     elif rule_key == '["RULE","DIFFER_ENTAIL","differentialPair"]' and isinstance(
         fab_rules.get("diff_rules"), Mapping
     ):
-        dr = fab_rules["diff_rules"]
-        sw_obj = rctx.get("stroWidth")
-        if isinstance(sw_obj, dict) and isinstance(sw_obj.get("content"), list):
-            for item in sw_obj["content"]:
-                if not isinstance(item, dict):
-                    continue
-                if "min_width_mil" in dr:
-                    item["stroMin"] = round(float(dr["min_width_mil"]), 4)
-                if "default_width_mil" in dr:
-                    item["stroDef"] = round(float(dr["default_width_mil"]), 4)
-                if "max_width_mil" in dr:
-                    item["stroMax"] = round(float(dr["max_width_mil"]), 4)
-        sp_obj = rctx.get("spacing")
-        if isinstance(sp_obj, dict) and isinstance(sp_obj.get("content"), list):
-            for item in sp_obj["content"]:
-                if not isinstance(item, dict):
-                    continue
-                if "min_gap_mil" in dr:
-                    item["spacMin"] = round(float(dr["min_gap_mil"]), 4)
-                if "default_gap_mil" in dr:
-                    item["spacDef"] = round(float(dr["default_gap_mil"]), 4)
-        if "max_skew_mil" in dr:
-            rctx["differPairLenTolerMax"] = round(float(dr["max_skew_mil"]), 4)
+        out = _apply_diff_rule_fields(out, fab_rules["diff_rules"])
+    elif isinstance(fab_rules.get("diff_rules"), (list, tuple)):
+        for dr in fab_rules["diff_rules"]:
+            if not isinstance(dr, Mapping):
+                continue
+            rname = str(dr.get("name") or "").strip()
+            if rname and rule_key == named_diff_rule_key(rname):
+                out = _apply_diff_rule_fields(out, dr)
+                break
     return out
 
 
@@ -1420,13 +1486,34 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
     fr_sync = dict(patch.fab_rules or {})
     if patch.authored_only:
         if fr_sync:
-            for k_rule in filtered_ids:
+            default_diff_tpl: dict[str, Any] | None = None
+            last_rule_idx = 0
+            for idx_r, k_rule in enumerate(filtered_ids):
                 t_old, rtype_r, rid_r, body_r = rec_by_id[k_rule]
                 if rtype_r != "RULE" or not isinstance(body_r, dict):
                     continue
+                last_rule_idx = idx_r + 1
+                if k_rule == '["RULE","DIFFER_ENTAIL","differentialPair"]':
+                    default_diff_tpl = body_r
                 new_body = apply_authored_fab_rules_to_record(k_rule, body_r, fr_sync)
                 if new_body != body_r:
                     rec_by_id[k_rule] = (t_old, rtype_r, rid_r, new_body)
+            # Synthesize newly declared named DIFFER_ENTAIL impedance rule classes (e.g. 80/85/90/100 ohm)
+            if isinstance(fr_sync.get("diff_rules"), (list, tuple)):
+                ins_pos = last_rule_idx if last_rule_idx > 0 else len(filtered_ids)
+                for dr in fr_sync["diff_rules"]:
+                    if not isinstance(dr, Mapping):
+                        continue
+                    rname = str(dr.get("name") or "").strip()
+                    if not rname:
+                        continue
+                    rkey = named_diff_rule_key(rname)
+                    if rkey in rec_by_id:
+                        continue
+                    rbody = build_named_diff_rule_body(dr, default_diff_tpl)
+                    rec_by_id[rkey] = (0, "RULE", rkey, rbody)
+                    filtered_ids.insert(ins_pos, rkey)
+                    ins_pos += 1
     else:
         if has_6plus_copper and not fr_sync:
             fr_sync = {

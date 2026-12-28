@@ -153,18 +153,28 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_ruler",
-        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Pure deterministic mathematical PCB geometry rulers (zero black-box solvers). Supports three modes: 'diff_pair' (tightly coupled parallel diff pair + 135-deg phase/length meanders + companion return vias), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone + escape coords + collision pre-check), and 'corridor' (read-only routing channel obstacle projection & capacity query). Outputs standard draw-pcb JSON fragments and exact metrics.",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 9 modes: 'diff_pair' (single coupled diff pair + 135-deg meanders), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone), 'corridor' (read-only channel capacity), 'bus_river' (multi-line 45-deg parallel bus ribbon + 135-deg match bay), 'diff_bundle' (2-12+ parallel coupled diff-pair highway + 3W isolation + return vias), 'power_fanout' (deterministic short compass decoupling fanout), 'via_fence' (coplanar/perimeter shielding ground via fence), 'gloss' (pure geometric 45-deg smoothing & sub-10mil staircase cleanup, zero rerouting), and 'bundle_inspect' (read-only pin-order crossing analysis + 200-mil coordinate grid PNG). Outputs draw-pcb JSON fragments and exact board obstacle collision checks (including 11.8 mil native Slot Regions).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["diff_pair", "bga_fanout", "corridor"],
-                    "description": "Deterministic ruler mode: diff_pair, bga_fanout, or corridor",
+                    "enum": [
+                        "diff_pair",
+                        "bga_fanout",
+                        "corridor",
+                        "bus_river",
+                        "diff_bundle",
+                        "power_fanout",
+                        "via_fence",
+                        "gloss",
+                        "bundle_inspect",
+                    ],
+                    "description": "Deterministic drafting ruler mode",
                 },
                 "spec": {"type": "object", "description": "Inline JSON spec for the chosen ruler mode"},
                 "spec_path": {"type": "string", "description": "Alternative path to JSON spec file"},
-                "project_path": {"type": "string", "description": "Optional source .eprj3/.epcb2/.epro2 path for pad lookup, BGA ref, collision pre-check, or corridor query"},
+                "project_path": {"type": "string", "description": "Optional source .eprj3/.epcb2/.epro2 path for pad lookup, BGA ref, real-board obstacle check, corridor, gloss, or bundle_inspect"},
             },
             "required": ["mode"],
         },

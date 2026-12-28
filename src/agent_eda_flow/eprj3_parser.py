@@ -175,6 +175,7 @@ class ParsedPcb:
     footprint_outline_lines: list[tuple[float, float, float, float]] = field(default_factory=list)
     cutout_polygons: list[list[tuple[float, float]]] = field(default_factory=list)
     footprint_hole_polygons: list[list[tuple[float, float]]] = field(default_factory=list)
+    footprint_hole_owners: list[str] = field(default_factory=list)
 
 
 def is_copper_layer_id(layer_id: int) -> bool:
@@ -1535,6 +1536,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     footprint_vias: list[PcbVia] = []
     footprint_holes: list[tuple[float, float, float, float]] = []
     footprint_hole_polygons: list[list[tuple[float, float]]] = []
+    footprint_hole_owners: list[str] = []
     footprint_outline_lines: list[tuple[float, float, float, float]] = []
     for cid, cbody in comp_raw.items():
         ca = comp_attrs.get(cid, {})
@@ -1653,6 +1655,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
             if w_hpts:
                 footprint_holes.append(points_bbox(w_hpts))
                 footprint_hole_polygons.append(w_hpts)
+                footprint_hole_owners.append(des)
 
         for ro_pts in fp_info.get("outlines", []):
             w_opts = [
@@ -1819,6 +1822,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
         footprint_outline_lines=footprint_outline_lines,
         cutout_polygons=cutout_polygons,
         footprint_hole_polygons=footprint_hole_polygons,
+        footprint_hole_owners=footprint_hole_owners,
     )
 
 

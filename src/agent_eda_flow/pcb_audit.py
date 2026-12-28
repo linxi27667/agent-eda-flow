@@ -2981,6 +2981,12 @@ def audit_pcb_geometry(
     for g_gate, g_sev, g_item, gx, gy, g_msg, g_fix in timing_group_rep["findings"]:
         add_finding(g_gate, g_sev, g_item, gx, gy, g_msg, g_fix)
 
+    # --- Gate P20: Pure Deterministic Routing Craftsmanship & Native 11.8 mil Slot Audit (Wave 7.2) ---
+    # Non-blocking quantitative quality metrics + warnings (never blocks 0-error signoff gate).
+    p20_rep = audit_routing_craftsmanship_p20(pcb, timing_groups=eff_timing_groups)
+    for p20_item, p20_x, p20_y, p20_msg, p20_fix in p20_rep["findings"]:
+        add_finding("P20_ROUTING_CRAFTSMANSHIP", "warning", p20_item, p20_x, p20_y, p20_msg, p20_fix)
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -3099,12 +3105,420 @@ def audit_pcb_geometry(
                 "acute_count": acute_count,
                 "hs_right_angle_count": hs_right_count,
             },
+            "routing_craftsmanship_p20": p20_rep["summary"],
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),
             "warning_count": len(warnings),
         },
         "findings": findings,
     }
+
+
+def _manhattan_mst_mil(pts: list[tuple[float, float]]) -> float:
+    """Exact Manhattan Minimum Spanning Tree lower bound for multi-drop signal nets."""
+    n = len(pts)
+    if n < 2:
+        return 0.0
+    if n == 2:
+        return abs(pts[0][0] - pts[1][0]) + abs(pts[0][1] - pts[1][1])
+    in_tree = [False] * n
+    dist = [float("inf")] * n
+    dist[0] = 0.0
+    total = 0.0
+    for _ in range(n):
+        u = min((i for i in range(n) if not in_tree[i]), key=lambda i: dist[i])
+        in_tree[u] = True
+        total += dist[u]
+        ux, uy = pts[u]
+        for v in range(n):
+            if not in_tree[v]:
+                d = abs(ux - pts[v][0]) + abs(uy - pts[v][1])
+                if d < dist[v]:
+                    dist[v] = d
+    return total
+
+
+def audit_routing_craftsmanship_p20(
+    pcb: ParsedPcb,
+    *,
+    timing_groups: list[dict[str, Any]] | None = None,
+    slot_clearance_mil: float = 11.8,
+) -> dict[str, Any]:
+    """Gate P20: Pure deterministic routing craftsmanship & native 11.8 mil slot clearance audit (Wave 7.2).
+
+    Measures 4 objective, zero-black-box metrics:
+      1. `off_45_segments`: tracks > 12 mil deviating > 2.0 deg from 0/45/90/135 deg (exempts short BGA dogbones).
+      2. `staircase_clusters`: >= 3 consecutive short (< 15 mil) alternating zigzag segments on a net chain.
+      3. `excessive_detour_nets`: non-length-matched signal nets with copper length > 2.4x Manhattan span AND > 600 mil excess.
+      4. `slot_clearance_violations`: tracks/vias/foreign pads within < 11.8 mil of cutouts or footprint_holes.
+    """
+    from .pcb_metrics import (
+        GND_NET_RE,
+        NATIVE_SLOT_CLEARANCE_MIL,
+        NC_NET_RE,
+        PWR_NET_RE,
+        audit_slot_clearances,
+    )
+
+    eff_slot_clr = float(slot_clearance_mil if slot_clearance_mil > 0 else NATIVE_SLOT_CLEARANCE_MIL)
+
+    # Index fine-pitch BGA / small pads and vias for exact short dogbone exemption
+    fine_pads_by_net: dict[str, list[PcbPad]] = {}
+    all_pads_by_net: dict[str, list[PcbPad]] = {}
+    for comp in pcb.components.values():
+        for p in comp.pads:
+            nu = (p.net or "").strip().upper()
+            if not nu or NC_NET_RE.match(nu):
+                continue
+            all_pads_by_net.setdefault(nu, []).append(p)
+            pshape = str(getattr(p, "pad_shape", "RECT") or "RECT").upper()
+            if max(p.width, p.height) <= 18.0 or pshape in {"CIRCLE", "ELLIPSE"}:
+                fine_pads_by_net.setdefault(nu, []).append(p)
+
+    vias_by_net: dict[str, list[tuple[float, float, float]]] = {}
+    for v in (*pcb.vias, *pcb.footprint_vias):
+        nu = (v.net or "").strip().upper()
+        if nu:
+            vias_by_net.setdefault(nu, []).append((v.x, v.y, 0.5 * v.via_d))
+
+    def _near_pad(px: float, py: float, plist: list[PcbPad], lid: int) -> bool:
+        for p in plist:
+            if p.layer_id in {lid, 12} and abs(px - p.x) <= 0.5 * p.width + 2.5 and abs(py - p.y) <= 0.5 * p.height + 2.5:
+                return True
+        return False
+
+    def _near_via(px: float, py: float, vlist: list[tuple[float, float, float]]) -> bool:
+        return any(math.hypot(px - vx, py - vy) <= vr + 2.5 for vx, vy, vr in vlist)
+
+    # 1. `off_45_segments`
+    off_45_segments: list[dict[str, Any]] = []
+    for tr in pcb.tracks:
+        dx, dy = tr.x2 - tr.x1, tr.y2 - tr.y1
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= 12.0:
+            continue
+        ang = math.degrees(math.atan2(dy, dx)) % 180.0
+        rem = ang % 45.0
+        dev = min(rem, 45.0 - rem)
+        if dev <= 2.0:
+            continue
+        nu = (tr.net or "").strip().upper()
+        # Exempt legitimate short BGA dogbones (e.g. anisotropic 0.80x0.50mm 32-deg centroid fanout) & short pad-to-via stubs
+        if seg_len <= 34.0:
+            fp_n = fine_pads_by_net.get(nu, [])
+            v_n = vias_by_net.get(nu, [])
+            p1_fp = _near_pad(tr.x1, tr.y1, fp_n, tr.layer_id)
+            p2_fp = _near_pad(tr.x2, tr.y2, fp_n, tr.layer_id)
+            p1_v = _near_via(tr.x1, tr.y1, v_n)
+            p2_v = _near_via(tr.x2, tr.y2, v_n)
+            if (p1_fp and p2_v) or (p2_fp and p1_v):
+                continue
+        if seg_len <= 24.0:
+            ap_n = all_pads_by_net.get(nu, [])
+            v_n = vias_by_net.get(nu, [])
+            e1_anc = _near_pad(tr.x1, tr.y1, ap_n, tr.layer_id) or _near_via(tr.x1, tr.y1, v_n)
+            e2_anc = _near_pad(tr.x2, tr.y2, ap_n, tr.layer_id) or _near_via(tr.x2, tr.y2, v_n)
+            if e1_anc and e2_anc:
+                continue
+        off_45_segments.append(
+            {
+                "net": tr.net,
+                "layer_id": int(tr.layer_id),
+                "track_id": tr.track_id,
+                "length_mil": round(seg_len, 2),
+                "angle_deg": round(ang, 2),
+                "deviation_deg": round(dev, 2),
+                "x": round(0.5 * (tr.x1 + tr.x2), 2),
+                "y": round(0.5 * (tr.y1 + tr.y2), 2),
+            }
+        )
+
+    # 2. `staircase_clusters`: >= 3 consecutive short (< 15 mil) alternating zigzag segments
+    def _vk(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 10.0)), int(round(y * 10.0)))
+
+    trks_by_nl: dict[tuple[str, int], list[PcbTrack]] = {}
+    disp_net: dict[str, str] = {}
+    for tr in pcb.tracks:
+        nu = (tr.net or "").strip().upper()
+        trks_by_nl.setdefault((nu, int(tr.layer_id)), []).append(tr)
+        disp_net.setdefault(nu, tr.net)
+
+    staircase_clusters: list[dict[str, Any]] = []
+    for (nu, lid), tlist in sorted(trks_by_nl.items()):
+        if len(tlist) < 3:
+            continue
+        adj: dict[tuple[int, int], list[int]] = {}
+        vcoords: dict[tuple[int, int], tuple[float, float]] = {}
+        for ti, tr in enumerate(tlist):
+            k1, k2 = _vk(tr.x1, tr.y1), _vk(tr.x2, tr.y2)
+            if k1 == k2:
+                continue
+            vcoords[k1] = (tr.x1, tr.y1)
+            vcoords[k2] = (tr.x2, tr.y2)
+            adj.setdefault(k1, []).append(ti)
+            adj.setdefault(k2, []).append(ti)
+
+        pinned = {vk for vk, inc in adj.items() if len(inc) != 2}
+        visited_t: set[int] = set()
+        chains_pts: list[list[tuple[float, float]]] = []
+        for svk in list(pinned) + [vk for vk in adj if vk not in pinned]:
+            for first_ti in adj[svk]:
+                if first_ti in visited_t:
+                    continue
+                pts_c = [vcoords[svk]]
+                cur_vk = svk
+                cur_ti = first_ti
+                while True:
+                    visited_t.add(cur_ti)
+                    tr = tlist[cur_ti]
+                    k1, k2 = _vk(tr.x1, tr.y1), _vk(tr.x2, tr.y2)
+                    nxt_vk = k2 if cur_vk == k1 else k1
+                    pts_c.append(vcoords[nxt_vk])
+                    if nxt_vk in pinned or nxt_vk == svk:
+                        break
+                    nxt = [ti for ti in adj[nxt_vk] if ti not in visited_t]
+                    if not nxt:
+                        break
+                    cur_vk = nxt_vk
+                    cur_ti = nxt[0]
+                if len(pts_c) >= 4:
+                    chains_pts.append(pts_c)
+
+        for pts_c in chains_pts:
+            m_seg = len(pts_c) - 1
+            lens_c = [math.hypot(pts_c[i + 1][0] - pts_c[i][0], pts_c[i + 1][1] - pts_c[i][1]) for i in range(m_seg)]
+            i = 0
+            while i < m_seg:
+                if lens_c[i] >= 15.0:
+                    i += 1
+                    continue
+                j = i
+                while j < m_seg and lens_c[j] < 15.0:
+                    j += 1
+                run_len = j - i
+                if run_len >= 3:
+                    # Check consecutive turns inside run [i .. j-1]
+                    turn_signs: list[int] = []
+                    turn_dots: list[float] = []
+                    for k in range(i, j - 1):
+                        a, b, c = pts_c[k], pts_c[k + 1], pts_c[k + 2]
+                        u1x, u1y = b[0] - a[0], b[1] - a[1]
+                        u2x, u2y = c[0] - b[0], c[1] - b[1]
+                        l1, l2 = math.hypot(u1x, u1y), math.hypot(u2x, u2y)
+                        if l1 < 1e-6 or l2 < 1e-6:
+                            continue
+                        dot = (u1x * u2x + u1y * u2y) / (l1 * l2)
+                        cross = (u1x * u2y - u1y * u2x) / (l1 * l2)
+                        if dot < 0.98 and abs(cross) > 0.15:
+                            turn_signs.append(1 if cross > 0.0 else -1)
+                            turn_dots.append(dot)
+                    has_alternating = any(
+                        turn_signs[t] * turn_signs[t + 1] < 0 for t in range(len(turn_signs) - 1)
+                    )
+                    # Exempt legitimate 135-deg chamfered length-matching / phase-comp serpentines:
+                    # collinear entry & exit trunk returning to exact same rail with all obtuse (>=135 deg) bends.
+                    is_collinear_135_serpentine = False
+                    if has_alternating and i > 0 and j < m_seg and turn_dots and all(d > 0.5 for d in turn_dots):
+                        inx, iny = pts_c[i][0] - pts_c[i - 1][0], pts_c[i][1] - pts_c[i - 1][1]
+                        oux, ouy = pts_c[j + 1][0] - pts_c[j][0], pts_c[j + 1][1] - pts_c[j][1]
+                        chx, chy = pts_c[j][0] - pts_c[i][0], pts_c[j][1] - pts_c[i][1]
+                        lin = math.hypot(inx, iny)
+                        lou = math.hypot(oux, ouy)
+                        lch = math.hypot(chx, chy)
+                        if lin > 1e-6 and lou > 1e-6 and lch > 1e-6:
+                            d_io = (inx * oux + iny * ouy) / (lin * lou)
+                            perp_ch = abs(chx * iny - chy * inx) / lin
+                            if d_io > 0.98 and perp_ch <= 1.5:
+                                is_collinear_135_serpentine = True
+                    if has_alternating and len(turn_signs) >= 2 and not is_collinear_135_serpentine:
+                        mid_pt = pts_c[(i + j) // 2]
+                        staircase_clusters.append(
+                            {
+                                "net": disp_net[nu],
+                                "layer_id": lid,
+                                "segment_count": run_len,
+                                "alternating_bends": len(turn_signs),
+                                "total_len_mil": round(sum(lens_c[i:j]), 2),
+                                "start_mil": [round(pts_c[i][0], 2), round(pts_c[i][1], 2)],
+                                "end_mil": [round(pts_c[j][0], 2), round(pts_c[j][1], 2)],
+                                "x": round(mid_pt[0], 2),
+                                "y": round(mid_pt[1], 2),
+                            }
+                        )
+                i = j
+
+    # 3. `excessive_detour_nets`: non-length-matched signal net copper > 2.4x Manhattan span AND excess > 600 mil
+    poured_nets_u = {(pr.net or "").strip().upper() for pr in pcb.pours if pr.net}
+    timed_nets_u: set[str] = set()
+    for tg in timing_groups or ():
+        if isinstance(tg, dict):
+            for n in tg.get("nets") or ():
+                timed_nets_u.add(str(n).strip().upper())
+            for dp in tg.get("diff_pairs") or ():
+                if isinstance(dp, (list, tuple)) and len(dp) == 2:
+                    timed_nets_u.add(str(dp[0]).strip().upper())
+                    timed_nets_u.add(str(dp[1]).strip().upper())
+
+    len_by_net_u: dict[str, float] = {}
+    name_by_net_u: dict[str, str] = {}
+    for tr in pcb.tracks:
+        nu = (tr.net or "").strip().upper()
+        if not nu:
+            continue
+        len_by_net_u[nu] = len_by_net_u.get(nu, 0.0) + math.hypot(tr.x2 - tr.x1, tr.y2 - tr.y1)
+        name_by_net_u.setdefault(nu, tr.net)
+
+    excessive_detour_nets: list[dict[str, Any]] = []
+    for nu, act_len in sorted(len_by_net_u.items()):
+        if nu in poured_nets_u or nu in timed_nets_u:
+            continue
+        if GND_NET_RE.match(nu) or PWR_NET_RE.match(nu) or NC_NET_RE.match(nu):
+            continue
+        pl = all_pads_by_net.get(nu, [])
+        if len(pl) < 2:
+            continue
+        xs = [p.x for p in pl]
+        ys = [p.y for p in pl]
+        bbox_manh = (max(xs) - min(xs)) + (max(ys) - min(ys))
+        ref_span = bbox_manh
+        if 3 <= len(pl) <= 24:
+            ref_span = max(bbox_manh, _manhattan_mst_mil([(p.x, p.y) for p in pl]))
+        elif len(pl) > 24:
+            # High-fanout broadcast / bus net: skip simple bbox detour heuristic
+            continue
+        excess = act_len - ref_span
+        if ref_span > 1.0 and act_len > 2.4 * ref_span and excess > 600.0:
+            excessive_detour_nets.append(
+                {
+                    "net": name_by_net_u[nu],
+                    "pad_count": len(pl),
+                    "actual_len_mil": round(act_len, 2),
+                    "manhattan_span_mil": round(ref_span, 2),
+                    "detour_ratio": round(act_len / ref_span, 2),
+                    "excess_mil": round(excess, 2),
+                    "x": round(0.5 * (min(xs) + max(xs)), 2),
+                    "y": round(0.5 * (min(ys) + max(ys)), 2),
+                }
+            )
+    excessive_detour_nets.sort(key=lambda r: (-r["excess_mil"], -r["detour_ratio"]))
+
+    # 4. `slot_clearance_violations` (< 11.8 mil EasyEDA Pro V4.1.128 native Slot Region rule)
+    slot_violations = audit_slot_clearances(pcb, min_clearance_mil=eff_slot_clr)
+
+    # Assemble non-blocking P20 warning findings (0 findings when board is master-grade clean!)
+    p20_findings: list[tuple[str, float, float, str, str]] = []
+    if off_45_segments:
+        s0 = off_45_segments[0]
+        p20_findings.append(
+            (
+                f"P20:off_45({len(off_45_segments)})",
+                float(s0["x"]),
+                float(s0["y"]),
+                (
+                    f"P20 Craftsmanship: {len(off_45_segments)} track segment(s) > 12 mil deviate > 2.0 deg from "
+                    f"0/45/90/135 deg (e.g. '{s0['net']}' L{s0['layer_id']} angle={s0['angle_deg']} deg, dev={s0['deviation_deg']} deg)."
+                ),
+                "Draft trunks with `pcb-ruler bus_river` / `diff_bundle` or smooth existing traces with `pcb-ruler gloss`.",
+            )
+        )
+    if staircase_clusters:
+        sc0 = staircase_clusters[0]
+        p20_findings.append(
+            (
+                f"P20:staircase({len(staircase_clusters)})",
+                float(sc0["x"]),
+                float(sc0["y"]),
+                (
+                    f"P20 Craftsmanship: {len(staircase_clusters)} grid staircase cluster(s) (>= 3 alternating < 15 mil steps; "
+                    f"e.g. '{sc0['net']}' L{sc0['layer_id']} {sc0['segment_count']} segs @ ({sc0['x']}, {sc0['y']}) mil)."
+                ),
+                "Never use grid A* routers; run `pcb-ruler gloss` to straighten staircases or redraw with `bus_river`/`diff_bundle`.",
+            )
+        )
+    if excessive_detour_nets:
+        d0 = excessive_detour_nets[0]
+        p20_findings.append(
+            (
+                f"P20:detour({len(excessive_detour_nets)})",
+                float(d0["x"]),
+                float(d0["y"]),
+                (
+                    f"P20 Craftsmanship: {len(excessive_detour_nets)} non-matched signal net(s) exhibit excessive detour "
+                    f"(> 2.4x Manhattan & > 600 mil excess; worst '{d0['net']}': {d0['actual_len_mil']:.0f} vs "
+                    f"{d0['manhattan_span_mil']:.0f} mil, {d0['detour_ratio']}x)."
+                ),
+                "Inspect corridor via `pcb-ruler bundle_inspect` and re-author direct 45-deg trunk waypoints.",
+            )
+        )
+    if slot_violations:
+        sv0 = slot_violations[0]
+        p20_findings.append(
+            (
+                f"P20:slot_clearance({len(slot_violations)})",
+                float(sv0["x"]),
+                float(sv0["y"]),
+                (
+                    f"P20 Craftsmanship / Native Slot Rule: {len(slot_violations)} copper/pad violation(s) < {eff_slot_clr:.1f} mil "
+                    f"to cutout/footprint_hole (e.g. {sv0['kind']} '{sv0['item']}' {sv0['gap_mil']:.2f} mil from {sv0['hole_id']})."
+                ),
+                f"Maintain >= {eff_slot_clr:.1f} mil clearance to all cutouts and footprint Slot Regions.",
+            )
+        )
+
+    total_issues = (
+        len(off_45_segments) + len(staircase_clusters) + len(excessive_detour_nets) + len(slot_violations)
+    )
+    return {
+        "summary": {
+            "off_45_segments_count": len(off_45_segments),
+            "off_45_segments": off_45_segments[:25],
+            "staircase_clusters_count": len(staircase_clusters),
+            "staircase_clusters": staircase_clusters[:25],
+            "excessive_detour_nets_count": len(excessive_detour_nets),
+            "excessive_detour_nets": excessive_detour_nets[:25],
+            "slot_clearance_violations_count": len(slot_violations),
+            "slot_clearance_violations": slot_violations[:25],
+            "slot_clearance_limit_mil": round(eff_slot_clr, 2),
+            "total_issues": total_issues,
+        },
+        "findings": p20_findings,
+    }
+
+
+def format_pcb_audit_text(report: dict[str, Any]) -> str:
+    """Format a concise human-readable PCB audit text report with prominent P20 craftsmanship metrics."""
+    sm = report.get("summary") or {}
+    p20 = sm.get("routing_craftsmanship_p20") or {}
+    status = "PASS" if report.get("passed") else "FAIL"
+    lines = [
+        f"=== AgentEDA-Flow PCB Audit: {report.get('pcb_title', 'PCB')} [{status}] ===",
+        (
+            f"Board: {sm.get('board_size_mm', [0, 0])[0]}x{sm.get('board_size_mm', [0, 0])[1]} mm | "
+            f"Layers: {sm.get('copper_layers')} | Components: {sm.get('components')} | "
+            f"Tracks: {sm.get('tracks')} | Vias: {sm.get('vias')} | Pours: {sm.get('pours')}"
+        ),
+        (
+            f"Gates: errors={sm.get('error_count', 0)}, warnings={sm.get('warning_count', 0)}, "
+            f"unrouted_nets={sm.get('unrouted_nets', 0)}/{sm.get('multi_pad_nets', 0)}"
+        ),
+        "--- P20 Routing Craftsmanship & Native 11.8 mil Slot Audit ---",
+        (
+            f"  off_45_segments          : {p20.get('off_45_segments_count', 0)}\n"
+            f"  staircase_clusters       : {p20.get('staircase_clusters_count', 0)}\n"
+            f"  excessive_detour_nets    : {p20.get('excessive_detour_nets_count', 0)}\n"
+            f"  slot_clearance_violations: {p20.get('slot_clearance_violations_count', 0)} "
+            f"(limit={p20.get('slot_clearance_limit_mil', 11.8)} mil)"
+        ),
+    ]
+    findings = report.get("findings") or []
+    if findings:
+        lines.append(f"--- Findings ({len(findings)}) ---")
+        for idx, f in enumerate(findings[:20], start=1):
+            lines.append(f"  [{idx}] [{str(f['severity']).upper()}] {f['gate']} | {f['item']}: {f['msg']}")
+        if len(findings) > 20:
+            lines.append(f"  ... ({len(findings) - 20} more findings omitted; use --json for full list)")
+    return "\n".join(lines)
 
 
 def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
@@ -3150,9 +3564,12 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
         f'<text x="24" y="28" fill="#F8FAFC" font-family="Segoe UI, sans-serif" font-size="18" font-weight="bold">'
         f'agent-eda-flow PCB Audit Map — {html.escape(pcb.title)} ({sm["board_size_mm"][0]}×{sm["board_size_mm"][1]} mm)</text>'
     )
+    p20_s = sm.get("routing_craftsmanship_p20") or {}
     svg.append(
-        f'<text x="24" y="50" fill="#94A3B8" font-family="Consolas, monospace" font-size="13">'
-        f'Components: {sm["components"]} | Nets: {sm["nets"]} | Tracks: {sm["tracks"]} | Vias: {sm["vias"]} | Layers: {sm["copper_layers"]}</text>'
+        f'<text x="24" y="50" fill="#94A3B8" font-family="Consolas, monospace" font-size="12">'
+        f'Components: {sm["components"]} | Nets: {sm["nets"]} | Tracks: {sm["tracks"]} | Vias: {sm["vias"]} | '
+        f'P20[off45={p20_s.get("off_45_segments_count", 0)}, stair={p20_s.get("staircase_clusters_count", 0)}, '
+        f'detour={p20_s.get("excessive_detour_nets_count", 0)}, slot11.8={p20_s.get("slot_clearance_violations_count", 0)}]</text>'
     )
     svg.append(
         f'<rect x="{canvas_w - 280}" y="14" width="256" height="34" rx="6" fill="{status_color}" fill-opacity="0.18" stroke="{status_color}" stroke-width="1.5"/>'
