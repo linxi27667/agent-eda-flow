@@ -392,6 +392,26 @@ def _port_chevron_bbox(x: float, y: float, direction: tuple[int, int]) -> tuple[
     return (x - 4.5, y - 15.5, x + 4.5, y - 1.0)
 
 
+def _net_label_visual_bbox(
+    net: str,
+    start_pt: tuple[int | float, int | float],
+    end_pt: tuple[int | float, int | float],
+    direction: tuple[int, int],
+) -> tuple[float, float, float, float]:
+    """Conservative bounding box for an EasyEDA visible wire NET label (matching `eprj3.js::wireBlock`)."""
+    w = measure_text_width(net, 9.2) + 4.0
+    ex, ey = float(end_pt[0]), float(end_pt[1])
+    dx, dy = direction
+    if dx > 0:
+        return (round(ex + 2.0, 2), round(ey - 4.1, 2), round(ex + 7.0 + w, 2), round(ey + 4.1, 2))
+    if dx < 0:
+        return (round(ex - 7.0 - w, 2), round(ey - 4.1, 2), round(ex - 2.0, 2), round(ey + 4.1, 2))
+    if dy != 0:
+        return (round(ex + 2.0, 2), round(ey - 4.1, 2), round(ex + 7.0 + w, 2), round(ey + 4.1, 2))
+    mx = 0.5 * (float(start_pt[0]) + ex)
+    return (round(mx, 2), round(ey - 4.1, 2), round(mx + w + 4.0, 2), round(ey + 4.1, 2))
+
+
 @dataclass
 class BlockDraft:
     block_idx: int
@@ -403,6 +423,10 @@ class BlockDraft:
     wires: list[tuple[str, list[tuple[int | float, int | float]]]] = field(default_factory=list)
     flags: list[tuple[str, int | float, int | float, str]] = field(default_factory=list)
     ports: list[tuple[str, int | float, int | float, str, tuple[int, int]]] = field(default_factory=list)
+    labeled_stubs: list[
+        tuple[str, tuple[int | float, int | float], tuple[int | float, int | float], tuple[int, int]]
+    ] = field(default_factory=list)
+    dual_side_parts: set[str] = field(default_factory=set)
     wired_pins: set[tuple[str, str]] = field(default_factory=set)
 
     def add_part(self, ref: str, x: int, y: int, rot: int) -> None:
@@ -457,6 +481,26 @@ class BlockDraft:
                 return
         self.ports.append((net, cx, cy, kind, direction))
 
+    def add_labeled_stub(
+        self,
+        net: str,
+        start_pt: tuple[int | float, int | float],
+        end_pt: tuple[int | float, int | float],
+        direction: tuple[int, int],
+    ) -> None:
+        sp = (_clean_num(start_pt[0]), _clean_num(start_pt[1]))
+        ep = (_clean_num(end_pt[0]), _clean_num(end_pt[1]))
+        for en, esp, eep, _ed in self.labeled_stubs:
+            if (
+                en == net
+                and abs(esp[0] - sp[0]) < 1e-3
+                and abs(esp[1] - sp[1]) < 1e-3
+                and abs(eep[0] - ep[0]) < 1e-3
+                and abs(eep[1] - ep[1]) < 1e-3
+            ):
+                return
+        self.labeled_stubs.append((net, sp, ep, direction))
+
     def merge_from(self, other: BlockDraft, dx: int = 0, dy: int = 0) -> None:
         for ref in other.part_refs:
             x, y, rot = other.places[ref]
@@ -467,6 +511,9 @@ class BlockDraft:
             self.add_flag(net, x + dx, y + dy, kind)
         for net, x, y, kind, direction in other.ports:
             self.add_port(net, x + dx, y + dy, kind, direction)
+        for net, sp, ep, direction in other.labeled_stubs:
+            self.add_labeled_stub(net, (sp[0] + dx, sp[1] + dy), (ep[0] + dx, ep[1] + dy), direction)
+        self.dual_side_parts |= other.dual_side_parts
         self.wired_pins |= other.wired_pins
 
     def translate(self, dx: int, dy: int) -> None:
@@ -478,6 +525,10 @@ class BlockDraft:
         self.ports = [
             (net, _clean_num(x + dx), _clean_num(y + dy), kind, direction)
             for net, x, y, kind, direction in self.ports
+        ]
+        self.labeled_stubs = [
+            (net, (_clean_num(sp[0] + dx), _clean_num(sp[1] + dy)), (_clean_num(ep[0] + dx), _clean_num(ep[1] + dy)), direction)
+            for net, sp, ep, direction in self.labeled_stubs
         ]
 
     def visual_bbox(self, geoms: dict[str, PartGeom]) -> tuple[float, float, float, float]:
@@ -499,6 +550,10 @@ class BlockDraft:
             pb = _port_visual_bbox(net, x, y, direction)
             xs.extend([pb[0], pb[2]])
             ys.extend([pb[1], pb[3]])
+        for net, sp, ep, direction in self.labeled_stubs:
+            lb = _net_label_visual_bbox(net, sp, ep, direction)
+            xs.extend([lb[0], lb[2]])
+            ys.extend([lb[1], lb[3]])
         if not xs:
             return (0.0, 0.0, 0.0, 0.0)
         return (round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2))
@@ -512,6 +567,9 @@ class ComposeContext:
     net_sheets: dict[str, set[int]]
     net_blocks: dict[str, set[int]]
     grid: int = 10
+    cross_module_net_labels: bool = True
+    explicit_opc_nets: set[str] = field(default_factory=set)
+    dual_side_net_labels: bool = True
 
     def is_gnd(self, net: str) -> bool:
         return net in self.gnd_rails
@@ -525,10 +583,32 @@ class ComposeContext:
     def rail_flag_kind(self, net: str) -> str:
         return "down" if net in self.gnd_rails else "up"
 
+    def is_cross_sheet(self, net: str) -> bool:
+        return len(self.net_sheets.get(net, set())) >= 2
+
+    def is_cross_module_same_sheet(self, net: str) -> bool:
+        return len(self.net_sheets.get(net, set())) == 1 and len(self.net_blocks.get(net, set())) >= 2
+
     def needs_port(self, net: str) -> bool:
         if _is_nc(net) or self.is_rail(net):
             return False
-        return len(self.net_sheets.get(net, set())) >= 2 or len(self.net_blocks.get(net, set())) >= 2
+        if self.is_cross_sheet(net):
+            return True
+        if self.is_cross_module_same_sheet(net):
+            return (not self.cross_module_net_labels) or (net in self.explicit_opc_nets)
+        return False
+
+    def needs_net_label(self, net: str) -> bool:
+        if _is_nc(net) or self.is_rail(net):
+            return False
+        return (
+            self.cross_module_net_labels
+            and self.is_cross_module_same_sheet(net)
+            and (net not in self.explicit_opc_nets)
+        )
+
+    def needs_terminal(self, net: str) -> bool:
+        return self.needs_port(net) or self.needs_net_label(net)
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +734,10 @@ def _collect_block_obstacles(
         label_boxes.append(_port_visual_bbox(pn, px, py, pdir))
         if pn != net:
             foreign_pts.append((float(px), float(py)))
+    for ln, lsp, lep, ldir in draft.labeled_stubs:
+        label_boxes.append(_net_label_visual_bbox(ln, lsp, lep, ldir))
+        if ln != net:
+            foreign_pts.append((float(lep[0]), float(lep[1])))
     foreign_wires = [
         (x1, y1, x2, y2) for wnet, x1, y1, x2, y2 in _wire_segments(draft) if wnet != net
     ]
@@ -926,9 +1010,12 @@ def _flag_slot_clear(
             return False
         if rect_overlap(fbox, _flag_visual_bbox(en, ex, ey, ek), eps=1.5):
             return False
-    # 2. No collision with existing ports
+    # 2. No collision with existing ports or semantic net labels
     for pn, px, py, _pk, pdir in draft.ports:
         if rect_overlap(fbox, _port_visual_bbox(pn, px, py, pdir), eps=1.5):
+            return False
+    for ln, lsp, lep, ldir in draft.labeled_stubs:
+        if rect_overlap(fbox, _net_label_visual_bbox(ln, lsp, lep, ldir), eps=1.5):
             return False
     # 3. No collision with component bodies, pin-inclusive bboxes (G_SCH9), or labels
     for ref, (cx, cy, rot) in draft.places.items():
@@ -949,7 +1036,7 @@ def _flag_slot_clear(
             return False
         if seg_crosses_rect(wx1, wy1, wx2, wy2, fbox, margin=0.5):
             return False
-    # 4b. Never place a flag or its stub over an unwired pin's outward exit corridor (60 units)
+    # 4b. Never place a flag or its stub over an unwired pin's outward exit corridor (covering stub + label/port)
     for ref, (cx, cy, rot) in draft.places.items():
         pg = geoms[ref]
         for pn, p in pg.pins.items():
@@ -957,7 +1044,10 @@ def _flag_slot_clear(
                 continue
             pt = pg.pin_world(pn, cx, cy, rot)
             od = pg.pin_outward(pn, rot)
-            ex = (pt[0] + od[0] * 60, pt[1] + od[1] * 60)
+            tbb = est_text_bbox(0.0, 0.0, p.net, 9.0, 0.0, "LEFT_BOTTOM")
+            label_span = (tbb[2] - tbb[0]) if tbb else len(p.net) * 5.5
+            corridor_len = max(60.0, min(130.0, 30.0 + label_span + 12.0))
+            ex = (pt[0] + od[0] * corridor_len, pt[1] + od[1] * corridor_len)
             if seg_crosses_rect(pt[0], pt[1], ex[0], ex[1], fsym, margin=0.0):
                 return False
             if seg_crosses_rect(pt[0], pt[1], ex[0], ex[1], fbox, margin=0.0):
@@ -1015,6 +1105,9 @@ def _port_slot_clear(
             return False
         if rect_overlap(pbox, _port_visual_bbox(pn, qx, qy, qdir), eps=1.5):
             return False
+    for ln, lsp, lep, ldir in draft.labeled_stubs:
+        if rect_overlap(pbox, _net_label_visual_bbox(ln, lsp, lep, ldir), eps=1.5):
+            return False
     for ref, (cx, cy, rot) in draft.places.items():
         pg = geoms[ref]
         sbb = pg.sch_engine_bbox(cx, cy, rot)
@@ -1063,6 +1156,72 @@ def _port_slot_clear(
     return cost < 4000.0
 
 
+def _net_label_slot_clear(
+    draft: BlockDraft,
+    geoms: dict[str, PartGeom],
+    net: str,
+    start_pt: tuple[int | float, int | float],
+    end_pt: tuple[int | float, int | float],
+    direction: tuple[int, int],
+    path_pts: list[tuple[int | float, int | float]],
+) -> bool:
+    """Verify a short outward semantic net-label stub + text has zero collisions or foreign wire hits."""
+    px, py = float(end_pt[0]), float(end_pt[1])
+    lbox = _net_label_visual_bbox(net, start_pt, end_pt, direction)
+    for en, ex, ey, ek in draft.flags:
+        if rect_overlap(lbox, _flag_visual_bbox(en, ex, ey, ek), eps=1.5):
+            return False
+    for pn, qx, qy, _pk, qdir in draft.ports:
+        if math.hypot(qx - px, qy - py) < 9.5:
+            return False
+        if rect_overlap(lbox, _port_visual_bbox(pn, qx, qy, qdir), eps=1.5):
+            return False
+    for ln, lsp, lep, ldir in draft.labeled_stubs:
+        if math.hypot(float(lep[0]) - px, float(lep[1]) - py) < 9.5:
+            return False
+        if rect_overlap(lbox, _net_label_visual_bbox(ln, lsp, lep, ldir), eps=1.5):
+            return False
+    for ref, (cx, cy, rot) in draft.places.items():
+        pg = geoms[ref]
+        sbb = pg.sch_engine_bbox(cx, cy, rot)
+        if rect_overlap(lbox, sbb, eps=1.5):
+            return False
+        for lb in pg.label_bboxes(cx, cy, rot):
+            if rect_overlap(lbox, lb, eps=1.8):
+                return False
+    for _wn, wx1, wy1, wx2, wy2 in _wire_segments(draft):
+        if math.hypot(wx1 - px, wy1 - py) <= 1.0 or math.hypot(wx2 - px, wy2 - py) <= 1.0:
+            continue
+        if seg_crosses_rect(wx1, wy1, wx2, wy2, lbox, margin=0.5):
+            return False
+    for ref, (cx, cy, rot) in draft.places.items():
+        pg = geoms[ref]
+        for pn, p in pg.pins.items():
+            if _is_nc(p.net) or p.net == net or (ref, pn) in draft.wired_pins:
+                continue
+            pt = pg.pin_world(pn, cx, cy, rot)
+            od = pg.pin_outward(pn, rot)
+            ex = (pt[0] + od[0] * 60, pt[1] + od[1] * 60)
+            if seg_crosses_rect(pt[0], pt[1], ex[0], ex[1], lbox, margin=0.0):
+                return False
+            for a, b in zip(path_pts, path_pts[1:], strict=False):
+                if _segs_overlap_or_touch(a[0], a[1], b[0], b[1], pt[0], pt[1], ex[0], ex[1]) or _segs_properly_cross(
+                    a[0], a[1], b[0], b[1], pt[0], pt[1], ex[0], ex[1]
+                ):
+                    return False
+    hard_bodies, label_boxes, pin_zones, foreign_pts, foreign_wires = _collect_block_obstacles(
+        draft, geoms, net
+    )
+    ok, cost = _eval_path_cost(path_pts, hard_bodies, label_boxes, pin_zones, foreign_pts, foreign_wires)
+    if not ok:
+        return False
+    for a, b in zip(path_pts, path_pts[1:], strict=False):
+        for fx1, fy1, fx2, fy2 in foreign_wires:
+            if _segs_properly_cross(a[0], a[1], b[0], b[1], fx1, fy1, fx2, fy2):
+                return False
+    return cost < 4000.0
+
+
 def _attach_terminal(
     draft: BlockDraft,
     ctx: ComposeContext,
@@ -1073,18 +1232,19 @@ def _attach_terminal(
     port_kind: str = "BI",
     stub_len: int = 30,
 ) -> None:
-    """Attach a native power/GND flag or cross-sheet/cross-block OPC cleanly from `tip`."""
+    """Attach a native power/GND flag, same-sheet cross-module semantic net label, or cross-sheet OPC."""
     if _is_nc(net) or mode == "none":
         return
     grid = ctx.grid
     sx, sy = out_dir
     want_flag = mode == "flag" or (mode == "auto" and ctx.is_rail(net))
-    want_port = mode == "port" or (mode == "auto" and not want_flag and ctx.needs_port(net))
-    if want_port and ctx.is_rail(net):
+    want_label = mode == "net_label" or (mode == "auto" and not want_flag and ctx.needs_net_label(net))
+    want_port = mode == "port" or (mode == "auto" and not want_flag and not want_label and ctx.needs_port(net))
+    if (want_port or want_label) and ctx.is_rail(net):
         raise ValueError(
-            f"Rail net {net!r} must use a native POWER/GND flag, never an OPC port (G_SCH15)"
+            f"Rail net {net!r} must use a native POWER/GND flag, never an OPC port or signal label (G_SCH15)"
         )
-    if not want_flag and not want_port:
+    if not want_flag and not want_port and not want_label:
         return
 
     tx, ty = tip
@@ -1204,11 +1364,16 @@ def _attach_terminal(
                     px = _snap(tx + pdir[0] * fwd_x, grid)
                     port_cands.append(((px, py), [(tx, ty), (bx, ty), (bx, py), (px, py)], pdir))
     for (px, py), pts, cdir in port_cands:
-        if _port_slot_clear(draft, ctx.geoms, net, px, py, cdir, pts):
+        if want_label:
+            if _net_label_slot_clear(draft, ctx.geoms, net, pts[-2], pts[-1], cdir, pts):
+                draft.add_wire(net, pts)
+                draft.add_labeled_stub(net, pts[-2], pts[-1], cdir)
+                return
+        elif _port_slot_clear(draft, ctx.geoms, net, px, py, cdir, pts):
             draft.add_wire(net, pts)
             draft.add_port(net, px, py, port_kind, cdir)
             return
-    # Electrically legal fallback: pick minimum-cost candidate (avoiding pin-zone crossings & chevron hits!)
+    # Electrically legal fallback: pick minimum-cost candidate (avoiding pin-zone crossings & symbol hits!)
     hb, lb, pz, fpts_obs, fwires = _collect_block_obstacles(draft, ctx.geoms, net)
     best_clean: tuple[float, tuple[int | float, int | float], list[tuple[int | float, int | float]], tuple[int, int]] | None = None
     best_any: tuple[float, tuple[int | float, int | float], list[tuple[int | float, int | float]], tuple[int, int]] | None = None
@@ -1218,10 +1383,10 @@ def _attach_terminal(
             continue
         if best_any is None or cost_fb < best_any[0]:
             best_any = (cost_fb, (px, py), pts, cdir)
-        pchev = _port_chevron_bbox(px, py, cdir)
-        if any(seg_crosses_rect(fx1, fy1, fx2, fy2, pchev, margin=0.2) for fx1, fy1, fx2, fy2 in fwires):
+        tbox = _net_label_visual_bbox(net, pts[-2], pts[-1], cdir) if want_label else _port_chevron_bbox(px, py, cdir)
+        if any(seg_crosses_rect(fx1, fy1, fx2, fy2, tbox, margin=0.2) for fx1, fy1, fx2, fy2 in fwires):
             continue
-        if any(rect_overlap(pchev, h_body, eps=0.2) for h_body in hb):
+        if any(rect_overlap(tbox, h_body, eps=0.2) for h_body in hb):
             continue
         if best_clean is None or cost_fb < best_clean[0]:
             best_clean = (cost_fb, (px, py), pts, cdir)
@@ -1229,11 +1394,17 @@ def _attach_terminal(
     if chosen_fb is not None:
         _, (px, py), pts, cdir = chosen_fb
         draft.add_wire(net, pts)
-        draft.add_port(net, px, py, port_kind, cdir)
+        if want_label:
+            draft.add_labeled_stub(net, pts[-2], pts[-1], cdir)
+        else:
+            draft.add_port(net, px, py, port_kind, cdir)
         return
     (px, py), pts, cdir = port_cands[0]
     draft.add_wire(net, pts)
-    draft.add_port(net, px, py, port_kind, cdir)
+    if want_label:
+        draft.add_labeled_stub(net, pts[-2], pts[-1], cdir)
+    else:
+        draft.add_port(net, px, py, port_kind, cdir)
 
 
 # ---------------------------------------------------------------------------
@@ -1573,6 +1744,8 @@ def _compile_cap_comb(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
             rail_term = "flag"
         elif item.get("rail_port", False) or ctx.needs_port(rail):
             rail_term = "port"
+        elif ctx.needs_net_label(rail):
+            rail_term = "net_label"
         else:
             rail_term = "auto"
     if rail_term == "flag" or (rail_term == "auto" and ctx.is_rail(rail)):
@@ -1583,6 +1756,8 @@ def _compile_cap_comb(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
         _attach_terminal(
             draft, ctx, rail, (xs_top_s[0], y_rail), (-1, 0), mode="port", port_kind=str(item.get("rail_port_kind", "BI"))
         )
+    elif rail_term == "net_label":
+        _attach_terminal(draft, ctx, rail, (xs_top_s[0], y_rail), (-1, 0), mode="net_label")
 
     gnd_term = str(item.get("gnd_terminal", "flag" if item.get("gnd_flag", True) else "none"))
     if gnd_term == "flag" or (gnd_term == "auto" and ctx.is_rail(gnd)):
@@ -1591,6 +1766,8 @@ def _compile_cap_comb(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
         draft.add_flag(gnd, flag_x_bot, fy, ctx.rail_flag_kind(gnd))
     elif gnd_term == "port":
         _attach_terminal(draft, ctx, gnd, (xs_bot_s[0], y_gnd), (-1, 0), mode="port")
+    elif gnd_term == "net_label":
+        _attach_terminal(draft, ctx, gnd, (xs_bot_s[0], y_gnd), (-1, 0), mode="net_label")
 
     return draft
 
@@ -1701,7 +1878,9 @@ def _compile_divider(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
             end_x = _snap(start_x + sx * tap_len, grid)
         draft.add_wire(tap_net, [(start_x, y_mid), (end_x, y_mid)])
         if tap_mode != "none":
-            if tap_mode == "port" or (tap_mode == "auto" and ctx.needs_port(tap_net)):
+            if tap_mode == "net_label" or (tap_mode == "auto" and ctx.needs_net_label(tap_net)):
+                draft.add_labeled_stub(tap_net, (start_x, y_mid), (end_x, y_mid), (sx, 0))
+            elif tap_mode == "port" or (tap_mode == "auto" and ctx.needs_port(tap_net)):
                 draft.add_port(tap_net, end_x, y_mid, tap_kind, (sx, 0))
             elif tap_mode == "flag" or (tap_mode == "auto" and ctx.is_rail(tap_net)):
                 _attach_terminal(draft, ctx, tap_net, (end_x, y_mid), (sx, 0), mode="flag")
@@ -1726,6 +1905,8 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
     skip_pins = {str(p) for p in item.get("skip_pins", [])}
     skip_nets = {str(n) for n in item.get("skip_nets", [])}
     port_nets = {str(n) for n in item.get("port_nets", [])}
+    label_nets = {str(n) for n in item.get("label_nets", [])}
+    dual_side_net_labels = bool(item.get("dual_side_net_labels", ctx.dual_side_net_labels))
     pin_port_kinds = {str(k): str(v) for k, v in (item.get("pin_port_kinds") or {}).items()}
     rail_dirs = {str(k): str(v).lower() for k, v in (item.get("rail_dirs") or {}).items()}
 
@@ -1741,6 +1922,30 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
     for pn, p in pg.pins.items():
         if _is_nc(p.net) or p.net in skip_nets:
             handled_pins.add(pn)
+
+    # Detect dual-row opposite-side shared signal nets (e.g. Type-C 24P A6/B6 DP, ESD5304D I/O<->NC)
+    # so both left and right pins exit cleanly outward via short semantic net labels (ZERO wrap-around loops!).
+    opposite_side_shared_nets: set[str] = set()
+    if dual_side_net_labels:
+        left_sig_nets = {
+            pg.pins[p].net
+            for p in pg.pin_order
+            if p not in handled_pins
+            and pin_dirs[p][0] < 0
+            and not _is_nc(pg.pins[p].net)
+            and not ctx.is_rail(pg.pins[p].net)
+        }
+        right_sig_nets = {
+            pg.pins[p].net
+            for p in pg.pin_order
+            if p not in handled_pins
+            and pin_dirs[p][0] > 0
+            and not _is_nc(pg.pins[p].net)
+            and not ctx.is_rail(pg.pins[p].net)
+        }
+        opposite_side_shared_nets = left_sig_nets & right_sig_nets
+        if opposite_side_shared_nets or (len(left_sig_nets) >= 3 and len(right_sig_nets) >= 3):
+            draft.dual_side_parts.add(ref)
 
     def _resolve_att_pin(att: dict[str, Any], key: str = "pin") -> str:
         if key in att:
@@ -2130,12 +2335,11 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 fallback_bar_x: int | None = None
                 fallback_flag: tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]] | None = None
 
-                # Try preferred-direction flag placements across all cand_dx before falling back
-                # to opposite-direction or horizontal-extension placements (so explicit `rail_dirs`
-                # isn't preempted by an opposite-direction fallback at smaller cand_dx).
-                pass_modes = ("preferred", "fallback") if pref_dir in ("up", "down") else ("all",)
+                # Try clean top/bottom vertical escapes across ALL cand_dx BEFORE falling back to
+                # horizontal sideways extensions (which can intrude into sibling signal-pin zones).
+                pass_modes = ("preferred", "vertical_escape", "side_ext") if pref_dir in ("up", "down") else ("vertical_escape", "side_ext")
                 for pass_mode in pass_modes:
-                    for cand_dx in (20, 30, 40, 50, 60, 70, 80):
+                    for cand_dx in (20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 140):
                         cx_bar = _snap(x_pin + sx * cand_dx, grid)
                         if not _bar_segments_ok(cx_bar):
                             continue
@@ -2144,28 +2348,29 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                         if len(cpns) >= 2:
                             bar_prefix = [(cx_bar, y_lo), (cx_bar, y_hi)]
                         pref_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
-                        other_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
+                        vert_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
+                        side_cands: list[tuple[tuple[int | float, int | float], list[tuple[int | float, int | float]]]] = []
                         if fkind == "down" and (pref_dir == "up" or (not has_above and has_below)):
-                            target_list = pref_cands if pref_dir == "up" else other_cands
+                            target_list = pref_cands if pref_dir == "up" else vert_cands
                             for top_clr in (40, 50, 60, 70, 20, 30):
                                 fy = _ceil_grid(max(y_hi + top_clr, ic_body[3] + (30 if top_clr >= 40 else 20)), grid)
                                 for side_sign in (1, -1):
                                     fx = _snap(cx_bar + sx * side_sign * 20, grid)
                                     target_list.append(((fx, fy), [(cx_bar, y_hi), (cx_bar, fy), (fx, fy)]))
                         if fkind == "up" and (pref_dir == "down" or (not has_below and has_above)):
-                            target_list = pref_cands if pref_dir == "down" else other_cands
+                            target_list = pref_cands if pref_dir == "down" else vert_cands
                             for bot_clr in (40, 50, 60, 70, 20, 30):
                                 fy = _floor_grid(min(y_lo - bot_clr, ic_body[1] - (30 if bot_clr >= 40 else 20)), grid)
                                 for side_sign in (1, -1):
                                     fx = _snap(cx_bar + sx * side_sign * 20, grid)
                                     target_list.append(((fx, fy), [(cx_bar, y_lo), (cx_bar, fy), (fx, fy)]))
                         if (pref_dir == "up" and fkind == "up") or (fkind == "up" and not has_above and pref_dir != "down"):
-                            target_list = pref_cands if pref_dir == "up" else other_cands
+                            target_list = pref_cands if pref_dir == "up" else vert_cands
                             for step in (20, 30, 40, 50, 60):
                                 fy = _ceil_grid(max(y_hi + step, ic_body[3] + 20 if not has_above else y_hi + step), grid)
                                 target_list.append(((cx_bar, fy), [(cx_bar, y_hi), (cx_bar, fy)]))
                         if (pref_dir == "down" and fkind == "down") or (fkind == "down" and not has_below and pref_dir != "up"):
-                            target_list = pref_cands if pref_dir == "down" else other_cands
+                            target_list = pref_cands if pref_dir == "down" else vert_cands
                             for step in (20, 30, 40, 50, 60):
                                 fy = _floor_grid(min(y_lo - step, ic_body[1] - 20 if not has_below else y_lo - step), grid)
                                 target_list.append(((cx_bar, fy), [(cx_bar, y_lo), (cx_bar, fy)]))
@@ -2191,24 +2396,24 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                                 _dn_esc_cands.append(((fx, y_esc), pts))
                         if pref_dir == "up":
                             pref_cands.extend(_up_esc_cands)
-                            other_cands.extend(_dn_esc_cands)
+                            vert_cands.extend(_dn_esc_cands)
                         elif pref_dir == "down":
                             pref_cands.extend(_dn_esc_cands)
-                            other_cands.extend(_up_esc_cands)
+                            vert_cands.extend(_up_esc_cands)
                         else:
-                            other_cands.extend(_dn_esc_cands)
-                            other_cands.extend(_up_esc_cands)
+                            vert_cands.extend(_dn_esc_cands)
+                            vert_cands.extend(_up_esc_cands)
                         exit_y = y_hi if fkind == "up" else y_lo
                         dy_f = 20 if fkind == "up" else -20
                         for ext in (20, 30, 40, 60, 80, 100, 120):
                             fx = _snap(cx_bar + sx * ext, grid)
-                            other_cands.append(((fx, exit_y + dy_f), [(cx_bar, exit_y), (fx, exit_y), (fx, exit_y + dy_f)]))
-                            other_cands.append(((fx, exit_y), [(cx_bar, exit_y), (fx, exit_y)]))
+                            side_cands.append(((fx, exit_y + dy_f), [(cx_bar, exit_y), (fx, exit_y), (fx, exit_y + dy_f)]))
+                            side_cands.append(((fx, exit_y), [(cx_bar, exit_y), (fx, exit_y)]))
 
                         flag_cands = (
                             pref_cands
                             if pass_mode == "preferred"
-                            else (other_cands if pass_mode == "fallback" else [*pref_cands, *other_cands])
+                            else (vert_cands if pass_mode == "vertical_escape" else side_cands)
                         )
                         for cand in flag_cands:
                             (fx, fy), fpts = cand
@@ -2299,7 +2504,7 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
         # Remaining pins on this side (signal pins & unmerged rails)
         if sy != 0 and sx == 0:
             # Handle any remaining single-pin rails on this top/bottom edge first
-            tb_port_pins: list[str] = []
+            tb_term_pins: list[tuple[str, str]] = []
             for pn in pns_ordered:
                 if pn in used_in_rail:
                     continue
@@ -2309,25 +2514,27 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                     _attach_terminal(draft, ctx, pnet, tip, sdir, mode="flag", stub_len=stub_len)
                     draft.wired_pins.add((ref, pn))
                 elif pnet in port_nets or ctx.needs_port(pnet):
-                    tb_port_pins.append(pn)
+                    tb_term_pins.append((pn, "port"))
+                elif pnet in label_nets or ctx.needs_net_label(pnet) or pnet in opposite_side_shared_nets:
+                    tb_term_pins.append((pn, "net_label"))
 
             # Split-middle outer-to-inner staircase fanout for >= 2 top/bottom signal pins:
             # left half fans left (outermost bends earliest), right half fans right -> zero crossings!
-            if len(tb_port_pins) >= 2:
-                mid = len(tb_port_pins) // 2
-                left_grp = tb_port_pins[:mid]
-                right_grp = list(reversed(tb_port_pins[mid:]))
-                groups_dir: list[tuple[list[str], int]] = [(left_grp, -1), (right_grp, 1)]
+            if len(tb_term_pins) >= 2:
+                mid = len(tb_term_pins) // 2
+                left_grp = tb_term_pins[:mid]
+                right_grp = list(reversed(tb_term_pins[mid:]))
+                groups_dir: list[tuple[list[tuple[str, str]], int]] = [(left_grp, -1), (right_grp, 1)]
                 for grp, hdir in groups_dir:
                     if not grp:
                         continue
                     base_x = (
-                        _floor_grid(min(ic_body[0], pin_tips[grp[0]][0]) - max(20, _snap(stub_len, grid)), grid)
+                        _floor_grid(min(ic_body[0], pin_tips[grp[0][0]][0]) - max(20, _snap(stub_len, grid)), grid)
                         if hdir < 0
-                        else _ceil_grid(max(ic_body[2], pin_tips[grp[0]][0]) + max(20, _snap(stub_len, grid)), grid)
+                        else _ceil_grid(max(ic_body[2], pin_tips[grp[0][0]][0]) + max(20, _snap(stub_len, grid)), grid)
                     )
                     prev_vy: int | None = None
-                    for rank, pn in enumerate(grp):
+                    for rank, (pn, tmode) in enumerate(grp):
                         pnet = pg.pins[pn].net
                         tx, ty = pin_tips[pn]
                         pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
@@ -2342,9 +2549,17 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                                 if hdir * (px - tx) < 15:
                                     px = _snap(tx + hdir * (20 + x_shift), grid)
                                 pts_st = [(tx, ty), (tx, vy), (px, vy)]
-                                if _port_slot_clear(draft, ctx.geoms, pnet, px, vy, (hdir, 0), pts_st):
+                                slot_ok = (
+                                    _net_label_slot_clear(draft, ctx.geoms, pnet, (tx, vy), (px, vy), (hdir, 0), pts_st)
+                                    if tmode == "net_label"
+                                    else _port_slot_clear(draft, ctx.geoms, pnet, px, vy, (hdir, 0), pts_st)
+                                )
+                                if slot_ok:
                                     draft.add_wire(pnet, pts_st)
-                                    draft.add_port(pnet, px, vy, pkind, (hdir, 0))
+                                    if tmode == "net_label":
+                                        draft.add_labeled_stub(pnet, (tx, vy), (px, vy), (hdir, 0))
+                                    else:
+                                        draft.add_port(pnet, px, vy, pkind, (hdir, 0))
                                     draft.wired_pins.add((ref, pn))
                                     prev_vy = vy
                                     placed_stair = True
@@ -2357,14 +2572,17 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                                 vy = _snap(prev_vy + sy * 20, grid)
                             px = base_x if hdir * (base_x - tx) >= 20 else _snap(tx + hdir * 30, grid)
                             draft.add_wire(pnet, [(tx, ty), (tx, vy), (px, vy)])
-                            draft.add_port(pnet, px, vy, pkind, (hdir, 0))
+                            if tmode == "net_label":
+                                draft.add_labeled_stub(pnet, (tx, vy), (px, vy), (hdir, 0))
+                            else:
+                                draft.add_port(pnet, px, vy, pkind, (hdir, 0))
                             draft.wired_pins.add((ref, pn))
                             prev_vy = vy
-            elif len(tb_port_pins) == 1:
-                pn = tb_port_pins[0]
+            elif len(tb_term_pins) == 1:
+                pn, tmode = tb_term_pins[0]
                 pnet = pg.pins[pn].net
                 pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
-                _attach_terminal(draft, ctx, pnet, pin_tips[pn], sdir, mode="port", port_kind=pkind, stub_len=stub_len)
+                _attach_terminal(draft, ctx, pnet, pin_tips[pn], sdir, mode=tmode, port_kind=pkind, stub_len=stub_len)
                 draft.wired_pins.add((ref, pn))
         else:
             for pn in pns_ordered:
@@ -2378,6 +2596,9 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 elif pnet in port_nets or ctx.needs_port(pnet):
                     pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
                     _attach_terminal(draft, ctx, pnet, tip, sdir, mode="port", port_kind=pkind, stub_len=stub_len)
+                    draft.wired_pins.add((ref, pn))
+                elif pnet in label_nets or ctx.needs_net_label(pnet) or pnet in opposite_side_shared_nets:
+                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="net_label", stub_len=stub_len)
                     draft.wired_pins.add((ref, pn))
 
     return draft
@@ -2406,12 +2627,24 @@ def _compile_place(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 od = pg.pin_outward(pn, rot)
                 _attach_terminal(draft, ctx, p.net, tip, od, mode="flag")
                 draft.wired_pins.add((ref, pn))
-    if item.get("auto_ports"):
+    if item.get("auto_ports") or item.get("auto_terminals"):
         for pn, p in pg.pins.items():
             if ctx.needs_port(p.net):
                 tip = pg.pin_world(pn, cx, cy, rot)
                 od = pg.pin_outward(pn, rot)
                 _attach_terminal(draft, ctx, p.net, tip, od, mode="port")
+                draft.wired_pins.add((ref, pn))
+            elif ctx.needs_net_label(p.net):
+                tip = pg.pin_world(pn, cx, cy, rot)
+                od = pg.pin_outward(pn, rot)
+                _attach_terminal(draft, ctx, p.net, tip, od, mode="net_label")
+                draft.wired_pins.add((ref, pn))
+    if item.get("auto_net_labels"):
+        for pn, p in pg.pins.items():
+            if (ref, pn) not in draft.wired_pins and ctx.needs_net_label(p.net):
+                tip = pg.pin_world(pn, cx, cy, rot)
+                od = pg.pin_outward(pn, rot)
+                _attach_terminal(draft, ctx, p.net, tip, od, mode="net_label")
                 draft.wired_pins.add((ref, pn))
     return draft
 
@@ -2637,11 +2870,24 @@ def _canonicalize_sheet_wires(
     raw_wires: list[tuple[str, list[tuple[int | float, int | float]]]],
     sheet_pin_pts: dict[str, list[tuple[int | float, int | float]]],
     sheet_term_pts: dict[str, list[tuple[int | float, int | float]]],
+    sheet_labeled_stubs: list[
+        tuple[str, tuple[int | float, int | float], tuple[int | float, int | float], tuple[int, int]]
+    ]
+    | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge collinear segments and split every T-junction / pin / flag / port endpoint cleanly."""
+    """Merge collinear segments, split T-junctions/pins/terminals, and preserve outward labeled stub orientation."""
     h_by_net_y: dict[tuple[str, float], list[tuple[float, float]]] = defaultdict(list)
     v_by_net_x: dict[tuple[str, float], list[tuple[float, float]]] = defaultdict(list)
     nets_seen: set[str] = set()
+
+    labeled_nets: set[str] = set()
+    stub_orient: dict[tuple[str, tuple[int | float, int | float], tuple[int | float, int | float]], tuple[tuple[int | float, int | float], tuple[int | float, int | float]]] = {}
+    for snet, ssp, sep, _sdir in sheet_labeled_stubs or ():
+        labeled_nets.add(snet)
+        a = (_clean_num(ssp[0]), _clean_num(ssp[1]))
+        b = (_clean_num(sep[0]), _clean_num(sep[1]))
+        lo, hi = (a, b) if a <= b else (b, a)
+        stub_orient[(snet, lo, hi)] = (a, b)
 
     for net, pts in raw_wires:
         nets_seen.add(net)
@@ -2682,6 +2928,7 @@ def _canonicalize_sheet_wires(
         hs = merged_h.get(net, [])
         vs = merged_v.get(net, [])
         key_pts = list(sheet_pin_pts.get(net, [])) + list(sheet_term_pts.get(net, []))
+        is_labeled = net in labeled_nets
 
         h_splits: list[set[float]] = [{x1, x2} for _y, x1, x2 in hs]
         v_splits: list[set[float]] = [{y1, y2} for _x, y1, y2 in vs]
@@ -2693,7 +2940,7 @@ def _canonicalize_sheet_wires(
                     h_splits[hi].add(round(vx, 3))
                     v_splits[vi].add(round(hy, 3))
 
-        # Pins, flags, and ports landing on segments
+        # Pins, flags, ports, and labeled stub anchors landing on segments
         for px, py in key_pts:
             fpx, fpy = float(px), float(py)
             for hi, (hy, hx1, hx2) in enumerate(hs):
@@ -2704,6 +2951,8 @@ def _canonicalize_sheet_wires(
                     v_splits[vi].add(round(fpy, 3))
 
         seen_seg: set[tuple[int | float, int | float, int | float, int | float]] = set()
+        normal_segs: list[dict[str, Any]] = []
+        tail_stub_segs: list[dict[str, Any]] = []
         for (hy, _hx1, _hx2), sp in zip(hs, h_splits, strict=True):
             xs = sorted(sp)
             cy = _clean_num(hy)
@@ -2714,7 +2963,21 @@ def _canonicalize_sheet_wires(
                 k = (ca, cy, cb, cy)
                 if k not in seen_seg:
                     seen_seg.add(k)
-                    out_wires.append({"net": net, "sheet": sheet, "points": [[ca, cy], [cb, cy]], "label": False})
+                    p_lo, p_hi = (ca, cy), (cb, cy)
+                    orient = stub_orient.get((net, p_lo, p_hi))
+                    if orient is not None:
+                        tail_stub_segs.append(
+                            {
+                                "net": net,
+                                "sheet": sheet,
+                                "points": [[orient[0][0], orient[0][1]], [orient[1][0], orient[1][1]]],
+                                "label": True,
+                            }
+                        )
+                    else:
+                        normal_segs.append(
+                            {"net": net, "sheet": sheet, "points": [[ca, cy], [cb, cy]], "label": is_labeled}
+                        )
         for (vx, _vy1, _vy2), sp in zip(vs, v_splits, strict=True):
             ys = sorted(sp)
             cx = _clean_num(vx)
@@ -2725,7 +2988,24 @@ def _canonicalize_sheet_wires(
                 k = (cx, ca, cx, cb)
                 if k not in seen_seg:
                     seen_seg.add(k)
-                    out_wires.append({"net": net, "sheet": sheet, "points": [[cx, ca], [cx, cb]], "label": False})
+                    p_lo, p_hi = (cx, ca), (cx, cb)
+                    orient = stub_orient.get((net, p_lo, p_hi))
+                    if orient is not None:
+                        tail_stub_segs.append(
+                            {
+                                "net": net,
+                                "sheet": sheet,
+                                "points": [[orient[0][0], orient[0][1]], [orient[1][0], orient[1][1]]],
+                                "label": True,
+                            }
+                        )
+                    else:
+                        normal_segs.append(
+                            {"net": net, "sheet": sheet, "points": [[cx, ca], [cx, cb]], "label": is_labeled}
+                        )
+        # Emit interior segments first and labeled outward stubs LAST so EasyEDA wireBlock anchors NET labels on stubs!
+        out_wires.extend(normal_segs)
+        out_wires.extend(tail_stub_segs)
 
     return out_wires
 
@@ -3083,13 +3363,51 @@ def compose_schematic_design(
     parts = _normalize_parts(spec.get("parts") or [], strict=strict)
     part_ids = {p["id"] for p in parts}
 
-    raw_blocks = spec.get("blocks") or []
+    if spec.get("blocks") and spec.get("modules"):
+        raise ValueError("sch-compose spec must specify either 'blocks' or 'modules', not both")
+    raw_blocks = spec.get("modules") or spec.get("blocks") or []
     if not isinstance(raw_blocks, list) or not raw_blocks:
-        raise ValueError("sch-compose spec requires a non-empty 'blocks' list")
+        raise ValueError("sch-compose spec requires a non-empty 'blocks' (or 'modules') list")
     sheets = int(spec.get("sheets") or max(int(b.get("sheet", 1)) for b in raw_blocks))
     if sheets < 1:
         raise ValueError(f"sheets must be >= 1, got {sheets}")
     sheet_names = [str(s) for s in (spec.get("sheetNames") or [])]
+
+    cross_mode = str(spec.get("cross_module_mode") or "").strip().lower()
+    if cross_mode in {"net_label", "net_labels", "label", "labels"}:
+        cross_module_net_labels = True
+        explicit_force_labels = True
+    elif cross_mode in {"opc", "port", "ports"}:
+        cross_module_net_labels = False
+        explicit_force_labels = False
+    elif cross_mode:
+        raise ValueError(
+            f"Unsupported cross_module_mode {cross_mode!r}; expected 'net_label' or 'opc'"
+        )
+    elif "cross_module_net_labels" in spec:
+        cross_module_net_labels = bool(spec["cross_module_net_labels"])
+        explicit_force_labels = cross_module_net_labels
+    else:
+        cross_module_net_labels = True
+        explicit_force_labels = False
+
+    dual_side_net_labels = bool(spec.get("dual_side_net_labels", True))
+
+    def _collect_explicit_opc_hints(items: list[dict[str, Any]]) -> set[str]:
+        hints: set[str] = set()
+        for it in items:
+            hints.update(str(n) for n in (it.get("port_nets") or []))
+            hints.update(str(k) for k in (it.get("pin_port_kinds") or {}).keys())
+            if it.get("items"):
+                hints |= _collect_explicit_opc_hints(list(it["items"]))
+            if it.get("cells"):
+                hints |= _collect_explicit_opc_hints(list(it["cells"]))
+        return hints
+
+    explicit_opc_nets: set[str] = set()
+    if not explicit_force_labels:
+        for bspec in raw_blocks:
+            explicit_opc_nets |= _collect_explicit_opc_hints(list(bspec.get("items") or bspec.get("groups") or []))
 
     # Pre-scan block membership & sheet/block net maps for accurate cross-sheet/cross-block OPC detection
     block_refs_list: list[list[str]] = []
@@ -3162,6 +3480,9 @@ def compose_schematic_design(
         net_sheets=net_sheets,
         net_blocks=net_blocks,
         grid=grid,
+        cross_module_net_labels=cross_module_net_labels,
+        explicit_opc_nets=explicit_opc_nets,
+        dual_side_net_labels=dual_side_net_labels,
     )
 
     # Compile each Bento block locally
@@ -3203,9 +3524,11 @@ def compose_schematic_design(
 
         _apply_block_connects_and_extras(draft, bspec, ctx)
 
-        # Verify zero unwired non-NC pins inside this block
+        # Verify zero unwired non-NC pins inside this block.
+        # Same-sheet cross-module signal pins on placed parts automatically emit clean outward
+        # semantic net-label stubs (never piercing dashed module borders); intra-module pins
+        # still Fail-Fast if left unwired!
         unwired: list[str] = []
-        # Also mark any pin whose coordinate already sits on a wire endpoint of its own net
         net_wire_pts: dict[str, set[tuple[int | float, int | float]]] = defaultdict(set)
         for wn, wpts in draft.wires:
             for wp in wpts:
@@ -3219,6 +3542,11 @@ def compose_schematic_design(
                     continue
                 wtip = pg.pin_world(pn, cx, cy, rot)
                 if wtip in net_wire_pts.get(p.net, set()):
+                    draft.wired_pins.add((ref, pn))
+                    continue
+                if ctx.needs_net_label(p.net):
+                    od = pg.pin_outward(pn, rot)
+                    _attach_terminal(draft, ctx, p.net, wtip, od, mode="net_label")
                     draft.wired_pins.add((ref, pn))
                     continue
                 unwired.append(f"{ref}.{pn}({p.net})")
@@ -3288,6 +3616,11 @@ def compose_schematic_design(
     raw_wires_by_sheet: dict[int, list[tuple[str, list[tuple[int | float, int | float]]]]] = defaultdict(list)
     pin_pts_by_sheet: dict[int, dict[str, list[tuple[int | float, int | float]]]] = defaultdict(lambda: defaultdict(list))
     term_pts_by_sheet: dict[int, dict[str, list[tuple[int | float, int | float]]]] = defaultdict(lambda: defaultdict(list))
+    labeled_stubs_by_sheet: dict[
+        int,
+        list[tuple[str, tuple[int | float, int | float], tuple[int | float, int | float], tuple[int, int]]],
+    ] = defaultdict(list)
+    dual_side_decoupled_parts: set[str] = set()
 
     for draft in sorted(all_drafts, key=lambda d: d.block_idx):
         b_entry: dict[str, Any] = {
@@ -3298,6 +3631,7 @@ def compose_schematic_design(
         if draft.desc:
             b_entry["desc"] = draft.desc
         blocks_out.append(b_entry)
+        dual_side_decoupled_parts |= draft.dual_side_parts
         for ref in draft.part_refs:
             cx, cy, rot = draft.places[ref]
             place_out[ref] = [cx, cy, rot]
@@ -3320,6 +3654,10 @@ def compose_schematic_design(
                 }
             )
             term_pts_by_sheet[draft.sheet][pnet].append((px, py))
+        for lnet, lsp, lep, ldir in draft.labeled_stubs:
+            labeled_stubs_by_sheet[draft.sheet].append((lnet, lsp, lep, ldir))
+            term_pts_by_sheet[draft.sheet][lnet].append(lsp)
+            term_pts_by_sheet[draft.sheet][lnet].append(lep)
 
     for s_no in range(1, sheets + 1):
         wires_out.extend(
@@ -3328,6 +3666,7 @@ def compose_schematic_design(
                 raw_wires_by_sheet.get(s_no, []),
                 pin_pts_by_sheet.get(s_no, {}),
                 term_pts_by_sheet.get(s_no, {}),
+                labeled_stubs_by_sheet.get(s_no, []),
             )
         )
 
@@ -3363,6 +3702,8 @@ def compose_schematic_design(
     if spec.get("pcb"):
         design["pcb"] = copy.deepcopy(spec["pcb"])
 
+    total_labeled_stubs = sum(len(v) for v in labeled_stubs_by_sheet.values())
+    cross_module_nets = sorted(n for n in all_nets if ctx.is_cross_module_same_sheet(n) and not ctx.is_rail(n))
     stats = {
         "sheets": sheets,
         "blocks": len(blocks_out),
@@ -3370,6 +3711,10 @@ def compose_schematic_design(
         "wire_segments": len(wires_out),
         "flags": len(flags_out),
         "ports": len(ports_out),
+        "labeled_stubs": total_labeled_stubs,
+        "cross_module_net_labels": cross_module_net_labels,
+        "cross_module_nets": cross_module_nets,
+        "dual_side_decoupled_parts": sorted(dual_side_decoupled_parts),
         "gnd_rails": sorted(gnd_rails),
         "power_rails": sorted(power_rails),
         "micro_stubs": 0,

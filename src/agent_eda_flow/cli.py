@@ -562,11 +562,12 @@ def main(argv: list[str] | None = None) -> int:
     p_copn.add_argument("--doc", choices=["pcb", "sch", "none"], default="pcb", help="Initial document tab to focus inside the opened window")
     p_copn.add_argument("--json", action="store_true")
 
-    p_saud = sub.add_parser("sch-audit", help="[RECOMMENDED] Schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, Bento overflow, title-block keepout, symbol/port/flag collisions, off-sheet #D60000 panel)")
+    p_saud = sub.add_parser("sch-audit", help="[RECOMMENDED] Schematic canvas visual & structural auditor (>>- OPC vs NetPort, text collision, wire-through-text, Bento overflow, title-block keepout, symbol/port/flag collisions, G_SCH18 module-border piercing, G_SCH19 crossing & wrap-loop clutter, off-sheet #D60000 panel)")
     p_saud.add_argument("--path", required=True, help="Path to .eprj3 folder or .epro2 archive")
     p_saud.add_argument("--strict-opc", action="store_true", help="Fail if pentagon NetPorts are used instead of >>- Off-Page-Connectors")
     p_saud.add_argument("--require-panel", action="store_true", help="Fail if right-side off-sheet #D60000 PCB layout callout panel is missing")
     p_saud.add_argument("--strict-visual", action="store_true", help="Hard-fail on ANY text overlap, wire-through-text hit, or power/GND flag collision (required before schematic delivery)")
+    p_saud.add_argument("--strict-craftsmanship", action="store_true", help="Escalate G_SCH18 (wire piercing dashed module border) and G_SCH19 (excessive non-junction crossings or >=3-layer component wrap-around loops) from warnings to hard errors")
     p_saud.add_argument("--json", action="store_true")
 
     p_spnl = sub.add_parser("sch-panel", help="Synthesize right-side off-sheet (x = sheet_w + 60) #000000 dashed + #D60000 bold-red PCB layout guidance panels")
@@ -1319,6 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_opc=args.strict_opc,
             require_offsheet_panel=args.require_panel,
             strict_visual=args.strict_visual,
+            strict_craftsmanship=args.strict_craftsmanship,
         )
         print(json.dumps(sa_res, ensure_ascii=False, indent=2))
         return 0 if sa_res["passed"] else 2

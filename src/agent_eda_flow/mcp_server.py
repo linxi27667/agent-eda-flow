@@ -123,7 +123,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_sch_compose",
-        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: 0-token deterministic schematic subcircuit layout ruler. Compiles an explicit sch-compose/v1 spec (parts, Bento blocks, series_chain/cap_comb/divider/ic_fanout/cell_row/place/connect primitives) via two-pass real --geometry pin queries into grid-10 draw-sch JSON, with optional fresh build + strict canvas audit.",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: 0-token deterministic schematic subcircuit layout ruler. Compiles an explicit sch-compose/v1 spec (parts, Bento blocks/modules, cross_module_net_labels, dual-side connector fanout, series_chain/cap_comb/divider/ic_fanout/cell_row/place/connect primitives) via two-pass real --geometry pin queries into grid-10 draw-sch JSON, with optional fresh build + strict canvas audit.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -734,7 +734,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_sch_audit",
-        "description": "9-gate schematic canvas visual & structural auditor on .eprj3 / .epro2 (>>- OPC vs NetPort, text collision, wire-through-label, LEFT_TOP drift, Bento overflow, symbol/port/flag collisions, delivery_ready gate, off-sheet #D60000 panel).",
+        "description": "19-gate schematic canvas visual, structural & craftsmanship auditor on .eprj3 / .epro2 (>>- OPC vs NetPort, text collision, wire-through-label, LEFT_TOP drift, Bento overflow, symbol/port/flag collisions, G_SCH18 dashed module-border wire piercing, G_SCH19 non-junction crossings & >=3-layer wrap-around loops, delivery_ready gate, off-sheet #D60000 panel).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -742,6 +742,7 @@ TOOLS: list[dict[str, Any]] = [
                 "strict_opc": {"type": "boolean"},
                 "require_offsheet_panel": {"type": "boolean"},
                 "strict_visual": {"type": "boolean"},
+                "strict_craftsmanship": {"type": "boolean"},
             },
             "required": ["project_path"],
         },
@@ -1290,6 +1291,7 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             strict_opc=bool(args.get("strict_opc", False)),
             require_offsheet_panel=bool(args.get("require_offsheet_panel", False)),
             strict_visual=bool(args.get("strict_visual", False)),
+            strict_craftsmanship=bool(args.get("strict_craftsmanship", False)),
         )
     if name == "eda_sch_panel":
         op = Path(args["out_path"]) if args.get("out_path") else None

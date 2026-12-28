@@ -28,21 +28,22 @@ python -m agent_eda_flow.cli sch-audit --path "$work/s1" --strict-opc --strict-v
 
 ## 原理图风格与实际动作
 
-优先看用户认可的整页和一处放大图，沿用分区、线序、标注与密度。按实际电路左进右出。串联件直接放在通路上，保护、滤波与上拉靠近作用点，电源和信号分区。默认紧凑中文 `carbon-a4` 视觉风格，1170×825、黑色 `SHORT_DASH`、分区留 10 个图纸单位。大封装物理超幅才用 A3。多排退耦错开旗标，两脚测试排针取 0° 左出，直穿 ESD 保持连续，密脚 IC 远端合并电源干道。
+优先看用户认可的整页和一处放大图，沿用分区、线序、标注与密度。按实际电路左进右出。串联件直接放在通路上，保护、滤波与上拉靠近作用点，电源和信号分区。默认紧凑中文 `carbon-a4` 视觉风格，1170×825、黑色 `SHORT_DASH`、分区留 10 个图纸单位。大封装物理超幅才用 A3。多排退耦错开旗标，两脚测试排针取 0° 左出，密脚 IC 远端合并电源干道。**模块化边界与走线清爽度铁律（`G_SCH18` / `G_SCH19`）**：① **同框短实连、跨框语义标签不穿墙**：同一黑色 `SHORT_DASH` 功能分区框内用短直正交实导线直接相连；**严禁拉长绿线穿透黑色虚线框边界**（含左框穿右框、下框穿顶框或横穿无关中间框），同信号链优先合并进同一框，跨模块信号必须在两端引脚外侧引出整洁短线（20–30 单位）+ 语义网络标签解耦；② **连接器与穿通型 ESD 禁绕背画大绿环**：对 Type-C 24P / HDMI 等左右双排连接器与 `ESD5304D` 等穿通型 ESD，严禁围绕器件上下左右画 `>= 3` 层同心大绿环或制造单页 `> 12` 次无节点十字交叉，应通过顺引脚排序、符号镜像或左右分侧短线语义标签独立出签。
 
 | 操作 | 显式输入 |
 | --- | --- |
 | 选件 | `parts[].id/symbol/footprint/mpn/lcsc/value/pins`。**能联真机时，所有芯片、LDO、隔离电源、光耦、连接器、二极管、保险丝、按键开关优先用 `ic` + `lcsc` + `--live` 拉取立创官方 `SYS_LIB` 标准化符号与真封装**；离线无客户端时，2 脚分立器件须用内置标准图形预设（`RES`/`CAP`/`IND`/`DIODE`/`LED`/`FUSE`/`SWITCH`/`TEST_POINT`），自定义多脚块也绝不允许隐藏引脚号/引脚名的无字空白红框（受 `G_SCH17` 与 `sch-compose` 严格模式硬拦）。缺库时说明缺口，禁造引脚与假 `C99*` 编号。 |
 | 位置与转角 | `sch.place[位号] = [x,y,逆时针角度]`，90° 整倍数。左下原点，Y 向上，1 图纸单位为 10 mil。先用 `--geometry` 看本地 `at` 和绝对 `sheetAt`。 |
 | 分页与框 | `sheets` 为页数，`sheetNames` 为中文页名，`blocks[].sheet` 从 1 起。按块序号填 `sch.frames` 的左下和右上边界。标题默认下移 14，可设 `frame.zoneTitleInset`。 |
-| 导线 | `sch.wires[]` 填 `net`、正交 `points`，多页写明 `sheet`。每个接点、脚尖和 T 结都要显式分段。整 10 格点对齐（禁 `<=2.5` 单位微短断头线），同页关联器件必须用实导线直连，**禁止用同页 OPC 断线贴纸（`G_SCH14`）或裸 `RES`/`CAP`/`IND` 占位值（`G_SCH16`）冒充完整原理图**。 |
-| 端口与旗标 | `sch.ports[]` 填 `net, sheet, at, kind, direction`，**仅用于真正的跨页信号**；左侧端口本体朝外用 `[-1,0]`，右侧用 `[1,0]`；`kind` 另选 IN/OUT/BI。所有地网（`GND`/`GND_ISO` 等）与电源轨必须用原生 `sch.flags[]` 的 up/down 旗标符号，**禁止用 OPC 冒充接地/供电符号（`G_SCH15`）**。热点落在线端。 |
+| 导线 | `sch.wires[]` 填 `net`、正交 `points`，多页写明 `sheet`。每个接点、脚尖和 T 结都要显式分段。整 10 格点对齐（禁 `<=2.5` 单位微短断头线），**同模块分区框内关联器件必须用短直实导线直连，跨黑色 `SHORT_DASH` 模块框严禁长绿线穿墙（`G_SCH18`），改用两端引脚外侧 20–30 单位短线 + `label: true` 语义网络标签解耦**；左右双排连接器与穿通 ESD 左右分侧短线出签、零绕背大绿环（`G_SCH19`）。**禁止用同框 OPC 断线贴纸（`G_SCH14`）或裸 `RES`/`CAP`/`IND` 占位值（`G_SCH16`）冒充完整原理图**。 |
+| 端口与旗标 | `sch.ports[]` 填 `net, sheet, at, kind, direction`，**仅用于真正的跨页信号**；左侧端口本体朝外用 `[-1,0]`，右侧用 `[1,0]`；`kind` 另选 IN/OUT/BI。同页跨模块信号优先用短线语义网络标签（`label: true`），不滥用 `>>-` OPC。所有地网（`GND`/`GND_ISO` 等）与电源轨必须用原生 `sch.flags[]` 的 up/down 旗标符号，**禁止用 OPC 冒充接地/供电符号（`G_SCH15`）**。热点落在线端。 |
 
 ### 0-Token 原理图确定性排布尺子（`sch-compose` / `eda_sch_compose`）
 
 当多页工业板包含大量串联链、退耦梳、分压网络与多脚 IC 外围时，不必手工反复试算上百组坐标。可使用 `agent-eda sch-compose`（MCP 工具 `eda_sch_compose`）作为与 `draw-sch` 协作的**确定性坐标排布尺子**——它**绝非黑盒自动设计器**，不选料、不造脚、不改网名，只严格按 Agent 在 `agent-eda-flow/sch-compose/v1` JSON 中显式声明的器件清单、分页 Bento 子框与子电路图元，通过两遍真实 `draw-sch --geometry` 引脚尖查询，一次输出整 10 格点对齐、T 结拆段、避让 A4/A3 标题栏、原生 `POWER`/`GND` 旗标与真实可见参数值的标准 `draw-sch` JSON（`--emit-design` 可随时审查或手改微调，传 `--out` 同步建图并跑 `sch-audit --strict-opc --strict-visual`）：
 
-- 支持的子电路图元：`series_chain`（水平串联链+竖直旁路）、`cap_comb` / `shunt_array`（退耦电容梳）、`divider`（竖直分压/按键上拉/LED 串接+可选并联滤波电容）、`ic_fanout`（多脚 IC 真实几何外引+局部 `bridge`/`series`/`shunt`/`pull` 附挂件+同侧电源合并）、`cell_row` / `cell_grid`（多通道规则克隆行/网格）、`place` + `connect` / `wires` / `flags` / `ports`（显式摆位与避障正交格点连线）。
+- 支持的子电路图元：`series_chain`（水平串联链+竖直旁路）、`cap_comb` / `shunt_array`（退耦电容梳）、`divider`（竖直分压/按键上拉/LED 串接+可选并联滤波电容）、`ic_fanout`（多脚 IC 真实几何外引+局部 `bridge`/`series`/`shunt`/`pull` 附挂件+同侧电源合并+左右双排连接器/穿通 ESD 分侧短线出签 `dual_side_net_labels: true` 零绕环）、`cell_row` / `cell_grid`（多通道规则克隆行/网格）、`place` + `connect` / `wires` / `flags` / `ports`（显式摆位与避障正交格点连线）。
+- **模块化边界自动解耦**：支持 `modules`（与 `blocks` 等价）声明黑色 `SHORT_DASH` 功能分区框，默认启用 `cross_module_net_labels: true`（可显式设 `cross_module_mode: "net_label" | "opc"`）——**同模块框内强制短直实导线相连，跨模块框边界自动在两端引脚外侧引出 20–30 单位整洁短线 + 清晰 `NET` 语义标签（零穿墙线 `G_SCH18 = 0`），跨页信号自动升格为 `>>-` OPC，电源/地永远用原生旗标**。验收时可追加 `sch-audit --strict-opc --strict-visual --strict-craftsmanship` 一次核验 `G_SCH1..G_SCH19`。
 
 ```powershell
 python -m agent_eda_flow.cli sch-compose --spec board_compose.json --emit-design board_design.json --out "$work/s1" --json

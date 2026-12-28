@@ -370,6 +370,9 @@ class ParsedSchSheet:
     texts: list[SchLabelItem]
     attr_labels: list[SchLabelItem]
     title_block_bbox: tuple[float, float, float, float] | None = None
+    wire_net_names: dict[str, str] = field(default_factory=dict)
+    poly_rects: list[SchRectItem] = field(default_factory=list)
+    junctions: set[tuple[int, int]] = field(default_factory=set)
 
 
 def _classify_special_symbol(sym_doc: RawDoc | None, dev_meta: dict[str, str], gnn: str) -> str:
@@ -443,6 +446,119 @@ def _extract_symbol_body_rects_and_flag_kinds(
     return body_rects, special_bboxes, flag_kinds
 
 
+def _parse_poly_points(body: dict[str, Any]) -> list[tuple[float, float]]:
+    """Extract ordered (x, y) vertices from an EasyEDA V4 POLY record body."""
+    raw = body.get("polygon") or body.get("points") or body.get("path") or body.get("coords")
+    pts: list[tuple[float, float]] = []
+    if isinstance(raw, list) and raw:
+        if all(isinstance(v, (int, float)) for v in raw) and len(raw) >= 8:
+            for i in range(0, len(raw) - 1, 2):
+                pts.append((float(raw[i]), float(raw[i + 1])))
+        elif all(isinstance(v, (list, tuple)) and len(v) >= 2 for v in raw):
+            for v in raw:
+                if isinstance(v[0], (int, float)) and isinstance(v[1], (int, float)):
+                    pts.append((float(v[0]), float(v[1])))
+        elif all(isinstance(v, dict) and "x" in v and "y" in v for v in raw):
+            for v in raw:
+                pts.append((float(v["x"]), float(v["y"])))
+    elif isinstance(raw, str):
+        nums = [float(m) for m in re.findall(r"-?\d+(?:\.\d+)?", raw)]
+        for i in range(0, len(nums) - 1, 2):
+            pts.append((nums[i], nums[i + 1]))
+    return pts
+
+
+def _poly_as_axis_aligned_rect(rid: str, body: dict[str, Any]) -> SchRectItem | None:
+    """Convert a closed 4-edge axis-aligned rectangular POLY into a SchRectItem."""
+    pts = _parse_poly_points(body)
+    if len(pts) < 4:
+        return None
+    # Remove duplicate consecutive points and closing duplicate if present
+    clean: list[tuple[float, float]] = []
+    for px, py in pts:
+        if not clean or abs(clean[-1][0] - px) > 1e-3 or abs(clean[-1][1] - py) > 1e-3:
+            clean.append((px, py))
+    closed = False
+    if len(clean) >= 5 and abs(clean[0][0] - clean[-1][0]) <= 1.0 and abs(clean[0][1] - clean[-1][1]) <= 1.0:
+        clean = clean[:-1]
+        closed = True
+    elif bool(body.get("closed")) or bool(body.get("isClosed")):
+        closed = True
+    if len(clean) != 4:
+        return None
+    # Verify all 4 edges are axis-aligned and form a closed rectangle
+    edges = [(clean[i], clean[(i + 1) % 4]) for i in range(4)]
+    for (ax, ay), (bx, by) in edges:
+        if abs(ax - bx) > 1.0 and abs(ay - by) > 1.0:
+            return None
+    xs = [p[0] for p in clean]
+    ys = [p[1] for p in clean]
+    x1, x2 = min(xs), max(xs)
+    y1, y2 = min(ys), max(ys)
+    if x2 - x1 < 10.0 or y2 - y1 < 10.0:
+        return None
+    if not closed:
+        # Four axis-aligned corners matching the 4 corners of (x1,y1)-(x2,y2) still define a rectangle
+        corners = {(round(x1), round(y1)), (round(x2), round(y1)), (round(x2), round(y2)), (round(x1), round(y2))}
+        got = {(round(px), round(py)) for px, py in clean}
+        if got != corners:
+            return None
+    return SchRectItem(
+        rect_id=rid,
+        x1=x1,
+        y1=y1,
+        x2=x2,
+        y2=y2,
+        stroke_color=str(body.get("strokeColor") or "#000000"),
+        stroke_style=str(body.get("strokeStyle") or "SOLID"),
+        stroke_width=float(body.get("strokeWidth") or 1.0),
+    )
+
+
+def _dashed_lines_to_rects(
+    graphic_lines: list[tuple[str, float, float, float, float, str, str, float]],
+) -> list[SchRectItem]:
+    """Detect axis-aligned rectangles drawn as 4 individual dashed graphic LINE segments."""
+    if len(graphic_lines) < 4:
+        return []
+    h_lines: list[tuple[str, float, float, float, str, str, float]] = []
+    v_lines: list[tuple[str, float, float, float, str, str, float]] = []
+    for rid, x1, y1, x2, y2, col, st, sw in graphic_lines:
+        if abs(y1 - y2) <= 1.0 and abs(x2 - x1) >= 40.0:
+            h_lines.append((rid, 0.5 * (y1 + y2), min(x1, x2), max(x1, x2), col, st, sw))
+        elif abs(x1 - x2) <= 1.0 and abs(y2 - y1) >= 40.0:
+            v_lines.append((rid, 0.5 * (x1 + x2), min(y1, y2), max(y1, y2), col, st, sw))
+    found: list[SchRectItem] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for i in range(len(h_lines)):
+        rid_a, ya, xa1, xa2, col, st, sw = h_lines[i]
+        for j in range(i + 1, len(h_lines)):
+            _rid_b, yb, xb1, xb2, _cb, _sb, _swb = h_lines[j]
+            if abs(xa1 - xb1) > 2.0 or abs(xa2 - xb2) > 2.0 or abs(ya - yb) < 40.0:
+                continue
+            y1, y2 = min(ya, yb), max(ya, yb)
+            x1, x2 = 0.5 * (xa1 + xb1), 0.5 * (xa2 + xb2)
+            has_left = any(abs(vx - x1) <= 2.0 and abs(vy1 - y1) <= 2.0 and abs(vy2 - y2) <= 2.0 for _, vx, vy1, vy2, _, _, _ in v_lines)
+            has_right = any(abs(vx - x2) <= 2.0 and abs(vy1 - y1) <= 2.0 and abs(vy2 - y2) <= 2.0 for _, vx, vy1, vy2, _, _, _ in v_lines)
+            if has_left and has_right:
+                key = (round(x1), round(y1), round(x2), round(y2))
+                if key not in seen:
+                    seen.add(key)
+                    found.append(
+                        SchRectItem(
+                            rect_id=f"poly_{rid_a}",
+                            x1=x1,
+                            y1=y1,
+                            x2=x2,
+                            y2=y2,
+                            stroke_color=col,
+                            stroke_style=st,
+                            stroke_width=sw,
+                        )
+                    )
+    return found
+
+
 def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
     """Reconstruct all `SCH_PAGE` sheets from loaded `.eprj3` or `.epro2` V4 documents."""
     dev_lookup = _build_device_lookup(docs)
@@ -463,9 +579,14 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
 
         comps_raw: dict[str, dict[str, Any]] = {}
         attrs_by_parent: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        wire_ids: set[str] = {rid for rid, (_t, rt, _b) in sdoc.records.items() if rt == "WIRE"}
         wires: list[tuple[str, float, float, float, float]] = []
+        graphic_dashed_lines: list[tuple[str, float, float, float, float, str, str, float]] = []
         rects: list[SchRectItem] = []
+        poly_rects: list[SchRectItem] = []
         texts: list[SchLabelItem] = []
+        junctions: set[tuple[int, int]] = set()
+        netlabel_attrs: list[tuple[float, float, str]] = []
 
         for rid, (_t, rtype, body) in sdoc.records.items():
             if rtype == "COMPONENT":
@@ -474,16 +595,36 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                 pid = str(body.get("parentId") or "")
                 if pid:
                     attrs_by_parent.setdefault(pid, []).append((rid, body))
+                if str(body.get("key") or "") == "_NETLABEL_" and body.get("value"):
+                    if body.get("x") is not None and body.get("y") is not None:
+                        netlabel_attrs.append(
+                            (float(body.get("x") or 0.0), float(body.get("y") or 0.0), str(body.get("value")).strip())
+                        )
+            elif rtype == "JUNCTION":
+                if body.get("x") is not None and body.get("y") is not None:
+                    junctions.add((round(float(body.get("x") or 0.0)), round(float(body.get("y") or 0.0))))
             elif rtype == "LINE":
-                wires.append(
-                    (
-                        str(body.get("lineGroup") or rid),
-                        float(body.get("startX") or 0.0),
-                        float(body.get("startY") or 0.0),
-                        float(body.get("endX") or 0.0),
-                        float(body.get("endY") or 0.0),
+                lg_raw = str(body.get("lineGroup") or "")
+                st_raw = str(body.get("strokeStyle") or "").strip().upper()
+                sx1 = float(body.get("startX") or 0.0)
+                sy1 = float(body.get("startY") or 0.0)
+                sx2 = float(body.get("endX") or 0.0)
+                sy2 = float(body.get("endY") or 0.0)
+                if lg_raw not in wire_ids and st_raw in {"SHORT_DASH", "LONG_DASH", "DASH", "DOT_DASH", "DOT", "DASHED"}:
+                    graphic_dashed_lines.append(
+                        (
+                            rid,
+                            sx1,
+                            sy1,
+                            sx2,
+                            sy2,
+                            str(body.get("strokeColor") or "#000000"),
+                            st_raw,
+                            float(body.get("strokeWidth") or 1.0),
+                        )
                     )
-                )
+                else:
+                    wires.append((lg_raw or rid, sx1, sy1, sx2, sy2))
             elif rtype == "RECT":
                 x1 = float(body.get("dotX1") or 0.0)
                 y1 = float(body.get("dotY1") or 0.0)
@@ -501,6 +642,10 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                         stroke_width=float(body.get("strokeWidth") or 1.0),
                     )
                 )
+            elif rtype == "POLY":
+                pr = _poly_as_axis_aligned_rect(rid, body)
+                if pr is not None:
+                    poly_rects.append(pr)
             elif rtype == "TEXT":
                 val = str(body.get("value") or "")
                 tx = float(body.get("x") or 0.0)
@@ -717,6 +862,53 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                         )
                     )
 
+        if graphic_dashed_lines:
+            poly_rects.extend(_dashed_lines_to_rects(graphic_dashed_lines))
+
+        wire_net_names: dict[str, str] = {}
+        for wid in wire_ids:
+            best_net = ""
+            best_prio = -1
+            for _aid, abody in attrs_by_parent.get(wid, []):
+                akey = str(abody.get("key") or "")
+                aval = str(abody.get("value") or "").strip()
+                if not aval:
+                    continue
+                if akey in {"NET", "Name"} and best_prio < 2:
+                    best_net, best_prio = aval, 2
+                elif akey == "AgentEDA Net" and best_prio < 1:
+                    best_net, best_prio = aval, 1
+            if best_net:
+                wire_net_names[wid] = best_net
+
+        if netlabel_attrs and wires:
+            for nx, ny, nval in netlabel_attrs:
+                for lg, x1, y1, x2, y2 in wires:
+                    if lg in wire_net_names:
+                        continue
+                    if (abs(y1 - y2) <= 0.1 and abs(ny - y1) <= 1.0 and min(x1, x2) - 1.0 <= nx <= max(x1, x2) + 1.0) or (
+                        abs(x1 - x2) <= 0.1 and abs(nx - x1) <= 1.0 and min(y1, y2) - 1.0 <= ny <= max(y1, y2) + 1.0
+                    ):
+                        wire_net_names[lg] = nval
+                        break
+
+        # Fallback: associate unnamed wire lineGroups with any touching power/OPC terminal
+        term_pts = [
+            (c.x, c.y, c.value)
+            for c in comp_items
+            if c.kind in {"power", "opc", "netport"} and c.value
+        ]
+        if term_pts and wires:
+            for lg, x1, y1, x2, y2 in wires:
+                if lg in wire_net_names:
+                    continue
+                for tx, ty, tval in term_pts:
+                    if (abs(y1 - y2) <= 0.1 and abs(ty - y1) <= 1.0 and min(x1, x2) - 1.0 <= tx <= max(x1, x2) + 1.0) or (
+                        abs(x1 - x2) <= 0.1 and abs(tx - x1) <= 1.0 and min(y1, y2) - 1.0 <= ty <= max(y1, y2) + 1.0
+                    ):
+                        wire_net_names[lg] = tval
+                        break
+
         sheets.append(
             ParsedSchSheet(
                 uuid=sdoc.uuid,
@@ -732,6 +924,9 @@ def parse_schematics_from_docs(docs: list[RawDoc]) -> list[ParsedSchSheet]:
                 texts=texts,
                 attr_labels=attr_labels,
                 title_block_bbox=title_block_bbox,
+                wire_net_names=wire_net_names,
+                poly_rects=poly_rects,
+                junctions=junctions,
             )
         )
     return sheets
@@ -1330,20 +1525,398 @@ def _count_direct_part_wire_links(sh: ParsedSchSheet) -> tuple[int, int]:
     return direct_part_links, stub_wires
 
 
+_DASHED_STROKE_STYLES = frozenset(
+    {"SHORT_DASH", "LONG_DASH", "DASH", "DOT_DASH", "DOT", "DASHED"}
+)
+
+
+def _is_dashed_stroke(style: str | None) -> bool:
+    return str(style or "").strip().upper() in _DASHED_STROKE_STYLES
+
+
+def _is_dark_neutral_stroke(color: str | None) -> bool:
+    """Return True for black/dark-neutral module partition strokes; reject red/blue layout panels."""
+    raw = str(color or "").strip()
+    if not raw or raw.lower() in {"none", "null", "black"}:
+        return True
+    m = re.fullmatch(r"#([0-9a-fA-F]{6})", raw)
+    if m:
+        hx = m.group(1)
+        r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        return max(r, g, b) <= 125 and (max(r, g, b) - min(r, g, b)) <= 45
+    m3 = re.fullmatch(r"#([0-9a-fA-F]{3})", raw)
+    if m3:
+        hx = m3.group(1)
+        r, g, b = int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16)
+        return max(r, g, b) <= 125 and (max(r, g, b) - min(r, g, b)) <= 45
+    return False
+
+
+def _extract_module_boxes(sh: ParsedSchSheet) -> list[tuple[SchRectItem, str]]:
+    """Identify functional black/dark dashed module boxes (RECT or 4-edge POLY), excluding outer border & colored/off-sheet panels."""
+    candidates: list[SchRectItem] = []
+    seen_keys: set[tuple[int, int, int, int]] = set()
+    for r in (*sh.rects, *sh.poly_rects):
+        if r.x2 > sh.width + 25.0 or r.x1 >= sh.width - 10.0:
+            continue
+        if not _is_dashed_stroke(r.stroke_style) or not _is_dark_neutral_stroke(r.stroke_color):
+            continue
+        if r.x1 <= 15.0 and r.x2 >= sh.width - 15.0 and r.y1 <= 15.0 and r.y2 >= sh.height - 15.0:
+            continue
+        if (r.x2 - r.x1) < 40.0 or (r.y2 - r.y1) < 40.0:
+            continue
+        key = (round(r.x1 / 2.0), round(r.y1 / 2.0), round(r.x2 / 2.0), round(r.y2 / 2.0))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        candidates.append(r)
+
+    out: list[tuple[SchRectItem, str]] = []
+    for fr in candidates:
+        enclosed_texts = [
+            t
+            for t in sh.texts
+            if fr.x1 - 5.0 <= t.x <= fr.x2 + 5.0 and fr.y1 - 5.0 <= t.y <= fr.y2 + 5.0 and t.text.strip()
+        ]
+        # Exclude any off-sheet/PCB layout callout box placed inside/near right margin
+        if any(OFFSHEET_TAG in t.text for t in enclosed_texts):
+            continue
+        purple_headers = [t for t in enclosed_texts if t.color.upper() == "#AA00AA"]
+        if purple_headers:
+            title_item = max(purple_headers, key=lambda t: (t.y, t.font_size, -t.x))
+            box_title = title_item.text.strip()
+        elif enclosed_texts:
+            upper_texts = [t for t in enclosed_texts if t.y >= fr.y1 + 0.55 * (fr.y2 - fr.y1)]
+            pool = upper_texts or enclosed_texts
+            title_item = max(pool, key=lambda t: (t.bold, t.font_size, t.y, -t.x))
+            box_title = title_item.text.strip()
+        else:
+            box_title = f"Box({fr.x1:.0f},{fr.y1:.0f},{fr.x2:.0f},{fr.y2:.0f})"
+        out.append((fr, box_title))
+    return out
+
+
+def _seg_intersect_pt(
+    ax1: float, ay1: float, ax2: float, ay2: float,
+    bx1: float, by1: float, bx2: float, by2: float,
+) -> tuple[float, float] | None:
+    """Return strict interior intersection point of segment A and segment B, or None."""
+    dax, day = ax2 - ax1, ay2 - ay1
+    dbx, dby = bx2 - bx1, by2 - by1
+    denom = dax * dby - day * dbx
+    if abs(denom) < 1e-6:
+        return None
+    t = ((bx1 - ax1) * dby - (by1 - ay1) * dbx) / denom
+    u = ((bx1 - ax1) * day - (by1 - ay1) * dax) / denom
+    if 0.0 < t < 1.0 and 0.0 < u < 1.0:
+        ix = ax1 + t * dax
+        iy = ay1 + t * day
+        # Require at least 1.0 sheet unit away from endpoints on both segments
+        if (
+            math.hypot(ix - ax1, iy - ay1) > 1.0
+            and math.hypot(ix - ax2, iy - ay2) > 1.0
+            and math.hypot(ix - bx1, iy - by1) > 1.0
+            and math.hypot(ix - bx2, iy - by2) > 1.0
+        ):
+            return (round(ix, 2), round(iy, 2))
+    return None
+
+
+def _audit_wire_module_border_piercing(
+    sh: ParsedSchSheet,
+    module_boxes: list[tuple[SchRectItem, str]],
+) -> list[dict[str, Any]]:
+    """G_SCH18: Detect electrical wires piercing black dashed functional module box borders."""
+    if not module_boxes or not sh.wires:
+        return []
+
+    lg_segs: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+    lg_total_len: dict[str, float] = defaultdict(float)
+    for lg, x1, y1, x2, y2 in sh.wires:
+        seg_len = math.hypot(x2 - x1, y2 - y1)
+        if seg_len < 0.1:
+            continue
+        lg_segs[lg].append((x1, y1, x2, y2))
+        lg_total_len[lg] += seg_len
+
+    suggestion = "若属同一信号链请合并进同一分区框；若属跨模块信号请改用同页语义网络标签解耦"
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, int, int]] = set()
+
+    for fr, box_title in module_boxes:
+        box_rect = [round(fr.x1, 1), round(fr.y1, 1), round(fr.x2, 1), round(fr.y2, 1)]
+        edges = (
+            ("left", fr.x1, fr.y1, fr.x1, fr.y2),
+            ("right", fr.x2, fr.y1, fr.x2, fr.y2),
+            ("bottom", fr.x1, fr.y1, fr.x2, fr.y1),
+            ("top", fr.x1, fr.y2, fr.x2, fr.y2),
+        )
+        for lg, segs in lg_segs.items():
+            net_name = sh.wire_net_names.get(lg) or lg[:12]
+            total_len = round(lg_total_len[lg], 1)
+            direct_hit = False
+            for x1, y1, x2, y2 in segs:
+                seg_len = round(math.hypot(x2 - x1, y2 - y1), 1)
+                if abs(y1 - y2) <= 0.05:
+                    y = 0.5 * (y1 + y2)
+                    xlo, xhi = min(x1, x2), max(x1, x2)
+                    if fr.y1 + 1.0 < y < fr.y2 - 1.0:
+                        for edge_name, ex in (("left", fr.x1), ("right", fr.x2)):
+                            if xlo + 1.0 < ex < xhi - 1.0:
+                                direct_hit = True
+                                k = (lg, fr.rect_id, edge_name, round(ex), round(y))
+                                if k not in seen:
+                                    seen.add(k)
+                                    findings.append(
+                                        {
+                                            "sheet": sh.title,
+                                            "net": net_name,
+                                            "box_title": box_title,
+                                            "box_rect": box_rect,
+                                            "edge": edge_name,
+                                            "crossing_xy": [round(ex, 2), round(y, 2)],
+                                            "segment_length": seg_len,
+                                            "wire_length": total_len,
+                                            "suggestion": suggestion,
+                                        }
+                                    )
+                elif abs(x1 - x2) <= 0.05:
+                    x = 0.5 * (x1 + x2)
+                    ylo, yhi = min(y1, y2), max(y1, y2)
+                    if fr.x1 + 1.0 < x < fr.x2 - 1.0:
+                        for edge_name, ey in (("bottom", fr.y1), ("top", fr.y2)):
+                            if ylo + 1.0 < ey < yhi - 1.0:
+                                direct_hit = True
+                                k = (lg, fr.rect_id, edge_name, round(x), round(ey))
+                                if k not in seen:
+                                    seen.add(k)
+                                    findings.append(
+                                        {
+                                            "sheet": sh.title,
+                                            "net": net_name,
+                                            "box_title": box_title,
+                                            "box_rect": box_rect,
+                                            "edge": edge_name,
+                                            "crossing_xy": [round(x, 2), round(ey, 2)],
+                                            "segment_length": seg_len,
+                                            "wire_length": total_len,
+                                            "suggestion": suggestion,
+                                        }
+                                    )
+                else:
+                    for edge_name, ex1, ey1, ex2, ey2 in edges:
+                        ipt = _seg_intersect_pt(x1, y1, x2, y2, ex1, ey1, ex2, ey2)
+                        if ipt is not None:
+                            direct_hit = True
+                            k = (lg, fr.rect_id, edge_name, round(ipt[0]), round(ipt[1]))
+                            if k not in seen:
+                                seen.add(k)
+                                findings.append(
+                                    {
+                                        "sheet": sh.title,
+                                        "net": net_name,
+                                        "box_title": box_title,
+                                        "box_rect": box_rect,
+                                        "edge": edge_name,
+                                        "crossing_xy": [ipt[0], ipt[1]],
+                                        "segment_length": seg_len,
+                                        "wire_length": total_len,
+                                        "suggestion": suggestion,
+                                    }
+                                )
+
+            # Also catch wires that bend right ON a dashed border (e.g. exiting at x=fr.x2 and turning down)
+            if not direct_hit:
+                has_inside = False
+                has_outside = False
+                border_pts: list[tuple[str, float, float, float]] = []
+                for x1, y1, x2, y2 in segs:
+                    seg_len = round(math.hypot(x2 - x1, y2 - y1), 1)
+                    for px, py in ((x1, y1), (x2, y2)):
+                        if fr.x1 + 2.0 < px < fr.x2 - 2.0 and fr.y1 + 2.0 < py < fr.y2 - 2.0:
+                            has_inside = True
+                        elif px < fr.x1 - 2.0 or px > fr.x2 + 2.0 or py < fr.y1 - 2.0 or py > fr.y2 + 2.0:
+                            has_outside = True
+                        else:
+                            if abs(px - fr.x1) <= 1.5 and fr.y1 <= py <= fr.y2:
+                                border_pts.append(("left", px, py, seg_len))
+                            elif abs(px - fr.x2) <= 1.5 and fr.y1 <= py <= fr.y2:
+                                border_pts.append(("right", px, py, seg_len))
+                            elif abs(py - fr.y1) <= 1.5 and fr.x1 <= px <= fr.x2:
+                                border_pts.append(("bottom", px, py, seg_len))
+                            elif abs(py - fr.y2) <= 1.5 and fr.x1 <= px <= fr.x2:
+                                border_pts.append(("top", px, py, seg_len))
+                if has_inside and has_outside and border_pts:
+                    edge_name, bx, by, slen = border_pts[0]
+                    k = (lg, fr.rect_id, edge_name, round(bx), round(by))
+                    if k not in seen:
+                        seen.add(k)
+                        findings.append(
+                            {
+                                "sheet": sh.title,
+                                "net": net_name,
+                                "box_title": box_title,
+                                "box_rect": box_rect,
+                                "edge": edge_name,
+                                "crossing_xy": [round(bx, 2), round(by, 2)],
+                                "segment_length": slen,
+                                "wire_length": total_len,
+                                "suggestion": suggestion,
+                            }
+                        )
+    return findings
+
+
+def _audit_wire_crossings_and_wrap_loops(
+    sh: ParsedSchSheet,
+    *,
+    min_wrap_layers: int = 3,
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+    """G_SCH19: Count non-junction wire-wire crossings and detect >=min_wrap_layers concentric wrap-around loops around ICs/connectors/ESDs."""
+    h_segs: list[tuple[str, float, float, float]] = []
+    v_segs: list[tuple[str, float, float, float]] = []
+    lg_segs: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+
+    for lg, wx1, wy1, wx2, wy2 in sh.wires:
+        lg_segs[lg].append((wx1, wy1, wx2, wy2))
+        if abs(wy1 - wy2) < 0.05 and abs(wx1 - wx2) >= 0.05:
+            h_segs.append((lg, wy1, min(wx1, wx2), max(wx1, wx2)))
+        elif abs(wx1 - wx2) < 0.05 and abs(wy1 - wy2) >= 0.05:
+            v_segs.append((lg, wx1, min(wy1, wy2), max(wy1, wy2)))
+
+    non_junction_crossings = 0
+    crossing_samples: list[dict[str, Any]] = []
+    for lg_h, hy, hx1, hx2 in h_segs:
+        for lg_v, vx, vy1, vy2 in v_segs:
+            if lg_h == lg_v:
+                continue
+            if (hx1 + 1.0 < vx < hx2 - 1.0) and (vy1 + 1.0 < hy < vy2 - 1.0):
+                if (round(vx), round(hy)) in sh.junctions:
+                    continue
+                non_junction_crossings += 1
+                if len(crossing_samples) < 30:
+                    crossing_samples.append(
+                        {
+                            "xy": [round(vx, 2), round(hy, 2)],
+                            "h_net": sh.wire_net_names.get(lg_h) or lg_h[:12],
+                            "v_net": sh.wire_net_names.get(lg_v) or lg_v[:12],
+                        }
+                    )
+
+    # Pre-merge horizontal and vertical spans per lineGroup for concentric wrap-loop detection
+    lg_h_spans: dict[str, dict[float, tuple[float, float]]] = {}
+    lg_v_spans: dict[str, dict[float, tuple[float, float]]] = {}
+    lg_has_v: dict[str, bool] = {}
+    lg_has_h: dict[str, bool] = {}
+    for lg, segs in lg_segs.items():
+        hs: dict[float, list[tuple[float, float]]] = defaultdict(list)
+        vs: dict[float, list[tuple[float, float]]] = defaultdict(list)
+        for x1, y1, x2, y2 in segs:
+            if abs(y1 - y2) <= 0.1 and abs(x1 - x2) >= 1.0:
+                hs[round(0.5 * (y1 + y2), 1)].append((min(x1, x2), max(x1, x2)))
+            elif abs(x1 - x2) <= 0.1 and abs(y1 - y2) >= 1.0:
+                vs[round(0.5 * (x1 + x2), 1)].append((min(y1, y2), max(y1, y2)))
+        lg_h_spans[lg] = {y: (min(a for a, _ in ivs), max(b for _, b in ivs)) for y, ivs in hs.items()}
+        lg_v_spans[lg] = {x: (min(a for a, _ in ivs), max(b for _, b in ivs)) for x, ivs in vs.items()}
+        lg_has_h[lg] = bool(hs)
+        lg_has_v[lg] = bool(vs)
+
+    wrap_loops: list[dict[str, Any]] = []
+    parts = [c for c in sh.components if c.kind == "part" and len(c.pins) >= 4]
+    for c in parts:
+        bx1, by1, bx2, by2 = c.body_bbox or c.bbox
+        bw = max(10.0, bx2 - bx1)
+        bh = max(10.0, by2 - by1)
+        halo = max(160.0, 1.3 * max(bw, bh))
+
+        # Collect lineGroups electrically touching any pin of component `c`
+        touched_lgs: set[str] = set()
+        for _pn, _nm, px, py in c.pins:
+            for lg, segs in lg_segs.items():
+                if lg in touched_lgs:
+                    continue
+                for x1, y1, x2, y2 in segs:
+                    if (abs(y1 - y2) <= 0.1 and abs(py - y1) <= 1.0 and min(x1, x2) - 1.0 <= px <= max(x1, x2) + 1.0) or (
+                        abs(x1 - x2) <= 0.1 and abs(px - x1) <= 1.0 and min(y1, y2) - 1.0 <= py <= max(y1, y2) + 1.0
+                    ):
+                        touched_lgs.add(lg)
+                        break
+
+        above_layers: list[tuple[float, str]] = []
+        below_layers: list[tuple[float, str]] = []
+        left_layers: list[tuple[float, str]] = []
+        right_layers: list[tuple[float, str]] = []
+
+        for lg in touched_lgs:
+            net_name = sh.wire_net_names.get(lg) or lg[:12]
+            if _SCH_GND_NET_RE.match(net_name):
+                continue
+            if lg_has_v.get(lg):
+                for hy, (xlo, xhi) in lg_h_spans.get(lg, {}).items():
+                    if xlo <= bx1 + 2.0 and xhi >= bx2 - 2.0:
+                        if by2 - 2.0 <= hy <= by2 + halo:
+                            above_layers.append((hy, net_name))
+                        elif by1 - halo <= hy <= by1 + 2.0:
+                            below_layers.append((hy, net_name))
+            if lg_has_h.get(lg):
+                for vx, (ylo, yhi) in lg_v_spans.get(lg, {}).items():
+                    if ylo <= by1 + 2.0 and yhi >= by2 - 2.0:
+                        if bx1 - halo <= vx <= bx1 + 2.0:
+                            left_layers.append((vx, net_name))
+                        elif bx2 - 2.0 <= vx <= bx2 + halo:
+                            right_layers.append((vx, net_name))
+
+        n_above = len({y for y, _ in above_layers})
+        n_below = len({y for y, _ in below_layers})
+        n_left = len({x for x, _ in left_layers})
+        n_right = len({x for x, _ in right_layers})
+        tb_layers = n_above + n_below
+        lr_layers = n_left + n_right
+        if tb_layers >= min_wrap_layers or lr_layers >= min_wrap_layers:
+            wrap_loops.append(
+                {
+                    "sheet": sh.title,
+                    "designator": c.designator,
+                    "mpn": c.mpn or c.value,
+                    "pin_count": len(c.pins),
+                    "bbox": [round(bx1, 1), round(by1, 1), round(bx2, 1), round(by2, 1)],
+                    "anchor_xy": [round(0.5 * (bx1 + bx2), 1), round(0.5 * (by1 + by2), 1)],
+                    "above_layers": n_above,
+                    "below_layers": n_below,
+                    "left_layers": n_left,
+                    "right_layers": n_right,
+                    "tb_layers": tb_layers,
+                    "lr_layers": lr_layers,
+                    "nets": sorted({n for _, n in (*above_layers, *below_layers, *left_layers, *right_layers)}),
+                    "suggestion": "请改用顺引脚排序、符号镜像或左右分侧短线语义网络标签，避免围绕器件画多层大绕环",
+                }
+            )
+
+    return non_junction_crossings, crossing_samples, wrap_loops
+
+
 def audit_schematic_canvas(
     project_path: Path,
     *,
     strict_opc: bool = True,
     require_offsheet_panel: bool = False,
     strict_visual: bool = False,
+    strict_craftsmanship: bool = False,
+    max_wire_crossings_per_sheet: int = 12,
+    min_wrap_loop_layers: int = 3,
 ) -> dict[str, Any]:
-    """Run visual & structural schematic canvas audit on `.eprj3` or `.epro2`.
+    """Run visual, structural & craftsmanship schematic canvas audit on `.eprj3` or `.epro2`.
 
     When `strict_visual=True` (enforced by default on cloud publish), ANY text overlap,
     wire-through-text hit, power/GND flag collision (`G_SCH9_FLAG_COLLISION`), intra-sheet
     OPC net-label soup (`G_SCH14`), GND/power OPC abuse (`G_SCH15`), generic placeholder
     passive values (`G_SCH16`), or blank/unstandardized bare-RECT symbols (`G_SCH17`)
     escalates to a hard error so an imperfect schematic cannot be delivered.
+
+    Craftsmanship gates (`G_SCH18_WIRE_CROSSES_MODULE_BORDER` and
+    `G_SCH19_WIRE_CROSSING_AND_LOOP_CLUTTER`) are always reported structurally under
+    `summary.schematic_craftsmanship` and as `warnings` by default; pass
+    `strict_craftsmanship=True` (`--strict-craftsmanship`) to escalate them to hard blockers.
     """
     docs = load_project_docs(project_path)
     sym_docs = {d.uuid: d for d in docs if d.doc_type == "SYMBOL"}
@@ -1946,6 +2519,81 @@ def audit_schematic_canvas(
                         }
                     )
 
+        # G_SCH18: Electrical wire piercing black dashed functional module partition box border
+        craft_target = errors if strict_craftsmanship else warnings
+        module_boxes = _extract_module_boxes(sh)
+        border_piercing_details = _audit_wire_module_border_piercing(sh, module_boxes)
+        wire_border_crossings = len(border_piercing_details)
+        wire_border_crossing_nets = sorted({str(item["net"]) for item in border_piercing_details})
+        for idx_bp, bp in enumerate(border_piercing_details):
+            if idx_bp >= 20:
+                break
+            craft_target.append(
+                {
+                    "gate": "G_SCH18_WIRE_CROSSES_MODULE_BORDER",
+                    "sheet": sh.title,
+                    "net": bp["net"],
+                    "box_title": bp["box_title"],
+                    "crossing_xy": bp["crossing_xy"],
+                    "edge": bp["edge"],
+                    "segment_length": bp["segment_length"],
+                    "wire_length": bp["wire_length"],
+                    "suggestion": bp["suggestion"],
+                    "msg": (
+                        f"Wire net '{bp['net']}' (len={bp['wire_length']:.0f}) pierces dashed module box "
+                        f"'{bp['box_title']}' {bp['edge']} border at ({bp['crossing_xy'][0]:.0f},{bp['crossing_xy'][1]:.0f}) "
+                        f"on '{sh.title}'. {bp['suggestion']}。"
+                    ),
+                }
+            )
+
+        # G_SCH19: Non-junction wire-wire crossings & >=3-layer concentric wrap-around loop balls
+        non_junction_wire_crossings, wire_crossing_samples, component_wrap_loops = (
+            _audit_wire_crossings_and_wrap_loops(sh, min_wrap_layers=min_wrap_loop_layers)
+        )
+        wire_crossing_excess = non_junction_wire_crossings > max_wire_crossings_per_sheet
+        g_sch19_hits = (1 if wire_crossing_excess else 0) + len(component_wrap_loops)
+        if wire_crossing_excess:
+            craft_target.append(
+                {
+                    "gate": "G_SCH19_WIRE_CROSSING_AND_LOOP_CLUTTER",
+                    "subkind": "excessive_non_junction_crossings",
+                    "sheet": sh.title,
+                    "crossing_count": non_junction_wire_crossings,
+                    "threshold": max_wire_crossings_per_sheet,
+                    "sample_crossings": wire_crossing_samples[:10],
+                    "suggestion": "请改用顺引脚排序、符号镜像或同页短线语义网络标签，减少非节点实导线十字交叉",
+                    "msg": (
+                        f"Sheet '{sh.title}' has {non_junction_wire_crossings} non-junction wire-wire crossings "
+                        f"(threshold <= {max_wire_crossings_per_sheet}); reorder pins, mirror symbols, or use short-stub semantic net labels."
+                    ),
+                }
+            )
+        for wl in component_wrap_loops:
+            craft_target.append(
+                {
+                    "gate": "G_SCH19_WIRE_CROSSING_AND_LOOP_CLUTTER",
+                    "subkind": "component_concentric_wrap_loops",
+                    "sheet": sh.title,
+                    "designator": wl["designator"],
+                    "mpn": wl["mpn"],
+                    "anchor_xy": wl["anchor_xy"],
+                    "above_layers": wl["above_layers"],
+                    "below_layers": wl["below_layers"],
+                    "left_layers": wl["left_layers"],
+                    "right_layers": wl["right_layers"],
+                    "tb_layers": wl["tb_layers"],
+                    "lr_layers": wl["lr_layers"],
+                    "nets": wl["nets"],
+                    "suggestion": wl["suggestion"],
+                    "msg": (
+                        f"Component '{wl['designator']}' ({wl['mpn']}) on '{sh.title}' is wrapped by concentric wire loops "
+                        f"(above={wl['above_layers']}, below={wl['below_layers']}, left={wl['left_layers']}, right={wl['right_layers']}; "
+                        f"nets={wl['nets'][:6]}); {wl['suggestion']}。"
+                    ),
+                }
+            )
+
         # G_SCH6: Right-side off-sheet `#D60000` PCB layout callout panel
         if not off_sheet_panels or not red_callouts:
             target_list = errors if require_offsheet_panel else warnings
@@ -1971,6 +2619,7 @@ def audit_schematic_canvas(
                 "bento_frames": len(in_sheet_bento),
                 "bento_solid_frames": len(in_sheet_solid),
                 "bento_dashed_frames": len(in_sheet_dashed),
+                "module_boxes_count": len(module_boxes),
                 "canvas_fill_pct": round(min(100.0, 100.0 * bento_area / usable_area), 1),
                 "offsheet_panels": len(off_sheet_panels),
                 "red_callouts": len(red_callouts),
@@ -1980,6 +2629,10 @@ def audit_schematic_canvas(
                 "flag_collisions": flag_collisions,
                 "wire_crossings": wire_crossings,
                 "wire_crossings_count": wire_crossings,
+                "non_junction_wire_crossings": non_junction_wire_crossings,
+                "non_junction_crossing_threshold": max_wire_crossings_per_sheet,
+                "wire_crossing_excess": wire_crossing_excess,
+                "wire_crossing_samples": wire_crossing_samples,
                 "pin_zone_wire_crossings": pin_zone_wire_crossings,
                 "wire_through_symbol_hits": wire_through_symbol_hits,
                 "box_border_clips": box_border_clips,
@@ -1990,6 +2643,13 @@ def audit_schematic_canvas(
                 "power_rail_opc_abuse_hits": power_rail_opc_abuse_hits,
                 "generic_placeholder_values": generic_placeholder_values,
                 "blank_or_unstandardized_symbols": blank_or_unstandardized_symbols,
+                "wire_border_crossings": wire_border_crossings,
+                "wire_border_crossing_nets": wire_border_crossing_nets,
+                "wire_border_crossing_details": border_piercing_details,
+                "component_wrap_loops": component_wrap_loops,
+                "component_wrap_loop_count": len(component_wrap_loops),
+                "g_sch18_hits": wire_border_crossings,
+                "g_sch19_hits": g_sch19_hits,
                 "align_drifts": align_drifts,
                 "frame_crossings": frame_crossings,
             }
@@ -2000,6 +2660,7 @@ def audit_schematic_canvas(
     total_wire_text_hits = sum(r["wire_text_hits"] for r in sheet_reports)
     total_flag_collisions = sum(r["flag_collisions"] for r in sheet_reports)
     total_wire_crossings = sum(r["wire_crossings"] for r in sheet_reports)
+    total_non_junction_wire_crossings = sum(r["non_junction_wire_crossings"] for r in sheet_reports)
     total_pin_zone_wire_crossings = sum(r["pin_zone_wire_crossings"] for r in sheet_reports)
     total_wire_through_symbol_hits = sum(r["wire_through_symbol_hits"] for r in sheet_reports)
     total_box_border_clips = sum(r["box_border_clips"] for r in sheet_reports)
@@ -2008,6 +2669,41 @@ def audit_schematic_canvas(
     total_power_rail_opc_abuse_hits = sum(r["power_rail_opc_abuse_hits"] for r in sheet_reports)
     total_generic_placeholder_values = sum(r["generic_placeholder_values"] for r in sheet_reports)
     total_blank_or_unstandardized_symbols = sum(r["blank_or_unstandardized_symbols"] for r in sheet_reports)
+    total_module_boxes = sum(r["module_boxes_count"] for r in sheet_reports)
+    total_wire_border_crossings = sum(r["wire_border_crossings"] for r in sheet_reports)
+    total_component_wrap_loops = sum(r["component_wrap_loop_count"] for r in sheet_reports)
+    g_sch18_affected_sheets = [r["sheet"] for r in sheet_reports if r["wire_border_crossings"] > 0]
+    g_sch19_excessive_crossing_sheets = [r["sheet"] for r in sheet_reports if r["wire_crossing_excess"]]
+    g_sch19_affected_components = [
+        f"{r['sheet']}:{wl['designator']}" for r in sheet_reports for wl in r["component_wrap_loops"]
+    ]
+    schematic_craftsmanship = {
+        "strict_craftsmanship": strict_craftsmanship,
+        "crossing_threshold_per_sheet": max_wire_crossings_per_sheet,
+        "wrap_loop_layer_threshold": min_wrap_loop_layers,
+        "total_module_boxes": total_module_boxes,
+        "g_sch18_wire_border_crossings": total_wire_border_crossings,
+        "g_sch18_affected_sheets": g_sch18_affected_sheets,
+        "g_sch19_non_junction_wire_crossings": total_non_junction_wire_crossings,
+        "g_sch19_excessive_crossing_sheets": g_sch19_excessive_crossing_sheets,
+        "g_sch19_component_wrap_loops": total_component_wrap_loops,
+        "g_sch19_affected_components": g_sch19_affected_components,
+        "passed_craftsmanship": (
+            total_wire_border_crossings == 0
+            and len(g_sch19_excessive_crossing_sheets) == 0
+            and total_component_wrap_loops == 0
+        ),
+        "border_piercing_by_sheet": {
+            r["sheet"]: r["wire_border_crossing_details"]
+            for r in sheet_reports
+            if r["wire_border_crossing_details"]
+        },
+        "wrap_loops_by_sheet": {
+            r["sheet"]: r["component_wrap_loops"]
+            for r in sheet_reports
+            if r["component_wrap_loops"]
+        },
+    }
     delivery_blockers: list[str] = []
     if errors:
         delivery_blockers.append(f"canvas_errors={len(errors)}")
@@ -2033,6 +2729,13 @@ def audit_schematic_canvas(
         delivery_blockers.append(f"generic_placeholder_values={total_generic_placeholder_values}")
     if total_blank_or_unstandardized_symbols > 0:
         delivery_blockers.append(f"blank_or_unstandardized_symbols={total_blank_or_unstandardized_symbols}")
+    if strict_craftsmanship:
+        if total_wire_border_crossings > 0:
+            delivery_blockers.append(f"wire_border_crossings={total_wire_border_crossings}")
+        if g_sch19_excessive_crossing_sheets:
+            delivery_blockers.append(f"excessive_wire_crossing_sheets={len(g_sch19_excessive_crossing_sheets)}")
+        if total_component_wrap_loops > 0:
+            delivery_blockers.append(f"component_wrap_loops={total_component_wrap_loops}")
     delivery_ready = len(delivery_blockers) == 0
     return {
         "passed": len(errors) == 0,
@@ -2050,6 +2753,7 @@ def audit_schematic_canvas(
             "total_flag_collisions": total_flag_collisions,
             "total_wire_crossings": total_wire_crossings,
             "wire_crossings_count": total_wire_crossings,
+            "total_non_junction_wire_crossings": total_non_junction_wire_crossings,
             "total_pin_zone_wire_crossings": total_pin_zone_wire_crossings,
             "total_wire_through_symbol_hits": total_wire_through_symbol_hits,
             "total_box_border_clips": total_box_border_clips,
@@ -2058,6 +2762,10 @@ def audit_schematic_canvas(
             "total_power_rail_opc_abuse_hits": total_power_rail_opc_abuse_hits,
             "total_generic_placeholder_values": total_generic_placeholder_values,
             "total_blank_or_unstandardized_symbols": total_blank_or_unstandardized_symbols,
+            "total_wire_border_crossings": total_wire_border_crossings,
+            "total_component_wrap_loops": total_component_wrap_loops,
+            "total_excessive_crossing_sheets": len(g_sch19_excessive_crossing_sheets),
+            "schematic_craftsmanship": schematic_craftsmanship,
             "error_count": len(errors),
             "warning_count": len(warnings),
         },
