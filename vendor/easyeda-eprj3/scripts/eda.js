@@ -57,73 +57,109 @@ function print(value, extra) {
   process.stdout.write(`${JSON.stringify(Object.assign({ ok: true, value }, extra || {}), null, 2)}\n`);
 }
 
-/** Run the command with an open session; always closes the session. */
-function withProject(args, fn) {
-  const info = CLI.requireCli({ cli: args.cli });
-  const dir = args.dir;
-  if (!dir) throw new Error('--dir <project folder> is required');
-  const session = CLI.openProject(info.bin, dir);
+const LARGE_PROJECT_BYTES_THRESHOLD = 3 * 1024 * 1024; // 3 MB total .epcb2/.esch2 -> 180 s cold-mount budget
+const DEFAULT_MOUNT_TIMEOUT_MS = 30000;
+const LARGE_MOUNT_TIMEOUT_MS = 180000;
+const MOUNT_POLL_INTERVAL_MS = 750;
+
+/** Recursively sum byte sizes of `.epcb2` and `.esch2` files under `projectDir`. */
+function projectSourceBytes(projectDir) {
+  if (!projectDir) return 0;
+  let root;
   try {
-    return fn(info, session);
-  } finally {
-    if (!args.keep) CLI.closeSession(info.bin, session);
+    root = path.resolve(String(projectDir));
+    if (!fs.existsSync(root)) return 0;
+    if (!fs.statSync(root).isDirectory()) root = path.dirname(root);
+  } catch (e) {
+    return 0;
   }
+  let total = 0;
+  const stack = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch (e) { continue; }
+    for (const ent of entries) {
+      if (ent.name === '.tmp' || ent.name === '.git' || ent.name === 'node_modules') continue;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile() && /\.(epcb2|esch2)$/i.test(ent.name)) {
+        try { total += fs.statSync(full).size; } catch (e) { /* skip unreadable */ }
+      }
+    }
+  }
+  return total;
 }
 
-// ------------------------------------------------------------------ snippets
-const READY_HELPER = `
+/** Adaptive cold-mount polling timeout (ms): env `AEF_CLIENT_MOUNT_TIMEOUT_S` > `--mount-timeout` > `>3 MB` -> 180s > 30s. */
+function computeMountTimeoutMs(projectDir, opts) {
+  const o = opts || {};
+  const explicit = o.mountTimeoutSec !== undefined ? o.mountTimeoutSec : process.env.AEF_CLIENT_MOUNT_TIMEOUT_S;
+  if (explicit !== undefined && explicit !== null && String(explicit).trim() !== '') {
+    const sec = Number(explicit);
+    if (Number.isFinite(sec) && sec > 0) return Math.max(1000, Math.round(sec * 1000));
+  }
+  if (projectSourceBytes(projectDir) > LARGE_PROJECT_BYTES_THRESHOLD) {
+    return LARGE_MOUNT_TIMEOUT_MS;
+  }
+  return DEFAULT_MOUNT_TIMEOUT_MS;
+}
+
+/** Build the editor readiness snippet (`waitReady` / `pagesOf` / `pcbsOf`) with adaptive polling and zero extra wait once ready. */
+function readyHelperSnippet(mountTimeoutMs) {
+  const budgetMs = Math.max(1000, Number(mountTimeoutMs) || DEFAULT_MOUNT_TIMEOUT_MS);
+  const pollMs = MOUNT_POLL_INTERVAL_MS;
+  const maxRounds = Math.max(1, Math.ceil(budgetMs / pollMs));
+  const budgetSec = Math.round(budgetMs / 1000);
+  return `
 async function waitReady() {
   try { await eda.dmt_Project.waitForReady(); } catch (e) { /* older builds */ }
 }
 async function pagesOf() {
   await waitReady();
   let pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(pages) || pages.length === 0); i += 1) {
-    await new Promise((r) => setTimeout(r, 750));
+  for (let i = 0; i < ${maxRounds} && (!Array.isArray(pages) || pages.length === 0); i += 1) {
+    await new Promise((r) => setTimeout(r, ${pollMs}));
     pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
   }
-  if (!Array.isArray(pages) || !pages.length) throw new Error('schematic pages unavailable (project not loaded?)');
+  if (!Array.isArray(pages) || !pages.length) throw new Error('schematic pages unavailable after ${budgetSec}s (project not loaded?)');
   return pages;
 }
 async function pcbsOf() {
   await waitReady();
   let pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(pcbs) || pcbs.length === 0); i += 1) {
-    await new Promise((r) => setTimeout(r, 750));
+  for (let i = 0; i < ${maxRounds} && (!Array.isArray(pcbs) || pcbs.length === 0); i += 1) {
+    await new Promise((r) => setTimeout(r, ${pollMs}));
     pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
   }
-  if (!Array.isArray(pcbs) || !pcbs.length) throw new Error('PCB list unavailable (project not loaded?)');
+  if (!Array.isArray(pcbs) || !pcbs.length) throw new Error('PCB list unavailable after ${budgetSec}s (project not loaded?)');
   return pcbs;
 }
 `;
-
-const OPEN_ALL_PAGES = `
-${READY_HELPER}
-const pages = await pagesOf();
-const opened = [];
-for (const p of pages) {
-  const tab = await eda.dmt_EditorControl.openDocument(p.uuid);
-  opened.push({ name: p.name, uuid: p.uuid, tab });
-  await new Promise((r) => setTimeout(r, 600));
 }
-return { pages: pages.map((p) => ({ name: p.name, uuid: p.uuid, parent: p.parentSchematicUuid })), opened };
-`;
 
-function b64Tail(varName) {
+/** Run the command with an open session; always closes the session. */
+function withProject(args, fn) {
+  const info = CLI.requireCli({ cli: args.cli });
+  const dir = args.dir;
+  if (!dir) throw new Error('--dir <project folder> is required');
+  const mountTimeoutMs = computeMountTimeoutMs(dir, { mountTimeoutSec: args['mount-timeout'] });
+  const openTimeoutMs = Math.max(120000, mountTimeoutMs + 30000);
+  const session = CLI.openProject(info.bin, dir, { timeout: openTimeoutMs });
+  try {
+    return fn(info, session, mountTimeoutMs);
+  } finally {
+    if (!args.keep) CLI.closeSession(info.bin, session);
+  }
+}
+
+// ------------------------------------------------------------------ snippets
+const READY_HELPER = readyHelperSnippet(DEFAULT_MOUNT_TIMEOUT_MS);
+
+function pageScreenshotSnippet(pageIndex, mountTimeoutMs) {
   return `
-const __buf = new Uint8Array(await ${varName}.arrayBuffer());
-let __bin = '';
-const __CH = 0x8000;
-for (let i = 0; i < __buf.length; i += __CH) {
-  __bin += String.fromCharCode.apply(null, __buf.subarray(i, i + __CH));
-}
-return { name: ${varName}.name || null, size: ${varName}.size, mime: ${varName}.type || null, base64: btoa(__bin) };
-`;
-}
-
-function pageScreenshotSnippet(pageIndex) {
-  return `
-${READY_HELPER}
+${readyHelperSnippet(mountTimeoutMs)}
 const pages = await pagesOf();
 const p = pages[${pageIndex === null ? 0 : pageIndex}];
 if (!p) throw new Error('no schematic page');
@@ -167,9 +203,9 @@ if (!f) throw new Error('schematic screenshot returned no file');
 ${b64Tail('f')}`;
 }
 
-function pcbScreenshotSnippet() {
+function pcbScreenshotSnippet(mountTimeoutMs) {
   return `
-${READY_HELPER}
+${readyHelperSnippet(mountTimeoutMs)}
 const pcbs = await pcbsOf();
 if (!pcbs.length) throw new Error('no PCB in this project');
 const tab = await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
@@ -179,6 +215,18 @@ await new Promise((r) => setTimeout(r, 900));
 const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tab);
 if (!img) throw new Error('getCurrentRenderedAreaImage returned nothing');
 ${b64Tail('img')}`;
+}
+
+function b64Tail(varName) {
+  return `
+const __buf = new Uint8Array(await ${varName}.arrayBuffer());
+let __bin = '';
+const __CH = 0x8000;
+for (let i = 0; i < __buf.length; i += __CH) {
+  __bin += String.fromCharCode.apply(null, __buf.subarray(i, i + __CH));
+}
+return { name: ${varName}.name || null, size: ${varName}.size, mime: ${varName}.type || null, base64: btoa(__bin) };
+`;
 }
 
 // ------------------------------------------------------------------- netlist
@@ -314,9 +362,9 @@ return { library: sys, count: items.length, items: items.map(pick) };
 }
 
 function cmdNetlist(args) {
-  withProject(args, (info, session) => {
+  withProject(args, (info, session, mountTimeoutMs) => {
     const code = `
-${READY_HELPER}
+${readyHelperSnippet(mountTimeoutMs)}
 const pages = await pagesOf();
 if (!pages.length) throw new Error('project has no schematic page');
 const pagesToOpen = pages.length <= 10 ? pages : [pages[0]];
@@ -335,7 +383,7 @@ for (let i = 0; i < 6 && !f; i += 1) {
 if (!f) throw new Error('getNetlistFile returned nothing');
 return { name: f.name, size: f.size, text: await f.text() };
 `;
-    const res = CLI.invoke(info.bin, session, code, { timeout: 180000 });
+    const res = CLI.invoke(info.bin, session, code, { timeout: Math.max(180000, mountTimeoutMs + 90000) });
     let raw;
     try { raw = JSON.parse(res.text); } catch (e) {
       throw new Error(`netlist export is not JSON: ${String(res.text).slice(0, 200)}`);
@@ -359,12 +407,13 @@ function shotExt(res) {
 }
 
 function cmdScreenshot(args) {
-  withProject(args, (info, session) => {
+  withProject(args, (info, session, mountTimeoutMs) => {
     const outDir = path.resolve(args.out || path.join(args.dir, 'screenshots'));
     const doc = args.doc || 'sch';
     const written = [];
+    const invokeTimeout = Math.max(120000, mountTimeoutMs + 60000);
     if (doc === 'pcb') {
-      const r = CLI.invoke(info.bin, session, pcbScreenshotSnippet(), { timeout: 120000 });
+      const r = CLI.invoke(info.bin, session, pcbScreenshotSnippet(mountTimeoutMs), { timeout: invokeTimeout });
       const file = path.join(outDir, `pcb${shotExt(r)}`);
       CLI.writeBase64(file, r.base64);
       written.push({ file, size: r.size });
@@ -375,7 +424,7 @@ function cmdScreenshot(args) {
       const pending = path.join(outDir, `schematics-${randomUUID()}.tmp`);
       fs.mkdirSync(outDir, { recursive: true });
       const r = CLI.invoke(info.bin, session, `
-${READY_HELPER}
+${readyHelperSnippet(mountTimeoutMs)}
 const pages = await pagesOf();
 await eda.dmt_EditorControl.openDocument(pages[0].uuid);
 const f = await eda.sch_ManufactureData.getPngFile('schematics', { width: ${width} });
@@ -384,7 +433,7 @@ let saved = false;
 try { saved = await eda.sys_FileSystem.saveFileToFileSystem(${JSON.stringify(pending)}, f); } catch (_) { /* use bounded chunks */ }
 if (!saved) globalThis[${slot}] = f;
 return { saved, size: f.size, pages: pages.map((p) => ({ name: p.name, uuid: p.uuid })) };
-`, { timeout: 240000 });
+`, { timeout: Math.max(240000, mountTimeoutMs + 120000) });
       let blob;
       if (r.saved && fs.existsSync(pending)) {
         blob = fs.readFileSync(pending);
@@ -415,17 +464,17 @@ ${b64Tail('slice')}
       print({ dir: outDir, archive: file, pages: r.pages });
       return;
     } else if (args.page) {
-      const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(Number(args.page) - 1), { timeout: 120000 });
+      const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(Number(args.page) - 1, mountTimeoutMs), { timeout: invokeTimeout });
       const file = path.join(outDir, `sch-${args.page}${shotExt(r)}`);
       CLI.writeBase64(file, r.base64);
       written.push({ file, size: r.size });
     } else {
       const pages = CLI.invoke(info.bin, session,
-        `${READY_HELPER}
+        `${readyHelperSnippet(mountTimeoutMs)}
 const pages = await pagesOf(); return pages.map((p) => ({ name: p.name }));`,
-        { timeout: 60000 });
+        { timeout: Math.max(60000, mountTimeoutMs + 30000) });
       for (let i = 0; i < pages.length; i += 1) {
-        const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(i), { timeout: 120000 });
+        const r = CLI.invoke(info.bin, session, pageScreenshotSnippet(i, mountTimeoutMs), { timeout: invokeTimeout });
         const hdr = r && r.base64 ? Buffer.from(String(r.base64).slice(0, 12), 'base64') : Buffer.alloc(0);
         const isZip = hdr.length >= 4 && hdr[0] === 0x50 && hdr[1] === 0x4b && hdr[2] === 0x03 && hdr[3] === 0x04;
         if (i === 0 && pages.length > 1 && isZip) {
@@ -447,7 +496,7 @@ const pages = await pagesOf(); return pages.map((p) => ({ name: p.name }));`,
 }
 
 function cmdPour(args) {
-  withProject(args, (info, session) => {
+  withProject(args, (info, session, mountTimeoutMs) => {
     const net = args.net;
     if (!net) throw new Error('--net <name> is required');
     const box = String(args.outline || '').split(',').map(Number);
@@ -457,7 +506,7 @@ function cmdPour(args) {
     const layers = String(args.layers || '1,2').split(',').map(Number).filter((n) => Number.isFinite(n));
     const name = args.name || `${net} pour`;
     const code = `
-${READY_HELPER}
+${readyHelperSnippet(mountTimeoutMs)}
 const pcbs = await pcbsOf();
 if (!pcbs.length) throw new Error('no PCB in this project');
 await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
@@ -483,16 +532,16 @@ for (const layer of ${JSON.stringify(layers)}) {
 if (${!args['no-save']}) { await eda.pcb_Document.save(); out.saved = true; }
 return out;
 `;
-    print(CLI.invoke(info.bin, session, code, { timeout: Number(args.timeout) || 300000 }));
+    print(CLI.invoke(info.bin, session, code, { timeout: Math.max(Number(args.timeout) || 300000, mountTimeoutMs + 120000) }));
   });
 }
 
 /** Client auto-routing: pcb_Document.autoRouting() on the project's PCB. */
 function cmdRoute(args) {
-  withProject(args, (info, session) => {
-    const timeout = Number(args.timeout) || 900000;
+  withProject(args, (info, session, mountTimeoutMs) => {
+    const timeout = Math.max(Number(args.timeout) || 900000, mountTimeoutMs + 120000);
     const code = `
-${READY_HELPER}
+${readyHelperSnippet(mountTimeoutMs)}
 const pcbs = await pcbsOf();
 if (!pcbs.length) throw new Error('no PCB in this project');
 await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
@@ -515,7 +564,7 @@ return out;
  *  `return` sets the JSON result, `__CLI__.args` carries --args, and the
  *  READY_HELPER helpers plus `eda` (the API root) are in scope. */
 function cmdRun(args) {
-  withProject(args, (info, session) => {
+  withProject(args, (info, session, mountTimeoutMs) => {
     if (!args.file) throw new Error('--file <script.js> is required');
     const file = path.resolve(args.file);
     if (!fs.existsSync(file)) throw new Error(`script not found: ${file}`);
@@ -524,7 +573,8 @@ function cmdRun(args) {
     if (args.args) {
       try { parsedArgs = JSON.parse(args.args); } catch (e) { throw new Error(`--args must be JSON: ${e.message}`); }
     }
-    const prelude = `${READY_HELPER}
+    const helper = readyHelperSnippet(mountTimeoutMs);
+    const prelude = `${helper}
 const __args = ${JSON.stringify(parsedArgs)};
 `;
     const code = args.pcb ? `${prelude}
@@ -533,9 +583,9 @@ if (!pcbs.length) throw new Error('no PCB in this project');
 await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
 await new Promise((r) => setTimeout(r, 1500));
 ` + userCode : prelude + userCode;
-    const out = CLI.invoke(info.bin, session, code, { timeout: Number(args.timeout) || 600000 });
+    const out = CLI.invoke(info.bin, session, code, { timeout: Math.max(Number(args.timeout) || 600000, mountTimeoutMs + 120000) });
     if (args.save) {
-      const saveCode = `${READY_HELPER}
+      const saveCode = `${helper}
 const out = { saved: [] };
 const pcbs = await pcbsOf();
 if (pcbs.length) { await eda.pcb_Document.save(); out.saved.push(pcbs[0].name); }
@@ -543,7 +593,7 @@ const pages = await pagesOf();
 if (pages.length) { try { await eda.sch_Document.save(); out.saved.push('schematic'); } catch (e) { out.saveSchErr = String(e && e.message || e); } }
 return out;
 `;
-      out.savedDocs = CLI.invoke(info.bin, session, saveCode, { timeout: 120000 });
+      out.savedDocs = CLI.invoke(info.bin, session, saveCode, { timeout: Math.max(120000, mountTimeoutMs + 30000) });
     }
     print(out);
   });
@@ -552,9 +602,11 @@ return out;
 function cmdSchDrc(args) {
   if (!args.dir) throw new Error('--dir <project folder> is required');
   const CLI_LIB = require('./lib/cli-lib');
+  const mountTimeoutMs = computeMountTimeoutMs(args.dir, { mountTimeoutSec: args['mount-timeout'] });
   const r = CLI_LIB.schDrc(args.dir, {
     cli: args.cli,
-    timeout: Number(args.timeout) || 180000
+    mountTimeoutMs,
+    timeout: Math.max(Number(args.timeout) || 180000, mountTimeoutMs + 90000)
   });
   if (r && r.error) throw new Error(r.error);
   const violations = (r && r.violations) || [];
@@ -643,4 +695,17 @@ function main() {
   }
 }
 
-main();
+if (require.main === module) {
+  main();
+} else {
+  module.exports = {
+    LARGE_PROJECT_BYTES_THRESHOLD,
+    DEFAULT_MOUNT_TIMEOUT_MS,
+    LARGE_MOUNT_TIMEOUT_MS,
+    MOUNT_POLL_INTERVAL_MS,
+    projectSourceBytes,
+    computeMountTimeoutMs,
+    readyHelperSnippet,
+    READY_HELPER,
+  };
+}

@@ -140,33 +140,42 @@ async function try2(fn) {
 
 // Shared readiness helpers: waitReady, pagesOf (schematic pages), pcbsOf (PCB
 // documents). Every snippet that touches the editor waits for the project to
-// load and polls the document tree until it is populated.
-const READY_HELPER = `
+// load and polls the document tree until it is populated (adaptive for large
+// >3 MB .epcb2/.esch2 boards and AEF_CLIENT_MOUNT_TIMEOUT_S; zero extra wait once ready).
+function readyHelperSnippet(mountTimeoutMs) {
+  const budgetMs = Math.max(1000, Number(mountTimeoutMs) || 60000);
+  const pollMs = 750;
+  const maxRounds = Math.max(1, Math.ceil(budgetMs / pollMs));
+  const budgetSec = Math.round(budgetMs / 1000);
+  return `
 async function waitReady() {
   try { await eda.dmt_Project.waitForReady(); } catch (e) { /* older builds */ }
 }
 async function pagesOf() {
   await waitReady();
   let p = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-  for (let i = 0; i < 80 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Schematic.getAllSchematicPagesInfo(); }
-  if (!Array.isArray(p) || !p.length) throw new Error('schematic pages unavailable (project not loaded?)');
+  for (let i = 0; i < ${maxRounds} && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, ${pollMs})); p = await eda.dmt_Schematic.getAllSchematicPagesInfo(); }
+  if (!Array.isArray(p) || !p.length) throw new Error('schematic pages unavailable after ${budgetSec}s (project not loaded?)');
   return p;
 }
 async function schsOf() {
   await waitReady();
   let s = await eda.dmt_Schematic.getAllSchematicsInfo();
-  for (let i = 0; i < 80 && (!Array.isArray(s) || !s.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); s = await eda.dmt_Schematic.getAllSchematicsInfo(); }
-  if (!Array.isArray(s) || !s.length) throw new Error('schematic list unavailable (project not loaded?)');
+  for (let i = 0; i < ${maxRounds} && (!Array.isArray(s) || !s.length); i += 1) { await new Promise((r) => setTimeout(r, ${pollMs})); s = await eda.dmt_Schematic.getAllSchematicsInfo(); }
+  if (!Array.isArray(s) || !s.length) throw new Error('schematic list unavailable after ${budgetSec}s (project not loaded?)');
   return s;
 }
 async function pcbsOf() {
   await waitReady();
   let p = await eda.dmt_Pcb.getAllPcbsInfo();
-  for (let i = 0; i < 80 && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, 750)); p = await eda.dmt_Pcb.getAllPcbsInfo(); }
-  if (!Array.isArray(p) || !p.length) throw new Error('PCB list unavailable (project not loaded?)');
+  for (let i = 0; i < ${maxRounds} && (!Array.isArray(p) || !p.length); i += 1) { await new Promise((r) => setTimeout(r, ${pollMs})); p = await eda.dmt_Pcb.getAllPcbsInfo(); }
+  if (!Array.isArray(p) || !p.length) throw new Error('PCB list unavailable after ${budgetSec}s (project not loaded?)');
   return p;
 }
 `;
+}
+
+const READY_HELPER = readyHelperSnippet(60000);
 
 /** Resolve device geometry for a batch of library references.
  *  requests: [{ key, name?, lcsc? }] -> [{key, name, uuid, libraryUuid,
@@ -1179,18 +1188,30 @@ return out;
  *  primitives (designator, pin name, sheet) needed for a fix. */
 function schDrc(projectDir, opts) {
   const info = CLI.requireCli(opts);
-  const session = CLI.openProject(info.bin, projectDir);
+  const o = opts || {};
+  let mountMs = Number(o.mountTimeoutMs || 0);
+  if (!Number.isFinite(mountMs) || mountMs <= 0) {
+    const envSec = Number(process.env.AEF_CLIENT_MOUNT_TIMEOUT_S);
+    if (Number.isFinite(envSec) && envSec > 0) {
+      mountMs = Math.max(1000, Math.round(envSec * 1000));
+    } else {
+      mountMs = 60000;
+    }
+  }
+  const session = CLI.openProject(info.bin, projectDir, { timeout: Math.max(120000, mountMs + 30000) });
   try {
-    return CLI.invoke(info.bin, session, SCH_DRC, {
-      timeout: Number((opts && opts.timeout) || 180000)
+    const code = buildSchDrcSnippet(mountMs);
+    return CLI.invoke(info.bin, session, code, {
+      timeout: Math.max(Number(o.timeout || 180000), mountMs + 90000)
     });
   } finally {
     CLI.closeSession(info.bin, session);
   }
 }
 
-const SCH_DRC = `
-${READY_HELPER}
+function buildSchDrcSnippet(mountTimeoutMs) {
+  return `
+${readyHelperSnippet(mountTimeoutMs)}
 const pages = await pagesOf();
 const validPages = (Array.isArray(pages) ? pages : []).filter((p) => p && typeof p.uuid === 'string' && p.uuid.length > 0);
 if (!validPages.length) return { error: 'schematic pages unavailable (no valid page uuid)' };
@@ -1246,6 +1267,7 @@ for (const v of arr) {
 }
 return { passed: counts.fatalError === 0 && counts.error === 0, counts, violations };
 `;
+}
 
 module.exports = {
   resolveDevices,

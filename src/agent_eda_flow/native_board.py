@@ -21,6 +21,10 @@ def run_native_board_action(
     *,
     timeout_ms: int = 120000,
 ) -> dict[str, Any]:
+    from .eda_client_bridge import resolve_client_mount_timeout_s
+
+    mount_s = resolve_client_mount_timeout_s(project)
+    eff_timeout_ms = max(int(timeout_ms), int((mount_s + 60.0) * 1000))
     args_payload: dict[str, Any] = {"action": action}
     if extra_args:
         args_payload.update(extra_args)
@@ -34,7 +38,7 @@ def run_native_board_action(
             str(SCRIPT),
             "--pcb",
             "--timeout",
-            str(int(timeout_ms)),
+            str(eff_timeout_ms),
             "--args",
             json.dumps(args_payload),
         ],

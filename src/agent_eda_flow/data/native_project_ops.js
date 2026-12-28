@@ -190,10 +190,16 @@ if (action === 'create') {
 }
 
 if (action === 'export-epro2') {
-    await waitProjectReady();
+    const mountMs = Math.max(20000, Number(args.mountTimeoutMs || 30000));
+    const mountRounds = Math.max(40, Math.ceil(mountMs / 500));
+    await waitProjectReady(mountRounds, 500);
     if (args.rebuildPours !== false) {
         try {
-            const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+            let pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+            for (let i = 0; i < mountRounds && (!Array.isArray(pcbs) || pcbs.length === 0); i += 1) {
+                await waitMs(500);
+                pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+            }
             if (Array.isArray(pcbs) && pcbs.length > 0) {
                 await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);
                 await waitMs(1200);

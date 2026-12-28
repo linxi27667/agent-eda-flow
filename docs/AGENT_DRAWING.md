@@ -101,12 +101,24 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
   - **`outline`**：可选显式板框修改，不传则 100% 保持源板框不动。二选一传入 `{"polygon": [[x,y], ...], "corner_radius"?: r}` 或 `{"size_mil": [w,h], "corner_radius_mil"?: r}`（亦支持按 `units` 换算的 `size` / `corner_radius`，圆角须 `< 0.5*min(w,h)`）。
 - 重开比较目标记录、叠层与规则、线孔/铺铜/禁布区/挖空/板框/指定丝印几何与焊盘网络，返回 `stackup_updated`、`layer_names`、`layer_roles`、`fab_rules_updated`、`fab_rules_readback`、`added_pours`、`removed_pours`、`added_regions`、`removed_regions`、`added_cutouts`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
 
+### 「七分布局、三分布线」IPC-7351 布局铁律（`P21` 硬门禁）
+
+布局质量直接决定可布通性、可焊性与返修性。进入布线前，**必须先过 `P21_PLACEMENT_DFM_CRAFTSMANSHIP` 与 `S4` 丝印防撞检查**，杜绝零间距砖墙堆积与安装孔压碎隐患：
+
+1. **同面 SMD 异件净距 `>= 12 mil`**：同面任意两颗不同器件的焊盘/本体包络净距 `< 8.0 mil (0.20 mm)` 判 `error` 硬拦截（回流焊连锡、立碑、无法返修），`8.0–12.0 mil` 判 `warning`（豁免空心散热器框/机械定位件）。
+2. **去耦/阻容排距预留 `>= 28 mil` 过孔街道**：成排 0402/0603 阻容行间预留 `>= 28 mil`（至少 `>= 24 mil`，足够落一颗 `14/8 mil` 过孔 + 双侧阻焊坝），避免 `< 24 mil` 二维“焊盘死锁”（`passive_via_channel_pitch`）。
+3. **M2/M2.5/M3/M4 安装孔外扩 `>= 55 mil` 螺钉头禁布环**：双面（Top + Bottom）所有 SMD 器件必须远离安装孔/铜柱外环 `>= 55 mil`（`P21` 以 `50.0 mil / 1.27 mm` 硬门禁拦截，防拧螺钉压碎短路）。
+4. **丝印位号 `0` 互撞、`0` 压本体**：同层位号文字包围盒禁止互相重叠（`S4_SILK_OVER_SILK`），禁止落入相邻器件本体或焊盘区域（`S4_SILK_OVER_BODY`），底层必须镜像对齐。
+5. **批量阻容阵列优先用 `pcb-ruler place_array`**：显式指定 `refs`、`origin_mil`、`side`、`rotation_deg`、`cols`、`body_gap_mil`（默认 `14.0 mil`，硬底线 `>= 10.0 mil`）、`row_gap_mil`（默认 `28.0 mil` 过孔街道）与 `silk_side`（`N|S|E|W|auto_clear`），由尺子生成等距坐标与无碰撞丝印，并基于 `_BoardObstacleIndex` 实时核验已有器件 `>= 12 mil`、圆角板边、`11.8 mil` 槽孔与安装孔 `+50 mil` 螺钉禁布区（撞障直报坐标，绝不自动乱搬）。
+
 ### 大师级显式 PCB 制图尺子（`pcb-ruler` / `eda_pcb_ruler`，零黑盒寻路！）
 
-**严格铁律**：**严禁在板级脚本中手写 `heapq` / A* 网格寻路器或迷宫求解器**（网格寻路会产生锯齿阶梯、非 45° 斜线与怪异绕圈，被 `P20` 工艺审计直接点名）。画多线总线、多对高速差分、去耦扇出、屏蔽地孔围栏与修线光滑，**必须走标准大师级显式制图闭环**：
-`bundle_inspect`（看 200 mil 坐标尺子与自然无交叉线序）→ `diff_bundle` / `bus_river` / `power_fanout` / `via_fence`（Agent 显式给定 45° 主干 `waypoints` 与参数，底座精确展开 + 真板障与 `11.8 mil` 槽孔碰撞核验，撞障直报坐标绝不瞎绕）→ `gloss`（纯几何 45° 光滑与去阶梯，零重布）→ `pcb-audit --text` 复查 **`P20`** 工艺美学指标 + 高清视觉肉眼审图！
+**严格铁律**：**严禁在板级脚本中手写 `heapq` / A* 网格寻路器或迷宫求解器**（网格寻路会产生锯齿阶梯、非 45° 斜线与怪异绕圈，被 `P20` 工艺审计直接点名）。批量排布阻容、画多线总线、多对高速差分、去耦扇出、屏蔽地孔围栏与修线光滑，**必须走标准大师级显式制图闭环**：
+`place_array`（IPC-7351 整排/网格显式摆件与零撞丝印）→ `bundle_inspect`（看 200 mil 坐标尺子与自然无交叉线序）→ `diff_bundle` / `bus_river` / `power_fanout` / `via_fence`（Agent 显式给定 45° 主干 `waypoints` 与参数，底座精确展开 + 真板障与 `11.8 mil` 槽孔碰撞核验，撞障直报坐标绝不瞎绕）→ `gloss`（纯几何 45° 光滑与去阶梯，零重布）→ `pcb-audit --text` 复查 **`P20` + `P21`** 工艺美学指标 + 高清视觉肉眼审图！
 
-全部 9 个确定性模式（复用于单一 CLI `pcb-ruler` 与单一 MCP 工具 `eda_pcb_ruler`）：
+全部 10 个确定性模式（复用于单一 CLI `pcb-ruler` 与单一 MCP 工具 `eda_pcb_ruler`）：
+
+- **`place_array`（IPC-7351 显式阵列排布尺子）**：Agent 显式给定 `refs`（或带 `footprint`/`body_w`/`body_h` 清单）、`origin_mil`、`side`（`"top"|"bottom"`）、`rotation_deg`、`cols`、`body_gap_mil`（默认 `14.0`，硬底线 `>= 10.0`）、`row_gap_mil`（默认 `28.0` 预留 `14/8` 过孔街道）与 `silk_side`（`"N"|"S"|"E"|"W"|"auto_clear"`），按真实器件尺寸生成整齐等距 `draw-pcb` `placements` + 无碰撞 `silk`，并基于 `_BoardObstacleIndex` 实时核验已有器件 `>= 12 mil`、板边、`11.8 mil` 槽孔与 M3 安装孔 `+50 mil` 机械禁布区（冲突精确上报，绝不自动搬动）。
 
 - **`bundle_inspect`（规划“眼”）**：只读分析目标 `nets` / `pairs` 的物理端点、自然无交叉线序（`natural_crossing_count` + `recommended_net_order`）、区域内真实板障（焊盘/过孔/同层线/禁布区/原生 `11.8 mil` 槽孔/内层电源分割线），传入 `render_png` 时零依赖渲染带 `200 mil` 坐标网格、清晰 `REF.PIN` 标签与分色高亮的高清规划 PNG。
 - **`bus_river`（多线并行总线丝带）**：按显式 `waypoints`、有序 `nets`、`layer`、`track_mil`、`gap_mil`、可选 `starts`/`ends` 与 `match_bay`（135° 私密通道无碰撞等长湾），生成同心 45° 弯折、单调对称 45° 扇入扇出与逐网长度/偏斜表 + 真板障碰撞明细。
@@ -116,6 +128,7 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
 - **`diff_pair` / `bga_fanout` / `corridor`**：单对耦合差分 + 135° 调相/等长蛇形 + 回流地孔；BGA 4quad/explicit/VIPPO 扇出（支持 `CIRCLE`/`ELLIPSE` 真圆盘与异向双轴节距）；只读局部走廊容量与通道中心查询（均内置原生 `11.8 mil` 槽孔与板边安全距校验）。
 
 ```powershell
+python -m agent_eda_flow.cli pcb-ruler place_array --path "$work/p1" --spec decouple_array.json --out "$work/array_patch.json"
 python -m agent_eda_flow.cli pcb-ruler bundle_inspect --path "$work/p1" --nets D0,D1,D2,D3 --layer 16 --render-png "$work/plan_d0_d3.png"
 python -m agent_eda_flow.cli pcb-ruler diff_bundle --path "$work/p1" --spec hs_highway.json --out "$work/hs_bundle.json"
 python -m agent_eda_flow.cli pcb-ruler bus_river --path "$work/p1" --spec emmc_bus.json --out "$work/emmc_river.json"

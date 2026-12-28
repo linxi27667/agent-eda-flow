@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     board.add_argument("--json", action="store_true", help="Output JSON (default; accepted for CLI consistency)")
     pruler = sub.add_parser(
         "pcb-ruler",
-        help="[RECOMMENDED] Master CAD deterministic PCB drafting rulers (diff_pair / bga_fanout / corridor / bus_river / diff_bundle / power_fanout / via_fence / gloss / bundle_inspect) outputting draw-pcb JSON fragments & exact obstacle checks (zero auto-solvers)",
+        help="[RECOMMENDED] Master CAD deterministic PCB drafting rulers (diff_pair / bga_fanout / corridor / bus_river / diff_bundle / power_fanout / via_fence / gloss / bundle_inspect / place_array) outputting draw-pcb JSON fragments & exact obstacle checks (zero auto-solvers)",
     )
     pruler.add_argument(
         "mode",
@@ -195,9 +195,11 @@ def main(argv: list[str] | None = None) -> int:
             "gloss",
             "bundle_inspect",
             "bundle-inspect",
+            "place_array",
+            "place-array",
         ],
         default=None,
-        help="Ruler mode: diff_pair, bga_fanout, corridor, bus_river, diff_bundle, power_fanout, via_fence, gloss, or bundle_inspect (may also be given inside --spec)",
+        help="Ruler mode: diff_pair, bga_fanout, corridor, bus_river, diff_bundle, power_fanout, via_fence, gloss, bundle_inspect, or place_array (may also be given inside --spec)",
     )
     pruler.add_argument("--spec", type=Path, default=None, help="Path to JSON spec for the selected ruler mode")
     pruler.add_argument("--path", type=Path, default=None, help="Optional source .eprj3/.epcb2/.epro2 for pad lookup, BGA ref, collision pre-check, or corridor/bundle_inspect/gloss query")

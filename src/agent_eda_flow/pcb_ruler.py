@@ -19,6 +19,7 @@ Supported deterministic modes:
   7. `via_fence`      — Coplanar / along-trace / perimeter shielding ground via fence.
   8. `gloss`          — Pure geometric 45° smoothing & sub-10mil staircase cleanup (zero rerouting).
   9. `bundle_inspect` — Read-only multi-net bus planning eye + natural non-crossing order + 200-mil grid HD PNG.
+ 10. `place_array`    — Explicit IPC-7351 component array & zero-collision silkscreen ruler + real-board/M3 keepout checks.
 """
 
 from __future__ import annotations
@@ -41,13 +42,19 @@ from .eprj3_parser import (
     point_in_polygon,
 )
 from .pcb_metrics import (
+    DEFAULT_MOUNTING_HOLE_KEEPOUT_MIL,
     NATIVE_SLOT_CLEARANCE_MIL,
+    MountingHoleGeom,
     SlotHoleGeom,
     _is_octilinear_seg,
     _seg_seg_dist,
     _seg_to_point_dist,
     collect_pcb_slot_holes,
+    component_pad_bbox,
     compute_diff_pair_coupling_metrics,
+    detect_pcb_mounting_holes,
+    estimate_silk_text_bbox,
+    is_exempt_structural_component,
     point_to_hole_edge_dist,
     point_to_pad_edge_dist,
     seg_to_hole_edge_dist,
@@ -825,6 +832,9 @@ class _BoardObstacleIndex:
         self.vias_grid: dict[tuple[int, int], list[Any]] = {}
         self.tracks_grid: dict[tuple[int, int, int], list[PcbTrack]] = {}
         self.slot_holes: list[SlotHoleGeom] = collect_pcb_slot_holes(pcb)
+        self.mounting_holes: list[MountingHoleGeom] = detect_pcb_mounting_holes(pcb)
+        self.comp_bboxes_by_side: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {1: [], 2: []}
+        self.silks_by_layer: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {3: [], 4: []}
         self.outline_pts: list[tuple[float, float]] = list(pcb.board_outline) if len(pcb.board_outline) >= 3 else []
         self.outline_edges: list[tuple[float, float, float, float]] = (
             [
@@ -841,10 +851,26 @@ class _BoardObstacleIndex:
         )
 
         for des, comp in pcb.components.items():
+            if comp.layer_id in {1, 2} and not is_exempt_structural_component(comp):
+                self.comp_bboxes_by_side[comp.layer_id].append((des, component_pad_bbox(comp)))
             for p in comp.pads:
                 hw, hh = 0.5 * p.width, 0.5 * p.height
                 for cell in self._cells(p.x - hw, p.y - hh, p.x + hw, p.y + hh):
                     self.pads_grid.setdefault(cell, []).append((des, p))
+
+        for s in pcb.silk_texts:
+            s_des = s.text.strip()
+            if s_des in pcb.components and s.layer_id in {3, 4}:
+                stb = estimate_silk_text_bbox(
+                    s.x,
+                    s.y,
+                    s_des,
+                    float(s.font_size or 40.0),
+                    float(s.angle),
+                    str(getattr(s, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"),
+                    mirror=bool(s.mirror),
+                )
+                self.silks_by_layer[int(s.layer_id)].append((s_des, stb))
 
         for v in (*pcb.vias, *pcb.footprint_vias):
             vr = 0.5 * v.via_d
@@ -1271,6 +1297,276 @@ class _BoardObstacleIndex:
                 )
 
         return out
+
+    def _rect_signed_gap(
+        self, a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+    ) -> float:
+        dx = max(0.0, a[0] - b[2], b[0] - a[2])
+        dy = max(0.0, a[1] - b[3], b[1] - a[3])
+        if dx == 0.0 and dy == 0.0:
+            ox = min(a[2], b[2]) - max(a[0], b[0])
+            oy = min(a[3], b[3]) - max(a[1], b[1])
+            return -min(ox, oy)
+        return math.hypot(dx, dy) if (dx > 0.0 and dy > 0.0) else max(dx, dy)
+
+    def _rect_outline_gap(self, bb: tuple[float, float, float, float]) -> float:
+        if not self.outline_edges:
+            return 999999.0
+        x1, y1, x2, y2 = bb
+        corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        if any(not point_in_polygon(px, py, self.outline_pts, eps=0.05) for px, py in corners):
+            return -1.0
+        edges = (
+            (x1, y1, x2, y1),
+            (x2, y1, x2, y2),
+            (x2, y2, x1, y2),
+            (x1, y2, x1, y1),
+        )
+        return min(
+            _seg_seg_dist(ax, ay, bx, by, ex1, ey1, ex2, ey2)
+            for ax, ay, bx, by in edges
+            for ex1, ey1, ex2, ey2 in self.outline_edges
+        )
+
+    def _rect_hole_gap(self, bb: tuple[float, float, float, float], hole: SlotHoleGeom) -> float:
+        x1, y1, x2, y2 = bb
+        if hole.circle is not None:
+            cx, cy, r = hole.circle
+            dx = max(x1 - cx, 0.0, cx - x2)
+            dy = max(y1 - cy, 0.0, cy - y2)
+            return math.hypot(dx, dy) - r
+        if len(hole.polygon) >= 3:
+            poly = list(hole.polygon)
+            corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2), (0.5 * (x1 + x2), 0.5 * (y1 + y2)))
+            if any(point_in_polygon(px, py, poly, eps=0.0) for px, py in corners) or any(
+                x1 <= vx <= x2 and y1 <= vy <= y2 for vx, vy in poly
+            ):
+                return 0.0
+            edges = (
+                (x1, y1, x2, y1),
+                (x2, y1, x2, y2),
+                (x2, y2, x1, y2),
+                (x1, y2, x1, y1),
+            )
+            return min(seg_to_hole_edge_dist(ax, ay, bx, by, hole) for ax, ay, bx, by in edges)
+        return max(0.0, self._rect_signed_gap(bb, hole.bbox))
+
+    def check_component_placement(
+        self,
+        ref: str,
+        side_layer_id: int,
+        bbox: tuple[float, float, float, float],
+        *,
+        clearance_mil: float = 12.0,
+        slot_clearance_mil: float = NATIVE_SLOT_CLEARANCE_MIL,
+        edge_clearance_mil: float | None = None,
+        mounting_hole_keepout_mil: float = DEFAULT_MOUNTING_HOLE_KEEPOUT_MIL,
+        ignore_refs: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Check a proposed component placement bbox against real board components, outline, slots, M3 holes & keepouts."""
+        ign = set(ignore_refs or ())
+        ign.add(ref)
+        lid = int(side_layer_id)
+        clr = float(clearance_mil)
+        slot_clr = float(slot_clearance_mil) if slot_clearance_mil > 0 else 0.0
+        edge_clr = self._default_edge_clr(edge_clearance_mil)
+        mh_clr = float(mounting_hole_keepout_mil) if mounting_hole_keepout_mil > 0 else 0.0
+        cx, cy = 0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])
+        out: list[dict[str, Any]] = []
+
+        # 1. Existing non-exempt same-side components (>= clearance_mil IPC-7351)
+        for odes, obb in self.comp_bboxes_by_side.get(lid, ()):
+            if odes in ign:
+                continue
+            if (
+                bbox[2] + clr < obb[0]
+                or obb[2] + clr < bbox[0]
+                or bbox[3] + clr < obb[1]
+                or obb[3] + clr < bbox[1]
+            ):
+                continue
+            gap = self._rect_signed_gap(bbox, obb)
+            if gap < clr - 0.05:
+                out.append(
+                    {
+                        "kind": "component_clearance",
+                        "ref": ref,
+                        "layer_id": lid,
+                        "obstacle": odes,
+                        "gap_mil": round(gap, 3),
+                        "required_mil": round(clr, 3),
+                        "at_mil": [round(0.5 * (obb[0] + obb[2]), 2), round(0.5 * (obb[1] + obb[3]), 2)],
+                    }
+                )
+
+        # 2. Rounded board outline edge clearance
+        if edge_clr > 0.0 and self.outline_edges:
+            gap_e = self._rect_outline_gap(bbox)
+            if gap_e < edge_clr - 0.05:
+                out.append(
+                    {
+                        "kind": "component_board_edge",
+                        "ref": ref,
+                        "layer_id": lid,
+                        "obstacle": "BOARD_OUTLINE",
+                        "gap_mil": round(gap_e, 3),
+                        "required_mil": round(edge_clr, 3),
+                        "at_mil": [round(cx, 2), round(cy, 2)],
+                    }
+                )
+
+        # 3. Board cutouts & footprint slot/holes (native 11.8 mil rule)
+        if slot_clr > 0.0 and self.slot_holes:
+            for hole in self.slot_holes:
+                if hole.owner and hole.owner in ign:
+                    continue
+                hx1, hy1, hx2, hy2 = hole.bbox
+                if (
+                    bbox[2] + slot_clr < hx1
+                    or bbox[0] - slot_clr > hx2
+                    or bbox[3] + slot_clr < hy1
+                    or bbox[1] - slot_clr > hy2
+                ):
+                    continue
+                gap_h = self._rect_hole_gap(bbox, hole)
+                if gap_h < slot_clr - 0.05:
+                    out.append(
+                        {
+                            "kind": "component_slot_cutout",
+                            "ref": ref,
+                            "layer_id": lid,
+                            "obstacle": hole.hole_id,
+                            "gap_mil": round(gap_h, 3),
+                            "required_mil": round(slot_clr, 3),
+                            "at_mil": [round(0.5 * (hx1 + hx2), 2), round(0.5 * (hy1 + hy2), 2)],
+                        }
+                    )
+
+        # 4. M2/M2.5/M3/M4+ mounting hole screw-head mechanical keepout (+50 mil outside outer ring, BOTH faces!)
+        if mh_clr > 0.0 and self.mounting_holes:
+            for mh in self.mounting_holes:
+                if mh.owner and mh.owner in ign:
+                    continue
+                reach = mh.outer_ring_r_mil + mh_clr
+                if (
+                    bbox[2] + reach < mh.cx
+                    or bbox[0] - reach > mh.cx
+                    or bbox[3] + reach < mh.cy
+                    or bbox[1] - reach > mh.cy
+                ):
+                    continue
+                dx = max(bbox[0] - mh.cx, 0.0, mh.cx - bbox[2])
+                dy = max(bbox[1] - mh.cy, 0.0, mh.cy - bbox[3])
+                gap_ring = math.hypot(dx, dy) - mh.outer_ring_r_mil
+                if gap_ring < mh_clr - 0.05:
+                    out.append(
+                        {
+                            "kind": "component_mounting_hole_keepout",
+                            "ref": ref,
+                            "layer_id": lid,
+                            "obstacle": mh.hole_id,
+                            "hole_owner": mh.owner,
+                            "gap_mil": round(gap_ring, 3),
+                            "required_mil": round(mh_clr, 3),
+                            "at_mil": [round(mh.cx, 2), round(mh.cy, 2)],
+                        }
+                    )
+
+        # 5. Component keepout regions (`COMPONENT` or `ALL`)
+        for reg in self.pcb.regions:
+            if reg.layer_id not in {lid, 12}:
+                continue
+            if not ({pt.upper() for pt in reg.prohibit_types} & {"COMPONENT", "ALL"}):
+                continue
+            gap_r = self._rect_signed_gap(bbox, reg.bbox)
+            if gap_r < 0.0:
+                out.append(
+                    {
+                        "kind": "component_keepout",
+                        "ref": ref,
+                        "layer_id": lid,
+                        "obstacle": f"REGION({reg.name or reg.region_id})",
+                        "gap_mil": round(gap_r, 3),
+                        "required_mil": 0.0,
+                        "at_mil": [round(cx, 2), round(cy, 2)],
+                    }
+                )
+
+        return out
+
+    def check_silk_bbox(
+        self,
+        ref: str,
+        silk_layer_id: int,
+        tb: tuple[float, float, float, float],
+        *,
+        ignore_refs: set[str] | None = None,
+        board_margin_mil: float = 12.0,
+        pad_clearance_mil: float = 4.0,
+        via_clearance_mil: float = 3.0,
+        silk_gap_mil: float = 2.0,
+    ) -> list[dict[str, Any]]:
+        """Check a proposed silkscreen text bbox against board outline, existing pads, vias, bodies & silks."""
+        ign = set(ignore_refs or ())
+        ign.add(ref)
+        slid = int(silk_layer_id)
+        copper_lid = 1 if slid == 3 else 2
+        cx, cy = 0.5 * (tb[0] + tb[2]), 0.5 * (tb[1] + tb[3])
+        hits: list[dict[str, Any]] = []
+
+        if self.outline_edges:
+            if self._rect_outline_gap(tb) < board_margin_mil - 0.05:
+                hits.append({"kind": "silk_off_board", "ref": ref, "obstacle": "BOARD_OUTLINE", "at_mil": [round(cx, 2), round(cy, 2)]})
+        else:
+            bx1, by1, bx2, by2 = self.pcb.board_bbox
+            if (
+                tb[0] < bx1 + board_margin_mil
+                or tb[2] > bx2 - board_margin_mil
+                or tb[1] < by1 + board_margin_mil
+                or tb[3] > by2 - board_margin_mil
+            ):
+                hits.append({"kind": "silk_off_board", "ref": ref, "obstacle": "BOARD_BBOX", "at_mil": [round(cx, 2), round(cy, 2)]})
+
+        seen_p: set[int] = set()
+        for cell in self._cells(tb[0] - pad_clearance_mil, tb[1] - pad_clearance_mil, tb[2] + pad_clearance_mil, tb[3] + pad_clearance_mil):
+            for des, p in self.pads_grid.get(cell, ()):
+                pid = id(p)
+                if pid in seen_p or des in ign or p.layer_id not in {copper_lid, 12}:
+                    continue
+                seen_p.add(pid)
+                pbb = (p.x - 0.5 * p.width, p.y - 0.5 * p.height, p.x + 0.5 * p.width, p.y + 0.5 * p.height)
+                if self._rect_signed_gap(tb, pbb) < pad_clearance_mil - 0.05:
+                    hits.append({"kind": "silk_over_pad", "ref": ref, "obstacle": f"{des}.{p.num}", "at_mil": [round(cx, 2), round(cy, 2)]})
+                    return hits
+
+        seen_v: set[int] = set()
+        for cell in self._cells(tb[0] - 25.0, tb[1] - 25.0, tb[2] + 25.0, tb[3] + 25.0):
+            for ov in self.vias_grid.get(cell, ()):
+                vid = id(ov)
+                if vid in seen_v:
+                    continue
+                seen_v.add(vid)
+                near_x = min(max(ov.x, tb[0]), tb[2])
+                near_y = min(max(ov.y, tb[1]), tb[3])
+                if math.hypot(ov.x - near_x, ov.y - near_y) < 0.5 * ov.via_d + via_clearance_mil:
+                    hits.append({"kind": "silk_over_via", "ref": ref, "obstacle": f"VIA({ov.net})", "at_mil": [round(ov.x, 2), round(ov.y, 2)]})
+                    return hits
+
+        for odes, obb in self.comp_bboxes_by_side.get(copper_lid, ()):
+            if odes in ign:
+                continue
+            if self._rect_signed_gap(tb, obb) < -0.05:
+                hits.append({"kind": "silk_over_body", "ref": ref, "obstacle": odes, "at_mil": [round(cx, 2), round(cy, 2)]})
+                return hits
+
+        for odes, otb in self.silks_by_layer.get(slid, ()):
+            if odes in ign:
+                continue
+            if self._rect_signed_gap(tb, otb) < silk_gap_mil - 0.05:
+                hits.append({"kind": "silk_over_silk", "ref": ref, "obstacle": odes, "at_mil": [round(cx, 2), round(cy, 2)]})
+                return hits
+
+        return hits
 
     def min_segment_clearance(
         self,
@@ -4869,6 +5165,495 @@ def inspect_bundle(
 
 
 # ---------------------------------------------------------------------------
+# Ruler 10: Explicit IPC-7351 Component Array & Silkscreen Ruler (`place_array`)
+# ---------------------------------------------------------------------------
+
+_IPC_FOOTPRINT_DIMS_MIL: tuple[tuple[re.Pattern[str], tuple[float, float]], ...] = (
+    (re.compile(r"(?:^|[RCFL_\-])01005(?:\b|_)", re.IGNORECASE), (20.0, 9.0)),
+    (re.compile(r"(?:^|[RCFL_\-])0201(?:\b|_)", re.IGNORECASE), (31.0, 13.0)),
+    (re.compile(r"(?:^|[RCFL_\-])0402(?:\b|_)", re.IGNORECASE), (56.5, 22.0)),
+    (re.compile(r"(?:^|[RCFL_\-])0603(?:\b|_)", re.IGNORECASE), (92.0, 36.0)),
+    (re.compile(r"(?:^|[RCFL_\-])0805(?:\b|_)", re.IGNORECASE), (114.0, 56.0)),
+    (re.compile(r"(?:^|[RCFL_\-])1206(?:\b|_)", re.IGNORECASE), (156.0, 68.0)),
+    (re.compile(r"(?:^|[RCFL_\-])1210(?:\b|_)", re.IGNORECASE), (156.0, 106.0)),
+    (re.compile(r"DFN1006", re.IGNORECASE), (44.0, 26.0)),
+    (re.compile(r"SOD-?323", re.IGNORECASE), (102.0, 52.0)),
+    (re.compile(r"SOD-?123", re.IGNORECASE), (146.0, 68.0)),
+    (re.compile(r"SOT-?323", re.IGNORECASE), (88.0, 84.0)),
+    (re.compile(r"SOT-?23-?5", re.IGNORECASE), (118.0, 114.0)),
+    (re.compile(r"SOT-?23-?6", re.IGNORECASE), (118.0, 114.0)),
+    (re.compile(r"SOT-?23", re.IGNORECASE), (116.0, 96.0)),
+)
+
+
+def _lookup_footprint_dims_mil(footprint: str) -> tuple[float, float] | None:
+    fp = (footprint or "").strip()
+    if not fp:
+        return None
+    for pat, dims in _IPC_FOOTPRINT_DIMS_MIL:
+        if pat.search(fp):
+            return dims
+    return None
+
+
+def _rotated_component_local_bbox(
+    comp: Any,
+    target_side_layer: int,
+    target_angle_deg: float,
+) -> tuple[float, float, float, float]:
+    """Derotate existing PCB component's pads back to native 0° local frame, then apply target side/rotation.
+
+    Returns `(min_x, min_y, max_x, max_y)` relative to component origin `(0, 0)`.
+    """
+    if not comp.pads:
+        bw = max(20.0, comp.bbox[2] - comp.bbox[0])
+        bh = max(20.0, comp.bbox[3] - comp.bbox[1])
+        rad = math.radians(target_angle_deg % 360.0)
+        ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+        ew, eh = bw * ca + bh * sa, bw * sa + bh * ca
+        return (-0.5 * ew, -0.5 * eh, 0.5 * ew, 0.5 * eh)
+
+    old_rad = math.radians(float(comp.angle) % 360.0)
+    cos_o, sin_o = math.cos(-old_rad), math.sin(-old_rad)
+    old_bot = int(comp.layer_id) == 2
+
+    new_rad = math.radians(float(target_angle_deg) % 360.0)
+    cos_n, sin_n = math.cos(new_rad), math.sin(new_rad)
+    new_bot = int(target_side_layer) == 2
+
+    delta_ang = (float(target_angle_deg) - float(comp.angle)) % 180.0
+    swap_pad_wh = 45.0 <= delta_ang <= 135.0
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for p in comp.pads:
+        # World -> unrotated board-side local -> native top-side local
+        dx, dy = p.x - comp.x, p.y - comp.y
+        ux = dx * cos_o - dy * sin_o
+        uy = dx * sin_o + dy * cos_o
+        if old_bot:
+            uy = -uy
+        # Native top-side local -> target side & rotation
+        ty_pre = -uy if new_bot else uy
+        nx = ux * cos_n - ty_pre * sin_n
+        ny = ux * sin_n + ty_pre * cos_n
+        pw, ph = (p.height, p.width) if swap_pad_wh else (p.width, p.height)
+        xs.extend((nx - 0.5 * pw, nx + 0.5 * pw))
+        ys.extend((ny - 0.5 * ph, ny + 0.5 * ph))
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _rotated_box_extents(w: float, h: float, angle_deg: float) -> tuple[float, float]:
+    rad = math.radians(float(angle_deg) % 360.0)
+    ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+    return (w * ca + h * sa, w * sa + h * ca)
+
+
+def _rect_signed_gap_pure(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    dx = max(0.0, a[0] - b[2], b[0] - a[2])
+    dy = max(0.0, a[1] - b[3], b[1] - a[3])
+    if dx == 0.0 and dy == 0.0:
+        ox = min(a[2], b[2]) - max(a[0], b[0])
+        oy = min(a[3], b[3]) - max(a[1], b[1])
+        return -min(ox, oy)
+    return math.hypot(dx, dy) if (dx > 0.0 and dy > 0.0) else max(dx, dy)
+
+
+def compute_place_array(
+    spec: Mapping[str, Any],
+    *,
+    project_path: Path | None = None,
+    pcb: ParsedPcb | None = None,
+) -> dict[str, Any]:
+    """Deterministic IPC-7351 explicit component array & zero-collision silkscreen ruler (zero auto-placement!).
+
+    The Agent explicitly specifies `refs`, `origin_mil`, `side`, `rotation_deg`, `cols`, `body_gap_mil`
+    (default 14.0, hard floor >= 10.0), `row_gap_mil` (default 28.0 for 14/8 mil via streets), and
+    `silk_side` (`N|S|E|W|auto_clear`). The ruler expands exact coordinates and checks real-board
+    obstacles (>= 12 mil component clearance, rounded board edge, 11.8 mil slots, and +50 mil M3
+    mounting hole screw-head keepout rings) — reporting conflicts honestly without ever auto-moving!
+    """
+    loaded_pcb = _load_pcb_optional(project_path, pcb)
+    warnings: list[str] = []
+
+    raw_refs = spec.get("refs")
+    if not isinstance(raw_refs, (list, tuple)) or not raw_refs:
+        raise ValueError("place_array requires a non-empty 'refs' list")
+
+    origin_x, origin_y = _pt2(spec.get("origin_mil"), "origin_mil")
+
+    raw_side = spec.get("side")
+    raw_lid = spec.get("layer_id")
+    if raw_side is not None:
+        side = str(raw_side).strip().lower()
+        if side not in {"top", "bottom"}:
+            raise ValueError(f"side must be 'top' or 'bottom', got {raw_side!r}")
+        layer_id = 1 if side == "top" else 2
+        if raw_lid is not None and int(raw_lid) != layer_id:
+            raise ValueError(f"Conflicting side={side!r} and layer_id={raw_lid!r}")
+    elif raw_lid is not None:
+        layer_id = int(raw_lid)
+        if layer_id not in {1, 2}:
+            raise ValueError(f"layer_id must be 1 or 2, got {raw_lid!r}")
+        side = "top" if layer_id == 1 else "bottom"
+    else:
+        side = "top"
+        layer_id = 1
+
+    raw_rot = spec.get("rotation_deg", spec.get("angle_deg", spec.get("angle", 0.0)))
+    rot_default = round(_finite_float(raw_rot, "rotation_deg") % 360.0, 2)
+
+    raw_cols = spec.get("cols")
+    if raw_cols is None:
+        cols = len(raw_refs)
+    else:
+        if isinstance(raw_cols, bool) or not isinstance(raw_cols, int) or raw_cols < 1:
+            raise ValueError(f"cols must be an integer >= 1, got {raw_cols!r}")
+        cols = int(raw_cols)
+
+    body_gap = _finite_float(spec.get("body_gap_mil", 14.0), "body_gap_mil")
+    if body_gap < 10.0 - 1e-9:
+        raise ValueError(
+            f"body_gap_mil ({body_gap:.2f} mil) violates IPC-7351 hard floor >= 10.0 mil "
+            "(recommended >= 14.0 mil to prevent brick-wall solder-bridge & rework defects)"
+        )
+
+    row_gap = _finite_float(spec.get("row_gap_mil", 28.0), "row_gap_mil")
+    if row_gap < 10.0 - 1e-9:
+        raise ValueError(
+            f"row_gap_mil ({row_gap:.2f} mil) violates IPC-7351 hard floor >= 10.0 mil "
+            "(recommended >= 28.0 mil to reserve a 14/8 mil via & routing street)"
+        )
+
+    raw_silk_side = str(spec.get("silk_side", "auto_clear") or "auto_clear").strip()
+    silk_side_norm = "auto_clear" if raw_silk_side.lower() == "auto_clear" else raw_silk_side.upper()
+    if silk_side_norm not in {"N", "S", "E", "W", "auto_clear"}:
+        raise ValueError(f"silk_side must be 'N', 'S', 'E', 'W', or 'auto_clear', got {raw_silk_side!r}")
+
+    silk_font_size = _pos_float(spec.get("silk_font_size_mil", 22.0), "silk_font_size_mil")
+    if silk_font_size < 16.0:
+        warnings.append(f"silk_font_size_mil={silk_font_size:.1f} is below readable 18 mil SMT silkscreen floor.")
+
+    col_dir = str(spec.get("col_dir", "+x") or "+x").strip().lower()
+    row_dir = str(spec.get("row_dir", "+y") or "+y").strip().lower()
+    if col_dir not in {"+x", "-x"}:
+        raise ValueError(f"col_dir must be '+x' or '-x', got {col_dir!r}")
+    if row_dir not in {"+y", "-y"}:
+        raise ValueError(f"row_dir must be '+y' or '-y', got {row_dir!r}")
+    col_sign = 1.0 if col_dir == "+x" else -1.0
+    row_sign = 1.0 if row_dir == "+y" else -1.0
+
+    clearance_mil = _finite_float(spec.get("clearance_mil", 12.0), "clearance_mil")
+    mh_keepout_mil = _finite_float(
+        spec.get("mounting_hole_keepout_mil", DEFAULT_MOUNTING_HOLE_KEEPOUT_MIL),
+        "mounting_hole_keepout_mil",
+    )
+    slot_clearance_mil = _finite_float(
+        spec.get("slot_clearance_mil", NATIVE_SLOT_CLEARANCE_MIL),
+        "slot_clearance_mil",
+    )
+    edge_clearance_mil = (
+        _finite_float(spec["edge_clearance_mil"], "edge_clearance_mil")
+        if spec.get("edge_clearance_mil") is not None
+        else None
+    )
+    default_fp = str(spec.get("footprint") or "").strip()
+
+    # Resolve per-item geometry deterministically
+    resolved_items: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+    for idx, entry in enumerate(raw_refs):
+        if isinstance(entry, str):
+            ref = entry.strip()
+            item_fp = default_fp
+            item_bw = None
+            item_bh = None
+            item_rot = rot_default
+        elif isinstance(entry, Mapping):
+            ref = str(entry.get("ref") or entry.get("designator") or "").strip()
+            item_fp = str(entry.get("footprint") or default_fp).strip()
+            item_bw = entry.get("body_w", entry.get("body_w_mil"))
+            item_bh = entry.get("body_h", entry.get("body_h_mil"))
+            item_rot = round(
+                _finite_float(entry.get("rotation_deg", entry.get("angle", rot_default)), f"refs[{idx}].rotation_deg")
+                % 360.0,
+                2,
+            )
+        else:
+            raise ValueError(f"refs[{idx}] must be a designator string or object, got {entry!r}")
+        if not ref:
+            raise ValueError(f"refs[{idx}] has empty designator")
+        if ref in seen_refs:
+            raise ValueError(f"Duplicate designator {ref!r} in refs")
+        seen_refs.add(ref)
+
+        if item_bw is not None or item_bh is not None:
+            if item_bw is None or item_bh is None:
+                raise ValueError(f"refs[{idx}] ({ref}): specify both body_w and body_h")
+            bw0 = _pos_float(item_bw, f"refs[{idx}].body_w")
+            bh0 = _pos_float(item_bh, f"refs[{idx}].body_h")
+            eff_w, eff_h = _rotated_box_extents(bw0, bh0, item_rot)
+            local_bb = (-0.5 * eff_w, -0.5 * eff_h, 0.5 * eff_w, 0.5 * eff_h)
+            size_source = "explicit_dims"
+        elif loaded_pcb is not None and ref in loaded_pcb.components:
+            comp = loaded_pcb.components[ref]
+            local_bb = _rotated_component_local_bbox(comp, layer_id, item_rot)
+            eff_w = local_bb[2] - local_bb[0]
+            eff_h = local_bb[3] - local_bb[1]
+            item_fp = item_fp or comp.footprint_name
+            size_source = "pcb_component"
+        else:
+            dims_lu = _lookup_footprint_dims_mil(item_fp)
+            if dims_lu is None:
+                raise ValueError(
+                    f"refs[{idx}] ({ref}): cannot determine component size — provide project_path with {ref}, "
+                    f"explicit body_w/body_h, or a recognized footprint (got {item_fp!r})"
+                )
+            eff_w, eff_h = _rotated_box_extents(dims_lu[0], dims_lu[1], item_rot)
+            local_bb = (-0.5 * eff_w, -0.5 * eff_h, 0.5 * eff_w, 0.5 * eff_h)
+            size_source = "ipc_footprint_table"
+
+        off_x = 0.5 * (local_bb[0] + local_bb[2])
+        off_y = 0.5 * (local_bb[1] + local_bb[3])
+        resolved_items.append(
+            {
+                "ref": ref,
+                "row": idx // cols,
+                "col": idx % cols,
+                "footprint": item_fp,
+                "rot_deg": item_rot,
+                "eff_w": eff_w,
+                "eff_h": eff_h,
+                "off_x": off_x,
+                "off_y": off_y,
+                "size_source": size_source,
+            }
+        )
+
+    rows = (len(resolved_items) + cols - 1) // cols
+    if rows > 1 and row_gap < 24.0 - 1e-6:
+        warnings.append(
+            f"row_gap_mil={row_gap:.1f} is < 24.0 mil across {rows} rows (tight for 14/8 mil via + dual solder-mask dams; recommended >= 28.0 mil)."
+        )
+
+    col_widths = [0.0] * cols
+    row_heights = [0.0] * rows
+    for it in resolved_items:
+        col_widths[it["col"]] = max(col_widths[it["col"]], it["eff_w"])
+        row_heights[it["row"]] = max(row_heights[it["row"]], it["eff_h"])
+
+    col_centers: list[float] = [origin_x]
+    for c in range(1, cols):
+        col_centers.append(col_centers[-1] + col_sign * (0.5 * col_widths[c - 1] + body_gap + 0.5 * col_widths[c]))
+
+    row_centers: list[float] = [origin_y]
+    for r in range(1, rows):
+        row_centers.append(row_centers[-1] + row_sign * (0.5 * row_heights[r - 1] + row_gap + 0.5 * row_heights[r]))
+
+    # Compute exact placed bboxes first so silkscreen placement sees EVERY array member!
+    array_bboxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    for it in resolved_items:
+        bcx = col_centers[it["col"]]
+        bcy = row_centers[it["row"]]
+        px = round(bcx - it["off_x"], 3)
+        py = round(bcy - it["off_y"], 3)
+        bb = (
+            round(bcx - 0.5 * it["eff_w"], 3),
+            round(bcy - 0.5 * it["eff_h"], 3),
+            round(bcx + 0.5 * it["eff_w"], 3),
+            round(bcy + 0.5 * it["eff_h"], 3),
+        )
+        it["pos_mil"] = [px, py]
+        it["placed_bbox"] = bb
+        array_bboxes.append((it["ref"], bb))
+
+    obs_index = _BoardObstacleIndex(loaded_pcb) if loaded_pcb is not None else None
+    collisions: list[dict[str, Any]] = []
+
+    # Real-board obstacle verification (NEVER auto-moves any component!)
+    if obs_index is not None:
+        for it in resolved_items:
+            hits = obs_index.check_component_placement(
+                it["ref"],
+                layer_id,
+                it["placed_bbox"],
+                clearance_mil=clearance_mil,
+                slot_clearance_mil=slot_clearance_mil,
+                edge_clearance_mil=edge_clearance_mil,
+                mounting_hole_keepout_mil=mh_keepout_mil,
+                ignore_refs=seen_refs,
+            )
+            collisions.extend(hits)
+
+    # Deterministic zero-collision silkscreen placement
+    silk_layer_id = 4 if layer_id == 2 else 3
+    silk_mirror = layer_id == 2
+    placed_silks: list[tuple[str, tuple[float, float, float, float]]] = []
+
+    def _make_silk_candidate(
+        ref_s: str,
+        bb: tuple[float, float, float, float],
+        s_tag: str,
+        s_ang: float,
+        standoff: float,
+    ) -> tuple[dict[str, Any], tuple[float, float, float, float]]:
+        zero_tb = estimate_silk_text_bbox(0.0, 0.0, ref_s, silk_font_size, s_ang, "CENTER_MIDDLE", mirror=silk_mirror)
+        hw = 0.5 * (zero_tb[2] - zero_tb[0])
+        hh = 0.5 * (zero_tb[3] - zero_tb[1])
+        bcx, bcy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+        if s_tag == "N":
+            sx, sy = bcx, bb[3] + standoff + hh
+        elif s_tag == "S":
+            sx, sy = bcx, bb[1] - standoff - hh
+        elif s_tag == "E":
+            sx, sy = bb[2] + standoff + hw, bcy
+        else:  # "W"
+            sx, sy = bb[0] - standoff - hw, bcy
+        sx, sy = round(sx, 3), round(sy, 3)
+        tb = estimate_silk_text_bbox(sx, sy, ref_s, silk_font_size, s_ang, "CENTER_MIDDLE", mirror=silk_mirror)
+        silk_obj = {
+            "x": sx,
+            "y": sy,
+            "angle": round(s_ang, 2),
+            "mirror": silk_mirror,
+            "visible": True,
+            "font_size": round(silk_font_size, 1),
+            "origin": "CENTER_MIDDLE",
+        }
+        return silk_obj, tb
+
+    def _silk_is_clean(ref_s: str, tb: tuple[float, float, float, float]) -> list[dict[str, Any]]:
+        shits: list[dict[str, Any]] = []
+        for oref, obb in array_bboxes:
+            req_g = 4.2 if oref == ref_s else 1.0
+            if _rect_signed_gap_pure(tb, obb) < req_g - 0.05:
+                shits.append({"kind": "silk_over_body", "ref": ref_s, "obstacle": oref, "at_mil": [round(0.5 * (tb[0] + tb[2]), 2), round(0.5 * (tb[1] + tb[3]), 2)]})
+                return shits
+        for oref, otb in placed_silks:
+            if _rect_signed_gap_pure(tb, otb) < 2.5 - 0.05:
+                shits.append({"kind": "silk_over_silk", "ref": ref_s, "obstacle": oref, "at_mil": [round(0.5 * (tb[0] + tb[2]), 2), round(0.5 * (tb[1] + tb[3]), 2)]})
+                return shits
+        if obs_index is not None:
+            shits.extend(obs_index.check_silk_bbox(ref_s, silk_layer_id, tb, ignore_refs=seen_refs))
+        return shits
+
+    placements_patch: dict[str, dict[str, Any]] = {}
+    items_out: list[dict[str, Any]] = []
+    for it in resolved_items:
+        ref_s = it["ref"]
+        bb = it["placed_bbox"]
+        r_idx = it["row"]
+        if silk_side_norm == "auto_clear":
+            if rows == 1:
+                side_order = ["N", "S", "E", "W"]
+            elif (r_idx == 0 and row_sign > 0) or (r_idx == rows - 1 and row_sign < 0):
+                side_order = ["S", "N", "W", "E"]
+            elif (r_idx == rows - 1 and row_sign > 0) or (r_idx == 0 and row_sign < 0):
+                side_order = ["N", "S", "E", "W"]
+            else:
+                side_order = ["N", "S", "E", "W"]
+            candidates = [
+                (s_t, ang_c, st_c)
+                for st_c in (4.5, 6.5)
+                for s_t in side_order
+                for ang_c in (0.0, 90.0)
+            ]
+        else:
+            candidates = [
+                (silk_side_norm, 0.0, 4.5),
+                (silk_side_norm, 90.0, 4.5),
+                (silk_side_norm, 0.0, 7.5),
+                (silk_side_norm, 90.0, 7.5),
+            ]
+
+        chosen_silk: dict[str, Any] | None = None
+        chosen_tb: tuple[float, float, float, float] | None = None
+        chosen_side = candidates[0][0]
+        fallback_hits: list[dict[str, Any]] = []
+        for c_idx, (s_t, ang_c, st_c) in enumerate(candidates):
+            s_obj, s_tb = _make_silk_candidate(ref_s, bb, s_t, ang_c, st_c)
+            shits = _silk_is_clean(ref_s, s_tb)
+            if c_idx == 0:
+                chosen_silk, chosen_tb, chosen_side, fallback_hits = s_obj, s_tb, s_t, shits
+            if not shits:
+                chosen_silk, chosen_tb, chosen_side, fallback_hits = s_obj, s_tb, s_t, []
+                break
+
+        assert chosen_silk is not None and chosen_tb is not None
+        placed_silks.append((ref_s, chosen_tb))
+        if fallback_hits:
+            collisions.extend(fallback_hits)
+
+        placements_patch[ref_s] = {
+            "pos_mil": it["pos_mil"],
+            "angle": it["rot_deg"],
+            "layer_id": layer_id,
+            "silk": chosen_silk,
+        }
+        items_out.append(
+            {
+                "ref": ref_s,
+                "row": it["row"],
+                "col": it["col"],
+                "footprint": it["footprint"],
+                "size_source": it["size_source"],
+                "pos_mil": it["pos_mil"],
+                "rot_deg": it["rot_deg"],
+                "angle": it["rot_deg"],
+                "side": side,
+                "layer_id": layer_id,
+                "body_w_mil": round(it["eff_w"], 2),
+                "body_h_mil": round(it["eff_h"], 2),
+                "placed_bbox_mil": list(bb),
+                "silk_side_chosen": chosen_side,
+                "silk": chosen_silk,
+            }
+        )
+
+    arr_x1 = min(it["placed_bbox"][0] for it in resolved_items)
+    arr_y1 = min(it["placed_bbox"][1] for it in resolved_items)
+    arr_x2 = max(it["placed_bbox"][2] for it in resolved_items)
+    arr_y2 = max(it["placed_bbox"][3] for it in resolved_items)
+
+    return {
+        "schema": SCHEMA,
+        "mode": "place_array",
+        "side": side,
+        "layer_id": layer_id,
+        "origin_mil": [origin_x, origin_y],
+        "rotation_deg": rot_default,
+        "cols": cols,
+        "rows": rows,
+        "body_gap_mil": round(body_gap, 2),
+        "row_gap_mil": round(row_gap, 2),
+        "silk_side": silk_side_norm,
+        "summary": {
+            "count": len(items_out),
+            "rows": rows,
+            "cols": cols,
+            "array_bbox_mil": [round(arr_x1, 2), round(arr_y1, 2), round(arr_x2, 2), round(arr_y2, 2)],
+            "min_col_gap_mil": round(body_gap, 2) if cols > 1 else None,
+            "min_row_gap_mil": round(row_gap, 2) if rows > 1 else None,
+            "board_checked": obs_index is not None,
+            "collision_count": len(collisions),
+            "component_collision_count": sum(1 for c in collisions if c["kind"] == "component_clearance"),
+            "mounting_hole_collision_count": sum(1 for c in collisions if c["kind"] == "component_mounting_hole_keepout"),
+            "slot_collision_count": sum(1 for c in collisions if c["kind"] == "component_slot_cutout"),
+            "board_edge_collision_count": sum(1 for c in collisions if c["kind"] == "component_board_edge"),
+            "silk_collision_count": sum(1 for c in collisions if str(c["kind"]).startswith("silk_")),
+        },
+        "placements": placements_patch,
+        "items": items_out,
+        "collisions": collisions,
+        "warnings": warnings,
+        "draw_pcb_patch": {"units": "mil", "placements": placements_patch},
+    }
+
+
+# ---------------------------------------------------------------------------
 # Unified Dispatcher (CLI + MCP)
 # ---------------------------------------------------------------------------
 
@@ -4882,6 +5667,7 @@ SUPPORTED_RULER_MODES: tuple[str, ...] = (
     "via_fence",
     "gloss",
     "bundle_inspect",
+    "place_array",
 )
 
 
@@ -4912,6 +5698,8 @@ def run_pcb_ruler(
         return compute_gloss(spec, project_path=project_path, pcb=pcb)
     if m == "bundle_inspect":
         return inspect_bundle(spec, project_path=project_path, pcb=pcb)
+    if m == "place_array":
+        return compute_place_array(spec, project_path=project_path, pcb=pcb)
     raise ValueError(
         f"Unknown pcb_ruler mode {mode!r}; expected one of {', '.join(SUPPORTED_RULER_MODES)}"
     )

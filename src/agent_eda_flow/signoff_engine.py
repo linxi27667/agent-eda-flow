@@ -43,11 +43,17 @@ from .eprj3_parser import (
 from .pcb_audit import (
     DIFF_SUFFIX_PAIRS,
     RF_NET_RE,
+    audit_placement_dfm_p21,
     audit_timing_groups,
     compute_diff_pair_body_coupling,
     detect_hv_nets,
     detect_isolated_domains,
     resolve_pcb_layer_roles,
+)
+from .pcb_metrics import (
+    component_pad_bbox,
+    estimate_silk_text_bbox,
+    is_exempt_structural_component,
 )
 from .pcb_writer import PcbPatch, ViaSpec, write_pcb_patch
 
@@ -236,49 +242,33 @@ def audit_silkscreen_quality(
             )
     vias = [(v.x, v.y, v.via_d / 2.0 + via_clearance_mil) for v in pcb.vias]
 
-    def _silk_bbox_for_origin(
-        sx: float, sy: float, tw: float, th: float, angle_deg: float, origin: str
-    ) -> tuple[float, float, float, float]:
-        org = (origin or "CENTER_MIDDLE").strip().upper()
-        if org.startswith("LEFT"):
-            lx1, lx2 = 0.0, tw
-        elif org.startswith("RIGHT"):
-            lx1, lx2 = -tw, 0.0
-        else:
-            lx1, lx2 = -0.5 * tw, 0.5 * tw
-        if org.endswith("BOTTOM"):
-            ly1, ly2 = 0.0, th
-        elif org.endswith("TOP"):
-            ly1, ly2 = -th, 0.0
-        else:
-            ly1, ly2 = -0.5 * th, 0.5 * th
-        rad = math.radians(float(angle_deg) % 360.0)
-        ca, sa = math.cos(rad), math.sin(rad)
-        xs: list[float] = []
-        ys: list[float] = []
-        for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
-            xs.append(sx + lx * ca - ly * sa)
-            ys.append(sy + lx * sa + ly * ca)
-        return (min(xs), min(ys), max(xs), max(ys))
-
     # Map designator text labels (layer 3 = TopSilk, layer 4 = BotSilk)
     des_silks = [s for s in pcb.silk_texts if s.text.strip() in comp_map and s.layer_id in {3, 4}]
     boxes: list[tuple[str, tuple[float, float, float, float], int, float, bool]] = []
     for s in des_silks:
         des = s.text.strip()
-        fsize = max(25.0, float(s.font_size or 40.0))
-        tw = max(24.0, len(des) * fsize * 0.55)
-        th = max(20.0, fsize * 0.85)
-        tb = _silk_bbox_for_origin(
-            s.x, s.y, tw, th, float(s.angle), str(getattr(s, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE")
+        tb = estimate_silk_text_bbox(
+            s.x,
+            s.y,
+            des,
+            float(s.font_size or 40.0),
+            float(s.angle),
+            str(getattr(s, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"),
+            mirror=bool(s.mirror),
         )
         boxes.append((des, tb, s.layer_id, float(s.angle), bool(s.mirror)))
+
+    non_exempt_bodies: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {1: [], 2: []}
+    for odes, ocomp in comp_map.items():
+        if ocomp.layer_id in {1, 2} and not is_exempt_structural_component(ocomp):
+            non_exempt_bodies[ocomp.layer_id].append((odes, component_pad_bbox(ocomp)))
 
     over_pad: list[dict[str, Any]] = []
     over_via: list[dict[str, Any]] = []
     off_board: list[dict[str, Any]] = []
     flipped: list[dict[str, Any]] = []
     overlaps: list[dict[str, Any]] = []
+    over_body: list[dict[str, Any]] = []
     too_far: list[dict[str, Any]] = []
     misattributed: list[dict[str, Any]] = []
 
@@ -345,10 +335,36 @@ def audit_silkscreen_quality(
 
         for jdx in range(idx + 1, len(boxes)):
             odes, otb, oslid, _, _ = boxes[jdx]
-            if oslid == slid and _rect_gap(tb, otb) < 2.0:
-                overlaps.append({"pair": [des, odes], "x": round(cx, 1), "y": round(cy, 1)})
+            if oslid == slid and odes != des and _rect_gap(tb, otb) < 2.0:
+                overlaps.append({"pair": [des, odes], "silk_layer_id": slid, "x": round(cx, 1), "y": round(cy, 1)})
 
-    total_issues = len(over_pad) + len(over_via) + len(off_board) + len(flipped) + len(overlaps) + len(too_far) + len(misattributed)
+        for odes, opb in non_exempt_bodies.get(copper_lid, ()):
+            if odes == des:
+                continue
+            g_ob = _rect_gap(tb, opb)
+            if g_ob < -0.05:
+                over_body.append(
+                    {
+                        "designator": des,
+                        "hit_component": odes,
+                        "silk_layer_id": slid,
+                        "overlap_mil": round(-g_ob, 2),
+                        "x": round(cx, 1),
+                        "y": round(cy, 1),
+                    }
+                )
+                break
+
+    total_issues = (
+        len(over_pad)
+        + len(over_via)
+        + len(off_board)
+        + len(flipped)
+        + len(overlaps)
+        + len(over_body)
+        + len(too_far)
+        + len(misattributed)
+    )
     return {
         "checked_designators": len(boxes),
         "total_issues": total_issues,
@@ -357,6 +373,9 @@ def audit_silkscreen_quality(
         "silk_off_board": off_board,
         "silk_flipped": flipped,
         "silk_overlap": overlaps,
+        "silk_text_overlap": overlaps,
+        "silk_over_body": over_body,
+        "silk_text_over_other_body": over_body,
         "silk_too_far": too_far,
         "silk_misattributed": misattributed,
     }
@@ -906,13 +925,25 @@ def run_production_signoff(
         )
     for item in silk_rep["silk_overlap"][:5]:
         add(
-            "S4_SILK_COLLISION",
+            "S4_SILK_OVER_SILK",
             "warning",
             f"{item['pair'][0]} / {item['pair'][1]}",
             item["x"],
             item["y"],
             f"Designators {item['pair'][0]} and {item['pair'][1]} collide on the same silkscreen layer.",
-            "Run `agent-eda pcb-silk` to de-collide overlapping designators.",
+            "Relocate colliding designators cleanly (e.g. via `pcb-ruler place_array` or explicit `draw-pcb` silk coordinates).",
+            code="SILK_OVER_SILK",
+        )
+    for item in silk_rep.get("silk_over_body", [])[:5]:
+        add(
+            "S4_SILK_OVER_BODY",
+            "warning",
+            f"{item['designator']} -> {item['hit_component']}",
+            item["x"],
+            item["y"],
+            f"Designator '{item['designator']}' overlaps neighbor component {item['hit_component']} body/pad area ({item['overlap_mil']} mil).",
+            "Place each designator strictly outside neighbor component bodies and pads (e.g. in >= 28 mil via streets).",
+            code="SILK_OVER_BODY",
         )
     for item in silk_rep.get("silk_misattributed", [])[:5]:
         add(
@@ -1414,6 +1445,11 @@ def run_production_signoff(
     for _g_gate, g_sev, g_item, gx, gy, g_msg, g_fix in timing_group_rep_s7["findings"]:
         add("S7_TIMING_GROUP_SKEW", g_sev, g_item, gx, gy, g_msg, g_fix, code="TIMING_GROUP_SKEW")
 
+    # --- Gate P21: IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.3) ---
+    p21_rep_so = audit_placement_dfm_p21(pcb)
+    for p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix in p21_rep_so["findings"]:
+        add("P21_PLACEMENT_DFM_CRAFTSMANSHIP", p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix, code="P21_PLACEMENT_DFM")
+
     errors = [f for f in findings if f["severity"] == "error"]
     warnings = [f for f in findings if f["severity"] == "warning"]
 
@@ -1434,6 +1470,8 @@ def run_production_signoff(
             "paid_microvias": len(sub_free_vias),
             "soldermask_dam_violations": dam_violations,
             "silk_total_issues": silk_rep["total_issues"],
+            "silk_over_silk": len(silk_rep["silk_overlap"]),
+            "silk_over_body": len(silk_rep.get("silk_over_body", [])),
             "floating_zero_via_pours": unanchored_pours,
             "hs_vias_missing_return": hs_unpaired,
             "return_path_split_crossings": split_crossings,
@@ -1453,6 +1491,7 @@ def run_production_signoff(
             "diff_pair_coupling_issues": s7_diff_issues,
             "timing_groups_checked": timing_group_rep_s7["groups_checked"],
             "timing_group_errors": timing_group_rep_s7["error_count"],
+            "placement_dfm_p21": p21_rep_so["summary"],
         },
         "resolved_layer_roles": {str(k): v for k, v in sorted(resolved_layer_roles.items())},
         "diff_pair_coupling_metrics": s7_diff_pairs,
@@ -1471,6 +1510,7 @@ def run_production_signoff(
             "off_board": len(silk_rep["silk_off_board"]),
             "flipped": len(silk_rep["silk_flipped"]),
             "overlap": len(silk_rep["silk_overlap"]),
+            "over_body": len(silk_rep.get("silk_over_body", [])),
             "too_far": len(silk_rep["silk_too_far"]),
             "misattributed": len(silk_rep.get("silk_misattributed", [])),
         },

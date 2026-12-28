@@ -2987,6 +2987,11 @@ def audit_pcb_geometry(
     for p20_item, p20_x, p20_y, p20_msg, p20_fix in p20_rep["findings"]:
         add_finding("P20_ROUTING_CRAFTSMANSHIP", "warning", p20_item, p20_x, p20_y, p20_msg, p20_fix)
 
+    # --- Gate P21: IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.3) ---
+    p21_rep = audit_placement_dfm_p21(pcb)
+    for p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix in p21_rep["findings"]:
+        add_finding("P21_PLACEMENT_DFM_CRAFTSMANSHIP", p21_sev, p21_item, p21_x, p21_y, p21_msg, p21_fix)
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -3106,6 +3111,7 @@ def audit_pcb_geometry(
                 "hs_right_angle_count": hs_right_count,
             },
             "routing_craftsmanship_p20": p20_rep["summary"],
+            "placement_dfm_p21": p21_rep["summary"],
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),
             "warning_count": len(warnings),
@@ -3486,10 +3492,508 @@ def audit_routing_craftsmanship_p20(
     }
 
 
+def _rect_signed_gap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Signed edge-to-edge gap between two axis-aligned boxes (negative = overlap depth)."""
+    dx = max(0.0, a[0] - b[2], b[0] - a[2])
+    dy = max(0.0, a[1] - b[3], b[1] - a[3])
+    if dx == 0.0 and dy == 0.0:
+        ox = min(a[2], b[2]) - max(a[0], b[0])
+        oy = min(a[3], b[3]) - max(a[1], b[1])
+        return -min(ox, oy)
+    if dx > 0.0 and dy > 0.0:
+        return math.hypot(dx, dy)
+    return max(dx, dy)
+
+
+def audit_placement_dfm_p21(
+    pcb: ParsedPcb,
+    *,
+    courtyard_error_mil: float = 8.0,
+    courtyard_warn_mil: float = 12.0,
+    mounting_hole_keepout_mil: float = 50.0,
+    min_mounting_hole_diam_mil: float = 75.0,
+    passive_channel_min_mil: float = 24.0,
+    silk_overlap_gap_mil: float = 2.0,
+) -> dict[str, Any]:
+    """Gate P21: Deterministic IPC-7351 Placement DFM, Mounting-Hole Keepout, Silk Collision & Passive Channel Audit (Wave 7.3).
+
+    Pure read-only spatial checks (zero auto-placement):
+      1. `courtyard_body_clearance`: same-side distinct non-exempt component pad/body envelope clearance
+         (`< 8.0 mil` error, `8.0–12.0 mil` warning; exempts hollow heatsinks/frames like `U1` & mechanical markers).
+      2. `mounting_hole_keepout`: M2/M2.5/M3/M4+ mounting holes & SMT standoffs (`>= 75 mil` hole or `H*/MH*/M*`)
+         require `>= 50.0 mil` (1.27 mm) screw-head/standoff clearance outside the outer ring on BOTH board faces.
+      3. `silk_collision`: estimates mirror/angle/origin-aware visible designator text bboxes to flag both
+         same-layer `silk_text_overlap` (`silk_over_silk`) and `silk_text_over_other_body` (`silk_over_body`).
+      4. `passive_via_channel_pitch`: flags 2D-padlocked SMD passive clusters lacking a `>= 24.0 mil` via street
+         (cannot drop a `14/8 mil` via + dual solder-mask dams).
+    """
+    from .pcb_metrics import (
+        component_pad_bbox,
+        detect_pcb_mounting_holes,
+        estimate_silk_text_bbox,
+        is_exempt_structural_component,
+        is_smd_two_pin_passive,
+    )
+
+    err_lim = float(courtyard_error_mil)
+    warn_lim = max(err_lim, float(courtyard_warn_mil))
+    mh_keepout = float(mounting_hole_keepout_mil)
+    mh_min_d = float(min_mounting_hole_diam_mil)
+    chan_lim = float(passive_channel_min_mil)
+    silk_gap_lim = float(silk_overlap_gap_mil)
+
+    # Precompute pad_bboxes and structural exemptions once
+    comp_items_by_side: dict[int, list[tuple[str, Any, tuple[float, float, float, float]]]] = {1: [], 2: []}
+    pad_bboxes: dict[str, tuple[float, float, float, float]] = {}
+    exempt_refs: set[str] = set()
+    for des, comp in sorted(pcb.components.items()):
+        pb = component_pad_bbox(comp)
+        pad_bboxes[des] = pb
+        if is_exempt_structural_component(comp):
+            exempt_refs.add(des)
+            continue
+        if comp.layer_id in {1, 2}:
+            comp_items_by_side[comp.layer_id].append((des, comp, pb))
+
+    # 1. `courtyard_body_clearance` (spatial-hashed per board side)
+    courtyard_errors: list[dict[str, Any]] = []
+    courtyard_warnings: list[dict[str, Any]] = []
+    cell_cy = 150.0
+    for side_id in (1, 2):
+        items = comp_items_by_side[side_id]
+        grid: dict[tuple[int, int], list[int]] = {}
+        for idx, (_des, _comp, pb) in enumerate(items):
+            ix0 = int(math.floor((pb[0] - warn_lim) / cell_cy))
+            ix1 = int(math.floor((pb[2] + warn_lim) / cell_cy))
+            iy0 = int(math.floor((pb[1] - warn_lim) / cell_cy))
+            iy1 = int(math.floor((pb[3] + warn_lim) / cell_cy))
+            for gx in range(ix0, ix1 + 1):
+                for gy in range(iy0, iy1 + 1):
+                    grid.setdefault((gx, gy), []).append(idx)
+
+        seen_pairs: set[tuple[int, int]] = set()
+        for bucket in grid.values():
+            blen = len(bucket)
+            if blen < 2:
+                continue
+            for bi in range(blen):
+                i = bucket[bi]
+                d1, c1, b1 = items[i]
+                for bj in range(bi + 1, blen):
+                    j = bucket[bj]
+                    pair_k = (i, j) if i < j else (j, i)
+                    if pair_k in seen_pairs:
+                        continue
+                    seen_pairs.add(pair_k)
+                    d2, c2, b2 = items[j]
+                    if (
+                        b1[2] + warn_lim < b2[0]
+                        or b2[2] + warn_lim < b1[0]
+                        or b1[3] + warn_lim < b2[1]
+                        or b2[3] + warn_lim < b1[1]
+                    ):
+                        continue
+                    gap = _rect_signed_gap(b1, b2)
+                    if gap < err_lim - 0.05:
+                        mx = 0.5 * (max(b1[0], b2[0]) + min(b1[2], b2[2]))
+                        my = 0.5 * (max(b1[1], b2[1]) + min(b1[3], b2[3]))
+                        courtyard_errors.append(
+                            {
+                                "refs": [d1, d2],
+                                "layer_id": side_id,
+                                "gap_mil": round(gap, 2),
+                                "gap_mm": round(gap * 0.0254, 3),
+                                "required_mil": round(err_lim, 2),
+                                "footprints": [c1.footprint_name, c2.footprint_name],
+                                "x": round(mx, 2),
+                                "y": round(my, 2),
+                            }
+                        )
+                    elif gap < warn_lim - 0.05:
+                        mx = 0.5 * (max(b1[0], b2[0]) + min(b1[2], b2[2]))
+                        my = 0.5 * (max(b1[1], b2[1]) + min(b1[3], b2[3]))
+                        courtyard_warnings.append(
+                            {
+                                "refs": [d1, d2],
+                                "layer_id": side_id,
+                                "gap_mil": round(gap, 2),
+                                "gap_mm": round(gap * 0.0254, 3),
+                                "recommended_mil": round(warn_lim, 2),
+                                "footprints": [c1.footprint_name, c2.footprint_name],
+                                "x": round(mx, 2),
+                                "y": round(my, 2),
+                            }
+                        )
+    courtyard_errors.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+
+    # 2. `mounting_hole_keepout`: M2/M2.5/M3/M4+ holes require >= 50.0 mil outside outer ring on BOTH faces
+    mounting_holes = detect_pcb_mounting_holes(pcb, min_hole_diam_mil=mh_min_d)
+    mh_violations: list[dict[str, Any]] = []
+    if mounting_holes:
+        # Check all non-exempt SMD components on BOTH top & bottom sides
+        smd_targets: list[tuple[str, Any, tuple[float, float, float, float]]] = []
+        for des, comp in sorted(pcb.components.items()):
+            if des in exempt_refs or not comp.pads:
+                continue
+            if all(p.hole_d <= 0.1 and p.layer_id in {1, 2} for p in comp.pads):
+                smd_targets.append((des, comp, pad_bboxes[des]))
+        for mh in mounting_holes:
+            reach = mh.outer_ring_r_mil + mh_keepout
+            for des, comp, pb in smd_targets:
+                if mh.owner and des == mh.owner:
+                    continue
+                if pb[2] + reach < mh.cx or pb[0] - reach > mh.cx or pb[3] + reach < mh.cy or pb[1] - reach > mh.cy:
+                    continue
+                d_center = _rect_point_gap(pb[0], pb[1], pb[2], pb[3], mh.cx, mh.cy)
+                gap_ring = d_center - mh.outer_ring_r_mil
+                if gap_ring < mh_keepout - 0.05:
+                    mh_violations.append(
+                        {
+                            "hole_id": mh.hole_id,
+                            "hole_owner": mh.owner,
+                            "hole_source": mh.source,
+                            "hole_d_mil": mh.hole_d_mil,
+                            "outer_ring_r_mil": mh.outer_ring_r_mil,
+                            "ref": des,
+                            "layer_id": int(comp.layer_id),
+                            "footprint": comp.footprint_name,
+                            "gap_to_ring_mil": round(gap_ring, 2),
+                            "gap_to_ring_mm": round(gap_ring * 0.0254, 3),
+                            "required_mil": round(mh_keepout, 2),
+                            "x": round(comp.x, 2),
+                            "y": round(comp.y, 2),
+                            "hole_xy": [round(mh.cx, 2), round(mh.cy, 2)],
+                        }
+                    )
+    mh_violations.sort(key=lambda r: (r["gap_to_ring_mil"], r["hole_id"], r["ref"]))
+
+    # 3. `silk_over_silk` (`silk_text_overlap`) & `silk_over_body` (`silk_text_over_other_body`)
+    silk_boxes_by_layer: dict[int, list[tuple[str, tuple[float, float, float, float]]]] = {3: [], 4: []}
+    for s in pcb.silk_texts:
+        des = s.text.strip()
+        if des not in pcb.components or s.layer_id not in {3, 4}:
+            continue
+        tb = estimate_silk_text_bbox(
+            s.x,
+            s.y,
+            des,
+            float(s.font_size or 40.0),
+            float(s.angle),
+            str(getattr(s, "origin", "CENTER_MIDDLE") or "CENTER_MIDDLE"),
+            mirror=bool(s.mirror),
+        )
+        silk_boxes_by_layer[int(s.layer_id)].append((des, tb))
+
+    silk_text_overlap: list[dict[str, Any]] = []
+    silk_text_over_other_body: list[dict[str, Any]] = []
+    cell_sk = 120.0
+    for slid in (3, 4):
+        sitems = silk_boxes_by_layer[slid]
+        copper_lid = 1 if slid == 3 else 2
+        # 3a. Same-layer silk-vs-silk text overlap (spatial grid)
+        sgrid: dict[tuple[int, int], list[int]] = {}
+        for idx, (_des, tb) in enumerate(sitems):
+            for gx in range(int(math.floor((tb[0] - silk_gap_lim) / cell_sk)), int(math.floor((tb[2] + silk_gap_lim) / cell_sk)) + 1):
+                for gy in range(int(math.floor((tb[1] - silk_gap_lim) / cell_sk)), int(math.floor((tb[3] + silk_gap_lim) / cell_sk)) + 1):
+                    sgrid.setdefault((gx, gy), []).append(idx)
+        seen_sp: set[tuple[int, int]] = set()
+        for bucket in sgrid.values():
+            if len(bucket) < 2:
+                continue
+            for bi in range(len(bucket)):
+                i = bucket[bi]
+                d1, tb1 = sitems[i]
+                for bj in range(bi + 1, len(bucket)):
+                    j = bucket[bj]
+                    pk = (i, j) if i < j else (j, i)
+                    if pk in seen_sp:
+                        continue
+                    seen_sp.add(pk)
+                    d2, tb2 = sitems[j]
+                    if d1 == d2:
+                        continue
+                    g_sk = _rect_signed_gap(tb1, tb2)
+                    if g_sk < silk_gap_lim - 0.05:
+                        silk_text_overlap.append(
+                            {
+                                "pair": [d1, d2],
+                                "silk_layer_id": slid,
+                                "gap_mil": round(g_sk, 2),
+                                "x": round(0.5 * (tb1[0] + tb1[2]), 2),
+                                "y": round(0.5 * (tb1[1] + tb1[3]), 2),
+                            }
+                        )
+
+        # 3b. Silk text overlapping another non-exempt component's body/pad envelope
+        c_items = comp_items_by_side[copper_lid]
+        cgrid: dict[tuple[int, int], list[int]] = {}
+        for ci, (_odes, _oc, opb) in enumerate(c_items):
+            for gx in range(int(math.floor(opb[0] / cell_sk)), int(math.floor(opb[2] / cell_sk)) + 1):
+                for gy in range(int(math.floor(opb[1] / cell_sk)), int(math.floor(opb[3] / cell_sk)) + 1):
+                    cgrid.setdefault((gx, gy), []).append(ci)
+        for des, tb in sitems:
+            hit_other: tuple[str, float] | None = None
+            checked_ci: set[int] = set()
+            for gx in range(int(math.floor(tb[0] / cell_sk)), int(math.floor(tb[2] / cell_sk)) + 1):
+                for gy in range(int(math.floor(tb[1] / cell_sk)), int(math.floor(tb[3] / cell_sk)) + 1):
+                    for ci in cgrid.get((gx, gy), ()):
+                        if ci in checked_ci:
+                            continue
+                        checked_ci.add(ci)
+                        odes, _oc, opb = c_items[ci]
+                        if odes == des:
+                            continue
+                        g_ob = _rect_signed_gap(tb, opb)
+                        if g_ob < -0.05:
+                            if hit_other is None or g_ob < hit_other[1]:
+                                hit_other = (odes, g_ob)
+            if hit_other is not None:
+                silk_text_over_other_body.append(
+                    {
+                        "designator": des,
+                        "hit_component": hit_other[0],
+                        "silk_layer_id": slid,
+                        "overlap_mil": round(-hit_other[1], 2),
+                        "x": round(0.5 * (tb[0] + tb[2]), 2),
+                        "y": round(0.5 * (tb[1] + tb[3]), 2),
+                    }
+                )
+
+    silk_text_overlap.sort(key=lambda r: (r["gap_mil"], r["pair"][0], r["pair"][1]))
+    silk_text_over_other_body.sort(key=lambda r: (-r["overlap_mil"], r["designator"]))
+
+    # 4. `passive_via_channel_pitch`: 2D-padlocked SMD passive clusters (< 24 mil without orthogonal via street)
+    raw_tight_pairs: list[dict[str, Any]] = []
+    cluster_pairs: list[dict[str, Any]] = []
+    padlocked_passives: list[str] = []
+    cell_pv = 120.0
+    for side_id in (1, 2):
+        passives = [
+            (des, comp, pb)
+            for des, comp, pb in comp_items_by_side[side_id]
+            if is_smd_two_pin_passive(comp)
+        ]
+        if len(passives) < 2:
+            continue
+        pgrid: dict[tuple[int, int], list[int]] = {}
+        for idx, (_des, _comp, pb) in enumerate(passives):
+            for gx in range(int(math.floor((pb[0] - chan_lim) / cell_pv)), int(math.floor((pb[2] + chan_lim) / cell_pv)) + 1):
+                for gy in range(int(math.floor((pb[1] - chan_lim) / cell_pv)), int(math.floor((pb[3] + chan_lim) / cell_pv)) + 1):
+                    pgrid.setdefault((gx, gy), []).append(idx)
+        bx_blk: dict[str, bool] = {d: False for d, _, _ in passives}
+        by_blk: dict[str, bool] = {d: False for d, _, _ in passives}
+        side_tight: list[dict[str, Any]] = []
+        seen_pp: set[tuple[int, int]] = set()
+        for bucket in pgrid.values():
+            if len(bucket) < 2:
+                continue
+            for bi in range(len(bucket)):
+                i = bucket[bi]
+                d1, _c1, b1 = passives[i]
+                for bj in range(bi + 1, len(bucket)):
+                    j = bucket[bj]
+                    pk = (i, j) if i < j else (j, i)
+                    if pk in seen_pp:
+                        continue
+                    seen_pp.add(pk)
+                    d2, _c2, b2 = passives[j]
+                    dx = max(0.0, b1[0] - b2[2], b2[0] - b1[2])
+                    dy = max(0.0, b1[1] - b2[3], b2[1] - b1[3])
+                    g_p = math.hypot(dx, dy) if (dx > 0.0 and dy > 0.0) else max(dx, dy)
+                    if g_p < chan_lim - 0.05:
+                        if dx >= dy:
+                            bx_blk[d1] = True
+                            bx_blk[d2] = True
+                        if dy >= dx:
+                            by_blk[d1] = True
+                            by_blk[d2] = True
+                        rec = {
+                            "refs": [d1, d2],
+                            "layer_id": side_id,
+                            "gap_mil": round(g_p, 2),
+                            "required_channel_mil": round(chan_lim, 2),
+                            "x": round(0.25 * (b1[0] + b1[2] + b2[0] + b2[2]), 2),
+                            "y": round(0.25 * (b1[1] + b1[3] + b2[1] + b2[3]), 2),
+                        }
+                        side_tight.append(rec)
+                        raw_tight_pairs.append(rec)
+        locked_set = {d for d in bx_blk if bx_blk[d] and by_blk[d]}
+        padlocked_passives.extend(sorted(locked_set))
+        for rec in side_tight:
+            if rec["refs"][0] in locked_set or rec["refs"][1] in locked_set:
+                cluster_pairs.append(rec)
+
+    cluster_pairs.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+
+    # Assemble P21 findings (severity, item, x, y, msg, fix)
+    p21_findings: list[tuple[str, str, float, float, str, str]] = []
+    if courtyard_errors:
+        ce0 = courtyard_errors[0]
+        p21_findings.append(
+            (
+                "error",
+                f"P21:courtyard_error({len(courtyard_errors)})",
+                float(ce0["x"]),
+                float(ce0["y"]),
+                (
+                    f"P21 IPC-7351 Courtyard Error: {len(courtyard_errors)} same-side component pair(s) have "
+                    f"pad/body gap < {err_lim:.1f} mil (worst: {ce0['refs'][0]} <-> {ce0['refs'][1]} on L{ce0['layer_id']} "
+                    f"gap={ce0['gap_mil']:.2f} mil — brick-wall solder-bridge / rework risk)."
+                ),
+                "Space same-side SMD components >= 12.0 mil apart (use `pcb-ruler place_array` with body_gap_mil >= 14, row_gap_mil >= 28).",
+            )
+        )
+    if courtyard_warnings:
+        cw0 = courtyard_warnings[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:courtyard_warn({len(courtyard_warnings)})",
+                float(cw0["x"]),
+                float(cw0["y"]),
+                (
+                    f"P21 IPC-7351 Courtyard Warning: {len(courtyard_warnings)} same-side component pair(s) have "
+                    f"gap in [{err_lim:.1f}, {warn_lim:.1f}) mil (tightest: {cw0['refs'][0]} <-> {cw0['refs'][1]} "
+                    f"L{cw0['layer_id']} gap={cw0['gap_mil']:.2f} mil; standard SMT >= {warn_lim:.1f} mil)."
+                ),
+                "Maintain >= 12.0 mil IPC-7351 nominal courtyard clearance for clean SMT inspection and rework.",
+            )
+        )
+    if mh_violations:
+        mh0 = mh_violations[0]
+        sample_refs = ", ".join(dict.fromkeys(v["ref"] for v in mh_violations[:6]))
+        p21_findings.append(
+            (
+                "error",
+                f"P21:mounting_hole_keepout({len(mh_violations)})",
+                float(mh0["x"]),
+                float(mh0["y"]),
+                (
+                    f"P21 Mechanical Keepout Error: {len(mh_violations)} SMD component(s) encroach within "
+                    f"< {mh_keepout:.1f} mil ({mh_keepout * 0.0254:.2f} mm) of mounting hole outer ring "
+                    f"(worst: {mh0['ref']} L{mh0['layer_id']} gap={mh0['gap_to_ring_mil']:.2f} mil from {mh0['hole_id']}; "
+                    f"affected: {sample_refs})."
+                ),
+                f"Keep all top/bottom SMD parts >= {mh_keepout:.0f} mil (recommended >= 55 mil) outside M2/M2.5/M3/M4 mounting hole outer rings.",
+            )
+        )
+    if silk_text_overlap:
+        so0 = silk_text_overlap[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_over_silk({len(silk_text_overlap)})",
+                float(so0["x"]),
+                float(so0["y"]),
+                (
+                    f"P21 Silkscreen Collision: {len(silk_text_overlap)} same-layer designator text pair(s) collide "
+                    f"(e.g. {so0['pair'][0]} / {so0['pair'][1]} L{so0['silk_layer_id']} gap={so0['gap_mil']:.2f} mil)."
+                ),
+                "Relocate overlapping designators cleanly using `pcb-ruler place_array` or explicit `draw-pcb` silk coordinates.",
+            )
+        )
+    if silk_text_over_other_body:
+        sb0 = silk_text_over_other_body[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:silk_over_body({len(silk_text_over_other_body)})",
+                float(sb0["x"]),
+                float(sb0["y"]),
+                (
+                    f"P21 Silkscreen Over Neighbor Body: {len(silk_text_over_other_body)} designator label(s) land "
+                    f"on another component's body/pad area (e.g. '{sb0['designator']}' over {sb0['hit_component']})."
+                ),
+                "Place each designator strictly outside neighbor component bodies and pads (e.g. in >= 28 mil via streets).",
+            )
+        )
+    if cluster_pairs:
+        cp0 = cluster_pairs[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:passive_via_channel({len(cluster_pairs)})",
+                float(cp0["x"]),
+                float(cp0["y"]),
+                (
+                    f"P21 Passive Via-Channel Lockup: {len(padlocked_passives)} SMD passive(s) across "
+                    f"{len(cluster_pairs)} clustered pair(s) have < {chan_lim:.1f} mil gap on BOTH X & Y axes "
+                    f"(no room for 14/8 mil via + dual solder-mask dams; e.g. {cp0['refs'][0]}/{cp0['refs'][1]} "
+                    f"L{cp0['layer_id']} gap={cp0['gap_mil']:.2f} mil)."
+                ),
+                "Reserve >= 28.0 mil row streets between passive arrays (`pcb-ruler place_array` default row_gap_mil=28.0) for unobstructed via fanout.",
+            )
+        )
+
+    p21_error_count = len(courtyard_errors) + len(mh_violations)
+    p21_warning_count = (
+        len(courtyard_warnings) + len(silk_text_overlap) + len(silk_text_over_other_body) + len(cluster_pairs)
+    )
+    return {
+        "summary": {
+            "courtyard_body_clearance": {
+                "error_limit_mil": round(err_lim, 2),
+                "warning_limit_mil": round(warn_lim, 2),
+                "error_count": len(courtyard_errors),
+                "warning_count": len(courtyard_warnings),
+                "errors": courtyard_errors[:30],
+                "warnings": courtyard_warnings[:30],
+            },
+            "mounting_hole_keepout": {
+                "keepout_margin_mil": round(mh_keepout, 2),
+                "min_hole_diam_mil": round(mh_min_d, 2),
+                "mounting_holes_detected": len(mounting_holes),
+                "mounting_holes": [
+                    {
+                        "hole_id": mh.hole_id,
+                        "owner": mh.owner,
+                        "source": mh.source,
+                        "x": mh.cx,
+                        "y": mh.cy,
+                        "hole_d_mil": mh.hole_d_mil,
+                        "outer_ring_r_mil": mh.outer_ring_r_mil,
+                        "keepout_r_mil": round(mh.outer_ring_r_mil + mh_keepout, 2),
+                    }
+                    for mh in mounting_holes
+                ],
+                "violation_count": len(mh_violations),
+                "violated_refs": sorted({v["ref"] for v in mh_violations}),
+                "violations": mh_violations[:100],
+            },
+            "silk_collision": {
+                "silk_text_overlap_count": len(silk_text_overlap),
+                "silk_text_over_other_body_count": len(silk_text_over_other_body),
+                "silk_text_overlap": silk_text_overlap[:30],
+                "silk_text_over_other_body": silk_text_over_other_body[:30],
+            },
+            "passive_via_channel_pitch": {
+                "min_channel_mil": round(chan_lim, 2),
+                "padlocked_passives_count": len(padlocked_passives),
+                "cluster_pair_count": len(cluster_pairs),
+                "raw_tight_pair_count": len(raw_tight_pairs),
+                "cluster_pairs": cluster_pairs[:30],
+            },
+            "error_count": p21_error_count,
+            "warning_count": p21_warning_count,
+            "total_issues": p21_error_count + p21_warning_count,
+        },
+        "findings": p21_findings,
+    }
+
+
 def format_pcb_audit_text(report: dict[str, Any]) -> str:
-    """Format a concise human-readable PCB audit text report with prominent P20 craftsmanship metrics."""
+    """Format a concise human-readable PCB audit text report with prominent P20 & P21 craftsmanship metrics."""
     sm = report.get("summary") or {}
     p20 = sm.get("routing_craftsmanship_p20") or {}
+    p21 = sm.get("placement_dfm_p21") or {}
+    p21_cy = p21.get("courtyard_body_clearance") or {}
+    p21_mh = p21.get("mounting_hole_keepout") or {}
+    p21_sk = p21.get("silk_collision") or {}
+    p21_pv = p21.get("passive_via_channel_pitch") or {}
     status = "PASS" if report.get("passed") else "FAIL"
     lines = [
         f"=== AgentEDA-Flow PCB Audit: {report.get('pcb_title', 'PCB')} [{status}] ===",
@@ -3509,6 +4013,17 @@ def format_pcb_audit_text(report: dict[str, Any]) -> str:
             f"  excessive_detour_nets    : {p20.get('excessive_detour_nets_count', 0)}\n"
             f"  slot_clearance_violations: {p20.get('slot_clearance_violations_count', 0)} "
             f"(limit={p20.get('slot_clearance_limit_mil', 11.8)} mil)"
+        ),
+        "--- P21 IPC-7351 Placement DFM & Craftsmanship Audit ---",
+        (
+            f"  courtyard_body_clearance : errors={p21_cy.get('error_count', 0)} (<{p21_cy.get('error_limit_mil', 8.0)} mil), "
+            f"warnings={p21_cy.get('warning_count', 0)} (<{p21_cy.get('warning_limit_mil', 12.0)} mil)\n"
+            f"  mounting_hole_keepout    : violations={p21_mh.get('violation_count', 0)} "
+            f"(holes={p21_mh.get('mounting_holes_detected', 0)}, keepout={p21_mh.get('keepout_margin_mil', 50.0)} mil)\n"
+            f"  silk_collision           : silk_over_silk={p21_sk.get('silk_text_overlap_count', 0)}, "
+            f"silk_over_body={p21_sk.get('silk_text_over_other_body_count', 0)}\n"
+            f"  passive_via_channel_pitch: cluster_pairs={p21_pv.get('cluster_pair_count', 0)} "
+            f"(padlocked={p21_pv.get('padlocked_passives_count', 0)}, raw<24mil={p21_pv.get('raw_tight_pair_count', 0)})"
         ),
     ]
     findings = report.get("findings") or []
@@ -3565,11 +4080,13 @@ def render_pcb_audit_svg(pcb: ParsedPcb, report: dict[str, Any]) -> str:
         f'agent-eda-flow PCB Audit Map — {html.escape(pcb.title)} ({sm["board_size_mm"][0]}×{sm["board_size_mm"][1]} mm)</text>'
     )
     p20_s = sm.get("routing_craftsmanship_p20") or {}
+    p21_s = sm.get("placement_dfm_p21") or {}
     svg.append(
         f'<text x="24" y="50" fill="#94A3B8" font-family="Consolas, monospace" font-size="12">'
         f'Components: {sm["components"]} | Nets: {sm["nets"]} | Tracks: {sm["tracks"]} | Vias: {sm["vias"]} | '
         f'P20[off45={p20_s.get("off_45_segments_count", 0)}, stair={p20_s.get("staircase_clusters_count", 0)}, '
-        f'detour={p20_s.get("excessive_detour_nets_count", 0)}, slot11.8={p20_s.get("slot_clearance_violations_count", 0)}]</text>'
+        f'detour={p20_s.get("excessive_detour_nets_count", 0)}, slot11.8={p20_s.get("slot_clearance_violations_count", 0)}] | '
+        f'P21[err={p21_s.get("error_count", 0)}, warn={p21_s.get("warning_count", 0)}]</text>'
     )
     svg.append(
         f'<rect x="{canvas_w - 280}" y="14" width="256" height="34" rx="6" fill="{status_color}" fill-opacity="0.18" stroke="{status_color}" stroke-width="1.5"/>'

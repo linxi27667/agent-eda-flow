@@ -3335,20 +3335,80 @@ def _summarize_sch_drc_rule_counts(drc_val: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
+_LARGE_PROJECT_SOURCE_BYTES = 3 * 1024 * 1024  # 3 MB total .epcb2/.esch2 -> 180 s cold-mount budget
+_DEFAULT_CLIENT_MOUNT_TIMEOUT_S = 30.0
+_LARGE_CLIENT_MOUNT_TIMEOUT_S = 180.0
+
+
+def compute_project_source_bytes(project_dir: Path | None) -> int:
+    """Return total byte size of `.epcb2` and `.esch2` files under `project_dir` (ignoring `.tmp`)."""
+    if project_dir is None:
+        return 0
+    try:
+        root = Path(project_dir).resolve()
+        if not root.exists():
+            return 0
+        if root.is_file():
+            root = root.parent
+    except OSError:
+        return 0
+    total = 0
+    for sub in root.rglob("*"):
+        if ".tmp" in sub.parts or ".git" in sub.parts:
+            continue
+        if sub.is_file() and sub.suffix.lower() in {".epcb2", ".esch2"}:
+            try:
+                total += sub.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def resolve_client_mount_timeout_s(
+    project_dir: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> float:
+    """Resolve adaptive EasyEDA Pro cold-mount polling timeout in seconds.
+
+    Priority:
+      1. `AEF_CLIENT_MOUNT_TIMEOUT_S` environment variable (positive finite float);
+      2. `180.0 s` when total `.epcb2` + `.esch2` size in `project_dir` exceeds `3 MB`;
+      3. `30.0 s` default for standard-sized projects.
+    """
+    env_map = os.environ if env is None else env
+    raw_env = env_map.get("AEF_CLIENT_MOUNT_TIMEOUT_S")
+    if raw_env is not None and str(raw_env).strip():
+        try:
+            val = float(str(raw_env).strip())
+            if math.isfinite(val) and val > 0.0:
+                return max(1.0, val)
+        except ValueError:
+            pass
+    if compute_project_source_bytes(project_dir) > _LARGE_PROJECT_SOURCE_BYTES:
+        return _LARGE_CLIENT_MOUNT_TIMEOUT_S
+    return _DEFAULT_CLIENT_MOUNT_TIMEOUT_S
+
+
 def _build_single_session_sch_screenshots_js(
     out_dir: Path,
     *,
     settle_ms: int = 350,
     zoom_settle_ms: int = 250,
     page_indices: list[int] | None = None,
+    mount_timeout_s: float = _DEFAULT_CLIENT_MOUNT_TIMEOUT_S,
 ) -> str:
     """Build ONE self-contained EasyEDA Pro JS batch script exporting ALL (or selected) schematic sheets in a single open session.
 
-    Includes in-canvas blank-image detection and up to 2 automatic retries per blank/undersized page.
+    Includes adaptive cold-mount polling (zero extra wait once ready) and in-canvas blank-image retry.
     """
     out_dir_str = str(out_dir.resolve())
     s_ms = max(50, int(settle_ms))
     z_ms = max(50, int(zoom_settle_ms))
+    poll_ms = 750
+    mount_ms = max(1000, int(round(float(mount_timeout_s) * 1000)))
+    max_rounds = max(1, int(math.ceil(mount_ms / poll_ms)))
+    mount_sec = int(round(mount_ms / 1000))
     target_indices_js = json.dumps(page_indices) if page_indices is not None else "null"
     return f"""'use strict';
 async function waitMs(ms) {{
@@ -3364,12 +3424,12 @@ async function waitReady() {{
 async function pagesOf() {{
   await waitReady();
   let pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-  for (let i = 0; i < 40 && (!Array.isArray(pages) || pages.length === 0); i += 1) {{
-    await waitMs(500);
+  for (let i = 0; i < {max_rounds} && (!Array.isArray(pages) || pages.length === 0); i += 1) {{
+    await waitMs({poll_ms});
     pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
   }}
   if (!Array.isArray(pages) || !pages.length) {{
-    throw new Error('schematic pages unavailable (project not loaded?)');
+    throw new Error('schematic pages unavailable after {mount_sec}s (project not loaded?)');
   }}
   return pages;
 }}
@@ -3543,7 +3603,12 @@ def _export_schematic_screenshots_single_session(
         return {"ok": False, "fallback_legacy": True, "error": f"Project index not found: {idx_file}"}
 
     page_est = max(1, sum(1 for _ in (pdir / "sch").rglob("*.esch2")) if (pdir / "sch").is_dir() else 1)
-    eff_timeout_ms = int(timeout_ms) if timeout_ms is not None else max(120_000, 12_000 * page_est + 45_000)
+    mount_s = resolve_client_mount_timeout_s(pdir)
+    eff_timeout_ms = (
+        int(timeout_ms)
+        if timeout_ms is not None
+        else max(120_000, 12_000 * page_est + 45_000, int((mount_s + 60.0) * 1000))
+    )
 
     conn = _ensure_lceda_server_connected(cli_bin)
     if not conn.get("ok"):
@@ -3552,7 +3617,11 @@ def _export_schematic_screenshots_single_session(
 
     src_sid: str | None = None
     try:
-        opened = _run_lceda_cli(cli_bin, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        opened = _run_lceda_cli(
+            cli_bin,
+            ["open", "--path", str(idx_file), "--headless", "true"],
+            timeout=max(120, int(mount_s) + 30),
+        )
         oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
         src_sid = str(oval["sessionId"]) if (opened.get("ok") and oval.get("sessionId")) else None
         if not src_sid:
@@ -3568,6 +3637,7 @@ def _export_schematic_screenshots_single_session(
                 settle_ms=settle_ms,
                 zoom_settle_ms=zoom_settle_ms,
                 page_indices=indices,
+                mount_timeout_s=mount_s,
             )
             with tempfile.TemporaryDirectory() as td:
                 cf = Path(td) / "sch_screenshots_single_session.js"
@@ -3836,9 +3906,10 @@ def run_client_verification(
         "doctor": doc_check,
     }
 
+    mount_s = resolve_client_mount_timeout_s(pdir)
     if run_sch_drc:
         pages = sum(1 for _ in (pdir / "sch").rglob("*.esch2"))
-        timeout = str(max(180_000, 8000 * pages + 30_000))
+        timeout = str(max(180_000, 8000 * pages + 30_000, int((mount_s + 90.0) * 1000)))
         drc_res = run_eprj3_script("eda", ["sch-drc", "--dir", str(pdir), "--timeout", timeout])
         drc_data = drc_res.get("data") if isinstance(drc_res.get("data"), dict) else {}
         drc_val = drc_data.get("value") if isinstance(drc_data.get("value"), dict) else {}
@@ -4399,7 +4470,12 @@ def client_project_ops(
     boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
 
     try:
-        opened = _run_lceda_cli(bin_path, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        mount_s = resolve_client_mount_timeout_s(pdir)
+        opened = _run_lceda_cli(
+            bin_path,
+            ["open", "--path", str(idx_file), "--headless", "true"],
+            timeout=max(120, int(mount_s) + 30),
+        )
         oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
         src_sid = oval.get("sessionId")
         if not (opened.get("ok") and src_sid):
@@ -4408,8 +4484,13 @@ def client_project_ops(
             exported = _invoke_project_ops_in_session(
                 bin_path,
                 str(src_sid),
-                {"action": "export-epro2", "friendlyName": friendly_name, "rebuildPours": bool(rebuild_pours)},
-                timeout_ms=150000,
+                {
+                    "action": "export-epro2",
+                    "friendlyName": friendly_name,
+                    "rebuildPours": bool(rebuild_pours),
+                    "mountTimeoutMs": int(round(mount_s * 1000)),
+                },
+                timeout_ms=max(150000, int((mount_s + 90.0) * 1000)),
             )
         finally:
             _close_lceda_session(bin_path, str(src_sid))
@@ -4555,7 +4636,12 @@ def export_project_to_epro2_bytes(
     boot_sid = str(conn["session_id"]) if conn.get("session_id") else None
 
     try:
-        opened = _run_lceda_cli(bin_path, ["open", "--path", str(idx_file), "--headless", "true"], timeout=120)
+        mount_s = resolve_client_mount_timeout_s(pdir)
+        opened = _run_lceda_cli(
+            bin_path,
+            ["open", "--path", str(idx_file), "--headless", "true"],
+            timeout=max(120, int(mount_s) + 30),
+        )
         oval = opened.get("value") if isinstance(opened.get("value"), dict) else {}
         src_sid = oval.get("sessionId")
         if not (opened.get("ok") and src_sid):
@@ -4564,8 +4650,13 @@ def export_project_to_epro2_bytes(
             exported = _invoke_project_ops_in_session(
                 bin_path,
                 str(src_sid),
-                {"action": "export-epro2", "friendlyName": base_name, "rebuildPours": bool(rebuild_pours)},
-                timeout_ms=150000,
+                {
+                    "action": "export-epro2",
+                    "friendlyName": base_name,
+                    "rebuildPours": bool(rebuild_pours),
+                    "mountTimeoutMs": int(round(mount_s * 1000)),
+                },
+                timeout_ms=max(150000, int((mount_s + 90.0) * 1000)),
             )
         finally:
             _close_lceda_session(bin_path, str(src_sid))

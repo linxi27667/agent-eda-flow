@@ -3294,11 +3294,303 @@ def audit_slot_clearances(
     return hits
 
 
+# ===========================================================================
+# Section 6: IPC-7351 Placement DFM, Mounting Holes & Silkscreen BBox Helpers (Wave 7.3)
+# ===========================================================================
+
+DEFAULT_COURTYARD_ERROR_MIL = 8.0
+DEFAULT_COURTYARD_WARN_MIL = 12.0
+DEFAULT_MOUNTING_HOLE_MIN_DIAM_MIL = 75.0
+DEFAULT_MOUNTING_HOLE_KEEPOUT_MIL = 50.0
+DEFAULT_PASSIVE_VIA_CHANNEL_MIL = 24.0
+
+_EXEMPT_MECH_REF_RE = re.compile(
+    r"^(?:H|MH|M|FID|MARK|LOGO|SHIELD|HS|MECH|TP|HOLE|MTG)\d*$",
+    re.IGNORECASE,
+)
+_EXEMPT_MECH_META_RE = re.compile(
+    r"(?:散热|HEATSINK|HEAT_?SINK|SHIELD_?CAN|BRACKET|STANDOFF|MOUNTING_?HOLE|"
+    r"FIDUCIAL|LOGO|TEST_?POINT|SMTWE\d|SMD_BD\d|SCREW_?HOLE|M[2345](?:\.5)?\s*HOLE)",
+    re.IGNORECASE,
+)
+_MOUNTING_HOLE_REF_RE = re.compile(r"^(?:H|MH|M|HOLE|MTG)\d+$", re.IGNORECASE)
+_MOUNTING_HOLE_META_RE = re.compile(
+    r"(?:M[2345](?:\.5)?(?:[\s_-]|$)|MOUNT|STANDOFF|SMTWE\d|SCREW|散热|HEATSINK|HEAT_?SINK|HOLE)",
+    re.IGNORECASE,
+)
+_CONNECTOR_OR_POWER_REF_RE = re.compile(
+    r"^(?:J|CN|P|CON|CONN|USB|RJ|DC|HDMI|DP|VGA|DVI|CARD|SD|TF|SIM|AUDIO|JACK|"
+    r"FPC|FFC|SW|KEY|BTN|RLY|RELAY|F|FUSE|L|IND|TB|HDR|X|ANT|SMA|IPEX|BAT|BATT)\d*$",
+    re.IGNORECASE,
+)
+_SMD_PASSIVE_REF_RE = re.compile(r"^(?:R|C|L|FB)\d+$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class MountingHoleGeom:
+    """Canonical mounting hole / standoff geometry (M2/M2.5/M3/M4+) in board mil coordinates."""
+
+    hole_id: str
+    owner: str
+    cx: float
+    cy: float
+    hole_d_mil: float
+    outer_ring_r_mil: float
+    source: str  # "pad_hole" | "standoff_fp_hole" | "mech_component" | "board_cutout"
+
+
+def component_pad_bbox(comp: PcbComponent) -> tuple[float, float, float, float]:
+    """Return exact copper pad bounding box `(x1, y1, x2, y2)` in mil, falling back to `comp.bbox` if padless."""
+    if not comp.pads:
+        return comp.bbox
+    return (
+        min(p.x - 0.5 * p.width for p in comp.pads),
+        min(p.y - 0.5 * p.height for p in comp.pads),
+        max(p.x + 0.5 * p.width for p in comp.pads),
+        max(p.y + 0.5 * p.height for p in comp.pads),
+    )
+
+
+def is_exempt_structural_component(comp: PcbComponent) -> bool:
+    """Return True for hollow structural frames, heatsinks (`U1`), mounting holes (`M1..M4`), fiducials & markers."""
+    if not comp.pads:
+        return True
+    des = (comp.designator or "").strip()
+    if _EXEMPT_MECH_REF_RE.match(des):
+        return True
+    meta = " ".join(
+        s for s in (comp.footprint_name, comp.value, comp.mpn) if s
+    )
+    if meta and _EXEMPT_MECH_META_RE.search(meta):
+        return True
+    # Hollow frame heuristic (e.g., 38x38mm heatsink or RF shield frame with 2..4 corner mounting posts
+    # enclosing an empty interior over the SoC): large span >= 400 mil, <= 4 pads, and < 5% pad copper fill.
+    if len(comp.pads) <= 4:
+        pb = component_pad_bbox(comp)
+        bw = max(0.0, pb[2] - pb[0])
+        bh = max(0.0, pb[3] - pb[1])
+        if max(bw, bh) >= 400.0 and bw * bh >= 100_000.0:
+            pad_area = sum(p.width * p.height for p in comp.pads)
+            if (pad_area / (bw * bh)) < 0.05:
+                return True
+    return False
+
+
+def is_smd_two_pin_passive(comp: PcbComponent) -> bool:
+    """Return True for standard 2-pin SMD passives (`R*`/`C*`/`L*`/`FB*`, zero drill)."""
+    if len(comp.pads) != 2:
+        return False
+    if comp.layer_id not in {1, 2}:
+        return False
+    if not _SMD_PASSIVE_REF_RE.match((comp.designator or "").strip()):
+        return False
+    return all(p.hole_d <= 0.1 and p.layer_id in {1, 2} for p in comp.pads)
+
+
+def estimate_silk_text_bbox(
+    sx: float,
+    sy: float,
+    text: str,
+    font_size: float,
+    angle_deg: float,
+    origin: str = "CENTER_MIDDLE",
+    *,
+    mirror: bool = False,
+) -> tuple[float, float, float, float]:
+    """Estimate world-space silkscreen text bounding box considering font size, length, rotation, origin & bottom mirror."""
+    fsize = max(18.0, float(font_size or 40.0))
+    txt = (text or "").strip()
+    tw = max(16.0, len(txt) * fsize * 0.55)
+    th = max(14.0, fsize * 0.85)
+    org = (origin or "CENTER_MIDDLE").strip().upper()
+    if org.startswith("LEFT"):
+        lx1, lx2 = 0.0, tw
+    elif org.startswith("RIGHT"):
+        lx1, lx2 = -tw, 0.0
+    else:
+        lx1, lx2 = -0.5 * tw, 0.5 * tw
+    if mirror:
+        lx1, lx2 = -lx2, -lx1
+    if org.endswith("BOTTOM"):
+        ly1, ly2 = 0.0, th
+    elif org.endswith("TOP"):
+        ly1, ly2 = -th, 0.0
+    else:
+        ly1, ly2 = -0.5 * th, 0.5 * th
+    rad = math.radians(float(angle_deg) % 360.0)
+    ca, sa = math.cos(rad), math.sin(rad)
+    xs: list[float] = []
+    ys: list[float] = []
+    for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
+        xs.append(sx + lx * ca - ly * sa)
+        ys.append(sy + lx * sa + ly * ca)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def detect_pcb_mounting_holes(
+    pcb: ParsedPcb,
+    *,
+    min_hole_diam_mil: float = DEFAULT_MOUNTING_HOLE_MIN_DIAM_MIL,
+) -> list[MountingHoleGeom]:
+    """Deterministically detect M2/M2.5/M3/M4+ mounting holes & SMT standoffs while excluding connector guide pegs.
+
+    Recognizes:
+      1. Component pads with drill diameter >= `min_hole_diam_mil` (75 mil / ~1.9 mm) on mounting/heatsink/non-connector parts;
+      2. Footprint NPTH holes (`footprint_holes`) >= `min_hole_diam_mil` owned by mounting standoffs (`SMTWE*`, `H*`/`MH*`/`M*`)
+         or non-connector `<= 4`-unique-pin mechanical parts;
+      3. Dedicated mounting-hole footprints (`H*`/`MH*`/`M*` with M2/M2.5/M3/M4/MOUNT/HOLE metadata, even when drawn as keepout outline);
+      4. Standalone circular board cutouts with diameter in `[min_hole_diam_mil, 260.0]` mil.
+    """
+    min_d = float(min_hole_diam_mil)
+    holes: list[MountingHoleGeom] = []
+    seen_xy: list[tuple[float, float, float]] = []
+
+    def _add_unique(mh: MountingHoleGeom) -> None:
+        for sx, sy, sr in seen_xy:
+            if math.hypot(mh.cx - sx, mh.cy - sy) <= max(12.0, 0.35 * min(mh.outer_ring_r_mil, sr)):
+                return
+        seen_xy.append((mh.cx, mh.cy, mh.outer_ring_r_mil))
+        holes.append(mh)
+
+    def _is_connector_comp(des: str, comp: PcbComponent | None) -> bool:
+        if _MOUNTING_HOLE_REF_RE.match(des):
+            return False
+        if _CONNECTOR_OR_POWER_REF_RE.match(des):
+            return True
+        if comp is not None and len({str(p.num) for p in comp.pads}) >= 5:
+            meta_c = " ".join(s for s in (comp.footprint_name, comp.value, comp.mpn) if s)
+            if not _MOUNTING_HOLE_META_RE.search(meta_c):
+                return True
+        return False
+
+    # 1. Plated / NPTH large-drill pads on mounting holes, standoffs, and heatsink mounts
+    for des, comp in sorted(pcb.components.items()):
+        if _is_connector_comp(des, comp):
+            continue
+        meta = " ".join(s for s in (comp.footprint_name, comp.value, comp.mpn) if s)
+        is_mh_named = bool(_MOUNTING_HOLE_REF_RE.match(des) or (meta and _MOUNTING_HOLE_META_RE.search(meta)))
+        uniq_pins = len({str(p.num) for p in comp.pads})
+        for p in comp.pads:
+            hd = max(float(p.hole_d or 0.0), float(p.hole_w or 0.0), float(p.hole_h or 0.0))
+            if hd < min_d - 0.1:
+                continue
+            if not is_mh_named and uniq_pins > 4:
+                continue
+            ring_r = max(0.5 * hd, 0.5 * max(float(p.width or 0.0), float(p.height or 0.0)))
+            _add_unique(
+                MountingHoleGeom(
+                    hole_id=f"{des}.{p.num}" if p.num else des,
+                    owner=des,
+                    cx=round(p.x, 3),
+                    cy=round(p.y, 3),
+                    hole_d_mil=round(hd, 2),
+                    outer_ring_r_mil=round(ring_r, 2),
+                    source="pad_hole",
+                )
+            )
+
+    # 2. Footprint NPTH holes (`footprint_holes`) >= min_d on mounting standoffs / non-connectors
+    owners = list(getattr(pcb, "footprint_hole_owners", ()))
+    for idx, fbbox in enumerate(getattr(pcb, "footprint_holes", ())):
+        fw = fbbox[2] - fbbox[0]
+        fh = fbbox[3] - fbbox[1]
+        if fw <= 0.1 or fh <= 0.1:
+            continue
+        aspect = max(fw, fh) / max(0.1, min(fw, fh))
+        eff_d = 0.5 * (fw + fh)
+        if aspect > 1.35 or eff_d < min_d - 0.1:
+            continue
+        own = owners[idx] if idx < len(owners) else ""
+        comp = pcb.components.get(own) if own else None
+        if own and _is_connector_comp(own, comp):
+            continue
+        hcx = 0.5 * (fbbox[0] + fbbox[2])
+        hcy = 0.5 * (fbbox[1] + fbbox[3])
+        ring_r = 0.5 * eff_d
+        if comp is not None and comp.pads:
+            # Standoff / SMT nut (e.g. SMTWE2050MTJ): outer ring spans its surrounding copper pads
+            pb = component_pad_bbox(comp)
+            if pb[0] - 5.0 <= hcx <= pb[2] + 5.0 and pb[1] - 5.0 <= hcy <= pb[3] + 5.0:
+                pb_r = 0.5 * max(pb[2] - pb[0], pb[3] - pb[1])
+                if pb_r <= 2.5 * eff_d:
+                    ring_r = max(ring_r, pb_r)
+        _add_unique(
+            MountingHoleGeom(
+                hole_id=f"{own}:mh#{idx}" if own else f"fp_mh#{idx}",
+                owner=own,
+                cx=round(hcx, 3),
+                cy=round(hcy, 3),
+                hole_d_mil=round(eff_d, 2),
+                outer_ring_r_mil=round(ring_r, 2),
+                source="standoff_fp_hole",
+            )
+        )
+
+    # 3. Padless mechanical mounting hole components (e.g. `M1..M4` with `m3 125x300` keepout outline)
+    for des, comp in sorted(pcb.components.items()):
+        if not _MOUNTING_HOLE_REF_RE.match(des):
+            continue
+        meta = " ".join(s for s in (comp.footprint_name, comp.value, comp.mpn) if s)
+        bw = comp.bbox[2] - comp.bbox[0]
+        bh = comp.bbox[3] - comp.bbox[1]
+        if bw < min_d - 0.1 or bh < min_d - 0.1:
+            continue
+        if max(bw, bh) / max(0.1, min(bw, bh)) > 1.35:
+            continue
+        if not meta or not _MOUNTING_HOLE_META_RE.search(meta):
+            if comp.pads:
+                continue
+        ring_r = 0.5 * max(bw, bh)
+        hole_est = min(max(min_d, 0.55 * max(bw, bh)), max(bw, bh))
+        m_num = re.search(r"\bM(\d(?:\.\d)?)\b", meta, re.IGNORECASE)
+        if m_num:
+            hole_est = round(float(m_num.group(1)) / 0.0254 + 8.0, 2)
+        _add_unique(
+            MountingHoleGeom(
+                hole_id=des,
+                owner=des,
+                cx=round(0.5 * (comp.bbox[0] + comp.bbox[2]), 3),
+                cy=round(0.5 * (comp.bbox[1] + comp.bbox[3]), 3),
+                hole_d_mil=round(hole_est, 2),
+                outer_ring_r_mil=round(ring_r, 2),
+                source="mech_component",
+            )
+        )
+
+    # 4. Standalone circular board-level NPTH cutouts (M2..M6 mounting holes)
+    for idx, cb in enumerate(getattr(pcb, "cutouts", ())):
+        cw = cb[2] - cb[0]
+        ch = cb[3] - cb[1]
+        if cw <= 0.1 or ch <= 0.1:
+            continue
+        aspect = max(cw, ch) / max(0.1, min(cw, ch))
+        eff_d = 0.5 * (cw + ch)
+        if aspect <= 1.25 and (min_d - 0.1) <= eff_d <= 260.0:
+            _add_unique(
+                MountingHoleGeom(
+                    hole_id=f"cutout_mh#{idx}",
+                    owner="",
+                    cx=round(0.5 * (cb[0] + cb[2]), 3),
+                    cy=round(0.5 * (cb[1] + cb[3]), 3),
+                    hole_d_mil=round(eff_d, 2),
+                    outer_ring_r_mil=round(0.5 * eff_d, 2),
+                    source="board_cutout",
+                )
+            )
+
+    return holes
+
+
 __all__ = [
     "BgaArrayInfo",
     "BgaBall",
     "C0_MM_PER_PS",
     "COPPER_CONTACT_EPS_MIL",
+    "DEFAULT_COURTYARD_ERROR_MIL",
+    "DEFAULT_COURTYARD_WARN_MIL",
+    "DEFAULT_MOUNTING_HOLE_KEEPOUT_MIL",
+    "DEFAULT_MOUNTING_HOLE_MIN_DIAM_MIL",
+    "DEFAULT_PASSIVE_VIA_CHANNEL_MIL",
     "GEOMETRY_ANGLE_QUANT_DEG",
     "GEOMETRY_COORD_QUANT_MIL",
     "GEOMETRY_FINGERPRINT_VERSION",
@@ -3306,6 +3598,7 @@ __all__ = [
     "GND_PLANE_SET",
     "GND_RAIL_RE",
     "MIL_TO_MM",
+    "MountingHoleGeom",
     "NATIVE_SLOT_CLEARANCE_MIL",
     "NC_NET_RE",
     "PLANE_NET_SET",
@@ -3323,12 +3616,17 @@ __all__ = [
     "audit_pcb_timing_and_diff_pairs",
     "audit_slot_clearances",
     "collect_pcb_slot_holes",
+    "component_pad_bbox",
     "compute_diff_pair_coupling_metrics",
     "compute_path_propagation_delay_ps",
     "describe_pcb_geometry",
     "detect_bga_arrays",
+    "detect_pcb_mounting_holes",
     "discover_crystal_clusters",
+    "estimate_silk_text_bbox",
     "is_exempt_bga_vippo_pad",
+    "is_exempt_structural_component",
+    "is_smd_two_pin_passive",
     "normalize_layout_score_grade",
     "pad_to_hole_edge_dist",
     "point_to_hole_edge_dist",

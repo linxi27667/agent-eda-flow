@@ -153,7 +153,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_ruler",
-        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 9 modes: 'diff_pair' (single coupled diff pair + 135-deg meanders), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone), 'corridor' (read-only channel capacity), 'bus_river' (multi-line 45-deg parallel bus ribbon + 135-deg match bay), 'diff_bundle' (2-12+ parallel coupled diff-pair highway + 3W isolation + return vias), 'power_fanout' (deterministic short compass decoupling fanout), 'via_fence' (coplanar/perimeter shielding ground via fence), 'gloss' (pure geometric 45-deg smoothing & sub-10mil staircase cleanup, zero rerouting), and 'bundle_inspect' (read-only pin-order crossing analysis + 200-mil coordinate grid PNG). Outputs draw-pcb JSON fragments and exact board obstacle collision checks (including 11.8 mil native Slot Regions).",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 10 modes: 'diff_pair' (single coupled diff pair + 135-deg meanders), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone), 'corridor' (read-only channel capacity), 'bus_river' (multi-line 45-deg parallel bus ribbon + 135-deg match bay), 'diff_bundle' (2-12+ parallel coupled diff-pair highway + 3W isolation + return vias), 'power_fanout' (deterministic short compass decoupling fanout), 'via_fence' (coplanar/perimeter shielding ground via fence), 'gloss' (pure geometric 45-deg smoothing & sub-10mil staircase cleanup, zero rerouting), 'bundle_inspect' (read-only pin-order crossing analysis + 200-mil coordinate grid PNG), and 'place_array' (explicit IPC-7351 component array & zero-collision silkscreen ruler with real-board >=12mil / 11.8mil slot / +50mil M3 mounting-hole keepout verification). Outputs draw-pcb JSON fragments and exact board obstacle collision checks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -169,12 +169,13 @@ TOOLS: list[dict[str, Any]] = [
                         "via_fence",
                         "gloss",
                         "bundle_inspect",
+                        "place_array",
                     ],
                     "description": "Deterministic drafting ruler mode",
                 },
                 "spec": {"type": "object", "description": "Inline JSON spec for the chosen ruler mode"},
                 "spec_path": {"type": "string", "description": "Alternative path to JSON spec file"},
-                "project_path": {"type": "string", "description": "Optional source .eprj3/.epcb2/.epro2 path for pad lookup, BGA ref, real-board obstacle check, corridor, gloss, or bundle_inspect"},
+                "project_path": {"type": "string", "description": "Optional source .eprj3/.epcb2/.epro2 path for pad lookup, BGA ref, real-board obstacle check, corridor, gloss, bundle_inspect, or place_array"},
             },
             "required": ["mode"],
         },
