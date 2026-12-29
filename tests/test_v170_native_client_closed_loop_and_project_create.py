@@ -154,7 +154,7 @@ def test_v170_export_client_fab_package_no_filename_collision(tmp_path: Path):
 
 
 def test_v170_client_project_and_open_mcp_and_cli_surface(tmp_path: Path):
-    """Verify v1.7.0+ exposes 53 MCP tools, CLI client-project/client-open, and non-destructive bridge mocks."""
+    """Verify v1.7.0+ exposes 47 MCP tools, CLI client-project/client-open, and non-destructive bridge mocks."""
     tool_names = {t["name"] for t in TOOLS}
     assert len(TOOLS) == 47
     assert "eda_client_project" in tool_names
@@ -165,6 +165,8 @@ def test_v170_client_project_and_open_mcp_and_cli_surface(tmp_path: Path):
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     assert "client-project" in cli_help.stdout

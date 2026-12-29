@@ -1,0 +1,17 @@
+{
+  "colors": {
+    "PWM_OUT": "#2f9e44",
+    "VBUS5V": "#d9480f",
+    "GND": "#1c7ed6"
+  },
+  "pours": [
+    {
+      "net": "GND",
+      "layer_id": 2,
+      "name": "POUR_L2_GND_DEMO",
+      "polygon": [[40, 40], [1860, 40], [1860, 1260], [40, 1260]],
+      "order": 0,
+      "fineness": 3
+    }
+  ]
+}

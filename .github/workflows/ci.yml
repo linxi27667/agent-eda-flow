@@ -8,6 +8,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  PYTHONUTF8: "1"
 
 jobs:
   python-and-node-suite:
@@ -49,16 +50,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
           uv sync --extra dev
-      - name: End-to-End .eprj3 Build -> 1-Click Auto-Layout (100/100 DRC) -> SI/PI -> SPICE -> DSN -> iBOM -> C11 Handoff
+      - name: End-to-End Agent-Authored Base -> Competition Cases -> SI/PI -> SPICE -> C11 Handoff -> Signoff -> MCP Schemas
         run: |
+          uv run agent-eda roadmap
           uv run agent-eda impedance --stackup JLC04161H-7628
           uv run agent-eda impedance --stackup JLC04161H-3313
           uv run agent-eda eprj3 build -- --design vendor/easyeda-eprj3/test/fixtures/blink.json --dir /tmp/demo_eprj3
-          uv run agent-eda auto-layout --path /tmp/demo_eprj3 --stackup JLC04161H-7628 --grid 10 --svg /tmp/demo_audit.svg --ibom /tmp/demo_ibom.html
-          uv run agent-eda eprj3 gates /tmp/demo_eprj3
-          uv run agent-eda pi-audit --path /tmp/demo_eprj3 --width 24 --length 1500 --current 2.0
-          uv run agent-eda spice --project /tmp/demo_eprj3 --out /tmp/demo_deck.cir
-          uv run agent-eda dsn-export --path /tmp/demo_eprj3 --out /tmp/demo.dsn
+          uv run agent-eda draw-sch --design examples/manual-link/design.json --out /tmp/demo_manual_link
+          uv run agent-eda signal --path /tmp/demo_manual_link --pin R1.2
+          uv run agent-eda draw-pcb --path examples/case1-555-typec-breath-led/board_eprj3 --patch examples/case1-555-typec-breath-led/patch_demo.json --out /tmp/demo_case1_authored
+          uv run python scripts/run_competition_cases.py --out-dir /tmp/comp_demo
+          uv run agent-eda eprj3 gates examples/case2-4layer-mcu-emc-audit/fixed_board
+          uv run agent-eda pi-audit --path examples/case2-4layer-mcu-emc-audit/faulty_board --width 24 --length 1500 --current 2.0
+          uv run agent-eda spice --project examples/case3-industrial-io-spice-handoff/rev_a --focus-net MCU_ADC0 --stim-net VDD24V --out /tmp/demo_deck.cir
           uv run agent-eda blocks export-eprj3 ind.io.do_24v_highside_pmos --instance 0
           uv run agent-eda spec-check examples/stm32f407-industrial-4g/design-spec.md --json
           uv run agent-eda audit --enet examples/stm32f407-industrial-4g/sample_clean.enet --spec examples/stm32f407-industrial-4g/design-spec.md --json
@@ -68,3 +72,4 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c /tmp/eda_handoff/board_pins.h
           uv run agent-eda tapeout-signoff --path examples/case2-4layer-mcu-emc-audit/fixed_board --benchmark-mutations
           uv run agent-eda lens --path examples/case2-4layer-mcu-emc-audit/fixed_board --out /tmp/case2_lens.svg
+          uv run python evals/multi_model_bench.py --mode validate-schemas

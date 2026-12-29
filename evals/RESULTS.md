@@ -1,8 +1,12 @@
 # 多模型厂商同任务卡 MCP 兼容性实测台账
 
-> 严格遵守赛事评审规则：使用**同一作品版本（`v1.9.0`）**与**同一组 6 项标准化任务卡**（[`evals/tasks.json`](tasks.json)）通过 `agent-eda mcp`（53 工具 JSON-RPC stdio MCP Server）实测不同模型厂商。仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
+> **版本口径说明（2026-12-29 对齐）**：
+> - **现行 `Wave 7.4`（`47` 现役 MCP 工具，无自动求解器，`benchmark_version = 2.0.0`）**：已通过离线三端 Schema 校验（`validate-schemas` **`47/47/47`**）与 6 项无自动求解器标准任务卡契约测试（`deterministic-mcp` **`6/6 PASS`**），详见 [`evals/tasks.json`](tasks.json)。
+> - **下方第二、四节为 `v1.9.0` 历史真实 API 实测台账（53 工具时代）**：保留真实原始 JSON 日志作历史兼容证据，**绝不混用旧版本数据冒充 `Wave 7.4` 新跑结果**；待补跑最新 `47` 工具版真实模型 API 日志后另行新增章节。
 
-## 一、统一评测任务卡（`benchmark_version = 1.9.0`）
+> 严格遵守赛事评审规则：仅统计真实运行并留存可复现日志（`evals/results/*.json`）的通过记录，绝不虚构未实测数据；跨版本评测严禁复用历史产物目录（由 `agent_build_manifest.json` 自动校验新鲜度）。
+
+## 一、历史实测任务卡（`benchmark_version = 1.9.0`）
 
 | 任务 ID | 目标工程 | 必调 MCP 工具 | 量化通过判据 |
 | :--- | :--- | :--- | :--- |
