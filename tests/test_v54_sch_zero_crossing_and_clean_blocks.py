@@ -146,12 +146,7 @@ def test_v54_multi_rail_pmic_ldo_zero_crossing_compact_fanout(tmp_path: Path) ->
                 "block": "RK806_1_LDO轨",
                 "value": "RK806-1",
                 "mpn": "RK806-1",
-                "footprint": {
-                    "name": "QFN-68",
-                    "designator": "U",
-                    "pads": [[i, i * 20.0, 0.0, 10.0, 18.0] for i in range(1, 15)],
-                    "outline": [0, -30, 300, 30],
-                },
+                "footprint": "QFN-68",
                 "pin_defs": u5_pdefs,
                 "pins": u5_pins,
             },
@@ -211,16 +206,7 @@ def test_v54_series_ac_caps_and_esd5304d_decoupled_zero_wire_through_port(tmp_pa
                 "block": "OTG_AC耦合与ESD",
                 "value": "ESD5304D",
                 "mpn": "ESD5304D-10/TR",
-                "footprint": {
-                    "name": "DFN-10",
-                    "designator": "D",
-                    "pads": [[i, i * 20.0, 0.0, 10.0, 18.0] for i in range(1, 11)],
-                    "outline": [0, -30, 220, 30],
-                },
-                "pin_defs": {
-                    "1": "IO1", "2": "IO2", "3": "GND", "4": "IO3", "5": "IO4",
-                    "6": "NC1", "7": "NC2", "8": "GND2", "9": "NC3", "10": "NC4",
-                },
+                "footprint": "DFN-10",
                 "pins": {"1": "J11_TX1_P", "2": "J11_TX1_N", "3": "GND", "4": "TYPEC0_RX1_P", "5": "TYPEC0_RX1_N", "6": "NC", "7": "NC", "8": "GND", "9": "NC", "10": "NC"},
             },
             # Channel 2: C192/C193 + D13 (ESD5304D)
@@ -232,16 +218,7 @@ def test_v54_series_ac_caps_and_esd5304d_decoupled_zero_wire_through_port(tmp_pa
                 "block": "OTG_AC耦合与ESD",
                 "value": "ESD5304D",
                 "mpn": "ESD5304D-10/TR",
-                "footprint": {
-                    "name": "DFN-10",
-                    "designator": "D",
-                    "pads": [[i, i * 20.0, 0.0, 10.0, 18.0] for i in range(1, 11)],
-                    "outline": [0, -30, 220, 30],
-                },
-                "pin_defs": {
-                    "1": "IO1", "2": "IO2", "3": "GND", "4": "IO3", "5": "IO4",
-                    "6": "NC1", "7": "NC2", "8": "GND2", "9": "NC3", "10": "NC4",
-                },
+                "footprint": "DFN-10",
                 "pins": {"1": "J11_TX2_P", "2": "J11_TX2_N", "3": "GND", "4": "TYPEC0_RX2_P", "5": "TYPEC0_RX2_N", "6": "NC", "7": "NC", "8": "GND", "9": "NC", "10": "NC"},
             },
             # Channel 3: Diagonally-pinned USBLC6-2SC6 (D11)
@@ -251,16 +228,7 @@ def test_v54_series_ac_caps_and_esd5304d_decoupled_zero_wire_through_port(tmp_pa
                 "block": "OTG_AC耦合与ESD",
                 "value": "USBLC6-2SC6",
                 "mpn": "USBLC6-2SC6",
-                "footprint": {
-                    "name": "SOT-23-6",
-                    "designator": "D",
-                    "pads": [[i, i * 20.0, 0.0, 10.0, 18.0] for i in range(1, 7)],
-                    "outline": [0, -30, 140, 30],
-                },
-                "pin_defs": {
-                    "1": "IO1", "2": "GND", "3": "IO2",
-                    "4": "IO2_B", "5": "VBUS", "6": "IO1_B",
-                },
+                "footprint": "SOT-23-6",
                 "pins": {"1": "TYPEC0_DP", "2": "GND", "3": "TYPEC0_DM", "4": "TYPEC0_DM", "5": "VBUS_TYPEC0", "6": "TYPEC0_DP"},
             },
             # Sink connector block so every USB signal has >=2 pins for ERC

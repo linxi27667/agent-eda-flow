@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "source": "Official EasyEDA Pro SYS_LIB (0819f05c4eef4c71ace90d822a990e87, client V4.1.126) & Vendor Datasheets",
-  "deviceCount": 77,
+  "deviceCount": 80,
   "devices": [
     {
       "mpn": "STM32H750",
@@ -6410,7 +6410,8 @@
     {
       "mpn": "USBLC6-2SC6",
       "aliases": [
-        "USBLC6-2SC6"
+        "USBLC6-2SC6",
+        "C7519"
       ],
       "lcsc": "C2687116",
       "uuid": "1e5e214711544da8ba71fb2137ae703f",
@@ -16806,6 +16807,1151 @@
           "side": "bottom",
           "type": "Undefined"
         }
+      ]
+    },
+    {
+      "mpn": "AMS1117-3.3",
+      "aliases": [
+        "AMS1117-3.3",
+        "AMS1117-3.3_C6186"
+      ],
+      "lcsc": "C6186",
+      "uuid": "9f9c6cb41c7449fd8acf96aceed2661a",
+      "category": "power",
+      "designator": "U",
+      "footprintName": "SOT-223-3_L6.5-W3.4-P2.30-LS7.0-BR",
+      "pins": [
+        {
+          "num": "1",
+          "name": "GND",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "VOUT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "VIN",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "VOUT",
+          "side": "right",
+          "type": "Undefined"
+        }
+      ],
+      "pads": [
+        [
+          "1",
+          116.927,
+          -90.55,
+          98.425,
+          43.307
+        ],
+        [
+          "2",
+          116.927,
+          0.0,
+          98.425,
+          43.307
+        ],
+        [
+          "3",
+          116.927,
+          90.55,
+          98.425,
+          43.307
+        ],
+        [
+          "4",
+          -116.928,
+          0.0,
+          92.126,
+          141.732
+        ]
+      ],
+      "outline": [
+        -172.99,
+        -122.2,
+        176.14,
+        122.2
+      ]
+    },
+    {
+      "mpn": "ESD5304D-10/TR",
+      "aliases": [
+        "ESD5304D-10/TR",
+        "ESD5304D"
+      ],
+      "lcsc": "C153722",
+      "uuid": "020a6b207f104e2ebf519be266cf06ad",
+      "category": "protection",
+      "designator": "D",
+      "footprintName": "UDFN-10_L2.5-W1.0-P0.50-BL",
+      "pins": [
+        {
+          "num": "3",
+          "name": "3",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "8",
+          "name": "8",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "9",
+          "name": "9",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "2",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "10",
+          "name": "10",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "1",
+          "name": "1",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "7",
+          "name": "7",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "4",
+          "side": "bottom",
+          "type": "Undefined"
+        },
+        {
+          "num": "6",
+          "name": "6",
+          "side": "top",
+          "type": "Undefined"
+        },
+        {
+          "num": "5",
+          "name": "5",
+          "side": "bottom",
+          "type": "Undefined"
+        }
+      ],
+      "pads": [
+        [
+          "1",
+          -39.37,
+          -16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "2",
+          -19.68,
+          -16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "3",
+          0.0,
+          -16.32,
+          16.142,
+          23.976
+        ],
+        [
+          "4",
+          19.69,
+          -16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "5",
+          39.37,
+          -16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "6",
+          39.37,
+          16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "7",
+          19.69,
+          16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "8",
+          0.0,
+          16.32,
+          16.142,
+          23.976
+        ],
+        [
+          "9",
+          -19.68,
+          16.32,
+          8.661,
+          23.976
+        ],
+        [
+          "10",
+          -39.37,
+          16.32,
+          8.661,
+          23.976
+        ]
+      ],
+      "outline": [
+        -53.7,
+        -38.31,
+        53.7,
+        38.31
+      ]
+    },
+    {
+      "mpn": "RK806-1",
+      "aliases": [
+        "RK806-1",
+        "RK806"
+      ],
+      "lcsc": "C5156483",
+      "uuid": "b2d0df5fe25a4b01a9a3204b1dce193b",
+      "category": "pmic",
+      "designator": "U",
+      "footprintName": "QFN-68_L7.0-W7.0-P0.35-BL-EP5.5",
+      "pins": [
+        {
+          "num": "1",
+          "name": "VCC9",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "2",
+          "name": "SYNC",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "3",
+          "name": "SYNC_CLK",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "4",
+          "name": "PWRON",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "5",
+          "name": "VOUT8",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "6",
+          "name": "SW8",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "7",
+          "name": "VCC8",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "8",
+          "name": "NLDO5",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "9",
+          "name": "VCC14",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "10",
+          "name": "NLDO4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "11",
+          "name": "NLDO3",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "12",
+          "name": "NLDO2",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "13",
+          "name": "VCC13",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "14",
+          "name": "NLDO1",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "15",
+          "name": "MOSI/SDA",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "16",
+          "name": "MISO/PWRCRTL3",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "17",
+          "name": "CLK/SCL",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "18",
+          "name": "CS",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "19",
+          "name": "INT",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "20",
+          "name": "VCCIO",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "21",
+          "name": "VCCA",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "22",
+          "name": "VCC4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "23",
+          "name": "SW4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "24",
+          "name": "VOUT4",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "25",
+          "name": "VOUT10",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "26",
+          "name": "SW10",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "27",
+          "name": "VCC10",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "28",
+          "name": "VCC6",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "29",
+          "name": "SW6",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "30",
+          "name": "VOUT6",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "31",
+          "name": "FB6",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "32",
+          "name": "VDC",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "33",
+          "name": "VCC2",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "34",
+          "name": "VCC2",
+          "side": "left",
+          "type": "Undefined"
+        },
+        {
+          "num": "35",
+          "name": "SW2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "36",
+          "name": "SW2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "37",
+          "name": "VOUT2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "38",
+          "name": "FB2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "39",
+          "name": "EXT_EN",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "40",
+          "name": "RESETB",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "41",
+          "name": "VOUT7",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "42",
+          "name": "SW7",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "43",
+          "name": "VCC7",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "44",
+          "name": "VCC5",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "45",
+          "name": "SW5",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "46",
+          "name": "VOUT5",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "47",
+          "name": "FB5",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "48",
+          "name": "FB1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "49",
+          "name": "VOUT1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "50",
+          "name": "SW1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "51",
+          "name": "SW1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "52",
+          "name": "VCC1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "53",
+          "name": "VCC1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "54",
+          "name": "VCC3",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "55",
+          "name": "SW3",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "56",
+          "name": "VOUT3",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "57",
+          "name": "PLDO3",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "58",
+          "name": "PLDO2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "59",
+          "name": "VCC11",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "60",
+          "name": "PLDO1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "61",
+          "name": "PWRCRTL2",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "62",
+          "name": "PWRCRTL1",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "63",
+          "name": "PLDO4",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "64",
+          "name": "VCC12",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "65",
+          "name": "PLDO5",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "66",
+          "name": "FB9",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "67",
+          "name": "VOUT9",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "68",
+          "name": "SW9",
+          "side": "right",
+          "type": "Undefined"
+        },
+        {
+          "num": "69",
+          "name": "PAD",
+          "side": "top",
+          "type": "Undefined"
+        }
+      ],
+      "pads": [
+        [
+          "1",
+          -134.15,
+          110.24,
+          29.134,
+          6.0
+        ],
+        [
+          "2",
+          -134.15,
+          96.46,
+          29.134,
+          6.0
+        ],
+        [
+          "3",
+          -134.15,
+          82.68,
+          29.134,
+          6.0
+        ],
+        [
+          "4",
+          -134.15,
+          68.9,
+          29.134,
+          6.0
+        ],
+        [
+          "5",
+          -134.15,
+          55.12,
+          29.134,
+          6.0
+        ],
+        [
+          "6",
+          -134.15,
+          41.34,
+          29.134,
+          6.0
+        ],
+        [
+          "7",
+          -134.15,
+          27.56,
+          29.134,
+          6.0
+        ],
+        [
+          "8",
+          -134.15,
+          13.78,
+          29.134,
+          6.0
+        ],
+        [
+          "9",
+          -134.15,
+          0.0,
+          29.134,
+          6.0
+        ],
+        [
+          "10",
+          -134.15,
+          -13.78,
+          29.134,
+          6.0
+        ],
+        [
+          "11",
+          -134.15,
+          -27.56,
+          29.134,
+          6.0
+        ],
+        [
+          "12",
+          -134.15,
+          -41.34,
+          29.134,
+          6.0
+        ],
+        [
+          "13",
+          -134.15,
+          -55.12,
+          29.134,
+          6.0
+        ],
+        [
+          "14",
+          -134.15,
+          -68.9,
+          29.134,
+          6.0
+        ],
+        [
+          "15",
+          -134.15,
+          -82.68,
+          29.134,
+          6.0
+        ],
+        [
+          "16",
+          -134.15,
+          -96.46,
+          29.134,
+          6.0
+        ],
+        [
+          "17",
+          -134.15,
+          -110.24,
+          29.134,
+          6.0
+        ],
+        [
+          "18",
+          -110.24,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "19",
+          -96.46,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "20",
+          -82.68,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "21",
+          -68.9,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "22",
+          -55.12,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "23",
+          -41.34,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "24",
+          -27.56,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "25",
+          -13.78,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "26",
+          0.0,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "27",
+          13.78,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "28",
+          27.56,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "29",
+          41.34,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "30",
+          55.12,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "31",
+          68.9,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "32",
+          82.68,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "33",
+          96.46,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "34",
+          110.24,
+          -134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "35",
+          134.15,
+          -110.24,
+          29.134,
+          6.0
+        ],
+        [
+          "36",
+          134.15,
+          -96.46,
+          29.134,
+          6.0
+        ],
+        [
+          "37",
+          134.15,
+          -82.68,
+          29.134,
+          6.0
+        ],
+        [
+          "38",
+          134.15,
+          -68.9,
+          29.134,
+          6.0
+        ],
+        [
+          "39",
+          134.15,
+          -55.12,
+          29.134,
+          6.0
+        ],
+        [
+          "40",
+          134.15,
+          -41.34,
+          29.134,
+          6.0
+        ],
+        [
+          "41",
+          134.15,
+          -27.56,
+          29.134,
+          6.0
+        ],
+        [
+          "42",
+          134.15,
+          -13.78,
+          29.134,
+          6.0
+        ],
+        [
+          "43",
+          134.15,
+          0.0,
+          29.134,
+          6.0
+        ],
+        [
+          "44",
+          134.15,
+          13.78,
+          29.134,
+          6.0
+        ],
+        [
+          "45",
+          134.15,
+          27.56,
+          29.134,
+          6.0
+        ],
+        [
+          "46",
+          134.15,
+          41.34,
+          29.134,
+          6.0
+        ],
+        [
+          "47",
+          134.15,
+          55.12,
+          29.134,
+          6.0
+        ],
+        [
+          "48",
+          134.15,
+          68.9,
+          29.134,
+          6.0
+        ],
+        [
+          "49",
+          134.15,
+          82.68,
+          29.134,
+          6.0
+        ],
+        [
+          "50",
+          134.15,
+          96.46,
+          29.134,
+          6.0
+        ],
+        [
+          "51",
+          134.15,
+          110.24,
+          29.134,
+          6.0
+        ],
+        [
+          "52",
+          110.24,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "53",
+          96.46,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "54",
+          82.68,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "55",
+          68.9,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "56",
+          55.12,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "57",
+          41.34,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "58",
+          27.56,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "59",
+          13.78,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "60",
+          0.0,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "61",
+          -13.78,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "62",
+          -27.56,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "63",
+          -41.34,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "64",
+          -55.12,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "65",
+          -68.9,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "66",
+          -82.68,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "67",
+          -96.46,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "68",
+          -110.24,
+          134.15,
+          6.0,
+          29.134
+        ],
+        [
+          "69",
+          0.0,
+          0.0,
+          216.535,
+          216.535
+        ]
+      ],
+      "outline": [
+        -158.72,
+        -158.72,
+        158.72,
+        158.72
       ]
     }
   ]

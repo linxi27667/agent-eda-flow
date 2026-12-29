@@ -202,15 +202,7 @@ def _build_compact_a4_chinese_spec() -> dict[str, Any]:
                 "value": "USBLC6-2SC6",
                 "mpn": "USBLC6-2SC6",
                 "lcsc": "C7519",
-                "footprint": _hdr_fp("SOT-23-6", 6, "D"),
-                "pin_defs": {
-                    "1": "IO1",
-                    "2": "GND",
-                    "3": "IO2",
-                    "4": "IO2_B",
-                    "5": "VBUS",
-                    "6": "IO1_B",
-                },
+                "footprint": "SOT-23-6",
                 "pins": {
                     "1": "USB_DP",
                     "2": "GND",
