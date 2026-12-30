@@ -3934,17 +3934,208 @@ def _easyeda_lock_busy(lock_path: Path | None = None) -> tuple[bool, str | None]
     return True, f"Client lock active at {lp}: {content[:120]}"
 
 
+def _png_paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _crop_png_stdlib(
+    src: Path,
+    dst: Path,
+    *,
+    bg_threshold: int = 18,
+    pad_px: int = 24,
+) -> dict[str, Any]:
+    """Zero-dependency stdlib PNG cropper for 8-bit RGB/RGBA non-interlaced PNGs (e.g. WebGPU screenshots)."""
+    raw = src.read_bytes()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return {"cropped": False, "file": None, "reason": "not_a_png"}
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    while pos + 8 <= len(raw):
+        clen = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        cdata = raw[pos + 8 : pos + 8 + clen]
+        pos += 12 + clen
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", cdata)
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6) or interlace != 0 or width <= 0 or height <= 0:
+        return {"cropped": False, "file": None, "reason": f"unsupported_png_format(bd={bit_depth},ct={color_type},il={interlace})"}
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    decompressed = zlib.decompress(b"".join(idat_parts))
+    if len(decompressed) < height * (stride + 1):
+        return {"cropped": False, "file": None, "reason": "truncated_png_data"}
+
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    idx = 0
+    for _y in range(height):
+        ftype = decompressed[idx]
+        idx += 1
+        cur = bytearray(decompressed[idx : idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _png_paeth(a, b, c)) & 0xFF
+        rows.append(cur)
+        prev = cur
+
+    corners = [
+        (rows[0][0], rows[0][1], rows[0][2]),
+        (rows[0][(width - 1) * bpp], rows[0][(width - 1) * bpp + 1], rows[0][(width - 1) * bpp + 2]),
+        (rows[height - 1][0], rows[height - 1][1], rows[height - 1][2]),
+        (rows[height - 1][(width - 1) * bpp], rows[height - 1][(width - 1) * bpp + 1], rows[height - 1][(width - 1) * bpp + 2]),
+    ]
+    bg_r = min(bg_threshold, sorted(c[0] for c in corners)[1])
+    bg_g = min(bg_threshold, sorted(c[1] for c in corners)[1])
+    bg_b = min(bg_threshold, sorted(c[2] for c in corners)[1])
+
+    # Fast 2-pass scan for bounding box (coarse step 2 for large images, exact edge refine)
+    min_x, min_y, max_x, max_y = width, height, -1, -1
+    step = 2 if width * height > 500_000 else 1
+    for y in range(0, height, step):
+        row = rows[y]
+        for x in range(0, width, step):
+            o = x * bpp
+            if (
+                abs(row[o] - bg_r) > bg_threshold
+                or abs(row[o + 1] - bg_g) > bg_threshold
+                or abs(row[o + 2] - bg_b) > bg_threshold
+            ):
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x or max_y < min_y:
+        return {"cropped": False, "file": None, "orig_size": [width, height], "reason": "no_foreground_pixels"}
+    x0 = max(0, min_x - int(pad_px))
+    y0 = max(0, min_y - int(pad_px))
+    x1 = min(width, max_x + 1 + step + int(pad_px))
+    y1 = min(height, max_y + 1 + step + int(pad_px))
+    cw, ch = x1 - x0, y1 - y0
+
+    def _chunk(ctype_b: bytes, data_b: bytes) -> bytes:
+        crc = zlib.crc32(ctype_b + data_b) & 0xFFFFFFFF
+        return struct.pack(">I", len(data_b)) + ctype_b + data_b + struct.pack(">I", crc)
+
+    out_scan = bytearray()
+    for y in range(y0, y1):
+        out_scan.append(0)
+        out_scan.extend(rows[y][x0 * bpp : x1 * bpp])
+    ihdr = struct.pack(">IIBBBBB", cw, ch, 8, color_type, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(out_scan), level=6))
+        + _chunk(b"IEND", b"")
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(png_bytes)
+    return {
+        "cropped": (cw < width) or (ch < height),
+        "file": str(dst),
+        "orig_size": [width, height],
+        "crop_size": [cw, ch],
+        "crop_box": [x0, y0, x1, y1],
+        "size": len(png_bytes),
+        "backend": "stdlib",
+    }
+
+
+def auto_crop_black_border(
+    image_path: Path,
+    out_path: Path | None = None,
+    *,
+    bg_threshold: int = 18,
+    pad_px: int = 24,
+) -> dict[str, Any]:
+    """Crop pure-black/uniform dark letterbox margins from a 3D preview PNG (Pillow or pure-stdlib fallback).
+
+    Preserves the original capture when `out_path` differs from `image_path`.
+    """
+    src = Path(image_path).resolve()
+    dst = Path(out_path).resolve() if out_path is not None else src.with_name(f"{src.stem}_crop{src.suffix}")
+    try:
+        from PIL import Image, ImageChops
+    except Exception:
+        try:
+            return _crop_png_stdlib(src, dst, bg_threshold=bg_threshold, pad_px=pad_px)
+        except Exception as exc:
+            return {"cropped": False, "file": None, "reason": str(exc)}
+    try:
+        with Image.open(src) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            # Build difference against corner background pixel (clamped to near-black so bright BG isn't stripped).
+            corners = [rgb.getpixel((0, 0)), rgb.getpixel((w - 1, 0)), rgb.getpixel((0, h - 1)), rgb.getpixel((w - 1, h - 1))]
+            bg_r = min(bg_threshold, int(sorted(c[0] for c in corners)[1]))
+            bg_g = min(bg_threshold, int(sorted(c[1] for c in corners)[1]))
+            bg_b = min(bg_threshold, int(sorted(c[2] for c in corners)[1]))
+            bg = Image.new("RGB", rgb.size, (bg_r, bg_g, bg_b))
+            diff = ImageChops.difference(rgb, bg).convert("L")
+            mask = diff.point(lambda p: 255 if p > bg_threshold else 0)
+            bbox = mask.getbbox()
+            if not bbox:
+                return {"cropped": False, "file": None, "orig_size": [w, h], "reason": "no_foreground_pixels"}
+            x0 = max(0, bbox[0] - int(pad_px))
+            y0 = max(0, bbox[1] - int(pad_px))
+            x1 = min(w, bbox[2] + int(pad_px))
+            y1 = min(h, bbox[3] + int(pad_px))
+            cropped_im = im.crop((x0, y0, x1, y1))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            cropped_im.save(dst, format="PNG")
+            return {
+                "cropped": (x1 - x0 < w) or (y1 - y0 < h),
+                "file": str(dst),
+                "orig_size": [w, h],
+                "crop_size": [x1 - x0, y1 - y0],
+                "crop_box": [x0, y0, x1, y1],
+                "size": dst.stat().st_size,
+                "backend": "pillow",
+            }
+    except Exception as exc:
+        return {"cropped": False, "file": None, "reason": str(exc)}
+
+
 def capture_3d_views(
     project_dir: Path,
     out_dir: Path,
     *,
-    views: list[str] | tuple[str, ...] = ("top", "bottom", "iso"),
-    camera_dist: float = 220.0,
+    views: list[str] | tuple[str, ...] = ("top", "bottom", "iso", "bottom_iso"),
+    camera_dist: float | None = None,
+    camera_scale: float = 0.25,
     settle_ms: int = 2500,
-    pose_settle_ms: int = 800,
+    pose_settle_ms: int = 1200,
+    crop_black_border: bool = True,
     lock_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Export real EasyEDA Pro V4.1.128 3D preview screenshots (`top`, `bottom`, `iso`).
+    """Export real EasyEDA Pro V4.1.128 3D preview screenshots (`top`, `bottom`, `iso`, `bottom_iso`).
 
     Honesty guarantee: NEVER fabricates PASS when headless, locked, or missing 3D WebGL camera API —
     always returns `status: "3D_UNVERIFIED"` with the exact factual blocker reason.
@@ -3963,15 +4154,37 @@ def capture_3d_views(
         }
     import base64
 
+    board_span_mil = 0.0
+    board_center_mil: dict[str, float] | None = None
+    try:
+        from .eprj3_parser import load_project_docs, parse_pcb_from_docs
+
+        pcb_tmp = parse_pcb_from_docs(load_project_docs(pdir))
+        bx1, by1, bx2, by2 = pcb_tmp.board_bbox
+        bw, bh = max(0.0, bx2 - bx1), max(0.0, by2 - by1)
+        if bw > 10.0 and bh > 10.0:
+            board_span_mil = round(max(bw, bh), 2)
+            board_center_mil = {"x": round(0.5 * (bx1 + bx2), 2), "y": round(0.5 * (by1 + by2), 2), "z": -35.0}
+    except Exception:
+        pass
+
+    js_args: dict[str, Any] = {
+        "views": list(views),
+        "cameraScale": float(camera_scale),
+        "settleMs": int(settle_ms),
+        "poseSettleMs": int(pose_settle_ms),
+        "boardSpanMil": board_span_mil,
+    }
+    if board_center_mil is not None:
+        js_args["boardCenterMil"] = board_center_mil
+    if camera_dist is not None and float(camera_dist) > 0:
+        js_args["cameraDist"] = float(camera_dist)
+
     res = run_native_board_action(
         pdir,
         "capture-3d",
-        {
-            "views": list(views),
-            "cameraDist": float(camera_dist),
-            "settleMs": int(settle_ms),
-            "poseSettleMs": int(pose_settle_ms),
-        },
+        js_args,
+        timeout_ms=180000,
     )
     val = res if isinstance(res, dict) else {}
     raw_views = val.get("views") if isinstance(val.get("views"), dict) else {}
@@ -3984,7 +4197,13 @@ def capture_3d_views(
             data = base64.b64decode(vobj["base64"])
             fp.write_bytes(data)
             blank_st = inspect_screenshot_blank_status(fp)
-            saved_views[vname] = {"file": str(fp), "size": len(data), "blank_status": blank_st}
+            entry: dict[str, Any] = {"file": str(fp), "size": len(data), "blank_status": blank_st}
+            if crop_black_border:
+                crop_info = auto_crop_black_border(fp, out_dir_p / f"pcb_3d_{vname}_crop.png")
+                entry["crop"] = crop_info
+                if crop_info.get("file"):
+                    entry["cropped_file"] = crop_info["file"]
+            saved_views[vname] = entry
         else:
             saved_views[vname] = vobj if isinstance(vobj, dict) else {"error": str(vobj)}
 
@@ -4002,6 +4221,8 @@ def capture_3d_views(
         "status": "VERIFIED" if verified_ok else "3D_UNVERIFIED",
         "reason": None if verified_ok else (val.get("reason") or "Top/bottom 3D views could not be verified."),
         "engine": val.get("engine"),
+        "camera_dist_mil": val.get("cameraDistMil"),
+        "camera_target_mil": val.get("cameraTargetMil"),
         "views": saved_views,
     }
 

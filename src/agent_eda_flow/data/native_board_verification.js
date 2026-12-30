@@ -188,12 +188,17 @@ if (action === 'capture-3d') {
         };
     }
     let origTab = null;
+    let origPcbUuid = null;
     let previewTab = null;
     try {
         try {
             const active = await eda.dmt_EditorControl.getSplitScreenTabs?.();
             origTab = active?.[0]?.tabId || null;
         } catch (_e) { origTab = null; }
+        try {
+            const pcbs = await eda.dmt_Pcb?.getAllPcbsInfo?.();
+            origPcbUuid = (Array.isArray(pcbs) && pcbs[0] && pcbs[0].uuid) || null;
+        } catch (_e) { origPcbUuid = null; }
         previewTab = await eda.dmt_EditorControl.openPcb3DPreview();
         if (!previewTab) {
             return {
@@ -214,12 +219,38 @@ if (action === 'capture-3d') {
         const baseCam = canCam && typeof eda.pcb_3DPreview.getCamera === 'function'
             ? await eda.pcb_3DPreview.getCamera().catch(() => null)
             : null;
-        const dist = Math.max(80, Number(__args.cameraDist) || 220);
-        const tgt = (baseCam && baseCam.target) || { x: 0, y: 0, z: 0 };
+        const fallbackCenter = (__args.boardCenterMil && typeof __args.boardCenterMil === 'object')
+            ? {
+                x: Number(__args.boardCenterMil.x) || 0,
+                y: Number(__args.boardCenterMil.y) || 0,
+                z: Number(__args.boardCenterMil.z) || -35,
+            }
+            : { x: 0, y: 0, z: -35 };
+        const tgt = (baseCam && baseCam.target && Number.isFinite(Number(baseCam.target.x)))
+            ? { x: Number(baseCam.target.x), y: Number(baseCam.target.y), z: Number(baseCam.target.z) }
+            : fallbackCenter;
+        const baseDist = (baseCam && baseCam.position && Number.isFinite(Number(baseCam.position.x)))
+            ? Math.hypot(
+                Number(baseCam.position.x) - tgt.x,
+                Number(baseCam.position.y) - tgt.y,
+                Number(baseCam.position.z) - tgt.z,
+            )
+            : 0;
+        const spanMil = Number(__args.boardSpanMil) || 0;
+        const explicitDist = Number(__args.cameraDist);
+        const dist = (Number.isFinite(explicitDist) && explicitDist > 0)
+            ? explicitDist
+            : Math.max(1500, baseDist > 100 ? baseDist * 1.15 : 0, spanMil > 50 ? spanMil * 2.15 : 0);
+        const camScale = (Number.isFinite(Number(__args.cameraScale)) && Number(__args.cameraScale) > 0)
+            ? Number(__args.cameraScale)
+            : 0.25;
+        // EasyEDA Pro V4.1.128 3D preview uses mil coordinates with perspective projection (isOrth: false)
+        // and argument-less getCurrentRenderedAreaImage() on the active 3D tab.
         const poses = {
-            top: { position: { x: tgt.x, y: tgt.y, z: tgt.z + dist }, target: tgt, up: { x: 0, y: 1, z: 0 }, isOrth: true },
-            bottom: { position: { x: tgt.x, y: tgt.y, z: tgt.z - dist }, target: tgt, up: { x: 0, y: 1, z: 0 }, isOrth: true },
-            iso: { position: { x: tgt.x + dist * 0.65, y: tgt.y - dist * 0.65, z: tgt.z + dist * 0.72 }, target: tgt, up: { x: 0, y: 0, z: 1 }, isOrth: false },
+            top: { position: { x: tgt.x, y: tgt.y, z: tgt.z + dist }, target: tgt, up: { x: 0, y: 1, z: 0 }, scale: camScale, isOrth: false },
+            bottom: { position: { x: tgt.x, y: tgt.y, z: tgt.z - dist }, target: tgt, up: { x: 0, y: 1, z: 0 }, scale: camScale, isOrth: false },
+            iso: { position: { x: tgt.x + dist * 0.65, y: tgt.y - dist * 0.65, z: tgt.z + dist * 0.72 }, target: tgt, up: { x: 0, y: 0, z: 1 }, scale: camScale, isOrth: false },
+            bottom_iso: { position: { x: tgt.x, y: tgt.y - dist * 0.72, z: tgt.z - dist * 0.72 }, target: tgt, up: { x: 0, y: -0.7071, z: 0.7071 }, scale: camScale, isOrth: false },
         };
         const outViews = {};
         if (!canCam) {
@@ -236,8 +267,8 @@ if (action === 'capture-3d') {
             if (!pose) continue;
             try {
                 await eda.pcb_3DPreview.setCamera(pose);
-                await waitMs(Number(__args.poseSettleMs) || 800);
-                const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(previewTab);
+                await waitMs(Number(__args.poseSettleMs) || 1200);
+                const img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage();
                 const enc = await encodeBlob(img);
                 outViews[vname] = enc || { error: 'empty image blob' };
             } catch (err) {
@@ -251,6 +282,8 @@ if (action === 'capture-3d') {
             status: verified ? 'VERIFIED' : '3D_UNVERIFIED',
             reason: verified ? null : `Incomplete 3D capture (${okViews.join(',') || 'none'})`,
             engine: engineInfo,
+            cameraDistMil: Math.round(dist * 10) / 10,
+            cameraTargetMil: tgt,
             views: outViews,
         };
     } catch (err) {
@@ -261,8 +294,15 @@ if (action === 'capture-3d') {
             views: {},
         };
     } finally {
+        let restored = false;
         if (origTab && typeof eda.dmt_EditorControl.activateDocument === 'function') {
-            try { await eda.dmt_EditorControl.activateDocument(origTab); } catch (_e) {}
+            try {
+                await eda.dmt_EditorControl.activateDocument(origTab);
+                restored = true;
+            } catch (_e) { /* try PCB fallback below */ }
+        }
+        if (!restored && origPcbUuid && typeof eda.dmt_EditorControl.openDocument === 'function') {
+            try { await eda.dmt_EditorControl.openDocument(origPcbUuid); } catch (_e) {}
         }
     }
 }

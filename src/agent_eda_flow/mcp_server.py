@@ -153,7 +153,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "eda_pcb_ruler",
-        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 10 modes: 'diff_pair' (single coupled diff pair + 135-deg meanders), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone), 'corridor' (read-only channel capacity), 'bus_river' (multi-line 45-deg parallel bus ribbon + 135-deg match bay), 'diff_bundle' (2-12+ parallel coupled diff-pair highway + 3W isolation + return vias), 'power_fanout' (deterministic short compass decoupling fanout), 'via_fence' (coplanar/perimeter shielding ground via fence), 'gloss' (pure geometric 45-deg smoothing & sub-10mil staircase cleanup, zero rerouting), 'bundle_inspect' (read-only pin-order crossing analysis + 200-mil coordinate grid PNG), and 'place_array' (explicit IPC-7351 component array & zero-collision silkscreen ruler with real-board >=12mil / 11.8mil slot / +50mil M3 mounting-hole keepout verification). Outputs draw-pcb JSON fragments and exact board obstacle collision checks.",
+        "description": "FIRST-CLASS AGENT-AUTHORED TOOL: Master CAD deterministic PCB drafting rulers (zero black-box solvers / zero A* / zero maze search). Supports 11 modes: 'diff_pair' (single coupled diff pair + 135-deg meanders), 'bga_fanout' (4-quadrant/explicit/VIPPO BGA dogbone), 'corridor' (read-only channel capacity), 'bus_river' (multi-line 45-deg parallel bus ribbon + 135-deg match bay), 'diff_bundle' (2-12+ parallel coupled diff-pair highway + 3W isolation + return vias), 'power_fanout' (deterministic short compass decoupling fanout), 'via_fence' (coplanar/perimeter shielding ground via fence), 'gloss' (pure geometric 45-deg smoothing & sub-10mil staircase cleanup, zero rerouting), 'bundle_inspect' (read-only pin-order crossing analysis + 200-mil coordinate grid PNG), 'place_array' (explicit IPC-7351 component array & zero-collision silkscreen ruler), and 'place_relative' (explicit relative assembly ruler snapping refs to N/S/E/W of an anchor_ref using real OBB body/silk envelopes with zero auto-placement). Outputs draw-pcb JSON fragments and exact board obstacle collision checks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -170,6 +170,7 @@ TOOLS: list[dict[str, Any]] = [
                         "gloss",
                         "bundle_inspect",
                         "place_array",
+                        "place_relative",
                     ],
                     "description": "Deterministic drafting ruler mode",
                 },

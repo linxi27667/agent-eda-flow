@@ -28,10 +28,12 @@ from .pcb_writer import (
     DEFAULT_INTERFACE_NET_PALETTE,
     NATIVE_NET_ATTR_FIELDS,
     CutoutSlotSpec,
+    FillSpec,
     PcbPatch,
     PlacementUpdate,
     PourSpec,
     RegionSpec,
+    SilkTextSpec,
     TrackSpec,
     ViaSpec,
     _infer_palette_color,
@@ -495,6 +497,12 @@ def _authored_patch(pcb, doc, data):
             "remove_via_ids",
             "pours",
             "remove_pour_ids",
+            "fills",
+            "remove_fill_ids",
+            "silk_texts",
+            "remove_silk_text_ids",
+            "hide_designators",
+            "via_tented",
             "regions",
             "remove_region_ids",
             "cutouts",
@@ -586,6 +594,7 @@ def _authored_patch(pcb, doc, data):
                 patch.stackup_layer_roles[lid_i] = role_norm
 
     # Explicit native fab_rules synchronization (EasyEDA Pro RULE records)
+    fr_clean: dict[str, object] = {}
     if "fab_rules" in data:
         fr_raw = data["fab_rules"]
         _fields(
@@ -597,12 +606,14 @@ def _authored_patch(pcb, doc, data):
                 "min_drill_mil",
                 "min_annular_ring_mil",
                 "min_hole_gap_mil",
+                "via_tented",
+                "via_top_expan_mil",
+                "via_bot_expan_mil",
                 "diff_rules",
             ),
         )
         if not fr_raw:
             raise ValueError("fab_rules must specify at least one rule field")
-        fr_clean: dict[str, object] = {}
         for rk, floor_val in (
             ("copper_clearance_mil", 1.5),
             ("min_track_mil", 1.5),
@@ -615,6 +626,11 @@ def _authored_patch(pcb, doc, data):
                 if rv < floor_val:
                     raise ValueError(f"fab_rules.{rk}={rv} must be >= {floor_val} mil")
                 fr_clean[rk] = rv
+        if "via_tented" in fr_raw:
+            fr_clean["via_tented"] = _bool(fr_raw["via_tented"], "fab_rules.via_tented")
+        for ek in ("via_top_expan_mil", "via_bot_expan_mil"):
+            if ek in fr_raw:
+                fr_clean[ek] = _number(fr_raw[ek])
         if "diff_rules" in fr_raw:
             dr_raw = fr_raw["diff_rules"]
             _diff_fields = (
@@ -694,6 +710,12 @@ def _authored_patch(pcb, doc, data):
             else:
                 raise ValueError("fab_rules.diff_rules must be an object or a list of named diff-rule objects")
         patch.fab_rules = fr_clean
+    if "via_tented" in data:
+        vt_top = _bool(data["via_tented"], "via_tented")
+        if patch.fab_rules is None:
+            patch.fab_rules = {"via_tented": vt_top}
+        elif "via_tented" not in patch.fab_rules:
+            patch.fab_rules["via_tented"] = vt_top
 
     layers = sorted(patch.stackup_copper_layers) if patch.stackup_copper_layers is not None else active_copper_layers(pcb)
     valid_region_layers = set(pcb.layers.keys()) | set(layers)
@@ -836,14 +858,25 @@ def _authored_patch(pcb, doc, data):
     if not isinstance(vias_raw, list):
         raise ValueError("vias must be a list")
     for via in vias_raw:
-        _fields(via, ("net", "pos_mil", "od_mil", "drill_mil"))
+        _fields(via, ("net", "pos_mil", "od_mil", "drill_mil"), ("top_solder_expan_mil", "bot_solder_expan_mil"))
         od, drill = _number(via["od_mil"]), _number(via["drill_mil"])
         if not od > drill > 0 or od < min_od or drill < min_drill:
             raise ValueError(
                 f"Invalid or undersized through via: {via} "
                 f"({len(layers)}L board requires od_mil >= {min_od}, drill_mil >= {min_drill}, od_mil > drill_mil)"
             )
-        patch.vias.append(ViaSpec(via["net"], *_point(via["pos_mil"]), od, drill))
+        t_exp = _number(via["top_solder_expan_mil"]) if "top_solder_expan_mil" in via else None
+        b_exp = _number(via["bot_solder_expan_mil"]) if "bot_solder_expan_mil" in via else None
+        patch.vias.append(
+            ViaSpec(
+                via["net"],
+                *_point(via["pos_mil"]),
+                od,
+                drill,
+                top_solder_expansion=t_exp,
+                bottom_solder_expansion=b_exp,
+            )
+        )
 
     preserve_manual_net_attrs = (
         _bool(data["preserve_manual_net_attrs"], "preserve_manual_net_attrs")
@@ -986,6 +1019,186 @@ def _authored_patch(pcb, doc, data):
             )
         )
 
+    fills_raw = data.get("fills", [])
+    if not isinstance(fills_raw, list):
+        raise ValueError("fills must be a list")
+    for idx_f, fl in enumerate(fills_raw):
+        _fields(
+            fl,
+            ("net", "layer_id"),
+            ("polygon", "vertices", "name", "width_mil", "fill_style", "locked", "is_bridging_copper"),
+        )
+        f_net = _non_empty_str(fl["net"], f"fills[{idx_f}].net")
+        f_layer = _int(fl["layer_id"], f"fills[{idx_f}].layer_id")
+        if f_layer not in layers:
+            raise ValueError(
+                f"Invalid fill layer_id {f_layer!r}; active copper layers on this board: {sorted(layers)}"
+            )
+        has_fp = "polygon" in fl
+        has_fv = "vertices" in fl
+        if has_fp == has_fv:
+            raise ValueError(f"fills[{idx_f}] must specify exactly one of 'polygon' or 'vertices'")
+        f_name = str(fl["name"]).strip() if "name" in fl else ""
+        f_width = _number(fl["width_mil"]) if "width_mil" in fl else 0.2
+        if f_width < 0.0:
+            raise ValueError(f"fills[{idx_f}].width_mil must be >= 0, got {f_width!r}")
+        f_style = str(fl.get("fill_style", "SOLID") or "SOLID").strip().upper()
+        if f_style not in {"SOLID", "NONE", "GRID"}:
+            raise ValueError(f"fills[{idx_f}].fill_style must be SOLID/NONE/GRID, got {f_style!r}")
+        f_locked = _bool(fl["locked"], f"fills[{idx_f}].locked") if "locked" in fl else False
+        f_bridge = (
+            _bool(fl["is_bridging_copper"], f"fills[{idx_f}].is_bridging_copper")
+            if "is_bridging_copper" in fl
+            else False
+        )
+        if has_fv:
+            f_verts = _cutout_vertices(fl["vertices"], scale, f"fills[{idx_f}].vertices")
+            if not filleted_polygon_to_v4_path(f_verts):
+                raise ValueError(f"fills[{idx_f}].vertices produced empty fill path")
+            has_arc = any(v[2] > 1e-3 for v in f_verts)
+            f_poly = expand_filleted_polygon(f_verts) if has_arc else [(v[0], v[1]) for v in f_verts]
+            patch.fills.append(
+                FillSpec(
+                    net=f_net,
+                    layer_id=f_layer,
+                    polygon=f_poly,
+                    name=f_name,
+                    width_mil=f_width,
+                    fill_style=f_style,
+                    locked=f_locked,
+                    is_bridging_copper=f_bridge,
+                    vertices=f_verts,
+                )
+            )
+        else:
+            f_poly = _polygon(fl["polygon"], scale, f"fills[{idx_f}].polygon")
+            patch.fills.append(
+                FillSpec(
+                    net=f_net,
+                    layer_id=f_layer,
+                    polygon=f_poly,
+                    name=f_name,
+                    width_mil=f_width,
+                    fill_style=f_style,
+                    locked=f_locked,
+                    is_bridging_copper=f_bridge,
+                )
+            )
+
+    silk_texts_raw = data.get("silk_texts", [])
+    if not isinstance(silk_texts_raw, list):
+        raise ValueError("silk_texts must be a list")
+    valid_silk_origins = {
+        "CENTER_MIDDLE",
+        "LEFT_BOTTOM",
+        "LEFT_MIDDLE",
+        "LEFT_TOP",
+        "CENTER_BOTTOM",
+        "CENTER_TOP",
+        "RIGHT_BOTTOM",
+        "RIGHT_MIDDLE",
+        "RIGHT_TOP",
+    }
+    for idx_s, st in enumerate(silk_texts_raw):
+        _fields(
+            st,
+            ("text", "layer_id", "pos_mil"),
+            ("font_size_mil", "stroke_width_mil", "angle", "bold", "origin", "mirror", "font_family", "locked"),
+        )
+        s_txt = _non_empty_str(st["text"], f"silk_texts[{idx_s}].text")
+        s_lid = _int(st["layer_id"], f"silk_texts[{idx_s}].layer_id")
+        if s_lid not in {3, 4} and s_lid not in valid_region_layers:
+            raise ValueError(f"Invalid silk_texts[{idx_s}].layer_id {s_lid!r}; expected 3 (Top Silk) or 4 (Bottom Silk)")
+        sx, sy = _point(st["pos_mil"], 1.0)
+        s_fs = _number(st["font_size_mil"]) if "font_size_mil" in st else 40.0
+        if s_fs <= 0.0:
+            raise ValueError(f"silk_texts[{idx_s}].font_size_mil must be > 0, got {s_fs!r}")
+        s_sw = _number(st["stroke_width_mil"]) if "stroke_width_mil" in st else round(max(4.0, min(12.0, s_fs * 0.2)), 2)
+        if s_sw <= 0.0:
+            raise ValueError(f"silk_texts[{idx_s}].stroke_width_mil must be > 0, got {s_sw!r}")
+        s_ang = _number(st["angle"]) % 360.0 if "angle" in st else 0.0
+        s_bold = _bool(st["bold"], f"silk_texts[{idx_s}].bold") if "bold" in st else True
+        s_org = str(st.get("origin", "LEFT_BOTTOM") or "LEFT_BOTTOM").strip().upper()
+        if s_org not in valid_silk_origins:
+            raise ValueError(f"silk_texts[{idx_s}].origin invalid: {s_org!r}")
+        s_mir = _bool(st["mirror"], f"silk_texts[{idx_s}].mirror") if "mirror" in st else False
+        s_ff = _non_empty_str(st["font_family"], f"silk_texts[{idx_s}].font_family") if "font_family" in st else "default"
+        s_locked = _bool(st["locked"], f"silk_texts[{idx_s}].locked") if "locked" in st else False
+        patch.silk_texts.append(
+            SilkTextSpec(
+                layer_id=s_lid,
+                x=sx,
+                y=sy,
+                text=s_txt,
+                font_size=s_fs,
+                stroke_width=s_sw,
+                angle=s_ang,
+                bold=s_bold,
+                origin=s_org,
+                mirror=s_mir,
+                font_family=s_ff,
+                locked=s_locked,
+            )
+        )
+
+    if "hide_designators" in data:
+        hd_raw = data["hide_designators"]
+        target_vis: bool = False
+        chosen_refs: list[str] = []
+        if isinstance(hd_raw, list):
+            for r_tok in hd_raw:
+                r_s = _non_empty_str(r_tok, "hide_designators[]")
+                if r_s not in pcb.components:
+                    raise ValueError(f"Unknown designator in hide_designators: {r_s!r}")
+                chosen_refs.append(r_s)
+        elif isinstance(hd_raw, dict):
+            _fields(hd_raw, (), ("refs", "packages", "keep_refs", "all", "visible"))
+            if "visible" in hd_raw:
+                target_vis = _bool(hd_raw["visible"], "hide_designators.visible")
+            keep_set: set[str] = set()
+            if "keep_refs" in hd_raw:
+                kr_raw = hd_raw["keep_refs"]
+                if not isinstance(kr_raw, list):
+                    raise ValueError("hide_designators.keep_refs must be a list")
+                for kr in kr_raw:
+                    ks = _non_empty_str(kr, "hide_designators.keep_refs[]")
+                    if ks not in pcb.components:
+                        raise ValueError(f"Unknown designator in hide_designators.keep_refs: {ks!r}")
+                    keep_set.add(ks)
+            if "refs" in hd_raw:
+                rf_raw = hd_raw["refs"]
+                if not isinstance(rf_raw, list):
+                    raise ValueError("hide_designators.refs must be a list")
+                for rr in rf_raw:
+                    rs = _non_empty_str(rr, "hide_designators.refs[]")
+                    if rs not in pcb.components:
+                        raise ValueError(f"Unknown designator in hide_designators.refs: {rs!r}")
+                    if rs not in keep_set:
+                        chosen_refs.append(rs)
+            if "packages" in hd_raw:
+                pk_raw = hd_raw["packages"]
+                if not isinstance(pk_raw, list) or not pk_raw:
+                    raise ValueError("hide_designators.packages must be a non-empty list of package tokens")
+                pk_tokens = [_non_empty_str(pt, "hide_designators.packages[]").upper() for pt in pk_raw]
+                for des_k, comp_k in sorted(pcb.components.items()):
+                    if des_k in keep_set:
+                        continue
+                    fp_u = (comp_k.footprint_name or "").upper()
+                    if any(tok in fp_u for tok in pk_tokens):
+                        chosen_refs.append(des_k)
+            if hd_raw.get("all"):
+                if _bool(hd_raw["all"], "hide_designators.all"):
+                    for des_k in sorted(pcb.components):
+                        if des_k not in keep_set:
+                            chosen_refs.append(des_k)
+        else:
+            raise ValueError("hide_designators must be a list of refs or a filter object")
+        for des_h in dict.fromkeys(chosen_refs):
+            akey_h = des_attr_by_comp.get(pcb.components[des_h].comp_id)
+            if akey_h and akey_h in doc.records and doc.records[akey_h][2].get("locked"):
+                raise ValueError(f"Locked Designator ATTR for {des_h} in hide_designators")
+            patch.designator_visibility[des_h] = target_vis
+
     regions_raw = data.get("regions", [])
     if not isinstance(regions_raw, list):
         raise ValueError("regions must be a list")
@@ -1097,7 +1310,7 @@ def _authored_patch(pcb, doc, data):
             patch.board_corner_radius_mil = cr
 
     sorted_nets = sorted(nets)
-    for name in [*patch.net_attributes, *(e.net for e in [*patch.tracks, *patch.vias, *patch.pours])]:
+    for name in [*patch.net_attributes, *(e.net for e in [*patch.tracks, *patch.vias, *patch.pours, *patch.fills])]:
         if name not in nets:
             close = get_close_matches(name, sorted_nets, n=5, cutoff=0.6)
             hint = f"; did you mean {close}" if close else ""
@@ -1122,6 +1335,18 @@ def _authored_patch(pcb, doc, data):
             {rid for rid, (_, kind, _) in doc.records.items() if kind == "REGION"},
             patch.remove_region_ids,
             False,
+        ),
+        (
+            "remove_fill_ids",
+            {rid for rid, (_, kind, body) in doc.records.items() if kind == "FILL" and int((body or {}).get("layerId") or 0) in layers},
+            patch.remove_fill_ids,
+            True,
+        ),
+        (
+            "remove_silk_text_ids",
+            {rid for rid, (_, kind, _) in doc.records.items() if kind == "STRING"},
+            patch.remove_silk_text_ids,
+            True,
         ),
     ]:
         raw_ids = data.get(key, [])
@@ -1149,6 +1374,11 @@ def _authored_patch(pcb, doc, data):
             patch.remove_via_ids,
             patch.pours,
             patch.remove_pour_ids,
+            patch.fills,
+            patch.remove_fill_ids,
+            patch.silk_texts,
+            patch.remove_silk_text_ids,
+            patch.designator_visibility,
             patch.regions,
             patch.remove_region_ids,
             patch.cutouts,
@@ -1259,11 +1489,23 @@ def _verify_board(original, pcb, patch, stage):
                     }
                 )
 
+    for des_v, vis_flag in (patch.designator_visibility or {}).items():
+        cid_v = pcb.components[des_v].comp_id
+        akey_v = des_attr_by_comp.get(cid_v)
+        if akey_v and akey_v in expected:
+            nab_v = dict(expected[akey_v][1])
+            nab_v["valueVisible"] = bool(vis_flag)
+            if "showValue" in nab_v:
+                nab_v["showValue"] = bool(vis_flag)
+            expected[akey_v] = ("ATTR", nab_v)
+
     for rid in (
         patch.remove_track_ids
         + patch.remove_via_ids
         + patch.remove_pour_ids
         + patch.remove_region_ids
+        + patch.remove_fill_ids
+        + patch.remove_silk_text_ids
     ):
         del expected[rid]
 
@@ -1372,6 +1614,25 @@ def _verify_board(original, pcb, patch, stage):
                 rkey = named_diff_rule_key(str(dr["name"]))
                 if rkey not in expected:
                     expected_new_rule_recs[rkey] = build_named_diff_rule_body(dr, default_diff_tpl)
+        solder_rkey = '["RULE","SOLDER","solderMaskExpansion"]'
+        if solder_rkey not in expected and any(
+            k in patch.fab_rules for k in ("via_tented", "via_top_expan_mil", "via_bot_expan_mil")
+        ):
+            base_solder = {
+                "ruleState": "DEFAULT",
+                "ruleContext": {
+                    "unit": "mil",
+                    "padTopExpan": 2,
+                    "padBotExpan": 2,
+                    "viaTopExpan": 0,
+                    "viaBotExpan": 0,
+                    "testPointTopExpan": 2,
+                    "testPointBotExpan": 2,
+                },
+            }
+            expected_new_rule_recs[solder_rkey] = apply_authored_fab_rules_to_record(
+                solder_rkey, base_solder, patch.fab_rules
+            )
 
     actual = {k: (kind, body) for k, (_, kind, body) in updated.records.items()}
     added = actual.keys() - original.records.keys()
@@ -1393,6 +1654,16 @@ def _verify_board(original, pcb, patch, stage):
         (rid, actual[rid][1])
         for rid in sorted(added)
         if actual[rid][0] == "FILL" and int((actual[rid][1] or {}).get("layerId") or 0) == 12
+    ]
+    added_fill_recs = [
+        (rid, actual[rid][1])
+        for rid in sorted(added)
+        if actual[rid][0] == "FILL" and int((actual[rid][1] or {}).get("layerId") or 0) != 12
+    ]
+    added_silk_text_recs = [
+        (rid, actual[rid][1])
+        for rid in sorted(added)
+        if actual[rid][0] == "STRING"
     ]
     added_outline_recs = [
         (rid, actual[rid][1])
@@ -1471,6 +1742,59 @@ def _verify_board(original, pcb, patch, stage):
             json.dumps(body.get("path"), separators=(",", ":")),
         )
 
+    def fill_sig_spec(f: FillSpec):
+        fpath = (
+            filleted_polygon_to_v4_path(f.vertices)
+            if (f.vertices and len(f.vertices) >= 3)
+            else _polygon_to_v4_path(f.polygon)
+        )
+        return (
+            f.net,
+            int(f.layer_id),
+            f.name,
+            str(f.fill_style or "SOLID").upper(),
+            bool(f.locked),
+            bool(f.is_bridging_copper),
+            json.dumps([fpath], separators=(",", ":")),
+        )
+
+    def fill_sig_rec(body: dict):
+        return (
+            str(body.get("netName") or ""),
+            int(body.get("layerId") or 0),
+            str(body.get("name") or ""),
+            str(body.get("fillStyle") or "SOLID").upper(),
+            bool(body.get("locked", False)),
+            bool(body.get("isBridgingCopper", False)),
+            json.dumps(body.get("path"), separators=(",", ":")),
+        )
+
+    def silk_text_sig_spec(s: SilkTextSpec):
+        return (
+            int(s.layer_id),
+            round(float(s.x), 3),
+            round(float(s.y), 3),
+            str(s.text),
+            round(float(s.font_size), 2),
+            round(float(s.angle) % 360.0, 2),
+            bool(s.mirror),
+            bool(s.bold),
+            str(s.origin or "LEFT_BOTTOM"),
+        )
+
+    def silk_text_sig_rec(body: dict):
+        return (
+            int(body.get("layerId") or 0),
+            round(float(body.get("x") or 0.0), 3),
+            round(float(body.get("y") or 0.0), 3),
+            str(body.get("text") or ""),
+            round(float(body.get("fontSize") or 0.0), 2),
+            round(float(body.get("angle") or 0.0) % 360.0, 2),
+            bool(body.get("mirror", False)),
+            bool(body.get("bold", 0)),
+            str(body.get("origin") or "LEFT_BOTTOM"),
+        )
+
     expected_outline_added = 1 if expected_new_outline_path is not None else 0
     if (
         len(added)
@@ -1479,6 +1803,8 @@ def _verify_board(original, pcb, patch, stage):
         + len(added_pour_recs)
         + len(added_region_recs)
         + len(added_cutout_recs)
+        + len(added_fill_recs)
+        + len(added_silk_text_recs)
         + len(added_outline_recs)
         + len(added_layer_recs)
         + len(added_rule_recs)
@@ -1497,6 +1823,10 @@ def _verify_board(original, pcb, patch, stage):
         != Counter(region_sig_spec(r) for r in patch.regions)
         or Counter(cutout_sig_rec(b) for _, b in added_cutout_recs)
         != Counter(cutout_sig_spec(c) for c in patch.cutouts)
+        or Counter(fill_sig_rec(b) for _, b in added_fill_recs)
+        != Counter(fill_sig_spec(f) for f in patch.fills)
+        or Counter(silk_text_sig_rec(b) for _, b in added_silk_text_recs)
+        != Counter(silk_text_sig_spec(s) for s in patch.silk_texts)
     ):
         raise ValueError(
             "PCB geometry readback mismatch; check for duplicated lines, overlapping vias, or malformed pours/regions/cutouts"
@@ -1528,6 +1858,17 @@ def _verify_board(original, pcb, patch, stage):
             rc = r_oth[1].get("ruleContext") or {}
             if isinstance(rc.get("holeClearance"), (int, float)):
                 fab_rules_readback["min_hole_gap_mil"] = rc["holeClearance"]
+        r_sld = actual.get('["RULE","SOLDER","solderMaskExpansion"]')
+        if r_sld and isinstance(r_sld[1], dict):
+            rc = r_sld[1].get("ruleContext") or {}
+            if "viaTopExpan" in rc:
+                fab_rules_readback["via_top_expan_mil"] = rc["viaTopExpan"]
+            if "viaBotExpan" in rc:
+                fab_rules_readback["via_bot_expan_mil"] = rc["viaBotExpan"]
+            if "viaTopExpan" in rc and "viaBotExpan" in rc:
+                fab_rules_readback["via_tented"] = (
+                    float(rc["viaTopExpan"]) <= -100.0 and float(rc["viaBotExpan"]) <= -100.0
+                )
         if "diff_rules" in patch.fab_rules:
             def _extract_diff_rb(rule_body: dict, name: str | None = None) -> dict[str, object]:
                 rc = rule_body.get("ruleContext") or {}
@@ -1616,6 +1957,32 @@ def _verify_board(original, pcb, patch, stage):
             for rid, b in added_pour_recs
         ],
         "removed_pours": list(patch.remove_pour_ids),
+        "added_fills": [
+            {
+                "id": rid,
+                "net": str(b.get("netName") or ""),
+                "layer_id": int(b.get("layerId") or 0),
+                "name": str(b.get("name") or ""),
+                "fill_style": str(b.get("fillStyle") or "SOLID"),
+                "bbox_mil": list(points_bbox(parse_path_points(b.get("path")))),
+            }
+            for rid, b in added_fill_recs
+        ],
+        "removed_fills": list(patch.remove_fill_ids),
+        "added_silk_texts": [
+            {
+                "id": rid,
+                "layer_id": int(b.get("layerId") or 0),
+                "text": str(b.get("text") or ""),
+                "pos_mil": [b.get("x"), b.get("y")],
+                "font_size_mil": b.get("fontSize"),
+                "bold": bool(b.get("bold", 0)),
+            }
+            for rid, b in added_silk_text_recs
+        ],
+        "removed_silk_texts": list(patch.remove_silk_text_ids),
+        "hidden_designators": sorted(k for k, v in (patch.designator_visibility or {}).items() if not v),
+        "shown_designators": sorted(k for k, v in (patch.designator_visibility or {}).items() if v),
         "added_regions": [
             {
                 "id": rid,
@@ -1647,6 +2014,8 @@ def _verify_board(original, pcb, patch, stage):
             + patch.remove_via_ids
             + patch.remove_pour_ids
             + patch.remove_region_ids
+            + patch.remove_fill_ids
+            + patch.remove_silk_text_ids
         ),
         "placements": list(patch.placements),
         "colors": list(patch.net_attributes),

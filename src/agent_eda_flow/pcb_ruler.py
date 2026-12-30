@@ -5711,6 +5711,325 @@ def compute_place_array(
 # Unified Dispatcher (CLI + MCP)
 # ---------------------------------------------------------------------------
 
+def _rotated_envelope_local_bbox(
+    comp: Any,
+    target_side_layer: int,
+    target_angle_deg: float,
+    measure_layer: str = "body",
+) -> tuple[float, float, float, float]:
+    """Return local `(min_x, min_y, max_x, max_y)` for `body` (L48/L50), `silk` (L3/L4), or `pad` rotated to target side/angle."""
+    if measure_layer == "pad":
+        return _rotated_component_local_bbox(comp, target_side_layer, target_angle_deg)
+    raw_local = getattr(comp, "body_bbox_local" if measure_layer == "body" else "silk_bbox_local", None)
+    if raw_local and raw_local != (0.0, 0.0, 0.0, 0.0):
+        # Note: `*_bbox_local` is stored in unrotated native top-side local frame.
+        new_rad = math.radians(float(target_angle_deg) % 360.0)
+        cos_n, sin_n = math.cos(new_rad), math.sin(new_rad)
+        new_bot = int(target_side_layer) == 2
+        xs: list[float] = []
+        ys: list[float] = []
+        for lx, ly in (
+            (raw_local[0], raw_local[1]),
+            (raw_local[2], raw_local[1]),
+            (raw_local[2], raw_local[3]),
+            (raw_local[0], raw_local[3]),
+        ):
+            ly_s = -ly if new_bot else ly
+            xs.append(lx * cos_n - ly_s * sin_n)
+            ys.append(lx * sin_n + ly_s * cos_n)
+        return (min(xs), min(ys), max(xs), max(ys))
+    return _rotated_component_local_bbox(comp, target_side_layer, target_angle_deg)
+
+
+def compute_place_relative(
+    spec: Mapping[str, Any],
+    *,
+    project_path: Path | None = None,
+    pcb: ParsedPcb | None = None,
+) -> dict[str, Any]:
+    """Deterministic relative assembly ruler (zero auto-placement!).
+
+    Stacks Agent-specified `refs` next to an explicit `anchor_ref` (or `anchor_bbox_mil`) along
+    `side` (`N|S|E|W`) with `align` (`start|center|end`), `rotation_deg`, and exact `spacing_mil`
+    measured between real rotated OBB body (`L48`) or silk (`L3/L4`) or pad envelopes. Validates
+    every resulting placement through `_BoardObstacleIndex` and reports collisions honestly without
+    ever moving any component automatically.
+    """
+    from .pcb_metrics import component_obb_corners
+
+    loaded_pcb = _load_pcb_optional(project_path, pcb)
+    warnings: list[str] = []
+
+    raw_refs = spec.get("refs")
+    if not isinstance(raw_refs, (list, tuple)) or not raw_refs:
+        raise ValueError("place_relative requires a non-empty 'refs' list")
+
+    measure_layer = str(spec.get("measure_layer", "body") or "body").strip().lower()
+    if measure_layer not in {"body", "silk", "pad"}:
+        raise ValueError(f"measure_layer must be 'body', 'silk', or 'pad', got {measure_layer!r}")
+
+    attach_side = str(spec.get("side", "E") or "E").strip().upper()
+    if attach_side not in {"N", "S", "E", "W"}:
+        raise ValueError(f"side must be 'N', 'S', 'E', or 'W', got {attach_side!r}")
+
+    align = str(spec.get("align", "center") or "center").strip().lower()
+    if align not in {"start", "center", "end"}:
+        raise ValueError(f"align must be 'start', 'center', or 'end', got {align!r}")
+
+    spacing_mil = _finite_float(spec.get("spacing_mil", 12.0), "spacing_mil")
+    if spacing_mil < 0.0:
+        raise ValueError(f"spacing_mil must be >= 0, got {spacing_mil!r}")
+    chain_gap_mil = (
+        _finite_float(spec["chain_gap_mil"], "chain_gap_mil")
+        if spec.get("chain_gap_mil") is not None
+        else spacing_mil
+    )
+    if chain_gap_mil < 0.0:
+        raise ValueError(f"chain_gap_mil must be >= 0, got {chain_gap_mil!r}")
+
+    rot_default = round(
+        _finite_float(spec.get("rotation_deg", spec.get("angle_deg", spec.get("angle", 0.0))), "rotation_deg") % 360.0,
+        2,
+    )
+    clearance_mil = _finite_float(spec.get("clearance_mil", 12.0), "clearance_mil")
+    mh_keepout_mil = _finite_float(
+        spec.get("mounting_hole_keepout_mil", DEFAULT_MOUNTING_HOLE_KEEPOUT_MIL),
+        "mounting_hole_keepout_mil",
+    )
+    slot_clearance_mil = _finite_float(
+        spec.get("slot_clearance_mil", NATIVE_SLOT_CLEARANCE_MIL),
+        "slot_clearance_mil",
+    )
+    edge_clearance_mil = (
+        _finite_float(spec["edge_clearance_mil"], "edge_clearance_mil")
+        if spec.get("edge_clearance_mil") is not None
+        else None
+    )
+
+    anchor_ref = str(spec.get("anchor_ref") or "").strip()
+    anchor_bbox_raw = spec.get("anchor_bbox_mil")
+    anchor_layer_id = 1
+    if anchor_ref:
+        if loaded_pcb is None or anchor_ref not in loaded_pcb.components:
+            raise ValueError(f"anchor_ref {anchor_ref!r} not found in loaded PCB")
+        acomp = loaded_pcb.components[anchor_ref]
+        anchor_layer_id = int(acomp.layer_id) if int(acomp.layer_id) in {1, 2} else 1
+        a_corners = component_obb_corners(acomp, measure_layer)
+        anchor_bb = (
+            min(p[0] for p in a_corners),
+            min(p[1] for p in a_corners),
+            max(p[0] for p in a_corners),
+            max(p[1] for p in a_corners),
+        )
+    elif isinstance(anchor_bbox_raw, (list, tuple)) and len(anchor_bbox_raw) == 4:
+        ax1, ay1, ax2, ay2 = (_finite_float(v, "anchor_bbox_mil") for v in anchor_bbox_raw)
+        if ax2 <= ax1 or ay2 <= ay1:
+            raise ValueError(f"Invalid anchor_bbox_mil {anchor_bbox_raw!r}")
+        anchor_bb = (ax1, ay1, ax2, ay2)
+    else:
+        raise ValueError("place_relative requires 'anchor_ref' (with loaded PCB) or 'anchor_bbox_mil'")
+
+    raw_bside = spec.get("board_side")
+    raw_lid = spec.get("layer_id")
+    if raw_bside is not None:
+        bs_norm = str(raw_bside).strip().lower()
+        if bs_norm not in {"top", "bottom"}:
+            raise ValueError(f"board_side must be 'top' or 'bottom', got {raw_bside!r}")
+        layer_id = 1 if bs_norm == "top" else 2
+        if raw_lid is not None and int(raw_lid) != layer_id:
+            raise ValueError(f"Conflicting board_side={bs_norm!r} and layer_id={raw_lid!r}")
+    elif raw_lid is not None:
+        layer_id = int(raw_lid)
+        if layer_id not in {1, 2}:
+            raise ValueError(f"layer_id must be 1 or 2, got {raw_lid!r}")
+    else:
+        layer_id = anchor_layer_id
+    board_side = "top" if layer_id == 1 else "bottom"
+
+    default_fp = str(spec.get("footprint") or "").strip()
+    seen_refs: set[str] = set()
+    if anchor_ref:
+        seen_refs.add(anchor_ref)
+    target_refs: set[str] = set()
+    resolved_items: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_refs):
+        if isinstance(entry, str):
+            ref = entry.strip()
+            item_fp = default_fp
+            item_bw = item_bh = None
+            item_rot = rot_default
+        elif isinstance(entry, Mapping):
+            ref = str(entry.get("ref") or entry.get("designator") or "").strip()
+            item_fp = str(entry.get("footprint") or default_fp).strip()
+            item_bw = entry.get("body_w", entry.get("body_w_mil"))
+            item_bh = entry.get("body_h", entry.get("body_h_mil"))
+            item_rot = round(
+                _finite_float(entry.get("rotation_deg", entry.get("angle", rot_default)), f"refs[{idx}].rotation_deg") % 360.0,
+                2,
+            )
+        else:
+            raise ValueError(f"refs[{idx}] must be a designator string or object, got {entry!r}")
+        if not ref:
+            raise ValueError(f"refs[{idx}] has empty designator")
+        if ref in seen_refs:
+            raise ValueError(f"Duplicate or anchor-conflicting designator {ref!r} in refs")
+        seen_refs.add(ref)
+        target_refs.add(ref)
+
+        if item_bw is not None or item_bh is not None:
+            if item_bw is None or item_bh is None:
+                raise ValueError(f"refs[{idx}] ({ref}): specify both body_w and body_h")
+            bw0 = _pos_float(item_bw, f"refs[{idx}].body_w")
+            bh0 = _pos_float(item_bh, f"refs[{idx}].body_h")
+            ew, eh = _rotated_box_extents(bw0, bh0, item_rot)
+            local_bb = (-0.5 * ew, -0.5 * eh, 0.5 * ew, 0.5 * eh)
+            size_source = "explicit_dims"
+        elif loaded_pcb is not None and ref in loaded_pcb.components:
+            comp = loaded_pcb.components[ref]
+            local_bb = _rotated_envelope_local_bbox(comp, layer_id, item_rot, measure_layer=measure_layer)
+            ew = local_bb[2] - local_bb[0]
+            eh = local_bb[3] - local_bb[1]
+            item_fp = item_fp or comp.footprint_name
+            size_source = f"pcb_{measure_layer}_obb"
+        else:
+            dims_lu = _lookup_footprint_dims_mil(item_fp)
+            if dims_lu is None:
+                raise ValueError(
+                    f"refs[{idx}] ({ref}): cannot determine component size — provide project_path, "
+                    f"explicit body_w/body_h, or recognized footprint (got {item_fp!r})"
+                )
+            ew, eh = _rotated_box_extents(dims_lu[0], dims_lu[1], item_rot)
+            local_bb = (-0.5 * ew, -0.5 * eh, 0.5 * ew, 0.5 * eh)
+            size_source = "ipc_footprint_table"
+        resolved_items.append(
+            {
+                "ref": ref,
+                "footprint": item_fp,
+                "rot_deg": item_rot,
+                "eff_w": ew,
+                "eff_h": eh,
+                "off_x": 0.5 * (local_bb[0] + local_bb[2]),
+                "off_y": 0.5 * (local_bb[1] + local_bb[3]),
+                "size_source": size_source,
+            }
+        )
+
+    # Compute exact stacked coordinates relative to anchor envelope
+    ax1, ay1, ax2, ay2 = anchor_bb
+    acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+    cursor = ax2 if attach_side == "E" else (ax1 if attach_side == "W" else (ay2 if attach_side == "N" else ay1))
+    obs_index = _BoardObstacleIndex(loaded_pcb) if loaded_pcb is not None else None
+    collisions: list[dict[str, Any]] = []
+    placements_patch: dict[str, dict[str, Any]] = {}
+    items_out: list[dict[str, Any]] = []
+
+    for idx, it in enumerate(resolved_items):
+        gap_here = spacing_mil if idx == 0 else chain_gap_mil
+        ew, eh = it["eff_w"], it["eff_h"]
+        if attach_side == "E":
+            bx1 = cursor + gap_here
+            bx2 = bx1 + ew
+            cursor = bx2
+            if align == "start":
+                by1, by2 = ay1, ay1 + eh
+            elif align == "end":
+                by1, by2 = ay2 - eh, ay2
+            else:
+                by1, by2 = acy - 0.5 * eh, acy + 0.5 * eh
+        elif attach_side == "W":
+            bx2 = cursor - gap_here
+            bx1 = bx2 - ew
+            cursor = bx1
+            if align == "start":
+                by1, by2 = ay1, ay1 + eh
+            elif align == "end":
+                by1, by2 = ay2 - eh, ay2
+            else:
+                by1, by2 = acy - 0.5 * eh, acy + 0.5 * eh
+        elif attach_side == "N":
+            by1 = cursor + gap_here
+            by2 = by1 + eh
+            cursor = by2
+            if align == "start":
+                bx1, bx2 = ax1, ax1 + ew
+            elif align == "end":
+                bx1, bx2 = ax2 - ew, ax2
+            else:
+                bx1, bx2 = acx - 0.5 * ew, acx + 0.5 * ew
+        else:  # "S"
+            by2 = cursor - gap_here
+            by1 = by2 - eh
+            cursor = by1
+            if align == "start":
+                bx1, bx2 = ax1, ax1 + ew
+            elif align == "end":
+                bx1, bx2 = ax2 - ew, ax2
+            else:
+                bx1, bx2 = acx - 0.5 * ew, acx + 0.5 * ew
+
+        bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+        px = round(bcx - it["off_x"], 3)
+        py = round(bcy - it["off_y"], 3)
+        bb = (round(bx1, 3), round(by1, 3), round(bx2, 3), round(by2, 3))
+
+        if obs_index is not None:
+            collisions.extend(
+                obs_index.check_component_placement(
+                    it["ref"],
+                    layer_id,
+                    bb,
+                    clearance_mil=clearance_mil,
+                    slot_clearance_mil=slot_clearance_mil,
+                    edge_clearance_mil=edge_clearance_mil,
+                    mounting_hole_keepout_mil=mh_keepout_mil,
+                    ignore_refs=target_refs,
+                )
+            )
+
+        placements_patch[it["ref"]] = {
+            "pos_mil": [px, py],
+            "angle": it["rot_deg"],
+            "layer_id": layer_id,
+        }
+        items_out.append(
+            {
+                "ref": it["ref"],
+                "footprint": it["footprint"],
+                "size_source": it["size_source"],
+                "pos_mil": [px, py],
+                "angle": it["rot_deg"],
+                "side": board_side,
+                "layer_id": layer_id,
+                "placed_bbox_mil": list(bb),
+                "gap_from_prev_mil": round(gap_here, 2),
+            }
+        )
+
+    return {
+        "schema": SCHEMA,
+        "mode": "place_relative",
+        "anchor_ref": anchor_ref or None,
+        "anchor_bbox_mil": [round(v, 3) for v in anchor_bb],
+        "attach_side": attach_side,
+        "align": align,
+        "measure_layer": measure_layer,
+        "spacing_mil": round(spacing_mil, 2),
+        "chain_gap_mil": round(chain_gap_mil, 2),
+        "board_side": board_side,
+        "layer_id": layer_id,
+        "summary": {
+            "count": len(items_out),
+            "board_checked": obs_index is not None,
+            "collision_count": len(collisions),
+        },
+        "placements": placements_patch,
+        "items": items_out,
+        "collisions": collisions,
+        "warnings": warnings,
+        "draw_pcb_patch": {"units": "mil", "placements": placements_patch},
+    }
+
+
 SUPPORTED_RULER_MODES: tuple[str, ...] = (
     "diff_pair",
     "bga_fanout",
@@ -5722,6 +6041,7 @@ SUPPORTED_RULER_MODES: tuple[str, ...] = (
     "gloss",
     "bundle_inspect",
     "place_array",
+    "place_relative",
 )
 
 
@@ -5754,6 +6074,8 @@ def run_pcb_ruler(
         return inspect_bundle(spec, project_path=project_path, pcb=pcb)
     if m == "place_array":
         return compute_place_array(spec, project_path=project_path, pcb=pcb)
+    if m == "place_relative":
+        return compute_place_relative(spec, project_path=project_path, pcb=pcb)
     raise ValueError(
         f"Unknown pcb_ruler mode {mode!r}; expected one of {', '.join(SUPPORTED_RULER_MODES)}"
     )

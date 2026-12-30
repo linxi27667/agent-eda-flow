@@ -100,7 +100,23 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
   - **`regions` / `remove_region_ids`**：显式禁布区 Keepout。每条必选 `layer_id`（须为源板有效层 ID）、`polygon`（≥3 有限点且面积 > 0）、`prohibit_types`（非空枚举列表：`COMPONENT`/`VIA`/`TRACK`/`FILL`/`COPPER`/`PLANE`/`POUR`/`ALL`，禁重复）；可选 `name`、`locked`（默认 `true`）。`remove_region_ids` 逐 ID 校验源板 `REGION` 存在且无重复。
   - **`cutouts` / `clear_existing_cutouts`**：显式板槽/挖空 Slot（层 12 实心挖空）。每条二选一传入 `polygon`（≥3 有限点且面积 > 0）或带圆角 `vertices`（`[x, y]` 或 `[x, y, radius>=0]`），可选 `name`、`locked`（默认 `true`）。`clear_existing_cutouts` 默认 `false`，绝不默认清源板槽。
   - **`outline`**：可选显式板框修改，不传则 100% 保持源板框不动。二选一传入 `{"polygon": [[x,y], ...], "corner_radius"?: r}` 或 `{"size_mil": [w,h], "corner_radius_mil"?: r}`（亦支持按 `units` 换算的 `size` / `corner_radius`，圆角须 `< 0.5*min(w,h)`）。
-- 重开比较目标记录、叠层与规则、线孔/铺铜/禁布区/挖空/板框/指定丝印几何与焊盘网络，返回 `stackup_updated`、`layer_names`、`layer_roles`、`fab_rules_updated`、`fab_rules_readback`、`added_pours`、`removed_pours`、`added_regions`、`removed_regions`、`added_cutouts`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
+  - **工匠画笔扩展（Wave 7.5.1 · 全显式可选，绝非限制创造力的教条）**：
+    - **`via_tented`（或 `fab_rules.via_tented` / `via_top_expan_mil` / `via_bot_expan_mil`）**：置 `true` 将 `["RULE","SOLDER","solderMaskExpansion"]` 的 `viaTopExpan`/`viaBotExpan` 同步为 `-1000`（9/9 商业板默认过孔全盖油防连锡），亦支持单孔 `top_solder_expan_mil` / `bot_solder_expan_mil`；
+    - **`fills` / `remove_fill_ids`**：显式实心/圆角功率铜块 `FILL`（如 Buck `SW`/`VIN`/`VOUT` 短粗铜块），每条填 `net`、`layer_id`、`polygon` 或 `vertices`，可选 `name`、`fill_style`（默认 `SOLID`）、`width_mil`、`is_bridging_copper`、`locked`；
+    - **`silk_texts` / `remove_silk_text_ids`**：显式放置独立粗体功能丝印 `STRING`（如 `USB`/`BOOT`/`RST`/`3V3`/`SDA`/`SCL`），填 `text`、`layer_id`（3/4）、`pos_mil`，可选 `font_size_mil`（默认 40）、`stroke_width_mil`、`bold`（默认 `true`）、`angle`、`origin`、`mirror`（默认 `false`，匹配原生 V4 行为）、`font_family`；
+    - **`hide_designators`**：显式批量隐藏密集 `0201`/`0402` 碎位号，支持传入位号数组 `["C1", "R1"]` 或过滤对象 `{"packages"?: ["0201"], "refs"?: [...], "keep_refs"?: ["U1", "J1"], "all"?: false, "visible"?: false}`；
+    - **手术刀式禁铜微缝**：`regions` 接受面积 `>= 0.001 mil²`（包含 `<= 5 mil` 窄微缝与直径 `<= 30 mil` 微圆 `PROHIBIT COPPER`）用于切断细长死铜颈部；
+    - **泪滴（`TEARDROP`）诚实说明**：原生 EasyEDA Pro `.epcb2` 将泪滴存为绑定精确 `[pad_id, track_id]` 的预计算 `ARC` 多边形，底座暂不凭空捏造 `TEARDROP` 弧段（需要时请在原生客户端内一键添加泪滴后再导 Gerber）。
+- 重开比较目标记录、叠层与规则、线孔/铺铜/铜块/禁布区/挖空/板框/丝印与位号显隐几何及焊盘网络，返回 `stackup_updated`、`layer_names`、`layer_roles`、`fab_rules_updated`、`fab_rules_readback`、`added_pours`、`removed_pours`、`added_fills`、`removed_fills`、`added_regions`、`removed_regions`、`added_cutouts`、`added_silk_texts`、`hidden_designators`、`updated_silkscreens`、`outline_updated`、`board_bbox_mil` 统计；拒绝网名拼错、未授权字段、退化多边形、锁定对象、无效层、重复落笔及离线检查发现的新增异网接触（`D001 gapMil=0`）。底层会重排目标 PCB 的 ticket。原工程保持不变。返回父副本即可撤回。
+
+### 四个显式视觉检查点与商业板可选启发技巧
+
+以下检查点帮你尽早发现 3D/装配/铺铜瑕疵；右侧商业技巧源自 9 块开源标杆板的量化共识，**仅为可选启发，绝非限制自主思路的死规则**：
+
+1. **检查点 ① · 摆件后、未布线前**：先跑 `pcb-audit` + 2D 红标叠加图（`render_dfm_overlay_view`）+ 3D 顶底图（`client-verify --doc pcb --capture-3d`），核查旋转 OBB 净距、边缘连接器齐边/悬空及 M2–M4 禁布环（中空连接器如 TF-PUSH/RJ45/FPC/USB 腔体可合法容小阻容，仅须保焊盘电距）；
+2. **检查点 ② · 电源铜块与主干后**：分层复查 Buck 短粗 `FILL` 铜块与多孔并联簇（如 `2×2`/`2×3` 免费孔）、地孔回流及高频/高速走线空间（允许 `45°`/`±135°` 紧凑 RF 切换与 45° 旋转 LQFP）；
+3. **检查点 ③ · 外层铺铜与去碎铜后**：顶底外层大胆铺地铜（`keepIsland: false`、5–6 mil 铜皮间距），已通过地孔/焊盘牢牢接地的多块外层铜皮是正常商业工艺；仅针对真正 0 过孔悬浮死铜或细长未缝合尖刺补地孔或用 `<= 5 mil` 手术刀微缝 `PROHIBIT COPPER` 切断；
+4. **检查点 ④ · 终审真机 3D 自挑刺**：全板签核前在只读副本实拍真机 3D `top`/`bottom`/`iso`/`bottom_iso`（自动裁黑边并恢复原 PCB 标签页，绝不保存修改），肉眼复核无叠压/悬空/反字，按需隐藏密集 `0201` 位号并补粗体功能丝印（`silk_texts`）与 `via_tented: true`（`-1000`）。
 
 ### 「七分布局、三分布线」IPC-7351 布局铁律（`P21`–`P25` 门禁）
 
@@ -117,8 +133,9 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
 **严格铁律**：**严禁在板级脚本中手写 `heapq` / A* 网格寻路器或迷宫求解器**（网格寻路会产生锯齿阶梯、非 45° 斜线与怪异绕圈，被 `P20` 工艺审计直接点名）。批量排布阻容、画多线总线、多对高速差分、去耦扇出、屏蔽地孔围栏与修线光滑，**必须走标准大师级显式制图闭环**：
 `place_array`（IPC-7351 整排/网格显式摆件与零撞丝印）→ `bundle_inspect`（看 200 mil 坐标尺子与自然无交叉线序）→ `diff_bundle` / `bus_river` / `power_fanout` / `via_fence`（Agent 显式给定 45° 主干 `waypoints` 与参数，底座精确展开 + 真板障与 `11.8 mil` 槽孔碰撞核验，撞障直报坐标绝不瞎绕）→ `gloss`（纯几何 45° 光滑与去阶梯，零重布）→ `pcb-audit --text` 复查 **`P20` + `P21`** 工艺美学指标 + 高清视觉肉眼审图！
 
-全部 10 个确定性模式（复用于单一 CLI `pcb-ruler` 与单一 MCP 工具 `eda_pcb_ruler`）：
+全部 11 个确定性模式（复用于单一 CLI `pcb-ruler` 与单一 MCP 工具 `eda_pcb_ruler`）：
 
+- **`place_relative`（相对锚点装配尺子，零自动布局）**：Agent 显式指定 `anchor_ref`（或 `anchor_bbox_mil`）、目标 `refs`、`side`（`N|S|E|W`）、`align`（`start|center|end`）、`rotation_deg`、`spacing_mil`（按真实旋转 OBB `L48 body_bbox` / `L3 silk_bbox` / `pad` 紧贴计算），经 `_BoardObstacleIndex` 精确校验并直报冲突坐标（绝不自动乱搬）。
 - **`place_array`（IPC-7351 显式阵列排布尺子）**：Agent 显式给定 `refs`（或带 `footprint`/`body_w`/`body_h` 清单）、`origin_mil`、`side`（`"top"|"bottom"`）、`rotation_deg`、`cols`、`body_gap_mil`（默认 `14.0`，硬底线 `>= 10.0`）、`row_gap_mil`（默认 `28.0` 预留 `14/8` 过孔街道）与 `silk_side`（`"N"|"S"|"E"|"W"|"auto_clear"`），按真实器件尺寸生成整齐等距 `draw-pcb` `placements` + 无碰撞 `silk`，并基于 `_BoardObstacleIndex` 实时核验已有器件 `>= 12 mil`、板边、`11.8 mil` 槽孔与 M3 安装孔 `+50 mil` 机械禁布区（冲突精确上报，绝不自动搬动）。
 
 - **`bundle_inspect`（规划“眼”）**：只读分析目标 `nets` / `pairs` 的物理端点、自然无交叉线序（`natural_crossing_count` + `recommended_net_order`）、区域内真实板障（焊盘/过孔/同层线/禁布区/原生 `11.8 mil` 槽孔/内层电源分割线），传入 `render_png` 时零依赖渲染带 `200 mil` 坐标网格、清晰 `REF.PIN` 标签与分色高亮的高清规划 PNG。

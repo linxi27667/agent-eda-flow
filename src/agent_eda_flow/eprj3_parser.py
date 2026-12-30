@@ -51,6 +51,7 @@ class PcbPad:
     pad_local_w: float = 0.0
     pad_local_h: float = 0.0
     pad_shape: str = "RECT"
+    pad_angle: float = 0.0
 
 
 @dataclass
@@ -1127,15 +1128,38 @@ def _build_footprint_lookup(docs: list[RawDoc]) -> dict[str, dict[str, Any]]:
     return fp_map
 
 
-def _stitch_outline_segments(
-    polylines: Sequence[list[tuple[float, float]]],
-    *,
-    tol: float = 2.0,
-) -> list[tuple[float, float]]:
-    """Greedily stitch separate Layer-11 LINE/ARC/CARC segments into closed rings and return the largest valid loop."""
-    chains = [list(pts) for pts in polylines if len(pts) >= 2]
-    if not chains:
-        return []
+def _snap_endpoint_chains(
+    chains: list[list[tuple[float, float]]],
+    tol: float,
+) -> list[list[tuple[float, float]]]:
+    """Snap near-coincident endpoints across open chains so polygonize / graph traversal joins cleanly."""
+    anchors: list[tuple[float, float]] = []
+
+    def _snap(pt: tuple[float, float]) -> tuple[float, float]:
+        for ax, ay in anchors:
+            if math.hypot(pt[0] - ax, pt[1] - ay) <= tol:
+                return (ax, ay)
+        anchors.append(pt)
+        return pt
+
+    out: list[list[tuple[float, float]]] = []
+    for seg in chains:
+        if len(seg) < 2:
+            continue
+        s = list(seg)
+        s[0] = _snap(s[0])
+        s[-1] = _snap(s[-1])
+        if len(s) == 2 and s[0] == s[1]:
+            continue
+        out.append(s)
+    return out
+
+
+def _stitch_outline_graph_pure(
+    chains: list[list[tuple[float, float]]],
+    tol: float,
+) -> list[list[tuple[float, float]]]:
+    """Pure-Python endpoint-graph closed-ring fallback when Shapely is unavailable."""
     used = [False] * len(chains)
     loops: list[list[tuple[float, float]]] = []
     for start_i in range(len(chains)):
@@ -1169,9 +1193,98 @@ def _stitch_outline_segments(
                 ring.append(ring[0])
             if is_valid_board_outline(ring, min_area_mil2=1.0):
                 loops.append(ring)
-    if not loops:
+    return loops
+
+
+def _chain_open_outline_segments(
+    chains: list[list[tuple[float, float]]],
+) -> list[tuple[float, float]]:
+    """Order multi-segment L11 outline polylines across intentional open notch/cutout gaps."""
+    if not chains:
         return []
-    return max(loops, key=lambda pts: abs(polygon_signed_area(pts)))
+    # Merge touching segments first (<= 6 mil), keeping the remaining open segments intact.
+    remaining = [list(s) for s in chains if len(s) >= 2]
+    if not remaining:
+        return []
+    # Start from the longest chain so perimeter orientation follows the main board edge.
+    def _chain_len(pts: list[tuple[float, float]]) -> float:
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:], strict=False))
+
+    remaining.sort(key=_chain_len, reverse=True)
+    ring = list(remaining.pop(0))
+    while remaining:
+        tail = ring[-1]
+        best_idx = 0
+        best_rev = False
+        best_d = float("inf")
+        for i, seg in enumerate(remaining):
+            d_fwd = math.hypot(tail[0] - seg[0][0], tail[1] - seg[0][1])
+            d_rev = math.hypot(tail[0] - seg[-1][0], tail[1] - seg[-1][1])
+            if d_fwd < best_d:
+                best_d, best_idx, best_rev = d_fwd, i, False
+            if d_rev < best_d:
+                best_d, best_idx, best_rev = d_rev, i, True
+        nxt = remaining.pop(best_idx)
+        if best_rev:
+            nxt.reverse()
+        if math.hypot(nxt[0][0] - tail[0], nxt[0][1] - tail[1]) <= 2.0:
+            ring.extend(nxt[1:])
+        else:
+            ring.extend(nxt)
+    if len(ring) >= 3 and math.hypot(ring[-1][0] - ring[0][0], ring[-1][1] - ring[0][1]) > 1e-3:
+        ring.append(ring[0])
+    return ring if (len(ring) >= 4 and is_valid_board_outline(ring, min_area_mil2=1.0)) else []
+
+
+def _stitch_outline_segments(
+    polylines: Sequence[list[tuple[float, float]]],
+    *,
+    tol: float = 2.0,
+    allow_open_bridge: bool = False,
+) -> list[tuple[float, float]]:
+    """Reconstruct the largest closed board outline from multi-segment Layer-11 POLY/LINE/ARC records.
+
+    Uses `shapely.ops.polygonize` (with endpoint snapping <= `tol`) when available, falling back to
+    a pure-Python endpoint-graph ring stitcher. When `allow_open_bridge=True` and strict closed rings
+    are missing (or cover < 10% of total L11 bbox span, e.g. commercial open-notch exports like
+    AirLink USB / AD9361 SDR), chains remaining open edges across connector gaps as a fallback.
+    """
+    chains = [list(pts) for pts in polylines if len(pts) >= 2]
+    if not chains:
+        return []
+
+    snapped = _snap_endpoint_chains(chains, tol)
+    loops: list[list[tuple[float, float]]] = []
+    try:
+        from shapely.geometry import LineString
+        from shapely.ops import polygonize, unary_union
+
+        ls_list = [LineString(seg) for seg in snapped if len(seg) >= 2]
+        if ls_list:
+            merged = unary_union(ls_list)
+            for poly in polygonize(merged):
+                if poly.is_empty or poly.area < 1.0:
+                    continue
+                coords = [(float(x), float(y)) for x, y in poly.exterior.coords]
+                if len(coords) >= 4 and is_valid_board_outline(coords, min_area_mil2=1.0):
+                    loops.append(coords)
+    except Exception:
+        loops = []
+
+    if not loops:
+        loops = _stitch_outline_graph_pure(snapped, max(tol, 1.5))
+
+    best_closed = max(loops, key=lambda pts: abs(polygon_signed_area(pts))) if loops else []
+    if allow_open_bridge:
+        all_pts = [pt for seg in chains for pt in seg]
+        bb = points_bbox(all_pts)
+        bb_area = max(0.0, (bb[2] - bb[0]) * (bb[3] - bb[1]))
+        closed_area = abs(polygon_signed_area(best_closed)) if best_closed else 0.0
+        if bb_area >= 10000.0 and closed_area < 0.10 * bb_area:
+            bridged = _chain_open_outline_segments(snapped)
+            if bridged and abs(polygon_signed_area(bridged)) > closed_area * 1.5:
+                return bridged
+    return best_closed
 
 
 def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> ParsedPcb:
@@ -1603,14 +1716,28 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
     if outline_candidates:
         explicit_outlines = [c for c in outline_candidates if c[0] == "BOARD_OUTLINE"]
         closed_cands = [c for c in (explicit_outlines or outline_candidates) if is_valid_board_outline(c[2], min_area_mil2=1.0)]
-        stitched_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=3.5)
+        stitched_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=3.5, allow_open_bridge=False)
         if not stitched_exp:
-            stitched_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=5.5)
-        stitched_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=3.5)
+            stitched_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=5.5, allow_open_bridge=True)
+        stitched_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=3.5, allow_open_bridge=False)
         if not stitched_all:
-            stitched_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=5.5)
+            stitched_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=5.5, allow_open_bridge=True)
+        # Commercial boards with a tiny closed corner/cutout loop plus an open multi-segment outer contour
+        # (e.g. AirLink USB 86.5x50.8mm, AD9361 SDR 100x60mm) need open-bridge fallback when closed area < 10% of L11 bbox.
+        all_ol_pts = [pt for c in outline_candidates for pt in c[2]]
+        all_ol_bb = points_bbox(all_ol_pts)
+        all_ol_bb_area = max(0.0, (all_ol_bb[2] - all_ol_bb[0]) * (all_ol_bb[3] - all_ol_bb[1]))
         area_exp = abs(polygon_signed_area(stitched_exp)) if stitched_exp else 0.0
         area_all = abs(polygon_signed_area(stitched_all)) if stitched_all else 0.0
+        if all_ol_bb_area >= 10000.0 and max(area_exp, area_all) < 0.10 * all_ol_bb_area:
+            bridged_exp = _stitch_outline_segments([c[2] for c in (explicit_outlines or outline_candidates)], tol=5.5, allow_open_bridge=True)
+            bridged_all = _stitch_outline_segments([c[2] for c in outline_candidates], tol=5.5, allow_open_bridge=True)
+            b_exp_a = abs(polygon_signed_area(bridged_exp)) if bridged_exp else 0.0
+            b_all_a = abs(polygon_signed_area(bridged_all)) if bridged_all else 0.0
+            if b_exp_a > area_exp:
+                stitched_exp, area_exp = bridged_exp, b_exp_a
+            if b_all_a > area_all:
+                stitched_all, area_all = bridged_all, b_all_a
         stitched_best = stitched_all if area_all > area_exp * 1.05 else stitched_exp
         stitched_area = max(area_exp, area_all)
         single_best = max(closed_cands, key=lambda c: abs(polygon_signed_area(c[2]))) if closed_cands else None
@@ -1738,6 +1865,7 @@ def parse_pcb_from_docs(docs: list[RawDoc], pcb_title: str | None = None) -> Par
                     pad_local_w=float(rp["w"]),
                     pad_local_h=float(rp["h"]),
                     pad_shape=str(rp.get("pad_shape") or "RECT").upper(),
+                    pad_angle=round((cangle + float(rp["pad_angle"])) % 360.0, 3),
                 )
             )
             extent_pts.extend([(wx - pw / 2, wy - ph / 2), (wx + pw / 2, wy + ph / 2)])

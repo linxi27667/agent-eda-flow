@@ -3310,7 +3310,18 @@ _EXEMPT_MECH_REF_RE = re.compile(
 )
 _EXEMPT_MECH_META_RE = re.compile(
     r"(?:散热|HEATSINK|HEAT_?SINK|SHIELD_?CAN|BRACKET|STANDOFF|MOUNTING_?HOLE|"
-    r"FIDUCIAL|LOGO|TEST_?POINT|SMTWE\d|SMD_BD\d|SCREW_?HOLE|M[2345](?:\.5)?\s*HOLE)",
+    r"FIDUCIAL|LOGO|TEST_?POINT|SMTWE\d|SMD_BD\d|SCREW_?HOLE|螺丝|螺母|\bSCREW\b|\bNUT\b|\bBOLT\b|M[2345](?:\.5)?\s*HOLE)",
+    re.IGNORECASE,
+)
+_HOLLOW_CONNECTOR_FP_RE = re.compile(
+    r"(?:TF[-_]?(?:PUSH|SMD|CARD|SLOT)|MICRO[-_]?SD|SD[-_]?CARD|SD[-_]?SLOT|"
+    r"RJ[-_]?(?:45|11|12)|MAGJACK|HDMI|USB[-_]?(?:A|B|C|MICRO|MINI)|TYPE[-_]?C|"
+    r"AUDIO|JACK|PJ[-_]?\d+|FPC|FFC|SIM[-_]?(?:CARD|SLOT|SMD)|CARD[-_]?SLOT|"
+    r"SATA|DISPLAYPORT|DP[-_]?CONN|MINI[-_]?DP|QSFP|SFP)",
+    re.IGNORECASE,
+)
+_HOLLOW_CONNECTOR_REF_RE = re.compile(
+    r"^(?:RJ|HDMI|USB|CARD|TF|SD|SIM|AUDIO|JACK|FPC|FFC|TYPEC)\d*$",
     re.IGNORECASE,
 )
 _MOUNTING_HOLE_REF_RE = re.compile(r"^(?:H|MH|M|HOLE|MTG)\d+$", re.IGNORECASE)
@@ -3337,6 +3348,123 @@ class MountingHoleGeom:
     hole_d_mil: float
     outer_ring_r_mil: float
     source: str  # "pad_hole" | "standoff_fp_hole" | "mech_component" | "board_cutout"
+
+
+def is_hollow_cavity_connector(comp: PcbComponent) -> bool:
+    """Return True for hollow/overhanging connector shells (TF-PUSH, RJ45, HDMI/USB/Audio/FPC)
+    whose interior housing cavity legally permits small SMD passives beneath/inside the shell.
+
+    Callers MUST still check pad-to-pad electrical clearance strictly between actual copper pads!
+    """
+    fp = (comp.footprint_name or "").strip()
+    if fp and _HOLLOW_CONNECTOR_FP_RE.search(fp):
+        return True
+    des = (comp.designator or "").strip()
+    if des and _HOLLOW_CONNECTOR_REF_RE.match(des):
+        return True
+    return False
+
+
+def _rect_corners(bb: tuple[float, float, float, float]) -> list[tuple[float, float]]:
+    return [(bb[0], bb[1]), (bb[2], bb[1]), (bb[2], bb[3]), (bb[0], bb[3])]
+
+
+def _obb_corners_from_local(
+    cx: float,
+    cy: float,
+    angle_deg: float,
+    layer_id: int,
+    local_bb: tuple[float, float, float, float],
+) -> list[tuple[float, float]]:
+    rad = math.radians(float(angle_deg) % 360.0)
+    ca, sa = math.cos(rad), math.sin(rad)
+    is_bot = int(layer_id) == 2
+    out: list[tuple[float, float]] = []
+    for lx, ly in _rect_corners(local_bb):
+        ly_s = -ly if is_bot else ly
+        out.append((cx + lx * ca - ly_s * sa, cy + lx * sa + ly_s * ca))
+    return out
+
+
+def component_obb_corners(comp: PcbComponent, kind: str = "body") -> list[tuple[float, float]]:
+    """Return world-space 4-corner Oriented Bounding Box (OBB) for a component's body/silk/pad envelope.
+
+    Uses `*_bbox_local` rotated by `comp.angle` (mirroring local Y on bottom layer 2). Falls back cleanly
+    to the world-space AABB when synthetic components lack local-frame bounds.
+    """
+    if kind == "silk":
+        local_bb = getattr(comp, "silk_bbox_local", None)
+        world_fn = component_silk_bbox
+    elif kind == "pad":
+        local_bb = getattr(comp, "pad_bbox_local", None)
+        world_fn = component_pad_bbox
+    else:
+        local_bb = getattr(comp, "body_bbox_local", None)
+        world_fn = component_body_bbox
+    if local_bb and local_bb != (0.0, 0.0, 0.0, 0.0):
+        return _obb_corners_from_local(comp.x, comp.y, comp.angle, comp.layer_id, local_bb)
+    return _rect_corners(world_fn(comp))
+
+
+def pad_obb_corners(pad: PcbPad) -> list[tuple[float, float]]:
+    """Return world-space 4-corner rotated OBB polygon for an individual SMD/THT pad."""
+    lw = float(getattr(pad, "pad_local_w", 0.0) or 0.0)
+    lh = float(getattr(pad, "pad_local_h", 0.0) or 0.0)
+    pang = float(getattr(pad, "pad_angle", 0.0) or 0.0)
+    if lw > 0.0 and lh > 0.0:
+        hw, hh = 0.5 * lw, 0.5 * lh
+        rad = math.radians(pang % 360.0)
+        ca, sa = math.cos(rad), math.sin(rad)
+        return [
+            (pad.x + lx * ca - ly * sa, pad.y + lx * sa + ly * ca)
+            for lx, ly in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))
+        ]
+    hw, hh = 0.5 * float(pad.width), 0.5 * float(pad.height)
+    return _rect_corners((pad.x - hw, pad.y - hh, pad.x + hw, pad.y + hh))
+
+
+def convex_poly_signed_distance(
+    poly_a: Sequence[tuple[float, float]],
+    poly_b: Sequence[tuple[float, float]],
+) -> float:
+    """Exact signed gap between two convex polygons (negative = SAT penetration depth, positive = Euclidean gap)."""
+    na, nb = len(poly_a), len(poly_b)
+    if na < 3 or nb < 3:
+        return 0.0
+    max_sep = -float("inf")
+    for poly in (poly_a, poly_b):
+        n = len(poly)
+        for i in range(n):
+            ax, ay = poly[i]
+            bx, by = poly[(i + 1) % n]
+            ex, ey = bx - ax, by - ay
+            elen = math.hypot(ex, ey)
+            if elen < 1e-9:
+                continue
+            nx, ny = -ey / elen, ex / elen
+            min_a = min(px * nx + py * ny for px, py in poly_a)
+            max_a = max(px * nx + py * ny for px, py in poly_a)
+            min_b = min(px * nx + py * ny for px, py in poly_b)
+            max_b = max(px * nx + py * ny for px, py in poly_b)
+            sep = max(min_b - max_a, min_a - max_b)
+            if sep > max_sep:
+                max_sep = sep
+    if max_sep <= 0.0:
+        return float(max_sep)
+    best_d = float("inf")
+    for i in range(na):
+        p1, p2 = poly_a[i], poly_a[(i + 1) % na]
+        for q in poly_b:
+            d = _seg_to_point_dist(p1[0], p1[1], p2[0], p2[1], q[0], q[1])
+            if d < best_d:
+                best_d = d
+    for j in range(nb):
+        q1, q2 = poly_b[j], poly_b[(j + 1) % nb]
+        for p in poly_a:
+            d = _seg_to_point_dist(q1[0], q1[1], q2[0], q2[1], p[0], p[1])
+            if d < best_d:
+                best_d = d
+    return float(best_d)
 
 
 def component_pad_bbox(comp: PcbComponent) -> tuple[float, float, float, float]:
@@ -4028,8 +4156,10 @@ __all__ = [
     "collect_pcb_slot_holes",
     "component_body_bbox",
     "component_local_envelope_info",
+    "component_obb_corners",
     "component_pad_bbox",
     "component_silk_bbox",
+    "convex_poly_signed_distance",
     "compute_diff_pair_coupling_metrics",
     "compute_edge_alignment_offsets",
     "compute_layout_health_profile",
@@ -4041,8 +4171,10 @@ __all__ = [
     "estimate_silk_text_bbox",
     "is_exempt_bga_vippo_pad",
     "is_exempt_structural_component",
+    "is_hollow_cavity_connector",
     "is_smd_two_pin_passive",
     "normalize_layout_score_grade",
+    "pad_obb_corners",
     "pad_to_hole_edge_dist",
     "point_to_hole_edge_dist",
     "point_to_pad_edge_dist",

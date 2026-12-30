@@ -197,9 +197,11 @@ def main(argv: list[str] | None = None) -> int:
             "bundle-inspect",
             "place_array",
             "place-array",
+            "place_relative",
+            "place-relative",
         ],
         default=None,
-        help="Ruler mode: diff_pair, bga_fanout, corridor, bus_river, diff_bundle, power_fanout, via_fence, gloss, bundle_inspect, or place_array (may also be given inside --spec)",
+        help="Ruler mode: diff_pair, bga_fanout, corridor, bus_river, diff_bundle, power_fanout, via_fence, gloss, bundle_inspect, place_array, or place_relative (may also be given inside --spec)",
     )
     pruler.add_argument("--spec", type=Path, default=None, help="Path to JSON spec for the selected ruler mode")
     pruler.add_argument("--path", type=Path, default=None, help="Optional source .eprj3/.epcb2/.epro2 for pad lookup, BGA ref, collision pre-check, or corridor/bundle_inspect/gloss query")

@@ -80,6 +80,37 @@ class ViaSpec:
     via_d: float = 24.2
     hole_d: float = 12.1
     locked: bool = False
+    top_solder_expansion: float | None = None
+    bottom_solder_expansion: float | None = None
+
+
+@dataclass
+class FillSpec:
+    net: str
+    layer_id: int
+    polygon: list[tuple[float, float]]
+    name: str = ""
+    width_mil: float = 0.2
+    fill_style: str = "SOLID"
+    locked: bool = False
+    is_bridging_copper: bool = False
+    vertices: list[tuple[float, float, float]] | None = None
+
+
+@dataclass
+class SilkTextSpec:
+    layer_id: int
+    x: float
+    y: float
+    text: str
+    font_size: float = 40.0
+    stroke_width: float = 6.0
+    angle: float = 0.0
+    bold: bool = True
+    origin: str = "LEFT_BOTTOM"
+    mirror: bool = False
+    font_family: str = "default"
+    locked: bool = False
 
 
 @dataclass
@@ -127,11 +158,16 @@ class PcbPatch:
     remove_via_ids: list[str] = field(default_factory=list)
     remove_region_ids: list[str] = field(default_factory=list)
     remove_pour_ids: list[str] = field(default_factory=list)
+    remove_fill_ids: list[str] = field(default_factory=list)
+    remove_silk_text_ids: list[str] = field(default_factory=list)
     tracks: list[TrackSpec] = field(default_factory=list)
     vias: list[ViaSpec] = field(default_factory=list)
     regions: list[RegionSpec] = field(default_factory=list)
     cutouts: list[CutoutSlotSpec] = field(default_factory=list)
     pours: list[PourSpec] = field(default_factory=list)
+    fills: list[FillSpec] = field(default_factory=list)
+    silk_texts: list[SilkTextSpec] = field(default_factory=list)
+    designator_visibility: dict[str, bool] = field(default_factory=dict)
     board_size_mil: tuple[float, float] | None = None
     board_corner_radius_mil: float = 0.0
     board_outline_polygon: list[tuple[float, float]] | list[tuple[float, float, float]] | None = None
@@ -740,6 +776,17 @@ def apply_authored_fab_rules_to_record(
                 rctx["minRadius"] = round(cur_inner + 3.0, 4)
     elif rule_key == '["RULE","OTHER","otherClearance"]' and "min_hole_gap_mil" in fab_rules:
         rctx["holeClearance"] = round(float(fab_rules["min_hole_gap_mil"]), 4)
+    elif rule_key == '["RULE","SOLDER","solderMaskExpansion"]' and any(
+        k in fab_rules for k in ("via_tented", "via_top_expan_mil", "via_bot_expan_mil")
+    ):
+        if "via_tented" in fab_rules:
+            exp_val = -1000 if bool(fab_rules["via_tented"]) else 0
+            rctx["viaTopExpan"] = exp_val
+            rctx["viaBotExpan"] = exp_val
+        if "via_top_expan_mil" in fab_rules:
+            rctx["viaTopExpan"] = round(float(fab_rules["via_top_expan_mil"]), 4)
+        if "via_bot_expan_mil" in fab_rules:
+            rctx["viaBotExpan"] = round(float(fab_rules["via_bot_expan_mil"]), 4)
     elif rule_key == '["RULE","DIFFER_ENTAIL","differentialPair"]' and isinstance(
         fab_rules.get("diff_rules"), Mapping
     ):
@@ -1080,6 +1127,17 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 nab["mirror"] = int(pupd.layer_id) == 2
                 rec_by_id[akey] = (t1, rt1, rid1, nab)
 
+    # Explicit batch Designator visibility updates (e.g. hiding dense 0201/0402 silk labels)
+    for des_v, vis_flag in (patch.designator_visibility or {}).items():
+        akey_v = des_to_attr_key.get(des_v)
+        if akey_v and akey_v in rec_by_id:
+            tv, rtv, ridv, abv = rec_by_id[akey_v]
+            nabv = dict(abv)
+            nabv["valueVisible"] = bool(vis_flag)
+            if "showValue" in nabv:
+                nabv["showValue"] = bool(vis_flag)
+            rec_by_id[akey_v] = (tv, rtv, ridv, nabv)
+
     # Clear existing unlocked copper/regions/pours (plus idempotent auto-generated EMC keepouts/slots) when requested
     auto_region_prefixes = (
         "XTAL_AN2867_",
@@ -1101,6 +1159,8 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
     rm_vias = set(patch.remove_via_ids or ())
     rm_regions = set(patch.remove_region_ids or ())
     rm_pours = set(patch.remove_pour_ids or ())
+    rm_fills = set(patch.remove_fill_ids or ())
+    rm_silk_texts = set(patch.remove_silk_text_ids or ())
     filtered_ids: list[str] = []
     for key in ordered_ids:
         item = rec_by_id.get(key)
@@ -1113,6 +1173,12 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
             rec_by_id.pop(key, None)
             continue
         if rtype == "VIA" and (key in rm_vias or (_rid in rm_vias)):
+            rec_by_id.pop(key, None)
+            continue
+        if rtype == "FILL" and (key in rm_fills or (_rid in rm_fills)):
+            rec_by_id.pop(key, None)
+            continue
+        if rtype == "STRING" and (key in rm_silk_texts or (_rid in rm_silk_texts)):
             rec_by_id.pop(key, None)
             continue
         if rtype == "REGION" and (key in rm_regions or (_rid in rm_regions) or (not patch.authored_only and rec_name in rm_regions)):
@@ -1172,6 +1238,7 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
         {tr.net for tr in patch.tracks if tr.net}
         | {v.net for v in patch.vias if v.net}
         | {pr.net for pr in patch.pours if pr.net}
+        | {fl.net for fl in patch.fills if fl.net}
         | {
             ns
             for nu, (ns, _spec) in attr_nets_by_upper.items()
@@ -1272,6 +1339,62 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 fbody["name"] = cut.name
             rec_by_id[cid_s] = (0, "FILL", cid_s, fbody)
             filtered_ids.append(cid_s)
+
+    if patch.fills:
+        from .eprj3_parser import filleted_polygon_to_v4_path as _filleted_fill_path
+
+        for fl in patch.fills:
+            fid_s = _rand_id()
+            if fl.vertices and len(fl.vertices) >= 3:
+                fl_path = _filleted_fill_path(fl.vertices)
+            else:
+                fl_path = _polygon_to_v4_path(fl.polygon)
+            if not fl_path:
+                continue
+            fl_body: dict[str, Any] = {
+                "partitionId": "",
+                "groupId": 0,
+                "netName": fl.net,
+                "layerId": int(fl.layer_id),
+                "width": round(float(fl.width_mil), 3),
+                "fillStyle": str(fl.fill_style or "SOLID").upper(),
+                "path": [fl_path],
+                "locked": bool(fl.locked),
+                "zIndex": -1,
+                "isBridgingCopper": bool(fl.is_bridging_copper),
+                "networkList": [],
+                "refs": None,
+            }
+            if fl.name:
+                fl_body["name"] = fl.name
+            rec_by_id[fid_s] = (0, "FILL", fid_s, fl_body)
+            filtered_ids.append(fid_s)
+
+    for st in patch.silk_texts:
+        sid_s = _rand_id()
+        st_body: dict[str, Any] = {
+            "partitionId": "",
+            "groupId": 0,
+            "layerId": int(st.layer_id),
+            "x": round(float(st.x), 3),
+            "y": round(float(st.y), 3),
+            "text": str(st.text),
+            "fontFamily": str(st.font_family or "default"),
+            "fontSize": round(float(st.font_size), 2),
+            "strokeWidth": round(float(st.stroke_width), 2),
+            "bold": 1 if st.bold else 0,
+            "italic": 0,
+            "origin": str(st.origin or "LEFT_BOTTOM"),
+            "angle": round(float(st.angle) % 360.0, 2),
+            "reverse": False,
+            "expansion": 0,
+            "mirror": bool(st.mirror),
+            "locked": bool(st.locked),
+            "zIndex": -1,
+            "specialColor": "#000000",
+        }
+        rec_by_id[sid_s] = (0, "STRING", sid_s, st_body)
+        filtered_ids.append(sid_s)
 
     def _via_cell(vx: float, vy: float) -> tuple[int, int]:
         return (int(math.floor(vx)), int(math.floor(vy)))
@@ -1397,8 +1520,8 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                 "holeDiameter": vh_r,
                 "viaDiameter": round(v.via_d, 3),
                 "viaType": "NORMAL",
-                "topSolderExpansion": None,
-                "bottomSolderExpansion": None,
+                "topSolderExpansion": v.top_solder_expansion,
+                "bottomSolderExpansion": v.bottom_solder_expansion,
                 "unusedInnerLayers": [],
                 "locked": bool(v.locked),
                 "zIndex": -1,
@@ -1524,6 +1647,27 @@ def apply_patch_to_container_text(text: str, patch: PcbPatch, target_pcb_uuid: s
                     rec_by_id[rkey] = (0, "RULE", rkey, rbody)
                     filtered_ids.insert(ins_pos, rkey)
                     ins_pos += 1
+            # Synthesize solderMaskExpansion rule when via_tented / via_*_expan_mil is requested on a board lacking it
+            solder_rkey = '["RULE","SOLDER","solderMaskExpansion"]'
+            if solder_rkey not in rec_by_id and any(
+                k in fr_sync for k in ("via_tented", "via_top_expan_mil", "via_bot_expan_mil")
+            ):
+                base_solder = {
+                    "ruleState": "DEFAULT",
+                    "ruleContext": {
+                        "unit": "mil",
+                        "padTopExpan": 2,
+                        "padBotExpan": 2,
+                        "viaTopExpan": 0,
+                        "viaBotExpan": 0,
+                        "testPointTopExpan": 2,
+                        "testPointBotExpan": 2,
+                    },
+                }
+                solder_body = apply_authored_fab_rules_to_record(solder_rkey, base_solder, fr_sync)
+                rec_by_id[solder_rkey] = (0, "RULE", solder_rkey, solder_body)
+                ins_s = last_rule_idx if last_rule_idx > 0 else len(filtered_ids)
+                filtered_ids.insert(ins_s, solder_rkey)
     else:
         if has_6plus_copper and not fr_sync:
             fr_sync = {

@@ -308,7 +308,8 @@ def test_p21_passive_via_channel_flags_brickwall_and_passes_spaced_via_street() 
             idx += 1
     p21_brick = audit_placement_dfm_p21(_make_board(components=brick_comps))["summary"]["passive_via_channel_pitch"]
     assert p21_brick["padlocked_passives_count"] == 6
-    assert p21_brick["cluster_pair_count"] >= 7
+    assert p21_brick["raw_tight_pair_count"] >= 7
+    assert p21_brick["advisory_only"] is True
 
     # 2x3 spaced array: col gap = 14 mil, row gap = 28 mil (clear 28 mil via street -> 0 padlocked!)
     clean_comps: dict[str, PcbComponent] = {}
@@ -497,11 +498,11 @@ def test_place_array_draw_pcb_roundtrip_achieves_zero_p21_and_zero_s4(tmp_path: 
     r_b = run_eprj3_script("build", ["--design", str(design_file), "--dir", str(p_before), "--allow-drc"])
     assert r_b["ok"], f"{r_b['stdout']}\n{r_b['stderr']}"
 
-    # Before board MUST trigger P21 courtyard errors & passive cluster lockups!
+    # Before board MUST trigger P21 courtyard errors & passive tight-channel advisory stats!
     pcb_before = parse_pcb_from_docs(load_project_docs(p_before))
     p21_b = audit_placement_dfm_p21(pcb_before)["summary"]
     assert p21_b["courtyard_body_clearance"]["error_count"] > 0
-    assert p21_b["passive_via_channel_pitch"]["cluster_pair_count"] > 0
+    assert p21_b["passive_via_channel_pitch"]["raw_tight_pair_count"] > 0
 
     # Run pcb-ruler place_array and apply directly with draw-pcb!
     arr = run_pcb_ruler(

@@ -37,9 +37,70 @@ const EDGE_CONN_REF_RE = /^(?:J|CN|SW|CON|P|USB|HDMI|RJ|TF|SIM|JACK)\d+[A-Za-z0-
 const NON_OVERHANG_REF_RE = /^(?:U|R|C|L|D|Q|F|X|Y|FB|LED|TVS|RV|RLY|TP|MH|MARK|FID|ZD)\d/i;
 const MECH_SHIELD_NET_RE = /^(?:|NC|DNC\d*|N\/C|GND\w*|AGND\w*|DGND\w*|PGND\w*|FGND\w*|SGND\w*|CGND\w*|CHASSIS\w*|SHIELD\w*|EARTH\w*|PE|VSS\w*|SHELL\w*|MOUNT\w*|MECH\w*|.*(?:_GND|_SHIELD|_CHASSIS|_FGND|_EARTH))$/i;
 const MECH_PAD_NUM_RE = /^(?:SH\d*|MH\d*|MP\d*|MT\d*|M\d+|S[1-9]\d*|G[1-9]\d*|SHELL\d*|CASE\d*|TAB\d*|GND\d*|NPTH\d*|H\d+)$/i;
-const OVERHEAD_MECH_TITLE_RE = /(?:heatsink|heat[-_ ]?sink|散热|shield[-_ ]?can|shield[-_ ]?frame|屏蔽罩|bracket|mounting[-_ ]?frame|standoff|spacer)/i;
+const OVERHEAD_MECH_TITLE_RE = /(?:heatsink|heat[-_ ]?sink|散热|shield[-_ ]?can|shield[-_ ]?frame|屏蔽罩|bracket|mounting[-_ ]?frame|standoff|spacer|螺丝|螺母|\bscrew\b|\bnut\b|\bbolt\b)/i;
+const HOLLOW_CONNECTOR_FP_RE = /(?:TF[-_]?(?:PUSH|SMD|CARD|SLOT)|MICRO[-_]?SD|SD[-_]?CARD|SD[-_]?SLOT|RJ[-_]?(?:45|11|12)|MAGJACK|HDMI|USB[-_]?(?:A|B|C|MICRO|MINI)|TYPE[-_]?C|AUDIO|JACK|PJ[-_]?\d+|FPC|FFC|SIM[-_]?(?:CARD|SLOT|SMD)|CARD[-_]?SLOT|SATA|DISPLAYPORT|DP[-_]?CONN|MINI[-_]?DP|QSFP|SFP)/i;
+const HOLLOW_CONNECTOR_REF_RE = /^(?:RJ|HDMI|USB|CARD|TF|SD|SIM|AUDIO|JACK|FPC|FFC|TYPEC)\d*$/i;
 const MAX_EDGE_OVERHANG_MIL = 200;
 const MAX_D014_OVERHANG_RATIO = 0.50;
+const MAX_D014_STRAIGHT_SHELL_OVERHANG_MIL = 65;
+const MAX_D014_FLANGE_ARC_RECESS_MIL = 15;
+
+function satPolysOverlap(polyA, polyB, eps = 0.05) {
+  if (!Array.isArray(polyA) || !Array.isArray(polyB) || polyA.length < 3 || polyB.length < 3) return false;
+  for (const poly of [polyA, polyB]) {
+    for (let i = 0; i < poly.length; i += 1) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      const ex = b.x - a.x;
+      const ey = b.y - a.y;
+      const elen = Math.hypot(ex, ey);
+      if (elen < 1e-9) continue;
+      const nx = -ey / elen;
+      const ny = ex / elen;
+      let minA = Infinity; let maxA = -Infinity;
+      for (const p of polyA) {
+        const d = p.x * nx + p.y * ny;
+        if (d < minA) minA = d;
+        if (d > maxA) maxA = d;
+      }
+      let minB = Infinity; let maxB = -Infinity;
+      for (const p of polyB) {
+        const d = p.x * nx + p.y * ny;
+        if (d < minB) minB = d;
+        if (d > maxB) maxB = d;
+      }
+      if (maxA - eps <= minB || maxB - eps <= minA) return false;
+    }
+  }
+  return true;
+}
+
+function cornerArcRecessMil(outlinePts, bb, side, perpLo, perpHi) {
+  if (!Array.isArray(outlinePts) || outlinePts.length < 3) return 0;
+  let worst = 0;
+  for (const q of [perpLo, perpHi]) {
+    const hits = [];
+    for (let i = 0; i < outlinePts.length; i += 1) {
+      const a = outlinePts[i];
+      const b = outlinePts[(i + 1) % outlinePts.length];
+      if (side === 'left' || side === 'right') {
+        if ((a.y <= q && q <= b.y) || (b.y <= q && q <= a.y)) {
+          if (Math.abs(b.y - a.y) < 1e-6) hits.push(a.x, b.x);
+          else hits.push(a.x + ((q - a.y) / (b.y - a.y)) * (b.x - a.x));
+        }
+      } else if ((a.x <= q && q <= b.x) || (b.x <= q && q <= a.x)) {
+        if (Math.abs(b.x - a.x) < 1e-6) hits.push(a.y, b.y);
+        else hits.push(a.y + ((q - a.x) / (b.x - a.x)) * (b.y - a.y));
+      }
+    }
+    if (!hits.length) continue;
+    if (side === 'left') worst = Math.max(worst, Math.min(...hits) - bb.x1);
+    else if (side === 'right') worst = Math.max(worst, bb.x2 - Math.max(...hits));
+    else if (side === 'bottom') worst = Math.max(worst, Math.min(...hits) - bb.y1);
+    else worst = Math.max(worst, bb.y2 - Math.max(...hits));
+  }
+  return Math.max(0, worst);
+}
 
 function readEdgeConnectorDecls(file, opts) {
   if (opts && opts.edgeConnectors && typeof opts.edgeConnectors === 'object') {
@@ -111,8 +172,14 @@ function evaluateEdgeConnectorOverhang(rect, outlinePts, decl) {
   const flat = spans[side];
   const perpLo = (side === 'left' || side === 'right') ? rect.y1 : rect.x1;
   const perpHi = (side === 'left' || side === 'right') ? rect.y2 : rect.x2;
-  if (!flat || perpLo < flat[0] - eps || perpHi > flat[1] + eps) {
+  if (!flat) {
     return { allowed: false, reason: 'corner_arc_protrusion', sides: [side], maxOverhang: overAmt, ratio };
+  }
+  if (perpLo < flat[0] - eps || perpHi > flat[1] + eps) {
+    const recess = cornerArcRecessMil(outlinePts, bb, side, perpLo, perpHi);
+    if (!(overAmt <= MAX_D014_STRAIGHT_SHELL_OVERHANG_MIL && recess <= MAX_D014_FLANGE_ARC_RECESS_MIL && ratio < MAX_D014_OVERHANG_RATIO)) {
+      return { allowed: false, reason: 'corner_arc_protrusion', sides: [side], maxOverhang: overAmt, ratio };
+    }
   }
   if (decl && typeof decl === 'object') {
     const declSide = String(decl.socket_side || decl.side || '').trim().toLowerCase();
@@ -336,8 +403,10 @@ function pcbGeometry(file) {
     let hasTht = false;
     const thtPadRects = [];
     const compPadRects = [];
+    const compPadPolys = [];
     const compPadsLocal = [];
     const bodyL48Rects = [];
+    const bodyL48Polys = [];
     const bodyL50Rects = [];
     const silkL34Rects = [];
     const rawFpVias = [];
@@ -387,6 +456,11 @@ function pcbGeometry(file) {
         pads.push(padObj);
         compPadsLocal.push(padObj);
         compPadRects.push(padRect(padObj));
+        const pTotalDeg = (b.angle || 0) + (pb.padAngle || 0);
+        compPadPolys.push([[-pw / 2, -ph / 2], [pw / 2, -ph / 2], [pw / 2, ph / 2], [-pw / 2, ph / 2]].map(([dx, dy]) => {
+          const rp = G.rotate(dx, dy, pTotalDeg);
+          return { x: G.round(px + rp.x), y: G.round(py + rp.y) };
+        }));
       } else if (pr.type === 'HOLE' && pr.body) {
         const hb = pr.body;
         const hx = Number(hb.centerX || hb.x || 0);
@@ -446,8 +520,10 @@ function pcbGeometry(file) {
             const wpts = sub.map((pt) => xformPt(pt.x, pt.y));
             const bb = G.bboxOfPoints(wpts);
             if (!bb) continue;
-            if (plid === 48) bodyL48Rects.push(bb);
-            else if (plid === 50) bodyL50Rects.push(bb);
+            if (plid === 48) {
+              bodyL48Rects.push(bb);
+              if (wpts.length >= 3) bodyL48Polys.push(wpts);
+            } else if (plid === 50) bodyL50Rects.push(bb);
             else silkL34Rects.push(bb);
           }
         }
@@ -492,7 +568,18 @@ function pcbGeometry(file) {
       } else {
         solidRects = [bodyRect];
       }
-      footprints.push({ ref, rect: bodyRect, silkRect: silkRect || bodyRect, bodySource, solidRects, padRects: compPadRects, layer: b.layerId || 1, hasTht, thtPadRects, fpTitle, isOverheadMech });
+      const isHollowConnector = HOLLOW_CONNECTOR_FP_RE.test(fpTitle) || HOLLOW_CONNECTOR_REF_RE.test(ref);
+      const rectToPoly = (rr) => [
+        { x: rr.x1, y: rr.y1 }, { x: rr.x2, y: rr.y1 }, { x: rr.x2, y: rr.y2 }, { x: rr.x1, y: rr.y2 }
+      ];
+      const solidPolys = (!isOverheadMech && bodyL48Polys.length > 0)
+        ? bodyL48Polys
+        : solidRects.map(rectToPoly);
+      footprints.push({
+        ref, rect: bodyRect, silkRect: silkRect || bodyRect, bodySource, solidRects, solidPolys,
+        padRects: compPadRects, padPolys: compPadPolys, layer: b.layerId || 1, hasTht, thtPadRects,
+        fpTitle, isOverheadMech, isHollowConnector
+      });
     }
   }
 
@@ -821,7 +908,7 @@ function runDrc(file, opts) {
     }
     for (const fp of geo.footprints) {
       const decl = edgeConnectorDecls[fp.ref];
-      if (!fp.ref || (!decl && (NON_OVERHANG_REF_RE.test(fp.ref) || !EDGE_CONN_REF_RE.test(fp.ref)))) continue;
+      if (!fp.ref || (!decl && !fp.isHollowConnector && (NON_OVERHANG_REF_RE.test(fp.ref) || !EDGE_CONN_REF_RE.test(fp.ref)))) continue;
       const corners = rectCorners(fp.rect);
       const center = { x: (fp.rect.x1 + fp.rect.x2) / 2, y: (fp.rect.y1 + fp.rect.y2) / 2 };
       const insideCount = corners.filter(ptInBoard).length;
@@ -935,30 +1022,52 @@ function runDrc(file, opts) {
         if (!hitI && !hitJ) continue;
         hitPair = hitI ? [hitI, fps[j].rect] : [fps[i].rect, hitJ];
       } else {
+        if (fps[i].isHollowConnector || fps[j].isHollowConnector) continue;
+        const polysI = fps[i].solidPolys || [];
+        const polysJ = fps[j].solidPolys || [];
         if (G.rectsOverlap(fps[i].rect, fps[j].rect)) {
-          for (const ri of rectsI) {
-            for (const rj of rectsJ) {
-              if (G.rectsOverlap(ri, rj)) { hitPair = [ri, rj]; break; }
+          for (let riIdx = 0; riIdx < rectsI.length; riIdx += 1) {
+            for (let rjIdx = 0; rjIdx < rectsJ.length; rjIdx += 1) {
+              if (!G.rectsOverlap(rectsI[riIdx], rectsJ[rjIdx])) continue;
+              const pI = polysI[riIdx];
+              const pJ = polysJ[rjIdx];
+              if (pI && pJ && !satPolysOverlap(pI, pJ)) continue;
+              hitPair = [rectsI[riIdx], rectsJ[rjIdx]];
+              break;
             }
             if (hitPair) break;
           }
         }
         if (!hitPair && !fps[i].isOverheadMech && !fps[j].isOverheadMech) {
           const padsI = fps[i].bodySource === 'L48' ? (fps[j].padRects || []) : [];
+          const padPolysI = fps[i].bodySource === 'L48' ? (fps[j].padPolys || []) : [];
           const padsJ = fps[j].bodySource === 'L48' ? (fps[i].padRects || []) : [];
+          const padPolysJ = fps[j].bodySource === 'L48' ? (fps[i].padPolys || []) : [];
           let bodyPadMsg = null;
           if (padsI.length) {
-            for (const ri of rectsI) {
-              for (const pj of padsI) {
-                if (G.rectsOverlap(ri, pj)) { hitPair = [ri, pj]; bodyPadMsg = `${fps[i].ref} body covers ${fps[j].ref} pad`; break; }
+            for (let riIdx = 0; riIdx < rectsI.length; riIdx += 1) {
+              for (let pjIdx = 0; pjIdx < padsI.length; pjIdx += 1) {
+                if (!G.rectsOverlap(rectsI[riIdx], padsI[pjIdx])) continue;
+                const pI = polysI[riIdx];
+                const ppJ = padPolysI[pjIdx];
+                if (pI && ppJ && !satPolysOverlap(pI, ppJ)) continue;
+                hitPair = [rectsI[riIdx], padsI[pjIdx]];
+                bodyPadMsg = `${fps[i].ref} body covers ${fps[j].ref} pad`;
+                break;
               }
               if (hitPair) break;
             }
           }
           if (!hitPair && padsJ.length) {
-            for (const rj of rectsJ) {
-              for (const pi of padsJ) {
-                if (G.rectsOverlap(rj, pi)) { hitPair = [rj, pi]; bodyPadMsg = `${fps[j].ref} body covers ${fps[i].ref} pad`; break; }
+            for (let rjIdx = 0; rjIdx < rectsJ.length; rjIdx += 1) {
+              for (let piIdx = 0; piIdx < padsJ.length; piIdx += 1) {
+                if (!G.rectsOverlap(rectsJ[rjIdx], padsJ[piIdx])) continue;
+                const pJ = polysJ[rjIdx];
+                const ppI = padPolysJ[piIdx];
+                if (pJ && ppI && !satPolysOverlap(pJ, ppI)) continue;
+                hitPair = [rectsJ[rjIdx], padsJ[piIdx]];
+                bodyPadMsg = `${fps[j].ref} body covers ${fps[i].ref} pad`;
+                break;
               }
               if (hitPair) break;
             }

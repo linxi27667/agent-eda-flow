@@ -712,7 +712,8 @@ def test_p17_micro_dot_calibration_and_edge_overhang_d003_calibration() -> None:
     assert rep_dead["summary"]["poured_islands_audit"]["dead_islands_total"] == 1
     assert any(f["gate"] == "P17_POUR_COPPER_ISLANDS" and f["severity"] == "error" for f in rep_dead["findings"])
 
-    # 3) ONE large unstitched outer island (has GND track, 0 vias) -> MUST strictly error!
+    # 3) Wave 7.5.1 (CAL-10 / 9/9 commercial boards): pad/track-anchored 0-via outer island emits non-blocking
+    #    P17_OUTER_POUR_ADVISORY warning (dead_islands_total == 0), while truly dead islands remain hard errors (#2).
     pcb_unst = _make_island_pcb([
         stitched_main,
         PouredIsland(
@@ -722,8 +723,13 @@ def test_p17_micro_dot_calibration_and_edge_overhang_d003_calibration() -> None:
     ])
     pcb_unst.tracks.append(PcbTrack("t_g1", "GND", 1, 750.0, 700.0, 850.0, 700.0, 10.0))
     rep_unst = audit_pcb_geometry(pcb_unst)
-    assert rep_unst["passed"] is False
-    assert any(f["gate"] == "P17_POUR_COPPER_ISLANDS" and "unstitched 0-via outer" in f["msg"] for f in rep_unst["findings"])
+    assert rep_unst["passed"] is True
+    assert rep_unst["summary"]["poured_islands_audit"]["dead_islands_total"] == 0
+    assert rep_unst["summary"]["poured_islands_audit"]["p17_advisory_count"] == 1
+    assert any(
+        f["gate"] == "P17_OUTER_POUR_ADVISORY" and f["severity"] == "warning" and "0-via outer" in f["msg"]
+        for f in rep_unst["findings"]
+    )
 
     # 4) Edge-overhang calibration: score_pcb_layout honors board_plan.edge_overhang_allow, and
     #    calibrate_eprj3_drc_edge_overhang exempts ONLY connector mechanical/GND shell pads (never signal/power/tracks!)
