@@ -3783,13 +3783,78 @@ def audit_placement_dfm_p21(
                 best = g
         return best if math.isfinite(best) else _rect_signed_gap(bd_aabb, b_pad)
 
-    # 1. 3-Layer envelope checks (OBB body-body, body-pad, silk-courtyard, tiered pad-pad) + hollow-cavity exemption
+    def _is_small_passive_for_cavity(comp: Any) -> bool:
+        ref_u = (getattr(comp, "designator", "") or "").upper()
+        fp_u = (getattr(comp, "footprint_name", "") or "").upper()
+        if not ref_u.startswith(("R", "C", "L", "D", "FB", "ESD", "TVS", "LED", "Y", "X")):
+            return False
+        return not any(
+            tok in fp_u
+            for tok in (
+                "LQFP",
+                "QFP",
+                "QFN-4",
+                "QFN-5",
+                "QFN-6",
+                "QFN-8",
+                "BGA",
+                "SOIC",
+                "SOP-8",
+                "SOP-1",
+                "RJ45",
+                "USB",
+                "TYPE-C",
+                "FPC",
+                "FFC",
+                "TF",
+                "SD",
+                "HDR",
+                "CONN",
+            )
+        )
+
+    def _is_tucked_inside_cavity(conn_ref: str, other_ref: str) -> bool:
+        """True ONLY when `other_ref` is a small SMD passive centered strictly inside `conn_ref`'s L48 body bbox.
+
+        Used to distinguish interior cavity passives from exterior neighbors when reporting
+        `tall_connector_solder_shadow` warnings.
+        """
+        c_other = pcb.components.get(other_ref)
+        if c_other is None or not _is_small_passive_for_cavity(c_other):
+            return False
+        cb = body_bboxes.get(conn_ref)
+        if not cb:
+            return False
+        return (cb[0] <= c_other.x <= cb[2]) and (cb[1] <= c_other.y <= cb[3])
+
+    def _is_shared_rf_switch_resistor_pair(d_a: str, d_b: str, p_net: str) -> bool:
+        """Allow intentional mutually-exclusive DNP 2-pin 0201/0402 RF Y-switch shared center pads (e.g. Candis R1/R2)."""
+        if not p_net:
+            return False
+        c_a = pcb.components.get(d_a)
+        c_b = pcb.components.get(d_b)
+        if c_a is None or c_b is None:
+            return False
+        if not (d_a.upper().startswith("R") and d_b.upper().startswith("R")):
+            return False
+        if len(c_a.pads) != 2 or len(c_b.pads) != 2:
+            return False
+        fp_a = (c_a.footprint_name or "").upper()
+        fp_b = (c_b.footprint_name or "").upper()
+        if not (("0201" in fp_a or "0402" in fp_a) and ("0201" in fp_b or "0402" in fp_b)):
+            return False
+        other_a = {p.net for p in c_a.pads if p.net != p_net}
+        other_b = {p.net for p in c_b.pads if p.net != p_net}
+        return bool(other_a and other_b and other_a.isdisjoint(other_b))
+
+    # 1. 3-Layer envelope checks (OBB body-body, body-pad, silk-courtyard, tiered pad-pad) + strict cavity exemption
     body_collisions: list[dict[str, Any]] = []
     body_over_pad: list[dict[str, Any]] = []
     silk_courtyard_errors: list[dict[str, Any]] = []
     silk_courtyard_warnings: list[dict[str, Any]] = []
     courtyard_errors: list[dict[str, Any]] = []
     courtyard_warnings: list[dict[str, Any]] = []
+    tall_connector_solder_shadows: list[dict[str, Any]] = []
     cavity_exempt_pairs = 0
     cell_cy = 150.0
     for side_id in (1, 2):
@@ -3827,6 +3892,32 @@ def audit_placement_dfm_p21(
                     bd2_obb, sk2_obb = body_obbs[d2], silk_obbs[d2]
                     is_cavity_pair = (d1 in hollow_conn_refs) or (d2 in hollow_conn_refs)
                     ortho = _is_ortho(c1, c2)
+
+                    # 1e. Exterior tall/hollow connector L48 body -> neighbor SMD pad solder-shadow warning (< 8.0 mil)
+                    if (d1 in hollow_conn_refs) ^ (d2 in hollow_conn_refs):
+                        hc_ref, nb_ref = (d1, d2) if d1 in hollow_conn_refs else (d2, d1)
+                        if not _is_tucked_inside_cavity(hc_ref, nb_ref):
+                            hc_bb, hc_obb = body_bboxes[hc_ref], body_obbs[hc_ref]
+                            nb_pb = pad_bboxes[nb_ref]
+                            if _rect_signed_gap(hc_bb, nb_pb) < 8.0:
+                                g_shadow = _body_vs_foreign_pads_gap(hc_obb, nb_ref, nb_pb, hc_bb, True)
+                                if 0.0 <= g_shadow < 8.0:
+                                    mx = 0.5 * (max(hc_bb[0], nb_pb[0]) + min(hc_bb[2], nb_pb[2]))
+                                    my = 0.5 * (max(hc_bb[1], nb_pb[1]) + min(hc_bb[3], nb_pb[3]))
+                                    tall_connector_solder_shadows.append(
+                                        {
+                                            "connector_ref": hc_ref,
+                                            "neighbor_ref": nb_ref,
+                                            "refs": [hc_ref, nb_ref],
+                                            "layer_id": side_id,
+                                            "gap_mil": round(g_shadow, 2),
+                                            "gap_mm": round(g_shadow * 0.0254, 3),
+                                            "connector_fp": pcb.components[hc_ref].footprint_name,
+                                            "neighbor_fp": pcb.components[nb_ref].footprint_name,
+                                            "x": round(mx, 2),
+                                            "y": round(my, 2),
+                                        }
+                                    )
 
                     if not is_cavity_pair:
                         # 1a. Physical L48 OBB body <-> body collision (HARD error)
@@ -3957,6 +4048,88 @@ def audit_placement_dfm_p21(
     silk_courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     courtyard_errors.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
     courtyard_warnings.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+    tall_connector_solder_shadows.sort(key=lambda r: (r["gap_mil"], r["refs"][0], r["refs"][1]))
+
+    # 1f. Solderability & Cross-Side TH-Pad vs Opposite-Side SMD-Pad Hard Gate (faces 1 & 2)
+    #     - Physical different-net pad overlap (<= 0.05 mil) => HARD ERROR
+    #     - Different-net solder-bridge risk (< 3.5 mil / 0.089 mm, below JLC 0.10mm mask dam) => HARD ERROR
+    #     - Different-net tight pad-to-pad [3.5, 6.0) mil => WARNING
+    #     - Cross-side TH pad (layer_id==12) vs opposite-side SMD pad (< 6.0 mil) => HARD ERROR
+    #     - Same-net pad overlap (<= 0.05 mil) => WARNING (exempts intentional 0201/0402 RF Y-switch shared pads)
+    solder_pad_errors: list[dict[str, Any]] = []
+    solder_pad_warnings: list[dict[str, Any]] = []
+    solder_seen_pairs: set[tuple[str, str, str, str, int]] = set()
+    face_cell = 80.0
+    for face_id in (1, 2):
+        face_pads: list[tuple[str, int, str, str, bool, list[tuple[float, float]], tuple[float, float, float, float]]] = []
+        for des, comp in sorted(pcb.components.items()):
+            if des in exempt_refs:
+                continue
+            for pad in comp.pads:
+                if pad.layer_id != face_id and pad.layer_id != 12:
+                    continue
+                po = pad_obb_corners(pad)
+                xs = [pt[0] for pt in po]
+                ys = [pt[1] for pt in po]
+                face_pads.append((des, int(comp.layer_id), str(pad.num), str(pad.net or ""), pad.layer_id == 12, po, (min(xs), min(ys), max(xs), max(ys))))
+        pgrid: dict[tuple[int, int], list[int]] = {}
+        for idx, item in enumerate(face_pads):
+            bx1, by1, bx2, by2 = item[6]
+            for gx in range(int(math.floor((bx1 - 6.5) / face_cell)), int(math.floor((bx2 + 6.5) / face_cell)) + 1):
+                for gy in range(int(math.floor((by1 - 6.5) / face_cell)), int(math.floor((by2 + 6.5) / face_cell)) + 1):
+                    pgrid.setdefault((gx, gy), []).append(idx)
+        for bucket in pgrid.values():
+            blen = len(bucket)
+            if blen < 2:
+                continue
+            for bi in range(blen):
+                ia = bucket[bi]
+                d1, cl1, pn1, net1, th1, po1, bb1 = face_pads[ia]
+                for bj in range(bi + 1, blen):
+                    ib = bucket[bj]
+                    d2, cl2, pn2, net2, th2, po2, bb2 = face_pads[ib]
+                    if d1 == d2:
+                        continue
+                    pk = (d1, pn1, d2, pn2, face_id) if (d1, pn1) < (d2, pn2) else (d2, pn2, d1, pn1, face_id)
+                    if pk in solder_seen_pairs:
+                        continue
+                    if _rect_signed_gap(bb1, bb2) >= 6.0:
+                        continue
+                    solder_seen_pairs.add(pk)
+                    g = convex_poly_signed_distance(po1, po2)
+                    if g >= 6.0:
+                        continue
+                    same_net = bool(net1 and net1 == net2)
+                    cross_side_th = (cl1 != cl2) and (th1 or th2)
+                    mx = 0.5 * (max(bb1[0], bb2[0]) + min(bb1[2], bb2[2]))
+                    my = 0.5 * (max(bb1[1], bb2[1]) + min(bb1[3], bb2[3]))
+                    base_rec = {
+                        "refs": [d1, d2],
+                        "pads": [f"{d1}.{pn1}", f"{d2}.{pn2}"],
+                        "nets": [net1, net2],
+                        "face_layer_id": face_id,
+                        "comp_layers": [cl1, cl2],
+                        "same_net": same_net,
+                        "cross_side_th": cross_side_th,
+                        "gap_mil": round(g, 2),
+                        "gap_mm": round(g * 0.0254, 3),
+                        "x": round(mx, 2),
+                        "y": round(my, 2),
+                    }
+                    if cross_side_th:
+                        solder_pad_errors.append({**base_rec, "kind": "th_opposite_smd_conflict"})
+                    elif g <= 0.05:
+                        if same_net:
+                            if not _is_shared_rf_switch_resistor_pair(d1, d2, net1):
+                                solder_pad_warnings.append({**base_rec, "kind": "same_net_pad_overlap"})
+                        else:
+                            solder_pad_errors.append({**base_rec, "kind": "pad_overlap"})
+                    elif not same_net and g < 3.5:
+                        solder_pad_errors.append({**base_rec, "kind": "solder_bridge_risk"})
+                    elif not same_net:
+                        solder_pad_warnings.append({**base_rec, "kind": "tight_diff_net_pad_gap"})
+    solder_pad_errors.sort(key=lambda r: (r["gap_mil"], r["pads"][0], r["pads"][1]))
+    solder_pad_warnings.sort(key=lambda r: (r["gap_mil"], r["pads"][0], r["pads"][1]))
 
     # 2. `mounting_hole_keepout`: M2/M2.5/M3/M4+ holes require >= 50.0 mil outside outer ring on BOTH faces
     mounting_holes = detect_pcb_mounting_holes(pcb, min_hole_diam_mil=mh_min_d)
@@ -4362,12 +4535,60 @@ def audit_placement_dfm_p21(
             )
         )
 
+    if solder_pad_errors:
+        se0 = solder_pad_errors[0]
+        p21_findings.append(
+            (
+                "error",
+                f"P21:solderability_pad_error({len(solder_pad_errors)})",
+                float(se0["x"]),
+                float(se0["y"]),
+                (
+                    f"P21 Solderability / Pad Overlap Error: {len(solder_pad_errors)} pad pair(s) violate "
+                    f"pad-to-pad or cross-side TH/SMD clearance (worst [{se0['kind']}]: {se0['pads'][0]}({se0['nets'][0]}) "
+                    f"<-> {se0['pads'][1]}({se0['nets'][1]}) on L{se0['face_layer_id']} gap={se0['gap_mil']:.2f} mil)."
+                ),
+                "Separate overlapping pads, keep different-net SMD pads >= 4.5 mil, and keep opposite-side SMD pads >= 6.0 mil from TH pads.",
+            )
+        )
+    if solder_pad_warnings:
+        sw0 = solder_pad_warnings[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:solderability_pad_warning({len(solder_pad_warnings)})",
+                float(sw0["x"]),
+                float(sw0["y"]),
+                (
+                    f"P21 Solderability Pad Warning: {len(solder_pad_warnings)} pad pair(s) are tight or share copper "
+                    f"(worst [{sw0['kind']}]: {sw0['pads'][0]} <-> {sw0['pads'][1]} L{sw0['face_layer_id']} gap={sw0['gap_mil']:.2f} mil)."
+                ),
+                "Increase spacing to >= 6.0 mil where feasible to prevent solder bridging during reflow or rework.",
+            )
+        )
+    if tall_connector_solder_shadows:
+        ts0 = tall_connector_solder_shadows[0]
+        p21_findings.append(
+            (
+                "warning",
+                f"P21:tall_connector_solder_shadow({len(tall_connector_solder_shadows)})",
+                float(ts0["x"]),
+                float(ts0["y"]),
+                (
+                    f"P21 Tall Connector Solder-Shadow Warning: {len(tall_connector_solder_shadows)} exterior SMD pad(s) "
+                    f"sit < 8.0 mil (0.20 mm) from a tall/TH connector body (worst: {ts0['connector_ref']} -> {ts0['neighbor_ref']} "
+                    f"gap={ts0['gap_mil']:.2f} mil / {ts0['gap_mm']:.3f} mm — rework / insertion scrape risk)."
+                ),
+                "Pull exterior SMD parts >= 10-20 mil clear of tall connector metal shells (e.g. RJ45/USB-C/XT60) for rework access.",
+            )
+        )
     p21_error_count = (
         len(body_collisions)
         + len(body_over_pad)
         + len(silk_courtyard_errors)
         + len(courtyard_errors)
         + len(mh_violations)
+        + len(solder_pad_errors)
     )
     p21_warning_count = (
         len(silk_courtyard_warnings)
@@ -4375,6 +4596,8 @@ def audit_placement_dfm_p21(
         + len(silk_text_overlap)
         + len(silk_text_over_other_body)
         + len(cluster_pairs)
+        + len(solder_pad_warnings)
+        + len(tall_connector_solder_shadows)
     )
     return {
         "summary": {
@@ -4437,6 +4660,20 @@ def audit_placement_dfm_p21(
                 "raw_tight_pair_count": len(raw_tight_pairs),
                 "advisory_only": True,
                 "cluster_pairs": cluster_pairs[:30],
+            },
+            "solderability_pad_clearance": {
+                "diff_net_error_mil": 3.5,
+                "diff_net_warn_mil": 6.0,
+                "cross_side_th_error_mil": 6.0,
+                "error_count": len(solder_pad_errors),
+                "warning_count": len(solder_pad_warnings),
+                "errors": solder_pad_errors[:30],
+                "warnings": solder_pad_warnings[:30],
+            },
+            "tall_connector_solder_shadow": {
+                "warn_limit_mil": 8.0,
+                "count": len(tall_connector_solder_shadows),
+                "items": tall_connector_solder_shadows[:30],
             },
             "hollow_cavity_exempt_pairs": cavity_exempt_pairs,
             "silk_hierarchy": {
