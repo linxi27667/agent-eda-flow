@@ -104,7 +104,7 @@ function schematic(design, lib) {
       });
     if (!segs.length) fail(`${key} needs at least one wire segment`);
     return { net: netName(wire.net, key, nets), sheet: sheetNumber(wire.sheet, key, design),
-      label: wire.label !== false, segs };
+      label: wire.label !== false, explicitLabel: wire.label === true, segs };
   });
   function terminals(value, group, stock, defaultKind) {
     return list(value ?? [], `sch.${group}`).map((terminal, i) => {

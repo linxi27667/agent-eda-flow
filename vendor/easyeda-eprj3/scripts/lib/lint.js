@@ -363,8 +363,19 @@ function lintSheet(file, sheetLabel) {
   }
 
   // L008 — grid alignment
+  // Half-grid-symmetric symbols (even pin count / SYS_LIB pins at ±5) placed
+  // on a 5-unit half-grid so ALL pin tips land squarely on the 10-unit wire
+  // grid are intentional pin-aligned placements (zero NETOBJECTONGRID in Pro).
   for (const p of real) {
-    if (p.x % GRID !== 0 || p.y % GRID !== 0) {
+    const originOff = p.x % GRID !== 0 || p.y % GRID !== 0;
+    if (!originOff) continue;
+    const onHalfGrid = p.x % 5 === 0 && p.y % 5 === 0;
+    const pinsAllOnGrid = onHalfGrid && p.sym && Array.isArray(p.sym.pins) && p.sym.pins.length > 0
+      && p.sym.pins.every((pin) => {
+        const t = G.pinTip(pin, p.x, p.y, p.rotation);
+        return Math.abs(G.round(t.x) % GRID) < 0.01 && Math.abs(G.round(t.y) % GRID) < 0.01;
+      });
+    if (!pinsAllOnGrid) {
       add('L008', `${p.ref} origin ${p.x},${p.y} is off the ${GRID} mil grid`, { ref: p.ref });
     }
   }

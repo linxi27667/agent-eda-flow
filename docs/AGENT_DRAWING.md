@@ -42,7 +42,7 @@ python -m agent_eda_flow.cli sch-audit --path "$work/s1" --strict-opc --strict-v
 
 当多页工业板包含大量串联链、退耦梳、分压网络与多脚 IC 外围时，不必手工反复试算上百组坐标。可使用 `agent-eda sch-compose`（MCP 工具 `eda_sch_compose`）作为与 `draw-sch` 协作的**确定性坐标排布尺子**——它**绝非黑盒自动设计器**，不选料、不造脚、不改网名，只严格按 Agent 在 `agent-eda-flow/sch-compose/v1` JSON 中显式声明的器件清单、分页 Bento 子框与子电路图元，通过两遍真实 `draw-sch --geometry` 引脚尖查询，一次输出整 10 格点对齐、T 结拆段、避让 A4/A3 标题栏、原生 `POWER`/`GND` 旗标与真实可见参数值的标准 `draw-sch` JSON（`--emit-design` 可随时审查或手改微调，传 `--out` 同步建图并跑 `sch-audit --strict-opc --strict-visual`）：
 
-- 支持的子电路图元：`series_chain`（水平串联链+竖直旁路）、`cap_comb` / `shunt_array`（退耦电容梳）、`divider`（竖直分压/按键上拉/LED 串接+可选并联滤波电容）、`ic_fanout`（多脚 IC 真实几何外引+局部 `bridge`/`series`/`shunt`/`pull` 附挂件+同侧电源合并+左右双排连接器/穿通 ESD 分侧短线出签 `dual_side_net_labels: true` 零绕环）、`cell_row` / `cell_grid`（多通道规则克隆行/网格）、`place` + `connect` / `wires` / `flags` / `ports`（显式摆位与避障正交格点连线）。
+- 支持的子电路图元：`series_chain`（水平串联链+竖直旁路）、`cap_comb` / `shunt_array`（退耦电容梳）、`divider`（竖直分压/按键上拉/LED 串接+可选并联滤波电容）、`ic_fanout`（多脚 IC 真实几何外引+局部 `bridge`/`series`/`shunt`/`pull` 附挂件+同侧电源合并+左右分侧短线出签 `dual_side_net_labels: true`）、**`esd_column`**（教材级独立 ESD 防护分栏：纵向堆叠多颗 `ESD5304D`/`USBLC6`/`SRV05-4`，左右双侧对称短签 + 双侧本地 GND 旗标，彻底消除 ESD 绕环）、**`butterfly_fanout`**（高密双排连接器/PHY 双侧蝴蝶扇出：左右分侧短签+可选 `stagger_step` 错位+双侧本地供电汇流，`G_SCH19 = 0`）、`cell_row` / `cell_grid`（多通道规则克隆行/网格）、`place` + `connect` / `wires` / `flags` / `ports`（显式摆位与避障正交格点连线）。单段可见 `NET` 短签精确锚定自由线端（`L010 = 0`，开箱即得 `Lint 100/100`）。
 - **模块化边界自动解耦**：支持 `modules`（与 `blocks` 等价）声明黑色 `SHORT_DASH` 功能分区框，默认启用 `cross_module_net_labels: true`（可显式设 `cross_module_mode: "net_label" | "opc"`）——**同模块框内强制短直实导线相连，跨模块框边界自动在两端引脚外侧引出 20–30 单位整洁短线 + 清晰 `NET` 语义标签（零穿墙线 `G_SCH18 = 0`），跨页信号自动升格为 `>>-` OPC，电源/地永远用原生旗标**。验收时可追加 `sch-audit --strict-opc --strict-visual --strict-craftsmanship` 一次核验 `G_SCH1..G_SCH19`。
 
 ```powershell
@@ -97,6 +97,7 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
   - **`stackup`**：显式激活 2/4/6/8/10/12 层铜层并同步层名与角色：`{"copper_layers": [1, 15, ..., 2], "layer_names"?: {"15": "GND02", ...}, "layer_roles"?: {"15": "GND_PLANE", "16": "SIGNAL", ...}}`。同批次的 `tracks`/`pours`/`vias` 立即识别新激活铜层，6L+ 自动适用 `14/8 mil` 过孔工艺底线；若尝试关闭仍含未删铜线/铜皮的内层则直接拒写。
   - **`fab_rules`**：显式同步至原生 `.epcb2` `RULE` 记录（`SAFE` / `TRACK` / `RADIUS` / `OTHER` / `DIFFER_ENTAIL`），支持 `copper_clearance_mil`、`min_track_mil`、`min_drill_mil`、`min_annular_ring_mil`、`min_hole_gap_mil` 与可选 `diff_rules`（支持单对象更新默认差分规则，或**对象列表**写入多组命名阻抗规则，如 `80Ω/85Ω/90Ω/100Ω`：`[{"name": "LPDDR5_80R", "impedance_ohm": 80, "min_width_mil": 3.5, "default_width_mil": 4.4, "min_gap_mil": 3.6, "default_gap_mil": 3.6, "max_skew_mil": 10.0}, ...]`），写后重开回读断言 `fab_rules_readback`。
   - **`pours` / `remove_pour_ids`**：显式铺铜多边形。每条必选 `net`（须在源板焊盘网表中存在）、`layer_id`（须在活动铜层 ID 内）、`polygon`（≥3 有限点且面积 > 0）、`name`（非空字符串）；可选 `order`（默认 0）、`fineness`（≥1，默认 3）、`keep_island`（默认 `false`）、`force_rect`（默认 `false`）。`remove_pour_ids` 校验源板 `POUR` 记录存在、无重复且未锁定。
+  - **`outer_layer_gnd_pour`（Wave 7.6 · 大厂 6L–12L 护栏式顶底层防翘曲/散热 GND 铺铜）**：传 `"guarded"` 或配置对象 `{"mode": "guarded", "net": "GND", "layers": [1, 2], "edge_inset_mil": 16, "hs_clearance_mil": 18, "crystal_clearance_mil": 20, "slot_pullback_mil": 16, "keep_island": false, "inherit_keepouts": true}`。自动从板框内缩生成去死铜（`keep_island: false`）顶底 GND 铜皮，自动为表层高速差分对（默认 `18 mil`）与无源晶振（默认 `20 mil`）生成 `PROHIBIT ["COPPER", "POUR"]` 大退距护栏（实机 `V4.1.128` 必须含 `COPPER` 才真正退让外层覆铜，且不含 `TRACK`/`VIA` 故原生 DRC 0 `Region Error`），并自动继承 RF 天线/RJ45 副边/板槽全层禁铺区，兼顾 SI 与大厂防翘曲散热质感。
   - **`regions` / `remove_region_ids`**：显式禁布区 Keepout。每条必选 `layer_id`（须为源板有效层 ID）、`polygon`（≥3 有限点且面积 > 0）、`prohibit_types`（非空枚举列表：`COMPONENT`/`VIA`/`TRACK`/`FILL`/`COPPER`/`PLANE`/`POUR`/`ALL`，禁重复）；可选 `name`、`locked`（默认 `true`）。`remove_region_ids` 逐 ID 校验源板 `REGION` 存在且无重复。
   - **`cutouts` / `clear_existing_cutouts`**：显式板槽/挖空 Slot（层 12 实心挖空）。每条二选一传入 `polygon`（≥3 有限点且面积 > 0）或带圆角 `vertices`（`[x, y]` 或 `[x, y, radius>=0]`），可选 `name`、`locked`（默认 `true`）。`clear_existing_cutouts` 默认 `false`，绝不默认清源板槽。
   - **`outline`**：可选显式板框修改，不传则 100% 保持源板框不动。二选一传入 `{"polygon": [[x,y], ...], "corner_radius"?: r}` 或 `{"size_mil": [w,h], "corner_radius_mil"?: r}`（亦支持按 `units` 换算的 `size` / `corner_radius`，圆角须 `< 0.5*min(w,h)`）。
@@ -130,11 +131,14 @@ python -m agent_eda_flow.cli eprj3 netcheck --dir "$work/p1" --json
 
 ### 大师级显式 PCB 制图尺子（`pcb-ruler` / `eda_pcb_ruler`，零黑盒寻路！）
 
-**严格铁律**：**严禁在板级脚本中手写 `heapq` / A* 网格寻路器或迷宫求解器**（网格寻路会产生锯齿阶梯、非 45° 斜线与怪异绕圈，被 `P20` 工艺审计直接点名）。批量排布阻容、画多线总线、多对高速差分、去耦扇出、屏蔽地孔围栏与修线光滑，**必须走标准大师级显式制图闭环**：
-`place_array`（IPC-7351 整排/网格显式摆件与零撞丝印）→ `bundle_inspect`（看 200 mil 坐标尺子与自然无交叉线序）→ `diff_bundle` / `bus_river` / `power_fanout` / `via_fence`（Agent 显式给定 45° 主干 `waypoints` 与参数，底座精确展开 + 真板障与 `11.8 mil` 槽孔碰撞核验，撞障直报坐标绝不瞎绕）→ `gloss`（纯几何 45° 光滑与去阶梯，零重布）→ `pcb-audit --text` 复查 **`P20` + `P21`** 工艺美学指标 + 高清视觉肉眼审图！
+**严格铁律**：**严禁在板级脚本中手写 `heapq` / A* 网格寻路器或迷宫求解器**（网格寻路会产生锯齿阶梯、非 45° 斜线与怪异绕圈，被 `P20` 工艺审计直接点名）。**防空烧平台期止损铁律（Wave 7.6）**：当连续 **3 轮**布线迭代净增全连通网 **`< 1%`** 时，**强制立即止损**——封盘当前峰值检查点，禁止在冻结布局与纯通孔叠层上继续盲目拆装重排空烧步数，立即输出物理根因诊断（布局解堵 / 盲埋孔 / 内电重划 / 层数扩容）供架构决策！批量排布阻容、画多线总线、多对高速差分、QFN 奇偶错位扇出、过孔口袋扫描、零损冗余剪枝、去耦扇出、屏蔽地孔围栏与修线光滑，**必须走标准大师级显式制图闭环**：
+`place_array` / `place_relative` → `bundle_inspect` / `via_pockets` → `qfn_escape` / `diff_bundle` / `bus_river` / `power_fanout` / `via_fence` → `prune_redundant` / `gloss` → `pcb-audit --text` 复查 **`P20`–`P25`** + 2D/3D 肉眼终审！
 
-全部 11 个确定性模式（复用于单一 CLI `pcb-ruler` 与单一 MCP 工具 `eda_pcb_ruler`）：
+全部 14 个确定性模式（复用于单一 CLI `pcb-ruler` 与单一 MCP 工具 `eda_pcb_ruler`，47 MCP 冻结）：
 
+- **`via_pockets`（确定性过孔口袋空间扫描，零寻路）**：按显式 `bbox_mil`、`layers`、`stride_mil`、`via_od_mil`/`via_drill_mil`、`clearance_mil`（含 `4.0/3.5 mil`、`11.8 mil` 槽孔、板边、Keepout 与 `P4` 阻焊坝）与可选 `inside_polygon`、`near_mil`、`find_pairs: true`，秒级返回全部实证空闲单过孔口袋与差分双孔配对口袋坐标。
+- **`prune_redundant`（拓扑连通守恒零损冗余剪枝）**：基于 Union-Find 严格验证每一步删除（按线长降序）100% 保持原网络焊盘连通分量与铜皮锚孔不变，自动保护命名/检测差分对、无源晶振、供电地网与锁定对象，精准吐出 `draw-pcb` 可直接应用的 `remove_track_ids` / `remove_via_ids` 瘦身补丁。
+- **`qfn_escape`（QFN/LQFP 奇偶双排错位逃逸扇出）**：按芯片四边（`N/S/E/W`）线性排序外围 SMD 引脚，偶数脚走近排（默认 `26 mil`）、奇数脚走远排（默认 `46 mil`），轴向短颈直出 + 可选 45° 外扩错位打孔，内置真实板障与 `P4` 阻焊坝防呆，直接化解 `0.4 mm` 细脚 QFN 堵死痛点。
 - **`place_relative`（相对锚点装配尺子，零自动布局）**：Agent 显式指定 `anchor_ref`（或 `anchor_bbox_mil`）、目标 `refs`、`side`（`N|S|E|W`）、`align`（`start|center|end`）、`rotation_deg`、`spacing_mil`（按真实旋转 OBB `L48 body_bbox` / `L3 silk_bbox` / `pad` 紧贴计算），经 `_BoardObstacleIndex` 精确校验并直报冲突坐标（绝不自动乱搬）。
 - **`place_array`（IPC-7351 显式阵列排布尺子）**：Agent 显式给定 `refs`（或带 `footprint`/`body_w`/`body_h` 清单）、`origin_mil`、`side`（`"top"|"bottom"`）、`rotation_deg`、`cols`、`body_gap_mil`（默认 `14.0`，硬底线 `>= 10.0`）、`row_gap_mil`（默认 `28.0` 预留 `14/8` 过孔街道）与 `silk_side`（`"N"|"S"|"E"|"W"|"auto_clear"`），按真实器件尺寸生成整齐等距 `draw-pcb` `placements` + 无碰撞 `silk`，并基于 `_BoardObstacleIndex` 实时核验已有器件 `>= 12 mil`、板边、`11.8 mil` 槽孔与 M3 安装孔 `+50 mil` 机械禁布区（冲突精确上报，绝不自动搬动）。
 

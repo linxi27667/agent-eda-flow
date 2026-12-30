@@ -3038,6 +3038,121 @@ def audit_pcb_geometry(
 
     layout_health_profile = compute_layout_health_profile(pcb)
 
+    # --- Guarded Outer-Layer GND Pour Verification (Wave 7.6) ---
+    outer_gnd_re = re.compile(
+        r"^(?:GND|AGND|PGND|DGND|VSS|VSSA|AVSS|DVSS|GND(?:I\d*|[_-]?ISO\w*)?|ISO\w*[_-]?GND)$",
+        re.IGNORECASE,
+    )
+    outer_gnd_pours = [
+        pr
+        for pr in pcb.pours
+        if int(pr.layer_id) in {1, 2} and outer_gnd_re.match((pr.net or "").strip())
+    ]
+    outer_gnd_layers = sorted({int(pr.layer_id) for pr in outer_gnd_pours})
+    outer_keep_island_layers = sorted(
+        {int(pr.layer_id) for pr in outer_gnd_pours if bool(getattr(pr, "keep_island", False))}
+    )
+    guarded_mode_detected = any("GUARDED" in (pr.name or "").upper() for pr in outer_gnd_pours)
+    outer_pour_guard_regions_by_layer: dict[int, list[Any]] = {1: [], 2: []}
+    for rg_o in pcb.regions:
+        # EasyEDA Pro V4.1.128 requires "COPPER" (e.g. ["COPPER", "POUR"]) to carve outer-layer pours
+        if int(rg_o.layer_id) in {1, 2} and ({pt.upper() for pt in rg_o.prohibit_types} & {"COPPER", "ALL"}):
+            outer_pour_guard_regions_by_layer[int(rg_o.layer_id)].append(rg_o)
+
+    def _pt_in_guard_region(lid_g: int, x_g: float, y_g: float) -> bool:
+        for rg_g in outer_pour_guard_regions_by_layer.get(lid_g, ()):
+            rx1, ry1, rx2, ry2 = rg_g.bbox
+            if rx1 <= x_g <= rx2 and ry1 <= y_g <= ry2:
+                pts_rg = getattr(rg_g, "polygon", ()) or ()
+                if len(pts_rg) < 3 or point_in_polygon(x_g, y_g, pts_rg, eps=1.0):
+                    return True
+        return False
+
+    hs_diff_nets_outer_u: set[str] = {
+        n.upper()
+        for pair in checked_pairs
+        for n in pair
+    }
+    for nk_a, av_a in (getattr(pcb, "net_attrs", None) or {}).items():
+        if isinstance(av_a, dict) and str(av_a.get("differentialName") or "").strip():
+            hs_diff_nets_outer_u.add(str(nk_a).upper())
+    xtal_nets_outer_u: set[str] = set()
+    for cl_xo in discover_crystal_clusters(pcb):
+        for k_xo in ("net_a", "net_b", "ic_net_a", "ic_net_b"):
+            v_xo = str(cl_xo.get(k_xo) or "").strip()
+            if v_xo:
+                xtal_nets_outer_u.add(v_xo.upper())
+
+    hs_outer_total = 0
+    hs_outer_guarded = 0
+    xtal_outer_total = 0
+    xtal_outer_guarded = 0
+    for tr_o in pcb.tracks:
+        if int(tr_o.layer_id) not in outer_gnd_layers or not tr_o.net:
+            continue
+        mx_o, my_o = 0.5 * (tr_o.x1 + tr_o.x2), 0.5 * (tr_o.y1 + tr_o.y2)
+        tnet_u = tr_o.net.strip().upper()
+        if tnet_u in hs_diff_nets_outer_u:
+            hs_outer_total += 1
+            if _pt_in_guard_region(int(tr_o.layer_id), mx_o, my_o):
+                hs_outer_guarded += 1
+        elif tnet_u in xtal_nets_outer_u:
+            xtal_outer_total += 1
+            if _pt_in_guard_region(int(tr_o.layer_id), mx_o, my_o):
+                xtal_outer_guarded += 1
+
+    bx1_g, by1_g, bx2_g, by2_g = pcb.board_bbox
+    board_area_cm2 = max(0.01, ((bx2_g - bx1_g) * 0.0254 / 10.0) * ((by2_g - by1_g) * 0.0254 / 10.0))
+    gnd_via_count_outer = sum(
+        1 for v_g in (*pcb.vias, *pcb.footprint_vias) if outer_gnd_re.match((v_g.net or "").strip())
+    )
+    gnd_via_density_cm2 = round(gnd_via_count_outer / board_area_cm2, 2)
+    dead_islands_outer = sum(
+        int(rec_l.get("dead_islands", 0))
+        for rec_l in island_rep.get("by_layer", {}).values()
+        if int(rec_l.get("layer_id", 0)) in {1, 2}
+    )
+
+    if outer_keep_island_layers:
+        add_finding(
+            "P17_OUTER_POUR_KEEP_ISLAND",
+            "warning",
+            f"L{outer_keep_island_layers}:GND_POUR",
+            round(0.5 * (bx1_g + bx2_g), 1),
+            round(0.5 * (by1_g + by2_g), 1),
+            f"Outer-layer GND pour on layer(s) {outer_keep_island_layers} has keep_island=True, risking unanchored dead copper.",
+            "Set keep_island=False (or outer_layer_gnd_pour='guarded') to remove dead outer copper islands cleanly.",
+        )
+    if guarded_mode_detected and (
+        (hs_outer_total > 0 and hs_outer_guarded < hs_outer_total)
+        or (xtal_outer_total > 0 and xtal_outer_guarded < xtal_outer_total)
+    ):
+        add_finding(
+            "P17_GUARDED_OUTER_POUR_GAP",
+            "warning",
+            f"L{outer_gnd_layers}:GUARDED_POUR",
+            round(0.5 * (bx1_g + bx2_g), 1),
+            round(0.5 * (by1_g + by2_g), 1),
+            (
+                f"Guarded outer GND pour has unguarded outer segments "
+                f"(HS diff guarded {hs_outer_guarded}/{hs_outer_total}, crystal guarded {xtal_outer_guarded}/{xtal_outer_total})."
+            ),
+            "Regenerate guarded outer GND pour regions after adding new outer-layer differential or crystal tracks.",
+        )
+
+    outer_layer_gnd_pour_summary = {
+        "outer_gnd_pour_layers": outer_gnd_layers,
+        "guarded_mode_detected": guarded_mode_detected,
+        "keep_island_enabled_layers": outer_keep_island_layers,
+        "hs_diff_tracks_outer": hs_outer_total,
+        "hs_diff_tracks_guarded": hs_outer_guarded,
+        "crystal_tracks_outer": xtal_outer_total,
+        "crystal_tracks_guarded": xtal_outer_guarded,
+        "gnd_vias_total": gnd_via_count_outer,
+        "gnd_via_density_per_cm2": gnd_via_density_cm2,
+        "dead_islands_outer": dead_islands_outer,
+    }
+
     # --- Gate P0: Unrouted Net / Open Airwire Hard Gate (`v2.0.0`) ---
     unrouted_info = compute_unrouted_nets(pcb)
     # Enforce on routed boards (where tracks/pours exist beyond minor pre-route crystal stubs)
@@ -3163,6 +3278,7 @@ def audit_pcb_geometry(
             "via_body_pad_dfm_p23": p23_rep["summary"],
             "power_and_advisories": p24_rep["summary"],
             "layout_health_profile": layout_health_profile,
+            "outer_layer_gnd_pour": outer_layer_gnd_pour_summary,
             "hv_nets_detected": sorted(hv_nets),
             "error_count": len(errors),
             "warning_count": len(warnings),

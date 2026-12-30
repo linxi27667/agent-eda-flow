@@ -900,13 +900,27 @@ function main() {
   // cleanly with client-placed SYS_LIB symbols, flags, and importChanges.
   const wirePlan = [];
   const ptKey = (x, y) => `${Math.round(x * 1000)},${Math.round(y * 1000)}`;
+  const terminalPtsBySheet = new Map();
+  const addTerm = (sh, x, y) => {
+    const s = sh || 1;
+    if (!terminalPtsBySheet.has(s)) terminalPtsBySheet.set(s, new Set());
+    terminalPtsBySheet.get(s).add(ptKey(x, y));
+  };
+  for (const pl of placements) {
+    for (const pin of P.placedPins(pl.sym, pl.x, pl.y, pl.rotation || 0)) {
+      addTerm(pl.sheet || 1, pin.x, pin.y);
+    }
+  }
+  for (const fl of routed.flags) addTerm(fl.sheet || 1, fl.x, fl.y);
+  for (const pt of routed.ports) addTerm(pt.sheet || 1, pt.x, pt.y);
+
   const bySheetNet = new Map();
   for (const w of routed.wires) {
     const k = `${w.sheet}\0${w.net}`;
     if (!bySheetNet.has(k)) bySheetNet.set(k, { sheet: w.sheet, net: w.net, label: false, segs: [] });
     const g = bySheetNet.get(k);
     if (w.label) g.label = true;
-    for (const s of w.segs) g.segs.push(s);
+    for (const s of w.segs) g.segs.push(Object.assign({}, s, { _explicitLabel: w.explicitLabel === true }));
   }
   for (const g of bySheetNet.values()) {
     const em = emitters.get(g.sheet);
@@ -944,11 +958,33 @@ function main() {
       if (!comps.has(r)) comps.set(r, []);
       comps.get(r).push(g.segs[i]);
     }
+    const sheetTerms = terminalPtsBySheet.get(g.sheet || 1) || new Set();
     for (const segs of comps.values()) {
+      const lastSeg = segs[segs.length - 1];
+      const endIsFree = !sheetTerms.has(ptKey(lastSeg.x2, lastSeg.y2));
+      let anchorAtFreeEnd = false;
+      if (g.label && endIsFree) {
+        if (segs.length === 1) {
+          anchorAtFreeEnd = true;
+        } else if (segs.some((s) => s._explicitLabel)) {
+          const deg = new Map();
+          for (const s of segs) {
+            const k1 = ptKey(s.x1, s.y1);
+            const k2 = ptKey(s.x2, s.y2);
+            deg.set(k1, (deg.get(k1) || 0) + 1);
+            deg.set(k2, (deg.get(k2) || 0) + 1);
+          }
+          const leaves = [...deg.entries()].filter(([, d]) => d === 1).map(([k]) => k);
+          if (leaves.length === 2 && deg.get(ptKey(lastSeg.x2, lastSeg.y2)) === 1) {
+            anchorAtFreeEnd = true;
+          }
+        }
+      }
       const block = E.wireBlock({
         segs: segs.map((s) => ({ startX: s.x1, startY: s.y1, endX: s.x2, endY: s.y2 })),
         net: g.net,
         netVisible: g.label,
+        anchorAtFreeEnd,
         cleanSchematic: design.frame?.cleanSchematic === true,
         zIndex: em.nextZ(),
         ticketBase: em.nextTicket() - 1

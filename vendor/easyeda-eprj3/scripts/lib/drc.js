@@ -420,15 +420,19 @@ function pcbGeometry(file) {
         const cos = Math.abs(Math.cos(rot)); const sin = Math.abs(Math.sin(rot));
         const pw = d.width || 20; const ph = d.height || 20;
         const padLayer = (pb.layerId === 1 && isBot ? 2 : (pb.layerId === 2 && isBot ? 1 : pb.layerId)) || 1;
-        const holeVal = typeof pb.hole === 'number' ? pb.hole : pb.hole?.width || null;
+        const holeObj = (typeof pb.hole === 'object' && pb.hole) ? pb.hole : null;
+        const holeW = holeObj ? (Number(holeObj.width) || 0) : (typeof pb.hole === 'number' ? pb.hole : 0);
+        const holeH = holeObj ? (Number(holeObj.height) || holeW) : holeW;
+        const holeType = String(holeObj?.holeType || (holeW > 0 ? 'ROUND' : '')).toUpperCase();
+        const holeVal = holeW > 0 ? (holeType === 'SLOT' && holeH > 0 ? Math.min(holeW, holeH) : holeW) : null;
         const px = G.round(b.x + off.x);
         const py = G.round(b.y + off.y);
         const rpw = G.round(pw * cos + ph * sin);
         const rph = G.round(pw * sin + ph * cos);
         const isPlated = pb.plated !== false;
         if (!isPlated && holeVal && holeVal > 0.5) {
-          const hw = (typeof pb.hole === 'object' && pb.hole ? (pb.hole.width || holeVal) : holeVal);
-          const hh = (typeof pb.hole === 'object' && pb.hole ? (pb.hole.height || holeVal) : holeVal);
+          const hw = holeW || holeVal;
+          const hh = holeH || holeVal;
           const hRing = [];
           for (let k = 0; k < 16; k += 1) {
             const ang = (2 * Math.PI * k) / 16;
@@ -450,6 +454,9 @@ function pcbGeometry(file) {
           w: rpw,
           h: rph,
           hole: holeVal,
+          holeW: holeW || null,
+          holeH: holeH || null,
+          holeType: holeType || null,
           layer: padLayer,
           shape: String(d.padType || 'RECT').toUpperCase()
         };
@@ -1289,9 +1296,28 @@ function runDrc(file, opts) {
   }
   for (const p of geo.pads) {
     if (!p.hole) continue;
-    const ring = (Math.min(p.w, p.h) - p.hole) / 2;
+    let ring;
+    let copperRef;
+    let drillRef;
+    if (p.holeType === 'SLOT' && p.holeW && p.holeH) {
+      const rMinor = (Math.min(p.w, p.h) - Math.min(p.holeW, p.holeH)) / 2;
+      const rMajor = (Math.max(p.w, p.h) - Math.max(p.holeW, p.holeH)) / 2;
+      if (rMinor <= rMajor) {
+        ring = rMinor;
+        copperRef = Math.min(p.w, p.h);
+        drillRef = Math.min(p.holeW, p.holeH);
+      } else {
+        ring = rMajor;
+        copperRef = Math.max(p.w, p.h);
+        drillRef = Math.max(p.holeW, p.holeH);
+      }
+    } else {
+      ring = (Math.min(p.w, p.h) - p.hole) / 2;
+      copperRef = Math.min(p.w, p.h);
+      drillRef = p.hole;
+    }
     if (ring < rules.minRing - 0.001) {
-      add('D010', `pad ${p.ref}.${p.num} has a ${ring.toFixed(1)} mil annular ring (copper ${Math.min(p.w, p.h)}, drill ${p.hole}) — min ${rules.minRing}`, {
+      add('D010', `pad ${p.ref}.${p.num} has a ${ring.toFixed(1)} mil annular ring (copper ${copperRef}, drill ${drillRef}) — min ${rules.minRing}`, {
         net: p.net, ref: p.ref,
         fix: `grow the pad in the footprint (generate-footprint.js pads num:x:y:w:h[:drill]) so the ring reaches ${rules.minRing} mil`
       });

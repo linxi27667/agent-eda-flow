@@ -1901,11 +1901,13 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
     draft.add_part(ref, cx, cy, rot)
 
     stub_len = max(20, _snap(int(item.get("stub_len", 30)), grid))
+    stagger_step = max(0, _snap(int(item.get("stagger_step", 0)), grid))
     merge_rails = bool(item.get("merge_rails", True))
     skip_pins = {str(p) for p in item.get("skip_pins", [])}
     skip_nets = {str(n) for n in item.get("skip_nets", [])}
     port_nets = {str(n) for n in item.get("port_nets", [])}
     label_nets = {str(n) for n in item.get("label_nets", [])}
+    label_all_signals = bool(item.get("label_all_signals", False))
     dual_side_net_labels = bool(item.get("dual_side_net_labels", ctx.dual_side_net_labels))
     pin_port_kinds = {str(k): str(v) for k, v in (item.get("pin_port_kinds") or {}).items()}
     rail_dirs = {str(k): str(v).lower() for k, v in (item.get("rail_dirs") or {}).items()}
@@ -2515,7 +2517,7 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                     draft.wired_pins.add((ref, pn))
                 elif pnet in port_nets or ctx.needs_port(pnet):
                     tb_term_pins.append((pn, "port"))
-                elif pnet in label_nets or ctx.needs_net_label(pnet) or pnet in opposite_side_shared_nets:
+                elif label_all_signals or pnet in label_nets or ctx.needs_net_label(pnet) or pnet in opposite_side_shared_nets:
                     tb_term_pins.append((pn, "net_label"))
 
             # Split-middle outer-to-inner staircase fanout for >= 2 top/bottom signal pins:
@@ -2585,22 +2587,111 @@ def _compile_ic_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
                 _attach_terminal(draft, ctx, pnet, pin_tips[pn], sdir, mode=tmode, port_kind=pkind, stub_len=stub_len)
                 draft.wired_pins.add((ref, pn))
         else:
+            sig_rank = 0
             for pn in pns_ordered:
                 if pn in used_in_rail:
                     continue
                 pnet = pg.pins[pn].net
                 tip = pin_tips[pn]
+                eff_stub = stub_len + (stagger_step if (stagger_step > 0 and (sig_rank % 2 == 1)) else 0)
                 if ctx.is_rail(pnet):
                     _attach_terminal(draft, ctx, pnet, tip, sdir, mode="flag", stub_len=stub_len)
                     draft.wired_pins.add((ref, pn))
                 elif pnet in port_nets or ctx.needs_port(pnet):
                     pkind = pin_port_kinds.get(pn, pin_port_kinds.get(pnet, "BI"))
-                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="port", port_kind=pkind, stub_len=stub_len)
+                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="port", port_kind=pkind, stub_len=eff_stub)
                     draft.wired_pins.add((ref, pn))
-                elif pnet in label_nets or ctx.needs_net_label(pnet) or pnet in opposite_side_shared_nets:
-                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="net_label", stub_len=stub_len)
+                    sig_rank += 1
+                elif label_all_signals or pnet in label_nets or ctx.needs_net_label(pnet) or pnet in opposite_side_shared_nets:
+                    _attach_terminal(draft, ctx, pnet, tip, sdir, mode="net_label", stub_len=eff_stub)
                     draft.wired_pins.add((ref, pn))
+                    sig_rank += 1
 
+    return draft
+
+
+def _compile_esd_column(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
+    """Textbook independent ESD protection column (`s13` pattern): stacks ESD arrays vertically
+    with symmetric dual-side outward short semantic net labels and per-side local GND flags
+    (zero wrap-around loops, zero box-border piercings, zero crossings)."""
+    grid = ctx.grid
+    raw_refs = item.get("refs")
+    if raw_refs is None and item.get("ref"):
+        raw_refs = [item["ref"]]
+    if not isinstance(raw_refs, list) or not raw_refs:
+        raise ValueError("esd_column requires a non-empty 'refs' list (or 'ref')")
+    refs = [str(r) for r in raw_refs]
+    for r in refs:
+        if r not in ctx.geoms:
+            raise ValueError(f"esd_column unknown part ref: {r!r}")
+
+    stub_len = max(20, _snap(int(item.get("stub_len", 30)), grid))
+    stagger_step = max(0, _snap(int(item.get("stagger_step", 0)), grid))
+    gap_y = max(20, _snap(int(item.get("gap_y", 40)), grid))
+    pitch_y = _snap(int(item["pitch_y"]), grid) if item.get("pitch_y") is not None else None
+    default_rot = int(item.get("rotation", 0))
+    rot_map = {str(k): int(v) for k, v in (item.get("rotations") or {}).items()}
+    label_all_signals = bool(item.get("label_all_signals", True))
+    port_nets = list(item.get("port_nets", []))
+    label_nets = list(item.get("label_nets", []))
+    skip_pins = list(item.get("skip_pins", []))
+    skip_nets = list(item.get("skip_nets", []))
+    rail_dirs = dict(item.get("rail_dirs") or {})
+    if "GND" not in rail_dirs:
+        rail_dirs["GND"] = "down"
+
+    draft = BlockDraft(block_idx=-1, sheet=1, title=str(item.get("title", "esd_column")))
+    prev_bottom_y: float | None = None
+    prev_origin_y: int | None = None
+    for idx_e, ref in enumerate(refs):
+        sub_spec: dict[str, Any] = {
+            "type": "ic_fanout",
+            "ref": ref,
+            "rotation": rot_map.get(ref, default_rot),
+            "stub_len": stub_len,
+            "stagger_step": stagger_step,
+            "merge_rails": bool(item.get("merge_rails", True)),
+            "dual_side_net_labels": True,
+            "label_all_signals": label_all_signals,
+            "port_nets": port_nets,
+            "label_nets": label_nets,
+            "skip_pins": skip_pins,
+            "skip_nets": skip_nets,
+            "rail_dirs": rail_dirs,
+        }
+        sub = _compile_ic_fanout(sub_spec, ctx)
+        sub.dual_side_parts.add(ref)
+        svb = sub.visual_bbox(ctx.geoms)
+        if idx_e == 0:
+            dy = 0
+        elif pitch_y is not None and prev_origin_y is not None:
+            dy = prev_origin_y - pitch_y
+        else:
+            assert prev_bottom_y is not None
+            dy = _floor_grid(prev_bottom_y - gap_y - svb[3], grid)
+        draft.merge_from(sub, 0, dy)
+        prev_bottom_y = svb[1] + dy
+        prev_origin_y = dy
+    return draft
+
+
+def _compile_butterfly_fanout(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
+    """Symmetric dual-side butterfly fanout for multi-pin connectors / PHYs / ESDs (`s13` pattern):
+    fans left and right pin rows cleanly outward with short semantic net labels (or cross-sheet OPCs)
+    and per-side merged power/GND buses so zero concentric wrap-around loops ever form (`G_SCH19 = 0`)."""
+    ref = str(item.get("ref") or "").strip()
+    if not ref:
+        raise ValueError("butterfly_fanout requires 'ref'")
+    if ref not in ctx.geoms:
+        raise ValueError(f"butterfly_fanout unknown part ref: {ref!r}")
+    sub_spec = dict(item)
+    sub_spec["type"] = "ic_fanout"
+    sub_spec.setdefault("dual_side_net_labels", True)
+    sub_spec.setdefault("label_all_signals", True)
+    sub_spec.setdefault("merge_rails", True)
+    sub_spec.setdefault("stub_len", 30)
+    draft = _compile_ic_fanout(sub_spec, ctx)
+    draft.dual_side_parts.add(ref)
     return draft
 
 
@@ -2659,6 +2750,10 @@ def _compile_item(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
         return _compile_divider(item, ctx)
     if itype == "ic_fanout":
         return _compile_ic_fanout(item, ctx)
+    if itype == "esd_column":
+        return _compile_esd_column(item, ctx)
+    if itype == "butterfly_fanout":
+        return _compile_butterfly_fanout(item, ctx)
     if itype == "place":
         return _compile_place(item, ctx)
     if itype in {"cell_row", "cell_grid"}:
@@ -2667,7 +2762,7 @@ def _compile_item(item: dict[str, Any], ctx: ComposeContext) -> BlockDraft:
         return _compile_subblock_group(item, ctx)
     raise ValueError(
         f"Unknown subcircuit item type {itype!r}; expected one of: "
-        "series_chain, cap_comb, shunt_array, divider, ic_fanout, cell_row, cell_grid, place, group"
+        "series_chain, cap_comb, shunt_array, divider, ic_fanout, esd_column, butterfly_fanout, cell_row, cell_grid, place, group"
     )
 
 
@@ -3311,7 +3406,7 @@ def _collect_item_refs(item: dict[str, Any]) -> list[str]:
         refs.extend([str(item["top_ref"]), str(item["bot_ref"])])
         if item.get("shunt_cap"):
             refs.append(str(item["shunt_cap"]))
-    elif itype == "ic_fanout":
+    elif itype in {"ic_fanout", "butterfly_fanout"}:
         refs.append(str(item["ref"]))
         for att in item.get("attachments", []):
             if "ref" in att:
@@ -3319,6 +3414,9 @@ def _collect_item_refs(item: dict[str, Any]) -> list[str]:
             for sh in att.get("shunts", []):
                 if "ref" in sh:
                     refs.append(str(sh["ref"]))
+    elif itype == "esd_column":
+        raw_esd_refs = item.get("refs") if item.get("refs") is not None else ([item["ref"]] if item.get("ref") else [])
+        refs.extend(str(r) for r in raw_esd_refs)
     elif itype == "place":
         refs.append(str(item["ref"]))
     elif itype in {"cell_row", "cell_grid"}:

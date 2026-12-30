@@ -1225,22 +1225,27 @@ function wireBlock(v) {
   let midX = (last.startX + last.endX) / 2;
   let midY = (last.startY + last.endY) / 2;
   let netAlign = null;
-  // Only a single-segment wire is a stub+label (pin tip → free end): its name
-  // continues the wire beyond the free end, vertically CENTRED on the wire, so
-  // at a 100-mil pin pitch it never climbs into the neighbouring row's port.
-  // A multi-segment wire keeps the name at its last segment's midpoint.
-  if (v.segs.length === 1 && !vertical && last.startX !== last.endX) {
+  // Only a single-segment wire is a stub+label (pin tip → free end): anchor
+  // its NET attribute directly at the exact free endpoint so lint.js (L010)
+  // recognises the intentional label termination while keeping text outward
+  // and vertically centred on the wire. Multi-segment wires keep the name at
+  // the last segment's midpoint so accidental dangling branches still fail L010.
+  const atFreeEnd = v.anchorAtFreeEnd === undefined
+    ? v.segs.length === 1
+    : (v.anchorAtFreeEnd === true && v.netVisible !== false);
+  if (atFreeEnd && !vertical && last.startX !== last.endX) {
     const leftward = last.endX < last.startX;
-    midX = last.endX + (leftward ? -3 : 3);
+    midX = last.endX;
     midY = last.endY;
     netAlign = leftward ? 'RIGHT_MIDDLE' : 'LEFT_MIDDLE';
   }
   if (vertical) {
-    // A vertical wire prints its name HORIZONTALLY just to the right of the
-    // wire (rotated text ran through designators and neighbouring wires).
-    // +5 units keeps the anchor on the client's 50-mil net-object grid.
-    midX = (v.segs.length === 1 ? last.endX : midX) + 5;
-    midY = v.segs.length === 1 ? last.endY : midY;
+    // A vertical wire prints its name HORIZONTALLY; a single-segment (or
+    // explicit free-end) labeled stub anchors directly on its free endpoint so
+    // lint.js (L010) matches it, while multi-segment vertical trunks offset +5
+    // units on the 50-mil grid.
+    midX = atFreeEnd ? last.endX : midX + 5;
+    midY = atFreeEnd ? last.endY : midY;
     netAlign = 'LEFT_MIDDLE';
   }
   // The client's NETOBJECTONGRID rule wants net objects on the 50-mil grid

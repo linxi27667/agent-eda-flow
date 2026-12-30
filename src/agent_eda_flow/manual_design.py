@@ -47,6 +47,7 @@ from .pcb_writer import (
     build_named_diff_rule_body,
     build_native_net_attributes_from_manifest,
     named_diff_rule_key,
+    synthesize_guarded_outer_gnd_pour,
     write_pcb_patch,
 )
 from .quality_gate import audit_project_electrical_rules, audit_project_quality
@@ -497,6 +498,7 @@ def _authored_patch(pcb, doc, data):
             "remove_via_ids",
             "pours",
             "remove_pour_ids",
+            "outer_layer_gnd_pour",
             "fills",
             "remove_fill_ids",
             "silk_texts",
@@ -1309,6 +1311,65 @@ def _authored_patch(pcb, doc, data):
             patch.board_size_mil = (bw, bh)
             patch.board_corner_radius_mil = cr
 
+    guarded_outer_summary: dict | None = None
+    if "outer_layer_gnd_pour" in data:
+        ogp_raw = data["outer_layer_gnd_pour"]
+        if isinstance(ogp_raw, dict):
+            _fields(
+                ogp_raw,
+                (),
+                (
+                    "mode",
+                    "net",
+                    "layers",
+                    "edge_inset_mil",
+                    "hs_clearance_mil",
+                    "crystal_clearance_mil",
+                    "slot_pullback_mil",
+                    "keep_island",
+                    "remove_dead_copper",
+                    "inherit_keepouts",
+                    "order",
+                    "fineness",
+                    "diff_nets",
+                    "crystal_nets",
+                    "crystal_refs",
+                    "extra_keepout_polygons",
+                ),
+            )
+        elif not isinstance(ogp_raw, str):
+            raise ValueError("outer_layer_gnd_pour must be 'guarded', 'none', or a config object")
+        outline_ovr = patch.board_outline_polygon
+        bbox_ovr = None
+        if patch.board_size_mil is not None:
+            bx1_o, by1_o = pcb.board_bbox[0], pcb.board_bbox[1]
+            bbox_ovr = (bx1_o, by1_o, bx1_o + patch.board_size_mil[0], by1_o + patch.board_size_mil[1])
+            outline_ovr = [
+                (bx1_o, by1_o),
+                (bx1_o + patch.board_size_mil[0], by1_o),
+                (bx1_o + patch.board_size_mil[0], by1_o + patch.board_size_mil[1]),
+                (bx1_o, by1_o + patch.board_size_mil[1]),
+            ]
+        elif outline_ovr is not None:
+            xs_o = [p[0] for p in outline_ovr]
+            ys_o = [p[1] for p in outline_ovr]
+            bbox_ovr = (min(xs_o), min(ys_o), max(xs_o), max(ys_o))
+        synth = synthesize_guarded_outer_gnd_pour(
+            pcb,
+            ogp_raw,
+            extra_tracks=patch.tracks,
+            remove_track_ids=data.get("remove_track_ids") or (),
+            extra_regions=patch.regions,
+            extra_cutouts=patch.cutouts,
+            outline_override=outline_ovr,
+            board_bbox_override=bbox_ovr,
+            extra_net_attrs=patch.net_attributes,
+        )
+        patch.pours.extend(synth["pours"])
+        patch.regions.extend(synth["regions"])
+        guarded_outer_summary = synth["summary"]
+    patch._guarded_outer_pour_summary = guarded_outer_summary  # type: ignore[attr-defined]
+
     sorted_nets = sorted(nets)
     for name in [*patch.net_attributes, *(e.net for e in [*patch.tracks, *patch.vias, *patch.pours, *patch.fills])]:
         if name not in nets:
@@ -2028,6 +2089,7 @@ def _verify_board(original, pcb, patch, stage):
         "layer_roles": layer_roles_after,
         "fab_rules_updated": bool(patch.fab_rules),
         "fab_rules_readback": fab_rules_readback,
+        "guarded_outer_pour": getattr(patch, "_guarded_outer_pour_summary", None),
         "units": {"coords": "mil", "angle": "ccw_deg"},
     }
 

@@ -34,9 +34,17 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+# Required for full offline Gerber/Drill polygon artwork LVS (`tapeout-signoff --require-full-fab`)
+# and Shapely-accelerated copper pour buffering/depinching.
 geometry = ["shapely>=2.1,<3"]
+# Recommended full workstation extra: offline Gerber LVS + 200-mil PCB planning PNG rendering.
+full = [
+    "shapely>=2.1,<3",
+    "numpy>=1.26",
+]
 dev = [
     "shapely>=2.1,<3",
+    "numpy>=1.26",
     "pytest>=8.3.0",
     "ruff>=0.8.0",
 ]

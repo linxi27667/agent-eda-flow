@@ -1000,8 +1000,16 @@ def verify_tapeout_package(
                 try:
                     from .artwork_lvs import inspect
                 except (ImportError, OSError):
-                    artwork = {"gap": "FAB_GEOMETRY_BACKEND_MISSING",
-                               "location": {"reason": "Install the geometry extra (Shapely 2.1+)."}}
+                    artwork = {
+                        "gap": "FAB_GEOMETRY_BACKEND_MISSING",
+                        "location": {
+                            "reason": (
+                                "Install the geometry extra (Shapely 2.1+) for offline Gerber polygon LVS: "
+                                "`uv sync --extra geometry` or `pip install \"agent-eda-flow[geometry]\"`."
+                            ),
+                            "install_cmd": "uv sync --extra geometry",
+                        },
+                    }
                 else:
                     artwork, conflicts, copper = inspect(pcb, lvs_fab, bridge_rules)
                     if expected_cu - present_cu:

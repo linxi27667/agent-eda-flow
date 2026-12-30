@@ -2346,3 +2346,457 @@ def apply_net_attributes_only(
         "per_net_verification": per_net_verification,
         "mismatches": mismatches,
     }
+
+
+_GUARDED_INHERIT_NAME_RE = re.compile(
+    r"(?:ANT|RF|WIFI|BLE|RJ45|MAG|ETH_SEC|ISO|HV|KEEP|NOPOUR|SLOT)",
+    re.IGNORECASE,
+)
+_GUARDED_NON_HS_DIFF_RE = re.compile(
+    r"(?:^|_)(?:XTAL|OSC|XIN|XOUT|CLK32K|MIC\d*|SPK\d*|LOUT|ROUT|AOUT)(?:$|_|[PN\d])",
+    re.IGNORECASE,
+)
+
+
+def _octagonal_capsule(
+    x1: float, y1: float, x2: float, y2: float, radius: float
+) -> list[tuple[float, float]]:
+    """Pure-Python 8-vertex capsule polygon around segment `(x1,y1)-(x2,y2)` expanded by `radius`."""
+    r = max(1.0, float(radius))
+    dx, dy = x2 - x1, y2 - y1
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 1e-4:
+        pts: list[tuple[float, float]] = []
+        for k in range(8):
+            ang = math.radians(k * 45.0 + 22.5)
+            pts.append((round(x1 + r * math.cos(ang), 3), round(y1 + r * math.sin(ang), 3)))
+        return pts
+    ux, uy = dx / seg_len, dy / seg_len
+    nx, ny = -uy, ux
+    d = r * 0.41421356237  # tan(22.5 deg) for clean octagonal endcaps
+    return [
+        (round(x1 - ux * r + nx * d, 3), round(y1 - uy * r + ny * d, 3)),
+        (round(x1 - ux * d + nx * r, 3), round(y1 - uy * d + ny * r, 3)),
+        (round(x2 + ux * d + nx * r, 3), round(y2 + uy * d + ny * r, 3)),
+        (round(x2 + ux * r + nx * d, 3), round(y2 + uy * r + ny * d, 3)),
+        (round(x2 + ux * r - nx * d, 3), round(y2 + uy * r - ny * d, 3)),
+        (round(x2 + ux * d - nx * r, 3), round(y2 + uy * d - ny * r, 3)),
+        (round(x1 - ux * d - nx * r, 3), round(y1 - uy * d - ny * r, 3)),
+        (round(x1 - ux * r - nx * d, 3), round(y1 - uy * r - ny * d, 3)),
+    ]
+
+
+def _expand_rect_poly(
+    x1: float, y1: float, x2: float, y2: float, margin: float
+) -> list[tuple[float, float]]:
+    m = max(0.0, float(margin))
+    return [
+        (round(x1 - m, 3), round(y1 - m, 3)),
+        (round(x2 + m, 3), round(y1 - m, 3)),
+        (round(x2 + m, 3), round(y2 + m, 3)),
+        (round(x1 - m, 3), round(y2 + m, 3)),
+    ]
+
+
+def _inset_board_pour_polygon(
+    outline_poly: Sequence[tuple[float, float]] | None,
+    board_bbox: tuple[float, float, float, float],
+    edge_inset_mil: float,
+) -> list[tuple[float, float]]:
+    """Inset board outline cleanly by `edge_inset_mil` (Shapely exact miter/round inset, pure-Python fallback)."""
+    inset = max(4.0, float(edge_inset_mil))
+    if outline_poly and len(outline_poly) >= 3:
+        try:
+            from shapely.geometry import Polygon
+
+            poly_s = Polygon([(float(p[0]), float(p[1])) for p in outline_poly])
+            if not poly_s.is_valid:
+                poly_s = poly_s.buffer(0)
+            shrunk = poly_s.buffer(-inset, join_style=2, quad_segs=4)
+            if shrunk.geom_type == "MultiPolygon":
+                shrunk = max(shrunk.geoms, key=lambda g: g.area)
+            if shrunk.geom_type == "Polygon" and not shrunk.is_empty and shrunk.area > 100.0:
+                simp = shrunk.simplify(0.25, preserve_topology=True)
+                coords = list(simp.exterior.coords)[:-1]
+                if len(coords) >= 3:
+                    return [(round(float(x), 3), round(float(y), 3)) for x, y in coords]
+        except Exception:
+            pass
+    bx1, by1, bx2, by2 = board_bbox
+    if (bx2 - bx1) <= 2.0 * inset + 10.0 or (by2 - by1) <= 2.0 * inset + 10.0:
+        inset = min(inset, 0.2 * min(bx2 - bx1, by2 - by1))
+    return [
+        (round(bx1 + inset, 3), round(by1 + inset, 3)),
+        (round(bx2 - inset, 3), round(by1 + inset, 3)),
+        (round(bx2 - inset, 3), round(by2 - inset, 3)),
+        (round(bx1 + inset, 3), round(by2 - inset, 3)),
+    ]
+
+
+def _merge_guard_polygons(
+    polys: Sequence[Sequence[tuple[float, float]]],
+    *,
+    simplify_tol: float = 0.5,
+) -> list[list[tuple[float, float]]]:
+    """Merge overlapping guard polygons into clean disjoint `PROHIBIT POUR` outlines (Shapely union or passthrough)."""
+    if not polys:
+        return []
+    try:
+        from shapely.geometry import Polygon
+        from shapely.ops import unary_union
+
+        valid_geoms = []
+        for pts in polys:
+            if len(pts) < 3:
+                continue
+            pg = Polygon([(float(x), float(y)) for x, y in pts])
+            if not pg.is_valid:
+                pg = pg.buffer(0)
+            if not pg.is_empty and pg.area > 1.0:
+                valid_geoms.append(pg)
+        if not valid_geoms:
+            return []
+        merged = unary_union(valid_geoms)
+        geoms = list(merged.geoms) if merged.geom_type == "MultiPolygon" else ([merged] if merged.geom_type == "Polygon" else [])
+        out: list[list[tuple[float, float]]] = []
+        for g in geoms:
+            if g.is_empty or g.area < 1.0:
+                continue
+            simp = g.simplify(simplify_tol, preserve_topology=True)
+            coords = list(simp.exterior.coords)[:-1]
+            if len(coords) >= 3:
+                out.append([(round(float(x), 3), round(float(y), 3)) for x, y in coords])
+        if out:
+            return out
+    except Exception:
+        pass
+    return [[(round(float(x), 3), round(float(y), 3)) for x, y in pts] for pts in polys if len(pts) >= 3]
+
+
+def synthesize_guarded_outer_gnd_pour(
+    pcb: Any,
+    cfg: Mapping[str, Any] | str,
+    *,
+    extra_tracks: Sequence[TrackSpec] = (),
+    remove_track_ids: Sequence[str] = (),
+    extra_regions: Sequence[RegionSpec] = (),
+    extra_cutouts: Sequence[CutoutSlotSpec] = (),
+    outline_override: Sequence[tuple[float, float]] | None = None,
+    board_bbox_override: tuple[float, float, float, float] | None = None,
+    extra_net_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Synthesize big-factory guarded outer-layer (`L1`/`L2`) GND pours + `PROHIBIT POUR` guard channels.
+
+    100% deterministic (ZERO black-box routing/placement):
+      - Emits outer-layer GND `POUR` polygons inset cleanly from the (rounded) board outline with
+        `keep_island=False` (dead-copper pruning enabled natively in EasyEDA Pro);
+      - Emits `PROHIBIT ["POUR"]` channels (`hs_clearance_mil`, default `18.0 mil`) around every
+        outer-layer high-speed differential pair trace so 90Ω/100Ω microstrip impedance is preserved
+        without triggering EasyEDA Pro `Region` DRC errors;
+      - Emits `PROHIBIT ["POUR"]` keepouts (`crystal_clearance_mil`, default `20.0 mil`) around
+        passive crystals & oscillation traces on the poured outer layer;
+      - Automatically inherits RF/antenna/RJ45/isolation keepouts and board cutout/slot pullback
+        (`slot_pullback_mil`, default `16.0 mil >= 11.8 mil`).
+    """
+    from .pcb_metrics import discover_crystal_clusters
+
+    if isinstance(cfg, str):
+        mode = cfg.strip().lower()
+        opt: dict[str, Any] = {"mode": mode}
+    elif isinstance(cfg, Mapping):
+        opt = dict(cfg)
+        mode = str(opt.get("mode", "guarded") or "guarded").strip().lower()
+    else:
+        raise ValueError("outer_layer_gnd_pour must be 'guarded', 'none', or a config object")
+
+    if mode == "none":
+        return {"mode": "none", "pours": [], "regions": [], "summary": {"mode": "none", "layers": []}}
+    if mode != "guarded":
+        raise ValueError(f"Unsupported outer_layer_gnd_pour mode {mode!r}; expected 'guarded' or 'none'")
+
+    net = str(opt.get("net") or "GND").strip()
+    if not net:
+        raise ValueError("outer_layer_gnd_pour.net must be a non-empty net name")
+
+    raw_layers = opt.get("layers", [1, 2])
+    if not isinstance(raw_layers, (list, tuple)) or not raw_layers:
+        raise ValueError("outer_layer_gnd_pour.layers must be a non-empty subset of [1, 2]")
+    target_layers: list[int] = []
+    for lid_raw in raw_layers:
+        if type(lid_raw) is not int or lid_raw not in (1, 2):
+            raise ValueError(f"outer_layer_gnd_pour.layers only supports outer layers 1 and 2, got {lid_raw!r}")
+        if lid_raw not in target_layers:
+            target_layers.append(lid_raw)
+
+    edge_inset = float(opt.get("edge_inset_mil", 16.0))
+    if edge_inset < 8.0:
+        raise ValueError(f"outer_layer_gnd_pour.edge_inset_mil ({edge_inset}) must be >= 8.0 mil")
+    hs_clr = float(opt.get("hs_clearance_mil", 18.0))
+    if not (10.0 <= hs_clr <= 60.0):
+        raise ValueError(f"outer_layer_gnd_pour.hs_clearance_mil ({hs_clr}) must be in [10.0, 60.0] mil")
+    xtal_clr = float(opt.get("crystal_clearance_mil", 20.0))
+    if not (10.0 <= xtal_clr <= 60.0):
+        raise ValueError(f"outer_layer_gnd_pour.crystal_clearance_mil ({xtal_clr}) must be in [10.0, 60.0] mil")
+    slot_pullback = float(opt.get("slot_pullback_mil", 16.0))
+    if slot_pullback < 11.8:
+        raise ValueError(f"outer_layer_gnd_pour.slot_pullback_mil ({slot_pullback}) must be >= 11.8 mil")
+
+    if "keep_island" in opt:
+        keep_island = bool(opt["keep_island"])
+    elif "remove_dead_copper" in opt:
+        keep_island = not bool(opt["remove_dead_copper"])
+    else:
+        keep_island = False
+
+    inherit_keepouts = bool(opt.get("inherit_keepouts", True))
+    order = int(opt.get("order", 10))
+    fineness = max(1, int(opt.get("fineness", 3)))
+
+    # 1. Identify HS differential pair nets (explicit + native NET.differentialName + naming suffix)
+    diff_nets: set[str] = {str(n).strip() for n in (opt.get("diff_nets") or ()) if str(n).strip()}
+    for src_attrs in (getattr(pcb, "net_attrs", None) or {}, extra_net_attrs or {}):
+        for n_k, a_v in src_attrs.items():
+            if isinstance(a_v, Mapping) and str(a_v.get("differentialName") or "").strip():
+                diff_nets.add(str(n_k))
+    rm_tids = set(remove_track_ids)
+    all_outer_tracks: list[tuple[str, int, float, float, float, float, float]] = [
+        (t.net, int(t.layer_id), float(t.x1), float(t.y1), float(t.x2), float(t.y2), float(t.width))
+        for t in getattr(pcb, "tracks", ())
+        if t.track_id not in rm_tids and int(t.layer_id) in target_layers and t.net
+    ]
+    for et in extra_tracks:
+        if int(et.layer_id) in target_layers and et.net:
+            all_outer_tracks.append(
+                (et.net, int(et.layer_id), float(et.x1), float(et.y1), float(et.x2), float(et.y2), float(et.width))
+            )
+    all_net_names = {p.net for c in pcb.components.values() for p in c.pads if p.net} | {
+        t[0] for t in all_outer_tracks
+    }
+    by_upper = {n.upper(): n for n in all_net_names}
+    for n in all_net_names:
+        if _GUARDED_NON_HS_DIFF_RE.search(n):
+            continue
+        nu = n.upper()
+        for sp, sn in (("_P", "_N"), ("_DP", "_DN"), ("_DP", "_DM"), ("P", "N"), ("+", "-")):
+            if nu.endswith(sp) and len(n) > len(sp):
+                mate = by_upper.get(nu[: len(nu) - len(sp)] + sn)
+                if mate and mate != n and not _GUARDED_NON_HS_DIFF_RE.search(mate):
+                    diff_nets.add(n)
+                    diff_nets.add(mate)
+    diff_nets_u = {n.upper() for n in diff_nets}
+
+    # 2. Identify passive crystals & oscillation nets
+    xtal_refs: set[str] = {str(r).strip() for r in (opt.get("crystal_refs") or ()) if str(r).strip()}
+    xtal_nets: set[str] = {str(n).strip() for n in (opt.get("crystal_nets") or ()) if str(n).strip()}
+    for cl in discover_crystal_clusters(pcb):
+        xr = str(cl.get("xtal") or "").strip()
+        if xr:
+            xtal_refs.add(xr)
+        for nk in ("net_a", "net_b", "ic_net_a", "ic_net_b"):
+            nv = str(cl.get(nk) or "").strip()
+            if nv:
+                xtal_nets.add(nv)
+    xtal_nets_u = {n.upper() for n in xtal_nets}
+
+    # 3. Synthesize inset board pour polygon
+    outline_poly = (
+        outline_override
+        if outline_override is not None
+        else (getattr(pcb, "board_outline", None) or getattr(pcb, "board_outline_polygon", None))
+    )
+    board_bbox = board_bbox_override if board_bbox_override is not None else tuple(pcb.board_bbox)
+    pour_poly = _inset_board_pour_polygon(outline_poly, board_bbox, edge_inset)
+
+    pours_out: list[PourSpec] = []
+    regions_out: list[RegionSpec] = []
+    hs_guard_count = 0
+    xtal_guard_count = 0
+    inherited_count = 0
+    slot_guard_count = 0
+
+    # Collect existing + incoming copper/pour keepout regions per layer for deduplication & inheritance
+    all_existing_regions: list[tuple[int, str, tuple[float, float, float, float], list[tuple[float, float]], set[str]]] = []
+    for r in getattr(pcb, "regions", ()):
+        pts_r = [(float(p[0]), float(p[1])) for p in getattr(r, "polygon", ()) or ()]
+        if len(pts_r) < 3:
+            rx1, ry1, rx2, ry2 = r.bbox
+            pts_r = [(rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)]
+        all_existing_regions.append(
+            (int(r.layer_id), str(r.name or r.region_id or ""), tuple(r.bbox), pts_r, {pt.upper() for pt in r.prohibit_types})
+        )
+    for er in extra_regions:
+        xs = [p[0] for p in er.polygon]
+        ys = [p[1] for p in er.polygon]
+        all_existing_regions.append(
+            (
+                int(er.layer_id),
+                str(er.name or ""),
+                (min(xs), min(ys), max(xs), max(ys)),
+                list(er.polygon),
+                {pt.upper() for pt in er.prohibit_types},
+            )
+        )
+
+    def _already_covered(lid: int, bb: tuple[float, float, float, float]) -> bool:
+        for r_lid, _rn, r_bb, _rpts, r_pt in all_existing_regions:
+            if r_lid == lid and (r_pt & {"POUR", "COPPER", "ALL"}):
+                if (
+                    r_bb[0] <= bb[0] + 2.0
+                    and r_bb[1] <= bb[1] + 2.0
+                    and r_bb[2] >= bb[2] - 2.0
+                    and r_bb[3] >= bb[3] - 2.0
+                ):
+                    return True
+        return False
+
+    for lid in target_layers:
+        pours_out.append(
+            PourSpec(
+                net=net,
+                layer_id=lid,
+                polygon=pour_poly,
+                name=f"POUR_L{lid}_{net}_GUARDED",
+                order=order,
+                fineness=fineness,
+                keep_island=keep_island,
+                force_rect=False,
+            )
+        )
+
+        # 3a. HS differential pair guard channels (`PROHIBIT ["COPPER", "POUR"]`, `hs_clr` pullback)
+        # EasyEDA Pro V4.1.128 requires "COPPER" (not "POUR" alone) to carve outer-layer pours
+        # while allowing tracks/vias inside the guard corridor (no "TRACK"/"VIA" prohibition).
+        diff_polys_raw: list[list[tuple[float, float]]] = []
+        for tnet, tlid, x1, y1, x2, y2, tw in all_outer_tracks:
+            if tlid == lid and tnet.upper() in diff_nets_u:
+                diff_polys_raw.append(_octagonal_capsule(x1, y1, x2, y2, 0.5 * tw + hs_clr))
+        for idx_g, gpoly in enumerate(_merge_guard_polygons(diff_polys_raw), start=1):
+            regions_out.append(
+                RegionSpec(
+                    layer_id=lid,
+                    polygon=gpoly,
+                    prohibit_types=["COPPER", "POUR"],
+                    name=f"GUARD_HS_DIFF_L{lid}_{idx_g}",
+                    locked=True,
+                )
+            )
+            hs_guard_count += 1
+
+        # 3b. Crystal body & oscillation trace guard keepouts (`PROHIBIT ["COPPER", "POUR"]`, `xtal_clr` pullback)
+        xtal_polys_raw: list[list[tuple[float, float]]] = []
+        for xr in sorted(xtal_refs):
+            comp_x = pcb.components.get(xr)
+            if comp_x is None or int(comp_x.layer_id) != lid:
+                continue
+            if comp_x.pads:
+                px1 = min(p.x - 0.5 * p.width for p in comp_x.pads)
+                py1 = min(p.y - 0.5 * p.height for p in comp_x.pads)
+                px2 = max(p.x + 0.5 * p.width for p in comp_x.pads)
+                py2 = max(p.y + 0.5 * p.height for p in comp_x.pads)
+            else:
+                px1, py1, px2, py2 = comp_x.bbox
+            xtal_polys_raw.append(_expand_rect_poly(px1, py1, px2, py2, xtal_clr))
+        for tnet, tlid, x1, y1, x2, y2, tw in all_outer_tracks:
+            if tlid == lid and tnet.upper() in xtal_nets_u:
+                xtal_polys_raw.append(_octagonal_capsule(x1, y1, x2, y2, 0.5 * tw + xtal_clr))
+        for idx_x, xpoly in enumerate(_merge_guard_polygons(xtal_polys_raw), start=1):
+            regions_out.append(
+                RegionSpec(
+                    layer_id=lid,
+                    polygon=xpoly,
+                    prohibit_types=["COPPER", "POUR"],
+                    name=f"GUARD_XTAL_L{lid}_{idx_x}",
+                    locked=True,
+                )
+            )
+            xtal_guard_count += 1
+
+        # 3c. Inherit RF/ANT/RJ45/isolation keepouts + board cutouts/slots (`slot_pullback`)
+        if inherit_keepouts:
+            seen_inh_bb: set[tuple[int, int, int, int]] = set()
+            for r_lid, r_name, r_bb, r_pts, r_pt in all_existing_regions:
+                if r_lid == lid:
+                    continue
+                if not (r_pt & {"POUR", "COPPER", "PLANE", "ALL"}):
+                    continue
+                is_global_or_named = (r_lid == 12) or bool(_GUARDED_INHERIT_NAME_RE.search(r_name))
+                if not is_global_or_named:
+                    continue
+                if _already_covered(lid, r_bb):
+                    continue
+                bb_k = tuple(int(round(v)) for v in r_bb)
+                if bb_k in seen_inh_bb:
+                    continue
+                seen_inh_bb.add(bb_k)
+                tag = re.sub(r"[^A-Za-z0-9_]+", "_", r_name or "KEEP").strip("_")[:24] or "KEEP"
+                regions_out.append(
+                    RegionSpec(
+                        layer_id=lid,
+                        polygon=r_pts,
+                        prohibit_types=["COPPER", "POUR"],
+                        name=f"GUARD_INH_{tag}_L{lid}",
+                        locked=True,
+                    )
+                )
+                inherited_count += 1
+
+            cutout_polys_raw: list[list[tuple[float, float]]] = []
+            for cp in getattr(pcb, "cutout_polygons", ()) or ():
+                if len(cp) >= 3:
+                    xs_c = [float(p[0]) for p in cp]
+                    ys_c = [float(p[1]) for p in cp]
+                    cutout_polys_raw.append(_expand_rect_poly(min(xs_c), min(ys_c), max(xs_c), max(ys_c), slot_pullback))
+            for ec in extra_cutouts:
+                if len(ec.polygon) >= 3:
+                    xs_c = [float(p[0]) for p in ec.polygon]
+                    ys_c = [float(p[1]) for p in ec.polygon]
+                    cutout_polys_raw.append(_expand_rect_poly(min(xs_c), min(ys_c), max(xs_c), max(ys_c), slot_pullback))
+            for idx_s, spoly in enumerate(_merge_guard_polygons(cutout_polys_raw), start=1):
+                regions_out.append(
+                    RegionSpec(
+                        layer_id=lid,
+                        polygon=spoly,
+                        prohibit_types=["COPPER", "POUR"],
+                        name=f"GUARD_SLOT_L{lid}_{idx_s}",
+                        locked=True,
+                    )
+                )
+                slot_guard_count += 1
+
+        # 3d. Optional caller-supplied extra keepout polygons
+        for idx_ek, ek_poly in enumerate(opt.get("extra_keepout_polygons") or (), start=1):
+            if isinstance(ek_poly, (list, tuple)) and len(ek_poly) >= 3:
+                pts_ek = [(round(float(p[0]), 3), round(float(p[1]), 3)) for p in ek_poly]
+                regions_out.append(
+                    RegionSpec(
+                        layer_id=lid,
+                        polygon=pts_ek,
+                        prohibit_types=["COPPER", "POUR"],
+                        name=f"GUARD_EXTRA_L{lid}_{idx_ek}",
+                        locked=True,
+                    )
+                )
+
+    return {
+        "mode": "guarded",
+        "pours": pours_out,
+        "regions": regions_out,
+        "summary": {
+            "mode": "guarded",
+            "net": net,
+            "layers": target_layers,
+            "edge_inset_mil": round(edge_inset, 2),
+            "hs_clearance_mil": round(hs_clr, 2),
+            "crystal_clearance_mil": round(xtal_clr, 2),
+            "slot_pullback_mil": round(slot_pullback, 2),
+            "keep_island": keep_island,
+            "remove_dead_copper": not keep_island,
+            "inherit_keepouts": inherit_keepouts,
+            "pours_added": len(pours_out),
+            "hs_diff_guards_added": hs_guard_count,
+            "crystal_guards_added": xtal_guard_count,
+            "inherited_keepouts_added": inherited_count,
+            "slot_guards_added": slot_guard_count,
+            "total_guard_regions_added": len(regions_out),
+        },
+    }
